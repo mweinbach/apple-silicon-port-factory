@@ -11,10 +11,11 @@ use std::sync::{Mutex, OnceLock};
 
 use crate::com::{
     com_call_add_ref, com_call_qi, com_call_release, com_call_slot, guid, read_guid,
-    register_vtable, warn_qi_failed_once, write_null_out, Guid, IID_IUnknown,
+    register_vtable, warn_qi_failed_once, write_null_out, ComPtr, Guid, IID_IUnknown,
 };
 use crate::d3d11::types::{IID_ID3D11Texture2D, IID_IDXGISurface};
 use crate::misc::mfplat::representations::VideoFormat;
+use crate::misc::mfplat::video_formats::SampleLease;
 use crate::misc::mfplat::sample::{fill_sample_slots, SampleObj};
 use crate::misc::mfplat::{
     IID_IMFAttributes, IID_IMFSample, MFCreateAsyncResult, MFCreateDXGISurfaceBuffer,
@@ -25,6 +26,7 @@ use crate::types::{E_INVALIDARG, E_NOINTERFACE, E_POINTER, FALSE, HRESULT, S_OK}
 // EVR forwards these image helpers to mfplat in Wine 12.0-rc2 evr.spec.
 #[rustfmt::skip]
 pub static EXTRA_EXPORTS: &[crate::Export] = &[
+    crate::Export { name: "MFCreateDXSurfaceBuffer", ptr: crate::Ptr(crate::misc::mfplat::video_formats::MFCreateDXSurfaceBuffer as *const ()) },
     crate::Export { name: "MFCreateVideoMediaType", ptr: crate::Ptr(crate::misc::mfplat::MFCreateVideoMediaType as *const ()) },
     crate::Export { name: "MFCreateVideoMediaTypeFromSubtype", ptr: crate::Ptr(crate::misc::mfplat::MFCreateVideoMediaTypeFromSubtype as *const ()) },
     crate::Export { name: "MFCreateVideoMediaTypeFromVideoInfoHeader", ptr: crate::Ptr(crate::misc::mfplat::MFCreateVideoMediaTypeFromVideoInfoHeader as *const ()) },
@@ -49,6 +51,7 @@ struct TrackedAllocator {
 struct VideoSampleExtra {
     desired: Option<(i64, i64)>,
     allocator: Option<TrackedAllocator>,
+    lease: Option<SampleLease>,
 }
 
 impl Drop for VideoSampleExtra {
@@ -104,7 +107,7 @@ unsafe fn vsample_qi_inner(
         obj.base.hdr.refs.fetch_add(1, Ordering::AcqRel);
         std::ptr::write_unaligned(ppv, base as *mut c_void);
         S_OK
-    } else if iid == IID_IMFDesiredSample {
+    } else if iid == IID_IMFDesiredSample && !obj.vtbl_desired.is_null() {
         obj.base.hdr.refs.fetch_add(1, Ordering::AcqRel);
         std::ptr::write_unaligned(ppv, (base + OFFSET_DESIRED) as *mut c_void);
         S_OK
@@ -129,27 +132,33 @@ unsafe fn vsample_release_inner(base_ptr: *mut VideoSampleObj) -> u32 {
     }
     std::sync::atomic::fence(Ordering::Acquire);
 
-    // If an IMFTrackedSample allocator was registered, hand the sample back to it
-    // asynchronously instead of destroying it immediately.
-    let alloc = obj
-        .evr
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .allocator
-        .take();
+    let (alloc, lease) = {
+        let mut extra = obj.evr.lock().unwrap_or_else(|e| e.into_inner());
+        if extra.lease.is_some() {
+            extra.desired = None;
+        }
+        (extra.allocator.take(), extra.lease.take())
+    };
+    if let Some(lease) = lease {
+        // Transfer the final reference into the allocator's free queue.
+        // Nothing may touch the object after recycle, which can invoke a
+        // callback, check the same sample back out, or free a stale lease.
+        obj.base.hdr.refs.store(1, Ordering::Release);
+        obj.base.clear_metadata();
+        let _ = com_call_slot(base_ptr.cast(), 20, 0, 0, 0); // DeleteAllItems
+        lease.recycle(ComPtr::from_raw(base_ptr.cast()).unwrap());
+        return 0;
+    }
+
+    // A caller-owned IMFTrackedSample callback uses the MF work queue.
     if let Some(alloc) = alloc {
         // Restore a temporary ref so MFCreateAsyncResult can AddRef `this` safely.
         obj.base.hdr.refs.store(1, Ordering::Release);
-        let state_ptr = if alloc.state_is_self {
-            base_ptr as *mut c_void
-        } else {
-            alloc.state as *mut c_void
-        };
         let mut ar: *mut c_void = std::ptr::null_mut();
         let hr = MFCreateAsyncResult(
             base_ptr as *mut c_void,
             alloc.callback as *mut c_void,
-            state_ptr,
+            alloc.state as *mut c_void,
             &mut ar,
         );
         if alloc.callback != 0 {
@@ -296,7 +305,7 @@ unsafe extern "win64" fn tracked_set_allocator(
     // has an owner; another allocator may only be registered after the callback has fired.
     {
         let extra = obj.evr.lock().unwrap_or_else(|e| e.into_inner());
-        if extra.allocator.is_some() {
+        if extra.allocator.is_some() || extra.lease.is_some() {
             return MF_E_NOTACCEPTING;
         }
     }
@@ -306,35 +315,26 @@ unsafe extern "win64" fn tracked_set_allocator(
 
     let base_addr = this - OFFSET_TRACKED;
     com_call_add_ref(p_sample_allocator);
-    // Detect the common pattern where callers pass the sample itself as `pUnkState`
-    // so we do not create a self-reference cycle preventing Release from reaching 0.
-    let mut state_is_self = false;
-    let mut retained_state = 0usize;
-    if !punk_state.is_null() {
-        let mut state_unk: *mut c_void = std::ptr::null_mut();
-        if com_call_qi(punk_state, &IID_IUnknown, &mut state_unk) == S_OK && !state_unk.is_null() {
-            let same = state_unk as usize == base_addr;
-            com_call_release(state_unk);
-            if same {
-                state_is_self = true;
-            } else {
-                com_call_add_ref(punk_state);
-                retained_state = punk_state as usize;
-            }
-        } else {
-            com_call_add_ref(punk_state);
-            retained_state = punk_state as usize;
-        }
+    // IMFAsyncResult must return exactly the state interface passed in.
+    // Any of our embedded interfaces lives as long as the sample and an
+    // extra reference here would prevent the last Release from firing.
+    // Retain independent objects, including external COM tear-offs.
+    let state = punk_state as usize;
+    let state_is_self = state == base_addr
+        || state == this
+        || (!obj.vtbl_desired.is_null() && state == base_addr + OFFSET_DESIRED);
+    if !punk_state.is_null() && !state_is_self {
+        com_call_add_ref(punk_state);
     }
     let new_alloc = TrackedAllocator {
         callback: p_sample_allocator as usize,
-        state: retained_state,
+        state,
         state_is_self,
     };
 
     let rejected = {
         let mut extra = obj.evr.lock().unwrap_or_else(|e| e.into_inner());
-        if extra.allocator.is_some() {
+        if extra.allocator.is_some() || extra.lease.is_some() {
             Some(new_alloc)
         } else {
             extra.allocator = Some(new_alloc);
@@ -389,6 +389,38 @@ fn tracked_vtable() -> &'static [usize; 4] {
     })
 }
 
+pub unsafe extern "win64" fn MFCreateVideoSampleAllocator(
+    riid: *const Guid,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    crate::misc::mfplat::video_formats::create_allocator(riid, out, false)
+}
+
+// EVR exposes IMFDesiredSample. The MFplat tracked sample has the same
+// lifetime and IMFSample implementation, but omits this optional interface.
+pub(crate) fn new_video_sample(expose_desired: bool) -> ComPtr {
+    let obj = Box::new(VideoSampleObj {
+        base: SampleObj::new_with_vtable(vsample_primary_vtable().as_ptr()),
+        vtbl_desired: if expose_desired {
+            desired_vtable().as_ptr()
+        } else {
+            std::ptr::null()
+        },
+        vtbl_tracked: tracked_vtable().as_ptr(),
+        evr: Mutex::new(VideoSampleExtra::default()),
+    });
+    // Box always returns a non-null, initially owned COM reference.
+    unsafe { ComPtr::from_raw(Box::into_raw(obj).cast()).unwrap() }
+}
+
+/// The allocator exclusively owns a sample returned by new_video_sample.
+pub(crate) unsafe fn attach_sample_lease(sample: *mut c_void, lease: SampleLease) {
+    let obj = &*sample.cast::<VideoSampleObj>();
+    let mut extra = obj.evr.lock().unwrap_or_else(|e| e.into_inner());
+    debug_assert!(extra.lease.is_none() && extra.allocator.is_none());
+    extra.lease = Some(lease);
+}
+
 /// `HRESULT MFCreateVideoSampleFromSurface(IUnknown *pUnkSurface, IMFSample **ppSample)`
 pub unsafe extern "win64" fn MFCreateVideoSampleFromSurface(
     p_unk_surface: *mut c_void,
@@ -410,7 +442,9 @@ pub unsafe extern "win64" fn MFCreateVideoSampleFromSurface(
             FALSE,
             &mut surf_buf,
         );
-        if hr < 0 {
+        // Probe a different surface family only if this interface is
+        // absent. In particular, preserve IDXGISurface::GetDesc failures.
+        if hr == E_NOINTERFACE {
             hr = MFCreateDXGISurfaceBuffer(
                 &IID_ID3D11Texture2D,
                 p_unk_surface,
@@ -419,7 +453,18 @@ pub unsafe extern "win64" fn MFCreateVideoSampleFromSurface(
                 &mut surf_buf,
             );
         }
-        if hr < 0 {
+        if hr == E_NOINTERFACE {
+            // A D3D9 surface has its own pitched LockRect contract. A
+            // failed descriptor or unsupported pixel format must propagate
+            // instead of falling through to an untyped DXGI wrapper.
+            hr = crate::misc::mfplat::video_formats::MFCreateDXSurfaceBuffer(
+                &crate::misc::d3d9::IID_IDirect3DSurface9,
+                p_unk_surface,
+                FALSE,
+                &mut surf_buf,
+            );
+        }
+        if hr == E_NOINTERFACE {
             hr = MFCreateDXGISurfaceBuffer(
                 &IID_IUnknown,
                 p_unk_surface,
@@ -433,13 +478,7 @@ pub unsafe extern "win64" fn MFCreateVideoSampleFromSurface(
         }
     }
 
-    let obj = Box::new(VideoSampleObj {
-        base: SampleObj::new_with_vtable(vsample_primary_vtable().as_ptr()),
-        vtbl_desired: desired_vtable().as_ptr(),
-        vtbl_tracked: tracked_vtable().as_ptr(),
-        evr: Mutex::new(VideoSampleExtra::default()),
-    });
-    let sample_ptr = Box::into_raw(obj) as *mut c_void;
+    let sample_ptr = new_video_sample(true).into_raw();
 
     if !surf_buf.is_null() {
         // IMFSample::AddBuffer is vtable slot 42.
@@ -3329,6 +3368,133 @@ pub unsafe extern "win64" fn MFConvertColorInfoToDXVA(
     S_OK
 }
 
+/// Only the six color fields are inputs to this conversion. In particular
+/// the low DXVA byte is a sample format and must not replace InterlaceMode.
+pub unsafe extern "win64" fn MFConvertColorInfoFromDXVA(format: *mut u8, dxva: u32) -> HRESULT {
+    if format.is_null() {
+        return E_POINTER;
+    }
+    let out = format.cast::<VideoFormat>();
+    std::ptr::addr_of_mut!((*out).chroma).write_unaligned((dxva >> 8) & 0xf);
+    std::ptr::addr_of_mut!((*out).nominal_range).write_unaligned((dxva >> 12) & 0x7);
+    std::ptr::addr_of_mut!((*out).matrix).write_unaligned((dxva >> 15) & 0x7);
+    std::ptr::addr_of_mut!((*out).lighting).write_unaligned((dxva >> 18) & 0xf);
+    std::ptr::addr_of_mut!((*out).primaries).write_unaligned((dxva >> 22) & 0x1f);
+    std::ptr::addr_of_mut!((*out).transfer).write_unaligned(dxva >> 27);
+    S_OK
+}
+
+pub unsafe extern "win64" fn MFGetUncompressedVideoFormat(format: *const u8) -> u32 {
+    use crate::misc::mfplat::format_helpers::is_uncompressed_video_format;
+    if format.is_null() {
+        return 0;
+    }
+    let subtype = std::ptr::addr_of!((*format.cast::<VideoFormat>()).subtype).read_unaligned();
+    if is_uncompressed_video_format(&subtype) {
+        subtype.d1
+    } else {
+        0 // D3DFMT_UNKNOWN, including compressed FOURCCs
+    }
+}
+
+// Convert using integer rounding so this operation is independent of the
+// host rounding mode and of flush-to-zero settings. Preserve NaN payloads
+// where representable and never narrow a NaN to infinity.
+fn to_fp16(value: f32) -> u16 {
+    let bits = value.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exponent = (bits >> 23) & 0xff;
+    let fraction = bits & 0x007f_ffff;
+    let (mantissa, shift) = match exponent {
+        255 if fraction != 0 => return sign | 0x7c00 | ((fraction >> 13) as u16).max(1),
+        143.. => return sign | 0x7c00,
+        113..=142 => (((exponent - 112) << 23) | fraction, 13),
+        102..=112 => (0x0080_0000 | fraction, 126 - exponent),
+        _ => return sign,
+    };
+    // Round to nearest, ties to even. Carry into the exponent is intentional.
+    let half = 1 << (shift - 1);
+    let retained = mantissa >> shift;
+    let discarded = mantissa & ((half << 1) - 1);
+    let up = discarded > half || (discarded == half && retained & 1 != 0);
+    sign | (retained as u16 + u16::from(up))
+}
+
+pub unsafe extern "win64" fn MFConvertFromFP16Array(
+    dst: *mut f32,
+    src: *const u16,
+    count: u32,
+) -> HRESULT {
+    if dst.is_null() || src.is_null() {
+        return E_POINTER;
+    }
+    let count = count as usize;
+    if (dst as usize).checked_add(4 * count).is_none()
+        || (src as usize).checked_add(2 * count).is_none()
+    {
+        return E_INVALIDARG;
+    }
+    // Each output gains two bytes on the corresponding source. Convert
+    // towards the crossing point from both ends to support overlapping arrays.
+    let split = ((src as usize).saturating_sub(dst as usize) / 2).min(count);
+    for i in (0..split).chain((split..count).rev()) {
+        let value = crate::d3d11::sm5::f16_to_f32(src.add(i).read_unaligned());
+        dst.add(i).write_unaligned(value);
+    }
+    S_OK
+}
+
+pub unsafe extern "win64" fn MFConvertToFP16Array(
+    dst: *mut u16,
+    src: *const f32,
+    count: u32,
+) -> HRESULT {
+    if dst.is_null() || src.is_null() {
+        return E_POINTER;
+    }
+    let count = count as usize;
+    if (dst as usize).checked_add(2 * count).is_none()
+        || (src as usize).checked_add(4 * count).is_none()
+    {
+        return E_INVALIDARG;
+    }
+    // Narrowing is the reverse case. Convert away from the crossing point.
+    let split = (dst as usize).saturating_sub(src as usize).div_ceil(2).min(count);
+    for i in (0..split).rev().chain(split..count) {
+        dst.add(i).write_unaligned(to_fp16(src.add(i).read_unaligned()));
+    }
+    S_OK
+}
+
+pub unsafe extern "win64" fn MFCreateVideoMediaTypeFromVideoInfoHeader2(
+    header: *const u8,
+    size: u32,
+    flags: u64,
+    subtype: *const Guid,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    crate::misc::mfplat::format_helpers::create_video_type_from_header2(
+        header, size, flags, subtype, out,
+    )
+}
+
+// The SDK reserves all nine arguments and specifies unconditional E_FAIL
+// for this legacy API. Only the Ex version takes a bitmap buffer size.
+// https://learn.microsoft.com/windows/win32/api/mfapi/nf-mfapi-mfcreatevideomediatypefrombitmapinfoheader
+pub unsafe extern "win64" fn MFCreateVideoMediaTypeFromBitMapInfoHeader(
+    _bitmap: *const u8,
+    _aspect_x: u32,
+    _aspect_y: u32,
+    _interlace: u32,
+    _flags: u64,
+    _fps_numerator: u64,
+    _fps_denominator: u64,
+    _bitrate: u32,
+    _out: *mut *mut c_void,
+) -> HRESULT {
+    crate::types::E_FAIL
+}
+
 /// `BOOL MFIsFormatYUV(DWORD Format)` (`evr.dll`).
 pub unsafe extern "win64" fn MFIsFormatYUV(format: u32) -> crate::types::BOOL {
     if crate::misc::mfplat::format_helpers::is_yuv_fourcc(format) {
@@ -3442,10 +3608,143 @@ mod tests {
     }
 
     #[test]
+    fn fp16_arrays_convert_unaligned_overlapping_and_special_values() {
+        unsafe {
+            let input = [
+                0x0000, 0x8000, 0x0001, 0x0400, 0x3c00, 0xc000, 0x7bff, 0xfc00, 0x7e00,
+            ];
+            let expected = [
+                0.0, -0.0, 2.0f32.powi(-24), 2.0f32.powi(-14), 1.0, -2.0, 65504.0,
+                f32::NEG_INFINITY, f32::NAN,
+            ];
+            let n = input.len() as u32;
+            // Check every relative byte offset, including the empty overlap
+            // at each end. Keep both conversions away from the guard bytes.
+            for half_start in 1..=55 {
+                let mut storage = [0xccu8; 74];
+                let fp32 = storage.as_mut_ptr().add(19).cast::<f32>();
+                let fp16 = storage.as_mut_ptr().add(half_start).cast::<u16>();
+                for (i, value) in input.iter().enumerate() {
+                    fp16.add(i).write_unaligned(*value);
+                }
+                assert_eq!(MFConvertFromFP16Array(fp32, fp16, n), S_OK);
+                for (i, value) in expected.iter().enumerate() {
+                    assert_eq!(fp32.add(i).read_unaligned().to_bits(), value.to_bits());
+                }
+                assert_eq!(MFConvertToFP16Array(fp16, fp32, n), S_OK);
+                for (i, value) in input.iter().enumerate() {
+                    assert_eq!(fp16.add(i).read_unaligned(), *value);
+                }
+                assert_eq!((storage[0], storage[73]), (0xcc, 0xcc));
+            }
+            let mut out = 0xffff;
+            assert_eq!(MFConvertToFP16Array(&mut out, expected.as_ptr(), 0), S_OK);
+            assert_eq!(MFConvertToFP16Array(&mut out, std::ptr::null(), 1), E_POINTER);
+            assert_eq!(out, 0xffff);
+            assert_eq!(
+                MFConvertFromFP16Array(std::ptr::null_mut(), input.as_ptr(), n),
+                E_POINTER
+            );
+        }
+    }
+
+    #[test]
+    fn fp16_rounds_ties_to_even_and_preserves_representable_values() {
+        assert_eq!(to_fp16(2.0f32.powi(-25)), 0);
+        assert_eq!(to_fp16(3.0 * 2.0f32.powi(-25)), 2);
+        assert_eq!(to_fp16(1.0 + 1.0 / 2048.0), 0x3c00);
+        assert_eq!(to_fp16(1.0 + 3.0 / 2048.0), 0x3c02);
+        assert_eq!(to_fp16(-65520.0), 0xfc00);
+        assert_ne!(to_fp16(f32::from_bits(0x7f80_0001)) & 0x3ff, 0);
+        for value in 0..=u16::MAX {
+            assert_eq!(to_fp16(crate::d3d11::sm5::f16_to_f32(value)), value);
+        }
+    }
+
+    #[test]
+    fn dxva_unpack_preserves_all_non_color_fields_and_ignores_sample_byte() {
+        unsafe {
+            let mut bytes = [0x5au8; 178];
+            let format = bytes.as_mut_ptr().add(1);
+            assert_eq!(MFConvertColorInfoFromDXVA(std::ptr::null_mut(), 0), E_POINTER);
+            assert_eq!(MFConvertColorInfoFromDXVA(format, 0xf9b2_b5ff), S_OK);
+            for (i, byte) in bytes.iter().enumerate() {
+                if !matches!(i, 25..=28 | 33..=48 | 57..=60) {
+                    assert_eq!(*byte, 0x5a, "non-color byte {i}");
+                }
+            }
+            let mut packed = 0;
+            assert_eq!(MFConvertColorInfoToDXVA(&mut packed, format), S_OK);
+            assert_eq!(packed, 0xf9b2_b55a);
+        }
+    }
+
+    #[test]
+    fn uncompressed_format_rejects_codec_and_foreign_guids() {
+        unsafe {
+            let mut bytes = [0u8; 177];
+            let format = bytes.as_mut_ptr().add(1);
+            assert_eq!(MFGetUncompressedVideoFormat(std::ptr::null()), 0);
+            for (surface, expected) in [
+                (0, 22),
+                (u32::from_le_bytes(*b"NV12"), u32::from_le_bytes(*b"NV12")),
+                (u32::from_le_bytes(*b"P016"), u32::from_le_bytes(*b"P016")),
+                (u32::from_le_bytes(*b"Y410"), u32::from_le_bytes(*b"Y410")),
+                (u32::from_le_bytes(*b"v210"), u32::from_le_bytes(*b"v210")),
+                (u32::from_le_bytes(*b"H264"), 0),
+            ] {
+                assert_eq!(MFInitVideoFormat_RGB(format, 16, 9, surface), S_OK);
+                assert_eq!(MFGetUncompressedVideoFormat(format), expected);
+                format.add(127).write(0xff);
+                assert_eq!(MFGetUncompressedVideoFormat(format), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_bitmap_entry_is_reserved_even_with_non_null_arguments() {
+        unsafe {
+            let mut output = std::ptr::dangling_mut::<c_void>();
+            assert_eq!(
+                MFCreateVideoMediaTypeFromBitMapInfoHeader(
+                    [0u8; 40].as_ptr(), 1, 1, 2, 0, 25, 1, 0, &mut output
+                ),
+                crate::types::E_FAIL
+            );
+            assert_eq!(output, std::ptr::dangling_mut());
+        }
+    }
+
+    #[test]
+    fn video_allocator_factories_resolve_only_their_dll_and_interface_family() {
+        use crate::misc::mfplat::video_formats::MFCreateVideoSampleAllocatorEx;
+        type Factory = unsafe extern "win64" fn(*const Guid, *mut *mut c_void) -> HRESULT;
+        let classic: Factory = MFCreateVideoSampleAllocator;
+        let extended: Factory = MFCreateVideoSampleAllocatorEx;
+        assert_eq!(
+            crate::lookup("evr.dll", "MFCreateVideoSampleAllocator"),
+            Some(classic as *const ())
+        );
+        assert_eq!(
+            crate::lookup("mfplat.dll", "MFCreateVideoSampleAllocatorEx"),
+            Some(extended as *const ())
+        );
+        assert_eq!(crate::lookup("evr.dll", "MFCreateVideoSampleAllocatorEx"), None);
+        assert_eq!(crate::lookup("mfplat.dll", "MFCreateVideoSampleAllocator"), None);
+    }
+
+    #[test]
     fn video_format_helpers_resolve_from_both_dlls() {
         for name in [
+            "MFConvertColorInfoFromDXVA",
+            "MFConvertFromFP16Array",
+            "MFConvertToFP16Array",
+            "MFGetUncompressedVideoFormat",
+            "MFCreateVideoMediaTypeFromVideoInfoHeader2",
+            "MFCreateVideoMediaTypeFromBitMapInfoHeader",
             "MFConvertColorInfoToDXVA",
             "MFInitVideoFormat_RGB",
+            "MFCreateDXSurfaceBuffer",
             "MFCreateVideoMediaType",
             "MFCreateVideoMediaTypeFromSubtype",
             "MFCreateVideoMediaTypeFromVideoInfoHeader",
@@ -3625,7 +3924,10 @@ mod tests {
             let recycled_sample = recycled_obj as *mut c_void;
             let mut tracked2: *mut c_void = std::ptr::null_mut();
             assert_eq!(com_call_qi(recycled_sample, &IID_IMFTrackedSample, &mut tracked2), S_OK);
-            assert_eq!(set_alloc(tracked2, cb2, recycled_sample), S_OK);
+            // A tracked interface has different method slots from IMFSample.
+            // GetStateNoAddRef must preserve it even when both share IUnknown.
+            assert_ne!(tracked2, recycled_sample);
+            assert_eq!(set_alloc(tracked2, cb2, tracked2), S_OK);
             com_call_release(tracked2);
             // Release our recycled reference; once the work queue also releases `ar`, refcount
             // reaches 0 and `cb2` receives the sample.
@@ -3644,7 +3946,7 @@ mod tests {
                 g.take().unwrap()
             };
             assert_eq!(recycled_obj2, expected_sample);
-            assert_eq!(got_state2, expected_sample);
+            assert_eq!(got_state2, tracked2 as usize);
             com_call_release(recycled_obj2 as *mut c_void);
             com_call_release(cb2);
             com_call_release(cb);
@@ -3732,6 +4034,9 @@ mod tests {
             assert_eq!(MFIsFormatYUV(make_fourcc(b'Y', b'V', b'1', b'2')), TRUE);
             assert_eq!(MFIsFormatYUV(make_fourcc(b'I', b'4', b'2', b'0')), TRUE);
             assert_eq!(MFIsFormatYUV(make_fourcc(b'P', b'0', b'1', b'0')), TRUE);
+            assert_eq!(MFIsFormatYUV(u32::from_le_bytes(*b"Y210")), TRUE);
+            assert_eq!(MFIsFormatYUV(u32::from_le_bytes(*b"Y216")), TRUE);
+            assert_eq!(MFIsFormatYUV(u32::from_le_bytes(*b"Y410")), FALSE);
             assert_eq!(MFIsFormatYUV(D3DFMT_R8G8B8), FALSE);
             assert_eq!(MFIsFormatYUV(D3DFMT_X8R8G8B8), FALSE);
             assert_eq!(MFIsFormatYUV(D3DFMT_A8R8G8B8), FALSE);

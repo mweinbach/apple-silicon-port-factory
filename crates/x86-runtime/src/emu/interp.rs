@@ -84,9 +84,10 @@ unsafe fn apply_resumed_context(cpu: &mut Cpu, ctx: &win32_rt::unwind::Context) 
     }
     cpu.rip = ctx.rip;
     cpu.set_rflags(ctx.eflags);
-    if ctx.mx_csr != 0 {
-        cpu.jx.mxcsr = ctx.mx_csr & 0xFFFF;
-        super::apply_guest_mxcsr_hw(cpu.jx.mxcsr);
+    if let Some(mxcsr) = super::eh::resumed_mxcsr(ctx) {
+        cpu.jx.mxcsr = mxcsr;
+        win32_rt::ucrt::runtime::set_guest_mxcsr(mxcsr);
+        super::apply_guest_mxcsr_hw(mxcsr);
     }
     cpu.last_bits.fill(64);
 }

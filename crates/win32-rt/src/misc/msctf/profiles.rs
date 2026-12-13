@@ -2055,15 +2055,26 @@ unsafe extern "win64" fn lbm_get_thread_marshal_interface(
 
 unsafe extern "win64" fn lbm_get_thread_item_mgr(
     _this: *mut LangBarMgrObj,
-    _dw_thread_id: u32,
+    dw_thread_id: u32,
     pplbie: *mut *mut c_void,
     pdw_threadid: *mut u32,
 ) -> HRESULT {
-    write_null_out(pplbie);
-    if !pdw_threadid.is_null() {
-        std::ptr::write_unaligned(pdw_threadid, current_tid());
+    if !valid_output(pplbie) || (!pdw_threadid.is_null() && !valid_output(pdw_threadid)) {
+        return E_INVALIDARG;
     }
-    E_NOTIMPL
+    write_null_out(pplbie);
+    let tid = current_tid();
+    if dw_thread_id != 0 && dw_thread_id != tid {
+        // The manager and all item callbacks belong to the target STA. Never
+        // return a raw manager from a different apartment to this caller.
+        log::warn!("ITfLangBarMgr::GetThreadLangBarItemMgr: no proxy from thread {tid} to {dw_thread_id}");
+        return E_NOTIMPL;
+    }
+    let hr = super::TF_CreateLangBarItemMgr(pplbie);
+    if hr >= 0 && !pdw_threadid.is_null() {
+        std::ptr::write_unaligned(pdw_threadid, tid);
+    }
+    hr
 }
 
 unsafe extern "win64" fn lbm_get_input_processor_profiles(

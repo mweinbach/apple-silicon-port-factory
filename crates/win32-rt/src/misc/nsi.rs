@@ -2,15 +2,58 @@
 //! `nsi.dll`: Network Store Interface (NSI) table queries backing Windows NDIS,
 //! IPv4, IPv6, TCP, and UDP enumeration/parameter lookups on top of POSIX
 //! `getifaddrs()` and Darwin `PF_ROUTE` `sysctl()` routing tables.
+//!
+//! Additional table and notification contracts adapted from Wine 12.0-rc2
+//! dlls/nsi/nsi.c and include/wine/nsi.h. Copyright (C) 2021 Huw Davies.
+//! These portions are licensed under LGPL-2.1-or-later.
 
 use crate::types::{DWORD, GUID, HANDLE, LPVOID, WORD};
-use std::collections::BTreeSet;
-use std::ffi::{c_void, CStr};
+use std::ffi::c_void;
 use std::mem::{offset_of, size_of};
-use std::sync::{Mutex, OnceLock};
+
+mod changes;
+mod endpoints;
+pub(super) mod interfaces;
+mod monitor;
+mod neighbours;
+mod notify;
+pub(super) mod routes;
+mod stats;
+
+pub(super) use changes::{
+    change_snapshot, local_routes, ChangeKey, ChangeSnapshot, ChangeTable, ChangeTarget, LocalRoute,
+};
+use interfaces::{try_enumerate_host_interfaces, HostInterface};
+pub(super) use monitor::{subscribe as watch_changes, Subscription as ChangeWatch};
+pub(crate) use monitor::{watch_network_locations, NetworkLocationWatch};
 
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[];
+
+// Winsock's address-list query exposes addresses and scope IDs, without
+// prefix lengths, interface metrics or link counters. Keep only a keyed
+// digest between polls and ignore changes in enumeration order.
+fn unicast_digest(snapshot: &ChangeSnapshot) -> u64 {
+    let mut addresses: Vec<_> = snapshot
+        .keys()
+        .filter_map(|key| match key.target {
+            ChangeTarget::Address(address, scope) => Some((address, scope)),
+            _ => None,
+        })
+        .collect();
+    addresses.sort_unstable();
+    monitor::fingerprint(&addresses)
+}
+
+pub(super) fn address_fingerprint(family: u16) -> Result<u64, u32> {
+    change_snapshot(ChangeTable::Unicast, family).map(|snapshot| unicast_digest(&snapshot))
+}
+
+// Route keys include the prefix, egress interface, next hop and metric.
+// A failed routing dump leaves the caller's prior digest intact.
+pub(super) fn route_fingerprint(family: u16) -> Result<u64, u32> {
+    change_snapshot(ChangeTable::Routes, family).map(|snapshot| monitor::fingerprint(&snapshot))
+}
 
 // ---------------------------------------------------------------------------
 // Win32 error codes & NSI constants (wine/nsi.h, netiodef.h, ifdef.h, nldef.h)
@@ -60,11 +103,11 @@ pub const IF_MAX_PHYS_ADDRESS_LENGTH: usize = 32;
 pub const SCOPE_LEVEL_COUNT: usize = 16;
 
 // Interface types (ipifcons.h)
-const IF_TYPE_OTHER: u32 = 1;
-const IF_TYPE_ETHERNET_CSMACD: u32 = 6;
-const IF_TYPE_PPP: u32 = 23;
-const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
-const IF_TYPE_IEEE80211: u32 = 71;
+pub(super) const IF_TYPE_OTHER: u32 = 1;
+pub(super) const IF_TYPE_ETHERNET_CSMACD: u32 = 6;
+pub(super) const IF_TYPE_PPP: u32 = 23;
+pub(super) const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
+pub(super) const IF_TYPE_IEEE80211: u32 = 71;
 
 // Admin / oper / media / access / connection enums (ifdef.h)
 const NET_IF_ADMIN_STATUS_UP: u32 = 1;
@@ -75,6 +118,7 @@ const MEDIA_CONNECT_STATE_CONNECTED: u32 = 1;
 const MEDIA_CONNECT_STATE_DISCONNECTED: u32 = 2;
 const NET_IF_ACCESS_LOOPBACK: u32 = 1;
 const NET_IF_ACCESS_BROADCAST: u32 = 2;
+const NET_IF_ACCESS_POINT_TO_POINT: u32 = 3;
 const NET_IF_CONNECTION_DEDICATED: u32 = 1;
 
 // NLDEF enums (nldef.h)
@@ -467,7 +511,7 @@ pub struct NsiIpv6NeighbourKey {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub struct NsiIpNeighbourRw {
     pub phys_addr: [u8; IF_MAX_PHYS_ADDRESS_LENGTH],
 }
@@ -672,70 +716,6 @@ pub struct NsiUdpEndpointStatic {
 // Host network snapshot (POSIX getifaddrs + Darwin sysctl routes)
 // ---------------------------------------------------------------------------
 
-#[derive(Clone)]
-struct HostV4Addr {
-    addr: [u8; 4],
-    mask: [u8; 4],
-    prefix_len: u8,
-}
-
-#[derive(Clone)]
-struct HostV6Addr {
-    addr: [u8; 16],
-    scope_id: u32,
-    prefix_len: u8,
-}
-
-#[derive(Clone)]
-struct HostIface {
-    name: String,
-    index: u32,
-    luid: u64,
-    if_guid: GUID,
-    network_guid: GUID,
-    flags: u32,
-    mac: [u8; IF_MAX_PHYS_ADDRESS_LENGTH],
-    mac_len: usize,
-    if_type: u32,
-    mtu: u32,
-    ipv4: Vec<HostV4Addr>,
-    ipv6: Vec<HostV6Addr>,
-}
-
-impl HostIface {
-    fn is_up(&self) -> bool {
-        (self.flags & (libc::IFF_UP as u32)) != 0
-    }
-
-    fn is_loopback(&self) -> bool {
-        (self.flags & (libc::IFF_LOOPBACK as u32)) != 0 || self.if_type == IF_TYPE_SOFTWARE_LOOPBACK
-    }
-}
-
-#[derive(Clone)]
-struct HostV4Route {
-    prefix: [u8; 4],
-    prefix_len: u8,
-    next_hop: [u8; 4],
-    if_index: u32,
-    luid: u64,
-    is_gateway: bool,
-    is_loopback: bool,
-    metric: u32,
-}
-
-#[derive(Clone)]
-struct HostV6Route {
-    prefix: [u8; 16],
-    prefix_len: u8,
-    next_hop: [u8; 16],
-    if_index: u32,
-    luid: u64,
-    is_gateway: bool,
-    is_loopback: bool,
-    metric: u32,
-}
-
 pub(super) fn make_luid(if_type: u32, if_index: u32) -> u64 {
     ((if_type as u64) << 48) | (((if_index as u64) & 0x00FF_FFFF) << 24)
 }
@@ -743,6 +723,10 @@ pub(super) fn make_luid(if_type: u32, if_index: u32) -> u64 {
 // Share NSI identities with the corresponding IP Helper conversion APIs.
 pub(super) fn if_guid(name: &str, index: u32) -> GUID {
     deterministic_guid(0x4946_4755, name, index)
+}
+
+pub(super) fn network_guid(name: &str, index: u32) -> GUID {
+    deterministic_guid(0x4E45_5447, name, index)
 }
 
 fn deterministic_guid(tag: u32, name: &str, index: u32) -> GUID {
@@ -774,185 +758,23 @@ fn deterministic_guid(tag: u32, name: &str, index: u32) -> GUID {
     }
 }
 
-fn classify_if_type(flags: u32, sdl_type: u8, mac_len: usize) -> u32 {
-    if (flags & (libc::IFF_LOOPBACK as u32)) != 0 || sdl_type == 24 {
-        IF_TYPE_SOFTWARE_LOOPBACK
-    } else if (flags & (libc::IFF_POINTOPOINT as u32)) != 0 || sdl_type == 23 {
-        IF_TYPE_PPP
-    } else if sdl_type == 71 {
-        IF_TYPE_IEEE80211
-    } else if sdl_type == 6 || mac_len == 6 {
-        IF_TYPE_ETHERNET_CSMACD
-    } else {
-        IF_TYPE_OTHER
-    }
-}
+pub(super) const DARWIN_RT_MSGHDR_LEN: usize = 92;
+pub(super) const DARWIN_RTM_VERSION: u8 = 5;
+pub(super) const DARWIN_RTF_UP: i32 = 0x1;
+pub(super) const DARWIN_RTF_GATEWAY: i32 = 0x2;
+pub(super) const DARWIN_RTF_HOST: i32 = 0x4;
+pub(super) const DARWIN_RTF_REJECT: i32 = 0x8;
+pub(super) const DARWIN_RTF_BLACKHOLE: i32 = 0x1000;
+pub(super) const DARWIN_RTF_WASCLONED: i32 = 0x2_0000;
+pub(super) const DARWIN_RTF_IFSCOPE: i32 = 0x100_0000;
+pub(super) const DARWIN_RTA_DST: i32 = 0x1;
+pub(super) const DARWIN_RTA_GATEWAY: i32 = 0x2;
+pub(super) const DARWIN_RTA_NETMASK: i32 = 0x4;
+pub(super) const DARWIN_AF_INET: u8 = 2;
+pub(super) const DARWIN_AF_LINK: u8 = 18;
+pub(super) const DARWIN_AF_INET6: u8 = 30;
 
-fn enumerate_host_ifaces() -> Vec<HostIface> {
-    let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
-    let rc = unsafe { libc::getifaddrs(&mut head) };
-    if rc != 0 || head.is_null() {
-        return Vec::new();
-    }
-
-    let mut ifaces: Vec<HostIface> = Vec::new();
-    let mut cur = head;
-    while !cur.is_null() {
-        unsafe {
-            let ifa = &*cur;
-            if !ifa.ifa_name.is_null() {
-                let name = CStr::from_ptr(ifa.ifa_name).to_string_lossy().into_owned();
-                let flags = ifa.ifa_flags;
-                let pos = if let Some(p) = ifaces.iter().position(|x| x.name == name) {
-                    ifaces[p].flags |= flags;
-                    p
-                } else {
-                    let os_idx = libc::if_nametoindex(ifa.ifa_name);
-                    let if_type = classify_if_type(flags, 0, 0);
-                    let mtu = if if_type == IF_TYPE_SOFTWARE_LOOPBACK {
-                        16384
-                    } else {
-                        1500
-                    };
-                    ifaces.push(HostIface {
-                        name: name.clone(),
-                        index: os_idx,
-                        luid: 0,
-                        if_guid: GUID::new(0, 0, 0, [0; 8]),
-                        network_guid: GUID::new(0, 0, 0, [0; 8]),
-                        flags,
-                        mac: [0u8; IF_MAX_PHYS_ADDRESS_LENGTH],
-                        mac_len: 0,
-                        if_type,
-                        mtu,
-                        ipv4: Vec::new(),
-                        ipv6: Vec::new(),
-                    });
-                    ifaces.len() - 1
-                };
-
-                if !ifa.ifa_addr.is_null() {
-                    let sa = ifa.ifa_addr as *const u8;
-                    let sa_len = (*ifa.ifa_addr).sa_len as usize;
-                    let family = (*ifa.ifa_addr).sa_family as i32;
-
-                    if family == libc::AF_LINK && sa_len >= 8 {
-                        let sdl_index = std::ptr::read_unaligned(sa.add(2) as *const u16) as u32;
-                        let sdl_type = std::ptr::read_unaligned(sa.add(4));
-                        let sdl_nlen = std::ptr::read_unaligned(sa.add(5)) as usize;
-                        let sdl_alen = std::ptr::read_unaligned(sa.add(6)) as usize;
-                        let iface = &mut ifaces[pos];
-                        if iface.index == 0 && sdl_index != 0 {
-                            iface.index = sdl_index;
-                        }
-                        if sdl_alen > 0 && 8 + sdl_nlen + sdl_alen <= sa_len {
-                            let copy_len = sdl_alen.min(IF_MAX_PHYS_ADDRESS_LENGTH);
-                            std::ptr::copy_nonoverlapping(
-                                sa.add(8 + sdl_nlen),
-                                iface.mac.as_mut_ptr(),
-                                copy_len,
-                            );
-                            iface.mac_len = copy_len;
-                        }
-                        iface.if_type = classify_if_type(iface.flags, sdl_type, iface.mac_len);
-                        iface.mtu = if iface.if_type == IF_TYPE_SOFTWARE_LOOPBACK {
-                            16384
-                        } else {
-                            1500
-                        };
-                    } else if family == libc::AF_INET && sa_len >= 8 {
-                        let mut addr = [0u8; 4];
-                        std::ptr::copy_nonoverlapping(sa.add(4), addr.as_mut_ptr(), 4);
-                        let mut mask = [0u8; 4];
-                        if !ifa.ifa_netmask.is_null() {
-                            let mlen = (*ifa.ifa_netmask).sa_len as usize;
-                            let avail = mlen.saturating_sub(4).min(4);
-                            if avail > 0 {
-                                std::ptr::copy_nonoverlapping(
-                                    (ifa.ifa_netmask as *const u8).add(4),
-                                    mask.as_mut_ptr(),
-                                    avail,
-                                );
-                            }
-                        }
-                        let prefix_len = u32::from_be_bytes(mask).leading_ones() as u8;
-                        ifaces[pos].ipv4.push(HostV4Addr {
-                            addr,
-                            mask,
-                            prefix_len,
-                        });
-                    } else if family == libc::AF_INET6 && sa_len >= 24 {
-                        let mut addr = [0u8; 16];
-                        std::ptr::copy_nonoverlapping(sa.add(8), addr.as_mut_ptr(), 16);
-                        let mut scope_id = if sa_len >= 28 {
-                            std::ptr::read_unaligned(sa.add(24) as *const u32)
-                        } else {
-                            0
-                        };
-                        if addr[0] == 0xFE && (addr[1] & 0xC0) == 0x80 {
-                            let embedded = u16::from_be_bytes([addr[2], addr[3]]) as u32;
-                            if scope_id == 0 && embedded != 0 {
-                                scope_id = embedded;
-                            }
-                            addr[2] = 0;
-                            addr[3] = 0;
-                        }
-                        let mut mask = [0u8; 16];
-                        if !ifa.ifa_netmask.is_null() {
-                            let mlen = (*ifa.ifa_netmask).sa_len as usize;
-                            let avail = mlen.saturating_sub(8).min(16);
-                            if avail > 0 {
-                                std::ptr::copy_nonoverlapping(
-                                    (ifa.ifa_netmask as *const u8).add(8),
-                                    mask.as_mut_ptr(),
-                                    avail,
-                                );
-                            }
-                        }
-                        let prefix_len: u8 = mask.iter().map(|b| b.count_ones() as u8).sum();
-                        ifaces[pos].ipv6.push(HostV6Addr {
-                            addr,
-                            scope_id,
-                            prefix_len,
-                        });
-                    }
-                }
-            }
-            cur = ifa.ifa_next;
-        }
-    }
-    unsafe {
-        libc::freeifaddrs(head);
-    }
-
-    for (i, iface) in ifaces.iter_mut().enumerate() {
-        if iface.index == 0 {
-            iface.index = (i + 1) as u32;
-        }
-        iface.luid = make_luid(iface.if_type, iface.index);
-        iface.if_guid = if_guid(&iface.name, iface.index);
-        iface.network_guid = deterministic_guid(0x4E45_5447, &iface.name, iface.index);
-    }
-    ifaces
-}
-
-const DARWIN_RT_MSGHDR_LEN: usize = 92;
-const DARWIN_RTM_VERSION: u8 = 5;
-const DARWIN_RTF_UP: i32 = 0x1;
-const DARWIN_RTF_GATEWAY: i32 = 0x2;
-const DARWIN_RTF_HOST: i32 = 0x4;
-const DARWIN_RTF_REJECT: i32 = 0x8;
-const DARWIN_RTF_BLACKHOLE: i32 = 0x1000;
-const DARWIN_RTF_WASCLONED: i32 = 0x2_0000;
-const DARWIN_RTF_IFSCOPE: i32 = 0x100_0000;
-const DARWIN_RTA_DST: i32 = 0x1;
-const DARWIN_RTA_GATEWAY: i32 = 0x2;
-const DARWIN_RTA_NETMASK: i32 = 0x4;
-const DARWIN_AF_INET: u8 = 2;
-const DARWIN_AF_LINK: u8 = 18;
-const DARWIN_AF_INET6: u8 = 30;
-
-fn darwin_sa_step(sa_len: u8) -> usize {
+pub(super) fn darwin_sa_step(sa_len: u8) -> usize {
     let n = sa_len as usize;
     if n == 0 {
         4
@@ -961,13 +783,17 @@ fn darwin_sa_step(sa_len: u8) -> usize {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "ios"))]
-fn sysctl_rt_dump(af: libc::c_int) -> Option<Vec<u8>> {
-    const CTL_NET: libc::c_int = 4;
-    const PF_ROUTE: libc::c_int = 17;
-    const NET_RT_DUMP: libc::c_int = 1;
+fn sysctl_rt_query(af: i32, operation: i32, flags: i32) -> Result<Vec<u8>, u32> {
+    sysctl_query([libc::CTL_NET, libc::PF_ROUTE, 0, af, operation, flags])
+}
 
-    let mut mib: [libc::c_int; 6] = [CTL_NET, PF_ROUTE, 0, af, NET_RT_DUMP, 0];
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn sysctl_query<const N: usize>(mut mib: [i32; N]) -> Result<Vec<u8>, u32> {
+    sysctl_query_limited(&mut mib, usize::MAX)
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+fn sysctl_query_limited(mib: &mut [i32], limit: usize) -> Result<Vec<u8>, u32> {
     for _ in 0..3 {
         let mut needed: libc::size_t = 0;
         let rc = unsafe {
@@ -980,10 +806,19 @@ fn sysctl_rt_dump(af: libc::c_int) -> Option<Vec<u8>> {
                 0,
             )
         };
-        if rc != 0 || needed == 0 {
-            return None;
+        if rc != 0 {
+            return Err(crate::types::errno_to_win32(crate::types::last_errno()));
         }
-        let mut buf = vec![0u8; needed.saturating_add(needed / 4).max(1024)];
+        if needed == 0 {
+            return Ok(Vec::new());
+        }
+        if needed > limit {
+            return Err(ERROR_OUTOFMEMORY);
+        }
+        let capacity = needed.saturating_add(needed / 4).max(1024).min(limit);
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(capacity).map_err(|_| ERROR_OUTOFMEMORY)?;
+        buf.resize(capacity, 0u8);
         let mut actual = buf.len();
         let rc2 = unsafe {
             libc::sysctl(
@@ -996,273 +831,23 @@ fn sysctl_rt_dump(af: libc::c_int) -> Option<Vec<u8>> {
             )
         };
         if rc2 == 0 {
+            if actual > buf.len() {
+                return Err(crate::types::err::ERROR_INVALID_DATA);
+            }
             buf.truncate(actual);
-            return Some(buf);
+            return Ok(buf);
         }
         let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO);
         if errno != libc::ENOMEM {
-            return None;
+            return Err(crate::types::errno_to_win32(errno));
         }
     }
-    None
+    Err(ERROR_OUTOFMEMORY)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "ios")))]
-fn sysctl_rt_dump(_af: libc::c_int) -> Option<Vec<u8>> {
-    None
-}
-
-fn query_host_v4_routes(ifaces: &[HostIface]) -> Vec<HostV4Route> {
-    let mut rows = Vec::new();
-    if let Some(buf) = sysctl_rt_dump(DARWIN_AF_INET as libc::c_int) {
-        let mut off = 0usize;
-        while off + DARWIN_RT_MSGHDR_LEN <= buf.len() {
-            let msglen = u16::from_ne_bytes([buf[off], buf[off + 1]]) as usize;
-            if msglen < DARWIN_RT_MSGHDR_LEN || off + msglen > buf.len() {
-                break;
-            }
-            let version = buf[off + 2];
-            let if_index = u16::from_ne_bytes([buf[off + 4], buf[off + 5]]) as u32;
-            let flags = i32::from_ne_bytes([buf[off + 8], buf[off + 9], buf[off + 10], buf[off + 11]]);
-            let addrs = i32::from_ne_bytes([buf[off + 12], buf[off + 13], buf[off + 14], buf[off + 15]]);
-            let rec_start = off;
-            let rec_end = off + msglen;
-            off = rec_end;
-
-            if version != DARWIN_RTM_VERSION
-                || if_index == 0
-                || (flags & DARWIN_RTF_UP) == 0
-                || (flags & (DARWIN_RTF_REJECT | DARWIN_RTF_BLACKHOLE | DARWIN_RTF_WASCLONED | DARWIN_RTF_IFSCOPE)) != 0
-            {
-                continue;
-            }
-            let Some(iface) = ifaces.iter().find(|i| i.index == if_index) else {
-                continue;
-            };
-
-            let mut p = rec_start + DARWIN_RT_MSGHDR_LEN;
-            let mut sa_slices: [Option<&[u8]>; 8] = [None; 8];
-            for (i, slot) in sa_slices.iter_mut().enumerate() {
-                if (addrs & (1 << i)) != 0 {
-                    if p >= rec_end {
-                        break;
-                    }
-                    let sa_len = buf[p];
-                    let step = darwin_sa_step(sa_len);
-                    let avail_end = (p + (sa_len as usize).max(1)).min(rec_end);
-                    *slot = Some(&buf[p..avail_end]);
-                    p = p.saturating_add(step);
-                }
-            }
-            let Some(dst_sa) = sa_slices[0] else { continue };
-            if (addrs & DARWIN_RTA_DST) == 0 || dst_sa.len() < 8 || dst_sa[1] != DARWIN_AF_INET {
-                continue;
-            }
-            let prefix = [dst_sa[4], dst_sa[5], dst_sa[6], dst_sa[7]];
-            let mask = if (addrs & DARWIN_RTA_NETMASK) != 0 {
-                if let Some(m_sa) = sa_slices[2] {
-                    let raw_len = m_sa[0] as usize;
-                    let mut m = [0u8; 4];
-                    if raw_len > 4 {
-                        let avail = (raw_len - 4).min(4).min(m_sa.len().saturating_sub(4));
-                        if avail > 0 {
-                            m[..avail].copy_from_slice(&m_sa[4..4 + avail]);
-                        }
-                    }
-                    m
-                } else {
-                    continue;
-                }
-            } else if (flags & DARWIN_RTF_HOST) != 0 {
-                [255, 255, 255, 255]
-            } else if prefix == [0, 0, 0, 0] {
-                [0, 0, 0, 0]
-            } else {
-                continue;
-            };
-            let prefix_len = u32::from_be_bytes(mask).leading_ones() as u8;
-            let Some(gw_sa) = sa_slices[1] else { continue };
-            if (addrs & DARWIN_RTA_GATEWAY) == 0 || gw_sa.len() < 2 {
-                continue;
-            }
-            let is_gateway = (flags & DARWIN_RTF_GATEWAY) != 0;
-            let next_hop = if gw_sa[1] == DARWIN_AF_INET && gw_sa.len() >= 8 {
-                if is_gateway {
-                    [gw_sa[4], gw_sa[5], gw_sa[6], gw_sa[7]]
-                } else {
-                    [0, 0, 0, 0]
-                }
-            } else if gw_sa[1] == DARWIN_AF_LINK && !is_gateway {
-                [0, 0, 0, 0]
-            } else {
-                continue;
-            };
-
-            if !rows.iter().any(|r: &HostV4Route| {
-                r.prefix == prefix
-                    && r.prefix_len == prefix_len
-                    && r.next_hop == next_hop
-                    && r.if_index == if_index
-            }) {
-                rows.push(HostV4Route {
-                    prefix,
-                    prefix_len,
-                    next_hop,
-                    if_index,
-                    luid: iface.luid,
-                    is_gateway,
-                    is_loopback: iface.is_loopback(),
-                    metric: if iface.is_loopback() { 75 } else { 25 },
-                });
-            }
-        }
-    }
-    if rows.is_empty() {
-        // Portable fallback: synthesize on-link subnet routes from host interfaces.
-        for iface in ifaces {
-            for a in &iface.ipv4 {
-                let net = u32::from_be_bytes(a.addr) & u32::from_be_bytes(a.mask);
-                rows.push(HostV4Route {
-                    prefix: net.to_be_bytes(),
-                    prefix_len: a.prefix_len,
-                    next_hop: [0, 0, 0, 0],
-                    if_index: iface.index,
-                    luid: iface.luid,
-                    is_gateway: false,
-                    is_loopback: iface.is_loopback(),
-                    metric: if iface.is_loopback() { 75 } else { 25 },
-                });
-            }
-        }
-    }
-    rows
-}
-
-fn query_host_v6_routes(ifaces: &[HostIface]) -> Vec<HostV6Route> {
-    let mut rows = Vec::new();
-    if let Some(buf) = sysctl_rt_dump(DARWIN_AF_INET6 as libc::c_int) {
-        let mut off = 0usize;
-        while off + DARWIN_RT_MSGHDR_LEN <= buf.len() {
-            let msglen = u16::from_ne_bytes([buf[off], buf[off + 1]]) as usize;
-            if msglen < DARWIN_RT_MSGHDR_LEN || off + msglen > buf.len() {
-                break;
-            }
-            let version = buf[off + 2];
-            let if_index = u16::from_ne_bytes([buf[off + 4], buf[off + 5]]) as u32;
-            let flags = i32::from_ne_bytes([buf[off + 8], buf[off + 9], buf[off + 10], buf[off + 11]]);
-            let addrs = i32::from_ne_bytes([buf[off + 12], buf[off + 13], buf[off + 14], buf[off + 15]]);
-            let rec_start = off;
-            let rec_end = off + msglen;
-            off = rec_end;
-
-            if version != DARWIN_RTM_VERSION
-                || if_index == 0
-                || (flags & DARWIN_RTF_UP) == 0
-                || (flags & (DARWIN_RTF_REJECT | DARWIN_RTF_BLACKHOLE | DARWIN_RTF_WASCLONED | DARWIN_RTF_IFSCOPE)) != 0
-            {
-                continue;
-            }
-            let Some(iface) = ifaces.iter().find(|i| i.index == if_index) else {
-                continue;
-            };
-
-            let mut p = rec_start + DARWIN_RT_MSGHDR_LEN;
-            let mut sa_slices: [Option<&[u8]>; 8] = [None; 8];
-            for (i, slot) in sa_slices.iter_mut().enumerate() {
-                if (addrs & (1 << i)) != 0 {
-                    if p >= rec_end {
-                        break;
-                    }
-                    let sa_len = buf[p];
-                    let step = darwin_sa_step(sa_len);
-                    let avail_end = (p + (sa_len as usize).max(1)).min(rec_end);
-                    *slot = Some(&buf[p..avail_end]);
-                    p = p.saturating_add(step);
-                }
-            }
-            let Some(dst_sa) = sa_slices[0] else { continue };
-            if (addrs & DARWIN_RTA_DST) == 0 || dst_sa.len() < 24 || dst_sa[1] != DARWIN_AF_INET6 {
-                continue;
-            }
-            let mut prefix = [0u8; 16];
-            prefix.copy_from_slice(&dst_sa[8..24]);
-            if prefix[0] == 0xFE && (prefix[1] & 0xC0) == 0x80 {
-                prefix[2] = 0;
-                prefix[3] = 0;
-            }
-            let prefix_len = if (addrs & DARWIN_RTA_NETMASK) != 0 {
-                if let Some(m_sa) = sa_slices[2] {
-                    let raw_len = m_sa[0] as usize;
-                    let mut mask = [0u8; 16];
-                    if raw_len > 8 {
-                        let avail = (raw_len - 8).min(16).min(m_sa.len().saturating_sub(8));
-                        if avail > 0 {
-                            mask[..avail].copy_from_slice(&m_sa[8..8 + avail]);
-                        }
-                    }
-                    mask.iter().map(|b| b.count_ones() as u8).sum()
-                } else {
-                    continue;
-                }
-            } else if (flags & DARWIN_RTF_HOST) != 0 {
-                128
-            } else if prefix == [0u8; 16] {
-                0
-            } else {
-                continue;
-            };
-            let Some(gw_sa) = sa_slices[1] else { continue };
-            if (addrs & DARWIN_RTA_GATEWAY) == 0 || gw_sa.len() < 2 {
-                continue;
-            }
-            let is_gateway = (flags & DARWIN_RTF_GATEWAY) != 0;
-            let mut next_hop = [0u8; 16];
-            if gw_sa[1] == DARWIN_AF_INET6 && gw_sa.len() >= 24 && is_gateway {
-                next_hop.copy_from_slice(&gw_sa[8..24]);
-                if next_hop[0] == 0xFE && (next_hop[1] & 0xC0) == 0x80 {
-                    next_hop[2] = 0;
-                    next_hop[3] = 0;
-                }
-            } else if gw_sa[1] != DARWIN_AF_LINK && gw_sa[1] != DARWIN_AF_INET6 {
-                continue;
-            }
-
-            if !rows.iter().any(|r: &HostV6Route| {
-                r.prefix == prefix
-                    && r.prefix_len == prefix_len
-                    && r.next_hop == next_hop
-                    && r.if_index == if_index
-            }) {
-                rows.push(HostV6Route {
-                    prefix,
-                    prefix_len,
-                    next_hop,
-                    if_index,
-                    luid: iface.luid,
-                    is_gateway,
-                    is_loopback: iface.is_loopback(),
-                    metric: if iface.is_loopback() { 75 } else { 25 },
-                });
-            }
-        }
-    }
-    if rows.is_empty() {
-        for iface in ifaces {
-            for a in &iface.ipv6 {
-                rows.push(HostV6Route {
-                    prefix: a.addr,
-                    prefix_len: a.prefix_len,
-                    next_hop: [0u8; 16],
-                    if_index: iface.index,
-                    luid: iface.luid,
-                    is_gateway: false,
-                    is_loopback: iface.is_loopback(),
-                    metric: if iface.is_loopback() { 75 } else { 25 },
-                });
-            }
-        }
-    }
-    rows
+fn sysctl_query<const N: usize>(_mib: [i32; N]) -> Result<Vec<u8>, u32> {
+    Err(ERROR_NOT_SUPPORTED)
 }
 
 // ---------------------------------------------------------------------------
@@ -1277,12 +862,103 @@ struct TableRow {
 }
 
 struct TableSpec {
-    key_size: usize,
-    rw_sizes: &'static [usize],
-    dyn_sizes: &'static [usize],
-    stat_sizes: &'static [usize],
     not_found_err: DWORD,
     rows: Vec<TableRow>,
+}
+
+impl TableSpec {
+    unsafe fn row(&self, key: *const c_void, key_size: usize) -> Result<&TableRow, DWORD> {
+        let key = if key_size == 0 {
+            &[][..]
+        } else {
+            std::slice::from_raw_parts(key.cast::<u8>(), key_size)
+        };
+        self.rows
+            .iter()
+            .find(|row| row.key == key)
+            .ok_or(self.not_found_err)
+    }
+}
+
+// Validate the full request against the table's accepted column layouts
+// before asking a host provider for data or allocating guest buffers. In
+// particular, a denied sysctl must not mask an invalid caller-supplied size.
+#[derive(Clone, Copy)]
+enum Query {
+    Enumerate([usize; 4]),
+    Row([usize; 4]),
+    Field {
+        key_size: usize,
+        kind: usize,
+        end: usize,
+    },
+}
+
+impl Query {
+    fn check(
+        self,
+        key: usize,
+        rw: &[usize],
+        dynamic: &[usize],
+        fixed: &[usize],
+    ) -> Result<(), DWORD> {
+        let valid = match self {
+            Self::Enumerate(widths) | Self::Row(widths) => {
+                let key_optional = matches!(self, Self::Enumerate(_));
+                (widths[0] == key || (key_optional && widths[0] == 0))
+                    && size_allowed(widths[1], rw)
+                    && size_allowed(widths[2], dynamic)
+                    && size_allowed(widths[3], fixed)
+            }
+            Self::Field {
+                key_size,
+                kind,
+                end,
+            } => {
+                let sizes = match DWORD::try_from(kind) {
+                    Ok(NSI_PARAM_TYPE_RW) => rw,
+                    Ok(NSI_PARAM_TYPE_DYNAMIC) => dynamic,
+                    Ok(NSI_PARAM_TYPE_STATIC) => fixed,
+                    _ => return Err(ERROR_INVALID_PARAMETER),
+                };
+                key_size == key && sizes.iter().any(|&size| end <= size)
+            }
+        };
+        if valid {
+            Ok(())
+        } else {
+            Err(ERROR_INVALID_PARAMETER)
+        }
+    }
+}
+
+unsafe fn query_table(
+    module: *const NpiModuleId,
+    table: usize,
+    query: Query,
+) -> Result<TableSpec, DWORD> {
+    if module.is_null() {
+        return Err(ERROR_INVALID_PARAMETER);
+    }
+    let table = DWORD::try_from(table).map_err(|_| ERROR_INVALID_PARAMETER)?;
+    let kind = identify_module(&module.read_unaligned()).ok_or(ERROR_NOT_SUPPORTED)?;
+    build_table(kind, table, query)
+}
+
+unsafe fn copy_rows(rows: &[TableRow], columns: [*mut c_void; 4], widths: [usize; 4]) {
+    for (i, row) in rows.iter().enumerate() {
+        let data = [&row.key, &row.rw, &row.dynamic, &row.static_data];
+        for column in 0..4 {
+            let size = widths[column];
+            if size > 0 {
+                write_slice_padded(
+                    columns[column].cast::<u8>().add(size * i),
+                    size,
+                    data[column],
+                );
+            }
+        }
+    }
 }
 
 /// Marker trait for `#[repr(C)]` NSI structs verified to contain zero implicit
@@ -1306,6 +982,10 @@ unsafe impl NoPadding for NsiIpv6UnicastKey {}
 unsafe impl NoPadding for NsiIpUnicastRw {}
 unsafe impl NoPadding for NsiIpUnicastDynamic {}
 unsafe impl NoPadding for NsiIpUnicastStatic {}
+unsafe impl NoPadding for NsiIpv4NeighbourKey {}
+unsafe impl NoPadding for NsiIpv6NeighbourKey {}
+unsafe impl NoPadding for NsiIpNeighbourRw {}
+unsafe impl NoPadding for NsiIpNeighbourDynamic {}
 unsafe impl NoPadding for NsiIpv4ForwardKey {}
 unsafe impl NoPadding for NsiIpv6ForwardKey {}
 unsafe impl NoPadding for NsiIpForwardRw {}
@@ -1315,6 +995,11 @@ unsafe impl NoPadding for NsiIpForwardStatic {}
 unsafe impl NoPadding for NsiTcpStatsDynamic {}
 unsafe impl NoPadding for NsiTcpStatsStatic {}
 unsafe impl NoPadding for NsiUdpStatsDynamic {}
+unsafe impl NoPadding for NsiTcpConnKey {}
+unsafe impl NoPadding for NsiTcpConnDynamic {}
+unsafe impl NoPadding for NsiTcpConnStatic {}
+unsafe impl NoPadding for NsiUdpEndpointKey {}
+unsafe impl NoPadding for NsiUdpEndpointStatic {}
 
 fn struct_to_bytes<T: NoPadding>(val: &T) -> Vec<u8> {
     let ptr = (val as *const T) as *const u8;
@@ -1326,7 +1011,7 @@ fn size_allowed(req: usize, allowed: &[usize]) -> bool {
     req == 0 || allowed.contains(&req)
 }
 
-fn build_ndis_ifinfo_row(iface: &HostIface) -> TableRow {
+fn build_ndis_ifinfo_row(iface: &HostInterface) -> TableRow {
     let mut phys = IfPhysicalAddress::default();
     let copy_len = iface.mac_len.min(IF_MAX_PHYS_ADDRESS_LENGTH);
     phys.length = copy_len as u16;
@@ -1334,7 +1019,7 @@ fn build_ndis_ifinfo_row(iface: &HostIface) -> TableRow {
 
     let alias = IfCountedString::from_str(&iface.name);
     let rw = NsiNdisIfinfoRw {
-        network_guid: iface.network_guid,
+        network_guid: network_guid(&iface.name, iface.index),
         admin_status: if iface.is_up() {
             NET_IF_ADMIN_STATUS_UP
         } else {
@@ -1347,60 +1032,62 @@ fn build_ndis_ifinfo_row(iface: &HostIface) -> TableRow {
         unk: 0,
     };
 
-    let speed: u64 = if iface.is_loopback() {
-        1_073_741_824
-    } else if iface.is_up() {
-        1_000_000_000
-    } else {
-        0
-    };
+    let connected = iface.connected();
+    let counters = &iface.counters;
     let dynamic = NsiNdisIfinfoDynamic {
-        oper_status: if iface.is_up() {
+        oper_status: if connected {
             NET_IF_OPER_STATUS_UP
         } else {
             NET_IF_OPER_STATUS_DOWN
         },
-        flags: if iface.is_up() { 0 } else { 2 },
-        media_conn_state: if iface.is_up() {
+        flags: if connected { 0 } else { 2 },
+        media_conn_state: if connected {
             MEDIA_CONNECT_STATE_CONNECTED
         } else {
             MEDIA_CONNECT_STATE_DISCONNECTED
         },
         unk: 0,
         mtu: iface.mtu,
-        xmit_speed: speed,
-        rcv_speed: speed,
+        xmit_speed: iface.speed,
+        rcv_speed: iface.speed,
+        in_octets: counters[0],
+        in_ucast_pkts: counters[1],
+        in_mcast_pkts: counters[2],
+        in_discards: counters[3],
+        in_errors: counters[4],
+        out_octets: counters[9],
+        out_ucast_pkts: counters[10],
+        out_mcast_pkts: counters[11],
+        out_discards: counters[12],
+        out_errors: counters[13],
         ..Default::default()
     };
 
+    let (media_type, phys_medium_type, access_type) = iface.media();
     let stat = NsiNdisIfinfoStatic {
         if_index: iface.index,
         descr: IfCountedString::from_str(&iface.name),
         if_type: iface.if_type,
-        access_type: if iface.is_loopback() {
-            NET_IF_ACCESS_LOOPBACK
-        } else {
-            NET_IF_ACCESS_BROADCAST
-        },
+        access_type,
         unk: 0,
         conn_type: NET_IF_CONNECTION_DEDICATED,
-        if_guid: iface.if_guid,
+        if_guid: iface.guid(),
         conn_present: if iface.is_loopback() { 0 } else { 1 },
         perm_phys_addr: phys,
         flags: if iface.is_loopback() { 0 } else { 1 },
-        media_type: 0,
-        phys_medium_type: if iface.if_type == IF_TYPE_IEEE80211 { 9 } else { 0 },
+        media_type,
+        phys_medium_type,
     };
 
     TableRow {
-        key: iface.luid.to_le_bytes().to_vec(),
+        key: iface.luid().to_le_bytes().to_vec(),
         rw: struct_to_bytes(&rw),
         dynamic: struct_to_bytes(&dynamic),
         static_data: struct_to_bytes(&stat),
     }
 }
 
-fn build_table(module: NsiModuleKind, table: DWORD) -> Result<TableSpec, DWORD> {
+fn build_table(module: NsiModuleKind, table: DWORD, query: Query) -> Result<TableSpec, DWORD> {
     const NDIS_RW_SIZES: &[usize] = &[
         offset_of!(NsiNdisIfinfoRw, name2),
         offset_of!(NsiNdisIfinfoRw, unk),
@@ -1445,50 +1132,53 @@ fn build_table(module: NsiModuleKind, table: DWORD) -> Result<TableSpec, DWORD> 
 
     match (module, table) {
         (NsiModuleKind::Ndis, NSI_NDIS_IFINFO_TABLE) => {
-            let ifaces = enumerate_host_ifaces();
+            query.check(size_of::<u64>(), NDIS_RW_SIZES, NDIS_DYN_SIZES, NDIS_STAT_SIZES)?;
+            let dynamic = match query {
+                Query::Enumerate(widths) | Query::Row(widths) => widths[2] != 0,
+                Query::Field { kind, .. } => kind == NSI_PARAM_TYPE_DYNAMIC as usize,
+            };
+            let ifaces = if dynamic {
+                interfaces::try_enumerate_interface_stats()?
+            } else {
+                try_enumerate_host_interfaces()?
+            };
             let rows = ifaces.iter().map(build_ndis_ifinfo_row).collect();
             Ok(TableSpec {
-                key_size: size_of::<u64>(),
-                rw_sizes: NDIS_RW_SIZES,
-                dyn_sizes: NDIS_DYN_SIZES,
-                stat_sizes: NDIS_STAT_SIZES,
                 not_found_err: ERROR_FILE_NOT_FOUND,
                 rows,
             })
         }
         (NsiModuleKind::Ndis, NSI_NDIS_INDEX_LUID_TABLE) => {
-            let ifaces = enumerate_host_ifaces();
+            query.check(size_of::<u32>(), &[], &[], LUID_SIZES)?;
+            let ifaces = try_enumerate_host_interfaces()?;
             let rows = ifaces
                 .iter()
                 .map(|iface| TableRow {
                     key: iface.index.to_le_bytes().to_vec(),
                     rw: Vec::new(),
                     dynamic: Vec::new(),
-                    static_data: iface.luid.to_le_bytes().to_vec(),
+                    static_data: iface.luid().to_le_bytes().to_vec(),
                 })
                 .collect();
             Ok(TableSpec {
-                key_size: size_of::<u32>(),
-                rw_sizes: &[],
-                dyn_sizes: &[],
-                stat_sizes: LUID_SIZES,
                 not_found_err: ERROR_FILE_NOT_FOUND,
                 rows,
             })
         }
         (NsiModuleKind::Ipv4, NSI_IP_COMPARTMENT_TABLE)
         | (NsiModuleKind::Ipv6, NSI_IP_COMPARTMENT_TABLE) => {
+            query.check(size_of::<u32>(), CMPT_RW_SIZES, CMPT_DYN_SIZES, &[])?;
             let is_v4 = module == NsiModuleKind::Ipv4;
-            let ifaces = enumerate_host_ifaces();
+            let ifaces = try_enumerate_host_interfaces()?;
             let num_addrs: u32 = if is_v4 {
                 ifaces.iter().map(|i| i.ipv4.len() as u32).sum()
             } else {
                 ifaces.iter().map(|i| i.ipv6.len() as u32).sum()
             };
             let num_routes: u32 = if is_v4 {
-                query_host_v4_routes(&ifaces).len() as u32
+                routes::read_ipv4_routes(&ifaces, true)?.len() as u32
             } else {
-                query_host_v6_routes(&ifaces).len() as u32
+                routes::read_ipv6_routes(&ifaces, true)?.len() as u32
             };
             let cmpt_id: u32 = 1;
             let rw = NsiIpCmptRw {
@@ -1504,10 +1194,6 @@ fn build_table(module: NsiModuleKind, table: DWORD) -> Result<TableSpec, DWORD> 
                 num_addrs,
             };
             Ok(TableSpec {
-                key_size: size_of::<u32>(),
-                rw_sizes: CMPT_RW_SIZES,
-                dyn_sizes: CMPT_DYN_SIZES,
-                stat_sizes: &[],
                 not_found_err: ERROR_NOT_FOUND,
                 rows: vec![TableRow {
                     key: cmpt_id.to_le_bytes().to_vec(),
@@ -1519,12 +1205,9 @@ fn build_table(module: NsiModuleKind, table: DWORD) -> Result<TableSpec, DWORD> 
         }
         (NsiModuleKind::Ipv4, NSI_IP_ICMPSTATS_TABLE)
         | (NsiModuleKind::Ipv6, NSI_IP_ICMPSTATS_TABLE) => {
-            let dyn_s = NsiIpIcmpstatsDynamic::default();
+            query.check(0, &[], ICMP_DYN_SIZES, &[])?;
+            let dyn_s = stats::icmp(module == NsiModuleKind::Ipv4)?;
             Ok(TableSpec {
-                key_size: 0,
-                rw_sizes: &[],
-                dyn_sizes: ICMP_DYN_SIZES,
-                stat_sizes: &[],
                 not_found_err: ERROR_NOT_FOUND,
                 rows: vec![TableRow {
                     key: Vec::new(),
@@ -1536,13 +1219,9 @@ fn build_table(module: NsiModuleKind, table: DWORD) -> Result<TableSpec, DWORD> 
         }
         (NsiModuleKind::Ipv4, NSI_IP_IPSTATS_TABLE)
         | (NsiModuleKind::Ipv6, NSI_IP_IPSTATS_TABLE) => {
-            let dyn_s = NsiIpIpstatsDynamic::default();
-            let stat_s = NsiIpIpstatsStatic { reasm_timeout: 60 };
+            query.check(0, &[], IPSTATS_DYN_SIZES, IPSTATS_STAT_SIZES)?;
+            let (dyn_s, stat_s) = stats::ip(module == NsiModuleKind::Ipv4)?;
             Ok(TableSpec {
-                key_size: 0,
-                rw_sizes: &[],
-                dyn_sizes: IPSTATS_DYN_SIZES,
-                stat_sizes: IPSTATS_STAT_SIZES,
                 not_found_err: ERROR_NOT_FOUND,
                 rows: vec![TableRow {
                     key: Vec::new(),
@@ -1554,7 +1233,8 @@ fn build_table(module: NsiModuleKind, table: DWORD) -> Result<TableSpec, DWORD> 
         }
         (NsiModuleKind::Ipv4, NSI_IP_INTERFACE_TABLE)
         | (NsiModuleKind::Ipv6, NSI_IP_INTERFACE_TABLE) => {
-            let ifaces = enumerate_host_ifaces();
+            query.check(size_of::<u64>(), IP_IF_RW_SIZES, IP_IF_DYN_SIZES, IP_IF_STAT_SIZES)?;
+            let ifaces = try_enumerate_host_interfaces()?;
             let rows = ifaces
                 .iter()
                 .map(|iface| {
@@ -1564,7 +1244,7 @@ fn build_table(module: NsiModuleKind, table: DWORD) -> Result<TableSpec, DWORD> 
                     zone_indices[2] = iface.index;
                     let rw = NsiIpInterfaceRw {
                         router_discovery_behaviour: ROUTER_DISCOVERY_DHCP,
-                        metric: if iface.is_loopback() { 75 } else { 25 },
+                        metric: iface.metric(),
                         base_reachable_time: 30_000,
                         retransmit_time: 1_000,
                         path_mtu_discovery_timeout: 600_000,
@@ -1579,12 +1259,12 @@ fn build_table(module: NsiModuleKind, table: DWORD) -> Result<TableSpec, DWORD> 
                     let dyn_s = NsiIpInterfaceDynamic {
                         if_index: iface.index,
                         reachable_time: 30_000,
-                        connected: if iface.is_up() { 1 } else { 0 },
+                        connected: u32::from(iface.connected()),
                         ..Default::default()
                     };
                     let stat_s = NsiIpInterfaceStatic::default();
                     TableRow {
-                        key: iface.luid.to_le_bytes().to_vec(),
+                        key: iface.luid().to_le_bytes().to_vec(),
                         rw: struct_to_bytes(&rw),
                         dynamic: struct_to_bytes(&dyn_s),
                         static_data: struct_to_bytes(&stat_s),
@@ -1592,21 +1272,23 @@ fn build_table(module: NsiModuleKind, table: DWORD) -> Result<TableSpec, DWORD> 
                 })
                 .collect();
             Ok(TableSpec {
-                key_size: size_of::<u64>(),
-                rw_sizes: IP_IF_RW_SIZES,
-                dyn_sizes: IP_IF_DYN_SIZES,
-                stat_sizes: IP_IF_STAT_SIZES,
                 not_found_err: ERROR_NOT_FOUND,
                 rows,
             })
         }
         (NsiModuleKind::Ipv4, NSI_IP_UNICAST_TABLE) => {
-            let ifaces = enumerate_host_ifaces();
+            query.check(
+                size_of::<NsiIpv4UnicastKey>(),
+                UNICAST_RW_SIZES,
+                UNICAST_DYN_SIZES,
+                UNICAST_STAT_SIZES,
+            )?;
+            let ifaces = try_enumerate_host_interfaces()?;
             let mut rows = Vec::new();
             for iface in &ifaces {
                 for v4 in &iface.ipv4 {
                     let key = NsiIpv4UnicastKey {
-                        luid: iface.luid,
+                        luid: iface.luid(),
                         addr: v4.addr,
                         pad: 0,
                     };
@@ -1640,21 +1322,23 @@ fn build_table(module: NsiModuleKind, table: DWORD) -> Result<TableSpec, DWORD> 
                 }
             }
             Ok(TableSpec {
-                key_size: size_of::<NsiIpv4UnicastKey>(),
-                rw_sizes: UNICAST_RW_SIZES,
-                dyn_sizes: UNICAST_DYN_SIZES,
-                stat_sizes: UNICAST_STAT_SIZES,
                 not_found_err: ERROR_NOT_FOUND,
                 rows,
             })
         }
         (NsiModuleKind::Ipv6, NSI_IP_UNICAST_TABLE) => {
-            let ifaces = enumerate_host_ifaces();
+            query.check(
+                size_of::<NsiIpv6UnicastKey>(),
+                UNICAST_RW_SIZES,
+                UNICAST_DYN_SIZES,
+                UNICAST_STAT_SIZES,
+            )?;
+            let ifaces = try_enumerate_host_interfaces()?;
             let mut rows = Vec::new();
             for iface in &ifaces {
                 for v6 in &iface.ipv6 {
                     let key = NsiIpv6UnicastKey {
-                        luid: iface.luid,
+                        luid: iface.luid(),
                         addr: v6.addr,
                     };
                     let is_ll = v6.addr[0] == 0xFE && (v6.addr[1] & 0xC0) == 0x80;
@@ -1688,33 +1372,28 @@ fn build_table(module: NsiModuleKind, table: DWORD) -> Result<TableSpec, DWORD> 
                 }
             }
             Ok(TableSpec {
-                key_size: size_of::<NsiIpv6UnicastKey>(),
-                rw_sizes: UNICAST_RW_SIZES,
-                dyn_sizes: UNICAST_DYN_SIZES,
-                stat_sizes: UNICAST_STAT_SIZES,
                 not_found_err: ERROR_NOT_FOUND,
                 rows,
             })
         }
-        (NsiModuleKind::Ipv4, NSI_IP_NEIGHBOUR_TABLE) => Ok(TableSpec {
-            key_size: size_of::<NsiIpv4NeighbourKey>(),
-            rw_sizes: NEIGH_RW_SIZES,
-            dyn_sizes: NEIGH_DYN_SIZES,
-            stat_sizes: &[],
-            not_found_err: ERROR_NOT_FOUND,
-            rows: Vec::new(),
-        }),
-        (NsiModuleKind::Ipv6, NSI_IP_NEIGHBOUR_TABLE) => Ok(TableSpec {
-            key_size: size_of::<NsiIpv6NeighbourKey>(),
-            rw_sizes: NEIGH_RW_SIZES,
-            dyn_sizes: NEIGH_DYN_SIZES,
-            stat_sizes: &[],
-            not_found_err: ERROR_NOT_FOUND,
-            rows: Vec::new(),
-        }),
+        (NsiModuleKind::Ipv4, NSI_IP_NEIGHBOUR_TABLE) => {
+            query.check(size_of::<NsiIpv4NeighbourKey>(), NEIGH_RW_SIZES, NEIGH_DYN_SIZES, &[])?;
+            Ok(TableSpec {
+                not_found_err: ERROR_NOT_FOUND,
+                rows: neighbours::snapshot(DARWIN_AF_INET)?,
+            })
+        }
+        (NsiModuleKind::Ipv6, NSI_IP_NEIGHBOUR_TABLE) => {
+            query.check(size_of::<NsiIpv6NeighbourKey>(), NEIGH_RW_SIZES, NEIGH_DYN_SIZES, &[])?;
+            Ok(TableSpec {
+                not_found_err: ERROR_NOT_FOUND,
+                rows: neighbours::snapshot(DARWIN_AF_INET6)?,
+            })
+        }
         (NsiModuleKind::Ipv4, NSI_IP_FORWARD_TABLE) => {
-            let ifaces = enumerate_host_ifaces();
-            let routes = query_host_v4_routes(&ifaces);
+            query.check(size_of::<NsiIpv4ForwardKey>(), FWD_RW_SIZES, FWD_V4_DYN_SIZES, FWD_STAT_SIZES)?;
+            let ifaces = try_enumerate_host_interfaces()?;
+            let routes = routes::read_ipv4_routes(&ifaces, true)?;
             let rows = routes
                 .iter()
                 .map(|r| {
@@ -1768,17 +1447,14 @@ fn build_table(module: NsiModuleKind, table: DWORD) -> Result<TableSpec, DWORD> 
                 })
                 .collect();
             Ok(TableSpec {
-                key_size: size_of::<NsiIpv4ForwardKey>(),
-                rw_sizes: FWD_RW_SIZES,
-                dyn_sizes: FWD_V4_DYN_SIZES,
-                stat_sizes: FWD_STAT_SIZES,
                 not_found_err: ERROR_NOT_FOUND,
                 rows,
             })
         }
         (NsiModuleKind::Ipv6, NSI_IP_FORWARD_TABLE) => {
-            let ifaces = enumerate_host_ifaces();
-            let routes = query_host_v6_routes(&ifaces);
+            query.check(size_of::<NsiIpv6ForwardKey>(), FWD_RW_SIZES, FWD_V6_DYN_SIZES, FWD_STAT_SIZES)?;
+            let ifaces = try_enumerate_host_interfaces()?;
+            let routes = routes::read_ipv6_routes(&ifaces, true)?;
             let rows = routes
                 .iter()
                 .map(|r| {
@@ -1832,91 +1508,38 @@ fn build_table(module: NsiModuleKind, table: DWORD) -> Result<TableSpec, DWORD> 
                 })
                 .collect();
             Ok(TableSpec {
-                key_size: size_of::<NsiIpv6ForwardKey>(),
-                rw_sizes: FWD_RW_SIZES,
-                dyn_sizes: FWD_V6_DYN_SIZES,
-                stat_sizes: FWD_STAT_SIZES,
                 not_found_err: ERROR_NOT_FOUND,
                 rows,
             })
         }
         (NsiModuleKind::Tcp, NSI_TCP_STATS_TABLE) => {
-            let dyn_s = NsiTcpStatsDynamic::default();
-            let stat_s = NsiTcpStatsStatic {
-                rto_algo: 4, // Van Jacobson's algorithm (MIB_TCP_RTO_VANJ)
-                rto_min: 300,
-                rto_max: 120_000,
-                max_conns: u32::MAX,
-                unk: 0,
-            };
-            let key_af_v4: u16 = 2; // AF_INET
-            let key_af_v6: u16 = 23; // AF_INET6
+            query.check(size_of::<u16>(), &[], TCP_STATS_DYN_SIZES, TCP_STATS_STAT_SIZES)?;
             Ok(TableSpec {
-                key_size: size_of::<u16>(),
-                rw_sizes: &[],
-                dyn_sizes: TCP_STATS_DYN_SIZES,
-                stat_sizes: TCP_STATS_STAT_SIZES,
                 not_found_err: ERROR_NOT_FOUND,
-                rows: vec![
-                    TableRow {
-                        key: key_af_v4.to_le_bytes().to_vec(),
-                        rw: Vec::new(),
-                        dynamic: struct_to_bytes(&dyn_s),
-                        static_data: struct_to_bytes(&stat_s),
-                    },
-                    TableRow {
-                        key: key_af_v6.to_le_bytes().to_vec(),
-                        rw: Vec::new(),
-                        dynamic: struct_to_bytes(&dyn_s),
-                        static_data: struct_to_bytes(&stat_s),
-                    },
-                ],
+                rows: stats::tcp()?,
             })
         }
         (NsiModuleKind::Tcp, NSI_TCP_ALL_TABLE | NSI_TCP_ESTAB_TABLE | NSI_TCP_LISTEN_TABLE) => {
+            query.check(size_of::<NsiTcpConnKey>(), &[], TCP_CONN_DYN_SIZES, TCP_CONN_STAT_SIZES)?;
             Ok(TableSpec {
-                key_size: size_of::<NsiTcpConnKey>(),
-                rw_sizes: &[],
-                dyn_sizes: TCP_CONN_DYN_SIZES,
-                stat_sizes: TCP_CONN_STAT_SIZES,
                 not_found_err: ERROR_NOT_FOUND,
-                rows: Vec::new(),
+                rows: endpoints::tcp(table)?,
             })
         }
         (NsiModuleKind::Udp, NSI_UDP_STATS_TABLE) => {
-            let dyn_s = NsiUdpStatsDynamic::default();
-            let key_af_v4: u16 = 2;
-            let key_af_v6: u16 = 23;
+            query.check(size_of::<u16>(), &[], UDP_STATS_DYN_SIZES, &[])?;
             Ok(TableSpec {
-                key_size: size_of::<u16>(),
-                rw_sizes: &[],
-                dyn_sizes: UDP_STATS_DYN_SIZES,
-                stat_sizes: &[],
                 not_found_err: ERROR_NOT_FOUND,
-                rows: vec![
-                    TableRow {
-                        key: key_af_v4.to_le_bytes().to_vec(),
-                        rw: Vec::new(),
-                        dynamic: struct_to_bytes(&dyn_s),
-                        static_data: Vec::new(),
-                    },
-                    TableRow {
-                        key: key_af_v6.to_le_bytes().to_vec(),
-                        rw: Vec::new(),
-                        dynamic: struct_to_bytes(&dyn_s),
-                        static_data: Vec::new(),
-                    },
-                ],
+                rows: stats::udp()?,
             })
         }
-        (NsiModuleKind::Udp, NSI_UDP_ENDPOINT_TABLE) => Ok(TableSpec {
-            key_size: size_of::<NsiUdpEndpointKey>(),
-            rw_sizes: &[],
-            dyn_sizes: &[],
-            stat_sizes: UDP_EP_STAT_SIZES,
-            not_found_err: ERROR_NOT_FOUND,
-            rows: Vec::new(),
-        }),
+        (NsiModuleKind::Udp, NSI_UDP_ENDPOINT_TABLE) => {
+            query.check(size_of::<NsiUdpEndpointKey>(), &[], &[], UDP_EP_STAT_SIZES)?;
+            Ok(TableSpec {
+                not_found_err: ERROR_NOT_FOUND,
+                rows: endpoints::udp()?,
+            })
+        }
         _ => Err(ERROR_NOT_SUPPORTED),
     }
 }
@@ -1932,17 +1555,6 @@ unsafe fn write_slice_padded(dst: *mut u8, req_size: usize, src: &[u8]) {
 }
 
 // ---------------------------------------------------------------------------
-// Change notification registry
-// ---------------------------------------------------------------------------
-
-fn pending_notifications() -> &'static Mutex<BTreeSet<usize>> {
-    static PENDING: OnceLock<Mutex<BTreeSet<usize>>> = OnceLock::new();
-    PENDING.get_or_init(|| Mutex::new(BTreeSet::new()))
-}
-
-const NSI_NOTIFICATION_HANDLE: usize = 0x4E53_4901;
-
-// ---------------------------------------------------------------------------
 // Exported NSI APIs (nsi.spec / wine/nsi.h)
 // ---------------------------------------------------------------------------
 
@@ -1952,74 +1564,27 @@ pub unsafe extern "win64" fn NsiEnumerateObjectsAllParametersEx(
     if params.is_null() {
         return ERROR_INVALID_PARAMETER;
     }
-    let mut p = std::ptr::read_unaligned(params);
-    if p.module.is_null() {
+    let p = std::ptr::read_unaligned(params);
+    let columns = [p.key_data, p.rw_data, p.dynamic_data, p.static_data];
+    let widths = [p.key_size, p.rw_size, p.dynamic_size, p.static_size].map(|n| n as usize);
+    if columns.iter().zip(widths).any(|(column, n)| n > 0 && column.is_null()) {
         return ERROR_INVALID_PARAMETER;
     }
-    let mod_id = std::ptr::read_unaligned(p.module);
-    let Some(kind) = identify_module(&mod_id) else {
-        return ERROR_NOT_SUPPORTED;
+    let spec = match query_table(p.module, p.table, Query::Enumerate(widths)) {
+        Ok(spec) => spec,
+        Err(status) => return status,
     };
-    let spec = match build_table(kind, p.table as DWORD) {
-        Ok(s) => s,
-        Err(e) => return e,
-    };
-
-    let key_size = p.key_size as usize;
-    let rw_size = p.rw_size as usize;
-    let dyn_size = p.dynamic_size as usize;
-    let stat_size = p.static_size as usize;
-
-    if (key_size > 0 && (key_size != spec.key_size || p.key_data.is_null()))
-        || (rw_size > 0 && (!size_allowed(rw_size, spec.rw_sizes) || p.rw_data.is_null()))
-        || (dyn_size > 0 && (!size_allowed(dyn_size, spec.dyn_sizes) || p.dynamic_data.is_null()))
-        || (stat_size > 0 && (!size_allowed(stat_size, spec.stat_sizes) || p.static_data.is_null()))
-    {
-        return ERROR_INVALID_PARAMETER;
-    }
-
-    let want_data = key_size > 0 || rw_size > 0 || dyn_size > 0 || stat_size > 0;
     let total = spec.rows.len();
-
-    if !want_data {
-        p.count = total;
-        std::ptr::write_unaligned(params, p);
-        return ERROR_SUCCESS;
+    let count = if widths == [0; 4] { total } else { total.min(p.count) };
+    if widths != [0; 4] {
+        copy_rows(&spec.rows[..count], columns, widths);
     }
-
-    let capacity = p.count;
-    let to_copy = total.min(capacity);
-    for (i, row) in spec.rows.iter().take(to_copy).enumerate() {
-        if key_size > 0 {
-            write_slice_padded((p.key_data as *mut u8).add(i * key_size), key_size, &row.key);
-        }
-        if rw_size > 0 {
-            write_slice_padded((p.rw_data as *mut u8).add(i * rw_size), rw_size, &row.rw);
-        }
-        if dyn_size > 0 {
-            write_slice_padded(
-                (p.dynamic_data as *mut u8).add(i * dyn_size),
-                dyn_size,
-                &row.dynamic,
-            );
-        }
-        if stat_size > 0 {
-            write_slice_padded(
-                (p.static_data as *mut u8).add(i * stat_size),
-                stat_size,
-                &row.static_data,
-            );
-        }
-    }
-
-    if total <= capacity {
-        p.count = total;
-        std::ptr::write_unaligned(params, p);
-        ERROR_SUCCESS
-    } else {
-        p.count = capacity;
-        std::ptr::write_unaligned(params, p);
+    // Only the output count is modified, including on a partial copy.
+    std::ptr::addr_of_mut!((*params).count).write_unaligned(count);
+    if count < total {
         ERROR_MORE_DATA
+    } else {
+        ERROR_SUCCESS
     }
 }
 
@@ -2063,9 +1628,37 @@ pub unsafe extern "win64" fn NsiEnumerateObjectsAllParameters(
     err
 }
 
+// Every requested column must have a distinct writable pointer slot.
+// Otherwise publishing the second allocation could destroy the only copy
+// of the first pointer, leaving the caller unable to pass it to NsiFreeTable.
+fn distinct_allocation_outputs(
+    count: *mut DWORD,
+    outputs: [*mut *mut c_void; 4],
+    widths: [usize; 4],
+) -> bool {
+    let mut spans = [(0usize, 0usize); 5];
+    for i in 0..5 {
+        let (start, len) = if i == 0 {
+            (count as usize, size_of::<DWORD>())
+        } else if widths[i - 1] == 0 {
+            continue;
+        } else {
+            (outputs[i - 1] as usize, size_of::<LPVOID>())
+        };
+        let Some(end) = start.checked_add(len) else {
+            return false;
+        };
+        if start == 0 || spans[..i].iter().any(|&(a, b)| a < end && start < b) {
+            return false;
+        }
+        spans[i] = (start, end);
+    }
+    true
+}
+
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "win64" fn NsiAllocateAndGetTable(
-    unk: DWORD,
+    _unk: DWORD,
     module: *const NpiModuleId,
     table: DWORD,
     key_data: *mut *mut c_void,
@@ -2079,100 +1672,42 @@ pub unsafe extern "win64" fn NsiAllocateAndGetTable(
     count: *mut DWORD,
     _unk2: DWORD,
 ) -> DWORD {
-    if count.is_null()
-        || (key_size > 0 && key_data.is_null())
-        || (rw_size > 0 && rw_data.is_null())
-        || (dynamic_size > 0 && dynamic_data.is_null())
-        || (static_size > 0 && static_data.is_null())
-    {
+    let outputs = [key_data, rw_data, dynamic_data, static_data];
+    let widths = [key_size, rw_size, dynamic_size, static_size].map(|n| n as usize);
+    if !distinct_allocation_outputs(count, outputs, widths) {
         return ERROR_INVALID_PARAMETER;
     }
-
-    let sizes = [key_size, rw_size, dynamic_size, static_size];
-    let mut data: [*mut c_void; 4] = [std::ptr::null_mut(); 4];
-    let mut num: DWORD = 64;
-    let mut err: DWORD = ERROR_OUTOFMEMORY;
-
-    for _attempt in 0..5 {
-        let mut alloc_ok = true;
-        for i in 0..4 {
-            if sizes[i] > 0 {
-                let bytes = (sizes[i] as usize).saturating_mul(num.max(1) as usize);
-                let p = crate::heap::alloc(bytes, true);
-                if p.is_null() {
-                    alloc_ok = false;
-                    break;
-                }
-                data[i] = p;
+    let spec = match query_table(module, table as usize, Query::Enumerate(widths)) {
+        Ok(spec) => spec,
+        Err(status) => return status,
+    };
+    // One snapshot provides the exact lengths and the values. This avoids
+    // racing a second enumeration when a table grows during allocation.
+    let Ok(total) = DWORD::try_from(spec.rows.len()) else {
+        return ERROR_OUTOFMEMORY;
+    };
+    let mut data = [std::ptr::null_mut(); 4];
+    for (i, width) in widths.into_iter().enumerate() {
+        if width > 0 {
+            let Some(bytes) = width.checked_mul(spec.rows.len().max(1)) else {
+                NsiFreeTable(data[0], data[1], data[2], data[3]);
+                return ERROR_OUTOFMEMORY;
+            };
+            data[i] = crate::heap::alloc(bytes, true);
+            if data[i].is_null() {
+                NsiFreeTable(data[0], data[1], data[2], data[3]);
+                return ERROR_OUTOFMEMORY;
             }
         }
-        if !alloc_ok {
-            NsiFreeTable(data[0], data[1], data[2], data[3]);
-            return ERROR_OUTOFMEMORY;
-        }
-
-        err = NsiEnumerateObjectsAllParameters(
-            unk,
-            0,
-            module,
-            table,
-            data[0],
-            sizes[0],
-            data[1],
-            sizes[1],
-            data[2],
-            sizes[2],
-            data[3],
-            sizes[3],
-            &mut num,
-        );
-        if err != ERROR_MORE_DATA {
-            break;
-        }
-        NsiFreeTable(data[0], data[1], data[2], data[3]);
-        data = [std::ptr::null_mut(); 4];
-
-        let mut needed_count: DWORD = 0;
-        let probe_err = NsiEnumerateObjectsAllParameters(
-            unk,
-            0,
-            module,
-            table,
-            std::ptr::null_mut(),
-            0,
-            std::ptr::null_mut(),
-            0,
-            std::ptr::null_mut(),
-            0,
-            std::ptr::null_mut(),
-            0,
-            &mut needed_count,
-        );
-        if probe_err != ERROR_SUCCESS {
-            return probe_err;
-        }
-        err = ERROR_OUTOFMEMORY;
-        num = needed_count.saturating_add(needed_count >> 4).max(1);
     }
-
-    if err == ERROR_SUCCESS {
-        if key_size > 0 {
-            std::ptr::write_unaligned(key_data, data[0]);
+    copy_rows(&spec.rows, data, widths);
+    for i in 0..4 {
+        if widths[i] > 0 {
+            outputs[i].write_unaligned(data[i]);
         }
-        if rw_size > 0 {
-            std::ptr::write_unaligned(rw_data, data[1]);
-        }
-        if dynamic_size > 0 {
-            std::ptr::write_unaligned(dynamic_data, data[2]);
-        }
-        if static_size > 0 {
-            std::ptr::write_unaligned(static_data, data[3]);
-        }
-        std::ptr::write_unaligned(count, num);
-    } else {
-        NsiFreeTable(data[0], data[1], data[2], data[3]);
     }
-    err
+    count.write_unaligned(total);
+    ERROR_SUCCESS
 }
 
 pub unsafe extern "win64" fn NsiFreeTable(
@@ -2181,17 +1716,11 @@ pub unsafe extern "win64" fn NsiFreeTable(
     dynamic_data: *mut c_void,
     static_data: *mut c_void,
 ) {
-    if !key_data.is_null() {
-        crate::heap::free(key_data);
-    }
-    if !rw_data.is_null() {
-        crate::heap::free(rw_data);
-    }
-    if !dynamic_data.is_null() {
-        crate::heap::free(dynamic_data);
-    }
-    if !static_data.is_null() {
-        crate::heap::free(static_data);
+    let columns = [key_data, rw_data, dynamic_data, static_data];
+    for (i, ptr) in columns.into_iter().enumerate() {
+        if !ptr.is_null() && !columns[..i].contains(&ptr) {
+            crate::heap::free(ptr);
+        }
     }
 }
 
@@ -2202,50 +1731,23 @@ pub unsafe extern "win64" fn NsiGetAllParametersEx(
         return ERROR_INVALID_PARAMETER;
     }
     let p = std::ptr::read_unaligned(params);
-    if p.module.is_null() {
-        return ERROR_INVALID_PARAMETER;
-    }
-    let mod_id = std::ptr::read_unaligned(p.module);
-    let Some(kind) = identify_module(&mod_id) else {
-        return ERROR_NOT_SUPPORTED;
-    };
-    let spec = match build_table(kind, p.table as DWORD) {
-        Ok(s) => s,
-        Err(e) => return e,
-    };
-
-    let key_size = p.key_size as usize;
-    let rw_size = p.rw_size as usize;
-    let dyn_size = p.dynamic_size as usize;
-    let stat_size = p.static_size as usize;
-
-    if key_size != spec.key_size
-        || (key_size > 0 && p.key.is_null())
-        || (rw_size > 0 && (!size_allowed(rw_size, spec.rw_sizes) || p.rw_data.is_null()))
-        || (dyn_size > 0 && (!size_allowed(dyn_size, spec.dyn_sizes) || p.dynamic_data.is_null()))
-        || (stat_size > 0 && (!size_allowed(stat_size, spec.stat_sizes) || p.static_data.is_null()))
+    let widths = [p.key_size, p.rw_size, p.dynamic_size, p.static_size].map(|n| n as usize);
+    let columns = [std::ptr::null_mut(), p.rw_data, p.dynamic_data, p.static_data];
+    let output_widths = [0, widths[1], widths[2], widths[3]];
+    if (widths[0] > 0 && p.key.is_null())
+        || columns.iter().zip(output_widths).any(|(column, n)| n > 0 && column.is_null())
     {
         return ERROR_INVALID_PARAMETER;
     }
-
-    let mut key_buf = vec![0u8; key_size];
-    if key_size > 0 {
-        std::ptr::copy_nonoverlapping(p.key as *const u8, key_buf.as_mut_ptr(), key_size);
-    }
-
-    let Some(row) = spec.rows.iter().find(|r| r.key == key_buf) else {
-        return spec.not_found_err;
+    let spec = match query_table(p.module, p.table, Query::Row(widths)) {
+        Ok(spec) => spec,
+        Err(status) => return status,
     };
-
-    if rw_size > 0 {
-        write_slice_padded(p.rw_data as *mut u8, rw_size, &row.rw);
-    }
-    if dyn_size > 0 {
-        write_slice_padded(p.dynamic_data as *mut u8, dyn_size, &row.dynamic);
-    }
-    if stat_size > 0 {
-        write_slice_padded(p.static_data as *mut u8, stat_size, &row.static_data);
-    }
+    let row = match spec.row(p.key, widths[0]) {
+        Ok(row) => row,
+        Err(status) => return status,
+    };
+    copy_rows(std::slice::from_ref(row), columns, output_widths);
     ERROR_SUCCESS
 }
 
@@ -2286,32 +1788,25 @@ pub unsafe extern "win64" fn NsiGetParameterEx(params: *mut NsiGetParameterEx) -
         return ERROR_INVALID_PARAMETER;
     }
     let p = std::ptr::read_unaligned(params);
-    if p.module.is_null() || p.data.is_null() || p.data_size == 0 {
+    if p.data.is_null() || p.data_size == 0 || (p.key_size > 0 && p.key.is_null()) {
         return ERROR_INVALID_PARAMETER;
     }
-    let mod_id = std::ptr::read_unaligned(p.module);
-    let Some(kind) = identify_module(&mod_id) else {
-        return ERROR_NOT_SUPPORTED;
-    };
-    let spec = match build_table(kind, p.table as DWORD) {
-        Ok(s) => s,
-        Err(e) => return e,
-    };
-
-    let key_size = p.key_size as usize;
-    if key_size != spec.key_size || (key_size > 0 && p.key.is_null()) {
+    let Some(end) = p.data_offset.checked_add(p.data_size) else {
         return ERROR_INVALID_PARAMETER;
-    }
-
-    let mut key_buf = vec![0u8; key_size];
-    if key_size > 0 {
-        std::ptr::copy_nonoverlapping(p.key as *const u8, key_buf.as_mut_ptr(), key_size);
-    }
-
-    let Some(row) = spec.rows.iter().find(|r| r.key == key_buf) else {
-        return spec.not_found_err;
     };
-
+    let query = Query::Field {
+        key_size: p.key_size as usize,
+        kind: p.param_type,
+        end: end as usize,
+    };
+    let spec = match query_table(p.module, p.table, query) {
+        Ok(spec) => spec,
+        Err(status) => return status,
+    };
+    let row = match spec.row(p.key, p.key_size as usize) {
+        Ok(row) => row,
+        Err(status) => return status,
+    };
     let src: &[u8] = match p.param_type as DWORD {
         NSI_PARAM_TYPE_RW => &row.rw,
         NSI_PARAM_TYPE_DYNAMIC => &row.dynamic,
@@ -2319,16 +1814,10 @@ pub unsafe extern "win64" fn NsiGetParameterEx(params: *mut NsiGetParameterEx) -
         _ => return ERROR_INVALID_PARAMETER,
     };
 
-    let off = p.data_offset as usize;
-    let sz = p.data_size as usize;
-    let Some(end) = off.checked_add(sz) else {
+    let Some(bytes) = src.get(p.data_offset as usize..end as usize) else {
         return ERROR_INVALID_PARAMETER;
     };
-    if end > src.len() {
-        return ERROR_INVALID_PARAMETER;
-    }
-
-    std::ptr::copy_nonoverlapping(src[off..end].as_ptr(), p.data as *mut u8, sz);
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), p.data.cast::<u8>(), bytes.len());
     ERROR_SUCCESS
 }
 
@@ -2371,17 +1860,10 @@ pub unsafe extern "win64" fn NsiRequestChangeNotificationEx(
         return ERROR_INVALID_PARAMETER;
     }
     let mod_id = std::ptr::read_unaligned(p.module);
-    if identify_module(&mod_id).is_none() {
+    let Some(module) = identify_module(&mod_id) else {
         return ERROR_NOT_SUPPORTED;
-    }
-    if p.ovr.is_null() {
-        return ERROR_NOT_SUPPORTED;
-    }
-    pending_notifications().lock().unwrap().insert(p.ovr as usize);
-    if !p.handle.is_null() {
-        std::ptr::write_unaligned(p.handle, NSI_NOTIFICATION_HANDLE as HANDLE);
-    }
-    ERROR_IO_PENDING
+    };
+    notify::request(module, p.table, p.ovr, p.handle)
 }
 
 pub unsafe extern "win64" fn NsiRequestChangeNotification(
@@ -2402,14 +1884,7 @@ pub unsafe extern "win64" fn NsiRequestChangeNotification(
 }
 
 pub unsafe extern "win64" fn NsiCancelChangeNotification(ovr: LPVOID) -> DWORD {
-    if ovr.is_null() {
-        return ERROR_NOT_FOUND;
-    }
-    if pending_notifications().lock().unwrap().remove(&(ovr as usize)) {
-        ERROR_SUCCESS
-    } else {
-        ERROR_NOT_FOUND
-    }
+    notify::cancel(ovr)
 }
 
 // ---------------------------------------------------------------------------
@@ -2419,6 +1894,32 @@ pub unsafe extern "win64" fn NsiCancelChangeNotification(ovr: LPVOID) -> DWORD {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn address_list_digest_tracks_scoped_addresses_and_ignores_mask_only_changes() {
+        assert_eq!(address_fingerprint(99), Err(ERROR_INVALID_PARAMETER));
+        assert_eq!(route_fingerprint(99), Err(ERROR_INVALID_PARAMETER));
+        let mut key = ChangeKey {
+            luid: make_luid(6, 7),
+            index: 7,
+            target: ChangeTarget::Address([192, 0, 2, 1].into(), 0),
+        };
+        let mut rows = ChangeSnapshot::from([(key, 12)]);
+        let first = unicast_digest(&rows);
+        rows.insert(key, 24);
+        assert_eq!(unicast_digest(&rows), first);
+        let addr = "fe80::2".parse().unwrap();
+        key.target = ChangeTarget::Address(addr, 7);
+        rows.insert(key, 64);
+        let second = unicast_digest(&rows);
+        assert_ne!(second, first);
+        rows.remove(&key);
+        key.target = ChangeTarget::Address(addr, 8);
+        rows.insert(key, 64);
+        assert_ne!(unicast_digest(&rows), second);
+        rows.remove(&key);
+        assert_eq!(unicast_digest(&rows), first);
+    }
 
     #[test]
     fn nsi_struct_sizes_match_wine() {
@@ -2449,6 +1950,167 @@ mod tests {
         assert_eq!(size_of::<NsiIpForwardRw>(), 32);
         assert_eq!(size_of::<NsiIpv4ForwardDynamic>(), 20);
         assert_eq!(size_of::<NsiIpv6ForwardDynamic>(), 32);
+    }
+
+    #[test]
+    fn invalid_table_widths_and_wide_selectors_fail_before_allocation_or_host_reads() {
+        use std::ptr::{null, null_mut};
+        unsafe {
+            let mut data = 0x1234usize as *mut c_void;
+            let mut count = 0xabcdef01;
+            assert_eq!(
+                NsiAllocateAndGetTable(
+                    1,
+                    &NPI_MS_IPV4_MODULEID,
+                    NSI_IP_ICMPSTATS_TABLE,
+                    null_mut(),
+                    0,
+                    null_mut(),
+                    0,
+                    &mut data,
+                    u32::MAX,
+                    null_mut(),
+                    0,
+                    &mut count,
+                    0,
+                ),
+                ERROR_INVALID_PARAMETER
+            );
+            assert_eq!((data as usize, count), (0x1234, 0xabcdef01));
+            let mut output = [0xa5u8; 10];
+            let out = output.as_mut_ptr().add(1).cast::<c_void>();
+            let mut single: NsiGetAllParametersEx = std::mem::zeroed();
+            single.module = &NPI_MS_IPV4_MODULEID;
+            single.table = NSI_IP_ICMPSTATS_TABLE as usize;
+            single.dynamic_data = out;
+            single.dynamic_size = 4;
+            assert_eq!(NsiGetAllParametersEx(&mut single), ERROR_INVALID_PARAMETER);
+            single.table |= 1usize << 32;
+            single.dynamic_size = 0;
+            assert_eq!(NsiGetAllParametersEx(&mut single), ERROR_INVALID_PARAMETER);
+            let mut field: NsiGetParameterEx = std::mem::zeroed();
+            field.module = &NPI_MS_IPV4_MODULEID;
+            field.table = NSI_IP_ICMPSTATS_TABLE as usize;
+            field.param_type = (1usize << 32) | NSI_PARAM_TYPE_DYNAMIC as usize;
+            field.data = out;
+            field.data_size = 4;
+            assert_eq!(NsiGetParameterEx(&mut field), ERROR_INVALID_PARAMETER);
+            field.param_type = NSI_PARAM_TYPE_DYNAMIC as usize;
+            field.data_offset = size_of::<NsiIpIcmpstatsDynamic>() as DWORD - 1;
+            assert_eq!(NsiGetParameterEx(&mut field), ERROR_INVALID_PARAMETER);
+            field.data_offset = u32::MAX;
+            assert_eq!(NsiGetParameterEx(&mut field), ERROR_INVALID_PARAMETER);
+            assert_eq!(
+                NsiGetAllParameters(
+                    1,
+                    &NPI_MS_IPV4_MODULEID,
+                    NSI_IP_NEIGHBOUR_TABLE,
+                    null(),
+                    0,
+                    null_mut(),
+                    0,
+                    out,
+                    4,
+                    null_mut(),
+                    0,
+                ),
+                ERROR_INVALID_PARAMETER
+            );
+            assert_eq!(output, [0xa5; 10]);
+        }
+    }
+
+    #[test]
+    fn allocation_rejects_overlapping_slots_and_accepts_adjacent_unaligned_columns() {
+        unsafe {
+            use std::ptr::null_mut;
+            let mut bytes = [0xa5u8; 22];
+            let base = bytes.as_mut_ptr().add(1);
+            let key = base.cast::<LPVOID>();
+            let rw = base.add(8).cast::<LPVOID>();
+            let count = base.add(16).cast::<DWORD>();
+            let allocate = |column, number| NsiAllocateAndGetTable(
+                1, &NPI_MS_IPV4_MODULEID, NSI_IP_COMPARTMENT_TABLE,
+                key, 4, column, 12, null_mut(), 0, null_mut(), 0, number, 0,
+            );
+            assert_eq!(allocate(key, count), ERROR_INVALID_PARAMETER);
+            assert_eq!(allocate(base.add(7).cast(), count), ERROR_INVALID_PARAMETER);
+            assert_eq!(allocate(rw, base.add(15).cast()), ERROR_INVALID_PARAMETER);
+            assert_eq!(allocate(usize::MAX as *mut LPVOID, count), ERROR_INVALID_PARAMETER);
+            assert_eq!(bytes, [0xa5; 22]);
+            assert_eq!(allocate(rw, count), ERROR_SUCCESS);
+            let key_ptr = key.read_unaligned();
+            let rw_ptr = rw.read_unaligned();
+            assert_eq!(count.read_unaligned(), 1);
+            assert!(!key_ptr.is_null() && !rw_ptr.is_null() && key_ptr != rw_ptr);
+            assert_eq!(key_ptr.cast::<DWORD>().read_unaligned(), 1);
+            assert_eq!((bytes[0], bytes[21]), (0xa5, 0xa5));
+            NsiFreeTable(key_ptr, rw_ptr, null_mut(), null_mut());
+        }
+    }
+
+    #[test]
+    fn enumerate_ex_updates_only_the_unaligned_count_and_copies_valid_legacy_columns() {
+        unsafe {
+            let mut raw = [0xa5u8; size_of::<NsiEnumerateAllEx>() + 2];
+            let params = raw.as_mut_ptr().add(1).cast::<NsiEnumerateAllEx>();
+            let mut row = [0xa5u8; 14];
+            let mut key = [0xa5u8; 6];
+            let mut request: NsiEnumerateAllEx = std::mem::zeroed();
+            request.module = &NPI_MS_IPV4_MODULEID;
+            request.table = NSI_IP_COMPARTMENT_TABLE as usize | (1usize << 32);
+            request.count = 5;
+            request.key_data = key.as_mut_ptr().add(1).cast();
+            request.key_size = 4;
+            request.rw_data = row.as_mut_ptr().add(1).cast();
+            request.rw_size = 12;
+            params.write_unaligned(request);
+            assert_eq!(
+                NsiEnumerateObjectsAllParametersEx(params),
+                ERROR_INVALID_PARAMETER
+            );
+            assert_eq!(params.read_unaligned().count, 5);
+            assert_eq!((row, key), ([0xa5; 14], [0xa5; 6]));
+            request.table = NSI_IP_COMPARTMENT_TABLE as usize;
+            params.write_unaligned(request);
+            assert_eq!(NsiEnumerateObjectsAllParametersEx(params), ERROR_SUCCESS);
+            let final_params = params.read_unaligned();
+            assert_eq!(final_params.count, 1);
+            assert_eq!(final_params.rw_data, request.rw_data);
+            assert_eq!(final_params.rw_size, 12);
+            assert_eq!(request.key_data.cast::<u32>().read_unaligned(), 1);
+            let ttl = request.rw_data.cast::<u32>().add(2).read_unaligned();
+            let mut field = [0xa5u8; 6];
+            assert_eq!(
+                NsiGetParameter(
+                    1,
+                    &NPI_MS_IPV4_MODULEID,
+                    NSI_IP_COMPARTMENT_TABLE,
+                    request.key_data,
+                    4,
+                    NSI_PARAM_TYPE_RW,
+                    field.as_mut_ptr().add(1).cast(),
+                    4,
+                    offset_of!(NsiIpCmptRw, default_ttl) as u32,
+                ),
+                ERROR_SUCCESS
+            );
+            assert_eq!(field.as_ptr().add(1).cast::<u32>().read_unaligned(), ttl);
+            assert!(ttl > 0);
+            assert_eq!(
+                [
+                    raw[0],
+                    raw[raw.len() - 1],
+                    key[0],
+                    key[5],
+                    row[0],
+                    row[13],
+                    field[0],
+                    field[5]
+                ],
+                [0xa5; 8]
+            );
+        }
     }
 
     #[test]

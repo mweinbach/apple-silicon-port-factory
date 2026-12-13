@@ -214,13 +214,25 @@ pub fn dualsense_usb_device(slot: u32) -> DeviceInfo {
 /// the default endpoint (bound explicitly via HALOutput, so it does not follow
 /// system default-device changes). No match: logged, system default kept.
 pub fn output_devices() -> Vec<DeviceInfo> {
+    enumerate_output_devices(true).unwrap_or_else(|_| vec![null_device()])
+}
+
+/// Enumerate output endpoints without activating or reconfiguring the iOS
+/// audio session. Keep the selected device and null-backend policy unchanged.
+pub fn output_devices_preserving_session() -> Result<Vec<DeviceInfo>, String> {
+    enumerate_output_devices(false)
+}
+
+fn enumerate_output_devices(_configure_session: bool) -> Result<Vec<DeviceInfo>, String> {
     #[cfg(test)]
     if let Some(devs) = FORCED_OUTPUT_DEVICES.lock().unwrap().clone() {
-        return devs;
+        return Ok(devs);
     }
     let mut v = match backend() {
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        #[cfg(target_os = "macos")]
         Backend::CoreAudio => ca_sync(ca::output_devices),
+        #[cfg(target_os = "ios")]
+        Backend::CoreAudio => ca_sync(move || ca::output_devices(_configure_session))?,
         _ => Vec::new(),
     };
     let want_device = std::env::var("PORT_AUDIO_DEVICE")
@@ -235,7 +247,7 @@ pub fn output_devices() -> Vec<DeviceInfo> {
     if v.is_empty() {
         v.push(null_device());
     }
-    v
+    Ok(v)
 }
 
 /// Capture / input devices (default first). Queries CoreAudio default input
@@ -1482,6 +1494,7 @@ impl Drop for ManagedUnit {
 #[derive(Clone)]
 pub struct StreamControl {
     shared: Arc<StreamShared>,
+    null_tick: Option<Arc<Mutex<()>>>,
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     unit: Option<Arc<ManagedUnit>>,
 }
@@ -1514,6 +1527,11 @@ impl StreamControl {
             ca_sync(move || ca::stop(au));
         }
         self.shared.started.store(false, Ordering::Release);
+        // A null clock cycle may have observed started=true already. Drain
+        // it before stop returns and callers can clear/reuse the SPSC ring.
+        if let Some(tick) = &self.null_tick {
+            drop(tick.lock().unwrap_or_else(|e| e.into_inner()));
+        }
         if let Some(lb) = self.shared.loopback() {
             if lb.managed_by_stream {
                 super::audioclient::set_loopback_source_started(&lb.ep_id, lb.source_id, false);
@@ -1528,6 +1546,7 @@ pub struct OutputStream {
     shared: Arc<StreamShared>,
     pump: Option<std::thread::JoinHandle<()>>,
     clock: Option<std::thread::JoinHandle<()>>,
+    null_tick: Option<Arc<Mutex<()>>>,
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     unit: Option<Arc<ManagedUnit>>,
     /// IO slice granted by the device (frames at the device rate).
@@ -1539,6 +1558,28 @@ impl OutputStream {
     /// Open (but don't start) a stream of interleaved f32 at `rate`/`channels`.
     /// `io_request` = desired IO cycle in device frames.
     pub fn open(dev: &DeviceInfo, rate: u32, channels: u16, shared: Arc<StreamShared>, io_request: u32) -> Result<OutputStream, String> {
+        Self::open_with_period(dev, rate, channels, shared, Some(io_request))
+    }
+
+    /// Open a client stream without requesting a hardware IO period or
+    /// activating the iOS audio session. The null clock uses 10 ms of
+    /// client frames. Use [`output_devices_preserving_session`] to enumerate.
+    pub fn open_preserving_device_period(
+        dev: &DeviceInfo,
+        rate: u32,
+        channels: u16,
+        shared: Arc<StreamShared>,
+    ) -> Result<OutputStream, String> {
+        Self::open_with_period(dev, rate, channels, shared, None)
+    }
+
+    fn open_with_period(
+        dev: &DeviceInfo,
+        rate: u32,
+        channels: u16,
+        shared: Arc<StreamShared>,
+        requested: Option<u32>,
+    ) -> Result<OutputStream, String> {
         shared.diag_rate.store(rate.max(1), Ordering::Relaxed);
         let ep_id = super::mmdevapi::render_endpoint_id_for_uid(&dev.uid);
         if shared.gain.is_none() {
@@ -1559,10 +1600,14 @@ impl OutputStream {
             });
         }
         let kind = if dev.id == 0 { Backend::Null } else { backend() };
+        let io_request = requested.unwrap_or_else(|| {
+            if kind == Backend::Null { rate.div_ceil(100).max(1) } else { dev.io_frames }
+        });
         let mut st = OutputStream {
             shared: shared.clone(),
             pump: None,
             clock: None,
+            null_tick: None,
             #[cfg(any(target_os = "macos", target_os = "ios"))]
             unit: None,
             io_frames: io_request,
@@ -1573,7 +1618,9 @@ impl OutputStream {
             Backend::CoreAudio => {
                 let (id, def) = (dev.id, dev.is_default);
                 let ca_shared = shared.clone();
-                let (unit, granted) = ca_sync(move || ca::Unit::open(id, def, rate, channels, ca_shared, io_request))?;
+                let (unit, granted) = ca_sync(move || {
+                    ca::Unit::open(id, def, rate, channels, ca_shared, io_request, requested.is_some())
+                })?;
                 st.unit = Some(ManagedUnit::new(unit));
                 st.io_frames = granted;
                 let dev_rate = dev.rate.max(1) as u64;
@@ -1586,6 +1633,8 @@ impl OutputStream {
                 let p_ns = (period as u64) * 1_000_000_000u64 / (rate.max(1) as u64);
                 let dur = std::time::Duration::from_nanos(p_ns);
                 let s = shared.clone();
+                let tick = Arc::new(Mutex::new(()));
+                st.null_tick = Some(tick.clone());
                 st.clock = Some(
                     std::thread::Builder::new()
                         .name("wwise-audio-null".into())
@@ -1602,6 +1651,9 @@ impl OutputStream {
                                 } else if now - next > dur * 8 {
                                     next = now; // don't burst after a long stall
                                 }
+                                // Exclude stop from the flag check through both ring
+                                // consumption and accounting. The clock never waits.
+                                let Ok(_tick) = tick.try_lock() else { continue };
                                 if s.started.load(Ordering::Acquire) {
                                     let got = if s.loopback().is_some()
                                         && super::audioclient::has_loopback_subscribers()
@@ -1803,6 +1855,7 @@ impl OutputStream {
     pub fn control(&self) -> StreamControl {
         StreamControl {
             shared: self.shared.clone(),
+            null_tick: self.null_tick.clone(),
             #[cfg(any(target_os = "macos", target_os = "ios"))]
             unit: self.unit.clone(),
         }
@@ -2848,7 +2901,15 @@ mod ca {
 
     impl Unit {
         /// Returns the unit and the IO slice granted by the device.
-        pub fn open(dev: u32, use_default: bool, rate: u32, channels: u16, shared: Arc<StreamShared>, io_request: u32) -> Result<(Unit, u32), String> {
+        pub fn open(
+            dev: u32,
+            use_default: bool,
+            rate: u32,
+            channels: u16,
+            shared: Arc<StreamShared>,
+            io_request: u32,
+            configure_device: bool,
+        ) -> Result<(Unit, u32), String> {
             unsafe {
                 let desc = AudioComponentDescription {
                     componentType: kAudioUnitType_Output,
@@ -2881,14 +2942,20 @@ mod ca {
                     mReserved: 0,
                 };
                 set(kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, &asbd as *const _ as *const c_void, std::mem::size_of_val(&asbd), "set StreamFormat")?;
-                // Best effort: the HAL clamps to the device's range.
-                if let Err(e) = set(kAudioDevicePropertyBufferFrameSize, kAudioUnitScope_Global, &io_request as *const u32 as *const c_void, 4, "set BufferFrameSize") {
-                    log::debug!(target: "audio", "{e} (ignored)");
+                // BufferFrameSize affects the shared device, unlike the
+                // stream format and maximum slice of this particular unit.
+                if configure_device {
+                    if let Err(e) = set(kAudioDevicePropertyBufferFrameSize, kAudioUnitScope_Global, &io_request as *const u32 as *const c_void, 4, "set BufferFrameSize") {
+                        log::debug!(target: "audio", "{e} (ignored)");
+                    }
                 }
                 let mut granted = io_request;
                 let mut sz = 4u32;
                 if AudioUnitGetProperty(au, kAudioDevicePropertyBufferFrameSize, kAudioUnitScope_Global, 0, &mut granted as *mut u32 as *mut c_void, &mut sz) != 0 {
                     granted = io_request;
+                }
+                if !configure_device && granted == 0 {
+                    return Err("CoreAudio output device has no usable IO period".into());
                 }
                 let maxf = MAX_SLICE;
                 if let Err(e) = set(kAudioUnitProperty_MaximumFramesPerSlice, kAudioUnitScope_Global, &maxf as *const u32 as *const c_void, 4, "set MaximumFramesPerSlice") {
@@ -2905,9 +2972,10 @@ mod ca {
                 }
                 log::info!(
                     target: "audio",
-                    "CoreAudio: {} unit{}: client {rate} Hz {channels} ch float32, IO slice {granted} frames (requested {io_request})",
+                    "CoreAudio: {} unit{}: client {rate} Hz {channels} ch float32, IO slice {granted} frames ({} {io_request})",
                     if use_default { "DefaultOutput" } else { "HALOutput" },
                     if use_default { String::new() } else { format!(" on device {dev}") },
+                    if configure_device { "requested" } else { "enumerated" },
                 );
                 Ok((u, granted))
             }
@@ -3030,39 +3098,59 @@ mod ca {
     #[link(name = "AVFAudio", kind = "framework")]
     extern "C" {}
 
-    fn configure_audio_session() -> (u32, u32) {
+    fn audio_session_timing(configure: bool) -> Result<(u32, u32), String> {
         use objc2::msg_send;
         use objc2::runtime::{AnyClass, AnyObject, Bool};
         use objc2_foundation::NSString;
 
         unsafe {
             let Some(cls) = AnyClass::get(c"AVAudioSession") else {
-                return (48000, 512);
+                return Err("AVAudioSession is unavailable".into());
             };
             let session: *mut AnyObject = msg_send![cls, sharedInstance];
             if session.is_null() {
-                return (48000, 512);
+                return Err("AVAudioSession has no shared instance".into());
             }
-            let cat = NSString::from_str("AVAudioSessionCategoryPlayback");
-            let mut err: *mut AnyObject = std::ptr::null_mut();
-            let _: Bool = msg_send![session, setCategory: &*cat, error: &mut err];
-            let mut err2: *mut AnyObject = std::ptr::null_mut();
-            let _: Bool = msg_send![session, setActive: Bool::YES, error: &mut err2];
+            if configure {
+                let cat = NSString::from_str("AVAudioSessionCategoryPlayback");
+                let mut err: *mut AnyObject = std::ptr::null_mut();
+                let _: Bool = msg_send![session, setCategory: &*cat, error: &mut err];
+                let mut err2: *mut AnyObject = std::ptr::null_mut();
+                let _: Bool = msg_send![session, setActive: Bool::YES, error: &mut err2];
+            }
             let sr: f64 = msg_send![session, sampleRate];
             let io_dur: f64 = msg_send![session, IOBufferDuration];
+            if !configure {
+                let frames = (io_dur * sr).round();
+                if !sr.is_finite() || !(8000.0..=u32::MAX as f64).contains(&sr)
+                    || !(1.0..=u32::MAX as f64).contains(&frames)
+                {
+                    return Err("AVAudioSession has no usable sample rate or IO period".into());
+                }
+                return Ok((sr.round() as u32, frames as u32));
+            }
             let rate = if sr.is_finite() && sr >= 8000.0 { sr.round() as u32 } else { 48000 };
             let io_frames = if io_dur.is_finite() && io_dur > 0.0 {
                 (io_dur * rate as f64).round().clamp(128.0, 2048.0) as u32
             } else {
                 512
             };
-            (rate, io_frames)
+            Ok((rate, io_frames))
         }
     }
 
-    pub fn output_devices() -> Vec<DeviceInfo> {
-        let (rate, io_frames) = configure_audio_session();
-        vec![DeviceInfo {
+    fn session_timing(configure: bool) -> Result<(u32, u32), String> {
+        // Preserve the existing fallback for callers that configure the
+        // session. A read-only caller must see an unavailable session.
+        match audio_session_timing(configure) {
+            Err(_) if configure => Ok((48000, 512)),
+            result => result,
+        }
+    }
+
+    pub fn output_devices(configure: bool) -> Result<Vec<DeviceInfo>, String> {
+        let (rate, io_frames) = session_timing(configure)?;
+        Ok(vec![DeviceInfo {
             id: 1,
             uid: "ios-remoteio-default".into(),
             name: "iOS Audio Output".into(),
@@ -3072,7 +3160,7 @@ mod ca {
             latency_frames: io_frames,
             headphones: false,
             is_default: true,
-        }]
+        }])
     }
 
     pub struct Unit {
@@ -3127,8 +3215,16 @@ mod ca {
     }
 
     impl Unit {
-        pub fn open(_dev: u32, _use_default: bool, rate: u32, channels: u16, shared: Arc<StreamShared>, io_request: u32) -> Result<(Unit, u32), String> {
-            let (_session_rate, granted) = configure_audio_session();
+        pub fn open(
+            _dev: u32,
+            _use_default: bool,
+            rate: u32,
+            channels: u16,
+            shared: Arc<StreamShared>,
+            io_request: u32,
+            configure_device: bool,
+        ) -> Result<(Unit, u32), String> {
+            let (_session_rate, granted) = session_timing(configure_device)?;
             unsafe {
                 let desc = AudioComponentDescription {
                     componentType: kAudioUnitType_Output,
@@ -3239,6 +3335,79 @@ pub fn create_private_aggregate(uid: &str, name: &str, sub_uid: &str) -> Result<
 #[cfg(all(test, target_os = "macos"))]
 pub fn destroy_private_aggregate(id: u32) -> Result<(), String> {
     ca_sync(move || ca::aggregate::destroy(id))
+}
+
+#[cfg(test)]
+mod null_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn null_preserving_stream_uses_client_period_without_changing_explicit_requests() {
+        let _audio = crate::audio::audio_test_lock();
+        force_backend(Some(Backend::Null));
+        let device = output_devices_preserving_session().unwrap().remove(0);
+        assert_eq!(device.id, 0);
+        for rate in [1000, 44_100, 192_000] {
+            let shared = StreamShared::new(Ring::new(8192, 2));
+            let stream = OutputStream::open_preserving_device_period(&device, rate, 2, shared.clone()).unwrap();
+            assert_eq!(stream.kind, Backend::Null);
+            assert_eq!(stream.io_frames, rate.div_ceil(100));
+            assert!(!shared.started.load(Ordering::Acquire));
+        }
+        let shared = StreamShared::new(Ring::new(8192, 2));
+        let stream = OutputStream::open(&device, 48_000, 2, shared, 321).unwrap();
+        assert_eq!(stream.io_frames, 321);
+    }
+
+    #[test]
+    fn null_stop_waits_for_pending_tick_before_reset() {
+        let _audio = crate::audio::audio_test_lock();
+        force_backend(Some(Backend::Null));
+        let shared = StreamShared::new(Ring::new(256, 2));
+        let stream = OutputStream::open(&null_device(), 48_000, 2, shared.clone(), 48).unwrap();
+        assert_eq!(stream.kind, Backend::Null);
+        let control = stream.control();
+        let tick = stream.null_tick.as_ref().unwrap().lock().unwrap();
+        assert_eq!(shared.ring.push(&[0.25; 192]), 96);
+        control.start().unwrap();
+        // Model a tick that has already observed started=true and has not
+        // yet published its read index. A caller may clear the ring as soon
+        // as stop() returns, so the entire old tick must finish first.
+        let (tx, rx) = mpsc::channel();
+        let reset = shared.clone();
+        let worker = std::thread::spawn(move || {
+            control.stop();
+            reset.ring.clear();
+            let _ = tx.send(());
+        });
+        let until = Instant::now() + Duration::from_secs(5);
+        while shared.started.load(Ordering::Acquire) && Instant::now() < until {
+            std::thread::yield_now();
+        }
+        assert!(!shared.started.load(Ordering::Acquire));
+        assert_eq!(
+            rx.recv_timeout(Duration::from_millis(25)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+        assert_eq!(shared.ring.discard(48), 48);
+        drop(tick);
+        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        worker.join().unwrap();
+        assert_eq!(shared.ring.consumed(), 96);
+        assert!(shared.ring.is_empty());
+
+        // The real null clock must still drain newly submitted audio.
+        assert_eq!(shared.ring.push(&[0.5; 96]), 48);
+        let control = stream.control();
+        control.start().unwrap();
+        let until = Instant::now() + Duration::from_secs(5);
+        while !shared.ring.is_empty() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        control.stop();
+        assert_eq!(shared.ring.consumed(), 144);
+    }
 }
 
 #[cfg(all(test, target_os = "macos"))]

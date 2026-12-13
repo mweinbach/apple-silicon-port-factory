@@ -7,7 +7,10 @@
 //! enumeration (`GdipGetImageEncoders*` / `GdipGetImageDecoders*` with standard
 //! Windows CLSIDs and self-contained flat `ImageCodecInfo` packing), and real
 //! PNG / JPEG (with `EncoderQuality`) / BMP / GIF / TIFF file save and load via
-//! Apple ImageIO.
+//! Apple ImageIO. Stream and multi-frame encoders use the same codec path.
+//! Bitmap rendering supports pens, patterned brushes, transforms, clipping,
+//! CoreText text layout, and image effects. Vector image loading and EMF+
+//! recording operate on owned records separately from bitmap storage.
 //!
 //! GDI+ path, cap and pen operations follow Wine 12.0-rc2's gdiplus.spec,
 //! dlls/gdiplus/{graphicspath,customlinecap,pen,graphics}.c. Adapted portions
@@ -16,14 +19,26 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
-use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use crate::misc::gdi32::guest_buffer;
 use crate::types::{BOOL, LPCWSTR};
 
-// Geometry entry points. The build script scans this module only.
+// The build script scans this file for re-exported integer and
+// pointer entry points from leaf modules. Mixed Win64 register/stack calls
+// use explicit shims in EXTRA_EXPORTS below.
+mod pixels;
+mod decoders;
+mod hbitmap;
+mod sampling;
+mod indexed;
+use indexed::{decode_image_pixel, encode_image_pixel};
+mod blend;
+use blend::{blend_colors, Blend};
+mod brush;
+use brush::{insert_brush, snapshot_brush, GpBrushObj};
 mod geometry;
 pub use geometry::{
     GdipAddPathBeziers, GdipAddPathBeziersI, GdipAddPathClosedCurve, GdipAddPathClosedCurveI,
@@ -167,26 +182,282 @@ use region::{
 mod attributes;
 pub use attributes::{
     GdipCloneImageAttributes, GdipCreateImageAttributes, GdipDisposeImageAttributes,
-    GdipGetImageAttributesAdjustedPalette, GdipResetImageAttributes, GdipSetImageAttributesColorKeys,
-    GdipSetImageAttributesColorMatrix, GdipSetImageAttributesNoOp, GdipSetImageAttributesRemapTable,
+    GdipGetImageAttributesAdjustedPalette, GdipResetImageAttributes,
+    GdipSetImageAttributesColorKeys, GdipSetImageAttributesColorMatrix, GdipSetImageAttributesNoOp,
+    GdipSetImageAttributesOutputChannel, GdipSetImageAttributesOutputChannelColorProfile,
+    GdipSetImageAttributesRemapTable, GdipSetImageAttributesToIdentity,
     GdipSetImageAttributesWrapMode,
 };
-use attributes::{
-    gdip_set_image_attributes_gamma,
-};
+use attributes::{gdip_set_image_attributes_gamma, gdip_set_image_attributes_threshold};
 // @exports GdipCloneImageAttributes GdipCreateImageAttributes GdipDisposeImageAttributes
 // @exports GdipGetImageAttributesAdjustedPalette GdipResetImageAttributes
 // @exports GdipSetImageAttributesColorKeys GdipSetImageAttributesColorMatrix
-// @exports GdipSetImageAttributesNoOp GdipSetImageAttributesRemapTable GdipSetImageAttributesWrapMode
+// @exports GdipSetImageAttributesNoOp GdipSetImageAttributesOutputChannel
+// @exports GdipSetImageAttributesOutputChannelColorProfile GdipSetImageAttributesRemapTable
+// @exports GdipSetImageAttributesToIdentity GdipSetImageAttributesWrapMode
 
 mod image_ops;
 pub use image_ops::{
     GdipDrawImagePointRectI, GdipDrawImagePoints, GdipDrawImagePointsI, GdipDrawImagePointsRectI,
 };
-use image_ops::{
-    gdip_draw_image_point_rect, gdip_draw_image_points_rect,
+use image_ops::{gdip_draw_image_point_rect, gdip_draw_image_points_rect};
+// @exports GdipDrawImagePointRectI GdipDrawImagePoints GdipDrawImagePointsI
+// @exports GdipDrawImagePointsRectI
+
+mod basic;
+pub use basic::{GdipAlloc, GdipFree, GdipGetNearestColor, GdipResetPageTransform, GdipTestControl};
+// @exports GdipAlloc GdipFree GdipGetNearestColor GdipResetPageTransform GdipTestControl
+
+mod device;
+pub use device::{GdipCreateFromHWND, GdipCreateFromHWNDICM, GdipGetDC, GdipReleaseDC};
+// @exports GdipCreateFromHWND GdipCreateFromHWNDICM GdipGetDC GdipReleaseDC
+
+mod line;
+pub use line::{
+    GdipCreateHatchBrush, GdipCreateLineBrush, GdipCreateLineBrushFromRect,
+    GdipCreateLineBrushFromRectI, GdipCreateLineBrushI, GdipGetHatchBackgroundColor,
+    GdipGetHatchForegroundColor, GdipGetHatchStyle, GdipGetLineBlend, GdipGetLineBlendCount,
+    GdipGetLineColors, GdipGetLineGammaCorrection, GdipGetLinePresetBlend,
+    GdipGetLinePresetBlendCount, GdipGetLineRect, GdipGetLineRectI, GdipGetLineTransform,
+    GdipGetLineWrapMode, GdipMultiplyLineTransform, GdipResetLineTransform, GdipSetLineBlend,
+    GdipSetLineColors, GdipSetLineGammaCorrection, GdipSetLinePresetBlend, GdipSetLineTransform,
+    GdipSetLineWrapMode,
 };
-// @exports GdipDrawImagePointRectI GdipDrawImagePoints GdipDrawImagePointsI GdipDrawImagePointsRectI
+use line::{
+    gdip_create_line_brush_from_rect_with_angle, gdip_create_line_brush_from_rect_with_angle_i,
+    gdip_rotate_line_transform, gdip_scale_line_transform, gdip_set_line_linear_blend,
+    gdip_set_line_sigma_blend, gdip_translate_line_transform,
+};
+// @exports GdipCreateHatchBrush GdipCreateLineBrush GdipCreateLineBrushFromRect
+// @exports GdipCreateLineBrushFromRectI GdipCreateLineBrushI GdipGetHatchBackgroundColor
+// @exports GdipGetHatchForegroundColor GdipGetHatchStyle GdipGetLineBlend GdipGetLineBlendCount
+// @exports GdipGetLineColors GdipGetLineGammaCorrection GdipGetLinePresetBlend
+// @exports GdipGetLinePresetBlendCount GdipGetLineRect GdipGetLineRectI GdipGetLineTransform
+// @exports GdipGetLineWrapMode GdipMultiplyLineTransform GdipResetLineTransform GdipSetLineBlend
+// @exports GdipSetLineColors GdipSetLineGammaCorrection GdipSetLinePresetBlend GdipSetLineTransform
+// @exports GdipSetLineWrapMode
+
+mod gradient;
+pub use gradient::{
+    GdipCreatePathGradient, GdipCreatePathGradientFromPath, GdipCreatePathGradientI,
+    GdipGetPathGradientBlend, GdipGetPathGradientBlendCount, GdipGetPathGradientCenterColor,
+    GdipGetPathGradientCenterPoint, GdipGetPathGradientCenterPointI, GdipGetPathGradientFocusScales,
+    GdipGetPathGradientGammaCorrection, GdipGetPathGradientPointCount,
+    GdipGetPathGradientPresetBlend, GdipGetPathGradientPresetBlendCount, GdipGetPathGradientRect,
+    GdipGetPathGradientRectI, GdipGetPathGradientSurroundColorCount,
+    GdipGetPathGradientSurroundColorsWithCount, GdipGetPathGradientTransform,
+    GdipGetPathGradientWrapMode, GdipMultiplyPathGradientTransform, GdipResetPathGradientTransform,
+    GdipSetPathGradientBlend, GdipSetPathGradientCenterColor, GdipSetPathGradientCenterPoint,
+    GdipSetPathGradientCenterPointI, GdipSetPathGradientGammaCorrection,
+    GdipSetPathGradientPresetBlend, GdipSetPathGradientSurroundColorsWithCount,
+    GdipSetPathGradientTransform, GdipSetPathGradientWrapMode,
+};
+use gradient::{
+    gdip_rotate_path_gradient_transform, gdip_scale_path_gradient_transform,
+    gdip_set_path_gradient_focus_scales, gdip_set_path_gradient_linear_blend,
+    gdip_set_path_gradient_sigma_blend, gdip_translate_path_gradient_transform,
+};
+// @exports GdipCreatePathGradient GdipCreatePathGradientFromPath GdipCreatePathGradientI
+// @exports GdipGetPathGradientBlend GdipGetPathGradientBlendCount GdipGetPathGradientCenterColor
+// @exports GdipGetPathGradientCenterPoint GdipGetPathGradientCenterPointI
+// @exports GdipGetPathGradientFocusScales GdipGetPathGradientGammaCorrection
+// @exports GdipGetPathGradientPointCount GdipGetPathGradientPresetBlend
+// @exports GdipGetPathGradientPresetBlendCount GdipGetPathGradientRect GdipGetPathGradientRectI
+// @exports GdipGetPathGradientSurroundColorCount GdipGetPathGradientSurroundColorsWithCount
+// @exports GdipGetPathGradientTransform GdipGetPathGradientWrapMode
+// @exports GdipMultiplyPathGradientTransform GdipResetPathGradientTransform
+// @exports GdipSetPathGradientBlend GdipSetPathGradientCenterColor GdipSetPathGradientCenterPoint
+// @exports GdipSetPathGradientCenterPointI GdipSetPathGradientGammaCorrection
+// @exports GdipSetPathGradientPresetBlend GdipSetPathGradientSurroundColorsWithCount
+// @exports GdipSetPathGradientTransform GdipSetPathGradientWrapMode
+
+mod texture;
+pub use texture::{
+    GdipCreateCachedBitmap, GdipCreateTexture, GdipCreateTexture2I, GdipCreateTextureIAI,
+    GdipDeleteCachedBitmap, GdipDrawCachedBitmap, GdipGetImageThumbnail, GdipGetTextureImage,
+    GdipGetTextureTransform, GdipGetTextureWrapMode, GdipMultiplyTextureTransform,
+    GdipResetTextureTransform, GdipSetTextureTransform, GdipSetTextureWrapMode,
+};
+use texture::{
+    gdip_create_texture2, gdip_create_texture_ia, gdip_rotate_texture_transform,
+    gdip_scale_texture_transform, gdip_translate_texture_transform,
+};
+// @exports GdipCreateCachedBitmap GdipCreateTexture GdipCreateTexture2I GdipCreateTextureIAI
+// @exports GdipDeleteCachedBitmap GdipDrawCachedBitmap GdipGetImageThumbnail GdipGetTextureImage
+// @exports GdipGetTextureTransform GdipGetTextureWrapMode GdipMultiplyTextureTransform
+// @exports GdipResetTextureTransform GdipSetTextureTransform GdipSetTextureWrapMode
+
+mod warp;
+use warp::gdip_warp_path;
+
+mod outline;
+use outline::gdip_winding_mode_outline;
+
+mod fonts;
+pub use fonts::{
+    GdipCloneFont, GdipCloneFontFamily, GdipCreateFontFamilyFromName, GdipCreateFontFromDC,
+    GdipCreateFontFromLogfontA, GdipCreateFontFromLogfontW, GdipDeleteFont, GdipDeleteFontFamily,
+    GdipDeletePrivateFontCollection, GdipGetCellAscent, GdipGetCellDescent, GdipGetEmHeight,
+    GdipGetFamily, GdipGetFamilyName, GdipGetFontCollectionFamilyCount,
+    GdipGetFontCollectionFamilyList, GdipGetFontHeight, GdipGetFontSize, GdipGetFontStyle,
+    GdipGetFontUnit, GdipGetGenericFontFamilyMonospace, GdipGetGenericFontFamilySansSerif,
+    GdipGetGenericFontFamilySerif, GdipGetLineSpacing, GdipGetLogFontA, GdipGetLogFontW,
+    GdipIsStyleAvailable, GdipNewInstalledFontCollection, GdipNewPrivateFontCollection,
+    GdipPrivateAddFontFile, GdipPrivateAddMemoryFont,
+};
+use fonts::{gdip_create_font, gdip_get_font_height_given_dpi};
+// @exports GdipCloneFont GdipCloneFontFamily GdipCreateFontFamilyFromName GdipCreateFontFromDC
+// @exports GdipCreateFontFromLogfontA GdipCreateFontFromLogfontW GdipDeleteFont
+// @exports GdipDeleteFontFamily GdipDeletePrivateFontCollection GdipGetCellAscent
+// @exports GdipGetCellDescent GdipGetEmHeight GdipGetFamily GdipGetFamilyName
+// @exports GdipGetFontCollectionFamilyCount GdipGetFontCollectionFamilyList GdipGetFontHeight
+// @exports GdipGetFontSize GdipGetFontStyle GdipGetFontUnit GdipGetGenericFontFamilyMonospace
+// @exports GdipGetGenericFontFamilySansSerif GdipGetGenericFontFamilySerif GdipGetLineSpacing
+// @exports GdipGetLogFontA GdipGetLogFontW GdipIsStyleAvailable GdipNewInstalledFontCollection
+// @exports GdipNewPrivateFontCollection GdipPrivateAddFontFile GdipPrivateAddMemoryFont
+
+mod text;
+pub use text::{
+    GdipCloneStringFormat, GdipCreateStringFormat, GdipDeleteStringFormat, GdipDrawDriverString,
+    GdipDrawString, GdipGetStringFormatAlign, GdipGetStringFormatDigitSubstitution,
+    GdipGetStringFormatFlags, GdipGetStringFormatHotkeyPrefix, GdipGetStringFormatLineAlign,
+    GdipGetStringFormatMeasurableCharacterRangeCount, GdipGetStringFormatTabStopCount,
+    GdipGetStringFormatTabStops, GdipGetStringFormatTrimming, GdipMeasureCharacterRanges,
+    GdipMeasureDriverString, GdipMeasureString, GdipSetStringFormatAlign,
+    GdipSetStringFormatDigitSubstitution, GdipSetStringFormatFlags, GdipSetStringFormatHotkeyPrefix,
+    GdipSetStringFormatLineAlign, GdipSetStringFormatMeasurableCharacterRanges,
+    GdipSetStringFormatTrimming, GdipStringFormatGetGenericDefault,
+    GdipStringFormatGetGenericTypographic,
+};
+use text::{gdip_add_path_string, gdip_add_path_string_i, gdip_set_string_format_tab_stops};
+// @exports GdipCloneStringFormat GdipCreateStringFormat GdipDeleteStringFormat GdipDrawDriverString
+// @exports GdipDrawString GdipGetStringFormatAlign GdipGetStringFormatDigitSubstitution
+// @exports GdipGetStringFormatFlags GdipGetStringFormatHotkeyPrefix GdipGetStringFormatLineAlign
+// @exports GdipGetStringFormatMeasurableCharacterRangeCount GdipGetStringFormatTabStopCount
+// @exports GdipGetStringFormatTabStops GdipGetStringFormatTrimming GdipMeasureCharacterRanges
+// @exports GdipMeasureDriverString GdipMeasureString GdipSetStringFormatAlign
+// @exports GdipSetStringFormatDigitSubstitution GdipSetStringFormatFlags
+// @exports GdipSetStringFormatHotkeyPrefix GdipSetStringFormatLineAlign
+// @exports GdipSetStringFormatMeasurableCharacterRanges GdipSetStringFormatTrimming
+// @exports GdipStringFormatGetGenericDefault GdipStringFormatGetGenericTypographic
+
+mod frames;
+pub use frames::{
+    GdipImageForceValidation, GdipImageGetFrameCount, GdipImageGetFrameDimensionsCount,
+    GdipImageGetFrameDimensionsList, GdipImageSelectActiveFrame,
+};
+// @exports GdipImageForceValidation GdipImageGetFrameCount GdipImageGetFrameDimensionsCount
+// @exports GdipImageGetFrameDimensionsList GdipImageSelectActiveFrame
+
+mod streams;
+pub use streams::{
+    GdipCreateBitmapFromFileICM, GdipCreateBitmapFromStream, GdipCreateBitmapFromStreamICM,
+    GdipCreateStreamOnFile, GdipLoadImageFromFileICM, GdipLoadImageFromStream,
+    GdipLoadImageFromStreamICM, GdipSaveImageToStream,
+};
+// @exports GdipCreateBitmapFromFileICM GdipCreateBitmapFromStream GdipCreateBitmapFromStreamICM
+// @exports GdipCreateStreamOnFile GdipLoadImageFromFileICM GdipLoadImageFromStream
+// @exports GdipLoadImageFromStreamICM GdipSaveImageToStream
+
+mod save;
+pub use save::{GdipSaveAdd, GdipSaveAddImage};
+// @exports GdipSaveAdd GdipSaveAddImage
+
+mod properties;
+pub use properties::{
+    GdipFindFirstImageItem, GdipFindNextImageItem, GdipGetAllPropertyItems, GdipGetImageItemData,
+    GdipGetPropertyCount, GdipGetPropertyIdList, GdipGetPropertyItem, GdipGetPropertyItemSize,
+    GdipGetPropertySize, GdipRemovePropertyItem, GdipSetPropertyItem,
+};
+// @exports GdipFindFirstImageItem GdipFindNextImageItem GdipGetAllPropertyItems
+// @exports GdipGetImageItemData GdipGetPropertyCount GdipGetPropertyIdList GdipGetPropertyItem
+// @exports GdipGetPropertyItemSize GdipGetPropertySize GdipRemovePropertyItem GdipSetPropertyItem
+
+mod palette;
+pub use palette::{
+    GdipCreateHalftonePalette, GdipGetImagePalette, GdipGetImagePaletteSize, GdipInitializePalette,
+    GdipSetImagePalette,
+};
+// @exports GdipCreateHalftonePalette GdipGetImagePalette GdipGetImagePaletteSize
+// @exports GdipInitializePalette GdipSetImagePalette
+
+mod dib;
+pub use dib::{
+    GdipCreateBitmapFromGdiDib, GdipCreateBitmapFromHICON, GdipCreateBitmapFromResource,
+    GdipCreateHICONFromBitmap,
+};
+// @exports GdipCreateBitmapFromGdiDib GdipCreateBitmapFromHICON GdipCreateBitmapFromResource
+// @exports GdipCreateHICONFromBitmap
+
+mod directdraw;
+pub use directdraw::GdipCreateBitmapFromDirectDrawSurface;
+// @exports GdipCreateBitmapFromDirectDrawSurface
+
+mod effects;
+pub use effects::{
+    GdipBitmapApplyEffect, GdipBitmapCreateApplyEffect, GdipBitmapGetHistogram,
+    GdipBitmapGetHistogramSize, GdipCreateEffect, GdipDeleteEffect, GdipDrawImageFX,
+    GdipGetEffectParameterSize, GdipGetEffectParameters, GdipSetEffectParameters,
+};
+// @exports GdipBitmapApplyEffect GdipBitmapCreateApplyEffect GdipBitmapGetHistogram
+// @exports GdipBitmapGetHistogramSize GdipCreateEffect GdipDeleteEffect GdipDrawImageFX
+// @exports GdipGetEffectParameterSize GdipGetEffectParameters GdipSetEffectParameters
+
+mod convert;
+use convert::gdip_bitmap_convert_format;
+
+mod abort;
+pub use abort::{GdipGraphicsSetAbort, GdipImageSetAbort};
+// @exports GdipGraphicsSetAbort GdipImageSetAbort
+
+mod metafile;
+pub(crate) use metafile::validated_wmf_len;
+pub use metafile::{
+    GdipCreateMetafileFromFile, GdipCreateMetafileFromStream, GdipCreateMetafileFromWmf,
+    GdipCreateMetafileFromWmfFile, GdipGetMetafileDownLevelRasterizationLimit,
+    GdipGetMetafileHeaderFromFile, GdipGetMetafileHeaderFromMetafile,
+    GdipGetMetafileHeaderFromStream, GdipGetMetafileHeaderFromWmf,
+    GdipSetMetafileDownLevelRasterizationLimit,
+};
+// @exports GdipCreateMetafileFromFile GdipCreateMetafileFromStream GdipCreateMetafileFromWmf
+// @exports GdipCreateMetafileFromWmfFile GdipGetMetafileDownLevelRasterizationLimit
+// @exports GdipGetMetafileHeaderFromFile GdipGetMetafileHeaderFromMetafile
+// @exports GdipGetMetafileHeaderFromStream GdipGetMetafileHeaderFromWmf
+// @exports GdipSetMetafileDownLevelRasterizationLimit
+
+mod recording;
+pub use recording::{
+    GdipComment, GdipRecordMetafile, GdipRecordMetafileFileName, GdipRecordMetafileFileNameI,
+    GdipRecordMetafileI, GdipRecordMetafileStream, GdipRecordMetafileStreamI,
+};
+// @exports GdipComment GdipRecordMetafile GdipRecordMetafileFileName GdipRecordMetafileFileNameI
+// @exports GdipRecordMetafileI GdipRecordMetafileStream GdipRecordMetafileStreamI
+
+mod enumerate;
+pub use enumerate::{
+    GdipEnumerateMetafileDestPoint, GdipEnumerateMetafileDestPointI,
+    GdipEnumerateMetafileDestPoints, GdipEnumerateMetafileDestPointsI,
+    GdipEnumerateMetafileDestRect, GdipEnumerateMetafileDestRectI,
+    GdipEnumerateMetafileSrcRectDestPoint, GdipEnumerateMetafileSrcRectDestPointI,
+    GdipEnumerateMetafileSrcRectDestPoints, GdipEnumerateMetafileSrcRectDestPointsI,
+    GdipEnumerateMetafileSrcRectDestRect, GdipEnumerateMetafileSrcRectDestRectI,
+};
+// @exports GdipEnumerateMetafileDestPoint GdipEnumerateMetafileDestPointI
+// @exports GdipEnumerateMetafileDestPoints GdipEnumerateMetafileDestPointsI
+// @exports GdipEnumerateMetafileDestRect GdipEnumerateMetafileDestRectI
+// @exports GdipEnumerateMetafileSrcRectDestPoint GdipEnumerateMetafileSrcRectDestPointI
+// @exports GdipEnumerateMetafileSrcRectDestPoints GdipEnumerateMetafileSrcRectDestPointsI
+// @exports GdipEnumerateMetafileSrcRectDestRect GdipEnumerateMetafileSrcRectDestRectI
+
+mod playback;
+pub use playback::GdipPlayMetafileRecord;
+// @exports GdipPlayMetafileRecord
+
+mod conversion;
+pub use conversion::{
+    GdipConvertToEmfPlus, GdipConvertToEmfPlusToFile, GdipConvertToEmfPlusToStream,
+};
+// @exports GdipConvertToEmfPlus GdipConvertToEmfPlusToFile GdipConvertToEmfPlusToStream
 
 pub static EXTRA_EXPORTS: &[crate::Export] = &[
     crate::Export {
@@ -513,6 +784,114 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
         name: "GdipDrawImageRectRectI",
         ptr: crate::Ptr(crate::bridge_entry!(GdipDrawImageRectRectI)),
     },
+    crate::Export {
+        name: "GdipCreateLineBrushFromRectWithAngle",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_create_line_brush_from_rect_with_angle)),
+    },
+    crate::Export {
+        name: "GdipCreateLineBrushFromRectWithAngleI",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_create_line_brush_from_rect_with_angle_i)),
+    },
+    crate::Export {
+        name: "GdipRotateLineTransform",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_rotate_line_transform)),
+    },
+    crate::Export {
+        name: "GdipScaleLineTransform",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_scale_line_transform)),
+    },
+    crate::Export {
+        name: "GdipSetLineLinearBlend",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_set_line_linear_blend)),
+    },
+    crate::Export {
+        name: "GdipSetLineSigmaBlend",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_set_line_sigma_blend)),
+    },
+    crate::Export {
+        name: "GdipTranslateLineTransform",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_translate_line_transform)),
+    },
+    crate::Export {
+        name: "GdipRotatePathGradientTransform",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_rotate_path_gradient_transform)),
+    },
+    crate::Export {
+        name: "GdipScalePathGradientTransform",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_scale_path_gradient_transform)),
+    },
+    crate::Export {
+        name: "GdipSetPathGradientFocusScales",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_set_path_gradient_focus_scales)),
+    },
+    crate::Export {
+        name: "GdipSetPathGradientLinearBlend",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_set_path_gradient_linear_blend)),
+    },
+    crate::Export {
+        name: "GdipSetPathGradientSigmaBlend",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_set_path_gradient_sigma_blend)),
+    },
+    crate::Export {
+        name: "GdipTranslatePathGradientTransform",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_translate_path_gradient_transform)),
+    },
+    crate::Export {
+        name: "GdipCreateTexture2",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_create_texture2)),
+    },
+    crate::Export {
+        name: "GdipCreateTextureIA",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_create_texture_ia)),
+    },
+    crate::Export {
+        name: "GdipRotateTextureTransform",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_rotate_texture_transform)),
+    },
+    crate::Export {
+        name: "GdipScaleTextureTransform",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_scale_texture_transform)),
+    },
+    crate::Export {
+        name: "GdipTranslateTextureTransform",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_translate_texture_transform)),
+    },
+    crate::Export {
+        name: "GdipWarpPath",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_warp_path)),
+    },
+    crate::Export {
+        name: "GdipCreateFont",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_create_font)),
+    },
+    crate::Export {
+        name: "GdipGetFontHeightGivenDPI",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_get_font_height_given_dpi)),
+    },
+    crate::Export {
+        name: "GdipSetImageAttributesThreshold",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_set_image_attributes_threshold)),
+    },
+    crate::Export {
+        name: "GdipAddPathString",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_add_path_string)),
+    },
+    crate::Export {
+        name: "GdipAddPathStringI",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_add_path_string_i)),
+    },
+    crate::Export {
+        name: "GdipSetStringFormatTabStops",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_set_string_format_tab_stops)),
+    },
+    crate::Export {
+        name: "GdipBitmapConvertFormat",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_bitmap_convert_format)),
+    },
+    crate::Export {
+        name: "GdipWindingModeOutline",
+        ptr: crate::Ptr(crate::bridge_entry!(gdip_winding_mode_outline)),
+    },
 ];
 pub static ORDINALS: &[(u16, &str)] = &[
     (1, "GdipAddPathArc"),
@@ -546,6 +925,9 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (29, "GdipAddPathRectangleI"),
     (30, "GdipAddPathRectangles"),
     (31, "GdipAddPathRectanglesI"),
+    (32, "GdipAddPathString"),
+    (33, "GdipAddPathStringI"),
+    (34, "GdipAlloc"),
     (35, "GdipBeginContainer2"),
     (36, "GdipBeginContainer"),
     (37, "GdipBeginContainerI"),
@@ -559,35 +941,70 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (45, "GdipCloneBitmapAreaI"),
     (46, "GdipCloneBrush"),
     (47, "GdipCloneCustomLineCap"),
+    (48, "GdipCloneFont"),
+    (49, "GdipCloneFontFamily"),
     (50, "GdipCloneImage"),
     (51, "GdipCloneImageAttributes"),
     (52, "GdipCloneMatrix"),
     (53, "GdipClonePath"),
     (54, "GdipClonePen"),
     (55, "GdipCloneRegion"),
+    (56, "GdipCloneStringFormat"),
     (57, "GdipClosePathFigure"),
     (58, "GdipClosePathFigures"),
     (59, "GdipCombineRegionPath"),
     (60, "GdipCombineRegionRect"),
     (61, "GdipCombineRegionRectI"),
     (62, "GdipCombineRegionRegion"),
+    (63, "GdipComment"),
     (64, "GdipCreateAdjustableArrowCap"),
+    (65, "GdipCreateBitmapFromDirectDrawSurface"),
     (66, "GdipCreateBitmapFromFile"),
+    (67, "GdipCreateBitmapFromFileICM"),
+    (68, "GdipCreateBitmapFromGdiDib"),
     (69, "GdipCreateBitmapFromGraphics"),
     (70, "GdipCreateBitmapFromHBITMAP"),
+    (71, "GdipCreateBitmapFromHICON"),
+    (72, "GdipCreateBitmapFromResource"),
     (73, "GdipCreateBitmapFromScan0"),
+    (74, "GdipCreateBitmapFromStream"),
+    (75, "GdipCreateBitmapFromStreamICM"),
+    (76, "GdipCreateCachedBitmap"),
     (77, "GdipCreateCustomLineCap"),
+    (78, "GdipCreateFont"),
+    (79, "GdipCreateFontFamilyFromName"),
+    (80, "GdipCreateFontFromDC"),
+    (81, "GdipCreateFontFromLogfontA"),
+    (82, "GdipCreateFontFromLogfontW"),
     (83, "GdipCreateFromHDC2"),
     (84, "GdipCreateFromHDC"),
+    (85, "GdipCreateFromHWND"),
+    (86, "GdipCreateFromHWNDICM"),
     (87, "GdipCreateHBITMAPFromBitmap"),
+    (88, "GdipCreateHICONFromBitmap"),
+    (89, "GdipCreateHalftonePalette"),
+    (90, "GdipCreateHatchBrush"),
     (91, "GdipCreateImageAttributes"),
+    (92, "GdipCreateLineBrush"),
+    (93, "GdipCreateLineBrushFromRect"),
+    (94, "GdipCreateLineBrushFromRectI"),
+    (95, "GdipCreateLineBrushFromRectWithAngle"),
+    (96, "GdipCreateLineBrushFromRectWithAngleI"),
+    (97, "GdipCreateLineBrushI"),
     (98, "GdipCreateMatrix2"),
     (99, "GdipCreateMatrix3"),
     (100, "GdipCreateMatrix3I"),
     (101, "GdipCreateMatrix"),
+    (103, "GdipCreateMetafileFromFile"),
+    (104, "GdipCreateMetafileFromStream"),
+    (105, "GdipCreateMetafileFromWmf"),
+    (106, "GdipCreateMetafileFromWmfFile"),
     (107, "GdipCreatePath2"),
     (108, "GdipCreatePath2I"),
     (109, "GdipCreatePath"),
+    (110, "GdipCreatePathGradient"),
+    (111, "GdipCreatePathGradientFromPath"),
+    (112, "GdipCreatePathGradientI"),
     (113, "GdipCreatePathIter"),
     (114, "GdipCreatePen1"),
     (115, "GdipCreatePen2"),
@@ -598,14 +1015,26 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (120, "GdipCreateRegionRectI"),
     (121, "GdipCreateRegionRgnData"),
     (122, "GdipCreateSolidFill"),
+    (123, "GdipCreateStreamOnFile"),
+    (124, "GdipCreateStringFormat"),
+    (125, "GdipCreateTexture2"),
+    (126, "GdipCreateTexture2I"),
+    (127, "GdipCreateTexture"),
+    (128, "GdipCreateTextureIA"),
+    (129, "GdipCreateTextureIAI"),
     (130, "GdipDeleteBrush"),
+    (131, "GdipDeleteCachedBitmap"),
     (132, "GdipDeleteCustomLineCap"),
+    (133, "GdipDeleteFont"),
+    (134, "GdipDeleteFontFamily"),
     (135, "GdipDeleteGraphics"),
     (136, "GdipDeleteMatrix"),
     (137, "GdipDeletePath"),
     (138, "GdipDeletePathIter"),
     (139, "GdipDeletePen"),
+    (140, "GdipDeletePrivateFontCollection"),
     (141, "GdipDeleteRegion"),
+    (142, "GdipDeleteStringFormat"),
     (143, "GdipDisposeImage"),
     (144, "GdipDisposeImageAttributes"),
     (145, "GdipDrawArc"),
@@ -614,6 +1043,7 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (148, "GdipDrawBezierI"),
     (149, "GdipDrawBeziers"),
     (150, "GdipDrawBeziersI"),
+    (151, "GdipDrawCachedBitmap"),
     (152, "GdipDrawClosedCurve2"),
     (153, "GdipDrawClosedCurve2I"),
     (154, "GdipDrawClosedCurve"),
@@ -624,6 +1054,7 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (159, "GdipDrawCurve3I"),
     (160, "GdipDrawCurve"),
     (161, "GdipDrawCurveI"),
+    (162, "GdipDrawDriverString"),
     (163, "GdipDrawEllipse"),
     (164, "GdipDrawEllipseI"),
     (165, "GdipDrawImage"),
@@ -651,7 +1082,20 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (187, "GdipDrawRectangleI"),
     (188, "GdipDrawRectangles"),
     (189, "GdipDrawRectanglesI"),
+    (190, "GdipDrawString"),
     (192, "GdipEndContainer"),
+    (193, "GdipEnumerateMetafileDestPoint"),
+    (194, "GdipEnumerateMetafileDestPointI"),
+    (195, "GdipEnumerateMetafileDestPoints"),
+    (196, "GdipEnumerateMetafileDestPointsI"),
+    (197, "GdipEnumerateMetafileDestRect"),
+    (198, "GdipEnumerateMetafileDestRectI"),
+    (199, "GdipEnumerateMetafileSrcRectDestPoint"),
+    (200, "GdipEnumerateMetafileSrcRectDestPointI"),
+    (201, "GdipEnumerateMetafileSrcRectDestPoints"),
+    (202, "GdipEnumerateMetafileSrcRectDestPointsI"),
+    (203, "GdipEnumerateMetafileSrcRectDestRect"),
+    (204, "GdipEnumerateMetafileSrcRectDestRectI"),
     (205, "GdipFillClosedCurve2"),
     (206, "GdipFillClosedCurve2I"),
     (207, "GdipFillClosedCurve"),
@@ -672,11 +1116,15 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (222, "GdipFillRegion"),
     (223, "GdipFlattenPath"),
     (224, "GdipFlush"),
+    (225, "GdipFree"),
     (226, "GdipGetAdjustableArrowCapFillState"),
     (227, "GdipGetAdjustableArrowCapHeight"),
     (228, "GdipGetAdjustableArrowCapMiddleInset"),
     (229, "GdipGetAdjustableArrowCapWidth"),
+    (230, "GdipGetAllPropertyItems"),
     (231, "GdipGetBrushType"),
+    (232, "GdipGetCellAscent"),
+    (233, "GdipGetCellDescent"),
     (234, "GdipGetClip"),
     (235, "GdipGetClipBounds"),
     (236, "GdipGetClipBoundsI"),
@@ -688,10 +1136,27 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (242, "GdipGetCustomLineCapStrokeJoin"),
     (243, "GdipGetCustomLineCapType"),
     (244, "GdipGetCustomLineCapWidthScale"),
+    (245, "GdipGetDC"),
     (246, "GdipGetDpiX"),
     (247, "GdipGetDpiY"),
+    (248, "GdipGetEmHeight"),
     (249, "GdipGetEncoderParameterList"),
     (250, "GdipGetEncoderParameterListSize"),
+    (251, "GdipGetFamily"),
+    (252, "GdipGetFamilyName"),
+    (253, "GdipGetFontCollectionFamilyCount"),
+    (254, "GdipGetFontCollectionFamilyList"),
+    (255, "GdipGetFontHeight"),
+    (256, "GdipGetFontHeightGivenDPI"),
+    (257, "GdipGetFontSize"),
+    (258, "GdipGetFontStyle"),
+    (259, "GdipGetFontUnit"),
+    (260, "GdipGetGenericFontFamilyMonospace"),
+    (261, "GdipGetGenericFontFamilySansSerif"),
+    (262, "GdipGetGenericFontFamilySerif"),
+    (263, "GdipGetHatchBackgroundColor"),
+    (264, "GdipGetHatchForegroundColor"),
+    (265, "GdipGetHatchStyle"),
     (267, "GdipGetImageAttributesAdjustedPalette"),
     (268, "GdipGetImageBounds"),
     (269, "GdipGetImageDecoders"),
@@ -703,17 +1168,55 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (275, "GdipGetImageGraphicsContext"),
     (276, "GdipGetImageHeight"),
     (277, "GdipGetImageHorizontalResolution"),
+    (278, "GdipGetImagePalette"),
+    (279, "GdipGetImagePaletteSize"),
     (280, "GdipGetImagePixelFormat"),
     (281, "GdipGetImageRawFormat"),
+    (282, "GdipGetImageThumbnail"),
     (283, "GdipGetImageType"),
     (284, "GdipGetImageVerticalResolution"),
     (285, "GdipGetImageWidth"),
     (286, "GdipGetInterpolationMode"),
+    (287, "GdipGetLineBlend"),
+    (288, "GdipGetLineBlendCount"),
+    (289, "GdipGetLineColors"),
+    (290, "GdipGetLineGammaCorrection"),
+    (291, "GdipGetLinePresetBlend"),
+    (292, "GdipGetLinePresetBlendCount"),
+    (293, "GdipGetLineRect"),
+    (294, "GdipGetLineRectI"),
+    (295, "GdipGetLineSpacing"),
+    (296, "GdipGetLineTransform"),
+    (297, "GdipGetLineWrapMode"),
+    (298, "GdipGetLogFontA"),
+    (299, "GdipGetLogFontW"),
     (300, "GdipGetMatrixElements"),
+    (301, "GdipGetMetafileDownLevelRasterizationLimit"),
+    (303, "GdipGetMetafileHeaderFromFile"),
+    (304, "GdipGetMetafileHeaderFromMetafile"),
+    (305, "GdipGetMetafileHeaderFromStream"),
+    (306, "GdipGetMetafileHeaderFromWmf"),
+    (307, "GdipGetNearestColor"),
     (308, "GdipGetPageScale"),
     (309, "GdipGetPageUnit"),
     (310, "GdipGetPathData"),
     (311, "GdipGetPathFillMode"),
+    (312, "GdipGetPathGradientBlend"),
+    (313, "GdipGetPathGradientBlendCount"),
+    (314, "GdipGetPathGradientCenterColor"),
+    (315, "GdipGetPathGradientCenterPoint"),
+    (316, "GdipGetPathGradientCenterPointI"),
+    (317, "GdipGetPathGradientFocusScales"),
+    (318, "GdipGetPathGradientGammaCorrection"),
+    (320, "GdipGetPathGradientPointCount"),
+    (321, "GdipGetPathGradientPresetBlend"),
+    (322, "GdipGetPathGradientPresetBlendCount"),
+    (323, "GdipGetPathGradientRect"),
+    (324, "GdipGetPathGradientRectI"),
+    (325, "GdipGetPathGradientSurroundColorCount"),
+    (326, "GdipGetPathGradientSurroundColorsWithCount"),
+    (327, "GdipGetPathGradientTransform"),
+    (328, "GdipGetPathGradientWrapMode"),
     (329, "GdipGetPathLastPoint"),
     (330, "GdipGetPathPoints"),
     (331, "GdipGetPathPointsI"),
@@ -742,6 +1245,11 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (354, "GdipGetPenWidth"),
     (355, "GdipGetPixelOffsetMode"),
     (356, "GdipGetPointCount"),
+    (357, "GdipGetPropertyCount"),
+    (358, "GdipGetPropertyIdList"),
+    (359, "GdipGetPropertyItem"),
+    (360, "GdipGetPropertyItemSize"),
+    (361, "GdipGetPropertySize"),
     (362, "GdipGetRegionBounds"),
     (363, "GdipGetRegionBoundsI"),
     (364, "GdipGetRegionData"),
@@ -753,13 +1261,30 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (370, "GdipGetRenderingOrigin"),
     (371, "GdipGetSmoothingMode"),
     (372, "GdipGetSolidFillColor"),
+    (373, "GdipGetStringFormatAlign"),
+    (374, "GdipGetStringFormatDigitSubstitution"),
+    (375, "GdipGetStringFormatFlags"),
+    (376, "GdipGetStringFormatHotkeyPrefix"),
+    (377, "GdipGetStringFormatLineAlign"),
+    (378, "GdipGetStringFormatMeasurableCharacterRangeCount"),
+    (379, "GdipGetStringFormatTabStopCount"),
+    (380, "GdipGetStringFormatTabStops"),
+    (381, "GdipGetStringFormatTrimming"),
     (382, "GdipGetTextContrast"),
     (383, "GdipGetTextRenderingHint"),
+    (384, "GdipGetTextureImage"),
+    (385, "GdipGetTextureTransform"),
+    (386, "GdipGetTextureWrapMode"),
     (387, "GdipGetVisibleClipBounds"),
     (388, "GdipGetVisibleClipBoundsI"),
     (389, "GdipGetWorldTransform"),
     (390, "GdipGraphicsClear"),
+    (391, "GdipImageForceValidation"),
+    (392, "GdipImageGetFrameCount"),
+    (393, "GdipImageGetFrameDimensionsCount"),
+    (394, "GdipImageGetFrameDimensionsList"),
     (395, "GdipImageRotateFlip"),
+    (396, "GdipImageSelectActiveFrame"),
     (397, "GdipInvertMatrix"),
     (398, "GdipIsClipEmpty"),
     (399, "GdipIsEmptyRegion"),
@@ -770,6 +1295,7 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (404, "GdipIsMatrixInvertible"),
     (405, "GdipIsOutlineVisiblePathPoint"),
     (406, "GdipIsOutlineVisiblePathPointI"),
+    (407, "GdipIsStyleAvailable"),
     (408, "GdipIsVisibleClipEmpty"),
     (409, "GdipIsVisiblePathPoint"),
     (410, "GdipIsVisiblePathPointI"),
@@ -782,9 +1308,20 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (417, "GdipIsVisibleRegionRect"),
     (418, "GdipIsVisibleRegionRectI"),
     (419, "GdipLoadImageFromFile"),
+    (420, "GdipLoadImageFromFileICM"),
+    (421, "GdipLoadImageFromStream"),
+    (422, "GdipLoadImageFromStreamICM"),
+    (423, "GdipMeasureCharacterRanges"),
+    (424, "GdipMeasureDriverString"),
+    (425, "GdipMeasureString"),
+    (426, "GdipMultiplyLineTransform"),
     (427, "GdipMultiplyMatrix"),
+    (428, "GdipMultiplyPathGradientTransform"),
     (429, "GdipMultiplyPenTransform"),
+    (430, "GdipMultiplyTextureTransform"),
     (431, "GdipMultiplyWorldTransform"),
+    (432, "GdipNewInstalledFontCollection"),
+    (433, "GdipNewPrivateFontCollection"),
     (434, "GdipPathIterCopyData"),
     (435, "GdipPathIterEnumerate"),
     (436, "GdipPathIterGetCount"),
@@ -797,20 +1334,44 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (443, "GdipPathIterNextSubpath"),
     (444, "GdipPathIterNextSubpathPath"),
     (445, "GdipPathIterRewind"),
+    (446, "GdipPlayMetafileRecord"),
+    (447, "GdipPrivateAddFontFile"),
+    (448, "GdipPrivateAddMemoryFont"),
+    (449, "GdipRecordMetafile"),
+    (450, "GdipRecordMetafileFileName"),
+    (451, "GdipRecordMetafileFileNameI"),
+    (452, "GdipRecordMetafileI"),
+    (453, "GdipRecordMetafileStream"),
+    (454, "GdipRecordMetafileStreamI"),
+    (455, "GdipReleaseDC"),
+    (456, "GdipRemovePropertyItem"),
     (457, "GdipResetClip"),
     (458, "GdipResetImageAttributes"),
+    (459, "GdipResetLineTransform"),
+    (460, "GdipResetPageTransform"),
     (461, "GdipResetPath"),
+    (462, "GdipResetPathGradientTransform"),
     (463, "GdipResetPenTransform"),
+    (464, "GdipResetTextureTransform"),
     (465, "GdipResetWorldTransform"),
     (466, "GdipRestoreGraphics"),
     (467, "GdipReversePath"),
+    (468, "GdipRotateLineTransform"),
     (469, "GdipRotateMatrix"),
+    (470, "GdipRotatePathGradientTransform"),
     (471, "GdipRotatePenTransform"),
+    (472, "GdipRotateTextureTransform"),
     (473, "GdipRotateWorldTransform"),
+    (474, "GdipSaveAdd"),
+    (475, "GdipSaveAddImage"),
     (476, "GdipSaveGraphics"),
     (477, "GdipSaveImageToFile"),
+    (478, "GdipSaveImageToStream"),
+    (479, "GdipScaleLineTransform"),
     (480, "GdipScaleMatrix"),
+    (481, "GdipScalePathGradientTransform"),
     (482, "GdipScalePenTransform"),
+    (483, "GdipScaleTextureTransform"),
     (484, "GdipScaleWorldTransform"),
     (485, "GdipSetAdjustableArrowCapFillState"),
     (486, "GdipSetAdjustableArrowCapHeight"),
@@ -834,14 +1395,40 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (505, "GdipSetImageAttributesColorMatrix"),
     (506, "GdipSetImageAttributesGamma"),
     (507, "GdipSetImageAttributesNoOp"),
+    (508, "GdipSetImageAttributesOutputChannel"),
+    (509, "GdipSetImageAttributesOutputChannelColorProfile"),
     (510, "GdipSetImageAttributesRemapTable"),
+    (511, "GdipSetImageAttributesThreshold"),
+    (512, "GdipSetImageAttributesToIdentity"),
     (513, "GdipSetImageAttributesWrapMode"),
+    (514, "GdipSetImagePalette"),
     (515, "GdipSetInfinite"),
     (516, "GdipSetInterpolationMode"),
+    (517, "GdipSetLineBlend"),
+    (518, "GdipSetLineColors"),
+    (519, "GdipSetLineGammaCorrection"),
+    (520, "GdipSetLineLinearBlend"),
+    (521, "GdipSetLinePresetBlend"),
+    (522, "GdipSetLineSigmaBlend"),
+    (523, "GdipSetLineTransform"),
+    (524, "GdipSetLineWrapMode"),
     (525, "GdipSetMatrixElements"),
+    (526, "GdipSetMetafileDownLevelRasterizationLimit"),
     (527, "GdipSetPageScale"),
     (528, "GdipSetPageUnit"),
     (529, "GdipSetPathFillMode"),
+    (530, "GdipSetPathGradientBlend"),
+    (531, "GdipSetPathGradientCenterColor"),
+    (532, "GdipSetPathGradientCenterPoint"),
+    (533, "GdipSetPathGradientCenterPointI"),
+    (534, "GdipSetPathGradientFocusScales"),
+    (535, "GdipSetPathGradientGammaCorrection"),
+    (536, "GdipSetPathGradientLinearBlend"),
+    (538, "GdipSetPathGradientPresetBlend"),
+    (539, "GdipSetPathGradientSigmaBlend"),
+    (540, "GdipSetPathGradientSurroundColorsWithCount"),
+    (541, "GdipSetPathGradientTransform"),
+    (542, "GdipSetPathGradientWrapMode"),
     (543, "GdipSetPathMarker"),
     (544, "GdipSetPenBrushFill"),
     (545, "GdipSetPenColor"),
@@ -862,14 +1449,28 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (560, "GdipSetPenUnit"),
     (561, "GdipSetPenWidth"),
     (562, "GdipSetPixelOffsetMode"),
+    (563, "GdipSetPropertyItem"),
     (564, "GdipSetRenderingOrigin"),
     (565, "GdipSetSmoothingMode"),
     (566, "GdipSetSolidFillColor"),
+    (567, "GdipSetStringFormatAlign"),
+    (568, "GdipSetStringFormatDigitSubstitution"),
+    (569, "GdipSetStringFormatFlags"),
+    (570, "GdipSetStringFormatHotkeyPrefix"),
+    (571, "GdipSetStringFormatLineAlign"),
+    (572, "GdipSetStringFormatMeasurableCharacterRanges"),
+    (573, "GdipSetStringFormatTabStops"),
+    (574, "GdipSetStringFormatTrimming"),
     (575, "GdipSetTextContrast"),
     (576, "GdipSetTextRenderingHint"),
+    (577, "GdipSetTextureTransform"),
+    (578, "GdipSetTextureWrapMode"),
     (579, "GdipSetWorldTransform"),
     (580, "GdipShearMatrix"),
     (581, "GdipStartPathFigure"),
+    (582, "GdipStringFormatGetGenericDefault"),
+    (583, "GdipStringFormatGetGenericTypographic"),
+    (584, "GdipTestControl"),
     (585, "GdipTransformMatrixPoints"),
     (586, "GdipTransformMatrixPointsI"),
     (587, "GdipTransformPath"),
@@ -878,18 +1479,43 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (590, "GdipTransformRegion"),
     (591, "GdipTranslateClip"),
     (592, "GdipTranslateClipI"),
+    (593, "GdipTranslateLineTransform"),
     (594, "GdipTranslateMatrix"),
+    (595, "GdipTranslatePathGradientTransform"),
     (596, "GdipTranslatePenTransform"),
     (597, "GdipTranslateRegion"),
     (598, "GdipTranslateRegionI"),
+    (599, "GdipTranslateTextureTransform"),
     (600, "GdipTranslateWorldTransform"),
     (601, "GdipVectorTransformMatrixPoints"),
     (602, "GdipVectorTransformMatrixPointsI"),
+    (603, "GdipWarpPath"),
     (604, "GdipWidenPath"),
+    (605, "GdipWindingModeOutline"),
     (606, "GdiplusNotificationHook"),
     (607, "GdiplusNotificationUnhook"),
     (608, "GdiplusShutdown"),
     (609, "GdiplusStartup"),
+    (610, "GdipFindFirstImageItem"),
+    (611, "GdipFindNextImageItem"),
+    (612, "GdipGetImageItemData"),
+    (613, "GdipCreateEffect"),
+    (614, "GdipDeleteEffect"),
+    (615, "GdipGetEffectParameterSize"),
+    (616, "GdipGetEffectParameters"),
+    (617, "GdipSetEffectParameters"),
+    (618, "GdipInitializePalette"),
+    (619, "GdipBitmapCreateApplyEffect"),
+    (620, "GdipBitmapApplyEffect"),
+    (621, "GdipBitmapGetHistogram"),
+    (622, "GdipBitmapGetHistogramSize"),
+    (623, "GdipBitmapConvertFormat"),
+    (624, "GdipImageSetAbort"),
+    (625, "GdipGraphicsSetAbort"),
+    (626, "GdipDrawImageFX"),
+    (627, "GdipConvertToEmfPlus"),
+    (628, "GdipConvertToEmfPlusToFile"),
+    (629, "GdipConvertToEmfPlusToStream"),
 ];
 
 // ============================================================================
@@ -920,10 +1546,15 @@ const IMAGE_LOCK_MODE_WRITE: u32 = 0x0002;
 const IMAGE_LOCK_MODE_USER_INPUT_BUF: u32 = 0x0004;
 
 const IMAGE_TYPE_BITMAP: u32 = 1;
+const IMAGE_TYPE_METAFILE: u32 = 2;
 const UNIT_PIXEL: u32 = 2;
 
 const IMAGE_FLAGS_HAS_ALPHA: u32 = 0x0002;
 const IMAGE_FLAGS_COLOR_SPACE_RGB: u32 = 0x0010;
+const IMAGE_FLAGS_COLOR_SPACE_GRAY: u32 = 0x0040;
+const IMAGE_FLAGS_HAS_REAL_DPI: u32 = 0x1000;
+const IMAGE_FLAGS_HAS_REAL_PIXEL_SIZE: u32 = 0x2000;
+const IMAGE_FLAGS_READ_ONLY: u32 = 0x1_0000;
 
 const INTERPOLATION_MODE_NEAREST_NEIGHBOR: i32 = 5;
 
@@ -981,7 +1612,9 @@ pub type PixelFormat = i32;
 
 const PIXEL_FORMAT_DONT_CARE: PixelFormat = 0;
 const PIXEL_FORMAT_1BPP_INDEXED: PixelFormat = 0x0003_0101;
+const PIXEL_FORMAT_4BPP_INDEXED: PixelFormat = 0x0003_0402;
 const PIXEL_FORMAT_8BPP_INDEXED: PixelFormat = 0x0003_0803;
+const PIXEL_FORMAT_16BPP_GRAYSCALE: PixelFormat = 0x0010_1004;
 const PIXEL_FORMAT_16BPP_RGB555: PixelFormat = 0x0002_1005;
 const PIXEL_FORMAT_16BPP_RGB565: PixelFormat = 0x0002_1006;
 const PIXEL_FORMAT_16BPP_ARGB1555: PixelFormat = 0x0006_1007;
@@ -989,6 +1622,10 @@ const PIXEL_FORMAT_24BPP_RGB: PixelFormat = 0x0002_1808;
 const PIXEL_FORMAT_32BPP_RGB: PixelFormat = 0x0002_2009;
 const PIXEL_FORMAT_32BPP_ARGB: PixelFormat = 0x0026_200A;
 const PIXEL_FORMAT_32BPP_PARGB: PixelFormat = 0x000E_200B;
+const PIXEL_FORMAT_48BPP_RGB: PixelFormat = 0x0010_300C;
+const PIXEL_FORMAT_64BPP_ARGB: PixelFormat = 0x0034_400D;
+const PIXEL_FORMAT_64BPP_PARGB: PixelFormat = 0x001C_400E;
+const PIXEL_FORMAT_32BPP_CMYK: PixelFormat = 0x0000_200F;
 
 const MAX_IMAGE_DIM: u32 = 32_768;
 const MAX_OWNED_BYTES: usize = 256 * 1024 * 1024;
@@ -997,12 +1634,15 @@ const MAX_ENCODER_PARAMS: u32 = 64;
 fn pixel_format_bpp(fmt: PixelFormat) -> Option<u32> {
     match fmt {
         PIXEL_FORMAT_1BPP_INDEXED => Some(1),
+        PIXEL_FORMAT_4BPP_INDEXED => Some(4),
         PIXEL_FORMAT_8BPP_INDEXED => Some(8),
-        PIXEL_FORMAT_16BPP_RGB555 | PIXEL_FORMAT_16BPP_RGB565 | PIXEL_FORMAT_16BPP_ARGB1555 => {
-            Some(16)
-        }
+        PIXEL_FORMAT_16BPP_GRAYSCALE | PIXEL_FORMAT_16BPP_RGB555
+        | PIXEL_FORMAT_16BPP_RGB565 | PIXEL_FORMAT_16BPP_ARGB1555 => Some(16),
         PIXEL_FORMAT_24BPP_RGB => Some(24),
-        PIXEL_FORMAT_32BPP_RGB | PIXEL_FORMAT_32BPP_ARGB | PIXEL_FORMAT_32BPP_PARGB => Some(32),
+        PIXEL_FORMAT_32BPP_RGB | PIXEL_FORMAT_32BPP_ARGB
+        | PIXEL_FORMAT_32BPP_PARGB | PIXEL_FORMAT_32BPP_CMYK => Some(32),
+        PIXEL_FORMAT_48BPP_RGB => Some(48),
+        PIXEL_FORMAT_64BPP_ARGB | PIXEL_FORMAT_64BPP_PARGB => Some(64),
         _ => None,
     }
 }
@@ -1066,6 +1706,7 @@ const ENCODER_PARAM_VALUE_TYPE_LONG: u32 = 4;
 // ImageCodecFlags: Encoder (1) | Decoder (2) | SupportBitmap (4) | Builtin (0x10000)
 const CODEC_FLAGS_BUILTIN_RW: u32 = 0x0001_0007;
 
+#[derive(Clone, Copy)]
 struct CodecDesc {
     clsid: [u8; 16],
     format_id: [u8; 16],
@@ -1073,7 +1714,7 @@ struct CodecDesc {
     format_desc: &'static str,
     extensions: &'static str,
     mime_type: &'static str,
-    uti: &'static std::ffi::CStr,
+    encoder_uti: Option<&'static std::ffi::CStr>,
     supports_alpha: bool,
     sig_count: u32,
     sig_size: u32,
@@ -1089,7 +1730,7 @@ const BUILTIN_CODECS: &[CodecDesc] = &[
         format_desc: "BMP",
         extensions: "*.BMP;*.DIB;*.RLE",
         mime_type: "image/bmp",
-        uti: c"com.microsoft.bmp",
+        encoder_uti: Some(c"com.microsoft.bmp"),
         supports_alpha: false,
         sig_count: 1,
         sig_size: 2,
@@ -1103,7 +1744,7 @@ const BUILTIN_CODECS: &[CodecDesc] = &[
         format_desc: "JPEG",
         extensions: "*.JPG;*.JPEG;*.JPE;*.JFIF",
         mime_type: "image/jpeg",
-        uti: c"public.jpeg",
+        encoder_uti: Some(c"public.jpeg"),
         supports_alpha: false,
         sig_count: 1,
         sig_size: 2,
@@ -1117,7 +1758,7 @@ const BUILTIN_CODECS: &[CodecDesc] = &[
         format_desc: "GIF",
         extensions: "*.GIF",
         mime_type: "image/gif",
-        uti: c"com.compuserve.gif",
+        encoder_uti: Some(c"com.compuserve.gif"),
         supports_alpha: true,
         sig_count: 2,
         sig_size: 6,
@@ -1131,12 +1772,12 @@ const BUILTIN_CODECS: &[CodecDesc] = &[
         format_desc: "TIFF",
         extensions: "*.TIF;*.TIFF",
         mime_type: "image/tiff",
-        uti: c"public.tiff",
+        encoder_uti: Some(c"public.tiff"),
         supports_alpha: true,
         sig_count: 2,
-        sig_size: 2,
-        sig_pattern: b"IIMM",
-        sig_mask: &[0xFF; 4],
+        sig_size: 4,
+        sig_pattern: b"II*\0MM\0*",
+        sig_mask: &[0xFF; 8],
     },
     CodecDesc {
         clsid: CLSID_PNG_CODEC,
@@ -1145,7 +1786,7 @@ const BUILTIN_CODECS: &[CodecDesc] = &[
         format_desc: "PNG",
         extensions: "*.PNG",
         mime_type: "image/png",
-        uti: c"public.png",
+        encoder_uti: Some(c"public.png"),
         supports_alpha: true,
         sig_count: 1,
         sig_size: 8,
@@ -1174,9 +1815,21 @@ struct ImageCodecInfo {
 
 const _: () = assert!(std::mem::size_of::<ImageCodecInfo>() == 104);
 
-fn codec_list_buffer_size() -> usize {
-    let mut total = BUILTIN_CODECS.len() * std::mem::size_of::<ImageCodecInfo>();
-    for c in BUILTIN_CODECS {
+unsafe fn codec_list_size(codecs: &[CodecDesc], count: *mut u32, size: *mut u32) -> GpStatus {
+    if !is_initialized() {
+        return STATUS_GDIPLUS_NOT_INITIALIZED;
+    }
+    if !guest_buffer(count, 1, true) || !guest_buffer(size, 1, true) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    count.write_unaligned(codecs.len() as u32);
+    size.write_unaligned(codec_list_buffer_size(codecs) as u32);
+    STATUS_OK
+}
+
+fn codec_list_buffer_size(codecs: &[CodecDesc]) -> usize {
+    let mut total = std::mem::size_of::<ImageCodecInfo>() * codecs.len();
+    for c in codecs {
         // UTF-16LE NUL-terminated strings (2-byte aligned).
         for s in [c.codec_name, c.format_desc, c.extensions, c.mime_type] {
             total = (total + 1) & !1;
@@ -1207,23 +1860,34 @@ unsafe fn push_bytes_into(base: *mut u8, tail: &mut usize, bytes: &[u8]) -> *con
     ptr as *const u8
 }
 
-unsafe fn write_codec_list(num: u32, size: u32, buf: *mut c_void) -> GpStatus {
+unsafe fn write_codec_list(
+    codecs: &[CodecDesc],
+    num: u32,
+    size: u32,
+    buf: *mut c_void,
+) -> GpStatus {
+    if !is_initialized() {
+        return STATUS_GDIPLUS_NOT_INITIALIZED;
+    }
     if buf.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    let count = BUILTIN_CODECS.len();
+    let count = codecs.len();
     if (num as usize) != count {
         return STATUS_INVALID_PARAMETER;
     }
-    let needed = codec_list_buffer_size();
+    let needed = codec_list_buffer_size(codecs);
     if (size as usize) < needed {
         return STATUS_INSUFFICIENT_BUFFER;
     }
 
     let base = buf as *mut u8;
+    if !guest_buffer(base, needed, true) {
+        return STATUS_INVALID_PARAMETER;
+    }
     let mut tail = count * std::mem::size_of::<ImageCodecInfo>();
 
-    for (i, c) in BUILTIN_CODECS.iter().enumerate() {
+    for (i, c) in codecs.iter().enumerate() {
         let codec_name = push_wide_into(base, &mut tail, c.codec_name);
         let format_description = push_wide_into(base, &mut tail, c.format_desc);
         let filename_extension = push_wide_into(base, &mut tail, c.extensions);
@@ -1239,7 +1903,11 @@ unsafe fn write_codec_list(num: u32, size: u32, buf: *mut c_void) -> GpStatus {
             format_description,
             filename_extension,
             mime_type,
-            flags: CODEC_FLAGS_BUILTIN_RW,
+            flags: match c.format_id {
+                metafile::FORMAT_EMF | metafile::FORMAT_WMF => 0x0001_000a, // vector decoder
+                frames::ICON => 0x0001_0006, // bitmap decoder
+                _ => CODEC_FLAGS_BUILTIN_RW,
+            },
             version: 1,
             sig_count: c.sig_count,
             sig_size: c.sig_size,
@@ -1279,10 +1947,13 @@ fn is_initialized() -> bool {
 }
 
 fn default_image_flags(fmt: PixelFormat) -> u32 {
-    let mut f = IMAGE_FLAGS_COLOR_SPACE_RGB;
-    if matches!(
+    // Raw scan0 bitmaps carry format flags only. Decoder-supplied images
+    // additionally identify a color space and real dimensions.
+    let mut f = 0;
+    if indexed::is_indexed(fmt) || matches!(
         fmt,
         PIXEL_FORMAT_32BPP_ARGB | PIXEL_FORMAT_32BPP_PARGB | PIXEL_FORMAT_16BPP_ARGB1555
+            | PIXEL_FORMAT_64BPP_ARGB | PIXEL_FORMAT_64BPP_PARGB
     ) {
         f |= IMAGE_FLAGS_HAS_ALPHA;
     }
@@ -1315,6 +1986,9 @@ struct GpImageObj {
     yres: f32,
     flags: u32,
     backing: PixelBacking,
+    palette: palette::Palette,
+    frames: frames::Frames,
+    properties: properties::Properties,
     lock_state: Option<BitmapLockState>,
 }
 
@@ -1335,6 +2009,9 @@ impl GpImageObj {
             yres: 96.0,
             flags: default_image_flags(format),
             backing,
+            palette: palette::Palette::for_format(format),
+            frames: frames::Frames::default(),
+            properties: properties::Properties::default(),
             lock_state: None,
         }
     }
@@ -1349,6 +2026,9 @@ impl GpImageObj {
             yres: self.yres,
             flags: self.flags,
             backing: self.backing.clone(),
+            palette: self.palette.clone(),
+            frames: self.frames.clone(),
+            properties: self.properties.clone(),
             lock_state: None,
         }
     }
@@ -1379,6 +2059,95 @@ fn get_image(handle: *mut c_void) -> Option<Arc<Mutex<GpImageObj>>> {
         .cloned()
 }
 
+// Bitmap accessors must not accept a vector image. Metadata access is shared
+// instead, and takes a snapshot before returning pointers to guest code.
+// Wine 12.0-rc2 dlls/gdiplus/image.c (C) 2007 Google (Evan Stade) and the
+// Wine authors, LGPL-2.1-or-later.
+struct ImageInfo {
+    kind: u32,
+    format: PixelFormat,
+    raw_format: [u8; 16],
+    flags: u32,
+    xres: f32,
+    yres: f32,
+    width: u32,
+    height: u32,
+    bounds: GpRectF,
+    recording: bool,
+    frames: u32,
+}
+
+fn image_info(handle: *mut c_void) -> Option<ImageInfo> {
+    if let Some(entry) = get_image(handle) {
+        let img = entry.lock().unwrap_or_else(|e| e.into_inner());
+        Some(ImageInfo {
+            kind: IMAGE_TYPE_BITMAP,
+            format: img.format,
+            raw_format: img.raw_format,
+            flags: img.flags,
+            xres: img.xres,
+            yres: img.yres,
+            width: img.width,
+            height: img.height,
+            bounds: GpRectF {
+                x: 0.0,
+                y: 0.0,
+                width: img.width as f32,
+                height: img.height as f32,
+            },
+            recording: false,
+            frames: img.frames.count,
+        })
+    } else {
+        let img = metafile::get(handle)?;
+        Some(ImageInfo {
+            kind: IMAGE_TYPE_METAFILE,
+            format: PIXEL_FORMAT_24BPP_RGB,
+            raw_format: img.raw_format,
+            flags: 0,
+            xres: img.xres,
+            yres: img.yres,
+            width: img.bounds.width as u32,
+            height: img.bounds.height as u32,
+            bounds: img.bounds,
+            recording: img.recorder.is_some(),
+            frames: 1,
+        })
+    }
+}
+
+unsafe fn image_property<T: Copy>(
+    image: *mut c_void,
+    out: *mut T,
+    read: impl FnOnce(ImageInfo) -> Option<T>,
+) -> GpStatus {
+    if !is_initialized() {
+        return STATUS_GDIPLUS_NOT_INITIALIZED;
+    }
+    if !guest_buffer(out, 1, true) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let Some(value) = image_info(image).and_then(read) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    out.write_unaligned(value);
+    STATUS_OK
+}
+
+// GdipCreateBitmapFrom* shares the decoder with GdipLoadImageFrom*, but
+// disposes a decoded metafile and clears the output for this bitmap-only API.
+unsafe fn require_bitmap(status: GpStatus, out: *mut *mut c_void) -> GpStatus {
+    if status != STATUS_OK {
+        return status;
+    }
+    let image = out.read_unaligned();
+    if metafile::dispose(image).is_some() {
+        out.write_unaligned(std::ptr::null_mut());
+        return STATUS_GENERIC_ERROR;
+    }
+    STATUS_OK
+}
+
 fn matrices() -> &'static Mutex<HashMap<usize, [f32; 6]>> {
     static MAP: OnceLock<Mutex<HashMap<usize, [f32; 6]>>> = OnceLock::new();
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
@@ -1393,11 +2162,6 @@ fn insert_matrix(m: [f32; 6]) -> usize {
     h
 }
 
-#[derive(Clone, Copy)]
-struct GpBrushObj {
-    color: u32,
-}
-
 fn brushes() -> &'static Mutex<HashMap<usize, GpBrushObj>> {
     static MAP: OnceLock<Mutex<HashMap<usize, GpBrushObj>>> = OnceLock::new();
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
@@ -1405,7 +2169,7 @@ fn brushes() -> &'static Mutex<HashMap<usize, GpBrushObj>> {
 
 #[derive(Clone)]
 struct GpPenObj {
-    color: u32,
+    brush: GpBrushObj,
     width: f32,
     unit: u32,
     line_caps: [u32; 2],
@@ -1430,10 +2194,30 @@ fn pens() -> &'static Mutex<HashMap<usize, GpPenObj>> {
 enum GraphicsTarget {
     Image(Arc<Mutex<GpImageObj>>),
     Hdc(usize),
+    Recording(Arc<Mutex<recording::Recorder>>),
+}
+
+// Only surfaces can be rasterized directly. A recording target must
+// receive the drawing command before sampling or clipping in device space.
+enum RasterTarget<'a> {
+    Image(&'a Arc<Mutex<GpImageObj>>),
+    Hdc(&'a usize),
+}
+
+impl GraphicsTarget {
+    fn raster(&self) -> Option<RasterTarget<'_>> {
+        match self {
+            Self::Image(image) => Some(RasterTarget::Image(image)),
+            Self::Hdc(hdc) => Some(RasterTarget::Hdc(hdc)),
+            Self::Recording(_) => None,
+        }
+    }
 }
 
 struct GpGraphicsObj {
     target: GraphicsTarget,
+    window: Option<usize>,
+    dc: Option<device::Lease>,
     state: state::GraphicsState,
     saved: Vec<(bool, state::GraphicsState)>,
     dpi_x: f32,
@@ -1500,8 +2284,9 @@ fn read_scanline(img: &GpImageObj, y: u32, row_bytes: usize, out: &mut [u8]) -> 
 }
 
 /// Convert one scanline in `format` into top-down `[R, G, B, A]` pixels.
-fn decode_scanline_to_rgba(fmt: PixelFormat, row: &[u8], width: u32, dst: &mut [u8]) -> bool {
-    let w = width as usize;
+fn decode_scanline_to_rgba(img: &GpImageObj, row: &[u8], dst: &mut [u8]) -> bool {
+    let fmt = img.format;
+    let w = img.width as usize;
     if dst.len() < w * 4 {
         return false;
     }
@@ -1588,33 +2373,15 @@ fn decode_scanline_to_rgba(fmt: PixelFormat, row: &[u8], width: u32, dst: &mut [
             }
             true
         }
-        PIXEL_FORMAT_8BPP_INDEXED => {
-            if row.len() < w {
-                return false;
-            }
+        PIXEL_FORMAT_1BPP_INDEXED | PIXEL_FORMAT_4BPP_INDEXED | PIXEL_FORMAT_8BPP_INDEXED
+        | PIXEL_FORMAT_16BPP_GRAYSCALE | PIXEL_FORMAT_32BPP_CMYK
+        | PIXEL_FORMAT_48BPP_RGB | PIXEL_FORMAT_64BPP_ARGB | PIXEL_FORMAT_64BPP_PARGB => {
             for x in 0..w {
-                let v = row[x];
-                let d = x * 4;
-                dst[d] = v;
-                dst[d + 1] = v;
-                dst[d + 2] = v;
-                dst[d + 3] = 0xFF;
-            }
-            true
-        }
-        PIXEL_FORMAT_1BPP_INDEXED => {
-            let need = (w + 7) / 8;
-            if row.len() < need {
-                return false;
-            }
-            for x in 0..w {
-                let bit = (row[x / 8] >> (7 - (x % 8))) & 1;
-                let v = if bit != 0 { 0xFF } else { 0 };
-                let d = x * 4;
-                dst[d] = v;
-                dst[d + 1] = v;
-                dst[d + 2] = v;
-                dst[d + 3] = 0xFF;
+                let Some(color) = decode_image_pixel(img, row, x) else {
+                    return false;
+                };
+                let [a, r, g, b] = color.to_be_bytes();
+                dst[x * 4..x * 4 + 4].copy_from_slice(&[r, g, b, a]);
             }
             true
         }
@@ -1639,9 +2406,8 @@ fn materialize_rgba(img: &GpImageObj) -> Option<Vec<u8>> {
         }
         let dst_off = (y as usize) * rgba_stride;
         if !decode_scanline_to_rgba(
-            img.format,
+            img,
             &src_row,
-            img.width,
             &mut out[dst_off..dst_off + rgba_stride],
         ) {
             return None;
@@ -1657,20 +2423,10 @@ fn read_pixel_argb(img: &GpImageObj, x: u32, y: u32) -> Option<u32> {
         return None;
     }
     let ux = x as usize;
-    let (byte_off, byte_len) = match img.format {
-        PIXEL_FORMAT_32BPP_ARGB | PIXEL_FORMAT_32BPP_PARGB | PIXEL_FORMAT_32BPP_RGB => {
-            (ux.checked_mul(4)?, 4usize)
-        }
-        PIXEL_FORMAT_24BPP_RGB => (ux.checked_mul(3)?, 3usize),
-        PIXEL_FORMAT_16BPP_RGB555 | PIXEL_FORMAT_16BPP_RGB565 | PIXEL_FORMAT_16BPP_ARGB1555 => {
-            (ux.checked_mul(2)?, 2usize)
-        }
-        PIXEL_FORMAT_8BPP_INDEXED => (ux, 1usize),
-        PIXEL_FORMAT_1BPP_INDEXED => (ux / 8, 1usize),
-        _ => return None,
-    };
-
-    let mut raw = [0u8; 4];
+    let bpp = pixel_format_bpp(img.format)? as usize;
+    let byte_off = ux.checked_mul(bpp)? / 8;
+    let byte_len = bpp.div_ceil(8);
+    let mut raw = [0u8; 8];
     match &img.backing {
         PixelBacking::Owned { bytes, stride } => {
             let off = (y as usize).checked_mul(*stride)?.checked_add(byte_off)?;
@@ -1689,150 +2445,26 @@ fn read_pixel_argb(img: &GpImageObj, x: u32, y: u32) -> Option<u32> {
         }
     }
 
-    let (r, g, b, a) = match img.format {
-        PIXEL_FORMAT_32BPP_ARGB => (raw[2], raw[1], raw[0], raw[3]),
-        PIXEL_FORMAT_32BPP_PARGB => {
-            // Per Windows GDI+ Bitmap::GetPixel contract, unpremultiply PARGB -> straight ARGB.
-            let a = raw[3];
-            if a == 0 {
-                (0, 0, 0, 0)
-            } else if a == 255 {
-                (raw[2], raw[1], raw[0], 255)
-            } else {
-                let a32 = a as u32;
-                let r = (((raw[2] as u32) * 255 + a32 / 2) / a32).min(255) as u8;
-                let g = (((raw[1] as u32) * 255 + a32 / 2) / a32).min(255) as u8;
-                let b = (((raw[0] as u32) * 255 + a32 / 2) / a32).min(255) as u8;
-                (r, g, b, a)
-            }
-        }
-        PIXEL_FORMAT_32BPP_RGB | PIXEL_FORMAT_24BPP_RGB => (raw[2], raw[1], raw[0], 0xFF),
-        PIXEL_FORMAT_16BPP_RGB555 => {
-            let v = u16::from_le_bytes([raw[0], raw[1]]);
-            (
-                ((((v >> 10) & 0x1F) * 255 + 15) / 31) as u8,
-                ((((v >> 5) & 0x1F) * 255 + 15) / 31) as u8,
-                (((v & 0x1F) * 255 + 15) / 31) as u8,
-                0xFF,
-            )
-        }
-        PIXEL_FORMAT_16BPP_RGB565 => {
-            let v = u16::from_le_bytes([raw[0], raw[1]]);
-            (
-                ((((v >> 11) & 0x1F) * 255 + 15) / 31) as u8,
-                ((((v >> 5) & 0x3F) * 255 + 31) / 63) as u8,
-                (((v & 0x1F) * 255 + 15) / 31) as u8,
-                0xFF,
-            )
-        }
-        PIXEL_FORMAT_16BPP_ARGB1555 => {
-            let v = u16::from_le_bytes([raw[0], raw[1]]);
-            (
-                ((((v >> 10) & 0x1F) * 255 + 15) / 31) as u8,
-                ((((v >> 5) & 0x1F) * 255 + 15) / 31) as u8,
-                (((v & 0x1F) * 255 + 15) / 31) as u8,
-                if (v & 0x8000) != 0 { 0xFF } else { 0 },
-            )
-        }
-        PIXEL_FORMAT_8BPP_INDEXED => (raw[0], raw[0], raw[0], 0xFF),
-        PIXEL_FORMAT_1BPP_INDEXED => {
-            let bit = (raw[0] >> (7 - (ux % 8))) & 1;
-            let v = if bit != 0 { 0xFF } else { 0 };
-            (v, v, v, 0xFF)
-        }
-        _ => return None,
+    // Only the addressed byte was copied for sub-byte indices.
+    let sub_x = match img.format {
+        PIXEL_FORMAT_1BPP_INDEXED => ux % 8,
+        PIXEL_FORMAT_4BPP_INDEXED => ux % 2,
+        _ => 0,
     };
-    Some(((a as u32) << 24) | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32))
+    decode_image_pixel(img, &raw[..byte_len], sub_x)
 }
 
 fn write_pixel_argb(img: &mut GpImageObj, x: u32, y: u32, argb: u32) -> bool {
     if x >= img.width || y >= img.height {
         return false;
     }
-    let a = ((argb >> 24) & 0xFF) as u8;
-    let r = ((argb >> 16) & 0xFF) as u8;
-    let g = ((argb >> 8) & 0xFF) as u8;
-    let b = (argb & 0xFF) as u8;
-
-    let write_into = |dst: &mut [u8], fmt: PixelFormat, ux: usize| -> bool {
-        match fmt {
-            PIXEL_FORMAT_32BPP_ARGB => {
-                let off = ux * 4;
-                if off + 4 > dst.len() {
-                    return false;
-                }
-                dst[off] = b;
-                dst[off + 1] = g;
-                dst[off + 2] = r;
-                dst[off + 3] = a;
-                true
-            }
-            PIXEL_FORMAT_32BPP_PARGB => {
-                // Per Windows GDI+ Bitmap::SetPixel contract, premultiply straight ARGB into PARGB storage.
-                let off = ux * 4;
-                if off + 4 > dst.len() {
-                    return false;
-                }
-                let a32 = a as u32;
-                dst[off] = ((b as u32 * a32 + 127) / 255) as u8;
-                dst[off + 1] = ((g as u32 * a32 + 127) / 255) as u8;
-                dst[off + 2] = ((r as u32 * a32 + 127) / 255) as u8;
-                dst[off + 3] = a;
-                true
-            }
-            PIXEL_FORMAT_32BPP_RGB => {
-                let off = ux * 4;
-                if off + 4 > dst.len() {
-                    return false;
-                }
-                dst[off] = b;
-                dst[off + 1] = g;
-                dst[off + 2] = r;
-                dst[off + 3] = 0xFF;
-                true
-            }
-            PIXEL_FORMAT_24BPP_RGB => {
-                let off = ux * 3;
-                if off + 3 > dst.len() {
-                    return false;
-                }
-                dst[off] = b;
-                dst[off + 1] = g;
-                dst[off + 2] = r;
-                true
-            }
-            PIXEL_FORMAT_16BPP_RGB555 => {
-                let off = ux * 2;
-                if off + 2 > dst.len() {
-                    return false;
-                }
-                let v = (((r as u16) >> 3) << 10) | (((g as u16) >> 3) << 5) | ((b as u16) >> 3);
-                dst[off..off + 2].copy_from_slice(&v.to_le_bytes());
-                true
-            }
-            PIXEL_FORMAT_16BPP_RGB565 => {
-                let off = ux * 2;
-                if off + 2 > dst.len() {
-                    return false;
-                }
-                let v = (((r as u16) >> 3) << 11) | (((g as u16) >> 2) << 5) | ((b as u16) >> 3);
-                dst[off..off + 2].copy_from_slice(&v.to_le_bytes());
-                true
-            }
-            PIXEL_FORMAT_16BPP_ARGB1555 => {
-                let off = ux * 2;
-                if off + 2 > dst.len() {
-                    return false;
-                }
-                let a1 = if a >= 128 { 0x8000u16 } else { 0 };
-                let v = a1 | (((r as u16) >> 3) << 10) | (((g as u16) >> 3) << 5) | ((b as u16) >> 3);
-                dst[off..off + 2].copy_from_slice(&v.to_le_bytes());
-                true
-            }
-            _ => false,
+    if indexed::is_indexed(img.format) {
+        if img.palette.entries.is_empty() {
+            return false;
         }
-    };
-
+        let index = img.palette.nearest(argb);
+        return indexed::write_index(img, x as usize, y as usize, index as u8);
+    }
     match &mut img.backing {
         PixelBacking::Owned { bytes, stride } => {
             let Some(off) = (y as usize).checked_mul(*stride) else {
@@ -1844,78 +2476,78 @@ fn write_pixel_argb(img: &mut GpImageObj, x: u32, y: u32, argb: u32) -> bool {
             if end > bytes.len() {
                 return false;
             }
-            write_into(&mut bytes[off..end], img.format, x as usize)
+            encode_image_pixel(img.format, &img.palette, &mut bytes[off..end], x as usize, argb)
         }
-        PixelBacking::External { scan0, stride } => {
+        PixelBacking::External { .. } => {
             let Some(bpp) = pixel_format_bpp(img.format) else {
                 return false;
             };
             let px_bytes = (bpp / 8) as usize;
-            if px_bytes == 0 {
-                return false;
-            }
-            let delta = (y as i128) * (*stride as i128) + ((x as i128) * (px_bytes as i128));
-            let Ok(addr) = u64::try_from((*scan0 as i128) + delta) else {
-                return false;
-            };
-            let mut probe = [0u8; 4];
-            if !crate::crash::safe_read(addr, &mut probe[..px_bytes]) {
-                return false;
-            }
-            if !write_into(&mut probe[..px_bytes], img.format, 0) {
-                return false;
-            }
-            unsafe {
-                crate::kernel32::memory::write_guest_io_bytes(
-                    addr as usize as *mut u8,
-                    &probe[..px_bytes],
-                )
-                .is_ok()
-            }
+            let mut pixel = [0u8; 8];
+            let Some(bytes) = pixel.get_mut(..px_bytes) else { return false };
+            encode_pixel_to_row(img.format, bytes, 0, argb)
+                && pixels::write_span(img, y, x as usize * px_bytes, bytes)
         }
     }
-}
-
-/// Extract optional JPEG `EncoderQuality` (`0..=100`) from a Win64 `EncoderParameters*`.
-fn extract_jpeg_quality(encoder_params: *const c_void) -> Option<f64> {
-    if encoder_params.is_null() {
-        return None;
-    }
-    let base = encoder_params as usize as u64;
-    let mut count_bytes = [0u8; 4];
-    if !crate::crash::safe_read(base, &mut count_bytes) {
-        return None;
-    }
-    let count = u32::from_le_bytes(count_bytes).min(MAX_ENCODER_PARAMS);
-    // Win64 EncoderParameters: Count (u32 @0) + 4B pad + Parameter[Count] (each 32B @8).
-    for i in 0..count {
-        let Some(p_addr) = base.checked_add(8u64.saturating_add((i as u64) * 32)) else {
-            break;
-        };
-        let mut pbuf = [0u8; 32];
-        if !crate::crash::safe_read(p_addr, &mut pbuf) {
-            break;
-        }
-        if pbuf[0..16] != ENCODER_QUALITY_GUID {
-            continue;
-        }
-        let num_values = u32::from_le_bytes(pbuf[16..20].try_into().ok()?);
-        let value_type = u32::from_le_bytes(pbuf[20..24].try_into().ok()?);
-        let value_ptr = u64::from_le_bytes(pbuf[24..32].try_into().ok()?);
-        if num_values >= 1 && value_type == ENCODER_PARAM_VALUE_TYPE_LONG && value_ptr != 0 {
-            let mut qbytes = [0u8; 4];
-            if crate::crash::safe_read(value_ptr, &mut qbytes) {
-                let q = u32::from_le_bytes(qbytes).min(100);
-                return Some((q as f64) / 100.0);
-            }
-        }
-    }
-    None
 }
 
 // ============================================================================
 // Apple CoreGraphics + ImageIO Codec Backend (macOS & iOS)
 // ============================================================================
+
+struct EncodingFrame {
+    width: u32,
+    height: u32,
+    format: PixelFormat,
+    rgba: Vec<u8>,
+    xres: f32,
+    yres: f32,
+    properties: properties::Properties,
+}
+
+/// Encode a tightly packed, straight RGBA8 surface from another runtime
+/// module. No GDI+ handle, startup token, or filesystem access is involved.
+pub(super) fn encode_rgba8(width: u32, height: u32, rgba: Vec<u8>, gif: bool) -> Option<Vec<u8>> {
+    if width == 0 || height == 0 || width > MAX_IMAGE_DIM || height > MAX_IMAGE_DIM {
+        return None;
+    }
+    let len = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+    if len != rgba.len() || len > MAX_OWNED_BYTES {
+        return None;
+    }
+    let id = if gif { CLSID_GIF_CODEC } else { CLSID_TIFF_CODEC };
+    let codec = BUILTIN_CODECS.iter().find(|codec| codec.clsid == id)?;
+    let frame = EncodingFrame {
+        width,
+        height,
+        format: PIXEL_FORMAT_32BPP_ARGB,
+        rgba,
+        xres: 96.0,
+        yres: 96.0,
+        properties: properties::Properties::default(),
+    };
+    save::encode(&[frame], codec, None).ok()
+}
+
+fn encoding_frame(image: *mut c_void) -> Result<EncodingFrame, GpStatus> {
+    let Some(entry) = get_image(image) else {
+        return image_ops::rasterize(image);
+    };
+    let obj = entry.lock().unwrap_or_else(|e| e.into_inner());
+    if obj.lock_state.is_some() {
+        return Err(STATUS_OBJECT_BUSY);
+    }
+    let rgba = materialize_rgba(&obj).ok_or(STATUS_GENERIC_ERROR)?;
+    Ok(EncodingFrame {
+        width: obj.width,
+        height: obj.height,
+        format: obj.format,
+        rgba,
+        xres: obj.xres,
+        yres: obj.yres,
+        properties: obj.properties.clone(),
+    })
+}
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 mod apple_imageio {
@@ -1991,12 +2623,9 @@ mod apple_imageio {
         static kCFTypeDictionaryValueCallBacks: u8;
         fn CFRelease(cf: *const c_void);
         fn CFDataCreate(alloc: *const c_void, bytes: *const u8, len: isize) -> *const c_void;
-        fn CFURLCreateFromFileSystemRepresentation(
-            alloc: *const c_void,
-            buf: *const u8,
-            len: isize,
-            is_dir: bool,
-        ) -> *const c_void;
+        fn CFDataCreateMutable(alloc: *const c_void, cap: isize) -> *mut c_void;
+        fn CFDataGetLength(data: *const c_void) -> isize;
+        fn CFDataGetBytePtr(data: *const c_void) -> *const u8;
         fn CFStringCreateWithCString(
             alloc: *const c_void,
             s: *const std::ffi::c_char,
@@ -2008,6 +2637,10 @@ mod apple_imageio {
             buf_size: isize,
             enc: u32,
         ) -> u8;
+        fn CFGetTypeID(object: *const c_void) -> usize;
+        fn CFNumberGetTypeID() -> usize;
+        fn CFNumberGetValue(number: *const c_void, ty: isize, value: *mut c_void) -> u8;
+        fn CFDictionaryGetValue(dict: *const c_void, key: *const c_void) -> *const c_void;
         fn CFNumberCreate(
             alloc: *const c_void,
             ty: isize,
@@ -2026,6 +2659,7 @@ mod apple_imageio {
     #[link(name = "CoreGraphics", kind = "framework")]
     extern "C" {
         fn CGColorSpaceCreateDeviceRGB() -> *mut c_void;
+        fn CGColorSpaceCreateDeviceGray() -> *mut c_void;
         fn CGColorSpaceRelease(cs: *mut c_void);
         fn CGDataProviderCreateWithCFData(data: *const c_void) -> *mut c_void;
         fn CGDataProviderRelease(provider: *mut c_void);
@@ -2045,6 +2679,8 @@ mod apple_imageio {
         fn CGImageGetWidth(img: *mut c_void) -> usize;
         fn CGImageGetHeight(img: *mut c_void) -> usize;
         fn CGImageGetAlphaInfo(img: *mut c_void) -> u32;
+        fn CGImageGetColorSpace(img: *mut c_void) -> *const c_void;
+        fn CGColorSpaceGetModel(space: *const c_void) -> i32;
         fn CGImageRelease(img: *mut c_void);
         fn CGBitmapContextCreate(
             data: *mut c_void,
@@ -2062,16 +2698,24 @@ mod apple_imageio {
     #[link(name = "ImageIO", kind = "framework")]
     extern "C" {
         static kCGImageDestinationLossyCompressionQuality: *const c_void;
-        fn CGImageDestinationCreateWithURL(
-            url: *const c_void,
-            ty: *const c_void,
-            count: usize,
-            opts: *const c_void,
-        ) -> *mut c_void;
+        static kCGImagePropertyDPIWidth: *const c_void;
+        static kCGImagePropertyDPIHeight: *const c_void;
+        static kCGImagePropertyTIFFDictionary: *const c_void;
+        static kCGImagePropertyTIFFCompression: *const c_void;
+        fn CGImageSourceCopyPropertiesAtIndex(
+            source: *mut c_void, index: usize, opts: *const c_void,
+        ) -> *const c_void;
         fn CGImageDestinationAddImage(dest: *mut c_void, img: *mut c_void, props: *const c_void);
         fn CGImageDestinationFinalize(dest: *mut c_void) -> bool;
         fn CGImageSourceCreateWithData(data: *const c_void, opts: *const c_void) -> *mut c_void;
         fn CGImageSourceGetType(isrc: *mut c_void) -> *const c_void;
+        fn CGImageSourceGetCount(isrc: *mut c_void) -> usize;
+        fn CGImageDestinationCreateWithData(
+            data: *mut c_void,
+            ty: *const c_void,
+            count: usize,
+            opts: *const c_void,
+        ) -> *mut c_void;
         fn CGImageSourceCreateImageAtIndex(
             isrc: *mut c_void,
             index: usize,
@@ -2091,34 +2735,32 @@ mod apple_imageio {
     const K_CG_IMAGE_ALPHA_NONE_SKIP_FIRST: u32 = 6;
     const K_CG_BITMAP_BYTE_ORDER_32_LITTLE: u32 = 2 << 12;
 
-    pub fn encode_rgba_to_file(
-        host_path: &Path,
-        width: u32,
-        height: u32,
-        rgba: &[u8],
-        src_format: PixelFormat,
-        codec: &CodecDesc,
-        jpeg_quality: Option<f64>,
-    ) -> bool {
+    fn cg_frame(frame: &EncodingFrame, codec: &CodecDesc, fax: bool) -> Option<CgImageGuard> {
+        let (width, height, rgba, src_format) = (frame.width, frame.height, &frame.rgba, frame.format);
         let Some(row_bytes) = (width as usize).checked_mul(4) else {
-            return false;
+            return None;
         };
         let Some(expected) = row_bytes.checked_mul(height as usize) else {
-            return false;
+            return None;
         };
         if rgba.len() < expected {
-            return false;
+            return None;
         }
-        let path_bytes = host_path.as_os_str().as_bytes();
-        if path_bytes.is_empty() {
-            return false;
-        }
-
         // Choose the exact CGImageAlphaInfo matching the source pixel format and target codec.
         // When dropping alpha for non-alpha codecs (BMP/JPEG), unpremultiply PARGB so
         // equivalent ARGB and PARGB bitmaps produce identical RGB output.
         let normalized_buf;
-        let (pixel_slice, alpha_info) = if !codec.supports_alpha {
+        let (pixel_slice, alpha_info) = if fax {
+            let packed = (width as usize).div_ceil(8);
+            let mut data = vec![0u8; packed * height as usize];
+            for (src, dst) in rgba.chunks_exact(row_bytes).zip(data.chunks_exact_mut(packed)) {
+                for (x, pixel) in src.chunks_exact(4).enumerate() {
+                    if pixel[0] != 0 { dst[x / 8] |= 0x80 >> (x % 8); }
+                }
+            }
+            normalized_buf = data;
+            (normalized_buf.as_slice(), K_CG_IMAGE_ALPHA_NONE)
+        } else if !codec.supports_alpha {
             if src_format == PIXEL_FORMAT_32BPP_PARGB {
                 let mut unpremul = rgba[..expected].to_vec();
                 for px in unpremul.chunks_exact_mut(4) {
@@ -2142,7 +2784,9 @@ mod apple_imageio {
         } else {
             let info = match src_format {
                 PIXEL_FORMAT_32BPP_PARGB => K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST,
-                PIXEL_FORMAT_32BPP_ARGB | PIXEL_FORMAT_16BPP_ARGB1555 => K_CG_IMAGE_ALPHA_LAST,
+                PIXEL_FORMAT_32BPP_ARGB | PIXEL_FORMAT_16BPP_ARGB1555 | PIXEL_FORMAT_1BPP_INDEXED
+                | PIXEL_FORMAT_64BPP_ARGB | PIXEL_FORMAT_64BPP_PARGB
+                | PIXEL_FORMAT_4BPP_INDEXED | PIXEL_FORMAT_8BPP_INDEXED => K_CG_IMAGE_ALPHA_LAST,
                 _ => K_CG_IMAGE_ALPHA_NONE_SKIP_LAST,
             };
             (&rgba[..expected], info)
@@ -2152,25 +2796,25 @@ mod apple_imageio {
             let cf_data = CfGuard(CFDataCreate(
                 std::ptr::null(),
                 pixel_slice.as_ptr(),
-                expected as isize,
+                pixel_slice.len() as isize,
             ));
             if cf_data.0.is_null() {
-                return false;
+                return None;
             }
             let provider = CgDataProviderGuard(CGDataProviderCreateWithCFData(cf_data.0));
             if provider.0.is_null() {
-                return false;
+                return None;
             }
-            let cs = CgColorSpaceGuard(CGColorSpaceCreateDeviceRGB());
+            let cs = CgColorSpaceGuard(if fax { CGColorSpaceCreateDeviceGray() } else { CGColorSpaceCreateDeviceRGB() });
             if cs.0.is_null() {
-                return false;
+                return None;
             }
             let cg_img = CgImageGuard(CGImageCreate(
                 width as usize,
                 height as usize,
-                8,
-                32,
-                row_bytes,
+                if fax { 1 } else { 8 },
+                if fax { 1 } else { 32 },
+                if fax { (width as usize).div_ceil(8) } else { row_bytes },
                 cs.0,
                 alpha_info,
                 provider.0,
@@ -2179,68 +2823,137 @@ mod apple_imageio {
                 0,
             ));
             if cg_img.0.is_null() {
-                return false;
+                return None;
             }
-            let url = CfGuard(CFURLCreateFromFileSystemRepresentation(
-                std::ptr::null(),
-                path_bytes.as_ptr(),
-                path_bytes.len() as isize,
-                false,
-            ));
-            if url.0.is_null() {
+            Some(cg_img)
+        }
+    }
+
+    unsafe fn image_properties(frame: &EncodingFrame, setting: Option<save::Setting>) -> Option<CfGuard> {
+        let number = |n: f64| {
+            let data = CFNumberCreate(
+                std::ptr::null(), K_CF_NUMBER_FLOAT64_TYPE, (&n as *const f64).cast(),
+            );
+            (!data.is_null()).then_some(CfGuard(data))
+        };
+        let x = number(f64::from(frame.xres))?;
+        let y = number(f64::from(frame.yres))?;
+        let (option_key, option) = match setting {
+            Some(save::Setting::Quality(value)) => (
+                kCGImageDestinationLossyCompressionQuality, Some(number(value)?)
+            ),
+            Some(save::Setting::Tiff(value)) => {
+                let value = i32::from(value);
+                let compression = CfGuard(CFNumberCreate(
+                    std::ptr::null(), 3, (&value as *const i32).cast(), // kCFNumberSInt32Type
+                ));
+                if compression.0.is_null() { return None; }
+                let key = kCGImagePropertyTIFFCompression;
+                let tiff = CfGuard(CFDictionaryCreate(
+                    std::ptr::null(), &key, &compression.0, 1,
+                    &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks,
+                ));
+                if tiff.0.is_null() { return None; }
+                (kCGImagePropertyTIFFDictionary, Some(tiff))
+            }
+            None => (std::ptr::null(), None),
+        };
+        let keys = [kCGImagePropertyDPIWidth, kCGImagePropertyDPIHeight, option_key];
+        let values = [x.0, y.0, option.as_ref().map_or(std::ptr::null(), |v| v.0)];
+        let dict = CFDictionaryCreate(
+            std::ptr::null(),
+            keys.as_ptr(),
+            values.as_ptr(),
+            if option.is_some() { 3 } else { 2 },
+            &kCFTypeDictionaryKeyCallBacks,
+            &kCFTypeDictionaryValueCallBacks,
+        );
+        (!dict.is_null()).then_some(CfGuard(dict))
+    }
+
+    unsafe fn image_dpi(source: *mut c_void, index: usize) -> [f32; 2] {
+        let dict = CfGuard(CGImageSourceCopyPropertiesAtIndex(source, index, std::ptr::null()));
+        if dict.0.is_null() {
+            return [96.0; 2];
+        }
+        [kCGImagePropertyDPIWidth, kCGImagePropertyDPIHeight].map(|key| {
+            let value = CFDictionaryGetValue(dict.0, key);
+            let mut number = 0.0f64;
+            if !value.is_null()
+                && CFGetTypeID(value) == CFNumberGetTypeID()
+                && CFNumberGetValue(value, K_CF_NUMBER_FLOAT64_TYPE, (&mut number as *mut f64).cast()) != 0
+            {
+                let dpi = number as f32;
+                if dpi.is_finite() && dpi > 0.0 {
+                    return dpi;
+                }
+            }
+            96.0
+        })
+    }
+
+    pub(super) fn encode_frames(
+        out: &mut Vec<u8>,
+        frames: &[EncodingFrame],
+        codec: &CodecDesc,
+        setting: Option<save::Setting>,
+    ) -> bool {
+        let Some(uti) = codec.encoder_uti else { return false };
+        if frames.is_empty() {
+            return false;
+        }
+        unsafe {
+            let destination = CfGuard(CFDataCreateMutable(std::ptr::null(), 0).cast_const());
+            if destination.0.is_null() {
                 return false;
             }
             let ty = CfGuard(CFStringCreateWithCString(
                 std::ptr::null(),
-                codec.uti.as_ptr(),
+                uti.as_ptr(),
                 K_CF_STRING_ENCODING_UTF8,
             ));
             if ty.0.is_null() {
                 return false;
             }
-            let dest = CfGuard(CGImageDestinationCreateWithURL(
-                url.0,
-                ty.0,
-                1,
-                std::ptr::null(),
-            ) as *const c_void);
+            let dest = CfGuard(CGImageDestinationCreateWithData(
+                destination.0.cast_mut(), ty.0, frames.len(), std::ptr::null(),
+            ).cast_const());
             if dest.0.is_null() {
                 return false;
             }
 
-            let mut props_guard = CfGuard(std::ptr::null());
-            let mut qnum_guard = CfGuard(std::ptr::null());
-            if let Some(q) = jpeg_quality {
-                let qnum = CFNumberCreate(
-                    std::ptr::null(),
-                    K_CF_NUMBER_FLOAT64_TYPE,
-                    &q as *const f64 as *const c_void,
-                );
-                if !qnum.is_null() {
-                    qnum_guard = CfGuard(qnum);
-                    let keys = [kCGImageDestinationLossyCompressionQuality];
-                    let vals = [qnum];
-                    let dict = CFDictionaryCreate(
-                        std::ptr::null(),
-                        keys.as_ptr(),
-                        vals.as_ptr(),
-                        1,
-                        &kCFTypeDictionaryKeyCallBacks as *const u8,
-                        &kCFTypeDictionaryValueCallBacks as *const u8,
-                    );
-                    if !dict.is_null() {
-                        props_guard = CfGuard(dict);
-                    }
-                }
+            for frame in frames {
+                let fax = matches!(setting, Some(save::Setting::Tiff(3 | 4)));
+                let Some(cg_img) = cg_frame(frame, codec, fax) else { return false };
+                let Some(props) = image_properties(frame, setting) else { return false };
+                CGImageDestinationAddImage(dest.0.cast_mut(), cg_img.0, props.0);
             }
-
-            CGImageDestinationAddImage(dest.0 as *mut c_void, cg_img.0, props_guard.0);
-            let _ = &qnum_guard;
-            CGImageDestinationFinalize(dest.0 as *mut c_void)
+            if !CGImageDestinationFinalize(dest.0.cast_mut()) {
+                return false;
+            }
+            let Ok(len) = usize::try_from(CFDataGetLength(destination.0)) else { return false };
+            let ptr = CFDataGetBytePtr(destination.0);
+            if len == 0 || len > MAX_OWNED_BYTES || ptr.is_null() || out.try_reserve_exact(len).is_err() {
+                return false;
+            }
+            out.extend_from_slice(std::slice::from_raw_parts(ptr, len));
+            true
         }
     }
 
-    pub fn decode_file_bytes(bytes: &[u8]) -> Option<(u32, u32, PixelFormat, [u8; 16], Vec<u8>)> {
+    pub(super) struct DecodedFrame {
+        pub(super) width: u32,
+        pub(super) height: u32,
+        pub(super) format: PixelFormat,
+        pub(super) raw_format: [u8; 16],
+        pub(super) pixels: Vec<u8>,
+        pub(super) count: u32,
+        pub(super) dpi: [f32; 2],
+        pub(super) grayscale: bool,
+        pub(super) indices: Option<Vec<u8>>,
+    }
+
+    pub(super) fn decode_frame(bytes: &[u8], index: u32) -> Option<DecodedFrame> {
         if bytes.is_empty() {
             return None;
         }
@@ -2278,15 +2991,20 @@ mod apple_imageio {
                             "com.microsoft.bmp" => IMAGE_FORMAT_BMP,
                             "com.compuserve.gif" => IMAGE_FORMAT_GIF,
                             "public.tiff" => IMAGE_FORMAT_TIFF,
+                            "com.microsoft.ico" => frames::ICON,
                             _ => IMAGE_FORMAT_MEMORY_BMP,
                         };
                     }
                 }
             }
 
+            let count = u32::try_from(CGImageSourceGetCount(src.0.cast_mut())).ok()?;
+            if index >= count {
+                return None;
+            }
             let cg_img = CgImageGuard(CGImageSourceCreateImageAtIndex(
-                src.0 as *mut c_void,
-                0,
+                src.0.cast_mut(),
+                index as usize,
                 std::ptr::null(),
             ));
             if cg_img.0.is_null() {
@@ -2365,7 +3083,22 @@ mod apple_imageio {
                 PIXEL_FORMAT_32BPP_RGB
             };
 
-            Some((width, height, fmt, raw_format, bgra))
+            let space = CGImageGetColorSpace(cg_img.0);
+            Some(DecodedFrame {
+                width,
+                height,
+                format: fmt,
+                raw_format,
+                pixels: bgra,
+                count,
+                dpi: image_dpi(src.0.cast_mut(), index as usize),
+                grayscale: !space.is_null() && CGColorSpaceGetModel(space) == 0,
+                indices: if raw_format == IMAGE_FORMAT_TIFF {
+                    palette::tiff_indices(cg_img.0, w_sz, h_sz)
+                } else {
+                    None
+                },
+            })
         }
     }
 }
@@ -2376,7 +3109,7 @@ mod apple_imageio {
 
 /// `GpStatus GdiplusNotificationHook(ULONG_PTR *token)`.
 pub unsafe extern "win64" fn GdiplusNotificationHook(token: *mut usize) -> GpStatus {
-    if token.is_null() {
+    if !guest_buffer(token, 1, true) {
         return STATUS_INVALID_PARAMETER;
     }
     let id = NEXT_HOOK_TOKEN.fetch_add(1, Ordering::Relaxed);
@@ -2393,15 +3126,20 @@ pub unsafe extern "win64" fn GdiplusStartup(
     input: *const c_void,
     output: *mut c_void,
 ) -> GpStatus {
-    if token.is_null() || input.is_null() {
+    let inp = input.cast::<u8>();
+    if !guest_buffer(token, 1, true) || !guest_buffer(inp.cast::<u32>(), 1, false) {
         return STATUS_INVALID_PARAMETER;
     }
-    let inp = input as *const u8;
-    let version = (inp as *const u32).read_unaligned();
+    let version = inp.cast::<u32>().read_unaligned();
     if version != 1 && version != 2 {
         return STATUS_UNSUPPORTED_GDIPLUS_VERSION;
     }
-    let suppress_bg: BOOL = (inp.add(16) as *const BOOL).read_unaligned();
+    if !guest_buffer(inp, 20, false)
+        || (!output.is_null() && !guest_buffer(output.cast::<usize>(), 2, true))
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let suppress_bg: BOOL = inp.add(16).cast::<BOOL>().read_unaligned();
     if suppress_bg != 0 {
         if output.is_null() {
             return STATUS_INVALID_PARAMETER;
@@ -2454,11 +3192,19 @@ pub unsafe extern "win64" fn GdiplusShutdown(token: usize) {
         pens().lock().unwrap_or_else(|e| e.into_inner()).clear();
         geometry::clear_geometry();
         region::clear();
+        abort::clear();
         attributes::clear();
-        graphics_table()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
+        text::clear();
+        fonts::clear();
+        effects::clear();
+        texture::clear();
+        let graphics = std::mem::take(
+            &mut *graphics_table().lock().unwrap_or_else(|e| e.into_inner()),
+        );
+        drop(graphics);
+        metafile::clear();
+        save::clear();
+        directdraw::clear();
     }
 }
 
@@ -2471,34 +3217,15 @@ pub unsafe extern "win64" fn GdipCreateBitmapFromHBITMAP(
     if !is_initialized() {
         return STATUS_GDIPLUS_NOT_INITIALIZED;
     }
-    if bitmap.is_null() {
+    if !guest_buffer(bitmap, 1, true) {
         return STATUS_INVALID_PARAMETER;
     }
     bitmap.write_unaligned(std::ptr::null_mut());
-    if hbm == 0 {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let Some((width, height, _bpp, bgra_opaque)) =
-        crate::misc::gdi32::copy_bitmap_bgra_opaque(hbm)
-    else {
-        return STATUS_INVALID_PARAMETER;
+    let image = match hbitmap::snapshot(hbm) {
+        Ok(image) => image,
+        Err(status) => return status,
     };
-    let Some(stride) = (width as usize).checked_mul(4) else {
-        return STATUS_OUT_OF_MEMORY;
-    };
-    let handle = insert_image(GpImageObj::new(
-        width,
-        height,
-        // Per Windows GDI+ contract, Bitmap::FromHBITMAP ignores the HBITMAP alpha channel
-        // and produces an opaque 32bppRGB bitmap.
-        PIXEL_FORMAT_32BPP_RGB,
-        IMAGE_FORMAT_MEMORY_BMP,
-        PixelBacking::Owned {
-            bytes: bgra_opaque,
-            stride,
-        },
-    ));
-    bitmap.write_unaligned(handle as *mut c_void);
+    bitmap.write_unaligned(insert_image(image) as *mut c_void);
     STATUS_OK
 }
 
@@ -2514,7 +3241,7 @@ pub unsafe extern "win64" fn GdipCreateBitmapFromScan0(
     if !is_initialized() {
         return STATUS_GDIPLUS_NOT_INITIALIZED;
     }
-    if bitmap.is_null() {
+    if !guest_buffer(bitmap, 1, true) {
         return STATUS_INVALID_PARAMETER;
     }
     bitmap.write_unaligned(std::ptr::null_mut());
@@ -2548,19 +3275,14 @@ pub unsafe extern "win64" fn GdipCreateBitmapFromScan0(
             stride: owned_stride,
         }
     } else {
-        // Per Windows GDI+ contract, caller-supplied stride must be a non-zero multiple of 4
-        // with |stride| >= min_row_bytes(width, format).
+        // A live Gray16 view may alias adjacent rows. Wine 12.0-rc2
+        // tests/graphics.c covers both signs of a 12-byte pitch at width 10.
         if stride == 0 || (stride % 4) != 0 {
             return STATUS_INVALID_PARAMETER;
         }
-        let abs_stride = stride.unsigned_abs() as usize;
-        if abs_stride < min_row {
-            return STATUS_INVALID_PARAMETER;
-        }
-        // Verify last-row address arithmetic does not overflow/underflow.
-        let last_delta = ((h - 1) as i128) * (stride as i128);
-        let last_addr = (scan0 as usize as i128) + last_delta;
-        if u64::try_from(last_addr).is_err() {
+        if (format != PIXEL_FORMAT_16BPP_GRAYSCALE && (stride.unsigned_abs() as usize) < min_row)
+            || pixels::bounds(scan0 as usize, stride as isize, h, min_row).is_none()
+        {
             return STATUS_INVALID_PARAMETER;
         }
         PixelBacking::External {
@@ -2588,59 +3310,33 @@ pub unsafe extern "win64" fn GdipLoadImageFromFile(
     if !is_initialized() {
         return STATUS_GDIPLUS_NOT_INITIALIZED;
     }
-    if image.is_null() {
+    if !guest_buffer(image, 1, true) {
         return STATUS_INVALID_PARAMETER;
     }
     image.write_unaligned(std::ptr::null_mut());
-    if filename.is_null() {
+    let Some(name) = streams::filename(filename) else {
         return STATUS_INVALID_PARAMETER;
-    }
-    let win_path = crate::strings::from_wide(filename);
-    if win_path.is_empty() {
-        return STATUS_INVALID_PARAMETER;
-    }
+    };
+    let win_path = String::from_utf16_lossy(&name[..name.len() - 1]);
     let Some(host_path) = crate::path::to_host(&win_path) else {
         return STATUS_FILE_NOT_FOUND;
     };
     if crate::path::is_host_private_keystore_path(&host_path) {
         return STATUS_ACCESS_DENIED;
     }
-    let bytes = match std::fs::read(&host_path) {
-        Ok(b) => b,
+    let file = match std::fs::File::open(&host_path) {
+        Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return STATUS_FILE_NOT_FOUND,
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return STATUS_ACCESS_DENIED,
         Err(_) => return STATUS_GENERIC_ERROR,
     };
 
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
-    {
-        let Some((width, height, format, raw_format, bgra)) =
-            apple_imageio::decode_file_bytes(&bytes)
-        else {
-            return STATUS_UNKNOWN_IMAGE_FORMAT;
-        };
-        let Some(stride) = (width as usize).checked_mul(4) else {
-            return STATUS_OUT_OF_MEMORY;
-        };
-        let handle = insert_image(GpImageObj::new(
-            width,
-            height,
-            format,
-            raw_format,
-            PixelBacking::Owned {
-                bytes: bgra,
-                stride,
-            },
-        ));
-        image.write_unaligned(handle as *mut c_void);
-        STATUS_OK
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    if file.take(MAX_OWNED_BYTES as u64 + 1).read_to_end(&mut bytes).is_err() {
+        return STATUS_GENERIC_ERROR;
     }
-
-    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
-    {
-        let _ = bytes;
-        STATUS_UNKNOWN_IMAGE_FORMAT
-    }
+    frames::load(bytes, image)
 }
 
 /// `GpStatus GdipCreateBitmapFromFile(GDIPCONST WCHAR *filename, GpBitmap **bitmap)`.
@@ -2648,7 +3344,7 @@ pub unsafe extern "win64" fn GdipCreateBitmapFromFile(
     filename: LPCWSTR,
     bitmap: *mut *mut c_void,
 ) -> GpStatus {
-    GdipLoadImageFromFile(filename, bitmap)
+    require_bitmap(GdipLoadImageFromFile(filename, bitmap), bitmap)
 }
 
 /// `GpStatus GdipCloneImage(GpImage *image, GpImage **cloneImage)`.
@@ -2659,7 +3355,7 @@ pub unsafe extern "win64" fn GdipCloneImage(
     if !is_initialized() {
         return STATUS_GDIPLUS_NOT_INITIALIZED;
     }
-    if clone_image.is_null() {
+    if !guest_buffer(clone_image, 1, true) {
         return STATUS_INVALID_PARAMETER;
     }
     clone_image.write_unaligned(std::ptr::null_mut());
@@ -2667,7 +3363,7 @@ pub unsafe extern "win64" fn GdipCloneImage(
         return STATUS_INVALID_PARAMETER;
     }
     let Some(entry) = get_image(image) else {
-        return STATUS_INVALID_PARAMETER;
+        return metafile::clone_image(image, clone_image);
     };
     // Clone always produces an owned snapshot so disposing or freeing an external scan0 cannot dangle it.
     let owned_obj = {
@@ -2710,6 +3406,9 @@ pub unsafe extern "win64" fn GdipCloneImage(
                 cloned.xres = src.xres;
                 cloned.yres = src.yres;
                 cloned.flags = src.flags;
+                cloned.palette = src.palette.clone();
+                cloned.frames = src.frames.clone();
+                cloned.properties = src.properties.clone();
                 cloned
             }
         }
@@ -2727,48 +3426,36 @@ pub unsafe extern "win64" fn GdipDisposeImage(image: *mut c_void) -> GpStatus {
     if image.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
+    if abort::busy_image(image) {
+        return STATUS_OBJECT_BUSY;
+    }
     let removed = images()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&(image as usize))
         .is_some();
     if removed {
+        abort::dispose_image(image);
+        save::dispose(image);
+        directdraw::dispose(image);
         STATUS_OK
     } else {
-        STATUS_INVALID_PARAMETER
+        let status = metafile::dispose(image).unwrap_or(STATUS_INVALID_PARAMETER);
+        if status == STATUS_OK {
+            abort::dispose_image(image);
+        }
+        status
     }
 }
 
 /// `GpStatus GdipGetImageWidth(GpImage *image, UINT *width)`.
 pub unsafe extern "win64" fn GdipGetImageWidth(image: *mut c_void, width: *mut u32) -> GpStatus {
-    if !is_initialized() {
-        return STATUS_GDIPLUS_NOT_INITIALIZED;
-    }
-    if image.is_null() || width.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let Some(entry) = get_image(image) else {
-        return STATUS_INVALID_PARAMETER;
-    };
-    let w = entry.lock().unwrap_or_else(|e| e.into_inner()).width;
-    width.write_unaligned(w);
-    STATUS_OK
+    image_property(image, width, |i| (!i.recording).then_some(i.width))
 }
 
 /// `GpStatus GdipGetImageHeight(GpImage *image, UINT *height)`.
 pub unsafe extern "win64" fn GdipGetImageHeight(image: *mut c_void, height: *mut u32) -> GpStatus {
-    if !is_initialized() {
-        return STATUS_GDIPLUS_NOT_INITIALIZED;
-    }
-    if image.is_null() || height.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let Some(entry) = get_image(image) else {
-        return STATUS_INVALID_PARAMETER;
-    };
-    let h = entry.lock().unwrap_or_else(|e| e.into_inner()).height;
-    height.write_unaligned(h);
-    STATUS_OK
+    image_property(image, height, |i| (!i.recording).then_some(i.height))
 }
 
 /// `GpStatus GdipGetImagePixelFormat(GpImage *image, PixelFormat *format)`.
@@ -2776,18 +3463,7 @@ pub unsafe extern "win64" fn GdipGetImagePixelFormat(
     image: *mut c_void,
     format: *mut PixelFormat,
 ) -> GpStatus {
-    if !is_initialized() {
-        return STATUS_GDIPLUS_NOT_INITIALIZED;
-    }
-    if image.is_null() || format.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let Some(entry) = get_image(image) else {
-        return STATUS_INVALID_PARAMETER;
-    };
-    let fmt = entry.lock().unwrap_or_else(|e| e.into_inner()).format;
-    format.write_unaligned(fmt);
-    STATUS_OK
+    image_property(image, format, |i| Some(i.format))
 }
 
 /// `GpStatus GdipGetImageRawFormat(GpImage *image, GUID *format)`.
@@ -2795,18 +3471,7 @@ pub unsafe extern "win64" fn GdipGetImageRawFormat(
     image: *mut c_void,
     format: *mut [u8; 16],
 ) -> GpStatus {
-    if !is_initialized() {
-        return STATUS_GDIPLUS_NOT_INITIALIZED;
-    }
-    if image.is_null() || format.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let Some(entry) = get_image(image) else {
-        return STATUS_INVALID_PARAMETER;
-    };
-    let raw = entry.lock().unwrap_or_else(|e| e.into_inner()).raw_format;
-    format.write_unaligned(raw);
-    STATUS_OK
+    image_property(image, format, |i| Some(i.raw_format))
 }
 
 /// `GpStatus GdipBitmapGetPixel(GpBitmap *bitmap, INT x, INT y, ARGB *color)`.
@@ -2819,7 +3484,7 @@ pub unsafe extern "win64" fn GdipBitmapGetPixel(
     if !is_initialized() {
         return STATUS_GDIPLUS_NOT_INITIALIZED;
     }
-    if bitmap.is_null() || color.is_null() || x < 0 || y < 0 {
+    if bitmap.is_null() || !guest_buffer(color, 1, true) || x < 0 || y < 0 {
         return STATUS_INVALID_PARAMETER;
     }
     let Some(entry) = get_image(bitmap) else {
@@ -2868,15 +3533,7 @@ pub unsafe extern "win64" fn GdipGetImageEncodersSize(
     num_encoders: *mut u32,
     size: *mut u32,
 ) -> GpStatus {
-    if !is_initialized() {
-        return STATUS_GDIPLUS_NOT_INITIALIZED;
-    }
-    if num_encoders.is_null() || size.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    num_encoders.write_unaligned(BUILTIN_CODECS.len() as u32);
-    size.write_unaligned(codec_list_buffer_size() as u32);
-    STATUS_OK
+    codec_list_size(BUILTIN_CODECS, num_encoders, size)
 }
 
 /// `GpStatus GdipGetImageEncoders(UINT numEncoders, UINT size, ImageCodecInfo *encoders)`.
@@ -2885,16 +3542,14 @@ pub unsafe extern "win64" fn GdipGetImageEncoders(
     size: u32,
     encoders: *mut c_void,
 ) -> GpStatus {
-    if !is_initialized() {
-        return STATUS_GDIPLUS_NOT_INITIALIZED;
-    }
-    write_codec_list(num_encoders, size, encoders)
+    write_codec_list(BUILTIN_CODECS, num_encoders, size, encoders)
 }
 
 // Win64 EncoderParameters has an eight-byte header followed by 32-byte
-// records. The only exposed parameter is JPEG quality, exactly as consumed
-// by GdipSaveImageToFile. Its [min,max] payload follows the record.
+// records, with inline payloads following the last pointer-bearing record.
+// Advertise only parameters honored by these encoders.
 const ENCODER_LIST_BYTES: u32 = 8 + 32 + 8;
+const TIFF_LIST_BYTES: u32 = 8 + 2 * 32 + 4 * (save::TIFF_VALUES.len() as u32 + 1);
 
 unsafe fn encoder_list_bytes(
     image: *mut c_void,
@@ -2903,12 +3558,14 @@ unsafe fn encoder_list_bytes(
     if !is_initialized() {
         return Err(STATUS_GDIPLUS_NOT_INITIALIZED);
     }
-    if encoder.is_null() || get_image(image).is_none() {
+    if !guest_buffer(encoder, 1, false) || get_image(image).is_none() {
         return Err(STATUS_INVALID_PARAMETER);
     }
     let id = encoder.read_unaligned();
     if id == CLSID_JPEG_CODEC {
         Ok(ENCODER_LIST_BYTES)
+    } else if id == CLSID_TIFF_CODEC {
+        Ok(TIFF_LIST_BYTES)
     } else if BUILTIN_CODECS.iter().any(|codec| codec.clsid == id) {
         Ok(0)
     } else {
@@ -2921,7 +3578,7 @@ pub unsafe extern "win64" fn GdipGetEncoderParameterListSize(
     encoder: *const [u8; 16],
     size: *mut u32,
 ) -> GpStatus {
-    if size.is_null() {
+    if !guest_buffer(size, 1, true) {
         return STATUS_INVALID_PARAMETER;
     }
     match encoder_list_bytes(image, encoder) {
@@ -2950,6 +3607,28 @@ pub unsafe extern "win64" fn GdipGetEncoderParameterList(
         return STATUS_INSUFFICIENT_BUFFER;
     }
     let base = params.cast::<u8>();
+    if !guest_buffer(base, bytes as usize, true) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if bytes == TIFF_LIST_BYTES {
+        base.cast::<u64>().write_unaligned(2);
+        let mut payload = base.add(72).cast::<u32>();
+        for (index, (guid, values)) in [
+            (save::COMPRESSION, save::TIFF_VALUES.as_slice()),
+            (save::SAVE_FLAG, &[save::MULTI_FRAME][..]),
+        ].into_iter().enumerate() {
+            let field = base.add(8 + index * 32);
+            field.cast::<[u8;16]>().write_unaligned(guid);
+            field.add(16).cast::<u32>().write_unaligned(values.len() as u32);
+            field.add(20).cast::<u32>().write_unaligned(ENCODER_PARAM_VALUE_TYPE_LONG);
+            field.add(24).cast::<*mut u32>().write_unaligned(payload);
+            for &value in values {
+                payload.write_unaligned(value);
+                payload = payload.add(1);
+            }
+        }
+        return STATUS_OK;
+    }
     base.cast::<u32>().write_unaligned(1);
     base.add(4).cast::<u32>().write_unaligned(0);
     base.add(8).cast::<[u8; 16]>().write_unaligned(ENCODER_QUALITY_GUID);
@@ -2965,7 +3644,7 @@ pub unsafe extern "win64" fn GdipGetImageDecodersSize(
     num_decoders: *mut u32,
     size: *mut u32,
 ) -> GpStatus {
-    GdipGetImageEncodersSize(num_decoders, size)
+    codec_list_size(decoders::ALL, num_decoders, size)
 }
 
 /// `GpStatus GdipGetImageDecoders(UINT numDecoders, UINT size, ImageCodecInfo *decoders)`.
@@ -2974,7 +3653,7 @@ pub unsafe extern "win64" fn GdipGetImageDecoders(
     size: u32,
     decoders: *mut c_void,
 ) -> GpStatus {
-    GdipGetImageEncoders(num_decoders, size, decoders)
+    write_codec_list(decoders::ALL, num_decoders, size, decoders)
 }
 
 /// `GpStatus GdipSaveImageToFile(GpImage *image, GDIPCONST WCHAR *filename, GDIPCONST CLSID *clsidEncoder, GDIPCONST EncoderParameters *encoderParams)`.
@@ -2987,14 +3666,17 @@ pub unsafe extern "win64" fn GdipSaveImageToFile(
     if !is_initialized() {
         return STATUS_GDIPLUS_NOT_INITIALIZED;
     }
-    if image.is_null() || filename.is_null() || clsid_encoder.is_null() {
+    if image.is_null() || !guest_buffer(clsid_encoder, 1, false) {
         return STATUS_INVALID_PARAMETER;
     }
     let clsid = clsid_encoder.read_unaligned();
     let Some(codec) = BUILTIN_CODECS.iter().find(|c| c.clsid == clsid) else {
         return STATUS_UNKNOWN_IMAGE_FORMAT;
     };
-    let win_path = crate::strings::from_wide(filename);
+    let Some(name) = streams::filename(filename) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    let win_path = String::from_utf16_lossy(&name[..name.len() - 1]);
     if win_path.is_empty() {
         return STATUS_INVALID_PARAMETER;
     }
@@ -3015,44 +3697,8 @@ pub unsafe extern "win64" fn GdipSaveImageToFile(
         }
     }
 
-    let Some(entry) = get_image(image) else {
-        return STATUS_INVALID_PARAMETER;
-    };
-    let (width, height, format, rgba) = {
-        let obj = entry.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(rgba) = materialize_rgba(&obj) else {
-            return STATUS_GENERIC_ERROR;
-        };
-        (obj.width, obj.height, obj.format, rgba)
-    };
-    let jpeg_quality = if codec.clsid == CLSID_JPEG_CODEC {
-        extract_jpeg_quality(encoder_params)
-    } else {
-        None
-    };
-
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
-    {
-        if apple_imageio::encode_rgba_to_file(
-            &host_path,
-            width,
-            height,
-            &rgba,
-            format,
-            codec,
-            jpeg_quality,
-        ) {
-            STATUS_OK
-        } else {
-            STATUS_GENERIC_ERROR
-        }
-    }
-
-    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
-    {
-        let _ = (width, height, format, rgba, jpeg_quality);
-        STATUS_GENERIC_ERROR
-    }
+    save::begin(image, save::Destination::File(&host_path), codec, encoder_params)
+        .map_or_else(|s| s, |_| STATUS_OK)
 }
 
 // ============================================================================
@@ -3191,7 +3837,7 @@ pub unsafe extern "win64" fn GdipCreateMatrix(matrix: *mut *mut c_void) -> GpSta
     if !is_initialized() {
         return STATUS_GDIPLUS_NOT_INITIALIZED;
     }
-    if matrix.is_null() {
+    if !guest_buffer(matrix, 1, true) {
         return STATUS_INVALID_PARAMETER;
     }
     let h = insert_matrix(MATRIX_IDENTITY);
@@ -3211,7 +3857,7 @@ unsafe extern "win64" fn gdip_create_matrix2_impl(
     if !is_initialized() {
         return STATUS_GDIPLUS_NOT_INITIALIZED;
     }
-    if matrix.is_null() {
+    if !guest_buffer(matrix, 1, true) {
         return STATUS_INVALID_PARAMETER;
     }
     let h = insert_matrix([m11, m12, m21, m22, dx, dy]);
@@ -3242,7 +3888,10 @@ pub unsafe extern "win64" fn GdipCreateMatrix3(
     if !is_initialized() {
         return STATUS_GDIPLUS_NOT_INITIALIZED;
     }
-    if rect.is_null() || dstplg.is_null() || matrix.is_null() {
+    if !guest_buffer(rect, 1, false)
+        || !guest_buffer(dstplg, 3, false)
+        || !guest_buffer(matrix, 1, true)
+    {
         return STATUS_INVALID_PARAMETER;
     }
     let r = rect.read_unaligned();
@@ -3272,7 +3921,10 @@ pub unsafe extern "win64" fn GdipCreateMatrix3I(
     if !is_initialized() {
         return STATUS_GDIPLUS_NOT_INITIALIZED;
     }
-    if rect.is_null() || dstplg.is_null() || matrix.is_null() {
+    if !guest_buffer(rect, 1, false)
+        || !guest_buffer(dstplg, 3, false)
+        || !guest_buffer(matrix, 1, true)
+    {
         return STATUS_INVALID_PARAMETER;
     }
     let r = rect.read_unaligned();
@@ -3299,7 +3951,7 @@ pub unsafe extern "win64" fn GdipCloneMatrix(
     if !is_initialized() {
         return STATUS_GDIPLUS_NOT_INITIALIZED;
     }
-    if matrix.is_null() || clone_matrix.is_null() {
+    if matrix.is_null() || !guest_buffer(clone_matrix, 1, true) {
         return STATUS_INVALID_PARAMETER;
     }
     let Some(m) = matrices()
@@ -3343,7 +3995,7 @@ pub unsafe extern "win64" fn GdipGetMatrixElements(
     if !is_initialized() {
         return STATUS_GDIPLUS_NOT_INITIALIZED;
     }
-    if matrix.is_null() || matrix_out.is_null() {
+    if matrix.is_null() || !guest_buffer(matrix_out, 6, true) {
         return STATUS_INVALID_PARAMETER;
     }
     let Some(m) = matrices()
@@ -3447,7 +4099,7 @@ pub unsafe extern "win64" fn GdipIsMatrixInvertible(
     if !is_initialized() {
         return STATUS_GDIPLUS_NOT_INITIALIZED;
     }
-    if matrix.is_null() || result.is_null() {
+    if matrix.is_null() || !guest_buffer(result, 1, true) {
         return STATUS_INVALID_PARAMETER;
     }
     let Some(m) = matrices()
@@ -3471,7 +4123,7 @@ pub unsafe extern "win64" fn GdipIsMatrixEqual(
     if !is_initialized() {
         return STATUS_GDIPLUS_NOT_INITIALIZED;
     }
-    if matrix.is_null() || matrix2.is_null() || result.is_null() {
+    if matrix.is_null() || matrix2.is_null() || !guest_buffer(result, 1, true) {
         return STATUS_INVALID_PARAMETER;
     }
     let map = matrices().lock().unwrap_or_else(|e| e.into_inner());
@@ -3490,7 +4142,7 @@ pub unsafe extern "win64" fn GdipIsMatrixIdentity(
     if !is_initialized() {
         return STATUS_GDIPLUS_NOT_INITIALIZED;
     }
-    if matrix.is_null() || result.is_null() {
+    if matrix.is_null() || !guest_buffer(result, 1, true) {
         return STATUS_INVALID_PARAMETER;
     }
     let Some(m) = matrices()
@@ -3625,7 +4277,11 @@ pub unsafe extern "win64" fn GdipTransformMatrixPoints(
     if !is_initialized() {
         return STATUS_GDIPLUS_NOT_INITIALIZED;
     }
-    if matrix.is_null() || pts.is_null() || count <= 0 {
+    if matrix.is_null()
+        || count <= 0
+        || !guest_buffer(pts, count as usize, false)
+        || !guest_buffer(pts, count as usize, true)
+    {
         return STATUS_INVALID_PARAMETER;
     }
     let Some(m) = matrices()
@@ -3653,7 +4309,11 @@ pub unsafe extern "win64" fn GdipTransformMatrixPointsI(
     if !is_initialized() {
         return STATUS_GDIPLUS_NOT_INITIALIZED;
     }
-    if matrix.is_null() || pts.is_null() || count <= 0 {
+    if matrix.is_null()
+        || count <= 0
+        || !guest_buffer(pts, count as usize, false)
+        || !guest_buffer(pts, count as usize, true)
+    {
         return STATUS_INVALID_PARAMETER;
     }
     let Some(m) = matrices()
@@ -3685,7 +4345,11 @@ pub unsafe extern "win64" fn GdipVectorTransformMatrixPoints(
     if !is_initialized() {
         return STATUS_GDIPLUS_NOT_INITIALIZED;
     }
-    if matrix.is_null() || pts.is_null() || count <= 0 {
+    if matrix.is_null()
+        || count <= 0
+        || !guest_buffer(pts, count as usize, false)
+        || !guest_buffer(pts, count as usize, true)
+    {
         return STATUS_INVALID_PARAMETER;
     }
     let Some(m) = matrices()
@@ -3715,7 +4379,11 @@ pub unsafe extern "win64" fn GdipVectorTransformMatrixPointsI(
     if !is_initialized() {
         return STATUS_GDIPLUS_NOT_INITIALIZED;
     }
-    if matrix.is_null() || pts.is_null() || count <= 0 {
+    if matrix.is_null()
+        || count <= 0
+        || !guest_buffer(pts, count as usize, false)
+        || !guest_buffer(pts, count as usize, true)
+    {
         return STATUS_INVALID_PARAMETER;
     }
     let Some(m) = matrices()
@@ -3748,16 +4416,38 @@ fn format_is_writable(fmt: PixelFormat) -> bool {
         fmt,
         PIXEL_FORMAT_32BPP_ARGB
             | PIXEL_FORMAT_32BPP_PARGB
+            | PIXEL_FORMAT_48BPP_RGB
+            | PIXEL_FORMAT_64BPP_ARGB
+            | PIXEL_FORMAT_64BPP_PARGB
             | PIXEL_FORMAT_32BPP_RGB
             | PIXEL_FORMAT_24BPP_RGB
             | PIXEL_FORMAT_16BPP_RGB555
             | PIXEL_FORMAT_16BPP_RGB565
             | PIXEL_FORMAT_16BPP_ARGB1555
+            | PIXEL_FORMAT_16BPP_GRAYSCALE
+            | PIXEL_FORMAT_32BPP_CMYK
     )
 }
 
 fn decode_pixel_from_row(fmt: PixelFormat, row: &[u8], x: usize) -> Option<u32> {
     let (r, g, b, a) = match fmt {
+        PIXEL_FORMAT_16BPP_GRAYSCALE => {
+            let gray = *row.get(x.checked_mul(2)?.checked_add(1)?)?;
+            (gray, gray, gray, 255)
+        }
+        PIXEL_FORMAT_32BPP_CMYK => {
+            let [c, m, y, k] = *row.get(x.checked_mul(4)?..)?.first_chunk::<4>()?;
+            // Device CMYK uses the same process-ink model as WIC. K is
+            // black coverage, not an alpha sample.
+            let value = |ink: u8| ((u32::from(255 - ink) * u32::from(255 - k) + 127) / 255) as u8;
+            (value(c), value(m), value(y), 255)
+        }
+        PIXEL_FORMAT_48BPP_RGB | PIXEL_FORMAT_64BPP_ARGB | PIXEL_FORMAT_64BPP_PARGB => {
+            // GDI+ exposes the high byte of each straight 16-bit sample.
+            // Undo premultiplication at full precision before narrowing.
+            let [b, g, r, a] = convert::read_wide(fmt, row, x)?.map(|v| (v >> 8) as u8);
+            (r, g, b, a)
+        }
         PIXEL_FORMAT_32BPP_ARGB => {
             let o = x.checked_mul(4)?;
             if o + 4 > row.len() {
@@ -3838,20 +4528,6 @@ fn decode_pixel_from_row(fmt: PixelFormat, row: &[u8], x: usize) -> Option<u32> 
                 if (v & 0x8000) != 0 { 0xFF } else { 0 },
             )
         }
-        PIXEL_FORMAT_8BPP_INDEXED => {
-            if x >= row.len() {
-                return None;
-            }
-            (row[x], row[x], row[x], 0xFF)
-        }
-        PIXEL_FORMAT_1BPP_INDEXED => {
-            if x / 8 >= row.len() {
-                return None;
-            }
-            let bit = (row[x / 8] >> (7 - (x % 8))) & 1;
-            let v = if bit != 0 { 0xFF } else { 0 };
-            (v, v, v, 0xFF)
-        }
         _ => return None,
     };
     Some(((a as u32) << 24) | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32))
@@ -3863,6 +4539,25 @@ fn encode_pixel_to_row(fmt: PixelFormat, row: &mut [u8], x: usize, argb: u32) ->
     let g = ((argb >> 8) & 0xFF) as u8;
     let b = (argb & 0xFF) as u8;
     match fmt {
+        PIXEL_FORMAT_16BPP_GRAYSCALE => {
+            let Some(pixel) = x.checked_mul(2)
+                .and_then(|o| row.get_mut(o..))
+                .and_then(|bytes| bytes.first_chunk_mut::<2>()) else { return false };
+            // Wine 12.0-rc2 image.c setpixel_16bppGrayScale converts the
+            // unweighted RGB sum at 85 units per intensity level.
+            *pixel = ((u16::from(r) + u16::from(g) + u16::from(b)) * 85).to_le_bytes();
+            true
+        }
+        PIXEL_FORMAT_32BPP_CMYK => {
+            let Some(pixel) = x.checked_mul(4)
+                .and_then(|o| row.get_mut(o..))
+                .and_then(|bytes| bytes.first_chunk_mut::<4>()) else { return false };
+            *pixel = pixels::device_cmyk(r, g, b);
+            true
+        }
+        PIXEL_FORMAT_48BPP_RGB | PIXEL_FORMAT_64BPP_ARGB | PIXEL_FORMAT_64BPP_PARGB => {
+            convert::write_wide(fmt, row, x, [b, g, r, a].map(|v| u16::from(v) * 257))
+        }
         PIXEL_FORMAT_32BPP_ARGB => {
             let Some(o) = x.checked_mul(4) else {
                 return false;
@@ -3989,23 +4684,36 @@ fn copy_image_rect_to_raw_buf(
     };
     let mut src_row = vec![0u8; src_full_row_bytes];
     let mut dst_row = vec![0u8; dst_row_bytes];
+    let palette = indexed::transfer_palette(img, dst_fmt);
 
     for ry in 0..rect.height as u32 {
         let sy = (rect.y as u32) + ry;
         if !read_scanline(img, sy, src_full_row_bytes, &mut src_row) {
             return false;
         }
-        if img.format == dst_fmt && src_bpp >= 8 {
-            let bpx = (src_bpp / 8) as usize;
-            let src_off = (rect.x as usize) * bpx;
+        // A full packed scanline includes its trailing partial byte.
+        // Subrectangles beginning within a byte still need bit extraction.
+        if img.format == dst_fmt && (src_bpp >= 8 || rect.width as u32 == img.width) {
+            let src_off = rect.x as usize * src_bpp as usize / 8;
             dst_row.copy_from_slice(&src_row[src_off..src_off + dst_row_bytes]);
+        } else if src_bpp >= 48 && dst_bpp >= 48 {
+            if !pixels::convert_wide_row(img.format, &src_row, rect.x as usize,
+                dst_fmt, &mut dst_row, rect.width as usize)
+            {
+                return false;
+            }
         } else {
             for rx in 0..rect.width as usize {
                 let sx = (rect.x as usize) + rx;
-                let Some(argb) = decode_pixel_from_row(img.format, &src_row, sx) else {
+                if img.format == dst_fmt {
+                    let Some(index) = indexed::get(img.format, &src_row, sx) else { return false };
+                    if !indexed::put(dst_fmt, &mut dst_row, rx, index) { return false; }
+                    continue;
+                }
+                let Some(argb) = decode_image_pixel(img, &src_row, sx) else {
                     return false;
                 };
-                if !encode_pixel_to_row(dst_fmt, &mut dst_row, rx, argb) {
+                if !encode_image_pixel(dst_fmt, &palette, &mut dst_row, rx, argb) {
                     return false;
                 }
             }
@@ -4048,7 +4756,14 @@ fn copy_raw_buf_to_image_rect(
     let Some(src_row_bytes) = min_row_bytes(rect.width as u32, src_bpp) else {
         return false;
     };
+    let Some(dst_bpp) = pixel_format_bpp(img.format) else { return false };
+    let mut wide = if src_fmt != img.format && src_bpp >= 48 && dst_bpp >= 48 {
+        vec![0u8; rect.width as usize * (dst_bpp / 8) as usize]
+    } else {
+        Vec::new()
+    };
     let mut src_row = vec![0u8; src_row_bytes];
+    let palette = indexed::transfer_palette(img, src_fmt);
     for ry in 0..rect.height as u32 {
         let delta = (ry as i128) * (src_stride as i128);
         let Ok(addr) = u64::try_from((src_scan0 as i128) + delta) else {
@@ -4058,9 +4773,38 @@ fn copy_raw_buf_to_image_rect(
             return false;
         }
         let dy = (rect.y as u32) + ry;
-        for rx in 0..rect.width as u32 {
-            let Some(argb) = decode_pixel_from_row(src_fmt, &src_row, rx as usize) else {
+        let offset = rect.x as usize * (dst_bpp / 8) as usize;
+        if src_fmt == img.format && (src_bpp >= 8 || rect.width as u32 == img.width) {
+            // Preserve exact indices, premultiplication and low channel bytes.
+            if !pixels::write_span(img, dy, offset, &src_row) { return false; }
+            continue;
+        }
+        if !wide.is_empty() {
+            if !pixels::convert_wide_row(src_fmt, &src_row, 0, img.format, &mut wide, rect.width as usize)
+                || !pixels::write_span(img, dy, offset, &wide)
+            {
                 return false;
+            }
+            continue;
+        }
+        for rx in 0..rect.width as u32 {
+            if img.format == src_fmt && indexed::is_indexed(src_fmt) {
+                let Some(index) = indexed::get(src_fmt, &src_row, rx as usize) else { return false };
+                if !indexed::write_index(img, rect.x as usize + rx as usize, dy as usize, index) {
+                    return false;
+                }
+                continue;
+            }
+            let argb = if indexed::is_indexed(src_fmt) {
+                let Some(index) = indexed::get(src_fmt, &src_row, rx as usize) else { return false };
+                // Wine image.c convert_pixels maps absent palette entries
+                // to transparent black, without indexing past the table.
+                palette.entries.get(index as usize).copied().unwrap_or(0)
+            } else {
+                let Some(color) = decode_pixel_from_row(src_fmt, &src_row, rx as usize) else {
+                    return false;
+                };
+                color
             };
             if !write_pixel_argb(img, (rect.x as u32) + rx, dy, argb) {
                 return false;
@@ -4079,31 +4823,22 @@ pub unsafe extern "win64" fn GdipGetImageDimension(
     if !is_initialized() {
         return STATUS_GDIPLUS_NOT_INITIALIZED;
     }
-    if image.is_null() || width.is_null() || height.is_null() {
+    if !guest_buffer(width, 1, true)
+        || !guest_buffer(height, 1, true)
+    {
         return STATUS_INVALID_PARAMETER;
     }
-    let Some(entry) = get_image(image) else {
+    let Some(info) = image_info(image) else {
         return STATUS_INVALID_PARAMETER;
     };
-    let obj = entry.lock().unwrap_or_else(|e| e.into_inner());
-    width.write_unaligned(obj.width as f32);
-    height.write_unaligned(obj.height as f32);
+    width.write_unaligned(info.bounds.width);
+    height.write_unaligned(info.bounds.height);
     STATUS_OK
 }
 
 /// `GpStatus GdipGetImageType(GpImage *image, ImageType *type)`.
 pub unsafe extern "win64" fn GdipGetImageType(image: *mut c_void, ty: *mut u32) -> GpStatus {
-    if !is_initialized() {
-        return STATUS_GDIPLUS_NOT_INITIALIZED;
-    }
-    if image.is_null() || ty.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    if get_image(image).is_none() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    ty.write_unaligned(IMAGE_TYPE_BITMAP);
-    STATUS_OK
+    image_property(image, ty, |i| Some(i.kind))
 }
 
 /// `GpStatus GdipGetImageHorizontalResolution(GpImage *image, REAL *resolution)`.
@@ -4111,18 +4846,7 @@ pub unsafe extern "win64" fn GdipGetImageHorizontalResolution(
     image: *mut c_void,
     resolution: *mut f32,
 ) -> GpStatus {
-    if !is_initialized() {
-        return STATUS_GDIPLUS_NOT_INITIALIZED;
-    }
-    if image.is_null() || resolution.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let Some(entry) = get_image(image) else {
-        return STATUS_INVALID_PARAMETER;
-    };
-    let res = entry.lock().unwrap_or_else(|e| e.into_inner()).xres;
-    resolution.write_unaligned(res);
-    STATUS_OK
+    image_property(image, resolution, |i| (!i.recording).then_some(i.xres))
 }
 
 /// `GpStatus GdipGetImageVerticalResolution(GpImage *image, REAL *resolution)`.
@@ -4130,18 +4854,7 @@ pub unsafe extern "win64" fn GdipGetImageVerticalResolution(
     image: *mut c_void,
     resolution: *mut f32,
 ) -> GpStatus {
-    if !is_initialized() {
-        return STATUS_GDIPLUS_NOT_INITIALIZED;
-    }
-    if image.is_null() || resolution.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let Some(entry) = get_image(image) else {
-        return STATUS_INVALID_PARAMETER;
-    };
-    let res = entry.lock().unwrap_or_else(|e| e.into_inner()).yres;
-    resolution.write_unaligned(res);
-    STATUS_OK
+    image_property(image, resolution, |i| (!i.recording).then_some(i.yres))
 }
 
 unsafe extern "win64" fn gdip_bitmap_set_resolution_impl(
@@ -4178,37 +4891,22 @@ pub unsafe extern "win64" fn GdipGetImageBounds(
     if !is_initialized() {
         return STATUS_GDIPLUS_NOT_INITIALIZED;
     }
-    if image.is_null() || src_rect.is_null() || src_unit.is_null() {
+    if !guest_buffer(src_rect, 1, true)
+        || !guest_buffer(src_unit, 1, true)
+    {
         return STATUS_INVALID_PARAMETER;
     }
-    let Some(entry) = get_image(image) else {
+    let Some(info) = image_info(image) else {
         return STATUS_INVALID_PARAMETER;
     };
-    let obj = entry.lock().unwrap_or_else(|e| e.into_inner());
-    src_rect.write_unaligned(GpRectF {
-        x: 0.0,
-        y: 0.0,
-        width: obj.width as f32,
-        height: obj.height as f32,
-    });
+    src_rect.write_unaligned(info.bounds);
     src_unit.write_unaligned(UNIT_PIXEL);
     STATUS_OK
 }
 
 /// `GpStatus GdipGetImageFlags(GpImage *image, UINT *flags)`.
 pub unsafe extern "win64" fn GdipGetImageFlags(image: *mut c_void, flags: *mut u32) -> GpStatus {
-    if !is_initialized() {
-        return STATUS_GDIPLUS_NOT_INITIALIZED;
-    }
-    if image.is_null() || flags.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let Some(entry) = get_image(image) else {
-        return STATUS_INVALID_PARAMETER;
-    };
-    let f = entry.lock().unwrap_or_else(|e| e.into_inner()).flags;
-    flags.write_unaligned(f);
-    STATUS_OK
+    image_property(image, flags, |i| Some(i.flags))
 }
 
 /// `GpStatus GdipBitmapLockBits(GpBitmap *bitmap, const GpRect *rect, UINT flags, PixelFormat format, BitmapData *lockedBitmapData)`.
@@ -4223,7 +4921,12 @@ pub unsafe extern "win64" fn GdipBitmapLockBits(
     if !is_initialized() {
         return STATUS_GDIPLUS_NOT_INITIALIZED;
     }
-    if bitmap.is_null() || locked_data.is_null() {
+    if bitmap.is_null()
+        || !guest_buffer(locked_data, 1, true)
+        || (!rect.is_null() && !guest_buffer(rect, 1, false))
+        || (flags & IMAGE_LOCK_MODE_USER_INPUT_BUF != 0
+            && !guest_buffer(locked_data, 1, false))
+    {
         return STATUS_INVALID_PARAMETER;
     }
     let Some(bpp) = pixel_format_bpp(format) else {
@@ -4235,6 +4938,13 @@ pub unsafe extern "win64" fn GdipBitmapLockBits(
     let mut obj = entry.lock().unwrap_or_else(|e| e.into_inner());
     if obj.lock_state.is_some() {
         return STATUS_WRONG_STATE;
+    }
+    // Native GDI+ rejects implicit PARGB locks for grayscale and ink
+    // channels (Wine 12.0-rc2 tests/image.c test_image_format).
+    if format == PIXEL_FORMAT_32BPP_PARGB
+        && matches!(obj.format, PIXEL_FORMAT_16BPP_GRAYSCALE | PIXEL_FORMAT_32BPP_CMYK)
+    {
+        return STATUS_INVALID_PARAMETER;
     }
     let act_rect = if !rect.is_null() {
         let r = rect.read_unaligned();
@@ -4259,8 +4969,33 @@ pub unsafe extern "win64" fn GdipBitmapLockBits(
 
     let user_buf = (flags & IMAGE_LOCK_MODE_USER_INPUT_BUF) != 0;
 
-    // Fast direct-reference lock when Owned backing already matches format.
-    if !user_buf && obj.format == format && bpp >= 8 {
+    // Matching external formats can expose their live signed stride. A
+    // packed subrectangle needs staging unless it is the whole image.
+    if !user_buf && obj.format == format
+        && (bpp >= 8 || (act_rect.width as u32 == obj.width && act_rect.height as u32 == obj.height))
+    {
+        if let PixelBacking::External { scan0, stride } = &obj.backing {
+            let first = *scan0 as i128 + act_rect.y as i128 * *stride as i128
+                + (act_rect.x as i128 * i128::from(bpp)) / 8;
+            let Ok(addr) = usize::try_from(first) else { return STATUS_INVALID_PARAMETER };
+            let Some(row) = min_row_bytes(act_rect.width as u32, bpp) else { return STATUS_INVALID_PARAMETER };
+            if !pixels::external_rows(addr, *stride, act_rect.height as u32, row, flags & IMAGE_LOCK_MODE_WRITE != 0) {
+                return STATUS_INVALID_PARAMETER;
+            }
+            locked_data.write_unaligned(BitmapData {
+                width: act_rect.width as u32, height: act_rect.height as u32, stride: *stride as i32,
+                pixel_format: format, scan0: addr as *mut u8, reserved: flags as usize,
+            });
+            obj.lock_state = Some(BitmapLockState {
+                mode: flags | IMAGE_LOCK_MODE_READ, rect: act_rect, staging: None, direct: true,
+            });
+            return STATUS_OK;
+        }
+    }
+
+    // Whole packed rows can also be exposed directly, including padding
+    // bits in the last byte. Never expose unrelated bits of a cropped row.
+    if !user_buf && obj.format == format && (bpp >= 8 || act_rect.width as u32 == obj.width) {
         if let PixelBacking::Owned {
             ref mut bytes,
             stride,
@@ -4287,23 +5022,14 @@ pub unsafe extern "win64" fn GdipBitmapLockBits(
         }
     }
 
-    // Verify format convertibility when reading or writing.
-    if (flags & IMAGE_LOCK_MODE_READ) != 0 && obj.format != format && !format_is_writable(format) {
-        return STATUS_NOT_IMPLEMENTED;
-    }
-    if (flags & IMAGE_LOCK_MODE_WRITE) != 0 && !format_is_writable(obj.format) {
-        return STATUS_NOT_IMPLEMENTED;
-    }
-
     let Some(min_row) = min_row_bytes(act_rect.width as u32, bpp) else {
         return STATUS_OUT_OF_MEMORY;
     };
 
     if user_buf {
         let caller = locked_data.read_unaligned();
-        if caller.scan0.is_null()
-            || caller.stride == 0
-            || (caller.stride.unsigned_abs() as usize) < min_row
+        if !pixels::rows(caller.scan0 as usize, caller.stride as isize,
+            act_rect.height as u32, min_row, flags & IMAGE_LOCK_MODE_READ != 0)
         {
             return STATUS_INVALID_PARAMETER;
         }
@@ -4387,7 +5113,7 @@ pub unsafe extern "win64" fn GdipBitmapUnlockBits(
     if !is_initialized() {
         return STATUS_GDIPLUS_NOT_INITIALIZED;
     }
-    if bitmap.is_null() || locked_data.is_null() {
+    if bitmap.is_null() || !guest_buffer(locked_data, 1, false) {
         return STATUS_INVALID_PARAMETER;
     }
     let Some(entry) = get_image(bitmap) else {
@@ -4403,7 +5129,15 @@ pub unsafe extern "win64" fn GdipBitmapUnlockBits(
     if !write_back || lock_state.direct {
         return STATUS_OK;
     }
-    if data.scan0.is_null() {
+    let Some(row) = pixel_format_bpp(data.pixel_format)
+        .and_then(|bits| min_row_bytes(lock_state.rect.width as u32, bits))
+    else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    if !pixels::rows(data.scan0 as usize, data.stride as isize,
+        lock_state.rect.height as u32, row, false)
+        || !pixels::writable_rect(&obj, lock_state.rect)
+    {
         return STATUS_INVALID_PARAMETER;
     }
     let ok = copy_raw_buf_to_image_rect(
@@ -4431,7 +5165,7 @@ pub unsafe extern "win64" fn GdipCreateHBITMAPFromBitmap(
     if !is_initialized() {
         return STATUS_GDIPLUS_NOT_INITIALIZED;
     }
-    if bitmap.is_null() || hbm_return.is_null() {
+    if bitmap.is_null() || !guest_buffer(hbm_return, 1, true) {
         return STATUS_INVALID_PARAMETER;
     }
     hbm_return.write_unaligned(0);
@@ -4439,6 +5173,9 @@ pub unsafe extern "win64" fn GdipCreateHBITMAPFromBitmap(
         return STATUS_INVALID_PARAMETER;
     };
     let obj = entry.lock().unwrap_or_else(|e| e.into_inner());
+    if matches!(obj.format, PIXEL_FORMAT_16BPP_GRAYSCALE | PIXEL_FORMAT_32BPP_CMYK) {
+        return STATUS_INVALID_PARAMETER;
+    }
     let (w, h) = (obj.width, obj.height);
     if w == 0 || h == 0 {
         return STATUS_GENERIC_ERROR;
@@ -4509,76 +5246,15 @@ pub unsafe extern "win64" fn GdipImageRotateFlip(image: *mut c_void, rf_type: u3
     if obj.lock_state.is_some() {
         return STATUS_WRONG_STATE;
     }
-    let Some(bpp) = pixel_format_bpp(obj.format) else {
-        return STATUS_NOT_IMPLEMENTED;
+    let rotated = match pixels::rotated(&obj, rf_type) {
+        Ok(rotated) => rotated,
+        Err(status) => return status,
     };
-    let rotate_90 = (rf_type & 1) != 0;
-    let (src_w, src_h) = (obj.width, obj.height);
-    let (dst_w, dst_h) = if rotate_90 {
-        (src_h, src_w)
-    } else {
-        (src_w, src_h)
-    };
-    let Some(src_row_bytes) = min_row_bytes(src_w, bpp) else {
-        return STATUS_OUT_OF_MEMORY;
-    };
-    let Some(dst_stride) = aligned_stride(dst_w, bpp) else {
-        return STATUS_OUT_OF_MEMORY;
-    };
-    let Some(total) = dst_stride.checked_mul(dst_h as usize) else {
-        return STATUS_OUT_OF_MEMORY;
-    };
-    if total > MAX_OWNED_BYTES {
-        return STATUS_OUT_OF_MEMORY;
-    }
-
-    // Snapshot source scanlines once (fault-safe for External scan0).
-    let mut src_rows = vec![0u8; src_row_bytes * (src_h as usize)];
-    for y in 0..src_h {
-        let off = (y as usize) * src_row_bytes;
-        if !read_scanline(&obj, y, src_row_bytes, &mut src_rows[off..off + src_row_bytes]) {
-            return STATUS_GENERIC_ERROR;
-        }
-    }
-
-    let mut dst_bytes = vec![0u8; total];
-    let bpx = (bpp / 8) as usize;
-    for dy in 0..dst_h {
-        let dst_row_off = (dy as usize) * dst_stride;
-        for dx in 0..dst_w {
-            // Rotate clockwise by (rf_type & 3) * 90 deg, then flip horizontally if (rf_type & 4) != 0.
-            let (sx, sy) = match rf_type {
-                0 => (dx, dy),
-                1 => (dy, src_h - 1 - dx),
-                2 => (src_w - 1 - dx, src_h - 1 - dy),
-                3 => (src_w - 1 - dy, dx),
-                4 => (src_w - 1 - dx, dy),
-                5 => (dy, dx),
-                6 => (dx, src_h - 1 - dy),
-                7 => (src_w - 1 - dy, src_h - 1 - dx),
-                _ => unreachable!(),
-            };
-            let src_row_off = (sy as usize) * src_row_bytes;
-            if bpp == 1 {
-                let bit = (src_rows[src_row_off + (sx as usize) / 8] >> (7 - (sx % 8))) & 1;
-                if bit != 0 {
-                    dst_bytes[dst_row_off + (dx as usize) / 8] |= 1u8 << (7 - (dx % 8));
-                }
-            } else {
-                let s = src_row_off + (sx as usize) * bpx;
-                let d = dst_row_off + (dx as usize) * bpx;
-                dst_bytes[d..d + bpx].copy_from_slice(&src_rows[s..s + bpx]);
-            }
-        }
-    }
-
-    obj.width = dst_w;
-    obj.height = dst_h;
-    obj.raw_format = IMAGE_FORMAT_MEMORY_BMP;
-    obj.backing = PixelBacking::Owned {
-        bytes: dst_bytes,
-        stride: dst_stride,
-    };
+    *obj = rotated;
+    drop(obj);
+    // Wine 12 image.c move_bitmap terminates the previous encoder. Release
+    // image locks before a deferred commit can call into a guest IStream.
+    save::dispose(image);
     STATUS_OK
 }
 
@@ -4594,7 +5270,7 @@ unsafe extern "win64" fn gdip_clone_bitmap_area_impl(
     if !is_initialized() {
         return STATUS_GDIPLUS_NOT_INITIALIZED;
     }
-    if dst_bitmap.is_null() {
+    if !guest_buffer(dst_bitmap, 1, true) {
         return STATUS_INVALID_PARAMETER;
     }
     dst_bitmap.write_unaligned(std::ptr::null_mut());
@@ -4640,9 +5316,6 @@ unsafe extern "win64" fn gdip_clone_bitmap_area_impl(
     let Some(dst_bpp) = pixel_format_bpp(dst_fmt) else {
         return STATUS_INVALID_PARAMETER;
     };
-    if dst_fmt != src.format && !format_is_writable(dst_fmt) {
-        return STATUS_NOT_IMPLEMENTED;
-    }
     let Some(dst_stride) = aligned_stride(aw as u32, dst_bpp) else {
         return STATUS_OUT_OF_MEMORY;
     };
@@ -4681,6 +5354,7 @@ unsafe extern "win64" fn gdip_clone_bitmap_area_impl(
     );
     cloned.xres = src.xres;
     cloned.yres = src.yres;
+    cloned.palette = indexed::transfer_palette(&src, dst_fmt);
     drop(src);
     let h = insert_image(cloned);
     dst_bitmap.write_unaligned(h as *mut c_void);
@@ -4757,6 +5431,7 @@ fn alpha_blend_argb(dst: u32, src: u32) -> u32 {
 
 fn target_bounds(target: &GraphicsTarget) -> (i32, i32, i32, i32) {
     match target {
+        GraphicsTarget::Recording(recorder) => recording::bounds(recorder),
         GraphicsTarget::Image(entry) => {
             let obj = entry.lock().unwrap_or_else(|e| e.into_inner());
             (0, 0, obj.width as i32, obj.height as i32)
@@ -4813,17 +5488,26 @@ fn plot_hdc_pixel(hdc: usize, x: i32, y: i32, src: u32, replace: bool) {
 
 fn fill_rect_on_graphics(
     g: &GpGraphicsObj,
-    color: u32,
+    brush: &GpBrushObj,
     x: f32,
     y: f32,
     w: f32,
     h: f32,
-    replace: bool,
 ) -> GpStatus {
-    let replace = replace || g.compositing_mode == 1;
-    if w <= 0.0 || h <= 0.0 || (!replace && ((color >> 24) & 0xFF) == 0) {
+    let replace = g.compositing_mode == 1;
+    if ![x, y, w, h, x + w, y + h].iter().all(|v| v.is_finite()) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if w <= 0.0 || h <= 0.0 || (!replace && matches!(brush, GpBrushObj::Solid(c) if c >> 24 == 0)) {
         return STATUS_OK;
     }
+    let Some(target) = g.target.raster() else {
+        return recording::fill_rect(g, brush, GpRectF { x, y, width: w, height: h });
+    };
+    let sampler = match brush.sampler(g) {
+        Ok(sampler) => sampler,
+        Err(status) => return status,
+    };
     let (bl, bt, br, bb) = target_bounds(&g.target);
     if bl >= br || bt >= bb {
         return STATUS_OK;
@@ -4868,8 +5552,8 @@ fn fill_rect_on_graphics(
     }
     let axis_aligned = m[1] == 0.0 && m[2] == 0.0;
 
-    match &g.target {
-        GraphicsTarget::Image(entry) => {
+    match target {
+        RasterTarget::Image(entry) => {
             let mut img = entry.lock().unwrap_or_else(|e| e.into_inner());
             if img.lock_state.is_some() { return STATUS_OBJECT_BUSY; }
             for py in y0..y1 {
@@ -4882,6 +5566,7 @@ fn fill_rect_on_graphics(
                         lx >= x && lx < x + w && ly >= y && ly < y + h
                     };
                     if inside {
+                        let color = sampler.at(px, py);
                         let out = if replace || ((color >> 24) & 0xFF) == 255 {
                             color
                         } else {
@@ -4895,7 +5580,7 @@ fn fill_rect_on_graphics(
                 }
             }
         }
-        GraphicsTarget::Hdc(hdc) => {
+        RasterTarget::Hdc(hdc) => {
             for py in y0..y1 {
                 for px in x0..x1 {
                     if !g.accepts(px, py) { continue; }
@@ -4906,7 +5591,7 @@ fn fill_rect_on_graphics(
                         lx >= x && lx < x + w && ly >= y && ly < y + h
                     };
                     if inside {
-                        plot_hdc_pixel(*hdc, px, py, color, replace);
+                        plot_hdc_pixel(*hdc, px, py, sampler.at(px, py), replace);
                     }
                 }
             }
@@ -4947,18 +5632,25 @@ fn sample_argb_snapshot(
     let c10 = at(x0.saturating_add(1), y0);
     let c01 = at(x0, y0.saturating_add(1));
     let c11 = at(x0.saturating_add(1), y0.saturating_add(1));
-    let w00 = (1.0 - tx) * (1.0 - ty);
-    let w10 = tx * (1.0 - ty);
-    let w01 = (1.0 - tx) * ty;
-    let w11 = tx * ty;
-    let lerp = |shift: u32| -> u32 {
-        let v = ((c00 >> shift) & 0xFF) as f32 * w00
-            + ((c10 >> shift) & 0xFF) as f32 * w10
-            + ((c01 >> shift) & 0xFF) as f32 * w01
-            + ((c11 >> shift) & 0xFF) as f32 * w11;
-        (v.round().clamp(0.0, 255.0)) as u32
-    };
-    (lerp(24) << 24) | (lerp(16) << 16) | (lerp(8) << 8) | lerp(0)
+    // Accumulate premultiplied color so transparent neighbours cannot leak
+    // their RGB into the filtered sample. The surface stores straight ARGB.
+    let pixels = [c00, c10, c01, c11];
+    let weights = [(1.0 - tx) * (1.0 - ty), tx * (1.0 - ty), (1.0 - tx) * ty, tx * ty];
+    let mut alpha = 0.0;
+    let mut rgb = [0.0; 3];
+    for (pixel, weight) in pixels.into_iter().zip(weights) {
+        let [a, r, g, b] = pixel.to_be_bytes();
+        let aw = f32::from(a) * weight;
+        alpha += aw;
+        for (v, channel) in rgb.iter_mut().zip([r, g, b]) {
+            *v += f32::from(channel) * aw;
+        }
+    }
+    if alpha < 0.5 {
+        return 0;
+    }
+    let [r, g, b] = rgb.map(|v| (v / alpha).round() as u8);
+    u32::from_be_bytes([alpha.round() as u8, r, g, b])
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4974,13 +5666,14 @@ fn draw_image_rect_rect_on_graphics(
     srcw: f32,
     srch: f32,
     effects: Option<&attributes::Effects>,
+    poll: &mut abort::Poll,
 ) -> GpStatus {
     if dstw == 0.0 || dsth == 0.0 || srcw == 0.0 || srch == 0.0 {
         return STATUS_OK;
     }
     // Snapshot source pixels first so drawing an image onto itself never deadlocks.
     let (sw, sh, src_pixels) = {
-        let src = src_entry.lock().unwrap_or_else(|e| e.into_inner());
+        let mut src = src_entry.lock().unwrap_or_else(|e| e.into_inner());
         let (sw, sh) = (src.width, src.height);
         if sw == 0 || sh == 0 {
             return STATUS_OK;
@@ -4992,6 +5685,19 @@ fn draw_image_rect_rect_on_graphics(
         let mut px = Vec::new();
         if px.try_reserve_exact(len).is_err() { return STATUS_OUT_OF_MEMORY; }
         for y in 0..sh {
+            if y != 0 && poll.due(sw as usize) {
+                drop(src);
+                if let Err(status) = poll.check() {
+                    return status;
+                }
+                src = src_entry.lock().unwrap_or_else(|e| e.into_inner());
+                if src.lock_state.is_some() {
+                    return STATUS_OBJECT_BUSY;
+                }
+                if (src.width, src.height) != (sw, sh) {
+                    return STATUS_WRONG_STATE;
+                }
+            }
             for x in 0..sw {
                 let Some(argb) = read_pixel_argb(&src, x, y) else {
                     return STATUS_GENERIC_ERROR;
@@ -5001,7 +5707,63 @@ fn draw_image_rect_rect_on_graphics(
         }
         (sw, sh, px)
     };
+    draw_argb_snapshot_checked(
+        g, sw, sh, &src_pixels, dstx, dsty, dstw, dsth, srcx, srcy, srcw, srch, effects, poll,
+    )
+}
 
+#[allow(clippy::too_many_arguments)]
+fn draw_argb_snapshot_on_graphics(
+    g: &GpGraphicsObj,
+    sw: u32,
+    sh: u32,
+    src_pixels: &[u32],
+    dstx: f32,
+    dsty: f32,
+    dstw: f32,
+    dsth: f32,
+    srcx: f32,
+    srcy: f32,
+    srcw: f32,
+    srch: f32,
+    effects: Option<&attributes::Effects>,
+) -> GpStatus {
+    draw_argb_snapshot_checked(
+        g, sw, sh, src_pixels, dstx, dsty, dstw, dsth, srcx, srcy, srcw, srch, effects,
+        &mut abort::Poll::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_argb_snapshot_checked(
+    g: &GpGraphicsObj,
+    sw: u32,
+    sh: u32,
+    src_pixels: &[u32],
+    dstx: f32,
+    dsty: f32,
+    dstw: f32,
+    dsth: f32,
+    srcx: f32,
+    srcy: f32,
+    srcw: f32,
+    srch: f32,
+    effects: Option<&attributes::Effects>,
+    poll: &mut abort::Poll,
+) -> GpStatus {
+    if sw == 0 || sh == 0 || (sw as usize).checked_mul(sh as usize) != Some(src_pixels.len())
+        || ![dstx, dsty, dstw, dsth, srcx, srcy, srcw, srch].iter().all(|v| v.is_finite())
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if dstw == 0.0 || dsth == 0.0 || srcw == 0.0 || srch == 0.0 {
+        return STATUS_OK;
+    }
+    let Some(target) = g.target.raster() else {
+        return recording::draw_image(
+            g, sw, sh, src_pixels, dstx, dsty, dstw, dsth, srcx, srcy, srcw, srch, effects,
+        );
+    };
     let (bl, bt, br, bb) = target_bounds(&g.target);
     if bl >= br || bt >= bb {
         return STATUS_OK;
@@ -5044,13 +5806,38 @@ fn draw_image_rect_rect_on_graphics(
     if !matrix_invert_arr(&mut inv) {
         return STATUS_OK;
     }
-    let nearest = g.interpolation_mode == INTERPOLATION_MODE_NEAREST_NEIGHBOR;
+    let filter = match sampling::Filter::new(
+        src_pixels,
+        sw,
+        sh,
+        g.interpolation_mode,
+        effects,
+        Some(GpRectF { x: srcx, y: srcy, width: srcw, height: srch }),
+        sampling::footprint(&inv, srcw / dstw, srch / dsth),
+        poll,
+    ) {
+        Ok(filter) => filter,
+        Err(status) => return status,
+    };
 
-    match &g.target {
-        GraphicsTarget::Image(entry) => {
+    match target {
+        RasterTarget::Image(entry) => {
             let mut dst = entry.lock().unwrap_or_else(|e| e.into_inner());
             if dst.lock_state.is_some() { return STATUS_OBJECT_BUSY; }
             for py in y0..y1 {
+                if poll.due((x1 - x0) as usize) {
+                    drop(dst);
+                    if let Err(status) = poll.check() {
+                        return status;
+                    }
+                    dst = entry.lock().unwrap_or_else(|e| e.into_inner());
+                    if dst.lock_state.is_some() {
+                        return STATUS_OBJECT_BUSY;
+                    }
+                    if (dst.width as i32) < x1 || (dst.height as i32) < y1 {
+                        return STATUS_WRONG_STATE;
+                    }
+                }
                 for px in x0..x1 {
                     if !g.accepts(px, py) { continue; }
                     let (lx, ly) = matrix_transform_pt(&inv, px as f32 + 0.5, py as f32 + 0.5);
@@ -5060,7 +5847,7 @@ fn draw_image_rect_rect_on_graphics(
                         let sx = srcx + u * srcw;
                         let sy = srcy + v * srch;
                         if effects.is_some() || (sx >= 0.0 && sy >= 0.0 && sx < sw as f32 && sy < sh as f32) {
-                            let sample = sample_argb_snapshot(&src_pixels, sw, sh, sx, sy, nearest, effects);
+                            let sample = filter.at(sx, sy);
                             let out = if g.compositing_mode == 1 || ((sample >> 24) & 0xFF) == 255 {
                                 sample
                             } else {
@@ -5068,14 +5855,21 @@ fn draw_image_rect_rect_on_graphics(
                                     read_pixel_argb(&dst, px as u32, py as u32).unwrap_or(0);
                                 alpha_blend_argb(cur, sample)
                             };
-                            write_pixel_argb(&mut dst, px as u32, py as u32, out);
+                            if !write_pixel_argb(&mut dst, px as u32, py as u32, out) {
+                                return STATUS_GENERIC_ERROR;
+                            }
                         }
                     }
                 }
             }
         }
-        GraphicsTarget::Hdc(hdc) => {
+        RasterTarget::Hdc(hdc) => {
             for py in y0..y1 {
+                if poll.due((x1 as i64 - x0 as i64) as usize) {
+                    if let Err(status) = poll.check() {
+                        return status;
+                    }
+                }
                 for px in x0..x1 {
                     if !g.accepts(px, py) { continue; }
                     let (lx, ly) = matrix_transform_pt(&inv, px as f32 + 0.5, py as f32 + 0.5);
@@ -5085,7 +5879,7 @@ fn draw_image_rect_rect_on_graphics(
                         let sx = srcx + u * srcw;
                         let sy = srcy + v * srch;
                         if effects.is_some() || (sx >= 0.0 && sy >= 0.0 && sx < sw as f32 && sy < sh as f32) {
-                            let sample = sample_argb_snapshot(&src_pixels, sw, sh, sx, sy, nearest, effects);
+                            let sample = filter.at(sx, sy);
                             plot_hdc_pixel(*hdc, px, py, sample, g.compositing_mode == 1);
                         }
                     }
@@ -5104,19 +5898,29 @@ pub unsafe extern "win64" fn GdipGetImageGraphicsContext(
     if !is_initialized() {
         return STATUS_GDIPLUS_NOT_INITIALIZED;
     }
-    if image.is_null() || graphics.is_null() {
+    if image.is_null() || !guest_buffer(graphics, 1, true) {
         return STATUS_INVALID_PARAMETER;
     }
     graphics.write_unaligned(std::ptr::null_mut());
     let Some(entry) = get_image(image) else {
-        return STATUS_INVALID_PARAMETER;
+        let g = match recording::graphics(image) {
+            Ok(g) => g,
+            Err(status) => return status,
+        };
+        graphics.write_unaligned(insert_graphics(g) as *mut c_void);
+        return STATUS_OK;
     };
     let (dpi_x, dpi_y) = {
         let obj = entry.lock().unwrap_or_else(|e| e.into_inner());
+        if obj.format == PIXEL_FORMAT_16BPP_GRAYSCALE {
+            return STATUS_OUT_OF_MEMORY;
+        }
         (obj.xres, obj.yres)
     };
     let h = insert_graphics(GpGraphicsObj {
         target: GraphicsTarget::Image(entry),
+        window: None,
+        dc: None,
         state: state::GraphicsState::default(),
         saved: Vec::new(),
         dpi_x,
@@ -5131,21 +5935,7 @@ pub unsafe extern "win64" fn GdipCreateFromHDC(
     hdc: usize,
     graphics: *mut *mut c_void,
 ) -> GpStatus {
-    if !is_initialized() {
-        return STATUS_GDIPLUS_NOT_INITIALIZED;
-    }
-    if hdc == 0 || graphics.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let h = insert_graphics(GpGraphicsObj {
-        target: GraphicsTarget::Hdc(hdc),
-        state: state::GraphicsState::default(),
-        saved: Vec::new(),
-        dpi_x: 96.0,
-        dpi_y: 96.0,
-    });
-    graphics.write_unaligned(h as *mut c_void);
-    STATUS_OK
+    device::from_dc(hdc, None, graphics)
 }
 
 /// `GpStatus GdipDeleteGraphics(GpGraphics *graphics)`.
@@ -5153,19 +5943,29 @@ pub unsafe extern "win64" fn GdipDeleteGraphics(graphics: *mut c_void) -> GpStat
     if !is_initialized() {
         return STATUS_GDIPLUS_NOT_INITIALIZED;
     }
-    if graphics.is_null() {
+    let Some(entry) = get_graphics(graphics) else {
         return STATUS_INVALID_PARAMETER;
+    };
+    let g = entry.lock().unwrap_or_else(|e| e.into_inner());
+    if g.dc.is_some() || abort::busy_graphics(graphics) {
+        return STATUS_OBJECT_BUSY;
     }
     let removed = graphics_table()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .remove(&(graphics as usize))
-        .is_some();
-    if removed {
-        STATUS_OK
-    } else {
-        STATUS_INVALID_PARAMETER
+        .remove(&(graphics as usize));
+    if removed.is_none() {
+        return STATUS_INVALID_PARAMETER;
     }
+    abort::dispose_graphics(graphics);
+    if let GraphicsTarget::Recording(recorder) = &g.target {
+        let recorder = Arc::clone(recorder);
+        drop(g);
+        // Finalization can invoke IStream::Write and Release. The graphics
+        // handle is already invalid, and no locks are held during callbacks.
+        return recording::finish(&recorder);
+    }
+    STATUS_OK
 }
 
 /// `GpStatus GdipGraphicsClear(GpGraphics *graphics, ARGB color)`.
@@ -5177,14 +5977,20 @@ pub unsafe extern "win64" fn GdipGraphicsClear(graphics: *mut c_void, color: u32
         return STATUS_INVALID_PARAMETER;
     };
     let g = entry.lock().unwrap_or_else(|e| e.into_inner());
+    if g.dc.is_some() {
+        return STATUS_OBJECT_BUSY;
+    }
     let (bl, bt, br, bb) = target_bounds(&g.target);
     match &g.target {
+        GraphicsTarget::Recording(_) => return recording::clear(&g, color),
         GraphicsTarget::Image(img_entry) => {
             let mut img = img_entry.lock().unwrap_or_else(|e| e.into_inner());
             if img.lock_state.is_some() { return STATUS_OBJECT_BUSY; }
             for y in 0..img.height {
                 for x in 0..img.width {
-                    if g.accepts(x as i32, y as i32) { write_pixel_argb(&mut img, x, y, color); }
+                    if g.accepts(x as i32, y as i32) && !write_pixel_argb(&mut img, x, y, color) {
+                        return STATUS_GENERIC_ERROR;
+                    }
                 }
             }
         }
@@ -5204,20 +6010,13 @@ pub unsafe extern "win64" fn GdipSetSmoothingMode(
     graphics: *mut c_void,
     mode: i32,
 ) -> GpStatus {
-    if !is_initialized() {
-        return STATUS_GDIPLUS_NOT_INITIALIZED;
-    }
-    if !(-1..=5).contains(&mode) {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let Some(entry) = get_graphics(graphics) else {
-        return STATUS_INVALID_PARAMETER;
-    };
-    entry
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .smoothing_mode = mode;
-    STATUS_OK
+    state::with_graphics(graphics, |g| {
+        if !(-1..=5).contains(&mode) {
+            return STATUS_INVALID_PARAMETER;
+        }
+        g.smoothing_mode = mode;
+        STATUS_OK
+    })
 }
 
 /// `GpStatus GdipGetSmoothingMode(GpGraphics *graphics, SmoothingMode *smoothingMode)`.
@@ -5225,21 +6024,7 @@ pub unsafe extern "win64" fn GdipGetSmoothingMode(
     graphics: *mut c_void,
     mode: *mut i32,
 ) -> GpStatus {
-    if !is_initialized() {
-        return STATUS_GDIPLUS_NOT_INITIALIZED;
-    }
-    if mode.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let Some(entry) = get_graphics(graphics) else {
-        return STATUS_INVALID_PARAMETER;
-    };
-    let m = entry
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .smoothing_mode;
-    mode.write_unaligned(m);
-    STATUS_OK
+    state::read_property(graphics, mode, |g| g.smoothing_mode)
 }
 
 /// `GpStatus GdipSetInterpolationMode(GpGraphics *graphics, InterpolationMode interpolationMode)`.
@@ -5247,20 +6032,13 @@ pub unsafe extern "win64" fn GdipSetInterpolationMode(
     graphics: *mut c_void,
     mode: i32,
 ) -> GpStatus {
-    if !is_initialized() {
-        return STATUS_GDIPLUS_NOT_INITIALIZED;
-    }
-    if !(0..=7).contains(&mode) {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let Some(entry) = get_graphics(graphics) else {
-        return STATUS_INVALID_PARAMETER;
-    };
-    entry
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .interpolation_mode = match mode { 0 | 1 => 3, 2 => 7, _ => mode };
-    STATUS_OK
+    state::with_graphics(graphics, |g| {
+        if !(0..=7).contains(&mode) {
+            return STATUS_INVALID_PARAMETER;
+        }
+        g.interpolation_mode = match mode { 0 | 1 => 3, 2 => 7, _ => mode };
+        STATUS_OK
+    })
 }
 
 /// `GpStatus GdipGetInterpolationMode(GpGraphics *graphics, InterpolationMode *interpolationMode)`.
@@ -5268,21 +6046,7 @@ pub unsafe extern "win64" fn GdipGetInterpolationMode(
     graphics: *mut c_void,
     mode: *mut i32,
 ) -> GpStatus {
-    if !is_initialized() {
-        return STATUS_GDIPLUS_NOT_INITIALIZED;
-    }
-    if mode.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let Some(entry) = get_graphics(graphics) else {
-        return STATUS_INVALID_PARAMETER;
-    };
-    let m = entry
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .interpolation_mode;
-    mode.write_unaligned(m);
-    STATUS_OK
+    state::read_property(graphics, mode, |g| g.interpolation_mode)
 }
 
 /// `GpStatus GdipSetWorldTransform(GpGraphics *graphics, GpMatrix *matrix)`.
@@ -5290,31 +6054,21 @@ pub unsafe extern "win64" fn GdipSetWorldTransform(
     graphics: *mut c_void,
     matrix: *mut c_void,
 ) -> GpStatus {
-    if !is_initialized() {
-        return STATUS_GDIPLUS_NOT_INITIALIZED;
-    }
-    if matrix.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let Some(entry) = get_graphics(graphics) else {
-        return STATUS_INVALID_PARAMETER;
-    };
-    let Some(m) = matrices()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&(matrix as usize))
-        .copied()
-    else {
-        return STATUS_INVALID_PARAMETER;
-    };
-    if !matrix_is_invertible_arr(&m) {
-        return STATUS_INVALID_PARAMETER;
-    }
-    entry
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .world_transform = m;
-    STATUS_OK
+    state::with_graphics(graphics, |g| {
+        let Some(m) = matrices()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(matrix as usize))
+            .copied()
+        else {
+            return STATUS_INVALID_PARAMETER;
+        };
+        if !matrix_is_invertible_arr(&m) {
+            return STATUS_INVALID_PARAMETER;
+        }
+        g.world_transform = m;
+        STATUS_OK
+    })
 }
 
 /// `GpStatus GdipGetWorldTransform(GpGraphics *graphics, GpMatrix *matrix)`.
@@ -5322,40 +6076,22 @@ pub unsafe extern "win64" fn GdipGetWorldTransform(
     graphics: *mut c_void,
     matrix: *mut c_void,
 ) -> GpStatus {
-    if !is_initialized() {
-        return STATUS_GDIPLUS_NOT_INITIALIZED;
-    }
-    if matrix.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let Some(entry) = get_graphics(graphics) else {
-        return STATUS_INVALID_PARAMETER;
-    };
-    let m = entry
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .world_transform;
-    let mut map = matrices().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(dst) = map.get_mut(&(matrix as usize)) else {
-        return STATUS_INVALID_PARAMETER;
-    };
-    *dst = m;
-    STATUS_OK
+    state::with_graphics(graphics, |g| {
+        let mut map = matrices().lock().unwrap_or_else(|e| e.into_inner());
+        let Some(dst) = map.get_mut(&(matrix as usize)) else {
+            return STATUS_INVALID_PARAMETER;
+        };
+        *dst = g.world_transform;
+        STATUS_OK
+    })
 }
 
 /// `GpStatus GdipResetWorldTransform(GpGraphics *graphics)`.
 pub unsafe extern "win64" fn GdipResetWorldTransform(graphics: *mut c_void) -> GpStatus {
-    if !is_initialized() {
-        return STATUS_GDIPLUS_NOT_INITIALIZED;
-    }
-    let Some(entry) = get_graphics(graphics) else {
-        return STATUS_INVALID_PARAMETER;
-    };
-    entry
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .world_transform = MATRIX_IDENTITY;
-    STATUS_OK
+    state::with_graphics(graphics, |g| {
+        g.world_transform = MATRIX_IDENTITY;
+        STATUS_OK
+    })
 }
 
 unsafe extern "win64" fn gdip_translate_world_transform_impl(
@@ -5364,14 +6100,9 @@ unsafe extern "win64" fn gdip_translate_world_transform_impl(
     dy: f32,
     order: u32,
 ) -> GpStatus {
-    if !is_initialized() {
-        return STATUS_GDIPLUS_NOT_INITIALIZED;
-    }
-    let Some(entry) = get_graphics(graphics) else {
-        return STATUS_INVALID_PARAMETER;
-    };
-    let mut g = entry.lock().unwrap_or_else(|e| e.into_inner());
-    matrix_translate_arr(&mut g.world_transform, dx, dy, order)
+    state::with_graphics(graphics, |g| {
+        matrix_translate_arr(&mut g.world_transform, dx, dy, order)
+    })
 }
 crate::win64_bridge!(fn gdip_translate_world_transform_impl(*mut c_void, f32, f32, u32) -> GpStatus);
 
@@ -5390,17 +6121,12 @@ unsafe extern "win64" fn gdip_scale_world_transform_impl(
     sy: f32,
     order: u32,
 ) -> GpStatus {
-    if !is_initialized() {
-        return STATUS_GDIPLUS_NOT_INITIALIZED;
-    }
-    if sx == 0.0 || sy == 0.0 {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let Some(entry) = get_graphics(graphics) else {
-        return STATUS_INVALID_PARAMETER;
-    };
-    let mut g = entry.lock().unwrap_or_else(|e| e.into_inner());
-    matrix_scale_arr(&mut g.world_transform, sx, sy, order)
+    state::with_graphics(graphics, |g| {
+        if sx == 0.0 || sy == 0.0 {
+            return STATUS_INVALID_PARAMETER;
+        }
+        matrix_scale_arr(&mut g.world_transform, sx, sy, order)
+    })
 }
 crate::win64_bridge!(fn gdip_scale_world_transform_impl(*mut c_void, f32, f32, u32) -> GpStatus);
 
@@ -5418,14 +6144,9 @@ unsafe extern "win64" fn gdip_rotate_world_transform_impl(
     angle: f32,
     order: u32,
 ) -> GpStatus {
-    if !is_initialized() {
-        return STATUS_GDIPLUS_NOT_INITIALIZED;
-    }
-    let Some(entry) = get_graphics(graphics) else {
-        return STATUS_INVALID_PARAMETER;
-    };
-    let mut g = entry.lock().unwrap_or_else(|e| e.into_inner());
-    matrix_rotate_arr(&mut g.world_transform, angle, order)
+    state::with_graphics(graphics, |g| {
+        matrix_rotate_arr(&mut g.world_transform, angle, order)
+    })
 }
 crate::win64_bridge!(fn gdip_rotate_world_transform_impl(*mut c_void, f32, u32) -> GpStatus);
 
@@ -5439,34 +6160,12 @@ pub unsafe fn GdipRotateWorldTransform(
 
 /// `GpStatus GdipGetDpiX(GpGraphics *graphics, REAL *dpi)`.
 pub unsafe extern "win64" fn GdipGetDpiX(graphics: *mut c_void, dpi: *mut f32) -> GpStatus {
-    if !is_initialized() {
-        return STATUS_GDIPLUS_NOT_INITIALIZED;
-    }
-    if dpi.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let Some(entry) = get_graphics(graphics) else {
-        return STATUS_INVALID_PARAMETER;
-    };
-    let v = entry.lock().unwrap_or_else(|e| e.into_inner()).dpi_x;
-    dpi.write_unaligned(v);
-    STATUS_OK
+    state::read_property(graphics, dpi, |g| g.dpi_x)
 }
 
 /// `GpStatus GdipGetDpiY(GpGraphics *graphics, REAL *dpi)`.
 pub unsafe extern "win64" fn GdipGetDpiY(graphics: *mut c_void, dpi: *mut f32) -> GpStatus {
-    if !is_initialized() {
-        return STATUS_GDIPLUS_NOT_INITIALIZED;
-    }
-    if dpi.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let Some(entry) = get_graphics(graphics) else {
-        return STATUS_INVALID_PARAMETER;
-    };
-    let v = entry.lock().unwrap_or_else(|e| e.into_inner()).dpi_y;
-    dpi.write_unaligned(v);
-    STATUS_OK
+    state::read_property(graphics, dpi, |g| g.dpi_y)
 }
 
 /// `GpStatus GdipCreateSolidFill(ARGB color, GpSolidFill **brush)`.
@@ -5474,19 +6173,7 @@ pub unsafe extern "win64" fn GdipCreateSolidFill(
     color: u32,
     brush: *mut *mut c_void,
 ) -> GpStatus {
-    if !is_initialized() {
-        return STATUS_GDIPLUS_NOT_INITIALIZED;
-    }
-    if brush.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let h = NEXT_BRUSH.fetch_add(8, Ordering::Relaxed);
-    brushes()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(h, GpBrushObj { color });
-    brush.write_unaligned(h as *mut c_void);
-    STATUS_OK
+    insert_brush(GpBrushObj::Solid(color), brush)
 }
 
 /// `GpStatus GdipDeleteBrush(GpBrush *brush)`.
@@ -5518,10 +6205,10 @@ pub unsafe extern "win64" fn GdipSetSolidFillColor(brush: *mut c_void, color: u3
         return STATUS_INVALID_PARAMETER;
     }
     let mut map = brushes().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(b) = map.get_mut(&(brush as usize)) else {
+    let Some(GpBrushObj::Solid(value)) = map.get_mut(&(brush as usize)) else {
         return STATUS_INVALID_PARAMETER;
     };
-    b.color = color;
+    *value = color;
     STATUS_OK
 }
 
@@ -5533,18 +6220,13 @@ pub unsafe extern "win64" fn GdipGetSolidFillColor(
     if !is_initialized() {
         return STATUS_GDIPLUS_NOT_INITIALIZED;
     }
-    if brush.is_null() || color.is_null() {
+    if !guest_buffer(color, 1, true) {
         return STATUS_INVALID_PARAMETER;
     }
-    let Some(b) = brushes()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&(brush as usize))
-        .copied()
-    else {
+    let Ok(GpBrushObj::Solid(value)) = snapshot_brush(brush) else {
         return STATUS_INVALID_PARAMETER;
     };
-    color.write_unaligned(b.color);
+    color.write_unaligned(value);
     STATUS_OK
 }
 
@@ -5554,10 +6236,19 @@ unsafe extern "win64" fn gdip_create_pen1_impl(
     unit: u32,
     pen: *mut *mut c_void,
 ) -> GpStatus {
+    create_pen(GpBrushObj::Solid(color), width, unit, pen)
+}
+
+unsafe fn create_pen(
+    brush: GpBrushObj,
+    width: f32,
+    unit: u32,
+    pen: *mut *mut c_void,
+) -> GpStatus {
     if !is_initialized() {
         return STATUS_GDIPLUS_NOT_INITIALIZED;
     }
-    if pen.is_null() {
+    if !guest_buffer(pen, 1, true) || !width.is_finite() {
         return STATUS_INVALID_PARAMETER;
     }
     if !matches!(unit, 0 | 2..=6) {
@@ -5568,7 +6259,7 @@ unsafe extern "win64" fn gdip_create_pen1_impl(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(h, GpPenObj {
-            color,
+            brush,
             width,
             unit,
             line_caps: [0; 2],
@@ -5629,7 +6320,10 @@ pub unsafe extern "win64" fn GdipSetPenColor(pen: *mut c_void, color: u32) -> Gp
     let Some(p) = map.get_mut(&(pen as usize)) else {
         return STATUS_INVALID_PARAMETER;
     };
-    p.color = color;
+    let GpBrushObj::Solid(value) = &mut p.brush else {
+        return STATUS_NOT_IMPLEMENTED;
+    };
+    *value = color;
     STATUS_OK
 }
 
@@ -5638,7 +6332,7 @@ pub unsafe extern "win64" fn GdipGetPenColor(pen: *mut c_void, color: *mut u32) 
     if !is_initialized() {
         return STATUS_GDIPLUS_NOT_INITIALIZED;
     }
-    if pen.is_null() || color.is_null() {
+    if pen.is_null() || !guest_buffer(color, 1, true) {
         return STATUS_INVALID_PARAMETER;
     }
     let Some(p) = pens()
@@ -5649,7 +6343,10 @@ pub unsafe extern "win64" fn GdipGetPenColor(pen: *mut c_void, color: *mut u32) 
     else {
         return STATUS_INVALID_PARAMETER;
     };
-    color.write_unaligned(p.color);
+    let GpBrushObj::Solid(value) = p.brush else {
+        return STATUS_NOT_IMPLEMENTED;
+    };
+    color.write_unaligned(value);
     STATUS_OK
 }
 
@@ -5657,7 +6354,7 @@ unsafe extern "win64" fn gdip_set_pen_width_impl(pen: *mut c_void, width: f32) -
     if !is_initialized() {
         return STATUS_GDIPLUS_NOT_INITIALIZED;
     }
-    if pen.is_null() {
+    if pen.is_null() || !width.is_finite() {
         return STATUS_INVALID_PARAMETER;
     }
     let mut map = pens().lock().unwrap_or_else(|e| e.into_inner());
@@ -5678,7 +6375,7 @@ pub unsafe extern "win64" fn GdipGetPenWidth(pen: *mut c_void, width: *mut f32) 
     if !is_initialized() {
         return STATUS_GDIPLUS_NOT_INITIALIZED;
     }
-    if pen.is_null() || width.is_null() {
+    if pen.is_null() || !guest_buffer(width, 1, true) {
         return STATUS_INVALID_PARAMETER;
     }
     let Some(p) = pens()
@@ -5701,22 +6398,13 @@ unsafe extern "win64" fn gdip_fill_rectangle_impl(
     width: f32,
     height: f32,
 ) -> GpStatus {
-    if !is_initialized() {
-        return STATUS_GDIPLUS_NOT_INITIALIZED;
-    }
-    let Some(g_entry) = get_graphics(graphics) else {
-        return STATUS_INVALID_PARAMETER;
-    };
-    let Some(b) = brushes()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&(brush as usize))
-        .copied()
-    else {
-        return STATUS_INVALID_PARAMETER;
-    };
-    let g = g_entry.lock().unwrap_or_else(|e| e.into_inner());
-    fill_rect_on_graphics(&g, b.color, x, y, width, height, false)
+    state::with_graphics(graphics, |g| {
+        let b = match snapshot_brush(brush) {
+            Ok(brush) => brush,
+            Err(status) => return status,
+        };
+        fill_rect_on_graphics(g, &b, x, y, width, height)
+    })
 }
 crate::win64_bridge!(fn gdip_fill_rectangle_impl(*mut c_void, *mut c_void, f32, f32, f32, f32) -> GpStatus);
 
@@ -5800,18 +6488,18 @@ unsafe extern "win64" fn gdip_draw_image_rect_rect_impl(
     srcheight: f32,
     src_unit: u32,
     image_attributes: *const c_void,
-    _callback: *const c_void,
-    _callback_data: *mut c_void,
+    callback: *const c_void,
+    callback_data: *mut c_void,
 ) -> GpStatus {
     if !is_initialized() {
         return STATUS_GDIPLUS_NOT_INITIALIZED;
     }
-    image_ops::draw(graphics, image, [
+    image_ops::draw_with_abort(graphics, image, [
         GpPointF { x: dstx, y: dsty },
         GpPointF { x: dstx + dstwidth, y: dsty },
         GpPointF { x: dstx, y: dsty + dstheight },
     ], GpRectF { x: srcx, y: srcy, width: srcwidth, height: srcheight },
-        src_unit, image_attributes)
+        src_unit, image_attributes, callback, callback_data)
 }
 crate::win64_bridge!(fn gdip_draw_image_rect_rect_impl(*mut c_void, *mut c_void, f32, f32, f32, f32, f32, f32, f32, f32, u32, *const c_void, *const c_void, *mut c_void) -> GpStatus);
 
@@ -5874,13 +6562,10 @@ unsafe extern "win64" fn gdip_draw_image_rect_impl(
     if !is_initialized() {
         return STATUS_GDIPLUS_NOT_INITIALIZED;
     }
-    let Some(img_entry) = get_image(image) else {
+    let Some(info) = image_info(image).filter(|i| !i.recording) else {
         return STATUS_INVALID_PARAMETER;
     };
-    let (sw, sh) = {
-        let img = img_entry.lock().unwrap_or_else(|e| e.into_inner());
-        (img.width as f32, img.height as f32)
-    };
+    let src = info.bounds;
     gdip_draw_image_rect_rect_impl(
         graphics,
         image,
@@ -5888,10 +6573,10 @@ unsafe extern "win64" fn gdip_draw_image_rect_impl(
         y,
         width,
         height,
-        0.0,
-        0.0,
-        sw,
-        sh,
+        src.x,
+        src.y,
+        src.width,
+        src.height,
         UNIT_PIXEL,
         std::ptr::null(),
         std::ptr::null(),
@@ -5921,14 +6606,13 @@ unsafe extern "win64" fn gdip_draw_image_impl(
     if !is_initialized() {
         return STATUS_GDIPLUS_NOT_INITIALIZED;
     }
-    let Some(img_entry) = get_image(image) else {
+    let Some(info) = image_info(image).filter(|i| !i.recording) else {
         return STATUS_INVALID_PARAMETER;
     };
-    let (sw, sh) = {
-        let img = img_entry.lock().unwrap_or_else(|e| e.into_inner());
-        (img.width as f32, img.height as f32)
-    };
-    image_ops::gdip_draw_image_point_rect(graphics, image, x, y, 0.0, 0.0, sw, sh, UNIT_PIXEL)
+    let src = info.bounds;
+    image_ops::gdip_draw_image_point_rect(
+        graphics, image, x, y, src.x, src.y, src.width, src.height, UNIT_PIXEL,
+    )
 }
 crate::win64_bridge!(fn gdip_draw_image_impl(*mut c_void, *mut c_void, f32, f32) -> GpStatus);
 
@@ -6079,6 +6763,53 @@ mod tests {
             assert_eq!(GdipDeleteGraphics(gfx), STATUS_OK);
             assert_eq!(GdipDisposeImage(src), STATUS_OK);
             assert_eq!(GdipDisposeImage(dst), STATUS_OK);
+            GdiplusShutdown(token);
+        }
+    }
+
+    #[test]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    fn rgba8_surface_encoder_is_bounded_and_preserves_color_order() {
+        let input = vec![255, 0, 0, 255, 0, 0, 255, 255];
+        for gif in [false, true] {
+            assert!(encode_rgba8(0, 1, vec![], gif).is_none());
+            assert!(encode_rgba8(1, u32::MAX, vec![], gif).is_none());
+            assert!(encode_rgba8(1, 1, input.clone(), gif).is_none());
+            assert!(encode_rgba8(2, 2, input.clone(), gif).is_none());
+            let bytes = encode_rgba8(2, 1, input.clone(), gif).unwrap();
+            let frame = apple_imageio::decode_frame(&bytes, 0).unwrap();
+            assert_eq!(frame.raw_format, if gif { IMAGE_FORMAT_GIF } else { IMAGE_FORMAT_TIFF });
+            assert_eq!((frame.width, frame.height, frame.count), (2, 1, 1));
+            assert_eq!(frame.pixels, [0, 0, 255, 255, 255, 0, 0, 255]);
+        }
+    }
+
+    #[test]
+    fn raw_gray_and_ink_channels_report_native_rendering_limits() {
+        unsafe {
+            let token = start_gdiplus();
+            let null = std::ptr::null_mut::<c_void>();
+            for format in [PIXEL_FORMAT_16BPP_GRAYSCALE, PIXEL_FORMAT_32BPP_CMYK] {
+                let mut image = null;
+                assert_eq!(GdipCreateBitmapFromScan0(2, 1, 0, format, null.cast(), &mut image), STATUS_OK);
+                let mut value = 0;
+                assert_eq!(GdipGetImagePixelFormat(image, &mut value), STATUS_OK);
+                assert_eq!(value, format);
+                let mut flags = u32::MAX;
+                assert_eq!(GdipGetImageFlags(image, &mut flags), STATUS_OK);
+                assert_eq!(flags, 0);
+                let mut hbitmap = 1;
+                assert_eq!(GdipCreateHBITMAPFromBitmap(image, &mut hbitmap, 0), STATUS_INVALID_PARAMETER);
+                assert_eq!(hbitmap, 0);
+                let mut other = image;
+                assert_eq!(GdipGetImageThumbnail(image, 0, 0, &mut other, null, null), STATUS_OUT_OF_MEMORY);
+                assert!(other.is_null());
+                if format == PIXEL_FORMAT_16BPP_GRAYSCALE {
+                    assert_eq!(GdipGetImageGraphicsContext(image, &mut other), STATUS_OUT_OF_MEMORY);
+                    assert!(other.is_null());
+                }
+                assert_eq!(GdipDisposeImage(image), STATUS_OK);
+            }
             GdiplusShutdown(token);
         }
     }
@@ -6784,9 +7515,12 @@ mod tests {
 
     #[test]
     fn wine12_gdiplus_exports_and_ordinals_agree() {
-        let mut seen = HashSet::new();
+        let mut names = HashSet::new();
+        let mut previous = 0;
         for &(ordinal, name) in ORDINALS {
-            assert!(seen.insert(ordinal), "duplicate ordinal {ordinal}");
+            assert!(previous < ordinal, "duplicate or unsorted ordinal {ordinal}");
+            assert!(names.insert(name), "duplicate name {name}");
+            previous = ordinal;
             let by_name = crate::lookup("gdiplus.dll", name);
             assert!(by_name.is_some(), "missing {name}");
             assert_eq!(crate::lookup_ordinal("gdiplus.dll", ordinal), by_name, "{name}");
@@ -7023,11 +7757,30 @@ mod tests {
             let tif_bytes = std::fs::read(tmp_dir.join("out.tif")).unwrap();
             assert!(tif_bytes.starts_with(b"II*\0") || tif_bytes.starts_with(b"MM\0*"));
 
-            // Decoders enumeration matches the same 5 codecs.
+            // Three additional decoders cover EMF, WMF and ICO.
             let mut dec_num = 0u32;
             let mut dec_sz = 0u32;
             assert_eq!(GdipGetImageDecodersSize(&mut dec_num, &mut dec_sz), STATUS_OK);
-            assert_eq!((dec_num, dec_sz), (num, size));
+            assert_eq!(dec_num, num + 3);
+            assert!(dec_sz as usize > size as usize + 3 * std::mem::size_of::<ImageCodecInfo>());
+            let mut decoders = vec![0u8; dec_sz as usize];
+            assert_eq!(GdipGetImageDecoders(dec_num, dec_sz, decoders.as_mut_ptr().cast()), STATUS_OK);
+            // Every encoder still has a matching decoder with the same format and MIME type.
+            let mut paired = 0;
+            for i in 0..dec_num as usize {
+                let decoder = decoders.as_ptr().cast::<ImageCodecInfo>().add(i).read_unaligned();
+                if decoder.flags & 1 != 0 {
+                    assert!(paired < num as usize);
+                    let encoder = unaligned.cast::<ImageCodecInfo>().add(paired).read_unaligned();
+                    assert_eq!(decoder.clsid, encoder.clsid);
+                    assert_eq!(decoder.format_id, encoder.format_id);
+                    assert_eq!(decoder.flags, encoder.flags);
+                    assert_eq!(crate::strings::from_wide(decoder.mime_type),
+                               crate::strings::from_wide(encoder.mime_type));
+                    paired += 1;
+                }
+            }
+            assert_eq!(paired, num as usize);
 
             // Fault-safe external scan0: unreadable PROT_NONE guard page fails cleanly without crashing.
             let page = libc::sysconf(libc::_SC_PAGESIZE) as usize;
@@ -7161,7 +7914,7 @@ mod tests {
         }
     }
 
-    unsafe fn start_gdiplus() -> usize {
+    pub(super) unsafe fn start_gdiplus() -> usize {
         let inp = StartupInput {
             version: 1,
             _pad: 0,
@@ -7175,6 +7928,94 @@ mod tests {
             STATUS_OK
         );
         tok
+    }
+
+    #[test]
+    fn partial_guest_ranges_fail_before_publication_or_in_place_transforms() {
+        unsafe {
+            let page = libc::sysconf(libc::_SC_PAGESIZE) as usize;
+            let base = libc::mmap(
+                std::ptr::null_mut(),
+                page * 2,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANON,
+                -1,
+                0,
+            );
+            assert_ne!(base, libc::MAP_FAILED);
+            let edge = base.cast::<u8>().add(page);
+            assert_eq!(libc::mprotect(edge.cast(), page, libc::PROT_NONE), 0);
+            let input = [1usize, 0, 1];
+            let mut token = 0x1234;
+            let first = edge.sub(8).cast::<usize>();
+            first.write_unaligned(1);
+            assert_eq!(
+                GdiplusStartup(&mut token, first.cast(), std::ptr::null_mut()),
+                STATUS_INVALID_PARAMETER
+            );
+            assert_eq!(
+                GdiplusStartup(&mut token, input.as_ptr().cast(), first.cast()),
+                STATUS_INVALID_PARAMETER
+            );
+            assert_eq!(token, 0x1234);
+            assert_eq!(first.read_unaligned(), 1);
+            assert_eq!(GdiplusNotificationHook(edge.sub(7).cast()), STATUS_INVALID_PARAMETER);
+
+            let token = start_gdiplus();
+            let null: *mut c_void = std::ptr::null_mut();
+            let mut matrix = null;
+            assert_eq!(GdipCreateMatrix(edge.cast()), STATUS_INVALID_PARAMETER);
+            assert_eq!(GdipCreateMatrix2(2., 0., 0., 2., 4., 5., &mut matrix), STATUS_OK);
+            assert_eq!(GdipGetMatrixElements(matrix, edge.sub(23).cast()), STATUS_INVALID_PARAMETER);
+            assert_eq!(first.read_unaligned(), 1);
+            let points = edge.sub(9).cast::<GpPoint>();
+            points.write_unaligned(GpPoint { x: 12, y: -3 });
+            assert_eq!(GdipTransformMatrixPointsI(matrix, points, 2), STATUS_INVALID_PARAMETER);
+            let p = points.read_unaligned();
+            assert_eq!((p.x, p.y), (12, -3));
+            assert_eq!(GdipTransformMatrixPointsI(matrix, points, 1), STATUS_OK);
+            let p = points.read_unaligned();
+            assert_eq!((p.x, p.y), (28, -1));
+            assert_eq!(GdipDeleteMatrix(matrix), STATUS_OK);
+
+            let mut image = null;
+            assert_eq!(
+                GdipCreateBitmapFromScan0(1, 1, 0, PIXEL_FORMAT_32BPP_ARGB, null.cast(), &mut image),
+                STATUS_OK
+            );
+            let mut count = 0xa5a5_a5a5;
+            assert_eq!(GdipGetImageEncodersSize(&mut count, edge.sub(3).cast()), STATUS_INVALID_PARAMETER);
+            assert_eq!(count, 0xa5a5_a5a5);
+            assert_eq!(
+                GdipGetEncoderParameterListSize(image, edge.sub(15).cast(), &mut count),
+                STATUS_INVALID_PARAMETER
+            );
+            assert_eq!(count, 0xa5a5_a5a5);
+            let params = edge.sub(ENCODER_LIST_BYTES as usize - 1);
+            params.write(0x57);
+            assert_eq!(
+                GdipGetEncoderParameterList(image, &CLSID_JPEG_CODEC, ENCODER_LIST_BYTES, params.cast()),
+                STATUS_INVALID_PARAMETER
+            );
+            assert_eq!(params.read(), 0x57);
+            assert_eq!(GdipCreateHBITMAPFromBitmap(image, edge.sub(7).cast(), 0), STATUS_INVALID_PARAMETER);
+            assert_eq!(
+                GdipCloneBitmapAreaI(0, 0, 1, 1, PIXEL_FORMAT_32BPP_ARGB, image, edge.sub(7).cast()),
+                STATUS_INVALID_PARAMETER
+            );
+            assert_eq!(GdipDisposeImage(image), STATUS_OK);
+            let mut pen = null;
+            assert_eq!(GdipCreatePen1(0xff112233, 2.5, 2, &mut pen), STATUS_OK);
+            assert_eq!(GdipSetPenWidth(pen, f32::NAN), STATUS_INVALID_PARAMETER);
+            assert_eq!(GdipGetPenColor(pen, edge.sub(2).cast()), STATUS_INVALID_PARAMETER);
+            assert_eq!(GdipGetPenWidth(pen, edge.sub(3).cast()), STATUS_INVALID_PARAMETER);
+            let mut width = 0.0;
+            assert_eq!(GdipGetPenWidth(pen, &mut width), STATUS_OK);
+            assert_eq!(width, 2.5);
+            assert_eq!(GdipDeletePen(pen), STATUS_OK);
+            GdiplusShutdown(token);
+            assert_eq!(libc::munmap(base, page * 2), 0);
+        }
     }
 
     #[test]

@@ -11,44 +11,62 @@ use super::{
     TAG_INTEGER, TAG_OCTET_STRING, TAG_SEQUENCE, TAG_SET,
 };
 use crate::va::VaList;
+use std::collections::BTreeMap;
 use std::ptr;
+use std::sync::{Arc, Mutex};
 
 pub(super) const ERROR: u32 = u32::MAX;
 
 // BerElement is opaque. All three kinds are allocated and destroyed here;
 // guest BERVAL data is copied on entry and never freed as part of the input.
 pub(super) enum Element {
-    Attributes(usize),
+    Attributes {
+        entry: usize,
+        generation: usize,
+        index: usize,
+    },
     Encoder(Encoder),
     Decoder(Decoder),
 }
 
+// No guest-provided address is a Rust pointer. Retain the element during
+// a call and serialize updates to its cursor, without holding the registry
+// lock during decoding or allocation.
+static ELEMENTS: Mutex<BTreeMap<usize, Arc<Mutex<Element>>>> = Mutex::new(BTreeMap::new());
+
 impl Element {
     pub(super) fn into_handle(self) -> usize {
-        Box::into_raw(Box::new(self)) as usize
+        let id = super::fresh_handle();
+        ELEMENTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, Arc::new(Mutex::new(self)));
+        id
     }
 
-    pub(super) unsafe fn get<'a>(handle: usize) -> Option<&'a mut Self> {
-        let p = handle as *mut Self;
-        if p.is_null() || !p.is_aligned() {
-            return None;
-        }
-        // Only handles returned by into_handle own a native Rust value.
-        Some(&mut *p)
+    pub(super) fn with<T>(handle: usize, f: impl FnOnce(&mut Self) -> T) -> Option<T> {
+        let owner = ELEMENTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&handle)?
+            .clone();
+        let mut element = owner.lock().unwrap_or_else(|e| e.into_inner());
+        Some(f(&mut element))
     }
 
-    pub(super) unsafe fn free(handle: usize) {
-        let p = handle as *mut Self;
-        if !p.is_null() && p.is_aligned() {
-            drop(Box::from_raw(p));
-        }
+    pub(super) fn free(handle: usize) {
+        ELEMENTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&handle);
     }
 
-    pub(super) unsafe fn decoder<'a>(handle: usize) -> Option<&'a mut Decoder> {
-        match Self::get(handle)? {
-            Self::Decoder(decoder) => Some(decoder),
-            _ => None,
-        }
+    pub(super) fn decode(handle: usize, f: impl FnOnce(&mut Decoder) -> u32) -> u32 {
+        Self::with(handle, |element| match element {
+            Self::Decoder(decoder) => f(decoder),
+            _ => ERROR,
+        })
+        .unwrap_or(ERROR)
     }
 
     pub(super) unsafe fn flatten(&self) -> *mut BerVal {
@@ -126,6 +144,9 @@ impl Encoder {
         // WinLDAP reserves a four-byte definite length for constructed forms.
         // Keep the parent offset stable while appending children across calls.
         self.reserve(5)?;
+        if self.frames.len() >= MAX_BER_LEN / std::mem::size_of::<(u8, usize)>() {
+            return None;
+        }
         self.frames.try_reserve(1).ok()?;
         self.bytes.push(0x84);
         self.frames.push((closer, self.bytes.len()));
@@ -322,7 +343,7 @@ impl Decoder {
     }
 
     pub(super) unsafe fn tag(&mut self, len: *mut u32, skip: bool) -> u32 {
-        if len.is_null() {
+        if !super::guest_span(len, 1, true) {
             return ERROR;
         }
         let Some(field) = self.current() else {
@@ -335,7 +356,14 @@ impl Decoder {
     }
 
     pub(super) unsafe fn first(&mut self, len: *mut u32, cookie: *mut *mut u8) -> u32 {
-        if len.is_null() || cookie.is_null() {
+        if len.is_null()
+            || cookie.is_null()
+            || super::results::check_slots(&[
+                super::results::slot(len),
+                super::results::slot(cookie),
+            ])
+            .is_err()
+        {
             return ERROR;
         }
         cookie.write_unaligned(ptr::null_mut());
@@ -363,7 +391,7 @@ impl Decoder {
         let Some(end) = (cookie as usize).checked_sub(self.bytes.as_ptr() as usize) else {
             return ERROR;
         };
-        if len.is_null() || end > self.limit() || self.pos >= end {
+        if !super::guest_span(len, 1, true) || end > self.limit() || self.pos >= end {
             return ERROR;
         }
         match Field::read(&self.bytes, self.pos, end) {
@@ -401,8 +429,8 @@ impl Drop for Pending {
 }
 
 impl Pending {
-    fn number(&mut self, dst: *mut u32, value: u32) -> Option<()> {
-        if dst.is_null() {
+    unsafe fn number(&mut self, dst: *mut u32, value: u32) -> Option<()> {
+        if !super::guest_span(dst, 1, true) {
             return None;
         }
         self.0.push(Output::Number(dst, value));
@@ -410,7 +438,7 @@ impl Pending {
     }
 
     unsafe fn buffer(&mut self, dst: *mut *mut u8, bytes: &[u8], binary: bool) -> Option<()> {
-        if dst.is_null() {
+        if !super::guest_span(dst, 1, true) {
             return None;
         }
         let copy = if binary {
@@ -426,11 +454,16 @@ impl Pending {
     }
 
     unsafe fn vector(&mut self, dst: *mut *mut *mut u8, bytes: &[u8], binary: bool) -> Option<()> {
-        if dst.is_null() {
+        if !super::guest_span(dst, 1, true) {
             return None;
         }
         let mut values = Vec::new();
         let mut pos = 0;
+        let mut budget = MAX_BER_LEN - std::mem::size_of::<usize>();
+        let overhead = std::mem::size_of::<&[u8]>()
+            + std::mem::size_of::<usize>()
+            + usize::from(binary) * std::mem::size_of::<BerVal>()
+            + 1;
         while pos < bytes.len() {
             let item = Field::read(bytes, pos, bytes.len())?;
             let value = item.contents(bytes);
@@ -438,6 +471,9 @@ impl Pending {
                 return None;
             }
             pos = item.end;
+            // Charge the host slice, guest pointer, optional BERVAL, payload
+            // and terminator even for a sequence of empty OCTET STRINGs.
+            budget = budget.checked_sub(overhead + value.len())?;
             values.try_reserve(1).ok()?;
             values.push(value);
         }
@@ -458,6 +494,38 @@ impl Pending {
             list
         };
         self.0.push(Output::Vector(dst, result));
+        Some(())
+    }
+
+    // A later write must not clobber an owned pointer. It would leave the
+    // original allocation unreachable or hand back a corrupt pointer. Plain
+    // numeric destinations may be reused, as with conventional scanf.
+    fn valid_destinations(&self) -> Option<()> {
+        if self.0.len() < 2 || self.0.iter().all(|item| matches!(item, Output::Number(..))) {
+            return Some(());
+        }
+        let mut spans = Vec::new();
+        spans.try_reserve_exact(self.0.len()).ok()?;
+        for output in &self.0 {
+            let ((addr, width), owned) = match *output {
+                Output::Number(dst, _) => (super::results::slot(dst), false),
+                Output::Buffer(dst, _) => (super::results::slot(dst), true),
+                Output::Vector(dst, _) => (super::results::slot(dst), true),
+            };
+            spans.push((addr, addr.checked_add(width)?, owned));
+        }
+        spans.sort_unstable_by_key(|s| s.0);
+        let mut owned_end = 0;
+        let mut end = 0;
+        for (addr, next, owned) in spans {
+            if addr < owned_end || (owned && addr < end) {
+                return None;
+            }
+            if owned {
+                owned_end = next;
+            }
+            end = end.max(next);
+        }
         Some(())
     }
 
@@ -521,6 +589,9 @@ impl Decoder {
                 }
                 b'{' | b'[' if field.constructed => {
                     let closer = if op == b'{' { b'}' } else { b']' };
+                    if self.frames.len() >= MAX_BER_LEN / std::mem::size_of::<(u8, usize)>() {
+                        return None;
+                    }
                     self.frames.try_reserve(1).ok()?;
                     self.frames.push((closer, field.end));
                     self.pos = field.start;
@@ -558,7 +629,7 @@ impl Decoder {
         let start = self.pos;
         let frames = save_frames(&self.frames)?;
         let mut out = Pending::default();
-        if self.decode(fmt, args, &mut out).is_none() {
+        if self.decode(fmt, args, &mut out).is_none() || out.valid_destinations().is_none() {
             self.pos = start;
             self.frames = frames;
             return None;
@@ -569,23 +640,50 @@ impl Decoder {
 }
 
 pub(super) unsafe fn format(slots: *const u64, encode: bool) -> i32 {
-    if slots.is_null() {
+    if !super::guest_span(slots, 2, false) {
         return -1;
     }
     let mut args = VaList::new(slots.cast());
-    let Some(element) = Element::get(args.next_u64() as usize) else {
+    let id = args.next_u64() as usize;
+    let Some(fmt) = super::guest_cstr(args.next_ptr()) else {
         return -1;
     };
-    let format = args.next_ptr::<u8>();
-    let Some(fmt) = super::guest_cstr(format) else {
+    let mut count = 2;
+    for &op in fmt {
+        count += match (encode, op) {
+            (true, b'o' | b'X') | (false, b'B') => 2,
+            (_, b't' | b'b' | b'e' | b'i' | b'v' | b'V') | (true, b's') | (false, b'a' | b'O') => 1,
+            (_, b'{' | b'}' | b'[' | b']' | b'n') | (false, b'x') => 0,
+            _ => return -1,
+        };
+    }
+    // Bound staged outputs as well as the varargs array. A repeated 't'
+    // produces a destination on each scan without consuming an input byte.
+    if count > MAX_BER_LEN / std::mem::size_of::<Output>()
+        || !super::guest_span(slots, count, false)
+    {
         return -1;
-    };
-    let ok = match (element, encode) {
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        // va::win64_varargs_thunk supplies the guest stack window, or
+        // precisely twelve qwords when called directly by host code.
+        let (start, end) = crate::incoming_rsp();
+        let limit = if start == slots as u64 {
+            (end.saturating_sub(start) / 8) as usize
+        } else {
+            12
+        };
+        if count > limit {
+            return -1;
+        }
+    }
+    let result = Element::with(id, |element| match (element, encode) {
         (Element::Encoder(writer), true) => writer.write(fmt, args),
         (Element::Decoder(reader), false) => reader.read(fmt, args),
         _ => None,
-    };
-    if ok.is_some() {
+    });
+    if result.flatten().is_some() {
         0
     } else {
         -1

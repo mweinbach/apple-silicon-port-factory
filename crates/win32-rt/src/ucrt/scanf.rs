@@ -1,8 +1,16 @@
 //! scanf engine (`__stdio_common_vsscanf`, `__stdio_common_vswscanf`,
-//! `__stdio_common_vfscanf`, `__stdio_common_vfwscanf`).
+//! `__stdio_common_vfscanf`, `__stdio_common_vfwscanf`, `__conio_common_vcscanf`,
+//! `__conio_common_vcwscanf`).
 //!
 //! Option bits: 1 = SECURECRT (`%s`/`%c`/`%[` take a buffer size argument
 //! after the pointer), 2 = LEGACY_WIDE_SPECIFIERS, 4 = LEGACY_MSVCRT_COMPAT.
+//!
+//! Legacy scanner behavior adapted from Wine 12.0-rc2 dlls/msvcrt/scanf.h,
+//! dlls/msvcrt/string.c, dlls/msvcrt/tests/scanf.c and dlls/ucrtbase/tests/scanf.c.
+//! Copyright 1996, 1998 Marcus Meissner, 1996 Jukka Iivonen,
+//! 1997, 2000, 2002, 2003 Uwe Bonnes, 2000 Jon Griffiths,
+//! 2002 Daniel Gudbjartsson and the Wine project authors.
+//! Adapted portions are LGPL-2.1-or-later.
 
 use crate::va::VaList;
 use std::cell::RefCell;
@@ -17,14 +25,19 @@ struct StreamBuf {
     eof: bool,
 }
 
+#[derive(Clone, Copy)]
+enum Reader {
+    File { fp: *mut super::stdio::FILE, cp: u32 },
+    Console,
+}
+
 enum Source {
     Mem {
         p: *const u8,
         len: usize,
     },
     Stream {
-        fp: *mut super::stdio::FILE,
-        cp: u32,
+        reader: Reader,
         buf: RefCell<StreamBuf>,
     },
 }
@@ -40,21 +53,30 @@ impl Input {
         Self { wide, src: Source::Mem { p, len }, pos: 0 }
     }
 
-    fn from_stream(wide: bool, fp: *mut super::stdio::FILE, cp: u32) -> Self {
+    fn from_stream(wide: bool, reader: Reader) -> Self {
         Self {
             wide,
-            src: Source::Stream { fp, cp, buf: RefCell::new(StreamBuf { ahead: Vec::new(), eof: false }) },
+            src: Source::Stream {
+                reader,
+                buf: RefCell::new(StreamBuf { ahead: Vec::new(), eof: false }),
+            },
             pos: 0,
         }
     }
 
-    unsafe fn read_stream_unit(wide: bool, fp: *mut super::stdio::FILE, cp: u32) -> Option<u32> {
-        if wide {
-            let c = super::stdio::read_stream_wide_cp(fp, cp);
-            if c == WEOF { None } else { Some(c) }
-        } else {
-            let c = super::stdio::fgetc(fp);
-            if c < 0 { None } else { Some(c as u32) }
+    unsafe fn read_stream_unit(wide: bool, reader: Reader) -> Option<u32> {
+        // Microsoft Learn _cscanf and _cscanf_s specify echo for fresh
+        // characters only. Console pushback is independent of stdin's FILE.
+        match reader {
+            Reader::Console => super::conio::scan_key(wide),
+            Reader::File { fp, cp } if wide => {
+                let c = super::stdio::read_stream_wide_cp(fp, cp);
+                (c != WEOF).then_some(c)
+            }
+            Reader::File { fp, .. } => {
+                let c = super::stdio::fgetc(fp);
+                (c >= 0).then_some(c as u32)
+            }
         }
     }
 
@@ -72,10 +94,10 @@ impl Input {
                 };
                 if c == 0 { None } else { Some(c) }
             }
-            Source::Stream { fp, cp, buf } => {
+            Source::Stream { reader, buf } => {
                 let mut sb = buf.borrow_mut();
                 while sb.ahead.len() <= off && !sb.eof {
-                    match Self::read_stream_unit(self.wide, *fp, *cp) {
+                    match Self::read_stream_unit(self.wide, *reader) {
                         Some(c) => sb.ahead.push(c),
                         None => sb.eof = true,
                     }
@@ -98,7 +120,7 @@ impl Input {
             Source::Mem { .. } => {
                 self.pos += n;
             }
-            Source::Stream { fp, cp, buf } => {
+            Source::Stream { reader, buf } => {
                 let mut sb = buf.borrow_mut();
                 let drain = n.min(sb.ahead.len());
                 sb.ahead.drain(..drain);
@@ -107,7 +129,7 @@ impl Input {
                     if sb.eof {
                         break;
                     }
-                    match unsafe { Self::read_stream_unit(self.wide, *fp, *cp) } {
+                    match unsafe { Self::read_stream_unit(self.wide, *reader) } {
                         Some(_) => consumed += 1,
                         None => {
                             sb.eof = true;
@@ -120,25 +142,31 @@ impl Input {
         }
     }
 
-    /// Push any unconsumed lookahead units back onto the backing `FILE*` stream
-    /// in reverse order so subsequent reads see the exact next unconsumed unit.
-    /// Leaves `feof(fp)` intact when lookahead is empty.
+    /// Put any tentative prefix back in read order, including multi-unit
+    /// float or encoding lookahead. Never disturb EOF on an empty queue.
     unsafe fn flush_unget(&mut self) {
-        if let Source::Stream { fp, cp, buf } = &self.src {
-            let mut sb = buf.borrow_mut();
-            for c in sb.ahead.drain(..).rev() {
-                if self.wide {
-                    let _ = super::stdio::unget_stream_wide_cp(c, *fp, *cp);
-                } else {
-                    let _ = super::stdio::ungetc(c as i32, *fp);
+        let Source::Stream { reader, buf } = &mut self.src else { return };
+        let ahead = &mut buf.get_mut().ahead;
+        if ahead.is_empty() {
+            return;
+        }
+        match *reader {
+            Reader::Console => super::conio::restore_scan_lookahead(self.wide, ahead),
+            Reader::File { fp, cp } if self.wide => {
+                // UTF-8 lookahead can end after the high half of a pair.
+                // Restore the sequence with the stream's pending low half.
+                if !super::stdio::unget_scan_wide_cp(ahead, fp, cp) {
+                    log::warn!("fwscanf: failed to restore wide lookahead");
+                }
+            }
+            Reader::File { fp, .. } => {
+                for &c in ahead.iter().rev() {
+                    let _ = super::stdio::ungetc(c as i32, fp);
                 }
             }
         }
+        ahead.clear();
     }
-}
-
-fn is_space(c: u32) -> bool {
-    c == 0x20 || (0x09..=0x0D).contains(&c)
 }
 
 unsafe fn fmt_at(fmt: *const u8, wide: bool, i: usize) -> u32 {
@@ -149,11 +177,79 @@ unsafe fn fmt_at(fmt: *const u8, wide: bool, i: usize) -> u32 {
     }
 }
 
+// Wine's UCRT conformance tests verify that option 4 still uses modern
+// pointer syntax. Only actual pre-UCRT entry points select legacy parsing.
+// Wine 12.0-rc2 dlls/msvcrt/errno.c also distinguishes the pre-80
+// nonfatal callback default from the newer invalid-parameter policy.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Dialect {
+    Ucrt,
+    Msvcr120,
+    Pre80,
+}
+
+struct InvalidOutput;
+
+// A literal-only format or a suppressed assignment has no destination.
+// Validate on demand, before dereferencing a list or fetching a capacity.
+unsafe fn output(args: &mut VaList) -> Result<*mut u8, InvalidOutput> {
+    if args.as_ptr().is_null() {
+        return Err(InvalidOutput);
+    }
+    let p = args.next_ptr::<u8>();
+    if p.is_null() {
+        Err(InvalidOutput)
+    } else {
+        Ok(p)
+    }
+}
+
+fn invalid(dialect: Dialect, reason: &str) -> i32 {
+    super::errno::set(super::errno::EINVAL);
+    match dialect {
+        Dialect::Pre80 => {
+            let null = std::ptr::null();
+            unsafe { crate::msvcrt::_invalid_parameter(null, null, null, 0, 0) };
+        }
+        Dialect::Msvcr120 => crate::msvcrt::compat::msvcr120_invalid_parameter(reason),
+        Dialect::Ucrt => super::runtime::invalid_parameter(reason),
+    }
+    -1
+}
+
+// Release the FILE or console lock and restore lookahead before entering
+// a guest invalid-parameter handler. A handler can reenter the scanner.
+fn finish_scan(dialect: Dialect, result: Result<i32, InvalidOutput>) -> i32 {
+    result.unwrap_or_else(|_| invalid(dialect, "scanf: NULL output"))
+}
+
 /// Returns number of assigned fields, or -1 (EOF) on input failure before
 /// the first conversion.
-unsafe fn scan(input: &mut Input, fmt: *const u8, opts: u64, loc: *mut c_void, args: &mut VaList) -> i32 {
+unsafe fn scan(
+    input: &mut Input,
+    fmt: *const u8,
+    opts: u64,
+    loc: *mut c_void,
+    args: &mut VaList,
+    dialect: Dialect,
+) -> Result<i32, InvalidOutput> {
+    let legacy = dialect != Dialect::Ucrt;
     let wide = input.wide;
+    // The older scanner performs its first read before interpreting
+    // even whitespace or %n. Empty formats never touch the source.
+    if legacy && fmt_at(fmt, wide, 0) != 0 && input.peek().is_none() {
+        return Ok(-1);
+    }
     let wide_default = wide && opts & LEGACY_WIDE != 0;
+    let is_space = |c: u32| {
+        if c < 128 {
+            c == 0x20 || (0x09..=0x0D).contains(&c)
+        } else if wide {
+            super::string::iswspace(c as u16) != 0
+        } else {
+            super::string::_isspace_l(c as i32, loc) != 0
+        }
+    };
     let mut assigned = 0;
     let mut converted_any = false;
     let mut i = 0usize;
@@ -176,7 +272,7 @@ unsafe fn scan(input: &mut Input, fmt: *const u8, opts: u64, loc: *mut c_void, a
                     i += 1;
                     continue;
                 }
-                None if !converted_any => return -1,
+                None if !converted_any => return Ok(-1),
                 _ => break,
             }
         }
@@ -191,7 +287,7 @@ unsafe fn scan(input: &mut Input, fmt: *const u8, opts: u64, loc: *mut c_void, a
                     i += 1;
                     continue;
                 }
-                None if !converted_any => return -1,
+                None if !converted_any => return Ok(-1),
                 _ => break,
             }
         }
@@ -200,19 +296,31 @@ unsafe fn scan(input: &mut Input, fmt: *const u8, opts: u64, loc: *mut c_void, a
             suppress = true;
             i += 1;
         }
+        let width_start = i;
         let mut width = 0usize;
-        while let Some(d) = char::from_u32(fmt_at(fmt, wide, i)).and_then(|c| c.to_digit(10)) {
-            width = width * 10 + d as usize;
-            i += 1;
-        }
         let mut size = 4usize; // int
         let mut is_double = false;
         let mut wide_arg: Option<bool> = None;
         loop {
-            match fmt_at(fmt, wide, i) as u8 {
+            // Older CRTs also accept digits between modifiers (%2h0d
+            // means %20hd). Never let a huge field width wrap to zero,
+            // which would turn a bounded conversion into an unbounded one.
+            if i == width_start || legacy {
+                while let Some(d) = char::from_u32(fmt_at(fmt, wide, i)).and_then(|c| c.to_digit(10)) {
+                    let Some(next) = width.checked_mul(10).and_then(|w| w.checked_add(d as usize)) else {
+                        return Ok(assigned);
+                    };
+                    width = next;
+                    i += 1;
+                }
+            }
+            match u8::try_from(fmt_at(fmt, wide, i)).unwrap_or(0) {
                 b'h' => {
                     if fmt_at(fmt, wide, i + 1) == 'h' as u32 {
-                        size = 1;
+                        // Repeated h was ignored by MSVCRT. Wine's
+                        // msvcrt and ucrtbase tests distinguish the two
+                        // writes against the same four-byte sentinel.
+                        size = if legacy { 4 } else { 1 };
                         i += 1;
                     } else {
                         size = 2;
@@ -222,6 +330,10 @@ unsafe fn scan(input: &mut Input, fmt: *const u8, opts: u64, loc: *mut c_void, a
                 b'l' => {
                     if fmt_at(fmt, wide, i + 1) == 'l' as u32 {
                         size = 8;
+                        if legacy {
+                            is_double = true;
+                            wide_arg = Some(true);
+                        }
                         i += 1;
                     } else {
                         is_double = true;
@@ -229,11 +341,15 @@ unsafe fn scan(input: &mut Input, fmt: *const u8, opts: u64, loc: *mut c_void, a
                     }
                 }
                 b'L' => {
-                    size = 8;
+                    if !legacy {
+                        size = 8;
+                    }
                     is_double = true;
                 }
                 b'w' => wide_arg = Some(true),
-                b'j' | b'z' | b't' => size = 8,
+                b'j' => size = 8,
+                b'z' if dialect != Dialect::Msvcr120 => size = 8,
+                b't' if !legacy => size = 8,
                 b'I' => {
                     if fmt_at(fmt, wide, i + 1) == '6' as u32 && fmt_at(fmt, wide, i + 2) == '4' as u32 {
                         size = 8;
@@ -249,16 +365,31 @@ unsafe fn scan(input: &mut Input, fmt: *const u8, opts: u64, loc: *mut c_void, a
             }
             i += 1;
         }
-        let conv = fmt_at(fmt, wide, i) as u8;
+        let code = fmt_at(fmt, wide, i);
+        if code == 0 {
+            break;
+        }
+        // A UTF-16 literal whose low byte resembles a conversion must
+        // never cause a destination pointer to be consumed.
+        let mut conv = u8::try_from(code).unwrap_or(0);
+        if legacy && conv == b'P' {
+            conv = b'p';
+        }
         i += 1;
         if !matches!(conv, b'c' | b'C' | b'[' | b'n') {
             while input.peek().is_some_and(is_space) {
                 input.bump();
             }
         }
-        if input.peek().is_none() && conv != b'n' {
-            if !converted_any {
-                return -1;
+        if conv != b'n' && input.peek().is_none() {
+            // In older CRTs a wide word consisting only of leading
+            // whitespace is a matching failure. Empty input is still EOF.
+            let pre80_wide_word = dialect == Dialect::Pre80
+                && input.pos != 0
+                && matches!(conv, b's' | b'S')
+                && wide_arg.unwrap_or((conv == b's') == wide_default);
+            if !converted_any && !pre80_wide_word {
+                return Ok(-1);
             }
             break;
         }
@@ -271,24 +402,26 @@ unsafe fn scan(input: &mut Input, fmt: *const u8, opts: u64, loc: *mut c_void, a
                     b'i' => 0,
                     _ => 10,
                 };
-                let mut s = String::new();
                 let mut n = 0;
-                if let Some(c) = input.peek() {
-                    if (c == '+' as u32 || c == '-' as u32) && n < maxw {
-                        s.push(c as u8 as char);
-                        input.bump();
-                        n += 1;
-                    }
-                }
-                if (base == 0 || base == 16) && input.peek() == Some('0' as u32) && n < maxw {
+                let negative = input.peek() == Some(b'-' as u32);
+                if negative || input.peek() == Some(b'+' as u32) {
                     input.bump();
                     n += 1;
-                    if matches!(input.peek(), Some(0x78) | Some(0x58)) && n < maxw {
+                }
+                // Pre-UCRT %p and %P accept hex digits, but stop at the x in 0x.
+                let allow_prefix = !legacy || conv != b'p';
+                let mut seen = false;
+                if allow_prefix && (base == 0 || base == 16) && n < maxw
+                    && input.peek() == Some(b'0' as u32)
+                {
+                    input.bump();
+                    n += 1;
+                    if n < maxw && matches!(input.peek(), Some(0x78) | Some(0x58)) {
                         input.bump();
                         n += 1;
                         base = 16;
                     } else {
-                        s.push('0');
+                        seen = true;
                         if base == 0 {
                             base = 8;
                         }
@@ -297,31 +430,28 @@ unsafe fn scan(input: &mut Input, fmt: *const u8, opts: u64, loc: *mut c_void, a
                 if base == 0 {
                     base = 10;
                 }
+                // Stream into a fixed-size accumulator. Wine's legacy
+                // ULONGLONG wraps, unlike the modern scanner's saturation.
+                let mut magnitude = 0u64;
                 while n < maxw {
-                    match input.peek().and_then(char::from_u32) {
-                        Some(c) if c.is_digit(base) => {
-                            s.push(c);
-                            input.bump();
-                            n += 1;
-                        }
-                        _ => break,
-                    }
+                    let Some(digit) = input.peek().and_then(char::from_u32)
+                        .and_then(|c| c.to_digit(base)) else { break };
+                    magnitude = if legacy {
+                        magnitude.wrapping_mul(base as u64).wrapping_add(digit as u64)
+                    } else {
+                        magnitude.saturating_mul(base as u64).saturating_add(digit as u64)
+                    };
+                    seen = true;
+                    input.bump();
+                    n += 1;
                 }
-                let digits = s.trim_start_matches(['+', '-']);
-                if digits.is_empty() {
+                if !seen {
                     break;
                 }
-                let neg = s.starts_with('-');
-                let mag = u64::from_str_radix(digits, base).unwrap_or(u64::MAX);
-                let v = if neg { (mag as i64).wrapping_neg() as u64 } else { mag };
+                let v = if negative { magnitude.wrapping_neg() } else { magnitude };
                 converted_any = true;
                 if !suppress {
-                    let p = args.next_ptr::<u8>();
-                    if p.is_null() {
-                        super::errno::set(super::errno::EINVAL);
-                        super::runtime::invalid_parameter("scanf: NULL output");
-                        return -1;
-                    }
+                    let p = output(args)?;
                     let sz = if conv == b'p' { 8 } else { size };
                     match sz {
                         1 => p.write_unaligned(v as u8),
@@ -332,14 +462,26 @@ unsafe fn scan(input: &mut Input, fmt: *const u8, opts: u64, loc: *mut c_void, a
                     assigned += 1;
                 }
             }
-            b'e' | b'E' | b'f' | b'F' | b'g' | b'G' | b'a' | b'A' => {
+            b'e' | b'E' | b'f' | b'F' | b'g' | b'G' | b'a' | b'A'
+                if !legacy || !matches!(conv, b'a' | b'A' | b'F') =>
+            {
                 let inp = &*input;
-                let lim = maxw;
                 let get = |k: usize| -> u32 {
-                    if k >= lim {
+                    if k >= maxw {
                         return 0;
                     }
-                    inp.peek_at(k).unwrap_or(0)
+                    let c = inp.peek_at(k).unwrap_or(0);
+                    if !legacy {
+                        return c;
+                    }
+                    // Older fpnum_parse accepts decimal D exponents but
+                    // lacks the later inf, nan and 0x branches. Limit only
+                    // the numeric view, preserving delimiters in the input.
+                    match u8::try_from(c) {
+                        Ok(b'i' | b'I' | b'n' | b'N' | b'x' | b'X') => 0,
+                        Ok(b'd' | b'D') => b'e' as u32,
+                        _ => c,
+                    }
                 };
                 let mut dec_buf = [0u32; 8];
                 let dec_len = if wide {
@@ -360,7 +502,7 @@ unsafe fn scan(input: &mut Input, fmt: *const u8, opts: u64, loc: *mut c_void, a
                 let (v, used, _) = super::convert::scan_float_with_dec(&get, &dec_buf[..dec_len]);
                 if used == 0 {
                     if matches!(get(0), 0x2B | 0x2D) && inp.peek_at(1).is_none() && !converted_any {
-                        return -1;
+                        return Ok(-1);
                     }
                     break;
                 }
@@ -382,7 +524,7 @@ unsafe fn scan(input: &mut Input, fmt: *const u8, opts: u64, loc: *mut c_void, a
                         }
                     }
                     if inp.peek_at(used + m).is_none() && !converted_any {
-                        return -1;
+                        return Ok(-1);
                     }
                     break;
                 }
@@ -401,7 +543,7 @@ unsafe fn scan(input: &mut Input, fmt: *const u8, opts: u64, loc: *mut c_void, a
                         }
                         if get(k) == 0 {
                             if inp.peek_at(k).is_none() && !converted_any {
-                                return -1;
+                                return Ok(-1);
                             }
                             break;
                         }
@@ -410,12 +552,7 @@ unsafe fn scan(input: &mut Input, fmt: *const u8, opts: u64, loc: *mut c_void, a
                 input.advance(used);
                 converted_any = true;
                 if !suppress {
-                    let p = args.next_ptr::<u8>();
-                    if p.is_null() {
-                        super::errno::set(super::errno::EINVAL);
-                        super::runtime::invalid_parameter("scanf: NULL output");
-                        return -1;
-                    }
+                    let p = output(args)?;
                     if is_double {
                         (p as *mut f64).write_unaligned(v);
                     } else {
@@ -439,9 +576,19 @@ unsafe fn scan(input: &mut Input, fmt: *const u8, opts: u64, loc: *mut c_void, a
                         if c == 0 {
                             break;
                         }
-                        if c == ']' as u32 && !first {
-                            i += 1;
-                            break;
+                        if c == ']' as u32 {
+                            if !first {
+                                i += 1;
+                                break;
+                            }
+                            if legacy {
+                                // Consume an initial ']' as a singleton,
+                                // even when the following character is '-'.
+                                set.push((c, c));
+                                first = false;
+                                i += 1;
+                                continue;
+                            }
                         }
                         first = false;
                         if fmt_at(fmt, wide, i + 1) == '-' as u32 && fmt_at(fmt, wide, i + 2) != ']' as u32 && fmt_at(fmt, wide, i + 2) != 0 {
@@ -460,8 +607,26 @@ unsafe fn scan(input: &mut Input, fmt: *const u8, opts: u64, loc: *mut c_void, a
                     _ => !wide_default,
                 });
                 let maxc = if lower == b'c' && width == 0 { 1 } else { maxw };
+                let mut destination = || -> Result<_, InvalidOutput> {
+                    let p = output(args)?;
+                    let cap = if opts & SECURE != 0 { args.next_u64() as u32 as usize } else { usize::MAX };
+                    Ok((p, cap))
+                };
+                // Legacy secure fields stop at the first capacity
+                // failure. A word needs room for a terminator, while %c
+                // accepts an exact fill and rejects the following unit.
+                let legacy_dst = (legacy && !suppress && opts & SECURE != 0)
+                    .then(&mut destination).transpose()?;
+                let limit = if let Some((_, cap)) = legacy_dst {
+                    maxc.min(cap.saturating_add(usize::from(lower == b'c')).max(1))
+                } else {
+                    maxc
+                };
                 let cp = super::locale::locale_obj_cp(loc);
+                // A skipped field still validates each input character and
+                // measures its converted width. Retain only assigned output.
                 let mut units: Vec<u32> = Vec::new();
+                let mut converted = 0usize;
                 let mut conv_failed = false;
                 let char_ok = |c: u32| -> bool {
                     match lower {
@@ -474,7 +639,7 @@ unsafe fn scan(input: &mut Input, fmt: *const u8, opts: u64, loc: *mut c_void, a
                     (false, true) => {
                         // Narrow input -> wide UTF-16 destination: bound by destination UTF-16
                         // units (`maxc`) so supplementary characters never overflow `%lc`/`%Nlc`.
-                        while units.len() < maxc {
+                        while converted < limit {
                             let Some(b0) = input.peek() else { break };
                             if !char_ok(b0) {
                                 break;
@@ -516,14 +681,17 @@ unsafe fn scan(input: &mut Input, fmt: *const u8, opts: u64, loc: *mut c_void, a
                             }
                             match super::convert::mb_decode_cp(cp, &seq[..need_bytes]) {
                                 Ok(Some((w, used))) => {
-                                    if units.len() + w.len() > maxc {
-                                        if lower == b'c' || units.is_empty() {
+                                    if w.len() > maxc - converted {
+                                        if lower == b'c' || converted == 0 {
                                             super::errno::set(super::errno::EILSEQ);
                                             conv_failed = true;
                                         }
                                         break;
                                     }
-                                    units.extend(w.into_iter().map(|u| u as u32));
+                                    converted += w.len();
+                                    if !suppress {
+                                        units.extend(w.into_iter().map(|u| u as u32));
+                                    }
                                     input.advance(used);
                                 }
                                 Ok(None) | Err(()) => {
@@ -537,7 +705,7 @@ unsafe fn scan(input: &mut Input, fmt: *const u8, opts: u64, loc: *mut c_void, a
                     (true, false) => {
                         // Wide UTF-16 input -> narrow byte destination: bound by destination
                         // byte count (`maxc`) so multibyte encodings never overflow `%hc`/`%Nhc`.
-                        while units.len() < maxc {
+                        while converted < limit {
                             let Some(u0) = input.peek() else { break };
                             if !char_ok(u0) {
                                 break;
@@ -555,14 +723,17 @@ unsafe fn scan(input: &mut Input, fmt: *const u8, opts: u64, loc: *mut c_void, a
                             };
                             match enc {
                                 Ok(bytes) => {
-                                    if units.len() + bytes.len() > maxc {
-                                        if lower == b'c' || units.is_empty() {
+                                    if bytes.len() > maxc - converted {
+                                        if lower == b'c' || converted == 0 {
                                             super::errno::set(super::errno::EILSEQ);
                                             conv_failed = true;
                                         }
                                         break;
                                     }
-                                    units.extend(bytes.into_iter().map(|b| b as u32));
+                                    converted += bytes.len();
+                                    if !suppress {
+                                        units.extend(bytes.into_iter().map(|b| b as u32));
+                                    }
                                     input.advance(step);
                                 }
                                 Err(()) => {
@@ -574,65 +745,64 @@ unsafe fn scan(input: &mut Input, fmt: *const u8, opts: u64, loc: *mut c_void, a
                         }
                     }
                     _ => {
-                        while units.len() < maxc {
+                        while converted < limit {
                             let Some(c) = input.peek() else { break };
                             if !char_ok(c) {
                                 break;
                             }
-                            units.push(c);
+                            if !suppress {
+                                units.push(c);
+                            }
                             input.bump();
+                            converted += 1;
                         }
                     }
                 }
-                if conv_failed || units.is_empty() {
+                if conv_failed || converted == 0 {
                     break;
                 }
                 converted_any = true;
                 if !suppress {
-                    let p = args.next_ptr::<u8>();
-                    let cap = if opts & SECURE != 0 { args.next_u64() as u32 as usize } else { usize::MAX };
-                    if p.is_null() {
-                        super::errno::set(super::errno::EINVAL);
-                        super::runtime::invalid_parameter("scanf: NULL output");
-                        return -1;
-                    }
-                    let need = units.len() + if lower == b'c' { 0 } else { 1 };
-                    if need > cap {
-                        if cap > 0 {
-                            if is_wide {
-                                (p as *mut u16).write_unaligned(0);
-                            } else {
-                                *p = 0;
-                            }
-                        }
-                        super::errno::set(super::errno::ENOMEM);
-                        break;
-                    }
-                    for (k, &u) in units.iter().enumerate() {
+                    let (p, cap) = match legacy_dst {
+                        Some(dst) => dst,
+                        None => destination()?,
+                    };
+                    let write = |k: usize, u: u32| {
                         if is_wide {
                             (p as *mut u16).add(k).write_unaligned(u as u16);
                         } else {
                             *p.add(k) = u as u8;
                         }
+                    };
+                    let need = units.len() + usize::from(lower != b'c');
+                    if need > cap {
+                        if legacy_dst.is_some() {
+                            // The first element is cleared, but subsequent
+                            // characters already stored inside the capacity
+                            // remain visible. Never write beyond that capacity.
+                            for (k, &u) in units.iter().take(cap).enumerate().skip(1) {
+                                write(k, u);
+                            }
+                        } else {
+                            super::errno::set(super::errno::ENOMEM);
+                        }
+                        if cap > 0 {
+                            write(0, 0);
+                        }
+                        break;
+                    }
+                    for (k, &u) in units.iter().enumerate() {
+                        write(k, u);
                     }
                     if lower != b'c' {
-                        if is_wide {
-                            (p as *mut u16).add(units.len()).write_unaligned(0);
-                        } else {
-                            *p.add(units.len()) = 0;
-                        }
+                        write(units.len(), 0);
                     }
                     assigned += 1;
                 }
             }
             b'n' => {
                 if !suppress {
-                    let p = args.next_ptr::<u8>();
-                    if p.is_null() {
-                        super::errno::set(super::errno::EINVAL);
-                        super::runtime::invalid_parameter("scanf: NULL output");
-                        return -1;
-                    }
+                    let p = output(args)?;
                     match size {
                         1 => p.write_unaligned(input.pos as u8),
                         2 => (p as *mut u16).write_unaligned(input.pos as u16),
@@ -641,13 +811,85 @@ unsafe fn scan(input: &mut Input, fmt: *const u8, opts: u64, loc: *mut c_void, a
                     }
                 }
             }
+            _ if legacy && input.peek() == Some(code) => input.bump(),
             _ => {
-                log::warn!("scanf: unsupported conversion {:?}", conv as char);
+                log::warn!("scanf: unsupported conversion {:?}", char::from_u32(code));
                 break;
             }
         }
     }
-    assigned
+    Ok(assigned)
+}
+
+unsafe fn scan_string(
+    dialect: Dialect,
+    wide: bool,
+    opts: u64,
+    buf: *const u8,
+    count: usize,
+    fmt: *const u8,
+    loc: *mut c_void,
+    va: *const u8,
+) -> i32 {
+    if buf.is_null() || fmt.is_null() {
+        return invalid(dialect, if wide { "swscanf: NULL" } else { "sscanf: NULL" });
+    }
+    let mut input = Input::from_mem(wide, buf, count);
+    let result = scan(&mut input, fmt, opts, loc, &mut VaList::new(va), dialect);
+    finish_scan(dialect, result)
+}
+
+unsafe fn scan_reader(
+    reader: Reader,
+    dialect: Dialect,
+    wide: bool,
+    opts: u64,
+    fmt: *const u8,
+    loc: *mut c_void,
+    va: *const u8,
+) -> Result<i32, InvalidOutput> {
+    let mut input = Input::from_stream(wide, reader);
+    let result = scan(&mut input, fmt, opts, loc, &mut VaList::new(va), dialect);
+    input.flush_unget();
+    result
+}
+
+unsafe fn scan_stream(
+    dialect: Dialect,
+    wide: bool,
+    opts: u64,
+    fp: *mut super::stdio::FILE,
+    fmt: *const u8,
+    loc: *mut c_void,
+    va: *const u8,
+) -> i32 {
+    if fp.is_null() || fmt.is_null() {
+        return invalid(dialect, if wide { "fwscanf: NULL" } else { "fscanf: NULL" });
+    }
+    let result = {
+        let _lock = super::stdio::Locked::new();
+        let reader = Reader::File { fp, cp: super::locale::locale_obj_cp(loc) };
+        scan_reader(reader, dialect, wide, opts, fmt, loc, va)
+    };
+    finish_scan(dialect, result)
+}
+
+unsafe fn scan_console(
+    dialect: Dialect,
+    wide: bool,
+    opts: u64,
+    fmt: *const u8,
+    loc: *mut c_void,
+    va: *const u8,
+) -> i32 {
+    if fmt.is_null() || va.is_null() {
+        return invalid(dialect, "console scanf: NULL format or argument list");
+    }
+    let result = {
+        let _lock = super::conio::ConsoleLock::acquire();
+        scan_reader(Reader::Console, dialect, wide, opts, fmt, loc, va)
+    };
+    finish_scan(dialect, result)
 }
 
 pub unsafe extern "win64" fn __stdio_common_vsscanf(
@@ -658,14 +900,7 @@ pub unsafe extern "win64" fn __stdio_common_vsscanf(
     loc: *mut c_void,
     va: *const u8,
 ) -> i32 {
-    if buf.is_null() || fmt.is_null() {
-        super::errno::set(super::errno::EINVAL);
-        super::runtime::invalid_parameter("sscanf: NULL");
-        return -1;
-    }
-    let mut input = Input::from_mem(false, buf, count);
-    let mut a = VaList::new(va);
-    scan(&mut input, fmt, opts, loc, &mut a)
+    scan_string(Dialect::Ucrt, false, opts, buf, count, fmt, loc, va)
 }
 
 pub unsafe extern "win64" fn __stdio_common_vswscanf(
@@ -676,14 +911,7 @@ pub unsafe extern "win64" fn __stdio_common_vswscanf(
     loc: *mut c_void,
     va: *const u8,
 ) -> i32 {
-    if buf.is_null() || fmt.is_null() {
-        super::errno::set(super::errno::EINVAL);
-        super::runtime::invalid_parameter("swscanf: NULL");
-        return -1;
-    }
-    let mut input = Input::from_mem(true, buf as *const u8, count);
-    let mut a = VaList::new(va);
-    scan(&mut input, fmt as *const u8, opts, loc, &mut a)
+    scan_string(Dialect::Ucrt, true, opts, buf.cast(), count, fmt.cast(), loc, va)
 }
 
 pub unsafe extern "win64" fn __stdio_common_vfscanf(
@@ -693,17 +921,7 @@ pub unsafe extern "win64" fn __stdio_common_vfscanf(
     loc: *mut c_void,
     va: *const u8,
 ) -> i32 {
-    if fp.is_null() || fmt.is_null() {
-        super::errno::set(super::errno::EINVAL);
-        super::runtime::invalid_parameter("fscanf: NULL");
-        return -1;
-    }
-    let _lock = super::stdio::Locked::new();
-    let mut input = Input::from_stream(false, fp, super::locale::locale_obj_cp(loc));
-    let mut a = VaList::new(va);
-    let r = scan(&mut input, fmt, opts, loc, &mut a);
-    input.flush_unget();
-    r
+    scan_stream(Dialect::Ucrt, false, opts, fp, fmt, loc, va)
 }
 
 pub unsafe extern "win64" fn __stdio_common_vfwscanf(
@@ -713,22 +931,543 @@ pub unsafe extern "win64" fn __stdio_common_vfwscanf(
     loc: *mut c_void,
     va: *const u8,
 ) -> i32 {
-    if fp.is_null() || fmt.is_null() {
-        super::errno::set(super::errno::EINVAL);
-        super::runtime::invalid_parameter("fwscanf: NULL");
-        return -1;
+    scan_stream(Dialect::Ucrt, true, opts, fp, fmt.cast(), loc, va)
+}
+
+// Win64 argument order from MinGW-w64 conio.h. Unlike FILE input,
+// console reads use the application-wide conio state and echo fresh keys.
+pub unsafe extern "win64" fn __conio_common_vcscanf(opts: u64, fmt: *const u8, loc: *mut c_void, va: *const u8) -> i32 {
+    scan_console(Dialect::Ucrt, false, opts, fmt, loc, va)
+}
+
+pub unsafe extern "win64" fn __conio_common_vcwscanf(
+    opts: u64,
+    fmt: *const u16,
+    loc: *mut c_void,
+    va: *const u8,
+) -> i32 {
+    scan_console(Dialect::Ucrt, true, opts, fmt.cast(), loc, va)
+}
+
+pub(crate) enum LegacyInput {
+    String(*const u8, usize),
+    Stream(*mut super::stdio::FILE),
+    Console,
+}
+
+// The pre-UCRT entry points always select the legacy wide conversion
+// defaults for UTF-16 input. The UCRT's two choices remain independent.
+pub(crate) unsafe fn legacy_scan(
+    pre80: bool,
+    input: LegacyInput,
+    opts: u64,
+    fmt: *const u8,
+    loc: *mut c_void,
+    va: *const u8,
+) -> i32 {
+    let dialect = if pre80 { Dialect::Pre80 } else { Dialect::Msvcr120 };
+    if va.is_null() {
+        return invalid(dialect, "scanf: NULL va_list");
     }
-    let _lock = super::stdio::Locked::new();
-    let mut input = Input::from_stream(true, fp, super::locale::locale_obj_cp(loc));
-    let mut a = VaList::new(va);
-    let r = scan(&mut input, fmt as *const u8, opts, loc, &mut a);
-    input.flush_unget();
-    r
+    let wide = opts & LEGACY_WIDE != 0;
+    match input {
+        LegacyInput::String(buf, len) => scan_string(dialect, wide, opts, buf, len, fmt, loc, va),
+        LegacyInput::Stream(fp) => scan_stream(dialect, wide, opts, fp, fmt, loc, va),
+        LegacyInput::Console => scan_console(dialect, wide, opts, fmt, loc, va),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn console_scan_exports_have_the_win64_va_list_signatures() {
+        type Narrow = unsafe extern "win64" fn(u64, *const u8, *mut c_void, *const u8) -> i32;
+        type Wide = unsafe extern "win64" fn(u64, *const u16, *mut c_void, *const u8) -> i32;
+        let narrow: Narrow = __conio_common_vcscanf;
+        let wide: Wide = __conio_common_vcwscanf;
+        for (name, ptr) in
+            [("__conio_common_vcscanf", narrow as *const ()), ("__conio_common_vcwscanf", wide as *const ())]
+        {
+            assert_eq!(crate::lookup("ucrtbase.dll", name), Some(ptr));
+            assert_eq!(crate::lookup("api-ms-win-crt-conio-l1-1-0.dll", name), Some(ptr));
+            assert_eq!(crate::lookup("ucrtbase.dll", &format!("_o_{name}")), Some(ptr));
+        }
+    }
+
+    #[test]
+    fn console_scan_restores_multicharacter_lookahead_without_double_echo() {
+        use crate::ucrt::{conio, locale};
+        let bytes = b"1,75e+Q";
+        let echo = conio::tests::with_console(bytes, || unsafe {
+            let mut number = 0f64;
+            let mut used = -1i32;
+            let args = [&raw mut number as u64, &raw mut used as u64];
+            let loc = locale::_create_locale(4, b"de-DE\0".as_ptr());
+            assert!(!loc.is_null());
+            let n = __conio_common_vcscanf(0, b"%lf%n\0".as_ptr(), loc, args.as_ptr().cast());
+            locale::_free_locale(loc);
+            assert_eq!((n, number, used), (1, 1.75, 4));
+            let mut tail = [0xccu8; 4];
+            let args = [tail.as_mut_ptr() as u64, 3];
+            let read = || __conio_common_vcscanf(SECURE, b"%3c\0".as_ptr(), std::ptr::null_mut(), args.as_ptr().cast());
+            assert_eq!(read(), 1);
+            assert_eq!(&tail, b"e+Q\xcc");
+            assert_eq!(read(), -1);
+        });
+        assert_eq!(echo, bytes);
+    }
+
+    #[test]
+    fn console_scan_wide_default_is_controlled_by_the_option_bit() {
+        use crate::ucrt::conio;
+        let echo = conio::tests::with_console(b"ab", || unsafe {
+            let fmt = [b'%' as u16, b'c' as u16, 0];
+            let mut dest = [0xccu8; 4];
+            let args = [dest.as_mut_ptr().add(1) as u64, 1];
+            let read = |opts| __conio_common_vcwscanf(opts, fmt.as_ptr(), std::ptr::null_mut(), args.as_ptr().cast());
+            assert_eq!(read(SECURE), 1);
+            assert_eq!(dest, [0xcc, b'a', 0xcc, 0xcc]);
+            assert_eq!(read(SECURE | LEGACY_WIDE), 1);
+            assert_eq!(dest, [0xcc, b'b', 0, 0xcc]);
+        });
+        assert_eq!(echo, b"ab");
+    }
+
+    #[test]
+    fn escaped_wide_literal_must_not_alias_an_ascii_conversion() {
+        unsafe {
+            let src = [0x0150, b'x' as u16];
+            let fmt = [b'%' as u16, 0x0150, b'%' as u16, b'c' as u16, 0];
+            let mut out = [0xaaaau16; 4];
+            let args = [out.as_mut_ptr() as u64];
+            assert_eq!(
+                scan_string(
+                    Dialect::Msvcr120,
+                    true,
+                    LEGACY_WIDE,
+                    src.as_ptr().cast(),
+                    src.len(),
+                    fmt.as_ptr().cast(),
+                    std::ptr::null_mut(),
+                    args.as_ptr().cast()
+                ),
+                1
+            );
+            assert_eq!(out, [b'x' as u16, 0xaaaa, 0xaaaa, 0xaaaa]);
+        }
+    }
+
+    #[test]
+    fn legacy_float_grammar_uses_decimal_fields_and_leaves_hex_suffixes_unread() {
+        unsafe {
+            let mut value = 42.0f64;
+            let mut used = -1i32;
+            let mut next = 0u8;
+            let args = [&raw mut value as u64, &raw mut used as u64, &raw mut next as u64];
+            let run = |dialect, src: &[u8], fmt: &[u8]| {
+                scan_string(
+                    dialect,
+                    false,
+                    0,
+                    src.as_ptr(),
+                    src.len(),
+                    fmt.as_ptr(),
+                    std::ptr::null_mut(),
+                    args.as_ptr().cast(),
+                )
+            };
+            for dialect in [Dialect::Pre80, Dialect::Msvcr120] {
+                value = 42.0;
+                used = -1;
+                for text in [b"INF!".as_slice(), b"nan", b"infinity"] {
+                    assert_eq!(run(dialect, text, b"%lf%n\0"), 0);
+                    assert_eq!((value, used), (42.0, -1));
+                }
+                assert_eq!(run(dialect, b"-0X1p3!", b"%lf%n%c\0"), 2);
+                assert_eq!((value.to_bits(), used, next), ((-0.0f64).to_bits(), 2, b'X'));
+                assert_eq!(run(dialect, b"125D-2!", b"%lf%n%c\0"), 2);
+                assert_eq!((value, used, next), (1.25, 6, b'!'));
+
+                // Unsupported conversion letters are ordinary characters
+                // in the old format grammar. None consumes a destination.
+                assert_eq!(run(dialect, b"aAF7!", b"%a%A%F%lf%n%c\0"), 2);
+                assert_eq!((value, used, next), (7.0, 4, b'!'));
+                for fmt in [b"%la\0", b"%lA\0", b"%lF\0"] {
+                    assert_eq!(run(dialect, b"8", fmt), 0);
+                    assert_eq!(value, 7.0);
+                }
+            }
+            assert_eq!(run(Dialect::Ucrt, b"-0X1p3!", b"%la%n%c\0"), 2);
+            assert_eq!((value, used, next), (-8.0, 6, b'!'));
+            assert_eq!(run(Dialect::Ucrt, b"nan", b"%lf%n\0"), 1);
+            assert!(value.is_nan());
+            assert_eq!(used, 3);
+        }
+    }
+
+    #[test]
+    fn legacy_first_read_distinguishes_empty_format_from_empty_input() {
+        unsafe {
+            for dialect in [Dialect::Pre80, Dialect::Msvcr120] {
+                let mut count = -1i32;
+                let args = [&raw mut count as u64];
+                let run = |len, fmt: &[u8]| {
+                    scan_string(
+                        dialect,
+                        false,
+                        0,
+                        b"x".as_ptr(),
+                        len,
+                        fmt.as_ptr(),
+                        std::ptr::null_mut(),
+                        args.as_ptr().cast(),
+                    )
+                };
+                assert_eq!(run(0, b"\0"), 0);
+                assert_eq!(run(0, b" \0"), -1);
+                assert_eq!(run(0, b"%n\0"), -1);
+                assert_eq!(count, -1);
+                assert_eq!(run(1, b"%n\0"), 0);
+                assert_eq!(count, 0);
+                assert_eq!(run(1, b"%*c%n\0"), 0);
+                assert_eq!(count, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn suppressed_scanset_consumes_no_secure_capacity_or_destination() {
+        unsafe {
+            let mut line = vec![b'x'; 4096];
+            line.extend_from_slice(b":15");
+            let mut used = -1i32;
+            let mut number = -1i32;
+            let args = [&raw mut used as u64, &raw mut number as u64];
+            for dialect in [Dialect::Pre80, Dialect::Msvcr120, Dialect::Ucrt] {
+                let result = scan_string(
+                    dialect,
+                    false,
+                    SECURE,
+                    line.as_ptr(),
+                    line.len(),
+                    b"%*[^:]%n:%d\0".as_ptr(),
+                    std::ptr::null_mut(),
+                    args.as_ptr().cast(),
+                );
+                assert_eq!((result, used, number), (1, 4096, 15));
+                used = -1;
+                number = -1;
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_scanset_leading_bracket_is_a_literal_before_range_parsing() {
+        unsafe {
+            let mut out = [0xccu8; 10];
+            let mut next = 0u8;
+            let args = [out.as_mut_ptr().add(1) as u64, 7, &raw mut next as u64, 1];
+            let src = b"]-zaw!";
+            for dialect in [Dialect::Pre80, Dialect::Msvcr120] {
+                out.fill(0xcc);
+                assert_eq!(
+                    scan_string(
+                        dialect,
+                        false,
+                        SECURE,
+                        src.as_ptr(),
+                        src.len(),
+                        b"%[]-z]%c\0".as_ptr(),
+                        std::ptr::null_mut(),
+                        args.as_ptr().cast()
+                    ),
+                    2
+                );
+                assert_eq!(&out[..6], b"\xcc]-z\0\xcc");
+                assert_eq!(next, b'a');
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_pointer_format_is_not_an_option_on_modern_ucrt() {
+        unsafe {
+            let mut value = u64::MAX;
+            let mut used = -1i32;
+            let args = [&raw mut value as u64, &raw mut used as u64];
+            let va = args.as_ptr().cast();
+            let buf = b"0x12Ab\0".as_ptr();
+            let fmt = b"%p%n\0".as_ptr();
+            let loc = std::ptr::null_mut();
+            for opts in [0, LEGACY_WIDE, 4] {
+                assert_eq!(__stdio_common_vsscanf(opts, buf, 6, fmt, loc, va), 1);
+                assert_eq!((value, used), (0x12ab, 6));
+                assert_eq!(__stdio_common_vsscanf(opts, buf, 6, b"%P\0".as_ptr(), loc, va), 0);
+            }
+            assert_eq!(scan_string(Dialect::Msvcr120, false, 0, buf, 6, fmt, loc, va), 1);
+            assert_eq!((value, used), (0, 1));
+            let hex = b"ABCD0123456789EF\0".as_ptr();
+            assert_eq!(scan_string(Dialect::Msvcr120, false, 0, hex, 16, b"%P%n\0".as_ptr(), loc, va), 1);
+            assert_eq!((value, used), (0xabcd0123456789ef, 16));
+            value = 0;
+            assert_eq!(scan_string(Dialect::Msvcr120, false, 0, buf, 6, b"%x%n\0".as_ptr(), loc, va), 1);
+            assert_eq!((value, used), (0x12ab, 6));
+        }
+    }
+
+    #[test]
+    fn legacy_short_character_field_retains_the_written_tail_and_stops_reading() {
+        unsafe {
+            use crate::ucrt::stdio;
+            let fp = stdio::tmpfile();
+            assert!(!fp.is_null());
+            let bytes = b"123XYZ";
+            assert_eq!(stdio::fwrite(bytes.as_ptr().cast(), 1, bytes.len(), fp), bytes.len());
+            stdio::rewind(fp);
+            let mut dest = [0xaau8; 4];
+            let args = [dest.as_mut_ptr().add(1) as u64, 2];
+            let n = scan_stream(
+                Dialect::Msvcr120,
+                false,
+                SECURE,
+                fp,
+                b"%5c\0".as_ptr(),
+                std::ptr::null_mut(),
+                args.as_ptr().cast(),
+            );
+            let next = stdio::fgetc(fp);
+            assert_eq!(stdio::fclose(fp), 0);
+            assert_eq!(n, 0);
+            assert_eq!(dest, [0xaa, 0, b'2', 0xaa]);
+            assert_eq!(next, b'X' as i32);
+        }
+    }
+
+    #[test]
+    fn legacy_width_digits_can_straddle_the_length_modifier_without_wrapping() {
+        unsafe {
+            let mut value = 0xcafe0000u32;
+            let args = [&raw mut value as u64];
+            let read = |fmt: &[u8]| {
+                scan_string(
+                    Dialect::Msvcr120,
+                    false,
+                    0,
+                    b"12345678\0".as_ptr(),
+                    8,
+                    fmt.as_ptr(),
+                    std::ptr::null_mut(),
+                    args.as_ptr().cast(),
+                )
+            };
+            assert_eq!(read(b"%h02d\0"), 1);
+            assert_eq!(value, 0xcafe000c);
+            assert_eq!(read(b"%2h0d\0"), 1);
+            assert_eq!(value, 0xcafe614e);
+            assert_eq!(read(b"%18446744073709551616d\0"), 0);
+            assert_eq!(value, 0xcafe614e);
+        }
+    }
+
+    #[test]
+    fn versioned_integer_targets_keep_their_win64_widths() {
+        unsafe {
+            let mut out = [0xccu8; 10];
+            let slots = [out.as_mut_ptr().add(1) as u64];
+            let read = |dialect, text: &[u8], fmt: &[u8]| {
+                scan_string(
+                    dialect,
+                    false,
+                    0,
+                    text.as_ptr(),
+                    text.len(),
+                    fmt.as_ptr(),
+                    std::ptr::null_mut(),
+                    slots.as_ptr().cast(),
+                )
+            };
+            for dialect in [Dialect::Pre80, Dialect::Msvcr120] {
+                out.fill(0xcc);
+                assert_eq!(read(dialect, b"12345678", b"%hhd\0"), 1);
+                assert_eq!(out, [0xcc, 0x4e, 0x61, 0xbc, 0, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc]);
+
+                // The accumulator in the older CRT is an unsigned 64-bit
+                // integer. High bits wrap before sign handling or narrowing.
+                assert_eq!(read(dialect, b"-18446744073709551618", b"%I64u\0"), 1);
+                assert_eq!(out, [0xcc, 0xfe, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xcc]);
+                assert_eq!(read(dialect, b"0x1000000000000000a", b"%llx\0"), 1);
+                assert_eq!(out, [0xcc, 10, 0, 0, 0, 0, 0, 0, 0, 0xcc]);
+            }
+
+            out.fill(0xcc);
+            assert_eq!(read(Dialect::Ucrt, b"12345678", b"%hhd\0"), 1);
+            assert_eq!(out, [0xcc, 0x4e, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc]);
+            assert_eq!(read(Dialect::Msvcr120, b"123", b"%zd\0"), 0);
+            assert_eq!(out[1], 0x4e);
+            assert_eq!(read(Dialect::Pre80, b"123", b"%zd\0"), 1);
+            assert_eq!(out, [0xcc, 123, 0, 0, 0, 0, 0, 0, 0, 0xcc]);
+        }
+    }
+
+    #[test]
+    fn legacy_wide_whitespace_and_empty_input_are_distinct() {
+        unsafe {
+            let mut out = [0xffffu16; 2];
+            let slots = [out.as_mut_ptr() as u64];
+            let fmt = [b'%' as u16, b's' as u16, 0];
+            let blank = [b' ' as u16, b'\t' as u16];
+            let read = |dialect, len| {
+                scan_string(
+                    dialect,
+                    true,
+                    LEGACY_WIDE,
+                    blank.as_ptr().cast(),
+                    len,
+                    fmt.as_ptr().cast(),
+                    std::ptr::null_mut(),
+                    slots.as_ptr().cast(),
+                )
+            };
+            assert_eq!(read(Dialect::Pre80, 0), -1);
+            assert_eq!(read(Dialect::Pre80, blank.len()), 0);
+            assert_eq!(read(Dialect::Msvcr120, blank.len()), -1);
+            assert_eq!(read(Dialect::Ucrt, blank.len()), -1);
+            assert_eq!(out, [0xffff; 2]);
+        }
+    }
+
+    #[test]
+    fn legacy_secure_word_overflow_stops_at_the_first_capacity_failure() {
+        unsafe {
+            use crate::ucrt::stdio;
+            let fp = stdio::tmpfile();
+            assert!(!fp.is_null());
+            let bytes = b"1234567";
+            assert_eq!(stdio::fwrite(bytes.as_ptr().cast(), 1, bytes.len(), fp), bytes.len());
+            stdio::rewind(fp);
+            let mut dst = [0xaau8; 5];
+            let slots = [dst.as_mut_ptr().add(1) as u64, 3];
+            let n = scan_stream(
+                Dialect::Pre80,
+                false,
+                SECURE,
+                fp,
+                b"%s\0".as_ptr(),
+                std::ptr::null_mut(),
+                slots.as_ptr().cast(),
+            );
+            let next = stdio::fgetc(fp);
+            assert_eq!(stdio::fclose(fp), 0);
+            assert_eq!((n, next), (0, b'4' as i32));
+            assert_eq!(dst, [0xaa, 0, b'2', b'3', 0xaa]);
+        }
+    }
+
+    #[test]
+    fn wide_word_and_format_whitespace_use_wide_ctype() {
+        unsafe {
+            let src: Vec<u16> = "\u{3000}猫\u{00a0}12".encode_utf16().collect();
+            let fmt: Vec<u16> = "%s\u{3000}%d%n\0".encode_utf16().collect();
+            for dialect in [Dialect::Ucrt, Dialect::Msvcr120, Dialect::Pre80] {
+                let mut word = [0xffffu16; 6];
+                let mut n = -1i32;
+                let mut used = -1i32;
+                let slots = [word.as_mut_ptr() as u64, 2, &raw mut n as u64, &raw mut used as u64];
+                let read = scan_string(
+                    dialect,
+                    true,
+                    SECURE | LEGACY_WIDE,
+                    src.as_ptr().cast(),
+                    src.len(),
+                    fmt.as_ptr().cast(),
+                    std::ptr::null_mut(),
+                    slots.as_ptr().cast(),
+                );
+                assert_eq!((read, n, used), (2, 12, 5));
+                assert_eq!(word, ['猫' as u16, 0, 0xffff, 0xffff, 0xffff, 0xffff]);
+            }
+        }
+    }
+
+    #[test]
+    fn suppressed_cross_encoding_fields_keep_output_width_and_input_count_distinct() {
+        use crate::ucrt::{errno, locale};
+        unsafe {
+            let prior = errno::get();
+            let loc = locale::_create_locale(2, b"de-DE.utf8\0".as_ptr());
+            assert!(!loc.is_null());
+            // Six UTF-8 bytes become three UTF-16 units. Suppressed fields
+            // still convert and check the field width without taking a size.
+            let input = "é😀x17\0";
+            let mut used = -1i32;
+            let mut number = -1i32;
+            let slots = [&raw mut used as u64, &raw mut number as u64];
+            let va = slots.as_ptr().cast();
+            let count = __stdio_common_vsscanf(
+                SECURE,
+                input.as_ptr(),
+                usize::MAX,
+                b"%*3l[^:]%nx%d\0".as_ptr(),
+                loc,
+                va,
+            );
+            assert_eq!((count, used, number), (1, 6, 17));
+            let wide: Vec<u16> = input.encode_utf16().collect();
+            let fmt: Vec<u16> = "%*6h[^:]%nx%d\0".encode_utf16().collect();
+            used = -1;
+            number = -1;
+            let count = __stdio_common_vswscanf(
+                SECURE | LEGACY_WIDE,
+                wide.as_ptr(),
+                usize::MAX,
+                fmt.as_ptr(),
+                loc,
+                va,
+            );
+            assert_eq!((count, used, number), (1, 3, 17));
+            used = -1;
+            errno::set(0);
+            let count = __stdio_common_vsscanf(
+                SECURE,
+                b"x\xff\0".as_ptr(),
+                usize::MAX,
+                b"%*2lc%n\0".as_ptr(),
+                loc,
+                va,
+            );
+            let error = errno::get();
+            locale::_free_locale(loc);
+            errno::set(prior);
+            assert_eq!((count, used, error), (0, -1, errno::EILSEQ));
+        }
+    }
+
+    #[test]
+    fn wide_file_lookahead_preserves_a_utf8_delimiter_for_byte_reads() {
+        use crate::ucrt::{locale, stdio};
+        unsafe {
+            let fp = stdio::tmpfile();
+            assert!(!fp.is_null());
+            assert!(stdio::_setmode(stdio::_fileno(fp), stdio::O_TEXT) >= 0);
+            let loc = locale::_create_locale(2, b"de-DE.utf8\0".as_ptr());
+            assert!(!loc.is_null());
+            let text = "42😀!".as_bytes();
+            assert_eq!(stdio::fwrite(text.as_ptr().cast(), 1, text.len(), fp), text.len());
+            stdio::rewind(fp);
+            let fmt = [b'%' as u16, b'd' as u16, 0];
+            let mut number = -1i32;
+            let slots = [&raw mut number as u64];
+            let n = __stdio_common_vfwscanf(LEGACY_WIDE, fp, fmt.as_ptr(), loc, slots.as_ptr().cast());
+            let tail = std::array::from_fn::<_, 5, _>(|_| stdio::fgetc(fp) as u8);
+            let end = stdio::fgetc(fp);
+            locale::_free_locale(loc);
+            assert_eq!(stdio::fclose(fp), 0);
+            assert_eq!((n, number, end), (1, 42, -1));
+            assert_eq!(&tail, &text[2..]);
+        }
+    }
 
     #[test]
     fn sscanf_basic() {
@@ -1134,6 +1873,7 @@ mod tests {
             assert!(!loc_de_ct.is_null());
             let fp_cp1252 = stdio::tmpfile();
             assert!(!fp_cp1252.is_null());
+            assert!(stdio::_setmode(stdio::_fileno(fp_cp1252), stdio::O_TEXT) >= 0);
             let raw_1252: &[u8] = &[b'7', b' ', 0xE4, 0x80, b' ', b'Z']; // "7 ä€ Z" in CP1252
             assert_eq!(stdio::fwrite(raw_1252.as_ptr().cast(), 1, raw_1252.len(), fp_cp1252), raw_1252.len());
             stdio::rewind(fp_cp1252);

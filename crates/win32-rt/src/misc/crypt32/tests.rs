@@ -1485,12 +1485,12 @@ fn crypt_string_to_binary_all_flags_and_encode_object_ex_structures() {
         let ip4 = [127u8, 0, 0, 1];
         let mut e1 = CertAltNameEntry {
             dw_alt_name_choice: 3,
-            payload: [0; 16],
+            payload: [0; 2],
         };
         std::ptr::write_unaligned(e1.payload.as_mut_ptr() as *mut *const u16, dns_w.as_ptr());
         let mut e2 = CertAltNameEntry {
             dw_alt_name_choice: 8,
-            payload: [0; 16],
+            payload: [0; 2],
         };
         std::ptr::write_unaligned(
             e2.payload.as_mut_ptr() as *mut CryptDataBlob,
@@ -11090,3 +11090,106 @@ unsafe fn assert_usage_intersection(unrestricted: &[u8], restricted: &[u8]) {
     assert_eq!(CertFreeCertificateContext(a), TRUE);
     assert_eq!(CertFreeCertificateContext(b), TRUE);
 }
+
+#[test]
+fn subject_guid_queries_have_distinct_win64_registrations() {
+    type Identify = unsafe extern "win64" fn(LPCWSTR, HANDLE, *mut GUID) -> BOOL;
+    let ordinary: Identify = CryptSIPRetrieveSubjectGuid;
+    let member: Identify = CryptSIPRetrieveSubjectGuidForCatalogFile;
+    for (symbol, function) in [
+        ("CryptSIPRetrieveSubjectGuid", ordinary),
+        ("CryptSIPRetrieveSubjectGuidForCatalogFile", member),
+    ] {
+        assert_eq!(crate::lookup("crypt32.dll", symbol), Some(function as *const ()));
+    }
+}
+
+#[test]
+fn indirect_data_dispatch_shares_the_read_only_pe_provider() {
+    type Provider = unsafe extern "win64" fn(*const c_void, *mut u32, *mut c_void) -> BOOL;
+    let indirect: Provider = CryptSIPCreateIndirectData;
+    let provider: Provider = crate::misc::wintrust::CryptSIPCreateIndirectData;
+    assert_eq!(indirect as *const (), provider as *const ());
+    for module in ["crypt32.dll", "wintrust.dll"] {
+        assert_eq!(
+            crate::lookup(module, "CryptSIPCreateIndirectData"),
+            Some(indirect as *const ())
+        );
+    }
+    let mut size = 17;
+    assert_eq!(unsafe { indirect(std::ptr::null(), &mut size, std::ptr::null_mut()) }, FALSE);
+    assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+}
+
+#[test]
+fn signed_message_dispatch_uses_the_same_reader_in_both_modules() {
+    type Reader = unsafe extern "win64" fn(*const c_void, *mut u32, u32, *mut u32, *mut u8) -> BOOL;
+    let reader: Reader = CryptSIPGetSignedDataMsg;
+    let provider: Reader = crate::misc::wintrust::CryptSIPGetSignedDataMsg;
+    assert_eq!(reader as *const (), provider as *const ());
+    for module in ["crypt32.dll", "wintrust.dll"] {
+        assert_eq!(
+            crate::lookup(module, "CryptSIPGetSignedDataMsg"),
+            Some(reader as *const ())
+        );
+    }
+}
+
+#[test]
+fn unicode_forwards_use_the_win64_wide_handlers() {
+    let file: unsafe extern "win64" fn(LPCWSTR, u32, u32, *mut c_void, u32, u32, HANDLE) -> HANDLE =
+        crate::kernel32::file::CreateFileW;
+    let provider: unsafe extern "win64" fn(*mut usize, LPCWSTR, LPCWSTR, u32, u32) -> BOOL =
+        crate::advapi32::CryptAcquireContextW;
+    assert_eq!(crate::lookup("crypt32.dll", "CreateFileU"), Some(file as *const ()));
+    assert_eq!(
+        crate::lookup("crypt32.dll", "CryptAcquireContextU"),
+        Some(provider as *const ())
+    );
+}
+
+// Adapted from Wine 12.0-rc2 dlls/crypt32/tests/main.c, Copyright 2005
+// Juan Lang (LGPL-2.1-or-later), with cross-checks against kernel32.
+#[test]
+fn crypt_tls_shares_slot_and_detaches_without_freeing() {
+    unsafe {
+        let index = I_CryptAllocTls();
+        assert_ne!(index, u32::MAX);
+        assert!(I_CryptGetTls(index).is_null());
+        let mut value = 7u32;
+        let address = std::ptr::addr_of_mut!(value).cast();
+        assert_eq!(I_CryptSetTls(index, address), TRUE);
+        assert_eq!(crate::kernel32::threads::TlsGetValue(index), address);
+        assert_eq!(I_CryptDetachTls(index), address);
+        assert!(I_CryptGetTls(index).is_null());
+        assert_eq!(I_CryptFreeTls(index, 0), TRUE);
+        assert_eq!(I_CryptFreeTls(index, 0), FALSE);
+        assert_eq!(crate::teb::last_error(), E_INVALIDARG as u32);
+        assert_eq!(I_CryptSetTls(u32::MAX, address), FALSE);
+        assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+    }
+}
+
+#[test]
+fn crypt_localized_name_has_stable_utf16_resources() {
+    unsafe {
+        let mut bytes = [0u8; 35];
+        let name = bytes.as_mut_ptr().add(1).cast::<u16>();
+        for (pos, ch) in "tRuStEdPuBlIsHeR".encode_utf16().enumerate() {
+            name.add(pos).write_unaligned(ch);
+        }
+        let label = CryptFindLocalizedName(name);
+        assert!(!label.is_null());
+        assert_eq!(crate::strings::from_wide(label), "Trusted Publishers");
+        assert_eq!(CryptFindLocalizedName(name), label);
+        name.write_unaligned(0);
+        assert!(CryptFindLocalizedName(name).is_null());
+        assert!(CryptFindLocalizedName(std::ptr::null()).is_null());
+    }
+}
+
+#[path = "store_tests.rs"]
+mod store_tests;
+
+#[path = "oid_tests.rs"]
+mod oid_tests;

@@ -11,9 +11,8 @@ use crate::types::{
     INVALID_HANDLE_VALUE, S_FALSE, S_OK,
 };
 use std::ffi::c_void;
-use std::os::unix::fs::MetadataExt;
 use std::ptr::null_mut;
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Mutex, OnceLock};
 
 const STGM_READ: u32 = 0;
 const STGM_WRITE: u32 = 1;
@@ -33,7 +32,6 @@ const GENERIC_READ: u32 = 0x8000_0000;
 const GENERIC_WRITE: u32 = 0x4000_0000;
 const FILE_SHARE_READ: u32 = 1;
 const FILE_SHARE_WRITE: u32 = 2;
-const FILE_SHARE_DELETE: u32 = 4;
 const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
 // The NT UNICODE_STRING byte length, including room for a terminator, is a USHORT.
 const MAX_PATH_UNITS: usize = u16::MAX as usize / 2;
@@ -51,103 +49,36 @@ fn win32_error(code: u32) -> HRESULT {
     }
 }
 
-// CreateFileW currently accepts but does not enforce its share argument.
-// Reserve the guest-mapped path before opening, then verify the opened file
-// itself before any truncation. A hard link, a symlink or a second mount can
-// name the same file, and a new file has no inode at reservation time.
-struct FileShare {
-    key: String,
-    requested: u32,
-    allowed: u32,
-}
-
-struct Reservation {
-    owner: Weak<FileShare>,
-    dev_ino: Option<(u64, u64)>,
-}
-
-impl FileShare {
-    fn reserve(name: &str, access: u32, allowed: u32, attributes: u32) -> Result<Arc<Self>, u32> {
-        let mapped = crate::path::to_host(name);
-        let dev_ino = mapped
-            .as_ref()
-            .and_then(|p| std::fs::metadata(p).ok())
-            .map(|meta| (meta.dev(), meta.ino()));
-        let key = mapped
-            .map(|p| p.to_string_lossy().to_ascii_uppercase())
-            .unwrap_or_else(|| crate::path::absolute(name).to_ascii_uppercase());
-        let mut requested = if access & GENERIC_WRITE != 0 {
-            FILE_SHARE_READ | FILE_SHARE_WRITE
-        } else {
-            FILE_SHARE_READ
-        };
-        if attributes & FILE_FLAG_DELETE_ON_CLOSE != 0 {
-            requested |= FILE_SHARE_DELETE;
-        }
-        let share = Arc::new(Self {
-            key,
-            requested,
-            allowed,
-        });
-        share.claim(dev_ino)?;
-        Ok(share)
+// CreateFileW holds a share lease on the opened descriptor across both
+// Shell and direct Win32 opens. Do not key an additional lease by path,
+// since a directory entry may be replaced while a stream is alive.
+unsafe fn prepare_stream(handle: HANDLE, truncate: bool) -> Result<(), u32> {
+    let opened = file::get_file(handle).ok_or(err::ERROR_INVALID_HANDLE)?;
+    match opened.kind {
+        file::FileKind::Disk => {}
+        // NUL deliberately discards data. Other synthetic device handles
+        // are for DeviceIoControl and cannot stand in for a disk stream.
+        file::FileKind::Null => return Ok(()),
+        file::FileKind::Dir => return Err(err::ERROR_ACCESS_DENIED),
+        _ => return Err(err::ERROR_INVALID_FUNCTION),
     }
-
-    fn claim(self: &Arc<Self>, dev_ino: Option<(u64, u64)>) -> Result<(), u32> {
-        static OPEN: Mutex<Vec<Reservation>> = Mutex::new(Vec::new());
-        let mut open = OPEN.lock().unwrap_or_else(|e| e.into_inner());
-        // Replace our preliminary claim under the same lock used for checking
-        // aliases. Never hold this lock across a file operation.
-        open.retain(|entry| {
-            entry.owner.strong_count() != 0 && !std::ptr::eq(entry.owner.as_ptr(), self.as_ref())
-        });
-        for entry in open.iter() {
-            let Some(other) = entry.owner.upgrade() else {
-                continue;
-            };
-            if (other.key == self.key || dev_ino.is_some() && entry.dev_ino == dev_ino)
-                && (other.requested & !self.allowed != 0 || self.requested & !other.allowed != 0)
-            {
-                return Err(err::ERROR_SHARING_VIOLATION);
-            }
-        }
-        open.push(Reservation {
-            owner: Arc::downgrade(self),
-            dev_ino,
-        });
-        Ok(())
+    let meta = opened.file().metadata().map_err(|e| {
+        e.raw_os_error()
+            .map(crate::types::errno_to_win32)
+            .unwrap_or(err::ERROR_INVALID_FUNCTION)
+    })?;
+    // OPEN_ALWAYS starts at offset zero. Match CREATE_ALWAYS only once
+    // the descriptor is known to be compatible with every live stream.
+    if truncate && meta.is_file() && file::SetEndOfFile(handle) == FALSE {
+        return Err(crate::teb::last_error());
     }
-
-    unsafe fn confirm(self: &Arc<Self>, handle: HANDLE, truncate: bool) -> Result<(), u32> {
-        let opened = file::get_file(handle).ok_or(err::ERROR_INVALID_HANDLE)?;
-        match opened.kind {
-            file::FileKind::Disk => {}
-            // NUL deliberately discards data. Other synthetic device handles
-            // are for DeviceIoControl and cannot stand in for a disk stream.
-            file::FileKind::Null => return Ok(()),
-            file::FileKind::Dir => return Err(err::ERROR_ACCESS_DENIED),
-            _ => return Err(err::ERROR_INVALID_FUNCTION),
-        }
-        let meta = opened.file().metadata().map_err(|e| {
-            e.raw_os_error()
-                .map(crate::types::errno_to_win32)
-                .unwrap_or(err::ERROR_INVALID_FUNCTION)
-        })?;
-        self.claim(Some((meta.dev(), meta.ino())))?;
-        // OPEN_ALWAYS starts at offset zero. Match CREATE_ALWAYS only once
-        // the descriptor is known to be compatible with every live stream.
-        if truncate && meta.is_file() && file::SetEndOfFile(handle) == FALSE {
-            return Err(crate::teb::last_error());
-        }
-        Ok(())
-    }
+    Ok(())
 }
 
 struct FileStream {
     handle: HANDLE,
     mode: u32,
     name: Vec<u16>,
-    _share: Arc<FileShare>,
     // Serialize SetSize's seek/truncate/restore sequence with position changes.
     cursor: Mutex<()>,
 }
@@ -429,14 +360,6 @@ pub unsafe extern "win64" fn SHCreateStreamOnFileEx(
         crate::teb::set_last_error(err::ERROR_PATH_NOT_FOUND);
         return win32_error(err::ERROR_PATH_NOT_FOUND);
     }
-    let reservation =
-        match FileShare::reserve(&String::from_utf16_lossy(&name), access, share, attributes) {
-            Ok(share) => share,
-            Err(code) => {
-                crate::teb::set_last_error(code);
-                return win32_error(code);
-            }
-        };
     name.push(0);
     let handle = file::CreateFileW(
         name.as_ptr(),
@@ -450,7 +373,7 @@ pub unsafe extern "win64" fn SHCreateStreamOnFileEx(
     if handle == INVALID_HANDLE_VALUE {
         return win32_error(crate::teb::last_error());
     }
-    if let Err(code) = reservation.confirm(handle, disposition == OPEN_ALWAYS) {
+    if let Err(code) = prepare_stream(handle, disposition == OPEN_ALWAYS) {
         if attributes & FILE_FLAG_DELETE_ON_CLOSE != 0 {
             // Opening failed, so closing this temporary handle must not
             // trigger deletion of an incompatible alias.
@@ -464,7 +387,6 @@ pub unsafe extern "win64" fn SHCreateStreamOnFileEx(
         handle,
         mode,
         name,
-        _share: reservation,
         cursor: Mutex::new(()),
     };
     out.write_unaligned(ComObj::new(vtable(), stream).cast());
@@ -724,27 +646,58 @@ mod tests {
             let alias = format!("{mount}\\late.bin");
             let access = GENERIC_READ | GENERIC_WRITE;
             let share = FILE_SHARE_READ | FILE_SHARE_WRITE;
-            let pending = FileShare::reserve(&alias, access, share, 0).unwrap();
+            assert!(!f.dir.join("late.bin").exists());
             // A second pathname now resolves to the exclusive stream's inode.
             std::fs::hard_link(f.host(), f.dir.join("late.bin")).unwrap();
             let path = to_wide_z(&alias);
-            let handle = file::CreateFileW(
-                path.as_ptr(),
-                access,
-                share,
-                null_mut(),
-                OPEN_ALWAYS,
-                0,
-                null_mut(),
-            );
-            assert_ne!(handle, INVALID_HANDLE_VALUE);
-            assert_eq!(
-                pending.confirm(handle, true),
-                Err(err::ERROR_SHARING_VIOLATION)
-            );
-            assert_ne!(CloseHandle(handle), FALSE);
+            let open = || {
+                file::CreateFileW(
+                    path.as_ptr(),
+                    access,
+                    share,
+                    null_mut(),
+                    OPEN_ALWAYS,
+                    0,
+                    null_mut(),
+                )
+            };
+            // The shared kernel reservation must reject the direct open
+            // before the destructive step in prepare_stream could run.
+            assert_eq!(open(), INVALID_HANDLE_VALUE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_SHARING_VIOLATION);
             assert_eq!(std::fs::read(f.host()).unwrap(), b"unchanged");
             assert_eq!(com_call_release(exclusive), 0);
+
+            // Check the reverse direction and the lifetime of the lease.
+            let handle = open();
+            assert_ne!(handle, INVALID_HANDLE_VALUE);
+            let mut denied = null_mut();
+            assert_eq!(
+                SHCreateStreamOnFileW(
+                    f.wide.as_ptr(),
+                    STGM_SHARE_EXCLUSIVE | STGM_CREATE,
+                    &mut denied,
+                ),
+                win32_error(err::ERROR_SHARING_VIOLATION)
+            );
+            assert!(denied.is_null());
+            assert_ne!(CloseHandle(handle), FALSE);
+            assert_eq!(std::fs::read(f.host()).unwrap(), b"unchanged");
+            let reopened = f.open(STGM_SHARE_EXCLUSIVE);
+            // Simulate an external process replacing the original entry.
+            // The old lease must follow the inode, not its old spelling.
+            std::fs::remove_file(f.host()).unwrap();
+            std::fs::write(f.host(), b"replacement").unwrap();
+            let replacement = f.open(STGM_SHARE_EXCLUSIVE);
+            assert_eq!(open(), INVALID_HANDLE_VALUE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_SHARING_VIOLATION);
+            assert_eq!(com_call_release(reopened), 0);
+            let old = open();
+            assert_ne!(old, INVALID_HANDLE_VALUE);
+            assert_ne!(CloseHandle(old), FALSE);
+            assert_eq!(std::fs::read(f.host()).unwrap(), b"replacement");
+            assert_eq!(std::fs::read(f.dir.join("late.bin")).unwrap(), b"unchanged");
+            assert_eq!(com_call_release(replacement), 0);
         }
     }
 

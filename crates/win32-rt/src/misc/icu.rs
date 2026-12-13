@@ -1,7 +1,7 @@
 // Ported from Wine 11.23 dlls/icu/ and include/icu.h (LGPL-2.1-or-later)
 // Text API expansion follows Wine 12.0-rc2 dlls/icu/icu.spec (Wine project
 // authors, LGPL-2.1-or-later) and include/icu.h (Copyright © 2016-2025
-// Unicode, Inc., Unicode-3.0). The text algorithms below are native Rust.
+// Unicode, Inc., Unicode-3.0). See icu/NOTICE.txt for ICU permissions.
 //! `icu.dll`: Windows 10+ ICU C API (`u_*`, `uloc_*`, `ucnv_*`, `ucol_*`,
 //! `unorm2_*`, `ubrk_*`, `udat_*`, `unum_*`, `ucal_*`, `uidna_*`, `ubidi_*`,
 //! `uenum_*`, `uscript_*`, `uset_*`, `ucpmap_*`, `uiter_*`, `utf8_*`).
@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CString};
 use std::sync::{Mutex, OnceLock};
 
-use crate::strings::{read_ansi_bytes_z, read_ansi_z, read_wide_units_z};
+use crate::strings::read_wide_units_z;
 
 pub static ORDINALS: &[(u16, &str)] = &[];
 
@@ -142,17 +142,254 @@ impl IcuLib {
 
 fn icu_lib() -> Option<&'static IcuLib> {
     static LIB: OnceLock<Option<IcuLib>> = OnceLock::new();
-    LIB.get_or_init(IcuLib::open).as_ref()
+    LIB.get_or_init(|| {
+        let library = IcuLib::open();
+        if library.is_none() {
+            log::warn!("icu.dll could not open Apple's libicucore");
+        }
+        library
+    })
+    .as_ref()
 }
 
 macro_rules! icu_sym {
     ($name:literal, $ty:ty) => {{
         static CELL: OnceLock<Option<$ty>> = OnceLock::new();
+        #[allow(unused_unsafe)] // Expansion may occur in an enclosing unsafe block.
         *CELL.get_or_init(|| {
-            icu_lib().and_then(|l| unsafe { l.sym::<$ty>(concat!($name, "\0").as_bytes()) })
+            // Some ICU calls have no status channel. Report a missing
+            // host entry once per typed lookup, before any guest output
+            // or ownership transfer. Other calls also propagate status
+            // or use their documented fallback.
+            icu_lib().and_then(|library| {
+                let entry = unsafe { library.sym::<$ty>(concat!($name, "\0").as_bytes()) };
+                if entry.is_none() {
+                    log::warn!("host libicucore has no {} entry point", $name);
+                }
+                entry
+            })
         })
     }};
 }
+
+mod handles;
+use handles::*;
+
+// The misc DLL scanner reads the parent source file only.
+// ICU leaf exports
+mod bidi;
+pub use bidi::*;
+// @exports ubidi_close ubidi_countParagraphs ubidi_countRuns ubidi_getBaseDirection
+// @exports ubidi_getClassCallback ubidi_getCustomizedClass ubidi_getDirection ubidi_getLength
+// @exports ubidi_getLevelAt ubidi_getLevels ubidi_getLogicalIndex ubidi_getLogicalMap
+// @exports ubidi_getLogicalRun ubidi_getParaLevel ubidi_getParagraph ubidi_getParagraphByIndex
+// @exports ubidi_getProcessedLength ubidi_getReorderingMode ubidi_getReorderingOptions
+// @exports ubidi_getResultLength ubidi_getText ubidi_getVisualIndex ubidi_getVisualMap
+// @exports ubidi_getVisualRun ubidi_isInverse ubidi_isOrderParagraphsLTR ubidi_open ubidi_openSized
+// @exports ubidi_orderParagraphsLTR ubidi_setClassCallback ubidi_setContext ubidi_setInverse
+// @exports ubidi_setLine ubidi_setPara ubidi_setReorderingMode ubidi_setReorderingOptions
+// @exports ubidi_writeReordered ubiditransform_close ubiditransform_open ubiditransform_transform
+
+mod catalog;
+pub use catalog::*;
+// @exports u_catclose u_catgets u_catopen
+
+mod collation;
+pub use collation::*;
+// @exports ucol_clone ucol_cloneBinary ucol_closeElements ucol_countAvailable ucol_getAvailable
+// @exports ucol_getBound ucol_getContractionsAndExpansions ucol_getDisplayName
+// @exports ucol_getEquivalentReorderCodes ucol_getFunctionalEquivalent ucol_getKeywordValues
+// @exports ucol_getKeywordValuesForLocale ucol_getKeywords ucol_getLocaleByType ucol_getMaxExpansion
+// @exports ucol_getMaxVariable ucol_getOffset ucol_getReorderCodes ucol_getRules ucol_getRulesEx
+// @exports ucol_getTailoredSet ucol_getUCAVersion ucol_getVariableTop ucol_getVersion ucol_keyHashCode
+// @exports ucol_mergeSortkeys ucol_next ucol_nextSortKeyPart ucol_openAvailableLocales ucol_openBinary
+// @exports ucol_openElements ucol_openRules ucol_previous ucol_primaryOrder ucol_reset ucol_safeClone
+// @exports ucol_secondaryOrder ucol_setMaxVariable ucol_setOffset ucol_setReorderCodes ucol_setText
+// @exports ucol_strcollIter ucol_tertiaryOrder usearch_close usearch_first usearch_following
+// @exports usearch_getAttribute usearch_getBreakIterator usearch_getCollator usearch_getMatchedLength
+// @exports usearch_getMatchedStart usearch_getMatchedText usearch_getOffset usearch_getPattern
+// @exports usearch_getText usearch_last usearch_next usearch_open usearch_openFromCollator
+// @exports usearch_preceding usearch_previous usearch_reset usearch_setAttribute
+// @exports usearch_setBreakIterator usearch_setCollator usearch_setOffset usearch_setPattern
+// @exports usearch_setText uspoof_areConfusable uspoof_areConfusableUTF8 uspoof_check uspoof_check2
+// @exports uspoof_check2UTF8 uspoof_checkUTF8 uspoof_clone uspoof_close uspoof_closeCheckResult
+// @exports uspoof_getAllowedChars uspoof_getAllowedLocales uspoof_getCheckResultChecks
+// @exports uspoof_getCheckResultNumerics uspoof_getCheckResultRestrictionLevel uspoof_getChecks
+// @exports uspoof_getInclusionSet uspoof_getRecommendedSet uspoof_getRestrictionLevel
+// @exports uspoof_getSkeleton uspoof_getSkeletonUTF8 uspoof_open uspoof_openCheckResult
+// @exports uspoof_openFromSerialized uspoof_openFromSource uspoof_serialize uspoof_setAllowedChars
+// @exports uspoof_setAllowedLocales uspoof_setChecks uspoof_setRestrictionLevel usprep_close
+// @exports usprep_open usprep_openByType usprep_prepare
+
+mod conversion;
+pub use conversion::*;
+// @exports UCNV_FROM_U_CALLBACK_ESCAPE UCNV_FROM_U_CALLBACK_SKIP UCNV_FROM_U_CALLBACK_STOP
+// @exports UCNV_FROM_U_CALLBACK_SUBSTITUTE UCNV_TO_U_CALLBACK_ESCAPE UCNV_TO_U_CALLBACK_SKIP
+// @exports UCNV_TO_U_CALLBACK_STOP UCNV_TO_U_CALLBACK_SUBSTITUTE ucasemap_close
+// @exports ucasemap_getBreakIterator ucasemap_getLocale ucasemap_getOptions ucasemap_open
+// @exports ucasemap_setBreakIterator ucasemap_setLocale ucasemap_setOptions ucasemap_toTitle
+// @exports ucasemap_utf8FoldCase ucasemap_utf8ToLower ucasemap_utf8ToTitle ucasemap_utf8ToUpper
+// @exports ucnv_cbFromUWriteBytes ucnv_cbFromUWriteSub ucnv_cbFromUWriteUChars ucnv_cbToUWriteSub
+// @exports ucnv_cbToUWriteUChars ucnv_clone ucnv_convertEx ucnv_countAliases ucnv_countStandards
+// @exports ucnv_detectUnicodeSignature ucnv_fixFileSeparator ucnv_flushCache ucnv_fromAlgorithmic
+// @exports ucnv_fromUCountPending ucnv_fromUnicode ucnv_getAlias ucnv_getAliases ucnv_getCCSID
+// @exports ucnv_getCanonicalName ucnv_getDisplayName ucnv_getFromUCallBack ucnv_getInvalidChars
+// @exports ucnv_getInvalidUChars ucnv_getNextUChar ucnv_getPlatform ucnv_getStandard
+// @exports ucnv_getStandardName ucnv_getStarters ucnv_getSubstChars ucnv_getToUCallBack
+// @exports ucnv_getUnicodeSet ucnv_isAmbiguous ucnv_isFixedWidth ucnv_openAllNames ucnv_openCCSID
+// @exports ucnv_openPackage ucnv_openStandardNames ucnv_safeClone ucnv_setDefaultName ucnv_setFallback
+// @exports ucnv_setFromUCallBack ucnv_setSubstChars ucnv_setSubstString ucnv_setToUCallBack
+// @exports ucnv_toAlgorithmic ucnv_toUCountPending ucnv_toUnicode ucnv_usesFallback ucnvsel_close
+// @exports ucnvsel_open ucnvsel_openFromSerialized ucnvsel_selectForString ucnvsel_selectForUTF8
+// @exports ucnvsel_serialize ucsdet_close ucsdet_detect ucsdet_detectAll ucsdet_enableInputFilter
+// @exports ucsdet_getAllDetectableCharsets ucsdet_getConfidence ucsdet_getLanguage ucsdet_getName
+// @exports ucsdet_getUChars ucsdet_isInputFilterEnabled ucsdet_open ucsdet_setDeclaredEncoding
+// @exports ucsdet_setText utrans_clone utrans_close utrans_countAvailableIDs utrans_getSourceSet
+// @exports utrans_getUnicodeID utrans_openIDs utrans_openInverse utrans_openU utrans_register
+// @exports utrans_setFilter utrans_toRules utrans_trans utrans_transIncremental
+// @exports utrans_transIncrementalUChars utrans_transUChars utrans_unregisterID
+
+mod dates;
+pub use dates::*;
+// @exports ucal_countAvailable ucal_equivalentTo ucal_getAvailable ucal_getCanonicalTimeZoneID
+// @exports ucal_getDSTSavings ucal_getDayOfWeekType ucal_getHostTimeZone
+// @exports ucal_getKeywordValuesForLocale ucal_getLimit ucal_getLocaleByType
+// @exports ucal_getTimeZoneDisplayName ucal_getTimeZoneID ucal_getTimeZoneIDForWindowsID
+// @exports ucal_getTimeZoneOffsetFromLocal ucal_getTimeZoneTransitionDate ucal_getType
+// @exports ucal_getWeekendTransition ucal_getWindowsTimeZoneID ucal_openCountryTimeZones
+// @exports ucal_openTimeZoneIDEnumeration ucal_openTimeZones ucal_setDefaultTimeZone ucal_setTimeZone
+// @exports udat_adoptNumberFormat udat_adoptNumberFormatForFields udat_countAvailable
+// @exports udat_formatCalendar udat_formatCalendarForFields udat_getAvailable udat_getBooleanAttribute
+// @exports udat_getContext udat_getLocaleByType udat_getNumberFormatForField udat_isLenient
+// @exports udat_parseCalendar udat_setBooleanAttribute udat_setContext udat_setLenient udat_setSymbols
+// @exports udat_toCalendarDateField udatpg_addPattern udatpg_clone udatpg_close
+// @exports udatpg_getAppendItemFormat udatpg_getAppendItemName udatpg_getBaseSkeleton
+// @exports udatpg_getBestPattern udatpg_getBestPatternWithOptions udatpg_getDateTimeFormat
+// @exports udatpg_getDecimal udatpg_getDefaultHourCycle udatpg_getFieldDisplayName
+// @exports udatpg_getPatternForSkeleton udatpg_getSkeleton udatpg_open udatpg_openBaseSkeletons
+// @exports udatpg_openEmpty udatpg_openSkeletons udatpg_replaceFieldTypes
+// @exports udatpg_replaceFieldTypesWithOptions udatpg_setAppendItemFormat udatpg_setAppendItemName
+// @exports udatpg_setDateTimeFormat udatpg_setDecimal udtitvfmt_close udtitvfmt_closeResult
+// @exports udtitvfmt_getContext udtitvfmt_open udtitvfmt_openResult udtitvfmt_resultAsValue
+// @exports udtitvfmt_setContext ureldatefmt_close ureldatefmt_closeResult
+// @exports ureldatefmt_combineDateAndTime ureldatefmt_open ureldatefmt_openResult
+// @exports ureldatefmt_resultAsValue utmscale_fromInt64 utmscale_getTimeScaleValue utmscale_toInt64
+use dates::{
+    udat_formatForFields, udtitvfmt_format, udtitvfmt_formatToResult, ureldatefmt_format,
+    ureldatefmt_formatNumeric, ureldatefmt_formatNumericToResult, ureldatefmt_formatToResult,
+};
+
+mod locale;
+pub use locale::*;
+// @exports uenum_openCharStringsEnumeration uenum_openUCharStringsEnumeration ugender_getInstance
+// @exports ugender_getListGender uldn_close uldn_getContext uldn_getDialectHandling uldn_getLocale
+// @exports uldn_keyDisplayName uldn_keyValueDisplayName uldn_languageDisplayName
+// @exports uldn_localeDisplayName uldn_open uldn_openForContext uldn_regionDisplayName
+// @exports uldn_scriptCodeDisplayName uldn_scriptDisplayName uldn_variantDisplayName
+// @exports uloc_acceptLanguage uloc_acceptLanguageFromHTTP uloc_addLikelySubtags
+// @exports uloc_getCharacterOrientation uloc_getDisplayCountry uloc_getDisplayKeyword
+// @exports uloc_getDisplayKeywordValue uloc_getDisplayLanguage uloc_getDisplayName
+// @exports uloc_getDisplayScript uloc_getDisplayVariant uloc_getISOCountries uloc_getISOLanguages
+// @exports uloc_getKeywordValue uloc_getLineOrientation uloc_minimizeSubtags uloc_openAvailableByType
+// @exports uloc_openKeywords uloc_setKeywordValue uloc_toLegacyKey uloc_toLegacyType
+// @exports uloc_toUnicodeLocaleKey uloc_toUnicodeLocaleType ulocdata_close ulocdata_getCLDRVersion
+// @exports ulocdata_getDelimiter ulocdata_getExemplarSet ulocdata_getLocaleDisplayPattern
+// @exports ulocdata_getLocaleSeparator ulocdata_getMeasurementSystem ulocdata_getNoSubstitute
+// @exports ulocdata_getPaperSize ulocdata_open ulocdata_setNoSubstitute uregion_areEqual
+// @exports uregion_contains uregion_getAvailable uregion_getContainedRegions
+// @exports uregion_getContainedRegionsOfType uregion_getContainingRegion
+// @exports uregion_getContainingRegionOfType uregion_getNumericCode uregion_getPreferredValues
+// @exports uregion_getRegionCode uregion_getRegionFromCode uregion_getRegionFromNumericCode
+// @exports uregion_getType ures_close ures_getBinary ures_getByIndex ures_getByKey ures_getInt
+// @exports ures_getIntVector ures_getKey ures_getLocaleByType ures_getNextResource ures_getNextString
+// @exports ures_getSize ures_getString ures_getStringByIndex ures_getStringByKey ures_getType
+// @exports ures_getUInt ures_getUTF8String ures_getUTF8StringByIndex ures_getUTF8StringByKey
+// @exports ures_getVersion ures_hasNext ures_open ures_openAvailableLocales ures_openDirect ures_openU
+// @exports ures_resetIterator
+
+mod messages;
+pub use messages::*;
+// @exports u_formatMessage u_formatMessageWithError u_parseMessage u_parseMessageWithError
+// @exports u_vformatMessage u_vformatMessageWithError u_vparseMessage u_vparseMessageWithError
+// @exports umsg_format umsg_parse umsg_vformat umsg_vparse
+
+mod numbers;
+pub use numbers::*;
+// @exports ucfpos_close ucfpos_constrainCategory ucfpos_constrainField ucfpos_getCategory
+// @exports ucfpos_getField ucfpos_getIndexes ucfpos_getInt64IterationContext ucfpos_matchesField
+// @exports ucfpos_open ucfpos_reset ucfpos_setInt64IterationContext ucfpos_setState ucurr_forLocale
+// @exports ucurr_getDefaultFractionDigits ucurr_getDefaultFractionDigitsForUsage
+// @exports ucurr_getKeywordValuesForLocale ucurr_getName ucurr_getNumericCode ucurr_getPluralName
+// @exports ucurr_openISOCurrencies ucurr_register ucurr_unregister ufieldpositer_close
+// @exports ufieldpositer_next ufieldpositer_open ufmt_close ufmt_getArrayItemByIndex
+// @exports ufmt_getArrayLength ufmt_getDecNumChars ufmt_getInt64 ufmt_getLong ufmt_getObject
+// @exports ufmt_getType ufmt_getUChars ufmt_isNumeric ufmt_open ufmtval_getString ufmtval_nextPosition
+// @exports ulistfmt_close ulistfmt_closeResult ulistfmt_format ulistfmt_formatStringsToResult
+// @exports ulistfmt_open ulistfmt_openForType ulistfmt_openResult ulistfmt_resultAsValue
+// @exports umsg_applyPattern umsg_autoQuoteApostrophe umsg_clone umsg_close umsg_getLocale umsg_open
+// @exports umsg_setLocale umsg_toPattern unum_applyPattern unum_countAvailable unum_formatDecimal
+// @exports unum_formatUFormattable unum_getAvailable unum_getContext unum_getLocaleByType
+// @exports unum_getTextAttribute unum_parseDecimal unum_parseToUFormattable unum_setContext
+// @exports unum_setTextAttribute unumf_close unumf_closeResult unumf_formatDecimal unumf_formatInt
+// @exports unumf_openForSkeletonAndLocale unumf_openForSkeletonAndLocaleWithError unumf_openResult
+// @exports unumf_resultAsValue unumf_resultGetAllFieldPositions unumf_resultNextFieldPosition
+// @exports unumf_resultToDecimalNumber unumf_resultToString unumrf_close unumrf_closeResult
+// @exports unumrf_formatDecimalRange unumrf_openForSkeletonWithCollapseAndIdentityFallback
+// @exports unumrf_openResult unumrf_resultAsValue unumrf_resultGetFirstDecimalNumber
+// @exports unumrf_resultGetIdentityResult unumrf_resultGetSecondDecimalNumber unumsys_close
+// @exports unumsys_getDescription unumsys_getName unumsys_getRadix unumsys_isAlgorithmic unumsys_open
+// @exports unumsys_openAvailableNames unumsys_openByName uplrules_close uplrules_getKeywords
+// @exports uplrules_open uplrules_openForType uplrules_selectFormatted
+use numbers::{
+    ucurr_countCurrencies, ucurr_forLocaleAndDate, ucurr_getRoundingIncrement,
+    ucurr_getRoundingIncrementForUsage, ucurr_isAvailable, ufmt_getDate, ufmt_getDouble,
+    unum_formatDoubleForFields, unumf_formatDouble, unumrf_formatDoubleRange, uplrules_select,
+};
+
+mod regex;
+pub use regex::*;
+// @exports ubrk_clone ubrk_getBinaryRules ubrk_getLocaleByType ubrk_getRuleStatusVec
+// @exports ubrk_openBinaryRules ubrk_openRules ubrk_refreshUText ubrk_safeClone ubrk_setUText
+// @exports uregex_appendReplacement uregex_appendReplacementUText uregex_appendTail
+// @exports uregex_appendTailUText uregex_clone uregex_close uregex_end uregex_end64 uregex_find
+// @exports uregex_find64 uregex_findNext uregex_flags uregex_getFindProgressCallback
+// @exports uregex_getMatchCallback uregex_getStackLimit uregex_getText uregex_getTimeLimit
+// @exports uregex_getUText uregex_group uregex_groupCount uregex_groupNumberFromCName
+// @exports uregex_groupNumberFromName uregex_groupUText uregex_hasAnchoringBounds
+// @exports uregex_hasTransparentBounds uregex_hitEnd uregex_lookingAt uregex_lookingAt64
+// @exports uregex_matches uregex_matches64 uregex_open uregex_openC uregex_openUText uregex_pattern
+// @exports uregex_patternUText uregex_refreshUText uregex_regionEnd uregex_regionEnd64
+// @exports uregex_regionStart uregex_regionStart64 uregex_replaceAll uregex_replaceAllUText
+// @exports uregex_replaceFirst uregex_replaceFirstUText uregex_requireEnd uregex_reset uregex_reset64
+// @exports uregex_setFindProgressCallback uregex_setMatchCallback uregex_setRegion uregex_setRegion64
+// @exports uregex_setRegionAndStart uregex_setStackLimit uregex_setText uregex_setTimeLimit
+// @exports uregex_setUText uregex_split uregex_splitUText uregex_start uregex_start64
+// @exports uregex_useAnchoringBounds uregex_useTransparentBounds utext_char32At utext_clone
+// @exports utext_close utext_copy utext_current32 utext_equals utext_extract utext_freeze
+// @exports utext_getNativeIndex utext_getPreviousNativeIndex utext_hasMetaData utext_isLengthExpensive
+// @exports utext_isWritable utext_moveIndex32 utext_nativeLength utext_next32 utext_next32From
+// @exports utext_openUChars utext_openUTF8 utext_previous32 utext_previous32From utext_replace
+// @exports utext_setNativeIndex utext_setup
+
+mod scripts;
+pub use scripts::*;
+// @exports unorm2_close unorm2_getInstance unorm2_openFiltered uscript_breaksBetweenLetters
+// @exports uscript_getCode uscript_getSampleString uscript_getScriptExtensions uscript_getUsage
+// @exports uscript_hasScript uscript_isCased
+
+mod tracing;
+pub use tracing::*;
+// @exports utrace_format utrace_functionName utrace_getFunctions utrace_getLevel utrace_setFunctions
+// @exports utrace_setLevel utrace_vformat
+
+mod trie;
+pub use trie::*;
+// @exports ucptrie_close ucptrie_get ucptrie_getRange ucptrie_getType ucptrie_getValueWidth
+// @exports ucptrie_internalSmallIndex ucptrie_internalSmallU8Index ucptrie_internalU8PrevIndex
+// @exports ucptrie_openFromBinary ucptrie_toBinary umutablecptrie_buildImmutable umutablecptrie_clone
+// @exports umutablecptrie_close umutablecptrie_fromUCPMap umutablecptrie_fromUCPTrie
+// @exports umutablecptrie_get umutablecptrie_getRange umutablecptrie_open umutablecptrie_set
+// @exports umutablecptrie_setRange
 
 // ---------------------------------------------------------------------------
 // Unaligned guest marshaling helpers
@@ -160,17 +397,18 @@ macro_rules! icu_sym {
 
 #[inline]
 unsafe fn read_err(p: *mut i32) -> i32 {
-    if p.is_null() {
-        U_ZERO_ERROR
+    if text_span(p, 1, true) {
+        p.read_unaligned()
     } else {
-        std::ptr::read_unaligned(p)
+        U_ILLEGAL_ARGUMENT_ERROR
     }
 }
 
 #[inline]
 unsafe fn write_err(p: *mut i32, code: i32) {
-    if !p.is_null() {
-        std::ptr::write_unaligned(p, code);
+    // A guest callback may have changed the mapping during dispatch.
+    if text_span(p, 1, true) {
+        p.write_unaligned(code);
     }
 }
 
@@ -186,29 +424,6 @@ unsafe fn read_u16_aligned(src: *const u16, len: i32) -> Vec<u16> {
         let mut out = Vec::with_capacity(n);
         for i in 0..n {
             out.push(std::ptr::read_unaligned(src.add(i)));
-        }
-        out
-    }
-}
-
-unsafe fn read_u16_aligned_z(src: *const u16, len: i32) -> Vec<u16> {
-    let mut v = read_u16_aligned(src, len);
-    v.push(0);
-    v
-}
-
-unsafe fn read_u8_counted(src: *const c_char, len: i32) -> Vec<u8> {
-    if src.is_null() || len == 0 {
-        return Vec::new();
-    }
-    const MAX_BYTES: usize = 64 * 1024 * 1024;
-    if len < 0 {
-        read_ansi_bytes_z(src as *const u8, MAX_BYTES)
-    } else {
-        let n = (len as usize).min(MAX_BYTES);
-        let mut out = Vec::with_capacity(n);
-        for i in 0..n {
-            out.push(std::ptr::read_unaligned((src as *const u8).add(i)));
         }
         out
     }
@@ -240,6 +455,9 @@ unsafe fn write_u16_icu(
         }
         if needed < cap {
             std::ptr::write_unaligned(dst.add(units.len()), 0u16);
+            if *err == U_STRING_NOT_TERMINATED_WARNING {
+                *err = U_ZERO_ERROR;
+            }
         } else {
             *err = U_STRING_NOT_TERMINATED_WARNING;
         }
@@ -273,6 +491,9 @@ unsafe fn write_cstr_icu(
         }
         if needed < cap {
             std::ptr::write_unaligned((dst as *mut u8).add(bytes.len()), 0u8);
+            if *err == U_STRING_NOT_TERMINATED_WARNING {
+                *err = U_ZERO_ERROR;
+            }
         } else {
             *err = U_STRING_NOT_TERMINATED_WARNING;
         }
@@ -293,37 +514,6 @@ unsafe fn copy_host_u16_to_guest(dst: *mut u16, cap: i32, host: &[u16], written:
     }
     if count < cap_u && count < host.len() {
         std::ptr::write_unaligned(dst.add(count), host[count]);
-    }
-}
-
-unsafe fn copy_host_u8_to_guest(dst: *mut c_char, cap: i32, host: &[u8], written: i32) {
-    if dst.is_null() || cap <= 0 {
-        return;
-    }
-    let cap_u = cap as usize;
-    let count = (written.max(0) as usize).min(cap_u).min(host.len());
-    if count > 0 {
-        std::ptr::copy_nonoverlapping(host.as_ptr(), dst as *mut u8, count);
-    }
-    if count < cap_u && count < host.len() {
-        std::ptr::write_unaligned((dst as *mut u8).add(count), host[count]);
-    }
-}
-
-fn cstring_or_null(s: Option<String>) -> Option<CString> {
-    s.map(|v| {
-        CString::new(v.clone()).unwrap_or_else(|_| {
-            let clean: Vec<u8> = v.bytes().filter(|&b| b != 0).collect();
-            CString::new(clean).unwrap_or_default()
-        })
-    })
-}
-
-unsafe fn read_opt_cstr(p: *const c_char) -> Option<CString> {
-    if p.is_null() {
-        None
-    } else {
-        cstring_or_null(Some(read_ansi_z(p as *const u8, 65536)))
     }
 }
 
@@ -394,7 +584,11 @@ fn compute_fallback_boundaries(kind: i32, text: &[u16]) -> Vec<i32> {
 enum BreakHandle {
     Native {
         ptr: *mut c_void,
-        _pinned_text: Vec<u16>,
+        // Native clones retain references to the same provider and binary rules.
+        _pinned_text: std::sync::Arc<Vec<u16>>,
+        _pinned_binary: Option<std::sync::Arc<Vec<u64>>>,
+        _pinned_utext: Option<regex::TextPin>,
+        adopted: bool,
     },
     Fallback {
         kind: i32,
@@ -448,37 +642,28 @@ mod ucal_now_wrap {
 use ucal_now_wrap::ucal_get_now_impl;
 
 unsafe extern "win64" fn ucal_get_millis_impl(cal: *const c_void, status: *mut i32) -> f64 {
-    let mut err = read_err(status);
-    if u_failure(err) {
-        return 0.0;
-    }
-    let Some(f) = icu_sym!(
-        "ucal_getMillis",
-        unsafe extern "C" fn(*const c_void, *mut i32) -> f64
-    ) else {
-        write_err(status, U_UNSUPPORTED_ERROR);
-        return 0.0;
-    };
-    let r = f(cal, &mut err);
-    write_err(status, err);
-    r
+    with_status(status, 0.0, |err| {
+        require(valid_calendar(cal))?;
+        let f = icu_sym!(
+            "ucal_getMillis",
+            unsafe extern "C" fn(*const c_void, *mut i32) -> f64
+        )
+        .ok_or(U_UNSUPPORTED_ERROR)?;
+        Ok(f(cal, err))
+    })
 }
 crate::win64_bridge!(fn ucal_get_millis_impl(*const c_void, *mut i32) -> f64);
 
 unsafe extern "win64" fn ucal_set_millis_impl(cal: *mut c_void, date: f64, status: *mut i32) {
-    let mut err = read_err(status);
-    if u_failure(err) {
-        return;
-    }
-    let Some(f) = icu_sym!(
-        "ucal_setMillis",
-        unsafe extern "C" fn(*mut c_void, f64, *mut i32)
-    ) else {
-        write_err(status, U_UNSUPPORTED_ERROR);
-        return;
-    };
-    f(cal, date, &mut err);
-    write_err(status, err);
+    with_status(status, (), |err| {
+        require(owned_calendar(cal))?;
+        let f = icu_sym!(
+            "ucal_setMillis",
+            unsafe extern "C" fn(*mut c_void, f64, *mut i32)
+        )
+        .ok_or(U_UNSUPPORTED_ERROR)?;
+        Ok(f(cal, date, err))
+    })
 }
 crate::win64_bridge!(fn ucal_set_millis_impl(*mut c_void, f64, *mut i32) -> ());
 
@@ -486,20 +671,15 @@ unsafe extern "win64" fn ucal_get_gregorian_change_impl(
     cal: *const c_void,
     status: *mut i32,
 ) -> f64 {
-    let mut err = read_err(status);
-    if u_failure(err) {
-        return 0.0;
-    }
-    let Some(f) = icu_sym!(
-        "ucal_getGregorianChange",
-        unsafe extern "C" fn(*const c_void, *mut i32) -> f64
-    ) else {
-        write_err(status, U_UNSUPPORTED_ERROR);
-        return 0.0;
-    };
-    let r = f(cal, &mut err);
-    write_err(status, err);
-    r
+    with_status(status, 0.0, |err| {
+        require(valid_calendar(cal))?;
+        let f = icu_sym!(
+            "ucal_getGregorianChange",
+            unsafe extern "C" fn(*const c_void, *mut i32) -> f64
+        )
+        .ok_or(U_UNSUPPORTED_ERROR)?;
+        Ok(f(cal, err))
+    })
 }
 crate::win64_bridge!(fn ucal_get_gregorian_change_impl(*const c_void, *mut i32) -> f64);
 
@@ -508,19 +688,15 @@ unsafe extern "win64" fn ucal_set_gregorian_change_impl(
     date: f64,
     status: *mut i32,
 ) {
-    let mut err = read_err(status);
-    if u_failure(err) {
-        return;
-    }
-    let Some(f) = icu_sym!(
-        "ucal_setGregorianChange",
-        unsafe extern "C" fn(*mut c_void, f64, *mut i32)
-    ) else {
-        write_err(status, U_UNSUPPORTED_ERROR);
-        return;
-    };
-    f(cal, date, &mut err);
-    write_err(status, err);
+    with_status(status, (), |err| {
+        require(owned_calendar(cal))?;
+        let f = icu_sym!(
+            "ucal_setGregorianChange",
+            unsafe extern "C" fn(*mut c_void, f64, *mut i32)
+        )
+        .ok_or(U_UNSUPPORTED_ERROR)?;
+        Ok(f(cal, date, err))
+    })
 }
 crate::win64_bridge!(fn ucal_set_gregorian_change_impl(*mut c_void, f64, *mut i32) -> ());
 
@@ -529,20 +705,15 @@ unsafe extern "win64" fn ucal_is_weekend_impl(
     date: f64,
     status: *mut i32,
 ) -> i8 {
-    let mut err = read_err(status);
-    if u_failure(err) {
-        return 0;
-    }
-    let Some(f) = icu_sym!(
-        "ucal_isWeekend",
-        unsafe extern "C" fn(*const c_void, f64, *mut i32) -> i8
-    ) else {
-        write_err(status, U_UNSUPPORTED_ERROR);
-        return 0;
-    };
-    let r = f(cal, date, &mut err);
-    write_err(status, err);
-    r
+    with_status(status, 0, |err| {
+        require(valid_calendar(cal))?;
+        let f = icu_sym!(
+            "ucal_isWeekend",
+            unsafe extern "C" fn(*const c_void, f64, *mut i32) -> i8
+        )
+        .ok_or(U_UNSUPPORTED_ERROR)?;
+        Ok(f(cal, date, err))
+    })
 }
 crate::win64_bridge!(fn ucal_is_weekend_impl(*const c_void, f64, *mut i32) -> i8);
 
@@ -552,20 +723,15 @@ unsafe extern "win64" fn ucal_get_field_difference_impl(
     field: i32,
     status: *mut i32,
 ) -> i32 {
-    let mut err = read_err(status);
-    if u_failure(err) {
-        return 0;
-    }
-    let Some(f) = icu_sym!(
-        "ucal_getFieldDifference",
-        unsafe extern "C" fn(*mut c_void, f64, i32, *mut i32) -> i32
-    ) else {
-        write_err(status, U_UNSUPPORTED_ERROR);
-        return 0;
-    };
-    let r = f(cal, target, field, &mut err);
-    write_err(status, err);
-    r
+    with_status(status, 0, |err| {
+        require(owned_calendar(cal) && (0..dates::UCAL_FIELD_COUNT).contains(&field))?;
+        let f = icu_sym!(
+            "ucal_getFieldDifference",
+            unsafe extern "C" fn(*mut c_void, f64, i32, *mut i32) -> i32
+        )
+        .ok_or(U_UNSUPPORTED_ERROR)?;
+        Ok(f(cal, target, field, err))
+    })
 }
 crate::win64_bridge!(fn ucal_get_field_difference_impl(*mut c_void, f64, i32, *mut i32) -> i32);
 
@@ -577,40 +743,27 @@ unsafe extern "win64" fn udat_format_impl(
     position: *mut UFieldPosition,
     status: *mut i32,
 ) -> i32 {
-    let mut err = read_err(status);
-    if u_failure(err) {
-        return 0;
-    }
-    let Some(f) = icu_sym!(
-        "udat_format",
-        unsafe extern "C" fn(*const c_void, f64, *mut u16, i32, *mut UFieldPosition, *mut i32) -> i32
-    ) else {
-        write_err(status, U_UNSUPPORTED_ERROR);
-        return 0;
-    };
-    let mut local_pos = if position.is_null() {
-        UFieldPosition::default()
-    } else {
-        std::ptr::read_unaligned(position)
-    };
-    let pos_ptr = if position.is_null() {
-        std::ptr::null_mut()
-    } else {
-        &mut local_pos
-    };
-    let mut host = vec![0u16; result_len.max(0) as usize];
-    let pass_out = if result.is_null() || result_len <= 0 {
-        std::ptr::null_mut()
-    } else {
-        host.as_mut_ptr()
-    };
-    let n = f(format, date, pass_out, result_len, pos_ptr, &mut err);
-    copy_host_u16_to_guest(result, result_len, &host, n);
-    if !position.is_null() {
-        std::ptr::write_unaligned(position, local_pos);
-    }
-    write_err(status, err);
-    n
+    with_status(status, -1, |err| {
+        require(valid_date(format))?;
+        optional_output(position)?;
+        let format_value = icu_sym!(
+            "udat_format",
+            unsafe extern "C" fn(
+                *const c_void,
+                f64,
+                *mut u16,
+                i32,
+                *mut UFieldPosition,
+                *mut i32,
+            ) -> i32
+        )
+        .ok_or(U_UNSUPPORTED_ERROR)?;
+        dates::output(result, result_len, |out| {
+            dates::field_position(position, |field| {
+                format_value(format, date, out, result_len, field, err)
+            })
+        })
+    })
 }
 crate::win64_bridge!(
     fn udat_format_impl(*const c_void, f64, *mut u16, i32, *mut UFieldPosition, *mut i32) -> i32
@@ -623,39 +776,17 @@ unsafe extern "win64" fn udat_parse_impl(
     parse_pos: *mut i32,
     status: *mut i32,
 ) -> f64 {
-    let mut err = read_err(status);
-    if u_failure(err) {
-        return 0.0;
-    }
-    let Some(f) = icu_sym!(
-        "udat_parse",
-        unsafe extern "C" fn(*const c_void, *const u16, i32, *mut i32, *mut i32) -> f64
-    ) else {
-        write_err(status, U_UNSUPPORTED_ERROR);
-        return 0.0;
-    };
-    let aligned = read_u16_aligned_z(text, text_len);
-    let pass_text = if text.is_null() {
-        std::ptr::null()
-    } else {
-        aligned.as_ptr()
-    };
-    let mut local_pos = if parse_pos.is_null() {
-        0
-    } else {
-        std::ptr::read_unaligned(parse_pos)
-    };
-    let pos_ptr = if parse_pos.is_null() {
-        std::ptr::null_mut()
-    } else {
-        &mut local_pos
-    };
-    let r = f(format, pass_text, text_len, pos_ptr, &mut err);
-    if !parse_pos.is_null() {
-        std::ptr::write_unaligned(parse_pos, local_pos);
-    }
-    write_err(status, err);
-    r
+    with_status(status, 0.0, |err| {
+        require(valid_date(format))?;
+        let parse = icu_sym!(
+            "udat_parse",
+            unsafe extern "C" fn(*const c_void, *const u16, i32, *mut i32, *mut i32) -> f64
+        )
+        .ok_or(U_UNSUPPORTED_ERROR)?;
+        dates::parse_text(text, text_len, parse_pos, |units, length, position| {
+            parse(format, units, length, position, err)
+        })
+    })
 }
 crate::win64_bridge!(fn udat_parse_impl(*const c_void, *const u16, i32, *mut i32, *mut i32) -> f64);
 
@@ -663,20 +794,15 @@ unsafe extern "win64" fn udat_get_2digit_year_start_impl(
     fmt: *const c_void,
     status: *mut i32,
 ) -> f64 {
-    let mut err = read_err(status);
-    if u_failure(err) {
-        return 0.0;
-    }
-    let Some(f) = icu_sym!(
-        "udat_get2DigitYearStart",
-        unsafe extern "C" fn(*const c_void, *mut i32) -> f64
-    ) else {
-        write_err(status, U_UNSUPPORTED_ERROR);
-        return 0.0;
-    };
-    let r = f(fmt, &mut err);
-    write_err(status, err);
-    r
+    with_status(status, 0.0, |err| {
+        require(valid_date(fmt))?;
+        let f = icu_sym!(
+            "udat_get2DigitYearStart",
+            unsafe extern "C" fn(*const c_void, *mut i32) -> f64
+        )
+        .ok_or(U_UNSUPPORTED_ERROR)?;
+        Ok(f(fmt, err))
+    })
 }
 crate::win64_bridge!(fn udat_get_2digit_year_start_impl(*const c_void, *mut i32) -> f64);
 
@@ -685,19 +811,15 @@ unsafe extern "win64" fn udat_set_2digit_year_start_impl(
     d: f64,
     status: *mut i32,
 ) {
-    let mut err = read_err(status);
-    if u_failure(err) {
-        return;
-    }
-    let Some(f) = icu_sym!(
-        "udat_set2DigitYearStart",
-        unsafe extern "C" fn(*mut c_void, f64, *mut i32)
-    ) else {
-        write_err(status, U_UNSUPPORTED_ERROR);
-        return;
-    };
-    f(fmt, d, &mut err);
-    write_err(status, err);
+    with_status(status, (), |err| {
+        require(valid_date(fmt))?;
+        let f = icu_sym!(
+            "udat_set2DigitYearStart",
+            unsafe extern "C" fn(*mut c_void, f64, *mut i32)
+        )
+        .ok_or(U_UNSUPPORTED_ERROR)?;
+        Ok(f(fmt, d, err))
+    })
 }
 crate::win64_bridge!(fn udat_set_2digit_year_start_impl(*mut c_void, f64, *mut i32) -> ());
 
@@ -709,43 +831,20 @@ unsafe extern "win64" fn unum_format_double_impl(
     pos: *mut UFieldPosition,
     status: *mut i32,
 ) -> i32 {
-    let mut err = read_err(status);
-    if u_failure(err) {
-        return 0;
-    }
-    let Some(f) = icu_sym!(
-        "unum_formatDouble",
-        unsafe extern "C" fn(*const c_void, f64, *mut u16, i32, *mut UFieldPosition, *mut i32) -> i32
-    ) else {
-        let s = format!("{number}");
-        let u: Vec<u16> = s.encode_utf16().collect();
-        let n = write_u16_icu(result, result_len, &u, &mut err);
-        write_err(status, err);
-        return n;
-    };
-    let mut local_pos = if pos.is_null() {
-        UFieldPosition::default()
-    } else {
-        std::ptr::read_unaligned(pos)
-    };
-    let pos_ptr = if pos.is_null() {
-        std::ptr::null_mut()
-    } else {
-        &mut local_pos
-    };
-    let mut host = vec![0u16; result_len.max(0) as usize];
-    let pass_out = if result.is_null() || result_len <= 0 {
-        std::ptr::null_mut()
-    } else {
-        host.as_mut_ptr()
-    };
-    let n = f(fmt, number, pass_out, result_len, pos_ptr, &mut err);
-    copy_host_u16_to_guest(result, result_len, &host, n);
-    if !pos.is_null() {
-        std::ptr::write_unaligned(pos, local_pos);
-    }
-    write_err(status, err);
-    n
+    with_status(status, -1, |err| {
+        require(valid_number(fmt))?;
+        optional_output(pos)?;
+        let format_value = icu_sym!(
+            "unum_formatDouble",
+            unsafe extern "C" fn(*const c_void, f64, *mut u16, i32, *mut UFieldPosition, *mut i32) -> i32
+        )
+        .ok_or(U_UNSUPPORTED_ERROR)?;
+        dates::output(result, result_len, |out| {
+            dates::field_position(pos, |field| {
+                format_value(fmt, number, out, result_len, field, err)
+            })
+        })
+    })
 }
 crate::win64_bridge!(
     fn unum_format_double_impl(*const c_void, f64, *mut u16, i32, *mut UFieldPosition, *mut i32) -> i32
@@ -760,54 +859,21 @@ unsafe extern "win64" fn unum_format_double_currency_impl(
     pos: *mut UFieldPosition,
     status: *mut i32,
 ) -> i32 {
-    let mut err = read_err(status);
-    if u_failure(err) {
-        return 0;
-    }
-    let Some(f) = icu_sym!(
-        "unum_formatDoubleCurrency",
-        unsafe extern "C" fn(
-            *const c_void,
-            f64,
-            *mut u16,
-            *mut u16,
-            i32,
-            *mut UFieldPosition,
-            *mut i32,
-        ) -> i32
-    ) else {
-        write_err(status, U_UNSUPPORTED_ERROR);
-        return 0;
-    };
-    let mut aligned_cur = read_u16_aligned_z(currency, -1);
-    let cur_ptr = if currency.is_null() {
-        std::ptr::null_mut()
-    } else {
-        aligned_cur.as_mut_ptr()
-    };
-    let mut local_pos = if pos.is_null() {
-        UFieldPosition::default()
-    } else {
-        std::ptr::read_unaligned(pos)
-    };
-    let pos_ptr = if pos.is_null() {
-        std::ptr::null_mut()
-    } else {
-        &mut local_pos
-    };
-    let mut host = vec![0u16; result_len.max(0) as usize];
-    let pass_out = if result.is_null() || result_len <= 0 {
-        std::ptr::null_mut()
-    } else {
-        host.as_mut_ptr()
-    };
-    let n = f(fmt, number, cur_ptr, pass_out, result_len, pos_ptr, &mut err);
-    copy_host_u16_to_guest(result, result_len, &host, n);
-    if !pos.is_null() {
-        std::ptr::write_unaligned(pos, local_pos);
-    }
-    write_err(status, err);
-    n
+    with_status(status, -1, |err| {
+        require(valid_number(fmt))?;
+        optional_output(pos)?;
+        let mut iso = numbers::iso_code(currency)?;
+        let format_value = icu_sym!(
+            "unum_formatDoubleCurrency",
+            unsafe extern "C" fn(*const c_void, f64, *mut u16, *mut u16, i32, *mut UFieldPosition, *mut i32) -> i32
+        )
+        .ok_or(U_UNSUPPORTED_ERROR)?;
+        dates::output(result, result_len, |out| {
+            dates::field_position(pos, |field| {
+                format_value(fmt, number, iso.as_mut_ptr(), out, result_len, field, err)
+            })
+        })
+    })
 }
 crate::win64_bridge!(
     fn unum_format_double_currency_impl(
@@ -828,45 +894,17 @@ unsafe extern "win64" fn unum_parse_double_impl(
     parse_pos: *mut i32,
     status: *mut i32,
 ) -> f64 {
-    let mut err = read_err(status);
-    if u_failure(err) {
-        return 0.0;
-    }
-    let aligned = read_u16_aligned_z(text, text_len);
-    let Some(f) = icu_sym!(
-        "unum_parseDouble",
-        unsafe extern "C" fn(*const c_void, *const u16, i32, *mut i32, *mut i32) -> f64
-    ) else {
-        let s = String::from_utf16_lossy(&aligned[..aligned.len().saturating_sub(1)]);
-        return match s.trim().parse::<f64>() {
-            Ok(v) => v,
-            Err(_) => {
-                write_err(status, U_PARSE_ERROR);
-                0.0
-            }
-        };
-    };
-    let pass_text = if text.is_null() {
-        std::ptr::null()
-    } else {
-        aligned.as_ptr()
-    };
-    let mut local_pos = if parse_pos.is_null() {
-        0
-    } else {
-        std::ptr::read_unaligned(parse_pos)
-    };
-    let pos_ptr = if parse_pos.is_null() {
-        std::ptr::null_mut()
-    } else {
-        &mut local_pos
-    };
-    let r = f(fmt, pass_text, text_len, pos_ptr, &mut err);
-    if !parse_pos.is_null() {
-        std::ptr::write_unaligned(parse_pos, local_pos);
-    }
-    write_err(status, err);
-    r
+    with_status(status, 0.0, |err| {
+        require(valid_number(fmt))?;
+        let parse = icu_sym!(
+            "unum_parseDouble",
+            unsafe extern "C" fn(*const c_void, *const u16, i32, *mut i32, *mut i32) -> f64
+        )
+        .ok_or(U_UNSUPPORTED_ERROR)?;
+        numbers::parse_number(text, text_len, parse_pos, |units, length, position| {
+            parse(fmt, units, length, position, err)
+        })
+    })
 }
 crate::win64_bridge!(
     fn unum_parse_double_impl(*const c_void, *const u16, i32, *mut i32, *mut i32) -> f64
@@ -880,56 +918,33 @@ unsafe extern "win64" fn unum_parse_double_currency_impl(
     currency: *mut u16,
     status: *mut i32,
 ) -> f64 {
-    let mut err = read_err(status);
-    if u_failure(err) {
-        return 0.0;
-    }
-    let Some(f) = icu_sym!(
-        "unum_parseDoubleCurrency",
-        unsafe extern "C" fn(*const c_void, *const u16, i32, *mut i32, *mut u16, *mut i32) -> f64
-    ) else {
-        write_err(status, U_UNSUPPORTED_ERROR);
-        return 0.0;
-    };
-    let aligned = read_u16_aligned_z(text, text_len);
-    let pass_text = if text.is_null() {
-        std::ptr::null()
-    } else {
-        aligned.as_ptr()
-    };
-    let mut local_pos = if parse_pos.is_null() {
-        0
-    } else {
-        std::ptr::read_unaligned(parse_pos)
-    };
-    let pos_ptr = if parse_pos.is_null() {
-        std::ptr::null_mut()
-    } else {
-        &mut local_pos
-    };
-    let mut cur_buf = [0u16; 8];
-    let cur_ptr = if currency.is_null() {
-        std::ptr::null_mut()
-    } else {
-        cur_buf.as_mut_ptr()
-    };
-    let r = f(fmt, pass_text, text_len, pos_ptr, cur_ptr, &mut err);
-    if !parse_pos.is_null() {
-        std::ptr::write_unaligned(parse_pos, local_pos);
-    }
-    if !currency.is_null() {
-        for (i, &u) in cur_buf[..4].iter().enumerate() {
-            std::ptr::write_unaligned(currency.add(i), u);
+    with_status(status, 0.0, |err| {
+        require(valid_number(fmt))?;
+        output(currency, 4)?;
+        let parse = icu_sym!(
+            "unum_parseDoubleCurrency",
+            unsafe extern "C" fn(*const c_void, *const u16, i32, *mut i32, *mut u16, *mut i32) -> f64
+        )
+        .ok_or(U_UNSUPPORTED_ERROR)?;
+        let mut iso = [0u16; 4];
+        let result = numbers::parse_number(text, text_len, parse_pos, |units, length, position| {
+            parse(fmt, units, length, position, iso.as_mut_ptr(), err)
+        })?;
+        let count = if u_failure(*err) { 1 } else { 4 };
+        for (i, &unit) in iso[..count].iter().enumerate() {
+            currency.add(i).write_unaligned(unit);
         }
-    }
-    write_err(status, err);
-    r
+        Ok(result)
+    })
 }
 crate::win64_bridge!(
     fn unum_parse_double_currency_impl(*const c_void, *const u16, i32, *mut i32, *mut u16, *mut i32) -> f64
 );
 
 unsafe extern "win64" fn unum_get_double_attribute_impl(fmt: *const c_void, attr: i32) -> f64 {
+    if !valid_number(fmt) {
+        return -1.0;
+    }
     let Some(f) = icu_sym!(
         "unum_getDoubleAttribute",
         unsafe extern "C" fn(*const c_void, i32) -> f64
@@ -945,6 +960,9 @@ unsafe extern "win64" fn unum_set_double_attribute_impl(
     attr: i32,
     new_val: f64,
 ) {
+    if !owned_number(fmt) {
+        return;
+    }
     if let Some(f) = icu_sym!(
         "unum_setDoubleAttribute",
         unsafe extern "C" fn(*mut c_void, i32, f64)
@@ -955,6 +973,79 @@ unsafe extern "win64" fn unum_set_double_attribute_impl(
 crate::win64_bridge!(fn unum_set_double_attribute_impl(*mut c_void, i32, f64) -> ());
 
 pub static EXTRA_EXPORTS: &[crate::Export] = &[
+    // ICU leaf bridges
+    crate::Export {
+        name: "udat_formatForFields",
+        ptr: crate::Ptr(crate::bridge_entry!(udat_formatForFields)),
+    },
+    crate::Export {
+        name: "udtitvfmt_format",
+        ptr: crate::Ptr(crate::bridge_entry!(udtitvfmt_format)),
+    },
+    crate::Export {
+        name: "udtitvfmt_formatToResult",
+        ptr: crate::Ptr(crate::bridge_entry!(udtitvfmt_formatToResult)),
+    },
+    crate::Export {
+        name: "ureldatefmt_format",
+        ptr: crate::Ptr(crate::bridge_entry!(ureldatefmt_format)),
+    },
+    crate::Export {
+        name: "ureldatefmt_formatNumeric",
+        ptr: crate::Ptr(crate::bridge_entry!(ureldatefmt_formatNumeric)),
+    },
+    crate::Export {
+        name: "ureldatefmt_formatNumericToResult",
+        ptr: crate::Ptr(crate::bridge_entry!(ureldatefmt_formatNumericToResult)),
+    },
+    crate::Export {
+        name: "ureldatefmt_formatToResult",
+        ptr: crate::Ptr(crate::bridge_entry!(ureldatefmt_formatToResult)),
+    },
+    crate::Export {
+        name: "ucurr_countCurrencies",
+        ptr: crate::Ptr(crate::bridge_entry!(ucurr_countCurrencies)),
+    },
+    crate::Export {
+        name: "ucurr_forLocaleAndDate",
+        ptr: crate::Ptr(crate::bridge_entry!(ucurr_forLocaleAndDate)),
+    },
+    crate::Export {
+        name: "ucurr_getRoundingIncrement",
+        ptr: crate::Ptr(crate::bridge_entry!(ucurr_getRoundingIncrement)),
+    },
+    crate::Export {
+        name: "ucurr_getRoundingIncrementForUsage",
+        ptr: crate::Ptr(crate::bridge_entry!(ucurr_getRoundingIncrementForUsage)),
+    },
+    crate::Export {
+        name: "ucurr_isAvailable",
+        ptr: crate::Ptr(crate::bridge_entry!(ucurr_isAvailable)),
+    },
+    crate::Export {
+        name: "ufmt_getDate",
+        ptr: crate::Ptr(crate::bridge_entry!(ufmt_getDate)),
+    },
+    crate::Export {
+        name: "ufmt_getDouble",
+        ptr: crate::Ptr(crate::bridge_entry!(ufmt_getDouble)),
+    },
+    crate::Export {
+        name: "unum_formatDoubleForFields",
+        ptr: crate::Ptr(crate::bridge_entry!(unum_formatDoubleForFields)),
+    },
+    crate::Export {
+        name: "unumf_formatDouble",
+        ptr: crate::Ptr(crate::bridge_entry!(unumf_formatDouble)),
+    },
+    crate::Export {
+        name: "unumrf_formatDoubleRange",
+        ptr: crate::Ptr(crate::bridge_entry!(unumrf_formatDoubleRange)),
+    },
+    crate::Export {
+        name: "uplrules_select",
+        ptr: crate::Ptr(crate::bridge_entry!(uplrules_select)),
+    },
     crate::Export {
         name: "u_getNumericValue",
         ptr: crate::Ptr(crate::bridge_entry!(u_get_numeric_value_impl)),
@@ -1544,69 +1635,19 @@ pub unsafe extern "win64" fn u_strHasMoreChar32Than(s: *const u16, len: i32, num
 }
 
 pub unsafe extern "win64" fn u_uastrcpy(dst: *mut u16, src: *const c_char) -> *mut u16 {
-    if dst.is_null() || src.is_null() {
-        return dst;
-    }
-    let mut i = 0usize;
-    loop {
-        let b = std::ptr::read_unaligned((src as *const u8).add(i));
-        std::ptr::write_unaligned(dst.add(i), b as u16);
-        if b == 0 {
-            break;
-        }
-        i += 1;
-    }
-    dst
+    conversion::u_uastrcpy(dst, src)
 }
 
 pub unsafe extern "win64" fn u_uastrncpy(dst: *mut u16, src: *const c_char, n: i32) -> *mut u16 {
-    if dst.is_null() || src.is_null() || n <= 0 {
-        return dst;
-    }
-    for i in 0..n as usize {
-        let b = std::ptr::read_unaligned((src as *const u8).add(i));
-        std::ptr::write_unaligned(dst.add(i), b as u16);
-        if b == 0 {
-            for j in (i + 1)..n as usize {
-                std::ptr::write_unaligned(dst.add(j), 0u16);
-            }
-            break;
-        }
-    }
-    dst
+    conversion::u_uastrncpy(dst, src, n)
 }
 
 pub unsafe extern "win64" fn u_austrcpy(dst: *mut c_char, src: *const u16) -> *mut c_char {
-    if dst.is_null() || src.is_null() {
-        return dst;
-    }
-    let mut i = 0usize;
-    loop {
-        let u = std::ptr::read_unaligned(src.add(i));
-        std::ptr::write_unaligned((dst as *mut u8).add(i), (u & 0xFF) as u8);
-        if u == 0 {
-            break;
-        }
-        i += 1;
-    }
-    dst
+    conversion::u_austrcpy(dst, src)
 }
 
 pub unsafe extern "win64" fn u_austrncpy(dst: *mut c_char, src: *const u16, n: i32) -> *mut c_char {
-    if dst.is_null() || src.is_null() || n <= 0 {
-        return dst;
-    }
-    for i in 0..n as usize {
-        let u = std::ptr::read_unaligned(src.add(i));
-        std::ptr::write_unaligned((dst as *mut u8).add(i), (u & 0xFF) as u8);
-        if u == 0 {
-            for j in (i + 1)..n as usize {
-                std::ptr::write_unaligned((dst as *mut u8).add(j), 0u8);
-            }
-            break;
-        }
-    }
-    dst
+    conversion::u_austrncpy(dst, src, n)
 }
 
 pub unsafe extern "win64" fn u_charsToUChars(cs: *const c_char, us: *mut u16, length: i32) {
@@ -1711,6 +1752,52 @@ pub unsafe extern "win64" fn u_memrchr32(s: *const u16, c: i32, count: i32) -> *
 // Case conversion & UTF-8 / UTF-16 / UTF-32 transcoding
 // ---------------------------------------------------------------------------
 
+// See Wine 12.0-rc2 libs/icucommon/ustrcase.cpp and
+// ustr_titlecase_brkiter.cpp (IBM and others, Unicode, Inc. and others,
+// Unicode-DFS-2016). A short overlapping conversion must leave the input
+// intact. Non-overlap preserves whatever prefix the ICU mapper produced.
+unsafe fn case_output(
+    dest: *mut u16,
+    capacity: i32,
+    src: *const u16,
+    len: i32,
+    err: &mut i32,
+    map: impl FnOnce(*mut u16, &mut i32) -> i32,
+) -> Result<i32, i32> {
+    dates::output(dest, capacity, |out| {
+        let n = map(out, err);
+        if (u_failure(*err) || n > capacity)
+            && overlapping_wide(src, len as usize, dest, capacity as usize)
+        {
+            std::ptr::copy_nonoverlapping(dest.cast::<u8>(), out.cast(), capacity as usize * 2);
+        }
+        n
+    })
+}
+
+type MapCase = unsafe extern "C" fn(*mut u16, i32, *const u16, i32, *const c_char, *mut i32) -> i32;
+
+unsafe fn map_case(
+    dest: *mut u16,
+    cap: i32,
+    src: *const u16,
+    len: i32,
+    locale: *const c_char,
+    status: *mut i32,
+    map: Option<MapCase>,
+) -> i32 {
+    with_status(status, 0, |err| {
+        let map = map.ok_or(U_UNSUPPORTED_ERROR)?;
+        require(!src.is_null())?;
+        let loc = locale::optional_locale(locale)?;
+        let text = dates::input(src, len)?;
+        let n = (text.len() - 1) as i32;
+        case_output(dest, cap, src, n, err, |out, err| {
+            map(out, cap, text.as_ptr(), n, loc, err)
+        })
+    })
+}
+
 pub unsafe extern "win64" fn u_strToUpper(
     dest: *mut u16,
     dest_cap: i32,
@@ -1719,41 +1806,15 @@ pub unsafe extern "win64" fn u_strToUpper(
     locale: *const c_char,
     status: *mut i32,
 ) -> i32 {
-    let mut err = read_err(status);
-    if u_failure(err) {
-        return 0;
-    }
-    let aligned = read_u16_aligned(src, src_len);
-    if let Some(f) = icu_sym!(
-        "u_strToUpper",
-        unsafe extern "C" fn(*mut u16, i32, *const u16, i32, *const c_char, *mut i32) -> i32
-    ) {
-        let loc = read_opt_cstr(locale);
-        let mut host = vec![0u16; dest_cap.max(0) as usize];
-        let out_ptr = if dest.is_null() || dest_cap <= 0 {
-            std::ptr::null_mut()
-        } else {
-            host.as_mut_ptr()
-        };
-        let n = f(
-            out_ptr,
-            dest_cap,
-            aligned.as_ptr(),
-            aligned.len() as i32,
-            loc.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
-            &mut err,
-        );
-        copy_host_u16_to_guest(dest, dest_cap, &host, n);
-        write_err(status, err);
-        return n;
-    }
-    let out: Vec<u16> = String::from_utf16_lossy(&aligned)
-        .to_uppercase()
-        .encode_utf16()
-        .collect();
-    let n = write_u16_icu(dest, dest_cap, &out, &mut err);
-    write_err(status, err);
-    n
+    map_case(
+        dest,
+        dest_cap,
+        src,
+        src_len,
+        locale,
+        status,
+        icu_sym!("u_strToUpper", MapCase),
+    )
 }
 
 pub unsafe extern "win64" fn u_strToLower(
@@ -1764,41 +1825,49 @@ pub unsafe extern "win64" fn u_strToLower(
     locale: *const c_char,
     status: *mut i32,
 ) -> i32 {
-    let mut err = read_err(status);
-    if u_failure(err) {
-        return 0;
+    map_case(
+        dest,
+        dest_cap,
+        src,
+        src_len,
+        locale,
+        status,
+        icu_sym!("u_strToLower", MapCase),
+    )
+}
+
+// The title APIs temporarily attach a C++ UnicodeString to a supplied
+// iterator. Its wrapper is stack-local in ustr_titlecase_brkiter.cpp.
+// Keeping only the UTF-16 allocation alive is insufficient for a subsequent
+// ubrk_last or clone. Rebind the same pinned source through the C text API
+// and restore the final position reached by ustrcase_internalToTitle.
+struct TitleBreak {
+    bind: unsafe extern "C" fn(*mut c_void, *const u16, i32, *mut i32),
+    last: unsafe extern "C" fn(*mut c_void) -> i32,
+}
+
+impl TitleBreak {
+    fn resolve() -> Result<Self, i32> {
+        Ok(Self {
+            bind: icu_sym!(
+                "ubrk_setText",
+                unsafe extern "C" fn(*mut c_void, *const u16, i32, *mut i32)
+            )
+            .ok_or(U_UNSUPPORTED_ERROR)?,
+            last: icu_sym!("ubrk_last", unsafe extern "C" fn(*mut c_void) -> i32)
+                .ok_or(U_UNSUPPORTED_ERROR)?,
+        })
     }
-    let aligned = read_u16_aligned(src, src_len);
-    if let Some(f) = icu_sym!(
-        "u_strToLower",
-        unsafe extern "C" fn(*mut u16, i32, *const u16, i32, *const c_char, *mut i32) -> i32
-    ) {
-        let loc = read_opt_cstr(locale);
-        let mut host = vec![0u16; dest_cap.max(0) as usize];
-        let out_ptr = if dest.is_null() || dest_cap <= 0 {
-            std::ptr::null_mut()
-        } else {
-            host.as_mut_ptr()
-        };
-        let n = f(
-            out_ptr,
-            dest_cap,
-            aligned.as_ptr(),
-            aligned.len() as i32,
-            loc.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
-            &mut err,
-        );
-        copy_host_u16_to_guest(dest, dest_cap, &host, n);
-        write_err(status, err);
-        return n;
+
+    unsafe fn rebind(&self, iter: *mut c_void, text: *const u16, n: i32) -> Result<(), i32> {
+        let mut err = 0;
+        (self.bind)(iter, text, n, &mut err);
+        if u_failure(err) {
+            return Err(err);
+        }
+        (self.last)(iter);
+        Ok(())
     }
-    let out: Vec<u16> = String::from_utf16_lossy(&aligned)
-        .to_lowercase()
-        .encode_utf16()
-        .collect();
-    let n = write_u16_icu(dest, dest_cap, &out, &mut err);
-    write_err(status, err);
-    n
 }
 
 pub unsafe extern "win64" fn u_strToTitle(
@@ -1810,64 +1879,46 @@ pub unsafe extern "win64" fn u_strToTitle(
     locale: *const c_char,
     status: *mut i32,
 ) -> i32 {
-    let mut err = read_err(status);
-    if u_failure(err) {
-        return 0;
-    }
-    let aligned = read_u16_aligned(src, src_len);
-    if let Some(f) = icu_sym!(
-        "u_strToTitle",
-        unsafe extern "C" fn(
-            *mut u16,
-            i32,
-            *const u16,
-            i32,
-            *mut c_void,
-            *const c_char,
-            *mut i32,
-        ) -> i32
-    ) {
-        let loc = read_opt_cstr(locale);
-        let mut host = vec![0u16; dest_cap.max(0) as usize];
-        let out_ptr = if dest.is_null() || dest_cap <= 0 {
-            std::ptr::null_mut()
-        } else {
-            host.as_mut_ptr()
-        };
-        let n = f(
-            out_ptr,
-            dest_cap,
-            aligned.as_ptr(),
-            aligned.len() as i32,
-            title_iter,
-            loc.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
-            &mut err,
-        );
-        copy_host_u16_to_guest(dest, dest_cap, &host, n);
-        write_err(status, err);
-        return n;
-    }
-    let mut out_s = String::new();
-    let mut cap_next = true;
-    for ch in String::from_utf16_lossy(&aligned).chars() {
-        if ch.is_alphabetic() {
-            if cap_next {
-                out_s.extend(ch.to_uppercase());
-                cap_next = false;
-            } else {
-                out_s.extend(ch.to_lowercase());
-            }
-        } else {
-            out_s.push(ch);
-            if ch.is_whitespace() {
-                cap_next = true;
-            }
+    with_status(status, 0, |err| {
+        let map = icu_sym!(
+            "u_strToTitle",
+            unsafe extern "C" fn(
+                *mut u16,
+                i32,
+                *const u16,
+                i32,
+                *mut c_void,
+                *const c_char,
+                *mut i32,
+            ) -> i32
+        )
+        .ok_or(U_UNSUPPORTED_ERROR)?;
+        require(!src.is_null())?;
+        let loc = locale::optional_locale(locale)?;
+        let text = dates::input(src, src_len)?;
+        let n = (text.len() - 1) as i32;
+        let run = |out, err: &mut i32| map(out, dest_cap, text.as_ptr(), n, title_iter, loc, err);
+        if title_iter.is_null() {
+            return case_output(dest, dest_cap, src, n, err, run);
         }
-    }
-    let out: Vec<u16> = out_s.encode_utf16().collect();
-    let n = write_u16_icu(dest, dest_cap, &out, &mut err);
-    write_err(status, err);
-    n
+        let mut registry = ubrk_registry().lock().unwrap_or_else(|e| e.into_inner());
+        let Some(BreakHandle::Native {
+            _pinned_text,
+            _pinned_utext,
+            ..
+        }) = registry.get_mut(&(title_iter as usize))
+        else {
+            return Err(U_ILLEGAL_ARGUMENT_ERROR);
+        };
+        // The supplied break iterator is repositioned on the new text
+        // before titlecasing, even for a short destination or preflight.
+        let rebinder = TitleBreak::resolve()?;
+        let result = case_output(dest, dest_cap, src, n, err, run)?;
+        rebinder.rebind(title_iter, text.as_ptr(), n)?;
+        *_pinned_text = std::sync::Arc::new(text);
+        *_pinned_utext = None;
+        Ok(result)
+    })
 }
 
 pub unsafe extern "win64" fn u_strFoldCase(
@@ -1878,40 +1929,19 @@ pub unsafe extern "win64" fn u_strFoldCase(
     options: u32,
     status: *mut i32,
 ) -> i32 {
-    let mut err = read_err(status);
-    if u_failure(err) {
-        return 0;
-    }
-    let aligned = read_u16_aligned(src, src_len);
-    if let Some(f) = icu_sym!(
-        "u_strFoldCase",
-        unsafe extern "C" fn(*mut u16, i32, *const u16, i32, u32, *mut i32) -> i32
-    ) {
-        let mut host = vec![0u16; dest_cap.max(0) as usize];
-        let out_ptr = if dest.is_null() || dest_cap <= 0 {
-            std::ptr::null_mut()
-        } else {
-            host.as_mut_ptr()
-        };
-        let n = f(
-            out_ptr,
-            dest_cap,
-            aligned.as_ptr(),
-            aligned.len() as i32,
-            options,
-            &mut err,
-        );
-        copy_host_u16_to_guest(dest, dest_cap, &host, n);
-        write_err(status, err);
-        return n;
-    }
-    let out: Vec<u16> = String::from_utf16_lossy(&aligned)
-        .to_lowercase()
-        .encode_utf16()
-        .collect();
-    let n = write_u16_icu(dest, dest_cap, &out, &mut err);
-    write_err(status, err);
-    n
+    with_status(status, 0, |err| {
+        let fold = icu_sym!(
+            "u_strFoldCase",
+            unsafe extern "C" fn(*mut u16, i32, *const u16, i32, u32, *mut i32) -> i32
+        )
+        .ok_or(U_UNSUPPORTED_ERROR)?;
+        require(!src.is_null())?;
+        let text = dates::input(src, src_len)?;
+        let n = (text.len() - 1) as i32;
+        case_output(dest, dest_cap, src, n, err, |out, err| {
+            fold(out, dest_cap, text.as_ptr(), n, options, err)
+        })
+    })
 }
 
 // Streaming transcoding. Count the whole result even when the destination is
@@ -2785,6 +2815,22 @@ pub unsafe extern "win64" fn u_getIntPropertyValue(c: i32, which: i32) -> i32 {
     0
 }
 
+// Width and grapheme boundaries have no reliable scalar-only fallback.
+// Callers fitting text into a fixed number of display cells must be able
+// to distinguish missing host support from a legitimate zero property.
+pub(super) fn has_console_layout() -> bool {
+    icu_sym!("u_charType", unsafe extern "C" fn(i32) -> i8).is_some()
+        && icu_sym!("u_getIntPropertyValue", unsafe extern "C" fn(i32, i32) -> i32).is_some()
+        && icu_sym!("u_hasBinaryProperty", unsafe extern "C" fn(i32, i32) -> i8).is_some()
+        && icu_sym!(
+            "ubrk_open",
+            unsafe extern "C" fn(i32, *const c_char, *const u16, i32, *mut i32) -> *mut c_void
+        )
+        .is_some()
+        && icu_sym!("ubrk_isBoundary", unsafe extern "C" fn(*mut c_void, i32) -> i8).is_some()
+        && icu_sym!("ubrk_preceding", unsafe extern "C" fn(*mut c_void, i32) -> i32).is_some()
+}
+
 // Property aliases and integer maps. The names and value domains are data
 // from the same Unicode version that supplies u_getIntPropertyValue.
 fn property_limits(which: i32) -> (i32, i32) {
@@ -2974,6 +3020,9 @@ struct PropertyFilter {
 
 unsafe extern "C" fn filter_property(data: *const c_void, value: u32) -> u32 {
     let guest = data.cast::<PropertyFilter>().read_unaligned();
+    if !valid_callback(guest.callback) {
+        return value;
+    }
     crate::call_guest8(
         guest.callback,
         guest.context as u64,
@@ -2996,7 +3045,11 @@ pub unsafe extern "win64" fn ucpmap_getRange(
     context: *const c_void,
     value: *mut u32,
 ) -> i32 {
-    if !(0..=0x10ffff).contains(&start) || property_of_map(map).is_none() {
+    if !(0..=0x10ffff).contains(&start)
+        || property_of_map(map).is_none()
+        || (filter != 0 && !valid_callback(filter))
+        || optional_output(value).is_err()
+    {
         return -1;
     }
     type Filter = unsafe extern "C" fn(*const c_void, u32) -> u32;
@@ -3029,6 +3082,9 @@ pub unsafe extern "win64" fn ucpmap_getRange(
         &mut result,
     );
     if end >= start && !value.is_null() {
+        if !text_span(value, 1, true) {
+            return -1;
+        }
         value.write_unaligned(result);
     }
     end
@@ -3039,7 +3095,7 @@ pub unsafe extern "win64" fn ucpmap_getRange(
 // Check each mapped region, including a final unaligned unit that straddles
 // a guard page. A readable VM mapping can extend past a guest heap block.
 // As with VirtualQuery the caller must keep its mapping alive during the call.
-unsafe fn text_span<T>(src: *const T, count: usize, write: bool) -> bool {
+pub(super) unsafe fn text_span<T>(src: *const T, count: usize, write: bool) -> bool {
     if count == 0 {
         return true;
     }
@@ -3053,7 +3109,65 @@ unsafe fn text_span<T>(src: *const T, count: usize, write: bool) -> bool {
         && crate::heap::size(src.cast_mut().cast()).is_none_or(|size| bytes <= size)
 }
 
-unsafe fn checked_terminated_len<T: Copy + Default + PartialEq>(
+// Guest code can be backed by a non-executable host mapping. The installed
+// dispatcher resolves those VAs. In native-only use, call_guest8 invokes the
+// supplied address directly and requires an executable host page.
+pub(super) fn valid_callback(address: usize) -> bool {
+    address != 0
+        && !crate::is_unregistered_host_text(address)
+        && (crate::has_guest_dispatcher()
+            || crate::kernel32::memory::query(address)
+                .is_some_and(|region| region.protect & 0xf0 != 0))
+}
+
+// Stage unaligned status on the host stack. Positive errors are sticky,
+// negative warnings must reach the native API, and on a prior failure we
+// must not even inspect the other guest pointers.
+unsafe fn with_status<T>(
+    status: *mut i32,
+    failure: T,
+    perform: impl FnOnce(&mut i32) -> Result<T, i32>,
+) -> T {
+    let mut err = read_err(status);
+    if u_failure(err) {
+        return failure;
+    }
+    let value = perform(&mut err).unwrap_or_else(|code| {
+        err = code;
+        failure
+    });
+    write_err(status, err);
+    value
+}
+
+fn require(valid: bool) -> Result<(), i32> {
+    valid.then_some(()).ok_or(U_ILLEGAL_ARGUMENT_ERROR)
+}
+
+unsafe fn output<T>(ptr: *mut T, capacity: i32) -> Result<(), i32> {
+    require(capacity >= 0 && text_span(ptr, capacity as usize, true))
+}
+
+unsafe fn optional_output<T>(ptr: *mut T) -> Result<(), i32> {
+    require(ptr.is_null() || text_span(ptr, 1, true))
+}
+
+// A few ICU lookups return the original key on a miss. Validate it in
+// place so those results keep the caller's lifetime and pointer identity.
+unsafe fn required_name(ptr: *const c_char) -> Result<*const c_char, i32> {
+    checked_text_len(ptr, -1)?;
+    Ok(ptr)
+}
+
+unsafe fn optional_name(ptr: *const c_char) -> Result<*const c_char, i32> {
+    if ptr.is_null() {
+        Ok(ptr)
+    } else {
+        required_name(ptr)
+    }
+}
+
+pub(super) unsafe fn checked_terminated_len<T: Copy + Default + PartialEq>(
     src: *const T,
     max: usize,
 ) -> Result<usize, i32> {
@@ -3087,7 +3201,7 @@ unsafe fn checked_terminated_len<T: Copy + Default + PartialEq>(
     Ok(limit)
 }
 
-unsafe fn checked_text_len<T: Copy + Default + PartialEq>(
+pub(super) unsafe fn checked_text_len<T: Copy + Default + PartialEq>(
     src: *const T,
     len: i32,
 ) -> Result<usize, i32> {
@@ -3122,7 +3236,7 @@ unsafe fn checked_text_input<T: Copy + Default + PartialEq>(
     Ok(aligned)
 }
 
-unsafe fn checked_wide_input(src: *const u16, len: i32) -> Result<Vec<u16>, i32> {
+pub(super) unsafe fn checked_wide_input(src: *const u16, len: i32) -> Result<Vec<u16>, i32> {
     checked_text_input(src, len)
 }
 
@@ -3272,7 +3386,7 @@ pub unsafe extern "win64" fn ublock_getCode(c: i32) -> i32 {
 }
 
 pub unsafe extern "win64" fn u_enumCharTypes(callback: usize, context: *const c_void) {
-    if callback == 0 {
+    if !valid_callback(callback) {
         return;
     }
     // Each callback receives one maximal half-open range. Stop immediately
@@ -3286,6 +3400,9 @@ pub unsafe extern "win64" fn u_enumCharTypes(callback: usize, context: *const c_
             -1
         };
         if value != category {
+            if !valid_callback(callback) {
+                return;
+            }
             let more = crate::call_guest8(
                 callback,
                 context as u64,
@@ -3381,6 +3498,9 @@ unsafe extern "C" fn visit_icu_name(
     length: i32,
 ) -> i8 {
     let guest = data.cast::<NameEnumeration>().read_unaligned();
+    if !valid_callback(guest.callback) {
+        return 0;
+    }
     crate::call_guest8(
         guest.callback,
         guest.context as u64,
@@ -3406,7 +3526,7 @@ pub unsafe extern "win64" fn u_enumCharNames(
     if status.is_null() || u_failure(err) {
         return;
     }
-    if callback == 0 || name_choice >= 4 {
+    if !valid_callback(callback) || !(0..4).contains(&name_choice) {
         write_err(status, U_ILLEGAL_ARGUMENT_ERROR);
         return;
     }
@@ -3466,7 +3586,7 @@ pub unsafe extern "win64" fn u_getDataVersion(version: *mut u8, status: *mut i32
     if status.is_null() || u_failure(err) {
         return;
     }
-    if version.is_null() {
+    if !text_span(version, 4, true) {
         write_err(status, U_ILLEGAL_ARGUMENT_ERROR);
         return;
     }
@@ -3654,6 +3774,7 @@ struct UnicodeSetEntry {
     _identity: Box<u8>,
     elements: SetElements,
     frozen: bool,
+    borrowed: bool,
     property: Option<i32>,
     pattern: Option<(Vec<u16>, u32)>,
 }
@@ -3678,6 +3799,7 @@ fn register_unicode_set(elements: SetElements, frozen: bool, property: Option<i3
             _identity: identity,
             elements,
             frozen,
+            borrowed: false,
             property,
             pattern: None,
         },
@@ -3710,7 +3832,7 @@ pub unsafe extern "win64" fn uset_openEmpty() -> *mut c_void {
 pub unsafe extern "win64" fn uset_close(set: *mut c_void) {
     let mut sets = unicode_sets().lock().unwrap_or_else(|e| e.into_inner());
     let key = set as usize;
-    if sets.get(&key).is_some_and(|entry| entry.property.is_none()) {
+    if sets.get(&key).is_some_and(|entry| !entry.borrowed && entry.property.is_none()) {
         sets.remove(&key);
     }
 }
@@ -5341,7 +5463,7 @@ unsafe extern "win64" fn iter_restore<const MODE: u8>(
 }
 
 unsafe fn init_iterator<const MODE: u8>(p: *mut UCharIterator, s: *const c_void, length: i32) {
-    if p.is_null() {
+    if !text_span(p, 1, true) {
         return;
     }
     let callbacks = [
@@ -5412,13 +5534,14 @@ pub unsafe extern "win64" fn uiter_setUTF8(
 // Consumers must also work with guest-provided iterators. Only access their
 // documented callback slots, always using the guest dispatch and EH barrier.
 unsafe fn iterator_callback(iter: *const UCharIterator, slot: usize) -> usize {
-    if iter.is_null() {
+    if slot >= 10 || !text_span(iter, 1, false) {
         return 0;
     }
-    std::ptr::addr_of!((*iter).callbacks)
+    let address = std::ptr::addr_of!((*iter).callbacks)
         .cast::<usize>()
         .add(slot)
-        .read_unaligned()
+        .read_unaligned();
+    if valid_callback(address) { address } else { 0 }
 }
 
 unsafe fn iterator_call(iter: *mut UCharIterator, slot: usize) -> i32 {
@@ -5819,7 +5942,7 @@ pub unsafe extern "win64" fn u_unescapeAt(
     length: i32,
     context: *mut c_void,
 ) -> i32 {
-    if char_at == 0 || offset.is_null() || length <= 0 {
+    if !valid_callback(char_at) || !text_span(offset, 1, true) || length <= 0 {
         return -1;
     }
     let start = offset.read_unaligned();
@@ -5827,10 +5950,13 @@ pub unsafe extern "win64" fn u_unescapeAt(
         return -1;
     }
     let at = |i: usize| {
-        (i < length as usize)
+        (i < length as usize && valid_callback(char_at))
             .then(|| crate::call_guest8(char_at, i as u64, context as u64, 0, 0, 0, 0, 0, 0) as u16)
     };
     if let Some((cp, end)) = unescape_one(at, start as usize) {
+        if !text_span(offset, 1, true) {
+            return -1;
+        }
         offset.write_unaligned(end as i32);
         cp
     } else {
@@ -5995,40 +6121,34 @@ pub unsafe extern "win64" fn u_versionToString(version: *const u8, text: *mut c_
 }
 
 pub unsafe extern "win64" fn u_getVersion(version_array: *mut u8) {
-    if version_array.is_null() {
-        return;
+    if text_span(version_array, 4, true) {
+        if let Some(get) = icu_sym!("u_getVersion", unsafe extern "C" fn(*mut u8)) {
+            get(version_array);
+        }
     }
-    let mut v = [70u8, 1, 0, 0];
-    if let Some(f) = icu_sym!("u_getVersion", unsafe extern "C" fn(*mut u8)) {
-        f(v.as_mut_ptr());
-    }
-    std::ptr::copy_nonoverlapping(v.as_ptr(), version_array, 4);
 }
 
 pub unsafe extern "win64" fn u_getUnicodeVersion(version_array: *mut u8) {
-    if version_array.is_null() {
-        return;
+    if text_span(version_array, 4, true) {
+        if let Some(get) = icu_sym!("u_getUnicodeVersion", unsafe extern "C" fn(*mut u8)) {
+            get(version_array);
+        }
     }
-    let mut v = [14u8, 0, 0, 0];
-    if let Some(f) = icu_sym!("u_getUnicodeVersion", unsafe extern "C" fn(*mut u8)) {
-        f(v.as_mut_ptr());
-    }
-    std::ptr::copy_nonoverlapping(v.as_ptr(), version_array, 4);
 }
 
 pub unsafe extern "win64" fn u_init(status: *mut i32) {
-    let mut err = read_err(status);
-    if u_failure(err) {
-        return;
-    }
-    if let Some(f) = icu_sym!("u_init", unsafe extern "C" fn(*mut i32)) {
-        f(&mut err);
-    }
-    write_err(status, err);
+    with_status(status, (), |err| {
+        let init = icu_sym!("u_init", unsafe extern "C" fn(*mut i32))
+            .ok_or(U_UNSUPPORTED_ERROR)?;
+        init(err);
+        Ok(())
+    })
 }
 
 pub unsafe extern "win64" fn u_cleanup() {
-    // No-op against process-shared Apple libicucore to avoid invalidating host state.
+    // As an OS component (Wine 12.0-rc2 libs/icucommon/Makefile.in and
+    // ucln_cmn.cpp, ICU_DATA_DIR_WINDOWS), public cleanup preserves all
+    // settings. Never unload the process-shared Apple ICU data here.
 }
 
 pub unsafe extern "win64" fn u_setMemoryFunctions(
@@ -6038,121 +6158,64 @@ pub unsafe extern "win64" fn u_setMemoryFunctions(
     f: usize,
     status: *mut i32,
 ) {
-    let err = read_err(status);
-    if u_failure(err) {
-        return;
-    }
-    if a == 0 || r == 0 || f == 0 {
-        write_err(status, U_ILLEGAL_ARGUMENT_ERROR);
-    }
+    with_status(status, (), |_| {
+        require(a != 0 && r != 0 && f != 0)?;
+        // Unlike the bundled ICU allocator in libs/icucommon/cmemory.cpp,
+        // Apple's allocator also services host clients. Never install guest
+        // callbacks process-wide or claim that they service ICU allocations.
+        log::warn!(
+            "icu.dll!u_setMemoryFunctions cannot install guest allocators in shared libicucore"
+        );
+        Err(U_UNSUPPORTED_ERROR)
+    });
 }
 
 // ---------------------------------------------------------------------------
 // Locale APIs (`uloc_*`)
 // ---------------------------------------------------------------------------
 
-fn fallback_parse_locale(loc: &str) -> (String, String, String, String) {
-    let base = loc.split('@').next().unwrap_or(loc).trim();
-    if base.is_empty() || base.eq_ignore_ascii_case("root") {
-        return (String::new(), String::new(), String::new(), String::new());
-    }
-    let norm = base.replace('-', "_");
-    let parts: Vec<&str> = norm.split('_').collect();
-    let lang = parts.first().copied().unwrap_or("").to_ascii_lowercase();
-    let p1 = parts.get(1).copied().unwrap_or("");
-    if p1.len() == 4 && p1.bytes().all(|b| b.is_ascii_alphabetic()) {
-        let mut sc = String::with_capacity(4);
-        for (i, ch) in p1.chars().enumerate() {
-            sc.push(if i == 0 {
-                ch.to_ascii_uppercase()
-            } else {
-                ch.to_ascii_lowercase()
-            });
-        }
-        let country = parts.get(2).copied().unwrap_or("").to_ascii_uppercase();
-        let variant = if parts.len() > 3 {
-            parts[3..].join("_").to_ascii_uppercase()
-        } else {
-            String::new()
-        };
-        (lang, sc, country, variant)
-    } else {
-        let country = p1.to_ascii_uppercase();
-        let variant = if parts.len() > 2 {
-            parts[2..].join("_").to_ascii_uppercase()
-        } else {
-            String::new()
-        };
-        (lang, String::new(), country, variant)
-    }
-}
-
 pub unsafe extern "win64" fn uloc_getDefault() -> *const c_char {
-    if let Some(f) = icu_sym!("uloc_getDefault", unsafe extern "C" fn() -> *const c_char) {
-        let p = f();
-        if !p.is_null() {
-            return p;
+    if let Ok(id) = locale::optional_locale(std::ptr::null()) {
+        if !id.is_null() {
+            return id;
         }
     }
-    b"en_US\0".as_ptr() as *const c_char
+    icu_sym!("uloc_getDefault", unsafe extern "C" fn() -> *const c_char)
+        .map_or(std::ptr::null(), |get| get())
 }
 
 pub unsafe extern "win64" fn uloc_setDefault(new_default: *const c_char, status: *mut i32) {
-    let mut err = read_err(status);
-    if u_failure(err) {
-        return;
-    }
-    if let Some(f) = icu_sym!(
-        "uloc_setDefault",
-        unsafe extern "C" fn(*const c_char, *mut i32)
-    ) {
-        let loc = read_opt_cstr(new_default);
-        f(
-            loc.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
-            &mut err,
-        );
-    }
-    write_err(status, err);
+    with_status(status, (), |_| locale::set_default_locale(new_default));
 }
 
-unsafe fn call_uloc_str_fn(
-    sym_fn: Option<unsafe extern "C" fn(*const c_char, *mut c_char, i32, *mut i32) -> i32>,
-    locale_id: *const c_char,
-    out: *mut c_char,
-    out_cap: i32,
+type LocaleText = unsafe extern "C" fn(*const c_char, *mut c_char, i32, *mut i32) -> i32;
+
+// Input and output may alias, e.g. uloc_getParent(id, id, ...). Snapshot
+// only the terminated input. The output is byte-aligned by definition, so
+// the native operation can write exactly the bytes its ICU contract allows,
+// including partial prefixes and missing terminators on exact fits.
+unsafe fn locale_input(ptr: *const c_char) -> Result<Vec<c_char>, i32> {
+    let mut input = checked_text_input(ptr, -1)?;
+    input
+        .try_reserve(1)
+        .map_err(|_| U_MEMORY_ALLOCATION_ERROR)?;
+    input.push(0);
+    Ok(input)
+}
+
+unsafe fn locale_transform(
+    op: Option<LocaleText>,
+    id: *const c_char,
+    dest: *mut c_char,
+    cap: i32,
     status: *mut i32,
-    fallback: impl FnOnce(&str) -> String,
 ) -> i32 {
-    let mut err = read_err(status);
-    if u_failure(err) {
-        return 0;
-    }
-    let loc = read_opt_cstr(locale_id);
-    if let Some(f) = sym_fn {
-        let mut host = vec![0u8; out_cap.max(0) as usize];
-        let pass_out = if out.is_null() || out_cap <= 0 {
-            std::ptr::null_mut()
-        } else {
-            host.as_mut_ptr() as *mut c_char
-        };
-        let n = f(
-            loc.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
-            pass_out,
-            out_cap,
-            &mut err,
-        );
-        copy_host_u8_to_guest(out, out_cap, &host, n);
-        write_err(status, err);
-        return n;
-    }
-    let s = loc
-        .as_ref()
-        .map(|c| c.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "en_US".to_string());
-    let res = fallback(&s);
-    let n = write_cstr_icu(out, out_cap, res.as_bytes(), &mut err);
-    write_err(status, err);
-    n
+    with_status(status, 0, |err| {
+        let op = op.ok_or(U_UNSUPPORTED_ERROR)?;
+        output(dest, cap)?;
+        let input = locale_input(if id.is_null() { uloc_getDefault() } else { id })?;
+        Ok(op(input.as_ptr(), dest, cap, err))
+    })
 }
 
 pub unsafe extern "win64" fn uloc_getName(
@@ -6161,24 +6224,13 @@ pub unsafe extern "win64" fn uloc_getName(
     name_cap: i32,
     status: *mut i32,
 ) -> i32 {
-    let f = icu_sym!(
-        "uloc_getName",
-        unsafe extern "C" fn(*const c_char, *mut c_char, i32, *mut i32) -> i32
-    );
-    call_uloc_str_fn(f, locale_id, name, name_cap, status, |s| {
-        let (l, sc, c, v) = fallback_parse_locale(s);
-        let mut parts = vec![l];
-        if !sc.is_empty() {
-            parts.push(sc);
-        }
-        if !c.is_empty() {
-            parts.push(c);
-        }
-        if !v.is_empty() {
-            parts.push(v);
-        }
-        parts.into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join("_")
-    })
+    locale_transform(
+        icu_sym!("uloc_getName", LocaleText),
+        locale_id,
+        name,
+        name_cap,
+        status,
+    )
 }
 
 pub unsafe extern "win64" fn uloc_canonicalize(
@@ -6187,24 +6239,13 @@ pub unsafe extern "win64" fn uloc_canonicalize(
     name_cap: i32,
     status: *mut i32,
 ) -> i32 {
-    let f = icu_sym!(
-        "uloc_canonicalize",
-        unsafe extern "C" fn(*const c_char, *mut c_char, i32, *mut i32) -> i32
-    );
-    call_uloc_str_fn(f, locale_id, name, name_cap, status, |s| {
-        let (l, sc, c, v) = fallback_parse_locale(s);
-        let mut parts = vec![l];
-        if !sc.is_empty() {
-            parts.push(sc);
-        }
-        if !c.is_empty() {
-            parts.push(c);
-        }
-        if !v.is_empty() {
-            parts.push(v);
-        }
-        parts.into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join("_")
-    })
+    locale_transform(
+        icu_sym!("uloc_canonicalize", LocaleText),
+        locale_id,
+        name,
+        name_cap,
+        status,
+    )
 }
 
 pub unsafe extern "win64" fn uloc_getBaseName(
@@ -6213,13 +6254,13 @@ pub unsafe extern "win64" fn uloc_getBaseName(
     name_cap: i32,
     status: *mut i32,
 ) -> i32 {
-    let f = icu_sym!(
-        "uloc_getBaseName",
-        unsafe extern "C" fn(*const c_char, *mut c_char, i32, *mut i32) -> i32
-    );
-    call_uloc_str_fn(f, locale_id, name, name_cap, status, |s| {
-        s.split('@').next().unwrap_or(s).replace('-', "_")
-    })
+    locale_transform(
+        icu_sym!("uloc_getBaseName", LocaleText),
+        locale_id,
+        name,
+        name_cap,
+        status,
+    )
 }
 
 pub unsafe extern "win64" fn uloc_getLanguage(
@@ -6228,13 +6269,13 @@ pub unsafe extern "win64" fn uloc_getLanguage(
     cap: i32,
     status: *mut i32,
 ) -> i32 {
-    let f = icu_sym!(
-        "uloc_getLanguage",
-        unsafe extern "C" fn(*const c_char, *mut c_char, i32, *mut i32) -> i32
-    );
-    call_uloc_str_fn(f, locale_id, language, cap, status, |s| {
-        fallback_parse_locale(s).0
-    })
+    locale_transform(
+        icu_sym!("uloc_getLanguage", LocaleText),
+        locale_id,
+        language,
+        cap,
+        status,
+    )
 }
 
 pub unsafe extern "win64" fn uloc_getScript(
@@ -6243,13 +6284,13 @@ pub unsafe extern "win64" fn uloc_getScript(
     cap: i32,
     status: *mut i32,
 ) -> i32 {
-    let f = icu_sym!(
-        "uloc_getScript",
-        unsafe extern "C" fn(*const c_char, *mut c_char, i32, *mut i32) -> i32
-    );
-    call_uloc_str_fn(f, locale_id, script, cap, status, |s| {
-        fallback_parse_locale(s).1
-    })
+    locale_transform(
+        icu_sym!("uloc_getScript", LocaleText),
+        locale_id,
+        script,
+        cap,
+        status,
+    )
 }
 
 pub unsafe extern "win64" fn uloc_getCountry(
@@ -6258,13 +6299,13 @@ pub unsafe extern "win64" fn uloc_getCountry(
     cap: i32,
     status: *mut i32,
 ) -> i32 {
-    let f = icu_sym!(
-        "uloc_getCountry",
-        unsafe extern "C" fn(*const c_char, *mut c_char, i32, *mut i32) -> i32
-    );
-    call_uloc_str_fn(f, locale_id, country, cap, status, |s| {
-        fallback_parse_locale(s).2
-    })
+    locale_transform(
+        icu_sym!("uloc_getCountry", LocaleText),
+        locale_id,
+        country,
+        cap,
+        status,
+    )
 }
 
 pub unsafe extern "win64" fn uloc_getVariant(
@@ -6273,13 +6314,13 @@ pub unsafe extern "win64" fn uloc_getVariant(
     cap: i32,
     status: *mut i32,
 ) -> i32 {
-    let f = icu_sym!(
-        "uloc_getVariant",
-        unsafe extern "C" fn(*const c_char, *mut c_char, i32, *mut i32) -> i32
-    );
-    call_uloc_str_fn(f, locale_id, variant, cap, status, |s| {
-        fallback_parse_locale(s).3
-    })
+    locale_transform(
+        icu_sym!("uloc_getVariant", LocaleText),
+        locale_id,
+        variant,
+        cap,
+        status,
+    )
 }
 
 pub unsafe extern "win64" fn uloc_getParent(
@@ -6288,17 +6329,13 @@ pub unsafe extern "win64" fn uloc_getParent(
     cap: i32,
     status: *mut i32,
 ) -> i32 {
-    let f = icu_sym!(
-        "uloc_getParent",
-        unsafe extern "C" fn(*const c_char, *mut c_char, i32, *mut i32) -> i32
-    );
-    call_uloc_str_fn(f, locale_id, parent, cap, status, |s| {
-        let norm = s.replace('-', "_");
-        match norm.rfind('_') {
-            Some(pos) => norm[..pos].to_string(),
-            None => String::new(),
-        }
-    })
+    locale_transform(
+        icu_sym!("uloc_getParent", LocaleText),
+        locale_id,
+        parent,
+        cap,
+        status,
+    )
 }
 
 pub unsafe extern "win64" fn uloc_toLanguageTag(
@@ -6308,39 +6345,17 @@ pub unsafe extern "win64" fn uloc_toLanguageTag(
     strict: i8,
     status: *mut i32,
 ) -> i32 {
-    let mut err = read_err(status);
-    if u_failure(err) {
-        return 0;
-    }
-    let loc = read_opt_cstr(locale_id);
-    if let Some(f) = icu_sym!(
-        "uloc_toLanguageTag",
-        unsafe extern "C" fn(*const c_char, *mut c_char, i32, i8, *mut i32) -> i32
-    ) {
-        let mut host = vec![0u8; cap.max(0) as usize];
-        let pass_out = if langtag.is_null() || cap <= 0 {
-            std::ptr::null_mut()
-        } else {
-            host.as_mut_ptr() as *mut c_char
-        };
-        let n = f(
-            loc.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
-            pass_out,
-            cap,
-            strict,
-            &mut err,
-        );
-        copy_host_u8_to_guest(langtag, cap, &host, n);
-        write_err(status, err);
-        return n;
-    }
-    let s = loc
-        .as_ref()
-        .map(|c| c.to_string_lossy().replace('_', "-"))
-        .unwrap_or_else(|| "en-US".to_string());
-    let n = write_cstr_icu(langtag, cap, s.as_bytes(), &mut err);
-    write_err(status, err);
-    n
+    with_status(status, 0, |err| {
+        let convert = icu_sym!(
+            "uloc_toLanguageTag",
+            unsafe extern "C" fn(*const c_char, *mut c_char, i32, i8, *mut i32) -> i32
+        )
+        .ok_or(U_UNSUPPORTED_ERROR)?;
+        output(langtag, cap)?;
+        // Both tag converters require a source (uloc_tag.cpp).
+        let input = locale_input(locale_id)?;
+        Ok(convert(input.as_ptr(), langtag, cap, strict, err))
+    })
 }
 
 pub unsafe extern "win64" fn uloc_forLanguageTag(
@@ -6350,82 +6365,48 @@ pub unsafe extern "win64" fn uloc_forLanguageTag(
     parsed_len: *mut i32,
     status: *mut i32,
 ) -> i32 {
-    let mut err = read_err(status);
-    if u_failure(err) {
-        return 0;
-    }
-    let tag = read_opt_cstr(langtag);
-    if let Some(f) = icu_sym!(
-        "uloc_forLanguageTag",
-        unsafe extern "C" fn(*const c_char, *mut c_char, i32, *mut i32, *mut i32) -> i32
-    ) {
-        let mut host = vec![0u8; cap.max(0) as usize];
-        let pass_out = if locale_id.is_null() || cap <= 0 {
-            std::ptr::null_mut()
-        } else {
-            host.as_mut_ptr() as *mut c_char
-        };
-        let mut local_parsed = 0i32;
-        let parsed_ptr = if parsed_len.is_null() {
-            std::ptr::null_mut()
-        } else {
-            &mut local_parsed
-        };
-        let n = f(
-            tag.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
-            pass_out,
-            cap,
-            parsed_ptr,
-            &mut err,
-        );
-        copy_host_u8_to_guest(locale_id, cap, &host, n);
-        if !parsed_len.is_null() {
-            std::ptr::write_unaligned(parsed_len, local_parsed);
+    with_status(status, 0, |err| {
+        let convert = icu_sym!(
+            "uloc_forLanguageTag",
+            unsafe extern "C" fn(*const c_char, *mut c_char, i32, *mut i32, *mut i32) -> i32
+        )
+        .ok_or(U_UNSUPPORTED_ERROR)?;
+        output(locale_id, cap)?;
+        optional_output(parsed_len)?;
+        let input = locale_input(langtag)?;
+        let mut parsed = -1;
+        let len = convert(input.as_ptr(), locale_id, cap, &mut parsed, err);
+        // Preflight and overflow still report the valid prefix length.
+        if parsed >= 0 && !parsed_len.is_null() {
+            parsed_len.write_unaligned(parsed);
         }
-        write_err(status, err);
-        return n;
+        Ok(len)
+    })
+}
+
+type LocaleCode = unsafe extern "C" fn(*const c_char) -> *const c_char;
+
+unsafe fn locale_iso3(op: Option<LocaleCode>, id: *const c_char) -> *const c_char {
+    if let (Some(op), Ok(id)) = (op, locale::optional_locale(id)) {
+        return op(id);
     }
-    let raw = tag
-        .as_ref()
-        .map(|c| c.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    if !parsed_len.is_null() {
-        std::ptr::write_unaligned(parsed_len, raw.len() as i32);
-    }
-    let res = raw.replace('-', "_");
-    let n = write_cstr_icu(locale_id, cap, res.as_bytes(), &mut err);
-    write_err(status, err);
-    n
+    c"".as_ptr()
 }
 
 pub unsafe extern "win64" fn uloc_getISO3Language(locale_id: *const c_char) -> *const c_char {
-    if let Some(f) = icu_sym!(
-        "uloc_getISO3Language",
-        unsafe extern "C" fn(*const c_char) -> *const c_char
-    ) {
-        let loc = read_opt_cstr(locale_id);
-        return f(loc.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()));
-    }
-    b"eng\0".as_ptr() as *const c_char
+    locale_iso3(icu_sym!("uloc_getISO3Language", LocaleCode), locale_id)
 }
 
 pub unsafe extern "win64" fn uloc_getISO3Country(locale_id: *const c_char) -> *const c_char {
-    if let Some(f) = icu_sym!(
-        "uloc_getISO3Country",
-        unsafe extern "C" fn(*const c_char) -> *const c_char
-    ) {
-        let loc = read_opt_cstr(locale_id);
-        return f(loc.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()));
-    }
-    b"USA\0".as_ptr() as *const c_char
+    locale_iso3(icu_sym!("uloc_getISO3Country", LocaleCode), locale_id)
 }
 
 pub unsafe extern "win64" fn uloc_getLCID(locale_id: *const c_char) -> u32 {
-    if let Some(f) = icu_sym!("uloc_getLCID", unsafe extern "C" fn(*const c_char) -> u32) {
-        let loc = read_opt_cstr(locale_id);
-        return f(loc.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()));
-    }
-    0x0409
+    // Incomplete and absent identifiers have no LCID (uloc.cpp).
+    let Ok(id) = required_name(locale_id) else {
+        return 0;
+    };
+    icu_sym!("uloc_getLCID", unsafe extern "C" fn(*const c_char) -> u32).map_or(0, |get| get(id))
 }
 
 pub unsafe extern "win64" fn uloc_getLocaleForLCID(
@@ -6434,65 +6415,41 @@ pub unsafe extern "win64" fn uloc_getLocaleForLCID(
     cap: i32,
     status: *mut i32,
 ) -> i32 {
-    let mut err = read_err(status);
-    if u_failure(err) {
-        return 0;
-    }
-    if let Some(f) = icu_sym!(
-        "uloc_getLocaleForLCID",
-        unsafe extern "C" fn(u32, *mut c_char, i32, *mut i32) -> i32
-    ) {
-        let mut host = vec![0u8; cap.max(0) as usize];
-        let pass_out = if locale.is_null() || cap <= 0 {
-            std::ptr::null_mut()
-        } else {
-            host.as_mut_ptr() as *mut c_char
-        };
-        let n = f(host_id, pass_out, cap, &mut err);
-        copy_host_u8_to_guest(locale, cap, &host, n);
-        write_err(status, err);
-        return n;
-    }
-    let s = if host_id == 0x0409 { "en_US" } else { "" };
-    let n = write_cstr_icu(locale, cap, s.as_bytes(), &mut err);
-    write_err(status, err);
-    n
+    with_status(status, 0, |err| {
+        let get = icu_sym!(
+            "uloc_getLocaleForLCID",
+            unsafe extern "C" fn(u32, *mut c_char, i32, *mut i32) -> i32
+        )
+        .ok_or(U_UNSUPPORTED_ERROR)?;
+        output(locale, cap)?;
+        Ok(get(host_id, locale, cap, err))
+    })
 }
 
 pub unsafe extern "win64" fn uloc_countAvailable() -> i32 {
-    if let Some(f) = icu_sym!("uloc_countAvailable", unsafe extern "C" fn() -> i32) {
-        return f();
-    }
-    1
+    icu_sym!("uloc_countAvailable", unsafe extern "C" fn() -> i32).map_or(0, |count| count())
 }
 
 pub unsafe extern "win64" fn uloc_getAvailable(n: i32) -> *const c_char {
-    if let Some(f) = icu_sym!(
+    if n < 0 || n >= uloc_countAvailable() {
+        return std::ptr::null();
+    }
+    icu_sym!(
         "uloc_getAvailable",
         unsafe extern "C" fn(i32) -> *const c_char
-    ) {
-        return f(n);
-    }
-    if n == 0 {
-        b"en_US\0".as_ptr() as *const c_char
-    } else {
-        std::ptr::null()
-    }
+    )
+    .map_or(std::ptr::null(), |get| get(n))
 }
 
 pub unsafe extern "win64" fn uloc_isRightToLeft(locale: *const c_char) -> i8 {
-    if let Some(f) = icu_sym!("uloc_isRightToLeft", unsafe extern "C" fn(*const c_char) -> i8) {
-        let loc = read_opt_cstr(locale);
-        return f(loc.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()));
-    }
-    let loc = read_opt_cstr(locale);
-    if let Some(c) = loc {
-        let l = fallback_parse_locale(&c.to_string_lossy()).0;
-        if matches!(l.as_str(), "ar" | "he" | "iw" | "fa" | "ur") {
-            return 1;
-        }
-    }
-    0
+    let Ok(id) = locale::optional_locale(locale) else {
+        return 0;
+    };
+    icu_sym!(
+        "uloc_isRightToLeft",
+        unsafe extern "C" fn(*const c_char) -> i8
+    )
+    .map_or(0, |is_rtl| is_rtl(id))
 }
 
 // ---------------------------------------------------------------------------
@@ -6500,71 +6457,39 @@ pub unsafe extern "win64" fn uloc_isRightToLeft(locale: *const c_char) -> i8 {
 // ---------------------------------------------------------------------------
 
 pub unsafe extern "win64" fn ucnv_open(name: *const c_char, status: *mut i32) -> *mut c_void {
-    let mut err = read_err(status);
-    if u_failure(err) {
-        return std::ptr::null_mut();
-    }
-    let Some(f) = icu_sym!(
-        "ucnv_open",
-        unsafe extern "C" fn(*const c_char, *mut i32) -> *mut c_void
-    ) else {
-        write_err(status, U_UNSUPPORTED_ERROR);
-        return std::ptr::null_mut();
-    };
-    let cname = read_opt_cstr(name);
-    let h = f(
-        cname.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
-        &mut err,
-    );
-    write_err(status, err);
-    h
+    conversion::ucnv_open(name, status)
 }
 
 pub unsafe extern "win64" fn ucnv_openU(name: *const u16, status: *mut i32) -> *mut c_void {
-    let mut err = read_err(status);
-    if u_failure(err) {
-        return std::ptr::null_mut();
-    }
-    let Some(f) = icu_sym!(
-        "ucnv_openU",
-        unsafe extern "C" fn(*const u16, *mut i32) -> *mut c_void
-    ) else {
-        write_err(status, U_UNSUPPORTED_ERROR);
-        return std::ptr::null_mut();
-    };
-    let aligned = read_u16_aligned_z(name, -1);
-    let pass = if name.is_null() {
-        std::ptr::null()
-    } else {
-        aligned.as_ptr()
-    };
-    let h = f(pass, &mut err);
-    write_err(status, err);
-    h
+    conversion::ucnv_openU(name, status)
 }
 
 pub unsafe extern "win64" fn ucnv_close(cnv: *mut c_void) {
-    if cnv.is_null() {
-        return;
-    }
-    if let Some(f) = icu_sym!("ucnv_close", unsafe extern "C" fn(*mut c_void)) {
-        f(cnv);
-    }
+    conversion::close_converter(cnv);
 }
 
 pub unsafe extern "win64" fn ucnv_reset(cnv: *mut c_void) {
+    let Some(_lease) = conversion::converter_lease(cnv) else {
+        return;
+    };
     if let Some(f) = icu_sym!("ucnv_reset", unsafe extern "C" fn(*mut c_void)) {
         f(cnv);
     }
 }
 
 pub unsafe extern "win64" fn ucnv_resetToUnicode(cnv: *mut c_void) {
+    let Some(_lease) = conversion::converter_lease(cnv) else {
+        return;
+    };
     if let Some(f) = icu_sym!("ucnv_resetToUnicode", unsafe extern "C" fn(*mut c_void)) {
         f(cnv);
     }
 }
 
 pub unsafe extern "win64" fn ucnv_resetFromUnicode(cnv: *mut c_void) {
+    let Some(_lease) = conversion::converter_lease(cnv) else {
+        return;
+    };
     if let Some(f) = icu_sym!("ucnv_resetFromUnicode", unsafe extern "C" fn(*mut c_void)) {
         f(cnv);
     }
@@ -6578,27 +6503,7 @@ pub unsafe extern "win64" fn ucnv_toUChars(
     src_len: i32,
     status: *mut i32,
 ) -> i32 {
-    let mut err = read_err(status);
-    if u_failure(err) {
-        return 0;
-    }
-    let Some(f) = icu_sym!(
-        "ucnv_toUChars",
-        unsafe extern "C" fn(*mut c_void, *mut u16, i32, *const c_char, i32, *mut i32) -> i32
-    ) else {
-        write_err(status, U_UNSUPPORTED_ERROR);
-        return 0;
-    };
-    let mut host = vec![0u16; dest_cap.max(0) as usize];
-    let pass_out = if dest.is_null() || dest_cap <= 0 {
-        std::ptr::null_mut()
-    } else {
-        host.as_mut_ptr()
-    };
-    let n = f(cnv, pass_out, dest_cap, src, src_len, &mut err);
-    copy_host_u16_to_guest(dest, dest_cap, &host, n);
-    write_err(status, err);
-    n
+    conversion::ucnv_toUChars(cnv, dest, dest_cap, src, src_len, status)
 }
 
 pub unsafe extern "win64" fn ucnv_fromUChars(
@@ -6609,33 +6514,7 @@ pub unsafe extern "win64" fn ucnv_fromUChars(
     src_len: i32,
     status: *mut i32,
 ) -> i32 {
-    let mut err = read_err(status);
-    if u_failure(err) {
-        return 0;
-    }
-    let Some(f) = icu_sym!(
-        "ucnv_fromUChars",
-        unsafe extern "C" fn(*mut c_void, *mut c_char, i32, *const u16, i32, *mut i32) -> i32
-    ) else {
-        write_err(status, U_UNSUPPORTED_ERROR);
-        return 0;
-    };
-    let aligned = read_u16_aligned_z(src, src_len);
-    let pass_src = if src.is_null() {
-        std::ptr::null()
-    } else {
-        aligned.as_ptr()
-    };
-    let mut host = vec![0u8; dest_cap.max(0) as usize];
-    let pass_out = if dest.is_null() || dest_cap <= 0 {
-        std::ptr::null_mut()
-    } else {
-        host.as_mut_ptr() as *mut c_char
-    };
-    let n = f(cnv, pass_out, dest_cap, pass_src, src_len, &mut err);
-    copy_host_u8_to_guest(dest, dest_cap, &host, n);
-    write_err(status, err);
-    n
+    conversion::ucnv_fromUChars(cnv, dest, dest_cap, src, src_len, status)
 }
 
 pub unsafe extern "win64" fn ucnv_convert(
@@ -6647,85 +6526,55 @@ pub unsafe extern "win64" fn ucnv_convert(
     source_len: i32,
     status: *mut i32,
 ) -> i32 {
-    let mut err = read_err(status);
-    if u_failure(err) {
-        return 0;
-    }
-    let Some(f) = icu_sym!(
-        "ucnv_convert",
-        unsafe extern "C" fn(
-            *const c_char,
-            *const c_char,
-            *mut c_char,
-            i32,
-            *const c_char,
-            i32,
-            *mut i32,
-        ) -> i32
-    ) else {
-        write_err(status, U_UNSUPPORTED_ERROR);
-        return 0;
-    };
-    let mut host = vec![0u8; target_cap.max(0) as usize];
-    let pass_out = if target.is_null() || target_cap <= 0 {
-        std::ptr::null_mut()
-    } else {
-        host.as_mut_ptr() as *mut c_char
-    };
-    let n = f(to_name, from_name, pass_out, target_cap, source, source_len, &mut err);
-    copy_host_u8_to_guest(target, target_cap, &host, n);
-    write_err(status, err);
-    n
+    conversion::ucnv_convert(to_name, from_name, target, target_cap, source, source_len, status)
 }
 
 pub unsafe extern "win64" fn ucnv_getDefaultName() -> *const c_char {
-    if let Some(f) = icu_sym!("ucnv_getDefaultName", unsafe extern "C" fn() -> *const c_char) {
-        let p = f();
-        if !p.is_null() {
-            return p;
-        }
-    }
-    b"UTF-8\0".as_ptr() as *const c_char
+    conversion::ucnv_getDefaultName()
 }
 
 pub unsafe extern "win64" fn ucnv_getName(cnv: *const c_void, status: *mut i32) -> *const c_char {
-    let mut err = read_err(status);
-    if u_failure(err) {
-        return std::ptr::null();
-    }
-    let Some(f) = icu_sym!(
-        "ucnv_getName",
-        unsafe extern "C" fn(*const c_void, *mut i32) -> *const c_char
-    ) else {
-        write_err(status, U_UNSUPPORTED_ERROR);
-        return std::ptr::null();
-    };
-    let p = f(cnv, &mut err);
-    write_err(status, err);
-    p
+    with_status(status, std::ptr::null(), |err| {
+        let _lease = conversion::callback_lease(cnv)?;
+        let name = icu_sym!(
+            "ucnv_getName",
+            unsafe extern "C" fn(*const c_void, *mut i32) -> *const c_char
+        )
+        .ok_or(U_UNSUPPORTED_ERROR)?;
+        Ok(name(cnv, err))
+    })
 }
 
 pub unsafe extern "win64" fn ucnv_getMaxCharSize(cnv: *const c_void) -> i8 {
+    let Ok(_lease) = conversion::callback_lease(cnv) else {
+        return 0;
+    };
     if let Some(f) = icu_sym!(
         "ucnv_getMaxCharSize",
         unsafe extern "C" fn(*const c_void) -> i8
     ) {
         return f(cnv);
     }
-    4
+    0
 }
 
 pub unsafe extern "win64" fn ucnv_getMinCharSize(cnv: *const c_void) -> i8 {
+    let Ok(_lease) = conversion::callback_lease(cnv) else {
+        return 0;
+    };
     if let Some(f) = icu_sym!(
         "ucnv_getMinCharSize",
         unsafe extern "C" fn(*const c_void) -> i8
     ) {
         return f(cnv);
     }
-    1
+    0
 }
 
 pub unsafe extern "win64" fn ucnv_getType(cnv: *const c_void) -> i32 {
+    let Ok(_lease) = conversion::callback_lease(cnv) else {
+        return -1;
+    };
     if let Some(f) = icu_sym!("ucnv_getType", unsafe extern "C" fn(*const c_void) -> i32) {
         return f(cnv);
     }
@@ -6749,23 +6598,47 @@ pub unsafe extern "win64" fn ucnv_getAvailableName(n: i32) -> *const c_char {
     std::ptr::null()
 }
 
+// ICU converter aliases ignore punctuation and redundant leading zeros
+// within each run of digits (Wine 12.0-rc2 libs/icucommon/ucnv_io.cpp,
+// IBM and others, Unicode, Inc. and others, Unicode-DFS-2016).
+fn converter_alias_byte(name: &mut &[u8], previous_digit: &mut bool) -> u8 {
+    while let Some((&ch, rest)) = name.split_first() {
+        *name = rest;
+        if ch.is_ascii_alphabetic() {
+            *previous_digit = false;
+            return ch.to_ascii_lowercase();
+        }
+        if ch.is_ascii_digit() {
+            if ch == b'0' && !*previous_digit && rest.first().is_some_and(u8::is_ascii_digit) {
+                continue;
+            }
+            *previous_digit = true;
+            return ch;
+        }
+        *previous_digit = false;
+    }
+    0
+}
+
 pub unsafe extern "win64" fn ucnv_compareNames(name1: *const c_char, name2: *const c_char) -> i32 {
-    if let Some(f) = icu_sym!(
+    let (Ok(left), Ok(right)) = (required_name(name1), required_name(name2)) else {
+        return -1;
+    };
+    if let Some(compare) = icu_sym!(
         "ucnv_compareNames",
         unsafe extern "C" fn(*const c_char, *const c_char) -> i32
     ) {
-        return f(name1, name2);
+        return compare(left, right);
     }
-    let a = read_opt_cstr(name1)
-        .map(|c| c.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default();
-    let b = read_opt_cstr(name2)
-        .map(|c| c.to_string_lossy().to_ascii_lowercase())
-        .unwrap_or_default();
-    match a.cmp(&b) {
-        std::cmp::Ordering::Less => -1,
-        std::cmp::Ordering::Equal => 0,
-        std::cmp::Ordering::Greater => 1,
+    let mut left = std::ffi::CStr::from_ptr(left).to_bytes();
+    let mut right = std::ffi::CStr::from_ptr(right).to_bytes();
+    let (mut ld, mut rd) = (false, false);
+    loop {
+        let a = converter_alias_byte(&mut left, &mut ld);
+        let b = converter_alias_byte(&mut right, &mut rd);
+        if a == 0 || a != b {
+            return i32::from(a) - i32::from(b);
+        }
     }
 }
 
@@ -6773,34 +6646,61 @@ pub unsafe extern "win64" fn ucnv_compareNames(name1: *const c_char, name2: *con
 // Collation (`ucol_*`)
 // ---------------------------------------------------------------------------
 
+// The related ICU declarations and source references are in icu/collation.rs.
+// Keep a live native owner through each call, including for collators borrowed
+// from UStringSearch. ICU errors are staged for unaligned guest callers.
 pub unsafe extern "win64" fn ucol_open(loc: *const c_char, status: *mut i32) -> *mut c_void {
-    let mut err = read_err(status);
-    if u_failure(err) {
-        return std::ptr::null_mut();
-    }
-    let Some(f) = icu_sym!(
-        "ucol_open",
-        unsafe extern "C" fn(*const c_char, *mut i32) -> *mut c_void
-    ) else {
-        write_err(status, U_UNSUPPORTED_ERROR);
-        return std::ptr::null_mut();
-    };
-    let cloc = read_opt_cstr(loc);
-    let h = f(
-        cloc.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
-        &mut err,
-    );
-    write_err(status, err);
-    h
+    with_status(status, std::ptr::null_mut(), |err| {
+        let loc = locale::optional_locale(loc)?;
+        let open = icu_sym!(
+            "ucol_open",
+            unsafe extern "C" fn(*const c_char, *mut i32) -> *mut c_void
+        )
+        .ok_or(U_UNSUPPORTED_ERROR)?;
+        let close =
+            icu_sym!("ucol_close", unsafe extern "C" fn(*mut c_void)).ok_or(U_UNSUPPORTED_ERROR)?;
+        let raw = open(loc, err);
+        if u_failure(*err) {
+            if !raw.is_null() {
+                close(raw);
+            }
+            return Err(*err);
+        }
+        if raw.is_null() {
+            return Err(U_MEMORY_ALLOCATION_ERROR);
+        }
+        Ok(collation::register_collator(raw))
+    })
 }
 
 pub unsafe extern "win64" fn ucol_close(coll: *mut c_void) {
-    if coll.is_null() {
-        return;
-    }
-    if let Some(f) = icu_sym!("ucol_close", unsafe extern "C" fn(*mut c_void)) {
-        f(coll);
-    }
+    collation::close_collator(coll);
+}
+
+// Keep invalid inputs distinct from UCOL_EQUAL until the public result
+// type is known. The predicate exports must never report a failed compare
+// as equality.
+unsafe fn compare_collation_text(
+    coll: *const c_void,
+    source: *const u16,
+    source_len: i32,
+    target: *const u16,
+    target_len: i32,
+) -> Option<i32> {
+    let _pin = collation::pin_collator(coll)?;
+    let compare = icu_sym!(
+        "ucol_strcoll",
+        unsafe extern "C" fn(*const c_void, *const u16, i32, *const u16, i32) -> i32
+    )?;
+    let source = checked_wide_input(source, source_len).ok()?;
+    let target = checked_wide_input(target, target_len).ok()?;
+    Some(compare(
+        coll,
+        collation::input_ptr(&source),
+        source.len() as i32,
+        collation::input_ptr(&target),
+        target.len() as i32,
+    ))
 }
 
 pub unsafe extern "win64" fn ucol_strcoll(
@@ -6810,19 +6710,7 @@ pub unsafe extern "win64" fn ucol_strcoll(
     target: *const u16,
     target_len: i32,
 ) -> i32 {
-    let s = read_u16_aligned(source, source_len);
-    let t = read_u16_aligned(target, target_len);
-    if let Some(f) = icu_sym!(
-        "ucol_strcoll",
-        unsafe extern "C" fn(*const c_void, *const u16, i32, *const u16, i32) -> i32
-    ) {
-        return f(coll, s.as_ptr(), s.len() as i32, t.as_ptr(), t.len() as i32);
-    }
-    match s.cmp(&t) {
-        std::cmp::Ordering::Less => -1,
-        std::cmp::Ordering::Equal => 0,
-        std::cmp::Ordering::Greater => 1,
-    }
+    compare_collation_text(coll, source, source_len, target, target_len).unwrap_or(0)
 }
 
 pub unsafe extern "win64" fn ucol_strcollUTF8(
@@ -6833,25 +6721,26 @@ pub unsafe extern "win64" fn ucol_strcollUTF8(
     target_len: i32,
     status: *mut i32,
 ) -> i32 {
-    let mut err = read_err(status);
-    if u_failure(err) {
-        return 0;
-    }
-    if let Some(f) = icu_sym!(
-        "ucol_strcollUTF8",
-        unsafe extern "C" fn(*const c_void, *const c_char, i32, *const c_char, i32, *mut i32) -> i32
-    ) {
-        let r = f(coll, source, source_len, target, target_len, &mut err);
-        write_err(status, err);
-        return r;
-    }
-    let a = read_u8_counted(source, source_len);
-    let b = read_u8_counted(target, target_len);
-    match a.cmp(&b) {
-        std::cmp::Ordering::Less => -1,
-        std::cmp::Ordering::Equal => 0,
-        std::cmp::Ordering::Greater => 1,
-    }
+    with_status(status, 0, |err| {
+        let _pin = collation::pin_collator(coll).ok_or(U_ILLEGAL_ARGUMENT_ERROR)?;
+        let compare = icu_sym!(
+            "ucol_strcollUTF8",
+            unsafe extern "C" fn(
+                *const c_void,
+                *const c_char,
+                i32,
+                *const c_char,
+                i32,
+                *mut i32,
+            ) -> i32
+        )
+        .ok_or(U_UNSUPPORTED_ERROR)?;
+        // Byte sequences have alignment 1. Pass checked lengths, allowing
+        // ICU to apply its replacement-character policy for malformed UTF-8.
+        let a = checked_text_len(source, source_len)?;
+        let b = checked_text_len(target, target_len)?;
+        Ok(compare(coll, source, a as i32, target, b as i32, err))
+    })
 }
 
 pub unsafe extern "win64" fn ucol_equal(
@@ -6861,7 +6750,7 @@ pub unsafe extern "win64" fn ucol_equal(
     target: *const u16,
     target_len: i32,
 ) -> i8 {
-    i8::from(ucol_strcoll(coll, source, source_len, target, target_len) == 0)
+    i8::from(compare_collation_text(coll, source, source_len, target, target_len) == Some(0))
 }
 
 pub unsafe extern "win64" fn ucol_greater(
@@ -6871,7 +6760,10 @@ pub unsafe extern "win64" fn ucol_greater(
     target: *const u16,
     target_len: i32,
 ) -> i8 {
-    i8::from(ucol_strcoll(coll, source, source_len, target, target_len) > 0)
+    i8::from(
+        compare_collation_text(coll, source, source_len, target, target_len)
+            .is_some_and(|order| order > 0),
+    )
 }
 
 pub unsafe extern "win64" fn ucol_greaterOrEqual(
@@ -6881,19 +6773,29 @@ pub unsafe extern "win64" fn ucol_greaterOrEqual(
     target: *const u16,
     target_len: i32,
 ) -> i8 {
-    i8::from(ucol_strcoll(coll, source, source_len, target, target_len) >= 0)
+    i8::from(
+        compare_collation_text(coll, source, source_len, target, target_len)
+            .is_some_and(|order| order >= 0),
+    )
 }
 
 pub unsafe extern "win64" fn ucol_getStrength(coll: *const c_void) -> i32 {
-    if let Some(f) = icu_sym!("ucol_getStrength", unsafe extern "C" fn(*const c_void) -> i32) {
-        return f(coll);
-    }
-    2 // UCOL_TERTIARY
+    let Some(_pin) = collation::pin_collator(coll) else {
+        return -1;
+    };
+    icu_sym!(
+        "ucol_getStrength",
+        unsafe extern "C" fn(*const c_void) -> i32
+    )
+    .map_or(-1, |get| get(coll))
 }
 
 pub unsafe extern "win64" fn ucol_setStrength(coll: *mut c_void, strength: i32) {
-    if let Some(f) = icu_sym!("ucol_setStrength", unsafe extern "C" fn(*mut c_void, i32)) {
-        f(coll, strength);
+    let Some(_pin) = collation::pin_collator(coll) else {
+        return;
+    };
+    if let Some(set) = icu_sym!("ucol_setStrength", unsafe extern "C" fn(*mut c_void, i32)) {
+        set(coll, strength);
     }
 }
 
@@ -6902,20 +6804,15 @@ pub unsafe extern "win64" fn ucol_getAttribute(
     attr: i32,
     status: *mut i32,
 ) -> i32 {
-    let mut err = read_err(status);
-    if u_failure(err) {
-        return -1;
-    }
-    let Some(f) = icu_sym!(
-        "ucol_getAttribute",
-        unsafe extern "C" fn(*const c_void, i32, *mut i32) -> i32
-    ) else {
-        write_err(status, U_UNSUPPORTED_ERROR);
-        return -1;
-    };
-    let r = f(coll, attr, &mut err);
-    write_err(status, err);
-    r
+    with_status(status, -1, |err| {
+        let _pin = collation::pin_collator(coll).ok_or(U_ILLEGAL_ARGUMENT_ERROR)?;
+        let get = icu_sym!(
+            "ucol_getAttribute",
+            unsafe extern "C" fn(*const c_void, i32, *mut i32) -> i32
+        )
+        .ok_or(U_UNSUPPORTED_ERROR)?;
+        Ok(get(coll, attr, err))
+    })
 }
 
 pub unsafe extern "win64" fn ucol_setAttribute(
@@ -6924,19 +6821,16 @@ pub unsafe extern "win64" fn ucol_setAttribute(
     value: i32,
     status: *mut i32,
 ) {
-    let mut err = read_err(status);
-    if u_failure(err) {
-        return;
-    }
-    let Some(f) = icu_sym!(
-        "ucol_setAttribute",
-        unsafe extern "C" fn(*mut c_void, i32, i32, *mut i32)
-    ) else {
-        write_err(status, U_UNSUPPORTED_ERROR);
-        return;
-    };
-    f(coll, attr, value, &mut err);
-    write_err(status, err);
+    with_status(status, (), |err| {
+        let _pin = collation::pin_collator(coll).ok_or(U_ILLEGAL_ARGUMENT_ERROR)?;
+        let set = icu_sym!(
+            "ucol_setAttribute",
+            unsafe extern "C" fn(*mut c_void, i32, i32, *mut i32)
+        )
+        .ok_or(U_UNSUPPORTED_ERROR)?;
+        set(coll, attr, value, err);
+        Ok(())
+    })
 }
 
 pub unsafe extern "win64" fn ucol_getSortKey(
@@ -6946,14 +6840,28 @@ pub unsafe extern "win64" fn ucol_getSortKey(
     result: *mut u8,
     result_len: i32,
 ) -> i32 {
-    let Some(f) = icu_sym!(
+    let Some(_pin) = collation::pin_collator(coll) else {
+        return 0;
+    };
+    let Some(get) = icu_sym!(
         "ucol_getSortKey",
         unsafe extern "C" fn(*const c_void, *const u16, i32, *mut u8, i32) -> i32
     ) else {
         return 0;
     };
-    let s = read_u16_aligned(source, source_len);
-    f(coll, s.as_ptr(), s.len() as i32, result, result_len)
+    if output(result, result_len).is_err() {
+        return 0;
+    }
+    let Ok(source) = checked_wide_input(source, source_len) else {
+        return 0;
+    };
+    get(
+        coll,
+        collation::input_ptr(&source),
+        source.len() as i32,
+        result,
+        result_len,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -6965,7 +6873,7 @@ unsafe fn unorm2_call_singleton(
     status: *mut i32,
 ) -> *const c_void {
     let mut err = read_err(status);
-    if u_failure(err) {
+    if status.is_null() || u_failure(err) {
         return std::ptr::null();
     }
     let Some(f) = f else {
@@ -6974,7 +6882,7 @@ unsafe fn unorm2_call_singleton(
     };
     let p = f(&mut err);
     write_err(status, err);
-    p
+    scripts::remember_singleton(p, err)
 }
 
 pub unsafe extern "win64" fn unorm2_getNFCInstance(status: *mut i32) -> *const c_void {
@@ -7026,8 +6934,11 @@ pub unsafe extern "win64" fn unorm2_normalize(
     if status.is_null() || u_failure(read_err(status)) {
         return 0;
     }
-    if norm2.is_null()
-        || capacity < 0
+    let Some(_pin) = scripts::pin_normalizer(norm2) else {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR);
+        return 0;
+    };
+    if capacity < 0
         || (capacity > 0 && dest.is_null())
         || (!src.is_null() && std::ptr::eq(src, dest))
     {
@@ -7063,10 +6974,10 @@ pub unsafe extern "win64" fn unorm2_isNormalized(
     if status.is_null() || u_failure(err) {
         return 0;
     }
-    if norm2.is_null() {
+    let Some(_pin) = scripts::pin_normalizer(norm2) else {
         write_err(status, U_ILLEGAL_ARGUMENT_ERROR);
         return 0;
-    }
+    };
     let Some(f) = icu_sym!(
         "unorm2_isNormalized",
         unsafe extern "C" fn(*const c_void, *const u16, i32, *mut i32) -> i8
@@ -7096,10 +7007,10 @@ pub unsafe extern "win64" fn unorm2_quickCheck(
     if status.is_null() || u_failure(err) {
         return 0;
     }
-    if norm2.is_null() {
+    let Some(_pin) = scripts::pin_normalizer(norm2) else {
         write_err(status, U_ILLEGAL_ARGUMENT_ERROR);
         return 0;
-    }
+    };
     let Some(f) = icu_sym!(
         "unorm2_quickCheck",
         unsafe extern "C" fn(*const c_void, *const u16, i32, *mut i32) -> i32
@@ -7129,10 +7040,10 @@ pub unsafe extern "win64" fn unorm2_spanQuickCheckYes(
     if status.is_null() || u_failure(err) {
         return 0;
     }
-    if norm2.is_null() {
+    let Some(_pin) = scripts::pin_normalizer(norm2) else {
         write_err(status, U_ILLEGAL_ARGUMENT_ERROR);
         return 0;
-    }
+    };
     let Some(f) = icu_sym!(
         "unorm2_spanQuickCheckYes",
         unsafe extern "C" fn(*const c_void, *const u16, i32, *mut i32) -> i32
@@ -7153,6 +7064,9 @@ pub unsafe extern "win64" fn unorm2_spanQuickCheckYes(
 }
 
 pub unsafe extern "win64" fn unorm2_composePair(norm2: *const c_void, a: i32, b: i32) -> i32 {
+    let Some(_pin) = scripts::pin_normalizer(norm2) else {
+        return -1;
+    };
     if let Some(f) = icu_sym!(
         "unorm2_composePair",
         unsafe extern "C" fn(*const c_void, i32, i32) -> i32
@@ -7163,6 +7077,9 @@ pub unsafe extern "win64" fn unorm2_composePair(norm2: *const c_void, a: i32, b:
 }
 
 pub unsafe extern "win64" fn unorm2_getCombiningClass(norm2: *const c_void, c: i32) -> u8 {
+    let Some(_pin) = scripts::pin_normalizer(norm2) else {
+        return 0;
+    };
     if let Some(f) = icu_sym!(
         "unorm2_getCombiningClass",
         unsafe extern "C" fn(*const c_void, i32) -> u8
@@ -7173,6 +7090,9 @@ pub unsafe extern "win64" fn unorm2_getCombiningClass(norm2: *const c_void, c: i
 }
 
 pub unsafe extern "win64" fn unorm2_hasBoundaryBefore(norm2: *const c_void, c: i32) -> i8 {
+    let Some(_pin) = scripts::pin_normalizer(norm2) else {
+        return 0;
+    };
     if let Some(f) = icu_sym!(
         "unorm2_hasBoundaryBefore",
         unsafe extern "C" fn(*const c_void, i32) -> i8
@@ -7183,6 +7103,9 @@ pub unsafe extern "win64" fn unorm2_hasBoundaryBefore(norm2: *const c_void, c: i
 }
 
 pub unsafe extern "win64" fn unorm2_hasBoundaryAfter(norm2: *const c_void, c: i32) -> i8 {
+    let Some(_pin) = scripts::pin_normalizer(norm2) else {
+        return 0;
+    };
     if let Some(f) = icu_sym!(
         "unorm2_hasBoundaryAfter",
         unsafe extern "C" fn(*const c_void, i32) -> i8
@@ -7193,6 +7116,9 @@ pub unsafe extern "win64" fn unorm2_hasBoundaryAfter(norm2: *const c_void, c: i3
 }
 
 pub unsafe extern "win64" fn unorm2_isInert(norm2: *const c_void, c: i32) -> i8 {
+    let Some(_pin) = scripts::pin_normalizer(norm2) else {
+        return 0;
+    };
     if let Some(f) = icu_sym!("unorm2_isInert", unsafe extern "C" fn(*const c_void, i32) -> i8) {
         return f(norm2, c);
     }
@@ -7254,8 +7180,11 @@ unsafe fn normalization_append(
     if status.is_null() || u_failure(read_err(status)) {
         return 0;
     }
-    if norm2.is_null()
-        || first_len < -1
+    let Some(_pin) = scripts::pin_normalizer(norm2) else {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR);
+        return 0;
+    };
+    if first_len < -1
         || second_len < -1
         || capacity < 0
         || (first.is_null() && (capacity != 0 || first_len != 0))
@@ -7360,10 +7289,10 @@ unsafe fn normalization_decomposition(
     if status.is_null() || u_failure(read_err(status)) {
         return -1;
     }
-    if norm2.is_null() {
+    let Some(_pin) = scripts::pin_normalizer(norm2) else {
         write_err(status, U_ILLEGAL_ARGUMENT_ERROR);
         return -1;
-    }
+    };
     type Decomposition = unsafe extern "C" fn(*const c_void, i32, *mut u16, i32, *mut i32) -> i32;
     let lookup = if raw {
         icu_sym!("unorm2_getRawDecomposition", Decomposition)
@@ -7410,56 +7339,55 @@ pub unsafe extern "win64" fn ubrk_open(
     text_len: i32,
     status: *mut i32,
 ) -> *mut c_void {
-    let mut err = read_err(status);
-    if u_failure(err) {
-        return std::ptr::null_mut();
-    }
-    let pinned = if text.is_null() {
-        Vec::new()
-    } else {
-        read_u16_aligned(text, text_len)
-    };
-    if let Some(f) = icu_sym!(
-        "ubrk_open",
-        unsafe extern "C" fn(i32, *const c_char, *const u16, i32, *mut i32) -> *mut c_void
-    ) {
-        let cloc = read_opt_cstr(locale);
-        let (t_ptr, t_len) = if text.is_null() {
-            (std::ptr::null(), 0)
+    with_status(status, std::ptr::null_mut(), |err| {
+        let loc = locale::optional_locale(locale)?;
+        let mut pinned = if text.is_null() && matches!(text_len, 0 | -1) {
+            Vec::new()
         } else {
-            (pinned.as_ptr(), pinned.len() as i32)
+            checked_wide_input(text, text_len)?
         };
-        let bi = f(
-            kind,
-            cloc.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
-            t_ptr,
-            t_len,
-            &mut err,
-        );
-        write_err(status, err);
-        if !bi.is_null() && !u_failure(err) {
-            let mut reg = ubrk_registry().lock().unwrap_or_else(|e| e.into_inner());
-            reg.insert(
-                bi as usize,
+        let (key, handle) = if let Some(open) = icu_sym!(
+            "ubrk_open",
+            unsafe extern "C" fn(i32, *const c_char, *const u16, i32, *mut i32) -> *mut c_void
+        ) {
+            let close = icu_sym!("ubrk_close", unsafe extern "C" fn(*mut c_void))
+                .ok_or(U_UNSUPPORTED_ERROR)?;
+            let input = if text.is_null() {
+                std::ptr::null()
+            } else {
+                pinned
+                    .try_reserve(1)
+                    .map_err(|_| U_MEMORY_ALLOCATION_ERROR)?;
+                pinned.as_ptr()
+            };
+            let ptr = open(kind, loc, input, pinned.len() as i32, err);
+            let ptr = dates::opened(ptr, *err, close)?;
+            (
+                ptr,
                 BreakHandle::Native {
-                    ptr: bi,
-                    _pinned_text: pinned,
+                    ptr,
+                    _pinned_text: std::sync::Arc::new(pinned),
+                    _pinned_binary: None,
+                    _pinned_utext: None,
+                    adopted: false,
                 },
-            );
-        }
-        return bi;
-    }
-    let handle = next_fallback_handle();
-    let mut reg = ubrk_registry().lock().unwrap_or_else(|e| e.into_inner());
-    reg.insert(
-        handle as usize,
-        BreakHandle::Fallback {
-            kind,
-            inner: FallbackBreakIter::new(kind, pinned),
-        },
-    );
-    write_err(status, U_ZERO_ERROR);
-    handle
+            )
+        } else {
+            require((0..=4).contains(&kind))?;
+            (
+                next_fallback_handle(),
+                BreakHandle::Fallback {
+                    kind,
+                    inner: FallbackBreakIter::new(kind, pinned),
+                },
+            )
+        };
+        ubrk_registry()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key as usize, handle);
+        Ok(key)
+    })
 }
 
 pub unsafe extern "win64" fn ubrk_close(bi: *mut c_void) {
@@ -7468,19 +7396,14 @@ pub unsafe extern "win64" fn ubrk_close(bi: *mut c_void) {
     }
     let removed = {
         let mut reg = ubrk_registry().lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(reg.get(&(bi as usize)), Some(BreakHandle::Native { adopted: true, .. })) {
+            return;
+        }
         reg.remove(&(bi as usize))
     };
-    match removed {
-        Some(BreakHandle::Native { ptr, .. }) => {
-            if let Some(f) = icu_sym!("ubrk_close", unsafe extern "C" fn(*mut c_void)) {
-                f(ptr);
-            }
-        }
-        Some(BreakHandle::Fallback { .. }) => {}
-        None => {
-            if let Some(f) = icu_sym!("ubrk_close", unsafe extern "C" fn(*mut c_void)) {
-                f(bi);
-            }
+    if let Some(BreakHandle::Native { ptr, .. }) = &removed {
+        if let Some(f) = icu_sym!("ubrk_close", unsafe extern "C" fn(*mut c_void)) {
+            f(*ptr);
         }
     }
 }
@@ -7492,45 +7415,34 @@ pub unsafe extern "win64" fn ubrk_setText(
     status: *mut i32,
 ) {
     let mut err = read_err(status);
-    if u_failure(err) || bi.is_null() {
+    if status.is_null() || u_failure(err) {
         return;
     }
-    let pinned = if text.is_null() {
-        Vec::new()
-    } else {
-        read_u16_aligned(text, text_len)
+    let pinned = match checked_wide_input(text, text_len) {
+        Ok(units) => units,
+        Err(error) => {
+            write_err(status, error);
+            return;
+        }
     };
     let mut reg = ubrk_registry().lock().unwrap_or_else(|e| e.into_inner());
     match reg.get_mut(&(bi as usize)) {
-        Some(BreakHandle::Native { ptr, _pinned_text }) => {
-            *_pinned_text = pinned;
+        Some(BreakHandle::Native { ptr, _pinned_text, _pinned_utext, .. }) => {
             if let Some(f) = icu_sym!(
                 "ubrk_setText",
                 unsafe extern "C" fn(*mut c_void, *const u16, i32, *mut i32)
             ) {
-                f(*ptr, _pinned_text.as_ptr(), _pinned_text.len() as i32, &mut err);
+                f(*ptr, pinned.as_ptr(), pinned.len() as i32, &mut err);
+                if !u_failure(err) {
+                    *_pinned_text = std::sync::Arc::new(pinned);
+                    *_pinned_utext = None;
+                }
+            } else {
+                err = U_UNSUPPORTED_ERROR;
             }
         }
-        Some(BreakHandle::Fallback { kind, inner }) => {
-            inner.set_text(*kind, pinned);
-        }
-        None => {
-            if let Some(f) = icu_sym!(
-                "ubrk_setText",
-                unsafe extern "C" fn(*mut c_void, *const u16, i32, *mut i32)
-            ) {
-                let p = pinned.as_ptr();
-                let l = pinned.len() as i32;
-                f(bi, p, l, &mut err);
-                reg.insert(
-                    bi as usize,
-                    BreakHandle::Native {
-                        ptr: bi,
-                        _pinned_text: pinned,
-                    },
-                );
-            }
-        }
+        Some(BreakHandle::Fallback { kind, inner }) => inner.set_text(*kind, pinned),
+        None => err = U_ILLEGAL_ARGUMENT_ERROR,
     }
     write_err(status, err);
 }
@@ -7544,7 +7456,9 @@ pub unsafe extern "win64" fn ubrk_first(bi: *mut c_void) -> i32 {
         inner.pos_idx = 0;
         return *inner.boundaries.first().unwrap_or(&UBRK_DONE);
     }
-    drop(reg);
+    if !reg.contains_key(&(bi as usize)) {
+        return UBRK_DONE;
+    }
     icu_sym!("ubrk_first", unsafe extern "C" fn(*mut c_void) -> i32)
         .map_or(UBRK_DONE, |f| f(bi))
 }
@@ -7558,7 +7472,9 @@ pub unsafe extern "win64" fn ubrk_last(bi: *mut c_void) -> i32 {
         inner.pos_idx = inner.boundaries.len().saturating_sub(1);
         return *inner.boundaries.last().unwrap_or(&UBRK_DONE);
     }
-    drop(reg);
+    if !reg.contains_key(&(bi as usize)) {
+        return UBRK_DONE;
+    }
     icu_sym!("ubrk_last", unsafe extern "C" fn(*mut c_void) -> i32)
         .map_or(UBRK_DONE, |f| f(bi))
 }
@@ -7575,7 +7491,9 @@ pub unsafe extern "win64" fn ubrk_next(bi: *mut c_void) -> i32 {
         }
         return UBRK_DONE;
     }
-    drop(reg);
+    if !reg.contains_key(&(bi as usize)) {
+        return UBRK_DONE;
+    }
     icu_sym!("ubrk_next", unsafe extern "C" fn(*mut c_void) -> i32)
         .map_or(UBRK_DONE, |f| f(bi))
 }
@@ -7592,7 +7510,9 @@ pub unsafe extern "win64" fn ubrk_previous(bi: *mut c_void) -> i32 {
         }
         return UBRK_DONE;
     }
-    drop(reg);
+    if !reg.contains_key(&(bi as usize)) {
+        return UBRK_DONE;
+    }
     icu_sym!("ubrk_previous", unsafe extern "C" fn(*mut c_void) -> i32)
         .map_or(UBRK_DONE, |f| f(bi))
 }
@@ -7605,7 +7525,9 @@ pub unsafe extern "win64" fn ubrk_current(bi: *const c_void) -> i32 {
     if let Some(BreakHandle::Fallback { inner, .. }) = reg.get(&(bi as usize)) {
         return inner.boundaries.get(inner.pos_idx).copied().unwrap_or(UBRK_DONE);
     }
-    drop(reg);
+    if !reg.contains_key(&(bi as usize)) {
+        return UBRK_DONE;
+    }
     icu_sym!("ubrk_current", unsafe extern "C" fn(*const c_void) -> i32)
         .map_or(UBRK_DONE, |f| f(bi))
 }
@@ -7622,7 +7544,9 @@ pub unsafe extern "win64" fn ubrk_following(bi: *mut c_void, offset: i32) -> i32
         }
         return UBRK_DONE;
     }
-    drop(reg);
+    if !reg.contains_key(&(bi as usize)) {
+        return UBRK_DONE;
+    }
     icu_sym!("ubrk_following", unsafe extern "C" fn(*mut c_void, i32) -> i32)
         .map_or(UBRK_DONE, |f| f(bi, offset))
 }
@@ -7639,7 +7563,9 @@ pub unsafe extern "win64" fn ubrk_preceding(bi: *mut c_void, offset: i32) -> i32
         }
         return UBRK_DONE;
     }
-    drop(reg);
+    if !reg.contains_key(&(bi as usize)) {
+        return UBRK_DONE;
+    }
     icu_sym!("ubrk_preceding", unsafe extern "C" fn(*mut c_void, i32) -> i32)
         .map_or(UBRK_DONE, |f| f(bi, offset))
 }
@@ -7652,13 +7578,16 @@ pub unsafe extern "win64" fn ubrk_isBoundary(bi: *mut c_void, offset: i32) -> i8
     if let Some(BreakHandle::Fallback { inner, .. }) = reg.get(&(bi as usize)) {
         return i8::from(inner.boundaries.contains(&offset));
     }
-    drop(reg);
+    if !reg.contains_key(&(bi as usize)) {
+        return 0;
+    }
     icu_sym!("ubrk_isBoundary", unsafe extern "C" fn(*mut c_void, i32) -> i8)
         .map_or(0, |f| f(bi, offset))
 }
 
 pub unsafe extern "win64" fn ubrk_getRuleStatus(bi: *mut c_void) -> i32 {
-    if bi.is_null() {
+    let reg = ubrk_registry().lock().unwrap_or_else(|e| e.into_inner());
+    if !matches!(reg.get(&(bi as usize)), Some(BreakHandle::Native { .. })) {
         return 0;
     }
     icu_sym!("ubrk_getRuleStatus", unsafe extern "C" fn(*mut c_void) -> i32).map_or(0, |f| f(bi))
@@ -7690,45 +7619,50 @@ pub unsafe extern "win64" fn udat_open(
     pattern_len: i32,
     status: *mut i32,
 ) -> *mut c_void {
-    let mut err = read_err(status);
-    if u_failure(err) {
-        return std::ptr::null_mut();
-    }
-    let Some(f) = icu_sym!(
-        "udat_open",
-        unsafe extern "C" fn(
-            i32,
-            i32,
-            *const c_char,
-            *const u16,
-            i32,
-            *const u16,
-            i32,
-            *mut i32,
-        ) -> *mut c_void
-    ) else {
-        write_err(status, U_UNSUPPORTED_ERROR);
-        return std::ptr::null_mut();
-    };
-    let cloc = read_opt_cstr(locale);
-    let tz = read_u16_aligned_z(tz_id, tz_id_len);
-    let pat = read_u16_aligned_z(pattern, pattern_len);
-    let h = f(
-        time_style,
-        date_style,
-        cloc.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
-        if tz_id.is_null() { std::ptr::null() } else { tz.as_ptr() },
-        tz_id_len,
-        if pattern.is_null() { std::ptr::null() } else { pat.as_ptr() },
-        pattern_len,
-        &mut err,
-    );
-    write_err(status, err);
-    h
+    with_status(status, std::ptr::null_mut(), |err| {
+        let open = icu_sym!(
+            "udat_open",
+            unsafe extern "C" fn(
+                i32,
+                i32,
+                *const c_char,
+                *const u16,
+                i32,
+                *const u16,
+                i32,
+                *mut i32,
+            ) -> *mut c_void
+        )
+        .ok_or(U_UNSUPPORTED_ERROR)?;
+        let close =
+            icu_sym!("udat_close", unsafe extern "C" fn(*mut c_void)).ok_or(U_UNSUPPORTED_ERROR)?;
+        // As in udat.cpp, the pattern parameter is used only for
+        // UDAT_PATTERN. A style-based call may leave it uninitialized.
+        let pattern = if time_style == -2 {
+            Some(dates::input(pattern, pattern_len)?)
+        } else {
+            require((-1..=3).contains(&time_style) && matches!(date_style, -1..=3 | 0x80..=0x83))?;
+            None
+        };
+        let zone = dates::zone_input(tz_id, tz_id_len)?;
+        let fmt = open(
+            time_style,
+            date_style,
+            locale::optional_locale(locale)?,
+            zone.as_ref().map_or(std::ptr::null(), |id| id.as_ptr()),
+            zone.as_ref().map_or(0, |id| id.len() as i32),
+            pattern
+                .as_ref()
+                .map_or(std::ptr::null(), |pat| pat.as_ptr()),
+            pattern.as_ref().map_or(0, |_| pattern_len),
+            err,
+        );
+        Ok(register_date(dates::opened(fmt, *err, close)?, *err))
+    })
 }
 
 pub unsafe extern "win64" fn udat_close(fmt: *mut c_void) {
-    if fmt.is_null() {
+    if !take_date(fmt) {
         return;
     }
     if let Some(f) = icu_sym!("udat_close", unsafe extern "C" fn(*mut c_void)) {
@@ -7737,20 +7671,18 @@ pub unsafe extern "win64" fn udat_close(fmt: *mut c_void) {
 }
 
 pub unsafe extern "win64" fn udat_clone(fmt: *const c_void, status: *mut i32) -> *mut c_void {
-    let mut err = read_err(status);
-    if u_failure(err) {
-        return std::ptr::null_mut();
-    }
-    let Some(f) = icu_sym!(
-        "udat_clone",
-        unsafe extern "C" fn(*const c_void, *mut i32) -> *mut c_void
-    ) else {
-        write_err(status, U_UNSUPPORTED_ERROR);
-        return std::ptr::null_mut();
-    };
-    let h = f(fmt, &mut err);
-    write_err(status, err);
-    h
+    with_status(status, std::ptr::null_mut(), |err| {
+        require(valid_date(fmt))?;
+        let clone = icu_sym!(
+            "udat_clone",
+            unsafe extern "C" fn(*const c_void, *mut i32) -> *mut c_void
+        )
+        .ok_or(U_UNSUPPORTED_ERROR)?;
+        let close =
+            icu_sym!("udat_close", unsafe extern "C" fn(*mut c_void)).ok_or(U_UNSUPPORTED_ERROR)?;
+        let copied = dates::opened(clone(fmt, err), *err, close)?;
+        Ok(register_date(copied, *err))
+    })
 }
 
 pub unsafe extern "win64" fn udat_toPattern(
@@ -7760,27 +7692,17 @@ pub unsafe extern "win64" fn udat_toPattern(
     result_len: i32,
     status: *mut i32,
 ) -> i32 {
-    let mut err = read_err(status);
-    if u_failure(err) {
-        return 0;
-    }
-    let Some(f) = icu_sym!(
-        "udat_toPattern",
-        unsafe extern "C" fn(*const c_void, i8, *mut u16, i32, *mut i32) -> i32
-    ) else {
-        write_err(status, U_UNSUPPORTED_ERROR);
-        return 0;
-    };
-    let mut host = vec![0u16; result_len.max(0) as usize];
-    let pass_out = if result.is_null() || result_len <= 0 {
-        std::ptr::null_mut()
-    } else {
-        host.as_mut_ptr()
-    };
-    let n = f(fmt, localized, pass_out, result_len, &mut err);
-    copy_host_u16_to_guest(result, result_len, &host, n);
-    write_err(status, err);
-    n
+    with_status(status, -1, |err| {
+        require(valid_date(fmt))?;
+        let get = icu_sym!(
+            "udat_toPattern",
+            unsafe extern "C" fn(*const c_void, i8, *mut u16, i32, *mut i32) -> i32
+        )
+        .ok_or(U_UNSUPPORTED_ERROR)?;
+        dates::output(result, result_len, |out| {
+            get(fmt, localized, out, result_len, err)
+        })
+    })
 }
 
 pub unsafe extern "win64" fn udat_applyPattern(
@@ -7789,53 +7711,80 @@ pub unsafe extern "win64" fn udat_applyPattern(
     pattern: *const u16,
     pattern_len: i32,
 ) {
-    let Some(f) = icu_sym!(
-        "udat_applyPattern",
-        unsafe extern "C" fn(*mut c_void, i8, *const u16, i32)
-    ) else {
+    if !valid_date(fmt) {
+        return;
+    }
+    let Ok(pattern) = dates::input(pattern, pattern_len) else {
         return;
     };
-    let pat = read_u16_aligned_z(pattern, pattern_len);
-    let pass = if pattern.is_null() {
-        std::ptr::null()
-    } else {
-        pat.as_ptr()
-    };
-    f(fmt, localized, pass, pattern_len);
+    if let Some(apply) = icu_sym!(
+        "udat_applyPattern",
+        unsafe extern "C" fn(*mut c_void, i8, *const u16, i32)
+    ) {
+        apply(fmt, localized, pattern.as_ptr(), pattern_len);
+        // A new pattern can replace per-field number formatters, for
+        // example the first year of a Japanese calendar era.
+        forget_borrowed_numbers(fmt);
+    }
 }
 
 pub unsafe extern "win64" fn udat_getCalendar(fmt: *const c_void) -> *const c_void {
-    icu_sym!("udat_getCalendar", unsafe extern "C" fn(*const c_void) -> *const c_void)
-        .map_or(std::ptr::null(), |f| f(fmt))
+    if !valid_date(fmt) {
+        return std::ptr::null();
+    }
+    icu_sym!(
+        "udat_getCalendar",
+        unsafe extern "C" fn(*const c_void) -> *const c_void
+    )
+    .map_or(std::ptr::null(), |f| borrow_calendar(fmt, f(fmt)))
 }
 
 pub unsafe extern "win64" fn udat_setCalendar(fmt: *mut c_void, cal: *const c_void) {
-    if let Some(f) = icu_sym!("udat_setCalendar", unsafe extern "C" fn(*mut c_void, *const c_void))
-    {
+    if !valid_date(fmt) || !valid_calendar(cal) {
+        return;
+    }
+    if let Some(f) = icu_sym!(
+        "udat_setCalendar",
+        unsafe extern "C" fn(*mut c_void, *const c_void)
+    ) {
         f(fmt, cal);
+        forget_borrowed_calendars(fmt);
     }
 }
 
 pub unsafe extern "win64" fn udat_getNumberFormat(fmt: *const c_void) -> *const c_void {
+    if !valid_date(fmt) {
+        return std::ptr::null();
+    }
     icu_sym!(
         "udat_getNumberFormat",
         unsafe extern "C" fn(*const c_void) -> *const c_void
     )
-    .map_or(std::ptr::null(), |f| f(fmt))
+    .map_or(std::ptr::null(), |f| borrow_number(fmt, f(fmt)))
 }
 
 pub unsafe extern "win64" fn udat_setNumberFormat(fmt: *mut c_void, num: *const c_void) {
+    if !valid_date(fmt) || !valid_number(num) {
+        return;
+    }
     if let Some(f) = icu_sym!(
         "udat_setNumberFormat",
         unsafe extern "C" fn(*mut c_void, *const c_void)
     ) {
         f(fmt, num);
+        forget_borrowed_numbers(fmt);
     }
 }
 
 pub unsafe extern "win64" fn udat_countSymbols(fmt: *const c_void, kind: i32) -> i32 {
-    icu_sym!("udat_countSymbols", unsafe extern "C" fn(*const c_void, i32) -> i32)
-        .map_or(0, |f| f(fmt, kind))
+    if !valid_date(fmt) || !(0..=27).contains(&kind) {
+        return 0;
+    }
+    icu_sym!(
+        "udat_countSymbols",
+        unsafe extern "C" fn(*const c_void, i32) -> i32
+    )
+    .map_or(0, |f| f(fmt, kind))
 }
 
 pub unsafe extern "win64" fn udat_getSymbols(
@@ -7846,27 +7795,26 @@ pub unsafe extern "win64" fn udat_getSymbols(
     result_len: i32,
     status: *mut i32,
 ) -> i32 {
-    let mut err = read_err(status);
-    if u_failure(err) {
-        return 0;
-    }
-    let Some(f) = icu_sym!(
-        "udat_getSymbols",
-        unsafe extern "C" fn(*const c_void, i32, i32, *mut u16, i32, *mut i32) -> i32
-    ) else {
-        write_err(status, U_UNSUPPORTED_ERROR);
-        return 0;
-    };
-    let mut host = vec![0u16; result_len.max(0) as usize];
-    let pass_out = if result.is_null() || result_len <= 0 {
-        std::ptr::null_mut()
-    } else {
-        host.as_mut_ptr()
-    };
-    let n = f(fmt, kind, index, pass_out, result_len, &mut err);
-    copy_host_u16_to_guest(result, result_len, &host, n);
-    write_err(status, err);
-    n
+    with_status(status, -1, |err| {
+        require(valid_date(fmt))?;
+        // ICU checks the upper bound of an index but some versions do
+        // not check the lower bound. UDAT_LOCALIZED_CHARS is a whole map.
+        if !(0..=27).contains(&kind) {
+            return Ok(0);
+        }
+        let index = if kind == 6 { 0 } else { index };
+        if index < 0 {
+            return Err(U_INDEX_OUTOFBOUNDS_ERROR);
+        }
+        let get = icu_sym!(
+            "udat_getSymbols",
+            unsafe extern "C" fn(*const c_void, i32, i32, *mut u16, i32, *mut i32) -> i32
+        )
+        .ok_or(U_UNSUPPORTED_ERROR)?;
+        dates::output(result, result_len, |out| {
+            get(fmt, kind, index, out, result_len, err)
+        })
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -7881,49 +7829,44 @@ pub unsafe extern "win64" fn unum_open(
     parse_err: *mut UParseError,
     status: *mut i32,
 ) -> *mut c_void {
-    let mut err = read_err(status);
-    if u_failure(err) {
-        return std::ptr::null_mut();
-    }
-    let Some(f) = icu_sym!(
-        "unum_open",
-        unsafe extern "C" fn(
-            i32,
-            *const u16,
-            i32,
-            *const c_char,
-            *mut UParseError,
-            *mut i32,
-        ) -> *mut c_void
-    ) else {
-        write_err(status, U_UNSUPPORTED_ERROR);
-        return std::ptr::null_mut();
-    };
-    let pat = read_u16_aligned_z(pattern, pattern_len);
-    let cloc = read_opt_cstr(locale);
-    let mut local_pe = UParseError::default();
-    let pe_ptr = if parse_err.is_null() {
-        std::ptr::null_mut()
-    } else {
-        &mut local_pe
-    };
-    let h = f(
-        style,
-        if pattern.is_null() { std::ptr::null() } else { pat.as_ptr() },
-        pattern_len,
-        cloc.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
-        pe_ptr,
-        &mut err,
-    );
-    if !parse_err.is_null() {
-        std::ptr::write_unaligned(parse_err, local_pe);
-    }
-    write_err(status, err);
-    h
+    with_status(status, std::ptr::null_mut(), |err| {
+        let open = icu_sym!(
+            "unum_open",
+            unsafe extern "C" fn(
+                i32, *const u16, i32, *const c_char, *mut UParseError, *mut i32,
+            ) -> *mut c_void
+        )
+        .ok_or(U_UNSUPPORTED_ERROR)?;
+        let close = icu_sym!("unum_close", unsafe extern "C" fn(*mut c_void))
+            .ok_or(U_UNSUPPORTED_ERROR)?;
+        let pattern = if pattern.is_null() {
+            None
+        } else {
+            Some(checked_wide_input(pattern, pattern_len)?)
+        };
+        let locale = locale::optional_locale(locale)?;
+        let locale = if locale.is_null() {
+            None
+        } else {
+            Some(std::ffi::CStr::from_ptr(locale).to_owned())
+        };
+        let locale = numbers::registered_locale(locale)?;
+        let fmt = numbers::with_parse_error(parse_err, |detail| {
+            open(
+                style,
+                pattern.as_ref().map_or(std::ptr::null(), |pat| pat.as_ptr()),
+                pattern.as_ref().map_or(0, |pat| pat.len() as i32),
+                locale.as_ref().map_or(std::ptr::null(), |id| id.as_ptr()),
+                detail,
+                err,
+            )
+        })?;
+        Ok(register_number(dates::opened(fmt, *err, close)?, *err))
+    })
 }
 
 pub unsafe extern "win64" fn unum_close(fmt: *mut c_void) {
-    if fmt.is_null() {
+    if !take_number(fmt) {
         return;
     }
     if let Some(f) = icu_sym!("unum_close", unsafe extern "C" fn(*mut c_void)) {
@@ -7932,20 +7875,17 @@ pub unsafe extern "win64" fn unum_close(fmt: *mut c_void) {
 }
 
 pub unsafe extern "win64" fn unum_clone(fmt: *const c_void, status: *mut i32) -> *mut c_void {
-    let mut err = read_err(status);
-    if u_failure(err) {
-        return std::ptr::null_mut();
-    }
-    let Some(f) = icu_sym!(
-        "unum_clone",
-        unsafe extern "C" fn(*const c_void, *mut i32) -> *mut c_void
-    ) else {
-        write_err(status, U_UNSUPPORTED_ERROR);
-        return std::ptr::null_mut();
-    };
-    let h = f(fmt, &mut err);
-    write_err(status, err);
-    h
+    with_status(status, std::ptr::null_mut(), |err| {
+        require(valid_number(fmt))?;
+        let clone = icu_sym!(
+            "unum_clone",
+            unsafe extern "C" fn(*const c_void, *mut i32) -> *mut c_void
+        )
+        .ok_or(U_UNSUPPORTED_ERROR)?;
+        let close = icu_sym!("unum_close", unsafe extern "C" fn(*mut c_void))
+            .ok_or(U_UNSUPPORTED_ERROR)?;
+        Ok(register_number(dates::opened(clone(fmt, err), *err, close)?, *err))
+    })
 }
 
 pub unsafe extern "win64" fn unum_format(
@@ -7956,42 +7896,20 @@ pub unsafe extern "win64" fn unum_format(
     pos: *mut UFieldPosition,
     status: *mut i32,
 ) -> i32 {
-    let mut err = read_err(status);
-    if u_failure(err) {
-        return 0;
-    }
-    let Some(f) = icu_sym!(
-        "unum_format",
-        unsafe extern "C" fn(*const c_void, i32, *mut u16, i32, *mut UFieldPosition, *mut i32) -> i32
-    ) else {
-        let u: Vec<u16> = number.to_string().encode_utf16().collect();
-        let n = write_u16_icu(result, result_len, &u, &mut err);
-        write_err(status, err);
-        return n;
-    };
-    let mut local_pos = if pos.is_null() {
-        UFieldPosition::default()
-    } else {
-        std::ptr::read_unaligned(pos)
-    };
-    let pos_ptr = if pos.is_null() {
-        std::ptr::null_mut()
-    } else {
-        &mut local_pos
-    };
-    let mut host = vec![0u16; result_len.max(0) as usize];
-    let pass_out = if result.is_null() || result_len <= 0 {
-        std::ptr::null_mut()
-    } else {
-        host.as_mut_ptr()
-    };
-    let n = f(fmt, number, pass_out, result_len, pos_ptr, &mut err);
-    copy_host_u16_to_guest(result, result_len, &host, n);
-    if !pos.is_null() {
-        std::ptr::write_unaligned(pos, local_pos);
-    }
-    write_err(status, err);
-    n
+    with_status(status, -1, |err| {
+        require(valid_number(fmt))?;
+        optional_output(pos)?;
+        let format_value = icu_sym!(
+            "unum_format",
+            unsafe extern "C" fn(*const c_void, i32, *mut u16, i32, *mut UFieldPosition, *mut i32) -> i32
+        )
+        .ok_or(U_UNSUPPORTED_ERROR)?;
+        dates::output(result, result_len, |out| {
+            dates::field_position(pos, |field| {
+                format_value(fmt, number, out, result_len, field, err)
+            })
+        })
+    })
 }
 
 pub unsafe extern "win64" fn unum_formatInt64(
@@ -8002,42 +7920,20 @@ pub unsafe extern "win64" fn unum_formatInt64(
     pos: *mut UFieldPosition,
     status: *mut i32,
 ) -> i32 {
-    let mut err = read_err(status);
-    if u_failure(err) {
-        return 0;
-    }
-    let Some(f) = icu_sym!(
-        "unum_formatInt64",
-        unsafe extern "C" fn(*const c_void, i64, *mut u16, i32, *mut UFieldPosition, *mut i32) -> i32
-    ) else {
-        let u: Vec<u16> = number.to_string().encode_utf16().collect();
-        let n = write_u16_icu(result, result_len, &u, &mut err);
-        write_err(status, err);
-        return n;
-    };
-    let mut local_pos = if pos.is_null() {
-        UFieldPosition::default()
-    } else {
-        std::ptr::read_unaligned(pos)
-    };
-    let pos_ptr = if pos.is_null() {
-        std::ptr::null_mut()
-    } else {
-        &mut local_pos
-    };
-    let mut host = vec![0u16; result_len.max(0) as usize];
-    let pass_out = if result.is_null() || result_len <= 0 {
-        std::ptr::null_mut()
-    } else {
-        host.as_mut_ptr()
-    };
-    let n = f(fmt, number, pass_out, result_len, pos_ptr, &mut err);
-    copy_host_u16_to_guest(result, result_len, &host, n);
-    if !pos.is_null() {
-        std::ptr::write_unaligned(pos, local_pos);
-    }
-    write_err(status, err);
-    n
+    with_status(status, -1, |err| {
+        require(valid_number(fmt))?;
+        optional_output(pos)?;
+        let format_value = icu_sym!(
+            "unum_formatInt64",
+            unsafe extern "C" fn(*const c_void, i64, *mut u16, i32, *mut UFieldPosition, *mut i32) -> i32
+        )
+        .ok_or(U_UNSUPPORTED_ERROR)?;
+        dates::output(result, result_len, |out| {
+            dates::field_position(pos, |field| {
+                format_value(fmt, number, out, result_len, field, err)
+            })
+        })
+    })
 }
 
 pub unsafe extern "win64" fn unum_parse(
@@ -8047,46 +7943,17 @@ pub unsafe extern "win64" fn unum_parse(
     parse_pos: *mut i32,
     status: *mut i32,
 ) -> i32 {
-    let mut err = read_err(status);
-    if u_failure(err) {
-        return 0;
-    }
-    let aligned = read_u16_aligned_z(text, text_len);
-    let Some(f) = icu_sym!(
-        "unum_parse",
-        unsafe extern "C" fn(*const c_void, *const u16, i32, *mut i32, *mut i32) -> i32
-    ) else {
-        let s = String::from_utf16_lossy(&aligned[..aligned.len().saturating_sub(1)]);
-        return match s.trim().parse::<i32>() {
-            Ok(v) => v,
-            Err(_) => {
-                write_err(status, U_PARSE_ERROR);
-                0
-            }
-        };
-    };
-    let mut local_pos = if parse_pos.is_null() {
-        0
-    } else {
-        std::ptr::read_unaligned(parse_pos)
-    };
-    let pos_ptr = if parse_pos.is_null() {
-        std::ptr::null_mut()
-    } else {
-        &mut local_pos
-    };
-    let r = f(
-        fmt,
-        if text.is_null() { std::ptr::null() } else { aligned.as_ptr() },
-        text_len,
-        pos_ptr,
-        &mut err,
-    );
-    if !parse_pos.is_null() {
-        std::ptr::write_unaligned(parse_pos, local_pos);
-    }
-    write_err(status, err);
-    r
+    with_status(status, 0, |err| {
+        require(valid_number(fmt))?;
+        let parse = icu_sym!(
+            "unum_parse",
+            unsafe extern "C" fn(*const c_void, *const u16, i32, *mut i32, *mut i32) -> i32
+        )
+        .ok_or(U_UNSUPPORTED_ERROR)?;
+        numbers::parse_number(text, text_len, parse_pos, |units, length, position| {
+            parse(fmt, units, length, position, err)
+        })
+    })
 }
 
 pub unsafe extern "win64" fn unum_parseInt64(
@@ -8096,54 +7963,31 @@ pub unsafe extern "win64" fn unum_parseInt64(
     parse_pos: *mut i32,
     status: *mut i32,
 ) -> i64 {
-    let mut err = read_err(status);
-    if u_failure(err) {
-        return 0;
-    }
-    let aligned = read_u16_aligned_z(text, text_len);
-    let Some(f) = icu_sym!(
-        "unum_parseInt64",
-        unsafe extern "C" fn(*const c_void, *const u16, i32, *mut i32, *mut i32) -> i64
-    ) else {
-        let s = String::from_utf16_lossy(&aligned[..aligned.len().saturating_sub(1)]);
-        return match s.trim().parse::<i64>() {
-            Ok(v) => v,
-            Err(_) => {
-                write_err(status, U_PARSE_ERROR);
-                0
-            }
-        };
-    };
-    let mut local_pos = if parse_pos.is_null() {
-        0
-    } else {
-        std::ptr::read_unaligned(parse_pos)
-    };
-    let pos_ptr = if parse_pos.is_null() {
-        std::ptr::null_mut()
-    } else {
-        &mut local_pos
-    };
-    let r = f(
-        fmt,
-        if text.is_null() { std::ptr::null() } else { aligned.as_ptr() },
-        text_len,
-        pos_ptr,
-        &mut err,
-    );
-    if !parse_pos.is_null() {
-        std::ptr::write_unaligned(parse_pos, local_pos);
-    }
-    write_err(status, err);
-    r
+    with_status(status, 0, |err| {
+        require(valid_number(fmt))?;
+        let parse = icu_sym!(
+            "unum_parseInt64",
+            unsafe extern "C" fn(*const c_void, *const u16, i32, *mut i32, *mut i32) -> i64
+        )
+        .ok_or(U_UNSUPPORTED_ERROR)?;
+        numbers::parse_number(text, text_len, parse_pos, |units, length, position| {
+            parse(fmt, units, length, position, err)
+        })
+    })
 }
 
 pub unsafe extern "win64" fn unum_getAttribute(fmt: *const c_void, attr: i32) -> i32 {
+    if !valid_number(fmt) {
+        return -1;
+    }
     icu_sym!("unum_getAttribute", unsafe extern "C" fn(*const c_void, i32) -> i32)
         .map_or(-1, |f| f(fmt, attr))
 }
 
 pub unsafe extern "win64" fn unum_setAttribute(fmt: *mut c_void, attr: i32, new_val: i32) {
+    if !owned_number(fmt) {
+        return;
+    }
     if let Some(f) = icu_sym!("unum_setAttribute", unsafe extern "C" fn(*mut c_void, i32, i32)) {
         f(fmt, attr, new_val);
     }
@@ -8156,27 +8000,15 @@ pub unsafe extern "win64" fn unum_getSymbol(
     buf_len: i32,
     status: *mut i32,
 ) -> i32 {
-    let mut err = read_err(status);
-    if u_failure(err) {
-        return 0;
-    }
-    let Some(f) = icu_sym!(
-        "unum_getSymbol",
-        unsafe extern "C" fn(*const c_void, i32, *mut u16, i32, *mut i32) -> i32
-    ) else {
-        write_err(status, U_UNSUPPORTED_ERROR);
-        return 0;
-    };
-    let mut host = vec![0u16; buf_len.max(0) as usize];
-    let pass_out = if buf.is_null() || buf_len <= 0 {
-        std::ptr::null_mut()
-    } else {
-        host.as_mut_ptr()
-    };
-    let n = f(fmt, symbol, pass_out, buf_len, &mut err);
-    copy_host_u16_to_guest(buf, buf_len, &host, n);
-    write_err(status, err);
-    n
+    with_status(status, 0, |err| {
+        require(valid_number(fmt))?;
+        let get = icu_sym!(
+            "unum_getSymbol",
+            unsafe extern "C" fn(*const c_void, i32, *mut u16, i32, *mut i32) -> i32
+        )
+        .ok_or(U_UNSUPPORTED_ERROR)?;
+        dates::output(buf, buf_len, |out| get(fmt, symbol, out, buf_len, err))
+    })
 }
 
 pub unsafe extern "win64" fn unum_setSymbol(
@@ -8186,26 +8018,17 @@ pub unsafe extern "win64" fn unum_setSymbol(
     len: i32,
     status: *mut i32,
 ) {
-    let mut err = read_err(status);
-    if u_failure(err) {
-        return;
-    }
-    let Some(f) = icu_sym!(
-        "unum_setSymbol",
-        unsafe extern "C" fn(*mut c_void, i32, *const u16, i32, *mut i32)
-    ) else {
-        write_err(status, U_UNSUPPORTED_ERROR);
-        return;
-    };
-    let val = read_u16_aligned_z(value, len);
-    f(
-        fmt,
-        symbol,
-        if value.is_null() { std::ptr::null() } else { val.as_ptr() },
-        len,
-        &mut err,
-    );
-    write_err(status, err);
+    with_status(status, (), |err| {
+        require(owned_number(fmt) && !value.is_null())?;
+        let set = icu_sym!(
+            "unum_setSymbol",
+            unsafe extern "C" fn(*mut c_void, i32, *const u16, i32, *mut i32)
+        )
+        .ok_or(U_UNSUPPORTED_ERROR)?;
+        let value = checked_wide_input(value, len)?;
+        set(fmt, symbol, value.as_ptr(), value.len() as i32, err);
+        Ok(())
+    })
 }
 
 pub unsafe extern "win64" fn unum_toPattern(
@@ -8215,27 +8038,15 @@ pub unsafe extern "win64" fn unum_toPattern(
     result_len: i32,
     status: *mut i32,
 ) -> i32 {
-    let mut err = read_err(status);
-    if u_failure(err) {
-        return 0;
-    }
-    let Some(f) = icu_sym!(
-        "unum_toPattern",
-        unsafe extern "C" fn(*const c_void, i8, *mut u16, i32, *mut i32) -> i32
-    ) else {
-        write_err(status, U_UNSUPPORTED_ERROR);
-        return 0;
-    };
-    let mut host = vec![0u16; result_len.max(0) as usize];
-    let pass_out = if result.is_null() || result_len <= 0 {
-        std::ptr::null_mut()
-    } else {
-        host.as_mut_ptr()
-    };
-    let n = f(fmt, is_localized, pass_out, result_len, &mut err);
-    copy_host_u16_to_guest(result, result_len, &host, n);
-    write_err(status, err);
-    n
+    with_status(status, -1, |err| {
+        require(valid_number(fmt))?;
+        let get = icu_sym!(
+            "unum_toPattern",
+            unsafe extern "C" fn(*const c_void, i8, *mut u16, i32, *mut i32) -> i32
+        )
+        .ok_or(U_UNSUPPORTED_ERROR)?;
+        dates::output(result, result_len, |out| get(fmt, is_localized, out, result_len, err))
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -8249,32 +8060,29 @@ pub unsafe extern "win64" fn ucal_open(
     cal_type: i32,
     status: *mut i32,
 ) -> *mut c_void {
-    let mut err = read_err(status);
-    if u_failure(err) {
-        return std::ptr::null_mut();
-    }
-    let Some(f) = icu_sym!(
-        "ucal_open",
-        unsafe extern "C" fn(*const u16, i32, *const c_char, i32, *mut i32) -> *mut c_void
-    ) else {
-        write_err(status, U_UNSUPPORTED_ERROR);
-        return std::ptr::null_mut();
-    };
-    let zid = read_u16_aligned_z(zone_id, len);
-    let cloc = read_opt_cstr(locale);
-    let h = f(
-        if zone_id.is_null() { std::ptr::null() } else { zid.as_ptr() },
-        len,
-        cloc.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
-        cal_type,
-        &mut err,
-    );
-    write_err(status, err);
-    h
+    with_status(status, std::ptr::null_mut(), |err| {
+        let open = icu_sym!(
+            "ucal_open",
+            unsafe extern "C" fn(*const u16, i32, *const c_char, i32, *mut i32) -> *mut c_void
+        )
+        .ok_or(U_UNSUPPORTED_ERROR)?;
+        let close =
+            icu_sym!("ucal_close", unsafe extern "C" fn(*mut c_void)).ok_or(U_UNSUPPORTED_ERROR)?;
+        require(matches!(cal_type, 0 | 1))?;
+        let zone = dates::zone_input(zone_id, len)?;
+        let cal = open(
+            zone.as_ref().map_or(std::ptr::null(), |id| id.as_ptr()),
+            zone.as_ref().map_or(0, |id| id.len() as i32),
+            locale::optional_locale(locale)?,
+            cal_type,
+            err,
+        );
+        Ok(register_calendar(dates::opened(cal, *err, close)?, *err))
+    })
 }
 
 pub unsafe extern "win64" fn ucal_close(cal: *mut c_void) {
-    if cal.is_null() {
+    if !take_calendar(cal) {
         return;
     }
     if let Some(f) = icu_sym!("ucal_close", unsafe extern "C" fn(*mut c_void)) {
@@ -8283,40 +8091,36 @@ pub unsafe extern "win64" fn ucal_close(cal: *mut c_void) {
 }
 
 pub unsafe extern "win64" fn ucal_clone(cal: *const c_void, status: *mut i32) -> *mut c_void {
-    let mut err = read_err(status);
-    if u_failure(err) {
-        return std::ptr::null_mut();
-    }
-    let Some(f) = icu_sym!(
-        "ucal_clone",
-        unsafe extern "C" fn(*const c_void, *mut i32) -> *mut c_void
-    ) else {
-        write_err(status, U_UNSUPPORTED_ERROR);
-        return std::ptr::null_mut();
-    };
-    let h = f(cal, &mut err);
-    write_err(status, err);
-    h
+    with_status(status, std::ptr::null_mut(), |err| {
+        require(valid_calendar(cal))?;
+        let clone = icu_sym!(
+            "ucal_clone",
+            unsafe extern "C" fn(*const c_void, *mut i32) -> *mut c_void
+        )
+        .ok_or(U_UNSUPPORTED_ERROR)?;
+        let close =
+            icu_sym!("ucal_close", unsafe extern "C" fn(*mut c_void)).ok_or(U_UNSUPPORTED_ERROR)?;
+        let copied = dates::opened(clone(cal, err), *err, close)?;
+        Ok(register_calendar(copied, *err))
+    })
 }
 
 pub unsafe extern "win64" fn ucal_get(cal: *const c_void, field: i32, status: *mut i32) -> i32 {
-    let mut err = read_err(status);
-    if u_failure(err) {
-        return 0;
-    }
-    let Some(f) = icu_sym!(
-        "ucal_get",
-        unsafe extern "C" fn(*const c_void, i32, *mut i32) -> i32
-    ) else {
-        write_err(status, U_UNSUPPORTED_ERROR);
-        return 0;
-    };
-    let r = f(cal, field, &mut err);
-    write_err(status, err);
-    r
+    with_status(status, -1, |err| {
+        require(valid_calendar(cal) && (0..dates::UCAL_FIELD_COUNT).contains(&field))?;
+        let f = icu_sym!(
+            "ucal_get",
+            unsafe extern "C" fn(*const c_void, i32, *mut i32) -> i32
+        )
+        .ok_or(U_UNSUPPORTED_ERROR)?;
+        Ok(f(cal, field, err))
+    })
 }
 
 pub unsafe extern "win64" fn ucal_set(cal: *mut c_void, field: i32, value: i32) {
+    if !owned_calendar(cal) || !(0..dates::UCAL_FIELD_COUNT).contains(&field) {
+        return;
+    }
     if let Some(f) = icu_sym!("ucal_set", unsafe extern "C" fn(*mut c_void, i32, i32)) {
         f(cal, field, value);
     }
@@ -8329,19 +8133,15 @@ pub unsafe extern "win64" fn ucal_setDate(
     date: i32,
     status: *mut i32,
 ) {
-    let mut err = read_err(status);
-    if u_failure(err) {
-        return;
-    }
-    if let Some(f) = icu_sym!(
-        "ucal_setDate",
-        unsafe extern "C" fn(*mut c_void, i32, i32, i32, *mut i32)
-    ) {
-        f(cal, year, month, date, &mut err);
-    } else {
-        err = U_UNSUPPORTED_ERROR;
-    }
-    write_err(status, err);
+    with_status(status, (), |err| {
+        require(owned_calendar(cal))?;
+        let f = icu_sym!(
+            "ucal_setDate",
+            unsafe extern "C" fn(*mut c_void, i32, i32, i32, *mut i32)
+        )
+        .ok_or(U_UNSUPPORTED_ERROR)?;
+        Ok(f(cal, year, month, date, err))
+    })
 }
 
 pub unsafe extern "win64" fn ucal_setDateTime(
@@ -8354,40 +8154,27 @@ pub unsafe extern "win64" fn ucal_setDateTime(
     second: i32,
     status: *mut i32,
 ) {
-    let mut err = read_err(status);
-    if u_failure(err) {
-        return;
-    }
-    if let Some(f) = icu_sym!(
-        "ucal_setDateTime",
-        unsafe extern "C" fn(*mut c_void, i32, i32, i32, i32, i32, i32, *mut i32)
-    ) {
-        f(cal, year, month, date, hour, minute, second, &mut err);
-    } else {
-        err = U_UNSUPPORTED_ERROR;
-    }
-    write_err(status, err);
+    with_status(status, (), |err| {
+        require(owned_calendar(cal))?;
+        let f = icu_sym!(
+            "ucal_setDateTime",
+            unsafe extern "C" fn(*mut c_void, i32, i32, i32, i32, i32, i32, *mut i32)
+        )
+        .ok_or(U_UNSUPPORTED_ERROR)?;
+        Ok(f(cal, year, month, date, hour, minute, second, err))
+    })
 }
 
-pub unsafe extern "win64" fn ucal_add(
-    cal: *mut c_void,
-    field: i32,
-    amount: i32,
-    status: *mut i32,
-) {
-    let mut err = read_err(status);
-    if u_failure(err) {
-        return;
-    }
-    if let Some(f) = icu_sym!(
-        "ucal_add",
-        unsafe extern "C" fn(*mut c_void, i32, i32, *mut i32)
-    ) {
-        f(cal, field, amount, &mut err);
-    } else {
-        err = U_UNSUPPORTED_ERROR;
-    }
-    write_err(status, err);
+pub unsafe extern "win64" fn ucal_add(cal: *mut c_void, field: i32, amount: i32, status: *mut i32) {
+    with_status(status, (), |err| {
+        require(owned_calendar(cal) && (0..dates::UCAL_FIELD_COUNT).contains(&field))?;
+        let f = icu_sym!(
+            "ucal_add",
+            unsafe extern "C" fn(*mut c_void, i32, i32, *mut i32)
+        )
+        .ok_or(U_UNSUPPORTED_ERROR)?;
+        Ok(f(cal, field, amount, err))
+    })
 }
 
 pub unsafe extern "win64" fn ucal_roll(
@@ -8396,64 +8183,76 @@ pub unsafe extern "win64" fn ucal_roll(
     amount: i32,
     status: *mut i32,
 ) {
-    let mut err = read_err(status);
-    if u_failure(err) {
-        return;
-    }
-    if let Some(f) = icu_sym!(
-        "ucal_roll",
-        unsafe extern "C" fn(*mut c_void, i32, i32, *mut i32)
-    ) {
-        f(cal, field, amount, &mut err);
-    } else {
-        err = U_UNSUPPORTED_ERROR;
-    }
-    write_err(status, err);
+    with_status(status, (), |err| {
+        require(owned_calendar(cal) && (0..dates::UCAL_FIELD_COUNT).contains(&field))?;
+        let f = icu_sym!(
+            "ucal_roll",
+            unsafe extern "C" fn(*mut c_void, i32, i32, *mut i32)
+        )
+        .ok_or(U_UNSUPPORTED_ERROR)?;
+        Ok(f(cal, field, amount, err))
+    })
 }
 
 pub unsafe extern "win64" fn ucal_clear(cal: *mut c_void) {
+    if !owned_calendar(cal) {
+        return;
+    }
     if let Some(f) = icu_sym!("ucal_clear", unsafe extern "C" fn(*mut c_void)) {
         f(cal);
     }
 }
 
 pub unsafe extern "win64" fn ucal_clearField(cal: *mut c_void, field: i32) {
+    if !owned_calendar(cal) || !(0..dates::UCAL_FIELD_COUNT).contains(&field) {
+        return;
+    }
     if let Some(f) = icu_sym!("ucal_clearField", unsafe extern "C" fn(*mut c_void, i32)) {
         f(cal, field);
     }
 }
 
 pub unsafe extern "win64" fn ucal_isSet(cal: *const c_void, field: i32) -> i8 {
+    if !valid_calendar(cal) || !(0..dates::UCAL_FIELD_COUNT).contains(&field) {
+        return 0;
+    }
     icu_sym!("ucal_isSet", unsafe extern "C" fn(*const c_void, i32) -> i8)
         .map_or(0, |f| f(cal, field))
 }
 
 pub unsafe extern "win64" fn ucal_getAttribute(cal: *const c_void, attr: i32) -> i32 {
-    icu_sym!("ucal_getAttribute", unsafe extern "C" fn(*const c_void, i32) -> i32)
-        .map_or(-1, |f| f(cal, attr))
+    if !valid_calendar(cal) || !(0..=4).contains(&attr) {
+        return -1;
+    }
+    icu_sym!(
+        "ucal_getAttribute",
+        unsafe extern "C" fn(*const c_void, i32) -> i32
+    )
+    .map_or(-1, |f| f(cal, attr))
 }
 
 pub unsafe extern "win64" fn ucal_setAttribute(cal: *mut c_void, attr: i32, new_val: i32) {
-    if let Some(f) = icu_sym!("ucal_setAttribute", unsafe extern "C" fn(*mut c_void, i32, i32)) {
+    if !owned_calendar(cal) || !(0..=4).contains(&attr) {
+        return;
+    }
+    if let Some(f) = icu_sym!(
+        "ucal_setAttribute",
+        unsafe extern "C" fn(*mut c_void, i32, i32)
+    ) {
         f(cal, attr, new_val);
     }
 }
 
 pub unsafe extern "win64" fn ucal_inDaylightTime(cal: *const c_void, status: *mut i32) -> i8 {
-    let mut err = read_err(status);
-    if u_failure(err) {
-        return 0;
-    }
-    let Some(f) = icu_sym!(
-        "ucal_inDaylightTime",
-        unsafe extern "C" fn(*const c_void, *mut i32) -> i8
-    ) else {
-        write_err(status, U_UNSUPPORTED_ERROR);
-        return 0;
-    };
-    let r = f(cal, &mut err);
-    write_err(status, err);
-    r
+    with_status(status, -1, |err| {
+        require(valid_calendar(cal))?;
+        let f = icu_sym!(
+            "ucal_inDaylightTime",
+            unsafe extern "C" fn(*const c_void, *mut i32) -> i8
+        )
+        .ok_or(U_UNSUPPORTED_ERROR)?;
+        Ok(f(cal, err))
+    })
 }
 
 pub unsafe extern "win64" fn ucal_getDefaultTimeZone(
@@ -8461,89 +8260,122 @@ pub unsafe extern "win64" fn ucal_getDefaultTimeZone(
     cap: i32,
     status: *mut i32,
 ) -> i32 {
-    let mut err = read_err(status);
-    if u_failure(err) {
-        return 0;
-    }
-    if let Some(f) = icu_sym!(
-        "ucal_getDefaultTimeZone",
-        unsafe extern "C" fn(*mut u16, i32, *mut i32) -> i32
-    ) {
-        let mut host = vec![0u16; cap.max(0) as usize];
-        let pass_out = if result.is_null() || cap <= 0 {
-            std::ptr::null_mut()
-        } else {
-            host.as_mut_ptr()
-        };
-        let n = f(pass_out, cap, &mut err);
-        copy_host_u16_to_guest(result, cap, &host, n);
-        write_err(status, err);
-        return n;
-    }
-    let utc: Vec<u16> = "UTC".encode_utf16().collect();
-    let n = write_u16_icu(result, cap, &utc, &mut err);
-    write_err(status, err);
-    n
+    with_status(status, 0, |err| {
+        if let Some(zone) = dates::default_zone() {
+            output(result, cap)?;
+            if zone.len() > cap as usize {
+                *err = U_BUFFER_OVERFLOW_ERROR;
+                return Ok(zone.len() as i32);
+            }
+            if *err == U_STRING_NOT_TERMINATED_WARNING && zone.len() < cap as usize {
+                *err = U_ZERO_ERROR;
+            }
+            return Ok(write_u16_icu(result, cap, &zone, err));
+        }
+        let get = icu_sym!(
+            "ucal_getDefaultTimeZone",
+            unsafe extern "C" fn(*mut u16, i32, *mut i32) -> i32
+        )
+        .ok_or(U_UNSUPPORTED_ERROR)?;
+        dates::output(result, cap, |out| get(out, cap, err))
+    })
 }
 
 pub unsafe extern "win64" fn ucal_getTZDataVersion(status: *mut i32) -> *const c_char {
-    let mut err = read_err(status);
-    if u_failure(err) {
-        return std::ptr::null();
-    }
-    if let Some(f) = icu_sym!(
-        "ucal_getTZDataVersion",
-        unsafe extern "C" fn(*mut i32) -> *const c_char
-    ) {
-        let p = f(&mut err);
-        write_err(status, err);
-        return p;
-    }
-    b"2024a\0".as_ptr() as *const c_char
+    with_status(status, std::ptr::null(), |err| {
+        let get = icu_sym!(
+            "ucal_getTZDataVersion",
+            unsafe extern "C" fn(*mut i32) -> *const c_char
+        )
+        .ok_or(U_UNSUPPORTED_ERROR)?;
+        Ok(get(err))
+    })
 }
 
 // ---------------------------------------------------------------------------
 // IDNA UTS #46 (`uidna_*`)
 // ---------------------------------------------------------------------------
 
+// UIDNA and its extended info record follow Wine 12.0-rc2
+// libs/icucommon/uts46.cpp (Markus W. Scherer, IBM and others,
+// Unicode, Inc. and others, Unicode-DFS-2016, see icu/NOTICE.txt).
+fn idna_handles() -> &'static Mutex<std::collections::HashSet<usize>> {
+    static HANDLES: OnceLock<Mutex<std::collections::HashSet<usize>>> = OnceLock::new();
+    HANDLES.get_or_init(Mutex::default)
+}
+
 pub unsafe extern "win64" fn uidna_openUTS46(options: u32, status: *mut i32) -> *mut c_void {
-    let mut err = read_err(status);
-    if u_failure(err) {
-        return std::ptr::null_mut();
-    }
-    let Some(f) = icu_sym!(
-        "uidna_openUTS46",
-        unsafe extern "C" fn(u32, *mut i32) -> *mut c_void
-    ) else {
-        write_err(status, U_UNSUPPORTED_ERROR);
-        return std::ptr::null_mut();
-    };
-    let h = f(options, &mut err);
-    write_err(status, err);
-    h
+    with_status(status, std::ptr::null_mut(), |err| {
+        let open = icu_sym!(
+            "uidna_openUTS46",
+            unsafe extern "C" fn(u32, *mut i32) -> *mut c_void
+        )
+        .ok_or(U_UNSUPPORTED_ERROR)?;
+        let close = icu_sym!("uidna_close", unsafe extern "C" fn(*mut c_void))
+            .ok_or(U_UNSUPPORTED_ERROR)?;
+        let ptr = dates::opened(open(options, err), *err, close)?;
+        idna_handles()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(ptr as usize);
+        Ok(ptr)
+    })
 }
 
 pub unsafe extern "win64" fn uidna_close(idna: *mut c_void) {
-    if idna.is_null() {
-        return;
-    }
-    if let Some(f) = icu_sym!("uidna_close", unsafe extern "C" fn(*mut c_void)) {
-        f(idna);
+    if idna_handles()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&(idna as usize))
+    {
+        if let Some(close) = icu_sym!("uidna_close", unsafe extern "C" fn(*mut c_void)) {
+            close(idna);
+        }
     }
 }
 
+type IdnaMap<T> = unsafe extern "C" fn(
+    *const c_void,
+    *const T,
+    i32,
+    *mut T,
+    i32,
+    *mut UIDNAInfo,
+    *mut i32,
+) -> i32;
+
+unsafe fn idna_map(
+    idna: *const c_void,
+    info: *mut UIDNAInfo,
+    status: *mut i32,
+    run: impl FnOnce(*mut UIDNAInfo, &mut i32) -> Result<i32, i32>,
+) -> i32 {
+    with_status(status, 0, |err| {
+        let live = idna_handles().lock().unwrap_or_else(|e| e.into_inner());
+        require(live.contains(&(idna as usize)))?;
+        // ICU clears all caller-declared bytes after size. Only advertise
+        // the actual size of this host stack variable, then clear any
+        // validated extension in guest memory separately.
+        let base = std::mem::size_of::<UIDNAInfo>();
+        let size = info.cast::<i16>();
+        require(text_span(size, 1, false))?;
+        let declared = size.read_unaligned();
+        require(declared >= base as i16 && text_span(info.cast::<u8>(), declared as usize, true))?;
+        let mut local = UIDNAInfo {
+            size: base as i16,
+            ..UIDNAInfo::default()
+        };
+        let n = run(&mut local, err)?;
+        drop(live);
+        local.size = declared;
+        info.write_unaligned(local);
+        std::ptr::write_bytes(info.cast::<u8>().add(base), 0, declared as usize - base);
+        Ok(n)
+    })
+}
+
 unsafe fn uidna_u16_call(
-    sym_fn: Option<
-        unsafe extern "C" fn(
-            *const c_void,
-            *const u16,
-            i32,
-            *mut u16,
-            i32,
-            *mut UIDNAInfo,
-            *mut i32,
-        ) -> i32,
-    >,
+    sym_fn: Option<IdnaMap<u16>>,
     idna: *const c_void,
     src: *const u16,
     len: i32,
@@ -8552,63 +8384,19 @@ unsafe fn uidna_u16_call(
     info: *mut UIDNAInfo,
     status: *mut i32,
 ) -> i32 {
-    let mut err = read_err(status);
-    if u_failure(err) {
-        return 0;
-    }
-    let Some(f) = sym_fn else {
-        write_err(status, U_UNSUPPORTED_ERROR);
-        return 0;
-    };
-    let aligned = read_u16_aligned_z(src, len);
-    let mut local_info = if info.is_null() {
-        UIDNAInfo {
-            size: std::mem::size_of::<UIDNAInfo>() as i16,
-            ..Default::default()
-        }
-    } else {
-        std::ptr::read_unaligned(info)
-    };
-    let info_ptr = if info.is_null() {
-        std::ptr::null_mut()
-    } else {
-        &mut local_info
-    };
-    let mut host = vec![0u16; cap.max(0) as usize];
-    let pass_out = if dest.is_null() || cap <= 0 {
-        std::ptr::null_mut()
-    } else {
-        host.as_mut_ptr()
-    };
-    let n = f(
-        idna,
-        if src.is_null() { std::ptr::null() } else { aligned.as_ptr() },
-        len,
-        pass_out,
-        cap,
-        info_ptr,
-        &mut err,
-    );
-    copy_host_u16_to_guest(dest, cap, &host, n);
-    if !info.is_null() {
-        std::ptr::write_unaligned(info, local_info);
-    }
-    write_err(status, err);
-    n
+    idna_map(idna, info, status, |local, err| {
+        let map = sym_fn.ok_or(U_UNSUPPORTED_ERROR)?;
+        require(src.is_null() || src != dest)?;
+        let text = dates::input(src, len)?;
+        let n = (text.len() - 1) as i32;
+        dates::output(dest, cap, |out| {
+            map(idna, text.as_ptr(), n, out, cap, local, err)
+        })
+    })
 }
 
 unsafe fn uidna_utf8_call(
-    sym_fn: Option<
-        unsafe extern "C" fn(
-            *const c_void,
-            *const c_char,
-            i32,
-            *mut c_char,
-            i32,
-            *mut UIDNAInfo,
-            *mut i32,
-        ) -> i32,
-    >,
+    sym_fn: Option<IdnaMap<c_char>>,
     idna: *const c_void,
     src: *const c_char,
     len: i32,
@@ -8617,40 +8405,18 @@ unsafe fn uidna_utf8_call(
     info: *mut UIDNAInfo,
     status: *mut i32,
 ) -> i32 {
-    let mut err = read_err(status);
-    if u_failure(err) {
-        return 0;
-    }
-    let Some(f) = sym_fn else {
-        write_err(status, U_UNSUPPORTED_ERROR);
-        return 0;
-    };
-    let mut local_info = if info.is_null() {
-        UIDNAInfo {
-            size: std::mem::size_of::<UIDNAInfo>() as i16,
-            ..Default::default()
-        }
-    } else {
-        std::ptr::read_unaligned(info)
-    };
-    let info_ptr = if info.is_null() {
-        std::ptr::null_mut()
-    } else {
-        &mut local_info
-    };
-    let mut host = vec![0u8; cap.max(0) as usize];
-    let pass_out = if dest.is_null() || cap <= 0 {
-        std::ptr::null_mut()
-    } else {
-        host.as_mut_ptr() as *mut c_char
-    };
-    let n = f(idna, src, len, pass_out, cap, info_ptr, &mut err);
-    copy_host_u8_to_guest(dest, cap, &host, n);
-    if !info.is_null() {
-        std::ptr::write_unaligned(info, local_info);
-    }
-    write_err(status, err);
-    n
+    idna_map(idna, info, status, |local, err| {
+        let map = sym_fn.ok_or(U_UNSUPPORTED_ERROR)?;
+        require(src.is_null() || src != dest)?;
+        output(dest, cap)?;
+        let mut text = checked_text_input(src, len)?;
+        let n = text.len() as i32;
+        text.try_reserve(1).map_err(|_| U_MEMORY_ALLOCATION_ERROR)?;
+        text.push(0);
+        // ICU's UTF-8 sink accepts byte-aligned targets and may write a
+        // partial prefix. Snapshot the source to handle partial overlap.
+        Ok(map(idna, text.as_ptr(), n, dest, cap, local, err))
+    })
 }
 
 pub unsafe extern "win64" fn uidna_labelToASCII(
@@ -9048,166 +8814,13 @@ pub unsafe extern "win64" fn ubidi_writeReverse(
     needed as i32
 }
 
-pub unsafe extern "win64" fn ubidi_open() -> *mut c_void {
-    icu_sym!("ubidi_open", unsafe extern "C" fn() -> *mut c_void)
-        .map_or(std::ptr::null_mut(), |f| f())
-}
-
-pub unsafe extern "win64" fn ubidi_openSized(
-    max_length: i32,
-    max_run_count: i32,
-    status: *mut i32,
-) -> *mut c_void {
-    let mut err = read_err(status);
-    if u_failure(err) {
-        return std::ptr::null_mut();
-    }
-    let Some(f) = icu_sym!(
-        "ubidi_openSized",
-        unsafe extern "C" fn(i32, i32, *mut i32) -> *mut c_void
-    ) else {
-        write_err(status, U_UNSUPPORTED_ERROR);
-        return std::ptr::null_mut();
-    };
-    let h = f(max_length, max_run_count, &mut err);
-    write_err(status, err);
-    h
-}
-
-fn ubidi_registry() -> &'static Mutex<HashMap<usize, Box<[u16]>>> {
-    static MAP: OnceLock<Mutex<HashMap<usize, Box<[u16]>>>> = OnceLock::new();
-    MAP.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-pub unsafe extern "win64" fn ubidi_close(bidi: *mut c_void) {
-    if bidi.is_null() {
-        return;
-    }
-    if let Some(f) = icu_sym!("ubidi_close", unsafe extern "C" fn(*mut c_void)) {
-        f(bidi);
-    }
-    let old = ubidi_registry()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&(bidi as usize));
-    drop(old);
-}
-
-pub unsafe extern "win64" fn ubidi_setPara(
-    bidi: *mut c_void,
-    text: *const u16,
-    length: i32,
-    para_level: u8,
-    embedding_levels: *mut u8,
-    status: *mut i32,
-) {
-    let mut err = read_err(status);
-    if u_failure(err) {
-        return;
-    }
-    let Some(f) = icu_sym!(
-        "ubidi_setPara",
-        unsafe extern "C" fn(*mut c_void, *const u16, i32, u8, *mut u8, *mut i32)
-    ) else {
-        write_err(status, U_UNSUPPORTED_ERROR);
-        return;
-    };
-    // Per ICU's ubidi_setPara contract, UBiDi retains the text pointer without copying
-    // until the next ubidi_setPara or ubidi_close. Pin an owned boxed slice (stable address)
-    // in ubidi_registry() and drop any previous buffer only after ubidi_setPara returns.
-    let pinned: Option<Box<[u16]>> = if text.is_null() {
-        None
-    } else {
-        Some(read_u16_aligned(text, length).into_boxed_slice())
-    };
-    let (ptr, len) = match &pinned {
-        Some(buf) => (buf.as_ptr(), buf.len() as i32),
-        None => (std::ptr::null(), 0),
-    };
-    f(bidi, ptr, len, para_level, embedding_levels, &mut err);
-    if !bidi.is_null() {
-        let old = {
-            let mut map = ubidi_registry()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some(buf) = pinned {
-                map.insert(bidi as usize, buf)
-            } else {
-                map.remove(&(bidi as usize))
-            }
-        };
-        drop(old);
-    }
-    write_err(status, err);
-}
-
-pub unsafe extern "win64" fn ubidi_getDirection(bidi: *const c_void) -> i32 {
-    icu_sym!("ubidi_getDirection", unsafe extern "C" fn(*const c_void) -> i32)
-        .map_or(0, |f| f(bidi))
-}
-
-pub unsafe extern "win64" fn ubidi_getBaseDirection(text: *const u16, length: i32) -> i32 {
-    let aligned = read_u16_aligned(text, length);
-    icu_sym!(
-        "ubidi_getBaseDirection",
-        unsafe extern "C" fn(*const u16, i32) -> i32
-    )
-    .map_or(3, |f| f(aligned.as_ptr(), aligned.len() as i32))
-}
-
-pub unsafe extern "win64" fn ubidi_countRuns(bidi: *mut c_void, status: *mut i32) -> i32 {
-    let mut err = read_err(status);
-    if u_failure(err) {
-        return 0;
-    }
-    let Some(f) = icu_sym!(
-        "ubidi_countRuns",
-        unsafe extern "C" fn(*mut c_void, *mut i32) -> i32
-    ) else {
-        write_err(status, U_UNSUPPORTED_ERROR);
-        return 0;
-    };
-    let r = f(bidi, &mut err);
-    write_err(status, err);
-    r
-}
-
-pub unsafe extern "win64" fn ubidi_getVisualRun(
-    bidi: *mut c_void,
-    run_index: i32,
-    p_logical_start: *mut i32,
-    p_length: *mut i32,
-) -> i32 {
-    let Some(f) = icu_sym!(
-        "ubidi_getVisualRun",
-        unsafe extern "C" fn(*mut c_void, i32, *mut i32, *mut i32) -> i32
-    ) else {
-        return 0;
-    };
-    let mut start = 0i32;
-    let mut len = 0i32;
-    let dir = f(bidi, run_index, &mut start, &mut len);
-    if !p_logical_start.is_null() {
-        std::ptr::write_unaligned(p_logical_start, start);
-    }
-    if !p_length.is_null() {
-        std::ptr::write_unaligned(p_length, len);
-    }
-    dir
-}
-
 pub unsafe extern "win64" fn uenum_close(en: *mut c_void) {
-    if en.is_null() {
-        return;
-    }
-    if let Some(f) = icu_sym!("uenum_close", unsafe extern "C" fn(*mut c_void)) {
-        f(en);
-    }
+    close_enum(en);
 }
 
 pub unsafe extern "win64" fn uenum_count(en: *mut c_void, status: *mut i32) -> i32 {
     let mut err = read_err(status);
-    if u_failure(err) {
+    if status.is_null() || u_failure(err) {
         return -1;
     }
     let Some(f) = icu_sym!(
@@ -9217,9 +8830,44 @@ pub unsafe extern "win64" fn uenum_count(en: *mut c_void, status: *mut i32) -> i
         write_err(status, U_UNSUPPORTED_ERROR);
         return -1;
     };
-    let r = f(en, &mut err);
+    let Some(count) = with_enum(en, |h| f(h, &mut err)) else {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR);
+        return -1;
+    };
     write_err(status, err);
-    r
+    count
+}
+
+type EnumNext<T> = unsafe extern "C" fn(*mut c_void, *mut i32, *mut i32) -> *const T;
+
+unsafe fn next_enum<T>(
+    en: *mut c_void,
+    result_len: *mut i32,
+    status: *mut i32,
+    next: Option<EnumNext<T>>,
+) -> *const T {
+    let mut err = read_err(status);
+    if status.is_null() || u_failure(err) {
+        return std::ptr::null();
+    }
+    if optional_output(result_len).is_err() {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR);
+        return std::ptr::null();
+    }
+    let Some(next) = next else {
+        write_err(status, U_UNSUPPORTED_ERROR);
+        return std::ptr::null();
+    };
+    let mut len = 0;
+    let Some(item) = with_enum(en, |h| next(h, &mut len, &mut err)) else {
+        write_err(status, U_ILLEGAL_ARGUMENT_ERROR);
+        return std::ptr::null();
+    };
+    if !result_len.is_null() && !item.is_null() && !u_failure(err) {
+        result_len.write_unaligned(len);
+    }
+    write_err(status, err);
+    item
 }
 
 pub unsafe extern "win64" fn uenum_next(
@@ -9227,28 +8875,7 @@ pub unsafe extern "win64" fn uenum_next(
     result_len: *mut i32,
     status: *mut i32,
 ) -> *const c_char {
-    let mut err = read_err(status);
-    if u_failure(err) {
-        return std::ptr::null();
-    }
-    let Some(f) = icu_sym!(
-        "uenum_next",
-        unsafe extern "C" fn(*mut c_void, *mut i32, *mut i32) -> *const c_char
-    ) else {
-        write_err(status, U_UNSUPPORTED_ERROR);
-        return std::ptr::null();
-    };
-    let mut len = 0i32;
-    let r = f(
-        en,
-        if result_len.is_null() { std::ptr::null_mut() } else { &mut len },
-        &mut err,
-    );
-    if !result_len.is_null() {
-        std::ptr::write_unaligned(result_len, len);
-    }
-    write_err(status, err);
-    r
+    next_enum(en, result_len, status, icu_sym!("uenum_next", EnumNext<c_char>))
 }
 
 pub unsafe extern "win64" fn uenum_unext(
@@ -9256,37 +8883,20 @@ pub unsafe extern "win64" fn uenum_unext(
     result_len: *mut i32,
     status: *mut i32,
 ) -> *const u16 {
-    let mut err = read_err(status);
-    if u_failure(err) {
-        return std::ptr::null();
-    }
-    let Some(f) = icu_sym!(
-        "uenum_unext",
-        unsafe extern "C" fn(*mut c_void, *mut i32, *mut i32) -> *const u16
-    ) else {
-        write_err(status, U_UNSUPPORTED_ERROR);
-        return std::ptr::null();
-    };
-    let mut len = 0i32;
-    let r = f(
-        en,
-        if result_len.is_null() { std::ptr::null_mut() } else { &mut len },
-        &mut err,
-    );
-    if !result_len.is_null() {
-        std::ptr::write_unaligned(result_len, len);
-    }
-    write_err(status, err);
-    r
+    next_enum(en, result_len, status, icu_sym!("uenum_unext", EnumNext<u16>))
 }
 
 pub unsafe extern "win64" fn uenum_reset(en: *mut c_void, status: *mut i32) {
     let mut err = read_err(status);
-    if u_failure(err) {
+    if status.is_null() || u_failure(err) {
         return;
     }
     if let Some(f) = icu_sym!("uenum_reset", unsafe extern "C" fn(*mut c_void, *mut i32)) {
-        f(en, &mut err);
+        if with_enum(en, |h| f(h, &mut err)).is_none() {
+            err = U_ILLEGAL_ARGUMENT_ERROR;
+        }
+    } else {
+        err = U_UNSUPPORTED_ERROR;
     }
     write_err(status, err);
 }
@@ -9334,6 +8944,7 @@ mod tests {
     use super::*;
     use crate::strings::to_wide_z;
     use std::ffi::CStr;
+    use std::ptr::{null, null_mut};
 
     #[repr(align(8))]
     struct OddBuffer([u8; 96]);
@@ -9744,6 +9355,159 @@ mod tests {
                 dest.write_unaligned(0xaaaa);
                 assert_eq!(u_unescape(invalid.as_ptr().cast(), dest, 11), 0);
                 assert_eq!(dest.read_unaligned(), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn shared_icu_rejects_allocator_replacement_and_preserves_status() {
+        unsafe {
+            let mut status = OddBuffer([0xcc; 96]);
+            let err = status.put(&[U_ZERO_ERROR]);
+            let context = std::ptr::null();
+            for callbacks in [(0, 2, 3), (1, 0, 3), (1, 2, 0)] {
+                err.write_unaligned(0);
+                u_setMemoryFunctions(context, callbacks.0, callbacks.1, callbacks.2, err);
+                assert_eq!(err.read_unaligned(), U_ILLEGAL_ARGUMENT_ERROR);
+            }
+            err.write_unaligned(U_USING_DEFAULT_WARNING);
+            u_setMemoryFunctions(context, 1, 2, 3, err);
+            assert_eq!(err.read_unaligned(), U_UNSUPPORTED_ERROR);
+            u_setMemoryFunctions(context, 0, 0, 0, err);
+            assert_eq!(err.read_unaligned(), U_UNSUPPORTED_ERROR);
+            assert_eq!((status.0[0], status.0[5]), (0xcc, 0xcc));
+
+            // No guest callback can take over allocations of later host calls.
+            err.write_unaligned(0);
+            u_init(err);
+            assert!(!u_failure(err.read_unaligned()));
+            let mut version = [0xaa; 6];
+            u_getVersion(version.as_mut_ptr().add(1));
+            assert!((1..0xaa).contains(&version[1]));
+            assert_eq!((version[0], version[5]), (0xaa, 0xaa));
+            version[1..5].fill(0xaa);
+            u_getUnicodeVersion(version.as_mut_ptr().add(1));
+            assert!((1..0xaa).contains(&version[1]));
+            assert_eq!((version[0], version[5]), (0xaa, 0xaa));
+        }
+    }
+
+    #[test]
+    fn idna_extended_info_is_cleared_to_declared_size_only() {
+        unsafe {
+            let mut err = 0;
+            let handle = uidna_openUTS46(0, &mut err);
+            assert!(!handle.is_null() && !u_failure(err));
+            let mut record = OddBuffer([0xcc; 96]);
+            let info = record.put(&[32i16]).cast::<UIDNAInfo>();
+            let mut out = [0x5a_u8; 32];
+            let convert = |status, dest| {
+                uidna_labelToASCII_UTF8(
+                    handle,
+                    c"bücher".as_ptr(),
+                    -1,
+                    dest,
+                    32,
+                    info,
+                    status,
+                )
+            };
+            assert_eq!(convert(&mut err, out.as_mut_ptr().cast()), 13);
+            assert_eq!(&out[..14], b"xn--bcher-kva\0");
+            assert_eq!(out[14], 0x5a);
+            let result = info.read_unaligned();
+            assert_eq!((result.size, result.errors), (32, 0));
+            assert_eq!((record.0[0], record.0[33]), (0xcc, 0xcc));
+            assert!(record.0[17..33].iter().all(|&b| b == 0));
+
+            let mut dest = OddBuffer([0xee; 96]);
+            let text = dest.put(&[0x5555u16]);
+            let bad_label = to_wide_z("a.b");
+            err = 0;
+            assert_eq!(
+                uidna_labelToASCII(handle, bad_label.as_ptr(), -1, text, 32, info, &mut err),
+                3
+            );
+            assert!(!u_failure(err));
+            assert_ne!(info.read_unaligned().errors & 0x200, 0); // UIDNA_ERROR_LABEL_HAS_DOT
+            assert_eq!((dest.0[0], dest.0[9]), (0xee, 0xee));
+
+            info.cast::<i16>().write_unaligned(15);
+            let before = record.0;
+            out.fill(0x5a);
+            err = 0;
+            assert_eq!(convert(&mut err, out.as_mut_ptr().cast()), 0);
+            assert_eq!(err, U_ILLEGAL_ARGUMENT_ERROR);
+            assert_eq!(before, record.0);
+            assert_eq!(out, [0x5a; 32]);
+
+            info.cast::<i16>().write_unaligned(16);
+            uidna_close(handle);
+            uidna_close(handle);
+            err = 0;
+            assert_eq!(convert(&mut err, out.as_mut_ptr().cast()), 0);
+            assert_eq!(err, U_ILLEGAL_ARGUMENT_ERROR);
+            assert_eq!(out, [0x5a; 32]);
+        }
+    }
+
+    #[test]
+    fn case_maps_snapshot_overlaps_and_pin_title_iterator_input() {
+        unsafe {
+            let mut storage = OddBuffer([0xaa; 96]);
+            let input = to_wide_z("straße");
+            let src = storage.put(&input);
+            let mut err = 0;
+            let de = c"de".as_ptr();
+            let before = storage.0;
+            assert_eq!(u_strToUpper(src.add(1), 3, src, -1, de, &mut err), 7);
+            assert_eq!(err, U_BUFFER_OVERFLOW_ERROR);
+            assert_eq!(storage.0, before);
+            err = 0;
+            assert_eq!(u_strToUpper(src, 8, src, -1, de, &mut err), 7);
+            assert!(!u_failure(err));
+            assert_eq!(read_u16_aligned(src, 8), to_wide_z("STRASSE"));
+            assert_eq!((storage.0[0], storage.0[17]), (0xaa, 0xaa));
+            let tr = c"tr".as_ptr();
+            let src = storage.put(&to_wide_z("Iİ"));
+            assert_eq!(u_strToLower(src, 3, src, -1, tr, &mut err), 2);
+            assert_eq!(read_u16_aligned(src, 3), to_wide_z("ıi"));
+
+            let en = c"en".as_ptr();
+            let iter = ubrk_open(1, en, std::ptr::null(), 0, &mut err);
+            assert!(!iter.is_null() && !u_failure(err));
+            let src = storage.put(&to_wide_z("aBC dEF"));
+            err = 0;
+            assert_eq!(u_strToTitle(src, 8, src, -1, iter, en, &mut err), 7);
+            assert_eq!(read_u16_aligned(src, 8), to_wide_z("Abc Def"));
+            assert_eq!(ubrk_current(iter), 7);
+            storage.0.fill(0);
+            assert_eq!(ubrk_first(iter), 0);
+            assert_eq!(ubrk_next(iter), 3);
+            assert_eq!(ubrk_next(iter), 4);
+            assert_eq!(ubrk_last(iter), 7);
+            ubrk_close(iter);
+            err = 0;
+            assert_eq!(u_strToTitle(src, 8, src, -1, iter, en, &mut err), 0);
+            assert_eq!(err, U_ILLEGAL_ARGUMENT_ERROR);
+        }
+    }
+
+    #[test]
+    fn successful_termination_clears_only_the_unterminated_warning() {
+        unsafe {
+            let mut out = [0i8; 4];
+            let mut wide = [0u16; 4];
+            for (initial, expected) in [
+                (U_STRING_NOT_TERMINATED_WARNING, 0),
+                (U_USING_FALLBACK_WARNING, U_USING_FALLBACK_WARNING),
+            ] {
+                let mut err = initial;
+                assert_eq!(write_cstr_icu(out.as_mut_ptr(), 4, b"abc", &mut err), 3);
+                assert_eq!(err, expected);
+                err = initial;
+                assert_eq!(write_u16_icu(wide.as_mut_ptr(), 4, &[1, 2, 3], &mut err), 3);
+                assert_eq!(err, expected);
             }
         }
     }
@@ -11221,6 +10985,239 @@ mod tests {
     }
 
     #[test]
+    fn icu_calendar_round_trip_uses_full_width_dates_and_odd_status() {
+        unsafe {
+            let mut status = OddBuffer([0xa5; 96]);
+            let err = status.put(&[0i32]);
+            let mut zone = OddBuffer([0xa5; 96]);
+            let cal = ucal_open(zone.put(&to_wide_z("UTC")), -1, c"en_US".as_ptr(), 1, err);
+            assert!(!cal.is_null() && !u_failure(err.read_unaligned()));
+            assert!(!ucal_getTZDataVersion(err).is_null());
+            ucal_clear(cal);
+            assert_eq!(ucal_isSet(cal, 1), 0);
+            ucal_setDateTime(cal, 1970, 0, 1, 0, 0, 0, err);
+            assert_eq!(ucal_get_millis_impl(cal, err), 0.0);
+            ucal_set(cal, 14, 125);
+            assert_eq!(ucal_isSet(cal, 14), 1);
+            assert_eq!(ucal_get_millis_impl(cal, err), 125.0);
+            ucal_clearField(cal, 14);
+            assert_eq!(ucal_isSet(cal, 14), 0);
+            ucal_set_millis_impl(cal, 125.0, err);
+            ucal_roll(cal, 5, 31, err);
+            assert_eq!(ucal_get(cal, 5, err), 1);
+            ucal_add(cal, 2, 1, err);
+            assert_eq!(ucal_get(cal, 2, err), 1);
+            let day = 86_400_000.0;
+            let target = day * 34.0 + 125.0;
+            #[cfg(target_arch = "aarch64")]
+            let delta = ucal_get_field_difference_impl::bridge(
+                cal as u64, 0, 5, err as u64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 17.0, target, 19.0,
+                20.0,
+            );
+            #[cfg(not(target_arch = "aarch64"))]
+            let delta = ucal_get_field_difference_impl(cal, target, 5, err);
+            assert_eq!(delta, 3);
+            assert_eq!(ucal_get_millis_impl(cal, err), target);
+            assert_eq!(ucal_is_weekend_impl(cal, day * 2.0, err), 1);
+            assert_eq!(ucal_inDaylightTime(cal, err), 0);
+            ucal_setAttribute(cal, 1, 2);
+            assert_eq!(ucal_getAttribute(cal, 1), 2);
+            assert_eq!(ucal_getAttribute(cal, 99), -1);
+            let copy = ucal_clone(cal, err);
+            assert!(!copy.is_null());
+            let before = ucal_get_gregorian_change_impl(cal, err);
+            ucal_set_gregorian_change_impl(copy, 0.0, err);
+            assert_eq!(ucal_get_gregorian_change_impl(copy, err), 0.0);
+            assert_eq!(ucal_get_gregorian_change_impl(cal, err), before);
+            ucal_setDate(copy, 2000, 1, 29, err);
+            assert_eq!(ucal_get(copy, 1, err), 2000);
+            assert_eq!(ucal_get(cal, 1, err), 1970);
+            assert!(!u_failure(err.read_unaligned()));
+            ucal_close(copy);
+            ucal_close(cal);
+            assert_eq!(ucal_get(cal, 1, err), -1);
+            assert_eq!(err.read_unaligned(), U_ILLEGAL_ARGUMENT_ERROR);
+            assert_eq!(status.0[0], 0xa5);
+            assert_eq!(status.0[5], 0xa5);
+        }
+    }
+
+    #[test]
+    fn icu_date_pattern_format_parse_and_symbol_ranges_are_unaligned() {
+        unsafe {
+            let mut status = OddBuffer([0xa5; 96]);
+            let err = status.put(&[0i32]);
+            let mut pattern = OddBuffer([0xa5; 96]);
+            let mut zone = OddBuffer([0xa5; 96]);
+            let fmt = udat_open(
+                -2,
+                -2,
+                c"en_US".as_ptr(),
+                zone.put(&to_wide_z("UTC")),
+                3,
+                pattern.put(&to_wide_z("yyyy-MM-dd")),
+                10,
+                err,
+            );
+            assert!(!fmt.is_null() && !u_failure(err.read_unaligned()));
+            let mut out = OddBuffer([0xa5; 96]);
+            let dest = out.put(&[0u16]);
+            let mut pos = OddBuffer([0xa5; 96]);
+            let field = pos.put(&[1i32]).cast::<UFieldPosition>();
+            let n = udat_format_impl(fmt, 0.0, dest, 32, field, err);
+            assert_eq!(n, 10);
+            assert_eq!(read_u16_aligned(dest, n + 1), to_wide_z("1970-01-01"));
+            let field = field.read_unaligned();
+            assert_eq!((field.begin_index, field.end_index), (0, 4));
+            assert_eq!(
+                (out.0[0], out.0[23], pos.0[0], pos.0[13]),
+                (0xa5, 0xa5, 0xa5, 0xa5)
+            );
+
+            let mut text = OddBuffer([0xa5; 96]);
+            let src = text.put(&to_wide_z("~2000-02-29!"));
+            let offset = pos.put(&[1i32]);
+            assert_eq!(
+                udat_parse_impl(fmt, src, -1, offset, err),
+                951_782_400_000.0
+            );
+            assert_eq!(offset.read_unaligned(), 11);
+            offset.write_unaligned(-1);
+            assert_eq!(udat_parse_impl(fmt, src, 12, offset, err), 0.0);
+            assert_eq!(offset.read_unaligned(), -1);
+            assert_eq!(err.read_unaligned(), U_ILLEGAL_ARGUMENT_ERROR);
+
+            err.write_unaligned(0);
+            let copy = udat_clone(fmt, err);
+            assert!(!copy.is_null());
+            udat_set_2digit_year_start_impl(copy, 0.0, err);
+            assert_eq!(udat_get_2digit_year_start_impl(copy, err), 0.0);
+            udat_applyPattern(copy, 0, pattern.put(&to_wide_z("dd/MM/yy")), -1);
+            let n = udat_toPattern(copy, 0, dest, 32, err);
+            assert_eq!(read_u16_aligned(dest, n + 1), to_wide_z("dd/MM/yy"));
+            let n = udat_toPattern(fmt, 0, dest, 32, err);
+            assert_eq!(read_u16_aligned(dest, n + 1), to_wide_z("yyyy-MM-dd"));
+            assert_eq!(udat_countSymbols(fmt, 1), 12);
+            let n = udat_getSymbols(fmt, 1, 0, dest, 32, err);
+            assert_eq!(read_u16_aligned(dest, n + 1), to_wide_z("January"));
+            assert_eq!(udat_getSymbols(fmt, 1, -1, dest, 32, err), -1);
+            assert_eq!(err.read_unaligned(), U_INDEX_OUTOFBOUNDS_ERROR);
+            assert_eq!(read_u16_aligned(dest, n + 1), to_wide_z("January"));
+            udat_close(copy);
+            udat_close(fmt);
+        }
+    }
+
+    #[test]
+    fn icu_date_setters_copy_inputs_and_expire_borrowed_views() {
+        unsafe {
+            let mut err = 0;
+            let fmt = udat_open(
+                -2,
+                -2,
+                c"en_US".as_ptr(),
+                to_wide_z("UTC").as_ptr(),
+                -1,
+                to_wide_z("HH:mm").as_ptr(),
+                -1,
+                &mut err,
+            );
+            let cal = ucal_open(
+                to_wide_z("Asia/Tokyo").as_ptr(),
+                -1,
+                c"en_US".as_ptr(),
+                1,
+                &mut err,
+            );
+            let num = unum_open(
+                1,
+                std::ptr::null(),
+                0,
+                c"en_US".as_ptr(),
+                std::ptr::null_mut(),
+                &mut err,
+            );
+            assert!(!fmt.is_null() && !cal.is_null() && !num.is_null());
+            let old_cal = udat_getCalendar(fmt);
+            let old_num = udat_getNumberFormat(fmt);
+            assert!(valid_calendar(old_cal) && !owned_calendar(old_cal));
+            assert!(valid_number(old_num) && !owned_number(old_num));
+            udat_setCalendar(fmt, cal);
+            udat_setNumberFormat(fmt, num);
+            assert!(!valid_calendar(old_cal) && !valid_number(old_num));
+            assert!(owned_calendar(cal) && owned_number(num));
+            ucal_close(cal);
+            unum_close(num);
+            let borrowed = udat_getCalendar(fmt);
+            let number = udat_getNumberFormat(fmt);
+            assert!(valid_calendar(borrowed) && valid_number(number));
+            let mut out = [0u16; 32];
+            let n = udat_format_impl(
+                fmt,
+                0.0,
+                out.as_mut_ptr(),
+                32,
+                std::ptr::null_mut(),
+                &mut err,
+            );
+            assert_eq!(&out[..n as usize + 1], to_wide_z("09:00"));
+            assert!(!u_failure(err));
+            udat_close(fmt);
+            assert!(!valid_calendar(borrowed) && !valid_number(number));
+        }
+    }
+
+    #[test]
+    fn icu_date_style_ignores_unused_pattern_and_preserves_sticky_errors() {
+        unsafe {
+            let mut err = 0;
+            let bad = std::ptr::dangling::<u16>();
+            let fmt = udat_open(
+                -1,
+                2,
+                c"en_US".as_ptr(),
+                std::ptr::null(),
+                0,
+                bad,
+                -2,
+                &mut err,
+            );
+            assert!(!fmt.is_null() && !u_failure(err));
+            udat_close(fmt);
+            err = U_PARSE_ERROR;
+            assert_eq!(ucal_get(std::ptr::null(), 0, &mut err), -1);
+            assert_eq!(ucal_inDaylightTime(std::ptr::null(), &mut err), -1);
+            assert_eq!(
+                ucal_get_field_difference_impl(std::ptr::null_mut(), 0.0, 5, &mut err),
+                0
+            );
+            let mut pos = 7;
+            assert_eq!(
+                udat_parse_impl(std::ptr::null(), bad, -1, &mut pos, &mut err),
+                0.0
+            );
+            assert_eq!((pos, err), (7, U_PARSE_ERROR));
+
+            err = 0;
+            assert!(ucal_open(std::ptr::null(), 0, c"en_US".as_ptr(), 99, &mut err).is_null());
+            assert_eq!(err, U_ILLEGAL_ARGUMENT_ERROR);
+            err = 0;
+            assert!(udat_open(
+                99,
+                2,
+                c"en_US".as_ptr(),
+                std::ptr::null(),
+                0,
+                bad,
+                -2,
+                &mut err
+            )
+            .is_null());
+            assert_eq!(err, U_ILLEGAL_ARGUMENT_ERROR);
+        }
+    }
+
+    #[test]
     fn ubidi_set_para_pins_text_until_next_call_and_close() {
         unsafe {
             let bidi = ubidi_open();
@@ -11240,12 +11237,7 @@ mod tests {
             assert!(!u_failure(err), "ubidi_setPara failed with {err}");
             // Overwrite guest buffer to confirm UBiDi reads the pinned copy, not guest stack memory.
             guest_buf.fill(0);
-            assert!(
-                ubidi_registry()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .contains_key(&(bidi as usize))
-            );
+            assert!(bidi::tests::pins_text(bidi));
             let dir = ubidi_getDirection(bidi);
             assert_eq!(dir, 2); // UBIDI_MIXED
             let runs = ubidi_countRuns(bidi, &mut err);
@@ -11266,15 +11258,12 @@ mod tests {
             assert!(!u_failure(err));
             assert_eq!(ubidi_getDirection(bidi), 0); // UBIDI_LTR
 
-            // Null text passes null through safely and releases the pinned buffer
+            // A failed replacement leaves the previous native text alive.
             err = U_ZERO_ERROR;
             ubidi_setPara(bidi, std::ptr::null(), 0, 0, std::ptr::null_mut(), &mut err);
-            assert!(
-                !ubidi_registry()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .contains_key(&(bidi as usize))
-            );
+            assert_eq!(err, U_ILLEGAL_ARGUMENT_ERROR);
+            assert_eq!(ubidi_getLength(bidi), 5);
+            assert!(bidi::tests::pins_text(bidi));
 
             // Re-pin and verify ubidi_close releases registry entry
             err = U_ZERO_ERROR;
@@ -11287,19 +11276,302 @@ mod tests {
                 &mut err,
             );
             assert!(!u_failure(err));
-            assert!(
-                ubidi_registry()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .contains_key(&(bidi as usize))
-            );
+            assert!(bidi::tests::pins_text(bidi));
             ubidi_close(bidi);
-            assert!(
-                !ubidi_registry()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .contains_key(&(bidi as usize))
+            assert!(!bidi::tests::pins_text(bidi));
+        }
+    }
+
+    #[test]
+    fn collator_predicates_reject_invalid_handles_and_preserve_failed_status() {
+        unsafe {
+            let bad = 1usize as *mut c_void;
+            let s = [97u16, 0];
+            let mut err = U_INVALID_FORMAT_ERROR;
+            assert!(ucol_open(bad.cast(), &mut err).is_null());
+            assert_eq!(
+                ucol_strcollUTF8(bad, bad.cast(), -1, null(), 1, &mut err),
+                0
             );
+            ucol_setAttribute(bad, 7, 17, &mut err);
+            assert_eq!(ucol_getAttribute(bad, 7, &mut err), -1);
+            assert_eq!(err, U_INVALID_FORMAT_ERROR);
+            assert_eq!(ucol_equal(bad, s.as_ptr(), 1, s.as_ptr(), 1), 0);
+            assert_eq!(ucol_greaterOrEqual(bad, s.as_ptr(), 1, s.as_ptr(), 1), 0);
+            assert_eq!(ucol_getStrength(bad), -1);
+            assert_eq!(ucol_getSortKey(bad, s.as_ptr(), 1, null_mut(), 0), 0);
+            ucol_close(bad);
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[test]
+    fn collation_uses_checked_unaligned_text_status_and_sort_key_capacities() {
+        unsafe {
+            let mut status = [0xaau8; 8];
+            let err = status
+                .as_mut_ptr()
+                .add(1 + (status.as_ptr() as usize & 1))
+                .cast::<i32>();
+            err.write_unaligned(0);
+            let coll = ucol_open(c"root".as_ptr(), err);
+            assert!(!coll.is_null());
+            let mut text = [0xaau8; 8];
+            let upper = text
+                .as_mut_ptr()
+                .add(1 + (text.as_ptr() as usize & 1))
+                .cast::<u16>();
+            upper.write_unaligned(b'A' as u16);
+            upper.add(1).write_unaligned(0);
+            let lower = [97u16];
+            let b = [98u16];
+            ucol_setStrength(coll, 0);
+            assert_eq!(ucol_getStrength(coll), 0);
+            assert_eq!(ucol_getAttribute(coll, 5, err), 0);
+            assert_eq!(ucol_equal(coll, upper, -1, lower.as_ptr(), 1), 1);
+            assert_eq!(ucol_greaterOrEqual(coll, upper, -1, lower.as_ptr(), 1), 1);
+            assert_eq!(ucol_greater(coll, b.as_ptr(), 1, upper, -1), 1);
+            assert!(ucol_strcoll(coll, upper, -1, b.as_ptr(), 1) < 0);
+            assert_eq!(ucol_equal(coll, null(), 1, null(), 0), 0);
+            assert_eq!(ucol_greaterOrEqual(coll, null(), 1, null(), 0), 0);
+            let n = ucol_getSortKey(coll, upper, -1, null_mut(), 0);
+            assert!((2..16).contains(&n));
+            let mut key = [0xaau8; 18];
+            assert_eq!(
+                ucol_getSortKey(coll, upper, -1, key.as_mut_ptr().add(1), n),
+                n
+            );
+            assert_eq!(key[0], 0xaa);
+            assert_eq!(key[n as usize], 0);
+            assert_eq!(key[n as usize + 1], 0xaa);
+            assert_eq!(ucol_getSortKey(coll, upper, -1, null_mut(), n), 0);
+            assert_eq!(ucol_getSortKey(coll, null(), 1, key.as_mut_ptr(), n), 0);
+            assert_eq!(key[0], 0xaa);
+            ucol_setAttribute(coll, 7, 17, err);
+            assert_eq!(ucol_getAttribute(coll, 7, err), 17);
+            assert!(ucol_strcollUTF8(coll, c"2".as_ptr(), -1, c"10".as_ptr(), 2, err) < 0);
+            assert_eq!(
+                ucol_strcollUTF8(
+                    coll,
+                    [0xffu8].as_ptr().cast(),
+                    1,
+                    c"\u{fffd}".as_ptr(),
+                    -1,
+                    err
+                ),
+                0
+            );
+            assert!(err.read_unaligned() <= 0);
+            assert_eq!(ucol_strcollUTF8(coll, null(), 1, c"x".as_ptr(), 1, err), 0);
+            assert_eq!(err.read_unaligned(), U_ILLEGAL_ARGUMENT_ERROR);
+            ucol_close(coll);
+            err.write_unaligned(0);
+            assert_eq!(ucol_getAttribute(coll, 7, err), -1);
+            assert_eq!(err.read_unaligned(), U_ILLEGAL_ARGUMENT_ERROR);
+            assert_eq!(status[0], 0xaa);
+            assert_eq!(status[7], 0xaa);
+        }
+    }
+
+    fn odd(slot: &mut u64) -> *mut i32 {
+        std::ptr::from_mut(slot).cast::<u8>().wrapping_add(1).cast()
+    }
+
+    #[test]
+    fn locale_parts_and_in_place_conversion_obey_byte_capacities() {
+        unsafe {
+            let mut slot = 0;
+            let err = odd(&mut slot);
+            let mut bytes = [b'?'; 48];
+            let out = bytes.as_mut_ptr().add(1).cast();
+            let id = c"zh-hANT-tw-posix@currency=USD".as_ptr();
+            macro_rules! part {
+                ($f:ident, $expected:literal) => {{
+                    bytes.fill(b'?');
+                    let len = $f(id, out, 46, err);
+                    assert_eq!(len as usize, $expected.len(), stringify!($f));
+                    assert_eq!(err.read_unaligned(), 0);
+                    assert_eq!(CStr::from_ptr(out).to_bytes(), $expected);
+                    assert_eq!((bytes[0], bytes[len as usize + 2]), (b'?', b'?'));
+                }};
+            }
+            part!(uloc_getName, b"zh_Hant_TW_POSIX@currency=USD");
+            part!(uloc_canonicalize, b"zh_Hant_TW_POSIX@currency=USD");
+            part!(uloc_getBaseName, b"zh_Hant_TW_POSIX");
+            part!(uloc_getLanguage, b"zh");
+            part!(uloc_getScript, b"Hant");
+            part!(uloc_getCountry, b"TW");
+            part!(uloc_getVariant, b"POSIX");
+
+            bytes.fill(b'?');
+            assert_eq!(uloc_getName(c"fr-ca".as_ptr(), null_mut(), 0, err), 5);
+            assert_eq!(err.read_unaligned(), U_BUFFER_OVERFLOW_ERROR);
+            err.write_unaligned(0);
+            assert_eq!(uloc_getName(c"fr-ca".as_ptr(), out, 3, err), 5);
+            assert_eq!(&bytes[..5], b"?fr_?");
+            assert_eq!(err.read_unaligned(), U_BUFFER_OVERFLOW_ERROR);
+            err.write_unaligned(0);
+            assert_eq!(uloc_getName(c"fr-ca".as_ptr(), out, 5, err), 5);
+            assert_eq!(&bytes[..7], b"?fr_CA?");
+            assert_eq!(err.read_unaligned(), U_STRING_NOT_TERMINATED_WARNING);
+            bytes[6] = 0;
+            assert_eq!(uloc_getParent(out, out, 6, err), 2);
+            assert_eq!(&bytes[..7], b"?fr\0CA\0");
+            assert_eq!(err.read_unaligned(), 0);
+        }
+    }
+
+    #[test]
+    fn locale_tags_report_the_parsed_prefix_on_overflow_and_reject_missing_sources() {
+        unsafe {
+            let mut slots = [0; 2];
+            let err = odd(&mut slots[0]);
+            let length = odd(&mut slots[1]);
+            let mut bytes = [b'?'; 16];
+            let out = bytes.as_mut_ptr().cast();
+            let tag = c"zh-Hant-TW-!".as_ptr();
+            assert_eq!(uloc_forLanguageTag(tag, out, 3, length, err), 10);
+            assert_eq!(length.read_unaligned(), 10);
+            assert_eq!(&bytes[..4], b"zh_?");
+            assert_eq!(err.read_unaligned(), U_BUFFER_OVERFLOW_ERROR);
+            err.write_unaligned(0);
+            assert_eq!(uloc_forLanguageTag(tag, out, 16, null_mut(), err), 10);
+            assert_eq!(CStr::from_ptr(out), c"zh_Hant_TW");
+            assert_eq!(uloc_toLanguageTag(out, out, 16, 1, err), 10);
+            assert_eq!(CStr::from_ptr(out), c"zh-Hant-TW");
+            assert_eq!(err.read_unaligned(), 0);
+            let before = bytes;
+            assert_eq!(uloc_forLanguageTag(null(), out, 16, length, err), 0);
+            assert_eq!(err.read_unaligned(), U_ILLEGAL_ARGUMENT_ERROR);
+            assert_eq!(length.read_unaligned(), 10);
+            err.write_unaligned(0);
+            assert_eq!(uloc_toLanguageTag(null(), out, 16, 0, err), 0);
+            assert_eq!(err.read_unaligned(), U_ILLEGAL_ARGUMENT_ERROR);
+            assert_eq!(bytes, before);
+            assert_eq!(
+                crate::lookup("icu.dll", "uloc_forLanguageTag"),
+                Some(uloc_forLanguageTag as *const ())
+            );
+        }
+    }
+
+    #[test]
+    fn locale_errors_leave_untouched_outputs_and_short_circuit_bad_addresses() {
+        unsafe {
+            let invalid = 1usize as *const c_char;
+            let mut err = U_INVALID_STATE_ERROR;
+            let mut bytes = [b'?'; 8];
+            let out = bytes.as_mut_ptr().cast();
+            assert_eq!(
+                uloc_forLanguageTag(invalid, out, i32::MAX, 1usize as *mut i32, &mut err),
+                0
+            );
+            assert_eq!(err, U_INVALID_STATE_ERROR);
+            assert_eq!(uloc_getName(invalid, out, 8, null_mut()), 0);
+            err = 0;
+            assert_eq!(uloc_getCountry(invalid, out, 8, &mut err), 0);
+            assert_eq!(err, U_ILLEGAL_ARGUMENT_ERROR);
+            err = 0;
+            assert_eq!(
+                uloc_getName(c"fr".as_ptr(), null_mut(), i32::MAX, &mut err),
+                0
+            );
+            assert_eq!(err, U_ILLEGAL_ARGUMENT_ERROR);
+            err = 0;
+            assert_eq!(uloc_getParent(c"fr_CA".as_ptr(), out, -1, &mut err), 0);
+            assert_eq!(err, U_ILLEGAL_ARGUMENT_ERROR);
+            err = 0;
+            assert_eq!(
+                uloc_forLanguageTag(c"en".as_ptr(), out, 8, 1usize as *mut i32, &mut err),
+                0
+            );
+            assert_eq!(err, U_ILLEGAL_ARGUMENT_ERROR);
+            let short = crate::heap::alloc(3, false).cast::<c_char>();
+            assert!(!short.is_null());
+            short.write_bytes(b'x', 3);
+            err = 0;
+            assert_eq!(uloc_getLanguage(short, out, 8, &mut err), 0);
+            assert_eq!(err, U_ILLEGAL_ARGUMENT_ERROR);
+            err = 0;
+            assert_eq!(uloc_getLocaleForLCID(0x040c, short, 6, &mut err), 0);
+            assert_eq!(err, U_ILLEGAL_ARGUMENT_ERROR);
+            assert_eq!(short.read(), b'x' as c_char);
+            assert!(crate::heap::free(short.cast()));
+            assert_eq!(bytes, [b'?'; 8]);
+        }
+    }
+
+    #[test]
+    fn locale_codes_and_availability_preserve_misses() {
+        unsafe {
+            let mut err = 0;
+            let mut out = [0i8; 8];
+            assert_eq!(
+                uloc_getLocaleForLCID(0x040c, out.as_mut_ptr(), 8, &mut err),
+                5
+            );
+            assert_eq!(err, 0);
+            assert_eq!(CStr::from_ptr(out.as_ptr()), c"fr_FR");
+            assert_eq!(uloc_getLCID(out.as_ptr()), 0x040c);
+            assert_eq!(uloc_getLCID(null()), 0);
+            assert_eq!(CStr::from_ptr(uloc_getISO3Language(out.as_ptr())), c"fra");
+            assert_eq!(CStr::from_ptr(uloc_getISO3Country(out.as_ptr())), c"FRA");
+            assert_eq!(CStr::from_ptr(uloc_getISO3Country(c"fr".as_ptr())), c"");
+            assert_eq!(uloc_isRightToLeft(c"ar_EG".as_ptr()), 1);
+            let count = uloc_countAvailable();
+            assert!(count > 1);
+            assert!(!uloc_getAvailable(count - 1).is_null());
+            assert!(uloc_getAvailable(count).is_null());
+            assert!(uloc_getAvailable(-1).is_null());
+        }
+    }
+
+    #[test]
+    fn guest_default_locale_is_interned_and_leaves_apple_icu_unchanged() {
+        struct Restore(*const c_char);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = locale::set_default_locale(self.0);
+                }
+            }
+        }
+        unsafe {
+            let _restore = Restore(locale::optional_locale(null()).unwrap());
+            let host_get =
+                icu_sym!("uloc_getDefault", unsafe extern "C" fn() -> *const c_char).unwrap();
+            let host = CStr::from_ptr(host_get()).to_owned();
+            let mut slot = 0;
+            let err = odd(&mut slot);
+            err.write_unaligned(U_USING_FALLBACK_WARNING);
+            uloc_setDefault(c"fr-ca".as_ptr(), err);
+            assert_eq!(err.read_unaligned(), U_USING_FALLBACK_WARNING);
+            let retained = uloc_getDefault();
+            assert_eq!(CStr::from_ptr(retained), c"fr_CA");
+            assert_eq!(CStr::from_ptr(uloc_getISO3Country(null())), c"CAN");
+            assert_eq!(CStr::from_ptr(host_get()), host.as_c_str());
+            let mut out = [0i8; 12];
+            err.write_unaligned(0);
+            assert_eq!(uloc_getLanguage(null(), out.as_mut_ptr(), 12, err), 2);
+            assert_eq!(CStr::from_ptr(out.as_ptr()), c"fr");
+            assert_eq!(uloc_getLanguage(c"".as_ptr(), out.as_mut_ptr(), 12, err), 0);
+            uloc_setDefault(c"ar_EG".as_ptr(), err);
+            assert_eq!(uloc_isRightToLeft(null()), 1);
+            assert_eq!(CStr::from_ptr(retained), c"fr_CA");
+            uloc_setDefault(c"fr_CA".as_ptr(), err);
+            assert_eq!(uloc_getDefault(), retained);
+            uloc_setDefault(c"fr_CA@x=".as_ptr(), err);
+            assert_eq!(uloc_getDefault(), retained);
+            assert_eq!(err.read_unaligned(), 0);
+            err.write_unaligned(U_INVALID_STATE_ERROR);
+            uloc_setDefault(1usize as *const c_char, err);
+            assert_eq!(uloc_getDefault(), retained);
+            assert_eq!(err.read_unaligned(), U_INVALID_STATE_ERROR);
+            err.write_unaligned(0);
+            uloc_setDefault(null(), err);
+            assert_eq!(CStr::from_ptr(uloc_getDefault()), host.as_c_str());
+            assert_eq!(CStr::from_ptr(retained), c"fr_CA");
+            assert_eq!(CStr::from_ptr(host_get()), host.as_c_str());
         }
     }
 }

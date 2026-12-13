@@ -1091,7 +1091,13 @@ fn negotiate_encoder_format(container: &Guid, requested: &Guid) -> Guid {
             || *requested == GUID_WICPixelFormat24bppBGR
             || *requested == GUID_WICPixelFormat24bppRGB
             || *requested == GUID_WICPixelFormat8bppGray
+            // Packed PNG palette formats per Wine 12.0-rc2
+            // dlls/windowscodecs/libpng.c (LGPL-2.1-or-later).
+            || *requested == GUID_WICPixelFormat1bppIndexed
+            || *requested == GUID_WICPixelFormat2bppIndexed
+            || *requested == GUID_WICPixelFormat4bppIndexed
             || *requested == GUID_WICPixelFormat8bppIndexed
+            || *requested == GUID_WICPixelFormat48bppRGB
             || *requested == GUID_WICPixelFormat64bppRGBA
         {
             *requested
@@ -3305,4 +3311,35 @@ pub unsafe fn create_class_factory(
     let hr = clf_qi(cf, riid, ppv);
     ComObj::release(cf);
     hr
+}
+
+#[cfg(test)]
+mod indexed_negotiation_tests {
+    use super::*;
+
+    #[test]
+    fn png_negotiates_both_sixteen_bit_rgb_layouts() {
+        for fmt in [GUID_WICPixelFormat48bppRGB, GUID_WICPixelFormat64bppRGBA] {
+            assert_eq!(negotiate_encoder_format(&GUID_ContainerFormatPng, &fmt), fmt);
+        }
+    }
+
+    #[test]
+    fn png_accepts_packed_indices_without_changing_bmp_formats() {
+        for fmt in [
+            GUID_WICPixelFormat1bppIndexed,
+            GUID_WICPixelFormat2bppIndexed,
+            GUID_WICPixelFormat4bppIndexed,
+            GUID_WICPixelFormat8bppIndexed,
+        ] {
+            assert_eq!(
+                negotiate_encoder_format(&GUID_ContainerFormatPng, &fmt),
+                fmt
+            );
+        }
+        assert_eq!(
+            negotiate_encoder_format(&GUID_ContainerFormatBmp, &GUID_WICPixelFormat2bppIndexed),
+            GUID_WICPixelFormat24bppBGR
+        );
+    }
 }

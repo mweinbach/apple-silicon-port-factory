@@ -15,7 +15,7 @@ Related docs: [End Goal](END_GOAL.md) · [What's Needed](WHATS_NEEDED.md) ·
 <!-- opsdb:catalog -->
 
 - x86-64 operations — 58 families (57 JIT_ARM64, 1 TRAP_BOUNDARY), 1049 distinct mnemonics, 5995 cataloged vectors.
-- Win32 — 23944 exports across 537 DLLs (23944 real, 0 partial, 0 stub, 0 failing).
+- Win32 — 48702 exports across 602 DLLs (48702 real, 0 partial, 0 stub, 0 failing).
 - Stub inventory — 0 sites across 0 DLLs.
 - A64 emitter — 1196 test words checked against 4743 encoding forms.
 
@@ -27,10 +27,12 @@ in the implementation. Individual API behavior still needs a guest test.
 
 ### Windows API bindings
 
-The [Wine 12.0-rc2 pass](WINE_BINDINGS.md) added direct tables for SHCore, SHLWAPI, WinINet,
-Userenv, Comctl32 and five XInput variants. The export test compares name and ordinal
-resolution with the catalog. Two Windows guest programs exercise selected calls across the
-x64 ABI. Services that require an unavailable backend can still return a documented error.
+The [Wine 12.0-rc2 audit](WINE_BINDINGS.md) covers 594 x64 DLL specs. Of 71,805
+public names, the runtime resolves 60,592, including redirects. The catalog and
+runtime agree on all 4,137 fixed slots. There are still 11,213 unresolved names
+and 827 vacant anonymous slots. The [guest tests](../crates/port-loader/tests/wine_guest_corpus.rs)
+check selected operations through the x64 ABI. The [implementation notes](stub-backlog.d/wine12.md)
+record limits on file formats, services, devices and cross-process behavior.
 
 ### Diagnostics delivered in #11 and #12
 

@@ -5,9 +5,9 @@
 // 2004 Juan Lang, 2007 Hans Leidekker.
 //! ucrt stdio: low-level I/O (`_open`/`_read`/...) and `FILE` streams.
 //!
-//! * CRT file descriptors are host fds. A side table records the text/binary
-//!   mode; text mode translates CRLF<->LF in `_read`/`_write`, except on
-//!   ttys and pipes (so the host terminal output stays readable — deviation).
+//! * CRT descriptors use host fds and a side table for modes and ownership.
+//!   Explicit console handles retain their Win32 input queue or screen buffer.
+//!   Inherited host ttys and pipes remain untranslated.
 //! * `FILE` is the 48-byte legacy msvcrt layout (`_ptr,_cnt,_base,_flag,
 //!   _file,_charbuf,_bufsiz,_tmpfname`) so `msvcrt!__iob_func()[n]` indexing
 //!   by mingw code works; the real state lives in a Rust-side `Stream` keyed
@@ -27,7 +27,7 @@ use std::sync::{Condvar, Mutex};
 // ---------------------------------------------------------------------------
 
 pub struct RecLock {
-    st: Mutex<(u64, u32)>,
+    st: Mutex<(u64, u64)>,
     cv: Condvar,
 }
 
@@ -47,13 +47,25 @@ impl RecLock {
         while s.1 > 0 && s.0 != me {
             s = self.cv.wait(s).unwrap();
         }
+        let Some(depth) = s.1.checked_add(1) else {
+            drop(s);
+            log::warn!("CRT recursive lock depth exhausted");
+            return;
+        };
         s.0 = me;
-        s.1 += 1;
+        s.1 = depth;
     }
     pub fn release(&self) {
+        let me = host_tid();
         let mut s = self.st.lock().unwrap();
         if s.1 == 0 {
-            log::warn!("stdio: unlock without lock");
+            drop(s);
+            log::warn!("CRT unlock without lock");
+            return;
+        }
+        if s.0 != me {
+            drop(s);
+            log::warn!("CRT unlock attempted by non-owner thread");
             return;
         }
         s.1 -= 1;
@@ -115,14 +127,74 @@ impl TextMode {
     }
 }
 
+// Wine 12.0-rc2 dlls/msvcrt/file.c, msvcrt_set_fdinfo and _dup2.
+// POSIX close-on-exec is also used for internal bookkeeping and cannot
+// substitute for the guest's _O_NOINHERIT bit.
+const WX_OPEN: u8 = 0x01;
+const WX_ATEOF: u8 = 0x02;
+const WX_READNL: u8 = 0x04;
+const WX_PIPE: u8 = 0x08;
+const WX_DONTINHERIT: u8 = 0x10;
+const WX_APPEND: u8 = 0x20;
+const WX_TTY: u8 = 0x40;
+const WX_TEXT: u8 = 0x80;
+
+#[derive(Clone, Copy, Default)]
+struct LegacyFd {
+    flags: u8,
+    // A Ctrl-Z marker, unlike an observation of the physical end, keeps
+    // subsequent text reads at logical EOF until successful positioning.
+    ctrl_z: bool,
+    generation: u64,
+    opened_wide: bool,
+    // Borrowed only for the initial standard slots. This handle must
+    // never be retired by _close or _dup2 on the CRT descriptor.
+    standard: Option<usize>,
+}
+
+impl LegacyFd {
+    fn next_generation() -> u64 {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn new(fd: i32, oflag: i32) -> Self {
+        let mut flags = 0;
+        if oflag & O_NOINHERIT != 0 {
+            flags |= WX_DONTINHERIT;
+        }
+        if oflag & O_APPEND != 0 {
+            flags |= WX_APPEND;
+        }
+        unsafe {
+            let mut st: libc::stat = std::mem::zeroed();
+            if libc::fstat(fd, &mut st) == 0 {
+                flags |= match st.st_mode & libc::S_IFMT {
+                    libc::S_IFIFO | libc::S_IFSOCK => WX_PIPE,
+                    libc::S_IFCHR => WX_TTY,
+                    _ => 0,
+                };
+            }
+        }
+        Self {
+            flags,
+            ctrl_z: false,
+            generation: Self::next_generation(),
+            opened_wide: oflag & O_WTEXT != 0,
+            standard: None,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct FdInfo {
     mode: TextMode,
     /// Original Windows CRT mode constant (`O_BINARY`, `O_TEXT`, `O_WTEXT`, `O_U16TEXT`, `O_U8TEXT`).
     win_mode: i32,
-    /// Translation disabled for ttys/pipes.
+    /// Translation disabled for inherited host ttys and pipes.
     raw: bool,
-    temporary: bool,
+    legacy: LegacyFd,
     /// Associated Win32 `HANDLE` for this CRT descriptor.
     ///
     /// In both directions the CRT fd and the `FileObj` own distinct close-on-exec POSIX fds
@@ -138,67 +210,290 @@ struct FdInfo {
     osf_handle: Option<usize>,
 }
 
+impl FdInfo {
+    fn duplicate(self) -> Self {
+        Self {
+            osf_handle: None,
+            legacy: LegacyFd {
+                flags: self.legacy.flags & (WX_PIPE | WX_APPEND | WX_TTY),
+                ctrl_z: false,
+                generation: LegacyFd::next_generation(),
+                opened_wide: self.legacy.opened_wide,
+                standard: None,
+            },
+            ..self
+        }
+    }
+}
+
 #[derive(Default)]
 struct U8Pending {
     raw: Vec<u8>,
     low_surrogate: Option<u16>,
 }
 
-static FDS: Mutex<Option<HashMap<i32, (FdInfo, Option<std::path::PathBuf>)>>> = Mutex::new(None);
-static FD_U8_PENDING: Mutex<Option<HashMap<i32, U8Pending>>> = Mutex::new(None);
+// Duplicate CRT descriptors and DuplicateHandle siblings keep one share
+// reservation alive. A retired descriptor releases it outside FDS.
+type ShareLease = std::sync::Arc<crate::kernel32::file::FileShareLease>;
 
-fn clear_u8_pending(fd: i32) {
-    if let Some(m) = FD_U8_PENDING.lock().unwrap().as_mut() {
-        m.remove(&fd);
+// The CRT remembers an incomplete multibyte character between successive
+// console writes. Keep this lock separate from the descriptor table so a
+// blocking console operation never holds FDS.
+#[derive(Default)]
+struct ConsoleOutput {
+    cp: u32,
+    partial: Vec<u8>,
+}
+type ConsoleRef = std::sync::Arc<Mutex<ConsoleOutput>>;
+
+struct Descriptor {
+    info: FdInfo,
+    share: Option<ShareLease>,
+    console: Option<ConsoleRef>,
+    // Retiring or duplicating a descriptor must not pass text lookahead
+    // to the next occupant of its file descriptor number.
+    pending: U8Pending,
+}
+
+impl Descriptor {
+    fn plain(info: FdInfo) -> Self {
+        Self { info, share: None, console: None, pending: U8Pending::default() }
+    }
+
+    fn duplicate(&self) -> Option<Self> {
+        let mut copy = Self::plain(self.info.duplicate());
+        copy.share = self.share.clone();
+        if self.console.is_some() {
+            // A POSIX dup cannot preserve the guest screen and its access
+            // rights. Retain the same Win32 object under a new handle.
+            let h = self.info.osf_handle? as crate::types::HANDLE;
+            copy.info.osf_handle = Some(crate::handles::duplicate(h)? as usize);
+            copy.console = Some(ConsoleRef::default());
+        }
+        Some(copy)
+    }
+
+    fn retire(self) {
+        if let Some(h) = self.info.osf_handle {
+            // CRT and FileObj own distinct POSIX descriptors. Closing this
+            // handle cannot close a new descriptor in a reused CRT slot.
+            let _ = crate::handles::close(h as crate::types::HANDLE);
+        }
     }
 }
 
-fn take_u8_pending(fd: i32) -> U8Pending {
-    FD_U8_PENDING
-        .lock()
-        .unwrap()
-        .as_mut()
-        .and_then(|m| m.remove(&fd))
-        .unwrap_or_default()
+static FDS: Mutex<Option<HashMap<i32, Descriptor>>> = Mutex::new(None);
+static DESCRIPTOR_EXPORTS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+// These stores run under FDS. The legacy views use only atomic writes to
+// static storage and cannot reenter the stream or Win32 handle tables.
+fn publish_descriptor(fd: i32, info: FdInfo, opening: bool) {
+    if !DESCRIPTOR_EXPORTS.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    publish_descriptor_inner(fd, info, opening);
 }
 
-fn store_u8_pending(fd: i32, pending: U8Pending) {
+fn publish_descriptor_inner(fd: i32, info: FdInfo, opening: bool) {
+    let handle = info.osf_handle.or(info.legacy.standard).map_or(-1, |h| h as isize);
+    let mut flags = info.legacy.flags | WX_OPEN;
+    if info.mode != TextMode::Binary {
+        flags |= WX_TEXT;
+    }
+    // Opening with _O_WTEXT and later selecting _O_WTEXT via _setmode
+    // set different bits. Preserve the distinction across late DLL loads.
+    if opening && info.legacy.opened_wide && info.win_mode != O_WTEXT {
+        crate::msvcrt::ioinfo::publish(fd, handle, flags, O_WTEXT);
+    }
+    let mode = if !info.legacy.opened_wide && info.win_mode == O_WTEXT {
+        O_U16TEXT
+    } else {
+        info.win_mode
+    };
+    crate::msvcrt::ioinfo::publish(fd, handle, flags, mode);
+}
+
+fn unpublish_descriptor(fd: i32) {
+    if DESCRIPTOR_EXPORTS.load(std::sync::atomic::Ordering::Relaxed) {
+        crate::msvcrt::ioinfo::publish(fd, -1, 0, O_BINARY);
+    }
+}
+
+/// Populate the imported legacy __pioinfo arrays once. Looking up a data
+/// export must not duplicate/open any descriptors. An unmaterialized Win32
+/// handle remains -1 with WX_OPEN until the guest calls _get_osfhandle.
+pub(crate) fn init_descriptor_exports() {
+    use std::sync::atomic::Ordering;
+    if DESCRIPTOR_EXPORTS.load(Ordering::Acquire) {
+        return;
+    }
+    // Avoid nesting the Win32 standard-handle and CRT descriptor locks.
+    // SetStdHandle can redirect the Win32 stream independently of the CRT.
+    let standard: [_; 3] = std::array::from_fn(|fd| {
+        let h = crate::kernel32::file::std_handle(fd);
+        crate::kernel32::file::file_fd_and_kind(h)
+            .filter(|&(raw, _)| raw == fd as i32)
+            .map(|_| h as usize)
+    });
+    let mut guard = FDS.lock().unwrap();
+    if DESCRIPTOR_EXPORTS.load(Ordering::Relaxed) {
+        return;
+    }
+    let files = guard.get_or_insert_with(HashMap::new);
+    for (index, handle) in standard.into_iter().enumerate() {
+        let fd = index as i32;
+        if fd_valid(fd) {
+            let file = files.entry(fd).or_insert_with(|| Descriptor::plain(default_fd_info(fd)));
+            file.info.legacy.standard = handle;
+        }
+    }
+    for (&fd, file) in files.iter() {
+        if fd_valid(fd) {
+            publish_descriptor_inner(fd, file.info, true);
+        }
+    }
+    DESCRIPTOR_EXPORTS.store(true, Ordering::Release);
+}
+
+#[derive(Default)]
+struct ReadStatus {
+    starts_with_lf: Option<bool>,
+    ctrl_z: bool,
+}
+
+fn record_read_status(fd: i32, original: FdInfo, status: ReadStatus, count: isize) {
+    if count < 0 {
+        return;
+    }
+    let mut flags = original.legacy.flags & !WX_ATEOF;
+    if status.ctrl_z || count == 0 {
+        flags |= WX_ATEOF;
+    }
+    if let Some(lf) = status.starts_with_lf {
+        flags = (flags & !WX_READNL) | if lf { WX_READNL } else { 0 };
+    }
+    if flags == original.legacy.flags && original.legacy.ctrl_z == status.ctrl_z {
+        return;
+    }
+    let mut guard = FDS.lock().unwrap();
+    let Some(file) = guard.as_mut().and_then(|files| files.get_mut(&fd)) else {
+        return;
+    };
+    // A blocking pipe read can finish after _dup2 or descriptor reuse.
+    if file.info.legacy.generation != original.legacy.generation {
+        return;
+    }
+    file.info.legacy.flags = flags;
+    file.info.legacy.ctrl_z = status.ctrl_z;
+    publish_descriptor(fd, file.info, false);
+}
+
+fn clear_descriptor_eof(fd: i32) {
+    let mut guard = FDS.lock().unwrap();
+    if let Some(file) = guard.as_mut().and_then(|files| files.get_mut(&fd)) {
+        if file.info.legacy.flags & WX_ATEOF != 0 {
+            file.info.legacy.flags &= !WX_ATEOF;
+            file.info.legacy.ctrl_z = false;
+            publish_descriptor(fd, file.info, false);
+        }
+    }
+}
+
+fn clear_u8_pending(fd: i32) {
+    if let Some(file) = FDS.lock().unwrap().as_mut().and_then(|files| files.get_mut(&fd)) {
+        file.pending = U8Pending::default();
+    }
+}
+
+// Never hold FDS across a blocking read. Verify the generation on both
+// sides of the operation so a late reader can neither steal nor publish
+// bytes belonging to a replacement pipe, console or regular file.
+fn exchange_u8_pending(fd: i32, original: FdInfo, pending: U8Pending) -> U8Pending {
+    let mut guard = FDS.lock().unwrap();
+    let Some(file) = guard.as_mut().and_then(|files| files.get_mut(&fd)) else {
+        return U8Pending::default();
+    };
+    if file.info.legacy.generation != original.legacy.generation {
+        return U8Pending::default();
+    }
+    std::mem::replace(&mut file.pending, pending)
+}
+
+fn take_u8_pending(fd: i32, info: FdInfo) -> U8Pending {
+    exchange_u8_pending(fd, info, U8Pending::default())
+}
+
+fn store_u8_pending(fd: i32, info: FdInfo, pending: U8Pending) {
     if !pending.raw.is_empty() || pending.low_surrogate.is_some() {
-        FD_U8_PENDING.lock().unwrap().get_or_insert_with(HashMap::new).insert(fd, pending);
+        exchange_u8_pending(fd, info, pending);
     }
 }
 
 fn has_u8_pending(fd: i32) -> bool {
-    FD_U8_PENDING
+    FDS
         .lock()
         .unwrap()
         .as_ref()
         .and_then(|m| m.get(&fd))
-        .is_some_and(|p| !p.raw.is_empty() || p.low_surrogate.is_some())
+        .is_some_and(|file| !file.pending.raw.is_empty() || file.pending.low_surrogate.is_some())
 }
-static FMODE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(O_TEXT);
-static COMMODE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
-fn fd_info(fd: i32) -> FdInfo {
-    let mut g = FDS.lock().unwrap();
-    let m = g.get_or_insert_with(HashMap::new);
-    if let Some((i, _)) = m.get(&fd) {
-        return *i;
-    }
+fn pending_byte_count(fd: i32) -> i64 {
+    FDS.lock().unwrap().as_ref().and_then(|files| files.get(&fd))
+        .map_or(0, |file| file.pending.raw.len() as i64)
+}
+pub(crate) static FMODE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(O_TEXT);
+pub(crate) static COMMODE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+fn default_fd_info(fd: i32) -> FdInfo {
     // Std fds: text mode (CRT default), untranslated if tty/pipe.
     let raw = unsafe {
         let mut st: libc::stat = std::mem::zeroed();
         libc::fstat(fd, &mut st) == 0 && (st.st_mode & libc::S_IFMT) != libc::S_IFREG
     };
-    let i = FdInfo { mode: TextMode::AnsiText, win_mode: O_TEXT, raw, temporary: false, osf_handle: None };
-    if (0..=2).contains(&fd) {
-        m.insert(fd, (i, None));
+    FdInfo {
+        mode: TextMode::AnsiText,
+        win_mode: O_TEXT,
+        raw,
+        legacy: LegacyFd::new(fd, 0),
+        osf_handle: None,
     }
-    i
 }
 
-fn set_fd_info(fd: i32, i: FdInfo, path: Option<std::path::PathBuf>) {
-    FDS.lock().unwrap().get_or_insert_with(HashMap::new).insert(fd, (i, path));
+fn fd_info(fd: i32) -> FdInfo {
+    fd_io(fd).0
+}
+
+fn fd_io(fd: i32) -> (FdInfo, Option<ConsoleRef>) {
+    let mut g = FDS.lock().unwrap();
+    let m = g.get_or_insert_with(HashMap::new);
+    if let Some(file) = m.get(&fd) {
+        return (file.info, file.console.clone());
+    }
+    let i = default_fd_info(fd);
+    if (0..=2).contains(&fd) && fd_valid(fd) {
+        m.insert(fd, Descriptor::plain(i));
+        publish_descriptor(fd, i, true);
+    }
+    (i, None)
+}
+
+fn set_fd_info(fd: i32, i: FdInfo) {
+    set_descriptor(fd, i, None, None);
+}
+
+fn set_descriptor(
+    fd: i32, info: FdInfo,
+    share: Option<ShareLease>, console: Option<ConsoleRef>,
+) {
+    let mut guard = FDS.lock().unwrap();
+    let previous = guard.get_or_insert_with(HashMap::new)
+        .insert(fd, Descriptor { info, share, console, pending: U8Pending::default() });
+    publish_descriptor(fd, info, true);
+    drop(guard);
+    if let Some(old) = previous {
+        old.retire();
+    }
 }
 
 fn fd_valid(fd: i32) -> bool {
@@ -207,6 +502,21 @@ fn fd_valid(fd: i32) -> bool {
 
 fn bad_fd() -> i32 {
     errno::set(EBADF);
+    -1
+}
+
+fn win_io_error(error: u32) -> i32 {
+    unsafe { errno::_set_doserrno(error) };
+    errno::set(match error {
+        2 | 3 => ENOENT,
+        4 => errno::EMFILE,
+        5 | 32 | 33 => EACCES,
+        6 => EBADF,
+        8 | 14 => errno::ENOMEM,
+        87 => EINVAL,
+        109 => EPIPE,
+        _ => errno::EIO,
+    });
     -1
 }
 
@@ -309,8 +619,49 @@ unsafe fn apply_unicode_bom(
 }
 
 pub fn open_host(win_path: &str, oflag: i32, pmode: i32) -> i32 {
+    open_shared(win_path, oflag, SH_DENYNO, pmode)
+}
+
+// Wine 12.0-rc2 include/msvcrt/share.h and dlls/msvcrt/file.c,
+// _wsopen_dispatch. The secure policy allows only concurrent readers.
+const SH_DENYRW: i32 = 0x10;
+const SH_DENYWR: i32 = 0x20;
+const SH_DENYRD: i32 = 0x30;
+pub(crate) const SH_DENYNO: i32 = 0x40;
+pub(crate) const SH_SECURE: i32 = 0x80;
+
+fn sharing(oflag: i32, sh: i32) -> Option<(u32, u32)> {
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const DELETE: u32 = 0x0001_0000;
+    const FILE_SHARE_READ: u32 = 1;
+    const FILE_SHARE_WRITE: u32 = 2;
+    const FILE_SHARE_DELETE: u32 = 4;
+    let mut access = match oflag & 3 {
+        O_RDONLY => GENERIC_READ,
+        O_WRONLY => GENERIC_WRITE,
+        O_RDWR => GENERIC_READ | GENERIC_WRITE,
+        _ => return None,
+    };
+    let mut share = match sh {
+        SH_DENYRW => 0,
+        SH_DENYWR => FILE_SHARE_READ,
+        SH_DENYRD => FILE_SHARE_WRITE,
+        SH_DENYNO => FILE_SHARE_READ | FILE_SHARE_WRITE,
+        SH_SECURE if access == GENERIC_READ => FILE_SHARE_READ,
+        SH_SECURE => 0,
+        _ => return None,
+    };
+    if oflag & O_TEMPORARY != 0 {
+        access |= DELETE;
+        share |= FILE_SHARE_DELETE;
+    }
+    Some((access, share))
+}
+
+fn open_shared(win_path: &str, oflag: i32, sh: i32, pmode: i32) -> i32 {
     let wtext = (oflag & O_WTEXT) != 0;
-    open_host_bom(win_path, oflag, pmode, wtext, wtext, wtext)
+    open_host_bom(win_path, oflag, pmode, wtext, wtext, wtext, sh)
 }
 
 fn open_host_bom(
@@ -320,33 +671,56 @@ fn open_host_bom(
     write_bom: bool,
     detect_bom: bool,
     ansi_if_no_bom: bool,
+    sh: i32,
 ) -> i32 {
-    let Some(host) = crate::path::to_host(win_path) else {
-        if crate::path::device_name(win_path) == Some("NUL") {
-            return open_host_path(
-                std::path::Path::new("/dev/null"),
-                oflag,
-                pmode,
-                write_bom,
-                detect_bom,
-                ansi_if_no_bom,
-            );
+    let Some(policy) = sharing(oflag, sh) else {
+        errno::set(EINVAL);
+        return -1;
+    };
+    // DOS device names take precedence over local directory entries.
+    // Never apply creation, append or delete-on-close to a device.
+    if let Some(device) = crate::path::device_name(win_path) {
+        let mut flags = oflag & !(O_CREAT | O_EXCL | O_TRUNC | O_TEMPORARY | O_APPEND);
+        if device == "NUL" {
+            return open_host_path(std::path::Path::new("/dev/null"), win_path, flags, pmode, false, false, false, policy);
         }
+        if flags & (O_BINARY | O_TEXT | O_WTEXT | O_U16TEXT | O_U8TEXT) == 0 {
+            flags |= FMODE.load(std::sync::atomic::Ordering::Relaxed);
+        }
+        const OPEN_EXISTING: u32 = 3;
+        let access = policy.0 & 0xc000_0000;
+        let handle = match crate::kernel32::file::create_file(device, access, OPEN_EXISTING, 0) {
+            Ok(handle) => handle,
+            Err(error) => return win_io_error(error),
+        };
+        let fd = unsafe { _open_osfhandle(handle as isize, flags) };
+        if fd < 0 {
+            let _ = crate::handles::close(handle);
+        }
+        return fd;
+    }
+    let Some(host) = crate::path::to_host(win_path) else {
         errno::set(ENOENT);
         return -1;
     };
-    open_host_path(&host, oflag, pmode, write_bom, detect_bom, ansi_if_no_bom)
+    open_host_path(&host, win_path, oflag, pmode, write_bom, detect_bom, ansi_if_no_bom, policy)
 }
 
 fn open_host_path(
     host: &std::path::Path,
+    guest_name: &str,
     oflag: i32,
     pmode: i32,
     write_bom: bool,
     detect_bom: bool,
     ansi_if_no_bom: bool,
+    (access, share): (u32, u32),
 ) -> i32 {
     let acc = oflag & 3;
+    if acc == O_RDONLY && oflag & O_TRUNC != 0 {
+        errno::set(EACCES);
+        return -1;
+    }
     let mutating = acc != O_RDONLY || (oflag & (O_APPEND | O_CREAT | O_TRUNC | O_TEMPORARY)) != 0;
     if mutating && crate::path::is_protected_host_write(host) {
         errno::set(EACCES);
@@ -367,9 +741,8 @@ fn open_host_path(
     if oflag & O_CREAT != 0 {
         f |= libc::O_CREAT;
     }
-    if oflag & O_TRUNC != 0 {
-        f |= libc::O_TRUNC;
-    }
+    // O_TRUNC would destroy existing data before a sharing violation
+    // could be detected. Truncate only after reserving the opened inode.
     if oflag & O_EXCL != 0 {
         f |= libc::O_EXCL;
     }
@@ -398,6 +771,55 @@ fn open_host_path(
         errno::set_from_host();
         return -1;
     }
+    let (lease, temporary) = unsafe {
+        use std::os::fd::BorrowedFd;
+        let mut st: libc::stat = std::mem::zeroed();
+        if libc::fstat(fd, &mut st) < 0 {
+            errno::set_from_host();
+            libc::close(fd);
+            return -1;
+        }
+        if st.st_mode & libc::S_IFMT == libc::S_IFREG {
+            if mutating && crate::path::is_protected_fd(fd) {
+                libc::close(fd);
+                errno::set(EACCES);
+                return -1;
+            }
+            let borrowed = BorrowedFd::borrow_raw(fd);
+            let lease = match crate::kernel32::file::reserve_file_share(borrowed, access, share) {
+                Ok(lease) => lease,
+                Err(error) => {
+                    libc::close(fd);
+                    return win_io_error(error);
+                }
+            };
+            // Validate and pin the temporary file before a destructive
+            // truncate. Arm deletion only after every open step succeeds.
+            let prepared = if oflag & O_TEMPORARY != 0 {
+                match lease.prepare_delete_on_close(borrowed, host, guest_name) {
+                    Ok(file) => Some(file),
+                    Err(error) => {
+                        libc::close(fd);
+                        return win_io_error(error);
+                    }
+                }
+            } else {
+                None
+            };
+            if oflag & O_TRUNC != 0 && libc::ftruncate(fd, 0) < 0 {
+                errno::set_from_host();
+                libc::close(fd);
+                return -1;
+            }
+            (Some(lease), prepared)
+        } else if oflag & O_TEMPORARY != 0 {
+            libc::close(fd);
+            errno::set(EACCES);
+            return -1;
+        } else {
+            (None, None)
+        }
+    };
     let (req_mode, win_mode) = if (oflag & O_BINARY) != 0 {
         (TextMode::Binary, O_BINARY)
     } else if (oflag & O_U8TEXT) != 0 {
@@ -447,16 +869,23 @@ fn open_host_path(
         (O_U16TEXT, TextMode::Utf8) => O_U8TEXT,
         (w, _) => w,
     };
-    set_fd_info(
+    if let (Some(lease), Some(file)) = (&lease, temporary) {
+        if let Err(error) = lease.arm_delete_on_close(file) {
+            unsafe { libc::close(fd) };
+            return win_io_error(error);
+        }
+    }
+    set_descriptor(
         fd,
         FdInfo {
             mode: final_mode,
             win_mode: final_win_mode,
             raw: false,
-            temporary: oflag & O_TEMPORARY != 0,
+            legacy: LegacyFd::new(fd, oflag),
             osf_handle: None,
         },
-        Some(host.to_path_buf()),
+        lease,
+        None,
     );
     fd
 }
@@ -489,6 +918,58 @@ static CRT_UMASK: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::n
 
 pub unsafe extern "win64" fn _umask(mask: i32) -> i32 {
     CRT_UMASK.swap(mask, std::sync::atomic::Ordering::AcqRel)
+}
+
+// Microsoft Learn, _umask_s. Only the CRT _S_IREAD and _S_IWRITE
+// permission bits are accepted. Failed calls must leave both values intact.
+pub unsafe extern "win64" fn _umask_s(mask: i32, old: *mut i32) -> i32 {
+    if old.is_null() || mask & !(0x100 | 0x80) != 0 {
+        errno::set(EINVAL);
+        super::runtime::invalid_parameter("_umask_s: invalid mode or output");
+        return EINVAL;
+    }
+    old.write_unaligned(_umask(mask));
+    0
+}
+
+pub(super) enum DescriptorStat {
+    Character,
+    Pipe(u32),
+    Disk(libc::stat),
+}
+
+/// Snapshot one CRT descriptor without duplicating it. Releasing FDS before
+/// parameter validation callbacks lets a handler close or open descriptors.
+/// A mapped Win32 console can have a host pipe behind it.
+pub(super) fn descriptor_stat(fd: i32) -> Result<DescriptorStat, i32> {
+    let files = crate::thread::defer_lock(&FDS);
+    let entry = files.as_ref().and_then(|files| files.get(&fd));
+    if entry.is_none() && !(0..=2).contains(&fd) {
+        return Err(EBADF);
+    }
+    let mut st = unsafe { std::mem::zeroed::<libc::stat>() };
+    if unsafe { libc::fstat(fd, &mut st) } != 0 {
+        return Err(errno::from_host(crate::types::last_errno()));
+    }
+    if entry.is_some_and(|f| f.console.is_some() || f.info.legacy.flags & WX_TTY != 0) {
+        return Ok(DescriptorStat::Character);
+    }
+    match st.st_mode & libc::S_IFMT {
+        libc::S_IFREG | libc::S_IFDIR => Ok(DescriptorStat::Disk(st)),
+        libc::S_IFIFO | libc::S_IFSOCK => {
+            let mut count = 0i32;
+            // PeekNamedPipe reports the unread byte count on a reader.
+            // A write-only endpoint can still be statted, with size zero.
+            let reading = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            if reading < 0 || (reading & libc::O_ACCMODE) == libc::O_WRONLY
+                || unsafe { libc::ioctl(fd, libc::FIONREAD, &mut count) } != 0
+            {
+                count = 0;
+            }
+            Ok(DescriptorStat::Pipe(count.max(0) as u32))
+        }
+        _ => Ok(DescriptorStat::Character),
+    }
 }
 
 // Take a stable reference under the CRT descriptor lock. A concurrent _close
@@ -618,33 +1099,57 @@ pub unsafe extern "win64" fn _locking(fd: i32, mode: i32, bytes: i32) -> i32 {
     -1
 }
 
-pub unsafe extern "win64" fn _sopen(path: *const u8, oflag: i32, _sh: i32, pmode: i32) -> i32 {
-    _open(path, oflag, pmode)
+pub unsafe extern "win64" fn _sopen(path: *const u8, oflag: i32, sh: i32, pmode: i32) -> i32 {
+    if path.is_null() {
+        errno::set(EINVAL);
+        return -1;
+    }
+    open_shared(&from_ansi(path), oflag, sh, pmode)
 }
-pub unsafe extern "win64" fn _wsopen(path: *const u16, oflag: i32, _sh: i32, pmode: i32) -> i32 {
-    _wopen(path, oflag, pmode)
+pub unsafe extern "win64" fn _wsopen(path: *const u16, oflag: i32, sh: i32, pmode: i32) -> i32 {
+    if path.is_null() {
+        errno::set(EINVAL);
+        return -1;
+    }
+    open_shared(&from_wide(path), oflag, sh, pmode)
 }
 pub unsafe extern "win64" fn _sopen_s(pfh: *mut i32, path: *const u8, oflag: i32, sh: i32, pmode: i32) -> i32 {
-    _sopen_dispatch(path, oflag, sh, pmode, pfh, 1)
+    sopen_s_impl(pfh, path, oflag, sh, pmode, super::runtime::invalid_parameter)
 }
 pub unsafe extern "win64" fn _wsopen_s(pfh: *mut i32, path: *const u16, oflag: i32, sh: i32, pmode: i32) -> i32 {
-    _wsopen_dispatch(path, oflag, sh, pmode, pfh, 1)
+    wsopen_s_impl(pfh, path, oflag, sh, pmode, super::runtime::invalid_parameter)
+}
+
+pub(crate) unsafe fn sopen_s_impl(
+    pfh: *mut i32, path: *const u8, oflag: i32, sh: i32, pmode: i32, invalid: fn(&str),
+) -> i32 {
+    sopen_result(pfh, !path.is_null(), oflag, sh, pmode, 1, invalid, || _sopen(path, oflag, sh, pmode))
+}
+
+pub(crate) unsafe fn wsopen_s_impl(
+    pfh: *mut i32, path: *const u16, oflag: i32, sh: i32, pmode: i32, invalid: fn(&str),
+) -> i32 {
+    sopen_result(pfh, !path.is_null(), oflag, sh, pmode, 1, invalid, || _wsopen(path, oflag, sh, pmode))
 }
 
 unsafe fn sopen_result(
     pfh: *mut i32,
     valid_path: bool,
     oflag: i32,
+    sh: i32,
     pmode: i32,
     secure: i32,
+    invalid: fn(&str),
     open: impl FnOnce() -> i32,
 ) -> i32 {
     if !pfh.is_null() {
         pfh.write_unaligned(-1);
     }
-    if pfh.is_null() || !valid_path || (secure != 0 && oflag & O_CREAT != 0 && pmode & !0x180 != 0) {
+    if pfh.is_null() || !valid_path || (secure != 0
+        && (sharing(oflag, sh).is_none() || (oflag & O_CREAT != 0 && pmode & !0x180 != 0)))
+    {
         errno::set(EINVAL);
-        super::runtime::invalid_parameter("_sopen_dispatch: descriptor, path or creation mode");
+        invalid("_sopen_dispatch: invalid descriptor, path, mode or sharing");
         return EINVAL;
     }
     let fd = open();
@@ -655,37 +1160,32 @@ unsafe fn sopen_result(
 pub unsafe extern "win64" fn _wsopen_dispatch(
     path: *const u16, oflag: i32, sh: i32, pmode: i32, pfh: *mut i32, secure: i32,
 ) -> i32 {
-    sopen_result(pfh, !path.is_null(), oflag, pmode, secure, || _wsopen(path, oflag, sh, pmode))
+    sopen_result(pfh, !path.is_null(), oflag, sh, pmode, secure, super::runtime::invalid_parameter,
+        || _wsopen(path, oflag, sh, pmode))
 }
 pub unsafe extern "win64" fn _sopen_dispatch(
     path: *const u8, oflag: i32, sh: i32, pmode: i32, pfh: *mut i32, secure: i32,
 ) -> i32 {
-    sopen_result(pfh, !path.is_null(), oflag, pmode, secure, || _sopen(path, oflag, sh, pmode))
+    sopen_result(pfh, !path.is_null(), oflag, sh, pmode, secure, super::runtime::invalid_parameter,
+        || _sopen(path, oflag, sh, pmode))
 }
 
 pub unsafe extern "win64" fn _close(fd: i32) -> i32 {
-    if !fd_valid(fd) {
-        return bad_fd();
-    }
-    let ent = FDS.lock().unwrap().get_or_insert_with(HashMap::new).remove(&fd);
-    clear_u8_pending(fd);
-    if let Some((info, _)) = &ent {
-        if let Some(h) = info.osf_handle {
-            // Both `_open_osfhandle` and `_get_osfhandle` keep the CRT fd and the `FileObj`
-            // on distinct duplicated POSIX fds sharing one open file description. Retiring `h`
-            // never closes `fd`, so `libc::close(fd)` below closes `fd` cleanly once while any
-            // `DuplicateHandle` sibling's `Arc<FileObj>` (and its own POSIX fd) stays alive.
-            let _ = crate::handles::close(h as crate::types::HANDLE);
+    let (previous, error) = {
+        let mut guard = FDS.lock().unwrap();
+        if !fd_valid(fd) {
+            return bad_fd();
         }
+        let previous = guard.get_or_insert_with(HashMap::new).remove(&fd);
+        unpublish_descriptor(fd);
+        let error = if libc::close(fd) < 0 { Some(crate::types::last_errno()) } else { None };
+        (previous, error)
+    };
+    if let Some(old) = previous {
+        old.retire();
     }
-    let r = libc::close(fd);
-    if let Some((i, Some(p))) = ent {
-        if i.temporary && !crate::path::is_protected_host_remove_or_rename(&p) {
-            let _ = std::fs::remove_file(p);
-        }
-    }
-    if r < 0 {
-        errno::set_from_host();
+    if let Some(error) = error {
+        errno::set(errno::from_host(error));
         -1
     } else {
         0
@@ -721,7 +1221,7 @@ pub unsafe extern "win64" fn _open_osfhandle(osfhandle: isize, flags: i32) -> i3
         errno::set_from_host();
         return -1;
     }
-    if (flags & O_APPEND) != 0 {
+    if kind == FileKind::Disk && (flags & O_APPEND) != 0 {
         let cur = libc::fcntl(crt_fd, libc::F_GETFL);
         if cur >= 0 {
             let _ = libc::fcntl(crt_fd, libc::F_SETFL, cur | libc::O_APPEND);
@@ -740,19 +1240,23 @@ pub unsafe extern "win64" fn _open_osfhandle(osfhandle: isize, flags: i32) -> i3
     } else {
         (TextMode::Binary, O_BINARY)
     };
-    // Keep TTY/console handles untranslated, but allow explicit text translation on both
-    // disk files and Win32 pipes (e.g., `_open_osfhandle(..., O_TEXT)` and `_popen("rt"/"wt")`).
-    let raw = !matches!(kind, FileKind::Disk | FileKind::Pipe);
-    set_fd_info(
+    let raw = !matches!(kind, FileKind::Disk | FileKind::Pipe | FileKind::Console);
+    let mut legacy = LegacyFd::new(crt_fd, flags);
+    // A guest console object can be backed by a redirected host pipe.
+    if matches!(kind, FileKind::Console | FileKind::Null) {
+        legacy.flags = (legacy.flags & !WX_PIPE) | WX_TTY;
+    }
+    set_descriptor(
         crt_fd,
         FdInfo {
             mode,
             win_mode,
             raw,
-            temporary: false,
+            legacy,
             osf_handle: Some(osfhandle as usize),
         },
-        None,
+        crate::kernel32::file::file_share_lease(h),
+        (kind == FileKind::Console).then(ConsoleRef::default),
     );
     crt_fd
 }
@@ -764,18 +1268,20 @@ pub unsafe extern "win64" fn _open_osfhandle(osfhandle: isize, flags: i32) -> i3
 /// valid after `_close(fd)` or `_dup2(other, fd)`.
 pub unsafe extern "win64" fn _get_osfhandle(fd: i32) -> isize {
     use std::os::fd::{FromRawFd, OwnedFd};
-    use crate::kernel32::file::{classify_host_fd, wrap_owned_fd, FileKind};
+    use crate::kernel32::file::{classify_host_fd, wrap_owned_fd_with_share, FileKind};
+    let mut g = FDS.lock().unwrap();
     if !fd_valid(fd) {
         errno::set(EBADF);
         return -1;
     }
-    let mut g = FDS.lock().unwrap();
     let m = g.get_or_insert_with(HashMap::new);
-    if let Some((info, _)) = m.get(&fd) {
-        if let Some(h) = info.osf_handle {
-            if crate::handles::get(h as crate::types::HANDLE).is_some() {
-                return h as isize;
-            }
+    if let Some(h) = m.get(&fd).and_then(|file| file.info.osf_handle) {
+        if crate::handles::get(h as crate::types::HANDLE).is_some() {
+            return h as isize;
+        }
+        if m.get(&fd).is_some_and(|file| file.console.is_some()) {
+            // Never turn a retired console object into a raw host endpoint.
+            return bad_fd() as isize;
         }
     }
     let dup_fd = libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3);
@@ -785,24 +1291,21 @@ pub unsafe extern "win64" fn _get_osfhandle(fd: i32) -> isize {
     }
     let owned_fd = OwnedFd::from_raw_fd(dup_fd);
     let kind = classify_host_fd(dup_fd);
-    let h = wrap_owned_fd(owned_fd, kind, format!("crt://fd/{fd}"), 0xC000_0000);
-    if let Some((info, _)) = m.get_mut(&fd) {
-        info.osf_handle = Some(h as usize);
+    let share = m.get(&fd).and_then(|file| file.share.clone());
+    let h = wrap_owned_fd_with_share(owned_fd, kind, format!("crt://fd/{fd}"), 0xC000_0000, share);
+    if let Some(file) = m.get_mut(&fd) {
+        file.info.osf_handle = Some(h as usize);
+        publish_descriptor(fd, file.info, false);
     } else {
-        let raw = kind != FileKind::Disk;
-        m.insert(
-            fd,
-            (
-                FdInfo {
-                    mode: TextMode::AnsiText,
-                    win_mode: O_TEXT,
-                    raw,
-                    temporary: false,
-                    osf_handle: Some(h as usize),
-                },
-                None,
-            ),
-        );
+        let info = FdInfo {
+            mode: TextMode::AnsiText,
+            win_mode: O_TEXT,
+            raw: kind != FileKind::Disk,
+            legacy: LegacyFd::new(fd, 0),
+            osf_handle: Some(h as usize),
+        };
+        m.insert(fd, Descriptor::plain(info));
+        publish_descriptor(fd, info, true);
     }
     h as isize
 }
@@ -882,7 +1385,7 @@ pub unsafe fn read_fd(fd: i32, buf: *mut u8, n: usize) -> isize {
 /// file byte offset where its source character starts (with the final entry equal to the
 /// physical offset after the last translated byte).
 unsafe fn read_fd_tracked(fd: i32, buf: *mut u8, n: usize, track_pos: bool) -> (isize, Vec<i64>) {
-    let info = fd_info(fd);
+    let (info, console) = fd_io(fd);
     if n % 2 != 0 && matches!(info.mode, TextMode::Utf16Le | TextMode::Utf8) {
         errno::set(EINVAL);
         return (-1, Vec::new());
@@ -894,7 +1397,7 @@ unsafe fn read_fd_tracked(fd: i32, buf: *mut u8, n: usize, track_pos: bool) -> (
     };
     if stage_len > 0 {
         let mut staging = vec![0u8; stage_len];
-        let (r, pos) = read_fd_tracked_inner(fd, info, staging.as_mut_ptr(), stage_len, track_pos);
+        let (r, pos) = read_fd_tracked_inner(fd, info, staging.as_mut_ptr(), stage_len, track_pos, console.is_some());
         if r > 0 {
             if let Err(e) = crate::kernel32::memory::write_guest_io_bytes(buf, &staging[..r as usize]) {
                 *libc::__error() = e;
@@ -904,10 +1407,48 @@ unsafe fn read_fd_tracked(fd: i32, buf: *mut u8, n: usize, track_pos: bool) -> (
         }
         return (r, pos);
     }
-    read_fd_tracked_inner(fd, info, buf, n, track_pos)
+    read_fd_tracked_inner(fd, info, buf, n, track_pos, console.is_some())
 }
 
-unsafe fn read_fd_tracked_inner(fd: i32, info: FdInfo, buf: *mut u8, n: usize, track_pos: bool) -> (isize, Vec<i64>) {
+fn console_error() -> isize {
+    let error = crate::teb::last_error();
+    win_io_error(error);
+    if error == 5 {
+        // A write through a read-only handle (or the inverse) is EBADF.
+        errno::set(EBADF);
+    }
+    -1
+}
+
+unsafe fn read_fd_tracked_inner(
+    fd: i32, mut info: FdInfo, buf: *mut u8, n: usize, track_pos: bool, console: bool,
+) -> (isize, Vec<i64>) {
+    if console {
+        let Some(h) = info.osf_handle else { return (bad_fd() as isize, Vec::new()) };
+        let handle = h as crate::types::HANDLE;
+        // The console presents UTF-16 to every Unicode CRT mode, including
+        // _O_U8TEXT. Reuse the normal CRLF and Ctrl-Z translation above it.
+        let wide = info.mode.is_unicode();
+        if wide {
+            info.mode = TextMode::Utf16Le;
+        }
+        return read_fd_tracked_inner_with(fd, info, buf, n, false, |_, dst, len| {
+            use crate::kernel32::file::{ReadConsoleA, ReadConsoleW};
+            let width = if wide { 2 } else { 1 };
+            if len % width != 0 || len / width > i32::MAX as usize {
+                errno::set(EINVAL);
+                return -1;
+            }
+            let mut read = 0;
+            let count = (len / width) as u32;
+            let ok = if wide {
+                ReadConsoleW(handle, dst.cast(), count, &mut read, std::ptr::null_mut())
+            } else {
+                ReadConsoleA(handle, dst, count, &mut read, std::ptr::null_mut())
+            };
+            if ok == 0 { console_error() } else { (read as usize * width) as isize }
+        });
+    }
     read_fd_tracked_inner_with(fd, info, buf, n, track_pos, |f, b, l| unsafe { raw_read_retry(f, b, l) })
 }
 
@@ -917,22 +1458,42 @@ unsafe fn read_fd_tracked_inner_with(
     buf: *mut u8,
     n: usize,
     track_pos: bool,
+    read_raw: impl FnMut(i32, *mut u8, usize) -> isize,
+) -> (isize, Vec<i64>) {
+    if n == 0 || info.legacy.ctrl_z {
+        return (0, Vec::new());
+    }
+    let mut status = ReadStatus::default();
+    let result = read_translated(fd, info, buf, n, track_pos, read_raw, &mut status);
+    record_read_status(fd, info, status, result.0);
+    result
+}
+
+// Wine 12.0-rc2 dlls/msvcrt/file.c, _read. Check Ctrl-Z before any
+// lookahead for a trailing CR. A pipe may still have an open writer.
+unsafe fn read_translated(
+    fd: i32,
+    info: FdInfo,
+    buf: *mut u8,
+    n: usize,
+    track_pos: bool,
     mut read_raw: impl FnMut(i32, *mut u8, usize) -> isize,
+    status: &mut ReadStatus,
 ) -> (isize, Vec<i64>) {
     match info.mode {
         TextMode::Binary => {
-            let mut pend = take_u8_pending(fd);
+            let mut pend = take_u8_pending(fd, info);
             if pend.raw.is_empty() {
                 return (read_raw(fd, buf, n), Vec::new());
             }
             let take = pend.raw.len().min(n);
             std::ptr::copy_nonoverlapping(pend.raw.as_ptr(), buf, take);
             pend.raw.drain(..take);
-            store_u8_pending(fd, pend);
+            store_u8_pending(fd, info, pend);
             (take as isize, Vec::new())
         }
         TextMode::AnsiText => {
-            let mut pend = take_u8_pending(fd);
+            let mut pend = take_u8_pending(fd, info);
             if info.raw {
                 if pend.raw.is_empty() {
                     return (read_raw(fd, buf, n), Vec::new());
@@ -940,7 +1501,7 @@ unsafe fn read_fd_tracked_inner_with(
                 let take = pend.raw.len().min(n);
                 std::ptr::copy_nonoverlapping(pend.raw.as_ptr(), buf, take);
                 pend.raw.drain(..take);
-                store_u8_pending(fd, pend);
+                store_u8_pending(fd, info, pend);
                 return (take as isize, Vec::new());
             }
             let raw_fd_pos = if track_pos { libc::lseek(fd, 0, libc::SEEK_CUR) } else { -1 };
@@ -953,7 +1514,7 @@ unsafe fn read_fd_tracked_inner_with(
             } else {
                 let r = read_raw(fd, buf, n);
                 if r <= 0 {
-                    store_u8_pending(fd, pend);
+                    store_u8_pending(fd, info, pend);
                     return (r, Vec::new());
                 }
                 r as usize
@@ -961,9 +1522,14 @@ unsafe fn read_fd_tracked_inner_with(
             let mut src_pos = if start_pos >= 0 { Vec::with_capacity(total + 1) } else { Vec::new() };
             let mut extra_fd = 0usize;
             let s = std::slice::from_raw_parts_mut(buf, total);
+            status.starts_with_lf = Some(s.first() == Some(&b'\n'));
             let mut w = 0;
             let mut i = 0;
             while i < s.len() {
+                if s[i] == 0x1a {
+                    status.ctrl_z = true;
+                    break;
+                }
                 if s[i] == b'\r' {
                     if i + 1 < s.len() {
                         if s[i + 1] == b'\n' {
@@ -1014,7 +1580,7 @@ unsafe fn read_fd_tracked_inner_with(
                 w += 1;
                 i += 1;
             }
-            store_u8_pending(fd, pend);
+            store_u8_pending(fd, info, pend);
             if start_pos >= 0 {
                 src_pos.push(start_pos + (total + extra_fd) as i64);
             }
@@ -1029,7 +1595,7 @@ unsafe fn read_fd_tracked_inner_with(
             if n == 0 {
                 return (0, Vec::new());
             }
-            let mut pend = take_u8_pending(fd);
+            let mut pend = take_u8_pending(fd, info);
             let raw_fd_pos = if track_pos && !info.raw { libc::lseek(fd, 0, libc::SEEK_CUR) } else { -1 };
             let start_pos = if raw_fd_pos >= 0 { (raw_fd_pos - pend.raw.len() as i64).max(0) } else { -1 };
             let mut total = 0usize;
@@ -1049,20 +1615,24 @@ unsafe fn read_fd_tracked_inner_with(
                         restored.extend_from_slice(&pend.raw);
                         pend.raw = restored;
                     }
-                    store_u8_pending(fd, pend);
+                    store_u8_pending(fd, info, pend);
                     errno::set(saved_err);
                     return (-1, Vec::new());
                 }
                 total += r as usize;
             }
             if total == 0 {
-                store_u8_pending(fd, pend);
+                store_u8_pending(fd, info, pend);
                 return (0, Vec::new());
             }
             // If an odd byte arrived, read 1 more byte to complete the UTF-16LE code unit;
             // on error with no complete code units yet, preserve the partial byte and propagate -1
             // so callers see an error rather than false EOF.
-            if total % 2 == 1 {
+            // Do not wait for a trailing byte once a complete Ctrl-Z has
+            // ended a text read. A pipe writer may still be open.
+            let marker_before_stray = total % 2 == 1 && !info.raw
+                && std::slice::from_raw_parts(buf, total).chunks_exact(2).any(|pair| pair == [0x1a, 0]);
+            if total % 2 == 1 && !marker_before_stray {
                 let mut extra = 0u8;
                 let k = if total < n { read_raw(fd, &mut extra, 1) } else { 0 };
                 if k == 1 {
@@ -1074,7 +1644,7 @@ unsafe fn read_fd_tracked_inner_with(
                     pend.raw.insert(0, stray);
                     total -= 1;
                     if k < 0 && total == 0 {
-                        store_u8_pending(fd, pend);
+                        store_u8_pending(fd, info, pend);
                         errno::set(saved_err);
                         return (-1, Vec::new());
                     }
@@ -1084,10 +1654,13 @@ unsafe fn read_fd_tracked_inner_with(
                 }
             }
             if info.raw {
-                store_u8_pending(fd, pend);
+                store_u8_pending(fd, info, pend);
                 return (total as isize, Vec::new());
             }
             let units = total / 2;
+            if units != 0 {
+                status.starts_with_lf = Some(*buf == b'\n' && *buf.add(1) == 0);
+            }
             let mut src_pos = if start_pos >= 0 { Vec::with_capacity(total + 1) } else { Vec::new() };
             let mut extra_fd = 0usize;
             let mut w = 0usize;
@@ -1095,6 +1668,10 @@ unsafe fn read_fd_tracked_inner_with(
             while i < units {
                 let unit_phys = start_pos + (i * 2) as i64;
                 let u = u16::from_le_bytes([*buf.add(i * 2), *buf.add(i * 2 + 1)]);
+                if u == 0x001a {
+                    status.ctrl_z = true;
+                    break;
+                }
                 if u == 0x000D {
                     if i + 1 < units {
                         let next_u = u16::from_le_bytes([*buf.add((i + 1) * 2), *buf.add((i + 1) * 2 + 1)]);
@@ -1175,9 +1752,9 @@ unsafe fn read_fd_tracked_inner_with(
                 w += 1;
                 i += 1;
             }
-            store_u8_pending(fd, pend);
+            store_u8_pending(fd, info, pend);
             if start_pos >= 0 {
-                src_pos.push(start_pos + (units * 2 + extra_fd) as i64);
+                src_pos.push(start_pos + (total + extra_fd) as i64);
             }
             ((w * 2) as isize, src_pos)
         }
@@ -1190,7 +1767,7 @@ unsafe fn read_fd_tracked_inner_with(
                 return (0, Vec::new());
             }
             let max_u16 = n / 2;
-            let mut pend = take_u8_pending(fd);
+            let mut pend = take_u8_pending(fd, info);
             let raw_fd_pos = if track_pos { libc::lseek(fd, 0, libc::SEEK_CUR) } else { -1 };
             let start_pos = if raw_fd_pos >= 0 { (raw_fd_pos - pend.raw.len() as i64).max(0) } else { -1 };
             let mut src_pos = if start_pos >= 0 { Vec::with_capacity(n + 1) } else { Vec::new() };
@@ -1208,7 +1785,7 @@ unsafe fn read_fd_tracked_inner_with(
                 let mut tmp = vec![0u8; max_u16.max(4)];
                 let r = read_raw(fd, tmp.as_mut_ptr(), tmp.len());
                 if r < 0 {
-                    store_u8_pending(fd, U8Pending { raw: raw_buf, low_surrogate: None });
+                    store_u8_pending(fd, info, U8Pending { raw: raw_buf, low_surrogate: None });
                     return if out_u16.is_empty() {
                         (-1, Vec::new())
                     } else {
@@ -1226,9 +1803,17 @@ unsafe fn read_fd_tracked_inner_with(
                 raw_buf.extend_from_slice(&tmp[..r as usize]);
             }
             let mut consumed = 0usize;
+            if !info.raw && out_u16.is_empty() {
+                status.starts_with_lf = raw_buf.first().map(|&b| b == b'\n');
+            }
             while consumed < raw_buf.len() && out_u16.len() < max_u16 {
                 let char_phys = start_pos + (consumed + extra_fd) as i64;
                 let rem = &raw_buf[consumed..];
+                if !info.raw && rem[0] == 0x1a {
+                    status.ctrl_z = true;
+                    consumed = raw_buf.len();
+                    break;
+                }
                 if !info.raw && rem[0] == b'\r' {
                     if rem.len() >= 2 {
                         if rem[1] == b'\n' {
@@ -1305,7 +1890,7 @@ unsafe fn read_fd_tracked_inner_with(
                                         {
                                             pend.raw = raw_buf[consumed..].to_vec();
                                         }
-                                        store_u8_pending(fd, pend);
+                                        store_u8_pending(fd, info, pend);
                                         errno::set(saved_err);
                                         return (-1, Vec::new());
                                     }
@@ -1353,7 +1938,7 @@ unsafe fn read_fd_tracked_inner_with(
                     pend.raw = raw_buf[consumed..].to_vec();
                 }
             }
-            store_u8_pending(fd, pend);
+            store_u8_pending(fd, info, pend);
             for (idx, u) in out_u16.iter().enumerate() {
                 let bytes = u.to_le_bytes();
                 *buf.add(idx * 2) = bytes[0];
@@ -1367,10 +1952,92 @@ unsafe fn read_fd_tracked_inner_with(
     }
 }
 
+// Wine dlls/msvcrt/file.c, _write. Text output uses the CRT code page,
+// converts LF to CRLF and writes Unicode to the selected screen buffer.
+// Binary output instead presents the original bytes to the console.
+impl ConsoleOutput {
+    fn decode(&mut self, cp: u32, chunk: &[u8], out: &mut Vec<u16>) -> Result<(), ()> {
+        if self.cp != cp {
+            self.partial.clear();
+            self.cp = cp;
+        }
+        let mut joined = std::mem::take(&mut self.partial);
+        let mut bytes = if joined.is_empty() {
+            chunk
+        } else {
+            joined.extend_from_slice(chunk);
+            &joined
+        };
+        while let Some(&b) = bytes.first() {
+            if b.is_ascii() || cp == 0 {
+                if b == b'\n' {
+                    out.push(b'\r' as u16);
+                }
+                out.push(b as u16);
+                bytes = &bytes[1..];
+            } else if let Some((units, count)) = super::convert::mb_decode_cp(cp, bytes)? {
+                out.extend_from_slice(&units);
+                bytes = &bytes[count..];
+            } else {
+                self.partial.extend_from_slice(bytes);
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    unsafe fn write(&mut self, info: FdInfo, data: &[u8]) -> isize {
+        use crate::kernel32::file::{WriteConsoleA, WriteConsoleW};
+        let Some(h) = info.osf_handle else { return bad_fd() as isize };
+        let handle = h as crate::types::HANDLE;
+        if info.mode.is_unicode() && data.len() % 2 != 0 {
+            errno::set(EINVAL);
+            return -1;
+        }
+        let mut out = Vec::new();
+        for chunk in data.chunks(2048) {
+            out.clear();
+            let mut written = 0;
+            let (ok, expected) = if info.mode == TextMode::Binary {
+                let n = chunk.len() as u32;
+                (WriteConsoleA(handle, chunk.as_ptr(), n, &mut written, std::ptr::null_mut()), n)
+            } else {
+                if info.mode == TextMode::AnsiText {
+                    if self.decode(super::locale::mb_cp(), chunk, &mut out).is_err() {
+                        errno::set(EILSEQ);
+                        return -1;
+                    }
+                } else {
+                    for pair in chunk.chunks_exact(2) {
+                        let unit = u16::from_le_bytes([pair[0], pair[1]]);
+                        if unit == b'\n' as u16 {
+                            out.push(b'\r' as u16);
+                        }
+                        out.push(unit);
+                    }
+                }
+                let n = out.len() as u32;
+                (WriteConsoleW(handle, out.as_ptr(), n, &mut written, std::ptr::null_mut()), n)
+            };
+            if ok == 0 {
+                return console_error();
+            }
+            if written != expected {
+                errno::set(errno::EIO);
+                return -1;
+            }
+        }
+        data.len() as isize
+    }
+}
+
 /// Raw write with LF->CRLF and Unicode (`_O_WTEXT`/`_O_U16TEXT`/`_O_U8TEXT`) translation.
 /// Returns source byte count on success, or `-1` on error.
 pub unsafe fn write_fd(fd: i32, data: &[u8]) -> isize {
-    let info = fd_info(fd);
+    let (info, console) = fd_io(fd);
+    if let Some(output) = console {
+        return output.lock().unwrap().write(info, data);
+    }
     match info.mode {
         TextMode::Binary => {
             if raw_write_all(fd, data) { data.len() as isize } else { -1 }
@@ -1483,16 +2150,11 @@ pub unsafe extern "win64" fn _lseeki64(fd: i32, off: i64, whence: i32) -> i64 {
         return -1;
     }
     if is_tell {
-        let pend_bytes = FD_U8_PENDING
-            .lock()
-            .unwrap()
-            .as_ref()
-            .and_then(|m| m.get(&fd))
-            .map(|p| p.raw.len() as i64)
-            .unwrap_or(0);
-        return (r - pend_bytes).max(0);
+        clear_descriptor_eof(fd);
+        return (r - pending_byte_count(fd)).max(0);
     }
     clear_u8_pending(fd);
+    clear_descriptor_eof(fd);
     r
 }
 pub unsafe extern "win64" fn _lseek(fd: i32, off: i32, whence: i32) -> i32 {
@@ -1523,6 +2185,12 @@ pub unsafe extern "win64" fn _filelength(fd: i32) -> i32 {
 }
 
 pub unsafe extern "win64" fn _eof(fd: i32) -> i32 {
+    if !fd_valid(fd) {
+        return bad_fd();
+    }
+    if fd_info(fd).legacy.flags & WX_ATEOF != 0 {
+        return 1;
+    }
     let cur = libc::lseek(fd, 0, libc::SEEK_CUR);
     let end = _filelengthi64(fd);
     if cur < 0 || end < 0 {
@@ -1534,70 +2202,74 @@ pub unsafe extern "win64" fn _eof(fd: i32) -> i32 {
     (cur >= end) as i32
 }
 
+// Hold the descriptor map throughout the POSIX operation and registration.
+// On failure, keep the previous target, its share and its HANDLE intact.
+unsafe fn duplicate_descriptor(fd: i32, target: Option<i32>) -> i32 {
+    let (new_fd, previous) = {
+        let mut guard = FDS.lock().unwrap();
+        if !fd_valid(fd) || target.is_some_and(|n| n < 0) {
+            return bad_fd();
+        }
+        if target == Some(fd) {
+            return 0;
+        }
+        let files = guard.get_or_insert_with(HashMap::new);
+        let copy = match files.get(&fd) {
+            Some(file) => {
+                let Some(copy) = file.duplicate() else { return bad_fd() };
+                copy
+            }
+            None => Descriptor::plain(default_fd_info(fd)),
+        };
+        let new_fd = match target {
+            Some(other) => libc::dup2(fd, other),
+            None => libc::dup(fd),
+        };
+        if new_fd < 0 {
+            errno::set_from_host();
+            drop(guard);
+            copy.retire();
+            return -1;
+        }
+        unpublish_descriptor(new_fd);
+        publish_descriptor(new_fd, copy.info, true);
+        (new_fd, files.insert(new_fd, copy))
+    };
+    if let Some(old) = previous {
+        old.retire();
+    }
+    if target.is_some() { 0 } else { new_fd }
+}
+
 pub unsafe extern "win64" fn _dup(fd: i32) -> i32 {
-    if !fd_valid(fd) {
-        return bad_fd();
-    }
-    let n = libc::dup(fd);
-    if n < 0 {
-        errno::set_from_host();
-        return -1;
-    }
-    let i = fd_info(fd);
-    set_fd_info(n, FdInfo { temporary: false, osf_handle: None, ..i }, None);
-    n
+    duplicate_descriptor(fd, None)
 }
 
 pub unsafe extern "win64" fn _dup2(fd: i32, fd2: i32) -> i32 {
-    if !fd_valid(fd) || fd2 < 0 {
-        return bad_fd();
-    }
-    // Self-dup is a validated no-op that preserves `FDS[fd]` and its `osf_handle` association.
-    if fd == fd2 {
-        return 0;
-    }
-    let src_info = fd_info(fd);
-    if libc::dup2(fd, fd2) < 0 {
-        errno::set_from_host();
-        return -1;
-    }
-    // Atomically swap `FDS[fd2]` after `libc::dup2` succeeds so failed dups never disturb
-    // `fd2`, and retire any previous `osf_handle` outside the lock. Because both
-    // `_open_osfhandle` and `_get_osfhandle` keep the CRT fd and `FileObj` on distinct
-    // duplicated POSIX fds, closing `old_h` never closes the newly duplicated `fd2`, and any
-    // retained `DuplicateHandle` sibling keeps its own `FileObj` fd alive on the original file.
-    clear_u8_pending(fd2);
-    let prev = FDS
-        .lock()
-        .unwrap()
-        .get_or_insert_with(HashMap::new)
-        .insert(fd2, (FdInfo { temporary: false, osf_handle: None, ..src_info }, None));
-    if let Some((old_info, old_path)) = prev {
-        if let Some(old_h) = old_info.osf_handle {
-            let _ = crate::handles::close(old_h as crate::types::HANDLE);
-        }
-        if old_info.temporary {
-            if let Some(p) = old_path {
-                if !crate::path::is_protected_host_remove_or_rename(&p) {
-                    let _ = std::fs::remove_file(p);
-                }
-            }
-        }
-    }
-    0
+    duplicate_descriptor(fd, Some(fd2))
+}
+
+// Wine 12.0-rc2 dlls/msvcrt/file.c, MSVCRT__isatty. NUL and consoles
+// are character devices even if the host's isatty would return false.
+pub(crate) fn try_isatty(fd: i32) -> Option<i32> {
+    fd_valid(fd).then(|| i32::from(fd_info(fd).legacy.flags & WX_TTY))
 }
 
 pub unsafe extern "win64" fn _isatty(fd: i32) -> i32 {
-    // Windows returns nonzero for character devices.
-    (libc::isatty(fd) != 0) as i32 * 0x40
+    try_isatty(fd).unwrap_or_else(|| {
+        errno::set(EBADF);
+        super::runtime::invalid_parameter("_isatty: invalid file descriptor");
+        0
+    })
 }
 
 pub unsafe extern "win64" fn _setmode(fd: i32, mode: i32) -> i32 {
-    if !fd_valid(fd) {
-        return bad_fd();
-    }
-    let i = fd_info(fd);
-    let old = i.win_mode;
+    setmode_impl(fd, mode, super::runtime::invalid_parameter)
+}
+
+pub(crate) unsafe fn setmode_impl(fd: i32, mode: i32, invalid: fn(&str)) -> i32 {
+    // Wine dlls/msvcrt/tests/file.c, test_setmode. A bad mode takes
+    // precedence even if the descriptor is also invalid.
     let new_mode = match mode {
         O_BINARY => TextMode::Binary,
         O_TEXT => TextMode::AnsiText,
@@ -1605,12 +2277,27 @@ pub unsafe extern "win64" fn _setmode(fd: i32, mode: i32) -> i32 {
         O_U8TEXT => TextMode::Utf8,
         _ => {
             errno::set(EINVAL);
-            super::runtime::invalid_parameter("_setmode");
+            invalid("_setmode: invalid mode");
             return -1;
         }
     };
-    let path = FDS.lock().unwrap().get_or_insert_with(HashMap::new).get(&fd).and_then(|e| e.1.clone());
-    set_fd_info(fd, FdInfo { mode: new_mode, win_mode: mode, ..i }, path);
+    let mut guard = FDS.lock().unwrap();
+    if !fd_valid(fd) {
+        drop(guard);
+        errno::set(EBADF);
+        invalid("_setmode: invalid file descriptor");
+        return -1;
+    }
+    let file = guard.get_or_insert_with(HashMap::new)
+        .entry(fd).or_insert_with(|| Descriptor::plain(default_fd_info(fd)));
+    let info = &mut file.info;
+    let old = info.win_mode;
+    if file.console.is_some() && info.mode != new_mode {
+        file.console = Some(ConsoleRef::default());
+    }
+    info.mode = new_mode;
+    info.win_mode = mode;
+    publish_descriptor(fd, *info, false);
     old
 }
 
@@ -1637,6 +2324,26 @@ pub unsafe extern "win64" fn __p__commode() -> *mut i32 {
 }
 
 pub unsafe extern "win64" fn _commit(fd: i32) -> i32 {
+    commit_impl(fd, super::runtime::invalid_parameter)
+}
+
+pub(crate) unsafe fn commit_impl(fd: i32, invalid: fn(&str)) -> i32 {
+    if !fd_valid(fd) {
+        errno::set(EBADF);
+        invalid("_commit: invalid file descriptor");
+        return -1;
+    }
+    commit_fd(fd)
+}
+
+// The direct _commit entry point validates parameters. fflush may run
+// under a stream lock and must report I/O errors without guest callbacks.
+unsafe fn commit_fd(fd: i32) -> i32 {
+    if fd_info(fd).legacy.flags & WX_TTY != 0 {
+        // Wine _commit ignores ERROR_INVALID_HANDLE from FlushFileBuffers
+        // on console handles. Character devices have no disk cache.
+        return 0;
+    }
     if libc::fsync(fd) != 0 {
         errno::set_from_host();
         return -1;
@@ -1676,6 +2383,23 @@ pub struct FILE {
 }
 const _: () = assert!(std::mem::size_of::<FILE>() == 48);
 
+// Wine 12.0-rc2 include/msvcrt/stdio.h and dlls/msvcrt/file.c.
+// Update streams have neither direction set until the first I/O.
+const IOREAD: i32 = 0x01;
+const IOWRT: i32 = 0x02;
+const IORW: i32 = 0x80;
+const IOCOMMIT: i32 = 0x4000;
+
+fn legacy_access(mf: &ModeFlags) -> i32 {
+    let access = match (mf.readable, mf.writable) {
+        (true, true) => IORW,
+        (true, false) => IOREAD,
+        (false, true) => IOWRT,
+        (false, false) => 0,
+    };
+    access | if mf.commit { IOCOMMIT } else { 0 }
+}
+
 #[derive(PartialEq, Clone, Copy)]
 enum BufMode {
     Full,
@@ -1683,7 +2407,59 @@ enum BufMode {
     None,
 }
 
+// Wine 12.0-rc2 dlls/msvcrt/file.c, msvcrt_alloc_fp and _setmaxstdio.
+// Microsoft Learn _iob and _setmaxstdio use three permanent UCRT slots
+// (stdin, stdout and stderr) and a default table size of 512.
+const IOB_ENTRIES: usize = 3;
+const MAX_STREAMS: usize = 8192;
+
+struct StreamLimits {
+    limit: usize,
+    used: [bool; MAX_STREAMS],
+}
+
+static STREAM_LIMITS: Mutex<StreamLimits> = Mutex::new(StreamLimits {
+    limit: 512,
+    used: [false; MAX_STREAMS],
+});
+
+// Reserve before opening/truncating a file or creating a process. Never
+// hold the admission lock across those operations or a guest callback.
+// A failed open drops its reservation just like fclose drops a live slot.
+struct StreamSlot(usize);
+
+impl StreamSlot {
+    fn reserve() -> Option<Self> {
+        let mut slots = STREAM_LIMITS.lock().unwrap();
+        let Some(offset) = slots.used[IOB_ENTRIES..slots.limit].iter().position(|used| !used) else {
+            errno::set(errno::EMFILE);
+            return None;
+        };
+        let index = IOB_ENTRIES + offset;
+        slots.used[index] = true;
+        Some(Self(index))
+    }
+}
+
+impl Drop for StreamSlot {
+    fn drop(&mut self) {
+        STREAM_LIMITS.lock().unwrap().used[self.0] = false;
+    }
+}
+
+// Keep the process handle with its stream. Closing or reopening a pipe as
+// an ordinary FILE must not leave a child assigned to a reused FILE address.
+struct PopenChild(usize);
+
+impl Drop for PopenChild {
+    fn drop(&mut self) {
+        let _ = crate::handles::close(self.0 as crate::types::HANDLE);
+    }
+}
+
 struct Stream {
+    _slot: Option<StreamSlot>,
+    child: Option<PopenChild>,
     fd: i32,
     readable: bool,
     writable: bool,
@@ -1699,9 +2475,15 @@ struct Stream {
     rpos: usize,
     /// Pushed-back bytes (ungetc), LIFO.
     unget: Vec<u8>,
+    /// UTF-8 can decode into two wint_t units. Track the pushed-back byte
+    /// depth where each low surrogate belongs, including scanner lookahead.
+    pending_lows: Vec<(usize, u16)>,
     mode: BufMode,
     bufsize: usize,
     is_static: bool,
+    /// Only streams created by tmpfile/tmpfile_s participate in _rmtmp.
+    /// The separate low-level O_TEMPORARY flag describes delete-on-close.
+    from_tmpfile: bool,
 }
 
 struct StreamTable {
@@ -1713,7 +2495,28 @@ static STREAMS: Mutex<Option<StreamTable>> = Mutex::new(None);
 /// `__acrt_iob_func` / `__iob_func` array: stdin, stdout, stderr.
 struct Iob(std::cell::UnsafeCell<[FILE; 3]>);
 unsafe impl Sync for Iob {}
-static IOB: Iob = Iob(std::cell::UnsafeCell::new(unsafe { std::mem::zeroed() }));
+
+// Legacy CRT code can inspect the _iob data import before its first CRT call.
+// Give all three FILEs their initial Win64 descriptor and access flags now.
+const fn standard_file(fd: i32) -> FILE {
+    FILE {
+        _ptr: std::ptr::null_mut(),
+        _cnt: 0,
+        _base: std::ptr::null_mut(),
+        _flag: if fd == 0 { 1 } else { 2 },
+        _file: fd,
+        _charbuf: 0,
+        _bufsiz: 0,
+        _tmpfname: std::ptr::null_mut(),
+    }
+}
+
+static IOB: Iob = Iob(std::cell::UnsafeCell::new([
+    standard_file(0),
+    standard_file(1),
+    standard_file(2),
+]));
+pub(crate) const DATA_IOB: crate::Ptr = crate::Ptr(IOB.0.get().cast());
 
 fn with_table<R>(f: impl FnOnce(&mut StreamTable) -> R) -> R {
     let mut g = STREAMS.lock().unwrap();
@@ -1722,13 +2525,11 @@ fn with_table<R>(f: impl FnOnce(&mut StreamTable) -> R) -> R {
         let base = IOB.0.get() as *mut FILE;
         for fd in 0..3 {
             let tty = unsafe { libc::isatty(fd) } != 0;
-            unsafe {
-                (*base.add(fd as usize))._file = fd;
-                (*base.add(fd as usize))._flag = if fd == 0 { 1 } else { 2 };
-            }
             map.insert(
                 unsafe { base.add(fd as usize) } as usize,
                 Stream {
+                    _slot: None,
+                    child: None,
                     fd,
                     readable: fd == 0,
                     writable: fd != 0,
@@ -1739,10 +2540,12 @@ fn with_table<R>(f: impl FnOnce(&mut StreamTable) -> R) -> R {
                     rbuf_src_pos: Vec::new(),
                     rpos: 0,
                     unget: Vec::new(),
+                    pending_lows: Vec::new(),
                     // stderr unbuffered; stdout line-buffered on a tty.
                     mode: if fd == 2 { BufMode::None } else if tty { BufMode::Line } else { BufMode::Full },
                     bufsize: 4096,
                     is_static: true,
+                    from_tmpfile: false,
                 },
             );
         }
@@ -1752,7 +2555,20 @@ fn with_table<R>(f: impl FnOnce(&mut StreamTable) -> R) -> R {
 }
 
 fn with_stream<R>(fp: *mut c_void, f: impl FnOnce(&mut Stream) -> R) -> Option<R> {
-    with_table(|t| t.map.get_mut(&(fp as usize)).map(f))
+    with_table(|t| {
+        let stream = t.map.get_mut(&(fp as usize))?;
+        let before = (stream.eof, stream.err);
+        let result = f(stream);
+        if before != (stream.eof, stream.err) {
+            // Legacy feof/ferror macros may read the FILE directly even
+            // after a normal fread, fgets or wide-character operation.
+            unsafe {
+                let flags = std::ptr::addr_of_mut!((*fp.cast::<FILE>())._flag);
+                flags.write_unaligned(legacy_status_bits(flags.read_unaligned(), stream));
+            }
+        }
+        Some(result)
+    })
 }
 
 pub unsafe extern "win64" fn __acrt_iob_func(i: u32) -> *mut FILE {
@@ -1766,6 +2582,11 @@ pub unsafe fn iob_base() -> *mut FILE {
 }
 
 impl Stream {
+    fn next_low(&self) -> Option<u16> {
+        let &(depth, unit) = self.pending_lows.last()?;
+        (depth == self.unget.len()).then_some(unit)
+    }
+
     unsafe fn flush(&mut self) -> bool {
         if self.wbuf.is_empty() {
             return true;
@@ -1812,6 +2633,7 @@ impl Stream {
         self.rbuf_src_pos.clear();
         self.rpos = 0;
         self.unget.clear();
+        self.pending_lows.clear();
     }
 
     unsafe fn write(&mut self, data: &[u8]) -> usize {
@@ -1820,7 +2642,7 @@ impl Stream {
             errno::set(EBADF);
             return 0;
         }
-        if !self.rbuf.is_empty() || !self.unget.is_empty() {
+        if !self.rbuf.is_empty() || !self.unget.is_empty() || !self.pending_lows.is_empty() {
             self.discard_read();
         }
         match self.mode {
@@ -1882,6 +2704,10 @@ impl Stream {
             errno::set(EBADF);
             return None;
         }
+        // Byte I/O advances past a scalar already consumed by wide I/O.
+        while self.next_low().is_some() {
+            self.pending_lows.pop();
+        }
         if let Some(b) = self.unget.pop() {
             return Some(b);
         }
@@ -1894,6 +2720,7 @@ impl Stream {
     }
 
     unsafe fn read(&mut self, out: &mut [u8]) -> usize {
+        self.pending_lows.clear();
         let mut n = 0;
         while n < out.len() {
             if let Some(b) = self.unget.pop() {
@@ -1951,13 +2778,7 @@ impl Stream {
             errno::set_from_host();
             return -1;
         }
-        let pend_u8 = FD_U8_PENDING
-            .lock()
-            .unwrap()
-            .as_ref()
-            .and_then(|m| m.get(&self.fd))
-            .map(|p| p.raw.len() as i64)
-            .unwrap_or(0);
+        let pend_u8 = pending_byte_count(self.fd);
         pos - pend_u8 - (self.rbuf.len() - self.rpos) as i64 - self.unget.len() as i64
     }
 
@@ -1986,24 +2807,32 @@ impl Stream {
         self.rbuf_src_pos.clear();
         self.rpos = 0;
         self.unget.clear();
+        self.pending_lows.clear();
         clear_u8_pending(self.fd);
+        clear_descriptor_eof(self.fd);
         self.eof = false;
         0
     }
 }
 
-/// Write bytes to a stream (used by the printf family). Returns the byte
-/// count or -1.
-pub unsafe fn write_stream_bytes(fp: *mut c_void, data: &[u8]) -> i32 {
+/// Validate the stream and write under one lock. Invalid FILE pointers
+/// return None so each CRT can dispatch its own invalid-parameter handler.
+pub(crate) unsafe fn try_write_stream_bytes(fp: *mut c_void, data: &[u8]) -> Option<i32> {
     let _l = Locked::new();
-    match with_stream(fp, |s| {
+    with_stream(fp, |s| {
         let n = s.write(data);
         if n == data.len() {
             n as i32
         } else {
             -1
         }
-    }) {
+    })
+}
+
+/// Write bytes to a stream (used by the printf family). Returns the byte
+/// count or -1.
+pub unsafe fn write_stream_bytes(fp: *mut c_void, data: &[u8]) -> i32 {
+    match try_write_stream_bytes(fp, data) {
         Some(r) => r,
         None => {
             errno::set(EINVAL);
@@ -2027,6 +2856,7 @@ struct ModeFlags {
     oflag: i32,
     readable: bool,
     writable: bool,
+    commit: bool,
     write_bom: bool,
     detect_bom: bool,
 }
@@ -2046,6 +2876,7 @@ fn parse_mode(m: &str) -> Option<ModeFlags> {
         None => (rest, None),
     };
     let mut binary = None;
+    let mut commit = COMMODE.load(std::sync::atomic::Ordering::Relaxed) & IOCOMMIT != 0;
     for c in flags.chars() {
         match c {
             '+' => {
@@ -2055,14 +2886,12 @@ fn parse_mode(m: &str) -> Option<ModeFlags> {
             }
             'b' => binary = Some(true),
             't' => binary = Some(false),
-            'c' | 'n' | 'N' | 'S' | 'R' | 'T' | 'D' | 'x' | 'e' | ' ' => {
-                if c == 'x' {
-                    oflag |= O_EXCL;
-                }
-                if c == 'D' {
-                    oflag |= O_TEMPORARY;
-                }
-            }
+            'c' => commit = true,
+            'n' => commit = false,
+            'N' => oflag |= O_NOINHERIT,
+            'D' => oflag |= O_TEMPORARY,
+            'x' if first == 'w' => oflag |= O_EXCL,
+            'S' | 'R' | 'T' | 'e' | ' ' => {}
             _ => return None,
         }
     }
@@ -2088,19 +2917,21 @@ fn parse_mode(m: &str) -> Option<ModeFlags> {
         write_bom = w;
         detect_bom = true;
     }
-    Some(ModeFlags { oflag, readable: r, writable: w, write_bom, detect_bom })
+    Some(ModeFlags { oflag, readable: r, writable: w, commit, write_bom, detect_bom })
 }
 
-fn new_stream(fd: i32, mf: &ModeFlags) -> *mut FILE {
+fn new_stream(slot: StreamSlot, fd: i32, mf: &ModeFlags, from_tmpfile: bool) -> *mut FILE {
     let f: *mut FILE = Box::into_raw(Box::new(unsafe { std::mem::zeroed::<FILE>() }));
     unsafe {
-        (*f)._file = fd;
-        (*f)._flag = (mf.readable as i32) | ((mf.writable as i32) << 1);
+        std::ptr::addr_of_mut!((*f)._file).write_unaligned(fd);
+        std::ptr::addr_of_mut!((*f)._flag).write_unaligned(legacy_access(mf));
     }
     with_table(|t| {
         t.map.insert(
             f as usize,
             Stream {
+                _slot: Some(slot),
+                child: None,
                 fd,
                 readable: mf.readable,
                 writable: mf.writable,
@@ -2111,49 +2942,68 @@ fn new_stream(fd: i32, mf: &ModeFlags) -> *mut FILE {
                 rbuf_src_pos: Vec::new(),
                 rpos: 0,
                 unget: Vec::new(),
+                pending_lows: Vec::new(),
                 mode: BufMode::Full,
                 bufsize: 4096,
                 is_static: false,
+                from_tmpfile,
             },
         )
     });
     f
 }
 
-unsafe fn fopen_str(path: &str, mode: &str) -> *mut FILE {
+unsafe fn fopen_str(path: &str, mode: &str, sh: i32, invalid: fn(&str)) -> *mut FILE {
     let Some(mf) = parse_mode(mode) else {
         errno::set(EINVAL);
-        super::runtime::invalid_parameter("fopen: bad mode");
+        invalid("fopen: bad mode");
         return std::ptr::null_mut();
     };
-    let fd = open_host_bom(path, mf.oflag, 0x180, mf.write_bom, mf.detect_bom, false);
+    let Some(slot) = StreamSlot::reserve() else {
+        return std::ptr::null_mut();
+    };
+    let fd = open_host_bom(path, mf.oflag, 0x180, mf.write_bom, mf.detect_bom, false, sh);
     if fd < 0 {
         log::debug!("fopen({path:?}, {mode:?}) failed: errno {}", errno::get());
         return std::ptr::null_mut();
     }
     let _l = Locked::new();
-    new_stream(fd, &mf)
+    new_stream(slot, fd, &mf, false)
 }
 
 pub unsafe extern "win64" fn fopen(path: *const u8, mode: *const u8) -> *mut FILE {
-    if path.is_null() || mode.is_null() {
-        errno::set(EINVAL);
-        return std::ptr::null_mut();
-    }
-    fopen_str(&from_ansi(path), &from_ansi(mode))
+    _fsopen(path, mode, SH_DENYNO)
 }
 pub unsafe extern "win64" fn _wfopen(path: *const u16, mode: *const u16) -> *mut FILE {
-    if path.is_null() || mode.is_null() {
+    _wfsopen(path, mode, SH_DENYNO)
+}
+pub unsafe extern "win64" fn _fsopen(path: *const u8, mode: *const u8, sh: i32) -> *mut FILE {
+    fsopen_impl(path, mode, sh, super::runtime::invalid_parameter)
+}
+
+pub(crate) unsafe fn fsopen_impl(
+    path: *const u8, mode: *const u8, sh: i32, invalid: fn(&str),
+) -> *mut FILE {
+    if path.is_null() || mode.is_null() || path.read() == 0 || mode.read() == 0 {
         errno::set(EINVAL);
+        invalid("_fsopen: missing filename or mode");
         return std::ptr::null_mut();
     }
-    fopen_str(&from_wide(path), &from_wide(mode))
+    fopen_str(&from_ansi(path), &from_ansi(mode), sh, invalid)
 }
-pub unsafe extern "win64" fn _fsopen(path: *const u8, mode: *const u8, _sh: i32) -> *mut FILE {
-    fopen(path, mode)
+pub unsafe extern "win64" fn _wfsopen(path: *const u16, mode: *const u16, sh: i32) -> *mut FILE {
+    wfsopen_impl(path, mode, sh, super::runtime::invalid_parameter)
 }
-pub unsafe extern "win64" fn _wfsopen(path: *const u16, mode: *const u16, _sh: i32) -> *mut FILE {
-    _wfopen(path, mode)
+
+pub(crate) unsafe fn wfsopen_impl(
+    path: *const u16, mode: *const u16, sh: i32, invalid: fn(&str),
+) -> *mut FILE {
+    if path.is_null() || mode.is_null() || path.read_unaligned() == 0 || mode.read_unaligned() == 0 {
+        errno::set(EINVAL);
+        invalid("_wfsopen: missing filename or mode");
+        return std::ptr::null_mut();
+    }
+    fopen_str(&from_wide(path), &from_wide(mode), sh, invalid)
 }
 // The secure open family validates before touching the caller's output slot.
 // A real open failure stores NULL and returns the CRT errno from the failed call.
@@ -2169,10 +3019,10 @@ unsafe fn open_stream_result(pf: *mut *mut FILE, valid: bool, open: impl FnOnce(
 }
 
 pub unsafe extern "win64" fn fopen_s(pf: *mut *mut FILE, path: *const u8, mode: *const u8) -> i32 {
-    open_stream_result(pf, !path.is_null() && !mode.is_null(), || fopen(path, mode))
+    open_stream_result(pf, !path.is_null() && !mode.is_null(), || _fsopen(path, mode, SH_SECURE))
 }
 pub unsafe extern "win64" fn _wfopen_s(pf: *mut *mut FILE, path: *const u16, mode: *const u16) -> i32 {
-    open_stream_result(pf, !path.is_null() && !mode.is_null(), || _wfopen(path, mode))
+    open_stream_result(pf, !path.is_null() && !mode.is_null(), || _wfsopen(path, mode, SH_SECURE))
 }
 
 pub unsafe extern "win64" fn _fdopen(fd: i32, mode: *const u8) -> *mut FILE {
@@ -2188,21 +3038,20 @@ unsafe fn fdopen_str(fd: i32, mode: &str) -> *mut FILE {
         bad_fd();
         return std::ptr::null_mut();
     }
+    let Some(slot) = StreamSlot::reserve() else {
+        return std::ptr::null_mut();
+    };
     let _l = Locked::new();
-    new_stream(fd, &mf)
+    new_stream(slot, fd, &mf, false)
 }
 pub unsafe extern "win64" fn _wfdopen(fd: i32, mode: *const u16) -> *mut FILE {
     fdopen_str(fd, &from_wide(mode))
 }
 
-unsafe fn freopen_str(path: &str, mode: &str, fp: *mut FILE) -> *mut FILE {
-    if fp.is_null() {
-        errno::set(EINVAL);
-        return std::ptr::null_mut();
-    }
+unsafe fn freopen_str(path: &str, mode: &str, fp: *mut FILE, invalid: fn(&str)) -> *mut FILE {
     let Some(mf) = parse_mode(mode) else {
         errno::set(EINVAL);
-        super::runtime::invalid_parameter("freopen: bad mode");
+        invalid("freopen: bad mode");
         return std::ptr::null_mut();
     };
     let _l = Locked::new();
@@ -2215,38 +3064,41 @@ unsafe fn freopen_str(path: &str, mode: &str, fp: *mut FILE) -> *mut FILE {
         errno::set(EINVAL);
         return std::ptr::null_mut();
     };
-    let new_fd = open_host_bom(path, mf.oflag, 0x180, mf.write_bom, mf.detect_bom, false);
+    // Wine dlls/msvcrt/file.c, _wfreopen. Retire the previous open
+    // before acquiring another share on the same file. The FILE address
+    // and stream admission slot are retained through a successful reopen.
+    // Standard descriptors must remain valid until dup2 redirects them.
+    if !is_static && old_fd >= 0 {
+        let _ = _close(old_fd);
+    }
+    let new_fd = open_host_bom(path, mf.oflag, 0x180, mf.write_bom, mf.detect_bom, false, SH_DENYNO);
     if new_fd < 0 {
         let open_error = errno::get();
-        if !is_static {
-            if let Some(s) = with_table(|t| t.map.remove(&(fp as usize))) {
-                let _ = _close(s.fd);
-                drop(Box::from_raw(fp));
-            }
+        if !is_static && with_table(|t| t.map.remove(&(fp as usize))).is_some() {
+            drop(Box::from_raw(fp));
         }
         errno::set(open_error);
         return std::ptr::null_mut();
     }
     let final_fd = if is_static && (0..=2).contains(&old_fd) {
-        if libc::dup2(new_fd, old_fd) >= 0 {
-            let info = fd_info(new_fd);
-            let _ = _close(new_fd);
-            set_fd_info(old_fd, info, None);
+        if _dup2(new_fd, old_fd) == 0 {
+            if old_fd != new_fd {
+                let _ = _close(new_fd);
+            }
             old_fd
         } else {
             new_fd
         }
     } else {
-        if old_fd >= 0 && !is_static {
-            let _ = _close(old_fd);
-        }
         new_fd
     };
-    (*fp)._file = final_fd;
-    (*fp)._flag = (mf.readable as i32) | ((mf.writable as i32) << 1);
+    std::ptr::addr_of_mut!((*fp)._file).write_unaligned(final_fd);
+    std::ptr::addr_of_mut!((*fp)._flag).write_unaligned(legacy_access(&mf));
     with_table(|t| {
         if let Some(s) = t.map.get_mut(&(fp as usize)) {
             s.fd = final_fd;
+            s.from_tmpfile = false;
+            s.child = None;
             s.readable = mf.readable;
             s.writable = mf.writable;
             s.eof = false;
@@ -2256,25 +3108,41 @@ unsafe fn freopen_str(path: &str, mode: &str, fp: *mut FILE) -> *mut FILE {
             s.rbuf_src_pos.clear();
             s.rpos = 0;
             s.unget.clear();
+            s.pending_lows.clear();
+            legacy_byte_header(fp, s);
         }
     });
     fp
 }
 
 pub unsafe extern "win64" fn freopen(path: *const u8, mode: *const u8, fp: *mut FILE) -> *mut FILE {
+    freopen_impl(path, mode, fp, super::runtime::invalid_parameter)
+}
+
+pub(crate) unsafe fn freopen_impl(
+    path: *const u8, mode: *const u8, fp: *mut FILE, invalid: fn(&str),
+) -> *mut FILE {
     if path.is_null() || mode.is_null() || fp.is_null() {
         errno::set(EINVAL);
+        invalid("freopen: null argument");
         return std::ptr::null_mut();
     }
-    freopen_str(&from_ansi(path), &from_ansi(mode), fp)
+    freopen_str(&from_ansi(path), &from_ansi(mode), fp, invalid)
 }
 
 pub unsafe extern "win64" fn _wfreopen(path: *const u16, mode: *const u16, fp: *mut FILE) -> *mut FILE {
+    wfreopen_impl(path, mode, fp, super::runtime::invalid_parameter)
+}
+
+pub(crate) unsafe fn wfreopen_impl(
+    path: *const u16, mode: *const u16, fp: *mut FILE, invalid: fn(&str),
+) -> *mut FILE {
     if path.is_null() || mode.is_null() || fp.is_null() {
         errno::set(EINVAL);
+        invalid("_wfreopen: null argument");
         return std::ptr::null_mut();
     }
-    freopen_str(&from_wide(path), &from_wide(mode), fp)
+    freopen_str(&from_wide(path), &from_wide(mode), fp, invalid)
 }
 
 pub unsafe extern "win64" fn freopen_s(
@@ -2323,10 +3191,9 @@ pub unsafe extern "win64" fn _pipe(pfds: *mut i32, _psize: u32, textmode: i32) -
                 mode: eff_mode.0,
                 win_mode: eff_mode.1,
                 raw: false,
-                temporary: false,
+                legacy: LegacyFd::new(fd, textmode),
                 osf_handle: None,
             },
-            None,
         );
     }
     std::ptr::write_unaligned(pfds, fds[0]);
@@ -2334,15 +3201,11 @@ pub unsafe extern "win64" fn _pipe(pfds: *mut i32, _psize: u32, textmode: i32) -
     0
 }
 
-/// Child Win32 process handles (`HANDLE as usize`) created via `_popen`,
-/// keyed by the returned `FILE*` address.
-static POPEN_CHILDREN: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
-
 /// Wrap the parent end of a `_popen` pipe handle into a CRT `FILE*`, honoring explicit
 /// `"t"`/`"b"`/`ccs=` modes and defaulting unspecified modes (`"r"`, `"w"`) to `_fmode`
 /// with CRLF <-> LF text translation enabled for text-mode pipe streams.
 #[cfg(any(not(target_os = "ios"), test))]
-unsafe fn popen_open_pipe_stream(parent_h: crate::types::HANDLE, mf: &ModeFlags) -> *mut FILE {
+unsafe fn popen_open_pipe_stream(slot: StreamSlot, parent_h: crate::types::HANDLE, mf: &ModeFlags) -> *mut FILE {
     const MODE_MASK: i32 = O_BINARY | O_TEXT | O_WTEXT | O_U16TEXT | O_U8TEXT;
     let mut open_flags = mf.oflag;
     if (open_flags & MODE_MASK) == 0 {
@@ -2357,7 +3220,7 @@ unsafe fn popen_open_pipe_stream(parent_h: crate::types::HANDLE, mf: &ModeFlags)
         return std::ptr::null_mut();
     }
     let _l = Locked::new();
-    new_stream(fd, mf)
+    new_stream(slot, fd, mf, false)
 }
 
 pub unsafe extern "win64" fn _popen(command: *const u8, mode: *const u8) -> *mut FILE {
@@ -2405,6 +3268,9 @@ unsafe fn popen_str(cmd_str: &str, mode_str: &str) -> *mut FILE {
     {
         use crate::types::{FALSE, HANDLE, TRUE};
 
+        let Some(slot) = StreamSlot::reserve() else {
+            return std::ptr::null_mut();
+        };
         let mut rd_h: HANDLE = std::ptr::null_mut();
         let mut wr_h: HANDLE = std::ptr::null_mut();
         // SECURITY_ATTRIBUTES (x64, 24 bytes): nLength@0 = 24, lpSecurityDescriptor@8 = null, bInheritHandle@16 = TRUE.
@@ -2473,17 +3339,15 @@ unsafe fn popen_str(cmd_str: &str, mode_str: &str) -> *mut FILE {
         let h_thr = (pi.as_ptr().add(8) as *const HANDLE).read_unaligned();
         let _ = crate::kernel32::threads::CloseHandle(h_thr);
 
-        let fp = popen_open_pipe_stream(parent_h, &mf);
+        let _lock = Locked::new();
+        let fp = popen_open_pipe_stream(slot, parent_h, &mf);
         if fp.is_null() {
             let _ = crate::kernel32::threads::CloseHandle(parent_h);
             let _ = crate::kernel32::threads::CloseHandle(h_proc);
             return std::ptr::null_mut();
         }
-        POPEN_CHILDREN
-            .lock()
-            .unwrap()
-            .get_or_insert_with(HashMap::new)
-            .insert(fp as usize, h_proc as usize);
+        let child = PopenChild(h_proc as usize);
+        let _ = with_stream(fp.cast(), |s| s.child = Some(child));
         fp
     }
     #[cfg(target_os = "ios")]
@@ -2496,34 +3360,51 @@ unsafe fn popen_str(cmd_str: &str, mode_str: &str) -> *mut FILE {
 }
 
 pub unsafe extern "win64" fn _pclose(fp: *mut FILE) -> i32 {
+    pclose_impl(fp, super::runtime::invalid_parameter)
+}
+
+// Wine dlls/msvcrt/process.c, _pclose. A non-pipe stream is not consumed.
+pub(crate) unsafe fn pclose_impl(fp: *mut FILE, invalid: fn(&str)) -> i32 {
     if fp.is_null() {
         errno::set(EINVAL);
+        invalid("_pclose: null stream");
         return -1;
     }
-    let child_handle = POPEN_CHILDREN
-        .lock()
-        .unwrap()
-        .as_mut()
-        .and_then(|m| m.remove(&(fp as usize)));
-    let _ = fclose(fp);
-    match child_handle {
-        Some(h_raw) => {
-            let h_proc = h_raw as crate::types::HANDLE;
-            let _ = crate::kernel32::threads::WaitForSingleObject(h_proc, crate::types::INFINITE);
-            let mut code = 0u32;
-            let _ = crate::kernel32::process::GetExitCodeProcess(h_proc, &mut code);
-            let _ = crate::kernel32::threads::CloseHandle(h_proc);
-            code as i32
-        }
-        None => {
-            errno::set(EINVAL);
-            -1
-        }
+    let child = {
+        let _lock = Locked::new();
+        let Some(child) = with_stream(fp.cast(), |s| s.child.take()).flatten() else {
+            return bad_fd();
+        };
+        let _ = close_stream_locked(fp);
+        child
+    };
+    let handle = child.0 as crate::types::HANDLE;
+    let mut code = 0u32;
+    if crate::kernel32::threads::WaitForSingleObject(handle, crate::types::INFINITE) == crate::types::WAIT_FAILED
+        || crate::kernel32::process::GetExitCodeProcess(handle, &mut code) == 0
+    {
+        return win_io_error(crate::teb::last_error());
     }
+    code as i32
 }
 
 pub unsafe extern "win64" fn fclose(fp: *mut FILE) -> i32 {
-    let _l = Locked::new();
+    fclose_impl(fp, super::runtime::invalid_parameter)
+}
+
+pub(crate) unsafe fn fclose_impl(fp: *mut FILE, invalid: fn(&str)) -> i32 {
+    let result = {
+        let _lock = Locked::new();
+        close_stream_locked(fp)
+    };
+    result.unwrap_or_else(|| {
+        errno::set(EINVAL);
+        invalid("fclose: not a FILE*");
+        -1
+    })
+}
+
+unsafe fn close_stream_locked(fp: *mut FILE) -> Option<i32> {
     let s = with_table(|t| {
         let st = t.map.get(&(fp as usize)).map(|s| s.is_static);
         match st {
@@ -2538,50 +3419,108 @@ pub unsafe extern "win64" fn fclose(fp: *mut FILE) -> i32 {
             None => None,
         }
     });
-    match s {
-        None => {
-            errno::set(EINVAL);
-            super::runtime::invalid_parameter("fclose: not a FILE*");
-            -1
+    let (ok, fd) = s?;
+    let mut result = if ok { 0 } else { -1 };
+    if fd >= 0 {
+        if _close(fd) != 0 {
+            result = -1;
         }
-        Some((ok, fd)) => {
-            let mut r = if ok { 0 } else { -1 };
-            if fd >= 0 {
-                if _close(fd) != 0 {
-                    r = -1;
-                }
-                drop(Box::from_raw(fp));
-            }
-            r
-        }
+        drop(Box::from_raw(fp));
     }
+    Some(result)
 }
 
 pub unsafe extern "win64" fn _fcloseall() -> i32 {
-    let fps: Vec<usize> = with_table(|t| t.map.iter().filter(|(_, s)| !s.is_static).map(|(k, _)| *k).collect());
+    close_owned_streams(false)
+}
+
+pub(super) unsafe fn close_owned_streams(temporary_only: bool) -> i32 {
+    // Keep the recursive stream lock across enumeration and fclose so another
+    // thread cannot close, reuse or redirect a selected FILE in between.
+    let _l = Locked::new();
+    let fps: Vec<usize> = with_table(|t| {
+        t.map.iter()
+            .filter(|(_, s)| !s.is_static && (!temporary_only || s.from_tmpfile))
+            .map(|(k, _)| *k)
+            .collect()
+    });
     for f in &fps {
         fclose(*f as *mut FILE);
     }
     fps.len() as i32
 }
 
-pub unsafe extern "win64" fn fflush(fp: *mut FILE) -> i32 {
+// Explicit fflush and _flushall honor the stream's creation-time commit
+// flag. Filling a read buffer or writing a full block never implies fsync.
+unsafe fn flush_requested(fp: *mut FILE, stream: &mut Stream, discard_input: bool) -> bool {
+    if discard_input {
+        stream.rbuf.clear();
+        stream.rbuf_src_pos.clear();
+        stream.rpos = 0;
+        stream.unget.clear();
+        stream.pending_lows.clear();
+    }
+    let mut ok = stream.flush();
+    let flags = std::ptr::addr_of!((*fp)._flag).read_unaligned();
+    if ok && stream.writable && flags & IOCOMMIT != 0 && commit_fd(stream.fd) != 0 {
+        stream.err = true;
+        ok = false;
+    }
+    // A flush resets the public cursor without installing a new buffer
+    // or changing the caller's buffering flags.
+    let base = std::ptr::addr_of!((*fp)._base).read_unaligned();
+    std::ptr::addr_of_mut!((*fp)._ptr).write_unaligned(base);
+    std::ptr::addr_of_mut!((*fp)._cnt).write_unaligned(0);
+    std::ptr::addr_of_mut!((*fp)._flag).write_unaligned(legacy_status_bits(flags, stream));
+    ok
+}
+
+unsafe fn flush_group(include_input: bool) -> (i32, bool) {
+    let _lock = Locked::new();
+    with_table(|table| {
+        let mut ok = true;
+        for (&addr, stream) in &mut table.map {
+            if include_input || stream.writable {
+                ok &= flush_requested(addr as *mut FILE, stream, include_input);
+            }
+        }
+        (table.map.len() as i32, ok)
+    })
+}
+
+unsafe fn fflush_impl(fp: *mut FILE, discard_input: bool) -> i32 {
     if fp.is_null() {
-        flush_all();
-        return 0;
+        return if flush_group(false).1 { 0 } else { -1 };
     }
     let _l = Locked::new();
-    match with_stream(fp as *mut c_void, |s| s.flush()) {
+    match with_stream(fp.cast(), |s| {
+        // Modern UCRT preserves read-ahead but invalidates pushback.
+        if !s.unget.is_empty() {
+            s.unget.clear();
+            s.pending_lows.clear();
+        }
+        flush_requested(fp, s, discard_input)
+    }) {
         Some(true) => 0,
         _ => -1,
     }
 }
+
+pub unsafe extern "win64" fn fflush(fp: *mut FILE) -> i32 {
+    fflush_impl(fp, false)
+}
+
+// Wine dlls/msvcrt/tests/file.c checks that legacy fflush(file) discards
+// the input buffer without repositioning the underlying descriptor.
+pub(crate) unsafe fn legacy_fflush(fp: *mut FILE) -> i32 {
+    fflush_impl(fp, true)
+}
+
 pub unsafe extern "win64" fn _fflush_nolock(fp: *mut FILE) -> i32 {
     fflush(fp)
 }
 pub unsafe extern "win64" fn _flushall() -> i32 {
-    flush_all();
-    0
+    flush_group(true).0
 }
 
 pub unsafe extern "win64" fn fwrite(buf: *const c_void, size: usize, count: usize, fp: *mut FILE) -> usize {
@@ -2644,9 +3583,16 @@ pub unsafe extern "win64" fn fread_s(
 pub unsafe extern "win64" fn _fread_nolock_s(
     buf: *mut c_void, capacity: usize, size: usize, count: usize, fp: *mut FILE,
 ) -> usize {
+    fread_s_impl(buf, capacity, size, count, fp, super::runtime::invalid_parameter)
+}
+
+pub(crate) unsafe fn fread_s_impl(
+    buf: *mut c_void, capacity: usize, size: usize, count: usize, fp: *mut FILE,
+    invalid: fn(&str),
+) -> usize {
     if fp.is_null() {
         errno::set(EINVAL);
-        super::runtime::invalid_parameter("fread_s: null stream");
+        invalid("fread_s: null stream");
         if !buf.is_null() && capacity <= isize::MAX as usize {
             buf.cast::<u8>().write_bytes(0, capacity);
         }
@@ -2657,7 +3603,7 @@ pub unsafe extern "win64" fn _fread_nolock_s(
     }
     let Some(total) = size.checked_mul(count).filter(|_| !buf.is_null()) else {
         errno::set(EINVAL);
-        super::runtime::invalid_parameter("fread_s: null buffer or size overflow");
+        invalid("fread_s: null buffer or size overflow");
         return 0;
     };
     // A short file may fit even if the requested read would overflow. The CRT
@@ -2666,6 +3612,7 @@ pub unsafe extern "win64" fn _fread_nolock_s(
     let result = {
         let _lock = Locked::new();
         with_stream(fp.cast(), |stream| {
+            stream.pending_lows.clear();
             let mut pos = 0;
             while pos < total {
                 let available = stream.rbuf.len().saturating_sub(stream.rpos);
@@ -2697,7 +3644,7 @@ pub unsafe extern "win64" fn _fread_nolock_s(
             // Handler code may open, close or rewind files. Both the stream
             // table mutex and the recursive stream lock have been dropped.
             errno::set(error);
-            super::runtime::invalid_parameter("fread_s: buffer too small");
+            invalid("fread_s: buffer too small");
             if capacity <= isize::MAX as usize {
                 buf.cast::<u8>().write_bytes(0, capacity);
             }
@@ -2721,6 +3668,120 @@ pub unsafe extern "win64" fn _getw(fp: *mut FILE) -> i32 {
 
 pub unsafe extern "win64" fn _putw(value: i32, fp: *mut FILE) -> i32 {
     if fwrite(value.to_le_bytes().as_ptr().cast(), 4, 1, fp) == 1 { value } else { -1 }
+}
+
+// Legacy FILE byte fallbacks adapted from Wine 12.0-rc2 dlls/msvcrt/file.c.
+fn legacy_status_bits(flags: i32, s: &Stream) -> i32 {
+    const IOEOF: i32 = 0x10;
+    const IOERR: i32 = 0x20;
+    let mut bits = flags & !(IOEOF | IOERR);
+    if s.eof {
+        bits |= IOEOF;
+    }
+    if s.err {
+        bits |= IOERR;
+    }
+    bits
+}
+
+// Called only on a registered stream under the stream-table lock. Legacy
+// inline getc/putc can decrement _cnt before calling the fallback. Leave
+// it at zero so the guest cannot bypass the authoritative Rust buffers.
+// Never expose an address into a Vec that may move on the next fill.
+unsafe fn legacy_byte_header(fp: *mut FILE, s: &Stream) {
+    const IONBF: i32 = 0x04;
+    let flags = std::ptr::addr_of_mut!((*fp)._flag);
+    let mut bits = legacy_status_bits(flags.read_unaligned(), s) & !IONBF;
+    let base = std::ptr::addr_of_mut!((*fp)._base);
+    let ptr = std::ptr::addr_of_mut!((*fp)._ptr);
+    let local = std::ptr::addr_of_mut!((*fp)._charbuf).cast::<u8>();
+    if s.mode == BufMode::None {
+        bits |= IONBF;
+        base.write_unaligned(local);
+        ptr.write_unaligned(local);
+        std::ptr::addr_of_mut!((*fp)._bufsiz).write_unaligned(2);
+    } else if base.read_unaligned() == local {
+        base.write_unaligned(std::ptr::null_mut());
+        ptr.write_unaligned(std::ptr::null_mut());
+        std::ptr::addr_of_mut!((*fp)._bufsiz).write_unaligned(0);
+    }
+    flags.write_unaligned(bits);
+    std::ptr::addr_of_mut!((*fp)._cnt).write_unaligned(0);
+}
+
+pub(crate) unsafe fn legacy_filbuf(fp: *mut FILE) -> i32 {
+    const IOSTRG: i32 = 0x40;
+    let _lock = Locked::new();
+    with_stream(fp.cast(), |s| {
+        let flags = std::ptr::addr_of_mut!((*fp)._flag);
+        let bits = flags.read_unaligned();
+        if !s.readable || bits & IOSTRG != 0 {
+            return -1;
+        }
+        flags.write_unaligned(bits | IOREAD);
+        // getc advances the existing translated read-ahead before refilling.
+        let next = s.getc();
+        legacy_byte_header(fp, s);
+        if let Some(byte) = next {
+            if s.mode == BufMode::None {
+                let local = std::ptr::addr_of_mut!((*fp)._charbuf).cast::<u8>();
+                local.write_unaligned(byte);
+                std::ptr::addr_of_mut!((*fp)._ptr).write_unaligned(local.add(1));
+            }
+            i32::from(byte)
+        } else {
+            -1
+        }
+    })
+    .unwrap_or_else(|| {
+        errno::set(EINVAL);
+        -1
+    })
+}
+
+pub(crate) unsafe fn legacy_flsbuf(ch: i32, fp: *mut FILE) -> i32 {
+    let _lock = Locked::new();
+    with_stream(fp.cast(), |s| {
+        let flags = std::ptr::addr_of_mut!((*fp)._flag);
+        let bits = flags.read_unaligned();
+        let byte = ch as u8;
+        let value = if !s.writable {
+            errno::set(EBADF);
+            s.err = true;
+            -1
+        } else if !s.eof
+            && (bits & IOREAD != 0
+                || !s.rbuf.is_empty()
+                || !s.unget.is_empty()
+                || !s.pending_lows.is_empty())
+        {
+            // An update stream needs EOF or positioning before a write.
+            s.err = true;
+            -1
+        } else {
+            flags.write_unaligned((bits & !IOREAD) | IOWRT);
+            s.eof = false;
+            if s.mode != BufMode::None && s.wbuf.is_empty() {
+                // In append mode the descriptor moves to EOF even before
+                // the first buffered byte is flushed to the OS.
+                let flags = libc::fcntl(s.fd, libc::F_GETFL);
+                if flags >= 0 && flags & libc::O_APPEND != 0 {
+                    libc::lseek(s.fd, 0, libc::SEEK_END);
+                }
+            }
+            if s.write(&[byte]) == 1 {
+                i32::from(byte)
+            } else {
+                -1
+            }
+        };
+        legacy_byte_header(fp, s);
+        value
+    })
+    .unwrap_or_else(|| {
+        errno::set(EINVAL);
+        -1
+    })
 }
 
 pub unsafe extern "win64" fn fgetc(fp: *mut FILE) -> i32 {
@@ -2787,6 +3848,85 @@ pub unsafe extern "win64" fn puts(s: *const u8) -> i32 {
     }
 }
 
+// Wine 12.0-rc2 dlls/msvcrt/file.c (gets_s, gets, _getws). The secure
+// narrow and wide calls count destination elements, including the terminator.
+// Follow Microsoft Learn (gets_s, _getws_s) for ERANGE and initial EOF.
+// Drain an overlong line before reporting the range error to the caller.
+unsafe fn gets_line<T: Copy + From<u8> + PartialEq>(
+    buf: *mut T,
+    capacity: usize,
+    invalid: fn(&str),
+    mut next: impl FnMut() -> Option<T>,
+) -> *mut T {
+    if buf.is_null() || capacity == 0 {
+        errno::set(errno::ERANGE);
+        invalid("gets_s: invalid buffer");
+        return std::ptr::null_mut();
+    }
+    let mut used = 0;
+    {
+        let _lock = Locked::new();
+        loop {
+            let Some(ch) = next() else {
+                if used == 0 {
+                    buf.write_unaligned(T::from(0));
+                    return std::ptr::null_mut();
+                }
+                break;
+            };
+            if ch == T::from(b'\n') {
+                break;
+            }
+            if ch != T::from(b'\r') && used < capacity {
+                buf.add(used).write_unaligned(ch);
+                used += 1;
+            }
+        }
+    }
+    // A guest invalid-parameter handler may itself read from stdin.
+    if used == capacity {
+        buf.write_unaligned(T::from(0));
+        errno::set(errno::ERANGE);
+        invalid("gets_s: buffer too small");
+        return std::ptr::null_mut();
+    }
+    buf.add(used).write_unaligned(T::from(0));
+    buf
+}
+
+pub unsafe extern "win64" fn gets_s(buf: *mut u8, capacity: usize) -> *mut u8 {
+    gets_s_impl(buf, capacity, super::runtime::invalid_parameter)
+}
+
+pub(crate) unsafe fn gets_s_impl(buf: *mut u8, capacity: usize, invalid: fn(&str)) -> *mut u8 {
+    let stdin = __acrt_iob_func(0);
+    gets_line(buf, capacity, invalid, || {
+        let ch = fgetc(stdin);
+        (ch >= 0).then_some(ch as u8)
+    })
+}
+
+pub unsafe extern "win64" fn gets(buf: *mut u8) -> *mut u8 {
+    gets_s(buf, usize::MAX)
+}
+
+pub unsafe extern "win64" fn _getws_s(buf: *mut u16, capacity: usize) -> *mut u16 {
+    getws_s_impl(buf, capacity, super::runtime::invalid_parameter)
+}
+
+pub(crate) unsafe fn getws_s_impl(buf: *mut u16, capacity: usize, invalid: fn(&str)) -> *mut u16 {
+    let stdin = __acrt_iob_func(0);
+    let cp = super::locale::mb_cp();
+    gets_line(buf, capacity, invalid, || {
+        let ch = read_stream_wide_cp(stdin, cp);
+        (ch != WEOF).then_some(ch as u16)
+    })
+}
+
+pub unsafe extern "win64" fn _getws(buf: *mut u16) -> *mut u16 {
+    _getws_s(buf, usize::MAX)
+}
+
 pub unsafe extern "win64" fn fgets(buf: *mut u8, n: i32, fp: *mut FILE) -> *mut u8 {
     if buf.is_null() || n <= 0 {
         errno::set(EINVAL);
@@ -2822,8 +3962,13 @@ pub unsafe extern "win64" fn ungetc(c: i32, fp: *mut FILE) -> i32 {
     }
     let _l = Locked::new();
     with_stream(fp as *mut c_void, |s| {
+        if !s.readable {
+            return -1;
+        }
         s.unget.push(c as u8);
+        s.err = false;
         s.eof = false;
+        legacy_byte_header(fp, s);
         c & 0xFF
     })
     .unwrap_or(-1)
@@ -2832,16 +3977,36 @@ pub unsafe extern "win64" fn _ungetc_nolock(c: i32, fp: *mut FILE) -> i32 {
     ungetc(c, fp)
 }
 
-const WEOF: u32 = 0xFFFF;
+pub(crate) const WEOF: u32 = 0xFFFF;
+
+// Wine 12.0-rc2 dlls/msvcrt/file.c, _fgetwc_nolock, _fputwc_nolock
+// and _ungetwc_nolock. Only ANSI text streams translate through LC_CTYPE.
+// Binary streams store raw UTF-16LE, and Unicode text streams translate
+// from UTF-16LE to the file encoding in write_fd.
+fn encode_wide(fd: i32, units: &[u16], cp: u32) -> Result<Vec<u8>, ()> {
+    if fd_info(fd).mode == TextMode::AnsiText {
+        return super::convert::wc_encode_slice_cp(cp, units);
+    }
+    let mut bytes = Vec::with_capacity(units.len() * 2);
+    for &unit in units {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    Ok(bytes)
+}
 
 pub(super) unsafe fn read_stream_wide_cp(fp: *mut FILE, cp: u32) -> u32 {
     let _l = Locked::new();
     let r = with_stream(fp as *mut c_void, |s| {
-        if fd_info(s.fd).mode.is_unicode() {
-            // Unicode stream (`_O_WTEXT` / `_O_U16TEXT` / `_O_U8TEXT`): `read_fd` yields UTF-16LE units.
+        if fd_info(s.fd).mode != TextMode::AnsiText {
             let lo = s.getc()?;
             let hi = s.getc()?;
             return Some(u16::from_le_bytes([lo, hi]) as u32);
+        }
+        if cp == 65001 {
+            if let Some(low) = s.next_low() {
+                s.pending_lows.pop();
+                return Some(low as u32);
+            }
         }
         let b0 = s.getc()?;
         if b0 < 0x80 || cp == 0 {
@@ -2858,10 +4023,10 @@ pub(super) unsafe fn read_stream_wide_cp(fp: *mut FILE, cp: u32) -> u32 {
                     return None;
                 }
             };
-            let mut v = vec![b0];
-            for _ in 0..need {
+            let mut v = [b0; 4];
+            for slot in &mut v[1..=need] {
                 match s.getc() {
-                    Some(b) => v.push(b),
+                    Some(b) => *slot = b,
                     None => {
                         s.err = true;
                         errno::set(EILSEQ);
@@ -2869,8 +4034,15 @@ pub(super) unsafe fn read_stream_wide_cp(fp: *mut FILE, cp: u32) -> u32 {
                     }
                 }
             }
-            match std::str::from_utf8(&v) {
-                Ok(st) => st.encode_utf16().next().map(|c| c as u32),
+            match std::str::from_utf8(&v[..=need]) {
+                Ok(st) => {
+                    let mut units = st.encode_utf16();
+                    let first = units.next()?;
+                    if let Some(low) = units.next() {
+                        s.pending_lows.push((s.unget.len(), low));
+                    }
+                    Some(first as u32)
+                }
                 Err(_) => {
                     s.err = true;
                     errno::set(EILSEQ);
@@ -2916,25 +4088,24 @@ pub unsafe extern "win64" fn _fgetwc_nolock(fp: *mut FILE) -> u32 {
 
 /// Write wide code units to a `FILE*` stream using an explicit `LC_CTYPE` code page
 /// (used by `_fwprintf_l` / `__stdio_common_vfwprintf*`).
-/// Unicode streams (`_O_WTEXT`/`_O_U16TEXT`/`_O_U8TEXT`) receive UTF-16LE bytes;
-/// narrow text/binary streams encode via `cp`.
+/// Unicode text streams and binary streams receive UTF-16LE bytes.
 pub unsafe fn write_stream_wide_cp(fp: *mut c_void, units: &[u16], cp: u32) -> i32 {
+    try_write_stream_wide_cp(fp, units, cp).unwrap_or_else(|| {
+        errno::set(EINVAL);
+        super::runtime::invalid_parameter("stream is not a FILE*");
+        -1
+    })
+}
+
+pub(crate) unsafe fn try_write_stream_wide_cp(fp: *mut c_void, units: &[u16], cp: u32) -> Option<i32> {
     let _l = Locked::new();
     with_stream(fp, |st| {
-        let bytes = if fd_info(st.fd).mode.is_unicode() {
-            let mut out = Vec::with_capacity(units.len() * 2);
-            for &u in units {
-                out.extend_from_slice(&u.to_le_bytes());
-            }
-            out
-        } else {
-            match super::convert::wc_encode_slice_cp(cp, units) {
-                Ok(b) => b,
-                Err(()) => {
-                    st.err = true;
-                    errno::set(EILSEQ);
-                    return -1;
-                }
+        let bytes = match encode_wide(st.fd, units, cp) {
+            Ok(bytes) => bytes,
+            Err(()) => {
+                st.err = true;
+                errno::set(EILSEQ);
+                return -1;
             }
         };
         if st.write(&bytes) == bytes.len() {
@@ -2943,35 +4114,15 @@ pub unsafe fn write_stream_wide_cp(fp: *mut c_void, units: &[u16], cp: u32) -> i
             -1
         }
     })
-    .unwrap_or(-1)
 }
 
-/// Write wide code units to a `FILE*` stream (used by `fputws`).
-/// Unicode streams (`_O_WTEXT`/`_O_U16TEXT`/`_O_U8TEXT`) receive UTF-16LE bytes;
-/// narrow text/binary streams encode via the active CRT `LC_CTYPE` code page.
+/// Direct wide output uses LC_CTYPE only on ANSI text streams.
 pub unsafe fn write_stream_wide(fp: *mut c_void, units: &[u16]) -> i32 {
     write_stream_wide_cp(fp, units, super::locale::mb_cp())
 }
 
 pub unsafe extern "win64" fn fputwc(c: u16, fp: *mut FILE) -> u32 {
-    let _l = Locked::new();
-    let ok = with_stream(fp as *mut c_void, |s| {
-        let bytes = if fd_info(s.fd).mode.is_unicode() {
-            c.to_le_bytes().to_vec()
-        } else {
-            match super::convert::wc_encode(c) {
-                Ok(b) => b,
-                Err(()) => {
-                    s.err = true;
-                    errno::set(EILSEQ);
-                    return false;
-                }
-            }
-        };
-        s.write(&bytes) == bytes.len()
-    })
-    .unwrap_or(false);
-    if ok { c as u32 } else { WEOF }
+    if write_stream_wide(fp.cast(), &[c]) == 1 { c as u32 } else { WEOF }
 }
 pub unsafe extern "win64" fn putwc(c: u16, fp: *mut FILE) -> u32 {
     fputwc(c, fp)
@@ -2989,24 +4140,75 @@ pub unsafe extern "win64" fn fputws(s: *const u16, fp: *mut FILE) -> i32 {
     if write_stream_wide(fp as *mut c_void, &units) < 0 { -1 } else { 0 }
 }
 
-pub(super) unsafe fn unget_stream_wide_cp(c: u32, fp: *mut FILE, cp: u32) -> u32 {
+pub unsafe extern "win64" fn _putws(s: *const u16) -> i32 {
+    if s.is_null() {
+        errno::set(EINVAL);
+        super::runtime::invalid_parameter("_putws: null string");
+        return WEOF as i32;
+    }
+    let mut units = crate::strings::read_wide_units_z(s, usize::MAX);
+    units.push(b'\n' as u16);
+    if write_stream_wide(__acrt_iob_func(1).cast(), &units) < 0 {
+        WEOF as i32
+    } else {
+        0
+    }
+}
+
+/// Restore scanner lookahead in forward UTF-16 order. A lookahead that
+/// ends after the high surrogate must restore the entire UTF-8 character.
+pub(super) unsafe fn unget_scan_wide_cp(units: &[u32], fp: *mut FILE, cp: u32) -> bool {
+    let Ok(mut wide) = units.iter().map(|&u| u16::try_from(u)).collect::<Result<Vec<_>, _>>() else {
+        return false;
+    };
+    if wide.is_empty() {
+        return true;
+    }
+    let _lock = Locked::new();
+    with_stream(fp.cast(), |s| {
+        let utf8 = cp == 65001 && fd_info(s.fd).mode == TextMode::AnsiText;
+        let tail = s.next_low().filter(|_| utf8 && matches!(wide.last(), Some(0xd800..=0xdbff)));
+        if let Some(low) = tail {
+            wide.push(low);
+        }
+        // If the scanner consumed just a high surrogate, its first
+        // unconsumed unit is already the second half of a UTF-8 scalar.
+        let head = wide.first().copied().filter(|u| utf8 && (0xdc00..=0xdfff).contains(u));
+        let Ok(bytes) = encode_wide(s.fd, &wide[usize::from(head.is_some())..], cp) else {
+            return false;
+        };
+        if tail.is_some() {
+            s.pending_lows.pop();
+        }
+        s.unget.extend(bytes.into_iter().rev());
+        if let Some(low) = head {
+            s.pending_lows.push((s.unget.len(), low));
+        }
+        s.eof = false;
+        legacy_byte_header(fp, s);
+        true
+    })
+    .unwrap_or(false)
+}
+
+unsafe fn unget_wide_unit(c: u32, fp: *mut FILE, cp: u32) -> u32 {
     if c == WEOF {
         return WEOF;
     }
     let _l = Locked::new();
     with_stream(fp as *mut c_void, |s| {
-        let bytes: Vec<u8> = if fd_info(s.fd).mode.is_unicode() {
-            (c as u16).to_le_bytes().to_vec()
-        } else {
-            match super::convert::wc_encode_cp(cp, c as u16) {
-                Ok(b) => b,
-                Err(()) => return WEOF,
-            }
+        if !s.readable {
+            return WEOF;
+        }
+        let Ok(bytes) = encode_wide(s.fd, &[c as u16], cp) else {
+            return WEOF;
         };
         for b in bytes.iter().rev() {
             s.unget.push(*b);
         }
+        s.err = false;
         s.eof = false;
+        legacy_byte_header(fp, s);
         c
     })
     .unwrap_or(WEOF)
@@ -3014,7 +4216,7 @@ pub(super) unsafe fn unget_stream_wide_cp(c: u32, fp: *mut FILE, cp: u32) -> u32
 
 pub unsafe extern "win64" fn ungetwc(c: u32, fp: *mut FILE) -> u32 {
     // Windows wint_t occupies only the low 16 bits, including the WEOF sentinel.
-    unget_stream_wide_cp(u32::from(c as u16), fp, super::locale::mb_cp())
+    unget_wide_unit(u32::from(c as u16), fp, super::locale::mb_cp())
 }
 
 pub unsafe extern "win64" fn fgetws(buf: *mut u16, n: i32, fp: *mut FILE) -> *mut u16 {
@@ -3027,13 +4229,13 @@ pub unsafe extern "win64" fn fgetws(buf: *mut u16, n: i32, fp: *mut FILE) -> *mu
         if c == WEOF {
             break;
         }
-        *buf.add(i) = c as u16;
+        buf.add(i).write_unaligned(c as u16);
         i += 1;
         if c == '\n' as u32 {
             break;
         }
     }
-    *buf.add(i) = 0;
+    buf.add(i).write_unaligned(0);
     if i == 0 {
         std::ptr::null_mut()
     } else {
@@ -3054,6 +4256,7 @@ pub unsafe extern "win64" fn clearerr(fp: *mut FILE) {
     with_stream(fp as *mut c_void, |s| {
         s.err = false;
         s.eof = false;
+        legacy_byte_header(fp, s);
     });
 }
 pub unsafe extern "win64" fn clearerr_s(fp: *mut FILE) -> i32 {
@@ -3075,7 +4278,19 @@ pub unsafe extern "win64" fn _fseeki64(fp: *mut FILE, off: i64, whence: i32) -> 
         return -1;
     }
     let _l = Locked::new();
-    with_stream(fp as *mut c_void, |s| s.seek(off, whence)).unwrap_or(-1)
+    with_stream(fp.cast(), |s| {
+        let result = s.seek(off, whence);
+        if result == 0 {
+            let flags = std::ptr::addr_of_mut!((*fp)._flag);
+            let bits = flags.read_unaligned();
+            if bits & IORW != 0 {
+                flags.write_unaligned(bits & !(IOREAD | IOWRT));
+            }
+        }
+        legacy_byte_header(fp, s);
+        result
+    })
+    .unwrap_or(-1)
 }
 pub unsafe extern "win64" fn fseek(fp: *mut FILE, off: i32, whence: i32) -> i32 {
     _fseeki64(fp, off as i64, whence)
@@ -3128,14 +4343,25 @@ pub unsafe extern "win64" fn fsetpos(fp: *mut FILE, pos: *const i64) -> i32 {
     _fseeki64(fp, pos.read_unaligned(), 0)
 }
 
-pub unsafe extern "win64" fn setvbuf(fp: *mut FILE, _buf: *mut u8, mode: i32, size: usize) -> i32 {
+pub unsafe extern "win64" fn setvbuf(fp: *mut FILE, buf: *mut u8, mode: i32, size: usize) -> i32 {
+    setvbuf_impl(fp, buf, mode, size, super::runtime::invalid_parameter)
+}
+
+pub(crate) unsafe fn setvbuf_impl(
+    fp: *mut FILE, _buf: *mut u8, mode: i32, size: usize, invalid: fn(&str),
+) -> i32 {
     // _IOFBF 0, _IOLBF 0x40, _IONBF 4. The CRT treats _IOLBF as _IOFBF.
+    if fp.is_null() || (mode != 4 && !(2..=i32::MAX as usize).contains(&size)) {
+        errno::set(EINVAL);
+        invalid("setvbuf: stream or size");
+        return -1;
+    }
     let m = match mode {
         0 | 0x40 => BufMode::Full,
         4 => BufMode::None,
         _ => {
             errno::set(EINVAL);
-            super::runtime::invalid_parameter("setvbuf: mode");
+            invalid("setvbuf: mode");
             return -1;
         }
     };
@@ -3146,6 +4372,7 @@ pub unsafe extern "win64" fn setvbuf(fp: *mut FILE, _buf: *mut u8, mode: i32, si
         if size >= 2 {
             s.bufsize = size.min(1 << 20);
         }
+        legacy_byte_header(fp, s);
         0
     })
     .unwrap_or(-1)
@@ -3189,24 +4416,51 @@ pub unsafe extern "win64" fn _get_stream_buffer_pointers(
 }
 
 pub unsafe extern "win64" fn _getmaxstdio() -> i32 {
-    8192
+    STREAM_LIMITS.lock().unwrap().limit as i32
 }
 pub unsafe extern "win64" fn _setmaxstdio(n: i32) -> i32 {
+    if !(IOB_ENTRIES as i32..=MAX_STREAMS as i32).contains(&n) {
+        errno::set(EINVAL);
+        super::runtime::invalid_parameter("_setmaxstdio: limit outside UCRT range");
+        return -1;
+    }
+    let mut slots = STREAM_LIMITS.lock().unwrap();
+    let new_limit = n as usize;
+    if new_limit < slots.limit && slots.used[new_limit..slots.limit].iter().any(|&used| used) {
+        return -1;
+    }
+    slots.limit = new_limit;
     n
 }
 
 pub unsafe extern "win64" fn tmpfile() -> *mut FILE {
-    let dir = std::env::temp_dir().join(format!("aw2tmp-{}-{}", std::process::id(), libc::arc4random()));
-    let c = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).unwrap();
+    let Some(slot) = StreamSlot::reserve() else {
+        return std::ptr::null_mut();
+    };
+    let file = std::env::temp_dir().join(format!("ucrt-{}-{}", std::process::id(), libc::arc4random()));
+    let c = std::ffi::CString::new(file.as_os_str().as_encoded_bytes()).unwrap();
     let fd = libc::open(c.as_ptr(), libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_CLOEXEC, 0o600);
     if fd < 0 {
         errno::set_from_host();
         return std::ptr::null_mut();
     }
-    libc::unlink(c.as_ptr());
-    set_fd_info(fd, FdInfo { mode: TextMode::Binary, win_mode: O_BINARY, raw: false, temporary: false, osf_handle: None }, None);
+    // Publish only an anonymous file. Its last descriptor owns its lifetime,
+    // including when fclose is called through _rmtmp or _fcloseall.
+    if libc::unlink(c.as_ptr()) < 0 {
+        errno::set_from_host();
+        libc::close(fd);
+        return std::ptr::null_mut();
+    }
+    set_fd_info(fd, FdInfo {
+        mode: TextMode::Binary, win_mode: O_BINARY, raw: false,
+        legacy: LegacyFd::new(fd, 0), osf_handle: None,
+    });
     let _l = Locked::new();
-    new_stream(fd, &ModeFlags { oflag: O_RDWR | O_BINARY, readable: true, writable: true, write_bom: false, detect_bom: false })
+    let mode = ModeFlags {
+        oflag: O_RDWR | O_BINARY, readable: true, writable: true,
+        commit: false, write_bom: false, detect_bom: false,
+    };
+    new_stream(slot, fd, &mode, true)
 }
 
 pub unsafe extern "win64" fn tmpfile_s(out: *mut *mut FILE) -> i32 {
@@ -3228,10 +4482,22 @@ pub unsafe extern "win64" fn putwchar(c: u16) -> u32 {
     fputwc(c, __acrt_iob_func(1))
 }
 
+// Wine 12.0-rc2 dlls/msvcrt/errno.c. Preserve the caller's code page
+// bytes through stderr, including non-UTF-8 prefixes.
+unsafe fn write_errno_line(prefix: Vec<u8>) {
+    write_stream_bytes(__acrt_iob_func(2).cast(), &errno::error_line(prefix));
+}
+
 pub unsafe extern "win64" fn perror(s: *const u8) {
-    let msg = super::errno::message(errno::get());
-    let line = if s.is_null() || *s == 0 { format!("{msg}\n") } else { format!("{}: {msg}\n", from_ansi(s)) };
-    write_stream_bytes(__acrt_iob_func(2) as *mut c_void, line.as_bytes());
+    write_errno_line(crate::strings::cstr_slice(s).to_vec());
+}
+
+pub unsafe extern "win64" fn _wperror(s: *const u16) {
+    let units = crate::strings::read_wide_units_z(s, usize::MAX);
+    match super::convert::wc_encode_slice_cp(super::locale::mb_cp(), &units) {
+        Ok(bytes) => write_errno_line(bytes),
+        Err(()) => errno::set(EILSEQ),
+    }
 }
 
 // The CRT uses the same stream state for the explicit _nolock entry points.
@@ -3241,6 +4507,1021 @@ pub use self::{fclose as _fclose_nolock, ungetwc as _ungetwc_nolock};
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Redirect only the CRT stream table. Never replace a test runner's host
+    // descriptors or consume terminal input. Restore the old stream on unwind.
+    struct TestStream {
+        standard: *mut FILE,
+        temporary: *mut FILE,
+    }
+
+    impl TestStream {
+        unsafe fn redirect(number: u32) -> Self {
+            let pair = Self { standard: __acrt_iob_func(number), temporary: tmpfile() };
+            assert!(!pair.temporary.is_null());
+            pair.swap();
+            pair
+        }
+
+        fn swap(&self) {
+            let _lock = Locked::new();
+            with_table(|table| {
+                let [Some(a), Some(b)] = table.map.get_disjoint_mut([
+                    &(self.standard as usize),
+                    &(self.temporary as usize),
+                ]) else {
+                    unreachable!();
+                };
+                std::mem::swap(a, b);
+                // A normal fread or ungetc also updates the legacy FILE
+                // header. Restore that guest-visible state with the stream.
+                unsafe {
+                    std::ptr::swap_nonoverlapping(
+                        self.standard.cast::<std::mem::MaybeUninit<u8>>(),
+                        self.temporary.cast::<std::mem::MaybeUninit<u8>>(),
+                        std::mem::size_of::<FILE>(),
+                    );
+                }
+            });
+        }
+    }
+
+    impl Drop for TestStream {
+        fn drop(&mut self) {
+            self.swap();
+            unsafe { fclose(self.temporary) };
+        }
+    }
+
+    unsafe extern "win64" fn ignore_line_error(_: *const u16, _: *const u16, _: *const u16, _: u32, _: usize) {}
+
+    #[test]
+    fn recursive_lock_rejects_non_owner_release_and_keeps_full_depth() {
+        let lock = RecLock::new();
+        lock.acquire();
+        lock.acquire();
+        std::thread::scope(|scope| {
+            scope.spawn(|| lock.release());
+        });
+        assert_eq!(*lock.st.lock().unwrap(), (host_tid(), 2));
+        lock.release();
+        lock.release();
+        assert_eq!(*lock.st.lock().unwrap(), (0, 0));
+        // Exercise the old 32-bit wrap boundary without billions of calls.
+        *lock.st.lock().unwrap() = (host_tid(), u32::MAX as u64);
+        lock.acquire();
+        assert_eq!(lock.st.lock().unwrap().1, 1u64 << 32);
+        lock.release();
+        assert_eq!(lock.st.lock().unwrap().1, u32::MAX as u64);
+    }
+
+    #[test]
+    fn maxstdio_reserves_slots_before_open_and_never_evicts_a_stream() {
+        use crate::ucrt::runtime::_set_thread_local_invalid_parameter_handler as set_handler;
+        struct Restore(i32, usize);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                unsafe {
+                    _setmaxstdio(self.0);
+                    set_handler(self.1);
+                }
+            }
+        }
+        unsafe {
+            let get: unsafe extern "win64" fn() -> i32 =
+                std::mem::transmute(crate::lookup("ucrtbase.dll", "_getmaxstdio").unwrap());
+            let set: unsafe extern "win64" fn(i32) -> i32 =
+                std::mem::transmute(crate::lookup("ucrtbase.dll", "_setmaxstdio").unwrap());
+            let _restore = Restore(get(), set_handler(ignore_line_error as *const () as usize));
+            assert_eq!(set(8192), 8192);
+            for bad in [i32::MIN, 2, 8193] {
+                errno::set(0);
+                assert_eq!((set(bad), errno::get(), get()), (-1, EINVAL, 8192));
+            }
+            // Include any existing streams in the baseline. Leave their
+            // slots undisturbed even if there are holes below the last one.
+            let base = STREAM_LIMITS.lock().unwrap().used.iter()
+                .rposition(|&used| used).map_or(IOB_ENTRIES, |index| index + 1) as i32;
+            assert_eq!(set(base), base);
+            let mut holes = Vec::new();
+            while let Some(slot) = StreamSlot::reserve() {
+                holes.push(slot);
+            }
+            let mut out = std::ptr::dangling_mut::<FILE>();
+            assert_eq!(tmpfile_s(&mut out), errno::EMFILE);
+            assert!(out.is_null());
+            assert_eq!(set(base + 2), base + 2);
+            let a = tmpfile();
+            let b = tmpfile();
+            assert!(!a.is_null() && !b.is_null());
+            let fd = libc::dup(_fileno(b));
+            assert!(fd >= 0);
+            assert!(fdopen_str(fd, "rb").is_null());
+            assert_eq!(errno::get(), errno::EMFILE);
+            assert!(fd_valid(fd));
+            assert_eq!(fclose(a), 0);
+            assert_eq!((set(base + 1), get()), (-1, base + 2));
+            assert_eq!(fwrite(b"x".as_ptr().cast(), 1, 1, b), 1);
+            let wrapped = fdopen_str(fd, "rb");
+            assert!(!wrapped.is_null());
+            assert_eq!(fclose(b), 0);
+            assert_eq!(set(base + 1), base + 1);
+            rewind(wrapped);
+            assert_eq!(fgetc(wrapped), b'x' as i32);
+            assert_eq!(fclose(wrapped), 0);
+
+            // Every contender attempts to reserve the same single free
+            // slot before the winner releases it.
+            let barrier = std::sync::Barrier::new(4);
+            let successes = std::sync::atomic::AtomicUsize::new(0);
+            std::thread::scope(|scope| {
+                for _ in 0..4 {
+                    scope.spawn(|| {
+                        let slot = StreamSlot::reserve();
+                        if slot.is_some() {
+                            successes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        barrier.wait();
+                        drop(slot);
+                    });
+                }
+            });
+            assert_eq!(successes.into_inner(), 1);
+            assert_eq!(set(base), base);
+        }
+    }
+
+    #[test]
+    fn temporary_descriptor_and_handle_copies_retain_the_original_file() {
+        let dir = std::env::temp_dir().join(format!("crt-delete-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let _mount = crate::path::tests::scoped_mount_for_test("R:\\", &dir);
+        let guest = b"R:\\held.dat\0".as_ptr();
+        let host = dir.join("held.dat");
+        unsafe {
+            let saved = errno::get();
+            let saved_dos = errno::__doserrno().read_unaligned();
+            let fd = _open(guest, O_RDWR | O_BINARY | O_CREAT | O_EXCL | O_TEMPORARY, 0x180);
+            assert!(fd >= 0);
+            assert_eq!(write_fd(fd, b"data"), 4);
+            let copy = _dup(fd);
+            assert!(copy >= 0);
+            assert_eq!(_close(fd), 0);
+            assert_eq!(std::fs::read(&host).unwrap(), b"data");
+            let alias = _get_osfhandle(copy) as crate::types::HANDLE;
+            let sibling = crate::handles::duplicate(alias).unwrap();
+            let target = tmpfile();
+            assert!(!target.is_null());
+            assert_eq!(_dup2(copy, _fileno(target)), 0);
+            assert_eq!(_close(copy), 0);
+            assert_eq!(fclose(target), 0);
+            assert_eq!(std::fs::read(&host).unwrap(), b"data");
+            assert!(crate::handles::close(sibling));
+            assert!(!host.exists());
+
+            // A close must never unlink a replacement at the old pathname.
+            let file = fopen(guest, b"wbD\0".as_ptr());
+            assert!(!file.is_null());
+            assert_eq!(fwrite(b"held".as_ptr().cast(), 1, 4, file), 4);
+            let moved = dir.join("moved.dat");
+            std::fs::rename(&host, &moved).unwrap();
+            std::fs::write(&host, b"replacement").unwrap();
+            assert_eq!(fclose(file), 0);
+            assert_eq!(std::fs::read(&host).unwrap(), b"replacement");
+            assert_eq!(std::fs::read(&moved).unwrap(), b"held");
+            std::fs::remove_file(&host).unwrap();
+            // A caller asking for both temporary ownership and truncation
+            // must fail before touching the target of a final symlink.
+            std::os::unix::fs::symlink(&moved, &host).unwrap();
+            assert!(fopen(guest, b"wbD\0".as_ptr()).is_null());
+            assert_eq!(errno::get(), EACCES);
+            assert!(host.is_symlink());
+            assert_eq!(std::fs::read(&moved).unwrap(), b"held");
+            std::fs::remove_file(&host).unwrap();
+            std::fs::remove_file(moved).unwrap();
+            errno::_set_doserrno(saved_dos);
+            errno::set(saved);
+        }
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn shared_opens_respect_both_access_masks_and_never_truncate_on_denial() {
+        use crate::ucrt::runtime::_set_thread_local_invalid_parameter_handler as set_handler;
+
+        let dir = std::env::temp_dir().join(format!("share-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let _mount = crate::path::tests::scoped_mount_for_test("R:\\", &dir);
+        let original = dir.join("source.dat");
+        let alias = dir.join("alias.dat");
+        std::fs::write(&original, b"intact").unwrap();
+        std::fs::hard_link(&original, &alias).unwrap();
+        let source = b"R:\\source.dat\0".as_ptr();
+        let link = b"R:\\alias.dat\0".as_ptr();
+        let wide = crate::strings::to_wide_z(r"R:\alias.dat");
+        let read = crate::strings::to_wide_z("rb");
+        unsafe {
+            let previous = errno::get();
+            let saved_dos = errno::__doserrno().read_unaligned();
+            init_descriptor_exports();
+            let exclusive = fopen(source, b"wbx\0".as_ptr());
+            assert!(exclusive.is_null());
+            assert_eq!(errno::get(), errno::EEXIST);
+            assert_eq!(std::fs::read(&original).unwrap(), b"intact");
+            let private = fopen(source, b"rbN\0".as_ptr());
+            assert!(!private.is_null());
+            let private_fd = _fileno(private);
+            assert_eq!(legacy_fd_snapshot(private_fd).1 & WX_DONTINHERIT, WX_DONTINHERIT);
+            assert_eq!(fclose(private), 0);
+            for (first, sh, allow_read, allow_write) in [
+                (O_RDONLY, SH_DENYRW, false, false),
+                (O_RDONLY, SH_DENYWR, true, false),
+                (O_WRONLY, SH_DENYRD, false, true),
+                (O_RDWR, SH_DENYNO, true, true),
+                (O_RDONLY, SH_SECURE, true, false),
+                (O_WRONLY, SH_SECURE, false, false),
+            ] {
+                let fd = _sopen(source, first | O_BINARY, sh, 0);
+                assert!(fd >= 0);
+                let rp = _wfsopen(wide.as_ptr(), read.as_ptr(), SH_DENYNO);
+                assert_eq!(!rp.is_null(), allow_read);
+                if !rp.is_null() {
+                    assert_eq!(fclose(rp), 0);
+                }
+                let wp = _fsopen(link, b"ab\0".as_ptr(), SH_DENYNO);
+                assert_eq!(!wp.is_null(), allow_write);
+                if !wp.is_null() {
+                    assert_eq!(fclose(wp), 0);
+                }
+                assert_eq!(_close(fd), 0);
+            }
+
+            // The second opener's denial must also respect prior access.
+            let reader = _open(source, O_RDONLY | O_BINARY, 0);
+            assert!(reader >= 0);
+            assert_eq!(_wsopen(wide.as_ptr(), O_WRONLY, SH_DENYRD, 0), -1);
+            assert_eq!(errno::get(), EACCES);
+            assert_eq!(_close(reader), 0);
+
+            let held = _sopen(source, O_RDWR | O_BINARY, SH_DENYRW, 0);
+            assert!(held >= 0);
+            let copy = _dup(held);
+            assert!(copy >= 0);
+            assert_eq!(_close(held), 0);
+            let mut bytes = [0xccu8; 6];
+            let out = bytes.as_mut_ptr().add(1).cast::<i32>();
+            assert_eq!(
+                _wsopen_s(out, wide.as_ptr(), O_WRONLY | O_TRUNC | O_WTEXT, SH_DENYNO, 0),
+                EACCES
+            );
+            assert_eq!(errno::__doserrno().read_unaligned(), 32); // ERROR_SHARING_VIOLATION
+            assert_eq!(bytes, [0xcc, 0xff, 0xff, 0xff, 0xff, 0xcc]);
+            let target = tmpfile();
+            assert!(!target.is_null());
+            let target_fd = _fileno(target);
+            assert_eq!(_dup2(copy, target_fd), 0);
+            assert_eq!(_close(copy), 0);
+            assert!(fopen(link, b"wb\0".as_ptr()).is_null());
+            let h = _get_osfhandle(target_fd) as crate::types::HANDLE;
+            let sibling = crate::handles::duplicate(h).unwrap();
+            assert_eq!(fclose(target), 0);
+            assert_eq!(_open(link, O_RDWR | O_TRUNC, 0), -1);
+            assert_eq!(std::fs::read(&original).unwrap(), b"intact");
+            assert!(crate::handles::close(sibling));
+
+            let mut output = std::ptr::null_mut();
+            assert_eq!(fopen_s(&mut output, source, b"wb\0".as_ptr()), 0);
+            assert_eq!(_open(link, O_RDONLY, 0), -1);
+            assert_eq!(fwrite(b"new".as_ptr().cast(), 1, 3, output), 3);
+            assert_eq!(fclose(output), 0);
+            assert_eq!(std::fs::read(&alias).unwrap(), b"new");
+            // Reopening the same inode releases this stream's deny mode.
+            // A live duplicate still denies truncation until it too closes.
+            let first = _fsopen(source, b"rb\0".as_ptr(), SH_DENYWR);
+            assert!(!first.is_null());
+            let wb = crate::strings::to_wide_z("wb");
+            assert_eq!(_wfreopen(wide.as_ptr(), wb.as_ptr(), first), first);
+            assert_eq!(fwrite(b"kept".as_ptr().cast(), 1, 4, first), 4);
+            assert_eq!(fclose(first), 0);
+            let second = _fsopen(source, b"rb\0".as_ptr(), SH_DENYWR);
+            assert!(!second.is_null());
+            let other = _dup(_fileno(second));
+            assert!(other >= 0);
+            let mut reopened = second;
+            assert_eq!(freopen_s(&mut reopened, link, b"wb\0".as_ptr(), second), EACCES);
+            assert!(reopened.is_null());
+            assert_eq!(std::fs::read(&original).unwrap(), b"kept");
+            assert_eq!(_close(other), 0);
+            let old = set_handler(ignore_line_error as *const () as usize);
+            assert_eq!(_sopen_s(out, source, O_RDONLY, 0x99, 0), EINVAL);
+            set_handler(old);
+            assert_eq!(out.read_unaligned(), -1);
+            assert_eq!(_sopen(source, O_RDONLY, 0, 0), -1);
+            assert_eq!(errno::get(), EINVAL);
+            errno::_set_doserrno(saved_dos);
+            errno::set(previous);
+        }
+        std::fs::remove_file(alias).unwrap();
+        std::fs::remove_file(original).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    // Read exactly the offsets used by a Win64 CRT caller through its
+    // imported __pioinfo block table, without relying on Rust field access.
+    unsafe fn legacy_fd_snapshot(fd: i32) -> (isize, u8, u8) {
+        let slot = |blocks: *const (), stride: usize| {
+            let base = blocks.cast::<*const u8>().add(fd as usize / 32).read_unaligned();
+            assert!(!base.is_null());
+            base.add((fd as usize % 32) * stride)
+        };
+        let old = slot(crate::msvcrt::ioinfo::__pioinfo, 56);
+        let vc = slot(crate::msvcrt::ioinfo::VC_PIOINFO, 88);
+        let handle = old.cast::<isize>().read_unaligned();
+        let flags = old.add(8).read();
+        assert_eq!(vc.cast::<isize>().read_unaligned(), handle);
+        assert_eq!(vc.add(8).read(), flags);
+        (handle, flags, vc.add(56).read())
+    }
+
+    #[test]
+    fn isatty_reports_guest_character_devices_only() {
+        use crate::ucrt::runtime::_set_thread_local_invalid_parameter_handler as set_handler;
+        let dir = std::env::temp_dir().join(format!("crt-device-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let _mount = crate::path::tests::scoped_mount_for_test("R:\\", &dir);
+        unsafe {
+            init_descriptor_exports();
+            let saved = errno::get();
+            let old = set_handler(ignore_line_error as *const () as usize);
+            assert_eq!(_isatty(-1), 0);
+            assert_eq!(errno::get(), EBADF);
+            set_handler(old);
+            let null = _open(b"R:\\NUL\0".as_ptr(), O_CREAT | O_RDWR | O_BINARY, 0x180);
+            assert!(null >= 0);
+            assert_eq!(_isatty(null), 0x40);
+            assert_eq!(legacy_fd_snapshot(null).1 & WX_TTY, WX_TTY);
+            assert_eq!(write_fd(null, b"discard"), 7);
+            assert_eq!(_close(null), 0);
+            assert!(!dir.join("NUL").exists());
+            let file = tmpfile();
+            assert!(!file.is_null());
+            assert_eq!(_isatty(_fileno(file)), 0);
+            assert_eq!(fclose(file), 0);
+            let mut pipe = [-1; 2];
+            assert_eq!(_pipe(pipe.as_mut_ptr(), 0, O_BINARY), 0);
+            for fd in pipe {
+                assert_eq!(_isatty(fd), 0);
+                assert_eq!(_close(fd), 0);
+            }
+            errno::set(saved);
+        }
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn translated_reads_track_text_eof_and_first_raw_lf_until_repositioned() {
+        unsafe {
+            init_descriptor_exports();
+            for mode in [O_TEXT, O_U16TEXT, O_U8TEXT] {
+                let fp = tmpfile();
+                assert!(!fp.is_null());
+                let fd = _fileno(fp);
+                let units = |s: &str| s.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>();
+                let text = "\nA\u{1a}\r\nZ";
+                let input = if mode == O_U16TEXT { units(text) } else { text.as_bytes().to_vec() };
+                assert_eq!(fwrite(input.as_ptr().cast(), 1, input.len(), fp), input.len());
+                rewind(fp);
+                assert_eq!(_setmode(fd, mode), O_BINARY);
+                let mut bytes = [0xccu8; 34];
+                let out = bytes.as_mut_ptr().add(1);
+                let prefix = if mode == O_TEXT { b"\nA".to_vec() } else { units("\nA") };
+                assert_eq!(read_fd(fd, out, 32), prefix.len() as isize);
+                assert_eq!(&bytes[1..=prefix.len()], &prefix);
+                assert_eq!((bytes[0], bytes[33]), (0xcc, 0xcc));
+                assert_eq!(legacy_fd_snapshot(fd).1 & (WX_ATEOF | WX_READNL), WX_ATEOF | WX_READNL);
+                assert_eq!(_eof(fd), 1);
+                assert_eq!(read_fd(fd, out, 32), 0);
+                let offset = if mode == O_U16TEXT { 6 } else { 3 };
+                assert_eq!(_lseeki64(fd, offset, libc::SEEK_SET), offset);
+                assert_eq!(_eof(fd), 0);
+                let suffix = if mode == O_TEXT { b"\nZ".to_vec() } else { units("\nZ") };
+                assert_eq!(read_fd(fd, out, 32), suffix.len() as isize);
+                assert_eq!(&bytes[1..=suffix.len()], &suffix);
+                // CRLF translates to LF but the raw read started with CR.
+                assert_eq!(legacy_fd_snapshot(fd).1 & (WX_ATEOF | WX_READNL), 0);
+                assert_eq!(read_fd(fd, out, 32), 0);
+                assert_ne!(legacy_fd_snapshot(fd).1 & WX_ATEOF, 0);
+                rewind(fp);
+                assert_ne!(_setmode(fd, O_BINARY), -1);
+                assert_eq!(read_fd(fd, out, 32), input.len() as isize);
+                assert_eq!(&bytes[1..=input.len()], &input);
+                assert_eq!(fclose(fp), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn stream_ctrl_z_eof_survives_pushback_and_clearerr_until_seek() {
+        unsafe {
+            // Wine dlls/msvcrt/tests/file.c, test_ctrlz and the multiple-
+            // block fread case. ftell reports the consumed physical bytes.
+            let fp = tmpfile();
+            assert!(!fp.is_null());
+            let data = b"foo\x1a\r\nx";
+            assert_eq!(fwrite(data.as_ptr().cast(), 1, data.len(), fp), data.len());
+            rewind(fp);
+            assert_eq!(_setmode(_fileno(fp), O_TEXT), O_BINARY);
+            let mut line = [0xcc; 16];
+            assert_eq!(fgets(line.as_mut_ptr(), 16, fp), line.as_mut_ptr());
+            assert_eq!(&line[..4], b"foo\0");
+            assert_eq!(ftell(fp), data.len() as i32);
+            assert_ne!(feof(fp), 0);
+            let flags = std::ptr::addr_of!((*fp)._flag);
+            assert_ne!(flags.read_unaligned() & 0x10, 0);
+            clearerr(fp);
+            assert_eq!(feof(fp), 0);
+            assert_eq!(fgetc(fp), -1);
+            assert_eq!(ungetc(b'!' as i32, fp), 33);
+            assert_eq!(feof(fp), 0);
+            assert_eq!(fgetc(fp), 33);
+            assert_eq!(fgetc(fp), -1);
+            assert_eq!(fseek(fp, 4, 0), 0);
+            assert_eq!(fgetc(fp), b'\n' as i32);
+            assert_eq!(fgetc(fp), b'x' as i32);
+            assert_eq!(fseek(fp, 65536, 0), 0);
+            assert_eq!(fwrite(b"bar".as_ptr().cast(), 1, 3, fp), 3);
+            rewind(fp);
+            assert_eq!(fread(line.as_mut_ptr().cast(), 1, line.len(), fp), 3);
+            assert_eq!(&line[..3], b"foo");
+            assert_eq!(fread(line.as_mut_ptr().cast(), 1, line.len(), fp), 0);
+            assert_eq!(fseek(fp, 65536, 0), 0);
+            assert_eq!(fread(line.as_mut_ptr().cast(), 1, line.len(), fp), 3);
+            assert_eq!(&line[..3], b"bar");
+            assert_eq!(fclose(fp), 0);
+        }
+    }
+
+    #[test]
+    fn translated_pipe_read_cannot_exchange_lookahead_after_descriptor_replacement() {
+        unsafe {
+            let saved = errno::get();
+            let mut first = [-1; 2];
+            let mut second = [-1; 2];
+            for pipe in [&mut first, &mut second] {
+                assert_eq!(_pipe(pipe.as_mut_ptr(), 0, O_BINARY), 0);
+                assert_eq!(_setmode(pipe[0], O_U8TEXT), O_BINARY);
+            }
+            assert_eq!(_close(first[1]), 0);
+            assert_eq!(write_fd(second[1], b"New!"), 4);
+            assert_eq!(_close(second[1]), 0);
+
+            let fd = first[0];
+            let old = fd_info(fd);
+            let mut raw = [0xccu8; 4];
+            let dst = raw.as_mut_ptr().add(1);
+            // Model a completed pipe read whose descriptor number has
+            // been reassigned while the read was blocked. Only one UTF-16
+            // unit fits, leaving three unread bytes from the old pipe.
+            let (n, _) = read_fd_tracked_inner_with(fd, old, dst, 2, false, |_, data, len| {
+                assert_eq!(len, 4);
+                data.cast::<[u8; 4]>().write_unaligned(*b"Old!");
+                assert_eq!(_dup2(second[0], fd), 0);
+                4
+            });
+            assert_eq!(n, 2);
+            assert_eq!(raw, [0xcc, b'O', 0, 0xcc]);
+            assert!(!has_u8_pending(fd));
+            assert_eq!(read_fd(fd, dst, 2), 2);
+            assert_eq!(raw, [0xcc, b'N', 0, 0xcc]);
+            assert!(has_u8_pending(fd));
+
+            // A second stale reader must not take the new pipe's bytes.
+            let (n, _) = read_fd_tracked_inner_with(fd, old, dst, 2, false, |_, data, _| {
+                data.write(b'x');
+                1
+            });
+            assert_eq!(n, 2);
+            assert_eq!(raw, [0xcc, b'x', 0, 0xcc]);
+            for &expected in b"ew!" {
+                assert_eq!(read_fd(fd, dst, 2), 2);
+                assert_eq!(raw, [0xcc, expected, 0, 0xcc]);
+            }
+            assert_eq!(read_fd(fd, dst, 2), 0);
+            assert_eq!(_close(fd), 0);
+            assert_eq!(_close(second[0]), 0);
+            errno::set(saved);
+        }
+    }
+
+    #[test]
+    fn utf16_eof_does_not_wait_for_an_odd_trailing_byte() {
+        unsafe {
+            let fp = tmpfile();
+            assert!(!fp.is_null());
+            let fd = _fileno(fp);
+            assert_eq!(_setmode(fd, O_U16TEXT), O_BINARY);
+            let mut calls = 0;
+            let mut out = [0xccu8; 10];
+            let (count, pos) = read_fd_tracked_inner_with(
+                fd, fd_info(fd), out.as_mut_ptr().add(1), 8, true, |_, dst, len| {
+                    calls += 1;
+                    assert_eq!(len, 8, "no single-byte lookahead after Ctrl-Z");
+                    dst.cast::<[u8; 5]>().write_unaligned([65, 0, 0x1a, 0, 66]);
+                    5
+                },
+            );
+            assert_eq!(calls, 1);
+            assert_eq!(count, 2);
+            assert_eq!(&out[1..3], &[65, 0]);
+            assert_eq!((out[0], out[9]), (0xcc, 0xcc));
+            assert_eq!(pos, [0, 0, 5]);
+            assert_eq!(_eof(fd), 1);
+            assert_eq!(fclose(fp), 0);
+        }
+    }
+
+    #[test]
+    fn pipe_eof_survives_failed_seek_without_affecting_raw_console_or_reused_fd() {
+        unsafe {
+            let previous = errno::get();
+            let mut pipe = [-1i32; 2];
+            assert_eq!(_pipe(pipe.as_mut_ptr(), 0, O_TEXT), 0);
+            let [read, write] = pipe;
+            assert_eq!(write_fd(write, b"A\x1aB"), 3);
+            assert_eq!(_close(write), 0);
+            let mut out = [0u8; 4];
+            assert_eq!(read_fd(read, out.as_mut_ptr(), 2), 1);
+            assert_eq!(out[0], b'A');
+            assert_eq!(_lseeki64(read, 0, libc::SEEK_SET), -1);
+            assert_eq!(read_fd(read, out.as_mut_ptr(), 2), 0);
+            let old = fd_info(read);
+            let copy = _dup(read);
+            assert!(copy >= 0);
+            assert_eq!(_dup2(copy, read), 0);
+            record_read_status(read, old, ReadStatus::default(), 0);
+            assert_eq!(fd_info(read).legacy.flags & WX_ATEOF, 0);
+            assert_eq!(read_fd(read, out.as_mut_ptr(), 2), 1);
+            assert_eq!(out[0], b'B');
+            assert_eq!(_close(copy), 0);
+            assert_eq!(_close(read), 0);
+
+            // Raw console input bypasses the CRT file translation.
+            let raw = FdInfo { raw: true, ..old.duplicate() };
+            let (count, _) = read_fd_tracked_inner_with(-1, raw, out.as_mut_ptr(), 2, false,
+                |_, buf, _| {
+                    buf.write(0x1a);
+                    buf.add(1).write(b'B');
+                    2
+                });
+            assert_eq!(count, 2);
+            assert_eq!(&out[..2], b"\x1aB");
+            errno::set(previous);
+        }
+    }
+
+    #[test]
+    fn legacy_descriptor_views_track_handles_modes_duplication_and_close() {
+        unsafe {
+            let previous = errno::get();
+            let fp = tmpfile();
+            assert!(!fp.is_null());
+            let fd = _fileno(fp);
+            init_descriptor_exports();
+            for n in 0..3 {
+                if fd_valid(n) {
+                    assert_ne!(legacy_fd_snapshot(n).1 & WX_OPEN, 0);
+                }
+            }
+            assert_eq!(legacy_fd_snapshot(fd), (-1, WX_OPEN, 0));
+            let h = _get_osfhandle(fd);
+            assert_ne!(h, -1);
+            assert_eq!(legacy_fd_snapshot(fd), (h, WX_OPEN, 0));
+            assert_eq!(_setmode(fd, O_WTEXT), O_BINARY);
+            // Switching to _O_WTEXT after open changes the encoding only.
+            assert_eq!(legacy_fd_snapshot(fd), (h, WX_OPEN | WX_TEXT, 2));
+            init_descriptor_exports();
+            assert_eq!(legacy_fd_snapshot(fd), (h, WX_OPEN | WX_TEXT, 2));
+            assert_eq!(_setmode(fd, O_U8TEXT), O_WTEXT);
+            assert_eq!(legacy_fd_snapshot(fd), (h, WX_OPEN | WX_TEXT, 1));
+            let copy = _dup(fd);
+            assert!(copy >= 0);
+            assert_eq!(legacy_fd_snapshot(copy), (-1, WX_OPEN | WX_TEXT, 1));
+            let copy_handle = _get_osfhandle(copy);
+            assert_ne!(copy_handle, h);
+            assert_ne!(copy_handle, -1);
+            assert_eq!(_dup2(copy, copy), 0);
+            assert_eq!(legacy_fd_snapshot(copy).0, copy_handle);
+
+            let mut pipe = [-1i32; 2];
+            assert_eq!(_pipe(pipe.as_mut_ptr(), 0, O_NOINHERIT | O_BINARY), 0);
+            for n in pipe {
+                assert_eq!(legacy_fd_snapshot(n), (-1, WX_OPEN | WX_PIPE | WX_DONTINHERIT, 0));
+            }
+            assert_eq!(_dup2(pipe[1], copy), 0);
+            assert_eq!(legacy_fd_snapshot(copy), (-1, WX_OPEN | WX_PIPE, 0));
+            assert_eq!(_close(pipe[1]), 0);
+            assert_eq!(write_fd(copy, b"x"), 1);
+            let mut byte = 0;
+            assert_eq!(read_fd(pipe[0], &mut byte, 1), 1);
+            assert_eq!(byte, b'x');
+            assert_eq!(_close(copy), 0);
+            assert_eq!(_close(pipe[0]), 0);
+            assert_eq!(fclose(fp), 0);
+            for n in [fd, copy, pipe[0], pipe[1]] {
+                let (handle, flags, _) = legacy_fd_snapshot(n);
+                assert_eq!((handle, flags), (-1, 0));
+            }
+            errno::set(previous);
+        }
+    }
+
+    #[test]
+    fn legacy_byte_fallbacks_reset_inline_count_and_preserve_stream_state() {
+        unsafe {
+            let previous = errno::get();
+            let fp = tmpfile();
+            assert!(!fp.is_null());
+            setbuf(fp, std::ptr::null_mut());
+            let count = std::ptr::addr_of_mut!((*fp)._cnt);
+            let flags = std::ptr::addr_of!((*fp)._flag);
+            assert_eq!(flags.read_unaligned() & (IORW | IOREAD | IOWRT), IORW);
+            // Wine dlls/msvcrt/tests/file.c test_flsbuf. On an unbuffered
+            // stream the fallback must ignore any previous inline count.
+            count.write_unaligned(1234);
+            assert_eq!(legacy_flsbuf(-1, fp), 255);
+            assert_eq!(flags.read_unaligned() & (IORW | IOREAD | IOWRT), IORW | IOWRT);
+            assert_eq!(count.read_unaligned(), 0);
+            assert_eq!(std::ptr::addr_of!((*fp)._bufsiz).read_unaligned(), 2);
+            assert_eq!(
+                std::ptr::addr_of!((*fp)._base).read_unaligned(),
+                std::ptr::addr_of_mut!((*fp)._charbuf).cast::<u8>()
+            );
+            count.write_unaligned(-1);
+            assert_eq!(legacy_flsbuf(0x151, fp), 0x51);
+            assert_eq!(count.read_unaligned(), 0);
+
+            rewind(fp);
+            assert_eq!(flags.read_unaligned() & (IOREAD | IOWRT), 0);
+            assert_eq!(legacy_filbuf(fp), 255);
+            assert_eq!(flags.read_unaligned() & (IORW | IOREAD | IOWRT), IORW | IOREAD);
+            assert_eq!(legacy_flsbuf(b'!' as i32, fp), -1);
+            assert_ne!(ferror(fp), 0);
+            assert_ne!(flags.read_unaligned() & 0x20, 0);
+            clearerr(fp);
+            assert_eq!(legacy_filbuf(fp), 0x51);
+            assert_eq!(flags.read_unaligned() & 0x20, 0);
+            assert_eq!(legacy_filbuf(fp), -1);
+            assert_ne!(feof(fp), 0);
+            assert_ne!(flags.read_unaligned() & 0x10, 0);
+            assert_eq!(ungetc(13, fp), 13);
+            assert_eq!(flags.read_unaligned() & 0x10, 0);
+            assert_eq!(legacy_filbuf(fp), 13);
+            assert_eq!(legacy_filbuf(fp), -1);
+            assert_eq!(legacy_flsbuf(b'!' as i32, fp), 33);
+            assert_eq!(flags.read_unaligned() & 0x10, 0);
+            rewind(fp);
+            let mut buf = [0u8; 3];
+            assert_eq!(fread(buf.as_mut_ptr().cast(), 1, 3, fp), 3);
+            assert_eq!(buf, [255, 0x51, 33]);
+            assert_eq!(fclose(fp), 0);
+            errno::set(previous);
+        }
+    }
+
+    #[test]
+    fn legacy_byte_fallbacks_validate_before_touching_odd_file_memory() {
+        unsafe {
+            let previous = errno::get();
+            let mut words = [0u64; 7];
+            let odd = words.as_mut_ptr().cast::<u8>().add(1).cast::<FILE>();
+            assert_eq!(legacy_filbuf(odd), -1);
+            assert_eq!(errno::get(), EINVAL);
+            assert_eq!(legacy_flsbuf(0, odd), -1);
+            assert_eq!(errno::get(), EINVAL);
+            assert_eq!(words, [0; 7]);
+
+            // Isolate the metadata writer against deliberately odd test
+            // storage, with guard bytes outside the Win64 FILE.
+            let fp = tmpfile();
+            assert!(!fp.is_null());
+            setbuf(fp, std::ptr::null_mut());
+            let raw = odd.cast::<u8>();
+            raw.sub(1).write(0xcc);
+            raw.add(48).write(0xdd);
+            raw.add(8).cast::<i32>().write_unaligned(-1);
+            {
+                let _lock = Locked::new();
+                with_stream(fp.cast(), |s| legacy_byte_header(odd, s)).unwrap();
+            }
+            assert_eq!(raw.add(8).cast::<i32>().read_unaligned(), 0);
+            assert_eq!(raw.add(16).cast::<*mut u8>().read_unaligned(), raw.add(32));
+            assert_eq!(raw.add(36).cast::<i32>().read_unaligned(), 2);
+            assert_eq!((raw.sub(1).read(), raw.add(48).read()), (0xcc, 0xdd));
+            assert_eq!(fclose(fp), 0);
+            errno::set(previous);
+        }
+    }
+
+    #[test]
+    fn legacy_buffered_append_positions_before_flush() {
+        unsafe {
+            let fp = tmpfile();
+            assert!(!fp.is_null());
+            assert_eq!(fwrite(b"ab".as_ptr().cast(), 1, 2, fp), 2);
+            rewind(fp);
+            let fd = _fileno(fp);
+            let initial = libc::fcntl(fd, libc::F_GETFL);
+            assert!(initial >= 0);
+            assert_eq!(libc::fcntl(fd, libc::F_SETFL, initial | libc::O_APPEND), 0);
+            assert_eq!(legacy_flsbuf(0x163, fp), 0x63);
+            assert_eq!(_lseeki64(fd, 0, libc::SEEK_CUR), 2);
+            rewind(fp);
+            assert_eq!(legacy_filbuf(fp), b'a' as i32);
+            assert_eq!(fgetc(fp), b'b' as i32);
+            assert_eq!(legacy_filbuf(fp), b'c' as i32);
+            assert_eq!(legacy_filbuf(fp), -1);
+            assert_eq!(fclose(fp), 0);
+        }
+    }
+
+    #[test]
+    fn legacy_read_only_and_string_fallbacks_reject_wrong_access() {
+        unsafe {
+            let previous = errno::get();
+            let scratch = tmpfile();
+            assert!(!scratch.is_null());
+            assert_eq!(fwrite(b"a".as_ptr().cast(), 1, 1, scratch), 1);
+            rewind(scratch);
+            let copy = libc::dup(_fileno(scratch));
+            assert!(copy >= 0);
+            let fp = fdopen_str(copy, "rb");
+            assert!(!fp.is_null());
+            assert_eq!(legacy_flsbuf(3, fp), -1);
+            assert_eq!(errno::get(), EBADF);
+            assert_ne!(ferror(fp), 0);
+            clearerr(fp);
+            let flags = std::ptr::addr_of_mut!((*fp)._flag);
+            flags.write_unaligned(flags.read_unaligned() | 0x40);
+            assert_eq!(legacy_filbuf(fp), -1);
+            flags.write_unaligned(flags.read_unaligned() & !0x40);
+            assert_eq!(legacy_filbuf(fp), b'a' as i32);
+            assert_eq!(fclose(fp), 0);
+            assert_eq!(fclose(scratch), 0);
+            errno::set(previous);
+        }
+    }
+
+    #[test]
+    fn setvbuf_rejects_bad_stream_and_size_without_changing_buffering() {
+        use crate::ucrt::runtime::_set_thread_local_invalid_parameter_handler as set_handler;
+
+        unsafe {
+            let previous = errno::get();
+            let fp = tmpfile();
+            assert!(!fp.is_null());
+            let null = std::ptr::null_mut();
+            let flags = std::ptr::addr_of!((*fp)._flag);
+            assert_eq!(setvbuf(fp, null, 4, 0), 0);
+            assert_ne!(flags.read_unaligned() & 4, 0);
+            let old = set_handler(ignore_line_error as *const () as usize);
+            for size in [0, 1, i32::MAX as usize + 1, usize::MAX] {
+                errno::set(0);
+                assert_eq!(setvbuf(fp, null, 0, size), -1);
+                assert_eq!(errno::get(), EINVAL);
+                assert_ne!(flags.read_unaligned() & 4, 0);
+            }
+            assert_eq!(setvbuf(std::ptr::null_mut(), null, 4, 0), -1);
+            set_handler(old);
+            assert_eq!(setvbuf(fp, null, 0x40, 512), 0);
+            assert_eq!(flags.read_unaligned() & 4, 0);
+            assert!(std::ptr::addr_of!((*fp)._base).read_unaligned().is_null());
+            assert_eq!(fclose(fp), 0);
+            errno::set(previous);
+        }
+    }
+
+    #[test]
+    fn legacy_stream_writer_validates_without_ucrt_callbacks() {
+        unsafe {
+            let fp = tmpfile();
+            assert!(!fp.is_null());
+            assert_eq!(_setmode(_fileno(fp), O_TEXT), O_BINARY);
+            assert_eq!(try_write_stream_bytes(fp.cast(), b"a\0b"), Some(3));
+            assert_eq!(try_write_stream_wide_cp(fp.cast(), &[0x03c0], 65001), Some(1));
+            rewind(fp);
+            let mut bytes = [0u8; 5];
+            assert_eq!(fread(bytes.as_mut_ptr().cast(), 1, bytes.len(), fp), 5);
+            assert_eq!(&bytes, "a\0bπ".as_bytes());
+            assert_eq!(fclose(fp), 0);
+            assert_eq!(try_write_stream_bytes(fp.cast(), b"closed"), None);
+            assert_eq!(try_write_stream_bytes(std::ptr::null_mut(), b"null"), None);
+            assert_eq!(try_write_stream_wide_cp(fp.cast(), &[42], 0), None);
+        }
+    }
+
+    #[test]
+    fn legacy_iob_uses_the_standard_stream_objects() {
+        unsafe {
+            for i in 0..3 {
+                let file = DATA_IOB.0.cast::<u8>().add(i * 48);
+                assert_eq!(file.add(24).cast::<i32>().read_unaligned(), if i == 0 { 1 } else { 2 });
+                assert_eq!(file.add(28).cast::<i32>().read_unaligned(), i as i32);
+                assert_eq!(file, __acrt_iob_func(i as u32).cast::<u8>().cast_const());
+            }
+        }
+    }
+
+    #[test]
+    fn stdin_lines_strip_crlf_and_drain_overlong_input() {
+        use crate::ucrt::runtime::_set_thread_local_invalid_parameter_handler as set_handler;
+        unsafe {
+            let read: unsafe extern "win64" fn(*mut u8, usize) -> *mut u8 =
+                std::mem::transmute(crate::lookup("ucrtbase.dll", "gets_s").unwrap());
+            let input = TestStream::redirect(0);
+            let bytes = b"AB\r\n\noversize\nx\0y\nlast";
+            assert_eq!(fwrite(bytes.as_ptr().cast(), 1, bytes.len(), input.standard), bytes.len());
+            rewind(input.standard);
+            let mut out = [0xccu8; 7];
+            let buf = out.as_mut_ptr().add(1);
+            assert_eq!(read(buf, 3), buf);
+            assert_eq!(&out[..5], b"\xccAB\0\xcc");
+            assert_eq!(read(buf, 1), buf);
+            assert_eq!(out[1], 0);
+            let old = set_handler(ignore_line_error as *const () as usize);
+            errno::set(0);
+            let overflow = read(buf, 3);
+            let error = errno::get();
+            let zero = read(buf, 0);
+            let null = read(std::ptr::null_mut(), 1);
+            set_handler(old);
+            assert!(overflow.is_null() && zero.is_null() && null.is_null());
+            assert_eq!(error, errno::ERANGE);
+            assert_eq!((out[0], out[1], out[4]), (0xcc, 0, 0xcc));
+            assert_eq!(gets(buf), buf);
+            assert_eq!(&out[1..5], b"x\0y\0");
+            assert_eq!(read(buf, 5), buf);
+            assert_eq!(&out[1..6], b"last\0");
+            assert!(read(buf, 5).is_null());
+            assert_eq!(out[1], 0);
+            assert_ne!(feof(input.standard), 0);
+            assert_eq!(ferror(input.standard), 0);
+        }
+    }
+
+    #[test]
+    fn wide_standard_lines_use_utf16_units_and_unaligned_buffers() {
+        use crate::ucrt::runtime::_set_thread_local_invalid_parameter_handler as set_handler;
+        unsafe {
+            let read: unsafe extern "win64" fn(*mut u16, usize) -> *mut u16 =
+                std::mem::transmute(crate::lookup("ucrtbase.dll", "_getws_s").unwrap());
+            let put: unsafe extern "win64" fn(*const u16) -> i32 =
+                std::mem::transmute(crate::lookup("ucrtbase.dll", "_putws").unwrap());
+            let input = TestStream::redirect(0);
+            let output = TestStream::redirect(1);
+            for stream in [input.standard, output.standard] {
+                assert_eq!(_setmode(_fileno(stream), O_U16TEXT), O_BINARY);
+            }
+            let source = crate::strings::to_wide_z("π😀\nextra\nend\n");
+            assert_eq!(fputws(source.as_ptr(), input.standard), 0);
+            rewind(input.standard);
+            let mut bytes = [0xccu8; 12];
+            let buf = bytes.as_mut_ptr().add(1).cast::<u16>();
+            assert_eq!(read(buf, 4), buf);
+            assert_eq!(crate::strings::from_wide(buf), "π😀");
+            assert_eq!((bytes[0], bytes[9]), (0xcc, 0xcc));
+            assert_eq!(put(buf), 0);
+            rewind(output.standard);
+            assert_eq!(fgetws(buf, 5, output.standard), buf);
+            assert_eq!(crate::strings::from_wide(buf), "π😀\n");
+            assert_eq!((bytes[0], bytes[11]), (0xcc, 0xcc));
+            let old = set_handler(ignore_line_error as *const () as usize);
+            let overflow = read(buf, 2);
+            let overflow_error = errno::get();
+            let null_result = put(std::ptr::null());
+            let put_error = errno::get();
+            set_handler(old);
+            assert!(overflow.is_null());
+            assert_eq!((buf.read_unaligned(), overflow_error), (0, errno::ERANGE));
+            assert_eq!((null_result, put_error), (WEOF as i32, EINVAL));
+            assert_eq!(_getws(buf), buf);
+            assert_eq!(crate::strings::from_wide(buf), "end");
+            assert!(read(buf, 4).is_null());
+            assert_eq!(buf.read_unaligned(), 0);
+        }
+    }
+
+    #[test]
+    fn binary_standard_streams_transfer_wide_units_verbatim() {
+        unsafe {
+            let input = TestStream::redirect(0);
+            let output = TestStream::redirect(1);
+            let source = [0x03c0u16, 0xd800, 0];
+            assert_eq!(_putws(source.as_ptr()), 0);
+            rewind(output.standard);
+            let mut bytes = [0u8; 6];
+            assert_eq!(fread(bytes.as_mut_ptr().cast(), 1, bytes.len(), output.standard), 6);
+            assert_eq!(bytes, [0xc0, 0x03, 0x00, 0xd8, 10, 0]);
+            assert_eq!(fwrite(bytes.as_ptr().cast(), 1, bytes.len(), input.standard), 6);
+            rewind(input.standard);
+            assert_eq!(ungetwc(0x20ac, input.standard), 0x20ac);
+            let mut buf = [0u16; 4];
+            assert_eq!(_getws_s(buf.as_mut_ptr(), buf.len()), buf.as_mut_ptr());
+            assert_eq!(buf, [0x20ac, 0x03c0, 0xd800, 0]);
+        }
+    }
+
+    #[test]
+    fn utf8_lookahead_restores_the_position_of_each_surrogate() {
+        unsafe {
+            let file = tmpfile();
+            assert!(!file.is_null());
+            assert_eq!(_setmode(_fileno(file), O_TEXT), O_BINARY);
+            let text = [0xd83d, 0xde00, 65, 66];
+            for restored in [text.as_slice(), &text[1..]] {
+                assert!(unget_scan_wide_cp(restored, file, 65001));
+                for &expected in restored {
+                    assert_eq!(read_stream_wide_cp(file, 65001), expected);
+                }
+            }
+            assert_eq!(fclose(file), 0);
+        }
+    }
+
+    #[test]
+    fn utf8_text_uses_both_utf16_units_and_discards_pending_data_on_seek() {
+        unsafe {
+            let file = tmpfile();
+            assert!(!file.is_null());
+            assert_eq!(_setmode(_fileno(file), O_TEXT), O_BINARY);
+            let bytes = "😀X".as_bytes();
+            assert_eq!(fwrite(bytes.as_ptr().cast(), 1, bytes.len(), file), bytes.len());
+            rewind(file);
+            assert_eq!(read_stream_wide_cp(file, 65001), 0xd83d);
+            assert!(unget_scan_wide_cp(&[0xd83d], file, 65001));
+            assert_eq!(read_stream_wide_cp(file, 65001), 0xd83d);
+            assert_eq!(read_stream_wide_cp(file, 65001), 0xde00);
+            assert!(unget_scan_wide_cp(&[0xd83d, 0xde00], file, 65001));
+            assert_eq!(read_stream_wide_cp(file, 65001), 0xd83d);
+            assert_eq!(read_stream_wide_cp(file, 65001), 0xde00);
+            assert_eq!(read_stream_wide_cp(file, 65001), b'X' as u32);
+            rewind(file);
+            assert_eq!(read_stream_wide_cp(file, 65001), 0xd83d);
+            assert_eq!(unget_wide_unit(b'!' as u32, file, 65001), b'!' as u32);
+            assert_eq!(read_stream_wide_cp(file, 65001), b'!' as u32);
+            assert_eq!(read_stream_wide_cp(file, 65001), 0xde00);
+            assert_eq!(read_stream_wide_cp(file, 65001), b'X' as u32);
+            rewind(file);
+            assert_eq!(read_stream_wide_cp(file, 65001), 0xd83d);
+            rewind(file);
+            assert_eq!(read_stream_wide_cp(file, 65001), 0xd83d);
+            assert_eq!(read_stream_wide_cp(file, 65001), 0xde00);
+            assert_eq!(fclose(file), 0);
+        }
+    }
+
+    #[test]
+    fn stderr_prefixes_use_the_crt_code_page_and_errno() {
+        unsafe {
+            let report: unsafe extern "win64" fn(*const u16) =
+                std::mem::transmute(crate::lookup("ucrtbase.dll", "_wperror").unwrap());
+            let target = TestStream::redirect(2);
+            let odd = [0xffu8, b'A', 0, 0, 0];
+            errno::set(ENOENT);
+            report(odd.as_ptr().add(1).cast());
+            report(std::ptr::null());
+            perror(b"\xff\0".as_ptr());
+            assert_eq!(errno::get(), ENOENT);
+            rewind(target.standard);
+            let mut data = [0u8; 128];
+            let len = fread(data.as_mut_ptr().cast(), 1, data.len(), target.standard);
+            assert_eq!(
+                &data[..len],
+                b"A: No such file or directory\nNo such file or directory\n\xff: No such file or directory\n"
+            );
+        }
+    }
+
+    #[test]
+    fn secure_umask_changes_only_guest_mask_on_success() {
+        use crate::ucrt::runtime::_set_thread_local_invalid_parameter_handler as set_handler;
+        unsafe {
+            let set: unsafe extern "win64" fn(i32, *mut i32) -> i32 =
+                std::mem::transmute(crate::lookup("ucrtbase.dll", "_umask_s").unwrap());
+            let original = _umask(0x100);
+            let mut bytes = [0xccu8; 6];
+            let old = bytes.as_mut_ptr().add(1).cast::<i32>();
+            let handler = set_handler(ignore_line_error as *const () as usize);
+            let ok = set(0x80, old);
+            let bad_mode = set(0x81, old);
+            let bad_mode_error = errno::get();
+            let null = set(0x180, std::ptr::null_mut());
+            let final_mask = _umask(original);
+            set_handler(handler);
+            assert_eq!((ok, old.read_unaligned(), final_mask), (0, 0x100, 0x80));
+            assert_eq!((bytes[0], bytes[5]), (0xcc, 0xcc));
+            assert_eq!((bad_mode, bad_mode_error, null), (EINVAL, EINVAL, EINVAL));
+        }
+    }
 
     #[test]
     fn ungetwc_ignores_upper_bits_before_testing_weof() {
@@ -3253,6 +5534,149 @@ mod tests {
             assert_eq!(fgetwc(fp), 0x41);
             assert_eq!(fgetwc(fp), WEOF);
             assert_eq!(fclose(fp), 0);
+        }
+    }
+
+    #[test]
+    fn commit_and_exclusive_open_flags_apply_at_the_stream_boundary() {
+        use std::sync::atomic::Ordering;
+        unsafe {
+            let saved = errno::get();
+            assert!(parse_mode("rx").is_none());
+            assert!(parse_mode("a+x").is_none());
+            assert_ne!(parse_mode("w+bx").unwrap().oflag & O_EXCL, 0);
+            let flags = COMMODE.swap(IOCOMMIT, Ordering::Relaxed);
+            let enabled = parse_mode("r+b");
+            let disabled = parse_mode("r+bn");
+            COMMODE.store(flags, Ordering::Relaxed);
+            assert!(enabled.unwrap().commit);
+            assert!(!disabled.unwrap().commit);
+            assert!(parse_mode("wbnc").unwrap().commit);
+            assert!(!parse_mode("wbcn").unwrap().commit);
+
+            let fp = fopen(b"NUL\0".as_ptr(), b"wc\0".as_ptr());
+            assert!(!fp.is_null());
+            assert_ne!(std::ptr::addr_of!((*fp)._flag).read_unaligned() & IOCOMMIT, 0);
+            assert_eq!(fwrite(b"x".as_ptr().cast(), 1, 1, fp), 1);
+            assert_eq!(fflush(fp), 0);
+            assert_eq!(fclose(fp), 0);
+
+            let fp = tmpfile();
+            assert!(!fp.is_null());
+            let fd = _fileno(fp);
+            assert_eq!(_commit(fd), 0);
+            // Invalidating the internal fd for this call alone distinguishes
+            // a real commit from simply emptying the private write buffer.
+            with_stream(fp.cast(), |s| s.fd = -1).unwrap();
+            let header = std::ptr::addr_of_mut!((*fp)._flag);
+            let original = header.read_unaligned();
+            header.write_unaligned(original & !IOCOMMIT);
+            let no_commit = fflush(fp);
+            header.write_unaligned(original | IOCOMMIT);
+            let commit = fflush(fp);
+            let error = errno::get();
+            with_stream(fp.cast(), |s| s.fd = fd).unwrap();
+            header.write_unaligned(original);
+            assert_eq!((no_commit, commit, error), (0, -1, EBADF));
+            assert_ne!(ferror(fp), 0);
+            assert_eq!(fclose(fp), 0);
+            errno::set(saved);
+        }
+    }
+
+    #[test]
+    fn flushall_counts_streams_and_invalidates_input_without_rewinding() {
+        unsafe {
+            let fp = tmpfile();
+            assert!(!fp.is_null());
+            let fd = _fileno(fp);
+            assert_eq!(fwrite(b"abcdef".as_ptr().cast(), 1, 6, fp), 6);
+            rewind(fp);
+            assert_eq!(fgetc(fp), b'a' as i32);
+            assert_eq!(ungetc(33, fp), 33);
+            assert_eq!(_lseeki64(fd, 0, 0), 0);
+            assert_eq!(fflush(fp), 0);
+            assert_eq!(fgetc(fp), b'b' as i32);
+            assert_eq!(legacy_fflush(std::ptr::null_mut()), 0);
+            assert_eq!(fgetc(fp), b'c' as i32);
+            assert_eq!(legacy_fflush(fp), 0);
+            assert_eq!(fgetc(fp), b'a' as i32);
+            assert_eq!(_lseeki64(fd, 0, 0), 0);
+            let expected = with_table(|t| t.map.len() as i32);
+            assert_eq!(_flushall(), expected);
+            assert_eq!(fgetc(fp), b'a' as i32);
+            assert_eq!(fclose(fp), 0);
+            assert_eq!(_flushall(), expected - 1);
+        }
+    }
+
+    #[test]
+    fn console_decoder_carries_only_complete_utf8_across_writes() {
+        let mut output = ConsoleOutput::default();
+        let mut units = Vec::new();
+        output.decode(65001, b"A\xf0\x9f", &mut units).unwrap();
+        assert_eq!(&units, &[65]);
+        output.decode(65001, b"\x98", &mut units).unwrap();
+        output.decode(65001, b"\x80\n\0", &mut units).unwrap();
+        assert_eq!(&units, &[65, 0xd83d, 0xde00, 13, 10, 0]);
+        assert!(output.decode(65001, b"\xff", &mut units).is_err());
+        output.decode(65001, b"\xc2", &mut units).unwrap();
+        output.decode(0, b"\xa0", &mut units).unwrap();
+        assert_eq!(units.last(), Some(&0xa0));
+        assert!(output.partial.is_empty());
+    }
+
+    #[test]
+    fn pclose_rejects_ordinary_streams_without_closing_or_consuming_them() {
+        unsafe {
+            let saved = errno::get();
+            let fp = tmpfile();
+            assert!(!fp.is_null());
+            assert_eq!(fwrite(b"a".as_ptr().cast(), 1, 1, fp), 1);
+            rewind(fp);
+            assert_eq!(_pclose(fp), -1);
+            assert_eq!(errno::get(), EBADF);
+            assert_eq!(fgetc(fp), b'a' as i32);
+            assert_eq!(fclose(fp), 0);
+            errno::set(saved);
+        }
+    }
+
+    #[test]
+    fn validation_dispatch_releases_owned_locks_before_calling_the_exporting_crt() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        fn report(_: &str) {
+            assert!(matches!(errno::get(), EINVAL | EBADF | errno::ERANGE));
+            assert_eq!(STDIO_LOCK.st.try_lock().unwrap().1, 0);
+            assert!(STREAMS.try_lock().is_ok());
+            assert!(FDS.try_lock().is_ok());
+            CALLS.fetch_add(1, Ordering::Relaxed);
+        }
+        unsafe {
+            let saved = errno::get();
+            CALLS.store(0, Ordering::Relaxed);
+            assert_eq!(setmode_impl(-2, 0, report), -1);
+            assert_eq!(errno::get(), EINVAL);
+            assert_eq!(setmode_impl(-2, O_TEXT, report), -1);
+            assert_eq!(errno::get(), EBADF);
+            assert_eq!(fclose_impl(std::ptr::null_mut(), report), -1);
+            assert_eq!(pclose_impl(std::ptr::null_mut(), report), -1);
+            assert_eq!(commit_impl(-1, report), -1);
+            assert_eq!(errno::get(), EBADF);
+            assert!(gets_s_impl(std::ptr::null_mut(), 1, report).is_null());
+            assert!(getws_s_impl(std::ptr::null_mut(), 1, report).is_null());
+            let file = tmpfile();
+            assert!(!file.is_null());
+            assert_eq!(fwrite(b"xy".as_ptr().cast(), 1, 2, file), 2);
+            rewind(file);
+            let mut buf = [0xacu8; 3];
+            assert_eq!(fread_s_impl(buf.as_mut_ptr().add(1).cast(), 1, 1, 2, file, report), 0);
+            assert_eq!(errno::get(), errno::ERANGE);
+            assert_eq!(buf, [0xac, 0, 0xac]);
+            assert_eq!(fclose_impl(file, report), 0);
+            assert_eq!(CALLS.load(Ordering::Relaxed), 8);
+            errno::set(saved);
         }
     }
 
@@ -3296,6 +5720,101 @@ mod tests {
     }
 
     #[test]
+    fn dos_console_devices_open_as_handles_and_never_create_disk_files() {
+        use crate::kernel32::console;
+        let _session = console::tests::Session::new();
+        let dir = std::env::temp_dir().join(format!("crt-console-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let _mount = crate::path::tests::scoped_mount_for_test("R:\\", &dir);
+        unsafe {
+            for (name, flags) in [
+                (r"R:\Con.txt", O_RDONLY),
+                (r"R:\CONIN$", O_RDONLY),
+                (r"R:\conOUT$", O_WRONLY | O_CREAT | O_TRUNC | O_APPEND),
+            ] {
+                // Classification and lifetime only. No I/O on process stdio.
+                let path = crate::strings::to_wide_z(name);
+                let fd = _wopen(path.as_ptr(), flags | O_BINARY, 0x180);
+                assert!(fd >= 0, "{name} errno {}", errno::get());
+                assert_eq!(_isatty(fd), WX_TTY as i32);
+                let handle = _get_osfhandle(fd) as crate::types::HANDLE;
+                assert_eq!(console::VerifyConsoleIoHandle(handle), 1);
+                assert_eq!(_close(fd), 0);
+                assert!(crate::handles::get(handle).is_none());
+            }
+            let ambiguous = crate::strings::to_wide_z("CON");
+            assert_eq!(_wopen(ambiguous.as_ptr(), O_RDWR, 0), -1);
+            assert_eq!(errno::get(), ENOENT);
+        }
+        assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn explicit_console_io_retains_inactive_screen_and_reads_private_queue() {
+        use crate::kernel32::console;
+        use crate::types::{HANDLE, INVALID_HANDLE_VALUE};
+        let _session = console::tests::Session::new();
+        unsafe {
+            // An inactive screen updates only its guest cell buffer.
+            let output = console::CreateConsoleScreenBuffer(
+                0xc000_0000, 0, std::ptr::null(), 1, std::ptr::null_mut(),
+            );
+            assert_ne!(output, INVALID_HANDLE_VALUE);
+            let fd = _open_osfhandle(output as isize, O_U8TEXT);
+            assert!(fd >= 0);
+            let copy = _dup(fd);
+            assert!(copy >= 0);
+            let target = _dup(copy);
+            assert!(target >= 0);
+            let previous = _get_osfhandle(target) as HANDLE;
+            assert_eq!(_dup2(fd, target), 0);
+            assert!(crate::handles::get(previous).is_none());
+            assert_eq!(_close(fd), 0);
+            assert_eq!(_close(copy), 0);
+            let screen = _get_osfhandle(target) as HANDLE;
+            assert_ne!(screen, output);
+            assert_eq!(console::VerifyConsoleIoHandle(screen), 1);
+            assert_eq!(write_fd(target, &[0xa9, 3, 10, 0]), 4);
+            assert_eq!(write_fd(target, &[0]), -1);
+            assert_eq!(errno::get(), EINVAL);
+            assert_eq!(_setmode(target, O_TEXT), O_U8TEXT);
+            assert_eq!(write_fd(target, b"Z"), 1);
+            let mut actual = [0u16; 1];
+            for (position, expected) in [(0, 0x03a9), (1 << 16, 90)] {
+                let mut read = 0;
+                assert_eq!(console::ReadConsoleOutputCharacterW(
+                    screen, actual.as_mut_ptr(), 1, position, &mut read,
+                ), 1);
+                assert_eq!((read, actual[0]), (1, expected));
+            }
+            assert_eq!(_close(target), 0);
+            assert!(crate::handles::get(screen).is_none());
+
+            // Queued keyboard input, backed by /dev/null. Neither read
+            // touches a host keyboard or changes console modes.
+            let input = console::tests::private_console(true, 0xc000_0000);
+            let fd = _open_osfhandle(input as isize, O_TEXT);
+            assert!(fd >= 0);
+            let line = [81u16, 13, 0x03a9, 13].map(|unit| {
+                [1u16, 0, 1, 0, 1, if unit < 128 { unit } else { 0 }, 0, unit, 0, 0]
+            });
+            let mut written = 0;
+            assert_eq!(console::WriteConsoleInputW(input, line.as_ptr().cast(), 4, &mut written), 1);
+            assert_eq!(written, 4);
+            let mut bytes = [0xccu8; 10];
+            let out = bytes.as_mut_ptr().add(1);
+            assert_eq!(read_fd(fd, out, 8), 2);
+            assert_eq!(&bytes[1..3], b"Q\n");
+            assert_eq!(_setmode(fd, O_U16TEXT), O_TEXT);
+            assert_eq!(read_fd(fd, out, 8), 4);
+            assert_eq!(&bytes[1..5], &[0xa9, 3, 10, 0]);
+            assert_eq!((bytes[0], bytes[9]), (0xcc, 0xcc));
+            assert_eq!(_close(fd), 0);
+        }
+    }
+
+    #[test]
     fn file_roundtrip_text_mode() {
         let dir = std::env::temp_dir().join("aw2_stdio_test");
         std::fs::create_dir_all(&dir).unwrap();
@@ -3326,6 +5845,57 @@ mod tests {
             assert!(fopen(b"T:\\missing\\x\0".as_ptr(), b"r\0".as_ptr()).is_null());
             assert_eq!(errno::get(), ENOENT);
         }
+    }
+
+    #[test]
+    fn crt_and_createfile_share_one_reservation_for_handle_and_descriptor_copies() {
+        use crate::kernel32::file::CreateFileW;
+        use crate::types::{err, INVALID_HANDLE_VALUE};
+
+        let dir = std::env::temp_dir().join(format!("crt-win32-share-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let _mount = crate::path::tests::scoped_mount_for_test("R:\\", &dir);
+        let file = dir.join("shared.bin");
+        std::fs::write(&file, b"before").unwrap();
+        let wide = crate::strings::to_wide_z(r"R:\shared.bin");
+        let name = b"R:\\shared.bin\0".as_ptr();
+        unsafe {
+            let old_errno = errno::get();
+            let old_dos = errno::__doserrno().read_unaligned();
+            let old_last_error = crate::teb::last_error();
+            let win_open = |share, disposition| {
+                CreateFileW(wide.as_ptr(), 0xc000_0000, share, std::ptr::null_mut(),
+                    disposition, 0x80, std::ptr::null_mut())
+            };
+            let crt = _sopen(name, O_RDONLY, SH_DENYWR, 0);
+            assert!(crt >= 0);
+            assert_eq!(win_open(3, 2), INVALID_HANDLE_VALUE); // CREATE_ALWAYS
+            assert_eq!(crate::teb::last_error(), err::ERROR_SHARING_VIOLATION);
+            assert_eq!(std::fs::read(&file).unwrap(), b"before");
+            assert_eq!(_close(crt), 0);
+
+            let handle = win_open(0, 3); // exclusive OPEN_EXISTING
+            assert_ne!(handle, INVALID_HANDLE_VALUE);
+            let imported = _open_osfhandle(handle as isize, O_BINARY | O_RDWR);
+            assert!(imported >= 0);
+            let duplicate = _dup(imported);
+            assert!(duplicate >= 0);
+            assert_eq!(_close(imported), 0);
+            assert_eq!(_open(name, O_WRONLY | O_TRUNC, 0), -1);
+            assert_eq!(errno::get(), EACCES);
+            assert_eq!(errno::__doserrno().read_unaligned(), err::ERROR_SHARING_VIOLATION);
+            assert_eq!(std::fs::read(&file).unwrap(), b"before");
+            assert_eq!(_close(duplicate), 0);
+            let now = _open(name, O_WRONLY | O_TRUNC, 0);
+            assert!(now >= 0);
+            assert_eq!(_close(now), 0);
+            assert_eq!(std::fs::metadata(&file).unwrap().len(), 0);
+            errno::_set_doserrno(old_dos);
+            errno::set(old_errno);
+            crate::teb::set_last_error(old_last_error);
+        }
+        std::fs::remove_file(file).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 
     #[test]
@@ -3906,8 +6476,8 @@ mod tests {
                     SetStdHandle(STD_OUTPUT_HANDLE, self.saved_std_out);
                     let _ = libc::dup2(self.saved_posix_1, 1);
                     let prev = FDS.lock().unwrap().get_or_insert_with(HashMap::new).remove(&1);
-                    if let Some((old_info, _)) = prev {
-                        if let Some(old_h) = old_info.osf_handle {
+                    if let Some(old) = prev {
+                        if let Some(old_h) = old.info.osf_handle {
                             let _ = crate::handles::close(old_h as HANDLE);
                         }
                     }
@@ -4326,8 +6896,7 @@ mod tests {
             // Force raw=false on the pipe fd (matching open_host_path on a non-seekable descriptor).
             set_fd_info(
                 pfds16[0],
-                FdInfo { mode: TextMode::Utf16Le, win_mode: O_U16TEXT, raw: false, temporary: false, osf_handle: None },
-                None,
+                FdInfo { mode: TextMode::Utf16Le, win_mode: O_U16TEXT, raw: false, legacy: LegacyFd::default(), osf_handle: None },
             );
             let writer_fd = pfds16[1];
             let writer = std::thread::spawn(move || {
@@ -4356,8 +6925,7 @@ mod tests {
             assert_eq!(libc::pipe(pfds_a.as_mut_ptr()), 0);
             set_fd_info(
                 pfds_a[0],
-                FdInfo { mode: TextMode::AnsiText, win_mode: O_TEXT, raw: false, temporary: false, osf_handle: None },
-                None,
+                FdInfo { mode: TextMode::AnsiText, win_mode: O_TEXT, raw: false, legacy: LegacyFd::default(), osf_handle: None },
             );
             assert_eq!(libc::write(pfds_a[1], b"\rXY".as_ptr() as *const c_void, 3), 3);
             libc::close(pfds_a[1]);
@@ -4487,12 +7055,13 @@ mod tests {
             let wo_u8_fd = libc::open(c_err_u8.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
             assert!(wo_u8_fd >= 0);
             assert_eq!(_setmode(wo_u8_fd, O_U8TEXT), O_TEXT);
-            store_u8_pending(wo_u8_fd, U8Pending { raw: vec![0xE2], low_surrogate: None });
+            let wo_info = fd_info(wo_u8_fd);
+            store_u8_pending(wo_u8_fd, wo_info, U8Pending { raw: vec![0xE2], low_surrogate: None });
             errno::set(0);
             let mut u16_p = [0u16; 4];
             assert_eq!(_read(wo_u8_fd, u16_p.as_mut_ptr() as *mut c_void, 8), -1);
             assert_eq!(errno::get(), EBADF);
-            assert_eq!(take_u8_pending(wo_u8_fd).raw, vec![0xE2]);
+            assert_eq!(take_u8_pending(wo_u8_fd, wo_info).raw, vec![0xE2]);
             assert_eq!(_close(wo_u8_fd), 0);
 
             // 18. Large 64 KiB ASCII read in _O_U8TEXT stays O(n) and decodes accurately.
@@ -4509,15 +7078,12 @@ mod tests {
 
             // 19. UTF-16LE odd-byte completion read error propagates -1 + errno and preserves
             //     the partial byte instead of reporting 0 (false EOF).
-            let synth_fd = 999_991;
-            clear_u8_pending(synth_fd);
-            let u16_info = FdInfo {
-                mode: TextMode::Utf16Le,
-                win_mode: O_U16TEXT,
-                raw: false,
-                temporary: false,
-                osf_handle: None,
-            };
+            let mut synth_pipe = [-1; 2];
+            assert_eq!(_pipe(synth_pipe.as_mut_ptr(), 0, O_BINARY), 0);
+            let synth_fd = synth_pipe[0];
+            assert_eq!(_close(synth_pipe[1]), 0);
+            assert_eq!(_setmode(synth_fd, O_U16TEXT), O_BINARY);
+            let u16_info = fd_info(synth_fd);
             let mut out16 = [0u8; 8];
             let mut step = 0usize;
             errno::set(0);
@@ -4540,10 +7106,10 @@ mod tests {
             );
             assert_eq!(rc_err, -1);
             assert_eq!(errno::get(), errno::EIO);
-            assert_eq!(take_u8_pending(synth_fd).raw, vec![b'A']);
+            assert_eq!(take_u8_pending(synth_fd, u16_info).raw, vec![b'A']);
 
             // Recovery after transient error: re-seed the preserved byte and supply high byte 0x00.
-            store_u8_pending(synth_fd, U8Pending { raw: vec![b'A'], low_surrogate: None });
+            store_u8_pending(synth_fd, u16_info, U8Pending { raw: vec![b'A'], low_surrogate: None });
             let (rc_ok, _) = read_fd_tracked_inner_with(
                 synth_fd,
                 u16_info,
@@ -4557,7 +7123,7 @@ mod tests {
             );
             assert_eq!(rc_ok, 2);
             assert_eq!(&out16[..2], &[b'A', 0x00]);
-            assert!(take_u8_pending(synth_fd).raw.is_empty());
+            assert!(take_u8_pending(synth_fd, u16_info).raw.is_empty());
 
             // Partial complete unit + stray byte followed by EIO returns the complete unit first,
             // preserves the stray byte, and surfaces EIO on the next read.
@@ -4597,8 +7163,8 @@ mod tests {
             );
             assert_eq!(rc_next_err, -1);
             assert_eq!(errno::get(), errno::EIO);
-            assert_eq!(take_u8_pending(synth_fd).raw, vec![b'C']);
-            clear_u8_pending(synth_fd);
+            assert_eq!(take_u8_pending(synth_fd, u16_info).raw, vec![b'C']);
+            assert_eq!(_close(synth_fd), 0);
         }
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -4706,7 +7272,7 @@ mod tests {
                 );
                 assert_eq!(crate::kernel32::threads::CloseHandle(wr_h), crate::types::TRUE);
                 let mf = parse_mode(mode_str).unwrap();
-                let fp = popen_open_pipe_stream(rd_h, &mf);
+                let fp = popen_open_pipe_stream(StreamSlot::reserve().unwrap(), rd_h, &mf);
                 assert!(!fp.is_null());
                 let mut out = [0u8; 16];
                 let got = fread(out.as_mut_ptr().cast(), 1, out.len(), fp);
@@ -4730,7 +7296,7 @@ mod tests {
                     crate::types::TRUE
                 );
                 let mf = parse_mode(mode_str).unwrap();
-                let fp = popen_open_pipe_stream(wr_h, &mf);
+                let fp = popen_open_pipe_stream(StreamSlot::reserve().unwrap(), wr_h, &mf);
                 assert!(!fp.is_null());
                 assert_eq!(fwrite(b"A\nB\n".as_ptr().cast(), 1, 4, fp), 4);
                 assert_eq!(fclose(fp), 0);
@@ -4760,7 +7326,12 @@ mod tests {
             assert_eq!(*errno::_errno(), EINVAL);
             assert!(_popen(b"echo hi\0".as_ptr(), b"rw\0".as_ptr()).is_null());
             assert_eq!(*errno::_errno(), EINVAL);
-            assert_eq!(_pclose(std::ptr::null_mut()), -1);
+            let old_handler = crate::ucrt::runtime::_set_thread_local_invalid_parameter_handler(
+                ignore_line_error as *const () as usize,
+            );
+            let closed = _pclose(std::ptr::null_mut());
+            crate::ucrt::runtime::_set_thread_local_invalid_parameter_handler(old_handler);
+            assert_eq!(closed, -1);
             assert_eq!(*errno::_errno(), EINVAL);
 
             // 2. Without a guest COMSPEC/cmd.exe in the virtual drive, _popen fails with ENOENT

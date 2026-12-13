@@ -862,8 +862,12 @@ pub struct D3D10_SHADER_DESC {
 }
 const _: () = assert!(std::mem::size_of::<D3D10_SHADER_DESC>() == 120);
 
+pub(super) mod compiler_reflection;
+
 struct D3d10ShaderReflection {
     inner11: *mut c_void,
+    sdk: u32,
+    level9: bool,
 }
 unsafe impl Send for D3d10ShaderReflection {}
 unsafe impl Sync for D3d10ShaderReflection {}
@@ -1379,7 +1383,10 @@ pub unsafe extern "win64" fn D3D10ReflectShader(
     let Some(inner11) = d3dcompiler_47::reflect_for_d3d10(bytes) else {
         return E_FAIL;
     };
-    let obj = ComObj::new(refl10_vtbl(), D3d10ShaderReflection { inner11 });
+    let obj = ComObj::new(
+        refl10_vtbl(),
+        D3d10ShaderReflection { inner11, sdk: 0, level9: false },
+    );
     std::ptr::write_unaligned(out_reflector, obj as *mut c_void);
     S_OK
 }

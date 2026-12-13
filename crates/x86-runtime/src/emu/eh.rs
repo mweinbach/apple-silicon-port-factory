@@ -25,7 +25,16 @@ struct Landing {
     xmm: [u128; 16],
     rip: u64,
     eflags: u32,
-    mxcsr: u32,
+    mxcsr: Option<u32>,
+}
+
+/// A handler may unmask all six FP exceptions and clear all sticky bits.
+/// Wine 12's ntdll/unix/signal_x86_64.c restores CONTEXT.MxCsr even when
+/// it is zero and FltSave still holds the value from before the handler.
+pub(super) fn resumed_mxcsr(ctx: &Context) -> Option<u32> {
+    use win32_rt::unwind::CONTEXT_FLOATING_POINT;
+    (ctx.context_flags & CONTEXT_FLOATING_POINT == CONTEXT_FLOATING_POINT)
+        .then_some(ctx.mx_csr & 0xffff)
 }
 
 /// `EH_EMU_ENTRY` record (see the module doc). Lives in the emulator run's frame.
@@ -115,8 +124,7 @@ pub(super) unsafe fn callout<F: FnOnce() -> (u64, u128)>(
             cpu.clear_all_ymm_hi();
             cpu.rip = l.rip;
             cpu.set_rflags(l.eflags);
-            if l.mxcsr != 0 {
-                let m = l.mxcsr & 0xFFFF;
+            if let Some(m) = l.mxcsr {
                 cpu.jx.mxcsr = m;
                 win32_rt::ucrt::runtime::set_guest_mxcsr(m);
                 super::apply_guest_mxcsr_hw(m);
@@ -184,10 +192,7 @@ pub(crate) unsafe fn land(r: *mut EhLink, ctx: &Context) -> ! {
             b.copy_from_slice(&ctx.flt_save[FLT_XMM0 + 16 * i..FLT_XMM0 + 16 * (i + 1)]);
             *x = u128::from_le_bytes(b);
         }
-        let flt_mxcsr = u32::from_le_bytes(
-            ctx.flt_save[FLT_MXCSR..FLT_MXCSR + 4].try_into().unwrap_or([0; 4]),
-        );
-        let mxcsr = if ctx.mx_csr != 0 { ctx.mx_csr } else { flt_mxcsr };
+        let mxcsr = resumed_mxcsr(ctx);
         #[cfg(target_arch = "aarch64")]
         super::aot::record_runtime_callback(ctx.rip, super::aot::CallbackKind::EhContinuation);
         (*(*e).landing.get()).write(Landing { gpr: ctx.gpr, xmm, rip: ctx.rip, eflags: ctx.eflags, mxcsr });
@@ -582,6 +587,18 @@ mod raise_tests {
         assert_eq!(chain::depth(), 0);
     }
 
+    #[test]
+    fn resumed_mxcsr_obeys_the_context_mask_and_preserves_zero() {
+        let mut ctx = Context::zeroed();
+        ctx.context_flags = win32_rt::unwind::CONTEXT_CONTROL;
+        ctx.flt_save[24..28].copy_from_slice(&0x1f80_u32.to_le_bytes());
+        assert_eq!(super::resumed_mxcsr(&ctx), None);
+        ctx.context_flags = win32_rt::unwind::CONTEXT_FULL;
+        assert_eq!(super::resumed_mxcsr(&ctx), Some(0));
+        ctx.mx_csr = 0xdf80;
+        assert_eq!(super::resumed_mxcsr(&ctx), Some(0xdf80));
+    }
+
     /// Direct `NtContinue` syscall (`SSN = 0x0043`) and normal `call ntdll!NtContinue` outside
     /// `NTCONTINUE_STACK` (no active exception callback) must land back in the emulated region
     /// with the restored guest `Context` instead of falling back to native `restore_context_asm`.
@@ -645,7 +662,12 @@ mod raise_tests {
                 "mode {mode}: direct NtContinue(NULL) must return STATUS_INVALID_PARAMETER"
             );
 
-            for (label, entry_va) in [("direct-syscall", sc_va), ("call-ntdll", call_va)] {
+            for (label, entry_va, test_mxcsr) in [
+                ("direct-syscall", sc_va, 0xdf80),
+                ("call-ntdll", call_va, 0xdf80),
+                ("direct-syscall-clear", sc_va, 0),
+                ("call-ntdll-clear", call_va, 0),
+            ] {
                 let mut resume_stack = [0u64; 64];
                 // Place `RET_SENTINEL` at top of resume_stack so `ret` exits `emu_run_full`.
                 let ret_slot = 48;
@@ -663,8 +685,6 @@ mod raise_tests {
                     xmm0: 0,
                     xmm6: 0,
                 };
-                // Non-default MXCSR: FTZ (0x8000) | RZ rounding (0x6000) | default masked exceptions (0x1F80).
-                const TEST_MXCSR: u32 = 0xDF80;
                 win32_rt::ucrt::runtime::set_guest_mxcsr(0x1F80);
                 let mut ctx = Context::zeroed();
                 ctx.context_flags = win32_rt::unwind::CONTEXT_FULL;
@@ -675,7 +695,9 @@ mod raise_tests {
                 ctx.gpr[12] = 0x9999_AAAA_BBBB_CCCC; // r12
                 ctx.gpr[15] = &mut out as *mut Out as u64; // r15
                 ctx.eflags = 0x241; // CF (0x1) | ZF (0x40) | IF (0x200)
-                ctx.mx_csr = TEST_MXCSR;
+                // Simulate a filter that updates only the top-level field.
+                ctx.flt_save[24..28].copy_from_slice(&0x1f80_u32.to_le_bytes());
+                ctx.mx_csr = test_mxcsr;
                 *ctx.xmm_mut(0) = 0x0123_4567_89AB_CDEF_FEDC_BA98_7654_3210u128.to_le_bytes();
                 *ctx.xmm_mut(6) = 0xAAAA_BBBB_CCCC_DDDD_1111_2222_3333_4444u128.to_le_bytes();
 
@@ -695,8 +717,8 @@ mod raise_tests {
                 assert_eq!(out.r12, 0x9999_AAAA_BBBB_CCCC, "{label} mode {mode}: r12");
                 assert_eq!(out.rsp, resume_rsp, "{label} mode {mode}: rsp");
                 assert_eq!(out.rflags & 0x41, 0x41, "{label} mode {mode}: CF|ZF in rflags");
-                assert_eq!(out.mxcsr, TEST_MXCSR, "{label} mode {mode}: mxcsr");
-                assert_eq!(tls_mxcsr, TEST_MXCSR, "{label} mode {mode}: thread-local guest_mxcsr");
+                assert_eq!(out.mxcsr, test_mxcsr, "{label} mode {mode}: mxcsr");
+                assert_eq!(tls_mxcsr, test_mxcsr, "{label} mode {mode}: thread-local guest_mxcsr");
                 assert_eq!(
                     out.xmm0,
                     0x0123_4567_89AB_CDEF_FEDC_BA98_7654_3210u128,

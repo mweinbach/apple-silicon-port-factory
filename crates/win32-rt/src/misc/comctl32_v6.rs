@@ -1517,7 +1517,21 @@ struct ImageListObj {
     state: Mutex<ImageListState>,
 }
 
+// A merged cursor changes the displayed HIMAGELIST, and an external
+// IImageList reference can keep an ended drag's images alive. Track the
+// operation itself so SHELL32 cannot move or end a replacement drag.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) struct DragToken(usize);
+
+impl DragToken {
+    pub(super) fn is_active(self) -> bool {
+        drag_state().lock().unwrap_or_else(|e| e.into_inner())
+            .as_ref().is_some_and(|drag| drag.token == self)
+    }
+}
+
 struct DragState {
+    token: DragToken,
     himl: usize,
     base: usize,
     background: usize,
@@ -1730,12 +1744,23 @@ unsafe extern "win64" fn iml_get_icon(
     flags: u32,
     picon: *mut usize,
 ) -> HRESULT {
+    // Wine 12 ImageListImpl_GetIcon publishes only a successful HICON.
     if picon.is_null() {
+        return E_FAIL;
+    }
+    if !image_output(picon) {
         return E_POINTER;
     }
     let h = ImageList_GetIcon(this as *mut c_void, i, flags);
-    std::ptr::write_unaligned(picon, h);
-    if h != 0 { S_OK } else { E_FAIL }
+    if h == 0 {
+        return E_FAIL;
+    }
+    if !image_output(picon) {
+        cursor::DestroyIcon(h);
+        return E_POINTER;
+    }
+    picon.write_unaligned(h);
+    S_OK
 }
 
 unsafe extern "win64" fn iml_get_image_info(
@@ -2302,6 +2327,196 @@ unsafe fn imagelist_from_handle<'a>(himl: *mut c_void) -> Option<&'a ComObj<Imag
     Some(&*(himl as *const ComObj<ImageListObj>))
 }
 
+struct ImageListPin(*mut ComObj<ImageListObj>);
+
+impl ImageListPin {
+    fn state(&self) -> std::sync::MutexGuard<'_, ImageListState> {
+        let list = unsafe { &*self.0 };
+        list.inner.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl Drop for ImageListPin {
+    fn drop(&mut self) {
+        unsafe { iml_release(self.0); }
+    }
+}
+
+fn pin_image_lists(handles: &[usize]) -> Option<Vec<ImageListPin>> {
+    let mut pins = Vec::with_capacity(handles.len());
+    // A final release removes the handle from this set before freeing
+    // the object. It may already have decremented its count to zero.
+    // Drop the live-set guard before releasing any pins on failure.
+    let live = live_imagelists().lock().unwrap_or_else(|e| e.into_inner());
+    for &handle in handles {
+        if !live.contains(&handle) {
+            return None;
+        }
+        let ptr = handle as *mut ComObj<ImageListObj>;
+        let refs = unsafe { &(*ptr).refs };
+        refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            if n == 0 { None } else { n.checked_add(1) }
+        }).ok()?;
+        pins.push(ImageListPin(ptr));
+    }
+    Some(pins)
+}
+
+// Multi-list changes validate and pin every HIMAGELIST before mutation.
+// The operation must not acquire other locks or call out to guest code.
+fn with_image_lists(
+    mut handles: Vec<usize>,
+    operation: impl FnOnce(&[usize], &mut [std::sync::MutexGuard<'_, ImageListState>]) -> bool,
+) -> bool {
+    handles.sort_unstable();
+    if handles.is_empty() || handles[0] == 0 || handles.windows(2).any(|p| p[0] == p[1]) {
+        return false;
+    }
+    let Some(pins) = pin_image_lists(&handles) else { return false };
+    // Match ImageList_Copy's address order. No live-set lock is held here.
+    // The state guards are dropped before any of the pins can be released.
+    let mut states: Vec<_> = pins.iter().map(ImageListPin::state).collect();
+    operation(&handles, &mut states)
+}
+
+// FileIconInit replaces a complete set of system images. Keep HIMAGELIST,
+// COM identity and callbacks intact, and never publish a partial refresh.
+pub(super) fn swap_image_list_contents<const N: usize>(
+    current: &[usize; N],
+    prepared: &[usize; N],
+) -> bool {
+    let all = [current.as_slice(), prepared.as_slice()].concat();
+    with_image_lists(all, |handles, states| {
+        for (active, staged) in current.iter().zip(prepared) {
+            // Both handles occur exactly once in the validated, sorted array.
+            let i = handles.partition_point(|h| h < active);
+            let j = handles.partition_point(|h| h < staged);
+            let (lo, hi) = states.split_at_mut(i.max(j));
+            let (left, right) = (&mut *lo[i.min(j)], &mut *hi[0]);
+            std::mem::swap(left, right);
+            std::mem::swap(&mut left.callback, &mut right.callback);
+        }
+        true
+    })
+}
+
+// A system image index names one cell in each of the shell's size lists.
+// Stage independent copies before taking any shell locks. A failed commit
+// leaves every list unchanged, including its overlay table. The caller
+// drops the batch after unlocking the shell cache, since the last release
+// of an image list can invoke a registered COM callback.
+pub(super) struct ShellIconBatch {
+    lists: Vec<ImageListPin>,
+    sizes: Vec<(i32, i32)>,
+    cells: Vec<ImageSlot>,
+}
+
+impl ShellIconBatch {
+    const FLAGS: u32 = 0x20 | ILC_MASK; // ILC_COLOR32, no palette.
+
+    pub(super) unsafe fn prepare<const N: usize>(
+        handles: &[usize; N],
+        icons: [usize; N],
+    ) -> Option<Self> {
+        let mut pairs = std::array::from_fn::<_, N, _>(|i| (handles[i], icons[i]));
+        pairs.sort_unstable_by_key(|p| p.0);
+        if N == 0 || pairs.windows(2).any(|p| p[0].0 == p[1].0) {
+            return None;
+        }
+        let lists = pin_image_lists(&pairs.map(|p| p.0))?;
+        let mut batch = Self {
+            lists,
+            sizes: Vec::with_capacity(N),
+            cells: Vec::with_capacity(N),
+        };
+        for (pin, (_, icon)) in batch.lists.iter().zip(pairs) {
+            let size = {
+                let state = pin.state();
+                if state.flags != Self::FLAGS {
+                    return None;
+                }
+                (state.cx, state.cy)
+            };
+            let mut info = cursor::ICONINFO {
+                f_icon: 0, x_hotspot: 0, y_hotspot: 0, hbm_color: 0, hbm_mask: 0,
+            };
+            if icon == 0 || cursor::GetIconInfo(icon, &mut info) == FALSE {
+                return None;
+            }
+            let source = ImageSlot {
+                hbm_image: info.hbm_color,
+                hbm_mask: info.hbm_mask,
+                orig_size: None,
+            };
+            let cell = copy_slot(&source, size, Self::FLAGS, &[]);
+            discard_cells([source]);
+            batch.cells.push(cell?);
+            batch.sizes.push(size);
+        }
+        Some(batch)
+    }
+
+    // index == count appends, otherwise the existing cell is replaced.
+    // All handle pins are in address order, matching ImageList_Copy.
+    pub(super) fn publish(&mut self, count: usize, index: usize, overlay: Option<i32>) -> bool {
+        if self.sizes.is_empty() || index > count || overlay.is_some_and(|v| !(1..=15).contains(&v)) {
+            return false;
+        }
+        let mut states: Vec<_> = self.lists.iter().map(ImageListPin::state).collect();
+        for (st, &size) in states.iter_mut().zip(&self.sizes) {
+            if st.images.len() != count || (st.cx, st.cy) != size || st.flags != Self::FLAGS {
+                return false;
+            }
+            if index == count && (!bitmap::valid_size(st.cx, st.cy, count.saturating_add(1))
+                || st.images.try_reserve(1).is_err())
+            {
+                return false;
+            }
+        }
+        if index == count {
+            for (st, cell) in states.iter_mut().zip(self.cells.drain(..)) {
+                st.storage.expand(count, 1);
+                st.images.push(cell);
+            }
+        } else {
+            for (st, cell) in states.iter_mut().zip(&mut self.cells) {
+                std::mem::swap(&mut st.images[index], cell);
+            }
+        }
+        if let Some(slot) = overlay {
+            for st in &mut states {
+                st.overlays[(slot - 1) as usize] = index as i32;
+            }
+        }
+        self.sizes.clear(); // one commit, even for a replacement
+        true
+    }
+}
+
+impl Drop for ShellIconBatch {
+    fn drop(&mut self) {
+        // On replacement these are the retired cells. On failure they
+        // are unpublished copies. Neither case requires a list lock.
+        unsafe { discard_cells(self.cells.drain(..)); }
+    }
+}
+
+// A shell overlay must refer to the same image index at all five sizes.
+pub(super) fn set_overlay_images(lists: &[usize], image: i32, slot: i32) -> bool {
+    if !(1..=15).contains(&slot) || image < 0 {
+        return false;
+    }
+    with_image_lists(lists.to_vec(), |_, states| {
+        if states.iter().any(|state| image as usize >= state.images.len()) {
+            return false;
+        }
+        for state in states {
+            state.overlays[(slot - 1) as usize] = image;
+        }
+        true
+    })
+}
+
 // Complete the native snapshot before any potentially reentrant IStream call.
 pub(super) unsafe fn image_stream_snapshot(himl: *mut c_void) -> Option<Snapshot> {
     let obj = imagelist_from_handle(himl)?;
@@ -2785,20 +3000,23 @@ pub unsafe extern "win64" fn ImageList_DrawIndirect(pimldp: *mut ImageListDrawPa
             cr_effect: 0,
         }
     };
-    let Some(obj) = imagelist_from_handle(p.himl) else {
-        return FALSE;
-    };
-    let (width, height, flags, background, cell, overlay) = {
-        let st = obj.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+    // A cell can be replaced while drawing, even with a live list pin.
+    // Copy both planes and the overlay under one state lock, then paint
+    // without retaining a state guard or any borrowed bitmap handles.
+    let Some(pins) = pin_image_lists(&[p.himl as usize]) else { return FALSE };
+    let source = {
+        let st = pins[0].state();
         let Some(slot) = st.images.get(p.i as usize) else {
             return FALSE;
         };
         let overlay = ((p.f_style >> 8) & 15).checked_sub(1)
             .and_then(|i| st.images.get(st.overlays[i as usize] as usize))
             .map(|s| (s.hbm_image, s.hbm_mask));
-        (st.cx, st.cy, st.flags, st.bk_color, (slot.hbm_image, slot.hbm_mask), overlay)
+        super::comctl32::drawing::capture(
+            p, st.cx, st.cy, st.flags, st.bk_color, (slot.hbm_image, slot.hbm_mask), overlay,
+        )
     };
-    super::comctl32::drawing::draw(p, width, height, flags, background, cell, overlay)
+    source.map_or(FALSE, |snapshot| super::comctl32::drawing::draw(snapshot))
 }
 
 pub unsafe extern "win64" fn ImageList_Duplicate(himl: *mut c_void) -> *mut c_void {
@@ -2931,36 +3149,50 @@ pub unsafe extern "win64" fn ImageList_GetImageRect(
 pub unsafe extern "win64" fn ImageList_GetIcon(
     himl: *mut c_void,
     i: i32,
-    _flags: u32,
+    flags: u32,
 ) -> usize {
     if i < 0 {
         return 0;
     }
-    let Some(obj) = imagelist_from_handle(himl) else {
+    // ImageList_GetIcon takes ImageList_Draw style bits, including the
+    // one-based overlay slot. Arbitrary ROPs and scaling need DrawIndirect.
+    // https://learn.microsoft.com/windows/win32/api/commctrl/nf-commctrl-imagelist_draw
+    if flags & !0x1f37 != 0 {
+        log::warn!("ImageList_GetIcon: unsupported drawing style {flags:#x}");
         return 0;
+    }
+    let Some(pins) = pin_image_lists(&[himl as usize]) else { return 0 };
+    // Keep the cell bitmaps alive until USER32 owns private copies of
+    // both planes. Neither the state guard nor the pin escapes this call.
+    let st = pins[0].state();
+    let Some(cell) = st.images.get(i as usize) else { return 0 };
+    let (cx, cy) = (st.cx, st.cy);
+    let overlay = ((flags >> 8) & 15).checked_sub(1)
+        .and_then(|slot| st.images.get(st.overlays[slot as usize] as usize))
+        .map(|entry| (entry.hbm_image, entry.hbm_mask));
+    let styled = overlay.is_some() || (cell.hbm_mask != 0 && flags & 0x36 != 0);
+    let (color, mask) = if styled {
+        let Some(result) = super::comctl32::drawing::styled_icon_planes(
+            (cx, cy), st.flags, flags, (cell.hbm_image, cell.hbm_mask), overlay,
+        ) else { return 0 };
+        result
+    } else {
+        // Keep the exact original mask, including fully transparent cells.
+        let Some(mask) = bitmap::icon_mask(cx, cy, cell.hbm_mask) else { return 0 };
+        (cell.hbm_image, mask)
     };
-    let (hbm_color, hbm_mask, cx, cy) = {
-        let st = obj.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        if (i as usize) >= st.images.len() {
-            return 0;
-        }
-        (
-            st.images[i as usize].hbm_image,
-            st.images[i as usize].hbm_mask,
-            st.cx,
-            st.cy,
-        )
-    };
-    let Some(mask) = bitmap::icon_mask(cx, cy, hbm_mask) else { return 0 };
     let ii = cursor::ICONINFO {
         f_icon: TRUE,
         x_hotspot: (cx / 2).max(0) as u32,
         y_hotspot: (cy / 2).max(0) as u32,
         hbm_mask: mask,
-        hbm_color,
+        hbm_color: color,
     };
     let icon = cursor::CreateIconIndirect(&ii);
     gdi32::DeleteObject(mask);
+    if styled {
+        gdi32::DeleteObject(color);
+    }
     icon
 }
 
@@ -3008,31 +3240,44 @@ pub unsafe extern "win64" fn ImageList_BeginDrag(
     dx_hot: i32,
     dy_hot: i32,
 ) -> BOOL {
+    BOOL::from(begin_drag(himl, i_track, dx_hot, dy_hot).is_some())
+}
+
+pub(super) unsafe fn begin_drag(
+    himl: *mut c_void,
+    i_track: i32,
+    dx_hot: i32,
+    dy_hot: i32,
+) -> Option<DragToken> {
+    static NEXT: AtomicUsize = AtomicUsize::new(1);
+    // Pin before taking the drag lock. Dropping the last reference may
+    // invoke an IImageList callback's Release, which can start another drag.
+    let source = pin_image_lists(&[himl as usize])?;
     let mut drag = drag_state().lock().unwrap_or_else(|e| e.into_inner());
-    if drag.is_some() { return FALSE; }
-    let Some(obj) = imagelist_from_handle(himl) else { return FALSE };
+    if drag.is_some() { return None; }
     let (slot, cx, cy, flags, table) = {
-        let st = obj.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(source) = st.images.get(i_track as usize) else { return FALSE };
+        let st = source[0].state();
+        let Some(source) = st.images.get(i_track as usize) else { return None };
         let table = bitmap::palette(&st.storage, st.flags);
-        let Some(slot) = copy_slot(source, (st.cx, st.cy), st.flags, &table) else { return FALSE };
+        let Some(slot) = copy_slot(source, (st.cx, st.cy), st.flags, &table) else { return None };
         (slot, st.cx, st.cy, st.flags, table)
     };
     let copy = ImageList_Create(cx, cy, flags, 1, 1);
     let Some(obj) = imagelist_from_handle(copy) else {
         discard_cells([slot]);
-        return FALSE;
+        return None;
     };
     {
         let mut st = obj.inner.state.lock().unwrap_or_else(|e| e.into_inner());
         st.storage.palette = table;
         st.images.push(slot);
     }
+    let token = DragToken(NEXT.fetch_add(1, Ordering::Relaxed));
     *drag = Some(DragState {
-        himl: copy as usize, base: copy as usize, background: 0,
+        token, himl: copy as usize, base: copy as usize, background: 0,
         x_hot: dx_hot, y_hot: dy_hot, x_pos: 0, y_pos: 0, visible: false, hwnd_lock: 0,
     });
-    TRUE
+    Some(token)
 }
 
 impl DragState {
@@ -3082,46 +3327,73 @@ impl DragState {
 }
 
 pub unsafe extern "win64" fn ImageList_EndDrag() {
-    let drag = drag_state().lock().unwrap_or_else(|e| e.into_inner()).take();
-    if let Some(mut d) = drag {
-        if d.visible { d.show(false); }
-        if d.background != 0 { gdi32::DeleteObject(d.background); }
-        if d.base != d.himl { ImageList_Destroy(d.base as *mut c_void); }
-        ImageList_Destroy(d.himl as *mut c_void);
+    end_drag(None);
+}
+
+pub(super) unsafe fn end_drag(owner: Option<DragToken>) -> BOOL {
+    let drag = {
+        let mut guard = drag_state().lock().unwrap_or_else(|e| e.into_inner());
+        if owner.is_some_and(|expected| guard.as_ref().is_none_or(|d| d.token != expected)) {
+            return FALSE;
+        }
+        guard.take()
+    };
+    let Some(mut d) = drag else { return FALSE };
+    if d.visible { d.show(false); }
+    if d.background != 0 { gdi32::DeleteObject(d.background); }
+    if d.base != d.himl { ImageList_Destroy(d.base as *mut c_void); }
+    ImageList_Destroy(d.himl as *mut c_void);
+    TRUE
+}
+
+pub(super) enum DragAction {
+    Enter(HWND, i32, i32),
+    Leave,
+    Move(i32, i32),
+    Show(bool),
+}
+
+pub(super) unsafe fn update_drag(owner: Option<DragToken>, action: DragAction) -> BOOL {
+    let mut guard = drag_state().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(d) = guard.as_mut() else { return FALSE };
+    if owner.is_some_and(|expected| expected != d.token) {
+        return FALSE;
+    }
+    match action {
+        DragAction::Enter(hwnd_lock, x, y) => {
+            if d.visible { return FALSE; }
+            let lock = if hwnd_lock.is_null() { window::GetDesktopWindow() } else { hwnd_lock };
+            d.hwnd_lock = lock as usize;
+            d.x_pos = x;
+            d.y_pos = y;
+            d.show(true)
+        }
+        DragAction::Leave => if d.visible { d.show(false) } else { TRUE },
+        DragAction::Move(x, y) => {
+            let visible = d.visible;
+            if visible && d.show(false) == FALSE { return FALSE; }
+            d.x_pos = x;
+            d.y_pos = y;
+            if visible { d.show(true) } else { TRUE }
+        }
+        DragAction::Show(visible) => d.show(visible),
     }
 }
 
 pub unsafe extern "win64" fn ImageList_DragEnter(hwnd_lock: HWND, x: i32, y: i32) -> BOOL {
-    let mut g = drag_state().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(ref mut d) = *g else { return FALSE };
-    if d.visible { return FALSE; }
-    let lock = if hwnd_lock.is_null() { window::GetDesktopWindow() } else { hwnd_lock };
-    d.hwnd_lock = lock as usize;
-    d.x_pos = x;
-    d.y_pos = y;
-    d.show(true)
+    update_drag(None, DragAction::Enter(hwnd_lock, x, y))
 }
 
 pub unsafe extern "win64" fn ImageList_DragLeave(_hwnd_lock: HWND) -> BOOL {
-    let mut g = drag_state().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(ref mut d) = *g else { return FALSE };
-    if d.visible { d.show(false) } else { TRUE }
+    update_drag(None, DragAction::Leave)
 }
 
 pub unsafe extern "win64" fn ImageList_DragMove(x: i32, y: i32) -> BOOL {
-    let mut g = drag_state().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(ref mut d) = *g else { return FALSE };
-    let visible = d.visible;
-    if visible && d.show(false) == FALSE { return FALSE; }
-    d.x_pos = x;
-    d.y_pos = y;
-    if visible { d.show(true) } else { TRUE }
+    update_drag(None, DragAction::Move(x, y))
 }
 
 pub unsafe extern "win64" fn ImageList_DragShowNolock(f_show: BOOL) -> BOOL {
-    let mut g = drag_state().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(ref mut d) = *g else { return FALSE };
-    d.show(f_show != FALSE)
+    update_drag(None, DragAction::Show(f_show != FALSE))
 }
 
 pub unsafe extern "win64" fn ImageList_GetDragImage(
@@ -4349,6 +4621,391 @@ mod tests {
     }
 
     #[test]
+    fn imagelist_get_icon_composes_alpha_and_frees_each_owned_copy_independently() {
+        let _guard = crate::user32::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let list = ImageList_Create(4, 1, 0x21, 2, 1);
+            assert!(!list.is_null());
+            let strip = [
+                [10, 20, 30, 255], [0; 4], [100, 80, 10, 128], [0; 4],
+                [110, 220, 50, 128], [20, 30, 40, 128], [0; 4], [0; 4],
+            ];
+            let mono = strip.map(|p| if p[3] == 0 { [255; 4] } else { [0, 0, 0, 255] });
+            let color = bitmap::make_bitmap(8, 1, &strip).unwrap();
+            let mask = bitmap::make_bitmap(8, 1, &mono).unwrap();
+            assert_eq!(ImageList_Add(list, color, mask), 0);
+            assert_eq!(gdi32::DeleteObject(color), TRUE);
+            assert_eq!(gdi32::DeleteObject(mask), TRUE);
+            assert_eq!(ImageList_SetOverlayImage(list, 1, 15), TRUE);
+            let expected = [
+                [60, 120, 40, 255], [20, 30, 40, 128], [100, 80, 10, 128], [0; 4],
+            ];
+            let base = ImageList_GetIcon(list, 0, 0);
+            let read = cursor::icon_frame(base).unwrap();
+            assert_eq!(read.2, strip[..4].concat());
+            assert_eq!(read.3, [0x50, 0]);
+            let highlight = u32_misc::GetSysColor(13);
+            let tint = [(highlight >> 16) as u8, (highlight >> 8) as u8, highlight as u8];
+            for dll in ["comctl32.dll", "comctl32_v6.dll"] {
+                let get: unsafe extern "win64" fn(*mut c_void, i32, u32) -> usize =
+                    std::mem::transmute(crate::lookup(dll, "ImageList_GetIcon").unwrap());
+                let overlay = get(list, 0, 0x0f01);
+                assert_ne!(overlay, 0);
+                assert_ne!(overlay, base);
+                let read = cursor::icon_frame(overlay).unwrap();
+                assert_eq!(read.2, expected.concat());
+                assert_eq!(read.3, [0x10, 0]);
+                assert_eq!(cursor::DestroyIcon(overlay), TRUE);
+                assert_eq!(get(list, 2, 0), 0);
+                assert_eq!(get(list, -1, 0), 0);
+                assert_eq!(get(list, 0, 0x8000_0000), 0);
+                assert_eq!(get(usize::MAX as *mut c_void, 0, 0), 0);
+                for (flag, weight) in [(2, 4u32), (4, 2)] {
+                    let icon = get(list, 0, flag);
+                    let view = cursor::icon_frame(icon).unwrap();
+                    assert_eq!(view.3, [0x50, 0]);
+                    for i in [0, 2] {
+                        for channel in 0..3 {
+                            let expected = (strip[i][channel] as u32 * (weight - 1)
+                                + tint[channel] as u32) / weight;
+                            assert_eq!(view.2[4 * i + channel], expected as u8);
+                        }
+                        assert_eq!(view.2[4 * i + 3], strip[i][3]);
+                    }
+                    assert_eq!(cursor::DestroyIcon(icon), TRUE);
+                }
+            }
+            // Draw uses the same source-over pixels, then converts to GDI
+            // alpha. Its fully transparent last column retains the target.
+            let dc = gdi32::CreateCompatibleDC(0);
+            let target = gdi32::CreateCompatibleBitmap(dc, 4, 1);
+            let old = gdi32::SelectObject(dc, target);
+            assert_eq!(gdi32::SetPixel(dc, 3, 0, 0x00ab_4c35), 0x00ab_4c35);
+            assert_eq!(ImageList_Draw(list, 0, dc, 0, 0, 0x0f01), TRUE);
+            assert_eq!(gdi32::GetPixel(dc, 0, 0), 0x003c_7828);
+            assert_eq!(gdi32::GetPixel(dc, 3, 0), 0x00ab_4c35);
+            gdi32::SelectObject(dc, old);
+            gdi32::DeleteObject(target);
+            gdi32::DeleteDC(dc);
+            let mut packed = [0xa5u8; 10];
+            let out = packed.as_mut_ptr().add(1).cast::<usize>();
+            assert_eq!(iml_get_icon(list.cast(), 0, 0, std::ptr::null_mut()), E_FAIL);
+            assert_eq!(iml_get_icon(list.cast(), 0, 0, 1usize as *mut usize), E_POINTER);
+            assert_eq!(iml_get_icon(list.cast(), 99, 0, out), E_FAIL);
+            assert_eq!(packed, [0xa5; 10]);
+            assert_eq!(iml_get_icon(list.cast(), 0, 0x0f00, out), S_OK);
+            let copy = out.read_unaligned();
+            assert_eq!((packed[0], packed[9]), (0xa5, 0xa5));
+            assert_eq!(ImageList_Destroy(list), TRUE);
+            assert_eq!(ImageList_GetIcon(list, 0, 0), 0);
+            assert_eq!(cursor::icon_frame(copy).unwrap().2, expected.concat());
+            assert_eq!(cursor::icon_frame(base).unwrap().2, strip[..4].concat());
+            assert_eq!(cursor::DestroyIcon(copy), TRUE);
+            assert_eq!(cursor::DestroyIcon(base), TRUE);
+        }
+    }
+
+    #[test]
+    fn imagelist_get_icon_preserves_mask_only_cells_and_dithered_selection() {
+        let _guard = crate::user32::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let list = ImageList_Create(4, 1, 0x19, 1, 1); // ILC_COLOR24 | ILC_MASK
+            let image = bitmap::make_bitmap(4, 1, &[[3, 17, 93, 0]; 4]).unwrap();
+            let black = [0, 0, 0, 255];
+            let white = [255; 4];
+            let mask = bitmap::make_bitmap(4, 1, &[black, black, white, black]).unwrap();
+            assert_eq!(ImageList_Add(list, image, mask), 0);
+            gdi32::DeleteObject(image);
+            gdi32::DeleteObject(mask);
+            let normal = ImageList_GetIcon(list, 0, 0);
+            let selected = ImageList_GetIcon(list, 0, 4);
+            let mask_only = ImageList_GetIcon(list, 0, 0x10);
+            let image_only = ImageList_GetIcon(list, 0, 0x20);
+            let original = cursor::icon_frame(normal).unwrap();
+            let dithered = cursor::icon_frame(selected).unwrap();
+            assert_eq!(original.3, [0x20, 0]);
+            assert_eq!(dithered.3, original.3);
+            assert_eq!(&dithered.2[..4], &original.2[..4]);
+            let highlight = u32_misc::GetSysColor(13);
+            let tint = [(highlight >> 16) as u8, (highlight >> 8) as u8, highlight as u8, 255];
+            assert_eq!(&dithered.2[4..8], &tint);
+            assert_eq!(&dithered.2[8..12], &[0; 4]);
+            assert_eq!(&dithered.2[12..16], &tint);
+            let isolated = cursor::icon_frame(mask_only).unwrap();
+            assert_eq!(isolated.2, [black, black, white, black].concat());
+            assert_eq!(isolated.3, [0, 0]);
+            let unmasked = cursor::icon_frame(image_only).unwrap();
+            assert_eq!(&unmasked.2[8..12], &black);
+            assert_eq!(unmasked.3, [0, 0]);
+            for icon in [normal, selected, mask_only, image_only] {
+                assert_eq!(cursor::DestroyIcon(icon), TRUE);
+            }
+            assert_eq!(ImageList_Destroy(list), TRUE);
+        }
+    }
+
+    #[test]
+    fn imagelist_monochrome_icons_split_before_scaling_and_reject_invalid_masks() {
+        let _guard = crate::user32::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let and = [0x30u8, 0, 0xc0, 0];
+            let xor = [0x50u8, 0, 0xa0, 0];
+            let source = cursor::CreateIcon(
+                std::ptr::null_mut(), 4, 2, 1, 1, and.as_ptr(), xor.as_ptr(),
+            );
+            assert_ne!(source, 0);
+            let list = ImageList_Create(8, 4, 0x21, 0, 1);
+            assert_eq!(ImageList_AddIcon(list, source), 0);
+            assert_eq!(ImageList_ReplaceIcon(list, 0, source), 0);
+            assert_eq!(cursor::DestroyIcon(source), TRUE);
+            let copy = ImageList_GetIcon(list, 0, 0);
+            assert_eq!(ImageList_Destroy(list), TRUE);
+            let (w, h, pixels, mask, _) = cursor::icon_frame(copy).unwrap();
+            assert_eq!((w, h), (8, 4));
+            assert_eq!(mask, [0x0f, 0, 0x0f, 0, 0xf0, 0, 0xf0, 0]);
+            for (i, px) in pixels.chunks_exact(4).enumerate() {
+                let x = i % 8;
+                let y = i / 8;
+                let hidden = (y < 2) == (x >= 4);
+                let white = (2..6).contains(&x);
+                let expected = if hidden { [0; 4] } else if white { [255; 4] } else { [0, 0, 0, 255] };
+                assert_eq!(px, expected, "at ({x},{y})");
+            }
+            assert_eq!(cursor::DestroyIcon(copy), TRUE);
+            assert!(bitmap::copy_cell(0, 0, (2, 1), 0x21, &[]).is_none());
+            for (height, depth) in [(1, 1), (3, 1), (2, 32)] {
+                let bad = gdi32::CreateBitmap(4, height, 1, depth, std::ptr::null());
+                assert_ne!(bad, 0);
+                assert!(bitmap::copy_cell(0, bad, (2, 1), 0x21, &[]).is_none());
+                assert_eq!(gdi32::DeleteObject(bad), TRUE);
+            }
+        }
+    }
+
+    #[test]
+    fn imagelist_draw_captures_matching_planes_and_survives_replacement_and_release() {
+        use crate::misc::comctl32::drawing;
+        let _guard = crate::user32::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let list = ImageList_Create(2, 1, 0x19, 0, 1) as usize; // ILC_COLOR24 | ILC_MASK
+            let colors = [[27, 17, 13, 255, 0, 0, 0, 0], [0, 0, 0, 0, 211, 89, 151, 255]];
+            let icons = [0, 1].map(|i| {
+                cursor::CreateIcon(
+                    std::ptr::null_mut(), 2, 1, 1, 32,
+                    [0x40 << i, 0].as_ptr(), colors[i].as_ptr(),
+                )
+            });
+            assert_eq!(ImageList_AddIcon(list as *mut _, icons[0]), 0);
+            let dc = gdi32::CreateCompatibleDC(0);
+            let target = gdi32::CreateCompatibleBitmap(dc, 2, 1);
+            let old = gdi32::SelectObject(dc, target);
+            let bg = 0x0088_44dd;
+            let clear = || {
+                for x in 0..2 {
+                    assert_eq!(gdi32::SetPixel(dc, x, 0, bg), bg);
+                }
+            };
+            let read = || (gdi32::GetPixel(dc, 0, 0), gdi32::GetPixel(dc, 1, 0));
+            let left = (0x001b_110d, bg);
+            let right = (bg, 0x00d3_5997);
+            let captured = {
+                let pins = pin_image_lists(&[list]).unwrap();
+                let st = pins[0].state();
+                let p = ImageListDrawParams {
+                    cb_size: std::mem::size_of::<ImageListDrawParams>() as u32,
+                    himl: list as *mut _, i: 0, hdc_dst: dc, x: 0, y: 0, cx: 0, cy: 0,
+                    x_bitmap: 0, y_bitmap: 0, rgb_bk: CLR_DEFAULT, rgb_fg: CLR_DEFAULT,
+                    f_style: 1, dw_rop: 0x00cc_0020, f_state: 0, frame: 0, cr_effect: 0,
+                };
+                let cell = &st.images[0];
+                drawing::capture(
+                    p, st.cx, st.cy, st.flags, st.bk_color, (cell.hbm_image, cell.hbm_mask), None,
+                ).unwrap()
+            };
+            let writer = std::thread::spawn(move || {
+                for i in 0..96 {
+                    assert_eq!(ImageList_ReplaceIcon(list as *mut _, 0, icons[i % 2]), 0);
+                    std::thread::yield_now();
+                }
+            });
+            for _ in 0..96 {
+                clear();
+                assert_eq!(ImageList_Draw(list as *mut _, 0, dc, 0, 0, 1), TRUE);
+                let pair = read();
+                assert!(pair == left || pair == right, "{pair:x?}");
+                std::thread::yield_now();
+            }
+            writer.join().unwrap();
+            clear();
+            assert_eq!(ImageList_Draw(list as *mut _, 0, dc, 0, 0, 1), TRUE);
+            assert_eq!(read(), right);
+            assert_eq!(ImageList_Destroy(list as *mut _), TRUE);
+            for icon in icons {
+                assert_eq!(cursor::DestroyIcon(icon), TRUE);
+            }
+            assert!(pin_image_lists(&[list]).is_none());
+            clear();
+            assert_eq!(drawing::draw(captured), TRUE);
+            assert_eq!(read(), left);
+            gdi32::SelectObject(dc, old);
+            assert_eq!(gdi32::DeleteObject(target), TRUE);
+            assert_eq!(gdi32::DeleteDC(dc), TRUE);
+        }
+    }
+
+    #[test]
+    fn imagelist_shell_batch_rejects_stale_cells_before_publishing_any_size() {
+        let _guard = crate::user32::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let h = [1, 2].map(|size| ImageList_Create(size, size, 0x21, 0, 1) as usize);
+            let icons = [17, 211].map(|blue| {
+                cursor::CreateIcon(
+                    std::ptr::null_mut(), 1, 1, 1, 32,
+                    [0; 2].as_ptr(), [blue, 100, 110, 255].as_ptr(),
+                )
+            });
+            assert!(icons.iter().all(|&h| h != 0));
+            assert!(ShellIconBatch::prepare(&[h[0], h[0]], icons).is_none());
+            assert!(ShellIconBatch::prepare(&[h[0], usize::MAX], icons).is_none());
+            assert!(ShellIconBatch::prepare(&h, [icons[0], 0]).is_none());
+            let view = |slot: usize| {
+                let icon = ImageList_GetIcon(h[slot] as *mut _, 0, 0);
+                let (w, height, pixels, _, _) = cursor::icon_frame(icon).unwrap();
+                assert_eq!((w, height), (slot as u32 + 1, slot as u32 + 1));
+                assert_eq!(cursor::DestroyIcon(icon), TRUE);
+                pixels[0]
+            };
+            let mut add = ShellIconBatch::prepare(&h, icons).unwrap();
+            assert!(!add.publish(0, 1, None));
+            assert!(!add.publish(0, 0, Some(16)));
+            assert_eq!(ImageList_SetImageCount(h[1] as *mut _, 1), TRUE);
+            assert!(!add.publish(0, 0, Some(5)));
+            assert_eq!(ImageList_GetImageCount(h[0] as *mut _), 0);
+            assert_eq!(ImageList_SetImageCount(h[1] as *mut _, 0), TRUE);
+            assert!(add.publish(0, 0, Some(5)));
+            assert!(!add.publish(1, 1, None));
+            drop(add);
+            assert_eq!([view(0), view(1)], [17, 211]);
+            let mut replacement = ShellIconBatch::prepare(&[h[1], h[0]], icons).unwrap();
+            for icon in icons {
+                assert_eq!(cursor::DestroyIcon(icon), TRUE);
+            }
+            assert_eq!(ImageList_SetImageCount(h[1] as *mut _, 2), TRUE);
+            assert!(!replacement.publish(1, 0, None));
+            assert_eq!([view(0), view(1)], [17, 211]);
+            assert_eq!(ImageList_SetImageCount(h[1] as *mut _, 1), TRUE);
+            assert!(replacement.publish(1, 0, None));
+            assert!(!replacement.publish(1, 0, None));
+            drop(replacement);
+            assert_eq!([view(0), view(1)], [211, 17]);
+            for list in h {
+                let mut result = -1;
+                assert_eq!(iml_get_overlay_image(list as *mut _, 5, &mut result), S_OK);
+                assert_eq!(result, 0);
+                assert_eq!(ImageList_Destroy(list as *mut _), TRUE);
+                assert!(pin_image_lists(&[list]).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn imagelist_drag_pin_survives_release_and_rejects_stale_sources() {
+        let _guard = crate::user32::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let list = ImageList_Create(16, 16, 0x21, 1, 1) as usize;
+            assert_ne!(list, 0);
+            assert_eq!(ImageList_SetImageCount(list as *mut c_void, 1), TRUE);
+            let pins = pin_image_lists(&[list]).unwrap();
+            assert_eq!(std::thread::spawn(move || {
+                ImageList_Destroy(list as *mut c_void)
+            }).join().unwrap(), TRUE);
+            assert_eq!(pins[0].state().images.len(), 1);
+            assert!(begin_drag(list as *mut c_void, 1, 0, 0).is_none());
+            let token = begin_drag(list as *mut c_void, 0, 0, 0).unwrap();
+            drop(pins);
+            assert!(pin_image_lists(&[list]).is_none());
+            assert!(token.is_active());
+            assert_eq!(end_drag(Some(token)), TRUE);
+            assert!(begin_drag(list as *mut c_void, 0, 0, 0).is_none());
+            assert!(begin_drag(usize::MAX as *mut c_void, 0, 0, 0).is_none());
+        }
+    }
+
+    #[test]
+    fn imagelist_overlay_sets_validate_every_size_before_mutation() {
+        let _guard = crate::user32::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let handles = [12, 16, 24, 32, 48].map(|size| {
+                ImageList_Create(size, size, 0x21, 1, 1) as usize
+            });
+            let assigned = |h: usize| {
+                let mut cell = -2;
+                assert_eq!(iml_get_overlay_image(h as *mut _, 15, &mut cell), S_OK);
+                cell
+            };
+            for &handle in &handles[..4] {
+                assert_eq!(ImageList_SetImageCount(handle as *mut c_void, 2), TRUE);
+            }
+            assert!(!set_overlay_images(&handles, 1, 15));
+            assert_eq!(handles.map(assigned), [-1; 5]);
+            assert_eq!(ImageList_SetImageCount(handles[4] as *mut c_void, 2), TRUE);
+            assert!(set_overlay_images(&handles, 1, 15));
+            assert!(!set_overlay_images(&handles, 0, 0));
+            assert!(!set_overlay_images(&handles, 0, 16));
+            assert!(!set_overlay_images(&handles, 2, 15));
+            assert!(!set_overlay_images(&[handles[0], usize::MAX], 0, 15));
+            assert!(!set_overlay_images(&[handles[0], handles[0]], 0, 15));
+            assert_eq!(handles.map(assigned), [1; 5]);
+            for handle in handles {
+                assert_eq!(ImageList_Destroy(handle as *mut c_void), TRUE);
+                assert!(imagelist_from_handle(handle as *mut c_void).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn imagelist_swaps_preserve_handles_and_reject_aliases_before_mutation() {
+        let _guard = crate::user32::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let create = |size| ImageList_Create(size, size, 0x21, 1, 1) as usize;
+            let active = [create(12), create(16)];
+            let staged = [create(24), create(32)];
+            let width = |h: usize| {
+                let (mut x, mut y) = (0, 0);
+                assert_eq!(ImageList_GetIconSize(h as *mut c_void, &mut x, &mut y), TRUE);
+                x
+            };
+            assert_eq!(ImageList_SetImageCount(staged[1] as *mut c_void, 1), TRUE);
+            assert_eq!(ImageList_SetOverlayImage(staged[1] as *mut c_void, 0, 2), TRUE);
+            assert!(!swap_image_list_contents(&active, &[staged[0], active[0]]));
+            assert!(!swap_image_list_contents(&active, &[staged[0], usize::MAX]));
+            assert_eq!(active.map(width), [12, 16]);
+            assert!(swap_image_list_contents(&active, &staged));
+            assert_eq!(active.map(width), [24, 32]);
+            assert_eq!(staged.map(width), [12, 16]);
+            let snapshot = image_stream_snapshot(active[1] as *mut c_void).unwrap();
+            assert_eq!(snapshot.cells.len(), 1);
+            assert_eq!(snapshot.overlays[1], 0);
+            assert_eq!(ImageList_GetImageCount(staged[1] as *mut c_void), 0);
+
+            let other = std::thread::spawn(move || {
+                for _ in 0..20 {
+                    assert!(swap_image_list_contents(&staged, &active));
+                }
+            });
+            for _ in 0..20 {
+                assert!(swap_image_list_contents(&active, &staged));
+            }
+            other.join().unwrap();
+            assert_eq!(active.map(width), [24, 32]);
+            for handle in active.into_iter().chain(staged) {
+                assert_eq!(ImageList_Destroy(handle as *mut c_void), TRUE);
+                assert!(imagelist_from_handle(handle as *mut c_void).is_none());
+            }
+        }
+    }
+
+    #[test]
     fn imagelist_lifecycle_duplicate_draw_and_com_qi() {
         unsafe {
             let himl = ImageList_Create(16, 16, ILC_MASK | 0x20, 2, 2);
@@ -4368,7 +5025,15 @@ mod tests {
             assert_eq!(ImageList_GetImageInfo(himl, 0, &mut info), TRUE);
             assert_eq!(info.rc_image, RECT::new(0, 0, 16, 16));
 
+            // A fresh memory DC has only the stock bitmap. Give Draw a
+            // writable destination and check that the black tile reached it.
+            let target = gdi32::CreateCompatibleBitmap(dc, 16, 16);
+            let old = gdi32::SelectObject(dc, target);
+            assert_eq!(gdi32::SetPixel(dc, 15, 15, 0x00ab_4c35), 0x00ab_4c35);
             assert_eq!(ImageList_Draw(himl, 0, dc, 0, 0, 0), TRUE);
+            assert_eq!(gdi32::GetPixel(dc, 15, 15), 0);
+            assert_eq!(gdi32::SelectObject(dc, old), target);
+            assert_eq!(gdi32::DeleteObject(target), TRUE);
             assert_eq!(ImageList_SetOverlayImage(himl, 1, 1), TRUE);
 
             let dup = ImageList_Duplicate(himl);
@@ -4509,6 +5174,9 @@ mod tests {
             let dc = gdi32::CreateCompatibleDC(0);
             let bmp = gdi32::CreateCompatibleBitmap(dc, 32, 16);
             assert_eq!(ImageList_Add(himl, bmp, 0), 0);
+            let target = gdi32::CreateCompatibleBitmap(dc, 16, 16);
+            let old = gdi32::SelectObject(dc, target);
+            assert_eq!(gdi32::SetPixel(dc, 0, 0, 0x0031_ab75), 0x0031_ab75);
             let mut v1 = ImageListDrawParamsV1 {
                 cb_size: IMAGELISTDRAWPARAMS_V3_SIZE as u32,
                 himl,
@@ -4529,11 +5197,16 @@ mod tests {
                 ImageList_DrawIndirect(&mut v1 as *mut ImageListDrawParamsV1 as *mut ImageListDrawParams),
                 TRUE
             );
+            assert_eq!(gdi32::GetPixel(dc, 0, 0), 0);
+            assert_eq!(gdi32::SetPixel(dc, 0, 0, 0x0031_ab75), 0x0031_ab75);
             v1.cb_size = (IMAGELISTDRAWPARAMS_V3_SIZE - 4) as u32;
             assert_eq!(
                 ImageList_DrawIndirect(&mut v1 as *mut ImageListDrawParamsV1 as *mut ImageListDrawParams),
                 FALSE
             );
+            assert_eq!(gdi32::GetPixel(dc, 0, 0), 0x0031_ab75);
+            assert_eq!(gdi32::SelectObject(dc, old), target);
+            assert_eq!(gdi32::DeleteObject(target), TRUE);
             assert_eq!(ImageList_Copy(himl, 1, himl, 0, 0), TRUE);
 
             // 4. IImageList2 exact 44-slot COM vtable dispatch (slots 32..=43)

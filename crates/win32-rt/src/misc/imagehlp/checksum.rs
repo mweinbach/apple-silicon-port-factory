@@ -78,6 +78,22 @@ fn calculate(length: u32, mut read: impl FnMut(usize, &mut [u8]) -> bool) -> Opt
     })
 }
 
+/// Compute the stored and calculated PE checksums without reopening a path
+/// or disturbing the file position. MSI uses this for REINSTALLMODE=c.
+pub(crate) fn file_checksums(file: &std::fs::File) -> Option<(u32, u32)> {
+    use std::os::unix::fs::FileExt;
+    let info = file.metadata().ok()?;
+    if !info.is_file() {
+        return None;
+    }
+    let length = u32::try_from(info.len()).ok()?;
+    let sums = calculate(length, |offset, dst| {
+        file.read_exact_at(dst, offset as u64).is_ok()
+    })?;
+    sums.nt_offset?;
+    Some((sums.original, sums.calculated))
+}
+
 pub unsafe extern "win64" fn CheckSumMappedFile(
     base: LPVOID,
     file_length: u32,

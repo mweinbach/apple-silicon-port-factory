@@ -14,12 +14,22 @@ fn catalog_names_and_ordinals_resolve_to_the_same_exports() {
     let mut errors = BTreeSet::new();
     let mut catalog_ordinals = BTreeSet::new();
     let mut runtime_ordinals = BTreeSet::new();
+    let mut owned_slots = BTreeSet::new();
     for row in catalog.lines().skip(1) {
         let mut columns = row.split('\t');
         let dll = columns.next().unwrap();
         let name = columns.next().unwrap();
         let ordinal = columns.next().unwrap();
         names.insert((dll, name));
+        if let Ok(slot) = ordinal.parse::<u16>() {
+            if port_manifest::dll_map::ordinal_only_key(name, Some(slot)) {
+                catalog_ordinals.insert((dll, slot, name));
+                if lookup(dll, name).is_some() || lookup_ordinal(dll, slot).is_none() {
+                    errors.insert(format!("ordinal-only binding {dll}!#{slot}"));
+                }
+                continue;
+            }
+        }
         let Some(ptr) = lookup(dll, name) else {
             errors.insert(format!("missing export {dll}!{name}"));
             continue;
@@ -34,7 +44,8 @@ fn catalog_names_and_ordinals_resolve_to_the_same_exports() {
     }
     for dll in builtin_dlls() {
         for &(ordinal, name) in dll.ordinals {
-            if !runtime_ordinals.insert((dll.name, ordinal, name)) {
+            runtime_ordinals.insert((dll.name, ordinal, name));
+            if !owned_slots.insert((dll.name, ordinal)) {
                 errors.insert(format!("duplicate ordinal {}!{name} #{ordinal}", dll.name));
             }
         }
@@ -42,7 +53,13 @@ fn catalog_names_and_ordinals_resolve_to_the_same_exports() {
             if !runtime_names.insert((dll.name, export.name)) {
                 errors.insert(format!("duplicate entry {}!{}", dll.name, export.name));
             }
-            if lookup(dll.name, export.name) != Some(export.ptr.0) || export.ptr.0.is_null() {
+            let resolved = if dll.is_ordinal_only(export.name) {
+                let slot = export.name[1..].parse::<u16>().unwrap();
+                lookup_ordinal(dll.name, slot)
+            } else {
+                lookup(dll.name, export.name)
+            };
+            if resolved != Some(export.ptr.0) || export.ptr.0.is_null() {
                 errors.insert(format!("unreachable {}!{}", dll.name, export.name));
             }
         }
@@ -59,6 +76,155 @@ fn catalog_names_and_ordinals_resolve_to_the_same_exports() {
         errors.len(),
         errors.into_iter().collect::<Vec<_>>().join("\n")
     );
+}
+
+#[test]
+fn os_mode_names_preserve_win64_entries_and_exclude_data() {
+    let module = win32_rt::find_builtin("ucrtbase.dll").unwrap();
+    for export in module.exports {
+        let Some(base) = export.name.strip_prefix("_o_") else { continue };
+        // These two pre-existing entries are functions with their own
+        // call sites. The remaining OS-mode exports are pointer aliases.
+        if matches!(base, "_purecall" | "__std_type_info_destroy_list") {
+            assert!(lookup(module.name, base).is_some());
+            continue;
+        }
+        let base = if base == "mbsnbcmp_l" { "_mbsnbcmp_l" } else { base };
+        let entry = lookup(module.name, base).unwrap_or_else(|| panic!("no target for {}", export.name));
+        assert_eq!(export.ptr.0, entry, "different OS-mode ABI for {}", export.name);
+        assert_eq!(lookup("api-ms-win-crt-private-l1-1-0.dll", export.name), Some(entry));
+        assert!(lookup("msvcrt.dll", export.name).is_none());
+    }
+    for name in ["_o__wctype", "_o__mbcasemap", "_o___dcrt_initial_narrow_environment", "_o__o_free"] {
+        assert_eq!(lookup(module.name, name), None);
+    }
+}
+
+#[test]
+fn documented_pe_forwards_are_distinct_from_compatibility_lookups() {
+    let ntdll = win32_rt::find_builtin("ntdll.dll").unwrap();
+    let mut entries = ntdll.image_exports().filter(|e| e.name == "RtlPcToFileHeader");
+    let symbol = entries.next().unwrap();
+    assert_eq!(lookup("ntdll.dll", symbol.name), Some(symbol.ptr.0));
+    assert!(entries.next().is_none());
+
+    let msvcrt = win32_rt::find_builtin("msvcrt.dll").unwrap();
+    assert!(!msvcrt.image_exports().any(|e| e.name == "expm1"));
+    assert_eq!(lookup("msvcrt.dll", "expm1"), lookup("ucrtbase.dll", "expm1"));
+    for symbol in ["_except1", "__CxxFrameHandler4", "__conio_common_vcscanf"] {
+        assert!(lookup("ucrtbase.dll", symbol).is_some());
+        assert!(lookup("msvcrt.dll", symbol).is_none());
+    }
+}
+
+#[test]
+fn legacy_crt_imports_and_synthetic_images_share_the_reviewed_names() {
+    use port_manifest::crt_forwards;
+    for dll in ["msvcr80.dll", "msvcr90.dll", "msvcr100.dll", "msvcr110.dll"] {
+        let module = win32_rt::find_builtin(dll).unwrap();
+        assert_eq!(module.name, dll);
+        let mut seen = BTreeSet::new();
+        for export in module.image_exports() {
+            assert!(seen.insert(export.name), "duplicate {dll}!{}", export.name);
+            assert_eq!(lookup(dll, export.name), Some(export.ptr.0));
+        }
+        let mut expected = module.exports.len();
+        for symbol in crt_forwards::names(dll) {
+            expected += 1;
+            let target = lookup(crt_forwards::TARGET, symbol)
+                .unwrap_or_else(|| panic!("missing VC12 target for {dll}!{symbol}"));
+            assert!(seen.contains(symbol), "missing image export {dll}!{symbol}");
+            assert_eq!(lookup(dll, symbol), Some(target));
+        }
+        assert_eq!(seen.len(), expected);
+        assert_eq!(lookup_ordinal(dll, 1), None);
+    }
+    assert!(lookup("msvcr80.dll", "__crtCapturePreviousContext").is_none());
+    assert!(lookup("msvcr110.dll", "__crtCapturePreviousContext").is_some());
+    for symbol in ["__pioinfo", "__badioinfo"] {
+        let legacy = lookup("msvcrt.dll", symbol).unwrap();
+        let newer = lookup("msvcr120.dll", symbol).unwrap();
+        assert_ne!(legacy, newer);
+        for dll in ["msvcr70.dll", "msvcr71.dll", "msvcrtd.dll", "msvcrt40.dll"] {
+            assert_eq!(lookup(dll, symbol), Some(legacy));
+        }
+        for dll in ["msvcr80.dll", "msvcr90.dll", "msvcr100.dll", "msvcr110.dll"] {
+            assert_eq!(lookup(dll, symbol), Some(newer));
+        }
+    }
+}
+
+#[test]
+fn versioned_dll_slots_keep_their_own_call_shapes() {
+    for (dll, slot, symbol) in [
+        ("wsock32", 10, "inet_addr"),
+        ("wsock32", 11, "inet_ntoa"),
+        ("wsock32", 12, "ioctlsocket"),
+        ("wsock32", 1142, "GetAcceptExSockaddrs"),
+        ("ws2_32", 10, "ioctlsocket"),
+        ("ws2_32", 11, "inet_addr"),
+        ("ws2_32", 12, "inet_ntoa"),
+        ("ws2_32", 7, "getsockopt"),
+        ("odbccu32", 4, "SQLBindCol"),
+        ("odbccu32", 5, "SQLCancel"),
+        ("odbc32", 6, "SQLColAttributes"),
+        ("xaudio2_8", 5, "X3DAudioCalculate"),
+        ("xaudio2_8", 6, "X3DAudioInitialize"),
+        ("xaudio2_9", 5, "X3DAudioCalculate"),
+        ("xaudio2_9", 6, "X3DAudioInitialize"),
+        ("xaudio2_9redist", 5, "X3DAudioInitialize"),
+        ("xaudio2_9redist", 6, "X3DAudioCalculate"),
+    ] {
+        let named = lookup(dll, symbol).expect(symbol);
+        assert_eq!(lookup_ordinal(dll, slot), Some(named), "{dll}!#{slot}");
+    }
+    for slot in [10, 11, 12, 1142] {
+        assert_ne!(lookup_ordinal("wsock32", slot), lookup_ordinal("ws2_32", slot));
+    }
+    assert!(lookup_ordinal("odbccu32", 6).is_none());
+    assert!(lookup("odbccu32", "SQLColAttributes").is_none());
+    assert!(lookup("wsock32", "WSASocketW").is_none());
+    assert!(lookup("kernelbase", "NtAllocateVirtualMemory").is_none());
+    assert!(lookup("ntdll", "NtAllocateVirtualMemory").is_some());
+    assert_eq!(lookup("kernelbase", "WaitOnAddress"), lookup("kernel32", "WaitOnAddress"));
+    assert!(lookup("kernelbase", "WaitOnAddress").is_some());
+}
+
+#[test]
+fn d3dx_sdk_images_include_exactly_their_local_entries_and_named_forwards() {
+    use port_manifest::d3dx_forwards;
+    let mut count = 0;
+    for (series, first, check) in [
+        (9, 24, "D3DXCheckVersion"),
+        (10, 33, "D3DX10CheckVersion"),
+        (11, 42, "D3DX11CheckVersion"),
+    ] {
+        let latest = format!("d3dx{series}_43.dll");
+        for sdk in first..43 {
+            let dll = format!("d3dx{series}_{sdk}.dll");
+            let module = win32_rt::find_builtin(&dll).unwrap();
+            assert_eq!(module.name, dll);
+            assert_eq!(d3dx_forwards::provider(&dll, check), None);
+            assert!(module.exports.iter().any(|e| e.name == check));
+            let mut image = BTreeSet::new();
+            for entry in module.image_exports() {
+                assert!(image.insert(entry.name), "duplicate {dll}!{}", entry.name);
+                assert_eq!(lookup(&dll, entry.name), Some(entry.ptr.0));
+            }
+            for (provider, name) in d3dx_forwards::names(&dll) {
+                assert_eq!(provider, latest);
+                assert_eq!(d3dx_forwards::provider(&dll, name), Some(provider));
+                assert!(image.contains(name), "{dll}!{name}");
+                assert_eq!(lookup(&dll, name), lookup(provider, name));
+                count += 1;
+            }
+            assert_eq!(image.len(), module.exports.len() + d3dx_forwards::names(&dll).count());
+        }
+    }
+    assert_eq!(count, 5_011 + 1_518 + 41);
+    for dll in ["d3dx9_23.dll", "d3dx9_43.dll", "d3dx10_32.dll", "d3dx11_41.dll"] {
+        assert_eq!(d3dx_forwards::names(dll).count(), 0);
+    }
 }
 
 #[test]
@@ -107,6 +273,35 @@ fn desktop_ordinals_match_named_exports_and_stay_in_their_own_dll() {
     }
     assert!(lookup_ordinal("user32.dll", 61).is_none());
     assert!(lookup_ordinal("uxtheme.dll", 2521).is_none());
+    let thread_pointer = lookup("win32u.dll", "NtUserEnableMouseInPointerForThread").unwrap();
+    assert_eq!(lookup_ordinal("user32.dll", 2561), Some(thread_pointer));
+    for name in ["#2561", "EnableMouseInPointerForThread", "NtUserEnableMouseInPointerForThread"] {
+        assert!(lookup("user32.dll", name).is_none());
+    }
+    let dispatch = lookup("win32u.dll", "NtUserScheduleDispatchNotification").unwrap();
+    assert_eq!(lookup_ordinal("user32.dll", 2582), Some(dispatch));
+    for name in ["#2582", "ScheduleDispatchNotification", "NtUserScheduleDispatchNotification"] {
+        assert!(lookup("user32.dll", name).is_none());
+    }
+}
+
+#[test]
+fn wine_forwarders_reuse_the_provider_entry_points() {
+    for (source, name, provider, target) in [
+        ("advapi32", "EventWrite", "ntdll", "EtwEventWrite"),
+        ("advapi32", "RegisterTraceGuidsW", "ntdll", "EtwRegisterTraceGuidsW"),
+        ("advapi32", "UnregisterTraceGuids", "ntdll", "EtwUnregisterTraceGuids"),
+        ("advapi32", "SystemFunction003", "cryptbase", "SystemFunction003"),
+        ("advapi32", "SystemFunction006", "cryptsp", "SystemFunction006"),
+        ("advapi32", "SystemFunction007", "cryptsp", "SystemFunction007"),
+        ("advapi32", "SystemFunction008", "cryptsp", "SystemFunction008"),
+        ("advapi32", "SystemFunction009", "cryptsp", "SystemFunction009"),
+        ("ole32", "CoGetApartmentType", "combase", "CoGetApartmentType"),
+        ("ole32", "RoGetAgileReference", "combase", "RoGetAgileReference"),
+    ] {
+        let ptr = lookup(&format!("{provider}.dll"), target).expect(target);
+        assert_eq!(lookup(&format!("{source}.dll"), name), Some(ptr), "{source}!{name}");
+    }
 }
 
 #[test]

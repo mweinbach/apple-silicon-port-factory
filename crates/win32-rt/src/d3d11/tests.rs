@@ -1,6 +1,24 @@
 use super::*;
 use crate::d3d12::com::thunk_name;
 
+#[test]
+fn kmt_adapter_forwards_share_the_gdi_handle_namespace() {
+    for name in [
+        "D3DKMTCheckVidPnExclusiveOwnership",
+        "D3DKMTCloseAdapter",
+        "D3DKMTOpenAdapterFromGdiDisplayName",
+        "D3DKMTQueryAdapterInfo",
+    ] {
+        let d3d = crate::lookup("d3d11.dll", name).unwrap();
+        assert_eq!(Some(d3d), crate::lookup("gdi32.dll", name), "{name}");
+    }
+    assert!(crate::lookup("d3d11.dll", "D3DKMTEnumAdapters2").is_none());
+    unsafe {
+        assert_eq!(D3DKMTCloseAdapter(std::ptr::null()) as u32, 0xc000000d);
+        assert_eq!(D3DKMTQueryAdapterInfo(std::ptr::null_mut()) as u32, 0xc000000d);
+    }
+}
+
 unsafe fn vtbl_slot(obj: *mut c_void, slot: usize) -> usize {
     let vt = *(obj as *const *const usize);
     *vt.add(slot)

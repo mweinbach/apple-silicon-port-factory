@@ -90,9 +90,21 @@ pub unsafe extern "win64" fn GetCurrentThreadId() -> u32 {
 }
 
 pub unsafe extern "win64" fn GetCurrentProcessorNumber() -> u32 {
-    // No host API for the current CPU; any stable value in range is valid
-    // for the per-CPU sharding callers use this for.
-    teb::thread_id() / 4 % crate::process::num_cpus()
+    // Report the stable virtual processor in the guest's allowed set.
+    // Explicit worker masks can be sparse. Enumerate set bits, never host
+    // CPU identifiers or the bit positions between selected processors.
+    let seed = teb::thread_id() / 4;
+    let process = super::process::current_process_affinity_mask();
+    let explicit = thread::current_thread_object()
+        .map_or(0, |t| t.affinity_mask.load(Ordering::Acquire) & process);
+    let mut allowed = if explicit == 0 { process } else { explicit };
+    if allowed == 0 {
+        return 0;
+    }
+    for _ in 0..seed % allowed.count_ones() {
+        allowed &= allowed - 1;
+    }
+    allowed.trailing_zeros()
 }
 
 pub unsafe extern "win64" fn GetCurrentProcessorNumberEx(out: *mut u8) {
@@ -122,6 +134,23 @@ pub unsafe extern "win64" fn GetThreadId(h: HANDLE) -> u32 {
     }
     set_err(err::ERROR_INVALID_HANDLE);
     0
+}
+
+pub(crate) fn thread_io_pending(tid: u32) -> bool {
+    crate::kernel32::file::thread_io_pending(tid) || crate::misc::ws2_32::thread_io_pending(tid)
+}
+
+pub unsafe extern "win64" fn GetThreadIOPendingFlag(h: HANDLE, pending: *mut BOOL) -> BOOL {
+    const THREAD_IS_IO_PENDING: u32 = 16;
+    let status = crate::ntdll::NtQueryInformationThread(
+        h, THREAD_IS_IO_PENDING, pending.cast(), std::mem::size_of::<BOOL>() as u32,
+        std::ptr::null_mut(),
+    );
+    if status < 0 {
+        set_err(crate::ntdll::RtlNtStatusToDosError(status));
+        return FALSE;
+    }
+    TRUE
 }
 
 pub unsafe extern "win64" fn GetProcessIdOfThread(h: HANDLE) -> u32 {
@@ -1077,7 +1106,7 @@ pub unsafe extern "win64" fn SwitchToFiber(fiber: *mut c_void) {
 // Events, mutexes, semaphores, waitable timers
 // ---------------------------------------------------------------------------
 
-unsafe fn sec_attr_inherit_flags(sec: *mut c_void) -> u32 {
+pub(crate) unsafe fn sec_attr_inherit_flags(sec: *mut c_void) -> u32 {
     if sec.is_null() {
         return 0;
     }
@@ -1376,7 +1405,7 @@ struct ScheduledWaitableTimer {
     timer_ptr: usize,
     generation: u64,
     period: Option<std::time::Duration>,
-    apc: Option<(Arc<TimerApcData>, Arc<ThreadObj>)>,
+    apc: Option<TimerApc>,
 }
 
 impl PartialEq for ScheduledWaitableTimer {
@@ -1396,60 +1425,170 @@ impl Ord for ScheduledWaitableTimer {
     }
 }
 
-struct WaitableTimerSched {
-    heap: std::sync::Mutex<std::collections::BinaryHeap<ScheduledWaitableTimer>>,
-    cv: std::sync::Condvar,
+// Shared Win32/NT timer state. Wine 12.0-rc2 dlls/ntdll/unix/sync.c
+// NtQueryTimer reports the remaining interval in 100 ns units and a
+// non-consuming snapshot of the signaled state. Take the scheduler lock
+// before the wait lock whenever both are needed. Do not hold either when
+// waking waiters or delivering a previously requested Win32 completion.
+type TimerApc = (Arc<TimerApcData>, Arc<ThreadObj>);
+
+static TIMER_HEAP: std::sync::Mutex<std::collections::BinaryHeap<ScheduledWaitableTimer>> =
+    std::sync::Mutex::new(std::collections::BinaryHeap::new());
+static TIMER_CHANGED: std::sync::Condvar = std::sync::Condvar::new();
+
+fn queue_timer_apc(apc: Option<TimerApc>) {
+    if let Some((data, target)) = apc {
+        let raw = Arc::into_raw(data) as usize;
+        thread::queue_apc(&target, timer_apc_adapter, raw);
+    }
 }
 
-fn waitable_timer_sched() -> &'static WaitableTimerSched {
-    static S: std::sync::OnceLock<&'static WaitableTimerSched> = std::sync::OnceLock::new();
-    S.get_or_init(|| {
-        let s: &'static WaitableTimerSched = Box::leak(Box::new(WaitableTimerSched {
-            heap: std::sync::Mutex::new(std::collections::BinaryHeap::new()),
-            cv: std::sync::Condvar::new(),
-        }));
-        std::thread::Builder::new()
-            .name("win32-waitable-timer".into())
-            .spawn(move || loop {
-                let entry = {
-                    let mut h = s.heap.lock().unwrap();
-                    loop {
-                        let now = std::time::Instant::now();
-                        match h.peek() {
-                            None => h = s.cv.wait(h).unwrap(),
-                            Some(e) if e.due > now => {
-                                let d = e.due - now;
-                                h = s.cv.wait_timeout(h, d).unwrap().0;
-                            }
-                            Some(_) => break h.pop().unwrap(),
-                        }
+fn waitable_timer_worker() {
+    loop {
+        let (timer, apc) = {
+            let mut heap = TIMER_HEAP.lock().unwrap();
+            loop {
+                let now = std::time::Instant::now();
+                match heap.peek() {
+                    None => {
+                        heap = TIMER_CHANGED.wait(heap).unwrap();
                     }
-                };
-                if let Some(timer) = entry.timer.upgrade() {
-                    if timer.fire_signaled(entry.generation) {
-                        if let Some((ref data, ref target)) = entry.apc {
-                            let raw = Arc::into_raw(Arc::clone(data)) as usize;
-                            thread::queue_apc(target, timer_apc_adapter, raw);
+                    Some(e) if e.due > now => {
+                        let delay = e.due - now;
+                        heap = TIMER_CHANGED.wait_timeout(heap, delay).unwrap().0;
+                    }
+                    Some(_) => {
+                        let mut entry = heap.pop().unwrap();
+                        let Some(timer) = entry.timer.upgrade() else {
+                            continue;
+                        };
+                        {
+                            let wait = handles::wait_lock();
+                            if *timer.generation.get(&wait) != entry.generation {
+                                continue;
+                            }
+                            *timer.signaled.get(&wait) = true;
                         }
-                        if let Some(p) = entry.period {
-                            let next_due = (entry.due + p).max(std::time::Instant::now());
-                            let mut h = s.heap.lock().unwrap();
-                            h.push(ScheduledWaitableTimer {
-                                due: next_due,
-                                timer: entry.timer,
-                                timer_ptr: entry.timer_ptr,
-                                generation: entry.generation,
-                                period: entry.period,
-                                apc: entry.apc,
-                            });
-                            s.cv.notify_one();
+                        let apc = entry.apc.clone();
+                        if let Some(period) = entry.period {
+                            entry.due = (entry.due + period).max(std::time::Instant::now());
+                            heap.push(entry);
                         }
+                        break (timer, apc);
                     }
                 }
-            })
-            .expect("spawn win32-waitable-timer thread");
-        s
-    })
+            }
+        };
+        timer.notify();
+        queue_timer_apc(apc);
+    }
+}
+
+fn start_waitable_timer_worker() -> Result<(), u32> {
+    static STARTED: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+    let mut started = thread::defer_lock(&STARTED);
+    if !*started {
+        std::thread::Builder::new()
+            .name("win32-waitable-timer".into())
+            .spawn(waitable_timer_worker)
+            .map_err(|_| err::ERROR_NOT_ENOUGH_MEMORY)?;
+        *started = true;
+    }
+    Ok(())
+}
+
+fn schedule_waitable_timer(
+    timer: Arc<handles::WaitableTimer>,
+    due: i64,
+    period: i32,
+    apc: Option<TimerApc>,
+) -> Result<bool, u32> {
+    if period < 0 {
+        return Err(err::ERROR_INVALID_PARAMETER);
+    }
+    let ticks = if due < 0 {
+        due.unsigned_abs()
+    } else {
+        (due as u64).saturating_sub(now_filetime())
+    };
+    let delay = std::time::Duration::new(ticks / 10_000_000, (ticks % 10_000_000) as u32 * 100);
+    let period = (period > 0).then(|| std::time::Duration::from_millis(period as u64));
+    let deadline = if delay.is_zero() { period } else { Some(delay) };
+    let first = if let Some(interval) = deadline {
+        let when = std::time::Instant::now()
+            .checked_add(interval)
+            .ok_or(err::ERROR_INVALID_PARAMETER)?;
+        start_waitable_timer_worker()?;
+        Some(when)
+    } else {
+        None
+    };
+    let timer_ptr = Arc::as_ptr(&timer) as usize;
+    let previous = {
+        let mut heap = thread::defer_lock(&TIMER_HEAP);
+        if first.is_some() {
+            heap.try_reserve(1).map_err(|_| err::ERROR_NOT_ENOUGH_MEMORY)?;
+        }
+        let (previous, generation) = {
+            let wait = handles::wait_lock();
+            let previous = std::mem::replace(timer.signaled.get(&wait), delay.is_zero());
+            let generation = timer.generation.get(&wait);
+            *generation = generation.wrapping_add(1);
+            (previous, *generation)
+        };
+        heap.retain(|e| e.timer_ptr != timer_ptr);
+        if let Some(due) = first {
+            heap.push(ScheduledWaitableTimer {
+                due,
+                timer: Arc::downgrade(&timer),
+                timer_ptr,
+                generation,
+                period,
+                apc: apc.clone(),
+            });
+        }
+        previous
+    };
+    TIMER_CHANGED.notify_one();
+    if delay.is_zero() {
+        queue_timer_apc(apc);
+        timer.notify();
+    }
+    Ok(previous)
+}
+
+pub(crate) fn set_waitable_timer(
+    timer: Arc<handles::WaitableTimer>,
+    due: i64,
+    period: i32,
+) -> Result<bool, u32> {
+    schedule_waitable_timer(timer, due, period, None)
+}
+
+pub(crate) fn cancel_waitable_timer(timer: Arc<handles::WaitableTimer>) -> bool {
+    let timer_ptr = Arc::as_ptr(&timer) as usize;
+    let mut heap = thread::defer_lock(&TIMER_HEAP);
+    let signaled = {
+        let wait = handles::wait_lock();
+        let generation = timer.generation.get(&wait);
+        *generation = generation.wrapping_add(1);
+        *timer.signaled.get(&wait)
+    };
+    heap.retain(|e| e.timer_ptr != timer_ptr);
+    drop(heap);
+    TIMER_CHANGED.notify_one();
+    signaled
+}
+
+pub(crate) fn waitable_timer_info(timer: Arc<handles::WaitableTimer>) -> (i64, bool) {
+    let timer_ptr = Arc::as_ptr(&timer) as usize;
+    let heap = thread::defer_lock(&TIMER_HEAP);
+    let wait = handles::wait_lock();
+    let generation = *timer.generation.get(&wait);
+    let ticks = heap.iter()
+        .find(|e| e.timer_ptr == timer_ptr && e.generation == generation)
+        .map_or(0, |e| e.due.saturating_duration_since(std::time::Instant::now()).as_nanos() / 100);
+    (ticks.min(i64::MAX as u128) as i64, *timer.signaled.get(&wait))
 }
 
 pub unsafe extern "win64" fn SetWaitableTimer(
@@ -1468,63 +1607,34 @@ pub unsafe extern "win64" fn SetWaitableTimer(
         set_err(err::ERROR_INVALID_HANDLE);
         return FALSE;
     };
-    let v = std::ptr::read_unaligned(due_time);
-    let delay = if v < 0 {
-        std::time::Duration::from_nanos(v.unsigned_abs().saturating_mul(100))
-    } else if v == 0 {
-        std::time::Duration::ZERO
-    } else {
-        let now = now_filetime() as i64;
-        std::time::Duration::from_nanos(((v - now).max(0) as u64).saturating_mul(100))
-    };
-    let gen = {
-        let g = handles::wait_lock();
-        *timer.signaled.get(&g) = delay.is_zero();
-        let gen = timer.generation.get(&g);
-        *gen += 1;
-        *gen
-    };
-    let apc = completion_routine.and_then(|cb| {
-        let target = thread::current_thread_object()?;
+    let mut bytes = [0u8; 8];
+    if !super::memory::guest_io_accessible(due_time as usize, 8, false)
+        || super::memory::read_guest_io_bytes(due_time.cast(), &mut bytes).is_err()
+    {
+        set_err(err::ERROR_NOACCESS);
+        return FALSE;
+    }
+    let due = i64::from_le_bytes(bytes);
+    let result = if let Some(cb) = completion_routine {
+        let Some(target) = thread::current_thread_object() else {
+            set_err(err::ERROR_INVALID_HANDLE);
+            return FALSE;
+        };
         let data = Arc::new(TimerApcData {
             routine: cb as usize,
             user_arg: arg_to_completion as usize,
         });
-        Some((data, target))
-    });
-    let timer_ptr = Arc::as_ptr(&timer) as usize;
-    let period_dur = (period > 0).then(|| std::time::Duration::from_millis(period as u64));
-    if delay.is_zero() {
-        if let Some((ref data, ref target)) = apc {
-            let raw = Arc::into_raw(Arc::clone(data)) as usize;
-            thread::queue_apc(target, timer_apc_adapter, raw);
-        }
-        timer.notify();
-        if period_dur.is_none() {
-            let s = waitable_timer_sched();
-            thread::defer_lock(&s.heap).retain(|e| e.timer_ptr != timer_ptr);
-            return TRUE;
+        schedule_waitable_timer(timer, due, period, Some((data, target)))
+    } else {
+        set_waitable_timer(timer, due, period)
+    };
+    match result {
+        Ok(_) => TRUE,
+        Err(error) => {
+            set_err(error);
+            FALSE
         }
     }
-    let first_due = if delay.is_zero() {
-        std::time::Instant::now() + period_dur.unwrap()
-    } else {
-        std::time::Instant::now() + delay
-    };
-    let s = waitable_timer_sched();
-    let mut heap = thread::defer_lock(&s.heap);
-    heap.retain(|e| e.timer_ptr != timer_ptr);
-    heap.push(ScheduledWaitableTimer {
-        due: first_due,
-        timer: Arc::downgrade(&timer),
-        timer_ptr,
-        generation: gen,
-        period: period_dur,
-        apc,
-    });
-    drop(heap);
-    s.cv.notify_one();
-    TRUE
 }
 
 pub unsafe extern "win64" fn SetWaitableTimerEx(
@@ -1544,10 +1654,7 @@ pub unsafe extern "win64" fn CancelWaitableTimer(h: HANDLE) -> BOOL {
         set_err(err::ERROR_INVALID_HANDLE);
         return FALSE;
     };
-    timer.cancel();
-    let timer_ptr = Arc::as_ptr(&timer) as usize;
-    let s = waitable_timer_sched();
-    thread::defer_lock(&s.heap).retain(|e| e.timer_ptr != timer_ptr);
+    cancel_waitable_timer(timer);
     TRUE
 }
 
@@ -1570,8 +1677,12 @@ pub(crate) enum DuplicateError {
     InvalidHandle,
     AccessDenied,
     InvalidParameter,
+    NoAccess,
 }
 
+// Wine 12.0-rc2 server/handle.c duplicate_handle and dup_handle
+// (Copyright 1998 Alexandre Julliard, LGPL-2.1-or-later). Section, console
+// and keyed-event grants participate in native and Win32 duplication alike.
 pub(crate) unsafe fn duplicate_object_inner(
     sp: HANDLE,
     src: HANDLE,
@@ -1579,19 +1690,9 @@ pub(crate) unsafe fn duplicate_object_inner(
     out: *mut HANDLE,
     handle_flags: u32,
     options: u32,
+    access: u32,
 ) -> Result<(), DuplicateError> {
-    duplicate_with_access(sp, src, tp, out, handle_flags, options, None)
-}
-
-unsafe fn duplicate_with_access(
-    sp: HANDLE,
-    src: HANDLE,
-    tp: HANDLE,
-    out: *mut HANDLE,
-    handle_flags: u32,
-    options: u32,
-    access: Option<u32>,
-) -> Result<(), DuplicateError> {
+    use super::memory;
     const DUPLICATE_CLOSE_SOURCE: u32 = 1;
     const DUPLICATE_SAME_ACCESS: u32 = 2;
     const DUPLICATE_SAME_ATTRIBUTES: u32 = 4;
@@ -1622,22 +1723,39 @@ unsafe fn duplicate_with_access(
     } else {
         return Err(DuplicateError::InvalidHandle);
     };
-    if !close_only && !out.is_null() {
-        let obj = match access {
-            Some(mask) if options & DUPLICATE_SAME_ACCESS == 0 => super::file::duplicate_mapping_grant(obj, mask)?,
-            _ => obj,
+    let result = (|| {
+        if close_only || out.is_null() {
+            return Ok(());
+        }
+        if !memory::guest_io_accessible(out as usize, std::mem::size_of::<HANDLE>(), true) {
+            return Err(DuplicateError::NoAccess);
+        }
+        let obj = if options & DUPLICATE_SAME_ACCESS == 0 {
+            let obj = super::file::duplicate_mapping_grant(obj, access)?;
+            crate::ntdll::duplicate_keyed_grant(obj, access)?
+        } else {
+            obj
         };
         let flags = if (options & DUPLICATE_SAME_ATTRIBUTES) != 0 {
             handles::get_flags(src).unwrap_or(0)
         } else {
             handle_flags
         };
-        std::ptr::write_unaligned(out, handles::insert_with_flags(obj, flags));
-    }
+        let duplicate = handles::insert_with_flags(obj, flags);
+        if memory::write_guest_io_bytes(out.cast(), &(duplicate as usize).to_le_bytes()).is_err() {
+            // A protected source can propagate its flags to the new slot.
+            // Only the unpublished slot loses protection on rollback.
+            handles::set_flags(duplicate, handles::HANDLE_FLAG_PROTECT_FROM_CLOSE, 0);
+            handles::close(duplicate);
+            return Err(DuplicateError::NoAccess);
+        }
+        Ok(())
+    })();
+    // DUPLICATE_CLOSE_SOURCE also applies when the duplication attempt fails.
     if (options & DUPLICATE_CLOSE_SOURCE) != 0 && !is_pseudo && !handles::is_protected_from_close(src) {
         handles::close(src);
     }
-    Ok(())
+    result
 }
 
 pub unsafe extern "win64" fn DuplicateHandle(
@@ -1650,13 +1768,14 @@ pub unsafe extern "win64" fn DuplicateHandle(
     options: u32,
 ) -> BOOL {
     let flags = if inherit != 0 { handles::HANDLE_FLAG_INHERIT } else { 0 };
-    match duplicate_with_access(sp, src, tp, out, flags, options, Some(access)) {
+    match duplicate_object_inner(sp, src, tp, out, flags, options, access) {
         Ok(()) => TRUE,
         Err(e) => {
             set_err(match e {
                 DuplicateError::InvalidHandle => err::ERROR_INVALID_HANDLE,
                 DuplicateError::AccessDenied => err::ERROR_ACCESS_DENIED,
                 DuplicateError::InvalidParameter => err::ERROR_INVALID_PARAMETER,
+                DuplicateError::NoAccess => err::ERROR_NOACCESS,
             });
             FALSE
         }
@@ -1686,7 +1805,12 @@ pub unsafe extern "win64" fn GetHandleInformation(h: HANDLE, f: *mut u32) -> BOO
     }
     match handles::get_flags(h).or_else(|| crate::misc::ws2_32::get_socket_handle_flags(h)) {
         Some(v) => {
-            std::ptr::write_unaligned(f, v);
+            if !super::memory::guest_io_accessible(f as usize, 4, true)
+                || super::memory::write_guest_io_bytes(f.cast(), &v.to_le_bytes()).is_err()
+            {
+                set_err(err::ERROR_NOACCESS);
+                return FALSE;
+            }
             TRUE
         }
         None => {
@@ -1700,14 +1824,40 @@ pub unsafe extern "win64" fn GetHandleInformation(h: HANDLE, f: *mut u32) -> BOO
 // Waiting
 // ---------------------------------------------------------------------------
 
-fn resolve_waitables(hs: &[HANDLE]) -> Result<handles::WaitableList, u32> {
-    let mut out = handles::WaitableList::with_capacity(hs.len());
-    for &h in hs {
-        if h == handles::CURRENT_PROCESS {
-            out.push(crate::kernel32::process::current_process_object() as Arc<dyn KObject>);
-            continue;
+pub(crate) unsafe fn resolve_waitables(
+    hs: *const HANDLE,
+    count: usize,
+    all: bool,
+) -> Result<handles::WaitableList, u32> {
+    use super::{memory, module};
+    if !(1..=64).contains(&count) || hs.is_null() {
+        return Err(err::ERROR_INVALID_PARAMETER);
+    }
+    let mut raw = [0u8; 64 * 8];
+    let bytes = &mut raw[..count * 8];
+    if !memory::guest_io_accessible(hs as usize, bytes.len(), false)
+        || memory::read_guest_io_bytes(hs.cast(), bytes).is_err()
+    {
+        return Err(err::ERROR_NOACCESS);
+    }
+    let mut out = handles::WaitableList::with_capacity(count);
+    let mut identities = [0usize; 64];
+    for (index, slot) in bytes.chunks_exact(8).enumerate() {
+        let h = usize::from_le_bytes(slot.try_into().unwrap()) as HANDLE;
+        let obj = module::kernel_object(h).ok_or(err::ERROR_INVALID_HANDLE)?;
+        if obj.waitable().is_none() {
+            return Err(obj.wait_error());
         }
-        out.push(handles::get(h).ok_or(err::ERROR_INVALID_HANDLE)?);
+        if all {
+            // Two grants over the same object must not consume its signal
+            // twice. Keep the original grant for access and wait checks.
+            let id = Arc::as_ptr(module::object_identity(&obj)) as *const () as usize;
+            if identities[..index].contains(&id) {
+                return Err(err::ERROR_INVALID_PARAMETER);
+            }
+            identities[index] = id;
+        }
+        out.push(obj);
     }
     Ok(out)
 }
@@ -1761,31 +1911,9 @@ pub unsafe extern "win64" fn WaitForSingleObject(h: HANDLE, ms: u32) -> u32 {
 
 pub unsafe extern "win64" fn WaitForMultipleObjectsEx(n: u32, hs: *const HANDLE, all: BOOL, ms: u32, alertable: BOOL) -> u32 {
     thread::sched::flush_pending_qos();
-    if n == 0 || n > 64 || hs.is_null() {
-        set_err(err::ERROR_INVALID_PARAMETER);
-        return WAIT_FAILED;
-    }
-    let count = n as usize;
-    let mut handles_buf = [std::ptr::null_mut(); 64];
-    for (i, slot) in handles_buf[..count].iter_mut().enumerate() {
-        *slot = std::ptr::read_unaligned(hs.add(i));
-    }
-    match resolve_waitables(&handles_buf[..count]) {
+    match resolve_waitables(hs, n as usize, all != 0) {
         Ok(objs) => {
             let slice = objs.as_slice();
-            if all != 0 {
-                // Windows rejects duplicate handles to the same kernel object when
-                // `bWaitAll` is TRUE (`ERROR_INVALID_PARAMETER`), preventing livelock
-                // on auto-reset events and semaphores.
-                for i in 0..slice.len() {
-                    for j in (i + 1)..slice.len() {
-                        if Arc::ptr_eq(&slice[i], &slice[j]) {
-                            set_err(err::ERROR_INVALID_PARAMETER);
-                            return WAIT_FAILED;
-                        }
-                    }
-                }
-            }
             let t0 = if ms != 0 { crate::hitch::span_begin() } else { 0 };
             let r = wait_result_code(handles::wait_for(slice, all != 0, ms, alertable != 0));
             crate::hitch::span_end(t0, crate::hitch::SPAN_OBJ_WAIT);
@@ -1834,6 +1962,7 @@ pub unsafe extern "win64" fn SignalObjectAndWait(sig: HANDLE, wait: HANDLE, ms: 
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod duplicate_tests;
 
     #[test]
     fn ideal_processor_is_a_hint_and_accepts_unaligned_aliases() {

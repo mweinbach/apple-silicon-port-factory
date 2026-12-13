@@ -52,8 +52,7 @@ unsafe impl Sync for MemoryResource {}
 static DEFAULT_RESOURCE: AtomicPtr<MemoryResource> = AtomicPtr::new(std::ptr::null_mut());
 
 unsafe fn throw_bad_alloc() {
-    log::error!("msvcp140_1: std::bad_alloc");
-    super::vcruntime140::_CxxThrowException(std::ptr::null_mut(), std::ptr::null());
+    crate::ucrt::cxx::throw_bad_alloc()
 }
 
 unsafe fn operator_new(size: usize) -> *mut c_void {

@@ -854,12 +854,17 @@ mod lean_tests {
 
     #[test]
     fn beginthread_dispatches_host_trampoline_through_call_va8_without_refusal() {
-        // Real x86-64 guest thread entry:
+        // _beginthread owns its handle. Keep the guest entry alive until
+        // the caller has duplicated that handle for the join.
+        //   cmp qword ptr [rcx + 8], 0
+        //   je short entry
         //   mov rax, [rcx]
         //   add rax, 0x2a
         //   mov [rcx], rax
         //   ret
         let guest_fn_va = super::alloc_guest_code(&[
+            0x48, 0x83, 0x79, 0x08, 0x00,
+            0x74, 0xF9,
             0x48, 0x8B, 0x01,
             0x48, 0x83, 0xC0, 0x2A,
             0x48, 0x89, 0x01,
@@ -874,26 +879,33 @@ mod lean_tests {
         win32_rt::set_native_va_registrar(crate::exe::register_native_va);
 
         let refusals_before = unregistered_host_refusal_count();
-        let shared = std::sync::atomic::AtomicU64::new(0x1000);
+        let shared = [
+            std::sync::atomic::AtomicU64::new(0x1000),
+            std::sync::atomic::AtomicU64::new(0),
+        ];
         unsafe {
             let entry: unsafe extern "win64" fn(*mut core::ffi::c_void) =
                 core::mem::transmute(guest_fn_va as usize);
             let h = win32_rt::ucrt::runtime::_beginthread(
-                entry,
+                Some(entry),
                 0,
-                (&shared as *const std::sync::atomic::AtomicU64) as *mut core::ffi::c_void,
+                shared.as_ptr() as *mut core::ffi::c_void,
             );
             assert_ne!(h, usize::MAX, "_beginthread must succeed");
             assert_ne!(h, 0, "_beginthread handle must be non-null");
-            let wait = win32_rt::kernel32::threads::WaitForSingleObject(
-                h as win32_rt::types::HANDLE,
-                5_000,
+            let process = win32_rt::kernel32::process::GetCurrentProcess();
+            let mut join = std::ptr::null_mut();
+            let duplicated = win32_rt::kernel32::threads::DuplicateHandle(
+                process, h as win32_rt::types::HANDLE, process, &mut join, 0, 0, 2, // DUPLICATE_SAME_ACCESS
             );
+            shared[1].store(1, std::sync::atomic::Ordering::Release);
+            assert_ne!(duplicated, 0);
+            let wait = win32_rt::kernel32::threads::WaitForSingleObject(join, 5_000);
             assert_eq!(wait, 0, "WaitForSingleObject must return WAIT_OBJECT_0");
-            win32_rt::kernel32::threads::CloseHandle(h as win32_rt::types::HANDLE);
+            win32_rt::kernel32::threads::CloseHandle(join);
         }
         assert_eq!(
-            shared.load(std::sync::atomic::Ordering::Acquire),
+            shared[0].load(std::sync::atomic::Ordering::Acquire),
             0x102A,
             "guest thread body launched via _beginthread must execute through begin_thread_tramp"
         );

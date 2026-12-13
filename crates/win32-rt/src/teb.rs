@@ -168,6 +168,9 @@ impl AdoptGuard {
 impl Drop for AdoptGuard {
     fn drop(&mut self) {
         if self.0.get() {
+            // An adopted host thread has no Windows thread handle to signal.
+            // Wake synchronous senders before its TEB and TID disappear.
+            crate::user32::message::detach_queue(current_tid());
             unsafe { uninstall() };
         }
     }

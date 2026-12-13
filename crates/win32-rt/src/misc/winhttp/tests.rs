@@ -1320,3 +1320,69 @@ fn explicit_proxy_offline_and_non_http_modes_never_fall_back_to_direct_transport
     http::strip_origin_headers(&mut headers);
     assert_eq!(headers, vec![("Accept".to_owned(), String::new())]);
 }
+
+#[test]
+fn static_proxy_configuration_export_has_winhttp_abi() {
+    let setter: unsafe extern "win64" fn(*mut WINHTTP_PROXY_INFO) -> BOOL =
+        WinHttpSetDefaultProxyConfiguration;
+    assert_eq!(
+        crate::lookup("winhttp.dll", "WinHttpSetDefaultProxyConfiguration"),
+        Some(setter as *const ())
+    );
+    unsafe {
+        assert_eq!(setter(std::ptr::null_mut()), FALSE);
+        assert_eq!(crate::teb::last_error(), ERROR_INVALID_PARAMETER);
+    }
+}
+
+#[test]
+fn proxy_resolver_exports_have_win64_result_and_callback_signatures() {
+    let create: unsafe extern "win64" fn(usize, *mut usize) -> u32 = WinHttpCreateProxyResolver;
+    let start: unsafe extern "win64" fn(
+        usize, LPCWSTR, *const WINHTTP_AUTOPROXY_OPTIONS, usize,
+    ) -> u32 = WinHttpGetProxyForUrlEx;
+    let start2: unsafe extern "win64" fn(
+        usize, LPCWSTR, *const WINHTTP_AUTOPROXY_OPTIONS, u32, *mut u8, usize,
+    ) -> u32 = WinHttpGetProxyForUrlEx2;
+    let get: unsafe extern "win64" fn(usize, *mut WINHTTP_PROXY_RESULT) -> u32 = WinHttpGetProxyResult;
+    let free: unsafe extern "win64" fn(*mut WINHTTP_PROXY_RESULT) = WinHttpFreeProxyResult;
+    for (name, addr) in [
+        ("WinHttpCreateProxyResolver", create as *const ()),
+        ("WinHttpGetProxyForUrlEx", start as *const ()),
+        ("WinHttpGetProxyForUrlEx2", start2 as *const ()),
+        ("WinHttpGetProxyResult", get as *const ()),
+        ("WinHttpFreeProxyResult", free as *const ()),
+    ] {
+        assert_eq!(crate::lookup("winhttp.dll", name), Some(addr), "{name}");
+    }
+    assert_eq!(std::mem::size_of::<WINHTTP_PROXY_RESULT>(), 16);
+    assert_eq!(std::mem::size_of::<WINHTTP_PROXY_RESULT_ENTRY>(), 32);
+}
+
+#[test]
+fn end_browser_session_checks_wininet_session_identity() {
+    use std::ptr::null;
+    unsafe {
+        let session = InternetOpenA(null(), 1, null(), null(), 0);
+        let http = WinHttpOpen(null(), 1, null(), null(), 0);
+        assert_ne!(session, 0);
+        assert_ne!(http, 0);
+        let connection =
+            InternetConnectA(session, b"offline.invalid\0".as_ptr(), 80, null(), null(), 3, 0, 0);
+        assert_ne!(connection, 0);
+        for set in [InternetSetOptionA, InternetSetOptionW] {
+            assert_eq!(set(http, 42, null(), 0), FALSE);
+            assert_eq!(crate::teb::last_error(), ERROR_INVALID_HANDLE);
+            assert_eq!(set(connection, 42, null(), 0), FALSE);
+            assert_eq!(crate::teb::last_error(), ERROR_WINHTTP_INCORRECT_HANDLE_TYPE);
+            assert_eq!(set(session, 42, null(), 1), FALSE);
+            assert_eq!(crate::teb::last_error(), ERROR_INVALID_PARAMETER);
+            assert_eq!(set(session, 42, null(), 0), TRUE);
+        }
+        assert_eq!(InternetCloseHandle(connection), TRUE);
+        assert_eq!(InternetCloseHandle(session), TRUE);
+        assert_eq!(InternetSetOptionA(session, 42, null(), 0), FALSE);
+        assert_eq!(crate::teb::last_error(), ERROR_INVALID_HANDLE);
+        assert_eq!(WinHttpCloseHandle(http), TRUE);
+    }
+}

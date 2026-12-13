@@ -14,8 +14,16 @@
 //! - `ApplyControlToken`, `CompleteAuthToken`, `QuerySecurityPackageInfoA/W`,
 //!   `QueryCredentialsAttributesA/W`, `DeleteSecurityContext`, `FreeCredentialsHandle`,
 //!   `FreeContextBuffer`
+//! - `EnumerateSecurityPackagesA/W` for the two Schannel package names and
+//!   `GetUserNameExA/W` for the guest's local SAM-compatible account name.
+//!
+//! Package discovery, local names and SSPI aliases adapted from Wine 12.0-rc2,
+//! dlls/secur32/secur32.c and secur32.spec, Copyright (C) 2004 Juan Lang,
+//! and include/secext.h, Copyright (C) 2004 Mike McCormack (LGPL-2.1-or-later).
 
 mod schannel;
+
+pub(crate) use schannel::cipher_suite_metadata;
 
 use schannel::{
     SecBufferDesc, SecHandle, SECURITY_SUPPORT_PROVIDER_INTERFACE_VERSION, SEC_E_INVALID_HANDLE,
@@ -24,7 +32,12 @@ use schannel::{
 use std::ffi::c_void;
 use std::sync::OnceLock;
 
-pub static EXTRA_EXPORTS: &[crate::Export] = &[];
+// Wine's secur32.spec uses the same four-argument ABI for each legacy name.
+#[rustfmt::skip]
+pub static EXTRA_EXPORTS: &[crate::Export] = &[
+    crate::Export { name: "SealMessage", ptr: crate::Ptr(EncryptMessage as *const ()) },
+    crate::Export { name: "UnsealMessage", ptr: crate::Ptr(DecryptMessage as *const ()) },
+];
 pub static ORDINALS: &[(u16, &str)] = &[];
 
 // ---------------------------------------------------------------------------
@@ -212,6 +225,13 @@ pub unsafe extern "win64" fn FreeContextBuffer(pv_context_buffer: *mut c_void) -
     }
 }
 
+// Wine 12.0-rc2 dlls/sspicli/main.c, Copyright 2016 Hans Leidekker
+// for CodeWeavers (LGPL-2.1-or-later). secur32 forwards to sspicli,
+// which shares our DLL table. This API discards LocalFree's return value.
+pub unsafe extern "win64" fn SspiLocalFree(buffer: *mut c_void) {
+    crate::kernel32::memory::LocalFree(buffer);
+}
+
 pub unsafe extern "win64" fn EncryptMessage(
     ph_context: *mut c_void,
     _f_qop: u32,
@@ -262,6 +282,20 @@ pub unsafe extern "win64" fn QueryCredentialsAttributesW(
     schannel::query_credentials_attributes_impl(ph_credential, ul_attribute, p_buffer, true)
 }
 
+pub unsafe extern "win64" fn EnumerateSecurityPackagesA(
+    pc_packages: *mut u32,
+    pp_package_info: *mut *mut c_void,
+) -> i32 {
+    schannel::enumerate_security_packages_impl(pc_packages, pp_package_info, false)
+}
+
+pub unsafe extern "win64" fn EnumerateSecurityPackagesW(
+    pc_packages: *mut u32,
+    pp_package_info: *mut *mut c_void,
+) -> i32 {
+    schannel::enumerate_security_packages_impl(pc_packages, pp_package_info, true)
+}
+
 pub unsafe extern "win64" fn QuerySecurityPackageInfoA(
     psz_package_name: *const u8,
     pp_package_info: *mut *mut c_void,
@@ -286,9 +320,16 @@ struct SecurityFunctionTable {
     dw_version: u32,
     slots: [usize; 27],
 }
+const _: () = assert!(std::mem::offset_of!(SecurityFunctionTable, slots) == 8);
+const _: () = assert!(std::mem::size_of::<SecurityFunctionTable>() == 224);
 
 unsafe fn build_table(wide: bool) -> *mut c_void {
     let unsup = sspi_unsupported as *const () as usize;
+    let enumerate = if wide {
+        EnumerateSecurityPackagesW as *const () as usize
+    } else {
+        EnumerateSecurityPackagesA as *const () as usize
+    };
     let query_cred = if wide {
         QueryCredentialsAttributesW as *const () as usize
     } else {
@@ -324,13 +365,14 @@ unsafe fn build_table(wide: bool) -> *mut c_void {
     let dec = DecryptMessage as *const () as usize;
 
     for f in [
-        unsup, query_cred, acq, init_ctx, accept_ctx, query_ctx, query_pkg, free_cred, complete,
-        del_ctx, apply_ctl, free_buf, enc, dec,
+        unsup, enumerate, query_cred, acq, init_ctx, accept_ctx, query_ctx, query_pkg, free_cred,
+        complete, del_ctx, apply_ctl, free_buf, enc, dec,
     ] {
         crate::register_native_va(f as u64, f);
     }
 
     let mut slots = [unsup; 27];
+    slots[0] = enumerate; // EnumerateSecurityPackages
     slots[1] = query_cred; // QueryCredentialsAttributes
     slots[2] = acq; // AcquireCredentialsHandle
     slots[3] = free_cred; // FreeCredentialsHandle
@@ -363,6 +405,79 @@ pub unsafe extern "win64" fn InitSecurityInterfaceA() -> *mut c_void {
 pub unsafe extern "win64" fn InitSecurityInterfaceW() -> *mut c_void {
     static TBL: OnceLock<usize> = OnceLock::new();
     *TBL.get_or_init(|| build_table(true) as usize) as *mut c_void
+}
+
+// secext.h returns a one-byte BOOLEAN. The virtual machine has a local
+// account and no directory service. Its startup identity must not change
+// when a guest later edits its process environment.
+const NAME_SAM_COMPATIBLE: u32 = 2;
+const ERROR_NONE_MAPPED: u32 = 1332;
+
+unsafe fn write_sam_name(
+    computer: &str,
+    user: &str,
+    buffer: *mut u8,
+    size: *mut u32,
+    wide: bool,
+) -> u8 {
+    if computer.is_empty() || user.is_empty() || computer.contains('\0') || user.contains('\0') {
+        crate::teb::set_last_error(ERROR_NONE_MAPPED);
+        return 0;
+    }
+    let value = format!(r"{computer}\{user}");
+    // The UTF-8 byte length bounds the UTF-16 unit count too. Both counts
+    // must be representable as a ULONG including the terminating NUL.
+    if value.len() >= u32::MAX as usize {
+        crate::teb::set_last_error(crate::types::err::ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let capacity = size.read_unaligned() as usize;
+    let (ok, count) = if wide {
+        crate::strings::write_wide_buf(&value, buffer.cast(), capacity)
+    } else {
+        crate::strings::write_ansi_buf(&value, buffer, capacity)
+    };
+    size.write_unaligned(count as u32);
+    if !ok {
+        crate::teb::set_last_error(crate::types::err::ERROR_MORE_DATA);
+    }
+    u8::from(ok)
+}
+
+unsafe fn get_user_name_ex(format: u32, buffer: *mut u8, size: *mut u32, wide: bool) -> u8 {
+    if size.is_null() {
+        crate::teb::set_last_error(crate::types::err::ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    match format {
+        NAME_SAM_COMPATIBLE => (),
+        // The other formats recognized by Wine require a directory mapping.
+        0 | 1 | 3 | 6..=10 | 12 => {
+            crate::teb::set_last_error(ERROR_NONE_MAPPED);
+            return 0;
+        }
+        _ => {
+            crate::teb::set_last_error(crate::types::err::ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+    }
+    let Some((_, user)) = crate::process::initial_env_vars()
+        .into_iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case("USERNAME"))
+    else {
+        crate::teb::set_last_error(ERROR_NONE_MAPPED);
+        return 0;
+    };
+    let computer = crate::config::app_config().computer_name;
+    write_sam_name(&computer, &user, buffer, size, wide)
+}
+
+pub unsafe extern "win64" fn GetUserNameExA(format: u32, buffer: *mut u8, size: *mut u32) -> u8 {
+    get_user_name_ex(format, buffer, size, false)
+}
+
+pub unsafe extern "win64" fn GetUserNameExW(format: u32, buffer: *mut u16, size: *mut u32) -> u8 {
+    get_user_name_ex(format, buffer.cast(), size, true)
 }
 
 #[cfg(test)]

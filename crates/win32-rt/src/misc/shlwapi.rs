@@ -1,6 +1,9 @@
 //! Wine 12.0-rc2 SHLWAPI utility functions and DLL-specific ordinal mapping.
 //! Direct forwarding entries follow dlls/shlwapi/shlwapi.spec.
 //! Stream behavior follows Wine dlls/shcore/main.c.
+//! Delay-load failure dispatch follows Wine 12.0-rc2 dlls/kernelbase/loader.c,
+//! Copyright 1993 Robert J. Amstadt, 2006 Mike McCormack,
+//! 1995, 2003, 2019 Alexandre Julliard.
 //! Copyright 2002 Jon Griffiths, 2016 Sebastian Lackner.
 //! SPDX-License-Identifier: LGPL-2.1-or-later
 
@@ -37,6 +40,81 @@ pub use super::shell32::{
 // @exports StrStrIA StrStrIW UrlEscapeA UrlEscapeW UrlUnescapeA UrlUnescapeW
 
 // Shell helper modules are re-exported here for the DLL export scanner.
+mod ui;
+pub use ui::{SHIsChildOrSelf, SHSendMessageBroadcastA, SHSendMessageBroadcastW};
+// @exports SHIsChildOrSelf SHSendMessageBroadcastA SHSendMessageBroadcastW
+
+pub(super) mod menu;
+pub use menu::GetMenuPosFromID;
+// @exports GetMenuPosFromID
+
+mod descriptor;
+mod system;
+pub(super) use system::write_dll_version;
+pub use system::{
+    DllGetVersion, MLLoadLibraryA, MLLoadLibraryW, SHDeleteOrphanKeyA, SHDeleteOrphanKeyW,
+    WhichPlatform,
+};
+// @exports DllGetVersion MLLoadLibraryA MLLoadLibraryW SHDeleteOrphanKeyA SHDeleteOrphanKeyW
+// @exports WhichPlatform
+
+mod wine_folders;
+pub use wine_folders::{
+    PathMakeSystemFolderA, PathMakeSystemFolderW, PathUnmakeSystemFolderA, PathUnmakeSystemFolderW,
+};
+// @exports PathMakeSystemFolderA PathMakeSystemFolderW PathUnmakeSystemFolderA PathUnmakeSystemFolderW
+
+pub(super) mod assoc;
+pub use assoc::{
+    AssocCreate, AssocQueryKeyA, AssocQueryKeyW, AssocQueryStringA,
+    AssocQueryStringByKeyA, AssocQueryStringByKeyW, AssocQueryStringW,
+};
+// @exports AssocCreate AssocQueryKeyA AssocQueryKeyW AssocQueryStringA
+// @exports AssocQueryStringByKeyA AssocQueryStringByKeyW AssocQueryStringW
+
+mod wine_bag;
+pub use wine_bag::SHGetViewStatePropertyBag;
+// @exports SHGetViewStatePropertyBag
+
+mod wine_perceived;
+pub use wine_perceived::AssocGetPerceivedType;
+// @exports AssocGetPerceivedType
+
+mod wine_palette;
+pub use wine_palette::{SHCreateShellPalette, SHGetInverseCMAP};
+// @exports SHCreateShellPalette SHGetInverseCMAP
+
+pub(in crate::misc) mod wine_complete;
+pub use wine_complete::SHAutoComplete;
+// @exports SHAutoComplete
+
+mod wine_msgbox;
+pub use wine_msgbox::{SHMessageBoxCheckA, SHMessageBoxCheckW, ShellMessageBoxA, ShellMessageBoxW};
+// @exports SHMessageBoxCheckA SHMessageBoxCheckW ShellMessageBoxA ShellMessageBoxW
+
+mod wine_strings;
+pub use wine_strings::{
+    ColorAdjustLuma, GetAcceptLanguagesA, GetAcceptLanguagesW, IsCharSpaceA, IsCharSpaceW,
+    SHFormatDateTimeA, SHFormatDateTimeW, SHLoadIndirectString, UrlFixupW, wnsprintfA, wnsprintfW,
+    wvnsprintfA, wvnsprintfW,
+};
+// @exports ColorAdjustLuma GetAcceptLanguagesA GetAcceptLanguagesW IsCharSpaceA IsCharSpaceW
+// @exports SHFormatDateTimeA SHFormatDateTimeW SHLoadIndirectString UrlFixupW wnsprintfA wnsprintfW
+// @exports wvnsprintfA wvnsprintfW
+
+mod wine_reg_bag;
+mod wine_shell_key;
+mod wine_alloc;
+mod wine_blocks;
+mod wine_com;
+pub use wine_com::{
+    ConnectToConnectionPoint, IStream_ReadPidl, IStream_WritePidl, IUnknown_GetWindow, QISearch,
+    SHAllocShared, SHCreateStreamWrapper,
+    SHFreeShared, SHLockShared, SHSkipJunction, SHUnlockShared,
+};
+// @exports ConnectToConnectionPoint IUnknown_GetWindow QISearch SHAllocShared SHCreateStreamWrapper
+// @exports IStream_ReadPidl IStream_WritePidl SHFreeShared SHLockShared SHSkipJunction SHUnlockShared
+
 mod canonical;
 pub use canonical::{UrlCanonicalizeA, UrlCanonicalizeW};
 // @exports UrlCanonicalizeA UrlCanonicalizeW
@@ -163,20 +241,42 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (4, "PathFileExistsDefExtW"),
     (5, "PathFindOnPathExA"),
     (6, "PathFindOnPathExW"),
+    (7, "SHAllocShared"),
+    (8, "SHLockShared"),
+    (9, "SHUnlockShared"),
+    (10, "SHFreeShared"),
+    (11, "#11"),
     (12, "SHCreateMemStream"),
+    (13, "#13"),
+    (14, "GetAcceptLanguagesA"),
+    (15, "GetAcceptLanguagesW"),
     (16, "SHCreateThread"),
+    (17, "#17"),
+    (18, "#18"),
+    (19, "#19"),
+    (20, "#20"),
+    (21, "#21"),
+    (22, "#22"),
     (23, "SHStringFromGUIDA"),
     (24, "SHStringFromGUIDW"),
     (25, "IsCharAlphaWrapW"),
     (26, "IsCharUpperWrapW"),
     (27, "IsCharLowerWrapW"),
     (28, "IsCharAlphaNumericWrapW"),
+    (29, "IsCharSpaceW"),
+    (30, "#30"),
+    (31, "#31"),
+    (32, "#32"),
+    (33, "#33"),
+    (34, "#34"),
+    (35, "#35"),
     (36, "AppendMenuWrapW"),
     (37, "CallWindowProcWrapW"),
     (38, "CharLowerWrapW"),
     (39, "CharLowerBuffWrapW"),
     (40, "CharNextWrapW"),
     (41, "CharPrevWrapW"),
+    (42, "#42"),
     (43, "CharUpperWrapW"),
     (44, "CharUpperBuffWrapW"),
     (45, "CompareStringWrapW"),
@@ -196,6 +296,8 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (59, "DialogBoxParamWrapW"),
     (60, "DispatchMessageWrapW"),
     (61, "DrawTextWrapW"),
+    (62, "#62"),
+    (63, "#63"),
     (64, "EnumResourceNamesWrapW"),
     (65, "FindFirstFileWrapW"),
     (66, "FindResourceWrapW"),
@@ -240,8 +342,10 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (105, "LoadLibraryExWrapW"),
     (106, "LoadMenuWrapW"),
     (107, "LoadStringWrapW"),
+    (108, "#108"),
     (109, "ModifyMenuWrapW"),
     (110, "GetCharWidth32WrapW"),
+    (111, "#111"),
     (112, "CopyFileWrapW"),
     (113, "MoveFileWrapW"),
     (114, "OemToCharWrapW"),
@@ -288,24 +392,96 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (157, "StrCmpICA"),
     (158, "StrCmpICW"),
     (159, "CompareStringAltW"),
+    (160, "#160"),
+    (161, "#161"),
     (162, "SHTruncateString"),
+    (163, "#163"),
+    (164, "#164"),
+    (165, "#165"),
+    (166, "#166"),
+    (168, "ConnectToConnectionPoint"),
     (169, "IUnknown_AtomicRelease"),
     (170, "PathSkipLeadingSlashesA"),
+    (171, "#171"),
+    (172, "IUnknown_GetWindow"),
+    (173, "#173"),
     (174, "IUnknown_SetSite"),
+    (175, "#175"),
     (176, "IUnknown_QueryService"),
+    (178, "#178"),
+    (179, "#179"),
+    (180, "#180"),
+    (181, "#181"),
+    (182, "#182"),
+    (183, "#183"),
     (184, "IStream_Read"),
+    (185, "SHMessageBoxCheckA"),
+    (186, "#186"),
+    (187, "#187"),
+    (188, "#188"),
+    (189, "#189"),
+    (190, "#190"),
+    (191, "SHMessageBoxCheckW"),
+    (192, "#192"),
+    (193, "#193"),
+    (194, "#194"),
+    (195, "#195"),
+    (197, "#197"),
+    (198, "#198"),
     (199, "IUnknown_Set"),
     (203, "SHStripMneumonicA"),
+    (204, "SHIsChildOrSelf"),
+    (205, "#205"),
+    (206, "#206"),
+    (208, "#208"),
+    (209, "#209"),
+    (210, "#210"),
+    (211, "#211"),
     (212, "IStream_Write"),
     (213, "IStream_Reset"),
     (214, "IStream_Size"),
     (215, "SHAnsiToUnicode"),
+    (216, "#216"),
     (217, "SHUnicodeToAnsi"),
+    (218, "#218"),
+    (219, "QISearch"),
+    (221, "#221"),
+    (222, "#222"),
+    (223, "#223"),
+    (224, "#224"),
     (225, "SHStripMneumonicW"),
+    (236, "#236"),
+    (237, "#237"),
+    (238, "#238"),
+    (239, "#239"),
+    (240, "#240"),
+    (250, "#250"),
     (256, "IUnknown_GetSite"),
+    (257, "#257"),
+    (260, "#260"),
+    (263, "#263"),
+    (265, "#265"),
+    (266, "#266"),
+    (267, "#267"),
+    (268, "#268"),
     (269, "GUIDFromStringA"),
     (270, "GUIDFromStringW"),
+    (271, "#271"),
+    (276, "WhichPlatform"),
+    (278, "#278"),
+    (279, "#279"),
     (280, "SHRegGetIntW"),
+    (281, "#281"),
+    (282, "#282"),
+    (284, "#284"),
+    (285, "#285"),
+    (286, "#286"),
+    (287, "#287"),
+    (289, "#289"),
+    (291, "#291"),
+    (292, "#292"),
+    (294, "#294"),
+    (295, "#295"),
     (298, "WritePrivateProfileStringWrapW"),
     (299, "ExtTextOutWrapW"),
     (300, "CreateFontWrapW"),
@@ -315,58 +491,174 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (305, "CreateMutexWrapW"),
     (306, "ExpandEnvironmentStringsWrapW"),
     (307, "CreateSemaphoreWrapW"),
+    (308, "#308"),
     (309, "LoadLibraryWrapW"),
     (310, "GetTimeFormatWrapW"),
     (311, "GetDateFormatWrapW"),
     (312, "GetPrivateProfileStringWrapW"),
+    (313, "#313"),
     (314, "RegisterClassExWrapW"),
     (315, "GetClassInfoExWrapW"),
+    (318, "#318"),
     (319, "FindWindowExWrapW"),
+    (320, "#320"),
+    (321, "#321"),
+    (322, "#322"),
+    (323, "#323"),
+    (324, "#324"),
+    (325, "#325"),
+    (326, "#326"),
+    (327, "#327"),
+    (328, "#328"),
+    (329, "#329"),
+    (330, "#330"),
+    (331, "#331"),
+    (332, "#332"),
+    (334, "#334"),
+    (336, "#336"),
+    (337, "#337"),
     (338, "SetFileAttributesWrapW"),
     (339, "GetNumberFormatWrapW"),
     (340, "MessageBoxWrapW"),
     (341, "FindNextFileWrapW"),
+    (342, "#342"),
     (343, "SHRegGetCLSIDKeyA"),
     (344, "SHRegGetCLSIDKeyW"),
     (345, "SHAnsiToAnsi"),
     (346, "SHUnicodeToUnicode"),
     (347, "RegDeleteValueWrapW"),
+    (350, "#350"),
+    (351, "#351"),
+    (352, "#352"),
+    (353, "SHFormatDateTimeA"),
+    (354, "SHFormatDateTimeW"),
+    (355, "#355"),
+    (356, "#356"),
+    (357, "#357"),
+    (358, "#358"),
     (359, "OpenEventWrapW"),
     (360, "RemoveDirectoryWrapW"),
     (361, "GetShortPathNameWrapW"),
     (362, "GetUserNameWrapW"),
+    (363, "#363"),
+    (364, "#364"),
+    (365, "#365"),
     (366, "RegEnumValueWrapW"),
     (367, "WritePrivateProfileStructWrapW"),
     (368, "GetPrivateProfileStructWrapW"),
     (369, "CreateProcessWrapW"),
+    (370, "#370"),
+    (371, "#371"),
+    (372, "#372"),
+    (373, "#373"),
     (376, "MLGetUILanguage"),
+    (377, "MLLoadLibraryA"),
+    (378, "MLLoadLibraryW"),
+    (388, "ShellMessageBoxW"),
+    (389, "#389"),
+    (390, "#390"),
+    (391, "#391"),
     (392, "EndDialogWrap"),
     (393, "CreateDialogIndirectParamWrapW"),
+    (394, "#394"),
     (399, "StrCpyNXA"),
     (400, "StrCpyNXW"),
+    (401, "#401"),
+    (402, "#402"),
+    (403, "#403"),
+    (404, "#404"),
+    (405, "#405"),
+    (406, "#406"),
+    (413, "#413"),
+    (418, "MLFreeLibrary"),
+    (422, "#422"),
+    (423, "#423"),
+    (424, "#424"),
     (425, "DeleteMenuWrap"),
     (426, "DestroyMenuWrap"),
+    (432, "SHSendMessageBroadcastA"),
+    (433, "SHSendMessageBroadcastW"),
     (434, "SendMessageTimeoutWrapW"),
     (435, "CLSIDFromProgIDWrap"),
     (436, "CLSIDFromStringWrap"),
     (437, "IsOS"),
+    (439, "#439"),
+    (440, "#440"),
+    (441, "#441"),
     (442, "GetEnvironmentVariableWrapW"),
     (443, "SHGetSystemWindowsDirectoryA"),
     (444, "SHGetSystemWindowsDirectoryW"),
     (445, "PathFileExistsAndAttributesA"),
     (446, "PathFileExistsAndAttributesW"),
+    (448, "#448"),
     (455, "PathIsValidCharA"),
     (456, "PathIsValidCharW"),
     (457, "GetLongPathNameWrapW"),
     (458, "GetLongPathNameWrapA"),
     (459, "SHExpandEnvironmentStringsA"),
     (460, "SHExpandEnvironmentStringsW"),
+    (462, "UrlFixupW"),
     (463, "SHExpandEnvironmentStringsForUserA"),
     (464, "SHExpandEnvironmentStringsForUserW"),
+    (471, "#471"),
+    (475, "#475"),
+    (476, "#476"),
+    (478, "#478"),
+    (479, "#479"),
     (480, "UrlCrackW"),
+    (481, "#481"),
+    (484, "#484"),
+    (487, "SHLoadIndirectString"),
     (489, "GlobalAddAtomWrapW"),
     (490, "GlobalFindAtomWrapW"),
+    (491, "#491"),
+    (496, "#496"),
+    (509, "#509"),
+    (512, "IStream_ReadPidl"),
+    (513, "IStream_WritePidl"),
+    (514, "#514"),
+    (515, "SHGetViewStatePropertyBag"),
+    (516, "#516"),
+    (517, "#517"),
+    (518, "#518"),
+    (519, "#519"),
+    (538, "#538"),
+    (542, "#542"),
+    (543, "#543"),
+    (548, "#548"),
+    (549, "#549"),
 ];
+
+// Wine 12.0-rc2 dlls/shlwapi/ordinal.c uses DWORD and WORD return
+// values in these two wrappers. Their underlying Win64 functions
+// return DWORD_PTR and BOOL respectively.
+unsafe extern "win64" fn SHGetFileInfoWrapW(
+    path: *const u16, attrs: u32, info: *mut u8, size: u32, flags: u32,
+) -> u32 {
+    super::shell32::SHGetFileInfoW(path, attrs, info, size, flags) as u32
+}
+
+unsafe extern "win64" fn VerQueryValueWrapW(
+    data: *const u8, query: *const u16, out: *mut *mut u8, len: *mut u32,
+) -> u16 {
+    super::version::VerQueryValueW(data, query, out, len) as u16
+}
+
+/// Wine shlwapi.spec forwards to kernel32, then kernelbase. Keep the
+/// original addresses in the exception record, including MAKEINTRESOURCE
+/// ordinal imports. Neither argument needs to be dereferenced here.
+pub unsafe extern "win64" fn DelayLoadFailureHook(module: *const u8, proc: *const u8) -> *const c_void {
+    const EXCEPTION_WINE_STUB: u32 = 0x8000_0100;
+    crate::unwind::raise_export_exception_with_flags(
+        DelayLoadFailureHook as *const () as usize,
+        "shlwapi.dll",
+        "DelayLoadFailureHook",
+        EXCEPTION_WINE_STUB,
+        crate::unwind::EXCEPTION_NONCONTINUABLE,
+        &[module as u64, proc as u64],
+    );
+    std::ptr::null()
+}
 
 // Wine 12.0-rc2 dlls/kernelbase/path.c handles combination and
 // canonicalization together, including URL flags and size probes.
@@ -396,6 +688,168 @@ pub unsafe extern "win64" fn SHCreateMemStream(initial: *const u8, count: u32) -
 
 #[rustfmt::skip]
 pub static EXTRA_EXPORTS: &[crate::Export] = &[
+    Export { name: "#11", ptr: Ptr(wine_com::SHMapHandle as *const ()) },
+    Export { name: "#13", ptr: Ptr(wine_com::RegisterDefaultAcceptHeaders as *const ()) },
+    Export { name: "#17", ptr: Ptr(wine_blocks::SHWriteDataBlockList as *const ()) },
+    Export { name: "#18", ptr: Ptr(wine_blocks::SHReadDataBlockList as *const ()) },
+    Export { name: "#19", ptr: Ptr(wine_blocks::SHFreeDataBlockList as *const ()) },
+    Export { name: "#20", ptr: Ptr(wine_blocks::SHAddDataBlock as *const ()) },
+    Export { name: "#21", ptr: Ptr(wine_blocks::SHRemoveDataBlock as *const ()) },
+    Export { name: "#22", ptr: Ptr(wine_blocks::SHFindDataBlock as *const ()) },
+    Export { name: "#30", ptr: Ptr(super::kernelbase::IsCharBlankW as *const ()) },
+    Export { name: "#31", ptr: Ptr(super::kernelbase::IsCharPunctW as *const ()) },
+    Export { name: "#32", ptr: Ptr(super::kernelbase::IsCharCntrlW as *const ()) },
+    Export { name: "#33", ptr: Ptr(super::kernelbase::IsCharDigitW as *const ()) },
+    Export { name: "#34", ptr: Ptr(super::kernelbase::IsCharXDigitW as *const ()) },
+    Export { name: "#35", ptr: Ptr(wine_strings::GetStringType3ExW as *const ()) },
+    // Wine 12 shlwapi.spec lists only the source, but winebuild/parser.c
+    // and spec32.c emit a PE forward string without any argument wrapper.
+    // The destination CharToOemW(LPCWSTR, LPSTR) receives both RCX and RDX.
+    Export { name: "#42", ptr: Ptr(crate::user32::misc::CharToOemW as *const ()) },
+    Export { name: "#62", ptr: Ptr(super::gdi32::EnumFontFamiliesW as *const ()) },
+    Export { name: "#63", ptr: Ptr(super::gdi32::EnumFontFamiliesExW as *const ()) },
+    Export { name: "#108", ptr: Ptr(crate::user32::misc::MessageBoxIndirectW as *const ()) },
+    Export { name: "#111", ptr: Ptr(super::gdi32::GetCharacterPlacementW as *const ()) },
+    Export { name: "#160", ptr: Ptr(wine_strings::SHAboutInfoA as *const ()) },
+    Export { name: "#161", ptr: Ptr(wine_strings::SHAboutInfoW as *const ()) },
+    Export { name: "#163", ptr: Ptr(wine_com::IUnknown_QueryStatus as *const ()) },
+    Export { name: "#164", ptr: Ptr(wine_com::IUnknown_Exec as *const ()) },
+    Export { name: "#165", ptr: Ptr(ui::SHSetWindowBits as *const ()) },
+    Export { name: "#166", ptr: Ptr(wine_com::SHIsEmptyStream as *const ()) },
+    Export { name: "#171", ptr: Ptr(wine_com::SHIsSameObject as *const ()) },
+    Export { name: "#173", ptr: Ptr(wine_com::IUnknown_SetOwner as *const ()) },
+    Export { name: "#175", ptr: Ptr(wine_com::IUnknown_GetClassID as *const ()) },
+    Export { name: "#178", ptr: Ptr(ui::SHPropagateMessage as *const ()) },
+    Export { name: "#179", ptr: Ptr(GetMenuPosFromID as *const ()) },
+    Export { name: "#180", ptr: Ptr(menu::SHRemoveAllSubMenus as *const ()) },
+    Export { name: "#181", ptr: Ptr(menu::SHEnableMenuItem as *const ()) },
+    Export { name: "#182", ptr: Ptr(menu::SHCheckMenuItem as *const ()) },
+    Export { name: "#183", ptr: Ptr(ui::SHRegisterClassA as *const ()) },
+    Export { name: "#186", ptr: Ptr(wine_com::SHSimulateDrop as *const ()) },
+    Export { name: "#187", ptr: Ptr(wine_com::SHLoadFromPropertyBag as *const ()) },
+    Export { name: "#188", ptr: Ptr(wine_com::IUnknown_TranslateAcceleratorOCS as *const ()) },
+    Export { name: "#189", ptr: Ptr(wine_com::IUnknown_OnFocusOCS as *const ()) },
+    Export { name: "#190", ptr: Ptr(wine_com::IUnknown_HandleIRestrict as *const ()) },
+    Export { name: "#192", ptr: Ptr(menu::SHGetMenuFromID as *const ()) },
+    Export { name: "#193", ptr: Ptr(ui::SHGetCurColorRes as *const ()) },
+    Export { name: "#194", ptr: Ptr(ui::SHWaitForSendMessageThread as *const ()) },
+    Export { name: "#195", ptr: Ptr(super::shell32::SHIsExpandableFolder as *const ()) },
+    Export { name: "#197", ptr: Ptr(ui::SHFillRectClr as *const ()) },
+    Export { name: "#198", ptr: Ptr(ui::SHSearchMapInt as *const ()) },
+    Export { name: "#205", ptr: Ptr(system::SHGetValueGoodBootA as *const ()) },
+    Export { name: "#206", ptr: Ptr(system::SHGetValueGoodBootW as *const ()) },
+    Export { name: "#208", ptr: Ptr(wine_alloc::FDSA_Initialize as *const ()) },
+    Export { name: "#209", ptr: Ptr(wine_alloc::FDSA_Destroy as *const ()) },
+    Export { name: "#210", ptr: Ptr(wine_alloc::FDSA_InsertItem as *const ()) },
+    Export { name: "#211", ptr: Ptr(wine_alloc::FDSA_DeleteItem as *const ()) },
+    Export { name: "#216", ptr: Ptr(wine_strings::SHAnsiToUnicodeCP as *const ()) },
+    Export { name: "#218", ptr: Ptr(wine_strings::SHUnicodeToAnsiCP as *const ()) },
+    Export { name: "#221", ptr: Ptr(ui::SHRemoveDefaultDialogFont as *const ()) },
+    Export { name: "#222", ptr: Ptr(wine_alloc::SHGlobalCounterCreate as *const ()) },
+    Export { name: "#223", ptr: Ptr(wine_alloc::SHGlobalCounterGetValue as *const ()) },
+    Export { name: "#224", ptr: Ptr(wine_alloc::SHGlobalCounterIncrement as *const ()) },
+    Export { name: "#236", ptr: Ptr(assoc::SHPinDllOfCLSID as *const ()) },
+    Export { name: "#237", ptr: Ptr(ui::SHRegisterClassW as *const ()) },
+    Export { name: "#238", ptr: Ptr(ui::SHUnregisterClassesA as *const ()) },
+    Export { name: "#239", ptr: Ptr(ui::SHUnregisterClassesW as *const ()) },
+    Export { name: "#240", ptr: Ptr(ui::SHDefWindowProc as *const ()) },
+    Export { name: "#250", ptr: Ptr(wine_alloc::GetPerfTime as *const ()) },
+    Export { name: "#257", ptr: Ptr(ui::SHCreateWorkerWindowA as *const ()) },
+    Export { name: "#260", ptr: Ptr(wine_alloc::SHQueueUserWorkItem as *const ()) },
+    Export { name: "#263", ptr: Ptr(wine_alloc::SHSetTimerQueueTimer as *const ()) },
+    Export { name: "#265", ptr: Ptr(wine_alloc::SHCancelTimerQueueTimer as *const ()) },
+    Export { name: "#266", ptr: Ptr(super::shell32::SHRestrictionLookup as *const ()) },
+    Export { name: "#267", ptr: Ptr(wine_com::SHWeakQueryInterface as *const ()) },
+    Export { name: "#268", ptr: Ptr(wine_com::SHWeakReleaseInterface as *const ()) },
+    Export { name: "#271", ptr: Ptr(super::shell32::SHGetRestriction as *const ()) },
+    Export { name: "#278", ptr: Ptr(ui::SHCreateWorkerWindowW as *const ()) },
+    Export { name: "#279", ptr: Ptr(wine_com::SHInvokeDefaultCommand as *const ()) },
+    Export { name: "#281", ptr: Ptr(wine_com::SHPackDispParamsV as *const ()) },
+    Export { name: "#282", ptr: Ptr(wine_com::SHPackDispParams as *const ()) },
+    Export { name: "#284", ptr: Ptr(wine_com::IConnectionPoint_SimpleInvoke as *const ()) },
+    Export { name: "#285", ptr: Ptr(wine_com::IConnectionPoint_OnChanged as *const ()) },
+    Export { name: "#286", ptr: Ptr(wine_com::IUnknown_CPContainerInvokeParam as *const ()) },
+    Export { name: "#287", ptr: Ptr(wine_com::IUnknown_CPContainerOnChanged as *const ()) },
+    Export { name: "#289", ptr: Ptr(super::winmm::PlaySoundW as *const ()) },
+    Export { name: "#291", ptr: Ptr(wine_msgbox::SHMessageBoxCheckExA as *const ()) },
+    Export { name: "#292", ptr: Ptr(wine_msgbox::SHMessageBoxCheckExW as *const ()) },
+    Export { name: "#294", ptr: Ptr(system::SHGetIniStringW as *const ()) },
+    Export { name: "#295", ptr: Ptr(crate::kernel32::profile::WritePrivateProfileStringW as *const ()) },
+    Export { name: "#308", ptr: Ptr(crate::kernel32::memory::IsBadStringPtrW as *const ()) },
+    Export { name: "#313", ptr: Ptr(SHGetFileInfoWrapW as *const ()) },
+    Export { name: "#318", ptr: Ptr(super::shell32::DragQueryFileW as *const ()) },
+    Export { name: "#320", ptr: Ptr(wine_strings::RegisterMIMETypeForExtensionA as *const ()) },
+    Export { name: "#321", ptr: Ptr(wine_strings::RegisterMIMETypeForExtensionW as *const ()) },
+    Export { name: "#322", ptr: Ptr(wine_strings::UnregisterMIMETypeForExtensionA as *const ()) },
+    Export { name: "#323", ptr: Ptr(wine_strings::UnregisterMIMETypeForExtensionW as *const ()) },
+    Export { name: "#324", ptr: Ptr(wine_strings::RegisterExtensionForMIMETypeA as *const ()) },
+    Export { name: "#325", ptr: Ptr(wine_strings::RegisterExtensionForMIMETypeW as *const ()) },
+    Export { name: "#326", ptr: Ptr(wine_strings::UnregisterExtensionForMIMETypeA as *const ()) },
+    Export { name: "#327", ptr: Ptr(wine_strings::UnregisterExtensionForMIMETypeW as *const ()) },
+    Export { name: "#328", ptr: Ptr(wine_strings::GetMIMETypeSubKeyA as *const ()) },
+    Export { name: "#329", ptr: Ptr(wine_strings::GetMIMETypeSubKeyW as *const ()) },
+    Export { name: "#330", ptr: Ptr(wine_strings::MIME_GetExtensionA as *const ()) },
+    Export { name: "#331", ptr: Ptr(wine_strings::MIME_GetExtensionW as *const ()) },
+    Export { name: "#332", ptr: Ptr(crate::user32::misc::CallMsgFilterW as *const ()) },
+    Export { name: "#334", ptr: Ptr(super::shell32::SHGetPathFromIDListW as *const ()) },
+    Export { name: "#336", ptr: Ptr(super::shell32::SHFileOperationW as *const ()) },
+    Export { name: "#337", ptr: Ptr(crate::user32::cursor::PrivateExtractIconExW as *const ()) },
+    Export { name: "#342", ptr: Ptr(wine_alloc::SHInterlockedCompareExchange as *const ()) },
+    Export { name: "#350", ptr: Ptr(super::version::GetFileVersionInfoSizeW as *const ()) },
+    Export { name: "#351", ptr: Ptr(super::version::GetFileVersionInfoW as *const ()) },
+    Export { name: "#352", ptr: Ptr(VerQueryValueWrapW as *const ()) },
+    Export { name: "#355", ptr: Ptr(wine_com::IUnknown_EnableModeless as *const ()) },
+    Export { name: "#356", ptr: Ptr(wine_alloc::CreateAllAccessSecurityAttributes as *const ()) },
+    Export { name: "#357", ptr: Ptr(super::shell32::SHGetNewLinkInfoW as *const ()) },
+    Export { name: "#358", ptr: Ptr(super::shell32::SHDefExtractIconW as *const ()) },
+    Export { name: "#363", ptr: Ptr(wine_com::SHInvokeCommand as *const ()) },
+    Export { name: "#364", ptr: Ptr(wine_strings::DoesStringRoundTripA as *const ()) },
+    Export { name: "#365", ptr: Ptr(wine_strings::DoesStringRoundTripW as *const ()) },
+    Export { name: "#370", ptr: Ptr(super::shell32::ExtractIconW as *const ()) },
+    Export { name: "#371", ptr: Ptr(crate::user32::dde::DdeInitializeW as *const ()) },
+    Export { name: "#372", ptr: Ptr(crate::user32::dde::DdeCreateStringHandleW as *const ()) },
+    Export { name: "#373", ptr: Ptr(crate::user32::dde::DdeQueryStringW as *const ()) },
+    Export { name: "#389", ptr: Ptr(super::comdlg32::GetSaveFileNameW as *const ()) },
+    Export { name: "#390", ptr: Ptr(super::mpr::WNetRestoreConnectionW as *const ()) },
+    Export { name: "#391", ptr: Ptr(super::mpr::WNetGetLastErrorW as *const ()) },
+    Export { name: "#394", ptr: Ptr(super::shell32::SHChangeNotify as *const ()) },
+    Export { name: "#401", ptr: Ptr(super::comdlg32::PageSetupDlgW as *const ()) },
+    Export { name: "#402", ptr: Ptr(super::comdlg32::PrintDlgW as *const ()) },
+    Export { name: "#403", ptr: Ptr(super::comdlg32::GetOpenFileNameW as *const ()) },
+    Export { name: "#404", ptr: Ptr(wine_com::IShellFolder_EnumObjects as *const ()) },
+    Export { name: "#405", ptr: Ptr(wine_strings::MLBuildResURLA as *const ()) },
+    Export { name: "#406", ptr: Ptr(wine_strings::MLBuildResURLW as *const ()) },
+    Export { name: "#413", ptr: Ptr(wine_strings::SHGetMachineInfo as *const ()) },
+    Export { name: "#422", ptr: Ptr(wine_alloc::SHGlobalCounterCreateNamedA as *const ()) },
+    Export { name: "#423", ptr: Ptr(wine_alloc::SHGlobalCounterCreateNamedW as *const ()) },
+    Export { name: "#424", ptr: Ptr(wine_alloc::SHGlobalCounterDecrement as *const ()) },
+    Export { name: "#439", ptr: Ptr(wine_strings::SHLoadRegUIStringW as *const ()) },
+    Export { name: "#440", ptr: Ptr(wine_strings::SHGetWebFolderFilePathA as *const ()) },
+    Export { name: "#441", ptr: Ptr(wine_strings::SHGetWebFolderFilePathW as *const ()) },
+    Export { name: "#448", ptr: Ptr(wine_strings::FixSlashesAndColonW as *const ()) },
+    Export { name: "#471", ptr: Ptr(wine_reg_bag::SHCreatePropertyBagOnRegKey as *const ()) },
+    Export { name: "#475", ptr: Ptr(descriptor::GetShellSecurityDescriptor as *const ()) },
+    Export { name: "#476", ptr: Ptr(wine_com::SHGetObjectCompatFlags as *const ()) },
+    Export { name: "#478", ptr: Ptr(wine_com::IUnknown_TranslateAcceleratorIO as *const ()) },
+    Export { name: "#479", ptr: Ptr(wine_com::IUnknown_UIActivateIO as *const ()) },
+    Export { name: "#481", ptr: Ptr(wine_com::IUnknown_HasFocusIO as *const ()) },
+    Export { name: "#484", ptr: Ptr(wine_com::IUnknown_QueryServiceExec as *const ()) },
+    Export { name: "#491", ptr: Ptr(wine_shell_key::SHGetShellKey as *const ()) },
+    Export { name: "#496", ptr: Ptr(wine_com::SHPropertyBag_ReadLONG as *const ()) },
+    Export { name: "#509", ptr: Ptr(wine_com::IUnknown_OnFocusChangeIS as *const ()) },
+    Export { name: "#514", ptr: Ptr(wine_com::IUnknown_ProfferService as *const ()) },
+    Export { name: "#516", ptr: Ptr(wine_shell_key::SKGetValueW as *const ()) },
+    Export { name: "#517", ptr: Ptr(wine_shell_key::SKSetValueW as *const ()) },
+    Export { name: "#518", ptr: Ptr(wine_shell_key::SKDeleteValueW as *const ()) },
+    Export { name: "#519", ptr: Ptr(wine_shell_key::SKAllocValueW as *const ()) },
+    Export { name: "#538", ptr: Ptr(wine_com::IUnknown_QueryServiceForWebBrowserApp as *const ()) },
+    Export { name: "#542", ptr: Ptr(wine_strings::GetUIVersion as *const ()) },
+    Export { name: "#543", ptr: Ptr(super::gdi32::CreateColorSpaceW as *const ()) },
+    Export { name: "#548", ptr: Ptr(wine_palette::SHAreIconsEqual as *const ()) },
+    Export { name: "#549", ptr: Ptr(super::ole32::CoCreateInstance as *const ()) },
+    Export { name: "IsInternetESCEnabled", ptr: Ptr(super::urlmon::IsInternetESCEnabledLocal as *const ()) },
+    Export { name: "MLFreeLibrary", ptr: Ptr(crate::kernel32::module::FreeLibrary as *const ()) },
+    Export { name: "_SHGetInstanceExplorer", ptr: Ptr(super::shcore::GetProcessReference as *const ()) },
     // Direct Wine 12.0-rc2 shlwapi.spec forwards to the corresponding native exports.
     Export { name: "IsCharAlphaWrapW", ptr: Ptr(crate::user32::misc::IsCharAlphaW as *const ()) },
     Export { name: "IsCharUpperWrapW", ptr: Ptr(crate::user32::misc::IsCharUpperW as *const ()) },
@@ -622,6 +1076,18 @@ mod tests {
     use crate::types::S_OK;
 
     #[test]
+    fn delay_load_failure_has_no_replacement_for_a_native_caller() {
+        assert_eq!(
+            crate::lookup("shlwapi.dll", "DelayLoadFailureHook"),
+            Some(DelayLoadFailureHook as *const ())
+        );
+        let module = b"missing.dll\0".as_ptr();
+        for proc in [b"MissingExport\0".as_ptr(), 0xefff as *const u8, std::ptr::null()] {
+            assert!(unsafe { DelayLoadFailureHook(module, proc) }.is_null());
+        }
+    }
+
+    #[test]
     fn wine_ordinals_resolve_to_the_expected_functions() {
         for (dll, entries) in [
             ("shlwapi.dll", ORDINALS),
@@ -630,6 +1096,12 @@ mod tests {
             let mut seen = std::collections::HashSet::new();
             for &(ordinal, name) in entries {
                 assert!(seen.insert(ordinal), "duplicate {dll} ordinal {ordinal}");
+                if name.starts_with('#') {
+                    assert_eq!(name, format!("#{ordinal}"));
+                    assert!(crate::lookup(dll, name).is_none(), "leaked private {dll}!{name}");
+                    assert!(crate::lookup_ordinal(dll, ordinal).is_some(), "missing {dll}!{name}");
+                    continue;
+                }
                 let expected =
                     crate::lookup(dll, name).unwrap_or_else(|| panic!("missing {dll}!{name}"));
                 assert_eq!(
@@ -651,6 +1123,34 @@ mod tests {
             crate::lookup("shell32.dll", "StrNCmpIW"),
             Some(StrCmpNIW as *const ())
         );
+    }
+
+    #[test]
+    fn anonymous_color_space_forward_uses_gdi_handles_and_wide_layout() {
+        use crate::misc::gdi32;
+        let create: unsafe extern "win64" fn(*const u8) -> usize = gdi32::CreateColorSpaceW;
+        assert_eq!(crate::lookup_ordinal("shlwapi", 543), Some(create as *const ()));
+        assert_eq!(crate::lookup("gdi32", "CreateColorSpaceW"), Some(create as *const ()));
+        for name in ["#543", "CreateColorSpaceWrapW", "CreateColorSpaceW"] {
+            assert!(crate::lookup("shlwapi", name).is_none());
+        }
+        unsafe {
+            let mut input = [0u8; 590];
+            let p = input.as_mut_ptr().add(1);
+            assert_eq!(create(p), 0);
+            // Win64 LOGCOLORSPACEW: PSOC, version, size, sRGB, LCS_GM_IMAGES.
+            p.cast::<[u32; 5]>().write_unaligned([
+                u32::from_be_bytes(*b"PSOC"), 0x400, 588, u32::from_be_bytes(*b"sRGB"), 4,
+            ]);
+            let handle = create(p);
+            assert_ne!(handle, 0);
+            let mut result = [0xcc; 590];
+            assert_ne!(gdi32::GetLogColorSpaceW(handle, result.as_mut_ptr().add(1), 588), 0);
+            assert_eq!(&result[1..589], &input[1..589]);
+            assert_eq!((result[0], result[589]), (0xcc, 0xcc));
+            assert_ne!(gdi32::DeleteColorSpace(handle), 0);
+            assert_eq!(gdi32::DeleteColorSpace(handle), 0);
+        }
     }
 
     #[test]
@@ -678,6 +1178,87 @@ mod tests {
             }
             assert_eq!(buf, [b'a', b'b', b'c', 0, 0xcc]);
         }
+    }
+
+    #[test]
+    fn private_user_and_gdi_forwarders_follow_destination_abis() {
+        let entry = |slot, dll, name| {
+            let addr = crate::lookup_ordinal("shlwapi.dll", slot).unwrap();
+            assert_eq!(crate::lookup(dll, name), Some(addr));
+            addr
+        };
+        unsafe {
+            let oem: unsafe extern "win64" fn(*const u16, *mut u8) -> i32 =
+                std::mem::transmute(entry(42, "user32.dll", "CharToOemW"));
+            let prompt: unsafe extern "win64" fn(*const u8) -> i32 =
+                std::mem::transmute(entry(108, "user32.dll", "MessageBoxIndirectW"));
+            let place: unsafe extern "win64" fn(usize, *const u16, i32, i32, *mut u8, u32) -> u32 =
+                std::mem::transmute(entry(111, "gdi32.dll", "GetCharacterPlacementW"));
+            let text = to_wide_z("AB");
+            let mut dest = [0xa5u8; 5];
+            assert_eq!(oem(text.as_ptr(), std::ptr::null_mut()), 0);
+            assert_ne!(oem(text.as_ptr(), dest.as_mut_ptr().add(1)), 0);
+            assert_eq!(dest, [0xa5, b'A', b'B', 0, 0xa5]);
+            assert_eq!(prompt(std::ptr::null()), 0);
+            let dc = crate::misc::gdi32::CreateCompatibleDC(0);
+            assert_ne!(dc, 0);
+            let mut raw = [0u8; 66];
+            let p = raw.as_mut_ptr().add(1);
+            p.cast::<u32>().write_unaligned(64);
+            let mut order = [u32::MAX; 3];
+            p.add(16).cast::<*mut u32>().write_unaligned(order.as_mut_ptr());
+            p.add(56).cast::<u32>().write_unaligned(2);
+            let extent = place(dc, text.as_ptr(), 2, 0, p, 0);
+            assert_ne!(extent, 0);
+            assert_eq!(order, [0, 1, u32::MAX]);
+            assert_eq!(p.add(56).cast::<[u32; 2]>().read_unaligned(), [2, 2]);
+            assert_eq!((raw[0], raw[65]), (0, 0));
+            assert_ne!(crate::misc::gdi32::DeleteDC(dc), 0);
+        }
+        for name in ["CharToOemWrapW", "MessageBoxIndirectWrapW", "GetCharacterPlacementWrapW"] {
+            assert!(crate::lookup("shlwapi.dll", name).is_none());
+        }
+    }
+
+    #[test]
+    fn private_dde_ordinals_share_the_user32_instance_and_string_table() {
+        use crate::user32::dde;
+        let _serial = crate::user32::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe extern "win64" fn idle(
+            _ty: u32, _fmt: u32, _conv: usize, _one: usize, _two: usize, _data: usize,
+            _first: usize, _second: usize,
+        ) -> usize {
+            0
+        }
+        let dll = "shlwapi.dll";
+        let entry = |slot, name| {
+            let addr = crate::lookup_ordinal(dll, slot).unwrap();
+            assert_eq!(Some(addr), crate::lookup("user32.dll", name));
+            addr
+        };
+        unsafe {
+            let init: unsafe extern "win64" fn(*mut u32, usize, u32, u32) -> u32 =
+                std::mem::transmute(entry(371, "DdeInitializeW"));
+            let make: unsafe extern "win64" fn(u32, *const u16, i32) -> usize =
+                std::mem::transmute(entry(372, "DdeCreateStringHandleW"));
+            let query: unsafe extern "win64" fn(u32, usize, *mut u16, u32, i32) -> u32 =
+                std::mem::transmute(entry(373, "DdeQueryStringW"));
+            let mut id = 0;
+            assert_eq!(init(&mut id, idle as *const () as usize, 0x10, 0), 0);
+            let atom = make(id, to_wide_z("Shell.Test").as_ptr(), 0);
+            assert_ne!(atom, 0);
+            let mut packed = [0x8au8; 24];
+            let dst = packed.as_mut_ptr().add(1).cast::<u16>();
+            assert_eq!(query(id, atom, dst, 11, 1200), 10);
+            assert_eq!(crate::strings::from_wide(dst), "Shell.Test");
+            assert_eq!((packed[0], packed[23]), (0x8a, 0x8a));
+            assert_ne!(dde::DdeFreeStringHandle(id, atom), 0);
+            assert_ne!(dde::DdeUninitialize(id), 0);
+        }
+        let enabled = crate::lookup(dll, "IsInternetESCEnabled").unwrap();
+        assert_eq!(crate::lookup_ordinal("urlmon.dll", 108), Some(enabled));
+        assert_eq!(crate::lookup("urlmon.dll", "#108"), None);
+        assert_eq!(enabled, crate::misc::urlmon::IsInternetESCEnabledLocal as *const ());
     }
 
     #[test]

@@ -1,4 +1,6 @@
-// Ported from Wine 12.0-rc2 dlls/odbc32/ and include/sql.h, sqlext.h, sqlucode.h (LGPL-2.1-or-later)
+// Ported from Wine 12.0-rc2 dlls/odbc32/{odbc32.spec,proxyodbc.c} and
+// include/{sql.h,sqlext.h,sqltypes.h,sqlucode.h} (LGPL-2.1-or-later).
+// Copyright 1999 Xiang Li, Corel Corporation. See THIRD_PARTY_NOTICES.md.
 //! `odbc32.dll`: ODBC 3.x Driver Manager (`SQLAllocHandle`, `SQLFreeHandle`,
 //! `SQLSetEnvAttr`, `SQLGetEnvAttr`, `SQLDriversA/W`, `SQLDataSourcesA/W`,
 //! `SQLGetDiagRecA/W`, `SQLDriverConnectA/W`, `SQLConnectA/W`, `SQLDisconnect`,
@@ -15,6 +17,35 @@ use std::sync::{Mutex, OnceLock};
 use crate::misc::odbccp32;
 use crate::misc::winsqlite3;
 use crate::strings::{read_ansi_bytes_z, read_wide_units_z};
+
+mod input;
+use input::{
+    SQL_ATTR_PARAM_BIND_OFFSET_PTR, SQL_ATTR_PARAM_BIND_TYPE, SQL_ATTR_PARAM_OPERATION_PTR,
+};
+mod descriptors;
+use descriptors::{
+    SQL_ATTR_ENABLE_AUTO_IPD, SQL_ATTR_IMP_PARAM_DESC, SQL_ATTR_IMP_ROW_DESC,
+    SQL_DESC_NUM_PREC_RADIX, SQL_DESC_PARAMETER_TYPE,
+};
+mod metadata;
+mod parameters;
+pub use parameters::SQLDescribeParam;
+// @exports SQLDescribeParam
+
+mod rowset;
+pub use rowset::SQLBulkOperations;
+use rowset::{
+    MAX_ROWSET, SQL_ATTR_RETRIEVE_DATA, SQL_ATTR_ROW_BIND_OFFSET_PTR, SQL_ATTR_ROW_BIND_TYPE,
+    SQL_ATTR_USE_BOOKMARKS, SQL_UB_VARIABLE,
+};
+// @exports SQLBulkOperations
+
+mod catalog;
+pub use catalog::*;
+// @exports SQLColumnPrivileges SQLColumnPrivilegesA SQLColumnPrivilegesW
+// @exports SQLProcedureColumns SQLProcedureColumnsA SQLProcedureColumnsW
+// @exports SQLProcedures SQLProceduresA SQLProceduresW
+// @exports SQLTablePrivileges SQLTablePrivilegesA SQLTablePrivilegesW
 
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 
@@ -74,7 +105,9 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (53, "SQLStatistics"),
     (54, "SQLTables"),
     (55, "SQLBrowseConnect"),
+    (56, "SQLColumnPrivileges"),
     (57, "SQLDataSources"),
+    (58, "SQLDescribeParam"),
     (59, "SQLExtendedFetch"),
     (60, "SQLForeignKeys"),
     (61, "SQLMoreResults"),
@@ -82,8 +115,11 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (63, "SQLNumParams"),
     (64, "SQLParamOptions"),
     (65, "SQLPrimaryKeys"),
+    (66, "SQLProcedureColumns"),
+    (67, "SQLProcedures"),
     (68, "SQLSetPos"),
     (69, "SQLSetScrollOptions"),
+    (70, "SQLTablePrivileges"),
     (71, "SQLDrivers"),
     (72, "SQLBindParameter"),
     (73, "SQLSetDescField"),
@@ -91,6 +127,9 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (75, "SQLSetEnvAttr"),
     (76, "SQLSetStmtAttr"),
     (77, "SQLAllocHandleStd"),
+    (78, "SQLBulkOperations"),
+    (84, "ODBCGetTryWaitValue"),
+    (86, "ODBCSetTryWaitValue"),
     (106, "SQLColAttributesW"),
     (107, "SQLConnectW"),
     (108, "SQLDescribeColW"),
@@ -117,10 +156,14 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (153, "SQLStatisticsW"),
     (154, "SQLTablesW"),
     (155, "SQLBrowseConnectW"),
+    (156, "SQLColumnPrivilegesW"),
     (157, "SQLDataSourcesW"),
     (160, "SQLForeignKeysW"),
     (162, "SQLNativeSqlW"),
     (165, "SQLPrimaryKeysW"),
+    (166, "SQLProcedureColumnsW"),
+    (167, "SQLProceduresW"),
+    (170, "SQLTablePrivilegesW"),
     (171, "SQLDriversW"),
     (173, "SQLSetDescFieldW"),
     (176, "SQLSetStmtAttrW"),
@@ -150,10 +193,14 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (253, "SQLStatisticsA"),
     (254, "SQLTablesA"),
     (255, "SQLBrowseConnectA"),
+    (256, "SQLColumnPrivilegesA"),
     (257, "SQLDataSourcesA"),
     (260, "SQLForeignKeysA"),
     (262, "SQLNativeSqlA"),
     (265, "SQLPrimaryKeysA"),
+    (266, "SQLProcedureColumnsA"),
+    (267, "SQLProceduresA"),
+    (270, "SQLTablePrivilegesA"),
     (271, "SQLDriversA"),
     (273, "SQLSetDescFieldA"),
     (276, "SQLSetStmtAttrA"),
@@ -172,6 +219,18 @@ pub type SQLLEN = isize;
 pub type SQLULEN = usize;
 pub type SQLHANDLE = *mut c_void;
 pub type SQLPOINTER = *mut c_void;
+
+// Windows SDK sqlext.h and the Windows ODBC32 export directory. Wine
+// 12.0-rc2's untyped #86 stub omits the C in ODBC. Keep the Windows name.
+// The setting lives in the virtual installer profile (Microsoft KB168250).
+pub unsafe extern "win64" fn ODBCGetTryWaitValue() -> u32 {
+    odbccp32::retry_wait_seconds()
+}
+
+pub unsafe extern "win64" fn ODBCSetTryWaitValue(seconds: u32) -> crate::types::BOOL {
+    odbccp32::set_retry_wait_seconds(seconds);
+    crate::types::TRUE
+}
 
 pub const SQL_SUCCESS: SQLRETURN = 0;
 pub const SQL_SUCCESS_WITH_INFO: SQLRETURN = 1;
@@ -197,6 +256,7 @@ pub const SQL_OV_ODBC2: usize = 2;
 pub const SQL_OV_ODBC3: usize = 3;
 pub const SQL_OV_ODBC3_80: usize = 380;
 
+const SQL_ATTR_METADATA_ID: SQLINTEGER = 10014;
 pub const SQL_ATTR_AUTOCOMMIT: SQLINTEGER = 102;
 pub const SQL_ATTR_LOGIN_TIMEOUT: SQLINTEGER = 103;
 pub const SQL_ATTR_ACCESS_MODE: SQLINTEGER = 101;
@@ -258,6 +318,8 @@ pub const SQL_DIAG_ROW_COUNT: SQLSMALLINT = 3;
 pub const SQL_DIAG_SQLSTATE: SQLSMALLINT = 4;
 pub const SQL_DIAG_NATIVE: SQLSMALLINT = 5;
 pub const SQL_DIAG_MESSAGE_TEXT: SQLSMALLINT = 6;
+const SQL_DIAG_ROW_NUMBER: SQLSMALLINT = -1248;
+const SQL_DIAG_COLUMN_NUMBER: SQLSMALLINT = -1247;
 
 // ---------------------------------------------------------------------------
 // Internal handle objects & diagnostics
@@ -267,6 +329,9 @@ pub const SQL_DIAG_MESSAGE_TEXT: SQLSMALLINT = 6;
 struct DiagRecord {
     sqlstate: [u8; 5],
     native_error: i32,
+    row: SQLLEN,
+    column: SQLINTEGER,
+    return_code: SQLRETURN,
     message: String,
 }
 
@@ -280,6 +345,9 @@ impl DiagRecord {
         Self {
             sqlstate: s,
             native_error: native,
+            row: -1,
+            column: -1,
+            return_code: if state.starts_with("01") { SQL_SUCCESS_WITH_INFO } else { SQL_ERROR },
             message: msg.into(),
         }
     }
@@ -301,6 +369,7 @@ struct DbcHandle {
     autocommit: bool,
     login_timeout: usize,
     access_mode: usize,
+    metadata_id: bool,
     conn_str: String,
     browse_driver: Option<String>,
     driver_name: String,
@@ -335,31 +404,60 @@ enum CellVal {
     Blob(Vec<u8>),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug, Default)]
 struct ColMeta {
     name: String,
     sql_type: SQLSMALLINT,
     col_size: SQLULEN,
+    base_column: String,
+    base_table: String,
 }
 
 struct StmtHandle {
     dbc_id: usize,
     cursor_name: String,
     prepared_sql: Option<String>,
+    prepared_columns: Option<Vec<ColMeta>>,
+    // SQLDescribeParam and SQLNumParams apply to the last direct execution
+    // too. Catalog queries have their own private markers.
+    last_direct: Option<(String, i32)>,
     pending: Option<PendingExecution>,
     get_data: Option<ColumnRead>,
     cols: Vec<ColMeta>,
     rows: Vec<Vec<CellVal>>,
     row_cursor: isize, // -1 before first row
+    rowset: rowset::Rowset,
     row_count: SQLLEN,
-    bound_cols: HashMap<u16, BoundCol>,
-    bound_params: HashMap<u16, BoundParam>,
+    batch_counts: std::collections::VecDeque<SQLLEN>,
+    automatic: [usize; 4],
+    metadata_version: u64,
     attrs: HashMap<SQLINTEGER, usize>,
     diag: Vec<DiagRecord>,
 }
 
+impl StmtHandle {
+    fn reset_cursor(&mut self) {
+        self.metadata_version = self.metadata_version.wrapping_add(1);
+        self.prepared_columns = None;
+        self.get_data = None;
+        self.rows.clear();
+        self.cols.clear();
+        self.row_cursor = -1;
+        self.rowset = rowset::Rowset::default();
+        self.row_count = -1;
+        self.batch_counts.clear();
+    }
+
+    fn error(&mut self, state: &str, message: &str) -> SQLRETURN {
+        self.diag.push(DiagRecord::new(state, 0, message));
+        SQL_ERROR
+    }
+}
+
 struct DescHandle {
     dbc_id: usize,
+    automatic: Option<descriptors::Automatic>,
+    cached_version: Option<u64>,
     data: DescriptorData,
     diag: Vec<DiagRecord>,
 }
@@ -527,7 +625,7 @@ pub unsafe extern "win64" fn SQLAllocHandle(
     input_handle: SQLHANDLE,
     output_handle: *mut SQLHANDLE,
 ) -> SQLRETURN {
-    if output_handle.is_null() {
+    if output_handle.is_null() || !metadata::writable(output_handle as usize, size_of::<SQLHANDLE>()) {
         return SQL_ERROR;
     }
     std::ptr::write_unaligned(output_handle, std::ptr::null_mut());
@@ -555,12 +653,17 @@ pub unsafe extern "win64" fn SQLAllocHandle(
                 return SQL_INVALID_HANDLE;
             };
             env.diag.clear();
+            if env.odbc_version == 0 {
+                env.diag.push(DiagRecord::new("HY010", 0, "Set the ODBC version before allocating a connection"));
+                return SQL_ERROR;
+            }
             let h = st.alloc(OdbcHandle::Dbc(DbcHandle {
                 env_id,
                 connected: false,
                 autocommit: true,
                 login_timeout: 15,
                 access_mode: 0,
+                metadata_id: false,
                 conn_str: String::new(),
                 browse_driver: None,
                 driver_name: String::new(),
@@ -576,21 +679,31 @@ pub unsafe extern "win64" fn SQLAllocHandle(
                 return SQL_INVALID_HANDLE;
             };
             dbc.diag.clear();
+            if !dbc.connected {
+                dbc.diag.push(DiagRecord::new("08003", 0, "Connection not open"));
+                return SQL_ERROR;
+            }
+            let metadata_id = usize::from(dbc.metadata_id);
             let h = st.alloc(OdbcHandle::Stmt(StmtHandle {
                 dbc_id,
                 cursor_name: String::new(),
                 prepared_sql: None,
+                prepared_columns: None,
+                last_direct: None,
                 pending: None,
                 get_data: None,
                 cols: Vec::new(),
                 rows: Vec::new(),
                 row_cursor: -1,
+                rowset: rowset::Rowset::default(),
                 row_count: -1,
-                bound_cols: HashMap::new(),
-                bound_params: HashMap::new(),
-                attrs: HashMap::new(),
+                batch_counts: std::collections::VecDeque::new(),
+                automatic: [0; 4],
+                metadata_version: 0,
+                attrs: HashMap::from([(SQL_ATTR_METADATA_ID, metadata_id)]),
                 diag: Vec::new(),
             }));
+            descriptors::allocate(&mut st, h as usize, dbc_id);
             std::ptr::write_unaligned(output_handle, h);
             SQL_SUCCESS
         }
@@ -600,8 +713,14 @@ pub unsafe extern "win64" fn SQLAllocHandle(
                 return SQL_INVALID_HANDLE;
             };
             dbc.diag.clear();
+            if !dbc.connected {
+                dbc.diag.push(DiagRecord::new("08003", 0, "Connection not open"));
+                return SQL_ERROR;
+            }
             let h = st.alloc(OdbcHandle::Desc(DescHandle {
                 dbc_id,
+                automatic: None,
+                cached_version: None,
                 data: DescriptorData::default(),
                 diag: Vec::new(),
             }));
@@ -637,6 +756,18 @@ pub unsafe extern "win64" fn SQLFreeHandle(
     if existing_type != handle_type {
         return SQL_INVALID_HANDLE;
     }
+    match st.handles.get_mut(&id) {
+        Some(OdbcHandle::Stmt(stmt)) if stmt.pending.is_some() => {
+            stmt.diag.clear();
+            return stmt.error("HY010", "Parameter input is pending");
+        }
+        Some(OdbcHandle::Dbc(dbc)) if dbc.connected => {
+            dbc.diag.clear();
+            dbc.diag.push(DiagRecord::new("HY010", 0, "Disconnect before freeing a connection"));
+            return SQL_ERROR;
+        }
+        _ => {}
+    }
     if handle_type == SQL_HANDLE_ENV {
         let has_children = st
             .handles
@@ -655,6 +786,18 @@ pub unsafe extern "win64" fn SQLFreeHandle(
         }
     }
     if handle_type == SQL_HANDLE_DESC {
+        if let Some(OdbcHandle::Desc(desc)) = st.handles.get_mut(&id) {
+            if desc.automatic.is_some() {
+                desc.diag.clear();
+                return desc_error(desc, "HY017", "Cannot free an automatic descriptor");
+            }
+        }
+        if descriptors::pending(&st, id) {
+            if let Some(OdbcHandle::Desc(desc)) = st.handles.get_mut(&id) {
+                desc.diag.clear();
+                return desc_error(desc, "HY010", "Descriptor has pending parameter input");
+            }
+        }
         // Revert every referencing statement to its implicit descriptor.
         for item in st.handles.values_mut() {
             if let OdbcHandle::Stmt(stmt) = item {
@@ -667,6 +810,11 @@ pub unsafe extern "win64" fn SQLFreeHandle(
         }
     }
     let removed = st.handles.remove(&id);
+    if let Some(OdbcHandle::Stmt(stmt)) = &removed {
+        for descriptor in stmt.automatic {
+            st.handles.remove(&descriptor);
+        }
+    }
     if let Some(OdbcHandle::Dbc(dbc)) = removed {
         st.handles.retain(|_, v| match v {
             OdbcHandle::Stmt(stmt) => stmt.dbc_id != id,
@@ -710,19 +858,25 @@ pub unsafe extern "win64" fn SQLFreeStmt(
 ) -> SQLRETURN {
     match option {
         SQL_DROP => SQLFreeHandle(SQL_HANDLE_STMT, hstmt),
-        SQL_CLOSE => SQLCloseCursor(hstmt),
+        SQL_CLOSE => close_cursor(hstmt, false),
         SQL_UNBIND => {
             let mut st = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
             let Some(OdbcHandle::Stmt(s)) = st.handles.get_mut(&(hstmt as usize)) else {
                 return SQL_INVALID_HANDLE;
             };
-            if let Some(id) = s.attrs.get(&SQL_ATTR_APP_ROW_DESC).copied().filter(|id| *id != 0) {
-                if let Some(OdbcHandle::Desc(desc)) = st.handles.get_mut(&id) {
-                    desc.data.records.clear();
-                }
-            } else {
-                s.bound_cols.clear();
+            s.diag.clear();
+            if s.pending.is_some() {
+                return s.error("HY010", "Parameter input is pending");
             }
+            // SQL_UNBIND resets SQL_DESC_COUNT, which excludes bookmark 0.
+            let id = s.active(SQL_ATTR_APP_ROW_DESC);
+            if let Err(rc) = descriptors::check_binding(&mut st, hstmt as usize, id) {
+                return rc;
+            }
+            let Some(OdbcHandle::Desc(desc)) = st.handles.get_mut(&id) else {
+                return SQL_INVALID_HANDLE;
+            };
+            desc.data.records.clear();
             SQL_SUCCESS
         }
         SQL_RESET_PARAMS => {
@@ -730,17 +884,24 @@ pub unsafe extern "win64" fn SQLFreeStmt(
             let Some(OdbcHandle::Stmt(s)) = st.handles.get_mut(&(hstmt as usize)) else {
                 return SQL_INVALID_HANDLE;
             };
-            s.pending = None;
-            if let Some(id) = s.attrs.get(&SQL_ATTR_APP_PARAM_DESC).copied().filter(|id| *id != 0) {
-                if let Some(OdbcHandle::Desc(desc)) = st.handles.get_mut(&id) {
-                    desc.data.records.clear();
-                }
-            } else {
-                s.bound_params.clear();
+            s.diag.clear();
+            if s.pending.is_some() {
+                return s.error("HY010", "Parameter input is pending");
+            }
+            let apd = s.active(SQL_ATTR_APP_PARAM_DESC);
+            let ipd = s.active(SQL_ATTR_IMP_PARAM_DESC);
+            if let Err(rc) = descriptors::check_binding(&mut st, hstmt as usize, apd) {
+                return rc;
+            }
+            for id in [apd, ipd] {
+                let Some(OdbcHandle::Desc(desc)) = st.handles.get_mut(&id) else {
+                    return SQL_INVALID_HANDLE;
+                };
+                desc.data.records.clear();
             }
             SQL_SUCCESS
         }
-        _ => SQL_ERROR,
+        _ => statement_error(hstmt, "HY092", "Invalid SQLFreeStmt option"),
     }
 }
 
@@ -857,9 +1018,18 @@ struct DescRecord {
     length_ptr: usize,
     indicator_ptr: usize,
     name: String,
+    base_column: String,
+    base_table: String,
+    parameter_type: i16,
+    radix: i32,
+    suspended: bool,
 }
 
 impl DescRecord {
+    fn bound(&self) -> bool {
+        !self.suspended && (self.data_ptr != 0 || self.indicator_ptr != 0 || self.length_ptr != 0)
+    }
+
     fn concise_type(&self) -> i16 {
         match (self.data_type, self.subtype) {
             (9, 1..=3) => 90 + self.subtype,
@@ -880,6 +1050,8 @@ impl DescRecord {
 #[derive(Clone, Default)]
 struct DescriptorData {
     records: Vec<DescRecord>,
+    bookmark: Option<DescRecord>, // record zero is outside SQL_DESC_COUNT
+    array_size: usize, // zero-initialized descriptors default to one row
     bind_offset_ptr: usize,
     bind_type: usize,
     array_status_ptr: usize,
@@ -888,64 +1060,61 @@ struct DescriptorData {
 
 impl DescriptorData {
     fn resize(&mut self, count: usize) {
-        self.records.resize_with(count, DescRecord::default);
+        self.records.resize_with(count, DescRecord::application);
+    }
+
+    fn record(&self, number: usize) -> Option<&DescRecord> {
+        if number == 0 {
+            self.bookmark.as_ref()
+        } else {
+            self.records.get(number - 1)
+        }
     }
 
     fn record_mut(&mut self, number: usize) -> &mut DescRecord {
+        if number == 0 {
+            return self.bookmark.get_or_insert_with(DescRecord::application);
+        }
         if self.records.len() < number {
             self.resize(number);
         }
         &mut self.records[number - 1]
     }
 
-    // With a single-row rowset the bind stride is unused, but the application
-    // can redirect all bound buffers by changing the shared offset at runtime.
-    unsafe fn adjusted(&self, pointer: usize) -> usize {
-        if pointer == 0 || self.bind_offset_ptr == 0 {
-            return pointer;
-        }
-        let offset = (self.bind_offset_ptr as *const usize).read_unaligned();
-        pointer.wrapping_add(offset)
-    }
-
-    unsafe fn bound_rows(&self) -> HashMap<u16, BoundCol> {
-        self.records
+    fn bound_rows(&self) -> HashMap<u16, BoundCol> {
+        self.bookmark
             .iter()
-            .enumerate()
-            .filter_map(|(i, rec)| {
-                if rec.data_ptr == 0 {
-                    return None;
-                }
-                Some((
-                    (i + 1) as u16,
-                    BoundCol {
-                        target_type: rec.concise_type(),
-                        target_ptr: self.adjusted(rec.data_ptr),
-                        buf_len: rec.octets,
-                        ind_ptr: self.adjusted(rec.indicator_ptr),
-                        len_ptr: self.adjusted(rec.length_ptr),
-                    },
-                ))
+            .map(|rec| (0, rec))
+            .chain(self.records.iter().enumerate().map(|(i, rec)| ((i + 1) as u16, rec)))
+            .filter(|(_, rec)| rec.bound())
+            .map(|(number, rec)| {
+                (number, BoundCol {
+                    target_type: rec.concise_type(),
+                    target_ptr: rec.data_ptr,
+                    buf_len: rec.octets,
+                    ind_ptr: rec.indicator_ptr,
+                    len_ptr: rec.length_ptr,
+                })
             })
             .collect()
     }
 
-    unsafe fn bound_parameters(&self) -> HashMap<u16, BoundParam> {
+    fn bound_parameters(&self) -> HashMap<u16, BoundParam> {
         self.records
             .iter()
             .enumerate()
             .filter_map(|(i, rec)| {
-                if rec.data_ptr == 0 && rec.indicator_ptr == 0 && rec.length_ptr == 0 {
+                if !rec.bound() {
                     return None;
                 }
                 Some((
                     (i + 1) as u16,
                     BoundParam {
                         value_type: rec.concise_type(),
-                        param_ptr: self.adjusted(rec.data_ptr),
+                        param_ptr: rec.data_ptr,
                         buf_len: rec.octets,
-                        ind_ptr: self.adjusted(rec.indicator_ptr),
-                        len_ptr: self.adjusted(rec.length_ptr),
+                        ind_ptr: rec.indicator_ptr,
+                        len_ptr: rec.length_ptr,
                     },
                 ))
             })
@@ -953,15 +1122,11 @@ impl DescriptorData {
     }
 }
 
-fn attached_descriptor(state: &OdbcState, hstmt: SQLHANDLE, attribute: i32) -> Option<usize> {
+fn descriptor_data(state: &OdbcState, hstmt: SQLHANDLE, attribute: i32) -> Option<&DescriptorData> {
     let OdbcHandle::Stmt(stmt) = state.handles.get(&(hstmt as usize))? else {
         return None;
     };
-    stmt.attrs.get(&attribute).copied().filter(|id| *id != 0)
-}
-
-fn descriptor_data(state: &OdbcState, hstmt: SQLHANDLE, attribute: i32) -> Option<&DescriptorData> {
-    let id = attached_descriptor(state, hstmt, attribute)?;
+    let id = stmt.active(attribute);
     let OdbcHandle::Desc(desc) = state.handles.get(&id)? else {
         return None;
     };
@@ -975,14 +1140,30 @@ fn desc_error(desc: &mut DescHandle, state: &str, message: &str) -> SQLRETURN {
 
 pub unsafe extern "win64" fn SQLCopyDesc(source: SQLHANDLE, target: SQLHANDLE) -> SQLRETURN {
     let mut state = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(OdbcHandle::Desc(src)) = state.handles.get(&(source as usize)) else {
+    if !matches!(state.handles.get(&(target as usize)), Some(OdbcHandle::Desc(_))) {
         return SQL_INVALID_HANDLE;
+    }
+    let src = match descriptors::access(&mut state, source as usize, 0, Some(SQL_DESC_COUNT), false) {
+        Ok(d) => d,
+        Err(rc) => {
+            // SQLCopyDesc diagnostics belong to the target descriptor.
+            if rc != SQL_INVALID_HANDLE && source != target {
+                let messages = match state.handles.get_mut(&(source as usize)) {
+                    Some(OdbcHandle::Desc(d)) => std::mem::take(&mut d.diag),
+                    _ => return SQL_INVALID_HANDLE,
+                };
+                if let Some(OdbcHandle::Desc(d)) = state.handles.get_mut(&(target as usize)) {
+                    d.diag = messages;
+                }
+            }
+            return rc;
+        }
     };
     let data = src.data.clone();
-    let Some(OdbcHandle::Desc(dst)) = state.handles.get_mut(&(target as usize)) else {
-        return SQL_INVALID_HANDLE;
+    let dst = match descriptors::access(&mut state, target as usize, 0, Some(SQL_DESC_COUNT), true) {
+        Ok(d) => d,
+        Err(rc) => return rc,
     };
-    dst.diag.clear();
     dst.data = data;
     SQL_SUCCESS
 }
@@ -1000,11 +1181,11 @@ pub unsafe extern "win64" fn SQLSetDescRec(
     indicator: *mut SQLLEN,
 ) -> SQLRETURN {
     let mut state = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(OdbcHandle::Desc(desc)) = state.handles.get_mut(&(descriptor as usize)) else {
-        return SQL_INVALID_HANDLE;
+    let desc = match descriptors::access(&mut state, descriptor as usize, number, None, true) {
+        Ok(d) => d,
+        Err(rc) => return rc,
     };
-    desc.diag.clear();
-    if number <= 0 {
+    if number < 0 {
         return desc_error(desc, "07009", "Invalid descriptor index");
     }
     if length < 0 {
@@ -1025,6 +1206,7 @@ pub unsafe extern "win64" fn SQLSetDescRec(
     rec.octets = length;
     rec.precision = precision;
     rec.scale = scale;
+    rec.suspended = false;
     rec.data_ptr = data as usize;
     rec.length_ptr = length_ptr as usize;
     rec.indicator_ptr = indicator as usize;
@@ -1046,19 +1228,26 @@ unsafe fn get_descriptor_record(
     wide: bool,
 ) -> SQLRETURN {
     let mut state = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(OdbcHandle::Desc(desc)) = state.handles.get_mut(&(descriptor as usize)) else {
-        return SQL_INVALID_HANDLE;
+    let desc = match descriptors::access(&mut state, descriptor as usize, number, None, false) {
+        Ok(d) => d,
+        Err(rc) => return rc,
     };
-    desc.diag.clear();
-    if number <= 0 {
+    if number < 0 {
         return desc_error(desc, "07009", "Invalid descriptor index");
     }
     if capacity < 0 {
         return desc_error(desc, "HY090", "Invalid name buffer length");
     }
-    let Some(rec) = desc.data.records.get(number as usize - 1) else {
+    let Some(rec) = desc.data.record(number as usize) else {
         return SQL_NO_DATA;
     };
+    if !metadata::writable(name as usize, capacity as usize * if wide { 2 } else { 1 })
+        || !metadata::writable(length as usize, size_of::<SQLLEN>())
+        || [name_len, data_type, subtype, precision, scale, nullable].iter()
+            .any(|&out| !metadata::writable(out as usize, size_of::<SQLSMALLINT>()))
+    {
+        return desc_error(desc, "HY009", "Inaccessible descriptor record output");
+    }
     let (truncated, count) = if wide {
         write_sql_str_w(&rec.name, name.cast(), capacity as i32)
     } else {
@@ -1073,7 +1262,7 @@ unsafe fn get_descriptor_record(
         (subtype, rec.subtype),
         (precision, rec.precision),
         (scale, rec.scale),
-        (nullable, SQL_NULLABLE_UNKNOWN),
+        (nullable, if number == 0 { 0 } else { SQL_NULLABLE_UNKNOWN }),
     ] {
         if !out.is_null() {
             out.write_unaligned(value);
@@ -1098,75 +1287,11 @@ unsafe fn get_descriptor_field(
     wide: bool,
 ) -> SQLRETURN {
     let mut state = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(OdbcHandle::Desc(desc)) = state.handles.get_mut(&(descriptor as usize)) else {
-        return SQL_INVALID_HANDLE;
+    let desc = match descriptors::access(&mut state, descriptor as usize, number, Some(field), false) {
+        Ok(d) => d,
+        Err(rc) => return rc,
     };
-    desc.diag.clear();
-    let data = &desc.data;
-    if output.is_null() && field != SQL_DESC_NAME {
-        return desc_error(desc, "HY009", "Null descriptor output");
-    }
-    match field {
-        SQL_DESC_COUNT => output
-            .cast::<i16>()
-            .write_unaligned(data.records.len() as i16),
-        SQL_DESC_ALLOC_TYPE => output.cast::<i16>().write_unaligned(2), // SQL_DESC_ALLOC_USER
-        SQL_DESC_ARRAY_SIZE => output.cast::<usize>().write_unaligned(1),
-        SQL_DESC_ARRAY_STATUS_PTR => output
-            .cast::<usize>()
-            .write_unaligned(data.array_status_ptr),
-        SQL_DESC_BIND_OFFSET_PTR => output.cast::<usize>().write_unaligned(data.bind_offset_ptr),
-        SQL_DESC_BIND_TYPE => output.cast::<usize>().write_unaligned(data.bind_type),
-        SQL_DESC_ROWS_PROCESSED_PTR => output
-            .cast::<usize>()
-            .write_unaligned(data.rows_processed_ptr),
-        _ if number <= 0 => return desc_error(desc, "07009", "Invalid descriptor index"),
-        _ => {
-            let Some(rec) = data.records.get(number as usize - 1) else {
-                return SQL_NO_DATA;
-            };
-            match field {
-                SQL_DESC_NAME => {
-                    if capacity < 0 {
-                        return desc_error(desc, "HY090", "Invalid name buffer length");
-                    }
-                    let (truncated, bytes) = if wide {
-                        let (tr, n) = write_sql_str_w(&rec.name, output.cast(), capacity / 2);
-                        (tr, n * 2)
-                    } else {
-                        write_sql_str_a(&rec.name, output.cast(), capacity)
-                    };
-                    if !length.is_null() {
-                        length.write_unaligned(bytes as i32);
-                    }
-                    if truncated && !output.is_null() {
-                        desc.diag
-                            .push(DiagRecord::new("01004", 0, "Descriptor name truncated"));
-                        return SQL_SUCCESS_WITH_INFO;
-                    }
-                }
-                SQL_DESC_LENGTH => output.cast::<usize>().write_unaligned(rec.length),
-                SQL_DESC_OCTET_LENGTH => output.cast::<isize>().write_unaligned(rec.octets),
-                SQL_DESC_OCTET_LENGTH_PTR => output.cast::<usize>().write_unaligned(rec.length_ptr),
-                SQL_DESC_INDICATOR_PTR => output.cast::<usize>().write_unaligned(rec.indicator_ptr),
-                SQL_DESC_DATA_PTR => output.cast::<usize>().write_unaligned(rec.data_ptr),
-                _ => {
-                    let value = match field {
-                        SQL_DESC_TYPE => rec.data_type,
-                        SQL_DESC_CONCISE_TYPE => rec.concise_type(),
-                        SQL_DESC_PRECISION => rec.precision,
-                        SQL_DESC_SCALE => rec.scale,
-                        SQL_DESC_DATETIME_INTERVAL_CODE => rec.subtype,
-                        SQL_DESC_NULLABLE => SQL_NULLABLE_UNKNOWN,
-                        SQL_DESC_UNNAMED => i16::from(rec.name.is_empty()),
-                        _ => return desc_error(desc, "HY091", "Invalid descriptor field"),
-                    };
-                    output.cast::<i16>().write_unaligned(value);
-                }
-            }
-        }
-    }
-    SQL_SUCCESS
+    descriptors::get(desc, number, field, output, capacity, length, wide)
 }
 
 unsafe fn set_descriptor_field(
@@ -1178,18 +1303,16 @@ unsafe fn set_descriptor_field(
     wide: bool,
 ) -> SQLRETURN {
     let mut state = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(OdbcHandle::Desc(desc)) = state.handles.get_mut(&(descriptor as usize)) else {
-        return SQL_INVALID_HANDLE;
+    let desc = match descriptors::access(&mut state, descriptor as usize, number, Some(field), true) {
+        Ok(d) => d,
+        Err(rc) => return rc,
     };
-    desc.diag.clear();
     let raw = value as usize;
     match field {
         SQL_DESC_COUNT if raw <= i16::MAX as usize => desc.data.resize(raw),
         SQL_DESC_COUNT => return desc_error(desc, "HY024", "Invalid descriptor count"),
-        SQL_DESC_ARRAY_SIZE if raw == 1 => (),
-        SQL_DESC_ARRAY_SIZE => {
-            return desc_error(desc, "HYC00", "Only one-row descriptors are supported")
-        }
+        SQL_DESC_ARRAY_SIZE if (1..=MAX_ROWSET).contains(&raw) => desc.data.array_size = raw,
+        SQL_DESC_ARRAY_SIZE => return desc_error(desc, "HY024", "Invalid descriptor array size"),
         SQL_DESC_ARRAY_STATUS_PTR => desc.data.array_status_ptr = raw,
         SQL_DESC_BIND_OFFSET_PTR => desc.data.bind_offset_ptr = raw,
         SQL_DESC_BIND_TYPE => desc.data.bind_type = raw,
@@ -1197,31 +1320,22 @@ unsafe fn set_descriptor_field(
         SQL_DESC_ALLOC_TYPE | SQL_DESC_NULLABLE => {
             return desc_error(desc, "HY091", "Read-only descriptor field")
         }
-        _ if number <= 0 => return desc_error(desc, "07009", "Invalid descriptor index"),
+        _ if number < 0 => return desc_error(desc, "07009", "Invalid descriptor index"),
         _ => {
             // Validate before expanding SQL_DESC_COUNT on a failed update.
             let mut rec = desc
                 .data
-                .records
-                .get(number as usize - 1)
+                .record(number as usize)
                 .cloned()
-                .unwrap_or_default();
+                .unwrap_or_else(DescRecord::application);
             match field {
                 SQL_DESC_NAME => {
-                    if value.is_null() {
-                        return desc_error(desc, "HY009", "Null name pointer");
-                    }
-                    if bytes != SQL_NTS && (bytes < 0 || bytes > 65534 || (wide && bytes % 2 != 0))
-                    {
-                        return desc_error(desc, "HY090", "Invalid name length");
-                    }
-                    rec.name = if wide {
-                        read_sql_str_w(
-                            value.cast(),
-                            if bytes == SQL_NTS { SQL_NTS } else { bytes / 2 },
-                        )
-                    } else {
-                        read_sql_str_a(value.cast(), bytes)
+                    rec.name = match descriptors::read_name(value.cast(), bytes, wide) {
+                        Ok(name) => name,
+                        Err(diag) => {
+                            desc.diag.push(diag);
+                            return SQL_ERROR;
+                        }
                     };
                     if rec.name.len() > i16::MAX as usize {
                         return desc_error(desc, "HY090", "Descriptor name too long");
@@ -1230,6 +1344,9 @@ unsafe fn set_descriptor_field(
                 SQL_DESC_UNNAMED if raw == 1 => rec.name.clear(),
                 SQL_DESC_UNNAMED => return desc_error(desc, "HY024", "Invalid name setting"),
                 SQL_DESC_DATA_PTR => rec.data_ptr = raw,
+                SQL_DESC_PARAMETER_TYPE if matches!(raw, 1 | 2) => rec.parameter_type = raw as i16,
+                SQL_DESC_PARAMETER_TYPE => return desc_error(desc, "HY105", "Invalid parameter type"),
+                SQL_DESC_NUM_PREC_RADIX => rec.radix = raw as i32,
                 SQL_DESC_INDICATOR_PTR => rec.indicator_ptr = raw,
                 SQL_DESC_OCTET_LENGTH_PTR => rec.length_ptr = raw,
                 SQL_DESC_LENGTH => rec.length = raw,
@@ -1241,6 +1358,19 @@ unsafe fn set_descriptor_field(
                 SQL_DESC_SCALE => rec.scale = raw as i16,
                 SQL_DESC_DATETIME_INTERVAL_CODE => rec.subtype = raw as i16,
                 _ => return desc_error(desc, "HY091", "Invalid descriptor field"),
+            }
+            // Changing a type or a size invalidates the old data binding.
+            // Deferred pointers can be assigned in any order.
+            match field {
+                SQL_DESC_DATA_PTR | SQL_DESC_OCTET_LENGTH_PTR | SQL_DESC_INDICATOR_PTR => {
+                    rec.suspended = false;
+                }
+                SQL_DESC_NAME | SQL_DESC_UNNAMED => {}
+                _ if rec.bound() => {
+                    rec.data_ptr = 0;
+                    rec.suspended = true;
+                }
+                _ => {}
             }
             *desc.data.record_mut(number as usize) = rec;
         }
@@ -1416,7 +1546,8 @@ pub unsafe extern "win64" fn SQLSetConnectAttr(
         }
         SQL_ATTR_LOGIN_TIMEOUT if v <= u32::MAX as usize => dbc.login_timeout = v,
         SQL_ATTR_ACCESS_MODE if v <= 1 => dbc.access_mode = v,
-        SQL_ATTR_ACCESS_MODE | SQL_ATTR_LOGIN_TIMEOUT | SQL_ATTR_AUTOCOMMIT => {
+        SQL_ATTR_METADATA_ID if v <= 1 => dbc.metadata_id = v == 1,
+        SQL_ATTR_ACCESS_MODE | SQL_ATTR_LOGIN_TIMEOUT | SQL_ATTR_AUTOCOMMIT | SQL_ATTR_METADATA_ID => {
             dbc.diag.push(DiagRecord::new("HY024", 0, "Invalid attribute value"));
             return SQL_ERROR;
         }
@@ -1462,6 +1593,7 @@ pub unsafe extern "win64" fn SQLGetConnectAttr(
         SQL_ATTR_AUTOCOMMIT => u32::from(dbc.autocommit),
         SQL_ATTR_LOGIN_TIMEOUT => dbc.login_timeout as u32,
         SQL_ATTR_ACCESS_MODE => dbc.access_mode as u32,
+        SQL_ATTR_METADATA_ID => u32::from(dbc.metadata_id),
         SQL_ATTR_CONNECTION_DEAD => u32::from(!dbc.connected),
         _ => {
             dbc.diag.push(DiagRecord::new("HY092", 0, "Unsupported connection attribute"));
@@ -1508,33 +1640,77 @@ pub unsafe extern "win64" fn SQLSetStmtAttr(
         return SQL_INVALID_HANDLE;
     };
     stmt.diag.clear();
-    if matches!(attribute, SQL_ATTR_APP_ROW_DESC | SQL_ATTR_APP_PARAM_DESC) && !value.is_null() {
-        let owner = stmt.dbc_id;
-        let valid = matches!(st.handles.get(&(value as usize)),
-            Some(OdbcHandle::Desc(desc)) if desc.dbc_id == owner);
-        if !valid {
-            if let Some(OdbcHandle::Stmt(stmt)) = st.handles.get_mut(&(hstmt as usize)) {
-                stmt.diag.push(DiagRecord::new("HY024", 0, "Invalid application descriptor"));
-            }
-            return SQL_ERROR;
-        }
+    if stmt.pending.is_some() {
+        return stmt.error("HY010", "Parameter input is pending");
     }
-    let Some(OdbcHandle::Stmt(stmt)) = st.handles.get_mut(&(hstmt as usize)) else {
-        return SQL_INVALID_HANDLE;
-    };
+    if (SQL_ATTR_APP_ROW_DESC..=SQL_ATTR_IMP_PARAM_DESC).contains(&attribute) {
+        return descriptors::assign(&mut st, hstmt as usize, attribute, value as usize);
+    }
+    if let Err(code) = descriptors::valid_attribute(attribute) {
+        return stmt.error(code, "Unsupported statement attribute");
+    }
+    if attribute == SQL_ROW_NUMBER {
+        return stmt.error("HY092", "Read-only statement attribute");
+    }
+    if attribute == SQL_ATTR_ENABLE_AUTO_IPD && !value.is_null() {
+        return stmt.error("HYC00", "Automatic parameter metadata is not supported");
+    }
+    if attribute == SQL_ATTR_METADATA_ID && value as usize > 1 {
+        stmt.diag.push(DiagRecord::new("HY024", 0, "Invalid metadata identifier flag"));
+        return SQL_ERROR;
+    }
     if (attribute == SQL_ATTR_CURSOR_TYPE && !matches!(value as usize, 0 | 3))
         || (attribute == SQL_ATTR_CONCURRENCY && value as usize != 1)
-        || (attribute == SQL_ATTR_PARAMSET_SIZE && value as usize != 1)
     {
-        stmt.diag.push(DiagRecord::new("HYC00", 0, "Unsupported cursor or parameter array option"));
+        stmt.diag.push(DiagRecord::new("HYC00", 0, "Unsupported cursor option"));
         return SQL_ERROR;
     }
-    if matches!(attribute, SQL_ROWSET_SIZE | SQL_ATTR_ROW_ARRAY_SIZE) && value as usize != 1 {
-        stmt.diag.push(DiagRecord::new("HYC00", 0, "Only single-row fetches are supported"));
-        return SQL_ERROR;
+    let mut raw = value as usize;
+    if attribute == SQL_ATTR_PARAMSET_SIZE && !(1..=MAX_ROWSET).contains(&raw) {
+        return stmt.error("HY024", "Invalid parameter set size");
     }
-    stmt.attrs.insert(attribute, value as usize);
-    SQL_SUCCESS
+    if attribute == SQL_ATTR_RETRIEVE_DATA && raw > 1 {
+        return stmt.error("HY024", "Invalid retrieve data mode");
+    }
+    if attribute == SQL_ATTR_USE_BOOKMARKS {
+        if !stmt.cols.is_empty() {
+            return stmt.error("24000", "Cannot change bookmark mode with an open cursor");
+        }
+        if stmt.prepared_sql.is_some() {
+            return stmt.error("HY011", "Set bookmark mode before preparing a statement");
+        }
+        if !matches!(raw, 0 | SQL_UB_VARIABLE) {
+            return stmt.error("HYC00", "Only variable-length bookmarks are supported");
+        }
+        if raw != 0 && stmt.attrs.get(&SQL_ATTR_CURSOR_TYPE) == Some(&0) {
+            return stmt.error("HYC00", "Bookmarks require a static cursor");
+        }
+    }
+    if attribute == SQL_ATTR_CURSOR_TYPE && raw == 0 && stmt.bookmarks_enabled() {
+        return stmt.error("HYC00", "Bookmarks require a static cursor");
+    }
+    let mut rc = SQL_SUCCESS;
+    if matches!(attribute, SQL_ROWSET_SIZE | SQL_ATTR_ROW_ARRAY_SIZE) && raw == 0 {
+        return stmt.error("HY024", "Invalid row array size");
+    }
+    if matches!(attribute, SQL_ROWSET_SIZE | SQL_ATTR_ROW_ARRAY_SIZE) && raw > MAX_ROWSET {
+        stmt.diag.push(DiagRecord::new("01S02", 0, "Row array size reduced to driver limit"));
+        rc = SQL_SUCCESS_WITH_INFO;
+        raw = MAX_ROWSET;
+    }
+    if let Some((role, field)) = descriptors::header_for(attribute) {
+        let id = stmt.active(role);
+        if let Err(rc) = descriptors::check_binding(&mut st, hstmt as usize, id) {
+            return rc;
+        }
+        let Some(OdbcHandle::Desc(desc)) = st.handles.get_mut(&id) else {
+            return SQL_INVALID_HANDLE;
+        };
+        desc.data.set_header(field, raw);
+        return rc;
+    }
+    stmt.attrs.insert(attribute, raw);
+    rc
 }
 
 pub unsafe extern "win64" fn SQLSetStmtAttrA(
@@ -1559,7 +1735,7 @@ pub unsafe extern "win64" fn SQLGetStmtAttr(
     hstmt: SQLHANDLE,
     attribute: SQLINTEGER,
     value: SQLPOINTER,
-    _buf_len: SQLINTEGER,
+    buf_len: SQLINTEGER,
     str_len_ptr: *mut SQLINTEGER,
 ) -> SQLRETURN {
     let mut st = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
@@ -1567,8 +1743,18 @@ pub unsafe extern "win64" fn SQLGetStmtAttr(
         return SQL_INVALID_HANDLE;
     };
     stmt.diag.clear();
+    if stmt.pending.is_some() {
+        return stmt.error("HY010", "Parameter input is pending");
+    }
+    if let Err(code) = descriptors::valid_attribute(attribute) {
+        return stmt.error(code, "Unsupported statement attribute");
+    }
     let v = match attribute {
-        SQL_ROWSET_SIZE | SQL_ATTR_ROW_ARRAY_SIZE | SQL_ATTR_PARAMSET_SIZE | SQL_ATTR_CONCURRENCY => 1,
+        SQL_ATTR_CONCURRENCY => 1,
+        SQL_ROWSET_SIZE | SQL_ATTR_RETRIEVE_DATA => {
+            stmt.attrs.get(&attribute).copied().unwrap_or(1)
+        }
+        SQL_ATTR_APP_ROW_DESC..=SQL_ATTR_IMP_PARAM_DESC => stmt.active(attribute),
         SQL_ATTR_CURSOR_TYPE => stmt.attrs.get(&attribute).copied().unwrap_or(3),
         SQL_ROW_NUMBER if (stmt.row_cursor as usize) < stmt.rows.len() => stmt.row_cursor as usize + 1,
         SQL_ROW_NUMBER => {
@@ -1577,7 +1763,23 @@ pub unsafe extern "win64" fn SQLGetStmtAttr(
         }
         _ => stmt.attrs.get(&attribute).copied().unwrap_or(0),
     };
-    let scalar = matches!(attribute, SQL_ATTR_CURSOR_TYPE | SQL_ATTR_CONCURRENCY);
+    let v = if let Some((role, field)) = descriptors::header_for(attribute) {
+        let Some(data) = descriptor_data(&st, hstmt, role) else { return SQL_INVALID_HANDLE; };
+        data.header(field)
+    } else {
+        v
+    };
+    // ODBC 64-bit uses SQLULEN for these options. Also honor explicit
+    // four-byte buffers from clients using a legacy SQLUINTEGER.
+    let scalar = buf_len == 4
+        && matches!(attribute, SQL_ATTR_CURSOR_TYPE | SQL_ATTR_CONCURRENCY | SQL_ATTR_METADATA_ID);
+    let width = if scalar { 4 } else { size_of::<usize>() };
+    if !metadata::writable(value as usize, width) || !metadata::writable(str_len_ptr as usize, 4) {
+        let Some(OdbcHandle::Stmt(stmt)) = st.handles.get_mut(&(hstmt as usize)) else {
+            return SQL_INVALID_HANDLE;
+        };
+        return stmt.error("HY009", "Inaccessible statement attribute output");
+    }
     if !value.is_null() {
         if scalar {
             value.cast::<u32>().write_unaligned(v as u32);
@@ -1586,7 +1788,7 @@ pub unsafe extern "win64" fn SQLGetStmtAttr(
         }
     }
     if !str_len_ptr.is_null() {
-        str_len_ptr.write_unaligned(if scalar { 4 } else { size_of::<usize>() as SQLINTEGER });
+        str_len_ptr.write_unaligned(width as SQLINTEGER);
     }
     SQL_SUCCESS
 }
@@ -1974,7 +2176,7 @@ pub unsafe extern "win64" fn SQLGetDiagField(
         }
         SQL_DIAG_RETURNCODE => {
             if !diag_info_ptr.is_null() {
-                let rc = if obj.diag().is_empty() { SQL_SUCCESS } else { SQL_ERROR };
+                let rc = obj.diag().first().map_or(SQL_SUCCESS, |diag| diag.return_code);
                 std::ptr::write_unaligned(diag_info_ptr as *mut SQLRETURN, rc);
             }
             SQL_SUCCESS
@@ -1986,6 +2188,22 @@ pub unsafe extern "win64" fn SQLGetDiagField(
             };
             if !diag_info_ptr.is_null() {
                 std::ptr::write_unaligned(diag_info_ptr as *mut SQLLEN, rc);
+            }
+            SQL_SUCCESS
+        }
+        SQL_DIAG_ROW_NUMBER | SQL_DIAG_COLUMN_NUMBER => {
+            if handle_type != SQL_HANDLE_STMT || rec_number < 1 {
+                return SQL_ERROR;
+            }
+            let Some(diag) = obj.diag().get(rec_number as usize - 1) else {
+                return SQL_NO_DATA;
+            };
+            if !diag_info_ptr.is_null() {
+                if diag_id == SQL_DIAG_ROW_NUMBER {
+                    diag_info_ptr.cast::<SQLLEN>().write_unaligned(diag.row);
+                } else {
+                    diag_info_ptr.cast::<SQLINTEGER>().write_unaligned(diag.column);
+                }
             }
             SQL_SUCCESS
         }
@@ -2558,12 +2776,27 @@ pub unsafe extern "win64" fn SQLDisconnect(hdbc: SQLHANDLE) -> SQLRETURN {
         dbc.diag.push(DiagRecord::new("08003", 0, "Connection not open"));
         return SQL_ERROR;
     }
-    dbc.connected = false;
-    let raw_db = std::mem::replace(&mut dbc.sqlite_db, 0);
-    drop(st);
-    if raw_db != 0 {
-        winsqlite3::sqlite3_close(raw_db as *mut c_void);
+    let db = dbc.sqlite_db as *mut c_void;
+    if !db.is_null() {
+        if winsqlite3::sqlite3_get_autocommit(db) == 0 {
+            dbc.diag.push(DiagRecord::new("25000", 0, "Transaction is still active"));
+            return SQL_ERROR;
+        }
+        let rc = winsqlite3::sqlite3_close(db);
+        if rc != winsqlite3::SQLITE_OK {
+            dbc.diag.push(database_error(db, "HY000", rc));
+            return SQL_ERROR;
+        }
     }
+    dbc.connected = false;
+    dbc.sqlite_db = 0;
+    // SQLDisconnect frees child statements and explicit descriptors. No
+    // cursor, bookmark or guest binding may survive a later reconnection.
+    st.handles.retain(|_, child| match child {
+        OdbcHandle::Stmt(stmt) => stmt.dbc_id != hdbc as usize,
+        OdbcHandle::Desc(desc) => desc.dbc_id != hdbc as usize,
+        _ => true,
+    });
     SQL_SUCCESS
 }
 
@@ -2653,107 +2886,6 @@ unsafe fn transaction_sql(db: *mut c_void, command: &CStr) -> Result<(), DiagRec
     }
 }
 
-unsafe fn bind_local(native: *mut c_void, idx: i32, param: &BoundParam) -> Result<i32, DiagRecord> {
-    let ind = param.indicator();
-    if ind == SQL_NULL_DATA {
-        return Ok(winsqlite3::sqlite3_bind_null(native, idx));
-    }
-    if param.param_ptr == 0 {
-        return Err(DiagRecord::new("HY009", 0, "Null parameter pointer"));
-    }
-    if ind < 0 && ind != SQL_NTS as SQLLEN {
-        return Err(DiagRecord::new(
-            "HYC00",
-            0,
-            "Unsupported parameter indicator",
-        ));
-    }
-    let ptr = param.param_ptr as *const u8;
-    let length_error = || DiagRecord::new("HY090", 0, "Invalid parameter length");
-    Ok(match param.value_type {
-        SQL_C_BIT | SQL_C_UTINYINT => winsqlite3::sqlite3_bind_int(native, idx, ptr.read() as i32),
-        SQL_C_TINYINT | SQL_C_STINYINT => {
-            winsqlite3::sqlite3_bind_int(native, idx, ptr.cast::<i8>().read() as i32)
-        }
-        SQL_C_USHORT => {
-            winsqlite3::sqlite3_bind_int(native, idx, ptr.cast::<u16>().read_unaligned() as i32)
-        }
-        SQL_C_LONG | SQL_C_SLONG => {
-            winsqlite3::sqlite3_bind_int(native, idx, std::ptr::read_unaligned(ptr.cast::<i32>()))
-        }
-        SQL_C_ULONG => winsqlite3::sqlite3_bind_int64(
-            native,
-            idx,
-            std::ptr::read_unaligned(ptr.cast::<u32>()) as i64,
-        ),
-        SQL_C_SHORT | SQL_C_SSHORT => winsqlite3::sqlite3_bind_int(
-            native,
-            idx,
-            std::ptr::read_unaligned(ptr.cast::<i16>()) as i32,
-        ),
-        SQL_C_SBIGINT => {
-            winsqlite3::sqlite3_bind_int64(native, idx, std::ptr::read_unaligned(ptr.cast::<i64>()))
-        }
-        SQL_C_UBIGINT => {
-            let value = std::ptr::read_unaligned(ptr.cast::<u64>());
-            let signed = i64::try_from(value)
-                .map_err(|_| DiagRecord::new("22003", 0, "Integer out of range"))?;
-            winsqlite3::sqlite3_bind_int64(native, idx, signed)
-        }
-        SQL_C_FLOAT | SQL_C_DOUBLE => {
-            let value = if param.value_type == SQL_C_FLOAT {
-                std::ptr::read_unaligned(ptr.cast::<f32>()) as f64
-            } else {
-                std::ptr::read_unaligned(ptr.cast::<f64>())
-            };
-            winsqlite3::sqlite3_bind_double_impl(native, idx, value)
-        }
-        SQL_C_WCHAR => {
-            let units = if ind == SQL_NTS as SQLLEN {
-                SQL_NTS
-            } else if ind % 2 != 0 || ind > 2 * 1024 * 1024 {
-                return Err(length_error());
-            } else {
-                (ind / 2) as i32
-            };
-            let text = read_sql_str_w(ptr.cast(), units);
-            winsqlite3::sqlite3_bind_text(
-                native,
-                idx,
-                text.as_ptr().cast(),
-                text.len() as i32,
-                winsqlite3::SQLITE_TRANSIENT,
-            )
-        }
-        SQL_C_BINARY => {
-            let n = if ind >= 0 { ind } else { param.buf_len };
-            if n < 0 {
-                return Err(length_error());
-            }
-            winsqlite3::sqlite3_bind_blob(
-                native,
-                idx,
-                ptr.cast(),
-                i32::try_from(n).map_err(|_| length_error())?,
-                winsqlite3::SQLITE_TRANSIENT,
-            )
-        }
-        SQL_C_CHAR => {
-            let n = if ind == SQL_NTS as SQLLEN {
-                -1
-            } else {
-                i32::try_from(ind).map_err(|_| length_error())?
-            };
-            winsqlite3::sqlite3_bind_text(native, idx, ptr.cast(), n, winsqlite3::SQLITE_TRANSIENT)
-        }
-        _ => return Err(DiagRecord::new("HYC00", 0, "Unsupported parameter C type")),
-    })
-}
-
-unsafe fn execute_sql_on_stmt(hstmt: SQLHANDLE, sql: &str) -> SQLRETURN {
-    execute_local(hstmt, sql, None)
-}
-
 // Catalog filters are driver-owned parameters. They must never consume the
 // bindings left on a statement by an earlier SQLBindParameter call.
 unsafe fn execute_local(
@@ -2761,23 +2893,23 @@ unsafe fn execute_local(
     sql: &str,
     filters: Option<&[Option<String>]>,
 ) -> SQLRETURN {
-    execute_with_inputs(hstmt, sql, filters, None)
+    let mut state = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
+    execute_with_inputs(&mut state, hstmt, sql, filters, None)
 }
 
 unsafe fn execute_with_inputs(
+    state: &mut OdbcState,
     hstmt: SQLHANDLE,
     sql: &str,
     filters: Option<&[Option<String>]>,
-    ready: Option<&[DeferredInput]>,
+    ready: Option<PendingExecution>,
 ) -> SQLRETURN {
-    let mut state = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
-    let parameters = if filters.is_none() {
-        descriptor_data(&state, hstmt, SQL_ATTR_APP_PARAM_DESC)
-            .map(|desc| desc.bound_parameters())
+    let layout = if filters.is_none() && ready.is_none() {
+        input::Layout::capture(state, hstmt)
     } else {
         None
     };
-    let (stmt, db, auto, read_only) = match connected_statement(&mut state, hstmt) {
+    let (stmt, db, auto, read_only) = match connected_statement(state, hstmt) {
         Ok(parts) => parts,
         Err(rc) => return rc,
     };
@@ -2785,11 +2917,7 @@ unsafe fn execute_with_inputs(
         stmt.diag.push(DiagRecord::new("HY010", 0, "Parameter input is pending"));
         return SQL_ERROR;
     }
-    stmt.get_data = None;
-    stmt.rows.clear();
-    stmt.cols.clear();
-    stmt.row_cursor = -1;
-    stmt.row_count = -1;
+    stmt.reset_cursor();
     let prepared = match prepare_local(db, sql) {
         Ok(native) => native,
         Err(diag) => {
@@ -2804,56 +2932,9 @@ unsafe fn execute_with_inputs(
         return SQL_ERROR;
     }
     let count = winsqlite3::sqlite3_bind_parameter_count(sq_stmt);
-    let processed = if filters.is_none() {
-        stmt.attrs.get(&SQL_ATTR_PARAMS_PROCESSED_PTR).copied().unwrap_or(0)
-    } else {
-        0
-    };
-    if processed != 0 {
-        (processed as *mut SQLULEN).write_unaligned(0);
-    }
-    if filters.is_none() && ready.is_none() {
-        let mut inputs = Vec::new();
-        let bindings = parameters.as_ref().unwrap_or(&stmt.bound_params);
+    if let Some(filters) = filters {
         for idx in 1..=count {
-            let Some(param) = u16::try_from(idx).ok().and_then(|n| bindings.get(&n)) else {
-                stmt.diag.push(DiagRecord::new("07002", 0, "Parameter not bound"));
-                return SQL_ERROR;
-            };
-            let ind = param.indicator();
-            if ind == -2 || ind <= -100 {
-                if !matches!(param.value_type, SQL_C_CHAR | SQL_C_WCHAR | SQL_C_BINARY) {
-                    stmt.diag.push(DiagRecord::new("HYC00", 0, "Deferred C type not supported"));
-                    return SQL_ERROR;
-                }
-                inputs.push(DeferredInput {
-                    number: idx,
-                    token: param.param_ptr,
-                    c_type: param.value_type,
-                    bytes: Vec::new(),
-                    received: false,
-                    is_null: false,
-                });
-            }
-        }
-        if !inputs.is_empty() {
-            let limit = winsqlite3::sqlite3_limit(db, 0, -1).max(0) as usize;
-            stmt.pending = Some(PendingExecution {
-                sql: sql.to_owned(),
-                requested: 0,
-                inputs,
-                limit,
-            });
-            return SQL_NEED_DATA;
-        }
-    }
-    let mut ready = ready.unwrap_or_default().iter().peekable();
-    for idx in 1..=count {
-        let rc = if ready.peek().is_some_and(|input| input.number == idx) {
-            let Some(input) = ready.next() else {return SQL_ERROR;};
-            input.bind(sq_stmt)
-        } else if let Some(filters) = filters {
-            match filters.get((idx - 1) as usize).and_then(Option::as_ref) {
+            let rc = match filters.get((idx - 1) as usize).and_then(Option::as_ref) {
                 Some(text) => winsqlite3::sqlite3_bind_text(
                     sq_stmt,
                     idx,
@@ -2862,71 +2943,43 @@ unsafe fn execute_with_inputs(
                     winsqlite3::SQLITE_TRANSIENT,
                 ),
                 None => winsqlite3::sqlite3_bind_null(sq_stmt, idx),
-            }
-        } else {
-            let Some(param) = u16::try_from(idx)
-                .ok()
-                .and_then(|n| parameters.as_ref().unwrap_or(&stmt.bound_params).get(&n))
-            else {
-                stmt.diag
-                    .push(DiagRecord::new("07002", 0, "Parameter not bound"));
-                return SQL_ERROR;
             };
-            match bind_local(sq_stmt, idx, param) {
-                Ok(rc) => rc,
-                Err(error) => {
-                    stmt.diag.push(error);
-                    return SQL_ERROR;
-                }
+            if rc != winsqlite3::SQLITE_OK {
+                stmt.diag.push(database_error(db, "HY000", rc));
+                return SQL_ERROR;
+            }
+        }
+        return match execute_bound(stmt, db, auto, sq_stmt, true) {
+            Ok(()) => SQL_SUCCESS,
+            Err(diag) => {
+                stmt.diag.push(diag);
+                SQL_ERROR
             }
         };
-        if rc != winsqlite3::SQLITE_OK {
-            stmt.diag.push(database_error(db, "HY000", rc));
-            return SQL_ERROR;
-        }
     }
-    if !auto && winsqlite3::sqlite3_get_autocommit(db) != 0 {
-        if let Err(diag) = transaction_sql(db, c"BEGIN") {
-            stmt.diag.push(diag);
-            return SQL_ERROR;
-        }
-    }
-    let max_rows = stmt.attrs.get(&SQL_MAX_ROWS).copied().unwrap_or(0);
-    let ncol = winsqlite3::sqlite3_column_count(sq_stmt).max(0) as usize;
-    let mut cols = Vec::with_capacity(ncol);
-    for i in 0..ncol {
-        let cname_ptr = winsqlite3::sqlite3_column_name(sq_stmt, i as i32);
-        let cname = if cname_ptr.is_null() {
-            format!("col{}", i + 1)
-        } else {
-            CStr::from_ptr(cname_ptr).to_string_lossy().into_owned()
-        };
-        let decl_ptr = winsqlite3::sqlite3_column_decltype(sq_stmt, i as i32);
-        let decl = if decl_ptr.is_null() {
-            String::new()
-        } else {
-            CStr::from_ptr(decl_ptr)
-                .to_string_lossy()
-                .to_ascii_uppercase()
-        };
-        let (sql_type, col_size) = if filters.is_some() {
-            catalog_column_type(&cname, ncol)
-        } else if decl.contains("INT") {
-            (SQL_INTEGER_TYPE, 10)
-        } else if decl.contains("REAL") || decl.contains("FLOA") || decl.contains("DOUB") {
-            (SQL_DOUBLE, 15)
-        } else if decl.contains("BLOB") || decl.contains("BIN") {
-            (SQL_VARBINARY, 4096)
-        } else {
-            (SQL_VARCHAR, 255)
-        };
-        cols.push(ColMeta {
-            name: cname,
-            sql_type,
-            col_size,
+    let rc = input::execute(stmt, db, auto, sq_stmt, sql, count, layout, ready);
+    if matches!(rc, SQL_SUCCESS | SQL_SUCCESS_WITH_INFO) {
+        stmt.last_direct = (stmt.prepared_sql.as_deref() != Some(sql)).then(|| {
+            let text = if count > 0 { sql.to_owned() } else { String::new() };
+            (text, count)
         });
     }
+    rc
+}
 
+unsafe fn execute_bound(
+    stmt: &mut StmtHandle,
+    db: *mut c_void,
+    auto: bool,
+    sq_stmt: *mut c_void,
+    catalog: bool,
+) -> Result<(), DiagRecord> {
+    if !auto && winsqlite3::sqlite3_get_autocommit(db) != 0 {
+        transaction_sql(db, c"BEGIN")?;
+    }
+    let max_rows = stmt.attrs.get(&SQL_MAX_ROWS).copied().unwrap_or(0);
+    let cols = metadata::columns(sq_stmt, catalog);
+    let ncol = cols.len();
     let mut rows = Vec::new();
 
     loop {
@@ -2973,8 +3026,8 @@ unsafe fn execute_with_inputs(
         } else if sr == winsqlite3::SQLITE_DONE {
             break;
         } else {
-            stmt.diag.push(database_error(db, "HY000", sr));
-            return SQL_ERROR;
+            let state = if sr & 0xff == winsqlite3::SQLITE_CONSTRAINT { "23000" } else { "HY000" };
+            return Err(database_error(db, state, sr));
         }
     }
     stmt.row_count = if ncol > 0 {
@@ -2984,10 +3037,42 @@ unsafe fn execute_with_inputs(
     };
     stmt.cols = cols;
     stmt.rows = rows;
-    if processed != 0 {
-        (processed as *mut SQLULEN).write_unaligned(1);
+    Ok(())
+}
+
+unsafe fn submit_statement(
+    hstmt: SQLHANDLE,
+    stmt_text: *const u8,
+    text_len: SQLINTEGER,
+    wide: bool,
+    prepare: bool,
+) -> SQLRETURN {
+    let mut st = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
+    let (stmt, _, _, _) = match connected_statement(&mut st, hstmt) {
+        Ok(parts) => parts,
+        Err(rc) => return rc,
+    };
+    if stmt.pending.is_some() {
+        return stmt.error("HY010", "Parameter input is pending");
     }
-    SQL_SUCCESS
+    if prepare && !stmt.cols.is_empty() {
+        return stmt.error("24000", "Cannot prepare with an open cursor");
+    }
+    let sql = match parameters::statement_text(stmt_text, text_len, wide) {
+        Ok(sql) => sql,
+        Err(diag) => {
+            stmt.diag.push(diag);
+            return SQL_ERROR;
+        }
+    };
+    if prepare {
+        stmt.reset_cursor();
+        stmt.prepared_sql = Some(sql);
+        stmt.last_direct = None;
+        SQL_SUCCESS
+    } else {
+        execute_with_inputs(&mut st, hstmt, &sql, None, None)
+    }
 }
 
 pub unsafe extern "win64" fn SQLPrepare(
@@ -2995,18 +3080,7 @@ pub unsafe extern "win64" fn SQLPrepare(
     stmt_text: *const u8,
     text_len: SQLINTEGER,
 ) -> SQLRETURN {
-    let sql = read_sql_str_a(stmt_text, text_len);
-    let mut st = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(OdbcHandle::Stmt(s)) = st.handles.get_mut(&(hstmt as usize)) else {
-        return SQL_INVALID_HANDLE;
-    };
-    s.diag.clear();
-    if s.pending.is_some() {
-        s.diag.push(DiagRecord::new("HY010", 0, "Parameter input is pending"));
-        return SQL_ERROR;
-    }
-    s.prepared_sql = Some(sql);
-    SQL_SUCCESS
+    submit_statement(hstmt, stmt_text, text_len, false, true)
 }
 
 pub unsafe extern "win64" fn SQLPrepareA(
@@ -3022,36 +3096,19 @@ pub unsafe extern "win64" fn SQLPrepareW(
     stmt_text: *const u16,
     text_len: SQLINTEGER,
 ) -> SQLRETURN {
-    let sql = read_sql_str_w(stmt_text, text_len);
-    let mut st = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(OdbcHandle::Stmt(s)) = st.handles.get_mut(&(hstmt as usize)) else {
-        return SQL_INVALID_HANDLE;
-    };
-    s.diag.clear();
-    if s.pending.is_some() {
-        s.diag.push(DiagRecord::new("HY010", 0, "Parameter input is pending"));
-        return SQL_ERROR;
-    }
-    s.prepared_sql = Some(sql);
-    SQL_SUCCESS
+    submit_statement(hstmt, stmt_text.cast(), text_len, true, true)
 }
 
 pub unsafe extern "win64" fn SQLExecute(hstmt: SQLHANDLE) -> SQLRETURN {
-    let sql = {
-        let mut st = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
-        let Some(OdbcHandle::Stmt(s)) = st.handles.get_mut(&(hstmt as usize)) else {
-            return SQL_INVALID_HANDLE;
-        };
-        match s.prepared_sql.clone() {
-            Some(q) => q,
-            None => {
-                s.diag.clear();
-                s.diag.push(DiagRecord::new("HY010", 0, "No prepared statement"));
-                return SQL_ERROR;
-            }
-        }
+    let mut st = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(OdbcHandle::Stmt(stmt)) = st.handles.get_mut(&(hstmt as usize)) else {
+        return SQL_INVALID_HANDLE;
     };
-    execute_sql_on_stmt(hstmt, &sql)
+    let Some(sql) = stmt.prepared_sql.clone() else {
+        stmt.diag.clear();
+        return stmt.error("HY010", "No prepared statement");
+    };
+    execute_with_inputs(&mut st, hstmt, &sql, None, None)
 }
 
 pub unsafe extern "win64" fn SQLExecDirect(
@@ -3059,8 +3116,7 @@ pub unsafe extern "win64" fn SQLExecDirect(
     stmt_text: *const u8,
     text_len: SQLINTEGER,
 ) -> SQLRETURN {
-    let sql = read_sql_str_a(stmt_text, text_len);
-    execute_sql_on_stmt(hstmt, &sql)
+    submit_statement(hstmt, stmt_text, text_len, false, false)
 }
 
 pub unsafe extern "win64" fn SQLExecDirectA(
@@ -3076,18 +3132,17 @@ pub unsafe extern "win64" fn SQLExecDirectW(
     stmt_text: *const u16,
     text_len: SQLINTEGER,
 ) -> SQLRETURN {
-    let sql = read_sql_str_w(stmt_text, text_len);
-    execute_sql_on_stmt(hstmt, &sql)
+    submit_statement(hstmt, stmt_text.cast(), text_len, true, false)
 }
 
 pub unsafe extern "win64" fn SQLBindParameter(
     hstmt: SQLHANDLE,
     param_num: SQLUSMALLINT,
-    _io_type: SQLSMALLINT,
+    io_type: SQLSMALLINT,
     value_type: SQLSMALLINT,
     param_type: SQLSMALLINT,
-    _col_size: SQLULEN,
-    _decimal_digits: SQLSMALLINT,
+    col_size: SQLULEN,
+    decimal_digits: SQLSMALLINT,
     param_val_ptr: SQLPOINTER,
     buf_len: SQLLEN,
     str_len_or_ind_ptr: *mut SQLLEN,
@@ -3105,6 +3160,15 @@ pub unsafe extern "win64" fn SQLBindParameter(
         s.diag.push(DiagRecord::new("07009", 0, "Invalid parameter number"));
         return SQL_ERROR;
     }
+    if !matches!(io_type, 1 | 2) {
+        return s.error("HY105", "SQLite only accepts input parameters");
+    }
+    if param_val_ptr.is_null() && str_len_or_ind_ptr.is_null() {
+        return s.error("HY009", "No parameter data or indicator");
+    }
+    if buf_len < 0 && !(io_type == 2 && buf_len == -1) {
+        return s.error("HY090", "Negative parameter buffer length");
+    }
     let value_type = if value_type == SQL_C_DEFAULT {
         match param_type {
             SQL_SMALLINT_TYPE => SQL_C_SHORT,
@@ -3119,30 +3183,32 @@ pub unsafe extern "win64" fn SQLBindParameter(
     } else {
         value_type
     };
-    if let Some(id) = s.attrs.get(&SQL_ATTR_APP_PARAM_DESC).copied().filter(|id| *id != 0) {
-        if param_num > i16::MAX as u16 {
-            s.diag.push(DiagRecord::new("07009", 0, "Invalid descriptor index"));
-            return SQL_ERROR;
-        }
-        let Some(OdbcHandle::Desc(desc)) = st.handles.get_mut(&id) else { return SQL_ERROR; };
-        let rec = desc.data.record_mut(param_num as usize);
-        rec.set_concise_type(value_type);
-        rec.octets = buf_len.max(0);
-        rec.data_ptr = param_val_ptr as usize;
-        rec.indicator_ptr = str_len_or_ind_ptr as usize;
-        rec.length_ptr = str_len_or_ind_ptr as usize;
-        return SQL_SUCCESS;
+    if rowset::output_width(value_type, 0).is_err() {
+        return s.error("HY003", "Unsupported parameter C type");
     }
-    s.bound_params.insert(
-        param_num,
-        BoundParam {
-            value_type,
-            param_ptr: param_val_ptr as usize,
-            buf_len,
-            ind_ptr: str_len_or_ind_ptr as usize,
-            len_ptr: str_len_or_ind_ptr as usize,
-        },
-    );
+    if param_num > i16::MAX as u16 {
+        return s.error("07009", "Invalid descriptor index");
+    }
+    let (apd, ipd) = (s.active(SQL_ATTR_APP_PARAM_DESC), s.active(SQL_ATTR_IMP_PARAM_DESC));
+    if let Err(rc) = descriptors::check_binding(&mut st, hstmt as usize, apd) {
+        return rc;
+    }
+    let Some(OdbcHandle::Desc(desc)) = st.handles.get_mut(&apd) else {
+        return SQL_INVALID_HANDLE;
+    };
+    let rec = desc.data.record_mut(param_num as usize);
+    rec.set_concise_type(value_type);
+    rec.suspended = false;
+    rec.octets = buf_len.max(0);
+    rec.data_ptr = param_val_ptr as usize;
+    rec.indicator_ptr = str_len_or_ind_ptr as usize;
+    rec.length_ptr = str_len_or_ind_ptr as usize;
+    let Some(OdbcHandle::Desc(desc)) = st.handles.get_mut(&ipd) else {
+        return SQL_INVALID_HANDLE;
+    };
+    let rec = desc.data.record_mut(param_num as usize);
+    rec.set_sql_type(param_type, col_size, decimal_digits);
+    rec.parameter_type = io_type;
     SQL_SUCCESS
 }
 
@@ -3159,7 +3225,11 @@ pub unsafe extern "win64" fn SQLBindCol(
         return SQL_INVALID_HANDLE;
     };
     s.diag.clear();
-    if col_num == 0 || col_num > i16::MAX as u16 {
+    if s.pending.is_some() {
+        return s.error("HY010", "Parameter input is pending");
+    }
+    let unbind = target_ptr.is_null() && ind_ptr.is_null();
+    if (col_num == 0 && !unbind && !s.bookmarks_enabled()) || col_num > i16::MAX as u16 {
         s.diag.push(DiagRecord::new("07009", 0, "Invalid column index"));
         return SQL_ERROR;
     }
@@ -3167,30 +3237,37 @@ pub unsafe extern "win64" fn SQLBindCol(
         s.diag.push(DiagRecord::new("HY090", 0, "Negative column buffer length"));
         return SQL_ERROR;
     }
-    if let Some(id) = s.attrs.get(&SQL_ATTR_APP_ROW_DESC).copied().filter(|id| *id != 0) {
-        let Some(OdbcHandle::Desc(desc)) = st.handles.get_mut(&id) else { return SQL_ERROR; };
-        let rec = desc.data.record_mut(col_num as usize);
-        rec.set_concise_type(target_type);
-        rec.octets = buf_len;
-        rec.data_ptr = target_ptr as usize;
-        rec.indicator_ptr = ind_ptr as usize;
-        rec.length_ptr = ind_ptr as usize;
+    let id = s.active(SQL_ATTR_APP_ROW_DESC);
+    if let Err(rc) = descriptors::check_binding(&mut st, hstmt as usize, id) {
+        return rc;
+    }
+    let Some(OdbcHandle::Desc(desc)) = st.handles.get_mut(&id) else {
+        return SQL_INVALID_HANDLE;
+    };
+    if unbind {
+        let n = col_num as usize;
+        if n == 0 {
+            desc.data.bookmark = None;
+        } else if n <= desc.data.records.len() {
+            let record = &mut desc.data.records[n - 1];
+            record.data_ptr = 0;
+            record.indicator_ptr = 0;
+            record.length_ptr = 0;
+            if n == desc.data.records.len() {
+                while desc.data.records.last().is_some_and(|r| !r.bound()) {
+                    desc.data.records.pop();
+                }
+            }
+        }
         return SQL_SUCCESS;
     }
-    if target_ptr.is_null() {
-        s.bound_cols.remove(&col_num);
-    } else {
-        s.bound_cols.insert(
-            col_num,
-            BoundCol {
-                target_type,
-                target_ptr: target_ptr as usize,
-                buf_len,
-                ind_ptr: ind_ptr as usize,
-                len_ptr: ind_ptr as usize,
-            },
-        );
-    }
+    let rec = desc.data.record_mut(col_num as usize);
+    rec.set_concise_type(target_type);
+    rec.suspended = false;
+    rec.octets = buf_len;
+    rec.data_ptr = target_ptr as usize;
+    rec.indicator_ptr = ind_ptr as usize;
+    rec.length_ptr = ind_ptr as usize;
     SQL_SUCCESS
 }
 
@@ -3210,23 +3287,59 @@ fn default_target(meta: &ColMeta, target: SQLSMALLINT) -> SQLSMALLINT {
     }
 }
 
-unsafe fn write_integer<T: TryFrom<i128>>(
-    cell: &CellVal, output: SQLPOINTER, indicator: *mut SQLLEN, bit: bool,
-) -> SQLRETURN {
-    let value = match cell {
-        CellVal::Int(n) => i128::from(*n),
-        CellVal::Float(f) if f.is_finite() => *f as i128,
-        CellVal::Text(s) => match s.trim().parse::<i128>() {
-            Ok(v) => v,
-            Err(_) => return SQL_ERROR,
-        },
-        _ => return SQL_ERROR,
+// A conversion can succeed with a warning. Keep the warning distinct from a
+// failure so row status, diagnostic fields and SQLGetData agree.
+type Conversion = Result<Option<DiagRecord>, DiagRecord>;
+
+fn numeric_range_error() -> DiagRecord {
+    DiagRecord::new("22003", 0, "Numeric value out of range")
+}
+
+fn numeric_value(cell: &CellVal) -> Result<f64, DiagRecord> {
+    let number = match cell {
+        CellVal::Float(n) => *n,
+        CellVal::Int(n) => *n as f64,
+        CellVal::Text(s) => s.trim().parse::<f64>()
+            .map_err(|_| DiagRecord::new("22018", 0, "Invalid numeric literal"))?,
+        _ => return Err(DiagRecord::new("07006", 0, "Unsupported numeric conversion")),
     };
-    if bit && !matches!(value, 0 | 1) { return SQL_ERROR; }
-    let Ok(converted) = T::try_from(value) else { return SQL_ERROR; };
-    if !output.is_null() { output.cast::<T>().write_unaligned(converted); }
-    if !indicator.is_null() { indicator.write_unaligned(size_of::<T>() as SQLLEN); }
-    SQL_SUCCESS
+    number.is_finite().then_some(number).ok_or_else(numeric_range_error)
+}
+
+unsafe fn write_number<T>(value: T, output: SQLPOINTER, indicator: *mut SQLLEN) {
+    if !output.is_null() {
+        output.cast::<T>().write_unaligned(value);
+    }
+    if !indicator.is_null() {
+        indicator.write_unaligned(size_of::<T>() as SQLLEN);
+    }
+}
+
+unsafe fn write_integer<T: TryFrom<i128>>(
+    cell: &CellVal,
+    output: SQLPOINTER,
+    indicator: *mut SQLLEN,
+    bit: bool,
+) -> Conversion {
+    // Keep exact integer literals out of the floating-point conversion path,
+    // including the upper half of the range of SQL_C_UBIGINT.
+    let exact = match cell {
+        CellVal::Int(n) => Some(i128::from(*n)),
+        CellVal::Text(s) => s.trim().parse::<i128>().ok(),
+        _ => None,
+    };
+    let (value, truncated) = if let Some(n) = exact {
+        (n, false)
+    } else {
+        let n = numeric_value(cell)?;
+        (n as i128, n.fract() != 0.0)
+    };
+    if bit && !matches!(value, 0 | 1) {
+        return Err(numeric_range_error());
+    }
+    let converted = T::try_from(value).map_err(|_| numeric_range_error())?;
+    write_number(converted, output, indicator);
+    Ok(truncated.then(|| DiagRecord::new("01S07", 0, "Fractional truncation")))
 }
 
 unsafe fn write_cell_to_guest(
@@ -3235,95 +3348,61 @@ unsafe fn write_cell_to_guest(
     target_ptr: SQLPOINTER,
     buf_len: SQLLEN,
     ind_ptr: *mut SQLLEN,
-) -> SQLRETURN {
+) -> Conversion {
     if matches!(cell, CellVal::Null) {
-        if !ind_ptr.is_null() {
-            std::ptr::write_unaligned(ind_ptr, SQL_NULL_DATA);
+        if ind_ptr.is_null() {
+            return Err(DiagRecord::new("22002", 0, "Null value requires an indicator"));
         }
-        return SQL_SUCCESS;
+        ind_ptr.write_unaligned(SQL_NULL_DATA);
+        return Ok(None);
     }
-    match target_type {
-        SQL_C_BIT | SQL_C_UTINYINT => write_integer::<u8>(cell, target_ptr, ind_ptr, target_type == SQL_C_BIT),
-        SQL_C_TINYINT | SQL_C_STINYINT => write_integer::<i8>(cell, target_ptr, ind_ptr, false),
-        SQL_C_SHORT | SQL_C_SSHORT => write_integer::<i16>(cell, target_ptr, ind_ptr, false),
-        SQL_C_USHORT => write_integer::<u16>(cell, target_ptr, ind_ptr, false),
-        SQL_C_LONG | SQL_C_SLONG => write_integer::<i32>(cell, target_ptr, ind_ptr, false),
-        SQL_C_ULONG => write_integer::<u32>(cell, target_ptr, ind_ptr, false),
-        SQL_C_SBIGINT => write_integer::<i64>(cell, target_ptr, ind_ptr, false),
-        SQL_C_UBIGINT => write_integer::<u64>(cell, target_ptr, ind_ptr, false),
+    let variable = match target_type {
+        SQL_C_BIT | SQL_C_UTINYINT => {
+            return write_integer::<u8>(cell, target_ptr, ind_ptr, target_type == SQL_C_BIT);
+        }
+        SQL_C_TINYINT | SQL_C_STINYINT => return write_integer::<i8>(cell, target_ptr, ind_ptr, false),
+        SQL_C_SHORT | SQL_C_SSHORT => return write_integer::<i16>(cell, target_ptr, ind_ptr, false),
+        SQL_C_USHORT => return write_integer::<u16>(cell, target_ptr, ind_ptr, false),
+        SQL_C_LONG | SQL_C_SLONG => return write_integer::<i32>(cell, target_ptr, ind_ptr, false),
+        SQL_C_ULONG => return write_integer::<u32>(cell, target_ptr, ind_ptr, false),
+        SQL_C_SBIGINT => return write_integer::<i64>(cell, target_ptr, ind_ptr, false),
+        SQL_C_UBIGINT => return write_integer::<u64>(cell, target_ptr, ind_ptr, false),
         SQL_C_DOUBLE => {
-            let v: f64 = match cell {
-                CellVal::Float(f) => *f,
-                CellVal::Int(n) => *n as f64,
-                CellVal::Text(s) => s.trim().parse::<f64>().unwrap_or(0.0),
-                _ => 0.0,
-            };
-            if !target_ptr.is_null() {
-                std::ptr::write_unaligned(target_ptr as *mut f64, v);
-            }
-            if !ind_ptr.is_null() {
-                std::ptr::write_unaligned(ind_ptr, 8);
-            }
-            SQL_SUCCESS
+            write_number(numeric_value(cell)?, target_ptr, ind_ptr);
+            return Ok(None);
         }
         SQL_C_FLOAT => {
-            let v: f32 = match cell {
-                CellVal::Float(f) => *f as f32,
-                CellVal::Int(n) => *n as f32,
-                CellVal::Text(s) => s.trim().parse::<f32>().unwrap_or(0.0),
-                _ => 0.0,
-            };
-            if !target_ptr.is_null() {
-                std::ptr::write_unaligned(target_ptr as *mut f32, v);
+            let value = numeric_value(cell)? as f32;
+            if !value.is_finite() {
+                return Err(numeric_range_error());
             }
-            if !ind_ptr.is_null() {
-                std::ptr::write_unaligned(ind_ptr, 4);
-            }
-            SQL_SUCCESS
+            write_number(value, target_ptr, ind_ptr);
+            return Ok(None);
         }
         SQL_C_BINARY => {
             let data = binary_cell(cell);
-            let cap = buf_len.max(0) as usize;
-            let n = data.len().min(cap);
-            if !target_ptr.is_null() && n > 0 {
-                std::ptr::copy_nonoverlapping(data.as_ptr(), target_ptr as *mut u8, n);
+            let count = data.len().min(buf_len.max(0) as usize);
+            if !target_ptr.is_null() && count > 0 {
+                std::ptr::copy_nonoverlapping(data.as_ptr(), target_ptr.cast::<u8>(), count);
             }
-            if !ind_ptr.is_null() {
-                std::ptr::write_unaligned(ind_ptr, data.len() as SQLLEN);
-            }
-            if n < data.len() {
-                SQL_SUCCESS_WITH_INFO
-            } else {
-                SQL_SUCCESS
-            }
+            (count < data.len(), data.len())
         }
         SQL_C_WCHAR => {
-            let s = cell_to_string(cell);
-            let (trunc, n_chars) =
-                write_sql_str_w(&s, target_ptr as *mut u16, (buf_len / 2) as i32);
-            if !ind_ptr.is_null() {
-                std::ptr::write_unaligned(ind_ptr, (n_chars * 2) as SQLLEN);
-            }
-            if trunc {
-                SQL_SUCCESS_WITH_INFO
-            } else {
-                SQL_SUCCESS
-            }
+            let capacity = i32::try_from(buf_len / 2).unwrap_or(i32::MAX);
+            let (truncated, units) = write_sql_str_w(&cell_to_string(cell), target_ptr.cast(), capacity);
+            (truncated, units * 2)
         }
         SQL_C_CHAR => {
-            let s = cell_to_string(cell);
-            let (trunc, n_bytes) = write_sql_str_a(&s, target_ptr as *mut u8, buf_len as i32);
-            if !ind_ptr.is_null() {
-                std::ptr::write_unaligned(ind_ptr, n_bytes as SQLLEN);
-            }
-            if trunc {
-                SQL_SUCCESS_WITH_INFO
-            } else {
-                SQL_SUCCESS
-            }
+            let capacity = i32::try_from(buf_len).unwrap_or(i32::MAX);
+            write_sql_str_a(&cell_to_string(cell), target_ptr.cast(), capacity)
         }
-        _ => SQL_ERROR,
+        _ => return Err(DiagRecord::new("HY003", 0, "Unsupported C type")),
+    };
+    let (truncated, length) = variable;
+    if !ind_ptr.is_null() {
+        ind_ptr.write_unaligned(length as SQLLEN);
     }
+    Ok((truncated && !target_ptr.is_null()).then(|| DiagRecord::new("01004", 0, "String data, right truncated")))
 }
 
 fn cell_to_string(cell: &CellVal) -> String {
@@ -3345,97 +3424,27 @@ pub unsafe extern "win64" fn SQLFetchScroll(
     orientation: SQLSMALLINT,
     offset: SQLLEN,
 ) -> SQLRETURN {
-    let (row, bound) = {
-        let mut st = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
-        let bindings = descriptor_data(&st, hstmt, SQL_ATTR_APP_ROW_DESC)
-            .map(|data| data.bound_rows());
-        let Some(OdbcHandle::Stmt(s)) = st.handles.get_mut(&(hstmt as usize)) else {
-            return SQL_INVALID_HANDLE;
-        };
-        s.diag.clear();
-        let len = s.rows.len() as isize;
-        if s.attrs.get(&SQL_ATTR_CURSOR_TYPE) == Some(&0) && orientation as u16 != SQL_FETCH_NEXT {
-            s.diag.push(DiagRecord::new("HY106", 0, "Forward-only cursor"));
-            return SQL_ERROR;
-        }
-        s.get_data = None;
-        let next = match orientation as SQLUSMALLINT {
-            SQL_FETCH_NEXT => s.row_cursor + 1,
-            SQL_FETCH_FIRST => 0,
-            SQL_FETCH_LAST => len - 1,
-            SQL_FETCH_PRIOR => s.row_cursor - 1,
-            SQL_FETCH_ABSOLUTE => {
-                if offset > 0 {
-                    offset - 1
-                } else if offset < 0 {
-                    len + offset
-                } else {
-                    -1
-                }
-            }
-            SQL_FETCH_RELATIVE => s.row_cursor.saturating_add(offset),
-            _ => return SQL_ERROR,
-        };
-        if next < 0 || next >= len {
-            s.row_cursor = if next >= len { len } else { -1 };
-            return SQL_NO_DATA;
-        }
-        s.row_cursor = next;
-        let mut bindings = bindings.unwrap_or_else(|| s.bound_cols.clone());
-        for (&number, binding) in &mut bindings {
-            let Some(meta) = s.cols.get((number as usize).wrapping_sub(1)) else {
-                s.diag.push(DiagRecord::new("07009", 0, "Invalid bound column"));
-                return SQL_ERROR;
-            };
-            binding.target_type = default_target(meta, binding.target_type);
-        }
-        (s.rows[next as usize].clone(), bindings)
-    };
-
-    let mut rc = SQL_SUCCESS;
-    for (col_num, bc) in bound {
-        if col_num == 0 || (col_num as usize) > row.len() {
-            continue;
-        }
-        let cell = &row[(col_num - 1) as usize];
-        let output = if matches!(cell, CellVal::Null) {
-            if bc.ind_ptr == 0 {
-                return statement_error(hstmt, "22002", "Null value requires an indicator");
-            }
-            bc.ind_ptr
-        } else {
-            if bc.ind_ptr != 0 && bc.ind_ptr != bc.len_ptr {
-                (bc.ind_ptr as *mut SQLLEN).write_unaligned(0);
-            }
-            bc.len_ptr
-        };
-        let r = write_cell_to_guest(
-            cell,
-            bc.target_type,
-            bc.target_ptr as SQLPOINTER,
-            bc.buf_len,
-            output as *mut SQLLEN,
-        );
-        if r == SQL_ERROR {
-            return statement_error(hstmt, "22003", "Cannot convert bound column");
-        }
-        if r == SQL_SUCCESS_WITH_INFO {
-            rc = SQL_SUCCESS_WITH_INFO;
-        }
-    }
-    rc
+    rowset::fetch(hstmt, orientation as u16, offset, None)
 }
 
 pub unsafe extern "win64" fn SQLNumResultCols(
     hstmt: SQLHANDLE,
     col_count_ptr: *mut SQLSMALLINT,
 ) -> SQLRETURN {
-    let st = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(OdbcHandle::Stmt(s)) = st.handles.get(&(hstmt as usize)) else {
-        return SQL_INVALID_HANDLE;
+    let mut state = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
+    let (stmt, db, _, _) = match connected_statement(&mut state, hstmt) {
+        Ok(parts) => parts,
+        Err(rc) => return rc,
     };
+    let count = match stmt.metadata_count(db) {
+        Ok(n) => n,
+        Err(rc) => return rc,
+    };
+    if !metadata::writable(col_count_ptr as usize, size_of::<SQLSMALLINT>()) {
+        return stmt.error("HY009", "Inaccessible column count");
+    }
     if !col_count_ptr.is_null() {
-        std::ptr::write_unaligned(col_count_ptr, s.cols.len() as SQLSMALLINT);
+        col_count_ptr.write_unaligned(count as SQLSMALLINT);
     }
     SQL_SUCCESS
 }
@@ -3444,13 +3453,18 @@ pub unsafe extern "win64" fn SQLRowCount(
     hstmt: SQLHANDLE,
     row_count_ptr: *mut SQLLEN,
 ) -> SQLRETURN {
-    let st = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(OdbcHandle::Stmt(s)) = st.handles.get(&(hstmt as usize)) else {
+    let mut st = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(OdbcHandle::Stmt(s)) = st.handles.get_mut(&(hstmt as usize)) else {
         return SQL_INVALID_HANDLE;
     };
-    if !row_count_ptr.is_null() {
-        std::ptr::write_unaligned(row_count_ptr, s.row_count);
+    s.diag.clear();
+    if s.pending.is_some() {
+        return s.error("HY010", "Parameter input is pending");
     }
+    if row_count_ptr.is_null() || !metadata::writable(row_count_ptr as usize, size_of::<SQLLEN>()) {
+        return s.error("HY009", "Inaccessible row count output");
+    }
+    row_count_ptr.write_unaligned(s.row_count);
     SQL_SUCCESS
 }
 
@@ -3465,33 +3479,10 @@ pub unsafe extern "win64" fn SQLDescribeCol(
     decimal_digits_ptr: *mut SQLSMALLINT,
     nullable_ptr: *mut SQLSMALLINT,
 ) -> SQLRETURN {
-    let meta = {
-        let st = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
-        let Some(OdbcHandle::Stmt(s)) = st.handles.get(&(hstmt as usize)) else {
-            return SQL_INVALID_HANDLE;
-        };
-        if col_num == 0 || (col_num as usize) > s.cols.len() {
-            return SQL_ERROR;
-        }
-        s.cols[(col_num - 1) as usize].clone()
-    };
-    let (_, n) = write_sql_str_a(&meta.name, col_name, buf_len as i32);
-    if !name_len_ptr.is_null() {
-        std::ptr::write_unaligned(name_len_ptr, n as SQLSMALLINT);
-    }
-    if !data_type_ptr.is_null() {
-        std::ptr::write_unaligned(data_type_ptr, meta.sql_type);
-    }
-    if !col_size_ptr.is_null() {
-        std::ptr::write_unaligned(col_size_ptr, meta.col_size);
-    }
-    if !decimal_digits_ptr.is_null() {
-        std::ptr::write_unaligned(decimal_digits_ptr, 0);
-    }
-    if !nullable_ptr.is_null() {
-        std::ptr::write_unaligned(nullable_ptr, SQL_NULLABLE_UNKNOWN);
-    }
-    SQL_SUCCESS
+    metadata::describe_column(
+        hstmt, col_num, col_name.cast(), buf_len, name_len_ptr, data_type_ptr, col_size_ptr,
+        decimal_digits_ptr, nullable_ptr, false,
+    )
 }
 
 pub unsafe extern "win64" fn SQLDescribeColA(
@@ -3529,33 +3520,10 @@ pub unsafe extern "win64" fn SQLDescribeColW(
     decimal_digits_ptr: *mut SQLSMALLINT,
     nullable_ptr: *mut SQLSMALLINT,
 ) -> SQLRETURN {
-    let meta = {
-        let st = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
-        let Some(OdbcHandle::Stmt(s)) = st.handles.get(&(hstmt as usize)) else {
-            return SQL_INVALID_HANDLE;
-        };
-        if col_num == 0 || (col_num as usize) > s.cols.len() {
-            return SQL_ERROR;
-        }
-        s.cols[(col_num - 1) as usize].clone()
-    };
-    let (_, n) = write_sql_str_w(&meta.name, col_name, buf_len as i32);
-    if !name_len_ptr.is_null() {
-        std::ptr::write_unaligned(name_len_ptr, n as SQLSMALLINT);
-    }
-    if !data_type_ptr.is_null() {
-        std::ptr::write_unaligned(data_type_ptr, meta.sql_type);
-    }
-    if !col_size_ptr.is_null() {
-        std::ptr::write_unaligned(col_size_ptr, meta.col_size);
-    }
-    if !decimal_digits_ptr.is_null() {
-        std::ptr::write_unaligned(decimal_digits_ptr, 0);
-    }
-    if !nullable_ptr.is_null() {
-        std::ptr::write_unaligned(nullable_ptr, SQL_NULLABLE_UNKNOWN);
-    }
-    SQL_SUCCESS
+    metadata::describe_column(
+        hstmt, col_num, col_name.cast(), buf_len, name_len_ptr, data_type_ptr, col_size_ptr,
+        decimal_digits_ptr, nullable_ptr, true,
+    )
 }
 
 unsafe fn column_attribute(
@@ -3568,30 +3536,31 @@ unsafe fn column_attribute(
     numeric: *mut SQLLEN,
     wide: bool,
 ) -> SQLRETURN {
-    let mut st = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(OdbcHandle::Stmt(stmt)) = st.handles.get_mut(&(hstmt as usize)) else {
-        return SQL_INVALID_HANDLE;
+    let mut state = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
+    let (stmt, db, _, _) = match connected_statement(&mut state, hstmt) {
+        Ok(parts) => parts,
+        Err(rc) => return rc,
     };
-    stmt.diag.clear();
+    let count = match stmt.metadata_count(db) {
+        Ok(n) => n,
+        Err(rc) => return rc,
+    };
     let number = if matches!(field, 0 | 1001) {
-        // SQL_COLUMN_COUNT / SQL_DESC_COUNT
-        stmt.cols.len() as SQLLEN
+        count as SQLLEN // SQL_COLUMN_COUNT / SQL_DESC_COUNT
+    } else if count == 0 {
+        return stmt.error("07005", "Statement does not return columns");
     } else {
-        let Some(meta) = stmt.cols.get((column as usize).wrapping_sub(1)) else {
+        let Some(meta) = stmt.column_meta(column) else {
             stmt.diag
                 .push(DiagRecord::new("07009", 0, "Invalid column number"));
             return SQL_ERROR;
         };
         let text = match field {
             1 | 18 | 1011 => Some(meta.name.as_str()),
-            14 => Some(match meta.sql_type {
-                SQL_INTEGER_TYPE => "INTEGER",
-                SQL_SMALLINT_TYPE => "SMALLINT",
-                SQL_BIGINT => "BIGINT",
-                SQL_DOUBLE => "DOUBLE",
-                SQL_VARBINARY => "BLOB",
-                _ => "VARCHAR",
-            }),
+            15 | 23 => Some(meta.base_table.as_str()),
+            16 | 17 => Some(""), // SQLite driver exposes neither catalogs nor schemas.
+            22 => Some(meta.base_column.as_str()),
+            14 => Some(descriptors::type_name(meta.sql_type)),
             _ => None,
         };
         if let Some(text) = text {
@@ -3599,6 +3568,11 @@ unsafe fn column_attribute(
                 stmt.diag
                     .push(DiagRecord::new("HY090", 0, "Invalid buffer length"));
                 return SQL_ERROR;
+            }
+            if !metadata::writable(chars as usize, bytes as usize)
+                || !metadata::writable(length as usize, size_of::<SQLSMALLINT>())
+            {
+                return stmt.error("HY009", "Inaccessible column attribute output");
             }
             // SQLColAttributeW specifies both length and buffer size in bytes.
             let (truncated, full_len) = if wide {
@@ -3619,6 +3593,7 @@ unsafe fn column_attribute(
         }
         match field {
             2 | 1002 => meta.sql_type as SQLLEN,
+            10 => 0, // SQL_ATTR_READONLY
             4 | 1005 => match meta.sql_type {
                 SQL_DOUBLE => 53,
                 SQL_INTEGER_TYPE => 10,
@@ -3634,7 +3609,7 @@ unsafe fn column_attribute(
                 SQL_DOUBLE | SQL_BIGINT => 8,
                 _ => meta.col_size as SQLLEN,
             },
-            7 | 1008 => 2, // SQL_NULLABLE_UNKNOWN
+            7 | 1008 => if column == 0 { 0 } else { SQL_NULLABLE_UNKNOWN as SQLLEN },
             _ => {
                 stmt.diag
                     .push(DiagRecord::new("HY091", 0, "Unsupported descriptor field"));
@@ -3642,6 +3617,9 @@ unsafe fn column_attribute(
             }
         }
     };
+    if !metadata::writable(numeric as usize, size_of::<SQLLEN>()) {
+        return stmt.error("HY009", "Inaccessible column attribute output");
+    }
     if !numeric.is_null() {
         std::ptr::write_unaligned(numeric, number);
     }
@@ -3720,29 +3698,49 @@ pub unsafe extern "win64" fn SQLColAttributesW(
     column_attribute(hstmt, column, field, chars, bytes, length, numeric, true)
 }
 
-pub unsafe extern "win64" fn SQLCloseCursor(hstmt: SQLHANDLE) -> SQLRETURN {
+fn close_cursor(hstmt: SQLHANDLE, require_open: bool) -> SQLRETURN {
     let mut st = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
     let Some(OdbcHandle::Stmt(s)) = st.handles.get_mut(&(hstmt as usize)) else {
         return SQL_INVALID_HANDLE;
     };
-    s.get_data = None;
-    s.rows.clear();
-    s.cols.clear();
-    s.row_cursor = -1;
+    s.diag.clear();
+    if s.pending.is_some() {
+        return s.error("HY010", "Parameter input is pending");
+    }
+    if require_open && s.cols.is_empty() && s.batch_counts.is_empty() {
+        return s.error("24000", "No open cursor");
+    }
+    s.reset_cursor();
     SQL_SUCCESS
 }
 
+pub unsafe extern "win64" fn SQLCloseCursor(hstmt: SQLHANDLE) -> SQLRETURN {
+    close_cursor(hstmt, true)
+}
+
 pub unsafe extern "win64" fn SQLMoreResults(hstmt: SQLHANDLE) -> SQLRETURN {
-    let st = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
-    if !matches!(st.handles.get(&(hstmt as usize)), Some(OdbcHandle::Stmt(_))) {
+    let mut state = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(OdbcHandle::Stmt(stmt)) = state.handles.get_mut(&(hstmt as usize)) else {
         return SQL_INVALID_HANDLE;
+    };
+    stmt.diag.clear();
+    if stmt.pending.is_some() {
+        return stmt.error("HY010", "Parameter input is pending");
     }
-    SQL_NO_DATA
+    stmt.batch_counts.pop_front();
+    if let Some(&count) = stmt.batch_counts.front() {
+        stmt.row_count = count;
+        SQL_SUCCESS
+    } else {
+        stmt.reset_cursor();
+        SQL_NO_DATA
+    }
 }
 
 // SQL_DATA_AT_EXEC and SQL_LEN_DATA_AT_EXEC use the application pointer
 // as an opaque token. Never dereference it as a parameter buffer.
 struct PendingExecution {
+    batch: input::Batch,
     sql: String,
     requested: usize,
     limit: usize,
@@ -3756,18 +3754,6 @@ struct DeferredInput {
     bytes: Vec<u8>,
     received: bool,
     is_null: bool,
-}
-
-impl BoundParam {
-    unsafe fn indicator(&self) -> SQLLEN {
-        if self.ind_ptr != 0 && (self.ind_ptr as *const SQLLEN).read_unaligned() == SQL_NULL_DATA {
-            SQL_NULL_DATA
-        } else if self.len_ptr != 0 {
-            (self.len_ptr as *const SQLLEN).read_unaligned()
-        } else {
-            SQL_NTS as SQLLEN
-        }
-    }
 }
 
 impl DeferredInput {
@@ -3833,35 +3819,9 @@ impl DeferredInput {
         let length = if length >= 0 {
             length as usize
         } else if length == SQL_NTS as SQLLEN && self.c_type != SQL_C_BINARY {
-            let unit = if self.c_type == SQL_C_WCHAR { 2 } else { 1 };
             let max = limit.saturating_sub(self.bytes.len());
-            let mut n = 0;
-            let mut checked = 0;
-            loop {
-                if n > max {
-                    return Err(too_long());
-                }
-                // Never probe through the end of an accessible page merely
-                // because the driver's SQL length limit is much larger.
-                if n + unit > checked {
-                    let start = (data as usize).checked_add(n).ok_or_else(unreadable)?;
-                    let span = (4096 - (start & 4095)).max(unit).min(max - n + unit);
-                    if crate::kernel32::memory::inaccessible(start, span, false).is_some() {
-                        return Err(unreadable());
-                    }
-                    checked = n + span;
-                }
-                let end = if unit == 1 {
-                    data.cast::<u8>().add(n).read() == 0
-                } else {
-                    data.cast::<u8>().add(n).cast::<u16>().read_unaligned() == 0
-                };
-                if end {
-                    break;
-                }
-                n += unit;
-            }
-            n
+            parameters::terminated_bytes(data.cast(), self.c_type == SQL_C_WCHAR, max)?
+                .ok_or_else(too_long)?
         } else {
             return Err(invalid_length());
         };
@@ -3936,21 +3896,33 @@ pub unsafe extern "win64" fn SQLParamData(hstmt: SQLHANDLE, token: *mut SQLPOINT
             return SQL_ERROR;
         }
     }
-    if let Some(input) = pending.inputs.get(pending.requested) {
-        if token.is_null() {
-            stmt.diag
-                .push(DiagRecord::new("HY009", 0, "Null parameter token output"));
+    if pending.requested == pending.inputs.len() {
+        let Some(mut ready) = stmt.pending.take() else {
             return SQL_ERROR;
+        };
+        let sql = std::mem::take(&mut ready.sql);
+        let rc = execute_with_inputs(&mut state, hstmt, &sql, None, Some(ready));
+        if rc != SQL_NEED_DATA {
+            return rc;
         }
-        token.write_unaligned(input.token as SQLPOINTER);
-        pending.requested += 1;
-        return SQL_NEED_DATA;
+        // A subsequent row needs data. Return its first token in this call,
+        // without replaying any previously completed parameter set.
     }
-    let Some(ready) = stmt.pending.take() else {
-        return SQL_ERROR;
+    let Some(OdbcHandle::Stmt(stmt)) = state.handles.get_mut(&(hstmt as usize)) else {
+        return SQL_INVALID_HANDLE;
     };
-    drop(state);
-    execute_with_inputs(hstmt, &ready.sql, None, Some(&ready.inputs))
+    let Some(pending) = stmt.pending.as_mut() else {
+        return stmt.error("HY010", "No pending parameter input");
+    };
+    let Some(input) = pending.inputs.get(pending.requested) else {
+        return stmt.error("HY010", "No pending parameter token");
+    };
+    if token.is_null() || !metadata::writable(token as usize, size_of::<SQLPOINTER>()) {
+        return stmt.error("HY009", "Inaccessible parameter token output");
+    }
+    token.write_unaligned(input.token as SQLPOINTER);
+    pending.requested += 1;
+    SQL_NEED_DATA
 }
 
 pub unsafe extern "win64" fn SQLCancel(hstmt: SQLHANDLE) -> SQLRETURN {
@@ -3960,6 +3932,9 @@ pub unsafe extern "win64" fn SQLCancel(hstmt: SQLHANDLE) -> SQLRETURN {
     };
     stmt.diag.clear();
     stmt.pending = None;
+    if !stmt.batch_counts.is_empty() {
+        stmt.reset_cursor();
+    }
     SQL_SUCCESS
 }
 
@@ -4022,7 +3997,7 @@ pub unsafe extern "win64" fn SQLSetStmtOption(
     value: SQLULEN,
 ) -> SQLRETURN {
     match option as i32 {
-        SQL_MAX_ROWS | SQL_ROWSET_SIZE => {
+        SQL_MAX_ROWS | SQL_ROWSET_SIZE | SQL_ATTR_RETRIEVE_DATA | SQL_ATTR_USE_BOOKMARKS => {
             SQLSetStmtAttr(hstmt, option as i32, value as SQLPOINTER, 0)
         }
         _ => statement_error(hstmt, "HY092", "Unsupported statement option"),
@@ -4035,7 +4010,7 @@ pub unsafe extern "win64" fn SQLGetStmtOption(
     value: SQLPOINTER,
 ) -> SQLRETURN {
     match option as i32 {
-        SQL_MAX_ROWS | SQL_ROW_NUMBER | SQL_ROWSET_SIZE => {
+        SQL_MAX_ROWS | SQL_ROW_NUMBER | SQL_ROWSET_SIZE | SQL_ATTR_RETRIEVE_DATA | SQL_ATTR_USE_BOOKMARKS => {
             SQLGetStmtAttr(hstmt, option as i32, value, 0, std::ptr::null_mut())
         }
         _ => statement_error(hstmt, "HY092", "Unsupported statement option"),
@@ -4108,21 +4083,7 @@ pub unsafe extern "win64" fn SQLExtendedFetch(
     row_count: *mut SQLULEN,
     row_status: *mut SQLUSMALLINT,
 ) -> SQLRETURN {
-    // The local driver supports a single-row rowset only.
-    let rc = SQLFetchScroll(hstmt, orientation as SQLSMALLINT, offset);
-    let status = match rc {
-        SQL_SUCCESS => 0,           // SQL_ROW_SUCCESS
-        SQL_SUCCESS_WITH_INFO => 6, // SQL_ROW_SUCCESS_WITH_INFO
-        SQL_NO_DATA => 3,           // SQL_ROW_NOROW
-        _ => return rc,
-    };
-    if !row_count.is_null() {
-        std::ptr::write_unaligned(row_count, usize::from(rc != SQL_NO_DATA));
-    }
-    if !row_status.is_null() {
-        std::ptr::write_unaligned(row_status, status);
-    }
-    rc
+    rowset::fetch(hstmt, orientation, offset, Some((row_count, row_status)))
 }
 
 pub unsafe extern "win64" fn SQLNumParams(
@@ -4134,25 +4095,31 @@ pub unsafe extern "win64" fn SQLNumParams(
         Ok(parts) => parts,
         Err(rc) => return rc,
     };
-    let Some(sql) = stmt.prepared_sql.as_deref() else {
-        stmt.diag
-            .push(DiagRecord::new("HY010", 0, "No prepared statement"));
-        return SQL_ERROR;
-    };
-    let native = match prepare_local(db, sql) {
-        Ok(s) => s,
-        Err(diag) => {
-            stmt.diag.push(diag);
-            return SQL_ERROR;
+    if stmt.pending.is_some() {
+        return stmt.error("HY010", "Parameter input is pending");
+    }
+    let count = if let Some((_, count)) = stmt.last_direct.as_ref() {
+        *count
+    } else if let Some(sql) = stmt.prepared_sql.as_deref() {
+        match parameters::count_markers(db, sql) {
+            Ok(n) => n,
+            Err(diag) => {
+                stmt.diag.push(diag);
+                return SQL_ERROR;
+            }
         }
+    } else {
+        return stmt.error("HY010", "No prepared or executed statement");
     };
-    let Ok(count) = SQLSMALLINT::try_from(winsqlite3::sqlite3_bind_parameter_count(native.0))
-    else {
+    let Ok(count) = SQLSMALLINT::try_from(count) else {
         stmt.diag
             .push(DiagRecord::new("22003", 0, "Too many parameters"));
         return SQL_ERROR;
     };
     if !param_count_ptr.is_null() {
+        if crate::kernel32::memory::inaccessible(param_count_ptr as usize, size_of::<SQLSMALLINT>(), true).is_some() {
+            return stmt.error("HY009", "Inaccessible parameter count");
+        }
         std::ptr::write_unaligned(param_count_ptr, count);
     }
     SQL_SUCCESS
@@ -4268,21 +4235,24 @@ pub unsafe extern "win64" fn SQLSetScrollOptions(
         return SQL_INVALID_HANDLE;
     };
     stmt.diag.clear();
-    if concurrency != 1 || !matches!(keyset, 0 | -3) || rowset != 1 {
+    if concurrency != 1 || !matches!(keyset, 0 | -3) || rowset == 0
+        || (keyset == 0 && stmt.bookmarks_enabled())
+    {
         stmt.diag.push(DiagRecord::new(
             "HYC00",
             0,
-            "Only single-row read-only forward and static cursors are supported",
+            "Only read-only forward and static cursors are supported",
         ));
         return SQL_ERROR;
     }
     stmt.attrs
         .insert(SQL_ATTR_CURSOR_TYPE, if keyset == -3 { 3 } else { 0 });
     stmt.attrs.insert(SQL_ATTR_CONCURRENCY, 1);
+    stmt.attrs.insert(SQL_ROWSET_SIZE, rowset as usize);
     SQL_SUCCESS
 }
 
-// A static one-row rowset supports repositioning the SQLGetData cursor.
+// SQL_POSITION and SQL_REFRESH operate on the last fetched block.
 // Positioned writes and locking require a driver with updateable cursors.
 pub unsafe extern "win64" fn SQLSetPos(
     hstmt: SQLHANDLE,
@@ -4290,6 +4260,9 @@ pub unsafe extern "win64" fn SQLSetPos(
     operation: SQLUSMALLINT,
     lock: SQLUSMALLINT,
 ) -> SQLRETURN {
+    if operation == 1 && lock == 0 {
+        return rowset::refresh(hstmt, row);
+    }
     let mut state = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
     let Some(OdbcHandle::Stmt(stmt)) = state.handles.get_mut(&(hstmt as usize)) else {
         return SQL_INVALID_HANDLE;
@@ -4303,7 +4276,10 @@ pub unsafe extern "win64" fn SQLSetPos(
         ));
         return SQL_ERROR;
     }
-    if row != 1 || (stmt.row_cursor as usize) >= stmt.rows.len() {
+    if row == 0 || stmt.attrs.get(&SQL_ATTR_CURSOR_TYPE) == Some(&0) {
+        return stmt.error("HY109", "Invalid cursor position");
+    }
+    if row > stmt.rowset.count {
         stmt.diag.push(DiagRecord::new(
             "HY107",
             0,
@@ -4311,6 +4287,7 @@ pub unsafe extern "win64" fn SQLSetPos(
         ));
         return SQL_ERROR;
     }
+    stmt.row_cursor = (stmt.rowset.first + row - 1) as isize;
     stmt.get_data = None;
     SQL_SUCCESS
 }
@@ -4351,10 +4328,26 @@ pub unsafe extern "win64" fn SQLGetData(
             .push(DiagRecord::new("24000", 0, "Invalid cursor state"));
         return SQL_ERROR;
     };
-    let Some(cell) = row.get((column as usize).wrapping_sub(1)) else {
-        stmt.diag
-            .push(DiagRecord::new("07009", 0, "Invalid descriptor index"));
-        return SQL_ERROR;
+    let slot = (stmt.row_cursor as usize).saturating_sub(stmt.rowset.first);
+    if (stmt.attrs.get(&SQL_ATTR_CURSOR_TYPE) == Some(&0) && stmt.rowset.capacity > 1)
+        || stmt.rowset.failed_slots.binary_search(&slot).is_ok()
+    {
+        return stmt.error("HY109", "Invalid cursor position for SQLGetData");
+    }
+    let bookmark;
+    let cell = if column == 0 {
+        if !stmt.bookmarks_enabled() {
+            return stmt.error("07009", "Bookmarks are disabled");
+        }
+        if target != SQL_C_BINARY {
+            return stmt.error("HY003", "Expected SQL_C_VARBOOKMARK");
+        }
+        bookmark = CellVal::Blob(stmt.bookmark(stmt.row_cursor as usize).to_le_bytes().to_vec());
+        &bookmark
+    } else if let Some(cell) = row.get(column as usize - 1) {
+        cell
+    } else {
+        return stmt.error("07009", "Invalid descriptor index");
     };
     if output.is_null() || capacity < 0 {
         stmt.diag.push(DiagRecord::new(
@@ -4372,7 +4365,21 @@ pub unsafe extern "win64" fn SQLGetData(
         ));
         return SQL_ERROR;
     }
-    let target = default_target(&stmt.cols[column as usize - 1], target);
+    let target = if column == 0 { SQL_C_BINARY } else {
+        default_target(&stmt.cols[column as usize - 1], target)
+    };
+    let width = match rowset::output_width(target, capacity) {
+        Ok(n) => n,
+        Err(diag) => {
+            stmt.diag.push(diag);
+            return SQL_ERROR;
+        }
+    };
+    if !indicator.is_null()
+        && crate::kernel32::memory::inaccessible(indicator as usize, size_of::<SQLLEN>(), true).is_some()
+    {
+        return stmt.error("HY009", "Inaccessible data indicator");
+    }
     if stmt
         .get_data
         .as_ref()
@@ -4402,12 +4409,26 @@ pub unsafe extern "win64" fn SQLGetData(
         return SQL_NO_DATA;
     }
     if matches!(cell, CellVal::Null) || !matches!(target, SQL_C_CHAR | SQL_C_WCHAR | SQL_C_BINARY) {
-        let rc = write_cell_to_guest(cell, target, output, capacity, indicator);
-        read.done = rc == SQL_SUCCESS;
-        if rc == SQL_ERROR {
-            stmt.diag.push(DiagRecord::new("22003", 0, "Cannot convert column value"));
+        if !matches!(cell, CellVal::Null)
+            && crate::kernel32::memory::inaccessible(output as usize, width, true).is_some()
+        {
+            return stmt.error("HY009", "Inaccessible data output");
         }
-        return rc;
+        return match write_cell_to_guest(cell, target, output, capacity, indicator) {
+            Ok(warning) => {
+                read.done = true;
+                if let Some(diag) = warning {
+                    stmt.diag.push(diag);
+                    SQL_SUCCESS_WITH_INFO
+                } else {
+                    SQL_SUCCESS
+                }
+            }
+            Err(diag) => {
+                stmt.diag.push(diag);
+                SQL_ERROR
+            }
+        };
     }
     let unit = match target {
         SQL_C_CHAR => 1,
@@ -4418,6 +4439,10 @@ pub unsafe extern "win64" fn SQLGetData(
     let room = if unit == 2 { room & !1 } else { room };
     let remaining = read.data.len() - read.offset;
     let copy = remaining.min(room);
+    let written = copy + unit.min(capacity as usize);
+    if crate::kernel32::memory::inaccessible(output as usize, written, true).is_some() {
+        return stmt.error("HY009", "Inaccessible data output");
+    }
     if !indicator.is_null() {
         indicator.write_unaligned(remaining as isize);
     }
@@ -4486,8 +4511,8 @@ unsafe fn local_info(
         10 | 77 => "03.80",
         14 => "\\",
         17 => "SQLite",
-        19 | 38 | 87 => "Y",
-        20 | 21 | 36 | 37 | 111 | 10002 | 10003 => "N",
+        19 | 38 | 87 | 10002 => "Y",
+        20 | 21 | 36 | 37 | 111 | 10003 => "N",
         25 => {
             if dbc.access_mode == 1 {
                 "Y"
@@ -4515,9 +4540,9 @@ unsafe fn local_info(
             ""
         } // SQL_NC_LOW
         8 => {
-            large = Some(0x3f);
+            large = Some(0xbf);
             ""
-        } // NEXT, FIRST, LAST, PRIOR, ABSOLUTE, RELATIVE
+        } // NEXT, FIRST, LAST, PRIOR, ABSOLUTE, RELATIVE, BOOKMARK
         26 | 72 => {
             large = Some(8);
             ""
@@ -4527,19 +4552,48 @@ unsafe fn local_info(
             ""
         } // SQL_SO_FORWARD_ONLY | SQL_SO_STATIC
         78 | 79 => {
-            large = Some(1);
+            large = Some(if kind == 78 { 1 } else { 3 });
             ""
-        } // SQL_LCK_NO_CHANGE / SQL_POS_POSITION
+        } // SQL_LCK_NO_CHANGE / SQL_POS_POSITION | SQL_POS_REFRESH
         81 => {
-            large = Some(0xb);
+            large = Some(0xf);
             ""
-        } // SQL_GD_ANY_COLUMN | SQL_GD_ANY_ORDER | SQL_GD_BOUND
+        } // SQL_GD_ANY_COLUMN | SQL_GD_ANY_ORDER | SQL_GD_BLOCK | SQL_GD_BOUND
+        82 => {
+            large = Some(0x48);
+            ""
+        } // SQL_BP_SCROLL | SQL_BP_TRANSACTION (materialized static cursor)
+        153 | 154 => {
+            large = Some(if kind == 153 { 1 } else { 3 });
+            ""
+        } // SQL_PARC_BATCH / SQL_PAS_NO_SELECT
+        146 | 167 => {
+            // Forward-only cursors only advance. Static cursors also support
+            // scrolling, bookmarks, SQL_POSITION and SQL_REFRESH without locks.
+            large = Some(if kind == 167 { 0x0008_124f } else { 1 });
+            ""
+        }
+        147 | 168 => {
+            large = Some(0x1001);
+            ""
+        } // SQL_CA2_READ_ONLY_CONCURRENCY | SQL_CA2_CRC_EXACT
         _ => {
             dbc.diag
                 .push(DiagRecord::new("HY096", 0, "Unsupported information type"));
             return SQL_ERROR;
         }
     };
+    let width = if small.is_some() {
+        2
+    } else if large.is_some() {
+        4
+    } else {
+        capacity.max(0) as usize
+    };
+    if !metadata::writable(output as usize, width) || !metadata::writable(length as usize, 2) {
+        dbc.diag.push(DiagRecord::new("HY009", 0, "Inaccessible information output"));
+        return SQL_ERROR;
+    }
     let (truncated, len) = if let Some(v) = small {
         if !output.is_null() {
             output.cast::<u16>().write_unaligned(v);
@@ -4608,8 +4662,10 @@ pub unsafe extern "win64" fn SQLGetInfoW(
 // SQL_API_* identifiers in Wine include/sql.h and sqlext.h differ from
 // the DLL ordinals. Keep both ODBC 2 and ODBC 3 capability masks honest.
 const SUPPORTED_FUNCTIONS: &[u16] = &[
-    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 40, 41, 42,
-    43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 57, 59, 60, 61, 62, 63, 64, 65, 68, 69, 71,
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 40, 41,
+    42,
+    43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67,
+    68, 69, 70, 71,
     72, 73, 1001, 1002, 1003, 1004, 1005, 1006, 1007, 1008, 1009, 1010, 1011, 1012, 1014, 1016,
     1017, 1018, 1019, 1020, 1021,
 ];
@@ -4623,9 +4679,10 @@ pub unsafe extern "win64" fn SQLGetFunctions(
         return SQL_INVALID_HANDLE;
     };
     dbc.diag.clear();
-    if supported_ptr.is_null() {
+    let units = match function_id { 999 => 250, 0 => 100, _ => 1 };
+    if supported_ptr.is_null() || !metadata::writable(supported_ptr as usize, units * size_of::<u16>()) {
         dbc.diag
-            .push(DiagRecord::new("HY009", 0, "Null capability output"));
+            .push(DiagRecord::new("HY009", 0, "Inaccessible capability output"));
         return SQL_ERROR;
     }
     match function_id {
@@ -4685,14 +4742,14 @@ const COLUMN_FIELDS: &str = r#"
       SELECT m.name AS tbl, m.sql AS ddl, p.cid, p.name AS col, p.pk, p.dflt_value,
         coalesce(nullif(p.type,''),'BLOB') AS decl,
         CASE WHEN upper(p.type) LIKE '%INT%' THEN 4
-             WHEN upper(p.type) LIKE '%BLOB%' OR p.type='' THEN -3
+             WHEN upper(p.type) LIKE '%BLOB%' OR upper(p.type) LIKE '%BIN%' OR p.type='' THEN -3
              WHEN upper(p.type) LIKE '%REAL%' OR upper(p.type) LIKE '%FLOA%'
                OR upper(p.type) LIKE '%DOUB%' THEN 8 ELSE 12 END AS dtype,
         CASE WHEN p."notnull" OR (p.pk AND (upper(p.type)='INTEGER'
              OR upper(m.sql) LIKE '%WITHOUT ROWID%')) THEN 0 ELSE 1 END AS can_null
       FROM main.sqlite_master AS m JOIN pragma_table_xinfo(m.name, 'main') AS p
       WHERE m.type IN ('table','view') AND m.name NOT GLOB 'sqlite_*' AND p.hidden != 1
-        AND '' LIKE coalesce(?1,'%') AND '' LIKE coalesce(?2,'%')
+        AND '' LIKE coalesce(?1,'%') ESCAPE '\' AND '' LIKE coalesce(?2,'%') ESCAPE '\'
     ), sizes AS (
       SELECT *, CASE dtype WHEN 4 THEN 10 WHEN 8 THEN 15 WHEN -3 THEN 4096
                   ELSE coalesce(nullif(cast(substr(decl, nullif(instr(decl,'('),0)+1) AS INTEGER),0),255)
@@ -4767,7 +4824,7 @@ const ODBC_TABLES: &str = r#"
     SELECT NULL AS TABLE_CAT, NULL AS TABLE_SCHEM, name AS TABLE_NAME,
         upper(type) AS TABLE_TYPE, NULL AS REMARKS
     FROM main.sqlite_master WHERE type IN ('table','view') AND name NOT GLOB 'sqlite_*'
-        AND '' LIKE coalesce(?1,'%') AND '' LIKE coalesce(?2,'%')
+        AND '' LIKE coalesce(?1,'%') ESCAPE '\' AND '' LIKE coalesce(?2,'%') ESCAPE '\'
         AND name LIKE coalesce(?3,'%') ESCAPE '\'
         AND (?4 IS NULL OR instr(?4, ',' || upper(type) || ',') > 0)
     ORDER BY TABLE_TYPE, name"#;
@@ -4782,6 +4839,13 @@ unsafe fn catalog_query(
     wide: bool,
     inputs: &[(*const c_void, SQLSMALLINT)],
 ) -> SQLRETURN {
+    let metadata_id = {
+        let state = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
+        let Some(OdbcHandle::Stmt(stmt)) = state.handles.get(&(hstmt as usize)) else {
+            return SQL_INVALID_HANDLE;
+        };
+        stmt.attrs.get(&SQL_ATTR_METADATA_ID) == Some(&1)
+    };
     let mut args = Vec::with_capacity(inputs.len() + 2);
     for &(ptr, len) in inputs {
         if ptr.is_null() {
@@ -4794,10 +4858,15 @@ unsafe fn catalog_query(
             args.push(Some(read_sql_str_a(ptr.cast(), i32::from(len))));
         }
     }
+    if metadata_id {
+        if let Err(reason) = catalog::identifier_filters(&operation, &mut args) {
+            return statement_error(hstmt, "HY009", reason);
+        }
+    }
     let combined;
     let sql = match operation {
         CatalogCall::Tables => {
-            if args[..3].iter().all(|a| a.as_deref() == Some("")) && args[3].as_deref() == Some("%")
+            if !metadata_id && args[..3].iter().all(|a| a.as_deref() == Some("")) && args[3].as_deref() == Some("%")
             {
                 ODBC_TABLE_TYPES
             } else {
@@ -5467,7 +5536,7 @@ pub unsafe extern "win64" fn SQLGetCursorNameW(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     #[test]
@@ -5617,7 +5686,7 @@ mod tests {
         }
     }
 
-    unsafe fn with_memory_database(test: impl FnOnce(SQLHANDLE, SQLHANDLE)) {
+    pub(in crate::misc) unsafe fn with_memory_database(test: impl FnOnce(SQLHANDLE, SQLHANDLE)) {
         let (mut env, mut conn, mut stmt) = (
             std::ptr::null_mut(),
             std::ptr::null_mut(),
@@ -5648,7 +5717,33 @@ mod tests {
         assert_eq!(SQLFreeEnv(env), SQL_SUCCESS);
     }
 
-    unsafe fn run(stmt: SQLHANDLE, sql: &str) {
+    pub(super) unsafe fn set(stmt: SQLHANDLE, attr: i32, value: usize) {
+        assert_eq!(
+            SQLSetStmtAttr(stmt, attr, value as SQLPOINTER, 0),
+            SQL_SUCCESS,
+            "attr {attr}"
+        );
+    }
+
+    pub(super) unsafe fn check_state(stmt: SQLHANDLE, code: &[u8; 5]) {
+        let mut state = [0u8; 6];
+        assert_eq!(
+            SQLGetDiagRec(
+                SQL_HANDLE_STMT,
+                stmt,
+                1,
+                state.as_mut_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut()
+            ),
+            SQL_SUCCESS,
+        );
+        assert_eq!(&state[..5], code);
+    }
+
+    pub(super) unsafe fn run(stmt: SQLHANDLE, sql: &str) {
         assert_eq!(
             SQLExecDirect(stmt, sql.as_ptr(), sql.len() as i32),
             SQL_SUCCESS,
@@ -5656,7 +5751,7 @@ mod tests {
         );
     }
 
-    unsafe fn field(stmt: SQLHANDLE, column: u16) -> String {
+    pub(in crate::misc) unsafe fn field(stmt: SQLHANDLE, column: u16) -> String {
         let mut out = [0u8; 128];
         let mut len = 0;
         assert_eq!(
@@ -5755,7 +5850,7 @@ mod tests {
                 let mut words = [0xa5u8; 502];
                 let mask = words.as_mut_ptr().add(1).cast::<u16>();
                 assert_eq!(SQLGetFunctions(conn, 999, mask), SQL_SUCCESS);
-                for (id, supported) in [(24usize, false), (65, true), (1001, true), (3999, false)] {
+                for (id, supported) in [(24usize, true), (25, false), (65, true), (1001, true), (3999, false)] {
                     assert_eq!(
                         mask.add(id >> 4).read_unaligned() & (1 << (id & 15)) != 0,
                         supported
@@ -5763,7 +5858,8 @@ mod tests {
                 }
                 assert_eq!((words[0], words[501]), (0xa5, 0xa5));
                 assert_eq!(SQLGetFunctions(conn, 0, mask), SQL_SUCCESS);
-                assert_eq!(mask.add(24).read_unaligned(), 0);
+                assert_eq!(mask.add(24).read_unaligned(), 1);
+                assert_eq!(mask.add(25).read_unaligned(), 0);
                 assert_eq!(mask.add(65).read_unaligned(), 1);
                 assert_eq!(SQLGetFunctions(conn, 65535, mask), SQL_SUCCESS);
                 assert_eq!(mask.read_unaligned(), 0);
@@ -5887,7 +5983,9 @@ mod tests {
                 assert_eq!(SQLSetConnectOption(conn, 102, 2), SQL_ERROR);
                 run(stmt, "INSERT INTO t VALUES(9.5, 42)");
                 assert_eq!(SQLSetStmtOption(stmt, 1, 1), SQL_SUCCESS);
-                assert_eq!(SQLSetStmtOption(stmt, 9, 2), SQL_ERROR);
+                assert_eq!(SQLSetStmtOption(stmt, 9, 0), SQL_ERROR);
+                assert_eq!(SQLSetStmtOption(stmt, 9, 2), SQL_SUCCESS);
+                assert_eq!(SQLSetStmtOption(stmt, 9, 1), SQL_SUCCESS);
                 run(stmt, "SELECT val,n FROM t ORDER BY n");
                 let mut status = 0xffff;
                 assert_eq!(
@@ -6207,7 +6305,8 @@ mod tests {
                     SQL_ERROR
                 );
                 let mut processed = 55usize;
-                assert_eq!(SQLParamOptions(stmt, 2, &mut processed), SQL_ERROR);
+                assert_eq!(SQLParamOptions(stmt, 0, &mut processed), SQL_ERROR);
+                assert_eq!(SQLParamOptions(stmt, 2, &mut processed), SQL_SUCCESS);
                 assert_eq!(SQLParamOptions(stmt, 1, &mut processed), SQL_SUCCESS);
                 assert_eq!(SQLSetScrollOptions(stmt, 1, -3, 1), SQL_SUCCESS);
                 run(stmt, "SELECT 'abcd', x'0102030405'");
@@ -6404,7 +6503,8 @@ mod tests {
                 );
                 assert_eq!(result as i16, SQL_SUCCESS);
                 assert_ne!(mask[1001 >> 4] & (1 << (1001 & 15)), 0);
-                assert_eq!(mask[24 >> 4] & (1 << (24 & 15)), 0);
+                assert_ne!(mask[24 >> 4] & (1 << (24 & 15)), 0);
+                assert_eq!(mask[25 >> 4] & (1 << (25 & 15)), 0);
                 run(stmt, "CREATE TABLE sample(id INTEGER PRIMARY KEY)");
                 let wide: Vec<u16> = "sample\0".encode_utf16().collect();
                 for name in ["SQLSpecialColumns", "SQLSpecialColumnsA", "SQLSpecialColumnsW"] {

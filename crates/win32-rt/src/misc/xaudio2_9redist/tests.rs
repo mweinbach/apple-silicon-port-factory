@@ -2846,3 +2846,187 @@ fn submit_source_buffer_validation_and_loop_before_play_begin() {
         assert_eq!(xa2_release(xa2), 0);
     }
 }
+
+// Exercise both system providers and the pre-existing redist order independently.
+// Version extrema and the one-IID check follow Wine 12.0-rc2
+// dlls/xaudio2_7/tests/xaudio2.c (Andrew Eikum, 2015, CodeWeavers, LGPL-2.1-or-later).
+#[test]
+fn system_factories_keep_dll_specific_interfaces_and_live_engine_state() {
+    type Create = unsafe extern "win64" fn(*mut *mut XAudio2Engine, u32, u32) -> i32;
+    type CreateVersion = unsafe extern "win64" fn(*mut *mut XAudio2Engine, u32, u32, u32) -> i32;
+    type Start = unsafe extern "win64" fn(*mut XAudio2Engine) -> i32;
+    for (dll, iid) in [
+        ("xaudio2_8.dll", IID_IXAUDIO2_8),
+        ("xaudio2_9.dll", IID_IXAUDIO2),
+    ] {
+        assert_eq!(crate::canonical_dll(dll), dll);
+        assert_eq!(crate::find_builtin(dll).unwrap().exports.len(), 7);
+        for (ordinal, name) in crate::misc::xaudio2_8::ORDINALS {
+            let named = crate::lookup(dll, name).unwrap();
+            assert_eq!(crate::lookup_ordinal(dll, *ordinal), Some(named));
+            if (2..=4).contains(ordinal) {
+                assert_eq!(crate::lookup("xaudio2_9redist.dll", name), Some(named));
+            }
+        }
+        unsafe {
+            let create: Create = std::mem::transmute(crate::lookup_ordinal(dll, 1).unwrap());
+            let versioned: CreateVersion =
+                std::mem::transmute(crate::lookup_ordinal(dll, 7).unwrap());
+            assert_eq!(versioned(std::ptr::null_mut(), 0, u32::MAX, 0), E_POINTER);
+            let mut storage = [0xabu8; 10];
+            let out = storage.as_mut_ptr().add(1).cast::<*mut XAudio2Engine>();
+            assert_eq!(versioned(out, 1, u32::MAX, 0), XAUDIO2_E_INVALID_CALL);
+            assert_eq!(storage, [0xab; 10]);
+            for version in [None, Some(0), Some(u32::MAX)] {
+                let hr = match version {
+                    None => create(out, 0, u32::MAX),
+                    Some(v) => versioned(out, 0, u32::MAX, v),
+                };
+                assert_eq!(hr, S_OK);
+                let engine = out.read_unaligned();
+                assert!(!engine.is_null());
+                assert_eq!((storage[0], storage[9]), (0xab, 0xab));
+                for ask in [IID_IUnknown, IID_IXAUDIO2_7, IID_IXAUDIO2_8, IID_IXAUDIO2] {
+                    let mut result = engine.cast::<c_void>();
+                    let hr = xa2_query_interface(engine, &ask, &mut result);
+                    if ask == IID_IUnknown || ask == iid {
+                        assert_eq!(hr, S_OK);
+                        assert_eq!(result, engine.cast());
+                        assert_eq!(xa2_release(engine), 1);
+                    } else {
+                        assert_eq!(hr, E_NOINTERFACE);
+                        assert!(result.is_null());
+                    }
+                }
+                // No mastering voice is created. Start/stop affect only engine state.
+                let core = &(*engine).core;
+                xa2_stop_engine(engine);
+                assert!(!core.running.load(Ordering::Acquire));
+                let start: Start = std::mem::transmute((*(*engine).vtbl)[8].0);
+                assert_eq!(start(engine), S_OK);
+                assert!(core.running.load(Ordering::Acquire));
+                assert_eq!(xa2_release(engine), 0);
+            }
+        }
+    }
+    assert_eq!(crate::lookup_ordinal("xaudio2_9redist.dll", 7), None);
+    assert_eq!(
+        crate::lookup("xaudio2_9redist.dll", "XAudio2CreateWithVersionInfo"),
+        None
+    );
+}
+
+unsafe fn call_x3d_initialize(entry: *const (), speed: f32, handle: *mut [u8; 20]) -> i32 {
+    #[cfg(target_arch = "aarch64")]
+    {
+        // As in the JIT's native-call dispatcher, RCX and R8 are positional.
+        // XMM0 and RDX deliberately disagree with the speed in XMM1.
+        type Bridge = unsafe extern "C" fn(
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            u64,
+            f64,
+            f64,
+            f64,
+            f64,
+        ) -> i32;
+        let init: Bridge = std::mem::transmute(entry);
+        init(
+            3,
+            0,
+            handle as u64,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0.0,
+            f64::from_bits(speed.to_bits() as u64),
+            0.0,
+            0.0,
+        )
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let init: unsafe extern "win64" fn(u32, f32, *mut [u8; 20]) -> i32 =
+            std::mem::transmute(entry);
+        init(3, speed, handle)
+    }
+}
+
+#[test]
+fn system_and_redist_x3d_guest_slots_use_xmm1_for_doppler_speed() {
+    type Calculate =
+        unsafe extern "win64" fn(*const [u8; 20], *const c_void, *const c_void, u32, *mut c_void);
+    for (dll, calc_ord, init_ord) in [
+        ("xaudio2_8.dll", 5, 6),
+        ("xaudio2_9.dll", 5, 6),
+        ("xaudio2_9redist.dll", 6, 5),
+    ] {
+        let init = crate::lookup_ordinal(dll, init_ord).unwrap();
+        let calc = crate::lookup_ordinal(dll, calc_ord).unwrap();
+        assert_eq!(init, crate::bridge_entry!(x3daudio_initialize_impl));
+        assert_eq!(calc, X3DAudioCalculate as *const ());
+        assert_eq!(crate::lookup(dll, "X3DAudioInitialize"), Some(init));
+        assert_eq!(crate::lookup(dll, "X3DAudioCalculate"), Some(calc));
+        unsafe {
+            let mut bytes = [0xa5u8; 22];
+            let handle = bytes.as_mut_ptr().add(1).cast::<[u8; 20]>();
+            assert_eq!(call_x3d_initialize(init, 0.0, handle), E_INVALIDARG);
+            assert_eq!(bytes, [0xa5; 22]);
+            assert_eq!(call_x3d_initialize(init, 200.0, handle), S_OK);
+            assert_eq!((bytes[0], bytes[21]), (0xa5, 0xa5));
+            let listener = X3DAudioListener {
+                orient_front: X3DAudioVector::new(0.0, 0.0, 1.0),
+                orient_top: X3DAudioVector::new(0.0, 1.0, 0.0),
+                ..std::mem::zeroed()
+            };
+            let emitter = X3DAudioEmitter {
+                channel_count: 1,
+                orient_front: listener.orient_front,
+                orient_top: listener.orient_top,
+                position: X3DAudioVector::new(0.0, 0.0, 5.0),
+                velocity: X3DAudioVector::new(0.0, 0.0, -50.0),
+                curve_distance_scaler: 1.0,
+                doppler_scaler: 1.0,
+                ..std::mem::zeroed()
+            };
+            let mut settings = X3DAudioDspSettings {
+                src_channel_count: 1,
+                dst_channel_count: 2,
+                ..std::mem::zeroed()
+            };
+            let calculate: Calculate = std::mem::transmute(calc);
+            calculate(
+                handle,
+                std::ptr::addr_of!(listener).cast(),
+                std::ptr::addr_of!(emitter).cast(),
+                X3DAUDIO_CALCULATE_DOPPLER,
+                std::ptr::addr_of_mut!(settings).cast(),
+            );
+            assert_eq!({ settings.emitter_to_listener_distance }, 5.0);
+            assert!((settings.doppler_factor - 4.0 / 3.0).abs() < 1e-6);
+        }
+    }
+}

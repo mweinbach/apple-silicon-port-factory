@@ -21,9 +21,11 @@
 //! dlls/mfplat/main.c (Copyright 2014 Austin English) and mediatype.c
 //! (Copyright 2017 Alistair Leslie-Hughes), LGPL-2.1-or-later.
 
-mod async_work;
+pub(super) mod async_work;
 pub(crate) mod attributes;
 mod buffer;
+pub(super) mod byte_stream;
+mod d3d12_sync;
 mod legacy_buffer;
 pub(crate) mod descriptors;
 mod dxgi_buffer;
@@ -33,9 +35,37 @@ pub(crate) mod format_helpers;
 pub(crate) mod mft_enum;
 pub(crate) mod representations;
 pub(crate) mod sample;
+pub(super) mod sink_io;
+pub(super) mod time_source;
+pub(crate) mod video_formats;
+
+pub use time_source::MFCreateSystemTimeSource;
+// @exports MFCreateSystemTimeSource
+
+pub use d3d12_sync::MFCreateD3D12SynchronizationObject;
+// @exports MFCreateD3D12SynchronizationObject
+
+pub use video_formats::{MFCreateDXSurfaceBuffer, MFCreateVideoSampleAllocatorEx};
+// @exports MFCreateDXSurfaceBuffer MFCreateVideoSampleAllocatorEx
+
+pub use byte_stream::{
+    MFBeginCreateFile, MFCancelCreateFile, MFCreateFile, MFCreateMFByteStreamOnStream,
+    MFCreateMFByteStreamOnStreamEx, MFCreateMFByteStreamWrapper, MFCreateTempFile, MFEndCreateFile,
+};
+// @exports MFBeginCreateFile MFCancelCreateFile MFCreateFile MFCreateMFByteStreamOnStream
+// @exports MFCreateMFByteStreamOnStreamEx MFCreateMFByteStreamWrapper MFCreateTempFile MFEndCreateFile
+
+pub use super::mf::MFCreateSourceResolver;
+// @exports MFCreateSourceResolver
+pub use super::mf::source_resolver::{MFRegisterLocalByteStreamHandler, MFRegisterLocalSchemeHandler};
+// @exports MFRegisterLocalByteStreamHandler MFRegisterLocalSchemeHandler
+
+pub use format_helpers::{
+    MFCalculateBitmapImageSize, MFCreateVideoMediaTypeFromBitMapInfoHeaderEx, MFValidateMediaTypeSize,
+};
+// @exports MFCalculateBitmapImageSize MFCreateVideoMediaTypeFromBitMapInfoHeaderEx MFValidateMediaTypeSize
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::com::{guid, Guid};
 use crate::types::{BOOL, HRESULT, S_OK};
@@ -45,6 +75,12 @@ use crate::types::{BOOL, HRESULT, S_OK};
 pub static EXTRA_EXPORTS: &[crate::Export] = &[
     crate::Export { name: "MFInitVideoFormat_RGB", ptr: crate::Ptr(crate::misc::evr::MFInitVideoFormat_RGB as *const ()) },
     crate::Export { name: "MFConvertColorInfoToDXVA", ptr: crate::Ptr(crate::misc::evr::MFConvertColorInfoToDXVA as *const ()) },
+    crate::Export { name: "MFConvertColorInfoFromDXVA", ptr: crate::Ptr(crate::misc::evr::MFConvertColorInfoFromDXVA as *const ()) },
+    crate::Export { name: "MFConvertFromFP16Array", ptr: crate::Ptr(crate::misc::evr::MFConvertFromFP16Array as *const ()) },
+    crate::Export { name: "MFConvertToFP16Array", ptr: crate::Ptr(crate::misc::evr::MFConvertToFP16Array as *const ()) },
+    crate::Export { name: "MFGetUncompressedVideoFormat", ptr: crate::Ptr(crate::misc::evr::MFGetUncompressedVideoFormat as *const ()) },
+    crate::Export { name: "MFCreateVideoMediaTypeFromBitMapInfoHeader", ptr: crate::Ptr(crate::misc::evr::MFCreateVideoMediaTypeFromBitMapInfoHeader as *const ()) },
+    crate::Export { name: "MFCreateVideoMediaTypeFromVideoInfoHeader2", ptr: crate::Ptr(crate::misc::evr::MFCreateVideoMediaTypeFromVideoInfoHeader2 as *const ()) },
 ];
 pub static ORDINALS: &[(u16, &str)] = &[];
 
@@ -156,11 +192,9 @@ pub const IID_IMFCollection: Guid = guid("5bc8a76b-869a-46a3-9b03-fa218a66aebe")
 // Platform Lifecycle & Win64 Export Facade
 // ============================================================================
 
-static MF_STARTUP_REFS: AtomicU32 = AtomicU32::new(0);
-
-/// Current `MFStartup` reference count (useful for diagnostics and tests).
+/// Both Media Foundation and RTWorkQ clients hold references to the same platform.
 pub fn startup_ref_count() -> u32 {
-    MF_STARTUP_REFS.load(Ordering::Acquire)
+    crate::misc::rtworkq::startup_ref_count()
 }
 
 pub unsafe extern "win64" fn MFStartup(version: u32, dw_flags: u32) -> HRESULT {
@@ -170,17 +204,11 @@ pub unsafe extern "win64" fn MFStartup(version: u32, dw_flags: u32) -> HRESULT {
         log::warn!(target: "mfplat", "MFStartup(version={version:#x}, flags={dw_flags:#x}) -> MF_E_BAD_STARTUP_VERSION");
         return MF_E_BAD_STARTUP_VERSION;
     }
-    let count = MF_STARTUP_REFS.fetch_add(1, Ordering::AcqRel) + 1;
-    log::debug!(target: "mfplat", "MFStartup(version={version:#x}, flags={dw_flags:#x}) -> S_OK (refs={count})");
-    S_OK
+    crate::misc::rtworkq::RtwqStartup()
 }
 
 pub unsafe extern "win64" fn MFShutdown() -> HRESULT {
-    let prev = MF_STARTUP_REFS
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| Some(n.saturating_sub(1)))
-        .unwrap_or(0);
-    log::debug!(target: "mfplat", "MFShutdown() -> S_OK (refs={})", prev.saturating_sub(1));
-    S_OK
+    crate::misc::rtworkq::RtwqShutdown()
 }
 
 pub unsafe extern "win64" fn MFGetSystemTime() -> i64 {
@@ -214,6 +242,43 @@ pub unsafe extern "win64" fn CreatePropertyStore(out: *mut *mut c_void) -> HRESU
     }
     const IID_PROPERTY_STORE: Guid = guid("886d8eeb-8cf2-4446-8d02-cdba1dbdcf99");
     crate::misc::propsys::create_memory_property_store(&IID_PROPERTY_STORE, out)
+}
+
+// https://learn.microsoft.com/windows/win32/medfound/mfcreateurlfrompath
+// Preserve S_FALSE and the original spelling when the input is already a URL.
+pub unsafe extern "win64" fn MFCreateURLFromPath(
+    path: *const u16,
+    out: *mut *mut u16,
+) -> HRESULT {
+    use crate::kernel32::memory::read_terminated_bytes;
+    use crate::misc::shlwapi::UrlCreateFromPathW;
+    use crate::types::{E_INVALIDARG, E_OUTOFMEMORY, E_POINTER};
+
+    const INTERNET_MAX_URL_LENGTH: usize = 32 + 4 + 2048;
+    if out.is_null() { return E_POINTER; }
+    if path.is_null() { return E_INVALIDARG; }
+    let mut bytes = match read_terminated_bytes::<2>(path as usize, INTERNET_MAX_URL_LENGTH + 1) {
+        Ok(bytes) => bytes,
+        Err(code) => return (0x8007_0000 | (code & 0xffff)) as HRESULT,
+    };
+    bytes.extend_from_slice(&[0, 0]);
+    let wide = bytes.as_ptr().cast::<u16>();
+    let mut url = vec![0u16; INTERNET_MAX_URL_LENGTH + 1];
+    let mut length = url.len() as u32;
+    let mut hr = UrlCreateFromPathW(wide, url.as_mut_ptr(), &mut length, 0);
+    if hr == E_POINTER && length as usize > url.len() {
+        // Spaces and percent signs can expand beyond the input limit.
+        url.resize(length as usize, 0);
+        hr = UrlCreateFromPathW(wide, url.as_mut_ptr(), &mut length, 0);
+    }
+    if hr < 0 { return hr; }
+    let count = length as usize + 1;
+    if count > url.len() { return E_POINTER; }
+    let allocated = crate::misc::ole32::CoTaskMemAlloc(count * 2).cast::<u16>();
+    if allocated.is_null() { return E_OUTOFMEMORY; }
+    std::ptr::copy_nonoverlapping(url.as_ptr(), allocated, count);
+    out.write_unaligned(allocated);
+    hr
 }
 
 pub unsafe extern "win64" fn MFCreatePathFromURL(
@@ -484,19 +549,12 @@ pub unsafe extern "win64" fn MFCreateSample(pp_imf_sample: *mut *mut c_void) -> 
 }
 
 pub unsafe extern "win64" fn MFCreateTrackedSample(out: *mut *mut c_void) -> HRESULT {
-    use crate::com::{com_call_qi, com_call_release};
-    use crate::misc::evr::{MFCreateVideoSampleFromSurface, IID_IMFTrackedSample};
+    use crate::misc::evr::{new_video_sample, IID_IMFTrackedSample};
     if out.is_null() {
         return crate::types::E_POINTER;
     }
-    let mut sample = std::ptr::null_mut();
-    let hr = MFCreateVideoSampleFromSurface(std::ptr::null_mut(), &mut sample);
-    if hr < 0 {
-        return hr;
-    }
-    let hr = com_call_qi(sample, &IID_IMFTrackedSample, out);
-    com_call_release(sample);
-    hr
+    let sample = new_video_sample(false);
+    crate::com::com_call_qi(sample.as_ptr(), &IID_IMFTrackedSample, out)
 }
 
 pub unsafe extern "win64" fn MFCreateDXGIDeviceManager(
@@ -546,8 +604,49 @@ pub unsafe extern "win64" fn MFInvokeCallback(p_async_result: *mut c_void) -> HR
     async_work::invoke_callback(p_async_result)
 }
 
+// Forwarders from Wine 12.0-rc2 dlls/mfplat/mfplat.spec. RTWorkQ and
+// Media Foundation must operate on the same work queue and callback state.
+// @exports MFAddPeriodicCallback MFAllocateWorkQueueEx MFBeginRegisterWorkQueueWithMMCSSEx
+// @exports MFBeginUnregisterWorkQueueWithMMCSS MFEndRegisterWorkQueueWithMMCSS
+// @exports MFEndUnregisterWorkQueueWithMMCSS MFGetWorkQueueMMCSSClass MFGetWorkQueueMMCSSTaskId
+// @exports MFGetWorkQueueMMCSSPriority MFLockPlatform MFLockSharedWorkQueue MFPutWaitingWorkItem
+// @exports MFRegisterPlatformWithMMCSS MFRemovePeriodicCallback MFUnregisterPlatformFromMMCSS MFUnlockPlatform
+// @exports MFJoinWorkQueue MFUnjoinWorkQueue
+pub use crate::misc::rtworkq::{
+    RtwqAddPeriodicCallback as MFAddPeriodicCallback,
+    RtwqAllocateWorkQueue as MFAllocateWorkQueueEx,
+    RtwqBeginRegisterWorkQueueWithMMCSS as MFBeginRegisterWorkQueueWithMMCSSEx,
+    RtwqBeginUnregisterWorkQueueWithMMCSS as MFBeginUnregisterWorkQueueWithMMCSS,
+    RtwqEndRegisterWorkQueueWithMMCSS as MFEndRegisterWorkQueueWithMMCSS,
+    RtwqEndUnregisterWorkQueueWithMMCSS as MFEndUnregisterWorkQueueWithMMCSS,
+    RtwqGetWorkQueueMMCSSClass as MFGetWorkQueueMMCSSClass,
+    RtwqGetWorkQueueMMCSSPriority as MFGetWorkQueueMMCSSPriority,
+    RtwqGetWorkQueueMMCSSTaskId as MFGetWorkQueueMMCSSTaskId,
+    RtwqJoinWorkQueue as MFJoinWorkQueue,
+    RtwqLockPlatform as MFLockPlatform,
+    RtwqLockSharedWorkQueue as MFLockSharedWorkQueue,
+    RtwqPutWaitingWorkItem as MFPutWaitingWorkItem,
+    RtwqRegisterPlatformWithMMCSS as MFRegisterPlatformWithMMCSS,
+    RtwqRemovePeriodicCallback as MFRemovePeriodicCallback,
+    RtwqUnjoinWorkQueue as MFUnjoinWorkQueue,
+    RtwqUnlockPlatform as MFUnlockPlatform,
+    RtwqUnregisterPlatformFromMMCSS as MFUnregisterPlatformFromMMCSS,
+};
+
+// Wine 12.0-rc2 dlls/mfplat/queue.c, Copyright 2019 Nikolay Sivov for
+// CodeWeavers, LGPL-2.1-or-later. The legacy call defaults priority to zero.
+pub unsafe extern "win64" fn MFBeginRegisterWorkQueueWithMMCSS(
+    queue: u32,
+    usage_class: *const u16,
+    task_id: u32,
+    callback: *mut c_void,
+    state: *mut c_void,
+) -> HRESULT {
+    MFBeginRegisterWorkQueueWithMMCSSEx(queue, usage_class, task_id, 0, callback, state)
+}
+
 pub unsafe extern "win64" fn MFAllocateWorkQueue(pdw_work_queue: *mut u32) -> HRESULT {
-    async_work::allocate_work_queue(pdw_work_queue)
+    MFAllocateWorkQueueEx(0, pdw_work_queue)
 }
 
 pub unsafe extern "win64" fn MFAllocateSerialWorkQueue(
@@ -558,11 +657,11 @@ pub unsafe extern "win64" fn MFAllocateSerialWorkQueue(
 }
 
 pub unsafe extern "win64" fn MFLockWorkQueue(dw_work_queue: u32) -> HRESULT {
-    async_work::lock_work_queue(dw_work_queue)
+    crate::misc::rtworkq::RtwqLockWorkQueue(dw_work_queue)
 }
 
 pub unsafe extern "win64" fn MFUnlockWorkQueue(dw_work_queue: u32) -> HRESULT {
-    async_work::unlock_work_queue(dw_work_queue)
+    crate::misc::rtworkq::RtwqUnlockWorkQueue(dw_work_queue)
 }
 
 pub unsafe extern "win64" fn MFPutWorkItem(
@@ -615,7 +714,7 @@ pub unsafe extern "win64" fn MFScheduleWorkItemEx(
 }
 
 pub unsafe extern "win64" fn MFCancelWorkItem(key: u64) -> HRESULT {
-    async_work::cancel_work_item(key)
+    crate::misc::rtworkq::RtwqCancelWorkItem(key)
 }
 
 pub unsafe extern "win64" fn MFGetTimerPeriodicity(pdw_periodicity: *mut u32) -> HRESULT {
@@ -788,6 +887,55 @@ pub unsafe extern "win64" fn MFTEnum2(
     count: *mut u32,
 ) -> HRESULT {
     mft_enum::mft_enum2(category, flags, input, output, attributes, activations, count)
+}
+
+// Win64 passes the 16-byte CLSID and category GUID values indirectly.
+pub unsafe extern "win64" fn MFTRegister(
+    clsid: *const Guid,
+    category: *const Guid,
+    name: *const u16,
+    flags: u32,
+    input_count: u32,
+    input: *const mft_enum::MftRegisterTypeInfo,
+    output_count: u32,
+    output: *const mft_enum::MftRegisterTypeInfo,
+    attributes: *mut c_void,
+) -> HRESULT {
+    mft_enum::mft_register(
+        clsid, category, name, flags, input_count, input, output_count, output, attributes,
+    )
+}
+
+pub unsafe extern "win64" fn MFTUnregister(clsid: *const Guid) -> HRESULT {
+    mft_enum::mft_unregister(clsid)
+}
+
+pub unsafe extern "win64" fn MFTGetInfo(
+    clsid: *const Guid,
+    name: *mut *mut u16,
+    input: *mut *mut mft_enum::MftRegisterTypeInfo,
+    input_count: *mut u32,
+    output: *mut *mut mft_enum::MftRegisterTypeInfo,
+    output_count: *mut u32,
+    attributes: *mut *mut c_void,
+) -> HRESULT {
+    mft_enum::mft_get_info(clsid, name, input, input_count, output, output_count, attributes)
+}
+
+pub unsafe extern "win64" fn MFTEnum(
+    category: *const Guid,
+    flags: u32,
+    input: *const mft_enum::MftRegisterTypeInfo,
+    output: *const mft_enum::MftRegisterTypeInfo,
+    attributes: *mut c_void,
+    clsids: *mut *mut Guid,
+    count: *mut u32,
+) -> HRESULT {
+    mft_enum::mft_enum(category, flags, input, output, attributes, clsids, count)
+}
+
+pub unsafe extern "win64" fn MFGetPluginControl(control: *mut *mut c_void) -> HRESULT {
+    mft_enum::get_plugin_control(control)
 }
 
 /// `HRESULT MFTEnumEx(GUID guidCategory, UINT32 Flags, const MFT_REGISTER_TYPE_INFO *pInputType, const MFT_REGISTER_TYPE_INFO *pOutputType, IMFActivate ***pppMFTActivate, UINT32 *pnumMFTActivate)`.

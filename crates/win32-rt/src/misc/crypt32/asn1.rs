@@ -99,6 +99,57 @@ pub(super) fn parse_der_item(buf: &[u8]) -> Option<(DerItem<'_>, &[u8])> {
     ))
 }
 
+// DER-encoded X.509 extension values and object descriptors require minimal
+// definite lengths. Keep the general parser permissive for BER consumers.
+pub(super) fn minimal_der_length(item: &DerItem<'_>) -> bool {
+    let len = item.val.len();
+    let extra = if len < 128 {
+        0
+    } else {
+        (usize::BITS - len.leading_zeros()).div_ceil(8) as usize
+    };
+    item.raw.len().checked_sub(len) == Some(2 + extra)
+}
+
+pub(super) fn strict_der_children(buf: &[u8], limit: usize) -> Option<Vec<DerItem<'_>>> {
+    let parts = der_item_children_bounded(buf, limit)?;
+    parts.iter().all(minimal_der_length).then_some(parts)
+}
+
+// A nonempty OID must end on a subidentifier boundary. DER base-128
+// subidentifiers cannot start with an empty continuation octet.
+pub(super) fn valid_der_oid(item: &DerItem<'_>) -> bool {
+    if item.tag != 6 || item.val.is_empty() || !minimal_der_length(item) {
+        return false;
+    }
+    let mut first = true;
+    for &byte in item.val {
+        if first && byte == 0x80 {
+            return false;
+        }
+        first = byte & 0x80 == 0;
+    }
+    first
+}
+
+// The caller consumed the Name SEQUENCE. Validate each SET OF
+// AttributeTypeAndValue and leave the attribute value as an open type.
+pub(super) fn validate_der_name(bytes: &[u8]) -> Option<()> {
+    for rdn in strict_der_children(bytes, 1024)? {
+        if rdn.tag != 0x31 || rdn.val.is_empty() {
+            return None;
+        }
+        for part in strict_der_children(rdn.val, 64)? {
+            if part.tag != 0x30
+                || !matches!(strict_der_children(part.val, 2)?.as_slice(), [id, _] if valid_der_oid(id))
+            {
+                return None;
+            }
+        }
+    }
+    Some(())
+}
+
 pub(super) fn der_item_children(buf: &[u8]) -> Option<Vec<DerItem<'_>>> {
     der_item_children_bounded(buf, MAX_BER_ITEMS)
 }
@@ -584,10 +635,10 @@ pub(super) struct CertEnhkeyUsage {
 }
 
 #[repr(C)]
-struct CertExtension {
-    psz_obj_id: *const u8,
+pub(super) struct CertExtension {
+    pub(super) psz_obj_id: *const u8,
     f_critical: i32,
-    value: CryptDataBlob,
+    pub(super) value: CryptDataBlob,
 }
 
 #[repr(C)]
@@ -624,7 +675,8 @@ struct CertNameValue {
 #[repr(C)]
 pub(super) struct CertAltNameEntry {
     pub(super) dw_alt_name_choice: u32,
-    pub(super) payload: [u8; 16],
+    // The CERT_ALT_NAME_ENTRY union contains a pointer or a DATA_BLOB.
+    pub(super) payload: [u64; 2],
 }
 
 #[repr(C)]
@@ -871,62 +923,7 @@ unsafe fn encode_x509_object(
             Ok(encode_der_tlv(0x30, &inner))
         }
         X509_ALTERNATE_NAME => {
-            let san = std::ptr::read_unaligned(pv_struct_info as *const CertAltNameInfo);
-            if san.c_alt_entry > 0 && san.rg_alt_entry.is_null() {
-                return Err(err::ERROR_INVALID_DATA);
-            }
-            let mut inner = Vec::new();
-            for i in 0..san.c_alt_entry as usize {
-                let e = std::ptr::read_unaligned(san.rg_alt_entry.add(i));
-                let ptr = std::ptr::read_unaligned(e.payload.as_ptr() as *const *const u8);
-                match e.dw_alt_name_choice {
-                    2 | 3 | 7 => {
-                        // RFC822_NAME (2 -> 0x81), DNS_NAME (3 -> 0x82), URL (7 -> 0x86)
-                        if ptr.is_null() {
-                            return Err(err::ERROR_INVALID_DATA);
-                        }
-                        let s = crate::strings::from_wide(ptr as *const u16);
-                        let tag = match e.dw_alt_name_choice {
-                            2 => 0x81,
-                            3 => 0x82,
-                            _ => 0x86,
-                        };
-                        inner.extend_from_slice(&encode_der_tlv(tag, s.as_bytes()));
-                    }
-                    5 => {
-                        // DIRECTORY_NAME -> [4] EXPLICIT Name
-                        let blob =
-                            std::ptr::read_unaligned(e.payload.as_ptr() as *const CryptDataBlob);
-                        if blob.pb_data.is_null() || blob.cb_data == 0 {
-                            return Err(err::ERROR_INVALID_DATA);
-                        }
-                        let b = std::slice::from_raw_parts(blob.pb_data, blob.cb_data as usize);
-                        inner.extend_from_slice(&encode_der_tlv(0xA4, b));
-                    }
-                    8 => {
-                        // IP_ADDRESS -> [7] IMPLICIT OCTET STRING (0x87)
-                        let blob =
-                            std::ptr::read_unaligned(e.payload.as_ptr() as *const CryptDataBlob);
-                        if blob.pb_data.is_null() || blob.cb_data == 0 {
-                            return Err(err::ERROR_INVALID_DATA);
-                        }
-                        let b = std::slice::from_raw_parts(blob.pb_data, blob.cb_data as usize);
-                        inner.extend_from_slice(&encode_der_tlv(0x87, b));
-                    }
-                    9 => {
-                        // REGISTERED_ID -> [8] IMPLICIT OID (0x88)
-                        if ptr.is_null() {
-                            return Err(err::ERROR_INVALID_DATA);
-                        }
-                        let oid_s = crate::strings::from_ansi(ptr);
-                        let oid_val =
-                            wintrust::encode_oid_str(&oid_s).ok_or(err::ERROR_INVALID_DATA)?;
-                        inner.extend_from_slice(&encode_der_tlv(0x88, &oid_val));
-                    }
-                    _ => return Err(err::ERROR_INVALID_DATA),
-                }
-            }
-            Ok(encode_der_tlv(0x30, &inner))
+            super::distribution::encode(stype, pv_struct_info, std::ptr::null_mut())
         }
         X509_NAME => encode_cert_name_info(pv_struct_info, false).ok_or(err::ERROR_INVALID_DATA),
         X509_UNICODE_NAME => {
@@ -1308,7 +1305,7 @@ pub(super) unsafe fn crypt_encode_object_ex_impl(
 // String -> Binary Decoding (`CryptStringToBinaryA/W`)
 // ---------------------------------------------------------------------------
 
-fn decode_b64_bytes_ext(s: &str, url_safe: bool, strict: bool) -> Option<Vec<u8>> {
+pub(super) fn decode_b64_bytes_ext(s: &str, url_safe: bool, strict: bool) -> Option<Vec<u8>> {
     let val = |b: u8| -> Option<u8> {
         match b {
             b'A'..=b'Z' => Some(b - b'A'),
@@ -1477,7 +1474,7 @@ fn decode_hex_dump(s: &str, has_addr: bool, has_ascii: bool) -> Option<Vec<u8>> 
     (any_line && !out.is_empty()).then_some(out)
 }
 
-fn extract_pem_body_with_label(s: &str) -> Option<(usize, &str, &str)> {
+pub(super) fn extract_pem_body_with_label(s: &str) -> Option<(usize, &str, &str)> {
     let start_hdr = s.find("-----BEGIN ")?;
     let label_start = start_hdr + "-----BEGIN ".len();
     let label_rel_end = s[label_start..].find("-----")?;

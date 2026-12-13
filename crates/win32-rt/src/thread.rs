@@ -1202,6 +1202,8 @@ pub fn finish_current_thread(code: u32) {
             l.thread_detach(t);
         }
     }
+    // DllMain can still use RPC allocators during DLL_THREAD_DETACH.
+    crate::misc::rpcrt4::clear_thread_state();
     if let Some(ref obj) = obj {
         obj.pthread.store(0, Ordering::Release);
         {

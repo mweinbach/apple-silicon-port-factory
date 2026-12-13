@@ -13,27 +13,14 @@ use std::ffi::c_void;
 use std::ptr;
 use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 
-use crate::kernel32::module::{FreeLibrary, GetProcAddress, LoadLibraryA};
-use crate::kernel32::time::Sleep;
-use crate::ucrt::printf::{
-    LEGACY_MSVCRT_COMPATIBILITY, LEGACY_THREE_DIGIT_EXPONENTS, LEGACY_VSPRINTF_NULL_TERMINATION, LEGACY_WIDE_SPECIFIERS,
-    __stdio_common_vfprintf, __stdio_common_vfwprintf, __stdio_common_vsprintf,
-    __stdio_common_vswprintf,
-};
-use crate::ucrt::scanf::{
-    __stdio_common_vfscanf, __stdio_common_vsscanf, __stdio_common_vswscanf, LEGACY_WIDE,
-};
-use crate::va::win64_varargs_thunk;
 use crate::{Export, Ptr};
 
 pub static ORDINALS: &[(u16, &str)] = &[];
 
 // The legacy wide functions take UTF-16 for %s and bytes for %S. See
 // Wine 12.0-rc2 dlls/msvcrt/tests/printf.c and dlls/msvcrt/scanf.h.
-const LEGACY_FMT_OPTS: u64 = LEGACY_VSPRINTF_NULL_TERMINATION
-    | LEGACY_MSVCRT_COMPATIBILITY
-    | LEGACY_THREE_DIGIT_EXPONENTS
-    | LEGACY_WIDE_SPECIFIERS;
+// @exports fwscanf wscanf
+pub(crate) use crate::msvcrt::scan::pre80::{fwscanf, wscanf};
 
 mod host_libm {
     extern "C" {
@@ -50,301 +37,25 @@ mod host_libm {
 // Legacy `*_dll` data exports
 // ---------------------------------------------------------------------------
 
-#[repr(C)]
-pub(crate) struct SyncStatic<T>(pub(crate) T);
-unsafe impl<T> Sync for SyncStatic<T> {}
-
-static HUGE_DLL: f64 = f64::INFINITY;
-static ARGC_DLL: AtomicI32 = AtomicI32::new(1);
-static ARGV0_STR: &[u8] = b"program.exe\0";
-static ARGV_ARR: SyncStatic<[*const u8; 2]> = SyncStatic([ARGV0_STR.as_ptr(), ptr::null()]);
-static ARGV_DLL: SyncStatic<*const *const u8> = SyncStatic(ARGV_ARR.0.as_ptr());
-static ENVIRON_EMPTY: SyncStatic<[*const u8; 1]> = SyncStatic([ptr::null()]);
-static ENVIRON_DLL: SyncStatic<*const *const u8> = SyncStatic(ENVIRON_EMPTY.0.as_ptr());
-static MB_CUR_MAX_DLL: AtomicI32 = AtomicI32::new(1);
-static ACMDLINE_STR: &[u8] = b"program.exe\0";
-static ACMDLINE_DLL: SyncStatic<*const u8> = SyncStatic(ACMDLINE_STR.as_ptr());
-static PGMPTR_DLL: SyncStatic<*const u8> = SyncStatic(ARGV0_STR.as_ptr());
-static AEXIT_RTN_DLL: AtomicUsize = AtomicUsize::new(0);
-static BASEMAJOR_DLL: AtomicI32 = AtomicI32::new(10);
-static BASEMINOR_DLL: AtomicI32 = AtomicI32::new(0);
-static BASEVERSION_DLL: AtomicI32 = AtomicI32::new(0x0a00);
-static COMMODE_DLL: AtomicI32 = AtomicI32::new(0);
+static BASEMAJOR_DLL: AtomicI32 = AtomicI32::new(((crate::teb::OS_BUILD >> 8) & 0xff) as i32);
+static BASEMINOR_DLL: AtomicI32 = AtomicI32::new((crate::teb::OS_BUILD & 0xff) as i32);
 static CPUMODE_DLL: AtomicI32 = AtomicI32::new(1);
-static DAYLIGHT_DLL: AtomicI32 = AtomicI32::new(0);
-static FMODE_DLL: AtomicI32 = AtomicI32::new(0x4000); // _O_TEXT
-static OSMAJOR_DLL: AtomicI32 = AtomicI32::new(10);
-static OSMINOR_DLL: AtomicI32 = AtomicI32::new(0);
 static OSMODE_DLL: AtomicI32 = AtomicI32::new(1);
-static OSVER_DLL: AtomicI32 = AtomicI32::new(19041);
-static OSVERSION_DLL: AtomicI32 = AtomicI32::new(0x0a00);
-static WINMAJOR_DLL: AtomicI32 = AtomicI32::new(10);
-static WINMINOR_DLL: AtomicI32 = AtomicI32::new(0);
-static WINVER_DLL: AtomicI32 = AtomicI32::new(0x0a00);
-static TIMEZONE_DLL: AtomicI32 = AtomicI32::new(0);
-static TZ_UTC: &[u8] = b"UTC\0";
-static TZ_EMPTY: &[u8] = b"\0";
-static TZNAME_DLL: SyncStatic<[*const u8; 2]> = SyncStatic([TZ_UTC.as_ptr(), TZ_EMPTY.as_ptr()]);
-static SYS_NERR_DLL: AtomicI32 = AtomicI32::new(43);
-pub(crate) static SYS_ERRLIST_43: SyncStatic<[*const u8; 43]> = SyncStatic([
-    b"No error\0".as_ptr(),
-    b"Operation not permitted\0".as_ptr(),
-    b"No such file or directory\0".as_ptr(),
-    b"No such process\0".as_ptr(),
-    b"Interrupted function call\0".as_ptr(),
-    b"Input/output error\0".as_ptr(),
-    b"No such device or address\0".as_ptr(),
-    b"Arg list too long\0".as_ptr(),
-    b"Exec format error\0".as_ptr(),
-    b"Bad file descriptor\0".as_ptr(),
-    b"No child processes\0".as_ptr(),
-    b"Resource temporarily unavailable\0".as_ptr(),
-    b"Not enough space\0".as_ptr(),
-    b"Permission denied\0".as_ptr(),
-    b"Bad address\0".as_ptr(),
-    b"Unknown error\0".as_ptr(),
-    b"Resource device\0".as_ptr(),
-    b"File exists\0".as_ptr(),
-    b"Improper link\0".as_ptr(),
-    b"No such device\0".as_ptr(),
-    b"Not a directory\0".as_ptr(),
-    b"Is a directory\0".as_ptr(),
-    b"Invalid argument\0".as_ptr(),
-    b"Too many open files in system\0".as_ptr(),
-    b"Too many open files\0".as_ptr(),
-    b"Inappropriate I/O control operation\0".as_ptr(),
-    b"Unknown error\0".as_ptr(),
-    b"File too large\0".as_ptr(),
-    b"No space left on device\0".as_ptr(),
-    b"Invalid seek\0".as_ptr(),
-    b"Read-only file system\0".as_ptr(),
-    b"Too many links\0".as_ptr(),
-    b"Broken pipe\0".as_ptr(),
-    b"Domain error\0".as_ptr(),
-    b"Result too large\0".as_ptr(),
-    b"Unknown error\0".as_ptr(),
-    b"Resource deadlock avoided\0".as_ptr(),
-    b"Unknown error\0".as_ptr(),
-    b"Filename too long\0".as_ptr(),
-    b"No locks available\0".as_ptr(),
-    b"Function not implemented\0".as_ptr(),
-    b"Directory not empty\0".as_ptr(),
-    b"Illegal byte sequence\0".as_ptr(),
-]);
-static IOB_LEGACY: SyncStatic<[u8; 48 * 3]> = SyncStatic([0u8; 48 * 3]);
 static NEW_HANDLER: AtomicUsize = AtomicUsize::new(0);
 
-pub(crate) const fn build_ascii_ctype_table() -> [u16; 257] {
-    let mut t = [0u16; 257];
-    let mut i = 0usize;
-    while i < 128 {
-        let b = i as u8;
-        let mut m = 0u16;
-        if b >= b'A' && b <= b'Z' {
-            m |= 0x0001;
-        }
-        if b >= b'a' && b <= b'z' {
-            m |= 0x0002;
-        }
-        if b >= b'0' && b <= b'9' {
-            m |= 0x0004;
-        }
-        if b == b' ' || (b >= 0x09 && b <= 0x0d) {
-            m |= 0x0008;
-        }
-        if (b >= 0x21 && b <= 0x2f)
-            || (b >= 0x3a && b <= 0x40)
-            || (b >= 0x5b && b <= 0x60)
-            || (b >= 0x7b && b <= 0x7e)
-        {
-            m |= 0x0010;
-        }
-        if b <= 0x1f || b == 0x7f {
-            m |= 0x0020;
-        }
-        if b == b' ' {
-            m |= 0x0040;
-        }
-        if (b >= b'0' && b <= b'9') || (b >= b'A' && b <= b'F') || (b >= b'a' && b <= b'f') {
-            m |= 0x0080;
-        }
-        if (b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z') {
-            m |= 0x0100;
-        }
-        t[i + 1] = m;
-        i += 1;
-    }
-    t
-}
-
-static CTYPE_TBL: [u16; 257] = build_ascii_ctype_table();
-static PCTYPE_PTR: SyncStatic<*const u16> = SyncStatic(unsafe { CTYPE_TBL.as_ptr().add(1) });
-
 // ---------------------------------------------------------------------------
-// Variadic `printf` / `scanf` exports (auto-exported by `build.rs` via
-// `win64_varargs_thunk!` — NOT duplicated in `EXTRA_EXPORTS`)
+// The non-versioned runtimes predate the fatal invalid-parameter default.
 // ---------------------------------------------------------------------------
 
-unsafe extern "win64" fn printf_impl(args: *const u64) -> i32 {
-    let fmt = ptr::read_unaligned(args) as usize as *const u8;
-    let va = args.add(1) as *const u8;
-    let stdout = crate::ucrt::stdio::__acrt_iob_func(1).cast();
-    __stdio_common_vfprintf(LEGACY_FMT_OPTS, stdout, fmt, ptr::null_mut(), va)
-}
-
-unsafe extern "win64" fn fprintf_impl(args: *const u64) -> i32 {
-    let stream = ptr::read_unaligned(args) as usize as *mut c_void;
-    let fmt = ptr::read_unaligned(args.add(1)) as usize as *const u8;
-    let va = args.add(2) as *const u8;
-    __stdio_common_vfprintf(LEGACY_FMT_OPTS, stream, fmt, ptr::null_mut(), va)
-}
-
-unsafe extern "win64" fn sprintf_impl(args: *const u64) -> i32 {
-    let buf = ptr::read_unaligned(args) as usize as *mut u8;
-    let fmt = ptr::read_unaligned(args.add(1)) as usize as *const u8;
-    let va = args.add(2) as *const u8;
-    __stdio_common_vsprintf(LEGACY_FMT_OPTS, buf, usize::MAX, fmt, ptr::null_mut(), va)
-}
-
-unsafe extern "win64" fn snprintf_impl(args: *const u64) -> i32 {
-    let buf = ptr::read_unaligned(args) as usize as *mut u8;
-    let count = ptr::read_unaligned(args.add(1)) as usize;
-    let fmt = ptr::read_unaligned(args.add(2)) as usize as *const u8;
-    let va = args.add(3) as *const u8;
-    __stdio_common_vsprintf(LEGACY_FMT_OPTS, buf, count, fmt, ptr::null_mut(), va)
-}
-
-unsafe extern "win64" fn wprintf_impl(args: *const u64) -> i32 {
-    let fmt = ptr::read_unaligned(args) as usize as *const u16;
-    let va = args.add(1) as *const u8;
-    let stdout = crate::ucrt::stdio::__acrt_iob_func(1).cast();
-    __stdio_common_vfwprintf(LEGACY_FMT_OPTS, stdout, fmt, ptr::null_mut(), va)
-}
-
-unsafe extern "win64" fn fwprintf_impl(args: *const u64) -> i32 {
-    let stream = ptr::read_unaligned(args) as usize as *mut c_void;
-    let fmt = ptr::read_unaligned(args.add(1)) as usize as *const u16;
-    let va = args.add(2) as *const u8;
-    __stdio_common_vfwprintf(LEGACY_FMT_OPTS, stream, fmt, ptr::null_mut(), va)
-}
-
-unsafe extern "win64" fn swprintf_impl(args: *const u64) -> i32 {
-    let buf = ptr::read_unaligned(args) as usize as *mut u16;
-    let fmt = ptr::read_unaligned(args.add(1)) as usize as *const u16;
-    let va = args.add(2) as *const u8;
-    __stdio_common_vswprintf(LEGACY_FMT_OPTS, buf, usize::MAX, fmt, ptr::null_mut(), va)
-}
-
-unsafe extern "win64" fn snwprintf_impl(args: *const u64) -> i32 {
-    let buf = ptr::read_unaligned(args) as usize as *mut u16;
-    let count = ptr::read_unaligned(args.add(1)) as usize;
-    let fmt = ptr::read_unaligned(args.add(2)) as usize as *const u16;
-    let va = args.add(3) as *const u8;
-    __stdio_common_vswprintf(LEGACY_FMT_OPTS, buf, count, fmt, ptr::null_mut(), va)
-}
-
-unsafe extern "win64" fn sscanf_impl(args: *const u64) -> i32 {
-    let buf = ptr::read_unaligned(args) as usize as *const u8;
-    let fmt = ptr::read_unaligned(args.add(1)) as usize as *const u8;
-    let va = args.add(2) as *const u8;
-    __stdio_common_vsscanf(0, buf, usize::MAX, fmt, ptr::null_mut(), va)
-}
-
-unsafe extern "win64" fn scanf_impl(args: *const u64) -> i32 {
-    let fmt = ptr::read_unaligned(args) as usize as *const u8;
-    let va = args.add(1) as *const u8;
-    let stdin = crate::ucrt::stdio::__acrt_iob_func(0).cast();
-    __stdio_common_vfscanf(0, stdin, fmt, ptr::null_mut(), va)
-}
-
-unsafe extern "win64" fn fscanf_impl(args: *const u64) -> i32 {
-    let stream = ptr::read_unaligned(args) as usize as *mut c_void;
-    let fmt = ptr::read_unaligned(args.add(1)) as usize as *const u8;
-    let va = args.add(2) as *const u8;
-    __stdio_common_vfscanf(0, stream.cast(), fmt, ptr::null_mut(), va)
-}
-
-unsafe extern "win64" fn swscanf_impl(args: *const u64) -> i32 {
-    let buf = ptr::read_unaligned(args) as usize as *const u16;
-    let fmt = ptr::read_unaligned(args.add(1)) as usize as *const u16;
-    let va = args.add(2) as *const u8;
-    __stdio_common_vswscanf(LEGACY_WIDE, buf, usize::MAX, fmt, ptr::null_mut(), va)
-}
-
-win64_varargs_thunk!(printf => printf_impl);
-win64_varargs_thunk!(fprintf => fprintf_impl);
-win64_varargs_thunk!(sprintf => sprintf_impl);
-win64_varargs_thunk!(_snprintf => snprintf_impl);
-win64_varargs_thunk!(wprintf => wprintf_impl);
-win64_varargs_thunk!(fwprintf => fwprintf_impl);
-win64_varargs_thunk!(swprintf => swprintf_impl);
-win64_varargs_thunk!(_snwprintf => snwprintf_impl);
-win64_varargs_thunk!(sscanf => sscanf_impl);
-win64_varargs_thunk!(scanf => scanf_impl);
-win64_varargs_thunk!(fscanf => fscanf_impl);
-win64_varargs_thunk!(swscanf => swscanf_impl);
+// @exports printf fprintf sprintf _snprintf wprintf fwprintf swprintf _snwprintf
+pub use crate::msvcrt::print::pre80::{
+    printf, fprintf, sprintf, _snprintf, wprintf, fwprintf, swprintf, _snwprintf,
+};
+// @exports scanf fscanf sscanf swscanf
+pub use crate::msvcrt::scan::pre80::{scanf, fscanf, sscanf, swscanf};
 
 // ---------------------------------------------------------------------------
-// Shared `pub(crate)` non-variadic `v*printf` / `v*scanf` wrappers
-// ---------------------------------------------------------------------------
-
-pub(crate) unsafe extern "win64" fn crt_vprintf(fmt: *const u8, va: *const u8) -> i32 {
-    let stdout = crate::ucrt::stdio::__acrt_iob_func(1).cast();
-    __stdio_common_vfprintf(LEGACY_FMT_OPTS, stdout, fmt, ptr::null_mut(), va)
-}
-
-pub(crate) unsafe extern "win64" fn crt_vsprintf(buf: *mut u8, fmt: *const u8, va: *const u8) -> i32 {
-    __stdio_common_vsprintf(LEGACY_FMT_OPTS, buf, usize::MAX, fmt, ptr::null_mut(), va)
-}
-
-pub(crate) unsafe extern "win64" fn crt_vwprintf(fmt: *const u16, va: *const u8) -> i32 {
-    let stdout = crate::ucrt::stdio::__acrt_iob_func(1).cast();
-    __stdio_common_vfwprintf(LEGACY_FMT_OPTS, stdout, fmt, ptr::null_mut(), va)
-}
-
-pub(crate) unsafe extern "win64" fn crt_vfwprintf(
-    stream: *mut c_void,
-    fmt: *const u16,
-    va: *const u8,
-) -> i32 {
-    __stdio_common_vfwprintf(LEGACY_FMT_OPTS, stream, fmt, ptr::null_mut(), va)
-}
-
-pub(crate) unsafe extern "win64" fn crt_vswprintf(
-    buf: *mut u16,
-    fmt: *const u16,
-    va: *const u8,
-) -> i32 {
-    __stdio_common_vswprintf(LEGACY_FMT_OPTS, buf, usize::MAX, fmt, ptr::null_mut(), va)
-}
-
-pub(crate) unsafe extern "win64" fn crt_vsnwprintf(
-    buf: *mut u16,
-    count: usize,
-    fmt: *const u16,
-    va: *const u8,
-) -> i32 {
-    __stdio_common_vswprintf(LEGACY_FMT_OPTS, buf, count, fmt, ptr::null_mut(), va)
-}
-
-pub(crate) unsafe extern "win64" fn crt_vsscanf(
-    buf: *const u8,
-    fmt: *const u8,
-    va: *const u8,
-) -> i32 {
-    __stdio_common_vsscanf(0, buf, usize::MAX, fmt, ptr::null_mut(), va)
-}
-
-pub(crate) unsafe extern "win64" fn crt_vswscanf(
-    buf: *const u16,
-    fmt: *const u16,
-    va: *const u8,
-) -> i32 {
-    __stdio_common_vswscanf(LEGACY_WIDE, buf, usize::MAX, fmt, ptr::null_mut(), va)
-}
-
-// ---------------------------------------------------------------------------
-// Legacy math (`_cabs`, `_ecvt`, `_fcvt`, `_gcvt`, Bessel `_j*`/`_y*`)
+// Legacy math (`_cabs` and Bessel `_j*`/`_y*`)
 // ---------------------------------------------------------------------------
 
 #[repr(C)]
@@ -393,156 +104,9 @@ pub(crate) unsafe extern "win64" fn crt_yn(n: i32, x: f64) -> f64 {
 }
 crate::win64_bridge!(fn crt_yn(i32, f64) -> f64);
 
-thread_local! {
-    static CVT_BUF: std::cell::RefCell<[u8; 384]> = const { std::cell::RefCell::new([0u8; 384]) };
-}
-
-fn format_ecvt_digits(value: f64, ndigits: i32) -> (Vec<u8>, i32, i32) {
-    let sign = i32::from(value.is_sign_negative() && value != 0.0);
-    let abs = value.abs();
-    let count = ndigits.clamp(0, 340) as usize;
-    if count == 0 {
-        return (vec![0], 0, sign);
-    }
-    if abs == 0.0 {
-        let mut out = vec![b'0'; count];
-        out.push(0);
-        return (out, 0, sign);
-    }
-    let formatted = format!("{:.*}", count.saturating_sub(1), abs);
-    let exp_formatted = format!("{:.*e}", count.saturating_sub(1), abs);
-    let _ = formatted;
-    if let Some((mant, exp_str)) = exp_formatted.split_once('e') {
-        let exp: i32 = exp_str.parse().unwrap_or(0);
-        let mut digits: Vec<u8> = mant.bytes().filter(|b| b.is_ascii_digit()).collect();
-        while digits.len() < count {
-            digits.push(b'0');
-        }
-        digits.truncate(count);
-        digits.push(0);
-        (digits, exp + 1, sign)
-    } else {
-        let mut out = vec![b'0'; count];
-        out.push(0);
-        (out, 0, sign)
-    }
-}
-
-pub(crate) unsafe extern "win64" fn crt_ecvt(
-    value: f64,
-    ndigits: i32,
-    decpt: *mut i32,
-    sign: *mut i32,
-) -> *mut u8 {
-    let (digits, dp, sg) = format_ecvt_digits(value, ndigits);
-    if !decpt.is_null() {
-        ptr::write_unaligned(decpt, dp);
-    }
-    if !sign.is_null() {
-        ptr::write_unaligned(sign, sg);
-    }
-    CVT_BUF.with(|cell| {
-        let mut buf = cell.borrow_mut();
-        let n = digits.len().min(buf.len());
-        buf[..n].copy_from_slice(&digits[..n]);
-        let last = buf.len() - 1;
-        buf[last] = 0;
-        buf.as_mut_ptr()
-    })
-}
-crate::win64_bridge!(fn crt_ecvt(f64, i32, *mut i32, *mut i32) -> *mut u8);
-
-pub(crate) unsafe extern "win64" fn crt_fcvt(
-    value: f64,
-    ndigits: i32,
-    decpt: *mut i32,
-    sign: *mut i32,
-) -> *mut u8 {
-    let sg = i32::from(value.is_sign_negative() && value != 0.0);
-    let abs = value.abs();
-    let frac = ndigits.clamp(0, 300) as usize;
-    let formatted = format!("{:.*}", frac, abs);
-    let dp = match formatted.find('.') {
-        Some(pos) => {
-            if abs < 1.0 && abs > 0.0 {
-                let first_nz = formatted[pos + 1..].find(|c| c != '0');
-                match first_nz {
-                    Some(k) => -(k as i32),
-                    None => 0,
-                }
-            } else {
-                pos as i32
-            }
-        }
-        None => formatted.len() as i32,
-    };
-    let mut digits: Vec<u8> = formatted
-        .bytes()
-        .filter(|b| b.is_ascii_digit())
-        .skip_while(|&b| abs < 1.0 && abs > 0.0 && b == b'0')
-        .collect();
-    if digits.is_empty() && frac > 0 {
-        digits.resize(frac, b'0');
-    }
-    digits.push(0);
-    if !decpt.is_null() {
-        ptr::write_unaligned(decpt, if abs == 0.0 { 0 } else { dp });
-    }
-    if !sign.is_null() {
-        ptr::write_unaligned(sign, sg);
-    }
-    CVT_BUF.with(|cell| {
-        let mut buf = cell.borrow_mut();
-        let n = digits.len().min(buf.len());
-        buf[..n].copy_from_slice(&digits[..n]);
-        let last = buf.len() - 1;
-        buf[last] = 0;
-        buf.as_mut_ptr()
-    })
-}
-crate::win64_bridge!(fn crt_fcvt(f64, i32, *mut i32, *mut i32) -> *mut u8);
-
-pub(crate) unsafe extern "win64" fn crt_gcvt(value: f64, ndigits: i32, buf: *mut u8) -> *mut u8 {
-    if buf.is_null() {
-        return ptr::null_mut();
-    }
-    let prec = ndigits.clamp(1, 30) as usize;
-    let s = format!("{:.*}", prec, value);
-    let trimmed = if s.contains('.') {
-        s.trim_end_matches('0').trim_end_matches('.').to_string()
-    } else {
-        s
-    };
-    let bytes = trimmed.as_bytes();
-    ptr::copy_nonoverlapping(bytes.as_ptr(), buf, bytes.len());
-    ptr::write_unaligned(buf.add(bytes.len()), 0);
-    buf
-}
-crate::win64_bridge!(fn crt_gcvt(f64, i32, *mut u8) -> *mut u8);
-
 // ---------------------------------------------------------------------------
 // Legacy startup, time, C++ operator new/delete, search, file, and mbs helpers
 // ---------------------------------------------------------------------------
-
-unsafe extern "win64" fn crt_get_main_args(
-    argc: *mut i32,
-    argv: *mut *mut *mut u8,
-    envp: *mut *mut *mut u8,
-    _expand_wildcards: i32,
-) {
-    let p_argc = crate::ucrt::runtime::__p___argc();
-    let p_argv = crate::ucrt::runtime::__p___argv();
-    let p_env = crate::ucrt::runtime::__p__environ();
-    if !argc.is_null() && !p_argc.is_null() {
-        ptr::write_unaligned(argc, ptr::read_unaligned(p_argc));
-    }
-    if !argv.is_null() && !p_argv.is_null() {
-        ptr::write_unaligned(argv, ptr::read_unaligned(p_argv) as *mut *mut u8);
-    }
-    if !envp.is_null() && !p_env.is_null() {
-        ptr::write_unaligned(envp, ptr::read_unaligned(p_env) as *mut *mut u8);
-    }
-}
 
 unsafe extern "win64" fn crt_op_new(size: usize) -> *mut c_void {
     crate::ucrt::heap::malloc(size.max(1))
@@ -557,7 +121,7 @@ unsafe extern "win64" fn crt_set_new_handler(h: usize) -> usize {
 }
 
 pub(crate) use crate::msvcrt::ctime as crt_ctime;
-pub(crate) use crate::ucrt::time::{_strdate as crt_strdate, _strtime as crt_strtime};
+pub(crate) use crate::msvcrt::calendar::{_strdate as crt_strdate, _strtime as crt_strtime};
 
 pub(crate) unsafe extern "win64" fn crt_swab(src: *const u8, dst: *mut u8, n: i32) {
     if src.is_null() || dst.is_null() || n <= 1 {
@@ -570,83 +134,6 @@ pub(crate) unsafe extern "win64" fn crt_swab(src: *const u8, dst: *mut u8, n: i3
         ptr::write_unaligned(dst.add(i * 2), b);
         ptr::write_unaligned(dst.add(i * 2 + 1), a);
     }
-}
-
-pub(crate) unsafe extern "win64" fn crt_beep(_freq: u32, dur_ms: u32) {
-    if dur_ms > 0 {
-        Sleep(dur_ms.min(50));
-    }
-}
-
-pub(crate) unsafe extern "win64" fn crt_sleep(ms: u32) {
-    Sleep(ms);
-}
-
-pub(crate) unsafe extern "win64" fn crt_mktemp(template: *mut u8) -> *mut u8 {
-    static COUNTER: AtomicI32 = AtomicI32::new(1);
-    if template.is_null() {
-        return ptr::null_mut();
-    }
-    let len = crate::ucrt::string::strlen(template);
-    if len < 6 {
-        return ptr::null_mut();
-    }
-    let tail = template.add(len - 6);
-    for i in 0..6 {
-        if ptr::read_unaligned(tail.add(i)) != b'X' {
-            return ptr::null_mut();
-        }
-    }
-    let seq = COUNTER.fetch_add(1, Ordering::Relaxed) % 1_000_000;
-    let digits = format!("{:06}", seq);
-    ptr::copy_nonoverlapping(digits.as_ptr(), tail, 6);
-    template
-}
-
-pub(crate) unsafe extern "win64" fn crt_tmpnam(buf: *mut u8) -> *mut u8 {
-    static SEQ: AtomicI32 = AtomicI32::new(1);
-    let n = SEQ.fetch_add(1, Ordering::Relaxed);
-    let name = format!("\\t{:06}.tmp\0", n);
-    if !buf.is_null() {
-        ptr::copy_nonoverlapping(name.as_ptr(), buf, name.len());
-        return buf;
-    }
-    CVT_BUF.with(|cell| {
-        let mut b = cell.borrow_mut();
-        b[..name.len()].copy_from_slice(name.as_bytes());
-        b.as_mut_ptr()
-    })
-}
-
-pub(crate) unsafe extern "win64" fn crt_tempnam(dir: *const u8, prefix: *const u8) -> *mut u8 {
-    static SEQ: AtomicI32 = AtomicI32::new(1);
-    let n = SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir_s = if dir.is_null() {
-        "C:\\Windows\\Temp".to_string()
-    } else {
-        let len = crate::ucrt::string::strlen(dir);
-        let mut v = vec![0u8; len];
-        ptr::copy_nonoverlapping(dir, v.as_mut_ptr(), len);
-        String::from_utf8_lossy(&v).into_owned()
-    };
-    let pfx_s = if prefix.is_null() {
-        "tmp".to_string()
-    } else {
-        let len = crate::ucrt::string::strlen(prefix);
-        let mut v = vec![0u8; len];
-        ptr::copy_nonoverlapping(prefix, v.as_mut_ptr(), len);
-        String::from_utf8_lossy(&v).into_owned()
-    };
-    let full = format!("{}\\{}{:06}.tmp\0", dir_s.trim_end_matches(['\\', '/']), pfx_s, n);
-    let mem = crate::ucrt::heap::malloc(full.len()) as *mut u8;
-    if !mem.is_null() {
-        ptr::copy_nonoverlapping(full.as_ptr(), mem, full.len());
-    }
-    mem
-}
-
-pub(crate) unsafe extern "win64" fn crt_rmtmp() -> i32 {
-    0
 }
 
 pub(crate) unsafe extern "win64" fn crt_getw(stream: *mut c_void) -> i32 {
@@ -684,79 +171,31 @@ pub(crate) unsafe extern "win64" fn crt_fputwchar(c: u16) -> u16 {
     crate::ucrt::stdio::fputwc(c, stdout) as u16
 }
 
-pub(crate) unsafe extern "win64" fn crt_gets(buf: *mut u8) -> *mut u8 {
-    if buf.is_null() {
-        return ptr::null_mut();
-    }
-    let stdin = crate::ucrt::stdio::__acrt_iob_func(0);
-    let r = crate::ucrt::stdio::fgets(buf, 4096, stdin);
-    if r.is_null() {
-        return ptr::null_mut();
-    }
-    let len = crate::ucrt::string::strlen(buf);
-    if len > 0 && ptr::read_unaligned(buf.add(len - 1)) == b'\n' {
-        ptr::write_unaligned(buf.add(len - 1), 0);
-    }
-    buf
-}
-
 pub(crate) unsafe extern "win64" fn crt_filbuf(stream: *mut c_void) -> i32 {
-    crate::ucrt::stdio::fgetc(stream.cast())
+    crate::ucrt::stdio::legacy_filbuf(stream.cast())
 }
 
 pub(crate) unsafe extern "win64" fn crt_flsbuf(ch: i32, stream: *mut c_void) -> i32 {
-    crate::ucrt::stdio::fputc(ch, stream.cast())
-}
-
-pub(crate) unsafe extern "win64" fn crt_putch(c: i32) -> i32 {
-    crate::ucrt::stdio::putchar(c)
-}
-
-pub(crate) unsafe extern "win64" fn crt_getche() -> i32 {
-    crate::ucrt::runtime::_getch()
-}
-
-pub(crate) unsafe extern "win64" fn crt_ungetch(c: i32) -> i32 {
-    c
-}
-
-pub(crate) unsafe extern "win64" fn crt_is_wctype(wc: u16, desc: u16) -> i32 {
-    crate::ucrt::string::iswctype(wc, desc)
-}
-
-pub(crate) unsafe extern "win64" fn crt_isleadbyte(_c: i32) -> i32 {
-    0
+    crate::ucrt::stdio::legacy_flsbuf(ch, stream.cast())
 }
 
 pub(crate) unsafe extern "win64" fn crt_matherr(_ex: *mut c_void) -> i32 {
     0
 }
 
-pub(crate) unsafe extern "win64" fn crt_heapset(_fill: u32) -> i32 {
-    -2 // _HEAPOK
+// Microsoft Learn, CRT _heapset: a platform without free-block filling
+// returns _HEAPOK with errno ENOSYS. Preserve any consistency error found
+// by _heapchk. Darwin's default zone need not validate every allocation,
+// and it does not grant the CRT exclusive access to unused storage.
+fn heapset_result(status: i32) -> i32 {
+    crate::ucrt::errno::set(crate::ucrt::errno::ENOSYS);
+    status
 }
 
-pub(crate) unsafe extern "win64" fn crt_seterrormode(_mode: i32) {}
-
-pub(crate) unsafe extern "win64" fn crt_loaddll(name: *const u8) -> isize {
-    LoadLibraryA(name) as isize
-}
-
-pub(crate) unsafe extern "win64" fn crt_unloaddll(h: isize) -> i32 {
-    if FreeLibrary(h as *mut c_void) != 0 {
-        0
-    } else {
-        -1
-    }
-}
-
-pub(crate) unsafe extern "win64" fn crt_getdllprocaddr(
-    h: isize,
-    name: *const u8,
-    ordinal: isize,
-) -> *mut c_void {
-    let target = if !name.is_null() { name } else { ordinal as usize as *const u8 };
-    GetProcAddress(h as *mut c_void, target) as *mut c_void
+pub(crate) unsafe extern "win64" fn crt_heapset(fill: u32) -> i32 {
+    let status = crate::ucrt::heap::_heapchk();
+    log::warn!("_heapset: process allocator cannot fill free entries with {:#04x}", fill as u8);
+    heapset_result(status)
 }
 
 pub(crate) unsafe extern "win64" fn crt_strdec(start: *const u8, current: *const u8) -> *mut u8 {
@@ -821,32 +260,35 @@ pub(crate) unsafe extern "win64" fn crt_strspnp(s: *const u8, charset: *const u8
     }
 }
 
-pub(crate) unsafe extern "win64" fn crt_cwait(_term: *mut i32, _pid: isize, _action: i32) -> isize {
-    -1
-}
-
-pub(crate) unsafe extern "win64" fn crt_spawn_nosup(
-    _mode: i32,
-    _cmd: *const u8,
-    _argv: *const *const u8,
-    _envp: *const *const u8,
-) -> isize {
-    ptr::write_unaligned(crate::ucrt::errno::_errno(), 12); // ENOMEM / unsupported
-    -1
-}
-
-pub(crate) unsafe extern "win64" fn crt_exec_nosup(
-    _cmd: *const u8,
-    _argv: *const *const u8,
-    _envp: *const *const u8,
-) -> isize {
-    ptr::write_unaligned(crate::ucrt::errno::_errno(), 12);
-    -1
-}
-
 // ---------------------------------------------------------------------------
 // Export table (all non-varargs exports; 12 varargs exports come from `build.rs`)
 // ---------------------------------------------------------------------------
+
+// @exports _ismbbalnum _ismbbalpha _ismbbgraph _ismbbkalnum _ismbbkpunct _ismbbprint _ismbbpunct
+pub(crate) use crate::ucrt::mbcs::{
+    _ismbbalnum, _ismbbalpha, _ismbbgraph, _ismbbkalnum, _ismbbkpunct, _ismbbprint, _ismbbpunct,
+};
+
+// @exports _cgets
+pub(crate) use crate::msvcrt::startup::_cgets;
+// @exports _cprintf
+pub(crate) use crate::msvcrt::print::pre80::_cprintf;
+// @exports _cscanf
+pub(crate) use crate::msvcrt::scan::pre80::_cscanf;
+
+// @exports _execl _execle _execlp _execlpe _spawnl _spawnle _spawnlp _spawnlpe
+pub(crate) use crate::msvcrt::process::{
+    _execl, _execle, _execlp, _execlpe, _spawnl, _spawnle, _spawnlp, _spawnlpe,
+};
+
+// @exports _getsystime
+pub(crate) use crate::msvcrt::systime::legacy_getsystime as _getsystime;
+
+// @exports _fpieee_flt
+pub(crate) use crate::ucrt::math::_fpieee_flt;
+
+// @exports _setsystime
+pub(crate) use crate::ucrt::time::_setsystime;
 
 pub static EXTRA_EXPORTS: &[Export] = &[
     // 280 direct forwards to `ucrt`, `msvcrt`, and `vcruntime140`
@@ -861,29 +303,29 @@ pub static EXTRA_EXPORTS: &[Export] = &[
     Export { name: "__threadhandle", ptr: Ptr(crate::ucrt::runtime::__threadhandle as *const ()) },
     Export { name: "__threadid", ptr: Ptr(crate::ucrt::runtime::__threadid as *const ()) },
     Export { name: "__toascii", ptr: Ptr(crate::ucrt::string::__toascii as *const ()) },
-    Export { name: "_access", ptr: Ptr(crate::ucrt::env::_access as *const ()) },
+    Export { name: "_access", ptr: Ptr(crate::msvcrt::validation::_access as *const ()) },
     Export { name: "_amsg_exit", ptr: Ptr(crate::msvcrt::_amsg_exit as *const ()) },
-    Export { name: "_assert", ptr: Ptr(crate::ucrt::runtime::_assert as *const ()) },
-    Export { name: "_beginthread", ptr: Ptr(crate::ucrt::runtime::_beginthread as *const ()) },
+    Export { name: "_assert", ptr: Ptr(crate::msvcrt::startup::_assert as *const ()) },
+    Export { name: "_beginthread", ptr: Ptr(crate::msvcrt::startup::_beginthread as *const ()) },
     Export { name: "_c_exit", ptr: Ptr(crate::ucrt::runtime::_c_exit as *const ()) },
     Export { name: "_cexit", ptr: Ptr(crate::ucrt::runtime::_cexit as *const ()) },
-    Export { name: "_chdir", ptr: Ptr(crate::ucrt::env::_chdir as *const ()) },
+    Export { name: "_chdir", ptr: Ptr(crate::msvcrt::utility::_chdir as *const ()) },
     Export { name: "_chgsign", ptr: Ptr(crate::ucrt::math::_chgsign as *const ()) },
     Export { name: "_chsize", ptr: Ptr(crate::ucrt::stdio::_chsize as *const ()) },
     Export { name: "_clearfp", ptr: Ptr(crate::ucrt::runtime::_clearfp as *const ()) },
     Export { name: "_close", ptr: Ptr(crate::ucrt::stdio::_close as *const ()) },
-    Export { name: "_commit", ptr: Ptr(crate::ucrt::stdio::_commit as *const ()) },
+    Export { name: "_commit", ptr: Ptr(crate::msvcrt::validation::_commit as *const ()) },
     Export { name: "_control87", ptr: Ptr(crate::ucrt::runtime::_control87 as *const ()) },
     Export { name: "_controlfp", ptr: Ptr(crate::ucrt::runtime::_controlfp as *const ()) },
     Export { name: "_copysign", ptr: Ptr(crate::ucrt::math::_copysign as *const ()) },
-    Export { name: "_cputs", ptr: Ptr(crate::ucrt::runtime::_cputs as *const ()) },
+    Export { name: "_cputs", ptr: Ptr(crate::msvcrt::startup::_cputs as *const ()) },
     Export { name: "_dup", ptr: Ptr(crate::ucrt::stdio::_dup as *const ()) },
     Export { name: "_dup2", ptr: Ptr(crate::ucrt::stdio::_dup2 as *const ()) },
     Export { name: "_endthread", ptr: Ptr(crate::ucrt::runtime::_endthread as *const ()) },
     Export { name: "_eof", ptr: Ptr(crate::ucrt::stdio::_eof as *const ()) },
     Export { name: "_errno", ptr: Ptr(crate::ucrt::errno::_errno as *const ()) },
     Export { name: "_exit", ptr: Ptr(crate::ucrt::runtime::_exit as *const ()) },
-    Export { name: "_expand", ptr: Ptr(crate::ucrt::heap::_expand as *const ()) },
+    Export { name: "_expand", ptr: Ptr(crate::msvcrt::utility::_expand as *const ()) },
     Export { name: "_fcloseall", ptr: Ptr(crate::ucrt::stdio::_fcloseall as *const ()) },
     Export { name: "_fdopen", ptr: Ptr(crate::ucrt::stdio::_fdopen as *const ()) },
     Export { name: "_filelength", ptr: Ptr(crate::ucrt::stdio::_filelength as *const ()) },
@@ -892,83 +334,83 @@ pub static EXTRA_EXPORTS: &[Export] = &[
     Export { name: "_flushall", ptr: Ptr(crate::ucrt::stdio::_flushall as *const ()) },
     Export { name: "_fpclass", ptr: Ptr(crate::ucrt::math::_fpclass as *const ()) },
     Export { name: "_fpreset", ptr: Ptr(crate::ucrt::runtime::_fpreset as *const ()) },
-    Export { name: "_fsopen", ptr: Ptr(crate::ucrt::stdio::_fsopen as *const ()) },
+    Export { name: "_fsopen", ptr: Ptr(crate::msvcrt::validation::_fsopen as *const ()) },
     Export { name: "_fullpath", ptr: Ptr(crate::ucrt::env::_fullpath as *const ()) },
     Export { name: "_get_osfhandle", ptr: Ptr(crate::ucrt::stdio::_get_osfhandle as *const ()) },
     Export { name: "_getch", ptr: Ptr(crate::ucrt::runtime::_getch as *const ()) },
-    Export { name: "_getcwd", ptr: Ptr(crate::ucrt::env::_getcwd as *const ()) },
+    Export { name: "_getcwd", ptr: Ptr(crate::ucrt::env::legacy_stats::_getcwd as *const ()) },
     Export { name: "_getpid", ptr: Ptr(crate::ucrt::runtime::_getpid as *const ()) },
     Export { name: "_heapchk", ptr: Ptr(crate::ucrt::heap::_heapchk as *const ()) },
     Export { name: "_heapmin", ptr: Ptr(crate::ucrt::heap::_heapmin as *const ()) },
-    Export { name: "_heapwalk", ptr: Ptr(crate::ucrt::heap::_heapwalk as *const ()) },
+    Export { name: "_heapwalk", ptr: Ptr(crate::msvcrt::utility::_heapwalk as *const ()) },
     Export { name: "_hypot", ptr: Ptr(crate::ucrt::math::_hypot as *const ()) },
     Export { name: "_initterm", ptr: Ptr(crate::ucrt::runtime::_initterm as *const ()) },
-    Export { name: "_isatty", ptr: Ptr(crate::ucrt::stdio::_isatty as *const ()) },
+    Export { name: "_isatty", ptr: Ptr(crate::msvcrt::compat::_isatty as *const ()) },
     Export { name: "_isctype", ptr: Ptr(crate::ucrt::string::_isctype as *const ()) },
     Export { name: "_isnan", ptr: Ptr(crate::ucrt::math::_isnan as *const ()) },
-    Export { name: "_itoa", ptr: Ptr(crate::ucrt::convert::_itoa as *const ()) },
-    Export { name: "_itow", ptr: Ptr(crate::ucrt::convert::_itow as *const ()) },
+    Export { name: "_itoa", ptr: Ptr(crate::msvcrt::integer::_itoa as *const ()) },
+    Export { name: "_itow", ptr: Ptr(crate::msvcrt::integer::_itow as *const ()) },
     Export { name: "_kbhit", ptr: Ptr(crate::ucrt::runtime::_kbhit as *const ()) },
     Export { name: "_logb", ptr: Ptr(crate::ucrt::math::_logb as *const ()) },
     Export { name: "_lrotl", ptr: Ptr(crate::ucrt::convert::_lrotl as *const ()) },
     Export { name: "_lrotr", ptr: Ptr(crate::ucrt::convert::_lrotr as *const ()) },
     Export { name: "_lseek", ptr: Ptr(crate::ucrt::stdio::_lseek as *const ()) },
-    Export { name: "_ltoa", ptr: Ptr(crate::ucrt::convert::_ltoa as *const ()) },
-    Export { name: "_ltow", ptr: Ptr(crate::ucrt::convert::_ltow as *const ()) },
-    Export { name: "_makepath", ptr: Ptr(crate::ucrt::env::_makepath as *const ()) },
+    Export { name: "_ltoa", ptr: Ptr(crate::msvcrt::integer::_ltoa as *const ()) },
+    Export { name: "_ltow", ptr: Ptr(crate::msvcrt::integer::_ltow as *const ()) },
+    Export { name: "_makepath", ptr: Ptr(crate::msvcrt::validation::_makepath as *const ()) },
     Export { name: "_mbscmp", ptr: Ptr(crate::ucrt::string::_mbscmp as *const ()) },
     Export { name: "_mbstrlen", ptr: Ptr(crate::ucrt::string::_mbstrlen as *const ()) },
     Export { name: "_memccpy", ptr: Ptr(crate::ucrt::string::_memccpy as *const ()) },
-    Export { name: "_memicmp", ptr: Ptr(crate::ucrt::string::_memicmp as *const ()) },
+    Export { name: "_memicmp", ptr: Ptr(crate::msvcrt::secure::_memicmp as *const ()) },
     Export { name: "_mkdir", ptr: Ptr(crate::ucrt::env::_mkdir as *const ()) },
-    Export { name: "_msize", ptr: Ptr(crate::ucrt::heap::_msize as *const ()) },
+    Export { name: "_msize", ptr: Ptr(crate::msvcrt::utility::_msize as *const ()) },
     Export { name: "_onexit", ptr: Ptr(crate::msvcrt::_onexit as *const ()) },
     Export { name: "_open", ptr: Ptr(crate::ucrt::stdio::_open as *const ()) },
     Export { name: "_open_osfhandle", ptr: Ptr(crate::ucrt::stdio::_open_osfhandle as *const ()) },
-    Export { name: "_pclose", ptr: Ptr(crate::ucrt::stdio::_pclose as *const ()) },
+    Export { name: "_pclose", ptr: Ptr(crate::msvcrt::validation::_pclose as *const ()) },
     Export { name: "_pipe", ptr: Ptr(crate::ucrt::stdio::_pipe as *const ()) },
     Export { name: "_popen", ptr: Ptr(crate::ucrt::stdio::_popen as *const ()) },
-    Export { name: "_purecall", ptr: Ptr(crate::misc::vcruntime140::_purecall as *const ()) },
+    Export { name: "_purecall", ptr: Ptr(crate::msvcrt::startup::_purecall as *const ()) },
     Export { name: "_putenv", ptr: Ptr(crate::ucrt::env::_putenv as *const ()) },
     Export { name: "_read", ptr: Ptr(crate::ucrt::stdio::_read as *const ()) },
     Export { name: "_rmdir", ptr: Ptr(crate::ucrt::env::_rmdir as *const ()) },
     Export { name: "_rotl", ptr: Ptr(crate::ucrt::convert::_rotl as *const ()) },
     Export { name: "_rotr", ptr: Ptr(crate::ucrt::convert::_rotr as *const ()) },
     Export { name: "_scalb", ptr: Ptr(crate::ucrt::math::_scalb as *const ()) },
-    Export { name: "_setmode", ptr: Ptr(crate::ucrt::stdio::_setmode as *const ()) },
+    Export { name: "_setmode", ptr: Ptr(crate::msvcrt::validation::_setmode as *const ()) },
     Export { name: "_sopen", ptr: Ptr(crate::ucrt::stdio::_sopen as *const ()) },
     Export { name: "_splitpath", ptr: Ptr(crate::ucrt::env::_splitpath as *const ()) },
     Export { name: "_statusfp", ptr: Ptr(crate::ucrt::runtime::_statusfp as *const ()) },
-    Export { name: "_strcmpi", ptr: Ptr(crate::ucrt::string::_strcmpi as *const ()) },
+    Export { name: "_strcmpi", ptr: Ptr(crate::msvcrt::secure::_strcmpi as *const ()) },
     Export { name: "_strdup", ptr: Ptr(crate::ucrt::string::_strdup as *const ()) },
-    Export { name: "_stricmp", ptr: Ptr(crate::ucrt::string::_stricmp as *const ()) },
-    Export { name: "_stricoll", ptr: Ptr(crate::ucrt::string::_stricoll as *const ()) },
-    Export { name: "_strlwr", ptr: Ptr(crate::ucrt::string::_strlwr as *const ()) },
-    Export { name: "_strnicmp", ptr: Ptr(crate::ucrt::string::_strnicmp as *const ()) },
+    Export { name: "_stricmp", ptr: Ptr(crate::msvcrt::secure::_stricmp as *const ()) },
+    Export { name: "_stricoll", ptr: Ptr(crate::msvcrt::collate::_stricoll as *const ()) },
+    Export { name: "_strlwr", ptr: Ptr(crate::msvcrt::secure::_strlwr as *const ()) },
+    Export { name: "_strnicmp", ptr: Ptr(crate::msvcrt::secure::_strnicmp as *const ()) },
     Export { name: "_strnset", ptr: Ptr(crate::ucrt::string::_strnset as *const ()) },
     Export { name: "_strrev", ptr: Ptr(crate::ucrt::string::_strrev as *const ()) },
     Export { name: "_strset", ptr: Ptr(crate::ucrt::string::_strset as *const ()) },
-    Export { name: "_strupr", ptr: Ptr(crate::ucrt::string::_strupr as *const ()) },
+    Export { name: "_strupr", ptr: Ptr(crate::msvcrt::secure::_strupr as *const ()) },
     Export { name: "_tell", ptr: Ptr(crate::ucrt::stdio::_tell as *const ()) },
     Export { name: "_tolower", ptr: Ptr(crate::ucrt::string::_tolower as *const ()) },
     Export { name: "_toupper", ptr: Ptr(crate::ucrt::string::_toupper as *const ()) },
     Export { name: "_tzset", ptr: Ptr(crate::ucrt::time::_tzset as *const ()) },
-    Export { name: "_ultoa", ptr: Ptr(crate::ucrt::convert::_ultoa as *const ()) },
+    Export { name: "_ultoa", ptr: Ptr(crate::msvcrt::integer::_ultoa as *const ()) },
     Export { name: "_unlink", ptr: Ptr(crate::ucrt::env::_unlink as *const ()) },
-    Export { name: "_vsnprintf", ptr: Ptr(crate::msvcrt::_vsnprintf as *const ()) },
+    Export { name: "_vsnprintf", ptr: Ptr(crate::msvcrt::print::pre80::_vsnprintf as *const ()) },
     Export { name: "_wcsdup", ptr: Ptr(crate::ucrt::string::_wcsdup as *const ()) },
-    Export { name: "_wcsicmp", ptr: Ptr(crate::ucrt::string::_wcsicmp as *const ()) },
-    Export { name: "_wcsicoll", ptr: Ptr(crate::ucrt::string::_wcsicoll as *const ()) },
-    Export { name: "_wcslwr", ptr: Ptr(crate::ucrt::string::_wcslwr as *const ()) },
-    Export { name: "_wcsnicmp", ptr: Ptr(crate::ucrt::string::_wcsnicmp as *const ()) },
+    Export { name: "_wcsicmp", ptr: Ptr(crate::msvcrt::secure::_wcsicmp as *const ()) },
+    Export { name: "_wcsicoll", ptr: Ptr(crate::msvcrt::collate::_wcsicoll as *const ()) },
+    Export { name: "_wcslwr", ptr: Ptr(crate::msvcrt::secure::_wcslwr as *const ()) },
+    Export { name: "_wcsnicmp", ptr: Ptr(crate::msvcrt::secure::_wcsnicmp as *const ()) },
     Export { name: "_wcsnset", ptr: Ptr(crate::ucrt::string::_wcsnset as *const ()) },
     Export { name: "_wcsrev", ptr: Ptr(crate::ucrt::string::_wcsrev as *const ()) },
     Export { name: "_wcsset", ptr: Ptr(crate::ucrt::string::_wcsset as *const ()) },
-    Export { name: "_wcsupr", ptr: Ptr(crate::ucrt::string::_wcsupr as *const ()) },
+    Export { name: "_wcsupr", ptr: Ptr(crate::msvcrt::secure::_wcsupr as *const ()) },
     Export { name: "_write", ptr: Ptr(crate::ucrt::stdio::_write as *const ()) },
-    Export { name: "_wtoi", ptr: Ptr(crate::ucrt::convert::_wtoi as *const ()) },
-    Export { name: "_wtol", ptr: Ptr(crate::ucrt::convert::_wtol as *const ()) },
-    Export { name: "abort", ptr: Ptr(crate::ucrt::runtime::abort as *const ()) },
+    Export { name: "_wtoi", ptr: Ptr(crate::msvcrt::integer::_wtoi as *const ()) },
+    Export { name: "_wtol", ptr: Ptr(crate::msvcrt::integer::_wtol as *const ()) },
+    Export { name: "abort", ptr: Ptr(crate::msvcrt::startup::abort as *const ()) },
     Export { name: "abs", ptr: Ptr(crate::ucrt::convert::abs as *const ()) },
     Export { name: "acos", ptr: Ptr(crate::ucrt::math::acos as *const ()) },
     Export { name: "asctime", ptr: Ptr(crate::msvcrt::asctime as *const ()) },
@@ -976,10 +418,10 @@ pub static EXTRA_EXPORTS: &[Export] = &[
     Export { name: "atan", ptr: Ptr(crate::ucrt::math::atan as *const ()) },
     Export { name: "atan2", ptr: Ptr(crate::ucrt::math::atan2 as *const ()) },
     Export { name: "atexit", ptr: Ptr(crate::ucrt::runtime::atexit as *const ()) },
-    Export { name: "atof", ptr: Ptr(crate::ucrt::convert::atof as *const ()) },
-    Export { name: "atoi", ptr: Ptr(crate::ucrt::convert::atoi as *const ()) },
-    Export { name: "atol", ptr: Ptr(crate::ucrt::convert::atol as *const ()) },
-    Export { name: "bsearch", ptr: Ptr(crate::ucrt::convert::bsearch as *const ()) },
+    Export { name: "atof", ptr: Ptr(crate::msvcrt::numeric::pre80::atof as *const ()) },
+    Export { name: "atoi", ptr: Ptr(crate::msvcrt::integer::atoi as *const ()) },
+    Export { name: "atol", ptr: Ptr(crate::msvcrt::integer::atol as *const ()) },
+    Export { name: "bsearch", ptr: Ptr(crate::msvcrt::utility::bsearch as *const ()) },
     Export { name: "calloc", ptr: Ptr(crate::ucrt::heap::calloc as *const ()) },
     Export { name: "ceil", ptr: Ptr(crate::ucrt::math::ceil as *const ()) },
     Export { name: "clearerr", ptr: Ptr(crate::ucrt::stdio::clearerr as *const ()) },
@@ -990,23 +432,23 @@ pub static EXTRA_EXPORTS: &[Export] = &[
     Export { name: "exit", ptr: Ptr(crate::ucrt::runtime::exit as *const ()) },
     Export { name: "exp", ptr: Ptr(crate::ucrt::math::exp as *const ()) },
     Export { name: "fabs", ptr: Ptr(crate::ucrt::math::fabs as *const ()) },
-    Export { name: "fclose", ptr: Ptr(crate::ucrt::stdio::fclose as *const ()) },
+    Export { name: "fclose", ptr: Ptr(crate::msvcrt::validation::fclose as *const ()) },
     Export { name: "feof", ptr: Ptr(crate::ucrt::stdio::feof as *const ()) },
     Export { name: "ferror", ptr: Ptr(crate::ucrt::stdio::ferror as *const ()) },
-    Export { name: "fflush", ptr: Ptr(crate::ucrt::stdio::fflush as *const ()) },
+    Export { name: "fflush", ptr: Ptr(crate::msvcrt::validation::fflush as *const ()) },
     Export { name: "fgetc", ptr: Ptr(crate::ucrt::stdio::fgetc as *const ()) },
     Export { name: "fgetpos", ptr: Ptr(crate::ucrt::stdio::fgetpos as *const ()) },
     Export { name: "fgets", ptr: Ptr(crate::ucrt::stdio::fgets as *const ()) },
     Export { name: "fgetwc", ptr: Ptr(crate::ucrt::stdio::fgetwc as *const ()) },
     Export { name: "floor", ptr: Ptr(crate::ucrt::math::floor as *const ()) },
     Export { name: "fmod", ptr: Ptr(crate::ucrt::math::fmod as *const ()) },
-    Export { name: "fopen", ptr: Ptr(crate::ucrt::stdio::fopen as *const ()) },
-    Export { name: "fputc", ptr: Ptr(crate::ucrt::stdio::fputc as *const ()) },
-    Export { name: "fputs", ptr: Ptr(crate::ucrt::stdio::fputs as *const ()) },
-    Export { name: "fputwc", ptr: Ptr(crate::ucrt::stdio::fputwc as *const ()) },
+    Export { name: "fopen", ptr: Ptr(crate::msvcrt::validation::fopen as *const ()) },
+    Export { name: "fputc", ptr: Ptr(crate::msvcrt::validation::fputc as *const ()) },
+    Export { name: "fputs", ptr: Ptr(crate::msvcrt::validation::fputs as *const ()) },
+    Export { name: "fputwc", ptr: Ptr(crate::msvcrt::validation::fputwc as *const ()) },
     Export { name: "fread", ptr: Ptr(crate::ucrt::stdio::fread as *const ()) },
     Export { name: "free", ptr: Ptr(crate::ucrt::heap::free as *const ()) },
-    Export { name: "freopen", ptr: Ptr(crate::ucrt::stdio::freopen as *const ()) },
+    Export { name: "freopen", ptr: Ptr(crate::msvcrt::validation::freopen as *const ()) },
     Export { name: "frexp", ptr: Ptr(crate::ucrt::math::frexp as *const ()) },
     Export { name: "fseek", ptr: Ptr(crate::ucrt::stdio::fseek as *const ()) },
     Export { name: "fsetpos", ptr: Ptr(crate::ucrt::stdio::fsetpos as *const ()) },
@@ -1025,19 +467,19 @@ pub static EXTRA_EXPORTS: &[Export] = &[
     Export { name: "ispunct", ptr: Ptr(crate::ucrt::string::ispunct as *const ()) },
     Export { name: "isspace", ptr: Ptr(crate::ucrt::string::isspace as *const ()) },
     Export { name: "isupper", ptr: Ptr(crate::ucrt::string::isupper as *const ()) },
-    Export { name: "iswalnum", ptr: Ptr(crate::ucrt::string::iswalnum as *const ()) },
-    Export { name: "iswalpha", ptr: Ptr(crate::ucrt::string::iswalpha as *const ()) },
+    Export { name: "iswalnum", ptr: Ptr(crate::msvcrt::legacy_wctype::crtdll::iswalnum as *const ()) },
+    Export { name: "iswalpha", ptr: Ptr(crate::msvcrt::legacy_wctype::crtdll::iswalpha as *const ()) },
     Export { name: "iswascii", ptr: Ptr(crate::ucrt::string::iswascii as *const ()) },
-    Export { name: "iswcntrl", ptr: Ptr(crate::ucrt::string::iswcntrl as *const ()) },
-    Export { name: "iswctype", ptr: Ptr(crate::ucrt::string::iswctype as *const ()) },
-    Export { name: "iswdigit", ptr: Ptr(crate::ucrt::string::iswdigit as *const ()) },
-    Export { name: "iswgraph", ptr: Ptr(crate::ucrt::string::iswgraph as *const ()) },
-    Export { name: "iswlower", ptr: Ptr(crate::ucrt::string::iswlower as *const ()) },
-    Export { name: "iswprint", ptr: Ptr(crate::ucrt::string::iswprint as *const ()) },
-    Export { name: "iswpunct", ptr: Ptr(crate::ucrt::string::iswpunct as *const ()) },
-    Export { name: "iswspace", ptr: Ptr(crate::ucrt::string::iswspace as *const ()) },
-    Export { name: "iswupper", ptr: Ptr(crate::ucrt::string::iswupper as *const ()) },
-    Export { name: "iswxdigit", ptr: Ptr(crate::ucrt::string::iswxdigit as *const ()) },
+    Export { name: "iswcntrl", ptr: Ptr(crate::msvcrt::legacy_wctype::crtdll::iswcntrl as *const ()) },
+    Export { name: "iswctype", ptr: Ptr(crate::msvcrt::legacy_wctype::crtdll::iswctype as *const ()) },
+    Export { name: "iswdigit", ptr: Ptr(crate::msvcrt::legacy_wctype::crtdll::iswdigit as *const ()) },
+    Export { name: "iswgraph", ptr: Ptr(crate::msvcrt::legacy_wctype::crtdll::iswgraph as *const ()) },
+    Export { name: "iswlower", ptr: Ptr(crate::msvcrt::legacy_wctype::crtdll::iswlower as *const ()) },
+    Export { name: "iswprint", ptr: Ptr(crate::msvcrt::legacy_wctype::crtdll::iswprint as *const ()) },
+    Export { name: "iswpunct", ptr: Ptr(crate::msvcrt::legacy_wctype::crtdll::iswpunct as *const ()) },
+    Export { name: "iswspace", ptr: Ptr(crate::msvcrt::legacy_wctype::crtdll::iswspace as *const ()) },
+    Export { name: "iswupper", ptr: Ptr(crate::msvcrt::legacy_wctype::crtdll::iswupper as *const ()) },
+    Export { name: "iswxdigit", ptr: Ptr(crate::msvcrt::legacy_wctype::crtdll::iswxdigit as *const ()) },
     Export { name: "isxdigit", ptr: Ptr(crate::ucrt::string::isxdigit as *const ()) },
     Export { name: "labs", ptr: Ptr(crate::ucrt::convert::labs as *const ()) },
     Export { name: "ldexp", ptr: Ptr(crate::ucrt::math::ldexp as *const ()) },
@@ -1058,20 +500,20 @@ pub static EXTRA_EXPORTS: &[Export] = &[
     Export { name: "modf", ptr: Ptr(crate::ucrt::math::modf as *const ()) },
     Export { name: "perror", ptr: Ptr(crate::ucrt::stdio::perror as *const ()) },
     Export { name: "pow", ptr: Ptr(crate::ucrt::math::pow as *const ()) },
-    Export { name: "putc", ptr: Ptr(crate::ucrt::stdio::putc as *const ()) },
+    Export { name: "putc", ptr: Ptr(crate::msvcrt::validation::putc as *const ()) },
     Export { name: "putchar", ptr: Ptr(crate::ucrt::stdio::putchar as *const ()) },
-    Export { name: "puts", ptr: Ptr(crate::ucrt::stdio::puts as *const ()) },
-    Export { name: "qsort", ptr: Ptr(crate::ucrt::convert::qsort as *const ()) },
-    Export { name: "raise", ptr: Ptr(crate::ucrt::runtime::raise as *const ()) },
+    Export { name: "puts", ptr: Ptr(crate::msvcrt::validation::puts as *const ()) },
+    Export { name: "qsort", ptr: Ptr(crate::msvcrt::utility::qsort as *const ()) },
+    Export { name: "raise", ptr: Ptr(crate::msvcrt::compat::raise as *const ()) },
     Export { name: "rand", ptr: Ptr(crate::ucrt::convert::rand as *const ()) },
     Export { name: "realloc", ptr: Ptr(crate::ucrt::heap::realloc as *const ()) },
     Export { name: "remove", ptr: Ptr(crate::ucrt::env::remove as *const ()) },
     Export { name: "rename", ptr: Ptr(crate::ucrt::env::rename as *const ()) },
     Export { name: "rewind", ptr: Ptr(crate::ucrt::stdio::rewind as *const ()) },
-    Export { name: "setbuf", ptr: Ptr(crate::ucrt::stdio::setbuf as *const ()) },
+    Export { name: "setbuf", ptr: Ptr(crate::msvcrt::validation::setbuf as *const ()) },
     Export { name: "setlocale", ptr: Ptr(crate::ucrt::locale::setlocale as *const ()) },
-    Export { name: "setvbuf", ptr: Ptr(crate::ucrt::stdio::setvbuf as *const ()) },
-    Export { name: "signal", ptr: Ptr(crate::ucrt::runtime::signal as *const ()) },
+    Export { name: "setvbuf", ptr: Ptr(crate::msvcrt::validation::setvbuf as *const ()) },
+    Export { name: "signal", ptr: Ptr(crate::msvcrt::compat::signal as *const ()) },
     Export { name: "sin", ptr: Ptr(crate::ucrt::math::sin as *const ()) },
     Export { name: "sinh", ptr: Ptr(crate::ucrt::math::sinh as *const ()) },
     Export { name: "sqrt", ptr: Ptr(crate::ucrt::math::sqrt as *const ()) },
@@ -1079,11 +521,11 @@ pub static EXTRA_EXPORTS: &[Export] = &[
     Export { name: "strcat", ptr: Ptr(crate::ucrt::string::strcat as *const ()) },
     Export { name: "strchr", ptr: Ptr(crate::ucrt::string::strchr as *const ()) },
     Export { name: "strcmp", ptr: Ptr(crate::ucrt::string::strcmp as *const ()) },
-    Export { name: "strcoll", ptr: Ptr(crate::ucrt::string::strcoll as *const ()) },
+    Export { name: "strcoll", ptr: Ptr(crate::msvcrt::collate::strcoll as *const ()) },
     Export { name: "strcpy", ptr: Ptr(crate::ucrt::string::strcpy as *const ()) },
     Export { name: "strcspn", ptr: Ptr(crate::ucrt::string::strcspn as *const ()) },
     Export { name: "strerror", ptr: Ptr(crate::ucrt::errno::strerror as *const ()) },
-    Export { name: "strftime", ptr: Ptr(crate::ucrt::time::strftime as *const ()) },
+    Export { name: "strftime", ptr: Ptr(crate::msvcrt::lctime::strftime as *const ()) },
     Export { name: "strlen", ptr: Ptr(crate::ucrt::string::strlen as *const ()) },
     Export { name: "strncat", ptr: Ptr(crate::ucrt::string::strncat as *const ()) },
     Export { name: "strncmp", ptr: Ptr(crate::ucrt::string::strncmp as *const ()) },
@@ -1092,11 +534,11 @@ pub static EXTRA_EXPORTS: &[Export] = &[
     Export { name: "strrchr", ptr: Ptr(crate::ucrt::string::strrchr as *const ()) },
     Export { name: "strspn", ptr: Ptr(crate::ucrt::string::strspn as *const ()) },
     Export { name: "strstr", ptr: Ptr(crate::ucrt::string::strstr as *const ()) },
-    Export { name: "strtod", ptr: Ptr(crate::ucrt::convert::strtod as *const ()) },
-    Export { name: "strtok", ptr: Ptr(crate::ucrt::string::strtok as *const ()) },
-    Export { name: "strtol", ptr: Ptr(crate::ucrt::convert::strtol as *const ()) },
-    Export { name: "strtoul", ptr: Ptr(crate::ucrt::convert::strtoul as *const ()) },
-    Export { name: "strxfrm", ptr: Ptr(crate::ucrt::string::strxfrm as *const ()) },
+    Export { name: "strtod", ptr: Ptr(crate::msvcrt::numeric::pre80::strtod as *const ()) },
+    Export { name: "strtok", ptr: Ptr(crate::msvcrt::secure::strtok as *const ()) },
+    Export { name: "strtol", ptr: Ptr(crate::msvcrt::integer::strtol as *const ()) },
+    Export { name: "strtoul", ptr: Ptr(crate::msvcrt::integer::strtoul as *const ()) },
+    Export { name: "strxfrm", ptr: Ptr(crate::msvcrt::collate::strxfrm as *const ()) },
     Export { name: "system", ptr: Ptr(crate::ucrt::runtime::system as *const ()) },
     Export { name: "tan", ptr: Ptr(crate::ucrt::math::tan as *const ()) },
     Export { name: "tanh", ptr: Ptr(crate::ucrt::math::tanh as *const ()) },
@@ -1107,14 +549,14 @@ pub static EXTRA_EXPORTS: &[Export] = &[
     Export { name: "towupper", ptr: Ptr(crate::ucrt::string::towupper as *const ()) },
     Export { name: "ungetc", ptr: Ptr(crate::ucrt::stdio::ungetc as *const ()) },
     Export { name: "ungetwc", ptr: Ptr(crate::ucrt::stdio::ungetwc as *const ()) },
-    Export { name: "vfprintf", ptr: Ptr(crate::msvcrt::vfprintf as *const ()) },
+    Export { name: "vfprintf", ptr: Ptr(crate::msvcrt::print::pre80::vfprintf as *const ()) },
     Export { name: "wcscat", ptr: Ptr(crate::ucrt::string::wcscat as *const ()) },
     Export { name: "wcschr", ptr: Ptr(crate::ucrt::string::wcschr as *const ()) },
     Export { name: "wcscmp", ptr: Ptr(crate::ucrt::string::wcscmp as *const ()) },
-    Export { name: "wcscoll", ptr: Ptr(crate::ucrt::string::wcscoll as *const ()) },
+    Export { name: "wcscoll", ptr: Ptr(crate::msvcrt::collate::wcscoll as *const ()) },
     Export { name: "wcscpy", ptr: Ptr(crate::ucrt::string::wcscpy as *const ()) },
     Export { name: "wcscspn", ptr: Ptr(crate::ucrt::string::wcscspn as *const ()) },
-    Export { name: "wcsftime", ptr: Ptr(crate::ucrt::time::wcsftime as *const ()) },
+    Export { name: "wcsftime", ptr: Ptr(crate::msvcrt::lctime::wcsftime as *const ()) },
     Export { name: "wcslen", ptr: Ptr(crate::ucrt::string::wcslen as *const ()) },
     Export { name: "wcsncat", ptr: Ptr(crate::ucrt::string::wcsncat as *const ()) },
     Export { name: "wcsncmp", ptr: Ptr(crate::ucrt::string::wcsncmp as *const ()) },
@@ -1123,63 +565,63 @@ pub static EXTRA_EXPORTS: &[Export] = &[
     Export { name: "wcsrchr", ptr: Ptr(crate::ucrt::string::wcsrchr as *const ()) },
     Export { name: "wcsspn", ptr: Ptr(crate::ucrt::string::wcsspn as *const ()) },
     Export { name: "wcsstr", ptr: Ptr(crate::ucrt::string::wcsstr as *const ()) },
-    Export { name: "wcstod", ptr: Ptr(crate::ucrt::convert::wcstod as *const ()) },
+    Export { name: "wcstod", ptr: Ptr(crate::msvcrt::numeric::pre80::wcstod as *const ()) },
     Export { name: "wcstok", ptr: Ptr(crate::ucrt::string::_wcstok as *const ()) },
-    Export { name: "wcstol", ptr: Ptr(crate::ucrt::convert::wcstol as *const ()) },
+    Export { name: "wcstol", ptr: Ptr(crate::msvcrt::integer::wcstol as *const ()) },
     Export { name: "wcstombs", ptr: Ptr(crate::ucrt::convert::wcstombs as *const ()) },
-    Export { name: "wcstoul", ptr: Ptr(crate::ucrt::convert::wcstoul as *const ()) },
-    Export { name: "wcsxfrm", ptr: Ptr(crate::ucrt::string::wcsxfrm as *const ()) },
+    Export { name: "wcstoul", ptr: Ptr(crate::msvcrt::integer::wcstoul as *const ()) },
+    Export { name: "wcsxfrm", ptr: Ptr(crate::msvcrt::collate::wcsxfrm as *const ()) },
     Export { name: "wctomb", ptr: Ptr(crate::ucrt::convert::wctomb as *const ()) },
 
     // Legacy `*_dll` data exports
-    Export { name: "_HUGE_dll", ptr: Ptr(&HUGE_DLL as *const f64 as *const ()) },
-    Export { name: "__argc_dll", ptr: Ptr(&ARGC_DLL as *const AtomicI32 as *const ()) },
-    Export { name: "__argv_dll", ptr: Ptr(&ARGV_DLL as *const _ as *const ()) },
-    Export { name: "__mb_cur_max_dll", ptr: Ptr(&MB_CUR_MAX_DLL as *const AtomicI32 as *const ()) },
-    Export { name: "_acmdln_dll", ptr: Ptr(&ACMDLINE_DLL as *const _ as *const ()) },
-    Export { name: "_aexit_rtn_dll", ptr: Ptr(&AEXIT_RTN_DLL as *const AtomicUsize as *const ()) },
+    Export { name: "_HUGE_dll", ptr: Ptr(crate::msvcrt::startup::_HUGE as *const ()) },
+    Export { name: "__argc_dll", ptr: Ptr(crate::msvcrt::startup::__argc as *const ()) },
+    Export { name: "__argv_dll", ptr: Ptr(crate::msvcrt::startup::__argv as *const ()) },
+    Export { name: "__mb_cur_max_dll", ptr: Ptr(crate::msvcrt::locale::__mb_cur_max) },
+    Export { name: "_acmdln_dll", ptr: Ptr(crate::msvcrt::startup::_acmdln as *const ()) },
+    Export { name: "_aexit_rtn_dll", ptr: Ptr(crate::msvcrt::startup::_aexit_rtn) },
     Export { name: "_basemajor_dll", ptr: Ptr(&BASEMAJOR_DLL as *const AtomicI32 as *const ()) },
     Export { name: "_baseminor_dll", ptr: Ptr(&BASEMINOR_DLL as *const AtomicI32 as *const ()) },
-    Export { name: "_baseversion_dll", ptr: Ptr(&BASEVERSION_DLL as *const AtomicI32 as *const ()) },
-    Export { name: "_commode_dll", ptr: Ptr(&COMMODE_DLL as *const AtomicI32 as *const ()) },
+    Export { name: "_baseversion_dll", ptr: Ptr(crate::msvcrt::startup::_osver) },
+    Export { name: "_commode_dll", ptr: Ptr(crate::msvcrt::startup::_commode as *const ()) },
     Export { name: "_cpumode_dll", ptr: Ptr(&CPUMODE_DLL as *const AtomicI32 as *const ()) },
-    Export { name: "_ctype", ptr: Ptr(CTYPE_TBL.as_ptr() as *const ()) },
-    Export { name: "_daylight_dll", ptr: Ptr(&DAYLIGHT_DLL as *const AtomicI32 as *const ()) },
-    Export { name: "_environ_dll", ptr: Ptr(&ENVIRON_DLL as *const _ as *const ()) },
-    Export { name: "_fmode_dll", ptr: Ptr(&FMODE_DLL as *const AtomicI32 as *const ()) },
-    Export { name: "_iob", ptr: Ptr(&IOB_LEGACY as *const _ as *const ()) },
+    Export { name: "_ctype", ptr: Ptr(crate::msvcrt::locale::_ctype) },
+    Export { name: "_daylight_dll", ptr: Ptr(crate::msvcrt::startup::_daylight as *const ()) },
+    Export { name: "_environ_dll", ptr: Ptr(crate::msvcrt::startup::_environ as *const ()) },
+    Export { name: "_fmode_dll", ptr: Ptr(crate::msvcrt::startup::_fmode as *const ()) },
+    Export { name: "_iob", ptr: crate::ucrt::stdio::DATA_IOB },
     Export { name: "_mbctype", ptr: Ptr(crate::ucrt::locale::LEGACY_MBCTYPE.as_ptr() as *const ()) },
-    Export { name: "_osmajor_dll", ptr: Ptr(&OSMAJOR_DLL as *const AtomicI32 as *const ()) },
-    Export { name: "_osminor_dll", ptr: Ptr(&OSMINOR_DLL as *const AtomicI32 as *const ()) },
+    Export { name: "_osmajor_dll", ptr: Ptr(crate::msvcrt::startup::_winmajor) },
+    Export { name: "_osminor_dll", ptr: Ptr(crate::msvcrt::startup::_winminor) },
     Export { name: "_osmode_dll", ptr: Ptr(&OSMODE_DLL as *const AtomicI32 as *const ()) },
-    Export { name: "_osver_dll", ptr: Ptr(&OSVER_DLL as *const AtomicI32 as *const ()) },
-    Export { name: "_osversion_dll", ptr: Ptr(&OSVERSION_DLL as *const AtomicI32 as *const ()) },
-    Export { name: "_pctype_dll", ptr: Ptr(&PCTYPE_PTR as *const _ as *const ()) },
-    Export { name: "_pgmptr_dll", ptr: Ptr(&PGMPTR_DLL as *const _ as *const ()) },
-    Export { name: "_sys_errlist", ptr: Ptr(&SYS_ERRLIST_43 as *const _ as *const ()) },
-    Export { name: "_sys_nerr_dll", ptr: Ptr(&SYS_NERR_DLL as *const AtomicI32 as *const ()) },
-    Export { name: "_timezone_dll", ptr: Ptr(&TIMEZONE_DLL as *const AtomicI32 as *const ()) },
-    Export { name: "_tzname", ptr: Ptr(&TZNAME_DLL as *const _ as *const ()) },
-    Export { name: "_winmajor_dll", ptr: Ptr(&WINMAJOR_DLL as *const AtomicI32 as *const ()) },
-    Export { name: "_winminor_dll", ptr: Ptr(&WINMINOR_DLL as *const AtomicI32 as *const ()) },
-    Export { name: "_winver_dll", ptr: Ptr(&WINVER_DLL as *const AtomicI32 as *const ()) },
+    Export { name: "_osver_dll", ptr: Ptr(crate::msvcrt::startup::_osver as *const ()) },
+    Export { name: "_osversion_dll", ptr: Ptr(crate::msvcrt::startup::_winver) },
+    Export { name: "_pctype_dll", ptr: Ptr(crate::msvcrt::locale::_pctype) },
+    Export { name: "_pgmptr_dll", ptr: Ptr(crate::msvcrt::startup::_pgmptr as *const ()) },
+    Export { name: "_sys_errlist", ptr: crate::ucrt::errno::DATA_SYS_ERRLIST },
+    Export { name: "_sys_nerr_dll", ptr: crate::ucrt::errno::DATA_SYS_NERR },
+    Export { name: "_timezone_dll", ptr: Ptr(crate::msvcrt::startup::_timezone as *const ()) },
+    Export { name: "_tzname", ptr: Ptr(crate::msvcrt::startup::_tzname as *const ()) },
+    Export { name: "_winmajor_dll", ptr: Ptr(crate::msvcrt::startup::_winmajor as *const ()) },
+    Export { name: "_winminor_dll", ptr: Ptr(crate::msvcrt::startup::_winminor as *const ()) },
+    Export { name: "_winver_dll", ptr: Ptr(crate::msvcrt::startup::_winver as *const ()) },
 
     // Legacy `crtdll`-specific functions, bridged float helpers, and time/stdio/mbs exports
     Export { name: "??2@YAPAXI@Z", ptr: Ptr(crt_op_new as *const ()) },
     Export { name: "??3@YAXPAX@Z", ptr: Ptr(crt_op_delete as *const ()) },
     Export { name: "?_set_new_handler@@YAP6AHI@ZP6AHI@Z@Z", ptr: Ptr(crt_set_new_handler as *const ()) },
-    Export { name: "__GetMainArgs", ptr: Ptr(crt_get_main_args as *const ()) },
+    Export { name: "__GetMainArgs", ptr: Ptr(crate::msvcrt::startup::__GetMainArgs as *const ()) },
     Export { name: "_setjmp", ptr: Ptr(crate::misc::vcruntime140::__intrinsic_setjmp as *const ()) },
-    Export { name: "vprintf", ptr: Ptr(crt_vprintf as *const ()) },
-    Export { name: "vsprintf", ptr: Ptr(crt_vsprintf as *const ()) },
-    Export { name: "vwprintf", ptr: Ptr(crt_vwprintf as *const ()) },
-    Export { name: "vfwprintf", ptr: Ptr(crt_vfwprintf as *const ()) },
-    Export { name: "vswprintf", ptr: Ptr(crt_vswprintf as *const ()) },
-    Export { name: "_vsnwprintf", ptr: Ptr(crt_vsnwprintf as *const ()) },
+    Export { name: "vprintf", ptr: Ptr(crate::msvcrt::print::pre80::vprintf as *const ()) },
+    Export { name: "vsprintf", ptr: Ptr(crate::msvcrt::print::pre80::vsprintf as *const ()) },
+    Export { name: "vwprintf", ptr: Ptr(crate::msvcrt::print::pre80::vwprintf as *const ()) },
+    Export { name: "vfwprintf", ptr: Ptr(crate::msvcrt::print::pre80::vfwprintf as *const ()) },
+    Export { name: "vswprintf", ptr: Ptr(crate::msvcrt::print::pre80::vswprintf as *const ()) },
+    Export { name: "_vsnwprintf", ptr: Ptr(crate::msvcrt::print::pre80::_vsnwprintf as *const ()) },
     Export { name: "_cabs", ptr: Ptr(crate::bridge_entry!(crt_cabs)) },
-    Export { name: "_ecvt", ptr: Ptr(crate::bridge_entry!(crt_ecvt)) },
-    Export { name: "_fcvt", ptr: Ptr(crate::bridge_entry!(crt_fcvt)) },
-    Export { name: "_gcvt", ptr: Ptr(crate::bridge_entry!(crt_gcvt)) },
+    Export { name: "_ecvt", ptr: Ptr(crate::ucrt::cvt::_ecvt) },
+    Export { name: "_fcvt", ptr: Ptr(crate::ucrt::cvt::_fcvt) },
+    Export { name: "_gcvt", ptr: Ptr(crate::msvcrt::numeric::_gcvt) },
     Export { name: "_j0", ptr: Ptr(crate::bridge_entry!(crt_j0)) },
     Export { name: "_j1", ptr: Ptr(crate::bridge_entry!(crt_j1)) },
     Export { name: "_jn", ptr: Ptr(crate::bridge_entry!(crt_jn)) },
@@ -1189,13 +631,13 @@ pub static EXTRA_EXPORTS: &[Export] = &[
     Export { name: "_nextafter", ptr: Ptr(crate::ucrt::math::nextafter as *const ()) },
     Export { name: "time", ptr: Ptr(crate::ucrt::time::_time64 as *const ()) },
     Export { name: "ctime", ptr: Ptr(crt_ctime as *const ()) },
-    Export { name: "difftime", ptr: Ptr(crate::ucrt::time::_difftime64 as *const ()) },
-    Export { name: "gmtime", ptr: Ptr(crate::ucrt::time::_gmtime64 as *const ()) },
-    Export { name: "localtime", ptr: Ptr(crate::ucrt::time::_localtime64 as *const ()) },
-    Export { name: "mktime", ptr: Ptr(crate::ucrt::time::_mktime64 as *const ()) },
-    Export { name: "_ftime", ptr: Ptr(crate::ucrt::time::_ftime64 as *const ()) },
-    Export { name: "_stat", ptr: Ptr(crate::ucrt::env::_stat64i32 as *const ()) },
-    Export { name: "_fstat", ptr: Ptr(crate::ucrt::env::_fstat64i32 as *const ()) },
+    Export { name: "difftime", ptr: Ptr(crate::msvcrt::calendar::_difftime64 as *const ()) },
+    Export { name: "gmtime", ptr: Ptr(crate::msvcrt::calendar::_gmtime64 as *const ()) },
+    Export { name: "localtime", ptr: Ptr(crate::msvcrt::calendar::_localtime64 as *const ()) },
+    Export { name: "mktime", ptr: Ptr(crate::msvcrt::calendar::_mktime64 as *const ()) },
+    Export { name: "_ftime", ptr: Ptr(crate::msvcrt::calendar::_ftime64 as *const ()) },
+    Export { name: "_stat", ptr: Ptr(crate::ucrt::env::legacy_stats::_stat64i32 as *const ()) },
+    Export { name: "_fstat", ptr: Ptr(crate::ucrt::env::legacy_stats::_fstat64i32 as *const ()) },
     Export { name: "_utime", ptr: Ptr(crate::ucrt::stdio::_utime32 as *const ()) },
     Export { name: "_futime", ptr: Ptr(crate::ucrt::stdio::_futime32 as *const ()) },
     Export { name: "_strdate", ptr: Ptr(crt_strdate as *const ()) },
@@ -1208,62 +650,62 @@ pub static EXTRA_EXPORTS: &[Export] = &[
     Export { name: "_strspnp", ptr: Ptr(crt_strspnp as *const ()) },
     Export { name: "_strerror", ptr: Ptr(crate::ucrt::errno::_strerror as *const ()) },
     Export { name: "_swab", ptr: Ptr(crt_swab as *const ()) },
-    Export { name: "_lfind", ptr: Ptr(crate::ucrt::convert::_lfind as *const ()) },
-    Export { name: "_lsearch", ptr: Ptr(crate::ucrt::convert::_lsearch as *const ()) },
-    Export { name: "_beep", ptr: Ptr(crt_beep as *const ()) },
-    Export { name: "_sleep", ptr: Ptr(crt_sleep as *const ()) },
+    Export { name: "_lfind", ptr: Ptr(crate::msvcrt::utility::_lfind as *const ()) },
+    Export { name: "_lsearch", ptr: Ptr(crate::msvcrt::utility::_lsearch as *const ()) },
+    Export { name: "_beep", ptr: Ptr(crate::ucrt::runtime::_beep as *const ()) },
+    Export { name: "_sleep", ptr: Ptr(crate::ucrt::process::_sleep as *const ()) },
     Export { name: "_getdrives", ptr: Ptr(crate::ucrt::env::_getdrives as *const ()) },
     Export { name: "_getdrive", ptr: Ptr(crate::ucrt::env::_getdrive as *const ()) },
     Export { name: "_chdrive", ptr: Ptr(crate::ucrt::env::_chdrive as *const ()) },
-    Export { name: "_getdcwd", ptr: Ptr(crate::ucrt::env::_getdcwd as *const ()) },
-    Export { name: "_getdiskfree", ptr: Ptr(crate::ucrt::env::_getdiskfree as *const ()) },
-    Export { name: "_chmod", ptr: Ptr(crate::ucrt::env::_chmod as *const ()) },
+    Export { name: "_getdcwd", ptr: Ptr(crate::ucrt::env::legacy_stats::_getdcwd as *const ()) },
+    Export { name: "_getdiskfree", ptr: Ptr(crate::ucrt::env::legacy_stats::_getdiskfree as *const ()) },
+    Export { name: "_chmod", ptr: Ptr(crate::ucrt::env::legacy_stats::_chmod as *const ()) },
     Export { name: "_creat", ptr: Ptr(crate::ucrt::stdio::_creat as *const ()) },
     Export { name: "_umask", ptr: Ptr(crate::ucrt::stdio::_umask as *const ()) },
     Export { name: "_locking", ptr: Ptr(crate::ucrt::stdio::_locking as *const ()) },
-    Export { name: "_mktemp", ptr: Ptr(crt_mktemp as *const ()) },
-    Export { name: "tmpnam", ptr: Ptr(crt_tmpnam as *const ()) },
-    Export { name: "_tempnam", ptr: Ptr(crt_tempnam as *const ()) },
-    Export { name: "_rmtmp", ptr: Ptr(crt_rmtmp as *const ()) },
+    Export { name: "_mktemp", ptr: Ptr(crate::ucrt::temp::_mktemp as *const ()) },
+    Export { name: "tmpnam", ptr: Ptr(crate::ucrt::temp::legacy_tmpnam as *const ()) },
+    Export { name: "_tempnam", ptr: Ptr(crate::ucrt::temp::_tempnam as *const ()) },
+    Export { name: "_rmtmp", ptr: Ptr(crate::ucrt::temp::_rmtmp as *const ()) },
     Export { name: "_getw", ptr: Ptr(crt_getw as *const ()) },
     Export { name: "_putw", ptr: Ptr(crt_putw as *const ()) },
     Export { name: "_fgetchar", ptr: Ptr(crt_fgetchar as *const ()) },
     Export { name: "_fputchar", ptr: Ptr(crt_fputchar as *const ()) },
     Export { name: "_fgetwchar", ptr: Ptr(crt_fgetwchar as *const ()) },
     Export { name: "_fputwchar", ptr: Ptr(crt_fputwchar as *const ()) },
-    Export { name: "gets", ptr: Ptr(crt_gets as *const ()) },
+    Export { name: "gets", ptr: Ptr(crate::msvcrt::validation::gets as *const ()) },
     Export { name: "_filbuf", ptr: Ptr(crt_filbuf as *const ()) },
     Export { name: "_flsbuf", ptr: Ptr(crt_flsbuf as *const ()) },
-    Export { name: "_putch", ptr: Ptr(crt_putch as *const ()) },
-    Export { name: "_getche", ptr: Ptr(crt_getche as *const ()) },
-    Export { name: "_ungetch", ptr: Ptr(crt_ungetch as *const ()) },
-    Export { name: "is_wctype", ptr: Ptr(crt_is_wctype as *const ()) },
-    Export { name: "isleadbyte", ptr: Ptr(crt_isleadbyte as *const ()) },
+    Export { name: "_putch", ptr: Ptr(crate::ucrt::conio::_putch as *const ()) },
+    Export { name: "_getche", ptr: Ptr(crate::ucrt::conio::_getche as *const ()) },
+    Export { name: "_ungetch", ptr: Ptr(crate::ucrt::conio::_ungetch as *const ()) },
+    Export { name: "is_wctype", ptr: Ptr(crate::msvcrt::legacy_wctype::crtdll::is_wctype as *const ()) },
+    Export { name: "isleadbyte", ptr: Ptr(crate::ucrt::locale::isleadbyte as *const ()) },
     Export { name: "_matherr", ptr: Ptr(crt_matherr as *const ()) },
     Export { name: "_heapset", ptr: Ptr(crt_heapset as *const ()) },
-    Export { name: "_seterrormode", ptr: Ptr(crt_seterrormode as *const ()) },
-    Export { name: "_loaddll", ptr: Ptr(crt_loaddll as *const ()) },
-    Export { name: "_unloaddll", ptr: Ptr(crt_unloaddll as *const ()) },
-    Export { name: "_getdllprocaddr", ptr: Ptr(crt_getdllprocaddr as *const ()) },
-    Export { name: "_searchenv", ptr: Ptr(crate::ucrt::env::_searchenv as *const ()) },
-    Export { name: "_findfirst", ptr: Ptr(crate::ucrt::env::_findfirst32 as *const ()) },
-    Export { name: "_findnext", ptr: Ptr(crate::ucrt::env::_findnext32 as *const ()) },
-    Export { name: "_findclose", ptr: Ptr(crate::ucrt::env::_findclose as *const ()) },
-    Export { name: "_cwait", ptr: Ptr(crt_cwait as *const ()) },
-    Export { name: "_spawnv", ptr: Ptr(crt_spawn_nosup as *const ()) },
-    Export { name: "_spawnve", ptr: Ptr(crt_spawn_nosup as *const ()) },
-    Export { name: "_spawnvp", ptr: Ptr(crt_spawn_nosup as *const ()) },
-    Export { name: "_spawnvpe", ptr: Ptr(crt_spawn_nosup as *const ()) },
-    Export { name: "_execv", ptr: Ptr(crt_exec_nosup as *const ()) },
-    Export { name: "_execve", ptr: Ptr(crt_exec_nosup as *const ()) },
-    Export { name: "_execvp", ptr: Ptr(crt_exec_nosup as *const ()) },
-    Export { name: "_execvpe", ptr: Ptr(crt_exec_nosup as *const ()) },
+    Export { name: "_seterrormode", ptr: Ptr(crate::ucrt::process::_seterrormode as *const ()) },
+    Export { name: "_loaddll", ptr: Ptr(crate::ucrt::process::_loaddll as *const ()) },
+    Export { name: "_unloaddll", ptr: Ptr(crate::ucrt::process::_unloaddll as *const ()) },
+    Export { name: "_getdllprocaddr", ptr: Ptr(crate::ucrt::process::_getdllprocaddr as *const ()) },
+    Export { name: "_searchenv", ptr: Ptr(crate::msvcrt::validation::_searchenv as *const ()) },
+    Export { name: "_findfirst", ptr: Ptr(crate::ucrt::env::legacy_stats::_findfirst32 as *const ()) },
+    Export { name: "_findnext", ptr: Ptr(crate::ucrt::env::legacy_stats::_findnext32 as *const ()) },
+    Export { name: "_findclose", ptr: Ptr(crate::ucrt::env::legacy_stats::_findclose as *const ()) },
+    Export { name: "_cwait", ptr: Ptr(crate::ucrt::process::_cwait as *const ()) },
+    Export { name: "_spawnv", ptr: Ptr(crate::msvcrt::process::_spawnv as *const ()) },
+    Export { name: "_spawnve", ptr: Ptr(crate::msvcrt::process::_spawnve as *const ()) },
+    Export { name: "_spawnvp", ptr: Ptr(crate::msvcrt::process::_spawnvp as *const ()) },
+    Export { name: "_spawnvpe", ptr: Ptr(crate::msvcrt::process::_spawnvpe as *const ()) },
+    Export { name: "_execv", ptr: Ptr(crate::msvcrt::process::_execv as *const ()) },
+    Export { name: "_execve", ptr: Ptr(crate::msvcrt::process::_execve as *const ()) },
+    Export { name: "_execvp", ptr: Ptr(crate::msvcrt::process::_execvp as *const ()) },
+    Export { name: "_execvpe", ptr: Ptr(crate::msvcrt::process::_execvpe as *const ()) },
 
     // Wine 12.0-rc2 dlls/msvcrt/mbcs.c. Preserve DBCS boundaries in the legacy CRT too.
     Export { name: "_mbclen", ptr: Ptr(crate::ucrt::string::_mbclen as *const ()) },
     Export { name: "_mbccpy", ptr: Ptr(crate::ucrt::string::_mbccpy as *const ()) },
     Export { name: "_mbbtype", ptr: Ptr(crate::ucrt::locale::_mbbtype as *const ()) },
-    Export { name: "_mbsbtype", ptr: Ptr(crate::ucrt::locale::_mbsbtype as *const ()) },
+    Export { name: "_mbsbtype", ptr: Ptr(crate::msvcrt::collate::_mbsbtype as *const ()) },
     Export { name: "_mbscat", ptr: Ptr(crate::ucrt::string::strcat as *const ()) },
     Export { name: "_mbschr", ptr: Ptr(crate::ucrt::string::_mbschr as *const ()) },
     Export { name: "_mbscpy", ptr: Ptr(crate::ucrt::string::strcpy as *const ()) },
@@ -1294,7 +736,7 @@ pub static EXTRA_EXPORTS: &[Export] = &[
     Export { name: "_mbsset", ptr: Ptr(crate::ucrt::string::_mbsset as *const ()) },
     Export { name: "_mbsspn", ptr: Ptr(crate::ucrt::string::_mbsspn as *const ()) },
     Export { name: "_mbsspnp", ptr: Ptr(crate::ucrt::string::_mbsspnp as *const ()) },
-    Export { name: "_mbsstr", ptr: Ptr(crate::ucrt::string::_mbsstr as *const ()) },
+    Export { name: "_mbsstr", ptr: Ptr(crate::ucrt::mbcs::pre80::_mbsstr as *const ()) },
     Export { name: "_mbstok", ptr: Ptr(crate::ucrt::string::_mbstok as *const ()) },
     Export { name: "_mbsupr", ptr: Ptr(crate::ucrt::string::_mbsupr as *const ()) },
     Export { name: "_ismbbkana", ptr: Ptr(crate::ucrt::locale::_ismbbkana as *const ()) },
@@ -1313,8 +755,8 @@ pub static EXTRA_EXPORTS: &[Export] = &[
     Export { name: "_ismbcspace", ptr: Ptr(crate::ucrt::locale::_ismbcspace as *const ()) },
     Export { name: "_ismbcsymbol", ptr: Ptr(crate::ucrt::locale::_ismbcsymbol as *const ()) },
     Export { name: "_ismbcupper", ptr: Ptr(crate::ucrt::locale::_ismbcupper as *const ()) },
-    Export { name: "_ismbslead", ptr: Ptr(crate::ucrt::locale::_ismbslead as *const ()) },
-    Export { name: "_ismbstrail", ptr: Ptr(crate::ucrt::locale::_ismbstrail as *const ()) },
+    Export { name: "_ismbslead", ptr: Ptr(crate::msvcrt::collate::_ismbslead as *const ()) },
+    Export { name: "_ismbstrail", ptr: Ptr(crate::msvcrt::collate::_ismbstrail as *const ()) },
     Export { name: "_mbbtombc", ptr: Ptr(crate::ucrt::locale::_mbbtombc as *const ()) },
     Export { name: "_mbcjistojms", ptr: Ptr(crate::ucrt::locale::_mbcjistojms as *const ()) },
     Export { name: "_mbcjmstojis", ptr: Ptr(crate::ucrt::locale::_mbcjmstojis as *const ()) },
@@ -1327,7 +769,28 @@ pub static EXTRA_EXPORTS: &[Export] = &[
 
 #[cfg(test)]
 mod tests {
+    use crate::msvcrt::print::pre80::{sprintf_args as sprintf_impl, swprintf_args as swprintf_impl};
+    use crate::msvcrt::scan::tests::swscanf_impl;
     use super::*;
+
+    #[test]
+    fn heapset_reports_unavailable_fill_and_preserves_check_errors() {
+        use crate::ucrt::errno;
+        let saved = errno::get();
+        for dll in ["crtdll.dll", "msvcrt.dll", "msvcr120.dll"] {
+            type Set = unsafe extern "win64" fn(u32) -> i32;
+            let set: Set = unsafe { std::mem::transmute(crate::lookup(dll, "_heapset").unwrap()) };
+            errno::set(0);
+            assert_eq!(unsafe { set(0x10ab) }, -2);
+            assert_eq!(errno::get(), errno::ENOSYS);
+        }
+        for error in [-1, -3, -4] {
+            errno::set(0);
+            assert_eq!(heapset_result(error), error);
+            assert_eq!(errno::get(), errno::ENOSYS);
+        }
+        errno::set(saved);
+    }
 
     #[test]
     fn legacy_wide_formats_preserve_byte_and_wchar_widths() {
@@ -1374,14 +837,14 @@ mod tests {
 
             let mut dp = 0;
             let mut sg = 0;
-            let p = crt_ecvt(-123.45, 5, &mut dp, &mut sg);
+            let p = crate::ucrt::cvt::ecvt(-123.45, 5, &mut dp, &mut sg);
             let s = std::ffi::CStr::from_ptr(p.cast()).to_str().unwrap();
             assert_eq!(s, "12345");
             assert_eq!(dp, 3);
             assert_eq!(sg, 1);
 
             let mut gbuf = [0u8; 32];
-            crt_gcvt(42.5, 4, gbuf.as_mut_ptr());
+            crate::msvcrt::numeric::gcvt(42.5, 4, gbuf.as_mut_ptr());
             assert_eq!(std::ffi::CStr::from_ptr(gbuf.as_ptr().cast()).to_str().unwrap(), "42.5");
         }
     }
@@ -1395,7 +858,7 @@ mod tests {
             assert_eq!(&dst, b"BADC");
 
             let mut tmpl = *b"tmpXXXXXX\0";
-            let res = crt_mktemp(tmpl.as_mut_ptr());
+            let res = crate::ucrt::temp::_mktemp(tmpl.as_mut_ptr());
             assert_eq!(res, tmpl.as_mut_ptr());
             assert_ne!(&tmpl[3..9], b"XXXXXX");
 
@@ -1416,10 +879,15 @@ mod tests {
             assert_eq!(n, 6);
             assert_eq!(&out[..6], b"val=77");
 
-            // All 43 _sys_errlist entries must match ucrt::errno::MESSAGES
-            let nerr = SYS_NERR_DLL.load(Ordering::Acquire) as usize;
-            assert_eq!(nerr, SYS_ERRLIST_43.0.len());
-            for (i, &p) in SYS_ERRLIST_43.0.iter().enumerate() {
+            // The entry at nerr is the fallback used for unrecognized errno values.
+            let nerr = crate::lookup("crtdll.dll", "_sys_nerr_dll").unwrap().cast::<i32>();
+            let list = crate::lookup("crtdll.dll", "_sys_errlist").unwrap().cast::<*const u8>();
+            assert_eq!(nerr, crate::ucrt::errno::__sys_nerr());
+            assert_eq!(list, crate::ucrt::errno::__sys_errlist());
+            let count = nerr.read_unaligned() as usize + 1;
+            assert_eq!(count, crate::ucrt::errno::MESSAGES.len());
+            for i in 0..count {
+                let p = list.add(i).read_unaligned();
                 assert!(!p.is_null());
                 let s = std::ffi::CStr::from_ptr(p.cast()).to_str().unwrap();
                 assert_eq!(s, crate::ucrt::errno::MESSAGES[i]);

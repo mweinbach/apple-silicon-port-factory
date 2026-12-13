@@ -31,13 +31,9 @@ pub struct TimeFields {
 }
 const _: () = assert!(std::mem::size_of::<TimeFields>() == 16);
 
-pub unsafe extern "win64" fn RtlTimeFieldsToTime(fields: *const TimeFields, out: *mut i64) -> u8 {
-    if fields.is_null() || out.is_null() {
-        return 0;
-    }
-    let t = fields.read_unaligned();
+fn calendar_ticks(t: TimeFields) -> Option<i64> {
     if t.year < 1601 {
-        return 0;
+        return None;
     }
     // Signed negative values become out-of-range unsigned fields. The shared
     // converter also checks valid month lengths and the signed NT tick limit.
@@ -51,10 +47,80 @@ pub unsafe extern "win64" fn RtlTimeFieldsToTime(fields: *const TimeFields, out:
         wMilliseconds: t.milliseconds as u16,
         wDayOfWeek: 0,
     };
-    let Some(ticks) = time::systemtime_to_filetime(&st) else {
+    time::systemtime_to_filetime(&st).map(|ticks| ticks as i64)
+}
+
+pub unsafe extern "win64" fn RtlTimeFieldsToTime(fields: *const TimeFields, out: *mut i64) -> u8 {
+    if fields.is_null() || out.is_null() {
+        return 0;
+    }
+    let Some(ticks) = calendar_ticks(fields.read_unaligned()) else {
         return 0;
     };
-    out.write_unaligned(ticks as i64);
+    out.write_unaligned(ticks);
+    1
+}
+
+// Microsoft TIME_ZONE_INFORMATION, StandardDate and DaylightDate. Wine
+// 12.0-rc2 dlls/kernelbase/locale.c (compare_tzdate) uses the same rules.
+// Copyright 1995 Martin von Loewis, 1998 David Lee Lambert, 2000 Julio César
+// Gázquez, 2003 Jon Griffiths, 2005 Dmitry Timoshkov, 2002, 2019 Alexandre
+// Julliard. LGPL-2.1-or-later.
+fn annual_cutover(t: TimeFields, year: i16) -> Option<i64> {
+    if !(1..=12).contains(&t.month) || !(1..=5).contains(&t.day) || !(0..=6).contains(&t.weekday) {
+        return None;
+    }
+    let month = t.month as u32;
+    let first = time::days_from_civil(i64::from(year), month, 1);
+    // The civil day count starts on Thursday. Occurrence five means last,
+    // including months that contain just four instances of this weekday.
+    let mut offset = (i64::from(t.weekday) - first - 4).rem_euclid(7) + 7 * i64::from(t.day - 1);
+    if t.day == 5 && time::civil_from_days(first + offset).1 != month {
+        offset -= 7;
+    }
+    calendar_ticks(TimeFields {
+        year,
+        day: 1 + offset as i16,
+        ..t
+    })
+}
+
+// Wine 12.0-rc2 ntdll.spec lists this as a stub. The four-argument NT ABI
+// is documented by System Informer phnt/include/ntrtl.h and the ReactOS
+// NDK rtlfuncs.h. Input and output times are on the caller's clock.
+pub unsafe extern "win64" fn RtlCutoverTimeToSystemTime(
+    cutover: *const TimeFields,
+    out: *mut i64,
+    current: *const i64,
+    this_year: u8,
+) -> u8 {
+    if cutover.is_null() || out.is_null() || current.is_null() {
+        return 0;
+    }
+    let rule = cutover.read_unaligned();
+    let now = current.read_unaligned();
+    if rule.year != 0 {
+        // A valid absolute date is converted even if it has already passed.
+        let Some(when) = calendar_ticks(rule) else {
+            return 0;
+        };
+        out.write_unaligned(when);
+        return u8::from(when >= now);
+    }
+    if now < 0 {
+        return 0;
+    }
+    let year = time::filetime_to_systemtime(now as u64).wYear as i16;
+    let Some(mut when) = annual_cutover(rule, year) else {
+        return 0;
+    };
+    if this_year == 0 && when < now {
+        let Some(next) = year.checked_add(1).and_then(|y| annual_cutover(rule, y)) else {
+            return 0;
+        };
+        when = next;
+    }
+    out.write_unaligned(when);
     1
 }
 
@@ -269,6 +335,116 @@ mod tests {
                 assert_eq!(RtlTimeFieldsToTime(&invalid, &mut ticks), 0);
                 assert_eq!(ticks, before);
             }
+        }
+    }
+
+    const SECOND_SUNDAY: TimeFields = TimeFields {
+        year: 0,
+        month: 3,
+        day: 2,
+        hour: 2,
+        minute: 3,
+        second: 4,
+        milliseconds: 567,
+        weekday: 0,
+    };
+
+    #[test]
+    fn cutover_entry_resolves_this_or_next_year_to_the_tick() {
+        let f: unsafe extern "win64" fn(*const TimeFields, *mut i64, *const i64, u8) -> u8 =
+            RtlCutoverTimeToSystemTime;
+        let name = "RtlCutoverTimeToSystemTime";
+        let direct = crate::ntdll::EXPORTS
+            .iter()
+            .find(|e| e.name == name)
+            .unwrap();
+        assert_eq!(direct.ptr.0, f as *const ());
+        assert_eq!(crate::lookup("ntdll.dll", name), Some(f as *const ()));
+        unsafe {
+            let mut raw = [0xa5u8; 26];
+            let rule = raw.as_mut_ptr().add(1).cast::<TimeFields>();
+            let ticks = raw.as_mut_ptr().add(17).cast::<i64>();
+            rule.write_unaligned(SECOND_SUNDAY);
+            let march_10_2024 = 133_545_097_845_670_000;
+            ticks.write_unaligned(march_10_2024);
+            assert_eq!(f(rule, ticks, ticks, 0), 1);
+            assert_eq!(ticks.read_unaligned(), march_10_2024);
+            assert_eq!(f(rule, ticks, &(march_10_2024 + 1), 0xff), 1);
+            assert_eq!(ticks.read_unaligned(), march_10_2024);
+            assert_eq!(f(rule, ticks, &(march_10_2024 + 1), 0), 1);
+            assert_eq!(ticks.read_unaligned(), 133_859_593_845_670_000); // March 9, 2025
+            assert_eq!(rule.read_unaligned(), SECOND_SUNDAY);
+            assert_eq!((raw[0], raw[25]), (0xa5, 0xa5));
+        }
+    }
+
+    #[test]
+    fn cutover_last_weekday_and_absolute_leap_date() {
+        let f = RtlCutoverTimeToSystemTime;
+        let last_thursday = TimeFields {
+            month: 2,
+            day: 5,
+            weekday: 4,
+            ..SECOND_SUNDAY
+        };
+        let leap_day = TimeFields {
+            year: 2024,
+            day: 29,
+            weekday: -1, // ignored for an absolute date
+            ..last_thursday
+        };
+        let mut out = 0;
+        unsafe {
+            for when in [
+                133_215_913_845_670_000, // 2023-02-23
+                133_536_457_845_670_000, // 2024-02-29
+                157_516_777_845_670_000, // 2100-02-25
+            ] {
+                assert_eq!(f(&last_thursday, &mut out, &when, 1), 1);
+                assert_eq!(out, when);
+            }
+            let when = 133_536_457_845_670_000;
+            for (now, expected) in [(0, 1), (when, 1), (when + 1, 0)] {
+                out = -1;
+                assert_eq!(f(&leap_day, &mut out, &now, 0), expected);
+                assert_eq!(out, when);
+            }
+        }
+    }
+
+    #[test]
+    fn cutover_invalid_rules_do_not_write_output() {
+        let f = RtlCutoverTimeToSystemTime;
+        let t = SECOND_SUNDAY;
+        let mut out = 42;
+        unsafe {
+            for rule in [
+                TimeFields { day: 0, ..t },
+                TimeFields { day: 6, ..t },
+                TimeFields { month: 13, ..t },
+                TimeFields { weekday: -1, ..t },
+                TimeFields { weekday: 7, ..t },
+                TimeFields { second: 60, ..t },
+                TimeFields {
+                    milliseconds: 1000,
+                    ..t
+                },
+                TimeFields {
+                    year: 1900,
+                    month: 2,
+                    day: 29,
+                    ..t
+                },
+            ] {
+                assert_eq!(f(&rule, &mut out, &0, 1), 0);
+                assert_eq!(out, 42);
+            }
+            assert_eq!(f(&t, &mut out, &i64::MAX, 0), 0);
+            assert_eq!(f(&t, &mut out, &-1, 0), 0);
+            assert_eq!(f(std::ptr::null(), &mut out, &0, 0), 0);
+            assert_eq!(f(&t, std::ptr::null_mut(), &0, 0), 0);
+            assert_eq!(f(&t, &mut out, std::ptr::null(), 0), 0);
+            assert_eq!(out, 42);
         }
     }
 

@@ -1,21 +1,32 @@
 //! iphlpapi.dll: IP Helper API backed by POSIX `getifaddrs()` network interface enumeration.
 //!
-//! Interface conversions, address parsing and table layout adapted from Wine 12.0-rc2,
-//! dlls/iphlpapi/iphlpapi_main.c and dlls/iphlpapi/tests/iphlpapi.c.
-//! Copyright (C) 2003, 2006 Juan Lang and Copyright 2021 Huw Davies.
+//! Interface conversions, ICMP parsing and table layout adapted from Wine 12.0-rc2,
+//! dlls/iphlpapi/iphlpapi_main.c, dlls/iphlpapi/tests/iphlpapi.c and include/ipexport.h.
+//! Copyright (C) 2003, 2006 Juan Lang, 2021 Huw Davies and 1999 Francois Gouget.
 //! These portions are licensed under LGPL-2.1-or-later.
 
-use crate::strings::{read_ansi_bytes_z, read_wide_z, write_ansi_z, write_wide_z};
+use crate::kernel32::memory::read_terminated_bytes;
+use crate::strings::{write_ansi_z, write_wide_z};
 use crate::types::*;
-use std::ffi::{c_void, CStr};
+use std::ffi::c_void;
 
+use super::nsi::{
+    interfaces::{try_enumerate_host_interfaces, try_enumerate_interface_stats, HostInterface},
+    IF_TYPE_ETHERNET_CSMACD, IF_TYPE_IEEE80211, IF_TYPE_OTHER, IF_TYPE_PPP, IF_TYPE_SOFTWARE_LOOPBACK,
+};
+
+mod adapters;
+mod changes;
+mod icmp;
 mod netio;
+mod params;
+mod stats;
+mod transport;
 
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[];
 
 const ERROR_SUCCESS: u32 = 0;
-const ERROR_GEN_FAILURE: u32 = 31;
 const ERROR_INVALID_PARAMETER: u32 = 87;
 const ERROR_BUFFER_OVERFLOW: u32 = 111;
 const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
@@ -25,13 +36,6 @@ const ERROR_NO_DATA: u32 = 232;
 const WIN_AF_UNSPEC: u16 = 0;
 const WIN_AF_INET: u16 = 2;
 const WIN_AF_INET6: u16 = 23;
-
-// Windows MIB interface types (<ipifcons.h>)
-const IF_TYPE_OTHER: u32 = 1;
-const IF_TYPE_ETHERNET_CSMACD: u32 = 6;
-const IF_TYPE_PPP: u32 = 23;
-const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
-const IF_TYPE_IEEE80211: u32 = 71;
 
 // IF_OPER_STATUS (GetAdaptersAddresses)
 const IF_OPER_STATUS_UP: u32 = 1;
@@ -44,6 +48,7 @@ const MIB_IF_OPER_STATUS_OPERATIONAL: u32 = 5;
 // GetAdaptersAddresses flags
 const GAA_FLAG_SKIP_UNICAST: u32 = 0x0001;
 const GAA_FLAG_SKIP_FRIENDLY_NAME: u32 = 0x0020;
+const GAA_FLAG_INCLUDE_ALL_INTERFACES: u32 = 0x0100;
 
 // IP_ADAPTER_ADDRESSES_LH flags
 const IP_ADAPTER_NO_MULTICAST: u32 = 0x0010;
@@ -55,234 +60,88 @@ const IP_ADAPTER_ADDRESSES_LH_SIZE: usize = 448;
 const IP_ADAPTER_UNICAST_ADDRESS_LH_SIZE: usize = 64;
 const IP_ADAPTER_INFO_SIZE: usize = 704;
 const IP_ADDR_STRING_SIZE: usize = 48;
-const MIB_IFROW_SIZE: usize = 860;
-const MIB_IPADDRROW_SIZE: usize = 24;
-const MIB_IPFORWARDROW_SIZE: usize = 56;
+pub(super) const MIB_IFROW_SIZE: usize = 860;
+pub(super) const MIB_IPADDRROW_SIZE: usize = 24;
+pub(super) const MIB_IPFORWARDROW_SIZE: usize = 56;
+pub(super) const MIB_IPNETROW_SIZE: usize = 24;
+pub(super) const MIB_TCPROW_SIZE: usize = 20;
+pub(super) const MIB_UDPROW_SIZE: usize = 8;
+pub(super) const MIB_IPSTATS_SIZE: usize = 92;
+pub(super) const MIB_TCPSTATS_SIZE: usize = 60;
+pub(super) const MIB_UDPSTATS_SIZE: usize = 20;
 const MIB_IPROUTE_TYPE_DIRECT: u32 = 3;
 const MIB_IPROUTE_TYPE_INDIRECT: u32 = 4;
 const MIB_IPROUTE_PROTO_LOCAL: u32 = 2;
 const MIB_IPROUTE_PROTO_NETMGMT: u32 = 3;
 
-#[derive(Clone, Debug)]
-struct HostIpv4 {
-    addr: [u8; 4],
-    mask: [u8; 4],
-    prefix_len: u8,
-}
-
-#[derive(Clone, Debug)]
-struct HostIpv6 {
-    addr: [u8; 16],
-    scope_id: u32,
-    prefix_len: u8,
-}
-
-#[derive(Clone, Debug)]
-struct HostInterface {
-    name: String,
-    index: u32,
-    flags: u32,
-    mac: [u8; 8],
-    mac_len: usize,
-    if_type: u32,
-    mtu: u32,
-    speed: u64,
-    counters: [u32; 18], // MIB_IF_ROW2 statistics from Darwin if_data
-    ipv4: Vec<HostIpv4>,
-    ipv6: Vec<HostIpv6>,
-}
-
-impl HostInterface {
-    fn luid(&self) -> u64 {
-        super::nsi::make_luid(self.if_type, self.index)
-    }
-
-    fn guid(&self) -> GUID {
-        super::nsi::if_guid(&self.name, self.index)
-    }
-
-    fn device_name(&self) -> String {
-        format!(r"\DEVICE\TCPIP_{:?}", self.guid())
-    }
-
-    fn is_up(&self) -> bool {
-        (self.flags & (libc::IFF_UP as u32)) != 0
-    }
-
-    fn is_loopback(&self) -> bool {
-        (self.flags & (libc::IFF_LOOPBACK as u32)) != 0 || self.if_type == IF_TYPE_SOFTWARE_LOOPBACK
-    }
-}
-
 fn align_up(v: usize, align: usize) -> usize {
     (v + align - 1) & !(align - 1)
 }
 
-fn classify_if_type(flags: u32, sdl_type: u8, mac_len: usize) -> u32 {
-    if (flags & (libc::IFF_LOOPBACK as u32)) != 0 || sdl_type == 24 {
-        IF_TYPE_SOFTWARE_LOOPBACK
-    } else if (flags & (libc::IFF_POINTOPOINT as u32)) != 0 || sdl_type == 23 {
-        IF_TYPE_PPP
-    } else if sdl_type == 71 {
-        IF_TYPE_IEEE80211
-    } else if sdl_type == 6 || mac_len == 6 {
-        IF_TYPE_ETHERNET_CSMACD
-    } else {
-        IF_TYPE_OTHER
-    }
+// Only the local resolver has no status channel. Public IP Helper queries
+// propagate enumeration failures instead of publishing empty snapshots.
+fn enumerate_host_interfaces() -> Vec<HostInterface> {
+    try_enumerate_host_interfaces().unwrap_or_default()
 }
 
-fn enumerate_host_interfaces() -> Vec<HostInterface> {
-    let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
-    let rc = unsafe { libc::getifaddrs(&mut head) };
-    if rc != 0 || head.is_null() {
-        return Vec::new();
+fn adapter_name(iface: &HostInterface) -> String {
+    // AdapterName uses the same uppercase, braced identifier returned by
+    // ConvertInterfaceLuidToGuid followed by ConvertGuidToStringA.
+    format!("{:?}", iface.guid())
+}
+
+fn table_bytes(count: usize, stride: usize, header: usize) -> Option<usize> {
+    count.checked_mul(stride)?.checked_add(header).filter(|&size| size <= u32::MAX as usize)
+}
+
+/// Adapter view shared by the local Winsock NLA provider and change watches.
+/// Use the same names, operational status and speed as GetAdaptersAddresses
+/// and MIB_IFROW. Leave subnet masking and grouping to the provider.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct NetworkLocationAdapter {
+    pub name: String,
+    pub if_type: u32,
+    pub speed: u32,
+    pub networks: Vec<(std::net::IpAddr, u8)>,
+}
+
+fn network_location_adapter(iface: HostInterface) -> Option<NetworkLocationAdapter> {
+    if iface.is_loopback() || !iface.connected() {
+        return None;
     }
-
-    let mut ifaces: Vec<HostInterface> = Vec::new();
-    let mut cur = head;
-    while !cur.is_null() {
-        unsafe {
-            let ifa = &*cur;
-            if !ifa.ifa_name.is_null() {
-                let name = CStr::from_ptr(ifa.ifa_name).to_string_lossy().into_owned();
-                let flags = ifa.ifa_flags;
-                let idx_pos = if let Some(pos) = ifaces.iter().position(|x| x.name == name) {
-                    ifaces[pos].flags |= flags;
-                    pos
-                } else {
-                    let os_idx = libc::if_nametoindex(ifa.ifa_name);
-                    let if_type = classify_if_type(flags, 0, 0);
-                    let mtu = if if_type == IF_TYPE_SOFTWARE_LOOPBACK { 16384 } else { 1500 };
-                    ifaces.push(HostInterface {
-                        name,
-                        index: os_idx,
-                        flags,
-                        mac: [0u8; 8],
-                        mac_len: 0,
-                        if_type,
-                        mtu,
-                        speed: 0,
-                        counters: [0; 18],
-                        ipv4: Vec::new(),
-                        ipv6: Vec::new(),
-                    });
-                    ifaces.len() - 1
-                };
-
-                if !ifa.ifa_addr.is_null() {
-                    let sa = ifa.ifa_addr as *const u8;
-                    let sa_len = (*ifa.ifa_addr).sa_len as usize;
-                    let family = (*ifa.ifa_addr).sa_family as i32;
-
-                    if family == libc::AF_LINK && sa_len >= 8 {
-                        // Darwin sockaddr_dl: sdl_len@0, sdl_family@1, sdl_index@2 (u16),
-                        // sdl_type@4, sdl_nlen@5, sdl_alen@6, sdl_slen@7, sdl_data@8.
-                        let sdl_index = (sa.add(2) as *const u16).read_unaligned() as u32;
-                        let sdl_type = sa.add(4).read_unaligned();
-                        let sdl_nlen = sa.add(5).read_unaligned() as usize;
-                        let sdl_alen = sa.add(6).read_unaligned() as usize;
-                        let iface = &mut ifaces[idx_pos];
-                        if iface.index == 0 && sdl_index != 0 {
-                            iface.index = sdl_index;
-                        }
-                        if sdl_alen > 0 && 8 + sdl_nlen + sdl_alen <= sa_len {
-                            let copy_len = sdl_alen.min(8);
-                            std::ptr::copy_nonoverlapping(
-                                sa.add(8 + sdl_nlen),
-                                iface.mac.as_mut_ptr(),
-                                copy_len,
-                            );
-                            iface.mac_len = copy_len;
-                        }
-                        iface.if_type = classify_if_type(iface.flags, sdl_type, iface.mac_len);
-                        if !ifa.ifa_data.is_null() {
-                            let data = ifa.ifa_data.cast::<libc::if_data>().read_unaligned();
-                            iface.mtu = data.ifi_mtu;
-                            iface.speed = data.ifi_baudrate as u64;
-                            // InOctets through OutQLen in MIB_IF_ROW2 order.
-                            // Darwin supplies packet counts but no octet breakdown.
-                            iface.counters = [
-                                data.ifi_ibytes,
-                                data.ifi_ipackets.saturating_sub(data.ifi_imcasts),
-                                data.ifi_imcasts,
-                                data.ifi_iqdrops,
-                                data.ifi_ierrors,
-                                data.ifi_noproto,
-                                0, 0, 0,
-                                data.ifi_obytes,
-                                data.ifi_opackets.saturating_sub(data.ifi_omcasts),
-                                data.ifi_omcasts,
-                                0,
-                                data.ifi_oerrors,
-                                0, 0, 0, 0,
-                            ];
-                        }
-                    } else if family == libc::AF_INET && sa_len >= 8 {
-                        let mut addr = [0u8; 4];
-                        std::ptr::copy_nonoverlapping(sa.add(4), addr.as_mut_ptr(), 4);
-                        let mut mask = [0u8; 4];
-                        if !ifa.ifa_netmask.is_null() {
-                            let mlen = (*ifa.ifa_netmask).sa_len as usize;
-                            let avail = mlen.saturating_sub(4).min(4);
-                            if avail > 0 {
-                                std::ptr::copy_nonoverlapping(
-                                    (ifa.ifa_netmask as *const u8).add(4),
-                                    mask.as_mut_ptr(),
-                                    avail,
-                                );
-                            }
-                        }
-                        let prefix_len = u32::from_be_bytes(mask).leading_ones() as u8;
-                        ifaces[idx_pos].ipv4.push(HostIpv4 { addr, mask, prefix_len });
-                    } else if family == libc::AF_INET6 && sa_len >= 24 {
-                        let mut addr = [0u8; 16];
-                        std::ptr::copy_nonoverlapping(sa.add(8), addr.as_mut_ptr(), 16);
-                        let mut scope_id = if sa_len >= 28 {
-                            (sa.add(24) as *const u32).read_unaligned()
-                        } else {
-                            0
-                        };
-                        // Strip KAME embedded interface index in link-local IPv6 (fe80::/10).
-                        if addr[0] == 0xFE && (addr[1] & 0xC0) == 0x80 {
-                            let embedded = u16::from_be_bytes([addr[2], addr[3]]) as u32;
-                            if scope_id == 0 && embedded != 0 {
-                                scope_id = embedded;
-                            }
-                            addr[2] = 0;
-                            addr[3] = 0;
-                        }
-                        let mut mask = [0u8; 16];
-                        if !ifa.ifa_netmask.is_null() {
-                            let mlen = (*ifa.ifa_netmask).sa_len as usize;
-                            let avail = mlen.saturating_sub(8).min(16);
-                            if avail > 0 {
-                                std::ptr::copy_nonoverlapping(
-                                    (ifa.ifa_netmask as *const u8).add(8),
-                                    mask.as_mut_ptr(),
-                                    avail,
-                                );
-                            }
-                        }
-                        let prefix_len: u8 = mask.iter().map(|b| b.count_ones() as u8).sum();
-                        ifaces[idx_pos].ipv6.push(HostIpv6 { addr, scope_id, prefix_len });
-                    }
-                }
-            }
-            cur = ifa.ifa_next;
+    let name = adapter_name(&iface);
+    let mut networks = Vec::new();
+    for ip in iface.ipv4 {
+        if ip.subnet().is_some() {
+            networks.push((std::net::IpAddr::from(ip.addr), ip.prefix_len));
         }
     }
-
-    unsafe {
-        libc::freeifaddrs(head);
-    }
-
-    for (i, iface) in ifaces.iter_mut().enumerate() {
-        if iface.index == 0 {
-            iface.index = (i + 1) as u32;
+    for ip in iface.ipv6 {
+        if ip.subnet().is_some() {
+            networks.push((std::net::IpAddr::from(ip.addr), ip.prefix_len));
         }
     }
-    ifaces
+    networks.retain(|(ip, _)| !ip.is_unspecified() && !ip.is_loopback() && !ip.is_multicast());
+    networks.sort_unstable();
+    networks.dedup();
+    if networks.is_empty() {
+        return None;
+    }
+    Some(NetworkLocationAdapter {
+        name,
+        if_type: iface.if_type,
+        speed: iface.speed.min(u64::from(u32::MAX)) as u32,
+        networks,
+    })
+}
+
+pub(crate) fn network_location_adapters() -> Result<Vec<NetworkLocationAdapter>, u32> {
+    let mut adapters: Vec<_> = try_enumerate_host_interfaces()?
+        .into_iter()
+        .filter_map(network_location_adapter)
+        .collect();
+    adapters.sort_unstable();
+    Ok(adapters)
 }
 
 fn format_ipv4(a: [u8; 4]) -> String {
@@ -292,6 +151,58 @@ fn format_ipv4(a: [u8; 4]) -> String {
 pub extern "win64" fn GetFriendlyIfIndex(index: u32) -> u32 {
     // Win32 specifies the low 24 bits even for an arbitrary caller-supplied index.
     index & 0x00ff_ffff
+}
+
+// NSI exposes one compartment for the guest. Use the same identifier in
+// IP_ADAPTER_ADDRESSES so that callers can match a thread to its interfaces.
+pub extern "win64" fn GetCurrentThreadCompartmentId() -> u32 {
+    1 // NET_IF_COMPARTMENT_ID_PRIMARY
+}
+
+const IP_BUF_TOO_SMALL: u32 = 11001;
+
+pub extern "win64" fn IcmpCreateFile() -> HANDLE {
+    icmp::create(false)
+}
+
+pub extern "win64" fn Icmp6CreateFile() -> HANDLE {
+    icmp::create(true)
+}
+
+pub extern "win64" fn IcmpCloseHandle(handle: HANDLE) -> BOOL {
+    icmp::close(handle)
+}
+
+/// Parse an existing Win64 ICMP_ECHO_REPLY. The completion path stores the
+/// packet count in Reserved, which is consumed even when the status is nonzero.
+pub unsafe extern "win64" fn IcmpParseReplies(reply: *mut c_void, size: u32) -> u32 {
+    if reply.is_null() || size < 40 {
+        crate::teb::set_last_error(if reply.is_null() { ERROR_INVALID_PARAMETER } else { IP_BUF_TOO_SMALL });
+        return 0;
+    }
+    let reply = reply.cast::<u8>();
+    let reserved = reply.add(14).cast::<u16>();
+    let count = reserved.read_unaligned();
+    reserved.write_unaligned(0);
+    if count == 0 {
+        crate::teb::set_last_error(reply.add(4).cast::<u32>().read_unaligned());
+    }
+    count.into()
+}
+
+/// ICMPV6_ECHO_REPLY contains a packed 26-byte IPV6_ADDRESS_EX followed
+/// by two bytes of padding, Status and RoundTripTime. There is no count.
+pub unsafe extern "win64" fn Icmp6ParseReplies(reply: *mut c_void, size: u32) -> u32 {
+    if reply.is_null() || size < 36 {
+        crate::teb::set_last_error(if reply.is_null() { ERROR_INVALID_PARAMETER } else { IP_BUF_TOO_SMALL });
+        return 0;
+    }
+    let status = reply.cast::<u8>().add(28).cast::<u32>().read_unaligned();
+    if status != 0 {
+        crate::teb::set_last_error(status);
+        return 0;
+    }
+    1
 }
 
 // Resolve the configured Windows computer name locally. Do not submit a
@@ -317,9 +228,59 @@ pub unsafe extern "win64" fn GetNumberOfInterfaces(count: *mut u32) -> u32 {
     if count.is_null() {
         return ERROR_INVALID_PARAMETER;
     }
-    let interfaces = enumerate_host_interfaces();
+    let interfaces = match try_enumerate_host_interfaces() {
+        Ok(interfaces) => interfaces,
+        Err(error) => return error,
+    };
     count.write_unaligned(interfaces.len() as u32);
     if interfaces.is_empty() { ERROR_NO_DATA } else { ERROR_SUCCESS }
+}
+
+pub unsafe extern "win64" fn GetNetworkParams(info: *mut u8, size: *mut u32) -> u32 {
+    params::query(None, info, size)
+}
+
+pub unsafe extern "win64" fn GetPerAdapterInfo(index: u32, info: *mut u8, size: *mut u32) -> u32 {
+    params::query(Some(index), info, size)
+}
+
+// Preserve the guest's established GetAdaptersInfo binding order, using
+// loopback only when there are no other IPv4 interfaces.
+fn ipv4_adapter_order(all: &[HostInterface]) -> Vec<&HostInterface> {
+    let mut adapters: Vec<_> = all.iter()
+        .filter(|i| !i.ipv4.is_empty() && !i.is_loopback())
+        .collect();
+    if adapters.is_empty() {
+        adapters.extend(all.iter().filter(|i| !i.ipv4.is_empty()));
+    }
+    adapters
+}
+
+/// The Windows IP_ADAPTER_ORDER_MAP contract reserves at least one index
+/// slot even for zero adapters. The caller releases this array with LocalFree.
+pub unsafe extern "win64" fn GetAdapterOrderMap() -> *mut u32 {
+    let all = match try_enumerate_host_interfaces() {
+        Ok(all) => all,
+        Err(error) => {
+            crate::teb::set_last_error(error);
+            return std::ptr::null_mut();
+        }
+    };
+    let order = ipv4_adapter_order(&all);
+    let Ok(count) = u32::try_from(order.len()) else {
+        crate::teb::set_last_error(err::ERROR_NOT_ENOUGH_MEMORY);
+        return std::ptr::null_mut();
+    };
+    // The Win64 count is a DWORD, so (count + 1) DWORDs fit in SIZE_T.
+    let bytes = (count.max(1) as usize + 1) * 4;
+    let map = crate::kernel32::memory::LocalAlloc(0x40, bytes).cast::<u32>();
+    if !map.is_null() {
+        map.write_unaligned(count);
+        for (i, iface) in order.iter().enumerate() {
+            map.add(i + 1).write_unaligned(iface.index);
+        }
+    }
+    map
 }
 
 pub unsafe extern "win64" fn ConvertLengthToIpv4Mask(length: u32, mask: *mut u32) -> u32 {
@@ -407,6 +368,18 @@ fn parse_network_string(text: &str, types: u32) -> Option<(ParsedHost<'_>, u16, 
         }
         return None;
     }
+    // The SDK also documents an unbracketed, scope-free IPv6 service.
+    // Require the complete eight-group address before the ninth field, so
+    // no valid compressed IPv6 literal is split into an address and port.
+    if types & V6_SERVICE_NO_SCOPE != 0 && text.matches(':').count() == 8 {
+        let (host, service) = text.rsplit_once(':')?;
+        if host.split(':').any(|part| part.is_empty()) {
+            return None;
+        }
+        let ip = host.parse::<Ipv6Addr>().ok()?;
+        let port = parse_wsa_port(service).filter(|&port| port != 0)?;
+        return Some((ParsedHost::Ipv6(ip.octets(), 0), port, 255));
+    }
     let (host, port) = match text.split_once(':') {
         Some((host, suffix)) => (host, parse_wsa_port(suffix).filter(|&port| port != 0)?),
         None => (text, 0),
@@ -416,7 +389,9 @@ fn parse_network_string(text: &str, types: u32) -> Option<(ParsedHost<'_>, u16, 
         return (types & mode != 0).then_some((ParsedHost::Ipv4(ip.octets()), port, 255));
     }
     let mode = if port == 0 { NAMED_ADDRESS } else { NAMED_SERVICE };
-    if types & mode == 0 || host.bytes().all(|ch| ch == b'.' || ch.is_ascii_digit()) {
+    if types & mode == 0 || host.chars().any(char::is_control)
+        || host.bytes().all(|ch| ch == b'.' || ch.is_ascii_digit())
+    {
         return None;
     }
     // Validate the syntax locally. Parsing an address must never resolve it.
@@ -429,6 +404,14 @@ fn parse_network_string(text: &str, types: u32) -> Option<(ParsedHost<'_>, u16, 
     Some((ParsedHost::Named(host), port, 255))
 }
 
+// Parse only whole, terminated UTF-16 input. A truncated or inaccessible
+// suffix must never turn a malformed name or address into a valid one.
+fn wide_input(text: *const u16, limit: usize) -> Option<String> {
+    let bytes = read_terminated_bytes::<2>(text as usize, limit).ok()?;
+    let units = bytes.chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]]));
+    char::decode_utf16(units).collect::<Result<String, _>>().ok()
+}
+
 /// NET_ADDRESS_INFO has a DWORD format and a union of the address forms.
 /// The embedded socket port is network order, the separate USHORT is host order.
 pub unsafe extern "win64" fn ParseNetworkString(
@@ -437,8 +420,12 @@ pub unsafe extern "win64" fn ParseNetworkString(
     if text.is_null() {
         return ERROR_INVALID_PARAMETER;
     }
-    let input = read_wide_z(text, 263);
-    let Some((host, service, bits)) = parse_network_string(&input, types) else {
+    // NET_ADDRESS_INFO stores up to 255 host characters and five decimal
+    // service digits. Reject an unterminated bounded read or invalid UTF-16
+    // instead of accepting a truncated suffix or a replacement character.
+    const LIMIT: usize = 263;
+    let input = wide_input(text, LIMIT);
+    let Some((host, service, bits)) = input.as_deref().and_then(|s| parse_network_string(s, types)) else {
         if !info.is_null() {
             info.cast::<u32>().write_unaligned(0);
         }
@@ -514,7 +501,7 @@ pub unsafe extern "win64" fn ConvertStringToGuidW(text: *const u16, out: *mut GU
     if text.is_null() || out.is_null() {
         return ERROR_INVALID_PARAMETER;
     }
-    let Some(guid) = parse_interface_guid(&read_wide_z(text, 39)) else {
+    let Some(guid) = wide_input(text, 39).as_deref().and_then(parse_interface_guid) else {
         return ERROR_INVALID_PARAMETER;
     };
     out.write_unaligned(guid);
@@ -602,10 +589,11 @@ pub unsafe extern "win64" fn ConvertInterfaceNameToLuidA(name: *const u8, luid: 
     if luid.is_null() {
         return ERROR_INVALID_PARAMETER;
     }
-    let text = read_ansi_bytes_z(name, IF_MAX_STRING_SIZE);
-    if text.len() == IF_MAX_STRING_SIZE {
-        return ERROR_INSUFFICIENT_BUFFER;
-    }
+    let text = match read_terminated_bytes::<1>(name as usize, IF_MAX_STRING_SIZE) {
+        Ok(bytes) => bytes,
+        Err(ERROR_INSUFFICIENT_BUFFER) => return ERROR_INSUFFICIENT_BUFFER,
+        Err(_) => return err::ERROR_INVALID_NAME,
+    };
     store_name_luid(std::str::from_utf8(&text).unwrap_or(""), luid)
 }
 
@@ -613,19 +601,22 @@ pub unsafe extern "win64" fn ConvertInterfaceNameToLuidW(name: *const u16, luid:
     if luid.is_null() {
         return ERROR_INVALID_PARAMETER;
     }
-    let text = read_wide_z(name, IF_MAX_STRING_SIZE + 1);
-    store_name_luid(if text.len() <= IF_MAX_STRING_SIZE { &text } else { "" }, luid)
+    let text = wide_input(name, IF_MAX_STRING_SIZE + 1);
+    store_name_luid(text.as_deref().unwrap_or(""), luid)
 }
 
 unsafe fn find_interface_luid(
     luid: *mut u64, matches: impl Fn(&HostInterface) -> bool, missing: u32,
 ) -> u32 {
-    if let Some(iface) = enumerate_host_interfaces().iter().find(|iface| matches(iface)) {
-        luid.write_unaligned(iface.luid());
-        ERROR_SUCCESS
-    } else {
-        luid.write_unaligned(0);
-        missing
+    match find_interface(matches, missing) {
+        Ok(iface) => {
+            luid.write_unaligned(iface.luid());
+            ERROR_SUCCESS
+        }
+        Err(error) => {
+            luid.write_unaligned(0);
+            error
+        }
     }
 }
 
@@ -637,10 +628,12 @@ pub unsafe extern "win64" fn ConvertInterfaceIndexToLuid(index: u32, luid: *mut 
 }
 
 pub unsafe extern "win64" fn ConvertInterfaceAliasToLuid(alias: *const u16, luid: *mut u64) -> u32 {
-    if alias.is_null() || luid.is_null() || alias.read_unaligned() == 0 {
+    if alias.is_null() || luid.is_null() {
         return ERROR_INVALID_PARAMETER;
     }
-    let text = read_wide_z(alias, IF_MAX_STRING_SIZE + 1);
+    let Some(text) = wide_input(alias, IF_MAX_STRING_SIZE + 1).filter(|s| !s.is_empty()) else {
+        return ERROR_INVALID_PARAMETER;
+    };
     find_interface_luid(luid, |iface| iface.name == text, ERROR_INVALID_PARAMETER)
 }
 
@@ -652,17 +645,24 @@ pub unsafe extern "win64" fn ConvertInterfaceGuidToLuid(guid: *const GUID, luid:
     find_interface_luid(luid, |iface| iface.guid() == id, ERROR_INVALID_PARAMETER)
 }
 
-fn find_interface(luid: u64) -> Option<HostInterface> {
-    enumerate_host_interfaces().into_iter().find(|iface| iface.luid() == luid)
+fn find_interface(matches: impl Fn(&HostInterface) -> bool, missing: u32) -> Result<HostInterface, u32> {
+    try_enumerate_host_interfaces()?.into_iter().find(matches).ok_or(missing)
+}
+
+fn interface_by_luid(luid: u64) -> Result<HostInterface, u32> {
+    find_interface(|iface| iface.luid() == luid, err::ERROR_FILE_NOT_FOUND)
 }
 
 pub unsafe extern "win64" fn ConvertInterfaceLuidToIndex(luid: *const u64, index: *mut u32) -> u32 {
     if luid.is_null() || index.is_null() {
         return ERROR_INVALID_PARAMETER;
     }
-    let Some(iface) = find_interface(luid.read_unaligned()) else {
-        index.write_unaligned(0);
-        return err::ERROR_FILE_NOT_FOUND;
+    let iface = match interface_by_luid(luid.read_unaligned()) {
+        Ok(iface) => iface,
+        Err(error) => {
+            index.write_unaligned(0);
+            return error;
+        }
     };
     index.write_unaligned(iface.index);
     ERROR_SUCCESS
@@ -672,8 +672,9 @@ pub unsafe extern "win64" fn ConvertInterfaceLuidToAlias(luid: *const u64, alias
     if luid.is_null() || alias.is_null() {
         return ERROR_INVALID_PARAMETER;
     }
-    let Some(iface) = find_interface(luid.read_unaligned()) else {
-        return err::ERROR_FILE_NOT_FOUND;
+    let iface = match interface_by_luid(luid.read_unaligned()) {
+        Ok(iface) => iface,
+        Err(error) => return error,
     };
     if len <= iface.name.encode_utf16().count() {
         return err::ERROR_NOT_ENOUGH_MEMORY;
@@ -686,150 +687,26 @@ pub unsafe extern "win64" fn ConvertInterfaceLuidToGuid(luid: *const u64, guid: 
     if luid.is_null() || guid.is_null() {
         return ERROR_INVALID_PARAMETER;
     }
-    let Some(iface) = find_interface(luid.read_unaligned()) else {
-        guid.write_unaligned(crate::com::Guid::ZERO.to_win_guid());
-        return err::ERROR_FILE_NOT_FOUND;
+    let iface = match interface_by_luid(luid.read_unaligned()) {
+        Ok(iface) => iface,
+        Err(error) => {
+            guid.write_unaligned(crate::com::Guid::ZERO.to_win_guid());
+            return error;
+        }
     };
     guid.write_unaligned(iface.guid());
     ERROR_SUCCESS
-}
-
-fn ipv4_match_prefix(dest: [u8; 4], ip: &HostIpv4) -> Option<u8> {
-    let d = u32::from_be_bytes(dest);
-    let a = u32::from_be_bytes(ip.addr);
-    let m = u32::from_be_bytes(ip.mask);
-    if m != 0 && (d & m) == (a & m) {
-        Some(ip.prefix_len)
-    } else {
-        None
-    }
-}
-
-fn ipv6_match_prefix(dest: [u8; 16], ip: &HostIpv6) -> Option<u8> {
-    let plen = ip.prefix_len.min(128) as usize;
-    if plen == 0 {
-        return None;
-    }
-    let full_bytes = plen / 8;
-    if dest[..full_bytes] != ip.addr[..full_bytes] {
-        return None;
-    }
-    let rem_bits = plen % 8;
-    if rem_bits > 0 {
-        let bitmask = !((1u8 << (8 - rem_bits)) - 1);
-        if (dest[full_bytes] & bitmask) != (ip.addr[full_bytes] & bitmask) {
-            return None;
-        }
-    }
-    Some(ip.prefix_len)
 }
 
 fn route_match_prefix(dest: [u8; 4], route_dest: [u8; 4], route_mask: [u8; 4]) -> Option<u8> {
     let d = u32::from_be_bytes(dest);
     let rd = u32::from_be_bytes(route_dest);
     let m = u32::from_be_bytes(route_mask);
-    if (d & m) == (rd & m) {
+    if m.leading_ones() == m.count_ones() && (d & m) == (rd & m) {
         Some(m.count_ones() as u8)
     } else {
         None
     }
-}
-
-/// Choose the best IPv4 interface consulting host routes (longest-prefix match, lowest metric)
-/// before interface-subnet and default-adapter heuristics.
-/// Based on Wine 11.23 dlls/iphlpapi/iphlpapi_main.c `GetBestInterfaceEx` (LGPL-2.1-or-later).
-fn best_interface_v4_with_routes(ifaces: &[HostInterface], routes: &[ForwardRow], dest: [u8; 4]) -> Option<u32> {
-    if ifaces.is_empty() {
-        return None;
-    }
-    // Loopback destination 127.0.0.0/8 prefers an up loopback interface.
-    if dest[0] == 127 {
-        if let Some(lo) = ifaces.iter().find(|i| i.is_up() && i.is_loopback()) {
-            return Some(lo.index);
-        }
-    }
-    if let Some(row) = best_ipv4_route(ifaces, routes, dest, None) {
-        return Some(row.if_index);
-    }
-    best_interface_v4(ifaces, dest)
-}
-
-fn best_interface_v4(ifaces: &[HostInterface], dest: [u8; 4]) -> Option<u32> {
-    if ifaces.is_empty() {
-        return None;
-    }
-    // Loopback destination 127.0.0.0/8 prefers an up loopback interface.
-    if dest[0] == 127 {
-        if let Some(lo) = ifaces.iter().find(|i| i.is_up() && i.is_loopback()) {
-            return Some(lo.index);
-        }
-    }
-    // Longest matching subnet prefix on an UP interface.
-    let mut best_match: Option<(u8, u32)> = None;
-    for iface in ifaces.iter().filter(|i| i.is_up()) {
-        for v4 in &iface.ipv4 {
-            if let Some(plen) = ipv4_match_prefix(dest, v4) {
-                if best_match.map_or(true, |(bp, _)| plen > bp) {
-                    best_match = Some((plen, iface.index));
-                }
-            }
-        }
-    }
-    if let Some((_, idx)) = best_match {
-        return Some(idx);
-    }
-    // Default route heuristic: first UP non-loopback interface with a non-APIPA IPv4 address.
-    if let Some(iface) = ifaces.iter().find(|i| {
-        i.is_up()
-            && !i.is_loopback()
-            && i.ipv4.iter().any(|v| !(v.addr[0] == 169 && v.addr[1] == 254))
-    }) {
-        return Some(iface.index);
-    }
-    if let Some(iface) = ifaces.iter().find(|i| i.is_up() && !i.is_loopback() && !i.ipv4.is_empty()) {
-        return Some(iface.index);
-    }
-    if let Some(iface) = ifaces.iter().find(|i| i.is_up() && !i.ipv4.is_empty()) {
-        return Some(iface.index);
-    }
-    ifaces.iter().find(|i| i.is_up()).or_else(|| ifaces.first()).map(|i| i.index)
-}
-
-fn best_interface_v6(ifaces: &[HostInterface], dest: [u8; 16], scope_id: u32) -> Option<u32> {
-    if ifaces.is_empty() {
-        return None;
-    }
-    if scope_id != 0 {
-        if let Some(iface) = ifaces.iter().find(|i| i.index == scope_id) {
-            return Some(iface.index);
-        }
-    }
-    // ::1 loopback
-    if dest == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1] {
-        if let Some(lo) = ifaces.iter().find(|i| i.is_up() && i.is_loopback()) {
-            return Some(lo.index);
-        }
-    }
-    let mut best_match: Option<(u8, u32)> = None;
-    for iface in ifaces.iter().filter(|i| i.is_up()) {
-        for v6 in &iface.ipv6 {
-            if let Some(plen) = ipv6_match_prefix(dest, v6) {
-                if best_match.map_or(true, |(bp, _)| plen > bp) {
-                    best_match = Some((plen, iface.index));
-                }
-            }
-        }
-    }
-    if let Some((_, idx)) = best_match {
-        return Some(idx);
-    }
-    if let Some(iface) = ifaces.iter().find(|i| i.is_up() && !i.is_loopback() && !i.ipv6.is_empty()) {
-        return Some(iface.index);
-    }
-    if let Some(iface) = ifaces.iter().find(|i| i.is_up() && !i.ipv6.is_empty()) {
-        return Some(iface.index);
-    }
-    ifaces.iter().find(|i| i.is_up()).or_else(|| ifaces.first()).map(|i| i.index)
 }
 
 /// Enumerates host network adapters via `libc::getifaddrs()` and packs linked
@@ -845,21 +722,40 @@ pub unsafe extern "win64" fn GetAdaptersAddresses(
     if size.is_null() {
         return ERROR_INVALID_PARAMETER;
     }
-    let fam = family as u16;
-    if fam != WIN_AF_UNSPEC && fam != WIN_AF_INET && fam != WIN_AF_INET6 {
+    let Ok(fam) = u16::try_from(family) else {
+        return ERROR_INVALID_PARAMETER;
+    };
+    if !matches!(fam, WIN_AF_UNSPEC | WIN_AF_INET | WIN_AF_INET6) {
         return ERROR_INVALID_PARAMETER;
     }
+    // Both link speeds are 64-bit, as in MIB_IF_ROW2.
+    let all = match try_enumerate_interface_stats() {
+        Ok(all) => all,
+        Err(status) => return status,
+    };
+    let metadata = match adapters::Metadata::load(&all, fam, flags) {
+        Ok(metadata) => metadata,
+        Err(status) => return status,
+    };
+    pack_adapter_addresses(&all, &metadata, fam, flags, out, size)
+}
 
-    let all = enumerate_host_interfaces();
-    let include_v4 = fam == WIN_AF_UNSPEC || fam == WIN_AF_INET;
-    let include_v6 = fam == WIN_AF_UNSPEC || fam == WIN_AF_INET6;
-    let skip_unicast = (flags & GAA_FLAG_SKIP_UNICAST) != 0;
+unsafe fn pack_adapter_addresses(
+    all: &[HostInterface],
+    metadata: &adapters::Metadata,
+    fam: u16,
+    flags: u32,
+    out: *mut c_void,
+    size: *mut u32,
+) -> u32 {
     let skip_friendly = (flags & GAA_FLAG_SKIP_FRIENDLY_NAME) != 0;
 
     let mut adapters: Vec<&HostInterface> = all
         .iter()
         .filter(|iface| {
-            if fam == WIN_AF_INET {
+            if flags & GAA_FLAG_INCLUDE_ALL_INTERFACES != 0 {
+                true
+            } else if fam == WIN_AF_INET {
                 !iface.ipv4.is_empty()
             } else if fam == WIN_AF_INET6 {
                 !iface.ipv6.is_empty()
@@ -868,7 +764,7 @@ pub unsafe extern "win64" fn GetAdaptersAddresses(
             }
         })
         .collect();
-    // Place non-loopback adapters before loopback (matching Windows / Wine 11.23).
+    // Place non-loopback adapters before loopback, as in Wine.
     adapters.sort_by_key(|iface| iface.is_loopback());
 
     if adapters.is_empty() {
@@ -879,10 +775,12 @@ pub unsafe extern "win64" fn GetAdaptersAddresses(
     // Pass 1: compute exact packed buffer size.
     struct AdapterLayout {
         node_off: usize,
+        name: String,
         name_ascii_off: usize,
         dns_suffix_off: usize,
         friendly_off: usize,
-        unicast_entries: Vec<(usize, usize, bool)>, // (unicast_off, sockaddr_off, is_v6)
+        addresses_off: usize,
+        addresses: adapters::AddressList,
     }
 
     let mut cur = 0usize;
@@ -892,8 +790,9 @@ pub unsafe extern "win64" fn GetAdaptersAddresses(
         let node_off = cur;
         cur += IP_ADAPTER_ADDRESSES_LH_SIZE;
 
+        let name = adapter_name(iface);
         let name_ascii_off = cur;
-        cur += iface.name.len() + 1;
+        cur += name.len() + 1;
 
         cur = align_up(cur, 2);
         let dns_suffix_off = cur;
@@ -904,41 +803,32 @@ pub unsafe extern "win64" fn GetAdaptersAddresses(
         let friendly_off = cur;
         cur += friendly_units * 2;
 
-        let mut unicast_entries = Vec::new();
-        if !skip_unicast {
-            if include_v4 {
-                for _ in &iface.ipv4 {
-                    cur = align_up(cur, 8);
-                    let u_off = cur;
-                    cur += IP_ADAPTER_UNICAST_ADDRESS_LH_SIZE;
-                    cur = align_up(cur, 8);
-                    let sa_off = cur;
-                    cur += 16; // sizeof(sockaddr_in)
-                    unicast_entries.push((u_off, sa_off, false));
-                }
-            }
-            if include_v6 {
-                for _ in &iface.ipv6 {
-                    cur = align_up(cur, 8);
-                    let u_off = cur;
-                    cur += IP_ADAPTER_UNICAST_ADDRESS_LH_SIZE;
-                    cur = align_up(cur, 8);
-                    let sa_off = cur;
-                    cur += 28; // sizeof(sockaddr_in6)
-                    unicast_entries.push((u_off, sa_off, true));
-                }
-            }
+        let addresses = metadata.addresses(iface, fam, flags);
+        let addresses_off = align_up(cur, 8);
+        let Some(end) = addresses.bytes().and_then(|bytes| addresses_off.checked_add(bytes)) else {
+            return err::ERROR_NOT_ENOUGH_MEMORY;
+        };
+        // Bound each pass by the DWORD supplied to the guest. Interface names
+        // are limited by IFNAMSIZ and cannot overflow the next 64-bit offset.
+        if end > u32::MAX as usize {
+            return err::ERROR_NOT_ENOUGH_MEMORY;
         }
+        cur = end;
 
         layouts.push(AdapterLayout {
             node_off,
+            name,
             name_ascii_off,
             dns_suffix_off,
             friendly_off,
-            unicast_entries,
+            addresses_off,
+            addresses,
         });
     }
     let needed = align_up(cur, 8);
+    if needed > u32::MAX as usize {
+        return err::ERROR_NOT_ENOUGH_MEMORY;
+    }
     let avail = size.read_unaligned() as usize;
     if out.is_null() || avail < needed {
         size.write_unaligned(needed as u32);
@@ -957,8 +847,8 @@ pub unsafe extern "win64" fn GetAdaptersAddresses(
 
         // AdapterName (ASCII)
         let name_ptr = base.add(lay.name_ascii_off);
-        std::ptr::copy_nonoverlapping(iface.name.as_ptr(), name_ptr, iface.name.len());
-        name_ptr.add(iface.name.len()).write_unaligned(0);
+        std::ptr::copy_nonoverlapping(lay.name.as_ptr(), name_ptr, lay.name.len());
+        name_ptr.add(lay.name.len()).write_unaligned(0);
 
         // DnsSuffix (empty UTF-16)
         let dns_ptr = base.add(lay.dns_suffix_off);
@@ -970,17 +860,11 @@ pub unsafe extern "win64" fn GetAdaptersAddresses(
             (friendly_ptr.add(k * 2) as *mut u16).write_unaligned(u);
         }
 
-        let first_unicast = lay
-            .unicast_entries
-            .first()
-            .map_or(0usize, |&(u_off, _, _)| base.add(u_off) as usize);
-
         // IP_ADAPTER_ADDRESSES_LH header fields
         (p.add(0x000) as *mut u32).write_unaligned(IP_ADAPTER_ADDRESSES_LH_SIZE as u32); // Length
         (p.add(0x004) as *mut u32).write_unaligned(iface.index); // IfIndex
         (p.add(0x008) as *mut usize).write_unaligned(next_ptr); // Next
         (p.add(0x010) as *mut usize).write_unaligned(name_ptr as usize); // AdapterName
-        (p.add(0x018) as *mut usize).write_unaligned(first_unicast); // FirstUnicastAddress
         (p.add(0x038) as *mut usize).write_unaligned(dns_ptr as usize); // DnsSuffix
         (p.add(0x040) as *mut usize).write_unaligned(friendly_ptr as usize); // Description
         (p.add(0x048) as *mut usize).write_unaligned(if skip_friendly { 0 } else { friendly_ptr as usize }); // FriendlyName
@@ -1004,69 +888,32 @@ pub unsafe extern "win64" fn GetAdaptersAddresses(
         (p.add(0x05C) as *mut u32).write_unaligned(win_flags); // Flags
         (p.add(0x060) as *mut u32).write_unaligned(iface.mtu); // Mtu
         (p.add(0x064) as *mut u32).write_unaligned(iface.if_type); // IfType
-        (p.add(0x068) as *mut u32).write_unaligned(if iface.is_up() {
+        (p.add(0x068) as *mut u32).write_unaligned(if iface.connected() {
             IF_OPER_STATUS_UP
         } else {
             IF_OPER_STATUS_DOWN
         }); // OperStatus
         (p.add(0x06C) as *mut u32).write_unaligned(iface.index); // Ipv6IfIndex
-        // ZoneIndices[0..16]
-        for z in 0..16usize {
+        // Match the interface-local and link-local zones in the NSI view.
+        for z in 0..3usize {
             (p.add(0x070 + z * 4) as *mut u32).write_unaligned(iface.index);
         }
         // Vista+ link speeds & LUID
         let speed = iface.speed;
         (p.add(0x0B8) as *mut u64).write_unaligned(speed); // TransmitLinkSpeed
         (p.add(0x0C0) as *mut u64).write_unaligned(speed); // ReceiveLinkSpeed
-        (p.add(0x0D8) as *mut u32).write_unaligned(if iface.is_loopback() { 75 } else { 25 }); // Ipv4Metric
-        (p.add(0x0DC) as *mut u32).write_unaligned(if iface.is_loopback() { 75 } else { 25 }); // Ipv6Metric
+        (p.add(0x0D8) as *mut u32).write_unaligned(iface.metric()); // Ipv4Metric
+        (p.add(0x0DC) as *mut u32).write_unaligned(iface.metric()); // Ipv6Metric
         let luid = iface.luid();
         (p.add(0x0E0) as *mut u64).write_unaligned(luid); // Luid
-        (p.add(0x0F8) as *mut u32).write_unaligned(1); // CompartmentId
+        (p.add(0x0F8) as *mut u32).write_unaligned(GetCurrentThreadCompartmentId());
+        p.add(0x0FC).cast::<GUID>().write_unaligned(super::nsi::network_guid(&iface.name, iface.index));
         (p.add(0x10C) as *mut u32).write_unaligned(1); // ConnectionType = NET_IF_CONNECTION_DEDICATED
 
-        // Unicast entries
-        let mut v4_i = 0usize;
-        let mut v6_i = 0usize;
-        for (ui, &(u_off, sa_off, is_v6)) in lay.unicast_entries.iter().enumerate() {
-            let up = base.add(u_off);
-            let sap = base.add(sa_off);
-            let u_next = lay
-                .unicast_entries
-                .get(ui + 1)
-                .map_or(0usize, |&(nu_off, _, _)| base.add(nu_off) as usize);
-
-            let (sa_len, prefix_len) = if !is_v6 {
-                let v4 = &iface.ipv4[v4_i];
-                v4_i += 1;
-                (sap as *mut u16).write_unaligned(WIN_AF_INET);
-                std::ptr::copy_nonoverlapping(v4.addr.as_ptr(), sap.add(4), 4);
-                (16i32, v4.prefix_len)
-            } else {
-                let v6 = &iface.ipv6[v6_i];
-                v6_i += 1;
-                (sap as *mut u16).write_unaligned(WIN_AF_INET6);
-                std::ptr::copy_nonoverlapping(v6.addr.as_ptr(), sap.add(8), 16);
-                (sap.add(24) as *mut u32).write_unaligned(v6.scope_id);
-                (28i32, v6.prefix_len)
-            };
-
-            (up.add(0x00) as *mut u32).write_unaligned(IP_ADAPTER_UNICAST_ADDRESS_LH_SIZE as u32);
-            (up.add(0x04) as *mut u32).write_unaligned(0x01); // IP_ADAPTER_ADDRESS_DNS_ELIGIBLE
-            (up.add(0x08) as *mut usize).write_unaligned(u_next);
-            (up.add(0x10) as *mut usize).write_unaligned(sap as usize); // SOCKET_ADDRESS.lpSockaddr
-            (up.add(0x18) as *mut i32).write_unaligned(sa_len); // SOCKET_ADDRESS.iSockaddrLength
-            (up.add(0x20) as *mut u32).write_unaligned(1); // PrefixOrigin = Manual
-            (up.add(0x24) as *mut u32).write_unaligned(1); // SuffixOrigin = Manual
-            (up.add(0x28) as *mut u32).write_unaligned(4); // DadState = IpDadStatePreferred
-            (up.add(0x2C) as *mut u32).write_unaligned(u32::MAX); // ValidLifetime
-            (up.add(0x30) as *mut u32).write_unaligned(u32::MAX); // PreferredLifetime
-            (up.add(0x34) as *mut u32).write_unaligned(u32::MAX); // LeaseLifetime
-            up.add(0x38).write_unaligned(prefix_len); // OnLinkPrefixLength
-        }
+        lay.addresses.write(p, base.add(lay.addresses_off));
     }
 
-    size.write_unaligned(needed as u32);
+    // As on Windows, a successful call does not shrink a larger input size.
     ERROR_SUCCESS
 }
 
@@ -1074,13 +921,26 @@ pub unsafe extern "win64" fn if_nametoindex(name: *const libc::c_char) -> u32 {
     if name.is_null() {
         return 0;
     }
-    // GetAdaptersAddresses also exposes the native BSD name as AdapterName.
-    // Keep accepting it alongside the NET_LUID-based Windows name.
-    let mut luid = 0;
-    if ConvertInterfaceNameToLuidA(name.cast(), &mut luid) == ERROR_SUCCESS {
-        return find_interface(luid).map_or(0, |iface| iface.index);
+    let Ok(bytes) = read_terminated_bytes::<1>(name as usize, IF_MAX_STRING_SIZE) else {
+        return 0;
+    };
+    if bytes.is_empty() {
+        return 0;
     }
-    libc::if_nametoindex(name)
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return 0;
+    };
+    // Support the Windows name returned by if_indextoname, the braced
+    // adapter GUID and the existing BSD alias. Never pass a guest buffer
+    // directly to a host API expecting an unbounded NUL-terminated string.
+    if let Some(luid) = interface_name_luid(text) {
+        return interface_by_luid(luid).map_or(0, |iface| iface.index);
+    }
+    let guid = parse_interface_guid(text);
+    find_interface(
+        |iface| iface.name == text || guid.is_some_and(|id| id == iface.guid()),
+        err::ERROR_FILE_NOT_FOUND,
+    ).map_or(0, |iface| iface.index)
 }
 
 pub unsafe extern "win64" fn if_indextoname(idx: u32, name: *mut libc::c_char) -> *mut libc::c_char {
@@ -1100,30 +960,32 @@ pub unsafe extern "win64" fn GetAdaptersInfo(adapter_info: *mut c_void, size: *m
     if size.is_null() {
         return ERROR_INVALID_PARAMETER;
     }
-    let all = enumerate_host_interfaces();
-    // On Windows GetAdaptersInfo returns IPv4-capable adapters (preferring non-loopback;
-    // fall back to loopback if no non-loopback IPv4 adapter is present).
-    let mut adapters: Vec<&HostInterface> = all
-        .iter()
-        .filter(|i| !i.ipv4.is_empty() && !i.is_loopback())
-        .collect();
-    if adapters.is_empty() {
-        adapters = all.iter().filter(|i| !i.ipv4.is_empty()).collect();
-    }
+    let all = match try_enumerate_host_interfaces() {
+        Ok(interfaces) => interfaces,
+        Err(error) => return error,
+    };
+    let adapters = ipv4_adapter_order(&all);
     if adapters.is_empty() {
         size.write_unaligned(0);
         return ERROR_NO_DATA;
     }
 
-    let extra_addr_nodes: usize = adapters.iter().map(|a| a.ipv4.len().saturating_sub(1)).sum();
-    let needed = adapters.len() * IP_ADAPTER_INFO_SIZE + extra_addr_nodes * IP_ADDR_STRING_SIZE;
+    let extra_nodes = adapters.iter().try_fold(0usize, |total, a| total.checked_add(a.ipv4.len().saturating_sub(1)));
+    let Some(needed) = table_bytes(adapters.len(), IP_ADAPTER_INFO_SIZE, 0)
+        .and_then(|header| table_bytes(extra_nodes?, IP_ADDR_STRING_SIZE, header))
+    else {
+        return err::ERROR_NOT_ENOUGH_MEMORY;
+    };
     let avail = size.read_unaligned() as usize;
     if adapter_info.is_null() || avail < needed {
         size.write_unaligned(needed as u32);
         return ERROR_BUFFER_OVERFLOW;
     }
 
-    let routes = query_host_ipv4_routes(&all).unwrap_or_default();
+    let routes = match query_host_ipv4_routes(&all) {
+        Ok(rows) => rows,
+        Err(error) => return error,
+    };
     let base = adapter_info as *mut u8;
     std::ptr::write_bytes(base, 0, needed);
 
@@ -1136,13 +998,9 @@ pub unsafe extern "win64" fn GetAdaptersInfo(adapter_info: *mut c_void, size: *m
             0usize
         };
         (p.add(0x000) as *mut usize).write_unaligned(next_ptr); // Next
-        (p.add(0x008) as *mut u32).write_unaligned(iface.index); // ComboIndex
-
-        let name_bytes = iface.name.as_bytes();
-        let copy_name = name_bytes.len().min(259);
-        std::ptr::copy_nonoverlapping(name_bytes.as_ptr(), p.add(0x00C), copy_name);
-        let copy_desc = name_bytes.len().min(131);
-        std::ptr::copy_nonoverlapping(name_bytes.as_ptr(), p.add(0x110), copy_desc);
+        // ComboIndex and CurrentIpAddress are reserved. Keep both zero.
+        write_ansi_z(p.add(0x00c), 260, &adapter_name(iface));
+        write_ansi_z(p.add(0x110), 132, &iface.name);
 
         let mac_len = iface.mac_len.min(8);
         (p.add(0x194) as *mut u32).write_unaligned(mac_len as u32); // AddressLength
@@ -1155,7 +1013,6 @@ pub unsafe extern "win64" fn GetAdaptersInfo(adapter_info: *mut c_void, size: *m
 
         // Populate IpAddressList @0x1B8 (+ extra linked IP_ADDR_STRING nodes if >1 IPv4)
         let first_ip_node = p.add(0x1B8);
-        (p.add(0x1B0) as *mut usize).write_unaligned(first_ip_node as usize); // CurrentIpAddress
 
         for (ai, v4) in iface.ipv4.iter().enumerate() {
             let node_p = if ai == 0 {
@@ -1175,7 +1032,6 @@ pub unsafe extern "win64" fn GetAdaptersInfo(adapter_info: *mut c_void, size: *m
             let mask_s = format_ipv4(v4.mask);
             std::ptr::copy_nonoverlapping(ip_s.as_ptr(), node_p.add(0x08), ip_s.len().min(15));
             std::ptr::copy_nonoverlapping(mask_s.as_ptr(), node_p.add(0x18), mask_s.len().min(15));
-            (node_p.add(0x28) as *mut u32).write_unaligned(iface.index);
         }
 
         // GatewayList @0x1E8: real default gateway from host routing table if present, else "0.0.0.0".
@@ -1185,73 +1041,41 @@ pub unsafe extern "win64" fn GetAdaptersInfo(adapter_info: *mut c_void, size: *m
                 && r.mask == [0, 0, 0, 0]
                 && r.route_type == MIB_IPROUTE_TYPE_INDIRECT
         });
-        if let Some(gw) = gw_opt {
-            let gw_s = format_ipv4(gw.next_hop);
-            let mask_s = b"255.255.255.255";
-            std::ptr::copy_nonoverlapping(gw_s.as_ptr(), p.add(0x1E8 + 0x08), gw_s.len().min(15));
-            std::ptr::copy_nonoverlapping(mask_s.as_ptr(), p.add(0x1E8 + 0x18), mask_s.len());
-        } else {
-            let zero_ip = b"0.0.0.0";
-            std::ptr::copy_nonoverlapping(zero_ip.as_ptr(), p.add(0x1E8 + 0x08), zero_ip.len());
-            std::ptr::copy_nonoverlapping(zero_ip.as_ptr(), p.add(0x1E8 + 0x18), zero_ip.len());
-        }
+        let gateway = gw_opt.map_or([0; 4], |gw| gw.next_hop);
+        write_ansi_z(p.add(0x1e8 + 8), 16, &format_ipv4(gateway));
+        write_ansi_z(p.add(0x1e8 + 24), 16, "255.255.255.255");
     }
 
-    size.write_unaligned(needed as u32);
     ERROR_SUCCESS
 }
 
 pub unsafe extern "win64" fn GetBestInterface(dest_addr: u32, best_if_index: *mut u32) -> u32 {
-    if best_if_index.is_null() {
-        return ERROR_INVALID_PARAMETER;
-    }
-    let ifaces = enumerate_host_interfaces();
-    let routes = query_host_ipv4_routes(&ifaces).unwrap_or_default();
-    let dest = dest_addr.to_ne_bytes();
-    match best_interface_v4_with_routes(&ifaces, &routes, dest) {
-        Some(idx) => {
-            best_if_index.write_unaligned(idx);
-            ERROR_SUCCESS
-        }
-        None => ERROR_NO_DATA,
-    }
+    let mut destination = [0u8; 16];
+    destination[..2].copy_from_slice(&WIN_AF_INET.to_ne_bytes());
+    destination[4..8].copy_from_slice(&dest_addr.to_ne_bytes());
+    GetBestInterfaceEx(destination.as_ptr(), best_if_index)
 }
 
+// As in Wine, choose the interface from the same route and source selection
+// as GetBestRoute2. No unrelated adapter can stand in for a missing route.
 pub unsafe extern "win64" fn GetBestInterfaceEx(dest_addr: *const u8, best_if_index: *mut u32) -> u32 {
     if dest_addr.is_null() || best_if_index.is_null() {
         return ERROR_INVALID_PARAMETER;
     }
-    let family = (dest_addr as *const u16).read_unaligned();
-    let ifaces = enumerate_host_interfaces();
-    let chosen = match family {
-        WIN_AF_INET => {
-            let mut addr = [0u8; 4];
-            std::ptr::copy_nonoverlapping(dest_addr.add(4), addr.as_mut_ptr(), 4);
-            let routes = query_host_ipv4_routes(&ifaces).unwrap_or_default();
-            best_interface_v4_with_routes(&ifaces, &routes, addr)
-        }
-        WIN_AF_INET6 => {
-            let mut addr = [0u8; 16];
-            std::ptr::copy_nonoverlapping(dest_addr.add(8), addr.as_mut_ptr(), 16);
-            let scope_id = (dest_addr.add(24) as *const u32).read_unaligned();
-            best_interface_v6(&ifaces, addr, scope_id)
-        }
-        _ => return ERROR_INVALID_PARAMETER,
-    };
-    match chosen {
-        Some(idx) => {
-            best_if_index.write_unaligned(idx);
+    match netio::best_interface(dest_addr) {
+        Ok(index) => {
+            best_if_index.write_unaligned(index);
             ERROR_SUCCESS
         }
-        None => ERROR_NO_DATA,
+        Err(error) => error,
     }
 }
 
 // MIB_IF_TABLE2 aligns Table to 8. Offsets below are the Win64 MIB_IF_ROW2
 // layout (netioapi.h), including both 257-WCHAR strings and the flag byte.
 // Darwin has no NDIS filter stack. Normal and Raw see the same link snapshot.
-// The interface identity is shared with NSI. Leave unavailable permanent
-// MAC and counters without Darwin equivalents zero.
+// The interface identity and observed MAC are shared with NSI. Leave
+// counters without Darwin equivalents zero.
 const MIB_IF_ROW2_SIZE: usize = 1352;
 
 unsafe fn write_if_row2(row: *mut u8, iface: &HostInterface, statistics: bool) {
@@ -1266,29 +1090,33 @@ unsafe fn write_if_row2(row: *mut u8, iface: &HostInterface, statistics: bool) {
             row.add(offset + 2 * i).cast::<u16>().write_unaligned(unit);
         }
     }
-    put32(1056, iface.mac_len as u32);
-    std::ptr::copy_nonoverlapping(iface.mac.as_ptr(), row.add(1060), iface.mac_len);
+    let mac_len = iface.mac_len.min(iface.mac.len());
+    put32(1056, mac_len as u32);
+    for offset in [1060, 1092] {
+        // Wine uses the current link address for the permanent address too.
+        std::ptr::copy_nonoverlapping(iface.mac.as_ptr(), row.add(offset), mac_len);
+    }
     put32(1124, iface.mtu);
     put32(1128, iface.if_type);
-    let connected = iface.is_up() && iface.flags & libc::IFF_RUNNING as u32 != 0;
-    let (medium, access) = match iface.if_type {
-        IF_TYPE_SOFTWARE_LOOPBACK => (17, 1), // NdisMediumLoopback, loopback
-        IF_TYPE_PPP => (3, 3),               // WAN, point-to-point
-        IF_TYPE_IEEE80211 => (16, 2),         // Native802_11, broadcast
-        _ => (0, 2),                         // 802.3, broadcast
-    };
+    let connected = iface.connected();
+    let (medium, physical, access) = iface.media();
     put32(1136, medium);
+    put32(1140, physical);
     put32(1144, access);
-    row.add(1152).write(if connected { 0 } else { 0x10 }); // NotMediaConnected
+    // Wine's NDIS provider sets HardwareInterface and ConnectorPresent for
+    // non-loopback links. NotMediaConnected is independent of those flags.
+    let flags = if iface.is_loopback() { 0 } else { 0x05 };
+    row.add(1152).write(flags | if connected { 0 } else { 0x10 });
     put32(1156, if connected { IF_OPER_STATUS_UP } else { IF_OPER_STATUS_DOWN });
     put32(1160, if iface.is_up() { 1 } else { 2 });
     put32(1164, if connected { 1 } else { 2 });
+    row.add(1168).cast::<GUID>().write_unaligned(super::nsi::network_guid(&iface.name, iface.index));
     put32(1184, 1); // NET_IF_CONNECTION_DEDICATED
     put64(1192, iface.speed);
     put64(1200, iface.speed);
     if statistics {
         for (i, value) in iface.counters.iter().enumerate() {
-            put64(1208 + i * 8, u64::from(*value));
+            put64(1208 + i * 8, *value);
         }
     }
 }
@@ -1298,11 +1126,17 @@ pub unsafe extern "win64" fn GetIfTable2Ex(level: u32, out: *mut *mut u8) -> u32
         return ERROR_INVALID_PARAMETER;
     }
     out.write_unaligned(std::ptr::null_mut());
-    let ifaces = enumerate_host_interfaces();
+    let ifaces = match try_enumerate_interface_stats() {
+        Ok(interfaces) => interfaces,
+        Err(error) => return error,
+    };
     if ifaces.is_empty() {
         return ERROR_NO_DATA;
     }
-    let table = libc::calloc(1, 8 + ifaces.len() * MIB_IF_ROW2_SIZE).cast::<u8>();
+    let Some(needed) = table_bytes(ifaces.len(), MIB_IF_ROW2_SIZE, 8) else {
+        return err::ERROR_NOT_ENOUGH_MEMORY;
+    };
+    let table = libc::calloc(1, needed).cast::<u8>();
     if table.is_null() {
         return 8; // ERROR_NOT_ENOUGH_MEMORY
     }
@@ -1337,14 +1171,18 @@ pub unsafe extern "win64" fn GetIfEntry2Ex(level: u32, row: *mut u8) -> u32 {
     if luid == 0 && index == 0 {
         return ERROR_INVALID_PARAMETER;
     }
-    for iface in enumerate_host_interfaces() {
-        let matches = if luid != 0 { iface.luid() == luid } else { iface.index == index };
-        if matches {
-            write_if_row2(row, &iface, level != 2);
-            return ERROR_SUCCESS;
-        }
-    }
-    2 // ERROR_FILE_NOT_FOUND
+    let matches = |iface: &HostInterface| {
+        if luid != 0 { iface.luid() == luid } else { iface.index == index }
+    };
+    let ifaces = match try_enumerate_interface_stats() {
+        Ok(ifaces) => ifaces,
+        Err(error) => return error,
+    };
+    let Some(iface) = ifaces.into_iter().find(matches) else {
+        return err::ERROR_FILE_NOT_FOUND;
+    };
+    write_if_row2(row, &iface, level != 2);
+    ERROR_SUCCESS
 }
 
 unsafe fn write_if_row(row: *mut u8, iface: &HostInterface) {
@@ -1355,14 +1193,15 @@ unsafe fn write_if_row(row: *mut u8, iface: &HostInterface) {
     put32(0x204, iface.if_type);
     put32(0x208, iface.mtu);
     put32(0x20c, iface.speed.min(u64::from(u32::MAX)) as u32);
-    put32(0x210, iface.mac_len as u32);
-    std::ptr::copy_nonoverlapping(iface.mac.as_ptr(), row.add(0x214), iface.mac_len);
+    let mac_len = iface.mac_len.min(8);
+    put32(0x210, mac_len as u32);
+    std::ptr::copy_nonoverlapping(iface.mac.as_ptr(), row.add(0x214), mac_len);
     let up = iface.is_up();
     put32(0x21c, if up { 1 } else { 2 });
-    put32(0x220, if up { MIB_IF_OPER_STATUS_OPERATIONAL } else { MIB_IF_OPER_STATUS_NON_OPERATIONAL });
+    put32(0x220, if iface.connected() { MIB_IF_OPER_STATUS_OPERATIONAL } else { MIB_IF_OPER_STATUS_NON_OPERATIONAL });
     // Legacy MIB_IFROW omits the per-kind octet counts present in MIB_IF_ROW2.
     for (i, index) in [0, 1, 2, 3, 4, 5, 9, 10, 11, 12, 13, 17].into_iter().enumerate() {
-        put32(0x228 + i * 4, iface.counters[index]);
+        put32(0x228 + i * 4, iface.counters[index] as u32);
     }
     let dlen = iface.name.len().min(255);
     put32(0x258, dlen as u32);
@@ -1374,8 +1213,9 @@ pub unsafe extern "win64" fn GetIfEntry(row: *mut u8) -> u32 {
         return ERROR_INVALID_PARAMETER;
     }
     let index = row.add(0x200).cast::<u32>().read_unaligned();
-    let Some(iface) = enumerate_host_interfaces().into_iter().find(|iface| iface.index == index) else {
-        return err::ERROR_FILE_NOT_FOUND;
+    let iface = match find_interface(|iface| iface.index == index, err::ERROR_FILE_NOT_FOUND) {
+        Ok(iface) => iface,
+        Err(error) => return error,
     };
     write_if_row(row, &iface);
     ERROR_SUCCESS
@@ -1385,7 +1225,9 @@ pub unsafe extern "win64" fn GetAdapterIndex(name: *const u16, index: *mut u32) 
     if name.is_null() || index.is_null() {
         return ERROR_INVALID_PARAMETER;
     }
-    let text = read_wide_z(name, 128);
+    let Some(text) = wide_input(name, 128) else {
+        return ERROR_INVALID_PARAMETER;
+    };
     let Some((device, id)) = text.split_once('_') else {
         return ERROR_INVALID_PARAMETER;
     };
@@ -1395,8 +1237,9 @@ pub unsafe extern "win64" fn GetAdapterIndex(name: *const u16, index: *mut u32) 
     let Some(id) = parse_interface_guid(id) else {
         return ERROR_INVALID_PARAMETER;
     };
-    let Some(iface) = enumerate_host_interfaces().into_iter().find(|iface| iface.guid() == id) else {
-        return ERROR_INVALID_PARAMETER;
+    let iface = match find_interface(|iface| iface.guid() == id, ERROR_INVALID_PARAMETER) {
+        Ok(iface) => iface,
+        Err(error) => return error,
     };
     index.write_unaligned(iface.index);
     ERROR_SUCCESS
@@ -1408,13 +1251,18 @@ pub unsafe extern "win64" fn GetInterfaceInfo(table: *mut u8, size: *mut u32) ->
     }
     // IP_ADAPTER_INDEX_MAP is an ULONG followed by 128 WCHARs.
     const ROW_BYTES: usize = 4 + 128 * 2;
-    let interfaces = enumerate_host_interfaces();
+    let interfaces = match try_enumerate_host_interfaces() {
+        Ok(interfaces) => interfaces,
+        Err(error) => return error,
+    };
     if interfaces.is_empty() {
         return ERROR_NO_DATA;
     }
     let adapters = interfaces.iter().filter(|iface| !iface.is_loopback());
     let count = adapters.clone().count();
-    let needed = 4 + count * ROW_BYTES;
+    let Some(needed) = table_bytes(count, ROW_BYTES, 4) else {
+        return err::ERROR_NOT_ENOUGH_MEMORY;
+    };
     if table.is_null() || (size.read_unaligned() as usize) < needed {
         size.write_unaligned(needed as u32);
         return ERROR_INSUFFICIENT_BUFFER;
@@ -1432,12 +1280,17 @@ pub unsafe extern "win64" fn GetIfTable(if_table: *mut u8, size: *mut u32, order
     if size.is_null() {
         return ERROR_INVALID_PARAMETER;
     }
-    let mut ifaces = enumerate_host_interfaces();
+    let mut ifaces = match try_enumerate_host_interfaces() {
+        Ok(interfaces) => interfaces,
+        Err(error) => return error,
+    };
     if order != FALSE {
         ifaces.sort_by_key(|i| i.index);
     }
 
-    let needed = 4 + ifaces.len() * MIB_IFROW_SIZE;
+    let Some(needed) = table_bytes(ifaces.len(), MIB_IFROW_SIZE, 4) else {
+        return err::ERROR_NOT_ENOUGH_MEMORY;
+    };
     let avail = size.read_unaligned() as usize;
     if if_table.is_null() || avail < needed {
         size.write_unaligned(needed as u32);
@@ -1451,16 +1304,17 @@ pub unsafe extern "win64" fn GetIfTable(if_table: *mut u8, size: *mut u32, order
         write_if_row(row, iface);
     }
 
-    size.write_unaligned(needed as u32);
     ERROR_SUCCESS
 }
 
-/// Based on Wine 11.23 dlls/iphlpapi/iphlpapi_main.c `GetIpAddrTable` (LGPL-2.1-or-later).
 pub unsafe extern "win64" fn GetIpAddrTable(ip_addr_table: *mut u8, size: *mut u32, order: BOOL) -> u32 {
     if size.is_null() {
         return ERROR_INVALID_PARAMETER;
     }
-    let ifaces = enumerate_host_interfaces();
+    let ifaces = match try_enumerate_host_interfaces() {
+        Ok(interfaces) => interfaces,
+        Err(error) => return error,
+    };
     let mut rows: Vec<(u32, [u8; 4], [u8; 4])> = Vec::new();
     for iface in &ifaces {
         for v4 in &iface.ipv4 {
@@ -1470,11 +1324,13 @@ pub unsafe extern "win64" fn GetIpAddrTable(ip_addr_table: *mut u8, size: *mut u
     if order != FALSE {
         rows.sort_by_key(|&(_, addr, _)| u32::from_be_bytes(addr));
     } else {
-        // Place non-loopback addresses ahead of loopback when unsorted (matching Wine 11.23).
+        // Place non-loopback addresses ahead of loopback when unsorted.
         rows.sort_by_key(|&(_, addr, _)| addr[0] == 127);
     }
 
-    let needed = 4 + rows.len() * MIB_IPADDRROW_SIZE;
+    let Some(needed) = table_bytes(rows.len(), MIB_IPADDRROW_SIZE, 4) else {
+        return err::ERROR_NOT_ENOUGH_MEMORY;
+    };
     let avail = size.read_unaligned() as usize;
     if ip_addr_table.is_null() || avail < needed {
         size.write_unaligned(needed as u32);
@@ -1495,7 +1351,6 @@ pub unsafe extern "win64" fn GetIpAddrTable(ip_addr_table: *mut u8, size: *mut u
         (row.add(0x16) as *mut u16).write_unaligned(0x0001); // wType = MIB_IPADDR_PRIMARY
     }
 
-    size.write_unaligned(needed as u32);
     ERROR_SUCCESS
 }
 
@@ -1510,210 +1365,42 @@ struct ForwardRow {
     metric1: u32,
 }
 
-// Darwin `<net/route.h>` constants (verified on arm64 Darwin / iOS).
-const DARWIN_RT_MSGHDR_LEN: usize = 92;
-const DARWIN_RTM_VERSION: u8 = 5;
-const DARWIN_RTF_UP: i32 = 0x1;
-const DARWIN_RTF_GATEWAY: i32 = 0x2;
-const DARWIN_RTF_HOST: i32 = 0x4;
-const DARWIN_RTF_REJECT: i32 = 0x8;
-const DARWIN_RTF_BLACKHOLE: i32 = 0x1000;
-const DARWIN_RTF_WASCLONED: i32 = 0x2_0000;
-const DARWIN_RTF_IFSCOPE: i32 = 0x100_0000;
-const DARWIN_RTA_DST: i32 = 0x1;
-const DARWIN_RTA_GATEWAY: i32 = 0x2;
-const DARWIN_RTA_NETMASK: i32 = 0x4;
-const DARWIN_AF_INET: u8 = 2;
-const DARWIN_AF_LINK: u8 = 18;
-
-fn darwin_sa_step(sa_len: u8) -> usize {
-    let n = sa_len as usize;
-    if n == 0 { 4 } else { (n + 3) & !3 }
-}
-
-/// Parses a raw Darwin `sysctl([CTL_NET, PF_ROUTE, 0, AF_INET, NET_RT_DUMP, 0])` buffer
-/// into Windows IPv4 `ForwardRow` entries without fabricating gateways or default routes.
-fn parse_darwin_rt_dump(buf: &[u8], ifaces: &[HostInterface]) -> Vec<ForwardRow> {
-    let mut rows: Vec<ForwardRow> = Vec::new();
-    let mut off = 0usize;
-
-    while off + DARWIN_RT_MSGHDR_LEN <= buf.len() {
-        let msglen = u16::from_ne_bytes([buf[off], buf[off + 1]]) as usize;
-        if msglen < DARWIN_RT_MSGHDR_LEN || off + msglen > buf.len() {
-            break;
-        }
-        let version = buf[off + 2];
-        let if_index = u16::from_ne_bytes([buf[off + 4], buf[off + 5]]) as u32;
-        let flags = i32::from_ne_bytes([buf[off + 8], buf[off + 9], buf[off + 10], buf[off + 11]]);
-        let addrs = i32::from_ne_bytes([buf[off + 12], buf[off + 13], buf[off + 14], buf[off + 15]]);
-
-        let rec_end = off + msglen;
-        off = rec_end;
-
-        if version != DARWIN_RTM_VERSION
-            || if_index == 0
-            || (flags & DARWIN_RTF_UP) == 0
-            || (flags & (DARWIN_RTF_REJECT | DARWIN_RTF_BLACKHOLE | DARWIN_RTF_WASCLONED | DARWIN_RTF_IFSCOPE)) != 0
-        {
-            continue;
-        }
-
-        let mut p = (rec_end - msglen) + DARWIN_RT_MSGHDR_LEN;
-        let mut sa_slices: [Option<&[u8]>; 8] = [None; 8];
-        for (i, slot) in sa_slices.iter_mut().enumerate() {
-            if (addrs & (1 << i)) != 0 {
-                if p >= rec_end {
-                    break;
-                }
-                let sa_len = buf[p];
-                let step = darwin_sa_step(sa_len);
-                let avail_end = (p + (sa_len as usize).max(1)).min(rec_end);
-                *slot = Some(&buf[p..avail_end]);
-                p = p.saturating_add(step);
-            }
-        }
-
-        let Some(dst_sa) = sa_slices[0] else {
-            continue;
-        };
-        if (addrs & DARWIN_RTA_DST) == 0 || dst_sa.len() < 8 || dst_sa[1] != DARWIN_AF_INET {
-            continue;
-        }
-        let dest = [dst_sa[4], dst_sa[5], dst_sa[6], dst_sa[7]];
-
-        let mask = if (addrs & DARWIN_RTA_NETMASK) != 0 {
-            if let Some(m_sa) = sa_slices[2] {
-                let raw_len = m_sa[0] as usize;
-                let mut m = [0u8; 4];
-                if raw_len > 4 {
-                    let avail = (raw_len - 4).min(4).min(m_sa.len().saturating_sub(4));
-                    m[..avail].copy_from_slice(&m_sa[4..4 + avail]);
-                }
-                m
-            } else {
-                continue;
-            }
-        } else if (flags & DARWIN_RTF_HOST) != 0 {
-            [255, 255, 255, 255]
-        } else if dest == [0, 0, 0, 0] {
-            [0, 0, 0, 0]
+// The legacy route table reports a local IPv4 address for a directly
+// connected route. NSI and NetIO use the unspecified next hop instead.
+fn legacy_ipv4_routes(
+    ifaces: &[HostInterface],
+    routes: Vec<super::nsi::routes::HostRoute<4>>,
+) -> Vec<ForwardRow> {
+    routes.into_iter().map(|route| {
+        let mask = u32::MAX.checked_shl(32 - u32::from(route.prefix_len)).unwrap_or(0).to_be_bytes();
+        let (next_hop, route_type, proto) = if route.is_gateway {
+            (route.next_hop, MIB_IPROUTE_TYPE_INDIRECT, MIB_IPROUTE_PROTO_NETMGMT)
         } else {
-            continue;
-        };
-
-        let Some(gw_sa) = sa_slices[1] else {
-            continue;
-        };
-        if (addrs & DARWIN_RTA_GATEWAY) == 0 || gw_sa.len() < 2 {
-            continue;
-        }
-
-        let is_gateway_flag = (flags & DARWIN_RTF_GATEWAY) != 0;
-        let (next_hop, route_type, proto) = if gw_sa[1] == DARWIN_AF_INET && gw_sa.len() >= 8 {
-            let gw_ip = [gw_sa[4], gw_sa[5], gw_sa[6], gw_sa[7]];
-            if is_gateway_flag {
-                (gw_ip, MIB_IPROUTE_TYPE_INDIRECT, MIB_IPROUTE_PROTO_NETMGMT)
-            } else {
-                (gw_ip, MIB_IPROUTE_TYPE_DIRECT, MIB_IPROUTE_PROTO_LOCAL)
-            }
-        } else if gw_sa[1] == DARWIN_AF_LINK && !is_gateway_flag {
-            // Direct on-link subnet or point-to-point/VPN interface route.
-            let local_ip = ifaces
-                .iter()
-                .find(|i| i.index == if_index)
+            let local = ifaces.iter()
+                .find(|iface| iface.index == route.if_index)
                 .and_then(|iface| {
-                    iface
-                        .ipv4
-                        .iter()
-                        .find(|v| {
-                            (u32::from_be_bytes(v.addr) & u32::from_be_bytes(mask))
-                                == (u32::from_be_bytes(dest) & u32::from_be_bytes(mask))
-                        })
+                    iface.ipv4.iter()
+                        .find(|ip| route_match_prefix(ip.addr, route.prefix, mask).is_some())
                         .or_else(|| iface.ipv4.first())
-                        .map(|v| v.addr)
                 })
-                .unwrap_or([0, 0, 0, 0]);
-            (local_ip, MIB_IPROUTE_TYPE_DIRECT, MIB_IPROUTE_PROTO_LOCAL)
-        } else {
-            continue;
+                .map_or([0; 4], |ip| ip.addr);
+            (local, MIB_IPROUTE_TYPE_DIRECT, MIB_IPROUTE_PROTO_LOCAL)
         };
-
-        let metric1 = ifaces
-            .iter()
-            .find(|i| i.index == if_index)
-            .map_or(25, |i| if i.is_loopback() { 75 } else { 25 });
-
-        if !rows.iter().any(|r| {
-            r.dest == dest && r.mask == mask && r.next_hop == next_hop && r.if_index == if_index
-        }) {
-            rows.push(ForwardRow {
-                dest,
-                mask,
-                next_hop,
-                if_index,
-                route_type,
-                proto,
-                metric1,
-            });
+        ForwardRow {
+            dest: route.prefix,
+            mask,
+            next_hop,
+            if_index: route.if_index,
+            route_type,
+            proto,
+            metric1: route.metric,
         }
-    }
-
-    rows
+    }).collect()
 }
 
-#[cfg(any(target_os = "macos", target_os = "ios"))]
-fn query_host_ipv4_routes(ifaces: &[HostInterface]) -> Result<Vec<ForwardRow>, i32> {
-    const CTL_NET: libc::c_int = 4;
-    const PF_ROUTE: libc::c_int = 17;
-    const AF_INET: libc::c_int = 2;
-    const NET_RT_DUMP: libc::c_int = 1;
-
-    let mut mib: [libc::c_int; 6] = [CTL_NET, PF_ROUTE, 0, AF_INET, NET_RT_DUMP, 0];
-    for _ in 0..3 {
-        let mut needed: libc::size_t = 0;
-        let rc = unsafe {
-            libc::sysctl(
-                mib.as_mut_ptr(),
-                mib.len() as libc::c_uint,
-                std::ptr::null_mut(),
-                &mut needed,
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        if rc != 0 {
-            return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO));
-        }
-        if needed == 0 {
-            return Ok(Vec::new());
-        }
-        let mut buf = vec![0u8; needed.saturating_add(needed / 4).max(1024)];
-        let mut actual = buf.len();
-        let rc2 = unsafe {
-            libc::sysctl(
-                mib.as_mut_ptr(),
-                mib.len() as libc::c_uint,
-                buf.as_mut_ptr().cast(),
-                &mut actual,
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        if rc2 == 0 {
-            buf.truncate(actual);
-            return Ok(parse_darwin_rt_dump(&buf, ifaces));
-        }
-        let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO);
-        if errno != libc::ENOMEM {
-            return Err(errno);
-        }
-    }
-    Err(libc::ENOMEM)
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
-fn query_host_ipv4_routes(_ifaces: &[HostInterface]) -> Result<Vec<ForwardRow>, i32> {
-    Err(libc::ENOSYS)
+fn query_host_ipv4_routes(ifaces: &[HostInterface]) -> Result<Vec<ForwardRow>, u32> {
+    let routes = super::nsi::routes::read_ipv4_routes(ifaces, false)?;
+    Ok(legacy_ipv4_routes(ifaces, routes))
 }
 
 /// `GetIpForwardTable`: queries the real kernel IPv4 routing table (`sysctl` `NET_RT_DUMP`)
@@ -1727,13 +1414,13 @@ pub unsafe extern "win64" fn GetIpForwardTable(
         return ERROR_INVALID_PARAMETER;
     }
 
-    let ifaces = enumerate_host_interfaces();
+    let ifaces = match try_enumerate_host_interfaces() {
+        Ok(interfaces) => interfaces,
+        Err(error) => return error,
+    };
     let mut rows = match query_host_ipv4_routes(&ifaces) {
-        Ok(r) => r,
-        Err(errno) => {
-            log::warn!("iphlpapi: GetIpForwardTable failed to query host routing table (errno={errno})");
-            return ERROR_GEN_FAILURE;
-        }
+        Ok(rows) => rows,
+        Err(error) => return error,
     };
 
     if order != FALSE {
@@ -1746,7 +1433,9 @@ pub unsafe extern "win64" fn GetIpForwardTable(
         });
     }
 
-    let needed = 4 + rows.len() * MIB_IPFORWARDROW_SIZE;
+    let Some(needed) = table_bytes(rows.len(), MIB_IPFORWARDROW_SIZE, 4) else {
+        return err::ERROR_NOT_ENOUGH_MEMORY;
+    };
     let avail = size.read_unaligned() as usize;
     if ip_forward_table.is_null() || avail < needed {
         size.write_unaligned(needed as u32);
@@ -1761,7 +1450,6 @@ pub unsafe extern "win64" fn GetIpForwardTable(
         write_ipv4_route(row, r);
     }
 
-    size.write_unaligned(needed as u32);
     ERROR_SUCCESS
 }
 
@@ -1806,9 +1494,13 @@ pub unsafe extern "win64" fn GetBestRoute(dest: u32, source: u32, out: *mut u8) 
     if out.is_null() {
         return ERROR_INVALID_PARAMETER;
     }
-    let ifaces = enumerate_host_interfaces();
-    let Ok(routes) = query_host_ipv4_routes(&ifaces) else {
-        return ERROR_GEN_FAILURE;
+    let ifaces = match try_enumerate_host_interfaces() {
+        Ok(interfaces) => interfaces,
+        Err(error) => return error,
+    };
+    let routes = match query_host_ipv4_routes(&ifaces) {
+        Ok(routes) => routes,
+        Err(error) => return error,
     };
     let source = (source != 0).then(|| source.to_ne_bytes());
     let Some(row) = best_ipv4_route(&ifaces, &routes, dest.to_ne_bytes(), source) else {
@@ -1868,6 +1560,177 @@ pub unsafe extern "win64" fn AllocateAndGetIpForwardTableFromStack(
     allocate_legacy_table(table, order, heap, flags, GetIpForwardTable)
 }
 
+pub unsafe extern "win64" fn GetTcpTable(table: *mut u8, size: *mut u32, order: BOOL) -> u32 {
+    transport::tcp(table, size, order, WIN_AF_INET.into(), Some(2))
+}
+
+pub unsafe extern "win64" fn GetTcp6Table(table: *mut u8, size: *mut u32, order: BOOL) -> u32 {
+    transport::tcp(table, size, order, WIN_AF_INET6.into(), Some(2))
+}
+
+pub unsafe extern "win64" fn GetTcpTable2(table: *mut u8, size: *mut u32, order: BOOL) -> u32 {
+    transport::tcp(table, size, order, WIN_AF_INET.into(), None)
+}
+
+pub unsafe extern "win64" fn GetTcp6Table2(table: *mut u8, size: *mut u32, order: BOOL) -> u32 {
+    transport::tcp(table, size, order, WIN_AF_INET6.into(), None)
+}
+
+pub unsafe extern "win64" fn GetUdpTable(table: *mut u8, size: *mut u32, order: BOOL) -> u32 {
+    transport::udp(table, size, order, WIN_AF_INET.into(), 0)
+}
+
+pub unsafe extern "win64" fn GetUdp6Table(table: *mut u8, size: *mut u32, order: BOOL) -> u32 {
+    transport::udp(table, size, order, WIN_AF_INET6.into(), 0)
+}
+
+pub unsafe extern "win64" fn GetExtendedTcpTable(
+    table: *mut u8, size: *mut u32, order: BOOL, family: u32, class: u32, reserved: u32,
+) -> u32 {
+    if reserved != 0 {
+        return ERROR_INVALID_PARAMETER;
+    }
+    transport::tcp(table, size, order, family, Some(class))
+}
+
+pub unsafe extern "win64" fn GetExtendedUdpTable(
+    table: *mut u8, size: *mut u32, order: BOOL, family: u32, class: u32, reserved: u32,
+) -> u32 {
+    if reserved != 0 {
+        return ERROR_INVALID_PARAMETER;
+    }
+    transport::udp(table, size, order, family, class)
+}
+
+pub unsafe extern "win64" fn AllocateAndGetTcpTableFromStack(
+    table: *mut *mut u8, order: BOOL, heap: HANDLE, flags: u32,
+) -> u32 {
+    allocate_legacy_table(table, order, heap, flags, GetTcpTable)
+}
+
+pub unsafe extern "win64" fn AllocateAndGetUdpTableFromStack(
+    table: *mut *mut u8, order: BOOL, heap: HANDLE, flags: u32,
+) -> u32 {
+    allocate_legacy_table(table, order, heap, flags, GetUdpTable)
+}
+
+pub unsafe extern "win64" fn AllocateAndGetTcpExTableFromStack(
+    table: *mut *mut u8, order: BOOL, heap: HANDLE, flags: u32, family: u32,
+) -> u32 {
+    if table.is_null() || (family != WIN_AF_INET as u32 && family != WIN_AF_INET6 as u32) {
+        return ERROR_INVALID_PARAMETER;
+    }
+    if family == WIN_AF_INET6 as u32 {
+        log::warn!("iphlpapi: AllocateAndGetTcpExTableFromStack does not support IPv6");
+        return err::ERROR_NOT_SUPPORTED;
+    }
+    allocate_legacy_table(table, order, heap, flags, transport::tcp_owner_pid)
+}
+
+pub unsafe extern "win64" fn GetOwnerModuleFromTcpEntry(
+    entry: *const u8, class: u32, info: *mut u8, size: *mut u32,
+) -> u32 {
+    transport::owner_module(entry, WIN_AF_INET, class, info, size)
+}
+
+pub unsafe extern "win64" fn GetOwnerModuleFromTcp6Entry(
+    entry: *const u8, class: u32, info: *mut u8, size: *mut u32,
+) -> u32 {
+    transport::owner_module(entry, WIN_AF_INET6, class, info, size)
+}
+
+pub unsafe extern "win64" fn GetIpNetTable(table: *mut u8, size: *mut u32, order: BOOL) -> u32 {
+    netio::legacy_neighbours(table, size, order)
+}
+
+pub unsafe extern "win64" fn GetIpNetTable2(family: u16, table: *mut *mut u8) -> u32 {
+    netio::neighbour_table(family, table)
+}
+
+pub unsafe extern "win64" fn AllocateAndGetIpNetTableFromStack(
+    table: *mut *mut u8, order: BOOL, heap: HANDLE, flags: u32,
+) -> u32 {
+    allocate_legacy_table(table, order, heap, flags, GetIpNetTable)
+}
+
+pub unsafe extern "win64" fn GetIcmpStatistics(stats: *mut u8) -> u32 {
+    stats::legacy_icmp(stats)
+}
+
+pub unsafe extern "win64" fn GetIcmpStatisticsEx(stats: *mut u8, family: u32) -> u32 {
+    stats::write(stats, family, stats::icmp)
+}
+
+pub unsafe extern "win64" fn GetIpStatistics(stats: *mut u8) -> u32 {
+    GetIpStatisticsEx(stats, WIN_AF_INET as u32)
+}
+
+pub unsafe extern "win64" fn GetIpStatisticsEx(stats: *mut u8, family: u32) -> u32 {
+    stats::write(stats, family, stats::ip)
+}
+
+pub unsafe extern "win64" fn GetTcpStatistics(stats: *mut u8) -> u32 {
+    GetTcpStatisticsEx(stats, WIN_AF_INET as u32)
+}
+
+pub unsafe extern "win64" fn GetTcpStatisticsEx(stats: *mut u8, family: u32) -> u32 {
+    stats::write(stats, family, stats::tcp)
+}
+
+pub unsafe extern "win64" fn GetUdpStatistics(stats: *mut u8) -> u32 {
+    GetUdpStatisticsEx(stats, WIN_AF_INET as u32)
+}
+
+pub unsafe extern "win64" fn GetUdpStatisticsEx(stats: *mut u8, family: u32) -> u32 {
+    stats::write(stats, family, stats::udp)
+}
+
+pub unsafe extern "win64" fn GetAnycastIpAddressTable(family: u16, out: *mut *mut u8) -> u32 {
+    netio::anycast_table(family, out)
+}
+
+pub unsafe extern "win64" fn NotifyAddrChange(handle: *mut HANDLE, ov: LPVOID) -> u32 {
+    use super::nsi::*;
+    NsiRequestChangeNotification(0, &NPI_MS_IPV4_MODULEID, NSI_IP_UNICAST_TABLE, ov, handle)
+}
+
+pub unsafe extern "win64" fn NotifyRouteChange(handle: *mut HANDLE, ov: LPVOID) -> u32 {
+    use super::nsi::*;
+    NsiRequestChangeNotification(0, &NPI_MS_IPV4_MODULEID, NSI_IP_FORWARD_TABLE, ov, handle)
+}
+
+pub unsafe extern "win64" fn CancelIPChangeNotify(ov: LPVOID) -> BOOL {
+    let status = super::nsi::NsiCancelChangeNotification(ov);
+    if status == ERROR_SUCCESS {
+        TRUE
+    } else {
+        crate::teb::set_last_error(status);
+        FALSE
+    }
+}
+
+pub unsafe extern "win64" fn NotifyIpInterfaceChange(
+    family: u16, callback: usize, context: LPVOID, initial: BOOLEAN, out: *mut HANDLE,
+) -> u32 {
+    changes::register(super::nsi::ChangeTable::Interfaces, family, callback, context, initial, out)
+}
+
+pub unsafe extern "win64" fn NotifyUnicastIpAddressChange(
+    family: u16, callback: usize, context: LPVOID, initial: BOOLEAN, out: *mut HANDLE,
+) -> u32 {
+    changes::register(super::nsi::ChangeTable::Unicast, family, callback, context, initial, out)
+}
+
+pub unsafe extern "win64" fn NotifyRouteChange2(
+    family: u16, callback: usize, context: LPVOID, initial: BOOLEAN, out: *mut HANDLE,
+) -> u32 {
+    changes::register(super::nsi::ChangeTable::Routes, family, callback, context, initial, out)
+}
+
+pub extern "win64" fn CancelMibChangeNotify2(handle: HANDLE) -> u32 {
+    changes::cancel(handle)
+}
+
 pub unsafe extern "win64" fn GetUnicastIpAddressTable(family: u16, out: *mut *mut u8) -> u32 {
     netio::unicast_table(family, out)
 }
@@ -1912,9 +1775,274 @@ pub unsafe extern "win64" fn GetBestRoute2(
         .err().unwrap_or(ERROR_SUCCESS)
 }
 
+pub(super) fn sorted_address_indices(
+    destinations: &[([u8; 16], u32)],
+) -> Result<Vec<(usize, u32)>, u32> {
+    netio::sorted_address_indices(destinations)
+}
+
+pub unsafe extern "win64" fn CreateSortedAddressPairs(
+    sources: *const u8,
+    source_count: u32,
+    destinations: *const u8,
+    destination_count: u32,
+    options: u32,
+    pairs: *mut *mut u8,
+    pair_count: *mut u32,
+) -> u32 {
+    if !sources.is_null() || source_count != 0 || destinations.is_null()
+        || destination_count > 500 || options != 0 || pairs.is_null() || pair_count.is_null()
+    {
+        return ERROR_INVALID_PARAMETER;
+    }
+    netio::sorted_pairs(destinations, destination_count as usize, pairs, pair_count)
+        .map_or_else(|status| status, |()| ERROR_SUCCESS)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::strings::{read_ansi_bytes_z, read_wide_z};
+    use crate::misc::nsi::interfaces::{HostIpv4, HostIpv6};
+
+    #[test]
+    fn icmp_reply_parsers_check_size_and_consume_only_ipv4_count() {
+        unsafe {
+            let saved = crate::teb::last_error();
+            type Parse = unsafe extern "win64" fn(*mut c_void, u32) -> u32;
+            for (parse, size, status_off) in [
+                (IcmpParseReplies as Parse, 40, 4),
+                (Icmp6ParseReplies as Parse, 36, 28),
+            ] {
+                let mut buf = [0xa5u8; 42];
+                let reply = buf.as_mut_ptr().add(1);
+                assert_eq!(parse(std::ptr::null_mut(), size), 0);
+                assert_eq!(crate::teb::last_error(), ERROR_INVALID_PARAMETER);
+                assert_eq!(parse(reply.cast(), size - 1), 0);
+                assert_eq!(crate::teb::last_error(), IP_BUF_TOO_SMALL);
+                assert_eq!(buf, [0xa5; 42]);
+
+                let status = reply.add(status_off).cast::<u32>();
+                status.write_unaligned(12345);
+                let count = reply.add(14).cast::<u16>();
+                count.write_unaligned(3);
+                crate::teb::set_last_error(0xdeadbeef);
+                if size == 40 {
+                    assert_eq!(parse(reply.cast(), size), 3);
+                    assert_eq!(count.read_unaligned(), 0);
+                    assert_eq!(crate::teb::last_error(), 0xdeadbeef);
+                }
+                let before = buf;
+                assert_eq!(parse(reply.cast(), size), 0);
+                assert_eq!(crate::teb::last_error(), 12345);
+                assert_eq!(buf, before);
+                status.write_unaligned(0);
+                crate::teb::set_last_error(0xdeadbeef);
+                assert_eq!(parse(reply.cast(), size), u32::from(size == 36));
+                assert_eq!(crate::teb::last_error(), if size == 36 { 0xdeadbeef } else { 0 });
+                assert_eq!((buf[0], buf[size as usize + 1]), (0xa5, 0xa5));
+            }
+            crate::teb::set_last_error(saved);
+        }
+    }
+
+    #[test]
+    fn network_location_records_use_link_status_and_contiguous_masks() {
+        let v6 = [0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9];
+        let mut iface = HostInterface {
+            name: "test0".to_owned(),
+            index: 7,
+            if_type: IF_TYPE_ETHERNET_CSMACD,
+            flags: 0,
+            mac: [0; 32],
+            mac_len: 0,
+            mtu: 1500,
+            speed: 10_000_000_000,
+            counters: [0; 18],
+            ipv4: vec![
+                HostIpv4 { addr: [192, 0, 2, 1], mask: [255, 255, 255, 0], prefix_len: 24 },
+                HostIpv4 { addr: [192, 0, 2, 2], mask: [255, 0, 255, 0], prefix_len: 8 },
+            ],
+            ipv6: vec![
+                HostIpv6 { addr: v6, scope_id: 0, prefix_len: 64, contiguous_mask: true },
+                HostIpv6 { addr: v6, scope_id: 0, prefix_len: 48, contiguous_mask: false },
+            ],
+        };
+        assert!(network_location_adapter(iface.clone()).is_none());
+        iface.flags = libc::IFF_UP as u32;
+        assert!(network_location_adapter(iface.clone()).is_none());
+        iface.flags |= libc::IFF_RUNNING as u32;
+        let row = network_location_adapter(iface.clone()).unwrap();
+        assert_eq!(row.name, format!("{:?}", iface.guid()));
+        assert_eq!((row.if_type, row.speed), (6, u32::MAX));
+        assert_eq!(row.networks, [(std::net::IpAddr::from([192, 0, 2, 1]), 24), (v6.into(), 64)]);
+        iface.flags |= libc::IFF_LOOPBACK as u32;
+        assert!(network_location_adapter(iface).is_none());
+    }
+
+    #[test]
+    fn interface_rows_share_identity_and_limit_each_physical_address_field() {
+        let mut iface = HostInterface {
+            name: "test0".to_owned(),
+            index: 7,
+            if_type: IF_TYPE_IEEE80211,
+            flags: libc::IFF_UP as u32,
+            mac: std::array::from_fn(|i| (i + 1) as u8),
+            mac_len: 32,
+            mtu: 1492,
+            speed: 10_000_000_000,
+            counters: std::array::from_fn(|i| (1u64 << 33) + 100 + i as u64),
+            ..Default::default()
+        };
+        unsafe {
+            let mut legacy = [0xa5; MIB_IFROW_SIZE + 2];
+            let row = legacy.as_mut_ptr().add(1);
+            write_if_row(row, &iface);
+            let read = |offset| row.add(offset).cast::<u32>().read_unaligned();
+            assert_eq!((read(0x20c), read(0x210)), (u32::MAX, 8));
+            assert_eq!(std::slice::from_raw_parts(row.add(0x214), 8), &iface.mac[..8]);
+            assert_eq!((read(0x21c), read(0x220)), (1, MIB_IF_OPER_STATUS_NON_OPERATIONAL));
+            assert_eq!((read(0x228), read(0x240)), (100, 109));
+            assert_eq!((legacy[0], legacy[MIB_IFROW_SIZE + 1]), (0xa5, 0xa5));
+
+            iface.flags |= libc::IFF_RUNNING as u32;
+            let mut modern = [0xa5; MIB_IF_ROW2_SIZE + 2];
+            let row = modern.as_mut_ptr().add(1);
+            write_if_row2(row, &iface, true);
+            let read = |offset| row.add(offset).cast::<u32>().read_unaligned();
+            let read64 = |offset| row.add(offset).cast::<u64>().read_unaligned();
+            assert_eq!((read64(0), read(8)), (iface.luid(), iface.index));
+            assert_eq!(row.add(12).cast::<GUID>().read_unaligned(), iface.guid());
+            assert_eq!(read(1056), 32);
+            for offset in [1060, 1092] {
+                assert_eq!(std::slice::from_raw_parts(row.add(offset), 32), &iface.mac);
+            }
+            assert_eq!((read(1124), read(1136), read(1140), read(1144)), (1492, 16, 9, 2));
+            assert_eq!(row.add(1152).read(), 0x05);
+            assert_eq!((read(1156), read(1160), read(1164)), (1, 1, 1));
+            assert_eq!(row.add(1168).cast::<GUID>().read_unaligned(), crate::misc::nsi::network_guid("test0", 7));
+            assert_eq!((read64(1192), read64(1200)), (iface.speed, iface.speed));
+            assert_eq!((read64(1208), read64(1344)), (iface.counters[0], iface.counters[17]));
+            write_if_row2(row, &iface, false);
+            assert_eq!(read64(1192), iface.speed);
+            assert_eq!((read64(1208), read64(1344)), (0, 0));
+            iface.flags &= !(libc::IFF_RUNNING as u32);
+            write_if_row2(row, &iface, false);
+            assert_eq!(row.add(1152).read(), 0x15);
+            iface.flags |= (libc::IFF_LOOPBACK | libc::IFF_RUNNING) as u32;
+            write_if_row2(row, &iface, false);
+            assert_eq!(row.add(1152).read(), 0);
+            assert_eq!((modern[0], modern[MIB_IF_ROW2_SIZE + 1]), (0xa5, 0xa5));
+        }
+    }
+
+    #[test]
+    fn ip_helper_exports_bind_typed_entry_points() {
+        let dll = crate::builtin_dlls().iter().find(|dll| dll.name == "iphlpapi.dll").unwrap();
+        use std::ptr::{null, null_mut};
+        // LLVM can emit distinct addresses for a small function in different
+        // codegen units. Verify both entry points by executing typed calls.
+        macro_rules! binding {
+            ($name:ident, $ty:ty) => {{
+                let direct: $ty = $name;
+                let symbol = stringify!($name);
+                let found = dll.exports.iter().find(|e| e.name == symbol).expect(symbol);
+                assert!(!found.ptr.0.is_null(), "{symbol}");
+                (direct, std::mem::transmute::<*const (), $ty>(found.ptr.0))
+            }};
+        }
+        macro_rules! check {
+            ($name:ident, $ty:ty, ($($arg:expr),*), $expected:expr) => {{
+                let (direct, resolved) = binding!($name, $ty);
+                let result = direct($($arg),*);
+                assert_eq!(result, $expected, stringify!($name));
+                assert_eq!(resolved($($arg),*), result, stringify!($name));
+            }};
+        }
+        type Open = extern "win64" fn() -> HANDLE;
+        type Parse = unsafe extern "win64" fn(*mut c_void, u32) -> u32;
+        type Pairs = unsafe extern "win64" fn(*const u8, u32, *const u8, u32, u32, *mut *mut u8, *mut u32) -> u32;
+        type Extended = unsafe extern "win64" fn(*mut u8, *mut u32, BOOL, u32, u32, u32) -> u32;
+        type Allocate = unsafe extern "win64" fn(*mut *mut u8, BOOL, HANDLE, u32) -> u32;
+        type AllocateEx = unsafe extern "win64" fn(*mut *mut u8, BOOL, HANDLE, u32, u32) -> u32;
+        type Owner = unsafe extern "win64" fn(*const u8, u32, *mut u8, *mut u32) -> u32;
+        type Statistics = unsafe extern "win64" fn(*mut u8) -> u32;
+        type StatisticsEx = unsafe extern "win64" fn(*mut u8, u32) -> u32;
+        type FamilyTable = unsafe extern "win64" fn(u16, *mut *mut u8) -> u32;
+        type Change = unsafe extern "win64" fn(*mut HANDLE, LPVOID) -> u32;
+        type Notify = unsafe extern "win64" fn(u16, usize, LPVOID, BOOLEAN, *mut HANDLE) -> u32;
+        const INVALID: u32 = ERROR_INVALID_PARAMETER;
+        let saved = crate::teb::last_error();
+        unsafe {
+            check!(GetCurrentThreadCompartmentId, extern "win64" fn() -> u32, (), 1);
+            type NetworkString = unsafe extern "win64" fn(*const u16, u32, *mut u8, *mut u16, *mut u8) -> u32;
+            check!(ParseNetworkString, NetworkString, (null(), 1, null_mut(), null_mut(), null_mut()), INVALID);
+            check!(GetBestInterface, unsafe extern "win64" fn(u32, *mut u32) -> u32, (0, null_mut()), INVALID);
+            check!(GetBestInterfaceEx, unsafe extern "win64" fn(*const u8, *mut u32) -> u32, (null(), null_mut()), INVALID);
+            let (direct, resolved) = binding!(GetAdapterOrderMap, unsafe extern "win64" fn() -> *mut u32);
+            for order in [direct, resolved] {
+                let map = order();
+                assert!(!map.is_null());
+                let count = map.read_unaligned() as usize;
+                assert_ne!(count, 0); // IPv4 loopback exists even on offline hosts.
+                assert!((1..=count).all(|index| map.add(index).read_unaligned() != 0));
+                assert!(crate::kernel32::memory::LocalFree(map.cast()).is_null());
+            }
+            let (_, close) = binding!(IcmpCloseHandle, extern "win64" fn(HANDLE) -> BOOL);
+            for (direct, resolved) in [binding!(IcmpCreateFile, Open), binding!(Icmp6CreateFile, Open)] {
+                for open in [direct, resolved] {
+                    let h = open();
+                    if h == INVALID_HANDLE_VALUE {
+                        assert!(matches!(crate::teb::last_error(), err::ERROR_ACCESS_DENIED | err::ERROR_NOT_SUPPORTED));
+                    } else {
+                        assert_eq!(close(h), TRUE);
+                        assert_eq!(IcmpCloseHandle(h), FALSE);
+                    }
+                }
+            }
+            check!(IcmpParseReplies, Parse, (null_mut(), 0), 0);
+            check!(Icmp6ParseReplies, Parse, (null_mut(), 0), 0);
+            check!(GetNetworkParams, unsafe extern "win64" fn(*mut u8, *mut u32) -> u32, (null_mut(), null_mut()), INVALID);
+            check!(GetPerAdapterInfo, unsafe extern "win64" fn(u32, *mut u8, *mut u32) -> u32, (0, null_mut(), null_mut()), INVALID);
+            check!(CreateSortedAddressPairs, Pairs, (null(), 0, null(), 0, 0, null_mut(), null_mut()), INVALID);
+            check!(GetTcpTable, LegacyTableFn, (null_mut(), null_mut(), FALSE), INVALID);
+            check!(GetTcp6Table, LegacyTableFn, (null_mut(), null_mut(), FALSE), INVALID);
+            check!(GetTcpTable2, LegacyTableFn, (null_mut(), null_mut(), FALSE), INVALID);
+            check!(GetTcp6Table2, LegacyTableFn, (null_mut(), null_mut(), FALSE), INVALID);
+            check!(GetUdpTable, LegacyTableFn, (null_mut(), null_mut(), FALSE), INVALID);
+            check!(GetUdp6Table, LegacyTableFn, (null_mut(), null_mut(), FALSE), INVALID);
+            check!(GetExtendedTcpTable, Extended, (null_mut(), null_mut(), FALSE, 2, 0, 0), INVALID);
+            check!(GetExtendedUdpTable, Extended, (null_mut(), null_mut(), FALSE, 2, 0, 0), INVALID);
+            check!(AllocateAndGetTcpTableFromStack, Allocate, (null_mut(), FALSE, null_mut(), 0), INVALID);
+            check!(AllocateAndGetUdpTableFromStack, Allocate, (null_mut(), FALSE, null_mut(), 0), INVALID);
+            check!(AllocateAndGetTcpExTableFromStack, AllocateEx, (null_mut(), FALSE, null_mut(), 0, 2), INVALID);
+            check!(GetOwnerModuleFromTcpEntry, Owner, (null(), 0, null_mut(), null_mut()), INVALID);
+            check!(GetOwnerModuleFromTcp6Entry, Owner, (null(), 0, null_mut(), null_mut()), INVALID);
+            check!(GetIpNetTable, LegacyTableFn, (null_mut(), null_mut(), FALSE), INVALID);
+            check!(GetIpNetTable2, FamilyTable, (2, null_mut()), INVALID);
+            check!(AllocateAndGetIpNetTableFromStack, Allocate, (null_mut(), FALSE, null_mut(), 0), INVALID);
+            check!(GetIcmpStatistics, Statistics, (null_mut()), INVALID);
+            check!(GetIcmpStatisticsEx, StatisticsEx, (null_mut(), 2), INVALID);
+            check!(GetIpStatistics, Statistics, (null_mut()), INVALID);
+            check!(GetIpStatisticsEx, StatisticsEx, (null_mut(), 2), INVALID);
+            check!(GetTcpStatistics, Statistics, (null_mut()), INVALID);
+            check!(GetTcpStatisticsEx, StatisticsEx, (null_mut(), 2), INVALID);
+            check!(GetUdpStatistics, Statistics, (null_mut()), INVALID);
+            check!(GetUdpStatisticsEx, StatisticsEx, (null_mut(), 2), INVALID);
+            check!(GetAnycastIpAddressTable, FamilyTable, (23, null_mut()), INVALID);
+            let mut bad_event: crate::kernel32::file::OVERLAPPED = std::mem::zeroed();
+            bad_event.h_event = INVALID_HANDLE_VALUE;
+            let ov = std::ptr::addr_of_mut!(bad_event).cast();
+            check!(NotifyAddrChange, Change, (null_mut(), ov), err::ERROR_INVALID_HANDLE);
+            check!(NotifyRouteChange, Change, (null_mut(), ov), err::ERROR_INVALID_HANDLE);
+            check!(CancelIPChangeNotify, unsafe extern "win64" fn(LPVOID) -> BOOL, (null_mut()), FALSE);
+            check!(NotifyIpInterfaceChange, Notify, (2, 0, null_mut(), 0, null_mut()), INVALID);
+            check!(NotifyUnicastIpAddressChange, Notify, (2, 0, null_mut(), 0, null_mut()), INVALID);
+            check!(NotifyRouteChange2, Notify, (2, 0, null_mut(), 0, null_mut()), INVALID);
+            check!(CancelMibChangeNotify2, extern "win64" fn(HANDLE) -> u32, (null_mut()), INVALID);
+        }
+        crate::teb::set_last_error(saved);
+    }
 
     #[test]
     fn legacy_table_allocations_use_the_callers_heap_and_unaligned_output() {
@@ -1927,6 +2055,8 @@ mod tests {
                 (AllocateAndGetIfTableFromStack as Allocate, MIB_IFROW_SIZE),
                 (AllocateAndGetIpAddrTableFromStack as Allocate, MIB_IPADDRROW_SIZE),
                 (AllocateAndGetIpForwardTableFromStack as Allocate, MIB_IPFORWARDROW_SIZE),
+                (AllocateAndGetTcpTableFromStack as Allocate, MIB_TCPROW_SIZE),
+                (AllocateAndGetUdpTableFromStack as Allocate, MIB_UDPROW_SIZE),
             ] {
                 assert_eq!(allocate(std::ptr::null_mut(), FALSE, heap, 0), ERROR_INVALID_PARAMETER);
                 let mut bytes = [0xa5u8; 10];
@@ -1938,7 +2068,65 @@ mod tests {
                 assert_eq!(HeapFree(heap, 0, table.cast()), TRUE);
                 assert_eq!((bytes[0], bytes[9]), (0xa5, 0xa5));
             }
+            let mut table = std::ptr::null_mut();
+            assert_eq!(AllocateAndGetTcpExTableFromStack(&mut table, TRUE, heap, 0, 0), ERROR_INVALID_PARAMETER);
+            assert_eq!(AllocateAndGetTcpExTableFromStack(&mut table, TRUE, heap, 0, 23), err::ERROR_NOT_SUPPORTED);
+            assert_eq!(AllocateAndGetTcpExTableFromStack(&mut table, TRUE, heap, 0, 2), ERROR_SUCCESS);
+            let count = table.cast::<u32>().read_unaligned() as usize;
+            assert!(HeapSize(heap, 0, table.cast()) >= 4 + count * 24);
+            assert_eq!(HeapFree(heap, 0, table.cast()), TRUE);
             assert_eq!(HeapDestroy(heap), TRUE);
+        }
+    }
+
+    #[test]
+    fn legacy_table_sizes_are_checked_and_success_preserves_oversized_capacity() {
+        assert_eq!(table_bytes(usize::MAX, 2, 4), None);
+        assert_eq!(table_bytes(1, 1, u32::MAX as usize), None);
+        assert_eq!(table_bytes(1, 8, 4), Some(12));
+        unsafe {
+            for (query, stride) in [
+                (GetIfTable as LegacyTableFn, MIB_IFROW_SIZE),
+                (GetIpAddrTable as LegacyTableFn, MIB_IPADDRROW_SIZE),
+                (GetIpForwardTable as LegacyTableFn, MIB_IPFORWARDROW_SIZE),
+            ] {
+                let mut sizes = [0xa5u8; 6];
+                let size = sizes.as_mut_ptr().add(1).cast::<u32>();
+                size.write_unaligned(0);
+                assert_eq!(query(std::ptr::null_mut(), size, TRUE), ERROR_INSUFFICIENT_BUFFER);
+                let capacity = size.read_unaligned() + 4096;
+                let mut bytes = vec![0xa5u8; capacity as usize + 2];
+                let table = bytes.as_mut_ptr().add(1);
+                size.write_unaligned(capacity);
+                assert_eq!(query(table, size, TRUE), ERROR_SUCCESS);
+                let written = 4 + table.cast::<u32>().read_unaligned() as usize * stride;
+                assert!(written <= capacity as usize);
+                assert_eq!(size.read_unaligned(), capacity);
+                assert_eq!((sizes[0], sizes[5], bytes[0]), (0xa5, 0xa5, 0xa5));
+                assert!(bytes[1 + written..].iter().all(|v| *v == 0xa5));
+            }
+        }
+    }
+
+    #[test]
+    fn best_interface_ex_uses_netio_route_and_preserves_output_for_invalid_scopes() {
+        unsafe {
+            let mut bytes = [0xa5u8; 6];
+            let out = bytes.as_mut_ptr().add(1).cast::<u32>();
+            let mut storage = [0u8; 29];
+            let address = storage.as_mut_ptr().add(1);
+            address.cast::<u16>().write_unaligned(WIN_AF_INET6);
+            address.add(8).cast::<[u8; 16]>().write_unaligned(std::net::Ipv6Addr::LOCALHOST.octets());
+            address.add(24).cast::<u32>().write_unaligned(u32::MAX);
+            assert_eq!(GetBestInterfaceEx(address, out), ERROR_INVALID_PARAMETER);
+            assert_eq!(bytes, [0xa5; 6]);
+            address.add(24).cast::<u32>().write_unaligned(0);
+            assert_eq!(GetBestInterfaceEx(address, out), ERROR_SUCCESS);
+            let index = out.read_unaligned();
+            assert!(try_enumerate_host_interfaces().unwrap().iter().any(|iface| iface.is_loopback() && iface.index == index));
+            assert_eq!(GetBestInterface(u32::from_ne_bytes([127, 0, 0, 1]), out), ERROR_SUCCESS);
+            assert_eq!(out.read_unaligned(), index);
+            assert_eq!((bytes[0], bytes[5]), (0xa5, 0xa5));
         }
     }
 
@@ -1989,6 +2177,80 @@ mod tests {
             assert_eq!(mask.read_unaligned(), u32::MAX);
             assert_eq!((bytes[0], bytes[5]), (0xa5, 0xa5));
             assert_eq!(GetFriendlyIfIndex(0xff12_3456), 0x0012_3456);
+        }
+    }
+
+    #[test]
+    fn unmapped_string_inputs_cannot_become_adapter_identifiers_or_addresses() {
+        unsafe {
+            let bad = 1usize as *const u16;
+            let mut info = [0xa5u8; 528];
+            let mut port = 42;
+            let mut bits = 7;
+            assert_eq!(
+                ParseNetworkString(bad, 1, info.as_mut_ptr(), &mut port, &mut bits),
+                ERROR_INVALID_PARAMETER
+            );
+            assert_eq!(&info[..4], &[0; 4]);
+            assert!(info[4..].iter().all(|&b| b == 0xa5));
+            assert_eq!((port, bits), (42, 7));
+            let mut id = 42;
+            let mut luid = 43;
+            assert_eq!(GetAdapterIndex(bad, &mut id), ERROR_INVALID_PARAMETER);
+            assert_eq!(id, 42);
+            assert_eq!(ConvertInterfaceAliasToLuid(bad, &mut luid), ERROR_INVALID_PARAMETER);
+            assert_eq!(luid, 43);
+            assert_eq!(ConvertInterfaceNameToLuidW(bad, &mut luid), err::ERROR_INVALID_NAME);
+            assert_eq!(luid, 0);
+            assert_eq!(ConvertInterfaceNameToLuidA(bad.cast(), &mut luid), err::ERROR_INVALID_NAME);
+            assert_eq!(if_nametoindex(bad.cast()), 0);
+            let mut guid = [0xa5u8; 16];
+            assert_eq!(ConvertStringToGuidW(bad, guid.as_mut_ptr().cast()), ERROR_INVALID_PARAMETER);
+            assert_eq!(guid, [0xa5u8; 16]);
+        }
+    }
+
+    #[test]
+    fn network_string_checks_full_ipv6_services_and_bounded_utf16() {
+        unsafe {
+            let mut bytes = [0xa5u8; 530];
+            let info = bytes.as_mut_ptr().add(1);
+            let mut port = 0x1234;
+            let mut bits = 0x56;
+            let long = format!("1.2.3.4:{}1x", "0".repeat(254));
+            for (text, mode) in [
+                (crate::strings::to_wide_z(&long), 2),
+                (vec![b'x' as u16, 0xd800, 0], 0x100),
+                (crate::strings::to_wide_z("bad\tname"), 0x100),
+                (crate::strings::to_wide_z("2001:db8::1:443"), 0x40),
+                (crate::strings::to_wide_z("2001:db8:0:0:0:0:0:1:0"), 0x40),
+                (crate::strings::to_wide_z("2001:db8:0:0:0:0:0:1%7:80"), 0x40),
+            ] {
+                assert_eq!(ParseNetworkString(text.as_ptr(), mode, info, &mut port, &mut bits), ERROR_INVALID_PARAMETER);
+                assert_eq!(info.cast::<u32>().read_unaligned(), 0);
+                assert!(bytes[5..].iter().all(|&v| v == 0xa5));
+                assert_eq!((port, bits), (0x1234, 0x56));
+            }
+            let text = crate::strings::to_wide_z("2001:0db8:0000:0000:0000:0000:0000:0001:8080");
+            #[repr(align(4096))]
+            struct Pages([u8; 8192]);
+            let mut pages = Pages([0xa5; 8192]);
+            // Split the first WCHAR, then the terminator, across guest pages.
+            for offset in [4095, 4095 - 2 * (text.len() - 1)] {
+                let input = pages.0.as_mut_ptr().add(offset).cast::<u16>();
+                for (i, unit) in text.iter().copied().enumerate() {
+                    input.add(i).write_unaligned(unit);
+                }
+                assert_eq!(ParseNetworkString(input, 0x40, info, &mut port, &mut bits), ERROR_SUCCESS);
+            }
+            assert_eq!(info.cast::<u32>().read_unaligned(), 3);
+            assert_eq!(info.add(4).cast::<u16>().read_unaligned(), WIN_AF_INET6);
+            assert_eq!(info.add(6).cast::<u16>().read_unaligned(), 8080u16.to_be());
+            let address = info.add(12).cast::<[u8; 16]>().read_unaligned();
+            assert_eq!(std::net::Ipv6Addr::from(address).to_string(), "2001:db8::1");
+            assert_eq!(info.add(28).cast::<u32>().read_unaligned(), 0);
+            assert_eq!((port, bits), (8080, 255));
+            assert_eq!((bytes[0], bytes[529]), (0xa5, 0xa5));
         }
     }
 
@@ -2081,6 +2343,14 @@ mod tests {
             assert_eq!(ConvertInterfaceLuidToIndex(&luid, &mut index), 0);
             assert_eq!(index, lo.index);
             assert_eq!(ConvertInterfaceLuidToGuid(&luid, &mut guid), 0);
+            let mut interface = [0i8; IF_MAX_STRING_SIZE + 1];
+            assert_eq!(if_indextoname(index, interface.as_mut_ptr()), interface.as_mut_ptr());
+            assert_eq!(if_nametoindex(interface.as_ptr()), lo.index);
+            for name in [lo.name.clone(), format!("{guid:?}"), format!("{guid:?}").to_ascii_lowercase()] {
+                let cstr = std::ffi::CString::new(name).unwrap();
+                assert_eq!(if_nametoindex(cstr.as_ptr()), lo.index);
+            }
+            assert_eq!(if_nametoindex([1i8; IF_MAX_STRING_SIZE].as_ptr()), 0);
             let mut back = 0;
             assert_eq!(ConvertInterfaceGuidToLuid(&guid, &mut back), 0);
             assert_eq!(back, luid);
@@ -2187,6 +2457,11 @@ mod tests {
                 assert_ne!(if_index, 0);
                 let name_ptr = (cur.add(0x010) as *const *const libc::c_char).read_unaligned();
                 assert!(!name_ptr.is_null());
+                let adapter_id = read_ansi_bytes_z(name_ptr.cast(), 39);
+                assert_eq!(adapter_id.len(), 38);
+                let luid = cur.add(0xe0).cast::<u64>().read_unaligned();
+                let iface = interface_by_luid(luid).unwrap();
+                assert!(adapter_id == adapter_name(&iface).as_bytes());
                 let os_idx = if_nametoindex(name_ptr);
                 assert_eq!(os_idx, if_index);
 
@@ -2228,6 +2503,15 @@ mod tests {
             assert_eq!(GetAdaptersInfo(info_buf.as_mut_ptr() as *mut c_void, &mut info_sz), ERROR_SUCCESS);
             let idx0 = (info_buf.as_ptr().add(0x1A0) as *const u32).read_unaligned();
             assert_ne!(idx0, 0);
+            let info = info_buf.as_ptr();
+            assert_eq!(info.add(8).cast::<u32>().read_unaligned(), 0);
+            assert_eq!(info.add(0x1b0).cast::<usize>().read_unaligned(), 0);
+            let mut luid = 0;
+            assert_eq!(ConvertInterfaceIndexToLuid(idx0, &mut luid), ERROR_SUCCESS);
+            let iface = interface_by_luid(luid).unwrap();
+            assert!(read_ansi_bytes_z(info.add(12), 260) == adapter_name(&iface).as_bytes());
+            assert!(read_ansi_bytes_z(info.add(0x110), 132) == iface.name.as_bytes());
+            assert_eq!(if_nametoindex(info.add(12).cast()), idx0);
 
             // GetIfTable
             let mut if_sz = 0u32;
@@ -2304,6 +2588,11 @@ mod tests {
 
     #[test]
     fn parse_darwin_rt_dump_extracts_real_gateway_vpn_and_no_fictitious_default() {
+        use crate::misc::nsi::{
+            darwin_sa_step, routes::host_v4_routes, DARWIN_AF_INET, DARWIN_AF_LINK, DARWIN_RTA_DST,
+            DARWIN_RTA_GATEWAY, DARWIN_RTA_NETMASK, DARWIN_RTF_GATEWAY, DARWIN_RTF_IFSCOPE,
+            DARWIN_RTF_REJECT, DARWIN_RTF_UP, DARWIN_RTM_VERSION, DARWIN_RT_MSGHDR_LEN,
+        };
         let make_sa_in = |ip: [u8; 4]| -> Vec<u8> {
             let mut sa = vec![0u8; 16];
             sa[0] = 16;
@@ -2321,6 +2610,7 @@ mod tests {
         let make_rt_msg = |if_index: u16, flags: i32, dst: [u8; 4], gw: Vec<u8>, mask_sa: Option<Vec<u8>>| -> Vec<u8> {
             let mut msg = vec![0u8; DARWIN_RT_MSGHDR_LEN];
             msg[2] = DARWIN_RTM_VERSION;
+            msg[3] = 4; // RTM_GET
             msg[4..6].copy_from_slice(&if_index.to_ne_bytes());
             msg[8..12].copy_from_slice(&flags.to_ne_bytes());
             let mut addrs = DARWIN_RTA_DST | DARWIN_RTA_GATEWAY;
@@ -2348,7 +2638,7 @@ mod tests {
                 name: "en0".to_string(),
                 index: 5,
                 flags: libc::IFF_UP as u32,
-                mac: [0; 8],
+                mac: [0; 32],
                 mac_len: 6,
                 if_type: IF_TYPE_ETHERNET_CSMACD,
                 mtu: 1500,
@@ -2361,7 +2651,7 @@ mod tests {
                 name: "utun3".to_string(),
                 index: 12,
                 flags: (libc::IFF_UP | libc::IFF_POINTOPOINT) as u32,
-                mac: [0; 8],
+                mac: [0; 32],
                 mac_len: 0,
                 if_type: IF_TYPE_PPP,
                 mtu: 1400,
@@ -2395,7 +2685,7 @@ mod tests {
             make_sa_in([127, 0, 0, 1]),
             Some(vec![5, 0, 0, 0, 255]),
         ));
-        let lan_rows = parse_darwin_rt_dump(&lan_only, &ifaces);
+        let lan_rows = legacy_ipv4_routes(&ifaces, host_v4_routes(&ifaces, Some(&lan_only)).unwrap());
         assert_eq!(lan_rows.len(), 1);
         assert_eq!(lan_rows[0].dest, [192, 168, 1, 0]);
         assert_eq!(lan_rows[0].mask, [255, 255, 255, 0]);
@@ -2418,7 +2708,7 @@ mod tests {
             make_sa_link(12),
             Some(vec![6, 0, 0, 0, 255, 255]), // compressed /16 netmask
         ));
-        let full_rows = parse_darwin_rt_dump(&full, &ifaces);
+        let full_rows = legacy_ipv4_routes(&ifaces, host_v4_routes(&ifaces, Some(&full)).unwrap());
         assert_eq!(full_rows.len(), 2);
         assert_eq!(full_rows[0].dest, [0, 0, 0, 0]);
         assert_eq!(full_rows[0].mask, [0, 0, 0, 0]);
@@ -2431,9 +2721,11 @@ mod tests {
         assert_eq!(full_rows[1].if_index, 12);
         assert_eq!(full_rows[1].route_type, MIB_IPROUTE_TYPE_DIRECT);
 
-        // 3. best_interface_v4_with_routes picks longest-prefix route (10.8/16 -> utun3, internet -> default en0).
-        assert_eq!(best_interface_v4_with_routes(&ifaces, &full_rows, [10, 8, 5, 9]), Some(12));
-        assert_eq!(best_interface_v4_with_routes(&ifaces, &full_rows, [8, 8, 8, 8]), Some(5));
+        // 3. Longest-prefix selection cannot invent a gateway on a disconnected LAN.
+        let select = |rows: &[ForwardRow], ip| best_ipv4_route(&ifaces, rows, ip, None).map(|r| r.if_index);
+        assert_eq!(select(&full_rows, [10, 8, 5, 9]), Some(12));
+        assert_eq!(select(&full_rows, [8, 8, 8, 8]), Some(5));
+        assert_eq!(select(&lan_rows, [8, 8, 8, 8]), None);
     }
 
     #[test]

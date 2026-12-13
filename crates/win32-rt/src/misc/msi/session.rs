@@ -187,7 +187,7 @@ pub unsafe extern "win64" fn MsiSetFeatureAttributesW(
     set_attrs(h, from_wide_opt(name), attrs)
 }
 
-fn component(default: &str, source: bool, short: bool) -> &str {
+pub(super) fn component(default: &str, source: bool, short: bool) -> &str {
     let (target, media) = default.split_once(':').unwrap_or((default, default));
     let part = if source { media } else { target };
     let (s, l) = part.split_once('|').unwrap_or((part, part));
@@ -222,7 +222,7 @@ fn source_root(db: &MsiDatabase, props: &HashMap<String, String>) -> Result<Stri
     Ok(slash(path.rsplit_once('\\').ok_or(ERROR_DIRECTORY)?.0))
 }
 
-fn resolve(session: &MsiInstall, name: &str, source: bool) -> Result<String, u32> {
+pub(super) fn resolve(session: &MsiInstall, name: &str, source: bool) -> Result<String, u32> {
     let db = session.db.lock().unwrap_or_else(|e| e.into_inner());
     let dirs = table(&db, "Directory").ok_or(ERROR_DIRECTORY)?;
     let id = dirs.col_index("Directory").ok_or(ERROR_DIRECTORY)?;
@@ -294,6 +294,7 @@ fn resolve(session: &MsiInstall, name: &str, source: bool) -> Result<String, u32
     Ok(result)
 }
 fn directory(h: MSIHANDLE, name: Option<String>, source: bool) -> Result<String, u32> {
+    set_error_record(None);
     let name = name.ok_or(ERROR_INVALID_PARAMETER)?;
     let state = msi_state().lock().unwrap_or_else(|e| e.into_inner());
     let Some(MsiObject::Install(session)) = state.handles.get(&h) else {
@@ -345,7 +346,8 @@ pub unsafe extern "win64" fn MsiGetTargetPathW(
         Err(e) => e,
     }
 }
-fn set_path(h: MSIHANDLE, name: Option<String>, path: Option<String>) -> u32 {
+pub(super) fn set_path(h: MSIHANDLE, name: Option<String>, path: Option<String>) -> u32 {
+    set_error_record(None);
     let (Some(name), Some(path)) = (name, path) else {
         return ERROR_INVALID_PARAMETER;
     };
@@ -365,8 +367,7 @@ fn set_path(h: MSIHANDLE, name: Option<String>, path: Option<String>) -> u32 {
             return ERROR_FUNCTION_FAILED;
         }
     }
-    session.properties.insert(name, slash(&path));
-    ERROR_SUCCESS
+    feature::set_target_path(session, name, slash(&path))
 }
 pub unsafe extern "win64" fn MsiSetTargetPathA(h: MSIHANDLE, name: LPCSTR, path: LPCSTR) -> u32 {
     set_path(h, from_ansi_opt(name), from_ansi_opt(path))

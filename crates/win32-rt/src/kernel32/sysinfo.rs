@@ -5,6 +5,9 @@ use crate::teb::{OS_BUILD, OS_MAJOR, OS_MINOR};
 use crate::types::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+mod pressure;
+pub(crate) use pressure::memory_notification_name;
+
 /// Synthetic x86_64 CPUID leaves (AVX2 + FMA + BMI1/2 + SSE4.2 + F16C + MOVBE + POPCNT + LZCNT + CX16)
 /// used when running natively on `aarch64` without Rosetta. Topology fields mirror the shared
 /// `process::cpu_topology()` source.
@@ -187,6 +190,48 @@ pub unsafe extern "win64" fn GetNativeSystemInfo(si: *mut SYSTEM_INFO) {
     GetSystemInfo(si);
 }
 
+// Wine 12.0-rc2 dlls/kernelbase/process.c, GetMachineTypeAttributes.
+// Copyright 1996, 1998 Alexandre Julliard. LGPL-2.1-or-later.
+// Match GetNativeSystemInfo, IsWow64Process2 and the PE loader. There is
+// no WOW64 container for 32-bit images. A SysWOW64 path by itself does
+// not make those images executable.
+pub unsafe extern "win64" fn GetMachineTypeAttributes(machine: u16, attributes: *mut u32) -> HRESULT {
+    if attributes.is_null() {
+        return E_POINTER;
+    }
+    const USER_ENABLED: u32 = 1;
+    const KERNEL_ENABLED: u32 = 2;
+    const WOW64_CONTAINER: u32 = 4;
+    const SYSTEM_SUPPORTED_PROCESSOR_ARCHITECTURES_2: u32 = 230;
+
+    let process: HANDLE = std::ptr::null_mut();
+    let mut machines = [0u32; 8];
+    let status = crate::ntdll::NtQuerySystemInformationEx(
+        SYSTEM_SUPPORTED_PROCESSOR_ARCHITECTURES_2,
+        std::ptr::addr_of!(process).cast(),
+        std::mem::size_of_val(&process) as u32,
+        machines.as_mut_ptr().cast(),
+        std::mem::size_of_val(&machines) as u32,
+        std::ptr::null_mut(),
+    );
+    if status != 0 {
+        return status | 0x1000_0000; // HRESULT_FROM_NT
+    }
+    let mut result = 0;
+    for record in machines.into_iter().take_while(|&m| m as u16 != 0) {
+        if record as u16 != machine {
+            continue;
+        }
+        // SYSTEM_SUPPORTED_PROCESSOR_ARCHITECTURES_INFORMATION stores
+        // Machine in the low WORD, followed by its mode bit fields.
+        if record & (1 << 16) != 0 { result |= KERNEL_ENABLED; }
+        if record & (1 << 17) != 0 { result |= USER_ENABLED; }
+        if record & (1 << 20) != 0 { result |= WOW64_CONTAINER; }
+    }
+    attributes.write_unaligned(result);
+    S_OK
+}
+
 #[repr(C)]
 pub struct OSVERSIONINFOEXW {
     pub dwOSVersionInfoSize: u32,
@@ -352,21 +397,35 @@ pub struct MEMORYSTATUSEX {
     pub ullAvailExtendedVirtual: u64,
 }
 
-/// Free + inactive + purgeable pages from the Mach VM statistics.
+/// Conservative headroom for callers without a failure channel.
 pub fn available_physical_memory() -> u64 {
+    try_available_physical_memory().unwrap_or(0)
+}
+
+/// Free + inactive + purgeable pages from Mach VM statistics. Win32 and
+/// NT callers can distinguish a failed query from zero available memory.
+pub(crate) fn try_available_physical_memory() -> Option<u64> {
     extern "C" {
+        static mach_task_self_: libc::mach_port_t;
         fn mach_host_self() -> libc::mach_port_t;
+        fn mach_port_deallocate(task: libc::mach_port_t, name: libc::mach_port_t) -> i32;
     }
     unsafe {
         let mut stats: libc::vm_statistics64 = std::mem::zeroed();
-        let mut count = (std::mem::size_of::<libc::vm_statistics64>() / std::mem::size_of::<libc::integer_t>()) as u32;
+        let word = std::mem::size_of::<libc::integer_t>();
+        let mut count = (std::mem::size_of::<libc::vm_statistics64>() / word) as u32;
         let host = mach_host_self();
-        let rc = libc::host_statistics64(host, libc::HOST_VM_INFO64, &mut stats as *mut _ as *mut libc::integer_t, &mut count);
-        if rc != 0 {
-            return crate::process::physical_memory() / 2;
+        let rc = libc::host_statistics64(
+            host, libc::HOST_VM_INFO64, (&mut stats as *mut libc::vm_statistics64).cast(), &mut count,
+        );
+        mach_port_deallocate(mach_task_self_, host);
+        let required = std::mem::offset_of!(libc::vm_statistics64, purgeable_count) + word;
+        if rc != libc::KERN_SUCCESS || count as usize * word < required {
+            return None;
         }
-        let page = libc::sysconf(libc::_SC_PAGESIZE) as u64;
-        (stats.free_count as u64 + stats.inactive_count as u64 + stats.purgeable_count as u64) * page
+        let page = libc::sysconf(libc::_SC_PAGESIZE);
+        let pages = u64::from(stats.free_count) + u64::from(stats.inactive_count) + u64::from(stats.purgeable_count);
+        pages.checked_mul(u64::try_from(page).ok().filter(|&size| size != 0)?)
     }
 }
 
@@ -416,6 +475,31 @@ fn compute_ios_memory_status(reported_total: u64, phys_footprint: u64, proc_avai
     (avail, load)
 }
 
+// The notification sampler also needs the actual available byte count, before
+// any compatibility floor, without setting LastError on a host worker thread.
+struct AvailableMemory {
+    bytes: u64,
+    process_limited: bool,
+}
+
+fn measure_available_memory() -> Option<AvailableMemory> {
+    if let Some(bytes) = crate::d3d12::mtl::available_headroom_bytes() {
+        Some(AvailableMemory { bytes, process_limited: true })
+    } else {
+        try_available_physical_memory().map(|bytes| AvailableMemory { bytes, process_limited: false })
+    }
+}
+
+pub unsafe extern "win64" fn CreateMemoryResourceNotification(kind: u32) -> HANDLE {
+    match pressure::create(kind) {
+        Ok(handle) => handle,
+        Err(error) => {
+            crate::teb::set_last_error(error);
+            NULL
+        }
+    }
+}
+
 pub unsafe extern "win64" fn GlobalMemoryStatusEx(m: *mut MEMORYSTATUSEX) -> BOOL {
     let size = std::mem::size_of::<MEMORYSTATUSEX>();
     if m.is_null() || m.cast::<u32>().read_unaligned() as usize != size {
@@ -425,9 +509,17 @@ pub unsafe extern "win64" fn GlobalMemoryStatusEx(m: *mut MEMORYSTATUSEX) -> BOO
     let mut status: MEMORYSTATUSEX = std::mem::zeroed();
     status.dwLength = size as u32;
     let (total, floored) = reported_physical_memory();
-    if let Some(proc_avail) = crate::d3d12::mtl::available_headroom_bytes() {
+    if total == 0 {
+        crate::teb::set_last_error(err::ERROR_GEN_FAILURE);
+        return FALSE;
+    }
+    let Some(measured) = measure_available_memory() else {
+        crate::teb::set_last_error(err::ERROR_GEN_FAILURE);
+        return FALSE;
+    };
+    if measured.process_limited {
         let fp = crate::d3d12::mtl::process_phys_footprint();
-        let (avail, load) = compute_ios_memory_status(total, fp, proc_avail);
+        let (avail, load) = compute_ios_memory_status(total, fp, measured.bytes);
         status.dwMemoryLoad = load;
         status.ullTotalPhys = total;
         status.ullAvailPhys = avail;
@@ -436,16 +528,12 @@ pub unsafe extern "win64" fn GlobalMemoryStatusEx(m: *mut MEMORYSTATUSEX) -> BOO
         status.ullTotalPageFile = total;
         status.ullAvailPageFile = avail;
     } else {
-        let avail = if floored {
-            available_physical_memory().max(total / 2).min(total)
-        } else {
-            available_physical_memory().min(total)
-        };
-        status.dwMemoryLoad = if total > 0 { (100 - avail * 100 / total) as u32 } else { 0 };
+        let avail = if floored { measured.bytes.max(total / 2) } else { measured.bytes }.min(total);
+        status.dwMemoryLoad = 100 - (u128::from(avail) * 100 / u128::from(total)) as u32;
         status.ullTotalPhys = total;
         status.ullAvailPhys = avail;
-        status.ullTotalPageFile = total * 2;
-        status.ullAvailPageFile = avail + total;
+        status.ullTotalPageFile = total.saturating_mul(2);
+        status.ullAvailPageFile = avail.saturating_add(total);
     }
     status.ullTotalVirtual = 0x7FFF_FFFE_0000;
     status.ullAvailVirtual = 0x7FF0_0000_0000;
@@ -473,7 +561,9 @@ pub unsafe extern "win64" fn GlobalMemoryStatus(m: *mut MEMORYSTATUS) {
     }
     let mut ex: MEMORYSTATUSEX = std::mem::zeroed();
     ex.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
-    let _ = GlobalMemoryStatusEx(&mut ex);
+    if GlobalMemoryStatusEx(&mut ex) == FALSE {
+        return;
+    }
     let status = MEMORYSTATUS {
         dwLength: std::mem::size_of::<MEMORYSTATUS>() as u32,
         dwMemoryLoad: ex.dwMemoryLoad,
@@ -487,9 +577,18 @@ pub unsafe extern "win64" fn GlobalMemoryStatus(m: *mut MEMORYSTATUS) {
     m.write_unaligned(status);
 }
 
+// Wine 12.0-rc2 dlls/kernelbase/memory.c and dlls/kernel32/tests/heap.c.
+// Copyright 1997 Alexandre Julliard. LGPL-2.1-or-later.
 pub unsafe extern "win64" fn GetPhysicallyInstalledSystemMemory(kb: *mut u64) -> BOOL {
+    if kb.is_null() {
+        return invalid_parameter();
+    }
     let (total, _) = reported_physical_memory();
-    *kb = total / 1024;
+    if total == 0 {
+        crate::teb::set_last_error(err::ERROR_GEN_FAILURE);
+        return FALSE;
+    }
+    kb.write_unaligned(total / 1024);
     TRUE
 }
 
@@ -647,7 +746,7 @@ fn write_group_affinity(p: *mut u8, mask: usize) {
 }
 
 /// Builds the GetLogicalProcessorInformationEx buffer for `relation`.
-fn build_lpi_ex(relation: u32) -> Vec<u8> {
+pub(crate) fn build_lpi_ex(relation: u32) -> Vec<u8> {
     let topo = crate::process::cpu_topology();
     let n = topo.guest_logical as usize;
     let pcores = topo.guest_p_cores as usize;
@@ -723,19 +822,30 @@ fn build_lpi_ex(relation: u32) -> Vec<u8> {
     out
 }
 
+// Wine 12.0-rc2 dlls/kernelbase/memory.c. Copyright 1997 Alexandre
+// Julliard. LGPL-2.1-or-later. The NT path also handles partial records.
 pub unsafe extern "win64" fn GetLogicalProcessorInformationEx(relation: u32, buf: *mut u8, len: *mut u32) -> BOOL {
-    if len.is_null() || !matches!(relation, 0..=4 | 0xffff) {
-        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
+    if len.is_null() {
+        return invalid_parameter();
+    }
+    const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX: u32 = 107;
+    let status = crate::ntdll::NtQuerySystemInformationEx(
+        SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX,
+        std::ptr::addr_of!(relation).cast(),
+        std::mem::size_of_val(&relation) as u32,
+        buf,
+        len.read_unaligned(),
+        len,
+    );
+    if status < 0 {
+        let status = if status == crate::ntdll::STATUS_INFO_LENGTH_MISMATCH {
+            crate::ntdll::STATUS_BUFFER_TOO_SMALL
+        } else {
+            status
+        };
+        crate::teb::set_last_error(crate::ntdll::RtlNtStatusToDosError(status));
         return FALSE;
     }
-    let data = build_lpi_ex(relation);
-    if buf.is_null() || (len.read_unaligned() as usize) < data.len() {
-        len.write_unaligned(data.len() as u32);
-        crate::teb::set_last_error(err::ERROR_INSUFFICIENT_BUFFER);
-        return FALSE;
-    }
-    std::ptr::copy_nonoverlapping(data.as_ptr(), buf, data.len());
-    len.write_unaligned(data.len() as u32);
     TRUE
 }
 
@@ -805,6 +915,32 @@ fn invalid_parameter() -> BOOL {
     FALSE
 }
 
+// All guest processors fit in group 0, including after a job or process
+// affinity restriction. GroupCount is measured in USHORT entries.
+pub unsafe extern "win64" fn GetProcessGroupAffinity(
+    process: HANDLE,
+    count: *mut u16,
+    groups: *mut u16,
+) -> BOOL {
+    if !super::process::local_process_query(process) {
+        return FALSE;
+    }
+    if count.is_null() {
+        return invalid_parameter();
+    }
+    if count.read_unaligned() == 0 {
+        count.write_unaligned(1);
+        crate::teb::set_last_error(err::ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+    if groups.is_null() {
+        return invalid_parameter();
+    }
+    groups.write_unaligned(0);
+    count.write_unaligned(1);
+    TRUE
+}
+
 pub unsafe extern "win64" fn GetNumaHighestNodeNumber(n: *mut u32) -> BOOL {
     if n.is_null() {
         return invalid_parameter();
@@ -855,6 +991,31 @@ pub unsafe extern "win64" fn GetNumaProcessorNodeEx(proc_num: *const u8, node_nu
     TRUE
 }
 
+// The guest has one unified memory domain (proximity ID 0), corresponding
+// to the sole node in GetLogicalProcessorInformationEx. A proximity ID is
+// a full ULONG even on the original, byte-sized node API.
+pub unsafe extern "win64" fn GetNumaProximityNodeEx(proximity: u32, node: *mut u16) -> BOOL {
+    if node.is_null() {
+        return invalid_parameter();
+    }
+    if proximity != 0 {
+        node.write_unaligned(u16::MAX);
+        return invalid_parameter();
+    }
+    node.write_unaligned(0);
+    TRUE
+}
+
+pub unsafe extern "win64" fn GetNumaProximityNode(proximity: u32, node: *mut u8) -> BOOL {
+    if node.is_null() {
+        return invalid_parameter();
+    }
+    let mut result = u16::MAX;
+    let ok = GetNumaProximityNodeEx(proximity, &mut result);
+    node.write(result as u8);
+    ok
+}
+
 pub unsafe extern "win64" fn GetNumaAvailableMemoryNode(node: u8, bytes: *mut u64) -> BOOL {
     GetNumaAvailableMemoryNodeEx(node.into(), bytes)
 }
@@ -881,7 +1042,13 @@ pub unsafe extern "win64" fn GetSystemCpuSetInformation(
     process: HANDLE,
     flags: u32,
 ) -> BOOL {
-    if ret_len.is_null() || flags != 0 {
+    if ret_len.is_null() {
+        return invalid_parameter();
+    }
+    // Wine 12.0-rc2 dlls/kernelbase/memory.c initializes the return length
+    // before the NT query. A bad process or invalid buffer leaves it zero.
+    ret_len.write_unaligned(0);
+    if flags != 0 {
         return invalid_parameter();
     }
     if !process.is_null() && !super::process::local_process_query(process) {
@@ -890,11 +1057,16 @@ pub unsafe extern "win64" fn GetSystemCpuSetInformation(
     let n = crate::process::num_cpus();
     let (pcores, _) = core_classes();
     let need = n * 32;
-    ret_len.write_unaligned(need);
-    if info.is_null() || buf_len < need {
+    if buf_len < need {
+        ret_len.write_unaligned(need);
         crate::teb::set_last_error(err::ERROR_INSUFFICIENT_BUFFER);
         return FALSE;
     }
+    if info.is_null() {
+        crate::teb::set_last_error(err::ERROR_NOACCESS);
+        return FALSE;
+    }
+    ret_len.write_unaligned(need);
     std::ptr::write_bytes(info, 0, need as usize);
     for i in 0..n {
         let p = info.add((i * 32) as usize);
@@ -1105,6 +1277,49 @@ pub unsafe extern "win64" fn GetSystemDEPPolicy() -> u32 {
     2 // DEPPolicyOptIn, matching NXSupportPolicy in teb::init_kuser_shared_data.
 }
 
+// Wine 12.0-rc2 dlls/kernel32/process.c, GetProcessDEPPolicy.
+// Copyright 1996, 1998 Alexandre Julliard. LGPL-2.1-or-later.
+// The Microsoft WinBase documentation limits this call to 32-bit
+// processes. Wine's kernel32 wrapper reads ProcessExecuteFlags even on
+// AMD64, where dlls/ntdll/unix/process.c returns the permanent NX policy.
+// Match that Wine behavior only for a verified current-process handle.
+pub unsafe extern "win64" fn GetProcessDEPPolicy(
+    process: HANDLE,
+    flags: *mut u32,
+    permanent: *mut BOOL,
+) -> BOOL {
+    if !super::process::local_process_query(process) {
+        return FALSE;
+    }
+    const MEM_EXECUTE_OPTION_DISABLE: u32 = 0x01;
+    const MEM_EXECUTE_OPTION_DISABLE_THUNK_EMULATION: u32 = 0x04;
+    const MEM_EXECUTE_OPTION_PERMANENT: u32 = 0x08;
+    const PROCESS_DEP_ENABLE: u32 = 1;
+    const PROCESS_DEP_DISABLE_ATL_THUNK_EMULATION: u32 = 2;
+    let mut execute = 0u32;
+    let status = crate::ntdll::NtQueryInformationProcess(
+        process, 34, (&mut execute as *mut u32).cast(), 4, std::ptr::null_mut(),
+    );
+    if status < 0 {
+        crate::teb::set_last_error(crate::ntdll::RtlNtStatusToDosError(status));
+        return FALSE;
+    }
+    if !flags.is_null() {
+        let mut policy = 0;
+        if execute & MEM_EXECUTE_OPTION_DISABLE != 0 {
+            policy |= PROCESS_DEP_ENABLE;
+        }
+        if execute & MEM_EXECUTE_OPTION_DISABLE_THUNK_EMULATION != 0 {
+            policy |= PROCESS_DEP_DISABLE_ATL_THUNK_EMULATION;
+        }
+        flags.write_unaligned(policy);
+    }
+    if !permanent.is_null() {
+        permanent.write_unaligned((execute & MEM_EXECUTE_OPTION_PERMANENT != 0) as BOOL);
+    }
+    TRUE
+}
+
 pub unsafe extern "win64" fn GetFirmwareType(firmware_type: *mut u32) -> BOOL {
     if firmware_type.is_null() {
         return invalid_parameter();
@@ -1130,14 +1345,11 @@ pub unsafe extern "win64" fn EnumSystemFirmwareTables(provider: u32, buffer: *mu
 }
 
 pub unsafe extern "win64" fn GetEnabledXStateFeatures() -> u64 {
-    0x7 // XSTATE_MASK_LEGACY (FPU + SSE) | XSTATE_MASK_AVX (matches CPUID/XCR0)
+    super::memory::context::ENABLED_FEATURES
 }
 
-pub unsafe extern "win64" fn GetXStateFeaturesMask(_context: *const u8, feature_mask: *mut u64) -> BOOL {
-    if !feature_mask.is_null() {
-        *feature_mask = 0x7;
-    }
-    TRUE
+pub unsafe extern "win64" fn GetXStateFeaturesMask(context: *const u8, feature_mask: *mut u64) -> BOOL {
+    super::memory::get_xstate_features_mask(context, feature_mask)
 }
 
 pub unsafe extern "win64" fn GetLargePageMinimum() -> usize {
@@ -1357,6 +1569,46 @@ mod tests {
     }
 
     #[test]
+    fn logical_processor_short_buffer_contains_only_complete_records() {
+        unsafe {
+            let expected = build_lpi_ex(0xffff);
+            let mut bytes = [0xabu8; 58];
+            let out = bytes.as_mut_ptr().add(1);
+            let size = bytes.as_mut_ptr().add(53).cast::<u32>();
+            size.write_unaligned(50);
+            assert_eq!(GetLogicalProcessorInformationEx(0xffff, out, size), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INSUFFICIENT_BUFFER);
+            assert_eq!(size.read_unaligned() as usize, expected.len());
+            assert_eq!(&bytes[1..49], &expected[..48]);
+            assert_eq!(&bytes[49..53], &[0xab; 4]);
+            assert_eq!((bytes[0], bytes[57]), (0xab, 0xab));
+            assert_eq!(GetLogicalProcessorInformationEx(0xffff, std::ptr::null_mut(), size), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_NOACCESS);
+        }
+    }
+
+    #[test]
+    fn cpu_set_lengths_distinguish_probes_from_bad_handles_and_missing_storage() {
+        unsafe {
+            let mut raw = [0xabu8; 6];
+            let size = raw.as_mut_ptr().add(1).cast::<u32>();
+            let process = crate::handles::CURRENT_PROCESS;
+            let null = std::ptr::null_mut();
+            assert_eq!(GetSystemCpuSetInformation(null, u32::MAX, size, process, 0), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_NOACCESS);
+            assert_eq!(size.read_unaligned(), 0);
+            size.write_unaligned(u32::MAX);
+            assert_eq!(GetSystemCpuSetInformation(null, 0, size, crate::handles::CURRENT_THREAD, 0), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_HANDLE);
+            assert_eq!(size.read_unaligned(), 0);
+            assert_eq!(GetSystemCpuSetInformation(null, 0, size, process, 0), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INSUFFICIENT_BUFFER);
+            assert_eq!(size.read_unaligned(), crate::process::num_cpus() * 32);
+            assert_eq!((raw[0], raw[5]), (0xab, 0xab));
+        }
+    }
+
+    #[test]
     fn cpu_set_ids_and_masks_round_trip_and_clear_independently() {
         unsafe {
             let p = crate::handles::CURRENT_PROCESS;
@@ -1407,6 +1659,98 @@ mod tests {
             assert_eq!(select_default_cpus(p, Some(old_default)), TRUE);
             assert_eq!(select_thread_cpus(t, Some(old_thread)), TRUE);
             assert_eq!((bytes[0], bytes[17], bytes[25], bytes[33]), (0xa5, 0xa5, 0xa5, 0xa5));
+        }
+    }
+
+    #[test]
+    fn machine_attributes_and_dep_query_the_x64_guest() {
+        use pe_image::consts::{IMAGE_FILE_MACHINE_AMD64, IMAGE_FILE_MACHINE_ARM64, IMAGE_FILE_MACHINE_I386};
+        unsafe {
+            let process = crate::handles::CURRENT_PROCESS;
+            let mut raw = [0xa5u8; 12];
+            let flags = raw.as_mut_ptr().add(1).cast::<u32>();
+            let permanent = raw.as_mut_ptr().add(7).cast::<BOOL>();
+            crate::teb::set_last_error(0x1234);
+            for (machine, expected) in [
+                (IMAGE_FILE_MACHINE_AMD64, 3), (IMAGE_FILE_MACHINE_I386, 0),
+                (IMAGE_FILE_MACHINE_ARM64, 0), (0, 0), (u16::MAX, 0),
+            ] {
+                assert_eq!(GetMachineTypeAttributes(machine, flags), S_OK);
+                assert_eq!(flags.read_unaligned(), expected);
+            }
+            assert_eq!(GetMachineTypeAttributes(0, std::ptr::null_mut()), E_POINTER);
+            assert_eq!(GetProcessDEPPolicy(process, flags, permanent), TRUE);
+            assert_eq!((flags.read_unaligned(), permanent.read_unaligned()), (3, TRUE));
+            assert_eq!(GetProcessDEPPolicy(process, std::ptr::null_mut(), permanent), TRUE);
+            assert_eq!(GetProcessDEPPolicy(process, flags, std::ptr::null_mut()), TRUE);
+            assert_eq!(crate::teb::last_error(), 0x1234);
+            assert_eq!((raw[0], raw[5], raw[6], raw[11]), (0xa5, 0xa5, 0xa5, 0xa5));
+            flags.write_unaligned(0x1234);
+            permanent.write_unaligned(0x5678);
+            for invalid in [std::ptr::null_mut(), crate::handles::CURRENT_THREAD, 0xdead_beefusize as HANDLE] {
+                assert_eq!(GetProcessDEPPolicy(invalid, flags, permanent), FALSE);
+                assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_HANDLE);
+                assert_eq!((flags.read_unaligned(), permanent.read_unaligned()), (0x1234, 0x5678));
+            }
+        }
+    }
+
+    #[test]
+    fn group_affinity_and_proximity_respect_output_widths() {
+        unsafe {
+            let process = crate::handles::CURRENT_PROCESS;
+            let mut raw = [0xabu8; 8];
+            let count = raw.as_mut_ptr().add(1).cast::<u16>();
+            let group = raw.as_mut_ptr().add(5).cast::<u16>();
+            count.write_unaligned(0);
+            assert_eq!(GetProcessGroupAffinity(process, count, std::ptr::null_mut()), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INSUFFICIENT_BUFFER);
+            assert_eq!(count.read_unaligned(), 1);
+            count.write_unaligned(2);
+            assert_eq!(GetProcessGroupAffinity(crate::handles::CURRENT_THREAD, count, group), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_HANDLE);
+            assert_eq!(GetProcessGroupAffinity(process, std::ptr::null_mut(), group), FALSE);
+            assert_eq!(GetProcessGroupAffinity(process, count, std::ptr::null_mut()), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+            assert_eq!((count.read_unaligned(), group.read_unaligned()), (2, 0xabab));
+            crate::teb::set_last_error(0x1234);
+            assert_eq!(GetProcessGroupAffinity(process, count, group), TRUE);
+            assert_eq!((count.read_unaligned(), group.read_unaligned()), (1, 0));
+            assert_eq!(GetNumaProximityNode(0, count.cast()), TRUE);
+            assert_eq!(GetNumaProximityNodeEx(0, group), TRUE);
+            assert_eq!(crate::teb::last_error(), 0x1234);
+            assert_eq!((count.read_unaligned(), group.read_unaligned()), (0, 0));
+            assert_eq!(GetNumaProximityNode(0x10000, count.cast()), FALSE);
+            assert_eq!(GetNumaProximityNodeEx(0x10000, group), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+            assert_eq!((count.read_unaligned(), group.read_unaligned()), (0xff, 0xffff));
+            assert_eq!(GetNumaProximityNodeEx(0, std::ptr::null_mut()), FALSE);
+            assert_eq!(GetNumaProximityNode(0, std::ptr::null_mut()), FALSE);
+            assert_eq!((raw[0], raw[3], raw[4], raw[7]), (0xab, 0xab, 0xab, 0xab));
+        }
+    }
+
+    #[test]
+    fn system_information_exports_resolve_to_the_right_entry_points() {
+        let notification: unsafe extern "win64" fn(u32) -> HANDLE = CreateMemoryResourceNotification;
+        let machine: unsafe extern "win64" fn(u16, *mut u32) -> HRESULT = GetMachineTypeAttributes;
+        let affinity: unsafe extern "win64" fn(HANDLE, *mut u16, *mut u16) -> BOOL = GetProcessGroupAffinity;
+        let node: unsafe extern "win64" fn(u32, *mut u8) -> BOOL = GetNumaProximityNode;
+        let node_ex: unsafe extern "win64" fn(u32, *mut u16) -> BOOL = GetNumaProximityNodeEx;
+        let dep: unsafe extern "win64" fn(HANDLE, *mut u32, *mut BOOL) -> BOOL = GetProcessDEPPolicy;
+        for (name, address) in [
+            ("CreateMemoryResourceNotification", notification as *const ()),
+            ("GetMachineTypeAttributes", machine as *const ()),
+            ("GetProcessGroupAffinity", affinity as *const ()),
+            ("GetNumaProximityNode", node as *const ()),
+            ("GetNumaProximityNodeEx", node_ex as *const ()),
+            ("GetProcessDEPPolicy", dep as *const ()),
+        ] {
+            assert_eq!(crate::lookup("kernel32.dll", name), Some(address), "{name}");
+            if matches!(name, "CreateMemoryResourceNotification" | "GetMachineTypeAttributes"
+                | "GetProcessGroupAffinity" | "GetNumaProximityNodeEx") {
+                assert_eq!(crate::lookup("kernelbase.dll", name), Some(address), "{name}");
+            }
         }
     }
 
@@ -1549,6 +1893,22 @@ mod tests {
             assert_eq!(count, n);
             assert_eq!(p_seen, topo.guest_p_cores);
             assert_eq!(mask, si.dwActiveProcessorMask);
+        }
+    }
+
+    #[test]
+    fn installed_memory_is_reported_in_kilobytes_and_checks_the_output() {
+        unsafe {
+            let mut raw = [0xabu8; 10];
+            let installed = raw.as_mut_ptr().add(1).cast::<u64>();
+            assert_eq!(GetPhysicallyInstalledSystemMemory(std::ptr::null_mut()), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+            let mut status: MEMORYSTATUSEX = std::mem::zeroed();
+            status.dwLength = std::mem::size_of_val(&status) as u32;
+            assert_eq!(GlobalMemoryStatusEx(&mut status), TRUE);
+            assert_eq!(GetPhysicallyInstalledSystemMemory(installed), TRUE);
+            assert_eq!(installed.read_unaligned(), status.ullTotalPhys / 1024);
+            assert_eq!((raw[0], raw[9]), (0xab, 0xab));
         }
     }
 

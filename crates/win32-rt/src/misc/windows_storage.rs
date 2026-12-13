@@ -2487,48 +2487,15 @@ pub unsafe extern "win64" fn DllUnregisterServer() -> HRESULT {
 }
 
 // Remaining windows.storage.spec Win32 exports not already in shell32.rs
-static NEXT_SHCN_ID: AtomicU32 = AtomicU32::new(1);
-
-pub unsafe extern "win64" fn SHChangeNotifyRegister(
-    _hwnd: HWND,
-    _sources: i32,
-    _events: i32,
-    _msg: u32,
-    _c_entries: i32,
-    _entries: *const c_void,
-) -> u32 {
-    NEXT_SHCN_ID.fetch_add(1, Ordering::Relaxed)
-}
-
-pub unsafe extern "win64" fn SHChangeNotifyDeregister(id: u32) -> BOOL {
-    (id != 0) as BOOL
-}
-
-pub unsafe extern "win64" fn SHChangeNotification_Lock(
-    _h_change: HANDLE,
-    _proc_id: u32,
-    pppidl: *mut *mut *mut u8,
-    pl_event: *mut i32,
-) -> HANDLE {
-    if !pppidl.is_null() {
-        std::ptr::write_unaligned(pppidl, std::ptr::null_mut());
-    }
-    if !pl_event.is_null() {
-        std::ptr::write_unaligned(pl_event, 0);
-    }
-    std::ptr::null_mut()
-}
-
-pub unsafe extern "win64" fn SHChangeNotification_Unlock(_h_lock: HANDLE) -> BOOL {
-    TRUE
-}
+pub use shell32::{
+    SHChangeNotification_Lock, SHChangeNotification_Unlock,
+    SHChangeNotifyDeregister, SHChangeNotifyRegister, SHGetSetSettings, SHRestricted,
+};
+// @exports SHChangeNotification_Lock SHChangeNotification_Unlock
+// @exports SHChangeNotifyDeregister SHChangeNotifyRegister SHGetSetSettings SHRestricted
 
 pub unsafe extern "win64" fn IsLFNDriveW(path: LPCWSTR) -> BOOL {
     shell32::IsLFNDriveW(path)
-}
-
-pub unsafe extern "win64" fn SHRestricted(_rest: u32) -> u32 {
-    0
 }
 
 pub unsafe extern "win64" fn SHFlushSFCache() {}
@@ -2628,7 +2595,7 @@ pub unsafe extern "win64" fn PathCleanupSpec(dir: LPCWSTR, spec: LPWSTR) -> i32 
 
 // The first collision receives " (2)" before the last extension. A suffix
 // that will not fit fails without truncating or overwriting the caller's name.
-fn unique_shell_name(
+pub(crate) fn unique_shell_name(
     original: &[u16],
     extension: usize,
     cap: usize,
@@ -2710,7 +2677,6 @@ pub unsafe extern "win64" fn ILIsParent(
 pub unsafe extern "win64" fn ILSaveToStream(pstm: *mut c_void, pidl: *const u8) -> HRESULT {
     shell32::ILSaveToStream(pstm, pidl)
 }
-pub unsafe extern "win64" fn SHGetSetSettings(_lpss: *mut c_void, _dw_mask: u32, _b_set: BOOL) {}
 pub unsafe extern "win64" fn SHCreateStdEnumFmtEtc(
     cfmt: u32,
     afmt: *const c_void,
@@ -2721,64 +2687,36 @@ pub unsafe extern "win64" fn SHCreateStdEnumFmtEtc(
 pub unsafe extern "win64" fn SHFindFiles(_pidl_root: *const u8, _pidl_saved: *const u8) -> BOOL {
     FALSE
 }
-pub unsafe extern "win64" fn SHAssocEnumHandlers(
-    _ext: LPCWSTR,
-    _filter: u32,
-    ppenum: *mut *mut c_void,
-) -> HRESULT {
-    write_null_out(ppenum);
-    E_NOTIMPL
-}
-pub unsafe extern "win64" fn SHAssocEnumHandlersForProtocolByApplication(
-    _proto: LPCWSTR,
-    _riid: *const u8,
-    ppenum: *mut *mut c_void,
-) -> HRESULT {
-    write_null_out(ppenum);
-    E_NOTIMPL
-}
+pub use shell32::{SHAssocEnumHandlers, SHAssocEnumHandlersForProtocolByApplication};
+// @exports SHAssocEnumHandlers SHAssocEnumHandlersForProtocolByApplication
 pub unsafe extern "win64" fn SHBindToFolderIDListParent(
-    _psf_root: *mut c_void,
-    _pidl: *const u8,
-    _riid: *const u8,
+    psf_root: *mut c_void,
+    pidl: *const u8,
+    riid: *const u8,
     ppv: *mut *mut c_void,
     ppidl_last: *mut *const u8,
 ) -> HRESULT {
-    write_null_out(ppv);
-    if !ppidl_last.is_null() {
-        std::ptr::write_unaligned(ppidl_last, std::ptr::null());
-    }
-    E_NOTIMPL
+    shell32::SHBindToFolderIDListParent(psf_root, pidl, riid, ppv, ppidl_last)
 }
 pub unsafe extern "win64" fn SHBindToObject(
-    _psf: *mut c_void,
-    _pidl: *const u8,
-    _pbc: *mut c_void,
-    _riid: *const u8,
+    psf: *mut c_void,
+    pidl: *const u8,
+    pbc: *mut c_void,
+    riid: *const u8,
     ppv: *mut *mut c_void,
 ) -> HRESULT {
-    write_null_out(ppv);
-    E_NOTIMPL
+    shell32::SHBindToObject(psf, pidl, pbc, riid, ppv)
 }
 pub unsafe extern "win64" fn SHBindToParent(
-    _pidl: *const u8,
-    _riid: *const u8,
+    pidl: *const u8,
+    riid: *const u8,
     ppv: *mut *mut c_void,
     ppidl_last: *mut *const u8,
 ) -> HRESULT {
-    write_null_out(ppv);
-    if !ppidl_last.is_null() {
-        std::ptr::write_unaligned(ppidl_last, std::ptr::null());
-    }
-    E_NOTIMPL
+    shell32::SHBindToParent(pidl, riid, ppv, ppidl_last)
 }
-pub unsafe extern "win64" fn SHCreateAssociationRegistration(
-    _riid: *const u8,
-    ppv: *mut *mut c_void,
-) -> HRESULT {
-    write_null_out(ppv);
-    E_NOTIMPL
-}
+pub use shell32::SHCreateAssociationRegistration;
+// @exports SHCreateAssociationRegistration
 pub unsafe extern "win64" fn SHCreateDataObject(
     pidl_folder: *const u8,
     cidl: u32,
@@ -2829,8 +2767,7 @@ pub unsafe extern "win64" fn SHCreateShellItemArrayFromShellItem(
     shell32::SHCreateShellItemArrayFromShellItem(psi, riid, ppv)
 }
 pub unsafe extern "win64" fn SHGetDesktopFolder(ppshf: *mut *mut c_void) -> HRESULT {
-    write_null_out(ppshf);
-    E_NOTIMPL
+    shell32::SHGetDesktopFolder(ppshf)
 }
 pub unsafe extern "win64" fn SHGetInstanceExplorer(ppunk: *mut *mut c_void) -> HRESULT {
     super::shcore::GetProcessReference(ppunk)
@@ -2852,30 +2789,29 @@ pub unsafe extern "win64" fn SHGetStockIconInfo(
 pub unsafe extern "win64" fn SHHandleUpdateImage(_pidl_extra: *const u8) -> i32 {
     -1
 }
-pub unsafe extern "win64" fn SHOpenFolderAndSelectItems(
-    _pidl_folder: *const u8,
-    _cidl: u32,
-    _apidl: *const *const u8,
-    _flags: u32,
+pub use shell32::SHOpenFolderAndSelectItems;
+// @exports SHOpenFolderAndSelectItems
+pub use shell32::SHSetLocalizedName;
+// @exports SHSetLocalizedName
+
+// Windows SDK ShObjIdl_core.h declares IShellItem*, REFPROPERTYKEY,
+// PROPVARIANT*. The temporary store is owned by that item.
+pub unsafe extern "win64" fn SHGetTemporaryPropertyForItem(
+    item: *mut c_void,
+    key: *const u8,
+    value: *mut c_void,
 ) -> HRESULT {
-    E_NOTIMPL
-}
-pub unsafe extern "win64" fn SHSetLocalizedName(
-    _psz_path: LPCWSTR,
-    _psz_res_module: LPCWSTR,
-    _ids_res: i32,
-) -> HRESULT {
-    S_OK
+    shell32::get_temporary_property_for_item(item, key, value.cast())
 }
 pub unsafe extern "win64" fn SHSetTemporaryPropertyForItem(
-    _psi: *mut c_void,
-    _propkey: *const u8,
-    _propvar: *const c_void,
+    item: *mut c_void,
+    key: *const u8,
+    value: *const c_void,
 ) -> HRESULT {
-    E_NOTIMPL
+    shell32::SHSetTemporaryPropertyForItem(item, key, value.cast())
 }
-pub unsafe extern "win64" fn SHUpdateImageA(_hash: LPCSTR, _idx: i32, _flags: u32, _img: i32) {}
-pub unsafe extern "win64" fn SHUpdateImageW(_hash: LPCWSTR, _idx: i32, _flags: u32, _img: i32) {}
+pub use shell32::{SHUpdateImageA, SHUpdateImageW};
+// @exports SHUpdateImageA SHUpdateImageW
 
 #[cfg(test)]
 mod tests {

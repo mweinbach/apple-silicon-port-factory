@@ -368,7 +368,7 @@ fn catalog_source_errors<'a>(
             let src = fs::read_to_string(base.with_extension("rs"))
                 .or_else(|_| fs::read_to_string(base.join("mod.rs")))
                 .unwrap_or_default();
-            catalog_rust_items(src.split("#[cfg(test)]").next().unwrap_or(""))
+            catalog_rust_items(src.split("#[cfg(test)]").next().unwrap_or(""), &base)
         });
         let name = &path["win32_rt::".len() + module.len() + 2..];
         if !identifiers.contains(name) {
@@ -659,6 +659,36 @@ mod tests {
             "EXTRA_EXPORTS[missing]",
         ] {
             assert!(errors.iter().any(|e| e.contains(missing)));
+        }
+    }
+
+    #[test]
+    fn catalog_checks_data_and_only_declared_child_reexports() {
+        let tmp = make_temp_db_dir("glob");
+        let dir = tmp.path().join("crates/win32-rt/src/example");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("mod.rs"), r#"
+mod child;
+pub use child::*;
+pub use missing::*;
+pub(crate) use self::internal as Bridge;
+pub(crate) const POINTER: *const () = std::ptr::null();
+// @exports Invented
+"#).unwrap();
+        fs::write(dir.join("child.rs"), r#"
+pub unsafe extern "win64" fn Public() {}
+pub use crate::provider::{Target as Alias, Other};
+fn Private() {}
+#[cfg(test)]
+pub fn TestOnly() {}
+"#).unwrap();
+        fs::write(dir.join("missing.rs"), "pub fn NotDeclared() {}").unwrap();
+        let paths = ["Public", "Bridge", "POINTER", "Alias", "Other", "Target", "Private",
+                     "TestOnly", "Invented", "NotDeclared"].map(|n| format!("win32_rt::example::{n}"));
+        let errors = catalog_source_errors(tmp.path(), std::iter::empty(), paths.iter().map(String::as_str));
+        assert_eq!(errors.len(), 5, "{errors:?}");
+        for name in ["Target", "Private", "TestOnly", "Invented", "NotDeclared"] {
+            assert!(errors.iter().any(|error| error.ends_with(name)), "{errors:?}");
         }
     }
 

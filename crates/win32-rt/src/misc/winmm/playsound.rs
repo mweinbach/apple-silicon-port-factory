@@ -632,10 +632,9 @@ mod tests {
     fn virtual_files_and_registry_aliases_use_the_ansi_and_wide_exports() {
         let _guard = crate::audio::audio_test_lock();
         backend::force_backend(Some(Backend::Null));
-        let tmp = std::env::temp_dir().join(format!("winmm_playsound_{}", std::process::id()));
-        std::fs::create_dir_all(&tmp).unwrap();
-        let _mount = crate::path::tests::scoped_mount_for_test(r"M:\PlaySound", &tmp);
-        std::fs::write(tmp.join("tone.wav"), wave()).unwrap();
+        let mut tmp = super::super::mci::TestDirectory::new();
+        let _mount = crate::path::tests::scoped_mount_for_test(r"M:\PlaySound", tmp.root());
+        tmp.write("tone.wav", &wave());
         let file = to_wide_z(r"M:\PlaySound\tone.wav");
         let alias = format!("PortFactorySoundTest{}", std::process::id());
         let event = format!(r"AppEvents\Schemes\Apps\.Default\{alias}");
@@ -699,7 +698,6 @@ mod tests {
             );
             assert_eq!(alias_id(0x1234), None);
         }
-        std::fs::remove_dir_all(tmp).unwrap();
     }
 
     #[test]
@@ -711,6 +709,9 @@ mod tests {
         image[0] = 0x5a4d;
         image[0x3c / 4] = 0x80;
         image[0x80 / 4] = 0x4550;
+        image[(0x80 + 20) / 4] = 0xf0; // SizeOfOptionalHeader
+        image[0x98 / 4] = 0x20b; // PE32+
+        image[(0x98 + 56) / 4] = (image.len() * 4) as u32; // SizeOfImage
         image[(0x98 + 108) / 4] = 16;
         image[(0x98 + 128) / 4] = 0x200;
         image[(0x98 + 132) / 4] = 0x100;

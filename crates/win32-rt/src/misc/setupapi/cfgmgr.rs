@@ -1,13 +1,15 @@
 //! Local Configuration Manager bindings. The same HID registry and PCI adapter
-//! back the SetupDi snapshot and ConfigMgr's live lookups. We have no offline
-//! driver store, remote machines or synthetic driver installation service.
+//! back the SetupDi snapshot and ConfigMgr's live lookups. Driver packages
+//! are inspected as guest data only. No remote or driver installation service.
 //!
 //! Adapted from Wine 12.0-rc2 dlls/cfgmgr32/cfgmgr32.c and
 //! dlls/setupapi/devinst.c, with include/cfgmgr32.h and include/devpkey.h.
 //! Copyright (C) 2023 Mohamad Al-Jaf, 2025 Vibhav Pant,
-//! 2000 Andreas Mohr for CodeWeavers. LGPL-2.1-or-later.
+//! 2000 Andreas Mohr and 2010 Maarten Lankhorst for CodeWeavers.
+//! Class labels from Wine 12.0-rc2 loader/wine.inf.in, Copyright (C) 2004
+//! Chris Morgan, Brian Vincent and Alexandre Julliard. LGPL-2.1-or-later.
 use super::*;
-use crate::strings::{from_ansi_opt, from_wide_opt, to_wide_z};
+use crate::strings::to_wide_z;
 
 const CR_SUCCESS: u32 = 0;
 const CR_INVALID_POINTER: u32 = 3;
@@ -19,13 +21,15 @@ const CR_BUFFER_SMALL: u32 = 0x1a;
 const CR_INVALID_DEVICE_ID: u32 = 0x1e;
 const CR_INVALID_DATA: u32 = 0x1f;
 const CR_NO_SUCH_VALUE: u32 = 0x25;
+const CR_NO_SUCH_REGISTRY_KEY: u32 = 0x2e;
+const CR_ACCESS_DENIED: u32 = 0x33;
 const CR_CALL_NOT_IMPLEMENTED: u32 = 0x34;
 const CR_INVALID_PROPERTY: u32 = 0x35;
 const CR_NO_SUCH_DEVICE_INTERFACE: u32 = 0x37;
 
 // Reserve a separate ID for the tree root. HID instance numbers start at one.
-const ROOT_DEVINST: u32 = 0x4450_0000;
-const ROOT_ID: &str = r"HTREE\ROOT\0";
+pub(super) const ROOT_DEVINST: u32 = 0x4450_0000;
+pub(super) const ROOT_ID: &str = r"HTREE\ROOT\0";
 const CLASSES: [[u8; 16]; 2] = [GUID_HIDCLASS, GUID_DEVCLASS_DISPLAY];
 const INTERFACES: [[u8; 16]; 2] = [GUID_DEVINTERFACE_HID, GUID_DEVINTERFACE_DISPLAY_ADAPTER];
 
@@ -43,9 +47,9 @@ pub extern "win64" fn CM_MapCrToWin32Err(cr: u32, default_err: u32) -> u32 {
         CR_BUFFER_SMALL => ERROR_INSUFFICIENT_BUFFER,
         0x1c => ERROR_INVALID_HANDLE,
         0x1d => 1015,        // ERROR_REGISTRY_CORRUPT
-        0x2e => 2,           // ERROR_FILE_NOT_FOUND
+        CR_NO_SUCH_REGISTRY_KEY => 2,           // ERROR_FILE_NOT_FOUND
         0x30..=0x32 => 1062, // ERROR_SERVICE_NOT_ACTIVE
-        0x33 => 5,           // ERROR_ACCESS_DENIED
+        CR_ACCESS_DENIED => 5,           // ERROR_ACCESS_DENIED
         CR_CALL_NOT_IMPLEMENTED => 120,
         _ => default_err,
     }
@@ -55,6 +59,49 @@ pub extern "win64" fn CM_Get_Version() -> u16 {
     0x0400
 }
 
+// HMACHINE is a local connection token. Never treat arbitrary non-null
+// handles, including disconnected tokens, as permission to use this machine.
+fn machines() -> &'static Mutex<std::collections::HashSet<usize>> {
+    static MACHINES: OnceLock<Mutex<std::collections::HashSet<usize>>> = OnceLock::new();
+    MACHINES.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+}
+
+pub(super) fn local_machine(machine: HANDLE) -> bool {
+    machine.is_null() || machines().lock().unwrap().contains(&(machine as usize))
+}
+
+unsafe fn connect<T: Unit>(name: *const T, machine: *mut HANDLE) -> u32 {
+    if !accessible(machine as usize, std::mem::size_of::<HANDLE>(), true) {
+        return CR_INVALID_POINTER;
+    }
+    let Ok(name) = devices::optional_input(name) else {
+        return CR_INVALID_POINTER;
+    };
+    if name.is_some_and(|name| !name.is_empty()) {
+        return CR_ACCESS_DENIED;
+    }
+    let token = devices::new_cookie();
+    machines().lock().unwrap().insert(token);
+    machine.write_unaligned(token as HANDLE);
+    CR_SUCCESS
+}
+
+pub unsafe extern "win64" fn CM_Connect_MachineA(name: LPCSTR, machine: *mut HANDLE) -> u32 {
+    connect(name, machine)
+}
+
+pub unsafe extern "win64" fn CM_Connect_MachineW(name: LPCWSTR, machine: *mut HANDLE) -> u32 {
+    connect(name, machine)
+}
+
+pub extern "win64" fn CM_Disconnect_Machine(machine: HANDLE) -> u32 {
+    if machines().lock().unwrap().remove(&(machine as usize)) {
+        CR_SUCCESS
+    } else {
+        CR_INVALID_DATA
+    }
+}
+
 // The Ex APIs share the exact local path. Never service a remote request by
 // returning data for this machine instead.
 macro_rules! local_cm {
@@ -62,7 +109,7 @@ macro_rules! local_cm {
         pub unsafe extern "win64" fn $name($($arg: $ty),*) -> u32 $body
 
         pub unsafe extern "win64" fn $ex($($arg: $ty,)* machine: *mut c_void) -> u32 {
-            if !machine.is_null() {
+            if !local_machine(machine) {
                 return CR_CALL_NOT_IMPLEMENTED;
             }
             $name($($arg),*)
@@ -72,44 +119,48 @@ macro_rules! local_cm {
 
 local_cm!(CM_Enumerate_Classes, CM_Enumerate_Classes_Ex,
 (index: u32, class: *mut u8, flags: u32), {
-    if class.is_null() {
+    if !accessible(class as usize, 16, true) {
         return CR_INVALID_POINTER;
     }
-    let classes = match flags {
-        0 => &CLASSES,
-        1 => &INTERFACES,
+    let guid = match flags {
+        0 => match registry::setup_classes(registry::ClassQuery::All) {
+            Ok(classes) => classes.get(index as usize).copied(),
+            Err(cr) => return cr,
+        },
+        1 => INTERFACES.get(index as usize).copied(),
         _ => return CR_INVALID_FLAG,
     };
-    let Some(guid) = classes.get(index as usize) else {
+    let Some(guid) = guid else {
         return CR_NO_SUCH_VALUE;
     };
-    class.cast::<[u8; 16]>().write_unaligned(*guid);
+    class.cast::<[u8; 16]>().write_unaligned(guid);
     CR_SUCCESS
 });
 
 // ANSI strings elsewhere in the runtime use UTF-8. Encode data before
 // comparing lengths, especially for non-ASCII device descriptions.
 pub(super) trait Unit: Copy + Default {
-    unsafe fn input(p: *const Self) -> Option<String>;
+    fn input(text: *const Self) -> Option<String> {
+        devices::optional_input(text).ok().flatten()
+    }
     fn encode(text: &str) -> Vec<Self>;
 }
 
 impl Unit for u8 {
-    unsafe fn input(p: LPCSTR) -> Option<String> {
-        from_ansi_opt(p)
-    }
     fn encode(text: &str) -> Vec<Self> {
         text.as_bytes().to_vec()
     }
 }
 
 impl Unit for u16 {
-    unsafe fn input(p: LPCWSTR) -> Option<String> {
-        from_wide_opt(p)
-    }
     fn encode(text: &str) -> Vec<Self> {
         text.encode_utf16().collect()
     }
+}
+
+pub(super) fn accessible(address: usize, size: usize, write: bool) -> bool {
+    size == 0
+        || address != 0 && crate::kernel32::memory::inaccessible(address, size, write).is_none()
 }
 
 pub(super) unsafe fn copy_units<T: Unit>(out: *mut T, data: &[T]) {
@@ -120,8 +171,16 @@ pub(super) unsafe fn copy_units<T: Unit>(out: *mut T, data: &[T]) {
     );
 }
 
+unsafe fn copy_cm_text<T: Unit>(out: *mut T, data: &[T]) -> u32 {
+    if !accessible(out as usize, std::mem::size_of_val(data), true) {
+        return CR_INVALID_POINTER;
+    }
+    copy_units(out, data);
+    CR_SUCCESS
+}
+
 unsafe fn class_key<T: Unit>(class: *const u8, out: *mut T, len: *mut u32, flags: u32) -> u32 {
-    if class.is_null() || len.is_null() {
+    if !accessible(class as usize, 16, false) || !accessible(len as usize, 4, true) {
         return CR_INVALID_POINTER;
     }
     if flags != 0 {
@@ -137,8 +196,7 @@ unsafe fn class_key<T: Unit>(class: *const u8, out: *mut T, len: *mut u32, flags
         return CR_BUFFER_SMALL;
     }
     let name = format_guid(&guid).to_ascii_lowercase();
-    copy_units(out, &T::encode(&format!("{name}\0")));
-    CR_SUCCESS
+    copy_cm_text(out, &T::encode(&format!("{name}\0")))
 }
 
 local_cm!(CM_Get_Class_Key_NameA, CM_Get_Class_Key_Name_ExA,
@@ -150,7 +208,7 @@ local_cm!(CM_Get_Class_Key_NameW, CM_Get_Class_Key_Name_ExW,
     class_key(class, out, len, flags)
 });
 
-fn snapshot(need_hid: bool, need_pci: bool) -> Vec<DevEntry> {
+pub(super) fn snapshot(need_hid: bool, need_pci: bool) -> Vec<DevEntry> {
     let mut devices = if need_hid {
         hid::ensure_started();
         hid_entries_with_identity(hid::devices())
@@ -174,7 +232,7 @@ fn device(node: u32) -> Option<DevEntry> {
 }
 
 pub extern "win64" fn CM_Get_Version_Ex(machine: *mut c_void) -> u16 {
-    if machine.is_null() {
+    if local_machine(machine) {
         CM_Get_Version()
     } else {
         0
@@ -186,29 +244,27 @@ pub extern "win64" fn CM_Is_Version_Available(version: u16) -> BOOL {
 }
 
 pub extern "win64" fn CM_Is_Version_Available_Ex(version: u16, machine: *mut c_void) -> BOOL {
-    (machine.is_null() && version <= CM_Get_Version()) as BOOL
+    (local_machine(machine) && version <= CM_Get_Version()) as BOOL
 }
 
 unsafe fn cm_class_name<T: Unit>(class: *const u8, out: *mut T, len: *mut u32, flags: u32) -> u32 {
-    if class.is_null() || len.is_null() || (out.is_null() && len.read_unaligned() != 0) {
+    if !accessible(class as usize, 16, false) || !accessible(len as usize, 4, true)
+        || (out.is_null() && len.read_unaligned() != 0) {
         return CR_INVALID_POINTER;
     }
     if flags != 0 {
         return CR_INVALID_FLAG;
     }
-    let text = match read_guid(class) {
-        Some(GUID_HIDCLASS) => "HIDClass\0",
-        Some(GUID_DEVCLASS_DISPLAY) => "Display\0",
-        _ => return CR_NO_SUCH_VALUE,
+    let Some(name) = read_guid(class).and_then(|g| registry::class_text(g, CLASS_NAME)) else {
+        return CR_NO_SUCH_VALUE;
     };
-    let data = T::encode(text);
+    let data = T::encode(&format!("{name}\0"));
     let capacity = len.read_unaligned() as usize;
     len.write_unaligned(data.len() as u32);
     if capacity < data.len() {
         return CR_BUFFER_SMALL;
     }
-    copy_units(out, &data);
-    CR_SUCCESS
+    copy_cm_text(out, &data)
 }
 local_cm!(CM_Get_Class_NameA, CM_Get_Class_Name_ExA,
     (class: *const u8, out: LPSTR, len: *mut u32, flags: u32), { cm_class_name(class, out, len, flags) });
@@ -225,7 +281,7 @@ enum Relation {
 }
 
 unsafe fn relation(out: *mut u32, node: u32, flags: u32, relation: Relation) -> u32 {
-    if out.is_null() {
+    if !accessible(out as usize, 4, true) {
         return CR_INVALID_POINTER;
     }
     out.write_unaligned(0);
@@ -281,7 +337,7 @@ fn node_status(entry: Option<&DevEntry>) -> (u32, u32) {
     const DN_REMOVABLE: u32 = 0x4000;
     const CM_PROB_PHANTOM: u32 = 0x2d;
     match entry {
-        None => (DN_ROOT_ENUMERATED | DN_STARTED, 0),
+        None | Some(DevEntry::Root) => (DN_ROOT_ENUMERATED | DN_STARTED, 0),
         Some(DevEntry::Display(_)) => (DN_STARTED, 0),
         Some(DevEntry::Hid { dev, .. }) if dev.connected() => (DN_STARTED | DN_REMOVABLE, 0),
         Some(DevEntry::Hid { .. }) => (DN_HAS_PROBLEM | DN_REMOVABLE, CM_PROB_PHANTOM),
@@ -290,7 +346,9 @@ fn node_status(entry: Option<&DevEntry>) -> (u32, u32) {
 
 local_cm!(CM_Get_DevNode_Status, CM_Get_DevNode_Status_Ex,
 (status: *mut u32, problem: *mut u32, node: u32, flags: u32), {
-    if status.is_null() || problem.is_null() { return CR_INVALID_POINTER; }
+    if !accessible(status as usize, 4, true) || !accessible(problem as usize, 4, true) {
+        return CR_INVALID_POINTER;
+    }
     if flags != 0 { return CR_INVALID_FLAG; }
     let entry = device(node);
     if entry.is_none() && node != ROOT_DEVINST { return CR_INVALID_DEVNODE; }
@@ -308,11 +366,24 @@ fn device_id(node: u32) -> Option<String> {
     }
 }
 
+pub(super) fn instance_entry(id: &str) -> Option<DevEntry> {
+    if id.eq_ignore_ascii_case(ROOT_ID) {
+        return Some(DevEntry::Root);
+    }
+    let (bus, _) = id.split_once('\\')?;
+    snapshot(bus.eq_ignore_ascii_case("HID"), bus.eq_ignore_ascii_case("PCI"))
+        .into_iter()
+        .find(|entry| entry.instance_id().eq_ignore_ascii_case(id))
+}
+
 unsafe fn locate<T: Unit>(out: *mut u32, id: *const T, flags: u32) -> u32 {
-    if out.is_null() {
+    if !accessible(out as usize, 4, true) {
         return CR_INVALID_POINTER;
     }
-    let id = T::input(id).unwrap_or_default();
+    let Ok(id) = devices::optional_input(id) else {
+        return CR_INVALID_POINTER;
+    };
+    let id = id.unwrap_or_default();
     out.write_unaligned(0);
     // The optional phantom lookup also accepts currently present devices.
     if flags & !1 != 0 {
@@ -322,17 +393,10 @@ unsafe fn locate<T: Unit>(out: *mut u32, id: *const T, flags: u32) -> u32 {
         out.write_unaligned(ROOT_DEVINST);
         return CR_SUCCESS;
     }
-    let Some((bus, _)) = id.split_once('\\') else {
+    if !id.contains('\\') {
         return CR_INVALID_DEVICE_ID;
-    };
-    let devices = snapshot(
-        bus.eq_ignore_ascii_case("HID"),
-        bus.eq_ignore_ascii_case("PCI"),
-    );
-    let Some(entry) = devices
-        .iter()
-        .find(|d| d.instance_id().eq_ignore_ascii_case(&id))
-    else {
+    }
+    let Some(entry) = instance_entry(&id) else {
         return CR_NO_SUCH_DEVNODE;
     };
     out.write_unaligned(entry.dev_inst());
@@ -346,7 +410,7 @@ local_cm!(CM_Locate_DevNodeW, CM_Locate_DevNode_ExW,
 
 local_cm!(CM_Get_Device_ID_Size, CM_Get_Device_ID_Size_Ex,
 (len: *mut u32, node: u32, flags: u32), {
-    if len.is_null() {
+    if !accessible(len as usize, 4, true) {
         return CR_INVALID_POINTER;
     }
     if flags != 0 {
@@ -384,8 +448,7 @@ unsafe fn get_id<T: Unit>(
     if capacity as usize > units.len() {
         units.push(T::default());
     }
-    copy_units(out, &units);
-    CR_SUCCESS
+    copy_cm_text(out, &units)
 }
 
 local_cm!(CM_Get_Device_IDA, CM_Get_Device_ID_ExA,
@@ -400,6 +463,7 @@ fn id_list(filter: Option<&str>, flags: u32) -> Result<String, u32> {
     const CLASS: u32 = 0x200;
     const DO_NOT_GENERATE: u32 = 0x1000_0040;
     let mut result = String::new();
+    let mut service = None;
     let (hid, pci, root) = match flags & !(PRESENT | DO_NOT_GENERATE) {
         0 => (true, true, true),
         ENUMERATOR => {
@@ -430,18 +494,26 @@ fn id_list(filter: Option<&str>, flags: u32) -> Result<String, u32> {
             )
         }
         SERVICE => {
-            // None of the local device nodes registers an SCM service.
-            let empty = filter.ok_or(CR_INVALID_POINTER)?.is_empty();
-            (empty, empty, empty)
+            let name = filter.ok_or(CR_INVALID_POINTER)?;
+            service = (!name.is_empty()).then_some(name);
+            (true, true, service.is_none())
         }
-        4 | 8 | 16 | 32 | 128 => return Err(CR_CALL_NOT_IMPLEMENTED), // relation filters
-        _ => return Err(CR_INVALID_FLAG),
+        flag => return relations::list(filter, flag),
     };
     if root {
         result.push_str(ROOT_ID);
         result.push('\0');
     }
     for device in snapshot(hid, pci) {
+        // Match the guest's published service on actual devnodes only.
+        if let Some(name) = service {
+            let Some((REG_SZ, data)) = registry_value(&device, 4, true) else {
+                continue;
+            };
+            if !data.strip_suffix(&[0]).is_some_and(|s| s.eq_ignore_ascii_case(name.as_bytes())) {
+                continue;
+            }
+        }
         result.push_str(&device.instance_id());
         result.push('\0');
     }
@@ -464,7 +536,7 @@ fn interface_list(class: [u8; 16], id: Option<&str>, flags: u32) -> Result<Strin
     let mut result = String::new();
     for entry in devices {
         if id.is_none_or(|s| s.eq_ignore_ascii_case(&entry.instance_id())) {
-            result.push_str(entry.interface_path());
+            result.push_str(entry.interface_path().ok_or(CR_NO_SUCH_DEVICE_INTERFACE)?);
             result.push('\0');
         }
     }
@@ -478,10 +550,12 @@ unsafe fn list_size<T: Unit>(
     flags: u32,
     class: Option<[u8; 16]>,
 ) -> u32 {
-    if count.is_null() {
+    if !accessible(count as usize, 4, true) {
         return CR_INVALID_POINTER;
     }
-    let filter = T::input(filter);
+    let Ok(filter) = devices::optional_input(filter) else {
+        return CR_INVALID_POINTER;
+    };
     let list = match class {
         Some(guid) => interface_list(guid, filter.as_deref(), flags),
         None => id_list(filter.as_deref(), flags),
@@ -511,7 +585,9 @@ unsafe fn list_data<T: Unit>(
     if capacity == 0 {
         return CR_BUFFER_SMALL;
     }
-    let filter = T::input(filter);
+    let Ok(filter) = devices::optional_input(filter) else {
+        return CR_INVALID_POINTER;
+    };
     let list = match class {
         Some(guid) => interface_list(guid, filter.as_deref(), flags),
         None => id_list(filter.as_deref(), flags),
@@ -520,6 +596,10 @@ unsafe fn list_data<T: Unit>(
         Ok(s) => T::encode(&s),
         Err(e) => return e,
     };
+    let units = if (capacity as usize) < list.len() { 1 } else { list.len() };
+    if !accessible(out as usize, units * std::mem::size_of::<T>(), true) {
+        return CR_INVALID_POINTER;
+    }
     if (capacity as usize) < list.len() {
         out.write_unaligned(T::default());
         return CR_BUFFER_SMALL;
@@ -539,27 +619,27 @@ local_cm!(CM_Get_Device_ID_ListW, CM_Get_Device_ID_List_ExW,
 
 local_cm!(CM_Get_Device_Interface_List_SizeA, CM_Get_Device_Interface_List_Size_ExA,
 (count: *mut u32, class: *const u8, id: LPCSTR, flags: u32), {
-    if class.is_null() { return CR_FAILURE; }
-    list_size(count, id, flags, read_guid(class))
+    let Some(guid) = read_guid(class) else { return CR_FAILURE; };
+    list_size(count, id, flags, Some(guid))
 });
 local_cm!(CM_Get_Device_Interface_List_SizeW, CM_Get_Device_Interface_List_Size_ExW,
 (count: *mut u32, class: *const u8, id: LPCWSTR, flags: u32), {
-    if class.is_null() { return CR_FAILURE; }
-    list_size(count, id, flags, read_guid(class))
+    let Some(guid) = read_guid(class) else { return CR_FAILURE; };
+    list_size(count, id, flags, Some(guid))
 });
 local_cm!(CM_Get_Device_Interface_ListA, CM_Get_Device_Interface_List_ExA,
 (class: *const u8, id: LPCSTR, out: LPSTR, capacity: u32, flags: u32), {
-    if class.is_null() { return CR_FAILURE; }
-    list_data(id, out, capacity, flags, read_guid(class))
+    let Some(guid) = read_guid(class) else { return CR_FAILURE; };
+    list_data(id, out, capacity, flags, Some(guid))
 });
 local_cm!(CM_Get_Device_Interface_ListW, CM_Get_Device_Interface_List_ExW,
 (class: *const u8, id: LPCWSTR, out: LPWSTR, capacity: u32, flags: u32), {
-    if class.is_null() { return CR_FAILURE; }
-    list_data(id, out, capacity, flags, read_guid(class))
+    let Some(guid) = read_guid(class) else { return CR_FAILURE; };
+    list_data(id, out, capacity, flags, Some(guid))
 });
 
 unsafe fn enumerator<T: Unit>(index: u32, out: *mut T, len: *mut u32, flags: u32) -> u32 {
-    if out.is_null() || len.is_null() {
+    if out.is_null() || !accessible(len as usize, 4, true) {
         return CR_INVALID_POINTER;
     }
     let capacity = len.read_unaligned();
@@ -578,8 +658,7 @@ unsafe fn enumerator<T: Unit>(index: u32, out: *mut T, len: *mut u32, flags: u32
     if (capacity as usize) < data.len() {
         return CR_BUFFER_SMALL;
     }
-    copy_units(out, &data);
-    CR_SUCCESS
+    copy_cm_text(out, &data)
 }
 
 local_cm!(CM_Enumerate_EnumeratorsA, CM_Enumerate_Enumerators_ExA,
@@ -592,6 +671,7 @@ local_cm!(CM_Enumerate_EnumeratorsW, CM_Enumerate_Enumerators_ExW,
 type Key = ([u8; 16], u32);
 type Value = (u32, Vec<u8>);
 const DEVICE: [u8; 16] = crate::com::guid("a45c254e-df1c-4efd-8020-67d146a850e0").to_bytes();
+const DEVICE_DRIVER: [u8; 16] = crate::com::guid("a8b865dd-2e3d-4094-ad97-e593a70c75d6").to_bytes();
 const GPU_LUID: Key = (
     crate::com::guid("60b193cb-5276-4d0f-96fc-f173abad3ec6").to_bytes(),
     2,
@@ -619,13 +699,17 @@ const DEVNODE_STATUS: Key = (RELATIONS, 2);
 const PROBLEM_CODE: Key = (RELATIONS, 3);
 const PARENT: Key = (RELATIONS, 8);
 const CHILDREN: Key = (RELATIONS, 9);
+const SIBLINGS: Key = (RELATIONS, 10);
 const IS_PRESENT: Key = (PRESENCE, 5);
 const HAS_PROBLEM: Key = (PRESENCE, 6);
 const DEVPROP_TYPE_UINT32: u32 = 7;
 const DEVPROP_TYPE_STRING_LIST: u32 = 0x2012;
 
 unsafe fn read_key(ptr: *const u8) -> Option<Key> {
-    let fmtid = read_guid(ptr)?;
+    if !accessible(ptr as usize, 20, false) {
+        return None;
+    }
+    let fmtid = ptr.cast::<[u8; 16]>().read_unaligned();
     Some((fmtid, ptr.add(16).cast::<u32>().read_unaligned()))
 }
 
@@ -633,7 +717,10 @@ fn wide_bytes(s: &str) -> Vec<u8> {
     s.encode_utf16().flat_map(u16::to_le_bytes).collect()
 }
 
-fn registry_value(entry: &DevEntry, prop: u32, ansi: bool) -> Option<Value> {
+pub(super) fn registry_value(entry: &DevEntry, prop: u32, ansi: bool) -> Option<Value> {
+    if let Some(value) = registry::properties::legacy_value(entry, prop, ansi) {
+        return Some(value);
+    }
     let (kind, strings) = property(entry, prop)?;
     let mut text = strings.join("\0");
     text.push('\0');
@@ -648,6 +735,19 @@ fn registry_value(entry: &DevEntry, prop: u32, ansi: bool) -> Option<Value> {
             wide_bytes(&text)
         },
     ))
+}
+
+// Driver ranking and container presentation must see identical IDs in
+// the same order as SPDRP_HARDWAREID and SPDRP_COMPATIBLEIDS.
+pub(super) fn device_ids(entry: &DevEntry, compatible: bool) -> Vec<String> {
+    let prop = if compatible { 2 } else { 1 };
+    let Some((REG_MULTI_SZ, bytes)) = registry_value(entry, prop, true) else {
+        return Vec::new();
+    };
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return Vec::new();
+    };
+    text.split('\0').filter(|s| !s.is_empty()).map(str::to_owned).collect()
 }
 
 fn node_property(entry: Option<&DevEntry>, key: Key) -> Option<Value> {
@@ -680,43 +780,58 @@ fn node_property(entry: Option<&DevEntry>, key: Key) -> Option<Value> {
 }
 
 fn value(entry: &DevEntry, key: Key, interface: bool) -> Option<Value> {
+    builtin_value(entry, key, interface)
+        .or_else(|| registry::properties::Target::entry(entry, interface).get(key))
+}
+
+fn builtin_value(entry: &DevEntry, key: Key, interface: bool) -> Option<Value> {
     match key {
         INSTANCE_ID => Some((
             DEVPROP_TYPE_STRING,
             wide_bytes(&format!("{}\0", entry.instance_id())),
         )),
+        _ if matches!(entry, DevEntry::Root) => node_property(None, key),
         CONTAINER_ID => Some((
             DEVPROP_TYPE_GUID,
-            guid_to_bytes(&device_container_guid(entry)).to_vec(),
+            guid_to_bytes(&device_container_guid(entry)?).to_vec(),
         )),
         ENABLED if interface => {
-            let enabled = match entry {
-                DevEntry::Hid { dev, .. } => dev.connected(),
-                DevEntry::Display(_) => true,
-            };
+            let enabled = entry.interface_active();
             Some((DEVPROP_TYPE_BOOLEAN, vec![if enabled { 0xff } else { 0 }]))
         }
-        INTERFACE_CLASS if interface => Some((DEVPROP_TYPE_GUID, entry.interface_guid().to_vec())),
+        INTERFACE_CLASS if interface => Some((DEVPROP_TYPE_GUID, entry.interface_guid()?.to_vec())),
+        NAME if interface => registry::properties::Target::entry(entry, true)
+            .get((DEVPKEY_DEVICEINTERFACE_FMTID, 2)),
         _ if interface => None,
+        NAME => {
+            let (_, text) = registry_value(entry, 0x0c, false)
+                .or_else(|| registry_value(entry, 0, false))?;
+            Some((DEVPROP_TYPE_STRING, text))
+        }
         DEVNODE_STATUS | PROBLEM_CODE | IS_PRESENT | HAS_PROBLEM | PARENT => {
             node_property(Some(entry), key)
         }
+        SIBLINGS => relations::siblings(entry),
         GPU_LUID if matches!(entry, DevEntry::Display(_)) => {
             let luid = crate::dxgi::adapter::adapter_luid();
             (luid != 0).then(|| (DEVPROP_TYPE_UINT64, luid.to_le_bytes().to_vec()))
         }
+        (DEVICE_DRIVER, pid) => registry::properties::driver_value(entry, pid),
         (DEVICE, 10) => Some((DEVPROP_TYPE_GUID, entry.class_guid().to_vec())),
         (DEVICE, 38) => Some((
             DEVPROP_TYPE_GUID,
-            guid_to_bytes(&device_container_guid(entry)).to_vec(),
+            guid_to_bytes(&device_container_guid(entry)?).to_vec(),
         )),
         (DEVICE, pid @ 2..=38) => {
             let (kind, data) = registry_value(entry, pid - 2, false)?;
             Some((
-                if kind == REG_MULTI_SZ {
-                    DEVPROP_TYPE_STRING_LIST
-                } else {
-                    DEVPROP_TYPE_STRING
+                match kind {
+                    REG_MULTI_SZ => DEVPROP_TYPE_STRING_LIST,
+                    // Microsoft devpkey.h specifies UINT32 for ConfigFlags,
+                    // Capabilities and UINumber, including the high bit.
+                    registry::REG_DWORD => DEVPROP_TYPE_UINT32,
+                    REG_SZ => DEVPROP_TYPE_STRING,
+                    _ => return None,
                 },
                 data,
             ))
@@ -725,27 +840,51 @@ fn value(entry: &DevEntry, key: Key, interface: bool) -> Option<Value> {
     }
 }
 
+const ROOT_KEYS: [Key; 6] = [INSTANCE_ID, DEVNODE_STATUS, PROBLEM_CODE, IS_PRESENT, HAS_PROBLEM, CHILDREN];
+
 fn keys(entry: &DevEntry, interface: bool) -> Vec<Key> {
+    let mut keys = builtin_keys(entry, interface);
+    registry::properties::Target::entry(entry, interface).extend_keys(&mut keys);
+    keys
+}
+
+fn builtin_keys(entry: &DevEntry, interface: bool) -> Vec<Key> {
+    if matches!(entry, DevEntry::Root) {
+        return ROOT_KEYS.to_vec();
+    }
     if interface {
-        return vec![ENABLED, INSTANCE_ID, INTERFACE_CLASS, CONTAINER_ID];
+        let mut result = vec![ENABLED, INSTANCE_ID, INTERFACE_CLASS, CONTAINER_ID];
+        if builtin_value(entry, NAME, true).is_some() {
+            result.push(NAME);
+        }
+        return result;
     }
     (2..=38)
         .map(|pid| (DEVICE, pid))
+        .chain((2..=9).map(|pid| (DEVICE_DRIVER, pid)))
         .chain([
             INSTANCE_ID,
             CONTAINER_ID,
+            NAME,
             GPU_LUID,
             DEVNODE_STATUS,
             PROBLEM_CODE,
             IS_PRESENT,
             HAS_PROBLEM,
             PARENT,
+            SIBLINGS,
         ])
-        .filter(|&key| value(entry, key, false).is_some())
+        .filter(|&key| builtin_value(entry, key, false).is_some())
         .collect()
 }
 
 unsafe fn write_keys(out: *mut u8, capacity: u32, count: *mut u32, keys: &[Key]) -> u32 {
+    if (!count.is_null() && !accessible(count as usize, 4, true))
+        || (!out.is_null() && (capacity as usize) >= keys.len()
+            && !accessible(out as usize, 20 * keys.len(), true))
+    {
+        return CR_INVALID_POINTER;
+    }
     if !count.is_null() {
         count.write_unaligned(keys.len() as u32);
     }
@@ -767,12 +906,22 @@ unsafe fn write_value(
     size: *mut u32,
     value: Option<Value>,
 ) -> u32 {
+    if (!ty.is_null() && !accessible(ty as usize, 4, true))
+        || (!size.is_null() && !accessible(size as usize, 4, true))
+    {
+        return CR_INVALID_POINTER;
+    }
     let Some((kind, bytes)) = value else {
         if !size.is_null() {
             size.write_unaligned(0);
         }
         return CR_NO_SUCH_VALUE;
     };
+    if !out.is_null() && (capacity as usize) >= bytes.len()
+        && !accessible(out as usize, bytes.len(), true)
+    {
+        return CR_INVALID_POINTER;
+    }
     if !ty.is_null() {
         ty.write_unaligned(kind);
     }
@@ -801,7 +950,7 @@ unsafe fn cm_property(
     let Some(key) = read_key(key) else {
         return CR_FAILURE;
     };
-    if ty.is_null() || size.is_null() || (out.is_null() && size.read_unaligned() != 0) {
+    if ty.is_null() || !accessible(size as usize, 4, true) || (out.is_null() && size.read_unaligned() != 0) {
         return CR_INVALID_POINTER;
     }
     let result = if let Some(device) = entry {
@@ -830,7 +979,7 @@ unsafe fn registry_property(
     let Some(entry) = device(node) else {
         return CR_INVALID_DEVNODE;
     };
-    if size.is_null() || (out.is_null() && size.read_unaligned() != 0) {
+    if !accessible(size as usize, 4, true) || (out.is_null() && size.read_unaligned() != 0) {
         return CR_INVALID_POINTER;
     }
     if !(1..=0x25).contains(&prop) {
@@ -863,16 +1012,16 @@ local_cm!(CM_Get_DevNode_PropertyW, CM_Get_DevNode_Property_ExW,
 local_cm!(CM_Get_DevNode_Property_Keys, CM_Get_DevNode_Property_Keys_Ex,
 (node: u32, out: *mut u8, count: *mut u32, flags: u32), {
     if flags != 0 { return CR_INVALID_FLAG; }
-    if count.is_null() || (out.is_null() && count.read_unaligned() != 0) { return CR_INVALID_POINTER; }
+    if !accessible(count as usize, 4, true) || (out.is_null() && count.read_unaligned() != 0) { return CR_INVALID_POINTER; }
     let keys = match device(node) {
         Some(entry) => keys(&entry, false),
-        None if node == ROOT_DEVINST => vec![INSTANCE_ID, DEVNODE_STATUS, PROBLEM_CODE, IS_PRESENT, HAS_PROBLEM, CHILDREN],
+        None if node == ROOT_DEVINST => ROOT_KEYS.to_vec(),
         None => return CR_INVALID_DEVNODE,
     };
     write_keys(out, count.read_unaligned(), count, &keys)
 });
 
-fn interface_entry(path: &str) -> Option<DevEntry> {
+pub(super) fn interface_entry(path: &str) -> Option<DevEntry> {
     let bus = path.split('#').next()?;
     let entries = snapshot(
         bus.eq_ignore_ascii_case(r"\\?\hid"),
@@ -880,14 +1029,15 @@ fn interface_entry(path: &str) -> Option<DevEntry> {
     );
     entries
         .into_iter()
-        .find(|d| path.eq_ignore_ascii_case(d.interface_path()))
+        .find(|d| d.interface_path().is_some_and(|p| path.eq_ignore_ascii_case(p)))
 }
 
 local_cm!(CM_Get_Device_Interface_PropertyW, CM_Get_Device_Interface_Property_ExW,
 (path: LPCWSTR, key: *const u8, ty: *mut u32, out: *mut u8, size: *mut u32, flags: u32), {
-    let Some(path) = from_wide_opt(path) else { return CR_INVALID_POINTER; };
+    let Ok(Some(path)) = devices::optional_input(path) else { return CR_INVALID_POINTER; };
+    if !accessible(size as usize, 4, true) { return CR_INVALID_POINTER; }
     let Some(entry) = interface_entry(&path) else {
-        if !size.is_null() { size.write_unaligned(0); }
+        size.write_unaligned(0);
         return CR_NO_SUCH_DEVICE_INTERFACE;
     };
     cm_property(Some(&entry), true, key, ty, out, size, flags)
@@ -895,12 +1045,13 @@ local_cm!(CM_Get_Device_Interface_PropertyW, CM_Get_Device_Interface_Property_Ex
 local_cm!(CM_Get_Device_Interface_Property_KeysW, CM_Get_Device_Interface_Property_Keys_ExW,
 (path: LPCWSTR, out: *mut u8, count: *mut u32, flags: u32), {
     if flags != 0 { return CR_INVALID_FLAG; }
-    if count.is_null() || (out.is_null() && count.read_unaligned() != 0) { return CR_INVALID_POINTER; }
-    let Some(path) = from_wide_opt(path) else { return CR_INVALID_POINTER; };
+    if !accessible(count as usize, 4, true) || (out.is_null() && count.read_unaligned() != 0) { return CR_INVALID_POINTER; }
+    let Ok(Some(path)) = devices::optional_input(path) else { return CR_INVALID_POINTER; };
     let Some(entry) = interface_entry(&path) else {
         count.write_unaligned(0);
         let valid = path.starts_with(r"\\?\") && path.rsplit_once('#').is_some_and(|(_, class)| {
-            class.len() == 38 && class.starts_with('{') && crate::misc::ole32::parse_guid_str(class).is_some()
+            class.len() == 38 && class.is_ascii() && class.starts_with('{')
+                && crate::misc::ole32::parse_guid_str(class).is_some()
         });
         return if valid { CR_NO_SUCH_DEVICE_INTERFACE } else { CR_INVALID_DATA };
     };
@@ -909,13 +1060,6 @@ local_cm!(CM_Get_Device_Interface_Property_KeysW, CM_Get_Device_Interface_Proper
 
 // SetupDi uses the retained set snapshot, whereas CM resolves live device IDs.
 // Share property data and enumeration to prevent disagreement on types and PIDs.
-unsafe fn setup_entry(set: *mut c_void, data: *const u8) -> Result<DevEntry, u32> {
-    let index = devinfo_index(data).ok_or(ERROR_INVALID_PARAMETER)?;
-    with_set(set, |set| set.devices.get(index).cloned())
-        .ok_or(ERROR_INVALID_HANDLE)?
-        .ok_or(ERROR_INVALID_PARAMETER)
-}
-
 fn setup_error(error: u32) -> BOOL {
     set_err(error);
     FALSE
@@ -950,7 +1094,7 @@ pub(super) unsafe fn setup_property(
     if ty.is_null() || (capacity != 0 && out.is_null()) {
         return setup_error(ERROR_INVALID_USER_BUFFER);
     }
-    let entry = match setup_entry(set, data) {
+    let entry = match devices::entry(set, data, interface) {
         Ok(entry) => entry,
         Err(error) => return setup_error(error),
     };
@@ -978,7 +1122,7 @@ unsafe fn setup_keys(
     if out.is_null() && capacity != 0 {
         return setup_error(ERROR_INVALID_USER_BUFFER);
     }
-    let entry = match setup_entry(set, data) {
+    let entry = match devices::entry(set, data, interface) {
         Ok(entry) => entry,
         Err(error) => return setup_error(error),
     };
@@ -1013,10 +1157,7 @@ pub unsafe extern "win64" fn SetupDiOpenDeviceInterfaceA(
     flags: u32,
     data: *mut u8,
 ) -> BOOL {
-    let Some(path) = from_ansi_opt(path) else {
-        return setup_error(ERROR_INVALID_PARAMETER);
-    };
-    SetupDiOpenDeviceInterfaceW(set, to_wide_z(&path).as_ptr(), flags, data)
+    devices::finish(devices::open_interface(set, path, flags, data))
 }
 
 fn local_setup(machine: *const c_void, reserved: *mut c_void) -> bool {
@@ -1043,15 +1184,33 @@ pub unsafe extern "win64" fn SetupDiBuildClassInfoList(
     if out.is_null() && capacity != 0 {
         return setup_error(ERROR_INVALID_USER_BUFFER);
     }
-    if !count.is_null() {
-        count.write_unaligned(CLASSES.len() as u32);
+    write_class_list(None, flags, out, capacity, count)
+}
+
+pub(super) unsafe fn write_class_list(
+    name: Option<&str>,
+    flags: u32,
+    out: *mut u8,
+    capacity: u32,
+    count: *mut u32,
+) -> BOOL {
+    let query = name.map_or(registry::ClassQuery::Visible(flags), registry::ClassQuery::ByName);
+    let classes = match registry::setup_classes(query) {
+        Ok(classes) => classes,
+        Err(cr) => return setup_result(cr),
+    };
+    if (!count.is_null() && !accessible(count as usize, 4, true))
+        || !accessible(out as usize, 16 * classes.len().min(capacity as usize), true)
+    {
+        return setup_error(ERROR_INVALID_PARAMETER);
     }
-    // Both exposed classes are installable and visible. The DIBCI filters
-    // therefore retain them even when no matching controller is plugged in.
-    for (i, guid) in CLASSES.iter().take(capacity as usize).enumerate() {
+    if !count.is_null() {
+        count.write_unaligned(classes.len() as u32);
+    }
+    for (i, guid) in classes.iter().take(capacity as usize).enumerate() {
         out.add(i * 16).cast::<[u8; 16]>().write_unaligned(*guid);
     }
-    if (capacity as usize) < CLASSES.len() {
+    if (capacity as usize) < classes.len() {
         return setup_error(ERROR_INSUFFICIENT_BUFFER);
     }
     setup_result(CR_SUCCESS)
@@ -1063,21 +1222,13 @@ unsafe fn class_name<T: Unit>(
     capacity: u32,
     required: *mut u32,
 ) -> BOOL {
-    let name = match read_guid(class) {
-        None => return setup_error(ERROR_INVALID_PARAMETER),
-        Some(GUID_HIDCLASS) => "HIDClass\0",
-        Some(GUID_DEVCLASS_DISPLAY) => "Display\0",
-        Some(_) => return setup_error(2), // ERROR_FILE_NOT_FOUND
+    let Some(guid) = read_guid(class) else {
+        return setup_error(ERROR_INVALID_PARAMETER);
     };
-    let units = T::encode(name);
-    if !required.is_null() {
-        required.write_unaligned(units.len() as u32);
-    }
-    if (capacity as usize) < units.len() || out.is_null() {
-        return setup_error(ERROR_INSUFFICIENT_BUFFER);
-    }
-    copy_units(out, &units);
-    setup_result(CR_SUCCESS)
+    let Some(name) = registry::class_text(guid, CLASS_NAME) else {
+        return setup_error(2); // ERROR_FILE_NOT_FOUND
+    };
+    devices::finish(devices::write_text(&name, out, capacity, required))
 }
 
 pub unsafe extern "win64" fn SetupDiClassNameFromGuidA(
@@ -1122,10 +1273,173 @@ local_setup_ex!(SetupDiBuildClassInfoListExA, SetupDiBuildClassInfoList, LPCSTR,
 local_setup_ex!(SetupDiBuildClassInfoListExW, SetupDiBuildClassInfoList, LPCWSTR,
     (flags: u32, out: *mut u8, capacity: u32, required: *mut u32));
 
+// The two local setup classes and their unlocalized labels match the
+// Class and default values from Wine's loader/wine.inf.in.
+const DEVICE_CLASS: [u8; 16] = crate::com::guid("259abffc-50a7-47ce-af08-68c9a7d73366").to_bytes();
+const CLASS_NAME: Key = (DEVICE_CLASS, 3);
+const CLASS_DESCRIPTION: Key = (DEVICE_CLASS, 2);
+const NAME: Key = (crate::com::guid("b725f130-47ef-101a-a5f1-02608c9eebac").to_bytes(), 10);
+
+mod callback;
+use callback::Callback;
+mod relations;
+mod icons;
+pub use icons::*;
+mod query;
+pub use query::*;
+mod notifications;
+pub(crate) use notifications::notify_hid_change;
+pub use notifications::{CM_Register_Notification, CM_Unregister_Notification};
+mod registry;
+pub use registry::*;
+
+local_cm!(CM_Get_Class_PropertyW, CM_Get_Class_Property_ExW,
+(class: *const u8, key: *const u8, ty: *mut u32, out: *mut u8, size: *mut u32, flags: u32), {
+    if flags > 1 { return CR_INVALID_FLAG; }
+    let Some(guid) = read_guid(class) else { return CR_INVALID_POINTER; };
+    let Some(key) = read_key(key) else { return CR_FAILURE; };
+    if ty.is_null() || !accessible(size as usize, 4, true) || (out.is_null() && size.read_unaligned() != 0) {
+        return CR_INVALID_POINTER;
+    }
+    match registry::class_value(guid, key, flags) {
+        Ok(value) => write_value(ty, out, size.read_unaligned(), size, Some(value)),
+        Err(cr) => { size.write_unaligned(0); cr }
+    }
+});
+
+local_cm!(CM_Get_Class_Property_Keys, CM_Get_Class_Property_Keys_Ex,
+(class: *const u8, out: *mut u8, count: *mut u32, flags: u32), {
+    if flags > 1 { return CR_INVALID_FLAG; }
+    let Some(guid) = read_guid(class) else { return CR_INVALID_POINTER; };
+    if !accessible(count as usize, 4, true) || (out.is_null() && count.read_unaligned() != 0) { return CR_INVALID_POINTER; }
+    match registry::class_keys(guid, flags) {
+        Ok(keys) if keys.is_empty() => { count.write_unaligned(0); CR_SUCCESS }
+        Ok(keys) => write_keys(out, count.read_unaligned(), count, &keys),
+        Err(cr) => { count.write_unaligned(0); cr }
+    }
+});
+
+unsafe fn class_description<T: Unit>(
+    class: *const u8,
+    out: *mut T,
+    capacity: u32,
+    required: *mut u32,
+) -> BOOL {
+    let Some(guid) = read_guid(class) else {
+        return setup_error(ERROR_INVALID_PARAMETER);
+    };
+    let Some(description) = registry::class_text(guid, CLASS_DESCRIPTION) else {
+        return setup_error(0xe000_0206); // ERROR_INVALID_CLASS
+    };
+    devices::finish(devices::write_text(&description, out, capacity, required))
+}
+
+pub unsafe extern "win64" fn SetupDiGetClassDescriptionA(
+    class: *const u8,
+    out: LPSTR,
+    capacity: u32,
+    required: *mut u32,
+) -> BOOL {
+    class_description(class, out, capacity, required)
+}
+
+pub unsafe extern "win64" fn SetupDiGetClassDescriptionW(
+    class: *const u8,
+    out: LPWSTR,
+    capacity: u32,
+    required: *mut u32,
+) -> BOOL {
+    class_description(class, out, capacity, required)
+}
+
+local_setup_ex!(SetupDiGetClassDescriptionExA, SetupDiGetClassDescriptionA, LPCSTR,
+    (class: *const u8, out: LPSTR, capacity: u32, required: *mut u32));
+local_setup_ex!(SetupDiGetClassDescriptionExW, SetupDiGetClassDescriptionW, LPCWSTR,
+    (class: *const u8, out: LPWSTR, capacity: u32, required: *mut u32));
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::ptr::{null, null_mut};
+
+    #[test]
+    fn local_machine_connections_are_independent_and_revocable() {
+        unsafe {
+            let mut bytes = [0xccu8; 10];
+            let output = bytes.as_mut_ptr().add(1).cast::<HANDLE>();
+            assert_eq!(CM_Connect_MachineW(null(), null_mut()), CR_INVALID_POINTER);
+            assert_eq!(CM_Connect_MachineA(b"server\0".as_ptr(), output), CR_ACCESS_DENIED);
+            assert_eq!(bytes, [0xcc; 10]);
+            assert_eq!(CM_Connect_MachineW(null(), output), CR_SUCCESS);
+            let machine = output.read_unaligned();
+            assert!(!machine.is_null());
+            assert_eq!(CM_Connect_MachineA(b"\0".as_ptr(), output), CR_SUCCESS);
+            let other = output.read_unaligned();
+            assert_ne!(machine, other);
+            assert_eq!((bytes[0], bytes[9]), (0xcc, 0xcc));
+            let mut guid = [0u8; 16];
+            assert_eq!(CM_Enumerate_Classes_Ex(1, guid.as_mut_ptr(), 0, machine), CR_SUCCESS);
+            assert_eq!(guid, GUID_DEVCLASS_DISPLAY);
+            assert_eq!(CM_Get_Version_Ex(machine), CM_Get_Version());
+            assert_eq!(CM_Disconnect_Machine(machine), CR_SUCCESS);
+            assert_eq!(CM_Get_Version_Ex(machine), 0);
+            assert_eq!(CM_Enumerate_Classes_Ex(1, guid.as_mut_ptr(), 0, machine), CR_CALL_NOT_IMPLEMENTED);
+            assert_eq!(CM_Disconnect_Machine(machine), CR_INVALID_DATA);
+            assert_eq!(CM_Is_Version_Available_Ex(CM_Get_Version(), other), TRUE);
+            assert_eq!(CM_Disconnect_Machine(other), CR_SUCCESS);
+        }
+    }
+
+    #[test]
+    fn setup_description_counts_characters_and_cm_class_properties_count_bytes() {
+        unsafe {
+            let class = GUID_DEVCLASS_DISPLAY.as_ptr();
+            let mut buf = [0xccu8; 100];
+            let mut keys = [0xccu8; 282];
+            let p = buf.as_mut_ptr().add(1);
+            let first = keys.as_mut_ptr().add(1);
+            let mut size = 0;
+            assert_eq!(SetupDiGetClassDescriptionA(class, null_mut(), 0, &mut size), FALSE);
+            assert_eq!((crate::teb::last_error(), size), (ERROR_INSUFFICIENT_BUFFER, 17));
+            assert_eq!(SetupDiGetClassDescriptionExW(class, p.cast(), 16, &mut size, null(), null_mut()), FALSE);
+            assert_eq!(buf, [0xcc; 100]);
+            assert_eq!(SetupDiGetClassDescriptionW(class, p.cast(), size, null_mut()), TRUE);
+            assert_eq!(crate::strings::from_wide(p.cast()), "Display adapters");
+            assert_eq!((buf[0], buf[35]), (0xcc, 0xcc));
+            let desc = buf[1..35].to_vec();
+            assert_eq!(SetupDiGetClassDescriptionExA(GUID_HIDCLASS.as_ptr(), p, 99, &mut size, null(), null_mut()), TRUE);
+            assert_eq!(crate::strings::from_ansi(p), "Human Interface Devices");
+            assert_eq!(size, 24);
+            assert_eq!(SetupDiGetClassDescriptionA([0x99; 16].as_ptr(), p, 99, &mut size), FALSE);
+            assert_eq!((crate::teb::last_error(), size), (0xe000_0206, 24));
+            let mut count = 0;
+            assert_eq!(CM_Get_Class_Property_Keys(class, null_mut(), &mut count, 0), CR_BUFFER_SMALL);
+            assert!((4..=14).contains(&count));
+            assert_eq!(CM_Get_Class_Property_Keys_Ex(class, first, &mut count, 0, null_mut()), CR_SUCCESS);
+            assert_eq!((keys[0], keys[1 + count as usize * 20]), (0xcc, 0xcc));
+            assert_eq!(read_key(first), Some(CLASS_NAME));
+            assert_eq!(read_key(first.add(20)), Some(CLASS_DESCRIPTION));
+            assert_eq!(read_key(first.add(40)), Some(NAME));
+            let mut ty = 0;
+            for i in 0..3 {
+                let key = first.add(i * 20);
+                size = 0;
+                assert_eq!(CM_Get_Class_PropertyW(class, key, &mut ty, null_mut(), &mut size, 0), CR_BUFFER_SMALL);
+                assert_eq!(ty, DEVPROP_TYPE_STRING);
+                assert_eq!(size, if i == 0 { 16 } else { 34 });
+                assert_eq!(CM_Get_Class_Property_ExW(class, key, &mut ty, p, &mut size, 0, null_mut()), CR_SUCCESS);
+                if i == 0 {
+                    assert_eq!(crate::strings::from_wide(p.cast()), "Display");
+                } else {
+                    assert_eq!(&buf[1..35], desc.as_slice());
+                }
+            }
+            assert_eq!(CM_Get_Class_PropertyW(class, null(), &mut ty, p, &mut size, 0), CR_FAILURE);
+            assert_eq!(CM_Get_Class_PropertyW([0x99; 16].as_ptr(), first, &mut ty, p, &mut size, 0), CR_NO_SUCH_REGISTRY_KEY);
+            assert_eq!(size, 0);
+            assert_eq!(crate::lookup("cfgmgr32.dll", "CM_Get_Class_PropertyW"), Some(CM_Get_Class_PropertyW as *const ()));
+        }
+    }
 
     #[test]
     fn configmgr_tree_and_property_status_share_the_live_nodes() {
@@ -1268,6 +1582,33 @@ mod tests {
             );
             assert_eq!(CM_Locate_DevNodeA(&mut node, ansi.as_ptr(), 0), CR_SUCCESS);
             assert_eq!(node, DISPLAY_DEVINST);
+        }
+    }
+
+    #[test]
+    fn invalid_id_size_outputs_are_rejected_before_missing_interface_updates() {
+        use std::ptr::dangling_mut;
+        unsafe {
+            assert_eq!(
+                CM_Get_Device_ID_Size(dangling_mut(), DISPLAY_DEVINST, 0),
+                CR_INVALID_POINTER
+            );
+            let missing = to_wide_z("missing");
+            let mut ty = 0xcc;
+            assert_eq!(
+                CM_Get_Device_Interface_PropertyW(
+                    missing.as_ptr(), null(), &mut ty, null_mut(), dangling_mut(), 0
+                ),
+                CR_INVALID_POINTER
+            );
+            assert_eq!(ty, 0xcc);
+            let malformed = to_wide_z(r"\\?\pci#missing#{5b45201d-f2f2-4f3b-aé2-30ff1f953599}");
+            let mut count = 0;
+            assert_eq!(
+                CM_Get_Device_Interface_Property_KeysW(malformed.as_ptr(), null_mut(), &mut count, 0),
+                CR_INVALID_DATA
+            );
+            assert_eq!(count, 0);
         }
     }
 

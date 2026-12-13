@@ -66,12 +66,9 @@ pub(super) const CLSID_FX_REVERB: GUID = GUID::new(
     0x4807,
     [0xB6, 0x32, 0xB1, 0x37, 0x35, 0x2E, 0x85, 0x96],
 );
-pub(super) const CLSID_FX_ECHO: GUID = GUID::new(
-    0x5039_D740,
-    0xF736,
-    0x449A,
-    [0x84, 0xD3, 0xA5, 0x62, 0x02, 0x55, 0xF4, 0x87],
-);
+// Wine 12.0-rc2 include/xapofx.h specifies the same modern FXEcho CLSID
+// (ending 02557b87) for the system XAudio2 and XAPOFX factories.
+pub(super) use crate::misc::xapofx1_5::CLSID_FX_ECHO;
 // Legacy DirectX SDK (XAudio2.7 / XAPOFX1_5) CLSIDs.
 pub(super) const CLSID_FX_EQ_27: GUID = GUID::new(
     0xA90B_C001,

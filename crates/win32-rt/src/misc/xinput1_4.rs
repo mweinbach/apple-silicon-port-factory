@@ -1745,13 +1745,15 @@ mod tests {
         );
         // Concurrent writer hammering slot 2 while 4 reader threads verify zero torn snapshots.
         let stop = Arc::new(AtomicBool::new(false));
+        let (sampled, samples_rx) = std::sync::mpsc::channel();
         let mut readers = Vec::new();
         for tid in 0..4usize {
             let stop_r = Arc::clone(&stop);
+            let sampled = sampled.clone();
             readers.push(std::thread::spawn(move || {
                 let mut st = State::default();
                 let mut last_pkt = 0u32;
-                let mut samples = 0u64;
+                let mut saw_update = false;
                 while !stop_r.load(Ordering::Acquire) {
                     let rc = unsafe {
                         if tid % 2 == 0 {
@@ -1781,11 +1783,16 @@ mod tests {
                         );
                     }
                     last_pkt = st.packet;
-                    samples += 1;
+                    if !saw_update && v != 0 {
+                        saw_update = true;
+                        sampled.send(()).unwrap();
+                    }
                 }
-                assert!(samples > 0);
+                assert!(saw_update, "reader {tid} missed all updates");
             }));
         }
+        drop(sampled);
+        let mut observed = 0;
         for i in 1i16..=4000 {
             let lt = i as u8;
             backend_update(
@@ -1800,12 +1807,24 @@ mod tests {
                     thumb_ry: -i,
                 },
             );
+            // A fast writer can finish before a delayed reader is scheduled.
+            // Require all four to validate an actual update halfway through,
+            // then keep writing while the readers sample concurrently.
+            if i == 2000 {
+                for _ in 0..readers.len() {
+                    if samples_rx.recv_timeout(std::time::Duration::from_secs(5)).is_err() {
+                        break;
+                    }
+                    observed += 1;
+                }
+            }
         }
         stop.store(true, Ordering::Release);
         for r in readers {
             r.join().unwrap();
         }
         backend_disconnect(2);
+        assert_eq!(observed, 4);
     }
 
     #[test]

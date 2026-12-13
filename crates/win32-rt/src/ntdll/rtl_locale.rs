@@ -354,6 +354,47 @@ fn merge(list: &mut Vec<ResolvedLocale>, items: &[ResolvedLocale], parents: bool
     }
 }
 
+// Wine 12.0-rc2 dlls/ntdll/locale.c, get_resource_lcids. Explicit
+// requests try the selected locale and its parents before neutral. A
+// neutral request instead tries neutral before the merged UI preferences.
+pub(crate) fn resource_language_order(lcid: u32) -> Vec<u16> {
+    let id = lcid as u16;
+    let primary = id & 0x03ff;
+    let mut merged = Vec::new();
+    let mut order = Vec::new();
+    if primary != 0 {
+        order.push(id);
+        if let Some(selected) = locale_by_id(lcid) {
+            merge(&mut merged, &[selected], true);
+        }
+    } else {
+        order.push(0);
+        THREAD_PREFS.with(|prefs| merge(&mut merged, &prefs.borrow(), true));
+        let process = PROCESS_LANGUAGES.read().unwrap().clone();
+        merge(&mut merged, &process, true);
+        // The runtime's user and system defaults both resolve to en-US.
+        let default = if id >> 10 == 2 { 0x800 } else { 0x400 };
+        if let Some(locale) = resolve_lcid(default) {
+            merge(&mut merged, &[locale], true);
+        }
+    }
+    for locale in merged {
+        let lang = locale.lcid as u16;
+        if lang != 0 && !order.contains(&lang) {
+            order.push(lang);
+        }
+    }
+    if primary != 0 {
+        if order.len() == 1 && primary != id {
+            order.push(primary);
+        }
+        order.push(0);
+    } else if !order.contains(&0x409) {
+        order.push(0x409);
+    }
+    order
+}
+
 unsafe fn set_preferred(thread: bool, flags: u32, buffer: LPCWSTR, count: *mut u32) -> NTSTATUS {
     let mut langs = Vec::new();
     let mut p = buffer;
@@ -582,6 +623,25 @@ mod tests {
             assert_eq!(from_wide(descriptor.buf), "en-US");
             super::super::RtlFreeUnicodeString(&mut descriptor);
         }
+    }
+
+    #[test]
+    fn resource_languages_distinguish_explicit_and_neutral_requests() {
+        assert_eq!(resource_language_order(0x0409), [0x0409, 9, 0]);
+        assert_eq!(resource_language_order(0x8000_fee1), [0xfee1, 0x02e1, 0]);
+        std::thread::spawn(|| unsafe {
+            let preferred = to_wide_z("fr-CA\0");
+            assert_eq!(
+                RtlSetThreadPreferredUILanguages(NAME, preferred.as_ptr(), null_mut()),
+                STATUS_SUCCESS
+            );
+            let order = resource_language_order(0);
+            assert_eq!(&order[..2], &[0, 0x0c0c]);
+            assert!(order.contains(&0x409));
+            assert_eq!(resource_language_order(0x0409), [0x0409, 9, 0]);
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]

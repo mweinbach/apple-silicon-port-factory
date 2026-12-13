@@ -19,8 +19,8 @@ use super::format_helpers::{
     checked_stride_for_format, lookup_video_format, make_fourcc, mediatype_guid,
 };
 use super::{
-    IID_IMF2DBuffer, IID_IMF2DBuffer2, IID_IMFMediaBuffer, MF_E_INVALIDMEDIATYPE,
-    MF_E_INVALIDREQUEST,
+    IID_IMF2DBuffer, IID_IMF2DBuffer2, IID_IMFGetService, IID_IMFMediaBuffer, MF_E_INVALIDMEDIATYPE,
+    MF_E_INVALIDREQUEST, MF_E_UNSUPPORTED_SERVICE, MR_BUFFER_SERVICE,
 };
 
 /// Planar chroma layout for multi-plane YUV 2D buffers (Wine 11.23 `dlls/mfplat/buffer.c`).
@@ -250,11 +250,13 @@ impl MemBufState {
 struct MemBufObj {
     vtbl_media: *const usize, // offset 0: IMFMediaBuffer (canonical IUnknown)
     vtbl_2d: *const usize,    // offset 8: IMF2DBuffer2
+    vtbl_service: *const usize, // offset 16: IMFGetService for 2D allocations
     refs: AtomicU32,
     state: Mutex<MemBufState>,
 }
 
 const MEMBUF_2D_OFFSET: usize = std::mem::offset_of!(MemBufObj, vtbl_2d);
+const SERVICE_OFFSET: usize = std::mem::offset_of!(MemBufObj, vtbl_service);
 
 #[inline]
 unsafe fn membuf_from_primary<'a>(this: usize) -> Option<&'a MemBufObj> {
@@ -290,6 +292,10 @@ unsafe fn membuf_qi_inner(obj: &MemBufObj, riid: *const Guid, ppv: *mut *mut c_v
     } else if !obj.vtbl_2d.is_null() && (iid == IID_IMF2DBuffer || iid == IID_IMF2DBuffer2) {
         obj.refs.fetch_add(1, Ordering::AcqRel);
         std::ptr::write_unaligned(ppv, (base + MEMBUF_2D_OFFSET) as *mut c_void);
+        S_OK
+    } else if !obj.vtbl_service.is_null() && iid == IID_IMFGetService {
+        obj.refs.fetch_add(1, Ordering::AcqRel);
+        ppv.write_unaligned((base + SERVICE_OFFSET) as *mut c_void);
         S_OK
     } else {
         E_NOINTERFACE
@@ -721,11 +727,68 @@ fn membuf_2d_vtable() -> &'static [usize; 12] {
     })
 }
 
+unsafe extern "win64" fn service_qi(
+    this: usize,
+    iid: *const Guid,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    membuf_qi(this.saturating_sub(SERVICE_OFFSET), iid, out)
+}
+
+unsafe extern "win64" fn service_add_ref(this: usize) -> u32 {
+    membuf_add_ref(this.saturating_sub(SERVICE_OFFSET))
+}
+
+unsafe extern "win64" fn service_release(this: usize) -> u32 {
+    membuf_release(this.saturating_sub(SERVICE_OFFSET))
+}
+
+// A 2D system-memory allocation exposes the service interface but owns no
+// device surface. Wine 12.0-rc2 dlls/evr/tests/evr.c checks the E_NOTIMPL
+// result for MR_BUFFER_SERVICE on these buffers (Copyright 2018 Zebediah
+// Figura, LGPL-2.1-or-later). D3D buffers have a separate service provider.
+unsafe extern "win64" fn get_service(
+    _this: usize,
+    service: *const Guid,
+    iid: *const Guid,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    write_null_out(out);
+    if iid.is_null() || service.is_null() {
+        return E_POINTER;
+    }
+    if read_guid(service) == Some(MR_BUFFER_SERVICE) {
+        crate::types::E_NOTIMPL
+    } else {
+        MF_E_UNSUPPORTED_SERVICE
+    }
+}
+
+fn service_vtable() -> &'static [usize; 4] {
+    static TABLE: OnceLock<[usize; 4]> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        register_vtable([
+            service_qi as *const () as usize,
+            service_add_ref as *const () as usize,
+            service_release as *const () as usize,
+            get_service as *const () as usize,
+        ])
+    })
+}
+
 fn create_membuf_obj(state: MemBufState, expose_2d: bool) -> *mut c_void {
     let obj = Box::new(MemBufObj {
         vtbl_media: membuf_media_vtable().as_ptr(),
         vtbl_2d: if expose_2d {
             membuf_2d_vtable().as_ptr()
+        } else {
+            std::ptr::null()
+        },
+        vtbl_service: if state.is_2d {
+            service_vtable().as_ptr()
         } else {
             std::ptr::null()
         },
@@ -887,19 +950,13 @@ pub(super) unsafe fn create_buffer_from_media_type(
     create_linear_buffer(length, align, false, out)
 }
 
-pub(super) unsafe fn create_2d_media_buffer(
+fn layout_2d_media_buffer(
     dw_width: u32,
-    dw_height: u32,
     dw_fourcc: u32,
     f_bottom_up: BOOL,
-    pp_buffer: *mut *mut c_void,
-) -> HRESULT {
-    if pp_buffer.is_null() {
-        return E_POINTER;
-    }
-    write_null_out(pp_buffer);
+) -> Result<(u32, u32, PlanarLayout), HRESULT> {
     if dw_width == 0 {
-        return E_INVALIDARG;
+        return Err(E_INVALIDARG);
     }
 
     const FOURCC_NV12: u32 = make_fourcc(b'N', b'V', b'1', b'2');
@@ -915,13 +972,13 @@ pub(super) unsafe fn create_2d_media_buffer(
 
     let subtype = mediatype_guid(dw_fourcc);
     let Some(fmt) = lookup_video_format(&subtype) else {
-        return MF_E_INVALIDMEDIATYPE;
+        return Err(MF_E_INVALIDMEDIATYPE);
     };
     if fmt.yuv && f_bottom_up != 0 {
-        return MF_E_INVALIDMEDIATYPE;
+        return Err(MF_E_INVALIDMEDIATYPE);
     }
     let Some(row_bytes) = checked_stride_for_format(fmt, dw_width).filter(|&b| b > 0) else {
-        return E_INVALIDARG;
+        return Err(E_INVALIDARG);
     };
     let planar = match dw_fourcc {
         FOURCC_NV12 | FOURCC_P010 => PlanarLayout::Nv12,
@@ -935,7 +992,31 @@ pub(super) unsafe fn create_2d_media_buffer(
         .checked_next_multiple_of(planar.row_alignment())
         .filter(|&pitch| pitch <= i32::MAX as u32)
     else {
-        return E_INVALIDARG;
+        return Err(E_INVALIDARG);
+    };
+    Ok((row_bytes, stride, planar))
+}
+
+/// Check the same aligned pitch and plane sizes as the actual allocation.
+pub(super) fn media_buffer_2d_size(width: u32, height: u32, fourcc: u32) -> Result<u32, HRESULT> {
+    let (_, stride, planar) = layout_2d_media_buffer(width, fourcc, FALSE)?;
+    planar.total_bytes(stride, height).ok_or(E_INVALIDARG)
+}
+
+pub(super) unsafe fn create_2d_media_buffer(
+    dw_width: u32,
+    dw_height: u32,
+    dw_fourcc: u32,
+    f_bottom_up: BOOL,
+    pp_buffer: *mut *mut c_void,
+) -> HRESULT {
+    if pp_buffer.is_null() {
+        return E_POINTER;
+    }
+    write_null_out(pp_buffer);
+    let (row_bytes, stride, planar) = match layout_2d_media_buffer(dw_width, dw_fourcc, f_bottom_up) {
+        Ok(layout) => layout,
+        Err(hr) => return hr,
     };
     let state = match MemBufState::new_2d(row_bytes, dw_height, stride, f_bottom_up != 0, planar) {
         Ok(s) => s,

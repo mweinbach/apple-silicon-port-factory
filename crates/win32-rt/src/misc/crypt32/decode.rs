@@ -31,6 +31,7 @@ pub(super) const X509_AUTHORITY_KEY_ID2: usize = 31;
 pub(super) const X509_AUTHORITY_INFO_ACCESS: usize = 32;
 pub(super) const PKCS_CONTENT_INFO: usize = 33;
 pub(super) const X509_CRL_DIST_POINTS: usize = 35;
+pub(super) const X509_ISSUING_DIST_POINT: usize = 54;
 pub(super) const X509_DSS_SIGNATURE: usize = 40;
 pub(super) const PKCS_PRIVATE_KEY_INFO: usize = 44;
 pub(super) const PKCS_ENCRYPTED_PRIVATE_KEY_INFO: usize = 45;
@@ -60,7 +61,7 @@ pub(super) const MAX_CRL_ENTRIES: usize = 65_536;
 // Single-buffer relocating DecodeArena for CryptDecodeObject / Ex
 // ---------------------------------------------------------------------------
 
-struct DecodeArena {
+pub(super) struct DecodeArena {
     buf: Vec<u8>,
     /// Byte offsets within `buf` holding a 64-bit relative offset to rebase onto `dest_base`.
     relocs: Vec<usize>,
@@ -219,6 +220,18 @@ impl DecodeArena {
         TRUE
     }
 
+    // The OID dispatcher owns allocation for the GeneralNames codecs.
+    // Its second pass supplies the final buffer for relocating pointers.
+    pub(super) unsafe fn copy_to(&self, output: *mut c_void, size: *mut u32) -> BOOL {
+        if !super::guest_writable(size, 1) || (!output.is_null()
+            && size.read_unaligned() as usize >= self.buf.len()
+            && !super::guest_writable(output.cast::<u8>(), self.buf.len()))
+        {
+            return super::crypt_error(err::ERROR_INVALID_PARAMETER);
+        }
+        self.finish(0, std::ptr::null(), output, size)
+    }
+
     unsafe fn copy_relocated_into(&self, dst: *mut u8) {
         if !self.buf.is_empty() {
             std::ptr::copy_nonoverlapping(self.buf.as_ptr(), dst, self.buf.len());
@@ -247,7 +260,7 @@ fn decode_der_i32(val: &[u8]) -> Option<i32> {
     Some(acc)
 }
 
-fn decode_der_u32(val: &[u8]) -> Option<u32> {
+pub(super) fn decode_der_u32(val: &[u8]) -> Option<u32> {
     let mut s = val;
     while s.len() > 1 && s[0] == 0 {
         s = &s[1..];
@@ -553,7 +566,7 @@ fn decode_attributes_list_into(arena: &mut DecodeArena, base_off: usize, elems: 
     true
 }
 
-fn decode_x509_object(lpsz_struct_type: *const u8, der: &[u8], dw_flags: u32) -> Result<DecodeArena, u32> {
+pub(super) fn decode_x509_object(lpsz_struct_type: *const u8, der: &[u8], dw_flags: u32) -> Result<DecodeArena, u32> {
     let raw_stype = lpsz_struct_type as usize;
     let stype: usize = if raw_stype <= 0xFFFF {
         raw_stype
@@ -564,6 +577,7 @@ fn decode_x509_object(lpsz_struct_type: *const u8, der: &[u8], dw_flags: u32) ->
             "2.5.29.15" => X509_KEY_USAGE,
             "2.5.29.17" | "2.5.29.18" => X509_ALTERNATE_NAME,
             "2.5.29.19" => X509_BASIC_CONSTRAINTS2,
+            "2.5.29.28" => X509_ISSUING_DIST_POINT,
             "2.5.29.31" => X509_CRL_DIST_POINTS,
             "2.5.29.32" => X509_CERT_POLICIES,
             "2.5.29.35" => X509_AUTHORITY_KEY_ID2,
@@ -1037,6 +1051,25 @@ fn decode_x509_object(lpsz_struct_type: *const u8, der: &[u8], dw_flags: u32) ->
             }
             Ok(arena)
         }
+        X509_ISSUING_DIST_POINT => {
+            // CRL_ISSUING_DIST_POINT is 64 bytes on Win64. The encode-side
+            // layout assertions cover each bit-blob and flag offset.
+            let point = super::distribution::issuing(der)?;
+            let off = arena.alloc_aligned(64, 8);
+            if let Some(entries) = point.name {
+                arena.write_u32(off, 1); // CRL_DIST_POINT_FULL_NAME
+                if !decode_alt_name_entries_into(&mut arena, off + 8, &entries) {
+                    return Err(CRYPT_E_ASN1_BADTAG);
+                }
+            }
+            arena.write_u32(off + 24, u32::from(point.users));
+            arena.write_u32(off + 28, u32::from(point.authorities));
+            if let Some((bits, unused)) = point.reasons {
+                arena.write_bit_blob(off + 32, bits, unused);
+            }
+            arena.write_u32(off + 56, u32::from(point.indirect));
+            Ok(arena)
+        }
         X509_CRL_DIST_POINTS => {
             // CRL_DIST_POINTS_INFO (16B): cDistPoint (u32 @ 0), rgDistPoint (*mut CRL_DIST_POINT @ 8)
             // CRL_DIST_POINT (64B):
@@ -1470,6 +1503,12 @@ pub(super) unsafe fn crypt_decode_object_ex_impl(
     pv_struct_info: *mut c_void,
     pcb_struct_info: *mut u32,
 ) -> BOOL {
+    if let Some(result) = super::oid::decode(
+        dw_cert_encoding_type, lpsz_struct_type, pb_encoded, cb_encoded, dw_flags,
+        p_decode_para, pv_struct_info, pcb_struct_info,
+    ) {
+        return result;
+    }
     if (dw_cert_encoding_type & (X509_ASN_ENCODING | PKCS_7_ASN_ENCODING)) == 0
         || pb_encoded.is_null()
         || cb_encoded == 0
@@ -2266,12 +2305,47 @@ fn oid_table() -> &'static [OwnedOidEntry] {
             OwnedOidEntry::new("1.3.6.1.5.5.7.3.4", "Secure Email", CRYPT_ENHKEY_USAGE_OID_GROUP_ID, 0, &[], "", ""),
             OwnedOidEntry::new("1.3.6.1.5.5.7.3.8", "Time Stamping", CRYPT_ENHKEY_USAGE_OID_GROUP_ID, 0, &[], "", ""),
             OwnedOidEntry::new("1.3.6.1.5.5.7.3.9", "OCSP Signing", CRYPT_ENHKEY_USAGE_OID_GROUP_ID, 0, &[], "", ""),
+            // Additional group 7 entries from Wine 12.0-rc2 dlls/crypt32/{oid.c,crypt32.rc}
+            // and include/wincrypt.h. Copyright 2002 Mike McCormack for CodeWeavers,
+            // 2005-2006 Juan Lang and 2018 Dmitry Timoshkov. LGPL-2.1-or-later.
+            OwnedOidEntry::new("1.3.6.1.4.1.311.10.3.1", "Microsoft Trust List Signing", CRYPT_ENHKEY_USAGE_OID_GROUP_ID, 0, &[], "", ""),
+            OwnedOidEntry::new("1.3.6.1.4.1.311.10.3.2", "Microsoft Time Stamping", CRYPT_ENHKEY_USAGE_OID_GROUP_ID, 0, &[], "", ""),
+            OwnedOidEntry::new("1.3.6.1.5.5.7.3.5", "IP security end system", CRYPT_ENHKEY_USAGE_OID_GROUP_ID, 0, &[], "", ""),
+            OwnedOidEntry::new("1.3.6.1.5.5.7.3.6", "IP security tunnel termination", CRYPT_ENHKEY_USAGE_OID_GROUP_ID, 0, &[], "", ""),
+            OwnedOidEntry::new("1.3.6.1.5.5.7.3.7", "IP security user", CRYPT_ENHKEY_USAGE_OID_GROUP_ID, 0, &[], "", ""),
+            OwnedOidEntry::new("1.3.6.1.4.1.311.10.3.4", "Encrypting File System", CRYPT_ENHKEY_USAGE_OID_GROUP_ID, 0, &[], "", ""),
+            OwnedOidEntry::new("1.3.6.1.4.1.311.10.3.5", "Windows Hardware Driver Verification", CRYPT_ENHKEY_USAGE_OID_GROUP_ID, 0, &[], "", ""),
+            OwnedOidEntry::new("1.3.6.1.4.1.311.10.3.6", "Windows System Component Verification", CRYPT_ENHKEY_USAGE_OID_GROUP_ID, 0, &[], "", ""),
+            OwnedOidEntry::new("1.3.6.1.4.1.311.10.3.7", "OEM Windows System Component Verification", CRYPT_ENHKEY_USAGE_OID_GROUP_ID, 0, &[], "", ""),
+            OwnedOidEntry::new("1.3.6.1.4.1.311.10.3.8", "Embedded Windows System Component Verification", CRYPT_ENHKEY_USAGE_OID_GROUP_ID, 0, &[], "", ""),
+            OwnedOidEntry::new("1.3.6.1.4.1.311.10.6.1", "Key Pack Licenses", CRYPT_ENHKEY_USAGE_OID_GROUP_ID, 0, &[], "", ""),
+            OwnedOidEntry::new("1.3.6.1.4.1.311.10.6.2", "License Server Verification", CRYPT_ENHKEY_USAGE_OID_GROUP_ID, 0, &[], "", ""),
+            OwnedOidEntry::new("1.3.6.1.4.1.311.20.2.2", "Smart Card Logon", CRYPT_ENHKEY_USAGE_OID_GROUP_ID, 0, &[], "", ""),
+            OwnedOidEntry::new("1.3.6.1.4.1.311.10.5.1", "Digital Rights", CRYPT_ENHKEY_USAGE_OID_GROUP_ID, 0, &[], "", ""),
+            OwnedOidEntry::new("1.3.6.1.4.1.311.10.3.10", "Qualified Subordination", CRYPT_ENHKEY_USAGE_OID_GROUP_ID, 0, &[], "", ""),
+            OwnedOidEntry::new("1.3.6.1.4.1.311.10.3.11", "Key Recovery", CRYPT_ENHKEY_USAGE_OID_GROUP_ID, 0, &[], "", ""),
+            OwnedOidEntry::new("1.3.6.1.4.1.311.10.3.12", "Document Signing", CRYPT_ENHKEY_USAGE_OID_GROUP_ID, 0, &[], "", ""),
+            OwnedOidEntry::new("1.3.6.1.5.5.8.2.2", "IP security IKE intermediate", CRYPT_ENHKEY_USAGE_OID_GROUP_ID, 0, &[], "", ""),
+            OwnedOidEntry::new("1.3.6.1.4.1.311.10.3.4.1", "File Recovery", CRYPT_ENHKEY_USAGE_OID_GROUP_ID, 0, &[], "", ""),
+            OwnedOidEntry::new("1.3.6.1.4.1.311.10.3.9", "Root List Signer", CRYPT_ENHKEY_USAGE_OID_GROUP_ID, 0, &[], "", ""),
+            OwnedOidEntry::new("1.3.6.1.4.1.311.10.12.1", "All application policies", CRYPT_ENHKEY_USAGE_OID_GROUP_ID, 0, &[], "", ""),
+            OwnedOidEntry::new("1.3.6.1.4.1.311.21.19", "Directory Service Email Replication", CRYPT_ENHKEY_USAGE_OID_GROUP_ID, 0, &[], "", ""),
+            OwnedOidEntry::new("1.3.6.1.4.1.311.20.2.1", "Certificate Request Agent", CRYPT_ENHKEY_USAGE_OID_GROUP_ID, 0, &[], "", ""),
+            OwnedOidEntry::new("1.3.6.1.4.1.311.21.6", "Key Recovery Agent", CRYPT_ENHKEY_USAGE_OID_GROUP_ID, 0, &[], "", ""),
+            OwnedOidEntry::new("1.3.6.1.4.1.311.21.5", "CA Encryption Certificate", CRYPT_ENHKEY_USAGE_OID_GROUP_ID, 0, &[], "", ""),
+            OwnedOidEntry::new("1.3.6.1.4.1.311.10.3.13", "Lifetime Signing", CRYPT_ENHKEY_USAGE_OID_GROUP_ID, 0, &[], "", ""),
             // Policy (group 8)
             OwnedOidEntry::new("2.5.29.32.0", "All issuance policies", CRYPT_POLICY_OID_GROUP_ID, 0, &[], "", ""),
             // KDF (group 10)
             OwnedOidEntry::new("1.2.840.113549.1.5.12", "PBKDF2", CRYPT_KDF_OID_GROUP_ID, CALG_OID_INFO_CNG_ONLY, &[], "PBKDF2", ""),
         ]
     })
+}
+
+pub(super) fn oid_label(group: u32, oid: &str) -> Option<&'static str> {
+    oid_table().iter()
+        .find(|entry| entry.info.dw_group_id == group && entry.oid == oid)
+        .map(|entry| entry.name.as_str())
 }
 
 // Return the same stable, process-owned records as CryptFindOIDInfo.

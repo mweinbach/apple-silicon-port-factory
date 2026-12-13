@@ -193,7 +193,8 @@ pub unsafe extern "win64" fn MonitorFromWindow(hwnd: HWND, flags: u32) -> usize 
 }
 
 pub unsafe extern "win64" fn MonitorFromRect(r: *const RECT, flags: u32) -> usize {
-    if r.is_null() {
+    if !guest::valid(r as usize, std::mem::size_of::<RECT>(), false) {
+        set_error(e::NOACCESS);
         return 0;
     }
     let rect = r.read_unaligned();
@@ -212,6 +213,10 @@ unsafe fn monitor_info(h: usize, mi: *mut u8, wide: bool) -> BOOL {
         set_error(e::INVALID_PARAMETER);
         return FALSE;
     }
+    if !guest::valid(mi as usize, 4, false) {
+        set_error(e::NOACCESS);
+        return FALSE;
+    }
     let cb = (mi as *const u32).read_unaligned();
     let ex_size = if wide { 104 } else { 72 };
     if cb != 40 && cb != ex_size {
@@ -222,6 +227,10 @@ unsafe fn monitor_info(h: usize, mi: *mut u8, wide: bool) -> BOOL {
         set_error(e::INVALID_MONITOR_HANDLE);
         return FALSE;
     };
+    if !guest::valid(mi as usize, cb as usize, true) {
+        set_error(e::NOACCESS);
+        return FALSE;
+    }
     (mi.add(4) as *mut RECT).write_unaligned(m.rect);
     (mi.add(20) as *mut RECT).write_unaligned(m.work);
     (mi.add(36) as *mut u32).write_unaligned(if m.primary { MONITORINFOF_PRIMARY } else { 0 });
@@ -246,89 +255,70 @@ pub unsafe extern "win64" fn GetMonitorInfoA(h: usize, mi: *mut u8) -> BOOL {
 
 type MonitorEnumProc = unsafe extern "win64" fn(usize, usize, *mut RECT, LPARAM) -> BOOL;
 
-const OBJ_DC: u32 = 3;
-const OBJ_MEMDC: u32 = 10;
-const WINDOW_DC_BASE: usize = 0x0300_0000;
-const WINDOW_DC_MASK: usize = 0x00FF_FFFC;
-
-/// Resolve the visible clip box (in virtual-screen coordinates) and DC origin
-/// for a non-zero `HDC`. Returns `None` if `hdc` is not a valid GDI DC handle.
+/// Snapshot bounds in DC coordinates and the screen-space origin. Resolve
+/// window geometry without holding the GDI object table or invoking callbacks.
 unsafe fn dc_clip_and_origin(hdc: usize) -> Option<(RECT, POINT)> {
-    let ty = crate::misc::gdi32::GetObjectType(hdc);
-    if ty != OBJ_DC && ty != OBJ_MEMDC {
+    use crate::misc::gdi32;
+    let (hwnd, outer, clip) = gdi32::monitor_dc_clip(hdc)?;
+    let mut pt = gdi32::POINT::default();
+    if gdi32::GetDCOrgEx(hdc, &mut pt) == FALSE {
         return None;
     }
-    // Window DCs allocated by `gdi32::window_dc(hwnd)` live in
-    // `WINDOW_DC_BASE..WINDOW_DC_BASE + 0x0100_0000` with the low bits carrying
-    // the associated `HWND` (0 for `GetDC(NULL)` screen DC).
-    if (WINDOW_DC_BASE..WINDOW_DC_BASE + 0x0100_0000).contains(&hdc) {
-        let hwnd = hdc & WINDOW_DC_MASK;
-        if hwnd == 0 || hwnd == window::DESKTOP_HWND {
-            return Some((super::misc::virtual_screen(), POINT { x: 0, y: 0 }));
-        }
-        let origin = window::client_origin_screen(hwnd).unwrap_or_default();
-        let (cw, ch) = window::client_size(hwnd).unwrap_or((0, 0));
-        let clip_screen = RECT::new(origin.x, origin.y, origin.x + cw.max(0), origin.y + ch.max(0));
-        return Some((clip_screen, origin));
+    let origin = POINT { x: pt.x, y: pt.y };
+    let clip = clip.map(|r| RECT::new(r.left, r.top, r.right, r.bottom));
+    if hwnd == 0 {
+        return Some((clip?, origin));
     }
-    // Memory / display DCs created by `CreateCompatibleDC` / `CreateDC*` / `CreateICW`.
-    Some((super::misc::virtual_screen(), POINT { x: 0, y: 0 }))
+    let visible = if hwnd == window::DESKTOP_HWND {
+        super::misc::virtual_screen()
+    } else if outer {
+        let r = window::window_rect_screen(hwnd)?;
+        RECT::new(0, 0, r.right.saturating_sub(r.left), r.bottom.saturating_sub(r.top))
+    } else {
+        let (cx, cy) = window::client_size(hwnd)?;
+        RECT::new(0, 0, cx.max(0), cy.max(0))
+    };
+    let limit = clip.map_or(visible, |c| visible.intersect(&c).unwrap_or_default());
+    Some((limit, origin))
 }
 
+/// Wine 12.0-rc2 dlls/win32u/sysparams.c NtUserEnumDisplayMonitors.
+/// Enumerate the primary display first, preserve the caller's DC coordinate
+/// space and propagate the callback's stop result through both entry points.
 pub unsafe extern "win64" fn EnumDisplayMonitors(hdc: usize, clip: *const RECT, proc_: Option<MonitorEnumProc>, lparam: LPARAM) -> BOOL {
     let Some(f) = proc_ else {
         set_error(e::INVALID_PARAMETER);
         return FALSE;
     };
-    let (dc_clip_screen, dc_origin) = if hdc != 0 {
-        let Some((dc_rect, origin)) = dc_clip_and_origin(hdc) else {
-            set_error(crate::types::err::ERROR_INVALID_HANDLE);
+    let (mut limit, origin) = if hdc == 0 {
+        (RECT::new(i32::MIN, i32::MIN, i32::MAX, i32::MAX), POINT::default())
+    } else if let Some(dc) = dc_clip_and_origin(hdc) {
+        dc
+    } else {
+        set_error(err::ERROR_INVALID_HANDLE);
+        return FALSE;
+    };
+    if !clip.is_null() {
+        if !guest::valid(clip as usize, std::mem::size_of::<RECT>(), false) {
+            set_error(e::NOACCESS);
             return FALSE;
-        };
-        if dc_rect.right <= dc_rect.left || dc_rect.bottom <= dc_rect.top {
-            return TRUE;
         }
-        (Some(dc_rect), origin)
-    } else {
-        (None, POINT { x: 0, y: 0 })
-    };
-    // When `hdc != 0`, `lprcClip` is in DC coordinates; convert to virtual-screen
-    // coordinates and intersect with the DC's clip box.
-    let eff_clip_screen: Option<RECT> = if !clip.is_null() {
-        let user_clip = clip.read_unaligned();
-        let user_clip_screen = if hdc != 0 {
-            user_clip.offset(dc_origin.x, dc_origin.y)
-        } else {
-            user_clip
-        };
-        if let Some(dc_rect) = dc_clip_screen {
-            match dc_rect.intersect(&user_clip_screen) {
-                Some(i) => Some(i),
-                None => return TRUE,
-            }
-        } else {
-            if user_clip_screen.right <= user_clip_screen.left || user_clip_screen.bottom <= user_clip_screen.top {
-                return TRUE;
-            }
-            Some(user_clip_screen)
-        }
-    } else {
-        dc_clip_screen
-    };
-    for m in display::monitors() {
-        let mut r = m.rect;
-        if let Some(ref c) = eff_clip_screen {
-            match r.intersect(c) {
-                Some(i) => r = i,
-                None => continue,
-            }
-        }
-        // When `hdc != 0`, callback `lprcMonitor` is in DC coordinates.
-        if hdc != 0 {
-            r = r.offset(-dc_origin.x, -dc_origin.y);
-        }
-        if crate::call_guest8(f as usize, handle_of(&m) as u64, hdc as u64, (&mut r as *mut RECT) as u64, lparam as u64, 0, 0, 0, 0) as BOOL == FALSE {
-            break;
+        let Some(r) = limit.intersect(&clip.read_unaligned()) else { return TRUE };
+        limit = r;
+    }
+    let monitors = display::monitors();
+    let ordered = monitors.iter().filter(|m| m.primary)
+        .chain(monitors.iter().filter(|m| !m.primary));
+    for m in ordered {
+        let relative = RECT::new(
+            m.rect.left.saturating_sub(origin.x),
+            m.rect.top.saturating_sub(origin.y),
+            m.rect.right.saturating_sub(origin.x),
+            m.rect.bottom.saturating_sub(origin.y),
+        );
+        let Some(mut r) = relative.intersect(&limit) else { continue };
+        if crate::call_guest8(f as usize, handle_of(m) as u64, hdc as u64, (&mut r as *mut RECT) as u64, lparam as u64, 0, 0, 0, 0) as BOOL == FALSE {
+            return FALSE;
         }
     }
     TRUE
@@ -353,22 +343,45 @@ const DISP_CHANGE_BADPARAM: i32 = -5;
 const CDS_TEST: u32 = 0x0000_0002;
 const CDS_NORESET: u32 = 0x1000_0000;
 
+/// The active VidPN source IDs are the zero-based positions reported by
+/// QueryDisplayConfig. Accept only the device names we advertise, ignoring
+/// case. An omitted device denotes the primary source.
+pub(crate) fn display_source(name: Option<&str>) -> Option<u32> {
+    u32::try_from(source_index(&display::monitors(), name)?).ok()
+}
+
+fn source_index(monitors: &[Monitor], name: Option<&str>) -> Option<usize> {
+    match name {
+        Some(name) => (0..monitors.len())
+            .find(|i| name.eq_ignore_ascii_case(&format!(r"\\.\DISPLAY{}", i + 1))),
+        None => monitors.iter().position(|m| m.primary).or_else(|| (!monitors.is_empty()).then_some(0)),
+    }
+}
+
+unsafe fn display_name(device: *const u8, wide: bool) -> Result<Option<String>, ()> {
+    if device.is_null() {
+        return Ok(None);
+    }
+    let text = guest::text(device, !wide, 260).ok_or_else(|| set_error(e::NOACCESS))?;
+    Ok((!text.is_empty()).then_some(text))
+}
+
+pub(crate) fn window_display_source(hwnd: usize) -> Option<u32> {
+    if hwnd == window::DESKTOP_HWND {
+        return display_source(None);
+    }
+    if hwnd == 0 || !window::exists(hwnd) {
+        return None;
+    }
+    let monitor = window_monitor(hwnd, MONITOR_DEFAULTTONEAREST)?;
+    let index = display::monitors().iter().position(|m| m.id == monitor.id)?;
+    u32::try_from(index).ok()
+}
+
 fn resolve_display_device(device: Option<&str>) -> Option<(usize, Monitor)> {
     let ms = display::monitors();
-    match device {
-        Some(n) => {
-            let idx = n
-                .trim_start_matches("\\\\.\\DISPLAY")
-                .parse::<usize>()
-                .ok()
-                .and_then(|i| i.checked_sub(1))?;
-            ms.get(idx).cloned().map(|m| (idx, m))
-        }
-        None => {
-            let idx = ms.iter().position(|m| m.primary).unwrap_or(0);
-            ms.get(idx).cloned().map(|m| (idx, m))
-        }
-    }
+    let index = source_index(&ms, device)?;
+    Some((index, ms.get(index)?.clone()))
 }
 
 fn devmode_hz(num: u32, den: u32) -> u32 {
@@ -387,6 +400,24 @@ unsafe fn enum_display_settings_impl(device: Option<&str>, mode: u32, dm: *mut u
     let Some((idx, m)) = resolve_display_device(device) else {
         return FALSE;
     };
+    // Windows applications can pass the older DEVMODE layout ending
+    // immediately after dmDisplayFrequency. Never clear later fields beyond
+    // the declared dmSize. A zero size retains the full-layout convention.
+    let (offset, minimum, full) = if wide { (68, 188, 220) } else { (36, 124, 156) };
+    if !guest::valid(dm as usize, offset + 2, false) {
+        set_error(e::NOACCESS);
+        return FALSE;
+    }
+    let declared = dm.add(offset).cast::<u16>().read_unaligned() as usize;
+    let size = if declared == 0 { full } else { declared.min(full) };
+    if size < minimum {
+        set_error(e::INVALID_PARAMETER);
+        return FALSE;
+    }
+    if !guest::valid(dm as usize, size, true) {
+        set_error(e::NOACCESS);
+        return FALSE;
+    }
     let is_current = mode == ENUM_CURRENT_SETTINGS || mode == ENUM_REGISTRY_SETTINGS;
     let (w, h, hz) = if is_current {
         let (rnum, rden) = m.refresh_rational();
@@ -413,11 +444,11 @@ unsafe fn enum_display_settings_impl(device: Option<&str>, mode: u32, dm: *mut u
 
     if wide {
         // DEVMODEW (220 bytes)
-        std::ptr::write_bytes(dm, 0, 220);
+        std::ptr::write_bytes(dm, 0, size);
         crate::strings::write_wide_trunc(&dev_name, dm as *mut u16, 32);
         std::ptr::write_unaligned(dm.add(64) as *mut u16, 0x0401); // dmSpecVersion
         std::ptr::write_unaligned(dm.add(66) as *mut u16, 0x0401); // dmDriverVersion
-        std::ptr::write_unaligned(dm.add(68) as *mut u16, 220); // dmSize
+        std::ptr::write_unaligned(dm.add(68) as *mut u16, size as u16); // dmSize
         std::ptr::write_unaligned(dm.add(72) as *mut u32, fields);
         if is_current {
             std::ptr::write_unaligned(dm.add(76) as *mut i32, m.rect.left);
@@ -429,11 +460,11 @@ unsafe fn enum_display_settings_impl(device: Option<&str>, mode: u32, dm: *mut u
         std::ptr::write_unaligned(dm.add(184) as *mut u32, hz); // dmDisplayFrequency
     } else {
         // DEVMODEA (156 bytes)
-        std::ptr::write_bytes(dm, 0, 156);
+        std::ptr::write_bytes(dm, 0, size);
         crate::strings::write_ansi_trunc(&dev_name, dm, 32);
         std::ptr::write_unaligned(dm.add(32) as *mut u16, 0x0401); // dmSpecVersion
         std::ptr::write_unaligned(dm.add(34) as *mut u16, 0x0401); // dmDriverVersion
-        std::ptr::write_unaligned(dm.add(36) as *mut u16, 156); // dmSize
+        std::ptr::write_unaligned(dm.add(36) as *mut u16, size as u16); // dmSize
         std::ptr::write_unaligned(dm.add(40) as *mut u32, fields);
         if is_current {
             std::ptr::write_unaligned(dm.add(44) as *mut i32, m.rect.left);
@@ -449,7 +480,7 @@ unsafe fn enum_display_settings_impl(device: Option<&str>, mode: u32, dm: *mut u
 
 /// `EnumDisplaySettingsW` (DEVMODEW, 220 bytes): current mode and full real mode list.
 pub unsafe extern "win64" fn EnumDisplaySettingsW(device: LPCWSTR, mode: u32, dm: *mut u8) -> BOOL {
-    let dev = crate::strings::from_wide_opt(device);
+    let Ok(dev) = display_name(device.cast(), true) else { return FALSE };
     enum_display_settings_impl(dev.as_deref(), mode, dm, true)
 }
 
@@ -458,7 +489,7 @@ pub unsafe extern "win64" fn EnumDisplaySettingsExW(device: LPCWSTR, mode: u32, 
 }
 
 pub unsafe extern "win64" fn EnumDisplaySettingsA(device: LPCSTR, mode: u32, dm: *mut u8) -> BOOL {
-    let dev = crate::strings::from_ansi_opt(device);
+    let Ok(dev) = display_name(device, false) else { return FALSE };
     enum_display_settings_impl(dev.as_deref(), mode, dm, false)
 }
 
@@ -466,21 +497,32 @@ pub unsafe extern "win64" fn EnumDisplaySettingsExA(device: LPCSTR, mode: u32, d
     EnumDisplaySettingsA(device, mode, dm)
 }
 
-fn display_device_info(device: Option<&str>, dev_num: u32) -> Option<(String, String, u32, String, String)> {
+/// Existing virtual CCD monitor interface, shared with the target-name
+/// packet. This guest identity is independent of physical hardware.
+fn monitor_interface_name(id: usize) -> String {
+    format!("\\\\?\\DISPLAY#APP0001#4&1a2b3c&0&UID{}#{{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}}", id + 1)
+}
+
+fn display_device_info(device: Option<&str>, dev_num: u32, interface: bool) -> Option<(String, String, u32, String, String)> {
     const DISPLAY_DEVICE_ATTACHED_TO_DESKTOP: u32 = 0x1;
     const DISPLAY_DEVICE_PRIMARY_DEVICE: u32 = 0x4;
     const DISPLAY_DEVICE_ACTIVE: u32 = 0x1;
     let ms = display::monitors();
     if let Some(dev) = device {
-        let idx = dev.trim_start_matches("\\\\.\\DISPLAY").parse::<usize>().ok().and_then(|i| i.checked_sub(1))?;
-        if idx >= ms.len() || dev_num != 0 {
+        let idx = source_index(&ms, Some(dev))?;
+        if dev_num != 0 {
             return None;
         }
+        let id = if interface {
+            monitor_interface_name(idx)
+        } else {
+            format!("MONITOR\\APPL0001\\{{4d36e96e-e325-11ce-bfc1-08002be10318}}\\{:04}", idx)
+        };
         return Some((
-            format!("{dev}\\Monitor0"),
+            format!(r"\\.\DISPLAY{}\Monitor0", idx + 1),
             "Generic PnP Monitor".to_string(),
             DISPLAY_DEVICE_ACTIVE | 0x2,
-            format!("MONITOR\\APPL0001\\{{4d36e96e-e325-11ce-bfc1-08002be10318}}\\{:04}", idx),
+            id,
             format!("\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Class\\{{4d36e96e-e325-11ce-bfc1-08002be10318}}\\{:04}", idx),
         ));
     }
@@ -494,61 +536,63 @@ fn display_device_info(device: Option<&str>, dev_num: u32) -> Option<(String, St
         format!("\\\\.\\DISPLAY{}", dev_num + 1),
         gpu.name,
         flags,
-        gpu.pci_id,
+        if interface { String::new() } else { gpu.pci_id },
         format!("\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Video\\{{00000000-0000-0000-0000-000000000001}}\\{:04}", dev_num),
     ))
 }
 
-pub unsafe extern "win64" fn EnumDisplayDevicesW(
-    device: LPCWSTR,
-    dev_num: u32,
-    dd: *mut u8,
-    _flags: u32,
-) -> BOOL {
-    if dd.is_null() {
+/// DISPLAY_DEVICE can be an older prefix. Publish complete fields only,
+/// retaining cb and any partially covered field or trailing bytes. The EDD
+/// interface selector names a monitor, and is empty for an adapter query.
+unsafe fn enum_display_devices(device: *const u8, index: u32, dd: *mut u8, flags: u32, wide: bool) -> BOOL {
+    if !guest::valid(dd as usize, 4, false) {
+        set_error(e::NOACCESS);
         return FALSE;
     }
-    let cb = std::ptr::read_unaligned(dd as *const u32);
-    if cb < 840 {
+    let cb = dd.cast::<u32>().read_unaligned() as usize;
+    let width = if wide { 2 } else { 1 };
+    let description = 4 + 32 * width;
+    let state = description + 128 * width;
+    let device_id = state + 4;
+    let device_key = device_id + 128 * width;
+    let full = device_key + 128 * width;
+    if cb < 4 {
+        set_error(e::INVALID_PARAMETER);
         return FALSE;
     }
-    let dev_opt = crate::strings::from_wide_opt(device);
-    let Some((name, desc, flags, id, key)) = display_device_info(dev_opt.as_deref(), dev_num) else {
+    if !guest::valid(dd as usize, cb.min(full), true) {
+        set_error(e::NOACCESS);
+        return FALSE;
+    }
+    let Ok(device) = display_name(device, wide) else { return FALSE };
+    let Some((name, desc, status, id, key)) = display_device_info(device.as_deref(), index, flags & 1 != 0) else {
         return FALSE;
     };
-    std::ptr::write_bytes(dd.add(4), 0, 836);
-    crate::strings::write_wide_trunc(&name, dd.add(4) as *mut u16, 32);
-    crate::strings::write_wide_trunc(&desc, dd.add(68) as *mut u16, 128);
-    std::ptr::write_unaligned(dd.add(324) as *mut u32, flags);
-    crate::strings::write_wide_trunc(&id, dd.add(328) as *mut u16, 128);
-    crate::strings::write_wide_trunc(&key, dd.add(584) as *mut u16, 128);
+    for (offset, units, text) in [(4, 32, name), (description, 128, desc), (device_id, 128, id), (device_key, 128, key)] {
+        if cb >= offset + units * width {
+            let dst = dd.add(offset);
+            std::ptr::write_bytes(dst, 0, units * width);
+            if wide {
+                crate::strings::write_wide_trunc(&text, dst.cast::<u16>(), units);
+            } else {
+                let mut n = text.len().min(units - 1);
+                while !text.is_char_boundary(n) { n -= 1; }
+                std::ptr::copy_nonoverlapping(text.as_ptr(), dst, n);
+            }
+        }
+    }
+    if cb >= device_id {
+        dd.add(state).cast::<u32>().write_unaligned(status);
+    }
     TRUE
 }
 
-pub unsafe extern "win64" fn EnumDisplayDevicesA(
-    device: LPCSTR,
-    dev_num: u32,
-    dd: *mut u8,
-    _flags: u32,
-) -> BOOL {
-    if dd.is_null() {
-        return FALSE;
-    }
-    let cb = std::ptr::read_unaligned(dd as *const u32);
-    if cb < 424 {
-        return FALSE;
-    }
-    let dev_opt = crate::strings::from_ansi_opt(device);
-    let Some((name, desc, flags, id, key)) = display_device_info(dev_opt.as_deref(), dev_num) else {
-        return FALSE;
-    };
-    std::ptr::write_bytes(dd.add(4), 0, 420);
-    crate::strings::write_ansi_buf(&name, dd.add(4), 32);
-    crate::strings::write_ansi_buf(&desc, dd.add(36), 128);
-    std::ptr::write_unaligned(dd.add(164) as *mut u32, flags);
-    crate::strings::write_ansi_buf(&id, dd.add(168), 128);
-    crate::strings::write_ansi_buf(&key, dd.add(296), 128);
-    TRUE
+pub unsafe extern "win64" fn EnumDisplayDevicesW(device: LPCWSTR, dev_num: u32, dd: *mut u8, flags: u32) -> BOOL {
+    enum_display_devices(device.cast(), dev_num, dd, flags, true)
+}
+
+pub unsafe extern "win64" fn EnumDisplayDevicesA(device: LPCSTR, dev_num: u32, dd: *mut u8, flags: u32) -> BOOL {
+    enum_display_devices(device, dev_num, dd, flags, false)
 }
 
 unsafe fn change_display_settings_impl(
@@ -581,11 +625,22 @@ unsafe fn change_display_settings_impl(
     } else {
         (36usize, 40usize, 104usize, 108usize, 112usize, 120usize)
     };
+    if !guest::valid(dm as usize, off_size + 2, false) {
+        return DISP_CHANGE_BADPARAM;
+    }
     let dm_size = std::ptr::read_unaligned(dm.add(off_size) as *const u16) as usize;
     if dm_size < off_fields + 4 {
         return DISP_CHANGE_BADMODE;
     }
+    if !guest::valid(dm as usize, dm_size.min(off_hz + 4), false) {
+        return DISP_CHANGE_BADPARAM;
+    }
     let fields = std::ptr::read_unaligned(dm.add(off_fields) as *const u32);
+    if [(DM_BITSPERPEL, off_bpp), (DM_PELSWIDTH, off_w), (DM_PELSHEIGHT, off_h), (DM_DISPLAYFREQUENCY, off_hz)]
+        .iter().any(|&(field, offset)| fields & field != 0 && dm_size < offset + 4)
+    {
+        return DISP_CHANGE_BADMODE;
+    }
 
     let bpp = if fields & DM_BITSPERPEL != 0 && dm_size >= off_bpp + 4 {
         std::ptr::read_unaligned(dm.add(off_bpp) as *const u32)
@@ -632,7 +687,7 @@ unsafe fn change_display_settings_impl(
             Some(hz) => {
                 let dm_hz = devmode_hz(entry.refresh_num, entry.refresh_den);
                 let rounded = entry.refresh_hz_rounded();
-                (dm_hz as i32 - hz as i32).abs() <= 1 || (rounded as i32 - hz as i32).abs() <= 1
+                dm_hz.abs_diff(hz) <= 1 || rounded.abs_diff(hz) <= 1
             }
             None => true,
         }
@@ -660,7 +715,7 @@ pub unsafe extern "win64" fn ChangeDisplaySettingsExW(
     flags: u32,
     _lparam: *mut std::ffi::c_void,
 ) -> i32 {
-    let dev = crate::strings::from_wide_opt(device);
+    let Ok(dev) = display_name(device.cast(), true) else { return DISP_CHANGE_BADPARAM };
     change_display_settings_impl(dev.as_deref(), dm, hwnd, flags, true)
 }
 
@@ -675,7 +730,7 @@ pub unsafe extern "win64" fn ChangeDisplaySettingsExA(
     flags: u32,
     _lparam: *mut std::ffi::c_void,
 ) -> i32 {
-    let dev = crate::strings::from_ansi_opt(device);
+    let Ok(dev) = display_name(device, false) else { return DISP_CHANGE_BADPARAM };
     change_display_settings_impl(dev.as_deref(), dm, hwnd, flags, false)
 }
 
@@ -683,14 +738,59 @@ pub unsafe extern "win64" fn ChangeDisplaySettingsExA(
 // Display configuration (CCD) API
 // ---------------------------------------------------------------------------
 
-const CCD_ADAPTER_LUID_LOW: u32 = 0x0000_063A;
-const CCD_ADAPTER_LUID_HIGH: i32 = 0;
+/// Use the same guest-visible identity as DXGI and D3DKMT. In a session
+/// without a DXGI adapter retain the preexisting virtual desktop identity
+/// for USER32 alone. Do not promote the fallback to a KMT adapter.
+fn ccd_adapter_luid() -> u64 {
+    match crate::dxgi::adapter::adapter_luid() {
+        0 => 0x0000_063a,
+        luid => luid,
+    }
+}
 
 const DISPLAYCONFIG_PATH_INFO_SIZE: usize = 72;
 const DISPLAYCONFIG_MODE_INFO_SIZE: usize = 64;
 
 const DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE: u32 = 1;
 const DISPLAYCONFIG_MODE_INFO_TYPE_TARGET: u32 = 2;
+const DISPLAYCONFIG_MODE_INFO_TYPE_DESKTOP_IMAGE: u32 = 3;
+
+// Query flags, virtual-mode layout and capacity checks adapted from Wine
+// 12.0-rc2 include/wingdi.h and dlls/win32u/sysparams.c. Copyright 1994
+// Alexandre Julliard, 2019 Zhiyi Zhang and 2021 Jacek Caban for CodeWeavers.
+// Wine-derived portions are LGPL-2.1-or-later, see LICENSE-LGPL-2.1.
+const QDC_ALL_PATHS: u32 = 1;
+const QDC_ONLY_ACTIVE_PATHS: u32 = 2;
+const QDC_DATABASE_CURRENT: u32 = 4;
+const QDC_VIRTUAL_MODE_AWARE: u32 = 0x10;
+const DISPLAYCONFIG_PATH_ACTIVE: u32 = 1;
+const DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE: u32 = 8;
+const DISPLAYCONFIG_PATH_CLONE_GROUP_INVALID: u32 = 0xffff;
+
+fn ccd_counts(flags: u32, monitors: usize) -> Option<(u32, u32)> {
+    // The backend lists the currently attached, active paths. Each has a
+    // source and a target, plus a desktop image for virtual-mode callers.
+    if !matches!(flags & !QDC_VIRTUAL_MODE_AWARE,
+        QDC_ALL_PATHS | QDC_ONLY_ACTIVE_PATHS | QDC_DATABASE_CURRENT)
+    {
+        return None;
+    }
+    let n = u32::try_from(monitors).ok()?;
+    let virtual_mode = flags & QDC_VIRTUAL_MODE_AWARE != 0;
+    let modes = n.checked_mul(if virtual_mode { 3 } else { 2 })?;
+    // A virtual-mode index is a WORD with 0xffff reserved for INVALID.
+    if virtual_mode && modes > u16::MAX as u32 {
+        return None;
+    }
+    Some((n, modes))
+}
+
+unsafe fn ccd_writable<T>(ptr: *mut T, count: usize) -> bool {
+    !ptr.is_null() && count.checked_mul(std::mem::size_of::<T>()).is_some_and(|bytes| {
+        crate::kernel32::memory::inaccessible(ptr as usize, bytes, true).is_none()
+            && crate::heap::size(ptr.cast()).is_none_or(|n| n >= bytes)
+    })
+}
 
 const DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME: u32 = 1;
 const DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME: u32 = 2;
@@ -715,43 +815,63 @@ unsafe fn write_wide_fixed(dst: *mut u16, cap: usize, s: &str) {
     }
     let w = crate::strings::to_wide_z(s);
     let n = w.len().min(cap);
-    std::ptr::write_bytes(dst, 0, cap);
-    std::ptr::copy_nonoverlapping(w.as_ptr(), dst, n);
-    *dst.add(cap - 1) = 0;
+    std::ptr::write_bytes(dst.cast::<u8>(), 0, cap * 2);
+    std::ptr::copy_nonoverlapping(w.as_ptr().cast::<u8>(), dst.cast::<u8>(), n * 2);
+    dst.add(cap - 1).write_unaligned(0);
 }
 
-pub unsafe extern "win64" fn GetDisplayConfigBufferSizes(_flags: u32, paths: *mut u32, modes: *mut u32) -> i32 {
-    if paths.is_null() || modes.is_null() {
+pub unsafe extern "win64" fn GetDisplayConfigBufferSizes(flags: u32, paths: *mut u32, modes: *mut u32) -> i32 {
+    if !ccd_writable(paths, 1) || !ccd_writable(modes, 1) {
         return e::INVALID_PARAMETER as i32;
     }
-    let n = display::monitors().len().max(1) as u32;
-    std::ptr::write_unaligned(paths, n);
-    std::ptr::write_unaligned(modes, n * 2);
+    paths.write_unaligned(0);
+    let Some((n, mode_count)) = ccd_counts(flags, display::monitors().len()) else {
+        return e::INVALID_PARAMETER as i32;
+    };
+    paths.write_unaligned(n);
+    modes.write_unaligned(mode_count);
     0 // ERROR_SUCCESS
 }
 
 pub unsafe extern "win64" fn QueryDisplayConfig(
-    _flags: u32,
+    flags: u32,
     np: *mut u32,
     p: *mut u8,
     nm: *mut u32,
     m: *mut u8,
     topo: *mut u32,
 ) -> i32 {
-    if np.is_null() || p.is_null() || nm.is_null() || m.is_null() {
+    let database = flags & QDC_DATABASE_CURRENT != 0;
+    let virtual_mode = flags & QDC_VIRTUAL_MODE_AWARE != 0;
+    if !ccd_writable(np, 1) || !ccd_writable(nm, 1) || p.is_null() || m.is_null()
+        || (database == topo.is_null()) || (database && !ccd_writable(topo, 1))
+    {
+        return e::INVALID_PARAMETER as i32;
+    }
+    let cap_p = np.read_unaligned();
+    let cap_m = nm.read_unaligned();
+    if cap_p == 0 || cap_m == 0 {
         return e::INVALID_PARAMETER as i32;
     }
     let monitors = display::monitors();
-    let n = monitors.len() as u32;
-    let cap_p = std::ptr::read_unaligned(np);
-    let cap_m = std::ptr::read_unaligned(nm);
-    if cap_p < n || cap_m < n * 2 {
-        std::ptr::write_unaligned(np, n);
-        std::ptr::write_unaligned(nm, n * 2);
+    let Some((n, mode_count)) = ccd_counts(flags, monitors.len()) else {
+        return e::INVALID_PARAMETER as i32;
+    };
+    // On a short array the caller must repeat GetDisplayConfigBufferSizes.
+    // Do not turn the input capacities into lengths of partially written data.
+    if cap_p < n || cap_m < mode_count {
         return e::INSUFFICIENT_BUFFER as i32;
     }
-    std::ptr::write_bytes(p, 0, (n as usize) * DISPLAYCONFIG_PATH_INFO_SIZE);
-    std::ptr::write_bytes(m, 0, (n as usize) * 2 * DISPLAYCONFIG_MODE_INFO_SIZE);
+    let path_bytes = n as usize * DISPLAYCONFIG_PATH_INFO_SIZE;
+    let mode_bytes = mode_count as usize * DISPLAYCONFIG_MODE_INFO_SIZE;
+    if !ccd_writable(p, path_bytes) || !ccd_writable(m, mode_bytes) {
+        return e::INVALID_PARAMETER as i32;
+    }
+    // The display cache has already been copied and unlocked. Do not hold
+    // a USER32 lock across lazy initialization of the DXGI adapter.
+    let luid = ccd_adapter_luid();
+    std::ptr::write_bytes(p, 0, path_bytes);
+    std::ptr::write_bytes(m, 0, mode_bytes);
 
     for (i, mon) in monitors.iter().enumerate() {
         let idx = i as u32;
@@ -759,22 +879,30 @@ pub unsafe extern "win64" fn QueryDisplayConfig(
         let hz = mon.refresh_hz.max(1);
         let w = mon.rect.width().max(1) as u32;
         let h = mon.rect.height().max(1) as u32;
-        let src_mode_idx = idx * 2;
-        let tgt_mode_idx = idx * 2 + 1;
+        let src_mode_idx = idx * if virtual_mode { 3 } else { 2 };
+        let tgt_mode_idx = src_mode_idx + 1;
+        let desktop_mode_idx = tgt_mode_idx + 1;
+        let (source_index, target_index, path_flags) = if virtual_mode {
+            (
+                (src_mode_idx << 16) | DISPLAYCONFIG_PATH_CLONE_GROUP_INVALID,
+                (tgt_mode_idx << 16) | desktop_mode_idx,
+                DISPLAYCONFIG_PATH_ACTIVE | DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE,
+            )
+        } else {
+            (src_mode_idx, tgt_mode_idx, DISPLAYCONFIG_PATH_ACTIVE)
+        };
 
         // DISPLAYCONFIG_PATH_INFO (72 bytes)
         let pi = p.add(i * DISPLAYCONFIG_PATH_INFO_SIZE);
         // sourceInfo @0..20
-        (pi.add(0) as *mut u32).write_unaligned(CCD_ADAPTER_LUID_LOW);
-        (pi.add(4) as *mut i32).write_unaligned(CCD_ADAPTER_LUID_HIGH);
+        pi.add(0).cast::<u64>().write_unaligned(luid);
         (pi.add(8) as *mut u32).write_unaligned(idx);
-        (pi.add(12) as *mut u32).write_unaligned(src_mode_idx);
+        (pi.add(12) as *mut u32).write_unaligned(source_index);
         (pi.add(16) as *mut u32).write_unaligned(1); // DISPLAYCONFIG_SOURCE_IN_USE
         // targetInfo @20..68
-        (pi.add(20) as *mut u32).write_unaligned(CCD_ADAPTER_LUID_LOW);
-        (pi.add(24) as *mut i32).write_unaligned(CCD_ADAPTER_LUID_HIGH);
+        pi.add(20).cast::<u64>().write_unaligned(luid);
         (pi.add(28) as *mut u32).write_unaligned(idx);
-        (pi.add(32) as *mut u32).write_unaligned(tgt_mode_idx);
+        (pi.add(32) as *mut u32).write_unaligned(target_index);
         (pi.add(36) as *mut u32).write_unaligned(10); // DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EXTERNAL
         (pi.add(40) as *mut u32).write_unaligned(1); // DISPLAYCONFIG_ROTATION_IDENTITY
         (pi.add(44) as *mut u32).write_unaligned(1); // DISPLAYCONFIG_SCALING_IDENTITY
@@ -784,14 +912,13 @@ pub unsafe extern "win64" fn QueryDisplayConfig(
         (pi.add(60) as *mut u32).write_unaligned(1); // targetAvailable = TRUE
         (pi.add(64) as *mut u32).write_unaligned(1); // DISPLAYCONFIG_TARGET_IN_USE
         // flags @68
-        (pi.add(68) as *mut u32).write_unaligned(1); // DISPLAYCONFIG_PATH_ACTIVE
+        (pi.add(68) as *mut u32).write_unaligned(path_flags);
 
         // DISPLAYCONFIG_MODE_INFO[src_mode_idx] (SOURCE, 64 bytes)
         let sm = m.add((src_mode_idx as usize) * DISPLAYCONFIG_MODE_INFO_SIZE);
         (sm.add(0) as *mut u32).write_unaligned(DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE);
         (sm.add(4) as *mut u32).write_unaligned(idx);
-        (sm.add(8) as *mut u32).write_unaligned(CCD_ADAPTER_LUID_LOW);
-        (sm.add(12) as *mut i32).write_unaligned(CCD_ADAPTER_LUID_HIGH);
+        sm.add(8).cast::<u64>().write_unaligned(luid);
         (sm.add(16) as *mut u32).write_unaligned(w);
         (sm.add(20) as *mut u32).write_unaligned(h);
         (sm.add(24) as *mut u32).write_unaligned(4); // DISPLAYCONFIG_PIXELFORMAT_32BPP
@@ -802,8 +929,7 @@ pub unsafe extern "win64" fn QueryDisplayConfig(
         let tm = m.add((tgt_mode_idx as usize) * DISPLAYCONFIG_MODE_INFO_SIZE);
         (tm.add(0) as *mut u32).write_unaligned(DISPLAYCONFIG_MODE_INFO_TYPE_TARGET);
         (tm.add(4) as *mut u32).write_unaligned(idx);
-        (tm.add(8) as *mut u32).write_unaligned(CCD_ADAPTER_LUID_LOW);
-        (tm.add(12) as *mut i32).write_unaligned(CCD_ADAPTER_LUID_HIGH);
+        tm.add(8).cast::<u64>().write_unaligned(luid);
         (tm.add(16) as *mut u64).write_unaligned((w as u64) * (h as u64) * (hz as u64)); // pixelRate
         (tm.add(24) as *mut u32).write_unaligned(h.saturating_mul(hz)); // hSyncFreq.Numerator
         (tm.add(28) as *mut u32).write_unaligned(1);
@@ -811,14 +937,28 @@ pub unsafe extern "win64" fn QueryDisplayConfig(
         (tm.add(36) as *mut u32).write_unaligned(rden); // vSyncFreq.Denominator
         (tm.add(40) as *mut u32).write_unaligned(w); // activeSize.cx
         (tm.add(44) as *mut u32).write_unaligned(h); // activeSize.cy
-        (tm.add(48) as *mut u32).write_unaligned(w); // totalSize.cx
-        (tm.add(52) as *mut u32).write_unaligned(h); // totalSize.cy
+        if !database {
+            (tm.add(48) as *mut u32).write_unaligned(w); // totalSize.cx
+            (tm.add(52) as *mut u32).write_unaligned(h); // totalSize.cy
+        }
         (tm.add(56) as *mut u32).write_unaligned(255); // D3DKMDT_VSS_OTHER
         (tm.add(60) as *mut u32).write_unaligned(1); // DISPLAYCONFIG_SCANLINE_ORDERING_PROGRESSIVE
+
+        if virtual_mode {
+            let dm = m.add(desktop_mode_idx as usize * DISPLAYCONFIG_MODE_INFO_SIZE);
+            dm.cast::<u32>().write_unaligned(DISPLAYCONFIG_MODE_INFO_TYPE_DESKTOP_IMAGE);
+            dm.add(4).cast::<u32>().write_unaligned(idx);
+            dm.add(8).cast::<u64>().write_unaligned(luid);
+            dm.add(16).cast::<u32>().write_unaligned(w); // PathSourceSize.x
+            dm.add(20).cast::<u32>().write_unaligned(h); // PathSourceSize.y
+            let region = RECT::new(0, 0, w as i32, h as i32);
+            dm.add(24).cast::<RECT>().write_unaligned(region); // DesktopImageRegion
+            dm.add(40).cast::<RECT>().write_unaligned(region); // DesktopImageClip
+        }
     }
 
     std::ptr::write_unaligned(np, n);
-    std::ptr::write_unaligned(nm, n * 2);
+    std::ptr::write_unaligned(nm, mode_count);
     if !topo.is_null() {
         std::ptr::write_unaligned(topo, if n > 1 { 4 } else { 1 }); // EXTEND vs INTERNAL
     }
@@ -826,35 +966,75 @@ pub unsafe extern "win64" fn QueryDisplayConfig(
 }
 
 pub unsafe extern "win64" fn DisplayConfigGetDeviceInfo(pkt: *mut u8) -> i32 {
-    if pkt.is_null() {
-        return e::INVALID_PARAMETER as i32;
+    display_config_device_info(pkt, false)
+}
+
+/// The syscall returns NTSTATUS, whereas the USER32 interface returns a
+/// Win32 error. It requires the actual LUID reported by QueryDisplayConfig.
+pub(crate) unsafe fn nt_display_config_get_device_info(pkt: *mut u8) -> NTSTATUS {
+    match display_config_device_info(pkt, true) as u32 {
+        0 => 0,
+        err::ERROR_INVALID_PARAMETER | err::ERROR_INSUFFICIENT_BUFFER => 0xc000_000du32 as i32,
+        err::ERROR_NOACCESS => 0xc000_0005u32 as i32,
+        _ => 0xc000_0001u32 as i32, // STATUS_UNSUCCESSFUL
     }
-    let ty = (pkt as *const u32).read_unaligned();
-    let sz = (pkt.add(4) as *const u32).read_unaligned() as usize;
-    let id = (pkt.add(16) as *const u32).read_unaligned() as usize;
+}
+
+unsafe fn display_config_device_info(pkt: *mut u8, strict: bool) -> i32 {
+    let header_error = if strict { err::ERROR_GEN_FAILURE } else { err::ERROR_INVALID_PARAMETER };
+    if pkt.is_null() || !super::guest::valid(pkt as usize, 8, false) {
+        return header_error as i32;
+    }
+    let ty = pkt.cast::<u32>().read_unaligned();
+    let sz = pkt.add(4).cast::<u32>().read_unaligned() as usize;
+    if sz < 20 {
+        return header_error as i32;
+    }
+    let required = match ty {
+        DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME => 84,
+        DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME => 420,
+        DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_PREFERRED_MODE => 80,
+        DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME => 276,
+        DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_BASE_TYPE
+        | DISPLAYCONFIG_DEVICE_INFO_GET_SUPPORT_VIRTUAL_RESOLUTION
+        | DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL
+        | DISPLAYCONFIG_DEVICE_INFO_GET_MONITOR_SPECIALIZATION => 24,
+        DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO
+        | DISPLAYCONFIG_DEVICE_INFO_GET_DPI_SCALE => 32,
+        DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO_2 => 36,
+        _ => return e::INVALID_PARAMETER as i32,
+    };
+    if sz < required {
+        return e::INSUFFICIENT_BUFFER as i32;
+    }
+    if !super::guest::valid(pkt as usize, 20, false) || !ccd_writable(pkt, required) {
+        return err::ERROR_NOACCESS as i32;
+    }
+    let luid = pkt.add(8).cast::<u64>().read_unaligned();
+    if (strict || luid != 0) && luid != ccd_adapter_luid() {
+        return err::ERROR_GEN_FAILURE as i32;
+    }
+    let id = pkt.add(16).cast::<u32>().read_unaligned() as usize;
     let monitors = display::monitors();
-    let mon = monitors.get(id).or_else(|| monitors.first());
+    let mon = monitors.get(id);
+    if mon.is_none() && ty != DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME {
+        return err::ERROR_GEN_FAILURE as i32;
+    }
     match ty {
         DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME => {
-            if sz < 20 + 64 {
-                return e::INSUFFICIENT_BUFFER as i32;
-            }
             let dev = format!("\\\\.\\DISPLAY{}", id + 1);
             write_wide_fixed(pkt.add(20) as *mut u16, 32, &dev);
             0
         }
         DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME => {
-            if sz < 420 {
-                return e::INSUFFICIENT_BUFFER as i32;
-            }
             let friendly = mon.map(|m| m.name.as_str()).filter(|s| !s.is_empty()).unwrap_or("Apple Display");
-            (pkt.add(20) as *mut u32).write_unaligned(1); // friendlyNameFromEdid = 1
+            // The display cache supplies a name but no EDID provenance.
+            (pkt.add(20) as *mut u32).write_unaligned(0);
             (pkt.add(24) as *mut u32).write_unaligned(10); // DISPLAYPORT_EXTERNAL
-            (pkt.add(28) as *mut u16).write_unaligned(0x0610); // Apple EDID manufacturer ID
-            (pkt.add(30) as *mut u16).write_unaligned((id as u16).wrapping_add(1));
+            (pkt.add(28) as *mut u32).write_unaligned(0); // unknown EDID manufacturer and product
             (pkt.add(32) as *mut u32).write_unaligned(id as u32);
             write_wide_fixed(pkt.add(36) as *mut u16, 64, friendly);
-            let dev_path = format!("\\\\?\\DISPLAY#APP0001#4&1a2b3c&0&UID{}#{{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}}", id + 1);
+            let dev_path = monitor_interface_name(id);
             write_wide_fixed(pkt.add(164) as *mut u16, 128, &dev_path);
             0
         }
@@ -862,13 +1042,10 @@ pub unsafe extern "win64" fn DisplayConfigGetDeviceInfo(pkt: *mut u8) -> i32 {
             // DISPLAYCONFIG_TARGET_PREFERRED_MODE (80 bytes):
             // header @0..20, width @20, height @24, 4B alignment pad @28..32,
             // DISPLAYCONFIG_TARGET_MODE targetMode @32..80 (8-byte aligned for u64 pixelRate).
-            if sz < 80 {
-                return e::INSUFFICIENT_BUFFER as i32;
-            }
-            let (w, h, hz, rnum, rden) = mon.map_or((1920, 1080, 60, 60, 1), |m| {
-                let (rn, rd) = m.refresh_rational();
-                (m.rect.width().max(1) as u32, m.rect.height().max(1) as u32, m.refresh_hz.max(1), rn, rd)
-            });
+            let Some(m) = mon else { return err::ERROR_GEN_FAILURE as i32 };
+            let (rnum, rden) = m.refresh_rational();
+            let (w, h) = (m.rect.width().max(1) as u32, m.rect.height().max(1) as u32);
+            let hz = m.refresh_hz.max(1);
             (pkt.add(20) as *mut u32).write_unaligned(w);
             (pkt.add(24) as *mut u32).write_unaligned(h);
             (pkt.add(28) as *mut u32).write_unaligned(0);
@@ -887,17 +1064,12 @@ pub unsafe extern "win64" fn DisplayConfigGetDeviceInfo(pkt: *mut u8) -> i32 {
             0
         }
         DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME => {
-            if sz < 20 + 256 {
-                return e::INSUFFICIENT_BUFFER as i32;
-            }
-            write_wide_fixed(pkt.add(20) as *mut u16, 128, "\\\\?\\PCI#VEN_106B&DEV_0001&SUBSYS_00000000&REV_00#3&11583659&0&00");
+            let adapter = crate::misc::setupapi::primary_display_adapter();
+            write_wide_fixed(pkt.add(20) as *mut u16, 128, &adapter.interface_path);
             0
         }
         DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_BASE_TYPE => {
             // DISPLAYCONFIG_TARGET_BASE_TYPE (24 bytes): header @0..20, baseOutputTechnology @20.
-            if sz < 24 {
-                return e::INSUFFICIENT_BUFFER as i32;
-            }
             let is_builtin = mon.is_some_and(|m| m.name.contains("Built-in") || m.name.contains("Retina"));
             let tech: u32 = if is_builtin { 0x8000_0000 } else { 10 }; // INTERNAL vs DISPLAYPORT_EXTERNAL
             (pkt.add(20) as *mut u32).write_unaligned(tech);
@@ -905,42 +1077,27 @@ pub unsafe extern "win64" fn DisplayConfigGetDeviceInfo(pkt: *mut u8) -> i32 {
         }
         DISPLAYCONFIG_DEVICE_INFO_GET_SUPPORT_VIRTUAL_RESOLUTION => {
             // DISPLAYCONFIG_SUPPORT_VIRTUAL_RESOLUTION (24 bytes): header @0..20, disableMonitorVirtualResolution @20.
-            if sz < 24 {
-                return e::INSUFFICIENT_BUFFER as i32;
-            }
             (pkt.add(20) as *mut u32).write_unaligned(0);
             0
         }
         DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO => {
-            if sz < 32 {
-                return e::INSUFFICIENT_BUFFER as i32;
-            }
             (pkt.add(20) as *mut u32).write_unaligned(0); // HDR off
             (pkt.add(24) as *mut u32).write_unaligned(0); // DISPLAYCONFIG_COLOR_ENCODING_RGB
             (pkt.add(28) as *mut u32).write_unaligned(8); // 8 bpc
             0
         }
         DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL => {
-            if sz < 24 {
-                return e::INSUFFICIENT_BUFFER as i32;
-            }
             (pkt.add(20) as *mut u32).write_unaligned(1000); // 80 nits standard SDR white
             0
         }
         DISPLAYCONFIG_DEVICE_INFO_GET_MONITOR_SPECIALIZATION => {
             // DISPLAYCONFIG_GET_MONITOR_SPECIALIZATION (24 bytes): header @0..20, flags @20.
-            if sz < 24 {
-                return e::INSUFFICIENT_BUFFER as i32;
-            }
             (pkt.add(20) as *mut u32).write_unaligned(0);
             0
         }
         DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO_2 => {
             // DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2 (36 bytes, Win11 24H2):
             // header @0..20, colorCapabilities @20, colorEncoding @24, bitsPerColorChannel @28, activeColorMode @32.
-            if sz < 36 {
-                return e::INSUFFICIENT_BUFFER as i32;
-            }
             (pkt.add(20) as *mut u32).write_unaligned(0); // SDR only
             (pkt.add(24) as *mut u32).write_unaligned(0); // RGB
             (pkt.add(28) as *mut u32).write_unaligned(8); // 8 bpc
@@ -949,9 +1106,6 @@ pub unsafe extern "win64" fn DisplayConfigGetDeviceInfo(pkt: *mut u8) -> i32 {
         }
         DISPLAYCONFIG_DEVICE_INFO_GET_DPI_SCALE => {
             // Undocumented CCD DPI scale query (32 bytes: header @0..20, minScaleRel @20, curScaleRel @24, maxScaleRel @28).
-            if sz < 32 {
-                return e::INSUFFICIENT_BUFFER as i32;
-            }
             let dpi = mon.map_or(96u32, |m| m.dpi().max(96));
             // Relative steps from recommended 100% (96 DPI): 0 = 100%, 1 = 125%, 2 = 150%, 3 = 175%, 4 = 200%.
             let steps = ((dpi.saturating_sub(96) + 12) / 24).min(4) as i32;
@@ -974,7 +1128,7 @@ pub unsafe extern "win64" fn DisplayConfigGetDeviceInfo(pkt: *mut u8) -> i32 {
 /// returns `ERROR_INVALID_PARAMETER` for null/undersized/unknown packets and `ERROR_NOT_SUPPORTED`
 /// when the display driver does not support the requested set operation.
 pub unsafe extern "win64" fn DisplayConfigSetDeviceInfo(pkt: *const u32) -> i32 {
-    if pkt.is_null() {
+    if !guest::valid(pkt as usize, 8, false) {
         return e::INVALID_PARAMETER as i32;
     }
     let ty = pkt.read_unaligned();
@@ -1165,8 +1319,14 @@ mod tests {
             TRUE
         }
 
+        unsafe extern "win64" fn stop(hmon: usize, hdc: usize, rc: *mut RECT, lp: LPARAM) -> BOOL {
+            collect(hmon, hdc, rc, lp);
+            FALSE
+        }
+
         display::with_test_displays(d, || {
             std::thread::spawn(|| unsafe {
+                use crate::misc::{gdi32, win32u};
                 let cls = crate::strings::to_wide_z("EnumMonHdcTestCls");
                 let wc = super::class::WNDCLASSEX {
                     cb_size: std::mem::size_of::<super::class::WNDCLASSEX>() as u32,
@@ -1258,7 +1418,45 @@ mod tests {
                 assert_eq!(got.len(), 1);
                 assert_eq!(got[0].2, right_clip);
 
-                // 5. Invalid non-zero HDC returns FALSE.
+                // A user clip in the DC is applied even when lprcClip is null.
+                got.clear();
+                assert_eq!(gdi32::IntersectClipRect(hdc_span, 15, 5, 90, 101), 2);
+                assert_eq!(win32u::NtUserEnumDisplayMonitors(
+                    hdc_span, std::ptr::null(), Some(collect), &mut got as *mut _ as LPARAM,
+                ), TRUE);
+                assert_eq!(got.len(), 1);
+                assert_eq!(got[0].2, RECT::new(15, 5, 90, 101));
+                assert_eq!(gdi32::SelectClipRgn(hdc_span, 0), 2);
+
+                // A memory DC is limited to the selected bitmap.
+                got.clear();
+                let mem = gdi32::CreateCompatibleDC(0);
+                let bitmap = gdi32::CreateBitmap(13, 7, 1, 1, std::ptr::null());
+                let old = gdi32::SelectObject(mem, bitmap);
+                assert_ne!(old, 0);
+                assert_eq!(EnumDisplayMonitors(mem, std::ptr::null(), Some(collect), &mut got as *mut _ as LPARAM), TRUE);
+                assert_eq!(got.len(), 1);
+                assert_eq!(got[0].2, RECT::new(0, 0, 13, 7));
+                assert_eq!(gdi32::SelectObject(mem, old), bitmap);
+                assert_eq!(gdi32::DeleteObject(bitmap), TRUE);
+                assert_eq!(gdi32::DeleteDC(mem), TRUE);
+
+                // The callback can cancel enumeration after the primary.
+                got.clear();
+                assert_eq!(win32u::NtUserEnumDisplayMonitors(
+                    0, std::ptr::null(), Some(stop), &mut got as *mut _ as LPARAM,
+                ), FALSE);
+                assert_eq!(got.len(), 1);
+                assert_eq!(got[0].2, RECT::new(0, 0, 1000, 800));
+                assert_eq!(got[0].0, MonitorFromPoint(0, MONITOR_DEFAULTTOPRIMARY));
+
+                got.clear();
+                assert_eq!(EnumDisplayMonitors(0, 1 as _, Some(collect), &mut got as *mut _ as LPARAM), FALSE);
+                assert_eq!(MonitorFromRect(1 as _, 1), 0);
+                assert_eq!(GetMonitorInfoW(MonitorFromPoint(0, 1), 1 as _), FALSE);
+                assert!(got.is_empty());
+
+                // Invalid non-zero HDC returns FALSE.
                 got.clear();
                 assert_eq!(
                     EnumDisplayMonitors(0xDEAD_BEEF, std::ptr::null(), Some(collect), &mut got as *mut _ as LPARAM),
@@ -1266,6 +1464,9 @@ mod tests {
                 );
                 assert!(got.is_empty());
 
+                assert_eq!(window::ReleaseDC(hwnd_span, hdc_span), 1);
+                assert_eq!(window::ReleaseDC(hwnd_left, hdc_left), 1);
+                assert_eq!(window::ReleaseDC(std::ptr::null_mut(), hdc_screen), 1);
                 let _ = window::DestroyWindow(hwnd_span);
                 let _ = window::DestroyWindow(hwnd_left);
             })

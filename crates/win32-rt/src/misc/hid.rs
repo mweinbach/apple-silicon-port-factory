@@ -32,6 +32,7 @@
 mod indexed;
 mod keyboard;
 pub mod parse;
+mod physical;
 
 use crate::handles::{self, Event, Guarded, KObject, WaitGuard, Waitable};
 use crate::kernel32::file::OVERLAPPED;
@@ -108,6 +109,11 @@ pub trait Backend: Send + Sync {
     /// exposes USB's standard string indices on the parent registry entry.
     fn indexed_string(&self, desc: &DeviceDesc, index: u8) -> Option<String> {
         indexed::usb_string(desc, index)
+    }
+    /// Return the optional physical descriptor bytes, or a Win32 error.
+    /// The report descriptor and preparsed collection data are distinct.
+    fn physical_descriptor(&self, desc: &DeviceDesc, capacity: usize) -> Result<Vec<u8>, u32> {
+        physical::read(desc, capacity)
     }
     /// Read a report. `id` is the report ID (0 = unnumbered); the result may
     /// or may not start with the report ID ([`windows_layout`] decides).
@@ -240,7 +246,7 @@ pub fn device_added(desc: DeviceDesc) -> bool {
     );
     let usage_page = caps.usage_page;
     let usage = caps.usage;
-    r.devices.push(Arc::new(Device {
+    let dev = Arc::new(Device {
         desc,
         caps: Arc::new(caps),
         path,
@@ -248,11 +254,13 @@ pub fn device_added(desc: DeviceDesc) -> bool {
         connected: AtomicBool::new(true),
         readers: Mutex::new(Vec::new()),
         last_input_reports: Mutex::new(HashMap::new()),
-    }));
+    });
+    r.devices.push(Arc::clone(&dev));
     drop(r);
     crate::misc::winmm::on_joy_topology_changed();
     crate::user32::misc::notify_device_change(true);
     crate::user32::input::notify_raw_hid_device_change(inst, usage_page, usage, true);
+    crate::misc::setupapi::notify_hid_change(&dev, true);
     true
 }
 
@@ -274,6 +282,7 @@ pub fn device_removed(id: u64) {
     crate::misc::winmm::on_joy_topology_changed();
     crate::user32::misc::notify_device_change(false);
     crate::user32::input::notify_raw_hid_device_change(dev.inst, dev.caps.usage_page, dev.caps.usage, false);
+    crate::misc::setupapi::notify_hid_change(&dev, false);
 }
 
 /// Windows layout of a report: `[report ID (0 if unnumbered), payload..]`,
@@ -957,10 +966,6 @@ unsafe fn put_string(h: HANDLE, buf: *mut u16, bytes: u32, pick: impl FnOnce(&De
         set_err(ERROR_DEVICE_NOT_CONNECTED);
         return 0;
     }
-    let Some(s) = pick(&hh.dev.desc).filter(|s| !s.is_empty()) else {
-        set_err(ERROR_GEN_FAILURE);
-        return 0;
-    };
     if buf.is_null() || bytes < 2 {
         set_err(ERROR_INVALID_USER_BUFFER);
         return 0;
@@ -971,12 +976,85 @@ unsafe fn put_string(h: HANDLE, buf: *mut u16, bytes: u32, pick: impl FnOnce(&De
         set_err(ERROR_GEN_FAILURE);
         return 0;
     }
-    let w: Vec<u16> = s.encode_utf16().chain(std::iter::once(0)).collect();
-    if w.len() > (bytes / 2) as usize {
+    let label = pick(&hh.dev.desc);
+    if !hh.dev.connected() {
+        set_err(ERROR_DEVICE_NOT_CONNECTED);
+        return 0;
+    }
+    let Some(s) = label.filter(|s| !s.is_empty() && !s.contains('\0')) else {
+        set_err(ERROR_GEN_FAILURE);
+        return 0;
+    };
+    let capacity = (bytes / 2) as usize;
+    let w: Vec<u16> = s.encode_utf16().chain([0]).take(capacity + 1).collect();
+    if w.len() > capacity {
         set_err(err::ERROR_INSUFFICIENT_BUFFER);
         return 0;
     }
+    if crate::kernel32::memory::inaccessible(buf as usize, w.len() * 2, true).is_some() {
+        set_err(ERROR_INVALID_USER_BUFFER);
+        return 0;
+    }
     std::ptr::copy_nonoverlapping(w.as_ptr() as *const u8, buf as *mut u8, w.len() * 2);
+    1
+}
+
+/// Wine 12.0-rc2 dlls/hid/hidd.c, Copyright 2006 Kevin Koltzau and
+/// 2015 Aric Stewart, LGPL-2.1-or-later. Synchronous even for overlapped
+/// handles. Keep backend writes off guest memory until the transfer succeeds.
+pub unsafe extern "win64" fn HidD_GetPhysicalDescriptor(
+    h: HANDLE,
+    buf: *mut std::ffi::c_void,
+    bytes: u32,
+) -> BOOLEAN {
+    let Some(hh) = hid_handle(h) else {
+        set_err(err::ERROR_INVALID_HANDLE);
+        return 0;
+    };
+    if !hh.dev.connected() {
+        set_err(ERROR_DEVICE_NOT_CONNECTED);
+        return 0;
+    }
+    if buf.is_null() {
+        set_err(ERROR_INVALID_USER_BUFFER);
+        return 0;
+    }
+    if bytes < 3 {
+        set_err(err::ERROR_INSUFFICIENT_BUFFER);
+        return 0;
+    }
+    if crate::kernel32::memory::inaccessible(buf as usize, 3, true).is_some() {
+        set_err(ERROR_INVALID_USER_BUFFER);
+        return 0;
+    }
+    let capacity = bytes as usize;
+    let result = backend()
+        .ok_or(err::ERROR_NOT_SUPPORTED)
+        .and_then(|be| be.physical_descriptor(&hh.dev.desc, capacity));
+    if !hh.dev.connected() {
+        set_err(ERROR_DEVICE_NOT_CONNECTED);
+        return 0;
+    }
+    let data = match result {
+        Ok(data) => data,
+        Err(error) => {
+            set_err(error);
+            return 0;
+        }
+    };
+    if data.len() < 3 || data.len() % 2 == 0 {
+        set_err(err::ERROR_INVALID_DATA);
+        return 0;
+    }
+    if data.len() > capacity {
+        set_err(err::ERROR_INSUFFICIENT_BUFFER);
+        return 0;
+    }
+    if crate::kernel32::memory::inaccessible(buf as usize, data.len(), true).is_some() {
+        set_err(ERROR_INVALID_USER_BUFFER);
+        return 0;
+    }
+    std::ptr::copy_nonoverlapping(data.as_ptr(), buf.cast(), data.len());
     1
 }
 
@@ -2574,12 +2652,35 @@ pub(crate) mod tests {
     /// and completed from another thread after a short delay.
     pub(crate) struct FakeBackend {
         pub sent: Mutex<Vec<(ReportType, Vec<u8>)>>,
+        physical: Mutex<Option<Vec<u8>>>,
+    }
+
+    pub(crate) struct BackendGuard(Option<Arc<dyn Backend>>);
+
+    /// Acquire after TEST_SERIAL, before the first fixture. Drop the displaced
+    /// backend outside its mutex so cleanup cannot reenter with the lock held.
+    #[must_use]
+    pub(crate) fn preserve_backend() -> BackendGuard {
+        BackendGuard(backend())
+    }
+
+    impl Drop for BackendGuard {
+        fn drop(&mut self) {
+            let displaced = {
+                let mut slot = BACKEND.lock().unwrap_or_else(|e| e.into_inner());
+                std::mem::replace(&mut *slot, self.0.take())
+            };
+            drop(displaced);
+        }
     }
 
     impl Backend for FakeBackend {
+        fn physical_descriptor(&self, _: &DeviceDesc, _: usize) -> Result<Vec<u8>, u32> {
+            self.physical.lock().unwrap().clone().ok_or(err::ERROR_NOT_SUPPORTED)
+        }
         fn indexed_string(&self, desc: &DeviceDesc, index: u8) -> Option<String> {
             // Intentionally non-sequential indices and no serial descriptor.
-            indexed::select(desc, [Some(7), Some(42), None], index)
+            indexed::select(desc, [Some(7), Some(42), None], Some((23, "音 🎮".into())), index)
         }
         fn get_report(&self, _dev: u64, ty: ReportType, id: u8, len: usize, done: GetDone) {
             if ty == ReportType::Feature && id == 0x09 {
@@ -2603,7 +2704,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn install_fake_dualsense(id: u64) -> Arc<FakeBackend> {
-        let be = Arc::new(FakeBackend { sent: Mutex::new(Vec::new()) });
+        let be = Arc::new(FakeBackend { sent: Mutex::new(Vec::new()), physical: Mutex::new(None) });
         set_backend(be.clone());
         assert!(device_added(DeviceDesc {
             id,
@@ -2630,8 +2731,67 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn physical_descriptor_is_distinct_and_does_not_partially_write() {
+        let _g = crate::user32::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        const ID: u64 = 0xd5_1920;
+        let _backend = preserve_backend();
+        let be = install_fake_dualsense(ID);
+        let dev = devices().into_iter().find(|d| d.desc.id == ID).unwrap();
+        unsafe {
+            let get: unsafe extern "win64" fn(HANDLE, *mut std::ffi::c_void, u32) -> BOOLEAN =
+                HidD_GetPhysicalDescriptor;
+            assert_eq!(crate::lookup("hid.dll", "HidD_GetPhysicalDescriptor"), Some(get as *const ()));
+            let mut raw = [0xadu8; 9];
+            let buf = raw.as_mut_ptr().add(1).cast();
+            assert_eq!(get(INVALID_HANDLE_VALUE, buf, 7), 0);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_HANDLE);
+            let h = CreateFileW(
+                wide(&dev.path).as_ptr(), 0, 3, std::ptr::null_mut(), 3,
+                FILE_FLAG_OVERLAPPED, std::ptr::null_mut(),
+            );
+            assert_ne!(h, INVALID_HANDLE_VALUE);
+            assert_eq!(get(h, std::ptr::null_mut(), 5), 0);
+            assert_eq!(crate::teb::last_error(), ERROR_INVALID_USER_BUFFER);
+            assert_eq!(get(h, usize::MAX as *mut _, 5), 0);
+            assert_eq!(crate::teb::last_error(), ERROR_INVALID_USER_BUFFER);
+            assert_eq!(get(h, buf, 2), 0);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INSUFFICIENT_BUFFER);
+            // The ordinary report descriptor does not supply any physical
+            // mappings. Inject the optional bytes only for this transfer.
+            assert_eq!(get(h, buf, 7), 0);
+            assert_eq!(crate::teb::last_error(), err::ERROR_NOT_SUPPORTED);
+            assert_eq!(raw, [0xad; 9]);
+            for malformed in [vec![], vec![0x20], vec![0x20, 1, 0, 2]] {
+                *be.physical.lock().unwrap() = Some(malformed);
+                assert_eq!(get(h, buf, 7), 0);
+                assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_DATA);
+                assert_eq!(raw, [0xad; 9]);
+            }
+            *be.physical.lock().unwrap() = Some(vec![0x20, 1, 0, 2, 0]);
+            assert_eq!(get(h, buf, 4), 0);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INSUFFICIENT_BUFFER);
+            assert_eq!(raw, [0xad; 9]);
+            assert_eq!(get(h, buf, 7), 1);
+            assert_eq!(raw, [0xad, 0x20, 1, 0, 2, 0, 0xad, 0xad, 0xad]);
+            raw.fill(0xcc);
+            assert_eq!(put_string(h, buf.cast(), 7, |_| Some("A\0B".into())), 0);
+            assert_eq!(crate::teb::last_error(), ERROR_GEN_FAILURE);
+            assert_eq!(put_string(h, buf.cast(), 7, |device| {
+                device_removed(device.id);
+                Some("AB".into())
+            }), 0);
+            assert_eq!(crate::teb::last_error(), ERROR_DEVICE_NOT_CONNECTED);
+            assert_eq!(get(h, buf, 7), 0);
+            assert_eq!(crate::teb::last_error(), ERROR_DEVICE_NOT_CONNECTED);
+            assert_eq!(raw, [0xcc; 9]);
+            assert_ne!(CloseHandle(h), 0);
+        }
+    }
+
+    #[test]
     fn dualsense_handle_queries_io_and_cancel() {
         let _g = crate::user32::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _backend = preserve_backend();
         let be = install_fake_dualsense(0xD5_0001);
         let dev = devices().into_iter().find(|d| d.desc.id == 0xD5_0001).unwrap();
         unsafe {
@@ -2671,6 +2831,8 @@ pub(crate) mod tests {
             assert_eq!(HidD_GetProductString(h, unaligned, 59), 0);
             assert_eq!(crate::teb::last_error(), err::ERROR_INSUFFICIENT_BUFFER);
             assert_eq!(HidD_GetProductString(h, unaligned, 4094), 0);
+            assert_eq!(HidD_GetProductString(h, usize::MAX as *mut u16, 60), 0);
+            assert_eq!(crate::teb::last_error(), ERROR_INVALID_USER_BUFFER);
             assert_eq!(guarded, [0xac; 62]);
             assert_eq!(HidD_GetProductString(h, unaligned, 60), 1);
             assert_eq!((guarded[0], guarded[61]), (0xac, 0xac));
@@ -2685,6 +2847,12 @@ pub(crate) mod tests {
             assert_eq!(HidD_GetIndexedString(h, 42, indexed, 6), 0);
             assert_eq!(crate::teb::last_error(), err::ERROR_INSUFFICIENT_BUFFER);
             assert_eq!(label, [0xcd; 64]);
+            assert_eq!(HidD_GetIndexedString(h, 23, indexed, 9), 0);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INSUFFICIENT_BUFFER);
+            assert_eq!(label, [0xcd; 64]);
+            assert_eq!(HidD_GetIndexedString(h, 23, indexed, 10), 1);
+            assert_eq!(crate::strings::read_wide_z(indexed, 5), "音 🎮");
+            assert_eq!((label[0], label[11]), (0xcd, 0xcd));
             assert_eq!(HidD_GetIndexedString(h, 42, indexed, 62), 1);
             assert_eq!(crate::strings::read_wide_z(indexed, 31), dev.desc.product.as_deref().unwrap());
             assert_eq!((label[0], label[63]), (0xcd, 0xcd));

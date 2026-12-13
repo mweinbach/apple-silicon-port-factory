@@ -22,6 +22,26 @@ use std::sync::{Mutex, OnceLock};
 mod blocks;
 mod composition;
 mod layout;
+mod driver;
+pub(crate) use driver::{send_ime_request, switch_layout};
+pub use driver::{ImmInstallIMEA, ImmInstallIMEW};
+// @exports ImmInstallIMEA ImmInstallIMEW
+pub use driver::ImmSimulateHotKey;
+// @exports ImmSimulateHotKey
+pub use driver::{ImmActivateLayout, ImmProcessKey, ImmTranslateMessage};
+// @exports ImmActivateLayout ImmProcessKey ImmTranslateMessage
+pub use driver::{ImmGetImeMenuItemsA, ImmGetImeMenuItemsW};
+// @exports ImmGetImeMenuItemsA ImmGetImeMenuItemsW
+pub use driver::{
+    ImmConfigureIMEA, ImmConfigureIMEW, ImmEnumRegisterWordA, ImmEnumRegisterWordW,
+    ImmEscapeA, ImmEscapeW, ImmFreeLayout, ImmGetConversionListA, ImmGetConversionListW,
+    ImmGetRegisterWordStyleA, ImmGetRegisterWordStyleW, ImmLoadIME,
+    ImmRegisterWordA, ImmRegisterWordW, ImmUnregisterWordA, ImmUnregisterWordW,
+};
+// @exports ImmConfigureIMEA ImmConfigureIMEW ImmEnumRegisterWordA ImmEnumRegisterWordW
+// @exports ImmEscapeA ImmEscapeW ImmFreeLayout ImmGetConversionListA ImmGetConversionListW
+// @exports ImmGetRegisterWordStyleA ImmGetRegisterWordStyleW ImmLoadIME
+// @exports ImmRegisterWordA ImmRegisterWordW ImmUnregisterWordA ImmUnregisterWordW
 
 // Both aliases are named exports in Wine. imm32.spec has no fixed ordinals.
 pub static EXTRA_EXPORTS: &[crate::Export] = &[
@@ -130,23 +150,31 @@ const _: () = {
 };
 
 struct ImeContext {
+    selection: driver::Selection,
+    active_window: Cell<usize>,
     // Stable across hash table growth. The pointer returned to a guest must
     // never refer to refcounts or Rust containers.
     input: Box<UnsafeCell<InputContext>>,
+    // Opaque UINT_PTR supplied by a win32u client. It is never a Rust
+    // InputContext, nor can it be dereferenced as one by IMM32.
+    _client_ptr: usize,
     owner: u32,
     locks: Cell<u8>,
     ref_count: u32,
 }
 
 impl ImeContext {
-    fn new(owner: u32) -> Option<Self> {
+    fn new(owner: u32, client_ptr: usize) -> Option<Self> {
         // Win64 INPUTCONTEXT contains only integers, POINTs and byte arrays.
         let mut input: InputContext = unsafe { std::mem::zeroed() };
         for candidate in &mut input.candidates {
             candidate[..4].copy_from_slice(&u32::MAX.to_le_bytes());
         }
         let mut ctx = Self {
+            selection: driver::Selection::default(),
+            active_window: Cell::new(0),
             input: Box::new(UnsafeCell::new(input)),
+            _client_ptr: client_ptr,
             owner,
             locks: Cell::new(0),
             ref_count: 0,
@@ -164,18 +192,7 @@ impl ImeContext {
 
 impl Drop for ImeContext {
     fn drop(&mut self) {
-        let input = self.input.get_mut();
-        for handle in [
-            input.comp_str,
-            input.cand_info,
-            input.guideline,
-            input.messages,
-            input.private,
-        ] {
-            if handle != 0 {
-                unsafe { ImmDestroyIMCC(handle as HANDLE) };
-            }
-        }
+        self.selection.discard(self.input.get_mut());
     }
 }
 
@@ -188,6 +205,7 @@ struct ImmState {
     /// win32u/imm.c's get_default_input_context shares one HIMC per GUI thread.
     default_himc: HashMap<u32, usize>,
     disabled_tids: HashSet<u32>,
+    paused_windows: HashMap<usize, std::sync::Weak<window::Window>>,
     disabled_all: bool,
 }
 
@@ -203,6 +221,8 @@ impl Drop for ContextOwner {
         let mut st = crate::thread::defer_lock(state);
         st.disabled_tids.remove(&self.0);
         st.default_himc.remove(&self.0);
+        st.paused_windows
+            .retain(|_, w| w.upgrade().is_some_and(|v| v.tid != self.0));
         st.window_himc
             .retain(|_, (window, _)| window.upgrade().is_some_and(|w| w.tid != self.0));
         // Reclaim abandoned explicit contexts as well. A different thread
@@ -224,8 +244,8 @@ fn state() -> &'static Mutex<ImmState> {
 }
 
 impl ImmState {
-    fn allocate(&mut self, owner: u32) -> Option<usize> {
-        let ctx = ImeContext::new(owner)?;
+    fn allocate(&mut self, owner: u32, client_ptr: usize) -> Option<usize> {
+        let ctx = ImeContext::new(owner, client_ptr)?;
         let h = NEXT_HIMC.fetch_add(4, Ordering::Relaxed);
         self.contexts.insert(h, ctx);
         Some(h)
@@ -235,7 +255,7 @@ impl ImmState {
         if let Some(&default) = self.default_himc.get(&owner) {
             return Some(default);
         }
-        let default = self.allocate(owner)?;
+        let default = self.allocate(owner, 0)?;
         self.default_himc.insert(owner, default);
         Some(default)
     }
@@ -248,6 +268,7 @@ impl ImmState {
     }
 
     fn retire_closed_windows(&mut self) {
+        self.paused_windows.retain(|_, w| w.strong_count() != 0);
         self.window_himc
             .retain(|_, (window, _)| window.strong_count() != 0);
     }
@@ -288,6 +309,12 @@ fn update_input<T>(himc: usize, update: impl FnOnce(&mut InputContext) -> T) -> 
 }
 
 pub unsafe extern "win64" fn ImmLockIMC(himc: usize) -> *mut u8 {
+    if crate::user32::input::GetKeyboardLayout(0) != 0x0409_0409
+        && context_owner(himc) == Some(crate::teb::thread_id())
+        && !driver::ensure(himc)
+    {
+        return ptr::null_mut();
+    }
     let st = crate::thread::defer_lock(state());
     let Some(ctx) = lookup(&st, himc, false) else {
         return ptr::null_mut();
@@ -311,6 +338,48 @@ pub unsafe extern "win64" fn ImmGetIMCLockCount(himc: usize) -> u32 {
     lookup(&st, himc, false).map_or(0, |ctx| ctx.locks.get() as u32)
 }
 
+/// The syscall returns this snapshot directly, and IMM32 invokes its
+/// callbacks only after releasing the context lock.
+pub(super) fn context_handles(tid: u32) -> Vec<usize> {
+    let mut handles: Vec<usize> = {
+        let mut st = crate::thread::defer_lock(state());
+        st.retire_closed_windows();
+        st.contexts
+            .iter()
+            .filter_map(|(&h, ctx)| (tid == u32::MAX || ctx.owner == tid).then_some(h))
+            .collect()
+    };
+    handles.sort_unstable();
+    handles
+}
+
+pub(super) fn context_owner(himc: usize) -> Option<u32> {
+    let st = crate::thread::defer_lock(state());
+    st.contexts.get(&himc).map(|ctx| ctx.owner)
+}
+
+pub(super) fn default_input_context() -> usize {
+    let tid = crate::teb::thread_id();
+    let mut st = crate::thread::defer_lock(state());
+    if st.disabled_all || st.disabled_tids.contains(&tid) {
+        return 0;
+    }
+    let last = crate::teb::last_error();
+    let himc = st.default_for(tid).unwrap_or(0);
+    crate::teb::set_last_error(last);
+    himc
+}
+
+/// A window query does not acquire an ImmGetContext reference.
+pub(super) fn window_input_context(hwnd: HWND) -> usize {
+    let Some(window) = window::get(hwnd as usize) else { return 0 };
+    let mut st = crate::thread::defer_lock(state());
+    if st.disabled_all || st.disabled_tids.contains(&window.tid) {
+        return 0;
+    }
+    st.current_for(&window).unwrap_or(0)
+}
+
 pub unsafe extern "win64" fn ImmEnumInputContext(
     thread: u32,
     callback: usize,
@@ -325,14 +394,7 @@ pub unsafe extern "win64" fn ImmEnumInputContext(
     } else {
         thread
     };
-    let mut handles: Vec<usize> = {
-        let mut st = crate::thread::defer_lock(state());
-        st.retire_closed_windows();
-        st.contexts
-            .iter()
-            .filter_map(|(&h, ctx)| (tid == u32::MAX || ctx.owner == tid).then_some(h))
-            .collect()
-    };
+    let handles = context_handles(tid);
     if handles.is_empty()
         && tid != u32::MAX
         && tid != crate::teb::thread_id()
@@ -341,7 +403,6 @@ pub unsafe extern "win64" fn ImmEnumInputContext(
         crate::teb::set_last_error(1444); // ERROR_INVALID_THREAD_ID
         return FALSE;
     }
-    handles.sort_unstable();
     for himc in handles {
         if crate::call_guest8(callback, himc as u64, param as u64, 0, 0, 0, 0, 0, 0) as BOOL
             == FALSE
@@ -368,6 +429,14 @@ pub unsafe extern "win64" fn ImmGetContext(hwnd: HWND) -> usize {
         return 0;
     };
     ctx.ref_count = ctx.ref_count.saturating_add(1);
+    drop(st);
+    if window.tid == crate::teb::thread_id()
+        && crate::user32::input::GetKeyboardLayout(0) != 0x0409_0409
+        && (!driver::ensure(himc) || window_input_context(hwnd) != himc)
+    {
+        ImmReleaseContext(hwnd, himc);
+        return 0;
+    }
     himc
 }
 
@@ -381,7 +450,10 @@ pub unsafe extern "win64" fn ImmReleaseContext(_hwnd: HWND, himc: usize) -> BOOL
     }
 }
 
-unsafe fn associate(hwnd: HWND, himc: usize, flags: u32) -> Option<usize> {
+/// Low-level association only. NtUserAssociateInputContext returns the
+/// focus-change indication to its caller. IMM32 additionally sends the
+/// activation notifications after the state lock has been released.
+pub(super) fn associate_context(hwnd: HWND, himc: usize, flags: u32) -> Option<(usize, usize)> {
     if !matches!(flags, 0 | IACE_DEFAULT | IACE_IGNORENOCONTEXT) {
         return None;
     }
@@ -403,7 +475,7 @@ unsafe fn associate(hwnd: HWND, himc: usize, flags: u32) -> Option<usize> {
         st.retire_closed_windows();
         let previous = st.current_for(&window)?;
         if flags == IACE_IGNORENOCONTEXT && previous == 0 {
-            return Some(0);
+            return Some((0, 0));
         }
         let next = if flags == IACE_DEFAULT {
             let default = st.default_for(owner)?;
@@ -414,8 +486,18 @@ unsafe fn associate(hwnd: HWND, himc: usize, flags: u32) -> Option<usize> {
                 .insert(key, (std::sync::Arc::downgrade(&window), himc));
             himc
         };
+        if previous != next {
+            if let Some(ctx) = st.contexts.get_mut(&previous) {
+                ctx.selection.cancel_key(key);
+            }
+        }
         (previous, next)
     };
+    Some((previous, next))
+}
+
+unsafe fn associate(hwnd: HWND, himc: usize, flags: u32) -> Option<usize> {
+    let (previous, next) = associate_context(hwnd, himc, flags)?;
     if previous != next && crate::user32::input::GetFocus() == hwnd {
         ImmSetActiveContext(hwnd, previous, FALSE);
         ImmSetActiveContext(hwnd, next, TRUE);
@@ -464,21 +546,55 @@ pub unsafe extern "win64" fn ImmAssociateContextEx(hwnd: HWND, himc: usize, flag
     TRUE
 }
 
-pub unsafe extern "win64" fn ImmCreateContext() -> usize {
+pub(super) fn create_input_context(client_ptr: usize) -> usize {
     let owner = crate::teb::thread_id();
     let mut st = crate::thread::defer_lock(state());
     st.retire_closed_windows();
-    st.allocate(owner).unwrap_or(0)
+    st.allocate(owner, client_ptr).unwrap_or(0)
+}
+
+pub unsafe extern "win64" fn ImmCreateContext() -> usize {
+    let himc = create_input_context(0);
+    if himc != 0 && crate::user32::input::GetKeyboardLayout(0) != 0x0409_0409
+        && !driver::ensure(himc)
+    {
+        destroy_input_context(himc, false);
+        return 0;
+    }
+    himc
 }
 
 pub unsafe extern "win64" fn ImmDestroyContext(himc: usize) -> BOOL {
+    destroy_input_context(himc, false)
+}
+
+pub(super) fn destroy_input_context(himc: usize, protect_locked: bool) -> BOOL {
+    let can_destroy = |st: &ImmState| {
+        lookup(st, himc, true).is_some_and(|ctx| {
+            !ctx.selection.switching && (!protect_locked || ctx.locks.get() == 0)
+                && !st.default_himc.values().any(|&h| h == himc)
+        })
+    };
     let mut st = crate::thread::defer_lock(state());
-    if lookup(&st, himc, true).is_none() || st.default_himc.values().any(|&h| h == himc) {
-        return FALSE;
+    if !can_destroy(&st) { return FALSE; }
+    if st.contexts[&himc].selection.external() {
+        drop(st);
+        if !unsafe { driver::unselect(himc) } { return FALSE; }
+        st = crate::thread::defer_lock(state());
+        if !can_destroy(&st) { return FALSE; }
     }
     st.contexts.remove(&himc);
     st.window_himc.retain(|_, (_, v)| *v != himc);
     TRUE
+}
+
+// Notify the selected IME before delivering the matching WM_IME_NOTIFY.
+// The first and last DWORDs of its private HIMCC are driver-owned and
+// cannot be interpreted as the fallback IME's composition flags.
+unsafe fn context_updated(himc: usize, old: u32, command: u32) {
+    if crate::user32::input::GetKeyboardLayout(0) != 0x0409_0409 {
+        driver::notify_selected(himc, 3, old, command); // NI_CONTEXTUPDATED
+    }
 }
 
 unsafe fn notify(hwnd: usize, command: usize, param: isize) {
@@ -498,6 +614,7 @@ pub unsafe extern "win64" fn ImmSetCompositionWindow(himc: usize, form: *const u
     }) else {
         return FALSE;
     };
+    context_updated(himc, 0, 0x0c);
     notify(hwnd, 0x0b, 0); // IMN_SETCOMPOSITIONWINDOW
     TRUE
 }
@@ -530,6 +647,7 @@ pub unsafe extern "win64" fn ImmSetCandidateWindow(himc: usize, form: *const u8)
     }) else {
         return FALSE;
     };
+    context_updated(himc, 0, 0x08);
     notify(hwnd, 0x09, 1 << index); // IMN_SETCANDIDATEPOS
     TRUE
 }
@@ -561,6 +679,7 @@ pub unsafe extern "win64" fn ImmSetStatusWindowPos(himc: usize, pos: *const POIN
     }) else {
         return FALSE;
     };
+    context_updated(himc, 0, 0x10);
     notify(hwnd, 0x0c, 0); // IMN_SETSTATUSWINDOWPOS
     TRUE
 }
@@ -594,6 +713,7 @@ unsafe fn set_font(himc: usize, font: *const u8, wide: bool) -> BOOL {
     }) else {
         return FALSE;
     };
+    context_updated(himc, 0, 0x0a);
     notify(hwnd, 0x0a, 0); // IMN_SETCOMPOSITIONFONT
     TRUE
 }
@@ -645,7 +765,9 @@ pub unsafe extern "win64" fn ImmSetOpenStatus(himc: usize, open: BOOL) -> BOOL {
         return FALSE;
     };
     if old != open {
-        if open == FALSE {
+        if crate::user32::input::GetKeyboardLayout(0) != 0x0409_0409 {
+            context_updated(himc, 0, 0x06);
+        } else if open == FALSE {
             composition::complete(himc, false);
         }
         notify(hwnd, 0x08, 0); // IMN_SETOPENSTATUS
@@ -676,17 +798,23 @@ pub unsafe extern "win64" fn ImmGetConversionStatus(
 }
 
 pub unsafe extern "win64" fn ImmSetConversionStatus(himc: usize, conv: u32, sent: u32) -> BOOL {
-    let Some((hwnd, old_conv, old_sent)) = update_input(himc, |input| {
-        let old_conv = std::mem::replace(&mut input.conversion, conv);
-        let old_sent = std::mem::replace(&mut input.sentence, sent);
-        (input.hwnd, old_conv, old_sent)
+    let Some((hwnd, old_conv)) = update_input(himc, |input| {
+        (input.hwnd, std::mem::replace(&mut input.conversion, conv))
     }) else {
         return FALSE;
     };
     if old_conv != conv {
+        context_updated(himc, old_conv, 0x02);
         notify(hwnd, 0x06, 0); // IMN_SETCONVERSIONMODE
     }
+    // Either callback may have changed or destroyed this input context.
+    let Some((hwnd, old_sent)) = update_input(himc, |input| {
+        (input.hwnd, std::mem::replace(&mut input.sentence, sent))
+    }) else {
+        return FALSE;
+    };
     if old_sent != sent {
+        context_updated(himc, old_sent, 0x04);
         notify(hwnd, 0x07, 0); // IMN_SETSENTENCEMODE
     }
     TRUE
@@ -718,7 +846,10 @@ pub unsafe extern "win64" fn ImmIsIME(hkl: usize) -> BOOL {
 }
 
 pub unsafe extern "win64" fn ImmGetProperty(hkl: usize, index: u32) -> u32 {
-    if hkl != crate::user32::input::GetKeyboardLayout(0) {
+    if let Some(value) = driver::property(hkl, index) {
+        return value;
+    }
+    if hkl != 0x0409_0409 {
         return 0;
     }
     // Wine's Unicode fallback IME (ime.c, ImeInquire). These describe the
@@ -803,6 +934,9 @@ pub unsafe extern "win64" fn ImmSetCompositionStringW(
     read: *const u8,
     read_len: u32,
 ) -> BOOL {
+    if crate::user32::input::GetKeyboardLayout(0) != 0x0409_0409 {
+        return driver::set_composition(himc, index, comp, comp_len, read, read_len, true);
+    }
     composition::set(himc, index, comp, comp_len, read, read_len, true)
 }
 
@@ -814,6 +948,9 @@ pub unsafe extern "win64" fn ImmSetCompositionStringA(
     read: *const u8,
     read_len: u32,
 ) -> BOOL {
+    if crate::user32::input::GetKeyboardLayout(0) != 0x0409_0409 {
+        return driver::set_composition(himc, index, comp, comp_len, read, read_len, false);
+    }
     composition::set(himc, index, comp, comp_len, read, read_len, false)
 }
 
@@ -821,8 +958,11 @@ pub unsafe extern "win64" fn ImmNotifyIME(
     himc: usize,
     action: u32,
     index: u32,
-    _value: u32,
+    value: u32,
 ) -> BOOL {
+    if crate::user32::input::GetKeyboardLayout(0) != 0x0409_0409 {
+        return driver::notify_selected(himc, action, index, value);
+    }
     match (action, index) {
         (NI_COMPOSITIONSTR, CPS_COMPLETE) => composition::complete(himc, false),
         (NI_COMPOSITIONSTR, CPS_CANCEL) => composition::complete(himc, true),
@@ -859,8 +999,58 @@ pub unsafe extern "win64" fn ImmDisableIME(tid: u32) -> BOOL {
     TRUE
 }
 
-pub unsafe extern "win64" fn ImmGetVirtualKey(_hwnd: HWND) -> u32 {
-    0xe5 // VK_PROCESSKEY when no untranslated IME key is pending
+// WINNLSEnableIME is a temporary keyboard and UI gate. Unlike
+// ImmAssociateContext(hwnd, NULL), programmatic control of the context and
+// its composition must remain available, including through ImmGetContext.
+fn legacy_paused(hwnd: HWND) -> bool {
+    crate::thread::defer_lock(state()).paused_windows.get(&(hwnd as usize))
+        .is_some_and(|w| w.strong_count() != 0)
+}
+
+pub(crate) unsafe fn legacy_enabled(hwnd: HWND, request: Option<bool>) -> BOOL {
+    let Some(window) = window::get(hwnd as usize) else {
+        crate::teb::set_last_error(err::ERROR_INVALID_WINDOW_HANDLE);
+        return FALSE;
+    };
+    if request.is_some() && window.tid != crate::teb::thread_id() {
+        crate::teb::set_last_error(err::ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
+    let (himc, old, active) = {
+        let mut st = crate::thread::defer_lock(state());
+        if st.disabled_all || st.disabled_tids.contains(&window.tid) {
+            return FALSE;
+        }
+        st.retire_closed_windows();
+        let Some(himc) = st.current_for(&window) else { return FALSE };
+        let Some(ctx) = st.contexts.get(&himc) else { return FALSE };
+        let active = ctx.active_window.get() == window.hwnd;
+        let old = !st.paused_windows.contains_key(&window.hwnd);
+        let Some(enabled) = request.filter(|v| *v != old) else {
+            return old as BOOL;
+        };
+        if enabled {
+            st.paused_windows.remove(&window.hwnd);
+        } else {
+            if let Some(ctx) = st.contexts.get_mut(&himc) {
+                ctx.selection.cancel_key(window.hwnd);
+            }
+            st.paused_windows.insert(window.hwnd, std::sync::Arc::downgrade(&window));
+        }
+        (himc, old, active)
+    };
+    // A driver may synchronously inspect or change this window. Publish
+    // the new state before dispatching, with neither object table locked.
+    if active && crate::user32::input::GetKeyboardLayout(0) != 0x0409_0409
+        && driver::active(himc, (!old) as BOOL) == FALSE
+    {
+        log::warn!("WINNLSEnableIME: selected IME rejected the UI visibility update");
+    }
+    old as BOOL
+}
+
+pub unsafe extern "win64" fn ImmGetVirtualKey(hwnd: HWND) -> u32 {
+    driver::virtual_key(hwnd)
 }
 
 unsafe fn ui_message(hwnd: HWND, msg: u32, wp: usize, lp: isize, wide: bool) -> BOOL {
@@ -889,25 +1079,42 @@ pub unsafe extern "win64" fn ImmIsUIMessageA(hwnd: HWND, msg: u32, wp: usize, lp
 }
 
 pub unsafe extern "win64" fn ImmSetActiveContext(hwnd: HWND, himc: usize, activate: BOOL) -> BOOL {
+    let paused = legacy_paused(hwnd);
+    let external = crate::user32::input::GetKeyboardLayout(0) != 0x0409_0409;
     if himc != 0 {
+        if external && !driver::ensure(himc) {
+            return FALSE;
+        }
         let Some(cancel) = update_input(himc, |input| {
             if activate != FALSE {
                 input.hwnd = hwnd as usize;
                 false
             } else {
-                composition::active(input)
+                !external && composition::active(input)
             }
         }) else {
             return FALSE;
         };
         // The fallback ImeSetActiveContext ends the current composition
         // before the target receives WM_IME_SETCONTEXT on deactivation.
-        if cancel && composition::complete(himc, true) == FALSE {
+        if external {
+            if !paused && driver::active(himc, activate) == FALSE {
+                return FALSE;
+            }
+        } else if cancel && composition::complete(himc, true) == FALSE {
             return FALSE;
+        }
+        let st = crate::thread::defer_lock(state());
+        let Some(ctx) = lookup(&st, himc, true) else { return FALSE };
+        if activate != FALSE {
+            ctx.active_window.set(hwnd as usize);
+        } else if ctx.active_window.get() == hwnd as usize {
+            ctx.active_window.set(0);
         }
     }
     if crate::user32::window::IsWindow(hwnd) != FALSE {
-        message::SendMessageW(hwnd, WM_IME_SETCONTEXT, activate as usize, 0xc000_000f);
+        let ui = if paused { 0 } else { 0xc000_000f };
+        message::SendMessageW(hwnd, WM_IME_SETCONTEXT, activate as usize, ui);
     }
     crate::teb::set_last_error(0);
     TRUE

@@ -1,4 +1,14 @@
 // Ported from Wine 11.23 dlls/mpr/ (LGPL-2.1-or-later)
+// Wine 12.0-rc2 dlls/mpr/{mpr.spec,netspi.h,nps.c} supply the NPS ABI.
+// Copyright 1999 Ulrich Weigand, 2004 Mike McCormack for CodeWeavers Inc.
+// LGPL-2.1-or-later. The provider operations below use the runtime's local
+// WNet state. Wine's corresponding nps.c entry points are unsupported.
+// WNet path and size behavior adapted from Wine 12.0-rc2
+// dlls/user.exe16/network.c (Copyright 1995 Martin von Loewis),
+// dlls/mpr/wnet.c (Copyright 1999 Ulrich Weigand, 2004 Juan Lang,
+// 2007 Maarten Lankhorst, 2016-2018 Pierre Schweitzer) and
+// dlls/mpr/tests/mpr.c (Copyright 2012 Andrew Eikum for CodeWeavers).
+// LGPL-2.1-or-later.
 //! `mpr.dll`: Multiple Provider Router (WNet) networking APIs, connection table,
 //! resource enumeration, universal name resolution, extended error storage, and
 //! provider capability queries.
@@ -55,6 +65,7 @@ pub const RESOURCEDISPLAYTYPE_NETWORK: DWORD = 0x0000_0006;
 pub const RESOURCEDISPLAYTYPE_ROOT: DWORD = 0x0000_0007;
 
 pub const CONNECT_UPDATE_PROFILE: DWORD = 0x0000_0001;
+pub const CONNECT_TEMPORARY: DWORD = 0x0000_0004;
 pub const CONNECT_INTERACTIVE: DWORD = 0x0000_0008;
 pub const CONNECT_REDIRECT: DWORD = 0x0000_0080;
 pub const CONNECT_LOCALDRIVE: DWORD = 0x0000_0100;
@@ -80,6 +91,10 @@ pub const WNNC_CON_GETPERFORMANCE: DWORD = 0x0000_0040;
 pub const WNNC_DIALOG: DWORD = 0x0000_0008;
 pub const WNNC_DLG_GETRESOURCEPARENT: DWORD = 0x0000_0200;
 pub const WNNC_DLG_GETRESOURCEINFORMATION: DWORD = 0x0000_0800;
+pub const WNNC_ADMIN: DWORD = 0x0000_0009;
+pub const WNNC_ADM_GETDIRECTORYTYPE: DWORD = 0x0000_0001;
+pub const WNDT_NORMAL: DWORD = 0;
+pub const WNDT_NETWORK: DWORD = 1;
 pub const WNNC_ENUMERATION: DWORD = 0x0000_000B;
 pub const WNNC_ENUM_GLOBAL: DWORD = 0x0000_0001;
 pub const WNNC_ENUM_LOCAL: DWORD = 0x0000_0002;
@@ -102,6 +117,8 @@ pub const WN_MORE_DATA: DWORD = 234;
 pub const WN_NO_MORE_ENTRIES: DWORD = 259;
 pub const WN_BAD_POINTER: DWORD = 487;
 pub const WN_BAD_LOCALNAME: DWORD = 1200;
+pub const WN_CONNECTION_CLOSED: DWORD = 1201;
+pub const WN_DEVICE_ALREADY_REMEMBERED: DWORD = 1202;
 pub const WN_NO_NET_OR_BAD_PATH: DWORD = 1203;
 pub const WN_BAD_PROVIDER: DWORD = 1204;
 pub const WN_NOT_CONTAINER: DWORD = 1207;
@@ -110,7 +127,19 @@ pub const WN_NO_NETWORK: DWORD = 1222;
 pub const WN_CANCEL: DWORD = 1223;
 pub const WN_NOT_CONNECTED: DWORD = 2250;
 
-const DEFAULT_PROVIDER_NAME: &str = "Microsoft Windows Network";
+struct LocalProvider {
+    name: &'static CStr,
+    section: &'static CStr,
+}
+
+static LANMAN_PROVIDER: LocalProvider = LocalProvider {
+    name: c"Microsoft Windows Network",
+    section: c"LanmanWorkstation",
+};
+const DEFAULT_PROVIDER_NAME: &str = match LANMAN_PROVIDER.name.to_str() {
+    Ok(name) => name,
+    Err(_) => panic!("provider name must be UTF-8"),
+};
 const ENTIRE_NETWORK_NAME: &str = "Entire Network";
 const ENUM_HANDLE_BASE: usize = 0x4D50_0001;
 
@@ -230,7 +259,7 @@ struct EnumHandleState {
 struct MprState {
     /// Active connections keyed by uppercase canonical name (e.g. `"Z:"` or `"\\\\SERVER\\SHARE"`).
     active: BTreeMap<String, NetConnection>,
-    /// Persistent remembered connections (when `CONNECT_UPDATE_PROFILE` is used).
+    /// Redirected devices remembered for this process, including disconnected ones.
     remembered: BTreeMap<String, NetConnection>,
     /// Live WNet enumeration handles.
     enums: BTreeMap<usize, EnumHandleState>,
@@ -394,20 +423,43 @@ fn is_valid_drive_device(name: &str) -> bool {
     b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
 }
 
-fn is_valid_local_device(name: &str) -> bool {
+fn local_device_number(name: &str) -> Option<(DWORD, DWORD)> {
     if is_valid_drive_device(name) {
-        return true;
+        let letter = name.as_bytes()[0].to_ascii_uppercase();
+        return Some((DWORD::from(letter - b'A' + 1), RESOURCETYPE_DISK));
     }
-    let up = name.to_ascii_uppercase();
-    if let Some(rest) = up.strip_prefix("LPT") {
-        let rest = rest.strip_suffix(':').unwrap_or(rest);
-        return rest.len() == 1 && matches!(rest.as_bytes()[0], b'1'..=b'9');
+    let port = name.strip_suffix(':').unwrap_or(name).as_bytes();
+    if port.len() == 4 && port[..3].eq_ignore_ascii_case(b"LPT") && matches!(port[3], b'1'..=b'9') {
+        return Some((DWORD::from(port[3] - b'0'), RESOURCETYPE_PRINT));
     }
-    false
+    None
+}
+
+fn device_spelling(name: &str) -> &str {
+    if matches!(local_device_number(name), Some((_, RESOURCETYPE_PRINT))) {
+        name.trim_end_matches(':')
+    } else {
+        name
+    }
 }
 
 fn canonical_key(name: &str) -> String {
-    name.to_ascii_uppercase()
+    device_spelling(name).to_ascii_uppercase()
+}
+
+// An inactive profile entry must remain distinguishable from a device
+// which never had a mapping. Both connection and path queries use this rule.
+fn remote_for_device(local: &str) -> Result<String, DWORD> {
+    if local_device_number(local).is_none() {
+        return Err(WN_BAD_LOCALNAME);
+    }
+    let key = canonical_key(local);
+    let state = mpr_state().lock().unwrap();
+    match state.active.get(&key) {
+        Some(conn) => Ok(conn.remote_name.clone()),
+        None if state.remembered.contains_key(&key) => Err(WN_CONNECTION_CLOSED),
+        None => Err(WN_NOT_CONNECTED),
+    }
 }
 
 fn is_known_provider(name: &str) -> bool {
@@ -421,22 +473,53 @@ fn finish_wnet(code: DWORD) -> DWORD {
     code
 }
 
-/// Split a UNC path like `\\server\share\dir\file` into
-/// `(connection_name: "\\\\server\\share", remaining: "\\dir\\file")`.
-fn split_unc_share(path: &str) -> Option<(String, String)> {
-    let rest = path.strip_prefix("\\\\")?;
-    let mut parts = rest.splitn(3, '\\');
-    let server = parts.next()?;
-    let share = parts.next()?;
-    if server.is_empty() || share.is_empty() {
-        return None;
+// Keep UNC browsing separate from the DOS device namespaces. In particular,
+// neither a named pipe under \\.\ nor a local \\?\C:\ path is a remote share.
+struct UncPath<'a> {
+    server: &'a str,
+    share: Option<&'a str>,
+    suffix: &'a str,
+}
+
+impl<'a> UncPath<'a> {
+    fn parse(path: &'a str) -> Option<Self> {
+        let rest = if path
+            .get(..8)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"\\?\UNC\"))
+        {
+            &path[8..]
+        } else {
+            path.strip_prefix(r"\\")?
+        };
+        let mut parts = rest.splitn(3, '\\');
+        let server = parts.next()?;
+        if matches!(server, "" | "." | ".." | "?") {
+            return None;
+        }
+        let share = parts.next();
+        let suffix = parts.next();
+        let share = match share {
+            None => None,
+            Some("") if suffix.is_none() => None,
+            Some("" | "." | "..") => return None,
+            Some(name) => Some(name),
+        };
+        Some(Self {
+            server,
+            share,
+            suffix: suffix.unwrap_or_default(),
+        })
     }
-    let conn = format!("\\\\{server}\\{share}");
-    let rem = match parts.next() {
-        Some(tail) if !tail.is_empty() => format!("\\{tail}"),
-        _ => String::new(),
-    };
-    Some((conn, rem))
+
+    fn share_parts(&self) -> Option<(String, String)> {
+        let connection = format!(r"\\{}\{}", self.server, self.share?);
+        let remaining = if self.suffix.is_empty() {
+            String::new()
+        } else {
+            format!(r"\{}", self.suffix)
+        };
+        Some((connection, remaining))
+    }
 }
 
 fn resolve_universal_parts(
@@ -445,7 +528,7 @@ fn resolve_universal_parts(
     if local_path.is_empty() {
         return Err(WN_BAD_VALUE);
     }
-    if let Some((conn, rem)) = split_unc_share(local_path) {
+    if let Some((conn, rem)) = UncPath::parse(local_path).and_then(|unc| unc.share_parts()) {
         let univ = if rem.is_empty() {
             conn.clone()
         } else {
@@ -455,22 +538,15 @@ fn resolve_universal_parts(
     }
     let bytes = local_path.as_bytes();
     if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        let drive_key = format!("{}:", (bytes[0] as char).to_ascii_uppercase());
+        let remote = remote_for_device(&local_path[..2])?;
+        let base = remote.trim_end_matches('\\').to_string();
         let tail = &local_path[2..];
-        let state = mpr_state().lock().unwrap();
-        if let Some(conn) = state.active.get(&drive_key) {
-            let base = conn.remote_name.trim_end_matches('\\').to_string();
-            let rem = if tail.is_empty() {
-                String::new()
-            } else if tail.starts_with('\\') {
-                tail.to_string()
-            } else {
-                format!("\\{tail}")
-            };
-            let univ = format!("{base}{rem}");
-            return Ok((univ, base, rem));
-        }
-        return Err(WN_NOT_CONNECTED);
+        let rem = if tail.is_empty() || tail.starts_with('\\') {
+            tail.to_string()
+        } else {
+            format!("\\{tail}")
+        };
+        return Ok((format!("{base}{rem}"), base, rem));
     }
     Err(WN_BAD_VALUE)
 }
@@ -779,32 +855,52 @@ fn add_connection_impl(
             return Err(WN_BAD_PROVIDER);
         }
     }
+    let local = local_name.filter(|s| !s.is_empty());
+    let device_type = match local.as_deref() {
+        Some(name) => Some(local_device_number(name).ok_or(WN_BAD_LOCALNAME)?.1),
+        None => None,
+    };
+    let auto_redirect = local.is_none() && flags & CONNECT_REDIRECT != 0;
+    // The built-in LANMAN provider resolves UNC resources only. In particular,
+    // a deviceless request must not insert a bare drive key into the mapping table.
+    let unc = UncPath::parse(&remote).ok_or(WN_BAD_NETNAME)?;
+    if unc.share.is_none() && (auto_redirect || local.is_some()) {
+        return Err(WN_BAD_NETNAME);
+    }
     let effective_type = match res_type {
-        RESOURCETYPE_ANY | RESOURCETYPE_DISK => RESOURCETYPE_DISK,
-        RESOURCETYPE_PRINT => RESOURCETYPE_PRINT,
+        RESOURCETYPE_ANY if !auto_redirect => device_type.unwrap_or(RESOURCETYPE_DISK),
+        RESOURCETYPE_DISK | RESOURCETYPE_PRINT => res_type,
+        _ if auto_redirect => return Err(WN_BAD_VALUE),
         _ => return Err(WN_BAD_DEV_TYPE),
     };
+    if device_type.is_some_and(|kind| kind != effective_type) {
+        return Err(WN_BAD_DEV_TYPE);
+    }
 
     let mut state = mpr_state().lock().unwrap();
-    let local_clean = local_name.filter(|s| !s.is_empty());
-
-    let assigned_local = if let Some(loc) = local_clean {
-        if !is_valid_local_device(&loc) {
-            return Err(WN_BAD_LOCALNAME);
-        }
+    let conflicts_with_profile = |key: &str| {
+        state
+            .remembered
+            .get(key)
+            .is_some_and(|saved| !saved.remote_name.eq_ignore_ascii_case(&remote))
+    };
+    let assigned_local = if let Some(loc) = local {
         let key = canonical_key(&loc);
         if state.active.contains_key(&key) {
             return Err(WN_ALREADY_CONNECTED);
         }
+        if conflicts_with_profile(&key) {
+            return Err(WN_DEVICE_ALREADY_REMEMBERED);
+        }
         Some(key)
-    } else if (flags & CONNECT_REDIRECT) != 0 {
+    } else if auto_redirect {
         if effective_type != RESOURCETYPE_DISK {
             return Err(WN_BAD_DEV_TYPE);
         }
         let mut chosen = None;
         for letter in (b'D'..=b'Z').rev() {
             let candidate = format!("{}:", letter as char);
-            if !state.active.contains_key(&candidate) {
+            if !state.active.contains_key(&candidate) && !conflicts_with_profile(&candidate) {
                 chosen = Some(candidate);
                 break;
             }
@@ -830,7 +926,10 @@ fn add_connection_impl(
     };
 
     state.active.insert(key.clone(), conn.clone());
-    if (flags & CONNECT_UPDATE_PROFILE) != 0 {
+    // A deviceless or explicitly temporary connection is never a profile entry.
+    if assigned_local.is_some()
+        && flags & (CONNECT_UPDATE_PROFILE | CONNECT_TEMPORARY) == CONNECT_UPDATE_PROFILE
+    {
         state.remembered.insert(key, conn);
     }
 
@@ -988,6 +1087,35 @@ pub unsafe extern "win64" fn WNetAddConnection3W(
     )
 }
 
+// A missing access-name buffer is allowed. Once supplied it must have a
+// nonzero capacity. Reject invalid or short outputs before changing either
+// the active mappings or the remembered profile (Wine mpr/tests/mpr.c).
+unsafe fn check_access_name(
+    local: Option<&str>,
+    remote: Option<&str>,
+    flags: DWORD,
+    buffer_size: *mut DWORD,
+    units: fn(&str) -> usize,
+) -> Result<(), DWORD> {
+    if buffer_size.is_null() {
+        return Err(WN_BAD_VALUE);
+    }
+    let capacity = std::ptr::read_unaligned(buffer_size);
+    if capacity == 0 {
+        return Err(WN_BAD_VALUE);
+    }
+    let needed = match local.filter(|s| !s.is_empty()) {
+        Some(local) => units(device_spelling(local)) + 1,
+        None if flags & CONNECT_REDIRECT != 0 => 3, // drive letter, colon and NUL
+        None => units(remote.unwrap_or_default()) + 1,
+    };
+    if (capacity as usize) < needed {
+        std::ptr::write_unaligned(buffer_size, needed as DWORD);
+        return Err(WN_MORE_DATA);
+    }
+    Ok(())
+}
+
 pub unsafe extern "win64" fn WNetUseConnectionA(
     _hwnd_owner: HWND,
     lp_net_resource: *mut NetResourceA,
@@ -1008,43 +1136,28 @@ pub unsafe extern "win64" fn WNetUseConnectionA(
     let provider = read_ansi_opt(nr.lp_provider);
     let user = read_ansi_opt(lp_user_id);
 
-    // Pre-check output access name buffer size if provided
-    if !lp_access_name.is_null() && !lp_buffer_size.is_null() {
-        let cap = std::ptr::read_unaligned(lp_buffer_size);
-        if cap > 0 {
-            let expected_len = if let Some(ref l) = local {
-                if !l.is_empty() {
-                    l.len() + 1
-                } else if (dw_flags & CONNECT_REDIRECT) != 0 {
-                    3
-                } else {
-                    remote.as_ref().map(|r| r.len() + 1).unwrap_or(1)
-                }
-            } else if (dw_flags & CONNECT_REDIRECT) != 0 {
-                3
-            } else {
-                remote.as_ref().map(|r| r.len() + 1).unwrap_or(1)
-            };
-            if (cap as usize) < expected_len {
-                std::ptr::write_unaligned(lp_buffer_size, expected_len as DWORD);
-                return finish_wnet(WN_MORE_DATA);
-            }
+    if !lp_access_name.is_null() {
+        if let Err(error) = check_access_name(
+            local.as_deref(),
+            remote.as_deref(),
+            dw_flags,
+            lp_buffer_size,
+            str::len,
+        ) {
+            return finish_wnet(error);
         }
     }
 
     match add_connection_impl(nr.dw_type, local, remote, comment, provider, user, dw_flags) {
         Ok((assigned_local, remote_name)) => {
-            if !lp_access_name.is_null() && !lp_buffer_size.is_null() {
-                let cap = std::ptr::read_unaligned(lp_buffer_size);
-                if cap > 0 {
-                    let out = assigned_local.as_deref().unwrap_or(remote_name.as_str());
-                    let wr = write_ansi_sized(out, lp_access_name, lp_buffer_size);
-                    if wr != WN_SUCCESS {
-                        return finish_wnet(wr);
-                    }
-                    if assigned_local.is_some() && !lp_result.is_null() {
-                        std::ptr::write_unaligned(lp_result, CONNECT_LOCALDRIVE);
-                    }
+            if !lp_access_name.is_null() {
+                let out = assigned_local.as_deref().unwrap_or(&remote_name);
+                let status = write_ansi_sized(out, lp_access_name, lp_buffer_size);
+                if status != WN_SUCCESS {
+                    return finish_wnet(status);
+                }
+                if assigned_local.is_some() && !lp_result.is_null() {
+                    std::ptr::write_unaligned(lp_result, CONNECT_LOCALDRIVE);
                 }
             }
             WN_SUCCESS
@@ -1073,42 +1186,28 @@ pub unsafe extern "win64" fn WNetUseConnectionW(
     let provider = read_wide_opt(nr.lp_provider);
     let user = read_wide_opt(lp_user_id);
 
-    if !lp_access_name.is_null() && !lp_buffer_size.is_null() {
-        let cap = std::ptr::read_unaligned(lp_buffer_size);
-        if cap > 0 {
-            let expected_chars = if let Some(ref l) = local {
-                if !l.is_empty() {
-                    l.encode_utf16().count() + 1
-                } else if (dw_flags & CONNECT_REDIRECT) != 0 {
-                    3
-                } else {
-                    remote.as_ref().map(|r| r.encode_utf16().count() + 1).unwrap_or(1)
-                }
-            } else if (dw_flags & CONNECT_REDIRECT) != 0 {
-                3
-            } else {
-                remote.as_ref().map(|r| r.encode_utf16().count() + 1).unwrap_or(1)
-            };
-            if (cap as usize) < expected_chars {
-                std::ptr::write_unaligned(lp_buffer_size, expected_chars as DWORD);
-                return finish_wnet(WN_MORE_DATA);
-            }
+    if !lp_access_name.is_null() {
+        if let Err(error) = check_access_name(
+            local.as_deref(),
+            remote.as_deref(),
+            dw_flags,
+            lp_buffer_size,
+            |s| s.encode_utf16().count(),
+        ) {
+            return finish_wnet(error);
         }
     }
 
     match add_connection_impl(nr.dw_type, local, remote, comment, provider, user, dw_flags) {
         Ok((assigned_local, remote_name)) => {
-            if !lp_access_name.is_null() && !lp_buffer_size.is_null() {
-                let cap = std::ptr::read_unaligned(lp_buffer_size);
-                if cap > 0 {
-                    let out = assigned_local.as_deref().unwrap_or(remote_name.as_str());
-                    let wr = write_wide_sized(out, lp_access_name, lp_buffer_size);
-                    if wr != WN_SUCCESS {
-                        return finish_wnet(wr);
-                    }
-                    if assigned_local.is_some() && !lp_result.is_null() {
-                        std::ptr::write_unaligned(lp_result, CONNECT_LOCALDRIVE);
-                    }
+            if !lp_access_name.is_null() {
+                let out = assigned_local.as_deref().unwrap_or(&remote_name);
+                let status = write_wide_sized(out, lp_access_name, lp_buffer_size);
+                if status != WN_SUCCESS {
+                    return finish_wnet(status);
+                }
+                if assigned_local.is_some() && !lp_result.is_null() {
+                    std::ptr::write_unaligned(lp_result, CONNECT_LOCALDRIVE);
                 }
             }
             WN_SUCCESS
@@ -1217,17 +1316,9 @@ pub unsafe extern "win64" fn WNetGetConnectionA(
         return finish_wnet(WN_BAD_POINTER);
     }
     let local = read_ansi_opt(lp_local_name).unwrap_or_default();
-    if !is_valid_local_device(&local) {
-        return finish_wnet(WN_BAD_LOCALNAME);
-    }
-    let key = canonical_key(&local);
-    let remote = {
-        let state = mpr_state().lock().unwrap();
-        state.active.get(&key).map(|c| c.remote_name.clone())
-    };
-    match remote {
-        Some(r) => finish_wnet(write_ansi_sized(&r, lp_remote_name, lpn_length)),
-        None => finish_wnet(WN_NOT_CONNECTED),
+    match remote_for_device(&local) {
+        Ok(remote) => finish_wnet(write_ansi_sized(&remote, lp_remote_name, lpn_length)),
+        Err(error) => finish_wnet(error),
     }
 }
 
@@ -1244,17 +1335,59 @@ pub unsafe extern "win64" fn WNetGetConnectionW(
         return finish_wnet(WN_BAD_POINTER);
     }
     let local = read_wide_opt(lp_local_name).unwrap_or_default();
-    if !is_valid_local_device(&local) {
-        return finish_wnet(WN_BAD_LOCALNAME);
+    match remote_for_device(&local) {
+        Ok(remote) => finish_wnet(write_wide_sized(&remote, lp_remote_name, lpn_length)),
+        Err(error) => finish_wnet(error),
     }
-    let key = canonical_key(&local);
-    let remote = {
-        let state = mpr_state().lock().unwrap();
-        state.active.get(&key).map(|c| c.remote_name.clone())
+}
+
+// The Win32 A signature comes from microsoft/winfile src/mpr.h. Wine's
+// WNetGetDirectoryType16 (dlls/user.exe16/network.c) distinguishes normal
+// and remote directories. Consult the current local MPR mappings on each call,
+// so there is no cached drive information for bFlushCache to invalidate.
+fn directory_type(name: &str) -> Result<DWORD, DWORD> {
+    let normalized = name.replace('/', "\\");
+    let path = normalized.as_str();
+    let drive_path = if let Some(local) = path
+        .strip_prefix(r"\\?\")
+        .filter(|p| p.get(..2).is_some_and(is_valid_drive_device))
+    {
+        local
+    } else if path.starts_with(r"\\") {
+        return UncPath::parse(path)
+            .and_then(|unc| unc.share)
+            .map(|_| WNDT_NETWORK)
+            .ok_or(WN_NO_NET_OR_BAD_PATH);
+    } else {
+        path
     };
-    match remote {
-        Some(r) => finish_wnet(write_wide_sized(&r, lp_remote_name, lpn_length)),
-        None => finish_wnet(WN_NOT_CONNECTED),
+    let Some(drive) = drive_path.get(..2).filter(|s| is_valid_drive_device(s)) else {
+        return Err(WN_BAD_LOCALNAME);
+    };
+    if !drive_path[2..].starts_with('\\') {
+        return Err(WN_BAD_LOCALNAME);
+    }
+    let state = mpr_state().lock().unwrap();
+    Ok(match state.active.get(&canonical_key(drive)) {
+        Some(conn) if conn.resource_type == RESOURCETYPE_DISK => WNDT_NETWORK,
+        _ => WNDT_NORMAL,
+    })
+}
+
+pub unsafe extern "win64" fn WNetGetDirectoryTypeA(
+    name: LPSTR,
+    out: *mut DWORD,
+    _flush_cache: BOOL,
+) -> DWORD {
+    if name.is_null() || out.is_null() {
+        return finish_wnet(WN_BAD_POINTER);
+    }
+    match directory_type(&read_ansi_opt(name).unwrap_or_default()) {
+        Ok(kind) => {
+            std::ptr::write_unaligned(out, kind);
+            WN_SUCCESS
+        }
+        Err(error) => finish_wnet(error),
     }
 }
 
@@ -1703,6 +1836,7 @@ pub extern "win64" fn WNetGetCapabilities(n_index: DWORD) -> DWORD {
                 | WNNC_CON_GETPERFORMANCE
         }
         WNNC_DIALOG => WNNC_DLG_GETRESOURCEPARENT | WNNC_DLG_GETRESOURCEINFORMATION,
+        WNNC_ADMIN => WNNC_ADM_GETDIRECTORYTYPE,
         WNNC_ENUMERATION => WNNC_ENUM_GLOBAL | WNNC_ENUM_LOCAL | WNNC_ENUM_CONTEXT,
         WNNC_START => WNNC_WAIT_FOR_START,
         _ => 0,
@@ -1811,6 +1945,98 @@ pub unsafe extern "win64" fn WNetGetNetworkInformationW(
     WN_SUCCESS
 }
 
+// WNetGetResourceInformation splits a remote path at the share. The virtual
+// provider already recognizes UNC disk names. Prefer the exact spelling and
+// resource type of an active mapping, including a mapped printer.
+struct ResourceDescription {
+    name: String,
+    system: String,
+    resource_type: DWORD,
+    display_type: DWORD,
+    usage: DWORD,
+}
+
+fn describe_resource(
+    remote: Option<String>,
+    provider: Option<String>,
+    requested_type: DWORD,
+) -> Result<ResourceDescription, DWORD> {
+    if provider
+        .as_deref()
+        .is_some_and(|p| !p.is_empty() && !is_known_provider(p))
+    {
+        return Err(WN_BAD_PROVIDER);
+    }
+    if !matches!(
+        requested_type,
+        RESOURCETYPE_ANY | RESOURCETYPE_DISK | RESOURCETYPE_PRINT
+    ) {
+        return Err(WN_BAD_DEV_TYPE);
+    }
+    let unc = remote
+        .as_deref()
+        .and_then(UncPath::parse)
+        .ok_or(WN_BAD_NETNAME)?;
+    let Some((mut name, system)) = unc.share_parts() else {
+        return Ok(ResourceDescription {
+            name: format!(r"\\{}", unc.server),
+            system: String::new(),
+            resource_type: RESOURCETYPE_ANY,
+            display_type: RESOURCEDISPLAYTYPE_SERVER,
+            usage: RESOURCEUSAGE_CONTAINER,
+        });
+    };
+    let mut resource_type = RESOURCETYPE_DISK;
+    {
+        let state = mpr_state().lock().unwrap();
+        if let Some(mapped) = state
+            .active
+            .values()
+            .find(|c| c.remote_name.eq_ignore_ascii_case(&name))
+        {
+            name.clone_from(&mapped.remote_name);
+            resource_type = mapped.resource_type;
+        }
+    }
+    if requested_type != RESOURCETYPE_ANY && requested_type != resource_type {
+        return Err(WN_BAD_DEV_TYPE);
+    }
+    Ok(ResourceDescription {
+        name,
+        system,
+        resource_type,
+        display_type: RESOURCEDISPLAYTYPE_SHARE,
+        usage: RESOURCEUSAGE_CONNECTABLE,
+    })
+}
+
+fn resource_parent(
+    remote: Option<String>,
+    provider: Option<String>,
+    resource_type: DWORD,
+) -> Result<NetResourceItem, DWORD> {
+    if !provider.as_deref().is_some_and(is_known_provider) {
+        return Err(WN_BAD_PROVIDER);
+    }
+    let info = describe_resource(remote, provider, resource_type)?;
+    let (remote_name, display_type) = if info.display_type == RESOURCEDISPLAYTYPE_SERVER {
+        (None, RESOURCEDISPLAYTYPE_NETWORK)
+    } else {
+        let (server, _) = info.name.rsplit_once('\\').ok_or(WN_BAD_NETNAME)?;
+        (Some(server.to_string()), RESOURCEDISPLAYTYPE_SERVER)
+    };
+    Ok(NetResourceItem {
+        scope: 0,
+        res_type: RESOURCETYPE_ANY,
+        display_type,
+        usage: RESOURCEUSAGE_CONTAINER,
+        local_name: None,
+        remote_name,
+        comment: None,
+        provider: Some(DEFAULT_PROVIDER_NAME.to_string()),
+    })
+}
+
 pub unsafe extern "win64" fn WNetGetResourceInformationA(
     lp_net_resource: *mut NetResourceA,
     lp_buffer: LPVOID,
@@ -1821,12 +2047,16 @@ pub unsafe extern "win64" fn WNetGetResourceInformationA(
         return finish_wnet(WN_BAD_POINTER);
     }
     let nr = std::ptr::read_unaligned(lp_net_resource);
-    let Some(remote) = read_ansi_opt(nr.lp_remote_name) else {
-        return finish_wnet(WN_NO_NET_OR_BAD_PATH);
+    let info = match describe_resource(
+        read_ansi_opt(nr.lp_remote_name),
+        read_ansi_opt(nr.lp_provider),
+        nr.dw_type,
+    ) {
+        Ok(info) => info,
+        Err(error) => return finish_wnet(error),
     };
-    let Some((conn, rem)) = split_unc_share(&remote) else {
-        return finish_wnet(WN_NO_NET_OR_BAD_PATH);
-    };
+    let conn = info.name;
+    let rem = info.system;
     let needed = size_of::<NetResourceA>()
         + conn.len()
         + 1
@@ -1868,10 +2098,10 @@ pub unsafe extern "win64" fn WNetGetResourceInformationA(
     std::ptr::write_unaligned(
         lp_buffer as *mut NetResourceA,
         NetResourceA {
-            dw_scope: RESOURCE_GLOBALNET,
-            dw_type: RESOURCETYPE_DISK,
-            dw_display_type: RESOURCEDISPLAYTYPE_SHARE,
-            dw_usage: RESOURCEUSAGE_CONNECTABLE,
+            dw_scope: 0,
+            dw_type: info.resource_type,
+            dw_display_type: info.display_type,
+            dw_usage: info.usage,
             lp_local_name: std::ptr::null_mut(),
             lp_remote_name: p_remote,
             lp_comment: std::ptr::null_mut(),
@@ -1891,12 +2121,16 @@ pub unsafe extern "win64" fn WNetGetResourceInformationW(
         return finish_wnet(WN_BAD_POINTER);
     }
     let nr = std::ptr::read_unaligned(lp_net_resource);
-    let Some(remote) = read_wide_opt(nr.lp_remote_name) else {
-        return finish_wnet(WN_NO_NET_OR_BAD_PATH);
+    let info = match describe_resource(
+        read_wide_opt(nr.lp_remote_name),
+        read_wide_opt(nr.lp_provider),
+        nr.dw_type,
+    ) {
+        Ok(info) => info,
+        Err(error) => return finish_wnet(error),
     };
-    let Some((conn, rem)) = split_unc_share(&remote) else {
-        return finish_wnet(WN_NO_NET_OR_BAD_PATH);
-    };
+    let conn = info.name;
+    let rem = info.system;
     let conn_u16: Vec<u16> = conn.encode_utf16().chain(std::iter::once(0)).collect();
     let prov_u16: Vec<u16> = DEFAULT_PROVIDER_NAME
         .encode_utf16()
@@ -1943,10 +2177,10 @@ pub unsafe extern "win64" fn WNetGetResourceInformationW(
     std::ptr::write_unaligned(
         lp_buffer as *mut NetResourceW,
         NetResourceW {
-            dw_scope: RESOURCE_GLOBALNET,
-            dw_type: RESOURCETYPE_DISK,
-            dw_display_type: RESOURCEDISPLAYTYPE_SHARE,
-            dw_usage: RESOURCEUSAGE_CONNECTABLE,
+            dw_scope: 0,
+            dw_type: info.resource_type,
+            dw_display_type: info.display_type,
+            dw_usage: info.usage,
             lp_local_name: std::ptr::null_mut(),
             lp_remote_name: p_remote,
             lp_comment: std::ptr::null_mut(),
@@ -1965,30 +2199,13 @@ pub unsafe extern "win64" fn WNetGetResourceParentA(
         return finish_wnet(WN_BAD_POINTER);
     }
     let nr = std::ptr::read_unaligned(lp_net_resource);
-    let Some(remote) = read_ansi_opt(nr.lp_remote_name) else {
-        return finish_wnet(WN_NO_NETWORK);
-    };
-    let (parent_remote, display_type) = if let Some((conn, _)) = split_unc_share(&remote) {
-        let server_only = conn
-            .strip_prefix("\\\\")
-            .and_then(|s| s.split('\\').next())
-            .map(|srv| format!("\\\\{srv}"));
-        (server_only, RESOURCEDISPLAYTYPE_SERVER)
-    } else if remote.starts_with("\\\\") {
-        (None, RESOURCEDISPLAYTYPE_NETWORK)
-    } else {
-        return finish_wnet(WN_NO_NETWORK);
-    };
-
-    let item = NetResourceItem {
-        scope: RESOURCE_GLOBALNET,
-        res_type: RESOURCETYPE_ANY,
-        display_type,
-        usage: RESOURCEUSAGE_CONTAINER,
-        local_name: None,
-        remote_name: parent_remote,
-        comment: None,
-        provider: Some(DEFAULT_PROVIDER_NAME.to_string()),
+    let item = match resource_parent(
+        read_ansi_opt(nr.lp_remote_name),
+        read_ansi_opt(nr.lp_provider),
+        nr.dw_type,
+    ) {
+        Ok(item) => item,
+        Err(error) => return finish_wnet(error),
     };
     let (status, _) = pack_enum_items_a(&[item], 1, lp_buffer as *mut u8, lpcb_buffer);
     finish_wnet(status)
@@ -2003,33 +2220,128 @@ pub unsafe extern "win64" fn WNetGetResourceParentW(
         return finish_wnet(WN_BAD_POINTER);
     }
     let nr = std::ptr::read_unaligned(lp_net_resource);
-    let Some(remote) = read_wide_opt(nr.lp_remote_name) else {
-        return finish_wnet(WN_NO_NETWORK);
-    };
-    let (parent_remote, display_type) = if let Some((conn, _)) = split_unc_share(&remote) {
-        let server_only = conn
-            .strip_prefix("\\\\")
-            .and_then(|s| s.split('\\').next())
-            .map(|srv| format!("\\\\{srv}"));
-        (server_only, RESOURCEDISPLAYTYPE_SERVER)
-    } else if remote.starts_with("\\\\") {
-        (None, RESOURCEDISPLAYTYPE_NETWORK)
-    } else {
-        return finish_wnet(WN_NO_NETWORK);
-    };
-
-    let item = NetResourceItem {
-        scope: RESOURCE_GLOBALNET,
-        res_type: RESOURCETYPE_ANY,
-        display_type,
-        usage: RESOURCEUSAGE_CONTAINER,
-        local_name: None,
-        remote_name: parent_remote,
-        comment: None,
-        provider: Some(DEFAULT_PROVIDER_NAME.to_string()),
+    let item = match resource_parent(
+        read_wide_opt(nr.lp_remote_name),
+        read_wide_opt(nr.lp_provider),
+        nr.dw_type,
+    ) {
+        Ok(item) => item,
+        Err(error) => return finish_wnet(error),
     };
     let (status, _) = pack_enum_items_w(&[item], 1, lp_buffer as *mut u8, lpcb_buffer);
     finish_wnet(status)
+}
+
+// ---------------------------------------------------------------------------
+// Network Provider Services (the legacy ANSI-only netspi.h interface)
+// ---------------------------------------------------------------------------
+
+// The runtime has one process-lifetime provider. Its identity is opaque to the
+// caller. Never dereference a handle supplied by the guest. The returned names
+// are borrowed, immutable and valid even after the caller closes an enumeration.
+fn provider_handle() -> HANDLE {
+    std::ptr::addr_of!(LANMAN_PROVIDER).cast_mut().cast()
+}
+
+pub unsafe extern "win64" fn NPSGetProviderHandleA(provider: *mut HANDLE) -> DWORD {
+    if provider.is_null() {
+        return finish_wnet(WN_BAD_POINTER);
+    }
+    std::ptr::write_unaligned(provider, provider_handle());
+    WN_SUCCESS
+}
+
+unsafe fn nps_provider_string(provider: HANDLE, out: *mut LPCSTR, value: &'static CStr) -> DWORD {
+    if out.is_null() {
+        return finish_wnet(WN_BAD_POINTER);
+    }
+    if provider != provider_handle() {
+        return finish_wnet(WN_BAD_HANDLE);
+    }
+    std::ptr::write_unaligned(out, value.as_ptr().cast());
+    WN_SUCCESS
+}
+
+pub unsafe extern "win64" fn NPSGetProviderNameA(provider: HANDLE, name: *mut LPCSTR) -> DWORD {
+    nps_provider_string(provider, name, LANMAN_PROVIDER.name)
+}
+
+pub unsafe extern "win64" fn NPSGetSectionNameA(provider: HANDLE, section: *mut LPCSTR) -> DWORD {
+    nps_provider_string(provider, section, LANMAN_PROVIDER.section)
+}
+
+pub unsafe extern "win64" fn NPSSetExtendedErrorA(code: DWORD, description: LPSTR) -> DWORD {
+    if description.is_null() {
+        return finish_wnet(WN_BAD_POINTER);
+    }
+    WNetSetLastErrorA(code, description, LANMAN_PROVIDER.name.as_ptr().cast());
+    WN_SUCCESS
+}
+
+// This provider uses CONNECTDLGSTRUCT.dwDevNum's one-based disk numbers
+// (A: = 1), the existing WNet LPT1..LPT9 device names, and NETRESOURCE
+// resource types. The legacy NPS calls only convert names and numbers.
+// They do not open devices or require an active mapping.
+pub unsafe extern "win64" fn NPSDeviceGetNumberA(
+    local_name: LPSTR,
+    number: *mut DWORD,
+    resource_type: *mut DWORD,
+) -> DWORD {
+    if local_name.is_null() || number.is_null() || resource_type.is_null() {
+        return finish_wnet(WN_BAD_POINTER);
+    }
+    let local = read_ansi_opt(local_name).unwrap_or_default();
+    let Some((index, kind)) = local_device_number(&local) else {
+        return finish_wnet(WN_BAD_LOCALNAME);
+    };
+    std::ptr::write_unaligned(number, index);
+    std::ptr::write_unaligned(resource_type, kind);
+    WN_SUCCESS
+}
+
+pub unsafe extern "win64" fn NPSDeviceGetStringA(
+    number: DWORD,
+    resource_type: DWORD,
+    local_name: LPSTR,
+    buffer_size: *mut DWORD,
+) -> DWORD {
+    let name = match resource_type {
+        RESOURCETYPE_DISK if (1..=26).contains(&number) => {
+            format!("{}:", char::from(b'A' + (number - 1) as u8))
+        }
+        RESOURCETYPE_PRINT if (1..=9).contains(&number) => format!("LPT{number}"),
+        RESOURCETYPE_DISK | RESOURCETYPE_PRINT => return finish_wnet(WN_BAD_LOCALNAME),
+        _ => return finish_wnet(WN_BAD_DEV_TYPE),
+    };
+    finish_wnet(write_ansi_sized(&name, local_name, buffer_size))
+}
+
+pub unsafe extern "win64" fn NPSCopyStringA(
+    source: LPCSTR,
+    buffer: LPVOID,
+    buffer_size: *mut DWORD,
+) -> DWORD {
+    if source.is_null() || buffer_size.is_null() {
+        return finish_wnet(WN_BAD_POINTER);
+    }
+    let capacity = std::ptr::read_unaligned(buffer_size);
+    if buffer.is_null() && capacity != 0 {
+        return finish_wnet(WN_BAD_POINTER);
+    }
+    // A provider string is a sequence of bytes. Do not round-trip it through
+    // the runtime's UTF-8 decoder or silently truncate an unterminated string.
+    let Some(len) =
+        (0..DEFAULT_MAX_STR_LEN).find(|&i| std::ptr::read_unaligned(source.add(i)) == 0)
+    else {
+        return finish_wnet(WN_BAD_VALUE);
+    };
+    let needed = len + 1;
+    if (capacity as usize) < needed {
+        std::ptr::write_unaligned(buffer_size, needed as DWORD);
+        return finish_wnet(WN_MORE_DATA);
+    }
+    std::ptr::copy(source, buffer.cast::<u8>(), needed);
+    WN_SUCCESS
 }
 
 // ---------------------------------------------------------------------------
@@ -2181,6 +2493,8 @@ pub extern "win64" fn _MPR_25(_lp_mem: *mut u8, _len: i32) -> BOOL {
 mod tests {
     use super::*;
 
+    static CONNECTION_TEST: Mutex<()> = Mutex::new(());
+
     fn to_wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
@@ -2214,6 +2528,7 @@ mod tests {
 
     #[test]
     fn connection_lifecycle_w_and_a() {
+        let _guard = CONNECTION_TEST.lock().unwrap();
         unsafe {
             WNetClearConnections(std::ptr::null_mut());
 
@@ -2506,6 +2821,714 @@ mod tests {
             let res = std::ptr::read_unaligned(out.as_ptr() as *const NetResourceA);
             assert_eq!(read_ansi_opt(res.lp_remote_name).as_deref(), Some("\\\\srv1\\share1"));
             assert_eq!(read_ansi_opt(sys_ptr).as_deref(), Some("\\sub\\file.bin"));
+        }
+    }
+
+    #[test]
+    fn legacy_exports_have_typed_ansi_signatures() {
+        macro_rules! check {
+            ($export:ident ($($arg:ty),*)) => {{
+                let f: unsafe extern "win64" fn($($arg),*) -> DWORD = $export;
+                assert_eq!(crate::lookup("mpr.dll", stringify!($export)), Some(f as *const ()));
+            }};
+        }
+        check!(WNetGetDirectoryTypeA(LPSTR, *mut DWORD, BOOL));
+        check!(NPSGetProviderHandleA(*mut HANDLE));
+        check!(NPSGetProviderNameA(HANDLE, *mut LPCSTR));
+        check!(NPSGetSectionNameA(HANDLE, *mut LPCSTR));
+        check!(NPSSetExtendedErrorA(DWORD, LPSTR));
+        check!(NPSDeviceGetNumberA(LPSTR, *mut DWORD, *mut DWORD));
+        check!(NPSDeviceGetStringA(DWORD, DWORD, LPSTR, *mut DWORD));
+        check!(NPSCopyStringA(LPCSTR, LPVOID, *mut DWORD));
+        assert!(crate::lookup("mpr.dll", "NPSCopyStringW").is_none());
+        for &(ordinal, name) in ORDINALS {
+            let target = crate::lookup("mpr.dll", name).expect("ordinal implementation");
+            assert_eq!(crate::lookup_ordinal("mpr.dll", ordinal), Some(target));
+        }
+    }
+
+    #[test]
+    fn nps_returns_borrowed_names_only_for_the_registered_provider() {
+        unsafe {
+            let mut storage = [0u64; 3];
+            let out = storage.as_mut_ptr().cast::<u8>().add(1);
+            let handle_out = out.cast::<HANDLE>();
+            let name_out = out.add(size_of::<HANDLE>()).cast::<LPCSTR>();
+            assert_eq!(NPSGetProviderHandleA(std::ptr::null_mut()), WN_BAD_POINTER);
+            assert_eq!(NPSGetProviderHandleA(handle_out), WN_SUCCESS);
+            let provider = handle_out.read_unaligned();
+            assert!(!provider.is_null());
+            assert_eq!(NPSGetProviderNameA(provider, name_out), WN_SUCCESS);
+            let name = name_out.read_unaligned();
+            assert_eq!(read_ansi_opt(name).as_deref(), Some(DEFAULT_PROVIDER_NAME));
+            assert_eq!(NPSGetSectionNameA(provider, name_out), WN_SUCCESS);
+            let section = name_out.read_unaligned();
+            assert_eq!(read_ansi_opt(section).as_deref(), Some("LanmanWorkstation"));
+            assert_eq!(NPSGetProviderHandleA(handle_out), WN_SUCCESS);
+            assert_eq!(handle_out.read_unaligned(), provider);
+            assert_eq!(
+                NPSGetProviderNameA(std::ptr::null_mut(), name_out),
+                WN_BAD_HANDLE
+            );
+            assert_eq!(
+                NPSGetSectionNameA(ENUM_HANDLE_BASE as HANDLE, name_out),
+                WN_BAD_HANDLE
+            );
+            assert_eq!(name_out.read_unaligned(), section);
+            assert_eq!(
+                NPSGetProviderNameA(provider, std::ptr::null_mut()),
+                WN_BAD_POINTER
+            );
+            assert_eq!(
+                NPSGetSectionNameA(provider, std::ptr::null_mut()),
+                WN_BAD_POINTER
+            );
+            assert_eq!(read_ansi_opt(name).as_deref(), Some(DEFAULT_PROVIDER_NAME));
+        }
+    }
+
+    #[test]
+    fn nps_copy_preserves_ansi_bytes_and_checks_capacity_before_writing() {
+        unsafe {
+            let source = [0x80, 0xff, b'A', 0];
+            let mut bytes = [0xcc; 6];
+            let out = bytes.as_mut_ptr().add(1).cast();
+            let mut size_storage = [0u32; 2];
+            let size = size_storage
+                .as_mut_ptr()
+                .cast::<u8>()
+                .add(1)
+                .cast::<DWORD>();
+            assert_eq!(
+                NPSCopyStringA(source.as_ptr(), std::ptr::null_mut(), size),
+                WN_MORE_DATA
+            );
+            assert_eq!(size.read_unaligned(), 4);
+            assert_eq!(
+                NPSCopyStringA(source.as_ptr(), std::ptr::null_mut(), size),
+                WN_BAD_POINTER
+            );
+            assert_eq!(NPSCopyStringA(std::ptr::null(), out, size), WN_BAD_POINTER);
+            assert_eq!(
+                NPSCopyStringA(source.as_ptr(), out, std::ptr::null_mut()),
+                WN_BAD_POINTER
+            );
+            size.write_unaligned(3);
+            assert_eq!(NPSCopyStringA(source.as_ptr(), out, size), WN_MORE_DATA);
+            assert_eq!(crate::teb::last_error(), WN_MORE_DATA);
+            assert_eq!(bytes, [0xcc; 6]);
+            assert_eq!(size.read_unaligned(), 4);
+            assert_eq!(NPSCopyStringA(source.as_ptr(), out, size), WN_SUCCESS);
+            assert_eq!(bytes, [0xcc, 0x80, 0xff, b'A', 0, 0xcc]);
+
+            let mut overlap = *b"abc\0xx";
+            let start = overlap.as_mut_ptr();
+            assert_eq!(NPSCopyStringA(start, start.add(1).cast(), size), WN_SUCCESS);
+            assert_eq!(&overlap, b"aabc\0x");
+            size.write_unaligned(1);
+            assert_eq!(NPSCopyStringA(c"".as_ptr().cast(), out, size), WN_SUCCESS);
+            assert_eq!(bytes[1], 0);
+            assert_eq!(bytes[2], 0xff);
+            let missing_nul = vec![b'X'; DEFAULT_MAX_STR_LEN];
+            assert_eq!(
+                NPSCopyStringA(missing_nul.as_ptr(), out, size),
+                WN_BAD_VALUE
+            );
+            assert_eq!(size.read_unaligned(), 1);
+            assert_eq!(bytes[1], 0);
+        }
+    }
+
+    #[test]
+    fn nps_extended_error_is_copied_into_the_calling_threads_wnet_slot() {
+        unsafe {
+            let mut message = "opération locale\0".as_bytes().to_vec();
+            assert_eq!(NPSSetExtendedErrorA(707, message.as_mut_ptr()), WN_SUCCESS);
+            message.fill(0);
+            assert_eq!(
+                NPSSetExtendedErrorA(909, std::ptr::null_mut()),
+                WN_BAD_POINTER
+            );
+
+            std::thread::spawn(|| {
+                let mut code = DWORD::MAX;
+                let null = std::ptr::null_mut();
+                assert_eq!(WNetGetLastErrorA(&mut code, null, 0, null, 0), WN_SUCCESS);
+                assert_eq!(code, 0);
+                let mut other = *b"other\0";
+                assert_eq!(NPSSetExtendedErrorA(808, other.as_mut_ptr()), WN_SUCCESS);
+                assert_eq!(WNetGetLastErrorA(&mut code, null, 0, null, 0), WN_SUCCESS);
+                assert_eq!(code, 808);
+            })
+            .join()
+            .unwrap();
+
+            let mut code = 0;
+            let mut description = [0u16; 32];
+            let mut provider = [0u16; 32];
+            assert_eq!(
+                WNetGetLastErrorW(
+                    &mut code,
+                    description.as_mut_ptr(),
+                    description.len() as DWORD,
+                    provider.as_mut_ptr(),
+                    provider.len() as DWORD,
+                ),
+                WN_SUCCESS
+            );
+            assert_eq!(code, 707);
+            assert_eq!(from_wide(&description), "opération locale");
+            assert_eq!(from_wide(&provider), DEFAULT_PROVIDER_NAME);
+        }
+    }
+
+    fn directory_probe(path: &str, flush_cache: BOOL) -> (DWORD, DWORD) {
+        let mut input = path.as_bytes().to_vec();
+        input.push(0);
+        let mut storage = [u32::MAX; 2];
+        unsafe {
+            let out = storage.as_mut_ptr().cast::<u8>().add(1).cast::<DWORD>();
+            let status = WNetGetDirectoryTypeA(input.as_mut_ptr(), out, flush_cache);
+            let value = out.read_unaligned();
+            assert_eq!(storage[0] & 0xff, 0xff);
+            assert_eq!(storage[1] >> 8, 0xffffff);
+            (status, value)
+        }
+    }
+
+    #[test]
+    fn directory_type_recognizes_drive_roots_and_unc_shares_without_io() {
+        assert_eq!(WNetGetCapabilities(WNNC_ADMIN), WNNC_ADM_GETDIRECTORYTYPE);
+        for local in [r"C:\", "c:/windows", r"\\?\C:\folder"] {
+            assert_eq!(directory_probe(local, FALSE), (WN_SUCCESS, WNDT_NORMAL));
+        }
+        for network in [
+            r"\\files\volume",
+            r"\\files\volume\projects",
+            r"\\?\unc\files\volume\folder",
+            "//files/volume/folder",
+        ] {
+            assert_eq!(directory_probe(network, TRUE), (WN_SUCCESS, WNDT_NETWORK));
+        }
+        for invalid in [r"\\", r"\\files", r"\\.\pipe\test", r"\\?\UNC\files\"] {
+            assert_eq!(
+                directory_probe(invalid, TRUE),
+                (WN_NO_NET_OR_BAD_PATH, DWORD::MAX)
+            );
+        }
+        for invalid in ["", "relative", "D:local", "é:root"] {
+            assert_eq!(
+                directory_probe(invalid, FALSE),
+                (WN_BAD_LOCALNAME, DWORD::MAX)
+            );
+        }
+        unsafe {
+            let mut out = DWORD::MAX;
+            let mut name = *b"C:\\\0";
+            assert_eq!(
+                WNetGetDirectoryTypeA(std::ptr::null_mut(), &mut out, TRUE),
+                WN_BAD_POINTER
+            );
+            assert_eq!(out, DWORD::MAX);
+            assert_eq!(
+                WNetGetDirectoryTypeA(name.as_mut_ptr(), std::ptr::null_mut(), FALSE),
+                WN_BAD_POINTER
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_remote_names_cannot_turn_a_local_device_into_a_network_drive() {
+        let _guard = CONNECTION_TEST.lock().unwrap();
+        unsafe {
+            let local = c"S:".as_ptr().cast();
+            for (remote, device) in [
+                (local, std::ptr::null()),
+                (c"\\\\files".as_ptr().cast(), local),
+                (c"\\\\.\\pipe\\name".as_ptr().cast(), local),
+                (c"\\\\?\\C:\\local".as_ptr().cast(), local),
+            ] {
+                assert_eq!(
+                    WNetAddConnectionA(remote, std::ptr::null(), device),
+                    WN_BAD_NETNAME
+                );
+            }
+            let mut size = 0;
+            assert_eq!(
+                WNetGetConnectionA(local, std::ptr::null_mut(), &mut size),
+                WN_NOT_CONNECTED
+            );
+            assert_eq!(size, 0);
+        }
+    }
+
+    #[test]
+    fn use_connection_validates_access_name_before_changing_drive_or_profile() {
+        let _guard = CONNECTION_TEST.lock().unwrap();
+        unsafe {
+            let mut local = *b"y:\0";
+            let mut remote = *b"\\\\files\\shared\0";
+            let mut nr = NetResourceA {
+                dw_scope: 0,
+                dw_type: RESOURCETYPE_DISK,
+                dw_display_type: 0,
+                dw_usage: 0,
+                lp_local_name: local.as_mut_ptr(),
+                lp_remote_name: remote.as_mut_ptr(),
+                lp_comment: std::ptr::null_mut(),
+                lp_provider: std::ptr::null_mut(),
+            };
+            let mut bytes = [0xcc; 5];
+            let mut result = DWORD::MAX;
+            let mut size_storage = [0u32; 2];
+            let size = size_storage
+                .as_mut_ptr()
+                .cast::<u8>()
+                .add(1)
+                .cast::<DWORD>();
+            let mut connect = |capacity| {
+                WNetUseConnectionA(
+                    std::ptr::null_mut(),
+                    &mut nr,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    CONNECT_UPDATE_PROFILE,
+                    bytes.as_mut_ptr().add(1),
+                    capacity,
+                    &mut result,
+                )
+            };
+            assert_eq!(connect(size), WN_BAD_VALUE);
+            assert_eq!(connect(std::ptr::null_mut()), WN_BAD_VALUE);
+            assert_eq!(size.read_unaligned(), 0);
+            size.write_unaligned(1);
+            assert_eq!(connect(size), WN_MORE_DATA);
+            assert_eq!(size.read_unaligned(), 3);
+            assert_eq!(bytes, [0xcc; 5]);
+            assert_eq!(result, DWORD::MAX);
+            assert_eq!(
+                directory_probe(r"y:\test", FALSE),
+                (WN_SUCCESS, WNDT_NORMAL)
+            );
+            assert_eq!(
+                WNetRestoreConnectionA(std::ptr::null_mut(), local.as_ptr()),
+                WN_NOT_CONNECTED
+            );
+            assert_eq!(
+                WNetUseConnectionA(
+                    std::ptr::null_mut(),
+                    &mut nr,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    CONNECT_UPDATE_PROFILE,
+                    bytes.as_mut_ptr().add(1),
+                    size,
+                    &mut result,
+                ),
+                WN_SUCCESS
+            );
+            assert_eq!(&bytes, b"\xccY:\0\xcc");
+            assert_eq!(result, CONNECT_LOCALDRIVE);
+            assert_eq!(
+                directory_probe(r"y:\test", FALSE),
+                (WN_SUCCESS, WNDT_NETWORK)
+            );
+            assert_eq!(WNetCancelConnectionA(local.as_ptr(), TRUE), WN_SUCCESS);
+            assert_eq!(directory_probe(r"Y:\test", TRUE), (WN_SUCCESS, WNDT_NORMAL));
+            let mut name = [0xcc; 64];
+            let mut cap = name.len() as DWORD;
+            let path = to_wide(r"Y:\test");
+            assert_eq!(
+                WNetGetConnectionA(local.as_ptr(), name.as_mut_ptr(), &mut cap),
+                WN_CONNECTION_CLOSED
+            );
+            assert_eq!(
+                WNetGetUniversalNameW(
+                    path.as_ptr(),
+                    REMOTE_NAME_INFO_LEVEL,
+                    name.as_mut_ptr().cast(),
+                    &mut cap
+                ),
+                WN_CONNECTION_CLOSED
+            );
+            assert_eq!(name, [0xcc; 64]);
+            assert_eq!(cap, name.len() as DWORD);
+            assert_eq!(
+                WNetAddConnectionA(
+                    c"\\\\files\\different".as_ptr().cast(),
+                    std::ptr::null(),
+                    local.as_ptr()
+                ),
+                WN_DEVICE_ALREADY_REMEMBERED
+            );
+            assert_eq!(
+                WNetRestoreConnectionA(std::ptr::null_mut(), local.as_ptr()),
+                WN_SUCCESS
+            );
+            assert_eq!(
+                directory_probe(r"\\?\Y:\test", FALSE),
+                (WN_SUCCESS, WNDT_NETWORK)
+            );
+            assert_eq!(
+                WNetCancelConnection2A(local.as_ptr(), CONNECT_UPDATE_PROFILE, TRUE),
+                WN_SUCCESS
+            );
+        }
+    }
+
+    #[test]
+    fn use_connection_w_checks_utf16_capacity_and_automatic_device_type() {
+        let _guard = CONNECTION_TEST.lock().unwrap();
+        unsafe {
+            let mut remote = to_wide(r"\\files\📦");
+            let mut nr = NetResourceW {
+                dw_scope: 0,
+                dw_type: RESOURCETYPE_ANY,
+                dw_display_type: 0,
+                dw_usage: 0,
+                lp_local_name: std::ptr::null_mut(),
+                lp_remote_name: remote.as_mut_ptr(),
+                lp_comment: std::ptr::null_mut(),
+                lp_provider: std::ptr::null_mut(),
+            };
+            let connect = |nr: &mut NetResourceW, flags, output, size| {
+                WNetUseConnectionW(
+                    std::ptr::null_mut(),
+                    nr,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    flags,
+                    output,
+                    size,
+                    std::ptr::null_mut(),
+                )
+            };
+            let mut bytes = [0xccccu16; 33];
+            let out = bytes.as_mut_ptr().cast::<u8>().add(1).cast::<u16>();
+            let mut size = 32;
+            assert_eq!(
+                connect(&mut nr, CONNECT_REDIRECT, out, &mut size),
+                WN_BAD_VALUE
+            );
+            size = 0;
+            assert_eq!(connect(&mut nr, 0, out, &mut size), WN_BAD_VALUE);
+            size = remote.len() as DWORD - 1;
+            assert_eq!(connect(&mut nr, 0, out, &mut size), WN_MORE_DATA);
+            assert_eq!(size as usize, remote.len());
+            assert_eq!(bytes, [0xcccc; 33]);
+            assert_eq!(
+                WNetCancelConnectionW(remote.as_ptr(), TRUE),
+                WN_NOT_CONNECTED
+            );
+            assert_eq!(
+                connect(&mut nr, CONNECT_UPDATE_PROFILE, out, &mut size),
+                WN_SUCCESS
+            );
+            assert_eq!(read_wide_z(out, size as usize), r"\\files\📦");
+            assert_eq!(WNetCancelConnectionW(remote.as_ptr(), TRUE), WN_SUCCESS);
+            assert_eq!(
+                WNetRestoreConnectionW(std::ptr::null_mut(), remote.as_ptr()),
+                WN_NOT_CONNECTED
+            );
+        }
+    }
+
+    #[test]
+    fn nps_device_numbers_roundtrip_all_local_device_names() {
+        unsafe {
+            let mut storage = [0u32; 4];
+            let odd = storage.as_mut_ptr().cast::<u8>().add(1).cast::<DWORD>();
+            let kind = odd.add(1);
+            let size = odd.add(2);
+            for (resource_type, last) in [(RESOURCETYPE_DISK, 26), (RESOURCETYPE_PRINT, 9)] {
+                for number in 1..=last {
+                    let expected = if resource_type == RESOURCETYPE_DISK {
+                        format!("{}:", char::from(b'A' - 1 + number as u8))
+                    } else {
+                        format!("LPT{number}")
+                    };
+                    let mut local = expected.to_ascii_lowercase().into_bytes();
+                    if resource_type == RESOURCETYPE_PRINT {
+                        local.push(b':');
+                    }
+                    local.push(0);
+                    assert_eq!(
+                        NPSDeviceGetNumberA(local.as_mut_ptr(), odd, kind),
+                        WN_SUCCESS
+                    );
+                    assert_eq!(odd.read_unaligned(), number);
+                    assert_eq!(kind.read_unaligned(), resource_type);
+
+                    let mut bytes = [0xcc; 7];
+                    let out = bytes.as_mut_ptr().add(1);
+                    size.write_unaligned(expected.len() as DWORD);
+                    assert_eq!(
+                        NPSDeviceGetStringA(number, resource_type, out, size),
+                        WN_MORE_DATA
+                    );
+                    assert_eq!(size.read_unaligned() as usize, expected.len() + 1);
+                    assert_eq!(bytes, [0xcc; 7]);
+                    assert_eq!(
+                        NPSDeviceGetStringA(number, resource_type, out, size),
+                        WN_SUCCESS
+                    );
+                    assert_eq!(from_ansi(&bytes[1..]), expected);
+                    assert_eq!(bytes[0], 0xcc);
+                    assert_eq!(bytes[expected.len() + 2], 0xcc);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nps_bad_device_inputs_leave_outputs_alone() {
+        unsafe {
+            let mut number = 999;
+            let mut kind = 888;
+            for invalid in [
+                "",
+                "a",
+                "1:",
+                "a:\\",
+                "LPT0",
+                "LPT10",
+                "COM1",
+                r"\\files\share",
+            ] {
+                let mut name = invalid.as_bytes().to_vec();
+                name.push(0);
+                assert_eq!(
+                    NPSDeviceGetNumberA(name.as_mut_ptr(), &mut number, &mut kind),
+                    WN_BAD_LOCALNAME
+                );
+            }
+            let mut local = *b"Z:\0";
+            let null = std::ptr::null_mut();
+            assert_eq!(
+                NPSDeviceGetNumberA(null, &mut number, &mut kind),
+                WN_BAD_POINTER
+            );
+            assert_eq!(
+                NPSDeviceGetNumberA(local.as_mut_ptr(), &mut number, null.cast()),
+                WN_BAD_POINTER
+            );
+            assert_eq!((number, kind), (999, 888));
+            let mut size = 3;
+            for (index, ty, error) in [
+                (0, RESOURCETYPE_DISK, WN_BAD_LOCALNAME),
+                (27, RESOURCETYPE_DISK, WN_BAD_LOCALNAME),
+                (10, RESOURCETYPE_PRINT, WN_BAD_LOCALNAME),
+                (DWORD::MAX, RESOURCETYPE_PRINT, WN_BAD_LOCALNAME),
+                (1, RESOURCETYPE_ANY, WN_BAD_DEV_TYPE),
+            ] {
+                assert_eq!(
+                    NPSDeviceGetStringA(index, ty, local.as_mut_ptr(), &mut size),
+                    error
+                );
+            }
+            assert_eq!(size, 3);
+            assert_eq!(
+                NPSDeviceGetStringA(1, RESOURCETYPE_DISK, null, &mut size),
+                WN_BAD_POINTER
+            );
+            assert_eq!(
+                NPSDeviceGetStringA(1, RESOURCETYPE_DISK, local.as_mut_ptr(), null.cast()),
+                WN_BAD_POINTER
+            );
+            assert_eq!(&local, b"Z:\0");
+        }
+    }
+
+    #[test]
+    fn printer_ports_share_nps_spelling_and_require_a_matching_resource_type() {
+        let _guard = CONNECTION_TEST.lock().unwrap();
+        unsafe {
+            let mut local = *b"lpt7:\0";
+            let mut remote = *b"\\\\files\\print\0";
+            let mut nr = NetResourceA {
+                dw_scope: 0,
+                dw_type: RESOURCETYPE_DISK,
+                dw_display_type: 0,
+                dw_usage: 0,
+                lp_local_name: local.as_mut_ptr(),
+                lp_remote_name: remote.as_mut_ptr(),
+                lp_comment: std::ptr::null_mut(),
+                lp_provider: std::ptr::null_mut(),
+            };
+            let mut output = [0u8; 5];
+            let mut size = output.len() as DWORD;
+            let mut connect = |resource| {
+                WNetUseConnectionA(
+                    std::ptr::null_mut(),
+                    resource,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    CONNECT_UPDATE_PROFILE | CONNECT_TEMPORARY,
+                    output.as_mut_ptr(),
+                    &mut size,
+                    std::ptr::null_mut(),
+                )
+            };
+            assert_eq!(connect(&mut nr), WN_BAD_DEV_TYPE);
+            nr.dw_type = RESOURCETYPE_ANY;
+            assert_eq!(connect(&mut nr), WN_SUCCESS);
+            assert_eq!(&output, b"LPT7\0");
+            let mut by_number = [0u8; 5];
+            assert_eq!(
+                NPSDeviceGetStringA(7, RESOURCETYPE_PRINT, by_number.as_mut_ptr(), &mut size),
+                WN_SUCCESS
+            );
+            assert_eq!(by_number, output);
+            let mut share = [0u8; 32];
+            size = share.len() as DWORD;
+            assert_eq!(
+                WNetGetConnectionA(by_number.as_ptr(), share.as_mut_ptr(), &mut size),
+                WN_SUCCESS
+            );
+            assert_eq!(from_ansi(&share), r"\\files\print");
+            let mut info_buf = [0u8; 256];
+            let mut cap = info_buf.len() as DWORD;
+            assert_eq!(
+                WNetGetResourceInformationA(
+                    &mut nr,
+                    info_buf.as_mut_ptr().cast(),
+                    &mut cap,
+                    std::ptr::null_mut()
+                ),
+                WN_SUCCESS
+            );
+            let info = info_buf.as_ptr().cast::<NetResourceA>().read_unaligned();
+            assert_eq!(info.dw_type, RESOURCETYPE_PRINT);
+            assert_eq!(WNetCancelConnectionA(local.as_ptr(), TRUE), WN_SUCCESS);
+            assert_eq!(
+                WNetRestoreConnectionA(std::ptr::null_mut(), by_number.as_ptr()),
+                WN_NOT_CONNECTED
+            );
+        }
+    }
+
+    #[test]
+    fn resource_queries_pack_unaligned_utf16_paths_and_follow_the_provider_hierarchy() {
+        unsafe {
+            let mut path = to_wide(r"\\?\UNC\files\δ\data\📦");
+            let mut provider = to_wide("microsoft windows network");
+            let mut request = NetResourceW {
+                dw_scope: RESOURCE_GLOBALNET,
+                dw_type: RESOURCETYPE_ANY,
+                dw_display_type: 0,
+                dw_usage: 0,
+                lp_local_name: std::ptr::null_mut(),
+                lp_remote_name: path.as_mut_ptr(),
+                lp_comment: std::ptr::null_mut(),
+                lp_provider: provider.as_mut_ptr(),
+            };
+            let mut storage = [u64::MAX; 64];
+            let base = storage.as_mut_ptr().cast::<u8>().add(1);
+            let mut system = path.as_mut_ptr();
+            let mut size = 1;
+            assert_eq!(
+                WNetGetResourceInformationW(&mut request, base.cast(), &mut size, &mut system),
+                WN_MORE_DATA
+            );
+            let units = to_wide(r"\\files\δ").len()
+                + to_wide(DEFAULT_PROVIDER_NAME).len()
+                + to_wide(r"\data\📦").len();
+            assert_eq!(size as usize, size_of::<NetResourceW>() + 2 * units);
+            assert_eq!(storage, [u64::MAX; 64]);
+            assert_eq!(system, path.as_mut_ptr());
+            assert_eq!(
+                WNetGetResourceInformationW(&mut request, base.cast(), &mut size, &mut system),
+                WN_SUCCESS
+            );
+            let result = base.cast::<NetResourceW>().read_unaligned();
+            assert_eq!(result.dw_scope, 0);
+            assert_eq!(result.dw_type, RESOURCETYPE_DISK);
+            assert_eq!(result.dw_display_type, RESOURCEDISPLAYTYPE_SHARE);
+            assert_eq!(
+                read_wide_opt(result.lp_remote_name).as_deref(),
+                Some(r"\\files\δ")
+            );
+            assert_eq!(
+                read_wide_opt(result.lp_provider).as_deref(),
+                Some(DEFAULT_PROVIDER_NAME)
+            );
+            assert_eq!(read_wide_opt(system).as_deref(), Some(r"\data\📦"));
+            assert_eq!(base.add(size as usize).read(), 0xff);
+
+            // The complete input must be captured before replacing it in place.
+            for (display, expected) in [
+                (RESOURCEDISPLAYTYPE_SERVER, Some(r"\\files")),
+                (RESOURCEDISPLAYTYPE_NETWORK, None),
+            ] {
+                size = 511;
+                assert_eq!(
+                    WNetGetResourceParentW(base.cast(), base.cast(), &mut size),
+                    WN_SUCCESS
+                );
+                let parent = base.cast::<NetResourceW>().read_unaligned();
+                assert_eq!(parent.dw_scope, 0);
+                assert_eq!(parent.dw_display_type, display);
+                assert_eq!(parent.dw_usage, RESOURCEUSAGE_CONTAINER);
+                assert_eq!(read_wide_opt(parent.lp_remote_name).as_deref(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn resource_queries_reject_unknown_providers_types_and_device_names() {
+        unsafe {
+            let mut remote = *b"\\\\files\\data\0";
+            let mut unknown = *b"unknown\0";
+            let mut nr = NetResourceA {
+                dw_scope: 0,
+                dw_type: RESOURCETYPE_ANY,
+                dw_display_type: 0,
+                dw_usage: 0,
+                lp_local_name: std::ptr::null_mut(),
+                lp_remote_name: remote.as_mut_ptr(),
+                lp_comment: std::ptr::null_mut(),
+                lp_provider: unknown.as_mut_ptr(),
+            };
+            let mut output = [0xccu8; 256];
+            let mut cap = output.len() as DWORD;
+            let mut suffix = remote.as_mut_ptr();
+            let dst = output.as_mut_ptr().cast();
+            assert_eq!(
+                WNetGetResourceParentA(&mut nr, dst, &mut cap),
+                WN_BAD_PROVIDER
+            );
+            assert_eq!(
+                WNetGetResourceInformationA(&mut nr, dst, &mut cap, &mut suffix),
+                WN_BAD_PROVIDER
+            );
+            nr.lp_provider = std::ptr::null_mut();
+            nr.dw_type = RESOURCETYPE_PRINT;
+            assert_eq!(
+                WNetGetResourceInformationA(&mut nr, dst, &mut cap, &mut suffix),
+                WN_BAD_DEV_TYPE
+            );
+            nr.dw_type = RESOURCETYPE_DISK;
+            let mut pipe = *b"\\\\.\\pipe\\name\0";
+            nr.lp_remote_name = pipe.as_mut_ptr();
+            assert_eq!(
+                WNetGetResourceInformationA(&mut nr, dst, &mut cap, &mut suffix),
+                WN_BAD_NETNAME
+            );
+            assert_eq!(output, [0xcc; 256]);
+            assert_eq!(cap, 256);
+            assert_eq!(suffix, remote.as_mut_ptr());
+
+            let mut server = *b"\\\\files\0";
+            nr.lp_remote_name = server.as_mut_ptr();
+            nr.dw_type = RESOURCETYPE_ANY;
+            assert_eq!(
+                WNetGetResourceInformationA(&mut nr, dst, &mut cap, &mut suffix),
+                WN_SUCCESS
+            );
+            let info = dst.cast::<NetResourceA>().read_unaligned();
+            assert_eq!(info.dw_display_type, RESOURCEDISPLAYTYPE_SERVER);
+            assert_eq!(info.dw_usage, RESOURCEUSAGE_CONTAINER);
+            assert!(suffix.is_null());
         }
     }
 }

@@ -1,4 +1,7 @@
 // Ported from Wine 11.23 dlls/msi/ and include/msi.h, include/msiquery.h (LGPL-2.1-or-later)
+// SQL, product, record and summary refinements adapted from Wine 12.0-rc2
+// dlls/msi/{sql.y,record.c,msiquery.c,msi.c,registry.c,suminfo.c,handle.c}.
+// Copyright 2002-2005 Mike McCormack for CodeWeavers. LGPL-2.1-or-later.
 //! `msi.dll`: Windows Installer core API — MSI handle manager, records,
 //! structured in-memory & persisted databases, SQL view query engine
 //! (`CREATE TABLE`, `INSERT`, `SELECT`, `UPDATE`, `DELETE`, `DROP TABLE` with
@@ -6,40 +9,139 @@
 //! properties, product/component/feature queries, MD5 file hashing
 //! (`MsiGetFileHashA/W`), PE version extraction (`MsiGetFileVersionA/W`),
 //! OLE compound-file package verification (`MsiVerifyPackageA/W`), UI/logging
-//! state, and `CLSID_MsiInstaller` COM factory.
+//! state, and late-bound Windows Installer Automation.
 
+mod automation;
+mod compound;
+mod condition;
 mod descriptor;
+mod dialog;
+mod feature;
+mod format;
+mod interchange;
+mod logging;
+mod preview;
 mod registration;
 mod session;
+mod storage;
+mod ui;
+mod view;
+
+pub use condition::{
+    MsiSequenceA, MsiSequenceW,
+};
+// @exports MsiSequenceA MsiSequenceW
+pub use descriptor::{
+    MsiDecomposeDescriptorA, MsiDecomposeDescriptorW, MsiGetShortcutTargetA, MsiGetShortcutTargetW,
+};
+// @exports MsiDecomposeDescriptorA MsiDecomposeDescriptorW MsiGetShortcutTargetA
+// @exports MsiGetShortcutTargetW
+pub use dialog::{
+    MsiMessageBoxA, MsiMessageBoxExA, MsiMessageBoxExW, MsiMessageBoxW,
+};
+// @exports MsiMessageBoxA MsiMessageBoxExA MsiMessageBoxExW MsiMessageBoxW
+pub use feature::{
+    MsiDoActionA, MsiDoActionW, MsiEnumComponentCostsA, MsiEnumComponentCostsW,
+    MsiGetComponentStateA, MsiGetComponentStateW, MsiGetFeatureCostA, MsiGetFeatureCostW,
+    MsiGetFeatureStateA, MsiGetFeatureStateW, MsiGetFeatureValidStatesA, MsiGetFeatureValidStatesW,
+    MsiGetProductInfoFromScriptA, MsiGetProductInfoFromScriptW, MsiSetComponentStateA,
+    MsiSetComponentStateW, MsiSetFeatureStateA, MsiSetFeatureStateW, MsiSetInstallLevel,
+    MsiVerifyDiskSpace,
+};
+// @exports MsiDoActionA MsiDoActionW MsiEnumComponentCostsA MsiEnumComponentCostsW
+// @exports MsiGetComponentStateA MsiGetComponentStateW MsiGetFeatureCostA MsiGetFeatureCostW
+// @exports MsiGetFeatureStateA MsiGetFeatureStateW MsiGetFeatureValidStatesA
+// @exports MsiGetFeatureValidStatesW MsiGetProductInfoFromScriptA MsiGetProductInfoFromScriptW
+// @exports MsiSetComponentStateA MsiSetComponentStateW MsiSetFeatureStateA MsiSetFeatureStateW
+// @exports MsiSetInstallLevel MsiVerifyDiskSpace
+pub use interchange::{
+    MsiCreateTransformSummaryInfoA, MsiCreateTransformSummaryInfoW, MsiDatabaseApplyTransformA,
+    MsiDatabaseApplyTransformW, MsiDatabaseExportA, MsiDatabaseExportW,
+    MsiDatabaseGenerateTransformA, MsiDatabaseGenerateTransformW, MsiDatabaseImportA,
+    MsiDatabaseImportW, MsiDatabaseMergeA, MsiDatabaseMergeW, MsiDetermineApplicablePatchesA,
+    MsiDetermineApplicablePatchesW, MsiDeterminePatchSequenceA, MsiDeterminePatchSequenceW,
+    MsiExtractPatchXMLDataA, MsiExtractPatchXMLDataW,
+};
+// @exports MsiCreateTransformSummaryInfoA MsiCreateTransformSummaryInfoW MsiDatabaseApplyTransformA
+// @exports MsiDatabaseApplyTransformW MsiDatabaseExportA MsiDatabaseExportW
+// @exports MsiDatabaseGenerateTransformA MsiDatabaseGenerateTransformW MsiDatabaseImportA
+// @exports MsiDatabaseImportW MsiDatabaseMergeA MsiDatabaseMergeW MsiDetermineApplicablePatchesA
+// @exports MsiDetermineApplicablePatchesW MsiDeterminePatchSequenceA MsiDeterminePatchSequenceW
+// @exports MsiExtractPatchXMLDataA MsiExtractPatchXMLDataW
+pub use preview::{
+    MsiEnableUIPreview, MsiPreviewBillboardA, MsiPreviewBillboardW, MsiPreviewDialogA,
+    MsiPreviewDialogW,
+};
+// @exports MsiEnableUIPreview MsiPreviewBillboardA MsiPreviewBillboardW MsiPreviewDialogA
+// @exports MsiPreviewDialogW
+pub use registration::{
+    MsiCreateAndVerifyInstallerDirectory, MsiEnumComponentQualifiersA, MsiEnumComponentQualifiersW,
+    MsiGetFeatureUsageA, MsiGetFeatureUsageW, MsiGetProductCodeA, MsiGetProductCodeW,
+    MsiGetUserInfoA, MsiGetUserInfoW, MsiIsProductElevatedA, MsiIsProductElevatedW,
+    MsiQueryComponentStateA, MsiQueryComponentStateW, MsiSourceListAddMediaDiskA,
+    MsiSourceListAddMediaDiskW, MsiSourceListAddSourceA, MsiSourceListAddSourceExA,
+    MsiSourceListAddSourceExW, MsiSourceListAddSourceW, MsiSourceListClearAllA,
+    MsiSourceListClearAllExA, MsiSourceListClearAllExW, MsiSourceListClearAllW,
+    MsiSourceListClearMediaDiskA, MsiSourceListClearMediaDiskW, MsiSourceListClearSourceA,
+    MsiSourceListClearSourceW, MsiSourceListEnumMediaDisksA, MsiSourceListEnumMediaDisksW,
+    MsiSourceListEnumSourcesA, MsiSourceListEnumSourcesW, MsiSourceListForceResolutionA,
+    MsiSourceListForceResolutionExA, MsiSourceListForceResolutionExW, MsiSourceListForceResolutionW,
+    MsiSourceListGetInfoA, MsiSourceListGetInfoW, MsiSourceListSetInfoA, MsiSourceListSetInfoW,
+    MsiUseFeatureA, MsiUseFeatureExA, MsiUseFeatureExW, MsiUseFeatureW,
+};
+// @exports MsiCreateAndVerifyInstallerDirectory MsiEnumComponentQualifiersA
+// @exports MsiEnumComponentQualifiersW MsiGetFeatureUsageA MsiGetFeatureUsageW MsiGetProductCodeA
+// @exports MsiGetProductCodeW MsiGetUserInfoA MsiGetUserInfoW MsiIsProductElevatedA
+// @exports MsiIsProductElevatedW MsiQueryComponentStateA MsiQueryComponentStateW
+// @exports MsiSourceListAddMediaDiskA MsiSourceListAddMediaDiskW MsiSourceListAddSourceA
+// @exports MsiSourceListAddSourceExA MsiSourceListAddSourceExW MsiSourceListAddSourceW
+// @exports MsiSourceListClearAllA MsiSourceListClearAllExA MsiSourceListClearAllExW
+// @exports MsiSourceListClearAllW MsiSourceListClearMediaDiskA MsiSourceListClearMediaDiskW
+// @exports MsiSourceListClearSourceA MsiSourceListClearSourceW MsiSourceListEnumMediaDisksA
+// @exports MsiSourceListEnumMediaDisksW MsiSourceListEnumSourcesA MsiSourceListEnumSourcesW
+// @exports MsiSourceListForceResolutionA MsiSourceListForceResolutionExA
+// @exports MsiSourceListForceResolutionExW MsiSourceListForceResolutionW MsiSourceListGetInfoA
+// @exports MsiSourceListGetInfoW MsiSourceListSetInfoA MsiSourceListSetInfoW MsiUseFeatureA
+// @exports MsiUseFeatureExA MsiUseFeatureExW MsiUseFeatureW
+pub use registration::component::{
+    MsiEnumClientsA, MsiEnumClientsExA, MsiEnumClientsExW, MsiEnumClientsW, MsiEnumComponentsA,
+    MsiEnumComponentsExA, MsiEnumComponentsExW, MsiEnumComponentsW,
+};
+// @exports MsiEnumClientsA MsiEnumClientsExA MsiEnumClientsExW MsiEnumClientsW MsiEnumComponentsA
+// @exports MsiEnumComponentsExA MsiEnumComponentsExW MsiEnumComponentsW
+pub use registration::filelist::{
+    MsiGetPatchFileListA, MsiGetPatchFileListW,
+};
+// @exports MsiGetPatchFileListA MsiGetPatchFileListW
+pub use registration::patch::{
+    MsiEnumPatchesA, MsiEnumPatchesExA, MsiEnumPatchesExW, MsiEnumPatchesW, MsiGetPatchInfoA,
+    MsiGetPatchInfoExA, MsiGetPatchInfoExW, MsiGetPatchInfoW,
+};
+// @exports MsiEnumPatchesA MsiEnumPatchesExA MsiEnumPatchesExW MsiEnumPatchesW MsiGetPatchInfoA
+// @exports MsiGetPatchInfoExA MsiGetPatchInfoExW MsiGetPatchInfoW
+pub use registration::provide::{
+    MsiProvideAssemblyA, MsiProvideAssemblyW, MsiProvideComponentA,
+    MsiProvideComponentFromDescriptorA, MsiProvideComponentFromDescriptorW, MsiProvideComponentW,
+    MsiProvideQualifiedComponentA, MsiProvideQualifiedComponentExA, MsiProvideQualifiedComponentExW,
+    MsiProvideQualifiedComponentW,
+};
+// @exports MsiProvideAssemblyA MsiProvideAssemblyW MsiProvideComponentA
+// @exports MsiProvideComponentFromDescriptorA MsiProvideComponentFromDescriptorW
+// @exports MsiProvideComponentW MsiProvideQualifiedComponentA MsiProvideQualifiedComponentExA
+// @exports MsiProvideQualifiedComponentExW MsiProvideQualifiedComponentW
 pub use session::{
     MsiGetFeatureInfoA, MsiGetFeatureInfoW, MsiGetSourcePathA, MsiGetSourcePathW, MsiGetTargetPathA,
-    MsiGetTargetPathW, MsiSetTargetPathA, MsiSetTargetPathW, MsiSetFeatureAttributesA,
-    MsiSetFeatureAttributesW,
+    MsiGetTargetPathW, MsiSetFeatureAttributesA, MsiSetFeatureAttributesW, MsiSetTargetPathA,
+    MsiSetTargetPathW,
 };
-// @exports MsiGetFeatureInfoA MsiGetFeatureInfoW MsiGetSourcePathA MsiGetSourcePathW MsiGetTargetPathA
-// @exports MsiGetTargetPathW MsiSetTargetPathA MsiSetTargetPathW MsiSetFeatureAttributesA
-// @exports MsiSetFeatureAttributesW
-pub use descriptor::{MsiDecomposeDescriptorA, MsiDecomposeDescriptorW, MsiGetShortcutTargetA, MsiGetShortcutTargetW};
-pub use registration::{
-    MsiQueryComponentStateA, MsiQueryComponentStateW,
-    MsiGetProductCodeA, MsiGetProductCodeW, MsiSourceListAddSourceExA, MsiSourceListAddSourceExW,
-    MsiSourceListClearSourceA, MsiSourceListClearSourceW, MsiSourceListForceResolutionExA,
-    MsiSourceListForceResolutionExW, MsiSourceListEnumSourcesA, MsiSourceListEnumSourcesW,
-    MsiSourceListGetInfoA, MsiSourceListGetInfoW, MsiSourceListSetInfoA, MsiSourceListSetInfoW,
-    MsiSourceListEnumMediaDisksA, MsiSourceListEnumMediaDisksW, MsiSourceListAddMediaDiskA,
-    MsiSourceListAddMediaDiskW, MsiSourceListClearMediaDiskA, MsiSourceListClearMediaDiskW,
-};
-// @exports MsiDecomposeDescriptorA MsiDecomposeDescriptorW MsiGetShortcutTargetA MsiGetShortcutTargetW
-// @exports MsiGetProductCodeA MsiGetProductCodeW
-// @exports MsiQueryComponentStateA MsiQueryComponentStateW
-// @exports MsiSourceListAddSourceExA MsiSourceListAddSourceExW MsiSourceListClearSourceA
-// @exports MsiSourceListClearSourceW MsiSourceListForceResolutionExA MsiSourceListForceResolutionExW
-// @exports MsiSourceListEnumSourcesA MsiSourceListEnumSourcesW MsiSourceListGetInfoA MsiSourceListGetInfoW
-// @exports MsiSourceListSetInfoA MsiSourceListSetInfoW MsiSourceListEnumMediaDisksA
-// @exports MsiSourceListEnumMediaDisksW MsiSourceListAddMediaDiskA MsiSourceListAddMediaDiskW
-// @exports MsiSourceListClearMediaDiskA MsiSourceListClearMediaDiskW
+// @exports MsiGetFeatureInfoA MsiGetFeatureInfoW MsiGetSourcePathA MsiGetSourcePathW
+// @exports MsiGetTargetPathA MsiGetTargetPathW MsiSetFeatureAttributesA MsiSetFeatureAttributesW
+// @exports MsiSetTargetPathA MsiSetTargetPathW
 
 use std::collections::{BTreeMap, HashMap};
+use format::format_msi_record_text;
+use view::MsiView;
+use automation::{query_interface as installer_qi, Object as MsiInstallerObj};
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -63,13 +165,28 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (15, "MsiConfigureProductA"),
     (16, "MsiConfigureProductW"),
     (17, "MsiCreateRecord"),
+    (18, "MsiDatabaseApplyTransformA"),
+    (19, "MsiDatabaseApplyTransformW"),
     (20, "MsiDatabaseCommit"),
+    (21, "MsiDatabaseExportA"),
+    (22, "MsiDatabaseExportW"),
+    (23, "MsiDatabaseGenerateTransformA"),
+    (24, "MsiDatabaseGenerateTransformW"),
     (25, "MsiDatabaseGetPrimaryKeysA"),
     (26, "MsiDatabaseGetPrimaryKeysW"),
+    (27, "MsiDatabaseImportA"),
+    (28, "MsiDatabaseImportW"),
+    (29, "MsiDatabaseMergeA"),
+    (30, "MsiDatabaseMergeW"),
     (31, "MsiDatabaseOpenViewA"),
     (32, "MsiDatabaseOpenViewW"),
+    (33, "MsiDoActionA"),
+    (34, "MsiDoActionW"),
+    (35, "MsiEnableUIPreview"),
     (36, "MsiEnumClientsA"),
     (37, "MsiEnumClientsW"),
+    (38, "MsiEnumComponentQualifiersA"),
+    (39, "MsiEnumComponentQualifiersW"),
     (40, "MsiEnumComponentsA"),
     (41, "MsiEnumComponentsW"),
     (42, "MsiEnumFeaturesA"),
@@ -80,14 +197,26 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (47, "MsiEvaluateConditionW"),
     (48, "MsiGetLastErrorRecord"),
     (49, "MsiGetActiveDatabase"),
+    (50, "MsiGetComponentStateA"),
+    (51, "MsiGetComponentStateW"),
     (52, "MsiGetDatabaseState"),
+    (53, "MsiGetFeatureCostA"),
+    (54, "MsiGetFeatureCostW"),
     (55, "MsiGetFeatureInfoA"),
     (56, "MsiGetFeatureInfoW"),
+    (57, "MsiGetFeatureStateA"),
+    (58, "MsiGetFeatureStateW"),
+    (59, "MsiGetFeatureUsageA"),
+    (60, "MsiGetFeatureUsageW"),
+    (61, "MsiGetFeatureValidStatesA"),
+    (62, "MsiGetFeatureValidStatesW"),
     (63, "MsiGetLanguage"),
     (64, "MsiGetMode"),
     (65, "MsiGetProductCodeA"),
     (66, "MsiGetProductCodeW"),
     (67, "MsiGetProductInfoA"),
+    (68, "MsiGetProductInfoFromScriptA"),
+    (69, "MsiGetProductInfoFromScriptW"),
     (70, "MsiGetProductInfoW"),
     (71, "MsiGetProductPropertyA"),
     (72, "MsiGetProductPropertyW"),
@@ -99,6 +228,8 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (78, "MsiGetSummaryInformationW"),
     (79, "MsiGetTargetPathA"),
     (80, "MsiGetTargetPathW"),
+    (81, "MsiGetUserInfoA"),
+    (82, "MsiGetUserInfoW"),
     (87, "MsiInstallProductA"),
     (88, "MsiInstallProductW"),
     (89, "MsiLocateComponentA"),
@@ -111,6 +242,16 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (96, "MsiOpenProductW"),
     // Wine 12 dlls/msi/msi.spec assigns 110–125 to the query and record APIs.
     // The next ordinals belong to the separate reinstall-feature family.
+    (97, "MsiPreviewBillboardA"),
+    (98, "MsiPreviewBillboardW"),
+    (99, "MsiPreviewDialogA"),
+    (100, "MsiPreviewDialogW"),
+    (104, "MsiProvideComponentA"),
+    (105, "MsiProvideComponentFromDescriptorA"),
+    (106, "MsiProvideComponentFromDescriptorW"),
+    (107, "MsiProvideComponentW"),
+    (108, "MsiProvideQualifiedComponentA"),
+    (109, "MsiProvideQualifiedComponentW"),
     (110, "MsiQueryFeatureStateA"),
     (111, "MsiQueryFeatureStateW"),
     (112, "MsiQueryProductStateA"),
@@ -129,9 +270,17 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (125, "MsiRecordSetStringW"),
     (130, "MsiReinstallProductA"),
     (131, "MsiReinstallProductW"),
+    (132, "MsiSequenceA"),
+    (133, "MsiSequenceW"),
+    (134, "MsiSetComponentStateA"),
+    (135, "MsiSetComponentStateW"),
     (136, "MsiSetExternalUIA"),
     (137, "MsiSetExternalUIW"),
+    (138, "MsiSetFeatureStateA"),
+    (139, "MsiSetFeatureStateW"),
+    (140, "MsiSetInstallLevel"),
     (141, "MsiSetInternalUI"),
+    (142, "MsiVerifyDiskSpace"),
     (143, "MsiSetMode"),
     (144, "MsiSetPropertyA"),
     (145, "MsiSetPropertyW"),
@@ -143,6 +292,8 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (151, "MsiSummaryInfoPersist"),
     (152, "MsiSummaryInfoSetPropertyA"),
     (153, "MsiSummaryInfoSetPropertyW"),
+    (154, "MsiUseFeatureA"),
+    (155, "MsiUseFeatureW"),
     (156, "MsiVerifyPackageA"),
     (157, "MsiVerifyPackageW"),
     (158, "MsiViewClose"),
@@ -161,23 +312,52 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (171, "MsiFormatRecordW"),
     (172, "MsiGetComponentPathA"),
     (173, "MsiGetComponentPathW"),
+    (178, "MsiGetPatchInfoA"),
+    (179, "MsiGetPatchInfoW"),
+    (180, "MsiEnumPatchesA"),
+    (181, "MsiEnumPatchesW"),
     (182, "DllGetVersion"),
+    (185, "MsiCreateTransformSummaryInfoA"),
+    (186, "MsiCreateTransformSummaryInfoW"),
     (189, "MsiConfigureProductExA"),
     (190, "MsiConfigureProductExW"),
+    (192, "MsiUseFeatureExA"),
+    (193, "MsiUseFeatureExW"),
     (194, "MsiGetFileVersionA"),
     (195, "MsiGetFileVersionW"),
+    (198, "MsiMessageBoxA"),
+    (199, "MsiMessageBoxW"),
     (200, "MsiDecomposeDescriptorA"),
     (201, "MsiDecomposeDescriptorW"),
+    (202, "MsiProvideQualifiedComponentExA"),
+    (203, "MsiProvideQualifiedComponentExW"),
     (204, "MsiEnumRelatedProductsA"),
     (205, "MsiEnumRelatedProductsW"),
     (206, "MsiSetFeatureAttributesA"),
     (207, "MsiSetFeatureAttributesW"),
+    (208, "MsiSourceListClearAllA"),
+    (209, "MsiSourceListClearAllW"),
+    (210, "MsiSourceListAddSourceA"),
+    (211, "MsiSourceListAddSourceW"),
+    (212, "MsiSourceListForceResolutionA"),
+    (213, "MsiSourceListForceResolutionW"),
+    (214, "MsiIsProductElevatedA"),
+    (215, "MsiIsProductElevatedW"),
     (216, "MsiGetShortcutTargetA"),
     (217, "MsiGetShortcutTargetW"),
     (218, "MsiGetFileHashA"),
     (219, "MsiGetFileHashW"),
+    (220, "MsiEnumComponentCostsA"),
+    (221, "MsiEnumComponentCostsW"),
+    (222, "MsiCreateAndVerifyInstallerDirectory"),
+    (225, "MsiProvideAssemblyA"),
+    (226, "MsiProvideAssemblyW"),
     (231, "MsiOpenPackageExA"),
     (232, "MsiOpenPackageExW"),
+    (241, "MsiExtractPatchXMLDataA"),
+    (242, "MsiExtractPatchXMLDataW"),
+    (243, "MsiGetPatchInfoExA"),
+    (244, "MsiGetPatchInfoExW"),
     (245, "MsiEnumProductsExA"),
     (246, "MsiEnumProductsExW"),
     (247, "MsiGetProductInfoExA"),
@@ -186,10 +366,14 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (250, "MsiQueryComponentStateW"),
     (251, "MsiQueryFeatureStateExA"),
     (252, "MsiQueryFeatureStateExW"),
+    (253, "MsiDeterminePatchSequenceA"),
+    (254, "MsiDeterminePatchSequenceW"),
     (255, "MsiSourceListAddSourceExA"),
     (256, "MsiSourceListAddSourceExW"),
     (257, "MsiSourceListClearSourceA"),
     (258, "MsiSourceListClearSourceW"),
+    (259, "MsiSourceListClearAllExA"),
+    (260, "MsiSourceListClearAllExW"),
     (261, "MsiSourceListForceResolutionExA"),
     (262, "MsiSourceListForceResolutionExW"),
     (263, "MsiSourceListEnumSourcesA"),
@@ -198,13 +382,21 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (266, "MsiSourceListGetInfoW"),
     (267, "MsiSourceListSetInfoA"),
     (268, "MsiSourceListSetInfoW"),
+    (269, "MsiEnumPatchesExA"),
+    (270, "MsiEnumPatchesExW"),
     (271, "MsiSourceListEnumMediaDisksA"),
     (272, "MsiSourceListEnumMediaDisksW"),
     (273, "MsiSourceListAddMediaDiskA"),
     (274, "MsiSourceListAddMediaDiskW"),
     (275, "MsiSourceListClearMediaDiskA"),
     (276, "MsiSourceListClearMediaDiskW"),
+    (277, "MsiDetermineApplicablePatchesA"),
+    (278, "MsiDetermineApplicablePatchesW"),
+    (279, "MsiMessageBoxExA"),
+    (280, "MsiMessageBoxExW"),
     (281, "MsiSetExternalUIRecord"),
+    (282, "MsiGetPatchFileListA"),
+    (283, "MsiGetPatchFileListW"),
     (289, "MsiEnumComponentsExA"),
     (290, "MsiEnumComponentsExW"),
     (291, "MsiEnumClientsExA"),
@@ -271,6 +463,10 @@ pub const MSIMODIFY_REPLACE: i32 = 4;
 pub const MSIMODIFY_MERGE: i32 = 5;
 pub const MSIMODIFY_DELETE: i32 = 6;
 pub const MSIMODIFY_INSERT_TEMPORARY: i32 = 7;
+pub const MSIMODIFY_VALIDATE: i32 = 8;
+pub const MSIMODIFY_VALIDATE_NEW: i32 = 9;
+pub const MSIMODIFY_VALIDATE_FIELD: i32 = 10;
+pub const MSIMODIFY_VALIDATE_DELETE: i32 = 11;
 
 pub const ERROR_OPEN_FAILED: u32 = 110;
 pub const ERROR_BAD_QUERY_SYNTAX: u32 = 1615;
@@ -317,25 +513,6 @@ pub struct DLLVERSIONINFO {
     pub dwPlatformID: u32,
 }
 
-// ---------------------------------------------------------------------------
-// Path resolution helper
-// ---------------------------------------------------------------------------
-
-fn resolve_path(raw: &str) -> PathBuf {
-    let bytes = raw.as_bytes();
-    let looks_win = (bytes.len() >= 2 && bytes[1] == b':') || raw.contains('\\');
-    if looks_win {
-        if let Some(h) = crate::path::to_host(raw) {
-            return h;
-        }
-    } else if !raw.starts_with('/') {
-        if let Some(h) = crate::path::to_host(raw) {
-            return h;
-        }
-    }
-    PathBuf::from(raw)
-}
-
 fn is_valid_guid_braced(s: &str) -> bool {
     let b = s.as_bytes();
     if b.len() != 38 || b[0] != b'{' || b[37] != b'}' {
@@ -354,84 +531,47 @@ fn is_valid_guid_braced(s: &str) -> bool {
 }
 
 // ---------------------------------------------------------------------------
-// Pure-Rust MD5 (RFC 1321) for MsiGetFileHashA/W
+// Windows Installer file hashing
 // ---------------------------------------------------------------------------
 
-fn md5_digest(data: &[u8]) -> [u8; 16] {
-    const S: [u32; 64] = [
-        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
-        5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
-        4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
-        6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
-    ];
-    const K: [u32; 64] = [
-        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
-        0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
-        0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
-        0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
-        0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
-        0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
-        0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
-        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
-    ];
-
-    let mut a0: u32 = 0x6745_2301;
-    let mut b0: u32 = 0xefcd_ab89;
-    let mut c0: u32 = 0x98ba_dcfe;
-    let mut d0: u32 = 0x1032_5476;
-
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut msg = data.to_vec();
-    msg.push(0x80);
-    while msg.len() % 64 != 56 {
-        msg.push(0);
+/// Hash the original file length from offset zero in bounded windows. Empty
+/// files have an all-zero MSI hash rather than the usual MD5 empty digest.
+fn installer_file_hash(file: std::fs::File) -> std::io::Result<[u32; 4]> {
+    use crate::misc::bcrypt::{Digest, IncrementalDigest};
+    use std::io::{Error, ErrorKind};
+    use std::os::unix::fs::FileExt;
+    let info = file.metadata()?;
+    if !info.is_file() {
+        return Err(Error::new(ErrorKind::InvalidInput, "expected a regular file"));
     }
-    msg.extend_from_slice(&bit_len.to_le_bytes());
-
-    for chunk in msg.chunks_exact(64) {
-        let mut m = [0u32; 16];
-        for (i, w) in m.iter_mut().enumerate() {
-            *w = u32::from_le_bytes([
-                chunk[4 * i],
-                chunk[4 * i + 1],
-                chunk[4 * i + 2],
-                chunk[4 * i + 3],
-            ]);
-        }
-        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
-        for i in 0..64 {
-            let (f, g) = match i {
-                0..=15 => ((b & c) | ((!b) & d), i),
-                16..=31 => ((d & b) | ((!d) & c), (5 * i + 1) % 16),
-                32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
-                _ => (c ^ (b | (!d)), (7 * i) % 16),
-            };
-            let tmp = d;
-            d = c;
-            c = b;
-            let sum = a.wrapping_add(f).wrapping_add(K[i]).wrapping_add(m[g]);
-            b = b.wrapping_add(sum.rotate_left(S[i]));
-            a = tmp;
-        }
-        a0 = a0.wrapping_add(a);
-        b0 = b0.wrapping_add(b);
-        c0 = c0.wrapping_add(c);
-        d0 = d0.wrapping_add(d);
+    let size = info.len();
+    if size == 0 {
+        return Ok([0; 4]);
     }
-
-    let mut out = [0u8; 16];
-    out[0..4].copy_from_slice(&a0.to_le_bytes());
-    out[4..8].copy_from_slice(&b0.to_le_bytes());
-    out[8..12].copy_from_slice(&c0.to_le_bytes());
-    out[12..16].copy_from_slice(&d0.to_le_bytes());
-    out
+    let mut digest = IncrementalDigest::new(Digest::Md5);
+    let mut data = vec![0; (64 * 1024).min(size) as usize];
+    let mut offset = 0;
+    while offset < size {
+        let count = (size - offset).min(data.len() as u64) as usize;
+        file.read_exact_at(&mut data[..count], offset)?;
+        digest.update(&data[..count]);
+        offset += count as u64;
+    }
+    if file.metadata()?.len() != size {
+        return Err(Error::new(ErrorKind::InvalidData, "file size changed"));
+    }
+    let bytes = digest.finalize_clone();
+    Ok(std::array::from_fn(|i| {
+        let j = i * 4;
+        u32::from_le_bytes([bytes[j], bytes[j + 1], bytes[j + 2], bytes[j + 3]])
+    }))
 }
 
 // ---------------------------------------------------------------------------
 // Core MSI data model: Records, Tables, Databases, Views, Sessions, Summary
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum FieldVal {
     Null,
     Int(i32),
@@ -475,13 +615,30 @@ impl MsiRecord {
     fn as_int(&self, idx: u32) -> i32 {
         match self.get(idx) {
             Some(FieldVal::Int(n)) => *n,
-            Some(FieldVal::Str(s)) => s.trim().parse::<i32>().unwrap_or(MSI_NULL_INTEGER),
+            Some(FieldVal::Str(s)) => decimal_integer(s).unwrap_or(MSI_NULL_INTEGER),
             _ => MSI_NULL_INTEGER,
         }
     }
 }
 
-#[derive(Clone, Debug)]
+// Installer records and condition operands accept a leading minus and
+// decimal digits only. Overflow keeps the low 32 bits, as in record.c.
+fn decimal_integer(s: &str) -> Option<i32> {
+    let digits = s.strip_prefix('-').unwrap_or(s);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let n = digits.bytes().fold(0i32, |n, b| {
+        n.wrapping_mul(10).wrapping_add(i32::from(b - b'0'))
+    });
+    Some(if s.starts_with('-') {
+        n.wrapping_neg()
+    } else {
+        n
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct MsiColumn {
     name: String,
     col_type: String, // e.g., "s72", "i4", "v0"
@@ -506,8 +663,13 @@ impl MsiTable {
 
 #[derive(Clone, Debug)]
 struct MsiDatabase {
+    sql: view::State,
     path: Option<PathBuf>,
     read_only: bool,
+    // A missing image marks a legacy PFMSIDB1 document.
+    image: Option<compound::write::Image>,
+    output_copy: bool,
+    codepage: u32,
     tables: BTreeMap<String, MsiTable>,
     summary: BTreeMap<u32, SummaryProp>,
 }
@@ -521,34 +683,18 @@ enum SummaryProp {
 
 impl MsiDatabase {
     fn new(path: Option<PathBuf>, read_only: bool) -> Self {
-        let mut db = Self {
+        // A new database has only the implicit catalogs. The Property
+        // table is optional and may be created by SQL, IDT or a transform.
+        Self {
             path,
             read_only,
+            sql: Default::default(),
+            image: Some(Default::default()),
+            output_copy: false,
+            codepage: 0,
             tables: BTreeMap::new(),
             summary: BTreeMap::new(),
-        };
-        // Pre-populate standard `Property` table for convenience
-        db.tables.insert(
-            "Property".to_string(),
-            MsiTable {
-                name: "Property".to_string(),
-                columns: vec![
-                    MsiColumn {
-                        name: "Property".to_string(),
-                        col_type: "s72".to_string(),
-                        is_key: true,
-                    },
-                    MsiColumn {
-                        name: "Value".to_string(),
-                        col_type: "l0".to_string(),
-                        is_key: false,
-                    },
-                ],
-                rows: Vec::new(),
-                persistent: true,
-            },
-        );
-        db
+        }
     }
 
     fn find_table_key(&self, name: &str) -> Option<String> {
@@ -574,7 +720,17 @@ impl MsiDatabase {
         None
     }
 
-    fn set_property(&mut self, key: &str, value: Option<&str>) {
+    fn set_property(&mut self, key: &str, value: Option<&str>) -> u32 {
+        let value = value.filter(|text| !text.is_empty());
+        if !self.tables.contains_key("Property") {
+            if value.is_none() {
+                return ERROR_SUCCESS;
+            }
+            if self.find_table_key("Property").is_some() || key.is_empty() || key.encode_utf16().count() > 72 {
+                return ERROR_FUNCTION_FAILED;
+            }
+            self.sql.reset("Property");
+        }
         let tbl = self.tables.entry("Property".to_string()).or_insert_with(|| MsiTable {
             name: "Property".to_string(),
             columns: vec![
@@ -592,15 +748,7 @@ impl MsiDatabase {
             rows: Vec::new(),
             persistent: true,
         });
-        tbl.rows.retain(|r| !matches!(r.first(), Some(FieldVal::Str(k)) if k == key));
-        if let Some(v) = value {
-            if !v.is_empty() {
-                tbl.rows.push(vec![
-                    FieldVal::Str(key.to_string()),
-                    FieldVal::Str(v.to_string()),
-                ]);
-            }
-        }
+        view::set_property(tbl, &mut self.sql, key, value).err().unwrap_or(ERROR_SUCCESS)
     }
 
     fn serialize(&self) -> Vec<u8> {
@@ -610,6 +758,7 @@ impl MsiDatabase {
             self.tables.values().filter(|t| t.persistent).collect();
         out.extend_from_slice(&(persistent_tables.len() as u32).to_le_bytes());
         for t in persistent_tables {
+            let t = self.sql.persistent(t);
             write_str_bin(&mut out, &t.name);
             out.extend_from_slice(&(t.columns.len() as u32).to_le_bytes());
             for c in &t.columns {
@@ -640,6 +789,30 @@ impl MsiDatabase {
                 }
             }
         }
+        // The optional trailer keeps existing PFMSIDB1 files readable and
+        // preserves the database code page independently of PID_CODEPAGE.
+        if self.codepage != 0 || !self.summary.is_empty() {
+            out.extend_from_slice(b"MSIMETA1");
+            out.extend_from_slice(&self.codepage.to_le_bytes());
+            out.extend_from_slice(&(self.summary.len() as u32).to_le_bytes());
+            for (property, value) in &self.summary {
+                out.extend_from_slice(&property.to_le_bytes());
+                match value {
+                    SummaryProp::Int(n) => {
+                        out.push(1);
+                        out.extend_from_slice(&n.to_le_bytes());
+                    }
+                    SummaryProp::Str(s) => {
+                        out.push(2);
+                        write_str_bin(&mut out, s);
+                    }
+                    SummaryProp::FileTime(ft) => {
+                        out.push(3);
+                        out.extend_from_slice(&ft.to_u64().to_le_bytes());
+                    }
+                }
+            }
+        }
         out
     }
 
@@ -652,12 +825,20 @@ impl MsiDatabase {
         let mut db = Self {
             path,
             read_only,
+            sql: Default::default(),
+            image: None,
+            output_copy: false,
+            codepage: 0,
             tables: BTreeMap::new(),
             summary: BTreeMap::new(),
         };
         for _ in 0..t_count {
             let name = read_str_bin(bytes, &mut cur)?;
             let c_count = read_u32_bin(bytes, &mut cur)? as usize;
+            // Never allocate directly from an unchecked file-supplied count.
+            if c_count > 65535 || c_count > (bytes.len() - cur) / 9 {
+                return None;
+            }
             let mut columns = Vec::with_capacity(c_count);
             for _ in 0..c_count {
                 let cname = read_str_bin(bytes, &mut cur)?;
@@ -671,9 +852,15 @@ impl MsiDatabase {
                 });
             }
             let r_count = read_u32_bin(bytes, &mut cur)? as usize;
-            let mut rows = Vec::with_capacity(r_count);
+            if r_count > (bytes.len() - cur) / (4 + c_count) {
+                return None;
+            }
+            let mut rows = Vec::new();
             for _ in 0..r_count {
                 let f_count = read_u32_bin(bytes, &mut cur)? as usize;
+                if f_count != c_count || f_count > bytes.len() - cur {
+                    return None;
+                }
                 let mut row = Vec::with_capacity(f_count);
                 for _ in 0..f_count {
                     let tag = *bytes.get(cur)?;
@@ -713,7 +900,32 @@ impl MsiDatabase {
                 },
             );
         }
-        Some(db)
+        if cur != bytes.len() {
+            if bytes.get(cur..cur + 8)? != b"MSIMETA1" {
+                return None;
+            }
+            cur += 8;
+            db.codepage = read_u32_bin(bytes, &mut cur)?;
+            for _ in 0..read_u32_bin(bytes, &mut cur)? {
+                let property = read_u32_bin(bytes, &mut cur)?;
+                let kind = *bytes.get(cur)?;
+                cur += 1;
+                let value = match kind {
+                    1 => SummaryProp::Int(read_u32_bin(bytes, &mut cur)? as i32),
+                    2 => SummaryProp::Str(read_str_bin(bytes, &mut cur)?),
+                    3 => {
+                        let low = u64::from(read_u32_bin(bytes, &mut cur)?);
+                        let high = u64::from(read_u32_bin(bytes, &mut cur)?);
+                        SummaryProp::FileTime(FILETIME::from_u64(low | (high << 32)))
+                    }
+                    _ => return None,
+                };
+                if db.summary.insert(property, value).is_some() {
+                    return None;
+                }
+            }
+        }
+        (cur == bytes.len()).then_some(db)
     }
 }
 
@@ -738,530 +950,22 @@ fn read_str_bin(data: &[u8], cur: &mut usize) -> Option<String> {
     Some(String::from_utf8_lossy(s).into_owned())
 }
 
-// ---------------------------------------------------------------------------
-// Minimal MSI SQL Parser & View Executor
-// ---------------------------------------------------------------------------
-
-#[derive(Clone, Debug)]
-struct WhereCond {
-    col: String,
-    op: String,
-    val: ExprVal,
-}
-
-#[derive(Clone, Debug)]
-enum ExprVal {
-    Param, // `?`
-    Null,
-    Int(i32),
-    Str(String),
-}
-
-#[derive(Clone, Debug)]
-enum ParsedQuery {
-    CreateTable {
-        name: String,
-        columns: Vec<MsiColumn>,
-    },
-    DropTable {
-        name: String,
-    },
-    Insert {
-        table: String,
-        cols: Vec<String>,
-        values: Vec<ExprVal>,
-        #[allow(dead_code)]
-        temporary: bool,
-    },
-    Select {
-        table: String,
-        cols: Vec<String>, // empty or ["*"] means all columns
-        where_conds: Vec<WhereCond>,
-        order_by: Option<String>,
-    },
-    Update {
-        table: String,
-        assignments: Vec<(String, ExprVal)>,
-        where_conds: Vec<WhereCond>,
-    },
-    Delete {
-        table: String,
-        where_conds: Vec<WhereCond>,
-    },
-}
-
-fn strip_ident_quotes(s: &str) -> String {
-    s.trim().trim_matches('`').trim_matches('"').trim_matches('[').trim_matches(']').to_string()
-}
-
-fn tokenize_sql(sql: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
-    let chars: Vec<char> = sql.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        if c.is_whitespace() {
-            i += 1;
-            continue;
-        }
-        if c == '\'' {
-            let mut s = String::from("'");
-            i += 1;
-            while i < chars.len() {
-                if chars[i] == '\'' {
-                    if i + 1 < chars.len() && chars[i + 1] == '\'' {
-                        s.push('\'');
-                        i += 2;
-                    } else {
-                        s.push('\'');
-                        i += 1;
-                        break;
-                    }
-                } else {
-                    s.push(chars[i]);
-                    i += 1;
-                }
-            }
-            tokens.push(s);
-            continue;
-        }
-        if c == '`' {
-            let mut s = String::new();
-            i += 1;
-            while i < chars.len() && chars[i] != '`' {
-                s.push(chars[i]);
-                i += 1;
-            }
-            if i < chars.len() {
-                i += 1;
-            }
-            tokens.push(s);
-            continue;
-        }
-        if matches!(c, '(' | ')' | ',' | '*' | '?' | ';') {
-            tokens.push(c.to_string());
-            i += 1;
-            continue;
-        }
-        if matches!(c, '=' | '<' | '>' | '!') {
-            let mut op = c.to_string();
-            if i + 1 < chars.len() && matches!(chars[i + 1], '=' | '>') {
-                op.push(chars[i + 1]);
-                i += 2;
-            } else {
-                i += 1;
-            }
-            tokens.push(op);
-            continue;
-        }
-        let mut w = String::new();
-        while i < chars.len()
-            && !chars[i].is_whitespace()
-            && !matches!(chars[i], '(' | ')' | ',' | '*' | '?' | '=' | '<' | '>' | '!' | ';')
-        {
-            w.push(chars[i]);
-            i += 1;
-        }
-        tokens.push(w);
-    }
-    tokens
-}
-
-fn parse_expr_val(tok: &str) -> ExprVal {
-    if tok == "?" {
-        ExprVal::Param
-    } else if tok.eq_ignore_ascii_case("NULL") {
-        ExprVal::Null
-    } else if tok.starts_with('\'') && tok.ends_with('\'') && tok.len() >= 2 {
-        ExprVal::Str(tok[1..tok.len() - 1].to_string())
-    } else if let Ok(n) = tok.parse::<i32>() {
-        ExprVal::Int(n)
-    } else {
-        ExprVal::Str(strip_ident_quotes(tok))
-    }
-}
-
-fn parse_where_clause(tokens: &[String]) -> Vec<WhereCond> {
-    let mut conds = Vec::new();
-    let mut i = 0;
-    while i < tokens.len() {
-        if tokens[i].eq_ignore_ascii_case("AND") {
-            i += 1;
-            continue;
-        }
-        if tokens[i].eq_ignore_ascii_case("ORDER") {
-            break;
-        }
-        if i + 2 >= tokens.len() {
-            break;
-        }
-        let col = strip_ident_quotes(&tokens[i]);
-        let op = tokens[i + 1].to_ascii_uppercase();
-        if op == "IS" {
-            if i + 3 < tokens.len() && tokens[i + 2].eq_ignore_ascii_case("NOT") {
-                conds.push(WhereCond {
-                    col,
-                    op: "IS NOT".to_string(),
-                    val: ExprVal::Null,
-                });
-                i += 4;
-            } else {
-                conds.push(WhereCond {
-                    col,
-                    op: "IS".to_string(),
-                    val: ExprVal::Null,
-                });
-                i += 3;
-            }
-        } else {
-            let val = parse_expr_val(&tokens[i + 2]);
-            conds.push(WhereCond { col, op, val });
-            i += 3;
-        }
-    }
-    conds
-}
-
-fn parse_msi_sql(sql: &str) -> Result<ParsedQuery, u32> {
-    let tokens: Vec<String> = tokenize_sql(sql)
-        .into_iter()
-        .filter(|t| t != ";")
-        .collect();
-    if tokens.is_empty() {
-        return Err(ERROR_BAD_QUERY_SYNTAX);
-    }
-    let kw = tokens[0].to_ascii_uppercase();
-    match kw.as_str() {
-        "CREATE" => {
-            if tokens.len() < 4 || !tokens[1].eq_ignore_ascii_case("TABLE") {
-                return Err(ERROR_BAD_QUERY_SYNTAX);
-            }
-            let name = strip_ident_quotes(&tokens[2]);
-            let open = tokens.iter().position(|t| t == "(").ok_or(ERROR_BAD_QUERY_SYNTAX)?;
-            let close = tokens.iter().rposition(|t| t == ")").ok_or(ERROR_BAD_QUERY_SYNTAX)?;
-            if close <= open {
-                return Err(ERROR_BAD_QUERY_SYNTAX);
-            }
-            let inner = &tokens[open + 1..close];
-            // Split top-level comma-separated column specs / PRIMARY KEY
-            let mut segments: Vec<&[String]> = Vec::new();
-            let mut depth = 0i32;
-            let mut start = 0usize;
-            for (idx, tok) in inner.iter().enumerate() {
-                if tok == "(" {
-                    depth += 1;
-                } else if tok == ")" {
-                    depth -= 1;
-                } else if tok == "," && depth == 0 {
-                    segments.push(&inner[start..idx]);
-                    start = idx + 1;
-                }
-            }
-            if start < inner.len() {
-                segments.push(&inner[start..]);
-            }
-            let mut columns: Vec<MsiColumn> = Vec::new();
-            let mut pkeys: Vec<String> = Vec::new();
-            for seg in segments {
-                if seg.is_empty() {
-                    continue;
-                }
-                if seg.len() >= 2
-                    && seg[0].eq_ignore_ascii_case("PRIMARY")
-                    && seg[1].eq_ignore_ascii_case("KEY")
-                {
-                    for tok in &seg[2..] {
-                        if tok != "(" && tok != ")" && tok != "," {
-                            pkeys.push(strip_ident_quotes(tok));
-                        }
-                    }
-                    continue;
-                }
-                let col_name = strip_ident_quotes(&seg[0]);
-                let raw_type = seg.get(1).map(|s| s.to_ascii_uppercase()).unwrap_or_default();
-                let col_type = match raw_type.as_str() {
-                    "SHORT" | "INT" | "INTEGER" => "i2".to_string(),
-                    "LONG" => "i4".to_string(),
-                    "OBJECT" => "v0".to_string(),
-                    "CHAR" | "CHARACTER" | "LONGCHAR" => "s0".to_string(),
-                    _ => "s0".to_string(),
-                };
-                // Check inline PRIMARY KEY
-                let inline_pk = seg.windows(2).any(|w| {
-                    w[0].eq_ignore_ascii_case("PRIMARY") && w[1].eq_ignore_ascii_case("KEY")
-                });
-                if inline_pk {
-                    pkeys.push(col_name.clone());
-                }
-                columns.push(MsiColumn {
-                    name: col_name,
-                    col_type,
-                    is_key: false,
-                });
-            }
-            for col in &mut columns {
-                if pkeys.iter().any(|k| k.eq_ignore_ascii_case(&col.name)) {
-                    col.is_key = true;
-                }
-            }
-            if !columns.is_empty() && !columns.iter().any(|c| c.is_key) {
-                columns[0].is_key = true;
-            }
-            Ok(ParsedQuery::CreateTable { name, columns })
-        }
-        "DROP" => {
-            if tokens.len() < 3 || !tokens[1].eq_ignore_ascii_case("TABLE") {
-                return Err(ERROR_BAD_QUERY_SYNTAX);
-            }
-            Ok(ParsedQuery::DropTable {
-                name: strip_ident_quotes(&tokens[2]),
-            })
-        }
-        "INSERT" => {
-            if tokens.len() < 5 || !tokens[1].eq_ignore_ascii_case("INTO") {
-                return Err(ERROR_BAD_QUERY_SYNTAX);
-            }
-            let table = strip_ident_quotes(&tokens[2]);
-            let temporary = tokens.last().is_some_and(|t| t.eq_ignore_ascii_case("TEMPORARY"));
-            let vals_pos = tokens
-                .iter()
-                .position(|t| t.eq_ignore_ascii_case("VALUES"))
-                .ok_or(ERROR_BAD_QUERY_SYNTAX)?;
-            if vals_pos < 3 {
-                return Err(ERROR_BAD_QUERY_SYNTAX);
-            }
-            let mut cols = Vec::new();
-            for tok in &tokens[3..vals_pos] {
-                if tok != "(" && tok != ")" && tok != "," {
-                    cols.push(strip_ident_quotes(tok));
-                }
-            }
-            let open = tokens[vals_pos..]
-                .iter()
-                .position(|t| t == "(")
-                .map(|p| p + vals_pos)
-                .ok_or(ERROR_BAD_QUERY_SYNTAX)?;
-            let close = tokens[open..]
-                .iter()
-                .position(|t| t == ")")
-                .map(|p| p + open)
-                .ok_or(ERROR_BAD_QUERY_SYNTAX)?;
-            let mut values = Vec::new();
-            for tok in &tokens[open + 1..close] {
-                if tok != "," {
-                    values.push(parse_expr_val(tok));
-                }
-            }
-            Ok(ParsedQuery::Insert {
-                table,
-                cols,
-                values,
-                temporary,
-            })
-        }
-        "SELECT" => {
-            let from_pos = tokens
-                .iter()
-                .position(|t| t.eq_ignore_ascii_case("FROM"))
-                .ok_or(ERROR_BAD_QUERY_SYNTAX)?;
-            if from_pos + 1 >= tokens.len() {
-                return Err(ERROR_BAD_QUERY_SYNTAX);
-            }
-            let mut cols = Vec::new();
-            for tok in &tokens[1..from_pos] {
-                if tok != "," && !tok.eq_ignore_ascii_case("DISTINCT") {
-                    cols.push(strip_ident_quotes(tok));
-                }
-            }
-            let table = strip_ident_quotes(&tokens[from_pos + 1]);
-            let where_pos = tokens[from_pos + 2..]
-                .iter()
-                .position(|t| t.eq_ignore_ascii_case("WHERE"))
-                .map(|p| p + from_pos + 2);
-            let order_pos = tokens[from_pos + 2..]
-                .iter()
-                .position(|t| t.eq_ignore_ascii_case("ORDER"))
-                .map(|p| p + from_pos + 2);
-            let where_conds = match where_pos {
-                Some(wp) => {
-                    if let Some(op) = order_pos {
-                        if op <= wp {
-                            return Err(ERROR_BAD_QUERY_SYNTAX);
-                        }
-                    }
-                    let end = order_pos.filter(|&op| op > wp).unwrap_or(tokens.len());
-                    parse_where_clause(&tokens[wp + 1..end])
-                }
-                None => Vec::new(),
-            };
-            let order_by = order_pos.and_then(|op| {
-                let idx = if tokens.get(op + 1).is_some_and(|t| t.eq_ignore_ascii_case("BY")) {
-                    op + 2
-                } else {
-                    op + 1
-                };
-                tokens.get(idx).map(|t| strip_ident_quotes(t))
-            });
-            Ok(ParsedQuery::Select {
-                table,
-                cols,
-                where_conds,
-                order_by,
-            })
-        }
-        "UPDATE" => {
-            if tokens.len() < 6 {
-                return Err(ERROR_BAD_QUERY_SYNTAX);
-            }
-            let table = strip_ident_quotes(&tokens[1]);
-            let set_pos = tokens
-                .iter()
-                .position(|t| t.eq_ignore_ascii_case("SET"))
-                .ok_or(ERROR_BAD_QUERY_SYNTAX)?;
-            if set_pos < 2 {
-                return Err(ERROR_BAD_QUERY_SYNTAX);
-            }
-            let where_pos = tokens[set_pos + 1..]
-                .iter()
-                .position(|t| t.eq_ignore_ascii_case("WHERE"))
-                .map(|p| p + set_pos + 1);
-            let set_end = where_pos.unwrap_or(tokens.len());
-            let mut assignments = Vec::new();
-            let mut i = set_pos + 1;
-            while i + 2 < set_end {
-                if tokens[i] == "," {
-                    i += 1;
-                    continue;
-                }
-                let col = strip_ident_quotes(&tokens[i]);
-                if tokens[i + 1] != "=" {
-                    return Err(ERROR_BAD_QUERY_SYNTAX);
-                }
-                let val = parse_expr_val(&tokens[i + 2]);
-                assignments.push((col, val));
-                i += 3;
-                if i < set_end && tokens[i] == "," {
-                    i += 1;
-                }
-            }
-            let where_conds = match where_pos {
-                Some(wp) => parse_where_clause(&tokens[wp + 1..]),
-                None => Vec::new(),
-            };
-            Ok(ParsedQuery::Update {
-                table,
-                assignments,
-                where_conds,
-            })
-        }
-        "DELETE" => {
-            let from_pos = tokens
-                .iter()
-                .position(|t| t.eq_ignore_ascii_case("FROM"))
-                .ok_or(ERROR_BAD_QUERY_SYNTAX)?;
-            if from_pos + 1 >= tokens.len() {
-                return Err(ERROR_BAD_QUERY_SYNTAX);
-            }
-            let table = strip_ident_quotes(&tokens[from_pos + 1]);
-            let where_pos = tokens[from_pos + 2..]
-                .iter()
-                .position(|t| t.eq_ignore_ascii_case("WHERE"))
-                .map(|p| p + from_pos + 2);
-            let where_conds = match where_pos {
-                Some(wp) => parse_where_clause(&tokens[wp + 1..]),
-                None => Vec::new(),
-            };
-            Ok(ParsedQuery::Delete { table, where_conds })
-        }
-        _ => Err(ERROR_BAD_QUERY_SYNTAX),
-    }
-}
-
-fn eval_expr(expr: &ExprVal, params: Option<&MsiRecord>, param_idx: &mut u32) -> FieldVal {
-    match expr {
-        ExprVal::Param => {
-            let idx = *param_idx;
-            *param_idx += 1;
-            params
-                .and_then(|r| r.get(idx))
-                .cloned()
-                .unwrap_or(FieldVal::Null)
-        }
-        ExprVal::Null => FieldVal::Null,
-        ExprVal::Int(n) => FieldVal::Int(*n),
-        ExprVal::Str(s) => FieldVal::Str(s.clone()),
-    }
-}
-
-fn field_cmp(a: &FieldVal, b: &FieldVal) -> std::cmp::Ordering {
-    match (a, b) {
-        (FieldVal::Null, FieldVal::Null) => std::cmp::Ordering::Equal,
-        (FieldVal::Null, _) => std::cmp::Ordering::Less,
-        (_, FieldVal::Null) => std::cmp::Ordering::Greater,
-        (FieldVal::Int(x), FieldVal::Int(y)) => x.cmp(y),
-        (FieldVal::Str(x), FieldVal::Str(y)) => x.cmp(y),
-        (FieldVal::Int(x), FieldVal::Str(y)) => {
-            if let Ok(yn) = y.parse::<i32>() {
-                x.cmp(&yn)
-            } else {
-                x.to_string().cmp(y)
-            }
-        }
-        (FieldVal::Str(x), FieldVal::Int(y)) => {
-            if let Ok(xn) = x.parse::<i32>() {
-                xn.cmp(y)
-            } else {
-                x.cmp(&y.to_string())
-            }
-        }
-        _ => std::cmp::Ordering::Equal,
-    }
-}
-
-fn row_matches(_table: &MsiTable, row: &[FieldVal], conds: &[(usize, String, FieldVal)]) -> bool {
-    for (ci, op, expected) in conds {
-        let cell = row.get(*ci).unwrap_or(&FieldVal::Null);
-        let ok = match op.as_str() {
-            "=" => field_cmp(cell, expected) == std::cmp::Ordering::Equal,
-            "<>" | "!=" => field_cmp(cell, expected) != std::cmp::Ordering::Equal,
-            "<" => field_cmp(cell, expected) == std::cmp::Ordering::Less,
-            "<=" => field_cmp(cell, expected) != std::cmp::Ordering::Greater,
-            ">" => field_cmp(cell, expected) == std::cmp::Ordering::Greater,
-            ">=" => field_cmp(cell, expected) != std::cmp::Ordering::Less,
-            "IS" => matches!(cell, FieldVal::Null),
-            "IS NOT" => !matches!(cell, FieldVal::Null),
-            _ => false,
-        };
-        if !ok {
-            return false;
-        }
-    }
-    true
-}
-
-struct MsiView {
-    db: Arc<Mutex<MsiDatabase>>,
-    query: ParsedQuery,
-    executed: bool,
-    result_cols: Vec<MsiColumn>,
-    result_rows: Vec<Vec<FieldVal>>,
-    cursor: usize,
-    last_error_col: String,
-    last_error_code: u32,
-}
-
 struct MsiInstall {
+    log: Option<Arc<logging::Log>>,
+    ui_level: INSTALLUILEVEL,
     db: Arc<Mutex<MsiDatabase>>,
     properties: HashMap<String, String>,
     modes: HashMap<i32, bool>,
     feature_attrs: HashMap<String, u32>,
-    language: u16,
+    feature_plan: Box<feature::Plan>,
 }
 
 struct MsiSummaryInfo {
     db: Arc<Mutex<MsiDatabase>>,
     props: BTreeMap<u32, SummaryProp>,
     writable: bool,
+    remaining: u32,
+    save_on_persist: bool,
 }
 
 enum MsiObject {
@@ -1270,24 +974,22 @@ enum MsiObject {
     View(MsiView),
     Install(MsiInstall),
     SummaryInfo(MsiSummaryInfo),
-}
-
-struct ProductInfo {
-    product_code: String,
-    upgrade_code: String,
-    state: INSTALLSTATE,
-    properties: HashMap<String, String>,
-    components: HashMap<String, String>, // component GUID -> path
+    Preview(preview::Session),
 }
 
 struct MsiGlobalState {
     next_handle: MSIHANDLE,
     handles: HashMap<MSIHANDLE, MsiObject>,
+    owners: HashMap<MSIHANDLE, std::thread::ThreadId>,
+    origins: HashMap<MSIHANDLE, view::Origin>,
+    // All handles returned together by MsiGetPatchFileList share their
+    // caller-visible array until the last of them closes.
+    file_record_arrays: HashMap<MSIHANDLE, Arc<[AtomicU32]>>,
     ui_level: INSTALLUILEVEL,
-    log_mode: u32,
-    log_file: Option<String>,
-    products: HashMap<String, ProductInfo>, // uppercased product GUID -> info
-    last_error_record: Option<MsiRecord>,
+    ui_owner: usize,
+    ui_text: ui::Handler,
+    ui_record: ui::Handler,
+    log: Option<Arc<logging::Log>>,
 }
 
 impl MsiGlobalState {
@@ -1295,17 +997,24 @@ impl MsiGlobalState {
         Self {
             next_handle: 1,
             handles: HashMap::new(),
+            owners: HashMap::new(),
+            origins: HashMap::new(),
+            file_record_arrays: HashMap::new(),
             ui_level: INSTALLUILEVEL_DEFAULT,
-            log_mode: 0,
-            log_file: None,
-            products: HashMap::new(),
-            last_error_record: None,
+            ui_owner: 0,
+            ui_text: Default::default(),
+            ui_record: Default::default(),
+            log: None,
         }
     }
 
     fn alloc(&mut self, obj: MsiObject) -> MSIHANDLE {
-        let h = self.next_handle;
-        self.next_handle = self.next_handle.wrapping_add(1).max(1);
+        let mut h = self.next_handle;
+        while self.handles.contains_key(&h) {
+            h = h.wrapping_add(1).max(1);
+        }
+        self.next_handle = h.wrapping_add(1).max(1);
+        self.owners.insert(h, std::thread::current().id());
         self.handles.insert(h, obj);
         h
     }
@@ -1330,11 +1039,11 @@ unsafe fn write_msi_string_w(s: &str, buf: LPWSTR, pcch: *mut u32) -> u32 {
             ERROR_INVALID_PARAMETER
         };
     }
-    let cap = std::ptr::read_unaligned(pcch);
     if buf.is_null() {
         std::ptr::write_unaligned(pcch, needed);
         return ERROR_SUCCESS;
     }
+    let cap = std::ptr::read_unaligned(pcch);
     if cap <= needed {
         if cap > 0 {
             for (i, &u) in units[..(cap as usize - 1)].iter().enumerate() {
@@ -1363,11 +1072,11 @@ unsafe fn write_msi_string_a(s: &str, buf: LPSTR, pcch: *mut u32) -> u32 {
             ERROR_INVALID_PARAMETER
         };
     }
-    let cap = std::ptr::read_unaligned(pcch);
     if buf.is_null() {
         std::ptr::write_unaligned(pcch, needed);
         return ERROR_SUCCESS;
     }
+    let cap = std::ptr::read_unaligned(pcch);
     if cap <= needed {
         if cap > 0 {
             let n = (cap as usize) - 1;
@@ -1396,7 +1105,21 @@ pub unsafe extern "win64" fn MsiCloseHandle(h: MSIHANDLE) -> u32 {
         return ERROR_SUCCESS;
     }
     let mut st = msi_state().lock().unwrap_or_else(|e| e.into_inner());
-    if st.handles.remove(&h).is_some() {
+    // USER32 requires the creator thread to destroy a modeless preview.
+    if matches!(st.handles.get(&h), Some(MsiObject::Preview(_)))
+        && st.owners.get(&h) != Some(&std::thread::current().id())
+    {
+        return ERROR_INVALID_HANDLE;
+    }
+    if let Some(object) = st.handles.remove(&h) {
+        if matches!(object, MsiObject::View(_)) {
+            st.origins.retain(|_, origin| origin.view != h);
+        }
+        st.origins.remove(&h);
+        st.owners.remove(&h);
+        st.file_record_arrays.remove(&h);
+        drop(st);
+        drop(object); // DestroyWindow can reenter MSI.
         ERROR_SUCCESS
     } else {
         ERROR_INVALID_HANDLE
@@ -1405,17 +1128,44 @@ pub unsafe extern "win64" fn MsiCloseHandle(h: MSIHANDLE) -> u32 {
 
 pub unsafe extern "win64" fn MsiCloseAllHandles() -> u32 {
     let mut st = msi_state().lock().unwrap_or_else(|e| e.into_inner());
-    let n = st.handles.len() as u32;
-    st.handles.clear();
-    n
+    let caller = std::thread::current().id();
+    let mut closing = Vec::new();
+    let MsiGlobalState { handles, owners, origins, file_record_arrays, .. } = &mut *st;
+    owners.retain(|handle, owner| {
+        if *owner == caller {
+            if let Some(object) = handles.remove(handle) {
+                closing.push(object);
+            }
+            file_record_arrays.remove(handle);
+            false
+        } else {
+            true
+        }
+    });
+    origins.retain(|record, origin| handles.contains_key(record) && handles.contains_key(&origin.view));
+    drop(st);
+    // Release preview windows only after every old handle is detached.
+    closing.len() as u32
+}
+
+// MsiGetLastErrorRecord transfers the process-wide record, but its new
+// handle belongs to the calling thread. Do not take the MSI handle-table
+// lock while the error slot is locked. Errors can be published under it.
+static ERROR_RECORD: Mutex<Option<MsiRecord>> = Mutex::new(None);
+
+fn set_error_record(record: Option<MsiRecord>) {
+    *ERROR_RECORD.lock().unwrap_or_else(|e| e.into_inner()) = record;
 }
 
 pub unsafe extern "win64" fn MsiGetLastErrorRecord() -> MSIHANDLE {
-    let mut st = msi_state().lock().unwrap_or_else(|e| e.into_inner());
-    match st.last_error_record.take() {
-        Some(rec) => st.alloc(MsiObject::Record(rec)),
-        None => 0,
-    }
+    let record = ERROR_RECORD.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let Some(record) = record else {
+        return 0;
+    };
+    msi_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .alloc(MsiObject::Record(record))
 }
 
 // ---------------------------------------------------------------------------
@@ -1463,6 +1213,9 @@ pub unsafe extern "win64" fn MsiRecordSetInteger(
     i_value: i32,
 ) -> u32 {
     let mut st = msi_state().lock().unwrap_or_else(|e| e.into_inner());
+    if i_field == 0 {
+        st.origins.remove(&h_record);
+    }
     match st.handles.get_mut(&h_record) {
         Some(MsiObject::Record(rec)) => match rec.get_mut(i_field) {
             Some(slot) => {
@@ -1525,13 +1278,16 @@ pub unsafe extern "win64" fn MsiRecordSetStringW(
         }
     };
     let mut st = msi_state().lock().unwrap_or_else(|e| e.into_inner());
+    if i_field == 0 {
+        st.origins.remove(&h_record);
+    }
     match st.handles.get_mut(&h_record) {
         Some(MsiObject::Record(rec)) => match rec.get_mut(i_field) {
             Some(slot) => {
                 *slot = val;
                 ERROR_SUCCESS
             }
-            None => ERROR_INVALID_PARAMETER,
+            None => ERROR_INVALID_FIELD,
         },
         _ => ERROR_INVALID_HANDLE,
     }
@@ -1553,13 +1309,16 @@ pub unsafe extern "win64" fn MsiRecordSetStringA(
         }
     };
     let mut st = msi_state().lock().unwrap_or_else(|e| e.into_inner());
+    if i_field == 0 {
+        st.origins.remove(&h_record);
+    }
     match st.handles.get_mut(&h_record) {
         Some(MsiObject::Record(rec)) => match rec.get_mut(i_field) {
             Some(slot) => {
                 *slot = val;
                 ERROR_SUCCESS
             }
-            None => ERROR_INVALID_PARAMETER,
+            None => ERROR_INVALID_FIELD,
         },
         _ => ERROR_INVALID_HANDLE,
     }
@@ -1583,32 +1342,44 @@ pub unsafe extern "win64" fn MsiRecordSetStreamW(
     i_field: u32,
     sz_file_path: LPCWSTR,
 ) -> u32 {
-    if i_field == 0 {
-        return ERROR_INVALID_PARAMETER;
-    }
-    let data = if sz_file_path.is_null() {
-        None
-    } else {
-        let p = resolve_path(&read_wide_z(sz_file_path, 32768));
-        match std::fs::read(&p) {
-            Ok(bytes) => Some(bytes),
-            Err(_) => return ERROR_FILE_NOT_FOUND,
+    set_error_record(None);
+    {
+        let mut st = msi_state().lock().unwrap_or_else(|e| e.into_inner());
+        let Some(MsiObject::Record(rec)) = st.handles.get_mut(&h_record) else {
+            return ERROR_INVALID_HANDLE;
+        };
+        if i_field == 0 || i_field > rec.field_count() {
+            return ERROR_INVALID_PARAMETER;
         }
+        if sz_file_path.is_null() {
+            let Some(FieldVal::Stream { pos, .. }) = rec.get_mut(i_field) else {
+                return ERROR_INVALID_FIELD;
+            };
+            *pos = 0;
+            return ERROR_SUCCESS;
+        }
+    }
+    // Snapshot the file through the guest mapping without holding the handle
+    // table lock. A failed replacement leaves the previous stream and offset.
+    let name = read_wide_z(sz_file_path, 32768);
+    let Some(source) = storage::Location::open(&name, false) else {
+        return ERROR_PATH_NOT_FOUND;
+    };
+    let data = match source.bytes() {
+        Ok(bytes) => bytes,
+        Err(ERROR_OPEN_FAILED) if !source.host.exists() => return ERROR_FILE_NOT_FOUND,
+        Err(ERROR_OPEN_FAILED) => return ERROR_ACCESS_DENIED,
+        Err(e) => return e,
     };
     let mut st = msi_state().lock().unwrap_or_else(|e| e.into_inner());
-    match st.handles.get_mut(&h_record) {
-        Some(MsiObject::Record(rec)) => match rec.get_mut(i_field) {
-            Some(slot) => {
-                *slot = match data {
-                    Some(d) => FieldVal::Stream { data: d, pos: 0 },
-                    None => FieldVal::Null,
-                };
-                ERROR_SUCCESS
-            }
-            None => ERROR_INVALID_PARAMETER,
-        },
-        _ => ERROR_INVALID_HANDLE,
-    }
+    let Some(MsiObject::Record(rec)) = st.handles.get_mut(&h_record) else {
+        return ERROR_INVALID_HANDLE;
+    };
+    let Some(slot) = rec.get_mut(i_field) else {
+        return ERROR_INVALID_PARAMETER;
+    };
+    *slot = FieldVal::Stream { data, pos: 0 };
+    ERROR_SUCCESS
 }
 
 pub unsafe extern "win64" fn MsiRecordSetStreamA(
@@ -1616,6 +1387,7 @@ pub unsafe extern "win64" fn MsiRecordSetStreamA(
     i_field: u32,
     sz_file_path: LPCSTR,
 ) -> u32 {
+    set_error_record(None);
     if sz_file_path.is_null() {
         return MsiRecordSetStreamW(h_record, i_field, std::ptr::null());
     }
@@ -1629,13 +1401,13 @@ pub unsafe extern "win64" fn MsiRecordReadStream(
     sz_data_buf: LPSTR,
     pcb_data_buf: *mut u32,
 ) -> u32 {
-    if pcb_data_buf.is_null() {
-        return ERROR_INVALID_PARAMETER;
-    }
     let mut st = msi_state().lock().unwrap_or_else(|e| e.into_inner());
     let Some(MsiObject::Record(rec)) = st.handles.get_mut(&h_record) else {
         return ERROR_INVALID_HANDLE;
     };
+    if pcb_data_buf.is_null() {
+        return ERROR_INVALID_PARAMETER;
+    }
     match rec.get_mut(i_field) {
         Some(FieldVal::Stream { data, pos }) => {
             let remaining = data.len().saturating_sub(*pos);
@@ -1652,19 +1424,20 @@ pub unsafe extern "win64" fn MsiRecordReadStream(
             std::ptr::write_unaligned(pcb_data_buf, n as u32);
             ERROR_SUCCESS
         }
-        Some(FieldVal::Null) | None => {
+        Some(FieldVal::Null) => {
             std::ptr::write_unaligned(pcb_data_buf, 0);
-            ERROR_SUCCESS
+            ERROR_INVALID_DATA
         }
-        _ => ERROR_INVALID_DATATYPE_COMPAT,
+        None => ERROR_INVALID_PARAMETER,
+        _ => ERROR_INVALID_DATATYPE,
     }
 }
 
-const ERROR_INVALID_DATATYPE_COMPAT: u32 = ERROR_INVALID_DATATYPE;
 const ERROR_INVALID_DATATYPE: u32 = 1804;
 
 pub unsafe extern "win64" fn MsiRecordClearData(h_record: MSIHANDLE) -> u32 {
     let mut st = msi_state().lock().unwrap_or_else(|e| e.into_inner());
+    st.origins.remove(&h_record);
     match st.handles.get_mut(&h_record) {
         Some(MsiObject::Record(rec)) => {
             for f in &mut rec.fields {
@@ -1674,41 +1447,6 @@ pub unsafe extern "win64" fn MsiRecordClearData(h_record: MSIHANDLE) -> u32 {
         }
         _ => ERROR_INVALID_HANDLE,
     }
-}
-
-fn format_msi_record_text(install: Option<&MsiInstall>, rec: &MsiRecord) -> String {
-    let tmpl = rec.as_string(0);
-    if tmpl.is_empty() {
-        let mut parts = Vec::new();
-        for i in 1..rec.fields.len() {
-            if !matches!(rec.fields[i], FieldVal::Null) {
-                parts.push(format!("{i}: {}", rec.as_string(i as u32)));
-            }
-        }
-        return parts.join(" ");
-    }
-    let mut out = String::with_capacity(tmpl.len());
-    let chars: Vec<char> = tmpl.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i] == '[' {
-            if let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == ']') {
-                let token: String = chars[i + 1..i + 1 + rel_end].iter().collect();
-                if let Ok(idx) = token.parse::<u32>() {
-                    out.push_str(&rec.as_string(idx));
-                } else if let Some(inst) = install {
-                    if let Some(v) = inst.properties.get(&token) {
-                        out.push_str(v);
-                    }
-                }
-                i = i + 2 + rel_end;
-                continue;
-            }
-        }
-        out.push(chars[i]);
-        i += 1;
-    }
-    out
 }
 
 pub unsafe extern "win64" fn MsiFormatRecordW(
@@ -1725,7 +1463,10 @@ pub unsafe extern "win64" fn MsiFormatRecordW(
         Some(MsiObject::Install(inst)) => Some(inst),
         _ => None,
     };
-    let formatted = format_msi_record_text(install, rec);
+    let formatted = match format_msi_record_text(install, rec) {
+        Ok(value) => value,
+        Err(error) => return error,
+    };
     drop(st);
     write_msi_string_w(&formatted, sz_result_buf, pcch_result_buf)
 }
@@ -1744,7 +1485,10 @@ pub unsafe extern "win64" fn MsiFormatRecordA(
         Some(MsiObject::Install(inst)) => Some(inst),
         _ => None,
     };
-    let formatted = format_msi_record_text(install, rec);
+    let formatted = match format_msi_record_text(install, rec) {
+        Ok(value) => value,
+        Err(error) => return error,
+    };
     drop(st);
     write_msi_string_a(&formatted, sz_result_buf, pcch_result_buf)
 }
@@ -1754,40 +1498,7 @@ pub unsafe extern "win64" fn MsiFormatRecordA(
 // ---------------------------------------------------------------------------
 
 fn open_database_inner(path_str: &str, persist_raw: usize, persist_path: Option<String>) -> Result<MsiDatabase, u32> {
-    let host_path = if path_str.is_empty() {
-        None
-    } else {
-        Some(resolve_path(path_str))
-    };
-
-    if persist_raw == MSIDBOPEN_CREATE || persist_raw == MSIDBOPEN_CREATEDIRECT {
-        if let Some(ref hp) = host_path {
-            if let Some(parent) = hp.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let db = MsiDatabase::new(Some(hp.clone()), false);
-            std::fs::write(hp, db.serialize()).map_err(|_| ERROR_OPEN_FAILED)?;
-            return Ok(db);
-        }
-        return Ok(MsiDatabase::new(None, false));
-    }
-
-    let Some(hp) = host_path else {
-        return Err(ERROR_INVALID_PARAMETER);
-    };
-    let bytes = std::fs::read(&hp).map_err(|_| ERROR_OPEN_FAILED)?;
-    let read_only = persist_raw == MSIDBOPEN_READONLY && persist_path.is_none();
-    let save_path = persist_path.map(|p| resolve_path(&p)).or(Some(hp));
-
-    if bytes.starts_with(PORT_MSI_MAGIC) {
-        return MsiDatabase::deserialize(&bytes, save_path, read_only)
-            .ok_or(ERROR_INSTALL_PACKAGE_INVALID);
-    }
-    if bytes.len() >= 8 && bytes[..8] == OLE_CF_MAGIC {
-        // Real OLE Compound File (Windows .msi package) — open cleanly with metadata.
-        return Ok(MsiDatabase::new(save_path, read_only));
-    }
-    Err(ERROR_INSTALL_PACKAGE_OPEN_FAILED)
+    storage::open(path_str, persist_raw, persist_path, false)
 }
 
 pub unsafe extern "win64" fn MsiOpenDatabaseW(
@@ -1795,6 +1506,7 @@ pub unsafe extern "win64" fn MsiOpenDatabaseW(
     sz_persist: LPCWSTR,
     ph_database: *mut MSIHANDLE,
 ) -> u32 {
+    set_error_record(None);
     if ph_database.is_null() {
         return ERROR_INVALID_PARAMETER;
     }
@@ -1825,6 +1537,7 @@ pub unsafe extern "win64" fn MsiOpenDatabaseA(
     sz_persist: LPCSTR,
     ph_database: *mut MSIHANDLE,
 ) -> u32 {
+    set_error_record(None);
     if ph_database.is_null() {
         return ERROR_INVALID_PARAMETER;
     }
@@ -1851,6 +1564,7 @@ pub unsafe extern "win64" fn MsiOpenDatabaseA(
 }
 
 pub unsafe extern "win64" fn MsiDatabaseCommit(h_database: MSIHANDLE) -> u32 {
+    set_error_record(None);
     let db_arc = {
         let st = msi_state().lock().unwrap_or_else(|e| e.into_inner());
         match st.handles.get(&h_database) {
@@ -1859,18 +1573,7 @@ pub unsafe extern "win64" fn MsiDatabaseCommit(h_database: MSIHANDLE) -> u32 {
         }
     };
     let db = db_arc.lock().unwrap_or_else(|e| e.into_inner());
-    if db.read_only {
-        return ERROR_ACCESS_DENIED;
-    }
-    if let Some(ref hp) = db.path {
-        if let Some(parent) = hp.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if std::fs::write(hp, db.serialize()).is_err() {
-            return ERROR_FUNCTION_FAILED;
-        }
-    }
-    ERROR_SUCCESS
+    storage::commit(&db).err().unwrap_or(ERROR_SUCCESS)
 }
 
 pub unsafe extern "win64" fn MsiGetDatabaseState(h_database: MSIHANDLE) -> i32 {
@@ -1905,6 +1608,9 @@ pub unsafe extern "win64" fn MsiDatabaseIsTablePersistentW(
         }
     };
     let db = db_arc.lock().unwrap_or_else(|e| e.into_inner());
+    if view::virtual_table(&name) {
+        return MSICONDITION_NONE;
+    }
     match db.find_table_key(&name).and_then(|k| db.tables.get(&k)) {
         Some(t) if t.persistent => MSICONDITION_TRUE,
         Some(_) => MSICONDITION_FALSE,
@@ -1942,10 +1648,9 @@ pub unsafe extern "win64" fn MsiDatabaseGetPrimaryKeysW(
     };
     let keys: Vec<String> = {
         let db = db_arc.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(k) = db.find_table_key(&name) else {
+        let Ok(tbl) = view::table(&db, &name) else {
             return ERROR_INVALID_TABLE;
         };
-        let tbl = &db.tables[&k];
         tbl.columns
             .iter()
             .filter(|c| c.is_key)
@@ -1980,29 +1685,20 @@ pub unsafe extern "win64" fn MsiDatabaseOpenViewW(
     sz_query: LPCWSTR,
     ph_view: *mut MSIHANDLE,
 ) -> u32 {
+    set_error_record(None);
     if sz_query.is_null() || ph_view.is_null() {
         return ERROR_INVALID_PARAMETER;
     }
     std::ptr::write_unaligned(ph_view, 0);
     let sql = read_wide_z(sz_query, 1024 * 1024);
-    let query = match parse_msi_sql(&sql) {
-        Ok(q) => q,
-        Err(e) => return e,
-    };
     let mut st = msi_state().lock().unwrap_or_else(|e| e.into_inner());
     let db = match st.handles.get(&h_database) {
-        Some(MsiObject::Database(d)) => Arc::clone(d),
+        Some(MsiObject::Database(db)) => Arc::clone(db),
         _ => return ERROR_INVALID_HANDLE,
     };
-    let view = MsiView {
-        db,
-        query,
-        executed: false,
-        result_cols: Vec::new(),
-        result_rows: Vec::new(),
-        cursor: 0,
-        last_error_col: String::new(),
-        last_error_code: 0,
+    let view = match MsiView::open(db, &sql) {
+        Ok(view) => view,
+        Err(error) => return error,
     };
     let h = st.alloc(MsiObject::View(view));
     std::ptr::write_unaligned(ph_view, h);
@@ -2014,6 +1710,7 @@ pub unsafe extern "win64" fn MsiDatabaseOpenViewA(
     sz_query: LPCSTR,
     ph_view: *mut MSIHANDLE,
 ) -> u32 {
+    set_error_record(None);
     if sz_query.is_null() || ph_view.is_null() {
         return ERROR_INVALID_PARAMETER;
     }
@@ -2022,218 +1719,9 @@ pub unsafe extern "win64" fn MsiDatabaseOpenViewA(
 }
 
 pub unsafe extern "win64" fn MsiViewExecute(h_view: MSIHANDLE, h_record: MSIHANDLE) -> u32 {
-    let mut st = msi_state().lock().unwrap_or_else(|e| e.into_inner());
-    let params = if h_record == 0 {
-        None
-    } else {
-        match st.handles.get(&h_record) {
-            Some(MsiObject::Record(r)) => Some(r.clone()),
-            _ => return ERROR_INVALID_HANDLE,
-        }
-    };
-    let Some(MsiObject::View(view)) = st.handles.get_mut(&h_view) else {
-        return ERROR_INVALID_HANDLE;
-    };
-    let mut db = view.db.lock().unwrap_or_else(|e| e.into_inner());
-    view.result_cols.clear();
-    view.result_rows.clear();
-    view.cursor = 0;
-
-    let mut param_idx = 1u32;
-    let res: Result<(), u32> = match view.query.clone() {
-        ParsedQuery::CreateTable { name, columns } => {
-            if db.read_only {
-                Err(ERROR_ACCESS_DENIED)
-            } else {
-                db.tables.insert(
-                    name.clone(),
-                    MsiTable {
-                        name,
-                        columns,
-                        rows: Vec::new(),
-                        persistent: true,
-                    },
-                );
-                Ok(())
-            }
-        }
-        ParsedQuery::DropTable { name } => {
-            if db.read_only {
-                Err(ERROR_ACCESS_DENIED)
-            } else if let Some(k) = db.find_table_key(&name) {
-                db.tables.remove(&k);
-                Ok(())
-            } else {
-                Err(ERROR_INVALID_TABLE)
-            }
-        }
-        ParsedQuery::Insert {
-            table,
-            cols,
-            values,
-            ..
-        } => {
-            let Some(k) = db.find_table_key(&table) else {
-                return ERROR_INVALID_TABLE;
-            };
-            let tbl = db.tables.get_mut(&k).unwrap();
-            let mut row = vec![FieldVal::Null; tbl.columns.len()];
-            let evaled: Vec<FieldVal> = values
-                .iter()
-                .map(|v| eval_expr(v, params.as_ref(), &mut param_idx))
-                .collect();
-            if cols.is_empty() {
-                for (i, val) in evaled.into_iter().enumerate() {
-                    if i < row.len() {
-                        row[i] = val;
-                    }
-                }
-            } else {
-                for (cname, val) in cols.iter().zip(evaled.into_iter()) {
-                    if let Some(ci) = tbl.col_index(cname) {
-                        row[ci] = val;
-                    }
-                }
-            }
-            tbl.rows.push(row);
-            Ok(())
-        }
-        ParsedQuery::Select {
-            table,
-            cols,
-            where_conds,
-            order_by,
-        } => {
-            let Some(k) = db.find_table_key(&table) else {
-                return ERROR_INVALID_TABLE;
-            };
-            let tbl = &db.tables[&k];
-            let col_indices: Vec<usize> = if cols.is_empty() || (cols.len() == 1 && cols[0] == "*")
-            {
-                (0..tbl.columns.len()).collect()
-            } else {
-                let mut idxs = Vec::with_capacity(cols.len());
-                for c in &cols {
-                    let Some(ci) = tbl.col_index(c) else {
-                        return ERROR_BAD_QUERY_SYNTAX;
-                    };
-                    idxs.push(ci);
-                }
-                idxs
-            };
-            let mut resolved_conds = Vec::with_capacity(where_conds.len());
-            for wc in &where_conds {
-                let Some(ci) = tbl.col_index(&wc.col) else {
-                    return ERROR_BAD_QUERY_SYNTAX;
-                };
-                let val = eval_expr(&wc.val, params.as_ref(), &mut param_idx);
-                resolved_conds.push((ci, wc.op.clone(), val));
-            }
-            let mut matched: Vec<Vec<FieldVal>> = tbl
-                .rows
-                .iter()
-                .filter(|r| row_matches(tbl, r, &resolved_conds))
-                .cloned()
-                .collect();
-            if let Some(ref ob) = order_by {
-                if let Some(oci) = tbl.col_index(ob) {
-                    matched.sort_by(|a, b| {
-                        let av = a.get(oci).unwrap_or(&FieldVal::Null);
-                        let bv = b.get(oci).unwrap_or(&FieldVal::Null);
-                        field_cmp(av, bv)
-                    });
-                }
-            }
-            view.result_cols = col_indices.iter().map(|&ci| tbl.columns[ci].clone()).collect();
-            view.result_rows = matched
-                .into_iter()
-                .map(|r| {
-                    col_indices
-                        .iter()
-                        .map(|&ci| r.get(ci).cloned().unwrap_or(FieldVal::Null))
-                        .collect()
-                })
-                .collect();
-            Ok(())
-        }
-        ParsedQuery::Update {
-            table,
-            assignments,
-            where_conds,
-        } => {
-            let Some(k) = db.find_table_key(&table) else {
-                return ERROR_INVALID_TABLE;
-            };
-            let tbl = db.tables.get_mut(&k).unwrap();
-            let mut resolved_assign = Vec::with_capacity(assignments.len());
-            for (cname, expr) in &assignments {
-                let Some(ci) = tbl.col_index(cname) else {
-                    return ERROR_BAD_QUERY_SYNTAX;
-                };
-                resolved_assign.push((ci, eval_expr(expr, params.as_ref(), &mut param_idx)));
-            }
-            let mut resolved_conds = Vec::with_capacity(where_conds.len());
-            for wc in &where_conds {
-                let Some(ci) = tbl.col_index(&wc.col) else {
-                    return ERROR_BAD_QUERY_SYNTAX;
-                };
-                resolved_conds.push((
-                    ci,
-                    wc.op.clone(),
-                    eval_expr(&wc.val, params.as_ref(), &mut param_idx),
-                ));
-            }
-            let tbl_ref_cols = tbl.columns.clone();
-            let dummy = MsiTable {
-                name: tbl.name.clone(),
-                columns: tbl_ref_cols,
-                rows: Vec::new(),
-                persistent: tbl.persistent,
-            };
-            for row in &mut tbl.rows {
-                if row_matches(&dummy, row, &resolved_conds) {
-                    for (ci, val) in &resolved_assign {
-                        if *ci < row.len() {
-                            row[*ci] = val.clone();
-                        }
-                    }
-                }
-            }
-            Ok(())
-        }
-        ParsedQuery::Delete { table, where_conds } => {
-            let Some(k) = db.find_table_key(&table) else {
-                return ERROR_INVALID_TABLE;
-            };
-            let tbl = db.tables.get_mut(&k).unwrap();
-            let mut resolved_conds = Vec::with_capacity(where_conds.len());
-            for wc in &where_conds {
-                let Some(ci) = tbl.col_index(&wc.col) else {
-                    return ERROR_BAD_QUERY_SYNTAX;
-                };
-                resolved_conds.push((
-                    ci,
-                    wc.op.clone(),
-                    eval_expr(&wc.val, params.as_ref(), &mut param_idx),
-                ));
-            }
-            let dummy = MsiTable {
-                name: tbl.name.clone(),
-                columns: tbl.columns.clone(),
-                rows: Vec::new(),
-                persistent: tbl.persistent,
-            };
-            tbl.rows.retain(|r| !row_matches(&dummy, r, &resolved_conds));
-            Ok(())
-        }
-    };
-    match res {
-        Ok(()) => {
-            view.executed = true;
-            ERROR_SUCCESS
-        }
-        Err(e) => e,
-    }
+    set_error_record(None);
+    let mut state = msi_state().lock().unwrap_or_else(|e| e.into_inner());
+    view::execute(&mut state, h_view, h_record)
 }
 
 pub unsafe extern "win64" fn MsiViewFetch(
@@ -2243,42 +1731,20 @@ pub unsafe extern "win64" fn MsiViewFetch(
     if ph_record.is_null() {
         return ERROR_INVALID_PARAMETER;
     }
-    std::ptr::write_unaligned(ph_record, 0);
-    let mut st = msi_state().lock().unwrap_or_else(|e| e.into_inner());
-    let next_row = match st.handles.get_mut(&h_view) {
-        Some(MsiObject::View(v)) => {
-            if !v.executed {
-                return ERROR_FUNCTION_FAILED;
-            }
-            if v.cursor >= v.result_rows.len() {
-                return ERROR_NO_MORE_ITEMS;
-            }
-            let r = v.result_rows[v.cursor].clone();
-            v.cursor += 1;
-            r
+    ph_record.write_unaligned(0);
+    let mut state = msi_state().lock().unwrap_or_else(|e| e.into_inner());
+    match view::fetch(&mut state, h_view) {
+        Ok(record) => {
+            ph_record.write_unaligned(record);
+            ERROR_SUCCESS
         }
-        _ => return ERROR_INVALID_HANDLE,
-    };
-    let mut rec = MsiRecord::new(next_row.len() as u32);
-    for (i, val) in next_row.into_iter().enumerate() {
-        rec.fields[i + 1] = val;
+        Err(error) => error,
     }
-    let h = st.alloc(MsiObject::Record(rec));
-    std::ptr::write_unaligned(ph_record, h);
-    ERROR_SUCCESS
 }
 
 pub unsafe extern "win64" fn MsiViewClose(h_view: MSIHANDLE) -> u32 {
-    let mut st = msi_state().lock().unwrap_or_else(|e| e.into_inner());
-    match st.handles.get_mut(&h_view) {
-        Some(MsiObject::View(v)) => {
-            v.executed = false;
-            v.result_rows.clear();
-            v.cursor = 0;
-            ERROR_SUCCESS
-        }
-        _ => ERROR_INVALID_HANDLE,
-    }
+    let mut state = msi_state().lock().unwrap_or_else(|e| e.into_inner());
+    view::close(&mut state, h_view)
 }
 
 pub unsafe extern "win64" fn MsiViewModify(
@@ -2286,52 +1752,9 @@ pub unsafe extern "win64" fn MsiViewModify(
     e_modify_mode: i32,
     h_record: MSIHANDLE,
 ) -> u32 {
-    let mut st = msi_state().lock().unwrap_or_else(|e| e.into_inner());
-    let rec = match st.handles.get(&h_record) {
-        Some(MsiObject::Record(r)) => r.clone(),
-        _ => return ERROR_INVALID_HANDLE,
-    };
-    let Some(MsiObject::View(view)) = st.handles.get_mut(&h_view) else {
-        return ERROR_INVALID_HANDLE;
-    };
-    let table_name = match &view.query {
-        ParsedQuery::Select { table, .. } => table.clone(),
-        _ => return ERROR_FUNCTION_FAILED,
-    };
-    let mut db = view.db.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(k) = db.find_table_key(&table_name) else {
-        return ERROR_INVALID_TABLE;
-    };
-    let tbl = db.tables.get_mut(&k).unwrap();
-    let new_row: Vec<FieldVal> = (0..tbl.columns.len())
-        .map(|i| rec.get((i + 1) as u32).cloned().unwrap_or(FieldVal::Null))
-        .collect();
-    match e_modify_mode {
-        MSIMODIFY_INSERT | MSIMODIFY_INSERT_TEMPORARY | MSIMODIFY_MERGE => {
-            tbl.rows.push(new_row);
-            ERROR_SUCCESS
-        }
-        MSIMODIFY_ASSIGN | MSIMODIFY_REPLACE | MSIMODIFY_UPDATE => {
-            let key_idx = tbl.columns.iter().position(|c| c.is_key).unwrap_or(0);
-            if let Some(existing) = tbl
-                .rows
-                .iter_mut()
-                .find(|r| r.get(key_idx) == new_row.get(key_idx))
-            {
-                *existing = new_row;
-            } else {
-                tbl.rows.push(new_row);
-            }
-            ERROR_SUCCESS
-        }
-        MSIMODIFY_DELETE => {
-            let key_idx = tbl.columns.iter().position(|c| c.is_key).unwrap_or(0);
-            tbl.rows.retain(|r| r.get(key_idx) != new_row.get(key_idx));
-            ERROR_SUCCESS
-        }
-        MSIMODIFY_REFRESH | MSIMODIFY_SEEK => ERROR_SUCCESS,
-        _ => ERROR_INVALID_PARAMETER,
-    }
+    set_error_record(None);
+    let mut state = msi_state().lock().unwrap_or_else(|e| e.into_inner());
+    view::modify(&mut state, h_view, e_modify_mode, h_record)
 }
 
 pub unsafe extern "win64" fn MsiViewGetColumnInfo(
@@ -2339,7 +1762,7 @@ pub unsafe extern "win64" fn MsiViewGetColumnInfo(
     e_column_info: u32,
     ph_record: *mut MSIHANDLE,
 ) -> u32 {
-    if ph_record.is_null() {
+    if ph_record.is_null() || !matches!(e_column_info, MSICOLINFO_NAMES | MSICOLINFO_TYPES) {
         return ERROR_INVALID_PARAMETER;
     }
     std::ptr::write_unaligned(ph_record, 0);
@@ -2348,6 +1771,9 @@ pub unsafe extern "win64" fn MsiViewGetColumnInfo(
         Some(MsiObject::View(v)) => v.result_cols.clone(),
         _ => return ERROR_INVALID_HANDLE,
     };
+    if cols.is_empty() {
+        return ERROR_INVALID_PARAMETER;
+    }
     let mut rec = MsiRecord::new(cols.len() as u32);
     for (i, c) in cols.into_iter().enumerate() {
         let s = if e_column_info == MSICOLINFO_TYPES {
@@ -2366,30 +1792,34 @@ pub unsafe extern "win64" fn MsiViewGetErrorW(
     h_view: MSIHANDLE,
     sz_column_name_buf: LPWSTR,
     pcch_buf: *mut u32,
-) -> u32 {
-    let st = msi_state().lock().unwrap_or_else(|e| e.into_inner());
-    let (code, col) = match st.handles.get(&h_view) {
-        Some(MsiObject::View(v)) => (v.last_error_code, v.last_error_col.clone()),
-        _ => return u32::MAX, // MSIDBERROR_INVALIDARG
-    };
-    drop(st);
-    let _ = write_msi_string_w(&col, sz_column_name_buf, pcch_buf);
-    code
+) -> i32 {
+    if pcch_buf.is_null() || sz_column_name_buf.is_null() {
+        return -3; // MSIDBERROR_INVALIDARG
+    }
+    let mut state = msi_state().lock().unwrap_or_else(|e| e.into_inner());
+    match state.handles.get_mut(&h_view) {
+        Some(MsiObject::View(view)) => {
+            view.error(|name| write_msi_string_w(name, sz_column_name_buf, pcch_buf))
+        }
+        _ => -3,
+    }
 }
 
 pub unsafe extern "win64" fn MsiViewGetErrorA(
     h_view: MSIHANDLE,
     sz_column_name_buf: LPSTR,
     pcch_buf: *mut u32,
-) -> u32 {
-    let st = msi_state().lock().unwrap_or_else(|e| e.into_inner());
-    let (code, col) = match st.handles.get(&h_view) {
-        Some(MsiObject::View(v)) => (v.last_error_code, v.last_error_col.clone()),
-        _ => return u32::MAX,
-    };
-    drop(st);
-    let _ = write_msi_string_a(&col, sz_column_name_buf, pcch_buf);
-    code
+) -> i32 {
+    if pcch_buf.is_null() || sz_column_name_buf.is_null() {
+        return -3; // MSIDBERROR_INVALIDARG
+    }
+    let mut state = msi_state().lock().unwrap_or_else(|e| e.into_inner());
+    match state.handles.get_mut(&h_view) {
+        Some(MsiObject::View(view)) => {
+            view.error(|name| write_msi_string_a(name, sz_column_name_buf, pcch_buf))
+        }
+        _ => -3,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2402,19 +1832,21 @@ pub unsafe extern "win64" fn MsiGetSummaryInformationW(
     ui_update_count: u32,
     ph_summary_info: *mut MSIHANDLE,
 ) -> u32 {
+    set_error_record(None);
     if ph_summary_info.is_null() {
         return ERROR_INVALID_PARAMETER;
     }
     std::ptr::write_unaligned(ph_summary_info, 0);
-    let db_arc = if h_database != 0 {
+    let use_path = !sz_database_path.is_null() && std::ptr::read_unaligned(sz_database_path) != 0;
+    let db_arc = if !use_path && h_database != 0 {
         let st = msi_state().lock().unwrap_or_else(|e| e.into_inner());
         match st.handles.get(&h_database) {
             Some(MsiObject::Database(d)) => Arc::clone(d),
             _ => return ERROR_INVALID_HANDLE,
         }
-    } else if !sz_database_path.is_null() {
+    } else if use_path {
         let path_str = read_wide_z(sz_database_path, 32768);
-        match open_database_inner(
+        match storage::open(
             &path_str,
             if ui_update_count > 0 {
                 MSIDBOPEN_TRANSACT
@@ -2422,6 +1854,7 @@ pub unsafe extern "win64" fn MsiGetSummaryInformationW(
                 MSIDBOPEN_READONLY
             },
             None,
+            true,
         ) {
             Ok(d) => Arc::new(Mutex::new(d)),
             Err(e) => return e,
@@ -2429,12 +1862,20 @@ pub unsafe extern "win64" fn MsiGetSummaryInformationW(
     } else {
         return ERROR_INVALID_PARAMETER;
     };
-    let props = db_arc.lock().unwrap_or_else(|e| e.into_inner()).summary.clone();
+    let props = {
+        let db = db_arc.lock().unwrap_or_else(|e| e.into_inner());
+        if (db.read_only || db.output_copy) && ui_update_count != 0 {
+            return ERROR_ACCESS_DENIED;
+        }
+        db.summary.clone()
+    };
     let mut st = msi_state().lock().unwrap_or_else(|e| e.into_inner());
     let h = st.alloc(MsiObject::SummaryInfo(MsiSummaryInfo {
         db: db_arc,
         props,
         writable: ui_update_count > 0,
+        remaining: ui_update_count,
+        save_on_persist: use_path,
     }));
     std::ptr::write_unaligned(ph_summary_info, h);
     ERROR_SUCCESS
@@ -2446,6 +1887,7 @@ pub unsafe extern "win64" fn MsiGetSummaryInformationA(
     ui_update_count: u32,
     ph_summary_info: *mut MSIHANDLE,
 ) -> u32 {
+    set_error_record(None);
     if sz_database_path.is_null() {
         return MsiGetSummaryInformationW(
             h_database,
@@ -2487,6 +1929,7 @@ pub unsafe extern "win64" fn MsiSummaryInfoGetPropertyW(
     let prop = {
         let st = msi_state().lock().unwrap_or_else(|e| e.into_inner());
         match st.handles.get(&h_summary_info) {
+            Some(MsiObject::SummaryInfo(_)) if ui_property >= 20 => return ERROR_UNKNOWN_PROPERTY,
             Some(MsiObject::SummaryInfo(si)) => si.props.get(&ui_property).cloned(),
             _ => return ERROR_INVALID_HANDLE,
         }
@@ -2500,7 +1943,7 @@ pub unsafe extern "win64" fn MsiSummaryInfoGetPropertyW(
         }
         Some(SummaryProp::Int(v)) => {
             if !pui_data_type.is_null() {
-                std::ptr::write_unaligned(pui_data_type, 3); // VT_I4
+                std::ptr::write_unaligned(pui_data_type, if ui_property == 1 { 2 } else { 3 });
             }
             if !pi_value.is_null() {
                 std::ptr::write_unaligned(pi_value, v);
@@ -2537,6 +1980,7 @@ pub unsafe extern "win64" fn MsiSummaryInfoGetPropertyA(
     let prop = {
         let st = msi_state().lock().unwrap_or_else(|e| e.into_inner());
         match st.handles.get(&h_summary_info) {
+            Some(MsiObject::SummaryInfo(_)) if ui_property >= 20 => return ERROR_UNKNOWN_PROPERTY,
             Some(MsiObject::SummaryInfo(si)) => si.props.get(&ui_property).cloned(),
             _ => return ERROR_INVALID_HANDLE,
         }
@@ -2550,7 +1994,7 @@ pub unsafe extern "win64" fn MsiSummaryInfoGetPropertyA(
         }
         Some(SummaryProp::Int(v)) => {
             if !pui_data_type.is_null() {
-                std::ptr::write_unaligned(pui_data_type, 3);
+                std::ptr::write_unaligned(pui_data_type, if ui_property == 1 { 2 } else { 3 });
             }
             if !pi_value.is_null() {
                 std::ptr::write_unaligned(pi_value, v);
@@ -2587,34 +2031,35 @@ pub unsafe extern "win64" fn MsiSummaryInfoSetPropertyW(
     let Some(MsiObject::SummaryInfo(si)) = st.handles.get_mut(&h_summary_info) else {
         return ERROR_INVALID_HANDLE;
     };
+    // MSI exposes a fixed set of property IDs. Even the W API takes
+    // VT_LPSTR for strings and converts the Unicode argument internally.
+    let prop = match (ui_property, ui_data_type) {
+        (1, 2) => SummaryProp::Int(i32::from(i_value as i16)),
+        (14..=16 | 19, 3) => SummaryProp::Int(i_value),
+        (2..=9 | 18, 30) => {
+            if sz_value.is_null() {
+                return ERROR_INVALID_PARAMETER;
+            }
+            SummaryProp::Str(read_wide_z(sz_value, 65536))
+        }
+        (10..=13, 64) => {
+            if pft_value.is_null() {
+                return ERROR_INVALID_PARAMETER;
+            }
+            SummaryProp::FileTime(std::ptr::read_unaligned(pft_value))
+        }
+        _ => return ERROR_DATATYPE_MISMATCH,
+    };
     if !si.writable {
         return ERROR_FUNCTION_FAILED;
     }
-    match ui_data_type {
-        0 => {
-            si.props.remove(&ui_property);
+    if !si.props.contains_key(&ui_property) {
+        if si.remaining == 0 {
+            return ERROR_FUNCTION_FAILED;
         }
-        2 | 3 => {
-            si.props.insert(ui_property, SummaryProp::Int(i_value));
-        }
-        30 | 31 => {
-            let s = if sz_value.is_null() {
-                String::new()
-            } else {
-                read_wide_z(sz_value, 65536)
-            };
-            si.props.insert(ui_property, SummaryProp::Str(s));
-        }
-        64 => {
-            let ft = if pft_value.is_null() {
-                FILETIME::default()
-            } else {
-                std::ptr::read_unaligned(pft_value)
-            };
-            si.props.insert(ui_property, SummaryProp::FileTime(ft));
-        }
-        _ => return ERROR_DATATYPE_MISMATCH,
+        si.remaining -= 1;
     }
+    si.props.insert(ui_property, prop);
     ERROR_SUCCESS
 }
 
@@ -2626,7 +2071,7 @@ pub unsafe extern "win64" fn MsiSummaryInfoSetPropertyA(
     pft_value: *const FILETIME,
     sz_value: LPCSTR,
 ) -> u32 {
-    if sz_value.is_null() {
+    if sz_value.is_null() || ui_data_type != 30 {
         return MsiSummaryInfoSetPropertyW(
             h_summary_info,
             ui_property,
@@ -2655,8 +2100,18 @@ pub unsafe extern "win64" fn MsiSummaryInfoPersist(h_summary_info: MSIHANDLE) ->
     if !si.writable {
         return ERROR_FUNCTION_FAILED;
     }
-    let mut db = si.db.lock().unwrap_or_else(|e| e.into_inner());
-    db.summary = si.props.clone();
+    let target = Arc::clone(&si.db);
+    let props = si.props.clone();
+    let flush = si.save_on_persist;
+    drop(st);
+    let mut db = target.lock().unwrap_or_else(|e| e.into_inner());
+    let old = std::mem::replace(&mut db.summary, props);
+    if flush {
+        if let Err(e) = storage::commit(&db) {
+            db.summary = old;
+            return e;
+        }
+    }
     ERROR_SUCCESS
 }
 
@@ -2666,13 +2121,17 @@ pub unsafe extern "win64" fn MsiSummaryInfoPersist(h_summary_info: MSIHANDLE) ->
 
 pub unsafe extern "win64" fn MsiOpenPackageExW(
     sz_package_path: LPCWSTR,
-    _dw_options: u32,
+    dw_options: u32,
     ph_product: *mut MSIHANDLE,
 ) -> u32 {
     if sz_package_path.is_null() || ph_product.is_null() {
         return ERROR_INVALID_PARAMETER;
     }
     std::ptr::write_unaligned(ph_product, 0);
+    const MSIOPENPACKAGEFLAGS_IGNOREMACHINESTATE: u32 = 1;
+    if dw_options & !MSIOPENPACKAGEFLAGS_IGNOREMACHINESTATE != 0 {
+        return ERROR_INVALID_PARAMETER;
+    }
     let path_str = read_wide_z(sz_package_path, 32768);
     // `#<handle>` syntax opens a package on an existing database handle.
     let db_arc = if let Some(h_str) = path_str.strip_prefix('#') {
@@ -2690,29 +2149,69 @@ pub unsafe extern "win64" fn MsiOpenPackageExW(
             Err(e) => return e,
         }
     };
+    create_install_session(db_arc, None, dw_options == 0, ph_product)
+}
+
+fn initial_properties(db: &MsiDatabase) -> HashMap<String, String> {
     let mut props = HashMap::new();
     props.insert("VersionMsi".to_string(), "5.00".to_string());
     props.insert("VersionNT".to_string(), "1000".to_string());
     props.insert("VersionNT64".to_string(), "1000".to_string());
-    {
-        let db = db_arc.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(tbl) = db.tables.get("Property") {
-            for row in &tbl.rows {
-                if let (Some(FieldVal::Str(k)), Some(FieldVal::Str(v))) = (row.first(), row.get(1))
-                {
-                    props.insert(k.clone(), v.clone());
-                }
+    if let Some(tbl) = db.tables.get("Property") {
+        for row in &tbl.rows {
+            if let (Some(FieldVal::Str(k)), Some(FieldVal::Str(v))) = (row.first(), row.get(1))
+            {
+                props.insert(k.clone(), v.clone());
             }
         }
     }
+    if let Some(path) = db.path.as_deref().and_then(crate::path::to_win) {
+        props.insert("OriginalDatabase".to_owned(), path.clone());
+        props.insert("Database".to_owned(), path);
+    }
+    // Installed is a runtime property. A row in an untrusted package is not
+    // evidence that the machine has registered that product.
+    props.remove("Installed");
+    props
+}
+
+unsafe fn create_install_session(
+    db_arc: Arc<Mutex<MsiDatabase>>,
+    expected_product: Option<&str>,
+    check_registration: bool,
+    ph_product: *mut MSIHANDLE,
+) -> u32 {
+    let mut props = initial_properties(&db_arc.lock().unwrap_or_else(|e| e.into_inner()));
+    let product_code = props.get("ProductCode");
+    if let Some(expected) = expected_product {
+        if !product_code.is_some_and(|code| code.eq_ignore_ascii_case(expected)) {
+            const ERROR_BAD_CONFIGURATION: u32 = 1610;
+            return ERROR_BAD_CONFIGURATION;
+        }
+    }
+    if check_registration && product_code.is_some_and(|code| {
+        registration::state::product_state(code) == INSTALLSTATE_DEFAULT
+    }) {
+        props.insert("Installed".to_owned(), "1".to_owned());
+    }
+    feature::standard_folders(&mut props);
     let mut st = msi_state().lock().unwrap_or_else(|e| e.into_inner());
+    let ui_level = st.ui_level;
+    props.insert("UILevel".to_owned(), (ui_level & 7).to_string());
+    let log = st.log.clone();
     let h = st.alloc(MsiObject::Install(MsiInstall {
+        log: log.clone(),
+        ui_level,
         db: db_arc,
         properties: props,
         modes: HashMap::new(),
         feature_attrs: HashMap::new(),
-        language: 1033,
+        feature_plan: Default::default(),
     }));
+    drop(st);
+    if let Some(log) = log {
+        log.opened(h, ui_level);
+    }
     std::ptr::write_unaligned(ph_product, h);
     ERROR_SUCCESS
 }
@@ -2755,26 +2254,24 @@ pub unsafe extern "win64" fn MsiOpenProductW(
     if !is_valid_guid_braced(&prod) {
         return ERROR_INVALID_PARAMETER;
     }
-    let st = msi_state().lock().unwrap_or_else(|e| e.into_inner());
-    if !st.products.contains_key(&prod.to_ascii_uppercase()) {
+    let props = match registration::product::open_product(&prod) {
+        Ok(props) => props,
+        Err(error) => return error,
+    };
+    let Some(cached) = props.get("LocalPackage").or_else(|| props.get("ManagedLocalPackage")) else {
         return ERROR_UNKNOWN_PRODUCT;
+    };
+    // Resolve the Installer cache exclusively through guest drive mappings.
+    // Never treat a registry value as a POSIX path or a #database handle.
+    if !registration::filelist::valid_cache_path(cached) {
+        return ERROR_INSTALL_PACKAGE_OPEN_FAILED;
     }
-    drop(st);
-    let mut st = msi_state().lock().unwrap_or_else(|e| e.into_inner());
-    let props = st
-        .products
-        .get(&prod.to_ascii_uppercase())
-        .map(|p| p.properties.clone())
-        .unwrap_or_default();
-    let h = st.alloc(MsiObject::Install(MsiInstall {
-        db: Arc::new(Mutex::new(MsiDatabase::new(None, true))),
-        properties: props,
-        modes: HashMap::new(),
-        feature_attrs: HashMap::new(),
-        language: 1033,
-    }));
-    std::ptr::write_unaligned(ph_product, h);
-    ERROR_SUCCESS
+    let db = match open_database_inner(cached, MSIDBOPEN_READONLY, None) {
+        Ok(db) => db,
+        Err(ERROR_OPEN_FAILED) => return ERROR_UNKNOWN_PRODUCT,
+        Err(error) => return error,
+    };
+    create_install_session(Arc::new(Mutex::new(db)), Some(&prod), true, ph_product)
 }
 
 pub unsafe extern "win64" fn MsiOpenProductA(
@@ -2879,10 +2376,11 @@ pub unsafe extern "win64" fn MsiSetPropertyW(
             ERROR_SUCCESS
         }
         Some(MsiObject::Database(db)) => {
-            db.lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .set_property(&name, value.as_deref());
-            ERROR_SUCCESS
+            let mut db = db.lock().unwrap_or_else(|e| e.into_inner());
+            if db.read_only {
+                return ERROR_ACCESS_DENIED;
+            }
+            db.set_property(&name, value.as_deref())
         }
         _ => ERROR_INVALID_HANDLE,
     }
@@ -2905,13 +2403,28 @@ pub unsafe extern "win64" fn MsiSetPropertyA(
     }
 }
 
+// Read the persisted Property row, independent of the session overrides
+// applied by MsiSetProperty. See Wine 12.0-rc2 dlls/msi/msi.c.
+fn product_property(h_product: MSIHANDLE, property: Option<String>) -> Result<String, u32> {
+    let name = property.ok_or(ERROR_INVALID_PARAMETER)?;
+    let state = msi_state().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(MsiObject::Install(inst)) = state.handles.get(&h_product) else {
+        return Err(ERROR_INVALID_HANDLE);
+    };
+    let db = inst.db.lock().unwrap_or_else(|e| e.into_inner());
+    Ok(db.get_property(&name).unwrap_or_default())
+}
+
 pub unsafe extern "win64" fn MsiGetProductPropertyW(
     h_product: MSIHANDLE,
     sz_property: LPCWSTR,
     lp_value_buf: LPWSTR,
     pcch_value_buf: *mut u32,
 ) -> u32 {
-    MsiGetPropertyW(h_product, sz_property, lp_value_buf, pcch_value_buf)
+    match product_property(h_product, crate::strings::from_wide_opt(sz_property)) {
+        Ok(value) => write_msi_string_w(&value, lp_value_buf, pcch_value_buf),
+        Err(e) => e,
+    }
 }
 
 pub unsafe extern "win64" fn MsiGetProductPropertyA(
@@ -2920,14 +2433,18 @@ pub unsafe extern "win64" fn MsiGetProductPropertyA(
     lp_value_buf: LPSTR,
     pcch_value_buf: *mut u32,
 ) -> u32 {
-    MsiGetPropertyA(h_product, sz_property, lp_value_buf, pcch_value_buf)
+    match product_property(h_product, crate::strings::from_ansi_opt(sz_property)) {
+        Ok(value) => write_msi_string_a(&value, lp_value_buf, pcch_value_buf),
+        Err(e) => e,
+    }
 }
 
 pub unsafe extern "win64" fn MsiGetLanguage(h_install: MSIHANDLE) -> u16 {
     let st = msi_state().lock().unwrap_or_else(|e| e.into_inner());
     match st.handles.get(&h_install) {
-        Some(MsiObject::Install(inst)) => inst.language,
-        _ => 0,
+        Some(MsiObject::Install(inst)) => inst.properties.get("ProductLanguage")
+            .and_then(|value| value.parse::<u16>().ok()).unwrap_or(0),
+        _ => ERROR_INVALID_HANDLE as u16,
     }
 }
 
@@ -2935,7 +2452,13 @@ pub unsafe extern "win64" fn MsiGetMode(h_install: MSIHANDLE, e_run_mode: i32) -
     let st = msi_state().lock().unwrap_or_else(|e| e.into_inner());
     match st.handles.get(&h_install) {
         Some(MsiObject::Install(inst)) => {
-            i32::from(inst.modes.get(&e_run_mode).copied().unwrap_or(false))
+            let active = match e_run_mode {
+                2 => inst.properties.get("Installed").is_some_and(|v| v.parse::<i32>().is_ok_and(|n| n != 0)),
+                4 => inst.log.is_some(),
+                6 | 7 => inst.modes.get(&e_run_mode).copied().unwrap_or(false),
+                _ => false,
+            };
+            i32::from(active)
         }
         _ => FALSE,
     }
@@ -2949,6 +2472,11 @@ pub unsafe extern "win64" fn MsiSetMode(
     let mut st = msi_state().lock().unwrap_or_else(|e| e.into_inner());
     match st.handles.get_mut(&h_install) {
         Some(MsiObject::Install(inst)) => {
+            // Only the in-session reboot flags are writable. Neither flag
+            // requests any power change from the host.
+            if !matches!(e_run_mode, 6 | 7) {
+                return ERROR_ACCESS_DENIED;
+            }
             inst.modes.insert(e_run_mode, f_state != 0);
             ERROR_SUCCESS
         }
@@ -2960,55 +2488,14 @@ pub unsafe extern "win64" fn MsiEvaluateConditionW(
     h_install: MSIHANDLE,
     sz_condition: LPCWSTR,
 ) -> i32 {
-    if sz_condition.is_null() {
-        return MSICONDITION_NONE;
-    }
-    let cond = read_wide_z(sz_condition, 4096);
-    let trimmed = cond.trim();
-    if trimmed.is_empty() {
-        return MSICONDITION_NONE;
-    }
-    let st = msi_state().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(MsiObject::Install(inst)) = st.handles.get(&h_install) else {
-        return MSICONDITION_ERROR;
-    };
-    if let Ok(n) = trimmed.parse::<i32>() {
-        return if n != 0 { MSICONDITION_TRUE } else { MSICONDITION_FALSE };
-    }
-    if let Some(rest) = trimmed.strip_prefix("NOT ").or_else(|| trimmed.strip_prefix("not ")) {
-        let name = rest.trim();
-        let present = inst.properties.get(name).is_some_and(|v| !v.is_empty());
-        return if !present { MSICONDITION_TRUE } else { MSICONDITION_FALSE };
-    }
-    if let Some((lhs, rhs)) = trimmed.split_once('=') {
-        let lval = inst
-            .properties
-            .get(lhs.trim())
-            .cloned()
-            .unwrap_or_default();
-        let rval = rhs.trim().trim_matches('"');
-        return if lval == rval {
-            MSICONDITION_TRUE
-        } else {
-            MSICONDITION_FALSE
-        };
-    }
-    if inst.properties.get(trimmed).is_some_and(|v| !v.is_empty()) {
-        MSICONDITION_TRUE
-    } else {
-        MSICONDITION_FALSE
-    }
+    condition::evaluate_handle(h_install, &crate::strings::from_wide(sz_condition))
 }
 
 pub unsafe extern "win64" fn MsiEvaluateConditionA(
     h_install: MSIHANDLE,
     sz_condition: LPCSTR,
 ) -> i32 {
-    if sz_condition.is_null() {
-        return MSICONDITION_NONE;
-    }
-    let w = to_wide_z(&read_ansi_z(sz_condition, 4096));
-    MsiEvaluateConditionW(h_install, w.as_ptr())
+    condition::evaluate_handle(h_install, &crate::strings::from_ansi(sz_condition))
 }
 
 // ---------------------------------------------------------------------------
@@ -3026,9 +2513,7 @@ pub unsafe extern "win64" fn MsiQueryProductStateW(sz_product: LPCWSTR) -> INSTA
     if !is_valid_guid_braced(&prod) {
         return INSTALLSTATE_UNKNOWN;
     }
-    let state = msi_state().lock().unwrap_or_else(|e| e.into_inner())
-        .products.get(&prod.to_ascii_uppercase()).map(|p| p.state);
-    state.unwrap_or_else(|| registration::state::product_state(&prod))
+    registration::state::product_state(&prod)
 }
 
 pub unsafe extern "win64" fn MsiQueryProductStateA(sz_product: LPCSTR) -> INSTALLSTATE {
@@ -3039,41 +2524,39 @@ pub unsafe extern "win64" fn MsiQueryProductStateA(sz_product: LPCSTR) -> INSTAL
     MsiQueryProductStateW(w.as_ptr())
 }
 
+fn registered_product_at(
+    filter: Option<String>,
+    user: Option<String>,
+    contexts: u32,
+    index: u32,
+) -> Result<(String, u32, String), u32> {
+    let list = registration::product::products(filter.as_deref(), user.as_deref(), contexts)?;
+    list.into_iter().nth(index as usize).ok_or(ERROR_NO_MORE_ITEMS)
+}
+
 pub unsafe extern "win64" fn MsiEnumProductsW(i_product_index: u32, lp_product_buf: LPWSTR) -> u32 {
     if lp_product_buf.is_null() {
         return ERROR_INVALID_PARAMETER;
     }
-    let st = msi_state().lock().unwrap_or_else(|e| e.into_inner());
-    let mut keys: Vec<&String> = st.products.keys().collect();
-    keys.sort();
-    let Some(code) = keys.get(i_product_index as usize) else {
-        return ERROR_NO_MORE_ITEMS;
-    };
-    let s = st.products[*code].product_code.clone();
-    drop(st);
-    write_wide_z(lp_product_buf, 39, &s);
-    ERROR_SUCCESS
+    MsiEnumProductsExW(
+        std::ptr::null(), std::ptr::null(), 7, i_product_index, lp_product_buf,
+        std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(),
+    )
 }
 
 pub unsafe extern "win64" fn MsiEnumProductsA(i_product_index: u32, lp_product_buf: LPSTR) -> u32 {
     if lp_product_buf.is_null() {
         return ERROR_INVALID_PARAMETER;
     }
-    let st = msi_state().lock().unwrap_or_else(|e| e.into_inner());
-    let mut keys: Vec<&String> = st.products.keys().collect();
-    keys.sort();
-    let Some(code) = keys.get(i_product_index as usize) else {
-        return ERROR_NO_MORE_ITEMS;
-    };
-    let s = st.products[*code].product_code.clone();
-    drop(st);
-    write_ansi_z(lp_product_buf, 39, &s);
-    ERROR_SUCCESS
+    MsiEnumProductsExA(
+        std::ptr::null(), std::ptr::null(), 7, i_product_index, lp_product_buf,
+        std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(),
+    )
 }
 
 pub unsafe extern "win64" fn MsiEnumProductsExW(
     sz_product_code: LPCWSTR,
-    _sz_user_sid: LPCWSTR,
+    sz_user_sid: LPCWSTR,
     dw_context: u32,
     dw_index: u32,
     sz_installed_product_code: LPWSTR,
@@ -3081,36 +2564,24 @@ pub unsafe extern "win64" fn MsiEnumProductsExW(
     sz_sid: LPWSTR,
     pcch_sid: *mut u32,
 ) -> u32 {
-    if dw_context == 0 {
+    if !sz_sid.is_null() && pcch_sid.is_null() {
         return ERROR_INVALID_PARAMETER;
     }
-    let filter = if sz_product_code.is_null() {
-        None
-    } else {
-        Some(read_wide_z(sz_product_code, 128).to_ascii_uppercase())
-    };
-    let st = msi_state().lock().unwrap_or_else(|e| e.into_inner());
-    let mut list: Vec<String> = st
-        .products
-        .values()
-        .filter(|p| filter.as_ref().map_or(true, |f| p.product_code.eq_ignore_ascii_case(f)))
-        .map(|p| p.product_code.clone())
-        .collect();
-    list.sort();
-    drop(st);
-    let Some(code) = list.get(dw_index as usize) else {
-        return ERROR_NO_MORE_ITEMS;
+    let (product, context, sid) = match registered_product_at(
+        crate::strings::from_wide_opt(sz_product_code),
+        crate::strings::from_wide_opt(sz_user_sid),
+        dw_context, dw_index,
+    ) {
+        Ok(item) => item,
+        Err(error) => return error,
     };
     if !sz_installed_product_code.is_null() {
-        write_wide_z(sz_installed_product_code, 39, code);
+        write_wide_z(sz_installed_product_code, 39, &product);
     }
     if !pdw_installed_context.is_null() {
-        std::ptr::write_unaligned(pdw_installed_context, 4); // MSIINSTALLCONTEXT_MACHINE
+        std::ptr::write_unaligned(pdw_installed_context, context);
     }
-    if !sz_sid.is_null() && !pcch_sid.is_null() {
-        let _ = write_msi_string_w("", sz_sid, pcch_sid);
-    }
-    ERROR_SUCCESS
+    write_msi_string_w(&sid, sz_sid, pcch_sid)
 }
 
 pub unsafe extern "win64" fn MsiEnumProductsExA(
@@ -3123,27 +2594,24 @@ pub unsafe extern "win64" fn MsiEnumProductsExA(
     sz_sid: LPSTR,
     pcch_sid: *mut u32,
 ) -> u32 {
-    let wp = (!sz_product_code.is_null()).then(|| to_wide_z(&read_ansi_z(sz_product_code, 128)));
-    let ws = (!sz_user_sid.is_null()).then(|| to_wide_z(&read_ansi_z(sz_user_sid, 256)));
-    let mut code_w = [0u16; 40];
-    let rc = MsiEnumProductsExW(
-        wp.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
-        ws.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
-        dw_context,
-        dw_index,
-        code_w.as_mut_ptr(),
-        pdw_installed_context,
-        std::ptr::null_mut(),
-        std::ptr::null_mut(),
-    );
-    if rc == ERROR_SUCCESS && !sz_installed_product_code.is_null() {
-        let s = read_wide_z(code_w.as_ptr(), 40);
-        write_ansi_z(sz_installed_product_code, 39, &s);
+    if !sz_sid.is_null() && pcch_sid.is_null() {
+        return ERROR_INVALID_PARAMETER;
     }
-    if rc == ERROR_SUCCESS && !sz_sid.is_null() && !pcch_sid.is_null() {
-        let _ = write_msi_string_a("", sz_sid, pcch_sid);
+    let (product, context, sid) = match registered_product_at(
+        crate::strings::from_ansi_opt(sz_product_code),
+        crate::strings::from_ansi_opt(sz_user_sid),
+        dw_context, dw_index,
+    ) {
+        Ok(item) => item,
+        Err(error) => return error,
+    };
+    if !sz_installed_product_code.is_null() {
+        write_ansi_z(sz_installed_product_code, 39, &product);
     }
-    rc
+    if !pdw_installed_context.is_null() {
+        std::ptr::write_unaligned(pdw_installed_context, context);
+    }
+    write_msi_string_a(&sid, sz_sid, pcch_sid)
 }
 
 pub unsafe extern "win64" fn MsiEnumRelatedProductsW(
@@ -3159,15 +2627,10 @@ pub unsafe extern "win64" fn MsiEnumRelatedProductsW(
     if !is_valid_guid_braced(&up) {
         return ERROR_INVALID_PARAMETER;
     }
-    let st = msi_state().lock().unwrap_or_else(|e| e.into_inner());
-    let mut matches: Vec<String> = st
-        .products
-        .values()
-        .filter(|p| p.upgrade_code.eq_ignore_ascii_case(&up))
-        .map(|p| p.product_code.clone())
-        .collect();
-    matches.sort();
-    drop(st);
+    let matches = match registration::product::related_products(&up) {
+        Ok(registered) => registered,
+        Err(error) => return error,
+    };
     let Some(code) = matches.get(i_product_index as usize) else {
         return ERROR_NO_MORE_ITEMS;
     };
@@ -3194,86 +2657,103 @@ pub unsafe extern "win64" fn MsiEnumRelatedProductsA(
     rc
 }
 
+fn installed_property(
+    product: Option<String>,
+    user: Option<String>,
+    context: Option<u32>,
+    property: Option<String>,
+) -> Result<String, u32> {
+    let (Some(product), Some(property)) = (product, property) else {
+        return Err(ERROR_INVALID_PARAMETER);
+    };
+    if !is_valid_guid_braced(&product) || (context.is_some() && property.is_empty()) {
+        return Err(ERROR_INVALID_PARAMETER);
+    }
+    registration::product::property(&product, user.as_deref(), context, &property)
+}
+
 pub unsafe extern "win64" fn MsiGetProductInfoW(
     sz_product: LPCWSTR,
-    sz_attribute: LPCWSTR,
-    lp_value_buf: LPWSTR,
-    pcch_value_buf: *mut u32,
+    sz_property: LPCWSTR,
+    sz_value: LPWSTR,
+    pcch_value: *mut u32,
 ) -> u32 {
-    if sz_product.is_null() || sz_attribute.is_null() {
+    if !sz_value.is_null() && pcch_value.is_null() {
         return ERROR_INVALID_PARAMETER;
     }
-    let prod = read_wide_z(sz_product, 128);
-    let attr = read_wide_z(sz_attribute, 256);
-    if !is_valid_guid_braced(&prod) {
-        return ERROR_INVALID_PARAMETER;
+    match installed_property(
+        crate::strings::from_wide_opt(sz_product),
+        None,
+        None,
+        crate::strings::from_wide_opt(sz_property),
+    ) {
+        Ok(value) => write_msi_string_w(&value, sz_value, pcch_value),
+        Err(error) => error,
     }
-    let val = {
-        let st = msi_state().lock().unwrap_or_else(|e| e.into_inner());
-        let Some(p) = st.products.get(&prod.to_ascii_uppercase()) else {
-            return ERROR_UNKNOWN_PRODUCT;
-        };
-        let Some(v) = p.properties.get(&attr) else {
-            return ERROR_UNKNOWN_PROPERTY;
-        };
-        v.clone()
-    };
-    write_msi_string_w(&val, lp_value_buf, pcch_value_buf)
 }
 
 pub unsafe extern "win64" fn MsiGetProductInfoA(
     sz_product: LPCSTR,
-    sz_attribute: LPCSTR,
-    lp_value_buf: LPSTR,
-    pcch_value_buf: *mut u32,
+    sz_property: LPCSTR,
+    sz_value: LPSTR,
+    pcch_value: *mut u32,
 ) -> u32 {
-    if sz_product.is_null() || sz_attribute.is_null() {
+    if !sz_value.is_null() && pcch_value.is_null() {
         return ERROR_INVALID_PARAMETER;
     }
-    let prod = read_ansi_z(sz_product, 128);
-    let attr = read_ansi_z(sz_attribute, 256);
-    if !is_valid_guid_braced(&prod) {
-        return ERROR_INVALID_PARAMETER;
+    match installed_property(
+        crate::strings::from_ansi_opt(sz_product),
+        None,
+        None,
+        crate::strings::from_ansi_opt(sz_property),
+    ) {
+        Ok(value) => write_msi_string_a(&value, sz_value, pcch_value),
+        Err(error) => error,
     }
-    let val = {
-        let st = msi_state().lock().unwrap_or_else(|e| e.into_inner());
-        let Some(p) = st.products.get(&prod.to_ascii_uppercase()) else {
-            return ERROR_UNKNOWN_PRODUCT;
-        };
-        let Some(v) = p.properties.get(&attr) else {
-            return ERROR_UNKNOWN_PROPERTY;
-        };
-        v.clone()
-    };
-    write_msi_string_a(&val, lp_value_buf, pcch_value_buf)
 }
 
 pub unsafe extern "win64" fn MsiGetProductInfoExW(
-    sz_product_code: LPCWSTR,
-    _sz_user_sid: LPCWSTR,
+    sz_product: LPCWSTR,
+    sz_user_sid: LPCWSTR,
     dw_context: u32,
     sz_property: LPCWSTR,
     sz_value: LPWSTR,
     pcch_value: *mut u32,
 ) -> u32 {
-    if dw_context == 0 {
+    if !sz_value.is_null() && pcch_value.is_null() {
         return ERROR_INVALID_PARAMETER;
     }
-    MsiGetProductInfoW(sz_product_code, sz_property, sz_value, pcch_value)
+    match installed_property(
+        crate::strings::from_wide_opt(sz_product),
+        crate::strings::from_wide_opt(sz_user_sid),
+        Some(dw_context),
+        crate::strings::from_wide_opt(sz_property),
+    ) {
+        Ok(value) => write_msi_string_w(&value, sz_value, pcch_value),
+        Err(error) => error,
+    }
 }
 
 pub unsafe extern "win64" fn MsiGetProductInfoExA(
-    sz_product_code: LPCSTR,
-    _sz_user_sid: LPCSTR,
+    sz_product: LPCSTR,
+    sz_user_sid: LPCSTR,
     dw_context: u32,
     sz_property: LPCSTR,
     sz_value: LPSTR,
     pcch_value: *mut u32,
 ) -> u32 {
-    if dw_context == 0 {
+    if !sz_value.is_null() && pcch_value.is_null() {
         return ERROR_INVALID_PARAMETER;
     }
-    MsiGetProductInfoA(sz_product_code, sz_property, sz_value, pcch_value)
+    match installed_property(
+        crate::strings::from_ansi_opt(sz_product),
+        crate::strings::from_ansi_opt(sz_user_sid),
+        Some(dw_context),
+        crate::strings::from_ansi_opt(sz_property),
+    ) {
+        Ok(value) => write_msi_string_a(&value, sz_value, pcch_value),
+        Err(error) => error,
+    }
 }
 
 pub unsafe extern "win64" fn MsiGetComponentPathW(
@@ -3366,158 +2846,6 @@ pub unsafe extern "win64" fn MsiLocateComponentA(
         ERROR_INVALID_PARAMETER => INSTALLSTATE_INVALIDARG,
         _ => INSTALLSTATE_UNKNOWN,
     }
-}
-
-pub unsafe extern "win64" fn MsiEnumComponentsW(
-    i_component_index: u32,
-    lp_component_buf: LPWSTR,
-) -> u32 {
-    if lp_component_buf.is_null() {
-        return ERROR_INVALID_PARAMETER;
-    }
-    let st = msi_state().lock().unwrap_or_else(|e| e.into_inner());
-    let mut comps: Vec<String> = st
-        .products
-        .values()
-        .flat_map(|p| p.components.keys().cloned())
-        .collect();
-    comps.sort();
-    comps.dedup();
-    drop(st);
-    let Some(c) = comps.get(i_component_index as usize) else {
-        return ERROR_NO_MORE_ITEMS;
-    };
-    write_wide_z(lp_component_buf, 39, c);
-    ERROR_SUCCESS
-}
-
-pub unsafe extern "win64" fn MsiEnumComponentsA(
-    i_component_index: u32,
-    lp_component_buf: LPSTR,
-) -> u32 {
-    if lp_component_buf.is_null() {
-        return ERROR_INVALID_PARAMETER;
-    }
-    let mut w = [0u16; 40];
-    let rc = MsiEnumComponentsW(i_component_index, w.as_mut_ptr());
-    if rc == ERROR_SUCCESS {
-        write_ansi_z(lp_component_buf, 39, &read_wide_z(w.as_ptr(), 40));
-    }
-    rc
-}
-
-pub unsafe extern "win64" fn MsiEnumComponentsExW(
-    _sz_user_sid: LPCWSTR,
-    _dw_context: u32,
-    dw_index: u32,
-    sz_installed_component_code: LPWSTR,
-    pdw_installed_context: *mut u32,
-    _sz_sid: LPWSTR,
-    _pcch_sid: *mut u32,
-) -> u32 {
-    let rc = MsiEnumComponentsW(dw_index, sz_installed_component_code);
-    if rc == ERROR_SUCCESS && !pdw_installed_context.is_null() {
-        std::ptr::write_unaligned(pdw_installed_context, 4);
-    }
-    rc
-}
-
-pub unsafe extern "win64" fn MsiEnumComponentsExA(
-    _sz_user_sid: LPCSTR,
-    _dw_context: u32,
-    dw_index: u32,
-    sz_installed_component_code: LPSTR,
-    pdw_installed_context: *mut u32,
-    _sz_sid: LPSTR,
-    _pcch_sid: *mut u32,
-) -> u32 {
-    let rc = MsiEnumComponentsA(dw_index, sz_installed_component_code);
-    if rc == ERROR_SUCCESS && !pdw_installed_context.is_null() {
-        std::ptr::write_unaligned(pdw_installed_context, 4);
-    }
-    rc
-}
-
-pub unsafe extern "win64" fn MsiEnumClientsW(
-    sz_component: LPCWSTR,
-    i_product_index: u32,
-    lp_product_buf: LPWSTR,
-) -> u32 {
-    if sz_component.is_null() || lp_product_buf.is_null() {
-        return ERROR_INVALID_PARAMETER;
-    }
-    let comp = read_wide_z(sz_component, 128);
-    if !is_valid_guid_braced(&comp) {
-        return ERROR_INVALID_PARAMETER;
-    }
-    let st = msi_state().lock().unwrap_or_else(|e| e.into_inner());
-    let mut clients: Vec<String> = st
-        .products
-        .values()
-        .filter(|p| p.components.keys().any(|k| k.eq_ignore_ascii_case(&comp)))
-        .map(|p| p.product_code.clone())
-        .collect();
-    clients.sort();
-    drop(st);
-    if clients.is_empty() {
-        return ERROR_UNKNOWN_COMPONENT;
-    }
-    let Some(c) = clients.get(i_product_index as usize) else {
-        return ERROR_NO_MORE_ITEMS;
-    };
-    write_wide_z(lp_product_buf, 39, c);
-    ERROR_SUCCESS
-}
-
-pub unsafe extern "win64" fn MsiEnumClientsA(
-    sz_component: LPCSTR,
-    i_product_index: u32,
-    lp_product_buf: LPSTR,
-) -> u32 {
-    if sz_component.is_null() || lp_product_buf.is_null() {
-        return ERROR_INVALID_PARAMETER;
-    }
-    let wc = to_wide_z(&read_ansi_z(sz_component, 128));
-    let mut w = [0u16; 40];
-    let rc = MsiEnumClientsW(wc.as_ptr(), i_product_index, w.as_mut_ptr());
-    if rc == ERROR_SUCCESS {
-        write_ansi_z(lp_product_buf, 39, &read_wide_z(w.as_ptr(), 40));
-    }
-    rc
-}
-
-pub unsafe extern "win64" fn MsiEnumClientsExW(
-    sz_component: LPCWSTR,
-    _sz_user_sid: LPCWSTR,
-    _dw_context: u32,
-    dw_product_index: u32,
-    sz_product_buf: LPWSTR,
-    pdw_installed_context: *mut u32,
-    _sz_sid: LPWSTR,
-    _pcch_sid: *mut u32,
-) -> u32 {
-    let rc = MsiEnumClientsW(sz_component, dw_product_index, sz_product_buf);
-    if rc == ERROR_SUCCESS && !pdw_installed_context.is_null() {
-        std::ptr::write_unaligned(pdw_installed_context, 4);
-    }
-    rc
-}
-
-pub unsafe extern "win64" fn MsiEnumClientsExA(
-    sz_component: LPCSTR,
-    _sz_user_sid: LPCSTR,
-    _dw_context: u32,
-    dw_product_index: u32,
-    sz_product_buf: LPSTR,
-    pdw_installed_context: *mut u32,
-    _sz_sid: LPSTR,
-    _pcch_sid: *mut u32,
-) -> u32 {
-    let rc = MsiEnumClientsA(sz_component, dw_product_index, sz_product_buf);
-    if rc == ERROR_SUCCESS && !pdw_installed_context.is_null() {
-        std::ptr::write_unaligned(pdw_installed_context, 4);
-    }
-    rc
 }
 
 pub unsafe extern "win64" fn MsiEnumFeaturesW(
@@ -3644,41 +2972,50 @@ pub unsafe extern "win64" fn MsiSetInternalUI(
     dw_ui_level: INSTALLUILEVEL,
     ph_wnd: *mut HWND,
 ) -> INSTALLUILEVEL {
+    // The low bits encode the level. Reject unknown options before reading
+    // or modifying either the owner or the process UI state.
+    const UI_FLAGS: u32 = 0x20 | 0x40 | 0x80 | 0x100 | 0x200;
+    if dw_ui_level & !(7 | UI_FLAGS) != 0 || dw_ui_level & 7 > INSTALLUILEVEL_FULL {
+        return INSTALLUILEVEL_NOCHANGE;
+    }
     let mut st = msi_state().lock().unwrap_or_else(|e| e.into_inner());
     let prev = st.ui_level;
     if dw_ui_level != INSTALLUILEVEL_NOCHANGE {
         st.ui_level = dw_ui_level;
     }
     if !ph_wnd.is_null() {
-        std::ptr::write_unaligned(ph_wnd, std::ptr::null_mut());
+        let owner = ph_wnd.read_unaligned();
+        ph_wnd.write_unaligned(st.ui_owner as HWND);
+        st.ui_owner = owner as usize;
     }
     prev
 }
 
 pub unsafe extern "win64" fn MsiSetExternalUIW(
-    _pui_handler: usize,
-    _dw_message_filter: u32,
-    _pv_context: LPVOID,
+    pui_handler: usize,
+    dw_message_filter: u32,
+    pv_context: LPVOID,
 ) -> usize {
-    0
+    ui::Handler::register(pui_handler, dw_message_filter, pv_context, true, false)
 }
 
 pub unsafe extern "win64" fn MsiSetExternalUIA(
-    _pui_handler: usize,
-    _dw_message_filter: u32,
-    _pv_context: LPVOID,
+    pui_handler: usize,
+    dw_message_filter: u32,
+    pv_context: LPVOID,
 ) -> usize {
-    0
+    ui::Handler::register(pui_handler, dw_message_filter, pv_context, false, false)
 }
 
 pub unsafe extern "win64" fn MsiSetExternalUIRecord(
-    _pui_handler: usize,
-    _dw_message_filter: u32,
-    _pv_context: LPVOID,
+    pui_handler: usize,
+    dw_message_filter: u32,
+    pv_context: LPVOID,
     ppui_prev_handler: *mut usize,
 ) -> u32 {
+    let prev = ui::Handler::register(pui_handler, dw_message_filter, pv_context, false, true);
     if !ppui_prev_handler.is_null() {
-        std::ptr::write_unaligned(ppui_prev_handler, 0);
+        ppui_prev_handler.write_unaligned(prev);
     }
     ERROR_SUCCESS
 }
@@ -3686,17 +3023,13 @@ pub unsafe extern "win64" fn MsiSetExternalUIRecord(
 pub unsafe extern "win64" fn MsiEnableLogW(
     dw_log_mode: u32,
     sz_log_file: LPCWSTR,
-    _dw_log_attributes: u32,
+    dw_log_attributes: u32,
 ) -> u32 {
-    let mut st = msi_state().lock().unwrap_or_else(|e| e.into_inner());
-    st.log_mode = dw_log_mode;
-    st.log_file = if sz_log_file.is_null() {
-        None
-    } else {
-        let s = read_wide_z(sz_log_file, 32768);
-        if s.is_empty() { None } else { Some(s) }
-    };
-    ERROR_SUCCESS
+    logging::enable(
+        dw_log_mode,
+        crate::strings::read_wide_z_opt(sz_log_file, 32768),
+        dw_log_attributes,
+    )
 }
 
 pub unsafe extern "win64" fn MsiEnableLogA(
@@ -3723,30 +3056,18 @@ pub unsafe extern "win64" fn MsiGetFileHashW(
     if path_str.is_empty() {
         return ERROR_PATH_NOT_FOUND;
     }
-    let mut info = std::ptr::read_unaligned(p_hash);
-    if (info.dwFileHashInfoSize as usize) < std::mem::size_of::<MSIFILEHASHINFO>() {
+    let size = p_hash.cast::<u32>().read_unaligned();
+    if (size as usize) < std::mem::size_of::<MSIFILEHASHINFO>() {
         return ERROR_INVALID_PARAMETER;
     }
-    let host_path = resolve_path(&path_str);
-    let data = match std::fs::read(&host_path) {
-        Ok(d) => d,
-        Err(_) => return ERROR_FILE_NOT_FOUND,
+    let Some(file) = storage::Location::open(&path_str, false).and_then(|loc| loc.read_file()) else {
+        return ERROR_FILE_NOT_FOUND;
     };
-    if data.is_empty() {
-        // Per Windows Installer / Wine spec: empty file -> all-zero hash.
-        info.dwData = [0, 0, 0, 0];
-    } else {
-        let digest = md5_digest(&data);
-        for i in 0..4 {
-            info.dwData[i] = u32::from_le_bytes([
-                digest[4 * i],
-                digest[4 * i + 1],
-                digest[4 * i + 2],
-                digest[4 * i + 3],
-            ]);
-        }
-    }
-    std::ptr::write_unaligned(p_hash, info);
+    let data = match installer_file_hash(file) {
+        Ok(data) => data,
+        Err(_) => return ERROR_FUNCTION_FAILED,
+    };
+    p_hash.write_unaligned(MSIFILEHASHINFO { dwFileHashInfoSize: size, dwData: data });
     ERROR_SUCCESS
 }
 
@@ -3775,77 +3096,19 @@ pub unsafe extern "win64" fn MsiGetFileVersionW(
     {
         return ERROR_INVALID_PARAMETER;
     }
-    let path_str = read_wide_z(sz_file_path, 32768);
-    let host_path = resolve_path(&path_str);
-    if !host_path.exists() {
+    let path = read_wide_z(sz_file_path, 32768);
+    let Some(file) = storage::Location::open(&path, false).and_then(|loc| loc.read_file()) else {
         return ERROR_FILE_NOT_FOUND;
-    }
-
-    let mut handle: u32 = 0;
-    let sz = crate::misc::version::GetFileVersionInfoSizeW(sz_file_path, &mut handle);
-    if sz == 0 {
-        return ERROR_FILE_INVALID;
-    }
-    let mut block = vec![0u8; sz as usize];
-    if crate::misc::version::GetFileVersionInfoW(sz_file_path, 0, sz, block.as_mut_ptr()) == 0 {
-        return ERROR_FILE_INVALID;
-    }
-
-    let mut ret = ERROR_SUCCESS;
-    if !lp_version_buf.is_null() || !pcch_version_buf.is_null() {
-        let root = to_wide_z("\\");
-        let mut p_ffi: *mut u8 = std::ptr::null_mut();
-        let mut len: u32 = 0;
-        if crate::misc::version::VerQueryValueW(
-            block.as_ptr(),
-            root.as_ptr(),
-            &mut p_ffi,
-            &mut len,
-        ) != 0
-            && !p_ffi.is_null()
-            && len >= 16
-        {
-            let ms = std::ptr::read_unaligned(p_ffi.add(8) as *const u32);
-            let ls = std::ptr::read_unaligned(p_ffi.add(12) as *const u32);
-            let ver = format!(
-                "{}.{}.{}.{}",
-                (ms >> 16) & 0xFFFF,
-                ms & 0xFFFF,
-                (ls >> 16) & 0xFFFF,
-                ls & 0xFFFF
-            );
-            let wrc = write_msi_string_w(&ver, lp_version_buf, pcch_version_buf);
-            if wrc != ERROR_SUCCESS {
-                ret = wrc;
-            }
-        } else {
-            return ERROR_FILE_INVALID;
-        }
-    }
-    if !lp_lang_buf.is_null() || !pcch_lang_buf.is_null() {
-        let trans = to_wide_z("\\VarFileInfo\\Translation");
-        let mut p_tr: *mut u8 = std::ptr::null_mut();
-        let mut len: u32 = 0;
-        let lang_str = if crate::misc::version::VerQueryValueW(
-            block.as_ptr(),
-            trans.as_ptr(),
-            &mut p_tr,
-            &mut len,
-        ) != 0
-            && !p_tr.is_null()
-            && len >= 2
-        {
-            let lang_id = std::ptr::read_unaligned(p_tr as *const u16);
-            lang_id.to_string()
-        } else {
-            "1033".to_string()
-        };
-        let lrc = write_msi_string_w(&lang_str, lp_lang_buf, pcch_lang_buf);
-        if ret == ERROR_SUCCESS && lrc != ERROR_SUCCESS {
-            ret = lrc;
-        }
-    }
-    ret
+    };
+    let (version, language) = match feature::file_version(&file) {
+        Ok(values) => values,
+        Err(error) => return error,
+    };
+    // Both capacities are in/out parameters. Report both required lengths
+    // even when one of the two buffers is too small.
+    let vr = write_msi_string_w(&version, lp_version_buf, pcch_version_buf);
+    let lr = write_msi_string_w(&language, lp_lang_buf, pcch_lang_buf);
+    if vr == ERROR_SUCCESS { lr } else { vr }
 }
 
 pub unsafe extern "win64" fn MsiGetFileVersionA(
@@ -3861,37 +3124,19 @@ pub unsafe extern "win64" fn MsiGetFileVersionA(
     {
         return ERROR_INVALID_PARAMETER;
     }
-    let wp = to_wide_z(&read_ansi_z(sz_file_path, 32768));
-    let mut vlen = 64u32;
-    let mut vbuf = vec![0u16; 64];
-    let mut llen = 64u32;
-    let mut lbuf = vec![0u16; 64];
-    let rc = MsiGetFileVersionW(
-        wp.as_ptr(),
-        vbuf.as_mut_ptr(),
-        &mut vlen,
-        lbuf.as_mut_ptr(),
-        &mut llen,
-    );
-    if rc != ERROR_SUCCESS {
-        return rc;
-    }
-    let mut out_rc = ERROR_SUCCESS;
-    if !lp_version_buf.is_null() || !pcch_version_buf.is_null() {
-        let vs = String::from_utf16_lossy(&vbuf[..vlen as usize]);
-        let r = write_msi_string_a(&vs, lp_version_buf, pcch_version_buf);
-        if r != ERROR_SUCCESS {
-            out_rc = r;
-        }
-    }
-    if !lp_lang_buf.is_null() || !pcch_lang_buf.is_null() {
-        let ls = String::from_utf16_lossy(&lbuf[..llen as usize]);
-        let r = write_msi_string_a(&ls, lp_lang_buf, pcch_lang_buf);
-        if out_rc == ERROR_SUCCESS && r != ERROR_SUCCESS {
-            out_rc = r;
-        }
-    }
-    out_rc
+    let path = read_ansi_z(sz_file_path, 32768);
+    let Some(file) = storage::Location::open(&path, false).and_then(|loc| loc.read_file()) else {
+        return ERROR_FILE_NOT_FOUND;
+    };
+    let (version, language) = match feature::file_version(&file) {
+        Ok(values) => values,
+        Err(error) => return error,
+    };
+    // Both capacities are in/out parameters. Report both required lengths
+    // even when one of the two buffers is too small.
+    let vr = write_msi_string_a(&version, lp_version_buf, pcch_version_buf);
+    let lr = write_msi_string_a(&language, lp_lang_buf, pcch_lang_buf);
+    if vr == ERROR_SUCCESS { lr } else { vr }
 }
 
 pub unsafe extern "win64" fn MsiVerifyPackageW(sz_package_path: LPCWSTR) -> u32 {
@@ -4022,89 +3267,17 @@ pub unsafe extern "win64" fn MsiReinstallProductA(
 
 static MSI_DLL_LOCKS: AtomicU32 = AtomicU32::new(0);
 
-struct MsiInstallerObj;
-
-impl Drop for MsiInstallerObj {
-    fn drop(&mut self) {
-        MSI_DLL_LOCKS.fetch_sub(1, Ordering::AcqRel);
-    }
-}
-
-unsafe extern "win64" fn installer_qi(
-    this: *mut ComObj<MsiInstallerObj>,
-    riid: *const Guid,
-    ppv: *mut *mut c_void,
-) -> HRESULT {
-    qi_helper(this, riid, ppv, &[IID_IDispatch])
-}
-
-unsafe extern "win64" fn installer_get_type_info_count(
-    _this: *mut ComObj<MsiInstallerObj>,
-    pctinfo: *mut u32,
-) -> HRESULT {
-    if pctinfo.is_null() {
-        return E_POINTER;
-    }
-    std::ptr::write_unaligned(pctinfo, 0);
-    S_OK
-}
-
-unsafe extern "win64" fn installer_get_type_info(
-    _this: *mut ComObj<MsiInstallerObj>,
-    _itinfo: u32,
-    _lcid: u32,
-    pptinfo: *mut *mut c_void,
-) -> HRESULT {
-    write_null_out(pptinfo);
-    E_NOTIMPL
-}
-
-unsafe extern "win64" fn installer_get_ids_of_names(
-    _this: *mut ComObj<MsiInstallerObj>,
-    _riid: *const Guid,
-    _names: *mut LPWSTR,
-    c_names: u32,
-    _lcid: u32,
-    rg_dispid: *mut i32,
-) -> HRESULT {
-    if !rg_dispid.is_null() {
-        for i in 0..c_names as usize {
-            std::ptr::write_unaligned(rg_dispid.add(i), -1);
-        }
-    }
-    DISP_E_UNKNOWNNAME
-}
-
-unsafe extern "win64" fn installer_invoke(
-    _this: *mut ComObj<MsiInstallerObj>,
-    _dispid: i32,
-    _riid: *const Guid,
-    _lcid: u32,
-    _flags: u16,
-    _params: *mut c_void,
-    _result: *mut c_void,
-    _excep: *mut c_void,
-    _arg_err: *mut u32,
-) -> HRESULT {
-    DISP_E_MEMBERNOTFOUND
-}
-
-fn installer_vtbl() -> *const usize {
-    static VTBL: OnceLock<[usize; 7]> = OnceLock::new();
-    register_vtable_once(&VTBL, || {
-        [
-            installer_qi as *const () as usize,
-            com_add_ref::<MsiInstallerObj> as *const () as usize,
-            com_release::<MsiInstallerObj> as *const () as usize,
-            installer_get_type_info_count as *const () as usize,
-            installer_get_type_info as *const () as usize,
-            installer_get_ids_of_names as *const () as usize,
-            installer_invoke as *const () as usize,
-        ]
-    })
-}
+// A client may hold the factory, a dispatch object or a LockServer
+// reference independently. An unmatched unlock cannot release other locks.
+static MSI_FACTORIES: AtomicU32 = AtomicU32::new(0);
 
 struct MsiClassFactory;
+
+impl Drop for MsiClassFactory {
+    fn drop(&mut self) {
+        MSI_FACTORIES.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 unsafe extern "win64" fn cf_qi(
     this: *mut ComObj<MsiClassFactory>,
@@ -4127,8 +3300,7 @@ unsafe extern "win64" fn cf_create_instance(
     if !outer.is_null() {
         return CLASS_E_NOAGGREGATION;
     }
-    MSI_DLL_LOCKS.fetch_add(1, Ordering::AcqRel);
-    let obj = ComObj::new(installer_vtbl(), MsiInstallerObj);
+    let obj: *mut ComObj<MsiInstallerObj> = automation::new_installer();
     let hr = installer_qi(obj, riid, ppv);
     ComObj::release(obj);
     hr
@@ -4190,6 +3362,7 @@ pub unsafe extern "win64" fn DllGetClassObject(
         return E_POINTER;
     };
     if clsid == CLSID_MsiInstaller {
+        MSI_FACTORIES.fetch_add(1, Ordering::AcqRel);
         let cf = ComObj::new(cf_vtbl(), MsiClassFactory);
         let hr = cf_qi(cf, riid, ppv);
         ComObj::release(cf);
@@ -4199,7 +3372,10 @@ pub unsafe extern "win64" fn DllGetClassObject(
 }
 
 pub unsafe extern "win64" fn DllCanUnloadNow() -> HRESULT {
-    if MSI_DLL_LOCKS.load(Ordering::Acquire) == 0 {
+    if MSI_DLL_LOCKS.load(Ordering::Acquire) == 0
+        && MSI_FACTORIES.load(Ordering::Acquire) == 0
+        && !automation::busy()
+    {
         S_OK
     } else {
         S_FALSE
@@ -4248,7 +3424,8 @@ mod tests {
             let _ = std::fs::create_dir_all(&tmp_dir);
             let db_file = tmp_dir.join("sample.msi");
             let _ = std::fs::remove_file(&db_file);
-            let db_path_w = to_wide_z(db_file.to_str().unwrap());
+            let _mount = crate::path::tests::scoped_mount_for_test("D:", &tmp_dir);
+            let db_path_w = to_wide_z(r"D:\sample.msi");
 
             let mut hdb: MSIHANDLE = 0;
             assert_eq!(
@@ -4287,6 +3464,7 @@ mod tests {
             // Commit and reopen readonly
             assert_eq!(MsiDatabaseCommit(hdb), ERROR_SUCCESS);
             assert_eq!(MsiCloseHandle(hdb), ERROR_SUCCESS);
+            assert!(std::fs::read(&db_file).unwrap().starts_with(&OLE_CF_MAGIC));
             assert_eq!(MsiVerifyPackageW(db_path_w.as_ptr()), ERROR_SUCCESS);
 
             let mut hdb2: MSIHANDLE = 0;
@@ -4335,8 +3513,9 @@ mod tests {
     fn msi_file_hash_ui_log_products_and_com_factory() {
         unsafe {
             // File hash (RFC 1321 MD5 of "abc" = 90015098 3cd24fb0 d6963f7d 28e17f72)
-            let tmp_dir = std::env::temp_dir().join("pf_msi_hash_test");
-            let _ = std::fs::create_dir_all(&tmp_dir);
+            let tmp_dir = std::env::temp_dir().join(format!("pf-msi-hash-{}", std::process::id()));
+            std::fs::create_dir(&tmp_dir).unwrap();
+            let _mount = crate::path::tests::scoped_mount_for_test(r"P:\MsiHash", &tmp_dir);
             let f_abc = tmp_dir.join("abc.bin");
             let f_empty = tmp_dir.join("empty.bin");
             std::fs::write(&f_abc, b"abc").unwrap();
@@ -4346,7 +3525,7 @@ mod tests {
                 dwFileHashInfoSize: std::mem::size_of::<MSIFILEHASHINFO>() as u32,
                 dwData: [0; 4],
             };
-            let w_abc = to_wide_z(f_abc.to_str().unwrap());
+            let w_abc = to_wide_z(r"P:\MsiHash\abc.bin");
             assert_eq!(MsiGetFileHashW(w_abc.as_ptr(), 0, &mut hi), ERROR_SUCCESS);
             assert_eq!(
                 hi.dwData,
@@ -4359,16 +3538,20 @@ mod tests {
             );
 
             // Empty file -> all-zero hash per Windows Installer spec
-            let w_empty = to_wide_z(f_empty.to_str().unwrap());
+            let w_empty = to_wide_z(r"P:\MsiHash\empty.bin");
             assert_eq!(MsiGetFileHashW(w_empty.as_ptr(), 0, &mut hi), ERROR_SUCCESS);
             assert_eq!(hi.dwData, [0, 0, 0, 0]);
             let _ = std::fs::remove_file(&f_abc);
             let _ = std::fs::remove_file(&f_empty);
+            // Keep the requested log and all writes on the mounted fixture.
+            assert_eq!(MsiEnableLogA(0xFF, b"P:\\MsiHash\\msi.log\0".as_ptr(), 0), ERROR_SUCCESS);
+            assert_eq!(MsiEnableLogW(0, std::ptr::null(), 0), ERROR_SUCCESS);
+            std::fs::remove_file(tmp_dir.join("msi.log")).unwrap();
+            std::fs::remove_dir(&tmp_dir).unwrap();
 
-            // UI level & logging
+            // UI level
             let prev = MsiSetInternalUI(INSTALLUILEVEL_NONE, std::ptr::null_mut());
             assert_eq!(MsiSetInternalUI(prev, std::ptr::null_mut()), INSTALLUILEVEL_NONE);
-            assert_eq!(MsiEnableLogA(0xFF, b"C:\\Temp\\msi.log\0".as_ptr(), 0), ERROR_SUCCESS);
 
             // Product state checks
             assert_eq!(
@@ -4410,22 +3593,6 @@ mod tests {
             com_call_release(disp);
             com_call_release(cf);
         }
-    }
-
-    #[test]
-    fn parse_msi_sql_rejects_malformed_clause_order_without_panicking() {
-        assert!(matches!(
-            parse_msi_sql("INSERT INTO VALUES (1, 2)"),
-            Err(ERROR_BAD_QUERY_SYNTAX)
-        ));
-        assert!(matches!(
-            parse_msi_sql("SELECT * FROM T ORDER BY a WHERE b = 1"),
-            Err(ERROR_BAD_QUERY_SYNTAX)
-        ));
-        assert!(matches!(
-            parse_msi_sql("UPDATE SET a = 1 WHERE b = 2"),
-            Err(ERROR_BAD_QUERY_SYNTAX)
-        ));
     }
 
     #[test]

@@ -221,6 +221,32 @@ pub(in crate::misc) unsafe fn copy_cell(
     flags: u32,
     table: &[Bgra],
 ) -> Option<(usize, usize)> {
+    if image == 0 {
+        // A monochrome ICONINFO stores AND above XOR in a single bitmap.
+        // As in ImageList_ReplaceIcon, split before resizing so the XOR
+        // rows become color and the AND rows govern transparency.
+        let mut and = Raster::read(mask)?;
+        if and.depth != 1 || and.height % 2 != 0 {
+            return None;
+        }
+        and.height /= 2;
+        let count = and.data.len() / 2;
+        let mut xor = Raster {
+            width: and.width,
+            height: and.height,
+            depth: 1,
+            data: Vec::new(),
+        };
+        xor.data.try_reserve_exact(count).ok()?;
+        xor.data.extend(and.data.drain(count..));
+        let image = xor.resize(size.0, size.1)?;
+        let mask = if flags & ILC_MASK != 0 {
+            Some(and.resize(size.0, size.1)?)
+        } else {
+            None
+        };
+        return image.cell(0, mask.as_ref(), size, flags, table);
+    }
     let image = Raster::read(image)?.resize(size.0, size.1)?;
     let mask = if flags & ILC_MASK != 0 && mask != 0 {
         Some(Raster::read(mask)?.resize(size.0, size.1)?)

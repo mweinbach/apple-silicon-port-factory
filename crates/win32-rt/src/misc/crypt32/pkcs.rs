@@ -750,7 +750,16 @@ pub(super) fn verify_cms_signer_signature(
 // CryptMsgOpenToDecode / CryptMsgUpdate / CryptMsgClose / CryptMsgGetParam
 // ---------------------------------------------------------------------------
 
+pub(super) mod data;
+
+enum Message {
+    Decode(DecodingMsg),
+    Encode(data::Encoder),
+}
+
 struct DecodingMsg {
+    provider: usize,
+    hashed: Option<data::Decoded>,
     flags: u32,
     expected_msg_type: u32,
     stream_output: Option<(usize, usize)>,
@@ -760,13 +769,13 @@ struct DecodingMsg {
     parsed: Option<CmsSignedMessage>,
 }
 
-static DECODE_MSGS: HandleTable<DecodingMsg> = HandleTable::new(0x5500_0001, 1);
+static MESSAGES: HandleTable<Message> = HandleTable::new(0x5500_0001, 1);
 
 pub(super) unsafe fn crypt_msg_open_to_decode_impl(
     dw_msg_encoding_type: u32,
     dw_flags: u32,
     dw_msg_type: u32,
-    _h_crypt_prov: usize,
+    h_crypt_prov: usize,
     _p_recipient_info: *mut c_void,
     p_stream_info: *mut c_void,
 ) -> *mut c_void {
@@ -775,6 +784,10 @@ pub(super) unsafe fn crypt_msg_open_to_decode_impl(
         return std::ptr::null_mut();
     }
     let stream_output = if !p_stream_info.is_null() {
+        if !super::guest_readable(p_stream_info.cast::<u8>(), 24) {
+            crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
+            return std::ptr::null_mut();
+        }
         // CMSG_STREAM_INFO (Win64): cbContent @ +0x00, pfnStreamOutput @ +0x08, pvArg @ +0x10
         let p = p_stream_info as *const u8;
         let pfn = std::ptr::read_unaligned(p.add(0x08) as *const usize);
@@ -787,7 +800,9 @@ pub(super) unsafe fn crypt_msg_open_to_decode_impl(
     } else {
         None
     };
-    let id = DECODE_MSGS.insert(DecodingMsg {
+    let id = MESSAGES.insert(Message::Decode(DecodingMsg {
+        provider: h_crypt_prov,
+        hashed: None,
         flags: dw_flags,
         expected_msg_type: dw_msg_type,
         stream_output,
@@ -795,7 +810,7 @@ pub(super) unsafe fn crypt_msg_open_to_decode_impl(
         detached_data: Vec::new(),
         header_done: false,
         parsed: None,
-    });
+    }));
     id as *mut c_void
 }
 
@@ -805,7 +820,7 @@ pub(super) unsafe fn crypt_msg_update_impl(
     cb_data: u32,
     f_final: BOOL,
 ) -> BOOL {
-    if h_crypt_msg.is_null() || (cb_data > 0 && pb_data.is_null()) {
+    if h_crypt_msg.is_null() || !super::guest_readable(pb_data, cb_data as usize) {
         crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -814,7 +829,18 @@ pub(super) unsafe fn crypt_msg_update_impl(
     } else {
         std::slice::from_raw_parts(pb_data, cb_data as usize)
     };
-    let res = DECODE_MSGS.with_mut(h_crypt_msg as usize, |m| {
+    let res = MESSAGES.with_mut(h_crypt_msg as usize, |msg| {
+        let m = match msg {
+            Message::Encode(encoder) => return encoder.update(chunk, f_final != FALSE),
+            Message::Decode(m) => m,
+        };
+        if let Some(hashed) = m.hashed.as_mut() {
+            hashed.update(chunk, f_final != FALSE)?;
+            if f_final != FALSE {
+                return Ok(m.stream_output.map(|cb| data::Delivery::single(cb, hashed.content())));
+            }
+            return Ok(None);
+        }
         if (m.flags & CMSG_DETACHED_FLAG) != 0 && m.header_done {
             m.detached_data.extend_from_slice(chunk);
             if f_final != 0 {
@@ -822,16 +848,31 @@ pub(super) unsafe fn crypt_msg_update_impl(
                     p.content = m.detached_data.clone();
                     p.digest_content = m.detached_data.clone();
                 }
-                let deliver = m.stream_output.map(|cb| (cb, m.detached_data.clone()));
+                let deliver = m.stream_output.map(|cb| data::Delivery::single(cb, m.detached_data.clone()));
                 return Ok(deliver);
             }
             return Ok(None);
         }
         m.buf.extend_from_slice(chunk);
         if f_final != 0 {
+            let detached = m.flags & CMSG_DETACHED_FLAG != 0;
+            if let Some(hashed) = data::Decoded::parse(&m.buf, m.expected_msg_type, detached)? {
+                if m.provider != 0 {
+                    return Err(err::ERROR_NOT_SUPPORTED);
+                }
+                let deliver = if detached {
+                    None
+                } else {
+                    m.stream_output.map(|cb| data::Delivery::single(cb, hashed.content()))
+                };
+                m.hashed = Some(hashed);
+                m.header_done = true;
+                m.buf = Vec::new();
+                return Ok(deliver);
+            }
             let parsed = parse_cms_message(&m.buf, m.expected_msg_type)?;
             let deliver = if (m.flags & CMSG_DETACHED_FLAG) == 0 {
-                m.stream_output.map(|cb| (cb, parsed.content.clone()))
+                m.stream_output.map(|cb| data::Delivery::single(cb, parsed.content.clone()))
             } else {
                 None
             };
@@ -842,24 +883,7 @@ pub(super) unsafe fn crypt_msg_update_impl(
         Ok(None)
     });
     match res {
-        Some(Ok(Some(((pfn, pv_arg), content)))) => {
-            let ok = crate::call_guest8(
-                pfn,
-                pv_arg as u64,
-                content.as_ptr() as u64,
-                content.len() as u64,
-                TRUE as u64,
-                0,
-                0,
-                0,
-                0,
-            ) as i32;
-            if ok == FALSE {
-                FALSE
-            } else {
-                TRUE
-            }
-        }
+        Some(Ok(Some(output))) => output.emit(),
         Some(Ok(None)) => TRUE,
         Some(Err(code)) => {
             crate::teb::set_last_error(code);
@@ -872,47 +896,39 @@ pub(super) unsafe fn crypt_msg_update_impl(
     }
 }
 
-pub(super) fn has_decode_msg(h_msg: usize) -> bool {
-    DECODE_MSGS.with(h_msg, |_| ()).is_some()
+pub(super) fn has_message(h_msg: usize) -> bool {
+    MESSAGES.with(h_msg, |_| ()).is_some()
 }
 
-pub(super) fn try_close_decode_msg(h_msg: usize) -> bool {
-    DECODE_MSGS.remove(h_msg).is_some()
+pub(super) fn try_close_message(h_msg: usize) -> bool {
+    MESSAGES.remove(h_msg).is_some()
 }
 
 pub(super) fn decode_msg_certs_der(h_msg: usize) -> Option<Vec<Vec<u8>>> {
-    DECODE_MSGS.with(h_msg, |m| {
-        m.parsed.as_ref().map(|p| p.certs_der.clone()).unwrap_or_default()
-    })
+    MESSAGES.with(h_msg, |msg| match msg {
+        Message::Decode(m) if m.hashed.is_none() => {
+            Some(m.parsed.as_ref().map(|p| p.certs_der.clone()).unwrap_or_default())
+        }
+        _ => None,
+    }).flatten()
 }
 
-pub(super) unsafe fn try_get_decode_msg_param(
+pub(super) unsafe fn try_get_message_param(
     h_crypt_msg: usize,
     dw_param_type: u32,
     dw_index: u32,
     pv_data: *mut c_void,
     pcb_data: *mut u32,
 ) -> Option<BOOL> {
-    let write_bytes = |src: &[u8]| -> BOOL {
-        let need = src.len() as u32;
-        if pv_data.is_null() {
-            std::ptr::write_unaligned(pcb_data, need);
-            return TRUE;
+    let write_bytes = |src: &[u8]| super::store::write_bytes(src, pv_data.cast(), pcb_data);
+    MESSAGES.with_mut(h_crypt_msg, |message| {
+        let m = match message {
+            Message::Encode(encoder) => return encoder.get(dw_param_type, pv_data.cast(), pcb_data),
+            Message::Decode(m) => m,
+        };
+        if let Some(hashed) = &m.hashed {
+            return hashed.get(dw_param_type, pv_data.cast(), pcb_data);
         }
-        let cap = std::ptr::read_unaligned(pcb_data);
-        if cap < need {
-            std::ptr::write_unaligned(pcb_data, need);
-            crate::teb::set_last_error(err::ERROR_MORE_DATA);
-            return FALSE;
-        }
-        if !src.is_empty() {
-            std::ptr::copy_nonoverlapping(src.as_ptr(), pv_data as *mut u8, src.len());
-        }
-        std::ptr::write_unaligned(pcb_data, need);
-        TRUE
-    };
-
-    DECODE_MSGS.with(h_crypt_msg, |m| {
         let Some(ref msg) = m.parsed else {
             crate::teb::set_last_error(CRYPT_E_NOT_FOUND);
             return FALSE;
@@ -2118,4 +2134,9 @@ pub(super) unsafe fn test_encrypt_pbes2_aes128_sha1(
     assert_eq!(st2, 0, "CCCrypt encrypt failed in test helper");
     out.truncate(moved);
     out
+}
+
+#[cfg(test)]
+pub(super) fn live_message_count() -> usize {
+    MESSAGES.len()
 }

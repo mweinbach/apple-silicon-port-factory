@@ -13,7 +13,7 @@
 //! - `WS_MESSAGE`, `WS_CHANNEL`, `WS_LISTENER`, `WS_SERVICE_PROXY` lifecycles & properties, plus all 193 `webservices.spec` exports.
 
 mod dictionary;
-mod xml;
+pub(super) mod xml;
 
 use crate::com::Guid;
 use crate::types::{

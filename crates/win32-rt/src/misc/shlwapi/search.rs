@@ -5,14 +5,16 @@
 //! SPDX-License-Identifier: LGPL-2.1-or-later
 
 use crate::kernel32::file::{GetFullPathNameA, GetFullPathNameW, SearchPathA, SearchPathW};
+use crate::kernel32::memory;
 use crate::kernel32::process::GetEnvironmentVariableW;
 use crate::kernel32::string::{mb_to_wide, wide_to_mb};
 use crate::kernel32::sysinfo::{GetSystemDirectoryW, GetWindowsDirectoryW};
 use crate::misc::shell32::{
-    PathCombineW, PathFileExistsW, PathFindExtensionW, PathIsUNCServerShareW,
+    accessible, checked_units, PathCombineW, PathFileExistsW, PathFindExtensionW,
+    PathIsUNCServerShareW,
 };
 use crate::misc::shlwapi::PathIsUNCServerW;
-use crate::strings::{read_ansi_bytes_z, read_wide_units_z, to_wide_z, wlower};
+use crate::strings::{read_wide_units_z, to_wide_z, wlower};
 use crate::types::*;
 use std::ptr::{null, null_mut};
 
@@ -58,18 +60,12 @@ unsafe fn probe(path: &[u16], mut which: u32) -> Option<Vec<u16>> {
 }
 
 unsafe fn wide_input(p: LPCWSTR) -> Option<Vec<u16>> {
-    if p.is_null() {
-        return None;
-    }
-    let path = read_wide_units_z(p, MAX_PATH);
+    let path = checked_units(p, MAX_PATH).ok()?;
     (path.len() < MAX_PATH).then_some(path)
 }
 
 unsafe fn ansi_input(p: LPCSTR) -> Option<Vec<u16>> {
-    if p.is_null() {
-        return None;
-    }
-    let bytes = read_ansi_bytes_z(p, MAX_PATH);
+    let bytes = checked_units(p, MAX_PATH).ok()?;
     if bytes.len() >= MAX_PATH {
         return None;
     }
@@ -78,7 +74,7 @@ unsafe fn ansi_input(p: LPCSTR) -> Option<Vec<u16>> {
 
 unsafe fn output_wide(dest: LPWSTR, path: Option<Vec<u16>>) -> BOOL {
     let Some(path) = path else { return FALSE };
-    if dest.is_null() || path.len() > MAX_PATH {
+    if path.len() > MAX_PATH || !accessible(dest, path.len(), true) {
         return FALSE;
     }
     dest.cast::<u8>()
@@ -91,7 +87,7 @@ unsafe fn output_ansi(dest: LPSTR, path: Option<Vec<u16>>) -> BOOL {
     let Ok((bytes, _)) = wide_to_mb(0, 0, &path, None) else {
         return FALSE;
     };
-    if dest.is_null() || bytes.len() > MAX_PATH {
+    if bytes.len() > MAX_PATH || !accessible(dest, bytes.len(), true) {
         return FALSE;
     }
     dest.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
@@ -134,7 +130,19 @@ unsafe fn find<T>(
     }
     file.push(0);
     if !dirs.is_null() {
+        let mut remaining = None;
         loop {
+            // The guest pointer array may itself be unaligned or end at
+            // a page boundary. Inspect each slot only when it is needed.
+            if memory::inaccessible(dirs as usize, std::mem::size_of::<*const T>(), false).is_some()
+            {
+                return None;
+            }
+            let slots = remaining.get_or_insert_with(|| {
+                crate::heap::size(dirs.cast_mut().cast())
+                    .map_or(usize::MAX, |bytes| bytes / std::mem::size_of::<*const T>())
+            });
+            *slots = slots.checked_sub(1)?;
             let dir = dirs.read_unaligned();
             if dir.is_null() {
                 break;
@@ -146,7 +154,7 @@ unsafe fn find<T>(
             if let Some(found) = in_directory(&dir, &file, which) {
                 return Some(found);
             }
-            dirs = dirs.add(1);
+            dirs = dirs.wrapping_add(1);
         }
     }
     let mut buffer = [0u16; MAX_PATH];
@@ -320,6 +328,45 @@ mod tests {
             assert_eq!(from_wide(wide.as_ptr()), r"S:\ShellSearch\First\Tool.exe");
         }
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn search_rejects_inaccessible_arrays_and_strings_without_mutating_the_filename() {
+        unsafe {
+            let mut name = to_wide_z("candidate.exe");
+            name.resize(MAX_PATH, 0);
+            let before = name.clone();
+            let bad_slot = (usize::MAX - 3) as *const LPCWSTR;
+            let bad_name = [usize::MAX as LPCWSTR, null()];
+            for dirs in [bad_slot, bad_name.as_ptr()] {
+                assert_eq!(PathFindOnPathW(name.as_mut_ptr(), dirs), FALSE);
+                assert_eq!(name, before);
+            }
+            assert_eq!(PathFileExistsDefExtA(usize::MAX as LPSTR, 0), FALSE);
+            let partial = crate::heap::alloc(4, true);
+            assert!(!partial.is_null());
+            assert_eq!(PathFindOnPathW(name.as_mut_ptr(), partial.cast()), FALSE);
+            assert_eq!(name, before);
+            assert!(crate::heap::free(partial));
+        }
+    }
+
+    #[test]
+    fn search_expansion_never_overflows_a_small_guest_heap_block() {
+        unsafe {
+            let short = crate::heap::alloc(8, true);
+            assert!(!short.is_null());
+            let original = short.cast::<u64>().read_unaligned();
+            assert_eq!(output_wide(short.cast(), Some(to_wide_z("four"))), FALSE);
+            assert_eq!(
+                output_ansi(short.cast(), Some(to_wide_z("eight123"))),
+                FALSE
+            );
+            assert_eq!(short.cast::<u64>().read_unaligned(), original);
+            assert_eq!(output_wide(short.cast(), Some(to_wide_z("abc"))), TRUE);
+            assert_eq!(from_wide(short.cast()), "abc");
+            assert!(crate::heap::free(short));
+        }
     }
 
     #[test]

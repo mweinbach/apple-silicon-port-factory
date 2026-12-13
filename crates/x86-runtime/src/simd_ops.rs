@@ -2291,9 +2291,8 @@ pub unsafe fn call_va8_xmm(
 ) -> (u64, u128) {
     #[cfg(target_arch = "x86_64")]
     {
-        if crate::emu::resolve_host_callable(va_or_addr).is_none()
-            && crate::exe::in_host_text(va_or_addr as usize)
-        {
+        let host = crate::emu::resolve_host_callable(va_or_addr);
+        if host.is_none() && crate::exe::in_host_text(va_or_addr as usize) {
             crate::emu::refuse_unregistered_host_text("simd_ops::call_va8_xmm", va_or_addr);
             return (0, 0);
         }
@@ -2316,7 +2315,11 @@ pub unsafe fn call_va8_xmm(
             xout = in(reg) &mut out_x0,
             options(nostack, preserves_flags),
         );
-        (r, take_tls_xmm_out(out_x0))
+        let result = match host {
+            Some(target) => crate::emu::take_host_xmm_out(target, xmm[0], out_x0),
+            None => take_tls_xmm_out(out_x0),
+        };
+        (r, result)
     }
     #[cfg(not(target_arch = "x86_64"))]
     {

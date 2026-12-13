@@ -9,47 +9,26 @@
 
 use super::errno::{self, EACCES, EINVAL, ENOENT, ERANGE};
 use crate::kernel32::file;
-use crate::process as pr;
 use crate::types::err;
-use crate::strings::{from_ansi, from_wide, leak_ansi_z, leak_wide_z};
-use std::collections::HashMap;
-use std::sync::Mutex;
+use crate::strings::{cstr_slice, from_ansi, from_wide, wide_vec_unaligned};
 
 // ---------------------------------------------------------------------------
 // Environment
 // ---------------------------------------------------------------------------
-
-/// Stable pointers for getenv results: (NAME, value) -> leaked string.
-static GETENV_CACHE: Mutex<Option<HashMap<(String, String), (usize, usize)>>> = Mutex::new(None);
-
-fn cached(name: &str, value: &str) -> (usize, usize) {
-    let mut g = GETENV_CACHE.lock().unwrap();
-    let m = g.get_or_insert_with(HashMap::new);
-    *m.entry((name.to_ascii_uppercase(), value.to_string()))
-        .or_insert_with(|| (leak_ansi_z(value) as usize, leak_wide_z(value) as usize))
-}
 
 pub unsafe extern "win64" fn getenv(name: *const u8) -> *mut u8 {
     if name.is_null() {
         errno::set(EINVAL);
         return std::ptr::null_mut();
     }
-    let n = from_ansi(name);
-    match pr::get_env(&n) {
-        Some(v) => cached(&n, &v).0 as *mut u8,
-        None => std::ptr::null_mut(),
-    }
+    super::runtime::env_value(&from_ansi(name)).map_or(std::ptr::null_mut(), |v| v.0)
 }
 pub unsafe extern "win64" fn _wgetenv(name: *const u16) -> *mut u16 {
     if name.is_null() {
         errno::set(EINVAL);
         return std::ptr::null_mut();
     }
-    let n = from_wide(name);
-    match pr::get_env(&n) {
-        Some(v) => cached(&n, &v).1 as *mut u16,
-        None => std::ptr::null_mut(),
-    }
+    super::runtime::env_value(&from_wide(name)).map_or(std::ptr::null_mut(), |v| v.1)
 }
 
 fn invalid_env(what: &str) -> i32 {
@@ -125,7 +104,7 @@ pub unsafe extern "win64" fn getenv_s(
     name: *const u8,
 ) -> i32 {
     getenv_checked(req, buf, n, name, |p| {
-        pr::get_env(&from_ansi(p)).map(String::into_bytes)
+        super::runtime::env_value(&from_ansi(p)).map(|(value, _)| cstr_slice(value).to_owned())
     })
 }
 
@@ -136,13 +115,13 @@ pub unsafe extern "win64" fn _wgetenv_s(
     name: *const u16,
 ) -> i32 {
     getenv_checked(req, buf, n, name, |p| {
-        pr::get_env(&from_wide(p)).map(|s| s.encode_utf16().collect())
+        super::runtime::env_value(&from_wide(p)).map(|(_, value)| wide_vec_unaligned(value))
     })
 }
 
 pub unsafe extern "win64" fn _dupenv_s(out: *mut *mut u8, len: *mut usize, name: *const u8) -> i32 {
     dupenv_checked(out, len, name, |p| {
-        pr::get_env(&from_ansi(p)).map(String::into_bytes)
+        super::runtime::env_value(&from_ansi(p)).map(|(value, _)| cstr_slice(value).to_owned())
     })
 }
 
@@ -152,7 +131,7 @@ pub unsafe extern "win64" fn _wdupenv_s(
     name: *const u16,
 ) -> i32 {
     dupenv_checked(out, len, name, |p| {
-        pr::get_env(&from_wide(p)).map(|s| s.encode_utf16().collect())
+        super::runtime::env_value(&from_wide(p)).map(|(_, value)| wide_vec_unaligned(value))
     })
 }
 
@@ -161,8 +140,7 @@ fn putenv_kv(name: &str, value: &str) -> i32 {
         errno::set(EINVAL);
         return -1;
     }
-    pr::set_env(name, if value.is_empty() { None } else { Some(value) });
-    unsafe { super::runtime::rebuild_environ() };
+    super::runtime::update_env(name, (!value.is_empty()).then_some(value));
     0
 }
 
@@ -196,7 +174,7 @@ pub unsafe extern "win64" fn _wputenv(s: *const u16) -> i32 {
 }
 pub unsafe extern "win64" fn _putenv_s(k: *const u8, v: *const u8) -> i32 {
     if k.is_null() || v.is_null() {
-        return EINVAL;
+        return invalid_env("_putenv_s: null name or value");
     }
     if putenv_kv(&from_ansi(k), &from_ansi(v)) != 0 {
         EINVAL
@@ -206,7 +184,7 @@ pub unsafe extern "win64" fn _putenv_s(k: *const u8, v: *const u8) -> i32 {
 }
 pub unsafe extern "win64" fn _wputenv_s(k: *const u16, v: *const u16) -> i32 {
     if k.is_null() || v.is_null() {
-        return EINVAL;
+        return invalid_env("_wputenv_s: null name or value");
     }
     if putenv_kv(&from_wide(k), &from_wide(v)) != 0 {
         EINVAL
@@ -218,6 +196,26 @@ pub unsafe extern "win64" fn _wputenv_s(k: *const u16, v: *const u16) -> i32 {
 // ---------------------------------------------------------------------------
 // Current directory
 // ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq)]
+enum FileCrt {
+    Legacy,
+    Vc,
+    Ucrt,
+}
+
+impl FileCrt {
+    fn invalid(self, error: i32, what: &str) -> i32 {
+        unsafe { errno::_set_doserrno(0) };
+        errno::set(error);
+        match self {
+            Self::Legacy => {}
+            Self::Vc => crate::msvcrt::compat::msvcr120_invalid_parameter(what),
+            Self::Ucrt => super::runtime::invalid_parameter(what),
+        }
+        -1
+    }
+}
 
 /// Use byte copies even for UTF-16. The guest may put the result at an odd address.
 unsafe fn copy_units<T: Copy + Default>(out: *mut T, units: &[T]) {
@@ -246,16 +244,39 @@ unsafe fn dir_result<T: Copy + Default>(units: &[T], buf: *mut T, max: i32) -> *
     } else {
         buf
     };
-    copy_units(out, units);
+    if buf.is_null() {
+        copy_units(out, units);
+    } else {
+        // Stage only the produced string. A caller may supply a large count
+        // even when the result fits exactly beside a protected guest page.
+        let width = std::mem::size_of::<T>();
+        let bytes = std::slice::from_raw_parts(units.as_ptr().cast::<u8>(), units.len() * width);
+        use crate::kernel32::memory;
+        if !memory::guest_io_accessible(out as usize, need * width, true)
+            || memory::write_guest_io_bytes(out.cast(), bytes).is_err()
+            || memory::write_guest_io_bytes(out.add(units.len()).cast(), &[0; 2][..width]).is_err()
+        {
+            errno::set(errno::EFAULT);
+            return std::ptr::null_mut();
+        }
+    }
     out
 }
 
+unsafe fn directory_string<T>(s: &str, buf: *mut T, max: i32) -> *mut T {
+    if std::mem::size_of::<T>() == 1 {
+        dir_result(s.as_bytes(), buf.cast(), max).cast()
+    } else {
+        dir_result(&s.encode_utf16().collect::<Vec<_>>(), buf.cast(), max).cast()
+    }
+}
+
 pub unsafe extern "win64" fn _getcwd(buf: *mut u8, max: i32) -> *mut u8 {
-    _getdcwd(0, buf, max)
+    getdcwd_impl(FileCrt::Ucrt, 0, buf, max)
 }
 
 pub unsafe extern "win64" fn _wgetcwd(buf: *mut u16, max: i32) -> *mut u16 {
-    _wgetdcwd(0, buf, max)
+    getdcwd_impl(FileCrt::Ucrt, 0, buf, max)
 }
 
 pub unsafe extern "win64" fn _getdrives() -> u32 {
@@ -283,18 +304,25 @@ unsafe fn drive_directory(drive: i32) -> Option<String> {
     Some(format!("{}:\\", (b'@' + drive as u8) as char))
 }
 
-pub unsafe extern "win64" fn _getdcwd(drive: i32, buf: *mut u8, max: i32) -> *mut u8 {
-    match drive_directory(drive) {
-        Some(s) => dir_result(s.as_bytes(), buf, max),
-        None => std::ptr::null_mut(),
+unsafe fn getdcwd_impl<T>(crt: FileCrt, drive: i32, buf: *mut T, max: i32) -> *mut T {
+    // Asking the CRT to allocate the result with no minimum size is valid.
+    if crt != FileCrt::Legacy && (max < 0 || (max == 0 && !buf.is_null())) {
+        crt.invalid(EINVAL, "_getdcwd: invalid buffer length");
+        return std::ptr::null_mut();
     }
+    let Some(s) = drive_directory(drive) else {
+        crt.invalid(EACCES, "_getdcwd: unavailable drive");
+        return std::ptr::null_mut();
+    };
+    directory_string(&s, buf, max)
+}
+
+pub unsafe extern "win64" fn _getdcwd(drive: i32, buf: *mut u8, max: i32) -> *mut u8 {
+    getdcwd_impl(FileCrt::Ucrt, drive, buf, max)
 }
 
 pub unsafe extern "win64" fn _wgetdcwd(drive: i32, buf: *mut u16, max: i32) -> *mut u16 {
-    match drive_directory(drive) {
-        Some(s) => dir_result(&s.encode_utf16().collect::<Vec<_>>(), buf, max),
-        None => std::ptr::null_mut(),
-    }
+    getdcwd_impl(FileCrt::Ucrt, drive, buf, max)
 }
 
 // Wine dlls/msvcrt/errno.c, msvcrt_set_errno. Preserve both CRT error slots.
@@ -333,8 +361,16 @@ pub unsafe extern "win64" fn _chdrive(drive: i32) -> i32 {
 }
 
 pub unsafe extern "win64" fn _getdiskfree(drive: u32, out: *mut u32) -> u32 {
+    getdiskfree_impl(FileCrt::Ucrt, drive, out)
+}
+
+unsafe fn getdiskfree_impl(crt: FileCrt, drive: u32, out: *mut u32) -> u32 {
     if drive > 26 || out.is_null() {
-        return err::ERROR_INVALID_PARAMETER;
+        if crt == FileCrt::Legacy {
+            return err::ERROR_INVALID_PARAMETER;
+        }
+        crt.invalid(EINVAL, "_getdiskfree: invalid drive or output");
+        return EINVAL as u32;
     }
     let root = [(b'@' as u32 + drive) as u16, b':' as u16, b'\\' as u16, 0];
     let dir = if drive == 0 {
@@ -347,94 +383,144 @@ pub unsafe extern "win64" fn _getdiskfree(drive: u32, out: *mut u32) -> u32 {
         return dir_error(crate::teb::last_error());
     }
     // _diskfree_t reverses the order used by GetDiskFreeSpaceW.
-    out.cast::<[u32; 4]>()
-        .write_unaligned([total, free, sectors, bytes]);
+    let mut fields = [0u8; 16];
+    for (field, n) in fields.chunks_exact_mut(4).zip([total, free, sectors, bytes]) {
+        field.copy_from_slice(&n.to_le_bytes());
+    }
+    use crate::kernel32::memory;
+    if !memory::guest_io_accessible(out as usize, fields.len(), true)
+        || memory::write_guest_io_bytes(out.cast(), &fields).is_err()
+    {
+        errno::set(errno::EFAULT);
+        return errno::EFAULT as u32;
+    }
     0
 }
 
 #[derive(Clone, Copy)]
 enum FindLayout {
     Time32,
+    Time32Size64,
     Time64Size32,
     Time64Size64,
 }
 
 // Convert the shared WIN32_FIND_DATA prefix and a name at offset 44 to the
-// three layouts in Wine include/msvcrt/corecrt_io.h. Do not overwrite the
+// four layouts in Wine include/msvcrt/corecrt_io.h. Do not overwrite the
 // alignment gap before time_create or the tail after the terminating NUL.
-unsafe fn write_find_data(data: *const u8, out: *mut u8, wide: bool, layout: FindLayout) {
+unsafe fn write_find_data(
+    data: *const u8,
+    dst: *mut u8,
+    wide: bool,
+    layout: FindLayout,
+    crt: FileCrt,
+) -> bool {
+    use crate::kernel32::memory;
+    let mut record = [0u8; 560];
+    let out = record.as_mut_ptr();
     let attrs = data.cast::<u32>().read_unaligned();
-    out.cast::<u32>()
-        .write_unaligned(if attrs == 0x80 { 0 } else { attrs });
+    out.cast::<u32>().write_unaligned(if attrs == 0x80 { 0 } else { attrs });
+    let time32 = matches!(layout, FindLayout::Time32 | FindLayout::Time32Size64);
+    let maximum = if time32 { i32::MAX as i64 } else { super::time::MAX_TIME64 };
     for i in 0..3 {
         let ticks = data.add(4 + 8 * i).cast::<u64>().read_unaligned();
-        let seconds = (ticks / 10_000_000) as i64 - 11_644_473_600;
-        match layout {
-            FindLayout::Time32 => out
-                .add(4 + 4 * i)
-                .cast::<i32>()
-                .write_unaligned(seconds as i32),
-            _ => out.add(8 + 8 * i).cast::<i64>().write_unaligned(seconds),
+        let mut seconds = (ticks / 10_000_000) as i64 - 11_644_473_600;
+        if crt == FileCrt::Ucrt && !(0..=maximum).contains(&seconds) {
+            seconds = -1;
+        }
+        if time32 {
+            out.add(4 + 4 * i).cast::<i32>().write_unaligned(seconds as i32);
+        } else {
+            out.add(8 + 8 * i).cast::<i64>().write_unaligned(seconds);
         }
     }
     let low = data.add(32).cast::<u32>().read_unaligned();
+    let size_offset = if time32 { 16 } else { 32 };
     let name_offset = match layout {
-        FindLayout::Time32 => {
-            out.add(16).cast::<u32>().write_unaligned(low);
-            20
+        FindLayout::Time32 | FindLayout::Time64Size32 => {
+            out.add(size_offset).cast::<u32>().write_unaligned(low);
+            size_offset + 4
         }
-        FindLayout::Time64Size32 => {
-            out.add(32).cast::<u32>().write_unaligned(low);
-            36
-        }
-        FindLayout::Time64Size64 => {
+        FindLayout::Time32Size64 | FindLayout::Time64Size64 => {
             let high = data.add(28).cast::<u32>().read_unaligned();
-            out.add(32)
+            out.add(size_offset)
                 .cast::<u64>()
                 .write_unaligned((high as u64) << 32 | low as u64);
-            40
+            size_offset + 8
         }
     };
     let name = data.add(44);
     let unit = if wide { 2 } else { 1 };
-    let len = (0..260)
-        .find(|&i| {
-            if wide {
-                name.cast::<u16>().add(i).read_unaligned() == 0
-            } else {
-                *name.add(i) == 0
-            }
-        })
-        .unwrap_or(259);
-    std::ptr::copy_nonoverlapping(name, out.add(name_offset), (len + 1) * unit);
+    let len = (0..260).find(|&i| {
+        if wide {
+            name.cast::<u16>().add(i).read_unaligned() == 0
+        } else {
+            *name.add(i) == 0
+        }
+    });
+    let Some(len) = len else {
+        errno::set(ERANGE);
+        return false;
+    };
+    let bytes = (len + 1) * unit;
+    let end = name_offset + bytes;
+    std::ptr::copy_nonoverlapping(name, out.add(name_offset), bytes);
+    let ok = memory::guest_io_accessible(dst as usize, end, true)
+        && if time32 {
+            memory::write_guest_io_bytes(dst, &record[..end]).is_ok()
+        } else {
+            memory::write_guest_io_bytes(dst, &record[..4]).is_ok()
+                && memory::write_guest_io_bytes(dst.add(8), &record[8..end]).is_ok()
+        };
+    if !ok {
+        errno::set(errno::EFAULT);
+    }
+    ok
 }
 
-unsafe fn find_first<T>(spec: *const T, out: *mut u8, layout: FindLayout) -> isize {
-    if spec.is_null() || out.is_null() {
-        errno::set(EINVAL);
-        return -1;
+fn find_error(crt: FileCrt) -> i32 {
+    let error = crate::teb::last_error();
+    if crt == FileCrt::Ucrt {
+        errno::set(match error {
+            err::ERROR_NO_MORE_FILES | err::ERROR_FILE_NOT_FOUND | err::ERROR_PATH_NOT_FOUND => ENOENT,
+            err::ERROR_NOT_ENOUGH_MEMORY => errno::ENOMEM,
+            _ => EINVAL,
+        });
+    } else {
+        unsafe { dir_error(error) };
     }
-    // Keep Win32's internal WCHAR buffer aligned even for an unaligned CRT guest.
+    -1
+}
+
+unsafe fn find_first<T>(crt: FileCrt, spec: *const T, out: *mut u8, layout: FindLayout) -> isize {
+    if spec.is_null() || out.is_null() {
+        return crt.invalid(EINVAL, "_findfirst: null pattern or output") as isize;
+    }
+    let Some(pattern) = file_path(spec) else { return -1 };
     let mut storage = [0u64; 592 / 8];
     let data = storage.as_mut_ptr().cast::<u8>();
     let wide = std::mem::size_of::<T>() == 2;
     let handle = if wide {
-        file::FindFirstFileW(spec.cast(), data)
+        let text = crate::strings::to_wide_z(&pattern);
+        file::FindFirstFileW(text.as_ptr(), data)
     } else {
-        file::FindFirstFileA(spec.cast(), data)
+        let mut text = pattern.into_bytes();
+        text.push(0);
+        file::FindFirstFileA(text.as_ptr(), data)
     };
     if handle == file::INVALID_HANDLE_VALUE {
-        dir_error(crate::teb::last_error());
+        return find_error(crt) as isize;
+    }
+    if !write_find_data(data, out, wide, layout, crt) {
+        file::FindClose(handle);
         return -1;
     }
-    write_find_data(data, out, wide, layout);
     handle as isize
 }
 
-unsafe fn find_next(handle: isize, out: *mut u8, wide: bool, layout: FindLayout) -> i32 {
-    if out.is_null() {
-        errno::set(EINVAL);
-        return -1;
+unsafe fn find_next(crt: FileCrt, handle: isize, out: *mut u8, wide: bool, layout: FindLayout) -> i32 {
+    if out.is_null() || (crt != FileCrt::Legacy && matches!(handle, 0 | -1)) {
+        return crt.invalid(EINVAL, "_findnext: invalid handle or null output");
     }
     let mut storage = [0u64; 592 / 8];
     let data = storage.as_mut_ptr().cast::<u8>();
@@ -444,71 +530,150 @@ unsafe fn find_next(handle: isize, out: *mut u8, wide: bool, layout: FindLayout)
         file::FindNextFileA(handle as _, data)
     };
     if ok == 0 {
-        dir_error(crate::teb::last_error());
+        return find_error(crt);
+    }
+    if !write_find_data(data, out, wide, layout, crt) {
         return -1;
     }
-    write_find_data(data, out, wide, layout);
     0
 }
 
-macro_rules! find_exports {
-    ($first:ident, $next:ident, $unit:ty, $layout:ident) => {
-        pub unsafe extern "win64" fn $first(spec: *const $unit, out: *mut u8) -> isize {
-            find_first(spec, out, FindLayout::$layout)
+unsafe fn find_close(crt: FileCrt, handle: isize) -> i32 {
+    if file::FindClose(handle as _) == 0 {
+        if crt == FileCrt::Ucrt {
+            errno::set(ENOENT);
+        } else {
+            dir_error(crate::teb::last_error());
         }
-        pub unsafe extern "win64" fn $next(handle: isize, out: *mut u8) -> i32 {
-            find_next(
-                handle,
-                out,
-                std::mem::size_of::<$unit>() == 2,
-                FindLayout::$layout,
-            )
-        }
-    };
+        return -1;
+    }
+    0
 }
-
-// @exports _findfirst32 _findnext32 _findfirst64i32 _findnext64i32 _findfirst64 _findnext64
-// @exports _wfindfirst32 _wfindnext32 _wfindfirst64i32 _wfindnext64i32 _wfindfirst64 _wfindnext64
-find_exports!(_findfirst32, _findnext32, u8, Time32);
-find_exports!(_findfirst64i32, _findnext64i32, u8, Time64Size32);
-find_exports!(_findfirst64, _findnext64, u8, Time64Size64);
-find_exports!(_wfindfirst32, _wfindnext32, u16, Time32);
-find_exports!(_wfindfirst64i32, _wfindnext64i32, u16, Time64Size32);
-find_exports!(_wfindfirst64, _wfindnext64, u16, Time64Size64);
 
 pub unsafe extern "win64" fn _findclose(handle: isize) -> i32 {
-    if file::FindClose(handle as _) == 0 {
-        dir_error(crate::teb::last_error());
+    find_close(FileCrt::Ucrt, handle)
+}
+
+pub unsafe extern "win64" fn _findfirst32(spec: *const u8, out: *mut u8) -> isize {
+    find_first(FileCrt::Ucrt, spec, out, FindLayout::Time32)
+}
+pub unsafe extern "win64" fn _findnext32(handle: isize, out: *mut u8) -> i32 {
+    find_next(FileCrt::Ucrt, handle, out, false, FindLayout::Time32)
+}
+
+pub unsafe extern "win64" fn _findfirst32i64(spec: *const u8, out: *mut u8) -> isize {
+    find_first(FileCrt::Ucrt, spec, out, FindLayout::Time32Size64)
+}
+pub unsafe extern "win64" fn _findnext32i64(handle: isize, out: *mut u8) -> i32 {
+    find_next(FileCrt::Ucrt, handle, out, false, FindLayout::Time32Size64)
+}
+
+pub unsafe extern "win64" fn _findfirst64i32(spec: *const u8, out: *mut u8) -> isize {
+    find_first(FileCrt::Ucrt, spec, out, FindLayout::Time64Size32)
+}
+pub unsafe extern "win64" fn _findnext64i32(handle: isize, out: *mut u8) -> i32 {
+    find_next(FileCrt::Ucrt, handle, out, false, FindLayout::Time64Size32)
+}
+
+pub unsafe extern "win64" fn _findfirst64(spec: *const u8, out: *mut u8) -> isize {
+    find_first(FileCrt::Ucrt, spec, out, FindLayout::Time64Size64)
+}
+pub unsafe extern "win64" fn _findnext64(handle: isize, out: *mut u8) -> i32 {
+    find_next(FileCrt::Ucrt, handle, out, false, FindLayout::Time64Size64)
+}
+
+pub unsafe extern "win64" fn _wfindfirst32(spec: *const u16, out: *mut u8) -> isize {
+    find_first(FileCrt::Ucrt, spec, out, FindLayout::Time32)
+}
+pub unsafe extern "win64" fn _wfindnext32(handle: isize, out: *mut u8) -> i32 {
+    find_next(FileCrt::Ucrt, handle, out, true, FindLayout::Time32)
+}
+
+pub unsafe extern "win64" fn _wfindfirst32i64(spec: *const u16, out: *mut u8) -> isize {
+    find_first(FileCrt::Ucrt, spec, out, FindLayout::Time32Size64)
+}
+pub unsafe extern "win64" fn _wfindnext32i64(handle: isize, out: *mut u8) -> i32 {
+    find_next(FileCrt::Ucrt, handle, out, true, FindLayout::Time32Size64)
+}
+
+pub unsafe extern "win64" fn _wfindfirst64i32(spec: *const u16, out: *mut u8) -> isize {
+    find_first(FileCrt::Ucrt, spec, out, FindLayout::Time64Size32)
+}
+pub unsafe extern "win64" fn _wfindnext64i32(handle: isize, out: *mut u8) -> i32 {
+    find_next(FileCrt::Ucrt, handle, out, true, FindLayout::Time64Size32)
+}
+
+pub unsafe extern "win64" fn _wfindfirst64(spec: *const u16, out: *mut u8) -> isize {
+    find_first(FileCrt::Ucrt, spec, out, FindLayout::Time64Size64)
+}
+pub unsafe extern "win64" fn _wfindnext64(handle: isize, out: *mut u8) -> i32 {
+    find_next(FileCrt::Ucrt, handle, out, true, FindLayout::Time64Size64)
+}
+
+// Keep mutations in kernel32. In particular, the file APIs reserve delete
+// access against existing CRT and Win32 opens and maintain link identity.
+fn path_failure(error: u32) -> i32 {
+    super::process::dosmaperr(error);
+    -1
+}
+
+// Lexical expansion treats empty input as a request for the guest CWD.
+// File operations must reject it before the VFS could act on that directory.
+fn file_path<T>(p: *const T) -> Option<String> {
+    let name = path_operand(p)?;
+    if name.is_empty() {
+        path_failure(err::ERROR_PATH_NOT_FOUND);
+        return None;
+    }
+    Some(name)
+}
+
+fn path_operand<T>(p: *const T) -> Option<String> {
+    if p.is_null() {
+        path_failure(err::ERROR_INVALID_PARAMETER);
+        return None;
+    }
+    match super::process::path_string(p) {
+        Ok(name) => Some(name),
+        Err(e) => {
+            let (win, crt) = match e {
+                errno::EFAULT => (err::ERROR_NOACCESS, errno::EFAULT),
+                errno::E2BIG => (206 /* ERROR_FILENAME_EXCED_RANGE */, errno::ENAMETOOLONG),
+                errno::EILSEQ => (err::ERROR_NO_UNICODE_TRANSLATION, errno::EILSEQ),
+                _ => (err::ERROR_NOT_ENOUGH_MEMORY, errno::ENOMEM),
+            };
+            super::process::dosmaperr(win);
+            errno::set(crt);
+            None
+        }
+    }
+}
+
+fn chdir_checked<T>(p: *const T, invalid: fn(&str)) -> i32 {
+    if p.is_null() {
+        super::process::dosmaperr(0);
+        invalid("_chdir: null directory");
         return -1;
+    }
+    let Some(name) = file_path(p) else { return -1 };
+    let wide = crate::strings::to_wide_z(&name);
+    if unsafe { file::SetCurrentDirectoryW(wide.as_ptr()) } == 0 {
+        return path_failure(crate::teb::last_error());
     }
     0
 }
 
-fn chdir_str(p: &str) -> i32 {
-    match crate::path::to_host(p) {
-        Some(h) if h.is_dir() => {
-            crate::path::set_cwd(p);
-            0
-        }
-        _ => {
-            errno::set(ENOENT);
-            -1
-        }
-    }
+pub(crate) unsafe fn chdir_impl(p: *const u8, invalid: fn(&str)) -> i32 {
+    chdir_checked(p, invalid)
+}
+pub(crate) unsafe fn wchdir_impl(p: *const u16, invalid: fn(&str)) -> i32 {
+    chdir_checked(p, invalid)
 }
 pub unsafe extern "win64" fn _chdir(p: *const u8) -> i32 {
-    if p.is_null() {
-        errno::set(EINVAL);
-        return -1;
-    }
-    chdir_str(&from_ansi(p))
+    chdir_impl(p, super::runtime::invalid_parameter)
 }
 pub unsafe extern "win64" fn _wchdir(p: *const u16) -> i32 {
-    if p.is_null() {
-        errno::set(EINVAL);
-        return -1;
-    }
-    chdir_str(&from_wide(p))
+    wchdir_impl(p, super::runtime::invalid_parameter)
 }
 
 // ---------------------------------------------------------------------------
@@ -517,6 +682,7 @@ pub unsafe extern "win64" fn _wchdir(p: *const u16) -> i32 {
 
 struct StatInfo {
     mode: u16,
+    nlink: u16,
     size: i64,
     atime: i64,
     mtime: i64,
@@ -524,72 +690,108 @@ struct StatInfo {
     rdev_dev: u32,
 }
 
-fn mode_bits(st: &libc::stat, win_path: Option<&str>) -> u16 {
-    let fmt = st.st_mode as u32 & libc::S_IFMT as u32;
-    let mut m: u16 = match fmt {
-        x if x == libc::S_IFDIR as u32 => 0x4000,
-        x if x == libc::S_IFREG as u32 => 0x8000,
-        x if x == libc::S_IFIFO as u32 => 0x1000,
-        _ => 0x2000,
-    };
-    let mut perm: u16 = 0x100; // read
-    if st.st_mode as u32 & 0o200 != 0 {
-        perm |= 0x80;
+impl StatInfo {
+    fn device(fd: i32, pipe: Option<u32>) -> Self {
+        Self {
+            mode: if pipe.is_some() { 0x1000 } else { 0x2000 },
+            nlink: 1,
+            size: pipe.unwrap_or_default() as i64,
+            atime: 0,
+            mtime: 0,
+            ctime: 0,
+            rdev_dev: fd as u32,
+        }
     }
-    let exec_ext = win_path.is_some_and(|p| {
-        let l = p.to_ascii_lowercase();
-        [".exe", ".com", ".bat", ".cmd"].iter().any(|e| l.ends_with(e))
-    });
-    if m == 0x4000 || exec_ext {
-        perm |= 0x40;
+
+    fn disk(
+        crt: FileCrt,
+        attrs: u32,
+        size: i64,
+        times: file::Times,
+        path: Option<&str>,
+        links: u16,
+    ) -> Self {
+        let directory = attrs & file::FILE_ATTRIBUTE_DIRECTORY != 0;
+        let mut mode = if directory { 0x4000 | 0o111 } else { 0x8000 };
+        mode |= if attrs & file::FILE_ATTRIBUTE_READONLY == 0 { 0o666 } else { 0o444 };
+        let mut drive = 0;
+        if let Some(path) = path {
+            let bytes = path.as_bytes();
+            drive = if bytes.get(1) == Some(&b':') && bytes[0].is_ascii_alphabetic() {
+                u32::from(bytes[0].to_ascii_uppercase() - b'A')
+            } else {
+                (unsafe { _getdrive() } - 1) as u32
+            };
+            if let Some((_, ext)) = path.rsplit_once('.') {
+                if ["exe", "com", "bat", "cmd"].iter().any(|e| ext.eq_ignore_ascii_case(e)) {
+                    mode |= 0o111;
+                }
+            }
+        }
+        let seconds = |t: u64| {
+            (t as i128 - crate::types::EPOCH_DIFF_100NS as i128).div_euclid(10_000_000) as i64
+        };
+        let mtime = if times.write == 0 { 0 } else { seconds(times.write) };
+        Self {
+            mode,
+            // The UCRT stat record uses one link for disk files. Legacy
+            // _fstat uses the actual count from FileStandardInformation.
+            nlink: if crt == FileCrt::Ucrt || path.is_some() { 1 } else { links },
+            size: if directory { 0 } else { size },
+            atime: if times.access == 0 { mtime } else { seconds(times.access) },
+            ctime: if crt == FileCrt::Ucrt && times.create != 0 {
+                seconds(times.create)
+            } else {
+                mtime
+            },
+            mtime,
+            rdev_dev: drive,
+        }
     }
-    m |= perm | (perm >> 3) | (perm >> 6);
-    m
 }
 
-fn stat_host(st: &libc::stat, win: Option<&str>) -> StatInfo {
-    let drive = win.and_then(|p| p.as_bytes().first().copied()).filter(|c| c.is_ascii_alphabetic()).map(|c| (c.to_ascii_uppercase() - b'A') as u32);
-    StatInfo {
-        mode: mode_bits(st, win),
-        size: st.st_size,
-        atime: st.st_atime,
-        mtime: st.st_mtime,
-        ctime: st.st_ctime,
-        rdev_dev: drive.unwrap_or(2),
+fn stat_path(crt: FileCrt, win: &str) -> Result<StatInfo, u32> {
+    let win = win.trim_end_matches(' ');
+    let bytes = win.as_bytes();
+    let slash = win.ends_with(['\\', '/']);
+    if bytes.is_empty() || (bytes.len() == 2 && bytes[1] == b':')
+        || (crt != FileCrt::Ucrt && slash && bytes.len() > 1 && bytes[bytes.len() - 2] != b':')
+    {
+        return Err(err::ERROR_FILE_NOT_FOUND);
     }
+    if crt == FileCrt::Ucrt && crate::path::device_name(win).is_some() {
+        // A CON alias is usable only while the guest has a console.
+        const FILE_READ_ATTRIBUTES: u32 = 0x80;
+        const OPEN_EXISTING: u32 = 3;
+        let handle = file::create_file(win, FILE_READ_ATTRIBUTES, OPEN_EXISTING, 0)?;
+        let kind = unsafe { file::GetFileType(handle) };
+        unsafe { crate::kernel32::threads::CloseHandle(handle) };
+        return if kind == 2 /* FILE_TYPE_CHAR */ {
+            Ok(StatInfo::device(-1, None))
+        } else {
+            Err(err::ERROR_FILE_NOT_FOUND)
+        };
+    }
+    let (attrs, metadata) = file::win_attrs(win)?;
+    if slash && attrs & file::FILE_ATTRIBUTE_DIRECTORY == 0 {
+        return Err(err::ERROR_FILE_NOT_FOUND);
+    }
+    Ok(StatInfo::disk(crt, attrs, metadata.len() as i64, file::meta_times(&metadata), Some(win), 1))
 }
 
-fn stat_path(win: &str) -> Option<StatInfo> {
-    let full = crate::path::absolute(win);
-    let Some(h) = crate::path::to_host(&full) else {
-        errno::set(ENOENT);
-        return None;
-    };
-    let c = std::ffi::CString::new(h.as_os_str().as_encoded_bytes()).ok()?;
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::stat(c.as_ptr(), &mut st) } != 0 {
-        errno::set_from_host();
-        return None;
-    }
-    Some(stat_host(&st, Some(&full)))
+fn stat_fd(crt: FileCrt, fd: i32) -> Result<StatInfo, i32> {
+    use super::stdio::DescriptorStat;
+    Ok(match super::stdio::descriptor_stat(fd)? {
+        DescriptorStat::Character => StatInfo::device(fd, None),
+        DescriptorStat::Pipe(bytes) => {
+            StatInfo::device(fd, Some(if crt == FileCrt::Ucrt { bytes } else { 0 }))
+        }
+        DescriptorStat::Disk(st) => StatInfo::disk(
+            crt, file::stat_attrs(&st, ""), st.st_size, file::stat_times(&st), None, st.st_nlink as u16,
+        ),
+    })
 }
 
-fn stat_fd(fd: i32) -> Option<StatInfo> {
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstat(fd, &mut st) } != 0 {
-        errno::set(super::errno::EBADF);
-        return None;
-    }
-    let mut i = stat_host(&st, None);
-    if i.mode & 0xF000 != 0x8000 {
-        i.rdev_dev = fd as u32;
-    } else {
-        i.rdev_dev = 0;
-    }
-    Some(i)
-}
-
-/// Layouts: (size field offset, size is 64-bit, times are 64-bit).
 #[derive(Clone, Copy)]
 enum Layout {
     S64,    // _stat64: size i64 @24, times i64 @32
@@ -598,234 +800,418 @@ enum Layout {
     S32,    // _stat32: size i32 @20, times i32 @24
 }
 
-unsafe fn fill(p: *mut u8, i: &StatInfo, l: Layout) {
-    let w16 = |o: usize, v: u16| std::ptr::write_unaligned(p.add(o) as *mut u16, v);
-    let w32 = |o: usize, v: u32| std::ptr::write_unaligned(p.add(o) as *mut u32, v);
-    let w64 = |o: usize, v: u64| std::ptr::write_unaligned(p.add(o) as *mut u64, v);
-    let size = match l {
-        Layout::S64 => 56,
-        Layout::S64i32 | Layout::S32i64 => 48,
-        Layout::S32 => 36,
-    };
-    std::ptr::write_bytes(p, 0, size);
-    w32(0, i.rdev_dev);
-    w16(6, i.mode);
-    w16(8, 1);
-    w32(16, i.rdev_dev);
-    match l {
-        Layout::S64 => {
-            w64(24, i.size as u64);
-            w64(32, i.atime as u64);
-            w64(40, i.mtime as u64);
-            w64(48, i.ctime as u64);
+impl Layout {
+    fn size(self) -> usize {
+        match self {
+            Self::S64 => 56,
+            Self::S64i32 | Self::S32i64 => 48,
+            Self::S32 => 36,
         }
-        Layout::S64i32 => {
-            w32(20, i.size as u32);
-            w64(24, i.atime as u64);
-            w64(32, i.mtime as u64);
-            w64(40, i.ctime as u64);
+    }
+
+    fn init(self, crt: FileCrt, out: *mut u8) -> bool {
+        use crate::kernel32::memory;
+        if out.is_null() {
+            crt.invalid(EINVAL, "_stat: null output");
+            return false;
         }
-        Layout::S32i64 => {
-            w64(24, i.size as u64);
-            w32(32, i.atime as u32);
-            w32(36, i.mtime as u32);
-            w32(40, i.ctime as u32);
+        // The UCRT clears the result before checking the path or descriptor.
+        // Older CRTs leave failed query buffers intact.
+        if !memory::guest_io_accessible(out as usize, self.size(), true)
+            || (crt == FileCrt::Ucrt
+                && unsafe { memory::write_guest_io_bytes(out, &[0; 56][..self.size()]) }.is_err())
+        {
+            errno::set(errno::EFAULT);
+            return false;
         }
-        Layout::S32 => {
-            w32(20, i.size as u32);
-            w32(24, i.atime as u32);
-            w32(28, i.mtime as u32);
-            w32(32, i.ctime as u32);
+        true
+    }
+
+    fn write(self, crt: FileCrt, out: *mut u8, info: StatInfo) -> i32 {
+        let wide_size = matches!(self, Self::S64 | Self::S32i64);
+        let wide_time = matches!(self, Self::S64 | Self::S64i32);
+        if crt == FileCrt::Ucrt && (info.size < 0 || (!wide_size && info.size > i32::MAX as i64)) {
+            errno::set(errno::EOVERFLOW);
+            return -1;
+        }
+        let mut record = [0u8; 56];
+        record[0..4].copy_from_slice(&info.rdev_dev.to_le_bytes());
+        record[6..8].copy_from_slice(&info.mode.to_le_bytes());
+        record[8..10].copy_from_slice(&info.nlink.to_le_bytes());
+        record[16..20].copy_from_slice(&info.rdev_dev.to_le_bytes());
+        let mut offset = if wide_size {
+            record[24..32].copy_from_slice(&info.size.to_le_bytes());
+            32
+        } else {
+            record[20..24].copy_from_slice(&(info.size as i32).to_le_bytes());
+            24
+        };
+        let last_time = if wide_time { super::time::MAX_TIME64 } else { i32::MAX as i64 };
+        for mut t in [info.atime, info.mtime, info.ctime] {
+            if crt == FileCrt::Ucrt && !(0..=last_time).contains(&t) {
+                t = -1;
+            }
+            let count = if wide_time { 8 } else { 4 };
+            record[offset..offset + count].copy_from_slice(&t.to_le_bytes()[..count]);
+            offset += count;
+        }
+        if unsafe { crate::kernel32::memory::write_guest_io_bytes(out, &record[..self.size()]) }.is_err() {
+            errno::set(errno::EFAULT);
+            return -1;
+        }
+        0
+    }
+}
+
+fn stat_impl<T>(crt: FileCrt, path: *const T, out: *mut u8, layout: Layout) -> i32 {
+    if !layout.init(crt, out) {
+        return -1;
+    }
+    if path.is_null() {
+        return crt.invalid(EINVAL, "_stat: null path");
+    }
+    let Some(win) = file_path(path) else { return -1 };
+    match stat_path(crt, &win) {
+        Ok(info) => layout.write(crt, out, info),
+        Err(e) => {
+            path_failure(e);
+            errno::set(ENOENT);
+            -1
+        }
+    }
+}
+
+fn fstat_impl(crt: FileCrt, fd: i32, out: *mut u8, layout: Layout) -> i32 {
+    if !layout.init(crt, out) {
+        return -1;
+    }
+    match stat_fd(crt, fd) {
+        Ok(info) => layout.write(crt, out, info),
+        // -2 is the reserved descriptor for an unattached standard stream.
+        Err(errno::EBADF) if fd != -2 => crt.invalid(errno::EBADF, "_fstat: invalid descriptor"),
+        Err(e) => {
+            unsafe { errno::_set_doserrno(0) };
+            errno::set(e);
+            -1
         }
     }
 }
 
 macro_rules! stat_fns {
-    ($($name:ident, $wname:ident, $fname:ident => $layout:expr;)*) => {$(
+    ($crt:expr; $($name:ident, $wname:ident, $fname:ident => $layout:expr;)*) => {$(
         pub unsafe extern "win64" fn $name(path: *const u8, buf: *mut u8) -> i32 {
-            if path.is_null() || buf.is_null() { errno::set(EINVAL); return -1; }
-            match stat_path(&from_ansi(path)) { Some(i) => { fill(buf, &i, $layout); 0 } None => -1 }
+            stat_impl($crt, path, buf, $layout)
         }
         pub unsafe extern "win64" fn $wname(path: *const u16, buf: *mut u8) -> i32 {
-            if path.is_null() || buf.is_null() { errno::set(EINVAL); return -1; }
-            match stat_path(&from_wide(path)) { Some(i) => { fill(buf, &i, $layout); 0 } None => -1 }
+            stat_impl($crt, path, buf, $layout)
         }
         pub unsafe extern "win64" fn $fname(fd: i32, buf: *mut u8) -> i32 {
-            if buf.is_null() { errno::set(EINVAL); return -1; }
-            match stat_fd(fd) { Some(i) => { fill(buf, &i, $layout); 0 } None => -1 }
+            fstat_impl($crt, fd, buf, $layout)
         }
     )*};
 }
 
-// @exports _stat64 _wstat64 _fstat64 _stat64i32 _wstat64i32 _fstat64i32 _stat32i64 _wstat32i64 _fstat32i64 _stat32 _wstat32 _fstat32
-stat_fns! {
-    _stat64, _wstat64, _fstat64 => Layout::S64;
-    _stat64i32, _wstat64i32, _fstat64i32 => Layout::S64i32;
-    _stat32i64, _wstat32i64, _fstat32i64 => Layout::S32i64;
-    _stat32, _wstat32, _fstat32 => Layout::S32;
+pub unsafe extern "win64" fn _stat64(path: *const u8, buf: *mut u8) -> i32 {
+    stat_impl(FileCrt::Ucrt, path, buf, Layout::S64)
+}
+pub unsafe extern "win64" fn _wstat64(path: *const u16, buf: *mut u8) -> i32 {
+    stat_impl(FileCrt::Ucrt, path, buf, Layout::S64)
+}
+pub unsafe extern "win64" fn _fstat64(fd: i32, buf: *mut u8) -> i32 {
+    fstat_impl(FileCrt::Ucrt, fd, buf, Layout::S64)
+}
+
+pub unsafe extern "win64" fn _stat64i32(path: *const u8, buf: *mut u8) -> i32 {
+    stat_impl(FileCrt::Ucrt, path, buf, Layout::S64i32)
+}
+pub unsafe extern "win64" fn _wstat64i32(path: *const u16, buf: *mut u8) -> i32 {
+    stat_impl(FileCrt::Ucrt, path, buf, Layout::S64i32)
+}
+pub unsafe extern "win64" fn _fstat64i32(fd: i32, buf: *mut u8) -> i32 {
+    fstat_impl(FileCrt::Ucrt, fd, buf, Layout::S64i32)
+}
+
+pub unsafe extern "win64" fn _stat32i64(path: *const u8, buf: *mut u8) -> i32 {
+    stat_impl(FileCrt::Ucrt, path, buf, Layout::S32i64)
+}
+pub unsafe extern "win64" fn _wstat32i64(path: *const u16, buf: *mut u8) -> i32 {
+    stat_impl(FileCrt::Ucrt, path, buf, Layout::S32i64)
+}
+pub unsafe extern "win64" fn _fstat32i64(fd: i32, buf: *mut u8) -> i32 {
+    fstat_impl(FileCrt::Ucrt, fd, buf, Layout::S32i64)
+}
+
+pub unsafe extern "win64" fn _stat32(path: *const u8, buf: *mut u8) -> i32 {
+    stat_impl(FileCrt::Ucrt, path, buf, Layout::S32)
+}
+pub unsafe extern "win64" fn _wstat32(path: *const u16, buf: *mut u8) -> i32 {
+    stat_impl(FileCrt::Ucrt, path, buf, Layout::S32)
+}
+pub unsafe extern "win64" fn _fstat32(fd: i32, buf: *mut u8) -> i32 {
+    fstat_impl(FileCrt::Ucrt, fd, buf, Layout::S32)
+}
+
+// The older CRTs use an errno-only or process-wide validation callback.
+// Keeping the choice explicit also covers re-entry from a guest handler.
+macro_rules! legacy_file_queries {
+    ($crt:expr;
+     $cwd:ident, $wcwd:ident, $dcwd:ident, $wdcwd:ident, $free:ident, $chmod:ident, $wchmod:ident, $close:ident;
+     $($first:ident, $next:ident, $unit:ty, $layout:ident;)*) => {
+        pub unsafe extern "win64" fn $cwd(out: *mut u8, max: i32) -> *mut u8 {
+            super::getdcwd_impl($crt, 0, out, max)
+        }
+        pub unsafe extern "win64" fn $wcwd(out: *mut u16, max: i32) -> *mut u16 {
+            super::getdcwd_impl($crt, 0, out, max)
+        }
+        pub unsafe extern "win64" fn $dcwd(drive: i32, out: *mut u8, max: i32) -> *mut u8 {
+            super::getdcwd_impl($crt, drive, out, max)
+        }
+        pub unsafe extern "win64" fn $wdcwd(drive: i32, out: *mut u16, max: i32) -> *mut u16 {
+            super::getdcwd_impl($crt, drive, out, max)
+        }
+        pub unsafe extern "win64" fn $free(drive: u32, out: *mut u32) -> u32 {
+            super::getdiskfree_impl($crt, drive, out)
+        }
+        pub unsafe extern "win64" fn $chmod(path: *const u8, flags: i32) -> i32 {
+            super::chmod_impl($crt, path, flags)
+        }
+        pub unsafe extern "win64" fn $wchmod(path: *const u16, flags: i32) -> i32 {
+            super::chmod_impl($crt, path, flags)
+        }
+        pub unsafe extern "win64" fn $close(handle: isize) -> i32 {
+            super::find_close($crt, handle)
+        }
+        $(
+            pub unsafe extern "win64" fn $first(spec: *const $unit, out: *mut u8) -> isize {
+                super::find_first($crt, spec, out, super::FindLayout::$layout)
+            }
+            pub unsafe extern "win64" fn $next(handle: isize, out: *mut u8) -> i32 {
+                super::find_next(
+                    $crt, handle, out, std::mem::size_of::<$unit>() == 2, super::FindLayout::$layout,
+                )
+            }
+        )*
+    };
+}
+
+pub(crate) mod legacy_stats {
+    use super::{fstat_impl, stat_impl, Layout, FileCrt};
+    stat_fns! {
+        FileCrt::Legacy;
+        _stat64, _wstat64, _fstat64 => Layout::S64;
+        _stat64i32, _wstat64i32, _fstat64i32 => Layout::S64i32;
+    }
+    legacy_file_queries! {
+        FileCrt::Legacy;
+        _getcwd, _wgetcwd, _getdcwd, _wgetdcwd, _getdiskfree, _chmod, _wchmod, _findclose;
+        _findfirst32, _findnext32, u8, Time32;
+        _findfirst64i32, _findnext64i32, u8, Time64Size32;
+        _findfirst64, _findnext64, u8, Time64Size64;
+        _wfindfirst32, _wfindnext32, u16, Time32;
+        _wfindfirst64i32, _wfindnext64i32, u16, Time64Size32;
+        _wfindfirst64, _wfindnext64, u16, Time64Size64;
+    }
+}
+
+pub(crate) mod vc_stats {
+    use super::{fstat_impl, stat_impl, Layout, FileCrt};
+    stat_fns! {
+        FileCrt::Vc;
+        _stat64, _wstat64, _fstat64 => Layout::S64;
+        _stat64i32, _wstat64i32, _fstat64i32 => Layout::S64i32;
+        _stat32i64, _wstat32i64, _fstat32i64 => Layout::S32i64;
+        _stat32, _wstat32, _fstat32 => Layout::S32;
+    }
+    legacy_file_queries! {
+        FileCrt::Vc;
+        _getcwd, _wgetcwd, _getdcwd, _wgetdcwd, _getdiskfree, _chmod, _wchmod, _findclose;
+        _findfirst32, _findnext32, u8, Time32;
+        _findfirst32i64, _findnext32i64, u8, Time32Size64;
+        _findfirst64i32, _findnext64i32, u8, Time64Size32;
+        _findfirst64, _findnext64, u8, Time64Size64;
+        _wfindfirst32, _wfindnext32, u16, Time32;
+        _wfindfirst32i64, _wfindnext32i64, u16, Time32Size64;
+        _wfindfirst64i32, _wfindnext64i32, u16, Time64Size32;
+        _wfindfirst64, _wfindnext64, u16, Time64Size64;
+    }
 }
 
 // ---------------------------------------------------------------------------
 // access / mkdir / rmdir / remove / rename
 // ---------------------------------------------------------------------------
 
-fn access_str(p: &str, mode: i32) -> i32 {
-    let Some(i) = stat_path(p) else { return errno::ENOENT };
-    if mode & 2 != 0 && i.mode & 0x80 == 0 {
-        return EACCES;
+// Windows checks the read-only file attribute, not the host's effective
+// uid. Directory write tests check only for existence. Validate the mode
+// before querying attributes so an invalid argument wins over ENOENT.
+unsafe fn access_checked<T>(
+    p: *const T,
+    mode: i32,
+    secure: bool,
+    invalid: fn(&str),
+) -> i32 {
+    if p.is_null() || mode & !6 != 0 {
+        errno::set(EINVAL);
+        invalid("_access: invalid path or mode");
+        return if secure { EINVAL } else { -1 };
     }
-    if mode & !6 != 0 {
-        return EINVAL;
+    let Some(name) = file_path(p) else {
+        return if secure { errno::get() } else { -1 };
+    };
+    let wide = crate::strings::to_wide_z(&name);
+    let attrs = file::GetFileAttributesW(wide.as_ptr());
+    if attrs == file::INVALID_FILE_ATTRIBUTES {
+        super::process::dosmaperr(crate::teb::last_error());
+    } else if mode & 2 != 0
+        && attrs & (file::FILE_ATTRIBUTE_READONLY | file::FILE_ATTRIBUTE_DIRECTORY)
+            == file::FILE_ATTRIBUTE_READONLY
+    {
+        super::process::dosmaperr(err::ERROR_ACCESS_DENIED);
+    } else {
+        return 0;
+    }
+    if secure { errno::get() } else { -1 }
+}
+
+pub(crate) unsafe fn access_impl(
+    p: *const u8,
+    mode: i32,
+    secure: bool,
+    invalid: fn(&str),
+) -> i32 {
+    access_checked(p, mode, secure, invalid)
+}
+
+pub(crate) unsafe fn waccess_impl(
+    p: *const u16,
+    mode: i32,
+    secure: bool,
+    invalid: fn(&str),
+) -> i32 {
+    access_checked(p, mode, secure, invalid)
+}
+
+pub unsafe extern "win64" fn _access(p: *const u8, mode: i32) -> i32 {
+    access_impl(p, mode, false, super::runtime::invalid_parameter)
+}
+pub unsafe extern "win64" fn _waccess(p: *const u16, mode: i32) -> i32 {
+    waccess_impl(p, mode, false, super::runtime::invalid_parameter)
+}
+pub unsafe extern "win64" fn _access_s(p: *const u8, mode: i32) -> i32 {
+    access_impl(p, mode, true, super::runtime::invalid_parameter)
+}
+pub unsafe extern "win64" fn _waccess_s(p: *const u16, mode: i32) -> i32 {
+    waccess_impl(p, mode, true, super::runtime::invalid_parameter)
+}
+
+fn mkdir_checked<T>(p: *const T) -> i32 {
+    let Some(name) = file_path(p) else { return -1 };
+    let wide = crate::strings::to_wide_z(&name);
+    if unsafe { file::CreateDirectoryW(wide.as_ptr(), std::ptr::null_mut()) } == 0 {
+        return path_failure(crate::teb::last_error());
     }
     0
 }
-pub unsafe extern "win64" fn _access(p: *const u8, mode: i32) -> i32 {
-    if p.is_null() {
-        errno::set(EINVAL);
-        return -1;
-    }
-    match access_str(&from_ansi(p), mode) {
-        0 => 0,
-        e => {
-            errno::set(e);
-            -1
-        }
-    }
-}
-pub unsafe extern "win64" fn _waccess(p: *const u16, mode: i32) -> i32 {
-    if p.is_null() {
-        errno::set(EINVAL);
-        return -1;
-    }
-    match access_str(&from_wide(p), mode) {
-        0 => 0,
-        e => {
-            errno::set(e);
-            -1
-        }
-    }
-}
-pub unsafe extern "win64" fn _access_s(p: *const u8, mode: i32) -> i32 {
-    if p.is_null() {
-        return EINVAL;
-    }
-    access_str(&from_ansi(p), mode)
-}
-pub unsafe extern "win64" fn _waccess_s(p: *const u16, mode: i32) -> i32 {
-    if p.is_null() {
-        return EINVAL;
-    }
-    access_str(&from_wide(p), mode)
-}
 
-fn io_err(e: std::io::Error) -> i32 {
-    let code = e.raw_os_error().map(errno::from_host).unwrap_or(EINVAL);
-    errno::set(code);
-    -1
-}
-
-fn host_or_enoent(p: &str) -> Option<std::path::PathBuf> {
-    let h = crate::path::to_host(p);
-    if h.is_none() {
-        errno::set(ENOENT);
-    }
-    h
-}
-
-fn mkdir_str(p: &str) -> i32 {
-    let Some(h) = host_or_enoent(p) else { return -1 };
-    if crate::path::is_protected_host_write(&h) {
-        errno::set(EACCES);
-        return -1;
-    }
-    std::fs::create_dir(&h).map(|_| 0).unwrap_or_else(io_err)
-}
-fn rmdir_str(p: &str) -> i32 {
-    let Some(h) = host_or_enoent(p) else { return -1 };
-    if crate::path::is_protected_host_remove_or_rename(&h) {
-        errno::set(EACCES);
-        return -1;
-    }
-    std::fs::remove_dir(&h).map(|_| 0).unwrap_or_else(io_err)
-}
-fn remove_str(p: &str) -> i32 {
-    let Some(h) = host_or_enoent(p) else { return -1 };
-    if crate::path::is_protected_host_remove_or_rename(&h) {
-        errno::set(EACCES);
-        return -1;
-    }
-    if h.is_dir() {
-        errno::set(EACCES);
-        return -1;
-    }
-    std::fs::remove_file(&h).map(|_| 0).unwrap_or_else(io_err)
-}
-fn rename_str(a: &str, b: &str) -> i32 {
-    let (Some(ha), Some(hb)) = (host_or_enoent(a), host_or_enoent(b)) else { return -1 };
-    if crate::path::is_protected_host_remove_or_rename(&ha)
-        || crate::path::is_protected_host_remove_or_rename(&hb)
+fn is_current_or_root(name: &str) -> bool {
+    let absolute = crate::path::absolute(name);
+    if absolute.ends_with(":\\") || absolute.encode_utf16().map(crate::ntdll::upcase_unit)
+        .eq(crate::path::cwd().encode_utf16().map(crate::ntdll::upcase_unit))
     {
-        errno::set(EACCES);
+        return true;
+    }
+    if crate::path::is_unc_path(&absolute) {
+        let body = absolute.trim_start_matches('\\');
+        return crate::path::unc_parts(body).is_some_and(|(_, _, tail)| tail.trim_matches('\\').is_empty());
+    }
+    false
+}
+
+fn rmdir_checked<T>(p: *const T) -> i32 {
+    let Some(name) = file_path(p) else { return -1 };
+    let wide = crate::strings::to_wide_z(&name);
+    // MS CRT _rmdir reports ENOTEMPTY for a non-directory, root or CWD.
+    if is_current_or_root(&name) {
+        return path_failure(err::ERROR_DIR_NOT_EMPTY);
+    }
+    let attrs = unsafe { file::GetFileAttributesW(wide.as_ptr()) };
+    if attrs == u32::MAX {
+        return path_failure(crate::teb::last_error());
+    }
+    if attrs & file::FILE_ATTRIBUTE_DIRECTORY == 0 {
+        return path_failure(err::ERROR_DIR_NOT_EMPTY);
+    }
+    if unsafe { file::RemoveDirectoryW(wide.as_ptr()) } == 0 {
+        return path_failure(crate::teb::last_error());
+    }
+    0
+}
+
+fn unlink_checked<T>(p: *const T) -> i32 {
+    let Some(name) = file_path(p) else { return -1 };
+    let wide = crate::strings::to_wide_z(&name);
+    if unsafe { file::DeleteFileW(wide.as_ptr()) } == 0 {
+        return path_failure(crate::teb::last_error());
+    }
+    0
+}
+
+fn rename_checked<T>(src: *const T, dst: *const T) -> i32 {
+    const MOVEFILE_COPY_ALLOWED: u32 = 2;
+    let Some(from) = file_path(src) else { return -1 };
+    let Some(to) = file_path(dst) else { return -1 };
+    if is_current_or_root(&from) {
+        return path_failure(err::ERROR_ACCESS_DENIED);
+    }
+    if file::move_file(&from, &to, MOVEFILE_COPY_ALLOWED) == 0 {
+        let error = crate::teb::last_error();
+        super::process::dosmaperr(error);
+        if matches!(error, err::ERROR_ALREADY_EXISTS | err::ERROR_FILE_EXISTS) {
+            // rename reports EACCES for a collision, while mkdir reports EEXIST.
+            errno::set(EACCES);
+        }
         return -1;
     }
-    if !ha.exists() {
-        errno::set(ENOENT);
-        return -1;
-    }
-    // Windows rename() fails if the destination exists.
-    if hb.exists() && !hb.as_os_str().eq_ignore_ascii_case(ha.as_os_str()) {
-        errno::set(EACCES);
-        return -1;
-    }
-    std::fs::rename(&ha, &hb).map(|_| 0).unwrap_or_else(io_err)
+    0
 }
 
 pub unsafe extern "win64" fn _mkdir(p: *const u8) -> i32 {
-    mkdir_str(&from_ansi(p))
+    mkdir_checked(p)
 }
 pub unsafe extern "win64" fn _wmkdir(p: *const u16) -> i32 {
-    mkdir_str(&from_wide(p))
+    mkdir_checked(p)
 }
 pub unsafe extern "win64" fn _rmdir(p: *const u8) -> i32 {
-    rmdir_str(&from_ansi(p))
+    rmdir_checked(p)
 }
 pub unsafe extern "win64" fn _wrmdir(p: *const u16) -> i32 {
-    rmdir_str(&from_wide(p))
+    rmdir_checked(p)
 }
 pub unsafe extern "win64" fn remove(p: *const u8) -> i32 {
-    remove_str(&from_ansi(p))
+    unlink_checked(p)
 }
 pub unsafe extern "win64" fn _wremove(p: *const u16) -> i32 {
-    remove_str(&from_wide(p))
+    unlink_checked(p)
 }
 pub unsafe extern "win64" fn _unlink(p: *const u8) -> i32 {
-    remove_str(&from_ansi(p))
+    unlink_checked(p)
 }
 pub unsafe extern "win64" fn _wunlink(p: *const u16) -> i32 {
-    remove_str(&from_wide(p))
+    unlink_checked(p)
 }
 pub unsafe extern "win64" fn rename(a: *const u8, b: *const u8) -> i32 {
-    rename_str(&from_ansi(a), &from_ansi(b))
+    rename_checked(a, b)
 }
 pub unsafe extern "win64" fn _wrename(a: *const u16, b: *const u16) -> i32 {
-    rename_str(&from_wide(a), &from_wide(b))
+    rename_checked(a, b)
 }
 
-pub unsafe extern "win64" fn _chmod(path: *const u8, flags: i32) -> i32 {
-    if path.is_null() {
-        errno::set(EINVAL);
-        return -1;
+unsafe fn chmod_impl<T>(crt: FileCrt, name: *const T, flags: i32) -> i32 {
+    if name.is_null() {
+        return crt.invalid(EINVAL, "_chmod: null path");
     }
-    let wide = crate::strings::to_wide_z(&from_ansi(path));
-    _wchmod(wide.as_ptr(), flags)
-}
-
-pub unsafe extern "win64" fn _wchmod(path: *const u16, flags: i32) -> i32 {
-    if path.is_null() {
-        errno::set(EINVAL);
-        return -1;
-    }
-    let attrs = file::GetFileAttributesW(path);
+    let Some(name) = file_path(name) else { return -1 };
+    let wide = crate::strings::to_wide_z(&name);
+    let attrs = file::GetFileAttributesW(wide.as_ptr());
     if attrs != file::INVALID_FILE_ATTRIBUTES {
         // _S_IWRITE is the only mode bit that participates in the DOS attribute change.
         let update = if flags & 0o200 != 0 {
@@ -833,40 +1219,64 @@ pub unsafe extern "win64" fn _wchmod(path: *const u16, flags: i32) -> i32 {
         } else {
             attrs | file::FILE_ATTRIBUTE_READONLY
         };
-        if update == attrs || file::SetFileAttributesW(path, update) != 0 {
+        if update == attrs || file::SetFileAttributesW(wide.as_ptr(), update) != 0 {
             return 0;
         }
     }
-    dir_error(crate::teb::last_error());
-    -1
+    path_failure(crate::teb::last_error())
+}
+
+pub unsafe extern "win64" fn _chmod(path: *const u8, flags: i32) -> i32 {
+    chmod_impl(FileCrt::Ucrt, path, flags)
+}
+
+pub unsafe extern "win64" fn _wchmod(path: *const u16, flags: i32) -> i32 {
+    chmod_impl(FileCrt::Ucrt, path, flags)
+}
+
+unsafe fn fullpath_impl<T>(buf: *mut T, path: *const T, max: usize) -> *mut T {
+    let name = if path.is_null() {
+        crate::path::cwd()
+    } else {
+        let Some(name) = path_operand(path) else { return std::ptr::null_mut() };
+        if name.is_empty() {
+            crate::path::cwd()
+        } else {
+            file::full_path_preserving_trailing_sep(&name)
+        }
+    };
+    let cap = if buf.is_null() { 0 } else { max.min(i32::MAX as usize) as i32 };
+    directory_string(&name, buf, cap)
 }
 
 pub unsafe extern "win64" fn _fullpath(buf: *mut u8, p: *const u8, max: usize) -> *mut u8 {
-    let full = if p.is_null() || *p == 0 {
-        crate::path::cwd()
-    } else {
-        crate::path::absolute(&from_ansi(p))
-    };
-    let cap = if buf.is_null() {
-        0
-    } else {
-        max.min(i32::MAX as usize) as i32
-    };
-    dir_result(full.as_bytes(), buf, cap)
+    fullpath_impl(buf, p, max)
 }
 
 pub unsafe extern "win64" fn _wfullpath(buf: *mut u16, p: *const u16, max: usize) -> *mut u16 {
-    let full = if p.is_null() || p.read_unaligned() == 0 {
-        crate::path::cwd()
-    } else {
-        crate::path::absolute(&from_wide(p))
-    };
-    let cap = if buf.is_null() {
-        0
-    } else {
-        max.min(i32::MAX as usize) as i32
-    };
-    dir_result(&full.encode_utf16().collect::<Vec<_>>(), buf, cap)
+    fullpath_impl(buf, p, max)
+}
+
+// Quoted semicolons belong to the directory name. Empty components do
+// not end the search. Both _searchenv and the spawn/exec 'p' forms use
+// the guest environment and search the current directory separately.
+pub(super) fn search_directories(paths: &str) -> impl Iterator<Item = String> + '_ {
+    let mut quoted = false;
+    paths.split(move |ch| {
+        if ch == '"' {
+            quoted = !quoted;
+        }
+        ch == ';' && !quoted
+    }).filter_map(|part| {
+        let mut directory = part.replace('"', "");
+        if directory.is_empty() {
+            return None;
+        }
+        if !directory.ends_with(['\\', '/']) {
+            directory.push('\\');
+        }
+        Some(directory)
+    })
 }
 
 unsafe fn search_path<T: Copy + Default>(
@@ -876,9 +1286,13 @@ unsafe fn search_path<T: Copy + Default>(
     count: usize,
     read: unsafe fn(*const T) -> String,
     encode: impl Fn(&str) -> Vec<T>,
+    invalid: fn(&str),
+    before_lookup: fn(),
 ) -> i32 {
     if filename.is_null() || out.is_null() || count == 0 {
-        return invalid_env("_searchenv_s: invalid path or output");
+        errno::set(EINVAL);
+        invalid("_searchenv_s: invalid path or output");
+        return EINVAL;
     }
     let name = read(filename);
     out.write_unaligned(T::default());
@@ -896,43 +1310,23 @@ unsafe fn search_path<T: Copy + Default>(
         return 0;
     }
 
-    // Use the guest process environment. Quoted semicolons belong to the
+    // Read the CRT environment. Quoted semicolons belong to the
     // directory name, and an empty element does not terminate the search.
     if !name.is_empty() && !env.is_null() {
-        if let Some(paths) = pr::get_env(&read(env)) {
-            let mut quoted = false;
-            let mut dir = String::new();
-            for ch in paths.chars().map(Some).chain(std::iter::once(None)) {
-                match ch {
-                    Some('"') => {
-                        quoted = !quoted;
-                        continue;
-                    }
-                    Some(';') if !quoted => {}
-                    Some(c) => {
-                        dir.push(c);
-                        continue;
-                    }
-                    None => {}
-                }
-                if dir.is_empty() {
-                    continue;
-                }
-                if !dir.ends_with(['\\', '/']) {
-                    dir.push('\\');
-                }
+        before_lookup();
+        if let Some(paths) = super::runtime::getenv_string(&read(env)) {
+            for mut dir in search_directories(&paths) {
                 dir.push_str(&name);
                 let candidate = encode(&dir);
                 if candidate.len() < 260 && exists(&dir) {
                     if candidate.len() >= count {
                         errno::set(ERANGE);
-                        super::runtime::invalid_parameter("_searchenv_s: output too small");
+                        invalid("_searchenv_s: output too small");
                         return ERANGE;
                     }
                     copy_units(out, &candidate);
                     return 0;
                 }
-                dir.clear();
             }
         }
     }
@@ -946,9 +1340,17 @@ pub unsafe extern "win64" fn _searchenv_s(
     out: *mut u8,
     count: usize,
 ) -> i32 {
-    search_path(filename, env, out, count, from_ansi, |s| {
-        s.as_bytes().to_vec()
-    })
+    searchenv_s_impl(filename, env, out, count, super::runtime::invalid_parameter)
+}
+
+pub(crate) unsafe fn searchenv_s_impl(
+    filename: *const u8,
+    env: *const u8,
+    out: *mut u8,
+    count: usize,
+    invalid: fn(&str),
+) -> i32 {
+    search_path(filename, env, out, count, from_ansi, |s| s.as_bytes().to_vec(), invalid, || {})
 }
 
 pub unsafe extern "win64" fn _wsearchenv_s(
@@ -957,14 +1359,18 @@ pub unsafe extern "win64" fn _wsearchenv_s(
     out: *mut u16,
     count: usize,
 ) -> i32 {
-    search_path(
-        filename,
-        env,
-        out,
-        count,
-        from_wide,
-        crate::strings::to_wide,
-    )
+    wsearchenv_s_impl(filename, env, out, count, super::runtime::invalid_parameter, || {})
+}
+
+pub(crate) unsafe fn wsearchenv_s_impl(
+    filename: *const u16,
+    env: *const u16,
+    out: *mut u16,
+    count: usize,
+    invalid: fn(&str),
+    before_lookup: fn(),
+) -> i32 {
+    search_path(filename, env, out, count, from_wide, crate::strings::to_wide, invalid, before_lookup)
 }
 
 pub unsafe extern "win64" fn _searchenv(filename: *const u8, env: *const u8, out: *mut u8) {
@@ -977,12 +1383,14 @@ pub unsafe extern "win64" fn _wsearchenv(filename: *const u16, env: *const u16, 
 
 // Walk the original bytes/code units. A DBCS trail byte can be a backslash,
 // and a lone UTF-16 surrogate must round trip unchanged.
-unsafe fn split_path_units<T: Copy + Default + Into<u32>>(
+pub(crate) unsafe fn split_path_units<T: Copy + Default + Into<u32>>(
     path: *const T,
     outputs: [(*mut T, usize); 4],
+    invalid: fn(&str),
 ) -> i32 {
     if path.is_null() || outputs.iter().any(|(p, n)| p.is_null() != (*n == 0)) {
         errno::set(EINVAL);
+        invalid("_splitpath_s: invalid input or output size");
         return EINVAL;
     }
     let mut s = Vec::new();
@@ -1057,6 +1465,7 @@ pub unsafe extern "win64" fn _splitpath_s(
             (fname, fname_sz),
             (ext, ext_sz),
         ],
+        super::runtime::invalid_parameter,
     )
 }
 
@@ -1079,6 +1488,7 @@ pub unsafe extern "win64" fn _wsplitpath_s(
             (fname, fname_sz),
             (ext, ext_sz),
         ],
+        super::runtime::invalid_parameter,
     )
 }
 
@@ -1088,7 +1498,7 @@ unsafe fn split_unchecked<T: Copy + Default + Into<u32>>(path: *const T, outputs
         let cap = sizes.next().unwrap();
         (p, if p.is_null() { 0 } else { cap })
     });
-    let _ = split_path_units(path, parts);
+    let _ = split_path_units(path, parts, |_| {});
 }
 
 pub unsafe extern "win64" fn _splitpath(
@@ -1213,9 +1623,21 @@ pub unsafe extern "win64" fn _makepath_s(
     fname: *const u8,
     ext: *const u8,
 ) -> i32 {
+    makepath_s_impl(path, size, drive, dir, fname, ext, super::runtime::invalid_parameter)
+}
+
+pub(crate) unsafe fn makepath_s_impl(
+    path: *mut u8,
+    size: usize,
+    drive: *const u8,
+    dir: *const u8,
+    fname: *const u8,
+    ext: *const u8,
+    invalid: fn(&str),
+) -> i32 {
     if path.is_null() || size == 0 {
         errno::set(EINVAL);
-        super::runtime::invalid_parameter("_makepath_s");
+        invalid("_makepath_s");
         return EINVAL;
     }
     let d = if drive.is_null() { None } else { Some(crate::strings::cstr_slice(drive)) };
@@ -1223,10 +1645,10 @@ pub unsafe extern "win64" fn _makepath_s(
     let f = if fname.is_null() { None } else { Some(crate::strings::cstr_slice(fname)) };
     let e = if ext.is_null() { None } else { Some(crate::strings::cstr_slice(ext)) };
     let bytes = compose_win_path_bytes(d, dr, f, e);
-    if bytes.len() + 1 > size {
+    if bytes.len() >= size {
         *path = 0;
         errno::set(ERANGE);
-        super::runtime::invalid_parameter("_makepath_s");
+        invalid("_makepath_s");
         return ERANGE;
     }
     std::ptr::copy_nonoverlapping(bytes.as_ptr(), path, bytes.len());
@@ -1252,9 +1674,21 @@ pub unsafe extern "win64" fn _wmakepath_s(
     fname: *const u16,
     ext: *const u16,
 ) -> i32 {
+    wmakepath_s_impl(path, size, drive, dir, fname, ext, super::runtime::invalid_parameter)
+}
+
+pub(crate) unsafe fn wmakepath_s_impl(
+    path: *mut u16,
+    size: usize,
+    drive: *const u16,
+    dir: *const u16,
+    fname: *const u16,
+    ext: *const u16,
+    invalid: fn(&str),
+) -> i32 {
     if path.is_null() || size == 0 {
         errno::set(EINVAL);
-        super::runtime::invalid_parameter("_wmakepath_s");
+        invalid("_wmakepath_s");
         return EINVAL;
     }
     let d = if drive.is_null() {
@@ -1278,10 +1712,10 @@ pub unsafe extern "win64" fn _wmakepath_s(
         Some(crate::strings::read_wide_units_z(ext, crate::strings::DEFAULT_MAX_STR_LEN))
     };
     let units = compose_win_path_wide(d.as_deref(), dr.as_deref(), f.as_deref(), e.as_deref());
-    if units.len() + 1 > size {
+    if units.len() >= size {
         path.write_unaligned(0);
         errno::set(ERANGE);
-        super::runtime::invalid_parameter("_wmakepath_s");
+        invalid("_wmakepath_s");
         return ERANGE;
     }
     for (i, &u) in units.iter().enumerate() {
@@ -1305,6 +1739,7 @@ pub unsafe extern "win64" fn _wmakepath(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::process as pr;
     #[test]
     fn find_layouts_preserve_time_width_size_and_guards() {
         unsafe {
@@ -1320,19 +1755,26 @@ mod tests {
             data[44..46].copy_from_slice(b"q\0");
             for (layout, name) in [
                 (FindLayout::Time32, 20),
+                (FindLayout::Time32Size64, 24),
                 (FindLayout::Time64Size32, 36),
                 (FindLayout::Time64Size64, 40),
             ] {
                 let mut buf = [0xa5u8; 64];
                 let dst = buf.as_mut_ptr().add(1);
-                write_find_data(data.as_ptr(), dst, false, layout);
+                assert!(write_find_data(data.as_ptr(), dst, false, layout, FileCrt::Legacy));
                 assert_eq!(dst.cast::<u32>().read_unaligned(), 0);
-                if matches!(layout, FindLayout::Time32) {
+                if matches!(layout, FindLayout::Time32 | FindLayout::Time32Size64) {
                     assert_eq!(
                         dst.add(12).cast::<i32>().read_unaligned(),
                         seconds[2] as i32
                     );
+                    assert!(write_find_data(data.as_ptr(), dst, false, layout, FileCrt::Ucrt));
+                    assert_eq!(dst.add(8).cast::<i32>().read_unaligned(), -1);
+                    assert_eq!(dst.add(12).cast::<i32>().read_unaligned(), -1);
                     assert_eq!(dst.add(16).cast::<u32>().read_unaligned(), 13);
+                    if name == 24 {
+                        assert_eq!(dst.add(16).cast::<u64>().read_unaligned(), (7u64 << 32) + 13);
+                    }
                 } else {
                     assert_eq!(dst.add(4).cast::<u32>().read_unaligned(), 0xa5a5a5a5);
                     assert_eq!(dst.add(24).cast::<i64>().read_unaligned(), seconds[2]);
@@ -1351,12 +1793,106 @@ mod tests {
     }
 
     #[test]
+    fn directory_queries_validate_before_consuming_guest_outputs() {
+        use crate::ucrt::runtime;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "win64" fn invalid(
+            _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64,
+        ) -> u64 {
+            CALLS.fetch_add(1, Ordering::Relaxed);
+            0
+        }
+
+        let mut buf = [0x5au8; 578];
+        unsafe {
+            let dest = buf.as_mut_ptr().add(1);
+            let null = std::ptr::null();
+            let set = runtime::_set_thread_local_invalid_parameter_handler;
+            CALLS.store(0, Ordering::Relaxed);
+            let saved = set(invalid as *const () as usize);
+            let cd1 = _getcwd(dest, 0);
+            let cd2 = _wgetdcwd(27, dest.cast(), 256);
+            let drive_error = errno::get();
+            let cd3 = _getdcwd(0, dest, -1);
+            let free1 = _getdiskfree(27, dest.cast());
+            let free2 = _getdiskfree(0, std::ptr::null_mut());
+            let c1 = _chmod(null, 0o600);
+            let c2 = _wchmod(std::ptr::null(), 0o600);
+            let f1 = _findfirst64(null, dest);
+            let f2 = _wfindfirst32i64([0u16].as_ptr(), std::ptr::null_mut());
+            let n1 = _findnext32(0, dest);
+            let n2 = _wfindnext64i32(-1, dest);
+            let n3 = _findnext64(12, std::ptr::null_mut());
+            let last = errno::get();
+            let bad_legacy = legacy_stats::_getdiskfree(27, dest.cast());
+            let old_null = legacy_stats::_chmod(null, 0);
+            set(saved);
+            assert!(cd1.is_null() && cd2.is_null() && cd3.is_null());
+            assert_eq!(drive_error, EACCES);
+            assert_eq!((free1, free2), (EINVAL as u32, EINVAL as u32));
+            assert_eq!((c1, c2, f1, f2, n1, n2, n3), (-1, -1, -1, -1, -1, -1, -1));
+            assert_eq!(last, EINVAL);
+            assert_eq!((old_null, bad_legacy), (-1, err::ERROR_INVALID_PARAMETER));
+            assert_eq!(CALLS.load(Ordering::Relaxed), 12);
+            assert_eq!(buf, [0x5a; 578]);
+        }
+    }
+
+    #[test]
+    fn lexical_fullpath_preserves_separators_and_empty_chmod_cannot_mutate_cwd() {
+        use crate::strings::to_wide_z;
+        let private = PrivateDir::new();
+        let _mount = crate::path::tests::scoped_mount_for_test("S:\\", &private.0);
+        struct Restore(String);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                crate::path::set_cwd(&self.0);
+            }
+        }
+        let _restore = Restore(crate::path::cwd());
+        crate::path::set_cwd("S:\\");
+        let mut buf = [0xa5u8; 66];
+        unsafe {
+            let attrs = file::GetFileAttributesW(to_wide_z("S:\\").as_ptr());
+            assert_ne!(attrs, file::INVALID_FILE_ATTRIBUTES);
+            assert_eq!(_chmod(b"\0".as_ptr(), 0), -1);
+            assert_eq!(errno::get(), ENOENT);
+            assert_eq!(_wchmod([0u16].as_ptr(), 0), -1);
+            assert_eq!(errno::get(), ENOENT);
+            assert_eq!(_chmod(b"S:\\\xff\0".as_ptr(), 0), -1);
+            assert_eq!(errno::get(), errno::EILSEQ);
+            assert_eq!(file::GetFileAttributesW(to_wide_z("S:\\").as_ptr()), attrs);
+
+            let dst = buf.as_mut_ptr().add(1);
+            let query = b"notreal/../next/\0".as_ptr();
+            assert!(_fullpath(dst, query, 8).is_null());
+            assert_eq!(errno::get(), ERANGE);
+            assert_eq!(_fullpath(dst, query, 9), dst);
+            assert_eq!(cstr_slice(dst), b"S:\\next\\");
+            assert_eq!(buf[10], 0xa5);
+            let wide = dst.cast::<u16>();
+            let input = to_wide_z("a\\..\\α/");
+            assert_eq!(_wfullpath(wide, input.as_ptr(), 6), wide);
+            assert_eq!(from_wide(wide), "S:\\α\\");
+            assert_eq!((buf[0], buf[13]), (0xa5, 0xa5));
+            assert_eq!(_wgetcwd(wide, 4), wide);
+            assert_eq!(from_wide(wide), "S:\\");
+            let owned = _getcwd(std::ptr::null_mut(), 0);
+            assert!(!owned.is_null());
+            let value = from_ansi(owned);
+            super::super::heap::free(owned.cast());
+            assert_eq!(value, "S:\\");
+        }
+    }
+
+    #[test]
     fn secure_environment_roundtrips_utf16_unaligned_and_owns_its_copy() {
         let key = "WIN32_RT_UCRT_DUPENV_TEST";
         let name = crate::strings::to_wide_z(key);
         let value = "a😀";
         let previous = pr::get_env(key);
-        pr::set_env(key, Some(value));
+        super::super::runtime::update_env(key, Some(value));
         unsafe {
             let mut lengths = [0xa5u8; 10];
             let len = lengths.as_mut_ptr().add(1).cast::<usize>();
@@ -1372,7 +1908,7 @@ mod tests {
             assert_eq!(buf.read_unaligned(), 0);
             assert_eq!(_wgetenv_s(len, buf, 4, name.as_ptr()), 0);
             assert_eq!(from_wide(buf), value);
-            pr::set_env(key, None);
+            super::super::runtime::update_env(key, None);
             assert_eq!(from_wide(copy), value);
             assert!(crate::heap::free(copy.cast()));
             assert_eq!(_wdupenv_s(out, len, name.as_ptr()), 0);
@@ -1382,7 +1918,7 @@ mod tests {
                 assert_eq!((array[0], array[9]), (0xa5, 0xa5));
             }
         }
-        pr::set_env(key, previous.as_deref());
+        super::super::runtime::update_env(key, previous.as_deref());
     }
 
     #[test]
@@ -1408,7 +1944,28 @@ mod tests {
                 ERANGE
             );
             assert_eq!((drive[0], name[0], ext[0]), (0, 0, 0));
-            assert_eq!(_splitpath_s(input.as_ptr(), z, 3, z, 0, z, 0, z, 0), EINVAL);
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static INVALID: AtomicUsize = AtomicUsize::new(0);
+            unsafe extern "win64" fn count(
+                _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64,
+            ) -> u64 {
+                INVALID.fetch_add(1, Ordering::Relaxed);
+                0
+            }
+            INVALID.store(0, Ordering::Relaxed);
+            let set = crate::ucrt::runtime::_set_thread_local_invalid_parameter_handler;
+            let old = set(count as *const () as usize);
+            let result = _splitpath_s(input.as_ptr(), z, 3, z, 0, z, 0, z, 0);
+            let wide = std::ptr::null_mut();
+            let second = _wsplitpath_s(wide, wide, 0, wide, 0, wide, 0, wide, 0);
+            let access = _access(input.as_ptr(), 3);
+            let waccess = _waccess_s(wide, 2);
+            let cd = _chdir(std::ptr::null());
+            let wcd = _wchdir(std::ptr::null());
+            set(old);
+            assert_eq!((result, second, access, waccess), (EINVAL, EINVAL, -1, EINVAL));
+            assert_eq!((cd, wcd, errno::get(), errno::__doserrno().read_unaligned()), (-1, -1, EINVAL, 0));
+            assert_eq!(INVALID.load(Ordering::Relaxed), 6);
             let old = super::super::locale::_getmbcp();
             assert_eq!(super::super::locale::_setmbcp(932), 0);
             _splitpath(
@@ -1433,18 +1990,274 @@ mod tests {
         }
     }
 
+    struct PrivateDir(std::path::PathBuf);
+
+    impl PrivateDir {
+        fn new() -> Self {
+            let tmp = std::env::temp_dir().join(format!("crt-env-{}-{}", std::process::id(), unsafe {
+                libc::arc4random()
+            }));
+            std::fs::create_dir(&tmp).unwrap();
+            Self(tmp)
+        }
+    }
+
+    impl Drop for PrivateDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn stat_formats_cover_files_directories_links_and_odd_buffers() {
+        use crate::strings::to_wide_z;
+        use crate::ucrt::stdio;
+        let private = PrivateDir::new();
+        let _mount = crate::path::tests::scoped_mount_for_test("S:\\", &private.0);
+        let host = private.0.join("file.ExE");
+        std::fs::write(&host, b"1234567").unwrap();
+        std::fs::hard_link(&host, private.0.join("copy.bin")).unwrap();
+        std::fs::create_dir(private.0.join("folder")).unwrap();
+        let name = b"S:\\file.ExE\0".as_ptr();
+        let wide = to_wide_z("s:\\file.ExE");
+        let mut buf = [0xa5u8; 58];
+        unsafe {
+            let dest = buf.as_mut_ptr().add(1);
+            let atime = 1_700_000_001i64;
+            let mtime = 1_700_000_003i64;
+            assert_eq!(stdio::_utime64(name, [atime, mtime].as_ptr()), 0);
+            assert_eq!(_wstat64(wide.as_ptr(), dest), 0);
+            assert_eq!(dest.cast::<u32>().read_unaligned(), 18);
+            assert_eq!(dest.add(6).cast::<u16>().read_unaligned(), 0x8000 | 0o777);
+            assert_eq!(dest.add(8).cast::<u16>().read_unaligned(), 1);
+            assert_eq!(dest.add(16).cast::<u32>().read_unaligned(), 18);
+            assert_eq!(dest.add(24).cast::<i64>().read_unaligned(), 7);
+            assert_eq!(dest.add(32).cast::<i64>().read_unaligned(), atime);
+            assert_eq!(dest.add(40).cast::<i64>().read_unaligned(), mtime);
+            let creation = file::meta_times(&std::fs::metadata(&host).unwrap()).create;
+            let creation = ((creation - crate::types::EPOCH_DIFF_100NS) / 10_000_000) as i64;
+            assert_eq!(dest.add(48).cast::<i64>().read_unaligned(), creation);
+            assert_eq!((buf[0], buf[57]), (0xa5, 0xa5));
+
+            buf.fill(0xa5);
+            assert_eq!(_stat32(name, dest), 0);
+            assert_eq!(dest.add(20).cast::<u32>().read_unaligned(), 7);
+            assert_eq!(dest.add(28).cast::<u32>().read_unaligned(), mtime as u32);
+            assert_eq!(buf[37..], [0xa5; 21]);
+            assert_eq!(_stat32i64(name, dest), 0);
+            assert_eq!(dest.add(24).cast::<i64>().read_unaligned(), 7);
+            assert_eq!(dest.add(36).cast::<u32>().read_unaligned(), mtime as u32);
+            assert_eq!(buf[49..], [0xa5; 9]);
+            assert_eq!(_wstat64i32(wide.as_ptr(), dest), 0);
+            assert_eq!(dest.add(20).cast::<u32>().read_unaligned(), 7);
+            assert_eq!(dest.add(32).cast::<i64>().read_unaligned(), mtime);
+            assert_eq!(buf[49..], [0xa5; 9]);
+
+            let fd = stdio::_open(name, stdio::O_RDONLY | stdio::O_BINARY, 0);
+            assert!(fd >= 0);
+            let result = _fstat64(fd, dest);
+            let mut old = [0u8; 56];
+            let legacy = vc_stats::_fstat64(fd, old.as_mut_ptr());
+            assert_eq!(stdio::_close(fd), 0);
+            assert_eq!((result, legacy), (0, 0));
+            assert_eq!(dest.cast::<u32>().read_unaligned(), 0);
+            assert_eq!(dest.add(6).cast::<u16>().read_unaligned(), 0x8000 | 0o666);
+            assert_eq!(dest.add(48).cast::<i64>().read_unaligned(), creation);
+            assert_eq!(old[8..10], 2u16.to_le_bytes());
+            assert_eq!(old[48..56], mtime.to_le_bytes());
+
+            assert_eq!(_chmod(name, 0x100), 0);
+            assert_eq!(_stat64(b"S:\\file.ExE  \0".as_ptr(), dest), 0);
+            assert_eq!(dest.add(6).cast::<u16>().read_unaligned(), 0x8000 | 0o555);
+            assert_eq!(_chmod(name, 0x180), 0);
+            let directory = b"S:\\folder\\\0".as_ptr();
+            assert_eq!(_stat64(directory, dest), 0);
+            assert_eq!(dest.add(6).cast::<u16>().read_unaligned() & (0xf000 | 0o111), 0x4000 | 0o111);
+            assert_eq!(dest.add(24).cast::<u64>().read_unaligned(), 0);
+            let before = buf;
+            assert_eq!(legacy_stats::_stat64(directory, dest), -1);
+            assert_eq!((errno::get(), buf), (ENOENT, before));
+            assert_eq!(vc_stats::_stat64(b"S:\\\0".as_ptr(), dest), 0);
+            assert_eq!(_stat64(b"S:\0".as_ptr(), dest), -1);
+            assert_eq!(errno::get(), ENOENT);
+            assert_eq!(&buf[1..57], &[0; 56]);
+            assert_eq!(_stat64(b"S:\\file.ExE/\0".as_ptr(), dest), -1);
+            assert_eq!(errno::get(), ENOENT);
+            assert_eq!(_stat64(b"NUL\0".as_ptr(), dest), 0);
+            assert_eq!(dest.add(6).cast::<u16>().read_unaligned(), 0x2000);
+            assert_eq!(dest.cast::<i32>().read_unaligned(), -1);
+        }
+    }
+
+    #[test]
+    fn stat_pipe_snapshot_and_invalid_descriptor_dispatch() {
+        use crate::ucrt::{runtime, stdio};
+        use std::os::fd::AsRawFd;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "win64" fn invalid(
+            _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: u64,
+        ) -> u64 {
+            // Re-enter the descriptor table inside the handler.
+            let _ = stdio::descriptor_stat(0);
+            CALLS.fetch_add(1, Ordering::Relaxed);
+            0
+        }
+        let mut fds = [-1; 2];
+        let mut record = [0u8; 56];
+        let dest = record.as_mut_ptr();
+        unsafe {
+            assert_eq!(stdio::_pipe(fds.as_mut_ptr(), 4096, stdio::O_BINARY), 0);
+            assert_eq!(stdio::_write(fds[1], b"abc".as_ptr().cast(), 3), 3);
+            assert_eq!(_fstat64(fds[0], dest), 0);
+            assert_eq!(record[..4], fds[0].to_le_bytes());
+            assert_eq!(record[6..8], 0x1000u16.to_le_bytes());
+            assert_eq!(record[16..20], fds[0].to_le_bytes());
+            assert_eq!(record[24..32], 3u64.to_le_bytes());
+            assert_eq!(record[32..56], [0; 24]);
+            assert_eq!(legacy_stats::_fstat64(fds[0], dest), 0);
+            assert_eq!(record[24..32], [0; 8]);
+            assert_eq!(stdio::_close(fds[0]), 0);
+            assert_eq!(stdio::_close(fds[1]), 0);
+
+            let handle = std::fs::File::open("/dev/null").unwrap();
+            CALLS.store(0, Ordering::Relaxed);
+            let set = runtime::_set_thread_local_invalid_parameter_handler;
+            let saved = set(invalid as *const () as usize);
+            let host = _fstat64(handle.as_raw_fd(), dest);
+            let host_error = errno::get();
+            let closed = _fstat64(fds[0], dest);
+            let closed_error = errno::get();
+            let bad = _wstat64(std::ptr::null(), dest);
+            let null_error = errno::get();
+            let output = _fstat32(-1, std::ptr::null_mut());
+            let output_error = errno::get();
+            let reserved = _fstat64(-2, dest);
+            set(saved);
+            assert_eq!((host, closed, bad, output, reserved), (-1, -1, -1, -1, -1));
+            assert_eq!((host_error, closed_error), (errno::EBADF, errno::EBADF));
+            assert_eq!((null_error, output_error), (EINVAL, EINVAL));
+            assert_eq!(record, [0; 56]);
+            assert_eq!(CALLS.load(Ordering::Relaxed), 4);
+        }
+    }
+
+    #[test]
+    fn stat_size_overflow_depends_on_size_width_not_time_width() {
+        let info = || StatInfo {
+            mode: 0x8000,
+            nlink: 1,
+            size: 1i64 << 32,
+            atime: 1i64 << 32,
+            mtime: 0,
+            ctime: 0,
+            rdev_dev: 0,
+        };
+        let mut record = [0xa5u8; 56];
+        let ptr = record.as_mut_ptr();
+        for l in [Layout::S32, Layout::S64i32] {
+            assert!(l.init(FileCrt::Ucrt, ptr));
+            assert_eq!(l.write(FileCrt::Ucrt, ptr, info()), -1);
+            assert_eq!(errno::get(), errno::EOVERFLOW);
+            assert_eq!(record[..l.size()], vec![0; l.size()]);
+        }
+        assert!(Layout::S32i64.init(FileCrt::Ucrt, ptr));
+        assert_eq!(Layout::S32i64.write(FileCrt::Ucrt, ptr, info()), 0);
+        assert_eq!(record[24..32], (1i64 << 32).to_le_bytes());
+        assert_eq!(record[32..36], (-1i32).to_le_bytes());
+        assert_eq!(record[48..56], [0xa5; 8]);
+    }
+
+    #[test]
+    fn file_mutations_respect_alias_sharing_readonly_and_current_directory() {
+        use crate::strings::to_wide_z;
+        use crate::ucrt::stdio::{_close, _sopen, O_BINARY, O_RDONLY, SH_DENYNO};
+        struct Restore(String, i32, u32, u32);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                crate::path::set_cwd(&self.0);
+                errno::set(self.1);
+                unsafe { errno::_set_doserrno(self.2) };
+                crate::teb::set_last_error(self.3);
+            }
+        }
+        let private = PrivateDir::new();
+        let dir = &private.0;
+        let _mount = crate::path::tests::scoped_mount_for_test("S:\\", dir);
+        let _restore = Restore(
+            crate::path::cwd(), errno::get(), unsafe { errno::__doserrno().read_unaligned() },
+            crate::teb::last_error(),
+        );
+        let original = dir.join("one.bin");
+        std::fs::write(&original, b"contents").unwrap();
+        std::fs::hard_link(&original, dir.join("two.bin")).unwrap();
+        std::fs::write(dir.join("existing.bin"), b"keep").unwrap();
+        let file = b"S:\\one.bin\0".as_ptr();
+        let alias = to_wide_z("S:\\two.bin");
+        let target = to_wide_z("S:\\other.bin");
+        let folder = to_wide_z("S:\\sub");
+        unsafe {
+            let fd = _sopen(file, O_RDONLY | O_BINARY, SH_DENYNO, 0);
+            assert!(fd >= 0);
+            assert_eq!(_wremove(alias.as_ptr()), -1);
+            assert_eq!((errno::get(), errno::__doserrno().read_unaligned()), (EACCES, err::ERROR_SHARING_VIOLATION));
+            assert_eq!(_wrename(alias.as_ptr(), target.as_ptr()), -1);
+            assert_eq!((errno::get(), errno::__doserrno().read_unaligned()), (EACCES, err::ERROR_SHARING_VIOLATION));
+            assert_eq!(_close(fd), 0);
+            assert_eq!(rename(file, b"S:\\existing.bin\0".as_ptr()), -1);
+            assert_eq!(errno::get(), EACCES);
+            assert_eq!(std::fs::read(dir.join("existing.bin")).unwrap(), b"keep");
+            assert_eq!(std::fs::read(&original).unwrap(), b"contents");
+            assert_eq!(_wrename(alias.as_ptr(), target.as_ptr()), 0);
+            assert_eq!(_wchmod(target.as_ptr(), 0o400), 0);
+            assert_eq!(_wunlink(target.as_ptr()), -1);
+            assert_eq!(errno::get(), EACCES);
+            assert_eq!(_wchmod(target.as_ptr(), 0o600), 0);
+            assert_eq!(_wunlink(target.as_ptr()), 0);
+            assert_eq!(_wremove(target.as_ptr()), -1);
+            assert_eq!(errno::get(), ENOENT);
+            assert_eq!(_rmdir(file), -1);
+            assert_eq!(errno::get(), errno::ENOTEMPTY);
+            assert_eq!(_wmkdir(folder.as_ptr()), 0);
+            assert_eq!(_wmkdir(folder.as_ptr()), -1);
+            assert_eq!(errno::get(), errno::EEXIST);
+            assert_eq!(_wchdir(folder.as_ptr()), 0);
+            assert_eq!(_rmdir(b".\0".as_ptr()), -1);
+            assert_eq!(errno::get(), errno::ENOTEMPTY);
+            assert_eq!(_rmdir(b"\0".as_ptr()), -1);
+            assert_eq!(errno::get(), ENOENT);
+            assert_eq!(_chdir(b"S:\\\0".as_ptr()), 0);
+            assert_eq!(_wrmdir(folder.as_ptr()), 0);
+            assert_eq!(_wrmdir(folder.as_ptr()), -1);
+            assert_eq!(errno::get(), ENOENT);
+            assert_eq!(_rmdir(b"S:\\\0".as_ptr()), -1);
+            assert_eq!(errno::get(), errno::ENOTEMPTY);
+            let malformed = [b'S' as u16, 58, 92, 0xd800, 0];
+            assert_eq!(_wrename(malformed.as_ptr(), target.as_ptr()), -1);
+            assert_eq!(errno::get(), errno::EILSEQ);
+            assert_eq!(_unlink(file), 0);
+        }
+    }
+
     #[test]
     fn stat_and_dirs() {
-        let dir = std::env::temp_dir().join("aw2_env_test");
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let private = PrivateDir::new();
+        let dir = &private.0;
         std::fs::write(dir.join("f.bin"), b"12345").unwrap();
-        crate::path::add_mount("S:\\", &dir);
+        let _mount = crate::path::tests::scoped_mount_for_test("S:\\", dir);
         unsafe {
             assert_eq!(_chmod(b"S:\\f.bin\0".as_ptr(), 0o400), 0);
             assert!(std::fs::metadata(dir.join("f.bin")).unwrap().permissions().readonly());
             let file = crate::strings::to_wide_z("S:\\f.bin");
+            assert_eq!(_access_s(b"S:\\f.bin\0".as_ptr(), 4), 0);
+            assert_eq!(_access(b"S:\\f.bin\0".as_ptr(), 6), -1);
+            assert_eq!(errno::get(), EACCES);
+            assert_eq!(_waccess_s(file.as_ptr(), 2), EACCES);
+            assert_eq!(errno::__doserrno().read_unaligned(), err::ERROR_ACCESS_DENIED);
             assert_eq!(_wchmod(file.as_ptr(), 0o600), 0);
+            assert_eq!(_waccess(file.as_ptr(), 6), 0);
+            assert_eq!(_access_s(b"S:\\missing.test\0".as_ptr(), 0), ENOENT);
+            assert_eq!(errno::get(), ENOENT);
             assert!(!std::fs::metadata(dir.join("f.bin")).unwrap().permissions().readonly());
             {
                 use crate::ucrt::stdio::*;
@@ -1488,13 +2301,27 @@ mod tests {
             std::fs::write(sub.join("search.test"), b"test").unwrap();
             let key = "WIN32_RT_UCRT_SEARCH_TEST";
             let previous = pr::get_env(key);
-            pr::set_env(key, Some("S:\\missing;;\"S:\\quoted;dir\""));
+            let previous_crt = super::super::runtime::getenv_string(key);
+            super::super::runtime::update_env(key, Some("S:\\missing;;\"S:\\quoted;dir\""));
+            // A later Win32-only update must not redirect this CRT search.
+            pr::set_env(key, Some("S:\\missing"));
             let mut search_result = [0xa5u8; 129];
             let path = search_result.as_mut_ptr().add(1).cast::<u16>();
             let env = crate::strings::to_wide_z(key);
             let fname = crate::strings::to_wide_z("search.test");
             assert_eq!(_wsearchenv_s(fname.as_ptr(), env.as_ptr(), path, 64), 0);
             assert_eq!(from_wide(path), "S:\\quoted;dir\\search.test");
+            // Legacy wide CRT initialization is deferred until getenv is needed.
+            wsearchenv_s_impl(file.as_ptr(), env.as_ptr(), path, 64,
+                |_| panic!("unexpected invalid parameter"),
+                || panic!("successful direct lookup should not read the environment"));
+            assert_eq!(from_wide(path), "S:\\f.bin");
+            assert_eq!(_wsearchenv_s(fname.as_ptr(), env.as_ptr(), path, 64), 0);
+            let mut narrow = [0xa5u8; 64];
+            let key_z = std::ffi::CString::new(key).unwrap().into_bytes_with_nul();
+            assert_eq!(_searchenv_s(b"search.test\0".as_ptr(), key_z.as_ptr(), narrow.as_mut_ptr(), 64), 0);
+            assert_eq!(from_ansi(narrow.as_ptr()), from_wide(path));
+            super::super::runtime::update_env(key, previous_crt.as_deref());
             pr::set_env(key, previous.as_deref());
             assert_eq!(_searchenv_s(b"missing.test\0".as_ptr(), std::ptr::null(), path.cast(), 64), ENOENT);
             assert_eq!(search_result[1], 0);
@@ -1508,8 +2335,25 @@ mod tests {
             assert_eq!(errno::get(), ENOENT);
             assert_eq!(_findclose(h), 0);
             assert_eq!(_findclose(h), -1);
+            assert_eq!(errno::get(), ENOENT);
+            assert_eq!(legacy_stats::_findclose(h), -1);
             assert_eq!(errno::get(), errno::EBADF);
             let pattern = crate::strings::to_wide_z("S:\\*.bin");
+            let first: unsafe extern "win64" fn(*const u16, *mut u8) -> isize =
+                std::mem::transmute(crate::lookup("ucrtbase.dll", "_wfindfirst32i64").unwrap());
+            let h = first(pattern.as_ptr(), dst);
+            assert_ne!(h, -1);
+            assert_eq!(from_wide(dst.add(24).cast()), "f.bin");
+            assert_eq!(dst.add(16).cast::<u64>().read_unaligned(), 5);
+            assert_eq!(_wfindnext32i64(h, dst), -1);
+            assert_eq!(errno::get(), ENOENT);
+            assert_eq!(_findclose(h), 0);
+            let h = _findfirst32i64(b"S:\\f.bin\0".as_ptr(), dst);
+            assert_ne!(h, -1);
+            assert_eq!(dst.add(16).cast::<u64>().read_unaligned(), 5);
+            assert_eq!(&search[25..31], b"f.bin\0");
+            assert_eq!(_findnext32i64(h, dst), -1);
+            assert_eq!(_findclose(h), 0);
             let h = _wfindfirst64(pattern.as_ptr(), dst);
             assert_ne!(h, -1);
             assert_eq!(from_wide(dst.add(40).cast()), "f.bin");
@@ -1519,10 +2363,10 @@ mod tests {
             assert_eq!(_getdiskfree(19, dst.cast()), 0);
             let [total, free, sectors, bytes] = dst.cast::<[u32;4]>().read_unaligned();
             assert!(total >= free && sectors > 0 && bytes > 0);
-            assert_eq!(_getdiskfree(27, dst.cast()), err::ERROR_INVALID_PARAMETER);
+            assert_eq!(legacy_stats::_getdiskfree(27, dst.cast()), err::ERROR_INVALID_PARAMETER);
             assert_eq!(_wgetdcwd(19, dst.cast(), 1), std::ptr::null_mut());
             assert_eq!(errno::get(), ERANGE);
-            assert!(_getdcwd(27, dst, 8).is_null());
+            assert!(legacy_stats::_getdcwd(27, dst, 8).is_null());
             assert_eq!(errno::get(), EACCES);
             assert_eq!((search[0], search[569]), (0xa5, 0xa5));
 

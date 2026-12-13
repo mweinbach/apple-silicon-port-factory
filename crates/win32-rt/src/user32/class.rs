@@ -124,13 +124,32 @@ fn builtin_system_classes(next_atom: &mut ATOM) -> Vec<Arc<Class>> {
         super::WNDPROC_HANDLE_DEFAULT_CTRL,
         0,
     );
+    // Wine 12.0-rc2 dlls/win32u/class.c (Copyright 1993, 1996, 2003
+    // Alexandre Julliard, 1995 Martin von Loewis, 1998 Juergen Schmied,
+    // LGPL-2.1-or-later). The dropdown list has its own global class.
+    push_sys(
+        None,
+        "ComboLBox",
+        CS_DBLCLKS | CS_SAVEBITS,
+        super::WNDPROC_HANDLE_DEFAULT_CTRL,
+        std::mem::size_of::<usize>() as i32,
+    );
+    push_sys(
+        None,
+        "MDIClient",
+        0,
+        super::WNDPROC_HANDLE_DEFAULT_CTRL,
+        (2 * std::mem::size_of::<usize>()) as i32,
+    );
+    // COLOR_APPWORKSPACE + 1, encoded as a class background brush.
+    classes.last().unwrap().background.store(13, Ordering::Relaxed);
     classes
 }
 
 fn table() -> &'static Mutex<Table> {
     static T: OnceLock<Mutex<Table>> = OnceLock::new();
     T.get_or_init(|| {
-        let mut next_atom = 0xC000;
+        let mut next_atom = FIRST_CLASS_ATOM;
         let classes = builtin_system_classes(&mut next_atom);
         Mutex::new(Table { next_atom, classes })
     })
@@ -147,14 +166,14 @@ impl ClassName {
         if is_int_resource(p) {
             ClassName::Atom(p as usize as ATOM)
         } else {
-            ClassName::Name(crate::strings::from_wide(p))
+            class_name_string(p as usize, true).map(Self::Name).unwrap_or(Self::Atom(0))
         }
     }
     pub unsafe fn from_a(p: LPCSTR) -> ClassName {
         if is_int_resource(p as *const u16) {
             ClassName::Atom(p as usize as ATOM)
         } else {
-            ClassName::Name(crate::strings::from_ansi(p))
+            class_name_string(p as usize, false).map(Self::Name).unwrap_or(Self::Atom(0))
         }
     }
 }
@@ -194,8 +213,33 @@ pub struct ClassDesc {
     pub unicode: bool,
 }
 
+// Wine 12.0-rc2 server/{class,atom}.c, Copyright 1999-2000, 2003
+// Alexandre Julliard, 2000 Turchanov Sergei, 2002 Mike McCormack.
+// Wine-derived portions are LGPL-2.1-or-later, see LICENSE-LGPL-2.1.
+const FIRST_CLASS_ATOM: ATOM = 0xc000;
+const MAX_CLASS_EXTRA: i32 = 4096;
+
+fn next_class_atom(next: ATOM, used: impl Iterator<Item = ATOM>) -> Option<ATOM> {
+    if next >= FIRST_CLASS_ATOM {
+        return Some(next);
+    }
+    // Once the monotonic counter has filled the string range, recycle
+    // released slots without colliding with a live class or a numeric atom.
+    let mut free = [u64::MAX; 256];
+    for atom in used {
+        if let Some(offset) = atom.checked_sub(FIRST_CLASS_ATOM) {
+            free[usize::from(offset / 64)] &= !(1u64 << (offset % 64));
+        }
+    }
+    free.iter().enumerate().find_map(|(i, word)| {
+        (*word != 0).then(|| FIRST_CLASS_ATOM + (i * 64 + word.trailing_zeros() as usize) as ATOM)
+    })
+}
+
 pub fn register(d: ClassDesc) -> ATOM {
-    if d.wndproc == 0 || d.cls_extra < 0 || d.wnd_extra < 0 {
+    if d.wndproc == 0 || !(0..=MAX_CLASS_EXTRA).contains(&d.cls_extra)
+        || !(0..=MAX_CLASS_EXTRA).contains(&d.wnd_extra)
+    {
         set_error(e::INVALID_PARAMETER);
         return 0;
     }
@@ -204,8 +248,19 @@ pub fn register(d: ClassDesc) -> ATOM {
         set_error(e::CLASS_ALREADY_EXISTS);
         return 0;
     }
-    let atom = t.next_atom;
-    t.next_atom += 1;
+    let Some(atom) = next_class_atom(t.next_atom, t.classes.iter().map(|class| class.atom)) else {
+        set_error(err::ERROR_NOT_ENOUGH_MEMORY);
+        return 0;
+    };
+    let mut extra = Vec::new();
+    if extra.try_reserve_exact(d.cls_extra as usize).is_err() || t.classes.try_reserve(1).is_err() {
+        set_error(err::ERROR_NOT_ENOUGH_MEMORY);
+        return 0;
+    }
+    extra.resize(d.cls_extra as usize, 0u8);
+    if t.next_atom != 0 {
+        t.next_atom = atom.checked_add(1).unwrap_or(0);
+    }
     log::debug!("RegisterClass {:?} atom {atom:#x} style {:#x} wndproc {:#x}", d.name, d.style, d.wndproc);
     t.classes.push(Arc::new(Class {
         atom,
@@ -220,7 +275,7 @@ pub fn register(d: ClassDesc) -> ATOM {
         cursor: Mutex::new(d.cursor),
         background: AtomicUsize::new(d.background),
         menu_name: AtomicUsize::new(d.menu_name),
-        extra: Mutex::new(vec![0u8; d.cls_extra.max(0) as usize]),
+        extra: Mutex::new(extra),
         unicode: d.unicode,
         system: false,
     }));
@@ -269,12 +324,21 @@ unsafe fn class_name_string(p: usize, unicode: bool) -> Option<String> {
         // Registering by atom name is legal but unusual; give it a stable name.
         return Some(format!("#{}", p));
     }
-    Some(if unicode { crate::strings::from_wide(p as *const u16) } else { crate::strings::from_ansi(p as *const u8) })
+    // Class names pass through a counted Unicode string. Capture guest
+    // memory page by page, retaining the runtime's lossy UTF-16 / ACP
+    // decoding and allowing up to the descriptor's full byte range.
+    if unicode {
+        let units = guest::wide_units(p as LPCWSTR, 0x8000)?;
+        Some(String::from_utf16_lossy(&units))
+    } else {
+        let bytes = guest::ansi_bytes(p as LPCSTR, 0x10000)?;
+        Some(String::from_utf8_lossy(&bytes).into_owned())
+    }
 }
 
 unsafe fn register_common(c: &WNDCLASS, icon_sm: usize, unicode: bool) -> ATOM {
     let Some(name) = class_name_string(c.class_name, unicode) else {
-        set_error(e::INVALID_PARAMETER);
+        set_error(if c.class_name == 0 { e::INVALID_PARAMETER } else { e::NOACCESS });
         return 0;
     };
     register(ClassDesc {
@@ -308,48 +372,43 @@ fn ex_to_plain(c: &WNDCLASSEX) -> WNDCLASS {
     }
 }
 
-pub unsafe extern "win64" fn RegisterClassW(c: *const WNDCLASS) -> ATOM {
+unsafe fn read_class_descriptor<T>(c: *const T) -> Option<T> {
     if c.is_null() {
         set_error(e::INVALID_PARAMETER);
-        return 0;
+        return None;
     }
-    let wc = std::ptr::read_unaligned(c);
+    if !guest::valid(c as usize, std::mem::size_of::<T>(), false) {
+        set_error(e::NOACCESS);
+        return None;
+    }
+    Some(c.read_unaligned())
+}
+
+pub unsafe extern "win64" fn RegisterClassW(c: *const WNDCLASS) -> ATOM {
+    let Some(wc) = read_class_descriptor(c) else { return 0 };
     register_common(&wc, 0, true)
 }
 
 pub unsafe extern "win64" fn RegisterClassA(c: *const WNDCLASS) -> ATOM {
-    if c.is_null() {
-        set_error(e::INVALID_PARAMETER);
-        return 0;
-    }
-    let wc = std::ptr::read_unaligned(c);
+    let Some(wc) = read_class_descriptor(c) else { return 0 };
     register_common(&wc, 0, false)
 }
 
-pub unsafe extern "win64" fn RegisterClassExW(c: *const WNDCLASSEX) -> ATOM {
-    if c.is_null() {
-        set_error(e::INVALID_PARAMETER);
-        return 0;
-    }
-    let wcx = std::ptr::read_unaligned(c);
+unsafe fn register_ex(c: *const WNDCLASSEX, unicode: bool) -> ATOM {
+    let Some(wcx) = read_class_descriptor(c) else { return 0 };
     if wcx.cb_size as usize != std::mem::size_of::<WNDCLASSEX>() {
         set_error(e::INVALID_PARAMETER);
         return 0;
     }
-    register_common(&ex_to_plain(&wcx), wcx.icon_sm, true)
+    register_common(&ex_to_plain(&wcx), wcx.icon_sm, unicode)
+}
+
+pub unsafe extern "win64" fn RegisterClassExW(c: *const WNDCLASSEX) -> ATOM {
+    register_ex(c, true)
 }
 
 pub unsafe extern "win64" fn RegisterClassExA(c: *const WNDCLASSEX) -> ATOM {
-    if c.is_null() {
-        set_error(e::INVALID_PARAMETER);
-        return 0;
-    }
-    let wcx = std::ptr::read_unaligned(c);
-    if wcx.cb_size as usize != std::mem::size_of::<WNDCLASSEX>() {
-        set_error(e::INVALID_PARAMETER);
-        return 0;
-    }
-    register_common(&ex_to_plain(&wcx), wcx.icon_sm, false)
+    register_ex(c, false)
 }
 
 fn unregister(name: ClassName) -> BOOL {
@@ -379,7 +438,7 @@ pub unsafe extern "win64" fn UnregisterClassA(name: LPCSTR, _inst: HINSTANCE) ->
 
 // Write the output fields separately. GetClassInfo preserves caller-owned
 // cbSize and lpszClassName, which may not have been initialized.
-unsafe fn fill_info(c: &Class, out: *mut WNDCLASSEX, ex: bool) {
+pub(crate) unsafe fn fill_info(c: &Class, out: *mut WNDCLASSEX, ex: bool) {
     let raw = out.cast::<u8>();
     raw.add(if ex { 4 } else { 0 }).cast::<u32>().write_unaligned(c.style.load(Ordering::Relaxed));
     raw.add(8).cast::<usize>().write_unaligned(c.wndproc.load(Ordering::Relaxed));
@@ -398,6 +457,11 @@ unsafe fn fill_info(c: &Class, out: *mut WNDCLASSEX, ex: bool) {
 unsafe fn get_class_info(name: ClassName, out: *mut WNDCLASSEX, ex: bool) -> BOOL {
     if out.is_null() {
         set_error(e::INVALID_PARAMETER);
+        return FALSE;
+    }
+    let bytes = if ex { std::mem::size_of::<WNDCLASSEX>() } else { std::mem::size_of::<WNDCLASS>() };
+    if !guest::valid(out as usize, bytes, true) {
+        set_error(e::NOACCESS);
         return FALSE;
     }
     match find(&name) {
@@ -437,6 +501,51 @@ mod tests {
     }
 
     #[test]
+    fn class_descriptors_reject_unreadable_inputs_and_short_output_spans() {
+        unsafe {
+            let short = crate::heap::alloc(8, false);
+            assert!(!short.is_null());
+            short.cast::<u64>().write_unaligned(0xa1b2_c3d4_e5f6_0718);
+            assert_eq!(RegisterClassA(short.cast()), 0);
+            assert_eq!(crate::teb::last_error(), e::NOACCESS);
+            assert_eq!(RegisterClassW(1 as _), 0);
+            assert_eq!(RegisterClassExA(1 as _), 0);
+            assert_eq!(RegisterClassExW(short.cast()), 0);
+            let wc = WNDCLASS {
+                style: 0, wndproc: proc_ as *const () as usize, cls_extra: 0, wnd_extra: 0,
+                instance: 0, icon: 0, cursor: 0, background: 0, menu_name: 0, class_name: usize::MAX,
+            };
+            assert_eq!(RegisterClassW(&wc), 0);
+            assert_eq!(RegisterClassA(&wc), 0);
+            let instance = std::ptr::null_mut();
+            let name = crate::strings::to_wide_z("Static");
+            assert_eq!(GetClassInfoW(instance, name.as_ptr(), short.cast()), FALSE);
+            assert_eq!(crate::teb::last_error(), e::NOACCESS);
+            assert_eq!(GetClassInfoExA(instance, b"Static\0".as_ptr(), short.cast()), FALSE);
+            assert_eq!(GetClassInfoA(instance, b"Static\0".as_ptr(), 1 as _), FALSE);
+            assert_eq!(GetClassInfoExW(instance, name.as_ptr(), 1 as _), FALSE);
+            assert_eq!(short.cast::<u64>().read_unaligned(), 0xa1b2_c3d4_e5f6_0718);
+            assert!(crate::heap::free(short));
+        }
+    }
+
+    #[test]
+    fn class_atom_exhaustion_and_extra_bounds() {
+        let range = FIRST_CLASS_ATOM..=u16::MAX;
+        assert_eq!(next_class_atom(0, range.clone()), None);
+        assert_eq!(next_class_atom(0, range.filter(|&a| a != 0xee00)), Some(0xee00));
+        assert_eq!(next_class_atom(0, [1, ATOM_DIALOG].into_iter()), Some(FIRST_CLASS_ATOM));
+        for (cls_extra, wnd_extra) in [(4097, 0), (0, 4097), (-1, 0), (0, i32::MAX)] {
+            assert_eq!(register(ClassDesc {
+                name: "ClassExtraBounds".to_owned(), style: 0, wndproc: proc_ as *const () as usize,
+                cls_extra, wnd_extra, instance: 0, icon: 0, icon_sm: 0, cursor: 0,
+                background: 0, menu_name: 0, unicode: true,
+            }), 0);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+        }
+    }
+
+    #[test]
     fn register_find_unregister() {
         let name = crate::strings::to_wide_z("Aw2TestClassA");
         let wc = WNDCLASS {
@@ -460,6 +569,25 @@ mod tests {
             assert_eq!(UnregisterClassW(name.as_ptr(), std::ptr::null_mut()), TRUE);
             assert!(find(&ClassName::Atom(a)).is_none());
         }
+    }
+
+    #[test]
+    fn mdi_client_class_is_global_and_has_private_storage() {
+        let client = find(&ClassName::Name("MDICLIENT".into())).unwrap();
+        assert!(client.system);
+        assert_eq!(client.wnd_extra, 16);
+        assert_eq!(client.background.load(Ordering::Relaxed), 13);
+    }
+
+    #[test]
+    fn combo_list_class_is_global_and_distinct_from_listbox() {
+        let combo = find(&ClassName::Name("combolbox".into())).unwrap();
+        let ordinary = find(&ClassName::Name("listbox".into())).unwrap();
+        assert!(combo.system);
+        assert_ne!(combo.atom, ordinary.atom);
+        assert_eq!(combo.wnd_extra, 8);
+        assert_eq!(combo.style.load(Ordering::Relaxed), CS_GLOBALCLASS | CS_DBLCLKS | CS_SAVEBITS);
+        assert_eq!(combo.wndproc.load(Ordering::Relaxed), WNDPROC_HANDLE_DEFAULT_CTRL);
     }
 
     #[test]

@@ -28,6 +28,48 @@ See [the comparison instructions](docs/THIRD_PARTY.md#wine-reference-and-export-
   governed by `LGPL-2.1-or-later`; original files written independently remain dual-licensed
   under `MIT OR Apache-2.0`.
 
+The sparse best-fit mappings in `crates/win32-rt/src/kernel32/string/bestfit.rs`
+derive from the pinned Wine 12.0-rc2 `nls/c_*.nls` files. Wine's
+`tools/make_unicode` (copyright 2000 Alexandre Julliard) identifies the upstream
+Microsoft Windows Supported Code Page Data Files. The offline verifier
+[`tools/wine_nls_bestfit.py`](tools/wine_nls_bestfit.py) checks the source digest
+and reconstructs the aliases for each code page. The runtime requires no Wine NLS files.
+
+The DXBC blob implementation in `crates/win32-rt/src/misc/d3dcompiler_47/dxbc.rs`
+adapts section parsing, validation and alignment from Wine's
+[D3DCompiler](https://github.com/wine-mirror/wine/blob/a2dbe4e6354dfa797077a08d9674ddd274530a98/dlls/d3dcompiler_43/blob.c)
+and its bundled [vkd3d-shader](https://github.com/wine-mirror/wine/tree/a2dbe4e6354dfa797077a08d9674ddd274530a98/libs/vkd3d/libs/vkd3d-shader).
+These portions retain the LGPL-2.1-or-later terms and the notices for Henri
+Verbeet, Rico Schüller and Józef Kucia recorded in the source.
+
+### libxml2 HTML 4 entity names
+
+The MLang implementation in `crates/win32-rt/src/misc/mlang.rs` uses 253 name
+and code point pairs from `html40EntitiesTable` in
+[libxml2 HTMLparser.c](https://github.com/wine-mirror/wine/blob/a2dbe4e6354dfa797077a08d9674ddd274530a98/libs/xml2/HTMLparser.c).
+The following notice is from the accompanying
+[libxml2 COPYING file](https://github.com/wine-mirror/wine/blob/a2dbe4e6354dfa797077a08d9674ddd274530a98/libs/xml2/COPYING).
+
+Copyright (C) 1998-2012 Daniel Veillard.  All Rights Reserved.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is fur-
+nished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FIT-
+NESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.  IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+
 ### `lewton` 0.10.2 (forked under `crates/wwise-audio/src/codec/lewton/`)
 - **Upstream:** https://github.com/RustAudio/lewton
 - **Copyright:** Copyright (c) 2016 est31 `<MTest31@outlook.com>` and contributors

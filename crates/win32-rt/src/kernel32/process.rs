@@ -13,6 +13,13 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
+mod appmodel;
+mod affinity_update;
+mod binary_type;
+mod snapshot;
+mod toolhelp;
+pub use appmodel::PackageId;
+
 fn set_err(e: u32) {
     teb::set_last_error(e);
 }
@@ -46,8 +53,9 @@ pub unsafe extern "win64" fn GetCommandLineA() -> LPSTR {
 }
 
 // Wine 12.0-rc2 dlls/kernelbase/process.c and kernel32/tests/environ.c,
-// Copyright 1996, 1998 Alexandre Julliard, LGPL-2.1-or-later. API callers
-// receive independent process-heap snapshots, distinct from the loader's PEB.
+// Copyright 1996, 1998 Alexandre Julliard and 2002 Dmitry Timoshkov.
+// SPDX-License-Identifier: LGPL-2.1-or-later
+// Each caller gets a process-heap snapshot distinct from the loader's PEB.
 unsafe fn env_snapshot<T: Copy>(block: &[T]) -> *mut T {
     let ptr =
         super::memory::HeapAlloc(crate::heap::process_heap(), 0, std::mem::size_of_val(block))
@@ -62,9 +70,8 @@ pub unsafe extern "win64" fn GetEnvironmentStringsW() -> LPWSTR {
     env_snapshot(&pr::environment_units())
 }
 
-pub unsafe extern "win64" fn GetEnvironmentStrings() -> LPSTR {
-    GetEnvironmentStringsA()
-}
+// @exports GetEnvironmentStrings
+pub use self::GetEnvironmentStringsA as GetEnvironmentStrings;
 
 pub unsafe extern "win64" fn GetEnvironmentStringsA() -> LPSTR {
     env_snapshot(&pr::environment_bytes())
@@ -77,6 +84,11 @@ pub unsafe extern "win64" fn FreeEnvironmentStringsW(ptr: LPWSTR) -> BOOL {
 pub unsafe extern "win64" fn FreeEnvironmentStringsA(ptr: LPSTR) -> BOOL {
     super::memory::HeapFree(crate::heap::process_heap(), 0, ptr.cast())
 }
+
+// Each UNICODE_STRING passed to the native environment API has a 16-bit
+// byte count. A UTF-16 code unit uses at most three bytes in the guest UTF-8 ACP.
+const MAX_ENV_UNITS: usize = u16::MAX as usize / 2;
+const MAX_ENV_UTF8: usize = MAX_ENV_UNITS * 3;
 
 // SetEnvironmentStrings rejects any malformed row before replacing the
 // environment. CreateProcess accepts a child block and skips invalid rows.
@@ -117,7 +129,8 @@ unsafe fn environment_rows(
             let (name, value) = (&row[..separator], &row[separator + 1..]);
             // RtlSetEnvironmentVariable uses byte-counted UNICODE_STRINGs.
             if strict
-                && (name.encode_utf16().count() > 32767 || value.encode_utf16().count() > 32767)
+                && (name.encode_utf16().count() > MAX_ENV_UNITS
+                    || value.encode_utf16().count() > MAX_ENV_UNITS)
             {
                 return None;
             }
@@ -147,63 +160,71 @@ pub unsafe extern "win64" fn SetEnvironmentStringsA(env: LPSTR) -> BOOL {
 }
 
 pub unsafe extern "win64" fn GetEnvironmentVariableW(name: LPCWSTR, buf: LPWSTR, size: u32) -> u32 {
-    let n = from_wide(name);
-    match pr::get_env(&n) {
-        Some(v) => {
-            let w = to_wide(&v);
-            if (w.len() as u32) < size && !buf.is_null() {
-                std::ptr::copy_nonoverlapping(w.as_ptr().cast::<u8>(), buf.cast::<u8>(), w.len() * 2);
-                buf.add(w.len()).write_unaligned(0);
-                set_err(0);
-                w.len() as u32
-            } else {
-                w.len() as u32 + 1
-            }
-        }
-        None => {
-            set_err(err::ERROR_ENVVAR_NOT_FOUND);
-            0
-        }
-    }
+    let name = read_wide_units_z(name, MAX_ENV_UNITS + 1);
+    let value = String::from_utf16(&name).ok().and_then(|key| pr::get_env(&key));
+    let Some(value) = value else {
+        set_err(err::ERROR_ENVVAR_NOT_FOUND);
+        return 0;
+    };
+    // A successful empty read writes a terminator and preserves LastError.
+    write_wide_buf(&value, buf, size as usize).1 as u32
 }
 
 pub unsafe extern "win64" fn GetEnvironmentVariableA(name: LPCSTR, buf: LPSTR, size: u32) -> u32 {
-    let n = from_ansi(name);
-    match pr::get_env(&n) {
-        Some(v) => {
-            if (v.len() as u32) < size && !buf.is_null() {
-                write_ansi_buf(&v, buf, size as usize);
-                set_err(0);
-                v.len() as u32
-            } else {
-                v.len() as u32 + 1
-            }
-        }
-        None => {
-            set_err(err::ERROR_ENVVAR_NOT_FOUND);
-            0
-        }
-    }
+    let name = read_ansi_z(name, MAX_ENV_UTF8 + 1);
+    let Some(value) = pr::get_env(&name) else {
+        set_err(err::ERROR_ENVVAR_NOT_FOUND);
+        return 0;
+    };
+    write_ansi_buf(&value, buf, size as usize).1 as u32
+}
+
+unsafe fn counted_environment_string(input: LPCWSTR) -> Option<crate::ntdll::UNICODE_STRING> {
+    let units = (0..=MAX_ENV_UNITS).find(|&i| input.add(i).read_unaligned() == 0)?;
+    let len = (units * 2) as u16;
+    Some(crate::ntdll::UNICODE_STRING { len, max: len, buf: input.cast_mut() })
 }
 
 pub unsafe extern "win64" fn SetEnvironmentVariableW(name: LPCWSTR, value: LPCWSTR) -> BOOL {
-    let n = from_wide(name);
-    if n.is_empty() || n.contains('=') {
-        set_err(err::ERROR_INVALID_PARAMETER);
+    if name.is_null() {
+        set_err(err::ERROR_ENVVAR_NOT_FOUND);
         return FALSE;
     }
-    pr::set_env(&n, from_wide_opt(value).as_deref());
+    let Some(name) = counted_environment_string(name) else {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return FALSE;
+    };
+    let value = if value.is_null() {
+        None
+    } else {
+        let Some(value) = counted_environment_string(value) else {
+            set_err(err::ERROR_INVALID_PARAMETER);
+            return FALSE;
+        };
+        Some(value)
+    };
+    // The native API distinguishes deletion from an empty assignment and
+    // allows a leading '=' on the hidden per-drive entries (for example =C:).
+    let status = crate::ntdll::RtlSetEnvironmentVariable(
+        std::ptr::null_mut(),
+        &name,
+        value.as_ref().map_or(std::ptr::null(), std::ptr::from_ref),
+    );
+    if status != crate::ntdll::STATUS_SUCCESS {
+        set_err(crate::ntdll::RtlNtStatusToDosError(status));
+        return FALSE;
+    }
     TRUE
 }
 
 pub unsafe extern "win64" fn SetEnvironmentVariableA(name: LPCSTR, value: LPCSTR) -> BOOL {
-    let n = from_ansi(name);
-    if n.is_empty() || n.contains('=') {
-        set_err(err::ERROR_INVALID_PARAMETER);
+    if name.is_null() {
+        set_err(err::ERROR_ENVVAR_NOT_FOUND);
         return FALSE;
     }
-    pr::set_env(&n, from_ansi_opt(value).as_deref());
-    TRUE
+    let name = to_wide_z(&read_ansi_z(name, MAX_ENV_UTF8 + 1));
+    let value = read_ansi_z_opt(value, MAX_ENV_UTF8 + 1).map(|s| to_wide_z(&s));
+    SetEnvironmentVariableW(name.as_ptr(), value.as_deref().map_or(std::ptr::null(), <[u16]>::as_ptr))
 }
 
 pub fn expand_env(s: &str) -> String {
@@ -248,13 +269,29 @@ pub unsafe extern "win64" fn ExpandEnvironmentStringsW(src: LPCWSTR, dst: LPWSTR
     required as u32
 }
 
+// Wine 12.0-rc2 dlls/kernelbase/process.c and dlls/kernel32/tests/environ.c.
+// Copyright 1996, 1998 Alexandre Julliard, 2002 Dmitry Timoshkov.
+// LGPL-2.1-or-later. On the ANSI path, an exact fit including the NUL is
+// still one byte too short. A successful return counts just the data and NUL.
 pub unsafe extern "win64" fn ExpandEnvironmentStringsA(src: LPCSTR, dst: LPSTR, size: u32) -> u32 {
-    let e = expand_env(&from_ansi(src));
-    let n = e.len() as u32 + 1;
-    if n <= size && !dst.is_null() {
-        write_ansi_buf(&e, dst, size as usize);
+    let expanded = expand_env(&from_ansi(src));
+    let Ok(needed) = u32::try_from(expanded.len() + 1) else {
+        set_err(err::ERROR_MORE_DATA);
+        return 0;
+    };
+    if size <= needed {
+        if size != 0 && !dst.is_null() {
+            dst.write(0);
+        }
+        return needed.checked_add(1).unwrap_or_else(|| {
+            set_err(err::ERROR_MORE_DATA);
+            0
+        });
     }
-    n
+    if !dst.is_null() {
+        write_ansi_buf(&expanded, dst, size as usize);
+    }
+    needed
 }
 
 // ---------------------------------------------------------------------------
@@ -276,6 +313,41 @@ pub unsafe extern "win64" fn GetProcessId(h: HANDLE) -> u32 {
         set_err(err::ERROR_INVALID_HANDLE);
         0
     }
+}
+
+// Wine 12.0-rc2 dlls/kernel32/process.c GetProcessFlags, and
+// dlls/kernelbase/debug.c IsDebuggerPresent. Copyright 1996, 1998,
+// 1999 Alexandre Julliard, LGPL-2.1-or-later.
+fn process_flags(subsystem: u32, oem: bool, debugged: bool) -> u32 {
+    const IMAGE_SUBSYSTEM_WINDOWS_CUI: u32 = 3;
+    const PDB32_DEBUGGED: u32 = 0x0001;
+    const PDB32_CONSOLE_PROC: u32 = 0x0020;
+    const PDB32_FILE_APIS_OEM: u32 = 0x0040;
+    let mut flags = 0;
+    if subsystem == IMAGE_SUBSYSTEM_WINDOWS_CUI {
+        flags |= PDB32_CONSOLE_PROC;
+    }
+    if oem {
+        flags |= PDB32_FILE_APIS_OEM;
+    }
+    if debugged {
+        flags |= PDB32_DEBUGGED;
+    }
+    flags
+}
+
+pub unsafe extern "win64" fn GetProcessFlags(pid: u32) -> u32 {
+    if pid != 0 && pid != GetCurrentProcessId() {
+        return 0;
+    }
+    // The loader captures the PE subsystem in the guest PEB at image load.
+    // These bits describe only the guest, independent of the host process.
+    let peb = teb::peb();
+    process_flags(
+        teb::field(peb, teb::peb_off::IMAGE_SUBSYSTEM),
+        super::file::AreFileApisANSI() == FALSE,
+        teb::field::<u8>(peb, teb::peb_off::BEING_DEBUGGED) != 0,
+    )
 }
 
 /// Handle to our own process obtained through OpenProcess / NtOpenProcess / DuplicateHandle.
@@ -407,6 +479,24 @@ fn child_processes() -> &'static std::sync::Mutex<std::collections::HashMap<u32,
     MAP.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
+pub(super) fn guest_process_ids() -> Vec<u32> {
+    // current_exit_code takes the wait lock. Pin the children and release
+    // the registry lock first, so concurrent exit notifications can proceed.
+    let children: Vec<_> = {
+        let registry = crate::thread::defer_lock(child_processes());
+        registry.values().filter_map(std::sync::Weak::upgrade).collect()
+    };
+    let mut ids = vec![std::process::id()];
+    ids.extend(
+        children
+            .into_iter()
+            .filter(|child| child.current_exit_code().is_none())
+            .map(|child| child.pid),
+    );
+    ids[1..].sort_unstable();
+    ids
+}
+
 pub(crate) fn find_child_process(pid: u32) -> Option<Arc<ChildProcessObj>> {
     let mut m = crate::thread::defer_lock(child_processes());
     let obj = m.get(&pid).and_then(|w| w.upgrade());
@@ -530,68 +620,27 @@ pub unsafe extern "win64" fn GetStartupInfoA(si: *mut u8) {
     GetStartupInfoW(si)
 }
 
-pub unsafe extern "win64" fn QueryFullProcessImageNameW(h: HANDLE, _flags: u32, buf: LPWSTR, size: *mut u32) -> BOOL {
-    if buf.is_null() || size.is_null() {
-        set_err(err::ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    let p_owned: String;
-    let p: &str = if is_self(h) {
-        &pr::config().exe_path
-    } else if let Some(child) = handles::get_as::<ChildProcessObj>(h) {
-        p_owned = child.exe_win.clone();
-        &p_owned
-    } else {
-        set_err(err::ERROR_INVALID_HANDLE);
-        return FALSE;
-    };
-    let n = p.encode_utf16().count() as u32;
-    let cap = std::ptr::read_unaligned(size);
-    if n + 1 > cap {
-        set_err(err::ERROR_INSUFFICIENT_BUFFER);
-        return FALSE;
-    }
-    write_wide_buf(p, buf, cap as usize);
-    std::ptr::write_unaligned(size, n);
-    TRUE
+pub unsafe extern "win64" fn QueryFullProcessImageNameW(h: HANDLE, flags: u32, buf: LPWSTR, size: *mut u32) -> BOOL {
+    super::psapi::query_process_image_w(h, flags, buf, size)
 }
 
-pub unsafe extern "win64" fn QueryFullProcessImageNameA(h: HANDLE, _flags: u32, buf: LPSTR, size: *mut u32) -> BOOL {
-    if buf.is_null() || size.is_null() {
-        set_err(err::ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    let p_owned: String;
-    let p: &str = if is_self(h) {
-        &pr::config().exe_path
-    } else if let Some(child) = handles::get_as::<ChildProcessObj>(h) {
-        p_owned = child.exe_win.clone();
-        &p_owned
-    } else {
-        set_err(err::ERROR_INVALID_HANDLE);
-        return FALSE;
-    };
-    let cap = std::ptr::read_unaligned(size);
-    if p.len() as u32 + 1 > cap {
-        set_err(err::ERROR_INSUFFICIENT_BUFFER);
-        return FALSE;
-    }
-    write_ansi_buf(p, buf, cap as usize);
-    std::ptr::write_unaligned(size, p.len() as u32);
-    TRUE
+pub unsafe extern "win64" fn QueryFullProcessImageNameA(h: HANDLE, flags: u32, buf: LPSTR, size: *mut u32) -> BOOL {
+    super::psapi::query_process_image_a(h, flags, buf, size)
 }
 
 pub unsafe extern "win64" fn K32GetProcessImageFileNameW(h: HANDLE, buf: LPWSTR, size: u32) -> u32 {
-    let mut s = size;
-    if QueryFullProcessImageNameW(h, 0, buf, &mut s) != 0 {
-        s
-    } else {
-        0
-    }
+    super::psapi::process_image_name_w(h, buf, size)
 }
 
-pub unsafe extern "win64" fn ProcessIdToSessionId(_pid: u32, out: *mut u32) -> BOOL {
-    *out = 1;
+// Wine 12.0-rc2 dlls/kernelbase/process.c ProcessIdToSessionId.
+// Copyright 1996, 1998 Alexandre Julliard. LGPL-2.1-or-later.
+pub unsafe extern "win64" fn ProcessIdToSessionId(pid: u32, out: *mut u32) -> BOOL {
+    if out.is_null() || (pid != GetCurrentProcessId() && find_child_process(pid).is_none()) {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    // Guest children share the one session represented by the guest PEB.
+    out.write_unaligned(teb::field(teb::peb(), teb::peb_off::SESSION_ID));
     TRUE
 }
 pub unsafe extern "win64" fn WTSGetActiveConsoleSessionId() -> u32 {
@@ -599,6 +648,14 @@ pub unsafe extern "win64" fn WTSGetActiveConsoleSessionId() -> u32 {
 }
 
 static PROCESS_AFFINITY_MASK: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn affinity_update_mode() -> u32 {
+    affinity_update::MODE.raw()
+}
+
+pub unsafe extern "win64" fn SetProcessAffinityUpdateMode(process: HANDLE, flags: u32) -> BOOL {
+    affinity_update::MODE.set(process, flags)
+}
 
 pub fn system_affinity_mask() -> usize {
     let n = pr::num_cpus().min(64);
@@ -608,6 +665,28 @@ pub fn system_affinity_mask() -> usize {
 pub fn current_process_affinity_mask() -> usize {
     let v = PROCESS_AFFINITY_MASK.load(Ordering::Acquire);
     if v == 0 { system_affinity_mask() } else { v }
+}
+
+/// Extend guest scheduling resources without pushing a temporary policy to
+/// host threads. The lock serializes this union with explicit affinity and
+/// job updates. Existing narrower per-thread choices remain valid.
+pub(crate) fn expand_process_affinity(requested: usize) -> bool {
+    with_affinity_lock(|| {
+        if requested == 0 || requested & !system_affinity_mask() != 0 {
+            return false;
+        }
+        let old = current_process_affinity_mask();
+        let next = old | requested;
+        if let Some((allowed, subset)) = job_affinity_constraint() {
+            if next & !allowed != 0 || (!subset && next != allowed) {
+                return false;
+            }
+        }
+        if next != old {
+            PROCESS_AFFINITY_MASK.store(next, Ordering::Release);
+        }
+        true
+    })
 }
 
 pub unsafe extern "win64" fn GetProcessAffinityMask(h: HANDLE, proc_mask: *mut usize, sys_mask: *mut usize) -> BOOL {
@@ -665,7 +744,11 @@ fn is_valid_priority_class(c: u32) -> bool {
 
 /// Windows NT base scheduling priority (`KPRIORITY`) corresponding to the current process priority class.
 pub fn current_process_base_priority() -> i32 {
-    match PRIORITY_CLASS.load(Ordering::Acquire) {
+    base_priority_for_class(PRIORITY_CLASS.load(Ordering::Acquire))
+}
+
+fn base_priority_for_class(class: u32) -> i32 {
+    match class {
         0x40 => 4,    // IDLE_PRIORITY_CLASS
         0x4000 => 6,  // BELOW_NORMAL_PRIORITY_CLASS
         0x20 => 8,    // NORMAL_PRIORITY_CLASS
@@ -679,14 +762,18 @@ pub fn current_process_base_priority() -> i32 {
 /// Convert a Win32 relative thread priority (`THREAD_PRIORITY_*`) into an absolute Windows NT
 /// base scheduling priority (`KPRIORITY`) under the current process priority class.
 pub fn thread_base_priority(rel_prio: i32) -> i32 {
-    if PRIORITY_CLASS.load(Ordering::Acquire) == 0x100 {
+    thread_priority_for_class(PRIORITY_CLASS.load(Ordering::Acquire), rel_prio)
+}
+
+fn thread_priority_for_class(class: u32, rel_prio: i32) -> i32 {
+    if class == 0x100 {
         match rel_prio {
             -15 => 16,
             15 => 31,
             d => 24i32.saturating_add(d).clamp(16, 31),
         }
     } else {
-        let base = current_process_base_priority();
+        let base = base_priority_for_class(class);
         match rel_prio {
             -15 => 1,
             15 => 15,
@@ -780,20 +867,102 @@ pub unsafe extern "win64" fn GetProcessWorkingSetSize(_h: HANDLE, min: *mut usiz
 pub unsafe extern "win64" fn SetProcessDEPPolicy(_f: u32) -> BOOL {
     TRUE
 }
-pub unsafe extern "win64" fn IsWow64Process(_h: HANDLE, out: *mut BOOL) -> BOOL {
-    *out = FALSE;
+
+// Wine 12.0-rc2 dlls/kernelbase/process.c, IsWow64Process[2].
+// Copyright 1996, 1998 Alexandre Julliard. LGPL-2.1-or-later.
+pub unsafe extern "win64" fn IsWow64Process(h: HANDLE, out: *mut BOOL) -> BOOL {
+    if out.is_null() {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if super::memory::inaccessible(out as usize, std::mem::size_of::<BOOL>(), true).is_some() {
+        set_err(err::ERROR_NOACCESS);
+        return FALSE;
+    }
+    let mut peb32 = 0usize;
+    let status = crate::ntdll::NtQueryInformationProcess(
+        h,
+        0x1a, // ProcessWow64Information
+        std::ptr::addr_of_mut!(peb32).cast(),
+        std::mem::size_of::<usize>() as u32,
+        std::ptr::null_mut(),
+    );
+    if status != crate::ntdll::STATUS_SUCCESS {
+        set_err(crate::ntdll::RtlNtStatusToDosError(status));
+        return FALSE;
+    }
+    out.write_unaligned((peb32 != 0) as BOOL);
     TRUE
 }
-pub unsafe extern "win64" fn IsWow64Process2(_h: HANDLE, proc_m: *mut u16, native: *mut u16) -> BOOL {
-    *proc_m = 0; // IMAGE_FILE_MACHINE_UNKNOWN = not WOW64
-    if !native.is_null() {
-        *native = 0x8664;
+
+pub unsafe extern "win64" fn IsWow64Process2(h: HANDLE, proc_m: *mut u16, native: *mut u16) -> BOOL {
+    if h.is_null() {
+        // A null handle is meaningful to the underlying NT system query,
+        // but the Win32 API requires an actual process.
+        set_err(err::ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    if proc_m.is_null() {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    let status = crate::ntdll::RtlWow64GetProcessMachines(h, proc_m, native);
+    if status != crate::ntdll::STATUS_SUCCESS {
+        set_err(crate::ntdll::RtlNtStatusToDosError(status));
+        return FALSE;
     }
     TRUE
 }
-pub unsafe extern "win64" fn GetProcessVersion(_pid: u32) -> u32 {
-    (teb::OS_MAJOR << 16) | teb::OS_MINOR
+
+fn current_executable_info() -> Result<binary_type::ExecutableInfo, u32> {
+    let loader = crate::try_loader().ok_or(err::ERROR_MOD_NOT_FOUND)?;
+    let base = loader.get_module_handle(None).ok_or(err::ERROR_MOD_NOT_FOUND)?;
+    let (size, _) = loader.module_image_info(base).ok_or(err::ERROR_MOD_NOT_FOUND)?;
+    base.checked_add(size as usize).ok_or(err::ERROR_BAD_EXE_FORMAT)?;
+    // Copy only the bounded header ranges from our own live executable.
+    // A guest can remove read access to a header after load.
+    let saved = teb::last_error();
+    let result = binary_type::executable_info(size, |offset, bytes| unsafe {
+        let mut read = 0;
+        super::memory::ReadProcessMemory(
+            handles::CURRENT_PROCESS,
+            (base + offset) as *const c_void,
+            bytes.as_mut_ptr().cast(),
+            bytes.len(),
+            &mut read,
+        ) != FALSE && read == bytes.len()
+    });
+    set_err(saved);
+    result
 }
+
+// Wine 12.0-rc2 dlls/ntdll/threadpool.c. Copyright 2006 Robert
+// Shearman and 2014-2016 Sebastian Lackner. LGPL-2.1-or-later.
+pub(super) fn process_stack_sizes() -> Option<(usize, usize)> {
+    let image = current_executable_info().ok()?;
+    Some((image.stack_reserve, image.stack_commit))
+}
+
+// Wine 12.0-rc2 dlls/kernelbase/process.c, GetProcessVersion.
+// Copyright 1996, 1998 Alexandre Julliard. LGPL-2.1-or-later.
+pub unsafe extern "win64" fn GetProcessVersion(pid: u32) -> u32 {
+    if pid != 0 && pid != GetCurrentProcessId() {
+        set_err(if find_child_process(pid).is_some() {
+            err::ERROR_NOT_SUPPORTED
+        } else {
+            err::ERROR_INVALID_PARAMETER
+        });
+        return 0;
+    }
+    match current_executable_info() {
+        Ok(image) => image.subsystem_version,
+        Err(error) => {
+            set_err(error);
+            0
+        }
+    }
+}
+
 pub unsafe extern "win64" fn GetProcessHandleCount(h: HANDLE, n: *mut u32) -> BOOL {
     if n.is_null() {
         set_err(err::ERROR_INVALID_PARAMETER);
@@ -810,18 +979,61 @@ pub unsafe extern "win64" fn SetProcessInformation(_h: HANDLE, class: u32, _i: *
     log::debug!("SetProcessInformation(class={class}) ignored");
     TRUE
 }
-pub unsafe extern "win64" fn GetProcessInformation(_h: HANDLE, class: u32, info: *mut c_void, n: u32) -> BOOL {
-    if info.is_null() || n == 0 {
+
+// Wine 12.0-rc2 dlls/kernelbase/process.c, GetProcessInformation and
+// include/processthreadsapi.h. Copyright 1996, 1998 Alexandre Julliard,
+// LGPL-2.1-or-later. Only write the exact supported selector layout.
+pub unsafe extern "win64" fn GetProcessInformation(h: HANDLE, class: u32, info: *mut c_void, n: u32) -> BOOL {
+    const PROCESS_MEMORY_PRIORITY: u32 = 0;
+    const PROCESS_MACHINE_TYPE_INFO: u32 = 9;
+    let size = match class {
+        PROCESS_MEMORY_PRIORITY => 4,
+        PROCESS_MACHINE_TYPE_INFO => 8,
+        _ => {
+            set_err(err::ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+    };
+    if n != size {
+        set_err(err::ERROR_BAD_LENGTH);
+        return FALSE;
+    }
+    if info.is_null() {
         set_err(err::ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    std::ptr::write_bytes(info as *mut u8, 0, n as usize);
-    if class == 0 && n >= 4 {
-        // ProcessMemoryPriority -> MEMORY_PRIORITY_NORMAL (5)
-        *(info as *mut u32) = 5;
+    if super::memory::inaccessible(info as usize, size as usize, true).is_some() {
+        set_err(err::ERROR_NOACCESS);
+        return FALSE;
     }
+    if class == PROCESS_MEMORY_PRIORITY {
+        if !local_process_query(h) {
+            return FALSE;
+        }
+        // MEMORY_PRIORITY_NORMAL is the documented guest default.
+        info.cast::<u32>().write_unaligned(5);
+        return TRUE;
+    }
+    let mut machine = 0;
+    let mut native = 0;
+    if IsWow64Process2(h, &mut machine, &mut native) == FALSE {
+        return FALSE;
+    }
+    if machine == 0 {
+        machine = native;
+    }
+    let mut attributes = 0;
+    if super::sysinfo::GetMachineTypeAttributes(machine, &mut attributes) != S_OK {
+        set_err(err::ERROR_NOT_SUPPORTED);
+        return FALSE;
+    }
+    let words = info.cast::<u16>();
+    words.write_unaligned(machine);
+    words.add(1).write_unaligned(0); // Res0
+    words.add(2).cast::<u32>().write_unaligned(attributes);
     TRUE
 }
+
 pub unsafe extern "win64" fn SetThreadInformation(_h: HANDLE, class: u32, _i: *const c_void, _n: u32) -> BOOL {
     log::debug!("SetThreadInformation(class={class}) ignored");
     TRUE
@@ -899,22 +1111,48 @@ pub(crate) fn task_memory() -> (u64, u64) {
     (rss, peak)
 }
 
-pub unsafe extern "win64" fn K32GetProcessMemoryInfo(_h: HANDLE, out: *mut u8, cb: u32) -> BOOL {
-    if cb < 72 {
+// Wine 12.0-rc2 dlls/kernelbase/debug.c, GetProcessMemoryInfo.
+// Copyright 1999 Alexandre Julliard, LGPL-2.1-or-later. Use the same
+// ProcessVmCounters snapshot as ntdll, including its guest commit accounting.
+pub unsafe extern "win64" fn K32GetProcessMemoryInfo(h: HANDLE, out: *mut u8, cb: u32) -> BOOL {
+    const BASE_SIZE: u32 = 72;
+    const EX_SIZE: u32 = 80;
+    if cb < BASE_SIZE {
         set_err(err::ERROR_INSUFFICIENT_BUFFER);
         return FALSE;
     }
-    let (rss, peak) = task_memory();
-    std::ptr::write_bytes(out, 0, cb as usize);
-    (out as *mut u32).write_unaligned(cb);
-    let put = |off: usize, v: u64| (out.add(off) as *mut u64).write_unaligned(v);
-    put(8, peak);
-    put(16, rss);
-    put(56, rss); // PagefileUsage ~ private commit
-    put(64, peak);
-    if cb >= 80 {
-        put(72, rss); // PROCESS_MEMORY_COUNTERS_EX.PrivateUsage
+    if !local_process_query(h) {
+        return FALSE;
     }
+    if out.is_null() {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+
+    // Win64 VM_COUNTERS[_EX] has two SIZE_Ts before PageFaultCount
+    // and four padding bytes afterwards. The remaining fields match
+    // PROCESS_MEMORY_COUNTERS[_EX] starting at PeakWorkingSetSize.
+    let size = if cb >= EX_SIZE { EX_SIZE } else { BASE_SIZE };
+    if super::memory::inaccessible(out as usize, size as usize, true).is_some() {
+        set_err(err::ERROR_NOACCESS);
+        return FALSE;
+    }
+    let mut vm = [0u8; 96];
+    let status = crate::ntdll::NtQueryInformationProcess(
+        h, 3, vm.as_mut_ptr(), size + 16, std::ptr::null_mut(),
+    );
+    if status != 0 {
+        set_err(crate::ntdll::RtlNtStatusToDosError(status));
+        return FALSE;
+    }
+    if vm[32..40] == [0; 8] {
+        // task_vm_memory reports zero resident bytes if the Mach query failed.
+        set_err(err::ERROR_GEN_FAILURE);
+        return FALSE;
+    }
+    out.cast::<u32>().write_unaligned(size);
+    std::ptr::copy_nonoverlapping(vm.as_ptr().add(16), out.add(4), 4);
+    std::ptr::copy_nonoverlapping(vm.as_ptr().add(24), out.add(8), (size - 8) as usize);
     TRUE
 }
 
@@ -3402,18 +3640,44 @@ pub unsafe extern "win64" fn TerminateJobObject(job: HANDLE, exit_code: u32) -> 
 // Toolhelp (our own process, live threads, and loaded modules)
 // ---------------------------------------------------------------------------
 
+// Process snapshot APIs return Win32 error codes directly. Context flags
+// are used only with PSS_CAPTURE_THREAD_CONTEXT, which is unsupported.
+pub unsafe extern "win64" fn PssCaptureSnapshot(
+    process: HANDLE,
+    flags: u32,
+    _context_flags: u32,
+    out: *mut HANDLE,
+) -> u32 {
+    snapshot::capture(process, flags, out)
+}
+
+pub unsafe extern "win64" fn PssQuerySnapshot(handle: HANDLE, class: u32, out: *mut c_void, len: u32) -> u32 {
+    snapshot::query(handle, class, out, len)
+}
+
+pub unsafe extern "win64" fn PssFreeSnapshot(process: HANDLE, handle: HANDLE) -> u32 {
+    snapshot::free(process, handle)
+}
+
+// Snapshot selection and independent cursors follow Wine 12.0-rc2
+// dlls/kernel32/toolhelp.c, Copyright 1996 Marcus Meissner, 2005 Eric Pouech.
+// SPDX-License-Identifier: LGPL-2.1-or-later
+const TH32CS_SNAPHEAPLIST: u32 = 0x0000_0001;
 const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
 const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
 const TH32CS_SNAPMODULE: u32 = 0x0000_0008;
 const TH32CS_SNAPMODULE32: u32 = 0x0000_0010;
+const TH32CS_INHERIT: u32 = 0x8000_0000;
 
 pub struct SnapshotObj {
     proc_pos: std::sync::Mutex<usize>,
     thread_pos: std::sync::Mutex<usize>,
     mod_pos: std::sync::Mutex<usize>,
-    flags: u32,
+    heap_pos: std::sync::Mutex<usize>,
+    process: Option<(u32, i32, String)>,
     threads: Vec<(u32, i32)>,
     modules: Vec<(usize, u32, String)>,
+    heaps: Vec<usize>,
 }
 impl KObject for SnapshotObj {
     fn type_name(&self) -> &'static str {
@@ -3425,16 +3689,33 @@ impl KObject for SnapshotObj {
 }
 
 pub unsafe extern "win64" fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> HANDLE {
-    let my_pid = std::process::id();
-    let include_mine = pid == 0 || pid == my_pid;
-
-    let threads = if (flags & TH32CS_SNAPTHREAD) != 0 {
+    let targeted = TH32CS_SNAPHEAPLIST | TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32;
+    if flags & (targeted | TH32CS_SNAPPROCESS | TH32CS_SNAPTHREAD) == 0 {
+        set_err(err::ERROR_CALL_NOT_IMPLEMENTED);
+        return INVALID_HANDLE_VALUE;
+    }
+    if flags & targeted != 0 && pid != 0 && pid != std::process::id() {
+        set_err(err::ERROR_ACCESS_DENIED);
+        return INVALID_HANDLE_VALUE;
+    }
+    let heaps = if flags & TH32CS_SNAPHEAPLIST != 0 {
+        if crate::shadow::heap_on() {
+            set_err(err::ERROR_NOT_SUPPORTED);
+            return INVALID_HANDLE_VALUE;
+        }
+        crate::heap::all_heaps().into_iter().map(|h| h as usize).collect()
+    } else {
+        Vec::new()
+    };
+    // Freeze one priority class for both process and thread entries.
+    let class = PRIORITY_CLASS.load(Ordering::Acquire);
+    let mut threads: Vec<_> = if flags & (TH32CS_SNAPTHREAD | TH32CS_SNAPPROCESS) != 0 {
         crate::thread::all_threads()
             .into_iter()
             .filter_map(|t| {
                 let tid = t.tid.load(Ordering::Relaxed) as u32;
                 if tid != 0 && t.exit_code().is_none() {
-                    Some((tid, 8 + t.priority.load(Ordering::Relaxed)))
+                    Some((tid, thread_priority_for_class(class, t.priority.load(Ordering::Relaxed))))
                 } else {
                     None
                 }
@@ -3444,25 +3725,52 @@ pub unsafe extern "win64" fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> H
         Vec::new()
     };
 
-    let modules = if include_mine && (flags & (TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32)) != 0 {
-        crate::try_loader().map(|l| l.loaded_modules()).unwrap_or_default()
+    let process = (flags & TH32CS_SNAPPROCESS != 0).then(|| {
+        let name = super::psapi::process_image(handles::CURRENT_PROCESS, 0)
+            .map(|path| path.rsplit(['\\', '/']).next().unwrap_or_default().to_owned())
+            .unwrap_or_default();
+        (threads.len() as u32, base_priority_for_class(class), name)
+    });
+    if flags & TH32CS_SNAPTHREAD == 0 {
+        threads.clear();
+    }
+    // SNAPMODULE32 alone does not request this runtime's 64-bit modules.
+    let modules = if flags & TH32CS_SNAPMODULE != 0 {
+        crate::try_loader().map(|loader| {
+            // The loader may retain mappings after the last FreeLibrary.
+            loader.loaded_modules().into_iter()
+                .filter(|&(base, _, _)| loader.is_module_live(base))
+                .collect()
+        }).unwrap_or_default()
     } else {
         Vec::new()
     };
 
-    handles::insert(Arc::new(SnapshotObj {
+    let snapshot = Arc::new(SnapshotObj {
         proc_pos: std::sync::Mutex::new(0),
         thread_pos: std::sync::Mutex::new(0),
         mod_pos: std::sync::Mutex::new(0),
-        flags,
+        heap_pos: std::sync::Mutex::new(0),
+        process,
         threads,
         modules,
-    }))
+        heaps,
+    });
+    let inherit = if flags & TH32CS_INHERIT != 0 { handles::HANDLE_FLAG_INHERIT } else { 0 };
+    handles::insert_with_flags(snapshot, inherit)
 }
 
-fn exe_basename() -> String {
-    let p = &pr::config().exe_path;
-    p.rsplit('\\').next().unwrap_or(p).to_string()
+pub unsafe extern "win64" fn Heap32ListFirst(snapshot: HANDLE, out: *mut u8) -> BOOL {
+    toolhelp::heap_list(snapshot, out, true)
+}
+pub unsafe extern "win64" fn Heap32ListNext(snapshot: HANDLE, out: *mut u8) -> BOOL {
+    toolhelp::heap_list(snapshot, out, false)
+}
+pub unsafe extern "win64" fn Heap32First(out: *mut u8, pid: u32, heap_id: usize) -> BOOL {
+    toolhelp::heap_entry(out, Some((pid, heap_id)))
+}
+pub unsafe extern "win64" fn Heap32Next(out: *mut u8) -> BOOL {
+    toolhelp::heap_entry(out, None)
 }
 
 unsafe fn process_entry(h: HANDLE, out: *mut u8, first: bool, wide: bool) -> BOOL {
@@ -3470,28 +3778,37 @@ unsafe fn process_entry(h: HANDLE, out: *mut u8, first: bool, wide: bool) -> BOO
         set_err(err::ERROR_INVALID_HANDLE);
         return FALSE;
     };
+    let size = if wide { 568 } else { 304 };
+    if !toolhelp::output(out, size, false) {
+        return FALSE;
+    }
+    let Some((thread_count, priority, basename)) = &s.process else {
+        set_err(err::ERROR_NO_MORE_FILES);
+        return FALSE;
+    };
     {
         let mut pos = crate::thread::defer_lock(&s.proc_pos);
         if first {
             *pos = 0;
         }
-        if (s.flags & TH32CS_SNAPPROCESS) == 0 || *pos >= 1 {
+        if *pos >= 1 {
             set_err(err::ERROR_NO_MORE_FILES);
             return FALSE;
         }
         *pos += 1;
     }
-    let size = if wide { 568 } else { 304 };
-    std::ptr::write_bytes(out.add(4), 0, size - 4);
-    (out.add(8) as *mut u32).write_unaligned(std::process::id());
-    (out.add(28) as *mut u32).write_unaligned(crate::thread::all_tebs().len() as u32);
-    (out.add(36) as *mut i32).write_unaligned(8);
+    let mut record = [0u8; 568];
+    record[..4].copy_from_slice(&(size as u32).to_le_bytes());
+    record[8..12].copy_from_slice(&std::process::id().to_le_bytes());
+    record[28..32].copy_from_slice(&thread_count.to_le_bytes());
+    record[36..40].copy_from_slice(&priority.to_le_bytes());
+    let name = record.as_mut_ptr().add(44);
     if wide {
-        write_wide_trunc(&exe_basename(), out.add(44) as *mut u16, 260);
+        write_wide_trunc(basename, name.cast(), 260);
     } else {
-        write_ansi_trunc(&exe_basename(), out.add(44), 260);
+        write_ansi_trunc(basename, name, 260);
     }
-    TRUE
+    toolhelp::write(out, &record[..size])
 }
 
 pub unsafe extern "win64" fn Process32FirstW(h: HANDLE, out: *mut u8) -> BOOL {
@@ -3516,9 +3833,7 @@ unsafe fn thread_entry(h: HANDLE, out: *mut u8, first: bool) -> BOOL {
         set_err(err::ERROR_INVALID_HANDLE);
         return FALSE;
     };
-    let cb = std::ptr::read_unaligned(out as *const u32);
-    if cb < 28 {
-        set_err(24); // ERROR_BAD_LENGTH
+    if !toolhelp::output(out, 28, false) {
         return FALSE;
     }
     let (tid, base_pri) = {
@@ -3536,14 +3851,12 @@ unsafe fn thread_entry(h: HANDLE, out: *mut u8, first: bool) -> BOOL {
     // THREADENTRY32 (28 bytes):
     // +0x00 dwSize, +0x04 cntUsage, +0x08 th32ThreadID, +0x0C th32OwnerProcessID,
     // +0x10 tpBasePri, +0x14 tpDeltaPri, +0x18 dwFlags
-    std::ptr::write_unaligned(out as *mut u32, 28u32);
-    std::ptr::write_unaligned(out.add(0x04) as *mut u32, 0u32);
-    std::ptr::write_unaligned(out.add(0x08) as *mut u32, tid);
-    std::ptr::write_unaligned(out.add(0x0C) as *mut u32, std::process::id());
-    std::ptr::write_unaligned(out.add(0x10) as *mut i32, base_pri);
-    std::ptr::write_unaligned(out.add(0x14) as *mut i32, 0i32);
-    std::ptr::write_unaligned(out.add(0x18) as *mut u32, 0u32);
-    TRUE
+    let mut record = [0u8; 28];
+    record[..4].copy_from_slice(&28u32.to_le_bytes());
+    record[8..12].copy_from_slice(&tid.to_le_bytes());
+    record[12..16].copy_from_slice(&std::process::id().to_le_bytes());
+    record[16..20].copy_from_slice(&base_pri.to_le_bytes());
+    toolhelp::write(out, &record)
 }
 
 pub unsafe extern "win64" fn Thread32First(h: HANDLE, out: *mut u8) -> BOOL {
@@ -3563,9 +3876,7 @@ unsafe fn module_entry(h: HANDLE, out: *mut u8, first: bool, wide: bool) -> BOOL
         return FALSE;
     };
     let expected: u32 = if wide { 1080 } else { 568 };
-    let cb = std::ptr::read_unaligned(out as *const u32);
-    if cb < expected {
-        set_err(24); // ERROR_BAD_LENGTH
+    if !toolhelp::output(out, expected as usize, false) {
         return FALSE;
     }
     let idx = {
@@ -3582,7 +3893,9 @@ unsafe fn module_entry(h: HANDLE, out: *mut u8, first: bool, wide: bool) -> BOOL
         cur
     };
     let (base, size, path) = &s.modules[idx];
-    std::ptr::write_bytes(out.add(4), 0, (expected as usize) - 4);
+    let mut record = [0u8; 1080];
+    let destination = out;
+    let out = record.as_mut_ptr();
     // Win64 MODULEENTRY32 / MODULEENTRY32W:
     // +0x00 dwSize, +0x04 th32ModuleID, +0x08 th32ProcessID,
     // +0x0C GlblcntUsage, +0x10 ProccntUsage, +0x18 modBaseAddr,
@@ -3603,7 +3916,7 @@ unsafe fn module_entry(h: HANDLE, out: *mut u8, first: bool, wide: bool) -> BOOL
         write_ansi_trunc(mod_name, out.add(0x30), 256);
         write_ansi_trunc(path, out.add(0x130), 260);
     }
-    TRUE
+    toolhelp::write(destination, &record[..expected as usize])
 }
 
 pub unsafe extern "win64" fn Module32FirstW(h: HANDLE, out: *mut u8) -> BOOL {
@@ -3623,32 +3936,56 @@ pub unsafe extern "win64" fn CorExitProcess(code: u32) -> ! {
     ExitProcess(code)
 }
 
-pub unsafe extern "win64" fn AppPolicyGetProcessTerminationMethod(_token: HANDLE, policy: *mut u32) -> i32 {
-    if !policy.is_null() {
-        *policy = 0; // AppPolicyProcessTerminationMethod_ExitProcess
+// Wine 12.0-rc2 dlls/kernelbase/main.c and include/appmodel.h. Copyright
+// 2016 Michael Müller, 2017 Andrey Gusev and Alistair Leslie-Hughes,
+// LGPL-2.1-or-later. Apply desktop policy only to a queryable desktop token.
+unsafe fn desktop_policy(token: HANDLE, policy: *mut u32, value: u32) -> i32 {
+    if token.is_null() || policy.is_null() {
+        return err::ERROR_INVALID_PARAMETER as i32;
     }
+    let saved = teb::last_error();
+    let mut app_container = 0u32;
+    let mut returned = 0;
+    let ok = crate::advapi32::GetTokenInformation(
+        token,
+        29, // TokenIsAppContainer
+        std::ptr::addr_of_mut!(app_container).cast(),
+        4,
+        &mut returned,
+    );
+    let error = teb::last_error();
+    set_err(saved);
+    if ok == FALSE {
+        return error as i32;
+    }
+    if app_container != 0 {
+        return err::ERROR_NOT_SUPPORTED as i32;
+    }
+    policy.write_unaligned(value);
     0
 }
 
-pub unsafe extern "win64" fn AppPolicyGetThreadInitializationType(_token: HANDLE, policy: *mut u32) -> i32 {
-    if !policy.is_null() {
-        *policy = 0; // AppPolicyThreadInitializationType_None
-    }
-    0
+pub unsafe extern "win64" fn AppPolicyGetMediaFoundationCodecLoading(
+    token: HANDLE,
+    policy: *mut u32,
+) -> i32 {
+    desktop_policy(token, policy, 0) // All
 }
 
-pub unsafe extern "win64" fn AppPolicyGetShowDeveloperDiagnostic(_token: HANDLE, policy: *mut u32) -> i32 {
-    if !policy.is_null() {
-        *policy = 0; // AppPolicyShowDeveloperDiagnostic_None
-    }
-    0
+pub unsafe extern "win64" fn AppPolicyGetProcessTerminationMethod(token: HANDLE, policy: *mut u32) -> i32 {
+    desktop_policy(token, policy, 0) // ExitProcess
 }
 
-pub unsafe extern "win64" fn AppPolicyGetWindowingModel(_token: HANDLE, policy: *mut u32) -> i32 {
-    if !policy.is_null() {
-        *policy = 1; // AppPolicyWindowingModel_ClassicDesktop
-    }
-    0
+pub unsafe extern "win64" fn AppPolicyGetThreadInitializationType(token: HANDLE, policy: *mut u32) -> i32 {
+    desktop_policy(token, policy, 0) // None
+}
+
+pub unsafe extern "win64" fn AppPolicyGetShowDeveloperDiagnostic(token: HANDLE, policy: *mut u32) -> i32 {
+    desktop_policy(token, policy, 1) // ShowUI
+}
+
+pub unsafe extern "win64" fn AppPolicyGetWindowingModel(token: HANDLE, policy: *mut u32) -> i32 {
+    desktop_policy(token, policy, 2) // ClassicDesktop
 }
 
 // ---------------------------------------------------------------------------
@@ -3724,13 +4061,19 @@ pub unsafe extern "win64" fn SetUnhandledExceptionFilter(f: *mut c_void) -> *mut
 /// Called by CRT code (e.g. `__report_gsfailure`, `abort`) with exception pointers.
 pub unsafe extern "win64" fn UnhandledExceptionFilter(ptrs: *mut [*mut c_void; 2]) -> i32 {
     if !ptrs.is_null() {
-        let rec = (*ptrs)[0] as *const unwind::ExceptionRecord;
+        // All three guest addresses can be unaligned, including the Win64
+        // CONTEXT. Log aligned copies but pass the original table to the
+        // filter so it can still inspect or update the caller's records.
+        let [rec, ctx] = ptrs.read_unaligned();
         if !rec.is_null() {
-            log::error!("UnhandledExceptionFilter: {}", unwind::describe_exception(&*rec));
+            log::error!(
+                "UnhandledExceptionFilter: {}",
+                unwind::describe_exception(&rec.cast::<unwind::ExceptionRecord>().read_unaligned())
+            );
         }
-        let ctx = (*ptrs)[1] as *const unwind::Context;
         if !ctx.is_null() {
-            unwind::log_backtrace(&*ctx);
+            let context = ctx.cast::<unwind::Context>().read_unaligned();
+            unwind::log_backtrace(&context);
         }
     }
     let f = unwind::UNHANDLED_FILTER.load(Ordering::SeqCst);
@@ -3788,8 +4131,10 @@ pub unsafe extern "win64" fn FatalAppExitW(_a: u32, msg: LPCWSTR) {
     pr::exit_process(255)
 }
 
-pub unsafe extern "win64" fn Beep(_f: u32, _d: u32) -> BOOL {
-    TRUE
+mod beep;
+
+pub unsafe extern "win64" fn Beep(frequency: u32, duration: u32) -> BOOL {
+    beep::beep(frequency, duration)
 }
 
 pub unsafe extern "win64" fn MulDiv(a: i32, b: i32, c: i32) -> i32 {
@@ -4005,13 +4350,9 @@ unsafe fn lookup_module_message(source: *const c_void, id: u32, lang: u32) -> Re
     } else {
         source as HMODULE
     };
-    let tables = crate::kernel32::module::find_all_resources_of_type(hmod, RT_MESSAGETABLE, lang as u16)?;
-    for (data, total_len) in tables {
-        if let Some(msg) = search_message_table(data, total_len, id) {
-            return Ok(msg);
-        }
-    }
-    Err(err::ERROR_MR_MID_NOT_FOUND)
+    crate::kernel32::module::visit_resources_of_type(hmod, RT_MESSAGETABLE, lang as u16, |data, total_len| {
+        search_message_table(data, total_len, id)
+    })?.ok_or(err::ERROR_MR_MID_NOT_FOUND)
 }
 
 unsafe fn format_message(flags: u32, source: *const c_void, id: u32, lang: u32, args: *const u64, wide: bool) -> Result<String, u32> {
@@ -4205,16 +4546,25 @@ fn atom_table(global: bool) -> &'static std::sync::Mutex<AtomTable> {
     if global { global_atom_table() } else { local_atom_table(0) }
 }
 
+// The native atom APIs take counted UTF-16 names. Share the Win32 global
+// table without converting to UTF-8, appending a NUL or changing LastError.
+pub(crate) fn global_lookup_units(name: &[u16], add: bool) -> Result<u16, u32> {
+    crate::thread::defer_lock(global_atom_table()).lookup(name, add)
+}
+
+pub(crate) fn global_atom_info(atom: u16) -> Option<(Vec<u16>, u32)> {
+    crate::thread::defer_lock(global_atom_table()).by_atom.get(&atom).cloned()
+}
+
 pub(crate) fn global_add_atom(s: &str) -> u16 {
-    let result = crate::thread::defer_lock(global_atom_table()).lookup(&to_wide(s), true);
-    result.unwrap_or_else(|e| {
+    global_lookup_units(&to_wide(s), true).unwrap_or_else(|e| {
         set_err(e);
         0
     })
 }
 
 pub(crate) fn global_find_atom(s: &str) -> Option<u16> {
-    crate::thread::defer_lock(global_atom_table()).lookup(&to_wide(s), false).ok()
+    global_lookup_units(&to_wide(s), false).ok()
 }
 
 unsafe fn atom_arg(input: usize, wide: bool, add: bool, global: bool) -> u16 {
@@ -4349,9 +4699,8 @@ pub unsafe extern "win64" fn GlobalGetAtomNameA(atom: u16, buf: LPSTR, count: i3
     atom_name(atom, buf, count, false, true)
 }
 
-pub unsafe extern "win64" fn GetProcessMemoryInfo(h: HANDLE, out: *mut u8, cb: u32) -> BOOL {
-    K32GetProcessMemoryInfo(h, out, cb)
-}
+// @exports GetProcessMemoryInfo
+pub use self::K32GetProcessMemoryInfo as GetProcessMemoryInfo;
 
 // Wine 12.0-rc2 dlls/kernelbase/loader.c, IsApiSetImplemented (LGPL-2.1-or-later).
 // Copyright 1993 Robert J. Amstadt, 2006 Mike McCormack, 1995/2003/2019 Alexandre Julliard.
@@ -4371,49 +4720,124 @@ pub unsafe extern "win64" fn QuirkIsEnabled(_quirk: *const c_void) -> BOOL {
     FALSE
 }
 
+// Wine 12.0-rc2 dlls/kernelbase/sync.c, GetSystemTimes.
+// Copyright 1998 Alexandre Julliard. LGPL-2.1-or-later.
+// Aggregate the same logical processors as the guest performance query.
+// The per-CPU kernel counter already includes the idle interval.
+fn system_times_totals(times: &[super::time::ProcessorTimes]) -> Option<(u64, u64, u64)> {
+    let mut total = times.iter();
+    let first = total.next()?;
+    total.try_fold((first.idle, first.kernel, first.user), |(i, k, u), cpu| {
+        Some((i.checked_add(cpu.idle)?, k.checked_add(cpu.kernel)?, u.checked_add(cpu.user)?))
+    })
+}
+
 pub unsafe extern "win64" fn GetSystemTimes(idle: *mut FILETIME, kernel: *mut FILETIME, user: *mut FILETIME) -> BOOL {
-    extern "C" {
-        fn mach_host_self() -> u32;
-        fn host_statistics(host_priv: u32, flavor: i32, host_info_out: *mut i32, host_info_out_cnt: *mut u32) -> i32;
-    }
-    const HOST_CPU_LOAD_INFO: i32 = 3;
-    let mut cpu_ticks = [0u32; 4]; // [USER, SYSTEM, IDLE, NICE]
-    let mut count: u32 = 4;
-    let kr = host_statistics(
-        mach_host_self(),
-        HOST_CPU_LOAD_INFO,
-        cpu_ticks.as_mut_ptr() as *mut i32,
-        &mut count,
-    );
-    let (idle_100ns, kernel_100ns, user_100ns) = if kr == 0 && count >= 4 {
-        let hz = libc::sysconf(libc::_SC_CLK_TCK);
-        let tick_100ns = if hz > 0 { 10_000_000u64 / (hz as u64) } else { 100_000u64 };
-        let u = (cpu_ticks[0] as u64).saturating_add(cpu_ticks[3] as u64).saturating_mul(tick_100ns);
-        let s = (cpu_ticks[1] as u64).saturating_mul(tick_100ns);
-        let i = (cpu_ticks[2] as u64).saturating_mul(tick_100ns);
-        // Per Win32 MSDN docs, lpKernelTime includes lpIdleTime.
-        (i, s.saturating_add(i), u)
-    } else {
-        let up = crate::kernel32::time::interrupt_time_100ns();
-        let n = pr::num_cpus() as u64;
-        (up * n / 2, up * n, up * n / 4)
+    let Some((i, k, u)) = super::time::processor_times_100ns().as_deref().and_then(system_times_totals) else {
+        set_err(err::ERROR_GEN_FAILURE);
+        return FALSE;
     };
-    for (p, v) in [(idle, idle_100ns), (kernel, kernel_100ns), (user, user_100ns)] {
+    for (p, v) in [(idle, i), (kernel, k), (user, u)] {
         if !p.is_null() {
-            std::ptr::write_unaligned(p, FILETIME::from_u64(v));
+            p.write_unaligned(FILETIME::from_u64(v));
         }
     }
     TRUE
 }
 
+// Wine 12.0-rc2 dlls/kernelbase/version.c, attribution in process/appmodel.rs.
+// The loader runs unpackaged desktop PEs. Identity queries report that fact
+// without changing the caller's buffers, sizes or last error.
+pub(super) const APPMODEL_ERROR_NO_PACKAGE: i32 = 15700;
+const APPMODEL_ERROR_NO_APPLICATION: i32 = 15703;
+
+pub unsafe extern "win64" fn GetCurrentApplicationUserModelId(_len: *mut u32, _id: LPWSTR) -> i32 {
+    APPMODEL_ERROR_NO_APPLICATION
+}
+
 pub unsafe extern "win64" fn GetCurrentPackageId(_len: *mut u32, _buf: *mut u8) -> i32 {
-    15700 // APPMODEL_ERROR_NO_PACKAGE
+    APPMODEL_ERROR_NO_PACKAGE
 }
-pub unsafe extern "win64" fn GetCurrentPackageFullName(_len: *mut u32, _buf: *mut u16) -> i32 {
-    15700
+
+pub unsafe extern "win64" fn GetCurrentPackageFullName(_len: *mut u32, _buf: LPWSTR) -> i32 {
+    APPMODEL_ERROR_NO_PACKAGE
 }
-pub unsafe extern "win64" fn GetPackageFamilyName(_h: HANDLE, _len: *mut u32, _buf: *mut u16) -> i32 {
-    15700
+
+pub unsafe extern "win64" fn GetCurrentPackageFamilyName(_len: *mut u32, _buf: LPWSTR) -> i32 {
+    APPMODEL_ERROR_NO_PACKAGE
+}
+
+pub unsafe extern "win64" fn GetCurrentPackageInfo(
+    _flags: u32,
+    _len: *mut u32,
+    _buf: *mut u8,
+    _count: *mut u32,
+) -> i32 {
+    APPMODEL_ERROR_NO_PACKAGE
+}
+
+pub unsafe extern "win64" fn GetCurrentPackagePath(_len: *mut u32, _path: LPWSTR) -> i32 {
+    APPMODEL_ERROR_NO_PACKAGE
+}
+
+fn process_package_status(process: HANDLE) -> i32 {
+    if is_self(process) || handles::get_as::<ChildProcessObj>(process).is_some() {
+        APPMODEL_ERROR_NO_PACKAGE
+    } else {
+        err::ERROR_INVALID_HANDLE as i32
+    }
+}
+
+pub unsafe extern "win64" fn GetPackageFamilyName(process: HANDLE, _len: *mut u32, _buf: LPWSTR) -> i32 {
+    process_package_status(process)
+}
+
+pub unsafe extern "win64" fn GetPackageFullName(process: HANDLE, _len: *mut u32, _buf: LPWSTR) -> i32 {
+    process_package_status(process)
+}
+
+pub unsafe extern "win64" fn GetPackagePathByFullName(name: LPCWSTR, len: *mut u32, _path: LPWSTR) -> i32 {
+    if name.is_null() || len.is_null() {
+        return err::ERROR_INVALID_PARAMETER as i32;
+    }
+    APPMODEL_ERROR_NO_PACKAGE
+}
+
+pub unsafe extern "win64" fn GetPackagesByPackageFamily(
+    family: LPCWSTR,
+    count: *mut u32,
+    _names: *mut LPWSTR,
+    length: *mut u32,
+    _buffer: LPWSTR,
+) -> i32 {
+    if count.is_null()
+        || length.is_null()
+        || !appmodel::valid_family(&read_wide_units_z(family, 65))
+    {
+        return err::ERROR_INVALID_PARAMETER as i32;
+    }
+    // No MSIX packages are registered in the guest. Neither output array has
+    // any entries, and the backing buffer requires no terminator in this case.
+    count.write_unaligned(0);
+    length.write_unaligned(0);
+    0
+}
+
+pub unsafe extern "win64" fn PackageIdFromFullName(
+    full_name: LPCWSTR,
+    flags: u32,
+    length: *mut u32,
+    output: *mut u8,
+) -> i32 {
+    appmodel::id_from_name(full_name, flags, length, output)
+}
+
+pub unsafe extern "win64" fn PackageFullNameFromId(
+    id: *const PackageId,
+    length: *mut u32,
+    output: LPWSTR,
+) -> i32 {
+    appmodel::name_from_id(id, length, output)
 }
 
 // Wine 12.0-rc2 dlls/kernel32/kernel32.spec imports these from kernelbase.
@@ -4449,7 +4873,73 @@ pub unsafe extern "win64" fn WerUnregisterRuntimeExceptionModule(file: LPCWSTR, 
     crate::misc::wer::WerUnregisterRuntimeExceptionModule(file, context)
 }
 
-pub unsafe extern "win64" fn RegisterApplicationRestart(_c: LPCWSTR, _f: u32) -> HRESULT {
+// Wine 12.0-rc2 kernel32/kernelbase specs and include/winbase.h define
+// the ABI. The registration and sizing rules follow Microsoft Learn's
+// RegisterApplicationRestart and GetApplicationRestartSettings contracts.
+// Store settings for the guest instance only. There is no host relaunch.
+struct RestartRegistration {
+    command: Vec<u16>, // Includes the NUL, even for a registration without arguments.
+    flags: u32,
+}
+
+static RESTART_SETTINGS: std::sync::Mutex<Option<Arc<RestartRegistration>>> =
+    std::sync::Mutex::new(None);
+
+pub unsafe extern "win64" fn RegisterApplicationRestart(command: LPCWSTR, flags: u32) -> HRESULT {
+    const RESTART_MAX_CMD_LINE: usize = 1024;
+    const RESTART_FLAGS: u32 = 1 | 2 | 4 | 8; // NO_CRASH, NO_HANG, NO_PATCH, NO_REBOOT
+    if flags & !RESTART_FLAGS != 0 {
+        return E_INVALIDARG;
+    }
+    let mut command = read_wide_units_z(command, RESTART_MAX_CMD_LINE + 1);
+    if command.len() > RESTART_MAX_CMD_LINE {
+        return E_INVALIDARG;
+    }
+    command.push(0);
+    let registration = Arc::new(RestartRegistration { command, flags });
+    *crate::thread::defer_lock(&RESTART_SETTINGS) = Some(registration);
+    S_OK
+}
+
+pub unsafe extern "win64" fn GetApplicationRestartSettings(
+    process: HANDLE,
+    command: LPWSTR,
+    size: *mut u32,
+    flags: *mut u32,
+) -> HRESULT {
+    if !is_self(process) || size.is_null() {
+        return E_INVALIDARG;
+    }
+    let capacity = size.read_unaligned();
+    if command.is_null() && capacity != 0 {
+        return E_INVALIDARG;
+    }
+    // Keep one consistent snapshot and release the lock before any guest writes.
+    let registration = crate::thread::defer_lock(&RESTART_SETTINGS).clone();
+    let Some(registration) = registration else {
+        return (0x8007_0000 | err::ERROR_NOT_FOUND) as HRESULT;
+    };
+    let required = registration.command.len() as u32;
+    size.write_unaligned(required);
+    // A NULL buffer and zero input length is a successful sizing query.
+    if !command.is_null() {
+        if capacity < required {
+            return (0x8007_0000 | err::ERROR_INSUFFICIENT_BUFFER) as HRESULT;
+        }
+        std::ptr::copy_nonoverlapping(
+            registration.command.as_ptr().cast::<u8>(),
+            command.cast(),
+            required as usize * 2,
+        );
+    }
+    if !flags.is_null() {
+        flags.write_unaligned(registration.flags);
+    }
+    S_OK
+}
+
+pub unsafe extern "win64" fn UnregisterApplicationRestart() -> HRESULT {
+    *crate::thread::defer_lock(&RESTART_SETTINGS) = None;
     S_OK
 }
 
@@ -4549,13 +5039,54 @@ pub unsafe extern "win64" fn DebugActiveProcessStop(_pid: u32) -> BOOL {
     TRUE
 }
 
-pub unsafe extern "win64" fn GetBinaryTypeW(_app_name: LPCWSTR, binary_type: *mut u32) -> BOOL {
-    if binary_type.is_null() {
+unsafe fn get_binary_type(name: &str, binary_type: *mut u32) -> BOOL {
+    match binary_type::for_name(name) {
+        Ok(kind) => {
+            binary_type.write_unaligned(kind);
+            TRUE
+        }
+        Err(error) => {
+            set_err(error);
+            FALSE
+        }
+    }
+}
+
+pub unsafe extern "win64" fn GetBinaryTypeW(app_name: LPCWSTR, binary_type: *mut u32) -> BOOL {
+    if app_name.is_null() || binary_type.is_null() {
         set_err(err::ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    *binary_type = 6; // SCS_64BIT_BINARY
-    TRUE
+    let name = read_wide_units_z(app_name, 32768);
+    if name.len() == 32768 {
+        set_err(206); // ERROR_FILENAME_EXCED_RANGE
+        return FALSE;
+    }
+    let Ok(name) = String::from_utf16(&name) else {
+        set_err(err::ERROR_NO_UNICODE_TRANSLATION);
+        return FALSE;
+    };
+    get_binary_type(&name, binary_type)
+}
+
+// Wine 12.0-rc2 dlls/kernel32/kernel32.spec binds the unsuffixed name to A.
+// @exports GetBinaryType
+pub use self::GetBinaryTypeA as GetBinaryType;
+
+pub unsafe extern "win64" fn GetBinaryTypeA(app_name: LPCSTR, binary_type: *mut u32) -> BOOL {
+    if app_name.is_null() || binary_type.is_null() {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    // The ANSI variant converts through TEB.StaticUnicodeBuffer[261].
+    // CP_UTF8 takes at most three input bytes per UTF-16 code unit.
+    let bytes = read_ansi_bytes_z(app_name, 3 * 260 + 1);
+    let name = String::from_utf8_lossy(&bytes);
+    if name.encode_utf16().count() > 260 {
+        set_err(err::ERROR_MORE_DATA);
+        return FALSE;
+    }
+    get_binary_type(&name, binary_type)
 }
 
 const SHUTDOWN_NORETRY: u32 = 0x0000_0001;
@@ -4600,13 +5131,515 @@ pub(crate) mod tests {
     use super::*;
 
     #[test]
-    fn replace_environment_is_atomic_and_snapshots_remain_independent() {
-        struct RestoreEnvironment(Vec<(String, String)>);
-        impl Drop for RestoreEnvironment {
+    fn unhandled_filter_reads_unaligned_guest_table_record_and_context() {
+        use std::mem::size_of;
+        type Pointers = [*mut c_void; 2];
+        const LEN: usize = size_of::<Pointers>()
+            + size_of::<unwind::ExceptionRecord>()
+            + size_of::<unwind::Context>();
+        #[repr(align(16))]
+        struct Aligned([u8; LEN + 2]);
+        // A zero RIP ends the diagnostic walk before any guest stack read.
+        let mut bytes = Aligned([0; LEN + 2]);
+        unsafe {
+            let start = bytes.0.as_mut_ptr().add(1);
+            let table = start.cast::<Pointers>();
+            let record = start.add(size_of::<Pointers>());
+            let context = record.add(size_of::<unwind::ExceptionRecord>());
+            let pair = [record.cast::<c_void>(), context.cast::<c_void>()];
+            table.write_unaligned(pair);
+
+            let old = SetUnhandledExceptionFilter(std::ptr::null_mut());
+            let result = UnhandledExceptionFilter(table);
+            let replaced = SetUnhandledExceptionFilter(old);
+            assert!(replaced.is_null());
+            assert_eq!(result, 1);
+            assert_eq!(table.read_unaligned(), pair);
+            assert!(bytes.0[1 + size_of::<Pointers>()..].iter().all(|&v| v == 0));
+        }
+    }
+
+    #[test]
+    fn guest_process_flags_and_session_use_local_metadata() {
+        let flags: unsafe extern "win64" fn(u32) -> u32 = GetProcessFlags;
+        let session: unsafe extern "win64" fn(u32, *mut u32) -> BOOL = ProcessIdToSessionId;
+        assert_eq!(crate::lookup("kernel32.dll", "GetProcessFlags"), Some(flags as *const ()));
+        for dll in ["kernel32.dll", "kernelbase.dll"] {
+            assert_eq!(crate::lookup(dll, "ProcessIdToSessionId"), Some(session as *const ()));
+        }
+        assert_eq!(process_flags(2, false, false), 0);
+        assert_eq!(process_flags(3, false, false), 0x20);
+        assert_eq!(process_flags(2, true, false), 0x40);
+        assert_eq!(process_flags(2, false, true), 1);
+        assert_eq!(process_flags(3, true, true), 0x61);
+        unsafe {
+            let saved = GetLastError();
+            SetLastError(0x4567_abcd);
+            let pid = GetCurrentProcessId();
+            assert_eq!(flags(0), flags(pid));
+            assert_eq!(flags(u32::MAX), 0);
+            assert_eq!(flags(pid) & 0x40 != 0, crate::kernel32::file::AreFileApisANSI() == FALSE);
+            let mut data = [0xa5u8; 6];
+            let out = data.as_mut_ptr().add(1).cast::<u32>();
+            assert_eq!(session(pid, out), TRUE);
+            assert_eq!(out.read_unaligned(), teb::field::<u32>(teb::peb(), teb::peb_off::SESSION_ID));
+            assert_eq!((data[0], data[5]), (0xa5, 0xa5));
+            assert_eq!(GetLastError(), 0x4567_abcd);
+            assert_eq!(session(pid, std::ptr::null_mut()), FALSE);
+            assert_eq!(GetLastError(), err::ERROR_INVALID_PARAMETER);
+            data.fill(0xa5);
+            for invalid in [0, u32::MAX] {
+                assert_eq!(session(invalid, out), FALSE);
+                assert_eq!(GetLastError(), err::ERROR_INVALID_PARAMETER);
+                assert_eq!(data, [0xa5; 6]);
+            }
+            SetLastError(saved);
+        }
+    }
+
+    // Wine 12.0-rc2 dlls/kernel32/tests/process.c.
+    // Copyright 2002 Eric Pouech, 2006 Dmitry Timoshkov, 2014 Michael Müller.
+    // SPDX-License-Identifier: LGPL-2.1-or-later
+    #[test]
+    fn process_machine_queries_share_guest_architecture_and_validate_outputs() {
+        use std::ptr::null_mut;
+        let wow: unsafe extern "win64" fn(HANDLE, *mut BOOL) -> BOOL = IsWow64Process;
+        let machines: unsafe extern "win64" fn(HANDLE, *mut u16, *mut u16) -> BOOL = IsWow64Process2;
+        let info: unsafe extern "win64" fn(HANDLE, u32, *mut c_void, u32) -> BOOL = GetProcessInformation;
+        for dll in ["kernel32.dll", "kernelbase.dll"] {
+            assert_eq!(crate::lookup(dll, "IsWow64Process"), Some(wow as *const ()));
+            assert_eq!(crate::lookup(dll, "IsWow64Process2"), Some(machines as *const ()));
+            assert_eq!(crate::lookup(dll, "GetProcessInformation"), Some(info as *const ()));
+            assert_eq!(crate::lookup(dll, "GetProcessVersion"), Some(GetProcessVersion as *const ()));
+        }
+        unsafe {
+            let saved = GetLastError();
+            let process = GetCurrentProcess();
+            let mut guard = [0xa5u8; 10];
+            let out = guard.as_mut_ptr().add(1);
+            let machine = out.cast::<u16>();
+            let native = out.add(4).cast::<u16>();
+            assert_eq!(wow(NULL, out.cast()), FALSE);
+            assert_eq!(GetLastError(), err::ERROR_INVALID_HANDLE);
+            assert_eq!(wow(process, null_mut()), FALSE);
+            assert_eq!(GetLastError(), err::ERROR_INVALID_PARAMETER);
+            assert_eq!(machines(NULL, machine, native), FALSE);
+            assert_eq!(GetLastError(), err::ERROR_INVALID_HANDLE);
+            assert_eq!(machines(process, null_mut(), native), FALSE);
+            assert_eq!(GetLastError(), err::ERROR_INVALID_PARAMETER);
+            assert_eq!(info(process, 9, null_mut(), 0), FALSE);
+            assert_eq!(GetLastError(), err::ERROR_BAD_LENGTH);
+            for size in [0, 7, 9, u32::MAX] {
+                assert_eq!(info(process, 9, out.cast(), size), FALSE);
+                assert_eq!(GetLastError(), err::ERROR_BAD_LENGTH);
+            }
+            assert_eq!(info(NULL, 9, out.cast(), 8), FALSE);
+            assert_eq!(GetLastError(), err::ERROR_INVALID_HANDLE);
+            assert_eq!(info(process, 0, out.cast(), 8), FALSE);
+            assert_eq!(GetLastError(), err::ERROR_BAD_LENGTH);
+            assert_eq!(info(process, 10, out.cast(), 8), FALSE);
+            assert_eq!(GetLastError(), err::ERROR_INVALID_PARAMETER);
+            assert_eq!(GetProcessVersion(u32::MAX), 0);
+            assert_eq!(GetLastError(), err::ERROR_INVALID_PARAMETER);
+            assert_eq!(guard, [0xa5; 10]);
+
+            SetLastError(0x1234_abcd);
+            assert_eq!(machines(process, machine, null_mut()), TRUE);
+            assert_eq!(machine.read_unaligned(), 0);
+            assert_eq!(native.read_unaligned(), 0xa5a5);
+            assert_eq!(machines(process, machine, native), TRUE);
+            assert_eq!(machine.read_unaligned(), 0);
+            assert_eq!(native.read_unaligned(), 0x8664);
+            assert_eq!(guard[3], 0xa5);
+            assert_eq!(wow(process, out.cast()), TRUE);
+            assert_eq!(out.cast::<BOOL>().read_unaligned(), FALSE);
+            guard.fill(0xa5);
+            assert_eq!(info(process, 0, out.cast(), 4), TRUE);
+            assert_eq!(out.cast::<u32>().read_unaligned(), 5);
+            assert!(guard[5..].iter().all(|&v| v == 0xa5));
+            assert_eq!(info(process, 9, out.cast(), 8), TRUE);
+            assert_eq!(guard, [0xa5, 0x64, 0x86, 0, 0, 3, 0, 0, 0, 0xa5]);
+            assert_eq!(GetLastError(), 0x1234_abcd);
+            SetLastError(saved);
+        }
+    }
+
+    // Wine 12.0-rc2 dlls/psapi/tests/psapi_main.c, test_GetProcessMemoryInfo.
+    // Copyright 2005 Felix Nawothnig, 2012 Dmitry Timoshkov, LGPL-2.1-or-later.
+    #[test]
+    fn process_memory_info_bounds_both_win64_layouts_and_rejects_foreign_handles() {
+        let query: unsafe extern "win64" fn(HANDLE, *mut u8, u32) -> BOOL = K32GetProcessMemoryInfo;
+        for (dll, name) in [
+            ("kernel32.dll", "K32GetProcessMemoryInfo"),
+            ("kernelbase.dll", "K32GetProcessMemoryInfo"),
+            ("kernelbase.dll", "GetProcessMemoryInfo"),
+            ("psapi.dll", "GetProcessMemoryInfo"),
+        ] {
+            assert_eq!(crate::lookup(dll, name), Some(query as *const ()), "{dll}!{name}");
+        }
+        unsafe {
+            let saved = GetLastError();
+            let process = GetCurrentProcess();
+            let mut storage = [0xa5u8; 84];
+            let out = storage.as_mut_ptr().add(1);
+            assert_eq!(query(NULL, out, 72), FALSE);
+            assert_eq!(GetLastError(), err::ERROR_INVALID_HANDLE);
+            assert_eq!(query(process, out, 71), FALSE);
+            assert_eq!(GetLastError(), err::ERROR_INSUFFICIENT_BUFFER);
+            assert_eq!(query(process, std::ptr::null_mut(), 72), FALSE);
+            assert_eq!(GetLastError(), err::ERROR_INVALID_PARAMETER);
+            let child = make_test_child_handle(0x7fff_0113, "child.exe");
+            assert_eq!(query(child, out, 80), FALSE);
+            assert_eq!(GetLastError(), err::ERROR_NOT_SUPPORTED);
+            assert!(handles::close(child));
+            assert_eq!(storage, [0xa5; 84]);
+
+            for (capacity, size) in [(72, 72), (79, 72), (80, 80), (u32::MAX, 80)] {
+                storage.fill(0xa5);
+                SetLastError(0x1357_2468);
+                assert_eq!(query(process, out, capacity), TRUE);
+                assert_eq!(GetLastError(), 0x1357_2468);
+                assert_eq!(out.cast::<u32>().read_unaligned(), size);
+                let counter = |off| out.add(off).cast::<u64>().read_unaligned();
+                assert!(counter(16) > 0);
+                assert!(counter(8) >= counter(16));
+                assert!(counter(64) >= counter(56));
+                if size == 80 {
+                    assert_eq!(counter(72), counter(56));
+                }
+                assert_eq!(storage[0], 0xa5);
+                assert!(storage[1 + size as usize..].iter().all(|&byte| byte == 0xa5));
+            }
+            SetLastError(saved);
+        }
+    }
+
+    #[test]
+    fn restart_settings_are_local_owned_and_queryable_until_removed() {
+        use std::ptr::{null, null_mut};
+        struct Restore(Option<Arc<RestartRegistration>>);
+        impl Drop for Restore {
             fn drop(&mut self) {
-                pr::set_current_env(std::mem::take(&mut self.0));
+                *crate::thread::defer_lock(&RESTART_SETTINGS) = self.0.take();
             }
         }
+        let _restore = Restore(crate::thread::defer_lock(&RESTART_SETTINGS).take());
+        let query: unsafe extern "win64" fn(HANDLE, LPWSTR, *mut u32, *mut u32) -> HRESULT =
+            GetApplicationRestartSettings;
+        for dll in ["kernel32.dll", "kernelbase.dll"] {
+            assert_eq!(
+                crate::lookup(dll, "GetApplicationRestartSettings"),
+                Some(query as *const ())
+            );
+        }
+        assert_eq!(
+            crate::lookup("kernel32.dll", "UnregisterApplicationRestart"),
+            Some(UnregisterApplicationRestart as *const ())
+        );
+        unsafe {
+            let saved = GetLastError();
+            SetLastError(0x5678_abcd);
+            let process = GetCurrentProcess();
+            let mut words = [0xa5u8; 11];
+            let size = words.as_mut_ptr().add(1).cast::<u32>();
+            let flags = words.as_mut_ptr().add(6).cast::<u32>();
+            size.write_unaligned(0);
+            assert_eq!(
+                query(process, null_mut(), size, flags),
+                0x8007_0490u32 as i32
+            );
+            assert_eq!(size.read_unaligned(), 0);
+            assert_eq!(query(NULL, null_mut(), size, flags), E_INVALIDARG);
+            assert_eq!(query(process, null_mut(), null_mut(), flags), E_INVALIDARG);
+
+            let expected = to_wide_z("--restore 雪");
+            let mut source = [0x7eu8; 64];
+            let command = source.as_mut_ptr().add(1).cast::<u16>();
+            for (index, &unit) in expected.iter().enumerate() {
+                command.add(index).write_unaligned(unit);
+            }
+            assert_eq!(RegisterApplicationRestart(command, 9), S_OK);
+            source.fill(0);
+            assert_eq!(RegisterApplicationRestart(null(), 0x10), E_INVALIDARG);
+            assert_eq!(
+                RegisterApplicationRestart(to_wide_z(&"x".repeat(1025)).as_ptr(), 0),
+                E_INVALIDARG
+            );
+            assert_eq!(query(process, null_mut(), size, flags), S_OK);
+            assert_eq!(size.read_unaligned() as usize, expected.len());
+            assert_eq!(flags.read_unaligned(), 9);
+            assert_eq!(query(process, null_mut(), size, flags), E_INVALIDARG);
+
+            let mut dest = [0x7eu8; 64];
+            let out = dest.as_mut_ptr().add(1).cast::<u16>();
+            size.write_unaligned(expected.len() as u32 - 1);
+            flags.write_unaligned(0x1234);
+            assert_eq!(query(process, out, size, flags), 0x8007_007au32 as i32);
+            assert_eq!(dest, [0x7e; 64]);
+            assert_eq!(flags.read_unaligned(), 0x1234);
+            assert_eq!(size.read_unaligned() as usize, expected.len());
+            assert_eq!(query(process, out, size, null_mut()), S_OK);
+            assert_eq!(read_wide_slice(out, expected.len()), expected);
+            assert_eq!((dest[0], dest[expected.len() * 2 + 1]), (0x7e, 0x7e));
+            assert_eq!((words[0], words[5], words[10]), (0xa5, 0xa5, 0xa5));
+
+            assert_eq!(
+                RegisterApplicationRestart(to_wide_z(&"x".repeat(1024)).as_ptr(), 15),
+                S_OK
+            );
+            size.write_unaligned(0);
+            assert_eq!(query(process, null_mut(), size, null_mut()), S_OK);
+            assert_eq!(size.read_unaligned(), 1025);
+            assert_eq!(RegisterApplicationRestart(null(), 2), S_OK);
+            size.write_unaligned(1);
+            assert_eq!(query(process, out, size, flags), S_OK);
+            assert_eq!(size.read_unaligned(), 1);
+            assert_eq!(out.read_unaligned(), 0);
+            assert_eq!(flags.read_unaligned(), 2);
+            assert_eq!(UnregisterApplicationRestart(), S_OK);
+            assert_eq!(query(process, out, size, flags), 0x8007_0490u32 as i32);
+            assert_eq!(GetLastError(), 0x5678_abcd);
+            SetLastError(saved);
+        }
+    }
+
+    #[test]
+    fn package_and_policy_exports_match_win64_signatures() {
+        let parse: unsafe extern "win64" fn(LPCWSTR, u32, *mut u32, *mut u8) -> i32 =
+            PackageIdFromFullName;
+        let format: unsafe extern "win64" fn(*const PackageId, *mut u32, LPWSTR) -> i32 =
+            PackageFullNameFromId;
+        let list: unsafe extern "win64" fn(LPCWSTR, *mut u32, *mut LPWSTR, *mut u32, LPWSTR) -> i32 =
+            GetPackagesByPackageFamily;
+        let policy: unsafe extern "win64" fn(HANDLE, *mut u32) -> i32 =
+            AppPolicyGetMediaFoundationCodecLoading;
+        for dll in ["kernel32.dll", "kernelbase.dll"] {
+            for (name, ptr) in [
+                ("PackageIdFromFullName", parse as *const ()),
+                ("PackageFullNameFromId", format as *const ()),
+                ("GetPackagesByPackageFamily", list as *const ()),
+                (
+                    "AppPolicyGetMediaFoundationCodecLoading",
+                    policy as *const (),
+                ),
+                ("GetPackageFullName", GetPackageFullName as *const ()),
+                (
+                    "GetPackagePathByFullName",
+                    GetPackagePathByFullName as *const (),
+                ),
+            ] {
+                assert_eq!(crate::lookup(dll, name), Some(ptr), "{dll}!{name}");
+            }
+            // A trivial unpackaged query may have a separate address in
+            // each Rust codegen unit. Call both DLL registrations through
+            // their Win64 signatures and check the caller-owned fields.
+            type Query = unsafe extern "win64" fn(*mut u32, LPWSTR) -> i32;
+            type Info = unsafe extern "win64" fn(u32, *mut u32, *mut u8, *mut u32) -> i32;
+            let mut length = 2;
+            let mut count = 1;
+            let mut output = [0x1234u16; 2];
+            let queries: [(&str, Query, i32); 4] = [
+                ("GetCurrentPackageFamilyName", GetCurrentPackageFamilyName, 15700),
+                ("GetCurrentPackageFullName", GetCurrentPackageFullName, 15700),
+                ("GetCurrentPackagePath", GetCurrentPackagePath, 15700),
+                ("GetCurrentApplicationUserModelId", GetCurrentApplicationUserModelId, 15703),
+            ];
+            for (name, _typed, expected) in queries {
+                let address = crate::lookup(dll, name).unwrap_or_else(|| panic!("{dll}!{name}"));
+                let query: Query = unsafe { std::mem::transmute(address) };
+                assert_eq!(
+                    unsafe { query(&mut length, output.as_mut_ptr()) },
+                    expected, "{dll}!{name}",
+                );
+                assert_eq!((length, output), (2, [0x1234; 2]));
+            }
+            let _: Info = GetCurrentPackageInfo;
+            let address = crate::lookup(dll, "GetCurrentPackageInfo").unwrap();
+            let query: Info = unsafe { std::mem::transmute(address) };
+            assert_eq!(
+                unsafe { query(0, &mut length, output.as_mut_ptr().cast(), &mut count) },
+                15700, "{dll}!GetCurrentPackageInfo",
+            );
+            assert_eq!((length, count, output), (2, 1, [0x1234; 2]));
+        }
+    }
+
+    #[test]
+    fn unpackaged_identity_queries_and_desktop_policy_preserve_last_error() {
+        unsafe {
+            let mut data = [0x72u8; 12];
+            let size = data.as_mut_ptr().add(1).cast::<u32>();
+            let count = data.as_mut_ptr().add(6).cast::<u32>();
+            let mut output = [0x1234u16; 2];
+            let out = output.as_mut_ptr();
+            let saved = GetLastError();
+            SetLastError(0xaabb_ccdd);
+            assert_eq!(GetCurrentApplicationUserModelId(size, out), 15703);
+            assert_eq!(GetCurrentPackageFamilyName(size, out), 15700);
+            assert_eq!(GetCurrentPackageFullName(size, out), 15700);
+            assert_eq!(GetCurrentPackagePath(size, out), 15700);
+            assert_eq!(GetCurrentPackageInfo(0, size, out.cast(), count), 15700);
+            assert_eq!(GetPackageFullName(GetCurrentProcess(), size, out), 15700);
+            assert_eq!(GetPackageFullName(NULL, size, out), 6);
+            assert_eq!(GetPackagePathByFullName(std::ptr::null(), size, out), 87);
+            let package = to_wide_z("TestPackage_1.2.3.4_x86__0abcdefghjkme");
+            assert_eq!(GetPackagePathByFullName(package.as_ptr(), size, out), 15700);
+            assert_eq!(data, [0x72; 12]);
+            let family = to_wide_z("TestPackage_0abcdefghjkme");
+            let mut name = out;
+            size.write_unaligned(2);
+            count.write_unaligned(1);
+            assert_eq!(
+                GetPackagesByPackageFamily(std::ptr::null(), count, std::ptr::null_mut(), size, out),
+                87
+            );
+            assert_eq!((count.read_unaligned(), size.read_unaligned()), (1, 2));
+            assert_eq!(
+                GetPackagesByPackageFamily(family.as_ptr(), count, &mut name, size, out),
+                0
+            );
+            assert_eq!((count.read_unaligned(), size.read_unaligned()), (0, 0));
+            assert_eq!(name, out);
+            assert_eq!(output, [0x1234; 2]);
+            assert_eq!((data[0], data[5], data[10]), (0x72, 0x72, 0x72));
+
+            let token = -4isize as HANDLE; // GetCurrentProcessToken
+            assert_eq!(AppPolicyGetWindowingModel(token, size), 0);
+            assert_eq!(size.read_unaligned(), 2);
+            assert_eq!(AppPolicyGetShowDeveloperDiagnostic(token, size), 0);
+            assert_eq!(size.read_unaligned(), 1);
+            assert_eq!(AppPolicyGetMediaFoundationCodecLoading(token, size), 0);
+            assert_eq!(size.read_unaligned(), 0);
+            size.write_unaligned(0xdead_beef);
+            assert_eq!(AppPolicyGetMediaFoundationCodecLoading(NULL, size), 87);
+            assert_eq!(AppPolicyGetMediaFoundationCodecLoading(GetCurrentProcess(), size), 6);
+            assert_eq!(size.read_unaligned(), 0xdead_beef);
+            assert_eq!(AppPolicyGetWindowingModel(token, std::ptr::null_mut()), 87);
+            assert_eq!(GetLastError(), 0xaabb_ccdd);
+            SetLastError(saved);
+        }
+    }
+
+    struct RestoreEnvironment(Vec<(String, String)>);
+    impl Drop for RestoreEnvironment {
+        fn drop(&mut self) {
+            pr::set_current_env(std::mem::take(&mut self.0));
+        }
+    }
+
+    #[test]
+    fn ansi_expansion_counts_utf8_and_requires_one_spare_byte() {
+        let _restore = RestoreEnvironment(pr::env_vars());
+        pr::set_current_env(vec![
+            ("TVar".into(), "雪".into()),
+            ("Ref".into(), "%TVar%".into()),
+        ]);
+        unsafe {
+            let saved = GetLastError();
+            SetLastError(0x1234_5678);
+            for (input, expected) in [
+                ("abc", "abc"),
+                ("%TVar%%tvar%", "雪雪"),
+                ("%missing%%TVar%", "%missing%雪"),
+                ("%Ref%", "%TVar%"),
+                ("%open", "%open"),
+                ("", ""),
+            ] {
+                let input = format!("{input}\0");
+                let needed = (expected.len() + 1) as u32;
+                let expand = |dst, size| ExpandEnvironmentStringsA(input.as_ptr(), dst, size);
+                let mut data = [0x55u8; 24];
+                let out = data.as_mut_ptr().add(1);
+                assert_eq!(expand(std::ptr::null_mut(), 0), needed + 1);
+                assert_eq!(expand(out, 0), needed + 1);
+                assert_eq!(data, [0x55; 24]);
+                for capacity in 1..=needed {
+                    data.fill(0x55);
+                    assert_eq!(expand(out, capacity), needed + 1);
+                    assert_eq!(&data[..2], &[0x55, 0]);
+                    assert!(data[2..].iter().all(|&v| v == 0x55));
+                }
+                assert_eq!(expand(out, needed + 1), needed);
+                assert_eq!(&data[1..needed as usize], expected.as_bytes());
+                assert_eq!(data[needed as usize], 0);
+                assert_eq!(data[needed as usize + 1], 0x55);
+                assert_eq!(GetLastError(), 0x1234_5678);
+            }
+            SetLastError(saved);
+        }
+    }
+
+    #[test]
+    fn environment_variables_preserve_empty_values_hidden_names_and_last_error() {
+        use std::ptr::{null, null_mut};
+        let _restore = RestoreEnvironment(pr::env_vars());
+        let read_a: unsafe extern "win64" fn(LPCSTR, LPSTR, u32) -> u32 = GetEnvironmentVariableA;
+        let read_w: unsafe extern "win64" fn(LPCWSTR, LPWSTR, u32) -> u32 = GetEnvironmentVariableW;
+        for dll in ["kernel32.dll", "kernelbase.dll"] {
+            assert_eq!(crate::lookup(dll, "GetEnvironmentStrings"), Some(GetEnvironmentStringsA as *const ()));
+            assert_eq!(crate::lookup(dll, "GetEnvironmentVariableA"), Some(read_a as *const ()));
+            assert_eq!(crate::lookup(dll, "GetEnvironmentVariableW"), Some(read_w as *const ()));
+        }
+        unsafe {
+            let saved = GetLastError();
+            SetLastError(0x1357_2468);
+            let key = b"=q:\0";
+            let mut wide_key = [0x55u8; 9];
+            let name = wide_key.as_mut_ptr().add(1).cast::<u16>();
+            for (index, unit) in "=Q:\0".encode_utf16().enumerate() {
+                name.add(index).write_unaligned(unit);
+            }
+            assert_eq!(SetEnvironmentVariableA(key.as_ptr(), "雪\0".as_ptr()), TRUE);
+            assert_eq!(read_w(name, null_mut(), 0), 2);
+            assert_eq!(read_a(key.as_ptr(), null_mut(), 0), 4);
+            let mut bytes = [0x5au8; 6];
+            let output = bytes.as_mut_ptr().add(1);
+            assert_eq!(read_w(name, output.cast(), 1), 2);
+            assert_eq!(read_a(key.as_ptr(), output, 3), 4);
+            assert_eq!(bytes, [0x5a; 6]);
+            assert_eq!(read_a(key.as_ptr(), output, 4), 3);
+            assert_eq!(&bytes[1..5], "雪\0".as_bytes());
+            assert_eq!(read_w(name, output.cast(), 2), 1);
+            assert_eq!(read_wide_slice(output.cast(), 2), to_wide_z("雪"));
+            assert_eq!((bytes[0], bytes[5]), (0x5a, 0x5a));
+            assert_eq!(GetLastError(), 0x1357_2468);
+
+            assert_eq!(SetEnvironmentVariableW(name, [0u16].as_ptr()), TRUE);
+            assert_eq!(read_w(name, null_mut(), 0), 1);
+            assert_eq!(read_a(key.as_ptr(), null_mut(), 0), 1);
+            bytes.fill(0x5a);
+            assert_eq!(read_w(name, output.cast(), 1), 0);
+            assert_eq!(bytes, [0x5a, 0, 0, 0x5a, 0x5a, 0x5a]);
+            bytes.fill(0x5a);
+            assert_eq!(read_a(key.as_ptr(), output, 1), 0);
+            assert_eq!(bytes, [0x5a, 0, 0x5a, 0x5a, 0x5a, 0x5a]);
+            assert_eq!(GetLastError(), 0x1357_2468);
+
+            for bad in [b"\0".as_slice(), b"x=y\0", b"=q:=x\0"] {
+                assert_eq!(SetEnvironmentVariableA(bad.as_ptr(), null()), FALSE);
+                assert_eq!(GetLastError(), err::ERROR_INVALID_PARAMETER);
+            }
+            assert_eq!(SetEnvironmentVariableW(null(), null()), FALSE);
+            assert_eq!(GetLastError(), err::ERROR_ENVVAR_NOT_FOUND);
+            assert_eq!(SetEnvironmentVariableA(null(), null()), FALSE);
+            assert_eq!(GetLastError(), err::ERROR_ENVVAR_NOT_FOUND);
+            let too_long = vec![b'x' as u16; MAX_ENV_UNITS + 1];
+            for value in [too_long.as_slice(), &[0xd800, 0]] {
+                assert_eq!(SetEnvironmentVariableW(name, value.as_ptr()), FALSE);
+                assert_eq!(GetLastError(), err::ERROR_INVALID_PARAMETER);
+            }
+            assert_eq!(read_w(name, null_mut(), 0), 1);
+            assert_eq!(SetEnvironmentVariableA(key.as_ptr(), null()), TRUE);
+            bytes.fill(0x5a);
+            assert_eq!(read_w(name, output.cast(), 2), 0);
+            assert_eq!(GetLastError(), err::ERROR_ENVVAR_NOT_FOUND);
+            assert_eq!(bytes, [0x5a; 6]);
+            SetLastError(saved);
+        }
+    }
+
+    #[test]
+    fn replace_environment_is_atomic_and_snapshots_remain_independent() {
         unsafe {
             let _restore = RestoreEnvironment(pr::env_vars());
             let initial = pr::initial_env_vars();
@@ -4794,6 +5827,37 @@ pub(crate) mod tests {
             assert_eq!(Module32First(snap, small_mod.as_mut_ptr()), FALSE);
             assert_eq!(GetLastError(), 24);
             assert!(handles::close(snap));
+        }
+    }
+
+    // Wine 12.0-rc2 dlls/kernel32/tests/time.c. Copyright 2004 Uwe
+    // Bonnes, 2007 Dmitry Timoshkov. LGPL-2.1-or-later.
+    #[test]
+    fn get_system_times_handles_optional_outputs_and_counts_idle_once() {
+        use crate::kernel32::time::ProcessorTimes;
+        use std::ptr::null_mut;
+        let sample = [
+            ProcessorTimes { idle: 5, kernel: 8, user: 7 },
+            ProcessorTimes { idle: 3, kernel: 5, user: 6 },
+        ];
+        assert_eq!(system_times_totals(&sample), Some((8, 13, 13)));
+        assert_eq!(system_times_totals(&[]), None);
+        let query: unsafe extern "win64" fn(*mut FILETIME, *mut FILETIME, *mut FILETIME) -> BOOL =
+            GetSystemTimes;
+        for dll in ["kernel32.dll", "kernelbase.dll"] {
+            assert_eq!(crate::lookup(dll, "GetSystemTimes"), Some(query as *const ()));
+        }
+        unsafe {
+            let saved = GetLastError();
+            SetLastError(0x1234_abcd);
+            assert_eq!(query(null_mut(), null_mut(), null_mut()), TRUE);
+            let mut storage = [0xa5u8; 10];
+            let kernel = storage.as_mut_ptr().add(1).cast::<FILETIME>();
+            assert_eq!(query(null_mut(), kernel, null_mut()), TRUE);
+            assert_ne!(kernel.read_unaligned().to_u64(), 0xa5a5_a5a5_a5a5_a5a5);
+            assert_eq!((storage[0], storage[9]), (0xa5, 0xa5));
+            assert_eq!(GetLastError(), 0x1234_abcd);
+            SetLastError(saved);
         }
     }
 

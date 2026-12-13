@@ -5,6 +5,7 @@
 //! [`crate::unwind`] (Rtl* functions that kernel32 forwards to ntdll).
 
 pub mod comm;
+pub mod console;
 pub mod file;
 pub mod ioring;
 pub mod lz;
@@ -12,10 +13,63 @@ pub mod memory;
 pub mod module;
 pub mod process;
 pub mod profile;
+pub mod psapi;
 pub mod string;
 pub mod sysinfo;
 pub mod threadpool;
 pub mod threads;
 pub mod time;
 
+// Wine 12.0-rc2 dlls/kernel32/kernel32.spec forwards these entry points
+// to NTDLL and imports VerLanguageName from KernelBase. Keep one address
+// per implementation, including the existing version.dll locale helpers.
+// @exports AddVectoredContinueHandler RemoveVectoredContinueHandler
+// @exports RtlCompareMemory RtlCopyMemory RtlFillMemory RtlMoveMemory RtlZeroMemory
+// @exports VerLanguageNameA VerLanguageNameW
+pub use crate::misc::version::{VerLanguageNameA, VerLanguageNameW};
+pub use crate::ntdll::{
+    RtlAddVectoredContinueHandler as AddVectoredContinueHandler, RtlCompareMemory, RtlCopyMemory,
+    RtlFillMemory, RtlMoveMemory, RtlRemoveVectoredContinueHandler as RemoveVectoredContinueHandler,
+    RtlZeroMemory,
+};
+
+// Kernel32 and Advapi32 import the same guest thread-token lookup.
+// @exports OpenThreadToken
+pub use crate::advapi32::OpenThreadToken;
+
 pub static EXPORTS: &[crate::Export] = include!(concat!(env!("OUT_DIR"), "/kernel32_exports.rs"));
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kernel32_forwards_share_addresses_and_the_continue_handler_list() {
+        for (name, provider, target) in [
+            ("AddVectoredContinueHandler", "ntdll.dll", "RtlAddVectoredContinueHandler"),
+            ("RemoveVectoredContinueHandler", "ntdll.dll", "RtlRemoveVectoredContinueHandler"),
+            ("RtlCompareMemory", "ntdll.dll", "RtlCompareMemory"),
+            ("RtlCopyMemory", "ntdll.dll", "RtlCopyMemory"),
+            ("RtlFillMemory", "ntdll.dll", "RtlFillMemory"),
+            ("RtlMoveMemory", "ntdll.dll", "RtlMoveMemory"),
+            ("RtlZeroMemory", "ntdll.dll", "RtlZeroMemory"),
+            ("VerLanguageNameA", "version.dll", "VerLanguageNameA"),
+            ("VerLanguageNameW", "version.dll", "VerLanguageNameW"),
+            ("OpenThreadToken", "advapi32.dll", "OpenThreadToken"),
+        ] {
+            let export = EXPORTS.iter().find(|e| e.name == name).unwrap();
+            assert_eq!(Some(export.ptr.0), crate::lookup(provider, target), "{name}");
+        }
+
+        unsafe extern "win64" fn handler(_: *mut [*mut std::ffi::c_void; 2]) -> i32 {
+            0
+        }
+        unsafe {
+            assert!(AddVectoredContinueHandler(1, None).is_null());
+            let h = AddVectoredContinueHandler(0, Some(handler));
+            assert!(!h.is_null());
+            assert_eq!(crate::ntdll::RtlRemoveVectoredContinueHandler(h), 1);
+            assert_eq!(RemoveVectoredContinueHandler(h), 0);
+        }
+    }
+}

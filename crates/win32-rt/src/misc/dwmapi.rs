@@ -16,7 +16,7 @@ use std::ptr::null_mut;
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
-pub static ORDINALS: &[(u16, &str)] = &[];
+pub static ORDINALS: &[(u16, &str)] = &[(102, "DwmEnableComposition")];
 
 const E_HANDLE: HRESULT = 0x8007_0006u32 as HRESULT;
 const MILERR_MISMATCHED_SIZE: HRESULT = 0x8898_0090u32 as HRESULT;
@@ -60,12 +60,16 @@ const REG_DWORD: u32 = 4;
 const HTMINBUTTON: LRESULT = 8;
 const HTMAXBUTTON: LRESULT = 9;
 const HTCLOSE: LRESULT = 20;
+const HTHELP: LRESULT = 21;
 
 // Keep only guest-side settings. A weak reference prevents a recycled HWND
 // from inheriting an unrelated window's attributes or extending its lifetime.
 struct Attributes {
     owner: Weak<window::Window>,
     values: HashMap<u32, u32>,
+    // WCA_USEDARKMODECOLORS supplies an explicit palette choice. An
+    // immersive dark mode DWM attribute instead follows app preferences.
+    explicit_dark: bool,
 }
 
 static HWND_ATTRS: LazyLock<Mutex<HashMap<usize, Attributes>>> =
@@ -99,6 +103,59 @@ fn composition_enabled() -> bool {
 
 fn nc_rendering(win: &window::Window) -> bool {
     composition_enabled() && setting(win, DWMWA_NCRENDERING_POLICY) != Some(DWMNCRP_DISABLED)
+}
+
+/// Hit testing only needs the layout override. Avoid querying the app
+/// color preference during pointer motion.
+pub(crate) fn caption_rtl(hwnd: usize, exstyle: u32) -> bool {
+    window::get(hwnd)
+        .and_then(|w| setting(&w, DWMWA_NONCLIENT_RTL_LAYOUT))
+        .map_or(exstyle & WS_EX_LAYOUTRTL != 0, |v| v != 0)
+}
+
+/// The frame layout can differ from the client layout. Snapshot the
+/// requested colors before consulting the guest theme or drawing with GDI.
+pub(crate) fn caption_style(hwnd: HWND) -> (bool, Option<u32>, Option<u32>) {
+    let Some(win) = live_window(hwnd) else { return (false, None, None) };
+    let default_rtl = win.data().exstyle & WS_EX_LAYOUTRTL != 0;
+    let (rtl, background, text, dark, explicit) = {
+        let attrs = HWND_ATTRS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = attrs.get(&win.hwnd).filter(|a| a.owner.as_ptr() == Arc::as_ptr(&win))
+        else {
+            return (default_rtl, None, None);
+        };
+        let value = |attr| entry.values.get(&attr).copied();
+        let rtl = value(DWMWA_NONCLIENT_RTL_LAYOUT).map_or(default_rtl, |v| v != 0);
+        if value(DWMWA_NCRENDERING_POLICY) == Some(DWMNCRP_DISABLED) {
+            return (rtl, None, None);
+        }
+        let color = |attr| value(attr).filter(|c| *c <= 0x00ff_ffff);
+        (
+            rtl,
+            color(DWMWA_CAPTION_COLOR),
+            color(DWMWA_TEXT_COLOR),
+            value(DWMWA_USE_IMMERSIVE_DARK_MODE).is_some_and(|v| v != 0),
+            entry.explicit_dark,
+        )
+    };
+    if dark && (explicit || crate::misc::uxtheme::apps_use_dark_mode()) {
+        // The virtual dark frame uses a solid charcoal title with light
+        // text. Individual DWMWA color overrides still take precedence.
+        (rtl, background.or(Some(0x202020)), text.or(Some(0xffffff)))
+    } else {
+        (rtl, background, text)
+    }
+}
+
+pub(crate) fn set_caption_attribute(hwnd: HWND, selector: u32, value: u32) -> HRESULT {
+    let Some(win) = live_window(hwnd) else { return E_HANDLE };
+    let attr = match selector {
+        2 => DWMWA_NCRENDERING_POLICY,
+        6 => DWMWA_NONCLIENT_RTL_LAYOUT,
+        26 => DWMWA_USE_IMMERSIVE_DARK_MODE,
+        _ => return E_INVALIDARG,
+    };
+    set_attribute(&win, attr, value, selector == 26)
 }
 
 fn is_readonly_attr(attr: u32) -> bool {
@@ -156,7 +213,13 @@ pub unsafe extern "win64" fn DwmSetWindowAttribute(
     if pv.is_null() || cb != 4 || !is_known_attr(attr) || is_readonly_attr(attr) {
         return E_INVALIDARG;
     }
-    let value = pv.cast::<u32>().read_unaligned();
+    if !crate::user32::guest::valid(pv as usize, 4, false) {
+        return E_INVALIDARG;
+    }
+    set_attribute(&win, attr, pv.cast::<u32>().read_unaligned(), false)
+}
+
+fn set_attribute(win: &Arc<window::Window>, attr: u32, value: u32, explicit_dark: bool) -> HRESULT {
     let valid = match attr {
         DWMWA_NCRENDERING_POLICY | DWMWA_FLIP3D_POLICY => value <= 2,
         DWMWA_WINDOW_CORNER_PREFERENCE => value <= 3,
@@ -169,14 +232,30 @@ pub unsafe extern "win64" fn DwmSetWindowAttribute(
     let mut attrs = HWND_ATTRS.lock().unwrap_or_else(|e| e.into_inner());
     attrs.retain(|_, entry| entry.owner.strong_count() != 0);
     let entry = attrs.entry(win.hwnd).or_insert_with(|| Attributes {
-        owner: Arc::downgrade(&win),
+        owner: Arc::downgrade(win),
         values: HashMap::new(),
+        explicit_dark: false,
     });
-    if entry.owner.as_ptr() != Arc::as_ptr(&win) {
-        entry.owner = Arc::downgrade(&win);
+    if entry.owner.as_ptr() != Arc::as_ptr(win) {
+        entry.owner = Arc::downgrade(win);
         entry.values.clear();
+        entry.explicit_dark = false;
+    }
+    if matches!(attr, DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1 | DWMWA_USE_IMMERSIVE_DARK_MODE) {
+        entry.values.insert(DWMWA_USE_IMMERSIVE_DARK_MODE, value);
+        entry.values.insert(DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1, value);
+        entry.explicit_dark = explicit_dark;
     }
     entry.values.insert(attr, value);
+    drop(attrs);
+    if matches!(
+        attr,
+        DWMWA_NCRENDERING_POLICY | DWMWA_NONCLIENT_RTL_LAYOUT
+            | DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1 | DWMWA_USE_IMMERSIVE_DARK_MODE
+            | DWMWA_CAPTION_COLOR | DWMWA_TEXT_COLOR
+    ) {
+        window::invalidate_frame(win.hwnd);
+    }
     S_OK
 }
 
@@ -215,6 +294,7 @@ struct CaptionButtons {
     rtl: bool,
     close_width: i32,
     box_width: i32,
+    help: bool,
 }
 
 impl CaptionButtons {
@@ -246,18 +326,19 @@ impl CaptionButtons {
         if close_width <= 0 || last <= left || bottom <= left {
             return None;
         }
-        // Win32 reserves both boxes if either style bit is present. Small
-        // tool captions have only the close button.
-        let box_width = if style & (ws::MINIMIZEBOX | ws::MAXIMIZEBOX) != 0
-            && exstyle & ws::EX_TOOLWINDOW == 0
-        {
+        // A style with either box reserves the pair. Only captions with
+        // neither box can show the WS_EX_CONTEXTHELP button instead.
+        let tool = exstyle & ws::EX_TOOLWINDOW != 0;
+        let pair = !tool && style & (ws::MINIMIZEBOX | ws::MAXIMIZEBOX) != 0;
+        let help = !tool && !pair && exstyle & 0x400 != 0;
+        let box_width = if pair || help {
             let dpi = monitor::dpi_for_window(win.hwnd);
             unsafe { misc::GetSystemMetricsForDpi(SM_CXSIZE, dpi) }.max(0)
         } else {
             0
         };
         let width = close_width
-            .saturating_add(box_width.saturating_mul(2))
+            .saturating_add(box_width.saturating_mul(if pair { 2 } else { 1 }))
             .min(last - left);
         let rtl = setting(win, DWMWA_NONCLIENT_RTL_LAYOUT)
             .map_or(exstyle & WS_EX_LAYOUTRTL != 0, |v| v != 0);
@@ -269,6 +350,7 @@ impl CaptionButtons {
             rtl,
             close_width,
             box_width,
+            help,
         })
     }
 
@@ -285,6 +367,8 @@ impl CaptionButtons {
         };
         Some(if offset < self.close_width {
             HTCLOSE
+        } else if self.help {
+            HTHELP
         } else if offset - self.close_width < self.box_width {
             HTMAXBUTTON
         } else {
@@ -317,6 +401,9 @@ pub unsafe extern "win64" fn DwmDefWindowProc(
     let Some(hit) = buttons.hit(lparam as i16 as i32, (lparam >> 16) as i16 as i32) else {
         return FALSE;
     };
+    if !crate::user32::guest::valid(result as usize, std::mem::size_of::<LRESULT>(), true) {
+        return FALSE;
+    }
     result.write_unaligned(hit);
     TRUE
 }
@@ -340,6 +427,9 @@ pub unsafe extern "win64" fn DwmGetWindowAttribute(
         if cb < std::mem::size_of::<RECT>() as u32 {
             return ERROR_INSUFFICIENT_BUFFER_HR;
         }
+        if !crate::user32::guest::valid(pv as usize, std::mem::size_of::<RECT>(), true) {
+            return E_INVALIDARG;
+        }
         let rect = if attr == DWMWA_EXTENDED_FRAME_BOUNDS {
             // User32 stores the physical top-level rectangle, independent
             // of the calling thread's DPI awareness.
@@ -359,6 +449,9 @@ pub unsafe extern "win64" fn DwmGetWindowAttribute(
     if cb < 4 {
         return ERROR_INSUFFICIENT_BUFFER_HR;
     }
+    if !crate::user32::guest::valid(pv as usize, 4, true) {
+        return E_INVALIDARG;
+    }
     let value = match attr {
         DWMWA_NCRENDERING_ENABLED => nc_rendering(&win) as u32,
         DWMWA_CLOAKED => cloaked(&win),
@@ -375,6 +468,24 @@ pub unsafe extern "win64" fn DwmGetWindowAttribute(
     };
     pv.cast::<u32>().write_unaligned(value);
     S_OK
+}
+
+/// Windows 8 and later keep desktop composition enabled. The documented
+/// disable action succeeds without sending WM_DWMCOMPOSITIONCHANGED.
+/// https://learn.microsoft.com/windows/win32/api/dwmapi/nf-dwmapi-dwmenablecomposition
+pub unsafe extern "win64" fn DwmEnableComposition(action: u32) -> HRESULT {
+    const DWM_EC_DISABLECOMPOSITION: u32 = 0;
+    const DWM_EC_ENABLECOMPOSITION: u32 = 1;
+    match action {
+        DWM_EC_DISABLECOMPOSITION | DWM_EC_ENABLECOMPOSITION => {
+            if composition_enabled() {
+                S_OK
+            } else {
+                DWM_E_COMPOSITIONDISABLED
+            }
+        }
+        _ => E_INVALIDARG,
+    }
 }
 
 pub unsafe extern "win64" fn DwmIsCompositionEnabled(enabled: *mut BOOL) -> HRESULT {
@@ -835,6 +946,15 @@ mod tests {
         assert_eq!(test.set(DWMWA_NONCLIENT_RTL_LAYOUT, 1), S_OK);
         assert_eq!(test.rect(DWMWA_CAPTION_BUTTON_BOUNDS).left, 0);
         assert_eq!(hit(0, y, wm::NCHITTEST), (TRUE, HTCLOSE));
+        {
+            let mut data = win.data();
+            data.style &= !ws::MAXIMIZEBOX;
+            data.exstyle |= 0x400; // WS_EX_CONTEXTHELP
+        }
+        let help = test.rect(DWMWA_CAPTION_BUTTON_BOUNDS);
+        assert_eq!(help.width(), bounds.width() - box_width);
+        assert_eq!(hit(help.right - 1, y, wm::NCHITTEST), (TRUE, HTHELP));
+        assert_eq!(hit(help.right, y, wm::NCHITTEST), (FALSE, -1));
         win.data().minimized = true;
         assert_eq!(hit(0, y, wm::NCHITTEST), (FALSE, -1));
         assert_eq!(test.rect(DWMWA_CAPTION_BUTTON_BOUNDS), RECT::default());
@@ -1009,6 +1129,24 @@ mod tests {
             assert_eq!(ticks_until_vblank(101, 100), 99);
             assert_eq!(ticks_until_vblank(199, 100), 1);
             assert_eq!(DwmFlush(), S_OK);
+        }
+    }
+
+    #[test]
+    fn dwm_composition_is_mandatory_on_the_modern_guest() {
+        let api: unsafe extern "win64" fn(u32) -> HRESULT = DwmEnableComposition;
+        assert_eq!(crate::lookup_ordinal("dwmapi.dll", 102), Some(api as *const ()));
+        assert_eq!(crate::lookup("dwmapi.dll", "DwmEnableComposition"), Some(api as *const ()));
+        unsafe {
+            let mut enabled = FALSE;
+            assert_eq!(DwmIsCompositionEnabled(&mut enabled), S_OK);
+            assert_eq!(enabled, TRUE);
+            for (action, hr) in [(0, S_OK), (1, S_OK), (2, E_INVALIDARG), (u32::MAX, E_INVALIDARG)] {
+                assert_eq!(api(action), hr);
+                enabled = FALSE;
+                assert_eq!(DwmIsCompositionEnabled(&mut enabled), S_OK);
+                assert_eq!(enabled, TRUE);
+            }
         }
     }
 

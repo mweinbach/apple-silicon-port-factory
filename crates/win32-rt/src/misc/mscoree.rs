@@ -10,6 +10,39 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, Once, OnceLock};
 
+mod config;
+pub use config::CreateConfigStream;
+// @exports CreateConfigStream
+
+mod data;
+pub use data::{
+    ND_CopyObjDst, ND_CopyObjSrc, ND_RI2, ND_RI4, ND_RI8, ND_RU1, ND_WI2, ND_WI4, ND_WI8, ND_WU1,
+};
+// @exports ND_CopyObjDst ND_CopyObjSrc ND_RI2 ND_RI4 ND_RI8 ND_RU1 ND_WI2 ND_WI4 ND_WI8 ND_WU1
+
+mod hash;
+pub use hash::{
+    GetHashFromBlob, GetHashFromFile, GetHashFromFileW, GetHashFromHandle, StrongNameErrorInfo,
+    StrongNameHashSize,
+};
+// @exports GetHashFromBlob GetHashFromFile GetHashFromFileW GetHashFromHandle
+// @exports StrongNameErrorInfo StrongNameHashSize
+
+mod tokens;
+pub use tokens::{
+    StrongNameFreeBuffer, StrongNameTokenFromAssembly, StrongNameTokenFromAssemblyEx,
+    StrongNameTokenFromPublicKey,
+};
+// @exports StrongNameFreeBuffer StrongNameTokenFromAssembly StrongNameTokenFromAssemblyEx
+// @exports StrongNameTokenFromPublicKey
+
+mod runtime;
+pub use runtime::{
+    CorBindToCurrentRuntime, CorBindToRuntime, CorBindToRuntimeByCfg, CorBindToRuntimeHost,
+    CreateInterface, GetFileVersion, GetRequestedRuntimeInfo, GetRequestedRuntimeVersion, LoadLibraryShim,
+};
+// @exports CorBindToCurrentRuntime CorBindToRuntime CorBindToRuntimeByCfg CorBindToRuntimeHost CreateInterface GetFileVersion GetRequestedRuntimeInfo GetRequestedRuntimeVersion LoadLibraryShim
+
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[];
 
@@ -111,7 +144,7 @@ unsafe fn write_wide_out(s: &str, buf: LPWSTR, cch: *mut u32) -> HRESULT {
     if buf.is_null() || cap < w.len() {
         return 0x8007_007Au32 as i32; // HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER)
     }
-    std::ptr::copy_nonoverlapping(w.as_ptr(), buf, w.len());
+    std::ptr::copy_nonoverlapping(w.as_ptr().cast::<u8>(), buf.cast(), w.len() * 2);
     S_OK
 }
 
@@ -1287,33 +1320,6 @@ pub unsafe extern "win64" fn GetCORSystemDirectory(
         std::ptr::write_unaligned(dw_length, len);
     }
     hr
-}
-
-pub unsafe extern "win64" fn GetRequestedRuntimeInfo(
-    _p_exe: LPCWSTR,
-    _pwsz_version: LPCWSTR,
-    _p_configuration_file: LPCWSTR,
-    _startup_flags: u32,
-    _runtime_info_flags: u32,
-    p_directory: LPWSTR,
-    dw_directory: u32,
-    dw_directory_length: *mut u32,
-    p_version: LPWSTR,
-    cch_buffer: u32,
-    dwlength: *mut u32,
-) -> HRESULT {
-    let (dir, ver) = super::coreclr::runtime_dir_and_version();
-    let mut dir_len = dw_directory;
-    let hr_dir = write_wide_out(&dir.to_string_lossy(), p_directory, &mut dir_len);
-    if !dw_directory_length.is_null() {
-        std::ptr::write_unaligned(dw_directory_length, dir_len);
-    }
-    let mut ver_len = cch_buffer;
-    let hr_ver = write_wide_out(&ver, p_version, &mut ver_len);
-    if !dwlength.is_null() {
-        std::ptr::write_unaligned(dwlength, ver_len);
-    }
-    if hr_dir != S_OK { hr_dir } else { hr_ver }
 }
 
 #[cfg(test)]

@@ -27,6 +27,8 @@ fn nt_status(action: impl FnOnce() -> BOOL) -> NTSTATUS {
             err::ERROR_INVALID_HANDLE => STATUS_INVALID_HANDLE,
             err::ERROR_INVALID_PARAMETER => STATUS_INVALID_PARAMETER,
             err::ERROR_NOT_ENOUGH_MEMORY => STATUS_NO_MEMORY,
+            err::ERROR_NOT_SUPPORTED => super::STATUS_NOT_SUPPORTED,
+            err::ERROR_NOACCESS => super::STATUS_ACCESS_VIOLATION,
             _ => STATUS_UNSUCCESSFUL,
         }
     };
@@ -134,6 +136,24 @@ mod tests {
     use std::ptr::{null, null_mut};
 
     unsafe extern "win64" fn callback(_: *mut c_void, _: u8) {}
+
+    #[test]
+    fn native_registration_preserves_specific_errors_and_last_error() {
+        let saved = teb::last_error();
+        for (error, expected) in [
+            (err::ERROR_NOT_SUPPORTED, crate::ntdll::STATUS_NOT_SUPPORTED),
+            (err::ERROR_NOACCESS, crate::ntdll::STATUS_ACCESS_VIOLATION),
+        ] {
+            assert_eq!(
+                nt_status(|| {
+                    teb::set_last_error(error);
+                    0
+                }),
+                expected
+            );
+            assert_eq!(teb::last_error(), saved);
+        }
+    }
 
     #[test]
     fn native_timer_handles_interoperate_and_preserve_status_and_last_error() {

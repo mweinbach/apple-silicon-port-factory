@@ -6,13 +6,119 @@
 //! 2002 TransGaming Technologies Inc., 2004 Mike McCormack for CodeWeavers.
 //! LGPL-2.1-or-later.
 
-use super::winhttp::{percent_escape_url, URL_COMPONENTSA, URL_COMPONENTSW};
+use super::winhttp::{percent_escape_bytes, URL_COMPONENTSA, URL_COMPONENTSW};
 use crate::strings;
 use crate::types::{err, BOOL, FALSE, LPSTR, LPWSTR, TRUE};
 use std::mem::size_of;
 
-pub static EXTRA_EXPORTS: &[crate::Export] = &[];
-pub static ORDINALS: &[(u16, &str)] = &[];
+// Wine 12.0-rc2 dlls/wininet/wininet.spec marks both slots -noname.
+// These keys remain internal to the ordinal table and PE address array.
+pub static EXTRA_EXPORTS: &[crate::Export] = &[
+    crate::Export {
+        name: "#102",
+        ptr: crate::Ptr(cache_files::get_disk_info_a as *const ()),
+    },
+    crate::Export {
+        name: "#117",
+        ptr: crate::Ptr(cookies::is_domain_legal_cookie_domain_w as *const ()),
+    },
+];
+pub static ORDINALS: &[(u16, &str)] = &[(102, "#102"), (117, "#117")];
+
+mod cache;
+mod cache_files;
+pub(super) use cache::{
+    begin_cache_write, cached_response, cancel_cache_reservation, CachedResponse, RequestFile,
+};
+pub use cache::{
+    CommitUrlCacheEntryA, CommitUrlCacheEntryW, CreateUrlCacheEntryA, CreateUrlCacheEntryW,
+    CreateUrlCacheGroup, DeleteUrlCacheEntryA, DeleteUrlCacheEntryA as DeleteUrlCacheEntry,
+    DeleteUrlCacheEntryW, DeleteUrlCacheGroup, FindCloseUrlCache, FindFirstUrlCacheEntryA,
+    FindFirstUrlCacheEntryExA, FindFirstUrlCacheEntryExW, FindFirstUrlCacheEntryW,
+    FindFirstUrlCacheGroup, FindNextUrlCacheEntryA, FindNextUrlCacheEntryExA,
+    FindNextUrlCacheEntryExW, FindNextUrlCacheEntryW, FindNextUrlCacheGroup, FreeUrlCacheSpaceA,
+    FreeUrlCacheSpaceW, GetUrlCacheConfigInfoA, GetUrlCacheConfigInfoW, GetUrlCacheEntryInfoA,
+    GetUrlCacheEntryInfoExA, GetUrlCacheEntryInfoExW, GetUrlCacheEntryInfoW,
+    GetUrlCacheGroupAttributeA, GetUrlCacheGroupAttributeW, InternetLockRequestFile,
+    InternetUnlockRequestFile, IsUrlCacheEntryExpiredA, IsUrlCacheEntryExpiredW,
+    ReadUrlCacheEntryStream, RetrieveUrlCacheEntryFileA, RetrieveUrlCacheEntryFileW,
+    RetrieveUrlCacheEntryStreamA, RetrieveUrlCacheEntryStreamW, SetUrlCacheConfigInfoA,
+    SetUrlCacheConfigInfoW, SetUrlCacheEntryGroupA, SetUrlCacheEntryGroupA as SetUrlCacheEntryGroup,
+    SetUrlCacheEntryGroupW, SetUrlCacheEntryInfoA, SetUrlCacheEntryInfoW,
+    SetUrlCacheGroupAttributeA, SetUrlCacheGroupAttributeW, UnlockUrlCacheEntryFileA,
+    UnlockUrlCacheEntryFileA as UnlockUrlCacheEntryFile, UnlockUrlCacheEntryFileW,
+    UnlockUrlCacheEntryStream,
+};
+// @exports CommitUrlCacheEntryA CommitUrlCacheEntryW CreateUrlCacheEntryA CreateUrlCacheEntryW
+// @exports CreateUrlCacheGroup DeleteUrlCacheEntry DeleteUrlCacheEntryA DeleteUrlCacheEntryW
+// @exports DeleteUrlCacheGroup FindCloseUrlCache FindFirstUrlCacheEntryA FindFirstUrlCacheEntryExA
+// @exports FindFirstUrlCacheEntryExW FindFirstUrlCacheEntryW FindFirstUrlCacheGroup
+// @exports FindNextUrlCacheEntryA FindNextUrlCacheEntryExA FindNextUrlCacheEntryExW
+// @exports FindNextUrlCacheEntryW FindNextUrlCacheGroup FreeUrlCacheSpaceA FreeUrlCacheSpaceW
+// @exports GetUrlCacheConfigInfoA GetUrlCacheConfigInfoW GetUrlCacheEntryInfoA
+// @exports GetUrlCacheEntryInfoExA GetUrlCacheEntryInfoExW GetUrlCacheEntryInfoW
+// @exports GetUrlCacheGroupAttributeA GetUrlCacheGroupAttributeW InternetLockRequestFile
+// @exports InternetUnlockRequestFile IsUrlCacheEntryExpiredA IsUrlCacheEntryExpiredW
+// @exports ReadUrlCacheEntryStream RetrieveUrlCacheEntryFileA RetrieveUrlCacheEntryFileW
+// @exports RetrieveUrlCacheEntryStreamA RetrieveUrlCacheEntryStreamW SetUrlCacheConfigInfoA
+// @exports SetUrlCacheConfigInfoW SetUrlCacheEntryGroup SetUrlCacheEntryGroupA
+// @exports SetUrlCacheEntryGroupW SetUrlCacheEntryInfoA SetUrlCacheEntryInfoW
+// @exports SetUrlCacheGroupAttributeA SetUrlCacheGroupAttributeW UnlockUrlCacheEntryFile
+// @exports UnlockUrlCacheEntryFileA UnlockUrlCacheEntryFileW UnlockUrlCacheEntryStream
+
+mod callbacks;
+pub use callbacks::{
+    InternetSetStatusCallbackA, InternetSetStatusCallbackA as InternetSetStatusCallback,
+    InternetSetStatusCallbackW,
+};
+// @exports InternetSetStatusCallback InternetSetStatusCallbackA InternetSetStatusCallbackW
+
+mod cookies;
+pub(super) use cookies::end_browser_session;
+pub use cookies::{
+    InternetClearAllPerSiteCookieDecisions, InternetEnumPerSiteCookieDecisionA,
+    InternetEnumPerSiteCookieDecisionW, InternetGetCookieA, InternetGetCookieExA,
+    InternetGetCookieExW, InternetGetCookieW, InternetGetPerSiteCookieDecisionA,
+    InternetGetPerSiteCookieDecisionW, InternetSetCookieA, InternetSetCookieExA,
+    InternetSetCookieExW, InternetSetCookieW, InternetSetPerSiteCookieDecisionA,
+    InternetSetPerSiteCookieDecisionW, PrivacyGetZonePreferenceW, PrivacySetZonePreferenceW,
+};
+// @exports InternetClearAllPerSiteCookieDecisions InternetEnumPerSiteCookieDecisionA
+// @exports InternetEnumPerSiteCookieDecisionW InternetGetCookieA InternetGetCookieExA
+// @exports InternetGetCookieExW InternetGetCookieW InternetGetPerSiteCookieDecisionA
+// @exports InternetGetPerSiteCookieDecisionW InternetSetCookieA InternetSetCookieExA
+// @exports InternetSetCookieExW InternetSetCookieW InternetSetPerSiteCookieDecisionA
+// @exports InternetSetPerSiteCookieDecisionW PrivacyGetZonePreferenceW PrivacySetZonePreferenceW
+
+mod crack;
+pub(super) use crack::{crack_other_url_a, crack_other_url_w};
+
+mod gopher;
+pub use gopher::{
+    GopherCreateLocatorA, GopherCreateLocatorW, GopherGetLocatorTypeA, GopherGetLocatorTypeW,
+};
+// @exports GopherCreateLocatorA GopherCreateLocatorW GopherGetLocatorTypeA GopherGetLocatorTypeW
+
+mod proxy;
+pub use proxy::IsHostInProxyBypassList;
+// @exports IsHostInProxyBypassList
+
+mod response;
+pub(super) use response::set_response_error;
+pub use response::{InternetGetLastResponseInfoA, InternetGetLastResponseInfoW};
+// @exports InternetGetLastResponseInfoA InternetGetLastResponseInfoW
+
+mod zones;
+pub use zones::{
+    InternetConfirmZoneCrossingA, InternetConfirmZoneCrossingA as InternetConfirmZoneCrossing,
+    InternetConfirmZoneCrossingW,
+};
+// @exports InternetConfirmZoneCrossing InternetConfirmZoneCrossingA InternetConfirmZoneCrossingW
+
+pub use super::winhttp::upload::{
+    HttpEndRequestA, HttpEndRequestW, HttpSendRequestExA, HttpSendRequestExW,
+};
+// @exports HttpEndRequestA HttpEndRequestW HttpSendRequestExA HttpSendRequestExW
 
 pub use super::winhttp::{
     HttpAddRequestHeadersA, HttpAddRequestHeadersW, HttpOpenRequestA, HttpOpenRequestW,
@@ -132,6 +238,32 @@ fn fail(code: u32) -> BOOL {
     FALSE
 }
 
+fn response_failure(code: u32) -> BOOL {
+    set_response_error(code);
+    FALSE
+}
+
+unsafe fn guest_text(ptr: *const u8, wide: bool) -> Result<String, u32> {
+    if ptr.is_null() {
+        return Err(err::ERROR_INVALID_PARAMETER);
+    }
+    // Never truncate an unterminated attribute list or turn malformed host
+    // names into the same lossy replacement string.
+    if wide {
+        let units = strings::read_wide_units_z(ptr.cast(), strings::DEFAULT_MAX_STR_LEN);
+        if units.len() == strings::DEFAULT_MAX_STR_LEN {
+            return Err(err::ERROR_INVALID_PARAMETER);
+        }
+        String::from_utf16(&units).map_err(|_| err::ERROR_INVALID_PARAMETER)
+    } else {
+        let bytes = strings::read_ansi_bytes_z(ptr, strings::DEFAULT_MAX_STR_LEN);
+        if bytes.len() == strings::DEFAULT_MAX_STR_LEN {
+            return Err(err::ERROR_INVALID_PARAMETER);
+        }
+        String::from_utf8(bytes).map_err(|_| err::ERROR_INVALID_PARAMETER)
+    }
+}
+
 fn scheme_name(scheme: i32) -> Option<&'static str> {
     // WinINet and WinHTTP use different INTERNET_SCHEME values.
     Some(match scheme {
@@ -165,63 +297,97 @@ unsafe fn create_url(
         || length.is_null()
         || components.cast::<u32>().read_unaligned() as usize != size_of::<URL_COMPONENTSW>()
     {
-        return fail(err::ERROR_INVALID_PARAMETER);
+        // The ANSI wrapper validates its top-level arguments itself. Wine
+        // records failures after conversion in the W implementation.
+        return if wide {
+            response_failure(err::ERROR_INVALID_PARAMETER)
+        } else {
+            fail(err::ERROR_INVALID_PARAMETER)
+        };
     }
     let c = components.read_unaligned();
     if c.lpsz_user_name.is_null() && !c.lpsz_password.is_null() {
-        return fail(err::ERROR_INVALID_PARAMETER);
+        return response_failure(err::ERROR_INVALID_PARAMETER);
     }
-    let read = |ptr: *const u16, n: u32| -> Result<Option<String>, u32> {
+    // Assemble bytes first. The A export can recompose counted slices
+    // returned by InternetCrackUrlA even when they are not UTF-8. Wide
+    // components use the runtime's UTF-8 conversion before escaping.
+    let mut omitted = 0;
+    let mut read = |ptr: *const u16, n: u32| -> Result<Option<Vec<u8>>, u32> {
         if ptr.is_null() {
             return Ok(None);
         }
-        if n as usize > strings::DEFAULT_MAX_STR_LEN {
+        let bound = if n == 0 {
+            strings::DEFAULT_MAX_STR_LEN
+        } else {
+            n as usize
+        };
+        if bound > strings::DEFAULT_MAX_STR_LEN {
             return Err(err::ERROR_INVALID_PARAMETER);
         }
-        Ok(if wide {
-            strings::read_wide_zero_term(ptr, n as usize)
+        let value = if wide {
+            let units = strings::read_wide_units_z(ptr, bound);
+            if n == 0 && units.len() == bound {
+                return Err(err::ERROR_INVALID_PARAMETER);
+            }
+            String::from_utf16(&units)
+                .map_err(|_| err::ERROR_INVALID_PARAMETER)?
+                .into_bytes()
         } else {
-            strings::read_ansi_zero_term(ptr.cast(), n as usize)
-        })
+            let mut bytes = strings::read_ansi_bytes_z(ptr.cast(), bound);
+            if n == 0 && bytes.len() == bound {
+                return Err(err::ERROR_INVALID_PARAMETER);
+            }
+            if n != 0 && bytes.len() < bound {
+                // InternetCreateUrlA sizes the counted fields before its
+                // final NUL-terminated conversion. Keep one marker and count
+                // any remaining space without reading beyond the string.
+                bytes.push(0);
+                omitted += bound - bytes.len();
+            }
+            bytes
+        };
+        Ok(Some(value))
     };
-    let build = || -> Result<String, u32> {
-        let scheme = match read(c.lpsz_scheme, c.dw_scheme_length)? {
+    let mut build = || -> Result<Vec<u8>, u32> {
+        let mut url = match read(c.lpsz_scheme, c.dw_scheme_length)? {
             Some(s) => s,
             None => scheme_name(c.n_scheme)
                 .ok_or(err::ERROR_INVALID_PARAMETER)?
-                .to_owned(),
+                .as_bytes()
+                .to_vec(),
         };
-        let normalized = scheme.to_ascii_lowercase();
-        let default_port = match normalized.as_str() {
-            "ftp" => 21,
-            "gopher" => 70,
-            "http" => 80,
-            "https" => 443,
+        let scheme = url.strip_suffix(&[0]).unwrap_or(&url);
+        let default_port = match scheme.to_ascii_lowercase().as_slice() {
+            b"ftp" => 21,
+            b"gopher" => 70,
+            b"http" => 80,
+            b"https" => 443,
             _ => 0,
         };
-        let mut url = scheme;
-        url.push(':');
         let host = read(c.lpsz_host_name, c.dw_host_name_length)?;
-        if default_port != 0 || normalized == "file" || host.is_some() {
-            url.push_str("//");
+        if default_port != 0 || scheme.eq_ignore_ascii_case(b"file") || host.is_some() {
+            url.extend_from_slice(b"://");
+        } else {
+            url.push(b':');
         }
         if let Some(user) = read(c.lpsz_user_name, c.dw_user_name_length)? {
-            url.push_str(&user);
+            url.extend_from_slice(&user);
             if let Some(password) = read(c.lpsz_password, c.dw_password_length)? {
-                url.push(':');
-                url.push_str(&password);
+                url.push(b':');
+                url.extend_from_slice(&password);
             }
-            url.push('@');
+            url.push(b'@');
         }
         let path = read(c.lpsz_url_path, c.dw_url_path_length)?;
         if let Some(host) = host {
-            url.push_str(&host);
+            url.extend_from_slice(&host);
             if c.n_port != 0 && c.n_port != default_port {
-                url.push(':');
-                url.push_str(&c.n_port.to_string());
+                url.push(b':');
+                url.extend_from_slice(c.n_port.to_string().as_bytes());
             }
-            if path.as_ref().is_some_and(|s| !s.starts_with('/')) {
-                url.push('/');
+            if path.as_ref().is_some_and(|s| !s.starts_with(b"/")) {
+                url.push(b'/');
             }
         }
         for part in [path, read(c.lpsz_extra_info, c.dw_extra_info_length)?]
@@ -229,33 +395,41 @@ unsafe fn create_url(
             .flatten()
         {
             if flags & ICU_ESCAPE != 0 {
-                url.push_str(&percent_escape_url(&part));
+                let text = part.strip_suffix(&[0]).unwrap_or(&part);
+                url.extend_from_slice(percent_escape_bytes(text).as_bytes());
+                url.extend_from_slice(&part[text.len()..]);
             } else {
-                url.push_str(&part);
+                url.extend_from_slice(&part);
             }
         }
         Ok(url)
     };
     let url = match build() {
         Ok(s) => s,
-        Err(code) => return fail(code),
+        Err(code) => return response_failure(code),
     };
-    let chars = if wide {
-        url.encode_utf16().count()
+    let text = if wide {
+        match std::str::from_utf8(&url) {
+            Ok(text) => Some(text),
+            Err(_) => return response_failure(err::ERROR_INVALID_PARAMETER),
+        }
     } else {
-        url.len()
+        None
     };
+    let chars = text.map_or_else(|| url.len() + omitted, |s| s.encode_utf16().count());
     // A successful size is in TCHARs without NUL. WinINet reports *bytes*
     // including the terminator on a short buffer, even for the W export.
     if dst.is_null() || length.read_unaligned() as usize <= chars {
         let bytes = (chars + 1) * if wide { 2 } else { 1 };
         length.write_unaligned(bytes as u32);
-        return fail(err::ERROR_INSUFFICIENT_BUFFER);
+        return response_failure(err::ERROR_INSUFFICIENT_BUFFER);
     }
-    if wide {
-        strings::write_wide_z(dst.cast(), chars + 1, &url);
+    if let Some(text) = text {
+        strings::write_wide_z(dst.cast(), chars + 1, text);
     } else {
-        strings::write_ansi_z(dst, chars + 1, &url);
+        let visible = url.iter().position(|&b| b == 0).unwrap_or(url.len());
+        std::ptr::copy_nonoverlapping(url.as_ptr(), dst, visible);
+        dst.add(visible).write_unaligned(0);
     }
     length.write_unaligned(chars as u32);
     TRUE
@@ -323,14 +497,8 @@ pub unsafe extern "win64" fn InternetGetConnectedStateExW(
     connection_name(status, name.cast(), len, reserved, true)
 }
 
-pub unsafe extern "win64" fn InternetGetConnectedStateEx(
-    status: *mut u32,
-    name: LPSTR,
-    len: u32,
-    reserved: u32,
-) -> BOOL {
-    InternetGetConnectedStateExA(status, name, len, reserved)
-}
+pub use InternetGetConnectedStateExA as InternetGetConnectedStateEx;
+// @exports InternetGetConnectedStateEx
 
 unsafe fn set_option_ex(
     handle: usize,
@@ -391,7 +559,9 @@ unsafe fn read_file_ex(request: usize, buffers: *mut u8, flags: u32) -> BOOL {
     let buffer = buffers.add(32).cast::<*mut u8>().read_unaligned();
     let length = buffers.add(40).cast::<u32>();
     // Responses are fully buffered before the read handle becomes ready.
-    // Even IRF_NO_WAIT and IRF_ASYNC can complete immediately here.
+    // IRF_USE_CONTEXT and IRF_NO_WAIT have the same value in wininet.h.
+    // Immediate completion requires no callback and leaves the handle's
+    // context unchanged even when IRF_ASYNC is requested.
     InternetReadFile(request, buffer, length.read_unaligned(), length)
 }
 
@@ -509,6 +679,29 @@ mod tests {
             assert_eq!(len.read_unaligned(), count);
             assert_eq!(strings::read_wide_z(out, 64), expected);
             assert_eq!((output[0], output[129]), (0xa5, 0xa5));
+            // A counted path must not consume the next character or split
+            // a surrogate pair. ICU_USERNAME is obsolete and ignored.
+            const ICU_USERNAME: u32 = 0x4000_0000;
+            let path = strings::to_wide_z("🚢suffix");
+            let query = strings::to_wide_z("?q=é%");
+            c.lpsz_url_path = path.as_ptr().cast_mut();
+            c.dw_url_path_length = 1;
+            c.lpsz_extra_info = query.as_ptr().cast_mut();
+            components.write_unaligned(c);
+            output.fill(0xa5);
+            len.write_unaligned(64);
+            assert_eq!(InternetCreateUrlW(components, ICU_ESCAPE, out, len), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+            assert_eq!(len.read_unaligned(), 64);
+            assert_eq!(output, [0xa5; 130]);
+            c.dw_url_path_length = 2;
+            components.write_unaligned(c);
+            assert_eq!(InternetCreateUrlW(components, ICU_ESCAPE | ICU_USERNAME, out, len), TRUE);
+            let expected = "https://example.invalid/%F0%9F%9A%A2?q=%C3%A9%25";
+            assert_eq!(strings::read_wide_z(out, 64), expected);
+            assert_eq!(len.read_unaligned() as usize, expected.len());
+            assert_eq!((output[0], output[129]), (0xa5, 0xa5));
+
             let mut a: URL_COMPONENTSA = std::mem::zeroed();
             a.dw_struct_size = size_of::<URL_COMPONENTSA>() as u32;
             a.n_scheme = 3;
@@ -525,6 +718,44 @@ mod tests {
             assert_eq!(InternetCreateUrlA(&a, 0, out.cast(), len), FALSE);
             assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
             assert_eq!(len.read_unaligned(), 11);
+        }
+    }
+
+    #[test]
+    fn create_url_ansi_counts_declared_fields_but_stops_output_at_the_first_nul() {
+        // Wine tests/url.c, InternetCreateUrlA_test, CREATE_URL3 and
+        // CREATE_URL5. A caller reuses lengths after clearing field data.
+        unsafe {
+            let mut parts: URL_COMPONENTSA = std::mem::zeroed();
+            parts.dw_struct_size = size_of::<URL_COMPONENTSA>() as u32;
+            parts.n_scheme = 3;
+            parts.n_port = 80;
+            parts.lpsz_host_name = c"www.example.invalid".as_ptr().cast_mut().cast();
+            parts.lpsz_url_path = c"/path".as_ptr().cast_mut().cast();
+            parts.dw_user_name_length = 5;
+            parts.dw_password_length = 3;
+            let full = "http://guest:tag@www.example.invalid/path";
+            for (user, password, visible) in [
+                (c"guest", c"tag", full),
+                (c"guest", c"", "http://guest:"),
+                (c"", c"tag", "http://"),
+                (c"", c"", "http://"),
+            ] {
+                parts.lpsz_user_name = user.as_ptr().cast_mut().cast();
+                parts.lpsz_password = password.as_ptr().cast_mut().cast();
+                let mut data = [0xddu8; 72];
+                let out = data.as_mut_ptr().add(1);
+                let mut len = full.len() as u32;
+                assert_eq!(InternetCreateUrlA(&parts, 0, out, &mut len), FALSE);
+                assert_eq!(crate::teb::last_error(), err::ERROR_INSUFFICIENT_BUFFER);
+                assert_eq!(len as usize, full.len() + 1);
+                assert_eq!(data, [0xdd; 72]);
+                assert_eq!(InternetCreateUrlA(&parts, 0, out, &mut len), TRUE);
+                assert_eq!(len as usize, full.len());
+                assert_eq!(strings::read_ansi_z(out, full.len() + 1), visible);
+                assert_eq!(data[0], 0xdd);
+                assert!(data[visible.len() + 2..].iter().all(|&b| b == 0xdd));
+            }
         }
     }
 
@@ -561,7 +792,172 @@ mod tests {
     }
 
     #[test]
+    fn typed_cookie_and_cache_exports_are_local_to_wininet() {
+        use crate::types::{FILETIME, HANDLE, HWND};
+        use std::ffi::c_void;
+
+        macro_rules! check {
+            ($name:ident, ($($arg:ty),*) -> $out:ty) => {{
+                let entry: unsafe extern "win64" fn($($arg),*) -> $out = $name;
+                assert_eq!(crate::lookup("wininet.dll", stringify!($name)), Some(entry as *const ()));
+                assert!(crate::lookup("winhttp.dll", stringify!($name)).is_none());
+            }};
+        }
+        check!(InternetConfirmZoneCrossing, (HWND, LPSTR, LPSTR, BOOL) -> u32);
+        check!(InternetConfirmZoneCrossingA, (HWND, LPSTR, LPSTR, BOOL) -> u32);
+        check!(InternetConfirmZoneCrossingW, (HWND, LPWSTR, LPWSTR, BOOL) -> u32);
+        assert_eq!(
+            crate::lookup("wininet.dll", "InternetConfirmZoneCrossing"),
+            Some(InternetConfirmZoneCrossingA as *const ())
+        );
+        check!(InternetGetConnectedStateEx, (*mut u32, LPSTR, u32, u32) -> BOOL);
+        check!(InternetGetConnectedStateExA, (*mut u32, LPSTR, u32, u32) -> BOOL);
+        assert_eq!(
+            crate::lookup("wininet.dll", "InternetGetConnectedStateEx"),
+            Some(InternetGetConnectedStateExA as *const ())
+        );
+        check!(InternetLockRequestFile, (usize, *mut HANDLE) -> BOOL);
+        check!(InternetUnlockRequestFile, (HANDLE) -> BOOL);
+        check!(InternetGetLastResponseInfoA, (*mut u32, LPSTR, *mut u32) -> BOOL);
+        check!(InternetGetLastResponseInfoW, (*mut u32, LPWSTR, *mut u32) -> BOOL);
+        check!(InternetSetStatusCallback, (usize, usize) -> usize);
+        check!(InternetSetStatusCallbackA, (usize, usize) -> usize);
+        check!(InternetSetStatusCallbackW, (usize, usize) -> usize);
+        assert_eq!(
+            crate::lookup("wininet.dll", "InternetSetStatusCallback"),
+            Some(InternetSetStatusCallbackA as *const ())
+        );
+        check!(GopherCreateLocatorA, (LPCSTR, u16, LPCSTR, LPCSTR, u32, LPSTR, *mut u32) -> BOOL);
+        check!(GopherCreateLocatorW, (LPCWSTR, u16, LPCWSTR, LPCWSTR, u32, LPWSTR, *mut u32) -> BOOL);
+        check!(GopherGetLocatorTypeA, (LPCSTR, *mut u32) -> BOOL);
+        check!(GopherGetLocatorTypeW, (LPCWSTR, *mut u32) -> BOOL);
+        check!(IsHostInProxyBypassList, (i32, LPCSTR, u32) -> BOOL);
+        check!(PrivacyGetZonePreferenceW, (u32, u32, *mut u32, LPWSTR, *mut u32) -> u32);
+        check!(PrivacySetZonePreferenceW, (u32, u32, u32, LPCWSTR) -> u32);
+        check!(InternetClearAllPerSiteCookieDecisions, () -> BOOL);
+        check!(InternetSetPerSiteCookieDecisionA, (LPCSTR, u32) -> BOOL);
+        check!(InternetSetPerSiteCookieDecisionW, (LPCWSTR, u32) -> BOOL);
+        check!(InternetGetPerSiteCookieDecisionA, (LPCSTR, *mut u32) -> BOOL);
+        check!(InternetGetPerSiteCookieDecisionW, (LPCWSTR, *mut u32) -> BOOL);
+        check!(InternetEnumPerSiteCookieDecisionA, (LPSTR, *mut u32, *mut u32, u32) -> BOOL);
+        check!(InternetEnumPerSiteCookieDecisionW, (LPWSTR, *mut u32, *mut u32, u32) -> BOOL);
+        check!(InternetSetCookieA, (LPCSTR, LPCSTR, LPCSTR) -> BOOL);
+        check!(InternetSetCookieW, (LPCWSTR, LPCWSTR, LPCWSTR) -> BOOL);
+        check!(InternetGetCookieA, (LPCSTR, LPCSTR, LPSTR, *mut u32) -> BOOL);
+        check!(InternetGetCookieW, (LPCWSTR, LPCWSTR, LPWSTR, *mut u32) -> BOOL);
+        check!(InternetSetCookieExA, (LPCSTR, LPCSTR, LPCSTR, u32, usize) -> u32);
+        check!(InternetSetCookieExW, (LPCWSTR, LPCWSTR, LPCWSTR, u32, usize) -> u32);
+        check!(InternetGetCookieExA, (LPCSTR, LPCSTR, LPSTR, *mut u32, u32, *mut c_void) -> BOOL);
+        check!(InternetGetCookieExW, (LPCWSTR, LPCWSTR, LPWSTR, *mut u32, u32, *mut c_void) -> BOOL);
+        check!(CommitUrlCacheEntryA,
+            (LPCSTR, LPCSTR, FILETIME, FILETIME, u32, *mut u8, u32, LPCSTR, LPCSTR) -> BOOL);
+        check!(CommitUrlCacheEntryW,
+            (LPCWSTR, LPCWSTR, FILETIME, FILETIME, u32, LPWSTR, u32, LPCWSTR, LPCWSTR) -> BOOL);
+        check!(GetUrlCacheEntryInfoA, (LPCSTR, *mut u8, *mut u32) -> BOOL);
+        check!(GetUrlCacheEntryInfoW, (LPCWSTR, *mut u8, *mut u32) -> BOOL);
+        check!(GetUrlCacheEntryInfoExA,
+            (LPCSTR, *mut u8, *mut u32, LPSTR, *mut u32, *mut c_void, u32) -> BOOL);
+        check!(GetUrlCacheEntryInfoExW,
+            (LPCWSTR, *mut u8, *mut u32, LPWSTR, *mut u32, *mut c_void, u32) -> BOOL);
+        check!(SetUrlCacheEntryInfoA, (LPCSTR, *const u8, u32) -> BOOL);
+        check!(SetUrlCacheEntryInfoW, (LPCWSTR, *const u8, u32) -> BOOL);
+        check!(IsUrlCacheEntryExpiredA, (LPCSTR, u32, *mut FILETIME) -> BOOL);
+        check!(IsUrlCacheEntryExpiredW, (LPCWSTR, u32, *mut FILETIME) -> BOOL);
+        check!(FindFirstUrlCacheEntryA, (LPCSTR, *mut u8, *mut u32) -> HANDLE);
+        check!(FindFirstUrlCacheEntryW, (LPCWSTR, *mut u8, *mut u32) -> HANDLE);
+        check!(FindNextUrlCacheEntryA, (HANDLE, *mut u8, *mut u32) -> BOOL);
+        check!(FindNextUrlCacheEntryW, (HANDLE, *mut u8, *mut u32) -> BOOL);
+        check!(GetUrlCacheConfigInfoA, (*mut u8, *mut u32, u32) -> BOOL);
+        check!(GetUrlCacheConfigInfoW, (*mut u8, *mut u32, u32) -> BOOL);
+        check!(SetUrlCacheConfigInfoA, (*const u8, u32) -> BOOL);
+        check!(SetUrlCacheConfigInfoW, (*const u8, u32) -> BOOL);
+        check!(FreeUrlCacheSpaceA, (LPCSTR, u32, u32) -> BOOL);
+        check!(FreeUrlCacheSpaceW, (LPCWSTR, u32, u32) -> BOOL);
+        check!(FindCloseUrlCache, (HANDLE) -> BOOL);
+        check!(CreateUrlCacheGroup, (u32, *mut c_void) -> i64);
+        check!(DeleteUrlCacheGroup, (i64, u32, *mut c_void) -> BOOL);
+        check!(FindFirstUrlCacheGroup,
+            (u32, u32, *mut c_void, u32, *mut i64, *mut c_void) -> HANDLE);
+        check!(FindNextUrlCacheGroup, (HANDLE, *mut i64, *mut c_void) -> BOOL);
+        check!(GetUrlCacheGroupAttributeA,
+            (i64, u32, u32, *mut u8, *mut u32, *mut c_void) -> BOOL);
+        check!(GetUrlCacheGroupAttributeW,
+            (i64, u32, u32, *mut u8, *mut u32, *mut c_void) -> BOOL);
+        check!(SetUrlCacheGroupAttributeA, (i64, u32, u32, *const u8, *mut c_void) -> BOOL);
+        check!(SetUrlCacheGroupAttributeW, (i64, u32, u32, *const u8, *mut c_void) -> BOOL);
+        check!(SetUrlCacheEntryGroup, (LPCSTR, u32, i64, *mut u8, u32, *mut c_void) -> BOOL);
+        check!(SetUrlCacheEntryGroupA, (LPCSTR, u32, i64, *mut u8, u32, *mut c_void) -> BOOL);
+        check!(SetUrlCacheEntryGroupW, (LPCWSTR, u32, i64, *mut u8, u32, *mut c_void) -> BOOL);
+        assert_eq!(
+            crate::lookup("wininet.dll", "SetUrlCacheEntryGroup"),
+            Some(SetUrlCacheEntryGroupA as *const ())
+        );
+        check!(FindFirstUrlCacheEntryExA,
+            (LPCSTR, u32, u32, i64, *mut u8, *mut u32, *mut c_void, *mut u32, *mut c_void) -> HANDLE);
+        check!(FindFirstUrlCacheEntryExW,
+            (LPCWSTR, u32, u32, i64, *mut u8, *mut u32, *mut c_void, *mut u32, *mut c_void) -> HANDLE);
+        check!(FindNextUrlCacheEntryExA,
+            (HANDLE, *mut u8, *mut u32, *mut c_void, *mut u32, *mut c_void) -> BOOL);
+        check!(FindNextUrlCacheEntryExW,
+            (HANDLE, *mut u8, *mut u32, *mut c_void, *mut u32, *mut c_void) -> BOOL);
+        check!(CreateUrlCacheEntryA, (LPCSTR, u32, LPCSTR, LPSTR, u32) -> BOOL);
+        check!(CreateUrlCacheEntryW, (LPCWSTR, u32, LPCWSTR, LPWSTR, u32) -> BOOL);
+        check!(RetrieveUrlCacheEntryFileA, (LPCSTR, *mut u8, *mut u32, u32) -> BOOL);
+        check!(RetrieveUrlCacheEntryFileW, (LPCWSTR, *mut u8, *mut u32, u32) -> BOOL);
+        check!(RetrieveUrlCacheEntryStreamA, (LPCSTR, *mut u8, *mut u32, BOOL, u32) -> HANDLE);
+        check!(RetrieveUrlCacheEntryStreamW, (LPCWSTR, *mut u8, *mut u32, BOOL, u32) -> HANDLE);
+        check!(ReadUrlCacheEntryStream, (HANDLE, u32, *mut c_void, *mut u32, u32) -> BOOL);
+        check!(UnlockUrlCacheEntryStream, (HANDLE, u32) -> BOOL);
+        check!(UnlockUrlCacheEntryFileA, (LPCSTR, u32) -> BOOL);
+        check!(UnlockUrlCacheEntryFileW, (LPCWSTR, u32) -> BOOL);
+        check!(UnlockUrlCacheEntryFile, (LPCSTR, u32) -> BOOL);
+        assert_eq!(
+            crate::lookup("wininet.dll", "UnlockUrlCacheEntryFile"),
+            Some(UnlockUrlCacheEntryFileA as *const ())
+        );
+        check!(DeleteUrlCacheEntryA, (LPCSTR) -> BOOL);
+        check!(DeleteUrlCacheEntryW, (LPCWSTR) -> BOOL);
+        check!(DeleteUrlCacheEntry, (LPCSTR) -> BOOL);
+        assert_eq!(
+            crate::lookup("wininet.dll", "DeleteUrlCacheEntry"),
+            Some(DeleteUrlCacheEntryA as *const ())
+        );
+    }
+
+    #[test]
+    fn private_wininet_slots_are_callable_only_by_ordinal() {
+        let disk: unsafe extern "win64" fn(LPCSTR, *mut u32, *mut u64, *mut u64) -> BOOL =
+            cache_files::get_disk_info_a;
+        let domain: unsafe extern "win64" fn(LPCWSTR, LPCWSTR) -> BOOL =
+            cookies::is_domain_legal_cookie_domain_w;
+        for (slot, key, name, target) in [
+            (102, "#102", "GetDiskInfoA", disk as *const ()),
+            (117, "#117", "IsDomainLegalCookieDomainW", domain as *const ()),
+        ] {
+            assert_eq!(crate::lookup_ordinal("wininet.dll", slot), Some(target));
+            assert_eq!(crate::lookup("wininet.dll", name), None);
+            assert_eq!(crate::lookup("wininet.dll", key), None);
+            assert_ne!(crate::lookup_ordinal("winhttp.dll", slot), Some(target));
+        }
+        assert_eq!(crate::lookup_ordinal("wininet.dll", 116), None);
+        assert_eq!(crate::lookup("wininet.dll", "IsDomainLegalCookieDomainA"), None);
+    }
+
+    #[test]
     fn wininet_has_its_own_table_with_shared_http_entry_points() {
+        use crate::types::SYSTEMTIME;
+        let from: unsafe extern "win64" fn(*const SYSTEMTIME, u32, LPSTR, u32) -> BOOL =
+            InternetTimeFromSystemTime;
+        let to: unsafe extern "win64" fn(LPCSTR, *mut SYSTEMTIME, u32) -> BOOL =
+            InternetTimeToSystemTime;
+        assert_eq!(from as *const (), InternetTimeFromSystemTimeA as *const ());
+        assert_eq!(to as *const (), InternetTimeToSystemTimeA as *const ());
+        for (name, address) in [
+            ("InternetTimeFromSystemTime", from as *const ()),
+            ("InternetTimeToSystemTime", to as *const ()),
+        ] {
+            assert_eq!(crate::lookup("wininet.dll", name), Some(address));
+        }
         let inet = crate::find_builtin("WinINet.DLL").expect("WinINet module");
         let http = crate::find_builtin("winhttp.dll").expect("WinHTTP module");
         assert_eq!(inet.name, "wininet.dll");

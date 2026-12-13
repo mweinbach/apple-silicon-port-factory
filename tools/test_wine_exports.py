@@ -77,6 +77,53 @@ class CliTests(unittest.TestCase):
             audit.main(self.args + ["Demo.DLL", "demo", *args])
         return list(csv.DictReader(io.StringIO(out.getvalue()), delimiter="\t"))
 
+    def add_module(self, name, archs, source):
+        directory = self.spec.parent.parent / name
+        directory.mkdir(exist_ok=True)
+        (directory / "Makefile.in").write_text(
+            f"MODULE = {name}.dll\n" + (f"ENABLE_ARCHS = {archs}\n" if archs else "")
+        )
+        if source is not None:
+            (directory / f"{name}.spec").write_text(source)
+
+    def test_discovery_includes_unbound_x64_specs_and_conditional_cpp(self):
+        self.add_module("demo", "x86_64 arm64ec", "@ stdcall Named()\n")
+        self.add_module("extra", "$(CXX_PE_ARCHS)", "12 stdcall Other()\n")
+        self.add_module("resource", "", None)
+        for name, archs in [("old", "i386"), ("old16", "$(WIN16_ARCH)"), ("ec", "arm64ec")]:
+            self.add_module(name, archs, "@ stub WrongArchitecture\n")
+        self.bindings(("demo.dll", "Named", "-", "real"))
+        out = io.StringIO()
+        with redirect_stdout(out):
+            audit.main(self.args + ["--all-dlls"])
+        rows = csv.DictReader(io.StringIO(out.getvalue()), delimiter="\t")
+        self.assertEqual([(r["dll"], r["symbol"], r["catalog_kind"]) for r in rows],
+                         [("demo.dll", "Named", "real"), ("extra.dll", "Other", "missing")])
+        self.add_module("unknown", "$(NEW_ARCH)", "@ stub NewArch\n")
+        with self.assertRaisesRegex(ValueError, "unsupported ENABLE_ARCHS"):
+            audit.discover_dlls(self.spec.parents[2])
+
+    def test_ordinal_limits_preserve_private_and_unnamed_slots(self):
+        self.add_module("demo", "", "2 stdcall Name()\n50 stub -private @\n51 stub -i386 WrongArch\n")
+        self.add_module("anon", "x86_64", "8 stdcall -noname Alias(long)\n")
+        self.add_module("auto", "", "@ stub Dynamic\n")
+        out = io.StringIO()
+        with redirect_stdout(out):
+            audit.main(self.args + ["--ordinal-limits"])
+        entries = [line.strip() for line in out.getvalue().splitlines() if line.strip().startswith("(")]
+        self.assertEqual(entries, ['("anon.dll", 8),', '("demo.dll", 50),'])
+
+    def test_discovery_rejects_implicit_or_misleading_scope(self):
+        self.add_module("demo", "", "2 stdcall Name()\n")
+        with redirect_stderr(io.StringIO()):
+            for opts in [["--all-dlls", "demo"], ["--all-dlls", "--since", "old"],
+                         ["--ordinal-limits", "--summary"], ["--ordinal-limits", "--all-dlls"]]:
+                with self.subTest(opts=opts), self.assertRaises(SystemExit):
+                    audit.main(self.args + opts)
+        (self.spec.parent / "Makefile.in").write_text("MODULE = different.dll\n")
+        with self.assertRaisesRegex(ValueError, "unexpected spec"):
+            audit.discover_dlls(self.spec.parents[2])
+
     def test_exact_name_no_dll_or_target_fallback(self):
         self.spec.write_text("@ stdcall Name() Target\n@ stdcall Other() away.Other\n@ stub Stub\n")
         self.bindings(("DEMO.dll", "name", "-", "real"), ("demo.dll", "Target", "-", "real"),
@@ -118,6 +165,20 @@ class CliTests(unittest.TestCase):
         self.assertEqual((rows[0]["previous_kind"], rows[0]["wine_kind"]), ("stub", "function"))
         self.assertEqual(run.call_args.args[0][-1], "refs/tags/wine-11.23:dlls/demo/demo.spec")
         self.assertEqual(run.call_args.kwargs["env"]["GIT_ALLOW_PROTOCOL"], "")
+
+    def test_windows_odbc_spelling_is_reported_separately_and_only_for_one_real_slot(self):
+        self.add_module("odbc32", "", "86 stub ODBSetTryWaitValue\n")
+        self.bindings(("odbc32.dll", "ODBCSetTryWaitValue", 86, "real"))
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            audit.main(self.args + ["--check-bound-ordinals"])
+        self.assertIn("0 matching fixed ordinals", out.getvalue())
+        self.assertIn("1 documented spelling differences", out.getvalue())
+        self.assertIn("Wine stub ODBSetTryWaitValue is unbound", err.getvalue())
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            self.bindings(("odbc32.dll", "Unexpected", 86, "real"))
+            with self.assertRaises(SystemExit):
+                audit.main(self.args + ["--check-bound-ordinals"])
 
     def test_bound_ordinal_check_uses_public_fixed_names_and_skips_absent_dlls(self):
         self.spec.write_text("""

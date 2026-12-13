@@ -36,17 +36,31 @@ fn ip_map(entries: &[(u32, i32)]) -> Vec<u8> {
 /// `(dtor RVA, object offset)`) or nothing (type 0, e.g. a try block's entry state).
 fn unwind_map(entries: &[Option<(u32, u32)>]) -> Vec<u8> {
     let mut v = cu(entries.len() as u32);
+    // Wine msvcrt/handler4.c read_unwind_info follows a byte displacement
+    // from the start of this entry. State -1 precedes the first record.
+    let mut previous = v.len() - 1;
     for e in entries {
+        let start = v.len();
+        let link = ((start - previous) as u32) << 2;
         match *e {
             Some((dtor, obj)) => {
-                v.extend(cu((1 << 2) | 1));
+                v.extend(cu(link | 1));
                 v.extend((dtor as i32).to_le_bytes());
                 v.extend(cu(obj));
             }
-            None => v.extend(cu(1 << 2)),
+            None => v.extend(cu(link)),
         }
+        previous = start;
     }
     v
+}
+
+#[test]
+fn fh4_fixture_links_span_the_entire_encoded_record() {
+    // A two-byte object displacement makes the first destructor seven
+    // bytes wide. The marker that follows it takes just one byte.
+    let map = unwind_map(&[Some((0x1234, 0x80)), None, Some((0x5678, 0x10))]);
+    assert_eq!(map, [6, 10, 0x34, 0x12, 0, 0, 1, 2, 56, 10, 0x78, 0x56, 0, 0, 32]);
 }
 
 /// One try block `[low, high]` (catch states up to `catch_high`) with one `catch(...)` handler

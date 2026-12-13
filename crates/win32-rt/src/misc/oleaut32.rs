@@ -5,6 +5,72 @@
 
 use std::ffi::c_void;
 
+mod typeinfo;
+
+mod picture;
+pub use picture::{
+    OleLoadPictureEx, OleLoadPictureFile, OleLoadPictureFileEx, OleLoadPicturePath,
+    OleSavePictureFile,
+};
+// @exports OleLoadPictureEx OleLoadPictureFile OleLoadPictureFileEx OleLoadPicturePath OleSavePictureFile
+
+mod operators;
+pub use operators::{VarAdd, VarAnd, VarDiv, VarEqv, VarImp, VarMul, VarOr, VarSub, VarXor};
+// @exports VarAdd VarAnd VarDiv VarEqv VarImp VarMul VarOr VarSub VarXor
+
+mod numparse;
+pub use numparse::{GetAltMonthNames, VarNumFromParseNum, VarParseNumFromStr};
+// @exports GetAltMonthNames VarNumFromParseNum VarParseNumFromStr
+
+mod format;
+pub use format::{
+    VarFormat, VarFormatCurrency, VarFormatDateTime, VarFormatFromTokens, VarFormatNumber,
+    VarFormatPercent, VarTokenizeFormatString,
+};
+// @exports VarFormat VarFormatCurrency VarFormatDateTime VarFormatFromTokens VarFormatNumber
+// @exports VarFormatPercent VarTokenizeFormatString
+
+mod dispatch;
+pub use dispatch::{
+    DispCallFunc, VarBoolFromDisp, VarBstrFromDisp, VarCyFromDisp, VarDateFromDisp, VarDecFromDisp,
+    VarI1FromDisp, VarI2FromDisp, VarI4FromDisp, VarI8FromDisp, VarR4FromDisp, VarR8FromDisp,
+    VarUI1FromDisp, VarUI2FromDisp, VarUI4FromDisp, VarUI8FromDisp,
+};
+// @exports DispCallFunc VarBoolFromDisp VarBstrFromDisp VarCyFromDisp VarDateFromDisp VarDecFromDisp
+// @exports VarI1FromDisp VarI2FromDisp VarI4FromDisp VarI8FromDisp VarR4FromDisp VarR8FromDisp
+// @exports VarUI1FromDisp VarUI2FromDisp VarUI4FromDisp VarUI8FromDisp
+
+mod active;
+pub use active::{GetActiveObject, RegisterActiveObject, RevokeActiveObject};
+// @exports GetActiveObject RegisterActiveObject RevokeActiveObject
+
+mod typelib;
+pub(in crate::misc) use typelib::with_rpc_type_info;
+pub use typelib::{
+    CreateDispTypeInfo, CreateTypeLib, CreateTypeLib2, GetRecordInfoFromGuids,
+    GetRecordInfoFromTypeInfo, LHashValOfNameSys, LHashValOfNameSysA, LoadRegTypeLib, LoadTypeLib,
+    LoadTypeLibEx, QueryPathOfRegTypeLib, RegisterTypeLib, RegisterTypeLibForUser,
+    UnRegisterTypeLib, UnRegisterTypeLibForUser,
+};
+// @exports CreateDispTypeInfo CreateTypeLib CreateTypeLib2 GetRecordInfoFromGuids
+// @exports GetRecordInfoFromTypeInfo LHashValOfNameSys LHashValOfNameSysA LoadRegTypeLib LoadTypeLib
+// @exports LoadTypeLibEx QueryPathOfRegTypeLib RegisterTypeLib RegisterTypeLibForUser UnRegisterTypeLib
+// @exports UnRegisterTypeLibForUser
+
+mod locale;
+pub use locale::{GetVarConversionLocaleSetting, SetVarConversionLocaleSetting};
+// @exports GetVarConversionLocaleSetting SetVarConversionLocaleSetting
+
+pub(crate) mod marshal;
+pub use marshal::{
+    LPSAFEARRAY_Marshal, LPSAFEARRAY_Size, LPSAFEARRAY_Unmarshal, LPSAFEARRAY_UserFree,
+    LPSAFEARRAY_UserMarshal, LPSAFEARRAY_UserSize, LPSAFEARRAY_UserUnmarshal, VARIANT_UserFree,
+    VARIANT_UserMarshal, VARIANT_UserSize, VARIANT_UserUnmarshal,
+};
+// @exports LPSAFEARRAY_Marshal LPSAFEARRAY_Size LPSAFEARRAY_Unmarshal LPSAFEARRAY_UserFree
+// @exports LPSAFEARRAY_UserMarshal LPSAFEARRAY_UserSize LPSAFEARRAY_UserUnmarshal VARIANT_UserFree
+// @exports VARIANT_UserMarshal VARIANT_UserSize VARIANT_UserUnmarshal
+
 #[rustfmt::skip]
 pub static EXTRA_EXPORTS: &[crate::Export] = &[
     crate::Export { name: "VarBstrFromDate", ptr: crate::Ptr(crate::bridge_entry!(VarBstrFromDate)) },
@@ -13,6 +79,8 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
     crate::Export { name: "VarBstrFromR4", ptr: crate::Ptr(crate::bridge_entry!(VarBstrFromR4)) },
     crate::Export { name: "CreateErrorInfo", ptr: crate::Ptr(super::combase::CreateErrorInfo as *const ()) },
     crate::Export { name: "OleIconToCursor", ptr: crate::Ptr(super::olepro32::OleIconToCursor as *const ()) },
+    crate::Export { name: "OleCreatePropertyFrameIndirect", ptr: crate::Ptr(super::olepro32::OleCreatePropertyFrameIndirect as *const ()) },
+    crate::Export { name: "OleCreatePropertyFrame", ptr: crate::Ptr(super::olepro32::OleCreatePropertyFrame as *const ()) },
     crate::Export { name: "OleLoadPicture", ptr: crate::Ptr(super::olepro32::OleLoadPicture as *const ()) },
     crate::Export { name: "OleCreatePictureIndirect", ptr: crate::Ptr(super::olepro32::OleCreatePictureIndirect as *const ()) },
     crate::Export { name: "OleCreateFontIndirect", ptr: crate::Ptr(super::olepro32::OleCreateFontIndirect as *const ()) },
@@ -93,7 +161,11 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (28, "DispGetParam"),
     (29, "DispGetIDsOfNames"),
     (30, "DispInvoke"),
+    (31, "CreateDispTypeInfo"),
     (32, "CreateStdDispatch"),
+    (33, "RegisterActiveObject"),
+    (34, "RevokeActiveObject"),
+    (35, "GetActiveObject"),
     (36, "SafeArrayAllocDescriptor"),
     (37, "SafeArrayAllocData"),
     (38, "SafeArrayDestroyDescriptor"),
@@ -104,6 +176,8 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (43, "SafeArrayCreateVectorEx"),
     (44, "SafeArraySetRecordInfo"),
     (45, "SafeArrayGetRecordInfo"),
+    (46, "VarParseNumFromStr"),
+    (47, "VarNumFromParseNum"),
     (48, "VarI2FromUI1"),
     (49, "VarI2FromI4"),
     (50, "VarI2FromR4"),
@@ -111,6 +185,7 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (52, "VarI2FromCy"),
     (53, "VarI2FromDate"),
     (54, "VarI2FromStr"),
+    (55, "VarI2FromDisp"),
     (56, "VarI2FromBool"),
     (57, "SafeArraySetIID"),
     (58, "VarI4FromUI1"),
@@ -120,6 +195,7 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (62, "VarI4FromCy"),
     (63, "VarI4FromDate"),
     (64, "VarI4FromStr"),
+    (65, "VarI4FromDisp"),
     (66, "VarI4FromBool"),
     (67, "SafeArrayGetIID"),
     (68, "VarR4FromUI1"),
@@ -129,6 +205,7 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (72, "VarR4FromCy"),
     (73, "VarR4FromDate"),
     (74, "VarR4FromStr"),
+    (75, "VarR4FromDisp"),
     (76, "VarR4FromBool"),
     (77, "SafeArrayGetVartype"),
     (78, "VarR8FromUI1"),
@@ -138,7 +215,9 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (82, "VarR8FromCy"),
     (83, "VarR8FromDate"),
     (84, "VarR8FromStr"),
+    (85, "VarR8FromDisp"),
     (86, "VarR8FromBool"),
+    (87, "VarFormat"),
     (88, "VarDateFromUI1"),
     (89, "VarDateFromI2"),
     (90, "VarDateFromI4"),
@@ -146,7 +225,9 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (92, "VarDateFromR8"),
     (93, "VarDateFromCy"),
     (94, "VarDateFromStr"),
+    (95, "VarDateFromDisp"),
     (96, "VarDateFromBool"),
+    (97, "VarFormatDateTime"),
     (98, "VarCyFromUI1"),
     (99, "VarCyFromI2"),
     (100, "VarCyFromI4"),
@@ -154,7 +235,9 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (102, "VarCyFromR8"),
     (103, "VarCyFromDate"),
     (104, "VarCyFromStr"),
+    (105, "VarCyFromDisp"),
     (106, "VarCyFromBool"),
+    (107, "VarFormatNumber"),
     (108, "VarBstrFromUI1"),
     (109, "VarBstrFromI2"),
     (110, "VarBstrFromI4"),
@@ -162,7 +245,9 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (112, "VarBstrFromR8"),
     (113, "VarBstrFromCy"),
     (114, "VarBstrFromDate"),
+    (115, "VarBstrFromDisp"),
     (116, "VarBstrFromBool"),
+    (117, "VarFormatPercent"),
     (118, "VarBoolFromUI1"),
     (119, "VarBoolFromI2"),
     (120, "VarBoolFromI4"),
@@ -171,6 +256,8 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (123, "VarBoolFromDate"),
     (124, "VarBoolFromCy"),
     (125, "VarBoolFromStr"),
+    (126, "VarBoolFromDisp"),
+    (127, "VarFormatCurrency"),
     (128, "VarWeekdayName"),
     (129, "VarMonthName"),
     (130, "VarUI1FromI2"),
@@ -180,14 +267,34 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (134, "VarUI1FromCy"),
     (135, "VarUI1FromDate"),
     (136, "VarUI1FromStr"),
+    (137, "VarUI1FromDisp"),
     (138, "VarUI1FromBool"),
+    (139, "VarFormatFromTokens"),
+    (140, "VarTokenizeFormatString"),
+    (141, "VarAdd"),
+    (142, "VarAnd"),
+    (143, "VarDiv"),
+    (146, "DispCallFunc"),
     (147, "VariantChangeTypeEx"),
     (148, "SafeArrayPtrOfIndex"),
     (149, "SysStringByteLen"),
     (150, "SysAllocStringByteLen"),
+    (152, "VarEqv"),
     (153, "VarIdiv"),
+    (154, "VarImp"),
     (155, "VarMod"),
+    (156, "VarMul"),
+    (157, "VarOr"),
     (158, "VarPow"),
+    (159, "VarSub"),
+    (160, "CreateTypeLib"),
+    (161, "LoadTypeLib"),
+    (162, "LoadRegTypeLib"),
+    (163, "RegisterTypeLib"),
+    (164, "QueryPathOfRegTypeLib"),
+    (165, "LHashValOfNameSys"),
+    (166, "LHashValOfNameSysA"),
+    (167, "VarXor"),
     (168, "VarAbs"),
     (169, "VarFix"),
     (170, "OaBuildVersion"),
@@ -200,10 +307,13 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (177, "VarDecAdd"),
     (178, "VarDecDiv"),
     (179, "VarDecMul"),
+    (180, "CreateTypeLib2"),
     (181, "VarDecSub"),
     (182, "VarDecAbs"),
+    (183, "LoadTypeLibEx"),
     (184, "SystemTimeToVariantTime"),
     (185, "VariantTimeToSystemTime"),
+    (186, "UnRegisterTypeLib"),
     (187, "VarDecFix"),
     (188, "VarDecInt"),
     (189, "VarDecNeg"),
@@ -215,6 +325,7 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (195, "VarDecFromDate"),
     (196, "VarDecFromCy"),
     (197, "VarDecFromStr"),
+    (198, "VarDecFromDisp"),
     (199, "VarDecFromBool"),
     (200, "GetErrorInfo"),
     (201, "SetErrorInfo"),
@@ -268,6 +379,7 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (249, "VarI1FromDate"),
     (250, "VarI1FromCy"),
     (251, "VarI1FromStr"),
+    (252, "VarI1FromDisp"),
     (253, "VarI1FromBool"),
     (254, "VarI1FromUI2"),
     (255, "VarI1FromUI4"),
@@ -280,6 +392,7 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (262, "VarUI2FromDate"),
     (263, "VarUI2FromCy"),
     (264, "VarUI2FromStr"),
+    (265, "VarUI2FromDisp"),
     (266, "VarUI2FromBool"),
     (267, "VarUI2FromI1"),
     (268, "VarUI2FromUI4"),
@@ -292,6 +405,7 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (275, "VarUI4FromDate"),
     (276, "VarUI4FromCy"),
     (277, "VarUI4FromStr"),
+    (278, "VarUI4FromDisp"),
     (279, "VarUI4FromBool"),
     (280, "VarUI4FromI1"),
     (281, "VarUI4FromUI2"),
@@ -300,6 +414,17 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (284, "BSTR_UserMarshal"),
     (285, "BSTR_UserUnmarshal"),
     (286, "BSTR_UserFree"),
+    (287, "VARIANT_UserSize"),
+    (288, "VARIANT_UserMarshal"),
+    (289, "VARIANT_UserUnmarshal"),
+    (290, "VARIANT_UserFree"),
+    (291, "LPSAFEARRAY_UserSize"),
+    (292, "LPSAFEARRAY_UserMarshal"),
+    (293, "LPSAFEARRAY_UserUnmarshal"),
+    (294, "LPSAFEARRAY_UserFree"),
+    (295, "LPSAFEARRAY_Size"),
+    (296, "LPSAFEARRAY_Marshal"),
+    (297, "LPSAFEARRAY_Unmarshal"),
     (298, "VarDecCmpR8"),
     (299, "VarCyAdd"),
     (303, "VarCyMul"),
@@ -319,9 +444,15 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (317, "VarR8Round"),
     (318, "VarCat"),
     (319, "VarDateFromUdateEx"),
+    (322, "GetRecordInfoFromGuids"),
+    (323, "GetRecordInfoFromTypeInfo"),
+    (325, "SetVarConversionLocaleSetting"),
+    (326, "GetVarConversionLocaleSetting"),
+    (327, "SetOaNoCache"),
     (329, "VarCyMulI8"),
     (330, "VarDateFromUdate"),
     (331, "VarUdateFromDate"),
+    (332, "GetAltMonthNames"),
     (333, "VarI8FromUI1"),
     (334, "VarI8FromI2"),
     (335, "VarI8FromR4"),
@@ -329,6 +460,7 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (337, "VarI8FromCy"),
     (338, "VarI8FromDate"),
     (339, "VarI8FromStr"),
+    (340, "VarI8FromDisp"),
     (341, "VarI8FromBool"),
     (342, "VarI8FromI1"),
     (343, "VarI8FromUI2"),
@@ -358,15 +490,22 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (377, "VarI1FromUI8"),
     (378, "VarUI2FromI8"),
     (379, "VarUI2FromUI8"),
+    (401, "OleLoadPictureEx"),
+    (402, "OleLoadPictureFileEx"),
     (411, "SafeArrayCreateVector"),
     (412, "SafeArrayCopyData"),
     (413, "VectorFromBstr"),
     (414, "BstrFromVector"),
     (415, "OleIconToCursor"),
+    (416, "OleCreatePropertyFrameIndirect"),
+    (417, "OleCreatePropertyFrame"),
     (418, "OleLoadPicture"),
     (419, "OleCreatePictureIndirect"),
     (420, "OleCreateFontIndirect"),
     (421, "OleTranslateColor"),
+    (422, "OleLoadPictureFile"),
+    (423, "OleSavePictureFile"),
+    (424, "OleLoadPicturePath"),
     (425, "VarUI4FromI8"),
     (426, "VarUI4FromUI8"),
     (427, "VarI8FromUI8"),
@@ -378,12 +517,25 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (433, "VarUI8FromCy"),
     (434, "VarUI8FromDate"),
     (435, "VarUI8FromStr"),
+    (436, "VarUI8FromDisp"),
     (437, "VarUI8FromBool"),
     (438, "VarUI8FromI1"),
     (439, "VarUI8FromUI2"),
     (440, "VarUI8FromUI4"),
     (441, "VarUI8FromDec"),
+    (442, "RegisterTypeLibForUser"),
+    (443, "UnRegisterTypeLibForUser"),
 ];
+
+/// Permanently disable Automation's BSTR cache (Wine 12.0-rc2
+/// dlls/oleaut32/oleaut.c, ordinal 327). This is an idempotent request.
+/// Both allocation and free already go directly through the process heap
+/// for every thread. There are no previously cached blocks to release and
+/// no enable operation. If a BSTR cache is introduced, this entry point
+/// must disable it process-wide, including for subsequent frees.
+pub unsafe extern "win64" fn SetOaNoCache() {
+    // The direct heap policy is permanent, even before the first call.
+}
 
 /// BSTR = u16 data preceded by a u32 byte length; NUL-terminated.
 unsafe fn alloc_bstr(src: *const u8, bytes: usize) -> *mut u16 {
@@ -963,7 +1115,10 @@ unsafe fn variant_copy_ind_into_buf(out: &mut [u8; 24], src: *const u8, depth: u
 }
 
 pub unsafe extern "win64" fn VariantCopyInd(dst: *mut u8, src: *const u8) -> i32 {
-    if dst.is_null() || src.is_null() {
+    if dst.is_null()
+        || crate::kernel32::memory::inaccessible(dst as usize, 24, true).is_some()
+        || !format::readable_scalar_variant(src)
+    {
         return crate::types::E_INVALIDARG;
     }
     let vt = std::ptr::read_unaligned(src as *const u16);
@@ -1699,13 +1854,47 @@ pub unsafe extern "win64" fn VarDateFromStr(
     crate::types::S_OK
 }
 
+// OLE DATE starts in 0100, whereas GetDateFormatW validates a FILETIME
+// calendar starting in 1601. Gregorian leap days and weekdays repeat after
+// 400 years. Format early dates in the equivalent cycle and insert the real
+// year for full-year tokens. The shorter y and yy keep the same last digits.
+fn automation_date_picture(picture: &str, year: u16) -> String {
+    let mut out = String::with_capacity(picture.len());
+    let mut chars = picture.chars().peekable();
+    let mut quoted = false;
+    while let Some(ch) = chars.next() {
+        if ch == '\'' {
+            quoted = !quoted;
+        }
+        if !quoted && ch == 'y' {
+            let mut n = 1;
+            while chars.next_if_eq(&'y').is_some() {
+                n += 1;
+            }
+            match n {
+                1 => out.push('y'),
+                2 => out.push_str("yy"),
+                _ => out.push_str(&year.to_string()),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 unsafe fn format_ole_date(value: f64, lcid: u32, mut flags: u32) -> Result<String, i32> {
     use crate::kernel32::string::{GetDateFormatW, GetTimeFormatW};
     let loc = automation_locale(lcid)?;
+    let lcid = loc.lcid;
     let mut fields = unpack_date(value)?;
     if flags & 0x80 != 0 {
         // VAR_CALENDAR_THAI, including the offset used by Automation.
         fields[0] += 553;
+    }
+    let year = fields[0];
+    if year < 1601 {
+        fields[0] = 2000 + year % 400;
     }
     if flags & LOCALE_USE_NLS != 0 {
         flags &= !(VAR_TIMEVALUEONLY | VAR_DATEVALUEONLY);
@@ -1718,8 +1907,7 @@ unsafe fn format_ole_date(value: f64, lcid: u32, mut flags: u32) -> Result<Strin
     for date_part in [true, false] {
         let format = if date_part {
             if flags & VAR_TIMEVALUEONLY != 0 { continue; }
-            // Automation does not pad a three-digit year to four digits.
-            locale_value(&loc, 0x1f, "M/d/yyyy").replace("yyyy", &format!("'{}'", fields[0]))
+            automation_date_picture(&locale_value(&loc, 0x1f, "M/d/yyyy"), year)
         } else {
             if flags & VAR_DATEVALUEONLY != 0 { continue; }
             locale_value(&loc, 0x1003, "h:mm:ss tt")
@@ -1826,6 +2014,11 @@ pub unsafe extern "win64" fn VariantChangeTypeEx(
     if valid_dst != crate::types::S_OK {
         return valid_dst;
     }
+    if crate::kernel32::memory::inaccessible(dst as usize, 24, true).is_some()
+        || !format::readable_scalar_variant(src)
+    {
+        return crate::types::E_INVALIDARG;
+    }
     let raw_src_vt = std::ptr::read_unaligned(src as *const u16);
     let valid_src = variant_validate_type(raw_src_vt);
     if valid_src != crate::types::S_OK {
@@ -1865,9 +2058,22 @@ pub unsafe extern "win64" fn VariantChangeTypeEx(
         }
         return VariantCopy(dst, src);
     }
-    if vt == VT_EMPTY {
+    // VARIANT_NOVALUEPROP also blocks conversions to VT_EMPTY and VT_NULL
+    // when they would discard a dispatch value. QI for IUnknown is allowed.
+    if cur_vt == VT_DISPATCH && flags & 1 != 0 && vt != VT_UNKNOWN {
         cleanup_deref(&mut deref_buf, has_deref);
-        return VariantClear(dst);
+        return DISP_E_TYPEMISMATCH;
+    }
+    if matches!(vt, VT_EMPTY | VT_NULL) {
+        cleanup_deref(&mut deref_buf, has_deref);
+        if cur_vt > VT_UINT || cur_vt == VT_ERROR || cur_vt == VT_NULL {
+            return DISP_E_TYPEMISMATCH;
+        }
+        let hr = VariantClear(dst);
+        if hr >= 0 {
+            dst.cast::<u16>().write_unaligned(vt);
+        }
+        return hr;
     }
     if cur_vt == VT_NULL {
         cleanup_deref(&mut deref_buf, has_deref);
@@ -1924,6 +2130,12 @@ pub unsafe extern "win64" fn VariantChangeTypeEx(
         }
     } else if (vt & VT_ARRAY) != 0 || (cur_vt & VT_ARRAY) != 0 {
         Err(DISP_E_TYPEMISMATCH)
+    } else if cur_vt == VT_DISPATCH {
+        let obj = eff_src.add(8).cast::<*mut c_void>().read_unaligned();
+        // Conversion can invoke guest code. Keep the source (including a
+        // BYREF temporary) alive until conversion into a fresh value finishes.
+        out.fill(0);
+        dispatch::coerce_dispatch(obj, lcid, flags, vt, out.as_mut_ptr())
     } else {
         let text_flags = variant_text_flags(flags);
         read_variant_value(eff_src, cur_vt).and_then(|value| {
@@ -3087,7 +3299,7 @@ crate::win64_bridge!(fn variant_time_to_system_time_impl(f64, *mut u16) -> i32);
 
 /// Bridged via `EXTRA_EXPORTS` + `win64_bridge!` so ARM64 reads `vt` from Win64 XMM0
 /// and `st` from Win64 RDX.
-unsafe extern "win64" fn variant_time_to_system_time_impl(vt: f64, st: *mut u16) -> i32 {
+pub(crate) unsafe extern "win64" fn variant_time_to_system_time_impl(vt: f64, st: *mut u16) -> i32 {
     if st.is_null() || !vt.is_finite() {
         return 0;
     }
@@ -3640,7 +3852,7 @@ pub unsafe extern "win64" fn DosDateTimeToVariantTime(date: u16, time: u16, out:
 }
 
 crate::win64_bridge!(fn VariantTimeToDosDateTime(f64, *mut u16, *mut u16) -> i32);
-unsafe extern "win64" fn VariantTimeToDosDateTime(v: f64, date: *mut u16, time: *mut u16) -> i32 {
+pub(crate) unsafe extern "win64" fn VariantTimeToDosDateTime(v: f64, date: *mut u16, time: *mut u16) -> i32 {
     let mut st = [0u16; 8];
     if date.is_null() || time.is_null() || variant_time_to_system_time_impl(v, st.as_mut_ptr()) == 0
         || !(1980..=2099).contains(&st[0])
@@ -4414,7 +4626,8 @@ const VAR_BOOLONOFF: u32 = 0x400;
 const VAR_BOOLYESNO: u32 = 0x800;
 
 fn automation_locale(lcid: u32) -> Result<crate::kernel32::string::ResolvedLocale, i32> {
-    crate::kernel32::string::resolve_lcid(lcid).ok_or(crate::types::E_INVALIDARG)
+    crate::kernel32::string::resolve_lcid(locale::conversion_lcid(lcid))
+        .ok_or(crate::types::E_INVALIDARG)
 }
 
 fn locale_value(
@@ -4436,7 +4649,7 @@ fn automation_bool_text(lcid: u32, flags: u32, value: bool) -> &'static str {
         _ => 0,
     };
     let language = if matches!(style, VAR_LOCALBOOL | VAR_BOOLONOFF | VAR_BOOLYESNO) {
-        lcid & 0x3ff
+        locale::conversion_lcid(lcid) & 0x3ff
     } else {
         9
     };
@@ -4614,6 +4827,19 @@ fn automation_real(value: f64, precision: usize) -> String {
     text
 }
 
+// ICURRENCY / INEGCURR ordering is shared by conversion and VarFormatCurrency.
+fn automation_currency_pattern(negative: bool, order: usize) -> &'static str {
+    let patterns: &[&str] = if negative {
+        &[
+            "($n)", "-$n", "$-n", "$n-", "(n$)", "-n$", "n-$", "n$-",
+            "-n $", "-$ n", "n $-", "$ n-", "$ -n", "n- $", "($ n)", "(n $)",
+        ]
+    } else {
+        &["$n", "n$", "$ n", "n $"]
+    };
+    patterns.get(order).copied().unwrap_or(patterns[0])
+}
+
 unsafe fn automation_nls_number(
     raw: &str,
     lcid: u32,
@@ -4622,6 +4848,7 @@ unsafe fn automation_nls_number(
 ) -> Result<String, i32> {
     use crate::kernel32::string::GetNumberFormatW;
     let loc = automation_locale(lcid)?;
+    let lcid = loc.lcid;
     let neg = raw.starts_with('-');
     let input = crate::strings::to_wide_z(if currency { raw.trim_start_matches('-') } else { raw });
     let mut buffer = [0u16; 512];
@@ -4650,21 +4877,8 @@ unsafe fn automation_nls_number(
         return Ok(number);
     }
     let symbol = locale_value(&loc, 0x14, "$");
-    let pattern = if neg {
-        let patterns = [
-            "($n)", "-$n", "$-n", "$n-", "(n$)", "-n$", "n-$", "n$-",
-            "-n $", "-$ n", "n $-", "$ n-", "$ -n", "n- $", "($ n)", "(n $)",
-        ];
-        let i = locale_value(&loc, 0x1c, "0").parse::<usize>().unwrap_or(0);
-        patterns.get(i).copied().unwrap_or(patterns[0])
-    } else {
-        match locale_value(&loc, 0x1b, "0").as_str() {
-            "1" => "n$",
-            "2" => "$ n",
-            "3" => "n $",
-            _ => "$n",
-        }
-    };
+    let order = locale_value(&loc, if neg { 0x1c } else { 0x1b }, "0").parse().unwrap_or(0);
+    let pattern = automation_currency_pattern(neg, order);
     Ok(pattern.replace('n', &number).replace('$', &symbol))
 }
 
@@ -4891,10 +5105,10 @@ unsafe fn unary_value(input: *const u8, op: UnaryOp, dest: *mut u8) -> Result<()
     if variant_validate_type(vt) < 0 || vt & VT_TYPEMASK == VT_CLSID {
         return Err(DISP_E_BADVARTYPE);
     }
-    if vt == VT_DISPATCH && !input.add(8).cast::<*mut c_void>().read_unaligned().is_null() {
-        // Fetching a default property requires the nine-slot IDispatch
-        // callback. The guest callback bridge currently accepts eight slots.
-        return Err(crate::types::E_NOTIMPL);
+    // Unary operators fetch the default property once. If the result is
+    // itself an object, do not recursively invoke a potentially cyclic chain.
+    if vt == VT_DISPATCH {
+        return Err(DISP_E_TYPEMISMATCH);
     }
     if matches!(op, Round(_)) && !matches!(vt, VT_EMPTY | VT_I2 | VT_I4 | VT_UI1 | VT_R4
         | VT_R8 | VT_CY | VT_DATE | VT_BOOL | VT_DECIMAL | VT_BSTR)
@@ -5041,10 +5255,22 @@ unsafe fn unary_value(input: *const u8, op: UnaryOp, dest: *mut u8) -> Result<()
 unsafe fn unary_variant(input: *const u8, out: *mut u8, op: UnaryOp) -> i32 {
     if input.is_null() || out.is_null() { return crate::types::E_INVALIDARG; }
     let mut temp = [0u8; 24];
-    match unary_value(input, op, temp.as_mut_ptr()) {
+    let input_type = input.cast::<u16>().read_unaligned();
+    let result = if input_type == VT_DISPATCH {
+        let object = input.add(8).cast::<*mut c_void>().read_unaligned();
+        let mut fetched = [0u64; 3];
+        let value = fetched.as_mut_ptr().cast::<u8>();
+        let hr = dispatch::default_value(object, 0x0400, value);
+        let result = if hr < 0 { Err(hr) } else { unary_value(value, op, temp.as_mut_ptr()) };
+        VariantClear(value);
+        result
+    } else {
+        unary_value(input, op, temp.as_mut_ptr())
+    };
+    match result {
         Ok(()) => {
-            if std::ptr::eq(input, out) && input.cast::<u16>().read_unaligned() == VT_BSTR {
-                SysFreeString(input.add(8).cast::<*mut u16>().read_unaligned());
+            if std::ptr::eq(input, out) && matches!(input_type, VT_BSTR | VT_DISPATCH) {
+                VariantClear(out);
             }
             out.cast::<[u8; 24]>().write_unaligned(temp);
             crate::types::S_OK
@@ -5082,10 +5308,54 @@ pub unsafe extern "win64" fn VarRound(input: *const u8, digits: i32, out: *mut u
     unary_variant(input, out, UnaryOp::Round(digits))
 }
 
-pub unsafe extern "win64" fn VarCat(left: *const u8, right: *const u8, out: *mut u8) -> i32 {
+// Fetch each default property once, retaining both temporary VARIANTs
+// until all conversions have finished. Aliasing either operand is valid.
+// On success its old contents transfer to VariantClear only after the
+// operation has finished reading the original inputs.
+unsafe fn binary_inputs(
+    left: *const u8,
+    right: *const u8,
+    out: *mut u8,
+    operation: impl FnOnce(*const u8, *const u8, *mut u8) -> i32,
+) -> i32 {
     if left.is_null() || right.is_null() || out.is_null() {
         return crate::types::E_INVALIDARG;
     }
+    let alias = std::ptr::eq(left, out) || std::ptr::eq(right, out);
+    let mut fetched = [[0u64; 3]; 2];
+    let mut inputs = [left, right];
+    let mut result = [0u64; 3];
+    let status = (|| {
+        for (input, value) in inputs.iter_mut().zip(&mut fetched) {
+            if input.cast::<u16>().read_unaligned() == VT_DISPATCH {
+                let object = input.add(8).cast::<*mut c_void>().read_unaligned();
+                let raw = value.as_mut_ptr().cast::<u8>();
+                let hr = dispatch::default_value(object, 0x0400, raw);
+                if hr < 0 { return hr; }
+                *input = raw;
+            }
+        }
+        operation(inputs[0], inputs[1], result.as_mut_ptr().cast())
+    })();
+    for value in &mut fetched {
+        VariantClear(value.as_mut_ptr().cast());
+    }
+    if status >= 0 {
+        if alias && matches!(out.cast::<u16>().read_unaligned(), VT_BSTR | VT_DISPATCH) {
+            VariantClear(out);
+        }
+        out.cast::<[u64; 3]>().write_unaligned(result);
+    } else if !alias {
+        out.cast::<u16>().write_unaligned(VT_EMPTY);
+    }
+    status
+}
+
+pub unsafe extern "win64" fn VarCat(left: *const u8, right: *const u8, out: *mut u8) -> i32 {
+    binary_inputs(left, right, out, |a, b, result| variant_cat(a, b, result))
+}
+
+unsafe fn variant_cat(left: *const u8, right: *const u8, out: *mut u8) -> i32 {
     let tags = [left.cast::<u16>().read_unaligned(), right.cast::<u16>().read_unaligned()];
     if tags == [VT_NULL; 2] {
         out.cast::<u16>().write_unaligned(VT_NULL);
@@ -5097,8 +5367,7 @@ pub unsafe extern "win64" fn VarCat(left: *const u8, right: *const u8, out: *mut
             match tags[i] {
                 VT_NULL | VT_EMPTY => continue,
                 VT_BSTR => strings[i] = input.add(8).cast::<*mut u16>().read_unaligned(),
-                VT_ERROR | VT_VARIANT => return DISP_E_TYPEMISMATCH,
-                VT_DISPATCH => return crate::types::E_NOTIMPL,
+                VT_ERROR | VT_VARIANT | VT_DISPATCH => return DISP_E_TYPEMISMATCH,
                 vt => {
                     let Ok(value) = read_variant_value(input, vt) else { return DISP_E_BADVARTYPE };
                     let hr = number_to_bstr(value, 0, VAR_LOCALBOOL, &mut strings[i]);
@@ -5109,11 +5378,6 @@ pub unsafe extern "win64" fn VarCat(left: *const u8, right: *const u8, out: *mut
         let mut combined = std::ptr::null_mut();
         let hr = VarBstrCat(strings[0], strings[1], &mut combined);
         if hr >= 0 {
-            if (std::ptr::eq(left, out) && tags[0] == VT_BSTR)
-                || (std::ptr::eq(right, out) && tags[1] == VT_BSTR)
-            {
-                SysFreeString(out.add(8).cast::<*mut u16>().read_unaligned());
-            }
             out.cast::<u16>().write_unaligned(VT_BSTR);
             out.add(8).cast::<*mut u16>().write_unaligned(combined);
         }
@@ -5121,9 +5385,6 @@ pub unsafe extern "win64" fn VarCat(left: *const u8, right: *const u8, out: *mut
     })();
     for (i, string) in strings.into_iter().enumerate() {
         if tags[i] != VT_BSTR { SysFreeString(string); }
-    }
-    if result < 0 && !std::ptr::eq(left, out) && !std::ptr::eq(right, out) {
-        out.cast::<u16>().write_unaligned(VT_EMPTY);
     }
     result
 }
@@ -5145,7 +5406,7 @@ unsafe fn variant_binary_value(
         return Ok(());
     }
     if types.contains(&VT_DISPATCH) {
-        return Err(crate::types::E_NOTIMPL);
+        return Err(DISP_E_TYPEMISMATCH);
     }
     for vt in types {
         if !matches!(vt, VT_EMPTY | VT_I2..=VT_BSTR | VT_BOOL | VT_DECIMAL | VT_I1..=VT_UINT) {
@@ -5213,24 +5474,9 @@ unsafe fn variant_binary_value(
 }
 
 unsafe fn binary_variant(left: *const u8, right: *const u8, out: *mut u8, op: BinaryOp) -> i32 {
-    if left.is_null() || right.is_null() || out.is_null() {
-        return crate::types::E_INVALIDARG;
-    }
-    let mut temp = [0u8; 24];
-    let alias = std::ptr::eq(left, out) || std::ptr::eq(right, out);
-    match variant_binary_value(left, right, temp.as_mut_ptr(), op) {
-        Ok(()) => {
-            if alias && out.cast::<u16>().read_unaligned() == VT_BSTR {
-                SysFreeString(out.add(8).cast::<*mut u16>().read_unaligned());
-            }
-            out.cast::<[u8; 24]>().write_unaligned(temp);
-            crate::types::S_OK
-        }
-        Err(hr) => {
-            if !alias { out.cast::<u16>().write_unaligned(VT_EMPTY); }
-            hr
-        }
-    }
+    binary_inputs(left, right, out, |a, b, result| {
+        variant_binary_value(a, b, result, op).map_or_else(|hr| hr, |()| crate::types::S_OK)
+    })
 }
 
 pub unsafe extern "win64" fn VarIdiv(left: *const u8, right: *const u8, out: *mut u8) -> i32 {
@@ -5519,10 +5765,13 @@ mod tests {
                 (3.34, "1/2/1900 8:09:36 AM"),
                 (-49192.24, "4/24/1765 5:45:36 AM"),
                 (-657434.0, "1/1/100"),
+                (-547803.0, "2/29/400"),
+                (-109206.0, "12/31/1600"),
+                (-109205.0, "1/1/1601"),
                 (2958465.0, "12/31/9999"),
             ] {
                 let mut bstr = std::ptr::null_mut();
-                assert_eq!(VarBstrFromDate(value, 0x409, 0, &mut bstr), 0);
+                assert_eq!(VarBstrFromDate(value, 0x409, 0, &mut bstr), 0, "{value}");
                 assert_eq!(crate::strings::from_wide(bstr), expected);
                 SysFreeString(bstr);
             }
@@ -6767,6 +7016,83 @@ mod tests {
             crate::misc::ole32::CoUninitialize();
             assert_eq!(obj1.refs.load(Ordering::Acquire), 1);
             assert_eq!(GetErrorInfo(0, odd_out), crate::types::S_FALSE);
+        }
+    }
+
+    #[test]
+    fn indirect_scalar_conversion_checks_references_before_mutating_the_destination() {
+        unsafe {
+            let mut dst = [0u8; 24];
+            dst[..2].copy_from_slice(&VT_I4.to_le_bytes());
+            dst[8] = 42;
+            let original = dst;
+            let mut src = [0u8; 24];
+            let cycle = src.as_ptr() as usize;
+            let invalid_bstr = 1usize;
+            for (vt, address) in [
+                (VT_BYREF | VT_I4, 1usize),
+                (VT_BYREF | VT_VARIANT, cycle),
+                (VT_BSTR, invalid_bstr),
+                (VT_BYREF | VT_BSTR, std::ptr::addr_of!(invalid_bstr) as usize),
+            ] {
+                src[..2].copy_from_slice(&vt.to_le_bytes());
+                src[8..16].copy_from_slice(&address.to_le_bytes());
+                assert_eq!(VariantCopyInd(dst.as_mut_ptr(), src.as_ptr()), crate::types::E_INVALIDARG);
+                assert_eq!(dst, original);
+                assert_eq!(
+                    VariantChangeTypeEx(dst.as_mut_ptr(), src.as_ptr(), 0, 0, VT_I4),
+                    crate::types::E_INVALIDARG
+                );
+                assert_eq!(dst, original);
+            }
+            assert_eq!(VariantCopyInd(1usize as *mut u8, dst.as_ptr()), crate::types::E_INVALIDARG);
+            assert_eq!(
+                VariantChangeTypeEx(1usize as *mut u8, dst.as_ptr(), 0, 0, VT_I4),
+                crate::types::E_INVALIDARG
+            );
+        }
+    }
+
+    #[test]
+    fn no_cache_policy_returns_every_bstr_to_the_heap_immediately() {
+        use crate::kernel32::memory::{GetProcessHeap, HeapSize, HeapValidate};
+
+        type Disable = unsafe extern "win64" fn();
+        let _: Disable = SetOaNoCache;
+        let by_name = crate::lookup("oleaut32.dll", "SetOaNoCache").unwrap();
+        let by_ordinal = crate::lookup_ordinal("oleaut32.dll", 327).unwrap();
+        unsafe fn check() {
+            let heap = GetProcessHeap();
+            for (bstr, length) in [
+                (SysAllocStringLen(std::ptr::null(), 0), 0),
+                (SysAllocStringByteLen(b"odd".as_ptr(), 3), 3),
+                (SysAllocStringLen(std::ptr::null(), 31), 62),
+            ] {
+                assert!(!bstr.is_null());
+                let block = bstr.cast::<u8>().sub(4).cast::<c_void>();
+                assert_ne!(HeapValidate(heap, 0, block), 0);
+                assert_eq!(HeapSize(heap, 0, block), 6 + length + (length & 1));
+                SysFreeString(bstr);
+                // Probe heap ownership, never read a released BSTR or infer
+                // caching from the system allocator reusing its address.
+                assert_eq!(HeapValidate(heap, 0, block), 0);
+            }
+        }
+        unsafe {
+            check();
+            let existing = SysAllocStringByteLen(b"hold".as_ptr(), 4);
+            assert!(!existing.is_null());
+            let block = existing.cast::<u8>().sub(4).cast::<c_void>();
+            // Rust may emit duplicate copies of a function across codegen units.
+            // Validate both resolved entry points with a live allocation.
+            std::mem::transmute::<*const (), Disable>(by_name)();
+            std::mem::transmute::<*const (), Disable>(by_ordinal)();
+            assert_eq!(SysStringByteLen(existing), 4);
+            assert_ne!(HeapValidate(GetProcessHeap(), 0, block), 0);
+            SysFreeString(existing);
+            assert_eq!(HeapValidate(GetProcessHeap(), 0, block), 0);
+            check();
+            std::thread::spawn(|| check()).join().unwrap();
         }
     }
 

@@ -511,10 +511,16 @@ pub(super) fn contains(path: &PathData, x: f32, y: f32) -> Status<bool> {
     })
 }
 
-pub(super) fn fill(g: &GpGraphicsObj, p: &PathData, color: u32) -> Status<()> {
-    if p.entries.len() < 3 || (g.compositing_mode == 0 && color >> 24 == 0) {
+pub(super) fn fill(g: &GpGraphicsObj, p: &PathData, brush: &GpBrushObj) -> Status<()> {
+    if p.entries.len() < 3
+        || (g.compositing_mode == 0 && matches!(brush, GpBrushObj::Solid(c) if c >> 24 == 0))
+    {
         return Ok(());
     }
+    let Some(target) = g.target.raster() else {
+        return recording::fill_path(g, brush, p);
+    };
+    let sampler = brush.sampler(g)?;
     let (left, top, right, bottom) = target_bounds(&g.target);
     let mut xmin = f32::INFINITY;
     let mut xmax = f32::NEG_INFINITY;
@@ -560,9 +566,9 @@ pub(super) fn fill(g: &GpGraphicsObj, p: &PathData, color: u32) -> Status<()> {
     };
     let samples = nx * ny;
     let offset = if matches!(g.pixel_offset, 2 | 4) { 0.0 } else { 0.5 };
-    let mut image = match &g.target {
-        GraphicsTarget::Image(entry) => Some(entry.lock().unwrap_or_else(|e| e.into_inner())),
-        GraphicsTarget::Hdc(_) => None,
+    let mut image = match target {
+        RasterTarget::Image(entry) => Some(entry.lock().unwrap_or_else(|e| e.into_inner())),
+        RasterTarget::Hdc(_) => None,
     };
     if image.as_ref().is_some_and(|img| img.lock_state.is_some()) {
         return Err(STATUS_OBJECT_BUSY);
@@ -607,6 +613,7 @@ pub(super) fn fill(g: &GpGraphicsObj, p: &PathData, color: u32) -> Status<()> {
             }
             let x = (x0 as i64 + i as i64) as i32;
             if !g.accepts(x, y) { continue; }
+            let color = sampler.at(x, y);
             let a = ((color >> 24) * n as u32 + samples / 2) / samples;
             let src = (color & 0x00ff_ffff) | (a << 24);
             if let Some(img) = image.as_mut() {

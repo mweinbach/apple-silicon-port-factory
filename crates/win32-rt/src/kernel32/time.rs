@@ -1,7 +1,7 @@
 //! Time: performance counter, tick count, system/local time, sleeping.
 //!
 //! Windows time conversions, calendar enumeration and timer entry points adapted
-//! from Wine 12.0-rc2, dlls/{kernel32,kernelbase}/{file,locale,sync}.c.
+//! from Wine 12.0-rc2, dlls/{kernel32,kernelbase}/{file,locale,process,sync,thread}.c.
 //! Copyright 1993 John Burton; 1995 Martin von Loewis; 1998 David Lee Lambert;
 //! 2000 Julio César Gázquez; 1996, 1998, 2002, 2004, 2019 Alexandre Julliard
 //! (including CodeWeavers); 2003 Jon Griffiths; 2005 Dmitry Timoshkov;
@@ -10,6 +10,10 @@
 use crate::types::*;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
+
+mod zone_data;
+mod zones;
+pub(crate) use zones::for_each_zone_value;
 
 /// Shared lock-free fast-path state for `QueryPerformanceCounter`, read both by Rust
 /// [`interrupt_time_100ns`] and directly by inlined ARM64 JIT/AOT code.
@@ -241,6 +245,27 @@ pub unsafe extern "win64" fn timeGetSystemTime(time: *mut u8, size: u32) -> u32 
     crate::misc::winmm::timeGetSystemTime(time.cast(), size)
 }
 
+// Wine 12.0-rc2 dlls/ntdll/unix/system.c, SystemTimeAdjustmentInformation.
+// Copyright 1996-1998 Marcus Meissner. LGPL-2.1-or-later.
+// KUSER_SHARED_DATA advances in 15.625 ms ticks. A timer-resolution request
+// changes the scheduler's wake interval, not this wall-clock increment.
+pub(crate) const SYSTEM_TIME_INCREMENT: u32 = 156_250;
+
+pub unsafe extern "win64" fn GetSystemTimeAdjustment(
+    adjustment: *mut u32,
+    increment: *mut u32,
+    disabled: *mut BOOL,
+) -> BOOL {
+    if adjustment.is_null() || increment.is_null() || disabled.is_null() {
+        return invalid_time_parameter();
+    }
+    // Host timekeeping is automatic. No periodic guest correction is active.
+    adjustment.write_unaligned(SYSTEM_TIME_INCREMENT);
+    increment.write_unaligned(SYSTEM_TIME_INCREMENT);
+    disabled.write_unaligned(TRUE);
+    TRUE
+}
+
 pub unsafe extern "win64" fn GetSystemTimeAsFileTime(ft: *mut FILETIME) {
     ft.write_unaligned(FILETIME::from_u64(now_filetime()));
 }
@@ -337,6 +362,65 @@ pub unsafe extern "win64" fn GetLocalTime(st: *mut SYSTEMTIME) {
     let ticks = now_filetime() as i64;
     let off = local_utc_offset_secs((ticks - EPOCH_DIFF_100NS as i64).div_euclid(10_000_000));
     st.write_unaligned(filetime_to_systemtime((ticks + off * 10_000_000) as u64));
+}
+
+// Wine 12.0-rc2 dlls/kernelbase/file.c validates the calendar before
+// attempting a clock change. SetLocalTime uses the current UTC offset,
+// including the current DST setting, even for a date in another season.
+fn requested_utc_ticks(st: &SYSTEMTIME, offset_seconds: i64) -> Option<i64> {
+    // The documented SYSTEMTIME range ends at the last complete FILETIME
+    // year. Weekday is informational and ignored by the conversion.
+    if st.wYear > 30_827 {
+        return None;
+    }
+    let ticks = systemtime_to_filetime(st)?;
+    let utc = i128::from(ticks) - i128::from(offset_seconds) * 10_000_000;
+    i64::try_from(utc).ok().filter(|value| *value >= 0)
+}
+
+fn clock_change_error(st: &SYSTEMTIME, offset_seconds: i64, has_privilege: impl FnOnce() -> bool) -> u32 {
+    if requested_utc_ticks(st, offset_seconds).is_none() {
+        return err::ERROR_INVALID_PARAMETER;
+    }
+    // Win32 temporarily enables SeSystemtimePrivilege if held by the
+    // process. Check possession without changing the guest or host token.
+    if !has_privilege() {
+        return err::ERROR_PRIVILEGE_NOT_HELD;
+    }
+    // The wall clock is read-only. Wine's NtSetSystemTime also accepts a
+    // request within half a second of now without changing the clock. A
+    // nearby value alone cannot establish a successful clock change here.
+    err::ERROR_NOT_SUPPORTED
+}
+
+unsafe fn set_wall_time(st: *const SYSTEMTIME, local: bool) -> BOOL {
+    if st.is_null() {
+        return invalid_time_parameter();
+    }
+    let mut bytes = [0; std::mem::size_of::<SYSTEMTIME>()];
+    if !super::memory::guest_io_accessible(st as usize, bytes.len(), false)
+        || super::memory::read_guest_io_bytes(st.cast(), &mut bytes).is_err()
+    {
+        crate::teb::set_last_error(err::ERROR_NOACCESS);
+        return FALSE;
+    }
+    let time = bytes.as_ptr().cast::<SYSTEMTIME>().read_unaligned();
+    let offset = if local { local_utc_offset_secs(now_unix()) } else { 0 };
+    let error = clock_change_error(&time, offset, crate::advapi32::has_systemtime_privilege);
+    if error == err::ERROR_NOT_SUPPORTED {
+        let api = if local { "SetLocalTime" } else { "SetSystemTime" };
+        log::warn!("{api} denied a privileged request because the guest clock is read-only (ERROR_NOT_SUPPORTED)");
+    }
+    crate::teb::set_last_error(error);
+    FALSE
+}
+
+pub unsafe extern "win64" fn SetLocalTime(st: *const SYSTEMTIME) -> BOOL {
+    set_wall_time(st, true)
+}
+
+pub unsafe extern "win64" fn SetSystemTime(st: *const SYSTEMTIME) -> BOOL {
+    set_wall_time(st, false)
 }
 
 pub unsafe extern "win64" fn FileTimeToSystemTime(ft: *const FILETIME, st: *mut SYSTEMTIME) -> BOOL {
@@ -615,7 +699,13 @@ unsafe fn fill_tzi_at(p: *mut u8, now: i64) -> u32 {
 
 /// TIME_ZONE_INFORMATION (172 bytes).
 pub unsafe fn fill_tzi(p: *mut u8) -> u32 {
-    fill_tzi_at(p, now_unix())
+    let now = now_unix();
+    let result = fill_tzi_at(p, now);
+    if result != TIME_ZONE_ID_INVALID {
+        let host = p.cast::<ZoneInfo>().read_unaligned();
+        p.cast::<ZoneInfo>().write_unaligned(host.with_host_names(local_year(now)));
+    }
+    result
 }
 
 pub unsafe extern "win64" fn GetTimeZoneInformation(p: *mut u8) -> u32 {
@@ -657,6 +747,10 @@ struct ZoneInfo {
 const _: () = assert!(std::mem::size_of::<ZoneInfo>() == 172);
 const TICKS_PER_MINUTE: i128 = 600_000_000;
 const TICKS_PER_DAY: i128 = 1440 * TICKS_PER_MINUTE;
+
+fn local_year(now: i64) -> u16 {
+    civil_from_days((now + local_utc_offset_secs(now)).div_euclid(86_400)).0 as u16
+}
 
 fn local_zone(year: u16) -> ZoneInfo {
     let ts = if year == 0 {
@@ -700,6 +794,42 @@ fn transition_ticks(rule: SYSTEMTIME, year: i64) -> Option<i128> {
 }
 
 impl ZoneInfo {
+    fn with_host_names(self, year: u16) -> Self {
+        zones::host_key().and_then(|key| self.with_windows_names(&key, year)).unwrap_or(self)
+    }
+
+    // Like Wine 12.0-rc2 dlls/ntdll/unix/system.c, match the host zone
+    // against registry dates for this year before using its Windows names.
+    // Copyright 1996-1998 Marcus Meissner. LGPL-2.1-or-later.
+    fn with_windows_names(self, key: &str, year: u16) -> Option<Self> {
+        let named = zones::for_year(key, year, false).ok()?;
+        // GetDynamicTimeZoneInformation also uses the standard name as
+        // its key. Keep the host's names when the two would diverge.
+        let standard = named.standard_name.iter().copied().take_while(|&c| c != 0);
+        if !standard.eq(key.encode_utf16()) || named.bias != self.bias
+            || named.standard_bias != self.standard_bias
+            || (self.daylight_date.wMonth != 0 && named.daylight_bias != self.daylight_bias)
+        {
+            return None;
+        }
+        for (local, registered) in [
+            (self.standard_date, named.standard_date),
+            (self.daylight_date, named.daylight_date),
+        ] {
+            if local.wMonth == 0 && registered.wMonth == 0 {
+                continue;
+            }
+            if transition_ticks(local, i64::from(year))? != transition_ticks(registered, i64::from(year))? {
+                return None;
+            }
+        }
+        Some(Self {
+            standard_name: named.standard_name,
+            daylight_name: named.daylight_name,
+            ..self
+        })
+    }
+
     fn convert(&self, ticks: u64, to_utc: bool) -> Option<SYSTEMTIME> {
         // Transitions are wall-clock times *before* the change. For a UTC
         // input, use the standard clock to decide when daylight starts and
@@ -825,17 +955,65 @@ unsafe fn zone_key(zone: *const u8) -> Result<String, u32> {
 
 unsafe fn zone_for_year(zone: *const u8, year: u16) -> Result<ZoneInfo, u32> {
     if zone.is_null() {
-        return Ok(local_zone(year));
+        let host = local_zone(year);
+        let year = if year == 0 { local_year(now_unix()) } else { year };
+        return Ok(host.with_host_names(year));
     }
     let key = zone_key(zone)?;
-    // The current zone is identified by the same name returned from
-    // GetDynamicTimeZoneInformation. Re-query the host for historic DST.
-    let current = local_zone(0);
-    let n = current.standard_name.iter().position(|&c| c == 0).unwrap_or(32);
-    if key.eq_ignore_ascii_case(&String::from_utf16_lossy(&current.standard_name[..n])) {
-        return Ok(if *zone.add(428) != 0 { current } else { local_zone(year) });
+    let disabled = zone.add(428).read() != 0;
+    let named = zones::for_year(&key, year, disabled);
+    if matches!(named, Err(err::ERROR_FILE_NOT_FOUND)) {
+        // An unmatched current zone keeps its host abbreviation. In that
+        // case the host can still supply historical rules for that zone.
+        let current = local_zone(0);
+        let n = current.standard_name.iter().position(|&c| c == 0).unwrap_or(32);
+        if !key.is_empty() && key.eq_ignore_ascii_case(&String::from_utf16_lossy(&current.standard_name[..n])) {
+            return Ok(if disabled { current } else { local_zone(year) });
+        }
     }
-    Err(err::ERROR_FILE_NOT_FOUND)
+    named
+}
+
+// Both dynamic zone entry points return a Win32 status directly. Stage the
+// results locally to avoid publishing a partial entry or a single year.
+pub unsafe extern "win64" fn GetDynamicTimeZoneInformationEffectiveYears(
+    zone: *const u8,
+    first: *mut u32,
+    last: *mut u32,
+) -> u32 {
+    if first.is_null() || last.is_null() {
+        return err::ERROR_INVALID_PARAMETER;
+    }
+    let key = match zone_key(zone) {
+        Ok(key) => key,
+        Err(status) => return status,
+    };
+    let Ok((start, end)) = zones::effective_years(&key) else {
+        // Wine returns FILE_NOT_FOUND for absent or non-DWORD entries.
+        return err::ERROR_FILE_NOT_FOUND;
+    };
+    first.write_unaligned(start);
+    last.write_unaligned(end);
+    err::ERROR_SUCCESS
+}
+
+// Available via kernelbase.dll and advapi32.dll, not a kernel32 export.
+pub(crate) unsafe extern "win64" fn enum_dynamic_time_zone_information(
+    index: u32,
+    out: *mut u8,
+) -> u32 {
+    if out.is_null() {
+        return err::ERROR_INVALID_PARAMETER;
+    }
+    let (info, name) = match zones::enumerate(index) {
+        Ok(entry) => entry,
+        Err(status) => return status,
+    };
+    out.cast::<ZoneInfo>().write_unaligned(info);
+    out.add(172).cast::<[u16; 128]>().write_unaligned(name);
+    // DynamicDaylightTimeDisabled (BOOLEAN) and three bytes of padding.
+    out.add(428).cast::<u32>().write_unaligned(0);
+    err::ERROR_SUCCESS
 }
 
 pub unsafe extern "win64" fn GetTimeZoneInformationForYear(
@@ -1001,104 +1179,67 @@ pub unsafe extern "win64" fn SwitchToThread() -> BOOL {
     TRUE
 }
 
-fn timeval_to_100ns(tv: libc::timeval) -> u64 {
-    tv.tv_sec as u64 * 10_000_000 + tv.tv_usec as u64 * 10
-}
-
 static PROCESS_START: OnceLock<u64> = OnceLock::new();
 
 pub fn process_start_filetime() -> u64 {
     *PROCESS_START.get_or_init(now_filetime)
 }
 
-pub unsafe extern "win64" fn GetProcessTimes(_h: HANDLE, create: *mut FILETIME, exit: *mut FILETIME, kernel: *mut FILETIME, user: *mut FILETIME) -> BOOL {
-    let mut ru: libc::rusage = std::mem::zeroed();
-    libc::getrusage(libc::RUSAGE_SELF, &mut ru);
-    create.write_unaligned(FILETIME::from_u64(process_start_filetime()));
-    exit.write_unaligned(FILETIME::default());
-    kernel.write_unaligned(FILETIME::from_u64(timeval_to_100ns(ru.ru_stime)));
-    user.write_unaligned(FILETIME::from_u64(timeval_to_100ns(ru.ru_utime)));
-    TRUE
+enum AccountingTarget {
+    Process(HANDLE),
+    Thread(HANDLE),
 }
 
-fn current_thread_cpu_100ns() -> u64 {
-    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut ts) };
-    ts.tv_sec as u64 * 10_000_000 + ts.tv_nsec as u64 / 100
+impl AccountingTarget {
+    // Both NT queries return KERNEL_USER_TIMES in 100 ns units. ThreadTimes
+    // keeps the original creation time and final CPU sample after thread exit.
+    unsafe fn times(self) -> Option<[u64; 4]> {
+        let mut times = [0u64; 4];
+        let buffer = times.as_mut_ptr().cast();
+        let size = std::mem::size_of_val(&times) as u32;
+        let status = match self {
+            Self::Process(h) => crate::ntdll::NtQueryInformationProcess(h, 4, buffer, size, std::ptr::null_mut()),
+            Self::Thread(h) => crate::ntdll::NtQueryInformationThread(h, 1, buffer, size, std::ptr::null_mut()),
+        };
+        if status < 0 {
+            crate::teb::set_last_error(crate::ntdll::RtlNtStatusToDosError(status));
+            return None;
+        }
+        Some(times)
+    }
+
+    unsafe fn write_file_times(self, outputs: [*mut FILETIME; 4]) -> BOOL {
+        let Some(times) = self.times() else { return FALSE };
+        for (dst, time) in outputs.into_iter().zip(times) {
+            if !dst.is_null() {
+                dst.write_unaligned(FILETIME::from_u64(time));
+            }
+        }
+        TRUE
+    }
+
+    unsafe fn write_cycles(self, cycles: *mut u64) -> BOOL {
+        if cycles.is_null() {
+            return invalid_time_parameter();
+        }
+        let Some([_, _, kernel, user]) = self.times() else { return FALSE };
+        // The runtime uses one nanosecond of CPU time per guest cycle.
+        cycles.write_unaligned(user.saturating_add(kernel).saturating_mul(100));
+        TRUE
+    }
 }
 
-#[cfg(target_vendor = "apple")]
-fn mach_thread_cpu_times_100ns(port: u32) -> Option<(u64, u64)> {
-    if port == 0 {
-        return None;
+pub unsafe extern "win64" fn GetProcessTimes(
+    process: HANDLE,
+    create: *mut FILETIME,
+    exit: *mut FILETIME,
+    kernel: *mut FILETIME,
+    user: *mut FILETIME,
+) -> BOOL {
+    if create.is_null() || exit.is_null() || kernel.is_null() || user.is_null() {
+        return invalid_time_parameter();
     }
-    const THREAD_BASIC_INFO: i32 = 3;
-    const THREAD_BASIC_INFO_COUNT: u32 = 10;
-    #[repr(C)]
-    struct MachTimeValue {
-        seconds: i32,
-        microseconds: i32,
-    }
-    #[repr(C)]
-    struct MachThreadBasicInfo {
-        user_time: MachTimeValue,
-        system_time: MachTimeValue,
-        cpu_usage: i32,
-        policy: i32,
-        run_state: i32,
-        flags: i32,
-        suspend_count: i32,
-        sleep_time: i32,
-    }
-    extern "C" {
-        fn thread_info(
-            target_act: u32,
-            flavor: i32,
-            thread_info_out: *mut i32,
-            thread_info_out_cnt: *mut u32,
-        ) -> i32;
-    }
-    let mut info: MachThreadBasicInfo = unsafe { std::mem::zeroed() };
-    let mut count = THREAD_BASIC_INFO_COUNT;
-    let kr = unsafe {
-        thread_info(
-            port,
-            THREAD_BASIC_INFO,
-            &mut info as *mut MachThreadBasicInfo as *mut i32,
-            &mut count,
-        )
-    };
-    if kr != 0 {
-        return None;
-    }
-    let user_100ns = (info.user_time.seconds.max(0) as u64) * 10_000_000
-        + (info.user_time.microseconds.max(0) as u64) * 10;
-    let sys_100ns = (info.system_time.seconds.max(0) as u64) * 10_000_000
-        + (info.system_time.microseconds.max(0) as u64) * 10;
-    Some((user_100ns, sys_100ns))
-}
-
-#[cfg(not(target_vendor = "apple"))]
-fn mach_thread_cpu_times_100ns(_port: u32) -> Option<(u64, u64)> {
-    None
-}
-
-fn thread_handle_cpu_times_100ns(h: HANDLE) -> Result<(u64, u64), u32> {
-    if h == crate::handles::CURRENT_THREAD {
-        return Ok((current_thread_cpu_100ns(), 0));
-    }
-    let Some(t) = crate::handles::get_as::<crate::thread::ThreadObj>(h) else {
-        return Err(crate::types::err::ERROR_INVALID_HANDLE);
-    };
-    if t.tid.load(std::sync::atomic::Ordering::Relaxed) as u32 == crate::teb::thread_id() {
-        return Ok((current_thread_cpu_100ns(), 0));
-    }
-    let port = t.mach_port();
-    if let Some(times) = mach_thread_cpu_times_100ns(port) {
-        return Ok(times);
-    }
-    // Thread either has not started executing yet or has already exited: 0 remaining live Mach time.
-    Ok((0, 0))
+    AccountingTarget::Process(process).write_file_times([create, exit, kernel, user])
 }
 
 pub unsafe extern "win64" fn GetThreadTimes(
@@ -1108,82 +1249,346 @@ pub unsafe extern "win64" fn GetThreadTimes(
     kernel: *mut FILETIME,
     user: *mut FILETIME,
 ) -> BOOL {
-    let (user_100ns, kernel_100ns) = match thread_handle_cpu_times_100ns(h) {
-        Ok(t) => t,
-        Err(e) => {
-            crate::teb::set_last_error(e);
-            return FALSE;
+    AccountingTarget::Thread(h).write_file_times([create, exit, kernel, user])
+}
+
+/// One guest logical processor, in the same 100 ns units as FILETIME.
+pub(crate) struct ProcessorTimes {
+    pub idle: u64,
+    /// Windows counts the idle thread as kernel time.
+    pub kernel: u64,
+    pub user: u64,
+}
+
+/// Shared by GetSystemTimes, SystemProcessorPerformanceInformation and
+/// idle-cycle queries. Do not invent data for CPUs beyond the Mach sample.
+pub(crate) fn processor_times_100ns() -> Option<Vec<ProcessorTimes>> {
+    extern "C" {
+        static mach_task_self_: libc::mach_port_t;
+        fn mach_host_self() -> libc::mach_port_t;
+        fn mach_port_deallocate(task: libc::mach_port_t, name: libc::mach_port_t) -> i32;
+    }
+    let guest = crate::process::num_cpus() as usize;
+    unsafe {
+        let hz = libc::sysconf(libc::_SC_CLK_TCK);
+        if hz <= 0 {
+            return None;
         }
+        let mut processors = 0;
+        let mut info = std::ptr::null_mut();
+        let mut words = 0;
+        let host = mach_host_self();
+        let status = libc::host_processor_info(
+            host, libc::PROCESSOR_CPU_LOAD_INFO, &mut processors, &mut info, &mut words,
+        );
+        mach_port_deallocate(mach_task_self_, host);
+        if status != libc::KERN_SUCCESS || info.is_null() {
+            return None;
+        }
+        // The count and allocation size are in integer_t units. Keep the
+        // same guest-to-host indices as SystemProcessorPerformanceInformation.
+        let stride = libc::CPU_STATE_MAX as usize;
+        let times = (guest <= processors as usize && guest * stride <= words as usize).then(|| {
+            let to_time = |ticks: u64| ticks * 10_000_000 / hz as u64;
+            (0..guest).map(|index| {
+                let base = info.add(index * stride);
+                let ticks = |state: usize| u64::from(base.add(state).read() as u32);
+                let idle = ticks(libc::CPU_STATE_IDLE as usize);
+                let system = ticks(libc::CPU_STATE_SYSTEM as usize);
+                let user = ticks(libc::CPU_STATE_USER as usize) + ticks(libc::CPU_STATE_NICE as usize);
+                ProcessorTimes {
+                    idle: to_time(idle),
+                    kernel: to_time(idle + system),
+                    user: to_time(user),
+                }
+            }).collect()
+        });
+        let bytes = words as usize * std::mem::size_of::<libc::integer_t>();
+        libc::vm_deallocate(mach_task_self_, info as usize, bytes);
+        times
+    }
+}
+
+/// Use nanosecond units to match QueryThreadCycleTime and QueryProcessCycleTime.
+pub(crate) fn idle_processor_cycles() -> Option<Vec<u64>> {
+    let sample = processor_times_100ns()?;
+    Some(sample.into_iter().map(|processor| processor.idle * 100).collect())
+}
+
+pub unsafe extern "win64" fn QueryIdleProcessorCycleTime(size: *mut u32, cycles: *mut u64) -> BOOL {
+    QueryIdleProcessorCycleTimeEx(0, size, cycles)
+}
+
+pub unsafe extern "win64" fn QueryIdleProcessorCycleTimeEx(
+    group: u16,
+    size: *mut u32,
+    cycles: *mut u64,
+) -> BOOL {
+    if group != 0 || size.is_null() {
+        return invalid_time_parameter();
+    }
+    let needed = crate::process::num_cpus() * std::mem::size_of::<u64>() as u32;
+    let capacity = size.read_unaligned();
+    if capacity == 0 {
+        size.write_unaligned(needed);
+        return TRUE;
+    }
+    // Wine 12.0-rc2 dlls/kernel32/tests/time.c: with a nonzero size and
+    // null output, Windows leaves both the size and LastError untouched.
+    if cycles.is_null() {
+        return TRUE;
+    }
+    if capacity < needed {
+        size.write_unaligned(needed);
+        crate::teb::set_last_error(err::ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+    let Some(sample) = idle_processor_cycles() else {
+        crate::teb::set_last_error(err::ERROR_NOT_SUPPORTED);
+        return FALSE;
     };
-    if !create.is_null() {
-        std::ptr::write_unaligned(create, FILETIME::from_u64(process_start_filetime()));
+    for (index, value) in sample.into_iter().enumerate() {
+        cycles.add(index).write_unaligned(value);
     }
-    if !exit.is_null() {
-        std::ptr::write_unaligned(exit, FILETIME::default());
-    }
-    if !kernel.is_null() {
-        std::ptr::write_unaligned(kernel, FILETIME::from_u64(kernel_100ns));
-    }
-    if !user.is_null() {
-        std::ptr::write_unaligned(user, FILETIME::from_u64(user_100ns));
-    }
+    size.write_unaligned(needed);
     TRUE
 }
 
 pub unsafe extern "win64" fn QueryThreadCycleTime(h: HANDLE, cycles: *mut u64) -> BOOL {
-    if cycles.is_null() {
-        crate::teb::set_last_error(crate::types::err::ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    let (user_100ns, kernel_100ns) = match thread_handle_cpu_times_100ns(h) {
-        Ok(t) => t,
-        Err(e) => {
-            crate::teb::set_last_error(e);
-            return FALSE;
-        }
-    };
-    // Report total thread CPU time in ns as monotonic cycle count.
-    std::ptr::write_unaligned(cycles, user_100ns.saturating_add(kernel_100ns).saturating_mul(100));
-    TRUE
+    AccountingTarget::Thread(h).write_cycles(cycles)
 }
 
-pub unsafe extern "win64" fn QueryProcessCycleTime(_h: HANDLE, cycles: *mut u64) -> BOOL {
-    let mut ru: libc::rusage = std::mem::zeroed();
-    libc::getrusage(libc::RUSAGE_SELF, &mut ru);
-    *cycles = (timeval_to_100ns(ru.ru_utime) + timeval_to_100ns(ru.ru_stime)) * 100;
-    TRUE
+pub unsafe extern "win64" fn QueryProcessCycleTime(h: HANDLE, cycles: *mut u64) -> BOOL {
+    AccountingTarget::Process(h).write_cycles(cycles)
 }
 
 pub unsafe extern "win64" fn GetTimeFormatA(
-    _locale: u32,
-    _flags: u32,
+    locale: u32,
+    flags: u32,
     time: *const SYSTEMTIME,
-    _format: LPCSTR,
+    format: LPCSTR,
     time_str: LPSTR,
     cch_time: i32,
 ) -> i32 {
-    let mut st = SYSTEMTIME::default();
-    if time.is_null() {
-        GetLocalTime(&mut st);
-    } else {
-        st = *time;
-    }
-    let formatted = format!("{:02}:{:02}:{:02}", st.wHour, st.wMinute, st.wSecond);
-    let needed = (formatted.len() + 1) as i32;
-    if cch_time == 0 {
-        return needed;
-    }
-    if time_str.is_null() || cch_time < needed {
-        crate::teb::set_last_error(crate::types::err::ERROR_INSUFFICIENT_BUFFER);
-        return 0;
-    }
-    crate::strings::write_ansi_trunc(&formatted, time_str, cch_time as usize);
-    needed
+    super::string::time_format_ansi(locale, flags, time, format, time_str, cch_time)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ansi_time_formats_the_caller_picture_and_counts_the_terminator() {
+        unsafe {
+            let mut raw = [0u8; 17];
+            let time = raw.as_mut_ptr().add(1).cast::<SYSTEMTIME>();
+            time.write_unaligned(SYSTEMTIME {
+                wHour: 21, wMinute: 5, wSecond: 7, ..SYSTEMTIME::default()
+            });
+            let format = b"HH.mm.ss\0".as_ptr();
+            let mut bytes = [0xabu8; 10];
+            let out = bytes.as_mut_ptr();
+            assert_eq!(GetTimeFormatA(0x409, 0, time, format, std::ptr::null_mut(), 0), 9);
+            assert_eq!(GetTimeFormatA(0x409, 0, time, format, out, 8), 0);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INSUFFICIENT_BUFFER);
+            assert_eq!(bytes[8], 0xab);
+            assert_eq!(GetTimeFormatA(0x409, 0, time, format, out, 9), 9);
+            assert_eq!(&bytes, b"21.05.07\0\xab");
+            assert_eq!(GetTimeFormatA(0x409, 0, time, format, std::ptr::null_mut(), 1), 0);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+        }
+    }
+
+    #[test]
+    fn process_times_require_a_process_and_four_outputs() {
+        unsafe {
+            let mut raw = [0xabu8; 34];
+            let create = raw.as_mut_ptr().add(1).cast::<FILETIME>();
+            let (exit, kernel, user) = (create.add(1), create.add(2), create.add(3));
+            let process = crate::handles::CURRENT_PROCESS;
+            assert_eq!(GetProcessTimes(crate::handles::CURRENT_THREAD, create, exit, kernel, user), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_HANDLE);
+            assert_eq!(GetProcessTimes(process, create, exit, kernel, std::ptr::null_mut()), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+            assert_eq!(raw, [0xab; 34]);
+            assert_eq!(GetProcessTimes(process, create, exit, kernel, user), TRUE);
+            assert_eq!(create.read_unaligned().to_u64(), process_start_filetime());
+            assert_eq!(exit.read_unaligned().to_u64(), 0);
+            assert_ne!(kernel.read_unaligned().to_u64(), 0xabab_abab_abab_abab);
+            assert_ne!(user.read_unaligned().to_u64(), 0xabab_abab_abab_abab);
+            assert_eq!((raw[0], raw[33]), (0xab, 0xab));
+        }
+    }
+
+    #[test]
+    fn clock_adjustment_uses_base_tick_and_validates_all_outputs_first() {
+        unsafe {
+            let mut raw = [0xabu8; 18];
+            let adjust = raw.as_mut_ptr().add(1).cast::<u32>();
+            let increment = raw.as_mut_ptr().add(7).cast::<u32>();
+            let disabled = raw.as_mut_ptr().add(13).cast::<BOOL>();
+            assert_eq!(GetSystemTimeAdjustment(adjust, increment, std::ptr::null_mut()), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+            assert_eq!(raw, [0xab; 18]);
+            crate::teb::set_last_error(0x1234);
+            assert_eq!(GetSystemTimeAdjustment(adjust, increment, disabled), TRUE);
+            assert_eq!(crate::teb::last_error(), 0x1234);
+            assert_eq!(adjust.read_unaligned(), 156_250);
+            assert_eq!(increment.read_unaligned(), adjust.read_unaligned());
+            assert_eq!(disabled.read_unaligned(), TRUE);
+            assert_eq!((raw[0], raw[5], raw[11], raw[17]), (0xab, 0xab, 0xab, 0xab));
+        }
+    }
+
+    #[test]
+    fn idle_cycles_obey_group_size_and_unaligned_buffers() {
+        unsafe {
+            let cpu_count = crate::process::num_cpus() as usize;
+            let needed = (cpu_count * 8) as u32;
+            let mut raw = [0xcdu8; 64 * 8 + 8];
+            let size = raw.as_mut_ptr().add(1).cast::<u32>();
+            let cycles = raw.as_mut_ptr().add(7).cast::<u64>();
+            size.write_unaligned(0);
+            crate::teb::set_last_error(0x1234);
+            assert_eq!(QueryIdleProcessorCycleTime(size, std::ptr::null_mut()), TRUE);
+            assert_eq!(size.read_unaligned(), needed);
+            size.write_unaligned(4);
+            assert_eq!(QueryIdleProcessorCycleTimeEx(0, size, std::ptr::null_mut()), TRUE);
+            assert_eq!(size.read_unaligned(), 4);
+            assert_eq!(crate::teb::last_error(), 0x1234);
+            assert_eq!(QueryIdleProcessorCycleTimeEx(1, size, cycles), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+            assert_eq!(size.read_unaligned(), 4);
+            assert_eq!(QueryIdleProcessorCycleTime(size, cycles), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INSUFFICIENT_BUFFER);
+            assert_eq!(size.read_unaligned(), needed);
+            assert!(raw[5..].iter().all(|&v| v == 0xcd));
+            size.write_unaligned(64 * 8);
+            if cpu_count <= crate::process::cpu_topology().host_logical as usize {
+                assert_eq!(QueryIdleProcessorCycleTimeEx(0, size, cycles), TRUE);
+                assert_eq!(size.read_unaligned(), needed);
+                for i in 0..cpu_count {
+                    assert_ne!(cycles.add(i).read_unaligned(), 0xcdcd_cdcd_cdcd_cdcd);
+                }
+            } else {
+                assert_eq!(QueryIdleProcessorCycleTimeEx(0, size, cycles), FALSE);
+                assert_eq!(crate::teb::last_error(), err::ERROR_NOT_SUPPORTED);
+            }
+            assert_eq!((raw[0], raw[5], raw[6], raw[7 + needed as usize]), (0xcd, 0xcd, 0xcd, 0xcd));
+            assert_eq!(QueryProcessCycleTime(crate::handles::CURRENT_PROCESS, cycles), TRUE);
+            let total = cycles.read_unaligned();
+            assert_eq!(QueryProcessCycleTime(crate::handles::CURRENT_THREAD, cycles), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_HANDLE);
+            assert_eq!(cycles.read_unaligned(), total);
+        }
+    }
+
+    #[test]
+    fn clock_change_checks_calendar_and_current_bias_before_privilege() {
+        let valid = SYSTEMTIME {
+            wYear: 2000, wMonth: 2, wDay: 29, wDayOfWeek: u16::MAX,
+            wHour: 23, wMinute: 59, wSecond: 59, wMilliseconds: 999,
+        };
+        let absolute = systemtime_to_filetime(&valid).unwrap() as i64;
+        for offset in [-18_000, 0, 19_800] {
+            assert_eq!(requested_utc_ticks(&valid, offset), Some(absolute - offset * 10_000_000));
+        }
+        let epoch = SYSTEMTIME { wYear: 1601, wMonth: 1, wDay: 1, ..SYSTEMTIME::default() };
+        assert_eq!(requested_utc_ticks(&epoch, 0), Some(0));
+        assert_eq!(requested_utc_ticks(&epoch, 3600), None);
+        let last = SYSTEMTIME { wYear: 30_827, wMonth: 12, wDay: 31, ..valid };
+        assert!(requested_utc_ticks(&last, 0).is_some());
+        for bad in [
+            SYSTEMTIME { wYear: 1600, ..epoch },
+            SYSTEMTIME { wYear: 30_828, ..epoch },
+            SYSTEMTIME { wYear: 1900, ..valid },
+            SYSTEMTIME { wMonth: 0, ..valid },
+            SYSTEMTIME { wMonth: 13, ..valid },
+            SYSTEMTIME { wDay: 0, ..valid },
+            SYSTEMTIME { wDay: 30, ..valid },
+            SYSTEMTIME { wHour: 24, ..valid },
+            SYSTEMTIME { wMinute: 60, ..valid },
+            SYSTEMTIME { wSecond: 60, ..valid },
+            SYSTEMTIME { wMilliseconds: 1000, ..valid },
+        ] {
+            assert_eq!(
+                clock_change_error(&bad, 0, || panic!("invalid date reached token lookup")),
+                err::ERROR_INVALID_PARAMETER,
+                "{bad:?}",
+            );
+        }
+        assert_eq!(clock_change_error(&valid, 0, || false), err::ERROR_PRIVILEGE_NOT_HELD);
+        assert_eq!(clock_change_error(&valid, 0, || true), err::ERROR_NOT_SUPPORTED);
+    }
+
+    #[test]
+    fn setters_stage_unaligned_fields_and_deny_the_unprivileged_guest() {
+        unsafe {
+            assert!(!crate::advapi32::has_systemtime_privilege());
+            for (set, get) in [
+                (SetLocalTime as unsafe extern "win64" fn(*const SYSTEMTIME) -> BOOL,
+                    GetLocalTime as unsafe extern "win64" fn(*mut SYSTEMTIME)),
+                (SetSystemTime, GetSystemTime),
+            ] {
+                assert_eq!(set(std::ptr::null()), FALSE);
+                assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+                assert_eq!(set(usize::MAX as *const SYSTEMTIME), FALSE);
+                assert_eq!(crate::teb::last_error(), err::ERROR_NOACCESS);
+                let mut raw = [0xabu8; 18];
+                let st = raw.as_mut_ptr().add(1).cast::<SYSTEMTIME>();
+                let leap = SYSTEMTIME {
+                    wYear: 2024, wMonth: 2, wDay: 29, wDayOfWeek: u16::MAX,
+                    wHour: 16, wMinute: 39, wSecond: 27, wMilliseconds: 543,
+                };
+                st.write_unaligned(SYSTEMTIME { wYear: 2023, ..leap });
+                assert_eq!(set(st), FALSE);
+                assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+                st.write_unaligned(leap);
+                let original = raw;
+                assert_eq!(set(st), FALSE);
+                assert_eq!(crate::teb::last_error(), err::ERROR_PRIVILEGE_NOT_HELD);
+                assert_eq!(raw, original);
+                // A request close to the running clock is still a privileged operation.
+                get(st);
+                assert_eq!(set(st), FALSE);
+                assert_eq!(crate::teb::last_error(), err::ERROR_PRIVILEGE_NOT_HELD);
+                assert_eq!((raw[0], raw[17]), (0xab, 0xab));
+            }
+        }
+    }
+
+    #[test]
+    fn clock_and_zone_exports_resolve_to_the_right_entry_points() {
+        let idle: unsafe extern "win64" fn(*mut u32, *mut u64) -> BOOL = QueryIdleProcessorCycleTime;
+        let idle_ex: unsafe extern "win64" fn(u16, *mut u32, *mut u64) -> BOOL = QueryIdleProcessorCycleTimeEx;
+        let adjust: unsafe extern "win64" fn(*mut u32, *mut u32, *mut BOOL) -> BOOL = GetSystemTimeAdjustment;
+        let set_local: unsafe extern "win64" fn(*const SYSTEMTIME) -> BOOL = SetLocalTime;
+        let set_system: unsafe extern "win64" fn(*const SYSTEMTIME) -> BOOL = SetSystemTime;
+        let years: unsafe extern "win64" fn(*const u8, *mut u32, *mut u32) -> u32 =
+            GetDynamicTimeZoneInformationEffectiveYears;
+        let enumerate: unsafe extern "win64" fn(u32, *mut u8) -> u32 =
+            crate::misc::kernelbase::EnumDynamicTimeZoneInformation;
+        for (module, name, address) in [
+            ("kernel32.dll", "QueryIdleProcessorCycleTime", idle as *const ()),
+            ("kernel32.dll", "QueryIdleProcessorCycleTimeEx", idle_ex as *const ()),
+            ("kernel32.dll", "GetSystemTimeAdjustment", adjust as *const ()),
+            ("kernel32.dll", "SetLocalTime", set_local as *const ()),
+            ("kernel32.dll", "SetSystemTime", set_system as *const ()),
+            ("kernel32.dll", "GetDynamicTimeZoneInformationEffectiveYears", years as *const ()),
+            ("kernelbase.dll", "QueryIdleProcessorCycleTime", idle as *const ()),
+            ("kernelbase.dll", "QueryIdleProcessorCycleTimeEx", idle_ex as *const ()),
+            ("kernelbase.dll", "GetSystemTimeAdjustment", adjust as *const ()),
+            ("kernelbase.dll", "SetLocalTime", set_local as *const ()),
+            ("kernelbase.dll", "SetSystemTime", set_system as *const ()),
+            ("kernelbase.dll", "GetDynamicTimeZoneInformationEffectiveYears", years as *const ()),
+            ("advapi32.dll", "GetDynamicTimeZoneInformationEffectiveYears", years as *const ()),
+            ("advapi32.dll", "EnumDynamicTimeZoneInformation", enumerate as *const ()),
+            ("kernelbase.dll", "EnumDynamicTimeZoneInformation", enumerate as *const ()),
+        ] {
+            assert_eq!(crate::lookup(module, name), Some(address), "{module}!{name}");
+        }
+    }
+
     #[test]
     fn dos_leap_day_roundtrip_and_invalid_fields_are_atomic() {
         unsafe {
@@ -1238,6 +1643,160 @@ mod tests {
             assert_eq!(SystemTimeToTzSpecificLocalTime(z, p, p), FALSE);
             assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
             assert_eq!(systemtime_to_filetime(&p.read_unaligned()), systemtime_to_filetime(&original));
+        }
+    }
+
+    #[test]
+    fn zone_registry_seed_has_unique_names_and_complete_rules() {
+        let mut keys = std::collections::BTreeSet::new();
+        let mut rules = 0;
+        let mut zones = 0;
+        let mut ranges = 0;
+        for_each_zone_value(|key, name, kind, bytes| {
+            assert!(keys.insert((key.to_ascii_lowercase(), name.to_ascii_lowercase())));
+            match kind {
+                1 => assert!(bytes.len() % 2 == 0 && bytes.ends_with(&[0, 0])),
+                3 => {
+                    assert_eq!(bytes.len(), 44);
+                    rules += 1;
+                    zones += usize::from(name == "TZI");
+                }
+                4 => {
+                    assert_eq!(bytes.len(), 4);
+                    ranges += usize::from(name == "FirstEntry");
+                }
+                _ => panic!("unexpected time zone value type {kind}"),
+            }
+        });
+        assert_eq!((zones, ranges, rules, keys.len()), (142, 95, 1649, 2691));
+    }
+
+    #[test]
+    fn local_zone_for_the_current_year_has_the_same_names_and_dates_as_the_live_zone() {
+        unsafe {
+            let mut live = [0u8; 172];
+            let mut annual = [0xabu8; 172];
+            let year = local_year(now_unix());
+            assert_ne!(GetTimeZoneInformation(live.as_mut_ptr()), TIME_ZONE_ID_INVALID);
+            assert_eq!(GetTimeZoneInformationForYear(year, std::ptr::null(), annual.as_mut_ptr()), TRUE);
+            assert_eq!(annual, live);
+        }
+    }
+
+    #[test]
+    fn dynamic_zone_enumeration_and_effective_years_are_atomic() {
+        unsafe {
+            let mut dynamic = [0xadu8; 434];
+            let zone = dynamic.as_mut_ptr().add(1);
+            let mut years = [0x55u8; 12];
+            let first = years.as_mut_ptr().add(1).cast::<u32>();
+            let last = years.as_mut_ptr().add(7).cast::<u32>();
+            assert_eq!(enum_dynamic_time_zone_information(0, std::ptr::null_mut()), err::ERROR_INVALID_PARAMETER);
+            assert_eq!(enum_dynamic_time_zone_information(u32::MAX, zone), err::ERROR_NO_MORE_ITEMS);
+            assert_eq!(dynamic, [0xad; 434]);
+            // Unterminated TimeZoneKeyName, and null output.
+            assert_eq!(GetDynamicTimeZoneInformationEffectiveYears(zone, first, last), err::ERROR_INVALID_PARAMETER);
+            assert_eq!(GetDynamicTimeZoneInformationEffectiveYears(zone, first, std::ptr::null_mut()), err::ERROR_INVALID_PARAMETER);
+            assert_eq!(GetDynamicTimeZoneInformationEffectiveYears(std::ptr::null(), first, last), err::ERROR_INVALID_PARAMETER);
+            let key = zone.add(172).cast::<u16>();
+            for invalid in [0xd800, b'/' as u16, b'\\' as u16] {
+                key.write_unaligned(invalid);
+                key.add(1).write_unaligned(0);
+                assert_eq!(GetDynamicTimeZoneInformationEffectiveYears(zone, first, last), err::ERROR_INVALID_PARAMETER);
+            }
+            assert_eq!(years, [0x55; 12]);
+
+            let mut found = false;
+            for index in 0..256 {
+                let status = enum_dynamic_time_zone_information(index, zone);
+                if status == err::ERROR_NO_MORE_ITEMS { break; }
+                assert_eq!(status, err::ERROR_SUCCESS);
+                if zone_key(zone).unwrap() == "Pacific Standard Time" {
+                    found = true;
+                    break;
+                }
+            }
+            assert!(found);
+            assert_eq!((dynamic[0], dynamic[433]), (0xad, 0xad));
+            assert_eq!(zone.add(428).read(), 0);
+            let (bias, standard, _, _, daylight, _, _) = read_tzi_fields(zone);
+            assert_eq!((bias, standard.as_str(), daylight.as_str()), (480, "Pacific Standard Time", "Pacific Daylight Time"));
+            crate::teb::set_last_error(0x1234);
+            assert_eq!(GetDynamicTimeZoneInformationEffectiveYears(zone, first, last), err::ERROR_SUCCESS);
+            assert_eq!((first.read_unaligned(), last.read_unaligned()), (2000, 2007));
+            assert_eq!((years[0], years[5], years[6], years[11]), (0x55, 0x55, 0x55, 0x55));
+            let saved = years;
+            for key in ["UTC", "Unknown Time Zone"] {
+                let name = crate::strings::to_wide_z(key);
+                std::ptr::copy_nonoverlapping(name.as_ptr().cast::<u8>(), zone.add(172), name.len() * 2);
+                assert_eq!(GetDynamicTimeZoneInformationEffectiveYears(zone, first, last), err::ERROR_FILE_NOT_FOUND);
+                assert_eq!(years, saved);
+            }
+            assert_eq!(crate::teb::last_error(), 0x1234);
+        }
+    }
+
+    #[test]
+    fn windows_names_require_a_matching_registry_key_bias_and_transition_dates() {
+        let key = "Pacific Standard Time";
+        let named = zones::for_year(key, 2024, false).unwrap();
+        let mut host = ZoneInfo {
+            standard_name: [0; 32],
+            daylight_name: [0; 32],
+            ..named
+        };
+        let mapped = host.with_windows_names(key, 2024).unwrap();
+        assert_eq!(mapped.standard_name, named.standard_name);
+        assert_eq!(mapped.daylight_name, named.daylight_name);
+        assert!(host.with_windows_names("Missing zone", 2024).is_none());
+        assert!(host.with_windows_names(key, 2006).is_none());
+        host.bias += 1;
+        assert!(host.with_windows_names(key, 2024).is_none());
+        host.bias = named.bias;
+        host.daylight_date.wHour += 1;
+        assert!(host.with_windows_names(key, 2024).is_none());
+    }
+
+    #[test]
+    fn named_time_zone_years_clamp_to_the_registry_range_and_use_the_selected_rule() {
+        unsafe {
+            let mut dynamic = [0u8; 434];
+            let zone = dynamic.as_mut_ptr().add(1);
+            let mut info = [0xa5u8; 174];
+            let out = info.as_mut_ptr().add(1);
+            let set_name = |name| {
+                let key = crate::strings::to_wide_z(name);
+                std::ptr::copy_nonoverlapping(key.as_ptr().cast::<u8>(), zone.add(172), key.len() * 2);
+            };
+            set_name("PACIFIC STANDARD TIME");
+            for (year, standard_month, daylight_month, local_hour) in [
+                (1999, 10, 4, 4), (2006, 10, 4, 4), (2007, 11, 3, 5), (2024, 11, 3, 5),
+            ] {
+                assert_eq!(GetTimeZoneInformationForYear(year, zone, out), TRUE);
+                let tzi = out.cast::<ZoneInfo>().read_unaligned();
+                assert_eq!((tzi.standard_date.wMonth, tzi.daylight_date.wMonth), (standard_month, daylight_month));
+                let mut date = SYSTEMTIME { wYear: year, wMonth: 3, wDay: 24, wHour: 12, ..Default::default() };
+                let ptr = &mut date as *mut SYSTEMTIME;
+                assert_eq!(SystemTimeToTzSpecificLocalTimeEx(zone, ptr, ptr), TRUE);
+                assert_eq!(date.wHour, local_hour);
+                assert_eq!(TzSpecificLocalTimeToSystemTimeEx(zone, ptr, ptr), TRUE);
+                assert_eq!(date.wHour, 12);
+            }
+            zone.add(428).write(1);
+            assert_eq!(GetTimeZoneInformationForYear(2006, zone, out), TRUE);
+            assert_eq!(out.cast::<ZoneInfo>().read_unaligned().daylight_date.wMonth, 3);
+
+            // Wine dlls/kernel32/tests/time.c covers this year-specific gap in DST.
+            zone.add(428).write(0);
+            set_name("Easter Island Standard Time");
+            for (year, bias, standard_month, daylight_month) in [
+                (2014, 360, 4, 9), (2015, 300, 0, 0), (2016, 360, 5, 8),
+            ] {
+                assert_eq!(GetTimeZoneInformationForYear(year, zone, out), TRUE);
+                let tzi = out.cast::<ZoneInfo>().read_unaligned();
+                assert_eq!((tzi.bias, tzi.standard_date.wMonth, tzi.daylight_date.wMonth), (bias, standard_month, daylight_month));
+            }
+            assert_eq!((info[0], info[173]), (0xa5, 0xa5));
         }
     }
 
@@ -1476,6 +2035,24 @@ mod tests {
                 assert_eq!(st_tuple(sd), (0, 0, 0, 0, 0, 0, 0, 0));
                 assert_eq!(st_tuple(dd), (0, 0, 0, 0, 0, 0, 0, 0));
             }
+        }
+    }
+
+    #[test]
+    fn thread_times_use_the_threads_own_creation_timestamp_and_allow_optional_outputs() {
+        unsafe {
+            let thread = crate::handles::CURRENT_THREAD;
+            let obj = crate::thread::ensure_current_thread_object();
+            let mut bytes = [0xceu8; 10];
+            let created = bytes.as_mut_ptr().add(1).cast::<FILETIME>();
+            let null = std::ptr::null_mut();
+            assert_eq!(GetThreadTimes(thread, created, null, null, null), TRUE);
+            assert_eq!(created.read_unaligned().to_u64(), obj.creation_time.load(Ordering::Relaxed));
+            assert_eq!((bytes[0], bytes[9]), (0xce, 0xce));
+            assert_eq!(QueryThreadCycleTime(thread, std::ptr::null_mut()), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+            assert_eq!(QueryThreadCycleTime(thread, created.cast()), TRUE);
+            assert_eq!((bytes[0], bytes[9]), (0xce, 0xce));
         }
     }
 

@@ -11,11 +11,19 @@ const UNDNAME_NO_LEADING_UNDERSCORES: u32 = 0x0001;
 const UNDNAME_NO_MS_KEYWORDS: u32 = 0x0002;
 const UNDNAME_NO_FUNCTION_RETURNS: u32 = 0x0004;
 const UNDNAME_NO_ALLOCATION_LANGUAGE: u32 = 0x0010;
+// Member qualifiers, operator names, arrays and templates adapted from Wine 12.0-rc2
+// dlls/msvcrt/undname.c, Copyright 2000 Jon Griffiths, 2004 Eric Pouech.
+// LGPL-2.1-or-later.
+const UNDNAME_NO_THISTYPE: u32 = 0x0060;
 const UNDNAME_NO_ACCESS_SPECIFIERS: u32 = 0x0080;
 const UNDNAME_NO_MEMBER_TYPE: u32 = 0x0200;
 const UNDNAME_NAME_ONLY: u32 = 0x1000;
 const UNDNAME_TYPE_ONLY: u32 = 0x2000;
 const UNDNAME_NO_ECSU: u32 = 0x8000;
+// IDiaSymbol::get_undecoratedNameEx and MSVC 14.16 undname.cxx.
+// These options require the extended entry's 32-bit flags argument.
+const UNDNAME_NO_IDENT_CHAR_CHECK: u32 = 0x10000;
+const UNDNAME_NO_PTR64: u32 = 0x20000;
 
 const MAX_DEPTH: usize = 64;
 const MAX_OUT: usize = 65_536;
@@ -37,6 +45,14 @@ enum SpecialKind {
     Normal,
     CtorOrDtor,
     Conversion,
+    VbaseDestructor,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NameContext {
+    Standalone,
+    Symbol,
+    Class,
 }
 
 #[derive(Clone)]
@@ -84,7 +100,10 @@ struct Parser<'a> {
     flags: u32,
     depth: usize,
     budget: usize,
+    // A nested scope restores the insertion index while existing numeric
+    // references can still address the highest slot populated so far.
     names: Vec<String>,
+    next_name: usize,
     types: Vec<TypeRepr>,
 }
 
@@ -97,6 +116,7 @@ impl<'a> Parser<'a> {
             depth: 0,
             budget: MAX_OUT,
             names: Vec::new(),
+            next_name: 0,
             types: Vec::new(),
         }
     }
@@ -145,9 +165,15 @@ impl<'a> Parser<'a> {
     }
 
     fn push_name_ref(&mut self, name: &str) -> Option<()> {
-        if self.names.len() < 10 {
+        if self.next_name < 10 {
             self.charge(name.len())?;
-            self.names.push(name.to_string());
+            if let Some(slot) = self.names.get_mut(self.next_name) {
+                slot.clear();
+                slot.push_str(name);
+            } else {
+                self.names.push(name.to_string());
+            }
+            self.next_name += 1;
         }
         Some(())
     }
@@ -160,13 +186,13 @@ impl<'a> Parser<'a> {
         Some(())
     }
 
-    fn kw(&self, s: &str) -> String {
+    fn kw(&self, s: &'static str) -> &'static str {
         if (self.flags & UNDNAME_NO_MS_KEYWORDS) != 0 {
-            String::new()
+            ""
         } else if (self.flags & UNDNAME_NO_LEADING_UNDERSCORES) != 0 {
-            s.trim_start_matches('_').to_string()
+            s.trim_start_matches('_')
         } else {
-            s.to_string()
+            s
         }
     }
 
@@ -182,6 +208,15 @@ impl<'a> Parser<'a> {
         while let Some(b) = self.peek() {
             if b == b'@' {
                 break;
+            }
+            // Match Wine's literal ASCII identifier grammar. Keep modern
+            // non-ASCII identifiers when the whole spelling is valid UTF-8.
+            if self.flags & UNDNAME_NO_IDENT_CHAR_CHECK == 0
+                && b.is_ascii()
+                && !b.is_ascii_alphanumeric()
+                && !matches!(b, b'_' | b'$' | b'<' | b'>')
+            {
+                return None;
             }
             self.pos += 1;
         }
@@ -225,13 +260,75 @@ impl<'a> Parser<'a> {
         Some((neg, mag))
     }
 
-    fn parse_template_name(&mut self) -> Option<String> {
+    // MSVC encodes an array as Y, a rank, each extent and an element
+    // type. Check the minimum space for every extent before looping.
+    fn array_dimensions(&mut self) -> Option<String> {
+        let (negative, rank) = self.parse_signed_number()?;
+        let rank = usize::try_from(rank).ok()?;
+        if negative || rank == 0 || rank >= self.src.len() - self.pos || rank > self.budget / 3 {
+            return None;
+        }
+        let mut bounds = String::new();
+        for _ in 0..rank {
+            let (negative, size) = self.parse_signed_number()?;
+            if negative {
+                return None;
+            }
+            let size = size.to_string();
+            self.charge(size.len() + 2)?;
+            bounds.push('[');
+            bounds.push_str(&size);
+            bounds.push(']');
+        }
+        Some(bounds)
+    }
+
+    fn array_indirection(&mut self, cv: u8, operator: &str) -> Option<TypeRepr> {
+        let bounds = self.array_dimensions()?;
+        let mut element = self.parse_type_with_cv(false, 0)?;
+        self.charge(
+            element
+                .byte_len()
+                .checked_add(bounds.len())?
+                .checked_add(operator.len())?
+                .checked_add(24)?,
+        )?;
+        if element.suffix.is_empty() {
+            element.prefix.push(' ');
+        } else if element.suffix.starts_with(")(") && element.prefix.ends_with(" *") {
+            // In an array of function pointers the inner star touches the
+            // calling convention, as in "__cdecl*(* p)[4]".
+            element.prefix.remove(element.prefix.len() - 2);
+        }
+        element.prefix.push('(');
+        let qualifier = format_cv(cv);
+        if !qualifier.is_empty() {
+            element.prefix.push_str(qualifier);
+            element.prefix.push(' ');
+        }
+        element.prefix.push_str(operator);
+        element.suffix = format!("){bounds}{}", element.suffix);
+        Some(element)
+    }
+
+    fn parse_template_name(&mut self, context: NameContext) -> Option<(String, SpecialKind)> {
         self.enter()?;
         // Template names start a fresh name/type back-reference scope in MSVC mangling.
         let saved_names = std::mem::take(&mut self.names);
+        let saved_index = std::mem::take(&mut self.next_name);
         let saved_types = std::mem::take(&mut self.types);
         let res = (|| {
-            let base = self.parse_simple_ident()?;
+            let (base, kind) = if context == NameContext::Symbol && self.peek() == Some(b'?') {
+                let (name, kind) = self.parse_special_name()?;
+                if kind == SpecialKind::VbaseDestructor
+                    || (kind == SpecialKind::Normal && !name.starts_with("operator"))
+                {
+                    return None;
+                }
+                (name, kind)
+            } else {
+                (self.parse_simple_ident()?, SpecialKind::Normal)
+            };
             let mut args = Vec::new();
             let mut closed = false;
             while let Some(b) = self.peek() {
@@ -240,7 +337,21 @@ impl<'a> Parser<'a> {
                     closed = true;
                     break;
                 }
-                if b == b'$' {
+                // An empty variadic argument pack contributes no comma.
+                if self.src[self.pos..].starts_with(b"$$V") {
+                    self.pos += 3;
+                    continue;
+                }
+                if b == b'?' || (b == b'$' && self.peek_at(1) == Some(b'D')) {
+                    // The '?' form has a literal separator before the number.
+                    self.pos += if b == b'?' { 1 } else { 2 };
+                    let (neg, mag) = self.parse_signed_number()?;
+                    let dash = if b == b'?' { "-" } else { "" };
+                    let sign = if neg { "-" } else { "" };
+                    let arg = format!("`template-parameter{dash}{sign}{mag}'");
+                    self.charge(arg.len())?;
+                    args.push(arg);
+                } else if b == b'$' && self.peek_at(1) != Some(b'$') {
                     self.pos += 1;
                     match self.bump()? {
                         b'0' => {
@@ -268,7 +379,7 @@ impl<'a> Parser<'a> {
                     return None;
                 }
             }
-            if !closed {
+            if !closed && context != NameContext::Standalone {
                 return None;
             }
             let mut total = base.len().checked_add(3)?;
@@ -277,18 +388,25 @@ impl<'a> Parser<'a> {
             }
             self.charge(total)?;
             let joined = args.join(",");
-            if joined.ends_with('>') {
-                Some(format!("{base}<{joined} >"))
+            let space = if joined.ends_with('>') { " " } else { "" };
+            let name = if kind == SpecialKind::Conversion {
+                format!("operator<{joined}{space}> {{conv}}")
             } else {
-                Some(format!("{base}<{joined}>"))
-            }
+                format!("{base}<{joined}{space}>")
+            };
+            Some((name, kind))
         })();
         self.names = saved_names;
+        self.next_name = saved_index;
         self.types = saved_types;
         self.leave();
-        let s = res?;
-        self.push_name_ref(&s)?;
-        Some(s)
+        let (name, kind) = res?;
+        // Function template-ids are absent from subsequent name back-references.
+        // Class templates do occupy a slot, including the enclosing class.
+        if context == NameContext::Class {
+            self.push_name_ref(&name)?;
+        }
+        Some((name, kind))
     }
 
     fn parse_special_name(&mut self) -> Option<(String, SpecialKind)> {
@@ -347,6 +465,7 @@ impl<'a> Parser<'a> {
                     b'9' => ("`vcall'", SpecialKind::Normal),
                     b'A' => ("`typeof'", SpecialKind::Normal),
                     b'B' => ("`local static guard'", SpecialKind::Normal),
+                    b'D' => ("`vbase destructor'", SpecialKind::VbaseDestructor),
                     b'E' => ("`vector deleting destructor'", SpecialKind::Normal),
                     b'F' => ("`default constructor closure'", SpecialKind::Normal),
                     b'G' => ("`scalar deleting destructor'", SpecialKind::Normal),
@@ -354,6 +473,11 @@ impl<'a> Parser<'a> {
                     b'I' => ("`vector destructor iterator'", SpecialKind::Normal),
                     b'U' => ("operator new[]", SpecialKind::Normal),
                     b'V' => ("operator delete[]", SpecialKind::Normal),
+                    b'_' if self.eat(b'K') => {
+                        let literal = self.parse_simple_ident()?;
+                        self.charge(literal.len().checked_add(12)?)?;
+                        return Some((format!("operator \"\" {literal}"), SpecialKind::Normal));
+                    }
                     b'R' => {
                         let r = self.bump()?;
                         match r {
@@ -365,7 +489,22 @@ impl<'a> Parser<'a> {
                                     SpecialKind::Normal,
                                 ));
                             }
-                            b'1' => ("`RTTI Base Class Descriptor'", SpecialKind::Normal),
+                            b'1' => {
+                                // The base descriptor encodes a PMD and attributes
+                                // before its class, even in name-only mode.
+                                let member = self.diagnostic_number()?;
+                                let vbptr = self.diagnostic_number()?;
+                                let vbslot = self.diagnostic_number()?;
+                                let attributes = self.diagnostic_number()?;
+                                if self.peek()? == b'@' {
+                                    return None;
+                                }
+                                self.charge(48)?;
+                                return Some((
+                                    format!("`RTTI Base Class Descriptor at ({member},{vbptr},{vbslot},{attributes})'"),
+                                    SpecialKind::Normal,
+                                ));
+                            }
                             b'2' => ("`RTTI Base Class Array'", SpecialKind::Normal),
                             b'3' => ("`RTTI Class Hierarchy Descriptor'", SpecialKind::Normal),
                             b'4' => ("`RTTI Complete Object Locator'", SpecialKind::Normal),
@@ -380,10 +519,10 @@ impl<'a> Parser<'a> {
         Some((s.to_string(), kind))
     }
 
-    fn parse_unqualified_name(&mut self) -> Option<(String, SpecialKind)> {
+    fn parse_unqualified_name(&mut self, context: NameContext) -> Option<(String, SpecialKind)> {
         if self.peek() == Some(b'?') && self.peek_at(1) == Some(b'$') {
             self.pos += 2;
-            return Some((self.parse_template_name()?, SpecialKind::Normal));
+            return self.parse_template_name(context);
         }
         if self.peek() == Some(b'?') {
             return self.parse_special_name();
@@ -400,7 +539,7 @@ impl<'a> Parser<'a> {
             }
             if b == b'?' && self.peek_at(1) == Some(b'$') {
                 self.pos += 2;
-                scopes.push(self.parse_template_name()?);
+                scopes.push(self.parse_template_name(NameContext::Class)?.0);
             } else if b == b'?' && self.peek_at(1) == Some(b'A') {
                 // Anonymous namespace: `?A0x...@`
                 let mut closed = false;
@@ -416,9 +555,25 @@ impl<'a> Parser<'a> {
                 self.charge(21)?;
                 scopes.push("`anonymous namespace'".to_string());
             } else if b == b'?' {
-                // Local function scope or numbered scope (`?1?func@...`)
                 self.pos += 1;
-                let _ = self.parse_signed_number()?;
+                if self.peek() == Some(b'?') {
+                    // A local class encodes its enclosing function, including
+                    // its complete signature. The nested symbol may refer to
+                    // outer names without consuming their insertion slots.
+                    self.enter()?;
+                    let before = self.next_name;
+                    let enclosing = self.parse_symbol_or_raw();
+                    self.next_name = before;
+                    self.leave();
+                    let enclosing = enclosing?;
+                    self.charge(enclosing.len().checked_add(2)?)?;
+                    scopes.push(format!("`{enclosing}'"));
+                } else {
+                    let (negative, ordinal) = self.parse_signed_number()?;
+                    self.charge(23)?;
+                    let sign = if negative { "-" } else { "" };
+                    scopes.push(format!("`{sign}{ordinal}'"));
+                }
             } else {
                 scopes.push(self.parse_simple_ident()?);
             }
@@ -429,18 +584,19 @@ impl<'a> Parser<'a> {
         None
     }
 
-    fn parse_qualified_name(&mut self) -> Option<(String, SpecialKind)> {
-        let (unqual, kind) = self.parse_unqualified_name()?;
+    fn parse_qualified_name(&mut self, context: NameContext) -> Option<(String, SpecialKind)> {
+        let (unqual, kind) = self.parse_unqualified_name(context)?;
         let mut scopes = self.parse_scope_chain()?;
         scopes.reverse();
         let leaf = if kind == SpecialKind::CtorOrDtor {
-            let class_name = scopes.last()?.as_str();
-            let base = class_name.split('<').next().unwrap_or(class_name);
-            if unqual == "{ctor}" {
-                base.to_string()
+            let base = scopes.last()?.as_str();
+            let (prefix, args) = if let Some(args) = unqual.strip_prefix("{ctor}") {
+                ("", args)
             } else {
-                format!("~{base}")
-            }
+                ("~", unqual.strip_prefix("{dtor}")?)
+            };
+            self.charge(base.len().checked_add(args.len())?.checked_add(1)?)?;
+            format!("{prefix}{base}{args}")
         } else {
             unqual
         };
@@ -469,6 +625,246 @@ impl<'a> Parser<'a> {
 
     fn parse_cv(&mut self) -> Option<&'static str> {
         Some(format_cv(self.parse_cv_bits()?))
+    }
+
+    // Extensions can occur on both sides of an indirection. E and I are
+    // rendered in source order after the operator. F goes before it.
+    fn pointer_extensions(&mut self) -> Option<(&'static str, String)> {
+        let mut left = "";
+        let mut right = String::new();
+        let mut seen = 0;
+        while let Some(code @ (b'E' | b'F' | b'I')) = self.peek() {
+            let bit = 1u8 << (code - b'E');
+            if seen & bit != 0 {
+                return None;
+            }
+            seen |= bit;
+            self.pos += 1;
+            let keyword = match code {
+                b'E' if self.flags & UNDNAME_NO_PTR64 != 0 => continue,
+                b'E' => self.kw("__ptr64"),
+                b'I' => self.kw("__restrict"),
+                _ => {
+                    left = self.kw("__unaligned");
+                    continue;
+                }
+            };
+            if !keyword.is_empty() {
+                self.charge(keyword.len() + 1)?;
+                if !right.is_empty() {
+                    right.push(' ');
+                }
+                right.push_str(keyword);
+            }
+        }
+        Some((left, right))
+    }
+
+    fn member_class(&mut self) -> Option<String> {
+        let (name, kind) = self.parse_qualified_name(NameContext::Class)?;
+        (kind == SpecialKind::Normal).then_some(name)
+    }
+
+    fn member_cv(&mut self) -> Option<(u8, Option<String>)> {
+        if let Some(code @ b'Q'..=b'T') = self.peek() {
+            self.pos += 1;
+            // Q through T encode the same const/volatile bits as A through D.
+            Some((code - b'Q', Some(self.member_class()?)))
+        } else {
+            Some((self.parse_cv_bits()?, None))
+        }
+    }
+
+    fn method_qualifier(&mut self, explicit_this: bool) -> Option<String> {
+        let (unaligned, right) = self.pointer_extensions()?;
+        // MSVC 14.16 undname.cxx, getExtendedDataIndirectType. The
+        // implicit this pointer consumes its managed marker silently.
+        let managed = self.src[self.pos..].starts_with(b"$A");
+        if managed {
+            self.pos += 2;
+        }
+        let reference = if self.eat(b'G') {
+            "&"
+        } else if self.eat(b'H') {
+            "&&"
+        } else {
+            ""
+        };
+        let cv = self.parse_cv()?;
+        self.charge(52)?;
+        if !explicit_this
+            && !managed
+            && reference.is_empty()
+            && unaligned.is_empty()
+            && (right.is_empty() || right == self.kw("__ptr64"))
+        {
+            // Preserve the existing direct method spelling for plain CV.
+            return Some(if cv.is_empty() {
+                String::new()
+            } else {
+                format!(" {cv}")
+            });
+        }
+        let mut qualifier = cv.to_string();
+        if !unaligned.is_empty() {
+            if !qualifier.is_empty() {
+                qualifier.push(' ');
+            }
+            qualifier.push_str(unaligned);
+        }
+        if !qualifier.is_empty() || !right.is_empty() {
+            qualifier.push(' ');
+        }
+        // Wine UCRT joins __ptr64 and the reference suffix directly.
+        qualifier.push_str(&right);
+        if !reference.is_empty() {
+            qualifier.push_str(reference);
+            qualifier.push(' ');
+        }
+        Some(qualifier)
+    }
+
+    // $$A6 encodes the function itself, e.g. std::function<void()>.
+    // A calling convention within a type survives NO_ALLOCATION_LANGUAGE.
+    fn function_type(&mut self) -> Option<TypeRepr> {
+        let convention = self.parse_calling_conv()?;
+        let cc = self.kw(convention);
+        let ret = self.parse_type(false)?;
+        let params = self.parse_param_list(true)?;
+        self.charge(
+            ret.len()
+                .checked_add(cc.len())?
+                .checked_add(params.len())?
+                .checked_add(3)?,
+        )?;
+        Some(TypeRepr::plain(format!("{ret} {cc}({params})"), 0))
+    }
+
+    fn function_pointer(&mut self, cv: u8) -> Option<TypeRepr> {
+        let (class, qualifier) = match self.bump()? {
+            b'8' => (self.member_class()?, self.method_qualifier(true)?),
+            b'6' => (String::new(), String::new()),
+            _ => return None,
+        };
+        let cc = self.parse_calling_conv()?;
+        let ret = self.parse_type_with_cv(false, 0)?;
+        let params = self.parse_param_list(false)?;
+        let cc = if self.flags & UNDNAME_NO_ALLOCATION_LANGUAGE == 0 {
+            self.kw(cc)
+        } else {
+            ""
+        };
+        let ptr_cv = format_cv(cv);
+        self.charge(
+            ret.byte_len()
+                .checked_add(cc.len())?
+                .checked_add(params.len())?
+                .checked_add(ptr_cv.len())?
+                .checked_add(class.len())?
+                .checked_add(qualifier.len())?
+                .checked_add(12)?,
+        )?;
+        let mut prefix = ret.prefix;
+        if ret.suffix.is_empty() {
+            prefix.push(' ');
+        }
+        prefix.push('(');
+        if !cc.is_empty() {
+            prefix.push_str(cc);
+            prefix.push(' ');
+        }
+        if !class.is_empty() {
+            prefix.push_str(&class);
+            prefix.push_str("::");
+        }
+        prefix.push('*');
+        if !ptr_cv.is_empty() {
+            if class.is_empty() {
+                prefix.push(' ');
+            }
+            prefix.push_str(ptr_cv);
+        }
+        let suffix = format!(")({params}){qualifier}{}", ret.suffix);
+        Some(TypeRepr { prefix, suffix, cv })
+    }
+
+    fn indirection(
+        &mut self,
+        operator: &str,
+        own_cv: u8,
+        outer_cv: u8,
+        in_args: bool,
+    ) -> Option<TypeRepr> {
+        let (unaligned, right) = self.pointer_extensions()?;
+        let managed = self.src[self.pos..].starts_with(b"$A");
+        let operator = if managed {
+            self.pos += 2;
+            match operator {
+                "*" => "^",
+                "&" => "%",
+                _ => return None,
+            }
+        } else {
+            operator
+        };
+        let (pointee_cv, class) = self.member_cv()?;
+        if class.is_some() && operator != "*" {
+            return None;
+        }
+        // Member data symbols repeat their storage qualifiers after the type.
+        let cv = if class.is_some() && !in_args {
+            outer_cv
+        } else {
+            own_cv | outer_cv
+        };
+        let class = class.as_deref().unwrap_or("");
+        self.charge(
+            class
+                .len()
+                .checked_add(unaligned.len())?
+                .checked_add(right.len())?
+                .checked_add(24)?,
+        )?;
+        let mut declarator = String::new();
+        if !unaligned.is_empty() {
+            declarator.push_str(unaligned);
+            declarator.push(' ');
+        }
+        if !class.is_empty() {
+            declarator.push_str(class);
+            declarator.push_str("::");
+        }
+        declarator.push_str(operator);
+        if !right.is_empty() {
+            declarator.push(' ');
+            declarator.push_str(&right);
+        }
+        if cv != 0 {
+            declarator.push(' ');
+            declarator.push_str(format_cv(cv));
+        }
+
+        let mut target = if self.eat(b'Y') {
+            self.array_indirection(pointee_cv, &declarator)?
+        } else {
+            let mut target = self.parse_type_with_cv(false, pointee_cv)?;
+            self.charge(
+                target
+                    .byte_len()
+                    .checked_add(declarator.len())?
+                    .checked_add(1)?,
+            )?;
+            if !declarator.starts_with('*')
+                || target.suffix.is_empty()
+                || !target.prefix.ends_with('*')
+            {
+                target.prefix.push(' ');
+            }
+            target.prefix.push_str(&declarator);
+            target
+        };
+        target.cv = cv;
+        Some(target)
     }
 
     fn parse_calling_conv(&mut self) -> Option<&'static str> {
@@ -553,7 +949,10 @@ impl<'a> Parser<'a> {
                     b'I' => "unsigned __int32",
                     b'J' => "__int64",
                     b'K' => "unsigned __int64",
+                    b'L' => "__int128",
+                    b'M' => "unsigned __int128",
                     b'N' => "bool",
+                    b'Q' => "char8_t",
                     b'S' => "char16_t",
                     b'U' => "char32_t",
                     b'W' => "wchar_t",
@@ -578,7 +977,7 @@ impl<'a> Parser<'a> {
                     }
                     _ => unreachable!(),
                 };
-                let (qname, _) = self.parse_qualified_name()?;
+                let (qname, _) = self.parse_qualified_name(NameContext::Class)?;
                 let base = if (self.flags & UNDNAME_NO_ECSU) != 0 {
                     qname
                 } else {
@@ -601,81 +1000,20 @@ impl<'a> Parser<'a> {
                     b'S' => CV_CONST | CV_VOLATILE,
                     _ => 0,
                 };
-                // Reconcile the enclosing pointee qualifier with this pointer/ref's own qualifier
-                // so MSVC's redundant encoding (e.g. `PEBQEAH` for `int * const *`) emits each
-                // CV qualifier only once.
-                let combined_cv = own_cv | outer_cv;
-                let ptr_cv = format_cv(combined_cv);
-                let mut ptr64 = false;
-                while matches!(self.peek(), Some(b'E' | b'F' | b'I')) {
-                    if self.bump() == Some(b'E') {
-                        ptr64 = true;
-                    }
-                }
-                // Function pointer: `P6<cc><ret><args>@Z`
-                if !is_ref && self.peek() == Some(b'6') {
-                    self.pos += 1;
-                    let cc = self.parse_calling_conv()?;
-                    let ret = self.parse_type_with_cv(false, 0)?;
-                    let params = self.parse_param_list()?;
-                    let cc_str = if (self.flags & UNDNAME_NO_ALLOCATION_LANGUAGE) != 0 {
-                        String::new()
+                if !is_ref && matches!(self.peek(), Some(b'6' | b'8')) {
+                    let cv = if !record_backref && self.peek() == Some(b'8') {
+                        outer_cv
                     } else {
-                        let k = self.kw(cc);
-                        if k.is_empty() { String::new() } else { format!("{k} ") }
+                        own_cv | outer_cv
                     };
-                    self.charge(
-                        ret.byte_len()
-                            .checked_add(cc_str.len())?
-                            .checked_add(params.len())?
-                            .checked_add(ptr_cv.len())?
-                            .checked_add(12)?,
-                    )?;
-                    let mut prefix = ret.prefix;
-                    if ret.suffix.is_empty() {
-                        prefix.push(' ');
-                    }
-                    prefix.push('(');
-                    prefix.push_str(&cc_str);
-                    prefix.push('*');
-                    if !ptr_cv.is_empty() {
-                        prefix.push(' ');
-                        prefix.push_str(ptr_cv);
-                    }
-                    let suffix = if ret.suffix.is_empty() {
-                        format!(")({params})")
-                    } else {
-                        format!(")({params}){}", ret.suffix)
-                    };
-                    TypeRepr {
-                        prefix,
-                        suffix,
-                        cv: combined_cv,
-                    }
+                    self.function_pointer(cv)?
                 } else {
-                    let pointee_cv = self.parse_cv_bits()?;
-                    let mut target = self.parse_type_with_cv(false, pointee_cv)?;
-                    self.charge(target.byte_len().checked_add(32)?)?;
-                    if is_ref {
-                        target.prefix.push_str(" &");
-                    } else if !target.suffix.is_empty() && target.prefix.ends_with('*') {
-                        target.prefix.push('*');
-                    } else {
-                        target.prefix.push_str(" *");
-                    }
-                    if ptr64 {
-                        let k = self.kw("__ptr64");
-                        if !k.is_empty() {
-                            target.prefix.push(' ');
-                            target.prefix.push_str(&k);
-                        }
-                    }
-                    if !ptr_cv.is_empty() {
-                        target.prefix.push(' ');
-                        target.prefix.push_str(ptr_cv);
-                    }
-                    target.cv = combined_cv;
-                    target
+                    self.indirection(
+                        if is_ref { "&" } else { "*" },
+                        own_cv,
+                        outer_cv,
+                        record_backref,
+                    )?
                 }
             }
             b'?' => {
@@ -690,18 +1028,31 @@ impl<'a> Parser<'a> {
             b'$' => {
                 if self.eat(b'$') {
                     match self.bump()? {
-                        b'Q' => {
-                            // Rvalue reference `&&`
-                            while matches!(self.peek(), Some(b'E' | b'F' | b'I')) {
-                                self.pos += 1;
+                        b'A' if outer_cv == 0 && self.eat(b'6') => self.function_type()?,
+                        b'B' => {
+                            let bounds = if self.eat(b'Y') {
+                                Some(self.array_dimensions()?)
+                            } else {
+                                None
+                            };
+                            let mut element = self.parse_type_with_cv(false, outer_cv)?;
+                            if let Some(bounds) = bounds {
+                                self.charge(
+                                    element
+                                        .byte_len()
+                                        .checked_add(bounds.len())?
+                                        .checked_add(1)?,
+                                )?;
+                                element.prefix.push(' ');
+                                element.prefix.push_str(&bounds);
                             }
-                            let cv = self.parse_cv_bits()?;
-                            let mut inner = self.parse_type_with_cv(false, cv)?;
-                            self.charge(inner.byte_len().checked_add(4)?)?;
-                            inner.prefix.push_str(" &&");
-                            inner.cv = 0;
-                            inner
+                            element
                         }
+                        b'C' => {
+                            let cv = self.parse_cv_bits()?;
+                            self.parse_type_with_cv(false, cv | outer_cv)?
+                        }
+                        b'Q' => self.indirection("&&", 0, 0, record_backref)?,
                         b'T' => {
                             let cv = format_cv(outer_cv);
                             if cv.is_empty() {
@@ -728,10 +1079,12 @@ impl<'a> Parser<'a> {
         Some(ty)
     }
 
-    fn parse_param_list(&mut self) -> Option<String> {
+    fn parse_param_list(&mut self, require_z: bool) -> Option<String> {
         if self.peek() == Some(b'X') {
             self.pos += 1;
-            let _ = self.eat(b'Z');
+            if !self.eat(b'Z') && require_z {
+                return None;
+            }
             return Some("void".to_string());
         }
         let mut params = Vec::new();
@@ -739,14 +1092,12 @@ impl<'a> Parser<'a> {
         while let Some(b) = self.peek() {
             if b == b'@' {
                 self.pos += 1;
-                let _ = self.eat(b'Z');
                 closed = true;
                 break;
             }
             if b == b'Z' {
                 self.pos += 1;
                 params.push("...".to_string());
-                let _ = self.eat(b'Z');
                 closed = true;
                 break;
             }
@@ -755,7 +1106,7 @@ impl<'a> Parser<'a> {
                 return None;
             }
         }
-        if !closed {
+        if !closed || (!self.eat(b'Z') && require_z) {
             return None;
         }
         if params.is_empty() {
@@ -770,20 +1121,84 @@ impl<'a> Parser<'a> {
         }
     }
 
+    // Wine 12.0-rc2 dlls/msvcrt/undname.c get_number. Both compiler
+    // thunks and RTTI base descriptors encode signed displacements here.
+    fn diagnostic_number(&mut self) -> Option<String> {
+        // The encoded displacements have Win32 ULONG width, even on x64.
+        if self.peek() == Some(b'@') || self.src[self.pos..].starts_with(b"?@") {
+            return None;
+        }
+        let (negative, value) = self.parse_signed_number()?;
+        let value = u32::try_from(value).ok()?;
+        let sign = if negative { "-" } else { "" };
+        self.charge(11)?;
+        Some(format!("{sign}{value}"))
+    }
+
+    fn thunk_adjustment(&mut self, sc: u8, name: &mut String) -> Option<&'static str> {
+        let (access, kind, count) = match sc {
+            b'G' | b'H' => (0, "adjustor", 1),
+            b'O' | b'P' => (1, "adjustor", 1),
+            b'W' | b'X' => (2, "adjustor", 1),
+            b'$' => {
+                let extended = self.eat(b'R');
+                let access = match self.bump()? {
+                    b'0' | b'1' => 0,
+                    b'2' | b'3' => 1,
+                    b'4' | b'5' => 2,
+                    _ => return None,
+                };
+                if extended {
+                    (access, "vtordispex", 4)
+                } else {
+                    (access, "vtordisp", 2)
+                }
+            }
+            _ => return None,
+        };
+        self.charge(name.len().checked_add(64)?)?;
+        name.push('`');
+        name.push_str(kind);
+        name.push('{');
+        for index in 0..count {
+            if index != 0 {
+                name.push(',');
+            }
+            name.push_str(&self.diagnostic_number()?);
+        }
+        name.push_str("}' ");
+        Some(
+            [
+                "[thunk]:private: ",
+                "[thunk]:protected: ",
+                "[thunk]:public: ",
+            ][access],
+        )
+    }
+
     fn parse_symbol_or_raw(&mut self) -> Option<String> {
         if !self.eat(b'?') {
             return None;
         }
-        let (mut qname, kind) = self.parse_qualified_name()?;
-        if (self.flags & UNDNAME_NAME_ONLY) != 0 && kind != SpecialKind::Conversion {
+        if self.eat(b'$') {
+            // A standalone template-id can end immediately after its arguments.
+            return self
+                .parse_template_name(NameContext::Standalone)
+                .map(|(name, _)| name);
+        }
+        let operator_template = self.src[self.pos..].starts_with(b"?$?");
+        let (mut qname, kind) = self.parse_qualified_name(NameContext::Symbol)?;
+        let name_only = self.flags & UNDNAME_NAME_ONLY != 0;
+        // A nested symbol must consume its full encoding even in name-only mode.
+        if name_only && self.depth == 0 && kind != SpecialKind::Conversion {
             return Some(qname);
         }
         let Some(sc) = self.bump() else {
             return if kind == SpecialKind::Conversion { None } else { Some(qname) };
         };
-        // Data members / globals (`0`..`3`) and special tables (`6`, `7`)
+        // Data members / globals (`0`..`5`) and special tables (`6`, `7`)
         match sc {
-            b'0' | b'1' | b'2' | b'3' => {
+            b'0'..=b'5' => {
                 let (access, is_static) = match sc {
                     b'0' => ("private: ", true),
                     b'1' => ("protected: ", true),
@@ -791,17 +1206,27 @@ impl<'a> Parser<'a> {
                     _ => ("", false),
                 };
                 let ty = self.parse_type_with_cv(false, 0)?;
-                // Skip optional x64/MS extended storage qualifiers (`E` __ptr64, `F` __unaligned, `I` __restrict)
-                // before the trailing storage CV qualifier (`A`/`B`/`C`/`D`).
-                while matches!(self.peek(), Some(b'E' | b'F' | b'I')) {
-                    self.pos += 1;
-                }
-                let storage_cv = if self.peek().is_some() {
-                    self.parse_cv_bits()?
+                let (unaligned, right) = self.pointer_extensions()?;
+                let (storage_cv, member) = if self.peek().is_some() {
+                    self.member_cv()?
                 } else {
-                    0
+                    (0, None)
                 };
-                let cv = format_cv(storage_cv & !ty.cv);
+                if name_only {
+                    return Some(qname);
+                }
+                let mut cv = format_cv(storage_cv & !ty.cv).to_string();
+                if member.is_some() {
+                    // The trailing class is a storage marker, not part of the name.
+                    for qualifier in [unaligned, &right] {
+                        if !qualifier.is_empty() {
+                            if !cv.is_empty() {
+                                cv.push(' ');
+                            }
+                            cv.push_str(qualifier);
+                        }
+                    }
+                }
                 self.charge(
                     access
                         .len()
@@ -821,7 +1246,7 @@ impl<'a> Parser<'a> {
                 out.push_str(&ty.prefix);
                 if !cv.is_empty() {
                     out.push(' ');
-                    out.push_str(cv);
+                    out.push_str(&cv);
                 }
                 out.push(' ');
                 out.push_str(&qname);
@@ -829,8 +1254,17 @@ impl<'a> Parser<'a> {
                 return Some(out);
             }
             b'6' | b'7' => {
-                let cv = self.parse_cv().unwrap_or("");
-                if cv.is_empty() {
+                let cv = self.parse_cv()?;
+                // Multiple inheritance produces a separate vftable/vbtable
+                // for each participating base subobject.
+                if self.peek().is_some_and(|ch| ch != b'@') {
+                    let class = self.member_class()?;
+                    if !name_only {
+                        self.charge(qname.len().checked_add(class.len())?.checked_add(8)?)?;
+                        qname = format!("{qname}{{for `{class}'}}");
+                    }
+                }
+                if name_only || cv.is_empty() {
                     return Some(qname);
                 }
                 self.charge(cv.len().checked_add(qname.len())?.checked_add(1)?)?;
@@ -839,8 +1273,34 @@ impl<'a> Parser<'a> {
             _ => {}
         }
 
+        if sc == b'$' && self.eat(b'B') {
+            // A vcall thunk has neither a return type nor an argument list.
+            let slot = self.diagnostic_number()?;
+            if !self.eat(b'A') {
+                return None;
+            }
+            let convention = self.parse_calling_conv()?;
+            let cc = self.kw(convention);
+            self.charge(qname.len().checked_add(64)?)?;
+            let mut out = String::new();
+            if !name_only && self.flags & UNDNAME_NO_ACCESS_SPECIFIERS == 0 {
+                out.push_str("[thunk]: ");
+            }
+            if !name_only && self.flags & UNDNAME_NO_ALLOCATION_LANGUAGE == 0 && !cc.is_empty() {
+                out.push_str(cc);
+                out.push(' ');
+            }
+            out.push_str(&qname);
+            out.push('{');
+            out.push_str(&slot);
+            out.push_str(",{flat}}' }'");
+            return Some(out);
+        }
+
         // Functions and methods.
+        let thunk = matches!(sc, b'G' | b'H' | b'O' | b'P' | b'W' | b'X' | b'$');
         let (access, is_static, is_virtual, is_member) = match sc {
+            _ if thunk => (self.thunk_adjustment(sc, &mut qname)?, false, true, true),
             b'A' | b'B' => ("private: ", false, false, true),
             b'C' | b'D' => ("private: ", true, false, true),
             b'E' | b'F' => ("private: ", false, true, true),
@@ -854,11 +1314,12 @@ impl<'a> Parser<'a> {
             _ => return Some(qname),
         };
 
-        let mut this_cv = "";
-        if is_member && !is_static {
-            let _ = self.eat(b'E'); // __ptr64 `this`
-            this_cv = self.parse_cv()?;
-        }
+        let this_qualifier = if is_member && !is_static {
+            let explicit = operator_template || thunk || kind == SpecialKind::VbaseDestructor;
+            self.method_qualifier(explicit)?
+        } else {
+            String::new()
+        };
         let cc = self.parse_calling_conv()?;
         let ret = if kind == SpecialKind::CtorOrDtor {
             let _ = self.eat(b'@');
@@ -869,12 +1330,16 @@ impl<'a> Parser<'a> {
         if kind == SpecialKind::Conversion {
             let target = ret.as_ref()?.render();
             self.charge(qname.len().checked_add(target.len())?)?;
-            qname = qname.replace("{conv}", &target);
-            if (self.flags & UNDNAME_NAME_ONLY) != 0 {
+            qname.truncate(qname.strip_suffix("{conv}")?.len());
+            qname.push_str(&target);
+            if name_only && self.depth == 0 {
                 return Some(qname);
             }
         }
-        let params = self.parse_param_list()?;
+        let params = self.parse_param_list(false)?;
+        if name_only {
+            return Some(qname);
+        }
 
         self.charge(
             qname
@@ -895,7 +1360,9 @@ impl<'a> Parser<'a> {
                 out.push_str("virtual ");
             }
         }
-        let ret_suffix = if (self.flags & UNDNAME_NO_FUNCTION_RETURNS) == 0 {
+        let ret_suffix = if (self.flags & UNDNAME_NO_FUNCTION_RETURNS) == 0
+            && !(operator_template && kind == SpecialKind::Conversion)
+        {
             if let Some(r) = ret {
                 out.push_str(&r.prefix);
                 out.push(' ');
@@ -909,7 +1376,7 @@ impl<'a> Parser<'a> {
         if (self.flags & UNDNAME_NO_ALLOCATION_LANGUAGE) == 0 {
             let k = self.kw(cc);
             if !k.is_empty() {
-                out.push_str(&k);
+                out.push_str(k);
                 out.push(' ');
             }
         }
@@ -917,9 +1384,8 @@ impl<'a> Parser<'a> {
         out.push('(');
         out.push_str(&params);
         out.push(')');
-        if !this_cv.is_empty() {
-            out.push(' ');
-            out.push_str(this_cv);
+        if (self.flags & UNDNAME_NO_THISTYPE) == 0 {
+            out.push_str(&this_qualifier);
         }
         out.push_str(&ret_suffix);
         Some(out)
@@ -942,6 +1408,12 @@ pub(crate) fn demangle_msvc(input: &str, flags: u32) -> String {
     if input.is_empty() {
         return String::new();
     }
+    // Name-only output still includes template arguments and conversion types.
+    let flags = if flags & UNDNAME_NAME_ONLY != 0 {
+        flags | UNDNAME_NO_ECSU
+    } else {
+        flags
+    };
     let bytes = input.as_bytes();
     let parsed = if let Some(rest) = bytes.strip_prefix(b".") {
         // RTTI TypeDescriptor names start with `.` (e.g. `.?AVFoo@ns@@`, `.PEAX`, `.H`).
@@ -982,33 +1454,55 @@ unsafe fn undname_impl(
     p_alloc: usize,
     flags: u32,
 ) -> *mut u8 {
-    if name.is_null() {
+    use crate::kernel32::memory::{
+        guest_io_accessible, inaccessible, read_terminated_bytes, write_guest_io_bytes,
+    };
+    let allocate = output.is_null() || max_len == 0;
+    if !allocate && max_len < 0 {
         return std::ptr::null_mut();
     }
-    let raw = crate::strings::from_ansi(name);
-    let demangled = demangle_msvc(&raw, flags);
-    let bytes = demangled.as_bytes();
-    if output.is_null() {
-        if p_alloc == 0 {
-            return std::ptr::null_mut();
-        }
-        let need = bytes.len() + 1;
-        let dst = crate::call_guest8(p_alloc, need as u64, 0, 0, 0, 0, 0, 0, 0) as *mut u8;
-        if dst.is_null() {
-            return std::ptr::null_mut();
-        }
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
-        *dst.add(bytes.len()) = 0;
-        return dst;
-    }
-    if max_len <= 0 {
+    // Snapshot before calling the allocator or writing the result. The caller
+    // can pass an in-place buffer, and unrecognized names must retain their
+    // original bytes even when the source is not valid UTF-8.
+    let Ok(raw) = read_terminated_bytes::<1>(name as usize, crate::strings::DEFAULT_MAX_STR_LEN)
+    else {
+        return std::ptr::null_mut();
+    };
+    let mut bytes = match std::str::from_utf8(&raw) {
+        Ok(text) => demangle_msvc(text, flags).into_bytes(),
+        Err(_) => raw,
+    };
+    let capacity = if allocate {
+        MAX_OUT
+    } else {
+        (max_len as usize - 1).min(MAX_OUT)
+    };
+    bytes.truncate(capacity);
+    if bytes.try_reserve(1).is_err() {
         return std::ptr::null_mut();
     }
-    let cap = max_len as usize;
-    let copy_len = bytes.len().min(cap - 1);
-    std::ptr::copy_nonoverlapping(bytes.as_ptr(), output, copy_len);
-    *output.add(copy_len) = 0;
-    output
+    bytes.push(0);
+    // Wine dlls/msvcrt/undname.c selects caller-owned allocation for either
+    // a null buffer or zero capacity, even if a buffer address was supplied.
+    let dst = if allocate {
+        if p_alloc == 0
+            || inaccessible(p_alloc, 1, false).is_some()
+            || crate::is_unregistered_host_text(p_alloc)
+        {
+            return std::ptr::null_mut();
+        }
+        crate::call_guest8(p_alloc, bytes.len() as u64, 0, 0, 0, 0, 0, 0, 0) as *mut u8
+    } else {
+        output
+    };
+    // Stage the terminator together with the name. A writable 4 KiB
+    // subpage can share its host page with a protected sibling.
+    if !guest_io_accessible(dst as usize, bytes.len(), true)
+        || write_guest_io_bytes(dst, &bytes).is_err()
+    {
+        return std::ptr::null_mut();
+    }
+    dst
 }
 
 pub unsafe extern "win64" fn __unDName(
@@ -1022,6 +1516,8 @@ pub unsafe extern "win64" fn __unDName(
     undname_impl(output, name, max_len, p_alloc, flags as u32)
 }
 
+// MSVC 14.16 crt/src/vcruntime/undname.cxx declares unsigned long flags
+// for the extended entry and unsigned short for the six-argument entry.
 pub unsafe extern "win64" fn __unDNameEx(
     output: *mut u8,
     name: *const u8,
@@ -1038,6 +1534,429 @@ pub unsafe extern "win64" fn __unDNameEx(
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn name_only_templates_and_member_qualifiers() {
+        let read = "?read@Buf@@QEBAHXZ";
+        assert_eq!(
+            demangle_msvc(read, 0),
+            "public: int __cdecl Buf::read(void) const"
+        );
+        for flags in [0x0020, 0x0040, 0x0060] {
+            assert_eq!(
+                demangle_msvc(read, flags),
+                "public: int __cdecl Buf::read(void)"
+            );
+        }
+        let convert = "??$convert@VWidget@ui@@@util@@YAXXZ";
+        assert_eq!(demangle_msvc(convert, 0x1000), "util::convert<ui::Widget>");
+        assert_eq!(
+            demangle_msvc(convert, 0),
+            "void __cdecl util::convert<class ui::Widget>(void)"
+        );
+        assert_eq!(
+            demangle_msvc("??0?$Box@H@ui@@QEAA@XZ", 0),
+            "public: __cdecl ui::Box<int>::Box<int>(void)"
+        );
+        assert_eq!(
+            demangle_msvc("??1?$Box@H@ui@@UEAA@XZ", 0),
+            "public: virtual __cdecl ui::Box<int>::~Box<int>(void)"
+        );
+    }
+
+    // ABI cases based on Wine 12.0-rc2 dlls/ucrtbase/tests/cpp.c and
+    // dlls/msvcrt/tests/cpp.c. Copyright 2016 Daniel Lehman (Esri),
+    // 2003 Jon Griffiths. LGPL-2.1-or-later.
+    #[test]
+    fn template_arguments_and_reference_qualified_members() {
+        assert_eq!(
+            demangle_msvc("?AU?$Iter@H$0A@$$V@@", UNDNAME_TYPE_ONLY),
+            "struct Iter<int,0>"
+        );
+        assert_eq!(
+            demangle_msvc("??$make@$$T@ns@@YAX$$T@Z", 0),
+            "void __cdecl ns::make<std::nullptr_t>(std::nullptr_t)"
+        );
+        assert_eq!(demangle_msvc("?$Empty@", 0), "Empty<>");
+        assert_eq!(
+            demangle_msvc("?$Pair@VOne@ns@@VTwo@2@", 0),
+            "Pair<class ns::One,class ns::Two>"
+        );
+        assert_eq!(
+            demangle_msvc("?$Pair@$DBAB@?C@", 0),
+            "Pair<`template-parameter257',`template-parameter-2'>"
+        );
+        let literal = "??__K_tag@@YAHI@Z";
+        assert_eq!(
+            demangle_msvc(literal, 0),
+            "int __cdecl operator \"\" _tag(unsigned int)"
+        );
+        let borrow = "?read@Buf@@QEGBAHXZ";
+        assert_eq!(
+            demangle_msvc(borrow, 0),
+            "public: int __cdecl Buf::read(void)const __ptr64& "
+        );
+        assert_eq!(
+            demangle_msvc(borrow, UNDNAME_NO_MS_KEYWORDS),
+            "public: int Buf::read(void)const & "
+        );
+        assert_eq!(
+            demangle_msvc(borrow, UNDNAME_NO_THISTYPE),
+            "public: int __cdecl Buf::read(void)"
+        );
+        let take = "?take@Buf@@QEHAAX$$QEAH@Z";
+        assert_eq!(
+            demangle_msvc(take, 0),
+            "public: void __cdecl Buf::take(int && __ptr64) __ptr64&& "
+        );
+        assert_eq!(
+            demangle_msvc(take, UNDNAME_NO_MS_KEYWORDS),
+            "public: void Buf::take(int &&)&& "
+        );
+        for invalid in [
+            "?$Invalid@$$",
+            "?$Invalid@$DB",
+            "??__K@@YAHI@Z",
+            "?read@Buf@@QEG",
+        ] {
+            assert_eq!(demangle_msvc(invalid, 0), invalid);
+        }
+    }
+
+    // Inputs from clang++ --target=x86_64-pc-windows-msvc, with the
+    // qualifier ordering checked against Wine's msvcrt/tests/cpp.c.
+    #[test]
+    fn array_declarators_preserve_extent_order_and_pointer_binding() {
+        assert_eq!(
+            demangle_msvc("?counts@@3PEAY02HEA", 0),
+            "int (* __ptr64 counts)[3]"
+        );
+        assert_eq!(
+            demangle_msvc("?callbacks@@3PEAY03P6AXF@ZEA", 0),
+            "void (__cdecl*(* __ptr64 callbacks)[4])(short)"
+        );
+        assert_eq!(
+            demangle_msvc("?inspect@@YAXPEAY138$$CBD@Z", 0),
+            "void __cdecl inspect(char const (* __ptr64)[4][9])"
+        );
+        assert_eq!(
+            demangle_msvc("??$capture@$$BY138$$CBD@@YAXXZ", 0),
+            "void __cdecl capture<char const [4][9]>(void)"
+        );
+        assert_eq!(
+            demangle_msvc("?read@@YAXAEAY02H@Z", 0),
+            "void __cdecl read(int (& __ptr64)[3])"
+        );
+        assert_eq!(
+            demangle_msvc("?take@@YAX$$QEAY02H@Z", UNDNAME_NO_MS_KEYWORDS),
+            "void take(int (&&)[3])"
+        );
+        assert_eq!(
+            demangle_msvc("?f@T@@QAEHQCY1BE@BO@D@Z", 0),
+            "public: int __thiscall T::f(char (volatile * const)[20][30])"
+        );
+        for invalid in [
+            "?counts@@3PEAY@2HEA",
+            "?counts@@3PEAY?12HEA",
+            "?counts@@3PEAY0?2HEA",
+            "?counts@@3PEAYPPPPPPPPPPPPPPPP@2HEA",
+            "?counts@@3PEAY0PPPPPPPPPPPPPPPPP@HEA",
+            "??$capture@$$BY1",
+        ] {
+            assert_eq!(demangle_msvc(invalid, 0), invalid);
+        }
+        let too_deep = format!("{}H", "$$BY02".repeat(MAX_DEPTH + 1));
+        assert_eq!(demangle_msvc(&too_deep, UNDNAME_TYPE_ONLY), too_deep);
+    }
+
+    // Member-pointer examples from clang++ --target=x86_64-pc-windows-msvc
+    // and the qualifier order in Wine msvcrt/tests/cpp.c, cases 129, 133, 143–151.
+    #[test]
+    fn member_declarators_and_pointer_extensions() {
+        assert_eq!(
+            demangle_msvc("?p@@3PEQNode@@IEQ1@", 0),
+            "unsigned int Node::* __ptr64 __ptr64 p"
+        );
+        assert_eq!(
+            demangle_msvc("?t@@3RETNode@@IET1@", 0),
+            "unsigned int const volatile Node::* __ptr64 const volatile __ptr64 t"
+        );
+        assert_eq!(
+            demangle_msvc("?pass@@YAXPEQNode@@Y04H@Z", 0),
+            "void __cdecl pass(int (Node::* __ptr64)[5])"
+        );
+        assert_eq!(
+            demangle_msvc("?read@@YAXP8Node@@EBAHXZ@Z", 0),
+            "void __cdecl read(int (__cdecl Node::*)(void)const __ptr64)"
+        );
+        assert_eq!(
+            demangle_msvc("?scoped@@YAXP8Box@x@@EAAHF@ZPEQ12@N@Z", 0),
+            "void __cdecl scoped(int (__cdecl x::Box::*)(short) __ptr64,double x::Box::* __ptr64)"
+        );
+        assert_eq!(
+            demangle_msvc("??$run@XVNode@@@ns@@YA?AV?$Ret@X@@PEAVNode@@P82@EAAXXZ@Z", 0),
+            "class Ret<void> __cdecl ns::run<void,class Node>(class Node * __ptr64,void (__cdecl Node::*)(void) __ptr64)"
+        );
+
+        let plain = "?plain@@YAXPEIFAH@Z";
+        assert_eq!(
+            demangle_msvc(plain, 0),
+            "void __cdecl plain(int __unaligned * __ptr64 __restrict)"
+        );
+        assert_eq!(
+            demangle_msvc(plain, UNDNAME_NO_LEADING_UNDERSCORES),
+            "void cdecl plain(int unaligned * ptr64 restrict)"
+        );
+        assert_eq!(
+            demangle_msvc(plain, UNDNAME_NO_MS_KEYWORDS),
+            "void plain(int *)"
+        );
+        assert_eq!(
+            demangle_msvc("?read@Buf@@QFCEXXZ", 0),
+            "public: void __thiscall Buf::read(void)volatile __unaligned "
+        );
+        assert_eq!(
+            demangle_msvc("?store@@YAXP$AAVBox@@BE$AAV1@@Z", 0),
+            "void __cdecl store(class Box ^,class Box % __ptr64 volatile)"
+        );
+        for invalid in [
+            "?read@@YAXP8Node@@EB",
+            "?read@@YAXP89@EBAHXZ@Z",
+            "?pass@@YAXPEQNode@@Y0@",
+            "?p@@3PEQNode@@IEQ9@",
+            "?plain@@YAXPEIIAH@Z",
+            "?store@@YAXP$A@Z",
+        ] {
+            assert_eq!(demangle_msvc(invalid, 0), invalid);
+        }
+        let too_deep = format!("{}HXZ", "P8Node@@EAA".repeat(MAX_DEPTH + 1));
+        assert_eq!(demangle_msvc(&too_deep, UNDNAME_TYPE_ONLY), too_deep);
+    }
+
+    // The template and local scopes are generated by Clang's x64 MSVC ABI.
+    // The shadowed back-reference form also follows Wine msvcrt/tests/cpp.c.
+    #[test]
+    fn operator_templates_and_local_type_scopes() {
+        assert_eq!(
+            demangle_msvc("??$?DH@lib@@YAHAEBUScale@0@H@Z", 0),
+            "int __cdecl lib::operator*<int>(struct lib::Scale const & __ptr64,int)"
+        );
+        assert_eq!(
+            demangle_msvc("??$?0H@?$Wrapper@N@lib@@QEAA@H@Z", 0),
+            "public: __cdecl lib::Wrapper<double>::Wrapper<double><int>(int) __ptr64"
+        );
+        let conversion = "??$?BH@?$Wrapper@N@lib@@QEAAHXZ";
+        assert_eq!(
+            demangle_msvc(conversion, 0),
+            "public: __cdecl lib::Wrapper<double>::operator<int> int(void) __ptr64"
+        );
+        assert_eq!(
+            demangle_msvc(conversion, UNDNAME_NAME_ONLY),
+            "lib::Wrapper<double>::operator<int> int"
+        );
+        let local = "?advance@Local@?1??anchor@@YAHH@Z@SAHH@Z";
+        assert_eq!(
+            demangle_msvc(local, 0),
+            "public: static int __cdecl `int __cdecl anchor(int)'::`2'::Local::advance(int)"
+        );
+        assert_eq!(
+            demangle_msvc(local, UNDNAME_NAME_ONLY),
+            "`anchor'::`2'::Local::advance"
+        );
+        assert_eq!(
+            demangle_msvc("?ticks@?1??anchor@@YAHH@Z@4HA", 0),
+            "int `int __cdecl anchor(int)'::`2'::ticks"
+        );
+        let inner = "struct `private: static int __cdecl Outer::call(struct Arg * __ptr64)'::`2'::Inner & __ptr64";
+        assert_eq!(
+            demangle_msvc(
+                "?f@@YAAEAUInner@?1??call@Outer@@CAHPEAUArg@@@Z@AEAU1?1??23@CAH0@Z@@Z",
+                0
+            ),
+            format!("{inner} __cdecl f({inner})")
+        );
+        assert_eq!(
+            demangle_msvc("?f@Δ@@SAHXZ", 0),
+            "public: static int __cdecl Δ::f(void)"
+        );
+        let nested = format!(
+            "{}?anchor@@YAHH@Z{}",
+            "?local@?1?".repeat(MAX_DEPTH + 1),
+            "@SAHH@Z".repeat(MAX_DEPTH + 1)
+        );
+        assert_eq!(demangle_msvc(&nested, 0), nested);
+        for invalid in ["??0aa.a@@QAE@XZ", "??$?_7H@lib@@6B@", "?t@?1??fn@@YAH"] {
+            assert_eq!(demangle_msvc(invalid, 0), invalid);
+        }
+    }
+
+    #[test]
+    fn rtti_base_descriptors_decode_offsets_before_the_class() {
+        // Clang x86_64-pc-windows-msvc. The second nonvirtual base is
+        // 16 bytes into the object. The virtual base uses vbtable slot 4.
+        for (name, expected) in [
+            (
+                "??_R1BA@?0A@EA@Right@@8",
+                "Right::`RTTI Base Class Descriptor at (16,-1,0,64)'",
+            ),
+            (
+                "??_R1A@A@3FA@Root@@8",
+                "Root::`RTTI Base Class Descriptor at (0,0,4,80)'",
+            ),
+            (
+                "??_R1A@?0A@EA@exception@std@@8",
+                "std::exception::`RTTI Base Class Descriptor at (0,-1,0,64)'",
+            ),
+        ] {
+            assert_eq!(demangle_msvc(name, 0), expected);
+            assert_eq!(demangle_msvc(name, UNDNAME_NAME_ONLY), expected);
+        }
+        for invalid in [
+            "??_R1A@?0A@",
+            "??_R1@?0A@EA@Right@@8",
+            "??_R1A@?0A@EA@@8",
+            "??_R1BAAAAAAAA@?0A@EA@Right@@8",
+        ] {
+            assert_eq!(demangle_msvc(invalid, 0), invalid);
+        }
+    }
+
+    #[test]
+    fn thunk_offsets_and_subobject_tables() {
+        assert_eq!(
+            demangle_msvc("??_7Box@@6BRight@@@", 0),
+            "const Box::`vftable'{for `Right'}"
+        );
+        assert_eq!(
+            demangle_msvc("??_8Box@@7BLeft@@@", 0),
+            "const Box::`vbtable'{for `Left'}"
+        );
+        assert_eq!(
+            demangle_msvc("??_9Box@@$BA@AA", 0),
+            "[thunk]: __cdecl Box::`vcall'{0,{flat}}' }'"
+        );
+        assert_eq!(
+            demangle_msvc("?value@Double@@W7EAAHXZ", 0),
+            "[thunk]:public: virtual int __cdecl Double::value`adjustor{8}' (void) __ptr64"
+        );
+        let vtordisp = "?value@Virtual@@$4PPPPPPPM@A@EAAHXZ";
+        assert_eq!(
+            demangle_msvc(vtordisp, 0),
+            "[thunk]:public: virtual int __cdecl Virtual::value`vtordisp{4294967292,0}' (void) __ptr64"
+        );
+        assert_eq!(
+            demangle_msvc(
+                vtordisp,
+                UNDNAME_NO_MS_KEYWORDS | UNDNAME_NO_MEMBER_TYPE | UNDNAME_NO_ACCESS_SPECIFIERS
+            ),
+            "int Virtual::value`vtordisp{4294967292,0}' (void)"
+        );
+        assert_eq!(
+            demangle_msvc("?dispatch@Box@@$R4CE@BA@PPPPPPPM@7AE_NXZ", 0),
+            "[thunk]:public: virtual bool __thiscall Box::dispatch`vtordispex{36,16,4294967292,8}' (void)"
+        );
+        for invalid in [
+            "??_9Box@@$BA@XA",
+            "?value@Double@@W",
+            "?value@Virtual@@$4@A@EAAHXZ",
+            "?value@Virtual@@$4BAAAAAAAA@A@EAAHXZ",
+            "?value@Virtual@@$R6CE@BA@A@A@EAAHXZ",
+        ] {
+            assert_eq!(demangle_msvc(invalid, 0), invalid);
+        }
+    }
+
+    #[test]
+    fn nested_function_types_and_extended_x64_encodings() {
+        // x86_64-pc-windows-msvc C++20 output. The function type inside
+        // the template argument has no pointer and retains its own ABI.
+        let launch = "?launch@@YAXU?$Work@$$A6AXXZ@@_N@Z";
+        assert_eq!(
+            demangle_msvc(launch, 0),
+            "void __cdecl launch(struct Work<void __cdecl(void)>,bool)"
+        );
+        assert_eq!(
+            demangle_msvc(launch, UNDNAME_NO_ALLOCATION_LANGUAGE),
+            "void launch(struct Work<void __cdecl(void)>,bool)"
+        );
+        assert_eq!(
+            demangle_msvc(launch, UNDNAME_NO_MS_KEYWORDS),
+            "void launch(struct Work<void (void)>,bool)"
+        );
+        assert_eq!(
+            demangle_msvc("?inspect@@YAXAEBU?$Work@$$A6AHFI@Z@@@Z", 0),
+            "void __cdecl inspect(struct Work<int __cdecl(short,unsigned int)> const & __ptr64)"
+        );
+        assert_eq!(
+            demangle_msvc("?x64@@YAXAEBU?$Work@$$A6QHFI@Z@@@Z", 0),
+            "void __cdecl x64(struct Work<int __vectorcall(short,unsigned int)> const & __ptr64)"
+        );
+        assert_eq!(
+            demangle_msvc("?eight@@YAX_QPEB_Q@Z", 0),
+            "void __cdecl eight(char8_t,char8_t const * __ptr64)"
+        );
+        assert_eq!(
+            demangle_msvc("?wide@@YAX_L_M@Z", 0),
+            "void __cdecl wide(__int128,unsigned __int128)"
+        );
+        assert_eq!(
+            demangle_msvc("??_DDer@@QEAAXXZ", 0),
+            "public: void __cdecl Der::`vbase destructor'(void) __ptr64"
+        );
+
+        // Win64 vccorlib140.spec. Only the explicit managed pointer
+        // carries a caret, and NO_THISTYPE suppresses only the implicit one.
+        let get_type = "?GetType@Object@Platform@@QE$AAAPE$AAVType@2@XZ";
+        assert_eq!(
+            demangle_msvc(get_type, 0),
+            "public: class Platform::Type ^ __ptr64 __cdecl Platform::Object::GetType(void) __ptr64"
+        );
+        assert_eq!(
+            demangle_msvc(get_type, UNDNAME_NO_THISTYPE),
+            "public: class Platform::Type ^ __ptr64 __cdecl Platform::Object::GetType(void)"
+        );
+        assert_eq!(
+            demangle_msvc("??0COMException@Platform@@QE$AAA@HPE$AAVString@1@@Z", 0),
+            "public: __cdecl Platform::COMException::COMException(int,class Platform::String ^ __ptr64) __ptr64"
+        );
+        for invalid in [
+            ".$$A6AXX",
+            ".$$A8AH@Z",
+            "?foo@Bar@@QE$A",
+            "?foo@Bar@@QE$BAHXZ",
+        ] {
+            assert_eq!(demangle_msvc(invalid, 0), invalid);
+        }
+    }
+
+    #[test]
+    fn extended_only_flags_preserve_other_keywords_and_identifier_boundaries() {
+        let name = "?parse.debug@Name@@YAXPEAH@Z";
+        assert_eq!(demangle_msvc(name, 0), name);
+        assert_eq!(demangle_msvc(name, UNDNAME_NO_PTR64), name);
+        assert_eq!(
+            demangle_msvc(name, UNDNAME_NO_IDENT_CHAR_CHECK),
+            "void __cdecl Name::parse.debug(int * __ptr64)"
+        );
+        let both = UNDNAME_NO_IDENT_CHAR_CHECK | UNDNAME_NO_PTR64;
+        assert_eq!(
+            demangle_msvc(name, both),
+            "void __cdecl Name::parse.debug(int *)"
+        );
+        assert_eq!(
+            demangle_msvc(name, both | UNDNAME_NAME_ONLY),
+            "Name::parse.debug"
+        );
+        assert_eq!(
+            demangle_msvc("?parse.debug@Name", both),
+            "?parse.debug@Name"
+        );
+        assert_eq!(
+            demangle_msvc("?plain@@YAXPEIFAH@Z", UNDNAME_NO_PTR64),
+            "void __cdecl plain(int __unaligned * __restrict)"
+        );
+        assert_eq!(demangle_msvc(".PEAPEAX", UNDNAME_NO_PTR64), "void * *");
+    }
 
     #[test]
     fn demangles_rtti_functions_templates_and_flags() {
@@ -1285,6 +2204,10 @@ mod tests {
             ALLOC_BYTES.store(n, Ordering::SeqCst);
             crate::ucrt::heap::malloc(n)
         }
+        unsafe extern "win64" fn fail_alloc(n: usize) -> *mut c_void {
+            ALLOC_BYTES.store(n, Ordering::SeqCst);
+            std::ptr::null_mut()
+        }
 
         unsafe {
             assert!(crate::lookup("api-ms-win-crt-private-l1-1-0.dll", "__unDName").is_some());
@@ -1302,6 +2225,22 @@ mod tests {
             );
             assert_eq!(p, buf.as_mut_ptr());
             assert_eq!(crate::strings::from_ansi(p), "class Bar::Foo");
+
+            let dotted = c"?f.x@@YAXPEAH@Z".as_ptr().cast();
+            let p = __unDNameEx(
+                buf.as_mut_ptr(),
+                dotted,
+                buf.len() as i32,
+                0,
+                0,
+                std::ptr::null(),
+                UNDNAME_NO_IDENT_CHAR_CHECK | UNDNAME_NO_PTR64,
+            );
+            assert_eq!(p, buf.as_mut_ptr());
+            assert_eq!(crate::strings::from_ansi(p), "void __cdecl f.x(int *)");
+            let p = __unDName(buf.as_mut_ptr(), dotted, buf.len() as i32, 0, 0, 0);
+            assert_eq!(p, buf.as_mut_ptr());
+            assert_eq!(crate::strings::from_ansi(p), "?f.x@@YAXPEAH@Z");
 
             let mut tiny = [0xAAu8; 6];
             let p_tiny = __unDName(
@@ -1330,10 +2269,113 @@ mod tests {
             assert_eq!(crate::strings::from_ansi(p_alloc), "ns::foo");
             crate::ucrt::heap::free(p_alloc.cast());
 
-            // NULL name, NULL output without pAlloc, or non-positive max_len returns NULL.
+            // A zero-sized destination also selects the allocation path.
+            let mut guard = [0xA5u8; 2];
+            let p_zero = __unDNameEx(
+                guard.as_mut_ptr(),
+                b"?foo@ns@@YAXH@Z\0".as_ptr(),
+                0,
+                test_alloc as *const () as usize,
+                0,
+                std::ptr::null(),
+                UNDNAME_NAME_ONLY,
+            );
+            assert!(!p_zero.is_null());
+            assert_ne!(p_zero, guard.as_mut_ptr());
+            assert_eq!(guard, [0xA5; 2]);
+            assert_eq!(crate::strings::from_ansi(p_zero), "ns::foo");
+            crate::ucrt::heap::free(p_zero.cast());
+
+            ALLOC_BYTES.store(0, Ordering::SeqCst);
+            assert!(__unDName(
+                guard.as_mut_ptr(),
+                b".H\0".as_ptr(),
+                0,
+                fail_alloc as *const () as usize,
+                0,
+                0,
+            )
+            .is_null());
+            assert_eq!(ALLOC_BYTES.load(Ordering::SeqCst), "int".len() + 1);
+            assert_eq!(guard, [0xA5; 2]);
+
+            // Null input, no allocator for allocation mode, or negative length.
             assert!(__unDName(buf.as_mut_ptr(), std::ptr::null(), 32, 0, 0, 0).is_null());
             assert!(__unDName(std::ptr::null_mut(), b".H\0".as_ptr(), 0, 0, 0, 0).is_null());
             assert!(__unDName(buf.as_mut_ptr(), b".H\0".as_ptr(), 0, 0, 0, 0).is_null());
+            assert!(__unDName(buf.as_mut_ptr(), b".H\0".as_ptr(), -1, 0, 0, 0).is_null());
+
+            // Invalid ranges must fail before writing the result or calling
+            // an invalid allocator. Unknown ANSI bytes remain byte-exact.
+            let mut raw = [0xfe, b'A', 0, 0xa5];
+            let p = raw.as_mut_ptr();
+            assert_eq!(__unDName(p, p, 3, 0, 0, 0), p);
+            assert_eq!(raw, [0xfe, b'A', 0, 0xa5]);
+            let bad = usize::MAX as *mut u8;
+            assert!(__unDName(p, bad, 3, 0, 0, 0).is_null());
+            assert!(__unDName(bad, p, 3, 0, 0, 0).is_null());
+            assert!(__unDName(p, p, 0, usize::MAX, 0, 0).is_null());
+            assert_eq!(raw, [0xfe, b'A', 0, 0xa5]);
         }
+    }
+
+    #[test]
+    fn demangler_registrations_use_win64_flag_widths() {
+        let basic: unsafe extern "win64" fn(*mut u8, *const u8, i32, usize, usize, u16) -> *mut u8 =
+            __unDName;
+        let extended: unsafe extern "win64" fn(
+            *mut u8,
+            *const u8,
+            i32,
+            usize,
+            usize,
+            *const c_void,
+            u32,
+        ) -> *mut u8 = __unDNameEx;
+        for dll in ["ucrtbase.dll", "vcruntime140.dll"] {
+            assert_eq!(crate::lookup(dll, "__unDName"), Some(basic as *const ()));
+            assert_eq!(
+                crate::lookup(dll, "__unDNameEx"),
+                Some(extended as *const ())
+            );
+        }
+    }
+
+    #[test]
+    fn undecoration_stages_output_beside_a_protected_subpage() {
+        use crate::kernel32::memory::{
+            query, VirtualAlloc, VirtualFree, VirtualProtect, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE,
+            PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
+        };
+        let last_error = crate::teb::last_error();
+        unsafe {
+            let base = VirtualAlloc(
+                std::ptr::null_mut(),
+                0x4000,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+            .cast::<u8>();
+            assert!(!base.is_null());
+            let page = base.add(4096);
+            for protection in [PAGE_READONLY, PAGE_NOACCESS] {
+                let start = page.sub(8);
+                start.write_bytes(0x5a, 12);
+                let mut old = 0;
+                assert_ne!(VirtualProtect(page.cast(), 4096, protection, &mut old), 0);
+                let raw = c".H".as_ptr().cast();
+                assert_eq!(__unDName(start, raw, 4, 0, 0, 0), start);
+                assert!(__unDName(page.sub(3), raw, 4, 0, 0, 0).is_null());
+                assert!(__unDName(page, raw, 4, 0, 0, 0).is_null());
+                assert_eq!(query(page as usize).unwrap().protect, protection);
+                assert_ne!(
+                    VirtualProtect(page.cast(), 4096, PAGE_READWRITE, &mut old),
+                    0
+                );
+                assert_eq!(start.cast::<[u8; 12]>().read_unaligned(), *b"int\0ZZZZZZZZ");
+            }
+            assert_ne!(VirtualFree(base.cast(), 0, MEM_RELEASE), 0);
+        }
+        crate::teb::set_last_error(last_error);
     }
 }

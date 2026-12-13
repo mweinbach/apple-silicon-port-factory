@@ -11,7 +11,8 @@ use std::collections::BTreeMap;
 use std::ffi::{c_void, CString};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::{Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+
+pub(super) mod wire;
 
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[];
@@ -229,6 +230,10 @@ const _: () = {
     assert!(std::mem::size_of::<DnsQueryRequest>() == 64);
     assert!(std::mem::size_of::<DnsQueryResult>() == 32);
     assert!(std::mem::size_of::<DnsCacheEntry>() == 24);
+    assert!(std::mem::size_of::<DnsServiceInstance>() == 72);
+    assert!(std::mem::offset_of!(DnsServiceInstance, dw_property_count) == 40);
+    assert!(std::mem::offset_of!(DnsServiceInstance, keys) == 48);
+    assert!(std::mem::offset_of!(DnsServiceInstance, dw_interface_index) == 64);
     assert!(std::mem::size_of::<DnsAddr>() == 64);
     assert!(std::mem::size_of::<DnsAddrArrayHeader>() == 32);
 };
@@ -306,16 +311,12 @@ unsafe fn alloc_str_charset(s: &str, charset: u32) -> *mut u8 {
 }
 
 unsafe fn read_str_charset(p: *const u8, charset: u32) -> Option<String> {
-    if p.is_null() {
-        return None;
-    }
-    match charset {
-        DNS_CHARSET_UNICODE | DNS_CHARSET_UNKNOWN => {
-            Some(read_wide_z(p as *const u16, DEFAULT_MAX_STR_LEN))
-        }
-        DNS_CHARSET_UTF8 | DNS_CHARSET_ANSI => Some(read_ansi_z(p, DEFAULT_MAX_STR_LEN)),
-        _ => None,
-    }
+    let wide = match charset {
+        DNS_CHARSET_UNICODE | DNS_CHARSET_UNKNOWN => true,
+        DNS_CHARSET_UTF8 | DNS_CHARSET_ANSI => false,
+        _ => return None,
+    };
+    crate::kernel32::memory::read_terminated_text(p as usize, wide, DEFAULT_MAX_STR_LEN).ok()
 }
 
 unsafe fn dup_str_charset(src: *const u8, in_cs: u32, out_cs: u32) -> *mut u8 {
@@ -337,9 +338,12 @@ unsafe fn dup_str_charset(src: *const u8, in_cs: u32, out_cs: u32) -> *mut u8 {
 }
 
 unsafe fn eq_str_ci_charset(p1: *const u8, cs1: u32, p2: *const u8, cs2: u32) -> bool {
+    if p1.is_null() || p2.is_null() {
+        return p1 == p2;
+    }
     match (read_str_charset(p1, cs1), read_str_charset(p2, cs2)) {
-        (Some(s1), Some(s2)) => s1.eq_ignore_ascii_case(&s2),
-        (None, None) => true,
+        (Some(s1), Some(s2)) => s1.encode_utf16().map(crate::strings::wupper)
+            .eq(s2.encode_utf16().map(crate::strings::wupper)),
         _ => false,
     }
 }
@@ -520,11 +524,12 @@ fn dns_cache() -> &'static Mutex<BTreeMap<CacheKey, CachedEntry>> {
     CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
+fn unix_secs(filetime: u64) -> u64 {
+    filetime.saturating_sub(crate::types::EPOCH_DIFF_100NS) / 10_000_000
+}
+
 fn now_unix_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+    unix_secs(crate::types::now_filetime())
 }
 
 unsafe fn min_ttl(mut rec: *const u8) -> u32 {
@@ -633,13 +638,24 @@ unsafe fn cache_flush_entry(name: &str) {
 }
 
 // ---------------------------------------------------------------------------
-// Name validation & comparison (exact Wine 11.23 name.c semantics)
+// Name validation and comparison. Wine 12.0-rc2 dlls/dnsapi/name.c,
+// Copyright 2006 Matthew Kehrer and Hans Leidekker, LGPL-2.1-or-later.
 // ---------------------------------------------------------------------------
 
 fn dns_name_compare_str(a: &str, b: &str) -> bool {
-    let a = a.trim_end_matches('.');
-    let b = b.trim_end_matches('.');
-    a.eq_ignore_ascii_case(b)
+    let a = a.trim_end_matches('.').encode_utf16();
+    let b = b.trim_end_matches('.').encode_utf16();
+    a.map(crate::strings::wupper).eq(b.map(crate::strings::wupper))
+}
+
+// Win32 CompareStringOrdinal compares single UTF-16 units. Preserve unpaired
+// surrogates and never merge distinct input sequences into one replacement.
+fn wide_name_bytes(name: LPCWSTR, limit: usize) -> Option<Vec<u8>> {
+    crate::kernel32::memory::read_terminated_bytes::<2>(name as usize, limit).ok()
+}
+
+fn wide_name_units(bytes: &[u8]) -> impl DoubleEndedIterator<Item = u16> + '_ {
+    bytes.chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
 }
 
 fn dns_validate_name_units(units: &[u16], format: u32) -> LONG {
@@ -690,8 +706,11 @@ fn dns_validate_name_units(units: &[u16], format: u32) -> LONG {
         }
     }
 
+    // Each dot becomes a label length octet. A leading length octet
+    // and a trailing root label must still fit inside the 255-octet name.
+    let bare = units.strip_suffix(&[b'.' as u16]).unwrap_or(units);
     if units.is_empty()
-        || units.len() > DNS_MAX_NAME_LENGTH
+        || bare.len() > DNS_MAX_NAME_LENGTH - 2
         || (state & HAS_LONG_LABEL) != 0
         || (state & HAS_DOT_DOT) != 0
         || (units[0] == b'.' as u16 && units.len() > 1)
@@ -769,35 +788,8 @@ fn be_u32_at(buf: &[u8], off: &mut usize) -> Option<u32> {
     Some(u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
 }
 
-fn skip_wire_name(buf: &[u8], mut pos: usize) -> Option<usize> {
-    while pos < buf.len() {
-        let len = buf[pos];
-        pos += 1;
-        if len == 0 {
-            return Some(pos);
-        }
-        match len & 0xc0 {
-            0 => {
-                pos = pos.checked_add(len as usize)?;
-                if pos > buf.len() {
-                    return None;
-                }
-            }
-            0xc0 => {
-                pos = pos.checked_add(1)?;
-                if pos > buf.len() {
-                    return None;
-                }
-                return Some(pos);
-            }
-            _ => return None,
-        }
-    }
-    None
-}
-
 fn skip_wire_record(buf: &[u8], pos: usize, section: u32) -> Option<usize> {
-    let mut p = skip_wire_name(buf, pos)?;
+    let mut p = wire::labels(buf, pos, |_| {})?;
     p = p.checked_add(4)?; // type + class
     if p > buf.len() {
         return None;
@@ -813,64 +805,18 @@ fn skip_wire_record(buf: &[u8], pos: usize, section: u32) -> Option<usize> {
     Some(p)
 }
 
-fn parse_wire_name(buf: &[u8], mut pos: usize) -> Option<(String, usize)> {
-    let mut out = Vec::<u8>::new();
-    let mut next_after_ptr: Option<usize> = None;
-    let mut jumps = 0usize;
-
-    loop {
-        if pos >= buf.len() {
-            return None;
+fn parse_wire_name(buf: &[u8], pos: usize) -> Option<(String, usize)> {
+    let mut out = Vec::new();
+    let end = wire::labels(buf, pos, |label| {
+        if !out.is_empty() {
+            out.push(b'.');
         }
-        let len = buf[pos];
-        pos += 1;
-        if len == 0 {
-            break;
-        }
-        match len & 0xc0 {
-            0 => {
-                let l = len as usize;
-                let end = pos.checked_add(l)?;
-                if end > buf.len() {
-                    return None;
-                }
-                let extra = usize::from(!out.is_empty()) + l;
-                if out.len() + extra > DNS_MAX_NAME_LENGTH {
-                    return None;
-                }
-                if !out.is_empty() {
-                    out.push(b'.');
-                }
-                out.extend_from_slice(&buf[pos..end]);
-                pos = end;
-            }
-            0xc0 => {
-                if pos >= buf.len() {
-                    return None;
-                }
-                let lo = buf[pos] as usize;
-                if next_after_ptr.is_none() {
-                    next_after_ptr = Some(pos + 1);
-                }
-                jumps += 1;
-                if jumps >= buf.len() {
-                    return None;
-                }
-                let target = (((len & 0x3f) as usize) << 8) | lo;
-                if target >= buf.len() {
-                    return None;
-                }
-                pos = target;
-            }
-            _ => return None,
-        }
-    }
-
+        out.extend_from_slice(label);
+    })?;
     if out.is_empty() {
         out.push(b'.');
     }
-    let name = String::from_utf8_lossy(&out).into_owned();
-    Some((name, next_after_ptr.unwrap_or(pos)))
+    Some((String::from_utf8_lossy(&out).into_owned(), end))
 }
 
 fn wire_record_data_capacity(rtype: WORD, rdata: &[u8]) -> usize {
@@ -895,6 +841,10 @@ fn wire_record_data_capacity(rtype: WORD, rdata: &[u8]) -> usize {
     }
 }
 
+// Lengths exposed by DnsExtractRecordsFromMessage follow Wine 12.0-rc2
+// dlls/dnsapi/record.c, Copyright 2006 Hans Leidekker, 2021 Alexandre
+// Julliard, LGPL-2.1-or-later. These differ from DnsRecordCopyEx for
+// pointer-bearing records. The pointed-to strings are separate allocations.
 unsafe fn extract_wire_rdata(
     packet: &[u8],
     rdata_start: usize,
@@ -904,6 +854,9 @@ unsafe fn extract_wire_rdata(
     rec: *mut u8,
 ) -> LONG {
     let rrend = rdata_start + rdlen;
+    // Retain the earlier packet bytes for compression references while
+    // preventing a malformed label from consuming the following record.
+    let packet = &packet[..rrend];
     let mut pos = rdata_start;
     let mut hdr = rd_hdr(rec);
 
@@ -988,8 +941,7 @@ unsafe fn extract_wire_rdata(
             wr_data_ptr(rec, 0, p);
             wr_data_u16(rec, 8, pref);
             wr_data_u16(rec, 10, 0);
-            // `sizeof(DNS_MX_DATA)` on Win64 = 16 bytes (8-byte ptr + u16 pref + u16 pad + 4 tail pad).
-            hdr.w_data_length = 16;
+            hdr.w_data_length = 16 + 4; // DNS_MX_DATA + DWORD
         }
         DNS_TYPE_NULL => {
             wr_data_u32(rec, 0, rdlen as u32);
@@ -1030,8 +982,7 @@ unsafe fn extract_wire_rdata(
                 return ERROR_NOT_ENOUGH_MEMORY as LONG;
             }
             wr_data_ptr(rec, 0, p);
-            // `sizeof(DNS_PTR_DATA)` on Win64 = 8 bytes.
-            hdr.w_data_length = 8;
+            hdr.w_data_length = 8 + 4; // DNS_PTR_DATA + DWORD
         }
         DNS_TYPE_SIG => {
             if pos + 18 > rrend {
@@ -1119,8 +1070,13 @@ unsafe fn extract_wire_rdata(
             wr_data_u16(rec, 10, weight);
             wr_data_u16(rec, 12, port);
             wr_data_u16(rec, 14, 0);
-            // `sizeof(DNS_SRV_DATA)` on Win64 = 16 bytes.
-            hdr.w_data_length = 16;
+            let target_bytes = if charset == DNS_CHARSET_UNICODE {
+                (target.encode_utf16().count() + 1) * 2
+            } else {
+                target.len() + 1
+            };
+            // A decoded target is bounded by the compressed-name parser.
+            hdr.w_data_length = (16 + target_bytes) as WORD;
         }
         DNS_TYPE_HINFO | DNS_TYPE_ISDN | DNS_TYPE_X25 | DNS_TYPE_TEXT => {
             let mut count = 0usize;
@@ -1160,7 +1116,13 @@ unsafe fn extract_message_records_impl(
     charset: u32,
     result: *mut *mut u8,
 ) -> LONG {
-    if buffer.is_null() || result.is_null() || (len as usize) < DNS_MESSAGE_BUFFER_MIN_SIZE {
+    use crate::kernel32::memory::inaccessible;
+    if buffer.is_null()
+        || result.is_null()
+        || (len as usize) < DNS_MESSAGE_BUFFER_MIN_SIZE
+        || inaccessible(buffer as usize, len as usize, false).is_some()
+        || inaccessible(result as usize, std::mem::size_of::<*mut u8>(), true).is_some()
+    {
         return ERROR_INVALID_PARAMETER as LONG;
     }
 
@@ -1246,6 +1208,12 @@ unsafe fn extract_one_wire_record(
     *pos = p + rdlen;
 
     let cap = wire_record_data_capacity(rtype, &packet[p..p + rdlen]);
+    // A TXT list expands into pointers, and wDataLength is a WORD.
+    if matches!(rtype, DNS_TYPE_HINFO | DNS_TYPE_ISDN | DNS_TYPE_TEXT | DNS_TYPE_X25)
+        && cap > WORD::MAX as usize
+    {
+        return Err(DNS_ERROR_BAD_PACKET);
+    }
     let rec = alloc_record_raw(cap);
     if rec.is_null() {
         return Err(ERROR_NOT_ENOUGH_MEMORY as LONG);
@@ -1277,7 +1245,7 @@ unsafe fn extract_one_wire_record(
 }
 
 fn encode_wire_question(name: &str, qtype: WORD, xid: WORD, recurse: bool) -> Option<Vec<u8>> {
-    let trimmed = name.trim_end_matches('.');
+    let trimmed = name.strip_suffix('.').unwrap_or(name);
     let mut pkt = Vec::with_capacity(DNS_MESSAGE_HEADER_SIZE + trimmed.len() + 6);
     // DNS_HEADER: Xid (u16 LE/host), flags1, flags2, counts (u16 host order matching DNS_MESSAGE_BUFFER)
     pkt.extend_from_slice(&xid.to_le_bytes());
@@ -1291,7 +1259,8 @@ fn encode_wire_question(name: &str, qtype: WORD, xid: WORD, recurse: bool) -> Op
     if !trimmed.is_empty() {
         for label in trimmed.split('.') {
             let b = label.as_bytes();
-            if b.is_empty() || b.len() > 63 {
+            let full_name = pkt.len() - DNS_MESSAGE_HEADER_SIZE + 1 + b.len() + 1;
+            if b.is_empty() || b.len() > 63 || full_name > DNS_MAX_NAME_LENGTH {
                 return None;
             }
             pkt.push(b.len() as u8);
@@ -1315,13 +1284,15 @@ fn host_short_and_fqdn() -> (String, String, String) {
     (name.clone(), name, String::new())
 }
 
-struct ResolvConfig {
-    servers_v4: Vec<[u8; 4]>,
-    servers_v6: Vec<[u8; 16]>,
-    search: Vec<String>,
+/// Global resolver configuration shared with IP Helper's adapter view.
+/// The file is a process-wide fallback, not a per-interface override.
+pub(super) struct ResolvConfig {
+    pub(super) servers_v4: Vec<[u8; 4]>,
+    pub(super) servers_v6: Vec<[u8; 16]>,
+    pub(super) search: Vec<String>,
 }
 
-fn parse_resolv_conf() -> ResolvConfig {
+pub(super) fn parse_resolv_conf() -> ResolvConfig {
     let mut cfg = ResolvConfig {
         servers_v4: Vec::new(),
         servers_v6: Vec::new(),
@@ -1616,6 +1587,13 @@ unsafe fn query_via_wire_libresolv(name: &str, qtype: WORD) -> Result<*mut u8, L
 // Exported Win64 APIs
 // ---------------------------------------------------------------------------
 
+/// Wine 12.0-rc2 dlls/dnsapi/dnsapi.spec lists this export without a
+/// prototype. Its DWORD WINAPI(void) declaration is in the published
+/// windns_undoc.h. Share the resolver's guest clock, including frozen time.
+pub unsafe extern "win64" fn GetCurrentTimeInSeconds() -> DWORD {
+    now_unix_secs() as DWORD
+}
+
 const DNS_CONTEXT_HANDLE_SENTINEL: usize = 0x0000_0000_D450_0001;
 
 pub unsafe extern "win64" fn DnsAcquireContextHandle_A(
@@ -1747,29 +1725,42 @@ pub unsafe extern "win64" fn DnsNameCompare_A(name1: LPCSTR, name2: LPCSTR) -> B
     if name1.is_null() || name2.is_null() {
         return FALSE;
     }
-    let s1 = read_ansi_z(name1, DEFAULT_MAX_STR_LEN);
-    let s2 = read_ansi_z(name2, DEFAULT_MAX_STR_LEN);
-    if dns_name_compare_str(&s1, &s2) { TRUE } else { FALSE }
+    use crate::kernel32::memory::read_terminated_text;
+    let Ok(s1) = read_terminated_text(name1 as usize, false, DEFAULT_MAX_STR_LEN) else {
+        return FALSE;
+    };
+    let Ok(s2) = read_terminated_text(name2 as usize, false, DEFAULT_MAX_STR_LEN) else {
+        return FALSE;
+    };
+    dns_name_compare_str(&s1, &s2) as BOOL
 }
 
 pub unsafe extern "win64" fn DnsNameCompare_W(name1: LPCWSTR, name2: LPCWSTR) -> BOOL {
-    if name1.is_null() && name2.is_null() {
-        return TRUE;
-    }
     if name1.is_null() || name2.is_null() {
-        return FALSE;
+        return (name1 == name2) as BOOL;
     }
-    let s1 = read_wide_z(name1, DEFAULT_MAX_STR_LEN);
-    let s2 = read_wide_z(name2, DEFAULT_MAX_STR_LEN);
-    if dns_name_compare_str(&s1, &s2) { TRUE } else { FALSE }
+    let Some(first) = wide_name_bytes(name1, DEFAULT_MAX_STR_LEN) else {
+        return FALSE;
+    };
+    let Some(second) = wide_name_bytes(name2, DEFAULT_MAX_STR_LEN) else {
+        return FALSE;
+    };
+    let comparable = |bytes| wide_name_units(bytes)
+        .rev()
+        .skip_while(|&c| c == b'.' as u16)
+        .map(crate::strings::wupper);
+    comparable(&first).eq(comparable(&second)) as BOOL
 }
 
 pub unsafe extern "win64" fn DnsValidateName_A(name: LPCSTR, format: u32) -> LONG {
-    if name.is_null() {
+    // A valid UTF-16 unit consumes at most three UTF-8 bytes. A surrogate
+    // pair consumes four bytes for two units.
+    let Ok(text) = crate::kernel32::memory::read_terminated_text(
+        name as usize, false, 3 * DNS_MAX_NAME_LENGTH + 1,
+    ) else {
         return ERROR_INVALID_NAME as LONG;
-    }
-    let s = read_ansi_z(name, DEFAULT_MAX_STR_LEN);
-    let units: Vec<u16> = s.encode_utf16().collect();
+    };
+    let units: Vec<u16> = text.encode_utf16().collect();
     dns_validate_name_units(&units, format)
 }
 
@@ -1778,21 +1769,91 @@ pub unsafe extern "win64" fn DnsValidateName_UTF8(name: LPCSTR, format: u32) -> 
 }
 
 pub unsafe extern "win64" fn DnsValidateName_W(name: LPCWSTR, format: u32) -> LONG {
-    if name.is_null() {
+    let Some(bytes) = wide_name_bytes(name, DNS_MAX_NAME_LENGTH + 1) else {
         return ERROR_INVALID_NAME as LONG;
-    }
-    let units = crate::strings::read_wide_units_z(name, DEFAULT_MAX_STR_LEN);
+    };
+    let units: Vec<u16> = wide_name_units(&bytes).collect();
     dns_validate_name_units(&units, format)
 }
 
-pub unsafe extern "win64" fn DnsRecordCompare(r1: *const u8, r2: *const u8) -> BOOL {
-    if r1.is_null() || r2.is_null() {
-        return FALSE;
+// wDataLength counts the payload representation. It may include name
+// metadata which is not stored inline. Read only fields that fit the
+// declared record and never use a caller's TXT count as an allocation size.
+#[derive(Clone, Copy)]
+struct RecordView {
+    base: *const u8,
+    header: DnsRecordHeader,
+    inline: usize,
+}
+
+unsafe fn checked_record(base: *const u8) -> Option<RecordView> {
+    use crate::kernel32::memory::inaccessible;
+    if base.is_null() || inaccessible(base as usize, DNS_RECORD_HEADER_SIZE, false).is_some() {
+        return None;
     }
-    let h1 = rd_hdr(r1);
-    let h2 = rd_hdr(r2);
+    let header = rd_hdr(base);
+    let declared = header.w_data_length as usize;
+    let data = (base as usize).checked_add(DNS_RECORD_HEADER_SIZE)?;
+    let (minimum, size) = match header.w_type {
+        DNS_TYPE_PTR | DNS_TYPE_NS | DNS_TYPE_CNAME | DNS_TYPE_MB | DNS_TYPE_MD
+        | DNS_TYPE_MF | DNS_TYPE_MG | DNS_TYPE_MR => (8, 8),
+        DNS_TYPE_MINFO | DNS_TYPE_RP => (16, 16),
+        DNS_TYPE_MX | DNS_TYPE_AFSDB | DNS_TYPE_RT => (10, 16),
+        DNS_TYPE_SOA => (36, 40),
+        DNS_TYPE_SRV => (14, 16),
+        DNS_TYPE_WINSR => (24, 24),
+        DNS_TYPE_NXT => (10, declared),
+        DNS_TYPE_SIG => (32, declared),
+        DNS_TYPE_HINFO | DNS_TYPE_ISDN | DNS_TYPE_TEXT | DNS_TYPE_X25 => {
+            if declared < 4 || inaccessible(data, 4, false).is_some() {
+                return None;
+            }
+            let count = rd_data_u32(base, 0) as usize;
+            let bytes = count.checked_mul(8)?.checked_add(8)?;
+            (if count == 0 { 4 } else { bytes }, bytes)
+        }
+        _ => (0, declared),
+    };
+    let inline = declared.min(size);
+    if declared < minimum || (inline != 0 && inaccessible(data, inline, false).is_some()) {
+        return None;
+    }
+    Some(RecordView { base, header, inline })
+}
+
+// Snapshot links before copying, detaching, or freeing anything. A cycle or
+// an unreadable successor invalidates the chain without mutating the caller.
+unsafe fn checked_record_set(mut base: *const u8) -> Option<Vec<RecordView>> {
+    let mut known = std::collections::HashSet::new();
+    let mut records = Vec::new();
+    while !base.is_null() {
+        known.try_reserve(1).ok()?;
+        if !known.insert(base) {
+            return None;
+        }
+        let view = checked_record(base)?;
+        records.try_reserve(1).ok()?;
+        records.push(view);
+        base = view.header.p_next;
+    }
+    Some(records)
+}
+
+pub unsafe extern "win64" fn DnsRecordCompare(r1: *const u8, r2: *const u8) -> BOOL {
+    let (Some(first), Some(second)) = (checked_record(r1), checked_record(r2)) else {
+        return FALSE;
+    };
+    compare_records(first, second, false)
+}
+
+unsafe fn compare_records(first: RecordView, second: RecordView, as_set: bool) -> BOOL {
+    let (r1, r2) = (first.base, second.base);
+    let (h1, h2) = (first.header, second.header);
+    // Set comparison converts both records to the same representation, as
+    // DnsRecordCopyEx does. Single-record comparison checks exact lengths.
     if h1.w_type != h2.w_type
-        || h1.w_data_length != h2.w_data_length
+        || first.inline != second.inline
+        || (!as_set && h1.w_data_length != h2.w_data_length)
         || !flags_equal_ignoring_charset(h1.flags, h2.flags)
         || h1.dw_reserved != h2.dw_reserved
     {
@@ -1805,7 +1866,7 @@ pub unsafe extern "win64" fn DnsRecordCompare(r1: *const u8, r2: *const u8) -> B
         return FALSE;
     }
 
-    let data_len = h1.w_data_length as usize;
+    let data_len = first.inline;
     let eq_inline_bytes = |offset: usize, len: usize| -> bool {
         if offset.checked_add(len).is_none_or(|end| end > data_len) {
             return false;
@@ -1820,7 +1881,10 @@ pub unsafe extern "win64" fn DnsRecordCompare(r1: *const u8, r2: *const u8) -> B
         if len == 0 {
             return true;
         }
-        if p1.is_null() || p2.is_null() {
+        if p1.is_null() || p2.is_null()
+            || crate::kernel32::memory::inaccessible(p1 as usize, len, false).is_some()
+            || crate::kernel32::memory::inaccessible(p2 as usize, len, false).is_some()
+        {
             return false;
         }
         std::slice::from_raw_parts(p1, len) == std::slice::from_raw_parts(p2, len)
@@ -2018,17 +2082,14 @@ pub unsafe extern "win64" fn DnsRecordCopyEx(
     char_set_in: u32,
     char_set_out: u32,
 ) -> *mut u8 {
-    if src.is_null() {
+    let Some(view) = checked_record(src) else {
         return std::ptr::null_mut();
-    }
-    let src_hdr = rd_hdr(src);
-    let data_bytes = match src_hdr.w_type {
-        DNS_TYPE_HINFO | DNS_TYPE_ISDN | DNS_TYPE_TEXT | DNS_TYPE_X25 => {
-            let count = rd_data_u32(src, 0) as usize;
-            (8 + count * 8).max(src_hdr.w_data_length as usize)
-        }
-        _ => src_hdr.w_data_length as usize,
     };
+    copy_record(view, char_set_in, char_set_out)
+}
+
+unsafe fn copy_record(view: RecordView, char_set_in: u32, char_set_out: u32) -> *mut u8 {
+    let RecordView { base: src, header: src_hdr, inline: data_bytes } = view;
     let copy_len = DNS_RECORD_HEADER_SIZE + data_bytes;
     let dst = alloc_record_raw(data_bytes);
     if dst.is_null() {
@@ -2054,7 +2115,8 @@ pub unsafe extern "win64" fn DnsRecordCopyEx(
 
     let ok = match src_hdr.w_type {
         DNS_TYPE_HINFO | DNS_TYPE_ISDN | DNS_TYPE_TEXT | DNS_TYPE_X25 => {
-            let count = rd_data_u32(src, 0) as usize;
+            let count = data_bytes.saturating_sub(8) / 8;
+            wr_data_u32(dst, 0, count as u32);
             let mut all_ok = true;
             for i in 0..count {
                 let s = rd_data_ptr(src, 8 + i * 8);
@@ -2196,15 +2258,16 @@ pub unsafe extern "win64" fn DnsRecordSetCopyEx(
 ) -> *mut u8 {
     let mut head: *mut u8 = std::ptr::null_mut();
     let mut tail: *mut u8 = std::ptr::null_mut();
-    let mut cur = src_set;
-    while !cur.is_null() {
-        let copied = DnsRecordCopyEx(cur, char_set_in, char_set_out);
+    let Some(records) = checked_record_set(src_set) else {
+        return std::ptr::null_mut();
+    };
+    for view in records {
+        let copied = copy_record(view, char_set_in, char_set_out);
         if copied.is_null() {
             DnsRecordListFree(head, DNS_FREE_RECORD_LIST);
             return std::ptr::null_mut();
         }
         append_record(&mut head, &mut tail, copied);
-        cur = rd_hdr(cur).p_next;
     }
     head
 }
@@ -2215,13 +2278,16 @@ pub unsafe extern "win64" fn DnsRecordListFree(list: *mut u8, free_type: u32) {
     }
     match free_type {
         DNS_FREE_RECORD_LIST => {
-            let mut cur = list;
-            while !cur.is_null() {
-                let hdr = rd_hdr(cur);
+            let Some(records) = checked_record_set(list) else {
+                return;
+            };
+            for record in records {
+                let cur = record.base;
+                let hdr = record.header;
                 crate::heap::free(hdr.p_name as LPVOID);
                 match hdr.w_type {
                     DNS_TYPE_HINFO | DNS_TYPE_ISDN | DNS_TYPE_TEXT | DNS_TYPE_X25 => {
-                        let count = rd_data_u32(cur, 0) as usize;
+                        let count = record.inline.saturating_sub(8) / 8;
                         for i in 0..count {
                             crate::heap::free(rd_data_ptr(cur, 8 + i * 8) as LPVOID);
                         }
@@ -2261,9 +2327,7 @@ pub unsafe extern "win64" fn DnsRecordListFree(list: *mut u8, free_type: u32) {
                     }
                     _ => {}
                 }
-                let next = hdr.p_next;
                 crate::heap::free(cur as LPVOID);
-                cur = next;
             }
         }
         DNS_FREE_FLAT | DNS_FREE_PARSED_MESSAGE_FIELDS => {
@@ -2283,123 +2347,75 @@ pub unsafe extern "win64" fn DnsRecordSetCompare(
     diff1: *mut *mut u8,
     diff2: *mut *mut u8,
 ) -> BOOL {
-    if !diff1.is_null() {
-        std::ptr::write_unaligned(diff1, std::ptr::null_mut());
+    use crate::kernel32::memory::inaccessible;
+    let outputs = [diff1, diff2];
+    for output in outputs {
+        if !output.is_null()
+            && inaccessible(output as usize, std::mem::size_of::<*mut u8>(), true).is_some()
+        {
+            return FALSE;
+        }
     }
-    if !diff2.is_null() {
-        std::ptr::write_unaligned(diff2, std::ptr::null_mut());
+    for output in outputs {
+        if !output.is_null() {
+            output.write_unaligned(std::ptr::null_mut());
+        }
     }
     if set1.is_null() && set2.is_null() {
         return FALSE;
     }
-    if !set1.is_null() && set2.is_null() {
-        if !diff1.is_null() {
-            let cs = flags_charset(rd_hdr(set1).flags);
-            let out_cs = if cs == DNS_CHARSET_UNKNOWN { DNS_CHARSET_UNICODE } else { cs };
-            std::ptr::write_unaligned(diff1, DnsRecordSetCopyEx(set1, cs, out_cs));
-        }
+    let (Some(first), Some(second)) = (checked_record_set(set1), checked_record_set(set2)) else {
         return FALSE;
-    }
-    if set1.is_null() && !set2.is_null() {
-        if !diff2.is_null() {
-            let cs = flags_charset(rd_hdr(set2).flags);
-            let out_cs = if cs == DNS_CHARSET_UNKNOWN { DNS_CHARSET_UNICODE } else { cs };
-            std::ptr::write_unaligned(diff2, DnsRecordSetCopyEx(set2, cs, out_cs));
-        }
-        return FALSE;
-    }
+    };
 
     let mut equal = true;
-    let mut d1_head: *mut u8 = std::ptr::null_mut();
-    let mut d1_tail: *mut u8 = std::ptr::null_mut();
-    let mut d2_head: *mut u8 = std::ptr::null_mut();
-    let mut d2_tail: *mut u8 = std::ptr::null_mut();
-
-    let mut r = set1 as *const u8;
-    while !r.is_null() {
-        let mut found = false;
-        let mut t = set2 as *const u8;
-        while !t.is_null() {
-            if DnsRecordCompare(r, t) != FALSE {
-                found = true;
+    let mut heads = [std::ptr::null_mut(); 2];
+    for (index, (rows, other)) in [(&first, &second), (&second, &first)].into_iter().enumerate() {
+        let mut tail = std::ptr::null_mut();
+        for &row in rows {
+            if other.iter().any(|&candidate| compare_records(row, candidate, true) != FALSE) {
+                continue;
+            }
+            equal = false;
+            // Only the last write survives when both output slots coincide.
+            if outputs[index].is_null() || (index == 0 && diff1 == diff2) {
                 break;
             }
-            t = rd_hdr(t).p_next;
-        }
-        if !found {
-            equal = false;
-            if !diff1.is_null() {
-                let cs = flags_charset(rd_hdr(r).flags);
-                let out_cs = if cs == DNS_CHARSET_UNKNOWN { DNS_CHARSET_UNICODE } else { cs };
-                let cp = DnsRecordCopyEx(r, cs, out_cs);
-                if cp.is_null() {
-                    DnsRecordListFree(d1_head, DNS_FREE_RECORD_LIST);
-                    return FALSE;
+            let cs = flags_charset(row.header.flags);
+            let out_cs = if cs == DNS_CHARSET_UNKNOWN { DNS_CHARSET_UNICODE } else { cs };
+            let copy = copy_record(row, cs, out_cs);
+            if copy.is_null() {
+                for head in heads {
+                    DnsRecordListFree(head, DNS_FREE_RECORD_LIST);
                 }
-                append_record(&mut d1_head, &mut d1_tail, cp);
+                return FALSE;
             }
+            append_record(&mut heads[index], &mut tail, copy);
         }
-        r = rd_hdr(r).p_next;
     }
-
-    let mut t = set2 as *const u8;
-    while !t.is_null() {
-        let mut found = false;
-        let mut r = set1 as *const u8;
-        while !r.is_null() {
-            if DnsRecordCompare(r, t) != FALSE {
-                found = true;
-                break;
-            }
-            r = rd_hdr(r).p_next;
+    for (output, head) in outputs.into_iter().zip(heads) {
+        if !output.is_null() {
+            output.write_unaligned(head);
         }
-        if !found {
-            equal = false;
-            if !diff2.is_null() {
-                let cs = flags_charset(rd_hdr(t).flags);
-                let out_cs = if cs == DNS_CHARSET_UNKNOWN { DNS_CHARSET_UNICODE } else { cs };
-                let cp = DnsRecordCopyEx(t, cs, out_cs);
-                if cp.is_null() {
-                    DnsRecordListFree(d1_head, DNS_FREE_RECORD_LIST);
-                    DnsRecordListFree(d2_head, DNS_FREE_RECORD_LIST);
-                    return FALSE;
-                }
-                append_record(&mut d2_head, &mut d2_tail, cp);
-            }
-        }
-        t = rd_hdr(t).p_next;
     }
-
-    if !diff1.is_null() {
-        std::ptr::write_unaligned(diff1, d1_head);
-    } else {
-        DnsRecordListFree(d1_head, DNS_FREE_RECORD_LIST);
-    }
-    if !diff2.is_null() {
-        std::ptr::write_unaligned(diff2, d2_head);
-    } else {
-        DnsRecordListFree(d2_head, DNS_FREE_RECORD_LIST);
-    }
-
-    if equal { TRUE } else { FALSE }
+    equal as BOOL
 }
 
 pub unsafe extern "win64" fn DnsRecordSetDetach(set: *mut u8) -> *mut u8 {
-    let mut cur = set;
-    while !cur.is_null() {
-        let mut h = rd_hdr(cur);
-        if !h.p_next.is_null() {
-            let next_h = rd_hdr(h.p_next);
-            if next_h.p_next.is_null() {
-                let detached = h.p_next;
-                h.p_next = std::ptr::null_mut();
-                wr_hdr(cur, h);
-                return detached;
-            }
-        }
-        cur = h.p_next;
+    let Some(records) = checked_record_set(set) else {
+        return std::ptr::null_mut();
+    };
+    let [.., previous, last] = records.as_slice() else {
+        return std::ptr::null_mut();
+    };
+    let link = previous.base.cast_mut().cast::<*mut u8>();
+    if crate::kernel32::memory::inaccessible(link as usize, std::mem::size_of::<*mut u8>(), true)
+        .is_some()
+    {
+        return std::ptr::null_mut();
     }
-    std::ptr::null_mut()
+    link.write_unaligned(std::ptr::null_mut());
+    last.base.cast_mut()
 }
 
 pub unsafe extern "win64" fn DnsExtractRecordsFromMessage_UTF8(
@@ -2418,6 +2434,43 @@ pub unsafe extern "win64" fn DnsExtractRecordsFromMessage_W(
     extract_message_records_impl(buffer, len, DNS_CHARSET_UNICODE, result)
 }
 
+unsafe fn write_wire_question(
+    buffer: *mut u8,
+    size: *mut DWORD,
+    name: LPCSTR,
+    wide: bool,
+    qtype: WORD,
+    xid: WORD,
+    recurse: BOOL,
+) -> BOOL {
+    use crate::kernel32::memory::{inaccessible, read_terminated_text};
+    if size.is_null()
+        || name.is_null()
+        || inaccessible(size as usize, std::mem::size_of::<DWORD>(), false).is_some()
+        || inaccessible(size as usize, std::mem::size_of::<DWORD>(), true).is_some()
+    {
+        return FALSE;
+    }
+    let limit = DNS_MAX_NAME_LENGTH + 1;
+    let Ok(text) = read_terminated_text(name as usize, wide, limit) else {
+        return FALSE;
+    };
+    let Some(pkt) = encode_wire_question(&text, qtype, xid, recurse != FALSE) else {
+        return FALSE;
+    };
+    let cap = size.read_unaligned() as usize;
+    size.write_unaligned(pkt.len() as DWORD);
+    if buffer.is_null() || cap < pkt.len() {
+        crate::teb::set_last_error(ERROR_MORE_DATA);
+        return FALSE;
+    }
+    if inaccessible(buffer as usize, pkt.len(), true).is_some() {
+        return FALSE;
+    }
+    std::ptr::copy_nonoverlapping(pkt.as_ptr(), buffer, pkt.len());
+    TRUE
+}
+
 pub unsafe extern "win64" fn DnsWriteQuestionToBuffer_UTF8(
     buffer: *mut u8,
     size: *mut DWORD,
@@ -2426,21 +2479,7 @@ pub unsafe extern "win64" fn DnsWriteQuestionToBuffer_UTF8(
     xid: WORD,
     recurse: BOOL,
 ) -> BOOL {
-    if size.is_null() || name.is_null() {
-        return FALSE;
-    }
-    let name_str = read_ansi_z(name, DEFAULT_MAX_STR_LEN);
-    let Some(pkt) = encode_wire_question(&name_str, qtype, xid, recurse != FALSE) else {
-        return FALSE;
-    };
-    let cap = std::ptr::read_unaligned(size) as usize;
-    std::ptr::write_unaligned(size, pkt.len() as DWORD);
-    if buffer.is_null() || cap < pkt.len() {
-        crate::teb::set_last_error(ERROR_MORE_DATA);
-        return FALSE;
-    }
-    std::ptr::copy_nonoverlapping(pkt.as_ptr(), buffer, pkt.len());
-    TRUE
+    write_wire_question(buffer, size, name, false, qtype, xid, recurse)
 }
 
 pub unsafe extern "win64" fn DnsWriteQuestionToBuffer_W(
@@ -2451,21 +2490,7 @@ pub unsafe extern "win64" fn DnsWriteQuestionToBuffer_W(
     xid: WORD,
     recurse: BOOL,
 ) -> BOOL {
-    if size.is_null() || name.is_null() {
-        return FALSE;
-    }
-    let name_str = read_wide_z(name, DEFAULT_MAX_STR_LEN);
-    let Some(pkt) = encode_wire_question(&name_str, qtype, xid, recurse != FALSE) else {
-        return FALSE;
-    };
-    let cap = std::ptr::read_unaligned(size) as usize;
-    std::ptr::write_unaligned(size, pkt.len() as DWORD);
-    if buffer.is_null() || cap < pkt.len() {
-        crate::teb::set_last_error(ERROR_MORE_DATA);
-        return FALSE;
-    }
-    std::ptr::copy_nonoverlapping(pkt.as_ptr(), buffer, pkt.len());
-    TRUE
+    write_wire_question(buffer, size, name.cast(), true, qtype, xid, recurse)
 }
 
 pub unsafe extern "win64" fn DnsQuery_UTF8(
@@ -2944,22 +2969,40 @@ pub unsafe extern "win64" fn DnsReplaceRecordSetW(
 // (Copyright 2006 Matthew Kehrer and Hans Leidekker, LGPL-2.1-or-later)
 // and include/windns.h. Keep UTF-16 code units intact, including unpaired
 // surrogates. Copying bytes also supports odd addresses in guest buffers.
-unsafe fn service_copy<T: Copy>(source: *const T, count: usize) -> Result<*mut T, u32> {
+unsafe fn service_address<T: Copy>(source: *const T) -> Result<*mut T, u32> {
     if source.is_null() {
         return Ok(std::ptr::null_mut());
     }
-    let bytes = count.checked_mul(std::mem::size_of::<T>()).ok_or(ERROR_NOT_ENOUGH_MEMORY)?;
-    let dest = crate::heap::alloc(bytes, false).cast::<u8>();
+    let bytes = std::mem::size_of::<T>();
+    if crate::kernel32::memory::inaccessible(source as usize, bytes, false).is_some() {
+        return Err(ERROR_INVALID_PARAMETER);
+    }
+    let dest = crate::heap::alloc(bytes, false).cast::<T>();
     if dest.is_null() {
         return Err(ERROR_NOT_ENOUGH_MEMORY);
     }
-    std::ptr::copy_nonoverlapping(source.cast::<u8>(), dest, bytes);
-    Ok(dest.cast())
+    dest.write_unaligned(source.read_unaligned());
+    Ok(dest)
 }
 
 unsafe fn service_name(source: LPCWSTR) -> Result<LPWSTR, u32> {
-    let count = crate::strings::wcslen(source).checked_add(1).ok_or(ERROR_NOT_ENOUGH_MEMORY)?;
-    service_copy(source, count)
+    if source.is_null() {
+        return Ok(std::ptr::null_mut());
+    }
+    let bytes = crate::kernel32::memory::read_terminated_bytes::<2>(
+        source as usize, DEFAULT_MAX_STR_LEN,
+    ).map_err(|status| match status {
+        ERROR_NOT_ENOUGH_MEMORY => status,
+        _ => ERROR_INVALID_PARAMETER,
+    })?;
+    let size = bytes.len().checked_add(2).ok_or(ERROR_NOT_ENOUGH_MEMORY)?;
+    let dest = crate::heap::alloc(size, false).cast::<u8>();
+    if dest.is_null() {
+        return Err(ERROR_NOT_ENOUGH_MEMORY);
+    }
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), dest, bytes.len());
+    dest.add(bytes.len()).cast::<u16>().write_unaligned(0);
+    Ok(dest.cast())
 }
 
 pub unsafe extern "win64" fn DnsServiceConstructInstance(
@@ -2990,8 +3033,8 @@ pub unsafe extern "win64" fn DnsServiceConstructInstance(
     let result = (|| -> Result<(), u32> {
         val.psz_instance_name = service_name(name)?;
         val.psz_host_name = service_name(host)?;
-        val.ip4_address = service_copy(ip4, 1)?;
-        val.ip6_address = service_copy(ip6, 1)?;
+        val.ip4_address = service_address(ip4)?;
+        val.ip6_address = service_address(ip6)?;
         if count != 0 {
             let bytes = (count as usize).checked_mul(std::mem::size_of::<LPWSTR>())
                 .ok_or(ERROR_NOT_ENOUGH_MEMORY)?;
@@ -3025,7 +3068,11 @@ pub unsafe extern "win64" fn DnsServiceConstructInstance(
 }
 
 pub unsafe extern "win64" fn DnsServiceCopyInstance(original: *const DnsServiceInstance) -> *mut DnsServiceInstance {
-    if original.is_null() {
+    if original.is_null()
+        || crate::kernel32::memory::inaccessible(
+            original as usize, std::mem::size_of::<DnsServiceInstance>(), false,
+        ).is_some()
+    {
         crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
         return std::ptr::null_mut();
     }
@@ -3122,6 +3169,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn resolver_clock_uses_whole_guest_seconds_since_1970() {
+        type Seconds = unsafe extern "win64" fn() -> DWORD;
+        let _: Seconds = GetCurrentTimeInSeconds;
+        let entry = crate::lookup("dnsapi.dll", "GetCurrentTimeInSeconds").unwrap();
+        let f: Seconds = unsafe { std::mem::transmute(entry) };
+        let epoch = crate::types::EPOCH_DIFF_100NS;
+        assert_eq!(unix_secs(epoch - 1), 0);
+        assert_eq!(unix_secs(epoch + 9_999_999), 0);
+        assert_eq!(unix_secs(epoch + 10_000_000), 1);
+        assert_eq!(unix_secs(crate::types::unix_to_filetime(1_700_000_000, 999_999_900)), 1_700_000_000);
+        let before = now_unix_secs();
+        let reported = unsafe { f() };
+        let after = now_unix_secs();
+        assert!((before.min(after)..=before.max(after)).contains(&u64::from(reported)));
+    }
+
+    #[test]
     fn dns_config_and_local_records_use_the_configured_guest_name() {
         unsafe {
             let computer = crate::config::app_config().computer_name;
@@ -3200,6 +3264,164 @@ mod tests {
     use crate::strings::to_wide_z;
 
     #[test]
+    fn service_construction_rejects_unreadable_inputs_and_partial_property_pairs() {
+        use std::ptr::null;
+        unsafe {
+            let denied = 1usize as LPCWSTR;
+            let host = crate::strings::to_wide_z("fixture.test");
+            let keys = [host.as_ptr(), host.as_ptr()];
+            let values = [host.as_ptr(), denied];
+            assert!(DnsServiceCopyInstance(denied.cast()).is_null());
+            assert!(DnsServiceConstructInstance(
+                denied, null(), null(), null(), 0, 0, 0, 0, null(), null(),
+            ).is_null());
+            assert!(DnsServiceConstructInstance(
+                null(), host.as_ptr(), denied.cast(), null(), 0, 0, 0, 0, null(), null(),
+            ).is_null());
+            assert!(DnsServiceConstructInstance(
+                null(), null(), null(), denied.cast(), 0, 0, 0, 0, null(), null(),
+            ).is_null());
+            assert!(DnsServiceConstructInstance(
+                null(), host.as_ptr(), null(), null(), 10, 0, 0, 2, keys.as_ptr(), values.as_ptr(),
+            ).is_null());
+            assert_eq!(crate::teb::last_error(), ERROR_INVALID_PARAMETER);
+        }
+    }
+
+    #[test]
+    fn name_checks_preserve_unpaired_units_and_fold_non_ascii_ordinally() {
+        unsafe {
+            let mixed = to_wide_z("Ångström.Example.");
+            let lower = to_wide_z("ångström.example");
+            assert_eq!(DnsNameCompare_W(mixed.as_ptr(), lower.as_ptr()), TRUE);
+            let mut odd = [0u8; 7];
+            let hi = odd.as_mut_ptr().add(1).cast::<u16>();
+            hi.write_unaligned(0xd800);
+            hi.add(1).write_unaligned(b'.' as u16);
+            assert_eq!(DnsNameCompare_W(hi, [0xd801, 0].as_ptr()), FALSE);
+            assert_eq!(DnsNameCompare_W(hi, [0xd800, 0].as_ptr()), TRUE);
+            assert_eq!(DnsValidateName_W(hi, DNS_NAME_HOSTNAME_FULL), DNS_ERROR_NON_RFC_NAME);
+            assert_eq!(DnsNameCompare_A(1usize as LPCSTR, b"x\0".as_ptr()), FALSE);
+            assert_eq!(DnsNameCompare_W(hi, 1usize as LPCWSTR), FALSE);
+            assert_eq!(DnsValidateName_W(1usize as LPCWSTR, DNS_NAME_DOMAIN), ERROR_INVALID_NAME as LONG);
+            assert_eq!(DnsValidateName_UTF8(1usize as LPCSTR, DNS_NAME_DOMAIN), ERROR_INVALID_NAME as LONG);
+        }
+    }
+
+    #[test]
+    fn domain_limit_counts_wire_labels_including_the_root() {
+        let label = "a".repeat(63);
+        let last = "b".repeat(61);
+        let full = format!("{label}.{label}.{label}.{last}");
+        for (suffix, expected) in [
+            ("", ERROR_SUCCESS),
+            (".", ERROR_SUCCESS),
+            ("y", ERROR_INVALID_NAME),
+            ("yz", ERROR_INVALID_NAME),
+        ] {
+            let text = format!("{full}{suffix}");
+            let wide = to_wide_z(&text);
+            let narrow = format!("{text}\0");
+            unsafe {
+                assert_eq!(DnsValidateName_W(wide.as_ptr(), DNS_NAME_DOMAIN), expected as LONG);
+                assert_eq!(DnsValidateName_UTF8(narrow.as_ptr(), DNS_NAME_HOSTNAME_FULL), expected as LONG);
+            }
+            assert_eq!(encode_wire_question(&text, DNS_TYPE_A, 0, false).is_some(), expected == 0);
+        }
+    }
+
+    #[test]
+    fn reject_cyclic_record_sets_bad_links_and_unbounded_txt_counts() {
+        use std::ptr::null_mut;
+        let mut first = [0u8; DNS_RECORD_MIN_SIZE + 1];
+        let mut second = [0u8; DNS_RECORD_MIN_SIZE + 1];
+        unsafe {
+            let a = first.as_mut_ptr().add(1);
+            let b = second.as_mut_ptr().add(1);
+            let inaccessible = 1usize as *mut u8;
+            let mut header = DnsRecordHeader {
+                p_next: b,
+                p_name: b"fixture.test\0".as_ptr().cast_mut(),
+                w_type: DNS_TYPE_A,
+                w_data_length: 4,
+                flags: make_flags(DNS_SECTION_ANSWER, 0, DNS_CHARSET_UTF8, 0, 0),
+                dw_ttl: 60,
+                dw_reserved: 0,
+            };
+            wr_hdr(a, header);
+            for invalid in [a, b, inaccessible] {
+                header.p_next = invalid;
+                wr_hdr(b, header);
+                let mut diff = a;
+                assert!(DnsRecordSetCopyEx(a, DNS_CHARSET_UTF8, DNS_CHARSET_ANSI).is_null());
+                assert_eq!(DnsRecordSetCompare(a, a, &mut diff, null_mut()), FALSE);
+                assert!(diff.is_null());
+                assert!(DnsRecordSetDetach(a).is_null());
+                assert_eq!(rd_hdr(a).p_next, b);
+                assert_eq!(rd_hdr(b).p_next, invalid);
+            }
+            header.p_next = null_mut();
+            header.w_type = DNS_TYPE_TEXT;
+            header.w_data_length = 16;
+            wr_hdr(b, header);
+            for count in [2, u32::MAX] {
+                wr_data_u32(b, 0, count);
+                assert_eq!(DnsRecordCompare(b, b), FALSE);
+                assert!(DnsRecordCopyEx(b, DNS_CHARSET_UTF8, DNS_CHARSET_UNICODE).is_null());
+            }
+            wr_data_u32(b, 0, 1);
+            wr_data_ptr(b, 8, inaccessible);
+            assert_eq!(DnsRecordCompare(b, b), FALSE);
+            assert!(DnsRecordSetCopyEx(a, DNS_CHARSET_UTF8, DNS_CHARSET_UNICODE).is_null());
+            header.w_type = DNS_TYPE_SRV;
+            header.w_data_length = 4;
+            wr_hdr(b, header);
+            assert!(DnsRecordCopyEx(b, DNS_CHARSET_UTF8, DNS_CHARSET_ANSI).is_null());
+            assert_eq!(DnsRecordCompare(inaccessible, a), FALSE);
+            assert_eq!(DnsRecordSetCompare(a, b, inaccessible.cast(), null_mut()), FALSE);
+        }
+    }
+
+    #[test]
+    fn record_set_differences_own_both_names_and_preserve_unaligned_outputs() {
+        let mut one = [0u8; DNS_RECORD_MIN_SIZE + 1];
+        let mut two = [0u8; DNS_RECORD_MIN_SIZE + 1];
+        let mut slots = [0x5au8; 18];
+        unsafe {
+            let a = one.as_mut_ptr().add(1);
+            let b = two.as_mut_ptr().add(1);
+            let left = slots.as_mut_ptr().add(1).cast::<*mut u8>();
+            let right = left.add(1);
+            let header = DnsRecordHeader {
+                p_next: std::ptr::null_mut(),
+                p_name: b"fixture.test\0".as_ptr().cast_mut(),
+                w_type: DNS_TYPE_A,
+                w_data_length: 4,
+                flags: make_flags(DNS_SECTION_ANSWER, 0, DNS_CHARSET_UTF8, 0, 0),
+                dw_ttl: 1,
+                dw_reserved: 0,
+            };
+            wr_hdr(a, header);
+            wr_hdr(b, DnsRecordHeader { dw_ttl: 2, ..header });
+            wr_data_u32(a, 0, 0x010200c0);
+            wr_data_u32(b, 0, 0x010200c0);
+            assert_eq!(DnsRecordSetCompare(a, b, left, right), TRUE);
+            assert!(left.read_unaligned().is_null() && right.read_unaligned().is_null());
+            wr_data_u32(b, 0, 0x020200c0);
+            assert_eq!(DnsRecordSetCompare(a, b, left, right), FALSE);
+            for (slot, src) in [(left, a), (right, b)] {
+                let record = slot.read_unaligned();
+                assert!(!record.is_null());
+                assert_ne!(record, src);
+                assert_ne!(rd_hdr(record).p_name, header.p_name);
+                assert_eq!(DnsRecordCompare(record, src), TRUE);
+                DnsRecordListFree(record, DNS_FREE_RECORD_LIST);
+            }
+            assert_eq!((slots[0], slots[17]), (0x5a, 0x5a));
+        }
+    }
+
+    #[test]
     fn name_compare_and_validate_match_wine() {
         unsafe {
             assert_eq!(DnsNameCompare_A(std::ptr::null(), std::ptr::null()), TRUE);
@@ -3238,6 +3460,100 @@ mod tests {
             }
             assert_eq!(DnsValidateName_W(std::ptr::null(), DNS_NAME_DOMAIN), ERROR_INVALID_NAME as LONG);
         }
+    }
+
+    #[test]
+    fn question_buffers_handle_odd_addresses_and_keep_short_output_intact() {
+        let mut name = [0u8; 23];
+        for (index, unit) in "a.test.".encode_utf16().enumerate() {
+            name[1 + index * 2..3 + index * 2].copy_from_slice(&unit.to_le_bytes());
+        }
+        let mut length = [0x5a; 6];
+        let mut wide = [0xa5; 32];
+        let mut utf8 = [0xa5; 32];
+        unsafe {
+            let size = length.as_mut_ptr().add(1).cast::<u32>();
+            let input = name.as_ptr().add(1).cast::<u16>();
+            let out = wide.as_mut_ptr().add(1);
+            size.write_unaligned(23);
+            assert_eq!(
+                DnsWriteQuestionToBuffer_W(out, size, input, DNS_TYPE_AAAA, 7, TRUE),
+                FALSE
+            );
+            assert_eq!(size.read_unaligned(), 24);
+            assert_eq!(wide, [0xa5; 32]);
+            assert_eq!(
+                DnsWriteQuestionToBuffer_W(out, size, input, DNS_TYPE_AAAA, 7, TRUE),
+                TRUE
+            );
+            assert_eq!(
+                DnsWriteQuestionToBuffer_UTF8(
+                    utf8.as_mut_ptr().add(1),
+                    size,
+                    b"a.test\0".as_ptr(),
+                    DNS_TYPE_AAAA,
+                    7,
+                    TRUE
+                ),
+                TRUE
+            );
+            assert_eq!(wide, utf8);
+            assert_eq!(&wide[13..25], b"\x01a\x04test\0\0\x1c\0\x01");
+            assert_eq!(
+                (wide[0], wide[25], length[0], length[5]),
+                (0xa5, 0xa5, 0x5a, 0x5a)
+            );
+            assert_eq!(
+                DnsWriteQuestionToBuffer_W(out, size, 1usize as *const u16, DNS_TYPE_A, 7, FALSE),
+                FALSE
+            );
+            assert_eq!(
+                DnsExtractRecordsFromMessage_W(out, 24, 1usize as *mut *mut u8),
+                ERROR_INVALID_PARAMETER as LONG
+            );
+            assert_eq!(
+                DnsExtractRecordsFromMessage_W(1usize as *const u8, 24, &mut std::ptr::null_mut()),
+                ERROR_INVALID_PARAMETER as LONG
+            );
+        }
+    }
+
+    #[test]
+    fn wire_record_boundaries_cover_compression_and_expanded_metadata() {
+        // CNAME's RDATA omits the terminating NUL. The next answer's root
+        // name must not be consumed to complete the malformed CNAME.
+        let message = [
+            0, 0, 0x80, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 5, 0, 1, 0, 0, 0, 1, 0, 2, 1, b'a', 0, 0,
+            1, 0, 1, 0, 0, 0, 1, 0, 4, 192, 0, 2, 42,
+        ];
+        let mut txt = vec![
+            0, 0, 0x80, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 16, 0, 1, 0, 0, 0, 1, 0x20, 0,
+        ];
+        txt.resize(txt.len() + 8192, 0);
+        unsafe {
+            let sentinel = 1usize as *mut u8;
+            let mut out = sentinel;
+            for input in [&message[..], &txt[..]] {
+                assert_eq!(
+                    DnsExtractRecordsFromMessage_UTF8(
+                        input.as_ptr(),
+                        input.len() as WORD,
+                        &mut out
+                    ),
+                    DNS_ERROR_BAD_PACKET
+                );
+                assert_eq!(out, sentinel);
+            }
+        }
+        let valid = [
+            "a".repeat(63),
+            "b".repeat(63),
+            "c".repeat(63),
+            "d".repeat(61),
+        ]
+        .join(".");
+        assert!(encode_wire_question(&valid, DNS_TYPE_A, 1, true).is_some());
+        assert!(encode_wire_question(&(valid + "e"), DNS_TYPE_A, 1, true).is_none());
     }
 
     #[test]
@@ -3292,6 +3608,14 @@ mod tests {
             assert_eq!(DnsExtractRecordsFromMessage_W(msg_srv.as_ptr(), msg_srv.len() as WORD, &mut rec_w), 0);
             let h = rd_hdr(rec_w);
             assert_eq!(h.w_type, DNS_TYPE_SRV);
+            assert_eq!(h.w_data_length, 16 + 2 * 15);
+            let copy = DnsRecordCopyEx(rec_w, DNS_CHARSET_UNICODE, DNS_CHARSET_UTF8);
+            assert!(!copy.is_null());
+            assert_eq!(rd_hdr(copy).w_data_length, 16);
+            assert_ne!(rd_data_ptr(copy, 0), rd_data_ptr(rec_w, 0));
+            assert_eq!(read_ansi_z(rd_data_ptr(copy, 0), 64), "dc.example.org");
+            assert_eq!(DnsRecordSetCompare(rec_w, copy, std::ptr::null_mut(), std::ptr::null_mut()), TRUE);
+            DnsRecordListFree(copy, DNS_FREE_RECORD_LIST);
             assert_eq!(read_wide_z(h.p_name as *const u16, 256), "_ldap._tcp.example.org");
             assert_eq!(read_wide_z(rd_data_ptr(rec_w, 0) as *const u16, 256), "dc.example.org");
             assert_eq!(rd_data_u16(rec_w, 8), 10);
@@ -3302,6 +3626,8 @@ mod tests {
             // Multi-type packet + copy + compare + detach
             let mut multi: *mut u8 = std::ptr::null_mut();
             assert_eq!(DnsExtractRecordsFromMessage_UTF8(msg_types.as_ptr(), msg_types.len() as WORD, &mut multi), 0);
+            assert_eq!(rd_hdr(multi).w_data_length, 12);
+            assert_eq!(rd_hdr(rd_hdr(multi).p_next).w_data_length, 20);
             let copied_w = DnsRecordSetCopyEx(multi, DNS_CHARSET_UTF8, DNS_CHARSET_UNICODE);
             assert!(!copied_w.is_null());
             let mut d1: *mut u8 = std::ptr::null_mut();

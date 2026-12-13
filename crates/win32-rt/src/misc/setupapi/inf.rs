@@ -9,6 +9,9 @@ use crate::types::err::ERROR_NOT_ENOUGH_MEMORY;
 use std::io::Read;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+pub(super) mod driver_scan;
+pub(super) mod file_log;
+pub(super) mod store;
 mod parse;
 mod query;
 pub use query::{

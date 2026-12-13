@@ -9,7 +9,8 @@ use crate::misc::ole32::{
     CLSIDFromProgID, CLSIDFromString, CoTaskMemAlloc, CoTaskMemFree, StringFromGUID2,
 };
 use crate::misc::oleaut32::SysAllocStringLen;
-use crate::strings::{cstr_slice, wide_vec_unaligned};
+use crate::misc::shell32::{accessible, checked_units};
+use crate::strings::{cstr_slice, DEFAULT_MAX_STR_LEN};
 use crate::types::*;
 use std::ptr::{copy_nonoverlapping, null_mut};
 
@@ -25,35 +26,41 @@ enum ShellText {
 
 impl ShellText {
     unsafe fn take(src: *mut u8, pidl: *const u8) -> Option<Self> {
-        if src.is_null() {
+        if !accessible(src, 4, false) {
             return None;
         }
-        let data = src.add(8);
+        let data = src.wrapping_add(8);
         let (p, limit) = match src.cast::<u32>().read_unaligned() {
             0 => {
-                let field = data.cast::<LPWSTR>();
-                let p = field.read_unaligned();
-                if p.is_null() {
+                if !accessible(src, 16, false) || !accessible(data, 8, true) {
                     return None;
                 }
-                let text = wide_vec_unaligned(p);
+                let field = data.cast::<LPWSTR>();
+                let p = field.read_unaligned();
+                let text = checked_units(p, DEFAULT_MAX_STR_LEN).ok()?;
+                if text.len() == DEFAULT_MAX_STR_LEN {
+                    return None;
+                }
+                // Clear the slot before freeing, as an IMallocSpy can reenter.
                 field.write_unaligned(null_mut());
                 CoTaskMemFree(p.cast());
                 return Some(Self::Wide(text));
             }
-            1 if !pidl.is_null() => {
+            1 if accessible(src, 12, false) && accessible(pidl, 2, false) => {
                 let offset = data.cast::<u32>().read_unaligned() as usize;
-                let size = pidl.cast::<u16>().read_unaligned() as usize;
-                if offset >= size {
+                let advertised = pidl.cast::<u16>().read_unaligned() as usize;
+                let size = crate::heap::size(pidl.cast_mut().cast())
+                    .map_or(advertised, |extent| advertised.min(extent));
+                if offset >= size || !accessible(pidl, offset + 1, false) {
                     return None;
                 }
                 (pidl.add(offset), size - offset)
             }
-            2 => (data.cast_const(), 260),
+            2 if accessible(src, 8 + 260, false) => (data.cast_const(), 260),
             _ => return None,
         };
-        let n = (0..limit).find(|i| p.add(*i).read() == 0)?;
-        Some(Self::Ansi(std::slice::from_raw_parts(p, n).to_vec()))
+        let text = checked_units(p, limit).ok()?;
+        (text.len() < limit).then_some(Self::Ansi(text))
     }
 
     unsafe fn ansi(self) -> Option<Vec<u8>> {
@@ -104,13 +111,16 @@ pub unsafe extern "win64" fn StrRetToBufA(
     dst: LPSTR,
     cap: u32,
 ) -> HRESULT {
-    if dst.is_null() || cap == 0 {
+    if cap == 0 || !accessible(dst, 1, true) {
         return E_FAIL;
     }
     dst.write(0);
     let Some(text) = ShellText::take(src, pidl).and_then(|s| s.ansi()) else {
         return E_FAIL;
     };
+    if !accessible(dst, (text.len() + 1).min(cap as usize), true) {
+        return E_FAIL;
+    }
     copy_text(dst, &text, cap as usize);
     S_OK
 }
@@ -121,7 +131,7 @@ pub unsafe extern "win64" fn StrRetToBufW(
     dst: LPWSTR,
     cap: u32,
 ) -> HRESULT {
-    if dst.is_null() || cap == 0 {
+    if cap == 0 || !accessible(dst, 1, true) {
         return E_FAIL;
     }
     dst.write_unaligned(0);
@@ -133,6 +143,9 @@ pub unsafe extern "win64" fn StrRetToBufW(
     let Some(wide) = text.wide() else {
         return E_FAIL;
     };
+    if !accessible(dst, (wide.len() + 1).min(cap as usize), true) {
+        return E_FAIL;
+    }
     copy_text(dst, &wide, cap as usize);
     if owned && wide.len() >= cap as usize {
         dst.write_unaligned(0);

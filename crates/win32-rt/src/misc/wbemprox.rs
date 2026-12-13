@@ -3421,7 +3421,28 @@ mod tests {
             );
             SysFreeString(full_path_bstr);
 
-            // 3. CompareTo in both pointer orders (canonical lock ordering)
+            // 3. Both queries sample statvfs independently. FreeSpace can
+            // change between them, even with a private drive directory.
+            // Check the path, prove a missing property compares unequal,
+            // then compare all stable properties in both pointer orders.
+            assert_eq!(
+                co_get(
+                    disk2.cast(),
+                    wpath.as_ptr(),
+                    0,
+                    path_v.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                ),
+                S_OK
+            );
+            assert_eq!(read_var_str(&path_v), full_path_str);
+            VariantClear(path_v.as_mut_ptr());
+            let free_space = to_wide_z("FreeSpace");
+            assert_eq!(co_delete(disk1.cast(), free_space.as_ptr()), S_OK);
+            assert_eq!(co_compare_to(disk1.cast(), 0, disk2), WBEM_S_FALSE);
+            assert_eq!(co_compare_to(disk2.cast(), 0, disk1), WBEM_S_FALSE);
+            assert_eq!(co_delete(disk2.cast(), free_space.as_ptr()), S_OK);
             assert_eq!(
                 co_compare_to(disk1 as *mut ComObj<ClassObjInner>, 0, disk2),
                 WBEM_S_NO_ERROR

@@ -170,7 +170,9 @@ fn parse_eot_or_ttf(data: &[u8]) -> (&[u8], u32) {
         if magic == EOT_MAGIC {
             let font_data_size =
                 u32::from_le_bytes([data[4], data[5], data[6], data[7]]) as usize;
-            let fs_type = u32::from_le_bytes([data[20], data[21], data[22], data[23]]);
+            // EMBEDDEDFONT (EOT 1 and 2) places the 16-bit fsType
+            // immediately after Weight and before the magic number.
+            let fs_type = u16::from_le_bytes([data[32], data[33]]) as u32;
             if font_data_size > 0 && font_data_size <= data.len() {
                 let start = data.len() - font_data_size;
                 return (&data[start..], fs_type);
@@ -663,13 +665,14 @@ mod tests {
     #[test]
     fn load_get_name_and_delete_embedded_font() {
         unsafe {
-            // Build a minimal synthetic EOT stream (82-byte header + 16-byte TTF payload)
+            // A scaler tag without a table directory is not a usable
+            // font. Real GDI registration must reject this short stream.
             let mut eot = vec![0u8; 82 + 16];
             let total = eot.len() as u32;
             eot[0..4].copy_from_slice(&total.to_le_bytes());
             eot[4..8].copy_from_slice(&16u32.to_le_bytes());
             // fsType = LICENSE_EDITABLE (0x08)
-            eot[20..24].copy_from_slice(&LICENSE_EDITABLE.to_le_bytes());
+            eot[32..34].copy_from_slice(&(LICENSE_EDITABLE as u16).to_le_bytes());
             // Magic 0x504C at offset 34
             eot[34..36].copy_from_slice(&EOT_MAGIC.to_le_bytes());
             eot[82..86].copy_from_slice(&[0x00, 0x01, 0x00, 0x00]); // TTF sfnt tag
@@ -684,6 +687,48 @@ mod tests {
             let mut win_face = strings::to_wide_z("MyEmbeddedFace");
             let mut mac_face = b"MyEmbeddedFace\0".to_vec();
 
+            assert_eq!(
+                TTLoadEmbeddedFont(
+                    &mut font_ref,
+                    1,
+                    &mut priv_status,
+                    0,
+                    &mut load_status,
+                    read_va as *const c_void,
+                    &mut stream as *mut MemStream as *mut c_void,
+                    win_face.as_mut_ptr(),
+                    mac_face.as_mut_ptr(),
+                    std::ptr::null(),
+                ),
+                E_ERRORACCESSINGFONTDATA
+            );
+            assert!(font_ref.is_null());
+
+            // Exercise the same EOT path with actual font data, including
+            // the collection header when the selected face belongs to a
+            // TTC. No font asset is shipped with or written by this test.
+            let dc = gdi32::CreateCompatibleDC(0);
+            assert_ne!(dc, 0);
+            let mut tag = u32::from_le_bytes(*b"ttcf");
+            let mut length = gdi32::GetFontData(dc, tag, 0, std::ptr::null_mut(), 0);
+            if length == u32::MAX {
+                tag = 0;
+                length = gdi32::GetFontData(dc, tag, 0, std::ptr::null_mut(), 0);
+            }
+            // Version 1 with four empty name fields and no compression.
+            const HEADER: usize = 96;
+            assert!(length > 16 && length as usize <= MAX_FONT_STREAM_BYTES - HEADER);
+            let mut eot = vec![0u8; HEADER + length as usize];
+            let total = eot.len() as u32;
+            eot[0..4].copy_from_slice(&total.to_le_bytes());
+            eot[4..8].copy_from_slice(&length.to_le_bytes());
+            eot[8..12].copy_from_slice(&0x0001_0000u32.to_le_bytes());
+            eot[32..34].copy_from_slice(&(LICENSE_EDITABLE as u16).to_le_bytes());
+            eot[34..36].copy_from_slice(&EOT_MAGIC.to_le_bytes());
+            assert_eq!(gdi32::GetFontData(dc, tag, 0, eot[HEADER..].as_mut_ptr(), length), length);
+            assert_eq!(gdi32::DeleteDC(dc), TRUE);
+            stream = MemStream { bytes: eot, pos: 0 };
+            priv_status = 0;
             assert_eq!(
                 TTLoadEmbeddedFont(
                     &mut font_ref,

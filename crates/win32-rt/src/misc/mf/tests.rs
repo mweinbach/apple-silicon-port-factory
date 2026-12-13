@@ -21,9 +21,73 @@ use crate::misc::mfplat::{
 };
 use crate::types::{E_FAIL, E_INVALIDARG, E_NOINTERFACE, HRESULT, S_OK};
 
+pub(crate) struct TestPlatform;
+
+impl TestPlatform {
+    pub(crate) fn start() -> Self {
+        use crate::misc::mfplat::{MFStartup, MF_VERSION};
+        assert_eq!(unsafe { MFStartup(MF_VERSION, 0) }, crate::types::S_OK);
+        Self
+    }
+}
+
+impl Drop for TestPlatform {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = crate::misc::mfplat::MFShutdown();
+        }
+    }
+}
+
 unsafe fn vslot<F: Copy>(obj: *mut c_void, idx: usize) -> F {
     let vt = std::ptr::read_unaligned(obj as *const *const usize);
     std::mem::transmute_copy(&std::ptr::read_unaligned(vt.add(idx)))
+}
+
+#[test]
+fn named_property_store_uses_a_named_interface_and_owns_copied_values() {
+    use crate::misc::ole32::PropVariantClear;
+    use crate::misc::oleaut32::SysFreeString;
+    use crate::strings::{from_wide, to_wide_z};
+    use crate::types::E_POINTER;
+    use std::ptr::{addr_of_mut, null_mut};
+    unsafe {
+        type Factory = unsafe extern "win64" fn(*mut *mut c_void) -> HRESULT;
+        let factory: Factory = CreateNamedPropertyStore;
+        assert_eq!(
+            crate::lookup("mf.dll", "CreateNamedPropertyStore"),
+            Some(factory as *const ())
+        );
+        assert_eq!(factory(null_mut()), E_POINTER);
+        let mut bytes = [0xa5u8; 9];
+        let out = bytes.as_mut_ptr().add(1).cast::<*mut c_void>();
+        assert_eq!(factory(out), S_OK);
+        assert_eq!(bytes[0], 0xa5);
+        let store = ComPtr::from_raw(out.read_unaligned()).unwrap();
+        let named = guid("71604b0f-97b0-4764-8577-2f13e98a1422");
+        assert_eq!(store.query_interface(&named).unwrap().as_ptr(), store.as_ptr());
+        let key = to_wide_z("Title");
+        let mut text = to_wide_z("Original");
+        let input = [31u64, text.as_ptr() as u64, 0]; // VT_LPWSTR
+        let name = key.as_ptr() as u64;
+        let mut count = 0u32;
+        assert_eq!(com_call_slot(store.as_ptr(), 5, addr_of_mut!(count) as u64, 0, 0), S_OK);
+        assert_eq!(count, 0);
+        assert_eq!(com_call_slot(store.as_ptr(), 4, name, input.as_ptr() as u64, 0), S_OK);
+        text[0] = b'X' as u16;
+        assert_eq!(com_call_slot(store.as_ptr(), 5, addr_of_mut!(count) as u64, 0, 0), S_OK);
+        assert_eq!(count, 1);
+        let mut result = [0u64; 3];
+        assert_eq!(com_call_slot(store.as_ptr(), 3, name, result.as_mut_ptr() as u64, 0), S_OK);
+        let mut bstr = null_mut::<u16>();
+        assert_eq!(com_call_slot(store.as_ptr(), 6, 0, addr_of_mut!(bstr) as u64, 0), S_OK);
+        drop(store);
+        assert_eq!(result[0] as u16, 31);
+        assert_eq!(from_wide(result[1] as *const u16), "Original");
+        assert_eq!(from_wide(bstr), "Title");
+        SysFreeString(bstr);
+        assert_eq!(PropVariantClear(result.as_mut_ptr().cast()), S_OK);
+    }
 }
 
 #[test]
@@ -9240,5 +9304,92 @@ fn reader_add_transform_requires_output_and_preserves_aliased_type() {
         assert_eq!(com_call_release(reader), 0);
         com_call_release(src.cast());
         com_call_release(mt);
+    }
+}
+
+pub(super) unsafe fn transcode_test_encoder(ty: *mut c_void) -> *mut c_void {
+    create_delay_mock_mft(ty, 0, false).cast()
+}
+
+pub(super) unsafe fn delayed_writer_test_encoder(ty: *mut c_void) -> *mut c_void {
+    create_delay_mock_mft(ty, 1, true).cast()
+}
+
+#[test]
+fn transcode_audio_types_enumerates_a_registered_encoder() {
+    use crate::com::{com_add_ref, com_release, qi_helper, register_vtable_once, ComObj};
+    use crate::misc::mfplat::format_helpers::MF_MEDIA_TYPE_AUDIO;
+    use crate::misc::mfplat::mft_enum::{MftRegisterTypeInfo, MFT_ENUM_FLAG_LOCALMFT};
+    use crate::misc::mfplat::{MFTRegisterLocal, MFTUnregisterLocal};
+    use std::ptr::{null, null_mut};
+
+    unsafe extern "win64" fn qi(
+        this: *mut ComObj<ComPtr>,
+        iid: *const Guid,
+        out: *mut *mut c_void,
+    ) -> HRESULT {
+        qi_helper(this, iid, out, &[guid("00000001-0000-0000-c000-000000000046")])
+    }
+    unsafe extern "win64" fn create(
+        this: *mut ComObj<ComPtr>,
+        _outer: *mut c_void,
+        iid: *const Guid,
+        out: *mut *mut c_void,
+    ) -> HRESULT {
+        let ty = ComObj::inner(this);
+        let encoder = transcode_test_encoder(ty.as_ptr());
+        let hr = com_call_qi(encoder, iid, out);
+        com_call_release(encoder);
+        hr
+    }
+    unsafe extern "win64" fn lock(_this: *mut ComObj<ComPtr>, _lock: BOOL) -> HRESULT {
+        S_OK
+    }
+    static VTABLE: OnceLock<[usize; 5]> = OnceLock::new();
+    let vtable = register_vtable_once(&VTABLE, || [
+        qi as *const () as usize,
+        com_add_ref::<ComPtr> as *const () as usize,
+        com_release::<ComPtr> as *const () as usize,
+        create as *const () as usize,
+        lock as *const () as usize,
+    ]);
+    unsafe {
+        let subtype = guid("a82168ea-65cb-4d38-8966-fef4b9c490d7");
+        let ty = receive_com(|p| MFCreateMediaType(p)).unwrap();
+        for (key, value) in [(MF_MT_MAJOR_TYPE, MF_MEDIA_TYPE_AUDIO), (MF_MT_SUBTYPE, subtype)] {
+            assert_eq!(
+                com_call_slot(ty.as_ptr(), 24, &key as *const Guid as u64, &value as *const Guid as u64, 0),
+                S_OK
+            );
+        }
+        let factory = ComObj::new(vtable, ty);
+        let output = MftRegisterTypeInfo {
+            guid_major_type: MF_MEDIA_TYPE_AUDIO,
+            guid_subtype: subtype,
+        };
+        let name = crate::strings::to_wide_z("Test audio encoder");
+        assert_eq!(
+            MFTRegisterLocal(factory.cast(), &transcode::CATEGORY_AUDIO_ENCODER,
+                name.as_ptr(), 0, 0, null(), 1, &output),
+            S_OK
+        );
+        let result = receive_com(|p| MFTranscodeGetAudioOutputAvailableTypes(
+            &subtype, MFT_ENUM_FLAG_LOCALMFT, null_mut(), p
+        ));
+        let hr = MFTUnregisterLocal(factory.cast());
+        ComObj::release(factory);
+        assert_eq!(hr, S_OK);
+        let types = result.unwrap();
+        let mut count = 0u32;
+        assert_eq!(com_call_slot(types.as_ptr(), 3, &mut count as *mut u32 as u64, 0, 0), S_OK);
+        assert_eq!(count, 1);
+        let first = receive_com(|p| com_call_slot(types.as_ptr(), 4, 0, p as u64, 0)).unwrap();
+        drop(types);
+        let mut got = Guid::ZERO;
+        assert_eq!(
+            com_call_slot(first.as_ptr(), 10, &MF_MT_SUBTYPE as *const Guid as u64, &mut got as *mut Guid as u64, 0),
+            S_OK
+        );
+        assert_eq!(got, subtype);
     }
 }

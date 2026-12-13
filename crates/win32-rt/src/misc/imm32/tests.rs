@@ -1166,3 +1166,40 @@ fn imm_composition_string_w_and_a_and_complete() {
         );
     }
 }
+
+#[test]
+fn legacy_keyboard_gate_preserves_the_window_context_and_open_status() {
+    use crate::user32::misc::{WINNLSEnableIME as toggle, WINNLSGetEnableStatus as status};
+    let set: unsafe extern "win64" fn(HWND, BOOL) -> BOOL = toggle;
+    let get: unsafe extern "win64" fn(HWND) -> BOOL = status;
+    assert_eq!(crate::lookup("user32.dll", "WINNLSEnableIME"), Some(set as *const ()));
+    assert_eq!(crate::lookup("user32.dll", "WINNLSGetEnableStatus"), Some(get as *const ()));
+    unsafe {
+        let a = message_window();
+        let b = message_window();
+        let h = ImmGetContext(a);
+        assert_ne!(h, 0);
+        assert_eq!(get(a), TRUE);
+        assert_eq!(set(a, FALSE), TRUE);
+        assert_eq!(set(a, FALSE), FALSE);
+        assert_eq!(get(a), FALSE);
+        assert_eq!(get(b), TRUE);
+        assert_eq!(ImmGetContext(a), h);
+        assert_eq!(ImmSetOpenStatus(h, TRUE), TRUE);
+        assert_eq!(set(a, TRUE), FALSE);
+        assert_eq!(get(a), TRUE);
+        assert_eq!(ImmGetOpenStatus(h), TRUE);
+        assert_eq!(ImmReleaseContext(a, h), TRUE);
+        assert_eq!(ImmReleaseContext(a, h), TRUE);
+        let saved = ImmAssociateContext(a, 0);
+        assert_eq!(saved, h);
+        assert_eq!(get(a), FALSE);
+        assert_eq!(ImmAssociateContext(a, h), 0);
+        assert_eq!(get(a), TRUE);
+        assert_eq!(set(a, FALSE), TRUE);
+        assert_eq!(window::DestroyWindow(a), TRUE);
+        assert_eq!(get(a), FALSE);
+        assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_WINDOW_HANDLE);
+        assert_eq!(window::DestroyWindow(b), TRUE);
+    }
+}

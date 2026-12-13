@@ -25,11 +25,33 @@
 //! direct RVA when the data lies within 4 GB above the image base (the
 //! loader places images just below the host binary to make that true).
 //!
-//! Ordinals: DLLs with an ordinal table (`BuiltinDll::ordinals`) keep those
-//! ordinals; every other named export gets the next free ordinal after them
-//! (or `Base = 1` and sorted-name order when there is no table).
+//! Explicit ordinals stay fixed. Synthetic ordinals for named functions
+//! start above every declared fixed slot, including unimplemented ones.
 
 use std::collections::BTreeMap;
+
+#[path = "builtin_image/ordinal_limits.rs"]
+mod ordinal_limits;
+
+/// A raw export walker must never find an unrelated named function at a
+/// known, unsupported ordinal. Reserve slots from all literal DLLs that
+/// route to the same builtin provider. Runtime alias overrides are local
+/// configuration and must not change the built-in layout between processes.
+fn fixed_ordinal_limit(dll_name: &str) -> u32 {
+    use std::sync::OnceLock;
+    static LIMITS: OnceLock<BTreeMap<String, u16>> = OnceLock::new();
+    let limits = LIMITS.get_or_init(|| {
+        let mut limits = BTreeMap::<String, u16>::new();
+        for &(dll, max) in ordinal_limits::FIXED_ORDINAL_LIMITS {
+            let provider = port_manifest::canonical_dll(dll);
+            let value = limits.entry(provider).or_default();
+            *value = (*value).max(max);
+        }
+        limits
+    });
+    let provider = port_manifest::canonical_dll(&pe_image::normalize_dll_name(dll_name));
+    u32::from(limits.get(&provider).copied().unwrap_or(0))
+}
 
 pub const PAGE: usize = 0x1000;
 pub const THUNK_SIZE: usize = 16;
@@ -38,8 +60,9 @@ pub const THUNK_SIZE: usize = 16;
 #[derive(Clone, Debug)]
 pub struct ImageExport {
     pub name: Option<String>,
-    /// Fixed ordinal (from the DLL's ordinal table), if any.
-    pub ordinal: Option<u16>,
+    /// Fixed slots in declaration order. The first one owns the name and
+    /// additional slots share its address without duplicating the thunk.
+    pub ordinals: Vec<u16>,
     pub target: usize,
     /// Code exports get a thunk; data exports a direct RVA.
     pub is_code: bool,
@@ -101,25 +124,19 @@ pub fn build(dll_name: &str, base: usize, exports: &[ImageExport]) -> BuiltImage
         }
     }
     exps.sort_by(|a, b| a.name.cmp(&b.name));
-    let fixed: Vec<u16> = exps.iter().filter_map(|e| e.ordinal).collect();
-    let ord_base: u32 = fixed.iter().copied().min().map(u32::from).unwrap_or(1).max(1);
-    let mut next: u32 = fixed.iter().copied().max().map(|m| m as u32 + 1).unwrap_or(ord_base);
-    let mut used: std::collections::HashSet<u32> = fixed.iter().map(|&o| o as u32).collect();
-    let mut ords: Vec<u32> = Vec::with_capacity(exps.len());
-    for e in &exps {
-        let o = match e.ordinal {
-            Some(o) => o as u32,
-            None => {
-                while used.contains(&next) {
-                    next += 1;
-                }
-                used.insert(next);
-                next
-            }
-        };
-        ords.push(o);
-    }
-    let n_funcs = ords.iter().map(|&o| o - ord_base + 1).max().unwrap_or(0) as usize;
+    let fixed = exps.iter().flat_map(|e| e.ordinals.iter().copied()).map(u32::from);
+    let limit = fixed_ordinal_limit(dll_name);
+    let ord_base = fixed.clone().min().unwrap_or(limit + 1).max(1);
+    let mut next = fixed.max().unwrap_or(0).max(limit) + 1;
+    let ords: Vec<u32> = exps.iter().map(|e| {
+        e.ordinals.first().copied().map(u32::from).unwrap_or_else(|| {
+            let auto = next;
+            next += 1;
+            auto
+        })
+    }).collect();
+    // Even a trailing alias with no name needs a physical EAT slot.
+    let n_funcs = (next - ord_base) as usize;
     let named: Vec<usize> = (0..exps.len()).filter(|&i| exps[i].name.is_some()).collect(); // already sorted by name
 
     // ---- .rdata layout ----------------------------------------------------
@@ -138,9 +155,14 @@ pub fn build(dll_name: &str, base: usize, exports: &[ImageExport]) -> BuiltImage
     }
     let export_end = strings;
     let text = align(export_end, PAGE);
-    let n_code = exps.iter().filter(|e| e.is_code).count();
-    let text_end = text + align((n_code * THUNK_SIZE).max(1), PAGE);
     let is_ntdll = dll_name.eq_ignore_ascii_case("ntdll.dll");
+    let code = exps.iter().filter(|e| e.is_code);
+    let n_code = if is_ntdll {
+        code.count()
+    } else {
+        code.map(|e| e.target).collect::<std::collections::HashSet<_>>().len()
+    };
+    let text_end = text + align((n_code * THUNK_SIZE).max(1), PAGE);
     let mrdata = text_end;
     let size = if is_ntdll { mrdata + PAGE } else { text_end };
 
@@ -205,9 +227,23 @@ pub fn build(dll_name: &str, base: usize, exports: &[ImageExport]) -> BuiltImage
         w.u32(dir + 36, name_ords as u32);
         w.bytes(dll_name_rva, dll_name.as_bytes());
         let mut thunk = text;
+        let mut code_rvas = BTreeMap::new();
         for (i, e) in exps.iter().enumerate() {
             let idx = (ords[i] - ord_base) as usize;
-            let addr = if e.is_code {
+            // Named aliases have independent ordinal slots but one function
+            // address. NTDLL thunks carry name-specific instructions.
+            let (addr, rva) = if !e.is_code {
+                let rva = match e.target.checked_sub(base) {
+                    Some(r) if r < u32::MAX as usize && r != 0 => r as u32,
+                    _ => {
+                        unreachable_data.push(e.name.clone().unwrap_or_else(|| format!("#{}", ords[i])));
+                        0
+                    }
+                };
+                (e.target, rva)
+            } else if let Some(&rva) = code_rvas.get(&e.target) {
+                (base + rva as usize, rva)
+            } else {
                 // On native ARM64 (`aarch64`), emit authentic Windows 10 x64 stubs in
                 // `ntdll.dll`:
                 // - Syscall exports get `mov r10, rcx; mov eax, <SSN>; syscall; ret`
@@ -270,32 +306,36 @@ pub fn build(dll_name: &str, base: usize, exports: &[ImageExport]) -> BuiltImage
                         );
                     }
                 }
-                w.u32(funcs + 4 * idx, thunk as u32);
+                let rva = thunk as u32;
+                if !is_ntdll {
+                    code_rvas.insert(e.target, rva);
+                }
                 let a = base + thunk;
                 thunk += THUNK_SIZE;
-                if let Some(n) = &e.name {
-                    thunk_names.insert(a, n.clone());
-                }
                 #[cfg(not(target_arch = "x86_64"))]
                 if base != 0 {
                     x86_runtime::exe::register_native_address(a as u64, e.target);
                 }
-                a
-            } else {
-                match e.target.checked_sub(base) {
-                    Some(r) if r < u32::MAX as usize && r != 0 => w.u32(funcs + 4 * idx, r as u32),
-                    _ => unreachable_data.push(e.name.clone().unwrap_or_else(|| format!("#{}", ords[i]))),
-                }
-                e.target
+                (a, rva)
             };
+            w.u32(funcs + 4 * idx, rva);
             if let Some(n) = &e.name {
                 by_name.insert(n.clone(), addr);
+                if e.is_code {
+                    thunk_names.entry(addr).or_insert_with(|| n.clone());
+                }
+            } else if e.is_code {
+                thunk_names.entry(addr).or_insert_with(|| format!("#{}", ords[i]));
             }
             // Only declared ordinals are resolvable: auto-assigned ones exist
             // in the EAT but do not match real Windows numbering, so an
             // ordinal import of something we lack must still trap.
-            if let (Some(o), true) = (u16::try_from(ords[i]).ok(), e.ordinal.is_some()) {
+            for &o in &e.ordinals {
                 by_ordinal.insert(o, addr);
+                let alias_idx = (u32::from(o) - ord_base) as usize;
+                if alias_idx != idx {
+                    w.u32(funcs + 4 * alias_idx, rva);
+                }
             }
         }
         for (k, &i) in named.iter().enumerate() {
@@ -567,12 +607,55 @@ mod tests {
     }
 
     #[test]
+    fn aliases_share_a_thunk_and_synthetic_names_never_fill_reserved_ordinals() {
+        let function = |name: &str, ordinals| ImageExport {
+            name: Some(name.into()),
+            ordinals,
+            target: f1 as *const () as usize,
+            is_code: true,
+        };
+        let image = build("MSI.DLL", 0, &[
+            function("Alpha", vec![101, 199]),
+            function("Alias", vec![201]),
+            function("Unnumbered", vec![]),
+        ]);
+        let pe = pe_image::Pe::parse(&image.bytes).unwrap();
+        let table = pe.exports().unwrap();
+        assert_eq!(image.by_name["Alpha"], image.by_name["Alias"]);
+        assert_eq!(image.by_name["Alias"], image.by_name["Unnumbered"]);
+        assert_eq!(image.thunk_names.len(), 1);
+        assert_eq!(table.by_name("Alias").unwrap().ordinal, 201);
+        assert_eq!(table.by_name("Alpha").unwrap().ordinal, 101);
+        assert!(table.by_name("Unnumbered").unwrap().ordinal > 295);
+        assert!(table.by_ordinal(202).is_none());
+        assert!(table.by_ordinal(295).is_none());
+        for index in [101, 199, 201] {
+            let pe_image::ExportTarget::Rva(rva) = table.by_ordinal(index).unwrap().target else { panic!() };
+            assert_eq!(rva as usize, image.by_name["Alpha"]);
+        }
+        for (dll, reserved) in [
+            ("msimg32.dll", 1),
+            ("secur32.dll", 2),
+            ("softpub.dll", 24),
+            ("mscat32.dll", 1),
+            ("sfc.dll", 9),
+        ] {
+            let image = build(dll, 0, &[function("Unnumbered", vec![])]);
+            let pe = pe_image::Pe::parse(&image.bytes).unwrap();
+            let table = pe.exports().unwrap();
+            assert!(table.by_ordinal(reserved).is_none(), "{dll} #{reserved}");
+            assert!(table.by_name("Unnumbered").unwrap().ordinal > reserved);
+            assert!(image.by_ordinal.is_empty());
+        }
+    }
+
+    #[test]
     fn export_directory_parses_and_thunks_jump() {
         let ex = vec![
-            ImageExport { name: Some("Zeta".into()), ordinal: None, target: f2 as *const () as usize, is_code: true },
-            ImageExport { name: Some("Alpha".into()), ordinal: Some(101), target: f1 as *const () as usize, is_code: true },
-            ImageExport { name: Some("Data".into()), ordinal: None, target: &DATA as *const u32 as usize, is_code: false },
-            ImageExport { name: Some("Alpha".into()), ordinal: None, target: f2 as *const () as usize, is_code: true }, // dup ignored
+            ImageExport { name: Some("Zeta".into()), ordinals: vec![], target: f2 as *const () as usize, is_code: true },
+            ImageExport { name: Some("Alpha".into()), ordinals: vec![101, 199], target: f1 as *const () as usize, is_code: true },
+            ImageExport { name: Some("Data".into()), ordinals: vec![], target: &DATA as *const u32 as usize, is_code: false },
+            ImageExport { name: Some("Alpha".into()), ordinals: vec![], target: f2 as *const () as usize, is_code: true }, // dup ignored
         ];
         let size_guess = 0x4000;
         let base = unsafe { map_near_host(size_guess) };
@@ -590,7 +673,16 @@ mod tests {
         // binary may be unavailable here; the loader binary (64 KB pagezero) is
         // where data RVAs matter.
         let data_ok = img.unreachable_data.is_empty();
-        assert!(z.ordinal > 101);
+        let alias = e.by_ordinal(199).expect("second slot for Alpha");
+        assert_eq!(alias.name, None);
+        let pe_image::ExportTarget::Rva(primary) = a.target else { panic!() };
+        let pe_image::ExportTarget::Rva(second) = alias.target else { panic!() };
+        assert_eq!(primary, second);
+        assert_eq!(img.by_ordinal[&199], img.by_name["Alpha"]);
+        assert_eq!(img.by_ordinal[&101], img.by_name["Alpha"]);
+        assert!(e.by_ordinal(198).is_none());
+        assert!(z.ordinal > 199);
+        assert!(!img.by_ordinal.contains_key(&(z.ordinal as u16)));
         // Names are sorted (binary-search contract).
         let dir = pe.headers.dir(0).rva;
         let n = pe.u32_at(dir + 24).unwrap();
@@ -625,7 +717,7 @@ mod tests {
             }
             if data_ok {
                 let d = e.by_name("Data").unwrap();
-                assert!(d.ordinal > 101 && d.ordinal != z.ordinal);
+                assert!(d.ordinal > 199 && d.ordinal != z.ordinal);
                 let pe_image::ExportTarget::Rva(r) = d.target else { panic!() };
                 assert_eq!(*((base + r as usize) as *const u32), 0xC0FFEE);
             }
@@ -638,10 +730,10 @@ mod tests {
     #[test]
     fn ntdll_exports_emit_canonical_syscall_stubs() {
         let ex = vec![
-            ImageExport { name: Some("KiUserExceptionDispatcher".into()), ordinal: None, target: f2 as *const () as usize, is_code: true },
-            ImageExport { name: Some("NtCreateSection".into()), ordinal: None, target: f1 as *const () as usize, is_code: true },
-            ImageExport { name: Some("ZwCreateSection".into()), ordinal: None, target: f1 as *const () as usize, is_code: true },
-            ImageExport { name: Some("RtlGetVersion".into()), ordinal: None, target: f2 as *const () as usize, is_code: true },
+            ImageExport { name: Some("KiUserExceptionDispatcher".into()), ordinals: vec![], target: f2 as *const () as usize, is_code: true },
+            ImageExport { name: Some("NtCreateSection".into()), ordinals: vec![], target: f1 as *const () as usize, is_code: true },
+            ImageExport { name: Some("ZwCreateSection".into()), ordinals: vec![], target: f1 as *const () as usize, is_code: true },
+            ImageExport { name: Some("RtlGetVersion".into()), ordinals: vec![], target: f2 as *const () as usize, is_code: true },
         ];
         let base = 0x1000_0000usize;
         let img = build("ntdll.dll", base, &ex);

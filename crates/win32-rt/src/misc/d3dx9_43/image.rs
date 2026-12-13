@@ -37,6 +37,8 @@ pub const D3DFMT_X8B8G8R8: u32 = 33;
 pub const D3DFMT_G16R16: u32 = 34;
 pub const D3DFMT_A2R10G10B10: u32 = 35;
 pub const D3DFMT_A16B16G16R16: u32 = 36;
+pub const D3DFMT_A8P8: u32 = 40;
+pub const D3DFMT_P8: u32 = 41;
 pub const D3DFMT_L8: u32 = 50;
 pub const D3DFMT_A8L8: u32 = 51;
 pub const D3DFMT_L16: u32 = 81;
@@ -462,7 +464,7 @@ pub fn max_mip_levels(w: u32, h: u32, d: u32) -> u32 {
 // Header Parsers
 // ============================================================================
 
-fn parse_dds_header(data: &[u8]) -> Result<ParsedImageInfo, HRESULT> {
+fn parse_dds_header(data: &[u8], d3d9: bool) -> Result<ParsedImageInfo, HRESULT> {
     if data.len() < 128 || &data[..4] != b"DDS " {
         return Err(D3DXERR_INVALIDDATA);
     }
@@ -619,7 +621,18 @@ fn parse_dds_header(data: &[u8]) -> Result<ParsedImageInfo, HRESULT> {
         D3D11_RESOURCE_DIMENSION_TEXTURE2D
     };
 
-    let (d3d9_fmt, dxgi_fmt, is_bgra_legacy) = if (pf_flags & DDPF_FOURCC) != 0 {
+    let (d3d9_fmt, dxgi_fmt, is_bgra_legacy) = if d3d9 {
+        let code = super::surface_load::legacy_dds_format(
+            pf_flags,
+            pf_fourcc,
+            pf_bitcount,
+            [pf_rmask, pf_gmask, pf_bmask, pf_amask],
+        )?;
+        if matches!(code, D3DFMT_P8 | D3DFMT_A8P8) && data.len() < 128 + 256 * 4 {
+            return Err(D3DXERR_INVALIDDATA);
+        }
+        (code, DXGI_FORMAT_UNKNOWN, false)
+    } else if (pf_flags & DDPF_FOURCC) != 0 {
         match pf_fourcc {
             x if x == D3DFMT_DXT1 => (D3DFMT_DXT1, DXGI_FORMAT_BC1_UNORM, false),
             x if x == D3DFMT_DXT2 => (D3DFMT_DXT2, DXGI_FORMAT_BC2_UNORM, false),
@@ -726,7 +739,11 @@ fn parse_dds_header(data: &[u8]) -> Result<ParsedImageInfo, HRESULT> {
         d3d9_resource_type: d3d9_rt,
         d3d11_dimension: d3d11_dim,
         container: ImageContainer::Dds,
-        dds_data_offset: 128,
+        dds_data_offset: if d3d9 && matches!(d3d9_fmt, D3DFMT_P8 | D3DFMT_A8P8) {
+            128 + 256 * 4
+        } else {
+            128
+        },
         dds_is_bgra_legacy: is_bgra_legacy,
         dds_bitcount: pf_bitcount,
         dds_rmask: pf_rmask,
@@ -749,10 +766,12 @@ fn parse_png_header(data: &[u8]) -> Result<ParsedImageInfo, HRESULT> {
     }
     let (d3d9_fmt, dxgi_fmt) = match (color_type, bit_depth) {
         (6, 16) => (D3DFMT_A16B16G16R16, DXGI_FORMAT_R16G16B16A16_UNORM),
+        (2 | 4, 16) => (D3DFMT_A16B16G16R16, DXGI_FORMAT_R8G8B8A8_UNORM),
         (6, _) | (4, _) => (D3DFMT_A8R8G8B8, DXGI_FORMAT_R8G8B8A8_UNORM),
         (0, 16) => (D3DFMT_L16, DXGI_FORMAT_R16_UNORM),
         (0, _) => (D3DFMT_L8, DXGI_FORMAT_R8_UNORM),
-        (2, _) | (3, _) => (D3DFMT_X8R8G8B8, DXGI_FORMAT_R8G8B8A8_UNORM),
+        (2, _) => (D3DFMT_X8R8G8B8, DXGI_FORMAT_R8G8B8A8_UNORM),
+        (3, _) => (D3DFMT_P8, DXGI_FORMAT_R8G8B8A8_UNORM),
         _ => (D3DFMT_A8R8G8B8, DXGI_FORMAT_R8G8B8A8_UNORM),
     };
     Ok(ParsedImageInfo {
@@ -774,6 +793,35 @@ fn parse_png_header(data: &[u8]) -> Result<ParsedImageInfo, HRESULT> {
         dds_gmask: 0,
         dds_bmask: 0,
         dds_amask: 0,
+    })
+}
+
+// D3DX9 preserves the packed BMP layout. Leave the shared DXGI metadata
+// tied to the RGBA conversion used by D3DX10 and D3DX11.
+pub(super) fn bitmap_mask_format(dib: &[u8], bits: u16) -> Option<u32> {
+    let size = rd_u32_le(dib, 0)?;
+    if !matches!(size, 40 | 52 | 56 | 108 | 124) || rd_u32_le(dib, 16)? != 3 {
+        return None;
+    }
+    let r = rd_u32_le(dib, 40)?;
+    let g = rd_u32_le(dib, 44)?;
+    let b = rd_u32_le(dib, 48)?;
+    let a = if size >= 56 { rd_u32_le(dib, 52)? } else { 0 };
+    Some(match (bits, r, g, b, a) {
+        (16, 0xf800, 0x07e0, 0x001f, 0) => D3DFMT_R5G6B5,
+        (16, 0x7c00, 0x03e0, 0x001f, 0) => D3DFMT_X1R5G5B5,
+        (16, 0x7c00, 0x03e0, 0x001f, 0x8000) => D3DFMT_A1R5G5B5,
+        (16, 0x0f00, 0x00f0, 0x000f, 0) => D3DFMT_X4R4G4B4,
+        (16, 0x0f00, 0x00f0, 0x000f, 0xf000) => D3DFMT_A4R4G4B4,
+        (16, 0x00e0, 0x001c, 0x0003, 0xff00) => 29, // A8R3G3B2
+        (32, 0xff0000, 0xff00, 0xff, 0) => D3DFMT_X8R8G8B8,
+        (32, 0xff0000, 0xff00, 0xff, 0xff000000) => D3DFMT_A8R8G8B8,
+        (32, 0xff, 0xff00, 0xff0000, 0) => D3DFMT_X8B8G8R8,
+        (32, 0xff, 0xff00, 0xff0000, 0xff000000) => D3DFMT_A8B8G8R8,
+        (32, 0x3ff00000, 0xffc00, 0x3ff, 0xc0000000) => D3DFMT_A2R10G10B10,
+        (32, 0x3ff, 0xffc00, 0x3ff00000, 0xc0000000) => D3DFMT_A2B10G10R10,
+        (32, 0xffff, 0xffff0000, 0, 0) => D3DFMT_G16R16,
+        _ => return None,
     })
 }
 
@@ -803,10 +851,10 @@ fn parse_bmp_or_dib_header(data: &[u8], is_bmp: bool) -> Result<ParsedImageInfo,
         return Err(D3DXERR_INVALIDDATA);
     }
     let d3d9_fmt = match bpp {
-        32 => D3DFMT_X8R8G8B8,
+        32 => bitmap_mask_format(&data[off..], bpp).unwrap_or(D3DFMT_X8R8G8B8),
         24 => D3DFMT_R8G8B8,
-        16 => D3DFMT_X1R5G5B5,
-        8 | 4 | 1 => D3DFMT_X8R8G8B8,
+        16 => bitmap_mask_format(&data[off..], bpp).unwrap_or(D3DFMT_X1R5G5B5),
+        8 | 4 | 1 => D3DFMT_P8,
         _ => return Err(D3DXERR_INVALIDDATA),
     };
     Ok(ParsedImageInfo {
@@ -1045,11 +1093,17 @@ fn parse_pfm_header(data: &[u8]) -> Result<ParsedImageInfo, HRESULT> {
     if data.len() < 7 || data[0] != b'P' || (data[1] != b'F' && data[1] != b'f') {
         return Err(D3DXERR_INVALIDDATA);
     }
-    let header_end = data.len().min(128);
-    let text = std::str::from_utf8(&data[2..header_end]).map_err(|_| D3DXERR_INVALIDDATA)?;
-    let mut parts = text.split_ascii_whitespace();
-    let width = parts.next().and_then(|s| s.parse::<u32>().ok()).ok_or(D3DXERR_INVALIDDATA)?;
-    let height = parts.next().and_then(|s| s.parse::<u32>().ok()).ok_or(D3DXERR_INVALIDDATA)?;
+    // PFM stores raw IEEE samples directly after three ASCII lines.
+    // Parsing a fixed-size prefix as UTF-8 rejects valid binary rasters.
+    let mut parts = data[2..data.len().min(128)]
+        .split(u8::is_ascii_whitespace)
+        .filter(|s| !s.is_empty());
+    let mut dimension = || {
+        let s = std::str::from_utf8(parts.next()?).ok()?;
+        s.parse::<u32>().ok()
+    };
+    let width = dimension().ok_or(D3DXERR_INVALIDDATA)?;
+    let height = dimension().ok_or(D3DXERR_INVALIDDATA)?;
     if width == 0 || height == 0 || width > MAX_IMAGE_DIM || height > MAX_IMAGE_DIM {
         return Err(D3DXERR_INVALIDDATA);
     }
@@ -1075,6 +1129,48 @@ fn parse_pfm_header(data: &[u8]) -> Result<ParsedImageInfo, HRESULT> {
     })
 }
 
+// Radiance describes the scanline order first and the pixel order
+// within each scanline second. Positive Y runs from bottom to top.
+pub(super) struct HdrOrientation {
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) columns: bool,
+    pub(super) reverse_x: bool,
+    pub(super) reverse_y: bool,
+}
+
+pub(super) fn hdr_orientation(line: &str) -> Result<HdrOrientation, HRESULT> {
+    let mut fields = line.split_ascii_whitespace();
+    let first = fields.next().ok_or(D3DXERR_INVALIDDATA)?;
+    let n = fields.next().ok_or(D3DXERR_INVALIDDATA)?;
+    let second = fields.next().ok_or(D3DXERR_INVALIDDATA)?;
+    let m = fields.next().ok_or(D3DXERR_INVALIDDATA)?;
+    if fields.next().is_some() {
+        return Err(D3DXERR_INVALIDDATA);
+    }
+    let dimension = |s: &str| {
+        if !s.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(D3DXERR_INVALIDDATA);
+        }
+        s.parse::<u32>()
+            .ok()
+            .filter(|d| (1..=MAX_IMAGE_DIM).contains(d))
+            .ok_or(D3DXERR_INVALIDDATA)
+    };
+    let (x, w, y, h, columns) = match (first, second) {
+        ("+X" | "-X", "+Y" | "-Y") => (first, n, second, m, true),
+        ("+Y" | "-Y", "+X" | "-X") => (second, m, first, n, false),
+        _ => return Err(D3DXERR_INVALIDDATA),
+    };
+    Ok(HdrOrientation {
+        width: dimension(w)?,
+        height: dimension(h)?,
+        columns,
+        reverse_x: x == "-X",
+        reverse_y: y == "+Y",
+    })
+}
+
 fn parse_hdr_header(data: &[u8]) -> Result<ParsedImageInfo, HRESULT> {
     if !data.starts_with(b"#?RADIANCE") && !data.starts_with(b"#?RGBE") {
         return Err(D3DXERR_INVALIDDATA);
@@ -1094,16 +1190,8 @@ fn parse_hdr_header(data: &[u8]) -> Result<ParsedImageInfo, HRESULT> {
             break;
         }
     }
-    let dims = dims_line.ok_or(D3DXERR_INVALIDDATA)?;
-    let toks: Vec<&str> = dims.split_ascii_whitespace().collect();
-    if toks.len() < 4 {
-        return Err(D3DXERR_INVALIDDATA);
-    }
-    let height = toks[1].parse::<u32>().map_err(|_| D3DXERR_INVALIDDATA)?;
-    let width = toks[3].parse::<u32>().map_err(|_| D3DXERR_INVALIDDATA)?;
-    if width == 0 || height == 0 || width > MAX_IMAGE_DIM || height > MAX_IMAGE_DIM {
-        return Err(D3DXERR_INVALIDDATA);
-    }
+    let HdrOrientation { width, height, .. } =
+        hdr_orientation(dims_line.ok_or(D3DXERR_INVALIDDATA)?)?;
     Ok(ParsedImageInfo {
         width,
         height,
@@ -1135,17 +1223,27 @@ fn parse_tga_header(data: &[u8]) -> Result<ParsedImageInfo, HRESULT> {
     let width = rd_u16_le(data, 12).ok_or(D3DXERR_INVALIDDATA)? as u32;
     let height = rd_u16_le(data, 14).ok_or(D3DXERR_INVALIDDATA)? as u32;
     let bpp = data[16];
-    let valid_type = matches!(image_type, 1 | 2 | 3 | 9 | 10 | 11);
-    let valid_bpp = matches!(bpp, 8 | 15 | 16 | 24 | 32);
-    if color_map_type > 1 || !valid_type || !valid_bpp || width == 0 || height == 0 {
+    let map_start = rd_u16_le(data, 3).ok_or(D3DXERR_INVALIDDATA)? as usize;
+    let map_len = rd_u16_le(data, 5).ok_or(D3DXERR_INVALIDDATA)? as usize;
+    let header_len = 18 + data[0] as usize + map_len * (data[7] as usize).div_ceil(8);
+    if width == 0
+        || height == 0
+        || color_map_type > 1
+        || (color_map_type == 1 && (map_len == 0 || !matches!(data[7], 15 | 16 | 24 | 32)))
+        || header_len > data.len()
+    {
         return Err(D3DXERR_INVALIDDATA);
     }
+    // Wine's d3dx9_36/tests/surface.c distinguishes 15-bit RGB from
+    // 16-bit ARGB and reports P8 for all supported color-map depths.
     let d3d9_fmt = match (image_type, bpp) {
+        (1 | 9, 8) if color_map_type == 1 && map_start + map_len <= 256 => D3DFMT_P8,
         (3 | 11, 8) => D3DFMT_L8,
-        (_, 32) => D3DFMT_A8R8G8B8,
-        (_, 24) => D3DFMT_R8G8B8,
-        (_, 15 | 16) => D3DFMT_A1R5G5B5,
-        _ => D3DFMT_X8R8G8B8,
+        (2 | 10, 32) => D3DFMT_A8R8G8B8,
+        (2 | 10, 24) => D3DFMT_R8G8B8,
+        (2 | 10, 16) => D3DFMT_A1R5G5B5,
+        (2 | 10, 15) => D3DFMT_X1R5G5B5,
+        _ => return Err(D3DXERR_INVALIDDATA),
     };
     Ok(ParsedImageInfo {
         width,
@@ -1169,12 +1267,21 @@ fn parse_tga_header(data: &[u8]) -> Result<ParsedImageInfo, HRESULT> {
     })
 }
 
+// D3DX9 and DXGI differ on several legacy DDS pixel masks. Only
+// D3DX9 interprets the palette stored ahead of indexed mip data.
+pub(super) fn parse_d3d9_image_info(data: &[u8]) -> Result<ParsedImageInfo, HRESULT> {
+    if data.starts_with(b"DDS ") {
+        return parse_dds_header(data, true);
+    }
+    parse_image_info(data)
+}
+
 pub fn parse_image_info(data: &[u8]) -> Result<ParsedImageInfo, HRESULT> {
     if data.len() < 4 {
         return Err(D3DXERR_INVALIDDATA);
     }
     if data.starts_with(b"DDS ") {
-        return parse_dds_header(data);
+        return parse_dds_header(data, false);
     }
     if data.len() >= 8 && &data[..8] == b"\x89PNG\r\n\x1a\n" {
         return parse_png_header(data);
@@ -2044,4 +2151,112 @@ fn build_2d_texture_from_rgba8(
         dimension: D3D11_RESOURCE_DIMENSION_TEXTURE2D,
         subresources: subs,
     })
+}
+
+#[cfg(test)]
+mod d3d9_metadata_tests {
+    use super::*;
+
+    #[test]
+    fn tga_header_checks_color_map_bounds_and_distinguishes_15_bit_rgb() {
+        let mut tga = [0u8; 24];
+        tga[2] = 2;
+        tga[12] = 2;
+        tga[14] = 3;
+        tga[16] = 15;
+        assert_eq!(parse_image_info(&tga).unwrap().d3d9_format, D3DFMT_X1R5G5B5);
+        tga[16] = 16;
+        assert_eq!(parse_image_info(&tga).unwrap().d3d9_format, D3DFMT_A1R5G5B5);
+        tga[2] = 3;
+        assert!(parse_image_info(&tga).is_err());
+        tga[2] = 9;
+        tga[16] = 8;
+        assert!(parse_image_info(&tga).is_err());
+        tga[1] = 1;
+        tga[5] = 2;
+        tga[7] = 24;
+        assert_eq!(parse_image_info(&tga).unwrap().d3d9_format, D3DFMT_P8);
+        assert!(parse_image_info(&tga[..23]).is_err());
+        tga[3] = 255;
+        assert!(parse_image_info(&tga).is_err());
+    }
+
+    #[test]
+    fn hdr_dimensions_follow_axis_names_in_both_scan_orders() {
+        let read = |dims: &str| {
+            let file = format!("#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n{dims}\n");
+            parse_image_info(file.as_bytes())
+        };
+        for dims in ["-Y 9 +X 8", "-X 8 +Y 9"] {
+            let image = read(dims).unwrap();
+            assert_eq!((image.width, image.height), (8, 9));
+            assert_eq!(image.to_d3dx9().unwrap().ImageFileFormat, D3DXIFF_HDR);
+            assert_eq!(image.dxgi_format, DXGI_FORMAT_R32G32B32A32_FLOAT);
+        }
+        for dims in [
+            "+X 1 -X 1",
+            "+Y 2 +Y 2",
+            "+X 1 Z 2",
+            "X 1 Y 3",
+            "-Y 0 +X 2",
+            "-Y 2 +X 32769",
+            "-X 2 -Y",
+            "-Y 2 -X 2 +Z 1",
+        ] {
+            assert!(matches!(read(dims), Err(D3DXERR_INVALIDDATA)), "{dims}");
+        }
+    }
+
+    #[test]
+    fn pfm_dimensions_do_not_require_utf8_float_samples() {
+        let image = parse_image_info(b"Pf\n1 1\n-1.0\n\x00\x00\x80\x3f").unwrap();
+        assert_eq!((image.width, image.height), (1, 1));
+        assert_eq!(image.to_d3dx9().unwrap().Format, D3DFMT_A32B32G32R32F);
+        assert_eq!(image.dxgi_format, DXGI_FORMAT_R32G32B32A32_FLOAT);
+        assert!(parse_image_info(b"PF\n1 \xff\n1.0\n").is_err());
+    }
+
+    #[test]
+    fn masked_dib_and_png16_keep_d3d9_channel_widths_and_shared_dxgi_defaults() {
+        let mut dib = [0u8; 56];
+        for (off, value) in [
+            (0, 40u32),
+            (4, 2),
+            (8, 2),
+            (12, 0x00100001),
+            (16, 3),
+            (40, 0xf800),
+            (44, 0x07e0),
+            (48, 0x001f),
+        ] {
+            dib[off..off + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        let image = parse_image_info(&dib[..52]).unwrap();
+        assert_eq!(image.to_d3dx9().unwrap().Format, D3DFMT_R5G6B5);
+        assert_eq!(image.dxgi_format, DXGI_FORMAT_R8G8B8A8_UNORM);
+        assert_eq!(bitmap_mask_format(&dib[..51], 16), None);
+
+        dib[0] = 56;
+        dib[40..44].copy_from_slice(&0x7c00u32.to_le_bytes());
+        dib[44..48].copy_from_slice(&0x03e0u32.to_le_bytes());
+        dib[52..56].copy_from_slice(&0x8000u32.to_le_bytes());
+        assert_eq!(parse_image_info(&dib).unwrap().d3d9_format, D3DFMT_A1R5G5B5);
+        assert_eq!(bitmap_mask_format(&dib[..55], 16), None);
+        dib[16] = 0;
+        assert_eq!(parse_image_info(&dib).unwrap().d3d9_format, D3DFMT_X1R5G5B5);
+
+        let mut png = [0u8; 29];
+        png[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+        png[11] = 13;
+        png[12..16].copy_from_slice(b"IHDR");
+        png[19] = 1;
+        png[23] = 1;
+        png[24] = 16;
+        for color in [2, 4] {
+            png[25] = color;
+            let image = parse_image_info(&png).unwrap();
+            assert_eq!(image.d3d9_format, D3DFMT_A16B16G16R16);
+            assert_eq!(image.dxgi_format, DXGI_FORMAT_R8G8B8A8_UNORM);
+        }
+    }
 }

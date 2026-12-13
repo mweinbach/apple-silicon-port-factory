@@ -731,7 +731,8 @@ fn ui_element_mgr_compartments_and_profiles_category_display_attrs() {
         assert_eq!(fl, 0x0001);
         com_call_release(lbm);
 
-        let hwnd = 0x0005_0001usize as HWND;
+        let _window_lock = crate::user32::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let hwnd = super::input_scope::tests::message_window();
         assert_eq!(SetInputScope(hwnd, 57), S_OK);
         let scopes = [1i32, 57i32];
         assert_eq!(
@@ -747,6 +748,7 @@ fn ui_element_mgr_compartments_and_profiles_category_display_attrs() {
             S_OK
         );
         assert_eq!(SetInputScope(hwnd, 0), S_OK);
+        assert_ne!(crate::user32::window::DestroyWindow(hwnd), 0);
         assert_eq!(TF_InvalidAssemblyListCacheIfExist(), S_OK);
 
         com_call_release(comp_mgr);
@@ -760,7 +762,7 @@ fn ui_element_mgr_compartments_and_profiles_category_display_attrs() {
 
 #[test]
 fn keystroke_mgr_enumerators_properties_and_exports_lookup() {
-    // Verify all 9 msctf.dll exports resolve through win32-rt's DLL table.
+    // Verify msctf.dll exports resolve through win32-rt's DLL table.
     for sym in [
         "TF_CreateThreadMgr",
         "TF_GetThreadMgr",
@@ -768,9 +770,11 @@ fn keystroke_mgr_enumerators_properties_and_exports_lookup() {
         "TF_CreateDisplayAttributeMgr",
         "TF_CreateCategoryMgr",
         "TF_CreateLangBarMgr",
+        "TF_CreateLangBarItemMgr",
         "TF_InvalidAssemblyListCacheIfExist",
         "SetInputScope",
         "SetInputScopes",
+        "SetInputScopeXML",
     ] {
         assert!(
             crate::lookup("msctf.dll", sym).is_some(),
@@ -779,13 +783,14 @@ fn keystroke_mgr_enumerators_properties_and_exports_lookup() {
     }
 
     std::thread::spawn(|| unsafe {
-        // CoCreateInstance covers all 5 TSF CLSIDs and enforces aggregation/interface checks.
+        // CoCreateInstance covers TSF CLSIDs and enforces aggregation/interface checks.
         for (clsid, iid) in [
             (CLSID_TF_THREADMGR, IID_ITFTHREADMGR),
             (CLSID_TF_INPUTPROCESSORPROFILES, IID_ITFINPUTPROCESSORPROFILES),
             (CLSID_TF_CATEGORYMGR, IID_ITFCATEGORYMGR),
             (CLSID_TF_DISPLAYATTRIBUTEMGR, IID_ITFDISPLAYATTRIBUTEMGR),
             (CLSID_TF_LANGBARMGR, IID_ITFLANGBARMGR),
+            (CLSID_TF_LANGBARITEMMGR, IID_ITFLANGBARITEMMGR),
         ] {
             let mut obj: *mut c_void = std::ptr::null_mut();
             assert_eq!(

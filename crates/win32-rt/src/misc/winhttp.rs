@@ -5,11 +5,25 @@
 //! Works identically on macOS (`aarch64-apple-darwin`) and iOS
 //! (`aarch64-apple-ios`) with zero platform-specific UI frameworks.
 
+mod cache;
+mod callbacks;
 mod dates;
 mod http;
+mod proxy;
+mod resolver;
+pub use resolver::{
+    WinHttpCreateProxyResolver, WinHttpFreeProxyResult, WinHttpGetProxyForUrlEx,
+    WinHttpGetProxyForUrlEx2,
+    WinHttpGetProxyResult, WINHTTP_PROXY_RESULT, WINHTTP_PROXY_RESULT_ENTRY,
+};
+// @exports WinHttpCreateProxyResolver WinHttpGetProxyForUrlEx WinHttpGetProxyForUrlEx2 WinHttpGetProxyResult WinHttpFreeProxyResult
+
 mod state;
+pub(super) mod upload;
 mod url;
-pub(super) use url::percent_escape_url;
+pub(super) use dates::parse_wininet_date;
+pub(super) use proxy::wininet_proxy_bypass;
+pub(super) use url::percent_escape_bytes;
 
 pub use state::{
     URL_COMPONENTSA, URL_COMPONENTSW, WINHTTP_AUTOPROXY_OPTIONS,
@@ -53,12 +67,6 @@ pub unsafe extern "win64" fn InternetTimeFromSystemTimeW(
     dates::format(time, format, dst.cast(), bytes, true, false)
 }
 
-pub unsafe extern "win64" fn InternetTimeFromSystemTime(
-    time: *const SYSTEMTIME, format: u32, dst: LPSTR, bytes: u32,
-) -> BOOL {
-    InternetTimeFromSystemTimeA(time, format, dst, bytes)
-}
-
 pub unsafe extern "win64" fn InternetTimeToSystemTimeA(src: LPCSTR, time: *mut SYSTEMTIME, _reserved: u32) -> BOOL {
     dates::parse(src, time, false, false)
 }
@@ -67,51 +75,34 @@ pub unsafe extern "win64" fn InternetTimeToSystemTimeW(src: LPCWSTR, time: *mut 
     dates::parse(src.cast(), time, true, false)
 }
 
-pub unsafe extern "win64" fn InternetTimeToSystemTime(src: LPCSTR, time: *mut SYSTEMTIME, reserved: u32) -> BOOL {
-    InternetTimeToSystemTimeA(src, time, reserved)
-}
+pub use self::{
+    InternetTimeFromSystemTimeA as InternetTimeFromSystemTime,
+    InternetTimeToSystemTimeA as InternetTimeToSystemTime,
+};
+// @exports InternetTimeFromSystemTime InternetTimeToSystemTime
 
 pub unsafe extern "win64" fn WinHttpCheckPlatform() -> BOOL {
     TRUE
 }
 
+// Wine 12.0-rc2 dlls/winhttp/session.c (Copyright 2008 Hans Leidekker
+// for CodeWeavers), adapted to the guest registry. LGPL-2.1-or-later.
 pub unsafe extern "win64" fn WinHttpGetDefaultProxyConfiguration(
     info: *mut WINHTTP_PROXY_INFO,
 ) -> BOOL {
-    if info.is_null() {
-        crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    log::debug!("WinHttpGetDefaultProxyConfiguration -> WINHTTP_ACCESS_TYPE_NO_PROXY");
-    strings::wr(
-        info,
-        WINHTTP_PROXY_INFO {
-            access_type: WINHTTP_ACCESS_TYPE_NO_PROXY,
-            proxy: std::ptr::null_mut(),
-            bypass: std::ptr::null_mut(),
-        },
-    );
-    TRUE
+    proxy::finish(proxy::get_default(info))
+}
+
+pub unsafe extern "win64" fn WinHttpSetDefaultProxyConfiguration(
+    info: *mut WINHTTP_PROXY_INFO,
+) -> BOOL {
+    proxy::finish(proxy::set_default(info))
 }
 
 pub unsafe extern "win64" fn WinHttpGetIEProxyConfigForCurrentUser(
     cfg: *mut WINHTTP_CURRENT_USER_IE_PROXY_CONFIG,
 ) -> BOOL {
-    if cfg.is_null() {
-        crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    log::debug!("WinHttpGetIEProxyConfigForCurrentUser -> no IE/WPAD proxy configured");
-    strings::wr(
-        cfg,
-        WINHTTP_CURRENT_USER_IE_PROXY_CONFIG {
-            auto_detect: FALSE,
-            auto_config_url: std::ptr::null_mut(),
-            proxy: std::ptr::null_mut(),
-            bypass: std::ptr::null_mut(),
-        },
-    );
-    TRUE
+    proxy::finish(proxy::get_current_user(cfg))
 }
 
 pub unsafe extern "win64" fn WinHttpGetProxyForUrl(
@@ -120,10 +111,6 @@ pub unsafe extern "win64" fn WinHttpGetProxyForUrl(
     auto_proxy_options: *const WINHTTP_AUTOPROXY_OPTIONS,
     proxy_info: *mut WINHTTP_PROXY_INFO,
 ) -> BOOL {
-    if url.is_null() || auto_proxy_options.is_null() || proxy_info.is_null() {
-        crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
     match HANDLES.with(session, |h| matches!(h, WinHttpHandle::Session(_))) {
         Some(true) => {}
         Some(false) => {
@@ -135,33 +122,42 @@ pub unsafe extern "win64" fn WinHttpGetProxyForUrl(
             return FALSE;
         }
     }
+    const AUTO_DETECT: u32 = 0x01;
+    const CONFIG_URL: u32 = 0x02;
+    const ALLOW_STATIC: u32 = 0x200;
+    const ERROR_WINHTTP_UNABLE_TO_DOWNLOAD_SCRIPT: u32 = 12167;
+    if url.is_null() || auto_proxy_options.is_null() || proxy_info.is_null() {
+        return proxy::finish(Err(ERROR_INVALID_PARAMETER));
+    }
     let opts = strings::rd(auto_proxy_options);
-    strings::wr(
-        proxy_info,
-        WINHTTP_PROXY_INFO {
-            access_type: WINHTTP_ACCESS_TYPE_NO_PROXY,
-            proxy: std::ptr::null_mut(),
-            bypass: std::ptr::null_mut(),
-        },
-    );
-    log::debug!(
-        "WinHttpGetProxyForUrl(flags={:#x}, auto_detect={:#x}) -> ERROR_WINHTTP_AUTODETECTION_FAILED",
-        opts.dw_flags,
-        opts.dw_auto_detect_flags
-    );
-    crate::teb::set_last_error(ERROR_WINHTTP_AUTODETECTION_FAILED);
-    FALSE
+    if opts.dw_flags & (AUTO_DETECT | CONFIG_URL) == 0
+        || (opts.dw_flags & AUTO_DETECT != 0 && opts.dw_auto_detect_flags == 0)
+        || (opts.dw_flags & CONFIG_URL != 0 && opts.lpsz_auto_config_url.is_null())
+    {
+        return proxy::finish(Err(ERROR_INVALID_PARAMETER));
+    }
+    // Wine falls back to WinHttpGetDefaultProxyConfiguration. The
+    // NO_DIRECTACCESS bit disables Microsoft's DirectAccess discovery,
+    // which we never perform. It does not disable a static direct entry.
+    if opts.dw_flags & ALLOW_STATIC != 0 {
+        return proxy::finish(proxy::get_default(proxy_info));
+    }
+    proxy::finish(Err(if opts.dw_flags & CONFIG_URL != 0 {
+        ERROR_WINHTTP_UNABLE_TO_DOWNLOAD_SCRIPT
+    } else {
+        ERROR_WINHTTP_AUTODETECTION_FAILED
+    }))
 }
 
 pub unsafe extern "win64" fn WinHttpDetectAutoProxyConfigUrl(
-    _auto_detect_flags: u32,
+    auto_detect_flags: u32,
     auto_config_url: *mut LPWSTR,
 ) -> BOOL {
-    if !auto_config_url.is_null() {
-        strings::wr(auto_config_url, std::ptr::null_mut());
+    if auto_detect_flags == 0 || auto_config_url.is_null() {
+        return proxy::finish(Err(ERROR_INVALID_PARAMETER));
     }
-    crate::teb::set_last_error(ERROR_WINHTTP_AUTODETECTION_FAILED);
-    FALSE
+    strings::wr(auto_config_url, std::ptr::null_mut());
+    proxy::finish(Err(ERROR_WINHTTP_AUTODETECTION_FAILED))
 }
 
 pub unsafe extern "win64" fn IsNetworkAlive(flags: *mut u32) -> BOOL {
@@ -204,6 +200,12 @@ pub unsafe extern "win64" fn WinHttpOpen(
     if !matches!(access_type, 0 | WINHTTP_ACCESS_TYPE_NO_PROXY) {
         crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
+    }
+    if access_type == 0 {
+        if let Err(error) = proxy::require_direct_default() {
+            crate::teb::set_last_error(error);
+            return 0;
+        }
     }
     let handle = state::open_session_impl(strings::read_wide_z_opt(user_agent, DEFAULT_MAX_STR_LEN), false);
     if handle != 0 {
@@ -318,10 +320,14 @@ pub unsafe extern "win64" fn WinHttpQueryOption(
 pub unsafe extern "win64" fn WinHttpSetStatusCallback(
     h_internet: usize,
     callback: usize,
-    _notification_flags: u32,
+    notification_flags: u32,
     _reserved: usize,
 ) -> usize {
-    state::set_status_callback_impl(h_internet, callback)
+    callbacks::set_http(h_internet, callback, notification_flags)
+}
+
+pub(super) fn set_wininet_callback(handle: usize, callback: usize, unicode: bool) -> usize {
+    callbacks::set_internet(handle, callback, unicode)
 }
 
 pub unsafe extern "win64" fn WinHttpSetCredentials(
@@ -424,16 +430,7 @@ pub unsafe extern "win64" fn WinHttpCreateUrl(
 }
 
 pub unsafe extern "win64" fn WinHttpCloseHandle(h_internet: usize) -> BOOL {
-    if h_internet == 0 {
-        crate::teb::set_last_error(ERROR_INVALID_HANDLE);
-        return FALSE;
-    }
-    if HANDLES.remove(h_internet).is_some() {
-        TRUE
-    } else {
-        crate::teb::set_last_error(ERROR_INVALID_HANDLE);
-        FALSE
-    }
+    callbacks::close(h_internet)
 }
 
 // ---------------------------------------------------------------------------
@@ -466,6 +463,9 @@ pub unsafe extern "win64" fn InternetGetConnectedState(flags: *mut u32, reserved
 }
 
 fn validate_internet_session(access: u32, proxy: bool, flags: u32) -> bool {
+    // Wine 12.0-rc2 dlls/wininet/internet.c clears both error slots
+    // before validating an InternetOpen call.
+    super::wininet::set_response_error(0);
     // No persistent WinINet response cache, explicit proxy transport, or
     // asynchronous WinINet session queue exists in this runtime.
     let error = if flags & 0x0100_0000 != 0 {
@@ -721,12 +721,27 @@ pub unsafe extern "win64" fn InternetOpenUrlA(
     state::internet_open_url_impl(session, &url_str, hdrs, flags, context)
 }
 
+// Acquire a stable cache reference under the handle lock, then recheck
+// the file and cache index without holding that lock. Never promote live
+// responses to file-backed responses simply because they have a body.
+pub(super) fn request_cache_file(
+    handle: usize,
+) -> Result<std::sync::Arc<super::wininet::RequestFile>, u32> {
+    let lease = HANDLES.with(handle, |object| match object {
+        WinHttpHandle::Request(req) => req.lease.clone().ok_or(err::ERROR_FILE_NOT_FOUND),
+        _ => Err(ERROR_WINHTTP_INCORRECT_HANDLE_TYPE),
+    }).ok_or(ERROR_INVALID_HANDLE)??;
+    lease.verify()?;
+    Ok(lease)
+}
+
 // The response body is already buffered. Seeking must move the ordinary
 // InternetReadFile cursor without reissuing the HTTP request or mutating
 // the already received entity.
 pub(super) fn seek_internet_response(
     request: usize, offset: i128, method: u32, high_part: bool,
 ) -> Result<u64, u32> {
+    cache::verify(request)?;
     const ERROR_INTERNET_INVALID_OPERATION: u32 = 12016;
     const ERROR_NEGATIVE_SEEK: u32 = 131;
     const ERROR_ARITHMETIC_OVERFLOW: u32 = 534;
@@ -759,7 +774,20 @@ pub unsafe extern "win64" fn InternetReadFile(
     bytes_to_read: u32,
     bytes_read: *mut u32,
 ) -> BOOL {
-    WinHttpReadData(request, buffer, bytes_to_read, bytes_read)
+    if buffer.is_null() || bytes_read.is_null() {
+        super::wininet::set_response_error(ERROR_INVALID_PARAMETER);
+        if !bytes_read.is_null() {
+            strings::wr(bytes_read, 0);
+        }
+        return FALSE;
+    }
+    let result = WinHttpReadData(request, buffer, bytes_to_read, bytes_read);
+    if result != FALSE {
+        crate::teb::set_last_error(0);
+    } else if crate::teb::last_error() == ERROR_INVALID_HANDLE {
+        super::wininet::set_response_error(ERROR_INVALID_HANDLE);
+    }
+    result
 }
 
 pub unsafe extern "win64" fn InternetWriteFile(
@@ -790,13 +818,7 @@ pub unsafe extern "win64" fn InternetSetOptionW(
     buffer: *const u8,
     buffer_len: u32,
 ) -> BOOL {
-    state::set_option_impl(
-        h_internet,
-        state::map_wininet_option(option),
-        buffer,
-        buffer_len,
-        false,
-    )
+    internet_set_option(h_internet, option, buffer, buffer_len, false)
 }
 
 pub unsafe extern "win64" fn InternetSetOptionA(
@@ -805,12 +827,55 @@ pub unsafe extern "win64" fn InternetSetOptionA(
     buffer: *const u8,
     buffer_len: u32,
 ) -> BOOL {
+    internet_set_option(h_internet, option, buffer, buffer_len, true)
+}
+
+unsafe fn internet_set_option(
+    h_internet: usize,
+    option: u32,
+    buffer: *const u8,
+    buffer_len: u32,
+    ansi: bool,
+) -> BOOL {
+    const INTERNET_OPTION_END_BROWSER_SESSION: u32 = 42;
+    if option == 1 { // INTERNET_OPTION_CALLBACK requires InternetSetStatusCallback.
+        crate::teb::set_last_error(if h_internet == 0 {
+            ERROR_WINHTTP_INCORRECT_HANDLE_TYPE
+        } else if !HANDLES.contains(h_internet) {
+            ERROR_INVALID_HANDLE
+        } else {
+            12011 // ERROR_INTERNET_OPTION_NOT_SETTABLE
+        });
+        return FALSE;
+    }
+    if option == INTERNET_OPTION_END_BROWSER_SESSION {
+        // WinINet tests/http.c exercises both NULL and the InternetOpen
+        // session. Do not let a stale handle or WinHTTP session clear the
+        // process-wide cookie profile. No shared authorization cache exists.
+        if h_internet != 0 {
+            let status = HANDLES.with(h_internet, |handle| match handle {
+                _ if !handle.callback().wininet() => ERROR_INVALID_HANDLE,
+                WinHttpHandle::Session(_) => 0,
+                _ => ERROR_WINHTTP_INCORRECT_HANDLE_TYPE,
+            });
+            if status != Some(0) {
+                crate::teb::set_last_error(status.unwrap_or(ERROR_INVALID_HANDLE));
+                return FALSE;
+            }
+        }
+        if !buffer.is_null() || buffer_len != 0 {
+            crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        super::wininet::end_browser_session();
+        return TRUE;
+    }
     state::set_option_impl(
         h_internet,
         state::map_wininet_option(option),
         buffer,
         buffer_len,
-        true,
+        ansi,
     )
 }
 
@@ -820,13 +885,7 @@ pub unsafe extern "win64" fn InternetQueryOptionW(
     buffer: *mut u8,
     buffer_len: *mut u32,
 ) -> BOOL {
-    state::query_option_impl(
-        h_internet,
-        state::map_wininet_option(option),
-        buffer,
-        buffer_len,
-        false,
-    )
+    cache::query_option(h_internet, option, buffer, buffer_len, false)
 }
 
 pub unsafe extern "win64" fn InternetQueryOptionA(
@@ -835,13 +894,7 @@ pub unsafe extern "win64" fn InternetQueryOptionA(
     buffer: *mut u8,
     buffer_len: *mut u32,
 ) -> BOOL {
-    state::query_option_impl(
-        h_internet,
-        state::map_wininet_option(option),
-        buffer,
-        buffer_len,
-        true,
-    )
+    cache::query_option(h_internet, option, buffer, buffer_len, true)
 }
 
 pub unsafe extern "win64" fn InternetCrackUrlW(
@@ -850,6 +903,9 @@ pub unsafe extern "win64" fn InternetCrackUrlW(
     flags: u32,
     components: *mut URL_COMPONENTSW,
 ) -> BOOL {
+    if let Some(result) = super::wininet::crack_other_url_w(url, url_len, flags, components) {
+        return result;
+    }
     url::crack_url_w_impl(url, url_len, flags, components, true)
 }
 
@@ -859,6 +915,9 @@ pub unsafe extern "win64" fn InternetCrackUrlA(
     flags: u32,
     components: *mut URL_COMPONENTSA,
 ) -> BOOL {
+    if let Some(result) = super::wininet::crack_other_url_a(url, url_len, flags, components) {
+        return result;
+    }
     url::crack_url_a_impl(url, url_len, flags, components)
 }
 

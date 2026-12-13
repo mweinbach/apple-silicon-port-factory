@@ -2,7 +2,6 @@
 //! dlls/rpcrt4/ndr_marshall.c, Copyright 2002 Greg Turner, 2003-2006
 //! CodeWeavers. LGPL-2.1-or-later. Pointer flags are from include/ndrtypes.h.
 
-use super::super::super::NdrOleFree;
 use super::super::full_pointer;
 use super::values::Kind;
 use super::*;
@@ -20,16 +19,17 @@ enum Mode {
     Full,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Target {
     Scalar(u8),
-    Indirect(usize),
+    Indirect,
     Range(u8),
     Aggregate(Kind),
     Complex(complex::Form),
     Union(unions::Form),
 }
 
+#[derive(PartialEq, Eq)]
 struct Descriptor {
     mode: Mode,
     flags: u8,
@@ -60,22 +60,15 @@ impl Descriptor {
                 .ok_or(BAD)?
         };
         let target = match (flags & 0x10 != 0, read::<u8>(format, 0)?) {
-            // The common [out] wrapper is a reference to a unique pointer.
-            // Check both levels before any allocation. Requiring FC_UP
-            // here prevents cyclic format strings from causing recursion.
-            (true, 0x12) => {
-                let inner = Self::parse(format)?;
-                let Target::Scalar(fc) = inner.target else {
-                    return Err(UNSUPPORTED);
-                };
-                let (wire, native) = scalar_layout(fc)?;
-                if wire != native {
-                    return Err(UNSUPPORTED);
-                }
+            // A reference to a single [unique] or [object] pointer has
+            // separate slot and referent lifetimes. Only FC_RP may carry
+            // FC_POINTER_DEREF, so neither inner kind can recurse.
+            (true, 0x12 | 0x13) if flags & 8 == 0 => {
+                Self::parse(format)?;
                 return Ok(Self {
                     mode,
                     flags,
-                    target: Target::Indirect(wire),
+                    target: Target::Indirect,
                     format,
                 });
             }
@@ -131,6 +124,30 @@ impl Descriptor {
         }
     }
 
+    // Inspect the entire referent before allocating a top-level output
+    // slot. The preview never advances the stub, enqueues a deferred
+    // check or calls an allocator. Repeat it after guest allocation.
+    unsafe fn preview(&self, stub: usize) -> Result<(usize, usize, u32, usize)> {
+        let (cursor, data, id) = self.read_id(stub)?;
+        if id == 0 {
+            return Ok((cursor, data, id, data));
+        }
+        set(stub, BUFFER, data);
+        let end = (|| match self.target {
+            Target::Scalar(fc) => {
+                let width = scalar_layout(fc)?.0;
+                Ok(window(stub, width, width, false)?.next)
+            }
+            Target::Range(_) => Ok(values::range_value(stub, self.format)?.0.next),
+            Target::Aggregate(kind) => Ok(values::wire_extent(kind, stub, self.format)?.1),
+            Target::Complex(form) => complex::wire_end(form, stub, self.format),
+            Target::Union(form) => unions::wire_end(form, stub, self.format),
+            Target::Indirect => Err(UNSUPPORTED),
+        })();
+        set(stub, BUFFER, cursor);
+        Ok((cursor, data, id, end?))
+    }
+
     unsafe fn size_data(&self, stub: usize, pointer: usize) -> Result<()> {
         match self.target {
             Target::Scalar(fc) | Target::Range(fc) => {
@@ -143,7 +160,7 @@ impl Descriptor {
                 Ok(())
             }
             Target::Aggregate(kind) => values::buffer_size(kind, stub, pointer, self.format),
-            Target::Indirect(_) => buffer_size(stub, read(pointer, 0)?, self.format),
+            Target::Indirect => buffer_size(stub, read(pointer, 0)?, self.format),
             Target::Complex(form) => complex::buffer_size(form, stub, pointer, self.format),
             Target::Union(form) => unions::buffer_size(form, stub, pointer, self.format),
         }
@@ -163,7 +180,7 @@ impl Descriptor {
             Target::Aggregate(kind) => {
                 values::memory_size(kind, stub, self.format)?;
             }
-            Target::Indirect(_) => {
+            Target::Indirect => {
                 let size = read::<u32>(stub, MEMORY_SIZE)?.checked_add(8).ok_or(BAD)?;
                 set(stub, MEMORY_SIZE, size);
                 memory_size(stub, self.format)?;
@@ -182,7 +199,7 @@ impl Descriptor {
         match self.target {
             Target::Scalar(fc) | Target::Range(fc) => simple(stub, memory, fc, true),
             Target::Aggregate(kind) => values::marshal(kind, stub, memory, self.format).map(|_| ()),
-            Target::Indirect(_) => marshal(stub, read(memory, 0)?, self.format).map(|_| ()),
+            Target::Indirect => marshal(stub, read(memory, 0)?, self.format).map(|_| ()),
             Target::Complex(form) => complex::marshal(form, stub, memory, self.format).map(|_| ()),
             Target::Union(form) => unions::marshal(form, stub, memory, self.format).map(|_| ()),
         }
@@ -216,22 +233,15 @@ impl Descriptor {
             Target::Aggregate(kind) => {
                 values::unmarshal(kind, stub, slot, self.format, force)?;
             }
-            Target::Indirect(width) => {
+            Target::Indirect => {
                 if !client && self.flags & 4 != 0 {
                     dst = source; // retain a supplied FC_ALLOCED_ON_STACK slot
                 }
                 if dst == 0 {
                     let inner = Self::parse(self.format)?;
-                    let (cursor, data, id) = inner.read_id(stub)?;
-                    if id != 0 {
-                        let end = data
-                            .checked_next_multiple_of(width)
-                            .and_then(|n| n.checked_add(width))
-                            .ok_or(BAD)?;
-                        window(stub, 1, end - cursor, false)?;
-                    }
+                    let preview = inner.preview(stub)?;
                     dst = allocate(stub, size_of::<usize>())? as usize;
-                    if inner.read_id(stub)? != (cursor, data, id) {
+                    if Descriptor::parse(self.format)? != inner || inner.preview(stub)? != preview {
                         return Err(BAD);
                     }
                     set(dst, 0, 0usize);
@@ -247,6 +257,30 @@ impl Descriptor {
         }
         Ok(dst)
     }
+}
+
+// A pickled record can own several independent allocations. The root
+// needs only its declared size even though MemorySize counts all children.
+// Keep indirect and full-pointer graphs out of the one-record allocator.
+pub(in super::super::super) unsafe fn pickle_root_size(format: usize) -> Result<Option<usize>> {
+    let mut desc = Descriptor::parse(format)?;
+    let indirect = desc.target == Target::Indirect;
+    if indirect {
+        desc = Descriptor::parse(desc.format)?;
+    }
+    if desc.target == Target::Complex(complex::Form::Struct) {
+        let [size, tail, table] = read::<[u16; 3]>(desc.format, 2)?;
+        if tail != 0 {
+            return Err(UNSUPPORTED);
+        }
+        if table != 0 {
+            if indirect || !matches!(desc.mode, Mode::Unique | Mode::Object) || desc.flags != 0 {
+                return Err(UNSUPPORTED);
+            }
+            return Ok(Some(size as usize));
+        }
+    }
+    Ok(None)
 }
 
 pub unsafe fn buffer_size(stub: usize, memory: usize, format: usize) -> Result<()> {
@@ -323,18 +357,22 @@ pub unsafe fn marshal(stub: usize, memory: usize, format: usize) -> Result<*mut 
         } else {
             count = read::<u16>(stub, UNIQUE_COUNT)?;
             id = 0x20000 + u32::from(count) * 4;
+            // Reserve this ID before marshalling deferred members. They
+            // consume subsequent IDs from the same per-stub sequence.
+            set(stub, UNIQUE_COUNT, count.wrapping_add(1));
             false
         };
         set(stub, BUFFER, header.next);
         if !seen {
             if let Err(e) = desc.write_data(stub, memory) {
                 set(stub, BUFFER, header.cursor);
+                if desc.mode != Mode::Full {
+                    set(stub, UNIQUE_COUNT, count);
+                }
                 return Err(e);
             }
             if desc.mode == Mode::Full {
                 full_pointer::query_pointer(table, memory, 1, &mut id)?;
-            } else {
-                set(stub, UNIQUE_COUNT, count.wrapping_add(1));
             }
         }
     } else {
@@ -398,13 +436,18 @@ pub unsafe fn free(stub: usize, memory: usize, format: usize) -> Result<()> {
         // FC_DONT_FREE
         return Ok(());
     }
-    let start = read::<usize>(stub, START)?;
-    let end = read::<usize>(stub, END)?;
-    let borrowed = (start..=end).contains(&memory) || desc.flags & 4 != 0; // FC_ALLOCED_ON_STACK
+    let borrowed = desc.flags & 4 != 0 || borrowed_bounds(stub)?.contains(&memory); // FC_ALLOCED_ON_STACK
     let deallocate = read::<usize>(stub, ALLOC + 8)?;
-    let ole = deallocate == NdrOleFree as *const () as usize;
-    if !borrowed && !ole && !crate::unwind::is_validated_guest_callback_target(deallocate) {
+    if !borrowed && !ss::valid_free_callback(deallocate) {
         return Err(BAD);
+    }
+    if let Target::Complex(form) = desc.target {
+        if !borrowed && complex::deferred::present(form, stub, desc.format)? {
+            // Validate root ownership before visiting either records or
+            // arrays. The body codec checks the full extent before release.
+            let free = ss::local_deallocator(deallocate)?;
+            ss::check_block(free, memory, 1)?;
+        }
     }
     if desc.mode == Mode::Full && full_pointer::free(read(stub, TABLE)?, memory)? == 0 {
         return Ok(());
@@ -416,7 +459,7 @@ pub unsafe fn free(stub: usize, memory: usize, format: usize) -> Result<()> {
             values::free(kind, stub, memory, desc.format)?;
         }
         Target::Complex(form) => complex::free(form, stub, memory, desc.format)?,
-        Target::Indirect(_) => {
+        Target::Indirect => {
             let inner = read::<usize>(memory, 0)?;
             if inner == memory {
                 return Err(BAD);
@@ -427,14 +470,7 @@ pub unsafe fn free(stub: usize, memory: usize, format: usize) -> Result<()> {
         _ => (),
     }
     if !borrowed {
-        if ole {
-            if crate::heap::size(memory as *mut std::ffi::c_void).is_none() {
-                return Err(BAD);
-            }
-            NdrOleFree(memory as *mut std::ffi::c_void);
-        } else {
-            crate::call_guest8(deallocate, memory as u64, 0, 0, 0, 0, 0, 0, 0);
-        }
+        ss::free_callback(deallocate, memory)?;
     }
     Ok(())
 }

@@ -40,21 +40,39 @@
 pub mod class;
 pub mod controls;
 pub mod cursor;
+pub mod dde;
 pub mod defproc;
 pub mod dialog;
+pub(crate) mod guest;
 pub mod input;
 pub mod keymap;
 pub mod message;
+pub(crate) mod meter;
 pub mod misc;
 pub mod monitor;
+pub(crate) mod resources;
 pub mod window;
+
+// Wine 12 user32.spec marks both entries -noname. The syscall names
+// belong to WIN32U, outside USER32's PE name pointer table.
+pub static EXTRA_EXPORTS: &[crate::Export] = &[
+    crate::Export {
+        name: "#2561",
+        ptr: crate::Ptr(crate::misc::win32u::NtUserEnableMouseInPointerForThread as *const ()),
+    },
+    crate::Export {
+        name: "#2582",
+        ptr: crate::Ptr(crate::misc::win32u::NtUserScheduleDispatchNotification as *const ()),
+    },
+];
+const AUTO_EXPORTS: &[crate::Export] = include!(concat!(env!("OUT_DIR"), "/user32_exports.rs"));
+pub static EXPORTS: &[crate::Export] =
+    &crate::combine_exports::<{ AUTO_EXPORTS.len() + EXTRA_EXPORTS.len() }>(AUTO_EXPORTS, EXTRA_EXPORTS);
 
 /// Tests that touch process-wide window-system state (activation, focus,
 /// raw-input registrations, the cursor) hold this lock.
 #[cfg(test)]
 pub(crate) static TEST_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-pub static EXPORTS: &[crate::Export] = include!(concat!(env!("OUT_DIR"), "/user32_exports.rs"));
 
 pub type WPARAM = usize;
 pub type LPARAM = isize;

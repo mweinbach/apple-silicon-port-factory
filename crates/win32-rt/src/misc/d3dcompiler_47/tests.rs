@@ -1767,3 +1767,53 @@ fn compile_from_file_routes_guest_paths_includes_and_diagnostics() {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn legacy_compiler_tables_preserve_the_sdk_names_and_d3d10_descriptor_sizes() {
+    let shdr: Vec<u8> = [0x40u32, 3, (1 << 24) | 62]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    let sig = build_synthetic_sig1(&[("SV_Target", 0, 0, 64, 3, 15, 0, 0, 0)]);
+    let shader = build_test_dxbc(&[(*b"SHDR", &shdr), (*b"OSG1", &sig)]);
+    let iid = crate::misc::d3d10::IID_ID3D10ShaderReflection;
+    for sdk in 33..=39 {
+        let dll = format!("d3dcompiler_{sdk}.dll");
+        for (old, new) in [
+            ("D3DCompileFromMemory", "D3DCompile"),
+            ("D3DDisassembleCode", "D3DDisassemble"),
+            ("D3DGetCodeDebugInfo", "D3DGetDebugInfo"),
+            ("D3DPreprocessFromMemory", "D3DPreprocess"),
+        ] {
+            let target = crate::lookup("d3dcompiler_47", new).unwrap();
+            assert_eq!(crate::lookup(&dll, old), Some(target));
+            assert!(crate::lookup(&dll, new).is_none());
+            assert!(crate::lookup("d3dcompiler_47", old).is_none());
+        }
+        assert!(crate::lookup(&dll, "D3DReflect").is_none());
+        assert!(crate::lookup("d3dcompiler_40", "D3DReflectCode").is_none());
+        let entry = crate::lookup(&dll, "D3DReflectCode").unwrap();
+        unsafe {
+            let reflect: unsafe extern "win64" fn(
+                *const c_void, usize, *const u8, *mut *mut c_void,
+            ) -> HRESULT = std::mem::transmute(entry);
+            let mut result = [0xabu8; 10];
+            let slot = result.as_mut_ptr().add(1).cast::<*mut c_void>();
+            let input = shader.as_ptr().cast();
+            let id = std::ptr::addr_of!(iid).cast();
+            assert_eq!(reflect(input, shader.len() - 1, id, slot), E_INVALIDARG);
+            assert!(slot.read_unaligned().is_null());
+            assert_eq!(reflect(input, shader.len(), id, slot), S_OK);
+            let obj = slot.read_unaligned();
+            assert!(!obj.is_null());
+            let mut desc = [0xcdu8; 34];
+            let dst = desc.as_mut_ptr().add(1);
+            assert_eq!(crate::com::com_call_slot(obj, 8, 0, dst as u64, 0), S_OK);
+            assert_eq!(dst.add(16).cast::<u32>().read_unaligned(), if sdk < 35 { 0 } else { 64 });
+            assert_eq!(desc[0], 0xcd);
+            assert_eq!(&desc[27..], &[0xcd; 7]);
+            assert_eq!((result[0], result[9]), (0xab, 0xab));
+            assert_eq!(crate::com::com_call_release(obj), 0);
+        }
+    }
+}

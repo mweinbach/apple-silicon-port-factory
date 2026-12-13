@@ -6,7 +6,7 @@
 
 use crate::types::*;
 use crate::user32::{e, input, message::send_message, set_error, window, wm, MSG};
-use std::collections::HashMap;
+use crate::user32::meter::UserMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
@@ -24,8 +24,8 @@ struct Entry {
     command: u16,
 }
 
-fn tables() -> MutexGuard<'static, HashMap<usize, Vec<Entry>>> {
-    static TABLES: OnceLock<Mutex<HashMap<usize, Vec<Entry>>>> = OnceLock::new();
+fn tables() -> MutexGuard<'static, UserMap<usize, Vec<Entry>>> {
+    static TABLES: OnceLock<Mutex<UserMap<usize, Vec<Entry>>>> = OnceLock::new();
     TABLES
         .get_or_init(Default::default)
         .lock()

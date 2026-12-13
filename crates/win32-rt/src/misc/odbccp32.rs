@@ -124,6 +124,12 @@ pub const ODBC_ERROR_OUTPUT_STRING_TRUNCATED: u32 = 22;
 const MAX_INSTALLER_ERRORS: usize = 8;
 pub const BUILTIN_SQLITE_DRIVER: &str = "SQLite3 ODBC Driver";
 
+// Microsoft KB168250 documents a decimal REG_SZ, measured in seconds.
+// As with the rest of the installer this profile belongs to the guest.
+const POOLING_SECTION: &str = "ODBC Connection Pooling";
+const RETRY_WAIT: &str = "Retry Wait";
+const DEFAULT_RETRY_WAIT: u32 = 120;
+
 // ---------------------------------------------------------------------------
 // Global ODBC Installer State (shared with odbc32.rs)
 // ---------------------------------------------------------------------------
@@ -149,6 +155,10 @@ impl OdbcConfigState {
         st.driver_usage.insert(BUILTIN_SQLITE_DRIVER.to_string(), 1);
         let odbcinst = st.ini.entry("ODBCINST.INI".to_string()).or_default();
         odbcinst
+            .entry(POOLING_SECTION.to_string())
+            .or_default()
+            .insert(RETRY_WAIT.to_string(), DEFAULT_RETRY_WAIT.to_string());
+        odbcinst
             .entry("ODBC Drivers".to_string())
             .or_default()
             .insert(BUILTIN_SQLITE_DRIVER.to_string(), "Installed".to_string());
@@ -162,6 +172,46 @@ impl OdbcConfigState {
         self.errors.clear();
     }
 
+    // Profile lookups already ignore case. Reuse existing registry spellings
+    // on writes and deletes so the A, W and Driver Manager paths agree.
+    fn write_profile(
+        &mut self,
+        file: String,
+        section: String,
+        entry: Option<String>,
+        value: Option<String>,
+    ) {
+        let sections = self.ini.entry(file).or_default();
+        let section = sections
+            .keys()
+            .find(|s| s.eq_ignore_ascii_case(&section))
+            .cloned()
+            .unwrap_or(section);
+        let Some(entry) = entry else {
+            sections.remove(&section);
+            return;
+        };
+        let entries = match value {
+            Some(_) => sections.entry(section).or_default(),
+            None => {
+                let Some(existing) = sections.get_mut(&section) else {
+                    return;
+                };
+                existing
+            }
+        };
+        let entry = entries
+            .keys()
+            .find(|e| e.eq_ignore_ascii_case(&entry))
+            .cloned()
+            .unwrap_or(entry);
+        if let Some(value) = value {
+            entries.insert(entry, value);
+        } else {
+            entries.remove(&entry);
+        }
+    }
+
     fn push_error(&mut self, code: u32, msg: &str) {
         if self.errors.len() < MAX_INSTALLER_ERRORS {
             self.errors.push((code, msg.to_string()));
@@ -172,6 +222,23 @@ impl OdbcConfigState {
 fn config_state() -> &'static Mutex<OdbcConfigState> {
     static STATE: OnceLock<Mutex<OdbcConfigState>> = OnceLock::new();
     STATE.get_or_init(|| Mutex::new(OdbcConfigState::new()))
+}
+
+pub(super) fn retry_wait_seconds() -> u32 {
+    query_private_profile(Some(POOLING_SECTION), Some(RETRY_WAIT), "", "ODBCINST.INI")
+        .err()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .unwrap_or(DEFAULT_RETRY_WAIT)
+}
+
+pub(super) fn set_retry_wait_seconds(seconds: u32) {
+    let mut st = config_state().lock().unwrap_or_else(|e| e.into_inner());
+    st.write_profile(
+        "ODBCINST.INI".to_string(),
+        POOLING_SECTION.to_string(),
+        Some(RETRY_WAIT.to_string()),
+        Some(seconds.to_string()),
+    );
 }
 
 fn norm_ini_name(name: &str) -> String {
@@ -635,20 +702,10 @@ pub unsafe extern "win64" fn SQLWritePrivateProfileString(
     } else {
         norm_ini_name(&read_ansi_z(lpsz_filename, 4096))
     };
-    let file_map = st.ini.entry(file).or_default();
-    if lpsz_entry.is_null() {
-        file_map.remove(&sec);
-        return TRUE;
-    }
-    let entry = read_ansi_z(lpsz_entry, 1024);
-    if lpsz_string.is_null() {
-        if let Some(smap) = file_map.get_mut(&sec) {
-            smap.remove(&entry);
-        }
-    } else {
-        let val = read_ansi_z(lpsz_string, 65536);
-        file_map.entry(sec).or_default().insert(entry, val);
-    }
+    let entry = (!lpsz_entry.is_null()).then(|| read_ansi_z(lpsz_entry, 1024));
+    let value =
+        (entry.is_some() && !lpsz_string.is_null()).then(|| read_ansi_z(lpsz_string, 65536));
+    st.write_profile(file, sec, entry, value);
     TRUE
 }
 
@@ -670,20 +727,10 @@ pub unsafe extern "win64" fn SQLWritePrivateProfileStringW(
     } else {
         norm_ini_name(&read_wide_z(lpsz_filename, 4096))
     };
-    let file_map = st.ini.entry(file).or_default();
-    if lpsz_entry.is_null() {
-        file_map.remove(&sec);
-        return TRUE;
-    }
-    let entry = read_wide_z(lpsz_entry, 1024);
-    if lpsz_string.is_null() {
-        if let Some(smap) = file_map.get_mut(&sec) {
-            smap.remove(&entry);
-        }
-    } else {
-        let val = read_wide_z(lpsz_string, 65536);
-        file_map.entry(sec).or_default().insert(entry, val);
-    }
+    let entry = (!lpsz_entry.is_null()).then(|| read_wide_z(lpsz_entry, 1024));
+    let value =
+        (entry.is_some() && !lpsz_string.is_null()).then(|| read_wide_z(lpsz_string, 65536));
+    st.write_profile(file, sec, entry, value);
     TRUE
 }
 
@@ -1481,6 +1528,72 @@ pub unsafe extern "win64" fn ODBCCPlApplet(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn odbc32_try_wait_ordinals_and_shared_installer_profile() {
+        use crate::misc::odbc32::{ODBCGetTryWaitValue, ODBCSetTryWaitValue};
+
+        type GetWait = unsafe extern "win64" fn() -> u32;
+        type SetWait = unsafe extern "win64" fn(u32) -> BOOL;
+        let getter: GetWait = ODBCGetTryWaitValue;
+        let setter: SetWait = ODBCSetTryWaitValue;
+        for (slot, name, handler) in [
+            (84, "ODBCGetTryWaitValue", getter as *const ()),
+            (86, "ODBCSetTryWaitValue", setter as *const ()),
+        ] {
+            assert_eq!(crate::lookup_ordinal("odbc32.dll", slot), Some(handler));
+            assert_eq!(crate::lookup("odbc32.dll", name), Some(handler));
+        }
+        assert!(crate::lookup("odbc32.dll", "ODBSetTryWaitValue").is_none());
+
+        // The runtime tests share one installer profile. Preserve any values
+        // and their original spelling even when a check below panics.
+        struct Restore(OdbcConfigState);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let mut st = config_state().lock().unwrap_or_else(|e| e.into_inner());
+                std::mem::swap(&mut *st, &mut self.0);
+            }
+        }
+        let _guard = {
+            let mut st = config_state().lock().unwrap_or_else(|e| e.into_inner());
+            Restore(std::mem::replace(&mut *st, OdbcConfigState::new()))
+        };
+        unsafe {
+            let get: GetWait = std::mem::transmute(crate::lookup_ordinal("odbc32.dll", 84).unwrap());
+            let set: SetWait = std::mem::transmute(crate::lookup_ordinal("odbc32.dll", 86).unwrap());
+            let section = b"odbc connection pooling\0".as_ptr();
+            let key = b"retry wait\0".as_ptr();
+            let ini = b"odbcinst.ini\0".as_ptr();
+            assert_eq!(get(), 120);
+            for value in [0, 31, u32::MAX] {
+                assert_eq!(set(value), TRUE);
+                assert_eq!(get(), value);
+                let mut text = [0x7fu8; 12];
+                let len = SQLGetPrivateProfileString(
+                    section, key, b"?\0".as_ptr(), text.as_mut_ptr(), 12, ini,
+                ) as usize;
+                assert_eq!(&text[..len], value.to_string().as_bytes());
+                assert_eq!(text[len], 0);
+                assert_eq!(text[len + 1], 0x7f);
+            }
+            let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+            assert_eq!(
+                SQLWritePrivateProfileStringW(
+                    wide("odbc connection POOLING").as_ptr(),
+                    wide("RETRY wait").as_ptr(),
+                    wide("45").as_ptr(),
+                    wide("odbcinst.ini").as_ptr(),
+                ),
+                TRUE
+            );
+            assert_eq!(get(), 45);
+            for bad in [b"-1\0".as_ptr(), b"4294967296\0".as_ptr(), std::ptr::null()] {
+                assert_eq!(SQLWritePrivateProfileString(section, key, bad, ini), TRUE);
+                assert_eq!(get(), 120);
+            }
+        }
+    }
 
     #[test]
     fn odbccp32_drivers_dsn_ini_and_errors() {

@@ -366,7 +366,7 @@ pub(super) unsafe fn update_media_type_from_upstream(
     }
 }
 
-unsafe fn allocate_stream_sample(info: &MftOutputStreamInfo) -> Result<*mut c_void, HRESULT> {
+pub(crate) unsafe fn allocate_stream_sample(info: &MftOutputStreamInfo) -> Result<*mut c_void, HRESULT> {
     let mut sample: *mut c_void = std::ptr::null_mut();
     let hr = MFCreateSample(&mut sample);
     if hr < 0 {
@@ -3659,6 +3659,24 @@ pub unsafe fn create_source_reader_from_media_source_ex(
     riid: &Guid,
     ppv: *mut *mut c_void,
 ) -> HRESULT {
+    create_reader(p_media_source, p_attributes, riid, ppv, false)
+}
+
+pub(super) unsafe fn create_reader_from_resolved_source(
+    source: *mut c_void,
+    attributes: *mut c_void,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    create_reader(source, attributes, &IID_IMFSourceReader, out, true)
+}
+
+unsafe fn create_reader(
+    p_media_source: *mut c_void,
+    p_attributes: *mut c_void,
+    riid: &Guid,
+    ppv: *mut *mut c_void,
+    owns_source: bool,
+) -> HRESULT {
     if ppv.is_null() {
         return E_POINTER;
     }
@@ -3813,7 +3831,7 @@ pub unsafe fn create_source_reader_from_media_source_ex(
         serial_queue,
         first_video_stream_index: first_video,
         first_audio_stream_index: first_audio,
-        shutdown_on_release: !disconnect_on_shutdown,
+        shutdown_on_release: owns_source || !disconnect_on_shutdown,
         disable_converters,
         advanced_video_processing: adv_vp,
         state: Mutex::new(ReaderState {

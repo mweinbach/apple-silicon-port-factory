@@ -7,6 +7,61 @@ use crate::types::*;
 use crate::va::win64_varargs_thunk;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+mod state;
+// @exports DrawStateA DrawStateW GrayStringA GrayStringW
+pub use state::{DrawStateA, DrawStateW, GrayStringA, GrayStringW};
+
+mod caption;
+// @exports DrawCaption DrawCaptionTempA DrawCaptionTempW
+pub use caption::{DrawCaption, DrawCaptionTempA, DrawCaptionTempW};
+
+mod edge;
+// @exports DrawEdge
+pub use edge::DrawEdge;
+pub(crate) use edge::draw_edge;
+
+// Wine 12.0-rc2 user32.spec. Legacy IME enablement is independent from
+// composition open status and does not sever the window association.
+pub unsafe extern "win64" fn SendIMEMessageExA(hwnd: HWND, param: LPARAM) -> LRESULT {
+    crate::misc::imm32::send_ime_request(hwnd, param, false)
+}
+
+pub unsafe extern "win64" fn SendIMEMessageExW(hwnd: HWND, param: LPARAM) -> LRESULT {
+    crate::misc::imm32::send_ime_request(hwnd, param, true)
+}
+
+pub unsafe extern "win64" fn WINNLSEnableIME(hwnd: HWND, enable: BOOL) -> BOOL {
+    crate::misc::imm32::legacy_enabled(hwnd, Some(enable != FALSE))
+}
+
+pub unsafe extern "win64" fn WINNLSGetEnableStatus(hwnd: HWND) -> BOOL {
+    crate::misc::imm32::legacy_enabled(hwnd, None)
+}
+
+mod settings;
+// @exports GetAutoRotationState GetDisplayAutoRotationPreferences SetDisplayAutoRotationPreferences
+// @exports ShutdownBlockReasonCreate ShutdownBlockReasonDestroy ShutdownBlockReasonQuery
+pub use settings::{
+    GetAutoRotationState, GetDisplayAutoRotationPreferences, SetDisplayAutoRotationPreferences,
+    ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy, ShutdownBlockReasonQuery,
+};
+
+pub(super) fn forget_window_settings(hwnd: usize) {
+    settings::forget(hwnd);
+    super::input::touch::forget(hwnd);
+}
+
+// Wine 12.0-rc2 USER32.UserRealizePalette and GDI32.RealizePalette
+// share the NT palette realization contract.
+pub unsafe extern "win64" fn UserRealizePalette(hdc: usize) -> u32 {
+    crate::misc::gdi32::RealizePalette(hdc)
+}
+
+mod layout;
+// @exports GetProcessDefaultLayout SetProcessDefaultLayout
+pub use layout::{GetProcessDefaultLayout, SetProcessDefaultLayout, nt_get_process_default_layout};
+pub(crate) use layout::process_layout;
+
 // ---------------------------------------------------------------------------
 // Rectangles
 // ---------------------------------------------------------------------------
@@ -151,6 +206,12 @@ pub unsafe extern "win64" fn PtInRect(r: *const RECT, p: u64) -> BOOL {
     r.read_unaligned().contains(p as u32 as i32, (p >> 32) as u32 as i32) as BOOL
 }
 
+/// Follow Wine 12.0-rc2 dlls/win32u/dce.c NtUserWindowFromDC (LGPL-2.1-or-later,
+/// Alexandre Julliard and Alex Korobka). A stale DC may outlive its window.
+pub unsafe extern "win64" fn WindowFromDC(hdc: usize) -> HWND {
+    window::window_from_dc(hdc)
+}
+
 pub(crate) mod paint;
 // @exports FillRect FrameRect InvertRect DrawFocusRect GetSysColor GetSysColorBrush SetSysColors
 pub use self::paint::{DrawFocusRect, FillRect, FrameRect, GetSysColor, GetSysColorBrush, InvertRect, SetSysColors};
@@ -191,6 +252,32 @@ pub unsafe extern "win64" fn mouse_event(flags: u32, dx: u32, dy: u32, data: u32
 // Metrics
 // ---------------------------------------------------------------------------
 
+// Wine 12.0-rc2 dlls/user32/sysparams.c and dlls/win32u/sysparams.c,
+// Copyright 1994 Alexandre Julliard, 2019 Zhiyi Zhang and 2021 Jacek Caban
+// for CodeWeavers, LGPL-2.1-or-later. Settings belong to
+// the guest desktop. No AppKit or system preferences are changed.
+const SPI_SETDOUBLECLICKTIME: u32 = 32;
+const SPI_SETMOUSEBUTTONSWAP: u32 = 33;
+pub(super) const DOUBLE_CLICK_SIZE: u32 = 4;
+static DOUBLE_CLICK_MS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(500);
+static SWAPPED_BUTTONS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(super) fn double_click_time() -> u32 {
+    DOUBLE_CLICK_MS.load(Ordering::Relaxed)
+}
+
+pub(super) fn swapped_buttons() -> bool {
+    SWAPPED_BUTTONS.load(Ordering::Relaxed)
+}
+
+pub unsafe extern "win64" fn SetDoubleClickTime(ms: u32) -> BOOL {
+    SystemParametersInfoW(SPI_SETDOUBLECLICKTIME, ms, std::ptr::null_mut(), 0)
+}
+
+pub unsafe extern "win64" fn SwapMouseButton(swap: BOOL) -> BOOL {
+    SWAPPED_BUTTONS.swap(swap != FALSE, Ordering::Relaxed) as BOOL
+}
+
 /// Bounding rect of all monitors.
 pub fn virtual_screen() -> RECT {
     let ms = crate::macos::display::monitors();
@@ -227,7 +314,7 @@ pub unsafe extern "win64" fn GetSystemMetrics(index: i32) -> i32 {
         19 => if is_ios { 0 } else { 1 },                                 // SM_MOUSEPRESENT
         20 | 21 => 17,                                                    // SM_CYVSCROLL, SM_CXHSCROLL
         22 => 0,                                                          // SM_DEBUG
-        23 => 0,                                                          // SM_SWAPBUTTON
+        23 => swapped_buttons() as i32,                                   // SM_SWAPBUTTON
         24..=27 => 0,                                                     // reserved
         28 | 29 => 136,                                                   // SM_CXMIN, SM_CYMIN
         30 => 36,                                                         // SM_CXSIZE
@@ -235,7 +322,7 @@ pub unsafe extern "win64" fn GetSystemMetrics(index: i32) -> i32 {
         32 | 33 => 4,                                                     // SM_CXFRAME / SM_CXSIZEFRAME
         34 => 136,                                                        // SM_CXMINTRACK
         35 => 39,                                                         // SM_CYMINTRACK
-        36 | 37 => 4,                                                     // SM_CXDOUBLECLK, SM_CYDOUBLECLK
+        36 | 37 => DOUBLE_CLICK_SIZE as i32,                              // SM_CXDOUBLECLK, SM_CYDOUBLECLK
         38 | 39 => 75,                                                    // SM_CXICONSPACING, SM_CYICONSPACING
         40 => 0,                                                          // SM_MENUDROPALIGNMENT
         41 => 0,                                                          // SM_PENWINDOWS
@@ -317,6 +404,24 @@ pub unsafe extern "win64" fn GetSystemMetricsForDpi(index: i32, dpi: u32) -> i32
 // ---------------------------------------------------------------------------
 // SystemParametersInfo
 // ---------------------------------------------------------------------------
+
+// Wine 12.0-rc2 dlls/win32u/sysparams.c NtUserMessageBeep,
+// Copyright 1994 Alexandre Julliard, 2019 Zhiyi Zhang and 2021
+// Jacek Caban for CodeWeavers, LGPL-2.1-or-later. The macOS fallback
+// is a standard alert. No main-queue wait or SPI lock crosses AppKit.
+pub unsafe extern "win64" fn MessageBeep(kind: u32) -> BOOL {
+    if spi_state().lock().unwrap().beep == 0 {
+        return TRUE;
+    }
+    #[cfg(target_os = "macos")]
+    if crate::macos::active() {
+        crate::macos::run_async(|| objc2_app_kit::NSBeep());
+        return TRUE;
+    }
+    log::warn!("user32!MessageBeep({kind:#x}) has no active platform alert backend");
+    set_error(err::ERROR_NOT_SUPPORTED);
+    FALSE
+}
 
 const SPI_GETBEEP: u32 = 0x0001;
 const SPI_SETBEEP: u32 = 0x0002;
@@ -655,6 +760,19 @@ unsafe fn spi(action: u32, uparam: u32, pv: *mut u8, wide: bool, dpi_override: O
         TRUE
     };
     match action {
+        SPI_SETDOUBLECLICKTIME => {
+            // SetDoubleClickTime documents zero as 500 ms and a 5 s ceiling.
+            DOUBLE_CLICK_MS.store(if uparam == 0 { 500 } else { uparam.min(5000) }, Ordering::Relaxed);
+            TRUE
+        }
+        0x0057 => { // SPI_SETCURSORS
+            super::cursor::reset_system_cursors();
+            TRUE
+        }
+        SPI_SETMOUSEBUTTONSWAP => {
+            SwapMouseButton(uparam as BOOL);
+            TRUE
+        }
         SPI_GETBEEP => put_u32(spi_state().lock().unwrap().beep),
         SPI_SETBEEP => {
             spi_state().lock().unwrap().beep = (uparam != 0) as u32;
@@ -1032,8 +1150,6 @@ pub unsafe extern "win64" fn SystemParametersInfoForDpi(action: u32, uparam: u32
 // Window station & Desktop
 // ---------------------------------------------------------------------------
 
-const WINSTA_HANDLE: usize = 0x0000_00A0;
-const DESKTOP_HANDLE: usize = 0x0000_00A4;
 const UOI_FLAGS: i32 = 1;
 const UOI_NAME: i32 = 2;
 const UOI_TYPE: i32 = 3;
@@ -1042,153 +1158,22 @@ const UOI_HEAPSIZE: i32 = 5;
 const UOI_IO: i32 = 6;
 const WSF_VISIBLE: u32 = 1;
 
-pub unsafe extern "win64" fn GetProcessWindowStation() -> usize {
-    WINSTA_HANDLE
-}
-
-pub unsafe extern "win64" fn CloseWindowStation(h: usize) -> BOOL {
-    if h == WINSTA_HANDLE {
-        TRUE
-    } else {
-        set_error(crate::types::err::ERROR_INVALID_HANDLE);
-        FALSE
-    }
-}
-
-pub unsafe extern "win64" fn GetThreadDesktop(_tid: u32) -> usize {
-    DESKTOP_HANDLE
-}
-
-pub unsafe extern "win64" fn SetThreadDesktop(h_desktop: usize) -> BOOL {
-    if h_desktop == DESKTOP_HANDLE {
-        TRUE
-    } else {
-        set_error(crate::types::err::ERROR_INVALID_HANDLE);
-        FALSE
-    }
-}
-
-pub unsafe extern "win64" fn OpenInputDesktop(_flags: u32, _inherit: BOOL, _access: u32) -> usize {
-    DESKTOP_HANDLE
-}
-
-pub unsafe extern "win64" fn OpenDesktopW(name: LPCWSTR, _flags: u32, _inherit: BOOL, _access: u32) -> usize {
-    if name.is_null() {
-        set_error(e::INVALID_PARAMETER);
-        return 0;
-    }
-    let s = crate::strings::from_wide(name);
-    if s.eq_ignore_ascii_case("Default") {
-        DESKTOP_HANDLE
-    } else {
-        set_error(crate::types::err::ERROR_FILE_NOT_FOUND);
-        0
-    }
-}
-
-pub unsafe extern "win64" fn OpenDesktopA(name: LPCSTR, flags: u32, inherit: BOOL, access: u32) -> usize {
-    if name.is_null() {
-        set_error(e::INVALID_PARAMETER);
-        return 0;
-    }
-    let w = crate::strings::to_wide_z(&crate::strings::from_ansi(name));
-    OpenDesktopW(w.as_ptr(), flags, inherit, access)
-}
-
-pub unsafe extern "win64" fn CloseDesktop(h: usize) -> BOOL {
-    if h == DESKTOP_HANDLE {
-        TRUE
-    } else {
-        set_error(crate::types::err::ERROR_INVALID_HANDLE);
-        FALSE
-    }
-}
-
-unsafe fn user_object_info(h: usize, index: i32, pv: *mut u8, len: u32, needed: *mut u32, wide: bool) -> BOOL {
-    let is_desktop = match h {
-        WINSTA_HANDLE => false,
-        DESKTOP_HANDLE => true,
-        _ => {
-            set_error(crate::types::err::ERROR_INVALID_HANDLE);
-            return FALSE;
-        }
-    };
-    let s = match index {
-        UOI_FLAGS => {
-            // USEROBJECTFLAGS { BOOL fInherit; BOOL fReserved; DWORD dwFlags; }
-            if !needed.is_null() {
-                std::ptr::write_unaligned(needed, 12);
-            }
-            if len < 12 || pv.is_null() {
-                set_error(e::INSUFFICIENT_BUFFER);
-                return FALSE;
-            }
-            std::ptr::write_unaligned(pv as *mut u32, 0);
-            std::ptr::write_unaligned(pv.add(4) as *mut u32, 0);
-            std::ptr::write_unaligned(pv.add(8) as *mut u32, if is_desktop { 0 } else { WSF_VISIBLE });
-            return TRUE;
-        }
-        UOI_NAME => if is_desktop { "Default" } else { "WinSta0" },
-        UOI_TYPE => if is_desktop { "Desktop" } else { "WindowStation" },
-        UOI_USER_SID => {
-            // Per Microsoft Learn: if no SID is associated with the window station or desktop,
-            // GetUserObjectInformation sets *lpnLengthNeeded = 0 and returns TRUE.
-            if !needed.is_null() {
-                std::ptr::write_unaligned(needed, 0);
-            }
-            return TRUE;
-        }
-        UOI_HEAPSIZE => {
-            if !needed.is_null() {
-                std::ptr::write_unaligned(needed, 4);
-            }
-            if len < 4 || pv.is_null() {
-                set_error(e::INSUFFICIENT_BUFFER);
-                return FALSE;
-            }
-            // Standard interactive desktop heap size (20 MB in KB).
-            std::ptr::write_unaligned(pv as *mut u32, if is_desktop { 20_480 } else { 0 });
-            return TRUE;
-        }
-        UOI_IO => {
-            if !needed.is_null() {
-                std::ptr::write_unaligned(needed, 4);
-            }
-            if len < 4 || pv.is_null() {
-                set_error(e::INSUFFICIENT_BUFFER);
-                return FALSE;
-            }
-            std::ptr::write_unaligned(pv as *mut BOOL, TRUE);
-            return TRUE;
-        }
-        _ => {
-            set_error(e::INVALID_PARAMETER);
-            return FALSE;
-        }
-    };
-    let bytes = if wide { (s.len() + 1) * 2 } else { s.len() + 1 } as u32;
-    if !needed.is_null() {
-        std::ptr::write_unaligned(needed, bytes);
-    }
-    if len < bytes || pv.is_null() {
-        set_error(e::INSUFFICIENT_BUFFER);
-        return FALSE;
-    }
-    if wide {
-        crate::strings::write_wide_trunc(s, pv as *mut u16, (len / 2) as usize);
-    } else {
-        crate::strings::write_ansi_trunc(s, pv, len as usize);
-    }
-    TRUE
-}
-
-pub unsafe extern "win64" fn GetUserObjectInformationW(h: usize, index: i32, pv: *mut u8, len: u32, needed: *mut u32) -> BOOL {
-    user_object_info(h, index, pv, len, needed, true)
-}
-
-pub unsafe extern "win64" fn GetUserObjectInformationA(h: usize, index: i32, pv: *mut u8, len: u32, needed: *mut u32) -> BOOL {
-    user_object_info(h, index, pv, len, needed, false)
-}
+pub(crate) mod station;
+pub(crate) use station::same_desktop;
+// @exports GetProcessWindowStation SetProcessWindowStation CloseWindowStation
+// @exports CreateWindowStationA CreateWindowStationW OpenWindowStationA OpenWindowStationW
+// @exports GetThreadDesktop SetThreadDesktop OpenInputDesktop CloseDesktop SwitchDesktop
+// @exports CreateDesktopA CreateDesktopW OpenDesktopA OpenDesktopW
+// @exports EnumWindowStationsA EnumWindowStationsW EnumDesktopsA EnumDesktopsW
+// @exports GetUserObjectInformationA GetUserObjectInformationW SetUserObjectInformationA SetUserObjectInformationW
+pub use station::{
+    CloseDesktop, CloseWindowStation, CreateDesktopA, CreateDesktopW, CreateWindowStationA,
+    CreateWindowStationW, EnumDesktopsA, EnumDesktopsW, EnumWindowStationsA, EnumWindowStationsW,
+    GetProcessWindowStation, GetThreadDesktop, GetUserObjectInformationA, GetUserObjectInformationW,
+    OpenDesktopA, OpenDesktopW, OpenInputDesktop, OpenWindowStationA, OpenWindowStationW,
+    SetProcessWindowStation, SetThreadDesktop, SetUserObjectInformationA, SetUserObjectInformationW,
+    SwitchDesktop,
+};
 
 // ---------------------------------------------------------------------------
 // Device notifications, hotkeys
@@ -1481,6 +1466,8 @@ pub unsafe extern "win64" fn UnregisterHotKey(hwnd: HWND, id: i32) -> BOOL {
 // and WinEvent hooks (SetWinEventHook / UnhookWinEvent)
 // ---------------------------------------------------------------------------
 
+pub const WH_MSGFILTER: i32 = -1;
+pub const WH_SYSMSGFILTER: i32 = 6;
 pub const WH_KEYBOARD: i32 = 2;
 pub const WH_GETMESSAGE: i32 = 3;
 pub const WH_CALLWNDPROC: i32 = 4;
@@ -1708,6 +1695,52 @@ pub(crate) fn dispatch_callwndproc_hook(
     let _ = dispatch_hook(WH_CALLWNDPROC, tid, HC_ACTION, wp, &cwp as *const CWPSTRUCT as LPARAM);
 }
 
+// Wine 12.0-rc2 dlls/user32/hook.c, dlls/win32u/hook.c and server/hook.c,
+// Copyright 2002 Alexandre Julliard and 2005 Dmitry Timoshkov, LGPL-2.1-or-later.
+// The legacy overloads install a thread hook. They never imply a global hook.
+pub unsafe extern "win64" fn SetWindowsHookA(id: i32, proc_: usize) -> usize {
+    SetWindowsHookExA(id, proc_, std::ptr::null_mut(), crate::teb::thread_id())
+}
+
+pub unsafe extern "win64" fn SetWindowsHookW(id: i32, proc_: usize) -> usize {
+    SetWindowsHookExW(id, proc_, std::ptr::null_mut(), crate::teb::thread_id())
+}
+
+pub unsafe extern "win64" fn UnhookWindowsHook(id: i32, proc_: usize) -> BOOL {
+    let tid = crate::teb::thread_id();
+    let mut hooks = HOOKS.lock().unwrap();
+    if let Some(pos) = hooks.iter().rposition(|e| e.id_hook == id && e.lpfn == proc_ && e.tid == tid) {
+        hooks.remove(pos);
+        super::meter::released(1);
+        HOOK_COUNTS[(id + 1) as usize].fetch_sub(1, Ordering::Release);
+        return TRUE;
+    }
+    drop(hooks);
+    set_error(e::INVALID_PARAMETER);
+    FALSE
+}
+
+pub unsafe extern "win64" fn CallMsgFilterW(msg: *mut MSG, code: i32) -> BOOL {
+    let len = std::mem::size_of::<MSG>();
+    if msg.is_null()
+        || crate::kernel32::memory::inaccessible(msg as usize, len, true).is_some()
+        || crate::heap::size(msg.cast()).is_some_and(|size| size < len)
+    {
+        set_error(e::INVALID_PARAMETER);
+        return FALSE;
+    }
+    let tid = crate::teb::thread_id();
+    if dispatch_hook(WH_SYSMSGFILTER, tid, code, 0, msg as LPARAM) != 0 {
+        return TRUE;
+    }
+    dispatch_hook(WH_MSGFILTER, tid, code, 0, msg as LPARAM) as BOOL
+}
+
+// All three names target the same NtUserCallMsgFilter ABI in user32.spec.
+// @exports CallMsgFilter CallMsgFilterA
+pub use self::CallMsgFilterW as CallMsgFilter;
+pub use self::CallMsgFilterW as CallMsgFilterA;
+
 pub unsafe extern "win64" fn SetWindowsHookExW(
     id_hook: i32,
     lpfn: usize,
@@ -1727,6 +1760,7 @@ pub unsafe extern "win64" fn SetWindowsHookExW(
     {
         let mut hooks = HOOKS.lock().unwrap();
         hooks.push(HookEntry { handle: h, id_hook, lpfn, tid, owner_tid });
+        super::meter::acquired(1);
         HOOK_COUNTS[slot].fetch_add(1, Ordering::Release);
     }
     if matches!(id_hook, WH_KEYBOARD_LL | WH_MOUSE_LL) {
@@ -1757,6 +1791,7 @@ pub unsafe extern "win64" fn UnhookWindowsHookEx(hhk: usize) -> BOOL {
         let mut hooks = HOOKS.lock().unwrap();
         if let Some(pos) = hooks.iter().position(|e| e.handle == hhk) {
             let entry = hooks.remove(pos);
+            super::meter::released(1);
             if let Some(slot) = hook_slot(entry.id_hook) {
                 HOOK_COUNTS[slot].fetch_sub(1, Ordering::Release);
             }
@@ -1899,6 +1934,7 @@ pub unsafe extern "win64" fn SetWinEventHook(
     {
         let mut hooks = WIN_EVENT_HOOKS.lock().unwrap();
         hooks.push(WinEventHookEntry { handle: h, event_min, event_max, proc_, pid, tid });
+        super::meter::acquired(1);
         WIN_EVENT_HOOK_COUNT.fetch_add(1, Ordering::Release);
     }
     log::debug!(
@@ -1916,6 +1952,7 @@ pub unsafe extern "win64" fn UnhookWinEvent(h: usize) -> BOOL {
         let mut hooks = WIN_EVENT_HOOKS.lock().unwrap();
         if let Some(pos) = hooks.iter().position(|e| e.handle == h) {
             hooks.remove(pos);
+            super::meter::released(1);
             WIN_EVENT_HOOK_COUNT.fetch_sub(1, Ordering::Release);
             true
         } else {
@@ -1958,6 +1995,12 @@ unsafe fn ui_resource(instance: HINSTANCE, name: *const u8, wide: bool, kind: us
 }
 
 mod menu;
+pub(crate) use self::menu::existing_system_menu;
+// @exports DrawMenuBarTemp GetMenuBarInfo GetMenuItemRect HiliteMenuItem MenuItemFromPoint SetSystemMenu
+pub use self::menu::bar::{
+    DrawMenuBarTemp, GetMenuBarInfo, GetMenuItemRect, HiliteMenuItem, MenuItemFromPoint, SetSystemMenu,
+};
+pub(crate) use self::menu::bar::menu_bar_height;
 // @exports CreateMenu CreatePopupMenu IsMenu DestroyMenu GetMenu
 // @exports SetMenu GetSystemMenu DrawMenuBar GetSubMenu GetMenuItemCount
 // @exports GetMenuItemID GetMenuState AppendMenuW AppendMenuA InsertMenuW
@@ -1978,7 +2021,7 @@ pub use self::menu::{
     ModifyMenuA, ModifyMenuW, RemoveMenu, SetMenu, SetMenuContextHelpId,
     SetMenuDefaultItem, SetMenuInfo, SetMenuItemBitmaps, SetMenuItemInfoA, SetMenuItemInfoW,
 };
-pub(crate) use self::menu::forget_window_menus;
+pub(crate) use self::menu::{attach_menu, forget_window_menus};
 
 mod accelerator;
 // @exports CopyAcceleratorTableA CopyAcceleratorTableW CreateAcceleratorTableA
@@ -2037,7 +2080,10 @@ const CF_UNICODETEXT: u32 = 13;
 struct ClipboardState {
     formats: std::collections::BTreeMap<u32, usize>,
     /// Transferred HGLOBALs and synthesized text, deduplicated across formats.
-    owned_handles: std::collections::HashSet<usize>,
+    /// The value is the nested HMETAFILE of a transferred METAFILEPICT, or zero.
+    /// Record it at transfer so teardown never trusts a mutated guest pointer.
+    owned_handles: std::collections::HashMap<usize, usize>,
+    retired: Vec<(ClipboardStorage, usize, usize)>,
     format_order: Vec<u32>,
     open_thread: Option<u32>,
     open_hwnd: usize,
@@ -2055,7 +2101,8 @@ fn clipboard_state() -> &'static std::sync::Mutex<ClipboardState> {
     S.get_or_init(|| {
         std::sync::Mutex::new(ClipboardState {
             formats: std::collections::BTreeMap::new(),
-            owned_handles: std::collections::HashSet::new(),
+            owned_handles: std::collections::HashMap::new(),
+            retired: Vec::new(),
             format_order: Vec::new(),
             open_thread: None,
             open_hwnd: 0,
@@ -2144,6 +2191,36 @@ unsafe fn alloc_clipboard_bytes(bytes: &[u8]) -> usize {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ClipboardStorage { Global, Bitmap, Palette, Opaque }
 
+// Never nest teardown of GDI or movable handles under the clipboard lock.
+// The guard also covers delayed rendering and early error paths.
+struct ClipboardGuard(Option<std::sync::MutexGuard<'static, ClipboardState>>);
+
+fn lock_clipboard() -> ClipboardGuard {
+    ClipboardGuard(Some(clipboard_state().lock().unwrap_or_else(|e| e.into_inner())))
+}
+
+impl std::ops::Deref for ClipboardGuard {
+    type Target = ClipboardState;
+    fn deref(&self) -> &ClipboardState { self.0.as_deref().unwrap() }
+}
+
+impl std::ops::DerefMut for ClipboardGuard {
+    fn deref_mut(&mut self) -> &mut ClipboardState { self.0.as_deref_mut().unwrap() }
+}
+
+impl Drop for ClipboardGuard {
+    fn drop(&mut self) {
+        let retired = std::mem::take(&mut self.retired);
+        drop(self.0.take());
+        if retired.is_empty() { return; }
+        let error = crate::teb::last_error();
+        for (storage, handle, nested) in retired {
+            unsafe { release_clipboard_handle(storage, handle, nested); }
+        }
+        set_error(error);
+    }
+}
+
 fn clipboard_storage(fmt: u32) -> ClipboardStorage {
     match fmt {
         2 | 0x82 => ClipboardStorage::Bitmap,
@@ -2157,9 +2234,13 @@ fn clipboard_storage(fmt: u32) -> ClipboardStorage {
     }
 }
 
-unsafe fn release_clipboard_handle(storage: ClipboardStorage, handle: usize) {
+unsafe fn release_clipboard_handle(storage: ClipboardStorage, handle: usize, nested: usize) {
     match storage {
-        ClipboardStorage::Global => { crate::kernel32::memory::GlobalFree(handle as HANDLE); }
+        ClipboardStorage::Global => {
+            if crate::kernel32::memory::GlobalFree(handle as HANDLE).is_null() && nested != 0 {
+                crate::misc::gdi32::DeleteMetaFile(nested);
+            }
+        }
         ClipboardStorage::Bitmap | ClipboardStorage::Palette => { crate::misc::gdi32::DeleteObject(handle); }
         ClipboardStorage::Opaque => {}
     }
@@ -2170,8 +2251,15 @@ unsafe fn release_unused_format(st: &mut ClipboardState, fmt: u32, handle: usize
     if st.formats.iter().any(|(&key, &value)| value == handle && clipboard_storage(key) == storage) {
         return;
     }
-    if storage != ClipboardStorage::Global || st.owned_handles.remove(&handle) {
-        release_clipboard_handle(storage, handle);
+    if storage != ClipboardStorage::Global {
+        st.retired.push((storage, handle, 0));
+    } else if let Some(mut nested) = st.owned_handles.remove(&handle) {
+        // Distinct CF_METAFILEPICT and CF_DSPMETAFILEPICT containers can
+        // refer to one picture. Delete it only when its last owner leaves.
+        if nested != 0 && st.owned_handles.values().any(|&file| file == nested) {
+            nested = 0;
+        }
+        st.retired.push((storage, handle, nested));
     }
 }
 
@@ -2182,7 +2270,7 @@ unsafe fn insert_owned_format(st: &mut ClipboardState, fmt: u32, h: usize) {
     } else {
         st.format_order.push(fmt);
     }
-    if clipboard_storage(fmt) == ClipboardStorage::Global { st.owned_handles.insert(h); }
+    if clipboard_storage(fmt) == ClipboardStorage::Global { st.owned_handles.entry(h).or_insert(0); }
 }
 
 unsafe fn clear_all_formats(st: &mut ClipboardState) {
@@ -2191,11 +2279,12 @@ unsafe fn clear_all_formats(st: &mut ClipboardState) {
     for (fmt, h) in std::mem::take(&mut st.formats) {
         let storage = clipboard_storage(fmt);
         if h != 0 && !matches!(storage, ClipboardStorage::Global | ClipboardStorage::Opaque) && graphics.insert(h) {
-            release_clipboard_handle(storage, h);
+            st.retired.push((storage, h, 0));
         }
     }
-    for h in st.owned_handles.drain() {
-        release_clipboard_handle(ClipboardStorage::Global, h);
+    for (h, nested) in st.owned_handles.drain() {
+        let file = if nested != 0 && graphics.insert(nested) { nested } else { 0 };
+        st.retired.push((ClipboardStorage::Global, h, file));
     }
 }
 
@@ -2253,7 +2342,7 @@ unsafe fn sync_from_macos_if_changed(st: &mut ClipboardState) {
 /// `NSPasteboard` when active), converting line endings cleanly.
 pub fn clipboard_set_text(text: &str) {
     unsafe {
-        let mut st = clipboard_state().lock().unwrap();
+        let mut st = lock_clipboard();
         clear_all_formats(&mut st);
         let win_text = macos_to_win_newlines(text);
         populate_text_formats_from_win_str(&mut st, &win_text);
@@ -2275,7 +2364,7 @@ pub fn clipboard_set_text(text: &str) {
 /// `NSPasteboard` first if it changed externally).
 pub fn clipboard_get_text() -> Option<String> {
     unsafe {
-        let mut st = clipboard_state().lock().unwrap();
+        let mut st = lock_clipboard();
         sync_from_macos_if_changed(&mut st);
         for fmt in [CF_UNICODETEXT, CF_TEXT] {
             if let Some(&h) = st.formats.get(&fmt) {
@@ -2331,7 +2420,7 @@ struct ClipboardThread(u32);
 
 impl Drop for ClipboardThread {
     fn drop(&mut self) {
-        let mut st = clipboard_state().lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = lock_clipboard();
         if st.open_thread == Some(self.0) {
             let notices = close_clipboard_locked(&mut st);
             drop(st);
@@ -2345,7 +2434,7 @@ thread_local! {
 }
 
 pub(crate) fn forget_clipboard_window(hwnd: usize) {
-    let mut st = clipboard_state().lock().unwrap_or_else(|e| e.into_inner());
+    let mut st = lock_clipboard();
     st.listeners.remove(&hwnd);
     if st.viewer == hwnd { st.viewer = 0; }
     if st.owner == hwnd {
@@ -2371,7 +2460,7 @@ pub unsafe extern "win64" fn OpenClipboard(hwnd: HWND) -> BOOL {
     let h = hwnd as usize;
     if h != 0 && !valid_clipboard_window(h) { return FALSE; }
     let tid = CLIPBOARD_THREAD.with(|thread| thread.0);
-    let mut st = clipboard_state().lock().unwrap();
+    let mut st = lock_clipboard();
     if st.open_thread.is_some() && st.open_hwnd != h {
         set_error(5); // ERROR_ACCESS_DENIED
         return FALSE;
@@ -2386,7 +2475,7 @@ pub unsafe extern "win64" fn OpenClipboard(hwnd: HWND) -> BOOL {
 }
 
 pub unsafe extern "win64" fn CloseClipboard() -> BOOL {
-    let mut st = clipboard_state().lock().unwrap();
+    let mut st = lock_clipboard();
     if st.open_thread != Some(crate::teb::thread_id()) {
         set_error(ERROR_CLIPBOARD_NOT_OPEN);
         return FALSE;
@@ -2398,7 +2487,7 @@ pub unsafe extern "win64" fn CloseClipboard() -> BOOL {
 }
 
 pub unsafe extern "win64" fn EmptyClipboard() -> BOOL {
-    let mut st = clipboard_state().lock().unwrap();
+    let mut st = lock_clipboard();
     let tid = crate::teb::thread_id();
     if st.open_thread != Some(tid) {
         set_error(ERROR_CLIPBOARD_NOT_OPEN);
@@ -2408,7 +2497,7 @@ pub unsafe extern "win64" fn EmptyClipboard() -> BOOL {
     if old_owner != 0 && window::exists(old_owner) {
         drop(st);
         message::send_message_timeout(old_owner, WM_DESTROYCLIPBOARD, 0, 0, 5000);
-        st = clipboard_state().lock().unwrap();
+        st = lock_clipboard();
         if st.open_thread != Some(tid) {
             set_error(ERROR_CLIPBOARD_NOT_OPEN);
             return FALSE;
@@ -2424,21 +2513,21 @@ pub unsafe extern "win64" fn EmptyClipboard() -> BOOL {
 }
 
 pub unsafe extern "win64" fn GetClipboardOwner() -> HWND {
-    clipboard_state().lock().unwrap().owner as HWND
+    lock_clipboard().owner as HWND
 }
 
 pub unsafe extern "win64" fn GetOpenClipboardWindow() -> HWND {
-    clipboard_state().lock().unwrap().open_hwnd as HWND
+    lock_clipboard().open_hwnd as HWND
 }
 
 pub unsafe extern "win64" fn GetClipboardViewer() -> HWND {
-    clipboard_state().lock().unwrap().viewer as HWND
+    lock_clipboard().viewer as HWND
 }
 
 pub unsafe extern "win64" fn SetClipboardViewer(hwnd: HWND) -> HWND {
     let h = hwnd as usize;
     if h != 0 && !valid_clipboard_window(h) { return std::ptr::null_mut(); }
-    let mut st = clipboard_state().lock().unwrap();
+    let mut st = lock_clipboard();
     let previous = std::mem::replace(&mut st.viewer, h);
     let owner = st.owner;
     drop(st);
@@ -2451,7 +2540,7 @@ pub unsafe extern "win64" fn ChangeClipboardChain(hwnd: HWND, next: HWND) -> BOO
     if h == 0 || !valid_clipboard_window(h) || (next != 0 && !valid_clipboard_window(next)) {
         return FALSE;
     }
-    let mut st = clipboard_state().lock().unwrap();
+    let mut st = lock_clipboard();
     if st.viewer == h {
         st.viewer = next;
         return TRUE;
@@ -2463,7 +2552,7 @@ pub unsafe extern "win64" fn ChangeClipboardChain(hwnd: HWND, next: HWND) -> BOO
 
 pub unsafe extern "win64" fn AddClipboardFormatListener(hwnd: HWND) -> BOOL {
     if !valid_clipboard_window(hwnd as usize) { return FALSE; }
-    if !clipboard_state().lock().unwrap().listeners.insert(hwnd as usize) {
+    if !lock_clipboard().listeners.insert(hwnd as usize) {
         set_error(e::INVALID_PARAMETER);
         return FALSE;
     }
@@ -2472,7 +2561,7 @@ pub unsafe extern "win64" fn AddClipboardFormatListener(hwnd: HWND) -> BOOL {
 
 pub unsafe extern "win64" fn RemoveClipboardFormatListener(hwnd: HWND) -> BOOL {
     if !valid_clipboard_window(hwnd as usize) { return FALSE; }
-    if !clipboard_state().lock().unwrap().listeners.remove(&(hwnd as usize)) {
+    if !lock_clipboard().listeners.remove(&(hwnd as usize)) {
         set_error(e::INVALID_PARAMETER);
         return FALSE;
     }
@@ -2481,7 +2570,7 @@ pub unsafe extern "win64" fn RemoveClipboardFormatListener(hwnd: HWND) -> BOOL {
 
 pub unsafe extern "win64" fn GetUpdatedClipboardFormats(formats: *mut u32, count: u32, out: *mut u32) -> BOOL {
     if out.is_null() { set_error(err::ERROR_NOACCESS); return FALSE; }
-    let mut st = clipboard_state().lock().unwrap();
+    let mut st = lock_clipboard();
     sync_from_macos_if_changed(&mut st);
     let needed = st.format_order.len();
     out.write_unaligned(needed as u32);
@@ -2492,7 +2581,7 @@ pub unsafe extern "win64" fn GetUpdatedClipboardFormats(formats: *mut u32, count
 }
 
 pub unsafe extern "win64" fn GetPriorityClipboardFormat(formats: *const u32, count: i32) -> i32 {
-    let mut st = clipboard_state().lock().unwrap();
+    let mut st = lock_clipboard();
     sync_from_macos_if_changed(&mut st);
     if st.formats.is_empty() { return 0; }
     if formats.is_null() && count > 0 { set_error(err::ERROR_NOACCESS); return -1; }
@@ -2504,19 +2593,19 @@ pub unsafe extern "win64" fn GetPriorityClipboardFormat(formats: *const u32, cou
 }
 
 pub unsafe extern "win64" fn GetClipboardSequenceNumber() -> u32 {
-    let mut st = clipboard_state().lock().unwrap();
+    let mut st = lock_clipboard();
     sync_from_macos_if_changed(&mut st);
     CLIPBOARD_SEQ.load(Ordering::Relaxed)
 }
 
 pub unsafe extern "win64" fn CountClipboardFormats() -> i32 {
-    let mut st = clipboard_state().lock().unwrap();
+    let mut st = lock_clipboard();
     sync_from_macos_if_changed(&mut st);
     st.formats.len() as i32
 }
 
 pub unsafe extern "win64" fn EnumClipboardFormats(prev: u32) -> u32 {
-    let mut st = clipboard_state().lock().unwrap();
+    let mut st = lock_clipboard();
     if st.open_thread != Some(crate::teb::thread_id()) {
         set_error(ERROR_CLIPBOARD_NOT_OPEN);
         return 0;
@@ -2534,7 +2623,7 @@ pub unsafe extern "win64" fn EnumClipboardFormats(prev: u32) -> u32 {
 }
 
 pub unsafe extern "win64" fn IsClipboardFormatAvailable(fmt: u32) -> BOOL {
-    let mut st = clipboard_state().lock().unwrap();
+    let mut st = lock_clipboard();
     if matches!(fmt, CF_TEXT | CF_OEMTEXT | CF_UNICODETEXT) {
         sync_from_macos_if_changed(&mut st);
     }
@@ -2542,7 +2631,7 @@ pub unsafe extern "win64" fn IsClipboardFormatAvailable(fmt: u32) -> BOOL {
 }
 
 pub unsafe extern "win64" fn GetClipboardData(fmt: u32) -> usize {
-    let mut st = clipboard_state().lock().unwrap();
+    let mut st = lock_clipboard();
     if st.open_thread != Some(crate::teb::thread_id()) {
         set_error(ERROR_CLIPBOARD_NOT_OPEN);
         return 0;
@@ -2560,13 +2649,24 @@ pub unsafe extern "win64" fn GetClipboardData(fmt: u32) -> usize {
     // SetClipboardData. Never invoke the owner under the clipboard lock.
     drop(st);
     message::send_message_timeout(owner, WM_RENDERFORMAT, fmt as usize, 0, 5000);
-    let mut st = clipboard_state().lock().unwrap();
+    let mut st = lock_clipboard();
     st.rendering.remove(&fmt);
     st.formats.get(&fmt).copied().unwrap_or(0)
 }
 
 pub unsafe extern "win64" fn SetClipboardData(fmt: u32, h: usize) -> usize {
-    let mut st = clipboard_state().lock().unwrap();
+    // Capture handles before locking. Publishing still requires a valid open
+    // clipboard, including reentrant calls made during WM_RENDERFORMAT.
+    let file = if h != 0 && matches!(fmt, 3 | 0x83) {
+        crate::misc::ole32::clipboard_metafile(h)
+    } else {
+        Some(0)
+    };
+    let graphic = match clipboard_storage(fmt) {
+        ClipboardStorage::Bitmap | ClipboardStorage::Palette if h != 0 => crate::misc::gdi32::GetObjectType(h),
+        _ => 0,
+    };
+    let mut st = lock_clipboard();
     if st.open_thread.is_none() || fmt == 0 {
         set_error(ERROR_CLIPBOARD_NOT_OPEN);
         return 0;
@@ -2583,8 +2683,8 @@ pub unsafe extern "win64" fn SetClipboardData(fmt: u32, h: usize) -> usize {
     // Verify ownership can transfer before changing the previous format.
     let valid = match clipboard_storage(fmt) {
         ClipboardStorage::Global => crate::kernel32::memory::GlobalSize(h as HANDLE) != 0,
-        ClipboardStorage::Bitmap => crate::misc::gdi32::GetObjectType(h) == 7,
-        ClipboardStorage::Palette => crate::misc::gdi32::GetObjectType(h) == 5,
+        ClipboardStorage::Bitmap => graphic == 7,
+        ClipboardStorage::Palette => graphic == 5,
         ClipboardStorage::Opaque => true,
     };
     if !valid { set_error(e::INVALID_PARAMETER); return 0; }
@@ -2597,6 +2697,19 @@ pub unsafe extern "win64" fn SetClipboardData(fmt: u32, h: usize) -> usize {
     } else {
         None
     };
+    if matches!(fmt, 3 | 0x83) {
+        // CF_METAFILEPICT and its display variant transfer two handles.
+        let Some(nested) = file else {
+            set_error(e::INVALID_PARAMETER);
+            return 0;
+        };
+        if st.owned_handles.get(&h).is_some_and(|&old| old != 0 && old != nested) {
+            set_error(e::INVALID_PARAMETER);
+            return 0;
+        }
+        // Publish the new ownership before releasing a replaced container.
+        st.owned_handles.insert(h, nested);
+    }
     insert_owned_format(&mut st, fmt, h);
     if let Some(s) = decoded.as_deref().filter(|_| fmt == CF_UNICODETEXT) {
         let mut ansi = s.as_bytes().to_vec();
@@ -2931,9 +3044,15 @@ pub unsafe extern "win64" fn EnumChildWindows(parent: HWND, callback: usize, par
 }
 
 pub unsafe extern "win64" fn EnumDesktopWindows(desktop: usize, callback: usize, param: LPARAM) -> BOOL {
-    if desktop != 0 && desktop != DESKTOP_HANDLE {
-        set_error(crate::types::err::ERROR_INVALID_HANDLE);
-        return FALSE;
+    if desktop != 0 {
+        match station::desktop_has_windows(desktop) {
+            Ok(true) => {}
+            Ok(false) => return (callback != 0) as BOOL,
+            Err(code) => {
+                set_error(code);
+                return FALSE;
+            }
+        }
     }
     window::EnumWindows(callback, param)
 }
@@ -2955,7 +3074,10 @@ pub unsafe extern "win64" fn AllowSetForegroundWindow(_pid: u32) -> BOOL {
 }
 
 pub unsafe extern "win64" fn GetWindowTextLengthA(hwnd: HWND) -> i32 {
-    crate::user32::window::GetWindowTextLengthW(hwnd)
+    if window::get(hwnd as usize).is_some_and(|w| w.tid == crate::teb::thread_id()) {
+        return super::message::SendMessageA(hwnd, wm::GETTEXTLENGTH, 0, 0) as i32;
+    }
+    window::internal_text_ansi(hwnd, std::ptr::null_mut(), 0, true)
 }
 
 pub unsafe extern "win64" fn CharLowerBuffW(lpsz: LPWSTR, cch_length: u32) -> u32 {
@@ -3280,12 +3402,16 @@ win64_varargs_thunk!(wsprintfA => wsprintf_a_impl);
 win64_varargs_thunk!(wsprintfW => wsprintf_w_impl);
 
 pub unsafe extern "win64" fn GetLastActivePopup(hwnd: HWND) -> HWND {
-    hwnd
+    super::window::last_active_popup(hwnd)
 }
 
 // ---------------------------------------------------------------------------
 // MessageBox
 // ---------------------------------------------------------------------------
+
+mod msgbox;
+// @exports MessageBoxExA MessageBoxExW MessageBoxIndirectA MessageBoxIndirectW
+pub use msgbox::{MessageBoxExA, MessageBoxExW, MessageBoxIndirectA, MessageBoxIndirectW};
 
 const MB_TYPEMASK: u32 = 0xF;
 const MB_ICONMASK: u32 = 0xF0;
@@ -3314,6 +3440,13 @@ fn message_box(text: Option<String>, caption: Option<String>, ty: u32) -> i32 {
         6 => &[("Cancel", IDCANCEL), ("Try Again", IDTRYAGAIN), ("Continue", IDCONTINUE)],
         _ => &[("OK", IDOK)],
     };
+    // NSAlert assigns the default action to its first button. Keep the
+    // original Windows ID paired with each rearranged label.
+    let mut buttons = buttons.to_vec();
+    let default = ((ty >> 8) & 3) as usize;
+    if default < buttons.len() {
+        buttons[..=default].rotate_right(1);
+    }
     let names = buttons.iter().map(|b| b.0.to_string()).collect();
     match crate::macos::alert(caption, text, names, ty & MB_ICONMASK == MB_ICONHAND) {
         Some(i) => {
@@ -3689,6 +3822,34 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn window_from_dc_recognizes_only_live_bindings() {
+        let _g = crate::user32::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let hwnd = window::create_virtual_dialog_hwnd(
+            "WindowDcTests", "", 0, WNDPROC_HANDLE_DEF_WINDOW_W,
+        ) as HWND;
+        assert!(!hwnd.is_null());
+        unsafe {
+            let dc = window::GetDC(hwnd);
+            let mem = crate::misc::gdi32::CreateCompatibleDC(dc);
+            let api: unsafe extern "win64" fn(usize) -> HWND = WindowFromDC;
+            assert_eq!(crate::lookup("user32.dll", "WindowFromDC"), Some(api as *const ()));
+            assert_eq!(api(dc), hwnd);
+            let screen = window::GetDC(NULL);
+            assert_eq!(api(screen), window::GetDesktopWindow());
+            assert_eq!(window::ReleaseDC(NULL, screen), 1);
+            assert_eq!(window::ReleaseDC(hwnd, dc), 1);
+            assert!(api(dc).is_null());
+            let dc = window::GetDC(hwnd);
+            assert_eq!(api(dc), hwnd);
+            assert!(api(mem).is_null());
+            assert!(api(usize::MAX).is_null());
+            assert_eq!(crate::misc::gdi32::DeleteDC(mem), TRUE);
+            assert_eq!(window::DestroyWindow(hwnd), TRUE);
+            assert!(api(dc).is_null());
+        }
+    }
+
+    #[test]
     fn clipboard_reads_are_bounded_and_release_movable_handles() {
         use crate::kernel32::memory::{GlobalFree, GlobalLock, GlobalUnlock};
         unsafe {
@@ -3985,6 +4146,52 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn clipboard_metafile_tracks_nested_ownership_through_aliases_and_replacement() {
+        use crate::kernel32::memory::{GlobalFree, GlobalSize};
+        use crate::misc::gdi32::{metafile_bits, SetMetaFileBitsEx};
+        const EMPTY: [u8; 24] = [
+            1, 0, 9, 0, 0, 3, 12, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0, 0,
+        ];
+        let _guard = super::super::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(!crate::macos::clipboard_sync_enabled());
+        unsafe {
+            let make_picture = |file: usize| {
+                let mut bytes = [0u8; 24];
+                bytes[0] = 8; // MM_ANISOTROPIC
+                bytes[16..24].copy_from_slice(&file.to_le_bytes());
+                alloc_clipboard_bytes(&bytes)
+            };
+            assert_eq!(OpenClipboard(std::ptr::null_mut()), TRUE);
+            assert_eq!(EmptyClipboard(), TRUE);
+            let first = SetMetaFileBitsEx(24, EMPTY.as_ptr());
+            let second = SetMetaFileBitsEx(24, EMPTY.as_ptr());
+            assert_ne!(first, 0);
+            assert_ne!(second, 0);
+            let a = make_picture(first);
+            let b = make_picture(first);
+            let c = make_picture(second);
+            assert_eq!(SetClipboardData(3, a), a);
+            assert_eq!(SetClipboardData(0x83, b), b);
+            for invalid in [make_picture(usize::MAX), alloc_clipboard_bytes(&[0u8; 4])] {
+                assert_eq!(SetClipboardData(3, invalid), 0);
+                assert_eq!(GetClipboardData(3), a);
+                assert!(GlobalFree(invalid as HANDLE).is_null());
+            }
+            assert_eq!(SetClipboardData(3, c), c);
+            assert_eq!(GlobalSize(a as HANDLE), 0);
+            assert!(metafile_bits(first).is_some());
+            assert_eq!(SetClipboardData(0x83, c), c);
+            assert_eq!(GlobalSize(b as HANDLE), 0);
+            assert!(metafile_bits(first).is_none());
+            assert!(metafile_bits(second).is_some());
+            assert_eq!(EmptyClipboard(), TRUE);
+            assert_eq!(GlobalSize(c as HANDLE), 0);
+            assert!(metafile_bits(second).is_none());
+            assert_eq!(CloseClipboard(), TRUE);
+        }
+    }
+
+    #[test]
     fn clipboard_unicode_and_ansi_roundtrip() {
         let _g = super::super::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         assert!(!crate::macos::clipboard_sync_enabled(), "unit tests must not touch host desktop clipboard");
@@ -4169,6 +4376,57 @@ pub(super) mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    #[test]
+    fn legacy_hooks_filter_messages_in_order_and_remove_only_the_nearest_match() {
+        let _g = super::super::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe extern "win64" fn system(code: i32, _wp: WPARAM, _lp: LPARAM) -> LRESULT {
+            if code == 4 { 99 } else { 0 }
+        }
+        unsafe extern "win64" fn local(code: i32, _wp: WPARAM, lp: LPARAM) -> LRESULT {
+            let mut message = (lp as *const MSG).read_unaligned();
+            message.wparam = message.wparam.wrapping_add(1);
+            (lp as *mut MSG).write_unaligned(message);
+            CallNextHookEx(0, code, 0, lp);
+            7
+        }
+        unsafe {
+            let install: unsafe extern "win64" fn(i32, usize) -> usize = SetWindowsHookA;
+            let hook = local as *const () as usize;
+            let sys = SetWindowsHookExW(WH_SYSMSGFILTER, system as *const () as usize, NULL, 0);
+            let first = install(WH_MSGFILTER, hook);
+            let second = SetWindowsHookW(WH_MSGFILTER, hook);
+            assert!(sys != 0 && first != 0 && second != 0 && first != second);
+            let mut bytes = [0xadu8; std::mem::size_of::<MSG>() + 2];
+            let p = bytes.as_mut_ptr().add(1).cast::<MSG>();
+            p.write_unaligned(MSG::default());
+            assert_eq!(CallMsgFilterA(p, 4), TRUE);
+            assert_eq!(p.read_unaligned().wparam, 0);
+            assert_eq!(CallMsgFilterW(p, 2), 7);
+            assert_eq!(p.read_unaligned().wparam, 2);
+            assert_eq!(UnhookWindowsHook(WH_MSGFILTER, hook), TRUE);
+            assert_eq!(UnhookWindowsHookEx(second), FALSE);
+            assert_eq!(CallMsgFilter(p, 2), 7);
+            assert_eq!(p.read_unaligned().wparam, 3);
+            assert_eq!(UnhookWindowsHookEx(first), TRUE);
+            assert_eq!(UnhookWindowsHook(WH_MSGFILTER, hook), FALSE);
+            assert_eq!(crate::teb::last_error(), e::INVALID_PARAMETER);
+            assert_eq!(UnhookWindowsHookEx(sys), TRUE);
+            assert_eq!(CallMsgFilterW(p, 4), FALSE);
+            assert_eq!(CallMsgFilterW(std::ptr::null_mut(), 4), FALSE);
+            assert_eq!((bytes[0], bytes[bytes.len() - 1]), (0xad, 0xad));
+            for name in ["CallMsgFilter", "CallMsgFilterA", "CallMsgFilterW"] {
+                assert_eq!(crate::lookup("user32.dll", name), Some(CallMsgFilterW as *const ()));
+            }
+            for (name, ptr) in [
+                ("SetWindowsHookA", install as *const ()),
+                ("SetWindowsHookW", SetWindowsHookW as *const ()),
+                ("UnhookWindowsHook", UnhookWindowsHook as *const ()),
+            ] {
+                assert_eq!(crate::lookup("user32.dll", name), Some(ptr));
+            }
+        }
     }
 
     #[test]
@@ -4422,13 +4680,28 @@ pub(super) mod tests {
         wr16(&mut img, 0, 0x5A4D);
         wr32(&mut img, 0x3C, NT_OFF as u32);
         wr32(&mut img, NT_OFF, 0x0000_4550);
+        wr16(&mut img, NT_OFF + 4, 0x8664); // IMAGE_FILE_MACHINE_AMD64
+        wr16(&mut img, NT_OFF + 6, 1); // NumberOfSections
+        wr16(&mut img, NT_OFF + 20, 240); // SizeOfOptionalHeader
+        wr16(&mut img, NT_OFF + 22, 0x2022); // executable, large address aware, DLL
         let opt = NT_OFF + 0x18;
         wr16(&mut img, opt, 0x020B);
+        wr32(&mut img, opt + 32, 0x1000); // SectionAlignment
+        wr32(&mut img, opt + 36, 0x200); // FileAlignment
+        wr32(&mut img, opt + 60, 0x200); // SizeOfHeaders
         let img_size = img.len() as u32;
         wr32(&mut img, opt + 56, img_size); // SizeOfImage
         wr32(&mut img, opt + 108, 16); // NumberOfRvaAndSizes
         wr32(&mut img, opt + 112 + 2 * 8, RSRC_RVA as u32); // DataDirectory[2].RVA
         wr32(&mut img, opt + 112 + 2 * 8 + 4, 0x2000); // DataDirectory[2].Size
+
+        let section = opt + 240;
+        img[section..section + 5].copy_from_slice(b".rsrc");
+        wr32(&mut img, section + 8, img_size - RSRC_RVA as u32);
+        wr32(&mut img, section + 12, RSRC_RVA as u32);
+        wr32(&mut img, section + 16, 0x2000);
+        wr32(&mut img, section + 20, 0x200);
+        wr32(&mut img, section + 36, 0x4000_0040); // initialized data, read
 
         // Resource tree layout inside RSRC_RVA:
         // [0x000] Root dir (1 entry: RT_STRING = 6 -> type_dir)

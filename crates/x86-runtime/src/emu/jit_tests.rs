@@ -1508,11 +1508,6 @@ fn promoted_plain_leaf_exports_and_heap_inline_variants() {
     // 1. Every promoted pure-host leaf export must have DF_PLAIN and NOT DF_PLAIN_XMM.
     let plain_exports: &[(&str, &str)] = &[
         ("ucrtbase.dll", "_aligned_free"),
-        ("ucrtbase.dll", "_aligned_realloc"),
-        ("ucrtbase.dll", "_aligned_offset_realloc"),
-        ("ucrtbase.dll", "_aligned_recalloc"),
-        ("ucrtbase.dll", "_aligned_msize"),
-        ("ucrtbase.dll", "_expand"),
         ("ucrtbase.dll", "_get_heap_handle"),
         ("ucrtbase.dll", "_errno"),
         ("ucrtbase.dll", "__doserrno"),
@@ -1575,8 +1570,23 @@ fn promoted_plain_leaf_exports_and_heap_inline_variants() {
         crate::exe::unregister_native_va(va);
     }
 
-    // 2. Alertable waits can run guest APC callbacks and must NEVER be classified DF_PLAIN.
+    // 2. Alertable waits dispatch APCs. These CRT calls can invoke a guest
+    // invalid-parameter handler or raise a catchable integer divide fault.
     for &(dll, name) in &[
+        ("ucrtbase.dll", "div"),
+        ("ucrtbase.dll", "ldiv"),
+        ("ucrtbase.dll", "lldiv"),
+        ("ucrtbase.dll", "imaxdiv"),
+        ("ucrtbase.dll", "_aligned_realloc"),
+        ("ucrtbase.dll", "_aligned_offset_realloc"),
+        ("ucrtbase.dll", "_aligned_recalloc"),
+        ("ucrtbase.dll", "_aligned_msize"),
+        ("ucrtbase.dll", "_expand"),
+        ("ucrtbase.dll", "fputc"),
+        ("ucrtbase.dll", "putc"),
+        ("ucrtbase.dll", "_fputc_nolock"),
+        ("ucrtbase.dll", "_putc_nolock"),
+        ("ucrtbase.dll", "fputs"),
         ("kernel32.dll", "WaitForSingleObjectEx"),
         ("kernel32.dll", "WaitForMultipleObjectsEx"),
         ("kernel32.dll", "SleepEx"),
@@ -1585,7 +1595,7 @@ fn promoted_plain_leaf_exports_and_heap_inline_variants() {
         let va = alloc_va();
         crate::exe::register_native_va(va, p);
         let (_, fl) = resolve_dispatch(va);
-        assert_eq!(fl & DF_PLAIN, 0, "{dll}!{name}: alertable wait must NOT have DF_PLAIN");
+        assert_eq!(fl & DF_PLAIN, 0, "{dll}!{name}: guest callback path must NOT have DF_PLAIN");
         crate::exe::unregister_native_va(va);
     }
 
@@ -1875,14 +1885,54 @@ fn promoted_plain_leaf_exports_and_heap_inline_variants() {
     }
 }
 
-/// Verify UCRT numeric conversion/stdio, kernel32 file/event/handle, and advapi32 registry
-/// leaf promotions (`DF_PLAIN` / `DF_PLAIN | DF_PLAIN_XMM`), keep APC-capable (`ReadFileEx` /
-/// `WriteFileEx`) and >8-arg (`RegCreateKeyEx*`) exports off `DF_PLAIN`, and prove JIT vs
-/// interpreter parity (including `xmm0` preservation for `_strtoui64` and `xmm0` double return
-/// for `strtod`).
+/// A nested callback can publish an unrelated XMM0 into TLS before the
+/// outer CRT call returns. Check the full and direct entry paths, with a
+/// control for native functions whose TLS result must still win.
 #[test]
-fn promoted_ucrt_convert_stdio_and_win32_io_leaves_df_plain() {
-    use crate::emu::{resolve_dispatch, DF_PLAIN, DF_PLAIN_XMM};
+fn crt_reentrant_return_registers_ignore_nested_xmm() {
+    use crate::emu::{call_host_dispatched, DF_HOST, DF_VALID};
+    use crate::emu::routes::crt_callback_abi;
+
+    const POISON: u128 = 0xfeed_cafe;
+    const INPUT: u128 = 0x1234_5678_9abc_def0;
+    extern "C" fn integer() -> u64 {
+        crate::callctx::ctx().xmm_out.set(Some(POISON));
+        77
+    }
+    extern "C" fn float() -> f64 {
+        crate::callctx::ctx().xmm_out.set(Some(POISON));
+        123.5
+    }
+
+    let int = integer as *const () as usize;
+    let fp = float as *const () as usize;
+    let strtol = win32_rt::lookup("ucrtbase.dll", "strtol").unwrap() as usize;
+    let strtod = win32_rt::lookup("ucrtbase.dll", "strtod").unwrap() as usize;
+    let expected = 123.5_f64.to_bits();
+    for (host, contract, result) in [(int, strtol, INPUT as u64), (fp, strtod, expected), (int, int, POISON as u64)] {
+        let flags = DF_VALID | DF_HOST | crt_callback_abi(contract);
+        let (gpr, output) = unsafe {
+            call_host_dispatched(0, host, flags, [0; 8], [INPUT; 4], [0; 8])
+        };
+        if host == int {
+            assert_eq!(gpr, 77);
+        }
+        assert_eq!(output as u64, result);
+        assert_eq!(crate::callctx::ctx().xmm_out.get(), None);
+        crate::callctx::ctx().xmm_out.set(Some(POISON));
+        let direct = super::dispatch::take_host_xmm_out(contract, INPUT, expected as u128);
+        assert_eq!(direct as u64, result);
+        assert_eq!(crate::callctx::ctx().xmm_out.get(), None);
+    }
+}
+
+/// Conversions and formatters can dispatch guest handlers. Keep only
+/// callback-free operations on the plain bridge and check return registers
+/// in both the JIT and interpreter.
+#[test]
+fn ucrt_callback_abi_and_win32_io_leaves() {
+    use crate::emu::routes::DF_INT_RET;
+    use crate::emu::{resolve_dispatch, DF_FLOAT_RET, DF_PLAIN, DF_PLAIN_XMM};
 
     let exp = |dll: &str, name: &str| -> usize {
         win32_rt::lookup(dll, name)
@@ -1897,18 +1947,6 @@ fn promoted_ucrt_convert_stdio_and_win32_io_leaves_df_plain() {
     };
 
     let int_leaves: &[(&str, &str)] = &[
-        ("ucrtbase.dll", "_strtoui64"),
-        ("ucrtbase.dll", "_strtoi64"),
-        ("ucrtbase.dll", "_strtoui64_l"),
-        ("ucrtbase.dll", "_strtoi64_l"),
-        ("ucrtbase.dll", "strtoull"),
-        ("ucrtbase.dll", "strtoll"),
-        ("ucrtbase.dll", "strtoul"),
-        ("ucrtbase.dll", "strtol"),
-        ("ucrtbase.dll", "_wcstoui64"),
-        ("ucrtbase.dll", "_wcstoi64"),
-        ("ucrtbase.dll", "atoi"),
-        ("ucrtbase.dll", "_atoi64"),
         ("ucrtbase.dll", "fread"),
         ("ucrtbase.dll", "fwrite"),
         ("ucrtbase.dll", "feof"),
@@ -1955,7 +1993,32 @@ fn promoted_ucrt_convert_stdio_and_win32_io_leaves_df_plain() {
         crate::exe::unregister_native_va(va);
     }
 
-    let float_leaves: &[(&str, &str)] = &[
+    let int_callbacks: &[(&str, &str)] = &[
+        ("ucrtbase.dll", "_strtoui64"),
+        ("ucrtbase.dll", "_strtoi64"),
+        ("ucrtbase.dll", "_strtoui64_l"),
+        ("ucrtbase.dll", "_strtoi64_l"),
+        ("ucrtbase.dll", "strtoull"),
+        ("ucrtbase.dll", "strtoll"),
+        ("ucrtbase.dll", "strtoul"),
+        ("ucrtbase.dll", "strtol"),
+        ("ucrtbase.dll", "_wcstoui64"),
+        ("ucrtbase.dll", "_wcstoi64"),
+        ("ucrtbase.dll", "atoi"),
+        ("ucrtbase.dll", "_atoi64"),
+        ("ucrtbase.dll", "_o_strtol"),
+        ("ucrtbase.dll", "__stdio_common_vsprintf"),
+        ("ucrtbase.dll", "__stdio_common_vswscanf"),
+        ("ucrtbase.dll", "__stdio_common_vswprintf_p"),
+        ("ucrtbase.dll", "__stdio_common_vfprintf_s"),
+        ("ucrtbase.dll", "__stdio_common_vfwscanf"),
+        ("ucrtbase.dll", "_o___stdio_common_vsprintf"),
+        ("msvcrt.dll", "strtol"),
+        ("msvcr120.dll", "_strtoi64"),
+    ];
+    let float_callbacks: &[(&str, &str)] = &[
+        ("ucrtbase.dll", "_o_strtod"),
+        ("msvcrt.dll", "strtod"),
         ("ucrtbase.dll", "strtod"),
         ("ucrtbase.dll", "strtof"),
         ("ucrtbase.dll", "strtold"),
@@ -1966,18 +2029,20 @@ fn promoted_ucrt_convert_stdio_and_win32_io_leaves_df_plain() {
         ("ucrtbase.dll", "wcstod"),
         ("ucrtbase.dll", "wcstof"),
     ];
-    for &(dll, name) in float_leaves {
-        let p = exp(dll, name);
-        let va = alloc_va();
-        crate::exe::register_native_va(va, p);
-        let (h, fl) = resolve_dispatch(va);
-        assert_eq!(h, p, "{dll}!{name}: host fn mismatch");
-        assert_eq!(
-            fl & (DF_PLAIN | DF_PLAIN_XMM),
-            DF_PLAIN | DF_PLAIN_XMM,
-            "{dll}!{name}: expected DF_PLAIN | DF_PLAIN_XMM, got flags={fl:#x}"
-        );
-        crate::exe::unregister_native_va(va);
+    for (functions, expected) in [(int_callbacks, DF_INT_RET), (float_callbacks, DF_FLOAT_RET)] {
+        for &(dll, name) in functions {
+            let p = exp(dll, name);
+            let va = alloc_va();
+            crate::exe::register_native_va(va, p);
+            let (h, fl) = resolve_dispatch(va);
+            assert_eq!(h, p, "{dll}!{name}: host fn mismatch");
+            assert_eq!(
+                fl & (DF_PLAIN | DF_PLAIN_XMM | DF_FLOAT_RET | DF_INT_RET),
+                expected,
+                "{dll}!{name}: expected full callback bridge, got flags={fl:#x}"
+            );
+            crate::exe::unregister_native_va(va);
+        }
     }
 
     // APC-capable exports must stay off DF_PLAIN.

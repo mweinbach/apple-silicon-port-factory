@@ -9,11 +9,18 @@ use crate::kernel32::memory::{inaccessible, read_guest_io_bytes};
 
 #[derive(Clone, Debug)]
 pub(super) struct Origin {
-    module: String,
-    resource: IconResId,
+    pub(super) module: String,
+    pub(super) resource: IconResId,
 }
 
 impl Origin {
+    pub(super) fn stock(id: u16) -> Self {
+        Self {
+            module: format!(r"{}\user32.dll", crate::kernel32::sysinfo::SYSTEM_DIR),
+            resource: IconResId::Int(id),
+        }
+    }
+
     pub(super) fn new(module: usize, resource: &IconResId) -> Self {
         let module = crate::try_loader()
             .and_then(|loader| loader.module_path(Some(module)))
@@ -279,14 +286,11 @@ unsafe fn icon_info_ex(handle: usize, out: *mut u8, wide: bool) -> BOOL {
 }
 
 pub(super) fn install_image(data: IconData) -> usize {
-    let handle = if data.f_icon {
-        NEXT_ICON.fetch_add(4, Ordering::Relaxed)
-    } else {
-        let handle = NEXT_CUSTOM.fetch_add(4, Ordering::Relaxed);
+    let handle = NEXT_ICON.fetch_add(4, Ordering::Relaxed);
+    if !data.f_icon {
         let shape = shape_from_icon_data(&data);
         cursors().lock().unwrap().insert(handle, Cursor { shape });
-        handle
-    };
+    }
     icons().lock().unwrap().insert(handle, data);
     handle
 }

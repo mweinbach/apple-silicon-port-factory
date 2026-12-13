@@ -110,7 +110,7 @@ pub unsafe extern "win64" fn AreAnyAccessesGranted(granted: u32, desired: u32) -
 
 // WELL_KNOWN_SID_TYPE values with a fixed SID in Wine's WellKnownSids
 // table. These values describe data and confer no rights on the caller.
-fn fixed_sid(kind: u32) -> Option<Vec<u8>> {
+pub(super) fn fixed_sid(kind: u32) -> Option<Vec<u8>> {
     Some(match kind {
         0..=2 => build_sid(kind as u8, &[0]),
         3..=6 => build_sid(3, &[kind - 3]),
@@ -250,45 +250,46 @@ pub unsafe extern "win64" fn EqualDomainSid(a: *const u8, b: *const u8, out: *mu
     TRUE
 }
 
-fn string_sid(text: &str) -> Option<Vec<u8>> {
+// SDDL aliases for fixed SIDs. Domain-relative aliases require
+// a local machine SID and cannot be guessed from the user SID.
+pub(super) const ALIASES: &[(&str, u32)] = &[
+    ("WD", 1),
+    ("CO", 3),
+    ("CG", 4),
+    ("OW", 71),
+    ("NU", 9),
+    ("IU", 11),
+    ("SU", 12),
+    ("AN", 13),
+    ("ED", 15),
+    ("PS", 16),
+    ("AU", 17),
+    ("RC", 18),
+    ("SY", 22),
+    ("LS", 23),
+    ("NS", 24),
+    ("BA", 26),
+    ("BU", 27),
+    ("BG", 28),
+    ("PU", 29),
+    ("AO", 30),
+    ("SO", 31),
+    ("PO", 32),
+    ("BO", 33),
+    ("RE", 34),
+    ("RU", 35),
+    ("RD", 36),
+    ("NO", 37),
+    ("LW", 66),
+    ("ME", 67),
+    ("HI", 68),
+    ("SI", 69),
+    ("AC", 84),
+];
+
+pub(super) fn string_sid(text: &str) -> Option<Vec<u8>> {
     let text = text.trim_start_matches(' ');
     if text.len() == 2 {
-        // SDDL aliases for fixed SIDs. Domain-relative aliases require
-        // a local machine SID and cannot be guessed from the user SID.
-        const ALIASES: &[(&str, u32)] = &[
-            ("WD", 1),
-            ("CO", 3),
-            ("CG", 4),
-            ("OW", 71),
-            ("NU", 9),
-            ("IU", 11),
-            ("SU", 12),
-            ("AN", 13),
-            ("ED", 15),
-            ("PS", 16),
-            ("AU", 17),
-            ("RC", 18),
-            ("SY", 22),
-            ("LS", 23),
-            ("NS", 24),
-            ("BA", 26),
-            ("BU", 27),
-            ("BG", 28),
-            ("PU", 29),
-            ("AO", 30),
-            ("SO", 31),
-            ("PO", 32),
-            ("BO", 33),
-            ("RE", 34),
-            ("RU", 35),
-            ("RD", 36),
-            ("NO", 37),
-            ("LW", 66),
-            ("ME", 67),
-            ("HI", 68),
-            ("SI", 69),
-            ("AC", 84),
-        ];
         return ALIASES
             .iter()
             .find(|(name, _)| text.eq_ignore_ascii_case(name))

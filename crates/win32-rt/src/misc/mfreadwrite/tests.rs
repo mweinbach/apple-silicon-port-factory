@@ -2,6 +2,8 @@
 //! (`IMFSinkWriter` / `IMFSinkWriterEx`), Apple VideoToolbox H.264/HEVC encoding,
 //! Apple AudioToolbox AAC-LC encoding, and ISO BMFF MP4 / RIFF WAVE / RIFF AVI muxing.
 
+mod media_sink;
+
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};

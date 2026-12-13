@@ -3,16 +3,17 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::com::{
-    com_call_add_ref, com_call_qi, com_call_release, read_guid, register_vtable, write_null_out,
-    Guid, IID_IUnknown,
+    com_call_qi, com_call_release, com_call_slot, read_guid, register_vtable, write_null_out,
+    ComPtr, Guid, IID_IUnknown,
 };
 use crate::types::{BOOL, E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_POINTER, FALSE, HRESULT, S_OK, TRUE};
 
 use super::buffer::copy_image_rows;
+use super::video_formats::{copy_to_2d_destination, WAS_UNLOCKED};
 use super::{
     IID_IMF2DBuffer, IID_IMF2DBuffer2, IID_IMFDXGIBuffer, IID_IMFGetService, IID_IMFMediaBuffer,
     MF_E_INVALIDREQUEST, MF_E_NOT_FOUND, MF_E_UNSUPPORTED_SERVICE, MR_BUFFER_SERVICE,
@@ -33,7 +34,7 @@ struct DxgiSurfBufState {
     mapped_dxgi: bool,
     lock_count: u32,
     fallback_buf: Vec<u8>,
-    unknowns: HashMap<Guid, usize>, // AddRef'd IUnknown* keyed by Guid
+    unknowns: HashMap<Guid, Arc<ComPtr>>,
 }
 
 impl Drop for DxgiSurfBufState {
@@ -50,11 +51,6 @@ impl Drop for DxgiSurfBufState {
             unsafe { com_call_release(self.resource as *mut c_void) };
             self.resource = 0;
         }
-        for (_, p) in self.unknowns.drain() {
-            if p != 0 {
-                unsafe { com_call_release(p as *mut c_void) };
-            }
-        }
     }
 }
 
@@ -65,6 +61,7 @@ struct DxgiSurfBufObj {
     vtbl_dxgi: *const usize,    // offset 16: IMFDXGIBuffer
     vtbl_service: *const usize, // offset 24: IMFGetService (MR_BUFFER_SERVICE)
     refs: AtomicU32,
+    busy: AtomicBool,
     state: Mutex<DxgiSurfBufState>,
 }
 
@@ -90,35 +87,67 @@ struct DxgiMappedRectRaw {
     bits: *mut u8,
 }
 
-unsafe fn dxgi_surface_get_desc(surf: *mut c_void) -> Option<DxgiSurfaceDescRaw> {
-    let vt = std::ptr::read_unaligned(surf as *const *const usize);
-    let f: unsafe extern "win64" fn(*mut c_void, *mut DxgiSurfaceDescRaw) -> HRESULT =
-        std::mem::transmute(std::ptr::read_unaligned(vt.add(8)));
-    let mut desc = DxgiSurfaceDescRaw::default();
-    if f(surf, &mut desc) >= 0 {
-        Some(desc)
-    } else {
-        None
+impl DxgiMappedRectRaw {
+    fn layout(
+        self,
+        row_bytes: u32,
+        height: u32,
+        bottom_up: bool,
+    ) -> Option<(*mut u8, i32, *mut u8, u32)> {
+        let stride = self.pitch.unsigned_abs();
+        if row_bytes == 0 || stride < row_bytes || self.pitch == i32::MIN {
+            return None;
+        }
+        let total = stride.checked_mul(height.max(1))?;
+        // A signed pitch describes the offset between successive rows. The
+        // lowest address is the buffer start, even for a negative stride.
+        let offset = (total - stride) as usize;
+        let base = (self.bits as usize).checked_sub(if self.pitch < 0 { offset } else { 0 })?;
+        if base == 0 {
+            return None;
+        }
+        base.checked_add(total as usize)?;
+        let (first, pitch) = if bottom_up && height > 1 {
+            ((base + offset) as *mut u8, -(stride as i32))
+        } else {
+            (self.bits, self.pitch)
+        };
+        Some((first, pitch, base as *mut u8, total))
     }
 }
 
+unsafe fn dxgi_surface_get_desc(surf: *mut c_void) -> Result<DxgiSurfaceDescRaw, HRESULT> {
+    // Device managers can return guest-provided textures and surfaces. Route
+    // even the small pointer-only signatures through the Win64 dispatcher.
+    let mut desc = DxgiSurfaceDescRaw::default();
+    let hr = com_call_slot(surf, 8, (&mut desc as *mut DxgiSurfaceDescRaw) as u64, 0, 0);
+    if hr < 0 {
+        return Err(hr);
+    }
+    Ok(desc)
+}
+
 unsafe fn dxgi_surface_map(surf: *mut c_void, flags: u32) -> Result<DxgiMappedRectRaw, HRESULT> {
-    let vt = std::ptr::read_unaligned(surf as *const *const usize);
-    let f: unsafe extern "win64" fn(*mut c_void, *mut DxgiMappedRectRaw, u32) -> HRESULT =
-        std::mem::transmute(std::ptr::read_unaligned(vt.add(9)));
     let mut rect = DxgiMappedRectRaw {
         pitch: 0,
         bits: std::ptr::null_mut(),
     };
-    let hr = f(surf, &mut rect, flags);
-    if hr < 0 { Err(hr) } else { Ok(rect) }
+    let hr = com_call_slot(
+        surf,
+        9,
+        (&mut rect as *mut DxgiMappedRectRaw) as u64,
+        u64::from(flags),
+        0,
+    );
+    if hr < 0 {
+        Err(hr)
+    } else {
+        Ok(rect)
+    }
 }
 
 unsafe fn dxgi_surface_unmap(surf: *mut c_void) -> HRESULT {
-    let vt = std::ptr::read_unaligned(surf as *const *const usize);
-    let f: unsafe extern "win64" fn(*mut c_void) -> HRESULT =
-        std::mem::transmute(std::ptr::read_unaligned(vt.add(10)));
-    f(surf)
+    com_call_slot(surf, 10, 0, 0, 0)
 }
 
 #[inline]
@@ -173,85 +202,152 @@ unsafe fn dxgibuf_release_inner(obj: *mut DxgiSurfBufObj) -> u32 {
     next
 }
 
-impl DxgiSurfBufState {
-    unsafe fn acquire_lock(&mut self) -> Result<(*mut u8, i32, *mut u8, u32), HRESULT> {
-        if self.lock_count > 0 && self.locked_ptr != 0 {
-            self.lock_count += 1;
+// Map, Unmap and destination locks may call back into this buffer. Reserve
+// the operation while calling guest code, but never retain the state mutex.
+// Length queries remain valid, while recursive or concurrent lock transitions
+// fail immediately. Dropping the reservation covers all early returns.
+struct SurfaceAccess<'a>(&'a DxgiSurfBufObj);
+
+impl Drop for SurfaceAccess<'_> {
+    fn drop(&mut self) {
+        self.0.busy.store(false, Ordering::Release);
+    }
+}
+
+impl DxgiSurfBufObj {
+    fn reserve(&self) -> Result<SurfaceAccess<'_>, HRESULT> {
+        self.busy
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .map_err(|_| MF_E_INVALIDREQUEST)?;
+        Ok(SurfaceAccess(self))
+    }
+
+    unsafe fn query_resource(
+        &self,
+        iid: &Guid,
+        out: *mut *mut c_void,
+        require_unlocked: bool,
+    ) -> HRESULT {
+        let resource = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.resource == 0 {
+                return E_FAIL;
+            }
+            // IMFDXGIBuffer::GetResource excludes locked D3D11 surfaces.
+            // Include Map/Unmap callbacks before the new state is published.
+            if require_unlocked
+                && st.dxgi_surface != 0
+                && (st.lock_count != 0 || self.busy.load(Ordering::Acquire))
+            {
+                return MF_E_INVALIDREQUEST;
+            }
+            st.resource as *mut c_void
+        };
+        // The resource is immutable and retained for the buffer's lifetime.
+        // QI and AddRef can run guest code that calls back into this buffer.
+        com_call_qi(resource, iid, out)
+    }
+}
+
+impl SurfaceAccess<'_> {
+    unsafe fn acquire_lock(&self) -> Result<(*mut u8, i32, *mut u8, u32), HRESULT> {
+        let mut st = self.0.state.lock().unwrap();
+        if st.lock_count > 0 && st.locked_ptr != 0 {
+            st.lock_count = st.lock_count.checked_add(1).ok_or(MF_E_INVALIDREQUEST)?;
             return Ok((
-                self.locked_ptr as *mut u8,
-                self.locked_pitch,
-                self.locked_base as *mut u8,
-                self.max_len,
+                st.locked_ptr as *mut u8,
+                st.locked_pitch,
+                st.locked_base as *mut u8,
+                st.max_len,
             ));
         }
         // Prefer live IDXGISurface::Map(READ | WRITE) when wrapping a real DXGI surface.
-        if self.dxgi_surface != 0 {
+        if st.dxgi_surface != 0 {
             const DXGI_MAP_READ_WRITE: u32 = 1 | 2;
-            if let Ok(rect) = dxgi_surface_map(self.dxgi_surface as *mut c_void, DXGI_MAP_READ_WRITE)
-            {
-                self.mapped_dxgi = true;
-                self.lock_count = 1;
-                let abs_pitch = rect.pitch.unsigned_abs();
-                let total = abs_pitch.saturating_mul(self.height.max(1));
-                self.max_len = self.max_len.max(total);
-                let (scan0, pitch) = if self.bottom_up && self.height > 1 {
-                    let off = (self.height as usize - 1) * (abs_pitch as usize);
-                    (rect.bits.add(off), -(abs_pitch as i32))
-                } else {
-                    (rect.bits, rect.pitch)
-                };
-                self.locked_ptr = scan0 as usize;
-                self.locked_base = rect.bits as usize;
-                self.locked_pitch = pitch;
-                return Ok((scan0, pitch, rect.bits, self.max_len));
-            }
+            let surface = st.dxgi_surface as *mut c_void;
+            let (row_bytes, height, bottom_up) = (st.row_bytes, st.height, st.bottom_up);
+            drop(st);
+            // A real IDXGISurface owns its pixels and provides staging where
+            // needed. Its Map error must reach the caller, including device
+            // loss and a conflicting mapping of the same subresource.
+            let rect = dxgi_surface_map(surface, DXGI_MAP_READ_WRITE)?;
+            let Some((scan0, pitch, base, total)) = rect.layout(row_bytes, height, bottom_up)
+            else {
+                let _ = dxgi_surface_unmap(surface);
+                return Err(E_INVALIDARG);
+            };
+            st = self.0.state.lock().unwrap();
+            st.mapped_dxgi = true;
+            st.lock_count = 1;
+            // A driver may return a different pitch on the next map.
+            // Do not publish a stale larger span from a previous lock.
+            st.max_len = total;
+            st.cur_len = st.cur_len.min(total);
+            st.locked_ptr = scan0 as usize;
+            st.locked_base = base as usize;
+            st.locked_pitch = pitch;
+            return Ok((scan0, pitch, base, total));
         }
         // Fallback: if resource is a CPU-mappable D3D12 buffer, lock directly.
-        if let Some(d3d_res) = crate::d3d12::resource::from_ptr(self.resource as *mut c_void) {
+        if let Some(d3d_res) = crate::d3d12::resource::from_ptr(st.resource as *mut c_void) {
             if let Some(p) = d3d_res.r.cpu_ptr() {
                 let len = d3d_res.r.desc.Width.min(u32::MAX as u64) as u32;
-                self.max_len = len;
-                self.lock_count = 1;
-                self.locked_ptr = p as usize;
-                self.locked_base = p as usize;
-                self.locked_pitch = self.row_bytes.max(len) as i32;
-                return Ok((p, self.locked_pitch, p, len));
+                st.max_len = len;
+                st.lock_count = 1;
+                st.locked_ptr = p as usize;
+                st.locked_base = p as usize;
+                st.locked_pitch = st.row_bytes.max(len) as i32;
+                return Ok((p, st.locked_pitch, p, len));
             }
         }
         // Fallback shadow linear buffer.
-        let need = self
+        let need = st
             .max_len
-            .max(self.row_bytes.saturating_mul(self.height.max(1))) as usize;
-        if self.fallback_buf.len() < need {
-            self.fallback_buf.resize(need, 0);
+            .max(st.row_bytes.saturating_mul(st.height.max(1))) as usize;
+        if st.fallback_buf.len() < need {
+            st.fallback_buf.resize(need, 0);
         }
-        let base = self.fallback_buf.as_mut_ptr();
-        let stride = self.row_bytes.max(1);
-        let (scan0, pitch) = if self.bottom_up && self.height > 1 {
-            let off = (self.height as usize - 1) * (stride as usize);
+        let base = st.fallback_buf.as_mut_ptr();
+        let stride = st.row_bytes.max(1);
+        let (scan0, pitch) = if st.bottom_up && st.height > 1 {
+            let off = (st.height as usize - 1) * (stride as usize);
             (base.add(off), -(stride as i32))
         } else {
             (base, stride as i32)
         };
-        self.lock_count = 1;
-        self.locked_ptr = scan0 as usize;
-        self.locked_base = base as usize;
-        self.locked_pitch = pitch;
-        Ok((scan0, pitch, base, self.max_len))
+        st.lock_count = 1;
+        st.locked_ptr = scan0 as usize;
+        st.locked_base = base as usize;
+        st.locked_pitch = pitch;
+        Ok((scan0, pitch, base, st.max_len))
     }
 
-    unsafe fn release_lock(&mut self) {
-        if self.lock_count == 0 {
-            return;
+    unsafe fn release_lock(&self) -> HRESULT {
+        let mut st = self.0.state.lock().unwrap();
+        if st.lock_count == 0 {
+            return WAS_UNLOCKED;
         }
-        self.lock_count -= 1;
-        if self.lock_count == 0 {
-            if self.mapped_dxgi && self.dxgi_surface != 0 {
-                let _ = dxgi_surface_unmap(self.dxgi_surface as *mut c_void);
-                self.mapped_dxgi = false;
-            }
-            self.locked_ptr = 0;
-            self.locked_base = 0;
+        st.lock_count -= 1;
+        if st.lock_count != 0 {
+            return S_OK;
+        }
+        st.locked_ptr = 0;
+        st.locked_base = 0;
+        if st.mapped_dxgi {
+            st.mapped_dxgi = false;
+            let surface = st.dxgi_surface as *mut c_void;
+            drop(st);
+            return dxgi_surface_unmap(surface);
+        }
+        S_OK
+    }
+
+    unsafe fn finish_copy(&self, hr: HRESULT) -> HRESULT {
+        let unlock = self.release_lock();
+        if hr < 0 {
+            hr
+        } else {
+            unlock
         }
     }
 }
@@ -295,15 +391,18 @@ unsafe extern "win64" fn dxgisurf_media_lock(
     let Some(obj) = dxgibuf_from_offset(this, 0) else {
         return E_INVALIDARG;
     };
-    let mut st = obj.state.lock().unwrap();
-    match st.acquire_lock() {
+    let access = match obj.reserve() {
+        Ok(access) => access,
+        Err(hr) => return hr,
+    };
+    match access.acquire_lock() {
         Ok((_, _, base, max_len)) => {
             std::ptr::write_unaligned(ppb_buffer, base);
             if !pcb_max_length.is_null() {
                 std::ptr::write_unaligned(pcb_max_length, max_len);
             }
             if !pcb_current_length.is_null() {
-                std::ptr::write_unaligned(pcb_current_length, st.cur_len);
+                std::ptr::write_unaligned(pcb_current_length, obj.state.lock().unwrap().cur_len);
             }
             S_OK
         }
@@ -315,8 +414,10 @@ unsafe extern "win64" fn dxgisurf_media_unlock(this: usize) -> HRESULT {
     let Some(obj) = dxgibuf_from_offset(this, 0) else {
         return E_INVALIDARG;
     };
-    obj.state.lock().unwrap().release_lock();
-    S_OK
+    match obj.reserve() {
+        Ok(access) => access.release_lock(),
+        Err(hr) => hr,
+    }
 }
 
 unsafe extern "win64" fn dxgisurf_media_get_current_length(this: usize, out: *mut u32) -> HRESULT {
@@ -391,8 +492,11 @@ unsafe extern "win64" fn dxgisurf_2d_lock2d(
     let Some(obj) = dxgibuf_from_offset(this, DXGI_SURF_2D_OFFSET) else {
         return E_INVALIDARG;
     };
-    let mut st = obj.state.lock().unwrap();
-    match st.acquire_lock() {
+    let access = match obj.reserve() {
+        Ok(access) => access,
+        Err(hr) => return hr,
+    };
+    match access.acquire_lock() {
         Ok((scan0, pitch, _, _)) => {
             std::ptr::write_unaligned(ppb_scanline0, scan0);
             std::ptr::write_unaligned(pl_pitch, pitch);
@@ -406,8 +510,10 @@ unsafe extern "win64" fn dxgisurf_2d_unlock2d(this: usize) -> HRESULT {
     let Some(obj) = dxgibuf_from_offset(this, DXGI_SURF_2D_OFFSET) else {
         return E_INVALIDARG;
     };
-    obj.state.lock().unwrap().release_lock();
-    S_OK
+    match obj.reserve() {
+        Ok(access) => access.release_lock(),
+        Err(hr) => hr,
+    }
 }
 
 unsafe extern "win64" fn dxgisurf_2d_get_scanline0_and_pitch(
@@ -422,8 +528,11 @@ unsafe extern "win64" fn dxgisurf_2d_get_scanline0_and_pitch(
         return E_INVALIDARG;
     };
     let st = obj.state.lock().unwrap();
-    if st.lock_count == 0 || st.locked_ptr == 0 {
+    if obj.busy.load(Ordering::Acquire) {
         return MF_E_INVALIDREQUEST;
+    }
+    if st.lock_count == 0 || st.locked_ptr == 0 {
+        return WAS_UNLOCKED;
     }
     std::ptr::write_unaligned(ppb_scanline0, st.locked_ptr as *mut u8);
     std::ptr::write_unaligned(pl_pitch, st.locked_pitch);
@@ -451,7 +560,19 @@ unsafe extern "win64" fn dxgisurf_2d_get_contiguous_length(this: usize, out: *mu
         return E_INVALIDARG;
     };
     let st = obj.state.lock().unwrap();
-    let len = st.row_bytes.saturating_mul(st.height.max(1)).max(st.max_len);
+    // IMF2DBuffer::GetContiguousLength describes ContiguousCopyTo/From.
+    // Mapping a live surface can change its pitch and Lock2DSize span, but
+    // the padding in that span never contributes to the packed image.
+    let len = if st.dxgi_surface != 0 {
+        let Some(packed) = st.row_bytes.checked_mul(st.height) else {
+            return E_INVALIDARG;
+        };
+        packed
+    } else {
+        st.row_bytes
+            .saturating_mul(st.height.max(1))
+            .max(st.max_len)
+    };
     std::ptr::write_unaligned(out, len);
     S_OK
 }
@@ -467,25 +588,33 @@ unsafe extern "win64" fn dxgisurf_2d_contiguous_copy_to(
     let Some(obj) = dxgibuf_from_offset(this, DXGI_SURF_2D_OFFSET) else {
         return E_INVALIDARG;
     };
-    let mut st = obj.state.lock().unwrap();
-    let needed = st.row_bytes.saturating_mul(st.height.max(1));
+    let access = match obj.reserve() {
+        Ok(access) => access,
+        Err(hr) => return hr,
+    };
+    let (row_bytes, height) = {
+        let st = obj.state.lock().unwrap();
+        (st.row_bytes, st.height.max(1))
+    };
+    let Some(needed) = row_bytes.checked_mul(height) else {
+        return E_INVALIDARG;
+    };
     if dest_len < needed {
         return E_INVALIDARG;
     }
-    let (scan0, pitch, _, _) = match st.acquire_lock() {
+    let (scan0, pitch, _, _) = match access.acquire_lock() {
         Ok(x) => x,
         Err(hr) => return hr,
     };
     let hr = copy_image_rows(
         dest,
-        st.row_bytes as i32,
+        row_bytes as i32,
         scan0,
         pitch,
-        st.row_bytes,
-        st.height.max(1),
+        row_bytes,
+        height,
     );
-    st.release_lock();
-    hr
+    access.finish_copy(hr)
 }
 
 unsafe extern "win64" fn dxgisurf_2d_contiguous_copy_from(
@@ -499,12 +628,21 @@ unsafe extern "win64" fn dxgisurf_2d_contiguous_copy_from(
     let Some(obj) = dxgibuf_from_offset(this, DXGI_SURF_2D_OFFSET) else {
         return E_INVALIDARG;
     };
-    let mut st = obj.state.lock().unwrap();
-    let needed = st.row_bytes.saturating_mul(st.height.max(1));
+    let access = match obj.reserve() {
+        Ok(access) => access,
+        Err(hr) => return hr,
+    };
+    let (row_bytes, height) = {
+        let st = obj.state.lock().unwrap();
+        (st.row_bytes, st.height.max(1))
+    };
+    let Some(needed) = row_bytes.checked_mul(height) else {
+        return E_INVALIDARG;
+    };
     if src_len < needed {
         return E_INVALIDARG;
     }
-    let (scan0, pitch, _, _) = match st.acquire_lock() {
+    let (scan0, pitch, _, _) = match access.acquire_lock() {
         Ok(x) => x,
         Err(hr) => return hr,
     };
@@ -512,13 +650,13 @@ unsafe extern "win64" fn dxgisurf_2d_contiguous_copy_from(
         scan0,
         pitch,
         src,
-        st.row_bytes as i32,
-        st.row_bytes,
-        st.height.max(1),
+        row_bytes as i32,
+        row_bytes,
+        height,
     );
-    st.release_lock();
+    let hr = access.finish_copy(hr);
     if hr >= 0 {
-        st.cur_len = needed;
+        obj.state.lock().unwrap().cur_len = needed;
     }
     hr
 }
@@ -541,8 +679,11 @@ unsafe extern "win64" fn dxgisurf_2d_lock2d_size(
     let Some(obj) = dxgibuf_from_offset(this, DXGI_SURF_2D_OFFSET) else {
         return E_INVALIDARG;
     };
-    let mut st = obj.state.lock().unwrap();
-    match st.acquire_lock() {
+    let access = match obj.reserve() {
+        Ok(access) => access,
+        Err(hr) => return hr,
+    };
+    match access.acquire_lock() {
         Ok((scan0, pitch, base, max_len)) => {
             std::ptr::write_unaligned(ppb_scanline0, scan0);
             std::ptr::write_unaligned(pl_pitch, pitch);
@@ -564,35 +705,20 @@ unsafe extern "win64" fn dxgisurf_2d_copy2d_to(this: usize, dest_2d: *mut c_void
     let Some(obj) = dxgibuf_from_offset(this, DXGI_SURF_2D_OFFSET) else {
         return E_INVALIDARG;
     };
-    let mut st = obj.state.lock().unwrap();
-    let (src_scan0, src_pitch, _, _) = match st.acquire_lock() {
+    let access = match obj.reserve() {
+        Ok(access) => access,
+        Err(hr) => return hr,
+    };
+    let (src_scan0, src_pitch, _, _) = match access.acquire_lock() {
         Ok(x) => x,
         Err(hr) => return hr,
     };
-    let dvt = std::ptr::read_unaligned(dest_2d as *const *const usize);
-    let lock2d: unsafe extern "win64" fn(*mut c_void, *mut *mut u8, *mut i32) -> HRESULT =
-        std::mem::transmute(std::ptr::read_unaligned(dvt.add(3)));
-    let unlock2d: unsafe extern "win64" fn(*mut c_void) -> HRESULT =
-        std::mem::transmute(std::ptr::read_unaligned(dvt.add(4)));
-    let mut dst_scan0 = std::ptr::null_mut();
-    let mut dst_pitch = 0i32;
-    let lhr = lock2d(dest_2d, &mut dst_scan0, &mut dst_pitch);
-    let hr = if lhr < 0 {
-        lhr
-    } else {
-        let chr = copy_image_rows(
-            dst_scan0,
-            dst_pitch,
-            src_scan0,
-            src_pitch,
-            st.row_bytes,
-            st.height.max(1),
-        );
-        let _ = unlock2d(dest_2d);
-        chr
+    let (row_bytes, height) = {
+        let st = obj.state.lock().unwrap();
+        (st.row_bytes, st.height.max(1))
     };
-    st.release_lock();
-    hr
+    let hr = copy_to_2d_destination(dest_2d, src_scan0, src_pitch, row_bytes, height);
+    access.finish_copy(hr)
 }
 
 // Secondary IMFDXGIBuffer slots (0..6)
@@ -637,17 +763,7 @@ unsafe extern "win64" fn dxgisurf_get_resource(
     ) else {
         return E_INVALIDARG;
     };
-    let res = {
-        let st = obj.state.lock().unwrap();
-        if st.resource == 0 {
-            return E_FAIL;
-        }
-        com_call_add_ref(st.resource as *mut c_void);
-        st.resource as *mut c_void
-    };
-    let hr = com_call_qi(res, &iid, ppv);
-    com_call_release(res);
-    hr
+    obj.query_resource(&iid, ppv, true)
 }
 
 unsafe extern "win64" fn dxgisurf_get_subresource_index(this: usize, out: *mut u32) -> HRESULT {
@@ -678,19 +794,12 @@ unsafe extern "win64" fn dxgisurf_get_unknown(
     ) else {
         return E_INVALIDARG;
     };
-    let unk = {
-        let st = obj.state.lock().unwrap();
-        match st.unknowns.get(&k).copied() {
-            Some(p) if p != 0 => {
-                com_call_add_ref(p as *mut c_void);
-                p as *mut c_void
-            }
-            _ => return MF_E_NOT_FOUND,
-        }
+    // Keep the original alive if a reentrant QI clears this key.
+    let value = obj.state.lock().unwrap().unknowns.get(&k).cloned();
+    let Some(unk) = value else {
+        return MF_E_NOT_FOUND;
     };
-    let hr = com_call_qi(unk, &iid, ppv);
-    com_call_release(unk);
-    hr
+    com_call_qi(unk.as_ptr(), &iid, ppv)
 }
 
 unsafe extern "win64" fn dxgisurf_set_unknown(
@@ -704,22 +813,21 @@ unsafe extern "win64" fn dxgisurf_set_unknown(
     ) else {
         return E_INVALIDARG;
     };
-    if !p_unk.is_null() {
-        com_call_add_ref(p_unk);
-    }
+    let value = ComPtr::retain(p_unk).map(Arc::new);
     let old = {
         let mut st = obj.state.lock().unwrap();
-        if p_unk.is_null() {
-            st.unknowns.remove(&k)
-        } else {
-            st.unknowns.insert(k, p_unk as usize)
+        // Wine 12.0-rc2 dlls/mfplat/tests/mfplat.c verifies that an
+        // existing D3D11 association must be cleared before replacement.
+        if st.dxgi_surface != 0 && value.is_some() && st.unknowns.contains_key(&k) {
+            drop(st);
+            return 0x8007_1392u32 as HRESULT; // HRESULT_FROM_WIN32(ERROR_OBJECT_ALREADY_EXISTS)
+        }
+        match value {
+            Some(value) => st.unknowns.insert(k, value),
+            None => st.unknowns.remove(&k),
         }
     };
-    if let Some(prev) = old {
-        if prev != 0 {
-            com_call_release(prev as *mut c_void);
-        }
-    }
+    drop(old);
     S_OK
 }
 
@@ -821,17 +929,7 @@ unsafe extern "win64" fn dxgisurf_get_service(
     if svc != MR_BUFFER_SERVICE {
         return MF_E_UNSUPPORTED_SERVICE;
     }
-    let res = {
-        let st = obj.state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.resource == 0 {
-            return E_FAIL;
-        }
-        com_call_add_ref(st.resource as *mut c_void);
-        st.resource as *mut c_void
-    };
-    let hr = com_call_qi(res, &iid, ppv);
-    com_call_release(res);
-    hr
+    obj.query_resource(&iid, ppv, false)
 }
 
 fn dxgisurf_service_vtable() -> &'static [usize; 4] {
@@ -876,15 +974,21 @@ pub(super) unsafe fn create_dxgi_surface_buffer(
     let _ = com_call_qi(punk_surface, &crate::d3d11::types::IID_IDXGISurface, &mut dxgi_surf);
 
     let (height, row_bytes, max_len) = if !dxgi_surf.is_null() {
-        if let Some(d) = dxgi_surface_get_desc(dxgi_surf) {
-            let fi = d3d12_metal::format::info(d.format);
-            let bpp = if fi.bytes > 0 { fi.bytes as u32 } else { 4 };
-            let rb = d.width.saturating_mul(bpp);
-            let total = rb.saturating_mul(d.height.max(1));
-            (d.height.max(1), rb, total)
-        } else {
-            (1, 0, 0)
-        }
+        let d = match dxgi_surface_get_desc(dxgi_surf) {
+            Ok(desc) => desc,
+            Err(hr) => {
+                // The resource and surface each own a QI reference, even
+                // when the two queries returned the same interface pointer.
+                com_call_release(dxgi_surf);
+                com_call_release(queried);
+                return hr;
+            }
+        };
+        let fi = d3d12_metal::format::info(d.format);
+        let bpp = if fi.bytes > 0 { fi.bytes as u32 } else { 4 };
+        let rb = d.width.saturating_mul(bpp);
+        let total = rb.saturating_mul(d.height.max(1));
+        (d.height.max(1), rb, total)
     } else if let Some(d3d_res) = crate::d3d12::resource::from_ptr(queried) {
         let w = d3d_res.r.desc.Width.min(u32::MAX as u64) as u32;
         let h = d3d_res.r.desc.Height.max(1);
@@ -899,6 +1003,7 @@ pub(super) unsafe fn create_dxgi_surface_buffer(
         vtbl_dxgi: dxgisurf_dxgi_vtable().as_ptr(),
         vtbl_service: dxgisurf_service_vtable().as_ptr(),
         refs: AtomicU32::new(1),
+        busy: AtomicBool::new(false),
         state: Mutex::new(DxgiSurfBufState {
             resource: queried as usize,
             dxgi_surface: dxgi_surf as usize,

@@ -80,11 +80,11 @@ fn device(g: Handle) -> R<Matrix> {
         return Ok(MATRIX_IDENTITY);
     }
     let g = get_graphics(g).ok_or(STATUS_INVALID_PARAMETER)?;
-    let transform = g
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .device_transform();
-    Ok(transform)
+    let g = g.lock().unwrap_or_else(|e| e.into_inner());
+    if g.dc.is_some() {
+        return Err(STATUS_OBJECT_BUSY);
+    }
+    Ok(g.device_transform())
 }
 fn round(x: f32) -> i32 {
     (x + 0.5).floor() as i32
@@ -325,6 +325,33 @@ pub unsafe extern "win64" fn GdipSetInfinite(h: Handle) -> GpStatus {
 pub unsafe extern "win64" fn GdipSetEmpty(h: Handle) -> GpStatus {
     replace(h, from_scans(RegionData::empty()))
 }
+
+/// Measured ranges can span thousands of lines. Build a balanced union and
+/// publish once, instead of copying every earlier line into each new region.
+pub(super) fn replace_ranges(h: Handle, rects: &[GpRectF]) -> GpStatus {
+    fn union(rects: &[GpRectF]) -> R<Region> {
+        match rects {
+            [] => Ok(from_scans(RegionData::empty())),
+            [rect] => Ok(Region::Rect(*rect)),
+            _ => {
+                let (left, right) = rects.split_at(rects.len() / 2);
+                data::join(union(left)?, union(right)?, 2)
+            }
+        }
+    }
+    if let Err(status) = snapshot(h) {
+        return status;
+    }
+    if rects.iter().any(|r| {
+        ![r.x, r.y, r.width, r.height, r.x + r.width, r.y + r.height]
+            .into_iter()
+            .all(f32::is_finite)
+    }) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    union(rects).map_or_else(|status| status, |r| replace(h, r))
+}
+
 pub unsafe extern "win64" fn GdipCombineRegionRegion(
     h: Handle,
     other: Handle,
@@ -601,7 +628,13 @@ pub unsafe extern "win64" fn GdipSetClipGraphics(h: Handle, source: Handle, mode
     let Some(other) = get_graphics(source) else {
         return STATUS_INVALID_PARAMETER;
     };
-    let clip = other.lock().unwrap_or_else(|e| e.into_inner()).clip.clone();
+    let clip = {
+        let src = other.lock().unwrap_or_else(|e| e.into_inner());
+        if src.dc.is_some() {
+            return STATUS_OBJECT_BUSY;
+        }
+        src.clip.clone()
+    };
     clip_with(h, clip.map_or(Region::Infinite, Region::Scans), mode, true)
 }
 pub(super) unsafe extern "win64" fn gdip_set_clip_rect(
@@ -751,13 +784,9 @@ pub unsafe extern "win64" fn GdipIsVisibleRectI(
 }
 
 pub unsafe extern "win64" fn GdipFillRegion(h: Handle, brush: Handle, region: Handle) -> GpStatus {
-    let Some(color) = brushes()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&(brush as usize))
-        .map(|b| b.color)
-    else {
-        return STATUS_INVALID_PARAMETER;
+    let brush = match snapshot_brush(brush) {
+        Ok(brush) => brush,
+        Err(status) => return status,
     };
     let Ok(shape) = snapshot(region) else {
         return STATUS_INVALID_PARAMETER;
@@ -772,10 +801,27 @@ pub unsafe extern "win64" fn GdipFillRegion(h: Handle, brush: Handle, region: Ha
         let Some(visible) = RegionData::intersect(&clip, &r) else {
             return STATUS_OUT_OF_MEMORY;
         };
+        let Some(target) = g.target.raster() else {
+            // Region scans are already in device coordinates. Encode all
+            // rectangles as a single alternate-fill path, so the destination
+            // sees either the complete record or a failure.
+            let mut path = geometry::PathData::new(0);
+            for rc in visible.rects {
+                let status = path.add_rect(rectf(rc));
+                if status != STATUS_OK {
+                    return status;
+                }
+            }
+            return recording::fill_path(g, &brush, &path).map_or_else(|s| s, |_| STATUS_OK);
+        };
+        let sampler = match brush.sampler(g) {
+            Ok(sampler) => sampler,
+            Err(status) => return status,
+        };
         let replace = g.compositing_mode == 1;
-        let mut img = match &g.target {
-            GraphicsTarget::Image(entry) => Some(entry.lock().unwrap_or_else(|e| e.into_inner())),
-            GraphicsTarget::Hdc(_) => None,
+        let mut img = match target {
+            RasterTarget::Image(entry) => Some(entry.lock().unwrap_or_else(|e| e.into_inner())),
+            RasterTarget::Hdc(_) => None,
         };
         if img.as_ref().is_some_and(|i| i.lock_state.is_some()) {
             return STATUS_OBJECT_BUSY;
@@ -783,6 +829,7 @@ pub unsafe extern "win64" fn GdipFillRegion(h: Handle, brush: Handle, region: Ha
         for rc in visible.rects {
             for y in rc.top..rc.bottom {
                 for x in rc.left..rc.right {
+                    let color = sampler.at(x, y);
                     if let Some(img) = img.as_mut() {
                         let c = if replace {
                             color

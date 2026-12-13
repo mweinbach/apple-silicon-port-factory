@@ -2,12 +2,13 @@
 
 use crate::handles::HandleTable;
 use crate::misc::crypt32::{self, PeerCertVerifyResult};
+use crate::misc::schannel::{SecPkgInfo, SCHANNEL_PACKAGES, UNISP_NAME_A};
 use crate::net_tls::{self, SelectiveCertVerifier, TlsVerifyPolicy};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use rustls::{ClientConfig, ClientConnection, Connection, ProtocolVersion, ServerConfig, ServerConnection};
 use std::ffi::c_void;
 use std::io::{Read, Write};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 // ---------------------------------------------------------------------------
 // SSPI / Schannel constants (exact Windows SDK sspi.h / schannel.h / winerror.h)
@@ -355,28 +356,6 @@ pub(super) struct SecPkgContextSessionInfo {
     pub(super) dw_flags: u32,
     pub(super) cb_session_id: u32,
     pub(super) rgb_session_id: [u8; 32],
-}
-
-#[repr(C)]
-#[allow(dead_code)]
-struct SecPkgInfoA {
-    f_capabilities: u32,
-    w_version: u16,
-    w_rpcid: u16,
-    cb_max_token: u32,
-    name: *const u8,
-    comment: *const u8,
-}
-
-#[repr(C)]
-#[allow(dead_code)]
-struct SecPkgInfoW {
-    f_capabilities: u32,
-    w_version: u16,
-    w_rpcid: u16,
-    cb_max_token: u32,
-    name: *const u16,
-    comment: *const u16,
 }
 
 // ---------------------------------------------------------------------------
@@ -2752,7 +2731,7 @@ const SUPPORTED_SCHANNEL_ALGS: &[u32] = &[
     CALG_ECDSA,
 ];
 
-fn cipher_suite_metadata(
+pub(crate) fn cipher_suite_metadata(
     suite: Option<rustls::CipherSuite>,
 ) -> (
     u32,
@@ -3671,6 +3650,83 @@ pub(super) unsafe fn query_credentials_attributes_impl(
     }
 }
 
+// Package buffer layout adapted from Wine 12.0-rc2
+// dlls/secur32/{secur32.c,wrapper.c}. Copyright (C) 2004 Juan Lang
+// (LGPL-2.1-or-later).
+unsafe fn allocate_package_info(
+    packages: &[(&str, &str)],
+    pp_package_info: *mut *mut c_void,
+    wide: bool,
+) -> i32 {
+    // Only the fixed ASCII package table (or one of its entries)
+    // reaches here. No guest lengths participate in the allocation.
+    let headers = packages.len() * std::mem::size_of::<SecPkgInfo>();
+    let units: usize = packages.iter().map(|(n, c)| n.len() + c.len() + 2).sum();
+    let stride = if wide { 2 } else { 1 };
+    let buf = crate::heap::alloc(headers + units * stride, true);
+    if buf.is_null() {
+        pp_package_info.write_unaligned(buf);
+        return SEC_E_INSUFFICIENT_MEMORY;
+    }
+
+    // A single FreeContextBuffer releases both the array and all strings.
+    let mut next = buf.cast::<u8>().add(headers);
+    let mut append = |text: &str| {
+        debug_assert!(text.is_ascii());
+        let start = next;
+        for byte in text.bytes().chain([0]) {
+            if wide {
+                next.cast::<u16>().write_unaligned(u16::from(byte));
+            } else {
+                next.write(byte);
+            }
+            next = next.add(stride);
+        }
+        start as usize
+    };
+    for (index, &(name, comment)) in packages.iter().enumerate() {
+        let info = SecPkgInfo::schannel(append(name), append(comment));
+        buf.cast::<SecPkgInfo>().add(index).write_unaligned(info);
+    }
+    pp_package_info.write_unaligned(buf);
+    SEC_E_OK
+}
+
+pub(super) unsafe fn enumerate_security_packages_impl(
+    pc_packages: *mut u32,
+    pp_package_info: *mut *mut c_void,
+    wide: bool,
+) -> i32 {
+    if pc_packages.is_null() || pp_package_info.is_null() {
+        return SEC_E_INVALID_TOKEN;
+    }
+    pc_packages.write_unaligned(0);
+    let status = allocate_package_info(&SCHANNEL_PACKAGES, pp_package_info, wide);
+    if status == SEC_E_OK {
+        pc_packages.write_unaligned(SCHANNEL_PACKAGES.len() as u32);
+    }
+    status
+}
+
+unsafe fn query_security_package_info(
+    name: &str,
+    pp_package_info: *mut *mut c_void,
+    wide: bool,
+) -> i32 {
+    if !is_schannel_package(name) {
+        return SEC_E_SECPKG_NOT_FOUND;
+    }
+    let name = name.trim();
+    let package = if name.eq_ignore_ascii_case(UNISP_NAME_A)
+        || name.eq_ignore_ascii_case("Unified Security Protocol Provider")
+    {
+        &SCHANNEL_PACKAGES[0]
+    } else {
+        &SCHANNEL_PACKAGES[1]
+    };
+    allocate_package_info(std::slice::from_ref(package), pp_package_info, wide)
+}
+
 pub(super) unsafe fn query_security_package_info_a_impl(
     psz_package_name: *const u8,
     pp_package_info: *mut *mut c_void,
@@ -3679,28 +3735,7 @@ pub(super) unsafe fn query_security_package_info_a_impl(
         return SEC_E_SECPKG_NOT_FOUND;
     }
     let name = crate::strings::from_ansi(psz_package_name);
-    if !is_schannel_package(&name) {
-        return SEC_E_SECPKG_NOT_FOUND;
-    }
-    static PKG_NAME_A: &[u8] = b"Schannel\0";
-    static PKG_COMMENT_A: &[u8] = b"Schannel Security Package\0";
-    let mem = crate::heap::alloc(std::mem::size_of::<SecPkgInfoA>(), true) as *mut SecPkgInfoA;
-    if mem.is_null() {
-        return SEC_E_INSUFFICIENT_MEMORY;
-    }
-    std::ptr::write_unaligned(
-        mem,
-        SecPkgInfoA {
-            f_capabilities: 0x0001_07B3, // INTEGRITY | PRIVACY | CONNECTION | STREAM | MUTUAL_AUTH
-            w_version: 1,
-            w_rpcid: 14,
-            cb_max_token: STREAM_MAX_MESSAGE,
-            name: PKG_NAME_A.as_ptr(),
-            comment: PKG_COMMENT_A.as_ptr(),
-        },
-    );
-    std::ptr::write_unaligned(pp_package_info, mem as *mut c_void);
-    SEC_E_OK
+    query_security_package_info(&name, pp_package_info, false)
 }
 
 pub(super) unsafe fn query_security_package_info_w_impl(
@@ -3711,30 +3746,7 @@ pub(super) unsafe fn query_security_package_info_w_impl(
         return SEC_E_SECPKG_NOT_FOUND;
     }
     let name = crate::strings::from_wide(psz_package_name);
-    if !is_schannel_package(&name) {
-        return SEC_E_SECPKG_NOT_FOUND;
-    }
-    static PKG_NAME_W: OnceLock<Vec<u16>> = OnceLock::new();
-    static PKG_COMMENT_W: OnceLock<Vec<u16>> = OnceLock::new();
-    let nw = PKG_NAME_W.get_or_init(|| "Schannel\0".encode_utf16().collect());
-    let cw = PKG_COMMENT_W.get_or_init(|| "Schannel Security Package\0".encode_utf16().collect());
-    let mem = crate::heap::alloc(std::mem::size_of::<SecPkgInfoW>(), true) as *mut SecPkgInfoW;
-    if mem.is_null() {
-        return SEC_E_INSUFFICIENT_MEMORY;
-    }
-    std::ptr::write_unaligned(
-        mem,
-        SecPkgInfoW {
-            f_capabilities: 0x0001_07B3,
-            w_version: 1,
-            w_rpcid: 14,
-            cb_max_token: STREAM_MAX_MESSAGE,
-            name: nw.as_ptr(),
-            comment: cw.as_ptr(),
-        },
-    );
-    std::ptr::write_unaligned(pp_package_info, mem as *mut c_void);
-    SEC_E_OK
+    query_security_package_info(&name, pp_package_info, true)
 }
 
 fn parse_der_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {

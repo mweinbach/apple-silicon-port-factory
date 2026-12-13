@@ -1454,25 +1454,75 @@ pub fn encode_png(
                 buf.extend_from_slice(row);
             }
             (8u8, 0u8, buf, false)
-        } else if *pixel_format == GUID_WICPixelFormat8bppIndexed {
-            let mut buf = Vec::with_capacity(h * (1 + w));
+        } else if let Some(desc) =
+            pixel_format_desc(pixel_format).filter(|d| d.is_indexed && matches!(d.bpp, 1 | 2 | 4 | 8))
+        {
+            // Wine 12.0-rc2 dlls/windowscodecs/libpng.c, copyright (C)
+            // 2016 Dmitry Timoshkov, 2020 Esme Povirk (LGPL-2.1-or-later).
+            // WIC and PNG both pack the leftmost index into the high bits.
+            if width > MAX_IMAGE_DIM || height > MAX_IMAGE_DIM {
+                return Err(WINCODEC_ERR_IMAGESIZEOUTOFRANGE);
+            }
+            let depth = desc.bpp as usize;
+            let packed = packed_row_bytes(width, desc.bpp).ok_or(E_INVALIDARG)? as usize;
+            let required = (h - 1)
+                .checked_mul(src_stride)
+                .and_then(|n| n.checked_add(packed))
+                .ok_or(E_INVALIDARG)?;
+            if src_stride < packed || required > pixels.len() {
+                return Err(E_INVALIDARG);
+            }
+            if palette.is_empty() {
+                return Err(WINCODEC_ERR_PALETTEUNAVAILABLE);
+            }
+            let mut buf = Vec::new();
+            buf.try_reserve_exact(checked_image_buf_len(packed + 1, h)?)
+                .map_err(|_| E_OUTOFMEMORY)?;
+            let mask = (1usize << depth) - 1;
             for y in 0..h {
-                buf.push(0);
-                let row = pixels.get(y * src_stride..y * src_stride + w).ok_or(E_INVALIDARG)?;
+                let start = y * src_stride;
+                let row = &pixels[start..start + packed];
+                if palette.len() <= mask && (0..w).any(|x| {
+                    let bit = x * depth;
+                    let index = usize::from(row[bit / 8] >> (8 - depth - bit % 8)) & mask;
+                    index >= palette.len()
+                }) {
+                    return Err(WINCODEC_ERR_BADIMAGE);
+                }
+                buf.push(0); // no PNG filter
                 buf.extend_from_slice(row);
             }
-            (8u8, 3u8, buf, true)
-        } else if *pixel_format == GUID_WICPixelFormat64bppRGBA {
-            let mut buf = Vec::with_capacity(h * (1 + w * 8));
+            (depth as u8, 3u8, buf, true)
+        } else if *pixel_format == GUID_WICPixelFormat48bppRGB
+            || *pixel_format == GUID_WICPixelFormat64bppRGBA
+        {
+            // Wine 12.0-rc2 dlls/windowscodecs/libpng.c, copyright 2016
+            // Dmitry Timoshkov, 2020 Esme Povirk (LGPL-2.1-or-later).
+            // WIC channels are little-endian WORDs. PNG stores the same
+            // samples in network order, without final-row padding.
+            if width > MAX_IMAGE_DIM || height > MAX_IMAGE_DIM {
+                return Err(WINCODEC_ERR_IMAGESIZEOUTOFRANGE);
+            }
+            let alpha = *pixel_format == GUID_WICPixelFormat64bppRGBA;
+            let packed = w * if alpha { 8 } else { 6 };
+            let required = (h - 1)
+                .checked_mul(src_stride)
+                .and_then(|n| n.checked_add(packed))
+                .ok_or(E_INVALIDARG)?;
+            if src_stride < packed || pixels.len() < required {
+                return Err(E_INVALIDARG);
+            }
+            let mut buf = Vec::new();
+            buf.try_reserve_exact(checked_image_buf_len(packed + 1, h)?)
+                .map_err(|_| E_OUTOFMEMORY)?;
             for y in 0..h {
                 buf.push(0);
-                let row = pixels.get(y * src_stride..y * src_stride + w * 8).ok_or(E_INVALIDARG)?;
-                for pair in row.chunks_exact(2) {
-                    buf.push(pair[1]);
-                    buf.push(pair[0]);
+                let start = y * src_stride;
+                for pair in pixels[start..start + packed].chunks_exact(2) {
+                    buf.extend_from_slice(&[pair[1], pair[0]]);
                 }
             }
-            (16u8, 6u8, buf, false)
+            (16u8, if alpha { 6u8 } else { 2u8 }, buf, false)
         } else {
             return Err(WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT);
         };
@@ -1492,24 +1542,19 @@ pub fn encode_png(
     push_png_chunk(&mut out, b"IHDR", &ihdr);
 
     if emit_plte {
-        let mut plte_bytes = Vec::with_capacity(palette.len().max(1) * 3);
-        let mut trns_bytes = Vec::new();
-        let mut any_alpha = false;
-        let count = if palette.is_empty() { 256 } else { palette.len().min(256) };
-        for i in 0..count {
-            let c = palette.get(i).copied().unwrap_or(0xFF00_0000);
-            plte_bytes.push(((c >> 16) & 0xFF) as u8);
-            plte_bytes.push(((c >> 8) & 0xFF) as u8);
-            plte_bytes.push((c & 0xFF) as u8);
-            let a = ((c >> 24) & 0xFF) as u8;
-            trns_bytes.push(a);
-            if a != 0xFF {
-                any_alpha = true;
-            }
+        // PLTE may contain at most 2^depth entries. Trailing opaque entries
+        // are implicit in tRNS, including when every entry is opaque.
+        let colors = &palette[..palette.len().min(1 << bit_depth)];
+        let mut plte = Vec::with_capacity(colors.len() * 3);
+        let mut alpha = Vec::with_capacity(colors.len());
+        for &color in colors {
+            let [a, r, g, b] = color.to_be_bytes();
+            plte.extend_from_slice(&[r, g, b]);
+            alpha.push(a);
         }
-        push_png_chunk(&mut out, b"PLTE", &plte_bytes);
-        if any_alpha {
-            push_png_chunk(&mut out, b"tRNS", &trns_bytes);
+        push_png_chunk(&mut out, b"PLTE", &plte);
+        if let Some(last) = alpha.iter().rposition(|a| *a != 0xff) {
+            push_png_chunk(&mut out, b"tRNS", &alpha[..=last]);
         }
     }
 
@@ -1530,84 +1575,52 @@ pub fn encode_png(
 // Pure-Rust ICO Decoder (Multi-Frame DIB + Embedded PNG)
 // ============================================================================
 
+// The ICO directory is shared by WIC and the lazy GDI+ frame selector.
+// Alpha and AND mask handling follows Wine 12.0-rc2 dlls/windowscodecs/icoformat.c,
+// copyright 2009 Vincent Povirk for CodeWeavers, LGPL-2.1-or-later.
+fn icon_directory(data: &[u8]) -> Result<&[u8], HRESULT> {
+    let count = rd_u16_le(data, 4).ok_or(WINCODEC_ERR_BADHEADER)? as usize;
+    if rd_u16_le(data, 0) != Some(0) || !matches!(rd_u16_le(data, 2), Some(1 | 2)) || count == 0 {
+        return Err(WINCODEC_ERR_BADHEADER);
+    }
+    data.get(6..6 + count * 16).ok_or(WINCODEC_ERR_BADHEADER)
+}
+
+fn icon_payload<'a>(data: &'a [u8], directory: &[u8], index: usize) -> Result<&'a [u8], HRESULT> {
+    let entry = directory.chunks_exact(16).nth(index).ok_or(WINCODEC_ERR_FRAMEMISSING)?;
+    let len = rd_u32_le(entry, 8).ok_or(WINCODEC_ERR_BADHEADER)? as usize;
+    let start = rd_u32_le(entry, 12).ok_or(WINCODEC_ERR_BADHEADER)? as usize;
+    if start < 6 + directory.len() || len == 0 || len > MAX_STREAM_BYTES {
+        return Err(WINCODEC_ERR_BADSTREAMDATA);
+    }
+    let end = start.checked_add(len).ok_or(WINCODEC_ERR_BADSTREAMDATA)?;
+    data.get(start..end).ok_or(WINCODEC_ERR_BADSTREAMDATA)
+}
+
+/// GDI+ loads a selected resolution on demand. Never expand all ICO frames
+/// or retain references into the caller's stream for this operation.
+pub fn decode_ico_frame(data: &[u8], index: u32) -> Result<(DecodedFrame, u32), HRESULT> {
+    let dir = icon_directory(data)?;
+    let frame = decode_icon_payload(icon_payload(data, dir, index as usize)?)?;
+    Ok((frame, (dir.len() / 16) as u32))
+}
+
 pub fn decode_ico(data: &[u8]) -> Result<DecodedImage, HRESULT> {
-    if data.len() < 6 {
-        return Err(WINCODEC_ERR_BADHEADER);
-    }
-    let reserved = rd_u16_le(data, 0).unwrap_or(1);
-    let icon_type = rd_u16_le(data, 2).unwrap_or(0);
-    let count = rd_u16_le(data, 4).unwrap_or(0) as usize;
-    if reserved != 0 || (icon_type != 1 && icon_type != 2) || count == 0 {
-        return Err(WINCODEC_ERR_BADHEADER);
-    }
-    let dir_end = 6usize.checked_add(count * 16).ok_or(WINCODEC_ERR_BADHEADER)?;
-    if dir_end > data.len() {
-        return Err(WINCODEC_ERR_BADHEADER);
-    }
-
-    let mut frames = Vec::with_capacity(count);
+    let dir = icon_directory(data)?;
+    let count = dir.len() / 16;
+    let mut frames = Vec::new();
+    frames.try_reserve_exact(count).map_err(|_| E_OUTOFMEMORY)?;
+    // An ICO can reference the same compressed payload many times. Bound
+    // the sum of retained frames as well as each decoder's working buffer.
+    let mut remaining = MAX_IMAGE_BYTES;
     for i in 0..count {
-        let entry_off = 6 + i * 16;
-        let size = rd_u32_le(data, entry_off + 8).ok_or(WINCODEC_ERR_BADHEADER)? as usize;
-        let offset = rd_u32_le(data, entry_off + 12).ok_or(WINCODEC_ERR_BADHEADER)? as usize;
-        let end = offset.checked_add(size).ok_or(WINCODEC_ERR_BADSTREAMDATA)?;
-        if end > data.len() || size == 0 {
-            return Err(WINCODEC_ERR_BADSTREAMDATA);
-        }
-        let slice = &data[offset..end];
-
-        if slice.len() >= 8 && slice[..8] == PNG_SIGNATURE {
-            let png = decode_png(slice)?;
-            if let Some(f) = png.frames.into_iter().next() {
-                let bgra = frame_to_bgra32(&f)?;
-                frames.push(bgra);
-            }
-        } else {
-            let (dib_frame, mask_info) = decode_dib_internal(slice, None, true)?;
-            let orig_bpp = dib_frame.bpp;
-            let mut bgra = frame_to_bgra32(&dib_frame)?;
-            let mut has_alpha = orig_bpp == 32
-                && bgra.pixels.chunks_exact(4).any(|px| px[3] != 0);
-            if orig_bpp == 32 && !has_alpha {
-                for px in bgra.pixels.chunks_exact_mut(4) {
-                    px[3] = 0xFF;
-                }
-            }
-            if !has_alpha {
-                let and_row = aligned_stride(bgra.width, 1).unwrap_or(0) as usize;
-                let and_bytes = and_row * bgra.height as usize;
-                if mask_info.and_mask_offset + and_bytes <= slice.len() {
-                    let and_data = &slice[mask_info.and_mask_offset..mask_info.and_mask_offset + and_bytes];
-                    let h = bgra.height as usize;
-                    let w = bgra.width as usize;
-                    let stride = bgra.stride as usize;
-                    for y in 0..h {
-                        let mask_y = if mask_info.top_down { y } else { h - 1 - y };
-                        for x in 0..w {
-                            let bit = (and_data[mask_y * and_row + x / 8] >> (7 - (x % 8))) & 1;
-                            let o = y * stride + x * 4;
-                            if bit != 0 {
-                                bgra.pixels[o] = 0;
-                                bgra.pixels[o + 1] = 0;
-                                bgra.pixels[o + 2] = 0;
-                                bgra.pixels[o + 3] = 0;
-                            } else {
-                                bgra.pixels[o + 3] = 0xFF;
-                            }
-                        }
-                    }
-                    has_alpha = true;
-                }
-            }
-            let _ = has_alpha;
-            frames.push(bgra);
-        }
+        let frame = decode_icon_payload(icon_payload(data, dir, i)?)?;
+        remaining = remaining
+            .checked_sub(frame.pixels.len())
+            .and_then(|n| n.checked_sub(frame.icc_profile.as_ref().map_or(0, Vec::len)))
+            .ok_or(WINCODEC_ERR_IMAGESIZEOUTOFRANGE)?;
+        frames.push(frame);
     }
-
-    if frames.is_empty() {
-        return Err(WINCODEC_ERR_BADIMAGE);
-    }
-
     Ok(DecodedImage {
         container_format: GUID_ContainerFormatIco,
         decoder_clsid: CLSID_WICIcoDecoder,
@@ -1616,14 +1629,53 @@ pub fn decode_ico(data: &[u8]) -> Result<DecodedImage, HRESULT> {
     })
 }
 
-fn frame_to_bgra32(frame: &DecodedFrame) -> Result<DecodedFrame, HRESULT> {
+fn decode_icon_payload(data: &[u8]) -> Result<DecodedFrame, HRESULT> {
+    if data.starts_with(&PNG_SIGNATURE) {
+        let frame = decode_png(data)?.frames.into_iter().next().ok_or(WINCODEC_ERR_BADIMAGE)?;
+        return frame_to_bgra32(frame);
+    }
+    let (dib, mask) = decode_dib_internal(data, None, true)?;
+    let alpha_plane = dib.bpp == 32;
+    let mut bgra = frame_to_bgra32(dib)?;
+    if alpha_plane && bgra.pixels.chunks_exact(4).any(|px| px[3] != 0) {
+        return Ok(bgra);
+    }
+    if alpha_plane {
+        // A zero alpha plane means unused high bytes in a legacy color DIB.
+        for px in bgra.pixels.chunks_exact_mut(4) {
+            px[3] = 0xff;
+        }
+    }
+
+    let row = aligned_stride(bgra.width, 1).ok_or(WINCODEC_ERR_BADIMAGE)? as usize;
+    let height = bgra.height as usize;
+    let len = checked_image_buf_len(row, height)?;
+    let Some(bits) = data.get(mask.and_mask_offset..).and_then(|rest| rest.get(..len)) else {
+        // Windows also accepts icons without a separate, complete AND mask.
+        return Ok(bgra);
+    };
+    for (y, pixels) in bgra.pixels.chunks_exact_mut(bgra.stride as usize).enumerate() {
+        let mask_y = if mask.top_down { y } else { height - 1 - y };
+        let mask_row = &bits[mask_y * row..(mask_y + 1) * row];
+        for (x, color) in pixels.chunks_exact_mut(4).take(bgra.width as usize).enumerate() {
+            if mask_row[x / 8] & (0x80 >> (x % 8)) != 0 {
+                color.fill(0);
+            } else {
+                color[3] = 0xff;
+            }
+        }
+    }
+    Ok(bgra)
+}
+
+fn frame_to_bgra32(frame: DecodedFrame) -> Result<DecodedFrame, HRESULT> {
     if frame.pixel_format == GUID_WICPixelFormat32bppBGRA {
-        return Ok(frame.clone());
+        return Ok(frame);
     }
     let w = frame.width;
     let h = frame.height;
     let dst_stride = w.checked_mul(4).ok_or(E_INVALIDARG)?;
-    let mut dst = vec![0u8; (dst_stride as usize) * (h as usize)];
+    let mut dst = vec![0u8; checked_image_buf_len(dst_stride as usize, h as usize)?];
     super::convert::convert_buffer(
         &frame.pixel_format,
         &frame.pixels,
@@ -1647,7 +1699,7 @@ fn frame_to_bgra32(frame: &DecodedFrame) -> Result<DecodedFrame, HRESULT> {
         dpi_y: frame.dpi_y,
         pixels: dst,
         palette: Vec::new(),
-        icc_profile: frame.icc_profile.clone(),
+        icc_profile: frame.icc_profile,
         dds_meta: None,
     })
 }
@@ -2712,4 +2764,83 @@ pub fn encode_jpeg(
     pixels: &[u8],
 ) -> Result<Vec<u8>, HRESULT> {
     platform_imageio::encode_jpeg(width, height, pixel_format, stride, pixels)
+}
+
+#[cfg(test)]
+mod indexed_png_tests {
+    use super::*;
+
+    #[test]
+    fn png_word_samples_survive_padding_and_reject_incomplete_rows() {
+        for (format, packed, kind) in [
+            (GUID_WICPixelFormat48bppRGB, 6usize, 2),
+            (GUID_WICPixelFormat64bppRGBA, 8, 6),
+        ] {
+            let stride = packed + 2;
+            let source = [
+                0xabu8, 0x12, 0xcd, 0x34, 0xef, 0x56, 0x78, 0x90,
+                0xfe, 0xed, 0x89, 0xab, 0x67, 0x45, 0x01, 0x23, 0x40, 0x30,
+            ];
+            let bytes = &source[..packed + stride];
+            let encode = |step, src: &[u8]| encode_png(1, 2, &format, step, src, &[], 72., 120.);
+            assert_eq!(encode((packed - 1) as u32, bytes), Err(E_INVALIDARG));
+            assert_eq!(encode(stride as u32, &bytes[..bytes.len() - 1]), Err(E_INVALIDARG));
+            let data = encode(stride as u32, bytes).unwrap();
+            assert_eq!(&data[24..26], &[16, kind]);
+            let frame = decode_png(&data).unwrap().frames.pop().unwrap();
+            assert_eq!(frame.pixel_format, format);
+            assert_eq!(frame.stride as usize, packed);
+            assert_eq!(&frame.pixels[..packed], &bytes[..packed]);
+            assert_eq!(&frame.pixels[packed..], &bytes[stride..]);
+        }
+    }
+
+    #[test]
+    fn packed_png_keeps_row_order_palette_and_partial_byte() {
+        for (format, depth, width) in [
+            (GUID_WICPixelFormat1bppIndexed, 1u32, 9),
+            (GUID_WICPixelFormat2bppIndexed, 2, 5),
+            (GUID_WICPixelFormat4bppIndexed, 4, 3),
+            (GUID_WICPixelFormat8bppIndexed, 8, 2),
+        ] {
+            let mut colors = vec![0xff12_3456; 256];
+            colors[1] = 0x8065_4321;
+            // Two packed bytes per row. Neither the intervening two bytes of
+            // padding nor the missing final padding are part of the PNG.
+            let pixels = [0x01, 0x80, 0xde, 0xad, 0xff, 0];
+            let data = encode_png(width, 2, &format, 4, &pixels, &colors, 144.0, 120.0).unwrap();
+            assert_eq!(&data[24..26], &[depth as u8, 3]);
+            let trns = data.windows(4).position(|s| s == b"tRNS").unwrap();
+            assert_eq!(&data[trns - 4..trns], &2u32.to_be_bytes());
+            let image = decode_png(&data).unwrap();
+            let frame = &image.frames[0];
+            assert_eq!(frame.pixel_format, format);
+            assert_eq!((frame.bpp, frame.stride), (depth, 2));
+            assert_eq!(frame.pixels, [0x01, 0x80, 0xff, 0]);
+            assert_eq!(frame.palette, &colors[..1 << depth]);
+            assert!((frame.dpi_x - 144.0).abs() < 0.02);
+            assert!((frame.dpi_y - 120.0).abs() < 0.02);
+        }
+    }
+
+    #[test]
+    fn packed_png_rejects_short_rows_truncated_buffers_and_missing_colors() {
+        let format = GUID_WICPixelFormat4bppIndexed;
+        let colors = [0xff00_0000, 0xffff_ffff];
+        let encode = |stride, pixels: &[u8], palette: &[u32]| {
+            encode_png(3, 2, &format, stride, pixels, palette, 96.0, 96.0)
+        };
+        assert_eq!(encode(1, &[0; 4], &colors), Err(E_INVALIDARG));
+        assert_eq!(encode(4, &[0; 5], &colors), Err(E_INVALIDARG));
+        assert_eq!(
+            encode(2, &[0; 4], &[]),
+            Err(WINCODEC_ERR_PALETTEUNAVAILABLE)
+        );
+        assert_eq!(
+            encode(2, &[0, 0, 0x10, 0x20], &colors),
+            Err(WINCODEC_ERR_BADIMAGE)
+        );
+        // The unused low nibble is outside the declared width.
+        assert!(encode(2, &[0, 0x0f, 0x10, 0x1f], &colors).is_ok());
+    }
 }

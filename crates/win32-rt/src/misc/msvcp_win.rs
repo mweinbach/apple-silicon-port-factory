@@ -1,761 +1,55 @@
-// Ported from Wine 11.23 dlls/msvcp_win/ (LGPL-2.1-or-later)
+// Based on Wine 11.23 and 12.0-rc2 dlls/msvcp_win/msvcp_win.spec (LGPL-2.1-or-later).
 //! `msvcp_win.dll` — Windows 10+ system inbox C++ standard library runtime.
 //!
-//! On Windows 10/11 and in Wine 11.23, `msvcp_win.dll` exports the same ABI surface as
-//! `msvcp140.dll`. All C++ stream, locale, facet, mutex, condvar, thread, and concurrency
-//! runtime functions already implemented in [`crate::misc::msvcp140`] are forwarded directly
-//! without duplicating C++ runtime logic; the remaining unmangled `msvcp_win` C/math/locale/
-//! threading/filesystem exports (and standard stream statics) are implemented cleanly here.
+//! The inbox forwarders use the exact Win64 handlers declared by msvcp140.
+//! Direct entries preserve hidden result pointers, stack arguments, narrow
+//! return values and mixed integer/FP bridge slots. The remaining CRT and
+//! threading helpers are shared by the provider tables below.
 
 #![allow(non_snake_case, non_camel_case_types, non_upper_case_globals)]
 
-use std::cell::UnsafeCell;
 use std::ffi::c_void;
 use std::ptr;
-use std::sync::OnceLock;
 
 use super::msvcp140::{
-    self, BasicIos, BasicIosW, BasicStreambuf, BasicStreambufW, CndInternal, Collvec, Cvtvec,
-    MtxInternal, SharedStream, StaticOstream, ThrdT, Xtime,
+    self, CndInternal, Collvec, Cvtvec, MtxInternal, ThrdT, Xtime,
+    fexp_impl, ostream_shl_f32, ostream_shl_f64,
 };
-use crate::kernel32::file::{
-    CopyFileW, CreateDirectoryW, CreateFileW, CreateHardLinkW, CreateSymbolicLinkW, DeleteFileW,
-    FindClose, FindFirstFileW, FindNextFileW, GetCurrentDirectoryW, GetFileAttributesExW,
-    GetFileAttributesW, GetFileInformationByHandle, GetFileTime, GetTempPathW, MoveFileExW,
-    RemoveDirectoryW, SetCurrentDirectoryW, SetEndOfFile, SetFilePointerEx, SetFileTime,
-};
-use crate::kernel32::process::GetLastError;
+pub(super) use msvcp140::standard::{STD_CIN, STD_CLOG, STD_WCERR, STD_WCIN, STD_WCLOG, STD_WCOUT};
 use crate::kernel32::string::{
-    CompareStringA, CompareStringW, LCMapStringA, LCMapStringW, MultiByteToWideChar,
+    CompareStringA, CompareStringW, LCMapStringW, MultiByteToWideChar,
     WideCharToMultiByte,
 };
-use crate::kernel32::threads::{CloseHandle, GetCurrentThread, GetCurrentThreadId};
-use crate::types::{FILETIME, INVALID_HANDLE_VALUE};
+use crate::kernel32::threads::{GetCurrentThread, GetCurrentThreadId};
 use crate::{Export, Ptr};
 
 pub static ORDINALS: &[(u16, &str)] = &[];
-
-// ---------------------------------------------------------------------------
-// Runtime-cached pointer forwarding to `crate::misc::msvcp140::EXTRA_EXPORTS`
-// ---------------------------------------------------------------------------
-
-#[inline]
-fn resolve_msvcp140(name: &str) -> usize {
-    static STREAM_VTBLS_REG: std::sync::Once = std::sync::Once::new();
-    STREAM_VTBLS_REG.call_once(|| {
-        crate::com::register_vtbl_struct(&MPW_BASIC_IOS_VTABLE);
-        crate::com::register_vtbl_struct(&MPW_BASIC_IOS_W_VTABLE);
-        crate::com::register_vtbl_struct(&MPW_STREAMBUF_VTABLE);
-        crate::com::register_vtbl_struct(&MPW_STREAMBUF_W_VTABLE);
-    });
-    for exp in msvcp140::EXTRA_EXPORTS {
-        if exp.name == name {
-            return exp.ptr.0 as usize;
-        }
-    }
-    0
-}
-
-macro_rules! fwd_mp {
-    ($fn_name:ident, $sym:literal, 0) => {
-        unsafe extern "win64" fn $fn_name() -> u64 {
-            static SLOT: OnceLock<usize> = OnceLock::new();
-            let p = *SLOT.get_or_init(|| resolve_msvcp140($sym));
-            if p == 0 {
-                return 0;
-            }
-            let f: unsafe extern "win64" fn() -> u64 = unsafe { std::mem::transmute(p) };
-            unsafe { f() }
-        }
-    };
-    ($fn_name:ident, $sym:literal, 1) => {
-        unsafe extern "win64" fn $fn_name(a0: u64) -> u64 {
-            static SLOT: OnceLock<usize> = OnceLock::new();
-            let p = *SLOT.get_or_init(|| resolve_msvcp140($sym));
-            if p == 0 {
-                return 0;
-            }
-            let f: unsafe extern "win64" fn(u64) -> u64 = unsafe { std::mem::transmute(p) };
-            unsafe { f(a0) }
-        }
-    };
-    ($fn_name:ident, $sym:literal, 2) => {
-        unsafe extern "win64" fn $fn_name(a0: u64, a1: u64) -> u64 {
-            static SLOT: OnceLock<usize> = OnceLock::new();
-            let p = *SLOT.get_or_init(|| resolve_msvcp140($sym));
-            if p == 0 {
-                return 0;
-            }
-            let f: unsafe extern "win64" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(p) };
-            unsafe { f(a0, a1) }
-        }
-    };
-    ($fn_name:ident, $sym:literal, 3) => {
-        unsafe extern "win64" fn $fn_name(a0: u64, a1: u64, a2: u64) -> u64 {
-            static SLOT: OnceLock<usize> = OnceLock::new();
-            let p = *SLOT.get_or_init(|| resolve_msvcp140($sym));
-            if p == 0 {
-                return 0;
-            }
-            let f: unsafe extern "win64" fn(u64, u64, u64) -> u64 = unsafe { std::mem::transmute(p) };
-            unsafe { f(a0, a1, a2) }
-        }
-    };
-    ($fn_name:ident, $sym:literal, 4) => {
-        unsafe extern "win64" fn $fn_name(a0: u64, a1: u64, a2: u64, a3: u64) -> u64 {
-            static SLOT: OnceLock<usize> = OnceLock::new();
-            let p = *SLOT.get_or_init(|| resolve_msvcp140($sym));
-            if p == 0 {
-                return 0;
-            }
-            let f: unsafe extern "win64" fn(u64, u64, u64, u64) -> u64 =
-                unsafe { std::mem::transmute(p) };
-            unsafe { f(a0, a1, a2, a3) }
-        }
-    };
-    ($fn_name:ident, $sym:literal, 5) => {
-        unsafe extern "win64" fn $fn_name(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 {
-            static SLOT: OnceLock<usize> = OnceLock::new();
-            let p = *SLOT.get_or_init(|| resolve_msvcp140($sym));
-            if p == 0 {
-                return 0;
-            }
-            let f: unsafe extern "win64" fn(u64, u64, u64, u64, u64) -> u64 =
-                unsafe { std::mem::transmute(p) };
-            unsafe { f(a0, a1, a2, a3, a4) }
-        }
-    };
-    ($fn_name:ident, $sym:literal, 7) => {
-        unsafe extern "win64" fn $fn_name(
-            a0: u64,
-            a1: u64,
-            a2: u64,
-            a3: u64,
-            a4: u64,
-            a5: u64,
-            a6: u64,
-        ) -> u64 {
-            static SLOT: OnceLock<usize> = OnceLock::new();
-            let p = *SLOT.get_or_init(|| resolve_msvcp140($sym));
-            if p == 0 {
-                return 0;
-            }
-            let f: unsafe extern "win64" fn(u64, u64, u64, u64, u64, u64, u64) -> u64 =
-                unsafe { std::mem::transmute(p) };
-            unsafe { f(a0, a1, a2, a3, a4, a5, a6) }
-        }
-    };
-    ($fn_name:ident, $sym:literal, 8) => {
-        unsafe extern "win64" fn $fn_name(
-            a0: u64,
-            a1: u64,
-            a2: u64,
-            a3: u64,
-            a4: u64,
-            a5: u64,
-            a6: u64,
-            a7: u64,
-        ) -> u64 {
-            static SLOT: OnceLock<usize> = OnceLock::new();
-            let p = *SLOT.get_or_init(|| resolve_msvcp140($sym));
-            if p == 0 {
-                return 0;
-            }
-            let f: unsafe extern "win64" fn(u64, u64, u64, u64, u64, u64, u64, u64) -> u64 =
-                unsafe { std::mem::transmute(p) };
-            unsafe { f(a0, a1, a2, a3, a4, a5, a6, a7) }
-        }
-    };
-}
-
-// ---------------------------------------------------------------------------
-// Forwarded `win64_bridge!` float helpers from `msvcp140`
-// ---------------------------------------------------------------------------
-
-unsafe extern "win64" fn mpw_ostream_shl_f32(this: *mut u8, v: f32) -> *mut u8 {
-    static SLOT: OnceLock<usize> = OnceLock::new();
-    let p = *SLOT
-        .get_or_init(|| resolve_msvcp140("??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@M@Z"));
-    if p == 0 {
-        return this;
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        type BridgeFn = unsafe extern "C" fn(
-            u64, u64, u64, u64, u64, u64, u64, u64,
-            u64, u64, u64, u64, u64, u64, u64, u64,
-            f64, f64, f64, f64,
-        ) -> *mut u8;
-        let f: BridgeFn = unsafe { std::mem::transmute(p) };
-        unsafe {
-            f(
-                this as u64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                0.0, f64::from_bits(v.to_bits() as u64), 0.0, 0.0,
-            )
-        }
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        let f: unsafe extern "win64" fn(*mut u8, f32) -> *mut u8 = unsafe { std::mem::transmute(p) };
-        unsafe { f(this, v) }
-    }
-}
-crate::win64_bridge!(fn mpw_ostream_shl_f32(*mut u8, f32) -> *mut u8);
-
-unsafe extern "win64" fn mpw_ostream_shl_f64(this: *mut u8, v: f64) -> *mut u8 {
-    static SLOT: OnceLock<usize> = OnceLock::new();
-    let p = *SLOT
-        .get_or_init(|| resolve_msvcp140("??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@N@Z"));
-    if p == 0 {
-        return this;
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        type BridgeFn = unsafe extern "C" fn(
-            u64, u64, u64, u64, u64, u64, u64, u64,
-            u64, u64, u64, u64, u64, u64, u64, u64,
-            f64, f64, f64, f64,
-        ) -> *mut u8;
-        let f: BridgeFn = unsafe { std::mem::transmute(p) };
-        unsafe {
-            f(
-                this as u64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                0.0, v, 0.0, 0.0,
-            )
-        }
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        let f: unsafe extern "win64" fn(*mut u8, f64) -> *mut u8 = unsafe { std::mem::transmute(p) };
-        unsafe { f(this, v) }
-    }
-}
-crate::win64_bridge!(fn mpw_ostream_shl_f64(*mut u8, f64) -> *mut u8);
-
-unsafe extern "win64" fn mpw_fexp_impl(px: *mut f32, y: f32, eoff: i16) -> i16 {
-    static SLOT: OnceLock<usize> = OnceLock::new();
-    let p = *SLOT.get_or_init(|| resolve_msvcp140("_FExp"));
-    if p == 0 {
-        return 0;
-    }
-    #[cfg(target_arch = "aarch64")]
-    {
-        type BridgeFn = unsafe extern "C" fn(
-            u64, u64, u64, u64, u64, u64, u64, u64,
-            u64, u64, u64, u64, u64, u64, u64, u64,
-            f64, f64, f64, f64,
-        ) -> i16;
-        let f: BridgeFn = unsafe { std::mem::transmute(p) };
-        unsafe {
-            f(
-                px as u64, 0, eoff as u16 as u64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                0.0, f64::from_bits(y.to_bits() as u64), 0.0, 0.0,
-            )
-        }
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        let f: unsafe extern "win64" fn(*mut f32, f32, i16) -> i16 = unsafe { std::mem::transmute(p) };
-        unsafe { f(px, y, eoff) }
-    }
-}
-crate::win64_bridge!(fn mpw_fexp_impl(*mut f32, f32, i16) -> i16);
-
-// ---------------------------------------------------------------------------
-// Forwarded `msvcp140` C++ methods (220 symbols matching `msvcp_win.spec`)
-// ---------------------------------------------------------------------------
-
-fwd_mp!(mp_000, "??0?$basic_ios@DU?$char_traits@D@std@@@std@@IEAA@XZ", 1);
-fwd_mp!(mp_001, "??0?$basic_ios@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@@Z", 2);
-fwd_mp!(mp_002, "??0?$basic_ios@_WU?$char_traits@_W@std@@@std@@IEAA@XZ", 1);
-fwd_mp!(mp_003, "??0?$basic_iostream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@@Z", 3);
-fwd_mp!(mp_004, "??0?$basic_iostream@_WU?$char_traits@_W@std@@@std@@QEAA@PEAV?$basic_streambuf@_WU?$char_traits@_W@std@@@1@@Z", 3);
-fwd_mp!(mp_005, "??0?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z", 4);
-fwd_mp!(mp_006, "??0?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z", 4);
-fwd_mp!(mp_007, "??0?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAA@XZ", 1);
-fwd_mp!(mp_008, "??0?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAA@XZ", 1);
-fwd_mp!(mp_009, "??0?$codecvt@_UDU_Mbstatet@@@std@@QEAA@_K@Z", 2);
-fwd_mp!(mp_010, "??0?$codecvt@_WDU_Mbstatet@@@std@@QEAA@_K@Z", 2);
-fwd_mp!(mp_011, "??0_Locinfo@std@@QEAA@HPEBD@Z", 3);
-fwd_mp!(mp_012, "??0_Locinfo@std@@QEAA@PEBD@Z", 2);
-fwd_mp!(mp_013, "??0_Lockit@std@@QEAA@H@Z", 2);
-fwd_mp!(mp_014, "??0facet@locale@std@@IEAA@_K@Z", 2);
-fwd_mp!(mp_015, "??0task_continuation_context@Concurrency@@AEAA@XZ", 1);
-fwd_mp!(mp_016, "??1?$basic_ios@DU?$char_traits@D@std@@@std@@UEAA@XZ", 1);
-fwd_mp!(mp_017, "??1?$basic_ios@_WU?$char_traits@_W@std@@@std@@UEAA@XZ", 1);
-fwd_mp!(mp_018, "??1?$basic_iostream@DU?$char_traits@D@std@@@std@@UEAA@XZ", 1);
-fwd_mp!(mp_019, "??1?$basic_iostream@_WU?$char_traits@_W@std@@@std@@UEAA@XZ", 1);
-fwd_mp!(mp_020, "??1?$basic_istream@DU?$char_traits@D@std@@@std@@UEAA@XZ", 1);
-fwd_mp!(mp_021, "??1?$basic_ostream@DU?$char_traits@D@std@@@std@@UEAA@XZ", 1);
-fwd_mp!(mp_022, "??1?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAA@XZ", 1);
-fwd_mp!(mp_023, "??1?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@UEAA@XZ", 1);
-fwd_mp!(mp_024, "??1?$codecvt@_UDU_Mbstatet@@@std@@MEAA@XZ", 1);
-fwd_mp!(mp_025, "??1?$codecvt@_WDU_Mbstatet@@@std@@MEAA@XZ", 1);
-fwd_mp!(mp_026, "??1_Locinfo@std@@QEAA@XZ", 1);
-fwd_mp!(mp_027, "??1_Lockit@std@@QEAA@XZ", 1);
-fwd_mp!(mp_028, "??1facet@locale@std@@MEAA@XZ", 1);
-fwd_mp!(mp_029, "??4?$_Yarn@D@std@@QEAAAEAV01@PEBD@Z", 2);
-fwd_mp!(mp_030, "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@F@Z", 2);
-fwd_mp!(mp_031, "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@G@Z", 2);
-fwd_mp!(mp_032, "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@H@Z", 2);
-fwd_mp!(mp_033, "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@I@Z", 2);
-fwd_mp!(mp_034, "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@J@Z", 2);
-fwd_mp!(mp_035, "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@K@Z", 2);
-fwd_mp!(mp_036, "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@P6AAEAV01@AEAV01@@Z@Z", 2);
-fwd_mp!(mp_037, "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@P6AAEAVios_base@1@AEAV21@@Z@Z", 2);
-fwd_mp!(mp_038, "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@PEBX@Z", 2);
-fwd_mp!(mp_039, "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@_J@Z", 2);
-fwd_mp!(mp_040, "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@_K@Z", 2);
-fwd_mp!(mp_041, "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@_N@Z", 2);
-fwd_mp!(mp_042, "??6?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV01@I@Z", 2);
-fwd_mp!(mp_043, "??6?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV01@P6AAEAVios_base@1@AEAV21@@Z@Z", 2);
-fwd_mp!(mp_044, "??Bid@locale@std@@QEAA_KXZ", 1);
-fwd_mp!(mp_045, "??Bios_base@std@@QEBA_NXZ", 1);
-fwd_mp!(mp_046, "?GetCurrentThreadId@platform@details@Concurrency@@YAJXZ", 0);
-fwd_mp!(mp_047, "?ReportUnhandledError@_ExceptionHolder@details@Concurrency@@AEAAXXZ", 0);
-fwd_mp!(mp_048, "?_Addfac@_Locimp@locale@std@@AEAAXPEAVfacet@23@_K@Z", 3);
-fwd_mp!(mp_049, "?_CallInContext@_ContextCallback@details@Concurrency@@QEBAXV?$function@$$A6AXXZ@std@@_N@Z", 3);
-fwd_mp!(mp_050, "?_Capture@_ContextCallback@details@Concurrency@@AEAAXXZ", 0);
-fwd_mp!(mp_051, "?_Decref@facet@locale@std@@UEAAPEAV_Facet_base@3@XZ", 1);
-fwd_mp!(mp_052, "?_Execute_once@std@@YAHAEAUonce_flag@1@P6AHPEAX1PEAPEAX@Z1@Z", 3);
-fwd_mp!(mp_053, "?_Fiopen@std@@YAPEAU_iobuf@@PEBDHH@Z", 3);
-fwd_mp!(mp_054, "?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z", 3);
-fwd_mp!(mp_055, "?_Getcat@?$codecvt@DDU_Mbstatet@@@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z", 2);
-fwd_mp!(mp_056, "?_Getcat@?$codecvt@_WDU_Mbstatet@@@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z", 2);
-fwd_mp!(mp_057, "?_Getcat@?$ctype@D@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z", 2);
-fwd_mp!(mp_058, "?_Getcat@?$ctype@_W@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z", 2);
-fwd_mp!(mp_059, "?_Getcat@?$time_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z", 2);
-fwd_mp!(mp_060, "?_Getcoll@_Locinfo@std@@QEBA?AU_Collvec@@XZ", 2);
-fwd_mp!(mp_061, "?_Getcvt@_Locinfo@std@@QEBA?AU_Cvtvec@@XZ", 2);
-fwd_mp!(mp_062, "?_Getfalse@_Locinfo@std@@QEBAPEBDXZ", 1);
-fwd_mp!(mp_063, "?_Getgloballocale@locale@std@@CAPEAV_Locimp@12@XZ", 0);
-fwd_mp!(mp_064, "?_Getlconv@_Locinfo@std@@QEBAPEBUlconv@@XZ", 1);
-fwd_mp!(mp_065, "?_Getname@_Locinfo@std@@QEBAPEBDXZ", 1);
-fwd_mp!(mp_066, "?_Gettrue@_Locinfo@std@@QEBAPEBDXZ", 1);
-fwd_mp!(mp_067, "?_Gnavail@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBA_JXZ", 1);
-fwd_mp!(mp_068, "?_Gndec@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAPEADXZ", 1);
-fwd_mp!(mp_069, "?_Gninc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAPEADXZ", 1);
-fwd_mp!(mp_070, "?_Incref@facet@locale@std@@UEAAXXZ", 1);
-fwd_mp!(mp_071, "?_Init@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAPEAD0PEAH001@Z", 7);
-fwd_mp!(mp_072, "?_Init@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXXZ", 1);
-fwd_mp!(mp_073, "?_Init@locale@std@@CAPEAV_Locimp@12@_N@Z", 1);
-fwd_mp!(mp_074, "?_Ipfx@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA_N_N@Z", 2);
-fwd_mp!(mp_075, "?_IsCurrentOriginSTA@_ContextCallback@details@Concurrency@@CA_NXZ", 0);
-fwd_mp!(mp_076, "?_Locimp_Addfac@_Locimp@locale@std@@CAXPEAV123@PEAVfacet@23@_K@Z", 3);
-fwd_mp!(mp_077, "?_Lock@?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAAXXZ", 1);
-fwd_mp!(mp_078, "?_Lock@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@UEAAXXZ", 1);
-fwd_mp!(mp_079, "?_LogCancelTask@_TaskEventLogger@details@Concurrency@@QEAAXXZ", 0);
-fwd_mp!(mp_080, "?_LogScheduleTask@_TaskEventLogger@details@Concurrency@@QEAAX_N@Z", 0);
-fwd_mp!(mp_081, "?_LogTaskCompleted@_TaskEventLogger@details@Concurrency@@QEAAXXZ", 0);
-fwd_mp!(mp_082, "?_LogTaskExecutionCompleted@_TaskEventLogger@details@Concurrency@@QEAAXXZ", 0);
-fwd_mp!(mp_083, "?_LogWorkItemCompleted@_TaskEventLogger@details@Concurrency@@QEAAXXZ", 0);
-fwd_mp!(mp_084, "?_LogWorkItemStarted@_TaskEventLogger@details@Concurrency@@QEAAXXZ", 0);
-fwd_mp!(mp_085, "?_Makeloc@_Locimp@locale@std@@CAPEAV123@AEBV_Locinfo@3@HPEAV123@PEBV23@@Z", 4);
-fwd_mp!(mp_086, "?_New_Locimp@_Locimp@locale@std@@CAPEAV123@AEBV123@@Z", 1);
-fwd_mp!(mp_087, "?_New_Locimp@_Locimp@locale@std@@CAPEAV123@_N@Z", 1);
-fwd_mp!(mp_088, "?_Osfx@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAXXZ", 1);
-fwd_mp!(mp_089, "?_Osfx@?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAAXXZ", 1);
-fwd_mp!(mp_090, "?_Pnavail@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBA_JXZ", 1);
-fwd_mp!(mp_091, "?_Pninc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAPEADXZ", 1);
-fwd_mp!(mp_092, "?_Pninc@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAAPEA_WXZ", 1);
-fwd_mp!(mp_093, "?_Random_device@std@@YAIXZ", 0);
-fwd_mp!(mp_094, "?_Release_chore@details@Concurrency@@YAXPEAU_Threadpool_chore@12@@Z", 1);
-fwd_mp!(mp_095, "?_Reset@_ContextCallback@details@Concurrency@@AEAAXXZ", 0);
-fwd_mp!(mp_096, "?_Rethrow_future_exception@std@@YAXVexception_ptr@1@@Z", 1);
-fwd_mp!(mp_097, "?_Schedule_chore@details@Concurrency@@YAHPEAU_Threadpool_chore@12@@Z", 1);
-fwd_mp!(mp_098, "?_Syserror_map@std@@YAPEBDH@Z", 1);
-fwd_mp!(mp_099, "?_Throw_C_error@std@@YAXH@Z", 1);
-fwd_mp!(mp_100, "?_Throw_future_error@std@@YAXAEBVerror_code@1@@Z", 1);
-fwd_mp!(mp_101, "?_Unlock@?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAAXXZ", 1);
-fwd_mp!(mp_102, "?_Unlock@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@UEAAXXZ", 1);
-fwd_mp!(mp_103, "?_W_Getdays@_Locinfo@std@@QEBAPEBGXZ", 1);
-fwd_mp!(mp_104, "?_W_Getmonths@_Locinfo@std@@QEBAPEBGXZ", 1);
-fwd_mp!(mp_105, "?_Winerror_map@std@@YAHH@Z", 1);
-fwd_mp!(mp_106, "?_XGetLastError@std@@YAXXZ", 0);
-fwd_mp!(mp_107, "?_Xbad_alloc@std@@YAXXZ", 0);
-fwd_mp!(mp_108, "?_Xbad_function_call@std@@YAXXZ", 0);
-fwd_mp!(mp_109, "?_Xinvalid_argument@std@@YAXPEBD@Z", 1);
-fwd_mp!(mp_110, "?_Xlength_error@std@@YAXPEBD@Z", 1);
-fwd_mp!(mp_111, "?_Xout_of_range@std@@YAXPEBD@Z", 1);
-fwd_mp!(mp_112, "?_Xregex_error@std@@YAXW4error_type@regex_constants@1@@Z", 1);
-fwd_mp!(mp_113, "?_Xruntime_error@std@@YAXPEBD@Z", 1);
-fwd_mp!(mp_114, "?__ExceptionPtrAssign@@YAXPEAXPEBX@Z", 2);
-fwd_mp!(mp_115, "?__ExceptionPtrCopy@@YAXPEAXPEBX@Z", 2);
-fwd_mp!(mp_116, "?__ExceptionPtrCopyException@@YAXPEAXPEBX1@Z", 3);
-fwd_mp!(mp_117, "?__ExceptionPtrCreate@@YAXPEAX@Z", 1);
-fwd_mp!(mp_118, "?__ExceptionPtrCurrentException@@YAXPEAX@Z", 1);
-fwd_mp!(mp_119, "?__ExceptionPtrDestroy@@YAXPEAX@Z", 1);
-fwd_mp!(mp_120, "?__ExceptionPtrRethrow@@YAXPEBX@Z", 1);
-fwd_mp!(mp_121, "?__ExceptionPtrToBool@@YA_NPEBX@Z", 1);
-fwd_mp!(mp_122, "?always_noconv@codecvt_base@std@@QEBA_NXZ", 1);
-fwd_mp!(mp_123, "?c_str@?$_Yarn@D@std@@QEBAPEBDXZ", 1);
-fwd_mp!(mp_124, "?clear@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAXH_N@Z", 3);
-fwd_mp!(mp_125, "?copyfmt@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAAEAV12@AEBV12@@Z", 2);
-fwd_mp!(mp_126, "?eback@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ", 1);
-fwd_mp!(mp_127, "?eback@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEBAPEA_WXZ", 1);
-fwd_mp!(mp_128, "?egptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ", 1);
-fwd_mp!(mp_129, "?egptr@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEBAPEA_WXZ", 1);
-fwd_mp!(mp_130, "?epptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ", 1);
-fwd_mp!(mp_131, "?epptr@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEBAPEA_WXZ", 1);
-fwd_mp!(mp_132, "?fill@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAADD@Z", 2);
-fwd_mp!(mp_133, "?fill@?$basic_ios@DU?$char_traits@D@std@@@std@@QEBADXZ", 1);
-fwd_mp!(mp_134, "?fill@?$basic_ios@_WU?$char_traits@_W@std@@@std@@QEAA_W_W@Z", 2);
-fwd_mp!(mp_135, "?fill@?$basic_ios@_WU?$char_traits@_W@std@@@std@@QEBA_WXZ", 1);
-fwd_mp!(mp_136, "?flags@ios_base@std@@QEBAHXZ", 1);
-fwd_mp!(mp_137, "?flush@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@XZ", 1);
-fwd_mp!(mp_138, "?flush@?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV12@XZ", 1);
-fwd_mp!(mp_139, "?gbump@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXH@Z", 2);
-fwd_mp!(mp_140, "?gbump@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAAXH@Z", 2);
-fwd_mp!(mp_141, "?getloc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEBA?AVlocale@2@XZ", 2);
-fwd_mp!(mp_142, "?getloc@ios_base@std@@QEBA?AVlocale@2@XZ", 2);
-fwd_mp!(mp_143, "?good@ios_base@std@@QEBA_NXZ", 1);
-fwd_mp!(mp_144, "?gptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ", 1);
-fwd_mp!(mp_145, "?gptr@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEBAPEA_WXZ", 1);
-fwd_mp!(mp_146, "?imbue@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAXAEBVlocale@2@@Z", 2);
-fwd_mp!(mp_147, "?imbue@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAXAEBVlocale@2@@Z", 2);
-fwd_mp!(mp_148, "?in@?$codecvt@DDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEBD1AEAPEBDPEAD3AEAPEAD@Z", 8);
-fwd_mp!(mp_149, "?in@?$codecvt@_UDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEBD1AEAPEBDPEA_U3AEAPEA_U@Z", 8);
-fwd_mp!(mp_150, "?in@?$codecvt@_WDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEBD1AEAPEBDPEA_W3AEAPEA_W@Z", 8);
-fwd_mp!(mp_151, "?init@?$basic_ios@DU?$char_traits@D@std@@@std@@IEAAXPEAV?$basic_streambuf@DU?$char_traits@D@std@@@2@_N@Z", 3);
-fwd_mp!(mp_152, "?out@?$codecvt@DDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEBD1AEAPEBDPEAD3AEAPEAD@Z", 8);
-fwd_mp!(mp_153, "?out@?$codecvt@_UDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEB_U1AEAPEB_UPEAD3AEAPEAD@Z", 8);
-fwd_mp!(mp_154, "?out@?$codecvt@_WDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEB_W1AEAPEB_WPEAD3AEAPEAD@Z", 8);
-fwd_mp!(mp_155, "?pbackfail@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHH@Z", 2);
-fwd_mp!(mp_156, "?pbase@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ", 1);
-fwd_mp!(mp_157, "?pbase@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEBAPEA_WXZ", 1);
-fwd_mp!(mp_158, "?pbump@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXH@Z", 2);
-fwd_mp!(mp_159, "?pptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ", 1);
-fwd_mp!(mp_160, "?pptr@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEBAPEA_WXZ", 1);
-fwd_mp!(mp_161, "?put@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@D@Z", 2);
-fwd_mp!(mp_162, "?put@?$time_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@QEBA?AV?$ostreambuf_iterator@DU?$char_traits@D@std@@@2@V32@AEAVios_base@2@DPEBUtm@@PEBD3@Z", 3);
-fwd_mp!(mp_163, "?rdbuf@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAPEAV?$basic_streambuf@DU?$char_traits@D@std@@@2@PEAV32@@Z", 2);
-fwd_mp!(mp_164, "?rdbuf@?$basic_ios@DU?$char_traits@D@std@@@std@@QEBAPEAV?$basic_streambuf@DU?$char_traits@D@std@@@2@XZ", 1);
-fwd_mp!(mp_165, "?rdbuf@?$basic_ios@_WU?$char_traits@_W@std@@@std@@QEBAPEAV?$basic_streambuf@_WU?$char_traits@_W@std@@@2@XZ", 1);
-fwd_mp!(mp_166, "?read@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@PEAD_J@Z", 3);
-fwd_mp!(mp_167, "?sbumpc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ", 1);
-fwd_mp!(mp_168, "?seekg@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@V?$fpos@U_Mbstatet@@@2@@Z", 2);
-fwd_mp!(mp_169, "?seekg@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@_JH@Z", 3);
-fwd_mp!(mp_170, "?seekoff@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA?AV?$fpos@U_Mbstatet@@@2@_JHH@Z", 5);
-fwd_mp!(mp_171, "?seekpos@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA?AV?$fpos@U_Mbstatet@@@2@V32@H@Z", 4);
-fwd_mp!(mp_172, "?setbuf@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAPEAV12@PEAD_J@Z", 3);
-fwd_mp!(mp_173, "?setbuf@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAPEAV12@PEA_W_J@Z", 3);
-fwd_mp!(mp_174, "?setf@ios_base@std@@QEAAHH@Z", 2);
-fwd_mp!(mp_175, "?setf@ios_base@std@@QEAAHHH@Z", 3);
-fwd_mp!(mp_176, "?setg@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAD00@Z", 4);
-fwd_mp!(mp_177, "?setg@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAAXPEA_W00@Z", 4);
-fwd_mp!(mp_178, "?setp@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAD00@Z", 4);
-fwd_mp!(mp_179, "?setp@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAD0@Z", 3);
-fwd_mp!(mp_180, "?setp@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAAXPEA_W00@Z", 4);
-fwd_mp!(mp_181, "?setp@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAAXPEA_W0@Z", 3);
-fwd_mp!(mp_182, "?setprecision@std@@YA?AU?$_Smanip@_J@1@_J@Z", 2);
-fwd_mp!(mp_183, "?setstate@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAXH_N@Z", 3);
-fwd_mp!(mp_184, "?setstate@?$basic_ios@_WU?$char_traits@_W@std@@@std@@QEAAXH_N@Z", 3);
-fwd_mp!(mp_185, "?setw@std@@YA?AU?$_Smanip@_J@1@_J@Z", 2);
-fwd_mp!(mp_186, "?sgetc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ", 1);
-fwd_mp!(mp_187, "?showmanyc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JXZ", 1);
-fwd_mp!(mp_188, "?showmanyc@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAA_JXZ", 1);
-fwd_mp!(mp_189, "?snextc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ", 1);
-fwd_mp!(mp_190, "?sputc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHD@Z", 2);
-fwd_mp!(mp_191, "?sputc@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@QEAAG_W@Z", 2);
-fwd_mp!(mp_192, "?sputn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAA_JPEBD_J@Z", 3);
-fwd_mp!(mp_193, "?sputn@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@QEAA_JPEB_W_J@Z", 3);
-fwd_mp!(mp_194, "?swap@?$basic_iostream@DU?$char_traits@D@std@@@std@@IEAAXAEAV12@@Z", 0);
-fwd_mp!(mp_195, "?swap@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXAEAV12@@Z", 0);
-fwd_mp!(mp_196, "?sync@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHXZ", 1);
-fwd_mp!(mp_197, "?sync@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAHXZ", 1);
-fwd_mp!(mp_198, "?tellg@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA?AV?$fpos@U_Mbstatet@@@2@XZ", 2);
-fwd_mp!(mp_199, "?tellp@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAA?AV?$fpos@U_Mbstatet@@@2@XZ", 2);
-fwd_mp!(mp_200, "?tie@?$basic_ios@DU?$char_traits@D@std@@@std@@QEBAPEAV?$basic_ostream@DU?$char_traits@D@std@@@2@XZ", 1);
-fwd_mp!(mp_201, "?tie@?$basic_ios@_WU?$char_traits@_W@std@@@std@@QEBAPEAV?$basic_ostream@_WU?$char_traits@_W@std@@@2@XZ", 1);
-fwd_mp!(mp_202, "?tolower@?$ctype@D@std@@QEBADD@Z", 2);
-fwd_mp!(mp_203, "?tolower@?$ctype@D@std@@QEBAPEBDPEADPEBD@Z", 3);
-fwd_mp!(mp_204, "?toupper@?$ctype@_W@std@@QEBAPEB_WPEA_WPEB_W@Z", 3);
-fwd_mp!(mp_205, "?uflow@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHXZ", 1);
-fwd_mp!(mp_206, "?uflow@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAGXZ", 1);
-fwd_mp!(mp_207, "?uncaught_exception@std@@YA_NXZ", 0);
-fwd_mp!(mp_208, "?uncaught_exceptions@std@@YAHXZ", 0);
-fwd_mp!(mp_209, "?underflow@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHXZ", 1);
-fwd_mp!(mp_210, "?unshift@?$codecvt@DDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEAD1AEAPEAD@Z", 5);
-fwd_mp!(mp_211, "?widen@?$basic_ios@DU?$char_traits@D@std@@@std@@QEBADD@Z", 2);
-fwd_mp!(mp_212, "?widen@?$ctype@_W@std@@QEBA_WD@Z", 2);
-fwd_mp!(mp_213, "?width@ios_base@std@@QEAA_J_J@Z", 2);
-fwd_mp!(mp_214, "?width@ios_base@std@@QEBA_JXZ", 1);
-fwd_mp!(mp_215, "?write@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@PEBD_J@Z", 3);
-fwd_mp!(mp_216, "?xsgetn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JPEAD_J@Z", 3);
-fwd_mp!(mp_217, "?xsgetn@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAA_JPEA_W_J@Z", 3);
-fwd_mp!(mp_218, "?xsputn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JPEBD_J@Z", 3);
-fwd_mp!(mp_219, "?xsputn@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAA_JPEB_W_J@Z", 3);
-
-// ---------------------------------------------------------------------------
-// Additional standard stream objects (`cin`, `clog`, `wcin`, `wcout`, `wcerr`, `wclog`)
-// ---------------------------------------------------------------------------
-
-static MPW_ISTREAM_VBTABLE: [i32; 2] = [0, 0x18];
-static MPW_OSTREAM_VBTABLE: [i32; 2] = [0, 0x10];
-
-unsafe extern "win64" fn mpw_stream_dtor(_this: *mut c_void, _flags: u32) -> *mut c_void {
-    _this
-}
-unsafe extern "win64" fn mpw_sb_noop(_this: *mut c_void) {}
-unsafe extern "win64" fn mpw_sb_eof(_this: *mut c_void) -> i32 { -1 }
-unsafe extern "win64" fn mpw_sb_weof(_this: *mut c_void) -> u16 { 0xFFFF }
-unsafe extern "win64" fn mpw_sb_zero(_this: *mut c_void) -> i64 { 0 }
-unsafe extern "win64" fn mpw_sb_seekoff(
-    _this: *mut c_void,
-    out: *mut [i64; 3],
-    _off: i64,
-    _way: i32,
-    _mode: i32,
-) -> *mut [i64; 3] {
-    if !out.is_null() {
-        ptr::write_unaligned(out, [-1, 0, 0]);
-    }
-    out
-}
-unsafe extern "win64" fn mpw_sb_seekpos(
-    _this: *mut c_void,
-    out: *mut [i64; 3],
-    _pos: *const [i64; 3],
-    _mode: i32,
-) -> *mut [i64; 3] {
-    if !out.is_null() {
-        ptr::write_unaligned(out, [-1, 0, 0]);
-    }
-    out
-}
-unsafe extern "win64" fn mpw_sb_sync(_this: *mut c_void) -> i32 { 0 }
-unsafe extern "win64" fn mpw_sb_self(this: *mut c_void, _buf: *mut c_void, _n: i64) -> *mut c_void {
-    this
-}
-unsafe extern "win64" fn mpw_sb_overflow(_this: *mut c_void, ch: i32) -> i32 {
-    if ch == -1 { 0 } else { ch }
-}
-unsafe extern "win64" fn mpw_sb_w_overflow(_this: *mut c_void, ch: u16) -> u16 {
-    if ch == 0xFFFF { 0 } else { ch }
-}
-unsafe extern "win64" fn mpw_sb_xsputn(_this: *mut c_void, _src: *const u8, count: i64) -> i64 {
-    count.max(0)
-}
-unsafe extern "win64" fn mpw_sb_w_xsputn(_this: *mut c_void, _src: *const u16, count: i64) -> i64 {
-    count.max(0)
-}
-
-static MPW_BASIC_IOS_VTABLE: [Ptr; 1] = [Ptr(mpw_stream_dtor as *const ())];
-static MPW_BASIC_IOS_W_VTABLE: [Ptr; 1] = [Ptr(mpw_stream_dtor as *const ())];
-
-static MPW_STREAMBUF_VTABLE: [Ptr; 15] = [
-    Ptr(mpw_stream_dtor as *const ()),
-    Ptr(mpw_sb_noop as *const ()),
-    Ptr(mpw_sb_noop as *const ()),
-    Ptr(mpw_sb_overflow as *const ()),
-    Ptr(mpw_sb_eof as *const ()),
-    Ptr(mpw_sb_zero as *const ()),
-    Ptr(mpw_sb_eof as *const ()),
-    Ptr(mpw_sb_eof as *const ()),
-    Ptr(mpw_sb_zero as *const ()),
-    Ptr(mpw_sb_xsputn as *const ()),
-    Ptr(mpw_sb_seekoff as *const ()),
-    Ptr(mpw_sb_seekpos as *const ()),
-    Ptr(mpw_sb_self as *const ()),
-    Ptr(mpw_sb_sync as *const ()),
-    Ptr(mpw_sb_noop as *const ()),
-];
-
-static MPW_STREAMBUF_W_VTABLE: [Ptr; 15] = [
-    Ptr(mpw_stream_dtor as *const ()),
-    Ptr(mpw_sb_noop as *const ()),
-    Ptr(mpw_sb_noop as *const ()),
-    Ptr(mpw_sb_w_overflow as *const ()),
-    Ptr(mpw_sb_weof as *const ()),
-    Ptr(mpw_sb_zero as *const ()),
-    Ptr(mpw_sb_weof as *const ()),
-    Ptr(mpw_sb_weof as *const ()),
-    Ptr(mpw_sb_zero as *const ()),
-    Ptr(mpw_sb_w_xsputn as *const ()),
-    Ptr(mpw_sb_seekoff as *const ()),
-    Ptr(mpw_sb_seekpos as *const ()),
-    Ptr(mpw_sb_self as *const ()),
-    Ptr(mpw_sb_sync as *const ()),
-    Ptr(mpw_sb_noop as *const ()),
-];
-
-struct SyncSb(UnsafeCell<BasicStreambuf>);
-unsafe impl Sync for SyncSb {}
-
-struct SyncSbW(UnsafeCell<BasicStreambufW>);
-unsafe impl Sync for SyncSbW {}
-
-const fn empty_sb() -> BasicStreambuf {
-    BasicStreambuf {
-        vtable: MPW_STREAMBUF_VTABLE.as_ptr(),
-        gfirst: ptr::null_mut(),
-        pfirst: ptr::null_mut(),
-        igfirst: ptr::null_mut(),
-        ipfirst: ptr::null_mut(),
-        gnext: ptr::null_mut(),
-        pnext: ptr::null_mut(),
-        ignext: ptr::null_mut(),
-        ipnext: ptr::null_mut(),
-        gcount: 0,
-        pcount: 0,
-        igcount: ptr::null_mut(),
-        ipcount: ptr::null_mut(),
-        plocale: ptr::null_mut(),
-    }
-}
-
-const fn empty_sb_w() -> BasicStreambufW {
-    BasicStreambufW {
-        vtable: MPW_STREAMBUF_W_VTABLE.as_ptr(),
-        gfirst: ptr::null_mut(),
-        pfirst: ptr::null_mut(),
-        igfirst: ptr::null_mut(),
-        ipfirst: ptr::null_mut(),
-        gnext: ptr::null_mut(),
-        pnext: ptr::null_mut(),
-        ignext: ptr::null_mut(),
-        ipnext: ptr::null_mut(),
-        gcount: 0,
-        pcount: 0,
-        igcount: ptr::null_mut(),
-        ipcount: ptr::null_mut(),
-        plocale: ptr::null_mut(),
-    }
-}
-
-static CIN_BUF: SyncSb = SyncSb(UnsafeCell::new(empty_sb()));
-static CLOG_BUF: SyncSb = SyncSb(UnsafeCell::new(empty_sb()));
-static WCIN_BUF: SyncSbW = SyncSbW(UnsafeCell::new(empty_sb_w()));
-static WCOUT_BUF: SyncSbW = SyncSbW(UnsafeCell::new(empty_sb_w()));
-static WCERR_BUF: SyncSbW = SyncSbW(UnsafeCell::new(empty_sb_w()));
-static WCLOG_BUF: SyncSbW = SyncSbW(UnsafeCell::new(empty_sb_w()));
-
-#[repr(C, align(16))]
-struct StaticIstream {
-    vbtable: *const i32,
-    chcount: i64,
-    vtordisp: u64,
-    ios: BasicIos,
-}
-
-#[repr(C, align(16))]
-struct StaticIstreamW {
-    vbtable: *const i32,
-    chcount: i64,
-    vtordisp: u64,
-    ios: BasicIosW,
-}
-
-#[repr(C, align(16))]
-struct StaticOstreamW {
-    vbtable: *const i32,
-    vtordisp: u64,
-    ios: BasicIosW,
-}
-
-const fn init_basic_ios(sb: *mut BasicStreambuf, fmtfl: i32, tie: *mut c_void) -> BasicIos {
-    BasicIos {
-        vtable: MPW_BASIC_IOS_VTABLE.as_ptr(),
-        stdstr: 0,
-        mystate: 0,
-        except: 0,
-        fmtfl,
-        _pad0: 0,
-        prec: 6,
-        wide: 0,
-        arr: ptr::null_mut(),
-        calls: ptr::null_mut(),
-        ploc: ptr::null_mut(),
-        mystrbuf: sb,
-        tiestr: tie,
-        fillch: b' ',
-        _pad1: [0; 7],
-    }
-}
-
-const fn init_basic_ios_w(sb: *mut BasicStreambufW, fmtfl: i32, tie: *mut c_void) -> BasicIosW {
-    BasicIosW {
-        vtable: MPW_BASIC_IOS_W_VTABLE.as_ptr(),
-        stdstr: 0,
-        mystate: 0,
-        except: 0,
-        fmtfl,
-        _pad0: 0,
-        prec: 6,
-        wide: 0,
-        arr: ptr::null_mut(),
-        calls: ptr::null_mut(),
-        ploc: ptr::null_mut(),
-        mystrbuf: sb,
-        tiestr: tie,
-        fillch: b' ' as u16,
-        _pad1: [0; 6],
-    }
-}
-
-static STD_CIN: SharedStream<StaticIstream> = SharedStream::new(StaticIstream {
-    vbtable: MPW_ISTREAM_VBTABLE.as_ptr(),
-    chcount: 0,
-    vtordisp: 0,
-    ios: init_basic_ios(CIN_BUF.0.get(), 0x201, msvcp140::COUT.get().cast()),
-});
-
-static STD_CLOG: SharedStream<StaticOstream> = SharedStream::new(StaticOstream {
-    vbtable: MPW_OSTREAM_VBTABLE.as_ptr(),
-    vtordisp: 0,
-    ios: init_basic_ios(CLOG_BUF.0.get(), 0x201, ptr::null_mut()),
-});
-
-static STD_WCOUT: SharedStream<StaticOstreamW> = SharedStream::new(StaticOstreamW {
-    vbtable: MPW_OSTREAM_VBTABLE.as_ptr(),
-    vtordisp: 0,
-    ios: init_basic_ios_w(WCOUT_BUF.0.get(), 0x201, ptr::null_mut()),
-});
-
-static STD_WCIN: SharedStream<StaticIstreamW> = SharedStream::new(StaticIstreamW {
-    vbtable: MPW_ISTREAM_VBTABLE.as_ptr(),
-    chcount: 0,
-    vtordisp: 0,
-    ios: init_basic_ios_w(WCIN_BUF.0.get(), 0x201, STD_WCOUT.get().cast()),
-});
-
-static STD_WCERR: SharedStream<StaticOstreamW> = SharedStream::new(StaticOstreamW {
-    vbtable: MPW_OSTREAM_VBTABLE.as_ptr(),
-    vtordisp: 0,
-    ios: init_basic_ios_w(WCERR_BUF.0.get(), 0x203, STD_WCOUT.get().cast()),
-});
-
-static STD_WCLOG: SharedStream<StaticOstreamW> = SharedStream::new(StaticOstreamW {
-    vbtable: MPW_OSTREAM_VBTABLE.as_ptr(),
-    vtordisp: 0,
-    ios: init_basic_ios_w(WCLOG_BUF.0.get(), 0x201, ptr::null_mut()),
-});
 
 // ---------------------------------------------------------------------------
 // IEEE 754 floating-point constant data exports (`_Denorm` .. `_LSnan`)
 // ---------------------------------------------------------------------------
 
 #[repr(C)]
-struct FpConst64(u64);
+pub(super) struct FpConst64(u64);
 #[repr(C)]
-struct FpConst32(u32);
+pub(super) struct FpConst32(u32);
 
-static CONST_DENORM: FpConst64 = FpConst64(0x0000_0000_0000_0001);
-static CONST_HUGEVAL: FpConst64 = FpConst64(0x7ff0_0000_0000_0000);
-static CONST_INF: FpConst64 = FpConst64(0x7ff0_0000_0000_0000);
-static CONST_NAN: FpConst64 = FpConst64(0x7ff8_0000_0000_0000);
-static CONST_SNAN: FpConst64 = FpConst64(0x7ff0_0000_0000_0001);
+pub(super) static CONST_DENORM: FpConst64 = FpConst64(0x0000_0000_0000_0001);
+pub(super) static CONST_HUGEVAL: FpConst64 = FpConst64(0x7ff0_0000_0000_0000);
+pub(super) static CONST_INF: FpConst64 = FpConst64(0x7ff0_0000_0000_0000);
+pub(super) static CONST_NAN: FpConst64 = FpConst64(0x7ff8_0000_0000_0000);
+pub(super) static CONST_SNAN: FpConst64 = FpConst64(0x7ff0_0000_0000_0001);
 
-static CONST_FDENORM: FpConst32 = FpConst32(0x0000_0001);
-static CONST_FINF: FpConst32 = FpConst32(0x7f80_0000);
-static CONST_FNAN: FpConst32 = FpConst32(0x7fc0_0000);
-static CONST_FSNAN: FpConst32 = FpConst32(0x7f80_0001);
+pub(super) static CONST_FDENORM: FpConst32 = FpConst32(0x0000_0001);
+pub(super) static CONST_FINF: FpConst32 = FpConst32(0x7f80_0000);
+pub(super) static CONST_FNAN: FpConst32 = FpConst32(0x7fc0_0000);
+pub(super) static CONST_FSNAN: FpConst32 = FpConst32(0x7f80_0001);
 
 // ---------------------------------------------------------------------------
 // Threading & synchronization extensions (`_Mtx_*`, `_Cnd_*`, `_Thrd_*`, `xtime`)
 // ---------------------------------------------------------------------------
 
-unsafe extern "win64" fn mpw_mtx_init(out: *mut *mut MtxInternal, ty: i32) -> i32 {
+pub(super) unsafe extern "win64" fn mpw_mtx_init(out: *mut *mut MtxInternal, ty: i32) -> i32 {
     if out.is_null() {
         return 4; // _Thrd_error
     }
@@ -768,7 +62,7 @@ unsafe extern "win64" fn mpw_mtx_init(out: *mut *mut MtxInternal, ty: i32) -> i3
     0 // _Thrd_success
 }
 
-unsafe extern "win64" fn mpw_mtx_destroy(mtx: *mut MtxInternal) {
+pub(super) unsafe extern "win64" fn mpw_mtx_destroy(mtx: *mut MtxInternal) {
     if mtx.is_null() {
         return;
     }
@@ -776,33 +70,15 @@ unsafe extern "win64" fn mpw_mtx_destroy(mtx: *mut MtxInternal) {
     crate::ucrt::heap::free(mtx.cast());
 }
 
-unsafe extern "win64" fn mpw_mtx_clear_owner(mtx: *mut MtxInternal) {
-    if !mtx.is_null() {
-        let mut m = ptr::read_unaligned(mtx);
-        m.thread_id = u32::MAX;
-        m.count = m.count.saturating_sub(1);
-        ptr::write_unaligned(mtx, m);
-    }
-}
-
-unsafe extern "win64" fn mpw_mtx_reset_owner(mtx: *mut MtxInternal) {
-    if !mtx.is_null() {
-        let mut m = ptr::read_unaligned(mtx);
-        m.thread_id = GetCurrentThreadId();
-        m.count = m.count.saturating_add(1);
-        ptr::write_unaligned(mtx, m);
-    }
-}
-
-unsafe extern "win64" fn mpw_mtx_getconcrtcs(mtx: *mut MtxInternal) -> *mut c_void {
+pub(super) unsafe extern "win64" fn mpw_mtx_getconcrtcs(mtx: *mut MtxInternal) -> *mut c_void {
     if mtx.is_null() {
         ptr::null_mut()
     } else {
-        (mtx as *mut u8).add(std::mem::offset_of!(MtxInternal, cs_pad0)).cast()
+        ptr::addr_of_mut!((*mtx).srwlock).cast()
     }
 }
 
-unsafe extern "win64" fn mpw_cnd_init(out: *mut *mut CndInternal) -> i32 {
+pub(super) unsafe extern "win64" fn mpw_cnd_init(out: *mut *mut CndInternal) -> i32 {
     if out.is_null() {
         return 4;
     }
@@ -815,7 +91,7 @@ unsafe extern "win64" fn mpw_cnd_init(out: *mut *mut CndInternal) -> i32 {
     0
 }
 
-unsafe extern "win64" fn mpw_cnd_destroy(cnd: *mut CndInternal) {
+pub(super) unsafe extern "win64" fn mpw_cnd_destroy(cnd: *mut CndInternal) {
     if cnd.is_null() {
         return;
     }
@@ -823,7 +99,7 @@ unsafe extern "win64" fn mpw_cnd_destroy(cnd: *mut CndInternal) {
     crate::ucrt::heap::free(cnd.cast());
 }
 
-unsafe extern "win64" fn mpw_thrd_current(out: *mut ThrdT) -> *mut ThrdT {
+pub(super) unsafe extern "win64" fn mpw_thrd_current(out: *mut ThrdT) -> *mut ThrdT {
     if !out.is_null() {
         ptr::write_unaligned(
             out,
@@ -836,7 +112,7 @@ unsafe extern "win64" fn mpw_thrd_current(out: *mut ThrdT) -> *mut ThrdT {
     out
 }
 
-unsafe extern "win64" fn mpw_thrd_equal(a: *const ThrdT, b: *const ThrdT) -> i32 {
+pub(super) unsafe extern "win64" fn mpw_thrd_equal(a: *const ThrdT, b: *const ThrdT) -> i32 {
     if a.is_null() || b.is_null() {
         return 0;
     }
@@ -845,7 +121,7 @@ unsafe extern "win64" fn mpw_thrd_equal(a: *const ThrdT, b: *const ThrdT) -> i32
     i32::from(ta.id == tb.id)
 }
 
-unsafe extern "win64" fn mpw_thrd_start(
+pub(super) unsafe extern "win64" fn mpw_thrd_start(
     thr: *mut ThrdT,
     entry: *mut c_void,
     arg: *mut c_void,
@@ -854,14 +130,14 @@ unsafe extern "win64" fn mpw_thrd_start(
         return 4;
     }
     let mut tid: u32 = 0;
-    let h = crate::kernel32::threads::CreateThread(
+    let h = crate::ucrt::runtime::_beginthreadex(
         ptr::null_mut(),
         0,
-        Some(std::mem::transmute(entry)),
+        Some(std::mem::transmute::<*mut c_void, crate::thread::ThreadProc>(entry)),
         arg,
         0,
         &mut tid,
-    );
+    ) as *mut c_void;
     if h.is_null() {
         return 4;
     }
@@ -869,7 +145,7 @@ unsafe extern "win64" fn mpw_thrd_start(
     0
 }
 
-unsafe extern "win64" fn mpw_thrd_create(
+pub(super) unsafe extern "win64" fn mpw_thrd_create(
     thr: *mut ThrdT,
     entry: *mut c_void,
     arg: *mut c_void,
@@ -880,7 +156,7 @@ unsafe extern "win64" fn mpw_thrd_create(
 const TICKS_PER_SEC: i64 = 10_000_000;
 const NANOS_PER_SEC: i64 = 1_000_000_000;
 
-unsafe extern "win64" fn mpw_xtime_get(t: *mut Xtime, base: i32) -> i32 {
+pub(super) unsafe extern "win64" fn mpw_xtime_get(t: *mut Xtime, base: i32) -> i32 {
     if t.is_null() || base != 1 {
         return 0;
     }
@@ -895,30 +171,20 @@ unsafe extern "win64" fn mpw_xtime_get(t: *mut Xtime, base: i32) -> i32 {
     1
 }
 
-unsafe extern "win64" fn mpw_xtime_diff_to_millis2(t1: *const Xtime, t2: *const Xtime) -> i32 {
+pub(super) unsafe extern "win64" fn mpw_xtime_diff_to_millis2(t1: *const Xtime, t2: *const Xtime) -> i32 {
     if t1.is_null() || t2.is_null() {
         return 0;
     }
     let a = ptr::read_unaligned(t1);
     let b = ptr::read_unaligned(t2);
-    let mut diff_sec = a.sec.saturating_sub(b.sec);
-    let mut diff_nsec = (a.nsec as i64) - (b.nsec as i64);
-    diff_sec += diff_nsec / NANOS_PER_SEC;
-    diff_nsec %= NANOS_PER_SEC;
-    if diff_nsec < 0 {
-        diff_sec -= 1;
-        diff_nsec += NANOS_PER_SEC;
-    }
-    if diff_sec < 0 || (diff_sec == 0 && diff_nsec <= 0) {
-        return 0;
-    }
-    let ms = diff_sec
-        .saturating_mul(1000)
-        .saturating_add((diff_nsec + 999_999) / 1_000_000);
-    ms.min(i32::MAX as i64) as i32
+    // The public result is a Windows LONG. Preserve its low 32 bits on
+    // overflow (Wine 12.0-rc2 dlls/msvcp120/tests/msvcp120.c).
+    let ns = (i128::from(a.sec) - i128::from(b.sec)) * i128::from(NANOS_PER_SEC)
+        + i128::from(a.nsec) - i128::from(b.nsec);
+    ((ns.max(0) + 999_999) / 1_000_000) as i32
 }
 
-unsafe extern "win64" fn mpw_xtime_diff_to_millis(t: *const Xtime) -> i32 {
+pub(super) unsafe extern "win64" fn mpw_xtime_diff_to_millis(t: *const Xtime) -> i32 {
     if t.is_null() {
         return 0;
     }
@@ -932,174 +198,187 @@ unsafe extern "win64" fn mpw_xtime_diff_to_millis(t: *const Xtime) -> i32 {
 // ---------------------------------------------------------------------------
 
 #[repr(C)]
-struct Ctypevec {
-    page: u32,
-    _pad0: u32,
-    table: *const i16,
-    delfl: i32,
-    _pad1: u32,
-    locale_name: *mut u16,
+pub(super) struct Ctypevec {
+    pub(super) page: u32,
+    pub(super) _pad0: u32,
+    pub(super) table: *const i16,
+    pub(super) delfl: i32,
+    pub(super) _pad1: u32,
+    pub(super) locale_name: *mut u16,
 }
 
-unsafe extern "win64" fn mpw_getctype(out: *mut Ctypevec) -> *mut Ctypevec {
+// Wine 12.0-rc2 dlls/msvcp90/locale.c. Copyright 2010 Piotr Caban
+// for CodeWeavers, LGPL-2.1-or-later. _Getctype returns an owned snapshot,
+// unlike the borrowed, interned name in _Getcoll.
+const _: () = assert!(std::mem::size_of::<Ctypevec>() == 32);
+
+unsafe fn crt_name(category: usize) -> *const u16 {
+    crate::ucrt::locale::___lc_locale_name_func().add(category).read_unaligned()
+}
+
+pub(super) unsafe extern "win64" fn mpw_getctype(out: *mut Ctypevec) -> *mut Ctypevec {
+    if out.is_null() {
+        return out;
+    }
+    let table = crate::ucrt::heap::malloc(256 * 2).cast::<i16>();
+    if table.is_null() {
+        return ptr::null_mut();
+    }
+    let name = crt_name(1);
+    let locale_name = crate::ucrt::string::_wcsdup(name);
+    if !name.is_null() && locale_name.is_null() {
+        crate::ucrt::heap::free(table.cast());
+        return ptr::null_mut();
+    }
+    ptr::copy_nonoverlapping(crate::ucrt::string::__pctype_func().cast::<u8>(), table.cast(), 512);
+    out.write_unaligned(Ctypevec {
+        page: crate::ucrt::locale::___lc_codepage_func(),
+        _pad0: 0,
+        table,
+        delfl: 1,
+        _pad1: 0,
+        locale_name,
+    });
+    out
+}
+
+pub(super) unsafe extern "win64" fn mpw_getcvt(out: *mut Cvtvec) -> *mut Cvtvec {
+    msvcp140::codecvt::getcvt(out)
+}
+
+pub(super) unsafe extern "win64" fn mpw_getcoll(out: *mut Collvec) -> *mut Collvec {
     if !out.is_null() {
-        ptr::write_unaligned(
-            out,
-            Ctypevec {
-                page: 0,
-                _pad0: 0,
-                table: crate::ucrt::string::__pctype_func() as *const i16,
-                delfl: 0,
-                _pad1: 0,
-                locale_name: ptr::null_mut(),
-            },
-        );
+        out.write_unaligned(Collvec {
+            page: crate::ucrt::locale::___lc_collate_cp_func(),
+            _pad: 0,
+            locale_name: crt_name(1).cast_mut(),
+        });
     }
     out
 }
 
-unsafe extern "win64" fn mpw_getcvt(out: *mut Cvtvec) -> *mut Cvtvec {
-    if !out.is_null() {
-        ptr::write_unaligned(
-            out,
-            Cvtvec {
-                page: 0,
-                mb_cur_max: 1,
-                is_clocale: 1,
-                is_lead_byte: [0u8; 32],
-            },
-        );
+pub(super) unsafe extern "win64" fn mpw_getdateorder() -> i32 {
+    let mut value = [0u16; 2];
+    let count = crate::kernel32::string::GetLocaleInfoEx(crt_name(5), 0x22, value.as_mut_ptr(), 2);
+    match (count, value[0]) {
+        (2, 0x30) => 2, // mdy
+        (2, 0x31) => 1, // dmy
+        (2, 0x32) => 3, // ymd
+        _ => 0,
     }
-    out
 }
 
-unsafe extern "win64" fn mpw_getcoll(out: *mut Collvec) -> *mut Collvec {
-    if !out.is_null() {
-        ptr::write_unaligned(
-            out,
-            Collvec {
-                page: 0,
-                _pad: 0,
-                locale_name: ptr::null_mut(),
-            },
-        );
-    }
-    out
+pub(super) unsafe extern "win64" fn mpw_getwctype(ch: u16, _cvt: *const c_void) -> i16 {
+    crate::kernel32::string::ctype1(ch) as i16
 }
 
-unsafe extern "win64" fn mpw_getdateorder() -> i32 {
-    1 // std::time_base::mdy
-}
-
-#[inline]
-fn classify_wchar(ch: u32) -> i16 {
-    if ch > 0x7f {
-        return 0;
-    }
-    let b = ch as u8;
-    let mut m: i16 = 0;
-    if b.is_ascii_uppercase() {
-        m |= 0x0001;
-    }
-    if b.is_ascii_lowercase() {
-        m |= 0x0002;
-    }
-    if b.is_ascii_digit() {
-        m |= 0x0004;
-    }
-    if matches!(b, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r') {
-        m |= 0x0008;
-    }
-    if b.is_ascii_punctuation() {
-        m |= 0x0010;
-    }
-    if b.is_ascii_control() {
-        m |= 0x0020;
-    }
-    if b == b' ' {
-        m |= 0x0040;
-    }
-    if b.is_ascii_hexdigit() {
-        m |= 0x0080;
-    }
-    if b.is_ascii_alphabetic() {
-        m |= 0x0100;
-    }
-    m
-}
-
-unsafe extern "win64" fn mpw_getwctype(ch: u16, _cvt: *const c_void) -> i16 {
-    classify_wchar(ch as u32)
-}
-
-unsafe extern "win64" fn mpw_getwctypes(
+pub(super) unsafe extern "win64" fn mpw_getwctypes(
     first: *const u16,
     last: *const u16,
     dest: *mut i16,
     _cvt: *const c_void,
 ) -> *const u16 {
-    if first.is_null() || last.is_null() || dest.is_null() {
+    if first.is_null() || last.is_null() || dest.is_null() || (last as usize ^ first as usize) & 1 != 0 {
         return last;
     }
     let mut cur = first;
     let mut out = dest;
     while (cur as usize) < (last as usize) {
         let ch = ptr::read_unaligned(cur);
-        ptr::write_unaligned(out, classify_wchar(ch as u32));
+        ptr::write_unaligned(out, crate::kernel32::string::ctype1(ch) as i16);
         cur = cur.add(1);
         out = out.add(1);
     }
     last
 }
 
-unsafe extern "win64" fn mpw_tolower(ch: i32, _cvt: *const c_void) -> i32 {
-    if (b'A' as i32..=b'Z' as i32).contains(&ch) {
-        ch + 32
+// The C locale converts only ASCII. Other locales may supply a packed DBCS
+// character. Decode it under the snapshot's code page, then map and encode.
+unsafe fn narrow_case(ch: i32, cvt: *const c_void, upper: bool) -> i32 {
+    let page = if cvt.is_null() {
+        crate::ucrt::locale::___lc_codepage_func()
     } else {
-        ch
+        cvt.cast::<u32>().read_unaligned()
+    };
+    if page == 0 {
+        if !(0..=127).contains(&ch) {
+            return ch;
+        }
+        let b = ch as u8;
+        return i32::from(if upper { b.to_ascii_uppercase() } else { b.to_ascii_lowercase() });
+    }
+    if !(0..=0xffff).contains(&ch) {
+        return ch;
+    }
+    let input = (ch as u16).to_be_bytes();
+    let input = &input[usize::from(ch <= 255)..];
+    let mut wide = 0u16;
+    if MultiByteToWideChar(page, 8, input.as_ptr(), input.len() as i32, &mut wide, 1) != 1 {
+        return ch;
+    }
+    let mapped = if upper { crate::ucrt::string::towupper(wide) } else { crate::ucrt::string::towlower(wide) };
+    if mapped == wide {
+        return ch;
+    }
+    let mut output = [0u8; 2];
+    let mut replaced = 0;
+    match WideCharToMultiByte(page, 0, &mapped, 1, output.as_mut_ptr(), 2, ptr::null(), &mut replaced) {
+        1 if replaced == 0 => i32::from(output[0]),
+        2 if replaced == 0 => i32::from(u16::from_be_bytes(output)),
+        _ => ch,
     }
 }
 
-unsafe extern "win64" fn mpw_toupper(ch: i32, _cvt: *const c_void) -> i32 {
-    if (b'a' as i32..=b'z' as i32).contains(&ch) {
-        ch - 32
-    } else {
-        ch
-    }
+pub(super) unsafe extern "win64" fn mpw_tolower(ch: i32, cvt: *const c_void) -> i32 {
+    narrow_case(ch, cvt, false)
 }
 
-unsafe extern "win64" fn mpw_towlower(ch: u16, _cvt: *const c_void) -> u16 {
-    if (b'A' as u16..=b'Z' as u16).contains(&ch) {
-        ch + 32
-    } else {
-        ch
-    }
+pub(super) unsafe extern "win64" fn mpw_toupper(ch: i32, cvt: *const c_void) -> i32 {
+    narrow_case(ch, cvt, true)
 }
 
-unsafe extern "win64" fn mpw_towupper(ch: u16, _cvt: *const c_void) -> u16 {
-    if (b'a' as u16..=b'z' as u16).contains(&ch) {
-        ch - 32
-    } else {
-        ch
-    }
+pub(super) unsafe extern "win64" fn mpw_towlower(ch: u16, _cvt: *const c_void) -> u16 {
+    crate::ucrt::string::towlower(ch)
 }
 
-unsafe extern "win64" fn mpw_wcrtomb(
+pub(super) unsafe extern "win64" fn mpw_towupper(ch: u16, _cvt: *const c_void) -> u16 {
+    crate::ucrt::string::towupper(ch)
+}
+
+pub(super) unsafe extern "win64" fn mpw_wcrtomb(
     dst: *mut u8,
     wc: u16,
     ps: *mut u64,
     _cvt: *const c_void,
 ) -> i32 {
-    crate::ucrt::convert::wcrtomb(dst, wc, ps.cast()) as i32
+    msvcp140::codecvt::wcrtomb(dst, wc, ps, _cvt.cast())
 }
 
-unsafe extern "win64" fn mpw_wcscoll(
+pub(super) unsafe extern "win64" fn mpw_wcscoll(
     a_beg: *const u16,
     a_end: *const u16,
     b_beg: *const u16,
     b_end: *const u16,
-    _coll: *const c_void,
+    coll: *const c_void,
 ) -> i32 {
+    let name = if coll.is_null() {
+        crt_name(1)
+    } else {
+        coll.cast::<Collvec>().read_unaligned().locale_name
+    };
+    if !name.is_null() {
+        let len_a = (a_end as usize).saturating_sub(a_beg as usize) / 2;
+        let len_b = (b_end as usize).saturating_sub(b_beg as usize) / 2;
+        let (Ok(na), Ok(nb)) = (i32::try_from(len_a), i32::try_from(len_b)) else {
+            return -2;
+        };
+        return crate::kernel32::string::CompareStringEx(
+            name, 0, a_beg, na, b_beg, nb, ptr::null_mut(), ptr::null_mut(), 0,
+        ) - 2;
+    }
+    if a_beg.is_null() || b_beg.is_null() {
+        return -2;
+    }
     let mut pa = a_beg;
     let mut pb = b_beg;
     while (pa as usize) < (a_end as usize) && (pb as usize) < (b_end as usize) {
@@ -1120,12 +399,12 @@ unsafe extern "win64" fn mpw_wcscoll(
     }
 }
 
-unsafe extern "win64" fn mpw_wcsxfrm(
+pub(super) unsafe extern "win64" fn mpw_wcsxfrm(
     dst_beg: *mut u16,
     dst_end: *mut u16,
     src_beg: *const u16,
     src_end: *const u16,
-    _coll: *const c_void,
+    coll: *const c_void,
 ) -> usize {
     let src_len = if src_beg.is_null() || src_end.is_null() || (src_end as usize) < (src_beg as usize) {
         0
@@ -1137,14 +416,43 @@ unsafe extern "win64" fn mpw_wcsxfrm(
     } else {
         (dst_end as usize - dst_beg as usize) / 2
     };
-    let n = src_len.min(dst_len);
-    if n > 0 {
-        ptr::copy_nonoverlapping(src_beg as *const u8, dst_beg as *mut u8, n * 2);
+    let name = if coll.is_null() {
+        crt_name(1)
+    } else {
+        coll.cast::<Collvec>().read_unaligned().locale_name
+    };
+    if name.is_null() {
+        // No partial key may be returned when the caller is sizing a buffer.
+        if src_len != 0 && src_len <= dst_len {
+            ptr::copy(src_beg.cast::<u8>(), dst_beg.cast(), src_len * 2);
+        }
+        return src_len;
     }
-    src_len
+    let Ok(n) = i32::try_from(src_len) else { return i32::MAX as usize };
+    let key = |out, cap| crate::kernel32::string::LCMapStringEx(
+        name, 0x400, src_beg, n, out, cap, ptr::null_mut(), ptr::null_mut(), 0,
+    );
+    let size = key(ptr::null_mut(), 0);
+    if size <= 0 {
+        return i32::MAX as usize;
+    }
+    if size as usize <= dst_len {
+        if key(dst_beg, size) != size {
+            return i32::MAX as usize;
+        }
+        // LCMAP_SORTKEY returns bytes. Expand in reverse so a widening
+        // write never overwrites a byte that has yet to be read.
+        for i in (0..size as usize).rev() {
+            dst_beg.add(i).write_unaligned(u16::from(*dst_beg.cast::<u8>().add(i)));
+        }
+    }
+    size as usize
 }
 
-unsafe extern "win64" fn mpw_crt_compare_string_a(
+// Wine 12.0-rc2 dlls/msvcrt/locale.c. Copyright 2000 Jon Griffiths,
+// LGPL-2.1-or-later. The eight-argument ANSI adapter receives its own
+// conversion page, independently of the machine's ACP.
+pub(super) unsafe extern "win64" fn mpw_crt_compare_string_a(
     lcid: u32,
     flags: u32,
     s1: *const u8,
@@ -1155,7 +463,7 @@ unsafe extern "win64" fn mpw_crt_compare_string_a(
     CompareStringA(lcid, flags, s1, n1, s2, n2)
 }
 
-unsafe extern "win64" fn mpw_crt_compare_string_w(
+pub(super) unsafe extern "win64" fn mpw_crt_compare_string_w(
     lcid: u32,
     flags: u32,
     s1: *const u16,
@@ -1166,20 +474,39 @@ unsafe extern "win64" fn mpw_crt_compare_string_w(
     CompareStringW(lcid, flags, s1, n1, s2, n2)
 }
 
-unsafe extern "win64" fn mpw_crt_lcmap_string_a(
+pub(super) unsafe extern "win64" fn mpw_crt_lcmap_string_a(
     lcid: u32,
     flags: u32,
     src: *const u8,
     src_len: i32,
     dst: *mut u8,
     dst_len: i32,
-    _cp: u32,
+    cp: u32,
     _b_error: i32,
 ) -> i32 {
-    LCMapStringA(lcid, flags, src, src_len, dst, dst_len)
+    let count = MultiByteToWideChar(cp, 8, src, src_len, ptr::null_mut(), 0);
+    if count <= 0 {
+        return 0;
+    }
+    let mut input = vec![0u16; count as usize];
+    if MultiByteToWideChar(cp, 8, src, src_len, input.as_mut_ptr(), count) != count {
+        return 0;
+    }
+    if flags & 0x400 != 0 {
+        return LCMapStringW(lcid, flags, input.as_ptr(), count, dst.cast(), dst_len);
+    }
+    let needed = LCMapStringW(lcid, flags, input.as_ptr(), count, ptr::null_mut(), 0);
+    if needed <= 0 {
+        return 0;
+    }
+    let mut output = vec![0u16; needed as usize];
+    if LCMapStringW(lcid, flags, input.as_ptr(), count, output.as_mut_ptr(), needed) != needed {
+        return 0;
+    }
+    WideCharToMultiByte(cp, 0, output.as_ptr(), needed, dst, dst_len, ptr::null(), ptr::null_mut())
 }
 
-unsafe extern "win64" fn mpw_crt_lcmap_string_w(
+pub(super) unsafe extern "win64" fn mpw_crt_lcmap_string_w(
     lcid: u32,
     flags: u32,
     src: *const u16,
@@ -1199,13 +526,16 @@ unsafe extern "win64" fn mpw_crt_lcmap_string_w(
 mod host_libm {
     extern "C" {
         pub fn ldexp(x: f64, exp: i32) -> f64;
+        pub fn frexp(x: f64, exp: *mut i32) -> f64;
     }
 }
 
-/// MSVC Dinkumware `short _Exp(double *px, double y, short eoff)`:
+/// The MSVC ymath.h declaration and the mangled _Ctr / _Ctraits methods use a
+/// short exponent even though Wine 12 dlls/msvcp90/math.c uses int for _Exp.
+/// MSVC Dinkumware `short _Exp(double *px, double y, short eoff)`
 /// computes `*px = y * exp(*px) * 2^eoff` without spurious intermediate overflow/NaN
 /// and returns the MSVC FP class code (`0` = zero, `-1` = finite, `1` = inf, `2` = NaN).
-unsafe extern "win64" fn mpw_exp(px: *mut f64, y: f64, eoff: i16) -> i16 {
+pub(super) unsafe extern "win64" fn mpw_exp(px: *mut f64, y: f64, eoff: i16) -> i16 {
     if px.is_null() {
         return 0;
     }
@@ -1236,10 +566,11 @@ unsafe extern "win64" fn mpw_exp(px: *mut f64, y: f64, eoff: i16) -> i16 {
     } else {
         let k = scaled_log2.floor();
         let frac = x - k * std::f64::consts::LN_2;
-        let total_exp = (k as i64)
-            .saturating_add(eoff as i64)
-            .clamp(i32::MIN as i64, i32::MAX as i64) as i32;
-        host_libm::ldexp(y * frac.exp(), total_exp)
+        // Normalize the multiplier first. A large y can overflow the
+        // fractional product even when the final exponent is negative.
+        let mut extra = 0;
+        let mantissa = host_libm::frexp(y, &mut extra);
+        host_libm::ldexp(mantissa * frac.exp(), k as i32 + i32::from(eoff) + extra)
     };
     ptr::write_unaligned(px, v);
     if v.is_nan() {
@@ -1248,33 +579,35 @@ unsafe extern "win64" fn mpw_exp(px: *mut f64, y: f64, eoff: i16) -> i16 {
         1
     } else if v == 0.0 {
         0
+    } else if v.is_subnormal() {
+        -2
     } else {
         -1
     }
 }
 crate::win64_bridge!(fn mpw_exp(*mut f64, f64, i16) -> i16);
 
-unsafe extern "win64" fn mpw_cosh(x: f64, y: f64) -> f64 {
+pub(super) unsafe extern "win64" fn mpw_cosh(x: f64, y: f64) -> f64 {
     y * x.cosh()
 }
 crate::win64_bridge!(fn mpw_cosh(f64, f64) -> f64);
 
-unsafe extern "win64" fn mpw_sinh(x: f64, y: f64) -> f64 {
+pub(super) unsafe extern "win64" fn mpw_sinh(x: f64, y: f64) -> f64 {
     y * x.sinh()
 }
 crate::win64_bridge!(fn mpw_sinh(f64, f64) -> f64);
 
-unsafe extern "win64" fn mpw_fcosh(x: f32, y: f32) -> f32 {
+pub(super) unsafe extern "win64" fn mpw_fcosh(x: f32, y: f32) -> f32 {
     y * x.cosh()
 }
 crate::win64_bridge!(fn mpw_fcosh(f32, f32) -> f32);
 
-unsafe extern "win64" fn mpw_fsinh(x: f32, y: f32) -> f32 {
+pub(super) unsafe extern "win64" fn mpw_fsinh(x: f32, y: f32) -> f32 {
     y * x.sinh()
 }
 crate::win64_bridge!(fn mpw_fsinh(f32, f32) -> f32);
 
-unsafe extern "win64" fn mpw_dtest(px: *const f64) -> i16 {
+pub(super) unsafe extern "win64" fn mpw_dtest(px: *const f64) -> i16 {
     if px.is_null() {
         return 0;
     }
@@ -1285,12 +618,14 @@ unsafe extern "win64" fn mpw_dtest(px: *const f64) -> i16 {
         1
     } else if x == 0.0 {
         0
+    } else if x.is_subnormal() {
+        -2
     } else {
         -1
     }
 }
 
-unsafe extern "win64" fn mpw_fdtest(px: *const f32) -> i16 {
+pub(super) unsafe extern "win64" fn mpw_fdtest(px: *const f32) -> i16 {
     if px.is_null() {
         return 0;
     }
@@ -1301,475 +636,123 @@ unsafe extern "win64" fn mpw_fdtest(px: *const f32) -> i16 {
         1
     } else if x == 0.0 {
         0
+    } else if x.is_subnormal() {
+        -2
     } else {
         -1
     }
 }
 
-unsafe extern "win64" fn mpw_stodx(s: *const u8, endp: *mut *mut u8, pten: i32, perr: *mut i32) -> f64 {
+// Win32 long stays 32 bits even on x64. The x variants report conversion
+// errors separately and restore the caller's errno on success. Based on Wine
+// 12.0-rc2 dlls/msvcp90/locale.c, Copyright 2010 Piotr Caban for CodeWeavers,
+// LGPL-2.1-or-later.
+unsafe fn sto_result<T>(perr: *mut i32, parse: impl FnOnce() -> T) -> T {
+    use crate::ucrt::errno;
+    let old = errno::get();
+    errno::set(0);
+    let value = parse();
+    let status = errno::get();
+    if status == 0 {
+        errno::set(old);
+    }
     if !perr.is_null() {
-        ptr::write_unaligned(perr, 0);
+        perr.write_unaligned(status);
     }
-    let v = crate::ucrt::convert::strtod(s, endp.cast());
-    let scaled = if pten == 0 { v } else { v * 10.0f64.powi(pten) };
-    if scaled.is_infinite() && !perr.is_null() {
-        ptr::write_unaligned(perr, 1);
-    }
-    scaled
+    value
+}
+
+pub(super) unsafe extern "win64" fn mpw_stodx(s: *const u8, endp: *mut *mut u8, pten: i32, perr: *mut i32) -> f64 {
+    sto_result(perr, || mpw_stod(s, endp, pten))
 }
 crate::win64_bridge!(fn mpw_stodx(*const u8, *mut *mut u8, i32, *mut i32) -> f64);
 
-unsafe extern "win64" fn mpw_stod(s: *const u8, endp: *mut *mut u8, pten: i32) -> f64 {
-    mpw_stodx(s, endp, pten, ptr::null_mut())
+pub(super) unsafe extern "win64" fn mpw_stod(s: *const u8, endp: *mut *mut u8, pten: i32) -> f64 {
+    use crate::ucrt::errno;
+    let value = crate::ucrt::convert::strtod(s, endp.cast());
+    if pten == 0 {
+        return value;
+    }
+    let scale = 10.0f64.powf(f64::from(pten));
+    if scale.is_infinite() || scale == 0.0 {
+        errno::set(errno::ERANGE);
+    }
+    value * scale
 }
 crate::win64_bridge!(fn mpw_stod(*const u8, *mut *mut u8, i32) -> f64);
 
-unsafe extern "win64" fn mpw_stofx(s: *const u8, endp: *mut *mut u8, pten: i32, perr: *mut i32) -> f32 {
+pub(super) unsafe extern "win64" fn mpw_stofx(s: *const u8, endp: *mut *mut u8, pten: i32, perr: *mut i32) -> f32 {
     mpw_stodx(s, endp, pten, perr) as f32
 }
 crate::win64_bridge!(fn mpw_stofx(*const u8, *mut *mut u8, i32, *mut i32) -> f32);
 
-unsafe extern "win64" fn mpw_stof(s: *const u8, endp: *mut *mut u8, pten: i32) -> f32 {
-    mpw_stodx(s, endp, pten, ptr::null_mut()) as f32
+pub(super) unsafe extern "win64" fn mpw_stof(s: *const u8, endp: *mut *mut u8, pten: i32) -> f32 {
+    mpw_stod(s, endp, pten) as f32
 }
 crate::win64_bridge!(fn mpw_stof(*const u8, *mut *mut u8, i32) -> f32);
 
-unsafe extern "win64" fn mpw_stolx(s: *const u8, endp: *mut *mut u8, base: i32, perr: *mut i32) -> i32 {
-    if !perr.is_null() {
-        ptr::write_unaligned(perr, 0);
+pub(super) unsafe extern "win64" fn mpw_stolx(s: *const u8, endp: *mut *mut u8, base: i32, perr: *mut i32) -> i32 {
+    let mut err = 0;
+    let value = mpw_stollx(s, endp, base, &mut err);
+    if err == 0 && i32::try_from(value).is_err() {
+        err = crate::ucrt::errno::ERANGE;
     }
-    crate::ucrt::convert::strtol(s, endp.cast(), base)
+    if !perr.is_null() {
+        perr.write_unaligned(err);
+    }
+    value as i32
 }
 
-unsafe extern "win64" fn mpw_stoulx(s: *const u8, endp: *mut *mut u8, base: i32, perr: *mut i32) -> u32 {
-    if !perr.is_null() {
-        ptr::write_unaligned(perr, 0);
+pub(super) unsafe extern "win64" fn mpw_stoulx(s: *const u8, endp: *mut *mut u8, base: i32, perr: *mut i32) -> u32 {
+    let mut err = 0;
+    let negative = !s.is_null() && s.read() == b'-';
+    let value = mpw_stoullx(if negative { s.add(1) } else { s }, endp, base, &mut err);
+    if err == 0 && u32::try_from(value).is_err() {
+        err = crate::ucrt::errno::ERANGE;
     }
-    crate::ucrt::convert::strtoul(s, endp.cast(), base)
+    if !perr.is_null() {
+        perr.write_unaligned(err);
+    }
+    if negative { (value as u32).wrapping_neg() } else { value as u32 }
 }
 
-unsafe extern "win64" fn mpw_stoul(s: *const u8, endp: *mut *mut u8, base: i32) -> u32 {
-    crate::ucrt::convert::strtoul(s, endp.cast(), base)
+pub(super) unsafe extern "win64" fn mpw_stoul(s: *const u8, endp: *mut *mut u8, base: i32) -> u32 {
+    let mut err = 0;
+    let value = mpw_stoulx(s, endp, base, &mut err);
+    if err != 0 {
+        crate::ucrt::errno::set(err);
+    }
+    value
 }
 
-unsafe extern "win64" fn mpw_stollx(s: *const u8, endp: *mut *mut u8, base: i32, perr: *mut i32) -> i64 {
-    if !perr.is_null() {
-        ptr::write_unaligned(perr, 0);
-    }
+pub(super) unsafe extern "win64" fn mpw_stollx(s: *const u8, endp: *mut *mut u8, base: i32, perr: *mut i32) -> i64 {
+    sto_result(perr, || mpw_stoll(s, endp, base))
+}
+
+pub(super) unsafe extern "win64" fn mpw_stoll(s: *const u8, endp: *mut *mut u8, base: i32) -> i64 {
     crate::ucrt::convert::_strtoi64(s, endp.cast(), base)
 }
 
-unsafe extern "win64" fn mpw_stoll(s: *const u8, endp: *mut *mut u8, base: i32) -> i64 {
-    crate::ucrt::convert::_strtoi64(s, endp.cast(), base)
+pub(super) unsafe extern "win64" fn mpw_stoullx(s: *const u8, endp: *mut *mut u8, base: i32, perr: *mut i32) -> u64 {
+    sto_result(perr, || mpw_stoull(s, endp, base))
 }
 
-unsafe extern "win64" fn mpw_stoullx(s: *const u8, endp: *mut *mut u8, base: i32, perr: *mut i32) -> u64 {
-    if !perr.is_null() {
-        ptr::write_unaligned(perr, 0);
-    }
+pub(super) unsafe extern "win64" fn mpw_stoull(s: *const u8, endp: *mut *mut u8, base: i32) -> u64 {
     crate::ucrt::convert::_strtoui64(s, endp.cast(), base)
 }
 
-unsafe extern "win64" fn mpw_stoull(s: *const u8, endp: *mut *mut u8, base: i32) -> u64 {
-    crate::ucrt::convert::_strtoui64(s, endp.cast(), base)
-}
-
-// ---------------------------------------------------------------------------
-// `std::tr2::sys` filesystem helpers (`_Stat`, `_Open_dir`, `_Copy_file`, ...)
-// ---------------------------------------------------------------------------
-
-const FILE_TYPE_NOT_FOUND: i32 = -1;
-const FILE_TYPE_REGULAR: i32 = 1;
-const FILE_TYPE_DIRECTORY: i32 = 2;
-const FILE_TYPE_SYMLINK: i32 = 3;
-const FILE_TYPE_STATUS_UNKNOWN: i32 = 8;
-
-const INVALID_FILE_ATTRIBUTES: u32 = u32::MAX;
-const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
-const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
-const FILE_SHARE_ALL: u32 = 1 | 2 | 4;
-const OPEN_EXISTING: u32 = 3;
-const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
-const GENERIC_WRITE: u32 = 0x4000_0000;
-const TICKS_1601_TO_1970: i64 = 116_444_736_000_000_000;
-
-unsafe fn attrs_to_file_type(attrs: u32) -> i32 {
-    if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-        FILE_TYPE_SYMLINK
-    } else if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 {
-        FILE_TYPE_DIRECTORY
-    } else {
-        FILE_TYPE_REGULAR
-    }
-}
-
-unsafe extern "win64" fn mpw_stat(path: *const u16, perms: *mut i32) -> i32 {
-    if path.is_null() {
-        return FILE_TYPE_STATUS_UNKNOWN;
-    }
-    let attrs = GetFileAttributesW(path);
-    if attrs == INVALID_FILE_ATTRIBUTES {
-        return match GetLastError() {
-            2 | 3 | 53 | 123 | 161 => FILE_TYPE_NOT_FOUND,
-            _ => FILE_TYPE_STATUS_UNKNOWN,
-        };
-    }
-    if !perms.is_null() {
-        let mode = if (attrs & FILE_ATTRIBUTE_READONLY) != 0 { 0o555 } else { 0o777 };
-        ptr::write_unaligned(perms, mode);
-    }
-    attrs_to_file_type(attrs)
-}
-
-unsafe extern "win64" fn mpw_current_get(dst: *mut u16) -> *mut u16 {
-    if dst.is_null() {
-        return ptr::null_mut();
-    }
-    if GetCurrentDirectoryW(260, dst) == 0 {
-        ptr::null_mut()
-    } else {
-        dst
-    }
-}
-
-unsafe extern "win64" fn mpw_current_set(path: *const u16) -> u8 {
-    if path.is_null() {
-        return 0;
-    }
-    u8::from(SetCurrentDirectoryW(path) != 0)
-}
-
-unsafe extern "win64" fn mpw_temp_get(dst: *mut u16) -> *mut u16 {
-    if !dst.is_null() {
-        GetTempPathW(260, dst);
-    }
-    dst
-}
-
-unsafe extern "win64" fn mpw_file_size(path: *const u16) -> u64 {
-    if path.is_null() {
-        return 0;
-    }
-    let mut fad = [0u8; 36]; // WIN32_FILE_ATTRIBUTE_DATA
-    if GetFileAttributesExW(path, 0, fad.as_mut_ptr()) == 0 {
-        return 0;
-    }
-    let hi = u32::from_le_bytes([fad[28], fad[29], fad[30], fad[31]]) as u64;
-    let lo = u32::from_le_bytes([fad[32], fad[33], fad[34], fad[35]]) as u64;
-    (hi << 32) | lo
-}
-
-unsafe extern "win64" fn mpw_make_dir(path: *const u16) -> i32 {
-    if path.is_null() {
-        return -1;
-    }
-    if CreateDirectoryW(path, ptr::null_mut()) != 0 {
-        1
-    } else if GetLastError() == 183 {
-        0 // already exists
-    } else {
-        -1
-    }
-}
-
-unsafe extern "win64" fn mpw_remove_dir(path: *const u16) -> u8 {
-    if path.is_null() {
-        return 0;
-    }
-    u8::from(RemoveDirectoryW(path) != 0)
-}
-
-unsafe extern "win64" fn mpw_unlink(path: *const u16) -> i32 {
-    if path.is_null() {
-        return 87; // ERROR_INVALID_PARAMETER
-    }
-    if DeleteFileW(path) != 0 {
-        0
-    } else {
-        GetLastError() as i32
-    }
-}
-
-unsafe extern "win64" fn mpw_rename(old: *const u16, new: *const u16) -> i32 {
-    if old.is_null() || new.is_null() {
-        return 87;
-    }
-    if MoveFileExW(old, new, 1) != 0 {
-        0
-    } else {
-        GetLastError() as i32
-    }
-}
-
-unsafe extern "win64" fn mpw_copy_file(src: *const u16, dst: *const u16) -> i32 {
-    if src.is_null() || dst.is_null() {
-        return 87;
-    }
-    if CopyFileW(src, dst, 0) != 0 {
-        0
-    } else {
-        GetLastError() as i32
-    }
-}
-
-unsafe extern "win64" fn mpw_resize(path: *const u16, size: u64) -> i32 {
-    if path.is_null() {
-        return 87;
-    }
-    let h = CreateFileW(
-        path,
-        GENERIC_WRITE,
-        FILE_SHARE_ALL,
-        ptr::null_mut(),
-        OPEN_EXISTING,
-        0,
-        ptr::null_mut(),
-    );
-    if h == INVALID_HANDLE_VALUE {
-        return GetLastError() as i32;
-    }
-    let mut new_pos: i64 = 0;
-    let ok = SetFilePointerEx(h, size as i64, &mut new_pos, 0) != 0 && SetEndOfFile(h) != 0;
-    let err = if ok { 0 } else { GetLastError() as i32 };
-    CloseHandle(h);
-    err
-}
-
-unsafe extern "win64" fn mpw_last_write_time(path: *const u16) -> i64 {
-    if path.is_null() {
-        return 0;
-    }
-    let h = CreateFileW(
-        path,
-        0,
-        FILE_SHARE_ALL,
-        ptr::null_mut(),
-        OPEN_EXISTING,
-        FILE_FLAG_BACKUP_SEMANTICS,
-        ptr::null_mut(),
-    );
-    if h == INVALID_HANDLE_VALUE {
-        return 0;
-    }
-    let mut ft = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
-    let ok = GetFileTime(h, ptr::null_mut(), ptr::null_mut(), &mut ft) != 0;
-    CloseHandle(h);
-    if !ok {
-        return 0;
-    }
-    let ticks = ((ft.dwHighDateTime as u64) << 32 | (ft.dwLowDateTime as u64)) as i64;
-    ticks.saturating_sub(TICKS_1601_TO_1970)
-}
-
-unsafe extern "win64" fn mpw_set_last_write_time(path: *const u16, ticks_1970: i64) -> i32 {
-    if path.is_null() {
-        return 0;
-    }
-    let h = CreateFileW(
-        path,
-        FILE_WRITE_ATTRIBUTES,
-        FILE_SHARE_ALL,
-        ptr::null_mut(),
-        OPEN_EXISTING,
-        FILE_FLAG_BACKUP_SEMANTICS,
-        ptr::null_mut(),
-    );
-    if h == INVALID_HANDLE_VALUE {
-        return 0;
-    }
-    let ticks = ticks_1970.saturating_add(TICKS_1601_TO_1970) as u64;
-    let ft = FILETIME {
-        dwLowDateTime: ticks as u32,
-        dwHighDateTime: (ticks >> 32) as u32,
-    };
-    let ok = SetFileTime(h, ptr::null(), ptr::null(), &ft);
-    CloseHandle(h);
-    ok
-}
-
-unsafe extern "win64" fn mpw_equivalent(p1: *const u16, p2: *const u16) -> i32 {
-    if p1.is_null() || p2.is_null() {
-        return -1;
-    }
-    let h1 = CreateFileW(p1, 0, FILE_SHARE_ALL, ptr::null_mut(), OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, ptr::null_mut());
-    if h1 == INVALID_HANDLE_VALUE {
-        return -1;
-    }
-    let h2 = CreateFileW(p2, 0, FILE_SHARE_ALL, ptr::null_mut(), OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, ptr::null_mut());
-    if h2 == INVALID_HANDLE_VALUE {
-        CloseHandle(h1);
-        return -1;
-    }
-    let mut i1 = [0u8; 52];
-    let mut i2 = [0u8; 52];
-    let ok = GetFileInformationByHandle(h1, i1.as_mut_ptr()) != 0
-        && GetFileInformationByHandle(h2, i2.as_mut_ptr()) != 0;
-    CloseHandle(h1);
-    CloseHandle(h2);
-    if !ok {
-        return -1;
-    }
-    // Compare dwVolumeSerialNumber (28..32), nFileIndexHigh (44..48), nFileIndexLow (48..52)
-    let same = i1[28..32] == i2[28..32] && i1[44..52] == i2[44..52];
-    i32::from(same)
-}
-
-unsafe extern "win64" fn mpw_link(existing: *const u16, new_link: *const u16) -> i32 {
-    if existing.is_null() || new_link.is_null() {
-        return 87;
-    }
-    if CreateHardLinkW(new_link, existing, ptr::null_mut()) != 0 {
-        0
-    } else {
-        GetLastError() as i32
-    }
-}
-
-unsafe extern "win64" fn mpw_symlink(target: *const u16, link: *const u16) -> i32 {
-    if target.is_null() || link.is_null() {
-        return 87;
-    }
-    if CreateSymbolicLinkW(link, target, 0) != 0 {
-        0
-    } else {
-        GetLastError() as i32
-    }
-}
-
-unsafe fn copy_find_name(find_data: &[u8; 592], target: *mut u16, ftype: *mut i32) {
-    let attrs = u32::from_le_bytes([find_data[0], find_data[1], find_data[2], find_data[3]]);
-    if !ftype.is_null() {
-        ptr::write_unaligned(ftype, attrs_to_file_type(attrs));
-    }
-    if !target.is_null() {
-        // cFileName sits at byte offset 44 in WIN32_FIND_DATAW (260 WCHARs)
-        let mut i = 0usize;
-        while i < 259 {
-            let off = 44 + i * 2;
-            let ch = u16::from_le_bytes([find_data[off], find_data[off + 1]]);
-            ptr::write_unaligned(target.add(i), ch);
-            if ch == 0 {
-                break;
-            }
-            i += 1;
-        }
-        ptr::write_unaligned(target.add(i), 0);
-    }
-}
-
-unsafe fn find_name_is_dots(find_data: &[u8; 592]) -> bool {
-    let c0 = u16::from_le_bytes([find_data[44], find_data[45]]);
-    let c1 = u16::from_le_bytes([find_data[46], find_data[47]]);
-    let c2 = u16::from_le_bytes([find_data[48], find_data[49]]);
-    (c0 == b'.' as u16 && c1 == 0) || (c0 == b'.' as u16 && c1 == b'.' as u16 && c2 == 0)
-}
-
-unsafe extern "win64" fn mpw_open_dir(
-    target: *mut u16,
-    dest: *const u16,
-    err: *mut i32,
-    ftype: *mut i32,
-) -> *mut c_void {
-    if !err.is_null() {
-        ptr::write_unaligned(err, 0);
-    }
-    if dest.is_null() {
-        if !err.is_null() {
-            ptr::write_unaligned(err, 87);
-        }
-        return ptr::null_mut();
-    }
-    let mut pat = Vec::new();
-    let mut i = 0usize;
-    loop {
-        let ch = ptr::read_unaligned(dest.add(i));
-        if ch == 0 {
-            break;
-        }
-        pat.push(ch);
-        i += 1;
-        if i >= 1024 {
-            break;
-        }
-    }
-    if !matches!(pat.last(), Some(&c) if c == b'\\' as u16 || c == b'/' as u16) {
-        pat.push(b'\\' as u16);
-    }
-    pat.push(b'*' as u16);
-    pat.push(0);
-
-    let mut data = [0u8; 592];
-    let h = FindFirstFileW(pat.as_ptr(), data.as_mut_ptr());
-    if h == INVALID_HANDLE_VALUE {
-        if !err.is_null() {
-            ptr::write_unaligned(err, GetLastError() as i32);
-        }
-        if !target.is_null() {
-            ptr::write_unaligned(target, 0);
-        }
-        return ptr::null_mut();
-    }
-    while find_name_is_dots(&data) {
-        if FindNextFileW(h, data.as_mut_ptr()) == 0 {
-            FindClose(h);
-            if !target.is_null() {
-                ptr::write_unaligned(target, 0);
-            }
-            return ptr::null_mut();
-        }
-    }
-    copy_find_name(&data, target, ftype);
-    h
-}
-
-unsafe extern "win64" fn mpw_read_dir(
-    target: *mut u16,
-    handle: *mut c_void,
-    ftype: *mut i32,
-) -> *mut u16 {
-    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
-        if !target.is_null() {
-            ptr::write_unaligned(target, 0);
-        }
-        return target;
-    }
-    let mut data = [0u8; 592];
-    loop {
-        if FindNextFileW(handle, data.as_mut_ptr()) == 0 {
-            if !target.is_null() {
-                ptr::write_unaligned(target, 0);
-            }
-            return target;
-        }
-        if !find_name_is_dots(&data) {
-            copy_find_name(&data, target, ftype);
-            return target;
-        }
-    }
-}
-
-unsafe extern "win64" fn mpw_close_dir(handle: *mut c_void) {
-    if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
-        FindClose(handle);
-    }
-}
-
-unsafe extern "win64" fn mpw_to_byte(src: *const u16, dst: *mut u8) -> i32 {
+pub(super) unsafe extern "win64" fn mpw_to_byte(src: *const u16, dst: *mut u8) -> i32 {
     if src.is_null() || dst.is_null() {
         return 0;
     }
-    let n = WideCharToMultiByte(65001, 0, src, -1, dst, 260, ptr::null(), ptr::null_mut());
-    i32::from(n > 0)
+    WideCharToMultiByte(0, 0, src, -1, dst, 260, ptr::null(), ptr::null_mut())
 }
 
-unsafe extern "win64" fn mpw_to_wide(src: *const u8, dst: *mut u16) -> i32 {
+pub(super) unsafe extern "win64" fn mpw_to_wide(src: *const u8, dst: *mut u16) -> i32 {
     if src.is_null() || dst.is_null() {
         return 0;
     }
-    let n = MultiByteToWideChar(65001, 0, src, -1, dst, 260);
-    i32::from(n > 0)
+    MultiByteToWideChar(0, 0, src, -1, dst, 260)
 }
 
 // ---------------------------------------------------------------------------
@@ -1816,13 +799,13 @@ pub static EXTRA_EXPORTS: &[Export] = &[
     Export { name: "?cin@std@@3V?$basic_istream@DU?$char_traits@D@std@@@1@A", ptr: Ptr(STD_CIN.get().cast()) },
     Export { name: "?clog@std@@3V?$basic_ostream@DU?$char_traits@D@std@@@1@A", ptr: Ptr(STD_CLOG.get().cast()) },
     Export { name: "?wcin@std@@3V?$basic_istream@_WU?$char_traits@_W@std@@@1@A", ptr: Ptr(STD_WCIN.get().cast()) },
-    Export { name: "?wcin@std@@3V?$basic_istream@GU?$char_traits@G@std@@@1@A", ptr: Ptr(STD_WCIN.get().cast()) },
+    Export { name: "?wcin@std@@3V?$basic_istream@GU?$char_traits@G@std@@@1@A", ptr: Ptr(msvcp140::standard::object(140, msvcp140::locale::Kind::Short, 0).cast()) },
     Export { name: "?wcout@std@@3V?$basic_ostream@_WU?$char_traits@_W@std@@@1@A", ptr: Ptr(STD_WCOUT.get().cast()) },
-    Export { name: "?wcout@std@@3V?$basic_ostream@GU?$char_traits@G@std@@@1@A", ptr: Ptr(STD_WCOUT.get().cast()) },
+    Export { name: "?wcout@std@@3V?$basic_ostream@GU?$char_traits@G@std@@@1@A", ptr: Ptr(msvcp140::standard::object(140, msvcp140::locale::Kind::Short, 1).cast()) },
     Export { name: "?wcerr@std@@3V?$basic_ostream@_WU?$char_traits@_W@std@@@1@A", ptr: Ptr(STD_WCERR.get().cast()) },
-    Export { name: "?wcerr@std@@3V?$basic_ostream@GU?$char_traits@G@std@@@1@A", ptr: Ptr(STD_WCERR.get().cast()) },
+    Export { name: "?wcerr@std@@3V?$basic_ostream@GU?$char_traits@G@std@@@1@A", ptr: Ptr(msvcp140::standard::object(140, msvcp140::locale::Kind::Short, 2).cast()) },
     Export { name: "?wclog@std@@3V?$basic_ostream@_WU?$char_traits@_W@std@@@1@A", ptr: Ptr(STD_WCLOG.get().cast()) },
-    Export { name: "?wclog@std@@3V?$basic_ostream@GU?$char_traits@G@std@@@1@A", ptr: Ptr(STD_WCLOG.get().cast()) },
+    Export { name: "?wclog@std@@3V?$basic_ostream@GU?$char_traits@G@std@@@1@A", ptr: Ptr(msvcp140::standard::object(140, msvcp140::locale::Kind::Short, 3).cast()) },
     Export { name: "?id@?$codecvt@DDU_Mbstatet@@@std@@2V0locale@2@A", ptr: Ptr(&msvcp140::ID_CODECVT_D as *const _ as *const ()) },
     Export { name: "?id@?$codecvt@_WDU_Mbstatet@@@std@@2V0locale@2@A", ptr: Ptr(&msvcp140::ID_CODECVT_W as *const _ as *const ()) },
     Export { name: "?id@?$collate@D@std@@2V0locale@2@A", ptr: Ptr(&msvcp140::ID_COLLATE_D as *const _ as *const ()) },
@@ -1832,16 +815,16 @@ pub static EXTRA_EXPORTS: &[Export] = &[
     Export { name: "?id@?$numpunct@_W@std@@2V0locale@2@A", ptr: Ptr(&msvcp140::ID_NUMPUNCT_W as *const _ as *const ()) },
     Export { name: "?id@?$time_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@2V0locale@2@A", ptr: Ptr(&msvcp140::ID_TIME_PUT_D as *const _ as *const ()) },
 
-    // 3 bridged float forwards to `msvcp140`
-    Export { name: "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@M@Z", ptr: Ptr(crate::bridge_entry!(mpw_ostream_shl_f32)) },
-    Export { name: "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@N@Z", ptr: Ptr(crate::bridge_entry!(mpw_ostream_shl_f64)) },
-    Export { name: "_FExp", ptr: Ptr(crate::bridge_entry!(mpw_fexp_impl)) },
+    // The MSVCP140 bridges own both the Win64 slot order and FP widths.
+    Export { name: "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@M@Z", ptr: Ptr(crate::bridge_entry!(ostream_shl_f32)) },
+    Export { name: "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@N@Z", ptr: Ptr(crate::bridge_entry!(ostream_shl_f64)) },
+    Export { name: "_FExp", ptr: Ptr(crate::bridge_entry!(fexp_impl)) },
 
     // 89 additional `msvcp_win` unmangled C/math/locale/threading/filesystem exports
     Export { name: "_Mtx_init", ptr: Ptr(mpw_mtx_init as *const ()) },
     Export { name: "_Mtx_destroy", ptr: Ptr(mpw_mtx_destroy as *const ()) },
-    Export { name: "_Mtx_clear_owner", ptr: Ptr(mpw_mtx_clear_owner as *const ()) },
-    Export { name: "_Mtx_reset_owner", ptr: Ptr(mpw_mtx_reset_owner as *const ()) },
+    Export { name: "_Mtx_clear_owner", ptr: Ptr(msvcp140::mtx_clear_owner as *const ()) },
+    Export { name: "_Mtx_reset_owner", ptr: Ptr(msvcp140::mtx_reset_owner as *const ()) },
     Export { name: "_Mtx_getconcrtcs", ptr: Ptr(mpw_mtx_getconcrtcs as *const ()) },
     Export { name: "_Cnd_init", ptr: Ptr(mpw_cnd_init as *const ()) },
     Export { name: "_Cnd_destroy", ptr: Ptr(mpw_cnd_destroy as *const ()) },
@@ -1905,250 +888,1413 @@ pub static EXTRA_EXPORTS: &[Export] = &[
     Export { name: "_Stollx", ptr: Ptr(mpw_stollx as *const ()) },
     Export { name: "_Stoull", ptr: Ptr(mpw_stoull as *const ()) },
     Export { name: "_Stoullx", ptr: Ptr(mpw_stoullx as *const ()) },
-    Export { name: "_Stat", ptr: Ptr(mpw_stat as *const ()) },
-    Export { name: "_Lstat", ptr: Ptr(mpw_stat as *const ()) },
-    Export { name: "_Current_get", ptr: Ptr(mpw_current_get as *const ()) },
-    Export { name: "_Current_set", ptr: Ptr(mpw_current_set as *const ()) },
-    Export { name: "_Temp_get", ptr: Ptr(mpw_temp_get as *const ()) },
-    Export { name: "_File_size", ptr: Ptr(mpw_file_size as *const ()) },
-    Export { name: "_Make_dir", ptr: Ptr(mpw_make_dir as *const ()) },
-    Export { name: "_Remove_dir", ptr: Ptr(mpw_remove_dir as *const ()) },
-    Export { name: "_Unlink", ptr: Ptr(mpw_unlink as *const ()) },
-    Export { name: "_Rename", ptr: Ptr(mpw_rename as *const ()) },
-    Export { name: "_Copy_file", ptr: Ptr(mpw_copy_file as *const ()) },
-    Export { name: "_Resize", ptr: Ptr(mpw_resize as *const ()) },
-    Export { name: "_Last_write_time", ptr: Ptr(mpw_last_write_time as *const ()) },
-    Export { name: "_Set_last_write_time", ptr: Ptr(mpw_set_last_write_time as *const ()) },
-    Export { name: "_Equivalent", ptr: Ptr(mpw_equivalent as *const ()) },
-    Export { name: "_Link", ptr: Ptr(mpw_link as *const ()) },
-    Export { name: "_Symlink", ptr: Ptr(mpw_symlink as *const ()) },
-    Export { name: "_Open_dir", ptr: Ptr(mpw_open_dir as *const ()) },
-    Export { name: "_Read_dir", ptr: Ptr(mpw_read_dir as *const ()) },
-    Export { name: "_Close_dir", ptr: Ptr(mpw_close_dir as *const ()) },
+    Export { name: "_Stat", ptr: Ptr(msvcp140::filesystem::stat::<u16, false> as *const ()) },
+    Export { name: "_Lstat", ptr: Ptr(msvcp140::filesystem::stat::<u16, false> as *const ()) },
+    Export { name: "_Current_get", ptr: Ptr(msvcp140::filesystem::current_get as *const ()) },
+    Export { name: "_Current_set", ptr: Ptr(msvcp140::filesystem::current_set::<u16> as *const ()) },
+    Export { name: "_Temp_get", ptr: Ptr(msvcp140::filesystem::temp_get as *const ()) },
+    Export { name: "_File_size", ptr: Ptr(msvcp140::filesystem::file_size::<u16, false> as *const ()) },
+    Export { name: "_Make_dir", ptr: Ptr(msvcp140::filesystem::make_dir::<u16> as *const ()) },
+    Export { name: "_Remove_dir", ptr: Ptr(msvcp140::filesystem::remove_dir::<u16> as *const ()) },
+    Export { name: "_Unlink", ptr: Ptr(msvcp140::filesystem::unlink::<u16> as *const ()) },
+    Export { name: "_Rename", ptr: Ptr(msvcp140::filesystem::rename::<u16> as *const ()) },
+    Export { name: "_Copy_file", ptr: Ptr(msvcp140::filesystem::copy_file as *const ()) },
+    Export { name: "_Resize", ptr: Ptr(msvcp140::filesystem::resize as *const ()) },
+    Export { name: "_Last_write_time", ptr: Ptr(msvcp140::filesystem::last_write_time::<u16, false> as *const ()) },
+    Export { name: "_Set_last_write_time", ptr: Ptr(msvcp140::filesystem::set_last_write_time as *const ()) },
+    Export { name: "_Equivalent", ptr: Ptr(msvcp140::filesystem::equivalent::<u16, false> as *const ()) },
+    Export { name: "_Link", ptr: Ptr(msvcp140::filesystem::link::<u16> as *const ()) },
+    Export { name: "_Symlink", ptr: Ptr(msvcp140::filesystem::symlink::<u16> as *const ()) },
+    Export { name: "_Open_dir", ptr: Ptr(msvcp140::filesystem::open_dir::<u16, false> as *const ()) },
+    Export { name: "_Read_dir", ptr: Ptr(msvcp140::filesystem::read_dir::<u16, false> as *const ()) },
+    Export { name: "_Close_dir", ptr: Ptr(msvcp140::filesystem::close_dir as *const ()) },
     Export { name: "_To_byte", ptr: Ptr(mpw_to_byte as *const ()) },
     Export { name: "_To_wide", ptr: Ptr(mpw_to_wide as *const ()) },
 
-    // 220 forwarded `msvcp140` C++ methods
-    Export { name: "??0?$basic_ios@DU?$char_traits@D@std@@@std@@IEAA@XZ", ptr: Ptr(mp_000 as *const ()) },
-    Export { name: "??0?$basic_ios@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@@Z", ptr: Ptr(mp_001 as *const ()) },
-    Export { name: "??0?$basic_ios@_WU?$char_traits@_W@std@@@std@@IEAA@XZ", ptr: Ptr(mp_002 as *const ()) },
-    Export { name: "??0?$basic_iostream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@@Z", ptr: Ptr(mp_003 as *const ()) },
-    Export { name: "??0?$basic_iostream@_WU?$char_traits@_W@std@@@std@@QEAA@PEAV?$basic_streambuf@_WU?$char_traits@_W@std@@@1@@Z", ptr: Ptr(mp_004 as *const ()) },
-    Export { name: "??0?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z", ptr: Ptr(mp_005 as *const ()) },
-    Export { name: "??0?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z", ptr: Ptr(mp_006 as *const ()) },
-    Export { name: "??0?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAA@XZ", ptr: Ptr(mp_007 as *const ()) },
-    Export { name: "??0?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAA@XZ", ptr: Ptr(mp_008 as *const ()) },
-    Export { name: "??0?$codecvt@_UDU_Mbstatet@@@std@@QEAA@_K@Z", ptr: Ptr(mp_009 as *const ()) },
-    Export { name: "??0?$codecvt@_WDU_Mbstatet@@@std@@QEAA@_K@Z", ptr: Ptr(mp_010 as *const ()) },
-    Export { name: "??0_Locinfo@std@@QEAA@HPEBD@Z", ptr: Ptr(mp_011 as *const ()) },
-    Export { name: "??0_Locinfo@std@@QEAA@PEBD@Z", ptr: Ptr(mp_012 as *const ()) },
-    Export { name: "??0_Lockit@std@@QEAA@H@Z", ptr: Ptr(mp_013 as *const ()) },
-    Export { name: "??0facet@locale@std@@IEAA@_K@Z", ptr: Ptr(mp_014 as *const ()) },
-    Export { name: "??0task_continuation_context@Concurrency@@AEAA@XZ", ptr: Ptr(mp_015 as *const ()) },
-    Export { name: "??1?$basic_ios@DU?$char_traits@D@std@@@std@@UEAA@XZ", ptr: Ptr(mp_016 as *const ()) },
-    Export { name: "??1?$basic_ios@_WU?$char_traits@_W@std@@@std@@UEAA@XZ", ptr: Ptr(mp_017 as *const ()) },
-    Export { name: "??1?$basic_iostream@DU?$char_traits@D@std@@@std@@UEAA@XZ", ptr: Ptr(mp_018 as *const ()) },
-    Export { name: "??1?$basic_iostream@_WU?$char_traits@_W@std@@@std@@UEAA@XZ", ptr: Ptr(mp_019 as *const ()) },
-    Export { name: "??1?$basic_istream@DU?$char_traits@D@std@@@std@@UEAA@XZ", ptr: Ptr(mp_020 as *const ()) },
-    Export { name: "??1?$basic_ostream@DU?$char_traits@D@std@@@std@@UEAA@XZ", ptr: Ptr(mp_021 as *const ()) },
-    Export { name: "??1?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAA@XZ", ptr: Ptr(mp_022 as *const ()) },
-    Export { name: "??1?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@UEAA@XZ", ptr: Ptr(mp_023 as *const ()) },
-    Export { name: "??1?$codecvt@_UDU_Mbstatet@@@std@@MEAA@XZ", ptr: Ptr(mp_024 as *const ()) },
-    Export { name: "??1?$codecvt@_WDU_Mbstatet@@@std@@MEAA@XZ", ptr: Ptr(mp_025 as *const ()) },
-    Export { name: "??1_Locinfo@std@@QEAA@XZ", ptr: Ptr(mp_026 as *const ()) },
-    Export { name: "??1_Lockit@std@@QEAA@XZ", ptr: Ptr(mp_027 as *const ()) },
-    Export { name: "??1facet@locale@std@@MEAA@XZ", ptr: Ptr(mp_028 as *const ()) },
-    Export { name: "??4?$_Yarn@D@std@@QEAAAEAV01@PEBD@Z", ptr: Ptr(mp_029 as *const ()) },
-    Export { name: "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@F@Z", ptr: Ptr(mp_030 as *const ()) },
-    Export { name: "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@G@Z", ptr: Ptr(mp_031 as *const ()) },
-    Export { name: "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@H@Z", ptr: Ptr(mp_032 as *const ()) },
-    Export { name: "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@I@Z", ptr: Ptr(mp_033 as *const ()) },
-    Export { name: "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@J@Z", ptr: Ptr(mp_034 as *const ()) },
-    Export { name: "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@K@Z", ptr: Ptr(mp_035 as *const ()) },
-    Export { name: "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@P6AAEAV01@AEAV01@@Z@Z", ptr: Ptr(mp_036 as *const ()) },
-    Export { name: "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@P6AAEAVios_base@1@AEAV21@@Z@Z", ptr: Ptr(mp_037 as *const ()) },
-    Export { name: "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@PEBX@Z", ptr: Ptr(mp_038 as *const ()) },
-    Export { name: "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@_J@Z", ptr: Ptr(mp_039 as *const ()) },
-    Export { name: "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@_K@Z", ptr: Ptr(mp_040 as *const ()) },
-    Export { name: "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@_N@Z", ptr: Ptr(mp_041 as *const ()) },
-    Export { name: "??6?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV01@I@Z", ptr: Ptr(mp_042 as *const ()) },
-    Export { name: "??6?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV01@P6AAEAVios_base@1@AEAV21@@Z@Z", ptr: Ptr(mp_043 as *const ()) },
-    Export { name: "??Bid@locale@std@@QEAA_KXZ", ptr: Ptr(mp_044 as *const ()) },
-    Export { name: "??Bios_base@std@@QEBA_NXZ", ptr: Ptr(mp_045 as *const ()) },
-    Export { name: "?GetCurrentThreadId@platform@details@Concurrency@@YAJXZ", ptr: Ptr(mp_046 as *const ()) },
-    Export { name: "?ReportUnhandledError@_ExceptionHolder@details@Concurrency@@AEAAXXZ", ptr: Ptr(mp_047 as *const ()) },
-    Export { name: "?_Addfac@_Locimp@locale@std@@AEAAXPEAVfacet@23@_K@Z", ptr: Ptr(mp_048 as *const ()) },
-    Export { name: "?_CallInContext@_ContextCallback@details@Concurrency@@QEBAXV?$function@$$A6AXXZ@std@@_N@Z", ptr: Ptr(mp_049 as *const ()) },
-    Export { name: "?_Capture@_ContextCallback@details@Concurrency@@AEAAXXZ", ptr: Ptr(mp_050 as *const ()) },
-    Export { name: "?_Decref@facet@locale@std@@UEAAPEAV_Facet_base@3@XZ", ptr: Ptr(mp_051 as *const ()) },
-    Export { name: "?_Execute_once@std@@YAHAEAUonce_flag@1@P6AHPEAX1PEAPEAX@Z1@Z", ptr: Ptr(mp_052 as *const ()) },
-    Export { name: "?_Fiopen@std@@YAPEAU_iobuf@@PEBDHH@Z", ptr: Ptr(mp_053 as *const ()) },
-    Export { name: "?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z", ptr: Ptr(mp_054 as *const ()) },
-    Export { name: "?_Getcat@?$codecvt@DDU_Mbstatet@@@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z", ptr: Ptr(mp_055 as *const ()) },
-    Export { name: "?_Getcat@?$codecvt@_WDU_Mbstatet@@@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z", ptr: Ptr(mp_056 as *const ()) },
-    Export { name: "?_Getcat@?$ctype@D@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z", ptr: Ptr(mp_057 as *const ()) },
-    Export { name: "?_Getcat@?$ctype@_W@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z", ptr: Ptr(mp_058 as *const ()) },
-    Export { name: "?_Getcat@?$time_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z", ptr: Ptr(mp_059 as *const ()) },
-    Export { name: "?_Getcoll@_Locinfo@std@@QEBA?AU_Collvec@@XZ", ptr: Ptr(mp_060 as *const ()) },
-    Export { name: "?_Getcvt@_Locinfo@std@@QEBA?AU_Cvtvec@@XZ", ptr: Ptr(mp_061 as *const ()) },
-    Export { name: "?_Getfalse@_Locinfo@std@@QEBAPEBDXZ", ptr: Ptr(mp_062 as *const ()) },
-    Export { name: "?_Getgloballocale@locale@std@@CAPEAV_Locimp@12@XZ", ptr: Ptr(mp_063 as *const ()) },
-    Export { name: "?_Getlconv@_Locinfo@std@@QEBAPEBUlconv@@XZ", ptr: Ptr(mp_064 as *const ()) },
-    Export { name: "?_Getname@_Locinfo@std@@QEBAPEBDXZ", ptr: Ptr(mp_065 as *const ()) },
-    Export { name: "?_Gettrue@_Locinfo@std@@QEBAPEBDXZ", ptr: Ptr(mp_066 as *const ()) },
-    Export { name: "?_Gnavail@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBA_JXZ", ptr: Ptr(mp_067 as *const ()) },
-    Export { name: "?_Gndec@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAPEADXZ", ptr: Ptr(mp_068 as *const ()) },
-    Export { name: "?_Gninc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAPEADXZ", ptr: Ptr(mp_069 as *const ()) },
-    Export { name: "?_Incref@facet@locale@std@@UEAAXXZ", ptr: Ptr(mp_070 as *const ()) },
-    Export { name: "?_Init@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAPEAD0PEAH001@Z", ptr: Ptr(mp_071 as *const ()) },
-    Export { name: "?_Init@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXXZ", ptr: Ptr(mp_072 as *const ()) },
-    Export { name: "?_Init@locale@std@@CAPEAV_Locimp@12@_N@Z", ptr: Ptr(mp_073 as *const ()) },
-    Export { name: "?_Ipfx@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA_N_N@Z", ptr: Ptr(mp_074 as *const ()) },
-    Export { name: "?_IsCurrentOriginSTA@_ContextCallback@details@Concurrency@@CA_NXZ", ptr: Ptr(mp_075 as *const ()) },
-    Export { name: "?_Locimp_Addfac@_Locimp@locale@std@@CAXPEAV123@PEAVfacet@23@_K@Z", ptr: Ptr(mp_076 as *const ()) },
-    Export { name: "?_Lock@?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAAXXZ", ptr: Ptr(mp_077 as *const ()) },
-    Export { name: "?_Lock@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@UEAAXXZ", ptr: Ptr(mp_078 as *const ()) },
-    Export { name: "?_LogCancelTask@_TaskEventLogger@details@Concurrency@@QEAAXXZ", ptr: Ptr(mp_079 as *const ()) },
-    Export { name: "?_LogScheduleTask@_TaskEventLogger@details@Concurrency@@QEAAX_N@Z", ptr: Ptr(mp_080 as *const ()) },
-    Export { name: "?_LogTaskCompleted@_TaskEventLogger@details@Concurrency@@QEAAXXZ", ptr: Ptr(mp_081 as *const ()) },
-    Export { name: "?_LogTaskExecutionCompleted@_TaskEventLogger@details@Concurrency@@QEAAXXZ", ptr: Ptr(mp_082 as *const ()) },
-    Export { name: "?_LogWorkItemCompleted@_TaskEventLogger@details@Concurrency@@QEAAXXZ", ptr: Ptr(mp_083 as *const ()) },
-    Export { name: "?_LogWorkItemStarted@_TaskEventLogger@details@Concurrency@@QEAAXXZ", ptr: Ptr(mp_084 as *const ()) },
-    Export { name: "?_Makeloc@_Locimp@locale@std@@CAPEAV123@AEBV_Locinfo@3@HPEAV123@PEBV23@@Z", ptr: Ptr(mp_085 as *const ()) },
-    Export { name: "?_New_Locimp@_Locimp@locale@std@@CAPEAV123@AEBV123@@Z", ptr: Ptr(mp_086 as *const ()) },
-    Export { name: "?_New_Locimp@_Locimp@locale@std@@CAPEAV123@_N@Z", ptr: Ptr(mp_087 as *const ()) },
-    Export { name: "?_Osfx@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAXXZ", ptr: Ptr(mp_088 as *const ()) },
-    Export { name: "?_Osfx@?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAAXXZ", ptr: Ptr(mp_089 as *const ()) },
-    Export { name: "?_Pnavail@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBA_JXZ", ptr: Ptr(mp_090 as *const ()) },
-    Export { name: "?_Pninc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAPEADXZ", ptr: Ptr(mp_091 as *const ()) },
-    Export { name: "?_Pninc@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAAPEA_WXZ", ptr: Ptr(mp_092 as *const ()) },
-    Export { name: "?_Random_device@std@@YAIXZ", ptr: Ptr(mp_093 as *const ()) },
-    Export { name: "?_Release_chore@details@Concurrency@@YAXPEAU_Threadpool_chore@12@@Z", ptr: Ptr(mp_094 as *const ()) },
-    Export { name: "?_Reset@_ContextCallback@details@Concurrency@@AEAAXXZ", ptr: Ptr(mp_095 as *const ()) },
-    Export { name: "?_Rethrow_future_exception@std@@YAXVexception_ptr@1@@Z", ptr: Ptr(mp_096 as *const ()) },
-    Export { name: "?_Schedule_chore@details@Concurrency@@YAHPEAU_Threadpool_chore@12@@Z", ptr: Ptr(mp_097 as *const ()) },
-    Export { name: "?_Syserror_map@std@@YAPEBDH@Z", ptr: Ptr(mp_098 as *const ()) },
-    Export { name: "?_Throw_C_error@std@@YAXH@Z", ptr: Ptr(mp_099 as *const ()) },
-    Export { name: "?_Throw_future_error@std@@YAXAEBVerror_code@1@@Z", ptr: Ptr(mp_100 as *const ()) },
-    Export { name: "?_Unlock@?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAAXXZ", ptr: Ptr(mp_101 as *const ()) },
-    Export { name: "?_Unlock@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@UEAAXXZ", ptr: Ptr(mp_102 as *const ()) },
-    Export { name: "?_W_Getdays@_Locinfo@std@@QEBAPEBGXZ", ptr: Ptr(mp_103 as *const ()) },
-    Export { name: "?_W_Getmonths@_Locinfo@std@@QEBAPEBGXZ", ptr: Ptr(mp_104 as *const ()) },
-    Export { name: "?_Winerror_map@std@@YAHH@Z", ptr: Ptr(mp_105 as *const ()) },
-    Export { name: "?_XGetLastError@std@@YAXXZ", ptr: Ptr(mp_106 as *const ()) },
-    Export { name: "?_Xbad_alloc@std@@YAXXZ", ptr: Ptr(mp_107 as *const ()) },
-    Export { name: "?_Xbad_function_call@std@@YAXXZ", ptr: Ptr(mp_108 as *const ()) },
-    Export { name: "?_Xinvalid_argument@std@@YAXPEBD@Z", ptr: Ptr(mp_109 as *const ()) },
-    Export { name: "?_Xlength_error@std@@YAXPEBD@Z", ptr: Ptr(mp_110 as *const ()) },
-    Export { name: "?_Xout_of_range@std@@YAXPEBD@Z", ptr: Ptr(mp_111 as *const ()) },
-    Export { name: "?_Xregex_error@std@@YAXW4error_type@regex_constants@1@@Z", ptr: Ptr(mp_112 as *const ()) },
-    Export { name: "?_Xruntime_error@std@@YAXPEBD@Z", ptr: Ptr(mp_113 as *const ()) },
-    Export { name: "?__ExceptionPtrAssign@@YAXPEAXPEBX@Z", ptr: Ptr(mp_114 as *const ()) },
-    Export { name: "?__ExceptionPtrCopy@@YAXPEAXPEBX@Z", ptr: Ptr(mp_115 as *const ()) },
-    Export { name: "?__ExceptionPtrCopyException@@YAXPEAXPEBX1@Z", ptr: Ptr(mp_116 as *const ()) },
-    Export { name: "?__ExceptionPtrCreate@@YAXPEAX@Z", ptr: Ptr(mp_117 as *const ()) },
-    Export { name: "?__ExceptionPtrCurrentException@@YAXPEAX@Z", ptr: Ptr(mp_118 as *const ()) },
-    Export { name: "?__ExceptionPtrDestroy@@YAXPEAX@Z", ptr: Ptr(mp_119 as *const ()) },
-    Export { name: "?__ExceptionPtrRethrow@@YAXPEBX@Z", ptr: Ptr(mp_120 as *const ()) },
-    Export { name: "?__ExceptionPtrToBool@@YA_NPEBX@Z", ptr: Ptr(mp_121 as *const ()) },
-    Export { name: "?always_noconv@codecvt_base@std@@QEBA_NXZ", ptr: Ptr(mp_122 as *const ()) },
-    Export { name: "?c_str@?$_Yarn@D@std@@QEBAPEBDXZ", ptr: Ptr(mp_123 as *const ()) },
-    Export { name: "?clear@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAXH_N@Z", ptr: Ptr(mp_124 as *const ()) },
-    Export { name: "?copyfmt@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAAEAV12@AEBV12@@Z", ptr: Ptr(mp_125 as *const ()) },
-    Export { name: "?eback@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ", ptr: Ptr(mp_126 as *const ()) },
-    Export { name: "?eback@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEBAPEA_WXZ", ptr: Ptr(mp_127 as *const ()) },
-    Export { name: "?egptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ", ptr: Ptr(mp_128 as *const ()) },
-    Export { name: "?egptr@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEBAPEA_WXZ", ptr: Ptr(mp_129 as *const ()) },
-    Export { name: "?epptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ", ptr: Ptr(mp_130 as *const ()) },
-    Export { name: "?epptr@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEBAPEA_WXZ", ptr: Ptr(mp_131 as *const ()) },
-    Export { name: "?fill@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAADD@Z", ptr: Ptr(mp_132 as *const ()) },
-    Export { name: "?fill@?$basic_ios@DU?$char_traits@D@std@@@std@@QEBADXZ", ptr: Ptr(mp_133 as *const ()) },
-    Export { name: "?fill@?$basic_ios@_WU?$char_traits@_W@std@@@std@@QEAA_W_W@Z", ptr: Ptr(mp_134 as *const ()) },
-    Export { name: "?fill@?$basic_ios@_WU?$char_traits@_W@std@@@std@@QEBA_WXZ", ptr: Ptr(mp_135 as *const ()) },
-    Export { name: "?flags@ios_base@std@@QEBAHXZ", ptr: Ptr(mp_136 as *const ()) },
-    Export { name: "?flush@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@XZ", ptr: Ptr(mp_137 as *const ()) },
-    Export { name: "?flush@?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV12@XZ", ptr: Ptr(mp_138 as *const ()) },
-    Export { name: "?gbump@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXH@Z", ptr: Ptr(mp_139 as *const ()) },
-    Export { name: "?gbump@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAAXH@Z", ptr: Ptr(mp_140 as *const ()) },
-    Export { name: "?getloc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEBA?AVlocale@2@XZ", ptr: Ptr(mp_141 as *const ()) },
-    Export { name: "?getloc@ios_base@std@@QEBA?AVlocale@2@XZ", ptr: Ptr(mp_142 as *const ()) },
-    Export { name: "?good@ios_base@std@@QEBA_NXZ", ptr: Ptr(mp_143 as *const ()) },
-    Export { name: "?gptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ", ptr: Ptr(mp_144 as *const ()) },
-    Export { name: "?gptr@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEBAPEA_WXZ", ptr: Ptr(mp_145 as *const ()) },
-    Export { name: "?imbue@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAXAEBVlocale@2@@Z", ptr: Ptr(mp_146 as *const ()) },
-    Export { name: "?imbue@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAXAEBVlocale@2@@Z", ptr: Ptr(mp_147 as *const ()) },
-    Export { name: "?in@?$codecvt@DDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEBD1AEAPEBDPEAD3AEAPEAD@Z", ptr: Ptr(mp_148 as *const ()) },
-    Export { name: "?in@?$codecvt@_UDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEBD1AEAPEBDPEA_U3AEAPEA_U@Z", ptr: Ptr(mp_149 as *const ()) },
-    Export { name: "?in@?$codecvt@_WDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEBD1AEAPEBDPEA_W3AEAPEA_W@Z", ptr: Ptr(mp_150 as *const ()) },
-    Export { name: "?init@?$basic_ios@DU?$char_traits@D@std@@@std@@IEAAXPEAV?$basic_streambuf@DU?$char_traits@D@std@@@2@_N@Z", ptr: Ptr(mp_151 as *const ()) },
-    Export { name: "?out@?$codecvt@DDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEBD1AEAPEBDPEAD3AEAPEAD@Z", ptr: Ptr(mp_152 as *const ()) },
-    Export { name: "?out@?$codecvt@_UDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEB_U1AEAPEB_UPEAD3AEAPEAD@Z", ptr: Ptr(mp_153 as *const ()) },
-    Export { name: "?out@?$codecvt@_WDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEB_W1AEAPEB_WPEAD3AEAPEAD@Z", ptr: Ptr(mp_154 as *const ()) },
-    Export { name: "?pbackfail@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHH@Z", ptr: Ptr(mp_155 as *const ()) },
-    Export { name: "?pbase@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ", ptr: Ptr(mp_156 as *const ()) },
-    Export { name: "?pbase@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEBAPEA_WXZ", ptr: Ptr(mp_157 as *const ()) },
-    Export { name: "?pbump@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXH@Z", ptr: Ptr(mp_158 as *const ()) },
-    Export { name: "?pptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ", ptr: Ptr(mp_159 as *const ()) },
-    Export { name: "?pptr@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEBAPEA_WXZ", ptr: Ptr(mp_160 as *const ()) },
-    Export { name: "?put@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@D@Z", ptr: Ptr(mp_161 as *const ()) },
-    Export { name: "?put@?$time_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@QEBA?AV?$ostreambuf_iterator@DU?$char_traits@D@std@@@2@V32@AEAVios_base@2@DPEBUtm@@PEBD3@Z", ptr: Ptr(mp_162 as *const ()) },
-    Export { name: "?rdbuf@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAPEAV?$basic_streambuf@DU?$char_traits@D@std@@@2@PEAV32@@Z", ptr: Ptr(mp_163 as *const ()) },
-    Export { name: "?rdbuf@?$basic_ios@DU?$char_traits@D@std@@@std@@QEBAPEAV?$basic_streambuf@DU?$char_traits@D@std@@@2@XZ", ptr: Ptr(mp_164 as *const ()) },
-    Export { name: "?rdbuf@?$basic_ios@_WU?$char_traits@_W@std@@@std@@QEBAPEAV?$basic_streambuf@_WU?$char_traits@_W@std@@@2@XZ", ptr: Ptr(mp_165 as *const ()) },
-    Export { name: "?read@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@PEAD_J@Z", ptr: Ptr(mp_166 as *const ()) },
-    Export { name: "?sbumpc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ", ptr: Ptr(mp_167 as *const ()) },
-    Export { name: "?seekg@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@V?$fpos@U_Mbstatet@@@2@@Z", ptr: Ptr(mp_168 as *const ()) },
-    Export { name: "?seekg@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@_JH@Z", ptr: Ptr(mp_169 as *const ()) },
-    Export { name: "?seekoff@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA?AV?$fpos@U_Mbstatet@@@2@_JHH@Z", ptr: Ptr(mp_170 as *const ()) },
-    Export { name: "?seekpos@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA?AV?$fpos@U_Mbstatet@@@2@V32@H@Z", ptr: Ptr(mp_171 as *const ()) },
-    Export { name: "?setbuf@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAPEAV12@PEAD_J@Z", ptr: Ptr(mp_172 as *const ()) },
-    Export { name: "?setbuf@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAPEAV12@PEA_W_J@Z", ptr: Ptr(mp_173 as *const ()) },
-    Export { name: "?setf@ios_base@std@@QEAAHH@Z", ptr: Ptr(mp_174 as *const ()) },
-    Export { name: "?setf@ios_base@std@@QEAAHHH@Z", ptr: Ptr(mp_175 as *const ()) },
-    Export { name: "?setg@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAD00@Z", ptr: Ptr(mp_176 as *const ()) },
-    Export { name: "?setg@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAAXPEA_W00@Z", ptr: Ptr(mp_177 as *const ()) },
-    Export { name: "?setp@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAD00@Z", ptr: Ptr(mp_178 as *const ()) },
-    Export { name: "?setp@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAD0@Z", ptr: Ptr(mp_179 as *const ()) },
-    Export { name: "?setp@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAAXPEA_W00@Z", ptr: Ptr(mp_180 as *const ()) },
-    Export { name: "?setp@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAAXPEA_W0@Z", ptr: Ptr(mp_181 as *const ()) },
-    Export { name: "?setprecision@std@@YA?AU?$_Smanip@_J@1@_J@Z", ptr: Ptr(mp_182 as *const ()) },
-    Export { name: "?setstate@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAXH_N@Z", ptr: Ptr(mp_183 as *const ()) },
-    Export { name: "?setstate@?$basic_ios@_WU?$char_traits@_W@std@@@std@@QEAAXH_N@Z", ptr: Ptr(mp_184 as *const ()) },
-    Export { name: "?setw@std@@YA?AU?$_Smanip@_J@1@_J@Z", ptr: Ptr(mp_185 as *const ()) },
-    Export { name: "?sgetc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ", ptr: Ptr(mp_186 as *const ()) },
-    Export { name: "?showmanyc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JXZ", ptr: Ptr(mp_187 as *const ()) },
-    Export { name: "?showmanyc@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAA_JXZ", ptr: Ptr(mp_188 as *const ()) },
-    Export { name: "?snextc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ", ptr: Ptr(mp_189 as *const ()) },
-    Export { name: "?sputc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHD@Z", ptr: Ptr(mp_190 as *const ()) },
-    Export { name: "?sputc@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@QEAAG_W@Z", ptr: Ptr(mp_191 as *const ()) },
-    Export { name: "?sputn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAA_JPEBD_J@Z", ptr: Ptr(mp_192 as *const ()) },
-    Export { name: "?sputn@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@QEAA_JPEB_W_J@Z", ptr: Ptr(mp_193 as *const ()) },
-    Export { name: "?swap@?$basic_iostream@DU?$char_traits@D@std@@@std@@IEAAXAEAV12@@Z", ptr: Ptr(mp_194 as *const ()) },
-    Export { name: "?swap@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXAEAV12@@Z", ptr: Ptr(mp_195 as *const ()) },
-    Export { name: "?sync@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHXZ", ptr: Ptr(mp_196 as *const ()) },
-    Export { name: "?sync@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAHXZ", ptr: Ptr(mp_197 as *const ()) },
-    Export { name: "?tellg@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA?AV?$fpos@U_Mbstatet@@@2@XZ", ptr: Ptr(mp_198 as *const ()) },
-    Export { name: "?tellp@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAA?AV?$fpos@U_Mbstatet@@@2@XZ", ptr: Ptr(mp_199 as *const ()) },
-    Export { name: "?tie@?$basic_ios@DU?$char_traits@D@std@@@std@@QEBAPEAV?$basic_ostream@DU?$char_traits@D@std@@@2@XZ", ptr: Ptr(mp_200 as *const ()) },
-    Export { name: "?tie@?$basic_ios@_WU?$char_traits@_W@std@@@std@@QEBAPEAV?$basic_ostream@_WU?$char_traits@_W@std@@@2@XZ", ptr: Ptr(mp_201 as *const ()) },
-    Export { name: "?tolower@?$ctype@D@std@@QEBADD@Z", ptr: Ptr(mp_202 as *const ()) },
-    Export { name: "?tolower@?$ctype@D@std@@QEBAPEBDPEADPEBD@Z", ptr: Ptr(mp_203 as *const ()) },
-    Export { name: "?toupper@?$ctype@_W@std@@QEBAPEB_WPEA_WPEB_W@Z", ptr: Ptr(mp_204 as *const ()) },
-    Export { name: "?uflow@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHXZ", ptr: Ptr(mp_205 as *const ()) },
-    Export { name: "?uflow@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAGXZ", ptr: Ptr(mp_206 as *const ()) },
-    Export { name: "?uncaught_exception@std@@YA_NXZ", ptr: Ptr(mp_207 as *const ()) },
-    Export { name: "?uncaught_exceptions@std@@YAHXZ", ptr: Ptr(mp_208 as *const ()) },
-    Export { name: "?underflow@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHXZ", ptr: Ptr(mp_209 as *const ()) },
-    Export { name: "?unshift@?$codecvt@DDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEAD1AEAPEAD@Z", ptr: Ptr(mp_210 as *const ()) },
-    Export { name: "?widen@?$basic_ios@DU?$char_traits@D@std@@@std@@QEBADD@Z", ptr: Ptr(mp_211 as *const ()) },
-    Export { name: "?widen@?$ctype@_W@std@@QEBA_WD@Z", ptr: Ptr(mp_212 as *const ()) },
-    Export { name: "?width@ios_base@std@@QEAA_J_J@Z", ptr: Ptr(mp_213 as *const ()) },
-    Export { name: "?width@ios_base@std@@QEBA_JXZ", ptr: Ptr(mp_214 as *const ()) },
-    Export { name: "?write@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@PEBD_J@Z", ptr: Ptr(mp_215 as *const ()) },
-    Export { name: "?xsgetn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JPEAD_J@Z", ptr: Ptr(mp_216 as *const ()) },
-    Export { name: "?xsgetn@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAA_JPEA_W_J@Z", ptr: Ptr(mp_217 as *const ()) },
-    Export { name: "?xsputn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JPEBD_J@Z", ptr: Ptr(mp_218 as *const ()) },
-    Export { name: "?xsputn@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAA_JPEB_W_J@Z", ptr: Ptr(mp_219 as *const ()) },
+    // Direct C++ method forwards from Wine 12 dlls/msvcp_win/msvcp_win.spec
+    Export { name: "??0?$basic_ios@DU?$char_traits@D@std@@@std@@IEAA@XZ", ptr: Ptr(msvcp140::ios_ctor as *const ()) },
+    Export { name: "??0?$basic_ios@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@@Z", ptr: Ptr(msvcp140::ios_ctor_sb as *const ()) },
+    Export { name: "??0?$basic_ios@_WU?$char_traits@_W@std@@@std@@IEAA@XZ", ptr: Ptr(msvcp140::ios_w_ctor as *const ()) },
+    Export { name: "??0?$basic_iostream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@@Z", ptr: Ptr(msvcp140::iostream_ctor as *const ()) },
+    Export { name: "??0?$basic_iostream@_WU?$char_traits@_W@std@@@std@@QEAA@PEAV?$basic_streambuf@_WU?$char_traits@_W@std@@@1@@Z", ptr: Ptr(msvcp140::iostream_w_ctor as *const ()) },
+    Export { name: "??0?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z", ptr: Ptr(msvcp140::istream_ctor as *const ()) },
+    Export { name: "??0?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N@Z", ptr: Ptr(msvcp140::ostream_ctor as *const ()) },
+    Export { name: "??0?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAA@XZ", ptr: Ptr(msvcp140::streambuf_ctor as *const ()) },
+    Export { name: "??0?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAA@XZ", ptr: Ptr(msvcp140::streambuf_w_ctor as *const ()) },
+    Export { name: "??0?$codecvt@_UDU_Mbstatet@@@std@@QEAA@_K@Z", ptr: Ptr(msvcp140::codecvt::codecvt_u32_ctor as *const ()) },
+    Export { name: "??0?$codecvt@_WDU_Mbstatet@@@std@@QEAA@_K@Z", ptr: Ptr(msvcp140::codecvt::codecvt_w_ctor as *const ()) },
+    Export { name: "??0_Locinfo@std@@QEAA@HPEBD@Z", ptr: Ptr(msvcp140::locinfo_ctor_cat as *const ()) },
+    Export { name: "??0_Locinfo@std@@QEAA@PEBD@Z", ptr: Ptr(msvcp140::locinfo_ctor as *const ()) },
+    Export { name: "??0_Lockit@std@@QEAA@H@Z", ptr: Ptr(msvcp140::locks::ctor as *const ()) },
+    Export { name: "??0facet@locale@std@@IEAA@_K@Z", ptr: Ptr(msvcp140::facet_ctor as *const ()) },
+    Export { name: "??0task_continuation_context@Concurrency@@AEAA@XZ", ptr: Ptr(msvcp140::task_continuation_context_ctor as *const ()) },
+    Export { name: "??1?$basic_ios@DU?$char_traits@D@std@@@std@@UEAA@XZ", ptr: Ptr(msvcp140::ios_dtor as *const ()) },
+    Export { name: "??1?$basic_ios@_WU?$char_traits@_W@std@@@std@@UEAA@XZ", ptr: Ptr(msvcp140::ios_w_dtor as *const ()) },
+    Export { name: "??1?$basic_iostream@DU?$char_traits@D@std@@@std@@UEAA@XZ", ptr: Ptr(msvcp140::iostream_dtor as *const ()) },
+    Export { name: "??1?$basic_iostream@_WU?$char_traits@_W@std@@@std@@UEAA@XZ", ptr: Ptr(msvcp140::iostream_dtor as *const ()) },
+    Export { name: "??1?$basic_istream@DU?$char_traits@D@std@@@std@@UEAA@XZ", ptr: Ptr(msvcp140::istream_dtor as *const ()) },
+    Export { name: "??1?$basic_ostream@DU?$char_traits@D@std@@@std@@UEAA@XZ", ptr: Ptr(msvcp140::ostream_dtor as *const ()) },
+    Export { name: "??1?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAA@XZ", ptr: Ptr(msvcp140::streambuf_dtor as *const ()) },
+    Export { name: "??1?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@UEAA@XZ", ptr: Ptr(msvcp140::streambuf_w_dtor as *const ()) },
+    Export { name: "??1?$codecvt@_UDU_Mbstatet@@@std@@MEAA@XZ", ptr: Ptr(msvcp140::facet_dtor as *const ()) },
+    Export { name: "??1?$codecvt@_WDU_Mbstatet@@@std@@MEAA@XZ", ptr: Ptr(msvcp140::facet_dtor as *const ()) },
+    Export { name: "??1_Locinfo@std@@QEAA@XZ", ptr: Ptr(msvcp140::locinfo_dtor as *const ()) },
+    Export { name: "??1_Lockit@std@@QEAA@XZ", ptr: Ptr(msvcp140::locks::dtor as *const ()) },
+    Export { name: "??1facet@locale@std@@MEAA@XZ", ptr: Ptr(msvcp140::facet_dtor as *const ()) },
+    Export { name: "??4?$_Yarn@D@std@@QEAAAEAV01@PEBD@Z", ptr: Ptr(msvcp140::yarn_assign as *const ()) },
+    Export { name: "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@F@Z", ptr: Ptr(msvcp140::ostream_shl_i16 as *const ()) },
+    Export { name: "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@G@Z", ptr: Ptr(msvcp140::ostream_shl_u16 as *const ()) },
+    Export { name: "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@H@Z", ptr: Ptr(msvcp140::ostream_shl_i32 as *const ()) },
+    Export { name: "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@I@Z", ptr: Ptr(msvcp140::ostream_shl_u32 as *const ()) },
+    Export { name: "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@J@Z", ptr: Ptr(msvcp140::ostream_shl_i32 as *const ()) },
+    Export { name: "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@K@Z", ptr: Ptr(msvcp140::ostream_shl_u32 as *const ()) },
+    Export { name: "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@P6AAEAV01@AEAV01@@Z@Z", ptr: Ptr(msvcp140::ostream_shl_manip as *const ()) },
+    Export { name: "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@P6AAEAVios_base@1@AEAV21@@Z@Z", ptr: Ptr(msvcp140::ostream_shl_ios_base_manip as *const ()) },
+    Export { name: "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@PEBX@Z", ptr: Ptr(msvcp140::ostream_shl_ptr as *const ()) },
+    Export { name: "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@_J@Z", ptr: Ptr(msvcp140::ostream_shl_i64 as *const ()) },
+    Export { name: "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@_K@Z", ptr: Ptr(msvcp140::ostream_shl_u64 as *const ()) },
+    Export { name: "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@_N@Z", ptr: Ptr(msvcp140::ostream_shl_bool as *const ()) },
+    Export { name: "??6?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV01@I@Z", ptr: Ptr(msvcp140::ostream_w_shl_u32 as *const ()) },
+    Export { name: "??6?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV01@P6AAEAVios_base@1@AEAV21@@Z@Z", ptr: Ptr(msvcp140::ostream_shl_ios_base_manip as *const ()) },
+    Export { name: "??Bid@locale@std@@QEAA_KXZ", ptr: Ptr(msvcp140::locale_id_operator_usize as *const ()) },
+    Export { name: "??Bios_base@std@@QEBA_NXZ", ptr: Ptr(msvcp140::ios_base_bool as *const ()) },
+    Export { name: "?GetCurrentThreadId@platform@details@Concurrency@@YAJXZ", ptr: Ptr(msvcp140::concurrency_get_current_thread_id as *const ()) },
+    Export { name: "?ReportUnhandledError@_ExceptionHolder@details@Concurrency@@AEAAXXZ", ptr: Ptr(msvcp140::report_unhandled_error as *const ()) },
+    Export { name: "?_Addfac@_Locimp@locale@std@@AEAAXPEAVfacet@23@_K@Z", ptr: Ptr(msvcp140::locimp_addfac as *const ()) },
+    Export { name: "?_CallInContext@_ContextCallback@details@Concurrency@@QEBAXV?$function@$$A6AXXZ@std@@_N@Z", ptr: Ptr(msvcp140::call_in_context as *const ()) },
+    Export { name: "?_Capture@_ContextCallback@details@Concurrency@@AEAAXXZ", ptr: Ptr(msvcp140::desktop_context as *const ()) },
+    Export { name: "?_Decref@facet@locale@std@@UEAAPEAV_Facet_base@3@XZ", ptr: Ptr(msvcp140::facet_decref as *const ()) },
+    Export { name: "?_Execute_once@std@@YAHAEAUonce_flag@1@P6AHPEAX1PEAPEAX@Z1@Z", ptr: Ptr(msvcp140::execute_once as *const ()) },
+    Export { name: "?_Fiopen@std@@YAPEAU_iobuf@@PEBDHH@Z", ptr: Ptr(msvcp140::fiopen::narrow as *const ()) },
+    Export { name: "?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z", ptr: Ptr(msvcp140::fiopen::wide as *const ()) },
+    Export { name: "?_Getcat@?$codecvt@DDU_Mbstatet@@@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z", ptr: Ptr(msvcp140::codecvt::codecvt_d_getcat as *const ()) },
+    Export { name: "?_Getcat@?$codecvt@_WDU_Mbstatet@@@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z", ptr: Ptr(msvcp140::codecvt::codecvt_w_getcat as *const ()) },
+    Export { name: "?_Getcat@?$ctype@D@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z", ptr: Ptr(msvcp140::ctype::char_getcat as *const ()) },
+    Export { name: "?_Getcat@?$ctype@_W@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z", ptr: Ptr(msvcp140::ctype::wide_getcat as *const ()) },
+    Export { name: "?_Getcat@?$time_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z", ptr: Ptr(msvcp140::locale::time_put::char_getcat as *const ()) },
+    Export { name: "?_Getcoll@_Locinfo@std@@QEBA?AU_Collvec@@XZ", ptr: Ptr(msvcp140::locinfo_getcoll as *const ()) },
+    Export { name: "?_Getcvt@_Locinfo@std@@QEBA?AU_Cvtvec@@XZ", ptr: Ptr(msvcp140::locinfo_getcvt as *const ()) },
+    Export { name: "?_Getfalse@_Locinfo@std@@QEBAPEBDXZ", ptr: Ptr(msvcp140::locinfo_getfalse as *const ()) },
+    Export { name: "?_Getgloballocale@locale@std@@CAPEAV_Locimp@12@XZ", ptr: Ptr(msvcp140::locale_getgloballocale as *const ()) },
+    Export { name: "?_Getlconv@_Locinfo@std@@QEBAPEBUlconv@@XZ", ptr: Ptr(msvcp140::locinfo_getlconv as *const ()) },
+    Export { name: "?_Getname@_Locinfo@std@@QEBAPEBDXZ", ptr: Ptr(msvcp140::locinfo_getname as *const ()) },
+    Export { name: "?_Gettrue@_Locinfo@std@@QEBAPEBDXZ", ptr: Ptr(msvcp140::locinfo_gettrue as *const ()) },
+    Export { name: "?_Gnavail@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBA_JXZ", ptr: Ptr(msvcp140::streambuf_gnavail as *const ()) },
+    Export { name: "?_Gndec@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAPEADXZ", ptr: Ptr(msvcp140::streambuf_gndec as *const ()) },
+    Export { name: "?_Gninc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAPEADXZ", ptr: Ptr(msvcp140::streambuf_gninc as *const ()) },
+    Export { name: "?_Incref@facet@locale@std@@UEAAXXZ", ptr: Ptr(msvcp140::facet_incref as *const ()) },
+    Export { name: "?_Init@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAPEAD0PEAH001@Z", ptr: Ptr(msvcp140::streambuf_init_ptrs as *const ()) },
+    Export { name: "?_Init@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXXZ", ptr: Ptr(msvcp140::streambuf_init_empty as *const ()) },
+    Export { name: "?_Init@locale@std@@CAPEAV_Locimp@12@_N@Z", ptr: Ptr(msvcp140::locale_init as *const ()) },
+    Export { name: "?_Ipfx@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA_N_N@Z", ptr: Ptr(msvcp140::istream_ipfx as *const ()) },
+    Export { name: "?_IsCurrentOriginSTA@_ContextCallback@details@Concurrency@@CA_NXZ", ptr: Ptr(msvcp140::is_current_origin_sta as *const ()) },
+    Export { name: "?_Locimp_Addfac@_Locimp@locale@std@@CAXPEAV123@PEAVfacet@23@_K@Z", ptr: Ptr(msvcp140::locimp_addfac as *const ()) },
+    Export { name: "?_Lock@?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAAXXZ", ptr: Ptr(msvcp140::streambuf_lock as *const ()) },
+    Export { name: "?_Lock@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@UEAAXXZ", ptr: Ptr(msvcp140::streambuf_w_lock as *const ()) },
+    Export { name: "?_LogCancelTask@_TaskEventLogger@details@Concurrency@@QEAAXXZ", ptr: Ptr(msvcp140::desktop_task_event as *const ()) },
+    Export { name: "?_LogScheduleTask@_TaskEventLogger@details@Concurrency@@QEAAX_N@Z", ptr: Ptr(msvcp140::desktop_task_schedule as *const ()) },
+    Export { name: "?_LogTaskCompleted@_TaskEventLogger@details@Concurrency@@QEAAXXZ", ptr: Ptr(msvcp140::desktop_task_event as *const ()) },
+    Export { name: "?_LogTaskExecutionCompleted@_TaskEventLogger@details@Concurrency@@QEAAXXZ", ptr: Ptr(msvcp140::desktop_task_event as *const ()) },
+    Export { name: "?_LogWorkItemCompleted@_TaskEventLogger@details@Concurrency@@QEAAXXZ", ptr: Ptr(msvcp140::desktop_task_event as *const ()) },
+    Export { name: "?_LogWorkItemStarted@_TaskEventLogger@details@Concurrency@@QEAAXXZ", ptr: Ptr(msvcp140::desktop_task_event as *const ()) },
+    Export { name: "?_Makeloc@_Locimp@locale@std@@CAPEAV123@AEBV_Locinfo@3@HPEAV123@PEBV23@@Z", ptr: Ptr(msvcp140::locimp_makeloc as *const ()) },
+    Export { name: "?_New_Locimp@_Locimp@locale@std@@CAPEAV123@AEBV123@@Z", ptr: Ptr(msvcp140::locimp_new as *const ()) },
+    Export { name: "?_New_Locimp@_Locimp@locale@std@@CAPEAV123@_N@Z", ptr: Ptr(msvcp140::locimp_new_bool as *const ()) },
+    Export { name: "?_Osfx@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAXXZ", ptr: Ptr(msvcp140::ostream_osfx as *const ()) },
+    Export { name: "?_Osfx@?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAAXXZ", ptr: Ptr(msvcp140::ostream_w_osfx as *const ()) },
+    Export { name: "?_Pnavail@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBA_JXZ", ptr: Ptr(msvcp140::streambuf_pnavail as *const ()) },
+    Export { name: "?_Pninc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAPEADXZ", ptr: Ptr(msvcp140::streambuf_pninc as *const ()) },
+    Export { name: "?_Pninc@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAAPEA_WXZ", ptr: Ptr(msvcp140::streambuf_w_pninc as *const ()) },
+    Export { name: "?_Random_device@std@@YAIXZ", ptr: Ptr(msvcp140::std_random_device as *const ()) },
+    Export { name: "?_Release_chore@details@Concurrency@@YAXPEAU_Threadpool_chore@12@@Z", ptr: Ptr(msvcp140::release_chore as *const ()) },
+    Export { name: "?_Reset@_ContextCallback@details@Concurrency@@AEAAXXZ", ptr: Ptr(msvcp140::desktop_context as *const ()) },
+    Export { name: "?_Rethrow_future_exception@std@@YAXVexception_ptr@1@@Z", ptr: Ptr(msvcp140::exception_ptr_rethrow as *const ()) },
+    Export { name: "?_Schedule_chore@details@Concurrency@@YAHPEAU_Threadpool_chore@12@@Z", ptr: Ptr(msvcp140::schedule_chore as *const ()) },
+    Export { name: "?_Syserror_map@std@@YAPEBDH@Z", ptr: Ptr(msvcp140::syserror_map as *const ()) },
+    Export { name: "?_Throw_C_error@std@@YAXH@Z", ptr: Ptr(msvcp140::throw_c_error as *const ()) },
+    Export { name: "?_Throw_future_error@std@@YAXAEBVerror_code@1@@Z", ptr: Ptr(msvcp140::throw_future_error as *const ()) },
+    Export { name: "?_Unlock@?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAAXXZ", ptr: Ptr(msvcp140::streambuf_unlock as *const ()) },
+    Export { name: "?_Unlock@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@UEAAXXZ", ptr: Ptr(msvcp140::streambuf_w_unlock as *const ()) },
+    Export { name: "?_W_Getdays@_Locinfo@std@@QEBAPEBGXZ", ptr: Ptr(msvcp140::locinfo_w_getdays as *const ()) },
+    Export { name: "?_W_Getmonths@_Locinfo@std@@QEBAPEBGXZ", ptr: Ptr(msvcp140::locinfo_w_getmonths as *const ()) },
+    Export { name: "?_Winerror_map@std@@YAHH@Z", ptr: Ptr(msvcp140::winerror_map as *const ()) },
+    Export { name: "?_XGetLastError@std@@YAXXZ", ptr: Ptr(msvcp140::xget_last_error as *const ()) },
+    Export { name: "?_Xbad_alloc@std@@YAXXZ", ptr: Ptr(msvcp140::xbad_alloc as *const ()) },
+    Export { name: "?_Xbad_function_call@std@@YAXXZ", ptr: Ptr(msvcp140::xbad_function_call as *const ()) },
+    Export { name: "?_Xinvalid_argument@std@@YAXPEBD@Z", ptr: Ptr(msvcp140::xinvalid_argument as *const ()) },
+    Export { name: "?_Xlength_error@std@@YAXPEBD@Z", ptr: Ptr(msvcp140::xlength_error as *const ()) },
+    Export { name: "?_Xout_of_range@std@@YAXPEBD@Z", ptr: Ptr(msvcp140::xout_of_range as *const ()) },
+    Export { name: "?_Xregex_error@std@@YAXW4error_type@regex_constants@1@@Z", ptr: Ptr(msvcp140::xregex_error as *const ()) },
+    Export { name: "?_Xruntime_error@std@@YAXPEBD@Z", ptr: Ptr(msvcp140::xruntime_error as *const ()) },
+    Export { name: "?__ExceptionPtrAssign@@YAXPEAXPEBX@Z", ptr: Ptr(msvcp140::exception_ptr_assign as *const ()) },
+    Export { name: "?__ExceptionPtrCopy@@YAXPEAXPEBX@Z", ptr: Ptr(msvcp140::exception_ptr_copy as *const ()) },
+    Export { name: "?__ExceptionPtrCopyException@@YAXPEAXPEBX1@Z", ptr: Ptr(msvcp140::exception_ptr_copy_exception as *const ()) },
+    Export { name: "?__ExceptionPtrCreate@@YAXPEAX@Z", ptr: Ptr(msvcp140::exception_ptr_create as *const ()) },
+    Export { name: "?__ExceptionPtrCurrentException@@YAXPEAX@Z", ptr: Ptr(msvcp140::exception_ptr_current_exception as *const ()) },
+    Export { name: "?__ExceptionPtrDestroy@@YAXPEAX@Z", ptr: Ptr(msvcp140::exception_ptr_destroy as *const ()) },
+    Export { name: "?__ExceptionPtrRethrow@@YAXPEBX@Z", ptr: Ptr(msvcp140::exception_ptr_rethrow as *const ()) },
+    Export { name: "?__ExceptionPtrToBool@@YA_NPEBX@Z", ptr: Ptr(msvcp140::exception_ptr_to_bool as *const ()) },
+    Export { name: "?always_noconv@codecvt_base@std@@QEBA_NXZ", ptr: Ptr(msvcp140::codecvt::codecvt_always_noconv as *const ()) },
+    Export { name: "?c_str@?$_Yarn@D@std@@QEBAPEBDXZ", ptr: Ptr(msvcp140::yarn_c_str as *const ()) },
+    Export { name: "?clear@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAXH_N@Z", ptr: Ptr(msvcp140::ios_clear as *const ()) },
+    Export { name: "?copyfmt@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAAEAV12@AEBV12@@Z", ptr: Ptr(msvcp140::ios_copyfmt as *const ()) },
+    Export { name: "?eback@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ", ptr: Ptr(msvcp140::streambuf_eback as *const ()) },
+    Export { name: "?eback@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEBAPEA_WXZ", ptr: Ptr(msvcp140::streambuf_w_eback as *const ()) },
+    Export { name: "?egptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ", ptr: Ptr(msvcp140::streambuf_egptr as *const ()) },
+    Export { name: "?egptr@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEBAPEA_WXZ", ptr: Ptr(msvcp140::streambuf_w_egptr as *const ()) },
+    Export { name: "?epptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ", ptr: Ptr(msvcp140::streambuf_epptr as *const ()) },
+    Export { name: "?epptr@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEBAPEA_WXZ", ptr: Ptr(msvcp140::streambuf_w_epptr as *const ()) },
+    Export { name: "?fill@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAADD@Z", ptr: Ptr(msvcp140::ios_fill_set as *const ()) },
+    Export { name: "?fill@?$basic_ios@DU?$char_traits@D@std@@@std@@QEBADXZ", ptr: Ptr(msvcp140::ios_fill_get as *const ()) },
+    Export { name: "?fill@?$basic_ios@_WU?$char_traits@_W@std@@@std@@QEAA_W_W@Z", ptr: Ptr(msvcp140::ios_w_fill_set as *const ()) },
+    Export { name: "?fill@?$basic_ios@_WU?$char_traits@_W@std@@@std@@QEBA_WXZ", ptr: Ptr(msvcp140::ios_w_fill_get as *const ()) },
+    Export { name: "?flags@ios_base@std@@QEBAHXZ", ptr: Ptr(msvcp140::ios_base_flags as *const ()) },
+    Export { name: "?flush@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@XZ", ptr: Ptr(msvcp140::ostream_flush as *const ()) },
+    Export { name: "?flush@?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV12@XZ", ptr: Ptr(msvcp140::ostream_w_flush as *const ()) },
+    Export { name: "?gbump@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXH@Z", ptr: Ptr(msvcp140::streambuf_gbump as *const ()) },
+    Export { name: "?gbump@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAAXH@Z", ptr: Ptr(msvcp140::streambuf_w_gbump as *const ()) },
+    Export { name: "?getloc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEBA?AVlocale@2@XZ", ptr: Ptr(msvcp140::streambuf::getloc as *const ()) },
+    Export { name: "?getloc@ios_base@std@@QEBA?AVlocale@2@XZ", ptr: Ptr(msvcp140::ios::base_getloc as *const ()) },
+    Export { name: "?good@ios_base@std@@QEBA_NXZ", ptr: Ptr(msvcp140::ios_good as *const ()) },
+    Export { name: "?gptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ", ptr: Ptr(msvcp140::streambuf_gptr as *const ()) },
+    Export { name: "?gptr@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEBAPEA_WXZ", ptr: Ptr(msvcp140::streambuf_w_gptr as *const ()) },
+    Export { name: "?imbue@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAXAEBVlocale@2@@Z", ptr: Ptr(msvcp140::streambuf_imbue as *const ()) },
+    Export { name: "?imbue@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAXAEBVlocale@2@@Z", ptr: Ptr(msvcp140::streambuf_w_imbue as *const ()) },
+    Export { name: "?in@?$codecvt@DDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEBD1AEAPEBDPEAD3AEAPEAD@Z", ptr: Ptr(msvcp140::codecvt::codecvt_d_in as *const ()) },
+    Export { name: "?in@?$codecvt@_UDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEBD1AEAPEBDPEA_U3AEAPEA_U@Z", ptr: Ptr(msvcp140::codecvt::codecvt_u32_in as *const ()) },
+    Export { name: "?in@?$codecvt@_WDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEBD1AEAPEBDPEA_W3AEAPEA_W@Z", ptr: Ptr(msvcp140::codecvt::codecvt_w_in as *const ()) },
+    Export { name: "?init@?$basic_ios@DU?$char_traits@D@std@@@std@@IEAAXPEAV?$basic_streambuf@DU?$char_traits@D@std@@@2@_N@Z", ptr: Ptr(msvcp140::ios_init_export as *const ()) },
+    Export { name: "?out@?$codecvt@DDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEBD1AEAPEBDPEAD3AEAPEAD@Z", ptr: Ptr(msvcp140::codecvt::codecvt_d_out as *const ()) },
+    Export { name: "?out@?$codecvt@_UDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEB_U1AEAPEB_UPEAD3AEAPEAD@Z", ptr: Ptr(msvcp140::codecvt::codecvt_u32_out as *const ()) },
+    Export { name: "?out@?$codecvt@_WDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEB_W1AEAPEB_WPEAD3AEAPEAD@Z", ptr: Ptr(msvcp140::codecvt::codecvt_w_out as *const ()) },
+    Export { name: "?pbackfail@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHH@Z", ptr: Ptr(msvcp140::streambuf_pbackfail as *const ()) },
+    Export { name: "?pbase@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ", ptr: Ptr(msvcp140::streambuf_pbase as *const ()) },
+    Export { name: "?pbase@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEBAPEA_WXZ", ptr: Ptr(msvcp140::streambuf_w_pbase as *const ()) },
+    Export { name: "?pbump@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXH@Z", ptr: Ptr(msvcp140::streambuf_pbump as *const ()) },
+    Export { name: "?pptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ", ptr: Ptr(msvcp140::streambuf_pptr as *const ()) },
+    Export { name: "?pptr@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEBAPEA_WXZ", ptr: Ptr(msvcp140::streambuf_w_pptr as *const ()) },
+    Export { name: "?put@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@D@Z", ptr: Ptr(msvcp140::ostream_put as *const ()) },
+    Export { name: "?put@?$time_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@QEBA?AV?$ostreambuf_iterator@DU?$char_traits@D@std@@@2@V32@AEAVios_base@2@DPEBUtm@@PEBD3@Z", ptr: Ptr(msvcp140::locale::time_put::char_range as *const ()) },
+    Export { name: "?rdbuf@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAPEAV?$basic_streambuf@DU?$char_traits@D@std@@@2@PEAV32@@Z", ptr: Ptr(msvcp140::ios_rdbuf_set as *const ()) },
+    Export { name: "?rdbuf@?$basic_ios@DU?$char_traits@D@std@@@std@@QEBAPEAV?$basic_streambuf@DU?$char_traits@D@std@@@2@XZ", ptr: Ptr(msvcp140::ios_rdbuf_get as *const ()) },
+    Export { name: "?rdbuf@?$basic_ios@_WU?$char_traits@_W@std@@@std@@QEBAPEAV?$basic_streambuf@_WU?$char_traits@_W@std@@@2@XZ", ptr: Ptr(msvcp140::ios_w_rdbuf_get as *const ()) },
+    Export { name: "?read@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@PEAD_J@Z", ptr: Ptr(msvcp140::istream_read as *const ()) },
+    Export { name: "?sbumpc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ", ptr: Ptr(msvcp140::streambuf_sbumpc as *const ()) },
+    Export { name: "?seekg@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@V?$fpos@U_Mbstatet@@@2@@Z", ptr: Ptr(msvcp140::istream_seekg_pos as *const ()) },
+    Export { name: "?seekg@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@_JH@Z", ptr: Ptr(msvcp140::istream_seekg as *const ()) },
+    Export { name: "?seekoff@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA?AV?$fpos@U_Mbstatet@@@2@_JHH@Z", ptr: Ptr(msvcp140::streambuf_seekoff as *const ()) },
+    Export { name: "?seekpos@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA?AV?$fpos@U_Mbstatet@@@2@V32@H@Z", ptr: Ptr(msvcp140::streambuf_seekpos as *const ()) },
+    Export { name: "?setbuf@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAPEAV12@PEAD_J@Z", ptr: Ptr(msvcp140::streambuf_setbuf as *const ()) },
+    Export { name: "?setbuf@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAPEAV12@PEA_W_J@Z", ptr: Ptr(msvcp140::streambuf_w_setbuf as *const ()) },
+    Export { name: "?setf@ios_base@std@@QEAAHH@Z", ptr: Ptr(msvcp140::ios_base_setf1 as *const ()) },
+    Export { name: "?setf@ios_base@std@@QEAAHHH@Z", ptr: Ptr(msvcp140::ios_base_setf2 as *const ()) },
+    Export { name: "?setg@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAD00@Z", ptr: Ptr(msvcp140::streambuf_setg as *const ()) },
+    Export { name: "?setg@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAAXPEA_W00@Z", ptr: Ptr(msvcp140::streambuf_w_setg as *const ()) },
+    Export { name: "?setp@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAD00@Z", ptr: Ptr(msvcp140::streambuf_setp3 as *const ()) },
+    Export { name: "?setp@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAD0@Z", ptr: Ptr(msvcp140::streambuf_setp2 as *const ()) },
+    Export { name: "?setp@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAAXPEA_W00@Z", ptr: Ptr(msvcp140::streambuf_w_setp3 as *const ()) },
+    Export { name: "?setp@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAAXPEA_W0@Z", ptr: Ptr(msvcp140::streambuf_w_setp2 as *const ()) },
+    Export { name: "?setprecision@std@@YA?AU?$_Smanip@_J@1@_J@Z", ptr: Ptr(msvcp140::smanip_setprecision as *const ()) },
+    Export { name: "?setstate@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAXH_N@Z", ptr: Ptr(msvcp140::ios_setstate as *const ()) },
+    Export { name: "?setstate@?$basic_ios@_WU?$char_traits@_W@std@@@std@@QEAAXH_N@Z", ptr: Ptr(msvcp140::ios_w_setstate as *const ()) },
+    Export { name: "?setw@std@@YA?AU?$_Smanip@_J@1@_J@Z", ptr: Ptr(msvcp140::smanip_setw as *const ()) },
+    Export { name: "?sgetc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ", ptr: Ptr(msvcp140::streambuf_sgetc as *const ()) },
+    Export { name: "?showmanyc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JXZ", ptr: Ptr(msvcp140::streambuf_showmanyc as *const ()) },
+    Export { name: "?showmanyc@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAA_JXZ", ptr: Ptr(msvcp140::streambuf_w_showmanyc as *const ()) },
+    Export { name: "?snextc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ", ptr: Ptr(msvcp140::streambuf_snextc as *const ()) },
+    Export { name: "?sputc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHD@Z", ptr: Ptr(msvcp140::streambuf_sputc as *const ()) },
+    Export { name: "?sputc@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@QEAAG_W@Z", ptr: Ptr(msvcp140::streambuf_w_sputc as *const ()) },
+    Export { name: "?sputn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAA_JPEBD_J@Z", ptr: Ptr(msvcp140::streambuf_sputn as *const ()) },
+    Export { name: "?sputn@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@QEAA_JPEB_W_J@Z", ptr: Ptr(msvcp140::streambuf_w_sputn as *const ()) },
+    Export { name: "?swap@?$basic_iostream@DU?$char_traits@D@std@@@std@@IEAAXAEAV12@@Z", ptr: Ptr(msvcp140::istream::io_char_swap as *const ()) },
+    Export { name: "?swap@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXAEAV12@@Z", ptr: Ptr(msvcp140::streambuf::swap as *const ()) },
+    Export { name: "?sync@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHXZ", ptr: Ptr(msvcp140::streambuf_sync as *const ()) },
+    Export { name: "?sync@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAHXZ", ptr: Ptr(msvcp140::streambuf_w_sync as *const ()) },
+    Export { name: "?tellg@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA?AV?$fpos@U_Mbstatet@@@2@XZ", ptr: Ptr(msvcp140::istream_tellg as *const ()) },
+    Export { name: "?tellp@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAA?AV?$fpos@U_Mbstatet@@@2@XZ", ptr: Ptr(msvcp140::ostream_tellp as *const ()) },
+    Export { name: "?tie@?$basic_ios@DU?$char_traits@D@std@@@std@@QEBAPEAV?$basic_ostream@DU?$char_traits@D@std@@@2@XZ", ptr: Ptr(msvcp140::ios_tie_get as *const ()) },
+    Export { name: "?tie@?$basic_ios@_WU?$char_traits@_W@std@@@std@@QEBAPEAV?$basic_ostream@_WU?$char_traits@_W@std@@@2@XZ", ptr: Ptr(msvcp140::ios_w_tie_get as *const ()) },
+    Export { name: "?tolower@?$ctype@D@std@@QEBADD@Z", ptr: Ptr(msvcp140::ctype::char_tolower_ch as *const ()) },
+    Export { name: "?tolower@?$ctype@D@std@@QEBAPEBDPEADPEBD@Z", ptr: Ptr(msvcp140::ctype::char_tolower as *const ()) },
+    Export { name: "?toupper@?$ctype@_W@std@@QEBAPEB_WPEA_WPEB_W@Z", ptr: Ptr(msvcp140::ctype::wide_toupper as *const ()) },
+    Export { name: "?uflow@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHXZ", ptr: Ptr(msvcp140::streambuf_uflow as *const ()) },
+    Export { name: "?uflow@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAGXZ", ptr: Ptr(msvcp140::streambuf_w_uflow as *const ()) },
+    Export { name: "?uncaught_exception@std@@YA_NXZ", ptr: Ptr(msvcp140::std_uncaught_exception as *const ()) },
+    Export { name: "?uncaught_exceptions@std@@YAHXZ", ptr: Ptr(msvcp140::std_uncaught_exceptions as *const ()) },
+    Export { name: "?underflow@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHXZ", ptr: Ptr(msvcp140::streambuf_underflow as *const ()) },
+    Export { name: "?unshift@?$codecvt@DDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEAD1AEAPEAD@Z", ptr: Ptr(msvcp140::codecvt::codecvt_unshift as *const ()) },
+    Export { name: "?widen@?$basic_ios@DU?$char_traits@D@std@@@std@@QEBADD@Z", ptr: Ptr(msvcp140::ios_widen as *const ()) },
+    Export { name: "?widen@?$ctype@_W@std@@QEBA_WD@Z", ptr: Ptr(msvcp140::ctype::wide_widen_ch as *const ()) },
+    Export { name: "?width@ios_base@std@@QEAA_J_J@Z", ptr: Ptr(msvcp140::ios_base_width_set as *const ()) },
+    Export { name: "?width@ios_base@std@@QEBA_JXZ", ptr: Ptr(msvcp140::ios_base_width_get as *const ()) },
+    Export { name: "?write@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@PEBD_J@Z", ptr: Ptr(msvcp140::ostream_write as *const ()) },
+    Export { name: "?xsgetn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JPEAD_J@Z", ptr: Ptr(msvcp140::streambuf_xsgetn as *const ()) },
+    Export { name: "?xsgetn@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAA_JPEA_W_J@Z", ptr: Ptr(msvcp140::streambuf_w_xsgetn as *const ()) },
+    Export { name: "?xsputn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAA_JPEBD_J@Z", ptr: Ptr(msvcp140::streambuf_xsputn as *const ()) },
+    Export { name: "?xsputn@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAA_JPEB_W_J@Z", ptr: Ptr(msvcp140::streambuf_w_xsputn as *const ()) },
+
+    // Recursive locks and stdext::threads
+    Export { name: "??0_Init_locks@std@@QEAA@XZ", ptr: Ptr(msvcp140::locks::init_ctor as *const ()) },
+    Export { name: "??1_Init_locks@std@@QEAA@XZ", ptr: Ptr(msvcp140::locks::init_release as *const ()) },
+    Export { name: "??0_Lockit@std@@QEAA@XZ", ptr: Ptr(msvcp140::locks::default_ctor as *const ()) },
+    Export { name: "?_Init_locks_ctor@_Init_locks@std@@CAXPEAV12@@Z", ptr: Ptr(msvcp140::locks::init_acquire as *const ()) },
+    Export { name: "?_Init_locks_dtor@_Init_locks@std@@CAXPEAV12@@Z", ptr: Ptr(msvcp140::locks::init_release as *const ()) },
+    Export { name: "?_Lockit_ctor@_Lockit@std@@CAXPEAV12@@Z", ptr: Ptr(msvcp140::locks::init_default as *const ()) },
+    Export { name: "?_Lockit_ctor@_Lockit@std@@CAXPEAV12@H@Z", ptr: Ptr(msvcp140::locks::init_kind as *const ()) },
+    Export { name: "?_Lockit_ctor@_Lockit@std@@SAXH@Z", ptr: Ptr(msvcp140::locks::lock as *const ()) },
+    Export { name: "?_Lockit_dtor@_Lockit@std@@CAXPEAV12@@Z", ptr: Ptr(msvcp140::locks::dtor as *const ()) },
+    Export { name: "?_Lockit_dtor@_Lockit@std@@SAXH@Z", ptr: Ptr(msvcp140::locks::unlock as *const ()) },
+    Export { name: "?_Mtx_delete@threads@stdext@@YAXPEAX@Z", ptr: Ptr(msvcp140::locks::threads_delete as *const ()) },
+    Export { name: "?_Mtx_lock@threads@stdext@@YAXPEAX@Z", ptr: Ptr(msvcp140::locks::threads_lock as *const ()) },
+    Export { name: "?_Mtx_new@threads@stdext@@YAXAEAPEAX@Z", ptr: Ptr(msvcp140::locks::threads_new as *const ()) },
+    Export { name: "?_Mtx_unlock@threads@stdext@@YAXPEAX@Z", ptr: Ptr(msvcp140::locks::threads_unlock as *const ()) },
+
+    // Concurrency and exception pointer helpers
+    Export { name: "?GetNextAsyncId@platform@details@Concurrency@@YAIXZ", ptr: Ptr(msvcp140::next_async_id as *const ()) },
+    Export { name: "?_Reschedule_chore@details@Concurrency@@YAHPEBU_Threadpool_chore@12@@Z", ptr: Ptr(msvcp140::reschedule_chore as *const ()) },
+    Export { name: "?__ExceptionPtrCompare@@YA_NPEBX0@Z", ptr: Ptr(msvcp140::exception_ptr_compare as *const ()) },
+    Export { name: "?__ExceptionPtrSwap@@YAXPEAX0@Z", ptr: Ptr(msvcp140::exception_ptr_swap as *const ()) },
+
+    // Basic stream buffers
+    Export { name: "??0?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAA@AEBV01@@Z", ptr: Ptr(msvcp140::streambuf::COPY_CTOR as *const ()) },
+    Export { name: "??0?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAA@W4_Uninitialized@1@@Z", ptr: Ptr(msvcp140::streambuf::uninitialized as *const ()) },
+    Export { name: "??0?$basic_streambuf@GU?$char_traits@G@std@@@std@@IEAA@AEBV01@@Z", ptr: Ptr(msvcp140::streambuf::short_copy_ctor as *const ()) },
+    Export { name: "??0?$basic_streambuf@GU?$char_traits@G@std@@@std@@IEAA@W4_Uninitialized@1@@Z", ptr: Ptr(msvcp140::streambuf::short_uninitialized as *const ()) },
+    Export { name: "??0?$basic_streambuf@GU?$char_traits@G@std@@@std@@IEAA@XZ", ptr: Ptr(msvcp140::streambuf::short_ctor as *const ()) },
+    Export { name: "??0?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAA@AEBV01@@Z", ptr: Ptr(msvcp140::streambuf::w_copy_ctor as *const ()) },
+    Export { name: "??0?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAA@W4_Uninitialized@1@@Z", ptr: Ptr(msvcp140::streambuf::w_uninitialized as *const ()) },
+    Export { name: "??1?$basic_streambuf@GU?$char_traits@G@std@@@std@@UEAA@XZ", ptr: Ptr(msvcp140::streambuf::W_DTOR as *const ()) },
+    Export { name: "??4?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAAEAV01@AEBV01@@Z", ptr: Ptr(msvcp140::streambuf::COPY_ASSIGN as *const ()) },
+    Export { name: "??4?$basic_streambuf@GU?$char_traits@G@std@@@std@@IEAAAEAV01@AEBV01@@Z", ptr: Ptr(msvcp140::streambuf::w_copy_assign as *const ()) },
+    Export { name: "??4?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAAAEAV01@AEBV01@@Z", ptr: Ptr(msvcp140::streambuf::w_copy_assign as *const ()) },
+    Export { name: "??_7?$basic_streambuf@DU?$char_traits@D@std@@@std@@6B@", ptr: Ptr(msvcp140::streambuf::CHAR_VTABLE as *const ()) },
+    Export { name: "??_7?$basic_streambuf@GU?$char_traits@G@std@@@std@@6B@", ptr: Ptr(msvcp140::streambuf::SHORT_VTABLE as *const ()) },
+    Export { name: "??_7?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@6B@", ptr: Ptr(msvcp140::streambuf::WCHAR_VTABLE as *const ()) },
+    Export { name: "?_Gnavail@?$basic_streambuf@GU?$char_traits@G@std@@@std@@IEBA_JXZ", ptr: Ptr(msvcp140::streambuf::w_gnavail as *const ()) },
+    Export { name: "?_Gnavail@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEBA_JXZ", ptr: Ptr(msvcp140::streambuf::w_gnavail as *const ()) },
+    Export { name: "?_Gndec@?$basic_streambuf@GU?$char_traits@G@std@@@std@@IEAAPEAGXZ", ptr: Ptr(msvcp140::streambuf::w_gndec as *const ()) },
+    Export { name: "?_Gndec@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAAPEA_WXZ", ptr: Ptr(msvcp140::streambuf::w_gndec as *const ()) },
+    Export { name: "?_Gninc@?$basic_streambuf@GU?$char_traits@G@std@@@std@@IEAAPEAGXZ", ptr: Ptr(msvcp140::streambuf::w_gninc as *const ()) },
+    Export { name: "?_Gninc@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAAPEA_WXZ", ptr: Ptr(msvcp140::streambuf::w_gninc as *const ()) },
+    Export { name: "?_Gnpreinc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAPEADXZ", ptr: Ptr(msvcp140::streambuf::gnpreinc as *const ()) },
+    Export { name: "?_Gnpreinc@?$basic_streambuf@GU?$char_traits@G@std@@@std@@IEAAPEAGXZ", ptr: Ptr(msvcp140::streambuf::w_gnpreinc as *const ()) },
+    Export { name: "?_Gnpreinc@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAAPEA_WXZ", ptr: Ptr(msvcp140::streambuf::w_gnpreinc as *const ()) },
+    Export { name: "?_Init@?$basic_streambuf@GU?$char_traits@G@std@@@std@@IEAAXPEAPEAG0PEAH001@Z", ptr: Ptr(msvcp140::streambuf::w_init as *const ()) },
+    Export { name: "?_Init@?$basic_streambuf@GU?$char_traits@G@std@@@std@@IEAAXXZ", ptr: Ptr(msvcp140::streambuf::w_init_empty as *const ()) },
+    Export { name: "?_Init@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAAXPEAPEA_W0PEAH001@Z", ptr: Ptr(msvcp140::streambuf::w_init as *const ()) },
+    Export { name: "?_Init@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAAXXZ", ptr: Ptr(msvcp140::streambuf::w_init_empty as *const ()) },
+    Export { name: "?_Lock@?$basic_streambuf@GU?$char_traits@G@std@@@std@@UEAAXXZ", ptr: Ptr(msvcp140::streambuf::W_LOCK as *const ()) },
+    Export { name: "?_Pnavail@?$basic_streambuf@GU?$char_traits@G@std@@@std@@IEBA_JXZ", ptr: Ptr(msvcp140::streambuf::w_pnavail as *const ()) },
+    Export { name: "?_Pnavail@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEBA_JXZ", ptr: Ptr(msvcp140::streambuf::w_pnavail as *const ()) },
+    Export { name: "?_Pninc@?$basic_streambuf@GU?$char_traits@G@std@@@std@@IEAAPEAGXZ", ptr: Ptr(msvcp140::streambuf::W_PNINC as *const ()) },
+    Export { name: "?_Unlock@?$basic_streambuf@GU?$char_traits@G@std@@@std@@UEAAXXZ", ptr: Ptr(msvcp140::streambuf::W_UNLOCK as *const ()) },
+    Export { name: "?eback@?$basic_streambuf@GU?$char_traits@G@std@@@std@@IEBAPEAGXZ", ptr: Ptr(msvcp140::streambuf::W_EBACK as *const ()) },
+    Export { name: "?egptr@?$basic_streambuf@GU?$char_traits@G@std@@@std@@IEBAPEAGXZ", ptr: Ptr(msvcp140::streambuf::W_EGPTR as *const ()) },
+    Export { name: "?epptr@?$basic_streambuf@GU?$char_traits@G@std@@@std@@IEBAPEAGXZ", ptr: Ptr(msvcp140::streambuf::W_EPPTR as *const ()) },
+    Export { name: "?gbump@?$basic_streambuf@GU?$char_traits@G@std@@@std@@IEAAXH@Z", ptr: Ptr(msvcp140::streambuf::W_GBUMP as *const ()) },
+    Export { name: "?getloc@?$basic_streambuf@GU?$char_traits@G@std@@@std@@QEBA?AVlocale@2@XZ", ptr: Ptr(msvcp140::streambuf::w_getloc as *const ()) },
+    Export { name: "?getloc@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@QEBA?AVlocale@2@XZ", ptr: Ptr(msvcp140::streambuf::w_getloc as *const ()) },
+    Export { name: "?gptr@?$basic_streambuf@GU?$char_traits@G@std@@@std@@IEBAPEAGXZ", ptr: Ptr(msvcp140::streambuf::W_GPTR as *const ()) },
+    Export { name: "?imbue@?$basic_streambuf@GU?$char_traits@G@std@@@std@@MEAAXAEBVlocale@2@@Z", ptr: Ptr(msvcp140::streambuf::W_IMBUE as *const ()) },
+    Export { name: "?in_avail@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAA_JXZ", ptr: Ptr(msvcp140::streambuf::in_avail as *const ()) },
+    Export { name: "?in_avail@?$basic_streambuf@GU?$char_traits@G@std@@@std@@QEAA_JXZ", ptr: Ptr(msvcp140::streambuf::w_in_avail as *const ()) },
+    Export { name: "?in_avail@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@QEAA_JXZ", ptr: Ptr(msvcp140::streambuf::w_in_avail as *const ()) },
+    Export { name: "?overflow@?$basic_streambuf@DU?$char_traits@D@std@@@std@@MEAAHH@Z", ptr: Ptr(msvcp140::streambuf::OVERFLOW as *const ()) },
+    Export { name: "?overflow@?$basic_streambuf@GU?$char_traits@G@std@@@std@@MEAAGG@Z", ptr: Ptr(msvcp140::streambuf::W_OVERFLOW as *const ()) },
+    Export { name: "?overflow@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAGG@Z", ptr: Ptr(msvcp140::streambuf::W_OVERFLOW as *const ()) },
+    Export { name: "?pbackfail@?$basic_streambuf@GU?$char_traits@G@std@@@std@@MEAAGG@Z", ptr: Ptr(msvcp140::streambuf::W_PBACKFAIL as *const ()) },
+    Export { name: "?pbackfail@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAGG@Z", ptr: Ptr(msvcp140::streambuf::W_PBACKFAIL as *const ()) },
+    Export { name: "?pbase@?$basic_streambuf@GU?$char_traits@G@std@@@std@@IEBAPEAGXZ", ptr: Ptr(msvcp140::streambuf::W_PBASE as *const ()) },
+    Export { name: "?pbump@?$basic_streambuf@GU?$char_traits@G@std@@@std@@IEAAXH@Z", ptr: Ptr(msvcp140::streambuf::w_pbump as *const ()) },
+    Export { name: "?pbump@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAAXH@Z", ptr: Ptr(msvcp140::streambuf::w_pbump as *const ()) },
+    Export { name: "?pptr@?$basic_streambuf@GU?$char_traits@G@std@@@std@@IEBAPEAGXZ", ptr: Ptr(msvcp140::streambuf::W_PPTR as *const ()) },
+    Export { name: "?pubimbue@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAA?AVlocale@2@AEBV32@@Z", ptr: Ptr(msvcp140::streambuf::pubimbue as *const ()) },
+    Export { name: "?pubimbue@?$basic_streambuf@GU?$char_traits@G@std@@@std@@QEAA?AVlocale@2@AEBV32@@Z", ptr: Ptr(msvcp140::streambuf::w_pubimbue as *const ()) },
+    Export { name: "?pubimbue@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@QEAA?AVlocale@2@AEBV32@@Z", ptr: Ptr(msvcp140::streambuf::w_pubimbue as *const ()) },
+    Export { name: "?pubseekoff@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAA?AV?$fpos@U_Mbstatet@@@2@_JHH@Z", ptr: Ptr(msvcp140::streambuf::pubseekoff as *const ()) },
+    Export { name: "?pubseekoff@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAA?AV?$fpos@U_Mbstatet@@@2@_JII@Z", ptr: Ptr(msvcp140::streambuf::pubseekoff_old as *const ()) },
+    Export { name: "?pubseekoff@?$basic_streambuf@GU?$char_traits@G@std@@@std@@QEAA?AV?$fpos@U_Mbstatet@@@2@_JHH@Z", ptr: Ptr(msvcp140::streambuf::w_pubseekoff as *const ()) },
+    Export { name: "?pubseekoff@?$basic_streambuf@GU?$char_traits@G@std@@@std@@QEAA?AV?$fpos@U_Mbstatet@@@2@_JII@Z", ptr: Ptr(msvcp140::streambuf::w_pubseekoff_old as *const ()) },
+    Export { name: "?pubseekoff@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@QEAA?AV?$fpos@U_Mbstatet@@@2@_JHH@Z", ptr: Ptr(msvcp140::streambuf::w_pubseekoff as *const ()) },
+    Export { name: "?pubseekoff@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@QEAA?AV?$fpos@U_Mbstatet@@@2@_JII@Z", ptr: Ptr(msvcp140::streambuf::w_pubseekoff_old as *const ()) },
+    Export { name: "?pubseekpos@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAA?AV?$fpos@U_Mbstatet@@@2@V32@H@Z", ptr: Ptr(msvcp140::streambuf::pubseekpos as *const ()) },
+    Export { name: "?pubseekpos@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAA?AV?$fpos@U_Mbstatet@@@2@V32@I@Z", ptr: Ptr(msvcp140::streambuf::pubseekpos_old as *const ()) },
+    Export { name: "?pubseekpos@?$basic_streambuf@GU?$char_traits@G@std@@@std@@QEAA?AV?$fpos@U_Mbstatet@@@2@V32@H@Z", ptr: Ptr(msvcp140::streambuf::w_pubseekpos as *const ()) },
+    Export { name: "?pubseekpos@?$basic_streambuf@GU?$char_traits@G@std@@@std@@QEAA?AV?$fpos@U_Mbstatet@@@2@V32@I@Z", ptr: Ptr(msvcp140::streambuf::w_pubseekpos_old as *const ()) },
+    Export { name: "?pubseekpos@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@QEAA?AV?$fpos@U_Mbstatet@@@2@V32@H@Z", ptr: Ptr(msvcp140::streambuf::w_pubseekpos as *const ()) },
+    Export { name: "?pubseekpos@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@QEAA?AV?$fpos@U_Mbstatet@@@2@V32@I@Z", ptr: Ptr(msvcp140::streambuf::w_pubseekpos_old as *const ()) },
+    Export { name: "?pubsetbuf@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAPEAV12@PEAD_J@Z", ptr: Ptr(msvcp140::streambuf::pubsetbuf as *const ()) },
+    Export { name: "?pubsetbuf@?$basic_streambuf@GU?$char_traits@G@std@@@std@@QEAAPEAV12@PEAG_J@Z", ptr: Ptr(msvcp140::streambuf::w_pubsetbuf as *const ()) },
+    Export { name: "?pubsetbuf@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@QEAAPEAV12@PEA_W_J@Z", ptr: Ptr(msvcp140::streambuf::w_pubsetbuf as *const ()) },
+    Export { name: "?pubsync@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ", ptr: Ptr(msvcp140::streambuf::pubsync as *const ()) },
+    Export { name: "?pubsync@?$basic_streambuf@GU?$char_traits@G@std@@@std@@QEAAHXZ", ptr: Ptr(msvcp140::streambuf::w_pubsync as *const ()) },
+    Export { name: "?pubsync@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@QEAAHXZ", ptr: Ptr(msvcp140::streambuf::w_pubsync as *const ()) },
+    Export { name: "?sbumpc@?$basic_streambuf@GU?$char_traits@G@std@@@std@@QEAAGXZ", ptr: Ptr(msvcp140::streambuf::w_sbumpc as *const ()) },
+    Export { name: "?sbumpc@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@QEAAGXZ", ptr: Ptr(msvcp140::streambuf::w_sbumpc as *const ()) },
+    Export { name: "?seekoff@?$basic_streambuf@GU?$char_traits@G@std@@@std@@MEAA?AV?$fpos@U_Mbstatet@@@2@_JHH@Z", ptr: Ptr(msvcp140::streambuf::W_SEEKOFF as *const ()) },
+    Export { name: "?seekoff@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAA?AV?$fpos@U_Mbstatet@@@2@_JHH@Z", ptr: Ptr(msvcp140::streambuf::W_SEEKOFF as *const ()) },
+    Export { name: "?seekpos@?$basic_streambuf@GU?$char_traits@G@std@@@std@@MEAA?AV?$fpos@U_Mbstatet@@@2@V32@H@Z", ptr: Ptr(msvcp140::streambuf::W_SEEKPOS as *const ()) },
+    Export { name: "?seekpos@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAA?AV?$fpos@U_Mbstatet@@@2@V32@H@Z", ptr: Ptr(msvcp140::streambuf::W_SEEKPOS as *const ()) },
+    Export { name: "?setbuf@?$basic_streambuf@GU?$char_traits@G@std@@@std@@MEAAPEAV12@PEAG_J@Z", ptr: Ptr(msvcp140::streambuf::W_SETBUF as *const ()) },
+    Export { name: "?setg@?$basic_streambuf@GU?$char_traits@G@std@@@std@@IEAAXPEAG00@Z", ptr: Ptr(msvcp140::streambuf::W_SETG as *const ()) },
+    Export { name: "?setp@?$basic_streambuf@GU?$char_traits@G@std@@@std@@IEAAXPEAG00@Z", ptr: Ptr(msvcp140::streambuf::W_SETP3 as *const ()) },
+    Export { name: "?setp@?$basic_streambuf@GU?$char_traits@G@std@@@std@@IEAAXPEAG0@Z", ptr: Ptr(msvcp140::streambuf::W_SETP2 as *const ()) },
+    Export { name: "?sgetc@?$basic_streambuf@GU?$char_traits@G@std@@@std@@QEAAGXZ", ptr: Ptr(msvcp140::streambuf::w_sgetc as *const ()) },
+    Export { name: "?sgetc@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@QEAAGXZ", ptr: Ptr(msvcp140::streambuf::w_sgetc as *const ()) },
+    Export { name: "?sgetn@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAA_JPEAD_J@Z", ptr: Ptr(msvcp140::streambuf::sgetn as *const ()) },
+    Export { name: "?sgetn@?$basic_streambuf@GU?$char_traits@G@std@@@std@@QEAA_JPEAG_J@Z", ptr: Ptr(msvcp140::streambuf::w_sgetn as *const ()) },
+    Export { name: "?sgetn@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@QEAA_JPEA_W_J@Z", ptr: Ptr(msvcp140::streambuf::w_sgetn as *const ()) },
+    Export { name: "?showmanyc@?$basic_streambuf@GU?$char_traits@G@std@@@std@@MEAA_JXZ", ptr: Ptr(msvcp140::streambuf::W_SHOWMANYC as *const ()) },
+    Export { name: "?snextc@?$basic_streambuf@GU?$char_traits@G@std@@@std@@QEAAGXZ", ptr: Ptr(msvcp140::streambuf::w_snextc as *const ()) },
+    Export { name: "?snextc@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@QEAAGXZ", ptr: Ptr(msvcp140::streambuf::w_snextc as *const ()) },
+    Export { name: "?sputbackc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHD@Z", ptr: Ptr(msvcp140::streambuf::sputbackc as *const ()) },
+    Export { name: "?sputbackc@?$basic_streambuf@GU?$char_traits@G@std@@@std@@QEAAGG@Z", ptr: Ptr(msvcp140::streambuf::w_sputbackc as *const ()) },
+    Export { name: "?sputbackc@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@QEAAG_W@Z", ptr: Ptr(msvcp140::streambuf::w_sputbackc as *const ()) },
+    Export { name: "?sputc@?$basic_streambuf@GU?$char_traits@G@std@@@std@@QEAAGG@Z", ptr: Ptr(msvcp140::streambuf::W_SPUTC as *const ()) },
+    Export { name: "?sputn@?$basic_streambuf@GU?$char_traits@G@std@@@std@@QEAA_JPEBG_J@Z", ptr: Ptr(msvcp140::streambuf::W_SPUTN as *const ()) },
+    Export { name: "?stossc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAXXZ", ptr: Ptr(msvcp140::streambuf::stossc as *const ()) },
+    Export { name: "?stossc@?$basic_streambuf@GU?$char_traits@G@std@@@std@@QEAAXXZ", ptr: Ptr(msvcp140::streambuf::w_stossc as *const ()) },
+    Export { name: "?stossc@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@QEAAXXZ", ptr: Ptr(msvcp140::streambuf::w_stossc as *const ()) },
+    Export { name: "?sungetc@?$basic_streambuf@DU?$char_traits@D@std@@@std@@QEAAHXZ", ptr: Ptr(msvcp140::streambuf::sungetc as *const ()) },
+    Export { name: "?sungetc@?$basic_streambuf@GU?$char_traits@G@std@@@std@@QEAAGXZ", ptr: Ptr(msvcp140::streambuf::w_sungetc as *const ()) },
+    Export { name: "?sungetc@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@QEAAGXZ", ptr: Ptr(msvcp140::streambuf::w_sungetc as *const ()) },
+    Export { name: "?swap@?$basic_streambuf@GU?$char_traits@G@std@@@std@@IEAAXAEAV12@@Z", ptr: Ptr(msvcp140::streambuf::w_swap as *const ()) },
+    Export { name: "?swap@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@IEAAXAEAV12@@Z", ptr: Ptr(msvcp140::streambuf::w_swap as *const ()) },
+    Export { name: "?sync@?$basic_streambuf@GU?$char_traits@G@std@@@std@@MEAAHXZ", ptr: Ptr(msvcp140::streambuf::W_SYNC as *const ()) },
+    Export { name: "?uflow@?$basic_streambuf@GU?$char_traits@G@std@@@std@@MEAAGXZ", ptr: Ptr(msvcp140::streambuf::W_UFLOW as *const ()) },
+    Export { name: "?underflow@?$basic_streambuf@GU?$char_traits@G@std@@@std@@MEAAGXZ", ptr: Ptr(msvcp140::streambuf::W_UNDERFLOW as *const ()) },
+    Export { name: "?underflow@?$basic_streambuf@_WU?$char_traits@_W@std@@@std@@MEAAGXZ", ptr: Ptr(msvcp140::streambuf::W_UNDERFLOW as *const ()) },
+    Export { name: "?xsgetn@?$basic_streambuf@GU?$char_traits@G@std@@@std@@MEAA_JPEAG_J@Z", ptr: Ptr(msvcp140::streambuf::W_XSGETN as *const ()) },
+    Export { name: "?xsputn@?$basic_streambuf@GU?$char_traits@G@std@@@std@@MEAA_JPEBG_J@Z", ptr: Ptr(msvcp140::streambuf::W_XSPUTN as *const ()) },
+
+    // Character classification facets
+    Export { name: "??0?$ctype@D@std@@QEAA@AEBV_Locinfo@1@_K@Z", ptr: Ptr(msvcp140::ctype::char_ctor_locinfo as *const ()) },
+    Export { name: "??0?$ctype@D@std@@QEAA@PEBF_N_K@Z", ptr: Ptr(msvcp140::ctype::char_ctor_table as *const ()) },
+    Export { name: "??0?$ctype@G@std@@QEAA@AEBV_Locinfo@1@_K@Z", ptr: Ptr(msvcp140::ctype::short_ctor_locinfo as *const ()) },
+    Export { name: "??0?$ctype@G@std@@QEAA@_K@Z", ptr: Ptr(msvcp140::ctype::short_ctor_refs as *const ()) },
+    Export { name: "??0?$ctype@_W@std@@QEAA@AEBV_Locinfo@1@_K@Z", ptr: Ptr(msvcp140::ctype::wide_ctor_locinfo as *const ()) },
+    Export { name: "??0?$ctype@_W@std@@QEAA@_K@Z", ptr: Ptr(msvcp140::ctype::wide_ctor_refs as *const ()) },
+    Export { name: "??0ctype_base@std@@QEAA@_K@Z", ptr: Ptr(msvcp140::ctype::base_ctor_refs as *const ()) },
+    Export { name: "??1?$ctype@D@std@@MEAA@XZ", ptr: Ptr(msvcp140::ctype::char_dtor as *const ()) },
+    Export { name: "??1?$ctype@G@std@@MEAA@XZ", ptr: Ptr(msvcp140::ctype::wide_dtor as *const ()) },
+    Export { name: "??1?$ctype@_W@std@@MEAA@XZ", ptr: Ptr(msvcp140::ctype::wide_dtor as *const ()) },
+    Export { name: "??1ctype_base@std@@UEAA@XZ", ptr: Ptr(msvcp140::ctype::base_dtor as *const ()) },
+    Export { name: "??_7?$ctype@D@std@@6B@", ptr: Ptr(msvcp140::ctype::CHAR_VTABLE.slots.as_ptr() as *const ()) },
+    Export { name: "??_7?$ctype@G@std@@6B@", ptr: Ptr(msvcp140::ctype::SHORT_VTABLE.slots.as_ptr() as *const ()) },
+    Export { name: "??_7?$ctype@_W@std@@6B@", ptr: Ptr(msvcp140::ctype::WIDE_VTABLE.slots.as_ptr() as *const ()) },
+    Export { name: "??_7ctype_base@std@@6B@", ptr: Ptr(msvcp140::ctype::BASE_VTABLE.slots.as_ptr() as *const ()) },
+    Export { name: "??_F?$ctype@D@std@@QEAAXXZ", ptr: Ptr(msvcp140::ctype::char_ctor as *const ()) },
+    Export { name: "??_F?$ctype@G@std@@QEAAXXZ", ptr: Ptr(msvcp140::ctype::short_ctor as *const ()) },
+    Export { name: "??_F?$ctype@_W@std@@QEAAXXZ", ptr: Ptr(msvcp140::ctype::wide_ctor as *const ()) },
+    Export { name: "??_Fctype_base@std@@QEAAXXZ", ptr: Ptr(msvcp140::ctype::base_ctor as *const ()) },
+    Export { name: "?_Donarrow@?$ctype@G@std@@IEBADGD@Z", ptr: Ptr(msvcp140::ctype::wide_do_narrow_ch as *const ()) },
+    Export { name: "?_Donarrow@?$ctype@_W@std@@IEBAD_WD@Z", ptr: Ptr(msvcp140::ctype::wide_do_narrow_ch as *const ()) },
+    Export { name: "?_Dowiden@?$ctype@G@std@@IEBAGD@Z", ptr: Ptr(msvcp140::ctype::wide_do_widen_ch as *const ()) },
+    Export { name: "?_Dowiden@?$ctype@_W@std@@IEBA_WD@Z", ptr: Ptr(msvcp140::ctype::wide_do_widen_ch as *const ()) },
+    Export { name: "?_Getcat@?$ctype@G@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z", ptr: Ptr(msvcp140::ctype::short_getcat as *const ()) },
+    Export { name: "?_Init@?$ctype@D@std@@IEAAXAEBV_Locinfo@2@@Z", ptr: Ptr(msvcp140::ctype::char_init as *const ()) },
+    Export { name: "?_Init@?$ctype@G@std@@IEAAXAEBV_Locinfo@2@@Z", ptr: Ptr(msvcp140::ctype::wide_init as *const ()) },
+    Export { name: "?_Init@?$ctype@_W@std@@IEAAXAEBV_Locinfo@2@@Z", ptr: Ptr(msvcp140::ctype::wide_init as *const ()) },
+    Export { name: "?_Tidy@?$ctype@D@std@@IEAAXXZ", ptr: Ptr(msvcp140::ctype::char_tidy as *const ()) },
+    Export { name: "?classic_table@?$ctype@D@std@@SAPEBFXZ", ptr: Ptr(msvcp140::ctype::classic_table as *const ()) },
+    Export { name: "?do_is@?$ctype@G@std@@MEBAPEBGPEBG0PEAF@Z", ptr: Ptr(msvcp140::ctype::wide_do_is as *const ()) },
+    Export { name: "?do_is@?$ctype@G@std@@MEBA_NFG@Z", ptr: Ptr(msvcp140::ctype::wide_do_is_ch as *const ()) },
+    Export { name: "?do_is@?$ctype@_W@std@@MEBAPEB_WPEB_W0PEAF@Z", ptr: Ptr(msvcp140::ctype::wide_do_is as *const ()) },
+    Export { name: "?do_is@?$ctype@_W@std@@MEBA_NF_W@Z", ptr: Ptr(msvcp140::ctype::wide_do_is_ch as *const ()) },
+    Export { name: "?do_narrow@?$ctype@D@std@@MEBADDD@Z", ptr: Ptr(msvcp140::ctype::char_do_narrow_ch as *const ()) },
+    Export { name: "?do_narrow@?$ctype@D@std@@MEBAPEBDPEBD0DPEAD@Z", ptr: Ptr(msvcp140::ctype::char_do_narrow as *const ()) },
+    Export { name: "?do_narrow@?$ctype@G@std@@MEBADGD@Z", ptr: Ptr(msvcp140::ctype::wide_do_narrow_ch as *const ()) },
+    Export { name: "?do_narrow@?$ctype@G@std@@MEBAPEBGPEBG0DPEAD@Z", ptr: Ptr(msvcp140::ctype::wide_do_narrow as *const ()) },
+    Export { name: "?do_narrow@?$ctype@_W@std@@MEBAD_WD@Z", ptr: Ptr(msvcp140::ctype::wide_do_narrow_ch as *const ()) },
+    Export { name: "?do_narrow@?$ctype@_W@std@@MEBAPEB_WPEB_W0DPEAD@Z", ptr: Ptr(msvcp140::ctype::wide_do_narrow as *const ()) },
+    Export { name: "?do_scan_is@?$ctype@G@std@@MEBAPEBGFPEBG0@Z", ptr: Ptr(msvcp140::ctype::wide_do_scan_is as *const ()) },
+    Export { name: "?do_scan_is@?$ctype@_W@std@@MEBAPEB_WFPEB_W0@Z", ptr: Ptr(msvcp140::ctype::wide_do_scan_is as *const ()) },
+    Export { name: "?do_scan_not@?$ctype@G@std@@MEBAPEBGFPEBG0@Z", ptr: Ptr(msvcp140::ctype::wide_do_scan_not as *const ()) },
+    Export { name: "?do_scan_not@?$ctype@_W@std@@MEBAPEB_WFPEB_W0@Z", ptr: Ptr(msvcp140::ctype::wide_do_scan_not as *const ()) },
+    Export { name: "?do_tolower@?$ctype@D@std@@MEBADD@Z", ptr: Ptr(msvcp140::ctype::char_do_tolower_ch as *const ()) },
+    Export { name: "?do_tolower@?$ctype@D@std@@MEBAPEBDPEADPEBD@Z", ptr: Ptr(msvcp140::ctype::char_do_tolower as *const ()) },
+    Export { name: "?do_tolower@?$ctype@G@std@@MEBAGG@Z", ptr: Ptr(msvcp140::ctype::wide_do_tolower_ch as *const ()) },
+    Export { name: "?do_tolower@?$ctype@G@std@@MEBAPEBGPEAGPEBG@Z", ptr: Ptr(msvcp140::ctype::wide_do_tolower as *const ()) },
+    Export { name: "?do_tolower@?$ctype@_W@std@@MEBAPEB_WPEA_WPEB_W@Z", ptr: Ptr(msvcp140::ctype::wide_do_tolower as *const ()) },
+    Export { name: "?do_tolower@?$ctype@_W@std@@MEBA_W_W@Z", ptr: Ptr(msvcp140::ctype::wide_do_tolower_ch as *const ()) },
+    Export { name: "?do_toupper@?$ctype@D@std@@MEBADD@Z", ptr: Ptr(msvcp140::ctype::char_do_toupper_ch as *const ()) },
+    Export { name: "?do_toupper@?$ctype@D@std@@MEBAPEBDPEADPEBD@Z", ptr: Ptr(msvcp140::ctype::char_do_toupper as *const ()) },
+    Export { name: "?do_toupper@?$ctype@G@std@@MEBAGG@Z", ptr: Ptr(msvcp140::ctype::wide_do_toupper_ch as *const ()) },
+    Export { name: "?do_toupper@?$ctype@G@std@@MEBAPEBGPEAGPEBG@Z", ptr: Ptr(msvcp140::ctype::wide_do_toupper as *const ()) },
+    Export { name: "?do_toupper@?$ctype@_W@std@@MEBAPEB_WPEA_WPEB_W@Z", ptr: Ptr(msvcp140::ctype::wide_do_toupper as *const ()) },
+    Export { name: "?do_toupper@?$ctype@_W@std@@MEBA_W_W@Z", ptr: Ptr(msvcp140::ctype::wide_do_toupper_ch as *const ()) },
+    Export { name: "?do_widen@?$ctype@D@std@@MEBADD@Z", ptr: Ptr(msvcp140::ctype::char_do_widen_ch as *const ()) },
+    Export { name: "?do_widen@?$ctype@D@std@@MEBAPEBDPEBD0PEAD@Z", ptr: Ptr(msvcp140::ctype::char_do_widen as *const ()) },
+    Export { name: "?do_widen@?$ctype@G@std@@MEBAGD@Z", ptr: Ptr(msvcp140::ctype::wide_do_widen_ch as *const ()) },
+    Export { name: "?do_widen@?$ctype@G@std@@MEBAPEBDPEBD0PEAG@Z", ptr: Ptr(msvcp140::ctype::wide_do_widen as *const ()) },
+    Export { name: "?do_widen@?$ctype@_W@std@@MEBAPEBDPEBD0PEA_W@Z", ptr: Ptr(msvcp140::ctype::wide_do_widen as *const ()) },
+    Export { name: "?do_widen@?$ctype@_W@std@@MEBA_WD@Z", ptr: Ptr(msvcp140::ctype::wide_do_widen_ch as *const ()) },
+    Export { name: "?is@?$ctype@D@std@@QEBAPEBDPEBD0PEAF@Z", ptr: Ptr(msvcp140::ctype::char_is as *const ()) },
+    Export { name: "?is@?$ctype@D@std@@QEBA_NFD@Z", ptr: Ptr(msvcp140::ctype::char_is_ch as *const ()) },
+    Export { name: "?is@?$ctype@G@std@@QEBAPEBGPEBG0PEAF@Z", ptr: Ptr(msvcp140::ctype::wide_is as *const ()) },
+    Export { name: "?is@?$ctype@G@std@@QEBA_NFG@Z", ptr: Ptr(msvcp140::ctype::wide_is_ch as *const ()) },
+    Export { name: "?is@?$ctype@_W@std@@QEBAPEB_WPEB_W0PEAF@Z", ptr: Ptr(msvcp140::ctype::wide_is as *const ()) },
+    Export { name: "?is@?$ctype@_W@std@@QEBA_NF_W@Z", ptr: Ptr(msvcp140::ctype::wide_is_ch as *const ()) },
+    Export { name: "?narrow@?$ctype@D@std@@QEBADDD@Z", ptr: Ptr(msvcp140::ctype::char_narrow_ch as *const ()) },
+    Export { name: "?narrow@?$ctype@D@std@@QEBAPEBDPEBD0DPEAD@Z", ptr: Ptr(msvcp140::ctype::char_narrow as *const ()) },
+    Export { name: "?narrow@?$ctype@G@std@@QEBADGD@Z", ptr: Ptr(msvcp140::ctype::wide_narrow_ch as *const ()) },
+    Export { name: "?narrow@?$ctype@G@std@@QEBAPEBGPEBG0DPEAD@Z", ptr: Ptr(msvcp140::ctype::wide_narrow as *const ()) },
+    Export { name: "?narrow@?$ctype@_W@std@@QEBAD_WD@Z", ptr: Ptr(msvcp140::ctype::wide_narrow_ch as *const ()) },
+    Export { name: "?narrow@?$ctype@_W@std@@QEBAPEB_WPEB_W0DPEAD@Z", ptr: Ptr(msvcp140::ctype::wide_narrow as *const ()) },
+    Export { name: "?scan_is@?$ctype@D@std@@QEBAPEBDFPEBD0@Z", ptr: Ptr(msvcp140::ctype::char_scan_is as *const ()) },
+    Export { name: "?scan_is@?$ctype@G@std@@QEBAPEBGFPEBG0@Z", ptr: Ptr(msvcp140::ctype::wide_scan_is as *const ()) },
+    Export { name: "?scan_is@?$ctype@_W@std@@QEBAPEB_WFPEB_W0@Z", ptr: Ptr(msvcp140::ctype::wide_scan_is as *const ()) },
+    Export { name: "?scan_not@?$ctype@D@std@@QEBAPEBDFPEBD0@Z", ptr: Ptr(msvcp140::ctype::char_scan_not as *const ()) },
+    Export { name: "?scan_not@?$ctype@G@std@@QEBAPEBGFPEBG0@Z", ptr: Ptr(msvcp140::ctype::wide_scan_not as *const ()) },
+    Export { name: "?scan_not@?$ctype@_W@std@@QEBAPEB_WFPEB_W0@Z", ptr: Ptr(msvcp140::ctype::wide_scan_not as *const ()) },
+    Export { name: "?table@?$ctype@D@std@@QEBAPEBFXZ", ptr: Ptr(msvcp140::ctype::char_table as *const ()) },
+    Export { name: "?table_size@?$ctype@D@std@@2_KB", ptr: Ptr(&msvcp140::ctype::CHAR_TABLE_SIZE as *const _ as *const ()) },
+    Export { name: "?tolower@?$ctype@G@std@@QEBAGG@Z", ptr: Ptr(msvcp140::ctype::wide_tolower_ch as *const ()) },
+    Export { name: "?tolower@?$ctype@G@std@@QEBAPEBGPEAGPEBG@Z", ptr: Ptr(msvcp140::ctype::wide_tolower as *const ()) },
+    Export { name: "?tolower@?$ctype@_W@std@@QEBAPEB_WPEA_WPEB_W@Z", ptr: Ptr(msvcp140::ctype::wide_tolower as *const ()) },
+    Export { name: "?tolower@?$ctype@_W@std@@QEBA_W_W@Z", ptr: Ptr(msvcp140::ctype::wide_tolower_ch as *const ()) },
+    Export { name: "?toupper@?$ctype@D@std@@QEBADD@Z", ptr: Ptr(msvcp140::ctype::char_toupper_ch as *const ()) },
+    Export { name: "?toupper@?$ctype@D@std@@QEBAPEBDPEADPEBD@Z", ptr: Ptr(msvcp140::ctype::char_toupper as *const ()) },
+    Export { name: "?toupper@?$ctype@G@std@@QEBAGG@Z", ptr: Ptr(msvcp140::ctype::wide_toupper_ch as *const ()) },
+    Export { name: "?toupper@?$ctype@G@std@@QEBAPEBGPEAGPEBG@Z", ptr: Ptr(msvcp140::ctype::wide_toupper as *const ()) },
+    Export { name: "?toupper@?$ctype@_W@std@@QEBA_W_W@Z", ptr: Ptr(msvcp140::ctype::wide_toupper_ch as *const ()) },
+    Export { name: "?widen@?$ctype@D@std@@QEBADD@Z", ptr: Ptr(msvcp140::ctype::char_widen_ch as *const ()) },
+    Export { name: "?widen@?$ctype@D@std@@QEBAPEBDPEBD0PEAD@Z", ptr: Ptr(msvcp140::ctype::char_widen as *const ()) },
+    Export { name: "?widen@?$ctype@G@std@@QEBAGD@Z", ptr: Ptr(msvcp140::ctype::wide_widen_ch as *const ()) },
+    Export { name: "?widen@?$ctype@G@std@@QEBAPEBDPEBD0PEAG@Z", ptr: Ptr(msvcp140::ctype::wide_widen as *const ()) },
+    Export { name: "?widen@?$ctype@_W@std@@QEBAPEBDPEBD0PEA_W@Z", ptr: Ptr(msvcp140::ctype::wide_widen as *const ()) },
+
+    // Stream state and formatting
+    Export { name: "??0?$basic_ios@GU?$char_traits@G@std@@@std@@IEAA@XZ", ptr: Ptr(msvcp140::ios::short_ctor as *const ()) },
+    Export { name: "??0?$basic_ios@GU?$char_traits@G@std@@@std@@QEAA@PEAV?$basic_streambuf@GU?$char_traits@G@std@@@1@@Z", ptr: Ptr(msvcp140::ios::short_ctor_buf as *const ()) },
+    Export { name: "??0?$basic_ios@_WU?$char_traits@_W@std@@@std@@QEAA@PEAV?$basic_streambuf@_WU?$char_traits@_W@std@@@1@@Z", ptr: Ptr(msvcp140::ios::wide_ctor_buf as *const ()) },
+    Export { name: "??0Init@ios_base@std@@QEAA@XZ", ptr: Ptr(msvcp140::ios::init_ctor as *const ()) },
+    Export { name: "??0_Winit@std@@QEAA@XZ", ptr: Ptr(msvcp140::ios::wide_init_ctor as *const ()) },
+    Export { name: "??0ios_base@std@@IEAA@XZ", ptr: Ptr(msvcp140::ios::base_ctor as *const ()) },
+    Export { name: "??1?$basic_ios@GU?$char_traits@G@std@@@std@@UEAA@XZ", ptr: Ptr(msvcp140::ios::short_dtor as *const ()) },
+    Export { name: "??1Init@ios_base@std@@QEAA@XZ", ptr: Ptr(msvcp140::ios::init_dtor as *const ()) },
+    Export { name: "??1_Winit@std@@QEAA@XZ", ptr: Ptr(msvcp140::ios::wide_init_dtor as *const ()) },
+    Export { name: "??1ios_base@std@@UEAA@XZ", ptr: Ptr(msvcp140::ios::base_dtor as *const ()) },
+    Export { name: "??4Init@ios_base@std@@QEAAAEAV012@AEBV012@@Z", ptr: Ptr(msvcp140::ios::init_assign as *const ()) },
+    Export { name: "??4_Winit@std@@QEAAAEAV01@AEBV01@@Z", ptr: Ptr(msvcp140::ios::init_assign as *const ()) },
+    Export { name: "??7ios_base@std@@QEBA_NXZ", ptr: Ptr(msvcp140::ios::fail as *const ()) },
+    Export { name: "??_7?$basic_ios@DU?$char_traits@D@std@@@std@@6B@", ptr: Ptr(msvcp140::ios::CHAR_TABLE.slots.as_ptr().cast()) },
+    Export { name: "??_7?$basic_ios@GU?$char_traits@G@std@@@std@@6B@", ptr: Ptr(msvcp140::ios::SHORT_TABLE.slots.as_ptr().cast()) },
+    Export { name: "??_7?$basic_ios@_WU?$char_traits@_W@std@@@std@@6B@", ptr: Ptr(msvcp140::ios::WIDE_TABLE.slots.as_ptr().cast()) },
+    Export { name: "??_7ios_base@std@@6B@", ptr: Ptr(msvcp140::ios::BASE_TABLE.slots.as_ptr().cast()) },
+    Export { name: "?_Callfns@ios_base@std@@AEAAXW4event@12@@Z", ptr: Ptr(msvcp140::ios::call_callbacks as *const ()) },
+    Export { name: "?_Findarr@ios_base@std@@AEAAAEAU_Iosarray@12@H@Z", ptr: Ptr(msvcp140::ios::find_word as *const ()) },
+    Export { name: "?_Index@ios_base@std@@0HA", ptr: Ptr(msvcp140::ios::INDEX.as_ptr().cast()) },
+    Export { name: "?_Init@ios_base@std@@IEAAXXZ", ptr: Ptr(msvcp140::ios::base_init as *const ()) },
+    Export { name: "?_Init_cnt@Init@ios_base@std@@0HA", ptr: Ptr(msvcp140::ios::INIT_COUNT.as_ptr().cast()) },
+    Export { name: "?_Init_cnt@_Winit@std@@0HA", ptr: Ptr(msvcp140::ios::WIDE_INIT_COUNT.as_ptr().cast()) },
+    Export { name: "?_Init_cnt_func@Init@ios_base@std@@CAAEAHXZ", ptr: Ptr(msvcp140::ios::init_count as *const ()) },
+    Export { name: "?_Init_ctor@Init@ios_base@std@@CAXPEAV123@@Z", ptr: Ptr(msvcp140::ios::init_acquire as *const ()) },
+    Export { name: "?_Init_dtor@Init@ios_base@std@@CAXPEAV123@@Z", ptr: Ptr(msvcp140::ios::init_dtor as *const ()) },
+    Export { name: "?_Ios_base_dtor@ios_base@std@@CAXPEAV12@@Z", ptr: Ptr(msvcp140::ios::base_dtor as *const ()) },
+    Export { name: "?_Sync@ios_base@std@@0_NA", ptr: Ptr(msvcp140::ios::SYNC.as_ptr().cast()) },
+    Export { name: "?_Tidy@ios_base@std@@AEAAXXZ", ptr: Ptr(msvcp140::ios::tidy as *const ()) },
+    Export { name: "?bad@ios_base@std@@QEBA_NXZ", ptr: Ptr(msvcp140::ios::bad as *const ()) },
+    Export { name: "?clear@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAXI@Z", ptr: Ptr(msvcp140::ios::basic_clear as *const ()) },
+    Export { name: "?clear@?$basic_ios@GU?$char_traits@G@std@@@std@@QEAAXH_N@Z", ptr: Ptr(msvcp140::ios::basic_clear_reraise as *const ()) },
+    Export { name: "?clear@?$basic_ios@GU?$char_traits@G@std@@@std@@QEAAXI@Z", ptr: Ptr(msvcp140::ios::basic_clear as *const ()) },
+    Export { name: "?clear@?$basic_ios@_WU?$char_traits@_W@std@@@std@@QEAAXH_N@Z", ptr: Ptr(msvcp140::ios::basic_clear_reraise as *const ()) },
+    Export { name: "?clear@?$basic_ios@_WU?$char_traits@_W@std@@@std@@QEAAXI@Z", ptr: Ptr(msvcp140::ios::basic_clear as *const ()) },
+    Export { name: "?clear@ios_base@std@@QEAAXH@Z", ptr: Ptr(msvcp140::ios::clear as *const ()) },
+    Export { name: "?clear@ios_base@std@@QEAAXH_N@Z", ptr: Ptr(msvcp140::ios::clear_reraise as *const ()) },
+    Export { name: "?clear@ios_base@std@@QEAAXI@Z", ptr: Ptr(msvcp140::ios::clear as *const ()) },
+    Export { name: "?copyfmt@?$basic_ios@GU?$char_traits@G@std@@@std@@QEAAAEAV12@AEBV12@@Z", ptr: Ptr(msvcp140::ios::wide_copyfmt as *const ()) },
+    Export { name: "?copyfmt@?$basic_ios@_WU?$char_traits@_W@std@@@std@@QEAAAEAV12@AEBV12@@Z", ptr: Ptr(msvcp140::ios::wide_copyfmt as *const ()) },
+    Export { name: "?copyfmt@ios_base@std@@QEAAAEAV12@AEBV12@@Z", ptr: Ptr(msvcp140::ios::base_copyfmt as *const ()) },
+    Export { name: "?eof@ios_base@std@@QEBA_NXZ", ptr: Ptr(msvcp140::ios::eof as *const ()) },
+    Export { name: "?exceptions@ios_base@std@@QEAAXH@Z", ptr: Ptr(msvcp140::ios::set_exceptions as *const ()) },
+    Export { name: "?exceptions@ios_base@std@@QEAAXI@Z", ptr: Ptr(msvcp140::ios::set_exceptions as *const ()) },
+    Export { name: "?exceptions@ios_base@std@@QEBAHXZ", ptr: Ptr(msvcp140::ios::exceptions as *const ()) },
+    Export { name: "?fail@ios_base@std@@QEBA_NXZ", ptr: Ptr(msvcp140::ios::fail as *const ()) },
+    Export { name: "?fill@?$basic_ios@GU?$char_traits@G@std@@@std@@QEAAGG@Z", ptr: Ptr(msvcp140::ios::short_set_fill as *const ()) },
+    Export { name: "?fill@?$basic_ios@GU?$char_traits@G@std@@@std@@QEBAGXZ", ptr: Ptr(msvcp140::ios::short_fill as *const ()) },
+    Export { name: "?flags@ios_base@std@@QEAAHH@Z", ptr: Ptr(msvcp140::ios::set_flags as *const ()) },
+    Export { name: "?imbue@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAA?AVlocale@2@AEBV32@@Z", ptr: Ptr(msvcp140::ios::char_imbue as *const ()) },
+    Export { name: "?imbue@?$basic_ios@GU?$char_traits@G@std@@@std@@QEAA?AVlocale@2@AEBV32@@Z", ptr: Ptr(msvcp140::ios::wide_imbue as *const ()) },
+    Export { name: "?imbue@?$basic_ios@_WU?$char_traits@_W@std@@@std@@QEAA?AVlocale@2@AEBV32@@Z", ptr: Ptr(msvcp140::ios::wide_imbue as *const ()) },
+    Export { name: "?imbue@ios_base@std@@QEAA?AVlocale@2@AEBV32@@Z", ptr: Ptr(msvcp140::ios::base_imbue as *const ()) },
+    Export { name: "?init@?$basic_ios@GU?$char_traits@G@std@@@std@@IEAAXPEAV?$basic_streambuf@GU?$char_traits@G@std@@@2@_N@Z", ptr: Ptr(msvcp140::ios::short_init as *const ()) },
+    Export { name: "?init@?$basic_ios@_WU?$char_traits@_W@std@@@std@@IEAAXPEAV?$basic_streambuf@_WU?$char_traits@_W@std@@@2@_N@Z", ptr: Ptr(msvcp140::ios::wide_init as *const ()) },
+    Export { name: "?iword@ios_base@std@@QEAAAEAJH@Z", ptr: Ptr(msvcp140::ios::iword as *const ()) },
+    Export { name: "?narrow@?$basic_ios@DU?$char_traits@D@std@@@std@@QEBADDD@Z", ptr: Ptr(msvcp140::ios::char_narrow as *const ()) },
+    Export { name: "?narrow@?$basic_ios@GU?$char_traits@G@std@@@std@@QEBADGD@Z", ptr: Ptr(msvcp140::ios::short_narrow as *const ()) },
+    Export { name: "?narrow@?$basic_ios@_WU?$char_traits@_W@std@@@std@@QEBAD_WD@Z", ptr: Ptr(msvcp140::ios::wide_narrow as *const ()) },
+    Export { name: "?precision@ios_base@std@@QEAA_J_J@Z", ptr: Ptr(msvcp140::ios::set_precision as *const ()) },
+    Export { name: "?precision@ios_base@std@@QEBA_JXZ", ptr: Ptr(msvcp140::ios::precision as *const ()) },
+    Export { name: "?pword@ios_base@std@@QEAAAEAPEAXH@Z", ptr: Ptr(msvcp140::ios::pword as *const ()) },
+    Export { name: "?rdbuf@?$basic_ios@GU?$char_traits@G@std@@@std@@QEAAPEAV?$basic_streambuf@GU?$char_traits@G@std@@@2@PEAV32@@Z", ptr: Ptr(msvcp140::ios::wide_set_rdbuf as *const ()) },
+    Export { name: "?rdbuf@?$basic_ios@GU?$char_traits@G@std@@@std@@QEBAPEAV?$basic_streambuf@GU?$char_traits@G@std@@@2@XZ", ptr: Ptr(msvcp140::ios::short_rdbuf as *const ()) },
+    Export { name: "?rdbuf@?$basic_ios@_WU?$char_traits@_W@std@@@std@@QEAAPEAV?$basic_streambuf@_WU?$char_traits@_W@std@@@2@PEAV32@@Z", ptr: Ptr(msvcp140::ios::wide_set_rdbuf as *const ()) },
+    Export { name: "?rdstate@ios_base@std@@QEBAHXZ", ptr: Ptr(msvcp140::ios::rdstate as *const ()) },
+    Export { name: "?register_callback@ios_base@std@@QEAAXP6AXW4event@12@AEAV12@H@ZH@Z", ptr: Ptr(msvcp140::ios::register_callback as *const ()) },
+    Export { name: "?resetiosflags@std@@YA?AU?$_Smanip@H@1@H@Z", ptr: Ptr(msvcp140::ios::resetiosflags as *const ()) },
+    Export { name: "?set_rdbuf@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAXPEAV?$basic_streambuf@DU?$char_traits@D@std@@@2@@Z", ptr: Ptr(msvcp140::ios::replace_buffer as *const ()) },
+    Export { name: "?set_rdbuf@?$basic_ios@GU?$char_traits@G@std@@@std@@QEAAXPEAV?$basic_streambuf@GU?$char_traits@G@std@@@2@@Z", ptr: Ptr(msvcp140::ios::replace_buffer as *const ()) },
+    Export { name: "?set_rdbuf@?$basic_ios@_WU?$char_traits@_W@std@@@std@@QEAAXPEAV?$basic_streambuf@_WU?$char_traits@_W@std@@@2@@Z", ptr: Ptr(msvcp140::ios::replace_buffer as *const ()) },
+    Export { name: "?setbase@std@@YA?AU?$_Smanip@H@1@H@Z", ptr: Ptr(msvcp140::ios::setbase as *const ()) },
+    Export { name: "?setiosflags@std@@YA?AU?$_Smanip@H@1@H@Z", ptr: Ptr(msvcp140::ios::setiosflags as *const ()) },
+    Export { name: "?setstate@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAXI@Z", ptr: Ptr(msvcp140::ios::basic_setstate as *const ()) },
+    Export { name: "?setstate@?$basic_ios@GU?$char_traits@G@std@@@std@@QEAAXH_N@Z", ptr: Ptr(msvcp140::ios::basic_setstate_reraise as *const ()) },
+    Export { name: "?setstate@?$basic_ios@GU?$char_traits@G@std@@@std@@QEAAXI@Z", ptr: Ptr(msvcp140::ios::basic_setstate as *const ()) },
+    Export { name: "?setstate@?$basic_ios@_WU?$char_traits@_W@std@@@std@@QEAAXI@Z", ptr: Ptr(msvcp140::ios::basic_setstate as *const ()) },
+    Export { name: "?setstate@ios_base@std@@QEAAXH@Z", ptr: Ptr(msvcp140::ios::setstate as *const ()) },
+    Export { name: "?setstate@ios_base@std@@QEAAXH_N@Z", ptr: Ptr(msvcp140::ios::setstate_reraise as *const ()) },
+    Export { name: "?setstate@ios_base@std@@QEAAXI@Z", ptr: Ptr(msvcp140::ios::setstate as *const ()) },
+    Export { name: "?swap@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAXAEAV12@@Z", ptr: Ptr(msvcp140::ios::char_swap as *const ()) },
+    Export { name: "?swap@?$basic_ios@GU?$char_traits@G@std@@@std@@QEAAXAEAV12@@Z", ptr: Ptr(msvcp140::ios::wide_swap as *const ()) },
+    Export { name: "?swap@?$basic_ios@_WU?$char_traits@_W@std@@@std@@QEAAXAEAV12@@Z", ptr: Ptr(msvcp140::ios::wide_swap as *const ()) },
+    Export { name: "?swap@ios_base@std@@QEAAXAEAV12@@Z", ptr: Ptr(msvcp140::ios::swap as *const ()) },
+    Export { name: "?sync_with_stdio@ios_base@std@@SA_N_N@Z", ptr: Ptr(msvcp140::ios::sync_with_stdio as *const ()) },
+    Export { name: "?tie@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAPEAV?$basic_ostream@DU?$char_traits@D@std@@@2@PEAV32@@Z", ptr: Ptr(msvcp140::ios::set_tie as *const ()) },
+    Export { name: "?tie@?$basic_ios@GU?$char_traits@G@std@@@std@@QEAAPEAV?$basic_ostream@GU?$char_traits@G@std@@@2@PEAV32@@Z", ptr: Ptr(msvcp140::ios::set_tie as *const ()) },
+    Export { name: "?tie@?$basic_ios@GU?$char_traits@G@std@@@std@@QEBAPEAV?$basic_ostream@GU?$char_traits@G@std@@@2@XZ", ptr: Ptr(msvcp140::ios::short_tie as *const ()) },
+    Export { name: "?tie@?$basic_ios@_WU?$char_traits@_W@std@@@std@@QEAAPEAV?$basic_ostream@_WU?$char_traits@_W@std@@@2@PEAV32@@Z", ptr: Ptr(msvcp140::ios::set_tie as *const ()) },
+    Export { name: "?unsetf@ios_base@std@@QEAAXH@Z", ptr: Ptr(msvcp140::ios::unsetf as *const ()) },
+    Export { name: "?widen@?$basic_ios@GU?$char_traits@G@std@@@std@@QEBAGD@Z", ptr: Ptr(msvcp140::ios::short_widen as *const ()) },
+    Export { name: "?widen@?$basic_ios@_WU?$char_traits@_W@std@@@std@@QEBA_WD@Z", ptr: Ptr(msvcp140::ios::wide_widen as *const ()) },
+    Export { name: "?xalloc@ios_base@std@@SAHXZ", ptr: Ptr(msvcp140::ios::xalloc as *const ()) },
+
+    // Gamma and stream offset sentinel
+    Export { name: "?_XLgamma@std@@YAMM@Z", ptr: Ptr(msvcp140::xlgamma_f as *const ()) },
+    Export { name: "?_XLgamma@std@@YANN@Z", ptr: Ptr(msvcp140::xlgamma as *const ()) },
+    Export { name: "?_XLgamma@std@@YAOO@Z", ptr: Ptr(msvcp140::xlgamma as *const ()) },
+    Export { name: "?_BADOFF@std@@3_JB", ptr: Ptr(&msvcp140::BADOFF as *const _ as *const ()) },
+
+    // Basic stream state transfer
+    Export { name: "?move@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAX$$QEAV12@@Z", ptr: Ptr(msvcp140::ios::char_move as *const ()) },
+    Export { name: "?move@?$basic_ios@DU?$char_traits@D@std@@@std@@QEAAXAEAV12@@Z", ptr: Ptr(msvcp140::ios::char_move as *const ()) },
+    Export { name: "?move@?$basic_ios@GU?$char_traits@G@std@@@std@@QEAAX$$QEAV12@@Z", ptr: Ptr(msvcp140::ios::wide_move as *const ()) },
+    Export { name: "?move@?$basic_ios@GU?$char_traits@G@std@@@std@@QEAAXAEAV12@@Z", ptr: Ptr(msvcp140::ios::wide_move as *const ()) },
+    Export { name: "?move@?$basic_ios@_WU?$char_traits@_W@std@@@std@@QEAAX$$QEAV12@@Z", ptr: Ptr(msvcp140::ios::wide_move as *const ()) },
+    Export { name: "?move@?$basic_ios@_WU?$char_traits@_W@std@@@std@@QEAAXAEAV12@@Z", ptr: Ptr(msvcp140::ios::wide_move as *const ()) },
+
+    // Time formatting facets
+    Export { name: "??0?$time_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@QEAA@AEBV_Locinfo@1@_K@Z", ptr: Ptr(msvcp140::locale::time_put::char_locinfo as *const ()) },
+    Export { name: "??0?$time_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@QEAA@_K@Z", ptr: Ptr(msvcp140::locale::time_put::char_refs as *const ()) },
+    Export { name: "??0?$time_put@GV?$ostreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@IEAA@PEBD_K@Z", ptr: Ptr(msvcp140::locale::time_put::short_name as *const ()) },
+    Export { name: "??0?$time_put@GV?$ostreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@QEAA@AEBV_Locinfo@1@_K@Z", ptr: Ptr(msvcp140::locale::time_put::short_locinfo as *const ()) },
+    Export { name: "??0?$time_put@GV?$ostreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@QEAA@_K@Z", ptr: Ptr(msvcp140::locale::time_put::short_refs as *const ()) },
+    Export { name: "??0?$time_put@_WV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@IEAA@PEBD_K@Z", ptr: Ptr(msvcp140::locale::time_put::wide_name as *const ()) },
+    Export { name: "??0?$time_put@_WV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@QEAA@AEBV_Locinfo@1@_K@Z", ptr: Ptr(msvcp140::locale::time_put::wide_locinfo as *const ()) },
+    Export { name: "??0?$time_put@_WV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@QEAA@_K@Z", ptr: Ptr(msvcp140::locale::time_put::wide_refs as *const ()) },
+    Export { name: "??1?$time_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@MEAA@XZ", ptr: Ptr(msvcp140::locale::time_put::dtor as *const ()) },
+    Export { name: "??1?$time_put@GV?$ostreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@MEAA@XZ", ptr: Ptr(msvcp140::locale::time_put::dtor as *const ()) },
+    Export { name: "??1?$time_put@_WV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@MEAA@XZ", ptr: Ptr(msvcp140::locale::time_put::dtor as *const ()) },
+    Export { name: "??_7?$time_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@6B@", ptr: Ptr(msvcp140::locale::time_put::CHAR_TABLE.slots.as_ptr() as *const ()) },
+    Export { name: "??_7?$time_put@GV?$ostreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@6B@", ptr: Ptr(msvcp140::locale::time_put::SHORT_TABLE.slots.as_ptr() as *const ()) },
+    Export { name: "??_7?$time_put@_WV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@6B@", ptr: Ptr(msvcp140::locale::time_put::WIDE_TABLE.slots.as_ptr() as *const ()) },
+    Export { name: "??_F?$time_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@QEAAXXZ", ptr: Ptr(msvcp140::locale::time_put::char_default as *const ()) },
+    Export { name: "??_F?$time_put@GV?$ostreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@QEAAXXZ", ptr: Ptr(msvcp140::locale::time_put::short_default as *const ()) },
+    Export { name: "??_F?$time_put@_WV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@QEAAXXZ", ptr: Ptr(msvcp140::locale::time_put::wide_default as *const ()) },
+    Export { name: "?_Getcat@?$time_put@GV?$ostreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z", ptr: Ptr(msvcp140::locale::time_put::short_getcat as *const ()) },
+    Export { name: "?_Getcat@?$time_put@_WV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z", ptr: Ptr(msvcp140::locale::time_put::wide_getcat as *const ()) },
+    Export { name: "?_Init@?$time_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@IEAAXAEBV_Locinfo@2@@Z", ptr: Ptr(msvcp140::locale::time_put::init as *const ()) },
+    Export { name: "?_Init@?$time_put@GV?$ostreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@IEAAXAEBV_Locinfo@2@@Z", ptr: Ptr(msvcp140::locale::time_put::init as *const ()) },
+    Export { name: "?_Init@?$time_put@_WV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@IEAAXAEBV_Locinfo@2@@Z", ptr: Ptr(msvcp140::locale::time_put::init as *const ()) },
+    Export { name: "?do_put@?$time_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@MEBA?AV?$ostreambuf_iterator@DU?$char_traits@D@std@@@2@V32@AEAVios_base@2@DPEBUtm@@DD@Z", ptr: Ptr(msvcp140::locale::time_put::char_do_put as *const ()) },
+    Export { name: "?do_put@?$time_put@GV?$ostreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@MEBA?AV?$ostreambuf_iterator@GU?$char_traits@G@std@@@2@V32@AEAVios_base@2@GPEBUtm@@DD@Z", ptr: Ptr(msvcp140::locale::time_put::wide_do_put as *const ()) },
+    Export { name: "?do_put@?$time_put@_WV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@MEBA?AV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@2@V32@AEAVios_base@2@_WPEBUtm@@DD@Z", ptr: Ptr(msvcp140::locale::time_put::wide_do_put as *const ()) },
+    Export { name: "?put@?$time_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@QEBA?AV?$ostreambuf_iterator@DU?$char_traits@D@std@@@2@V32@AEAVios_base@2@DPEBUtm@@DD@Z", ptr: Ptr(msvcp140::locale::time_put::char_put as *const ()) },
+    Export { name: "?put@?$time_put@GV?$ostreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@QEBA?AV?$ostreambuf_iterator@GU?$char_traits@G@std@@@2@V32@AEAVios_base@2@GPEBUtm@@DD@Z", ptr: Ptr(msvcp140::locale::time_put::wide_put as *const ()) },
+    Export { name: "?put@?$time_put@GV?$ostreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@QEBA?AV?$ostreambuf_iterator@GU?$char_traits@G@std@@@2@V32@AEAVios_base@2@GPEBUtm@@PEBG3@Z", ptr: Ptr(msvcp140::locale::time_put::short_range as *const ()) },
+    Export { name: "?put@?$time_put@_WV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@QEBA?AV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@2@V32@AEAVios_base@2@_WPEBUtm@@DD@Z", ptr: Ptr(msvcp140::locale::time_put::wide_put as *const ()) },
+    Export { name: "?put@?$time_put@_WV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@QEBA?AV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@2@V32@AEAVios_base@2@_WPEBUtm@@PEB_W4@Z", ptr: Ptr(msvcp140::locale::time_put::wide_range as *const ()) },
+
+    // Character conversion facets
+    Export { name: "??0?$codecvt@DDU_Mbstatet@@@std@@QEAA@AEBV_Locinfo@1@_K@Z", ptr: Ptr(msvcp140::codecvt::char_loc as *const ()) },
+    Export { name: "??0?$codecvt@DDU_Mbstatet@@@std@@QEAA@_K@Z", ptr: Ptr(msvcp140::codecvt::char_refs as *const ()) },
+    Export { name: "??0?$codecvt@GDU_Mbstatet@@@std@@QEAA@AEBV_Locinfo@1@_K@Z", ptr: Ptr(msvcp140::codecvt::short_loc as *const ()) },
+    Export { name: "??0?$codecvt@GDU_Mbstatet@@@std@@QEAA@_K@Z", ptr: Ptr(msvcp140::codecvt::short_refs as *const ()) },
+    Export { name: "??0?$codecvt@_SDU_Mbstatet@@@std@@QEAA@AEBV_Locinfo@1@_K@Z", ptr: Ptr(msvcp140::codecvt::utf16_loc as *const ()) },
+    Export { name: "??0?$codecvt@_SDU_Mbstatet@@@std@@QEAA@AEBV_Locinfo@1@KW4_Codecvt_mode@1@_K@Z", ptr: Ptr(msvcp140::codecvt::utf16_mode as *const ()) },
+    Export { name: "??0?$codecvt@_SDU_Mbstatet@@@std@@QEAA@_K@Z", ptr: Ptr(msvcp140::codecvt::utf16_refs as *const ()) },
+    Export { name: "??0?$codecvt@_UDU_Mbstatet@@@std@@QEAA@AEBV_Locinfo@1@KW4_Codecvt_mode@1@_K@Z", ptr: Ptr(msvcp140::codecvt::utf32_mode as *const ()) },
+    Export { name: "??0?$codecvt@_UDU_Mbstatet@@@std@@QEAA@AEBV_Locinfo@1@_K@Z", ptr: Ptr(msvcp140::codecvt::utf32_loc as *const ()) },
+    Export { name: "??0?$codecvt@_WDU_Mbstatet@@@std@@QEAA@AEBV_Locinfo@1@_K@Z", ptr: Ptr(msvcp140::codecvt::wide_loc as *const ()) },
+    Export { name: "??0codecvt_base@std@@QEAA@_K@Z", ptr: Ptr(msvcp140::codecvt::base_refs as *const ()) },
+    Export { name: "??1?$codecvt@DDU_Mbstatet@@@std@@MEAA@XZ", ptr: Ptr(msvcp140::codecvt::destroy as *const ()) },
+    Export { name: "??1?$codecvt@GDU_Mbstatet@@@std@@MEAA@XZ", ptr: Ptr(msvcp140::codecvt::destroy as *const ()) },
+    Export { name: "??1?$codecvt@_SDU_Mbstatet@@@std@@MEAA@XZ", ptr: Ptr(msvcp140::codecvt::destroy as *const ()) },
+    Export { name: "??1codecvt_base@std@@UEAA@XZ", ptr: Ptr(msvcp140::codecvt::destroy as *const ()) },
+    Export { name: "??_7?$codecvt@DDU_Mbstatet@@@std@@6B@", ptr: Ptr(msvcp140::codecvt::CHAR.slots.as_ptr() as *const ()) },
+    Export { name: "??_7?$codecvt@GDU_Mbstatet@@@std@@6B@", ptr: Ptr(msvcp140::codecvt::SHORT.slots.as_ptr() as *const ()) },
+    Export { name: "??_7?$codecvt@_SDU_Mbstatet@@@std@@6B@", ptr: Ptr(msvcp140::codecvt::UTF16.slots.as_ptr() as *const ()) },
+    Export { name: "??_7?$codecvt@_UDU_Mbstatet@@@std@@6B@", ptr: Ptr(msvcp140::codecvt::UTF32.slots.as_ptr() as *const ()) },
+    Export { name: "??_7?$codecvt@_WDU_Mbstatet@@@std@@6B@", ptr: Ptr(msvcp140::codecvt::WIDE.slots.as_ptr() as *const ()) },
+    Export { name: "??_7codecvt_base@std@@6B@", ptr: Ptr(msvcp140::codecvt::BASE.slots.as_ptr() as *const ()) },
+    Export { name: "??_F?$codecvt@DDU_Mbstatet@@@std@@QEAAXXZ", ptr: Ptr(msvcp140::codecvt::char_default as *const ()) },
+    Export { name: "??_F?$codecvt@GDU_Mbstatet@@@std@@QEAAXXZ", ptr: Ptr(msvcp140::codecvt::short_default as *const ()) },
+    Export { name: "??_F?$codecvt@_SDU_Mbstatet@@@std@@QEAAXXZ", ptr: Ptr(msvcp140::codecvt::utf16_default as *const ()) },
+    Export { name: "??_F?$codecvt@_UDU_Mbstatet@@@std@@QEAAXXZ", ptr: Ptr(msvcp140::codecvt::utf32_default as *const ()) },
+    Export { name: "??_F?$codecvt@_WDU_Mbstatet@@@std@@QEAAXXZ", ptr: Ptr(msvcp140::codecvt::wide_default as *const ()) },
+    Export { name: "??_Fcodecvt_base@std@@QEAAXXZ", ptr: Ptr(msvcp140::codecvt::base_default as *const ()) },
+    Export { name: "?_Getcat@?$codecvt@GDU_Mbstatet@@@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z", ptr: Ptr(msvcp140::codecvt::short_getcat as *const ()) },
+    Export { name: "?_Getcat@?$codecvt@_SDU_Mbstatet@@@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z", ptr: Ptr(msvcp140::codecvt::utf16_getcat as *const ()) },
+    Export { name: "?_Getcat@?$codecvt@_UDU_Mbstatet@@@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z", ptr: Ptr(msvcp140::codecvt::utf32_getcat as *const ()) },
+    Export { name: "?_Init@?$codecvt@DDU_Mbstatet@@@std@@IEAAXAEBV_Locinfo@2@@Z", ptr: Ptr(msvcp140::codecvt::invariant_init as *const ()) },
+    Export { name: "?_Init@?$codecvt@GDU_Mbstatet@@@std@@IEAAXAEBV_Locinfo@2@@Z", ptr: Ptr(msvcp140::codecvt::wide_init as *const ()) },
+    Export { name: "?_Init@?$codecvt@_SDU_Mbstatet@@@std@@IEAAXAEBV_Locinfo@2@@Z", ptr: Ptr(msvcp140::codecvt::invariant_init as *const ()) },
+    Export { name: "?_Init@?$codecvt@_UDU_Mbstatet@@@std@@IEAAXAEBV_Locinfo@2@@Z", ptr: Ptr(msvcp140::codecvt::invariant_init as *const ()) },
+    Export { name: "?_Init@?$codecvt@_WDU_Mbstatet@@@std@@IEAAXAEBV_Locinfo@2@@Z", ptr: Ptr(msvcp140::codecvt::wide_init as *const ()) },
+    Export { name: "?do_always_noconv@?$codecvt@DDU_Mbstatet@@@std@@MEBA_NXZ", ptr: Ptr(msvcp140::codecvt::do_true as *const ()) },
+    Export { name: "?do_always_noconv@?$codecvt@GDU_Mbstatet@@@std@@MEBA_NXZ", ptr: Ptr(msvcp140::codecvt::do_false as *const ()) },
+    Export { name: "?do_always_noconv@?$codecvt@_SDU_Mbstatet@@@std@@MEBA_NXZ", ptr: Ptr(msvcp140::codecvt::do_false as *const ()) },
+    Export { name: "?do_always_noconv@?$codecvt@_UDU_Mbstatet@@@std@@MEBA_NXZ", ptr: Ptr(msvcp140::codecvt::do_false as *const ()) },
+    Export { name: "?do_always_noconv@?$codecvt@_WDU_Mbstatet@@@std@@MEBA_NXZ", ptr: Ptr(msvcp140::codecvt::do_false as *const ()) },
+    Export { name: "?do_always_noconv@codecvt_base@std@@MEBA_NXZ", ptr: Ptr(msvcp140::codecvt::do_false as *const ()) },
+    Export { name: "?do_encoding@?$codecvt@GDU_Mbstatet@@@std@@MEBAHXZ", ptr: Ptr(msvcp140::codecvt::wide_encoding as *const ()) },
+    Export { name: "?do_encoding@?$codecvt@_SDU_Mbstatet@@@std@@MEBAHXZ", ptr: Ptr(msvcp140::codecvt::do_variable as *const ()) },
+    Export { name: "?do_encoding@?$codecvt@_UDU_Mbstatet@@@std@@MEBAHXZ", ptr: Ptr(msvcp140::codecvt::utf32_encoding as *const ()) },
+    Export { name: "?do_encoding@?$codecvt@_WDU_Mbstatet@@@std@@MEBAHXZ", ptr: Ptr(msvcp140::codecvt::wide_encoding as *const ()) },
+    Export { name: "?do_encoding@codecvt_base@std@@MEBAHXZ", ptr: Ptr(msvcp140::codecvt::do_one as *const ()) },
+    Export { name: "?do_in@?$codecvt@DDU_Mbstatet@@@std@@MEBAHAEAU_Mbstatet@@PEBD1AEAPEBDPEAD3AEAPEAD@Z", ptr: Ptr(msvcp140::codecvt::char_copy as *const ()) },
+    Export { name: "?do_in@?$codecvt@GDU_Mbstatet@@@std@@MEBAHAEAU_Mbstatet@@PEBD1AEAPEBDPEAG3AEAPEAG@Z", ptr: Ptr(msvcp140::codecvt::wide_in as *const ()) },
+    Export { name: "?do_in@?$codecvt@_SDU_Mbstatet@@@std@@MEBAHAEAU_Mbstatet@@PEBD1AEAPEBDPEA_S3AEAPEA_S@Z", ptr: Ptr(msvcp140::codecvt::utf16_in as *const ()) },
+    Export { name: "?do_in@?$codecvt@_UDU_Mbstatet@@@std@@MEBAHAEAU_Mbstatet@@PEBD1AEAPEBDPEA_U3AEAPEA_U@Z", ptr: Ptr(msvcp140::codecvt::utf32_in as *const ()) },
+    Export { name: "?do_in@?$codecvt@_WDU_Mbstatet@@@std@@MEBAHAEAU_Mbstatet@@PEBD1AEAPEBDPEA_W3AEAPEA_W@Z", ptr: Ptr(msvcp140::codecvt::wide_in as *const ()) },
+    Export { name: "?do_length@?$codecvt@DDU_Mbstatet@@@std@@MEBAHAEAU_Mbstatet@@PEBD1_K@Z", ptr: Ptr(msvcp140::codecvt::char_length as *const ()) },
+    Export { name: "?do_length@?$codecvt@GDU_Mbstatet@@@std@@MEBAHAEAU_Mbstatet@@PEBD1_K@Z", ptr: Ptr(msvcp140::codecvt::wide_length as *const ()) },
+    Export { name: "?do_length@?$codecvt@_SDU_Mbstatet@@@std@@MEBAHAEAU_Mbstatet@@PEBD1_K@Z", ptr: Ptr(msvcp140::codecvt::utf16_length as *const ()) },
+    Export { name: "?do_length@?$codecvt@_UDU_Mbstatet@@@std@@MEBAHAEAU_Mbstatet@@PEBD1_K@Z", ptr: Ptr(msvcp140::codecvt::utf32_length as *const ()) },
+    Export { name: "?do_length@?$codecvt@_WDU_Mbstatet@@@std@@MEBAHAEAU_Mbstatet@@PEBD1_K@Z", ptr: Ptr(msvcp140::codecvt::wide_length as *const ()) },
+    Export { name: "?do_max_length@?$codecvt@GDU_Mbstatet@@@std@@MEBAHXZ", ptr: Ptr(msvcp140::codecvt::wide_max as *const ()) },
+    Export { name: "?do_max_length@?$codecvt@_SDU_Mbstatet@@@std@@MEBAHXZ", ptr: Ptr(msvcp140::codecvt::utf_max as *const ()) },
+    Export { name: "?do_max_length@?$codecvt@_UDU_Mbstatet@@@std@@MEBAHXZ", ptr: Ptr(msvcp140::codecvt::utf32_max as *const ()) },
+    Export { name: "?do_max_length@?$codecvt@_WDU_Mbstatet@@@std@@MEBAHXZ", ptr: Ptr(msvcp140::codecvt::wide_max as *const ()) },
+    Export { name: "?do_max_length@codecvt_base@std@@MEBAHXZ", ptr: Ptr(msvcp140::codecvt::do_one as *const ()) },
+    Export { name: "?do_out@?$codecvt@DDU_Mbstatet@@@std@@MEBAHAEAU_Mbstatet@@PEBD1AEAPEBDPEAD3AEAPEAD@Z", ptr: Ptr(msvcp140::codecvt::char_copy as *const ()) },
+    Export { name: "?do_out@?$codecvt@GDU_Mbstatet@@@std@@MEBAHAEAU_Mbstatet@@PEBG1AEAPEBGPEAD3AEAPEAD@Z", ptr: Ptr(msvcp140::codecvt::wide_out as *const ()) },
+    Export { name: "?do_out@?$codecvt@_SDU_Mbstatet@@@std@@MEBAHAEAU_Mbstatet@@PEB_S1AEAPEB_SPEAD3AEAPEAD@Z", ptr: Ptr(msvcp140::codecvt::utf16_out as *const ()) },
+    Export { name: "?do_out@?$codecvt@_UDU_Mbstatet@@@std@@MEBAHAEAU_Mbstatet@@PEB_U1AEAPEB_UPEAD3AEAPEAD@Z", ptr: Ptr(msvcp140::codecvt::utf32_out as *const ()) },
+    Export { name: "?do_out@?$codecvt@_WDU_Mbstatet@@@std@@MEBAHAEAU_Mbstatet@@PEB_W1AEAPEB_WPEAD3AEAPEAD@Z", ptr: Ptr(msvcp140::codecvt::wide_out as *const ()) },
+    Export { name: "?do_unshift@?$codecvt@DDU_Mbstatet@@@std@@MEBAHAEAU_Mbstatet@@PEAD1AEAPEAD@Z", ptr: Ptr(msvcp140::codecvt::do_noconv as *const ()) },
+    Export { name: "?do_unshift@?$codecvt@GDU_Mbstatet@@@std@@MEBAHAEAU_Mbstatet@@PEAD1AEAPEAD@Z", ptr: Ptr(msvcp140::codecvt::wide_unshift as *const ()) },
+    Export { name: "?do_unshift@?$codecvt@_SDU_Mbstatet@@@std@@MEBAHAEAU_Mbstatet@@PEAD1AEAPEAD@Z", ptr: Ptr(msvcp140::codecvt::utf16_unshift as *const ()) },
+    Export { name: "?do_unshift@?$codecvt@_UDU_Mbstatet@@@std@@MEBAHAEAU_Mbstatet@@PEAD1AEAPEAD@Z", ptr: Ptr(msvcp140::codecvt::do_noconv as *const ()) },
+    Export { name: "?do_unshift@?$codecvt@_WDU_Mbstatet@@@std@@MEBAHAEAU_Mbstatet@@PEAD1AEAPEAD@Z", ptr: Ptr(msvcp140::codecvt::wide_unshift as *const ()) },
+    Export { name: "?encoding@codecvt_base@std@@QEBAHXZ", ptr: Ptr(msvcp140::codecvt::encoding as *const ()) },
+    Export { name: "?id@?$codecvt@GDU_Mbstatet@@@std@@2V0locale@2@A", ptr: Ptr(&msvcp140::codecvt::ID_SHORT as *const _ as *const ()) },
+    Export { name: "?in@?$codecvt@GDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEBD1AEAPEBDPEAG3AEAPEAG@Z", ptr: Ptr(msvcp140::codecvt::codecvt_w_in as *const ()) },
+    Export { name: "?in@?$codecvt@_SDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEBD1AEAPEBDPEA_S3AEAPEA_S@Z", ptr: Ptr(msvcp140::codecvt::utf16_input as *const ()) },
+    Export { name: "?length@?$codecvt@DDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEBD1_K@Z", ptr: Ptr(msvcp140::codecvt::length as *const ()) },
+    Export { name: "?length@?$codecvt@GDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEBD1_K@Z", ptr: Ptr(msvcp140::codecvt::length as *const ()) },
+    Export { name: "?length@?$codecvt@_SDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEBD1_K@Z", ptr: Ptr(msvcp140::codecvt::length as *const ()) },
+    Export { name: "?length@?$codecvt@_UDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEBD1_K@Z", ptr: Ptr(msvcp140::codecvt::length as *const ()) },
+    Export { name: "?length@?$codecvt@_WDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEBD1_K@Z", ptr: Ptr(msvcp140::codecvt::length as *const ()) },
+    Export { name: "?max_length@codecvt_base@std@@QEBAHXZ", ptr: Ptr(msvcp140::codecvt::max_length as *const ()) },
+    Export { name: "?out@?$codecvt@GDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEBG1AEAPEBGPEAD3AEAPEAD@Z", ptr: Ptr(msvcp140::codecvt::codecvt_w_out as *const ()) },
+    Export { name: "?out@?$codecvt@_SDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEB_S1AEAPEB_SPEAD3AEAPEAD@Z", ptr: Ptr(msvcp140::codecvt::utf16_output as *const ()) },
+    Export { name: "?unshift@?$codecvt@GDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEAD1AEAPEAD@Z", ptr: Ptr(msvcp140::codecvt::codecvt_unshift as *const ()) },
+    Export { name: "?unshift@?$codecvt@_SDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEAD1AEAPEAD@Z", ptr: Ptr(msvcp140::codecvt::codecvt_unshift as *const ()) },
+    Export { name: "?unshift@?$codecvt@_UDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEAD1AEAPEAD@Z", ptr: Ptr(msvcp140::codecvt::codecvt_unshift as *const ()) },
+    Export { name: "?unshift@?$codecvt@_WDU_Mbstatet@@@std@@QEBAHAEAU_Mbstatet@@PEAD1AEAPEAD@Z", ptr: Ptr(msvcp140::codecvt::codecvt_unshift as *const ()) },
+    Export { name: "__Wcrtomb_lk", ptr: Ptr(msvcp140::codecvt::wcrtomb as *const ()) },
+
+    // Time parsing facets
+    Export { name: "??0?$time_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@IEAA@PEBD_K@Z", ptr: Ptr(msvcp140::time_get::narrow::ctor_name as *const ()) },
+    Export { name: "??0?$time_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@QEAA@AEBV_Locinfo@1@_K@Z", ptr: Ptr(msvcp140::time_get::narrow::ctor_locinfo as *const ()) },
+    Export { name: "??0?$time_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@QEAA@_K@Z", ptr: Ptr(msvcp140::time_get::narrow::ctor_refs as *const ()) },
+    Export { name: "??0?$time_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@IEAA@PEBD_K@Z", ptr: Ptr(msvcp140::time_get::wide::ctor_name as *const ()) },
+    Export { name: "??0?$time_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@QEAA@AEBV_Locinfo@1@_K@Z", ptr: Ptr(msvcp140::time_get::wide::ctor_locinfo as *const ()) },
+    Export { name: "??0?$time_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@QEAA@_K@Z", ptr: Ptr(msvcp140::time_get::wide::ctor_refs as *const ()) },
+    Export { name: "??1?$time_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@MEAA@XZ", ptr: Ptr(msvcp140::time_get::dtor as *const ()) },
+    Export { name: "??1?$time_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@MEAA@XZ", ptr: Ptr(msvcp140::time_get::dtor as *const ()) },
+    Export { name: "??_7?$time_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@6B@", ptr: Ptr(msvcp140::time_get::narrow::VTABLE.slots.as_ptr() as *const ()) },
+    Export { name: "??_7?$time_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@6B@", ptr: Ptr(msvcp140::time_get::wide::VTABLE.slots.as_ptr() as *const ()) },
+    Export { name: "??_F?$time_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@QEAAXXZ", ptr: Ptr(msvcp140::time_get::narrow::ctor as *const ()) },
+    Export { name: "??_F?$time_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@QEAAXXZ", ptr: Ptr(msvcp140::time_get::wide::ctor as *const ()) },
+    Export { name: "?_Getcat@?$time_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z", ptr: Ptr(msvcp140::time_get::char_getcat as *const ()) },
+    Export { name: "?_Getcat@?$time_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z", ptr: Ptr(msvcp140::time_get::wide_getcat as *const ()) },
+    Export { name: "?_Getfmt@?$time_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@IEBA?AV?$istreambuf_iterator@DU?$char_traits@D@std@@@2@V32@0AEAVios_base@2@AEAHPEAUtm@@PEBD@Z", ptr: Ptr(msvcp140::time_get::narrow::getfmt as *const ()) },
+    Export { name: "?_Getfmt@?$time_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@IEBA?AV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@2@V32@0AEAVios_base@2@AEAHPEAUtm@@PEBD@Z", ptr: Ptr(msvcp140::time_get::wide::getfmt as *const ()) },
+    Export { name: "?_Init@?$time_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@IEAAXAEBV_Locinfo@2@@Z", ptr: Ptr(msvcp140::time_get::narrow::init as *const ()) },
+    Export { name: "?_Init@?$time_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@IEAAXAEBV_Locinfo@2@@Z", ptr: Ptr(msvcp140::time_get::wide::init as *const ()) },
+    Export { name: "?_Tidy@?$time_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@AEAAXXZ", ptr: Ptr(msvcp140::time_get::tidy as *const ()) },
+    Export { name: "?_Tidy@?$time_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@AEAAXXZ", ptr: Ptr(msvcp140::time_get::tidy as *const ()) },
+    Export { name: "?date_order@?$time_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@QEBA?AW4dateorder@time_base@2@XZ", ptr: Ptr(msvcp140::time_get::date_order as *const ()) },
+    Export { name: "?date_order@?$time_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@QEBA?AW4dateorder@time_base@2@XZ", ptr: Ptr(msvcp140::time_get::date_order as *const ()) },
+    Export { name: "?do_date_order@?$time_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@MEBA?AW4dateorder@time_base@2@XZ", ptr: Ptr(msvcp140::time_get::do_date_order as *const ()) },
+    Export { name: "?do_date_order@?$time_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@MEBA?AW4dateorder@time_base@2@XZ", ptr: Ptr(msvcp140::time_get::do_date_order as *const ()) },
+    Export { name: "?do_get@?$time_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@MEBA?AV?$istreambuf_iterator@DU?$char_traits@D@std@@@2@V32@0AEAVios_base@2@AEAHPEAUtm@@DD@Z", ptr: Ptr(msvcp140::time_get::narrow::do_get as *const ()) },
+    Export { name: "?do_get@?$time_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@MEBA?AV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@2@V32@0AEAVios_base@2@AEAHPEAUtm@@DD@Z", ptr: Ptr(msvcp140::time_get::wide::do_get as *const ()) },
+    Export { name: "?do_get_date@?$time_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@MEBA?AV?$istreambuf_iterator@DU?$char_traits@D@std@@@2@V32@0AEAVios_base@2@AEAHPEAUtm@@@Z", ptr: Ptr(msvcp140::time_get::narrow::do_get_date as *const ()) },
+    Export { name: "?do_get_date@?$time_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@MEBA?AV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@2@V32@0AEAVios_base@2@AEAHPEAUtm@@@Z", ptr: Ptr(msvcp140::time_get::wide::do_get_date as *const ()) },
+    Export { name: "?do_get_monthname@?$time_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@MEBA?AV?$istreambuf_iterator@DU?$char_traits@D@std@@@2@V32@0AEAVios_base@2@AEAHPEAUtm@@@Z", ptr: Ptr(msvcp140::time_get::narrow::do_get_monthname as *const ()) },
+    Export { name: "?do_get_monthname@?$time_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@MEBA?AV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@2@V32@0AEAVios_base@2@AEAHPEAUtm@@@Z", ptr: Ptr(msvcp140::time_get::wide::do_get_monthname as *const ()) },
+    Export { name: "?do_get_time@?$time_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@MEBA?AV?$istreambuf_iterator@DU?$char_traits@D@std@@@2@V32@0AEAVios_base@2@AEAHPEAUtm@@@Z", ptr: Ptr(msvcp140::time_get::narrow::do_get_time as *const ()) },
+    Export { name: "?do_get_time@?$time_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@MEBA?AV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@2@V32@0AEAVios_base@2@AEAHPEAUtm@@@Z", ptr: Ptr(msvcp140::time_get::wide::do_get_time as *const ()) },
+    Export { name: "?do_get_weekday@?$time_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@MEBA?AV?$istreambuf_iterator@DU?$char_traits@D@std@@@2@V32@0AEAVios_base@2@AEAHPEAUtm@@@Z", ptr: Ptr(msvcp140::time_get::narrow::do_get_weekday as *const ()) },
+    Export { name: "?do_get_weekday@?$time_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@MEBA?AV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@2@V32@0AEAVios_base@2@AEAHPEAUtm@@@Z", ptr: Ptr(msvcp140::time_get::wide::do_get_weekday as *const ()) },
+    Export { name: "?do_get_year@?$time_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@MEBA?AV?$istreambuf_iterator@DU?$char_traits@D@std@@@2@V32@0AEAVios_base@2@AEAHPEAUtm@@@Z", ptr: Ptr(msvcp140::time_get::narrow::do_get_year as *const ()) },
+    Export { name: "?do_get_year@?$time_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@MEBA?AV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@2@V32@0AEAVios_base@2@AEAHPEAUtm@@@Z", ptr: Ptr(msvcp140::time_get::wide::do_get_year as *const ()) },
+    Export { name: "?get@?$time_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@QEBA?AV?$istreambuf_iterator@DU?$char_traits@D@std@@@2@V32@0AEAVios_base@2@AEAHPEAUtm@@DD@Z", ptr: Ptr(msvcp140::time_get::narrow::get as *const ()) },
+    Export { name: "?get@?$time_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@QEBA?AV?$istreambuf_iterator@DU?$char_traits@D@std@@@2@V32@0AEAVios_base@2@AEAHPEAUtm@@PEBD4@Z", ptr: Ptr(msvcp140::time_get::narrow::get_fmt as *const ()) },
+    Export { name: "?get@?$time_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@QEBA?AV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@2@V32@0AEAVios_base@2@AEAHPEAUtm@@DD@Z", ptr: Ptr(msvcp140::time_get::wide::get as *const ()) },
+    Export { name: "?get@?$time_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@QEBA?AV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@2@V32@0AEAVios_base@2@AEAHPEAUtm@@PEB_W4@Z", ptr: Ptr(msvcp140::time_get::wide::get_fmt as *const ()) },
+    Export { name: "?get_date@?$time_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@QEBA?AV?$istreambuf_iterator@DU?$char_traits@D@std@@@2@V32@0AEAVios_base@2@AEAHPEAUtm@@@Z", ptr: Ptr(msvcp140::time_get::narrow::get_date as *const ()) },
+    Export { name: "?get_date@?$time_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@QEBA?AV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@2@V32@0AEAVios_base@2@AEAHPEAUtm@@@Z", ptr: Ptr(msvcp140::time_get::wide::get_date as *const ()) },
+    Export { name: "?get_monthname@?$time_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@QEBA?AV?$istreambuf_iterator@DU?$char_traits@D@std@@@2@V32@0AEAVios_base@2@AEAHPEAUtm@@@Z", ptr: Ptr(msvcp140::time_get::narrow::get_monthname as *const ()) },
+    Export { name: "?get_monthname@?$time_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@QEBA?AV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@2@V32@0AEAVios_base@2@AEAHPEAUtm@@@Z", ptr: Ptr(msvcp140::time_get::wide::get_monthname as *const ()) },
+    Export { name: "?get_time@?$time_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@QEBA?AV?$istreambuf_iterator@DU?$char_traits@D@std@@@2@V32@0AEAVios_base@2@AEAHPEAUtm@@@Z", ptr: Ptr(msvcp140::time_get::narrow::get_time as *const ()) },
+    Export { name: "?get_time@?$time_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@QEBA?AV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@2@V32@0AEAVios_base@2@AEAHPEAUtm@@@Z", ptr: Ptr(msvcp140::time_get::wide::get_time as *const ()) },
+    Export { name: "?get_weekday@?$time_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@QEBA?AV?$istreambuf_iterator@DU?$char_traits@D@std@@@2@V32@0AEAVios_base@2@AEAHPEAUtm@@@Z", ptr: Ptr(msvcp140::time_get::narrow::get_weekday as *const ()) },
+    Export { name: "?get_weekday@?$time_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@QEBA?AV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@2@V32@0AEAVios_base@2@AEAHPEAUtm@@@Z", ptr: Ptr(msvcp140::time_get::wide::get_weekday as *const ()) },
+    Export { name: "?get_year@?$time_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@QEBA?AV?$istreambuf_iterator@DU?$char_traits@D@std@@@2@V32@0AEAVios_base@2@AEAHPEAUtm@@@Z", ptr: Ptr(msvcp140::time_get::narrow::get_year as *const ()) },
+    Export { name: "?get_year@?$time_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@QEBA?AV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@2@V32@0AEAVios_base@2@AEAHPEAUtm@@@Z", ptr: Ptr(msvcp140::time_get::wide::get_year as *const ()) },
+
+    // Numeric extraction facets
+    Export { name: "??0?$num_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@QEAA@AEBV_Locinfo@1@_K@Z", ptr: Ptr(msvcp140::num_get::narrow::ctor_locinfo as *const ()) },
+    Export { name: "??0?$num_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@QEAA@_K@Z", ptr: Ptr(msvcp140::num_get::narrow::ctor_refs as *const ()) },
+    Export { name: "??0?$num_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@QEAA@AEBV_Locinfo@1@_K@Z", ptr: Ptr(msvcp140::num_get::short::ctor_locinfo as *const ()) },
+    Export { name: "??0?$num_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@QEAA@_K@Z", ptr: Ptr(msvcp140::num_get::short::ctor_refs as *const ()) },
+    Export { name: "??0?$num_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@QEAA@AEBV_Locinfo@1@_K@Z", ptr: Ptr(msvcp140::num_get::wide::ctor_locinfo as *const ()) },
+    Export { name: "??0?$num_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@QEAA@_K@Z", ptr: Ptr(msvcp140::num_get::wide::ctor_refs as *const ()) },
+    Export { name: "??1?$num_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@MEAA@XZ", ptr: Ptr(msvcp140::facet_dtor as *const ()) },
+    Export { name: "??1?$num_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@MEAA@XZ", ptr: Ptr(msvcp140::facet_dtor as *const ()) },
+    Export { name: "??1?$num_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@MEAA@XZ", ptr: Ptr(msvcp140::facet_dtor as *const ()) },
+    Export { name: "??_7?$num_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@6B@", ptr: Ptr(msvcp140::num_get::narrow::TABLE.slots.as_ptr() as *const ()) },
+    Export { name: "??_7?$num_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@6B@", ptr: Ptr(msvcp140::num_get::short::TABLE.slots.as_ptr() as *const ()) },
+    Export { name: "??_7?$num_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@6B@", ptr: Ptr(msvcp140::num_get::wide::TABLE.slots.as_ptr() as *const ()) },
+    Export { name: "??_F?$num_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@QEAAXXZ", ptr: Ptr(msvcp140::num_get::narrow::ctor as *const ()) },
+    Export { name: "??_F?$num_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@QEAAXXZ", ptr: Ptr(msvcp140::num_get::short::ctor as *const ()) },
+    Export { name: "??_F?$num_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@QEAAXXZ", ptr: Ptr(msvcp140::num_get::wide::ctor as *const ()) },
+    Export { name: "?_Getcat@?$num_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z", ptr: Ptr(msvcp140::num_get::char_getcat as *const ()) },
+    Export { name: "?_Getcat@?$num_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z", ptr: Ptr(msvcp140::num_get::short_getcat as *const ()) },
+    Export { name: "?_Getcat@?$num_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z", ptr: Ptr(msvcp140::num_get::wide_getcat as *const ()) },
+    Export { name: "?_Getffld@?$num_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@AEBAHPEADAEAV?$istreambuf_iterator@DU?$char_traits@D@std@@@2@1AEAVios_base@2@PEAH@Z", ptr: Ptr(msvcp140::num_get::narrow::getffldx as *const ()) },
+    Export { name: "?_Getffld@?$num_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@AEBAHPEADAEAV?$istreambuf_iterator@GU?$char_traits@G@std@@@2@1AEAVios_base@2@PEAH@Z", ptr: Ptr(msvcp140::num_get::short::getffldx as *const ()) },
+    Export { name: "?_Getffld@?$num_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@AEBAHPEADAEAV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@2@1AEAVios_base@2@PEAH@Z", ptr: Ptr(msvcp140::num_get::wide::getffldx as *const ()) },
+    Export { name: "?_Getffldx@?$num_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@AEBAHPEADAEAV?$istreambuf_iterator@DU?$char_traits@D@std@@@2@1AEAVios_base@2@PEAH@Z", ptr: Ptr(msvcp140::num_get::narrow::getffldx as *const ()) },
+    Export { name: "?_Getffldx@?$num_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@AEBAHPEADAEAV?$istreambuf_iterator@GU?$char_traits@G@std@@@2@1AEAVios_base@2@PEAH@Z", ptr: Ptr(msvcp140::num_get::short::getffldx as *const ()) },
+    Export { name: "?_Getffldx@?$num_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@AEBAHPEADAEAV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@2@1AEAVios_base@2@PEAH@Z", ptr: Ptr(msvcp140::num_get::wide::getffldx as *const ()) },
+    Export { name: "?_Getifld@?$num_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@AEBAHPEADAEAV?$istreambuf_iterator@DU?$char_traits@D@std@@@2@1HAEBVlocale@2@@Z", ptr: Ptr(msvcp140::num_get::narrow::getifld as *const ()) },
+    Export { name: "?_Getifld@?$num_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@AEBAHPEADAEAV?$istreambuf_iterator@GU?$char_traits@G@std@@@2@1HAEBVlocale@2@@Z", ptr: Ptr(msvcp140::num_get::short::getifld as *const ()) },
+    Export { name: "?_Getifld@?$num_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@AEBAHPEADAEAV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@2@1HAEBVlocale@2@@Z", ptr: Ptr(msvcp140::num_get::wide::getifld as *const ()) },
+    Export { name: "?_Init@?$num_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@IEAAXAEBV_Locinfo@2@@Z", ptr: Ptr(msvcp140::numeric::init as *const ()) },
+    Export { name: "?_Init@?$num_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@IEAAXAEBV_Locinfo@2@@Z", ptr: Ptr(msvcp140::numeric::init as *const ()) },
+    Export { name: "?_Init@?$num_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@IEAAXAEBV_Locinfo@2@@Z", ptr: Ptr(msvcp140::numeric::init as *const ()) },
+    Export { name: "?do_get@?$num_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@MEBA?AV?$istreambuf_iterator@DU?$char_traits@D@std@@@2@V32@0AEAVios_base@2@AEAHAEAG@Z", ptr: Ptr(msvcp140::num_get::narrow::do_get::<12> as *const ()) },
+    Export { name: "?do_get@?$num_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@MEBA?AV?$istreambuf_iterator@DU?$char_traits@D@std@@@2@V32@0AEAVios_base@2@AEAHAEAI@Z", ptr: Ptr(msvcp140::num_get::narrow::do_get::<11> as *const ()) },
+    Export { name: "?do_get@?$num_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@MEBA?AV?$istreambuf_iterator@DU?$char_traits@D@std@@@2@V32@0AEAVios_base@2@AEAHAEAJ@Z", ptr: Ptr(msvcp140::num_get::narrow::do_get::<10> as *const ()) },
+    Export { name: "?do_get@?$num_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@MEBA?AV?$istreambuf_iterator@DU?$char_traits@D@std@@@2@V32@0AEAVios_base@2@AEAHAEAK@Z", ptr: Ptr(msvcp140::num_get::narrow::do_get::<9> as *const ()) },
+    Export { name: "?do_get@?$num_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@MEBA?AV?$istreambuf_iterator@DU?$char_traits@D@std@@@2@V32@0AEAVios_base@2@AEAHAEAM@Z", ptr: Ptr(msvcp140::num_get::narrow::do_get::<6> as *const ()) },
+    Export { name: "?do_get@?$num_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@MEBA?AV?$istreambuf_iterator@DU?$char_traits@D@std@@@2@V32@0AEAVios_base@2@AEAHAEAN@Z", ptr: Ptr(msvcp140::num_get::narrow::do_get::<5> as *const ()) },
+    Export { name: "?do_get@?$num_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@MEBA?AV?$istreambuf_iterator@DU?$char_traits@D@std@@@2@V32@0AEAVios_base@2@AEAHAEAO@Z", ptr: Ptr(msvcp140::num_get::narrow::do_get::<4> as *const ()) },
+    Export { name: "?do_get@?$num_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@MEBA?AV?$istreambuf_iterator@DU?$char_traits@D@std@@@2@V32@0AEAVios_base@2@AEAHAEAPEAX@Z", ptr: Ptr(msvcp140::num_get::narrow::do_get::<3> as *const ()) },
+    Export { name: "?do_get@?$num_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@MEBA?AV?$istreambuf_iterator@DU?$char_traits@D@std@@@2@V32@0AEAVios_base@2@AEAHAEA_J@Z", ptr: Ptr(msvcp140::num_get::narrow::do_get::<8> as *const ()) },
+    Export { name: "?do_get@?$num_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@MEBA?AV?$istreambuf_iterator@DU?$char_traits@D@std@@@2@V32@0AEAVios_base@2@AEAHAEA_K@Z", ptr: Ptr(msvcp140::num_get::narrow::do_get::<7> as *const ()) },
+    Export { name: "?do_get@?$num_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@MEBA?AV?$istreambuf_iterator@DU?$char_traits@D@std@@@2@V32@0AEAVios_base@2@AEAHAEA_N@Z", ptr: Ptr(msvcp140::num_get::narrow::do_get::<13> as *const ()) },
+    Export { name: "?do_get@?$num_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@MEBA?AV?$istreambuf_iterator@GU?$char_traits@G@std@@@2@V32@0AEAVios_base@2@AEAHAEAG@Z", ptr: Ptr(msvcp140::num_get::short::do_get::<12> as *const ()) },
+    Export { name: "?do_get@?$num_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@MEBA?AV?$istreambuf_iterator@GU?$char_traits@G@std@@@2@V32@0AEAVios_base@2@AEAHAEAI@Z", ptr: Ptr(msvcp140::num_get::short::do_get::<11> as *const ()) },
+    Export { name: "?do_get@?$num_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@MEBA?AV?$istreambuf_iterator@GU?$char_traits@G@std@@@2@V32@0AEAVios_base@2@AEAHAEAJ@Z", ptr: Ptr(msvcp140::num_get::short::do_get::<10> as *const ()) },
+    Export { name: "?do_get@?$num_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@MEBA?AV?$istreambuf_iterator@GU?$char_traits@G@std@@@2@V32@0AEAVios_base@2@AEAHAEAK@Z", ptr: Ptr(msvcp140::num_get::short::do_get::<9> as *const ()) },
+    Export { name: "?do_get@?$num_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@MEBA?AV?$istreambuf_iterator@GU?$char_traits@G@std@@@2@V32@0AEAVios_base@2@AEAHAEAM@Z", ptr: Ptr(msvcp140::num_get::short::do_get::<6> as *const ()) },
+    Export { name: "?do_get@?$num_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@MEBA?AV?$istreambuf_iterator@GU?$char_traits@G@std@@@2@V32@0AEAVios_base@2@AEAHAEAN@Z", ptr: Ptr(msvcp140::num_get::short::do_get::<5> as *const ()) },
+    Export { name: "?do_get@?$num_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@MEBA?AV?$istreambuf_iterator@GU?$char_traits@G@std@@@2@V32@0AEAVios_base@2@AEAHAEAO@Z", ptr: Ptr(msvcp140::num_get::short::do_get::<4> as *const ()) },
+    Export { name: "?do_get@?$num_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@MEBA?AV?$istreambuf_iterator@GU?$char_traits@G@std@@@2@V32@0AEAVios_base@2@AEAHAEAPEAX@Z", ptr: Ptr(msvcp140::num_get::short::do_get::<3> as *const ()) },
+    Export { name: "?do_get@?$num_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@MEBA?AV?$istreambuf_iterator@GU?$char_traits@G@std@@@2@V32@0AEAVios_base@2@AEAHAEA_J@Z", ptr: Ptr(msvcp140::num_get::short::do_get::<8> as *const ()) },
+    Export { name: "?do_get@?$num_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@MEBA?AV?$istreambuf_iterator@GU?$char_traits@G@std@@@2@V32@0AEAVios_base@2@AEAHAEA_K@Z", ptr: Ptr(msvcp140::num_get::short::do_get::<7> as *const ()) },
+    Export { name: "?do_get@?$num_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@MEBA?AV?$istreambuf_iterator@GU?$char_traits@G@std@@@2@V32@0AEAVios_base@2@AEAHAEA_N@Z", ptr: Ptr(msvcp140::num_get::short::do_get::<13> as *const ()) },
+    Export { name: "?do_get@?$num_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@MEBA?AV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@2@V32@0AEAVios_base@2@AEAHAEAG@Z", ptr: Ptr(msvcp140::num_get::wide::do_get::<12> as *const ()) },
+    Export { name: "?do_get@?$num_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@MEBA?AV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@2@V32@0AEAVios_base@2@AEAHAEAI@Z", ptr: Ptr(msvcp140::num_get::wide::do_get::<11> as *const ()) },
+    Export { name: "?do_get@?$num_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@MEBA?AV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@2@V32@0AEAVios_base@2@AEAHAEAJ@Z", ptr: Ptr(msvcp140::num_get::wide::do_get::<10> as *const ()) },
+    Export { name: "?do_get@?$num_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@MEBA?AV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@2@V32@0AEAVios_base@2@AEAHAEAK@Z", ptr: Ptr(msvcp140::num_get::wide::do_get::<9> as *const ()) },
+    Export { name: "?do_get@?$num_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@MEBA?AV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@2@V32@0AEAVios_base@2@AEAHAEAM@Z", ptr: Ptr(msvcp140::num_get::wide::do_get::<6> as *const ()) },
+    Export { name: "?do_get@?$num_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@MEBA?AV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@2@V32@0AEAVios_base@2@AEAHAEAN@Z", ptr: Ptr(msvcp140::num_get::wide::do_get::<5> as *const ()) },
+    Export { name: "?do_get@?$num_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@MEBA?AV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@2@V32@0AEAVios_base@2@AEAHAEAO@Z", ptr: Ptr(msvcp140::num_get::wide::do_get::<4> as *const ()) },
+    Export { name: "?do_get@?$num_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@MEBA?AV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@2@V32@0AEAVios_base@2@AEAHAEAPEAX@Z", ptr: Ptr(msvcp140::num_get::wide::do_get::<3> as *const ()) },
+    Export { name: "?do_get@?$num_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@MEBA?AV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@2@V32@0AEAVios_base@2@AEAHAEA_J@Z", ptr: Ptr(msvcp140::num_get::wide::do_get::<8> as *const ()) },
+    Export { name: "?do_get@?$num_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@MEBA?AV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@2@V32@0AEAVios_base@2@AEAHAEA_K@Z", ptr: Ptr(msvcp140::num_get::wide::do_get::<7> as *const ()) },
+    Export { name: "?do_get@?$num_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@MEBA?AV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@2@V32@0AEAVios_base@2@AEAHAEA_N@Z", ptr: Ptr(msvcp140::num_get::wide::do_get::<13> as *const ()) },
+    Export { name: "?get@?$num_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@QEBA?AV?$istreambuf_iterator@DU?$char_traits@D@std@@@2@V32@0AEAVios_base@2@AEAHAEAG@Z", ptr: Ptr(msvcp140::num_get::get::<12> as *const ()) },
+    Export { name: "?get@?$num_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@QEBA?AV?$istreambuf_iterator@DU?$char_traits@D@std@@@2@V32@0AEAVios_base@2@AEAHAEAI@Z", ptr: Ptr(msvcp140::num_get::get::<11> as *const ()) },
+    Export { name: "?get@?$num_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@QEBA?AV?$istreambuf_iterator@DU?$char_traits@D@std@@@2@V32@0AEAVios_base@2@AEAHAEAJ@Z", ptr: Ptr(msvcp140::num_get::get::<10> as *const ()) },
+    Export { name: "?get@?$num_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@QEBA?AV?$istreambuf_iterator@DU?$char_traits@D@std@@@2@V32@0AEAVios_base@2@AEAHAEAK@Z", ptr: Ptr(msvcp140::num_get::get::<9> as *const ()) },
+    Export { name: "?get@?$num_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@QEBA?AV?$istreambuf_iterator@DU?$char_traits@D@std@@@2@V32@0AEAVios_base@2@AEAHAEAM@Z", ptr: Ptr(msvcp140::num_get::get::<6> as *const ()) },
+    Export { name: "?get@?$num_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@QEBA?AV?$istreambuf_iterator@DU?$char_traits@D@std@@@2@V32@0AEAVios_base@2@AEAHAEAN@Z", ptr: Ptr(msvcp140::num_get::get::<5> as *const ()) },
+    Export { name: "?get@?$num_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@QEBA?AV?$istreambuf_iterator@DU?$char_traits@D@std@@@2@V32@0AEAVios_base@2@AEAHAEAO@Z", ptr: Ptr(msvcp140::num_get::get::<4> as *const ()) },
+    Export { name: "?get@?$num_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@QEBA?AV?$istreambuf_iterator@DU?$char_traits@D@std@@@2@V32@0AEAVios_base@2@AEAHAEAPEAX@Z", ptr: Ptr(msvcp140::num_get::get::<3> as *const ()) },
+    Export { name: "?get@?$num_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@QEBA?AV?$istreambuf_iterator@DU?$char_traits@D@std@@@2@V32@0AEAVios_base@2@AEAHAEA_J@Z", ptr: Ptr(msvcp140::num_get::get::<8> as *const ()) },
+    Export { name: "?get@?$num_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@QEBA?AV?$istreambuf_iterator@DU?$char_traits@D@std@@@2@V32@0AEAVios_base@2@AEAHAEA_K@Z", ptr: Ptr(msvcp140::num_get::get::<7> as *const ()) },
+    Export { name: "?get@?$num_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@QEBA?AV?$istreambuf_iterator@DU?$char_traits@D@std@@@2@V32@0AEAVios_base@2@AEAHAEA_N@Z", ptr: Ptr(msvcp140::num_get::get::<13> as *const ()) },
+    Export { name: "?get@?$num_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@QEBA?AV?$istreambuf_iterator@GU?$char_traits@G@std@@@2@V32@0AEAVios_base@2@AEAHAEAG@Z", ptr: Ptr(msvcp140::num_get::get::<12> as *const ()) },
+    Export { name: "?get@?$num_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@QEBA?AV?$istreambuf_iterator@GU?$char_traits@G@std@@@2@V32@0AEAVios_base@2@AEAHAEAI@Z", ptr: Ptr(msvcp140::num_get::get::<11> as *const ()) },
+    Export { name: "?get@?$num_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@QEBA?AV?$istreambuf_iterator@GU?$char_traits@G@std@@@2@V32@0AEAVios_base@2@AEAHAEAJ@Z", ptr: Ptr(msvcp140::num_get::get::<10> as *const ()) },
+    Export { name: "?get@?$num_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@QEBA?AV?$istreambuf_iterator@GU?$char_traits@G@std@@@2@V32@0AEAVios_base@2@AEAHAEAK@Z", ptr: Ptr(msvcp140::num_get::get::<9> as *const ()) },
+    Export { name: "?get@?$num_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@QEBA?AV?$istreambuf_iterator@GU?$char_traits@G@std@@@2@V32@0AEAVios_base@2@AEAHAEAM@Z", ptr: Ptr(msvcp140::num_get::get::<6> as *const ()) },
+    Export { name: "?get@?$num_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@QEBA?AV?$istreambuf_iterator@GU?$char_traits@G@std@@@2@V32@0AEAVios_base@2@AEAHAEAN@Z", ptr: Ptr(msvcp140::num_get::get::<5> as *const ()) },
+    Export { name: "?get@?$num_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@QEBA?AV?$istreambuf_iterator@GU?$char_traits@G@std@@@2@V32@0AEAVios_base@2@AEAHAEAO@Z", ptr: Ptr(msvcp140::num_get::get::<4> as *const ()) },
+    Export { name: "?get@?$num_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@QEBA?AV?$istreambuf_iterator@GU?$char_traits@G@std@@@2@V32@0AEAVios_base@2@AEAHAEAPEAX@Z", ptr: Ptr(msvcp140::num_get::get::<3> as *const ()) },
+    Export { name: "?get@?$num_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@QEBA?AV?$istreambuf_iterator@GU?$char_traits@G@std@@@2@V32@0AEAVios_base@2@AEAHAEA_J@Z", ptr: Ptr(msvcp140::num_get::get::<8> as *const ()) },
+    Export { name: "?get@?$num_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@QEBA?AV?$istreambuf_iterator@GU?$char_traits@G@std@@@2@V32@0AEAVios_base@2@AEAHAEA_K@Z", ptr: Ptr(msvcp140::num_get::get::<7> as *const ()) },
+    Export { name: "?get@?$num_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@QEBA?AV?$istreambuf_iterator@GU?$char_traits@G@std@@@2@V32@0AEAVios_base@2@AEAHAEA_N@Z", ptr: Ptr(msvcp140::num_get::get::<13> as *const ()) },
+    Export { name: "?get@?$num_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@QEBA?AV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@2@V32@0AEAVios_base@2@AEAHAEAG@Z", ptr: Ptr(msvcp140::num_get::get::<12> as *const ()) },
+    Export { name: "?get@?$num_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@QEBA?AV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@2@V32@0AEAVios_base@2@AEAHAEAI@Z", ptr: Ptr(msvcp140::num_get::get::<11> as *const ()) },
+    Export { name: "?get@?$num_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@QEBA?AV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@2@V32@0AEAVios_base@2@AEAHAEAJ@Z", ptr: Ptr(msvcp140::num_get::get::<10> as *const ()) },
+    Export { name: "?get@?$num_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@QEBA?AV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@2@V32@0AEAVios_base@2@AEAHAEAK@Z", ptr: Ptr(msvcp140::num_get::get::<9> as *const ()) },
+    Export { name: "?get@?$num_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@QEBA?AV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@2@V32@0AEAVios_base@2@AEAHAEAM@Z", ptr: Ptr(msvcp140::num_get::get::<6> as *const ()) },
+    Export { name: "?get@?$num_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@QEBA?AV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@2@V32@0AEAVios_base@2@AEAHAEAN@Z", ptr: Ptr(msvcp140::num_get::get::<5> as *const ()) },
+    Export { name: "?get@?$num_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@QEBA?AV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@2@V32@0AEAVios_base@2@AEAHAEAO@Z", ptr: Ptr(msvcp140::num_get::get::<4> as *const ()) },
+    Export { name: "?get@?$num_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@QEBA?AV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@2@V32@0AEAVios_base@2@AEAHAEAPEAX@Z", ptr: Ptr(msvcp140::num_get::get::<3> as *const ()) },
+    Export { name: "?get@?$num_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@QEBA?AV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@2@V32@0AEAVios_base@2@AEAHAEA_J@Z", ptr: Ptr(msvcp140::num_get::get::<8> as *const ()) },
+    Export { name: "?get@?$num_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@QEBA?AV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@2@V32@0AEAVios_base@2@AEAHAEA_K@Z", ptr: Ptr(msvcp140::num_get::get::<7> as *const ()) },
+    Export { name: "?get@?$num_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@QEBA?AV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@2@V32@0AEAVios_base@2@AEAHAEA_N@Z", ptr: Ptr(msvcp140::num_get::get::<13> as *const ()) },
+
+    // Input stream operations
+    Export { name: "??0?$basic_iostream@DU?$char_traits@D@std@@@std@@IEAA@$$QEAV01@@Z", ptr: Ptr(msvcp140::istream::io_char_move as *const ()) },
+    Export { name: "??0?$basic_iostream@GU?$char_traits@G@std@@@std@@IEAA@$$QEAV01@@Z", ptr: Ptr(msvcp140::istream::io_short_move as *const ()) },
+    Export { name: "??0?$basic_iostream@GU?$char_traits@G@std@@@std@@QEAA@PEAV?$basic_streambuf@GU?$char_traits@G@std@@@1@@Z", ptr: Ptr(msvcp140::istream::io_short_ctor as *const ()) },
+    Export { name: "??0?$basic_iostream@_WU?$char_traits@_W@std@@@std@@IEAA@$$QEAV01@@Z", ptr: Ptr(msvcp140::istream::io_wide_move as *const ()) },
+    Export { name: "??0?$basic_istream@DU?$char_traits@D@std@@@std@@IEAA@$$QEAV01@@Z", ptr: Ptr(msvcp140::istream::char_move as *const ()) },
+    Export { name: "??0?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@_N1@Z", ptr: Ptr(msvcp140::istream::char_ctor_init as *const ()) },
+    Export { name: "??0?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA@W4_Uninitialized@1@@Z", ptr: Ptr(msvcp140::istream::char_uninitialized as *const ()) },
+    Export { name: "??0?$basic_istream@GU?$char_traits@G@std@@@std@@IEAA@$$QEAV01@@Z", ptr: Ptr(msvcp140::istream::short_move as *const ()) },
+    Export { name: "??0?$basic_istream@GU?$char_traits@G@std@@@std@@QEAA@PEAV?$basic_streambuf@GU?$char_traits@G@std@@@1@_N1@Z", ptr: Ptr(msvcp140::istream::short_ctor_init as *const ()) },
+    Export { name: "??0?$basic_istream@GU?$char_traits@G@std@@@std@@QEAA@PEAV?$basic_streambuf@GU?$char_traits@G@std@@@1@_N@Z", ptr: Ptr(msvcp140::istream::short_ctor as *const ()) },
+    Export { name: "??0?$basic_istream@GU?$char_traits@G@std@@@std@@QEAA@W4_Uninitialized@1@@Z", ptr: Ptr(msvcp140::istream::short_uninitialized as *const ()) },
+    Export { name: "??0?$basic_istream@_WU?$char_traits@_W@std@@@std@@IEAA@$$QEAV01@@Z", ptr: Ptr(msvcp140::istream::wide_move as *const ()) },
+    Export { name: "??0?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAA@PEAV?$basic_streambuf@_WU?$char_traits@_W@std@@@1@_N1@Z", ptr: Ptr(msvcp140::istream::wide_ctor_init as *const ()) },
+    Export { name: "??0?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAA@PEAV?$basic_streambuf@_WU?$char_traits@_W@std@@@1@_N@Z", ptr: Ptr(msvcp140::istream::wide_ctor as *const ()) },
+    Export { name: "??0?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAA@W4_Uninitialized@1@@Z", ptr: Ptr(msvcp140::istream::wide_uninitialized as *const ()) },
+    Export { name: "??1?$basic_iostream@GU?$char_traits@G@std@@@std@@UEAA@XZ", ptr: Ptr(msvcp140::istream::IO_DTOR as *const ()) },
+    Export { name: "??1?$basic_istream@GU?$char_traits@G@std@@@std@@UEAA@XZ", ptr: Ptr(msvcp140::istream::DTOR as *const ()) },
+    Export { name: "??1?$basic_istream@_WU?$char_traits@_W@std@@@std@@UEAA@XZ", ptr: Ptr(msvcp140::istream::DTOR as *const ()) },
+    Export { name: "??4?$basic_iostream@DU?$char_traits@D@std@@@std@@IEAAAEAV01@$$QEAV01@@Z", ptr: Ptr(msvcp140::istream::io_char_assign as *const ()) },
+    Export { name: "??4?$basic_iostream@GU?$char_traits@G@std@@@std@@IEAAAEAV01@$$QEAV01@@Z", ptr: Ptr(msvcp140::istream::io_short_assign as *const ()) },
+    Export { name: "??4?$basic_iostream@_WU?$char_traits@_W@std@@@std@@IEAAAEAV01@$$QEAV01@@Z", ptr: Ptr(msvcp140::istream::io_wide_assign as *const ()) },
+    Export { name: "??4?$basic_istream@DU?$char_traits@D@std@@@std@@IEAAAEAV01@$$QEAV01@@Z", ptr: Ptr(msvcp140::istream::char_assign as *const ()) },
+    Export { name: "??4?$basic_istream@GU?$char_traits@G@std@@@std@@IEAAAEAV01@$$QEAV01@@Z", ptr: Ptr(msvcp140::istream::short_assign as *const ()) },
+    Export { name: "??4?$basic_istream@_WU?$char_traits@_W@std@@@std@@IEAAAEAV01@$$QEAV01@@Z", ptr: Ptr(msvcp140::istream::wide_assign as *const ()) },
+    Export { name: "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAF@Z", ptr: Ptr(msvcp140::istream::char_read_short as *const ()) },
+    Export { name: "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAG@Z", ptr: Ptr(msvcp140::istream::char_read_ushort as *const ()) },
+    Export { name: "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAH@Z", ptr: Ptr(msvcp140::istream::char_read_long as *const ()) },
+    Export { name: "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAI@Z", ptr: Ptr(msvcp140::istream::char_read_uint as *const ()) },
+    Export { name: "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAJ@Z", ptr: Ptr(msvcp140::istream::char_read_long as *const ()) },
+    Export { name: "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAK@Z", ptr: Ptr(msvcp140::istream::char_read_ulong as *const ()) },
+    Export { name: "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAM@Z", ptr: Ptr(msvcp140::istream::char_read_float as *const ()) },
+    Export { name: "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAN@Z", ptr: Ptr(msvcp140::istream::char_read_double as *const ()) },
+    Export { name: "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAO@Z", ptr: Ptr(msvcp140::istream::char_read_ldouble as *const ()) },
+    Export { name: "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEAPEAX@Z", ptr: Ptr(msvcp140::istream::char_read_ptr as *const ()) },
+    Export { name: "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEA_J@Z", ptr: Ptr(msvcp140::istream::char_read_int64 as *const ()) },
+    Export { name: "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEA_K@Z", ptr: Ptr(msvcp140::istream::char_read_uint64 as *const ()) },
+    Export { name: "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@AEA_N@Z", ptr: Ptr(msvcp140::istream::char_read_bool as *const ()) },
+    Export { name: "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@P6AAEAV01@AEAV01@@Z@Z", ptr: Ptr(msvcp140::istream::read_func as *const ()) },
+    Export { name: "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@P6AAEAV?$basic_ios@DU?$char_traits@D@std@@@1@AEAV21@@Z@Z", ptr: Ptr(msvcp140::istream::read_func_base as *const ()) },
+    Export { name: "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@P6AAEAVios_base@1@AEAV21@@Z@Z", ptr: Ptr(msvcp140::istream::read_func_base as *const ()) },
+    Export { name: "??5?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@@Z", ptr: Ptr(msvcp140::istream::char_read_streambuf as *const ()) },
+    Export { name: "??5?$basic_istream@GU?$char_traits@G@std@@@std@@QEAAAEAV01@AEAF@Z", ptr: Ptr(msvcp140::istream::short_read_short as *const ()) },
+    Export { name: "??5?$basic_istream@GU?$char_traits@G@std@@@std@@QEAAAEAV01@AEAG@Z", ptr: Ptr(msvcp140::istream::short_read_ushort as *const ()) },
+    Export { name: "??5?$basic_istream@GU?$char_traits@G@std@@@std@@QEAAAEAV01@AEAH@Z", ptr: Ptr(msvcp140::istream::short_read_long as *const ()) },
+    Export { name: "??5?$basic_istream@GU?$char_traits@G@std@@@std@@QEAAAEAV01@AEAI@Z", ptr: Ptr(msvcp140::istream::short_read_uint as *const ()) },
+    Export { name: "??5?$basic_istream@GU?$char_traits@G@std@@@std@@QEAAAEAV01@AEAJ@Z", ptr: Ptr(msvcp140::istream::short_read_long as *const ()) },
+    Export { name: "??5?$basic_istream@GU?$char_traits@G@std@@@std@@QEAAAEAV01@AEAK@Z", ptr: Ptr(msvcp140::istream::short_read_ulong as *const ()) },
+    Export { name: "??5?$basic_istream@GU?$char_traits@G@std@@@std@@QEAAAEAV01@AEAM@Z", ptr: Ptr(msvcp140::istream::short_read_float as *const ()) },
+    Export { name: "??5?$basic_istream@GU?$char_traits@G@std@@@std@@QEAAAEAV01@AEAN@Z", ptr: Ptr(msvcp140::istream::short_read_double as *const ()) },
+    Export { name: "??5?$basic_istream@GU?$char_traits@G@std@@@std@@QEAAAEAV01@AEAO@Z", ptr: Ptr(msvcp140::istream::short_read_ldouble as *const ()) },
+    Export { name: "??5?$basic_istream@GU?$char_traits@G@std@@@std@@QEAAAEAV01@AEAPEAX@Z", ptr: Ptr(msvcp140::istream::short_read_ptr as *const ()) },
+    Export { name: "??5?$basic_istream@GU?$char_traits@G@std@@@std@@QEAAAEAV01@AEA_J@Z", ptr: Ptr(msvcp140::istream::short_read_int64 as *const ()) },
+    Export { name: "??5?$basic_istream@GU?$char_traits@G@std@@@std@@QEAAAEAV01@AEA_K@Z", ptr: Ptr(msvcp140::istream::short_read_uint64 as *const ()) },
+    Export { name: "??5?$basic_istream@GU?$char_traits@G@std@@@std@@QEAAAEAV01@AEA_N@Z", ptr: Ptr(msvcp140::istream::short_read_bool as *const ()) },
+    Export { name: "??5?$basic_istream@GU?$char_traits@G@std@@@std@@QEAAAEAV01@P6AAEAV01@AEAV01@@Z@Z", ptr: Ptr(msvcp140::istream::read_func as *const ()) },
+    Export { name: "??5?$basic_istream@GU?$char_traits@G@std@@@std@@QEAAAEAV01@P6AAEAV?$basic_ios@GU?$char_traits@G@std@@@1@AEAV21@@Z@Z", ptr: Ptr(msvcp140::istream::read_func_base as *const ()) },
+    Export { name: "??5?$basic_istream@GU?$char_traits@G@std@@@std@@QEAAAEAV01@P6AAEAVios_base@1@AEAV21@@Z@Z", ptr: Ptr(msvcp140::istream::read_func_base as *const ()) },
+    Export { name: "??5?$basic_istream@GU?$char_traits@G@std@@@std@@QEAAAEAV01@PEAV?$basic_streambuf@GU?$char_traits@G@std@@@1@@Z", ptr: Ptr(msvcp140::istream::wide_read_streambuf as *const ()) },
+    Export { name: "??5?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV01@AEAF@Z", ptr: Ptr(msvcp140::istream::wide_read_short as *const ()) },
+    Export { name: "??5?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV01@AEAG@Z", ptr: Ptr(msvcp140::istream::wide_read_ushort as *const ()) },
+    Export { name: "??5?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV01@AEAH@Z", ptr: Ptr(msvcp140::istream::wide_read_long as *const ()) },
+    Export { name: "??5?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV01@AEAI@Z", ptr: Ptr(msvcp140::istream::wide_read_uint as *const ()) },
+    Export { name: "??5?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV01@AEAJ@Z", ptr: Ptr(msvcp140::istream::wide_read_long as *const ()) },
+    Export { name: "??5?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV01@AEAK@Z", ptr: Ptr(msvcp140::istream::wide_read_ulong as *const ()) },
+    Export { name: "??5?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV01@AEAM@Z", ptr: Ptr(msvcp140::istream::wide_read_float as *const ()) },
+    Export { name: "??5?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV01@AEAN@Z", ptr: Ptr(msvcp140::istream::wide_read_double as *const ()) },
+    Export { name: "??5?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV01@AEAO@Z", ptr: Ptr(msvcp140::istream::wide_read_ldouble as *const ()) },
+    Export { name: "??5?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV01@AEAPEAX@Z", ptr: Ptr(msvcp140::istream::wide_read_ptr as *const ()) },
+    Export { name: "??5?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV01@AEA_J@Z", ptr: Ptr(msvcp140::istream::wide_read_int64 as *const ()) },
+    Export { name: "??5?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV01@AEA_K@Z", ptr: Ptr(msvcp140::istream::wide_read_uint64 as *const ()) },
+    Export { name: "??5?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV01@AEA_N@Z", ptr: Ptr(msvcp140::istream::wide_read_bool as *const ()) },
+    Export { name: "??5?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV01@P6AAEAV01@AEAV01@@Z@Z", ptr: Ptr(msvcp140::istream::read_func as *const ()) },
+    Export { name: "??5?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV01@P6AAEAV?$basic_ios@_WU?$char_traits@_W@std@@@1@AEAV21@@Z@Z", ptr: Ptr(msvcp140::istream::read_func_base as *const ()) },
+    Export { name: "??5?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV01@P6AAEAVios_base@1@AEAV21@@Z@Z", ptr: Ptr(msvcp140::istream::read_func_base as *const ()) },
+    Export { name: "??5?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV01@PEAV?$basic_streambuf@_WU?$char_traits@_W@std@@@1@@Z", ptr: Ptr(msvcp140::istream::wide_read_streambuf as *const ()) },
+    Export { name: "??_7?$basic_iostream@DU?$char_traits@D@std@@@std@@6B@", ptr: Ptr(msvcp140::istream::IO_CHAR_VTABLE as *const ()) },
+    Export { name: "??_7?$basic_iostream@GU?$char_traits@G@std@@@std@@6B@", ptr: Ptr(msvcp140::istream::IO_SHORT_VTABLE as *const ()) },
+    Export { name: "??_7?$basic_iostream@_WU?$char_traits@_W@std@@@std@@6B@", ptr: Ptr(msvcp140::istream::IO_WIDE_VTABLE as *const ()) },
+    Export { name: "??_7?$basic_istream@DU?$char_traits@D@std@@@std@@6B@", ptr: Ptr(msvcp140::istream::CHAR_VTABLE as *const ()) },
+    Export { name: "??_7?$basic_istream@GU?$char_traits@G@std@@@std@@6B@", ptr: Ptr(msvcp140::istream::SHORT_VTABLE as *const ()) },
+    Export { name: "??_7?$basic_istream@_WU?$char_traits@_W@std@@@std@@6B@", ptr: Ptr(msvcp140::istream::WIDE_VTABLE as *const ()) },
+    Export { name: "??_8?$basic_iostream@DU?$char_traits@D@std@@@std@@7B?$basic_istream@DU?$char_traits@D@std@@@1@@", ptr: Ptr(msvcp140::istream::IO_CHAR_VB1 as *const ()) },
+    Export { name: "??_8?$basic_iostream@DU?$char_traits@D@std@@@std@@7B?$basic_ostream@DU?$char_traits@D@std@@@1@@", ptr: Ptr(msvcp140::istream::IO_CHAR_VB2 as *const ()) },
+    Export { name: "??_8?$basic_iostream@GU?$char_traits@G@std@@@std@@7B?$basic_istream@GU?$char_traits@G@std@@@1@@", ptr: Ptr(msvcp140::istream::IO_WIDE_VB1 as *const ()) },
+    Export { name: "??_8?$basic_iostream@GU?$char_traits@G@std@@@std@@7B?$basic_ostream@GU?$char_traits@G@std@@@1@@", ptr: Ptr(msvcp140::istream::IO_WIDE_VB2 as *const ()) },
+    Export { name: "??_8?$basic_iostream@_WU?$char_traits@_W@std@@@std@@7B?$basic_istream@_WU?$char_traits@_W@std@@@1@@", ptr: Ptr(msvcp140::istream::IO_WIDE_VB1 as *const ()) },
+    Export { name: "??_8?$basic_iostream@_WU?$char_traits@_W@std@@@std@@7B?$basic_ostream@_WU?$char_traits@_W@std@@@1@@", ptr: Ptr(msvcp140::istream::IO_WIDE_VB2 as *const ()) },
+    Export { name: "??_8?$basic_istream@DU?$char_traits@D@std@@@std@@7B@", ptr: Ptr(msvcp140::istream::CHAR_VB as *const ()) },
+    Export { name: "??_8?$basic_istream@GU?$char_traits@G@std@@@std@@7B@", ptr: Ptr(msvcp140::istream::SHORT_VB as *const ()) },
+    Export { name: "??_8?$basic_istream@_WU?$char_traits@_W@std@@@std@@7B@", ptr: Ptr(msvcp140::istream::WIDE_VB as *const ()) },
+    Export { name: "??_D?$basic_iostream@DU?$char_traits@D@std@@@std@@QEAAXXZ", ptr: Ptr(msvcp140::istream::io_vbase_dtor as *const ()) },
+    Export { name: "??_D?$basic_iostream@GU?$char_traits@G@std@@@std@@QEAAXXZ", ptr: Ptr(msvcp140::istream::io_vbase_dtor as *const ()) },
+    Export { name: "??_D?$basic_iostream@_WU?$char_traits@_W@std@@@std@@QEAAXXZ", ptr: Ptr(msvcp140::istream::io_vbase_dtor as *const ()) },
+    Export { name: "??_D?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAXXZ", ptr: Ptr(msvcp140::istream::vbase_dtor as *const ()) },
+    Export { name: "??_D?$basic_istream@GU?$char_traits@G@std@@@std@@QEAAXXZ", ptr: Ptr(msvcp140::istream::vbase_dtor as *const ()) },
+    Export { name: "??_D?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAAXXZ", ptr: Ptr(msvcp140::istream::vbase_dtor as *const ()) },
+    Export { name: "?_Ipfx@?$basic_istream@GU?$char_traits@G@std@@@std@@QEAA_N_N@Z", ptr: Ptr(msvcp140::istream::wide_ipfx as *const ()) },
+    Export { name: "?_Ipfx@?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAA_N_N@Z", ptr: Ptr(msvcp140::istream::wide_ipfx as *const ()) },
+    Export { name: "?gcount@?$basic_istream@DU?$char_traits@D@std@@@std@@QEBA_JXZ", ptr: Ptr(msvcp140::istream::gcount as *const ()) },
+    Export { name: "?gcount@?$basic_istream@GU?$char_traits@G@std@@@std@@QEBA_JXZ", ptr: Ptr(msvcp140::istream::gcount as *const ()) },
+    Export { name: "?gcount@?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEBA_JXZ", ptr: Ptr(msvcp140::istream::gcount as *const ()) },
+    Export { name: "?get@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@AEAD@Z", ptr: Ptr(msvcp140::istream::char_get_ch as *const ()) },
+    Export { name: "?get@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@AEAV?$basic_streambuf@DU?$char_traits@D@std@@@2@@Z", ptr: Ptr(msvcp140::istream::char_get_streambuf as *const ()) },
+    Export { name: "?get@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@AEAV?$basic_streambuf@DU?$char_traits@D@std@@@2@D@Z", ptr: Ptr(msvcp140::istream::char_get_streambuf_delim as *const ()) },
+    Export { name: "?get@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@PEAD_J@Z", ptr: Ptr(msvcp140::istream::char_get_str as *const ()) },
+    Export { name: "?get@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@PEAD_JD@Z", ptr: Ptr(msvcp140::istream::char_get_str_delim as *const ()) },
+    Export { name: "?get@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAHXZ", ptr: Ptr(msvcp140::istream::char_get as *const ()) },
+    Export { name: "?get@?$basic_istream@GU?$char_traits@G@std@@@std@@QEAAAEAV12@AEAG@Z", ptr: Ptr(msvcp140::istream::wide_get_ch as *const ()) },
+    Export { name: "?get@?$basic_istream@GU?$char_traits@G@std@@@std@@QEAAAEAV12@AEAV?$basic_streambuf@GU?$char_traits@G@std@@@2@@Z", ptr: Ptr(msvcp140::istream::wide_get_streambuf as *const ()) },
+    Export { name: "?get@?$basic_istream@GU?$char_traits@G@std@@@std@@QEAAAEAV12@AEAV?$basic_streambuf@GU?$char_traits@G@std@@@2@G@Z", ptr: Ptr(msvcp140::istream::wide_get_streambuf_delim as *const ()) },
+    Export { name: "?get@?$basic_istream@GU?$char_traits@G@std@@@std@@QEAAAEAV12@PEAG_J@Z", ptr: Ptr(msvcp140::istream::wide_get_str as *const ()) },
+    Export { name: "?get@?$basic_istream@GU?$char_traits@G@std@@@std@@QEAAAEAV12@PEAG_JG@Z", ptr: Ptr(msvcp140::istream::wide_get_str_delim as *const ()) },
+    Export { name: "?get@?$basic_istream@GU?$char_traits@G@std@@@std@@QEAAGXZ", ptr: Ptr(msvcp140::istream::wide_get as *const ()) },
+    Export { name: "?get@?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV12@AEAV?$basic_streambuf@_WU?$char_traits@_W@std@@@2@@Z", ptr: Ptr(msvcp140::istream::wide_get_streambuf as *const ()) },
+    Export { name: "?get@?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV12@AEAV?$basic_streambuf@_WU?$char_traits@_W@std@@@2@_W@Z", ptr: Ptr(msvcp140::istream::wide_get_streambuf_delim as *const ()) },
+    Export { name: "?get@?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV12@AEA_W@Z", ptr: Ptr(msvcp140::istream::wide_get_ch as *const ()) },
+    Export { name: "?get@?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV12@PEA_W_J@Z", ptr: Ptr(msvcp140::istream::wide_get_str as *const ()) },
+    Export { name: "?get@?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV12@PEA_W_J_W@Z", ptr: Ptr(msvcp140::istream::wide_get_str_delim as *const ()) },
+    Export { name: "?get@?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAAGXZ", ptr: Ptr(msvcp140::istream::wide_get as *const ()) },
+    Export { name: "?getline@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@PEAD_J@Z", ptr: Ptr(msvcp140::istream::char_getline as *const ()) },
+    Export { name: "?getline@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@PEAD_JD@Z", ptr: Ptr(msvcp140::istream::char_getline_delim as *const ()) },
+    Export { name: "?getline@?$basic_istream@GU?$char_traits@G@std@@@std@@QEAAAEAV12@PEAG_J@Z", ptr: Ptr(msvcp140::istream::wide_getline as *const ()) },
+    Export { name: "?getline@?$basic_istream@GU?$char_traits@G@std@@@std@@QEAAAEAV12@PEAG_JG@Z", ptr: Ptr(msvcp140::istream::wide_getline_delim as *const ()) },
+    Export { name: "?getline@?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV12@PEA_W_J@Z", ptr: Ptr(msvcp140::istream::wide_getline as *const ()) },
+    Export { name: "?getline@?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV12@PEA_W_J_W@Z", ptr: Ptr(msvcp140::istream::wide_getline_delim as *const ()) },
+    Export { name: "?ignore@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@_JH@Z", ptr: Ptr(msvcp140::istream::char_ignore as *const ()) },
+    Export { name: "?ignore@?$basic_istream@GU?$char_traits@G@std@@@std@@QEAAAEAV12@_JG@Z", ptr: Ptr(msvcp140::istream::wide_ignore as *const ()) },
+    Export { name: "?ignore@?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV12@_JG@Z", ptr: Ptr(msvcp140::istream::wide_ignore as *const ()) },
+    Export { name: "?ipfx@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA_N_N@Z", ptr: Ptr(msvcp140::istream::char_ipfx as *const ()) },
+    Export { name: "?ipfx@?$basic_istream@GU?$char_traits@G@std@@@std@@QEAA_N_N@Z", ptr: Ptr(msvcp140::istream::wide_ipfx as *const ()) },
+    Export { name: "?ipfx@?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAA_N_N@Z", ptr: Ptr(msvcp140::istream::wide_ipfx as *const ()) },
+    Export { name: "?isfx@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAXXZ", ptr: Ptr(msvcp140::istream::isfx as *const ()) },
+    Export { name: "?isfx@?$basic_istream@GU?$char_traits@G@std@@@std@@QEAAXXZ", ptr: Ptr(msvcp140::istream::isfx as *const ()) },
+    Export { name: "?isfx@?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAAXXZ", ptr: Ptr(msvcp140::istream::isfx as *const ()) },
+    Export { name: "?peek@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAHXZ", ptr: Ptr(msvcp140::istream::char_peek as *const ()) },
+    Export { name: "?peek@?$basic_istream@GU?$char_traits@G@std@@@std@@QEAAGXZ", ptr: Ptr(msvcp140::istream::wide_peek as *const ()) },
+    Export { name: "?peek@?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAAGXZ", ptr: Ptr(msvcp140::istream::wide_peek as *const ()) },
+    Export { name: "?putback@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@D@Z", ptr: Ptr(msvcp140::istream::char_putback as *const ()) },
+    Export { name: "?putback@?$basic_istream@GU?$char_traits@G@std@@@std@@QEAAAEAV12@G@Z", ptr: Ptr(msvcp140::istream::wide_putback as *const ()) },
+    Export { name: "?putback@?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV12@_W@Z", ptr: Ptr(msvcp140::istream::wide_putback as *const ()) },
+    Export { name: "?read@?$basic_istream@GU?$char_traits@G@std@@@std@@QEAAAEAV12@PEAG_J@Z", ptr: Ptr(msvcp140::istream::wide_read as *const ()) },
+    Export { name: "?read@?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV12@PEA_W_J@Z", ptr: Ptr(msvcp140::istream::wide_read as *const ()) },
+    Export { name: "?readsome@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAA_JPEAD_J@Z", ptr: Ptr(msvcp140::istream::char_readsome as *const ()) },
+    Export { name: "?readsome@?$basic_istream@GU?$char_traits@G@std@@@std@@QEAA_JPEAG_J@Z", ptr: Ptr(msvcp140::istream::wide_readsome as *const ()) },
+    Export { name: "?readsome@?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAA_JPEA_W_J@Z", ptr: Ptr(msvcp140::istream::wide_readsome as *const ()) },
+    Export { name: "?seekg@?$basic_istream@GU?$char_traits@G@std@@@std@@QEAAAEAV12@V?$fpos@U_Mbstatet@@@2@@Z", ptr: Ptr(msvcp140::istream::wide_seekg_pos as *const ()) },
+    Export { name: "?seekg@?$basic_istream@GU?$char_traits@G@std@@@std@@QEAAAEAV12@_JH@Z", ptr: Ptr(msvcp140::istream::wide_seekg as *const ()) },
+    Export { name: "?seekg@?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV12@V?$fpos@U_Mbstatet@@@2@@Z", ptr: Ptr(msvcp140::istream::wide_seekg_pos as *const ()) },
+    Export { name: "?seekg@?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV12@_JH@Z", ptr: Ptr(msvcp140::istream::wide_seekg as *const ()) },
+    Export { name: "?swap@?$basic_iostream@GU?$char_traits@G@std@@@std@@IEAAXAEAV12@@Z", ptr: Ptr(msvcp140::istream::io_wide_swap as *const ()) },
+    Export { name: "?swap@?$basic_iostream@_WU?$char_traits@_W@std@@@std@@IEAAXAEAV12@@Z", ptr: Ptr(msvcp140::istream::io_wide_swap as *const ()) },
+    Export { name: "?swap@?$basic_istream@DU?$char_traits@D@std@@@std@@IEAAXAEAV12@@Z", ptr: Ptr(msvcp140::istream::char_swap as *const ()) },
+    Export { name: "?swap@?$basic_istream@GU?$char_traits@G@std@@@std@@IEAAXAEAV12@@Z", ptr: Ptr(msvcp140::istream::wide_swap as *const ()) },
+    Export { name: "?swap@?$basic_istream@_WU?$char_traits@_W@std@@@std@@IEAAXAEAV12@@Z", ptr: Ptr(msvcp140::istream::wide_swap as *const ()) },
+    Export { name: "?sync@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAHXZ", ptr: Ptr(msvcp140::istream::char_sync as *const ()) },
+    Export { name: "?sync@?$basic_istream@GU?$char_traits@G@std@@@std@@QEAAHXZ", ptr: Ptr(msvcp140::istream::wide_sync as *const ()) },
+    Export { name: "?sync@?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAAHXZ", ptr: Ptr(msvcp140::istream::wide_sync as *const ()) },
+    Export { name: "?tellg@?$basic_istream@GU?$char_traits@G@std@@@std@@QEAA?AV?$fpos@U_Mbstatet@@@2@XZ", ptr: Ptr(msvcp140::istream::wide_tellg as *const ()) },
+    Export { name: "?tellg@?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAA?AV?$fpos@U_Mbstatet@@@2@XZ", ptr: Ptr(msvcp140::istream::wide_tellg as *const ()) },
+    Export { name: "?unget@?$basic_istream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@XZ", ptr: Ptr(msvcp140::istream::char_unget as *const ()) },
+    Export { name: "?unget@?$basic_istream@GU?$char_traits@G@std@@@std@@QEAAAEAV12@XZ", ptr: Ptr(msvcp140::istream::wide_unget as *const ()) },
+    Export { name: "?unget@?$basic_istream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV12@XZ", ptr: Ptr(msvcp140::istream::wide_unget as *const ()) },
+
+    // Output stream operations
+    Export { name: "??0?$basic_ostream@DU?$char_traits@D@std@@@std@@IEAA@$$QEAV01@@Z", ptr: Ptr(msvcp140::ostream::char_move as *const ()) },
+    Export { name: "??0?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAA@W4_Uninitialized@1@_N@Z", ptr: Ptr(msvcp140::ostream::char_uninitialized as *const ()) },
+    Export { name: "??0?$basic_ostream@GU?$char_traits@G@std@@@std@@IEAA@$$QEAV01@@Z", ptr: Ptr(msvcp140::ostream::short_move as *const ()) },
+    Export { name: "??0?$basic_ostream@GU?$char_traits@G@std@@@std@@QEAA@PEAV?$basic_streambuf@GU?$char_traits@G@std@@@1@_N@Z", ptr: Ptr(msvcp140::ostream::short_ctor as *const ()) },
+    Export { name: "??0?$basic_ostream@GU?$char_traits@G@std@@@std@@QEAA@W4_Uninitialized@1@_N@Z", ptr: Ptr(msvcp140::ostream::short_uninitialized as *const ()) },
+    Export { name: "??0?$basic_ostream@_WU?$char_traits@_W@std@@@std@@IEAA@$$QEAV01@@Z", ptr: Ptr(msvcp140::ostream::wide_move as *const ()) },
+    Export { name: "??0?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAA@PEAV?$basic_streambuf@_WU?$char_traits@_W@std@@@1@_N@Z", ptr: Ptr(msvcp140::ostream::wide_ctor as *const ()) },
+    Export { name: "??0?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAA@W4_Uninitialized@1@_N@Z", ptr: Ptr(msvcp140::ostream::wide_uninitialized as *const ()) },
+    Export { name: "??1?$basic_ostream@GU?$char_traits@G@std@@@std@@UEAA@XZ", ptr: Ptr(msvcp140::ostream::NON_DELETING_DTOR as *const ()) },
+    Export { name: "??1?$basic_ostream@_WU?$char_traits@_W@std@@@std@@UEAA@XZ", ptr: Ptr(msvcp140::ostream::NON_DELETING_DTOR as *const ()) },
+    Export { name: "??4?$basic_ostream@DU?$char_traits@D@std@@@std@@IEAAAEAV01@$$QEAV01@@Z", ptr: Ptr(msvcp140::ostream::char_assign as *const ()) },
+    Export { name: "??4?$basic_ostream@GU?$char_traits@G@std@@@std@@IEAAAEAV01@$$QEAV01@@Z", ptr: Ptr(msvcp140::ostream::wide_assign as *const ()) },
+    Export { name: "??4?$basic_ostream@_WU?$char_traits@_W@std@@@std@@IEAAAEAV01@$$QEAV01@@Z", ptr: Ptr(msvcp140::ostream::wide_assign as *const ()) },
+    Export { name: "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@O@Z", ptr: Ptr(msvcp140::ostream::CHAR_LONG_DOUBLE) },
+    Export { name: "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@P6AAEAV?$basic_ios@DU?$char_traits@D@std@@@1@AEAV21@@Z@Z", ptr: Ptr(msvcp140::ostream::IOS_MANIP as *const ()) },
+    Export { name: "??6?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV01@PEAV?$basic_streambuf@DU?$char_traits@D@std@@@1@@Z", ptr: Ptr(msvcp140::ostream::char_transfer as *const ()) },
+    Export { name: "??6?$basic_ostream@GU?$char_traits@G@std@@@std@@QEAAAEAV01@F@Z", ptr: Ptr(msvcp140::ostream::short_i16 as *const ()) },
+    Export { name: "??6?$basic_ostream@GU?$char_traits@G@std@@@std@@QEAAAEAV01@G@Z", ptr: Ptr(msvcp140::ostream::short_u16 as *const ()) },
+    Export { name: "??6?$basic_ostream@GU?$char_traits@G@std@@@std@@QEAAAEAV01@H@Z", ptr: Ptr(msvcp140::ostream::short_i32 as *const ()) },
+    Export { name: "??6?$basic_ostream@GU?$char_traits@G@std@@@std@@QEAAAEAV01@I@Z", ptr: Ptr(msvcp140::ostream::short_u32 as *const ()) },
+    Export { name: "??6?$basic_ostream@GU?$char_traits@G@std@@@std@@QEAAAEAV01@J@Z", ptr: Ptr(msvcp140::ostream::short_i32 as *const ()) },
+    Export { name: "??6?$basic_ostream@GU?$char_traits@G@std@@@std@@QEAAAEAV01@K@Z", ptr: Ptr(msvcp140::ostream::short_u32 as *const ()) },
+    Export { name: "??6?$basic_ostream@GU?$char_traits@G@std@@@std@@QEAAAEAV01@M@Z", ptr: Ptr(msvcp140::ostream::SHORT_F32) },
+    Export { name: "??6?$basic_ostream@GU?$char_traits@G@std@@@std@@QEAAAEAV01@N@Z", ptr: Ptr(msvcp140::ostream::SHORT_F64) },
+    Export { name: "??6?$basic_ostream@GU?$char_traits@G@std@@@std@@QEAAAEAV01@O@Z", ptr: Ptr(msvcp140::ostream::SHORT_LONG_DOUBLE) },
+    Export { name: "??6?$basic_ostream@GU?$char_traits@G@std@@@std@@QEAAAEAV01@P6AAEAV01@AEAV01@@Z@Z", ptr: Ptr(msvcp140::ostream::stream_manip as *const ()) },
+    Export { name: "??6?$basic_ostream@GU?$char_traits@G@std@@@std@@QEAAAEAV01@P6AAEAV?$basic_ios@GU?$char_traits@G@std@@@1@AEAV21@@Z@Z", ptr: Ptr(msvcp140::ostream::IOS_MANIP as *const ()) },
+    Export { name: "??6?$basic_ostream@GU?$char_traits@G@std@@@std@@QEAAAEAV01@P6AAEAVios_base@1@AEAV21@@Z@Z", ptr: Ptr(msvcp140::ostream::IOS_MANIP as *const ()) },
+    Export { name: "??6?$basic_ostream@GU?$char_traits@G@std@@@std@@QEAAAEAV01@PEAV?$basic_streambuf@GU?$char_traits@G@std@@@1@@Z", ptr: Ptr(msvcp140::ostream::wide_transfer as *const ()) },
+    Export { name: "??6?$basic_ostream@GU?$char_traits@G@std@@@std@@QEAAAEAV01@PEBX@Z", ptr: Ptr(msvcp140::ostream::short_ptr as *const ()) },
+    Export { name: "??6?$basic_ostream@GU?$char_traits@G@std@@@std@@QEAAAEAV01@_J@Z", ptr: Ptr(msvcp140::ostream::short_i64 as *const ()) },
+    Export { name: "??6?$basic_ostream@GU?$char_traits@G@std@@@std@@QEAAAEAV01@_K@Z", ptr: Ptr(msvcp140::ostream::short_u64 as *const ()) },
+    Export { name: "??6?$basic_ostream@GU?$char_traits@G@std@@@std@@QEAAAEAV01@_N@Z", ptr: Ptr(msvcp140::ostream::short_bool as *const ()) },
+    Export { name: "??6?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV01@F@Z", ptr: Ptr(msvcp140::ostream::wide_i16 as *const ()) },
+    Export { name: "??6?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV01@G@Z", ptr: Ptr(msvcp140::ostream::wide_u16 as *const ()) },
+    Export { name: "??6?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV01@H@Z", ptr: Ptr(msvcp140::ostream::wide_i32 as *const ()) },
+    Export { name: "??6?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV01@J@Z", ptr: Ptr(msvcp140::ostream::wide_i32 as *const ()) },
+    Export { name: "??6?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV01@K@Z", ptr: Ptr(msvcp140::ostream::wide_u32 as *const ()) },
+    Export { name: "??6?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV01@M@Z", ptr: Ptr(msvcp140::ostream::WIDE_F32) },
+    Export { name: "??6?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV01@N@Z", ptr: Ptr(msvcp140::ostream::WIDE_F64) },
+    Export { name: "??6?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV01@O@Z", ptr: Ptr(msvcp140::ostream::WIDE_LONG_DOUBLE) },
+    Export { name: "??6?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV01@P6AAEAV01@AEAV01@@Z@Z", ptr: Ptr(msvcp140::ostream::stream_manip as *const ()) },
+    Export { name: "??6?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV01@P6AAEAV?$basic_ios@_WU?$char_traits@_W@std@@@1@AEAV21@@Z@Z", ptr: Ptr(msvcp140::ostream::IOS_MANIP as *const ()) },
+    Export { name: "??6?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV01@PEAV?$basic_streambuf@_WU?$char_traits@_W@std@@@1@@Z", ptr: Ptr(msvcp140::ostream::wide_transfer as *const ()) },
+    Export { name: "??6?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV01@PEBX@Z", ptr: Ptr(msvcp140::ostream::wide_ptr as *const ()) },
+    Export { name: "??6?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV01@_J@Z", ptr: Ptr(msvcp140::ostream::wide_i64 as *const ()) },
+    Export { name: "??6?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV01@_K@Z", ptr: Ptr(msvcp140::ostream::wide_u64 as *const ()) },
+    Export { name: "??6?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV01@_N@Z", ptr: Ptr(msvcp140::ostream::wide_bool as *const ()) },
+    Export { name: "??_7?$basic_ostream@DU?$char_traits@D@std@@@std@@6B@", ptr: Ptr(msvcp140::ostream::CHAR_VTABLE.cast()) },
+    Export { name: "??_7?$basic_ostream@GU?$char_traits@G@std@@@std@@6B@", ptr: Ptr(msvcp140::ostream::SHORT_VTABLE.cast()) },
+    Export { name: "??_7?$basic_ostream@_WU?$char_traits@_W@std@@@std@@6B@", ptr: Ptr(msvcp140::ostream::WIDE_VTABLE.cast()) },
+    Export { name: "??_8?$basic_ostream@DU?$char_traits@D@std@@@std@@7B@", ptr: Ptr(msvcp140::ostream::CHAR_VBTABLE.as_ptr().cast()) },
+    Export { name: "??_8?$basic_ostream@GU?$char_traits@G@std@@@std@@7B@", ptr: Ptr(msvcp140::ostream::SHORT_VBTABLE.as_ptr().cast()) },
+    Export { name: "??_8?$basic_ostream@_WU?$char_traits@_W@std@@@std@@7B@", ptr: Ptr(msvcp140::ostream::WIDE_VBTABLE.as_ptr().cast()) },
+    Export { name: "??_D?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAXXZ", ptr: Ptr(msvcp140::ostream::vbase_dtor as *const ()) },
+    Export { name: "??_D?$basic_ostream@GU?$char_traits@G@std@@@std@@QEAAXXZ", ptr: Ptr(msvcp140::ostream::vbase_dtor as *const ()) },
+    Export { name: "??_D?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAAXXZ", ptr: Ptr(msvcp140::ostream::vbase_dtor as *const ()) },
+    Export { name: "?_Osfx@?$basic_ostream@GU?$char_traits@G@std@@@std@@QEAAXXZ", ptr: Ptr(msvcp140::ostream::osfx as *const ()) },
+    Export { name: "?flush@?$basic_ostream@GU?$char_traits@G@std@@@std@@QEAAAEAV12@XZ", ptr: Ptr(msvcp140::ostream::flush as *const ()) },
+    Export { name: "?opfx@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAA_NXZ", ptr: Ptr(msvcp140::ostream::opfx as *const ()) },
+    Export { name: "?opfx@?$basic_ostream@GU?$char_traits@G@std@@@std@@QEAA_NXZ", ptr: Ptr(msvcp140::ostream::opfx as *const ()) },
+    Export { name: "?opfx@?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAA_NXZ", ptr: Ptr(msvcp140::ostream::opfx as *const ()) },
+    Export { name: "?osfx@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAXXZ", ptr: Ptr(msvcp140::ostream::osfx as *const ()) },
+    Export { name: "?osfx@?$basic_ostream@GU?$char_traits@G@std@@@std@@QEAAXXZ", ptr: Ptr(msvcp140::ostream::osfx as *const ()) },
+    Export { name: "?osfx@?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAAXXZ", ptr: Ptr(msvcp140::ostream::osfx as *const ()) },
+    Export { name: "?put@?$basic_ostream@GU?$char_traits@G@std@@@std@@QEAAAEAV12@G@Z", ptr: Ptr(msvcp140::ostream::wide_put as *const ()) },
+    Export { name: "?put@?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV12@_W@Z", ptr: Ptr(msvcp140::ostream::wide_put as *const ()) },
+    Export { name: "?seekp@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@V?$fpos@U_Mbstatet@@@2@@Z", ptr: Ptr(msvcp140::ostream::seekpos as *const ()) },
+    Export { name: "?seekp@?$basic_ostream@DU?$char_traits@D@std@@@std@@QEAAAEAV12@_JH@Z", ptr: Ptr(msvcp140::ostream::seekoff as *const ()) },
+    Export { name: "?seekp@?$basic_ostream@GU?$char_traits@G@std@@@std@@QEAAAEAV12@V?$fpos@U_Mbstatet@@@2@@Z", ptr: Ptr(msvcp140::ostream::seekpos as *const ()) },
+    Export { name: "?seekp@?$basic_ostream@GU?$char_traits@G@std@@@std@@QEAAAEAV12@_JH@Z", ptr: Ptr(msvcp140::ostream::seekoff as *const ()) },
+    Export { name: "?seekp@?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV12@V?$fpos@U_Mbstatet@@@2@@Z", ptr: Ptr(msvcp140::ostream::seekpos as *const ()) },
+    Export { name: "?seekp@?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV12@_JH@Z", ptr: Ptr(msvcp140::ostream::seekoff as *const ()) },
+    Export { name: "?swap@?$basic_ostream@DU?$char_traits@D@std@@@std@@IEAAXAEAV12@@Z", ptr: Ptr(msvcp140::ostream::char_swap as *const ()) },
+    Export { name: "?swap@?$basic_ostream@GU?$char_traits@G@std@@@std@@IEAAXAEAV12@@Z", ptr: Ptr(msvcp140::ostream::wide_swap as *const ()) },
+    Export { name: "?swap@?$basic_ostream@_WU?$char_traits@_W@std@@@std@@IEAAXAEAV12@@Z", ptr: Ptr(msvcp140::ostream::wide_swap as *const ()) },
+    Export { name: "?tellp@?$basic_ostream@GU?$char_traits@G@std@@@std@@QEAA?AV?$fpos@U_Mbstatet@@@2@XZ", ptr: Ptr(msvcp140::ostream::tellp as *const ()) },
+    Export { name: "?tellp@?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAA?AV?$fpos@U_Mbstatet@@@2@XZ", ptr: Ptr(msvcp140::ostream::tellp as *const ()) },
+    Export { name: "?write@?$basic_ostream@GU?$char_traits@G@std@@@std@@QEAAAEAV12@PEBG_J@Z", ptr: Ptr(msvcp140::ostream::wide_write as *const ()) },
+    Export { name: "?write@?$basic_ostream@_WU?$char_traits@_W@std@@@std@@QEAAAEAV12@PEB_W_J@Z", ptr: Ptr(msvcp140::ostream::wide_write as *const ()) },
+
+    // Numeric output facets
+    Export { name: "??0?$num_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@QEAA@AEBV_Locinfo@1@_K@Z", ptr: Ptr(msvcp140::num_put::narrow::ctor_locinfo as *const ()) },
+    Export { name: "??0?$num_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@QEAA@_K@Z", ptr: Ptr(msvcp140::num_put::narrow::ctor_refs as *const ()) },
+    Export { name: "??0?$num_put@GV?$ostreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@QEAA@AEBV_Locinfo@1@_K@Z", ptr: Ptr(msvcp140::num_put::short::ctor_locinfo as *const ()) },
+    Export { name: "??0?$num_put@GV?$ostreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@QEAA@_K@Z", ptr: Ptr(msvcp140::num_put::short::ctor_refs as *const ()) },
+    Export { name: "??0?$num_put@_WV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@QEAA@AEBV_Locinfo@1@_K@Z", ptr: Ptr(msvcp140::num_put::wide::ctor_locinfo as *const ()) },
+    Export { name: "??0?$num_put@_WV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@QEAA@_K@Z", ptr: Ptr(msvcp140::num_put::wide::ctor_refs as *const ()) },
+    Export { name: "??1?$num_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@MEAA@XZ", ptr: Ptr(msvcp140::facet_dtor as *const ()) },
+    Export { name: "??1?$num_put@GV?$ostreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@MEAA@XZ", ptr: Ptr(msvcp140::facet_dtor as *const ()) },
+    Export { name: "??1?$num_put@_WV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@MEAA@XZ", ptr: Ptr(msvcp140::facet_dtor as *const ()) },
+    Export { name: "??_7?$num_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@6B@", ptr: Ptr(msvcp140::num_put::narrow::TABLE.slots.as_ptr() as *const ()) },
+    Export { name: "??_7?$num_put@GV?$ostreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@6B@", ptr: Ptr(msvcp140::num_put::short::TABLE.slots.as_ptr() as *const ()) },
+    Export { name: "??_7?$num_put@_WV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@6B@", ptr: Ptr(msvcp140::num_put::wide::TABLE.slots.as_ptr() as *const ()) },
+    Export { name: "??_F?$num_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@QEAAXXZ", ptr: Ptr(msvcp140::num_put::narrow::ctor as *const ()) },
+    Export { name: "??_F?$num_put@GV?$ostreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@QEAAXXZ", ptr: Ptr(msvcp140::num_put::short::ctor as *const ()) },
+    Export { name: "??_F?$num_put@_WV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@QEAAXXZ", ptr: Ptr(msvcp140::num_put::wide::ctor as *const ()) },
+    Export { name: "?_Ffmt@?$num_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@AEBAPEADPEADDH@Z", ptr: Ptr(msvcp140::num_put::ffmt::<false> as *const ()) },
+    Export { name: "?_Ffmt@?$num_put@GV?$ostreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@AEBAPEADPEADDH@Z", ptr: Ptr(msvcp140::num_put::ffmt::<false> as *const ()) },
+    Export { name: "?_Ffmt@?$num_put@_WV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@AEBAPEADPEADDH@Z", ptr: Ptr(msvcp140::num_put::ffmt::<false> as *const ()) },
+    Export { name: "?_Fput@?$num_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@AEBA?AV?$ostreambuf_iterator@DU?$char_traits@D@std@@@2@V32@AEAVios_base@2@DPEBD_K@Z", ptr: Ptr(msvcp140::num_put::fput::<0> as *const ()) },
+    Export { name: "?_Fput@?$num_put@GV?$ostreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@AEBA?AV?$ostreambuf_iterator@GU?$char_traits@G@std@@@2@V32@AEAVios_base@2@GPEBD_K@Z", ptr: Ptr(msvcp140::num_put::fput::<2> as *const ()) },
+    Export { name: "?_Fput@?$num_put@_WV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@AEBA?AV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@2@V32@AEAVios_base@2@_WPEBD_K@Z", ptr: Ptr(msvcp140::num_put::fput::<1> as *const ()) },
+    Export { name: "?_Getcat@?$num_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z", ptr: Ptr(msvcp140::num_put::char_getcat as *const ()) },
+    Export { name: "?_Getcat@?$num_put@GV?$ostreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z", ptr: Ptr(msvcp140::num_put::short_getcat as *const ()) },
+    Export { name: "?_Getcat@?$num_put@_WV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z", ptr: Ptr(msvcp140::num_put::wide_getcat as *const ()) },
+    Export { name: "?_Ifmt@?$num_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@AEBAPEADPEADPEBDH@Z", ptr: Ptr(msvcp140::num_put::ifmt as *const ()) },
+    Export { name: "?_Ifmt@?$num_put@GV?$ostreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@AEBAPEADPEADPEBDH@Z", ptr: Ptr(msvcp140::num_put::ifmt as *const ()) },
+    Export { name: "?_Ifmt@?$num_put@_WV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@AEBAPEADPEADPEBDH@Z", ptr: Ptr(msvcp140::num_put::ifmt as *const ()) },
+    Export { name: "?_Init@?$num_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@IEAAXAEBV_Locinfo@2@@Z", ptr: Ptr(msvcp140::numeric::init as *const ()) },
+    Export { name: "?_Init@?$num_put@GV?$ostreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@IEAAXAEBV_Locinfo@2@@Z", ptr: Ptr(msvcp140::numeric::init as *const ()) },
+    Export { name: "?_Init@?$num_put@_WV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@IEAAXAEBV_Locinfo@2@@Z", ptr: Ptr(msvcp140::numeric::init as *const ()) },
+    Export { name: "?_Iput@?$num_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@AEBA?AV?$ostreambuf_iterator@DU?$char_traits@D@std@@@2@V32@AEAVios_base@2@DPEAD_K@Z", ptr: Ptr(msvcp140::num_put::narrow::iput as *const ()) },
+    Export { name: "?_Iput@?$num_put@GV?$ostreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@AEBA?AV?$ostreambuf_iterator@GU?$char_traits@G@std@@@2@V32@AEAVios_base@2@GPEAD_K@Z", ptr: Ptr(msvcp140::num_put::short::iput as *const ()) },
+    Export { name: "?_Iput@?$num_put@_WV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@AEBA?AV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@2@V32@AEAVios_base@2@_WPEAD_K@Z", ptr: Ptr(msvcp140::num_put::wide::iput as *const ()) },
+    Export { name: "?_Put@?$num_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@AEBA?AV?$ostreambuf_iterator@DU?$char_traits@D@std@@@2@V32@PEBD_K@Z", ptr: Ptr(msvcp140::num_put::put_text::<false> as *const ()) },
+    Export { name: "?_Put@?$num_put@GV?$ostreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@AEBA?AV?$ostreambuf_iterator@GU?$char_traits@G@std@@@2@V32@PEBG_K@Z", ptr: Ptr(msvcp140::num_put::put_text::<true> as *const ()) },
+    Export { name: "?_Put@?$num_put@_WV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@AEBA?AV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@2@V32@PEB_W_K@Z", ptr: Ptr(msvcp140::num_put::put_text::<true> as *const ()) },
+    Export { name: "?_Rep@?$num_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@AEBA?AV?$ostreambuf_iterator@DU?$char_traits@D@std@@@2@V32@D_K@Z", ptr: Ptr(msvcp140::num_put::rep::<false> as *const ()) },
+    Export { name: "?_Rep@?$num_put@GV?$ostreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@AEBA?AV?$ostreambuf_iterator@GU?$char_traits@G@std@@@2@V32@G_K@Z", ptr: Ptr(msvcp140::num_put::rep::<true> as *const ()) },
+    Export { name: "?_Rep@?$num_put@_WV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@AEBA?AV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@2@V32@_W_K@Z", ptr: Ptr(msvcp140::num_put::rep::<true> as *const ()) },
+    Export { name: "?do_put@?$num_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@MEBA?AV?$ostreambuf_iterator@DU?$char_traits@D@std@@@2@V32@AEAVios_base@2@DJ@Z", ptr: Ptr(msvcp140::num_put::narrow::do_put::<9> as *const ()) },
+    Export { name: "?do_put@?$num_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@MEBA?AV?$ostreambuf_iterator@DU?$char_traits@D@std@@@2@V32@AEAVios_base@2@DK@Z", ptr: Ptr(msvcp140::num_put::narrow::do_put::<8> as *const ()) },
+    Export { name: "?do_put@?$num_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@MEBA?AV?$ostreambuf_iterator@DU?$char_traits@D@std@@@2@V32@AEAVios_base@2@DN@Z", ptr: Ptr(msvcp140::num_put::narrow::do_put::<5> as *const ()) },
+    Export { name: "?do_put@?$num_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@MEBA?AV?$ostreambuf_iterator@DU?$char_traits@D@std@@@2@V32@AEAVios_base@2@DO@Z", ptr: Ptr(msvcp140::num_put::narrow::do_put::<4> as *const ()) },
+    Export { name: "?do_put@?$num_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@MEBA?AV?$ostreambuf_iterator@DU?$char_traits@D@std@@@2@V32@AEAVios_base@2@DPEBX@Z", ptr: Ptr(msvcp140::num_put::narrow::do_put::<3> as *const ()) },
+    Export { name: "?do_put@?$num_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@MEBA?AV?$ostreambuf_iterator@DU?$char_traits@D@std@@@2@V32@AEAVios_base@2@D_J@Z", ptr: Ptr(msvcp140::num_put::narrow::do_put::<7> as *const ()) },
+    Export { name: "?do_put@?$num_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@MEBA?AV?$ostreambuf_iterator@DU?$char_traits@D@std@@@2@V32@AEAVios_base@2@D_K@Z", ptr: Ptr(msvcp140::num_put::narrow::do_put::<6> as *const ()) },
+    Export { name: "?do_put@?$num_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@MEBA?AV?$ostreambuf_iterator@DU?$char_traits@D@std@@@2@V32@AEAVios_base@2@D_N@Z", ptr: Ptr(msvcp140::num_put::narrow::do_put::<10> as *const ()) },
+    Export { name: "?do_put@?$num_put@GV?$ostreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@MEBA?AV?$ostreambuf_iterator@GU?$char_traits@G@std@@@2@V32@AEAVios_base@2@GJ@Z", ptr: Ptr(msvcp140::num_put::short::do_put::<9> as *const ()) },
+    Export { name: "?do_put@?$num_put@GV?$ostreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@MEBA?AV?$ostreambuf_iterator@GU?$char_traits@G@std@@@2@V32@AEAVios_base@2@GK@Z", ptr: Ptr(msvcp140::num_put::short::do_put::<8> as *const ()) },
+    Export { name: "?do_put@?$num_put@GV?$ostreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@MEBA?AV?$ostreambuf_iterator@GU?$char_traits@G@std@@@2@V32@AEAVios_base@2@GN@Z", ptr: Ptr(msvcp140::num_put::short::do_put::<5> as *const ()) },
+    Export { name: "?do_put@?$num_put@GV?$ostreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@MEBA?AV?$ostreambuf_iterator@GU?$char_traits@G@std@@@2@V32@AEAVios_base@2@GO@Z", ptr: Ptr(msvcp140::num_put::short::do_put::<4> as *const ()) },
+    Export { name: "?do_put@?$num_put@GV?$ostreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@MEBA?AV?$ostreambuf_iterator@GU?$char_traits@G@std@@@2@V32@AEAVios_base@2@GPEBX@Z", ptr: Ptr(msvcp140::num_put::short::do_put::<3> as *const ()) },
+    Export { name: "?do_put@?$num_put@GV?$ostreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@MEBA?AV?$ostreambuf_iterator@GU?$char_traits@G@std@@@2@V32@AEAVios_base@2@G_J@Z", ptr: Ptr(msvcp140::num_put::short::do_put::<7> as *const ()) },
+    Export { name: "?do_put@?$num_put@GV?$ostreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@MEBA?AV?$ostreambuf_iterator@GU?$char_traits@G@std@@@2@V32@AEAVios_base@2@G_K@Z", ptr: Ptr(msvcp140::num_put::short::do_put::<6> as *const ()) },
+    Export { name: "?do_put@?$num_put@GV?$ostreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@MEBA?AV?$ostreambuf_iterator@GU?$char_traits@G@std@@@2@V32@AEAVios_base@2@G_N@Z", ptr: Ptr(msvcp140::num_put::short::do_put::<10> as *const ()) },
+    Export { name: "?do_put@?$num_put@_WV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@MEBA?AV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@2@V32@AEAVios_base@2@_WJ@Z", ptr: Ptr(msvcp140::num_put::wide::do_put::<9> as *const ()) },
+    Export { name: "?do_put@?$num_put@_WV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@MEBA?AV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@2@V32@AEAVios_base@2@_WK@Z", ptr: Ptr(msvcp140::num_put::wide::do_put::<8> as *const ()) },
+    Export { name: "?do_put@?$num_put@_WV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@MEBA?AV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@2@V32@AEAVios_base@2@_WN@Z", ptr: Ptr(msvcp140::num_put::wide::do_put::<5> as *const ()) },
+    Export { name: "?do_put@?$num_put@_WV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@MEBA?AV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@2@V32@AEAVios_base@2@_WO@Z", ptr: Ptr(msvcp140::num_put::wide::do_put::<4> as *const ()) },
+    Export { name: "?do_put@?$num_put@_WV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@MEBA?AV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@2@V32@AEAVios_base@2@_WPEBX@Z", ptr: Ptr(msvcp140::num_put::wide::do_put::<3> as *const ()) },
+    Export { name: "?do_put@?$num_put@_WV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@MEBA?AV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@2@V32@AEAVios_base@2@_W_J@Z", ptr: Ptr(msvcp140::num_put::wide::do_put::<7> as *const ()) },
+    Export { name: "?do_put@?$num_put@_WV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@MEBA?AV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@2@V32@AEAVios_base@2@_W_K@Z", ptr: Ptr(msvcp140::num_put::wide::do_put::<6> as *const ()) },
+    Export { name: "?do_put@?$num_put@_WV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@MEBA?AV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@2@V32@AEAVios_base@2@_W_N@Z", ptr: Ptr(msvcp140::num_put::wide::do_put::<10> as *const ()) },
+    Export { name: "?put@?$num_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@QEBA?AV?$ostreambuf_iterator@DU?$char_traits@D@std@@@2@V32@AEAVios_base@2@DJ@Z", ptr: Ptr(msvcp140::num_put::put::<9> as *const ()) },
+    Export { name: "?put@?$num_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@QEBA?AV?$ostreambuf_iterator@DU?$char_traits@D@std@@@2@V32@AEAVios_base@2@DK@Z", ptr: Ptr(msvcp140::num_put::put::<8> as *const ()) },
+    Export { name: "?put@?$num_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@QEBA?AV?$ostreambuf_iterator@DU?$char_traits@D@std@@@2@V32@AEAVios_base@2@DN@Z", ptr: Ptr(msvcp140::num_put::put::<5> as *const ()) },
+    Export { name: "?put@?$num_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@QEBA?AV?$ostreambuf_iterator@DU?$char_traits@D@std@@@2@V32@AEAVios_base@2@DO@Z", ptr: Ptr(msvcp140::num_put::put::<4> as *const ()) },
+    Export { name: "?put@?$num_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@QEBA?AV?$ostreambuf_iterator@DU?$char_traits@D@std@@@2@V32@AEAVios_base@2@DPEBX@Z", ptr: Ptr(msvcp140::num_put::put::<3> as *const ()) },
+    Export { name: "?put@?$num_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@QEBA?AV?$ostreambuf_iterator@DU?$char_traits@D@std@@@2@V32@AEAVios_base@2@D_J@Z", ptr: Ptr(msvcp140::num_put::put::<7> as *const ()) },
+    Export { name: "?put@?$num_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@QEBA?AV?$ostreambuf_iterator@DU?$char_traits@D@std@@@2@V32@AEAVios_base@2@D_K@Z", ptr: Ptr(msvcp140::num_put::put::<6> as *const ()) },
+    Export { name: "?put@?$num_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@QEBA?AV?$ostreambuf_iterator@DU?$char_traits@D@std@@@2@V32@AEAVios_base@2@D_N@Z", ptr: Ptr(msvcp140::num_put::put::<10> as *const ()) },
+    Export { name: "?put@?$num_put@GV?$ostreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@QEBA?AV?$ostreambuf_iterator@GU?$char_traits@G@std@@@2@V32@AEAVios_base@2@GJ@Z", ptr: Ptr(msvcp140::num_put::put::<9> as *const ()) },
+    Export { name: "?put@?$num_put@GV?$ostreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@QEBA?AV?$ostreambuf_iterator@GU?$char_traits@G@std@@@2@V32@AEAVios_base@2@GK@Z", ptr: Ptr(msvcp140::num_put::put::<8> as *const ()) },
+    Export { name: "?put@?$num_put@GV?$ostreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@QEBA?AV?$ostreambuf_iterator@GU?$char_traits@G@std@@@2@V32@AEAVios_base@2@GN@Z", ptr: Ptr(msvcp140::num_put::put::<5> as *const ()) },
+    Export { name: "?put@?$num_put@GV?$ostreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@QEBA?AV?$ostreambuf_iterator@GU?$char_traits@G@std@@@2@V32@AEAVios_base@2@GO@Z", ptr: Ptr(msvcp140::num_put::put::<4> as *const ()) },
+    Export { name: "?put@?$num_put@GV?$ostreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@QEBA?AV?$ostreambuf_iterator@GU?$char_traits@G@std@@@2@V32@AEAVios_base@2@GPEBX@Z", ptr: Ptr(msvcp140::num_put::put::<3> as *const ()) },
+    Export { name: "?put@?$num_put@GV?$ostreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@QEBA?AV?$ostreambuf_iterator@GU?$char_traits@G@std@@@2@V32@AEAVios_base@2@G_J@Z", ptr: Ptr(msvcp140::num_put::put::<7> as *const ()) },
+    Export { name: "?put@?$num_put@GV?$ostreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@QEBA?AV?$ostreambuf_iterator@GU?$char_traits@G@std@@@2@V32@AEAVios_base@2@G_K@Z", ptr: Ptr(msvcp140::num_put::put::<6> as *const ()) },
+    Export { name: "?put@?$num_put@GV?$ostreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@QEBA?AV?$ostreambuf_iterator@GU?$char_traits@G@std@@@2@V32@AEAVios_base@2@G_N@Z", ptr: Ptr(msvcp140::num_put::put::<10> as *const ()) },
+    Export { name: "?put@?$num_put@_WV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@QEBA?AV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@2@V32@AEAVios_base@2@_WJ@Z", ptr: Ptr(msvcp140::num_put::put::<9> as *const ()) },
+    Export { name: "?put@?$num_put@_WV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@QEBA?AV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@2@V32@AEAVios_base@2@_WK@Z", ptr: Ptr(msvcp140::num_put::put::<8> as *const ()) },
+    Export { name: "?put@?$num_put@_WV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@QEBA?AV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@2@V32@AEAVios_base@2@_WN@Z", ptr: Ptr(msvcp140::num_put::put::<5> as *const ()) },
+    Export { name: "?put@?$num_put@_WV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@QEBA?AV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@2@V32@AEAVios_base@2@_WO@Z", ptr: Ptr(msvcp140::num_put::put::<4> as *const ()) },
+    Export { name: "?put@?$num_put@_WV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@QEBA?AV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@2@V32@AEAVios_base@2@_WPEBX@Z", ptr: Ptr(msvcp140::num_put::put::<3> as *const ()) },
+    Export { name: "?put@?$num_put@_WV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@QEBA?AV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@2@V32@AEAVios_base@2@_W_J@Z", ptr: Ptr(msvcp140::num_put::put::<7> as *const ()) },
+    Export { name: "?put@?$num_put@_WV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@QEBA?AV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@2@V32@AEAVios_base@2@_W_K@Z", ptr: Ptr(msvcp140::num_put::put::<6> as *const ()) },
+    Export { name: "?put@?$num_put@_WV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@QEBA?AV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@2@V32@AEAVios_base@2@_W_N@Z", ptr: Ptr(msvcp140::num_put::put::<10> as *const ()) },
+
+    // File stream opening
+    Export { name: "?_Fiopen@std@@YAPEAU_iobuf@@PEBGHH@Z", ptr: Ptr(msvcp140::fiopen::wide as *const ()) },
+
+    // Standard stream registration
+    Export { name: "?_Addstd@ios_base@std@@SAXPEAV12@@Z", ptr: Ptr(msvcp140::ios::add_std as *const ()) },
+
+    // Additional time parsing and ctype overloads
+    Export { name: "??$_Getvals@_W@?$time_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@IEAAX_WAEBV_Locinfo@1@@Z", ptr: Ptr(msvcp140::time_get::getvals_wide as *const ()) },
+    Export { name: "??$_Getvals@_W@?$time_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@IEAAX_WAEBV_Locinfo@1@@Z", ptr: Ptr(msvcp140::time_get::getvals_wide as *const ()) },
+    Export { name: "??$_Getvals@_W@?$time_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@IEAAX_WAEBV_Locinfo@1@@Z", ptr: Ptr(msvcp140::time_get::getvals_wide as *const ()) },
+    Export { name: "??0?$time_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@IEAA@PEBD_K@Z", ptr: Ptr(msvcp140::time_get::short::ctor_name as *const ()) },
+    Export { name: "??0?$time_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@QEAA@AEBV_Locinfo@1@_K@Z", ptr: Ptr(msvcp140::time_get::short::ctor_locinfo as *const ()) },
+    Export { name: "??0?$time_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@QEAA@_K@Z", ptr: Ptr(msvcp140::time_get::short::ctor_refs as *const ()) },
+    Export { name: "??1?$time_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@MEAA@XZ", ptr: Ptr(msvcp140::time_get::dtor as *const ()) },
+    Export { name: "??_7?$time_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@6B@", ptr: Ptr(msvcp140::time_get::short::VTABLE.slots.as_ptr() as *const ()) },
+    Export { name: "??_F?$time_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@QEAAXXZ", ptr: Ptr(msvcp140::time_get::short::ctor as *const ()) },
+    Export { name: "?_Getcat@?$time_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@SA_KPEAPEBVfacet@locale@2@PEBV42@@Z", ptr: Ptr(msvcp140::time_get::short_getcat as *const ()) },
+    Export { name: "?_Getfmt@?$time_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@IEBA?AV?$istreambuf_iterator@GU?$char_traits@G@std@@@2@V32@0AEAVios_base@2@AEAHPEAUtm@@PEBD@Z", ptr: Ptr(msvcp140::time_get::short::getfmt as *const ()) },
+    Export { name: "?_Getint@?$time_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@AEBAHAEAV?$istreambuf_iterator@DU?$char_traits@D@std@@@2@0HHAEAHAEBV?$ctype@D@2@@Z", ptr: Ptr(msvcp140::time_get::narrow::getint as *const ()) },
+    Export { name: "?_Getint@?$time_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@AEBAHAEAV?$istreambuf_iterator@GU?$char_traits@G@std@@@2@0HHAEAHAEBV?$ctype@G@2@@Z", ptr: Ptr(msvcp140::time_get::short::getint as *const ()) },
+    Export { name: "?_Getint@?$time_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@AEBAHAEAV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@2@0HHAEAHAEBV?$ctype@_W@2@@Z", ptr: Ptr(msvcp140::time_get::wide::getint as *const ()) },
+    Export { name: "?_Init@?$time_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@IEAAXAEBV_Locinfo@2@@Z", ptr: Ptr(msvcp140::time_get::short::init as *const ()) },
+    Export { name: "?_Tidy@?$time_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@AEAAXXZ", ptr: Ptr(msvcp140::time_get::tidy as *const ()) },
+    Export { name: "?date_order@?$time_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@QEBA?AW4dateorder@time_base@2@XZ", ptr: Ptr(msvcp140::time_get::date_order as *const ()) },
+    Export { name: "?do_date_order@?$time_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@MEBA?AW4dateorder@time_base@2@XZ", ptr: Ptr(msvcp140::time_get::do_date_order as *const ()) },
+    Export { name: "?do_get@?$time_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@MEBA?AV?$istreambuf_iterator@GU?$char_traits@G@std@@@2@V32@0AEAVios_base@2@AEAHPEAUtm@@DD@Z", ptr: Ptr(msvcp140::time_get::short::do_get as *const ()) },
+    Export { name: "?do_get_date@?$time_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@MEBA?AV?$istreambuf_iterator@GU?$char_traits@G@std@@@2@V32@0AEAVios_base@2@AEAHPEAUtm@@@Z", ptr: Ptr(msvcp140::time_get::short::do_get_date as *const ()) },
+    Export { name: "?do_get_monthname@?$time_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@MEBA?AV?$istreambuf_iterator@GU?$char_traits@G@std@@@2@V32@0AEAVios_base@2@AEAHPEAUtm@@@Z", ptr: Ptr(msvcp140::time_get::short::do_get_monthname as *const ()) },
+    Export { name: "?do_get_time@?$time_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@MEBA?AV?$istreambuf_iterator@GU?$char_traits@G@std@@@2@V32@0AEAVios_base@2@AEAHPEAUtm@@@Z", ptr: Ptr(msvcp140::time_get::short::do_get_time as *const ()) },
+    Export { name: "?do_get_weekday@?$time_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@MEBA?AV?$istreambuf_iterator@GU?$char_traits@G@std@@@2@V32@0AEAVios_base@2@AEAHPEAUtm@@@Z", ptr: Ptr(msvcp140::time_get::short::do_get_weekday as *const ()) },
+    Export { name: "?do_get_year@?$time_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@MEBA?AV?$istreambuf_iterator@GU?$char_traits@G@std@@@2@V32@0AEAVios_base@2@AEAHPEAUtm@@@Z", ptr: Ptr(msvcp140::time_get::short::do_get_year as *const ()) },
+    Export { name: "?get@?$time_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@QEBA?AV?$istreambuf_iterator@GU?$char_traits@G@std@@@2@V32@0AEAVios_base@2@AEAHPEAUtm@@DD@Z", ptr: Ptr(msvcp140::time_get::short::get as *const ()) },
+    Export { name: "?get@?$time_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@QEBA?AV?$istreambuf_iterator@GU?$char_traits@G@std@@@2@V32@0AEAVios_base@2@AEAHPEAUtm@@PEBG4@Z", ptr: Ptr(msvcp140::time_get::short::get_fmt as *const ()) },
+    Export { name: "?get_date@?$time_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@QEBA?AV?$istreambuf_iterator@GU?$char_traits@G@std@@@2@V32@0AEAVios_base@2@AEAHPEAUtm@@@Z", ptr: Ptr(msvcp140::time_get::short::get_date as *const ()) },
+    Export { name: "?get_monthname@?$time_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@QEBA?AV?$istreambuf_iterator@GU?$char_traits@G@std@@@2@V32@0AEAVios_base@2@AEAHPEAUtm@@@Z", ptr: Ptr(msvcp140::time_get::short::get_monthname as *const ()) },
+    Export { name: "?get_time@?$time_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@QEBA?AV?$istreambuf_iterator@GU?$char_traits@G@std@@@2@V32@0AEAVios_base@2@AEAHPEAUtm@@@Z", ptr: Ptr(msvcp140::time_get::short::get_time as *const ()) },
+    Export { name: "?get_weekday@?$time_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@QEBA?AV?$istreambuf_iterator@GU?$char_traits@G@std@@@2@V32@0AEAVios_base@2@AEAHPEAUtm@@@Z", ptr: Ptr(msvcp140::time_get::short::get_weekday as *const ()) },
+    Export { name: "?get_year@?$time_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@QEBA?AV?$istreambuf_iterator@GU?$char_traits@G@std@@@2@V32@0AEAVios_base@2@AEAHPEAUtm@@@Z", ptr: Ptr(msvcp140::time_get::short::get_year as *const ()) },
+    Export { name: "?id@?$time_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@2V0locale@2@A", ptr: Ptr(&msvcp140::locale::ID_TIME_GET_G as *const _ as *const ()) },
+
+    // Locale family builders
+    Export { name: "?_Makeushloc@_Locimp@locale@std@@CAXAEBV_Locinfo@3@HPEAV123@PEBV23@@Z", ptr: Ptr(msvcp140::locale::make::make_one::<140, b'G'> as *const ()) },
+    Export { name: "?_Makewloc@_Locimp@locale@std@@CAXAEBV_Locinfo@3@HPEAV123@PEBV23@@Z", ptr: Ptr(msvcp140::locale::make::make_one::<140, b'W'> as *const ()) },
+    Export { name: "?_Makexloc@_Locimp@locale@std@@CAXAEBV_Locinfo@3@HPEAV123@PEBV23@@Z", ptr: Ptr(msvcp140::locale::make::make_one::<140, b'D'> as *const ()) },
+
+    // Standard stream objects and pointer cells
+    Export { name: "?_Ptr_cerr@std@@3PEAV?$basic_ostream@DU?$char_traits@D@std@@@1@EA", ptr: Ptr(msvcp140::standard::pointer(140, msvcp140::locale::Kind::Char, 2).cast()) },
+    Export { name: "?_Ptr_cin@std@@3PEAV?$basic_istream@DU?$char_traits@D@std@@@1@EA", ptr: Ptr(msvcp140::standard::pointer(140, msvcp140::locale::Kind::Char, 0).cast()) },
+    Export { name: "?_Ptr_clog@std@@3PEAV?$basic_ostream@DU?$char_traits@D@std@@@1@EA", ptr: Ptr(msvcp140::standard::pointer(140, msvcp140::locale::Kind::Char, 3).cast()) },
+    Export { name: "?_Ptr_cout@std@@3PEAV?$basic_ostream@DU?$char_traits@D@std@@@1@EA", ptr: Ptr(msvcp140::standard::pointer(140, msvcp140::locale::Kind::Char, 1).cast()) },
+    Export { name: "?_Ptr_wcerr@std@@3PEAV?$basic_ostream@GU?$char_traits@G@std@@@1@EA", ptr: Ptr(msvcp140::standard::pointer(140, msvcp140::locale::Kind::Short, 2).cast()) },
+    Export { name: "?_Ptr_wcerr@std@@3PEAV?$basic_ostream@_WU?$char_traits@_W@std@@@1@EA", ptr: Ptr(msvcp140::standard::pointer(140, msvcp140::locale::Kind::Wide, 2).cast()) },
+    Export { name: "?_Ptr_wcin@std@@3PEAV?$basic_istream@GU?$char_traits@G@std@@@1@EA", ptr: Ptr(msvcp140::standard::pointer(140, msvcp140::locale::Kind::Short, 0).cast()) },
+    Export { name: "?_Ptr_wcin@std@@3PEAV?$basic_istream@_WU?$char_traits@_W@std@@@1@EA", ptr: Ptr(msvcp140::standard::pointer(140, msvcp140::locale::Kind::Wide, 0).cast()) },
+    Export { name: "?_Ptr_wclog@std@@3PEAV?$basic_ostream@GU?$char_traits@G@std@@@1@EA", ptr: Ptr(msvcp140::standard::pointer(140, msvcp140::locale::Kind::Short, 3).cast()) },
+    Export { name: "?_Ptr_wclog@std@@3PEAV?$basic_ostream@_WU?$char_traits@_W@std@@@1@EA", ptr: Ptr(msvcp140::standard::pointer(140, msvcp140::locale::Kind::Wide, 3).cast()) },
+    Export { name: "?_Ptr_wcout@std@@3PEAV?$basic_ostream@GU?$char_traits@G@std@@@1@EA", ptr: Ptr(msvcp140::standard::pointer(140, msvcp140::locale::Kind::Short, 1).cast()) },
+    Export { name: "?_Ptr_wcout@std@@3PEAV?$basic_ostream@_WU?$char_traits@_W@std@@@1@EA", ptr: Ptr(msvcp140::standard::pointer(140, msvcp140::locale::Kind::Wide, 1).cast()) },
+
+    // PPL guest stack capture
+    Export { name: "?CaptureCallstack@platform@details@Concurrency@@YA_KPEAPEAX_K1@Z", ptr: Ptr(crate::msvcrt::capture::capture_callstack as *const ()) },
+
+    // Message catalog facets
+    Export { name: "?id@?$messages@D@std@@2V0locale@2@A", ptr: Ptr(&msvcp140::locale::ID_MESSAGES_D as *const _ as *const ()) },
+    Export { name: "?id@?$messages@G@std@@2V0locale@2@A", ptr: Ptr(&msvcp140::locale::ID_MESSAGES_G as *const _ as *const ()) },
+    Export { name: "?id@?$messages@_W@std@@2V0locale@2@A", ptr: Ptr(&msvcp140::locale::ID_MESSAGES_W as *const _ as *const ()) },
+
+    // Unhandled task exception reporting
+    Export { name: "?_ReportUnobservedException@details@Concurrency@@YAXXZ", ptr: Ptr(msvcp140::report_unobserved_exception as *const ()) },
+
+    // Locales and facets
+    Export { name: "??0?$_Yarn@D@std@@QEAA@AEBV01@@Z", ptr: Ptr(msvcp140::locale::yarn_char_copy as *const ()) },
+    Export { name: "??0?$_Yarn@D@std@@QEAA@PEBD@Z", ptr: Ptr(msvcp140::locale::yarn_char_from as *const ()) },
+    Export { name: "??0?$_Yarn@D@std@@QEAA@XZ", ptr: Ptr(msvcp140::locale::yarn_char_ctor as *const ()) },
+    Export { name: "??0?$_Yarn@G@std@@QEAA@AEBV01@@Z", ptr: Ptr(msvcp140::locale::yarn_wide_copy as *const ()) },
+    Export { name: "??0?$_Yarn@G@std@@QEAA@PEBG@Z", ptr: Ptr(msvcp140::locale::yarn_wide_from as *const ()) },
+    Export { name: "??0?$_Yarn@G@std@@QEAA@XZ", ptr: Ptr(msvcp140::locale::yarn_wide_ctor as *const ()) },
+    Export { name: "??0?$_Yarn@_W@std@@QEAA@AEBV01@@Z", ptr: Ptr(msvcp140::locale::yarn_wide_copy as *const ()) },
+    Export { name: "??0?$_Yarn@_W@std@@QEAA@PEB_W@Z", ptr: Ptr(msvcp140::locale::yarn_wide_from as *const ()) },
+    Export { name: "??0?$_Yarn@_W@std@@QEAA@XZ", ptr: Ptr(msvcp140::locale::yarn_wide_ctor as *const ()) },
+    Export { name: "??0_Facet_base@std@@QEAA@AEBV01@@Z", ptr: Ptr(msvcp140::locale::facet_base::copy::<true> as *const ()) },
+    Export { name: "??0_Facet_base@std@@QEAA@XZ", ptr: Ptr(msvcp140::locale::facet_base::ctor::<true> as *const ()) },
+    Export { name: "??0_Locimp@locale@std@@AEAA@AEBV012@@Z", ptr: Ptr(msvcp140::locale::locimp_copy as *const ()) },
+    Export { name: "??0_Locimp@locale@std@@AEAA@_N@Z", ptr: Ptr(msvcp140::locale::locimp_ctor as *const ()) },
+    Export { name: "??0_Timevec@std@@QEAA@AEBV01@@Z", ptr: Ptr(msvcp140::locale::timevec_copy as *const ()) },
+    Export { name: "??0_Timevec@std@@QEAA@PEAX@Z", ptr: Ptr(msvcp140::locale::timevec_from as *const ()) },
+    Export { name: "??0id@locale@std@@QEAA@_K@Z", ptr: Ptr(msvcp140::locale::id_from as *const ()) },
+    Export { name: "??1?$_Yarn@D@std@@QEAA@XZ", ptr: Ptr(msvcp140::locale::yarn_tidy as *const ()) },
+    Export { name: "??1?$_Yarn@G@std@@QEAA@XZ", ptr: Ptr(msvcp140::locale::yarn_tidy as *const ()) },
+    Export { name: "??1?$_Yarn@_W@std@@QEAA@XZ", ptr: Ptr(msvcp140::locale::yarn_tidy as *const ()) },
+    Export { name: "??1_Facet_base@std@@UEAA@XZ", ptr: Ptr(msvcp140::locale::facet_base::destroy as *const ()) },
+    Export { name: "??1_Locimp@locale@std@@MEAA@XZ", ptr: Ptr(msvcp140::locale::locimp_destroy as *const ()) },
+    Export { name: "??1_Timevec@std@@QEAA@XZ", ptr: Ptr(msvcp140::locale::timevec_dtor as *const ()) },
+    Export { name: "??4?$_Yarn@D@std@@QEAAAEAV01@AEBV01@@Z", ptr: Ptr(msvcp140::locale::yarn_char_assign as *const ()) },
+    Export { name: "??4?$_Yarn@G@std@@QEAAAEAV01@AEBV01@@Z", ptr: Ptr(msvcp140::locale::yarn_wide_assign as *const ()) },
+    Export { name: "??4?$_Yarn@G@std@@QEAAAEAV01@PEBG@Z", ptr: Ptr(msvcp140::locale::yarn_wide_set as *const ()) },
+    Export { name: "??4?$_Yarn@_W@std@@QEAAAEAV01@AEBV01@@Z", ptr: Ptr(msvcp140::locale::yarn_wide_assign as *const ()) },
+    Export { name: "??4?$_Yarn@_W@std@@QEAAAEAV01@PEB_W@Z", ptr: Ptr(msvcp140::locale::yarn_wide_set as *const ()) },
+    Export { name: "??4_Facet_base@std@@QEAAAEAV01@AEBV01@@Z", ptr: Ptr(msvcp140::locale::facet_base::assign as *const ()) },
+    Export { name: "??4_Timevec@std@@QEAAAEAV01@AEBV01@@Z", ptr: Ptr(msvcp140::locale::timevec_assign as *const ()) },
+    Export { name: "??_7_Facet_base@std@@6B@", ptr: Ptr(msvcp140::locale::facet_base::VC14.slots.as_ptr() as *const ()) },
+    Export { name: "??_7_Locimp@locale@std@@6B@", ptr: Ptr(msvcp140::locale::LOCIMP_TABLE.slots.as_ptr() as *const ()) },
+    Export { name: "??_7facet@locale@std@@6B@", ptr: Ptr(msvcp140::locale::FACET_TABLE.slots.as_ptr() as *const ()) },
+    Export { name: "??_F_Locinfo@std@@QEAAXXZ", ptr: Ptr(msvcp140::locale::locinfo_default as *const ()) },
+    Export { name: "??_F_Timevec@std@@QEAAXXZ", ptr: Ptr(msvcp140::locale::timevec_ctor as *const ()) },
+    Export { name: "??_Ffacet@locale@std@@QEAAXXZ", ptr: Ptr(msvcp140::locale::facet_default as *const ()) },
+    Export { name: "??_Fid@locale@std@@QEAAXXZ", ptr: Ptr(msvcp140::locale::id_default as *const ()) },
+    Export { name: "?_Addcats@_Locinfo@std@@QEAAAEAV12@HPEBD@Z", ptr: Ptr(msvcp140::locale::locinfo_addcats as *const ()) },
+    Export { name: "?_C_str@?$_Yarn@D@std@@QEBAPEBDXZ", ptr: Ptr(msvcp140::locale::yarn_char_str as *const ()) },
+    Export { name: "?_C_str@?$_Yarn@G@std@@QEBAPEBGXZ", ptr: Ptr(msvcp140::locale::yarn_wide_str as *const ()) },
+    Export { name: "?_C_str@?$_Yarn@_W@std@@QEBAPEB_WXZ", ptr: Ptr(msvcp140::locale::yarn_wide_str as *const ()) },
+    Export { name: "?_Clocptr@_Locimp@locale@std@@0PEAV123@EA", ptr: Ptr(&msvcp140::locale::CLASSIC.imp as *const _ as *const ()) },
+    Export { name: "?_Empty@?$_Yarn@D@std@@QEBA_NXZ", ptr: Ptr(msvcp140::locale::yarn_empty as *const ()) },
+    Export { name: "?_Empty@?$_Yarn@G@std@@QEBA_NXZ", ptr: Ptr(msvcp140::locale::yarn_empty as *const ()) },
+    Export { name: "?_Empty@?$_Yarn@_W@std@@QEBA_NXZ", ptr: Ptr(msvcp140::locale::yarn_empty as *const ()) },
+    Export { name: "?_Getcat@facet@locale@std@@SA_KPEAPEBV123@PEBV23@@Z", ptr: Ptr(msvcp140::locale::facet_getcat as *const ()) },
+    Export { name: "?_Getctype@_Locinfo@std@@QEBA?AU_Ctypevec@@XZ", ptr: Ptr(msvcp140::locale::locinfo_getctype as *const ()) },
+    Export { name: "?_Getdateorder@_Locinfo@std@@QEBAHXZ", ptr: Ptr(msvcp140::locale::locinfo_dateorder as *const ()) },
+    Export { name: "?_Getdays@_Locinfo@std@@QEBAPEBDXZ", ptr: Ptr(msvcp140::locale::locinfo_days as *const ()) },
+    Export { name: "?_Getmonths@_Locinfo@std@@QEBAPEBDXZ", ptr: Ptr(msvcp140::locale::locinfo_months as *const ()) },
+    Export { name: "?_Getptr@_Timevec@std@@QEBAPEAXXZ", ptr: Ptr(msvcp140::locale::timevec_get as *const ()) },
+    Export { name: "?_Gettnames@_Locinfo@std@@QEBA?AV_Timevec@2@XZ", ptr: Ptr(msvcp140::locale::locinfo_tnames as *const ()) },
+    Export { name: "?_Locimp_ctor@_Locimp@locale@std@@CAXPEAV123@AEBV123@@Z", ptr: Ptr(msvcp140::locale::locimp_copy as *const ()) },
+    Export { name: "?_Locimp_dtor@_Locimp@locale@std@@CAXPEAV123@@Z", ptr: Ptr(msvcp140::locale::locimp_destroy as *const ()) },
+    Export { name: "?_Locinfo_Addcats@_Locinfo@std@@SAAEAV12@PEAV12@HPEBD@Z", ptr: Ptr(msvcp140::locale::locinfo_addcats as *const ()) },
+    Export { name: "?_Locinfo_ctor@_Locinfo@std@@SAXPEAV12@HPEBD@Z", ptr: Ptr(msvcp140::locale::locinfo_from_category as *const ()) },
+    Export { name: "?_Locinfo_ctor@_Locinfo@std@@SAXPEAV12@PEBD@Z", ptr: Ptr(msvcp140::locale::locinfo_from as *const ()) },
+    Export { name: "?_Locinfo_dtor@_Locinfo@std@@SAXPEAV12@@Z", ptr: Ptr(msvcp140::locale::locinfo_destroy as *const ()) },
+    Export { name: "?_Setgloballocale@locale@std@@CAXPEAX@Z", ptr: Ptr(msvcp140::locale::set_global as *const ()) },
+    Export { name: "?_Tidy@?$_Yarn@D@std@@AEAAXXZ", ptr: Ptr(msvcp140::locale::yarn_tidy as *const ()) },
+    Export { name: "?_Tidy@?$_Yarn@G@std@@AEAAXXZ", ptr: Ptr(msvcp140::locale::yarn_tidy as *const ()) },
+    Export { name: "?_Tidy@?$_Yarn@_W@std@@AEAAXXZ", ptr: Ptr(msvcp140::locale::yarn_tidy as *const ()) },
+    Export { name: "?_W_Gettnames@_Locinfo@std@@QEBA?AV_Timevec@2@XZ", ptr: Ptr(msvcp140::locale::locinfo_wtnames as *const ()) },
+    Export { name: "?c_str@?$_Yarn@G@std@@QEBAPEBGXZ", ptr: Ptr(msvcp140::locale::yarn_wide_str as *const ()) },
+    Export { name: "?c_str@?$_Yarn@_W@std@@QEBAPEB_WXZ", ptr: Ptr(msvcp140::locale::yarn_wide_str as *const ()) },
+    Export { name: "?classic@locale@std@@SAAEBV12@XZ", ptr: Ptr(msvcp140::locale::locale_classic as *const ()) },
+    Export { name: "?empty@?$_Yarn@D@std@@QEBA_NXZ", ptr: Ptr(msvcp140::locale::yarn_empty as *const ()) },
+    Export { name: "?empty@?$_Yarn@G@std@@QEBA_NXZ", ptr: Ptr(msvcp140::locale::yarn_empty as *const ()) },
+    Export { name: "?empty@?$_Yarn@_W@std@@QEBA_NXZ", ptr: Ptr(msvcp140::locale::yarn_empty as *const ()) },
+    Export { name: "?empty@locale@std@@SA?AV12@XZ", ptr: Ptr(msvcp140::locale::locale_empty as *const ()) },
+    Export { name: "?global@locale@std@@SA?AV12@AEBV12@@Z", ptr: Ptr(msvcp140::locale::locale_global as *const ()) },
+    Export { name: "?id@?$collate@G@std@@2V0locale@2@A", ptr: Ptr(&msvcp140::locale::ID_COLLATE_G as *const _ as *const ()) },
+    Export { name: "?id@?$collate@_W@std@@2V0locale@2@A", ptr: Ptr(&msvcp140::locale::ID_COLLATE_W as *const _ as *const ()) },
+    Export { name: "?id@?$ctype@G@std@@2V0locale@2@A", ptr: Ptr(&msvcp140::locale::ID_CTYPE_G as *const _ as *const ()) },
+    Export { name: "?id@?$num_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@2V0locale@2@A", ptr: Ptr(&msvcp140::locale::ID_NUM_GET_D as *const _ as *const ()) },
+    Export { name: "?id@?$num_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@2V0locale@2@A", ptr: Ptr(&msvcp140::locale::ID_NUM_GET_G as *const _ as *const ()) },
+    Export { name: "?id@?$num_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@2V0locale@2@A", ptr: Ptr(&msvcp140::locale::ID_NUM_GET_W as *const _ as *const ()) },
+    Export { name: "?id@?$num_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@2V0locale@2@A", ptr: Ptr(&msvcp140::locale::ID_NUM_PUT_D as *const _ as *const ()) },
+    Export { name: "?id@?$num_put@GV?$ostreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@2V0locale@2@A", ptr: Ptr(&msvcp140::locale::ID_NUM_PUT_G as *const _ as *const ()) },
+    Export { name: "?id@?$num_put@_WV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@2V0locale@2@A", ptr: Ptr(&msvcp140::locale::ID_NUM_PUT_W as *const _ as *const ()) },
+    Export { name: "?id@?$numpunct@G@std@@2V0locale@2@A", ptr: Ptr(&msvcp140::locale::ID_NUMPUNCT_G as *const _ as *const ()) },
+    Export { name: "?id@?$time_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@2V0locale@2@A", ptr: Ptr(&msvcp140::locale::ID_TIME_GET_D as *const _ as *const ()) },
+    Export { name: "?id@?$time_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@2V0locale@2@A", ptr: Ptr(&msvcp140::locale::ID_TIME_GET_W as *const _ as *const ()) },
+    Export { name: "?id@?$time_put@GV?$ostreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@2V0locale@2@A", ptr: Ptr(&msvcp140::locale::ID_TIME_PUT_G as *const _ as *const ()) },
+    Export { name: "?id@?$time_put@_WV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@2V0locale@2@A", ptr: Ptr(&msvcp140::locale::ID_TIME_PUT_W as *const _ as *const ()) },
+
+    // Currency punctuation facets
+    Export { name: "?id@?$moneypunct@D$00@std@@2V0locale@2@A", ptr: Ptr(&msvcp140::locale::ID_MONEYPUNCT_INTL_D as *const _ as *const ()) },
+    Export { name: "?id@?$moneypunct@D$0A@@std@@2V0locale@2@A", ptr: Ptr(&msvcp140::locale::ID_MONEYPUNCT_D as *const _ as *const ()) },
+    Export { name: "?id@?$moneypunct@G$00@std@@2V0locale@2@A", ptr: Ptr(&msvcp140::locale::ID_MONEYPUNCT_INTL_G as *const _ as *const ()) },
+    Export { name: "?id@?$moneypunct@G$0A@@std@@2V0locale@2@A", ptr: Ptr(&msvcp140::locale::ID_MONEYPUNCT_G as *const _ as *const ()) },
+    Export { name: "?id@?$moneypunct@_W$00@std@@2V0locale@2@A", ptr: Ptr(&msvcp140::locale::ID_MONEYPUNCT_INTL_W as *const _ as *const ()) },
+    Export { name: "?id@?$moneypunct@_W$0A@@std@@2V0locale@2@A", ptr: Ptr(&msvcp140::locale::ID_MONEYPUNCT_W as *const _ as *const ()) },
+    Export { name: "?intl@?$moneypunct@D$00@std@@2_NB", ptr: Ptr(&msvcp140::money::INTL_D as *const _ as *const ()) },
+    Export { name: "?intl@?$moneypunct@D$0A@@std@@2_NB", ptr: Ptr(&msvcp140::money::LOCAL_D as *const _ as *const ()) },
+    Export { name: "?intl@?$moneypunct@G$00@std@@2_NB", ptr: Ptr(&msvcp140::money::INTL_G as *const _ as *const ()) },
+    Export { name: "?intl@?$moneypunct@G$0A@@std@@2_NB", ptr: Ptr(&msvcp140::money::LOCAL_G as *const _ as *const ()) },
+    Export { name: "?intl@?$moneypunct@_W$00@std@@2_NB", ptr: Ptr(&msvcp140::money::INTL_W as *const _ as *const ()) },
+    Export { name: "?intl@?$moneypunct@_W$0A@@std@@2_NB", ptr: Ptr(&msvcp140::money::LOCAL_W as *const _ as *const ()) },
+
+    // Allocation, iterator and runtime support
+    Export { name: "?_Winerror_message@std@@YAKKPEADK@Z", ptr: Ptr(msvcp140::support::winerror_message as *const ()) },
+    Export { name: "?get_new_handler@std@@YAP6AXXZXZ", ptr: Ptr(msvcp140::support::get_new_handler::<140> as *const ()) },
+    Export { name: "?set_new_handler@std@@YAP6AXXZP6AXXZ@Z", ptr: Ptr(msvcp140::support::set_new_handler::<140> as *const ()) },
+
+    // Monetary input and output facet identifiers
+    Export { name: "?id@?$money_get@DV?$istreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@2V0locale@2@A", ptr: Ptr(&msvcp140::locale::ID_MONEY_GET_D as *const _ as *const ()) },
+    Export { name: "?id@?$money_get@GV?$istreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@2V0locale@2@A", ptr: Ptr(&msvcp140::locale::ID_MONEY_GET_G as *const _ as *const ()) },
+    Export { name: "?id@?$money_get@_WV?$istreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@2V0locale@2@A", ptr: Ptr(&msvcp140::locale::ID_MONEY_GET_W as *const _ as *const ()) },
+    Export { name: "?id@?$money_put@DV?$ostreambuf_iterator@DU?$char_traits@D@std@@@std@@@std@@2V0locale@2@A", ptr: Ptr(&msvcp140::locale::ID_MONEY_PUT_D as *const _ as *const ()) },
+    Export { name: "?id@?$money_put@GV?$ostreambuf_iterator@GU?$char_traits@G@std@@@std@@@std@@2V0locale@2@A", ptr: Ptr(&msvcp140::locale::ID_MONEY_PUT_G as *const _ as *const ()) },
+    Export { name: "?id@?$money_put@_WV?$ostreambuf_iterator@_WU?$char_traits@_W@std@@@std@@@std@@2V0locale@2@A", ptr: Ptr(&msvcp140::locale::ID_MONEY_PUT_W as *const _ as *const ()) },
+
+    // Desktop task context operations
+    Export { name: "?_Assign@_ContextCallback@details@Concurrency@@AEAAXPEAX@Z", ptr: Ptr(msvcp140::desktop_assign_context as *const ()) },
+    Export { name: "?_IsNonBlockingThread@_Task_impl_base@details@Concurrency@@SA_NXZ", ptr: Ptr(msvcp140::is_current_origin_sta as *const ()) },
+
+    // Linear congruential arithmetic
+    Export { name: "?_MP_Add@std@@YAXQEA_K_K@Z", ptr: Ptr(msvcp140::multprec::add as *const ()) },
+    Export { name: "?_MP_Get@std@@YA_KQEA_K@Z", ptr: Ptr(msvcp140::multprec::get as *const ()) },
+    Export { name: "?_MP_Mul@std@@YAXQEA_K_K1@Z", ptr: Ptr(msvcp140::multprec::mul as *const ()) },
+    Export { name: "?_MP_Rem@std@@YAXQEA_K_K@Z", ptr: Ptr(msvcp140::multprec::rem::<0> as *const ()) },
+
+    // MSVC binary64 long double and scaled conversions
+    Export { name: "_LExp", ptr: Ptr(crate::bridge_entry!(mpw_exp)) },
+    Export { name: "_WStod", ptr: Ptr(msvcp140::wide_parse::wstod as *const ()) },
+    Export { name: "_WStodx", ptr: Ptr(msvcp140::wide_parse::wstodx as *const ()) },
+    Export { name: "_WStof", ptr: Ptr(msvcp140::wide_parse::wstof as *const ()) },
+    Export { name: "_WStofx", ptr: Ptr(msvcp140::wide_parse::wstofx as *const ()) },
+    Export { name: "_WStold", ptr: Ptr(msvcp140::wide_parse::wstod as *const ()) },
+    Export { name: "_WStoldx", ptr: Ptr(msvcp140::wide_parse::wstodx as *const ()) },
+
+    // SRW desktop compatibility and recursive critical sections
+    Export { name: "_Mtx_timedlock", ptr: Ptr(msvcp140::desktop::timed_lock as *const ()) },
+    Export { name: "_Mtxinit", ptr: Ptr(msvcp140::desktop::init_recursive as *const ()) },
+    Export { name: "_Mtxdst", ptr: Ptr(crate::sync::DeleteCriticalSection as *const ()) },
+    Export { name: "_Mtxlock", ptr: Ptr(crate::sync::EnterCriticalSection as *const ()) },
+    Export { name: "_Mtxunlock", ptr: Ptr(crate::sync::LeaveCriticalSection as *const ()) },
+    Export { name: "__set_stl_sync_api_mode", ptr: Ptr(msvcp140::desktop::set_sync_api_mode as *const ()) },
+    Export { name: "_Thrd_exit", ptr: Ptr(msvcp140::desktop::thread_exit as *const ()) },
+    Export { name: "_Thrd_abort", ptr: Ptr(msvcp140::desktop::thread_abort as *const ()) },
+
+    // C++ exception helpers with the VC14 throw descriptors
+    Export { name: "?_Xoverflow_error@std@@YAXPEBD@Z", ptr: Ptr(msvcp140::xoverflow_error as *const ()) },
+    Export { name: "?_Throw_Cpp_error@std@@YAXH@Z", ptr: Ptr(msvcp140::throw_cpp_error as *const ()) },
 ];
 
 #[cfg(test)]
@@ -2167,10 +2313,119 @@ mod tests {
 
     #[test]
     fn forwarded_msvcp140_entries_resolve() {
-        assert_ne!(resolve_msvcp140("?_Syserror_map@std@@YAPEBDH@Z"), 0);
-        assert_ne!(resolve_msvcp140("_FExp"), 0);
-        let msg = unsafe { mp_098(2) } as *const u8;
-        assert!(!msg.is_null());
+        unsafe {
+            for dll in ["msvcp140.dll", "msvcp_win.dll"] {
+                let get_error: unsafe extern "win64" fn(i32) -> *const std::ffi::c_char =
+                    std::mem::transmute(crate::lookup(dll, "?_Syserror_map@std@@YAPEBDH@Z").unwrap());
+                assert_eq!(std::ffi::CStr::from_ptr(get_error(2)), c"no such file or directory");
+                assert_eq!(std::ffi::CStr::from_ptr(get_error(-1)), c"unknown error");
+                assert!(crate::lookup(dll, "_FExp").is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn streambuf_swap_forwards_both_guest_objects_and_preserves_indirection() {
+        use msvcp140::BasicStreambuf as Buf;
+        use std::mem::{size_of, transmute};
+
+        unsafe {
+            let entry = |symbol: &str| {
+                crate::lookup("msvcp_win.dll", symbol).unwrap_or_else(|| panic!("{symbol}"))
+            };
+            let ctor: unsafe extern "win64" fn(*mut Buf) -> *mut Buf =
+                transmute(entry("??0?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAA@XZ"));
+            let set: unsafe extern "win64" fn(*mut Buf, *mut u8, *mut u8, *mut u8) =
+                transmute(entry("?setg@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXPEAD00@Z"));
+            let get: unsafe extern "win64" fn(*const Buf) -> *mut u8 =
+                transmute(entry("?gptr@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBAPEADXZ"));
+            let available: unsafe extern "win64" fn(*const Buf) -> i64 =
+                transmute(entry("?_Gnavail@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEBA_JXZ"));
+            let swap: unsafe extern "win64" fn(*mut Buf, *mut Buf) =
+                transmute(entry("?swap@?$basic_streambuf@DU?$char_traits@D@std@@@std@@IEAAXAEAV12@@Z"));
+            let dtor: unsafe extern "win64" fn(*mut Buf) =
+                transmute(entry("??1?$basic_streambuf@DU?$char_traits@D@std@@@std@@UEAA@XZ"));
+
+            let mut left = [0xabu8; size_of::<Buf>() + 2];
+            let mut right = [0xcdu8; size_of::<Buf>() + 2];
+            let a = left.as_mut_ptr().add(1).cast::<Buf>();
+            let b = right.as_mut_ptr().add(1).cast::<Buf>();
+            let mut bytes = *b"abcd123";
+            let p = bytes.as_mut_ptr();
+            assert_eq!(ctor(a), a);
+            assert_eq!(ctor(b), b);
+            set(a, p, p.add(1), p.add(4));
+            set(b, p.add(4), p.add(5), p.add(7));
+            swap(a, b);
+            assert_eq!((get(a), available(a)), (p.add(5), 2));
+            assert_eq!((get(b), available(b)), (p.add(1), 3));
+            set(a, p, p, p.add(4));
+            swap(b, b);
+            assert_eq!((get(a), available(a)), (p, 4));
+            assert_eq!((get(b), available(b)), (p.add(1), 3));
+            dtor(a);
+            dtor(b);
+            assert_eq!([left[0], left[left.len() - 1]], [0xab; 2]);
+            assert_eq!([right[0], right[right.len() - 1]], [0xcd; 2]);
+        }
+    }
+
+    #[test]
+    fn desktop_ppl_preserves_context_storage_and_task_flags() {
+        use std::mem::transmute;
+
+        unsafe {
+            for dll in ["msvcp140.dll", "msvcp_win.dll"] {
+                let entry = |name: &str| crate::lookup(dll, name).unwrap_or_else(|| panic!("{dll}!{name}"));
+                let ctor: unsafe extern "win64" fn(*mut u8) -> *mut u8 =
+                    transmute(entry("??0task_continuation_context@Concurrency@@AEAA@XZ"));
+                let mut storage = [0x5du8; 18];
+                let obj = storage.as_mut_ptr().add(1);
+                assert_eq!(ctor(obj), obj);
+                assert_eq!(&storage[1..10], &[0; 9]);
+                assert_eq!([storage[0], storage[17]], [0x5d; 2]);
+                let original = storage;
+                for method in [
+                    "?_Capture@_ContextCallback@details@Concurrency@@AEAAXXZ",
+                    "?_Reset@_ContextCallback@details@Concurrency@@AEAAXXZ",
+                ] {
+                    let operation: unsafe extern "win64" fn(*mut c_void) = transmute(entry(method));
+                    operation(obj.cast());
+                    assert_eq!(storage, original);
+                }
+                let sta: unsafe extern "win64" fn() -> u8 =
+                    transmute(entry("?_IsCurrentOriginSTA@_ContextCallback@details@Concurrency@@CA_NXZ"));
+                assert_eq!(sta(), 0);
+                let nonblocking: unsafe extern "win64" fn() -> u8 = transmute(entry(
+                    "?_IsNonBlockingThread@_Task_impl_base@details@Concurrency@@SA_NXZ",
+                ));
+                let assign: unsafe extern "win64" fn(*mut c_void, *mut c_void) =
+                    transmute(entry("?_Assign@_ContextCallback@details@Concurrency@@AEAAXPEAX@Z"));
+                assert_eq!(nonblocking(), 0);
+                let mut callback = [0x55u8; 16];
+                assign(obj.cast(), callback.as_mut_ptr().cast());
+                assign(obj.cast(), ptr::null_mut());
+                assert_eq!(storage, original);
+                assert_eq!(callback, [0x55; 16]);
+
+                let mut logger = [0xafu8; 34];
+                let log = logger.as_mut_ptr().add(1).cast::<c_void>();
+                let schedule: unsafe extern "win64" fn(*mut c_void, u8) = transmute(entry(
+                    "?_LogScheduleTask@_TaskEventLogger@details@Concurrency@@QEAAX_N@Z",
+                ));
+                schedule(log, 1);
+                schedule(log, 0);
+                for method in [
+                    "_LogCancelTask", "_LogTaskCompleted", "_LogTaskExecutionCompleted",
+                    "_LogWorkItemStarted", "_LogWorkItemCompleted",
+                ] {
+                    let name = format!("?{method}@_TaskEventLogger@details@Concurrency@@QEAAXXZ");
+                    let event: unsafe extern "win64" fn(*mut c_void) = transmute(entry(&name));
+                    event(log);
+                }
+                assert_eq!(logger, [0xaf; 34]);
+            }
+        }
     }
 
     #[test]
@@ -2214,6 +2469,7 @@ mod tests {
             assert_eq!(mpw_exp(&mut x_tiny, 1e-300, 1024i16), -1);
             assert!(x_tiny.is_finite() && x_tiny > 0.0);
 
+            msvcp140::standard::initialize();
             // Standard streams have valid non-null vbtables pointing to BasicIos / BasicIosW
             assert!(!(*STD_CIN.get()).vbtable.is_null());
             assert_eq!(*(*STD_CIN.get()).vbtable.add(1), 0x18);
@@ -2226,19 +2482,31 @@ mod tests {
             assert!(!(*STD_WCERR.get()).vbtable.is_null());
             assert!(!(*STD_WCLOG.get()).vbtable.is_null());
 
-            // Streambuf slots 10 (seekoff) & 11 (seekpos) honor 24-byte sret ABI: write [-1, 0, 0] and return `out`
-            let mut pos = [0x1234i64; 3];
-            let ret_off = mpw_sb_seekoff(CIN_BUF.0.get().cast(), &mut pos, 0, 1, 1);
-            assert_eq!(ret_off, &mut pos as *mut [i64; 3]);
-            assert_eq!(pos, [-1, 0, 0]);
-            let mut pos2 = [0x5678i64; 3];
-            let ret_pos = mpw_sb_seekpos(WCOUT_BUF.0.get().cast(), &mut pos2, &pos, 2);
-            assert_eq!(ret_pos, &mut pos2 as *mut [i64; 3]);
-            assert_eq!(pos2, [-1, 0, 0]);
-            assert_eq!(MPW_STREAMBUF_VTABLE[10].0, mpw_sb_seekoff as *const ());
-            assert_eq!(MPW_STREAMBUF_VTABLE[11].0, mpw_sb_seekpos as *const ());
-            assert_eq!(MPW_STREAMBUF_W_VTABLE[10].0, mpw_sb_seekoff as *const ());
-            assert_eq!(MPW_STREAMBUF_W_VTABLE[11].0, mpw_sb_seekpos as *const ());
+            // Exercise slots 10/11 of both live vtables on a detached
+            // filebuf. Invalid seeks return the caller's 24-byte result.
+            type Buf = msvcp140::BasicStreambuf;
+            type SeekOff = unsafe extern "win64" fn(*mut Buf, *mut [i64; 3], i64, i32, i32) -> *mut [i64; 3];
+            type SeekPos = unsafe extern "win64" fn(*mut Buf, *mut [i64; 3], *const [i64; 3], i32) -> *mut [i64; 3];
+            for (stream, off, pos) in [
+                (STD_CLOG.get(), msvcp140::filebuf::io::seekoff::<140, b'D'> as SeekOff,
+                    msvcp140::filebuf::io::seekpos::<140, b'D'> as SeekPos),
+                (STD_WCOUT.get(), msvcp140::filebuf::io::seekoff::<140, b'W'> as SeekOff,
+                    msvcp140::filebuf::io::seekpos::<140, b'W'> as SeekPos),
+            ] {
+                let slots = (*(*stream).ios.mystrbuf).vtable;
+                assert_eq!(slots.add(10).read_unaligned().0, off as *const ());
+                assert_eq!(slots.add(11).read_unaligned().0, pos as *const ());
+                let mut detached = [0u8; 138];
+                let buf = detached.as_mut_ptr().add(1).cast::<Buf>();
+                let mut out = [0x1234i64; 3];
+                let ret = off(buf, &mut out, 0, 1, 1);
+                assert_eq!(ret, &mut out as *mut [i64; 3]);
+                assert_eq!(out, [-1, 0, 0]);
+                let mut other = [0x5678i64; 3];
+                let ret = pos(buf, &mut other, &out, 2);
+                assert_eq!(ret, &mut other as *mut [i64; 3]);
+                assert_eq!(other, [-1, 0, 0]);
+            }
             assert_eq!(mpw_dtest(&x), -1);
             let inf = f64::INFINITY;
             assert_eq!(mpw_dtest(&inf), 1);

@@ -399,6 +399,28 @@ pub(super) struct ContextInner {
     single_sinks: HashMap<(TfClientId, Guid), usize>,
 }
 
+fn attached_document(context: &Mutex<ContextInner>) -> Option<(Arc<Mutex<ThreadMgrState>>, usize)> {
+    let (document, id) = {
+        let ctx = context.lock().unwrap();
+        if ctx.live_self == 0 {
+            return None;
+        }
+        (Arc::clone(&ctx.doc_mgr_inner), ctx.live_self)
+    };
+    // Holding a reference to a popped context does not keep it on the
+    // document stack or give it access to the previous HWND's hints.
+    let doc = document.lock().unwrap();
+    (doc.live_self != 0 && doc.contexts.contains(&id))
+        .then(|| (Arc::clone(&doc.tm_state), doc.live_self))
+}
+
+pub(super) fn input_scope_window(context: &Mutex<ContextInner>) -> Option<usize> {
+    let (manager, id) = attached_document(context)?;
+    let focus = unsafe { crate::user32::input::GetFocus() } as usize;
+    let state = manager.lock().unwrap();
+    state.associated_window(id, focus)
+}
+
 #[repr(C)]
 pub(super) struct ContextObj {
     vtbl_ctx: *const ITfContextVtbl,
@@ -490,7 +512,7 @@ unsafe fn ctx_release_common(base: *mut ContextObj) -> u32 {
     0
 }
 
-fn ctx_cookie_valid(st: &ContextInner, ec: TfEditCookie) -> bool {
+pub(super) fn ctx_cookie_valid(st: &ContextInner, ec: TfEditCookie) -> bool {
     ec != TF_INVALID_EDIT_COOKIE && (ec == st.text_store_cookie || ec == st.active_edit_cookie)
 }
 
@@ -754,23 +776,7 @@ unsafe extern "win64" fn ctx_get_property(
     guid_prop: *const u8,
     pp_prop: *mut *mut c_void,
 ) -> HRESULT {
-    write_null_out(pp_prop);
-    let Some(g) = read_guid_from_bytes(guid_prop) else {
-        return E_INVALIDARG;
-    };
-    if pp_prop.is_null() {
-        return E_INVALIDARG;
-    }
-    let obj = &*(this as *const ContextObj);
-    let data = {
-        let mut st = obj.inner.lock().unwrap();
-        Arc::clone(st.properties.entry(g).or_insert_with(|| {
-            Arc::new(PropertyData { guid_type: g, value: Mutex::new(OwnedVariant::default()) })
-        }))
-    };
-    let p = new_property_obj(data, Arc::clone(&obj.inner), false);
-    std::ptr::write_unaligned(pp_prop, p as *mut c_void);
-    S_OK
+    ctx_property(this, guid_prop, pp_prop, false)
 }
 
 unsafe extern "win64" fn ctx_get_app_property(
@@ -778,21 +784,34 @@ unsafe extern "win64" fn ctx_get_app_property(
     guid_prop: *const u8,
     pp_prop: *mut *mut c_void,
 ) -> HRESULT {
-    write_null_out(pp_prop);
-    let Some(g) = read_guid_from_bytes(guid_prop) else {
-        return E_INVALIDARG;
-    };
-    if pp_prop.is_null() {
+    ctx_property(this, guid_prop, pp_prop, true)
+}
+
+unsafe fn ctx_property(
+    this: *mut c_void,
+    guid_prop: *const u8,
+    pp_prop: *mut *mut c_void,
+    application: bool,
+) -> HRESULT {
+    if !valid_output(pp_prop) {
         return E_INVALIDARG;
     }
+    write_null_out(pp_prop);
+    if !valid_array(guid_prop.cast::<Guid>(), 1, false) {
+        return E_INVALIDARG;
+    }
+    let g = guid_prop.cast::<Guid>().read_unaligned();
     let obj = &*(this as *const ContextObj);
+    if attached_document(&obj.inner).is_none() {
+        return TF_E_DISCONNECTED;
+    }
     let data = {
         let mut st = obj.inner.lock().unwrap();
         Arc::clone(st.properties.entry(g).or_insert_with(|| {
-            Arc::new(PropertyData { guid_type: g, value: Mutex::new(OwnedVariant::default()) })
+            Arc::new(PropertyData::new(g))
         }))
     };
-    let p = new_property_obj(data, Arc::clone(&obj.inner), true);
+    let p = new_property_obj(data, Arc::clone(&obj.inner), application);
     std::ptr::write_unaligned(pp_prop, p as *mut c_void);
     S_OK
 }
@@ -805,47 +824,45 @@ unsafe extern "win64" fn ctx_track_properties(
     c_app_prop: u32,
     pp_property: *mut *mut c_void,
 ) -> HRESULT {
-    write_null_out(pp_property);
-    if pp_property.is_null() {
+    if !valid_output(pp_property) {
         return E_INVALIDARG;
     }
+    write_null_out(pp_property);
     if (c_prop == 0 && c_app_prop == 0)
-        || (c_prop > 0 && prg_prop.is_null())
-        || (c_app_prop > 0 && prg_app_prop.is_null())
+        || !valid_array(prg_prop, c_prop, false)
+        || !valid_array(prg_app_prop, c_app_prop, false)
     {
         return E_INVALIDARG;
     }
-    let mut guids = Vec::with_capacity((c_prop as usize).saturating_add(c_app_prop as usize));
-    for i in 0..c_prop as usize {
-        let gp = std::ptr::read_unaligned(prg_prop.add(i));
-        let Some(g) = read_guid_from_bytes(gp) else {
-            return E_INVALIDARG;
-        };
-        guids.push(g);
+    let mut guids = Vec::new();
+    if guids.try_reserve_exact(c_prop as usize + c_app_prop as usize).is_err() {
+        return E_OUTOFMEMORY;
     }
-    for i in 0..c_app_prop as usize {
-        let gp = std::ptr::read_unaligned(prg_app_prop.add(i));
-        let Some(g) = read_guid_from_bytes(gp) else {
-            return E_INVALIDARG;
-        };
-        guids.push(g);
+    for (array, count) in [(prg_prop, c_prop), (prg_app_prop, c_app_prop)] {
+        for i in 0..count as usize {
+            let pointer = array.add(i).read_unaligned();
+            if !valid_array(pointer.cast::<Guid>(), 1, false) {
+                return E_INVALIDARG;
+            }
+            guids.push(pointer.cast::<Guid>().read_unaligned());
+        }
     }
     let obj = &*(this as *const ContextObj);
+    if attached_document(&obj.inner).is_none() {
+        return TF_E_DISCONNECTED;
+    }
     let props: Vec<Arc<PropertyData>> = {
         let mut st = obj.inner.lock().unwrap();
         guids
             .into_iter()
             .map(|g| {
                 Arc::clone(st.properties.entry(g).or_insert_with(|| {
-                    Arc::new(PropertyData {
-                        guid_type: g,
-                        value: Mutex::new(OwnedVariant::default()),
-                    })
+                    Arc::new(PropertyData::new(g))
                 }))
             })
             .collect()
     };
-    let tracked = new_tracked_property_obj(props, Arc::clone(&obj.inner));
+    let tracked = new_tracked_property_obj(props, c_prop as usize, Arc::clone(&obj.inner));
     std::ptr::write_unaligned(pp_property, tracked as *mut c_void);
     S_OK
 }

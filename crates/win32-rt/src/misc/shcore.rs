@@ -170,6 +170,54 @@ unsafe fn stream_transfer(
     }
 }
 
+/// Microsoft SDK shlwapi.h IStream_Copy. Wine 12 shcore.spec has the
+/// name only. Delegate to IStream::CopyTo so the stream can handle a clone
+/// or overlapping cursors. Retrying on failure could duplicate data because
+/// neither cursor has a defined position after a failed CopyTo.
+pub unsafe extern "win64" fn IStream_Copy(
+    source: *mut c_void,
+    target: *mut c_void,
+    bytes: u32,
+) -> HRESULT {
+    use super::shell32::accessible;
+    for (object, slot) in [(source, 7), (target, 4)] {
+        let table = object.cast::<*const usize>();
+        if !accessible(table, 1, false) {
+            return E_POINTER;
+        }
+        let methods = table.read_unaligned();
+        if !accessible(methods, slot + 1, false) {
+            return E_POINTER;
+        }
+        if methods.add(slot).read_unaligned() == 0 {
+            return crate::types::E_NOTIMPL;
+        }
+    }
+    let mut read = 0u64;
+    let mut written = 0u64;
+    let want = u64::from(bytes);
+    let hr = crate::com::com_call_slot_raw(
+        source,
+        7,
+        &[
+            target as u64,
+            want,
+            &mut read as *mut u64 as u64,
+            &mut written as *mut u64 as u64,
+        ],
+    )
+    .unwrap_or(crate::types::E_NOTIMPL as u64) as HRESULT;
+    // As for IStream_Read and IStream_Write, do not turn a short
+    // successful transfer into success for the caller's requested count.
+    if hr < 0 {
+        hr
+    } else if read != want || written != want {
+        E_FAIL
+    } else {
+        S_OK
+    }
+}
+
 pub unsafe extern "win64" fn IStream_Read(
     stream: *mut c_void,
     dst: *mut c_void,
@@ -276,7 +324,7 @@ pub unsafe extern "win64" fn IUnknown_QueryService(
 
 // Host atomics require alignment. Serialize unaligned guest slots only across
 // the read/modify/write itself, releasing the lock before any COM callback.
-static UNALIGNED: Mutex<()> = Mutex::new(());
+pub(in crate::misc) static UNALIGNED: Mutex<()> = Mutex::new(());
 
 unsafe fn exchange_object(dest: *mut *mut c_void, src: *mut c_void) -> *mut c_void {
     if dest.cast::<AtomicPtr<c_void>>().is_aligned() {

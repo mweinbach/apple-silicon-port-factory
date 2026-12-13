@@ -7,12 +7,44 @@
 
 pub(crate) mod async_io;
 
+mod mesh;
+pub use mesh::D3DX10CreateMesh;
+// @exports D3DX10CreateMesh
+mod skin;
+pub use skin::D3DX10CreateSkinInfo;
+// @exports D3DX10CreateSkinInfo
+pub(super) mod save;
+pub use save::D3DX10SaveTextureToMemory;
+// @exports D3DX10SaveTextureToMemory
+pub(super) mod normal_map;
+mod copy;
+pub(super) mod readback;
+pub(super) mod filter;
+pub(super) mod project;
+pub use project::D3DX10SHProjectCubeMap;
+// @exports D3DX10SHProjectCubeMap
+pub(super) mod texture;
+use texture::{Api, Input};
+pub use texture::{
+    D3DX10CreateAsyncShaderResourceViewProcessor, D3DX10CreateAsyncTextureProcessor,
+    D3DX10CreateShaderResourceViewFromFileA, D3DX10CreateShaderResourceViewFromFileW,
+    D3DX10CreateShaderResourceViewFromMemory, D3DX10CreateShaderResourceViewFromResourceA,
+    D3DX10CreateShaderResourceViewFromResourceW, D3DX10CreateTextureFromFileA,
+    D3DX10CreateTextureFromFileW, D3DX10CreateTextureFromMemory, D3DX10CreateTextureFromResourceA,
+    D3DX10CreateTextureFromResourceW,
+};
+// @exports D3DX10CreateAsyncShaderResourceViewProcessor D3DX10CreateAsyncTextureProcessor
+// @exports D3DX10CreateShaderResourceViewFromFileA D3DX10CreateShaderResourceViewFromFileW
+// @exports D3DX10CreateShaderResourceViewFromMemory D3DX10CreateShaderResourceViewFromResourceA
+// @exports D3DX10CreateShaderResourceViewFromResourceW D3DX10CreateTextureFromFileA
+// @exports D3DX10CreateTextureFromFileW D3DX10CreateTextureFromMemory D3DX10CreateTextureFromResourceA
+// @exports D3DX10CreateTextureFromResourceW
 use crate::com::{com_call_qi, guid, write_null_out, Guid};
 use crate::d3d12::blob;
 use crate::misc::d3dcompiler_47::{D3DCompile, D3DPreprocess};
+use crate::misc::d3dx9_43::sh_high;
 use crate::misc::d3dx9_43::image::{
-    parse_image_info, read_resource_a, read_resource_w, read_win_file_a, read_win_file_w,
-    D3DX10_IMAGE_INFO,
+    read_resource_a, read_resource_w, read_win_file_a, read_win_file_w, D3DX10_IMAGE_INFO,
 };
 use crate::misc::d3dx9_43::math::{
     self, D3DVIEWPORT9, D3DXCOLOR, D3DXFLOAT16, D3DXMATRIX, D3DXPLANE, D3DXQUATERNION,
@@ -20,12 +52,10 @@ use crate::misc::d3dx9_43::math::{
 };
 use crate::types::{BOOL, E_FAIL, E_INVALIDARG, E_NOTIMPL, FALSE, HRESULT, S_OK, TRUE};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 const D3D10_ERROR_FILE_NOT_FOUND: HRESULT = 0x8879_0002u32 as i32;
 const IID_ID3D10Device1: Guid = guid("9b7e4c8f-342c-4106-a19f-4f2704f689f0");
 
-static CPU_OPT_10: AtomicBool = AtomicBool::new(true);
 
 pub static ORDINALS: &[(u16, &str)] = &[];
 
@@ -555,7 +585,19 @@ unsafe extern "win64" fn d3dx10_sphere_bound_probe_impl(
 }
 crate::win64_bridge!(fn d3dx10_sphere_bound_probe_impl(*const D3DXVECTOR3, f32, *const D3DXVECTOR3, *const D3DXVECTOR3) -> BOOL);
 
+unsafe extern "win64" fn d3dx10_compute_normal_map_impl(
+    source: *mut c_void,
+    flags: u32,
+    channel: u32,
+    amplitude: f32,
+    destination: *mut c_void,
+) -> HRESULT {
+    normal_map::compute10(source, flags, channel, amplitude, destination)
+}
+crate::win64_bridge!(fn d3dx10_compute_normal_map_impl(*mut c_void, u32, u32, f32, *mut c_void) -> HRESULT);
+
 pub static EXTRA_EXPORTS: &[crate::Export] = &[
+    crate::Export { name: "D3DX10ComputeNormalMap", ptr: crate::Ptr(crate::bridge_entry!(d3dx10_compute_normal_map_impl)) },
     crate::Export { name: "D3DXColorAdjustContrast", ptr: crate::Ptr(crate::bridge_entry!(d3dx10_color_adjust_contrast_impl)) },
     crate::Export { name: "D3DXColorAdjustSaturation", ptr: crate::Ptr(crate::bridge_entry!(d3dx10_color_adjust_saturation_impl)) },
     crate::Export { name: "D3DXFresnelTerm", ptr: crate::Ptr(crate::bridge_entry!(d3dx10_fresnel_term_impl)) },
@@ -631,9 +673,11 @@ pub unsafe extern "win64" fn D3DX10CreateBlob(
     S_OK
 }
 
-pub unsafe extern "win64" fn D3DXCpuOptimizations(enable: BOOL) -> BOOL {
-    let prev = CPU_OPT_10.swap(enable != 0, Ordering::Relaxed);
-    if prev { TRUE } else { FALSE }
+// The result is D3DX_CPU_OPTIMIZATION (d3dx10math.h). No selectable
+// 3DNow, SSE2 or SSE implementation runs in the native ARM math paths.
+pub unsafe extern "win64" fn D3DXCpuOptimizations(_enable: BOOL) -> u32 {
+    const D3DX_NOT_OPTIMIZED: u32 = 0;
+    D3DX_NOT_OPTIMIZED
 }
 
 pub unsafe extern "win64" fn D3DXCreateMatrixStack(
@@ -663,24 +707,18 @@ pub unsafe extern "win64" fn D3DX10UnsetAllDeviceObjects(device: *mut c_void) ->
 
 pub unsafe extern "win64" fn D3DX10FilterTexture(
     texture: *mut c_void,
-    _src_level: u32,
-    _filter: u32,
+    src_level: u32,
+    filter: u32,
 ) -> HRESULT {
-    if texture.is_null() {
-        return E_INVALIDARG;
-    }
-    E_NOTIMPL
+    filter::filter10(texture, src_level, filter)
 }
 
 pub unsafe extern "win64" fn D3DX10LoadTextureFromTexture(
     src_texture: *mut c_void,
-    _load_info: *const c_void,
+    load_info: *const c_void,
     dst_texture: *mut c_void,
 ) -> HRESULT {
-    if src_texture.is_null() || dst_texture.is_null() {
-        return E_INVALIDARG;
-    }
-    E_NOTIMPL
+    copy::load(src_texture, load_info, dst_texture)
 }
 
 // ============================================================================
@@ -1048,39 +1086,13 @@ pub unsafe extern "win64" fn D3DX10GetImageInfoFromMemory(
     info: *mut D3DX10_IMAGE_INFO,
     out_hr: *mut HRESULT,
 ) -> HRESULT {
-    if src_data.is_null() || src_data_size == 0 {
-        if !out_hr.is_null() {
-            out_hr.write_unaligned(E_FAIL);
-        }
-        return E_FAIL;
-    }
-    if !pump.is_null() {
-        let mut loader: *mut c_void = std::ptr::null_mut();
-        let mut proc_ptr: *mut c_void = std::ptr::null_mut();
-        let hr = async_io::create_async_memory_loader(src_data, src_data_size, &mut loader);
-        if hr < 0 {
-            return hr;
-        }
-        let hr = async_io::create_async_texture_info_processor(info, &mut proc_ptr);
-        if hr < 0 {
-            return hr;
-        }
-        return async_io::submit_to_pump(pump, loader, proc_ptr, out_hr, std::ptr::null_mut());
-    }
-    let slice = std::slice::from_raw_parts(src_data as *const u8, src_data_size);
-    let hr = match parse_image_info(slice).and_then(|p| p.to_d3dx10()) {
-        Ok(i) => {
-            if !info.is_null() {
-                info.write_unaligned(i);
-            }
-            S_OK
-        }
-        Err(_) => E_FAIL,
-    };
-    if !out_hr.is_null() {
-        out_hr.write_unaligned(hr);
-    }
-    hr
+    texture::get_info(
+        Api::D3D10,
+        Input::Memory(src_data, src_data_size),
+        pump,
+        info,
+        out_hr,
+    )
 }
 
 pub unsafe extern "win64" fn D3DX10GetImageInfoFromFileA(
@@ -1089,35 +1101,7 @@ pub unsafe extern "win64" fn D3DX10GetImageInfoFromFileA(
     info: *mut D3DX10_IMAGE_INFO,
     out_hr: *mut HRESULT,
 ) -> HRESULT {
-    if filename.is_null() {
-        return E_FAIL;
-    }
-    if !pump.is_null() {
-        let mut loader: *mut c_void = std::ptr::null_mut();
-        let mut proc_ptr: *mut c_void = std::ptr::null_mut();
-        let hr = async_io::create_async_file_loader_a(filename, &mut loader);
-        if hr < 0 {
-            return hr;
-        }
-        let hr = async_io::create_async_texture_info_processor(info, &mut proc_ptr);
-        if hr < 0 {
-            return hr;
-        }
-        return async_io::submit_to_pump(pump, loader, proc_ptr, out_hr, std::ptr::null_mut());
-    }
-    let Ok(bytes) = read_win_file_a(filename) else {
-        if !out_hr.is_null() {
-            out_hr.write_unaligned(D3D10_ERROR_FILE_NOT_FOUND);
-        }
-        return D3D10_ERROR_FILE_NOT_FOUND;
-    };
-    D3DX10GetImageInfoFromMemory(
-        bytes.as_ptr() as *const c_void,
-        bytes.len(),
-        std::ptr::null_mut(),
-        info,
-        out_hr,
-    )
+    texture::get_info(Api::D3D10, Input::FileA(filename), pump, info, out_hr)
 }
 
 pub unsafe extern "win64" fn D3DX10GetImageInfoFromFileW(
@@ -1126,35 +1110,7 @@ pub unsafe extern "win64" fn D3DX10GetImageInfoFromFileW(
     info: *mut D3DX10_IMAGE_INFO,
     out_hr: *mut HRESULT,
 ) -> HRESULT {
-    if filename.is_null() {
-        return E_FAIL;
-    }
-    if !pump.is_null() {
-        let mut loader: *mut c_void = std::ptr::null_mut();
-        let mut proc_ptr: *mut c_void = std::ptr::null_mut();
-        let hr = async_io::create_async_file_loader_w(filename, &mut loader);
-        if hr < 0 {
-            return hr;
-        }
-        let hr = async_io::create_async_texture_info_processor(info, &mut proc_ptr);
-        if hr < 0 {
-            return hr;
-        }
-        return async_io::submit_to_pump(pump, loader, proc_ptr, out_hr, std::ptr::null_mut());
-    }
-    let Ok(bytes) = read_win_file_w(filename) else {
-        if !out_hr.is_null() {
-            out_hr.write_unaligned(D3D10_ERROR_FILE_NOT_FOUND);
-        }
-        return D3D10_ERROR_FILE_NOT_FOUND;
-    };
-    D3DX10GetImageInfoFromMemory(
-        bytes.as_ptr() as *const c_void,
-        bytes.len(),
-        std::ptr::null_mut(),
-        info,
-        out_hr,
-    )
+    texture::get_info(Api::D3D10, Input::FileW(filename), pump, info, out_hr)
 }
 
 pub unsafe extern "win64" fn D3DX10GetImageInfoFromResourceA(
@@ -1164,41 +1120,10 @@ pub unsafe extern "win64" fn D3DX10GetImageInfoFromResourceA(
     info: *mut D3DX10_IMAGE_INFO,
     out_hr: *mut HRESULT,
 ) -> HRESULT {
-    if resource.is_null() {
-        if !out_hr.is_null() {
-            out_hr.write_unaligned(E_FAIL);
-        }
-        return E_FAIL;
-    }
-    if !pump.is_null() {
-        let mut loader: *mut c_void = std::ptr::null_mut();
-        let mut proc_ptr: *mut c_void = std::ptr::null_mut();
-        let hr = async_io::create_async_resource_loader_a(module, resource, &mut loader);
-        if hr < 0 {
-            if !out_hr.is_null() {
-                out_hr.write_unaligned(hr);
-            }
-            return hr;
-        }
-        let hr = async_io::create_async_texture_info_processor(info, &mut proc_ptr);
-        if hr < 0 {
-            if !out_hr.is_null() {
-                out_hr.write_unaligned(hr);
-            }
-            return hr;
-        }
-        return async_io::submit_to_pump(pump, loader, proc_ptr, out_hr, std::ptr::null_mut());
-    }
-    let Ok(bytes) = read_resource_a(module, resource) else {
-        if !out_hr.is_null() {
-            out_hr.write_unaligned(E_FAIL);
-        }
-        return E_FAIL;
-    };
-    D3DX10GetImageInfoFromMemory(
-        bytes.as_ptr() as *const c_void,
-        bytes.len(),
-        std::ptr::null_mut(),
+    texture::get_info(
+        Api::D3D10,
+        Input::Resource(module, resource as usize, false),
+        pump,
         info,
         out_hr,
     )
@@ -1211,41 +1136,10 @@ pub unsafe extern "win64" fn D3DX10GetImageInfoFromResourceW(
     info: *mut D3DX10_IMAGE_INFO,
     out_hr: *mut HRESULT,
 ) -> HRESULT {
-    if resource.is_null() {
-        if !out_hr.is_null() {
-            out_hr.write_unaligned(E_FAIL);
-        }
-        return E_FAIL;
-    }
-    if !pump.is_null() {
-        let mut loader: *mut c_void = std::ptr::null_mut();
-        let mut proc_ptr: *mut c_void = std::ptr::null_mut();
-        let hr = async_io::create_async_resource_loader_w(module, resource, &mut loader);
-        if hr < 0 {
-            if !out_hr.is_null() {
-                out_hr.write_unaligned(hr);
-            }
-            return hr;
-        }
-        let hr = async_io::create_async_texture_info_processor(info, &mut proc_ptr);
-        if hr < 0 {
-            if !out_hr.is_null() {
-                out_hr.write_unaligned(hr);
-            }
-            return hr;
-        }
-        return async_io::submit_to_pump(pump, loader, proc_ptr, out_hr, std::ptr::null_mut());
-    }
-    let Ok(bytes) = read_resource_w(module, resource) else {
-        if !out_hr.is_null() {
-            out_hr.write_unaligned(E_FAIL);
-        }
-        return E_FAIL;
-    };
-    D3DX10GetImageInfoFromMemory(
-        bytes.as_ptr() as *const c_void,
-        bytes.len(),
-        std::ptr::null_mut(),
+    texture::get_info(
+        Api::D3D10,
+        Input::Resource(module, resource as usize, true),
+        pump,
         info,
         out_hr,
     )
@@ -1811,6 +1705,22 @@ pub unsafe extern "win64" fn D3DXSHMultiply4(
     math::sh_multiply4(out, a, b)
 }
 
+pub unsafe extern "win64" fn D3DXSHMultiply5(
+    out: *mut f32,
+    a: *const f32,
+    b: *const f32,
+) -> *mut f32 {
+    sh_high::sh_multiply5(out, a, b)
+}
+
+pub unsafe extern "win64" fn D3DXSHMultiply6(
+    out: *mut f32,
+    a: *const f32,
+    b: *const f32,
+) -> *mut f32 {
+    sh_high::sh_multiply6(out, a, b)
+}
+
 pub unsafe extern "win64" fn D3DXSHRotate(
     out: *mut f32,
     order: u32,
@@ -1890,6 +1800,44 @@ mod tests {
     }
 
     #[test]
+    fn image_info_invalid_ranges_preserve_caller_storage() {
+        use std::ptr::{null, null_mut};
+        let mut info = D3DX10_IMAGE_INFO::default();
+        info.Width = 0x1234;
+        let mut result = 12;
+        unsafe {
+            assert_eq!(
+                D3DX10GetImageInfoFromMemory(null(), 8, null_mut(), &mut info, &mut result),
+                E_FAIL
+            );
+            assert_eq!((result, info.Width), (12, 0x1234));
+            for (bytes, size) in [
+                (usize::MAX as *const c_void, 8),
+                (b"test".as_ptr().cast(), 0),
+            ] {
+                result = 12;
+                assert_eq!(
+                    D3DX10GetImageInfoFromMemory(bytes, size, null_mut(), &mut info, &mut result),
+                    E_FAIL
+                );
+                assert_eq!((result, info.Width), (E_FAIL, 0x1234));
+            }
+            result = 12;
+            assert_eq!(
+                D3DX10GetImageInfoFromMemory(
+                    b"test".as_ptr().cast(),
+                    4,
+                    null_mut(),
+                    usize::MAX as _,
+                    &mut result
+                ),
+                E_INVALIDARG
+            );
+            assert_eq!(result, 12);
+        }
+    }
+
+    #[test]
     fn async_memory_loader_and_thread_pump_image_info() {
         unsafe {
             let mut png = Vec::new();
@@ -1938,11 +1886,20 @@ mod tests {
     #[test]
     fn async_file_loader_roundtrip() {
         unsafe {
-            let tmp = std::env::temp_dir().join("d3dx10_async_loader_test.bin");
+            let root = std::env::temp_dir().join(format!(
+                "d3dx10_async_loader_{}_{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir(&root).unwrap();
+            let _mount = crate::path::tests::scoped_mount_for_test(r"Q:\AsyncLoader", &root);
+            let tmp = root.join("test.bin");
             let payload = b"hello d3dx10 async file loader";
             std::fs::write(&tmp, payload).unwrap();
-            let mut path_z = tmp.to_string_lossy().into_owned().into_bytes();
-            path_z.push(0);
+            let path_z = b"Q:\\AsyncLoader\\test.bin\0";
 
             let mut loader: *mut c_void = std::ptr::null_mut();
             assert_eq!(D3DX10CreateAsyncFileLoaderA(path_z.as_ptr(), &mut loader), S_OK);
@@ -1963,7 +1920,8 @@ mod tests {
             assert_eq!(sz, payload.len());
             assert_eq!(std::slice::from_raw_parts(ptr as *const u8, sz), payload);
             assert_eq!(destroy(loader), S_OK);
-            let _ = std::fs::remove_file(&tmp);
+            std::fs::remove_file(&tmp).unwrap();
+            std::fs::remove_dir(&root).unwrap();
         }
     }
 
@@ -1997,15 +1955,20 @@ mod tests {
         }
     }
 
-    fn make_synthetic_pe_with_rcdata(name: &str, payload: &[u8]) -> Vec<u8> {
+    pub(super) fn make_synthetic_pe_with_rcdata(name: &str, payload: &[u8]) -> Vec<u8> {
         let mut pe = vec![0u8; 0x200 + payload.len()];
         // DOS header ("MZ") + e_lfanew = 0x40
         pe[0..2].copy_from_slice(&0x5A4Du16.to_le_bytes());
         pe[0x3C..0x40].copy_from_slice(&0x40u32.to_le_bytes());
         // PE signature ("PE\0\0")
         pe[0x40..0x44].copy_from_slice(&0x4550u32.to_le_bytes());
-        // Optional header at 0x58: NumberOfRvaAndSizes at +108 (0xC4) = 16
-        pe[0xC4..0xC8].copy_from_slice(&16u32.to_le_bytes());
+        // PE32+ with three data directories. Include the RCDATA payload
+        // outside the directory itself in the validated image extent.
+        let image_size = pe.len() as u32;
+        pe[0x54..0x56].copy_from_slice(&136u16.to_le_bytes());
+        pe[0x58..0x5A].copy_from_slice(&0x20Bu16.to_le_bytes());
+        pe[0x90..0x94].copy_from_slice(&image_size.to_le_bytes());
+        pe[0xC4..0xC8].copy_from_slice(&3u32.to_le_bytes());
         // Resource DataDirectory[2] at 0x58 + 112 + 16 = 0xD8: RVA = 0x100, Size = 0x100
         pe[0xD8..0xDC].copy_from_slice(&0x100u32.to_le_bytes());
         pe[0xDC..0xE0].copy_from_slice(&0x100u32.to_le_bytes());
@@ -2117,7 +2080,14 @@ mod tests {
 
     #[test]
     fn exports_present_in_d3dx10_43_table() {
+        let skin: unsafe extern "win64" fn(*mut *mut c_void) -> HRESULT = D3DX10CreateSkinInfo;
+        let save: unsafe extern "win64" fn(*mut c_void, u32, *mut *mut c_void, u32) -> HRESULT =
+            D3DX10SaveTextureToMemory;
+        assert_eq!(crate::lookup("d3dx10_43.dll", "D3DX10CreateSkinInfo"), Some(skin as *const ()));
+        assert_eq!(crate::lookup("d3dx10_43.dll", "D3DX10SaveTextureToMemory"), Some(save as *const ()));
         for sym in [
+            "D3DXSHMultiply5",
+            "D3DXSHMultiply6",
             "D3DX10CheckVersion",
             "D3DX10CreateBlob",
             "D3DX10CompileFromMemory",

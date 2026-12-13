@@ -1,5 +1,5 @@
 // Ported from Wine 11.23 dlls/atl110/ & dlls/atl/ (LGPL-2.1-or-later)
-//! `atl110.dll` — Active Template Library (ATL 7.0–11.0) runtime.
+//! `atl110.dll` — Active Template Library (ATL 11.0) runtime.
 //!
 //! Shares core COM/ActiveX/Registrar/GDI helpers with [`super::atl`] and
 //! implements ATL 7.0–11.0 module primitives (`AtlComModule*`, `AtlWinModule*`,
@@ -7,6 +7,7 @@
 //! `AtlUpdateRegistryFromResourceD`, `AtlLoadTypeLib`, `AtlRegisterTypeLib`,
 //! `AtlAxCreateControlLic*`, `AtlSetPerUserRegistration`/`AtlGetPerUserRegistration`).
 
+use super::atl::persist;
 use super::atl::{
     ATL_VER_110, AtlCatMapEntry, AtlComModule70, AtlCreateWndData, AtlModule70, AtlRegMapEntry,
     AtlTermFuncElem, AtlWinModule70, AtlWndClassInfoA, AtlWndClassInfoW, CS_DBLCLKS,
@@ -115,10 +116,6 @@ pub static EXTRA_EXPORTS: &[Export] = &[
     Export { name: "AtlAxGetControl", ptr: Ptr(super::atl::AtlAxGetControl as *const ()) },
     Export { name: "AtlAxGetHost", ptr: Ptr(super::atl::AtlAxGetHost as *const ()) },
     Export { name: "AtlRegisterClassCategoriesHelper", ptr: Ptr(super::atl::AtlRegisterClassCategoriesHelper as *const ()) },
-    Export { name: "AtlIPersistStreamInit_Load", ptr: Ptr(super::atl::AtlIPersistStreamInit_Load as *const ()) },
-    Export { name: "AtlIPersistStreamInit_Save", ptr: Ptr(super::atl::AtlIPersistStreamInit_Save as *const ()) },
-    Export { name: "AtlIPersistPropertyBag_Load", ptr: Ptr(super::atl::AtlIPersistPropertyBag_Load as *const ()) },
-    Export { name: "AtlIPersistPropertyBag_Save", ptr: Ptr(super::atl::AtlIPersistPropertyBag_Save as *const ()) },
     Export { name: "AtlGetObjectSourceInterface", ptr: Ptr(super::atl::AtlGetObjectSourceInterface as *const ()) },
 ];
 
@@ -126,22 +123,54 @@ pub static EXTRA_EXPORTS: &[Export] = &[
 // ATL 11.0 Version, AxWin, Registrar & TypeLib Exports
 // ---------------------------------------------------------------------------
 
+// ATL 10 and later use the expanded ATL_PROPMAP_ENTRY layout.
+pub unsafe extern "win64" fn AtlIPersistStreamInit_Load(
+    p_stm: *mut c_void,
+    p_map: *const c_void,
+    p_this: *mut c_void,
+    p_unk: *mut c_void,
+) -> HRESULT {
+    persist::stream_load(ATL_VER_110, p_stm, p_map, p_this, p_unk)
+}
+
+pub unsafe extern "win64" fn AtlIPersistStreamInit_Save(
+    p_stm: *mut c_void,
+    f_clear_dirty: BOOL,
+    p_map: *const c_void,
+    p_this: *mut c_void,
+    p_unk: *mut c_void,
+) -> HRESULT {
+    persist::stream_save(ATL_VER_110, p_stm, f_clear_dirty, p_map, p_this, p_unk)
+}
+
+pub unsafe extern "win64" fn AtlIPersistPropertyBag_Load(
+    p_prop_bag: *mut c_void,
+    p_error_log: *mut c_void,
+    p_map: *const c_void,
+    p_this: *mut c_void,
+    p_unk: *mut c_void,
+) -> HRESULT {
+    persist::bag_load(ATL_VER_110, p_prop_bag, p_error_log, p_map, p_this, p_unk)
+}
+
+pub unsafe extern "win64" fn AtlIPersistPropertyBag_Save(
+    p_prop_bag: *mut c_void,
+    f_clear_dirty: BOOL,
+    f_save_all: BOOL,
+    p_map: *const c_void,
+    p_this: *mut c_void,
+    p_unk: *mut c_void,
+) -> HRESULT {
+    persist::bag_save(ATL_VER_110, p_prop_bag, f_clear_dirty, f_save_all, p_map, p_this, p_unk)
+}
+
 pub unsafe extern "win64" fn AtlGetVersion(_reserved: *mut c_void) -> DWORD {
     ATL_VER_110
 }
 
 pub unsafe extern "win64" fn AtlAxWinInit() -> BOOL {
     atl_ax_win_init_with_names(
-        &[
-            "AtlAxWin110",
-            "AtlAxWinLic110",
-            "AtlAxWin100",
-            "AtlAxWinLic100",
-            "AtlAxWin90",
-            "AtlAxWinLic90",
-            "AtlAxWin80",
-            "AtlAxWinLic80",
-        ],
+        &["AtlAxWin110", "AtlAxWinLic110"],
         CS_GLOBALCLASS | CS_DBLCLKS,
     )
 }
@@ -671,16 +700,7 @@ pub unsafe extern "win64" fn AtlComModuleUnregisterServer(
     }
     if b_reg_typelib != 0 {
         let hinst_tlb = std::ptr::read_unaligned(std::ptr::addr_of!((*module).h_inst_typelib));
-        let mut path: *mut u16 = std::ptr::null_mut();
-        let mut tlib: *mut c_void = std::ptr::null_mut();
-        let hr = atl_load_typelib_impl(hinst_tlb, std::ptr::null(), &mut path, &mut tlib);
-        if hr < 0 {
-            return hr;
-        }
-        crate::misc::oleaut32::SysFreeString(path);
-        if !tlib.is_null() {
-            com_call_release(tlib);
-        }
+        return super::atl::atl_unregister_typelib_impl(hinst_tlb, std::ptr::null());
     }
     S_OK
 }

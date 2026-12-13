@@ -157,6 +157,21 @@ impl Cursor<'_> {
     }
 }
 
+// Cookie expiration needs every date and time field. Do not supply defaults
+// from today's clock or let an oversized decimal wrap to a valid SYSTEMTIME.
+// The caller validates calendar ranges during conversion to FILETIME.
+pub(in crate::misc) fn parse_wininet_date(text: &str) -> Option<SYSTEMTIME> {
+    for number in text
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|s| !s.is_empty())
+    {
+        number.parse::<u16>().ok()?;
+    }
+    let mut time = SYSTEMTIME::default();
+    Cursor(text.as_bytes()).wininet(&mut time)?;
+    Some(time)
+}
+
 pub(super) unsafe fn parse(
     src: *const u8,
     time: *mut SYSTEMTIME,
@@ -185,4 +200,31 @@ pub(super) unsafe fn parse(
     }
     time.write_unaligned(st);
     TRUE
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cookie_date_requires_complete_non_wrapping_fields() {
+        for text in [
+            "Sun, 06 Nov 1994 08:49:37 GMT",
+            "Sun, 06-Nov-94 08:49:37 GMT",
+            "Sun Nov  6 08:49:37 1994",
+        ] {
+            let time = parse_wininet_date(text).unwrap();
+            assert_eq!((time.wYear, time.wMonth, time.wDay), (1994, 11, 6));
+            assert_eq!((time.wHour, time.wMinute, time.wSecond), (8, 49, 37));
+        }
+        for text in [
+            "Sun, 06 Nov 1994",
+            "Sun, 06 Nov 1994 08:49:",
+            "Sun Nov  6 08:49:37",
+            "Sun, 06 Nov 1994 08:49:65537 GMT",
+            "Sun, 06 Nov 1994 ::",
+        ] {
+            assert!(parse_wininet_date(text).is_none(), "{text}");
+        }
+    }
 }

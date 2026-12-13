@@ -9,6 +9,8 @@
 //!
 //! Selected file, search and legacy handle routines adapted from Wine
 //! 12.0-rc2, dlls/{kernel32,kernelbase}/file.c, dlls/kernel32/path.c,
+//! dlls/kernelbase/process.c (SetStdHandleEx),
+//! dlls/kernelbase/memory.c (FlushViewOfFile, Copyright 1997 Alexandre Julliard),
 //! dlls/ntdll/{loader,path}.c (LGPL-2.1-or-later, see LICENSE-LGPL-2.1).
 //! Copyright 1993 John Burton and Erik Bos, 1995-2004 Alexandre Julliard,
 //! 2002 Dmitry Timoshkov for CodeWeavers, 2003 Eric Pouech, 2008 Jeff Zaroyko.
@@ -25,6 +27,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::fs::File;
 use std::mem::ManuallyDrop;
+use std::os::fd::AsFd;
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::path::{Path, PathBuf};
@@ -44,6 +47,7 @@ pub const INVALID_HANDLE_VALUE: HANDLE = usize::MAX as HANDLE;
 pub const INVALID_FILE_ATTRIBUTES: u32 = 0xFFFF_FFFF;
 pub const FILE_ATTRIBUTE_READONLY: u32 = 0x1;
 pub const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+pub const FILE_ATTRIBUTE_SYSTEM: u32 = 0x4;
 pub const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
 pub const FILE_ATTRIBUTE_ARCHIVE: u32 = 0x20;
 pub const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
@@ -91,7 +95,7 @@ const DARWIN_O_EVTONLY: libc::c_int = 0x8000;
 #[cfg(target_vendor = "apple")]
 const DARWIN_SO_NOSIGPIPE: libc::c_int = 0x1022;
 
-fn ntstatus_to_win32_local(s: usize) -> u32 {
+pub(crate) fn ntstatus_to_win32_local(s: usize) -> u32 {
     match s {
         STATUS_SUCCESS | STATUS_RECEIVE_EXPEDITED => 0,
         STATUS_PENDING => err::ERROR_IO_PENDING,
@@ -172,14 +176,23 @@ struct DirEnumState {
     cursor: usize,
 }
 
+mod ranges;
+mod sharing;
+pub(crate) use self::sharing::{is_file_in_use, reserve_file_share, FileShareLease};
+
 pub struct FileObj {
     file: ManuallyDrop<File>,
+    share: Option<Arc<FileShareLease>>,
+    range_owner: ranges::Owner,
     owned: bool,
     pub kind: FileKind,
     /// Windows path the file was opened with (absolute).
     pub win_path: String,
     pub host_path: Option<PathBuf>,
     pub access: u32,
+    /// Bound once when a console device is opened. Duplicate handles share
+    /// the same input or screen buffer even after CONOUT$ is switched.
+    pub(super) console: OnceLock<super::console::Binding>,
     pub flags: u32,
     pub append: bool,
     delete_on_close: Mutex<bool>,
@@ -191,19 +204,28 @@ pub struct FileObj {
     dir_watcher: Mutex<Option<Arc<DirWatcher>>>,
     /// Present for server-side named pipe handles created via `CreateNamedPipeW`/`A`.
     named_pipe_server: Option<Arc<NamedPipeServer>>,
+    /// Local pipe attributes and per-endpoint mode, shared by duplicate handles.
+    pipe_endpoint: Option<Box<pipes::Endpoint>>,
     /// Stateful directory enumeration cursor for `GetFileInformationByHandleEx` dir classes.
     dir_enum: Mutex<Option<DirEnumState>>,
 }
 
 impl FileObj {
+    pub(crate) fn completion_binding(&self) -> Arc<IoCompletionBinding> {
+        Arc::clone(&self.completion)
+    }
+
     fn new(file: File, kind: FileKind, win_path: String, host_path: Option<PathBuf>, access: u32, flags: u32) -> Self {
         FileObj {
             file: ManuallyDrop::new(file),
+            share: None,
+            range_owner: ranges::Owner::default(),
             owned: true,
             kind,
             win_path,
             host_path,
             access,
+            console: OnceLock::new(),
             flags,
             append: false,
             delete_on_close: Mutex::new(flags & FILE_FLAG_DELETE_ON_CLOSE != 0),
@@ -212,6 +234,7 @@ impl FileObj {
             peek_buf: Mutex::new(VecDeque::new()),
             dir_watcher: Mutex::new(None),
             named_pipe_server: None,
+            pipe_endpoint: None,
             dir_enum: Mutex::new(None),
         }
     }
@@ -245,6 +268,9 @@ impl FileObj {
         }
     }
     fn cancel_pending_io(&self, h: HANDLE, ov: Option<usize>, filter_tid: Option<u32>) -> usize {
+        if self.kind == FileKind::Disk {
+            return ranges::cancel(self, h, ov, filter_tid);
+        }
         let mut count = 0usize;
         if let Some(w) = self.dir_watcher.lock().unwrap().clone() {
             count += w.cancel_requests(h as usize, ov, filter_tid);
@@ -266,10 +292,8 @@ impl Drop for FileObj {
             srv.close_server();
         }
         if *self.delete_on_close.lock().unwrap() {
-            if let Some(p) = &self.host_path {
-                if !path::is_protected_host_remove_or_rename(p) {
-                    let _ = if self.kind == FileKind::Dir { std::fs::remove_dir(p) } else { std::fs::remove_file(p) };
-                }
+            if let Err(error) = sharing::delete_on_close(self) {
+                log::debug!("File delete on close skipped, Win32 error {error}");
             }
         }
         if self.owned {
@@ -280,6 +304,12 @@ impl Drop for FileObj {
 }
 
 impl KObject for FileObj {
+    fn on_handle_open(&self) {
+        self.range_owner.opened();
+    }
+    fn on_handle_close(&self) {
+        self.range_owner.closed(self);
+    }
     fn type_name(&self) -> &'static str {
         "File"
     }
@@ -287,6 +317,9 @@ impl KObject for FileObj {
         self
     }
     fn waitable(&self) -> Option<&dyn handles::Waitable> {
+        if let Some(binding) = self.console.get() {
+            return Some(binding.input_event());
+        }
         Some(&*self.completion.io_event)
     }
 }
@@ -301,6 +334,8 @@ pub fn close_handle_hook(h: HANDLE) -> bool {
     }
     if let Some(f) = get_file(h) {
         let _ = f.cancel_pending_io(h, None, None);
+    } else {
+        let _ = mailslot::cancel(h, None, None);
     }
     false
 }
@@ -322,7 +357,22 @@ pub(crate) fn wrap_owned_fd(
     win_path: String,
     access: u32,
 ) -> HANDLE {
-    let o = FileObj::new(File::from(fd), kind, win_path, None, access, 0);
+    wrap_owned_fd_with_share(fd, kind, win_path, access, None)
+}
+
+pub(crate) fn file_share_lease(h: HANDLE) -> Option<Arc<FileShareLease>> {
+    get_file(h)?.share.clone()
+}
+
+pub(crate) fn wrap_owned_fd_with_share(
+    fd: std::os::fd::OwnedFd,
+    kind: FileKind,
+    win_path: String,
+    access: u32,
+    share: Option<Arc<FileShareLease>>,
+) -> HANDLE {
+    let mut o = FileObj::new(File::from(fd), kind, win_path, None, access, 0);
+    o.share = share;
     handles::insert(Arc::new(o))
 }
 
@@ -380,7 +430,7 @@ fn std_handles() -> &'static Mutex<[HANDLE; 3]> {
                 kind,
                 ["CONIN$", "CONOUT$", "CONOUT$"][fd].into(),
                 None,
-                if fd == 0 { GENERIC_READ } else { GENERIC_WRITE },
+                if tty { GENERIC_READ | GENERIC_WRITE } else if fd == 0 { GENERIC_READ } else { GENERIC_WRITE },
                 0,
             );
             o.owned = false;
@@ -424,6 +474,10 @@ pub unsafe extern "win64" fn GetStdHandle(which: u32) -> HANDLE {
 }
 
 pub unsafe extern "win64" fn SetStdHandle(which: u32, h: HANDLE) -> BOOL {
+    SetStdHandleEx(which, h, std::ptr::null_mut())
+}
+
+pub unsafe extern "win64" fn SetStdHandleEx(which: u32, h: HANDLE, previous: *mut HANDLE) -> BOOL {
     let i = match which {
         STD_INPUT_HANDLE => 0,
         STD_OUTPUT_HANDLE => 1,
@@ -433,42 +487,41 @@ pub unsafe extern "win64" fn SetStdHandle(which: u32, h: HANDLE) -> BOOL {
             return FALSE;
         }
     };
-    std_handles().lock().unwrap()[i] = h;
+    let mut slots = std_handles().lock().unwrap();
+    if !previous.is_null() {
+        previous.write_unaligned(slots[i]);
+    }
+    slots[i] = h;
     TRUE
 }
 
-const DEFAULT_CONSOLE_COLORS: [u32; 16] = [
+pub(super) const DEFAULT_CONSOLE_COLORS: [u32; 16] = [
     0x0000_0000, 0x0080_0000, 0x0000_8000, 0x0080_8000,
     0x0000_0080, 0x0080_0080, 0x0000_8080, 0x00C0_C0C0,
     0x0080_8080, 0x00FF_0000, 0x0000_FF00, 0x00FF_FF00,
     0x0000_00FF, 0x00FF_00FF, 0x0000_FFFF, 0x00FF_FFFF,
 ];
 
-struct ConsoleSession {
-    attached: bool,
-    in_mode: u32,
-    out_mode: u32,
-    in_cp: u32,
-    out_cp: u32,
-    title: String,
-    attributes: u16,
+pub(super) struct ConsoleSession {
+    pub(super) attached: bool,
+    pub(super) in_mode: u32,
+    pub(super) in_cp: u32,
+    pub(super) out_cp: u32,
+    pub(super) data: super::console::Console,
     /// Handles created by the active `AllocConsole` / `AttachConsole` session so `FreeConsole` can detach cleanly.
     session_handles: Option<[usize; 3]>,
 }
 
-fn console_session() -> &'static Mutex<ConsoleSession> {
+pub(super) fn console_session() -> &'static Mutex<ConsoleSession> {
     static S: OnceLock<Mutex<ConsoleSession>> = OnceLock::new();
     S.get_or_init(|| {
         Mutex::new(ConsoleSession {
             attached: false,
             // ENABLE_PROCESSED_INPUT | ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT
             in_mode: 0x0007,
-            // ENABLE_PROCESSED_OUTPUT | ENABLE_WRAP_AT_EOL_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING
-            out_mode: 0x0007,
             in_cp: ACP,
             out_cp: ACP,
-            title: String::new(),
-            attributes: 7,
+            data: super::console::Console::default(),
             session_handles: None,
         })
     })
@@ -506,13 +559,88 @@ fn open_console_pty() -> Option<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)> {
     }
 }
 
+pub(super) fn open_console_device(
+    session: &ConsoleSession,
+    input: bool,
+    access: u32,
+    flags: u32,
+    handle_flags: u32,
+    screen: Option<super::console::ScreenRef>,
+) -> Result<HANDLE, u32> {
+    let index = if input { 0 } else { 1 };
+    let original = session.session_handles
+        .and_then(|hs| get_file(hs[index] as HANDLE))
+        .filter(|f| f.kind == FileKind::Console && is_console_input(f) == input);
+    let fd = original.as_ref().map_or(index as i32, |f| f.fd());
+    let copy = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
+    if copy < 0 {
+        return Err(errno_to_win32(last_errno()));
+    }
+    let name = if input { "CONIN$" } else { "CONOUT$" };
+    let obj = FileObj::new(
+        unsafe { File::from_raw_fd(copy) }, FileKind::Console, name.into(), None, access, flags,
+    );
+    session.data.bind(&obj, screen);
+    Ok(handles::insert_with_flags(Arc::new(obj), handle_flags))
+}
+
+impl FileObj {
+    // A reduced-access console grant keeps the original open object alive.
+    // Attributes such as disposition and priority still belong to that open.
+    fn shared_state(&self) -> &Self {
+        self.console.get().and_then(|binding| binding.original_file()).unwrap_or(self)
+    }
+}
+
+fn duplicate_console_grant(
+    obj: Arc<dyn KObject>,
+    desired: u32,
+) -> Result<Arc<dyn KObject>, super::threads::DuplicateError> {
+    use super::threads::DuplicateError;
+
+    fn expand_access(mask: u32) -> u32 {
+        // FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_GENERIC_EXECUTE and
+        // FILE_ALL_ACCESS from winnt.h. Preserve specific rights too.
+        let mut rights = mask & 0x0fff_ffff;
+        if mask & GENERIC_READ != 0 { rights |= 0x0012_0089; }
+        if mask & GENERIC_WRITE != 0 { rights |= 0x0012_0116; }
+        if mask & 0x2000_0000 != 0 { rights |= 0x0012_00a0; }
+        if mask & GENERIC_ALL != 0 { rights |= 0x001f_01ff; }
+        rights
+    }
+
+    let Some(source) = obj.as_any().downcast_ref::<FileObj>() else { return Ok(obj) };
+    let Some(binding) = source.console.get() else { return Ok(obj) };
+    if !super::console::is_live(source) {
+        return Err(DuplicateError::InvalidHandle);
+    }
+    let allowed = expand_access(source.access);
+    let requested = expand_access(desired);
+    if requested & !allowed != 0 {
+        return Err(DuplicateError::AccessDenied);
+    }
+    if requested == allowed {
+        return Ok(obj);
+    }
+    // The duplicated descriptor references the same POSIX open file
+    // description. The original Arc, completion binding, input event and
+    // screen survive closing either handle in either order.
+    let file = source.file().try_clone().map_err(|_| DuplicateError::InvalidHandle)?;
+    let mut grant = FileObj::new(file, FileKind::Console, source.win_path.clone(), None, desired, source.flags);
+    grant.share = source.share.clone();
+    grant.completion = source.completion.clone();
+    grant.append = source.append;
+    let _ = grant.console.set(binding.restricted(&obj));
+    Ok(Arc::new(grant))
+}
+
 fn is_console(h: HANDLE) -> bool {
-    get_file(h).is_some_and(|f| f.kind == FileKind::Console)
+    get_file(h).is_some_and(|f| super::console::is_live(&f))
 }
 
 /// True when `f` is a console handle referring to the console input buffer (`CONIN$`) rather than
 /// an output screen buffer (`CONOUT$`), independent of its granted read/write access mask.
-fn is_console_input(f: &FileObj) -> bool {
+pub(super) fn is_console_input(f: &FileObj) -> bool {
     if f.kind != FileKind::Console {
         return false;
     }
@@ -530,16 +658,27 @@ pub unsafe extern "win64" fn GetConsoleMode(h: HANDLE, mode: *mut u32) -> BOOL {
         set_err(err::ERROR_INVALID_HANDLE);
         return FALSE;
     };
-    if f.kind != FileKind::Console {
-        set_err(err::ERROR_INVALID_HANDLE);
+    let st = console_session().lock().unwrap();
+    if let Err(e) = super::console::check_mode_access(&f, &st, false) {
+        set_err(e);
         return FALSE;
     }
-    if !mode.is_null() {
-        let st = console_session().lock().unwrap();
-        let val = if is_console_input(&f) { st.in_mode } else { st.out_mode };
-        std::ptr::write_unaligned(mode, val);
+    if mode.is_null() {
+        set_err(err::ERROR_NOACCESS);
+        return FALSE;
     }
-    TRUE
+    let val = if is_console_input(&f) {
+        st.in_mode
+    } else {
+        match super::console::get_mode(&f, &st) {
+            Ok(mode) => mode,
+            Err(e) => {
+                set_err(e);
+                return FALSE;
+            }
+        }
+    };
+    super::console::store_dword(mode, val)
 }
 
 pub unsafe extern "win64" fn SetConsoleMode(h: HANDLE, mode: u32) -> BOOL {
@@ -547,40 +686,22 @@ pub unsafe extern "win64" fn SetConsoleMode(h: HANDLE, mode: u32) -> BOOL {
         set_err(err::ERROR_INVALID_HANDLE);
         return FALSE;
     };
-    if f.kind != FileKind::Console {
-        set_err(err::ERROR_INVALID_HANDLE);
+    let mut st = console_session().lock().unwrap();
+    if let Err(e) = super::console::check_mode_access(&f, &st, true) {
+        set_err(e);
         return FALSE;
     }
-    let mut st = console_session().lock().unwrap();
     if is_console_input(&f) {
         st.in_mode = mode;
-    } else {
-        st.out_mode = mode;
+    } else if let Err(e) = super::console::set_mode(&f, &st, mode) {
+        set_err(e);
+        return FALSE;
     }
     TRUE
 }
 
 pub unsafe extern "win64" fn GetNumberOfConsoleInputEvents(h: HANDLE, count: *mut u32) -> BOOL {
-    if count.is_null() {
-        set_err(err::ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    let Some(f) = get_file(h) else {
-        set_err(err::ERROR_INVALID_HANDLE);
-        return FALSE;
-    };
-    if !is_console_input(&f) || (f.access & GENERIC_READ) == 0 {
-        set_err(err::ERROR_INVALID_HANDLE);
-        return FALSE;
-    }
-    let mut avail: libc::c_int = 0;
-    let n = if libc::ioctl(f.fd(), libc::FIONREAD, &mut avail) == 0 && avail > 0 {
-        avail as u32
-    } else {
-        0
-    };
-    std::ptr::write_unaligned(count, n);
-    TRUE
+    super::console::input_count(h, count)
 }
 
 pub unsafe extern "win64" fn GetConsoleCP() -> u32 {
@@ -652,7 +773,7 @@ pub unsafe extern "win64" fn AllocConsole() -> BOOL {
                         FileKind::Console,
                         "CONIN$".into(),
                         None,
-                        GENERIC_READ,
+                        GENERIC_READ | GENERIC_WRITE,
                         0,
                     )));
                     let h_out = handles::insert(Arc::new(FileObj::new(
@@ -660,7 +781,7 @@ pub unsafe extern "win64" fn AllocConsole() -> BOOL {
                         FileKind::Console,
                         "CONOUT$".into(),
                         None,
-                        GENERIC_WRITE,
+                        GENERIC_READ | GENERIC_WRITE,
                         0,
                     )));
                     let h_err = handles::insert(Arc::new(FileObj::new(
@@ -668,7 +789,7 @@ pub unsafe extern "win64" fn AllocConsole() -> BOOL {
                         FileKind::Console,
                         "CONOUT$".into(),
                         None,
-                        GENERIC_WRITE,
+                        GENERIC_READ | GENERIC_WRITE,
                         0,
                     )));
                     [h_in, h_out, h_err]
@@ -682,25 +803,10 @@ pub unsafe extern "win64" fn AllocConsole() -> BOOL {
                     return FALSE;
                 }
             } else {
-                // Fallback if PTY limit reached: bind console handles to dup'd host stdio.
-                let mk = |fd: i32, name: &str, access: u32| -> Option<HANDLE> {
-                    let d = libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3);
-                    if d < 0 {
-                        return None;
-                    }
-                    Some(handles::insert(Arc::new(FileObj::new(
-                        File::from_raw_fd(d),
-                        FileKind::Console,
-                        name.into(),
-                        None,
-                        access,
-                        0,
-                    ))))
-                };
-                match (mk(0, "CONIN$", GENERIC_READ), mk(1, "CONOUT$", GENERIC_WRITE), mk(2, "CONOUT$", GENERIC_WRITE)) {
-                    (Some(a), Some(b), Some(c)) => [a, b, c],
-                    _ => {
-                        set_err(errno_to_win32(last_errno()));
+                match duplicate_console_stdio() {
+                    Ok(handles) => handles,
+                    Err(error) => {
+                        set_err(error);
                         return FALSE;
                     }
                 }
@@ -708,38 +814,51 @@ pub unsafe extern "win64" fn AllocConsole() -> BOOL {
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let mk = |fd: i32, name: &str, access: u32| -> Option<HANDLE> {
-                let d = libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3);
-                if d < 0 {
-                    return None;
-                }
-                Some(handles::insert(Arc::new(FileObj::new(
-                    File::from_raw_fd(d),
-                    FileKind::Console,
-                    name.into(),
-                    None,
-                    access,
-                    0,
-                ))))
-            };
-            match (mk(0, "CONIN$", GENERIC_READ), mk(1, "CONOUT$", GENERIC_WRITE), mk(2, "CONOUT$", GENERIC_WRITE)) {
-                (Some(a), Some(b), Some(c)) => [a, b, c],
-                _ => {
-                    set_err(errno_to_win32(last_errno()));
+            match duplicate_console_stdio() {
+                Ok(handles) => handles,
+                Err(error) => {
+                    set_err(error);
                     return FALSE;
                 }
             }
         }
     };
-    {
-        let mut hs = std_handles().lock().unwrap();
-        *hs = new_handles;
-    }
-    st.attached = true;
-    st.in_mode = 0x0007;
-    st.out_mode = 0x0007;
-    st.session_handles = Some([new_handles[0] as usize, new_handles[1] as usize, new_handles[2] as usize]);
+    bind_console_session(&mut st, new_handles);
     TRUE
+}
+
+/// Acquire all three descriptors before inserting any kernel handle. A
+/// failure on stdout or stderr drops the earlier copies without publishing
+/// a partially attached console.
+fn duplicate_console_stdio() -> Result<[HANDLE; 3], u32> {
+    let duplicate = |fd: i32| -> Result<File, u32> {
+        let copy = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
+        if copy < 0 {
+            return Err(errno_to_win32(last_errno()));
+        }
+        Ok(unsafe { File::from_raw_fd(copy) })
+    };
+    Ok([
+        (duplicate(0)?, "CONIN$"),
+        (duplicate(1)?, "CONOUT$"),
+        (duplicate(2)?, "CONOUT$"),
+    ].map(|(file, name)| {
+        handles::insert(Arc::new(FileObj::new(
+            file, FileKind::Console, name.into(), None, GENERIC_READ | GENERIC_WRITE, 0,
+        )))
+    }))
+}
+
+fn bind_console_session(session: &mut ConsoleSession, handles: [HANDLE; 3]) {
+    session.data.detach();
+    session.data = super::console::Console::new(handles);
+    session.attached = true;
+    session.in_mode = super::console::DEFAULT_INPUT_MODE;
+    session.session_handles = Some(handles.map(|h| h as usize));
+    // SetConsoleCtrlHandler registrations are scoped to the attachment.
+    *console_ctrl_state().lock().unwrap() = ConsoleCtrlState::default();
+    // Publish the handles only after their input and output objects are bound.
+    *std_handles().lock().unwrap() = handles;
 }
 
 pub unsafe extern "win64" fn FreeConsole() -> BOOL {
@@ -749,6 +868,9 @@ pub unsafe extern "win64" fn FreeConsole() -> BOOL {
         return TRUE;
     }
     st.attached = false;
+    st.data.detach();
+    st.data = super::console::Console::default();
+    *console_ctrl_state().lock().unwrap() = ConsoleCtrlState::default();
     if let Some(old) = st.session_handles.take() {
         let mut hs = std_handles().lock().unwrap();
         for (i, &h_raw) in old.iter().enumerate() {
@@ -763,7 +885,7 @@ pub unsafe extern "win64" fn FreeConsole() -> BOOL {
                     kind,
                     ["CONIN$", "CONOUT$", "CONOUT$"][i].into(),
                     None,
-                    if i == 0 { GENERIC_READ } else { GENERIC_WRITE },
+                    if tty { GENERIC_READ | GENERIC_WRITE } else if i == 0 { GENERIC_READ } else { GENERIC_WRITE },
                     0,
                 );
                 o.owned = false;
@@ -786,129 +908,28 @@ pub unsafe extern "win64" fn AttachConsole(pid: u32) -> BOOL {
         set_err(err::ERROR_INVALID_HANDLE);
         return FALSE;
     }
-    let mk = |fd: i32, name: &str, access: u32| -> Option<HANDLE> {
-        let d = libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3);
-        if d < 0 {
-            return None;
-        }
-        Some(handles::insert(Arc::new(FileObj::new(
-            File::from_raw_fd(d),
-            FileKind::Console,
-            name.into(),
-            None,
-            access,
-            0,
-        ))))
-    };
-    let (Some(a), Some(b), Some(c)) = (
-        mk(0, "CONIN$", GENERIC_READ),
-        mk(1, "CONOUT$", GENERIC_WRITE),
-        mk(2, "CONOUT$", GENERIC_WRITE),
-    ) else {
+    let Ok(handles) = duplicate_console_stdio() else {
         set_err(err::ERROR_INVALID_HANDLE);
         return FALSE;
     };
-    {
-        let mut hs = std_handles().lock().unwrap();
-        *hs = [a, b, c];
-    }
-    st.attached = true;
-    st.session_handles = Some([a as usize, b as usize, c as usize]);
+    bind_console_session(&mut st, handles);
     TRUE
 }
+
 pub unsafe extern "win64" fn GetConsoleWindow() -> HWND {
     std::ptr::null_mut()
 }
 
 pub unsafe extern "win64" fn GetConsoleScreenBufferInfo(h: HANDLE, info: *mut u16) -> BOOL {
-    if !is_console(h) {
-        set_err(err::ERROR_INVALID_HANDLE);
-        return FALSE;
-    }
-    if info.is_null() {
-        set_err(err::ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    // Query real terminal window size via TIOCGWINSZ when available.
-    let (cols, rows) = get_file(h)
-        .and_then(|f| {
-            let mut ws: libc::winsize = std::mem::zeroed();
-            if libc::ioctl(f.fd(), libc::TIOCGWINSZ, &mut ws) == 0 && ws.ws_col > 0 && ws.ws_row > 0 {
-                Some((ws.ws_col, ws.ws_row))
-            } else {
-                None
-            }
-        })
-        .unwrap_or((120, 50));
-    let st = console_session().lock().unwrap();
-    // COORD dwSize, COORD cursor, WORD attr, SMALL_RECT window, COORD max
-    let vals: [u16; 11] = [
-        cols,
-        rows.max(9000),
-        0,
-        0,
-        st.attributes,
-        0,
-        0,
-        cols.saturating_sub(1),
-        rows.saturating_sub(1),
-        cols,
-        rows,
-    ];
-    std::ptr::copy_nonoverlapping(vals.as_ptr() as *const u8, info as *mut u8, 22);
-    TRUE
+    super::console::screen_info(h, info.cast(), false)
 }
 
 pub unsafe extern "win64" fn GetConsoleScreenBufferInfoEx(h: HANDLE, info: *mut u8) -> BOOL {
-    if !is_console(h) {
-        set_err(err::ERROR_INVALID_HANDLE);
-        return FALSE;
-    }
-    if info.is_null() || std::ptr::read_unaligned(info as *const u32) < 96 {
-        set_err(err::ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    let (cols, rows) = get_file(h)
-        .and_then(|f| {
-            let mut ws: libc::winsize = std::mem::zeroed();
-            if libc::ioctl(f.fd(), libc::TIOCGWINSZ, &mut ws) == 0 && ws.ws_col > 0 && ws.ws_row > 0 {
-                Some((ws.ws_col as i16, ws.ws_row as i16))
-            } else {
-                None
-            }
-        })
-        .unwrap_or((120, 50));
-    let st = console_session().lock().unwrap();
-    std::ptr::write_unaligned(info as *mut u32, 96u32);
-    std::ptr::write_unaligned(info.add(4) as *mut [i16; 2], [cols, rows.max(9000)]);
-    std::ptr::write_unaligned(info.add(8) as *mut [i16; 2], [0i16, 0i16]);
-    std::ptr::write_unaligned(info.add(12) as *mut u16, st.attributes);
-    std::ptr::write_unaligned(info.add(14) as *mut [i16; 4], [0i16, 0i16, cols, rows]);
-    std::ptr::write_unaligned(info.add(22) as *mut [i16; 2], [cols, rows]);
-    std::ptr::write_unaligned(info.add(26) as *mut u16, 0x00F5u16);
-    std::ptr::write_unaligned(info.add(28) as *mut BOOL, FALSE);
-    std::ptr::write_unaligned(info.add(32) as *mut [u32; 16], DEFAULT_CONSOLE_COLORS);
-    TRUE
+    super::console::screen_info(h, info, true)
 }
 
 pub unsafe extern "win64" fn SetConsoleScreenBufferInfoEx(h: HANDLE, info: *const u8) -> BOOL {
-    if !is_console(h) {
-        set_err(err::ERROR_INVALID_HANDLE);
-        return FALSE;
-    }
-    if info.is_null() || std::ptr::read_unaligned(info as *const u32) < 96 {
-        set_err(err::ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    let buf_size = std::ptr::read_unaligned(info.add(4) as *const [i16; 2]);
-    let sr_window = std::ptr::read_unaligned(info.add(14) as *const [i16; 4]);
-    // Host POSIX terminal/pipe consoles do not support modifying screen buffer geometry,
-    // scrollback window rectangles, or the 16-color console palette table.
-    log::warn!(
-        "kernel32: SetConsoleScreenBufferInfoEx(buf_size={buf_size:?}, sr_window={sr_window:?}) unsupported on host terminal"
-    );
-    set_err(err::ERROR_NOT_SUPPORTED);
-    FALSE
+    super::console::set_screen_info(h, info)
 }
 
 pub unsafe extern "win64" fn SetCurrentConsoleFontEx(
@@ -920,52 +941,25 @@ pub unsafe extern "win64" fn SetCurrentConsoleFontEx(
         set_err(err::ERROR_INVALID_HANDLE);
         return FALSE;
     }
-    if info.is_null() || std::ptr::read_unaligned(info as *const u32) < 84 {
-        set_err(err::ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    let font_size = std::ptr::read_unaligned(info.add(8) as *const [i16; 2]);
-    let mut face_units = Vec::with_capacity(32);
-    for i in 0..32 {
-        let ch = std::ptr::read_unaligned(info.add(20 + i * 2) as *const u16);
-        if ch == 0 {
-            break;
-        }
-        face_units.push(ch);
-    }
-    let face = String::from_utf16_lossy(&face_units);
-    // Host POSIX terminal/pipe consoles do not support changing the terminal emulator's font face or cell size.
-    log::warn!(
-        "kernel32: SetCurrentConsoleFontEx(face={face:?}, size={font_size:?}) unsupported on host terminal"
-    );
-    set_err(err::ERROR_NOT_SUPPORTED);
-    FALSE
+    super::console::set_current_font(h, info)
 }
 
 pub unsafe extern "win64" fn SetConsoleTextAttribute(h: HANDLE, a: u16) -> BOOL {
-    if is_console(h) {
-        console_session().lock().unwrap().attributes = a;
-    }
-    TRUE
+    super::console::set_attributes(h, a)
 }
 pub unsafe extern "win64" fn SetConsoleTitleA(t: LPCSTR) -> BOOL {
-    let s = from_ansi(t);
-    log::info!("SetConsoleTitle: {s}");
-    console_session().lock().unwrap().title = s;
-    TRUE
+    super::console::set_title(t, false)
 }
 pub unsafe extern "win64" fn SetConsoleTitleW(t: LPCWSTR) -> BOOL {
-    let s = from_wide(t);
-    log::info!("SetConsoleTitle: {s}");
-    console_session().lock().unwrap().title = s;
-    TRUE
+    super::console::set_title(t.cast(), true)
 }
-pub unsafe extern "win64" fn SetConsoleScreenBufferSize(_h: HANDLE, _c: u32) -> BOOL {
-    TRUE
+pub unsafe extern "win64" fn SetConsoleScreenBufferSize(h: HANDLE, size: u32) -> BOOL {
+    super::console::set_buffer_size(h, size)
 }
-pub unsafe extern "win64" fn SetConsoleWindowInfo(_h: HANDLE, _abs: BOOL, _r: *const u16) -> BOOL {
-    TRUE
+pub unsafe extern "win64" fn SetConsoleWindowInfo(h: HANDLE, absolute: BOOL, rect: *const u16) -> BOOL {
+    super::console::set_window(h, absolute, rect)
 }
+#[derive(Default)]
 struct ConsoleCtrlState {
     handlers: Vec<usize>,
     ignore_ctrl_c: bool,
@@ -973,7 +967,7 @@ struct ConsoleCtrlState {
 
 fn console_ctrl_state() -> &'static Mutex<ConsoleCtrlState> {
     static S: OnceLock<Mutex<ConsoleCtrlState>> = OnceLock::new();
-    S.get_or_init(|| Mutex::new(ConsoleCtrlState { handlers: Vec::new(), ignore_ctrl_c: false }))
+    S.get_or_init(|| Mutex::new(ConsoleCtrlState::default()))
 }
 
 pub unsafe extern "win64" fn SetConsoleCtrlHandler(handler: *const c_void, add: BOOL) -> BOOL {
@@ -1023,52 +1017,52 @@ pub unsafe extern "win64" fn GenerateConsoleCtrlEvent(ctrl_event: u32, process_g
 }
 
 pub unsafe extern "win64" fn WriteConsoleW(h: HANDLE, buf: *const u16, n: u32, written: *mut u32, _r: *mut c_void) -> BOOL {
-    let byte_len = (n as usize).saturating_mul(2);
-    let s = if byte_len > 0 && crate::kernel32::memory::needs_io_read_staging(buf as usize, byte_len) {
-        let mut raw = vec![0u8; byte_len];
-        if let Err(e) = crate::kernel32::memory::read_guest_io_bytes(buf as *const u8, &mut raw) {
-            set_err(errno_to_win32(e));
-            return FALSE;
+    let Some(f) = get_file(h) else {
+        if !written.is_null() {
+            super::console::store_dword(written, 0);
         }
-        let units: Vec<u16> = raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-        String::from_utf16_lossy(&units)
-    } else {
-        String::from_utf16_lossy(std::slice::from_raw_parts(buf, n as usize))
+        set_err(err::ERROR_INVALID_HANDLE);
+        return FALSE;
     };
-    let ok = WriteFile(h, s.as_ptr() as _, s.len() as u32, std::ptr::null_mut(), std::ptr::null_mut());
-    if !written.is_null() {
-        *written = if ok != 0 { n } else { 0 };
-    }
-    ok
+    super::console::write_stream(&f, buf.cast(), n, written, true)
 }
 
 pub unsafe extern "win64" fn WriteConsoleA(h: HANDLE, buf: *const u8, n: u32, written: *mut u32, _r: *mut c_void) -> BOOL {
-    WriteFile(h, buf as _, n, written, std::ptr::null_mut())
+    let Some(f) = get_file(h) else {
+        if !written.is_null() {
+            super::console::store_dword(written, 0);
+        }
+        set_err(err::ERROR_INVALID_HANDLE);
+        return FALSE;
+    };
+    super::console::write_stream(&f, buf, n, written, false)
 }
 
 pub unsafe extern "win64" fn ReadConsoleA(h: HANDLE, buf: *mut u8, n: u32, read: *mut u32, _c: *mut c_void) -> BOOL {
-    ReadFile(h, buf as _, n, read, std::ptr::null_mut())
-}
-
-pub unsafe extern "win64" fn ReadConsoleW(h: HANDLE, buf: *mut u16, n: u32, read: *mut u32, _c: *mut c_void) -> BOOL {
-    let mut tmp = vec![0u8; n as usize];
-    let mut got = 0u32;
-    if ReadFile(h, tmp.as_mut_ptr() as _, n, &mut got, std::ptr::null_mut()) == 0 {
+    if n > i32::MAX as u32 {
+        set_err(err::ERROR_NOT_ENOUGH_MEMORY);
         return FALSE;
     }
-    let w = to_wide(&String::from_utf8_lossy(&tmp[..got as usize]));
-    let k = w.len().min(n as usize);
-    if k > 0 {
-        let bytes = std::slice::from_raw_parts(w.as_ptr() as *const u8, k * 2);
-        if let Err(e) = crate::kernel32::memory::write_guest_io_bytes(buf as *mut u8, bytes) {
-            set_err(errno_to_win32(e));
-            return FALSE;
+    let Some(f) = get_file(h) else {
+        set_err(err::ERROR_INVALID_HANDLE);
+        return FALSE;
+    };
+    super::console::read_stream(&f, buf, n, read, false, std::ptr::null_mut())
+}
+
+pub unsafe extern "win64" fn ReadConsoleW(h: HANDLE, buf: *mut u16, n: u32, read: *mut u32, control: *mut c_void) -> BOOL {
+    if n > i32::MAX as u32 {
+        set_err(err::ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    let Some(f) = get_file(h) else {
+        if !read.is_null() {
+            super::console::store_dword(read, 0);
         }
-    }
-    if !read.is_null() {
-        *read = k as u32;
-    }
-    TRUE
+        set_err(err::ERROR_INVALID_HANDLE);
+        return FALSE;
+    };
+    super::console::read_stream(&f, buf.cast(), n, read, true, control.cast())
 }
 
 // This runtime uses CP_UTF8 for both ACP and OEMCP. The selected mode is
@@ -1118,9 +1112,7 @@ fn is_raw_device(name: &str) -> Result<bool, u32> {
     if path::is_volume_guid_path(name) {
         // Our single synthetic volume identifier cannot resolve a child
         // path to a specific DOS drive. A device is never a file sink.
-        return if path::normalize(name).eq_ignore_ascii_case(
-            r"\\?\Volume{00000000-0000-0000-0000-000000000001}",
-        ) {
+        return if path::normalize(name).eq_ignore_ascii_case(volume::ROOT.trim_end_matches('\\')) {
             Ok(true)
         } else {
             Err(err::ERROR_PATH_NOT_FOUND)
@@ -1140,16 +1132,23 @@ fn null_file() -> File {
     File::options().read(true).write(true).open("/dev/null").expect("/dev/null")
 }
 
+mod mailslot;
+// @exports CreateMailslotA CreateMailslotW GetMailslotInfo SetMailslotInfo
+pub use self::mailslot::{CreateMailslotA, CreateMailslotW, GetMailslotInfo, SetMailslotInfo};
+
 pub fn create_file(name: &str, access: u32, disposition: u32, flags: u32) -> Result<HANDLE, u32> {
-    create_file_inner(name, access, disposition, flags, 0)
+    create_file_inner(name, access, 3, disposition, flags, 0)
 }
 
-fn create_file_inner(name: &str, access: u32, disposition: u32, flags: u32, handle_flags: u32) -> Result<HANDLE, u32> {
+fn create_file_inner(name: &str, access: u32, share: u32, disposition: u32, flags: u32, handle_flags: u32) -> Result<HANDLE, u32> {
     let wants_read = access & (GENERIC_READ | GENERIC_ALL | FILE_READ_DATA) != 0;
     let wants_write = access & (GENERIC_WRITE | GENERIC_ALL | FILE_WRITE_DATA | FILE_APPEND_DATA) != 0;
 
     if let Some(norm) = normalize_pipe_name(name) {
         return connect_named_pipe_client(&norm, name, access, flags, handle_flags);
+    }
+    if let Some(writer) = mailslot::open_writer(name, access, share, disposition, handle_flags) {
+        return writer;
     }
 
     if is_raw_device(name)? {
@@ -1161,19 +1160,19 @@ fn create_file_inner(name: &str, access: u32, disposition: u32, flags: u32, hand
         return Ok(handles::insert_with_flags(Arc::new(o), handle_flags));
     }
     if let Some(dev) = path::device_name(name) {
-        let (file, kind, canon) = match dev {
-            "NUL" => (null_file(), FileKind::Null, "NUL"),
-            "CONIN$" => (unsafe { File::from_raw_fd(libc::dup(0)) }, FileKind::Console, "CONIN$"),
-            "CONOUT$" => (unsafe { File::from_raw_fd(libc::dup(1)) }, FileKind::Console, "CONOUT$"),
-            _ => {
-                if wants_read && !wants_write {
-                    (unsafe { File::from_raw_fd(libc::dup(0)) }, FileKind::Console, "CONIN$")
-                } else {
-                    (unsafe { File::from_raw_fd(libc::dup(1)) }, FileKind::Console, "CONOUT$")
-                }
-            }
-        };
-        let o = FileObj::new(file, kind, canon.into(), None, access, flags);
+        if dev != "NUL" {
+            let input = match dev {
+                "CONIN$" => true,
+                "CONOUT$" => false,
+                // CreateFileW's CON alias chooses the buffer by access.
+                // Request both directions using CONIN$ or CONOUT$ instead.
+                "CON" if wants_read && wants_write => return Err(err::ERROR_FILE_NOT_FOUND),
+                _ => wants_read && !wants_write,
+            };
+            let session = console_session().lock().unwrap();
+            return open_console_device(&session, input, access, flags, handle_flags, None);
+        }
+        let o = FileObj::new(null_file(), FileKind::Null, "NUL".into(), None, access, flags);
         return Ok(handles::insert_with_flags(Arc::new(o), handle_flags));
     }
 
@@ -1254,10 +1253,24 @@ fn create_file_inner(name: &str, access: u32, disposition: u32, flags: u32, hand
     if mutating && path::is_protected_fd(f.as_raw_fd()) {
         return Err(err::ERROR_ACCESS_DENIED);
     }
-    if exists && matches!(disposition, CREATE_ALWAYS | TRUNCATE_EXISTING) {
+    let truncate = exists && matches!(disposition, CREATE_ALWAYS | TRUNCATE_EXISTING);
+    let mut share_access = access;
+    if truncate {
+        share_access |= FILE_WRITE_DATA;
+    }
+    if delete_on_close {
+        share_access |= DELETE_ACCESS;
+    }
+    let lease = reserve_file_share(f.as_fd(), share_access, share)?;
+    if truncate {
         f.set_len(0).map_err(|e| io_err(&e))?;
     }
+    if !exists && flags & attrs::MASK != 0 {
+        let metadata = f.metadata().map_err(|e| io_err(&e))?;
+        attrs::remember(&metadata, flags, &win);
+    }
     let mut o = FileObj::new(f, FileKind::Disk, win, Some(host), access, flags);
+    o.share = Some(lease);
     o.append = access & FILE_APPEND_DATA != 0 && access & (FILE_WRITE_DATA | GENERIC_WRITE) == 0;
     let h = handles::insert_with_flags(Arc::new(o), handle_flags);
     // Windows reports ERROR_ALREADY_EXISTS on success for these dispositions.
@@ -1272,7 +1285,7 @@ fn create_file_inner(name: &str, access: u32, disposition: u32, flags: u32, hand
 pub unsafe extern "win64" fn CreateFileW(
     name: LPCWSTR,
     access: u32,
-    _share: u32,
+    share: u32,
     sec: *mut c_void,
     disposition: u32,
     flags: u32,
@@ -1283,7 +1296,7 @@ pub unsafe extern "win64" fn CreateFileW(
         return h;
     }
     let hflags = sec_attr_inherit_flags(sec);
-    match create_file_inner(&n, access, disposition, flags, hflags) {
+    match create_file_inner(&n, access, share, disposition, flags, hflags) {
         Ok(h) => {
             log::debug!("CreateFileW({n:?}, {access:#x}, disp={disposition}) -> {h:p}");
             h
@@ -1345,12 +1358,12 @@ pub(crate) fn file_win_path(h: HANDLE) -> Option<(String, bool)> {
     get_file(h).map(|f| (f.win_path.clone(), f.kind == FileKind::Dir))
 }
 
-pub unsafe extern "win64" fn ReOpenFile(h: HANDLE, access: u32, _share: u32, flags: u32) -> HANDLE {
+pub unsafe extern "win64" fn ReOpenFile(h: HANDLE, access: u32, share: u32, flags: u32) -> HANDLE {
     let Some(f) = get_file(h) else {
         set_err(err::ERROR_INVALID_HANDLE);
         return INVALID_HANDLE_VALUE;
     };
-    match create_file(&f.win_path, access, OPEN_EXISTING, flags) {
+    match create_file_inner(&f.win_path, access, share, OPEN_EXISTING, flags, 0) {
         Ok(h) => h,
         Err(e) => {
             set_err(e);
@@ -1542,6 +1555,19 @@ pub unsafe extern "win64" fn OpenFile(name: LPCSTR, ofs: *mut u8, mode: u32) -> 
 // Read / write
 // ---------------------------------------------------------------------------
 
+mod backup;
+// @exports BackupRead BackupSeek
+pub use self::backup::{BackupRead, BackupSeek};
+
+mod pending;
+use self::pending::PendingIo;
+pub(crate) use self::pending::thread_io_pending;
+
+mod scatter;
+// @exports ReadFileScatter WriteFileGather
+pub use self::scatter::{ReadFileScatter, WriteFileGather};
+pub(crate) use self::scatter::scatter_gather_io;
+
 #[repr(C)]
 pub struct OVERLAPPED {
     pub internal: usize,
@@ -1570,6 +1596,7 @@ pub(crate) fn win32_to_ntstatus(win32_err: u32) -> usize {
         995 => STATUS_CANCELLED, // ERROR_OPERATION_ABORTED
         997 => STATUS_PENDING,   // ERROR_IO_PENDING
         38 => STATUS_END_OF_FILE,
+        ranges::VIOLATION => 0xC000_0054, // STATUS_FILE_LOCK_CONFLICT
         109 => 0xC000_014B,      // ERROR_BROKEN_PIPE -> STATUS_PIPE_BROKEN
         2 => 0xC000_0034,        // ERROR_FILE_NOT_FOUND -> STATUS_OBJECT_NAME_NOT_FOUND
         5 => 0xC000_0022,        // ERROR_ACCESS_DENIED -> STATUS_ACCESS_DENIED
@@ -1819,16 +1846,104 @@ unsafe fn try_nonblocking_pipe_write(fd: i32, buf: *const u8, n: usize) -> Resul
     try_nonblocking_pipe_write_raw(fd, buf, n)
 }
 
+// Console buffers, counts and OVERLAPPED fields can be valid guest subpages
+// whose enclosing host page is inaccessible. Preserve the usual atomic
+// completion stores when possible and stage only the protected case.
+unsafe fn transfer_console_file(
+    f: &FileObj,
+    reading: bool,
+    buf: *mut u8,
+    n: u32,
+    count: *mut u32,
+    ov: *mut OVERLAPPED,
+) -> BOOL {
+    use super::memory;
+    if !count.is_null() && super::console::store_dword(count, 0) == FALSE {
+        return FALSE;
+    }
+    if n > 0 && buf.is_null() {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    let status_size = 2 * std::mem::size_of::<usize>();
+    let completion = if ov.is_null() {
+        None
+    } else {
+        // Capture hEvent and pin the actual object before a blocking read.
+        if !memory::guest_io_accessible(ov as usize, std::mem::size_of::<OVERLAPPED>(), false)
+            || !memory::guest_io_accessible(ov as usize, status_size, true)
+        {
+            set_err(err::ERROR_NOACCESS);
+            return FALSE;
+        }
+        let mut raw = [0u8; std::mem::size_of::<usize>()];
+        let event_ptr = ov.cast::<u8>().wrapping_add(std::mem::offset_of!(OVERLAPPED, h_event));
+        if let Err(e) = memory::read_guest_io_bytes(event_ptr, &mut raw) {
+            set_err(errno_to_win32(e));
+            return FALSE;
+        }
+        let raw = usize::from_ne_bytes(raw);
+        let event = match raw & !1 {
+            0 => None,
+            value => match handles::get_as::<Event>(value as HANDLE) {
+                Some(e) => Some(e),
+                None => {
+                    set_err(err::ERROR_INVALID_HANDLE);
+                    return FALSE;
+                }
+            },
+        };
+        Some((event, if raw & 1 == 0 { ov as usize } else { 0 }))
+    };
+    let mut done = 0;
+    let ok = if reading {
+        super::console::read_stream(f, buf, n, &mut done, false, std::ptr::null_mut())
+    } else {
+        super::console::write_stream(f, buf, n, &mut done, false)
+    };
+    if ok == FALSE || (!count.is_null() && super::console::store_dword(count, done) == FALSE) {
+        return FALSE;
+    }
+    if let Some((event, context)) = completion {
+        let bytes = done as usize;
+        let publish = || {
+            if memory::inaccessible(ov as usize, status_size, true).is_none() {
+                store_ov_internal_high(ov, bytes);
+                store_ov_internal(ov, STATUS_SUCCESS);
+            } else {
+                if !memory::guest_io_accessible(ov as usize, status_size, true) {
+                    return Err(err::ERROR_NOACCESS);
+                }
+                let high = ov.cast::<usize>().wrapping_add(1).cast::<u8>();
+                memory::write_guest_io_bytes(high, &bytes.to_ne_bytes()).map_err(errno_to_win32)?;
+                std::sync::atomic::fence(Ordering::Release);
+                memory::write_guest_io_bytes(ov.cast(), &STATUS_SUCCESS.to_ne_bytes()).map_err(errno_to_win32)?;
+            }
+            Ok(())
+        };
+        if let Err(e) = publish_io_completion(
+            Some(&f.completion), event, context, STATUS_SUCCESS, bytes, true, publish, || {},
+        ) {
+            set_err(e);
+            return FALSE;
+        }
+    }
+    TRUE
+}
+
 pub unsafe extern "win64" fn ReadFile(h: HANDLE, buf: *mut c_void, n: u32, read: *mut u32, ov: *mut OVERLAPPED) -> BOOL {
     if let Some(r) = crate::misc::hid::read_file(h, buf, n, read, ov) {
         return r;
     }
+    let file = get_file(h);
+    if let Some(f) = file.as_ref().filter(|f| f.kind == FileKind::Console) {
+        return transfer_console_file(f, true, buf.cast(), n, read, ov);
+    }
     if !read.is_null() {
         std::ptr::write_unaligned(read, 0);
     }
-    let Some(f) = get_file(h) else {
-        set_err(err::ERROR_INVALID_HANDLE);
-        return FALSE;
+    let Some(f) = file else {
+        return mailslot::transfer(h, true, buf, n, read, ov, None);
     };
     if f.kind == FileKind::Device {
         set_err(err::ERROR_INVALID_FUNCTION);
@@ -1839,6 +1954,10 @@ pub unsafe extern "win64" fn ReadFile(h: HANDLE, buf: *mut c_void, n: u32, read:
         return FALSE;
     }
     if f.kind == FileKind::Pipe {
+        if !f.permit_pipe_operation(true) {
+            set_err(err::ERROR_ACCESS_DENIED);
+            return FALSE;
+        }
         let target = match f.io_pipe_target() {
             Ok(t) => t,
             Err(e) => {
@@ -1854,7 +1973,7 @@ pub unsafe extern "win64" fn ReadFile(h: HANDLE, buf: *mut c_void, n: u32, read:
                 return FALSE;
             }
         };
-        if from_peek > 0 || n == 0 {
+        if from_peek > 0 || (n == 0 && !f.message_pipe()) {
             if !read.is_null() {
                 std::ptr::write_unaligned(read, from_peek as u32);
             }
@@ -1863,18 +1982,29 @@ pub unsafe extern "win64" fn ReadFile(h: HANDLE, buf: *mut c_void, n: u32, read:
             }
             return TRUE;
         }
-        if !ov.is_null() {
-            match try_nonblocking_pipe_read(fd, buf as *mut u8, n as usize) {
-                Ok(Some(0)) => {
+        let nowait = f.pipe_nowait();
+        if !ov.is_null() || nowait || f.message_pipe() {
+            match messages::begin_read(&f, target.conn(), fd, buf.cast(), n as usize, ov.is_null() && !nowait) {
+                Ok(Some((STATUS_PIPE_BROKEN, _))) => {
                     set_err(err::ERROR_BROKEN_PIPE);
                     return FALSE;
                 }
-                Ok(Some(got)) => {
+                Ok(Some((status, got))) => {
                     if !read.is_null() {
                         std::ptr::write_unaligned(read, got as u32);
                     }
-                    complete_overlapped_binding(Some(&f.completion), ov, STATUS_SUCCESS, got, true);
+                    if !ov.is_null() {
+                        complete_overlapped_binding(Some(&f.completion), ov, status, got, true);
+                    }
+                    if status != STATUS_SUCCESS {
+                        set_err(ntstatus_to_win32_local(status));
+                        return FALSE;
+                    }
                     return TRUE;
+                }
+                Ok(None) if nowait => {
+                    set_err(pipes::ERROR_NO_DATA);
+                    return FALSE;
                 }
                 Ok(None) => {
                     f.completion.io_event.reset();
@@ -1898,6 +2028,7 @@ pub unsafe extern "win64" fn ReadFile(h: HANDLE, buf: *mut c_void, n: u32, read:
             }
         }
         // Synchronous blocking pipe read (also waits via poll if fd has O_NONBLOCK).
+        let _pending = PendingIo::begin();
         let stage_len = if crate::kernel32::memory::needs_io_write_staging(buf as usize, n as usize) {
             (n as usize).min(1024 * 1024)
         } else {
@@ -1950,7 +2081,9 @@ pub unsafe extern "win64" fn ReadFile(h: HANDLE, buf: *mut c_void, n: u32, read:
 
     let io_scope = (f.kind == FileKind::Disk).then(|| crate::hitch::Scope::enter(crate::hitch::ActKind::FileIo, n as u64));
     let off = (!ov.is_null() && f.kind == FileKind::Disk).then(|| read_ov_offset(ov));
-    let res = read_file_into_guest(&f, buf as *mut u8, n as usize, off);
+    let res = ranges::transfer(&f, off, n as usize, false, || {
+        read_file_into_guest(&f, buf as *mut u8, n as usize, off)
+    });
     if let Some(sc) = io_scope {
         let elapsed_ns = sc.elapsed_ns();
         drop(sc);
@@ -1973,8 +2106,8 @@ pub unsafe extern "win64" fn ReadFile(h: HANDLE, buf: *mut c_void, n: u32, read:
             TRUE
         }
         Err(e) => {
-            log::warn!("ReadFile({:?}, n={n}) failed: {e}", f.win_path);
-            set_err(io_err(&e));
+            log::debug!("ReadFile(n={n}) failed with Win32 error {e}");
+            set_err(e);
             FALSE
         }
     }
@@ -1984,6 +2117,7 @@ unsafe fn read_file_into_guest(f: &FileObj, buf: *mut u8, n: usize, off: Option<
     if n == 0 {
         return Ok(0);
     }
+    let _pending = (f.kind == FileKind::Disk).then(PendingIo::begin);
     if crate::kernel32::memory::needs_io_write_staging(buf as usize, n) {
         let chunk_cap = n.min(1024 * 1024);
         let mut staging = vec![0u8; chunk_cap];
@@ -2063,12 +2197,15 @@ pub unsafe extern "win64" fn WriteFile(h: HANDLE, buf: *const c_void, n: u32, wr
     if let Some(r) = crate::misc::hid::write_file(h, buf, n, written, ov) {
         return r;
     }
+    let file = get_file(h);
+    if let Some(f) = file.as_ref().filter(|f| f.kind == FileKind::Console) {
+        return transfer_console_file(f, false, buf.cast_mut().cast(), n, written, ov);
+    }
     if !written.is_null() {
         std::ptr::write_unaligned(written, 0);
     }
-    let Some(f) = get_file(h) else {
-        set_err(err::ERROR_INVALID_HANDLE);
-        return FALSE;
+    let Some(f) = file else {
+        return mailslot::transfer(h, false, buf.cast_mut(), n, written, ov, None);
     };
     if f.kind == FileKind::Device {
         set_err(err::ERROR_INVALID_FUNCTION);
@@ -2083,6 +2220,10 @@ pub unsafe extern "win64" fn WriteFile(h: HANDLE, buf: *const c_void, n: u32, wr
         return FALSE;
     }
     if f.kind == FileKind::Pipe {
+        if !f.permit_pipe_operation(false) {
+            set_err(err::ERROR_ACCESS_DENIED);
+            return FALSE;
+        }
         let target = match f.io_pipe_target() {
             Ok(t) => t,
             Err(e) => {
@@ -2091,13 +2232,13 @@ pub unsafe extern "win64" fn WriteFile(h: HANDLE, buf: *const c_void, n: u32, wr
             }
         };
         let fd = target.fd();
-        if n == 0 {
+        if n == 0 && !f.message_pipe() {
             if !ov.is_null() {
                 complete_overlapped_binding(Some(&f.completion), ov, STATUS_SUCCESS, 0, true);
             }
             return TRUE;
         }
-        if !ov.is_null() {
+        if !ov.is_null() || f.pipe_nowait() {
             match pipe_reactor().admit_async_write(
                 h,
                 &f,
@@ -2112,7 +2253,9 @@ pub unsafe extern "win64" fn WriteFile(h: HANDLE, buf: *const c_void, n: u32, wr
                     if !written.is_null() {
                         std::ptr::write_unaligned(written, done as u32);
                     }
-                    complete_overlapped_binding(Some(&f.completion), ov, STATUS_SUCCESS, done, true);
+                    if !ov.is_null() {
+                        complete_overlapped_binding(Some(&f.completion), ov, STATUS_SUCCESS, done, true);
+                    }
                     return TRUE;
                 }
                 AsyncPipeWriteOutcome::Pending => {
@@ -2136,7 +2279,7 @@ pub unsafe extern "win64" fn WriteFile(h: HANDLE, buf: *const c_void, n: u32, wr
                 return FALSE;
             }
         };
-        let needs_stage = crate::kernel32::memory::needs_io_read_staging(buf as usize, n as usize);
+        let needs_stage = n != 0 && crate::kernel32::memory::needs_io_read_staging(buf as usize, n as usize);
         let mut staging = Vec::new();
         if needs_stage {
             staging.resize(n as usize, 0);
@@ -2147,35 +2290,46 @@ pub unsafe extern "win64" fn WriteFile(h: HANDLE, buf: *const c_void, n: u32, wr
         }
         let src_base = if needs_stage { staging.as_ptr() } else { buf as *const u8 };
         let mut done = 0usize;
-        while done < n as usize {
+        loop {
             if conn.as_ref().is_some_and(|c| c.is_disconnected()) {
                 set_err(err::ERROR_BROKEN_PIPE);
                 return FALSE;
             }
-            let r = libc::write(fd, src_base.add(done) as *const c_void, n as usize - done);
-            if r < 0 {
-                let e = last_errno();
-                if e == libc::EINTR {
-                    continue;
-                }
-                if e == libc::EAGAIN || e == libc::EWOULDBLOCK {
-                    let mut pfd = libc::pollfd { fd, events: libc::POLLOUT, revents: 0 };
-                    let pr = libc::poll(&mut pfd, 1, -1);
-                    if pr < 0 && last_errno() != libc::EINTR {
-                        let pe = last_errno();
-                        set_err(if pe == libc::EPIPE || pe == libc::ECONNRESET { err::ERROR_BROKEN_PIPE } else { errno_to_win32(pe) });
-                        return FALSE;
+            let result = if f.message_pipe() {
+                messages::write(&f, conn.as_deref(), fd, src_base.wrapping_add(done), n as usize - done, done != 0, false)
+                    .and_then(|n| n.ok_or(libc::EAGAIN))
+            } else {
+                let n = libc::write(fd, src_base.add(done) as *const c_void, n as usize - done);
+                if n < 0 { Err(last_errno()) } else { Ok(n as usize) }
+            };
+            let r = match result {
+                Ok(n) => n,
+                Err(e) => {
+                    if e == libc::EINTR {
+                        continue;
                     }
-                    continue;
+                    if e == libc::EAGAIN || e == libc::EWOULDBLOCK {
+                        let mut pfd = libc::pollfd { fd, events: libc::POLLOUT, revents: 0 };
+                        let pr = libc::poll(&mut pfd, 1, -1);
+                        if pr < 0 && last_errno() != libc::EINTR {
+                            let pe = last_errno();
+                            set_err(if pe == libc::EPIPE || pe == libc::ECONNRESET { err::ERROR_BROKEN_PIPE } else { errno_to_win32(pe) });
+                            return FALSE;
+                        }
+                        continue;
+                    }
+                    set_err(if e == libc::EPIPE || e == libc::ECONNRESET { err::ERROR_BROKEN_PIPE } else { errno_to_win32(e) });
+                    return FALSE;
                 }
-                set_err(if e == libc::EPIPE || e == libc::ECONNRESET { err::ERROR_BROKEN_PIPE } else { errno_to_win32(e) });
-                return FALSE;
-            }
-            if r == 0 {
+            };
+            if r == 0 && n != 0 {
                 set_err(err::ERROR_BROKEN_PIPE);
                 return FALSE;
             }
-            done += r as usize;
+            done += r;
+            if done >= n as usize {
+                break;
+            }
         }
         if !written.is_null() {
             std::ptr::write_unaligned(written, done as u32);
@@ -2192,7 +2346,9 @@ pub unsafe extern "win64" fn WriteFile(h: HANDLE, buf: *const c_void, n: u32, wr
             raw
         }
     });
-    let res = write_file_from_guest(&f, buf as *const u8, n as usize, off);
+    let res = ranges::transfer(&f, off, n as usize, true, || {
+        write_file_from_guest(&f, buf as *const u8, n as usize, off)
+    });
     if let Some(sc) = io_scope {
         let elapsed_ns = sc.elapsed_ns();
         drop(sc);
@@ -2210,8 +2366,8 @@ pub unsafe extern "win64" fn WriteFile(h: HANDLE, buf: *const c_void, n: u32, wr
             TRUE
         }
         Err(e) => {
-            log::warn!("WriteFile({:?}, n={n}) failed: {e}", f.win_path);
-            set_err(io_err(&e));
+            log::debug!("WriteFile(n={n}) failed with Win32 error {e}");
+            set_err(e);
             FALSE
         }
     }
@@ -2229,8 +2385,7 @@ pub unsafe extern "win64" fn ReadFileEx(
         return FALSE;
     }
     let Some(f) = get_file(h) else {
-        set_err(err::ERROR_INVALID_HANDLE);
-        return FALSE;
+        return mailslot::transfer(h, true, buf, n, std::ptr::null_mut(), ov, completion_routine);
     };
     if f.kind == FileKind::Device {
         set_err(err::ERROR_INVALID_FUNCTION);
@@ -2240,6 +2395,10 @@ pub unsafe extern "win64" fn ReadFileEx(
     let caller_tid = teb::thread_id();
 
     if f.kind == FileKind::Pipe {
+        if !f.permit_pipe_operation(true) {
+            set_err(err::ERROR_ACCESS_DENIED);
+            return FALSE;
+        }
         let target = match f.io_pipe_target() {
             Ok(t) => t,
             Err(e) => {
@@ -2255,7 +2414,7 @@ pub unsafe extern "win64" fn ReadFileEx(
                 return FALSE;
             }
         };
-        if from_peek > 0 || n == 0 {
+        if from_peek > 0 || (n == 0 && !f.message_pipe()) {
             store_ov_internal_high(ov, from_peek);
             store_ov_internal(ov, STATUS_SUCCESS);
             if let Some(cb) = completion_routine {
@@ -2264,21 +2423,27 @@ pub unsafe extern "win64" fn ReadFileEx(
             set_err(0);
             return TRUE;
         }
-        match try_nonblocking_pipe_read(fd, buf as *mut u8, n as usize) {
-            Ok(Some(0)) => {
+        match messages::begin_read(&f, target.conn(), fd, buf.cast(), n as usize, false) {
+            Ok(Some((STATUS_PIPE_BROKEN, _))) => {
                 store_ov_internal_high(ov, 0);
                 store_ov_internal(ov, STATUS_PIPE_BROKEN);
                 set_err(err::ERROR_BROKEN_PIPE);
                 return FALSE;
             }
-            Ok(Some(got)) => {
+            Ok(Some((status, got))) => {
                 store_ov_internal_high(ov, got);
-                store_ov_internal(ov, STATUS_SUCCESS);
+                store_ov_internal(ov, status);
                 if let Some(cb) = completion_routine {
-                    crate::thread::queue_io_completion_apc(&caller, cb, 0, got as u32, ov as usize);
+                    crate::thread::queue_io_completion_apc(&caller, cb, ntstatus_to_win32_local(status), got as u32, ov as usize);
                 }
                 set_err(0);
                 return TRUE;
+            }
+            Ok(None) if f.pipe_nowait() => {
+                store_ov_internal_high(ov, 0);
+                store_ov_internal(ov, 0xc000_00d9); // STATUS_PIPE_EMPTY
+                set_err(pipes::ERROR_NO_DATA);
+                return FALSE;
             }
             Ok(None) => {
                 store_ov_internal_high(ov, 0);
@@ -2303,7 +2468,9 @@ pub unsafe extern "win64" fn ReadFileEx(
     }
 
     let off = (f.kind == FileKind::Disk).then(|| read_ov_offset(ov));
-    let res = read_file_into_guest(&f, buf as *mut u8, n as usize, off);
+    let res = ranges::transfer(&f, off, n as usize, false, || {
+        read_file_into_guest(&f, buf as *mut u8, n as usize, off)
+    });
     match res {
         Ok(got) => {
             if got == 0 && n > 0 && f.kind == FileKind::Disk {
@@ -2321,7 +2488,7 @@ pub unsafe extern "win64" fn ReadFileEx(
             TRUE
         }
         Err(e) => {
-            set_err(io_err(&e));
+            set_err(e);
             FALSE
         }
     }
@@ -2339,8 +2506,7 @@ pub unsafe extern "win64" fn WriteFileEx(
         return FALSE;
     }
     let Some(f) = get_file(h) else {
-        set_err(err::ERROR_INVALID_HANDLE);
-        return FALSE;
+        return mailslot::transfer(h, false, buf.cast_mut(), n, std::ptr::null_mut(), ov, completion_routine);
     };
     if f.kind == FileKind::Device {
         set_err(err::ERROR_INVALID_FUNCTION);
@@ -2354,6 +2520,10 @@ pub unsafe extern "win64" fn WriteFileEx(
     let caller_tid = teb::thread_id();
 
     if f.kind == FileKind::Pipe {
+        if !f.permit_pipe_operation(false) {
+            set_err(err::ERROR_ACCESS_DENIED);
+            return FALSE;
+        }
         let target = match f.io_pipe_target() {
             Ok(t) => t,
             Err(e) => {
@@ -2362,7 +2532,7 @@ pub unsafe extern "win64" fn WriteFileEx(
             }
         };
         let fd = target.fd();
-        if n == 0 {
+        if n == 0 && !f.message_pipe() {
             store_ov_internal_high(ov, 0);
             store_ov_internal(ov, STATUS_SUCCESS);
             if let Some(cb) = completion_routine {
@@ -2403,7 +2573,9 @@ pub unsafe extern "win64" fn WriteFileEx(
     }
 
     let off = (f.kind == FileKind::Disk).then(|| read_ov_offset(ov));
-    let res = write_file_from_guest(&f, buf as *const u8, n as usize, off);
+    let res = ranges::transfer(&f, off, n as usize, true, || {
+        write_file_from_guest(&f, buf as *const u8, n as usize, off)
+    });
     match res {
         Ok(k) => {
             store_ov_internal_high(ov, k);
@@ -2415,7 +2587,7 @@ pub unsafe extern "win64" fn WriteFileEx(
             TRUE
         }
         Err(e) => {
-            set_err(io_err(&e));
+            set_err(e);
             FALSE
         }
     }
@@ -2425,6 +2597,7 @@ unsafe fn write_file_from_guest(f: &FileObj, buf: *const u8, n: usize, off: Opti
     if n == 0 {
         return Ok(0);
     }
+    let _pending = (f.kind == FileKind::Disk).then(PendingIo::begin);
     use std::io::{Seek, Write};
     if crate::kernel32::memory::needs_io_read_staging(buf as usize, n) {
         let chunk_cap = n.min(1024 * 1024);
@@ -2581,6 +2754,9 @@ pub unsafe extern "win64" fn CancelIo(h: HANDLE) -> BOOL {
         let _ = f.cancel_pending_io(h, None, Some(tid));
         return TRUE;
     }
+    if mailslot::cancel(h, None, Some(teb::thread_id())).is_some() {
+        return TRUE;
+    }
     let hooks = external_cancel_hooks().lock().unwrap().clone();
     for hook in hooks {
         if let Some(_cancelled) = hook(h, std::ptr::null_mut(), false) {
@@ -2598,6 +2774,13 @@ pub unsafe extern "win64" fn CancelIoEx(h: HANDLE, ov: *mut OVERLAPPED) -> BOOL 
         let ov_filter = (!ov.is_null()).then_some(ov as usize);
         let n = f.cancel_pending_io(h, ov_filter, None);
         if n > 0 {
+            return TRUE;
+        }
+        set_err(err::ERROR_NOT_FOUND);
+        return FALSE;
+    }
+    if let Some(cancelled) = mailslot::cancel(h, (!ov.is_null()).then_some(ov as usize), None) {
+        if cancelled {
             return TRUE;
         }
         set_err(err::ERROR_NOT_FOUND);
@@ -2622,14 +2805,36 @@ pub unsafe extern "win64" fn CancelSynchronousIo(_h: HANDLE) -> BOOL {
     FALSE
 }
 
+/// Flush the already opened backing file without reopening its guest path.
+/// Wine ntdll/unix/file.c, NtFlushBuffersFileEx accepts append or write data.
+pub(crate) fn flush_regular_file(file: &FileObj, data_only: bool) -> Result<(), u32> {
+    if file.kind != FileKind::Disk || !file.file().metadata().map_err(|e| io_err(&e))?.is_file() {
+        return Err(err::ERROR_INVALID_HANDLE);
+    }
+    if file.access & (GENERIC_ALL | GENERIC_WRITE | FILE_WRITE_DATA | FILE_APPEND_DATA) == 0 {
+        return Err(err::ERROR_ACCESS_DENIED);
+    }
+    let result = if data_only { file.file().sync_data() } else { file.file().sync_all() };
+    result.map_err(|e| io_err(&e))
+}
+
+// Wine dlls/kernelbase/kernelbase.h set_ntstatus preserves LastError
+// when the native operation succeeds.
+fn file_io_result(result: Result<(), u32>) -> BOOL {
+    match result {
+        Ok(()) => TRUE,
+        Err(error) => {
+            set_err(error);
+            FALSE
+        }
+    }
+}
+
 pub unsafe extern "win64" fn FlushFileBuffers(h: HANDLE) -> BOOL {
     match get_file(h) {
-        Some(f) => {
-            if f.kind == FileKind::Disk {
-                let _ = f.file().sync_data();
-            }
-            TRUE
-        }
+        Some(f) if f.kind == FileKind::Console => super::console::FlushConsoleInputBuffer(h),
+        Some(f) if f.kind == FileKind::Disk => file_io_result(flush_regular_file(&f, false)),
+        Some(_) => TRUE,
         None => {
             set_err(err::ERROR_INVALID_HANDLE);
             FALSE
@@ -2637,39 +2842,20 @@ pub unsafe extern "win64" fn FlushFileBuffers(h: HANDLE) -> BOOL {
     }
 }
 
-pub unsafe extern "win64" fn LockFile(h: HANDLE, _off_lo: u32, _off_hi: u32, _len_lo: u32, _len_hi: u32) -> BOOL {
-    if get_file(h).is_none() {
-        set_err(err::ERROR_INVALID_HANDLE);
-        return FALSE;
-    }
-    TRUE
+pub unsafe extern "win64" fn LockFile(h: HANDLE, off_lo: u32, off_hi: u32, len_lo: u32, len_hi: u32) -> BOOL {
+    ranges::acquire(h, off_lo, off_hi, len_lo, len_hi)
 }
 
-pub unsafe extern "win64" fn LockFileEx(h: HANDLE, _flags: u32, _res: u32, _len_lo: u32, _len_hi: u32, ov: *mut OVERLAPPED) -> BOOL {
-    if get_file(h).is_none() {
-        set_err(err::ERROR_INVALID_HANDLE);
-        return FALSE;
-    }
-    if !ov.is_null() {
-        complete_overlapped(ov, STATUS_SUCCESS, 0);
-    }
-    TRUE
+pub unsafe extern "win64" fn LockFileEx(h: HANDLE, flags: u32, reserved: u32, len_lo: u32, len_hi: u32, ov: *mut OVERLAPPED) -> BOOL {
+    ranges::acquire_ex(h, flags, reserved, len_lo, len_hi, ov)
 }
 
-pub unsafe extern "win64" fn UnlockFile(h: HANDLE, _off_lo: u32, _off_hi: u32, _len_lo: u32, _len_hi: u32) -> BOOL {
-    if get_file(h).is_none() {
-        set_err(err::ERROR_INVALID_HANDLE);
-        return FALSE;
-    }
-    TRUE
+pub unsafe extern "win64" fn UnlockFile(h: HANDLE, off_lo: u32, off_hi: u32, len_lo: u32, len_hi: u32) -> BOOL {
+    ranges::release(h, off_lo, off_hi, len_lo, len_hi)
 }
 
-pub unsafe extern "win64" fn UnlockFileEx(h: HANDLE, _res: u32, _len_lo: u32, _len_hi: u32, _ov: *mut OVERLAPPED) -> BOOL {
-    if get_file(h).is_none() {
-        set_err(err::ERROR_INVALID_HANDLE);
-        return FALSE;
-    }
-    TRUE
+pub unsafe extern "win64" fn UnlockFileEx(h: HANDLE, reserved: u32, len_lo: u32, len_hi: u32, ov: *mut OVERLAPPED) -> BOOL {
+    ranges::release_ex(h, reserved, len_lo, len_hi, ov)
 }
 
 // ---------------------------------------------------------------------------
@@ -2677,6 +2863,7 @@ pub unsafe extern "win64" fn UnlockFileEx(h: HANDLE, _res: u32, _len_lo: u32, _l
 // ---------------------------------------------------------------------------
 
 fn seek(f: &FileObj, dist: i64, method: u32) -> Result<u64, u32> {
+    let _position = f.range_owner.position.lock().unwrap();
     let whence = match method {
         0 => libc::SEEK_SET,
         1 => libc::SEEK_CUR,
@@ -2700,7 +2887,7 @@ pub unsafe extern "win64" fn SetFilePointerEx(h: HANDLE, dist: i64, newpos: *mut
     match seek(&f, dist, method) {
         Ok(p) => {
             if !newpos.is_null() {
-                *newpos = p as i64;
+                newpos.write_unaligned(p as i64);
             }
             TRUE
         }
@@ -2847,6 +3034,8 @@ impl BirthTime for std::fs::Metadata {
     }
 }
 
+mod attrs;
+
 pub fn meta_attrs(m: &std::fs::Metadata, name: &str) -> u32 {
     let mut a = 0;
     if m.is_dir() {
@@ -2860,7 +3049,7 @@ pub fn meta_attrs(m: &std::fs::Metadata, name: &str) -> u32 {
     if name.starts_with('.') && name != "." && name != ".." {
         a |= FILE_ATTRIBUTE_HIDDEN;
     }
-    a
+    attrs::for_metadata(m, a)
 }
 
 unsafe fn put_ft(p: *mut u8, v: u64) {
@@ -2868,6 +3057,10 @@ unsafe fn put_ft(p: *mut u8, v: u64) {
 }
 
 pub unsafe extern "win64" fn GetFileInformationByHandle(h: HANDLE, out: *mut u8) -> BOOL {
+    if out.is_null() {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     let Some(f) = get_file(h) else {
         set_err(err::ERROR_INVALID_HANDLE);
         return FALSE;
@@ -2897,7 +3090,7 @@ pub unsafe extern "win64" fn GetFileInformationByHandle(h: HANDLE, out: *mut u8)
 
 const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
 
-fn stat_times(st: &libc::stat) -> Times {
+pub(crate) fn stat_times(st: &libc::stat) -> Times {
     #[cfg(target_vendor = "apple")]
     let (bsec, bnsec) = (st.st_birthtime as i64, st.st_birthtime_nsec as i64);
     #[cfg(not(target_vendor = "apple"))]
@@ -2911,7 +3104,7 @@ fn stat_times(st: &libc::stat) -> Times {
     }
 }
 
-fn stat_attrs(st: &libc::stat, name: &str) -> u32 {
+pub(crate) fn stat_attrs(st: &libc::stat, name: &str) -> u32 {
     let mut a = 0;
     if (st.st_mode & libc::S_IFMT) == libc::S_IFDIR {
         a |= FILE_ATTRIBUTE_DIRECTORY;
@@ -2924,7 +3117,7 @@ fn stat_attrs(st: &libc::stat, name: &str) -> u32 {
     if name.starts_with('.') && name != "." && name != ".." {
         a |= FILE_ATTRIBUTE_HIDDEN;
     }
-    a
+    attrs::for_stat(st, a)
 }
 
 unsafe fn collect_dir_enum_entries_fd(dir_fd: libc::c_int) -> std::io::Result<Vec<DirEnumEntry>> {
@@ -3239,7 +3432,7 @@ pub unsafe extern "win64" fn GetFileInformationByHandleEx(h: HANDLE, class: u32,
             put_ft(out, m.blocks() * 512);
             put_ft(out.add(8), m.len());
             (out.add(16) as *mut u32).write_unaligned(m.nlink() as u32);
-            *out.add(20) = *f.delete_on_close.lock().unwrap() as u8;
+            *out.add(20) = *f.shared_state().delete_on_close.lock().unwrap() as u8;
             *out.add(21) = m.is_dir() as u8;
         }
         2 | 24 => {
@@ -3290,7 +3483,7 @@ pub unsafe extern "win64" fn GetFileInformationByHandleEx(h: HANDLE, class: u32,
             if !need(4) {
                 return FALSE;
             }
-            out.cast::<u32>().write_unaligned(f.io_priority_hint.load(Ordering::Relaxed) as u32);
+            out.cast::<u32>().write_unaligned(f.shared_state().io_priority_hint.load(Ordering::Relaxed) as u32);
         }
         9 => {
             // FileAttributeTagInfo (8 bytes)
@@ -3404,36 +3597,28 @@ pub unsafe extern "win64" fn SetFileInformationByHandle(h: HANDLE, class: u32, i
     }
     match class {
         0 => {
-            // FileBasicInfo (40 bytes): times (0 or -1 = don't change) and optional read-only attribute.
+            // FileBasicInfo (40 bytes): times (0 or -1 = don't change) and optional DOS attributes.
             if size < 40 {
                 set_err(err::ERROR_INVALID_PARAMETER);
                 return FALSE;
             }
-            if f.is_protected_native() {
+            if f.is_protected_native() || f.access & (GENERIC_WRITE | GENERIC_ALL | FILE_WRITE_ATTRIBUTES) == 0 {
                 set_err(err::ERROR_ACCESS_DENIED);
                 return FALSE;
             }
             let a = (info.add(8) as *const i64).read_unaligned();
             let w = (info.add(16) as *const i64).read_unaligned();
             let attrs = (info.add(32) as *const u32).read_unaligned();
+            if set_times(&f, a, w) == FALSE {
+                return FALSE;
+            }
             if attrs != 0 {
-                let mut st: libc::stat = std::mem::zeroed();
-                if libc::fstat(f.fd(), &mut st) != 0 {
-                    set_err(errno_to_win32(last_errno()));
-                    return FALSE;
-                }
-                let mode = (st.st_mode as libc::mode_t) & 0o7777;
-                let new_mode = if attrs & FILE_ATTRIBUTE_READONLY != 0 {
-                    mode & !0o222
-                } else {
-                    mode | 0o200
-                };
-                if libc::fchmod(f.fd(), new_mode) != 0 {
-                    set_err(errno_to_win32(last_errno()));
+                if let Err(e) = attrs::set(f.file(), attrs, &f.win_path) {
+                    set_err(e);
                     return FALSE;
                 }
             }
-            set_times(&f, a, w)
+            TRUE
         }
         3 | 22 => {
             // FileRenameInfo (3) / FileRenameInfoEx (22):
@@ -3563,7 +3748,7 @@ pub unsafe extern "win64" fn SetFileInformationByHandle(h: HANDLE, class: u32, i
                 set_err(err::ERROR_ACCESS_DENIED);
                 return FALSE;
             }
-            *f.delete_on_close.lock().unwrap() = del;
+            *f.shared_state().delete_on_close.lock().unwrap() = del;
             TRUE
         }
         5 | 6 => {
@@ -3633,7 +3818,7 @@ pub unsafe extern "win64" fn SetFileInformationByHandle(h: HANDLE, class: u32, i
                 return FALSE;
             }
             // Windows treats this as an advisory property of the open file object.
-            f.io_priority_hint.store(hint as u8, Ordering::Relaxed);
+            f.shared_state().io_priority_hint.store(hint as u8, Ordering::Relaxed);
             TRUE
         }
         23 => {
@@ -3661,24 +3846,42 @@ pub unsafe extern "win64" fn SetFileInformationByHandle(h: HANDLE, class: u32, i
 }
 
 unsafe fn set_times(f: &FileObj, access: i64, write: i64) -> BOOL {
+    // Wine ntdll/unix/file.c, set_file_times_precise. Zero and -1 omit
+    // the field. APFS silently saturates times outside signed nanoseconds.
+    // Reject unrepresentable inputs before changing either timestamp.
+    if [access, write].iter().all(|v| matches!(*v, 0 | -1)) {
+        return TRUE;
+    }
+    if [access, write].iter().any(|&ft| {
+        ft < -1 || ft > 0 && i64::try_from((ft as i128 - EPOCH_DIFF_100NS as i128) * 100).is_err()
+    }) {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if !f.win_path.is_empty() {
+        if let Err(e) = attrs::live_path(f.file(), &f.win_path) {
+            set_err(e);
+            return FALSE;
+        }
+    }
     let conv = |ft: i64| -> libc::timespec {
         if ft <= 0 {
             libc::timespec { tv_sec: 0, tv_nsec: libc::UTIME_OMIT }
         } else {
-            let t = (ft - EPOCH_DIFF_100NS as i64).max(0);
+            let t = ft - EPOCH_DIFF_100NS as i64;
             libc::timespec { tv_sec: t.div_euclid(10_000_000), tv_nsec: t.rem_euclid(10_000_000) * 100 }
         }
     };
     let ts = [conv(access), conv(write)];
+    let original = (write > 0).then(|| attrs::before_timestamp_change(f.file())).flatten();
     if libc::futimens(f.fd(), ts.as_ptr()) != 0 {
         let e = last_errno();
-        if e == libc::EACCES || e == libc::EPERM || e == libc::EROFS || e == libc::EINVAL {
-            log::debug!("futimens({:?}) ignored errno={e}", f.win_path);
-            return TRUE;
-        }
-        log::warn!("futimens({:?}) failed: errno={e}", f.win_path);
+        log::debug!("SetFileTime futimens failed with errno {e}");
         set_err(errno_to_win32(e));
         return FALSE;
+    }
+    if let Some(original) = original {
+        attrs::refresh_birth(f.file(), &original);
     }
     TRUE
 }
@@ -3688,11 +3891,15 @@ pub unsafe extern "win64" fn SetFileTime(h: HANDLE, _c: *const FILETIME, a: *con
         set_err(err::ERROR_INVALID_HANDLE);
         return FALSE;
     };
-    if f.is_protected_native() {
+    if !matches!(f.kind, FileKind::Disk | FileKind::Dir) {
+        set_err(err::ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    if f.is_protected_native() || f.access & (GENERIC_WRITE | GENERIC_ALL | FILE_WRITE_ATTRIBUTES) == 0 {
         set_err(err::ERROR_ACCESS_DENIED);
         return FALSE;
     }
-    let g = |p: *const FILETIME| if p.is_null() { 0 } else { (*p).to_u64() as i64 };
+    let g = |p: *const FILETIME| if p.is_null() { 0 } else { p.read_unaligned().to_u64() as i64 };
     set_times(&f, g(a), g(w))
 }
 
@@ -3708,7 +3915,7 @@ pub unsafe extern "win64" fn GetFileTime(h: HANDLE, c: *mut FILETIME, a: *mut FI
     let t = meta_times(&m);
     for (p, v) in [(c, t.create), (a, t.access), (w, t.write)] {
         if !p.is_null() {
-            *p = FILETIME::from_u64(v);
+            p.write_unaligned(FILETIME::from_u64(v));
         }
     }
     TRUE
@@ -3746,7 +3953,7 @@ fn format_final_path(h: HANDLE, flags: u32) -> Result<String, u32> {
                 .get(2..)
                 .unwrap_or("")
                 .trim_start_matches('\\');
-            format!("\\\\?\\Volume{{00000000-0000-0000-0000-000000000001}}\\{rest}")
+            format!("{}{rest}", volume::ROOT)
         }
         VOLUME_NAME_NT => path::win32_to_nt_device_path(&f.win_path),
         VOLUME_NAME_NONE => {
@@ -3812,7 +4019,7 @@ pub unsafe extern "win64" fn GetFinalPathNameByHandleA(h: HANDLE, buf: *mut u8, 
 // Path-based operations
 // ---------------------------------------------------------------------------
 
-fn win_attrs(win: &str) -> Result<(u32, std::fs::Metadata), u32> {
+pub(crate) fn win_attrs(win: &str) -> Result<(u32, std::fs::Metadata), u32> {
     let host = host_path(win)?;
     let m = std::fs::metadata(&host).map_err(|e| match e.raw_os_error() {
         Some(libc::ENOENT) | Some(libc::ENOTDIR) => not_found_err(&host),
@@ -3822,9 +4029,24 @@ fn win_attrs(win: &str) -> Result<(u32, std::fs::Metadata), u32> {
     Ok((meta_attrs(&m, &name), m))
 }
 
+// GetFileAttributes queries the reparse point. Stat-style calls and
+// stream queries continue to follow the target through win_attrs.
+fn entry_attrs(win: &str) -> Result<(u32, std::fs::Metadata), u32> {
+    if win.is_empty() {
+        return Err(err::ERROR_PATH_NOT_FOUND);
+    }
+    let host = host_path(win)?;
+    let m = host.symlink_metadata().map_err(|e| match e.raw_os_error() {
+        Some(libc::ENOENT) | Some(libc::ENOTDIR) => not_found_err(&host),
+        _ => io_err(&e),
+    })?;
+    let name = host.file_name().map(|s| s.to_string_lossy()).unwrap_or_default();
+    Ok((attrs::entry(&host, &m, &name), m))
+}
+
 pub unsafe extern "win64" fn GetFileAttributesW(name: LPCWSTR) -> u32 {
     let n = from_wide(name);
-    match win_attrs(&n) {
+    match entry_attrs(&n) {
         Ok((a, _)) => a,
         Err(e) => {
             log::trace!("GetFileAttributesW({n:?}) -> error {e}");
@@ -3839,16 +4061,20 @@ pub unsafe extern "win64" fn GetFileAttributesA(name: LPCSTR) -> u32 {
     GetFileAttributesW(w.as_ptr())
 }
 
-pub unsafe extern "win64" fn GetFileAttributesExW(name: LPCWSTR, _level: u32, out: *mut u8) -> BOOL {
+pub unsafe extern "win64" fn GetFileAttributesExW(name: LPCWSTR, level: u32, out: *mut u8) -> BOOL {
+    if level != 0 || out.is_null() {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     let n = from_wide(name);
-    match win_attrs(&n) {
+    match entry_attrs(&n) {
         Ok((a, m)) => {
             let t = meta_times(&m);
             (out as *mut u32).write_unaligned(a);
             put_ft(out.add(4), t.create);
             put_ft(out.add(12), t.access);
             put_ft(out.add(20), t.write);
-            let len = if m.is_dir() { 0 } else { m.len() };
+            let len = if m.is_dir() || m.is_symlink() { 0 } else { m.len() };
             (out.add(28) as *mut u32).write_unaligned((len >> 32) as u32);
             (out.add(32) as *mut u32).write_unaligned(len as u32);
             TRUE
@@ -3882,14 +4108,10 @@ pub unsafe extern "win64" fn SetFileAttributesW(name: LPCWSTR, attrs: u32) -> BO
         set_err(err::ERROR_ACCESS_DENIED);
         return FALSE;
     }
-    let Ok(m) = std::fs::metadata(&host) else {
-        set_err(not_found_err(&host));
+    if let Err(e) = attrs::set_at(&host, attrs, &n) {
+        set_err(e);
         return FALSE;
-    };
-    let mut perm = m.permissions();
-    let mode = perm.mode();
-    perm.set_mode(if attrs & FILE_ATTRIBUTE_READONLY != 0 { mode & !0o222 } else { mode | 0o200 });
-    let _ = std::fs::set_permissions(&host, perm);
+    }
     TRUE
 }
 
@@ -3967,44 +4189,16 @@ pub unsafe extern "win64" fn CreateDirectoryExA(
     CreateDirectoryA(new_dir, sec)
 }
 pub unsafe extern "win64" fn RemoveDirectoryW(name: LPCWSTR) -> BOOL {
-    path_op(&from_wide(name), |p| {
-        if path::is_protected_host_remove_or_rename(p) {
-            return Err(std::io::Error::from_raw_os_error(libc::EACCES));
-        }
-        match std::fs::remove_dir(p) {
-            Ok(()) => Ok(()),
-            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => Ok(()),
-            Err(e) => Err(e),
-        }
-    })
+    copy::report(sharing::remove(&from_wide(name), true))
 }
 pub unsafe extern "win64" fn RemoveDirectoryA(name: LPCSTR) -> BOOL {
-    path_op(&from_ansi(name), |p| {
-        if path::is_protected_host_remove_or_rename(p) {
-            return Err(std::io::Error::from_raw_os_error(libc::EACCES));
-        }
-        match std::fs::remove_dir(p) {
-            Ok(()) => Ok(()),
-            Err(e) if e.raw_os_error() == Some(libc::ENOENT) => Ok(()),
-            Err(e) => Err(e),
-        }
-    })
+    copy::report(sharing::remove(&from_ansi(name), true))
 }
 pub unsafe extern "win64" fn DeleteFileW(name: LPCWSTR) -> BOOL {
-    path_op(&from_wide(name), |p| {
-        if path::is_protected_host_remove_or_rename(p) {
-            return Err(std::io::Error::from_raw_os_error(libc::EACCES));
-        }
-        if p.is_dir() {
-            Err(std::io::Error::from_raw_os_error(libc::EACCES))
-        } else {
-            std::fs::remove_file(p)
-        }
-    })
+    copy::report(sharing::remove(&from_wide(name), false))
 }
 pub unsafe extern "win64" fn DeleteFileA(name: LPCSTR) -> BOOL {
-    let w = to_wide_z(&from_ansi(name));
-    DeleteFileW(w.as_ptr())
+    copy::report(sharing::remove(&from_ansi(name), false))
 }
 
 const MOVEFILE_REPLACE_EXISTING: u32 = 1;
@@ -4013,10 +4207,10 @@ const MOVEFILE_DELAY_UNTIL_REBOOT: u32 = 4;
 const MOVEFILE_WRITE_THROUGH: u32 = 8;
 
 pub fn move_file(src: &str, dst: &str, flags: u32) -> BOOL {
-    move_file_checked(src, dst, flags, false)
+    move_file_checked(src, dst, flags, copy::Progress::default())
 }
 
-fn move_file_checked(src: &str, dst: &str, flags: u32, has_progress: bool) -> BOOL {
+fn move_file_checked(src: &str, dst: &str, flags: u32, progress: copy::Progress) -> BOOL {
     // An empty guest path resolves to the current directory in the VFS.
     // It is never a valid rename operand.
     if src.is_empty() || dst.is_empty() {
@@ -4034,30 +4228,48 @@ fn move_file_checked(src: &str, dst: &str, flags: u32, has_progress: bool) -> BO
         set_err(err::ERROR_ACCESS_DENIED);
         return FALSE;
     }
-    if !s.exists() {
+    if s.symlink_metadata().is_err() {
         set_err(not_found_err(&s));
         return FALSE;
+    }
+    if s == d && path::absolute(src) == path::absolute(dst) {
+        // Wine kernel32/tests/file.c, test_MoveFileA. An existing name
+        // can be moved to itself without replacing a directory entry.
+        return copy::report(sharing::reserve_delete(&s).map(|_| ()));
     }
     if d.symlink_metadata().is_ok() && flags & MOVEFILE_REPLACE_EXISTING == 0 {
         set_err(err::ERROR_ALREADY_EXISTS);
         return FALSE;
     }
-    let ok = match std::fs::rename(&s, &d) {
-        Ok(()) => true,
-        Err(e) if e.raw_os_error() == Some(libc::EXDEV) && flags & MOVEFILE_COPY_ALLOWED != 0 => {
+    let leases = match (sharing::reserve_delete(&s), sharing::reserve_delete(&d)) {
+        (Ok(from), Ok(to)) => (from, to),
+        (Err(e), _) | (_, Err(e)) => {
+            set_err(e);
+            return FALSE;
+        }
+    };
+    let src_link = identity::LinkChange::capture(&s);
+    let dst_link = identity::LinkChange::capture(&d);
+    let ok = match sharing::rename(src, &s, dst, &d, flags & MOVEFILE_REPLACE_EXISTING != 0) {
+        Ok(()) => {
+            if let Some(link) = dst_link {
+                link.commit(None);
+            }
+            if let Some(link) = src_link {
+                link.commit(Some(&d));
+            }
+            true
+        }
+        Err(17) if flags & MOVEFILE_COPY_ALLOWED != 0 => {
             // As in Wine kernelbase/file.c, only a cross-device move
             // streams file data. An ordinary rename has no progress callback.
-            if has_progress {
-                set_err(err::ERROR_NOT_SUPPORTED);
-                return FALSE;
-            }
-            let result = copy::plain(src, dst, flags & MOVEFILE_REPLACE_EXISTING == 0)
-                .and_then(|()| std::fs::remove_file(&s).map_err(|e| io_err(&e)));
+            drop(leases);
+            let result = copy::move_across(src, dst, flags & MOVEFILE_REPLACE_EXISTING == 0, progress);
             copy::report(result) != FALSE
         }
         Err(e) => {
-            log::warn!("move_file({src:?} -> {dst:?}) failed: {e}");
-            set_err(io_err(&e));
+            log::debug!("move_file failed with Win32 error {e}");
+            set_err(e);
             false
         }
     };
@@ -4069,7 +4281,7 @@ fn move_file_checked(src: &str, dst: &str, flags: u32, has_progress: bool) -> BO
     ok as BOOL
 }
 
-fn move_file_ex(src: Option<String>, dst: Option<String>, flags: u32, has_progress: bool) -> BOOL {
+fn move_file_ex(src: Option<String>, dst: Option<String>, flags: u32, progress: copy::Progress) -> BOOL {
     let Some(src_s) = src else {
         set_err(err::ERROR_INVALID_PARAMETER);
         return FALSE;
@@ -4092,14 +4304,14 @@ fn move_file_ex(src: Option<String>, dst: Option<String>, flags: u32, has_progre
         set_err(err::ERROR_INVALID_PARAMETER);
         return FALSE;
     };
-    move_file_checked(&src_s, &dst_s, flags, has_progress)
+    move_file_checked(&src_s, &dst_s, flags, progress)
 }
 
 pub unsafe extern "win64" fn MoveFileExW(src: LPCWSTR, dst: LPCWSTR, flags: u32) -> BOOL {
-    move_file_ex(from_wide_opt(src), from_wide_opt(dst), flags, false)
+    move_file_ex(from_wide_opt(src), from_wide_opt(dst), flags, copy::Progress::default())
 }
 pub unsafe extern "win64" fn MoveFileExA(src: LPCSTR, dst: LPCSTR, flags: u32) -> BOOL {
-    move_file_ex(from_ansi_opt(src), from_ansi_opt(dst), flags, false)
+    move_file_ex(from_ansi_opt(src), from_ansi_opt(dst), flags, copy::Progress::default())
 }
 pub unsafe extern "win64" fn MoveFileW(src: LPCWSTR, dst: LPCWSTR) -> BOOL {
     move_file(&from_wide(src), &from_wide(dst), MOVEFILE_COPY_ALLOWED)
@@ -4109,38 +4321,54 @@ pub unsafe extern "win64" fn MoveFileA(src: LPCSTR, dst: LPCSTR) -> BOOL {
 }
 
 pub unsafe extern "win64" fn MoveFileWithProgressW(
-    src: LPCWSTR, dst: LPCWSTR, progress: *const c_void, _data: LPVOID, flags: u32,
+    src: LPCWSTR, dst: LPCWSTR, progress: *const c_void, data: LPVOID, flags: u32,
 ) -> BOOL {
-    move_file_ex(from_wide_opt(src), from_wide_opt(dst), flags, !progress.is_null())
+    move_file_ex(from_wide_opt(src), from_wide_opt(dst), flags, copy::Progress::new(progress, data))
 }
 pub unsafe extern "win64" fn MoveFileWithProgressA(
-    src: LPCSTR, dst: LPCSTR, progress: *const c_void, _data: LPVOID, flags: u32,
+    src: LPCSTR, dst: LPCSTR, progress: *const c_void, data: LPVOID, flags: u32,
 ) -> BOOL {
-    move_file_ex(from_ansi_opt(src), from_ansi_opt(dst), flags, !progress.is_null())
+    move_file_ex(from_ansi_opt(src), from_ansi_opt(dst), flags, copy::Progress::new(progress, data))
 }
 
 mod copy;
 
+mod transactions;
+// @exports CreateDirectoryTransactedA CreateDirectoryTransactedW CreateFileTransactedA CreateFileTransactedW
+// @exports CreateHardLinkTransactedA CreateHardLinkTransactedW DeleteFileTransactedA DeleteFileTransactedW
+// @exports FindFirstFileTransactedA FindFirstFileTransactedW GetFileAttributesTransactedA GetFileAttributesTransactedW
+// @exports MoveFileTransactedA MoveFileTransactedW RemoveDirectoryTransactedA RemoveDirectoryTransactedW
+pub use self::transactions::{
+    CreateDirectoryTransactedA, CreateDirectoryTransactedW, CreateFileTransactedA, CreateFileTransactedW,
+    CreateHardLinkTransactedA, CreateHardLinkTransactedW, DeleteFileTransactedA, DeleteFileTransactedW,
+    FindFirstFileTransactedA, FindFirstFileTransactedW, GetFileAttributesTransactedA, GetFileAttributesTransactedW,
+    MoveFileTransactedA, MoveFileTransactedW, RemoveDirectoryTransactedA, RemoveDirectoryTransactedW,
+};
+
+// The unqualified import in Wine's kernel32.spec explicitly selects ReplaceFileW.
+// @exports ReplaceFile
+pub use self::ReplaceFileW as ReplaceFile;
+
 pub unsafe extern "win64" fn CopyFileW(src: LPCWSTR, dst: LPCWSTR, fail_if_exists: BOOL) -> BOOL {
-    copy::legacy(from_wide_opt(src), from_wide_opt(dst), std::ptr::null(), std::ptr::null(),
+    copy::legacy(from_wide_opt(src), from_wide_opt(dst), copy::Progress::default(), std::ptr::null(),
         u32::from(fail_if_exists != FALSE))
 }
 
 pub unsafe extern "win64" fn CopyFileA(src: LPCSTR, dst: LPCSTR, fail_if_exists: BOOL) -> BOOL {
-    copy::legacy(from_ansi_opt(src), from_ansi_opt(dst), std::ptr::null(), std::ptr::null(),
+    copy::legacy(from_ansi_opt(src), from_ansi_opt(dst), copy::Progress::default(), std::ptr::null(),
         u32::from(fail_if_exists != FALSE))
 }
 
 pub unsafe extern "win64" fn CopyFileExW(
-    src: LPCWSTR, dst: LPCWSTR, progress_routine: *const c_void, _data: LPVOID, cancel: *mut BOOL, copy_flags: u32,
+    src: LPCWSTR, dst: LPCWSTR, progress_routine: *const c_void, data: LPVOID, cancel: *mut BOOL, copy_flags: u32,
 ) -> BOOL {
-    copy::legacy(from_wide_opt(src), from_wide_opt(dst), progress_routine, cancel, copy_flags)
+    copy::legacy(from_wide_opt(src), from_wide_opt(dst), copy::Progress::new(progress_routine, data), cancel, copy_flags)
 }
 
 pub unsafe extern "win64" fn CopyFileExA(
-    src: LPCSTR, dst: LPCSTR, progress_routine: *const c_void, _data: LPVOID, cancel: *mut BOOL, copy_flags: u32,
+    src: LPCSTR, dst: LPCSTR, progress_routine: *const c_void, data: LPVOID, cancel: *mut BOOL, copy_flags: u32,
 ) -> BOOL {
-    copy::legacy(from_ansi_opt(src), from_ansi_opt(dst), progress_routine, cancel, copy_flags)
+    copy::legacy(from_ansi_opt(src), from_ansi_opt(dst), copy::Progress::new(progress_routine, data), cancel, copy_flags)
 }
 
 pub unsafe extern "win64" fn CopyFile2(src: LPCWSTR, dst: LPCWSTR, params: *const c_void) -> HRESULT {
@@ -4191,6 +4419,10 @@ impl handles::KObject for IoCompletionPort {
 }
 
 impl IoCompletionPort {
+    pub(crate) fn depth(&self) -> usize {
+        self.queue.lock().unwrap().len()
+    }
+
     fn new() -> Self {
         let ready = Arc::new(Event::new(false, false, None));
         crate::wait_trace::register_obj_meta(ready.obj_id(), crate::wait_trace::ObjMeta::Iocp);
@@ -4282,13 +4514,33 @@ impl IoCompletionPort {
     }
 }
 
+mod callback;
+// @exports BindIoCompletionCallback
+pub use self::callback::BindIoCompletionCallback;
+pub(crate) use self::callback::{bind_file_callback, bind_regular_file_callback};
+
+/// Capture a native completion while the OVERLAPPED is still exclusively
+/// owned by the runtime. Capture must not run guest code. Only the returned
+/// job runs after status and events have been published.
+pub(crate) type CompletionTap = Arc<
+    dyn Fn(usize, u32, usize) -> Option<Box<dyn FnOnce() + Send>> + Send + Sync,
+>;
+
+#[derive(Clone)]
+enum CompletionSink {
+    Port(Arc<IoCompletionPort>, usize),
+    Threadpool(Arc<TpIo>),
+    Tap(CompletionTap),
+    LegacyCallback(usize),
+}
+
 /// Shared completion sink state for both `FileObj` and external I/O handles (such as Winsock2
 /// `SOCKET` handles). Held behind an `Arc` without any back-reference to `FileObj` so in-flight
 /// pending operations can retain completion sinks across concurrent `CloseHandle`/`closesocket`
 /// without creating reference cycles.
 pub(crate) struct IoCompletionBinding {
-    iocp: Mutex<Option<(Arc<IoCompletionPort>, usize)>>,
-    tp_io: Mutex<Option<Arc<TpIo>>>,
+    // A single lock makes mutual exclusion and completion capture atomic.
+    sink: Mutex<Option<CompletionSink>>,
     completion_modes: AtomicU8,
     /// Manual-reset event representing handle completion state (used when
     /// `GetOverlappedResultEx` waits on the handle itself with `ov.h_event == NULL`).
@@ -4297,16 +4549,14 @@ pub(crate) struct IoCompletionBinding {
 
 struct CapturedCompletionBindings {
     modes: u8,
-    iocp: Option<(Arc<IoCompletionPort>, usize)>,
-    tp_io: Option<Arc<TpIo>>,
+    sink: Option<CompletionSink>,
     handle_event: Arc<Event>,
 }
 
 impl IoCompletionBinding {
     fn new() -> Self {
         Self {
-            iocp: Mutex::new(None),
-            tp_io: Mutex::new(None),
+            sink: Mutex::new(None),
             completion_modes: AtomicU8::new(0),
             io_event: Arc::new(Event::new(true, true, None)),
         }
@@ -4315,40 +4565,39 @@ impl IoCompletionBinding {
     fn snapshot(&self) -> CapturedCompletionBindings {
         CapturedCompletionBindings {
             modes: self.completion_modes.load(Ordering::Relaxed),
-            iocp: self.iocp.lock().unwrap().clone(),
-            tp_io: self.tp_io.lock().unwrap().clone(),
+            sink: self.sink.lock().unwrap().clone(),
             handle_event: Arc::clone(&self.io_event),
         }
     }
 
     fn has_sink(&self) -> bool {
-        self.iocp.lock().unwrap().is_some() || self.tp_io.lock().unwrap().is_some()
+        self.sink.lock().unwrap().is_some()
     }
 
     fn bind_iocp(&self, iocp: Arc<IoCompletionPort>, key: usize) -> Result<(), u32> {
-        let mut iocp_g = self.iocp.lock().unwrap();
-        let tp_g = self.tp_io.lock().unwrap();
-        if tp_g.is_some() {
+        let mut sink = self.sink.lock().unwrap();
+        // Wine server/fd.c set_completion_info allows exactly one port
+        // association per open object, even through a duplicate handle.
+        if sink.is_some() {
             return Err(err::ERROR_INVALID_PARAMETER);
         }
-        *iocp_g = Some((iocp, key));
+        *sink = Some(CompletionSink::Port(iocp, key));
         Ok(())
     }
 
-    fn bind_tp_io(&self, tp_io: Arc<TpIo>) -> Result<(), u32> {
-        let iocp_g = self.iocp.lock().unwrap();
-        let mut tp_g = self.tp_io.lock().unwrap();
-        if iocp_g.is_some() || tp_g.is_some() {
+    pub(crate) fn bind_tp_io(&self, tp_io: Arc<TpIo>) -> Result<(), u32> {
+        let mut sink = self.sink.lock().unwrap();
+        if sink.is_some() {
             return Err(err::ERROR_INVALID_PARAMETER);
         }
-        *tp_g = Some(tp_io);
+        *sink = Some(CompletionSink::Threadpool(tp_io));
         Ok(())
     }
 
-    fn unbind_tp_io(&self, tp_io: &Arc<TpIo>) {
-        let mut tp_g = self.tp_io.lock().unwrap();
-        if tp_g.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, tp_io)) {
-            *tp_g = None;
+    pub(crate) fn unbind_tp_io(&self, tp_io: &Arc<TpIo>) {
+        let mut sink = self.sink.lock().unwrap();
+        if matches!(sink.as_ref(), Some(CompletionSink::Threadpool(cur)) if Arc::ptr_eq(cur, tp_io)) {
+            *sink = None;
         }
     }
 }
@@ -4384,7 +4633,10 @@ pub(crate) fn unregister_external_io_handle(h: HANDLE) {
 
 pub(crate) fn lookup_io_completion_binding(h: HANDLE) -> Option<Arc<IoCompletionBinding>> {
     if let Some(f) = get_file(h) {
-        return Some(Arc::clone(&f.completion));
+        return Some(f.completion_binding());
+    }
+    if let Some(slot) = handles::get_as::<mailslot::MailHandle>(h) {
+        return Some(Arc::clone(&slot.completion));
     }
     external_io_table().lock().unwrap().get(&(h as usize)).cloned()
 }
@@ -4402,20 +4654,22 @@ pub(crate) fn handle_has_completion_sink(h: HANDLE) -> bool {
     lookup_io_completion_binding(h).is_some_and(|b| b.has_sink())
 }
 
-/// Bind a `TpIo` completion sink to a `FileObj` or registered external I/O handle (e.g. `SOCKET`).
-/// Fails with `ERROR_INVALID_HANDLE` if `h` is not a valid I/O handle, or `ERROR_INVALID_PARAMETER`
-/// if `h` is already bound to an IOCP or another `TpIo`.
-pub(crate) fn bind_threadpool_io(h: HANDLE, tp_io: Arc<TpIo>) -> Result<(), u32> {
-    let Some(binding) = lookup_io_completion_binding(h) else {
-        return Err(err::ERROR_INVALID_HANDLE);
-    };
-    binding.bind_tp_io(tp_io)
+pub(crate) fn bind_completion_tap(h: HANDLE, tap: CompletionTap) -> Result<Arc<IoCompletionBinding>, u32> {
+    let binding = lookup_io_completion_binding(h).ok_or(err::ERROR_INVALID_HANDLE)?;
+    {
+        let mut sink = binding.sink.lock().unwrap();
+        if sink.is_some() {
+            return Err(err::ERROR_INVALID_PARAMETER);
+        }
+        *sink = Some(CompletionSink::Tap(tap));
+    }
+    Ok(binding)
 }
 
-/// Detach a `TpIo` sink from `h` when `CloseThreadpoolIo` is called.
-pub(crate) fn unbind_threadpool_io(h: HANDLE, tp_io: &Arc<TpIo>) {
-    if let Some(binding) = lookup_io_completion_binding(h) {
-        binding.unbind_tp_io(tp_io);
+pub(crate) fn unbind_completion_tap(binding: &Arc<IoCompletionBinding>, tap: &CompletionTap) {
+    let mut sink = binding.sink.lock().unwrap();
+    if matches!(sink.as_ref(), Some(CompletionSink::Tap(cur)) if Arc::ptr_eq(cur, tap)) {
+        *sink = None;
     }
 }
 
@@ -4428,8 +4682,6 @@ unsafe fn complete_overlapped_binding_with_hook<F: FnOnce()>(
     synchronous: bool,
     after_signal: F,
 ) -> bool {
-    const FILE_SKIP_COMPLETION_PORT_ON_SUCCESS: u8 = 0x1;
-    const FILE_SKIP_SET_EVENT_ON_HANDLE: u8 = 0x2;
     if ov.is_null() {
         return false;
     }
@@ -4446,10 +4698,86 @@ unsafe fn complete_overlapped_binding_with_hook<F: FnOnce()>(
     } else {
         None
     };
-    let captured = binding.map(IoCompletionBinding::snapshot);
+    publish_io_completion(
+        binding,
+        explicit_event,
+        if suppress_iocp { 0 } else { ov_addr },
+        nt_status,
+        bytes,
+        synchronous,
+        || {
+            store_ov_internal_high(ov, bytes);
+            store_ov_internal(ov, nt_status);
+            Ok(())
+        },
+        after_signal,
+    ).unwrap_or(false)
+}
 
-    store_ov_internal_high(ov, bytes);
-    store_ov_internal(ov, nt_status);
+/// NT I/O has a 16-byte IO_STATUS_BLOCK and a separate completion context.
+/// The caller validates the block and pins the event before submitting I/O.
+/// Preserve the four bytes of padding after the NTSTATUS union member.
+pub(crate) unsafe fn complete_native_file_io(
+    file: &FileObj,
+    event: Option<Arc<Event>>,
+    iosb: *mut u8,
+    context: usize,
+    nt_status: usize,
+    bytes: usize,
+    synchronous: bool,
+) {
+    let _ = publish_io_completion(
+        Some(&file.completion),
+        event,
+        context,
+        nt_status,
+        bytes,
+        synchronous,
+        || {
+            iosb.add(8).cast::<usize>().write_unaligned(bytes);
+            let status = iosb.cast::<u32>();
+            if status.is_aligned() {
+                std::sync::atomic::AtomicU32::from_ptr(status).store(nt_status as u32, Ordering::Release);
+            } else {
+                std::sync::atomic::fence(Ordering::Release);
+                status.write_unaligned(nt_status as u32);
+            }
+            Ok(())
+        },
+        || {},
+    );
+}
+
+fn publish_io_completion(
+    binding: Option<&IoCompletionBinding>,
+    explicit_event: Option<Arc<Event>>,
+    context: usize,
+    nt_status: usize,
+    bytes: usize,
+    synchronous: bool,
+    publish: impl FnOnce() -> Result<(), u32>,
+    after_signal: impl FnOnce(),
+) -> Result<bool, u32> {
+    const FILE_SKIP_COMPLETION_PORT_ON_SUCCESS: u8 = 0x1;
+    const FILE_SKIP_SET_EVENT_ON_HANDLE: u8 = 0x2;
+    let captured = binding.map(IoCompletionBinding::snapshot);
+    let deliver = context != 0 && captured.as_ref().is_some_and(|c| {
+        !synchronous || !is_io_success_status(nt_status)
+            || (c.modes & FILE_SKIP_COMPLETION_PORT_ON_SUCCESS) == 0
+    });
+    // This is the last opportunity to pin native backing storage and
+    // publish result fields which share the OVERLAPPED lifetime. Snapshot
+    // released the sink lock before any call out to the provider.
+    let dispatch = match captured.as_ref().and_then(|c| c.sink.as_ref()) {
+        Some(CompletionSink::Tap(capture)) if deliver => {
+            capture(context, ntstatus_to_win32_local(nt_status), bytes)
+        }
+        _ => None,
+    };
+
+    // A staged write to a guest subpage can fail. Notify waiters and
+    // enqueue callbacks only after the result has actually been stored.
+    publish()?;
 
     // Post-publication: zero guest-memory dereferences and zero handle-table lookups.
     if let Some(e) = explicit_event {
@@ -4458,31 +4786,42 @@ unsafe fn complete_overlapped_binding_with_hook<F: FnOnce()>(
     after_signal();
 
     let Some(c) = captured else {
-        return false;
+        return Ok(false);
     };
     if (c.modes & FILE_SKIP_SET_EVENT_ON_HANDLE) == 0 {
         c.handle_event.set_with_context(crate::wait_trace::SignalContext::file_io(0));
     }
 
-    if suppress_iocp {
-        return false;
+    if !deliver {
+        return Ok(false);
     }
-    if synchronous && is_io_success_status(nt_status) && (c.modes & FILE_SKIP_COMPLETION_PORT_ON_SUCCESS) != 0 {
-        return false;
-    }
-    if let Some((iocp, key)) = c.iocp {
-        iocp.post(IocpPacket {
-            bytes: bytes as u32,
-            key,
-            overlapped: ov_addr,
-            internal_status: nt_status,
-        });
-        return true;
-    }
-    if let Some(tp_io) = c.tp_io {
-        return tp_io.dispatch_completion(ov_addr, ntstatus_to_win32_local(nt_status), bytes);
-    }
-    false
+    Ok(match c.sink {
+        Some(CompletionSink::Port(iocp, key)) => {
+            iocp.post(IocpPacket {
+                bytes: bytes as u32,
+                key,
+                overlapped: context,
+                internal_status: nt_status,
+            });
+            true
+        }
+        Some(CompletionSink::Threadpool(tp_io)) => {
+            tp_io.dispatch_completion_status(context, nt_status, bytes)
+        }
+        Some(CompletionSink::LegacyCallback(address)) => {
+            callback::dispatch(address, context, nt_status, bytes);
+            true
+        }
+        Some(CompletionSink::Tap(_)) => {
+            if let Some(job) = dispatch {
+                job();
+                true
+            } else {
+                false
+            }
+        }
+        None => false,
+    })
 }
 
 /// Complete an overlapped I/O operation using a retained `IoCompletionBinding`.
@@ -4705,8 +5044,25 @@ pub unsafe extern "win64" fn SetFileCompletionNotificationModes(
     FALSE
 }
 
+mod identity;
+// @exports OpenFileById FindFirstFileNameW FindNextFileNameW
+pub use self::identity::{FindFirstFileNameW, FindNextFileNameW, OpenFileById};
+
+mod names;
+// @exports CheckNameLegalDOS8Dot3A CheckNameLegalDOS8Dot3W CreateHardLinkA CreateSymbolicLinkA
+// @exports GetCompressedFileSizeA GetCompressedFileSizeW FindFirstStreamW FindNextStreamW
+pub use self::names::{
+    CheckNameLegalDOS8Dot3A, CheckNameLegalDOS8Dot3W, CreateHardLinkA, CreateSymbolicLinkA,
+    FindFirstStreamW, FindNextStreamW, GetCompressedFileSizeA, GetCompressedFileSizeW,
+};
+
 pub unsafe extern "win64" fn CreateHardLinkW(new: LPCWSTR, existing: LPCWSTR, _sec: *mut c_void) -> BOOL {
-    let (n, e) = match (host_path(&from_wide(new)), host_path(&from_wide(existing))) {
+    if new.is_null() || existing.is_null() || new.read_unaligned() == 0 || existing.read_unaligned() == 0 {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    let (new, existing) = (from_wide(new), from_wide(existing));
+    let (n, e) = match (host_path(&new), host_path(&existing)) {
         (Ok(n), Ok(e)) => (n, e),
         (Err(x), _) | (_, Err(x)) => {
             set_err(x);
@@ -4717,8 +5073,15 @@ pub unsafe extern "win64" fn CreateHardLinkW(new: LPCWSTR, existing: LPCWSTR, _s
         set_err(err::ERROR_ACCESS_DENIED);
         return FALSE;
     }
+    if let Err(code) = identity::check_link_parent(&new, &n).and_then(|_| attrs::mounted_path(&e, &existing)) {
+        set_err(code);
+        return FALSE;
+    }
     match std::fs::hard_link(&e, &n) {
-        Ok(()) => TRUE,
+        Ok(()) => {
+            identity::record_links(&e, &n);
+            TRUE
+        }
         Err(x) => {
             set_err(io_err(&x));
             FALSE
@@ -4726,8 +5089,13 @@ pub unsafe extern "win64" fn CreateHardLinkW(new: LPCWSTR, existing: LPCWSTR, _s
     }
 }
 
-pub unsafe extern "win64" fn CreateSymbolicLinkW(link: LPCWSTR, target: LPCWSTR, _flags: u32) -> u8 {
-    let (l, t) = match (host_path(&from_wide(link)), host_path(&from_wide(target))) {
+pub unsafe extern "win64" fn CreateSymbolicLinkW(link: LPCWSTR, target: LPCWSTR, flags: u32) -> u8 {
+    if link.is_null() || target.is_null() || link.read_unaligned() == 0 || target.read_unaligned() == 0 || flags & !3 != 0 {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    let link = from_wide(link);
+    let (l, t) = match (host_path(&link), names::symbolic_target(&link, &from_wide(target))) {
         (Ok(l), Ok(t)) => (l, t),
         (Err(x), _) | (_, Err(x)) => {
             set_err(x);
@@ -4738,8 +5106,15 @@ pub unsafe extern "win64" fn CreateSymbolicLinkW(link: LPCWSTR, target: LPCWSTR,
         set_err(err::ERROR_ACCESS_DENIED);
         return 0;
     }
+    if let Err(code) = identity::check_link_parent(&link, &l) {
+        set_err(code);
+        return 0;
+    }
     match std::os::unix::fs::symlink(&t, &l) {
-        Ok(()) => 1,
+        Ok(()) => {
+            attrs::remember_link(&l, flags & 1 != 0);
+            1
+        }
         Err(x) => {
             set_err(io_err(&x));
             0
@@ -4773,14 +5148,18 @@ pub(super) fn set_search_path_mode(flags: u32) -> BOOL {
     }
 }
 
-fn default_search_path() -> String {
+pub(crate) fn search_path_safe_mode() -> bool {
+    SEARCH_PATH_MODE.load(Ordering::Acquire) != 0
+}
+
+pub(crate) fn default_search_path() -> String {
     let mut paths = Vec::new();
     if let Some(exe) = crate::try_loader().and_then(|loader| loader.module_path(None)) {
         if let Some((dir, _)) = exe.rsplit_once(['\\', '/']) {
             paths.push(dir.to_string());
         }
     }
-    let safe = SEARCH_PATH_MODE.load(Ordering::Acquire) != 0;
+    let safe = search_path_safe_mode();
     if !safe { paths.push(".".to_string()); }
     paths.push(super::sysinfo::SYSTEM_DIR.to_string());
     paths.push(format!("{}\\system", super::sysinfo::WINDOWS_DIR));
@@ -4879,7 +5258,7 @@ pub unsafe extern "win64" fn NeedCurrentDirectoryForExePathA(name: LPCSTR) -> BO
     need_current_dir(&from_ansi(name))
 }
 
-fn full_path_preserving_trailing_sep(raw: &str) -> String {
+pub(crate) fn full_path_preserving_trailing_sep(raw: &str) -> String {
     let trailing = raw.ends_with('\\') || raw.ends_with('/');
     let mut full = path::absolute(raw);
     if trailing && !full.ends_with('\\') {
@@ -5203,30 +5582,33 @@ pub unsafe extern "win64" fn GetTempFileNameA(dir: LPCSTR, prefix: LPCSTR, uniqu
     }
 }
 
+mod volume;
+pub(crate) use self::volume::volume_geometry;
+// @exports GetDiskSpaceInformationA GetDiskSpaceInformationW GetVolumeNameForVolumeMountPointA
+// @exports GetVolumePathNamesForVolumeNameA GetVolumePathNamesForVolumeNameW SetVolumeLabelA SetVolumeLabelW
+// @exports FindFirstVolumeA FindFirstVolumeW FindNextVolumeA FindNextVolumeW FindVolumeClose
+pub use self::volume::{
+    FindFirstVolumeA, FindFirstVolumeW, FindNextVolumeA, FindNextVolumeW, FindVolumeClose,
+    GetDiskSpaceInformationA, GetDiskSpaceInformationW, GetVolumeNameForVolumeMountPointA,
+    GetVolumePathNamesForVolumeNameA, GetVolumePathNamesForVolumeNameW, SetVolumeLabelA, SetVolumeLabelW,
+};
+
 pub unsafe extern "win64" fn GetDiskFreeSpaceExW(dir: LPCWSTR, avail: *mut u64, total: *mut u64, free: *mut u64) -> BOOL {
-    let d = if dir.is_null() { path::cwd() } else { from_wide(dir) };
-    let host = match host_path(&d) {
-        Ok(h) => h,
+    let space = match volume::query_space(from_wide_opt(dir)) {
+        Ok(space) => space,
         Err(e) => {
             set_err(e);
             return FALSE;
         }
     };
-    let c = std::ffi::CString::new(host.as_os_str().as_encoded_bytes()).unwrap_or_default();
-    let mut s: libc::statvfs = std::mem::zeroed();
-    if libc::statvfs(c.as_ptr(), &mut s) != 0 {
-        set_err(errno_to_win32(last_errno()));
-        return FALSE;
-    }
-    let f = s.f_frsize as u64;
     if !avail.is_null() {
-        *avail = s.f_bavail as u64 * f;
+        avail.write_unaligned(space.available);
     }
     if !total.is_null() {
-        *total = s.f_blocks as u64 * f;
+        total.write_unaligned(space.total);
     }
     if !free.is_null() {
-        *free = s.f_bfree as u64 * f;
+        free.write_unaligned(space.free);
     }
     TRUE
 }
@@ -5243,25 +5625,24 @@ pub unsafe extern "win64" fn GetDiskFreeSpaceW(
     free_clusters: *mut u32,
     total_clusters: *mut u32,
 ) -> BOOL {
-    let mut avail = 0u64;
-    let mut total = 0u64;
-    if GetDiskFreeSpaceExW(dir, &mut avail, &mut total, std::ptr::null_mut()) == 0 {
-        return FALSE;
-    }
-    let bps = 4096u64;
-    let spc = 8u64;
-    let cluster_bytes = bps * spc;
+    let space = match volume::query_space(from_wide_opt(dir)) {
+        Ok(space) => space,
+        Err(e) => {
+            set_err(e);
+            return FALSE;
+        }
+    };
     if !sectors_per_cluster.is_null() {
-        *sectors_per_cluster = spc as u32;
+        sectors_per_cluster.write_unaligned(space.sectors_per_unit);
     }
     if !bytes_per_sector.is_null() {
-        *bytes_per_sector = bps as u32;
+        bytes_per_sector.write_unaligned(space.sector_size);
     }
     if !free_clusters.is_null() {
-        *free_clusters = (avail / cluster_bytes).min(u32::MAX as u64) as u32;
+        free_clusters.write_unaligned(space.clusters(space.available).min(u32::MAX as u64) as u32);
     }
     if !total_clusters.is_null() {
-        *total_clusters = (total / cluster_bytes).min(u32::MAX as u64) as u32;
+        total_clusters.write_unaligned(space.clusters(space.total).min(u32::MAX as u64) as u32);
     }
     TRUE
 }
@@ -5470,17 +5851,7 @@ pub unsafe extern "win64" fn GetVolumeNameForVolumeMountPointW(
     vol_name: *mut u16,
     cap: u32,
 ) -> BOOL {
-    if mount_point.is_null() || vol_name.is_null() || cap == 0 {
-        set_err(err::ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    let guid = "\\\\?\\Volume{00000000-0000-0000-0000-000000000001}\\";
-    if (cap as usize) < guid.len() + 1 {
-        set_err(err::ERROR_INSUFFICIENT_BUFFER);
-        return FALSE;
-    }
-    write_wide_buf(guid, vol_name, cap as usize);
-    TRUE
+    volume::mount_name(from_wide_opt(mount_point), vol_name.cast(), cap, true)
 }
 
 pub unsafe extern "win64" fn GetVolumeInformationW(
@@ -5494,7 +5865,7 @@ pub unsafe extern "win64" fn GetVolumeInformationW(
     fs_cap: u32,
 ) -> BOOL {
     if !name.is_null() {
-        write_wide_trunc("Macintosh HD", name, name_cap as usize);
+        write_wide_trunc(&volume::label(), name, name_cap as usize);
     }
     if !serial.is_null() {
         std::ptr::write_unaligned(serial, 0xA3C2_0001);
@@ -5522,7 +5893,7 @@ pub unsafe extern "win64" fn GetVolumeInformationA(
     fs_cap: u32,
 ) -> BOOL {
     if !name.is_null() && name_cap > 0 {
-        write_ansi_buf("Macintosh HD", name, name_cap as usize);
+        write_ansi_buf(&volume::label(), name, name_cap as usize);
     }
     if !serial.is_null() {
         std::ptr::write_unaligned(serial, 0xA3C2_0001);
@@ -5580,26 +5951,17 @@ impl KObject for FindObj {
     }
 }
 
-/// Case-insensitive Windows wildcard match (`*`, `?`; `*.*` matches all).
+mod pattern;
+
+/// Win32 DOS wildcard matching for a single path component.
 pub fn wildcard_match(pat: &str, name: &str) -> bool {
-    if pat == "*" || pat == "*.*" {
-        return true;
-    }
-    let p: Vec<char> = pat.chars().flat_map(|c| c.to_lowercase()).collect();
-    let n: Vec<char> = name.chars().flat_map(|c| c.to_lowercase()).collect();
-    fn m(p: &[char], n: &[char]) -> bool {
-        match p.first() {
-            None => n.is_empty(),
-            Some('*') => (0..=n.len()).any(|i| m(&p[1..], &n[i..])),
-            Some('?') => !n.is_empty() && m(&p[1..], &n[1..]) || n.is_empty() && m(&p[1..], n),
-            Some(c) => n.first() == Some(c) && m(&p[1..], &n[1..]),
-        }
-    }
-    // "foo.*" also matches "foo" on Windows.
-    m(&p, &n) || (pat.ends_with(".*") && m(&p[..p.len() - 2], &n))
+    pattern::Mask::win32(pat, false).matches(name)
 }
 
-fn find_first(pattern: &str) -> Result<FindObj, u32> {
+fn find_first(pattern: &str, sensitive: bool, directories: bool) -> Result<FindObj, u32> {
+    if pattern.is_empty() {
+        return Err(err::ERROR_PATH_NOT_FOUND);
+    }
     let full = path::absolute(pattern);
     let (dir, pat) = match full.rfind('\\') {
         Some(i) => (&full[..i.max(3).min(full.len())], &full[i + 1..]),
@@ -5608,13 +5970,18 @@ fn find_first(pattern: &str) -> Result<FindObj, u32> {
     let dir = if dir.len() == 2 { format!("{dir}\\") } else { dir.to_string() };
     let host = host_path(&dir)?;
     let mut entries = std::collections::VecDeque::new();
-    let has_wild = pat.contains(['*', '?']);
-    if !has_wild {
+    let has_wild = pat.contains(['*', '?', '<', '>']);
+    if !has_wild && !sensitive {
         // Exact name lookup (case-insensitive via the mount table).
         let p = host_path(&full)?;
-        let m = std::fs::metadata(&p).map_err(|_| not_found_err(&p))?;
+        let m = p.symlink_metadata().map_err(|_| not_found_err(&p))?;
         let name = p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| pat.to_string());
-        entries.push_back(FindEntry { attrs: meta_attrs(&m, &name), times: meta_times(&m), size: m.len(), name });
+        let attrs = attrs::entry(&p, &m, &name);
+        if directories && attrs & FILE_ATTRIBUTE_DIRECTORY == 0 {
+            return Err(err::ERROR_FILE_NOT_FOUND);
+        }
+        let size = if m.is_dir() || m.is_symlink() { 0 } else { m.len() };
+        entries.push_back(FindEntry { attrs, times: meta_times(&m), size, name });
         return Ok(FindObj { entries: Mutex::new(entries) });
     }
     let rd = std::fs::read_dir(&host).map_err(|e| match e.raw_os_error() {
@@ -5622,10 +5989,11 @@ fn find_first(pattern: &str) -> Result<FindObj, u32> {
         _ => io_err(&e),
     })?;
     let is_root = dir.len() <= 3;
+    let mask = pattern::Mask::win32(pat, sensitive);
     if !is_root {
         if let Ok(m) = std::fs::metadata(&host) {
             for dot in [".", ".."] {
-                if wildcard_match(pat, dot) {
+                if mask.matches(dot) {
                     entries.push_back(FindEntry { name: dot.into(), attrs: FILE_ATTRIBUTE_DIRECTORY, times: meta_times(&m), size: 0 });
                 }
             }
@@ -5639,11 +6007,16 @@ fn find_first(pattern: &str) -> Result<FindObj, u32> {
                 return None;
             }
             let name = e.file_name().to_string_lossy().into_owned();
-            if !wildcard_match(pat, &name) {
+            if !mask.matches(&name) {
                 return None;
             }
-            let m = std::fs::metadata(ep).ok()?;
-            Some(FindEntry { attrs: meta_attrs(&m, &name), times: meta_times(&m), size: if m.is_dir() { 0 } else { m.len() }, name })
+            let m = ep.symlink_metadata().ok()?;
+            let attrs = attrs::entry(&ep, &m, &name);
+            if directories && attrs & FILE_ATTRIBUTE_DIRECTORY == 0 {
+                return None;
+            }
+            let size = if m.is_dir() || m.is_symlink() { 0 } else { m.len() };
+            Some(FindEntry { attrs, times: meta_times(&m), size, name })
         })
         .collect();
     v.sort_by_key(|e| e.name.to_lowercase());
@@ -5662,6 +6035,9 @@ unsafe fn fill_find_data_w(e: &FindEntry, out: *mut u8) {
     put_ft(out.add(20), e.times.write);
     (out.add(28) as *mut u32).write_unaligned((e.size >> 32) as u32);
     (out.add(32) as *mut u32).write_unaligned(e.size as u32);
+    if e.attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        out.add(36).cast::<u32>().write_unaligned(IO_REPARSE_TAG_SYMLINK);
+    }
     write_wide_trunc(&e.name, out.add(44) as *mut u16, 260);
 }
 
@@ -5674,11 +6050,20 @@ unsafe fn fill_find_data_a(e: &FindEntry, out: *mut u8) {
     put_ft(out.add(20), e.times.write);
     (out.add(28) as *mut u32).write_unaligned((e.size >> 32) as u32);
     (out.add(32) as *mut u32).write_unaligned(e.size as u32);
+    if e.attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        out.add(36).cast::<u32>().write_unaligned(IO_REPARSE_TAG_SYMLINK);
+    }
     write_ansi_trunc(&e.name, out.add(44), 260);
 }
 
-unsafe fn find_first_common(pattern: String, out: *mut u8, wide: bool) -> HANDLE {
-    match find_first(&pattern) {
+unsafe fn find_first_common(
+    pattern: String, out: *mut u8, wide: bool, level: u32, op: u32, filter: *mut c_void, flags: u32,
+) -> HANDLE {
+    if level > 1 || out.is_null() || op > 1 || !filter.is_null() || flags & !7 != 0 {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return INVALID_HANDLE_VALUE;
+    }
+    match find_first(&pattern, flags & 1 != 0, op == 1) {
         Ok(f) => {
             let first = f.entries.lock().unwrap().pop_front().unwrap();
             if wide {
@@ -5697,23 +6082,23 @@ unsafe fn find_first_common(pattern: String, out: *mut u8, wide: bool) -> HANDLE
 }
 
 pub unsafe extern "win64" fn FindFirstFileW(pattern: LPCWSTR, out: *mut u8) -> HANDLE {
-    find_first_common(from_wide(pattern), out, true)
+    FindFirstFileExW(pattern, 0, out, 0, std::ptr::null_mut(), 0)
 }
 pub unsafe extern "win64" fn FindFirstFileA(pattern: LPCSTR, out: *mut u8) -> HANDLE {
-    find_first_common(from_ansi(pattern), out, false)
+    FindFirstFileExA(pattern, 0, out, 0, std::ptr::null_mut(), 0)
 }
-pub unsafe extern "win64" fn FindFirstFileExW(pattern: LPCWSTR, _level: u32, out: *mut u8, search_op: u32, _filter: *mut c_void, _flags: u32) -> HANDLE {
-    let h = find_first_common(from_wide(pattern), out, true);
-    if search_op == 1 && h != INVALID_HANDLE_VALUE {
-        // FindExSearchLimitToDirectories is advisory; callers re-check attrs.
-    }
-    h
+pub unsafe extern "win64" fn FindFirstFileExW(pattern: LPCWSTR, level: u32, out: *mut u8, op: u32, filter: *mut c_void, flags: u32) -> HANDLE {
+    find_first_common(from_wide(pattern), out, true, level, op, filter, flags)
 }
-pub unsafe extern "win64" fn FindFirstFileExA(pattern: LPCSTR, _level: u32, out: *mut u8, _op: u32, _filter: *mut c_void, _flags: u32) -> HANDLE {
-    find_first_common(from_ansi(pattern), out, false)
+pub unsafe extern "win64" fn FindFirstFileExA(pattern: LPCSTR, level: u32, out: *mut u8, op: u32, filter: *mut c_void, flags: u32) -> HANDLE {
+    find_first_common(from_ansi(pattern), out, false, level, op, filter, flags)
 }
 
 unsafe fn find_next(h: HANDLE, out: *mut u8, wide: bool) -> BOOL {
+    if out.is_null() {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     let Some(f) = handles::get_as::<FindObj>(h) else {
         set_err(err::ERROR_INVALID_HANDLE);
         return FALSE;
@@ -5742,7 +6127,10 @@ pub unsafe extern "win64" fn FindNextFileA(h: HANDLE, out: *mut u8) -> BOOL {
     find_next(h, out, false)
 }
 pub unsafe extern "win64" fn FindClose(h: HANDLE) -> BOOL {
-    if handles::get_as::<FindObj>(h).is_some() && handles::close(h) {
+    let search = handles::get_as::<FindObj>(h).is_some()
+        || handles::get_as::<names::StreamSearch>(h).is_some()
+        || handles::get_as::<identity::LinkSearch>(h).is_some();
+    if search && handles::close(h) {
         TRUE
     } else {
         set_err(err::ERROR_INVALID_HANDLE);
@@ -6108,6 +6496,7 @@ enum DirWatchDelivery {
 }
 
 struct DirWatchRequest {
+    pending: PendingIo,
     handle: usize,
     buf: usize,
     len: usize,
@@ -6137,6 +6526,7 @@ impl DirWatchRequest {
         if self.completed.swap(true, Ordering::AcqRel) {
             return false;
         }
+        self.pending.finish();
         match &self.delivery {
             DirWatchDelivery::Sync { done, .. } => {
                 let (m, cv) = &**done;
@@ -6837,6 +7227,7 @@ pub unsafe extern "win64" fn ReadDirectoryChangesW(
     if ov.is_null() {
         let done = Arc::new((Mutex::new(None), Condvar::new()));
         let req = Arc::new(DirWatchRequest {
+            pending: PendingIo::begin(),
             handle: h as usize,
             buf: buf as usize,
             len: len as usize,
@@ -6892,6 +7283,7 @@ pub unsafe extern "win64" fn ReadDirectoryChangesW(
         store_ov_internal_high(ov, 0);
         store_ov_internal(ov, STATUS_PENDING);
         let req = Arc::new(DirWatchRequest {
+            pending: PendingIo::begin(),
             handle: h as usize,
             buf: buf as usize,
             len: len as usize,
@@ -6925,6 +7317,7 @@ pub unsafe extern "win64" fn ReadDirectoryChangesW(
         f.completion.io_event.reset();
         prepare_overlapped_pending(ov);
         let req = Arc::new(DirWatchRequest {
+            pending: PendingIo::begin(),
             handle: h as usize,
             buf: buf as usize,
             len: len as usize,
@@ -7075,6 +7468,7 @@ struct SyncPipeWriteGuard {
 
 impl Drop for SyncPipeWriteGuard {
     fn drop(&mut self) {
+        self.op.pending.finish();
         self.op.done.store(true, Ordering::Release);
         {
             let mut st = self.reactor.state.lock().unwrap();
@@ -7123,13 +7517,15 @@ struct PipeOpState {
 struct PipeConn {
     file: File,
     disconnected: AtomicBool,
+    peer: Arc<pipes::Connection>,
 }
 
 impl PipeConn {
-    fn new(file: File) -> Arc<Self> {
+    fn new(file: File, peer: Arc<pipes::Connection>) -> Arc<Self> {
         Arc::new(Self {
             file,
             disconnected: AtomicBool::new(false),
+            peer,
         })
     }
 
@@ -7172,6 +7568,7 @@ impl PipeIoTarget {
 }
 
 struct PendingPipeOp {
+    pending: PendingIo,
     handle: usize,
     file: Arc<FileObj>,
     /// Shared named-pipe server connection when operating on a server pipe handle.
@@ -7204,6 +7601,7 @@ impl PendingPipeOp {
         delivery: PipeDelivery,
     ) -> Arc<Self> {
         Arc::new(PendingPipeOp {
+            pending: PendingIo::begin(),
             handle: handle as usize,
             file,
             conn,
@@ -7230,6 +7628,7 @@ impl PendingPipeOp {
         delivery: PipeDelivery,
     ) -> Arc<Self> {
         Arc::new(PendingPipeOp {
+            pending: PendingIo::begin(),
             handle: handle as usize,
             file,
             conn,
@@ -7258,6 +7657,7 @@ impl PendingPipeOp {
         delivery: PipeDelivery,
     ) -> Arc<Self> {
         Arc::new(PendingPipeOp {
+            pending: PendingIo::begin(),
             handle: handle as usize,
             file,
             conn,
@@ -7279,6 +7679,7 @@ impl PendingPipeOp {
         fd: i32,
     ) -> Arc<Self> {
         Arc::new(PendingPipeOp {
+            pending: PendingIo::begin(),
             handle: handle as usize,
             file,
             conn,
@@ -7310,6 +7711,7 @@ impl PendingPipeOp {
     /// Publish terminal status and notification. Must only be called by the single thread
     /// that transitioned `self.state.completed` from `false` to `true`, AFTER releasing `self.state`.
     fn publish_completion(&self, nt_status: usize, bytes: usize) {
+        self.pending.finish();
         match &self.delivery {
             PipeDelivery::Overlapped { ov, .. } => unsafe {
                 let _ = complete_overlapped_binding(
@@ -7377,16 +7779,26 @@ impl PipeIoReactor {
         }
         let mut written_so_far = 0usize;
         if !has_prior_pipe_write(&st.ops, file, conn.as_ref()) {
-            while written_so_far < total {
-                match try_nonblocking_pipe_write(fd, buf.add(written_so_far), total - written_so_far) {
+            loop {
+                match messages::write(
+                    file, conn.as_deref(), fd, buf.wrapping_add(written_so_far),
+                    total - written_so_far, written_so_far != 0, false,
+                ) {
+                    Ok(Some(0)) if total == 0 => return AsyncPipeWriteOutcome::Completed(0),
                     Ok(Some(0)) => {
                         return AsyncPipeWriteOutcome::Error(err::ERROR_BROKEN_PIPE);
                     }
                     Ok(Some(k)) => {
                         written_so_far += k;
+                        if written_so_far == total {
+                            return AsyncPipeWriteOutcome::Completed(total);
+                        }
                     }
                     Ok(None) => break,
                     Err(e) => {
+                        if written_so_far != 0 {
+                            messages::finish_fragment(file, conn.as_deref());
+                        }
                         return AsyncPipeWriteOutcome::Error(if e == libc::EPIPE || e == libc::ECONNRESET {
                             err::ERROR_BROKEN_PIPE
                         } else {
@@ -7395,9 +7807,17 @@ impl PipeIoReactor {
                     }
                 }
             }
-            if written_so_far >= total {
-                return AsyncPipeWriteOutcome::Completed(written_so_far);
+        }
+        // PIPE_NOWAIT callers report the bytes accepted now. Never queue
+        // the remainder behind another writer or hold a synchronous buffer.
+        if ov.is_null() || file.pipe_nowait() {
+            if total == 0 {
+                return AsyncPipeWriteOutcome::Error(pipes::ERROR_NO_DATA);
             }
+            if written_so_far != 0 {
+                messages::finish_fragment(file, conn.as_deref());
+            }
+            return AsyncPipeWriteOutcome::Completed(written_so_far);
         }
         match &delivery {
             PipeDelivery::Overlapped { .. } => {
@@ -7450,16 +7870,26 @@ impl PipeIoReactor {
         }
         let mut written_so_far = 0usize;
         if !has_prior_pipe_write(&st.ops, file, conn.as_ref()) {
-            while written_so_far < in_len {
-                match try_nonblocking_pipe_write(fd, in_buf.add(written_so_far), in_len - written_so_far) {
+            loop {
+                match messages::write(
+                    file, conn.as_deref(), fd, in_buf.wrapping_add(written_so_far),
+                    in_len - written_so_far, written_so_far != 0, true,
+                ) {
+                    Ok(Some(0)) if in_len == 0 => return AsyncPipeWriteOutcome::Completed(0),
                     Ok(Some(0)) => {
                         return AsyncPipeWriteOutcome::Error(err::ERROR_BROKEN_PIPE);
                     }
                     Ok(Some(k)) => {
                         written_so_far += k;
+                        if written_so_far == in_len {
+                            return AsyncPipeWriteOutcome::Completed(in_len);
+                        }
                     }
                     Ok(None) => break,
                     Err(e) => {
+                        if written_so_far != 0 {
+                            messages::finish_fragment(file, conn.as_deref());
+                        }
                         return AsyncPipeWriteOutcome::Error(if e == libc::EPIPE || e == libc::ECONNRESET {
                             err::ERROR_BROKEN_PIPE
                         } else {
@@ -7467,9 +7897,6 @@ impl PipeIoReactor {
                         });
                     }
                 }
-            }
-            if written_so_far >= in_len {
-                return AsyncPipeWriteOutcome::Completed(written_so_far);
             }
         }
         file.completion.io_event.reset();
@@ -7542,6 +7969,9 @@ impl PipeIoReactor {
                 if ost.completed {
                     false
                 } else {
+                    if ost.written > 0 && ost.written < op.len {
+                        messages::cancel_fragment(&op.file, op.conn.as_deref(), ost.written);
+                    }
                     ost.completed = true;
                     op.done.store(true, Ordering::Release);
                     true
@@ -7572,6 +8002,9 @@ impl PipeIoReactor {
                 if ost.completed {
                     false
                 } else {
+                    if ost.written > 0 && ost.written < op.len {
+                        messages::cancel_fragment(&op.file, op.conn.as_deref(), ost.written);
+                    }
                     ost.completed = true;
                     op.done.store(true, Ordering::Release);
                     true
@@ -7689,7 +8122,12 @@ fn pipe_reactor() -> &'static PipeIoReactor {
                         st.ops.retain(|o| !o.done.load(Ordering::Acquire));
                         for (i, o) in st.ops.iter().enumerate() {
                             let events = match o.kind {
-                                PipeOpKind::Read => libc::POLLIN,
+                                PipeOpKind::Read => {
+                                    if messages::queued_read(&st.ops[..i], &o.file, o.conn.as_ref()) {
+                                        continue;
+                                    }
+                                    libc::POLLIN
+                                }
                                 PipeOpKind::Write => {
                                     if has_prior_pipe_write(&st.ops[..i], &o.file, o.conn.as_ref()) {
                                         continue;
@@ -7703,6 +8141,9 @@ fn pipe_reactor() -> &'static PipeIoReactor {
                                         }
                                         libc::POLLOUT
                                     } else {
+                                        if messages::queued_read(&st.ops[..i], &o.file, o.conn.as_ref()) {
+                                            continue;
+                                        }
                                         libc::POLLIN
                                     }
                                 }
@@ -7729,7 +8170,7 @@ fn pipe_reactor() -> &'static PipeIoReactor {
                             _ => None,
                         };
                         if let Some(rl) = read_len {
-                            if rl == 0 || !op.file.peek_buf.lock().unwrap().is_empty() {
+                            if (rl == 0 && !op.file.message_pipe()) || !op.file.peek_buf.lock().unwrap().is_empty() {
                                 immediate_ready = true;
                                 break;
                             }
@@ -7756,7 +8197,7 @@ fn pipe_reactor() -> &'static PipeIoReactor {
                         let has_peek = match op.kind {
                             PipeOpKind::Read => op.len > 0 && !op.file.peek_buf.lock().unwrap().is_empty(),
                             PipeOpKind::Transact { out_len, .. } if op.write_done.load(Ordering::Acquire) => {
-                                out_len == 0 || !op.file.peek_buf.lock().unwrap().is_empty()
+                                (out_len == 0 && !op.file.message_pipe()) || !op.file.peek_buf.lock().unwrap().is_empty()
                             }
                             _ => false,
                         };
@@ -7772,21 +8213,23 @@ fn pipe_reactor() -> &'static PipeIoReactor {
                             if st.completed {
                                 None
                             } else if op.conn.as_ref().is_some_and(|c| c.is_disconnected()) {
+                                if st.written > 0 && st.written < op.len {
+                                    messages::cancel_fragment(&op.file, op.conn.as_deref(), st.written);
+                                }
                                 st.completed = true;
                                 op.done.store(true, Ordering::Release);
                                 Some((STATUS_CANCELLED, 0))
                             } else {
                                 let step_read = |rd_buf: *mut u8, rd_len: usize, allow_hup_eof: bool| -> Option<(usize, usize)> {
-                                    if rd_len == 0 {
+                                    if rd_len == 0 && !op.file.message_pipe() {
                                         return Some((STATUS_SUCCESS, 0));
                                     }
                                     match unsafe { drain_peek_buf(&op.file, rd_buf, rd_len) } {
                                         Ok(from_peek) if from_peek > 0 => Some((STATUS_SUCCESS, from_peek)),
                                         Err(e) => Some((win32_to_ntstatus(errno_to_win32(e)), 0)),
                                         Ok(_) => {
-                                            match unsafe { try_nonblocking_pipe_read(op.fd, rd_buf, rd_len) } {
-                                                Ok(Some(0)) => Some((STATUS_PIPE_BROKEN, 0)),
-                                                Ok(Some(got)) => Some((STATUS_SUCCESS, got)),
+                                            match unsafe { messages::read(&op.file, op.conn.as_deref(), op.fd, rd_buf, rd_len, false) } {
+                                                Ok(Some(result)) => Some(result),
                                                 Ok(None) => {
                                                     if allow_hup_eof
                                                         && (revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0
@@ -7814,11 +8257,14 @@ fn pipe_reactor() -> &'static PipeIoReactor {
                                         let mut made_progress = false;
                                         loop {
                                             let rem = op.len.saturating_sub(st.written);
-                                            if rem == 0 {
+                                            if rem == 0 && op.len != 0 {
                                                 break Some((STATUS_SUCCESS, st.written));
                                             }
-                                            let ptr = unsafe { (op.buf as *const u8).add(st.written) };
-                                            match unsafe { try_nonblocking_pipe_write(op.fd, ptr, rem) } {
+                                            let ptr = (op.buf as *const u8).wrapping_add(st.written);
+                                            match unsafe {
+                                                messages::write(&op.file, op.conn.as_deref(), op.fd, ptr, rem, st.written != 0, false)
+                                            } {
+                                                Ok(Some(0)) if rem == 0 => break Some((STATUS_SUCCESS, 0)),
                                                 Ok(Some(0)) => break Some((STATUS_PIPE_BROKEN, st.written)),
                                                 Ok(Some(k)) => {
                                                     st.written += k;
@@ -7851,11 +8297,14 @@ fn pipe_reactor() -> &'static PipeIoReactor {
                                             let mut made_progress = false;
                                             let write_outcome: Option<Result<(), usize>> = loop {
                                                 let rem = op.len.saturating_sub(st.written);
-                                                if rem == 0 {
+                                                if rem == 0 && op.len != 0 {
                                                     break Some(Ok(()));
                                                 }
-                                                let ptr = unsafe { (op.buf as *const u8).add(st.written) };
-                                                match unsafe { try_nonblocking_pipe_write(op.fd, ptr, rem) } {
+                                                let ptr = (op.buf as *const u8).wrapping_add(st.written);
+                                                match unsafe {
+                                                    messages::write(&op.file, op.conn.as_deref(), op.fd, ptr, rem, st.written != 0, true)
+                                                } {
+                                                    Ok(Some(0)) if rem == 0 => break Some(Ok(())),
                                                     Ok(Some(0)) => break Some(Err(STATUS_PIPE_BROKEN)),
                                                     Ok(Some(k)) => {
                                                         st.written += k;
@@ -7899,6 +8348,9 @@ fn pipe_reactor() -> &'static PipeIoReactor {
                                     PipeOpKind::SyncWriteBarrier => None,
                                 };
                                 if let Some(res) = step_res {
+                                    if st.written > 0 && st.written < op.len {
+                                        messages::finish_fragment(&op.file, op.conn.as_deref());
+                                    }
                                     st.completed = true;
                                     op.done.store(true, Ordering::Release);
                                     Some(res)
@@ -7912,7 +8364,7 @@ fn pipe_reactor() -> &'static PipeIoReactor {
                             {
                                 let mut st = reactor.state.lock().unwrap();
                                 st.ops.retain(|o| !Arc::ptr_eq(o, op));
-                                if was_write {
+                                if was_write || op.file.message_pipe() {
                                     reactor.gen_cv.notify_all();
                                 }
                             }
@@ -7933,6 +8385,17 @@ fn pipe_reactor() -> &'static PipeIoReactor {
 // ---------------------------------------------------------------------------
 // In-process Named Pipe Registry (`\\.\pipe\<name>` via AF_UNIX socketpair)
 // ---------------------------------------------------------------------------
+
+mod messages;
+mod pipes;
+// @exports CallNamedPipeA CallNamedPipeW WaitNamedPipeA GetNamedPipeHandleStateA GetNamedPipeHandleStateW
+// @exports GetNamedPipeClientComputerNameA GetNamedPipeClientComputerNameW
+// @exports GetNamedPipeClientProcessId GetNamedPipeClientSessionId GetNamedPipeServerProcessId GetNamedPipeServerSessionId
+pub use self::pipes::{
+    CallNamedPipeA, CallNamedPipeW, GetNamedPipeClientComputerNameA, GetNamedPipeClientComputerNameW,
+    GetNamedPipeClientProcessId, GetNamedPipeClientSessionId, GetNamedPipeHandleStateA, GetNamedPipeHandleStateW,
+    GetNamedPipeServerProcessId, GetNamedPipeServerSessionId, WaitNamedPipeA,
+};
 
 pub(super) fn normalize_pipe_name(name: &str) -> Option<String> {
     let n = name.replace('/', "\\");
@@ -7958,11 +8421,13 @@ enum ServerPipeConn {
 
 enum PendingConnect {
     Sync {
+        pending: PendingIo,
         handle: usize,
         tid: u32,
         done: Arc<(Mutex<Option<usize>>, Condvar)>,
     },
     Overlapped {
+        pending: PendingIo,
         handle: usize,
         ov: usize,
         tid: u32,
@@ -7976,8 +8441,19 @@ struct ServerPipeInner {
     pending_connect: Option<PendingConnect>,
 }
 
+impl ServerPipeInner {
+    fn take_pending_connect(&mut self) -> Option<PendingConnect> {
+        let request = self.pending_connect.take()?;
+        match &request {
+            PendingConnect::Sync { pending, .. } | PendingConnect::Overlapped { pending, .. } => pending.finish(),
+        }
+        Some(request)
+    }
+}
+
 struct NamedPipeServer {
     norm_name: String,
+    instance: Arc<pipes::Instance>,
     state: Mutex<ServerPipeInner>,
 }
 
@@ -8014,7 +8490,7 @@ impl NamedPipeServer {
                 None => false,
             };
             if matches {
-                st.pending_connect.take()
+                st.take_pending_connect()
             } else {
                 None
             }
@@ -8050,7 +8526,7 @@ impl NamedPipeServer {
                 ServerPipeConn::Connected(c) => Some(c),
                 _ => None,
             };
-            (conn, st.pending_connect.take())
+            (conn, st.take_pending_connect())
         };
         if let Some(conn) = old_conn {
             conn.mark_disconnected();
@@ -8088,6 +8564,9 @@ impl NamedPipeServer {
 struct NamedPipeRegistryEntry {
     servers: Mutex<Vec<Arc<NamedPipeServer>>>,
     cv: Condvar,
+    direction: u32,
+    maximum: u32,
+    default_timeout: u32,
 }
 
 fn named_pipe_registry() -> &'static Mutex<HashMap<String, Arc<NamedPipeRegistryEntry>>> {
@@ -8126,6 +8605,9 @@ fn connect_named_pipe_client(
     }
 
     for srv in servers {
+        if !srv.instance.allow_client(access) {
+            return Err(err::ERROR_ACCESS_DENIED);
+        }
         let mut st = srv.state.lock().unwrap();
         if matches!(st.conn, ServerPipeConn::Listening) {
             let mut fds = [0i32; 2];
@@ -8136,8 +8618,21 @@ fn connect_named_pipe_client(
                 set_cloexec(fd);
                 set_nosigpipe_sock(fd);
             }
-            st.conn = ServerPipeConn::Connected(PipeConn::new(unsafe { File::from_raw_fd(fds[0]) }));
-            let pending = st.pending_connect.take();
+            let peer = pipes::Connection::new(Arc::clone(&srv.instance));
+            let server = PipeConn::new(unsafe { File::from_raw_fd(fds[0]) }, Arc::clone(&peer));
+            let mut client = FileObj::new(
+                unsafe { File::from_raw_fd(fds[1]) },
+                FileKind::Pipe,
+                orig_name.to_string(),
+                None,
+                access,
+                flags,
+            );
+            client.pipe_endpoint = Some(pipes::Endpoint::client(peer));
+            let client = Arc::new(client);
+            messages::bind_readers(&server, &client);
+            st.conn = ServerPipeConn::Connected(server);
+            let pending = st.take_pending_connect();
             drop(st);
 
             if let Some(pc) = pending {
@@ -8162,15 +8657,7 @@ fn connect_named_pipe_client(
                     }
                 }
             }
-            let client = FileObj::new(
-                unsafe { File::from_raw_fd(fds[1]) },
-                FileKind::Pipe,
-                orig_name.to_string(),
-                None,
-                access,
-                flags,
-            );
-            return Ok(handles::insert_with_flags(Arc::new(client), handle_flags));
+            return Ok(handles::insert_with_flags(client, handle_flags));
         }
     }
     Err(ERROR_PIPE_BUSY)
@@ -8213,8 +8700,11 @@ pub unsafe extern "win64" fn CreatePipe(rd: *mut HANDLE, wr: *mut HANDLE, sec: *
         );
     }
     let hflags = sec_attr_inherit_flags(sec);
-    let r = FileObj::new(File::from_raw_fd(fds[0]), FileKind::Pipe, "\\\\.\\pipe\\anon".into(), None, GENERIC_READ, 0);
-    let w = FileObj::new(File::from_raw_fd(fds[1]), FileKind::Pipe, "\\\\.\\pipe\\anon".into(), None, GENERIC_WRITE, 0);
+    let mut r = FileObj::new(File::from_raw_fd(fds[0]), FileKind::Pipe, "\\\\.\\pipe\\anon".into(), None, GENERIC_READ, 0);
+    let mut w = FileObj::new(File::from_raw_fd(fds[1]), FileKind::Pipe, "\\\\.\\pipe\\anon".into(), None, GENERIC_WRITE, 0);
+    let (server, client) = pipes::Endpoint::anonymous_pair(buf_sz as u32);
+    r.pipe_endpoint = Some(server);
+    w.pipe_endpoint = Some(client);
     std::ptr::write_unaligned(rd, handles::insert_with_flags(Arc::new(r), hflags));
     std::ptr::write_unaligned(wr, handles::insert_with_flags(Arc::new(w), hflags));
     TRUE
@@ -8234,6 +8724,10 @@ pub unsafe extern "win64" fn PeekNamedPipe(
     };
     if f.kind != FileKind::Pipe {
         set_err(err::ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    if !f.permit_pipe_operation(true) {
+        set_err(err::ERROR_ACCESS_DENIED);
         return FALSE;
     }
     let target = match f.io_pipe_target() {
@@ -8257,6 +8751,22 @@ pub unsafe extern "win64" fn PeekNamedPipe(
     };
     let fd = target.fd();
 
+    if let Some(lane) = f.messages(target.conn().as_deref(), true) {
+        match messages::peek(lane, fd, buf, size) {
+            Ok((got, total, remaining)) => {
+                for (ptr, n) in [(read, got), (avail, total), (left, remaining)] {
+                    if !ptr.is_null() {
+                        ptr.write_unaligned(n);
+                    }
+                }
+                return TRUE;
+            }
+            Err(e) => {
+                set_err(e);
+                return FALSE;
+            }
+        }
+    }
     let want = if !buf.is_null() && size > 0 { size as usize } else { 0 };
     let mut buffered_new_fifo_bytes = false;
     let res: Result<(usize, usize), u32> = (|| {
@@ -8422,11 +8932,11 @@ pub unsafe extern "win64" fn PeekNamedPipe(
 pub unsafe extern "win64" fn CreateNamedPipeW(
     name: LPCWSTR,
     open_mode: u32,
-    _pipe_mode: u32,
-    _max_instances: u32,
-    _out_buf: u32,
-    _in_buf: u32,
-    _timeout: u32,
+    pipe_mode: u32,
+    max_instances: u32,
+    out_buf: u32,
+    in_buf: u32,
+    timeout: u32,
     sec: *mut c_void,
 ) -> HANDLE {
     if name.is_null() {
@@ -8438,25 +8948,59 @@ pub unsafe extern "win64" fn CreateNamedPipeW(
         set_err(err::ERROR_INVALID_NAME);
         return INVALID_HANDLE_VALUE;
     };
-    let server = Arc::new(NamedPipeServer {
-        norm_name: norm_name.clone(),
-        state: Mutex::new(ServerPipeInner {
-            conn: ServerPipeConn::Listening,
-            pending_connect: None,
-        }),
-    });
+    if pipe_name.encode_utf16().count() >= 260 {
+        set_err(pipes::ERROR_FILENAME_EXCED_RANGE);
+        return INVALID_HANDLE_VALUE;
+    }
+    let direction = open_mode & 3;
+    let pipe_type = pipe_mode & pipes::TYPE_MESSAGE;
+    if direction == 0 || !(1..=255).contains(&max_instances) || pipe_mode & !15 != 0
+        || (pipe_mode & pipes::READ_MESSAGE != 0 && pipe_type == 0)
     {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return INVALID_HANDLE_VALUE;
+    }
+    let (server, existed) = {
         let mut reg = named_pipe_registry().lock().unwrap();
-        let entry = Arc::clone(reg.entry(norm_name).or_insert_with(|| {
+        let entry = Arc::clone(reg.entry(norm_name.clone()).or_insert_with(|| {
             Arc::new(NamedPipeRegistryEntry {
                 servers: Mutex::new(Vec::new()),
                 cv: Condvar::new(),
+                direction,
+                maximum: max_instances,
+                default_timeout: if timeout == 0 { 50 } else { timeout },
             })
         }));
         let mut srvs = entry.servers.lock().unwrap();
+        let existed = !srvs.is_empty();
+        if entry.direction != direction || (existed && open_mode & 0x0008_0000 != 0) {
+            set_err(err::ERROR_ACCESS_DENIED);
+            return INVALID_HANDLE_VALUE;
+        }
+        if entry.maximum != 255 && srvs.len() >= entry.maximum as usize {
+            set_err(ERROR_PIPE_BUSY);
+            return INVALID_HANDLE_VALUE;
+        }
+        let server = Arc::new(NamedPipeServer {
+            instance: Arc::new(pipes::Instance {
+                name: Some(norm_name.clone()),
+                direction,
+                pipe_type,
+                maximum: entry.maximum,
+                out_size: out_buf,
+                in_size: in_buf,
+                server_pid: std::process::id(),
+            }),
+            norm_name,
+            state: Mutex::new(ServerPipeInner {
+                conn: ServerPipeConn::Listening,
+                pending_connect: None,
+            }),
+        });
         srvs.push(Arc::clone(&server));
         entry.cv.notify_all();
-    }
+        (server, existed)
+    };
 
     let hflags = sec_attr_inherit_flags(sec);
     let mut obj = FileObj::new(
@@ -8464,10 +9008,16 @@ pub unsafe extern "win64" fn CreateNamedPipeW(
         FileKind::Pipe,
         pipe_name,
         None,
-        GENERIC_READ | GENERIC_WRITE,
+        match direction {
+            1 => GENERIC_READ,
+            2 => GENERIC_WRITE,
+            _ => GENERIC_READ | GENERIC_WRITE,
+        },
         open_mode,
     );
+    obj.pipe_endpoint = Some(pipes::Endpoint::server(Arc::clone(&server.instance), pipe_mode));
     obj.named_pipe_server = Some(server);
+    set_err(if existed { err::ERROR_ALREADY_EXISTS } else { 0 });
     handles::insert_with_flags(Arc::new(obj), hflags)
 }
 
@@ -8503,7 +9053,11 @@ pub unsafe extern "win64" fn ConnectNamedPipe(h: HANDLE, ov: *mut OVERLAPPED) ->
         let mut st = srv.state.lock().unwrap();
         let mut became_listening = false;
         match st.conn {
-            ServerPipeConn::Connected(_) => {
+            ServerPipeConn::Connected(ref conn) => {
+                if conn.peer.client_closed.load(Ordering::Acquire) {
+                    set_err(pipes::ERROR_NO_DATA);
+                    return FALSE;
+                }
                 drop(st);
                 if !ov.is_null() {
                     complete_overlapped(ov, STATUS_SUCCESS, 0);
@@ -8518,10 +9072,19 @@ pub unsafe extern "win64" fn ConnectNamedPipe(h: HANDLE, ov: *mut OVERLAPPED) ->
             ServerPipeConn::Listening => {}
         }
 
+        if f.pipe_nowait() {
+            drop(st);
+            if became_listening {
+                notify_pipe_waiters(&srv.norm_name);
+            }
+            set_err(ERROR_PIPE_LISTENING);
+            return FALSE;
+        }
         let tid = teb::thread_id();
         if ov.is_null() {
             let done = Arc::new((Mutex::new(None), Condvar::new()));
             st.pending_connect = Some(PendingConnect::Sync {
+                pending: PendingIo::begin(),
                 handle: h as usize,
                 tid,
                 done: Arc::clone(&done),
@@ -8531,6 +9094,7 @@ pub unsafe extern "win64" fn ConnectNamedPipe(h: HANDLE, ov: *mut OVERLAPPED) ->
             f.completion.io_event.reset();
             prepare_overlapped_pending(ov);
             st.pending_connect = Some(PendingConnect::Overlapped {
+                pending: PendingIo::begin(),
                 handle: h as usize,
                 ov: ov as usize,
                 tid,
@@ -8581,7 +9145,10 @@ pub unsafe extern "win64" fn DisconnectNamedPipe(h: HANDLE) -> BOOL {
         let mut st = srv.state.lock().unwrap();
         let prev = std::mem::replace(&mut st.conn, ServerPipeConn::Disconnected);
         match prev {
-            ServerPipeConn::Connected(c) => Some(c),
+            ServerPipeConn::Connected(c) => {
+                c.peer.detached.store(true, Ordering::Release);
+                Some(c)
+            }
             _ => None,
         }
     };
@@ -8612,33 +9179,12 @@ pub unsafe extern "win64" fn DisconnectNamedPipe(h: HANDLE) -> BOOL {
     TRUE
 }
 
-pub unsafe extern "win64" fn SetNamedPipeHandleState(h: HANDLE, _mode: *const u32, _max_count: *const u32, _timeout: *const u32) -> BOOL {
-    if get_file(h).is_none() {
-        set_err(err::ERROR_INVALID_HANDLE);
-        return FALSE;
-    }
-    TRUE
+pub unsafe extern "win64" fn SetNamedPipeHandleState(h: HANDLE, mode: *const u32, max_count: *const u32, timeout: *const u32) -> BOOL {
+    pipes::set_state(h, mode, max_count, timeout)
 }
 
 pub unsafe extern "win64" fn GetNamedPipeInfo(h: HANDLE, flags: *mut u32, out_sz: *mut u32, in_sz: *mut u32, max_inst: *mut u32) -> BOOL {
-    let Some(f) = get_file(h) else {
-        set_err(err::ERROR_INVALID_HANDLE);
-        return FALSE;
-    };
-    if !flags.is_null() {
-        let fl = if f.named_pipe_server.is_some() { 0x1 /* PIPE_SERVER_END */ } else { 0x0 /* PIPE_CLIENT_END */ };
-        std::ptr::write_unaligned(flags, fl);
-    }
-    if !out_sz.is_null() {
-        std::ptr::write_unaligned(out_sz, 65536);
-    }
-    if !in_sz.is_null() {
-        std::ptr::write_unaligned(in_sz, 65536);
-    }
-    if !max_inst.is_null() {
-        std::ptr::write_unaligned(max_inst, 255);
-    }
-    TRUE
+    pipes::info(h, flags, out_sz, in_sz, max_inst)
 }
 
 pub unsafe extern "win64" fn WaitNamedPipeW(name: LPCWSTR, timeout: u32) -> BOOL {
@@ -8660,7 +9206,7 @@ pub unsafe extern "win64" fn WaitNamedPipeW(name: LPCWSTR, timeout: u32) -> BOOL
     };
     let deadline = match timeout {
         INFINITE => None,
-        0 => Some(Instant::now() + Duration::from_millis(5000)),
+        0 => Some(Instant::now() + Duration::from_millis(u64::from(entry.default_timeout))),
         ms => Some(Instant::now() + Duration::from_millis(ms as u64)),
     };
     let mut srvs = entry.servers.lock().unwrap();
@@ -8727,50 +9273,63 @@ pub unsafe extern "win64" fn TransactNamedPipe(
         set_err(err::ERROR_INVALID_PARAMETER);
         return FALSE;
     }
+    if !f.message_pipe() {
+        set_err(230); // ERROR_BAD_PIPE
+        return FALSE;
+    }
+    if !f.permit_pipe_operation(true) || !f.permit_pipe_operation(false) {
+        set_err(err::ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
+    if f.pipe_nowait() {
+        // Cannot safely leave a partial two-phase operation in progress.
+        log::warn!("TransactNamedPipe cannot start a PIPE_NOWAIT transaction");
+        set_err(err::ERROR_NOT_SUPPORTED);
+        return FALSE;
+    }
+    let target = match f.io_pipe_target() {
+        Ok(t) => t,
+        Err(e) => {
+            set_err(e);
+            return FALSE;
+        }
+    };
+    // A pre-existing reply cannot belong to this transaction. Wine's
+    // server/named_pipe.c refuses the request before writing any bytes.
+    if messages::has_frames(&f, target.conn().as_deref()) {
+        set_err(ERROR_PIPE_BUSY);
+        return FALSE;
+    }
     if !ov.is_null() {
-        if in_size > 0 {
-            let target = match f.io_pipe_target() {
-                Ok(t) => t,
-                Err(e) => {
-                    set_err(e);
-                    return FALSE;
-                }
-            };
-            let fd = target.fd();
-            match pipe_reactor().admit_async_transact(
-                h_named_pipe,
-                &f,
-                target.conn(),
-                fd,
-                in_buf as *const u8,
-                in_size as usize,
-                out_buf as *mut u8,
-                out_size as usize,
-                ov,
-                PipeDelivery::Overlapped { ov: ov as usize, tid: teb::thread_id() },
-            ) {
-                AsyncPipeWriteOutcome::Completed(_) => {
-                    // Request fully written without blocking; hand off directly to overlapped read phase.
-                }
-                AsyncPipeWriteOutcome::Pending => {
-                    set_err(err::ERROR_IO_PENDING);
-                    return FALSE;
-                }
-                AsyncPipeWriteOutcome::Error(e) => {
-                    set_err(e);
-                    return FALSE;
-                }
+        match pipe_reactor().admit_async_transact(
+            h_named_pipe,
+            &f,
+            target.conn(),
+            target.fd(),
+            in_buf as *const u8,
+            in_size as usize,
+            out_buf as *mut u8,
+            out_size as usize,
+            ov,
+            PipeDelivery::Overlapped { ov: ov as usize, tid: teb::thread_id() },
+        ) {
+            AsyncPipeWriteOutcome::Completed(_) => {}
+            AsyncPipeWriteOutcome::Pending => {
+                set_err(err::ERROR_IO_PENDING);
+                return FALSE;
+            }
+            AsyncPipeWriteOutcome::Error(e) => {
+                set_err(e);
+                return FALSE;
             }
         }
         drop(f);
         return ReadFile(h_named_pipe, out_buf, out_size, bytes_read, ov);
     }
     drop(f);
-    if in_size > 0 {
-        let mut written = 0u32;
-        if WriteFile(h_named_pipe, in_buf, in_size, &mut written, std::ptr::null_mut()) == FALSE {
-            return FALSE;
-        }
+    let mut written = 0u32;
+    if WriteFile(h_named_pipe, in_buf, in_size, &mut written, std::ptr::null_mut()) == FALSE {
+        return FALSE;
     }
     ReadFile(h_named_pipe, out_buf, out_size, bytes_read, std::ptr::null_mut())
 }
@@ -8779,8 +9338,18 @@ pub unsafe extern "win64" fn TransactNamedPipe(
 // File mappings
 // ---------------------------------------------------------------------------
 
+mod sections;
+pub(crate) use self::sections::{mapping_handle, mapping_info};
+
 pub struct MappingObj {
     file: File,
+    initial_access: u32,
+    /// Backing kind for VM reset/flush semantics. A file handle can lack
+    /// path metadata even when the section is backed by a disk file.
+    pagefile: bool,
+    /// Exact requested extent for callers that store structured payloads.
+    logical_size: u64,
+    /// The VM exposes complete pages for anonymous sections.
     size: u64,
     writable: bool,
     exec: bool,
@@ -8857,10 +9426,11 @@ impl MappingGrant {
                 section: Arc::clone(&grant.section),
                 access: grant.access,
             })
-        } else if obj.as_any().is::<MappingObj>() {
+        } else if let Some(mapping) = obj.as_any().downcast_ref::<MappingObj>() {
+            let access = mapping.initial_access;
             Some(Self {
                 section: obj,
-                access: u32::MAX,
+                access,
             })
         } else {
             None
@@ -8884,13 +9454,20 @@ impl MappingGrant {
     }
 }
 
+// A section's access grant belongs to the handle. Object identity belongs
+// to the shared section, including across DuplicateHandle and OpenFileMapping.
+pub(super) fn mapping_identity(obj: &Arc<dyn KObject>) -> &Arc<dyn KObject> {
+    obj.as_any().downcast_ref::<MappingGrant>().map_or(obj, |grant| &grant.section)
+}
+
 pub(super) fn duplicate_mapping_grant(
     obj: Arc<dyn KObject>,
     desired: u32,
 ) -> Result<Arc<dyn KObject>, super::threads::DuplicateError> {
     let Some(mut grant) = MappingGrant::from_object(Arc::clone(&obj)) else {
-        return Ok(obj);
+        return duplicate_console_grant(obj, desired);
     };
+    let desired = sections::normalized_access(desired);
     if desired & !grant.access != 0 {
         return Err(super::threads::DuplicateError::AccessDenied);
     }
@@ -8902,6 +9479,29 @@ pub(super) fn duplicate_mapping_grant(
 struct MappedView {
     len: usize,
     win_path: Option<String>,
+    identity: Option<(u64, u64)>,
+}
+
+impl MappedView {
+    fn new(len: usize, mapping: &MappingObj) -> Self {
+        // Resolve from the section's pinned file, never from a possibly
+        // renamed or replaced guest path. Anonymous mappings use a private
+        // host file for storage but must not acquire a file identity.
+        let identity = if mapping.pagefile {
+            None
+        } else {
+            mapping.file.metadata().ok().map(|meta| (meta.dev(), meta.ino()))
+        };
+        Self { len, win_path: mapping.win_path.clone(), identity }
+    }
+
+    fn contains(&self, base: usize, addr: usize) -> bool {
+        // VM queries cover whole 4 KiB guest pages. Keep the original
+        // byte count for munmap and the backing file length.
+        self.len.checked_next_multiple_of(0x1000)
+            .and_then(|len| base.checked_add(len))
+            .is_some_and(|end| (base..end).contains(&addr))
+    }
 }
 
 fn views() -> &'static Mutex<std::collections::BTreeMap<usize, MappedView>> {
@@ -8914,7 +9514,13 @@ fn views() -> &'static Mutex<std::collections::BTreeMap<usize, MappedView>> {
 pub fn mapped_file_path_at(addr: usize) -> Option<Option<String>> {
     let map = views().lock().unwrap();
     let (&base, view) = map.range(..=addr).next_back()?;
-    (addr < base.saturating_add(view.len)).then(|| view.win_path.clone())
+    view.contains(base, addr).then(|| view.win_path.clone())
+}
+
+pub(crate) fn mapped_file_identity_at(addr: usize) -> Option<(u64, u64)> {
+    let map = views().lock().unwrap();
+    let (&base, view) = map.range(..=addr).next_back()?;
+    view.contains(base, addr).then_some(view.identity).flatten()
 }
 
 fn anon_backing(size: u64) -> std::io::Result<File> {
@@ -8931,17 +9537,36 @@ fn anon_backing(size: u64) -> std::io::Result<File> {
 }
 
 pub fn mapping_size(h: HANDLE) -> Option<u64> {
-    MappingGrant::get(h).map(|m| m.size)
+    MappingGrant::get(h).map(|m| m.logical_size)
 }
 
 pub unsafe fn create_mapping(h: HANDLE, protect: u32, size: u64, name: Option<String>) -> HANDLE {
+    let Some(access) = sections::create_access(protect) else {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return std::ptr::null_mut();
+    };
+    create_mapping_with_access(h, protect, size, name, access, 0)
+}
+
+pub(crate) unsafe fn create_mapping_with_access(
+    h: HANDLE, protect: u32, size: u64, name: Option<String>, access: u32, flags: u32,
+) -> HANDLE {
+    let pagefile = h == INVALID_HANDLE_VALUE || h.is_null();
+    if let Err(e) = sections::validate(protect, pagefile) {
+        set_err(e);
+        return std::ptr::null_mut();
+    }
+    if size > isize::MAX as u64 || (pagefile && size == 0) {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return std::ptr::null_mut();
+    }
     let name = name.filter(|s| !s.is_empty());
     if let Some(n) = &name {
         let mut names = crate::thread::defer_lock(handles::named_objects());
         if let Some(o) = names.get(n) {
             if o.has_open_handles() {
                 if o.as_any().is::<MappingObj>() {
-                    let existing_h = handles::insert(o.clone());
+                    let existing_h = mapping_handle(Arc::clone(o), access, flags);
                     drop(names);
                     set_err(err::ERROR_ALREADY_EXISTS);
                     return existing_h;
@@ -8954,13 +9579,15 @@ pub unsafe fn create_mapping(h: HANDLE, protect: u32, size: u64, name: Option<St
         }
     }
     let prot = protect & 0xFF;
-    let writable = matches!(prot, 0x04 | 0x08 | 0x40 | 0x80);
-    let exec = matches!(prot, 0x10 | 0x20 | 0x40 | 0x80);
-    let (file, size, win_path) = if h == INVALID_HANDLE_VALUE || h.is_null() {
-        if size == 0 {
+    // A copy-on-write section permits private writes only.
+    let writable = matches!(prot, 0x04 | 0x40);
+    let exec = matches!(prot, 0x20 | 0x40 | 0x80);
+    let requested = size;
+    let (file, size, win_path) = if pagefile {
+        let Some(size) = size.checked_next_multiple_of(4096).filter(|v| *v <= isize::MAX as u64) else {
             set_err(err::ERROR_INVALID_PARAMETER);
             return std::ptr::null_mut();
-        }
+        };
         match anon_backing(size) {
             Ok(f) => (f, size, None),
             Err(e) => {
@@ -8973,12 +9600,16 @@ pub unsafe fn create_mapping(h: HANDLE, protect: u32, size: u64, name: Option<St
             set_err(err::ERROR_INVALID_HANDLE);
             return std::ptr::null_mut();
         };
-        if writable && f.is_protected_native() {
-            set_err(err::ERROR_ACCESS_DENIED);
+        if let Err(e) = sections::check_backing(&f, writable) {
+            set_err(e);
             return std::ptr::null_mut();
         }
         let cur = match f.file().metadata() {
-            Ok(metadata) => metadata.len(),
+            Ok(metadata) if metadata.is_file() => metadata.len(),
+            Ok(_) => {
+                set_err(err::ERROR_INVALID_HANDLE);
+                return std::ptr::null_mut();
+            }
             Err(e) => {
                 set_err(io_err(&e));
                 return std::ptr::null_mut();
@@ -8986,7 +9617,7 @@ pub unsafe fn create_mapping(h: HANDLE, protect: u32, size: u64, name: Option<St
         };
         // Mapping past EOF without extending the file causes SIGBUS on access.
         if size > cur {
-            if !writable {
+            if !writable || size >> 54 != 0 {
                 set_err(err::ERROR_ACCESS_DENIED);
                 return std::ptr::null_mut();
             }
@@ -9011,6 +9642,9 @@ pub unsafe fn create_mapping(h: HANDLE, protect: u32, size: u64, name: Option<St
     }
     let obj: Arc<dyn KObject> = Arc::new(MappingObj {
         file,
+        initial_access: sections::normalized_access(access),
+        pagefile,
+        logical_size: if requested == 0 { size } else { requested },
         size,
         writable,
         exec,
@@ -9023,7 +9657,7 @@ pub unsafe fn create_mapping(h: HANDLE, protect: u32, size: u64, name: Option<St
         if let Some(existing) = names.get(&n) {
             if existing.has_open_handles() {
                 if existing.as_any().is::<MappingObj>() {
-                    let existing_h = handles::insert(existing.clone());
+                    let existing_h = mapping_handle(Arc::clone(existing), access, flags);
                     drop(names);
                     set_err(err::ERROR_ALREADY_EXISTS);
                     return existing_h;
@@ -9034,14 +9668,14 @@ pub unsafe fn create_mapping(h: HANDLE, protect: u32, size: u64, name: Option<St
             }
             names.remove(&n);
         }
-        let new_h = handles::insert(obj.clone());
+        let new_h = handles::insert_with_flags(obj.clone(), flags);
         names.insert(n, obj);
         drop(names);
         set_err(0);
         return new_h;
     }
     set_err(0);
-    handles::insert(obj)
+    handles::insert_with_flags(obj, flags)
 }
 
 // Wine 12.0-rc2 dlls/kernelbase/{sync,memory}.c, Copyright 1997, 1998
@@ -9072,15 +9706,35 @@ pub unsafe extern "win64" fn CreateFileMappingNumaW(
 pub unsafe extern "win64" fn CreateFileMapping2(
     h: HANDLE,
     sec: *mut c_void,
-    _desired_access: u32,
+    desired_access: u32,
     page_protect: u32,
-    _alloc_attrs: u32,
+    alloc_attrs: u32,
     max_size: u64,
     name: LPCWSTR,
-    _ext: *mut c_void,
-    _ext_count: u32,
+    ext: *mut c_void,
+    ext_count: u32,
 ) -> HANDLE {
-    create_mapping_with_security(h, sec, page_protect, max_size, from_wide_opt(name))
+    if alloc_attrs & 0xff != 0 || page_protect & !0xff != 0 {
+        set_err(err::ERROR_INVALID_PARAMETER);
+        return std::ptr::null_mut();
+    }
+    // The sole guest NUMA node can satisfy a preference by fallback.
+    // Bounds describe views, not creation of the backing section.
+    match super::memory::parse_extended_requirements(ext, ext_count) {
+        Ok(limits) if limits.lowest_starting_address == 0
+            && limits.highest_ending_address == 0 && limits.alignment == 0 => {}
+        Ok(_) => {
+            set_err(err::ERROR_INVALID_PARAMETER);
+            return std::ptr::null_mut();
+        }
+        Err(e) => {
+            set_err(e.to_win32());
+            return std::ptr::null_mut();
+        }
+    }
+    create_mapping_with_access(
+        h, page_protect | alloc_attrs, max_size, from_wide_opt(name), desired_access, sec_attr_inherit_flags(sec),
+    )
 }
 pub unsafe extern "win64" fn CreateFileMappingFromApp(
     h: HANDLE,
@@ -9116,8 +9770,7 @@ fn open_mapping(name: Option<String>, access: u32, inherit: BOOL) -> HANDLE {
                 }
                 let flags = if inherit != 0 { handles::HANDLE_FLAG_INHERIT } else { 0 };
                 let access = if access == FILE_MAP_COPY { FILE_MAP_READ } else { access };
-                let grant = Arc::new(MappingGrant { section: Arc::clone(o), access });
-                return handles::insert_with_flags(grant, flags);
+                return mapping_handle(Arc::clone(o), access, flags);
             }
             drop(names);
             set_err(err::ERROR_INVALID_HANDLE);
@@ -9137,56 +9790,21 @@ const SECTION_MAP_EXECUTE: u32 = 0x8;
 const FILE_MAP_EXECUTE: u32 = 0x20;
 
 pub unsafe fn map_view(h: HANDLE, access: u32, offset: u64, bytes: usize, at: usize) -> *mut c_void {
-    let Some(m) = MappingGrant::get(h) else {
-        set_err(err::ERROR_INVALID_HANDLE);
-        return std::ptr::null_mut();
+    use super::memory::*;
+    // Wine kernelbase/memory.c MapViewOfFileEx. FILE_MAP_ALL_ACCESS
+    // includes bit 0 but only standalone FILE_MAP_COPY requests COW.
+    let execute = access & FILE_MAP_EXECUTE != 0;
+    let data = access & !FILE_MAP_EXECUTE;
+    let protection = if data == FILE_MAP_COPY {
+        if execute { PAGE_EXECUTE_WRITECOPY } else { PAGE_WRITECOPY }
+    } else if data & FILE_MAP_WRITE != 0 {
+        if execute { PAGE_EXECUTE_READWRITE } else { PAGE_READWRITE }
+    } else if data & FILE_MAP_READ != 0 {
+        if execute { PAGE_EXECUTE_READ } else { PAGE_READONLY }
+    } else {
+        PAGE_NOACCESS
     };
-    if offset >= m.size || bytes as u64 > m.size - offset {
-        set_err(err::ERROR_INVALID_PARAMETER);
-        return std::ptr::null_mut();
-    }
-    let len = if bytes == 0 { (m.size - offset) as usize } else { bytes };
-    // FILE_MAP_ALL_ACCESS also carries bit 0, but requests a shared view.
-    let copy = access & !FILE_MAP_EXECUTE == FILE_MAP_COPY;
-    let write = access & FILE_MAP_WRITE != 0 || copy;
-    if !m.allows(write && !copy, access & FILE_MAP_EXECUTE != 0) {
-        set_err(err::ERROR_ACCESS_DENIED);
-        return std::ptr::null_mut();
-    }
-    let mut prot = libc::PROT_READ;
-    if write {
-        prot |= libc::PROT_WRITE;
-    }
-    let is_exec_view = access & FILE_MAP_EXECUTE != 0 && m.exec;
-    #[cfg(target_arch = "x86_64")]
-    if is_exec_view {
-        prot |= libc::PROT_EXEC;
-    }
-    // An explicit address must be free. MAP_FIXED would silently replace
-    // an existing mapping, including unrelated host-owned memory.
-    let flags = if copy { libc::MAP_PRIVATE } else { libc::MAP_SHARED };
-    let p = libc::mmap(at as *mut c_void, len, prot, flags, m.file.as_raw_fd(), offset as i64);
-    if p == libc::MAP_FAILED {
-        set_err(errno_to_win32(last_errno()));
-        return std::ptr::null_mut();
-    }
-    if at != 0 && p as usize != at {
-        libc::munmap(p, len);
-        set_err(err::ERROR_INVALID_ADDRESS);
-        return std::ptr::null_mut();
-    }
-    let win_prot = match (is_exec_view, write, copy) {
-        (true, _, true) => crate::kernel32::memory::PAGE_EXECUTE_WRITECOPY,
-        (true, true, false) => crate::kernel32::memory::PAGE_EXECUTE_READWRITE,
-        (true, false, false) => crate::kernel32::memory::PAGE_EXECUTE_READ,
-        (false, _, true) => crate::kernel32::memory::PAGE_WRITECOPY,
-        (false, true, false) => crate::kernel32::memory::PAGE_READWRITE,
-        (false, false, false) => crate::kernel32::memory::PAGE_READONLY,
-    };
-    crate::kernel32::memory::register_mapped_view(p as usize, len, win_prot);
-    log::debug!("MapViewOfFile({:?}, off={offset:#x}, len={len:#x}, exec={is_exec_view}) -> {p:p}", m.name);
-    views().lock().unwrap().insert(p as usize, MappedView { len, win_path: m.win_path.clone() });
-    p
+    MapViewOfFile3(h, handles::CURRENT_PROCESS, at as LPVOID, offset, bytes, 0, protection, std::ptr::null_mut(), 0)
 }
 
 pub unsafe extern "win64" fn MapViewOfFile(h: HANDLE, access: u32, hi: u32, lo: u32, bytes: usize) -> *mut c_void {
@@ -9211,8 +9829,8 @@ pub unsafe extern "win64" fn MapViewOfFile3(
     view_size: usize,
     alloc_type: u32,
     page_protect: u32,
-    _ext: *mut c_void,
-    _ext_count: u32,
+    ext: *mut c_void,
+    ext_count: u32,
 ) -> *mut c_void {
     if !proc_.is_null()
         && proc_ != handles::CURRENT_PROCESS
@@ -9234,12 +9852,24 @@ pub unsafe extern "win64" fn MapViewOfFile3(
         set_err(err::ERROR_INVALID_HANDLE);
         return std::ptr::null_mut();
     };
-    if alloc_type & super::memory::MEM_REPLACE_PLACEHOLDER != 0 {
-        // Only a proven, exact placeholder reservation may be replaced with
-        // MAP_FIXED. Never overwrite an arbitrary caller-supplied mapping.
-        set_err(err::ERROR_NOT_SUPPORTED);
+    if alloc_type != 0 {
+        let supported_hints = super::memory::MEM_REPLACE_PLACEHOLDER | super::memory::MEM_LARGE_PAGES
+            | super::memory::MEM_TOP_DOWN;
+        if alloc_type & !supported_hints == 0 {
+            log::warn!("MapViewOfFile3 unsupported allocation flags {alloc_type:#x}");
+            set_err(err::ERROR_NOT_SUPPORTED);
+        } else {
+            set_err(err::ERROR_INVALID_PARAMETER);
+        }
         return std::ptr::null_mut();
     }
+    let limits = match super::memory::parse_extended_requirements(ext, ext_count) {
+        Ok(limits) => limits,
+        Err(e) => {
+            set_err(e.to_win32());
+            return std::ptr::null_mut();
+        }
+    };
     if offset >= m.size || view_size as u64 > m.size - offset {
         set_err(err::ERROR_INVALID_PARAMETER);
         return std::ptr::null_mut();
@@ -9260,20 +9890,18 @@ pub unsafe extern "win64" fn MapViewOfFile3(
     #[cfg(not(target_arch = "x86_64"))]
     let host_prot = host_prot & !libc::PROT_EXEC;
     let at = base_address as usize;
-    let flags = if copy { libc::MAP_PRIVATE } else { libc::MAP_SHARED };
-    let p = libc::mmap(at as *mut c_void, len, host_prot, flags, m.file.as_raw_fd(), offset as i64);
-    if p == libc::MAP_FAILED {
-        set_err(errno_to_win32(last_errno()));
-        return std::ptr::null_mut();
-    }
+    let p = match sections::map(&m, offset, len, at, host_prot, copy, limits) {
+        Ok(p) => p,
+        Err(e) => {
+            set_err(e);
+            return std::ptr::null_mut();
+        }
+    };
     let addr = p as usize;
-    if at != 0 && addr != at {
-        libc::munmap(p, len);
-        set_err(err::ERROR_INVALID_ADDRESS);
-        return std::ptr::null_mut();
-    }
-    crate::kernel32::memory::register_mapped_view(addr, len, page_protect);
-    views().lock().unwrap().insert(addr, MappedView { len, win_path: m.win_path.clone() });
+    log::debug!("MapViewOfFile({:?}, off={offset:#x}, len={len:#x}, protection={page_protect:#x}) -> {p:p}", m.name);
+    crate::kernel32::memory::register_section_view(addr, len, page_protect, m.pagefile);
+    let view = MappedView::new(len, &m);
+    views().lock().unwrap().insert(addr, view);
     p
 }
 pub unsafe extern "win64" fn MapViewOfFile3FromApp(
@@ -9291,11 +9919,19 @@ pub unsafe extern "win64" fn MapViewOfFile3FromApp(
 }
 pub unsafe extern "win64" fn UnmapViewOfFile(p: *const c_void) -> BOOL {
     let addr = p as usize;
-    let view = views().lock().unwrap().remove(&addr);
+    let view = {
+        let mut table = views().lock().unwrap();
+        let base = table.range(..=addr).next_back()
+            .and_then(|(&base, view)| view.contains(base, addr).then_some(base));
+        base.and_then(|base| table.remove(&base).map(|view| (base, view)))
+    };
     match view {
-        Some(v) => {
-            crate::kernel32::memory::unregister_mapped_view(addr, v.len);
-            libc::munmap(p as *mut c_void, v.len);
+        Some((base, v)) => {
+            crate::kernel32::memory::unregister_mapped_view(base, v.len);
+            if libc::munmap(base as *mut c_void, v.len) != 0 {
+                set_err(errno_to_win32(last_errno()));
+                return FALSE;
+            }
             TRUE
         }
         None => {
@@ -9326,10 +9962,12 @@ pub unsafe extern "win64" fn UnmapViewOfFileEx(p: *const c_void, f: u32) -> BOOL
     UnmapViewOfFile(p)
 }
 pub unsafe extern "win64" fn FlushViewOfFile(p: *const c_void, n: usize) -> BOOL {
-    let len = if n == 0 { views().lock().unwrap().get(&(p as usize)).map(|v| v.len).unwrap_or(0) } else { n };
-    if len > 0 {
-        let page = p as usize & !0xFFF;
-        libc::msync(page as *mut c_void, len + (p as usize - page), libc::MS_ASYNC);
+    const STATUS_NOT_MAPPED_DATA: NTSTATUS = 0xc000_0088u32 as NTSTATUS;
+    let (mut address, mut length) = (p, n);
+    let status = super::memory::nt_flush_virtual_memory(&mut address, &mut length);
+    if status < 0 && status != STATUS_NOT_MAPPED_DATA {
+        set_err(crate::ntdll::ntstatus_to_win32(status as u32));
+        return FALSE;
     }
     TRUE
 }
@@ -12031,6 +12669,85 @@ mod tests {
             assert_eq!(CloseHandle(h), TRUE);
             assert_eq!(CloseHandle(iocp), TRUE);
             let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn failed_guest_completion_publication_does_not_signal_or_post() {
+        let binding = IoCompletionBinding::new();
+        let explicit = Arc::new(Event::new(true, false, None));
+        let port = Arc::new(IoCompletionPort::new());
+        binding.bind_iocp(port.clone(), 9).unwrap();
+        binding.io_event.reset();
+        let result = publish_io_completion(
+            Some(&binding), Some(explicit.clone()), 0x1234, STATUS_SUCCESS, 7, true,
+            || Err(err::ERROR_NOACCESS),
+            || panic!("failed guest write signaled an event"),
+        );
+        assert_eq!(result, Err(err::ERROR_NOACCESS));
+        assert!(!explicit.try_take());
+        assert!(!binding.io_event.try_take());
+        assert_eq!(port.depth(), 0);
+    }
+
+    #[test]
+    fn completion_tap_pins_before_publication_and_dispatches_after_signal() {
+        use crate::kernel32::threads::{CloseHandle, CreateEventW, ResetEvent, WaitForSingleObject};
+        use std::sync::atomic::AtomicUsize;
+
+        unsafe {
+            let h = 0xdec0_0410_1000usize as HANDLE;
+            let stage = Arc::new(AtomicUsize::new(0));
+            let observed = Arc::clone(&stage);
+            let tap: CompletionTap = Arc::new(move |address, code, bytes| {
+                assert_eq!(load_ov_internal(address as *mut OVERLAPPED), STATUS_PENDING);
+                assert_eq!((code, bytes), (ERROR_OPERATION_ABORTED, 5));
+                assert_eq!(observed.swap(1, Ordering::SeqCst), 0);
+                let dispatched = Arc::clone(&observed);
+                Some(Box::new(move || {
+                    assert_eq!(dispatched.swap(3, Ordering::SeqCst), 2);
+                }))
+            });
+            assert!(matches!(bind_completion_tap(h, tap.clone()), Err(err::ERROR_INVALID_HANDLE)));
+            register_external_io_handle(h);
+            let binding = bind_completion_tap(h, tap.clone()).unwrap();
+            let other: CompletionTap = Arc::new(|_, _, _| None);
+            unbind_completion_tap(&binding, &other);
+            assert!(matches!(bind_completion_tap(h, other.clone()), Err(err::ERROR_INVALID_PARAMETER)));
+            assert_eq!(binding.bind_iocp(Arc::new(IoCompletionPort::new()), 1), Err(err::ERROR_INVALID_PARAMETER));
+
+            let event = CreateEventW(std::ptr::null_mut(), TRUE, FALSE, std::ptr::null());
+            assert!(!event.is_null());
+            let mut ov: OVERLAPPED = std::mem::zeroed();
+            ov.h_event = (event as usize | 1) as HANDLE;
+            prepare_overlapped_pending(&mut ov);
+            assert!(!complete_overlapped_io(h, &mut ov, STATUS_SUCCESS, 9, false));
+            assert_eq!(WaitForSingleObject(event, 0), 0);
+            assert_eq!(SetFileCompletionNotificationModes(h, 1), TRUE);
+            ov.h_event = event;
+            prepare_overlapped_pending(&mut ov);
+            assert!(!complete_overlapped_io(h, &mut ov, STATUS_SUCCESS, 8, true));
+            assert_eq!(stage.load(Ordering::SeqCst), 0);
+
+            binding.io_event.reset();
+            assert_eq!(ResetEvent(event), TRUE);
+            let ptr = &mut ov as *mut OVERLAPPED;
+            prepare_overlapped_pending(ptr);
+            assert!(complete_overlapped_binding_with_hook(
+                Some(&binding), ptr, STATUS_CANCELLED, 5, false, || {
+                    assert_eq!(load_ov_internal(ptr), STATUS_CANCELLED);
+                    assert_eq!(load_ov_internal_high(ptr), 5);
+                    assert_eq!(WaitForSingleObject(event, 0), 0);
+                    unbind_completion_tap(&binding, &tap);
+                    assert_eq!(stage.swap(2, Ordering::SeqCst), 1);
+                },
+            ));
+            assert_eq!(stage.load(Ordering::SeqCst), 3);
+            assert!(binding.io_event.try_take());
+            assert_eq!(binding.bind_iocp(Arc::new(IoCompletionPort::new()), 1), Ok(()));
+            assert!(matches!(bind_completion_tap(h, other), Err(err::ERROR_INVALID_PARAMETER)));
+            unregister_external_io_handle(h);
+            assert_eq!(CloseHandle(event), TRUE);
         }
     }
 

@@ -10,16 +10,20 @@ use crate::kernel32::file::OVERLAPPED;
 use crate::misc::ws2_32::{
     self, WSAGetLastError, WSASetLastError, WsaBuf,
 };
-use crate::strings::{
-    read_ansi_z, read_wide_z, write_ansi_z, write_wide_z, DEFAULT_MAX_STR_LEN,
-};
+use crate::strings::{write_ansi_z, write_wide_z};
 use crate::types::{
     BOOL, DWORD, HANDLE, INT, LPCSTR, LPCWSTR, LPSTR, LPVOID, LPWSTR,
 };
-use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::net::{IpAddr, Ipv4Addr, ToSocketAddrs};
-use std::sync::{Mutex, OnceLock};
+use std::mem::{offset_of, size_of};
+
+pub(super) mod catalog;
+pub(super) mod resolver;
+mod services;
+pub(super) mod storage;
+
+pub(super) use resolver::{numeric_service, pack_addresses};
 
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[];
@@ -38,7 +42,6 @@ const WSAEMSGSIZE: i32 = 10040;
 const WSAEAFNOSUPPORT: i32 = 10047;
 const WSAECONNREFUSED: i32 = 10061;
 const WSAHOST_NOT_FOUND: i32 = 11001;
-const WSASERVICE_NOT_FOUND: i32 = 10108;
 const WSATYPE_NOT_FOUND: i32 = 10109;
 const WSAEPROVIDERFAILEDINIT: i32 = 10106;
 const ERROR_INSUFFICIENT_BUFFER: i32 = 122;
@@ -163,31 +166,6 @@ pub struct WinNetent {
 // In-memory NSP service & type registry
 // ---------------------------------------------------------------------------
 
-#[derive(Clone)]
-struct RegisteredService {
-    namespace: DWORD,
-    service_type: Guid,
-    name: String,
-    comment: String,
-    locale: String,
-    machine_name: String,
-    display_hint: DWORD,
-    version: DWORD,
-    time: DWORD,
-    addresses: Vec<(DWORD, DWORD, Vec<u8>)>,
-}
-
-#[derive(Default)]
-struct NspState {
-    custom_types: BTreeMap<String, Guid>,
-    services: Vec<RegisteredService>,
-}
-
-fn nsp_state() -> &'static Mutex<NspState> {
-    static STATE: OnceLock<Mutex<NspState>> = OnceLock::new();
-    STATE.get_or_init(|| Mutex::new(NspState::default()))
-}
-
 const WELL_KNOWN_SERVICES: &[(&str, u16, bool)] = &[
     ("echo", 7, true),
     ("ftp", 21, true),
@@ -212,7 +190,7 @@ const WELL_KNOWN_SERVICES: &[(&str, u16, bool)] = &[
     ("rdp", 3389, true),
 ];
 
-fn lookup_service_type(name: &str) -> Option<Guid> {
+pub(super) fn lookup_service_type(name: &str) -> Option<Guid> {
     let lower = name.trim().to_ascii_lowercase();
     if lower.is_empty() {
         return None;
@@ -227,7 +205,7 @@ fn lookup_service_type(name: &str) -> Option<Guid> {
             return Some(svcid_udp(port));
         }
     }
-    if let Some(g) = nsp_state().lock().unwrap_or_else(|e| e.into_inner()).custom_types.get(&lower).copied() {
+    if let Some(g) = catalog::class_id(&lower) {
         return Some(g);
     }
     for &(svc, port, is_tcp) in WELL_KNOWN_SERVICES {
@@ -238,14 +216,9 @@ fn lookup_service_type(name: &str) -> Option<Guid> {
     None
 }
 
-fn lookup_service_name(g: &Guid) -> Option<String> {
-    {
-        let st = nsp_state().lock().unwrap_or_else(|e| e.into_inner());
-        for (name, cg) in &st.custom_types {
-            if cg == g {
-                return Some(name.clone());
-            }
-        }
+pub(super) fn lookup_service_name(g: &Guid) -> Option<String> {
+    if let Some(class) = catalog::class(*g) {
+        return Some(class.name.clone());
     }
     if is_svcid_tail(g) {
         let hi = g.d1 >> 16;
@@ -449,71 +422,60 @@ const XP_EXPEDITED_DATA: DWORD = 0x0000_0040;
 const XP_SUPPORTS_BROADCAST: DWORD = 0x0000_0200;
 const XP_SUPPORTS_MULTICAST: DWORD = 0x0000_0400;
 
-struct ProtoSpec {
-    flags: DWORD,
-    af: INT,
-    sockaddr_len: INT,
-    sock_type: INT,
-    protocol: INT,
-    msg_size: DWORD,
-    name: &'static str,
-}
+const _: () = {
+    assert!(size_of::<ProtocolInfoA>() == 40 && size_of::<ProtocolInfoW>() == 40);
+    assert!(offset_of!(ProtocolInfoA, lp_protocol) == 32);
+};
 
-const STANDARD_PROTOCOLS: &[ProtoSpec] = &[
-    ProtoSpec {
-        flags: XP_GUARANTEED_DELIVERY | XP_GUARANTEED_ORDER | XP_GRACEFUL_CLOSE | XP_EXPEDITED_DATA,
-        af: AF_INET as INT,
-        sockaddr_len: 16,
-        sock_type: SOCK_STREAM,
-        protocol: IPPROTO_TCP,
-        msg_size: 0,
-        name: "TCP/IP",
-    },
-    ProtoSpec {
-        flags: XP_CONNECTIONLESS | XP_MESSAGE_ORIENTED | XP_SUPPORTS_BROADCAST | XP_SUPPORTS_MULTICAST,
-        af: AF_INET as INT,
-        sockaddr_len: 16,
-        sock_type: SOCK_DGRAM,
-        protocol: IPPROTO_UDP,
-        msg_size: 65467,
-        name: "UDP/IP",
-    },
-    ProtoSpec {
-        flags: XP_GUARANTEED_DELIVERY | XP_GUARANTEED_ORDER | XP_GRACEFUL_CLOSE | XP_EXPEDITED_DATA,
-        af: AF_INET6 as INT,
-        sockaddr_len: 28,
-        sock_type: SOCK_STREAM,
-        protocol: IPPROTO_TCP,
-        msg_size: 0,
-        name: "TCP/IPv6",
-    },
-    ProtoSpec {
-        flags: XP_CONNECTIONLESS | XP_MESSAGE_ORIENTED | XP_SUPPORTS_MULTICAST,
-        af: AF_INET6 as INT,
-        sockaddr_len: 28,
-        sock_type: SOCK_DGRAM,
-        protocol: IPPROTO_UDP,
-        msg_size: 65527,
-        name: "UDP/IPv6",
-    },
-];
-
-unsafe fn filter_protocols(lpi_protocols: *const INT) -> Vec<&'static ProtoSpec> {
-    if lpi_protocols.is_null() {
-        return STANDARD_PROTOCOLS.iter().collect();
+// Reference: Wine 12.0-rc2 dlls/wsock32/protocol.c (2001 Stefan Leichter,
+// 2008 Hans Leidekker), LGPL-2.1-or-later.
+// Both versions of Winsock enumerate the same ordered transports. The
+// Winsock 1.1 record contains a pointer to a trailing string rather than an
+// inline name. Drop XP1_IFS_HANDLES, which has no XP_* equivalent.
+unsafe fn enum_protocols(
+    protocols: *const INT,
+    out: *mut u8,
+    length: *mut DWORD,
+    wide: bool,
+) -> Result<INT, u32> {
+    let filter = resolver::protocols(protocols)?;
+    let entries: Vec<_> = ws2_32::ordered_protocols()
+        .into_iter()
+        .filter(|p| filter.as_ref().is_none_or(|list| list.contains(&p.protocol)))
+        .collect();
+    if entries.is_empty() {
+        storage::writable(length, 1)?;
+        length.write_unaligned(0);
+        return Ok(0);
     }
-    let mut filter = Vec::new();
-    for i in 0..64usize {
-        let p = std::ptr::read_unaligned(lpi_protocols.add(i));
-        if p == 0 {
-            break;
-        }
-        filter.push(p);
+    let mut buffer = storage::Packed::default();
+    buffer.reserve(entries.len() * size_of::<ProtocolInfoA>(), 8)?;
+    for (i, p) in entries.iter().enumerate() {
+        let ipv4 = p.family == AF_INET as i32;
+        let sockaddr_len = if ipv4 { 16 } else { 28 };
+        let (flags, message_size) = if p.protocol == IPPROTO_TCP {
+            (
+                XP_GUARANTEED_DELIVERY | XP_GUARANTEED_ORDER | XP_GRACEFUL_CLOSE | XP_EXPEDITED_DATA,
+                0,
+            )
+        } else {
+            (
+                XP_CONNECTIONLESS | XP_MESSAGE_ORIENTED | XP_SUPPORTS_MULTICAST | XP_SUPPORTS_BROADCAST,
+                0xffbb,
+            )
+        };
+        let at = i * size_of::<ProtocolInfoA>();
+        buffer.dword(at + offset_of!(ProtocolInfoA, dw_service_flags), flags);
+        buffer.dword(at + offset_of!(ProtocolInfoA, i_address_family), p.family as u32);
+        buffer.dword(at + offset_of!(ProtocolInfoA, i_max_sock_addr), sockaddr_len);
+        buffer.dword(at + offset_of!(ProtocolInfoA, i_min_sock_addr), sockaddr_len);
+        buffer.dword(at + offset_of!(ProtocolInfoA, i_socket_type), p.sock_type as u32);
+        buffer.dword(at + offset_of!(ProtocolInfoA, i_protocol), p.protocol as u32);
+        buffer.dword(at + offset_of!(ProtocolInfoA, dw_message_size), message_size);
+        buffer.text(at + offset_of!(ProtocolInfoA, lp_protocol), p.name, wide)?;
     }
-    STANDARD_PROTOCOLS
-        .iter()
-        .filter(|spec| filter.contains(&spec.protocol))
-        .collect()
+    buffer.publish(out, length, WSAENOBUFS as u32)?;
+    Ok(entries.len() as INT)
 }
 
 pub unsafe extern "win64" fn EnumProtocolsA(
@@ -521,44 +483,7 @@ pub unsafe extern "win64" fn EnumProtocolsA(
     lp_protocol_buffer: *mut u8,
     lpdw_buffer_length: *mut DWORD,
 ) -> INT {
-    if lpdw_buffer_length.is_null() {
-        WSASetLastError(WSAEFAULT);
-        return SOCKET_ERROR;
-    }
-    let protos = filter_protocols(lpi_protocols);
-    let rec_size = std::mem::size_of::<ProtocolInfoA>();
-    let mut needed = protos.len() * rec_size;
-    for p in &protos {
-        needed += p.name.len() + 1;
-    }
-    let avail = std::ptr::read_unaligned(lpdw_buffer_length) as usize;
-    if lp_protocol_buffer.is_null() || avail < needed {
-        std::ptr::write_unaligned(lpdw_buffer_length, needed as DWORD);
-        WSASetLastError(WSAENOBUFS);
-        return SOCKET_ERROR;
-    }
-    let mut str_off = protos.len() * rec_size;
-    for (idx, p) in protos.iter().enumerate() {
-        let name_ptr = lp_protocol_buffer.add(str_off);
-        write_ansi_z(name_ptr, p.name.len() + 1, p.name);
-        str_off += p.name.len() + 1;
-        let rec = ProtocolInfoA {
-            dw_service_flags: p.flags,
-            i_address_family: p.af,
-            i_max_sock_addr: p.sockaddr_len,
-            i_min_sock_addr: p.sockaddr_len,
-            i_socket_type: p.sock_type,
-            i_protocol: p.protocol,
-            dw_message_size: p.msg_size,
-            lp_protocol: name_ptr,
-        };
-        std::ptr::write_unaligned(
-            lp_protocol_buffer.add(idx * rec_size) as *mut ProtocolInfoA,
-            rec,
-        );
-    }
-    std::ptr::write_unaligned(lpdw_buffer_length, needed as DWORD);
-    protos.len() as INT
+    services::finish(enum_protocols(lpi_protocols, lp_protocol_buffer, lpdw_buffer_length, false))
 }
 
 pub unsafe extern "win64" fn EnumProtocolsW(
@@ -566,552 +491,76 @@ pub unsafe extern "win64" fn EnumProtocolsW(
     lp_protocol_buffer: *mut u8,
     lpdw_buffer_length: *mut DWORD,
 ) -> INT {
-    if lpdw_buffer_length.is_null() {
-        WSASetLastError(WSAEFAULT);
-        return SOCKET_ERROR;
-    }
-    let protos = filter_protocols(lpi_protocols);
-    let rec_size = std::mem::size_of::<ProtocolInfoW>();
-    let mut needed = protos.len() * rec_size;
-    for p in &protos {
-        needed += (p.name.encode_utf16().count() + 1) * 2;
-    }
-    let avail = std::ptr::read_unaligned(lpdw_buffer_length) as usize;
-    if lp_protocol_buffer.is_null() || avail < needed {
-        std::ptr::write_unaligned(lpdw_buffer_length, needed as DWORD);
-        WSASetLastError(WSAENOBUFS);
-        return SOCKET_ERROR;
-    }
-    let mut str_off = protos.len() * rec_size;
-    for (idx, p) in protos.iter().enumerate() {
-        let units = p.name.encode_utf16().count() + 1;
-        let name_ptr = lp_protocol_buffer.add(str_off) as *mut u16;
-        write_wide_z(name_ptr, units, p.name);
-        str_off += units * 2;
-        let rec = ProtocolInfoW {
-            dw_service_flags: p.flags,
-            i_address_family: p.af,
-            i_max_sock_addr: p.sockaddr_len,
-            i_min_sock_addr: p.sockaddr_len,
-            i_socket_type: p.sock_type,
-            i_protocol: p.protocol,
-            dw_message_size: p.msg_size,
-            lp_protocol: name_ptr,
-        };
-        std::ptr::write_unaligned(
-            lp_protocol_buffer.add(idx * rec_size) as *mut ProtocolInfoW,
-            rec,
-        );
-    }
-    std::ptr::write_unaligned(lpdw_buffer_length, needed as DWORD);
-    protos.len() as INT
+    services::finish(enum_protocols(lpi_protocols, lp_protocol_buffer, lpdw_buffer_length, true))
 }
 
-pub unsafe extern "win64" fn WSARecvEx(
-    s: usize,
-    buf: *mut u8,
-    len: INT,
-    flags: *mut INT,
-) -> INT {
-    if flags.is_null() || (len > 0 && buf.is_null()) || len < 0 {
+pub unsafe extern "win64" fn WSARecvEx(s: usize, buf: *mut u8, len: INT, flags: *mut INT) -> INT {
+    if len < 0 {
+        WSASetLastError(WSAEINVAL);
+        return SOCKET_ERROR;
+    }
+    if storage::writable(flags, 1).is_err()
+        || (len != 0 && storage::writable(buf, len as usize).is_err())
+    {
         WSASetLastError(WSAEFAULT);
         return SOCKET_ERROR;
     }
-    let mut wsa_buf = WsaBuf {
+    if len == 0 {
+        // A zero-length receive is valid for datagrams only.
+        let mut kind = 0i32;
+        let mut size = size_of::<i32>() as i32;
+        if ws2_32::getsockopt(
+            s,
+            0xffff,
+            0x1008,
+            std::ptr::addr_of_mut!(kind).cast(),
+            &mut size,
+        ) != 0
+        {
+            return SOCKET_ERROR;
+        }
+        if kind == SOCK_STREAM {
+            WSASetLastError(WSAEINVAL);
+            return SOCKET_ERROR;
+        }
+    }
+    let buffer = WsaBuf {
         len: len as u32,
         buf,
     };
-    let mut bytes_recvd: u32 = 0;
-    let mut wsa_flags: u32 = (std::ptr::read_unaligned(flags) as u32) & !(MSG_PARTIAL as u32);
-    let rc = ws2_32::WSARecv(
-        s,
-        &mut wsa_buf,
-        1,
-        &mut bytes_recvd,
-        &mut wsa_flags,
-        std::ptr::null_mut(),
-        std::ptr::null_mut(),
-    );
-    if rc == 0 {
-        std::ptr::write_unaligned(flags, wsa_flags as INT);
-        return bytes_recvd as INT;
-    }
-    let last_err = WSAGetLastError();
-    if last_err == WSAEMSGSIZE {
-        std::ptr::write_unaligned(flags, (wsa_flags as INT) | MSG_PARTIAL);
-        return len;
-    }
-    SOCKET_ERROR
+    recv_ex_result(flags, |received, fl| {
+        ws2_32::WSARecv(
+            s,
+            &buffer,
+            1,
+            received,
+            fl,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    })
+}
+
+// WSARecvEx has an output-only flags value, unlike WSARecv. Neither
+// MSG_PEEK nor MSG_OOB from a caller's old buffer can affect this receive.
+// The synchronous provider writes the count even on a truncated datagram.
+unsafe fn recv_ex_result(flags: *mut INT, receive: impl FnOnce(&mut u32, &mut u32) -> INT) -> INT {
+    let mut bytes = 0;
+    let mut provider_flags = 0;
+    let partial = if receive(&mut bytes, &mut provider_flags) == 0 {
+        0
+    } else if WSAGetLastError() == WSAEMSGSIZE {
+        MSG_PARTIAL
+    } else {
+        return SOCKET_ERROR;
+    };
+    flags.write_unaligned(partial);
+    bytes as INT
 }
 
 // ---------------------------------------------------------------------------
 // Winsock 1.1 NSP APIs (GetAddressByName, GetTypeByName, GetNameByType, Get/SetService)
 // ---------------------------------------------------------------------------
-
-unsafe fn get_address_by_name_impl(
-    service_type: *const Guid,
-    service_name: Option<String>,
-    protocols: *const INT,
-    csaddr_buf: *mut u8,
-    buf_len: *mut DWORD,
-    write_alias: impl FnOnce(&str),
-) -> INT {
-    if buf_len.is_null() {
-        WSASetLastError(WSAEFAULT);
-        return SOCKET_ERROR;
-    }
-    let svc_guid = if service_type.is_null() {
-        None
-    } else {
-        Some(std::ptr::read_unaligned(service_type))
-    };
-    let (port, default_sock_type, default_proto) = port_and_proto_from_svcid(svc_guid);
-
-    let mut allowed_protos: Vec<i32> = Vec::new();
-    if !protocols.is_null() {
-        let mut idx = 0usize;
-        while idx < 64 {
-            let p = std::ptr::read_unaligned(protocols.add(idx));
-            if p == 0 {
-                break;
-            }
-            allowed_protos.push(p);
-            idx += 1;
-        }
-    }
-
-    let host = match service_name {
-        Some(s) if !s.is_empty() => s,
-        _ => {
-            if svc_guid == Some(SVCID_INET_HOSTADDRBYNAME) || svc_guid.is_none() {
-                "localhost".to_string()
-            } else {
-                String::new()
-            }
-        }
-    };
-
-    let mut ips: Vec<IpAddr> = Vec::new();
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        ips.push(ip);
-    } else if !host.is_empty() {
-        if let Ok(iter) = (host.as_str(), port).to_socket_addrs() {
-            for sa in iter {
-                let ip = sa.ip();
-                if !ips.contains(&ip) {
-                    ips.push(ip);
-                }
-            }
-        }
-    }
-
-    // Check custom registered services when DNS did not yield an IP.
-    if ips.is_empty() {
-        if let Some(g) = svc_guid {
-            let st = nsp_state().lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(reg) = st
-                .services
-                .iter()
-                .find(|s| s.service_type == g && (host.is_empty() || s.name.eq_ignore_ascii_case(&host)))
-            {
-                if reg.addresses.is_empty() {
-                    ips.push(IpAddr::V4(Ipv4Addr::LOCALHOST));
-                } else {
-                    for (_, _, raw) in &reg.addresses {
-                        if raw.len() >= 8 && u16::from_le_bytes([raw[0], raw[1]]) == AF_INET {
-                            ips.push(IpAddr::V4(Ipv4Addr::new(raw[4], raw[5], raw[6], raw[7])));
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    if ips.is_empty() {
-        WSASetLastError(WSAHOST_NOT_FOUND);
-        return 0;
-    }
-
-    // Filter protocol if requested.
-    let (sock_type, proto) = if allowed_protos.is_empty() {
-        (default_sock_type, default_proto)
-    } else if allowed_protos.contains(&default_proto) {
-        (default_sock_type, default_proto)
-    } else if allowed_protos.contains(&IPPROTO_TCP) {
-        (SOCK_STREAM, IPPROTO_TCP)
-    } else if allowed_protos.contains(&IPPROTO_UDP) {
-        (SOCK_DGRAM, IPPROTO_UDP)
-    } else {
-        WSASetLastError(WSAEAFNOSUPPORT);
-        return 0;
-    };
-
-    let entries: Vec<(Vec<u8>, Vec<u8>)> = ips
-        .iter()
-        .map(|&ip| (encode_unspecified_sockaddr(ip), encode_win_sockaddr(ip, port)))
-        .collect();
-    let header_bytes = entries.len() * std::mem::size_of::<CsAddrInfo>();
-    let addr_bytes: usize = entries.iter().map(|(l, r)| l.len() + r.len()).sum();
-    let total_needed = header_bytes + addr_bytes;
-
-    let cap = std::ptr::read_unaligned(buf_len) as usize;
-    if csaddr_buf.is_null() || cap < total_needed {
-        std::ptr::write_unaligned(buf_len, total_needed as DWORD);
-        WSASetLastError(ERROR_INSUFFICIENT_BUFFER);
-        return SOCKET_ERROR;
-    }
-
-    let mut data_off = header_bytes;
-    for (i, (local, remote)) in entries.iter().enumerate() {
-        let local_ptr = csaddr_buf.add(data_off);
-        std::ptr::copy_nonoverlapping(local.as_ptr(), local_ptr, local.len());
-        data_off += local.len();
-        let remote_ptr = csaddr_buf.add(data_off);
-        std::ptr::copy_nonoverlapping(remote.as_ptr(), remote_ptr, remote.len());
-        data_off += remote.len();
-
-        let info = CsAddrInfo {
-            local_addr: SocketAddress {
-                lp_sockaddr: local_ptr,
-                i_sockaddr_length: local.len() as INT,
-            },
-            remote_addr: SocketAddress {
-                lp_sockaddr: remote_ptr,
-                i_sockaddr_length: remote.len() as INT,
-            },
-            i_socket_type: sock_type,
-            i_protocol: proto,
-        };
-        let slot = (csaddr_buf as *mut CsAddrInfo).add(i);
-        std::ptr::write_unaligned(slot, info);
-    }
-
-    std::ptr::write_unaligned(buf_len, total_needed as DWORD);
-    write_alias(&host);
-    entries.len() as INT
-}
-
-pub unsafe extern "win64" fn GetAddressByNameA(
-    _dw_name_space: DWORD,
-    lp_service_type: *const Guid,
-    lp_service_name: LPCSTR,
-    lpi_protocols: *const INT,
-    _dw_resolution: DWORD,
-    _lp_service_async_info: LPVOID,
-    lp_csaddr_buffer: *mut u8,
-    lpdw_buffer_length: *mut DWORD,
-    lp_alias_buffer: LPSTR,
-    lpdw_alias_buffer_length: *mut DWORD,
-) -> INT {
-    let name = if lp_service_name.is_null() {
-        None
-    } else {
-        Some(read_ansi_z(lp_service_name, DEFAULT_MAX_STR_LEN))
-    };
-    get_address_by_name_impl(
-        lp_service_type,
-        name,
-        lpi_protocols,
-        lp_csaddr_buffer,
-        lpdw_buffer_length,
-        |alias| {
-            if !lp_alias_buffer.is_null() && !lpdw_alias_buffer_length.is_null() {
-                let cap = std::ptr::read_unaligned(lpdw_alias_buffer_length) as usize;
-                let needed = alias.len() + 2;
-                if cap >= needed {
-                    let n = write_ansi_z(lp_alias_buffer, cap - 1, alias);
-                    std::ptr::write_unaligned(lp_alias_buffer.add(n + 1), 0u8);
-                    std::ptr::write_unaligned(lpdw_alias_buffer_length, (n + 2) as DWORD);
-                } else {
-                    std::ptr::write_unaligned(lpdw_alias_buffer_length, needed as DWORD);
-                }
-            }
-        },
-    )
-}
-
-pub unsafe extern "win64" fn GetAddressByNameW(
-    _dw_name_space: DWORD,
-    lp_service_type: *const Guid,
-    lp_service_name: LPCWSTR,
-    lpi_protocols: *const INT,
-    _dw_resolution: DWORD,
-    _lp_service_async_info: LPVOID,
-    lp_csaddr_buffer: *mut u8,
-    lpdw_buffer_length: *mut DWORD,
-    lp_alias_buffer: LPWSTR,
-    lpdw_alias_buffer_length: *mut DWORD,
-) -> INT {
-    let name = if lp_service_name.is_null() {
-        None
-    } else {
-        Some(read_wide_z(lp_service_name, DEFAULT_MAX_STR_LEN))
-    };
-    get_address_by_name_impl(
-        lp_service_type,
-        name,
-        lpi_protocols,
-        lp_csaddr_buffer,
-        lpdw_buffer_length,
-        |alias| {
-            if !lp_alias_buffer.is_null() && !lpdw_alias_buffer_length.is_null() {
-                let cap_bytes = std::ptr::read_unaligned(lpdw_alias_buffer_length) as usize;
-                let cap_chars = cap_bytes / 2;
-                let needed_chars = alias.encode_utf16().count() + 2;
-                if cap_chars >= needed_chars {
-                    let n = write_wide_z(lp_alias_buffer, cap_chars - 1, alias);
-                    std::ptr::write_unaligned(lp_alias_buffer.add(n + 1), 0u16);
-                    std::ptr::write_unaligned(lpdw_alias_buffer_length, ((n + 2) * 2) as DWORD);
-                } else {
-                    std::ptr::write_unaligned(lpdw_alias_buffer_length, (needed_chars * 2) as DWORD);
-                }
-            }
-        },
-    )
-}
-
-pub unsafe extern "win64" fn GetTypeByNameA(lp_service_name: LPCSTR, lp_service_type: *mut Guid) -> INT {
-    if lp_service_name.is_null() || lp_service_type.is_null() {
-        WSASetLastError(WSAEFAULT);
-        return SOCKET_ERROR;
-    }
-    let name = read_ansi_z(lp_service_name, DEFAULT_MAX_STR_LEN);
-    match lookup_service_type(&name) {
-        Some(g) => {
-            std::ptr::write_unaligned(lp_service_type, g);
-            0
-        }
-        None => {
-            WSASetLastError(WSATYPE_NOT_FOUND);
-            SOCKET_ERROR
-        }
-    }
-}
-
-pub unsafe extern "win64" fn GetTypeByNameW(lp_service_name: LPCWSTR, lp_service_type: *mut Guid) -> INT {
-    if lp_service_name.is_null() || lp_service_type.is_null() {
-        WSASetLastError(WSAEFAULT);
-        return SOCKET_ERROR;
-    }
-    let name = read_wide_z(lp_service_name, DEFAULT_MAX_STR_LEN);
-    match lookup_service_type(&name) {
-        Some(g) => {
-            std::ptr::write_unaligned(lp_service_type, g);
-            0
-        }
-        None => {
-            WSASetLastError(WSATYPE_NOT_FOUND);
-            SOCKET_ERROR
-        }
-    }
-}
-
-pub unsafe extern "win64" fn GetNameByTypeA(
-    lp_service_type: *const Guid,
-    lp_service_name: LPSTR,
-    dw_name_length: DWORD,
-) -> INT {
-    if lp_service_type.is_null() || lp_service_name.is_null() {
-        WSASetLastError(WSAEFAULT);
-        return SOCKET_ERROR;
-    }
-    let g = std::ptr::read_unaligned(lp_service_type);
-    let Some(name) = lookup_service_name(&g) else {
-        WSASetLastError(WSATYPE_NOT_FOUND);
-        return SOCKET_ERROR;
-    };
-    if (dw_name_length as usize) < name.len() + 1 {
-        WSASetLastError(ERROR_INSUFFICIENT_BUFFER);
-        return SOCKET_ERROR;
-    }
-    write_ansi_z(lp_service_name, dw_name_length as usize, &name);
-    0
-}
-
-pub unsafe extern "win64" fn GetNameByTypeW(
-    lp_service_type: *const Guid,
-    lp_service_name: LPWSTR,
-    dw_name_length: DWORD,
-) -> INT {
-    if lp_service_type.is_null() || lp_service_name.is_null() {
-        WSASetLastError(WSAEFAULT);
-        return SOCKET_ERROR;
-    }
-    let g = std::ptr::read_unaligned(lp_service_type);
-    let Some(name) = lookup_service_name(&g) else {
-        WSASetLastError(WSATYPE_NOT_FOUND);
-        return SOCKET_ERROR;
-    };
-    let needed_bytes = (name.encode_utf16().count() + 1) * 2;
-    if (dw_name_length as usize) < needed_bytes {
-        WSASetLastError(ERROR_INSUFFICIENT_BUFFER);
-        return SOCKET_ERROR;
-    }
-    write_wide_z(lp_service_name, (dw_name_length as usize) / 2, &name);
-    0
-}
-
-unsafe fn set_service_impl(
-    dw_name_space: DWORD,
-    dw_operation: DWORD,
-    service_type: Guid,
-    name: String,
-    comment: String,
-    locale: String,
-    machine_name: String,
-    display_hint: DWORD,
-    version: DWORD,
-    time: DWORD,
-    addresses: Vec<(DWORD, DWORD, Vec<u8>)>,
-    lpdw_status_flags: *mut DWORD,
-) -> INT {
-    if !lpdw_status_flags.is_null() {
-        std::ptr::write_unaligned(lpdw_status_flags, 0);
-    }
-    let mut st = nsp_state().lock().unwrap_or_else(|e| e.into_inner());
-    match dw_operation {
-        SERVICE_ADD_TYPE => {
-            if !name.is_empty() {
-                st.custom_types.insert(name.to_ascii_lowercase(), service_type);
-            }
-            0
-        }
-        SERVICE_DELETE_TYPE => {
-            if !name.is_empty() {
-                st.custom_types.remove(&name.to_ascii_lowercase());
-            } else {
-                st.custom_types.retain(|_, v| *v != service_type);
-            }
-            0
-        }
-        SERVICE_REGISTER => {
-            st.services.retain(|s| {
-                !(s.service_type == service_type && s.name.eq_ignore_ascii_case(&name))
-            });
-            st.services.push(RegisteredService {
-                namespace: dw_name_space,
-                service_type,
-                name,
-                comment,
-                locale,
-                machine_name,
-                display_hint,
-                version,
-                time,
-                addresses,
-            });
-            0
-        }
-        SERVICE_DEREGISTER => {
-            st.services.retain(|s| {
-                !(s.service_type == service_type && s.name.eq_ignore_ascii_case(&name))
-            });
-            0
-        }
-        _ => {
-            WSASetLastError(WSAEINVAL);
-            SOCKET_ERROR
-        }
-    }
-}
-
-unsafe fn read_service_addresses(p: *const ServiceAddresses) -> Vec<(DWORD, DWORD, Vec<u8>)> {
-    if p.is_null() {
-        return Vec::new();
-    }
-    let count = std::ptr::read_unaligned(std::ptr::addr_of!((*p).dw_address_count)).min(64) as usize;
-    let base = std::ptr::addr_of!((*p).addresses) as *const ServiceAddress;
-    let mut out = Vec::with_capacity(count);
-    for i in 0..count {
-        let sa = std::ptr::read_unaligned(base.add(i));
-        let mut bytes = Vec::new();
-        if !sa.lp_address.is_null() && sa.dw_address_length > 0 {
-            let len = (sa.dw_address_length as usize).min(256);
-            bytes.resize(len, 0);
-            std::ptr::copy_nonoverlapping(sa.lp_address, bytes.as_mut_ptr(), len);
-        }
-        out.push((sa.dw_address_type, sa.dw_address_flags, bytes));
-    }
-    out
-}
-
-pub unsafe extern "win64" fn SetServiceA(
-    dw_name_space: DWORD,
-    dw_operation: DWORD,
-    _dw_flags: DWORD,
-    lp_service_info: *const ServiceInfoA,
-    _lp_service_async_info: LPVOID,
-    lpdw_status_flags: *mut DWORD,
-) -> INT {
-    if lp_service_info.is_null() {
-        WSASetLastError(WSAEFAULT);
-        return SOCKET_ERROR;
-    }
-    let info = std::ptr::read_unaligned(lp_service_info);
-    if info.lp_service_type.is_null() {
-        WSASetLastError(WSAEINVAL);
-        return SOCKET_ERROR;
-    }
-    let g = std::ptr::read_unaligned(info.lp_service_type);
-    let name = read_ansi_z(info.lp_service_name, DEFAULT_MAX_STR_LEN);
-    let comment = read_ansi_z(info.lp_comment, DEFAULT_MAX_STR_LEN);
-    let locale = read_ansi_z(info.lp_locale, DEFAULT_MAX_STR_LEN);
-    let machine = read_ansi_z(info.lp_machine_name, DEFAULT_MAX_STR_LEN);
-    let addrs = read_service_addresses(info.lp_service_address);
-    set_service_impl(
-        dw_name_space,
-        dw_operation,
-        g,
-        name,
-        comment,
-        locale,
-        machine,
-        info.dw_display_hint,
-        info.dw_version,
-        info.dw_time,
-        addrs,
-        lpdw_status_flags,
-    )
-}
-
-pub unsafe extern "win64" fn SetServiceW(
-    dw_name_space: DWORD,
-    dw_operation: DWORD,
-    _dw_flags: DWORD,
-    lp_service_info: *const ServiceInfoW,
-    _lp_service_async_info: LPVOID,
-    lpdw_status_flags: *mut DWORD,
-) -> INT {
-    if lp_service_info.is_null() {
-        WSASetLastError(WSAEFAULT);
-        return SOCKET_ERROR;
-    }
-    let info = std::ptr::read_unaligned(lp_service_info);
-    if info.lp_service_type.is_null() {
-        WSASetLastError(WSAEINVAL);
-        return SOCKET_ERROR;
-    }
-    let g = std::ptr::read_unaligned(info.lp_service_type);
-    let name = read_wide_z(info.lp_service_name, DEFAULT_MAX_STR_LEN);
-    let comment = read_wide_z(info.lp_comment, DEFAULT_MAX_STR_LEN);
-    let locale = read_wide_z(info.lp_locale, DEFAULT_MAX_STR_LEN);
-    let machine = read_wide_z(info.lp_machine_name, DEFAULT_MAX_STR_LEN);
-    let addrs = read_service_addresses(info.lp_service_address);
-    set_service_impl(
-        dw_name_space,
-        dw_operation,
-        g,
-        name,
-        comment,
-        locale,
-        machine,
-        info.dw_display_hint,
-        info.dw_version,
-        info.dw_time,
-        addrs,
-        lpdw_status_flags,
-    )
-}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -1127,184 +576,128 @@ struct NsServiceInfoW {
     service_info: ServiceInfoW,
 }
 
+pub unsafe extern "win64" fn GetAddressByNameA(
+    dw_name_space: DWORD,
+    lp_service_type: *const Guid,
+    lp_service_name: LPCSTR,
+    lpi_protocols: *const INT,
+    dw_resolution: DWORD,
+    lp_service_async_info: LPVOID,
+    lp_csaddr_buffer: *mut u8,
+    lpdw_buffer_length: *mut DWORD,
+    lp_alias_buffer: LPSTR,
+    lpdw_alias_buffer_length: *mut DWORD,
+) -> INT {
+    services::finish(resolver::by_name(
+        dw_name_space, lp_service_type, lp_service_name.cast(), lpi_protocols,
+        dw_resolution, lp_service_async_info, lp_csaddr_buffer, lpdw_buffer_length,
+        lp_alias_buffer.cast(), lpdw_alias_buffer_length, false,
+    ))
+}
+
+pub unsafe extern "win64" fn GetAddressByNameW(
+    dw_name_space: DWORD,
+    lp_service_type: *const Guid,
+    lp_service_name: LPCWSTR,
+    lpi_protocols: *const INT,
+    dw_resolution: DWORD,
+    lp_service_async_info: LPVOID,
+    lp_csaddr_buffer: *mut u8,
+    lpdw_buffer_length: *mut DWORD,
+    lp_alias_buffer: LPWSTR,
+    lpdw_alias_buffer_length: *mut DWORD,
+) -> INT {
+    services::finish(resolver::by_name(
+        dw_name_space, lp_service_type, lp_service_name.cast(), lpi_protocols,
+        dw_resolution, lp_service_async_info, lp_csaddr_buffer, lpdw_buffer_length,
+        lp_alias_buffer.cast(), lpdw_alias_buffer_length, true,
+    ))
+}
+
+pub unsafe extern "win64" fn GetTypeByNameA(lp_service_name: LPCSTR, lp_service_type: *mut Guid) -> INT {
+    services::finish(services::get_type(lp_service_name.cast(), lp_service_type, false))
+}
+
+pub unsafe extern "win64" fn GetTypeByNameW(lp_service_name: LPCWSTR, lp_service_type: *mut Guid) -> INT {
+    services::finish(services::get_type(lp_service_name.cast(), lp_service_type, true))
+}
+
+pub unsafe extern "win64" fn GetNameByTypeA(
+    lp_service_type: *const Guid,
+    lp_service_name: LPSTR,
+    dw_name_length: DWORD,
+) -> INT {
+    services::finish(services::get_name(
+        lp_service_type, lp_service_name.cast(), dw_name_length, false,
+    ))
+}
+
+pub unsafe extern "win64" fn GetNameByTypeW(
+    lp_service_type: *const Guid,
+    lp_service_name: LPWSTR,
+    dw_name_length: DWORD,
+) -> INT {
+    services::finish(services::get_name(
+        lp_service_type, lp_service_name.cast(), dw_name_length, true,
+    ))
+}
+
+pub unsafe extern "win64" fn SetServiceA(
+    dw_name_space: DWORD,
+    dw_operation: DWORD,
+    dw_flags: DWORD,
+    lp_service_info: *const ServiceInfoA,
+    lp_service_async_info: LPVOID,
+    lpdw_status_flags: *mut DWORD,
+) -> INT {
+    services::finish(services::set(
+        dw_name_space, dw_operation, dw_flags, lp_service_info.cast(),
+        lp_service_async_info, lpdw_status_flags, false,
+    ))
+}
+
+pub unsafe extern "win64" fn SetServiceW(
+    dw_name_space: DWORD,
+    dw_operation: DWORD,
+    dw_flags: DWORD,
+    lp_service_info: *const ServiceInfoW,
+    lp_service_async_info: LPVOID,
+    lpdw_status_flags: *mut DWORD,
+) -> INT {
+    services::finish(services::set(
+        dw_name_space, dw_operation, dw_flags, lp_service_info.cast(),
+        lp_service_async_info, lpdw_status_flags, true,
+    ))
+}
+
 pub unsafe extern "win64" fn GetServiceA(
     dw_name_space: DWORD,
     lp_guid: *const Guid,
     lp_service_name: LPCSTR,
-    _dw_properties: DWORD,
+    dw_properties: DWORD,
     lp_buffer: *mut u8,
     lpdw_buffer_size: *mut DWORD,
-    _lp_service_async_info: LPVOID,
+    lp_service_async_info: LPVOID,
 ) -> INT {
-    if lp_guid.is_null() || lpdw_buffer_size.is_null() {
-        WSASetLastError(WSAEFAULT);
-        return SOCKET_ERROR;
-    }
-    let target_guid = std::ptr::read_unaligned(lp_guid);
-    let target_name = read_ansi_z(lp_service_name, DEFAULT_MAX_STR_LEN);
-    let found = {
-        let st = nsp_state().lock().unwrap_or_else(|e| e.into_inner());
-        st.services
-            .iter()
-            .find(|s| {
-                (dw_name_space == 0 || s.namespace == dw_name_space)
-                    && s.service_type == target_guid
-                    && (target_name.is_empty() || s.name.eq_ignore_ascii_case(&target_name))
-            })
-            .cloned()
-    };
-    let Some(svc) = found else {
-        WSASetLastError(WSASERVICE_NOT_FOUND);
-        return 0;
-    };
-
-    let hdr_size = std::mem::size_of::<NsServiceInfoA>();
-    let guid_size = std::mem::size_of::<Guid>();
-    let total = hdr_size
-        + guid_size
-        + (svc.name.len() + 1)
-        + (svc.comment.len() + 1)
-        + (svc.locale.len() + 1)
-        + (svc.machine_name.len() + 1);
-    let cap = std::ptr::read_unaligned(lpdw_buffer_size) as usize;
-    if lp_buffer.is_null() || cap < total {
-        std::ptr::write_unaligned(lpdw_buffer_size, total as DWORD);
-        WSASetLastError(ERROR_INSUFFICIENT_BUFFER);
-        return SOCKET_ERROR;
-    }
-
-    let mut off = hdr_size;
-    let guid_ptr = lp_buffer.add(off) as *mut Guid;
-    std::ptr::write_unaligned(guid_ptr, svc.service_type);
-    off += guid_size;
-
-    let name_ptr = lp_buffer.add(off);
-    write_ansi_z(name_ptr, svc.name.len() + 1, &svc.name);
-    off += svc.name.len() + 1;
-
-    let comment_ptr = lp_buffer.add(off);
-    write_ansi_z(comment_ptr, svc.comment.len() + 1, &svc.comment);
-    off += svc.comment.len() + 1;
-
-    let locale_ptr = lp_buffer.add(off);
-    write_ansi_z(locale_ptr, svc.locale.len() + 1, &svc.locale);
-    off += svc.locale.len() + 1;
-
-    let machine_ptr = lp_buffer.add(off);
-    write_ansi_z(machine_ptr, svc.machine_name.len() + 1, &svc.machine_name);
-
-    let out = NsServiceInfoA {
-        dw_name_space: svc.namespace,
-        service_info: ServiceInfoA {
-            lp_service_type: guid_ptr,
-            lp_service_name: name_ptr,
-            lp_comment: comment_ptr,
-            lp_locale: locale_ptr,
-            dw_display_hint: svc.display_hint,
-            dw_version: svc.version,
-            dw_time: svc.time,
-            lp_machine_name: machine_ptr,
-            lp_service_address: std::ptr::null_mut(),
-            service_specific_info: Blob {
-                cb_size: 0,
-                p_blob_data: std::ptr::null_mut(),
-            },
-        },
-    };
-    std::ptr::write_unaligned(lp_buffer as *mut NsServiceInfoA, out);
-    std::ptr::write_unaligned(lpdw_buffer_size, total as DWORD);
-    1
+    services::finish(services::get(
+        dw_name_space, lp_guid, lp_service_name.cast(), dw_properties, lp_buffer,
+        lpdw_buffer_size, lp_service_async_info, false,
+    ))
 }
 
 pub unsafe extern "win64" fn GetServiceW(
     dw_name_space: DWORD,
     lp_guid: *const Guid,
     lp_service_name: LPCWSTR,
-    _dw_properties: DWORD,
+    dw_properties: DWORD,
     lp_buffer: *mut u8,
     lpdw_buffer_size: *mut DWORD,
-    _lp_service_async_info: LPVOID,
+    lp_service_async_info: LPVOID,
 ) -> INT {
-    if lp_guid.is_null() || lpdw_buffer_size.is_null() {
-        WSASetLastError(WSAEFAULT);
-        return SOCKET_ERROR;
-    }
-    let target_guid = std::ptr::read_unaligned(lp_guid);
-    let target_name = read_wide_z(lp_service_name, DEFAULT_MAX_STR_LEN);
-    let found = {
-        let st = nsp_state().lock().unwrap_or_else(|e| e.into_inner());
-        st.services
-            .iter()
-            .find(|s| {
-                (dw_name_space == 0 || s.namespace == dw_name_space)
-                    && s.service_type == target_guid
-                    && (target_name.is_empty() || s.name.eq_ignore_ascii_case(&target_name))
-            })
-            .cloned()
-    };
-    let Some(svc) = found else {
-        WSASetLastError(WSASERVICE_NOT_FOUND);
-        return 0;
-    };
-
-    let name_u16_len = svc.name.encode_utf16().count() + 1;
-    let comment_u16_len = svc.comment.encode_utf16().count() + 1;
-    let locale_u16_len = svc.locale.encode_utf16().count() + 1;
-    let machine_u16_len = svc.machine_name.encode_utf16().count() + 1;
-
-    let hdr_size = std::mem::size_of::<NsServiceInfoW>();
-    let guid_size = std::mem::size_of::<Guid>();
-    let total = hdr_size
-        + guid_size
-        + (name_u16_len + comment_u16_len + locale_u16_len + machine_u16_len) * 2;
-    let cap = std::ptr::read_unaligned(lpdw_buffer_size) as usize;
-    if lp_buffer.is_null() || cap < total {
-        std::ptr::write_unaligned(lpdw_buffer_size, total as DWORD);
-        WSASetLastError(ERROR_INSUFFICIENT_BUFFER);
-        return SOCKET_ERROR;
-    }
-
-    let mut off = hdr_size;
-    let guid_ptr = lp_buffer.add(off) as *mut Guid;
-    std::ptr::write_unaligned(guid_ptr, svc.service_type);
-    off += guid_size;
-
-    let name_ptr = lp_buffer.add(off) as *mut u16;
-    write_wide_z(name_ptr, name_u16_len, &svc.name);
-    off += name_u16_len * 2;
-
-    let comment_ptr = lp_buffer.add(off) as *mut u16;
-    write_wide_z(comment_ptr, comment_u16_len, &svc.comment);
-    off += comment_u16_len * 2;
-
-    let locale_ptr = lp_buffer.add(off) as *mut u16;
-    write_wide_z(locale_ptr, locale_u16_len, &svc.locale);
-    off += locale_u16_len * 2;
-
-    let machine_ptr = lp_buffer.add(off) as *mut u16;
-    write_wide_z(machine_ptr, machine_u16_len, &svc.machine_name);
-
-    let out = NsServiceInfoW {
-        dw_name_space: svc.namespace,
-        service_info: ServiceInfoW {
-            lp_service_type: guid_ptr,
-            lp_service_name: name_ptr,
-            lp_comment: comment_ptr,
-            lp_locale: locale_ptr,
-            dw_display_hint: svc.display_hint,
-            dw_version: svc.version,
-            dw_time: svc.time,
-            lp_machine_name: machine_ptr,
-            lp_service_address: std::ptr::null_mut(),
-            service_specific_info: Blob {
-                cb_size: 0,
-                p_blob_data: std::ptr::null_mut(),
-            },
-        },
-    };
-    std::ptr::write_unaligned(lp_buffer as *mut NsServiceInfoW, out);
-    std::ptr::write_unaligned(lpdw_buffer_size, total as DWORD);
-    1
+    services::finish(services::get(
+        dw_name_space, lp_guid, lp_service_name.cast(), dw_properties, lp_buffer,
+        lpdw_buffer_size, lp_service_async_info, true,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -1324,125 +717,125 @@ pub unsafe extern "win64" fn dn_expand(
     if msg.is_null() || eomorig.is_null() || comp_dn.is_null() || exp_dn.is_null() || length <= 0 {
         return -1;
     }
-    let msg_addr = msg as usize;
-    let end_addr = eomorig as usize;
-    let start_addr = comp_dn as usize;
-    if end_addr <= msg_addr || start_addr < msg_addr || start_addr >= end_addr {
+    let Some(packet_len) = (eomorig as usize).checked_sub(msg as usize) else {
+        return -1;
+    };
+    let Some(start) = (comp_dn as usize).checked_sub(msg as usize) else {
+        return -1;
+    };
+    if packet_len > u16::MAX as usize
+        || start >= packet_len
+        || storage::readable(msg, packet_len as u32).is_err()
+    {
         return -1;
     }
-    let msg_len = end_addr - msg_addr;
-    let mut pos = start_addr - msg_addr;
-    let mut consumed: Option<usize> = None;
-    let mut out = Vec::<u8>::new();
-    let max_out = (length as usize) - 1;
-    let mut jumps = 0usize;
-
-    loop {
-        if pos >= msg_len {
-            return -1;
+    let packet = std::slice::from_raw_parts(msg, packet_len);
+    let mut out = Vec::new();
+    let end = crate::misc::dnsapi::wire::labels(packet, start, |label| {
+        if !out.is_empty() {
+            out.push(b'.');
         }
-        let b = std::ptr::read_unaligned(msg.add(pos));
-        if b == 0 {
-            if consumed.is_none() {
-                consumed = Some((pos + 1) - (start_addr - msg_addr));
-            }
-            break;
-        }
-        let kind = b & 0xC0;
-        if kind == 0xC0 {
-            if pos + 1 >= msg_len {
-                return -1;
-            }
-            let b2 = std::ptr::read_unaligned(msg.add(pos + 1));
-            if consumed.is_none() {
-                consumed = Some((pos + 2) - (start_addr - msg_addr));
-            }
-            let ptr_off = (((b & 0x3F) as usize) << 8) | (b2 as usize);
-            if ptr_off >= msg_len {
-                return -1;
-            }
-            jumps += 1;
-            if jumps > 128 {
-                return -1;
-            }
-            pos = ptr_off;
-        } else if kind == 0 {
-            let label_len = b as usize;
-            pos += 1;
-            if pos + label_len > msg_len {
-                return -1;
-            }
-            if !out.is_empty() {
-                if out.len() >= max_out {
-                    return -1;
+        for &ch in label {
+            // BSD resolver presentation form. Delimiters and binary octets
+            // must round-trip without terminating or splitting the name.
+            match ch {
+                b'.' | b'\\' | b';' | b'@' | b'$' | b'"' | b'(' | b')' => {
+                    out.extend([b'\\', ch]);
                 }
-                out.push(b'.');
+                0x21..=0x7e => out.push(ch),
+                _ => out.extend([b'\\', b'0' + ch / 100, b'0' + ch / 10 % 10, b'0' + ch % 10]),
             }
-            if out.len() + label_len > max_out {
-                return -1;
-            }
-            for i in 0..label_len {
-                out.push(std::ptr::read_unaligned(msg.add(pos + i)));
-            }
-            pos += label_len;
-        } else {
-            return -1;
         }
+    });
+    let Some(end) = end else { return -1 };
+    out.push(0);
+    if out.len() > length as usize || storage::writable(exp_dn, out.len()).is_err() {
+        return -1;
     }
-
-    if !out.is_empty() {
-        std::ptr::copy_nonoverlapping(out.as_ptr(), exp_dn, out.len());
-    }
-    std::ptr::write_unaligned(exp_dn.add(out.len()), 0u8);
-    consumed.unwrap_or(0) as INT
+    std::ptr::copy_nonoverlapping(out.as_ptr(), exp_dn, out.len());
+    (end - start) as INT
 }
 
 /// BSD `inet_network`: parse 1..4-part IPv4 network string into host-byte-order `u32`.
 pub unsafe extern "win64" fn inet_network(cp: LPCSTR) -> DWORD {
-    if cp.is_null() {
+    let Ok(text) = storage::string(cp, false) else {
         return u32::MAX;
-    }
-    let s = read_ansi_z(cp, 256);
-    if s.is_empty() {
-        return u32::MAX;
-    }
-    let mut parts = Vec::with_capacity(4);
-    for tok in s.split('.') {
-        if tok.is_empty() || parts.len() >= 4 {
-            return u32::MAX;
+    };
+    network_number(&text).unwrap_or(u32::MAX)
+}
+
+// BSD network numbers consist of one to four octets, unlike inet_addr
+// whose final component may span multiple bytes. Whitespace terminates
+// the value. A leading sign is never part of an octet.
+fn network_number(text: &str) -> Option<u32> {
+    let text = text.split(|c: char| c.is_ascii_whitespace()).next()?;
+    let mut result = 0;
+    for (index, part) in text.split('.').enumerate() {
+        if index == 4 || !part.as_bytes().first()?.is_ascii_digit() {
+            return None;
         }
-        let val = if let Some(hex) = tok.strip_prefix("0x").or_else(|| tok.strip_prefix("0X")) {
-            u32::from_str_radix(hex, 16).ok()
-        } else if tok.len() > 1 && tok.starts_with('0') {
-            u32::from_str_radix(&tok[1..], 8).ok()
-        } else {
-            tok.parse::<u32>().ok()
-        };
-        let Some(v) = val else {
-            return u32::MAX;
-        };
-        if v > 0xFF {
-            return u32::MAX;
+        let (digits, radix) =
+            if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+                (hex, 16)
+            } else if part.starts_with('0') {
+                (part, 8)
+            } else {
+                (part, 10)
+            };
+        if digits.starts_with('+') {
+            return None;
         }
-        parts.push(v);
+        let value = u8::from_str_radix(digits, radix).ok()?;
+        result = result << 8 | u32::from(value);
     }
-    let mut out = 0u32;
-    for p in parts {
-        out = (out << 8) | p;
+    Some(result)
+}
+
+struct Network {
+    name: String,
+    aliases: Vec<String>,
+    number: u32,
+}
+
+fn network_record(database: &str, target: &str) -> Option<Network> {
+    for raw in database.lines() {
+        let content = raw.split('#').next().unwrap_or("");
+        let mut columns = content.split_ascii_whitespace();
+        let (Some(name), Some(address)) = (columns.next(), columns.next()) else {
+            continue;
+        };
+        if !name.eq_ignore_ascii_case(target)
+            && !columns.clone().any(|v| v.eq_ignore_ascii_case(target))
+        {
+            continue;
+        }
+        let Some(mut number) = network_number(address) else {
+            continue;
+        };
+        // Preserve this provider's existing full-address loopback value,
+        // including aliases from systems storing that network as just "127".
+        if name.eq_ignore_ascii_case("loopback") && number == 127 {
+            number = 0x7f00_0000;
+        }
+        return Some(Network {
+            name: name.into(),
+            aliases: columns.map(str::to_owned).collect(),
+            number,
+        });
     }
-    out
+    None
 }
 
 struct ThreadNetent {
-    name: Vec<u8>,
-    aliases: [*mut u8; 1],
+    strings: Vec<Vec<u8>>,
+    aliases: Vec<*mut u8>,
     ent: WinNetent,
 }
 
 thread_local! {
     static TLS_NETENT: std::cell::RefCell<Box<ThreadNetent>> = std::cell::RefCell::new(Box::new(ThreadNetent {
-        name: Vec::new(),
-        aliases: [std::ptr::null_mut()],
+        strings: Vec::new(),
+        aliases: Vec::new(),
         ent: WinNetent {
             n_name: std::ptr::null_mut(),
             n_aliases: std::ptr::null_mut(),
@@ -1453,65 +846,74 @@ thread_local! {
     }));
 }
 
+// Keep all strings and the terminating null pointer owned by this thread
+// until its next successful lookup, including an alias used as the next key.
+fn publish_network(network: Network) -> *mut WinNetent {
+    TLS_NETENT.with(|cell| {
+        let mut state = cell.borrow_mut();
+        state.strings = std::iter::once(network.name)
+            .chain(network.aliases)
+            .map(|s| {
+                let mut bytes = s.into_bytes();
+                bytes.push(0);
+                bytes
+            })
+            .collect();
+        state.aliases = state
+            .strings
+            .iter_mut()
+            .skip(1)
+            .map(Vec::as_mut_ptr)
+            .collect();
+        state.aliases.push(std::ptr::null_mut());
+        state.ent = WinNetent {
+            n_name: state.strings[0].as_mut_ptr(),
+            n_aliases: state.aliases.as_mut_ptr(),
+            n_addrtype: AF_INET as i16,
+            _pad: 0,
+            n_net: network.number,
+        };
+        &mut state.ent as *mut WinNetent
+    })
+}
+
 pub unsafe extern "win64" fn getnetbyname(name: LPCSTR) -> *mut WinNetent {
     if name.is_null() {
         WSASetLastError(WSAEFAULT);
         return std::ptr::null_mut();
     }
-    let target = read_ansi_z(name, 256);
-    let lower = target.to_ascii_lowercase();
-    let net_val: Option<(String, u32)> = match lower.as_str() {
-        "loopback" => Some(("loopback".to_string(), 0x7F00_0000)),
-        "localnet" => Some(("localnet".to_string(), 0x0000_0000)),
-        _ => std::fs::read_to_string("/etc/networks").ok().and_then(|txt| {
-            for line in txt.lines() {
-                let line = line.split('#').next().unwrap_or("").trim();
-                let mut it = line.split_whitespace();
-                let Some(cname) = it.next() else { continue };
-                let Some(addr_str) = it.next() else { continue };
-                let matches = cname.eq_ignore_ascii_case(&target)
-                    || it.any(|a| a.eq_ignore_ascii_case(&target));
-                if matches {
-                    let mut c = addr_str.as_bytes().to_vec();
-                    c.push(0);
-                    let n = inet_network(c.as_ptr());
-                    if n != u32::MAX {
-                        return Some((cname.to_string(), n));
-                    }
-                }
-            }
-            None
-        }),
-    };
-    let Some((canon, net)) = net_val else {
-        WSASetLastError(WSAHOST_NOT_FOUND);
+    let Ok(target) = storage::string(name, false) else {
+        WSASetLastError(WSAEFAULT);
         return std::ptr::null_mut();
     };
-    TLS_NETENT.with(|cell| {
-        let mut st = cell.borrow_mut();
-        st.name = canon.into_bytes();
-        st.name.push(0);
-        st.aliases[0] = std::ptr::null_mut();
-        let name_ptr = st.name.as_mut_ptr();
-        let alias_ptr = st.aliases.as_mut_ptr();
-        st.ent = WinNetent {
-            n_name: name_ptr,
-            n_aliases: alias_ptr,
-            n_addrtype: AF_INET as i16,
-            _pad: 0,
-            n_net: net,
-        };
-        &mut st.ent as *mut WinNetent
-    })
+    let found = std::fs::read_to_string("/etc/networks")
+        .ok()
+        .and_then(|database| network_record(&database, &target))
+        .or_else(|| {
+            target.eq_ignore_ascii_case("loopback").then(|| Network {
+                name: "loopback".to_owned(),
+                aliases: Vec::new(),
+                number: 0x7f00_0000,
+            })
+        });
+    if let Some(network) = found {
+        return publish_network(network);
+    }
+    WSASetLastError(WSAHOST_NOT_FOUND);
+    std::ptr::null_mut()
 }
 
 pub unsafe extern "win64" fn s_perror(s: LPCSTR) {
+    let err = WSAGetLastError();
     let prefix = if s.is_null() {
         String::new()
     } else {
-        read_ansi_z(s, 512)
+        let Ok(prefix) = crate::kernel32::memory::read_terminated_text(s as usize, false, 512) else {
+            WSASetLastError(WSAEFAULT);
+            return;
+        };
+        prefix
     };
-    let err = WSAGetLastError();
     if prefix.is_empty() {
         log::warn!("mswsock::s_perror: WSA error {err}");
     } else {
@@ -1647,6 +1049,7 @@ pub unsafe extern "win64" fn SvchostPushServiceGlobals(_globals: LPVOID) {}
 
 #[cfg(test)]
 mod tests {
+    use crate::strings::{read_ansi_z, read_wide_z};
     use super::*;
     use crate::strings::to_wide_z;
     use crate::types::TRUE;
@@ -1700,6 +1103,76 @@ mod tests {
     }
 
     #[test]
+    fn expanded_names_escape_special_octets_and_publish_only_on_success() {
+        let packet = [6, b'.', b'\\', b' ', 0, 0xff, b'A', 0];
+        let expected = b"\\.\\\\\\032\\000\\255A\0";
+        let mut output = [0xa5; 28];
+        unsafe {
+            let src = packet.as_ptr();
+            let end = src.add(packet.len());
+            let dest = output.as_mut_ptr().add(1);
+            assert_eq!(
+                dn_expand(src, end, src, dest, expected.len() as i32 - 1),
+                -1
+            );
+            assert_eq!(output, [0xa5; 28]);
+            assert_eq!(dn_expand(src, end, src, dest, expected.len() as i32), 8);
+            assert_eq!(&output[1..=expected.len()], expected);
+            assert_eq!(output[expected.len() + 1], 0xa5);
+            assert_eq!(dn_expand(src, end, src.add(7), dest, 1), 1);
+            assert_eq!(output[1], 0);
+            assert_eq!(dn_expand(src, end, src, 1usize as *mut u8, 26), -1);
+        }
+    }
+
+    #[test]
+    fn recv_ex_ignores_caller_flags_and_reports_only_returned_datagram_bytes() {
+        unsafe {
+            let mut storage = [0xa5u8; 6];
+            let flags = storage.as_mut_ptr().add(1).cast::<INT>();
+            assert_eq!(
+                recv_ex_result(flags, |n, pfl| {
+                    assert_eq!(*pfl, 0);
+                    *n = 3;
+                    *pfl = 1;
+                    0
+                }),
+                3
+            );
+            assert_eq!(flags.read_unaligned(), 0);
+            assert_eq!(
+                recv_ex_result(flags, |n, pfl| {
+                    assert_eq!(*pfl, 0);
+                    *n = 2;
+                    WSASetLastError(WSAEMSGSIZE);
+                    SOCKET_ERROR
+                }),
+                2
+            );
+            assert_eq!(flags.read_unaligned(), MSG_PARTIAL);
+            assert_eq!(
+                recv_ex_result(flags, |_, _| {
+                    WSASetLastError(WSAEINVAL);
+                    SOCKET_ERROR
+                }),
+                SOCKET_ERROR
+            );
+            assert_eq!(flags.read_unaligned(), MSG_PARTIAL);
+            assert_eq!((storage[0], storage[5]), (0xa5, 0xa5));
+            assert_eq!(
+                WSARecvEx(INVALID_SOCKET, std::ptr::null_mut(), -1, flags),
+                SOCKET_ERROR
+            );
+            assert_eq!(WSAGetLastError(), WSAEINVAL);
+            assert_eq!(
+                WSARecvEx(INVALID_SOCKET, 1usize as *mut u8, 4, flags),
+                SOCKET_ERROR
+            );
+            assert_eq!(WSAGetLastError(), WSAEFAULT);
+        }
+    }
+
+    #[test]
     fn inet_network_and_getnetbyname() {
         unsafe {
             assert_eq!(inet_network(c"127".as_ptr() as LPCSTR), 127);
@@ -1713,6 +1186,34 @@ mod tests {
             assert!(!ent.is_null());
             assert_eq!((*ent).n_net, 0x7F00_0000);
             assert_eq!(read_ansi_z((*ent).n_name, 64), "loopback");
+        }
+    }
+
+    #[test]
+    fn network_database_returns_a_terminated_alias_list_and_canonical_name() {
+        let db =
+            "unrelated 10.1 # alpha\nbad 10.256 alpha\nexample 0300.0.2 Alpha beta # ignored\n";
+        assert!(network_record(db, "ignored").is_none());
+        assert_eq!(network_number("0x7f.0.0.01 "), Some(0x7f00_0001));
+        for bad in [" 7", "2..3", "+1", "0x+1", "08.0", "1.1.1.1.1"] {
+            assert_eq!(network_number(bad), None);
+        }
+        let selected = network_record(db, "ALPHA").unwrap();
+        let p = publish_network(selected);
+        unsafe {
+            let row = p.read_unaligned();
+            assert_eq!(row.n_net, 0x00c0_0002);
+            assert_eq!(row.n_addrtype, AF_INET as i16);
+            assert_eq!(read_ansi_z(row.n_name, 32), "example");
+            assert_eq!(read_ansi_z(row.n_aliases.read_unaligned(), 32), "Alpha");
+            assert_eq!(
+                read_ansi_z(row.n_aliases.add(1).read_unaligned(), 32),
+                "beta"
+            );
+            assert!(row.n_aliases.add(2).read_unaligned().is_null());
+            assert!(getnetbyname(std::ptr::null()).is_null());
+            assert_eq!(WSAGetLastError(), WSAEFAULT);
+            assert_eq!(read_ansi_z(row.n_name, 32), "example");
         }
     }
 

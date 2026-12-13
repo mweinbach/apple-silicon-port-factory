@@ -1,5 +1,8 @@
 //! Unit tests for `mfplat.dll`.
 
+mod byte_stream_cases;
+mod attribute_reentry;
+
 use super::attributes::{attr_set_double, clear_propvariant_local};
 
 const MF_VIDEO_FORMAT_NV12: Guid = guid("3231564e-0000-0010-8000-00aa00389b71");
@@ -11,6 +14,7 @@ use crate::d3d11::types::{
 };
 use crate::misc::ole32::CoTaskMemFree;
 use crate::types::{E_INVALIDARG, FALSE, HANDLE, S_FALSE, TRUE};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 unsafe fn vslot<F: Copy>(obj: *mut c_void, idx: usize) -> F {
     let vt = std::ptr::read_unaligned(obj as *const *const usize);
@@ -128,6 +132,35 @@ fn memory_buffer_and_2d_buffer_roundtrip() {
 
         assert_eq!(com_call_release(buf2d), 1);
         assert_eq!(com_call_release(buf), 0);
+    }
+}
+
+#[test]
+fn service_interface_distinguishes_linear_memory_from_2d_allocations() {
+    use crate::misc::d3d9::IID_IDirect3DSurface9;
+    use crate::misc::mf::MFGetService;
+    use crate::types::{E_NOINTERFACE, E_NOTIMPL};
+    unsafe {
+        let mut buffer = std::ptr::null_mut();
+        let mut service = std::ptr::null_mut();
+        assert_eq!(MFCreateMemoryBuffer(64, &mut buffer), S_OK);
+        assert_eq!(com_call_qi(buffer, &IID_IMFGetService, &mut service), E_NOINTERFACE);
+        assert!(service.is_null());
+        assert_eq!(com_call_release(buffer), 0);
+
+        assert_eq!(MFCreate2DMediaBuffer(2, 3, MF_VIDEO_FORMAT_NV12.d1, FALSE, &mut buffer), S_OK);
+        assert_eq!(com_call_qi(buffer, &IID_IMFGetService, &mut service), S_OK);
+        let mut identity = std::ptr::null_mut();
+        assert_eq!(com_call_qi(service, &IID_IUnknown, &mut identity), S_OK);
+        assert_eq!(identity, buffer);
+        assert_eq!(com_call_release(identity), 2);
+        assert_eq!(
+            MFGetService(buffer, &MR_BUFFER_SERVICE, &IID_IDirect3DSurface9, &mut identity),
+            E_NOTIMPL
+        );
+        assert!(identity.is_null());
+        assert_eq!(com_call_release(service), 1);
+        assert_eq!(com_call_release(buffer), 0);
     }
 }
 
@@ -815,8 +848,24 @@ fn make_test_callback(
     (Box::into_raw(obj) as *mut c_void, calls)
 }
 
+struct StartedPlatform;
+
+impl StartedPlatform {
+    fn new() -> Self {
+        assert_eq!(unsafe { MFStartup(MF_VERSION, MFSTARTUP_FULL) }, S_OK);
+        Self
+    }
+}
+
+impl Drop for StartedPlatform {
+    fn drop(&mut self) {
+        unsafe { MFShutdown() };
+    }
+}
+
 #[test]
 fn media_event_and_event_queue_sync_async_and_shutdown() {
+    let _platform = StartedPlatform::new();
     unsafe {
         assert!(crate::lookup("mfplat.dll", "MFCreateMediaEvent").is_some());
         assert!(crate::lookup("mfplat.dll", "MFCreateEventQueue").is_some());
@@ -1084,6 +1133,7 @@ fn media_event_and_event_queue_sync_async_and_shutdown() {
 
 #[test]
 fn work_queue_put_work_item_and_custom_queue() {
+    let _platform = StartedPlatform::new();
     unsafe {
         let mut wq = 0u32;
         assert_eq!(MFAllocateWorkQueue(&mut wq), S_OK);
@@ -2764,6 +2814,45 @@ fn platform_time_heap_and_path_use_the_native_services() {
 }
 
 #[test]
+fn url_from_path_preserves_url_spelling_and_returns_owned_escaped_paths() {
+    use crate::types::{E_INVALIDARG, E_POINTER, S_FALSE};
+    unsafe {
+        let create: unsafe extern "win64" fn(*const u16, *mut *mut u16) -> HRESULT =
+            std::mem::transmute(crate::lookup("mfplat.dll", "MFCreateURLFromPath").unwrap());
+        let mut out = [0xcdu8; 10];
+        let ptr = out.as_mut_ptr().add(1).cast::<*mut u16>();
+        assert_eq!(create(std::ptr::null(), ptr), E_INVALIDARG);
+        assert_eq!(create(std::ptr::null(), std::ptr::null_mut()), E_POINTER);
+        for (path, expected, status) in [
+            (r"C:\music\a b%9.wav", "file:///C:/music/a%20b%259.wav", S_OK),
+            (r"\\server\share\clip.avi", "file://server/share/clip.avi", S_OK),
+            ("https://example.invalid/a b%20c", "https://example.invalid/a b%20c", S_FALSE),
+            ("file:///C:/a%20b", "file:///C:/a%20b", S_FALSE),
+        ] {
+            let mut input = vec![0xccu8];
+            for c in path.encode_utf16().chain([0]) {
+                input.extend_from_slice(&c.to_le_bytes());
+            }
+            let src = input.as_ptr().add(1).cast::<u16>();
+            assert_eq!(create(src, ptr), status);
+            let allocated = ptr.read_unaligned();
+            assert_ne!(allocated.cast_const(), src);
+            let value = crate::strings::wide_vec_unaligned(allocated);
+            assert_eq!(value, expected.encode_utf16().collect::<Vec<_>>());
+            CoTaskMemFree(allocated.cast());
+        }
+        let long = crate::strings::to_wide_z(&format!("C:\\{}", " ".repeat(780)));
+        assert_eq!(create(long.as_ptr(), ptr), S_OK);
+        let allocated = ptr.read_unaligned();
+        assert_eq!(crate::strings::wide_vec_unaligned(allocated).len(), "file:///C:/".len() + 3 * 780);
+        CoTaskMemFree(allocated.cast());
+        let too_long = crate::strings::to_wide_z(&"a".repeat(2085));
+        assert_eq!(create(too_long.as_ptr(), ptr), 0x8007_007au32 as HRESULT);
+        assert_eq!((out[0], out[9]), (0xcd, 0xcd));
+    }
+}
+
+#[test]
 fn platform_factories_return_the_requested_interfaces() {
     use crate::com::com_call_slot;
     use crate::types::E_POINTER;
@@ -2796,6 +2885,11 @@ fn platform_factories_return_the_requested_interfaces() {
         assert_eq!(MFCreateTrackedSample(ptr), S_OK);
         let tracked = ptr.read_unaligned();
         let mut sample = std::ptr::null_mut();
+        assert_eq!(
+            com_call_qi(tracked, &crate::misc::evr::IID_IMFDesiredSample, &mut sample),
+            crate::types::E_NOINTERFACE
+        );
+        assert!(sample.is_null());
         assert_eq!(com_call_qi(tracked, &IID_IMFSample, &mut sample), S_OK);
         assert_eq!(com_call_release(tracked), 1);
         count = u32::MAX;
@@ -3559,6 +3653,7 @@ fn wine12_platform_exports_are_resolvable() {
         "MFCreateCollection",
         "CreatePropertyStore",
         "MFCreatePathFromURL",
+        "MFCreateURLFromPath",
         "MFCreateTrackedSample",
         "MFLockDXGIDeviceManager",
         "MFUnlockDXGIDeviceManager",

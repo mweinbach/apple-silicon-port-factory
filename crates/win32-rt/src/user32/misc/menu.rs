@@ -7,10 +7,12 @@
 //! 1995, 2009 Alexandre Julliard. LGPL-2.1-or-later.
 
 use crate::types::*;
-use crate::user32::{e, set_error, window, ws};
+use crate::user32::{e, guest, set_error, window, ws};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
+
+pub(super) mod bar;
 
 const INVALID_MENU_HANDLE: u32 = 1401;
 const MENU_ITEM_NOT_FOUND: u32 = 1456;
@@ -96,7 +98,7 @@ struct Menu {
 
 #[derive(Default)]
 struct Registry {
-    menus: HashMap<usize, Menu>,
+    menus: crate::user32::meter::UserMap<usize, Menu>,
     attached: HashMap<usize, usize>,
     system: HashMap<usize, usize>,
 }
@@ -323,6 +325,15 @@ pub unsafe extern "win64" fn GetMenu(hwnd: HWND) -> usize {
 }
 
 pub unsafe extern "win64" fn SetMenu(hwnd: HWND, h: usize) -> BOOL {
+    if attach_menu(hwnd, h) == FALSE {
+        return FALSE;
+    }
+    DrawMenuBar(hwnd)
+}
+
+/// Creation attaches the menu before WM_NCCREATE. Recalculate the frame on
+/// subsequent SetMenu calls only, outside the menu registry lock.
+pub(crate) fn attach_menu(hwnd: HWND, h: usize) -> BOOL {
     let Some(win) = window::get(hwnd as usize) else {
         set_error(e::INVALID_WINDOW_HANDLE);
         return FALSE;
@@ -340,6 +351,12 @@ pub unsafe extern "win64" fn SetMenu(hwnd: HWND, h: usize) -> BOOL {
         return FALSE;
     }
     TRUE
+}
+
+// Wine's NtUserCallHwnd_GetWindowSysSubMenu only queries the existing
+// popup. The public GetSystemMenu entry point also creates it on demand.
+pub(crate) fn existing_system_menu(hwnd: HWND) -> usize {
+    registry().system.get(&(hwnd as usize)).copied().unwrap_or(0)
 }
 
 pub unsafe extern "win64" fn GetSystemMenu(hwnd: HWND, revert: BOOL) -> usize {
@@ -394,6 +411,11 @@ pub unsafe extern "win64" fn DrawMenuBar(hwnd: HWND) -> BOOL {
         set_error(e::INVALID_WINDOW_HANDLE);
         return FALSE;
     }
+    let flags = window::SWP_NOMOVE | window::SWP_NOSIZE | window::SWP_NOZORDER
+        | window::SWP_NOACTIVATE | window::SWP_FRAMECHANGED;
+    if window::SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, 0, 0, flags) == FALSE {
+        return FALSE;
+    }
     window::InvalidateRect(hwnd, std::ptr::null(), TRUE)
 }
 
@@ -434,15 +456,19 @@ pub unsafe extern "win64" fn GetMenuState(h: usize, id: u32, flags: u32) -> u32 
     })
 }
 
-unsafe fn caption(text: *const u8, wide: bool) -> Option<Vec<u16>> {
+/// A null pointer requests a separator, but an unreadable caption must
+/// leave the menu unchanged. Capture strings before taking the menu lock.
+unsafe fn caption(text: *const u8, wide: bool) -> Result<Option<Vec<u16>>, ()> {
     if text.is_null() {
-        return None;
+        return Ok(None);
     }
-    Some(if wide {
-        crate::strings::wide_vec_unaligned(text.cast())
+    const MAX_UNITS: usize = 1 << 20;
+    let captured = if wide {
+        guest::wide_units(text.cast(), MAX_UNITS)
     } else {
-        crate::strings::from_ansi(text).encode_utf16().collect()
-    })
+        guest::text(text, true, MAX_UNITS).map(|s| s.encode_utf16().collect())
+    };
+    captured.map(Some).ok_or_else(|| set_error(e::NOACCESS))
 }
 
 unsafe fn legacy(
@@ -461,7 +487,10 @@ unsafe fn legacy(
     };
     if flags & (BITMAP | OWNERDRAW | SEPARATOR) == 0 {
         mask |= MIIM_STRING | MIIM_BITMAP;
-        item.text = caption(text, wide);
+        let Ok(label) = caption(text, wide) else {
+            return FALSE;
+        };
+        item.text = label;
         if let Some(s) = &mut item.text {
             if s.first() == Some(&8) {
                 flags |= RIGHTJUSTIFY;
@@ -751,18 +780,35 @@ unsafe fn write<T>(p: *mut u8, offset: usize, v: T) {
     p.add(offset).cast::<T>().write_unaligned(v);
 }
 
-unsafe fn item_header(info: *const u8) -> Option<(u32, u32)> {
-    if !info.is_null() {
-        let size = read::<u32>(info, 0);
-        if size == 80 || size == 72 {
-            let mask = read::<u32>(info, 4);
-            if mask & MIIM_TYPE == 0 || mask & (MIIM_FTYPE | MIIM_BITMAP | MIIM_STRING) == 0 {
-                return Some((size, mask));
-            }
-        }
+unsafe fn menu_struct_size(info: *const u8, sizes: &[u32], output: bool) -> Option<u32> {
+    if info.is_null() {
+        set_error(e::INVALID_PARAMETER);
+        return None;
     }
-    set_error(e::INVALID_PARAMETER);
-    None
+    if !guest::valid(info as usize, 4, false) {
+        set_error(e::NOACCESS);
+        return None;
+    }
+    let size = read::<u32>(info, 0);
+    if !sizes.contains(&size) {
+        set_error(e::INVALID_PARAMETER);
+        return None;
+    }
+    if !guest::valid(info as usize, size as usize, output) {
+        set_error(e::NOACCESS);
+        return None;
+    }
+    Some(size)
+}
+
+unsafe fn item_header(info: *const u8, output: bool) -> Option<(u32, u32)> {
+    let size = menu_struct_size(info, &[72, 80], output)?;
+    let mask = read::<u32>(info, 4);
+    if mask & MIIM_TYPE != 0 && mask & (MIIM_FTYPE | MIIM_BITMAP | MIIM_STRING) != 0 {
+        set_error(e::INVALID_PARAMETER);
+        return None;
+    }
+    Some((size, mask))
 }
 
 unsafe fn set_item(
@@ -773,7 +819,7 @@ unsafe fn set_item(
     wide: bool,
     insert: bool,
 ) -> BOOL {
-    let Some((size, mut mask)) = item_header(info) else {
+    let Some((size, mut mask)) = item_header(info, false) else {
         return FALSE;
     };
     let mut item = Item::default();
@@ -817,7 +863,10 @@ unsafe fn set_item(
         }
     }
     if mask & MIIM_STRING != 0 {
-        item.text = caption(read(info, 56), wide);
+        let Ok(label) = caption(read(info, 56), wide) else {
+            return FALSE;
+        };
+        item.text = label;
     }
     registry().change(h, id, by_pos != 0, insert, mask, item)
 }
@@ -855,47 +904,72 @@ pub unsafe extern "win64" fn SetMenuItemInfoA(
     set_item(h, id, by_pos, info, false, false)
 }
 
-unsafe fn copy_caption(text: &[u16], out: *mut u8, count: usize, wide: bool) -> u32 {
-    if wide {
-        if out.is_null() || count == 0 {
-            return text.len() as u32;
-        }
-        let n = text.len().min(count - 1);
-        std::ptr::copy_nonoverlapping(text.as_ptr().cast::<u8>(), out, n * 2);
-        write(out, n * 2, 0u16);
-        n as u32
-    } else {
-        let utf8 = String::from_utf16_lossy(text);
-        if out.is_null() || count == 0 {
-            return utf8.len() as u32;
-        }
-        let mut n = utf8.len().min(count - 1);
-        while !utf8.is_char_boundary(n) {
-            n -= 1;
-        }
-        std::ptr::copy_nonoverlapping(utf8.as_ptr(), out, n);
-        write(out, n, 0u8);
-        n as u32
+/// Respect the caller's capacity but probe only the bytes actually written,
+/// including the terminator. A null buffer or zero capacity is a size query.
+unsafe fn copy_caption(text: &[u16], out: *mut u8, count: usize, wide: bool) -> Option<u32> {
+    if !wide {
+        return copy_ansi_caption(&String::from_utf16_lossy(text), out, count);
     }
+    if out.is_null() || count == 0 {
+        return Some(text.len() as u32);
+    }
+    let n = text.len().min(count - 1);
+    if !guest::valid(out as usize, (n + 1) * 2, true) {
+        set_error(e::NOACCESS);
+        return None;
+    }
+    std::ptr::copy_nonoverlapping(text.as_ptr().cast::<u8>(), out, n * 2);
+    write(out, n * 2, 0u16);
+    Some(n as u32)
+}
+
+unsafe fn copy_ansi_caption(utf8: &str, out: *mut u8, count: usize) -> Option<u32> {
+    if out.is_null() || count == 0 {
+        return Some(utf8.len() as u32);
+    }
+    let mut n = utf8.len().min(count - 1);
+    while !utf8.is_char_boundary(n) {
+        n -= 1;
+    }
+    if !guest::valid(out as usize, n + 1, true) {
+        set_error(e::NOACCESS);
+        return None;
+    }
+    std::ptr::copy_nonoverlapping(utf8.as_ptr(), out, n);
+    write(out, n, 0u8);
+    Some(n as u32)
 }
 
 unsafe fn get_item(h: usize, id: u32, by_pos: BOOL, info: *mut u8, wide: bool) -> BOOL {
-    let Some((size, mask)) = item_header(info) else {
+    let Some((size, mask)) = item_header(info, true) else {
         return FALSE;
     };
-    let r = registry();
-    let Some(item) = r.item(h, id, by_pos != 0) else {
+    let Some(item) = registry().item(h, id, by_pos != 0).cloned() else {
         set_error(MENU_ITEM_NOT_FOUND);
         return FALSE;
     };
-    let mut get_text = mask & MIIM_STRING != 0;
+    let mut kind = item.kind;
+    if item.bitmap != 0 && !(-1..12).contains(&(item.bitmap as isize)) {
+        kind |= BITMAP;
+    }
+    // Delay all descriptor writes until a nested output buffer is validated.
+    let special = kind & (BITMAP | OWNERDRAW | SEPARATOR) != 0;
+    if mask & MIIM_STRING != 0 || (mask & MIIM_TYPE != 0 && !special) {
+        let out = read::<*mut u8>(info, 56);
+        let count = if out.is_null() {
+            0
+        } else {
+            read::<u32>(info, 64) as usize
+        };
+        let Some(n) = copy_caption(item.text.as_deref().unwrap_or_default(), out, count, wide)
+        else {
+            return FALSE;
+        };
+        write(info, 64, n);
+    }
     if mask & MIIM_TYPE != 0 {
-        let mut kind = item.kind;
-        if item.bitmap != 0 && !(-1..12).contains(&(item.bitmap as isize)) {
-            kind |= BITMAP;
-        }
         write(info, 8, kind);
-        if kind & (BITMAP | OWNERDRAW | SEPARATOR) != 0 {
+        if special {
             write(
                 info,
                 56,
@@ -906,19 +980,7 @@ unsafe fn get_item(h: usize, id: u32, by_pos: BOOL, info: *mut u8, wide: bool) -
                 },
             );
             write(info, 64, 0u32);
-        } else {
-            get_text = true;
         }
-    }
-    if get_text {
-        let out = read::<*mut u8>(info, 56);
-        let count = if out.is_null() {
-            0
-        } else {
-            read::<u32>(info, 64) as usize
-        };
-        let n = copy_caption(item.text.as_deref().unwrap_or_default(), out, count, wide);
-        write(info, 64, n);
     }
     if mask & MIIM_FTYPE != 0 {
         write(info, 8, item.kind);
@@ -969,8 +1031,7 @@ pub unsafe extern "win64" fn GetMenuItemInfoA(
 }
 
 unsafe fn get_string(h: usize, id: u32, out: *mut u8, count: i32, flags: u32, wide: bool) -> i32 {
-    let r = registry();
-    let Some(item) = r.item(h, id, flags & BY_POSITION != 0) else {
+    let Some(item) = registry().item(h, id, flags & BY_POSITION != 0).cloned() else {
         set_error(MENU_ITEM_NOT_FOUND);
         return 0;
     };
@@ -979,7 +1040,8 @@ unsafe fn get_string(h: usize, id: u32, out: *mut u8, count: i32, flags: u32, wi
         out,
         count.max(0) as usize,
         wide,
-    ) as i32
+    )
+    .unwrap_or(0) as i32
 }
 
 pub unsafe extern "win64" fn GetMenuStringW(
@@ -1003,15 +1065,14 @@ pub unsafe extern "win64" fn GetMenuStringA(
 
 // MENUINFO has a four-byte hole between dwContextHelpID and dwMenuData.
 pub unsafe extern "win64" fn GetMenuInfo(h: usize, p: *mut u8) -> BOOL {
+    if menu_struct_size(p, &[40], true).is_none() {
+        return FALSE;
+    }
     let r = registry();
     let Some(menu) = r.menus.get(&h) else {
         set_error(e::INVALID_PARAMETER);
         return FALSE;
     };
-    if p.is_null() || read::<u32>(p, 0) != 40 {
-        set_error(e::INVALID_PARAMETER);
-        return FALSE;
-    }
     let mask = read::<u32>(p, 4);
     if mask & 1 != 0 {
         write(p, 12, menu.max_height);
@@ -1032,8 +1093,7 @@ pub unsafe extern "win64" fn GetMenuInfo(h: usize, p: *mut u8) -> BOOL {
 }
 
 pub unsafe extern "win64" fn SetMenuInfo(h: usize, p: *const u8) -> BOOL {
-    if p.is_null() || read::<u32>(p, 0) != 40 {
-        set_error(e::INVALID_PARAMETER);
+    if menu_struct_size(p, &[40], false).is_none() {
         return FALSE;
     }
     let mut r = registry();
@@ -1259,6 +1319,71 @@ pub(super) fn accelerator_target(h: usize, cmd: u32) -> Option<(usize, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn captions_validate_nested_spans_before_changing_menu_or_info() {
+        use crate::misc::win32u::NtUserThunkedMenuItemInfo;
+
+        unsafe {
+            let menu = CreateMenu();
+            let bad = 1usize as *mut u8;
+            assert_eq!(AppendMenuA(menu, 0, 1, bad), FALSE);
+            assert_eq!(crate::teb::last_error(), e::NOACCESS);
+            assert_eq!(AppendMenuW(menu, 0, 2, bad.cast()), FALSE);
+            assert_eq!(GetMenuItemCount(menu), 0);
+            assert_eq!(AppendMenuA(menu, OWNERDRAW, 3, bad), TRUE);
+            assert_eq!(AppendMenuA(menu, 0, 4, b"Open\0".as_ptr()), TRUE);
+            assert_eq!(ModifyMenuW(menu, 4, 0, 5, bad.cast()), FALSE);
+            assert_eq!(GetMenuItemID(menu, 1), 4);
+            assert_eq!(GetMenuInfo(menu, bad), FALSE);
+            assert_eq!(SetMenuInfo(menu, bad), FALSE);
+            assert_eq!(InsertMenuItemA(menu, 0, TRUE, bad), FALSE);
+            assert_eq!(GetMenuItemInfoW(menu, 0, TRUE, bad), FALSE);
+            assert_eq!(GetMenuStringA(menu, 4, bad, 5, 0), 0);
+            assert_eq!(GetMenuStringA(menu, 4, bad, 0, 0), 4);
+            assert_eq!(GetMenuStringW(menu, 4, bad.cast(), 5, 0), 0);
+
+            let mut raw = [0x5au8; 82];
+            let info = raw.as_mut_ptr().add(1);
+            write(info, 0, 80u32);
+            write(info, 4, MIIM_TYPE | MIIM_ID);
+            write(info, 8, 0u32);
+            write(info, 56, bad);
+            write(info, 64, 5u32);
+            let expected = raw;
+            for method in [0, 1, 5, 6] {
+                assert_eq!(
+                    NtUserThunkedMenuItemInfo(menu, 4, 0, method, info, std::ptr::null()),
+                    0
+                );
+                assert_eq!(crate::teb::last_error(), e::NOACCESS);
+                assert_eq!(raw, expected);
+                assert_eq!(
+                    NtUserThunkedMenuItemInfo(menu, 4, 0, method, bad, std::ptr::null()),
+                    0
+                );
+            }
+            assert_eq!(
+                NtUserThunkedMenuItemInfo(menu, 4, 0, 2, bad, std::ptr::null()),
+                0
+            );
+
+            // Even a mapped allocation cannot supply missing terminators.
+            let short = crate::heap::alloc(4, false).cast::<u8>();
+            assert!(!short.is_null());
+            short.cast::<u32>().write_unaligned(0x0042_0041);
+            assert_eq!(AppendMenuW(menu, 0, 7, short.cast()), FALSE);
+            assert_eq!(GetMenuStringW(menu, 4, short.cast(), 5, 0), 0);
+            assert_eq!(short.cast::<u32>().read_unaligned(), 0x0042_0041);
+            assert_eq!(GetMenuStringW(menu, 4, short.cast(), 2, 0), 1);
+            assert_eq!(short.cast::<u32>().read_unaligned(), b'O' as u32);
+            short.cast::<u32>().write_unaligned(80);
+            assert_eq!(GetMenuItemInfoW(menu, 4, FALSE, short), FALSE);
+            assert!(crate::heap::free(short.cast()));
+            assert_eq!(GetMenuItemCount(menu), 2);
+            assert_eq!(DestroyMenu(menu), TRUE);
+        }
+    }
 
     #[test]
     fn menu_ownership_lookup_state_and_defaults() {
