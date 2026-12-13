@@ -146,3 +146,84 @@ fragment Outputs predict(Clip e [[stage_in]], constant uint *cfg [[buffer(0)]]) 
         return {flagged, flagged, flagged, flagged, flagged};
     return shade(e, cfg);
 }
+
+// The two visible layers overlap on the left quarter. Two more layers
+// cover the entire scissor one binary32 step above and below 0.5. A
+// widened comparison, wrong draw order or missing layer changes color.
+[[mesh]] void mask_layers(LayerMesh out, uint3 group [[threadgroup_position_in_grid]],
+                          uint lane [[thread_index_in_threadgroup]]) {
+    if (lane != 0)
+        return;
+    uint k = group.x;
+    float right = k == 0u ? 0.0f : k == 3u ? -0.5f : 1.0f;
+    float z = as_type<float>(k == 1u ? 0x3effffffu : k == 2u ? 0x3f000001u : 0x3f000000u);
+    out.set_vertex(0, Clip{float4(-1, -1, z, 1), k});
+    out.set_vertex(1, Clip{float4(-1, 1, z, 1), k});
+    out.set_vertex(2, Clip{float4(right, -1, z, 1), k});
+    out.set_vertex(3, Clip{float4(right, 1, z, 1), k});
+    out.set_index(0, 0);
+    out.set_index(1, 1);
+    out.set_index(2, 2);
+    out.set_index(3, 2);
+    out.set_index(4, 1);
+    out.set_index(5, 3);
+    out.set_primitive_count(2);
+}
+
+// Roles 0, 1 and 2 use the same PSO, geometry and late equality test.
+// The witness replaces just the first scratch attachment. Positive
+// writes accumulate across all primitives because they store one.
+fragment Outputs visibility(Clip e [[stage_in]], constant uint4 &cfg [[buffer(0)]],
+                            texture2d<float, access::read> mask [[texture(0)]]) {
+    uint mode = cfg.x;
+    if (cfg.w == 1u) {
+        bool hole = (mode == 11u && e.position.x < 8.0f) || mode == 12u || mode == 14u;
+        float4 value(hole ? 0.0f : 1.0f);
+        return {value, value, value, value, value};
+    }
+    if (cfg.w == 2u && all(cfg.yz == uint2(mask.get_width(), mask.get_height()))) {
+        bool inside = all((e.position.xy >= 0.0f) & (e.position.xy < float2(cfg.yz)));
+        uint2 p = uint2(select(float2(0.0f), e.position.xy, inside));
+        bool empty = inside & all(mask.read(p) == 0.0f);
+        if (!quad_any(!quad_is_helper_thread() & !empty))
+            return {flagged, flagged, flagged, flagged, flagged};
+    }
+    // A neighboring center differs by half a cycle, including at
+    // primitive and scissor edges where a helper may supply it.
+    float2 stripe = fract(e.position.xy * 0.5f);
+    float2 delta = abs(float2(dfdx(stripe.x), dfdy(stripe.y)));
+    if (any(delta != 0.5f))
+        return {};
+    float4 a(1, 0, 0, 1), b(0, 1, 0, 1), c(0, 0, 1, 1), d(0, 1, 1, 0), f(1, 1, 0, 0);
+    if (e.layer == 0u)
+        return {a, b, c, d, f};
+    if (e.layer == 3u)
+        return {mode == 16u ? flagged : b, d, f, c, a};
+    return {f, f, f, f, f};
+}
+
+// Read each physical sample. A resolve would hide disagreement between
+// samples and could give a different depth depending on resolve policy.
+inline uint packed_sample(float4 value) {
+    if (any((value != 0.0f) & (value != 1.0f)))
+        return 0xbad00001u;
+    uint4 v = uint4(value * 255.0f);
+    return v.x | (v.y << 8) | (v.z << 16) | (v.w << 24);
+}
+kernel void read_samples(texture2d_ms<float> a [[texture(0)]],
+                         texture2d_ms<float> b [[texture(1)]],
+                         texture2d_ms<float> c [[texture(2)]],
+                         texture2d_ms<float> d [[texture(3)]],
+                         texture2d_ms<float> e [[texture(4)]],
+                         depth2d_ms<float> depth [[texture(5)]],
+                         device uint *out [[buffer(0)]], uint2 p [[thread_position_in_grid]]) {
+    for (uint k = 0; k < a.get_num_samples(); ++k) {
+        uint index = ((p.y * a.get_width() + p.x) * a.get_num_samples() + k) * 6;
+        out[index] = packed_sample(a.read(p, k));
+        out[index + 1] = packed_sample(b.read(p, k));
+        out[index + 2] = packed_sample(c.read(p, k));
+        out[index + 3] = packed_sample(d.read(p, k));
+        out[index + 4] = packed_sample(e.read(p, k));
+        out[index + 5] = as_type<uint>(depth.read(p, k));
+    }
+}

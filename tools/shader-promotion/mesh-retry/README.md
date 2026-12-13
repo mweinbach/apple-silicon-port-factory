@@ -1,4 +1,4 @@
-# Testing a late depth prediction on five color targets
+# Testing late depth predictions and hardware visibility on five color targets
 
 This standalone Metal 4 experiment checks a proposed recovery path for
 a fragment shader that predicts which quads will lose a **read-only**
@@ -20,7 +20,7 @@ It checks the pipeline validation state and both validation logs. It
 retains the executable, AIR, library, sources, readback summaries and
 SHA-256 manifests in the output directory. No game assets are required.
 
-## What the test measures
+## Late depth prediction
 
 The mesh stage draws three layers. The middle layer fails equality. The
 last layer covers half the target and can replace the first writer.
@@ -64,6 +64,40 @@ must repeat the original draw. There must be 24 actual repairs. The
 12 discard controls are expected failures of recovery. The test
 requires the error to remain observable in every one of them.
 
+## Hardware visibility
+
+The same script runs a second experiment with `--visibility`. An extra
+draw uses the same mesh pipeline, scissor, sample count and read-only
+D32 equality test as the full draw. Every surviving fragment writes
+one. Repeated opaque writes accumulate the union without atomics. The
+consumer reads the first scratch target. It can return the marker
+only when an entire quad lacks a potentially visible non-helper lane.
+All lanes of a retained quad continue through the derivative check
+and the ordinary late depth test. The CPU checks the union as well as
+the three color and depth snapshots.
+
+Two layers overlap at 0.5. Two full layers differ from it by exactly
+one representable float step in either direction. The test checks
+scissored edges, primitive boundaries and odd heights. A half-period
+stripe requires well-defined neighboring differences on both axes.
+The test requires the following outcomes at all 12 extents.
+
+| Mode | Visibility input | Required outcome |
+|---:|---|---|
+| 10 | Exact union | Suppress the repeat. |
+| 11 | Missing strip | Restore all lost writers. |
+| 12 | Empty mask | Restore all lost writers. |
+| 13 | Last scan tile missing | Repeat. |
+| 14 | Empty mask with a stale width | Shade normally and suppress the repeat. |
+| 15 | Overestimate | Shade normally and suppress the repeat. |
+| 16 | Real foreground color equal to the marker | Repeat. |
+| 17 | Entire scan missing | Repeat. |
+
+Each validation setting must finish with 96 exact cases, 36 suppressed
+repeats, 60 repeats and 24 actual repairs. A separate 4× MSAA control
+must decline the single-sample optimization and check every sample
+of all six attachments before any resolve.
+
 ## Scope
 
 This check assumes single sampling, complete opaque writes to every
@@ -72,7 +106,7 @@ identical rasterization. Repeating a draw cannot undo a previous
 write to a buffer, a query, a blend accumulator or a pixel that the
 original would discard. Never use the result to justify those cases.
 
-The fixture does not prove derivative equivalence, descriptor
+The stripe check does not prove general derivative equivalence, descriptor
 coverage, full-scene safety or a speedup. A compiler experiment with
 real inputs still has to retain whole quads, validate all possible
 resource accesses, compare every original attachment and account for
