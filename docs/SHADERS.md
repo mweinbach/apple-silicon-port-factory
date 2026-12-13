@@ -194,6 +194,10 @@ and use archive-only replay to verify execution on the destination.
 
 ## 4. Benchmark Validation (Alan Wake 2 Corpus)
 
+The [lighting compute study](COMPUTE_FILTERS.md) reproduces control-flow
+counts for original compute recipes. It distinguishes exact hardware texel
+reads from linear filtering and compares native and recorded readbacks.
+
 The [fragment performance study](FRAGMENT_PERFORMANCE.md) traces two
 original mesh pipelines from DXIL through AIR and M3 Ultra readbacks.
 It separates entry and module branch counts, paired draw timings,

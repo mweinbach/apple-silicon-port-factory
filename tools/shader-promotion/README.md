@@ -83,6 +83,13 @@ Use the trial only in the isolated B process. Unfiltered `prefer-native` can
 change more recipes and cannot serve as B. Rebuild and start a new study if
 a producer, layout, target or decision changes.
 
+## Compare compute filters
+
+The [offline compute example](../../docs/COMPUTE_FILTERS.md) rebuilds a
+compute recipe with pinned pass lists. It checks the original blob hashes
+and the translation contract before writing MSL, a library and a report.
+Use its AIR counts to identify changes to measure on the target device.
+
 ## Check fragment draws
 
 The [physical draw verifier](FRAGMENT_DRAWS.md) checks the route, pixels
