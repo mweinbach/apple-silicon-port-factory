@@ -22,6 +22,7 @@ mod mip_projection;
 mod precision;
 mod raster_order;
 mod sample_join;
+mod sample_priority;
 mod sample_run;
 mod shared_vectors;
 mod shared_zero;

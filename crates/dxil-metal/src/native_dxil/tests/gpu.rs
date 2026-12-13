@@ -27,6 +27,7 @@ mod descriptors;
 mod memory_cases;
 mod precision;
 mod sample_join;
+mod sample_priority;
 mod sample_run;
 mod shared_vectors;
 mod shared_zero;

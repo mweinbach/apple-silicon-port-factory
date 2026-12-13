@@ -253,6 +253,8 @@ pub struct Passes {
     pub volume_weights: bool,
     /// Share explicit sampling code on mutually exclusive table edges.
     pub sample_join: bool,
+    /// Select the first matching arm of eligible ordered SampleLevel joins.
+    pub sample_priority: bool,
     /// Share identical coordinate work in consecutive fixed volume samples.
     pub sample_runs: bool,
     /// Outline repeated guarded 2D level-zero samples in compute.
@@ -389,6 +391,7 @@ impl Passes {
         fixed_axis: false,
         volume_weights: false,
         sample_join: false,
+        sample_priority: false,
         sample_runs: false,
         share_zero_lod: false,
         level_calls: false,
@@ -520,6 +523,7 @@ impl Default for Passes {
             fixed_axis: cfg!(feature = "experimental-fixed-axis"),
             volume_weights: cfg!(feature = "experimental-volume-weights"),
             sample_join: cfg!(feature = "experimental-sample-join"),
+            sample_priority: cfg!(feature = "experimental-sample-priority"),
             sample_runs: cfg!(feature = "experimental-sample-runs"),
             share_zero_lod: cfg!(feature = "experimental-shared-zero-lod"),
             level_calls: cfg!(feature = "experimental-compute-level-calls"),

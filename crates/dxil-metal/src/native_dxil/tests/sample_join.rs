@@ -83,7 +83,7 @@ fn planned(mut edit: impl FnMut(&mut ir::Shader, &mut bindings::Plan, usize, usi
         .unwrap();
     edit(&mut ir, &mut plan, b, n);
     let mut changes = Vec::new();
-    emit::SampleJoins::derive(&ir, &plan, &mut changes);
+    emit::SampleJoins::derive(&ir, &plan, &mut changes, false);
     changes.len()
 }
 

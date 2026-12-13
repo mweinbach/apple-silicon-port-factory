@@ -540,7 +540,12 @@ fn plan_emission(
             ir.sample_runs = emit::SampleRuns::derive(ir, plan, optimizations);
         }
         if passes.sample_join {
-            ir.sample_joins = emit::SampleJoins::derive(ir, plan, optimizations);
+            ir.sample_joins = emit::SampleJoins::derive(
+                ir,
+                plan,
+                optimizations,
+                passes.sample_priority && passes.branch_regions,
+            );
         }
         if passes.share_zero_lod {
             optimize::share_zero_lod(ir, plan, optimizations);

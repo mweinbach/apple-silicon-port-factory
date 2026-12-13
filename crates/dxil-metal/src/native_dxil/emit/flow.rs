@@ -422,6 +422,20 @@ impl<'a> Regions<'a> {
             return None;
         }
         indented(&mut self.text, &self.blocks[b], depth);
+        if let Some(p) = self.ir.sample_joins.priorities.get(&b).filter(|p| {
+            !self.single_step
+                && self.latch.is_none()
+                && self.joins[b] == Some(p.to)
+                && p.members().all(|n| self.ir.null_regions.get(n).is_none())
+        }) {
+            for n in p.members().skip(1) {
+                if !self.emitted.insert(n) {
+                    return None;
+                }
+            }
+            p.select(&mut self.text, self.ir, self.blocks, depth).ok()?;
+            return Some(p.to);
+        }
         if let Some(members) = self.ir.null_regions.scheduled(b) {
             // The scheduled head includes both arms and their internal
             // join. Retain the ordinary loop accounting and null exit.

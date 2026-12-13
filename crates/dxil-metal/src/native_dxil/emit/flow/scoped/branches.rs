@@ -165,6 +165,24 @@ impl Schedule<'_> {
                 skip = skip.max(self.region(out, i, next, depth + 2, true, 0)?);
                 indented(out, &format!("}} while (block_id == {b}u);"), depth + 1);
             } else {
+                // Keep the outer guard, including on a bypass. The entire
+                // interval has just one way out and no interior entry.
+                if let Some((p, n)) = self.ir.sample_joins.priorities.get(&b).and_then(|p| {
+                    let n = p.span(&self.order[i..])?;
+                    (self.defaults.is_none()
+                        && i + n <= upper
+                        && self.loop_end[i + 1..i + n].iter().all(Option::is_none)
+                        && p.members().all(|m| self.ir.null_regions.get(m).is_none()))
+                    .then_some((p, n))
+                }) {
+                    indented(out, &self.blocks[b], depth + 1);
+                    p.select(out, self.ir, self.blocks, depth + 1)?;
+                    indented(out, &format!("block_id = {}u;", p.to), depth + 1);
+                    i += n;
+                    skip = skip.max(i);
+                    indented(out, "}", depth);
+                    continue;
+                }
                 // A single incoming arm is also the unique entry for
                 // everything up to the next pending forward destination.
                 // The enclosing limit keeps exits and latches outside.

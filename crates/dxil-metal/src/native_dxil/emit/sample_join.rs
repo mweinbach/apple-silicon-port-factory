@@ -10,12 +10,15 @@ use super::{
 use crate::native_dxil::{ir::*, texture, Optimization};
 use std::{collections::BTreeMap, fmt::Write};
 
+mod priority;
+
 #[derive(Debug, Default)]
 pub(in crate::native_dxil) struct SampleJoins {
     // An arm has a single unconditional successor. A join has at least
     // two participating arms, and possibly ordinary incoming edges.
     arms: BTreeMap<usize, u32>,
     representative: BTreeMap<usize, usize>,
+    pub(super) priorities: BTreeMap<usize, priority::Priority>,
 }
 
 struct Arm<'a> {
@@ -77,6 +80,7 @@ impl SampleJoins {
         ir: &Shader,
         plan: &Plan,
         changes: &mut Vec<Optimization>,
+        priority: bool,
     ) -> Self {
         let mut result = Self::default();
         // An ordinary group barrier remains at the same point in the
@@ -129,6 +133,9 @@ impl SampleJoins {
                     ),
                 });
             }
+        }
+        if priority {
+            result.prioritize(ir, &uses, changes);
         }
         result
     }
