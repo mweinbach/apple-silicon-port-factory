@@ -17,6 +17,9 @@ impl Tr<'_> {
         let Some((index, wide)) = countdown(&self.ops[end]) else {
             return;
         };
+        if self.batch_atomics(end, index, wide) {
+            return;
+        }
         if self.batch_integer(end, index, wide) {
             return;
         }

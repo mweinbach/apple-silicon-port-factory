@@ -1,5 +1,6 @@
 //! Block translator core (`Tr`), flag/liveness state, memory access emission, and inline host calls.
 
+mod atomics;
 mod integer;
 mod packed_fp;
 mod packed_power;
