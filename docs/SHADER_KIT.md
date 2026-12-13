@@ -592,6 +592,11 @@ before exporting a package. Keep device archives local to the GPU and OS.
 
 ## Optimize a pass
 
+For native DXIL compute, start with the [pass-specific checks](design/NATIVE_COMPUTE_PASSES.md).
+They cover the width contract, exit snapshots, structured reads and
+packed filters. Keep the chosen features and compiler identity with each
+result.
+
 1. **Record a baseline.** Exercise a representative scene on the compatibility
    path. Save the standalone request manifest, the portable pipeline manifest
    and the frame breakdown together. Use [frame-report](FRAME_RECIPE_REPORT.md)

@@ -1370,6 +1370,37 @@ The packed cube tests distinguish two uses of the texture unit.
 
 No default or whole-frame speed claim follows from these tests.
 
+#### What changed when we shared the loop exits
+
+A second build of the direct-lighting kernel used Metal 4.1 and
+`metalfe-32023.928.1`. The native baseline here already uses checked
+32-lane specialization, branch regions, grouped table reads, packed
+cube rows and checked arithmetic. The second native row changes only
+`experimental-carried-exits`. Compare those two rows to isolate it.
+The earlier build above used a different toolchain and feature set.
+
+| Direct lighting | AIR operations | All `br` | Conditional `br` | `select` | PHIs | Peak live words | M3 Ultra code bytes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Recorded | 4,325 | 272 | 124 | 18 | 160 | 157 | 22,186 |
+| Native with checked width | 7,377 | 404 | 187 | 273 | 435 | 175 | 99,726 |
+| Same build with shared exit snapshots | 7,310 | 402 | 187 | 247 | 396 | 169 | 98,068 |
+
+The [liveness tool](../../tools/shader-promotion/air_liveness.py) counts
+the entry's live 32-bit words. Peak live SSA values fell from 149 to 143.
+Physical register allocation and occupancy remain unmeasured. Code bytes
+cover the compute text section of the device archive, including helpers.
+The two native cases each have 282 load instructions, 25 texture read
+sites, 11 sample sites across all texture types and two texture writes.
+
+On the M3 Ultra all 15 variants matched the native control
+across 208,679,032 bytes with validation off and again with validation
+on. The native control still differed from the capture in 2,823,399
+bytes. Replaying the recorded library itself differed in zero bytes
+without validation and 186 with validation. Keep those comparisons
+separate. No timing from the older build applies to this experiment.
+See [compute experiments](NATIVE_COMPUTE_PASSES.md) for the conditions
+that allow the compiler to share an exit.
+
 ## Vulkan
 
 Use the [public inventory and commands](../../crates/dxil-metal/examples/vulkan-coverage/README.md#reproduce-the-public-inventory).
