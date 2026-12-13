@@ -602,6 +602,8 @@ pub(super) struct Plan {
     pub rgb_words: bool,
     pub rgb_split: bool,
     pub cube_centers: bool,
+    /// Fixed compute SampleLevel sites eligible for a live metadata check.
+    pub live_samplers: std::collections::BTreeSet<super::ir::Id>,
     /// Use two unsigned words for signed planar and cube sums.
     pub plane_words: bool,
     /// Round packed spatial coordinates with one fused operation on bounded axes.
@@ -715,6 +717,7 @@ impl Plan {
             rgb_words: false,
             rgb_split: false,
             cube_centers: false,
+            live_samplers: Default::default(),
             plane_words: false,
             fixed_axis: false,
             native_saturates: None,

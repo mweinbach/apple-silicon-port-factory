@@ -297,9 +297,30 @@ inline uint pf_read_limits(uint word) {
 template<class Fetch, class Empty>
 inline float4 pf_packed_filter(ulong spatial, uint word, uint image, float last,
                                float floor_lod, float lod, bool has_min, float minimum,
+#if defined(PF_LIVE_SAMPLER)
+                               Fetch fetch, Empty empty, bool live = false) {
+    bool linear;
+    float l;
+    uint mode;
+    // The input already includes the sampler bias. A compact linear mip
+    // range starting at zero can intersect the view before clamping the
+    // request. A [0, 0] nearest interval also has no fractional part.
+    // Preserve pf_min's choice of the upper endpoint for a NaN request.
+    if (live && !has_min && as_type<uint>(floor_lod) == 0u &&
+        (image & 255u) == 26u && (uint(spatial) & 3u) == 1u &&
+        ((word & 0xff000fffu) == 0xa1000000u || word == 0xa3000000u)) {
+        float upper = min(last, float((word >> 12) & 4095u) / 64.0f);
+        l = pf_max(0.0f, pf_min(upper, lod));
+        mode = 0xa1u;
+        linear = true;
+    } else {
+    bool exact = (word >> 24) == 0x4eu;
+    mode = exact ? ((word >> 16) & 255u) : word >> 24;
+#else
                                Fetch fetch, Empty empty) {
     bool exact = (word >> 24) == 0x4eu;
     uint mode = exact ? ((word >> 16) & 255u) : word >> 24;
+#endif
     float lo = exact ? as_type<float>(uint(spatial >> 16)) : float(word & 4095u) / 64.0f;
     float hi = exact ? as_type<float>((word << 16) | uint(spatial >> 48))
                      : float((word >> 12) & 4095u) / 64.0f;
@@ -310,9 +331,16 @@ inline float4 pf_packed_filter(ulong spatial, uint word, uint image, float last,
     }
     float clamped = pf_max(lo, pf_min(hi, lod));
     uint filter = uint(spatial) & 3u;
+#if defined(PF_LIVE_SAMPLER)
+    linear = filter == 1u || filter == (clamped <= 0.0f ? 2u : 3u);
+    l = clamp(clamped, 0.0f, last);
+    }
+    float4 border = pf_mapped_color(image, uint(spatial >> 11) & 31u);
+#else
     bool linear = filter == 1u || filter == (clamped <= 0.0f ? 2u : 3u);
     float4 border = pf_mapped_color(image, uint(spatial >> 11) & 31u);
     float l = clamp(clamped, 0.0f, last);
+#endif
     uint m = uint(floor(l));
     float f = l - float(m);
     if (mode == 0xa3u) {

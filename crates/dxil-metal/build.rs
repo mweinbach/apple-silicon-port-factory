@@ -94,7 +94,14 @@ fn main() {
     );
     filter_headers("packed", &[rgb, ("PF_FIXED_AXIS", "_axis")]);
     let ellipse = ("PF_SHARED_ELLIPSE", "_shared");
-    filter_headers("lod", &[("PF_PLANE_WORDS", "_plane"), ellipse]);
+    filter_headers(
+        "lod",
+        &[
+            ("PF_PLANE_WORDS", "_plane"),
+            ellipse,
+            ("PF_LIVE_SAMPLER", "_live"),
+        ],
+    );
     filter_headers(
         "footprints",
         &[

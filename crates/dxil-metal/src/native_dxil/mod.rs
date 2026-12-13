@@ -553,6 +553,16 @@ fn plan_emission(
         if passes.level_calls {
             plan.level_calls = texture::LevelCalls::derive(ir, plan, optimizations);
         }
+        if passes.live_sampler {
+            for i in texture::LevelCalls::live_samplers(ir, plan) {
+                plan.live_samplers.insert(i.result.unwrap());
+                optimizations.push(Optimization::inst(
+                    "live_sampler",
+                    i,
+                    "check the current packed image and sampler before simplifying mip selection",
+                ));
+            }
+        }
     } else {
         if ordinary_draw {
             indexed::draw::derive(stage, ir, plan);

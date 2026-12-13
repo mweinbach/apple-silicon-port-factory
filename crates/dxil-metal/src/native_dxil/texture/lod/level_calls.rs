@@ -68,6 +68,82 @@ struct Call {
 pub(in crate::native_dxil) struct LevelCalls(BTreeMap<Id, Call>);
 
 impl LevelCalls {
+    /// A helper can select a live mip interval only when every caller
+    /// qualifies. Never make a lane-selected descriptor uniform.
+    pub(in crate::native_dxil) fn live_samplers<'a>(ir: &'a Shader, plan: &Plan) -> Vec<&'a Inst> {
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+        enum Group {
+            Zero(bool),
+            Level(Id),
+        }
+        if !plan.rgb_words || ir.disable_optimizations || !crate::native_dxil::wave::is_compute(ir)
+        {
+            return Vec::new();
+        }
+        let mut groups = BTreeMap::<Group, Vec<&Inst>>::new();
+        for (b, block) in ir.blocks.iter().enumerate() {
+            if ir.sample_joins.skip_arm(b) {
+                continue;
+            }
+            for i in &block.code {
+                let Some(id) = i.result else { continue };
+                if !matches!(i.op, Op::Dx { opcode: 62, .. }) {
+                    continue;
+                }
+                let key = if let Some(&floor) = plan.shared_zero_lod.get(&id) {
+                    Group::Zero(floor)
+                } else {
+                    Group::Level(plan.level_calls.0.get(&id).map_or(id, |call| call.leader))
+                };
+                groups.entry(key).or_default().push(i);
+            }
+        }
+        let mut sites: Vec<_> = groups
+            .into_values()
+            .filter(|calls| {
+                calls.iter().all(|i| {
+                    let Some(level) = FixedLevel::fixed(ir, plan, i) else {
+                        return false;
+                    };
+                    let id = i.result.unwrap();
+                    let image = level.image;
+                    let sampler = &plan.access[level.sampler];
+                    matches!(
+                        image.kind,
+                        Kind::Texture2d { component: 9 } | Kind::TextureCube { component: 9 }
+                    ) && image.float16_filter
+                        && !image.comparison
+                        && !image.globally_coherent
+                        && !image.raster_ordered
+                        && !sampler.comparison
+                        && !plan.ordered.typed(sampler)
+                        && !plan.shared_levels.contains(&id)
+                        && !plan.shared_filters.contains_key(&id)
+                        && plan.direct_zero_lod != Some(id)
+                })
+            })
+            .flatten()
+            .collect();
+        sites.sort_unstable_by_key(|i| i.result);
+        sites
+    }
+
+    pub(in crate::native_dxil) fn verify_live_samplers(ir: &Shader, plan: &Plan) -> Result<()> {
+        if !plan.live_samplers.is_empty() {
+            let sites = Self::live_samplers(ir, plan);
+            if sites.len() != plan.live_samplers.len()
+                || sites
+                    .iter()
+                    .any(|i| !plan.live_samplers.contains(&i.result.unwrap()))
+            {
+                return Err(invalid(
+                    "live sampler eligibility changed after verification",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub(in crate::native_dxil) fn derive(
         ir: &Shader,
         plan: &Plan,

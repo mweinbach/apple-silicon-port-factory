@@ -184,11 +184,23 @@ pub(super) fn preamble_for(plan: &Plan) -> String {
             });
             s.push_str("    return {axis, major2, area};\n}\n");
         }
-        s.push_str(match (plan.plane_words, plan.sample_guards.shared_ellipse) {
-            (false, false) => super::packed_filter::LOD_MSL,
-            (true, false) => super::packed_filter::LOD_PLANE,
-            (false, true) => include_str!(concat!(env!("OUT_DIR"), "/lod_shared.metal")),
-            (true, true) => include_str!(concat!(env!("OUT_DIR"), "/lod_plane_shared.metal")),
+        let layout = (plan.plane_words, plan.sample_guards.shared_ellipse);
+        s.push_str(if plan.live_samplers.is_empty() {
+            match layout {
+                (false, false) => super::packed_filter::LOD_MSL,
+                (true, false) => super::packed_filter::LOD_PLANE,
+                (false, true) => include_str!(concat!(env!("OUT_DIR"), "/lod_shared.metal")),
+                (true, true) => include_str!(concat!(env!("OUT_DIR"), "/lod_plane_shared.metal")),
+            }
+        } else {
+            match layout {
+                (false, false) => include_str!(concat!(env!("OUT_DIR"), "/lod_live.metal")),
+                (true, false) => include_str!(concat!(env!("OUT_DIR"), "/lod_plane_live.metal")),
+                (false, true) => include_str!(concat!(env!("OUT_DIR"), "/lod_shared_live.metal")),
+                (true, true) => {
+                    include_str!(concat!(env!("OUT_DIR"), "/lod_plane_shared_live.metal"))
+                }
+            }
         });
         if plan.rgb_words {
             s.push_str(include_str!("texture/rgb.metal"));
@@ -252,6 +264,7 @@ pub(super) fn source_with_gradients(
     entry: &str,
     ordered_routing: bool,
 ) -> Result<(String, Vec<FragmentGradient>)> {
+    super::texture::LevelCalls::verify_live_samplers(ir, plan)?;
     let mut s = preamble_for(plan);
     super::texture::shared_filters(&mut s, plan);
     super::texture::shared_gradients(&mut s, ir, plan)?;

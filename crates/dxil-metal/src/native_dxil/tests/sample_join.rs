@@ -11,6 +11,12 @@ fn shares_only_explicit_samples_and_preserves_links() {
         Passes::NONE,
         Passes::default(),
         Passes {
+            rgb_words: true,
+            live_sampler: true,
+            level_calls: true,
+            ..Passes::NONE
+        },
+        Passes {
             level_calls: true,
             ..Passes::NONE
         },
@@ -55,6 +61,15 @@ fn shares_only_explicit_samples_and_preserves_links() {
         assert_eq!(a.msl.matches("= pf_compute_level").count(), calls);
         assert_eq!(a.msl.matches("float4 pf_compute_level").count(), calls / 2);
         assert!(!b.msl.contains("pf_compute_level"));
+        // Each original arm has a fixed descriptor. The join selects a
+        // texture per lane, so only the original two sites may specialize.
+        let live = passes.live_sampler && passes.rgb_words;
+        assert_eq!(a.msl.contains("bool live = false"), live);
+        assert!(!b.msl.contains("bool live = false"));
+        assert!(!b.optimizations.iter().any(|p| p.pass == "live_sampler"));
+        let before = a.optimizations.len();
+        a.optimizations.retain(|p| p.pass != "live_sampler");
+        assert_eq!(before - a.optimizations.len(), if live { 2 } else { 0 });
         let before = a.optimizations.len();
         a.optimizations.retain(|p| p.pass != "level_calls");
         assert_eq!(before - a.optimizations.len(), calls);

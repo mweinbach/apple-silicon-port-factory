@@ -988,7 +988,15 @@ fn lower(
             } else {
                 "pf_mapped_color(pf_image, 0u)".into()
             };
-            writeln!(s, "          {dest} = pf_packed_filter(smp.spatial, pf_word, pf_image, pf_last, {floor}, pf_requested, {has_min}, {min}, pf_level_color, [&]() {{ return {empty}; }});").unwrap();
+            let live = if plan.live_samplers.contains(&id) {
+                if minimum.is_some() || rgb_plane.is_none() {
+                    return Err(invalid("live sampler requires a packed explicit level"));
+                }
+                ", true"
+            } else {
+                ""
+            };
+            writeln!(s, "          {dest} = pf_packed_filter(smp.spatial, pf_word, pf_image, pf_last, {floor}, pf_requested, {has_min}, {min}, pf_level_color, [&]() {{ return {empty}; }}{live});").unwrap();
         }
         writeln!(s, "        }} else {{").unwrap();
     }

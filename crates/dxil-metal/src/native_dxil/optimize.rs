@@ -251,6 +251,8 @@ pub struct Passes {
     pub rgb_split: bool,
     /// Transport exact packed cube taps through the point sampler.
     pub cube_centers: bool,
+    /// Specialize compact mip limits from the live compute sampler and view.
+    pub live_sampler: bool,
     /// Split signed planar accumulation into two words on compute filters.
     pub plane_words: bool,
     /// Round packed spatial coordinates with one fused operation on bounded axes.
@@ -396,6 +398,7 @@ impl Passes {
         rgb_words: false,
         rgb_split: false,
         cube_centers: false,
+        live_sampler: false,
         plane_words: false,
         fixed_axis: false,
         volume_weights: false,
@@ -531,6 +534,7 @@ impl Default for Passes {
             rgb_words: cfg!(feature = "experimental-rgb-words"),
             rgb_split: cfg!(feature = "experimental-rgb-split"),
             cube_centers: cfg!(feature = "experimental-cube-centers"),
+            live_sampler: cfg!(feature = "experimental-live-sampler"),
             plane_words: cfg!(feature = "experimental-plane-words"),
             fixed_axis: cfg!(feature = "experimental-fixed-axis"),
             volume_weights: cfg!(feature = "experimental-volume-weights"),
