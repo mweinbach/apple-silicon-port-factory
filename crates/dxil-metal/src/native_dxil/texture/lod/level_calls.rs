@@ -5,6 +5,8 @@ use super::*;
 use crate::native_dxil::{arrays, emit::FixedLevel, optimize, Optimization};
 use std::collections::BTreeMap;
 
+mod ordinary;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Layout {
     cube: bool,
@@ -121,6 +123,7 @@ impl LevelCalls {
                         && !image.raster_ordered
                         && !sampler.comparison
                         && !plan.ordered.typed(sampler)
+                        && !plan.ordered_levels.contains(&id)
                         && !plan.shared_levels.contains(&id)
                         && !plan.shared_filters.contains_key(&id)
                         && plan.direct_zero_lod != Some(id)

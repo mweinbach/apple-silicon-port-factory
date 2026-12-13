@@ -154,6 +154,18 @@ impl SampleJoins {
         true
     }
 
+    /// The representative emits one filter for all of these fixed slots.
+    pub(in crate::native_dxil) fn level_arm(
+        &self,
+        ir: &Shader,
+        from: usize,
+    ) -> Option<(usize, u32)> {
+        let Exit::Jump(to) = ir.blocks[from].exit else {
+            return None;
+        };
+        Some((*self.representative.get(&to)?, *self.arms.get(&from)?))
+    }
+
     pub(in crate::native_dxil) fn skip_arm(&self, b: usize) -> bool {
         self.arms.contains_key(&b)
     }

@@ -212,6 +212,9 @@ pub(super) fn preamble_for(plan: &Plan) -> String {
                 }
             }
         });
+        if !plan.ordered_levels.is_empty() {
+            s.push_str(include_str!("texture/ordinary_levels.metal"));
+        }
         if plan.rgb_words {
             s.push_str(if plan.rgb_fold {
                 include_str!(concat!(env!("OUT_DIR"), "/rgb_fold.metal"))
@@ -323,6 +326,7 @@ pub(super) fn source_with_gradients(
     entry: &str,
     ordered_routing: bool,
 ) -> Result<(String, Vec<FragmentGradient>)> {
+    super::texture::LevelCalls::verify_ordinary(ir, plan)?;
     super::texture::LevelCalls::verify_live_samplers(ir, plan)?;
     plan.unit_cube.verify(ir, plan)?;
     let mut s = preamble_for(plan);

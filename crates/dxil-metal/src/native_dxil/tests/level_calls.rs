@@ -2,6 +2,8 @@ use super::*;
 
 pub(super) const CODE: &[u8] = include_bytes!("../fixtures/level_calls.dxil");
 
+mod ordinary;
+
 pub(super) fn layout() -> std::sync::Arc<RootSignature> {
     root(vec![
         Param::DescriptorTable(vec![range(Class::Srv, 0, 2, 1), range(Class::Uav, 0, 1, 3)]),
@@ -52,7 +54,11 @@ fn cube_calls_keep_the_mip_sampler_slot_and_control_edge() {
             let sample = body.find("level(pf_input_level + pf_bias)").unwrap();
             assert!(guard < sampler && sampler < sample);
             assert!(body.contains("pf_requested = pf_input_level + pf_bias;"));
-            assert!(body.contains("pf_packed_filter("));
+            assert!(body.contains(if base.ordered_levels && rgb_words {
+                "pf_ordinary_levels("
+            } else {
+                "pf_packed_filter("
+            }));
             assert_eq!(
                 after
                     .optimizations

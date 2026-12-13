@@ -35,6 +35,10 @@ const MIN: usize = 3;
 const MAX: usize = 8;
 
 impl SampleRuns {
+    pub(in crate::native_dxil) fn contains(&self, id: Id) -> bool {
+        self.first.contains_key(&id) || self.following.contains(&id)
+    }
+
     pub(in crate::native_dxil) fn derive(
         ir: &Shader,
         plan: &Plan,

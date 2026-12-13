@@ -796,6 +796,7 @@ fn lower(
         };
         Some(RgbPlane {
             sum,
+            cube_width: plan.cube_width.contains(&id),
             plane_fma: plan.plane_fma && dim.axes == 2 && !dim.cube,
             volume_interior: plan.volume_interior && dim.axes == 3 && !dim.cube && zero_offset,
             cube: if !dim.cube || dim.array || !plan.cube_centers {
@@ -992,6 +993,12 @@ fn lower(
                 ("pf_plane_level", "")
             };
             writeln!(s, "          {dest} = {name}(t.tex, smp.spatial, pf_word, pf_image, pf_last, pf_requested, {spatial}, {offset}{fp});").unwrap();
+        } else if plan.ordered_levels.contains(&id) {
+            if minimum.is_some() || !r.heap_lod_samplers.is_empty() || rgb_plane.is_none() {
+                return Err(invalid("unexpected clamp on an ordinary explicit level"));
+            }
+            emit_level(s);
+            writeln!(s, "          {dest} = pf_ordinary_levels(smp.spatial, pf_word, pf_image, pf_last, pf_requested, pf_level_color);").unwrap();
         } else {
             emit_level(s);
             let empty = if dim.cube && minimum.is_some() {
@@ -1108,6 +1115,7 @@ fn lower(
 
 #[derive(Clone, Copy)]
 pub(in crate::native_dxil) struct RgbPlane {
+    cube_width: bool,
     sum: &'static str,
     cube: CubeTaps,
     plane_fma: bool,
@@ -1136,6 +1144,14 @@ impl Shape {
     ) {
         if self.cube {
             writeln!(s, "          auto pf_cube = pf_cube_project({spatial});").unwrap();
+            let width = if rgb_plane.is_some_and(|p| p.cube_width) {
+                // Mip zero belongs to the current view, even for a partial
+                // range. Each following extent halves with floor, down to 1.
+                writeln!(s, "          uint pf_base_width = pf_tex.get_width(0u);").unwrap();
+                "max(1u, pf_base_width >> m)"
+            } else {
+                "pf_tex.get_width(m)"
+            };
             writeln!(
                 s,
                 "          auto pf_level_color = [&](uint m, bool linear, float4) {{"
@@ -1150,7 +1166,7 @@ impl Shape {
                 // One coordinate calculation and one set of reads. The format
                 // word guards the narrow sum, while the stricter metadata and
                 // selected mip checks independently guard center sampling.
-                writeln!(s, "            uint pf_side = pf_tex.get_width(m);").unwrap();
+                writeln!(s, "            uint pf_side = {width};").unwrap();
                 let lanes = if lanes { ", pf_lane, pf_width" } else { "" };
                 writeln!(s, "            return pf_center_filter<{sum}>(pf_tex, m, pf_cube.face, pf_cube.uv, int(pf_side), linear, pf_center_supported(t.meta, linear, pf_side), (pf_image & 255u) == 26u{lanes});").unwrap();
                 writeln!(s, "          }};").unwrap();
@@ -1160,7 +1176,7 @@ impl Shape {
             let mut args = "pf_cube.face, pf_cube.uv, int(pf_tex.get_width(m)), linear, read_texel";
             if let Some(RgbPlane { sum, cube, .. }) = rgb_plane {
                 if !matches!(cube, CubeTaps::Read) {
-                    writeln!(s, "            uint pf_side = pf_tex.get_width(m);").unwrap();
+                    writeln!(s, "            uint pf_side = {width};").unwrap();
                     args = "pf_cube.face, pf_cube.uv, int(pf_side), linear, read_texel";
                 }
                 if matches!(cube, CubeTaps::Weighted) {

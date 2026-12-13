@@ -622,6 +622,10 @@ pub(super) struct Plan {
     pub unit_cube: super::emit::UnitCube,
     /// Fixed compute SampleLevel sites eligible for a live metadata check.
     pub live_samplers: std::collections::BTreeSet<super::ir::Id>,
+    /// Explicit packed levels with no instruction minimum or resource floor.
+    pub ordered_levels: std::collections::BTreeSet<super::ir::Id>,
+    /// Cube sites using the active view's width at level zero.
+    pub cube_width: std::collections::BTreeSet<super::ir::Id>,
     /// Use two unsigned words for signed planar and cube sums.
     pub plane_words: bool,
     /// Round packed spatial coordinates with one fused operation on bounded axes.
@@ -758,6 +762,8 @@ impl Plan {
             cube_row_reads: false,
             unit_cube: Default::default(),
             live_samplers: Default::default(),
+            ordered_levels: Default::default(),
+            cube_width: Default::default(),
             plane_words: false,
             fixed_axis: false,
             native_saturates: None,

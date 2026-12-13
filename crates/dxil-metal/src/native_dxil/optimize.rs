@@ -314,6 +314,10 @@ pub struct Passes {
     pub cube_cell_reads: bool,
     /// Specialize compact mip limits from the live compute sampler and view.
     pub live_sampler: bool,
+    /// Select checked cube and volume mips with ordered comparisons.
+    pub ordered_levels: bool,
+    /// Query a cube view's width once per packed explicit lookup.
+    pub cube_width: bool,
     /// Split signed planar accumulation into two words on compute filters.
     pub plane_words: bool,
     /// Round packed spatial coordinates with one fused operation on bounded axes.
@@ -498,6 +502,8 @@ impl Passes {
         cube_unit_run6: false,
         cube_cell_reads: false,
         live_sampler: false,
+        ordered_levels: false,
+        cube_width: false,
         plane_words: false,
         fixed_axis: false,
         volume_weights: false,
@@ -665,6 +671,8 @@ impl Default for Passes {
             cube_unit_run6: cfg!(feature = "experimental-cube-unit-run6"),
             cube_cell_reads: cfg!(feature = "experimental-cube-cell-reads"),
             live_sampler: cfg!(feature = "experimental-live-sampler"),
+            ordered_levels: cfg!(feature = "experimental-ordered-levels"),
+            cube_width: cfg!(feature = "experimental-cube-width"),
             plane_words: cfg!(feature = "experimental-plane-words"),
             fixed_axis: cfg!(feature = "experimental-fixed-axis"),
             volume_weights: cfg!(feature = "experimental-volume-weights"),

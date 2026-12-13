@@ -32,7 +32,7 @@ fn limits_the_loop_to_verified_table_slots() {
             };
             let before = tr(false);
             let after = tr(true);
-            let original = before.translation;
+            let mut original = before.translation;
             let mut run = after.translation;
             assert_eq!(original.msl.matches(" dx.op 62").count(), 4);
             assert_eq!(
@@ -52,6 +52,21 @@ fn limits_the_loop_to_verified_table_slots() {
                     .count(),
                 3
             );
+            // The run has its own live sampler guard. The individual
+            // ungrouped volume sites alone can take the ordinary selector.
+            let count = original.optimizations.len();
+            original
+                .optimizations
+                .retain(|o| o.pass != "ordered_levels");
+            assert_eq!(
+                count - original.optimizations.len(),
+                if rgb_words && base.ordered_levels {
+                    4
+                } else {
+                    0
+                }
+            );
+            assert!(!run.optimizations.iter().any(|o| o.pass == "ordered_levels"));
             run.optimizations.retain(|o| o.pass != "sample_runs");
             run.msl = original.msl.clone();
             assert_eq!(run, original);
