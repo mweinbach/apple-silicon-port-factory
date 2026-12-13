@@ -653,25 +653,43 @@ unsafe fn lane_mask4(bits: u8) -> uint32x4_t {
 pub(in crate::emu) fn dp_ps(a: u128, b: u128, imm: u8) -> u128 {
     #[cfg(target_arch = "aarch64")]
     unsafe {
-        let p = vmulq_f32(qf(a), qf(b));
-        let p = vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(p), lane_mask4(imm >> 4)));
+        let mask = lane_mask4(imm >> 4);
+        let x = vreinterpretq_f32_u32(vandq_u32(qu(a), mask));
+        let y = vreinterpretq_f32_u32(vandq_u32(qu(b), mask));
+        let p = vmulq_f32(x, y);
         let s = vpaddq_f32(p, p);
         let sum = vgetq_lane_f32::<0>(s) + vgetq_lane_f32::<1>(s);
-        uq(vandq_u32(vreinterpretq_u32_f32(vdupq_n_f32(sum)), lane_mask4(imm & 0x0F)))
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    {
-        let lane = |v: u128, i: u32| f32::from_bits((v >> (i * 32)) as u32);
-        let p = |i: u32| if (imm >> (4 + i)) & 1 != 0 { lane(a, i) * lane(b, i) } else { 0.0 };
-        let sum = (p(0) + p(1)) + (p(2) + p(3));
-        let mut out = 0u128;
-        for i in 0..4 {
-            if (imm >> i) & 1 != 0 {
-                out |= (sum.to_bits() as u128) << (i * 32);
-            }
+        if !sum.is_nan() {
+            return uq(vandq_u32(vreinterpretq_u32_f32(vdupq_n_f32(sum)), lane_mask4(imm & 0x0F)));
         }
-        out
     }
+    dp_ps_ordered(a, b, imm)
+}
+
+// Intel SDM Vol. 2, DPPS. Use the same pairwise order on every tier.
+// Invalid operations without NaN operands produce the x86 indefinite.
+// An input NaN or invalid intermediate cannot disappear before the sum,
+// so the NEON path can defer the payload work until the final check.
+#[cfg_attr(target_arch = "aarch64", cold)]
+fn dp_ps_ordered(a: u128, b: u128, imm: u8) -> u128 {
+    use super::cpu::sse_arith32;
+    let lane = |v: u128, i: u32| f32::from_bits((v >> (i * 32)) as u32);
+    let p = |i: u32| {
+        if imm & (0x10 << i) != 0 {
+            sse_arith32(2, lane(a, i), lane(b, i))
+        } else {
+            0.0
+        }
+    };
+    let add = |x, y| sse_arith32(0, x, y);
+    let sum = add(add(p(0), p(1)), add(p(2), p(3)));
+    let mut out = 0u128;
+    for i in 0..4 {
+        if imm & (1 << i) != 0 {
+            out |= (sum.to_bits() as u128) << (i * 32);
+        }
+    }
+    out
 }
 
 #[inline(always)]

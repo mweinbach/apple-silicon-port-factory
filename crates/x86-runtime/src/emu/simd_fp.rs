@@ -1577,6 +1577,23 @@ mod tests {
     }
 
     #[test]
+    fn simd_fp_dpps_invalid_products_and_opposite_overflows() {
+        let inf = f32::INFINITY;
+        let max = f32::MAX;
+        let snan = f32::from_bits(0x7f80_1234);
+        let dot = |a, b, imm| unpack_f32_bits(vops::dp_ps(pack_f32(a), pack_f32(b), imm));
+        let neg = 0xffc0_0000;
+        // Invalid multiplication, pairwise addition and final addition.
+        assert_eq!(dot([inf; 4], [0.0; 4], 0x19), [neg, 0, 0, neg]);
+        assert_eq!(dot([max; 4], [0.0, 0.0, 2.0, -2.0], 0xcf), [neg; 4]);
+        assert_eq!(dot([max; 4], [2.0, 0.0, -2.0, 0.0], 0x56), [0, neg, neg, 0]);
+        // Quiet a selected source payload. Ignore it entirely when masked.
+        let xs = [snan, 3.0, inf, -inf];
+        assert_eq!(dot(xs, [1.0; 4], 0x1f), [0x7fc0_1234; 4]);
+        assert_eq!(dot(xs, [1.0, 1.0, 0.0, 0.0], 0x2f), [3.0f32.to_bits(); 4]);
+    }
+
+    #[test]
     fn simd_fp_pmaddwd_pmaddubsw_psadbw_edges() {
         // pmaddwd: i16::MIN * i16::MIN + i16::MIN * i16::MIN wraps to i32::MIN (0x8000_0000).
         let min16 = i16::MIN as u16 as u128;

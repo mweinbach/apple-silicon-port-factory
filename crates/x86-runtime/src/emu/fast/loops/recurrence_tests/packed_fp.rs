@@ -489,3 +489,65 @@ fn packed_series_require_invariant_operands_and_exact_conversions() {
         }
     }
 }
+
+#[test]
+fn dot_products_keep_invalid_sums_and_selected_nan_bits_on_both_tiers() {
+    let _reset = Reset;
+    jit::test_set_knobs(jit::TestKnobs {
+        fast_nan: Some(false),
+        xmm_pin: Some(true),
+        xmmreg: Some(true),
+        aot_opt: Some(true),
+        ..jit::TestKnobs::NONE
+    });
+    let pack = |xs: [f32; 4]| {
+        xs.into_iter()
+            .rev()
+            .fold(0u128, |v, x| v << 32 | u128::from(x.to_bits()))
+    };
+    for mask in [0x00, 0x35, 0x5f, 0xcf, 0xf3, 0xff] {
+        for ymm in [false, true] {
+            let bytes = loop_bytes(false, |a| {
+                if ymm {
+                    a.vdpps(ymm0, ymm1, ymm2, mask).unwrap();
+                } else {
+                    a.movaps(xmm0, xmm1).unwrap();
+                    a.dpps(xmm0, xmm2, mask).unwrap();
+                    a.addps(xmm3, xmm0).unwrap();
+                    a.movaps(xmm0, xmm3).unwrap();
+                }
+            });
+            let mut native = Native::compile(&bytes);
+            // SAFETY: The guest code and both compiled entries stay live.
+            let mut batch = unsafe { VerifyAotBatch::build(&[native.ip], 1) }.unwrap();
+            unsafe { batch.apply_intra_links() };
+            let (enter, entry) = batch.block_entry(native.ip).unwrap();
+            for (stub, code) in [(None, native.code), (Some(enter), entry)] {
+                native.enter = stub;
+                native.code = code;
+                vector_tests::with_upper_state(|mut cpu| {
+                    cpu.jx.mxcsr = 0x1f80;
+                    let _guard = unsafe { GuestFpcrGuard::enter(&raw const cpu.jx.mxcsr) };
+                    let inf = f32::INFINITY;
+                    let sig = f32::from_bits(0xff80_1234);
+                    let quiet = f32::from_bits(0x7fc0_5678);
+                    for (x, y) in [
+                        ([f32::MAX; 4], [2., 1., 2., -2.]),
+                        ([inf, 0., -inf, 1.], [1., 0., 1., 1.]),
+                        ([sig, quiet, 0., 1.], [quiet, sig, -inf, -2.]),
+                    ] {
+                        cpu.xmm[1] = pack(x);
+                        cpu.xmm[2] = pack(y);
+                        cpu.ymm_hi[1] = pack(y);
+                        cpu.ymm_hi[2] = pack(x);
+                        cpu.xmm[3] = pack([1.; 4]);
+                        for n in [1, 5, 257, 512] {
+                            cpu.gpr[9] = n.into();
+                            native.check(&cpu, n);
+                        }
+                    }
+                });
+            }
+        }
+    }
+}

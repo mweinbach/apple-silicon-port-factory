@@ -1239,13 +1239,30 @@ impl Tr<'_> {
                 self.a.mov_imm(true, T1, m_in_hi);
                 self.a.fmov_gf(true, 4, T0);
                 self.a.v_ins_d(4, 1, T1);
-                self.a.v_and(2, 0, 4);
-                self.a.v_and(3, 1, 4);
-                self.a.v_farith(false, 2, 2, 2, 3); // fmul v2.4s, v2.4s, v3.4s
+                self.a.v_and(0, 0, 4);
+                self.a.v_and(1, 1, 4);
+                self.a.v_farith(false, 2, 2, 0, 1);
                 self.a.v_faddp(false, 2, 2, 2);
                 self.a.v_faddp(false, 2, 2, 2);
-                self.a.fmov_fg(false, T0, 2);
-                self.a.v_dup(2, 0, T0);
+                if !self.fast_nan {
+                    // All four lanes now contain the same sum. Reconstruct
+                    // only a NaN result, applying the x86 rule at the exact
+                    // multiply or pairwise add that produced it. Do not
+                    // replace a forwarded operand payload with indefinite.
+                    self.a.v_fcmeq(false, 3, 2, 2);
+                    self.a.fmov_fg(false, T0, 3);
+                    let ordinary = self.a.cbnz(false, T0);
+                    self.a.v_farith(false, 2, 2, 0, 1);
+                    self.emit_x86_nan_fixup(false, false);
+                    for _ in 0..2 {
+                        self.a.v_uzp1(2, 0, 2, 2);
+                        self.a.v_uzp2(2, 1, 2, 2);
+                        self.a.v_farith(false, 0, 2, 0, 1);
+                        self.emit_x86_nan_fixup(false, false);
+                    }
+                    self.a.bind(ordinary);
+                }
+                self.a.v_mov(0, 2);
                 let mut m_out_lo = 0u64;
                 let mut m_out_hi = 0u64;
                 if imm8 & 0x01 != 0 {
