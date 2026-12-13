@@ -795,7 +795,13 @@ fn lower(
         };
         Some(RgbPlane {
             sum,
-            centers: plan.cube_centers && dim.cube && !dim.array,
+            cube: if !dim.cube || dim.array || !plan.cube_centers {
+                CubeTaps::Read
+            } else if plan.cube_weights {
+                CubeTaps::Weighted
+            } else {
+                CubeTaps::Centers
+            },
         })
     };
     let emit_level = |s: &mut String| {
@@ -1094,7 +1100,14 @@ fn lower(
 #[derive(Clone, Copy)]
 pub(in crate::native_dxil) struct RgbPlane {
     sum: &'static str,
-    centers: bool,
+    cube: CubeTaps,
+}
+
+#[derive(Clone, Copy)]
+enum CubeTaps {
+    Read,
+    Centers,
+    Weighted,
 }
 
 impl Shape {
@@ -1118,13 +1131,21 @@ impl Shape {
             .unwrap();
             writeln!(s, "            auto read_texel = [&](uint2 p, uint f) {{ return pf_tex.read(p, f{extra}, m); }};").unwrap();
             let mut args = "pf_cube.face, pf_cube.uv, int(pf_tex.get_width(m)), linear, read_texel";
-            if let Some(RgbPlane { sum, centers }) = rgb_plane {
-                if centers {
+            if let Some(RgbPlane { sum, cube }) = rgb_plane {
+                if !matches!(cube, CubeTaps::Read) {
                     writeln!(s, "            uint pf_side = pf_tex.get_width(m);").unwrap();
-                    writeln!(s, "            if (pf_center_supported(t.meta, linear, pf_side)) return pf_center_filter<{sum}>(pf_tex, m, pf_cube.face, pf_cube.uv, int(pf_side));").unwrap();
                     args = "pf_cube.face, pf_cube.uv, int(pf_side), linear, read_texel";
                 }
-                writeln!(s, "            if ((pf_image & 255u) == 26u) return pf_cube_spatial<{sum}>({args});").unwrap();
+                if matches!(cube, CubeTaps::Weighted) {
+                    // Only the authenticated format allows narrow arithmetic.
+                    // The stricter center check controls point transport alone.
+                    writeln!(s, "            if ((pf_image & 255u) == 26u) return pf_center_filter<{sum}>(pf_tex, m, pf_cube.face, pf_cube.uv, int(pf_side), linear, pf_center_supported(t.meta, linear, pf_side));").unwrap();
+                } else {
+                    if matches!(cube, CubeTaps::Centers) {
+                        writeln!(s, "            if (pf_center_supported(t.meta, linear, pf_side)) return pf_center_filter<{sum}>(pf_tex, m, pf_cube.face, pf_cube.uv, int(pf_side));").unwrap();
+                    }
+                    writeln!(s, "            if ((pf_image & 255u) == 26u) return pf_cube_spatial<{sum}>({args});").unwrap();
+                }
             }
             writeln!(s, "            return pf_cube_spatial({args});").unwrap();
             writeln!(s, "          }};").unwrap();

@@ -602,6 +602,8 @@ pub(super) struct Plan {
     pub rgb_words: bool,
     pub rgb_split: bool,
     pub cube_centers: bool,
+    /// Use a bounded binary32 plane or a single-word corner numerator.
+    pub cube_weights: bool,
     /// Fixed compute SampleLevel sites eligible for a live metadata check.
     pub live_samplers: std::collections::BTreeSet<super::ir::Id>,
     /// Use two unsigned words for signed planar and cube sums.
@@ -719,6 +721,7 @@ impl Plan {
             rgb_words: false,
             rgb_split: false,
             cube_centers: false,
+            cube_weights: false,
             live_samplers: Default::default(),
             plane_words: false,
             fixed_axis: false,

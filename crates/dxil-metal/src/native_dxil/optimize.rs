@@ -257,6 +257,8 @@ pub struct Passes {
     pub rgb_split: bool,
     /// Transport exact packed cube taps through the point sampler.
     pub cube_centers: bool,
+    /// Use a bounded binary32 plane or a single-word corner numerator.
+    pub cube_weights: bool,
     /// Specialize compact mip limits from the live compute sampler and view.
     pub live_sampler: bool,
     /// Split signed planar accumulation into two words on compute filters.
@@ -408,6 +410,7 @@ impl Passes {
         rgb_words: false,
         rgb_split: false,
         cube_centers: false,
+        cube_weights: false,
         live_sampler: false,
         plane_words: false,
         fixed_axis: false,
@@ -547,6 +550,7 @@ impl Default for Passes {
             rgb_words: cfg!(feature = "experimental-rgb-words"),
             rgb_split: cfg!(feature = "experimental-rgb-split"),
             cube_centers: cfg!(feature = "experimental-cube-centers"),
+            cube_weights: cfg!(feature = "experimental-cube-weights"),
             live_sampler: cfg!(feature = "experimental-live-sampler"),
             plane_words: cfg!(feature = "experimental-plane-words"),
             fixed_axis: cfg!(feature = "experimental-fixed-axis"),
@@ -966,6 +970,14 @@ pub(super) fn rgb_words(
                     i,
                     "sample exact packed texels at the centers of power-of-two cube faces",
                 ));
+                if passes.cube_weights {
+                    plan.cube_weights = true;
+                    changes.push(Optimization::inst(
+                        "cube_weights",
+                        i,
+                        "reduce packed cube taps only when each channel fits its exact bound",
+                    ));
+                }
             }
             if passes.volume_weights
                 && matches!(

@@ -69,7 +69,10 @@ fn keep_the_checked_filter_and_original_slot_at_every_site() {
             assert!(after
                 .msl
                 .contains("tex.sample(point, pf_center_dir(face, d, u, v), level(float(m)))"));
-            let header = concat!("\n", include_str!("../../texture/cube_centers.metal"));
+            let header = concat!(
+                "\n",
+                include_str!(concat!(env!("OUT_DIR"), "/cube_centers.metal"))
+            );
             assert_eq!(after.msl.matches(header).count(), 1);
             after.msl = after
                 .msl
@@ -91,12 +94,13 @@ fn keep_the_checked_filter_and_original_slot_at_every_site() {
         let mut plan = verify::prepare(&mut ir, Some(&rs)).unwrap();
         let flags = Passes {
             cube_centers: true,
+            cube_weights: true,
             ..RGB_WORDS
         };
         assert!(link_access(&mut ir, Some(&rs), &mut plan, Some(flags))
             .unwrap()
             .is_empty());
-        assert!(!plan.cube_centers && !plan.rgb_words);
+        assert!(!plan.cube_centers && !plan.cube_weights && !plan.rgb_words);
     }
 }
 
@@ -132,6 +136,89 @@ fn dyadic_centers_survive_seam_rotation_and_half_coordinates() {
 }
 
 #[test]
+fn bound_weights_only_after_authentication_and_keep_the_live_read_fallback() {
+    assert!(!Passes::NONE.cube_weights);
+    assert_eq!(
+        Passes::default().cube_weights,
+        cfg!(feature = "experimental-cube-weights")
+    );
+    let opts = CompileOptions::default();
+    for (code, outputs) in [(CUBES, 1), (LAYERS, 3)] {
+        let rs = image_root(outputs);
+        let req = CompileRequest::new(code, Some(&rs), &opts);
+        let translate = |passes| translate_with_passes(&req, passes).unwrap();
+        for passes in [
+            Passes::NONE,
+            RGB_WORDS,
+            Passes {
+                cube_centers: true,
+                ..Passes::NONE
+            },
+        ] {
+            assert_eq!(
+                translate(Passes {
+                    cube_weights: true,
+                    ..passes
+                }),
+                translate(passes)
+            );
+        }
+        for rgb_split in [false, true] {
+            let passes = Passes {
+                rgb_split,
+                cube_centers: true,
+                ..RGB_WORDS
+            };
+            let before = translate(passes);
+            let mut after = translate(Passes {
+                cube_weights: true,
+                ..passes
+            });
+            if code == LAYERS {
+                assert_eq!(before, after);
+                continue;
+            }
+            assert_eq!(
+                after
+                    .optimizations
+                    .iter()
+                    .filter(|c| c.pass == "cube_weights")
+                    .count(),
+                1
+            );
+            let sum = if rgb_split {
+                "PFRgbSplit"
+            } else {
+                "PFRgbSum<36>"
+            };
+            let live = "pf_center_supported(t.meta, linear, pf_side)";
+            let site = "pf_tex, m, pf_cube.face, pf_cube.uv, int(pf_side)";
+            let packed = "if ((pf_image & 255u) == 26u) return";
+            let fast = format!("{packed} pf_center_filter<{sum}>({site}, linear, {live});");
+            let slow = format!("if ({live}) return pf_center_filter<{sum}>({site});\n              {packed} pf_cube_spatial<{sum}>(pf_cube.face, pf_cube.uv, int(pf_side), linear, read_texel);");
+            assert_eq!(after.msl.matches(&fast).count(), 1);
+            assert!(!before.msl.contains("if (use_centers)"));
+            let old = include_str!(concat!(env!("OUT_DIR"), "/cube_centers.metal"));
+            let new = include_str!(concat!(env!("OUT_DIR"), "/cube_centers_weighted.metal"));
+            for required in [
+                "if (!linear)",
+                "if (use_centers)",
+                "first = tex.read(home, face, m)",
+                "high <= min(e + (corner ? 7u : 9u), 142u)",
+                "return fma(hi - lo, fy, lo)",
+                "quotient | sticky",
+                "return corner ? pf_packed_thirds(sum) : pf_packed_result(sum)",
+            ] {
+                assert!(new.contains(required), "{required}");
+            }
+            after.msl = after.msl.replace(new, old).replace(&fast, &slow);
+            after.optimizations.retain(|c| c.pass != "cube_weights");
+            assert_eq!(before, after);
+        }
+    }
+}
+
+#[test]
 #[ignore = "requires the offline Metal toolchain"]
 fn compile_centers_with_inline_and_shared_cube_levels() {
     use crate::spirv_metal::{MetalTarget, MetalToolchain};
@@ -141,11 +228,14 @@ fn compile_centers_with_inline_and_shared_cube_levels() {
         (level_calls::CODE, level_calls::layout(), true),
     ] {
         let req = CompileRequest::new(code, Some(&rs), &opts);
-        for rgb_split in [false, true] {
+        for (rgb_split, cube_weights) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
             let t = translate_with_passes(
                 &req,
                 Passes {
                     cube_centers: true,
+                    cube_weights,
                     level_calls,
                     rgb_split,
                     ..RGB_WORDS

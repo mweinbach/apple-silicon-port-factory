@@ -20,6 +20,120 @@ inline bool pf_center_supported(ulong meta, bool linear, uint side) {
         & ((side & (side - 1u)) == 0u);
 }
 
+#if defined(PF_CUBE_WEIGHTS)
+template<class Sum>
+inline float4 pf_center_filter(texturecube<float, access::sample> tex, uint m,
+                               uint face, float2 uv, int side, bool linear, bool use_centers) {
+    constexpr sampler point(coord::normalized, address::clamp_to_edge,
+                            filter::nearest, mip_filter::nearest);
+    float2 p = fma(uv, float2(0.5f * side), float2(0.5f * (side - 1)));
+    p = select(p, float2(0.0f), isnan(p));
+    // q is in [-128, side*256-128]. Mirroring the negative half
+    // texel leaves the home index at 0 and gives its exact distance.
+    // Interpreting q as unsigned also includes the left/top seam.
+    int2 q = int2(rint(p * 256.0f));
+    if (!linear) {
+        uint2 point_texel = uint2(clamp((q + 128) >> 8, int2(0), int2(side - 1)));
+        return tex.read(point_texel, face, m);
+    }
+    uint2 distance = uint2(abs(q));
+    uint2 f = distance & 255u;
+    bool2 edge = as_type<uint2>(q) >= uint2((side - 1) * 256);
+    uint2 home = min(distance >> 8u, uint2(side - 1));
+    bool2 low = q < 0;
+    // In a corner, 3*x*(256-y)+x*y equals 768*x-2*x*y.
+    // The two side weights are positive exactly when f.x and f.y
+    // respectively are nonzero. The primary tap gets the remainder.
+    bool corner = all(edge);
+    uint product = f.x * f.y;
+    uint span = corner ? 768u : 256u;
+    uint2 weights = span * f - (product << uint(corner));
+    uint diagonal_weight = corner ? 0u : product;
+    uint primary_weight = (span << 8u) - weights.x - weights.y - diagonal_weight;
+
+    float4 first;
+    float4 taps_x, taps_y, taps_xy;
+    if (use_centers) {
+        // The edge tap's crossing minor becomes the adjacent face's major.
+        // Reduce the old major by 1 to land exactly at that face's first
+        // or last texel. Its other minor remains the along-edge center.
+        float n = float(side);
+        float2 a = float2(home) * 2.0f + (1.0f - n);
+        float2 b = select(a + 2.0f, select(float2(n), float2(-n), low), edge);
+        auto read_center = [&](float d, float u, float v) {
+            return tex.sample(point, pf_center_dir(face, d, u, v), level(float(m)));
+        };
+        first = read_center(n, a.x, a.y);
+        if (weights.x) taps_x = read_center(n - float(edge.x), b.x, a.y);
+        if (weights.y) taps_y = read_center(n - float(edge.y), a.x, b.y);
+        if (diagonal_weight) taps_xy = read_center(n - float(any(edge)), b.x, b.y);
+    } else {
+        int last = side - 1;
+        int2 p0 = int2(home);
+        int3 next(p0 + 1, face);
+        auto read = [&](int3 pt) { return tex.read(uint2(pt.xy), uint(pt.z), m); };
+        first = tex.read(home, face, m);
+        if (weights.x) {
+            int3 x(p0 + int2(1, 0), face);
+            if (edge.x) x = pf_cube_edge(pf_cube_edges[face][low.x ? 0 : 1], p0.y, last, next);
+            taps_x = read(x);
+        }
+        if (weights.y) {
+            int3 y(p0 + int2(0, 1), face);
+            if (edge.y) y = pf_cube_edge(pf_cube_edges[face][low.y ? 2 : 3], p0.x, last, next);
+            taps_y = read(y);
+        }
+        if (diagonal_weight) taps_xy = read(next);
+    }
+    // Inactive channels have no arithmetic contribution. Keep their
+    // storage unobserved by testing the original positive tap weights.
+    float4 x = weights.x ? taps_x : first;
+    float4 y = weights.y ? taps_y : first;
+    float4 z = diagonal_weight ? taps_xy : first;
+    uint4 a = as_type<uint4>(first), b = as_type<uint4>(x);
+    uint4 c = as_type<uint4>(y), d = as_type<uint4>(z);
+    // Zero belongs to every finite common lattice. Order the unsigned
+    // bit patterns from 1 .. UINT_MAX, then 0. Undo the rotation after
+    // the minimum so that an all-zero lane still starts at E = 113.
+    uint4 least = min(min(a - 1u, b - 1u), min(c - 1u, d - 1u)) + 1u;
+    uint4 e = max(least >> 23, 113u);
+    uint4 high = max(max(a, b), max(c, d)) >> 23;
+    // In units of 2^(e-127-6), a packed component needs <= 7 + spread
+    // bits. The cap at 142 excludes active infinities and NaNs. Retain
+    // the full accumulator for any rejected channel.
+    if (all(high <= min(e + (corner ? 7u : 9u), 142u))) {
+        if (!corner) {
+            // 7 + 9 + 8 = 24. Both horizontal rows and their signed
+            // difference are exact on the same lattice. Round once in Y.
+            float4 fx = float4(float(f.x) * 0x1p-8f);
+            float4 fy = float4(float(f.y) * 0x1p-8f);
+            float4 lo = fma(x - first, fx, first);
+            float4 hi = fma(z - y, fx, y);
+            return fma(hi - lo, fy, lo);
+        }
+        // At a corner reserve two more bits for thirds. The numerator
+        // is less than 2^14 * 3 * 2^16. Adding a common power of two
+        // aligns each significand with the low bits of a float. Its
+        // encoded bias times the total weight vanishes modulo 2^32.
+        // Keep the remainder as sticky below the rounding midpoint.
+        float4 offset = as_type<float4>((e + 17u) << 23);
+        uint4 n = as_type<uint4>(first + offset) * primary_weight
+                + as_type<uint4>(x + offset) * weights.x
+                + as_type<uint4>(y + offset) * weights.y;
+        uint4 shift = min(clz(n), 31u);
+        uint4 norm = n << shift;
+        uint4 quotient = norm / 3u;
+        uint4 sticky = uint4(quotient * 3u != norm);
+        return float4(quotient | sticky) * as_type<float4>((e - 22u - shift) << 23);
+    }
+    Sum sum = {};
+    pf_packed_add(sum, first, primary_weight);
+    if (weights.x) pf_packed_add(sum, taps_x, weights.x);
+    if (weights.y) pf_packed_add(sum, taps_y, weights.y);
+    if (diagonal_weight) pf_packed_add(sum, taps_xy, diagonal_weight);
+    return corner ? pf_packed_thirds(sum) : pf_packed_result(sum);
+}
+#else
 template<class Sum>
 inline float4 pf_center_filter(texturecube<float, access::sample> tex, uint m,
                                uint face, float2 uv, int side) {
@@ -60,3 +174,4 @@ inline float4 pf_center_filter(texturecube<float, access::sample> tex, uint m,
         pf_packed_add(sum, read_center(n - float(any(edge)), b.x, b.y), diagonal_weight);
     return pf_packed_result(sum);
 }
+#endif

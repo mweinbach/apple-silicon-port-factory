@@ -88,6 +88,7 @@ fn filter_headers(name: &str, variants: &[(&str, &str)]) {
 fn main() {
     let rgb = ("PF_RGB_WORDS", "_rgb");
     filter_headers("cube", &[rgb]);
+    filter_headers("cube_centers", &[("PF_CUBE_WEIGHTS", "_weighted")]);
     filter_headers("volume_weights", &[("PF_VOLUME_FMA", "_fma")]);
     filter_headers(
         "square",
