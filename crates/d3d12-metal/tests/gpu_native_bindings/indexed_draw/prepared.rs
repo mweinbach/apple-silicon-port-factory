@@ -317,6 +317,19 @@ fn exercise(q: &Queue, case: Case) {
         ];
         for (grid, outcome) in [(None, [0; 3]), (Some(1), yes)] {
             run(2, [3, 7], grid, 2, both, outcome);
+            // Repeated selectors visit the same six views. Both fragment
+            // iterations still contribute, including after a descriptor
+            // changes between draws that select the same group.
+            let twice = [112., 112., 80., 16.];
+            run(2, [3, 3], grid, 2, Some([twice; 4]), outcome);
+            run(
+                2,
+                [7, 7],
+                grid,
+                2,
+                Some([[176., 176., 16., 80.]; 4]),
+                outcome,
+            );
             for (k, &view) in views.iter().enumerate() {
                 f.write(TILE + 24 + k, None, mip(0));
                 let result = if dense && k > 0 && grid.is_some() {
@@ -325,6 +338,10 @@ fn exercise(q: &Queue, case: Case) {
                     outcome
                 };
                 run(2, [3, 7], grid, 2, Some([without[k]; 4]), result);
+                let repeated = std::array::from_fn(|i| {
+                    twice[i] - 2. * ([144., 144., 48., 48.][i] - without[k][i])
+                });
+                run(2, [3, 3], grid, 2, Some([repeated; 4]), result);
                 f.write(TILE + 24 + k, Some(&tiles), mip(view));
             }
         }

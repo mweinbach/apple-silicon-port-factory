@@ -143,9 +143,14 @@ pub(in crate::native_dxil) fn emit(
         .map(|&(_, row)| row)
         .chain(plan.page_runs.range_rows())
         .collect();
-    let Some(mut domain) =
-        visibility::checked_domain(ir, plan, passes.prepared_reads, discard, &required)
-    else {
+    let Some(mut domain) = visibility::checked_domain(
+        ir,
+        plan,
+        passes.prepared_reads,
+        passes.prepared_batches,
+        discard,
+        &required,
+    ) else {
         return Ok(());
     };
     let graphics = ir
@@ -267,6 +272,18 @@ pub(in crate::native_dxil) fn emit(
                 reason: format!("require a live texture for the mip query at access row {row}"),
             });
         }
+    }
+    if domain.cached_sites != 0 {
+        changes.push(Optimization {
+            pass: "prepared_batches",
+            block: 0,
+            instruction: None,
+            value: None,
+            reason: format!(
+                "reuse {} successful selector visits for repeated bases in one preflight",
+                domain.cached_sites
+            ),
+        });
     }
     emit_check(
         s,

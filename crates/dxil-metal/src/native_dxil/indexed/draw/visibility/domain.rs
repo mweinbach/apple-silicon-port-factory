@@ -11,6 +11,7 @@ use std::{
     fmt::Write,
 };
 
+mod batches;
 mod reads;
 
 /// The verifier has already checked types, SSA dominance and
@@ -23,6 +24,7 @@ pub(in crate::native_dxil::indexed::draw) struct Domain {
     pub base: u32,
     pub width: u32,
     pub sites: usize,
+    pub cached_sites: usize,
     pub reads: BTreeSet<Id>,
     /// Only counters that are actually walked from the root. A cached
     /// range from an abandoned analysis need not have a runtime check.
@@ -408,6 +410,8 @@ struct Group {
 
 struct Emitter<'a> {
     distinguish_nulls: bool,
+    reuse_batches: bool,
+    cached_sites: usize,
     nodes: &'a [Term],
     output: String,
     limit: usize,
@@ -454,6 +458,34 @@ impl Emitter<'_> {
 
     fn body(&mut self, group: &Group, mut scope: BTreeSet<Node>) -> Option<()> {
         self.read_checks(&mut scope, &group.checks)?;
+        let cache = if self.reuse_batches && self.cached_sites == 0 {
+            batches::shared_base(self.nodes, group)
+        } else {
+            None
+        };
+        if let Some((base, bits)) = cache {
+            // Emit the entire first selector before the lookup. All later
+            // selectors differ only by literal low bits. No checked load or
+            // early return moves across a visit.
+            self.materialize(&mut scope, group.sites[0].0, 64)?;
+            self.cached_sites = group.sites.len();
+            // The shift drops known zeroes. At least one bit is free for
+            // the empty sentinel. Compare the full key after indexing.
+            // A hit retains the previous maximum mip count and consumes
+            // every test. At the cap, run the original ordered checks so
+            // an earlier error still takes precedence.
+            writeln!(
+                self.output,
+                "const uint pf_group = word{base} >> {bits}u;
+const uint pf_tag = pf_group + 1u;
+const uint pf_index = (pf_group * 0x9e3779b9u) >> 27u;
+if ((pf_seen[pf_index] == pf_tag) & ((tested + {n}u) <= 16384u)) {{
+    tested += {n}u;
+}} else {{",
+                n = self.cached_sites
+            )
+            .ok()?;
+        }
         for &(n, reg, count, required) in &group.sites {
             let arg = match (self.distinguish_nulls, required) {
                 (false, _) => "",
@@ -466,6 +498,10 @@ impl Emitter<'_> {
                 "if (uint error = visit(word{n}, {reg}u, {count}u{arg})) return error;"
             )
             .ok()?;
+        }
+        if cache.is_some() {
+            // Only executed after every visit in this group succeeded.
+            self.output.push_str("    pf_seen[pf_index] = pf_tag;\n}\n");
         }
         for (&(id, count), inner) in &group.children {
             self.materialize(&mut scope, count, 64)?;
@@ -487,6 +523,7 @@ pub(super) fn derive(
     ir: &Shader,
     plan: &Plan,
     prepare_reads: bool,
+    reuse_batches: bool,
     required: &BTreeSet<usize>,
 ) -> Option<Domain> {
     let mut check = Analysis::new(ir, plan)?;
@@ -535,11 +572,18 @@ pub(super) fn derive(
     };
     let mut emitter = Emitter {
         distinguish_nulls: !required.is_empty(),
+        reuse_batches,
+        cached_sites: 0,
         nodes: &check.nodes,
         output: String::new(),
         limit: 1024,
     };
     emitter.body(&group, BTreeSet::new())?;
+    if emitter.cached_sites != 0 {
+        // The directory and views stay immutable for this dispatch. No
+        // state survives a draw, a new shadow root or a descriptor update.
+        emitter.output.insert_str(0, "    uint pf_seen[32] = {};\n");
+    }
     let mut counters = BTreeMap::new();
     for &(id, _) in group.children.keys() {
         // range() requires the zero-based phi in the natural header.
@@ -553,6 +597,7 @@ pub(super) fn derive(
         base,
         width,
         sites: count,
+        cached_sites: emitter.cached_sites,
         reads,
         counters,
     })

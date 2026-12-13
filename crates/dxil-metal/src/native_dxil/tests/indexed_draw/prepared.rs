@@ -55,6 +55,7 @@ fn passes() -> Passes {
         prepared_gradients: true,
         prepared_pages: false,
         prepared_reads: false,
+        prepared_batches: false,
         prepared_squares: false,
         prepared_sizes: false,
         prepared_isotropic: false,
@@ -87,6 +88,7 @@ pub(in crate::native_dxil::tests) fn linked() -> (std::sync::Arc<RootSignature>,
     let flags = Passes {
         prepared_pages: cfg!(feature = "experimental-prepared-pages"),
         prepared_reads: cfg!(feature = "experimental-prepared-reads"),
+        prepared_batches: cfg!(feature = "experimental-prepared-batches"),
         prepared_squares: cfg!(feature = "experimental-prepared-squares"),
         prepared_sizes: cfg!(feature = "experimental-prepared-sizes"),
         prepared_isotropic: cfg!(feature = "experimental-prepared-isotropic"),
@@ -117,6 +119,7 @@ mod cutout;
 mod endpoints;
 mod lines;
 mod loops;
+mod batches;
 mod ranges;
 mod regions;
 mod scales;

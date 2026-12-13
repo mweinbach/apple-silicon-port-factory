@@ -138,6 +138,7 @@ pub(super) fn checked_domain(
     ir: &Shader,
     plan: &Plan,
     prepare_reads: bool,
+    reuse_batches: bool,
     allowed_discard: Option<&Inst>,
     required: &std::collections::BTreeSet<usize>,
 ) -> Option<Domain> {
@@ -151,7 +152,7 @@ pub(super) fn checked_domain(
     {
         return None;
     }
-    domain::derive(ir, plan, prepare_reads, required)
+    domain::derive(ir, plan, prepare_reads, reuse_batches, required)
 }
 
 pub(in crate::native_dxil) fn derive(
@@ -160,7 +161,7 @@ pub(in crate::native_dxil) fn derive(
     entry: &str,
     changes: &mut Vec<Optimization>,
 ) -> Option<String> {
-    let d = checked_domain(ir, plan, false, None, &Default::default())?;
+    let d = checked_domain(ir, plan, false, false, None, &Default::default())?;
     let domain::Domain {
         offset,
         base,

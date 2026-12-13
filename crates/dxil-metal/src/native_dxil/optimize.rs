@@ -183,6 +183,8 @@ pub struct Passes {
     pub prepared_pages: bool,
     /// Check static read-only buffer addresses during the bounded selector walk.
     pub prepared_reads: bool,
+    /// Reuse a complete group of successful visits in one checked selector loop.
+    pub prepared_batches: bool,
     /// Restrict the checked companion to square power-of-two views for two-tap footprints.
     pub prepared_squares: bool,
     /// Use validated mip counts for level-zero dimensions in a checked fragment.
@@ -427,6 +429,7 @@ impl Passes {
         prepared_gradients: false,
         prepared_pages: false,
         prepared_reads: false,
+        prepared_batches: false,
         prepared_squares: false,
         prepared_sizes: false,
         prepared_isotropic: false,
@@ -592,6 +595,7 @@ impl Default for Passes {
             prepared_gradients: cfg!(feature = "experimental-prepared-gradients"),
             prepared_pages: cfg!(feature = "experimental-prepared-pages"),
             prepared_reads: cfg!(feature = "experimental-prepared-reads"),
+            prepared_batches: cfg!(feature = "experimental-prepared-batches"),
             prepared_squares: cfg!(feature = "experimental-prepared-squares"),
             prepared_sizes: cfg!(feature = "experimental-prepared-sizes"),
             prepared_isotropic: cfg!(feature = "experimental-prepared-isotropic"),
