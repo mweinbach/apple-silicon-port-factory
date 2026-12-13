@@ -795,6 +795,7 @@ fn lower(
         };
         Some(RgbPlane {
             sum,
+            plane_fma: plan.plane_fma && dim.axes == 2 && !dim.cube,
             cube: if !dim.cube || dim.array || !plan.cube_centers {
                 CubeTaps::Read
             } else if plan.shared_cube_taps {
@@ -1103,6 +1104,7 @@ fn lower(
 pub(in crate::native_dxil) struct RgbPlane {
     sum: &'static str,
     cube: CubeTaps,
+    plane_fma: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1135,6 +1137,7 @@ impl Shape {
             if let Some(RgbPlane {
                 sum,
                 cube: CubeTaps::Shared,
+                ..
             }) = rgb_plane
             {
                 // One coordinate calculation and one set of reads. The format
@@ -1147,7 +1150,7 @@ impl Shape {
             }
             writeln!(s, "            auto read_texel = [&](uint2 p, uint f) {{ return pf_tex.read(p, f{extra}, m); }};").unwrap();
             let mut args = "pf_cube.face, pf_cube.uv, int(pf_tex.get_width(m)), linear, read_texel";
-            if let Some(RgbPlane { sum, cube }) = rgb_plane {
+            if let Some(RgbPlane { sum, cube, .. }) = rgb_plane {
                 if !matches!(cube, CubeTaps::Read) {
                     writeln!(s, "            uint pf_side = pf_tex.get_width(m);").unwrap();
                     args = "pf_cube.face, pf_cube.uv, int(pf_side), linear, read_texel";
@@ -1209,6 +1212,8 @@ impl Shape {
                 "            return pf_filter_line(pf_fp, {spatial}, float(m), tap);"
             )
             .unwrap();
+        } else if rgb_plane.is_some_and(|plane| plane.plane_fma) {
+            writeln!(s, "            return pf_plane_spatial({uv}, extent, {delta}, uint(pf_state), linear, border, read_texel, (pf_image & 255u) == 26u);").unwrap();
         } else {
             if let Some(RgbPlane { sum, .. }) = rgb_plane {
                 writeln!(s, "            if ((pf_image & 255u) == 26u) return pf_packed_spatial<{sum}, PFRgbSum<44>>({uv}, {args});").unwrap();

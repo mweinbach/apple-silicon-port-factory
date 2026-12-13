@@ -281,6 +281,8 @@ pub struct Passes {
     pub volume_weights: bool,
     /// Use fused interpolation only when both volume planes fit in binary32.
     pub volume_fma: bool,
+    /// Fuse two exact rows for explicit packed 2D levels.
+    pub plane_fma: bool,
     /// Share explicit sampling code on mutually exclusive table edges.
     pub sample_join: bool,
     /// Select the first matching arm of eligible ordered SampleLevel joins.
@@ -435,6 +437,7 @@ impl Passes {
         fixed_axis: false,
         volume_weights: false,
         volume_fma: false,
+        plane_fma: false,
         sample_join: false,
         sample_priority: false,
         sample_runs: false,
@@ -581,6 +584,7 @@ impl Default for Passes {
             fixed_axis: cfg!(feature = "experimental-fixed-axis"),
             volume_weights: cfg!(feature = "experimental-volume-weights"),
             volume_fma: cfg!(feature = "experimental-volume-fma"),
+            plane_fma: cfg!(feature = "experimental-plane-fma"),
             sample_join: cfg!(feature = "experimental-sample-join"),
             sample_priority: cfg!(feature = "experimental-sample-priority"),
             sample_runs: cfg!(feature = "experimental-sample-runs"),
@@ -982,6 +986,23 @@ pub(super) fn rgb_words(
             && plan.access[plan.handles[&i.args[0]]].float16_filter
         {
             plan.rgb_words = true;
+            if passes.plane_fma
+                && matches!(
+                    plan.access[plan.handles[&i.args[0]]].kind,
+                    super::ResourceKind::Texture2d { component: 9 }
+                        | super::ResourceKind::Texture2dArray { component: 9 }
+                )
+            {
+                // The signed fallback covers both formats. Do not report a
+                // separate RGB-only accumulator for this instruction.
+                plan.plane_fma = true;
+                changes.push(Optimization::inst(
+                    "plane_fma",
+                    i,
+                    "share active planar taps and fuse two exact rows behind an exponent check",
+                ));
+                continue;
+            }
             let split = passes.rgb_split
                 && !matches!(
                     plan.access[plan.handles[&i.args[0]]].kind,

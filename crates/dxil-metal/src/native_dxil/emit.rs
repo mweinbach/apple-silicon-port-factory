@@ -152,7 +152,10 @@ pub(super) fn preamble_for(plan: &Plan) -> String {
         plan.constant_srvs.declare(&mut s);
     }
     if (!plan.structured_words.is_empty() && plan.record_reads.active())
-        || plan.structured_words.values().any(StructuredWords::has_static)
+        || plan
+            .structured_words
+            .values()
+            .any(StructuredWords::has_static)
     {
         s.push_str(include_str!("emit/partial_record.metal"));
     }
@@ -262,6 +265,9 @@ pub(super) fn preamble_for(plan: &Plan) -> String {
                 (true, false) => filter::PACKED_RGB,
                 (true, true) => filter::PACKED_RGB_AXIS,
             });
+            if plan.plane_fma {
+                s.push_str(include_str!("texture/plane_weights.metal"));
+            }
         }
     }
     if plan.access.iter().any(|r| r.counter) {
@@ -406,7 +412,10 @@ pub(super) fn body_in_scope(
 
 /// Share the exact helper-lane boundary with optimizations of indexed
 /// selections. A short acyclic suffix may still use the masked schedule.
-pub(super) fn indexed_helpers(ir: &Shader, plan: &Plan) -> Result<Option<std::collections::BTreeSet<Id>>> {
+pub(super) fn indexed_helpers(
+    ir: &Shader,
+    plan: &Plan,
+) -> Result<Option<std::collections::BTreeSet<Id>>> {
     if plan.indexed_draw().is_some() && super::graphics::uses_derivatives(ir) {
         Ok(Some(flow::masked_schedule(ir)?.before_last_gradient(ir)))
     } else {
@@ -458,7 +467,11 @@ pub(super) fn body_with(
         let mut text = String::new();
         let needs_mask =
             masked && !plan.fragment_tail.blocks.contains(&n) && !plan.quad_read_loops.contains(n);
-        let comment = if needs_mask { &mut collective } else { &mut text };
+        let comment = if needs_mask {
+            &mut collective
+        } else {
+            &mut text
+        };
         writeln!(comment, "// block {n}").unwrap();
         if ir.sample_joins.skip_arm(n) {
             blocks.push(text);
@@ -480,8 +493,12 @@ pub(super) fn body_with(
                 continue;
             }
             if track_output && matches!(i.op, Op::Dx { opcode: 82, .. }) {
-                writeln!(text, "if ({}) {{ pf_output_lane = false; discard_fragment(); }}",
-                    value(ir, i.args[0])?).unwrap();
+                writeln!(
+                    text,
+                    "if ({}) {{ pf_output_lane = false; discard_fragment(); }}",
+                    value(ir, i.args[0])?
+                )
+                .unwrap();
                 continue;
             }
             if let Some(id) = i.result {
@@ -531,7 +548,11 @@ pub(super) fn body_with(
                 } else if ty != Ty::Handle && !plan.memory.discarded_atomics.contains(&id) {
                     writeln!(s, "  {} v{id};", msl_type(ty)?).unwrap();
                 }
-                if ir.sample_runs.emit(&mut text, ir, plan, i).map_err(|e| e.at(i.loc))? {
+                if ir
+                    .sample_runs
+                    .emit(&mut text, ir, plan, i)
+                    .map_err(|e| e.at(i.loc))?
+                {
                     continue;
                 }
                 if let Some(site) = gradients.get(&id) {
@@ -545,7 +566,11 @@ pub(super) fn body_with(
                     continue;
                 }
             }
-            if plan.level_runs.emit(&mut text, ir, plan, i).map_err(|e| e.at(i.loc))? {
+            if plan
+                .level_runs
+                .emit(&mut text, ir, plan, i)
+                .map_err(|e| e.at(i.loc))?
+            {
                 continue;
             }
             if let Some((id, rank)) = i
@@ -562,8 +587,10 @@ pub(super) fn body_with(
             {
                 if let Some(a) = super::indexed::selection(plan, i) {
                     let draw = plan.indexed_draw().is_some();
-                    let quad = helpers.as_ref().is_some_and(|ids|
-                        super::graphics::derivative(i) || i.result.is_some_and(|id| ids.contains(&id)));
+                    let quad = helpers.as_ref().is_some_and(|ids| {
+                        super::graphics::derivative(i)
+                            || i.result.is_some_and(|id| ids.contains(&id))
+                    });
                     let dst = if quad || !draw && vote.is_some() {
                         flow::flush_active(&mut collective, &mut text);
                         &mut collective
@@ -572,7 +599,11 @@ pub(super) fn body_with(
                     };
                     if draw {
                         use super::indexed::draw::{self, Selection};
-                        let site = if quad { Selection::Quad } else { Selection::Lane(i.result) };
+                        let site = if quad {
+                            Selection::Quad
+                        } else {
+                            Selection::Lane(i.result)
+                        };
                         draw::select(dst, ir, plan, a, site)?;
                     } else {
                         super::indexed::select(dst, a, vote)?;
@@ -698,7 +729,11 @@ pub(super) fn buffer_offset(ir: &Shader, i: &Inst, kind: Kind) -> Result<String>
 }
 
 pub(super) fn bound_buffer(s: &mut String, plan: &Plan, r: &ResourceAccess) -> Result<()> {
-    let words = if plan.indexed_draw().is_some() { "pf_draw_words" } else { "root" };
+    let words = if plan.indexed_draw().is_some() {
+        "pf_draw_words"
+    } else {
+        "root"
+    };
     buffer_argument(s, r, plan.ordered.typed(r).then_some(&plan.ordered), words)
 }
 
@@ -975,7 +1010,9 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
         }
         Op::Dx { opcode: 7, .. } if plan.ordered_saturate => {
             let x = v(0)?;
-            let bounded = i.result.is_some_and(|id| plan.bounded_saturates.contains(&id));
+            let bounded = i
+                .result
+                .is_some_and(|id| plan.bounded_saturates.contains(&id));
             // The numeric maximum maps a NaN and both signs of zero to
             // +0. Nonnegative binary32 encodings then sort as unsigned
             // integers. Keep the cap in that domain. On Apple9, float
@@ -1006,7 +1043,8 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
             if let Some(&keep) = i.result.and_then(|id| plan.coordinate_clamps.get(&id)) {
                 v(keep)?
             } else if matches!(opcode, 35 | 36)
-                && i.result.is_some_and(|id| plan.numeric_extrema.contains(&id))
+                && i.result
+                    .is_some_and(|id| plan.numeric_extrema.contains(&id))
             {
                 let op = if opcode == 35 { "fmax" } else { "fmin" };
                 format!("metal::{op}({}, {})", v(0)?, v(1)?)
@@ -1081,7 +1119,9 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
             } else if constant_srv {
                 constant_srv::bind(s, plan, r, prepared)?;
             } else if r.guarded_raw {
-                s.push_str("    device uint* p = pf_selected.data;\n    ulong size = pf_selected.bytes;\n");
+                s.push_str(
+                    "    device uint* p = pf_selected.data;\n    ulong size = pf_selected.bytes;\n",
+                );
             } else {
                 bound_buffer(s, plan, r)?;
             }

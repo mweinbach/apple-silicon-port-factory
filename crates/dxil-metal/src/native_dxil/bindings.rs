@@ -331,12 +331,13 @@ impl ResourceAccess {
         if matches!(self.kind, ResourceKind::TypedBuffer { .. }) {
             // An interlocked handle always uses device words. Every other
             // typed UAV could still select a hardware texture at submission.
-            return !self.atomic && stage.iter().any(|other| {
-                other.class == Class::Uav
-                    && !other.atomic
-                    && matches!(other.kind, ResourceKind::TypedBuffer { .. })
-                    && (self.write && other.texel_load || self.texel_load && other.write)
-            });
+            return !self.atomic
+                && stage.iter().any(|other| {
+                    other.class == Class::Uav
+                        && !other.atomic
+                        && matches!(other.kind, ResourceKind::TypedBuffer { .. })
+                        && (self.write && other.texel_load || self.texel_load && other.write)
+                });
         }
         // An interlocked texture operation reads a texel even when there
         // is no separate TextureLoad. It also requires a live atomic view.
@@ -537,7 +538,11 @@ impl ResourceAccess {
                     ));
                 }
                 slot.gpu_va != 0
-                    && super::sampler::valid_slot(slot.texture_view_id, high as u32, self.comparison)
+                    && super::sampler::valid_slot(
+                        slot.texture_view_id,
+                        high as u32,
+                        self.comparison,
+                    )
                     && f32::from_bits(low).is_finite()
             }
             kind => {
@@ -632,6 +637,8 @@ pub(super) struct Plan {
     pub volume_weights: bool,
     /// Fuse two exact volume planes and round once across depth.
     pub volume_fma: bool,
+    /// Share the 2D footprint and use exact intermediate rows when possible.
+    pub plane_fma: bool,
     /// Pixel texture accesses covered by a prior selection on every incoming path.
     pub reused_texture_slots: std::collections::BTreeSet<super::ir::Id>,
     pub texture_loads: super::texture::LoadGroups,
@@ -744,6 +751,7 @@ impl Plan {
             fuse_mad: false,
             volume_weights: false,
             volume_fma: false,
+            plane_fma: false,
             reused_texture_slots: Default::default(),
             texture_loads: Default::default(),
             texture_updates: Default::default(),

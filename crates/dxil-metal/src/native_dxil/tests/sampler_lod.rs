@@ -243,6 +243,7 @@ fn offline_plane_words_preserve_cube_and_array_overloads() {
 }
 
 mod centers;
+mod plane;
 mod split;
 
 const RGB_WORDS: Passes = Passes {
