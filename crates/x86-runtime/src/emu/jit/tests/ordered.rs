@@ -214,7 +214,7 @@ fn paired_rep_preserves_order_progress_and_comparison_flags() {
     let init: Vec<_> = (0..data.len()).map(|i| (i * 73 + i / 17) as u8).collect();
     for width in [1usize, 2, 4, 8] {
         for copy in [false, true] {
-            for bytes in [64usize, 256, 256 + width, 4096] {
+            for bytes in [64usize, 256, 256 + width, 272, 768, 4096] {
                 let count = bytes / width;
                 let mut a = CodeAssembler::new(64).unwrap();
                 a.mov(ecx, count as u32).unwrap();
@@ -242,8 +242,26 @@ fn paired_rep_preserves_order_progress_and_comparison_flags() {
                 let words = batch.hot_words(ip);
                 let stp = 0xa900_0000 | T1 << 10 | g(7) << 5 | T0;
                 let ldp = 0xa940_0000 | T1 << 10 | g(6) << 5 | T0;
-                assert_eq!(words.contains(&stp), paired);
-                assert_eq!(words.contains(&ldp), paired && copy);
+                let pairs = if !paired {
+                    0
+                } else if bytes % 256 == 0 {
+                    16
+                } else {
+                    1
+                };
+                assert_eq!(words.iter().filter(|&&w| w == stp).count(), pairs);
+                assert_eq!(
+                    words.iter().filter(|&&w| w == ldp).count(),
+                    if copy { pairs } else { 0 }
+                );
+                for (i, &word) in words.iter().enumerate() {
+                    if word == stp {
+                        assert_eq!(words[i - 1], 0xd503_3bbf); // DMB ISH
+                        if copy {
+                            assert_eq!(words[i - 2], ldp);
+                        }
+                    }
+                }
                 for backwards in [false, true] {
                     let src = 8192 + aligned;
                     let other = 16384 + aligned;

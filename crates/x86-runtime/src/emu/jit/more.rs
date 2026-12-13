@@ -1653,19 +1653,25 @@ impl Tr<'_> {
         };
         self.a.dmb_ish();
         let top = self.a.pos;
-        if copy {
-            self.a.ldp_x(T0, T1, g(6), 0);
+        // Unroll a complete divisor of the known trip count to reduce
+        // taken branches on long strings. Keep the original barriers and
+        // commit the registers after each pair, even inside the group.
+        let pairs = if bytes % 256 == 0 { 16 } else { 1 };
+        for _ in 0..pairs {
+            if copy {
+                self.a.ldp_x(T0, T1, g(6), 0);
+            }
+            self.a.dmb_ish();
+            self.a.stp_x(T0, T1, g(7), 0);
+            // Both accesses lie inside one aligned 16-byte granule each. A
+            // synchronous fault on either leaves the exact completed prefix.
+            if copy {
+                self.a.addsub_ri(true, false, false, g(6), g(6), 16, false);
+            }
+            self.a.addsub_ri(true, false, false, g(7), g(7), 16, false);
+            self.a
+                .addsub_ri(true, true, false, g(1), g(1), 128 / bits, false);
         }
-        self.a.dmb_ish();
-        self.a.stp_x(T0, T1, g(7), 0);
-        // Both accesses lie inside one aligned 16-byte granule each. A
-        // synchronous fault on either leaves the exact completed prefix.
-        if copy {
-            self.a.addsub_ri(true, false, false, g(6), g(6), 16, false);
-        }
-        self.a.addsub_ri(true, false, false, g(7), g(7), 16, false);
-        self.a
-            .addsub_ri(true, true, false, g(1), g(1), 128 / bits, false);
         let more = self.a.cbnz(true, g(1));
         self.a.patch(more, top);
         self.a.dmb_ish();
