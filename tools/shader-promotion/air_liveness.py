@@ -4,7 +4,9 @@ import argparse
 from collections import Counter, deque
 from contextlib import contextmanager
 from dataclasses import dataclass
+from graphlib import CycleError, TopologicalSorter
 import gzip
+import hashlib
 from io import BytesIO
 import json
 from pathlib import Path
@@ -218,34 +220,131 @@ def verified_module(data, entry):
         yield llvm, module, stats
 
 
-def inspect(data, entry, details=False):
+def call_path(bodies, entry):
+    """Maximize caller values carried across direct calls plus one local peak."""
+    # Work from leaves up. A DAG can contain exponentially many call paths.
+    edges = {name: {c["callee"] for c in body["calls"] if c["callee"] in bodies}
+             for name, body in bodies.items()}
+    peaks = {}
+    best_call = {}
+    try:
+        for name in TopologicalSorter(edges).static_order():
+            peaks[name] = bodies[name]["peak_words"]
+            for call in bodies[name]["calls"]:
+                if call["callee"] not in bodies:
+                    continue
+                width = call["across_words"] + peaks[call["callee"]]
+                # On ties prefer a local peak, then the first call in IR order.
+                if width > peaks[name]:
+                    peaks[name] = width
+                    best_call[name] = call
+    except CycleError as error:
+        raise ValueError("recursive AIR call graph has no finite call path") from error
+
+    chain = []
+    name = entry
+    while name in best_call:
+        call = best_call[name]
+        chain.append({"caller": name, "instruction": call["instruction"],
+                      "across_words": call["across_words"], "callee": call["callee"]})
+        name = call["callee"]
+    return {
+        "words": peaks[entry], "calls": chain,
+        "peak_function": name, "local_peak_words": bodies[name]["peak_words"],
+    }
+
+
+def inspect(data, entry, details=False, *, reachable=False):
     with verified_module(data, entry) as (llvm, module, stats):
         with llvm.create_target_data(module.data_layout) as layout:
-            blocks, edges, sizes, definitions, positions, sites = graph(
-                module.get_function(entry), layout
-            )
-        for key, field in (("br", "br"), ("switch", "switch"), ("phi", "phi"),
-                           ("successors", "branch_successors")):
-            if sites[key] != stats["entry"][field]:
-                raise ValueError(f"independent {field} counts differ")
-    return {
-        "entry_name": entry, "target": stats["target"], "text_sha256": stats["text_sha256"],
-        "llvm_version": list(llvm.llvm_version_info),
-        "entry": measure(blocks, edges, sizes, definitions, positions, details),
-    }
+            def analyze(name, counts):
+                blocks, edges, sizes, definitions, positions, sites = graph(
+                    module.get_function(name), layout
+                )
+                for key, field in (("br", "br"), ("switch", "switch"), ("phi", "phi"),
+                                   ("successors", "branch_successors")):
+                    if sites[key] != counts[field]:
+                        raise ValueError(f"independent {field} counts differ for {name}")
+                return measure(blocks, edges, sizes, definitions, positions, details)
+
+            root = analyze(entry, stats["entry"])
+            result = {
+                "entry_name": entry, "target": stats["target"], "text_sha256": stats["text_sha256"],
+                "llvm_version": list(llvm.llvm_version_info),
+                "entry": root,
+            }
+            if reachable:
+                defined = {f.name for f in module.functions if not f.is_declaration}
+                if defined != {entry, *stats["helpers"]}:
+                    raise ValueError("independent AIR definition names differ")
+                bodies = {entry: root}
+                external = Counter()
+                pending = [entry]
+                while pending:
+                    for call in bodies[pending.pop()]["calls"]:
+                        name = call["callee"]
+                        if name not in defined:
+                            external[name] += 1
+                        elif name not in bodies:
+                            bodies[name] = analyze(name, stats["helpers"][name])
+                            pending.append(name)
+                result["call_path"] = call_path(bodies, entry)
+                result["external_calls"] = dict(external)
+                result["helpers"] = {k: v for k, v in bodies.items() if k != entry}
+    return result
+
+
+def inspect_module_list(data, analyze):
+    """Verify every labelled definition in one metal-objdump MODULE_LIST."""
+    header = re.match(rb"[^\r\n]+:\r?\nDisassembly of section MODULE_LIST:\r?\n\r?\n", data)
+    labels = list(re.finditer(rb"^0x([0-9a-fA-F]{1,16}) -- ([-a-zA-Z$._0-9]+):\r?\n", data, re.M))
+    if not header or not labels or header.end() != labels[0].start():
+        raise ValueError("expected a Metal MODULE_LIST with labelled entries")
+    previous = -1
+    modules = {}
+    for i, label in enumerate(labels):
+        offset = int(label[1], 16)
+        name = label[2].decode("ascii")
+        if offset <= previous or name in modules:
+            raise ValueError("duplicate name or out-of-order Metal module")
+        previous = offset
+        end = labels[i + 1].start() if i + 1 < len(labels) else len(data)
+        # Require the label, source name and an actual function definition to
+        # agree. Never let one module supply a missing entry in another.
+        expected = b'source_filename = "' + label[2] + b'"'
+        if not data.startswith((expected + b"\n", expected + b"\r\n"), label.end(), end):
+            raise ValueError("Metal module label and source filename disagree")
+        modules[name] = analyze(data[label.start():end], name)
+    if len({row["target"] for row in modules.values()}) != 1:
+        raise ValueError("mixed AIR targets in Metal library")
+    return {"text_sha256": hashlib.sha256(data).hexdigest(), "modules": modules}
+
+
+def inspect_library(data, details=False, *, reachable=False):
+    return inspect_module_list(
+        data, lambda part, name: inspect(part, name, details, reachable=reachable)
+    )
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("disassembly", type=Path)
-    parser.add_argument("--entry", required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--entry", help="function in a single AIR module")
+    mode.add_argument("--module-list", action="store_true",
+                      help="inspect each labelled entry in one Metal library separately")
     parser.add_argument("--details", action="store_true")
+    parser.add_argument("--reachable", action="store_true",
+                        help="measure directly called helpers and the largest sum along a call path")
     args = parser.parse_args(argv)
     try:
         data = args.disassembly.read_bytes()
         if data.startswith(b"\x1f\x8b"):
             data = gzip.decompress(data)
-        result = inspect(data, args.entry, args.details)
+        if args.module_list:
+            result = inspect_library(data, args.details, reachable=args.reachable)
+        else:
+            result = inspect(data, args.entry, args.details, reachable=args.reachable)
     except (ValueError, RuntimeError, OSError, EOFError, zlib.error) as error:
         parser.error(str(error))
     print(json.dumps(result, sort_keys=True))

@@ -18,6 +18,24 @@ def step(n, dest, *uses):
 
 
 class Transfers(unittest.TestCase):
+    def test_iterative_call_path_and_tie_breaks(self):
+        def body(peak, *children):
+            calls = [{"callee": name, "across_words": width, "instruction": i}
+                     for i, (name, width) in enumerate(children, 1)]
+            return {"peak_words": peak, "calls": calls}
+
+        graph = {"a": body(6, ("b", 3), ("c", 0)), "b": body(3), "c": body(6)}
+        self.assertEqual(live.call_path(graph, "a")["calls"], [])
+        graph["a"]["peak_words"] = 4
+        self.assertEqual(live.call_path(graph, "a")["peak_function"], "b")
+        # Several callers can reach the same helper. Do not add the peak of
+        # one callee to unrelated values carried across a different call.
+        graph["c"] = body(7, ("b", 0))
+        self.assertEqual(live.call_path(graph, "a")["words"], 7)
+        chain = {str(i): body(1, (str(i + 1), 1)) for i in range(1500)}
+        chain["1500"] = body(1)
+        self.assertEqual(live.call_path(chain, "0")["words"], 1501)
+
     def test_diamond_inputs_live_on_their_own_edges(self):
         # Each predecessor defines its own candidate for phi 5.
         blocks = [
@@ -107,6 +125,66 @@ class VerifiedAir(unittest.TestCase):
         }])
         self.assertNotIn("values", live.inspect(MODULE.encode(), "entry")["entry"])
 
+    def test_nested_calls_use_the_matching_caller_site(self):
+        # Entry keeps a double across the first call but just one i32
+        # across the second. The middle function carries its input.
+        # The leaf has an eight-word intermediate. Unused bodies cannot
+        # affect the answer, even if they contain a recursive call.
+        body = """declare <8 x i32> @external(i32)
+define i32 @leaf(i32 %v) {
+  %vec = call <8 x i32> @external(i32 %v)
+  %sum = extractelement <8 x i32> %vec, i32 2
+  ret i32 %sum
+}
+define i32 @middle(i32 %v) {
+  %r = call i32 @leaf(i32 %v)
+  %sum = add i32 %r, %v
+  ret i32 %sum
+}
+define i32 @entry(i32 %v, double %d) {
+  %a = call i32 @middle(i32 %v)
+  %n = fptosi double %d to i32
+  %b = call i32 @middle(i32 %n)
+  %sum = add i32 %a, %b
+  ret i32 %sum
+}
+define i32 @unused(i32 %x) {
+  %r = call i32 @unused(i32 %x)
+  ret i32 %r
+}
+"""
+        data = (HEADER + body).encode()
+        plain = live.inspect(data, "entry", True)
+        self.assertNotIn("helpers", plain)
+        result = live.inspect(data, "entry", True, reachable=True)
+        self.assertEqual(result["entry"], plain["entry"])
+        self.assertEqual(set(result["helpers"]), {"middle", "leaf"})
+        self.assertEqual(result["external_calls"], {"external": 1})
+        self.assertEqual(result["helpers"]["leaf"]["peak_words"], 8)
+        self.assertEqual(result["helpers"]["middle"]["calls"][0]["across_ids"], [1])
+        self.assertEqual(result["call_path"], {
+            "words": 11, "peak_function": "leaf", "local_peak_words": 8,
+            "calls": [
+                {"caller": "entry", "callee": "middle", "instruction": 1, "across_words": 2},
+                {"caller": "middle", "callee": "leaf", "instruction": 1, "across_words": 1},
+            ],
+        })
+        with self.assertRaisesRegex(ValueError, "recursive"):
+            live.inspect(data, "unused", reachable=True)
+        # The loop is now mutual and reachable from the original entry.
+        recursive = data.replace(b"call i32 @leaf(", b"call i32 @entry(").replace(
+            b"@entry(i32 %v)\n", b"@entry(i32 %v, double 0.0)\n")
+        with self.assertRaisesRegex(ValueError, "recursive"):
+            live.inspect(recursive, "entry", reachable=True)
+
+    def test_declarations_are_not_helpers(self):
+        report = live.inspect(MODULE.encode(), "entry", reachable=True)
+        self.assertEqual(report["external_calls"], {"fetch": 1})
+        self.assertEqual(report["helpers"], {})
+        self.assertEqual(report["call_path"], {
+            "words": 5, "peak_function": "entry", "local_peak_words": 5, "calls": [],
+        })
+
     def test_repeated_switch_destination_and_struct_width(self):
         # Two edges to block b count separately in a switch. They transport
         # the same one live value, with no padding between the fields.
@@ -148,6 +226,10 @@ b:
             with redirect_stdout(out):
                 live.main([str(file), "--entry", "entry", "--details"])
             self.assertEqual(json.loads(out.getvalue()), live.inspect(MODULE.encode(), "entry", True))
+            out = StringIO()
+            with redirect_stdout(out):
+                live.main([str(file), "--entry", "entry", "--reachable"])
+            self.assertEqual(json.loads(out.getvalue()), live.inspect(MODULE.encode(), "entry", reachable=True))
             file.write_bytes(file.read_bytes()[:-3])
             with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
                 live.main([str(file), "--entry", "entry"])

@@ -13,6 +13,7 @@ import unittest
 from unittest.mock import patch
 
 import air_branches as air
+import air_liveness as live
 
 HEADER = """source_filename = "branches"
 target datalayout = "e-p:64:64-i64:64-n8:16:32:64"
@@ -86,6 +87,13 @@ class ModuleList(unittest.TestCase):
         for name, part in [("check", data[first:last]), ("paint", data[last:])]:
             self.assertEqual(output["modules"][name], air.inspect(part, name))
             self.assertEqual(output["modules"][name]["reachable"]["br"], 7)
+        calls = live.inspect_library(data, reachable=True)
+        self.assertEqual(calls["text_sha256"], output["text_sha256"])
+        for name, row in calls["modules"].items():
+            self.assertEqual(row["text_sha256"], output["modules"][name]["text_sha256"])
+            self.assertEqual(row["entry_name"], name)
+            self.assertEqual(set(row["helpers"]), {"probe"})
+            self.assertEqual(row["external_calls"], {"texture_condition": 1})
         with self.assertRaisesRegex(ValueError, "multiple"):
             air.inspect(data, "check")
 
@@ -104,6 +112,8 @@ class ModuleList(unittest.TestCase):
             self.assertNotEqual(data, bad)
             with self.subTest(case=i), self.assertRaises((ValueError, RuntimeError)):
                 air.inspect_library(bad)
+            with self.subTest(live=i), self.assertRaises((ValueError, RuntimeError)):
+                live.inspect_library(bad, reachable=True)
 
     def test_compressed_module_list_cli(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -113,6 +123,10 @@ class ModuleList(unittest.TestCase):
             with redirect_stdout(out):
                 air.main([str(listing), "--module-list"])
             self.assertEqual(json.loads(out.getvalue()), air.inspect_library(library()))
+            out = StringIO()
+            with redirect_stdout(out):
+                live.main([str(listing), "--module-list", "--reachable", "--details"])
+            self.assertEqual(json.loads(out.getvalue()), live.inspect_library(library(), True, reachable=True))
 
 
 def cyclic(rows):

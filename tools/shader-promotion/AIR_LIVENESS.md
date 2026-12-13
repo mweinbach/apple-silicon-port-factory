@@ -25,7 +25,7 @@ disassembly hash alone cannot identify which pipeline ran.
 ## Reading the report
 
 The parser accepts one 64-bit AIR module, verifies it with LLVM, and
-checks branch, successor and phi counts against `branch_sites.py`. Only
+checks branch, successor and phi counts against `branch_sites.py`. By default, only
 the named entry is analyzed. Calls use their operands and define their
 result in the caller. Callee bodies have separate lifetimes.
 
@@ -63,6 +63,38 @@ instructions or change their order. The report does not measure physical
 registers, spills, GPU occupancy or time. Compare candidates with original
 readbacks and paired GPU measurements under the
 [performance protocol](README.md) before considering a change.
+
+## Include the helper calls
+
+```sh
+python3 -B tools/shader-promotion/air_liveness.py example.ll \
+  --entry port_compute --reachable --details > calls.json
+```
+
+For a library with multiple labelled entries, replace `--entry port_compute`
+with `--module-list`. Each module has an independent call graph, even
+when two modules share a helper name.
+
+Use `--reachable` when comparing a shader before and after extracting
+helpers. Each definition reached by a direct call gets the same analysis
+and independent control-flow checks as the entry. Uncalled definitions
+stay out of the report. The `helpers` map excludes the entry. Value IDs
+are local to each function. The tool lists calls to declarations, including
+intrinsics, under `external_calls` with static site counts. No function
+body is available for those targets.
+
+For each function, compare its local peak with the `across_words`
+at a particular call plus the callee's peak along that call path. Keep
+the largest of these alternatives. The `call_path` report gives that
+sum for the entry, the contributing call sites and the function with
+the terminal local peak. A local peak wins a tie, then the first call in
+instruction order. Reachable recursion makes this analysis fail.
+
+This comparison helps identify work that moved out of the entry. It
+can count an argument and its caller's surviving value separately.
+It cannot account for register sharing, spills, rematerialization,
+inlining or scheduling in the device compiler. Check GPU time and
+resource use on the target device before making a performance decision.
 
 ## Find what triggers a branch
 
