@@ -44,7 +44,11 @@ fn prioritize_only_complete_ordered_joins() {
             assert_eq!(b.msl.matches("slots[pf_slot").count(), 1);
             assert_eq!(b.msl.matches("const uint pf_match").count(), 1);
             assert_eq!(b.msl.matches(" = 2u + ctz(pf_match").count(), 1);
-            assert_eq!(b.msl.matches("if (pf_pending").count(), 2);
+            assert_eq!(b.msl.matches("if (pf_pending").count(), 1);
+            let rank = b.msl.lines().find(|l| l.contains("ctz(pf_match")).unwrap();
+            assert!(rank.ends_with(" | 8u);"));
+            let (_, body) = b.msl.split_once("if (pf_pending").unwrap();
+            assert!(body.contains("slots[pf_slot"));
             assert!(!a.msl.contains("pf_match"));
             assert_eq!(
                 b.optimizations

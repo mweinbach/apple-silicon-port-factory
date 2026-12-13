@@ -145,8 +145,36 @@ impl Priority {
         Some(n)
     }
 
+    /// Move the fallback copies only across the selected sample. Every test
+    /// has already executed. Require actual constants, and exclude even a
+    /// hypothetical sample that consumes an old join destination.
+    fn literal_miss(&self, ir: &Shader) -> bool {
+        let from = self.steps.last().unwrap().0;
+        let mut found = false;
+        for inst in &ir.blocks[self.to].code {
+            let Op::Phi(pred) = &inst.op else { break };
+            let Some(index) = pred.iter().position(|&b| b == from) else {
+                return false;
+            };
+            let Some((&input, id)) = inst.args.get(index).zip(inst.result) else {
+                return false;
+            };
+            if ir.bits(input).is_err()
+                || ir.refined.contains_key(&input)
+                || self
+                    .steps
+                    .iter()
+                    .any(|&(_, b)| ir.blocks[b].code.iter().any(|i| i.args.contains(&id)))
+            {
+                return false;
+            }
+            found = true;
+        }
+        found
+    }
+
     /// The caller emitted the first block, including its comparison.
-    /// The mask chooses a descriptor only when at least one bit is set.
+    /// The pending flag enables a sample only when a mask bit is set.
     /// Its zero path copies the exact original fallback PHIs in parallel.
     pub(in crate::native_dxil::emit) fn select(
         &self,
@@ -167,14 +195,101 @@ impl Priority {
         }
         writeln!(code, "const uint pf_match{to} = {};", terms.join(" | ")).unwrap();
         writeln!(code, "pf_pending{to} = pf_match{to} != 0u;").unwrap();
-        writeln!(code, "if (pf_pending{to}) {{").unwrap();
-        writeln!(code, "  pf_slot{to} = {}u + ctz(pf_match{to});", self.base).unwrap();
-        code.push_str("} else {\n");
         let mut miss = String::new();
         flow::copy_values(&mut miss, ir, self.steps.last().unwrap().0, to)?;
-        flow::indented(&mut code, &miss, 1);
-        code.push_str("}\n");
+        if self.literal_miss(ir) {
+            // For a hit, setting the last valid bit never changes the first
+            // set bit. A miss still gets an in-range slot, but the original
+            // pending guard at the join prevents any descriptor access.
+            let last = 1u32 << (self.steps.len() - 1);
+            writeln!(
+                code,
+                "pf_slot{to} = {}u + ctz(pf_match{to} | {last}u);",
+                self.base
+            )
+            .unwrap();
+            code.push_str(&miss);
+        } else {
+            writeln!(code, "if (pf_pending{to}) {{").unwrap();
+            writeln!(code, "  pf_slot{to} = {}u + ctz(pf_match{to});", self.base).unwrap();
+            code.push_str("} else {\n");
+            flow::indented(&mut code, &miss, 1);
+            code.push_str("}\n");
+        }
         flow::indented(out, &code, depth);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_seed_literal_misses_unused_by_any_sample() {
+        let p = Priority {
+            steps: vec![(0, 1), (2, 3), (4, 5)],
+            base: 2,
+            to: 6,
+        };
+        let mut ir = Shader {
+            blocks: (0..=6).map(|_| Block::default()).collect(),
+            values: [Data::Zero, Data::Result, Data::Undef, Data::Result]
+                .into_iter()
+                .map(|data| Value { ty: FLOAT, data })
+                .collect(),
+            ..Shader::default()
+        };
+        let inst = |block, result, op, args| Inst {
+            loc: Location {
+                block,
+                instruction: 0,
+            },
+            result,
+            op,
+            args,
+        };
+        ir.blocks[6].code.push(inst(
+            6,
+            Some(3),
+            Op::Phi(vec![1, 3, 4, 5]),
+            vec![1, 1, 0, 1],
+        ));
+        assert!(p.literal_miss(&ir));
+        for v in [1, 2, 3] {
+            ir.blocks[6].code[0].args[2] = v;
+            assert!(!p.literal_miss(&ir));
+        }
+        // A runtime fallback is read only on the actual miss. The
+        // selected rank is also guarded when no sentinel is available.
+        ir.blocks[6].code[0].args[2] = 1;
+        for &(from, yes) in &p.steps {
+            let cond = ir.values.len();
+            ir.values.push(Value {
+                ty: BOOL,
+                data: Data::Result,
+            });
+            ir.blocks[from].exit = Exit::Branch {
+                cond,
+                yes,
+                no: from + 2,
+            };
+        }
+        let mut text = String::new();
+        let blocks = vec![String::new(); ir.blocks.len()];
+        p.select(&mut text, &ir, &blocks, 0).unwrap();
+        let (prefix, branch) = text.split_once("if (pf_pending6) {").unwrap();
+        let (hit, miss) = branch.split_once("} else {").unwrap();
+        assert!(!prefix.contains("next3"));
+        assert!(!hit.contains("next3"));
+        assert!(hit.contains("pf_slot6 = 2u + ctz(pf_match6);"));
+        assert!(miss.contains("const auto next3 = v1;"));
+        assert!(miss.contains("v3 = next3;"));
+
+        ir.blocks[6].code[0].args[2] = 0;
+        ir.blocks[5]
+            .code
+            .push(inst(5, Some(1), Op::Extract(0), vec![3]));
+        assert!(!p.literal_miss(&ir));
     }
 }
