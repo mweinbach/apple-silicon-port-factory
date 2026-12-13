@@ -26,6 +26,9 @@ impl Tr<'_> {
         if self.xpin && self.xon && self.batch_packed_fp(end, wide, g(index)) {
             return;
         }
+        if self.xpin && self.xon && self.scalar_chains(end, wide, g(index)) {
+            return;
+        }
         if self.body > 8 {
             return;
         }

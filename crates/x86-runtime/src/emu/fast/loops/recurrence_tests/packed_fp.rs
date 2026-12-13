@@ -223,3 +223,166 @@ fn packed_powers_handle_lane_overflow_zero_selectors_and_aliases() {
         }
     }
 }
+
+#[test]
+fn scalar_chains_scale_trip_counts_without_reassociating_roundings() {
+    let _reset = Reset;
+    jit::test_set_knobs(jit::TestKnobs {
+        fast_nan: Some(false),
+        xmm_pin: Some(true),
+        xmmreg: Some(true),
+        aot_opt: Some(true),
+        ..jit::TestKnobs::NONE
+    });
+    for case in 0..8 {
+        let bytes = loop_bytes(case & 1 == 0, |a| match case {
+            0 | 1 => {
+                for _ in 0..(4 << case) {
+                    a.addss(xmm0, xmm4).unwrap();
+                }
+            }
+            2 => {
+                for _ in 0..2 {
+                    a.vaddss(xmm0, xmm0, xmm4).unwrap();
+                    a.addss(xmm1, xmm4).unwrap();
+                    a.addss(xmm2, xmm4).unwrap();
+                    a.subss(xmm3, xmm5).unwrap();
+                }
+            }
+            3 => {
+                for _ in 0..2 {
+                    a.subsd(xmm0, xmm4).unwrap();
+                    a.vaddsd(xmm1, xmm1, xmm5).unwrap();
+                }
+            }
+            4 => {
+                a.addss(xmm0, xmm4).unwrap();
+                a.addss(xmm4, xmm5).unwrap();
+            }
+            5 => {
+                a.addss(xmm0, xmm4).unwrap();
+                a.subss(xmm0, xmm4).unwrap();
+            }
+            6 => {
+                a.addss(xmm0, xmm4).unwrap();
+                a.addss(xmm0, xmm5).unwrap();
+            }
+            _ => {
+                a.addss(xmm0, xmm4).unwrap();
+                a.addsd(xmm0, xmm4).unwrap();
+            }
+        });
+        let mut native = Native::compile(&bytes);
+        // SAFETY: The guest buffer lives until after both engines finish.
+        let mut batch = unsafe { VerifyAotBatch::build(&[native.ip], 1) }.unwrap();
+        unsafe { batch.apply_intra_links() };
+        let (enter, entry) = batch.block_entry(native.ip).unwrap();
+        for (stub, code) in [(None, native.code), (Some(enter), entry)] {
+            native.enter = stub;
+            native.code = code;
+            vector_tests::with_upper_state(|mut cpu| {
+                for rounding in 0..4 {
+                    cpu.jx.mxcsr = 0x1f80 | (rounding << 13);
+                    let _guard = unsafe { GuestFpcrGuard::enter(&raw const cpu.jx.mxcsr) };
+                    for (x, y) in [
+                        (0x3f820001, 0x33800000),
+                        (0x3fffffff, 0x3a800000),
+                        (0xc0450123, 0x39000000),
+                        (0xff800000, 0x7f800000),
+                        (1, 0x80000001),
+                        (0x80000000, 0),
+                        (0x7fc01234, 0xff801234),
+                        (0x3f800001, 0xffc12345),
+                    ] {
+                        for i in 0..6 {
+                            let bits = if i < 4 { x } else { y };
+                            let low = if case == 3 {
+                                (f32::from_bits(bits) as f64).to_bits()
+                            } else {
+                                bits as u64
+                            };
+                            cpu.xmm[i] = (0xabc0u128 + i as u128) << 64 | u128::from(low);
+                        }
+                        for n in [31u32, 33, 64, 65, 129, 257, 519] {
+                            cpu.gpr[9] = u64::from(n);
+                            native.check(&cpu, n);
+                        }
+                        cpu.gpr[9] = u64::MAX;
+                        native.check_partial(&cpu, 130 * native.ops.len() as i64 + 1);
+                    }
+                }
+            });
+        }
+    }
+}
+
+#[test]
+fn packed_progressions_require_every_lane_to_agree_with_real_roundings() {
+    let _reset = Reset;
+    jit::test_set_knobs(jit::TestKnobs {
+        fast_nan: Some(false),
+        xmm_pin: Some(true),
+        xmmreg: Some(true),
+        aot_opt: Some(true),
+        ..jit::TestKnobs::NONE
+    });
+    let pack = |xs: [u32; 4]| {
+        xs.into_iter()
+            .rev()
+            .fold(0u128, |v, x| v << 32 | u128::from(x))
+    };
+    for op in 0..4 {
+        let bytes = loop_bytes(op & 1 == 0, |a| match op {
+            0 => a.addps(xmm2, xmm5).unwrap(),
+            1 => a.vsubps(xmm2, xmm2, xmm5).unwrap(),
+            2 => a.mulps(xmm2, xmm5).unwrap(),
+            _ => a.vdivps(xmm2, xmm2, xmm5).unwrap(),
+        });
+        let mut native = Native::compile(&bytes);
+        // SAFETY: Both code objects and the original loop remain live.
+        let mut batch = unsafe { VerifyAotBatch::build(&[native.ip], 1) }.unwrap();
+        unsafe { batch.apply_intra_links() };
+        let (enter, entry) = batch.block_entry(native.ip).unwrap();
+        for (stub, code) in [(None, native.code), (Some(enter), entry)] {
+            native.enter = stub;
+            native.code = code;
+            vector_tests::with_upper_state(|mut cpu| {
+                for rc in 0..4 {
+                    for flush in [0, 0x8040] {
+                        cpu.jx.mxcsr = 0x1f80 | (rc << 13) | flush;
+                        let _guard = unsafe { GuestFpcrGuard::enter(&raw const cpu.jx.mxcsr) };
+                        for i in 0..32 {
+                            let seed = (i as u32).wrapping_mul(0x932d_01c9);
+                            let mut xs = [0x3f88_0001, 0xbf91_0001, 0x3f98_0000, 0xbfa0_0017];
+                            let mut ys = if op < 2 {
+                                [0x3980_0000, 0xb980_0000, 0x33c0_0000, 0x33c0_0000]
+                            } else {
+                                [0x3f80_0001, 0x3f80_0010, 0x3f7f_fffe, 0x3f80_0005]
+                            };
+                            let lane = i & 3;
+                            match i / 4 {
+                                0 => {}
+                                1 => xs[lane] = 0x3fff_ffff,
+                                2 => ys[lane] = 0x7f80_0081,
+                                3 => xs[lane] = 0x8000_0001,
+                                4 => xs[lane] = 0x7f7f_ffff,
+                                5 => ys[lane] = 0x3380_0000,
+                                6 => xs[lane] ^= seed & 0x007f_ffff,
+                                _ => {
+                                    xs[lane] = seed;
+                                    ys[lane] = seed.rotate_left(19);
+                                }
+                            }
+                            cpu.xmm[2] = pack(xs);
+                            cpu.xmm[5] = pack(ys);
+                            for n in [255u32, 256, 257, 520] {
+                                cpu.gpr[9] = n.into();
+                                native.check(&cpu, n);
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    }
+}

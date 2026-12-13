@@ -84,7 +84,19 @@ impl Tr<'_> {
         reads_high: bool,
         emit: impl FnOnce(&mut Self),
     ) {
-        self.a.addsub_ri(wide, true, true, ZR, c, WINDOW, false);
+        self.fixed_trips(wide, c, reads_high, WINDOW, emit);
+    }
+
+    fn fixed_trips(
+        &mut self,
+        wide: bool,
+        c: u32,
+        reads_high: bool,
+        trips: u32,
+        emit: impl FnOnce(&mut Self),
+    ) {
+        debug_assert!((1..=WINDOW).contains(&trips));
+        self.a.addsub_ri(wide, true, true, ZR, c, trips, false);
         let short = self.a.bcond(LS);
         // A 64-bit read can see pre-existing high bits until the
         // first normal 32-bit decrement has zero-extended the value.
@@ -92,18 +104,84 @@ impl Tr<'_> {
             self.a.lsr_i(true, T1, c, 32);
             self.a.cbnz(false, T1)
         });
-        let cost = self.budget_len as u64 * 8 * u64::from(WINDOW);
+        let cost = self.budget_len as u64 * 8 * u64::from(trips);
         self.a.mov_imm(true, T0, cost);
         self.a.addsub_rr(true, true, true, ZR, XBUD, T0, 0);
         let limited = self.a.bcond(LT);
         self.a.addsub_rr(true, true, false, XBUD, XBUD, T0, 0);
         emit(self);
-        self.a.addsub_ri(wide, true, false, c, c, WINDOW, false);
+        self.a.addsub_ri(wide, true, false, c, c, trips, false);
         self.a.bind(limited);
         if let Some(at) = dirty {
             self.a.bind(at);
         }
         self.a.bind(short);
+    }
+
+    /// Run one full rounding proof per independent low lane. Each guest
+    /// trip contributes the same power-of-two number of operations to every
+    /// destination. Scale the trip count, never the floating-point operand.
+    pub(super) fn scalar_chains(&mut self, end: usize, wide: bool, c: u32) -> bool {
+        use fast::*;
+        if self.fast_nan || !matches!(end, 2 | 4 | 8) || self.live[0] != 0 {
+            return false;
+        }
+        let mut chains = [None::<Scalar>; 4];
+        let mut uses = [0u32; 4];
+        let mut written = 0u16;
+        let mut inputs = 0u16;
+        let mut len = 0;
+        for op in &self.ops[..end] {
+            if op.kind != K_VFP_RR || !matches!(op.x & 63, 0 | 1 | 6 | 7) {
+                return false;
+            }
+            let Some(s) = Scalar::parse(core::slice::from_ref(op)) else {
+                return false;
+            };
+            if op.w & 3 == VM_V128 && (self.ymm_clean & self.zmm_clean) & (1 << s.dst) == 0 {
+                return false;
+            }
+            let slot = chains[..len].iter().position(|v| v.unwrap().dst == s.dst);
+            let i = if let Some(i) = slot {
+                let first = chains[i].unwrap();
+                if (s.double, s.binary, s.rhs) != (first.double, first.binary, first.rhs) {
+                    return false;
+                }
+                i
+            } else {
+                if len == chains.len() {
+                    return false;
+                }
+                chains[len] = Some(s);
+                len += 1;
+                len - 1
+            };
+            uses[i] += 1;
+            written |= 1 << s.dst;
+            inputs |= 1 << s.rhs;
+        }
+        if written & inputs != 0 || uses[..len].iter().any(|&n| n != uses[0]) {
+            return false;
+        }
+        // Before the first ordinary trip either operand could still be a
+        // signaling NaN. Let the original path resolve quieting and priority.
+        let mut fallback = Vec::new();
+        for s in chains.iter().flatten() {
+            for reg in [s.dst, s.rhs] {
+                self.a.fcmp(s.double, xh(reg), xh(reg));
+                fallback.push(self.a.bcond(VS));
+            }
+        }
+        let trips = WINDOW / uses[0];
+        self.fixed_trips(wide, c, false, trips, |tr| {
+            for s in chains.into_iter().flatten() {
+                tr.scalar_window(s);
+            }
+        });
+        for branch in fallback {
+            self.a.bind(branch);
+        }
+        true
     }
 
     /// T2 = the number of additional complete guest iterations. Leave at

@@ -49,7 +49,7 @@ pub(in crate::emu) struct Scalar {
 }
 
 impl Scalar {
-    pub(super) fn parse(expr: &[FastOp]) -> Option<Self> {
+    pub(in crate::emu) fn parse(expr: &[FastOp]) -> Option<Self> {
         let [first, rest @ ..] = expr else {
             return None;
         };

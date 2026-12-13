@@ -73,6 +73,16 @@ impl Tr<'_> {
                 }
             }
         }
+        let exact = if end == 1 && halves == 1 && !double && ops[0].r0 != ops[0].r1 {
+            Some(packed_progression(
+                &mut self.a,
+                xh(ops[0].r0),
+                xh(ops[0].r1),
+                (ops[0].x & 63) - first,
+            ))
+        } else {
+            None
+        };
         for reg in 0..16 {
             if modified & (1u16 << reg) != 0 {
                 for half in 0..halves {
@@ -108,6 +118,9 @@ impl Tr<'_> {
             self.a.v_ins_d(7, 0, T3);
             self.a.v_ins_d(7, 1, T4);
         }
+        if let Some(exact) = exact {
+            self.a.bind(exact);
+        }
         for reg in 0..16 {
             if modified & (1u16 << reg) != 0 {
                 for half in 0..halves {
@@ -125,4 +138,65 @@ impl Tr<'_> {
         }
         true
     }
+}
+
+/// Check all four lanes using the uniform-spacing argument in
+/// fast::loops::recurrence::scalar. Only the first and last operations
+/// use floating point. Integer encodings describe the intermediate grid.
+/// Success jumps to the caller's commit with the result in v0. Failure
+/// falls through to ordered execution from the unchanged pinned inputs.
+/// Uses v0..v5 and T1. Both operands are outside that scratch set.
+fn packed_progression(a: &mut Asm, dst: u32, rhs: u32, op: u8) -> usize {
+    use crate::emu::fast::loops::recurrence::WINDOW;
+    const _: () = assert!(WINDOW == 256);
+    debug_assert!(dst >= 6 && rhs >= 6 && dst != rhs);
+    a.addsub_ri(false, true, true, ZR, XA, WINDOW, false);
+    let partial = a.bcond(NE);
+
+    a.v_farith(false, op, 0, dst, rhs);
+    a.neon_3same(true, 2, 16, 1, 0, dst); // step = next - start
+    a.v_shl_i(32, 2, 1, WINDOW.trailing_zeros());
+    a.neon_3same(false, 2, 16, 2, 2, dst); // end = start + WINDOW * step
+
+    // The start, first output and proposed end must have the same
+    // exponent and sign. Only then does the scaled step fit in i32.
+    a.v_eor(3, dst, 0);
+    a.v_eor(4, dst, 2);
+    a.v_orr(3, 3, 4);
+    a.v_shr_i(true, 32, 3, 3, 23);
+    // Reject exponent 0, 1, 254 or 255 and binade edges. As in the
+    // scalar proof this keeps the final probe clear of range boundaries.
+    a.v_shl_i(32, 4, dst, 1);
+    a.v_shr_i(true, 32, 4, 4, 25);
+    a.v_cmeq0(2, 5, 4);
+    a.v_orr(3, 3, 5);
+    a.mov_imm(false, T1, 127);
+    a.v_dup(2, 5, T1);
+    a.v_eor(4, 4, 5);
+    a.v_cmeq0(2, 4, 4);
+    a.v_orr(3, 3, 4);
+    for reg in [dst, 2] {
+        a.v_shl_i(32, 4, reg, 9);
+        a.v_cmeq0(2, 4, 4);
+        a.v_orr(3, 3, 4);
+    }
+    let valid = |a: &mut Asm| {
+        a.v_cmeq0(2, 3, 3);
+        a.v_uminv_s(3, 3);
+        a.fmov_fg(false, T1, 3);
+    };
+    valid(a);
+    let edge = a.cbz(false, T1);
+
+    // Check the last add/sub/mul/div in the live guest rounding mode.
+    // A constant halfway tie with an odd stride cannot pass both ends
+    // of this even-sized window. Check bits, including the sign.
+    a.neon_3same(true, 2, 16, 0, 2, 1);
+    a.v_farith(false, op, 0, 0, rhs);
+    a.v_eor(3, 0, 2);
+    valid(a);
+    let exact = a.cbnz(false, T1);
+    a.bind(edge);
+    a.bind(partial);
+    exact
 }
