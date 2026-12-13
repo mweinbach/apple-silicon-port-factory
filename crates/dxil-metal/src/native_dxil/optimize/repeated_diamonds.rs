@@ -5,7 +5,7 @@
 //! before that decision. Keep the two arms separate (including a guarded
 //! divide), and leave every resource access on its original path.
 use super::*;
-use crate::native_dxil::{graphics, memory, ray_query, refactor, wave};
+use crate::native_dxil::{refactor, wave};
 use std::collections::BTreeSet;
 
 #[derive(Clone, Copy)]
@@ -371,34 +371,6 @@ impl Fold {
             }
         }
     }
-}
-
-// A completed prefix can contain wave votes and barriers. Reject any
-// candidate from which a lane-sensitive instruction is still reachable,
-// including through a loop back-edge. Keep memory order and participation.
-fn safe_suffix(ir: &Shader, pred: &[Vec<usize>]) -> Vec<bool> {
-    let mut safe = vec![true; pred.len()];
-    let mut stack = Vec::new();
-    for (b, block) in ir.blocks.iter().enumerate() {
-        if block.code.iter().any(|i| match i.op {
-            Op::Dx { opcode, .. } => {
-                wave::is_opcode(opcode)
-                    || ray_query::is_opcode(opcode)
-                    || graphics::derivative(i)
-                    || matches!(opcode,70|78..=80|244..=246)
-            }
-            Op::Memory(memory::Access::Atomic(_)) => true,
-            _ => false,
-        }) {
-            stack.push(b)
-        }
-    }
-    while let Some(b) = stack.pop() {
-        if std::mem::replace(&mut safe[b], false) {
-            stack.extend(pred[b].iter().copied());
-        }
-    }
-    safe
 }
 
 pub(super) fn fold(ir: &mut Shader, changes: &mut Vec<Optimization>) -> Result<bool> {

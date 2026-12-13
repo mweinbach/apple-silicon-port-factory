@@ -18,6 +18,7 @@ mod observed_halves;
 mod loop_values;
 mod identities;
 mod reciprocal;
+mod octahedral;
 mod repeated_diamonds;
 mod corpus;
 mod gather;

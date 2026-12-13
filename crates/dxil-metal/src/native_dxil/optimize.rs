@@ -14,6 +14,7 @@ pub(super) use exit_tails::independent_exits;
 pub(super) use exit_tails::rotate::Rotation;
 mod guarded_floors;
 mod guarded_roots;
+mod octahedral;
 mod identities;
 mod joined_arithmetic;
 mod loop_values;
@@ -82,6 +83,8 @@ pub struct Passes {
     pub output_vectors: bool,
     /// Move a positive-zero bypass before a scalar square root.
     pub guarded_roots: bool,
+    /// Use signed minima for exact, split octahedral coordinate folds.
+    pub octahedral_coordinates: bool,
     /// Move a matching scalar operation from two arms to their join.
     pub joined_arithmetic: bool,
     /// Combine short scalar conditions with a common exit and identical incoming values.
@@ -404,6 +407,7 @@ impl Passes {
         shared_pixel_outputs: false,
         output_vectors: false,
         guarded_roots: false,
+        octahedral_coordinates: false,
         joined_arithmetic: false,
         adjacent_tests: false,
         direct_phi_edges: false,
@@ -582,6 +586,7 @@ impl Default for Passes {
             shared_pixel_outputs: cfg!(feature = "experimental-shared-pixel-outputs"),
             output_vectors: cfg!(feature = "experimental-output-vectors"),
             guarded_roots: cfg!(feature = "experimental-guarded-roots"),
+            octahedral_coordinates: cfg!(feature = "experimental-octahedral-coordinates"),
             joined_arithmetic: cfg!(feature = "experimental-joined-arithmetic"),
             adjacent_tests: cfg!(feature = "experimental-adjacent-tests"),
             direct_phi_edges: cfg!(feature = "experimental-direct-phi-edges"),
@@ -847,6 +852,14 @@ pub(super) fn run_with(
         {
             prune(ir, &mut original, &mut changes)?;
             validate("repeated_diamonds", ir, &changes, plan)?;
+        }
+        if passes.octahedral_coordinates
+            && !passes.fuse_products
+            && plan.memory.masked_sync.is_none()
+            && octahedral::fold(ir, &mut changes)?
+        {
+            prune(ir, &mut original, &mut changes)?;
+            validate("octahedral_coordinates", ir, &changes, plan)?;
         }
         if thread_joins && threaded_joins::fold(ir, &original, &mut changes)? {
             prune(ir, &mut original, &mut changes)?;
@@ -2256,6 +2269,35 @@ fn rewrite(ir: &mut Shader, mut mode: Rewrite, changes: &mut Vec<Optimization>) 
         }
     }
     Ok(())
+}
+
+// A completed prefix can contain wave votes and barriers. Reject any
+// candidate from which a lane-sensitive instruction is still reachable,
+// including through a loop back-edge. Keep memory order and participation.
+fn safe_suffix(ir: &Shader, pred: &[Vec<usize>]) -> Vec<bool> {
+    use crate::native_dxil::{graphics, memory, ray_query, wave};
+    let mut safe = vec![true; pred.len()];
+    let mut stack = Vec::new();
+    for (b, block) in ir.blocks.iter().enumerate() {
+        if block.code.iter().any(|i| match i.op {
+            Op::Dx { opcode, .. } => {
+                wave::is_opcode(opcode)
+                    || ray_query::is_opcode(opcode)
+                    || graphics::derivative(i)
+                    || matches!(opcode,70|78..=80|244..=246)
+            }
+            Op::Memory(memory::Access::Atomic(_)) => true,
+            _ => false,
+        }) {
+            stack.push(b)
+        }
+    }
+    while let Some(b) = stack.pop() {
+        if std::mem::replace(&mut safe[b], false) {
+            stack.extend(pred[b].iter().copied());
+        }
+    }
+    safe
 }
 
 /// Drop untaken edges, then unreachable blocks. Multiple switch edges can
