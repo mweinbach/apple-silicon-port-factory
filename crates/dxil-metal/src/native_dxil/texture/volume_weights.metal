@@ -109,6 +109,25 @@ inline float4 pf_volume_color(PFRgbSum<44> sum, Axis x, Axis y, Axis z,
 #endif
 #endif
 #if defined(PF_VOLUME_PLANES)
+#if defined(PF_VOLUME_UNSCALED)
+    // Each packed component has at most seven significant bits. Its
+    // integer XY coefficient contributes at most sixteen more. Each
+    // exact product lies on the 2^-20 grid, and the four whole parts
+    // sum to at most 65024 * 65536, strictly below 2^32.
+    float4 plane_w = float4(uint4(wx.x * wy.x, wx.y * wy.x,
+                                  wx.x * wy.y, wx.y * wy.y));
+    uint4 whole0(0u), whole1(0u);
+    float4 frac0(0.0f), frac1(0.0f);
+    auto plane_add = [&](float4 texel, float weight,
+                         thread uint4& whole, thread float4& fraction) {
+        uint4 raw = as_type<uint4>(texel) & 0x7fffffffu;
+        sum.largest = max(sum.largest, raw);
+        // Bound every conversion. The common finish restores specials.
+        float4 term = as_type<float4>(min(raw, 0x477e0000u)) * weight;
+        whole += uint4(term);
+        fraction += fract(term);
+    };
+#else
     // Split each exact XY product before weighting in Z. At most
     // 7 + 16 significant bits and a 2^-28 grid after scaling by 1/256.
     // Four fraction words fit below 2^30. A whole plane stays below
@@ -126,6 +145,7 @@ inline float4 pf_volume_color(PFRgbSum<44> sum, Axis x, Axis y, Axis z,
         whole += uint4(term);
         fraction += uint4(fract(term) * 0x1p28f);
     };
+#endif
     plane_add(t000, plane_w.x, whole0, frac0);
     plane_add(t100, plane_w.y, whole0, frac0);
     plane_add(t010, plane_w.z, whole0, frac0);
@@ -134,6 +154,16 @@ inline float4 pf_volume_color(PFRgbSum<44> sum, Axis x, Axis y, Axis z,
     plane_add(t101, plane_w.y, whole1, frac1);
     plane_add(t011, plane_w.z, whole1, frac1);
     plane_add(t111, plane_w.w, whole1, frac1);
+#if defined(PF_VOLUME_UNSCALED)
+
+    // The four fractions sum exactly on a 22-bit lattice. Convert
+    // once per plane and carry the two Z products through bit 20.
+    // Split each whole at bit 12, so the upper limb starts at bit 32.
+    uint4 bottom = uint4(frac0 * 0x1p20f) * wz.x + uint4(frac1 * 0x1p20f) * wz.y;
+    uint4 middle = (whole0 & 4095u) * wz.x + (whole1 & 4095u) * wz.y + (bottom >> 20u);
+    sum.hi = (whole0 >> 12u) * wz.x + (whole1 >> 12u) * wz.y + (middle >> 12u);
+    sum.lo = (middle << 20u) | (bottom & 0xfffffu);
+#else
 
     // Split the fraction at bit 24 before the remaining 8 weight bits.
     // Carry into bit 28, then join the two words in the original 2^-44
@@ -143,6 +173,7 @@ inline float4 pf_volume_color(PFRgbSum<44> sum, Axis x, Axis y, Axis z,
     uint4 top = whole0 * wz.x + whole1 * wz.y + (middle >> 4u);
     sum.lo = (top << 28u) | ((middle & 15u) << 24u) | (bottom & 0xffffffu);
     sum.hi = top >> 4u;
+#endif
 #else
     if (all((largest >> 23) <= min(e + 9u, 142u))) {
         // Each significand needs at most 7 + 9 bits in these units.

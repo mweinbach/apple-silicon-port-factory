@@ -162,6 +162,7 @@ fn main() {
             ("PF_VOLUME_TERMS", "_terms"),
             ("PF_VOLUME_PLANES", "_planes"),
             ("PF_VOLUME_PROJECTED", "_projected"),
+            ("PF_VOLUME_UNSCALED", "_unscaled"),
         ],
     );
     filter_headers("volume_interior", &[("PF_VOLUME_OFFSETS", "_offsets")]);

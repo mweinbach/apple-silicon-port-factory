@@ -332,6 +332,8 @@ pub struct Passes {
     pub volume_terms: bool,
     /// Use exact XY products and combine the fixed-point planes once in Z.
     pub volume_planes: bool,
+    /// Sum the fractions of unscaled packed products in 20-bit units.
+    pub unscaled_planes: bool,
     /// Prove exact XY planes from the interpolated values and combine in integer units.
     pub projected_planes: bool,
     /// Prove all eight in-bounds taps at once on linear clamp volumes.
@@ -517,6 +519,7 @@ impl Passes {
         volume_fma: false,
         volume_terms: false,
         volume_planes: false,
+        unscaled_planes: false,
         projected_planes: false,
         volume_interior: false,
         volume_offsets: false,
@@ -689,6 +692,7 @@ impl Default for Passes {
             volume_fma: cfg!(feature = "experimental-volume-fma"),
             volume_terms: cfg!(feature = "experimental-volume-terms"),
             volume_planes: cfg!(feature = "experimental-volume-planes"),
+            unscaled_planes: cfg!(feature = "experimental-unscaled-planes"),
             projected_planes: cfg!(feature = "experimental-projected-planes"),
             volume_interior: cfg!(feature = "experimental-volume-interior"),
             volume_offsets: cfg!(feature = "experimental-volume-offsets"),
@@ -1258,6 +1262,14 @@ pub(super) fn rgb_words(
                         i,
                         "combine exact narrow-float plane products without per-tap word shifts",
                     ));
+                    if passes.unscaled_planes {
+                        plan.unscaled_planes = true;
+                        changes.push(Optimization::inst(
+                            "unscaled_planes",
+                            i,
+                            "accumulate exact fractions before converting each plane to 20-bit units",
+                        ));
+                    }
                 } else if passes.volume_terms {
                     plan.volume_terms = true;
                     changes.push(Optimization::inst(

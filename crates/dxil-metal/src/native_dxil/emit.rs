@@ -228,7 +228,7 @@ pub(super) fn preamble_for(plan: &Plan) -> String {
             s.push('\n');
             s.push_str(if plan.volume_weights {
                 macro_rules! header {
-                    ($suffix:literal) => {
+                    ($suffix:expr) => {
                         include_str!(concat!(
                             env!("OUT_DIR"),
                             "/volume_weights",
@@ -237,19 +237,28 @@ pub(super) fn preamble_for(plan: &Plan) -> String {
                         ))
                     };
                 }
+                macro_rules! plane_header {
+                    ($suffix:literal) => {
+                        if plan.unscaled_planes {
+                            header!(concat!($suffix, "_unscaled"))
+                        } else {
+                            header!($suffix)
+                        }
+                    };
+                }
                 if plan.projected_planes {
                     debug_assert!(plan.volume_fma && plan.volume_planes);
                     if plan.volume_interior {
-                        header!("_fma_interior_planes_projected")
+                        plane_header!("_fma_interior_planes_projected")
                     } else {
-                        header!("_fma_planes_projected")
+                        plane_header!("_fma_planes_projected")
                     }
                 } else if plan.volume_planes {
                     match (plan.volume_fma, plan.volume_interior) {
-                        (false, false) => header!("_planes"),
-                        (true, false) => header!("_fma_planes"),
-                        (false, true) => header!("_interior_planes"),
-                        (true, true) => header!("_fma_interior_planes"),
+                        (false, false) => plane_header!("_planes"),
+                        (true, false) => plane_header!("_fma_planes"),
+                        (false, true) => plane_header!("_interior_planes"),
+                        (true, true) => plane_header!("_fma_interior_planes"),
                     }
                 } else {
                     match (plan.volume_fma, plan.volume_interior, plan.volume_terms) {

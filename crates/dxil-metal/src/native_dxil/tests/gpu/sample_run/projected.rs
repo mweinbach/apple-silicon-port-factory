@@ -126,19 +126,47 @@ fn expected(q: &Input) -> ([u32; 4], bool) {
 #[test]
 #[ignore = "requires a physical Metal 4 device"]
 fn projected_planes_match_exact_sums_and_reject_rounded_boundaries() {
+    check_planes(
+        include_str!(concat!(
+            env!("OUT_DIR"),
+            "/volume_weights_fma_planes_projected.metal"
+        )),
+        true,
+    );
+}
+
+#[test]
+#[ignore = "requires a physical Metal 4 device"]
+fn exact_unscaled_fractions_with_and_without_projection() {
+    check_planes(
+        include_str!(concat!(
+            env!("OUT_DIR"),
+            "/volume_weights_planes_unscaled.metal"
+        )),
+        false,
+    );
+    check_planes(
+        include_str!(concat!(
+            env!("OUT_DIR"),
+            "/volume_weights_fma_planes_projected_unscaled.metal"
+        )),
+        true,
+    );
+}
+
+fn check_planes(header: &str, projected: bool) {
     let g = Gpu::new();
     let rgb = include_str!(concat!(env!("OUT_DIR"), "/rgb_fold.metal"));
-    let header = include_str!(concat!(
-        env!("OUT_DIR"),
-        "/volume_weights_fma_planes_projected.metal"
-    ));
     let tagged = header
         .replace(
             "return float4(n) * as_type<float4>((p - 31u) << 23);",
             "(void)n; return float4(1.0f);",
         )
         .replace("return pf_packed_result(sum);", "return float4(0.0f);");
-    assert_eq!(tagged.matches("return float4(1.0f);").count(), 1);
+    assert_eq!(
+        tagged.matches("return float4(1.0f);").count(),
+        usize::from(projected)
+    );
     assert_eq!(tagged.matches("return float4(0.0f);").count(), 1);
     let k=g.probe(format!(
         "#include <metal_stdlib>\nusing namespace metal;\n{rgb}\n{header}\nnamespace tag {{\n{tagged}\n}}\n{PROBE}"
@@ -158,12 +186,17 @@ fn projected_planes_match_exact_sums_and_reject_rounded_boundaries() {
     let mut admitted = 0;
     for (i, q) in cases.iter().enumerate() {
         let (value, fast) = expected(q);
-        admitted += u32::from(fast);
+        admitted += u32::from(projected && fast);
         let j = 4 + 8 * i;
         assert_eq!(&got[j..j + 4], &value, "value {i} {q:?}");
         assert_eq!(
             &got[j + 4..j + 8],
-            &[u32::from(fast), i as u32, i as u32, !(i as u32)],
+            &[
+                u32::from(projected && fast),
+                i as u32,
+                i as u32,
+                !(i as u32)
+            ],
             "guard {i} {q:?}"
         );
         if i & 31 == 0 {
@@ -171,6 +204,7 @@ fn projected_planes_match_exact_sums_and_reject_rounded_boundaries() {
             assert_eq!(value[0], 0x397f0001);
         }
     }
-    assert!(admitted > 0 && admitted < N);
+    assert_eq!(admitted > 0, projected);
+    assert!(admitted < N);
     eprintln!("{N} checked volume footprints, {admitted} projected blends");
 }
