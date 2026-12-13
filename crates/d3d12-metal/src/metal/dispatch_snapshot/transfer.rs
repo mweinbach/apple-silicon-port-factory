@@ -150,6 +150,21 @@ impl Footprint {
         }
     }
 
+    /// Compare exactly the bytes produced by download, without packing
+    /// the staging allocation. Texture rows can have pitch and mip padding.
+    pub fn matches(&self, staged: &[u8], expected: &[u8]) -> bool {
+        if staged.len() < self.staging_size || expected.len() != self.packed_size {
+            return false;
+        }
+        let mut equal = true;
+        let mut compared = 0;
+        self.rows(|s, p| {
+            equal = equal && p.start == compared && staged[s] == expected[p.clone()];
+            compared = p.end;
+        });
+        equal && compared == self.packed_size
+    }
+
     pub fn upload(&self, bytes: &[u8]) -> Result<Shared, String> {
         if bytes.len() != self.packed_size {
             return Err("incomplete upload".into());
@@ -234,6 +249,61 @@ pub(super) fn barrier(e: &Encoder, after: MTLStages, before: MTLStages) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn staged_comparison_covers_every_logical_byte_and_excludes_padding() {
+        for desc in [
+            ResourceDesc {
+                Dimension: dim::BUFFER,
+                Width: 19,
+                Height: 1,
+                DepthOrArraySize: 1,
+                SampleCount: 1,
+                ..Default::default()
+            },
+            ResourceDesc {
+                Dimension: dim::TEXTURE3D,
+                Width: 8,
+                Height: 8,
+                DepthOrArraySize: 2,
+                MipLevels: 4,
+                Format: 95,
+                SampleCount: 1,
+                ..Default::default()
+            },
+            ResourceDesc {
+                Dimension: dim::TEXTURE2D,
+                Width: 8,
+                Height: 4,
+                DepthOrArraySize: 2,
+                MipLevels: 2,
+                Format: 19,
+                SampleCount: 1,
+                Flags: resource_flags::ALLOW_DEPTH_STENCIL,
+                ..Default::default()
+            },
+        ] {
+            let f = Footprint::new(&desc).unwrap();
+            let mut staged = vec![0x55; f.staging_size];
+            let mut expected = (0..f.packed_size).map(|i| i as u8).collect::<Vec<_>>();
+            f.rows(|s, p| staged[s].copy_from_slice(&expected[p]));
+            assert!(f.matches(&staged, &expected));
+            assert!(!f.matches(&staged[1..], &expected));
+            assert!(!f.matches(&staged, &expected[1..]));
+            expected.push(0);
+            assert!(!f.matches(&staged, &expected));
+            expected.pop();
+            for i in 0..expected.len() {
+                expected[i] ^= 1;
+                assert!(!f.matches(&staged, &expected), "missed packed byte {i}");
+                expected[i] ^= 1;
+            }
+            // Give all padding different contents without changing any data.
+            staged.fill(0xaa);
+            f.rows(|s, p| staged[s].copy_from_slice(&expected[p]));
+            assert!(f.matches(&staged, &expected));
+        }
+    }
 
     #[test]
     fn decoded_color_extents_and_sub_block_depth() {

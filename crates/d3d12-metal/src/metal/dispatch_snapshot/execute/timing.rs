@@ -29,6 +29,16 @@ impl GpuInterval {
     }
 }
 
+/// Exact result of one [`TimedReplay::sample_checked`] dispatch.
+#[derive(Debug)]
+#[must_use]
+pub enum SampleComparison {
+    /// Every logical byte matched, including untouched data.
+    Match(GpuInterval),
+    /// All packed resource images, in snapshot order, for the failing sample.
+    Mismatch(Vec<Vec<u8>>),
+}
+
 struct Bound {
     args: Arguments,
     table: Retained<binding::MtlArgumentTable>,
@@ -146,6 +156,47 @@ impl<'a> TimedReplay<'a> {
     /// Restore every logical subresource, run one dispatch and read every
     /// postimage, including untouched bytes. Each phase waits for GPU feedback.
     pub fn sample(&mut self, index: usize) -> Result<(GpuInterval, Vec<Vec<u8>>), String> {
+        let interval = self.dispatch(index)?;
+        Ok((interval, self.postimages()))
+    }
+
+    /// Compare every logical byte against the supplied packed images.
+    /// A mismatch returns the complete readback of this same dispatch for
+    /// diagnostics. Only a match yields a usable GPU interval.
+    pub fn sample_checked(
+        &mut self,
+        index: usize,
+        expected: &[&[u8]],
+    ) -> Result<SampleComparison, String> {
+        if expected.len() != self.images.len() {
+            return Err("wrong number of reference postimages".into());
+        }
+        for (i, (image, bytes)) in self.images.iter().zip(expected).enumerate() {
+            if image.footprint.packed_size != bytes.len() {
+                return Err(format!("wrong reference size for resource {i}"));
+            }
+        }
+        let interval = self.dispatch(index)?;
+        for (image, bytes) in self.images.iter().zip(expected) {
+            // The download commit completed. The private queue and these
+            // shared buffers remain exclusive until the next mutable call.
+            let staged = unsafe { image.readback.read() };
+            if !image.footprint.matches(staged, bytes) {
+                return Ok(SampleComparison::Mismatch(self.postimages()));
+            }
+        }
+        Ok(SampleComparison::Match(interval))
+    }
+
+    fn postimages(&self) -> Vec<Vec<u8>> {
+        // All GPU writers have completed and the private queue is exclusively ours.
+        self.images
+            .iter()
+            .map(|i| unsafe { i.footprint.download(&i.readback) })
+            .collect()
+    }
+
+    fn dispatch(&mut self, index: usize) -> Result<GpuInterval, String> {
         autoreleasepool(|_| {
             let v = self
                 .variants
@@ -222,9 +273,7 @@ impl<'a> TimedReplay<'a> {
                     i.footprint.copy(e, &i.resource.backing, &i.readback, false);
                 }
             })?;
-            // All writers completed and the private queue is exclusively ours.
-            let bytes = self.images.iter().map(|i| unsafe { i.footprint.download(&i.readback) }).collect();
-            Ok((interval, bytes))
+            Ok(interval)
         })
     }
 

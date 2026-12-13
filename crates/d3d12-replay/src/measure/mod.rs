@@ -8,7 +8,7 @@ mod stats;
 mod variants;
 
 use crate::dispatch::{compare, Runner, Snapshot};
-use d3d12_metal::metal::dispatch_snapshot::{GpuInterval, TimedReplay};
+use d3d12_metal::metal::dispatch_snapshot::{GpuInterval, SampleComparison, TimedReplay};
 use dxil_metal::hash::hash128;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -201,6 +201,7 @@ impl Report {
             }
         }
 
+        let expected: Vec<_> = s.resources.iter().map(|r| r.after.as_slice()).collect();
         let mut rng = stats::Order::new(self.options.seed);
         let mut times = BTreeMap::<_, Vec<_>>::new();
         for (phase, count) in [("warmup", self.options.warmup), ("trial", self.options.trials)] {
@@ -209,10 +210,7 @@ impl Report {
                 for &(name, index) in &order {
                     let time = match index {
                         None => gpu.control(),
-                        Some(i) => gpu.sample(i).and_then(|(time, bytes)| {
-                            check_postimages(s, &bytes)?;
-                            Ok(time)
-                        }),
+                        Some(i) => gpu.sample_checked(i, &expected).and_then(|r| checked_time(s, r)),
                     }
                     .map_err(|e| format!("{phase} block {block}, {name}: {e}"))?;
                     let ns = self.push(phase, block, name, time);
@@ -319,11 +317,13 @@ impl Report {
     }
 }
 
-// Fast full equality for large images on every repeat. On a mismatch use
-// the same complete offset, byte, count and hash diagnostics as preflight.
-fn check_postimages(s: &Snapshot, bytes: &[Vec<u8>]) -> Result<(), String> {
-    if s.resources.len() != bytes.len() || s.resources.iter().zip(bytes).any(|(r, b)| r.after != *b) {
-        return Err(format!("postimage mismatch\n{}", compare(s, bytes)?));
+// Keep the preflight diagnostics, including every differing resource,
+// without packing a second copy of each successful timing sample.
+fn checked_time(s: &Snapshot, result: SampleComparison) -> Result<GpuInterval, String> {
+    match result {
+        SampleComparison::Match(time) => Ok(time),
+        SampleComparison::Mismatch(bytes) => {
+            Err(format!("postimage mismatch\n{}", compare(s, &bytes)?))
+        }
     }
-    Ok(())
 }

@@ -79,6 +79,12 @@ variant before the first sample and check the returned bytes themselves.
   and compares **every** logical byte with the captured postimages, including
   previous UAV data, read-only inputs, untouched mips and any captured guards.
   No tolerance, hash-only equality or invented padding enters this comparison.
+  For timed repeats, `TimedReplay::sample_checked` compares completed staging
+  rows directly with packed references. This avoids packing a second copy for
+  each successful sample. Both GPU transfers still run. On any difference it
+  returns all logical images from the same dispatch for the full preflight
+  diagnostics and discards that interval. Preflight retains its independent
+  packed readback.
   A match covers these inputs only. Independent source oracles are still
   needed to establish shader semantics.
 * Each sample waits for a restore commit, submits exactly one dispatch on

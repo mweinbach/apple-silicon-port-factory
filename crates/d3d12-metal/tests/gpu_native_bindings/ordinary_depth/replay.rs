@@ -118,7 +118,32 @@ fn check(mut s: Snapshot, case: &str) {
         candidate,
     ] {
         let (_, bytes) = replay.sample(i).unwrap();
-        assert_eq!(&bytes, if i == candidate { &native } else { &recorded });
+        let expected = if i == candidate { &native } else { &recorded };
+        assert_eq!(&bytes, expected);
+        let mut images: Vec<_> = expected.iter().map(Vec::as_slice).collect();
+        assert!(replay.sample_checked(i, &images[1..]).is_err());
+        images[index] = &expected[index][1..];
+        assert!(replay.sample_checked(i, &images).is_err());
+        images[index] = &expected[index];
+        assert!(matches!(
+            replay.sample_checked(i, &images).unwrap(),
+            SampleComparison::Match(_)
+        ));
+
+        // Flip a guard byte at the very end of the result. Diagnostics
+        // must return every image of the failing dispatch in packed order.
+        let mut wrong = expected[index].clone();
+        *wrong.last_mut().unwrap() ^= 1;
+        images[index] = &wrong;
+        match replay.sample_checked(i, &images).unwrap() {
+            SampleComparison::Mismatch(actual) => assert_eq!(&actual, expected),
+            SampleComparison::Match(_) => panic!("accepted a corrupted reference"),
+        }
+        images[index] = &expected[index];
+        assert!(matches!(
+            replay.sample_checked(i, &images).unwrap(),
+            SampleComparison::Match(_)
+        ));
     }
     drop(replay);
 

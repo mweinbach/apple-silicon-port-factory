@@ -34,7 +34,7 @@ use std::{
 mod native;
 mod timing;
 pub(crate) use native::registering_native_replay;
-pub use timing::{GpuInterval, TimedReplay};
+pub use timing::{GpuInterval, SampleComparison, TimedReplay};
 
 /// The candidate must use exactly the captured dispatch shape and logical
 /// registers. Linear offsets are bytes at buffer(2), keyed by class/space/slot.
