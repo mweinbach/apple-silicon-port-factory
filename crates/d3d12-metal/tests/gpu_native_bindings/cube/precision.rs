@@ -4,6 +4,8 @@ use super::*;
 use descriptor::sampler_heap;
 use dxil_metal::native::NativeBindings;
 
+#[path = "precision/corners.rs"]
+mod corners;
 #[path = "precision/draw.rs"]
 mod draw;
 #[path = "precision/monotone.rs"]
@@ -405,11 +407,13 @@ fn tables(q: &Queue, halves: &Resource) {
         );
     }
 
-    monotone::run(q, |texture, rays, want| {
+    let verify = |texture: &Resource, rays: &[[f32; 5]], want: &[[f32; 4]]| {
         set(0, Some(texture), SINGLE);
         set(1, Some(texture), TWO);
         check(&record(rays, false), want);
-    });
+    };
+    monotone::run(q, verify);
+    corners::run(q, verify);
 }
 
 #[test]
