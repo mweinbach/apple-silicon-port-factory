@@ -21,6 +21,10 @@ sed -n '/^const CHECKED: .*inline uint pf_ftou(float x) {/,/^}/p' "$math" |
 sed -n '/^inline uint pf_ftou(float x) {/,/^}/p' "$math" |
     sed '1s/pf_ftou/predicated_ftou/' >>control.metal
 test "$(grep -c '^inline uint .*_ftou(float x) {' control.metal)" -eq 2
+# Only compare the actual guarded and predicated forms used by this compiler.
+test "$(grep -Fc '22 => format!("(isfinite({x}) ? fract({x}) : ({x} - {x}))")' "$math")" -eq 1
+sed -n '/^inline float pf_fract(float x) {/,/^}/p' "$math" >>control.metal
+test "$(grep -c '^inline float pf_fract(float x) {' control.metal)" -eq 1
 cp "$compact" .
 lod="$(dirname "$math")/texture/lod.rs"
 for line in 'float l = min(last, pf_max(0.0f, pf_min(last, lod)));' \
@@ -45,6 +49,9 @@ grep -q 'call .*@air.fmax.f32(' probe.ll
 grep -q 'call .*@air.fmin.f32(' probe.ll
 grep -q 'call .*@air.sqrt.f32(' probe.ll
 grep -q 'call .*@air.fract.f32(' probe.ll
+for fn in checked_fraction predicated_fraction floor_step integer_step bounded_fraction; do
+    grep -q "call .*$fn" probe.ll
+done
 grep -q 'call .*ordered_extrema' probe.ll
 grep -q 'call .*native_extrema' probe.ll
 grep -q 'call .*@air.simd_sum' probe.ll

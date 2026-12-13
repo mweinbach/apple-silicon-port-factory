@@ -124,9 +124,34 @@ static uint fraction_word(uint bits) {
     return ((127u + top - shift) << 23u) | ((value << (23u - top)) & 0x7fffffu);
 }
 
+// Keep the guarded DXIL expressions and the proposed replacements
+// separate so the optimizer cannot specialize one for a consumer.
+static __attribute__((noinline)) float floor_step(float x) {
+    // Subtraction can round up to one on small negative inputs.
+    float d = x - floor(x);
+    return select(d, 0x1.fffffep-1f, d == 1.0f);
+}
+static __attribute__((noinline)) float integer_step(float x) {
+    float d = x - floor(x);
+    return as_type<float>(as_type<uint>(d) - uint(d == 1.0f));
+}
+static __attribute__((noinline)) float bounded_fraction(float x) {
+    // At and beyond 2^23 every binary32 value is integral. Clamp to
+    // finite endpoints before fract. The difference restores the NaN
+    // from the checked path for infinities and unordered inputs.
+    float safe = metal::fmax(-0x1p23f, metal::fmin(0x1p23f, x));
+    return fract(safe) + (x - x);
+}
+static __attribute__((noinline)) float predicated_fraction(float x) {
+    return pf_fract(x);
+}
+static __attribute__((noinline)) float checked_fraction(float x) {
+    return isfinite(x) ? fract(x) : (x - x);
+}
+
 struct Row {
     uint4 origin, stats, clamps, limits, sample, composed, observed, slopes;
-    uint4 casts, converted, levels, root_checks, extrema, fractions;
+    uint4 casts, converted, levels, root_checks, extrema, fractions, repaired, raw_diff;
 };
 
 kernel void check_words(constant uint& start [[buffer(0)]],
@@ -141,6 +166,7 @@ kernel void check_words(constant uint& start [[buffer(0)]],
     uint checksum = 0u;
     uint4 casts = 0u, converted = 0u, levels = 0u;
     uint4 root_checks = 0u, extrema = 0u, fractions = 0u;
+    uint4 repaired = 0u, raw_diff = 0u;
 #pragma clang loop unroll(disable)
     for (uint j = 0; j < 128u; ++j) {
         uint bits = first + j;
@@ -244,12 +270,16 @@ kernel void check_words(constant uint& start [[buffer(0)]],
                          any(as_type<uint2>(old_pair) != as_type<uint2>(new_pair)));
         // A comparison with one is constant only on the finite path.
         bool finite = mag < 0x7f800000u;
-        float f = finite ? fract(x) : as_type<float>(0x7fc00000u);
+        float f = checked_fraction(x);
         bool negative_normal = (bits >> 31u) && mag >= 0x00800000u && finite;
         fractions += uint4(finite && as_type<uint>(f) != fraction_word(bits),
                            (f < 1.0f) != finite || (1.0f > f) != finite,
                            !finite && isnan(f),
                            negative_normal && (x - floor(x) == 1.0f));
+        float4 attempts(floor_step(x), integer_step(x), bounded_fraction(x), predicated_fraction(x));
+        uint4 words = as_type<uint4>(attempts);
+        repaired += uint4(finite ? words != uint4(fraction_word(bits)) : !isnan(attempts));
+        raw_diff += uint4(words != uint4(as_type<uint>(f)));
         checksum += bits;
     }
     uint n = simd_sum(128u), total = simd_sum(checksum);
@@ -264,8 +294,10 @@ kernel void check_words(constant uint& start [[buffer(0)]],
     root_checks = simd_sum(root_checks);
     extrema = simd_sum(extrema);
     fractions = simd_sum(fractions);
+    repaired = simd_sum(repaired);
+    raw_diff = simd_sum(raw_diff);
     if (lane == 0u) {
         out[tid / width] = {uint4(first, n, total, width), stats, clamps, limits, sample,
-                            composed, observed, slopes, casts, converted, levels, root_checks, extrema, fractions};
+                            composed, observed, slopes, casts, converted, levels, root_checks, extrema, fractions, repaired, raw_diff};
     }
 }

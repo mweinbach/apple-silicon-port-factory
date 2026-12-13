@@ -9,7 +9,8 @@ bash tools/shader-promotion/float-bounds/run.sh out/float-bounds-01
 ```
 
 The script copies the two original DXIL minimum and maximum helpers from
-the checkout along with all three unsigned conversion helpers. It
+the checkout along with the predicated fractional part and all three
+unsigned conversion helpers. It
 builds a Metal 4 kernel with fast math and contraction
 off. Keep the AIR disassembly, input hashes, separate validation logs and
 readbacks together. A source change, unexpected pipeline validation mode,
@@ -19,10 +20,10 @@ bad command, invalid readback or differing result fails the run.
 
 Each run visits all 2³² binary32 encodings. Every invocation handles
 128 consecutive inputs. Each SIMD group returns its first word, count
-and checksum, eight raw results for its first input and eleven vectors of
+and checksum, eight raw results for its first input and thirteen vectors of
 counters. The CPU verifies these checks, both guard rows and complete
 interval coverage. The kernel compares every word, using integer operations
-for the reference. On a 32-lane GPU the shared buffer is 229,824 bytes.
+for the reference. On a 32-lane GPU the shared buffer is 262,656 bytes.
 Only one command is in flight. Run once with Metal validation disabled
 and once with it enabled. The script requires agreement between runs.
 
@@ -44,6 +45,15 @@ and once with it enabled. The script requires agreement between runs.
   orders. Infinite and NaN inputs must take the unordered path. The
   negative control subtracts the floor directly. On 847,249,409
   negative normal inputs that subtraction rounds to exactly one.
+  Check two ways of replacing that endpoint with the greatest binary32
+  value below one, using a select or decrementing its encoding. A third
+  expression clamps to the integral endpoints ±2²³ before calling
+  `fract` and adds `x - x` to propagate nonfinite inputs. The fourth
+  expression uses the compiler's predicated helper. Each must satisfy
+  the same reference and reproduce every bit of the original guarded
+  result, including the sign of zero and the NaN bits on this device.
+  These checks assume the kernel's floating-point mode. They do not
+  establish performance or justify a change to the compiler defaults.
 * The mip test varies the upper bound across zero, positive integer
   levels and the largest supported 2D extent. Its lower operation has
   the variable on the **left**. The unsigned result and the exact bits
