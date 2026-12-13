@@ -896,7 +896,21 @@ fn lower(
         };
         // A plain sample still needs the same mip precision and midpoint
         // rule as a gradient lookup. Only the legacy layout lacks limits.
-        writeln!(s, "      if (pf_sampler_limits == 0u) {{").unwrap();
+        if helper && plan.level_calls.routes_zero(id) {
+            // This group's explicit request is +0. Zero metadata excludes
+            // packed spatial filtering and a view minimum. A zero bias and
+            // compact minimum then select the first level for every valid
+            // upper bound. With an extended sampler this untagged view
+            // already uses the hardware branch. Both tests inspect only
+            // live register values after the null check.
+            writeln!(
+                s,
+                "      if ((pf_sampler_limits == 0u) | ((t.meta == 0ul) & ({ZERO_BIAS_AND_MIN}))) {{"
+            )
+            .unwrap();
+        } else {
+            writeln!(s, "      if (pf_sampler_limits == 0u) {{").unwrap();
+        }
         writeln!(s, "        {dest} = {};", fetch(&spatial, &option)).unwrap();
         writeln!(s, "      }} else {{").unwrap();
     }

@@ -14,6 +14,7 @@ fn shares_only_explicit_samples_and_preserves_links() {
             rgb_words: true,
             live_sampler: true,
             level_calls: true,
+            level_zero_route: true,
             ..Passes::NONE
         },
         Passes {
@@ -73,6 +74,12 @@ fn shares_only_explicit_samples_and_preserves_links() {
         let before = a.optimizations.len();
         a.optimizations.retain(|p| p.pass != "level_calls");
         assert_eq!(before - a.optimizations.len(), calls);
+        // Only the two original calls have a constant zero-level route.
+        let routes = if passes.level_zero_route { calls } else { 0 };
+        let before = a.optimizations.len();
+        a.optimizations.retain(|p| p.pass != "level_zero_route");
+        assert_eq!(before - a.optimizations.len(), routes);
+        assert!(!b.optimizations.iter().any(|p| p.pass == "level_zero_route"));
         b.msl = a.msl.clone();
         assert_eq!(a, b);
     }

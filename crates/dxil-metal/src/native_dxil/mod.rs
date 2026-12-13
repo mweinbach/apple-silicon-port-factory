@@ -578,6 +578,9 @@ fn plan_emission(
         }
         if passes.level_calls {
             plan.level_calls = texture::LevelCalls::derive(ir, plan, optimizations);
+            if passes.level_zero_route {
+                plan.level_calls.route_zero(ir, optimizations);
+            }
         }
         if passes.sample_components {
             texture::LevelCalls::plan_components(ir, plan, optimizations);

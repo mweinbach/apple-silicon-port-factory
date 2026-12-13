@@ -7,6 +7,7 @@ pub(super) const RGB_PLANES: &[u8] = include_bytes!("../fixtures/sample_componen
 
 mod components;
 mod ordinary;
+mod zero_route;
 
 pub(super) fn layout() -> std::sync::Arc<RootSignature> {
     root(vec![

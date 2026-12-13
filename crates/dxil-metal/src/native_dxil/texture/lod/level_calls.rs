@@ -64,6 +64,7 @@ impl Layout {
 struct Call {
     leader: Id,
     layout: Layout,
+    route_zero: bool,
 }
 
 #[derive(Default, Debug)]
@@ -72,6 +73,33 @@ pub(in crate::native_dxil) struct LevelCalls(BTreeMap<Id, Call>);
 impl LevelCalls {
     pub(in crate::native_dxil) fn contains(&self, id: Id) -> bool {
         self.0.contains_key(&id)
+    }
+
+    /// Every caller of a helper shares the same layout. Definitions
+    /// recheck the group against the final IR before emission, including
+    /// the literal +0 level, ordinary sampler and absent texel offsets.
+    pub(in crate::native_dxil) fn route_zero(
+        &mut self,
+        ir: &Shader,
+        changes: &mut Vec<Optimization>,
+    ) {
+        for i in ir.blocks.iter().flat_map(|b| &b.code) {
+            let Some(call) = i.result.and_then(|id| self.0.get_mut(&id)) else {
+                continue;
+            };
+            if call.layout.zero_lod && !call.layout.cube {
+                call.route_zero = true;
+                changes.push(Optimization::inst(
+                    "level_zero_route",
+                    i,
+                    "reuse the hardware sample after checking the live view, bias and minimum",
+                ));
+            }
+        }
+    }
+
+    pub(super) fn routes_zero(&self, id: Id) -> bool {
+        self.0.get(&id).is_some_and(|call| call.route_zero)
     }
 
     /// Collect exactly the calls emitted for each body. A joined arm
@@ -259,7 +287,14 @@ impl LevelCalls {
             }
             let leader = group[0].result.unwrap();
             for i in group {
-                calls.0.insert(i.result.unwrap(), Call { leader, layout });
+                calls.0.insert(
+                    i.result.unwrap(),
+                    Call {
+                        leader,
+                        layout,
+                        route_zero: false,
+                    },
+                );
                 changes.push(Optimization::inst(
                     "level_calls",
                     i,

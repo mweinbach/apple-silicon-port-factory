@@ -354,6 +354,8 @@ pub struct Passes {
     pub share_zero_lod: bool,
     /// Share repeated compute SampleLevel code including each texture null check.
     pub level_calls: bool,
+    /// Recognize an ordinary level-zero endpoint inside shared 2D filters.
+    pub level_zero_route: bool,
     /// Return only the components observed across every caller of a shared compute filter.
     pub sample_components: bool,
     /// Share a bounded null base for static root CBV rows in compute.
@@ -536,6 +538,7 @@ impl Passes {
         sample_runs: false,
         share_zero_lod: false,
         level_calls: false,
+        level_zero_route: false,
         sample_components: false,
         compute_root_rows: false,
         checked_cbv: false,
@@ -712,6 +715,7 @@ impl Default for Passes {
             sample_runs: cfg!(feature = "experimental-sample-runs"),
             share_zero_lod: cfg!(feature = "experimental-shared-zero-lod"),
             level_calls: cfg!(feature = "experimental-compute-level-calls"),
+            level_zero_route: cfg!(feature = "experimental-level-zero-route"),
             sample_components: cfg!(feature = "experimental-sample-components"),
             compute_root_rows: cfg!(feature = "experimental-compute-root-rows"),
             checked_cbv: cfg!(feature = "experimental-checked-cbv"),

@@ -207,6 +207,41 @@ fn repeated_planes() {
 }
 
 #[test]
+#[ignore = "requires a physical Metal 4 device"]
+fn live_zero_route() {
+    let g = Gpu::new();
+    let opts = CompileOptions::default();
+    let rs = layout();
+    for (bytes, projected) in [
+        (CODE, false),
+        (crate::native_dxil::tests::level_calls::RGB_PLANES, true),
+    ] {
+        let req = CompileRequest::new(bytes, Some(&rs), &opts);
+        for level_zero_route in [false, true] {
+            let tr = translate_with_passes(
+                &req,
+                Passes {
+                    level_calls: true,
+                    level_zero_route,
+                    sample_components: projected,
+                    rgb_words: true,
+                    ..Passes::NONE
+                },
+            )
+            .unwrap();
+            assert_eq!(tr.msl.matches("= pf_compute_level").count(), 4);
+            assert_eq!(
+                tr.msl.contains("(pf_sampler_limits == 0u) |"),
+                level_zero_route
+            );
+            // The same PSO must handle both packed and ordinary views,
+            // changed bias, sampler and view floors, and null images.
+            check(&g, &g.native(&tr), &rs, projected);
+        }
+    }
+}
+
+#[test]
 #[ignore = "requires a physical Metal 4 device and the reference converter"]
 fn reference_repeated_planes() {
     let g = Gpu::new();
