@@ -99,6 +99,39 @@ This result covers package preparation and reuse for this game.
 The Spider-Man 2 totals below remain tied to the earlier package.
 The new compiler has no corresponding full-game result for it.
 
+## Translation and packaging at `1afc05c1f`
+
+The default compiler identity was `df03ebad2402521bde5c71710dad657d`.
+The macOS 27 translation check compared every input with its recorded
+counterpart and required every stage of each linked request. All inputs
+matched. The standalone and linked columns count different work.
+A request may occur more than once and several stages may share a library.
+
+| Capture | Standalone records | Distinct standalone requests | Linked recipes | Stages in linked recipes |
+|---|---:|---:|---:|---:|
+| Alan Wake 2 | 4,782 | 2,133 | 1,465 | 2,349 |
+| Spider-Man 2 | 20,694 | 5,520 | 6,303 | 12,261 |
+| Total records | 25,476 | | 7,768 | 14,610 |
+
+The translation pass stops at source generation. A separate archive
+check verified the portable compiler and full kit. Their SHA-256
+digests start with `d91a82957a7df5e2` and `3f5e7172fec7dc07`
+respectively. Use the complete digests in the local sidecars.
+
+The locally signed Spider-Man 2 app passed 20 package checks. It
+contains 5,562 native DXIL libraries and 50 native DXBC libraries.
+The package excludes the conversion daemon, Metal Shader Converter,
+DXILConv and device archives. The launcher verified all 20,694
+standalone requests, 6,303 recipes and 84 utility variants without
+converting a shader. Its preparation run reported 6,089 device builds
+and the verification run reported 6,089 recipe archive hits. A recipe
+count cannot stand in for a count of pipeline builds.
+
+Keep these results tied to this build. Independent cold and warm
+launches, a missing-entry control and real gameplay on the target
+machine are still required for deployment. Later experimental
+compiler options need their own package and readback checks.
+
 ## What ran
 
 The original per-API qualification follows. Keep these results scoped to
