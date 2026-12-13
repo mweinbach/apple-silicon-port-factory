@@ -2,8 +2,45 @@
 using namespace metal;
 
 struct Sample {
-    uint4 plain[4], rows[4], columns[4], scalar[4], upper, clamped, rim[5], pair[4], center[2];
+    uint4 plain[4], rows[4], columns[4], scalar[4], upper, clamped, rim[5], pair[4], center[2], inclusive[64];
 };
+
+// For each axis, vary the neighbor and the original upper bound.
+// 0 moves back and clamps at zero. 1 keeps the coordinate. 2 moves
+// forward up to the extent. 3 moves forward up to the last texel.
+// K=0 is the original integer read. K=-1 uses the sampler.
+template<int K, int X, int Y>
+inline uint4 neighbor(texture2d<float, access::read> t, int2 p, int2 last, uint level) {
+    constexpr int2 step = int2(X == 3 ? 1 : X - 1, Y == 3 ? 1 : Y - 1);
+    if (K == 0) {
+        int2 bound = last + int2(X != 3, Y != 3);
+        return as_type<uint4>(t.read(uint2(clamp(p + step, int2(0), bound)), level));
+    }
+#if defined(CLAMP_ORIGIN)
+    p = min(p, last);
+#endif
+    constexpr sampler edge(address::clamp_to_edge, filter::nearest, mip_filter::nearest);
+    constexpr sampler bottom(s_address::clamp_to_edge, t_address::clamp_to_border,
+                             border_color::transparent_black, filter::nearest, mip_filter::nearest);
+    constexpr sampler right(s_address::clamp_to_border, t_address::clamp_to_edge,
+                            border_color::transparent_black, filter::nearest, mip_filter::nearest);
+    constexpr sampler border(address::clamp_to_border, border_color::transparent_black,
+                             filter::nearest, mip_filter::nearest);
+    constexpr bool edge_x = X == 0 || X == 3;
+    constexpr bool edge_y = Y == 0 || Y == 3;
+    if (edge_x && edge_y) return as_type<uint4>(t.read(edge, p, step, level));
+    if (edge_x) return as_type<uint4>(t.read(bottom, p, step, level));
+    if (edge_y) return as_type<uint4>(t.read(right, p, step, level));
+    return as_type<uint4>(t.read(border, p, step, level));
+}
+
+template<int K, int Y>
+inline void row(texture2d<float, access::read> t, int2 p, int2 last, uint level, thread uint4 *out) {
+    out[0] = neighbor<K, 0, Y>(t, p, last, level);
+    out[1] = neighbor<K, 1, Y>(t, p, last, level);
+    out[2] = neighbor<K, 2, Y>(t, p, last, level);
+    out[3] = neighbor<K, 3, Y>(t, p, last, level);
+}
 
 // K = 0 clamps positive neighbors. K = -1 clamps negative neighbors.
 // The origin is always a texel inside the selected mip of the view.
@@ -79,6 +116,16 @@ inline Sample quartet(texture2d<float, access::read> t, int2 coord, uint level) 
 #else
         r.rim[4] = as_type<uint4>(t.read(border, coord, int2(1, 1), level));
 #endif
+    }
+    // The origin may be exactly the extent on either axis. A
+    // negative offset can then return to a valid texel.
+    for (int j = 0; j < 4; ++j) {
+        int2 p = coord + int2(j & 1, j >> 1);
+        thread uint4 *out = r.inclusive + j * 16;
+        row<K, 0>(t, p, last, level, out);
+        row<K, 1>(t, p, last, level, out + 4);
+        row<K, 2>(t, p, last, level, out + 8);
+        row<K, 3>(t, p, last, level, out + 12);
     }
     return r;
 }

@@ -24,18 +24,20 @@ for dest in iphoneos:ios27.0 iphonesimulator:ios27.0-simulator macosx:macosx27.0
 done
 xcrun -sdk macosx clang++ -std=c++20 -O2 -mmacosx-version-min=27.0 -Wall -Werror \
     -fobjc-arc -framework Metal -framework Foundation main.mm -o probe
-mkdir negative
-xcrun -sdk macosx metal -std=metal4.1 -mtargetos=macosx27.0 -O2 -Wall -Werror \
-    -fno-fast-math -ffp-contract=off -Werror=date-time -DDUPLICATE_NEIGHBOR \
-    -c check.metal -o negative/broken.air
-xcrun -sdk macosx metallib negative/broken.air -o negative/macosx.metallib
-mkdir edge
-xcrun -sdk macosx metal -std=metal4.1 -mtargetos=macosx27.0 -O2 -Wall -Werror \
-    -fno-fast-math -ffp-contract=off -Werror=date-time -DWRONG_BORDER \
-    -c check.metal -o edge/broken.air
-xcrun -sdk macosx metallib edge/broken.air -o edge/macosx.metallib
+for fault in negative edge origin; do
+    case "$fault" in
+        negative) flag=DUPLICATE_NEIGHBOR ;;
+        edge) flag=WRONG_BORDER ;;
+        origin) flag=CLAMP_ORIGIN ;;
+    esac
+    mkdir "$fault"
+    xcrun -sdk macosx metal -std=metal4.1 -mtargetos=macosx27.0 -O2 -Wall -Werror \
+        -fno-fast-math -ffp-contract=off -Werror=date-time "-D$flag" \
+        -c check.metal -o "$fault/broken.air"
+    xcrun -sdk macosx metallib "$fault/broken.air" -o "$fault/macosx.metallib"
+done
 shasum -a256 host check.metal *.air *.metallib run.sh main.mm probe \
-    negative/broken.air negative/macosx.metallib edge/broken.air edge/macosx.metallib >inputs.sha256
+    {negative,edge,origin}/{broken.air,macosx.metallib} >inputs.sha256
 shasum -a256 --quiet -c sources.sha256
 unset MTL_DEBUG_LAYER MTL_SHADER_VALIDATION MTL_SHADER_VALIDATION_REPORT_TO_STDERR
 unset MTL_SHADER_VALIDATION_ENABLE_ERROR_REPORTING MTL_SHADER_VALIDATION_ABORT_ON_FAULT
@@ -52,6 +54,7 @@ for v in 0 1; do
     if grep -Ei 'validation (error|failed)|MTLCommandBufferErrorDomain|failed assertion|Invalid Metal usage|shader validation error|access out of bounds' "device-$v.log"; then
         exit 1
     fi
+    grep -qx 'bounds=25119936 cpu=11164416' "result-$v.txt"
     grep -qx 'rim=4317489 differing=0,0,0,0' "result-$v.txt"
     grep -qx 'views=261 stencils=784998 check=9419976 direct=1395552 upper=34362 faults=0' "result-$v.txt"
 done
@@ -60,30 +63,26 @@ grep -q 'Metal API Validation Enabled' device-1.log
 grep -q 'Metal GPU Validation Enabled' device-1.log
 diff -u result-0.txt result-1.txt
 
-# Change the right-hand sample in the row pair to its left neighbor.
-# Require the expected numerical failure with validation still active.
-status=0
-(cd negative && ../probe 1) >negative/result.txt 2>negative/device.log || status=$?
-test "$status" = 2
-grep -q '^pair mismatch ' negative/device.log
-grep -Fxq 'block reads (failed)' negative/device.log
-grep -q 'Metal API Validation Enabled' negative/device.log
-grep -q 'Metal GPU Validation Enabled' negative/device.log
-if grep -Ei 'validation (error|failed)|MTLCommandBufferErrorDomain|failed assertion|Invalid Metal usage|shader validation error|access out of bounds' negative/device.log; then
-    exit 1
-fi
-# Clamp the diagonal beyond the last texel. Require a real edge mismatch.
-status=0
-(cd edge && ../probe 1) >edge/result.txt 2>edge/device.log || status=$?
-test "$status" = 2
-grep -q '^border mismatch ' edge/device.log
-grep -Fxq 'border reads (failed)' edge/device.log
-grep -q 'Metal API Validation Enabled' edge/device.log
-grep -q 'Metal GPU Validation Enabled' edge/device.log
-if grep -Ei 'validation (error|failed)|MTLCommandBufferErrorDomain|failed assertion|Invalid Metal usage|shader validation error|access out of bounds' edge/device.log; then
-    exit 1
-fi
+# Introduce one error at a time. Each case must fail for the expected
+# numerical reason while both forms of device validation remain active.
+for fault in negative edge origin; do
+    case "$fault" in
+        negative) match='pair mismatch'; message='block reads' ;;
+        edge) match='border mismatch'; message='border reads' ;;
+        origin) match='origin mismatch'; message='inclusive coordinates' ;;
+    esac
+    status=0
+    (cd "$fault" && ../probe 1) >"$fault/result.txt" 2>"$fault/device.log" || status=$?
+    test "$status" = 2
+    grep -q "^${match} " "$fault/device.log"
+    grep -Fxq "$message (failed)" "$fault/device.log"
+    grep -q 'Metal API Validation Enabled' "$fault/device.log"
+    grep -q 'Metal GPU Validation Enabled' "$fault/device.log"
+    if grep -Ei 'validation (error|failed)|MTLCommandBufferErrorDomain|failed assertion|Invalid Metal usage|shader validation error|access out of bounds' "$fault/device.log"; then
+        exit 1
+    fi
+done
 shasum -a256 --quiet -c inputs.sha256
 shasum -a256 --quiet -c sources.sha256
-shasum -a256 inputs.sha256 sources.sha256 result-*.txt device-*.log negative/result.txt negative/device.log edge/result.txt edge/device.log >verified.sha256
+shasum -a256 inputs.sha256 sources.sha256 result-*.txt device-*.log {negative,edge,origin}/{result.txt,device.log} >verified.sha256
 cat result-0.txt

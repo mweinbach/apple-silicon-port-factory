@@ -13,9 +13,9 @@
 using Word = uint32_t;
 struct Pixel { Word c[4]; };
 struct Sample {
-    Pixel plain[4], rows[4], columns[4], scalar[4], upper, clamped, rim[5], pair[4], center[2];
+    Pixel plain[4], rows[4], columns[4], scalar[4], upper, clamped, rim[5], pair[4], center[2], inclusive[64];
 };
-static_assert(sizeof(Sample) == 464);
+static_assert(sizeof(Sample) == 1488);
 
 static void require(bool ok, const char *why, NSError *err = nil) {
     if (ok) return;
@@ -94,13 +94,38 @@ static void upload(id<MTLTexture> t, Format f, Word mip, Word w, Word h) {
 }
 
 struct Stats {
+    size_t bounds = 0, hostBounds = 0;
     size_t samples = 0, checks = 0, direct = 0, border = 0, views = 0, faults = 0, rim = 0, mismatches[4] = {};
 };
+
+static Word neighbor(Word p, Word extent, Word mode) {
+    switch (mode) {
+        case 0: return p ? p - 1 : 0;
+        case 1: return p;
+        case 2: return std::min(p + 1, extent);
+        default: return std::min(p + 1, extent - 1);
+    }
+}
 
 static void inspect(const Sample *rows, Word base, Word level, Word w, Word h, Format fmt, Stats &counts) {
     for (Word y = 0; y < h; ++y) {
         for (Word x = 0; x < w; ++x) {
             const Sample *p = rows + 2 * (y * w + x);
+            for (Word j = 0; j < 64; ++j) {
+                Word sx = neighbor(x + ((j >> 4) & 1), w, j & 3);
+                Word sy = neighbor(y + (j >> 5), h, (j >> 2) & 3);
+                Pixel ref = p[0].inclusive[j];
+                if (!fmt.normalized) {
+                    require(equal(ref, expected(w, h, base + level, sx, sy, fmt)), "host bound");
+                    ++counts.hostBounds;
+                }
+                if (!equal(ref, p[1].inclusive[j])) {
+                    fprintf(stderr, "origin mismatch base=%u level=%u w=%u h=%u fmt=%lu x=%u y=%u j=%u\n",
+                            base, level, w, h, (unsigned long)fmt.metal, x, y, j);
+                    require(false, "inclusive coordinates");
+                }
+                ++counts.bounds;
+            }
             for (Word i = 0; i < 5; ++i) {
                 const Word sx[] = {x ? x - 1 : 0, x, x + 1, x + 1, x + 1};
                 const Word sy[] = {y + 1, y + 1, y ? y - 1 : 0, y, y + 1};
@@ -249,6 +274,7 @@ static void run(bool validate) {
     }
     printf("views=%zu stencils=%zu check=%zu direct=%zu upper=%zu faults=%zu\n",
             stats.views, stats.samples, stats.checks, stats.direct, stats.border, stats.faults);
+    printf("bounds=%zu cpu=%zu\n", stats.bounds, stats.hostBounds);
     printf("rim=%zu differing=%zu,%zu,%zu,%zu\n", stats.rim, stats.mismatches[0],
            stats.mismatches[1], stats.mismatches[2], stats.mismatches[3]);
     require(stats.direct && stats.border && !stats.faults, "block reads");
