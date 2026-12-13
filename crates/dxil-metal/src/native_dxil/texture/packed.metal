@@ -41,7 +41,56 @@ inline int pf_address(int i, int n, uint mode) {
 }
 
 struct PFAxis { int2 p; uint f; };
+#if defined(PF_ZERO_OFFSET_AXIS)
+inline PFAxis pf_zero_axis(float u, int n, uint encoded, bool linear) {
+    uint mode = (encoded & 7u) ^ 3u;
+    // A complete period spans an even number of fixed-point steps.
+    // Reducing it leaves wrap in [-1/2, 1/2] and mirror in [-1, 1].
+    float r = u;
+    if (mode == 1u || mode == 2u) {
+        float period = float(mode);
+        r -= period * rint(u * (mode == 1u ? 1.0f : 0.5f));
+    }
+    // Without a texel offset, magnitudes >= 2 map both taps to
+    // the same edge or border, even at width one. Through width
+    // 16384 the biased product is in [2^23, 2^24]. An FMA rounds
+    // it once to grid steps. Restore the sign before applying the
+    // even half-texel shift, which preserves every ties-to-even case.
+    // fmin bounds the bit conversion even for a NaN. Restore the
+    // prescribed fixed zero below, including for infinity modulo a period.
+    float bias = fma(metal::fmin(abs(r), 2.0f), float(n) * 256.0f, 8388608.0f);
+    int mag = as_type<int>(bias) - 0x4b000000;
+    int tmp = (r < 0.0f ? -mag : mag) - (linear ? 128 : 0);
+    int fixed = isnan(r) ? 0 : tmp;
+    // Retain the ordinary rounding for extents beyond the FMA interval.
+    if (n > 16384) fixed = pf_fixed_texel(u, n, mode, linear);
+    int i = fixed >> 8;
+    uint f = linear ? uint(fixed & 255) : 0u;
+    // The lower wrap index is in [-n, n). For mirror it can be
+    // -n-1, whose reflection clamps to the high edge. Border
+    // indices must keep their sentinel until after weighting.
+    int2 p(i, i + 1);
+    if (mode == 1u) {
+        int a = i < 0 ? i + n : i;
+        p = int2(a, a == n - 1 ? 0 : a + 1);
+    } else if (mode == 4u) {
+        p = select(p, int2(-1), uint2(p) >= uint(n));
+    } else {
+        if (mode == 2u || mode == 5u) p = max(p, -1 - p);
+        p = clamp(p, 0, n - 1);
+    }
+    // Match the ordinary helper's unused neighbor at the seam.
+    if (f == 0u && uint(i) >= uint(n - 1)) p.y = p.x;
+    return {p, p.x == p.y ? 0u : f};
+}
+
+// Inline the literal offset test even when Metal outlines the address calculation.
+__attribute__((always_inline))
+#endif
 inline PFAxis pf_axis(float u, int n, int offset, uint encoded, bool linear) {
+#if defined(PF_ZERO_OFFSET_AXIS)
+    if (offset == 0) return pf_zero_axis(u, n, encoded, linear);
+#else
 #if defined(PF_FIXED_AXIS)
     if ((encoded & 7u) == 0u && offset == 0 && linear && n <= 16384) {
         // Clamp addressing collapses both outside taps at an edge. Saturating
@@ -80,6 +129,7 @@ inline PFAxis pf_axis(float u, int n, int offset, uint encoded, bool linear) {
         if (f == 0u && uint(i) >= uint(n - 1)) p.y = p.x;
         return {p, p.x == p.y ? 0u : f};
     }
+#endif
 #endif
     uint mode = (encoded & 7u) ^ 3u;
     int fixed = pf_fixed_texel(u, n, mode, linear);

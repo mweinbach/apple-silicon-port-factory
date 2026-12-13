@@ -80,6 +80,8 @@ fn offline_clamp_shapes() {
     }
 }
 
+mod zero_axis;
+
 const FIXED_AXIS: Passes = Passes {
     fixed_axis: true,
     ..Passes::NONE

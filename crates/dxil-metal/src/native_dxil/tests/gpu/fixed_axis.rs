@@ -12,8 +12,10 @@ kernel void probe(constant Probe& root [[buffer(2)]], uint i [[thread_position_i
     bool linear = bool(q.w & 1u);
     auto a = original::pf_axis(u, n, offset, encoded, linear);
     auto b = fused::pf_axis(u, n, offset, encoded, linear);
-    root.result[1 + 2*i] = uint4(as_type<uint2>(a.p), a.f, i);
-    root.result[2 + 2*i] = uint4(as_type<uint2>(b.p), b.f, i);
+    auto c = compact::pf_axis(u, n, offset, encoded, linear);
+    root.result[1 + 3*i] = uint4(as_type<uint2>(a.p), a.f, i);
+    root.result[2 + 3*i] = uint4(as_type<uint2>(b.p), b.f, i);
+    root.result[3 + 3*i] = uint4(as_type<uint2>(c.p), c.f, i);
 }
 "#;
 
@@ -81,13 +83,21 @@ fn reference([bits, n, offset, state]: [u32; 4], pre_round: bool) -> [u32; 3] {
 }
 
 fn case(id: u32) -> [u32; 4] {
-    let n = id % 16384 + 1;
     let series = id / 16384;
+    let slot = series / 10;
+    // Exercise the edges of the fused rounding interval and the
+    // arithmetic fallback beyond the largest normal D3D width.
+    let n = match slot {
+        36 => 16384,
+        37 => 16385,
+        38 => 32768,
+        39 => 1,
+        _ => id % 16384 + 1,
+    };
     let mode = series % 5 + 1;
     let linear = series / 5 % 2;
     let bits = id.wrapping_mul(0x9e3779b1).rotate_left(9);
-    let slot = series / 10;
-    let offset = if slot >= 16 {
+    let offset = if (16..32).contains(&slot) {
         (bits & 15) as i32 - 8
     } else {
         0
@@ -95,23 +105,38 @@ fn case(id: u32) -> [u32; 4] {
     let point = (bits % n) as i32 - offset;
     let frac = f64::from((bits >> 16 & 255) + 128 * linear) + 0.5;
     let tie = ((f64::from(point) + frac / 256.) / f64::from(n)) as f32;
-    let u = match slot % 16 {
-        0 => 0.,
-        1 => 1.,
-        2 => -1.,
-        3 => f32::INFINITY,
-        4 => f32::NEG_INFINITY,
-        5 => f32::from_bits(0x7fc00000 | (bits & 0x3fffff)),
-        6 => f32::from_bits(bits),
-        7 => f32::from_bits(bits & 0x807fffff),
-        8 => tie,
-        9 => tie.next_down(),
-        10 => tie.next_up(),
-        11 => -tie,
-        12 => 1.0 + tie,
-        13 => -2.0 + tie,
-        14 => -0.0,
-        _ => f32::MAX,
+    let u = if slot >= 32 {
+        let delta = (f64::from(bits % 1025) - 512.5) / (256. * f64::from(n));
+        let edge = (1. + delta) as f32;
+        let edge = match (bits >> 12) % 3 {
+            0 => edge.next_down(),
+            1 => edge.next_up(),
+            _ => edge,
+        };
+        if bits & 0x400000 != 0 {
+            edge
+        } else {
+            -edge
+        }
+    } else {
+        match slot % 16 {
+            0 => 0.,
+            1 => 1.,
+            2 => -1.,
+            3 => f32::INFINITY,
+            4 => f32::NEG_INFINITY,
+            5 => f32::from_bits(0x7fc00000 | (bits & 0x3fffff)),
+            6 => f32::from_bits(bits),
+            7 => f32::from_bits(bits & 0x807fffff),
+            8 => tie,
+            9 => tie.next_down(),
+            10 => tie.next_up(),
+            11 => -tie,
+            12 => 1.0 + tie,
+            13 => -2.0 + tie,
+            14 => -0.0,
+            _ => f32::MAX,
+        }
     };
     [
         u.to_bits(),
@@ -129,16 +154,19 @@ fn fixed_axis_matches_independent_addressing() {
     let fused = header(packed_filter::PACKED_AXIS);
     assert_ne!(original, fused);
     assert_eq!(fused, header(packed_filter::PACKED_RGB_AXIS));
+    let compact = header(packed_filter::PACKED_ZERO_AXIS);
+    assert_ne!(fused, compact);
+    assert_eq!(compact, header(packed_filter::PACKED_RGB_ZERO_AXIS));
     let k = g.probe(format!(
-        "#include <metal_stdlib>\nusing namespace metal;\nnamespace original {{\n{original}\n}}\nnamespace fused {{\n{fused}\n}}\n{PROBE}"
+        "#include <metal_stdlib>\nusing namespace metal;\nnamespace original {{\n{original}\n}}\nnamespace fused {{\n{fused}\n}}\nnamespace compact {{\n{compact}\n}}\n{PROBE}"
     ));
     const BATCH: u32 = 65536;
-    const TOTAL: u32 = 16384 * 10 * 32;
+    const TOTAL: u32 = 16384 * 10 * 40;
     let mut disagreements = 0;
     for start in (0..TOTAL).step_by(BATCH as usize) {
         let cases: Vec<_> = (start..start + BATCH).map(case).collect();
         let inputs = g.buffer(&bytes(cases.as_flattened()));
-        let output = g.buffer(&vec![0xae; (BATCH as usize * 2 + 2) * 16]);
+        let output = g.buffer(&vec![0xae; (BATCH as usize * 3 + 2) * 16]);
         let root: Vec<_> = [inputs.gpuAddress(), output.gpuAddress()]
             .into_iter()
             .flat_map(u64::to_le_bytes)
@@ -153,7 +181,7 @@ fn fixed_axis_matches_independent_addressing() {
                 disagreements += 1;
             }
             let want = [a, b, f, i as u32];
-            for j in [4 + 8 * i, 8 + 8 * i] {
+            for j in [4 + 12 * i, 8 + 12 * i, 12 + 12 * i] {
                 assert_eq!(&got[j..j + 4], &want, "input {q:?}, output {j}");
             }
         }

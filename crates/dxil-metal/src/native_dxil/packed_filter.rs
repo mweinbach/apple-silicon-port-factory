@@ -23,6 +23,10 @@ pub(super) const PACKED_RGB: &str = include_str!(concat!(env!("OUT_DIR"), "/pack
 pub(super) const PACKED_AXIS: &str = include_str!(concat!(env!("OUT_DIR"), "/packed_axis.metal"));
 pub(super) const PACKED_RGB_AXIS: &str =
     include_str!(concat!(env!("OUT_DIR"), "/packed_rgb_axis.metal"));
+pub(super) const PACKED_ZERO_AXIS: &str =
+    include_str!(concat!(env!("OUT_DIR"), "/packed_axis_zero.metal"));
+pub(super) const PACKED_RGB_ZERO_AXIS: &str =
+    include_str!(concat!(env!("OUT_DIR"), "/packed_rgb_axis_zero.metal"));
 pub(super) const CUBE_RGB: &str = include_str!(concat!(env!("OUT_DIR"), "/cube_rgb.metal"));
 
 /// DXGI_FORMAT_R11G11B10_FLOAT. The low word remains ResourceMinLODClamp.

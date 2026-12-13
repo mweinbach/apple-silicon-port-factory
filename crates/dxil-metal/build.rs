@@ -170,7 +170,14 @@ fn main() {
         "square",
         &[("PF_SCALED_LINE", "_scaled"), ("PF_ZERO_LINE", "_zero")],
     );
-    filter_headers("packed", &[rgb, ("PF_FIXED_AXIS", "_axis")]);
+    filter_headers(
+        "packed",
+        &[
+            rgb,
+            ("PF_FIXED_AXIS", "_axis"),
+            ("PF_ZERO_OFFSET_AXIS", "_zero"),
+        ],
+    );
     let ellipse = ("PF_SHARED_ELLIPSE", "_shared");
     filter_headers(
         "lod",

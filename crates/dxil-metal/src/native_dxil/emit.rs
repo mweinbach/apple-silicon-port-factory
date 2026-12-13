@@ -297,12 +297,16 @@ pub(super) fn preamble_for(plan: &Plan) -> String {
                 && !super::packed_filter::float_cube(a)
         }) {
             use super::packed_filter as filter;
-            s.push_str(match (plan.rgb_words, plan.fixed_axis) {
-                (false, false) => filter::PACKED_MSL,
-                (false, true) => filter::PACKED_AXIS,
-                (true, false) => filter::PACKED_RGB,
-                (true, true) => filter::PACKED_RGB_AXIS,
-            });
+            s.push_str(
+                match (plan.rgb_words, plan.fixed_axis, plan.zero_offset_axis) {
+                    (false, false, _) => filter::PACKED_MSL,
+                    (true, false, _) => filter::PACKED_RGB,
+                    (false, true, false) => filter::PACKED_AXIS,
+                    (true, true, false) => filter::PACKED_RGB_AXIS,
+                    (false, true, true) => filter::PACKED_ZERO_AXIS,
+                    (true, true, true) => filter::PACKED_RGB_ZERO_AXIS,
+                },
+            );
             if plan.volume_interior {
                 s.push_str(if plan.volume_offsets {
                     include_str!(concat!(env!("OUT_DIR"), "/volume_interior_offsets.metal"))

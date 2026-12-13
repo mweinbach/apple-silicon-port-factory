@@ -631,6 +631,7 @@ pub(super) struct Plan {
     pub plane_words: bool,
     /// Round packed spatial coordinates with one fused operation on bounded axes.
     pub fixed_axis: bool,
+    pub zero_offset_axis: bool,
     /// Some means hardware saturation was requested. Even an empty
     /// allowlist must keep the independent coordinate proofs disabled.
     pub native_saturates: Option<std::collections::BTreeSet<super::ir::Id>>,
@@ -770,6 +771,7 @@ impl Plan {
             cube_width: Default::default(),
             plane_words: false,
             fixed_axis: false,
+            zero_offset_axis: false,
             native_saturates: None,
             ordered_saturate: false,
             numeric_saturate: false,

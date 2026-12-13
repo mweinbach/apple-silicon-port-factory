@@ -324,6 +324,8 @@ pub struct Passes {
     pub plane_words: bool,
     /// Round packed spatial coordinates with one fused operation on bounded axes.
     pub fixed_axis: bool,
+    /// Simplify wrap and reflection for packed compute samples with no offset.
+    pub zero_offset_axis: bool,
     /// Use a common exact scale per channel for bounded RGB volume samples.
     pub volume_weights: bool,
     /// Use fused interpolation only when both volume planes fit in binary32.
@@ -515,6 +517,7 @@ impl Passes {
         cube_width: false,
         plane_words: false,
         fixed_axis: false,
+        zero_offset_axis: false,
         volume_weights: false,
         volume_fma: false,
         volume_terms: false,
@@ -688,6 +691,7 @@ impl Default for Passes {
             cube_width: cfg!(feature = "experimental-cube-width"),
             plane_words: cfg!(feature = "experimental-plane-words"),
             fixed_axis: cfg!(feature = "experimental-fixed-axis"),
+            zero_offset_axis: cfg!(feature = "experimental-zero-offset-axis"),
             volume_weights: cfg!(feature = "experimental-volume-weights"),
             volume_fma: cfg!(feature = "experimental-volume-fma"),
             volume_terms: cfg!(feature = "experimental-volume-terms"),
@@ -1060,7 +1064,13 @@ pub(super) fn run_with(
 
 /// Only ordinary compute samples can use the Cartesian packed filter.
 /// The sampler, extents, offsets and format remain live at the call site.
-pub(super) fn fixed_axis(ir: &Shader, plan: &mut Plan, changes: &mut Vec<Optimization>) {
+pub(super) fn fixed_axis(
+    ir: &Shader,
+    plan: &mut Plan,
+    changes: &mut Vec<Optimization>,
+    mut zero_offsets: bool,
+) {
+    let mut first = None;
     if ir.disable_optimizations || !super::wave::is_compute(ir) {
         return;
     }
@@ -1082,7 +1092,23 @@ pub(super) fn fixed_axis(ir: &Shader, plan: &mut Plan, changes: &mut Vec<Optimiz
                 i,
                 "round bounded packed coordinates directly to eight fractional bits",
             ));
+            // This header is shared by all the filter sites. DXIL uses
+            // undef for an omitted offset. Verification has checked the
+            // coordinate count and each literal before reaching this pass.
+            first.get_or_insert(i);
+            zero_offsets = zero_offsets
+                && i.args[6..9]
+                    .iter()
+                    .all(|&v| ir.undef(v) || bits(&ir.values, v) == Some(0));
         }
+    }
+    if let Some(site) = first.filter(|_| zero_offsets) {
+        plan.zero_offset_axis = true;
+        changes.push(Optimization::inst(
+            "zero_offset_axis",
+            site,
+            "simplify packed addresses when all sampled texel offsets are zero",
+        ));
     }
 }
 
