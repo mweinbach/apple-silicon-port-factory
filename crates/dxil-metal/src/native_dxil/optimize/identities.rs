@@ -1,6 +1,6 @@
 //! Exact identities over verified scalar SSA. Facts belong to individual
 //! values, never to a variable, resource, control region or neighboring lane.
-//! Do not propagate them through a phi, select, numeric conversion or load.
+//! Only propagate facts across the exact operations recognized below.
 use super::super::ir::*;
 
 #[derive(Clone, Copy)]
@@ -9,6 +9,9 @@ pub(super) enum Fact {
     Saturated,
     Bitcast(Id),
     Extended(Id),
+    Masked23(usize),
+    ExactFloat(Id),
+    Centered(Id),
 }
 
 pub(super) fn observe(
@@ -61,6 +64,49 @@ pub(super) fn observe(
         } if matches!(ty, BOOL | UINT | ULONG) && source == i.args[1] => {
             return Some(source);
         }
+        // A 23-bit unsigned value and its half-integer center are exact
+        // binary32 numbers. Truncation recovers the same integer, even if
+        // the float still feeds other expressions. Keep this in one block
+        // to avoid extending a masked value across control flow.
+        Op::Binary { code: 10, flags: 0 }
+            if ty == UINT
+                && !matches!(values[i.args[1]].data, Data::Undef)
+                && i.args
+                    .iter()
+                    .any(|&v| super::bits(values, v).is_some_and(|mask| mask < (1 << 23))) =>
+        {
+            Masked23(i.loc.block)
+        }
+        Op::Cast(5)
+            if input == UINT
+                && ty == FLOAT
+                && matches!(previous, Some(Masked23(b)) if b == i.loc.block) =>
+        {
+            ExactFloat(source)
+        }
+        Op::Binary { code: 0, .. } if ty == FLOAT => {
+            let other = i.args[1];
+            let word = [(source, other), (other, source)]
+                .into_iter()
+                .find_map(|(x, offset)| match facts[x] {
+                    Some(ExactFloat(word))
+                        if super::bits(values, offset) == Some(0.5f32.to_bits())
+                            && matches!(facts[word], Some(Masked23(b)) if b == i.loc.block) =>
+                    {
+                        Some(word)
+                    }
+                    _ => None,
+                })?;
+            Centered(word)
+        }
+        Op::Cast(3) if input == FLOAT && ty == UINT => {
+            if let Some(Centered(word)) = previous {
+                if matches!(facts[word], Some(Masked23(b)) if b == i.loc.block) {
+                    return Some(word);
+                }
+            }
+            return None;
+        }
         _ => return None,
     };
     facts[result] = Some(produced);
@@ -79,6 +125,80 @@ pub(super) fn normal_bound(op: u32, word: u32) -> bool {
 mod tests {
     use super::super::{rewrite, Rewrite};
     use super::*;
+
+    #[test]
+    fn recover_only_exact_half_integer_centers() {
+        // A second use still observes the original fractional coordinate.
+        let check = |mask: u32, bias: f32, reverse: bool, changed: usize| {
+            let mut ir = Shader {
+                blocks: vec![Block::default()],
+                values: [UINT, UINT, UINT, FLOAT, FLOAT, FLOAT, UINT, UINT, FLOAT]
+                    .into_iter()
+                    .map(|ty| Value {
+                        ty,
+                        data: Data::Result,
+                    })
+                    .collect(),
+                ..Shader::default()
+            };
+            ir.values[1].data = Data::Bits(u64::from(mask));
+            ir.values[4].data = Data::Bits(u64::from(bias.to_bits()));
+            if changed == 1 {
+                ir.values[0].data = Data::Undef;
+            }
+            let inst = |id, op, args: &[Id]| Inst {
+                result: Some(id),
+                op,
+                args: args.to_vec(),
+                loc: Location {
+                    block: usize::from(id == 6 && changed == 2),
+                    instruction: id,
+                },
+            };
+            let binary = |code| Op::Binary { code, flags: 0 };
+            ir.blocks[0].code = vec![
+                inst(
+                    2,
+                    binary(if changed == 3 { 11 } else { 10 }),
+                    if reverse { &[1, 0] } else { &[0, 1] },
+                ),
+                inst(3, Op::Cast(if changed == 4 { 6 } else { 5 }), &[2]),
+                inst(5, binary(0), if reverse { &[4, 3] } else { &[3, 4] }),
+                inst(6, Op::Cast(if changed == 5 { 4 } else { 3 }), &[5]),
+                inst(7, binary(12), &[6, 0]),
+                inst(8, binary(2), &[5, 4]),
+            ];
+            let n = ir.values.len();
+            let mut changes = Vec::new();
+            rewrite(&mut ir, Rewrite::Identities(vec![None; n]), &mut changes).unwrap();
+            let body = &ir.blocks[0].code;
+            assert_eq!(body.last().unwrap().args, [5, 4]);
+            let word = body[body.len() - 2].args[0];
+            assert_eq!(changes.len(), usize::from(word == 2));
+            word
+        };
+        for reverse in [false, true] {
+            for mask in [0, 8191, 0x555555, 0x7fffff] {
+                assert_eq!(check(mask, 0.5, reverse, 0), 2);
+            }
+            for mask in [0x800000, 0x800001, 0xffffff, u32::MAX] {
+                assert_eq!(check(mask, 0.5, reverse, 0), 6);
+            }
+            for offset in [0.5f32.next_down(), 0.5f32.next_up(), -0.5, 1.0, f32::NAN] {
+                assert_eq!(check(8191, offset, reverse, 0), 6);
+            }
+            for changed in 1..=5 {
+                assert_eq!(check(8191, 0.5, reverse, changed), 6);
+            }
+        }
+        for i in 0..(1u32 << 23) {
+            let x = i as f32 + 0.5;
+            assert_eq!(f64::from(x), f64::from(i) + 0.5);
+            assert_eq!(x as u32, i);
+        }
+        let odd = (1u32 << 23) + 1;
+        assert_ne!((odd as f32 + 0.5) as u32, odd);
+    }
 
     #[test]
     fn normal_bound_requires_the_matching_sign_and_a_finite_normal() {
