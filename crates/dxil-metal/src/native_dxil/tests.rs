@@ -26,6 +26,7 @@ mod sample_run;
 mod shared_vectors;
 mod shared_zero;
 mod level_calls;
+mod static_fields;
 mod structured_words;
 mod sampler_lod;
 mod selections;

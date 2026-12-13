@@ -5,10 +5,13 @@ use crate::native_dxil::{ir::*, memory, Optimization};
 use crate::DescriptorRangeType;
 use std::{collections::BTreeMap, fmt::Write};
 
+mod static_fields;
+
 #[derive(Clone, Copy)]
 pub(in crate::native_dxil) struct StructuredWords {
     stride: u32,
     field: u32,
+    static_first: Option<u32>,
 }
 
 fn eligible(plan: &Plan, r: &ResourceAccess) -> bool {
@@ -40,6 +43,7 @@ impl StructuredWords {
         Some(Self {
             stride: stride / 4,
             field: field / 4,
+            static_first: None,
         })
     }
 

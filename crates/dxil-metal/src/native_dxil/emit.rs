@@ -146,7 +146,9 @@ pub(super) fn preamble_for(plan: &Plan) -> String {
     if plan.constant_srvs.active() {
         plan.constant_srvs.declare(&mut s);
     }
-    if !plan.structured_words.is_empty() && plan.record_reads.active() {
+    if (!plan.structured_words.is_empty() && plan.record_reads.active())
+        || plan.structured_words.values().any(StructuredWords::has_static)
+    {
         s.push_str(include_str!("emit/partial_record.metal"));
     }
     if !plan.constant_cbv.is_empty() || plan.constant_srvs.active() {
@@ -1045,6 +1047,10 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
             if let Some(words) = words {
                 if prefix != "pf" || prepared || row.is_some() || bounds.is_some() {
                     return Err(invalid("conflicting buffer load plans for structured SRV"));
+                }
+                if words.emit_static(s, ir, plan, i)? {
+                    s.push_str("  }\n");
+                    return Ok(());
                 }
                 words.base(s, &v(1)?);
             } else if let Some(bounds) = bounds {

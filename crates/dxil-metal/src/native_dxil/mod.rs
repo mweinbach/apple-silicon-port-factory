@@ -523,6 +523,9 @@ fn plan_emission(
             if passes.record_reads && !plan.structured_words.is_empty() {
                 plan.record_reads = emit::RecordReads::derive(ir, plan, optimizations);
             }
+            if passes.static_fields && !plan.structured_words.is_empty() {
+                emit::StructuredWords::mark_static(ir, plan, optimizations);
+            }
         }
         if passes.shared_vectors {
             plan.memory.plan_vectors(ir, optimizations);

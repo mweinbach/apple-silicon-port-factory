@@ -30,6 +30,7 @@ mod sample_join;
 mod sample_run;
 mod shared_vectors;
 mod shared_zero;
+mod static_fields;
 mod structured_words;
 mod storage;
 mod subgroup_captures;

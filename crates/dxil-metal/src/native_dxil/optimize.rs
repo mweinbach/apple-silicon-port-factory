@@ -226,6 +226,8 @@ pub struct Passes {
     pub common_expressions: bool,
     /// Use bounded word indices for fixed fields of structured compute SRVs.
     pub structured_words: bool,
+    /// Check one complete static structured field, retaining its exact short tail.
+    pub static_fields: bool,
     /// Coalesce adjacent 32-bit words of a fully covered shared allocation.
     pub shared_vectors: bool,
     pub dead_values: bool,
@@ -367,6 +369,7 @@ impl Passes {
         mip_pairs: false,
         common_expressions: false,
         structured_words: false,
+        static_fields: false,
         shared_vectors: false,
         dead_values: false,
         narrow_reads: false,
@@ -494,6 +497,7 @@ impl Default for Passes {
             mip_pairs: cfg!(feature = "experimental-mip-pairs"),
             common_expressions: true,
             structured_words: cfg!(feature = "experimental-structured-words"),
+            static_fields: cfg!(feature = "experimental-static-fields"),
             shared_vectors: cfg!(feature = "experimental-shared-vectors"),
             dead_values: true,
             narrow_reads: true,
