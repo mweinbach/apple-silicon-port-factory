@@ -8,6 +8,8 @@ use dxil_metal::native::NativeBindings;
 mod corners;
 #[path = "precision/draw.rs"]
 mod draw;
+#[path = "precision/lattice.rs"]
+mod lattice;
 #[path = "precision/monotone.rs"]
 mod monotone;
 
@@ -414,6 +416,7 @@ fn tables(q: &Queue, halves: &Resource) {
     };
     monotone::run(q, verify);
     corners::run(q, verify);
+    lattice::run(q, verify);
 }
 
 #[test]
