@@ -230,3 +230,131 @@ fn locked_sums_recover_from_intervening_writes_without_losing_an_add() {
         }
     }
 }
+
+fn exchange(wide: bool) -> u64 {
+    counted(wide, |a| {
+        a.mov(rdx, r9).unwrap();
+        a.xchg(qword_ptr(rcx), rdx).unwrap();
+    })
+}
+
+#[test]
+fn exchange_windows_keep_the_live_swap_and_every_ordering_boundary() {
+    for wide in [false, true] {
+        let ip = exchange(wide);
+        let mut data = [0u8; 80];
+        let start = (data.as_mut_ptr() as usize).next_multiple_of(16);
+        let batch = compile_range(ip, true, Some((start, start + 8)));
+        let hot = batch.hot_words(ip);
+        let swaps: Vec<_> = hot
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &w)| (w & 0xffe0_fc00 == 0xf8e0_8000).then_some(i))
+            .collect();
+        assert_eq!(swaps.len(), 2);
+        assert_eq!(hot[swaps[0] + 1], DMB);
+        let release = hot
+            .iter()
+            .position(|&w| w & 0xffff_fc00 == 0xc89f_fc00)
+            .unwrap();
+        assert!(swaps[0] < release && release < swaps[1]);
+        assert_eq!(hot[release - 1] & 0xffff_fc00, 0xc8df_fc00); // LDAR
+        assert_eq!(hot[release + 1], DMB);
+        compare(ip, &batch, 4, &mut data);
+        assert!(!compile(ip, true)
+            .hot_words(ip)
+            .iter()
+            .any(|&w| w & 0xffff_fc00 == 0xc89f_fc00));
+    }
+}
+
+#[test]
+fn exchange_windows_reject_aliases_and_live_old_values() {
+    for variant in 0..4 {
+        let ip = counted(false, |a| match variant {
+            0 => {
+                a.mov(rdx, r9).unwrap();
+                a.xchg(qword_ptr(rdx), rdx).unwrap();
+            }
+            1 => {
+                a.xchg(qword_ptr(rcx), rdx).unwrap();
+            }
+            2 => {
+                a.mov(rdx, r9).unwrap();
+                a.xchg(qword_ptr(rcx), rdx).unwrap();
+                a.mov(r8, rdx).unwrap();
+            }
+            _ => {
+                a.mov(rdx, r9).unwrap();
+                a.xchg(qword_ptr(r9), rdx).unwrap();
+            }
+        });
+        let batch = compile_range(ip, true, Some((0x10000, 0x20000)));
+        assert!(!batch
+            .hot_words(ip)
+            .iter()
+            .any(|&w| w & 0xffff_fc00 == 0xc89f_fc00));
+    }
+}
+
+#[test]
+fn competing_swaps_observe_a_single_order_and_distinct_live_results() {
+    use std::sync::{
+        atomic::{AtomicU64, Ordering},
+        Barrier,
+    };
+    const N: u64 = 131_071;
+    let value = AtomicU64::new(0);
+    let addr = value.as_ptr() as usize;
+    let ip = exchange(false);
+    let batch = compile_range(ip, true, Some((addr, addr + 8)));
+    let (enter, code) = batch.block_entry(ip).unwrap();
+    let mut blocks = Box::new(BlockCache::new());
+    let mut cache = JitCache::new();
+    for _ in 0..4 {
+        value.store(0, Ordering::SeqCst);
+        let mut cpu = Cpu::new_zeroed();
+        cpu.gpr[1] = addr as u64;
+        cpu.gpr[9] = N;
+        cpu.rip = ip;
+        let barrier = Barrier::new(2);
+        let seen = std::thread::scope(|s| {
+            let writer = s.spawn(|| {
+                let mut seen = Vec::with_capacity(N as usize);
+                barrier.wait();
+                for i in 1..=N {
+                    seen.push(value.swap(N + i, Ordering::SeqCst));
+                }
+                seen
+            });
+            barrier.wait();
+            // SAFETY: the only shared word is aligned and accessed atomically.
+            let budget = N as i64 * 4;
+            let (_, used) = unsafe {
+                cache.run_code_for_verify(&mut cpu, &mut *blocks, Some(enter), code, budget)
+            };
+            assert_eq!(used, budget);
+            writer.join().unwrap()
+        });
+        let last = value.load(Ordering::SeqCst);
+        assert!(matches!(last, 1) || last == 2 * N);
+        assert_eq!(cpu.gpr[9], 0);
+        // The final guest XCHG must see its predecessor (2) or an
+        // intervening writer. No old value can be consumed twice.
+        let old = cpu.gpr[2];
+        assert!(old == 2 || (N + 1..=2 * N).contains(&old));
+        let mut prev = N + 1;
+        for (i, &v) in seen.iter().enumerate() {
+            assert_ne!(v, old);
+            if v > N {
+                assert_eq!(v, N + i as u64);
+            } else if v != 0 {
+                assert!(v < prev);
+                prev = v;
+            } else {
+                assert_eq!(i, 0);
+            }
+        }
+        assert_eq!(prev == 1, last != 1);
+    }
+}

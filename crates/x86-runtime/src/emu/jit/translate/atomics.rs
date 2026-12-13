@@ -78,7 +78,7 @@ impl Tr<'_> {
         let (atom, tmp) = match &self.ops[..end] {
             [op] if op.x == 0 && op.r1 == counter => (*op, None),
             [mov, op]
-                if op.x == 14
+                if matches!(op.x, 13 | 14)
                     && mov.kind == K_MOV_RR
                     && mov.w == 64
                     && mov.r0 == op.r1
@@ -112,43 +112,67 @@ impl Tr<'_> {
         self.a.mov_imm(true, T1, (hi - lo - 8) as u64);
         self.a.addsub_rr(true, true, true, ZR, T0, T1, 0);
         let outside = self.a.bcond(HI);
-        self.atomic_window(base, counter, wide, |tr| {
-            let c = g(counter);
-            let addr = g(base);
-            let src = tmp.unwrap_or(c);
-            if let Some(t) = tmp {
-                tr.a.mov_rr(true, t, c);
-            }
-            // Seed the expected next word with a real atomic addition.
-            // On interference, a failed CAS has committed no addition:
-            // take the same LDADDAL once and restart from its old value.
-            let seed = tr.a.pos;
-            tr.a.ldaddal(64, src, T0, addr);
-            tr.a.addsub_rr(true, false, false, T1, T0, src, 0);
-            let seeded = tr.a.b();
-            let top = tr.a.pos;
-            if let Some(t) = tmp {
-                tr.a.mov_rr(true, t, c);
-            }
-            tr.a.mov_rr(true, T0, T2);
-            tr.a.addsub_rr(true, false, false, T1, T0, src, 0);
-            tr.a.casl(64, T0, T1, addr);
-            tr.a.addsub_rr(true, true, true, ZR, T0, T2, 0);
-            let commit = tr.a.bcond(EQ);
-            tr.a.dmb_ish();
-            let retry = tr.a.b();
-            tr.a.patch(retry, seed);
-            tr.a.bind(seeded);
-            tr.a.bind(commit);
-            tr.a.dmb_ish();
-            if let Some(t) = tmp {
-                tr.a.mov_rr(true, t, T0);
-            }
-            tr.a.mov_rr(true, T2, T1);
-            tr.next_atomic(wide, c, top);
+        self.atomic_window(base, counter, wide, |tr| match (atom.x, tmp) {
+            (13, Some(t)) => tr.dead_exchanges(g(base), g(counter), wide, t),
+            _ => tr.predict_additions(g(base), g(counter), wide, tmp),
         });
         self.a.bind(outside);
         true
+    }
+
+    fn predict_additions(&mut self, addr: u32, c: u32, wide: bool, tmp: Option<u32>) {
+        let src = tmp.unwrap_or(c);
+        if let Some(t) = tmp {
+            self.a.mov_rr(true, t, c);
+        }
+        // Seed the expected next word with a real atomic addition.
+        // On interference, a failed CAS has committed no addition:
+        // take the same LDADDAL once and restart from its old value.
+        let seed = self.a.pos;
+        self.a.ldaddal(64, src, T0, addr);
+        self.a.addsub_rr(true, false, false, T1, T0, src, 0);
+        let seeded = self.a.b();
+        let top = self.a.pos;
+        if let Some(t) = tmp {
+            self.a.mov_rr(true, t, c);
+        }
+        self.a.mov_rr(true, T0, T2);
+        self.a.addsub_rr(true, false, false, T1, T0, src, 0);
+        self.a.casl(64, T0, T1, addr);
+        self.a.addsub_rr(true, true, true, ZR, T0, T2, 0);
+        let commit = self.a.bcond(EQ);
+        self.a.dmb_ish();
+        let retry = self.a.b();
+        self.a.patch(retry, seed);
+        self.a.bind(seeded);
+        self.a.bind(commit);
+        self.a.dmb_ish();
+        if let Some(t) = tmp {
+            self.a.mov_rr(true, t, T0);
+        }
+        self.a.mov_rr(true, T2, T1);
+        self.next_atomic(wide, c, top);
+    }
+
+    /// Only MOV tmp,c / XCHG [invariant],tmp / countdown / JNZ qualifies.
+    /// No path can read the old tmp or exit before the next MOV. For normal
+    /// RAM an exchange with no observable result is an atomic store with
+    /// full ordering: its abstract read takes the coherence predecessor at
+    /// the store's linearization point. Keep a real read for read access
+    /// checks, but never expose that sample as the old exchange value.
+    fn dead_exchanges(&mut self, addr: u32, c: u32, wide: bool, tmp: u32) {
+        // Start with a full exchange. The final ordinary trip after this
+        // window uses SWPAL too, so the live result always comes from an RMW.
+        self.a.mov_rr(true, tmp, c);
+        self.a.swpal(64, tmp, T0, addr);
+        self.a.dmb_ish();
+        self.advance_atomic(wide, c);
+        let top = self.a.pos;
+        self.a.mov_rr(true, tmp, c);
+        self.a.ldar(64, T0, addr);
+        self.a.stlr(64, tmp, addr);
+        self.a.dmb_ish();
+        self.next_atomic(wide, c, top);
     }
 
     /// The block prologue charged one normal trip. Run the extras only
@@ -175,11 +199,15 @@ impl Tr<'_> {
         self.a.bind(short);
     }
 
-    fn next_atomic(&mut self, wide: bool, c: u32, top: usize) {
+    fn advance_atomic(&mut self, wide: bool, c: u32) {
         self.a
             .add_imm(true, XBUD, XBUD, -(self.budget_len as i64) * 8);
         self.a.add_imm(wide, c, c, -1);
         self.a.add_imm(false, T5, T5, -1);
+    }
+
+    fn next_atomic(&mut self, wide: bool, c: u32, top: usize) {
+        self.advance_atomic(wide, c);
         let more = self.a.cbnz(false, T5);
         self.a.patch(more, top);
     }
