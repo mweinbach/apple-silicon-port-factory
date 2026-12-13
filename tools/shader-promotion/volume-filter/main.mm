@@ -18,9 +18,9 @@ struct Vector {
 };
 struct Output {
     Vector exact, original, expanded, first, wide_first, wrong, echo;
-    Vector points, shifted, coverage;
+    Vector points, shifted, coverage, fused, unchecked;
 };
-static_assert(sizeof(Output) == 10 * 16);
+static_assert(sizeof(Output) == 12 * 16);
 static void require(bool ok, const char *label, NSError *error = nil) {
     if (!ok) {
         fprintf(stderr, "%s: %s\n", label, error ? error.description.UTF8String : "check failed");
@@ -146,6 +146,26 @@ static void fill(int mode, std::vector<Word> &src, std::vector<Vector> &floats, 
         input[j].a[3] = j;
     }
 }
+// Both probes address the same eight representable red texels. The x
+// fraction differs by a single grid step. An even numerator cancels one
+// denominator bit, so a two-exponent spread just fits. With an odd numerator
+// the unchecked interpolation instead misses by one binary32 unit.
+static void boundary(std::vector<Word> &src, std::vector<Vector> &floats, Vector *input) {
+    constexpr Word values[8] = {280, 194, 260, 81, 220, 364, 83, 212};
+    for (Word j = 0; j < 8; ++j) {
+        Word pos = index(j & 1u, (j >> 1) & 1u, j >> 2);
+        Word raw = 0;
+        while (raw < 31 * 64 && units(component(raw, 0)) != 16 * values[j])
+            ++raw;
+        require(raw < 31 * 64, "exact packed boundary texel");
+        src[pos] = raw;
+        for (int c = 0; c < 4; ++c)
+            floats[pos].a[c] = widen(component(raw, c));
+    }
+    input[0] = {{6, 93, 121, UINT32_MAX}};
+    input[1] = {{7, 93, 121, UINT32_MAX}};
+}
+
 struct Differences {
     uint64_t lanes = 0, packed = 0, wide = 0, narrowed = 0, different = 0;
     uint32_t maxPacked = 0, maxWide = 0;
@@ -191,12 +211,16 @@ int main() {
         std::vector<Vector> floats(extent);
         printf("device=%s count=%u per distribution\n", device.name.UTF8String, count);
         uint64_t all = 0, bad = 0;
-        for (int mode = 0; mode < 4; ++mode)
+        for (int mode = 0; mode <= 4; ++mode)
             @autoreleasepool {
                 memset(ib.contents, 0xe2, ib.length);
                 memset(ob.contents, 0xe2, ob.length);
                 fill(mode, src, floats, input);
-                std::vector<Vector> original(input, input + count);
+                const bool probe = mode == 4;
+                if (probe)
+                    boundary(src, floats, input);
+                Word active = probe ? 2u : count;
+                std::vector<Vector> original(input, input + active);
                 MTLRegion region = MTLRegionMake3D(0, 0, 0, side, side, side);
                 [texture replaceRegion:region
                            mipmapLevel:0
@@ -218,7 +242,7 @@ int main() {
                 [enc setTexture:wide atIndex:1];
                 [enc setBuffer:ib offset:guard atIndex:0];
                 [enc setBuffer:ob offset:guard atIndex:1];
-                [enc dispatchThreads:MTLSizeMake(count, 1, 1)
+                [enc dispatchThreads:MTLSizeMake(active, 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
                 [enc endEncoding];
                 [cb commit];
@@ -230,7 +254,7 @@ int main() {
                         require(p[j] == 0xe2 && p[b.length - 1 - j] == 0xe2, "guard");
                 }
                 Differences err[4]{};
-                for (Word i = 0; i < count; ++i) {
+                for (Word i = 0; i < active; ++i) {
                     const auto &in = original[i];
                     const auto &got = output[i];
                     const auto &first = floats.at(index(in.a[0] >> 8, in.a[1] >> 8, in.a[2] >> 8));
@@ -238,6 +262,7 @@ int main() {
                     require(!memcmp(&first, &got.first, 16) && !memcmp(&first, &got.wide_first, 16),
                             "input precision");
                     auto want = expected(in, src);
+                    require(!memcmp(&want, &got.fused, sizeof(want)), "fused volume sample");
                     if (memcmp(&want, &got.exact, sizeof(want))) {
                         if (bad++ < 3)
                             for (int ch = 0; ch < 4; ch++)
@@ -265,6 +290,18 @@ int main() {
                     const auto &neighbor = floats.at(index((in.a[0] >> 8) + 1, in.a[1] >> 8, in.a[2] >> 8));
                     require(!memcmp(&got.shifted, &neighbor, sizeof(neighbor)), "point sample offset");
                     e.shifted += memcmp(&got.shifted, &first, sizeof(first)) != 0;
+                    if (probe) {
+                        require(!memcmp(&got.points, &want, sizeof(want)), "boundary point samples");
+                        if (i == 0) {
+                            require(!memcmp(&got.unchecked, &want, sizeof(want)), "last exact spread");
+                        } else {
+                            require(want.a[0] == 0x39605943 && got.unchecked.a[0] == 0x39605942,
+                                    "insensitive volume exponent control");
+                            printf("boundary cases=2 exact=%08x unchecked=%08x\n", want.a[0],
+                                   got.unchecked.a[0]);
+                        }
+                        continue;
+                    }
                     for (int c = 0; c < 3; ++c) {
                         Word a = got.original.a[c], b = got.expanded.a[c], v = want.a[c];
                         if ((!e.packed && a != v) || (!e.wide && b != v)) {
@@ -281,6 +318,12 @@ int main() {
                         e.maxWide = std::max(e.maxWide, distance(b, v));
                     }
                     ++all;
+                }
+                if (probe) {
+                    auto *p = reinterpret_cast<const uint8_t *>(output + active);
+                    auto *end = reinterpret_cast<const uint8_t *>(output + count);
+                    require(std::all_of(p, end, [](uint8_t x) { return x == 0xe2; }), "probe guard");
+                    continue;
                 }
                 for (int d = 0; d < 4; ++d) {
                     const Differences &e = err[d];

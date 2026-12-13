@@ -42,6 +42,7 @@ for v in 0 1; do
         exit 1
     fi
     grep -qx 'cases=262144 strict_errors=0' "result-$v.txt"
+    grep -qx 'boundary cases=2 exact=39605943 unchecked=39605942' "result-$v.txt"
     test "$(grep -c '^mode=' "result-$v.txt")" = 16
 done
 if grep -Eq 'Metal (API|GPU) Validation Enabled' device-0.log; then exit 1; fi

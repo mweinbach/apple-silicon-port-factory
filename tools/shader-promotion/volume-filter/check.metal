@@ -3,10 +3,15 @@ using namespace metal;
 #include "rgb.metal"
 struct Axis { int2 p; uint f; };
 #include "volume_weights.metal"
+namespace guarded {
+#define PF_VOLUME_FMA
+#include "volume_weights.metal"
+#undef PF_VOLUME_FMA
+}
 
 struct Output {
     uint4 exact, original, expanded, first, wide_first, wrong, echo;
-    uint4 points, shifted, coverage;
+    uint4 points, shifted, coverage, fused, unchecked;
 };
 
 kernel void test_volume(texture3d<float> packed [[texture(0)]],
@@ -67,5 +72,21 @@ kernel void test_volume(texture3d<float> packed [[texture(0)]],
     out.points = as_type<uint4>(points);
     out.shifted = as_type<uint4>(packed.sample(point, origin, level(0.0f), int3(1, 0, 0)));
     out.coverage = uint4(mask, visits, i, ~i);
+    auto fused = guarded::pf_volume_taps(PFRgbSum<44>{}, x, y, z, float4(0.0f), read);
+    out.fused = as_type<uint4>(fused);
+    out.unchecked = uint4(0u);
+    if (v.w == 0xffffffffu) {
+        // Only the two fully active boundary probes evaluate this control.
+        float3 w = float3(f) * 0x1p-8f;
+        auto row = [&](uint j, uint k) {
+            uint3 t = uint3(p) + uint3(0, j, k);
+            float4 a = read(t);
+            return fma(read(t + uint3(1, 0, 0)) - a, float4(w.x), a);
+        };
+        float4 a00 = row(0, 0), a01 = row(0, 1);
+        float4 lo = fma(row(1, 0) - a00, float4(w.y), a00);
+        float4 hi = fma(row(1, 1) - a01, float4(w.y), a01);
+        out.unchecked = as_type<uint4>(fma(hi - lo, float4(w.z), lo));
+    }
     results[i] = out;
 }

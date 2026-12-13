@@ -60,3 +60,12 @@ packed components and 44,950 expanded components. The expanded image
 matched every single-exponent one- and two-axis result in this run.
 These are observations for the test inputs. They cannot establish a
 general filtering guarantee or identify the cause of a game mismatch.
+
+The probe also builds the compiler's guarded fused multiply-add path.
+For each color it checks both the ordinary and fused implementations
+against the integer reference. Two additional samples use the same
+eight red values in units of `2^-20`. The x numerator changes from 6
+to 7 on the 256-step grid. At 6, a common factor of two lets both planes
+fit exactly in binary32. At 7, the guarded path must still match
+`0x39605943` while the unchecked formula returns `0x39605942`. These
+two boundary probes are reported separately from the 262,144 samples.
