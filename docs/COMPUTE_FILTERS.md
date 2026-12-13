@@ -185,6 +185,49 @@ interpolation. Use the point reads with explicit weights where the
 proof requires that precision. These counts measure a synthetic grid
 and do not estimate the fraction of affected game pixels.
 
+## A reflection error sensitive to one rounding step
+
+A focused replay of B followed one ray through two volume lookups. A
+separate diagnostic buffer captured 32 words from the normal decode,
+reflection basis, position, volume projection, color and final distance.
+In ordinary and validated runs all 32 matched an independent CPU
+calculation. The instrumented and original native runs agreed on all
+586,316,824 retained bytes. This establishes the arithmetic of one
+invocation. The disagreement with the recorded output remains.
+
+An affine normal decode multiplies a 12-bit code by the binary32
+approximation to 2/4095 and subtracts one. For example, use 1868 and
+the scale `0x3a000801`. The exact expression with this rounded scale is
+−376530477/4294967296. Rounding the product first gives `0xbdb38b30`.
+Rounding once gives `0xbdb38b31`. Both choices can affect a later
+address calculation. [The regression](../tools/shader-promotion/test_sum_orders.py)
+uses a separate binary64 calculation to check the
+[integer model](../tools/shader-promotion/SUM_ORDERS.md) on all inputs.
+Fusing changes 2,558 of 4,096 codes for the 12-bit scale and 1,147 of
+2,048 for the 11-bit scale.
+
+Changing just the Y decode or fusing just one product in a subsequent
+matrix sum restored this pixel's recorded color. Either change moved
+the distance from 1071 to 969.5. Its recorded value was 972. Fusing the
+other product in the sum left both values at the native result. The
+following counts cover the entire dispatch, including pixels where the
+original result already agreed.
+
+| Contracted expression | Mismatched bytes | Color pixels fixed | Color matches lost | Distance pixels fixed | Distance matches lost |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| None added | 83,639 | 0 | 0 | 0 | 0 |
+| First product in the sum | 83,634 | 3 | 0 | 1 | 2 |
+| Second product in the sum | 83,642 | 0 | 0 | 0 | 3 |
+| Y decode | 83,630 | 6 | 4 | 6 | 4 |
+| Both decodes | 83,627 | 12 | 5 | 10 | 6 |
+
+Count a fix only when every byte of that pixel in the given resource
+becomes correct. Count a loss on the reverse transition. A change from
+one wrong value to another contributes to neither count. The same
+transitions occurred with shader validation enabled. All 14 modified
+variants failed the comparison against the native control. None
+reproduced the saved postimage. Keep the contraction policy unchanged.
+
 ## Execution gate
 
 Each mode replayed the original dispatch and compared the same resource
@@ -199,9 +242,10 @@ The table gives byte differences from the saved postimage.
 
 All four trials matched the native control byte for byte in both modes.
 The original recorded libraries also varied under validation, by far fewer
-bytes. Neither kernel passes strict parity. The remaining profiles in the
-AIR table are compilation observations here. These untimed checks cannot
-rank the implementations.
+bytes. A separate comparison included the `fold41` sources from the AIR
+study. The folded result also matched the native control on every byte
+of A and B in both modes. Neither kernel passes strict parity. These
+untimed checks cannot rank the implementations.
 
 Keep these changes opt-in. Require independent agreement on the disputed
 bytes, new negative tests and the [paired promotion checks](../tools/shader-promotion/README.md)

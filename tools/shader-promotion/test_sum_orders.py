@@ -26,6 +26,34 @@ class Orders(unittest.TestCase):
         self.assertEqual(report["contractions"]["observed_witness"], "*01")
         self.assertEqual(report["reassociations"], report["contractions"])
 
+    def test_normalized_affine_contractions(self):
+        # The source rounds each scale to binary32 before the multiply.
+        # Products here need at most 36 bits. Including the subtraction,
+        # all intermediate values are exactly representable in binary64.
+        def word(x):
+            return struct.pack(">f", x).hex()
+
+        def single(x):
+            return struct.unpack(">f", struct.pack(">f", x))[0]
+
+        for maximum, expected in [(2047, 1147), (4095, 2558)]:
+            scale = single(2 / maximum)
+            changed = 0
+            for code in range(maximum + 1):
+                product = code * scale
+                separate = word(single(product) - 1)
+                fused = word(product - 1)
+                report = so.analyze({"pairs": [[word(code), word(scale)], [NEG, ONE]],
+                                     "tree": [0, 1], "observed": fused})
+                self.assertEqual(report["split"]["closest_word"], separate)
+                self.assertEqual(report["rounded_once"], fused)
+                if separate != fused:
+                    changed += 1
+                    self.assertEqual(report["contractions"]["observed_count"], 1)
+                    self.assertEqual(report["contractions"]["observed_witness"], "*01")
+                    self.assertEqual(report["split"]["observed_count"], 0)
+            self.assertEqual(changed, expected)
+
     def test_requires_reordering(self):
         report = so.analyze({"pairs": [PAIR, ["33800000", ONE], [NEG, ONE]],
                              "tree": [[0, 1], 2], "observed": "33800000"})
