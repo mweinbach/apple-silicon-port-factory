@@ -164,10 +164,17 @@ fn volume_runs() {
     let opts = CompileOptions::default();
     let rs = layout();
     let req = CompileRequest::new(CODE, Some(&rs), &opts);
+    let fused = Passes {
+        volume_weights: true,
+        volume_fma: true,
+        ..Passes::NONE
+    };
     for (sample_runs, rgb_words, base) in [
         (false, false, Passes::NONE),
         (true, false, Passes::NONE),
         (true, true, Passes::default()),
+        (false, true, fused),
+        (true, true, fused),
     ] {
         let t = translate_with_passes(
             &req,
@@ -179,6 +186,10 @@ fn volume_runs() {
         )
         .unwrap();
         assert_eq!(t.msl.contains("pf_batch"), sample_runs && rgb_words);
+        assert_eq!(
+            t.msl.contains("return fma(b - a, fz, a);"),
+            rgb_words && base.volume_weights && base.volume_fma
+        );
         check(&g, &g.native(&t), &rs);
     }
 }

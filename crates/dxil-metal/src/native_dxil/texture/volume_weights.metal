@@ -25,6 +25,27 @@ inline float4 pf_volume_taps(PFRgbSum<44> sum, Axis x, Axis y, Axis z, float4 bo
         max(max(as_type<uint4>(t000), as_type<uint4>(t100)), max(as_type<uint4>(t010), as_type<uint4>(t110))),
         max(max(as_type<uint4>(t001), as_type<uint4>(t101)), max(as_type<uint4>(t011), as_type<uint4>(t111))));
     uint4 e = max(smallest >> 23, 113u);
+#if defined(PF_VOLUME_FMA)
+    // Every active component is a nonnegative integer multiple of
+    // 2^(e-127-6). If raw exponent spread is s, the integers need at
+    // most 7+s bits. The x and y denominators contribute at most 16
+    // more, less any trailing zero bits. 24 bits exactly fit binary32.
+    uint allowance = 1u + ctz((x.f | 256u) * (y.f | 256u));
+    if (all((largest >> 23) <= min(e + allowance, 142u))) {
+        float4 fx = float4(float(x.f) * 0x1p-8f);
+        float4 fy = float4(float(y.f) * 0x1p-8f);
+        float4 fz = float4(float(z.f) * 0x1p-8f);
+        float4 x00 = fma(t100 - t000, fx, t000);
+        float4 x10 = fma(t110 - t010, fx, t010);
+        float4 x01 = fma(t101 - t001, fx, t001);
+        float4 x11 = fma(t111 - t011, fx, t011);
+        float4 a = fma(x10 - x00, fy, x00);
+        float4 b = fma(x11 - x01, fy, x01);
+        // Both planes and their signed difference are on the same
+        // lattice. This explicit FMA supplies the only rounding.
+        return fma(b - a, fz, a);
+    }
+#endif
     if (all((largest >> 23) <= min(e + 9u, 142u))) {
         // Each significand needs at most 7 + 9 bits in these units.
         // Adding 2^23 units puts that integer in the low bits, exactly.

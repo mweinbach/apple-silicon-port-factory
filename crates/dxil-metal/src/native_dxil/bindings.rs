@@ -624,6 +624,8 @@ pub(super) struct Plan {
     pub fuse_mad: bool,
     /// Specialize the unsigned volume accumulator when its eight taps fit.
     pub volume_weights: bool,
+    /// Fuse two exact volume planes and round once across depth.
+    pub volume_fma: bool,
     /// Pixel texture accesses covered by a prior selection on every incoming path.
     pub reused_texture_slots: std::collections::BTreeSet<super::ir::Id>,
     pub texture_loads: super::texture::LoadGroups,
@@ -731,6 +733,7 @@ impl Plan {
             predicated_scalars: None,
             fuse_mad: false,
             volume_weights: false,
+            volume_fma: false,
             reused_texture_slots: Default::default(),
             texture_loads: Default::default(),
             texture_updates: Default::default(),

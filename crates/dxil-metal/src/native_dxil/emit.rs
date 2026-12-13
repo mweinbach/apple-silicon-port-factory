@@ -210,7 +210,11 @@ pub(super) fn preamble_for(plan: &Plan) -> String {
             }
             s.push('\n');
             s.push_str(if plan.volume_weights {
-                include_str!("texture/volume_weights.metal")
+                if plan.volume_fma {
+                    include_str!(concat!(env!("OUT_DIR"), "/volume_weights_fma.metal"))
+                } else {
+                    include_str!(concat!(env!("OUT_DIR"), "/volume_weights.metal"))
+                }
             } else {
                 include_str!("texture/rgb_taps.metal")
             });

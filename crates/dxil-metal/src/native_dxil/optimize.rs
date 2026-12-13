@@ -262,6 +262,8 @@ pub struct Passes {
     pub fixed_axis: bool,
     /// Use a common exact scale per channel for bounded RGB volume samples.
     pub volume_weights: bool,
+    /// Use fused interpolation only when both volume planes fit in binary32.
+    pub volume_fma: bool,
     /// Share explicit sampling code on mutually exclusive table edges.
     pub sample_join: bool,
     /// Select the first matching arm of eligible ordered SampleLevel joins.
@@ -406,6 +408,7 @@ impl Passes {
         plane_words: false,
         fixed_axis: false,
         volume_weights: false,
+        volume_fma: false,
         sample_join: false,
         sample_priority: false,
         sample_runs: false,
@@ -543,6 +546,7 @@ impl Default for Passes {
             plane_words: cfg!(feature = "experimental-plane-words"),
             fixed_axis: cfg!(feature = "experimental-fixed-axis"),
             volume_weights: cfg!(feature = "experimental-volume-weights"),
+            volume_fma: cfg!(feature = "experimental-volume-fma"),
             sample_join: cfg!(feature = "experimental-sample-join"),
             sample_priority: cfg!(feature = "experimental-sample-priority"),
             sample_runs: cfg!(feature = "experimental-sample-runs"),
@@ -966,6 +970,14 @@ pub(super) fn rgb_words(
                     i,
                     "share an exact fixed-point scale across narrow RGB volume taps",
                 ));
+                if passes.volume_fma {
+                    plan.volume_fma = true;
+                    changes.push(Optimization::inst(
+                        "volume_fma",
+                        i,
+                        "fuse exact RGB volume planes when all active taps fit in binary32",
+                    ));
+                }
             }
         }
     }

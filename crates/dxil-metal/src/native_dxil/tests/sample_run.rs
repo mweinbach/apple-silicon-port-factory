@@ -100,6 +100,89 @@ fn weight_specialization_requires_an_explicit_unsigned_volume_path() {
     }
 }
 
+#[test]
+fn fused_volume_planes_need_both_checked_accumulator_passes() {
+    let opts = CompileOptions::default();
+    let rs = layout();
+    let req = CompileRequest::new(CODE, Some(&rs), &opts);
+    let header = include_str!("../texture/volume_weights.metal");
+    let (start, rest) = header.split_once("#if defined(PF_VOLUME_FMA)\n").unwrap();
+    let (fused, end) = rest.split_once("#endif\n").unwrap();
+    assert_eq!(fused.matches(" = fma(").count(), 6);
+    assert!(fused.contains("return fma(b - a, fz, a);"));
+    assert!(fused.contains("min(e + allowance, 142u)"));
+    let ordinary = format!("{start}{end}");
+    let special = format!("{start}{fused}{end}");
+    for rgb_words in [false, true] {
+        for volume_weights in [false, true] {
+            let tr = |volume_fma| {
+                translate_with_passes(
+                    &req,
+                    Passes {
+                        rgb_words,
+                        volume_weights,
+                        volume_fma,
+                        ..Passes::NONE
+                    },
+                )
+                .unwrap()
+            };
+            let before = tr(false);
+            let mut after = tr(true);
+            let enabled = rgb_words && volume_weights;
+            assert!(!before.msl.contains(fused));
+            assert_eq!(after.msl.contains(fused), enabled);
+            if enabled {
+                assert_eq!(before.msl.matches(&ordinary).count(), 1);
+                assert_eq!(after.msl.matches(&special).count(), 1);
+                assert_eq!(
+                    after
+                        .optimizations
+                        .iter()
+                        .filter(|o| o.pass == "volume_fma")
+                        .count(),
+                    4
+                );
+                after.msl = after.msl.replace(&special, &ordinary);
+                after.optimizations.retain(|o| o.pass != "volume_fma");
+            }
+            assert_eq!(after, before);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires the macOS, iOS and Simulator Metal 4 SDKs"]
+fn compile_fused_volume_planes_for_apple_targets() {
+    use crate::spirv_metal::{MetalTarget, MetalToolchain};
+    let opts = CompileOptions::default();
+    let rs = layout();
+    let req = CompileRequest::new(CODE, Some(&rs), &opts);
+    for target in [
+        MetalTarget::macos(26, 0),
+        MetalTarget::ios(26, 0),
+        MetalTarget::ios_simulator(26, 0),
+    ] {
+        let tools = MetalToolchain::discover(target).unwrap();
+        for sample_runs in [false, true] {
+            let t = translate_with_passes(
+                &req,
+                Passes {
+                    rgb_words: true,
+                    volume_weights: true,
+                    volume_fma: true,
+                    sample_runs,
+                    ..Passes::NONE
+                },
+            )
+            .unwrap();
+            assert!(t.msl.contains("return fma(b - a, fz, a);"));
+            assert!(tools.compile(&t.msl).unwrap().starts_with(b"MTLB"));
+        }
+    }
+}
+
 fn planned(edit: impl FnOnce(&mut ir::Shader, &mut bindings::Plan, usize, usize)) -> usize {
     let root = layout();
     let mut ir = imported(CODE);
