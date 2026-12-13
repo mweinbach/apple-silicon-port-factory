@@ -553,3 +553,112 @@ fn dot_products_keep_invalid_sums_and_selected_nan_bits_on_both_tiers() {
         }
     }
 }
+
+#[test]
+fn packed_chains_validate_all_halves_before_writing_a_single_result() {
+    let _reset = Reset;
+    jit::test_set_knobs(jit::TestKnobs {
+        fast_nan: Some(false),
+        xmm_pin: Some(true),
+        xmmreg: Some(true),
+        aot_opt: Some(true),
+        ..jit::TestKnobs::NONE
+    });
+    let splat = |x: f32| u128::from(x.to_bits()) * 0x0000_0001_0000_0001_0000_0001_0000_0001;
+    for case in 0..7 {
+        let bytes = loop_bytes(case % 2 == 0, |a| match case {
+            0 => {
+                for _ in 0..8 {
+                    a.vaddps(ymm0, ymm0, ymm4).unwrap();
+                }
+            }
+            1 => {
+                for _ in 0..2 {
+                    for dst in [ymm1, ymm0, ymm3, ymm2] {
+                        a.vaddps(dst, dst, ymm4).unwrap();
+                    }
+                }
+            }
+            2 => {
+                a.vaddps(ymm0, ymm0, ymm4).unwrap();
+                a.vsubps(ymm1, ymm1, ymm4).unwrap();
+                for _ in 0..2 {
+                    a.vmulps(ymm2, ymm2, ymm5).unwrap();
+                    a.vdivps(ymm3, ymm3, ymm5).unwrap();
+                }
+            }
+            3 => {
+                for _ in 0..4 {
+                    a.addps(xmm11, xmm4).unwrap();
+                    a.subps(xmm12, xmm4).unwrap();
+                }
+            }
+            // Source written by another chain, two sources, two operators.
+            4 => {
+                a.vaddps(ymm0, ymm0, ymm1).unwrap();
+                a.vaddps(ymm1, ymm1, ymm4).unwrap();
+            }
+            5 => {
+                a.vaddps(ymm0, ymm0, ymm4).unwrap();
+                a.vaddps(ymm0, ymm0, ymm5).unwrap();
+            }
+            _ => {
+                a.vaddps(ymm0, ymm0, ymm4).unwrap();
+                a.vsubps(ymm0, ymm0, ymm4).unwrap();
+            }
+        });
+        let mut native = Native::compile(&bytes);
+        // SAFETY: Both code objects and the original loop stay live.
+        let mut batch = unsafe { VerifyAotBatch::build(&[native.ip], 1) }.unwrap();
+        // SHL V2.4S,V1.4S,#8..11 scales the candidate displacement.
+        let strides = batch
+            .hot_words(native.ip)
+            .iter()
+            .filter(|&&word| word & 0xfffc_ffff == 0x4f28_5422)
+            .count();
+        assert!(if case < 4 { strides >= 2 } else { strides == 0 });
+        unsafe { batch.apply_intra_links() };
+        let (enter, entry) = batch.block_entry(native.ip).unwrap();
+        for (stub, code) in [(None, native.code), (Some(enter), entry)] {
+            native.enter = stub;
+            native.code = code;
+            vector_tests::with_upper_state(|mut cpu| {
+                for rc in 0..4 {
+                    for flush in [0, 0x8040] {
+                        cpu.jx.mxcsr = 0x1f80 | (rc << 13) | flush;
+                        let _guard = unsafe { GuestFpcrGuard::enter(&raw const cpu.jx.mxcsr) };
+                        for kind in 0..9 {
+                            cpu.xmm.fill(splat(1.25));
+                            cpu.ymm_hi.fill(splat(1.375));
+                            cpu.xmm[4] = splat(1.0 / 8192.0);
+                            cpu.ymm_hi[4] = splat(-1.0 / 8192.0);
+                            cpu.xmm[5] = splat(f32::from_bits(0x3f80_0001));
+                            cpu.ymm_hi[5] = splat(f32::from_bits(0x3f7f_fffe));
+                            match kind {
+                                // A 2^21-ulp step times 2048 wraps to zero in
+                                // 32 bits. The final probe alone could agree.
+                                1 => cpu.ymm_hi[4] = splat(0.25),
+                                2 => cpu.xmm[4] = splat(-0.25),
+                                3 => cpu.ymm_hi[2] |= u128::from(0x7f80_0213u32) << 96,
+                                4 => cpu.ymm_hi[2] = splat(f32::from_bits(0x3fff_ffff)),
+                                5 => cpu.xmm[4] = splat(f32::from_bits(0x3380_0000)),
+                                6 => cpu.xmm[11] = splat(f32::from_bits(0x3f80_0001)),
+                                7 => cpu.ymm_hi[5] = splat(-0.0),
+                                8 => cpu.xmm[5] = splat(f32::MIN_POSITIVE),
+                                _ => {}
+                            }
+                            for trips in [255u32, 256, 257, 258, 519] {
+                                cpu.gpr[9] = trips.into();
+                                native.check(&cpu, trips);
+                            }
+                            if kind == 0 {
+                                cpu.gpr[9] = 725;
+                                native.check_partial(&cpu, 257 * native.ops.len() as i64 + 1);
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    }
+}

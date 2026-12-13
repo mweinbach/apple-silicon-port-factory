@@ -106,7 +106,13 @@ impl Tr<'_> {
     fn accumulate_vector(&mut self, wide: bool, c: u32, dst: u32, op: u8) {
         let short = self.register_batch(wide, c, 4, 4);
         let a = &mut self.a;
-        let exact = packed_progression(a, dst, 6, op);
+        a.addsub_ri(false, true, true, ZR, XA, WINDOW, false);
+        let mut replay = vec![a.bcond(NE)];
+        check_progression(a, dst, 6, op, WINDOW.trailing_zeros(), &mut replay);
+        let exact = a.b();
+        for exit in replay {
+            a.bind(exit);
+        }
         a.v_mov(0, dst);
         a.mov_rr(false, T1, XA);
         let top = a.pos;
