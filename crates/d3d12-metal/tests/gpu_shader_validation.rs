@@ -23,6 +23,16 @@ fn run(phase: &str) {
         },
     )
     .unwrap();
+    // A validation run sits between two production processes using the same directory.
+    // It must see neither archived keys nor the on-disk prewarm ledger.
+    let warm = phase == "warm";
+    const PRODUCTION: u128 = 0x17;
+    const DIAGNOSTIC: u128 = 0x29;
+    assert_eq!(cache.is_cold_device(), phase == "cold");
+    assert_eq!(cache.has_indexed_compute_key(1), warm);
+    assert_eq!(cache.has_indexed_render_key(2), warm);
+    assert_eq!(cache.is_manifest_prewarmed(PRODUCTION), warm);
+    assert!(!cache.is_manifest_prewarmed(DIAGNOSTIC));
     let lib = cache
         .library_from_source(
             "validation",
@@ -60,7 +70,6 @@ fn run(phase: &str) {
     } else {
         MTLShaderValidation::Disabled
     };
-    let warm = phase == "warm";
     let outcome = if warm {
         CacheOutcomeKind::ArchiveHit
     } else {
@@ -115,6 +124,15 @@ fn run(phase: &str) {
         assert_eq!(cache.stats().failures, 4);
     }
     assert_eq!(cache.flush().unwrap().is_some(), phase == "cold");
+    if !warm {
+        // The diagnostic marker may be visible in memory. Publishing it to
+        // the production ledger would make the next launch skip preparation.
+        let marker = if validation { DIAGNOSTIC } else { PRODUCTION };
+        cache.mark_manifest_prewarmed(marker).unwrap();
+        if !validation {
+            assert!(cache.is_manifest_prewarmed(PRODUCTION));
+        }
+    }
 }
 
 #[test]
