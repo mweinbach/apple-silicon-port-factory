@@ -12,6 +12,23 @@ use std::{
 mod distinct;
 pub(in crate::native_dxil) use distinct::capped_mips;
 
+#[derive(Clone, Copy)]
+pub(in crate::native_dxil) struct ReadAxis {
+    pub origin: Id,
+    pub step: i8,
+    pub edge: bool,
+}
+
+impl ReadAxis {
+    fn mode(self) -> &'static str {
+        if self.edge {
+            "clamp_to_edge"
+        } else {
+            "clamp_to_border"
+        }
+    }
+}
+
 #[derive(Default)]
 pub(in crate::native_dxil) struct LoadGroups {
     // Empty for a delayed instruction. The final load owns the indices
@@ -19,6 +36,7 @@ pub(in crate::native_dxil) struct LoadGroups {
     at: BTreeMap<Id, Vec<usize>>,
     // Final loads whose entire group lies on a proven non-null edge.
     nonnull: BTreeSet<Id>,
+    pub(in crate::native_dxil) offsets: BTreeMap<Id, [ReadAxis; 2]>,
 }
 
 fn row(plan: &Plan, i: &Inst) -> Option<usize> {
@@ -37,6 +55,10 @@ fn row(plan: &Plan, i: &Inst) -> Option<usize> {
 }
 
 impl LoadGroups {
+    pub(in crate::native_dxil) fn contains(&self, id: Id) -> bool {
+        self.at.contains_key(&id)
+    }
+
     pub(in crate::native_dxil) fn derive(
         ir: &Shader,
         plan: &Plan,
@@ -148,7 +170,31 @@ impl LoadGroups {
             s.push_str("    if (!is_null_texture(t.tex)) {\n");
         }
         for i in reads() {
+            let result = i.result.unwrap();
+            let axes = self.offsets.get(&result);
+            if let Some(&[x, y]) = axes {
+                // Keep the original load for earlier language targets.
+                // Transparent black preserves the view's absent-channel
+                // defaults and swizzles for positive out-of-bounds taps.
+                let border = if x.edge && y.edge {
+                    ""
+                } else {
+                    "border_color::transparent_black, "
+                };
+                writeln!(s,
+                    "#if __METAL_VERSION__ >= 410
+      {{
+        constexpr sampler tap(s_address::{}, t_address::{}, {border}filter::nearest, mip_filter::nearest);
+        v{result} = t.tex.read(tap, int2(v{}, v{}), int2({}, {}), {});
+      }}
+#else",
+                    x.mode(), y.mode(), x.origin, y.origin, x.step, y.step, emit::value(ir, i.args[1])?
+                ).unwrap();
+            }
             emit_load(s, ir, i, r, "float4").map_err(|e| e.at(i.loc))?;
+            if axes.is_some() {
+                s.push_str("#endif\n");
+            }
         }
         if guard {
             s.push_str("    }\n");

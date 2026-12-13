@@ -12,6 +12,7 @@ mod linear_mips;
 mod loop_defaults;
 mod mip_pairs;
 mod null_regions;
+mod offsets;
 mod packed_taps;
 pub(super) mod prepared;
 mod shared_outputs;
@@ -542,8 +543,16 @@ fn early_page_rank_keeps_the_fault_ahead_of_every_lookup() {
                 assert!(fault < stop);
                 assert!(stop < rest.find("is_null_texture(").unwrap());
             }
-            for op in ["pf_indexed_fault(", "discard_fragment();", "popcount(", " = *p;",
-                "is_null_texture(", ".read(", "pf_checked", "suffix = select("] {
+            for op in [
+                "pf_indexed_fault(",
+                "discard_fragment();",
+                "popcount(",
+                " = *p;",
+                "is_null_texture(",
+                ".read(",
+                "pf_checked",
+                "suffix = select(",
+            ] {
                 assert_eq!(a.msl.matches(op).count(), b.msl.matches(op).count(), "{op}");
             }
             let n = b.optimizations.len();
@@ -1101,18 +1110,40 @@ fn parallel_latch_preserves_quad_faults_and_the_ordinary_schedule() {
             "quad_broadcast(",
             "dfdx(",
         ] {
-            assert_eq!(a.msl.matches(word).count(), b.msl.matches(word).count(), "{word}");
+            assert_eq!(
+                a.msl.matches(word).count(),
+                b.msl.matches(word).count(),
+                "{word}"
+            );
         }
-        assert_eq!(b.optimizations.iter().filter(|v| v.pass == "latch_copies").count(), 1);
+        assert_eq!(
+            b.optimizations
+                .iter()
+                .filter(|v| v.pass == "latch_copies")
+                .count(),
+            1
+        );
         b.msl = a.msl.clone();
         b.optimizations.retain(|v| v.pass != "latch_copies");
         assert_eq!(a, b);
-        assert_eq!(translate(paired, false, false), translate(paired, false, true));
+        assert_eq!(
+            translate(paired, false, false),
+            translate(paired, false, true)
+        );
         // At least one iteration is required here. Only the back edge
         // makes copies, so there is no redundant exit transfer to remove.
-        assert_eq!(translate(ITERATION, true, false), translate(ITERATION, true, true));
-        assert_eq!(translate(ITERATION, false, false), translate(ITERATION, false, true));
-        assert_eq!(translate(CLIPPED, true, false), translate(CLIPPED, true, true));
+        assert_eq!(
+            translate(ITERATION, true, false),
+            translate(ITERATION, true, true)
+        );
+        assert_eq!(
+            translate(ITERATION, false, false),
+            translate(ITERATION, false, true)
+        );
+        assert_eq!(
+            translate(CLIPPED, true, false),
+            translate(CLIPPED, true, true)
+        );
     }
 }
 
@@ -2036,12 +2067,8 @@ fn texture_bounds_prove_only_finite_coordinate_casts() {
                 } else {
                     "predicated_scalars"
                 };
-                let general = |t: &Translation| {
-                    t.optimizations
-                        .iter()
-                        .filter(|o| o.pass == name)
-                        .count()
-                };
+                let general =
+                    |t: &Translation| t.optimizations.iter().filter(|o| o.pass == name).count();
                 assert_eq!(general(&a), 5);
                 assert_eq!(general(&b), 5 - n);
                 for site in b

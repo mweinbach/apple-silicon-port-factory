@@ -256,6 +256,8 @@ pub struct Passes {
     pub reuse_texture_slots: bool,
     /// Group independent explicit pixel reads under one checked null test.
     pub group_texture_loads: bool,
+    /// Use Metal 4.1 sampler offsets for checked in-plane neighbors.
+    pub offset_loads: bool,
     /// Omit a grouped null test on an edge that requires distinct clamped levels.
     pub distinct_mips: bool,
     /// Bypass proven positive-zero read regions after a checked null selection.
@@ -472,6 +474,7 @@ impl Passes {
         bounded_fraction: false,
         reuse_texture_slots: false,
         group_texture_loads: false,
+        offset_loads: false,
         distinct_mips: false,
         null_regions: false,
         mip_pairs: false,
@@ -641,6 +644,7 @@ impl Default for Passes {
             bounded_fraction: cfg!(feature = "experimental-bounded-fraction"),
             reuse_texture_slots: cfg!(feature = "experimental-indexed-reuse"),
             group_texture_loads: cfg!(feature = "experimental-grouped-texture-loads"),
+            offset_loads: cfg!(feature = "experimental-offset-loads"),
             distinct_mips: cfg!(feature = "experimental-distinct-mips"),
             null_regions: cfg!(feature = "experimental-null-regions"),
             mip_pairs: cfg!(feature = "experimental-mip-pairs"),

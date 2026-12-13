@@ -173,7 +173,7 @@ pub(in super::super) fn derive(
         extrema::derive(ir, plan, &facts, changes);
     }
     if passes.coordinate_clamps && passes.coordinate_casts && !plan.coordinate_casts.is_empty() {
-        clamps::derive(ir, plan, &facts, changes);
+        clamps::derive(ir, plan, &facts, passes.offset_loads, changes);
     }
 }
 

@@ -3,6 +3,8 @@
 //! type, axis number, matching dimension at capture time or common handle.
 use super::{bits, CoordinateCast, Fact, Id, Inst, Op, Optimization, Plan, Shader, UINT};
 
+mod offsets;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Bound {
     Unknown,
@@ -112,6 +114,7 @@ pub(super) fn derive(
     ir: &Shader,
     plan: &mut Plan,
     facts: &[Fact],
+    offset_loads: bool,
     changes: &mut Vec<Optimization>,
 ) {
     let mut bounds = vec![Bound::Unknown; ir.values.len()];
@@ -127,6 +130,9 @@ pub(super) fn derive(
                 "integer clamp preserves a coordinate proven against this extent",
             ));
         }
+    }
+    if offset_loads {
+        offsets::derive(ir, plan, &bounds, changes);
     }
 }
 

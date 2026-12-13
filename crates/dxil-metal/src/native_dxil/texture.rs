@@ -22,13 +22,15 @@ mod load_groups;
 mod updates;
 pub(super) use updates::Updates;
 mod sample_guards;
+pub(super) use load_groups::{capped_mips, LoadGroups, ReadAxis};
 pub(super) use sample_guards::SampleGuards;
-pub(super) use load_groups::{capped_mips, LoadGroups};
 mod gather;
 mod lod;
-pub(super) use lod::{shared_filters, shared_gradients, shared_levels, shared_zero_lod, LevelCalls};
 pub(super) use explicit::check_sampling;
 pub(super) use gather::declarations as gather_declarations;
+pub(super) use lod::{
+    shared_filters, shared_gradients, shared_levels, shared_zero_lod, LevelCalls,
+};
 
 /// Coordinate arity, offset arity and the array axis are independent. For
 /// example a 2D array takes three coordinates but only two address offsets.
@@ -362,7 +364,11 @@ pub(super) fn descriptor_type(r: &ResourceAccess, read_write: bool) -> Result<St
         "read"
     };
     let (_, component) = component(r.kind)?;
-    let coherence = if r.globally_coherent { ", memory_coherence_device" } else { "" };
+    let coherence = if r.globally_coherent {
+        ", memory_coherence_device"
+    } else {
+        ""
+    };
     Ok(format!(
         "PFTexture<{}<{component}, access::{access}{coherence}>>",
         shape(r.kind)?.metal
@@ -391,7 +397,13 @@ pub(super) fn emit_selected_level(
     emit_slot(s, ir, plan, i, 62, Some(index))
 }
 
-fn emit_load(s: &mut String, ir: &Shader, i: &Inst, r: &ResourceAccess, vector: &str) -> Result<()> {
+fn emit_load(
+    s: &mut String,
+    ir: &Shader,
+    i: &Inst,
+    r: &ResourceAccess,
+    vector: &str,
+) -> Result<()> {
     let a = &i.args;
     let dim = shape(r.kind)?;
     let srv = r.class == Class::Srv;
@@ -534,7 +546,10 @@ fn emit_slot(
     let slot = if r.guarded_texture {
         // Only the checked site may select a typed slot. This also covers
         // size queries and repeated uses of the same handle in a loop.
-        format!("*reinterpret_cast<constant {}*>(pf_texture_slot)", descriptor_type(r, false)?)
+        format!(
+            "*reinterpret_cast<constant {}*>(pf_texture_slot)",
+            descriptor_type(r, false)?
+        )
     } else if plan.ordered.typed(r) {
         plan.ordered.slot(r)?
     } else if let Some(index) = selected {
@@ -550,7 +565,11 @@ fn emit_slot(
             return Err(invalid("mip projection requires SampleLevel"));
         }
         super::mip::check_sample(s, &v(9)?);
-        writeln!(s, "    constant auto& t = pf_project ? pf_mips->views[pf_level] : {slot};").unwrap();
+        writeln!(
+            s,
+            "    constant auto& t = pf_project ? pf_mips->views[pf_level] : {slot};"
+        )
+        .unwrap();
     } else {
         writeln!(s, "    constant auto& t = {slot};").unwrap();
     }
