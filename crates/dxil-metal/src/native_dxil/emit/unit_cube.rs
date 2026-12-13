@@ -222,30 +222,47 @@ impl UnitCube {
         }
     }
 
-    pub(super) fn header(&self, rows: bool) -> Option<&'static str> {
-        if self.sites.is_empty() {
-            return None;
-        }
+    pub(super) fn header(&self, plan: &Plan) -> &'static str {
         macro_rules! variant {
             ($suffix:literal) => {
-                include_str!(concat!(
-                    env!("OUT_DIR"),
-                    "/cube_centers_weighted_shared",
-                    $suffix,
-                    ".metal"
-                ))
+                if plan.cube_terms {
+                    include_str!(concat!(
+                        env!("OUT_DIR"),
+                        "/cube_centers_weighted",
+                        $suffix,
+                        "_terms.metal"
+                    ))
+                } else {
+                    include_str!(concat!(
+                        env!("OUT_DIR"),
+                        "/cube_centers_weighted",
+                        $suffix,
+                        ".metal"
+                    ))
+                }
             };
         }
-        Some(match (rows, self.run6, self.cells) {
-            (false, false, false) => variant!("_unit"),
-            (false, true, false) => variant!("_unit_run6"),
-            (true, false, false) => variant!("_rows_unit"),
-            (true, true, false) => variant!("_rows_unit_run6"),
-            (false, false, true) => variant!("_unit_cells"),
-            (false, true, true) => variant!("_unit_run6_cells"),
-            (true, false, true) => variant!("_rows_unit_cells"),
-            (true, true, true) => variant!("_rows_unit_run6_cells"),
-        })
+        if self.sites.is_empty() {
+            return if plan.cube_row_reads {
+                variant!("_shared_rows")
+            } else if plan.shared_cube_taps {
+                variant!("_shared")
+            } else if plan.cube_weights {
+                variant!("")
+            } else {
+                include_str!(concat!(env!("OUT_DIR"), "/cube_centers.metal"))
+            };
+        }
+        match (plan.cube_row_reads, self.run6, self.cells) {
+            (false, false, false) => variant!("_shared_unit"),
+            (false, true, false) => variant!("_shared_unit_run6"),
+            (true, false, false) => variant!("_shared_rows_unit"),
+            (true, true, false) => variant!("_shared_rows_unit_run6"),
+            (false, false, true) => variant!("_shared_unit_cells"),
+            (false, true, true) => variant!("_shared_unit_run6_cells"),
+            (true, false, true) => variant!("_shared_rows_unit_cells"),
+            (true, true, true) => variant!("_shared_rows_unit_run6_cells"),
+        }
     }
 }
 

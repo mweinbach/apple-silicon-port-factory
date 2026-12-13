@@ -1,6 +1,7 @@
 use super::*;
 
 mod rows;
+mod terms;
 mod units;
 
 #[test]

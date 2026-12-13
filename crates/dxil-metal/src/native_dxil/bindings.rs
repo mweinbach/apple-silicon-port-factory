@@ -611,6 +611,7 @@ pub(super) struct Plan {
     pub cube_centers: bool,
     /// Use a bounded binary32 plane or a single-word corner numerator.
     pub cube_weights: bool,
+    pub cube_terms: bool,
     /// Snap and fetch once for both the narrow RGB and wide cube filters.
     pub shared_cube_taps: bool,
     /// Read complete, interior horizontal pairs with Metal 4.1.
@@ -748,6 +749,7 @@ impl Plan {
             rgb_split: false,
             cube_centers: false,
             cube_weights: false,
+            cube_terms: false,
             shared_cube_taps: false,
             cube_row_reads: false,
             unit_cube: Default::default(),

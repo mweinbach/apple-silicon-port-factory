@@ -262,9 +262,18 @@ inline float4 pf_center_filter(texturecube<float, access::sample> tex, uint m,
     }
     Sum sum = {};
     pf_packed_add(sum, first, primary_weight);
+#if defined(PF_CUBE_TERMS)
+    // x, y and z already replace an absent tap with first. Its
+    // positive weight put the same bits into largest above. Repeating
+    // them with weight zero changes neither the maximum nor the sum.
+    pf_packed_add(sum, x, weights.x);
+    pf_packed_add(sum, y, weights.y);
+    pf_packed_add(sum, z, diagonal_weight);
+#else
     if (weights.x) pf_packed_add(sum, taps_x, weights.x);
     if (weights.y) pf_packed_add(sum, taps_y, weights.y);
     if (diagonal_weight) pf_packed_add(sum, taps_xy, diagonal_weight);
+#endif
     return corner ? pf_packed_thirds(sum) : pf_packed_result(sum);
 }
 #else

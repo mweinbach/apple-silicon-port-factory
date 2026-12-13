@@ -291,6 +291,8 @@ pub struct Passes {
     pub cube_centers: bool,
     /// Use a bounded binary32 plane or a single-word corner numerator.
     pub cube_weights: bool,
+    /// Reuse the masked RGB operands in the exact cube accumulator.
+    pub cube_terms: bool,
     /// Snap and fetch once for both the narrow RGB and wide cube filters.
     pub shared_cube_taps: bool,
     /// Read complete, interior horizontal pairs with Metal 4.1.
@@ -476,6 +478,7 @@ impl Passes {
         rgb_split: false,
         cube_centers: false,
         cube_weights: false,
+        cube_terms: false,
         shared_cube_taps: false,
         cube_row_reads: false,
         cube_unit_solo: false,
@@ -638,6 +641,7 @@ impl Default for Passes {
             rgb_split: cfg!(feature = "experimental-rgb-split"),
             cube_centers: cfg!(feature = "experimental-cube-centers"),
             cube_weights: cfg!(feature = "experimental-cube-weights"),
+            cube_terms: cfg!(feature = "experimental-cube-terms"),
             shared_cube_taps: cfg!(feature = "experimental-shared-cube-taps"),
             cube_row_reads: cfg!(feature = "experimental-cube-row-reads"),
             cube_unit_solo: cfg!(feature = "experimental-cube-unit-solo"),
@@ -1128,6 +1132,14 @@ pub(super) fn rgb_words(
                         i,
                         "reduce packed cube taps only when each channel fits its exact bound",
                     ));
+                    if passes.cube_terms {
+                        plan.cube_terms = true;
+                        changes.push(Optimization::inst(
+                            "cube_terms",
+                            i,
+                            "reuse masked taps for zero-weight products in the exact RGB cube sum",
+                        ));
+                    }
                     if passes.shared_cube_taps {
                         plan.shared_cube_taps = true;
                         changes.push(Optimization::inst(

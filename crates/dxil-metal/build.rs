@@ -150,6 +150,7 @@ fn main() {
             ("PF_CUBE_UNIT", "_unit"),
             ("PF_CUBE_RUN6", "_run6"),
             ("PF_CUBE_CELLS", "_cells"),
+            ("PF_CUBE_TERMS", "_terms"),
         ],
     );
     filter_headers(
