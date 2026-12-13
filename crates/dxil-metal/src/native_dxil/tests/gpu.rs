@@ -204,17 +204,26 @@ impl Gpu {
     }
 
     fn native_library(&self, t: &Translation) -> Retained<Obj<dyn MTLLibrary>> {
+        self.compile_library(&t.msl, &t.source_entry, MTLLanguageVersion(4 << 16))
+    }
+
+    fn compile_library(
+        &self,
+        source: &str,
+        entry: &str,
+        version: MTLLanguageVersion,
+    ) -> Retained<Obj<dyn MTLLibrary>> {
         let opts = MTLCompileOptions::new();
-        opts.setLanguageVersion(MTLLanguageVersion(4 << 16));
+        opts.setLanguageVersion(version);
         opts.setMathMode(MTLMathMode::Safe);
         opts.setMathFloatingPointFunctions(MTLMathFloatingPointFunctions::Precise);
         let desc = MTL4LibraryDescriptor::new();
-        desc.setSource(Some(&NSString::from_str(&t.msl)));
+        desc.setSource(Some(&NSString::from_str(source)));
         desc.setOptions(Some(&opts));
         self.compiler
             .compiler()
             .newLibraryWithDescriptor_error(&desc)
-            .unwrap_or_else(|e| panic!("Metal compile of {} failed: {e}", t.source_entry))
+            .unwrap_or_else(|e| panic!("Metal compile of {entry} failed: {e}"))
     }
 
     fn reference_shader(&self, req: &CompileRequest<'_>) -> crate::CompiledShader {

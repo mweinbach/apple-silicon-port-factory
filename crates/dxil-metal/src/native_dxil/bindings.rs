@@ -637,6 +637,9 @@ pub(super) struct Plan {
     pub volume_weights: bool,
     /// Fuse two exact volume planes and round once across depth.
     pub volume_fma: bool,
+    /// Only for zero-offset 3D SampleLevel with a live packed-format check.
+    pub volume_interior: bool,
+    pub volume_offsets: bool,
     /// Share the 2D footprint and use exact intermediate rows when possible.
     pub plane_fma: bool,
     /// Pixel texture accesses covered by a prior selection on every incoming path.
@@ -751,6 +754,8 @@ impl Plan {
             fuse_mad: false,
             volume_weights: false,
             volume_fma: false,
+            volume_interior: false,
+            volume_offsets: false,
             plane_fma: false,
             reused_texture_slots: Default::default(),
             texture_loads: Default::default(),

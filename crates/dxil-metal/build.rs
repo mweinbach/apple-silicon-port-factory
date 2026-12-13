@@ -95,7 +95,7 @@ fn filter_headers(name: &str, variants: &[(&str, &str)]) {
                         .unwrap_or_else(|| panic!("unexpected directive in {name}: {directive}"));
                     let active = enabled(index);
                     let target_check = active
-                        && flag == Some("PF_CUBE_ROW_READS")
+                        && matches!(flag, Some("PF_CUBE_ROW_READS" | "PF_VOLUME_OFFSETS"))
                         && selected.iter().all(|b| b.active);
                     if target_check {
                         text.push_str("#if __METAL_VERSION__ >= 410\n");
@@ -126,7 +126,14 @@ fn main() {
             ("PF_CUBE_ROW_READS", "_rows"),
         ],
     );
-    filter_headers("volume_weights", &[("PF_VOLUME_FMA", "_fma")]);
+    filter_headers(
+        "volume_weights",
+        &[
+            ("PF_VOLUME_FMA", "_fma"),
+            ("PF_VOLUME_INTERIOR", "_interior"),
+        ],
+    );
+    filter_headers("volume_interior", &[("PF_VOLUME_OFFSETS", "_offsets")]);
     filter_headers(
         "square",
         &[("PF_SCALED_LINE", "_scaled"), ("PF_ZERO_LINE", "_zero")],

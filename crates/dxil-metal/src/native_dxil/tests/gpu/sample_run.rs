@@ -195,6 +195,39 @@ fn volume_runs() {
 }
 
 #[test]
+#[ignore = "requires a physical Metal 4.1 device"]
+fn volume_interior_with_both_language_versions() {
+    let g = Gpu::new();
+    let opts = CompileOptions::default();
+    let rs = layout();
+    let req = CompileRequest::new(CODE, Some(&rs), &opts);
+    for (sample_runs, volume_fma) in [(false, false), (false, true), (true, true)] {
+        let t = translate_with_passes(
+            &req,
+            Passes {
+                sample_runs,
+                volume_fma,
+                volume_interior: true,
+                volume_offsets: true,
+                fixed_axis: true,
+                volume_weights: true,
+                rgb_words: true,
+                ..Passes::NONE
+            },
+        )
+        .unwrap();
+        assert!(t.msl.contains("return pf_dense_volume("));
+        // Check the selected language in the same compilation as the
+        // generated body. These readbacks never spawn offline tools.
+        for (version, expected) in [(4 << 16, 400), ((4 << 16) + 1, 410)] {
+            let source = format!("#if __METAL_VERSION__ != {expected}\n#error unexpected Metal language version\n#endif\n{}", t.msl);
+            let lib = g.compile_library(&source, &t.source_entry, MTLLanguageVersion(version));
+            check(&g, &g.pipeline(&lib, &t.reflection), &rs);
+        }
+    }
+}
+
+#[test]
 #[ignore = "requires a physical Metal 4 device and the reference converter"]
 fn reference_volume_runs() {
     let g = Gpu::new();

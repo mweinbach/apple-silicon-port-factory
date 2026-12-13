@@ -281,6 +281,10 @@ pub struct Passes {
     pub volume_weights: bool,
     /// Use fused interpolation only when both volume planes fit in binary32.
     pub volume_fma: bool,
+    /// Prove all eight in-bounds taps at once on linear clamp volumes.
+    pub volume_interior: bool,
+    /// Use the integer offset read overload where Metal 4.1 is available.
+    pub volume_offsets: bool,
     /// Fuse two exact rows for explicit packed 2D levels.
     pub plane_fma: bool,
     /// Share explicit sampling code on mutually exclusive table edges.
@@ -437,6 +441,8 @@ impl Passes {
         fixed_axis: false,
         volume_weights: false,
         volume_fma: false,
+        volume_interior: false,
+        volume_offsets: false,
         plane_fma: false,
         sample_join: false,
         sample_priority: false,
@@ -584,6 +590,8 @@ impl Default for Passes {
             fixed_axis: cfg!(feature = "experimental-fixed-axis"),
             volume_weights: cfg!(feature = "experimental-volume-weights"),
             volume_fma: cfg!(feature = "experimental-volume-fma"),
+            volume_interior: cfg!(feature = "experimental-volume-interior"),
+            volume_offsets: cfg!(feature = "experimental-volume-offsets"),
             plane_fma: cfg!(feature = "experimental-plane-fma"),
             sample_join: cfg!(feature = "experimental-sample-join"),
             sample_priority: cfg!(feature = "experimental-sample-priority"),
@@ -1071,6 +1079,28 @@ pub(super) fn rgb_words(
                     i,
                     "share an exact fixed-point scale across narrow RGB volume taps",
                 ));
+                if passes.volume_interior
+                    && passes.fixed_axis
+                    && plan.fixed_axis
+                    && i.args[6..9]
+                        .iter()
+                        .all(|&v| ir.undef(v) || bits(&ir.values, v) == Some(0))
+                {
+                    plan.volume_interior = true;
+                    changes.push(Optimization::inst(
+                        "volume_interior",
+                        i,
+                        "prove the linear clamp volume footprint once before reading eight texels",
+                    ));
+                    if passes.volume_offsets {
+                        plan.volume_offsets = true;
+                        changes.push(Optimization::inst(
+                            "volume_offsets",
+                            i,
+                            "read the verified volume interior with literal offsets on Metal 4.1",
+                        ));
+                    }
+                }
                 if passes.volume_fma {
                     plan.volume_fma = true;
                     changes.push(Optimization::inst(

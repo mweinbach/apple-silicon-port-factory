@@ -758,12 +758,13 @@ fn lower(
     } else {
         "sample"
     };
-    let (offset, suffix) = if dim.cube {
-        (String::new(), String::new())
+    let (offset, suffix, zero_offset) = if dim.cube {
+        (String::new(), String::new(), false)
     } else {
-        let offset = dim.sample_offset(&dim.offsets(ir, &a[6..9])?);
+        let offsets = dim.offsets(ir, &a[6..9])?;
+        let offset = dim.sample_offset(&offsets);
         let suffix = format!(", {offset}");
-        (offset, suffix)
+        (offset, suffix, offsets.iter().all(|&x| x == 0))
     };
     let fetch = |uv: &str, option: &str| {
         format!("t.tex.{method}(smp.state, {uv}{extra}, {option}{suffix})")
@@ -796,6 +797,7 @@ fn lower(
         Some(RgbPlane {
             sum,
             plane_fma: plan.plane_fma && dim.axes == 2 && !dim.cube,
+            volume_interior: plan.volume_interior && dim.axes == 3 && !dim.cube && zero_offset,
             cube: if !dim.cube || dim.array || !plan.cube_centers {
                 CubeTaps::Read
             } else if plan.shared_cube_taps {
@@ -1105,6 +1107,7 @@ pub(in crate::native_dxil) struct RgbPlane {
     sum: &'static str,
     cube: CubeTaps,
     plane_fma: bool,
+    volume_interior: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1215,7 +1218,9 @@ impl Shape {
         } else if rgb_plane.is_some_and(|plane| plane.plane_fma) {
             writeln!(s, "            return pf_plane_spatial({uv}, extent, {delta}, uint(pf_state), linear, border, read_texel, (pf_image & 255u) == 26u);").unwrap();
         } else {
-            if let Some(RgbPlane { sum, .. }) = rgb_plane {
+            if rgb_plane.is_some_and(|plane| plane.volume_interior) {
+                writeln!(s, "            if ((pf_image & 255u) == 26u) return pf_dense_volume(pf_tex, m, {uv}, extent, uint(pf_state), linear, border);").unwrap();
+            } else if let Some(RgbPlane { sum, .. }) = rgb_plane {
                 writeln!(s, "            if ((pf_image & 255u) == 26u) return pf_packed_spatial<{sum}, PFRgbSum<44>>({uv}, {args});").unwrap();
             }
             writeln!(s, "            return pf_packed_spatial({uv}, {args});").unwrap();

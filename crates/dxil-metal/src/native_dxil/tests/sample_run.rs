@@ -1,5 +1,7 @@
 use super::*;
 
+mod interior;
+
 pub(super) const CODE: &[u8] = include_bytes!("../fixtures/sample_run.dxil");
 pub(super) fn layout() -> std::sync::Arc<RootSignature> {
     root(vec![
@@ -111,8 +113,11 @@ fn fused_volume_planes_need_both_checked_accumulator_passes() {
     assert_eq!(fused.matches(" = fma(").count(), 6);
     assert!(fused.contains("return fma(b - a, fz, a);"));
     assert!(fused.contains("min(e + allowance, 142u)"));
-    let ordinary = format!("{start}{end}");
-    let special = format!("{start}{fused}{end}");
+    let ordinary = include_str!(concat!(env!("OUT_DIR"), "/volume_weights.metal")).to_string();
+    let special = include_str!(concat!(env!("OUT_DIR"), "/volume_weights_fma.metal")).to_string();
+    assert!(start.contains("PF_VOLUME_INTERIOR"));
+    assert!(ordinary.ends_with(end));
+    assert_eq!(special.replace(fused, ""), ordinary);
     for rgb_words in [false, true] {
         for volume_weights in [false, true] {
             let tr = |volume_fma| {

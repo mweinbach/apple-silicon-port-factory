@@ -1,6 +1,15 @@
+#if defined(PF_VOLUME_INTERIOR)
+template<class Axis>
+inline float4 pf_volume_color(PFRgbSum<44> sum, Axis x, Axis y, Axis z,
+                              float4 t000, float4 t100, float4 t010, float4 t110,
+                              float4 t001, float4 t101, float4 t011, float4 t111);
+#endif
 template<class Axis, class Read>
 inline float4 pf_volume_taps(PFRgbSum<44> sum, Axis x, Axis y, Axis z, float4 border, Read read_texel) {
+#if defined(PF_VOLUME_INTERIOR)
+#else
     uint2 wx(256u - x.f, x.f), wy(256u - y.f, y.f), wz(256u - z.f, z.f);
+#endif
     auto tap = [&](uint i, uint j, uint k) {
         int3 p(x.p[i], y.p[j], z.p[k]);
         return any(p < 0) ? border : read_texel(uint3(p));
@@ -15,6 +24,16 @@ inline float4 pf_volume_taps(PFRgbSum<44> sum, Axis x, Axis y, Axis z, float4 bo
     float4 t101 = x.f && z.f ? tap(1, 0, 1) : t000;
     float4 t011 = y.f && z.f ? tap(0, 1, 1) : t000;
     float4 t111 = x.f && y.f && z.f ? tap(1, 1, 1) : t000;
+#if defined(PF_VOLUME_INTERIOR)
+    return pf_volume_color(sum, x, y, z, t000, t100, t010, t110, t001, t101, t011, t111);
+}
+
+template<class Axis>
+inline float4 pf_volume_color(PFRgbSum<44> sum, Axis x, Axis y, Axis z,
+                              float4 t000, float4 t100, float4 t010, float4 t110,
+                              float4 t001, float4 t101, float4 t011, float4 t111) {
+    uint2 wx(256u - x.f, x.f), wy(256u - y.f, y.f), wz(256u - z.f, z.f);
+#endif
     // Only DXGI 26 reaches this overload. For each channel choose units of
     // 2^(e-127-6). E5M6 subnormals and E5M5 are exact at the floor e=113.
     // Infinity, NaN and wide exponent gaps take the full accumulator below.

@@ -215,7 +215,14 @@ pub(super) fn preamble_for(plan: &Plan) -> String {
             }
             s.push('\n');
             s.push_str(if plan.volume_weights {
-                if plan.volume_fma {
+                if plan.volume_interior && plan.volume_fma {
+                    include_str!(concat!(
+                        env!("OUT_DIR"),
+                        "/volume_weights_fma_interior.metal"
+                    ))
+                } else if plan.volume_interior {
+                    include_str!(concat!(env!("OUT_DIR"), "/volume_weights_interior.metal"))
+                } else if plan.volume_fma {
                     include_str!(concat!(env!("OUT_DIR"), "/volume_weights_fma.metal"))
                 } else {
                     include_str!(concat!(env!("OUT_DIR"), "/volume_weights.metal"))
@@ -265,6 +272,13 @@ pub(super) fn preamble_for(plan: &Plan) -> String {
                 (true, false) => filter::PACKED_RGB,
                 (true, true) => filter::PACKED_RGB_AXIS,
             });
+            if plan.volume_interior {
+                s.push_str(if plan.volume_offsets {
+                    include_str!(concat!(env!("OUT_DIR"), "/volume_interior_offsets.metal"))
+                } else {
+                    include_str!(concat!(env!("OUT_DIR"), "/volume_interior.metal"))
+                });
+            }
             if plan.plane_fma {
                 s.push_str(include_str!("texture/plane_weights.metal"));
             }
