@@ -108,6 +108,55 @@ def cases():
                     body = (arithmetic(op),) * (4 if op == "add" else 1)
                 yield Case(f"{op}{suffix}-{form}", body, width, form == "ymm")
 
+    # Extend the existing random stream without shifting any earlier inputs.
+    for width in (32, 64):
+        acc, tmp, coef, index = (("eax", "r8d", "ecx", "r10d") if width == 32
+                                 else ("rax", "r8", "rcx", "r10"))
+        for op, body in (
+            ("affine", (f"add {acc},{index}", f"imul {acc},{acc},-29", f"sub {acc},-13")),
+            ("parallel", (f"add {acc},{coef}", f"sub {tmp},{index}", "add edx,edx")),
+            ("scaled", (f"lea {acc},[rax+r10*4-19]",)),
+            ("reverse", (f"bswap {acc}",)),
+            ("rotate", (f"ror {acc},7",)),
+            ("shift", (f"shr {acc},1", f"xor {acc},{index}")),
+            ("xor", (f"xor {acc},{index}",)),
+            ("scan", (f"bsr {tmp},{index}", f"add {acc},{tmp}")),
+            ("population", (f"popcnt {tmp},{index}", f"add {acc},{tmp}")),
+            ("carry", (f"add {tmp},{coef}", f"adc {acc},-19")),
+            ("set", ("test r10d,0x9b", "setz r8b", f"add {acc},{tmp}")),
+            ("select", ("test r10d,1", f"cmovne {tmp},{index}", f"add {acc},{tmp}")),
+        ):
+            yield Case(f"{op}-{width}", body)
+    yield Case("crc-count", ("crc32 eax,r10b",))
+    for fence in ("lfence", "sfence", "mfence"):
+        yield Case(f"sum-{fence}", ("add rax,r10", fence))
+    for op in ("pmullw", "pmulld", "pshufb"):
+        yield Case(f"{op}-power", (f"{op} xmm0,xmm1",))
+        for reg in ("xmm", "ymm"):
+            yield Case(f"v{op}-power-{reg}", (f"v{op} {reg}0,{reg}0,{reg}1",), ymm=reg == "ymm")
+    yield Case("swap-halves", ("vperm2f128 ymm0,ymm0,ymm0,1",), ymm=True)
+    yield Case("broadcast-half", ("vperm2i128 ymm0,ymm0,ymm0,0x33",), ymm=True)
+    for suffix, width in (("ss", 32), ("sd", 64)):
+        yield Case(f"add{suffix}-serial", (f"add{suffix} xmm0,xmm1",) * 4, width)
+        yield Case(f"add{suffix}-parallel", (f"add{suffix} xmm0,xmm1", f"add{suffix} xmm2,xmm3"), width)
+    yield Case("addps-single", ("addps xmm0,xmm1",), 32)
+    yield Case("clamp", ("addps xmm0,xmm3", "maxps xmm0,xmm1", "minps xmm0,xmm2"), 32)
+    for inst in ("haddps xmm0,xmm2", "hsubps xmm0,xmm2", "dpps xmm0,xmm2,0xcf"):
+        yield Case(inst.split()[0] + "-series", ("movaps xmm0,xmm1", inst, "addps xmm3,xmm0",
+                                                   "movaps xmm0,xmm3"), 32)
+    for cvt in ("cvtps2dq", "cvttps2dq"):
+        yield Case(f"{cvt}-series", ("cvtdq2ps xmm0,xmm0", "subps xmm0,xmm1", f"{cvt} xmm0,xmm0"), 32)
+    for op in ("add", "sub", "mul", "div"):
+        for total in (2, 8):
+            yield Case(f"packed-{op}-wide-{total}", (f"v{op}ps ymm0,ymm0,ymm1",) * total, 32, True)
+        pair = (f"{op}ps xmm2,xmm3", f"{op}ps xmm0,xmm1")
+        yield Case(f"packed-{op}-parallel", pair * 4, 32)
+    # Quotient and remainder are both captured. Feed back the quotient
+    # and regenerate a nontrivial high half on every trip.
+    yield Case("division-unsigned", ("mov edx,r10d", "div rcx"))
+    yield Case("division-positive", ("mov edx,r10d", "idiv rcx"))
+    yield Case("division-negative", ("mov edx,r10d", "neg rdx", "idiv rcx"))
+
 
 def record(rng, case, i, trips):
     result = bytearray(rng.randbytes(INPUT_SIZE))
@@ -141,6 +190,32 @@ def record(rng, case, i, trips):
         result[:80] = bytes([pattern]) * 80
         if i % 10 == 0:
             result[64:80] = bytes(16)
+    if case.name in ("cvtps2dq-series", "cvttps2dq-series") and i % 2:
+        # Mix exact progressions with crossings of both proof limits.
+        bound = (1 << 24) - trips
+        step = (1.0, 0.5, 65535.0, 65536.0)[(i // 2) % 4]
+        struct.pack_into("<4i4f", result, 0, -17, bound, -bound, i, 3.0, -1.0, 1.0, step)
+    if case.name.startswith("packed-") and i % 3:
+        # In addition to random lanes, exercise actual same-binade runs,
+        # half-way ties and scaled displacements that alias after wrapping.
+        add = case.name.startswith(("packed-add-", "packed-sub-"))
+        step = (2.0**-13 if add else 1 + 2.0**-23)
+        other = (2.0**-13, 2.0**-24, 0.25, -0.25) if add else (step, 1.0, 0.5, 2.0)
+        lhs = [1.375, -1.25, 1.5, -1.625]
+        rhs = [step, step, step, other[(i // 3) % 4]]
+        rows = (lhs, lhs, [step] * 4, rhs) if case.ymm else (lhs, [step] * 4, lhs, rhs)
+        for j, row in enumerate(rows):
+            struct.pack_into("<4f", result, j * 16, *row)
+    if case.name.startswith("division-"):
+        # |high| <= trips. Keep every quotient in range on the hardware
+        # oracle, including negative dividends and the 32-bit boundary.
+        divisors = (0x8001, (1 << 31) - 1, 1 << 31, (1 << 32) - 1,
+                    1 << 32, (1 << 32) + 1, (1 << 63) - 1)
+        divisor = divisors[i % len(divisors)]
+        require(2 * trips + 2 < divisor, "division oracle could overflow")
+        if case.name != "division-unsigned" and i % 2:
+            divisor = -divisor
+        struct.pack_into("<q", result, 88, divisor)
     if i % 7 == 0:
         struct.pack_into("<Q", result, 112, (0, 1, MASK64, 1 << 63)[(i // 7) % 4])
         struct.pack_into("<Q", result, 128, (0, MASK64, 1, 1 << 63)[(i // 7) % 4])
