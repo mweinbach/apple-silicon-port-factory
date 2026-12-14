@@ -312,6 +312,7 @@ fn compile(
         passes.ordered_products = false;
         passes.fuse_dots = false;
         passes.fuse_mad = false;
+        passes.hardware_zero_lod = false;
     }
     if req.local_root_signature.is_some()
         || opts.ray_tracing.is_some()
@@ -590,6 +591,9 @@ fn plan_emission(
             if passes.level_zero_route {
                 plan.level_calls.route_zero(ir, optimizations);
             }
+        }
+        if passes.hardware_zero_lod {
+            optimize::hardware_zero_lod(ir, plan, optimizations);
         }
         if passes.sample_components {
             texture::LevelCalls::plan_components(ir, plan, optimizations);

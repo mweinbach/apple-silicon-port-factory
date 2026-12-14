@@ -66,6 +66,10 @@ static __attribute__((noinline)) float4 {name}(
 // lower endpoint. An extended word has a different layout.
 const ZERO_BIAS_AND_MIN: &str = "(smp.meta & ((1ul << 44) - 1ul)) == 0ul";
 
+// Native sampler tags A1 and A3 encode ordinary linear and nearest mips.
+// Exclude anisotropy and extended limits even if their low bits look ordinary.
+const ORDINARY_MIP: &str = "((smp.meta >> 56) == 0xa1ul || (smp.meta >> 56) == 0xa3ul)";
+
 pub(super) enum Operation {
     Level(String),
     Gradient { dx: String, dy: String },
@@ -591,6 +595,16 @@ static __attribute__((noinline)) {ty} {name}(
   }}"
         )
         .unwrap();
+        if plan.hardware_zero_lod.contains(&i.result.unwrap()) {
+            writeln!(
+                s,
+                "  if (uint(t.meta >> 32) != 0u && uint(t.meta) == 0u && {ZERO_BIAS_AND_MIN} &&
+      {ORDINARY_MIP} && (smp.spatial & 255ul) == 1ul) {{
+    return t.tex.sample(smp.state, pf_pos, level(0.0f), int2(0, 0)){channels};
+  }}"
+            )
+            .unwrap();
+        }
         if plan.packed_zero_lod {
             // An ordinary zero minimum and bias, with no view floor, give
             // mip zero regardless of the upper limit. The low byte selects
@@ -924,6 +938,15 @@ fn lower(
             writeln!(
                 s,
                 "      if ((pf_sampler_limits == 0u) | ((t.meta == 0ul) & ({ZERO_BIAS_AND_MIN}))) {{"
+            )
+            .unwrap();
+        } else if !helper && plan.hardware_zero_lod.contains(&id) {
+            // Reuse the original fetch: it includes the literal offset and
+            // any projected mip. The null and projection checks dominate it.
+            writeln!(
+                s,
+                "      if (pf_sampler_limits == 0u || (pf_packed && uint(t.meta) == 0u &&
+          {ZERO_BIAS_AND_MIN} && {ORDINARY_MIP} && (smp.spatial & 255ul) == 1ul)) {{"
             )
             .unwrap();
         } else {

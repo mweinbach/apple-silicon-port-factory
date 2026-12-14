@@ -6,7 +6,7 @@ use super::*;
 const BYTES: usize = 32 * 6 * 16;
 const PACKED: MTLPixelFormat = MTLPixelFormat::RG11B10Float;
 
-fn texture(g: &Gpu, slot: usize) -> Texture {
+fn texture(g: &Gpu, slot: usize, contrast: bool) -> Texture {
     let packed = slot % 2 == 0;
     let d = MTLTextureDescriptor::new();
     d.setTextureType(MTLTextureType::Type2D);
@@ -30,8 +30,13 @@ fn texture(g: &Gpu, slot: usize) -> Texture {
         for i in 0..width * width {
             let k = (slot * 6 + level * 5 + i) as u32;
             if packed {
-                // e5m6, e5m6 and e5m5, with values in the binade [1,2).
-                let r = (15 << 6) + k * 2;
+                // Move one red corner from 1 to 2^-12 so interpolation
+                // can distinguish device rounding from the exact plane.
+                let r = if contrast && k == 0 {
+                    3 << 6
+                } else {
+                    (15 << 6) + k * 2
+                };
                 let green = (15 << 6) + k;
                 let b = (15 << 5) + k;
                 bytes.push(r | green << 11 | b << 22);
@@ -96,10 +101,14 @@ kernel void probe(constant Inputs& v [[buffer(2)]], uint i [[thread_index_in_thr
 }
 
 fn check(g: &Gpu, k: &Kernel, rs: &RootSignature, projected: bool) {
-    let textures: Vec<_> = (0..4).map(|j| texture(g, j)).collect();
+    check_filter(g, k, rs, projected, false);
+}
+
+fn check_filter(g: &Gpu, k: &Kernel, rs: &RootSignature, projected: bool, hardware_zero: bool) {
+    let textures: Vec<_> = (0..4).map(|j| texture(g, j, hardware_zero)).collect();
     // The sampler and views vary without relinking the pipeline. Null
     // accesses and fractional view floors require native descriptor checks.
-    for (linear, bias, min_lod, floor, missing) in [
+    let cases = [
         (true, 0., 0., 0., None),
         (false, 0., 0., 0., None),
         (true, 0., 1., 0., None),
@@ -110,18 +119,43 @@ fn check(g: &Gpu, k: &Kernel, rs: &RootSignature, projected: bool) {
         (true, 0., 0., 0.5, None),
         (true, 0., 0., 0., Some(0)),
         (false, 0., 0., 0., Some(3)),
-    ] {
+    ];
+    // Exercise ordinary nearest mips and three ways to miss the guard.
+    let extra = [
+        (0x14, 1, 31., false),
+        (0x55, 2, 31., false),
+        (0x15, 1, 2.1, false),
+        (0x15, 1, 31., true),
+    ];
+    let ordinary = cases
+        .into_iter()
+        .map(|c| (c, (if c.0 { 0x15 } else { 0 }, 1, f32::MAX, false)));
+    for ((linear, bias, min_lod, floor, missing), (filter, ratio, max, wrap)) in ordinary.chain(
+        extra
+            .into_iter()
+            .filter(|_| hardware_zero)
+            .map(|s| (cases[0], s)),
+    ) {
         if k.reference && (missing.is_some() || floor != 0. || bias != 0.) {
             continue;
         }
         let d = MTLSamplerDescriptor::new();
         d.setSupportArgumentBuffers(true);
-        d.setSAddressMode(MTLSamplerAddressMode::ClampToEdge);
-        d.setTAddressMode(MTLSamplerAddressMode::ClampToEdge);
+        let address = if wrap {
+            MTLSamplerAddressMode::Repeat
+        } else {
+            MTLSamplerAddressMode::ClampToEdge
+        };
+        d.setSAddressMode(address);
+        d.setTAddressMode(address);
+        d.setMaxAnisotropy(ratio);
+        d.setLodMaxClamp(max);
         d.setLodMinClamp(min_lod);
         if linear {
             d.setMinFilter(MTLSamplerMinMagFilter::Linear);
             d.setMagFilter(MTLSamplerMinMagFilter::Linear);
+        }
+        if filter & 1 != 0 {
             d.setMipFilter(MTLSamplerMipFilter::Linear);
         } else {
             d.setMipFilter(MTLSamplerMipFilter::Nearest);
@@ -129,9 +163,10 @@ fn check(g: &Gpu, k: &Kernel, rs: &RootSignature, projected: bool) {
         let sampler = g.device.newSamplerStateWithDescriptor(&d).unwrap();
         let mut state = Slot::sampler(rid(sampler.gpuResourceID()), bias);
         if !k.reference {
-            let filter = if linear { 0x15 } else { 0 };
-            let limits = sampler::limits(filter, 1, min_lod, f32::MAX).unwrap();
-            state.texture_view_id = if linear { packed_filter::LINEAR } else { 0 };
+            let modes = if wrap { [1, 1, 3] } else { [3; 3] };
+            let (spatial, limits) =
+                sampler::native_words(filter, ratio as u32, min_lod, max, modes, false);
+            state.texture_view_id = spatial;
             state.metadata |= u64::from(limits) << 32;
         }
         let samplers = g.table(&[state]);
@@ -164,7 +199,15 @@ fn check(g: &Gpu, k: &Kernel, rs: &RootSignature, projected: bool) {
         );
         let words = read(&report);
         assert_eq!(&words[BYTES / 4..], &[0xcdcd_cdcd; 4]);
-        let hardware = (k.reference && min_lod.fract() != 0.)
+        let direct = hardware_zero
+            && linear
+            && bias.to_bits() == 0
+            && min_lod == 0.
+            && floor == 0.
+            && ratio == 1
+            && !wrap
+            && max >= 31.;
+        let hardware = (direct || k.reference && min_lod.fract() != 0.)
             .then(|| packed_samples(g, &textures, rid(sampler.gpuResourceID())));
         let mut differences = 0;
         for lane in 0..32 {
@@ -176,7 +219,12 @@ fn check(g: &Gpu, k: &Kernel, rs: &RootSignature, projected: bool) {
                 } else {
                     (pos * 2.).floor()
                 };
-                (loc + offset).clamp(0., 1.)
+                if wrap {
+                    // Two texels, alternating between 0 and 1 on each interval.
+                    1. - ((loc + offset).rem_euclid(2.) - 1.).abs()
+                } else {
+                    (loc + offset).clamp(0., 1.)
+                }
             };
             for (sample, (j, x, y, offset, lod)) in [
                 (0, u, v, 0., 0.),
@@ -195,7 +243,12 @@ fn check(g: &Gpu, k: &Kernel, rs: &RootSignature, projected: bool) {
                 let expected = if missing == Some(j) {
                     [0.; 4]
                 } else if j % 2 == 0 {
-                    [1. + value / 32., 1. + value / 64., 1. + value / 32., 1.]
+                    let mut red = 1. + value / 32.;
+                    if hardware_zero && j == 0 {
+                        let weight = (1. - axis(x, offset)) * (1. - axis(y, -offset));
+                        red -= (1. - 1. / 4096.) * weight * (1. - fraction);
+                    }
+                    [red, 1. + value / 64., 1. + value / 32., 1.]
                 } else {
                     [value, 3. * value, 20. - value, 2.]
                 };
@@ -213,7 +266,10 @@ fn check(g: &Gpu, k: &Kernel, rs: &RootSignature, projected: bool) {
                     }
                 };
                 let exact = project(expected.map(f32::to_bits));
-                let expected = if let Some(raw) = hardware.as_ref().filter(|_| j % 2 == 0) {
+                let expected = if let Some(raw) = hardware
+                    .as_ref()
+                    .filter(|_| j % 2 == 0 && missing != Some(j))
+                {
                     let start = 4 * (3 * lane + sample / 2);
                     project(raw[start..start + 4].try_into().unwrap())
                 } else {
@@ -296,6 +352,40 @@ fn packed_zero_endpoint() {
         .unwrap();
         assert!(tr.msl.contains("(smp.spatial & 255ul) == 1ul"));
         check(&g, &g.native(&tr), &rs, projected);
+    }
+}
+
+#[test]
+#[ignore = "requires a physical Metal 4 device"]
+fn hardware_zero_endpoint() {
+    let g = Gpu::new();
+    let opts = CompileOptions::default();
+    let rs = layout();
+    for (bytes, projected) in [
+        (CODE, false),
+        (crate::native_dxil::tests::level_calls::RGB_PLANES, true),
+    ] {
+        let req = CompileRequest::new(bytes, Some(&rs), &opts);
+        for share_zero_lod in [false, true] {
+            let tr = translate_with_passes(
+                &req,
+                Passes {
+                    hardware_zero_lod: true,
+                    share_zero_lod,
+                    packed_zero_lod: true,
+                    plane_fma: true,
+                    rgb_words: true,
+                    sample_components: projected,
+                    ..Passes::NONE
+                },
+            )
+            .unwrap();
+            assert!(tr
+                .optimizations
+                .iter()
+                .any(|o| o.pass == "hardware_zero_lod"));
+            check_filter(&g, &g.native(&tr), &rs, projected, true);
+        }
     }
 }
 

@@ -2,6 +2,65 @@ use super::*;
 pub(super) const CODE: &[u8] = include_bytes!("../fixtures/shared_zero.dxil");
 
 #[test]
+fn hardware_zero_requires_permission_to_refactor() {
+    let root = sample_run::layout();
+    let mut ir = imported(CODE);
+    let mut plan = verify::prepare(&mut ir, Some(&root)).unwrap();
+    link_access(&mut ir, Some(&root), &mut plan, Some(Passes::NONE)).unwrap();
+    compute_guards(&ir, &mut plan);
+    for (disabled, allowed) in [(true, true), (false, false), (false, true)] {
+        ir.disable_optimizations = disabled;
+        ir.can_refactor_float = allowed;
+        let mut changes = Vec::new();
+        optimize::hardware_zero_lod(&ir, &mut plan, &mut changes);
+        let count = if !disabled && allowed { 5 } else { 0 };
+        assert_eq!(changes.len(), count);
+        assert_eq!(plan.hardware_zero_lod.len(), count);
+    }
+}
+
+#[test]
+fn hardware_zero_only_affects_explicit_zero_planes() {
+    let opts = CompileOptions::default();
+    let protected = CompileOptions {
+        compatibility_flags: crate::compat::DISABLE_NAN_INF_OPTIMIZATION,
+        ..Default::default()
+    };
+    let root = sample_run::layout();
+    for share_zero_lod in [false, true] {
+        let translate = |options: &CompileOptions, hardware_zero_lod| {
+            let req = CompileRequest::new(CODE, Some(&root), options);
+            translate_with_passes(
+                &req,
+                Passes {
+                    hardware_zero_lod,
+                    share_zero_lod,
+                    ..Passes::NONE
+                },
+            )
+            .unwrap()
+        };
+        assert_eq!(translate(&protected, false), translate(&protected, true));
+        let original = translate(&opts, false);
+        let mut tr = translate(&opts, true);
+        let before = tr.optimizations.len();
+        tr.optimizations.retain(|o| o.pass != "hardware_zero_lod");
+        assert_eq!(before - tr.optimizations.len(), 5);
+        assert_eq!(
+            tr.msl.matches("(smp.meta >> 56) == 0xa1ul").count(),
+            if share_zero_lod { 2 } else { 5 }
+        );
+        assert_eq!(tr.msl.matches("if (!is_null_texture(t.tex))").count(), 6);
+        assert!(tr.msl.contains("int2(1, -1)"));
+        assert!(tr
+            .msl
+            .contains("level(as_type<float>(0x3f800000u) + pf_bias)"));
+        tr.msl.clone_from(&original.msl);
+        assert_eq!(tr, original);
+    }
+}
+
+#[test]
 fn packed_endpoint_requires_both_shared_calls_and_exact_planes() {
     let opts = CompileOptions::default();
     let root = sample_run::layout();

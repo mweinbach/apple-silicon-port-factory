@@ -362,6 +362,8 @@ pub struct Passes {
     pub share_zero_lod: bool,
     /// Specialize linear clamp on a tagged shared zero-level plane.
     pub packed_zero_lod: bool,
+    /// Permit hardware spatial rounding on tagged linear clamp planes at mip zero.
+    pub hardware_zero_lod: bool,
     /// Share repeated compute SampleLevel code including each texture null check.
     pub level_calls: bool,
     /// Recognize an ordinary level-zero endpoint inside shared 2D filters.
@@ -555,6 +557,7 @@ impl Passes {
         sample_runs: false,
         share_zero_lod: false,
         packed_zero_lod: false,
+        hardware_zero_lod: false,
         level_calls: false,
         level_zero_route: false,
         sample_components: false,
@@ -738,6 +741,7 @@ impl Default for Passes {
             sample_runs: cfg!(feature = "experimental-sample-runs"),
             share_zero_lod: cfg!(feature = "experimental-shared-zero-lod"),
             packed_zero_lod: cfg!(feature = "experimental-packed-zero-lod"),
+            hardware_zero_lod: cfg!(feature = "experimental-hardware-zero-lod"),
             level_calls: cfg!(feature = "experimental-compute-level-calls"),
             level_zero_route: cfg!(feature = "experimental-level-zero-route"),
             sample_components: cfg!(feature = "experimental-sample-components"),
@@ -1478,6 +1482,43 @@ pub(super) fn share_zero_lod(ir: &Shader, plan: &mut Plan, changes: &mut Vec<Opt
                     "select mip zero directly on a tagged linear clamp plane",
                 ));
             }
+        }
+    }
+}
+
+/// This changes spatial precision. A different caller of the same helper
+/// must never inherit a constant level from the first call.
+pub(super) fn hardware_zero_lod(ir: &Shader, plan: &mut Plan, changes: &mut Vec<Optimization>) {
+    if ir.disable_optimizations || !ir.can_refactor_float {
+        return;
+    }
+    for (b, block) in ir.blocks.iter().enumerate() {
+        if ir.sample_joins.skip_arm(b) {
+            continue;
+        }
+        for i in &block.code {
+            if !matches!(i.op, Op::Dx { opcode: 62, .. }) || bits(&ir.values, i.args[9]) != Some(0)
+            {
+                continue;
+            }
+            let id = i.result.unwrap();
+            let r = &plan.access[plan.handles[&i.args[0]]];
+            if !matches!(
+                r.kind,
+                super::bindings::ResourceKind::Texture2d { component: 9 }
+            ) || !r.float16_filter
+                || r.comparison
+                || plan.shared_levels.contains(&id)
+                || plan.level_calls.contains(id)
+            {
+                continue;
+            }
+            plan.hardware_zero_lod.insert(id);
+            changes.push(Optimization::inst(
+                "hardware_zero_lod",
+                i,
+                "use Metal interpolation for a live linear clamp plane at mip zero",
+            ));
         }
     }
 }

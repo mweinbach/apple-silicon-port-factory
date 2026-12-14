@@ -288,6 +288,18 @@ def zero_level():
                          z.fpGT(floor, ZERO), z.fpToIEEEBV(ordinary_lod) != 0)),
         z.unsat,
     )
+    # The hardware option changes spatial rounding only. It admits a
+    # subset of the proven planar endpoint, excluding anisotropy.
+    tag = z.Extract(63, 56, sampler)
+    hardware = z.And(packed, z.Extract(31, 0, view) == 0, (sampler & mask) == 0,
+                     z.Or(tag == 0xA1, tag == 0xA3), (spatial & 255) == 1)
+    check("hardware plane escapes the mip-zero proof", z.And(hardware, z.Not(fast)), z.unsat)
+    check("packed endpoint also admits anisotropy", z.And(fast, tag == 0xB2, z.Not(hardware)), z.sat)
+    # A 1/256 interpolation between consecutive values in e5m6 need
+    # not fit in a half. No proof of the mip implies identical colors.
+    tap = z.FPVal(1 + 2**-14, F32)
+    rounded = z.fpToFP(RNE, z.fpToFP(RNE, tap, z.Float16()), F32)
+    check("spatial rounding can change a channel", z.And(hardware, z.Not(z.fpEQ(tap, rounded))), z.sat)
     # Dropping the Y check can map the negative half-texel to the last
     # row rather than the first on a multi-row texture.
     check(

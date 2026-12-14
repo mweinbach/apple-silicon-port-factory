@@ -233,6 +233,15 @@ caller still performs its own sample under its original guard.
   exact planar accumulator still determine the color. Extended limits
   and other address modes use the general filter. Run `packed_zero_endpoint`
   on a Metal device to exercise rebinding and the fallback in one PSO.
+* `experimental-hardware-zero-lod` opts into Metal's interpolation
+  precision for explicit +0 compute samples on tagged 2D planes. The
+  live guard requires zero view floor, +0 bias, zero minimum, ordinary
+  nearest or linear mip selection, linear min/mag and XY clamp. It runs
+  after null and projection checks and preserves the literal offset.
+  Precise functions and `DISABLE_NAN_INF_OPTIMIZATION` veto the pass.
+  The mip is provably zero, but hardware can round a channel differently
+  from the integer filter. `hardware_zero_endpoint` checks those samples
+  against direct Metal reads and the fallback against the CPU model.
 * `experimental-level-zero-route` reuses the hardware fetch in an
   outlined, non-cube compute group whose explicit levels are all +0.
   The extra route checks the live view metadata, sampler bias and
@@ -326,7 +335,7 @@ cargo test --locked -j 1 -p dxil-metal --lib --target aarch64-apple-darwin \
   -- compare_product_orders repeated_guarded_divisions checked_coordinate_folds \
   reciprocal_bounds_and_fallback exact_fused_residuals mad_table_residuals_and_precise_veto \
   dot_chain_residuals \
-  live_zero_route packed_zero_endpoint shared_zero::repeated_planes shared_zero::rgb_planes \
+  live_zero_route packed_zero_endpoint hardware_zero_endpoint shared_zero::repeated_planes shared_zero::rgb_planes \
   --ignored --test-threads=1
 ```
 
