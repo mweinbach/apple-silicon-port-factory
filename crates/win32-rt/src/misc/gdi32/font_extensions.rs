@@ -4311,6 +4311,76 @@ unsafe fn realize(hdc: usize) -> Option<[u32; 5]> {
     None
 }
 
+pub(crate) struct RealizedFontInfo {
+    pub bytes: Vec<u8>,
+    pub path: String,
+    pub face_index: u32,
+    pub is_private: bool,
+    pub is_memory: bool,
+    pub design: Vec<i32>,
+}
+
+pub(crate) unsafe fn realize_font_info(hdc: usize) -> Option<RealizedFontInfo> {
+    let fields = realize(hdc)?;
+    let id = fields[2];
+    let (design, is_private) = {
+        let objects = objs().lock().unwrap();
+        let Obj::Dc(dc) = objects.get(&hdc)? else {
+            return None;
+        };
+        let font = match objects.get(&dc.font) {
+            Some(Obj::Font(f)) => f.clone(),
+            _ => stock_font(stock_index(dc.font)?)?,
+        };
+        let priv_flag = font
+            .private_face
+            .as_ref()
+            .is_some_and(|b| b.resource.flags & FR_PRIVATE != 0);
+        (font.design, priv_flag)
+    };
+    let file = realized_file(id, 0)?;
+    let len = file.length as usize;
+    let mut bytes = vec![0u8; len];
+    if len > 0 {
+        file.copy(0, bytes.as_mut_ptr(), len)?;
+    }
+    Some(RealizedFontInfo {
+        bytes,
+        is_memory: file.path.is_empty(),
+        path: file.path.clone(),
+        face_index: u32::from(file.index),
+        is_private,
+        design,
+    })
+}
+
+pub(crate) fn registered_font_infos() -> Vec<RealizedFontInfo> {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        let registry = registrations().lock().unwrap();
+        let mut out = Vec::new();
+        for resource in registry.values() {
+            let bytes = resource.data.bytes.to_vec();
+            let count = resource.data.members.len().max(1);
+            for face_index in 0..count {
+                out.push(RealizedFontInfo {
+                    bytes: bytes.clone(),
+                    path: resource.path.clone(),
+                    face_index: face_index as u32,
+                    is_private: resource.flags & FR_PRIVATE != 0,
+                    is_memory: resource.path.is_empty(),
+                    design: Vec::new(),
+                });
+            }
+        }
+        out
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    {
+        Vec::new()
+    }
+}
+
 pub unsafe extern "win64" fn GetFontRealizationInfo(hdc: usize, info: *mut u32) -> BOOL {
     if !guest_buffer(info, 1, false) {
         return bad_parameter();

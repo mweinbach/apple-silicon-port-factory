@@ -139,7 +139,8 @@ pub(crate) use self::registry_info::{
 #[path = "advapi32/registry_native_write.rs"]
 mod registry_native_write;
 pub(crate) use self::registry_native_write::{
-    registry_native_access, registry_native_key, registry_native_set_time, registry_native_watch,
+    registry_native_access, registry_native_key, registry_native_rxact_commit,
+    registry_native_set_time, registry_native_watch, RxactCommitAction, RxactCommitError,
 };
 
 #[path = "advapi32/registry_helpers.rs"]
@@ -279,6 +280,7 @@ pub use self::etw::{
     ProcessTrace, QueryAllTracesA, QueryAllTracesW, QueryTraceA, QueryTraceW, StartTraceA,
     StartTraceW, StopTraceA, StopTraceW, TraceSetInformation, UpdateTraceA, UpdateTraceW,
 };
+pub(crate) use self::etw::{query_trace_processing_handle, trace_query_information};
 
 // @exports CreateTraceInstanceId SetTraceCallback RemoveTraceCallback WmiEnumerateGuids WmiOpenBlock
 // @exports WmiCloseBlock WmiQueryGuidInformation WmiMofEnumerateResourcesA WmiMofEnumerateResourcesW
@@ -328,18 +330,22 @@ pub use self::hardware::{
 
 #[path = "advapi32/service_query.rs"]
 mod service_query;
-// @exports EnumDependentServicesA EnumDependentServicesW EnumServiceGroupW
+// @exports EnumDependentServicesA EnumDependentServicesW EnumServiceGroupA EnumServiceGroupW
 // @exports EnumServicesStatusA EnumServicesStatusExA
 // @exports EnumServicesStatusExW EnumServicesStatusW GetServiceDisplayNameA GetServiceDisplayNameW
 // @exports GetServiceKeyNameA GetServiceKeyNameW QueryServiceConfig2A QueryServiceConfig2W
 // @exports QueryServiceConfigA QueryServiceConfigW LockServiceDatabase UnlockServiceDatabase
 // @exports QueryServiceLockStatusA QueryServiceLockStatusW
 pub use self::service_query::{
-    EnumDependentServicesA, EnumDependentServicesW, EnumServiceGroupW, EnumServicesStatusA,
-    EnumServicesStatusExA, EnumServicesStatusExW, EnumServicesStatusW, GetServiceDisplayNameA,
-    GetServiceDisplayNameW, GetServiceKeyNameA, GetServiceKeyNameW, LockServiceDatabase,
-    QueryServiceConfig2A, QueryServiceConfig2W, QueryServiceConfigA, QueryServiceConfigW,
-    QueryServiceLockStatusA, QueryServiceLockStatusW, UnlockServiceDatabase,
+    EnumDependentServicesA, EnumDependentServicesW, EnumServiceGroupA, EnumServiceGroupW,
+    EnumServicesStatusA, EnumServicesStatusExA, EnumServicesStatusExW, EnumServicesStatusW,
+    GetServiceDisplayNameA, GetServiceDisplayNameW, GetServiceKeyNameA, GetServiceKeyNameW,
+    LockServiceDatabase, QueryServiceConfig2A, QueryServiceConfig2W, QueryServiceConfigA,
+    QueryServiceConfigW, QueryServiceLockStatusA, QueryServiceLockStatusW, UnlockServiceDatabase,
+};
+pub(crate) use self::service_notify::{
+    subscribe_change as subscribe_service_change_notifications,
+    unsubscribe_change as unsubscribe_service_change_notifications,
 };
 
 #[path = "advapi32/policy.rs"]
@@ -3693,6 +3699,7 @@ pub unsafe extern "win64" fn CreateServiceW(
     let entry = Arc::new(metadata);
     map.insert(key, Arc::clone(&entry));
     drop(map);
+    service_notify::notify_database_change(0x80); // SERVICE_NOTIFY_CREATED
     handles::insert(Arc::new(ServiceHandleObj { entry, access: desired_access }))
 }
 
@@ -3786,6 +3793,7 @@ pub unsafe extern "win64" fn DeleteService(h_service: HANDLE) -> BOOL {
     drop(table);
     service_config::removed(&svc.entry);
     service_notify::removed(&svc.entry);
+    service_notify::notify_database_change(0x100); // SERVICE_NOTIFY_DELETED
     TRUE
 }
 
@@ -3948,6 +3956,308 @@ pub unsafe extern "win64" fn ControlService(
     let updated = *svc.entry.status.lock().unwrap();
     std::ptr::write_unaligned(lp_service_status, updated);
     TRUE
+}
+
+pub(crate) unsafe fn control_service_ex(
+    h_service: HANDLE,
+    dw_control: u32,
+    dw_info_level: u32,
+    p_control_params: *mut u8,
+    wide: bool,
+) -> BOOL {
+    const SERVICE_CONTROL_STATUS_REASON_INFO: u32 = 1;
+    const SERVICE_CONTROL_STOP_REASON_MAX_CHARS: usize = 127;
+    const SERVICE_STOP_ACCESS: u32 = 0x0020;
+    const SERVICE_PAUSE_CONTINUE_ACCESS: u32 = 0x0040;
+    const SERVICE_INTERROGATE_ACCESS: u32 = 0x0080;
+    const SERVICE_USER_DEFINED_ACCESS: u32 = 0x0100;
+    const ERROR_INVALID_LEVEL: u32 = 124;
+    const PARAMS_SIZE: usize = 56; // sizeof(SERVICE_CONTROL_STATUS_REASON_PARAMSA/W) on Win64
+
+    if dw_info_level != SERVICE_CONTROL_STATUS_REASON_INFO {
+        return err(ERROR_INVALID_LEVEL, FALSE);
+    }
+    if p_control_params.is_null()
+        || crate::kernel32::memory::inaccessible(p_control_params as usize, PARAMS_SIZE, true)
+            .is_some()
+    {
+        return err(ERROR_INVALID_PARAMETER, FALSE);
+    }
+    let Some(svc) = handles::get_as::<ServiceHandleObj>(h_service) else {
+        return err(ERROR_INVALID_HANDLE, FALSE);
+    };
+    let required_access = match dw_control {
+        SERVICE_CONTROL_STOP => SERVICE_STOP_ACCESS,
+        SERVICE_CONTROL_PAUSE | SERVICE_CONTROL_CONTINUE | 6..=10 => SERVICE_PAUSE_CONTINUE_ACCESS,
+        SERVICE_CONTROL_INTERROGATE => SERVICE_INTERROGATE_ACCESS,
+        128..=255 => SERVICE_USER_DEFINED_ACCESS,
+        _ => return err(ERROR_INVALID_PARAMETER, FALSE),
+    };
+    if !service_query::may_read(svc.access, required_access) {
+        return err(ERROR_ACCESS_DENIED, FALSE);
+    }
+    if dw_control == SERVICE_CONTROL_STOP {
+        let comment_ptr =
+            std::ptr::read_unaligned(p_control_params.add(8) as *const usize) as *const u8;
+        if !comment_ptr.is_null() {
+            if guest_io::name(comment_ptr, wide, SERVICE_CONTROL_STOP_REASON_MAX_CHARS).is_err() {
+                return err(ERROR_INVALID_PARAMETER, FALSE);
+            }
+        }
+    }
+    let handler = *svc.entry.handler.lock().unwrap();
+    let Some(handler) = handler else {
+        return err(ERROR_SERVICE_NOT_ACTIVE, FALSE);
+    };
+    let cur = *svc.entry.status.lock().unwrap();
+    if cur.dwCurrentState == SERVICE_STOPPED {
+        return err(ERROR_SERVICE_NOT_ACTIVE, FALSE);
+    }
+    let accepted = match dw_control {
+        SERVICE_CONTROL_INTERROGATE | 128..=255 => true,
+        SERVICE_CONTROL_STOP => (cur.dwControlsAccepted & SERVICE_ACCEPT_STOP) != 0,
+        SERVICE_CONTROL_PAUSE | SERVICE_CONTROL_CONTINUE => {
+            (cur.dwControlsAccepted & SERVICE_ACCEPT_PAUSE_CONTINUE) != 0
+        }
+        SERVICE_CONTROL_SHUTDOWN => (cur.dwControlsAccepted & SERVICE_ACCEPT_SHUTDOWN) != 0,
+        _ => true,
+    };
+    if !accepted {
+        return err(ERROR_INVALID_SERVICE_CONTROL, FALSE);
+    }
+    match handler {
+        ServiceHandler::Legacy(proc_addr) => {
+            crate::call_guest8(proc_addr, dw_control as u64, 0, 0, 0, 0, 0, 0, 0);
+        }
+        ServiceHandler::Ex(proc_addr, ctx) => {
+            let rc = crate::call_guest8(
+                proc_addr,
+                dw_control as u64,
+                0,
+                0,
+                ctx as u64,
+                0,
+                0,
+                0,
+                0,
+            ) as u32;
+            let updated = process_status(*svc.entry.status.lock().unwrap());
+            std::ptr::write_unaligned(
+                p_control_params.add(16) as *mut SERVICE_STATUS_PROCESS,
+                updated,
+            );
+            if rc != ERROR_SUCCESS {
+                return err(rc, FALSE);
+            }
+            return TRUE;
+        }
+    }
+    let updated = process_status(*svc.entry.status.lock().unwrap());
+    std::ptr::write_unaligned(
+        p_control_params.add(16) as *mut SERVICE_STATUS_PROCESS,
+        updated,
+    );
+    TRUE
+}
+
+pub(crate) unsafe fn query_service_dynamic_information(
+    status_handle: HANDLE,
+    info_level: u32,
+    dynamic_info: *mut *mut c_void,
+) -> BOOL {
+    const SERVICE_DYNAMIC_INFORMATION_LEVEL_START_REASON: u32 = 1;
+    const SERVICE_START_REASON_DEMAND: u32 = 0x0000_0001;
+    const SERVICE_START_REASON_AUTO: u32 = 0x0000_0002;
+    const SERVICE_START_REASON_DELAYEDAUTO: u32 = 0x0000_0010;
+
+    if info_level != SERVICE_DYNAMIC_INFORMATION_LEVEL_START_REASON
+        || dynamic_info.is_null()
+        || crate::kernel32::memory::inaccessible(dynamic_info as usize, 8, true).is_some()
+    {
+        return err(ERROR_INVALID_PARAMETER, FALSE);
+    }
+    let Some(service) = handles::get_as::<ServiceStatusHandleObj>(status_handle) else {
+        return err(ERROR_INVALID_HANDLE, FALSE);
+    };
+    let entry = &service.entry;
+    {
+        let table = services().lock().unwrap();
+        if !table
+            .get(&entry.name.to_ascii_lowercase())
+            .is_some_and(|obj| Arc::ptr_eq(obj, entry))
+        {
+            return err(service_notify::ERROR_SERVICE_MARKED_FOR_DELETE, FALSE);
+        }
+    }
+    let reason = {
+        let cfg = entry.config.lock().unwrap();
+        if cfg.start_type == 2 {
+            if cfg.delayed {
+                SERVICE_START_REASON_DELAYEDAUTO
+            } else {
+                SERVICE_START_REASON_AUTO
+            }
+        } else {
+            SERVICE_START_REASON_DEMAND
+        }
+    };
+    let buf = crate::kernel32::memory::LocalAlloc(0, 4);
+    if buf.is_null() {
+        return err(crate::types::err::ERROR_NOT_ENOUGH_MEMORY, FALSE);
+    }
+    std::ptr::write_unaligned(buf as *mut u32, reason);
+    std::ptr::write_unaligned(dynamic_info, buf);
+    TRUE
+}
+
+fn sanitize_service_component(name: &str) -> Option<String> {
+    if name.is_empty()
+        || name.len() > 256
+        || name.contains("..")
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+    {
+        return None;
+    }
+    Some(
+        name.chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect(),
+    )
+}
+
+pub(crate) unsafe fn get_service_directory(
+    status_handle: HANDLE,
+    dir_type: u32,
+    path_buffer: *mut u16,
+    path_buffer_len: u32,
+    required_len: *mut u32,
+) -> u32 {
+    if dir_type != 0 // ServiceDirectoryPersistentState
+        || required_len.is_null()
+        || crate::kernel32::memory::inaccessible(required_len as usize, 4, true).is_some()
+        || (path_buffer_len != 0
+            && (path_buffer.is_null()
+                || crate::kernel32::memory::inaccessible(
+                    path_buffer as usize,
+                    (path_buffer_len as usize).saturating_mul(2),
+                    true,
+                )
+                .is_some()))
+    {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let Some(service) = handles::get_as::<ServiceStatusHandleObj>(status_handle) else {
+        return ERROR_INVALID_HANDLE;
+    };
+    let entry = &service.entry;
+    {
+        let table = services().lock().unwrap();
+        if !table
+            .get(&entry.name.to_ascii_lowercase())
+            .is_some_and(|obj| Arc::ptr_eq(obj, entry))
+        {
+            return service_notify::ERROR_SERVICE_MARKED_FOR_DELETE;
+        }
+    }
+    let Some(clean) = sanitize_service_component(&entry.name) else {
+        return ERROR_INVALID_PARAMETER;
+    };
+    let win_path = format!("C:\\ProgramData\\Services\\{clean}\\State");
+    let Some(host_dir) = crate::path::to_host(&win_path) else {
+        return crate::types::err::ERROR_PATH_NOT_FOUND;
+    };
+    if let Err(e) = std::fs::create_dir_all(&host_dir) {
+        return guest_io::io_error(e);
+    }
+    let units = crate::strings::to_wide_z(&win_path);
+    std::ptr::write_unaligned(required_len, units.len() as u32);
+    if path_buffer.is_null() || (path_buffer_len as usize) < units.len() {
+        return ERROR_INSUFFICIENT_BUFFER;
+    }
+    for (i, &u) in units.iter().enumerate() {
+        std::ptr::write_unaligned(path_buffer.add(i), u);
+    }
+    ERROR_SUCCESS
+}
+
+pub(crate) unsafe fn get_service_registry_state_key(
+    status_handle: HANDLE,
+    state_type: u32,
+    access_mask: u32,
+    out_key: *mut HANDLE,
+) -> u32 {
+    let leaf = match state_type {
+        0 => "Parameters", // ServiceRegistryStateParameters
+        1 => "State",      // ServiceRegistryStatePersistent
+        _ => return ERROR_INVALID_PARAMETER,
+    };
+    if out_key.is_null()
+        || crate::kernel32::memory::inaccessible(out_key as usize, 8, true).is_some()
+    {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let Some(service) = handles::get_as::<ServiceStatusHandleObj>(status_handle) else {
+        return ERROR_INVALID_HANDLE;
+    };
+    let entry = &service.entry;
+    {
+        let table = services().lock().unwrap();
+        if !table
+            .get(&entry.name.to_ascii_lowercase())
+            .is_some_and(|obj| Arc::ptr_eq(obj, entry))
+        {
+            return service_notify::ERROR_SERVICE_MARKED_FOR_DELETE;
+        }
+    }
+    let Some(clean) = sanitize_service_component(&entry.name) else {
+        return ERROR_INVALID_PARAMETER;
+    };
+    let subkey = format!("SYSTEM\\CurrentControlSet\\Services\\{clean}\\{leaf}");
+    let subkey_w = crate::strings::to_wide_z(&subkey);
+    let hklm = 0x8000_0002usize as HANDLE;
+    RegCreateKeyExW(
+        hklm,
+        subkey_w.as_ptr(),
+        0,
+        std::ptr::null_mut(),
+        0,
+        access_mask,
+        std::ptr::null_mut(),
+        out_key,
+        std::ptr::null_mut(),
+    )
+}
+
+pub(crate) fn build_well_known_sid(authority: u8, subs: &[u32]) -> Vec<u8> {
+    build_sid(authority, subs)
+}
+
+pub(crate) unsafe fn read_guest_sid(ptr: *const u8) -> Result<Vec<u8>, u32> {
+    if ptr.is_null() || crate::kernel32::memory::inaccessible(ptr as usize, 8, false).is_some() {
+        return Err(ERROR_INVALID_SID);
+    }
+    let rev = std::ptr::read_unaligned(ptr);
+    let sub_count = std::ptr::read_unaligned(ptr.add(1));
+    if rev != 1 || sub_count > 15 {
+        return Err(ERROR_INVALID_SID);
+    }
+    let len = 8 + 4 * (sub_count as usize);
+    if crate::kernel32::memory::inaccessible(ptr as usize, len, false).is_some() {
+        return Err(ERROR_INVALID_SID);
+    }
+    let mut out = vec![0u8; len];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = std::ptr::read_unaligned(ptr.add(i));
+    }
+    Ok(out)
 }
 
 fn dispatch_service_entries(entries: Vec<(String, usize, bool)>) -> BOOL {
@@ -6510,14 +6820,14 @@ pub use crate::misc::cryptbase::{
 // @exports SystemFunction015 SystemFunction016 SystemFunction017 SystemFunction018 SystemFunction019
 // @exports SystemFunction020 SystemFunction021 SystemFunction022 SystemFunction023 SystemFunction024
 // @exports SystemFunction025 SystemFunction026 SystemFunction027 SystemFunction030 SystemFunction031
-// @exports SystemFunction032 SystemFunction035
+// @exports SystemFunction032 SystemFunction033 SystemFunction035
 pub use crate::misc::cryptsp::{
     SystemFunction010, SystemFunction011, SystemFunction012, SystemFunction013,
     SystemFunction013 as SystemFunction017, SystemFunction013 as SystemFunction019,
     SystemFunction014, SystemFunction015, SystemFunction016, SystemFunction018, SystemFunction020,
     SystemFunction021, SystemFunction022, SystemFunction023, SystemFunction024, SystemFunction025,
     SystemFunction026, SystemFunction027, SystemFunction030, SystemFunction031, SystemFunction032,
-    SystemFunction035,
+    SystemFunction033, SystemFunction035,
 };
 
 /// `RtlGenRandom` alias exported by advapi32.dll as `SystemFunction036`.

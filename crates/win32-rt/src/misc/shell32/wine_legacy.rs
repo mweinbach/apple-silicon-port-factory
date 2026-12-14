@@ -26,6 +26,20 @@ pub(super) fn current_folder(id: i32) -> Option<String> {
 // Rereading the virtual mount map next time is the invalidation guarantee.
 pub unsafe extern "win64" fn SHFlushSFCache() {}
 
+/// `SHELL32.200` (`SHLocalAlloc`), `201` (`SHLocalFree`), `202` (`SHLocalReAlloc`):
+/// Windows 4.0 shell local-heap wrappers (`shellp.h` `MEMMON` macros).
+pub unsafe extern "win64" fn SHLocalAlloc(flags: u32, bytes: usize) -> HANDLE {
+    crate::kernel32::memory::LocalAlloc(flags, bytes)
+}
+
+pub unsafe extern "win64" fn SHLocalFree(mem: HANDLE) -> HANDLE {
+    crate::kernel32::memory::LocalFree(mem)
+}
+
+pub unsafe extern "win64" fn SHLocalReAlloc(mem: HANDLE, bytes: usize, flags: u32) -> HANDLE {
+    crate::kernel32::memory::LocalReAlloc(mem, bytes, flags)
+}
+
 pub(super) unsafe extern "win64" fn InvalidateDriveType(index: i32) -> i32 {
     if !(-1..26).contains(&index) {
         set_last_error(err::ERROR_INVALID_PARAMETER);
@@ -350,6 +364,29 @@ mod tests {
             assert!(window::GetProgmanWindow().is_null());
             assert_eq!(window::DestroyWindow(hwnd), TRUE);
             assert_eq!(RegisterShellHook(hwnd, 1), FALSE);
+        }
+    }
+
+    #[test]
+    fn sh_local_alloc_realloc_free_interop_with_local_heap() {
+        unsafe {
+            const LMEM_ZEROINIT: u32 = 0x0040;
+            const LMEM_MOVEABLE: u32 = 0x0002;
+            let mem = SHLocalAlloc(LMEM_ZEROINIT, 24);
+            assert!(!mem.is_null());
+            assert_eq!(crate::kernel32::memory::LocalSize(mem), 24);
+            assert_eq!(std::slice::from_raw_parts(mem.cast::<u8>(), 24), &[0u8; 24]);
+            mem.cast::<u8>().write_unaligned(0x5a);
+            mem.cast::<u8>().add(23).write_unaligned(0xa5);
+
+            let grown = SHLocalReAlloc(mem, 48, LMEM_ZEROINIT | LMEM_MOVEABLE);
+            assert!(!grown.is_null());
+            assert_eq!(crate::kernel32::memory::LocalSize(grown), 48);
+            assert_eq!(grown.cast::<u8>().read_unaligned(), 0x5a);
+            assert_eq!(grown.cast::<u8>().add(23).read_unaligned(), 0xa5);
+            assert_eq!(grown.cast::<u8>().add(47).read_unaligned(), 0);
+            assert!(SHLocalFree(grown).is_null());
+            assert!(SHLocalFree(null_mut()).is_null());
         }
     }
 }

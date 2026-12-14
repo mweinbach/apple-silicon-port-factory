@@ -32,7 +32,12 @@ fn descendants(root: &Window) -> Vec<usize> {
     order
 }
 
-pub(super) unsafe fn notify(w: &Window, wp: WPARAM, suggested: &mut RECT) {
+pub(super) unsafe fn notify(w: &Window, wp: WPARAM, suggested: &mut RECT) -> bool {
+    // UNAWARE_GDISCALED windows suppress WM_DPICHANGED unless opted in via
+    // user32!#2709 (EnableWindowGDIScaledDpiMessage).
+    if w.dpi_context & 0x4000_0000 != 0 && !w.data().gdi_scaled_dpi_message {
+        return false;
+    }
     let notify_children = (w.dpi_context & 0x7fff_ffff) == 0x22 || w.data().child_dpi_message;
     let list = if notify_children {
         descendants(w)
@@ -52,6 +57,7 @@ pub(super) unsafe fn notify(w: &Window, wp: WPARAM, suggested: &mut RECT) {
             send_message(child, AFTER, 0, 0);
         }
     }
+    true
 }
 
 #[cfg(test)]
@@ -111,6 +117,34 @@ mod tests {
                 ]
             );
             assert_eq!(DestroyWindow(p as HWND), TRUE);
+        }
+    }
+
+    #[test]
+    fn gdi_scaled_dpi_message_opt_in_gates_wm_dpichanged_delivery() {
+        let _guard = crate::user32::TEST_SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let handler = crate::user32::register_typed_host_wndproc(watch);
+            let saved_dpi = crate::user32::misc::SetThreadDpiAwarenessContext(-5);
+            let h = create_virtual_dialog_hwnd("rt_gdi_scaled_dpi", "", 0, handler);
+            crate::user32::misc::SetThreadDpiAwarenessContext(saved_dpi);
+            EVENTS.lock().unwrap().clear();
+            let mut r = RECT::new(0, 0, 200, 100);
+            assert!(!notify(&get(h).unwrap(), 0x00780078, &mut r));
+            assert!(EVENTS.lock().unwrap().is_empty());
+
+            assert_eq!(crate::user32::input::enable_window_gdi_scaled_dpi_message(h as HWND, TRUE), TRUE);
+            assert!(notify(&get(h).unwrap(), 0x00780078, &mut r));
+            assert_eq!(*EVENTS.lock().unwrap(), vec![(h, wm::DPICHANGED)]);
+
+            EVENTS.lock().unwrap().clear();
+            assert_eq!(crate::user32::input::enable_window_gdi_scaled_dpi_message(h as HWND, FALSE), TRUE);
+            assert!(!notify(&get(h).unwrap(), 0x00780078, &mut r));
+            assert!(EVENTS.lock().unwrap().is_empty());
+
+            assert_eq!(DestroyWindow(h as HWND), TRUE);
         }
     }
 }

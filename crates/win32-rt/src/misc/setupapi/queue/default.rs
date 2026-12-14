@@ -165,6 +165,7 @@ pub unsafe extern "win64" fn SetupDefaultQueueCallbackA(
 ) -> u32 {
     decide::<u8>(context, notification, first, second)
 }
+pub use self::SetupDefaultQueueCallbackA as SetupDefaultQueueCallback;
 
 pub unsafe extern "win64" fn SetupDefaultQueueCallbackW(
     context: LPVOID,
@@ -295,6 +296,10 @@ mod tests {
             (
                 "SetupTermDefaultQueueCallback",
                 SetupTermDefaultQueueCallback as *const (),
+            ),
+            (
+                "SetupDefaultQueueCallback",
+                SetupDefaultQueueCallback as *const (),
             ),
             (
                 "SetupDefaultQueueCallbackA",

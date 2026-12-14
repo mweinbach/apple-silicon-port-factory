@@ -633,6 +633,32 @@ fn bink_copy_to_buffer_and_rect_formats() {
                 && rgba[woff + 3] == 0xCC
         );
 
+        // Compare an eight-pixel SIMD prefix plus a scalar tail, an odd
+        // chroma origin, and a short row against the full-frame conversion.
+        for (src_x, width) in [(8usize, 13usize), (9, 13), (12, 7)] {
+            let mut crop = [0x11u8; 16 * 4];
+            assert_eq!(
+                BinkCopyToBufferRect(
+                    hbink,
+                    crop.as_mut_ptr().cast(),
+                    16 * 4,
+                    1,
+                    1,
+                    0,
+                    src_x as u32,
+                    0,
+                    width as u32,
+                    1,
+                    BINKSURFACE32RA,
+                ),
+                0
+            );
+            let mut expected = [0x11u8; 16 * 4];
+            expected[4..4 + width * 4]
+                .copy_from_slice(&rgba[src_x * 4..(src_x + width) * 4]);
+            assert_eq!(crop, expected, "source x={src_x}, width={width}");
+        }
+
         // 3. BINKSURFACE24R (RGB24: [R, G, B])
         let mut rgb24 = vec![0u8; 32 * 16 * 3];
         assert_eq!(

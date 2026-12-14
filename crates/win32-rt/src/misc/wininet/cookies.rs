@@ -24,6 +24,12 @@ use std::sync::Mutex;
 mod privacy;
 pub use privacy::{PrivacyGetZonePreferenceW, PrivacySetZonePreferenceW};
 
+#[path = "cookies_file.rs"]
+mod file;
+pub(super) use file::{
+    export_cookie_file_a, export_cookie_file_w, import_cookie_file_a, import_cookie_file_w,
+};
+
 const INTERNET_COOKIE_THIRD_PARTY: u32 = 0x10;
 const INTERNET_COOKIE_EVALUATE_P3P: u32 = 0x40;
 const INTERNET_COOKIE_HTTPONLY: u32 = 0x2000;

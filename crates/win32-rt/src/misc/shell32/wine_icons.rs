@@ -3747,11 +3747,59 @@ pub unsafe extern "win64" fn DAD_DragLeave() -> BOOL {
     TRUE
 }
 
+/// `SHELL32.177` (`DAD_SetDragImageFromListView`): create a drag image from the
+/// selected (or focused) item of a list-view window via `LVM_GETNEXTITEM` and
+/// `LVM_CREATEDRAGIMAGE`, then install it with `DAD_SetDragImage`.
+///
+/// Prototype cross-checked against Wine/ReactOS `undocshell.h` (`HWND`, by-value `POINT`).
+pub unsafe extern "win64" fn DAD_SetDragImageFromListView(hwnd_lv: HWND, pt_offset: u64) -> BOOL {
+    const LVM_GETNEXTITEM: u32 = 0x100C;
+    const LVNI_FOCUSED: isize = 0x0001;
+    const LVNI_SELECTED: isize = 0x0002;
+    const LVM_CREATEDRAGIMAGE: u32 = 0x1021;
+
+    if hwnd_lv.is_null() || window::IsWindow(hwnd_lv) == FALSE {
+        return FALSE;
+    }
+    let mut item =
+        crate::user32::message::SendMessageW(hwnd_lv, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED);
+    if item < 0 {
+        item = crate::user32::message::SendMessageW(
+            hwnd_lv,
+            LVM_GETNEXTITEM,
+            usize::MAX,
+            LVNI_FOCUSED,
+        );
+    }
+    if item < 0 {
+        return FALSE;
+    }
+    let mut origin = POINT::default();
+    let himl = crate::user32::message::SendMessageW(
+        hwnd_lv,
+        LVM_CREATEDRAGIMAGE,
+        item as usize,
+        (&mut origin as *mut POINT) as isize,
+    ) as *mut c_void;
+    if himl.is_null() {
+        return FALSE;
+    }
+    let requested = unpack_point(pt_offset);
+    let hot = POINT {
+        x: requested.x.wrapping_sub(origin.x),
+        y: requested.y.wrapping_sub(origin.y),
+    };
+    let ok = DAD_SetDragImage(himl, &hot);
+    lists::ImageList_Destroy(himl);
+    ok
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::com::{com_call_add_ref, com_call_qi, com_call_release, IID_IUnknown};
     use crate::misc::shell32;
+    use crate::user32::{LPARAM, LRESULT, WPARAM};
     use std::ptr::null;
 
     fn serial() -> std::sync::MutexGuard<'static, ()> {
@@ -4963,6 +5011,67 @@ mod tests {
             assert!(!lists::ImageList_GetDragImage(null_mut(), null_mut()).is_null());
             lists::ImageList_EndDrag();
             assert_eq!(lists::ImageList_Destroy(list), TRUE);
+        }
+    }
+
+    #[test]
+    fn drag_image_from_listview_queries_item_sets_hotspot_and_destroys_temp_list() {
+        let _guard = serial();
+        unsafe extern "win64" fn lv_proc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            match msg {
+                0x100C => {
+                    if wparam == usize::MAX && lparam == 0x0002 {
+                        2
+                    } else {
+                        -1
+                    }
+                }
+                0x1021 if wparam == 2 => {
+                    if lparam != 0 {
+                        (lparam as *mut POINT).write_unaligned(POINT { x: 10, y: 20 });
+                    }
+                    let icon = builtin_icon(4, 16, 16);
+                    let list = lists::ImageList_Create(16, 16, 0x21, 1, 1);
+                    let _ = lists::ImageList_AddIcon(list, icon.0);
+                    list as LRESULT
+                }
+                _ => crate::user32::defproc::DefWindowProcW(hwnd, msg, wparam, lparam),
+            }
+        }
+        unsafe {
+            assert_eq!(DAD_SetDragImageFromListView(null_mut(), 0), FALSE);
+            assert_eq!(DAD_SetDragImageFromListView(usize::MAX as HWND, 0), FALSE);
+            let proc = crate::user32::register_typed_host_wndproc(lv_proc);
+            let hwnd = window::CreateWindowExW(
+                0,
+                to_wide_z("Static").as_ptr(),
+                null(),
+                ws::POPUP,
+                0,
+                0,
+                64,
+                32,
+                window::HWND_MESSAGE as HWND,
+                0,
+                null_mut(),
+                null_mut(),
+            );
+            assert!(!hwnd.is_null());
+            let _ = window::SetWindowLongPtrW(hwnd, -4, proc as isize);
+            let packed = (15u32 as u64) | ((29u32 as u64) << 32);
+            assert_eq!(DAD_SetDragImageFromListView(hwnd, packed), TRUE);
+            let mut pt = POINT::default();
+            let mut hot = POINT::default();
+            let drag = lists::ImageList_GetDragImage(&mut pt, &mut hot);
+            assert!(!drag.is_null());
+            assert_eq!(hot, POINT { x: 5, y: 9 });
+            assert_eq!(DAD_SetDragImage(usize::MAX as *mut c_void, null()), TRUE);
+            assert_eq!(window::DestroyWindow(hwnd), TRUE);
         }
     }
 }

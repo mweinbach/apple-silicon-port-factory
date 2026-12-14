@@ -47,7 +47,7 @@ fn valid(target: Target) -> bool {
 }
 
 /// Caller already owns the window lock. Do not look up window state here.
-pub(in crate::user32) fn proc_alias(hwnd: usize, target: usize, target_ansi: bool, dialog: bool) -> usize {
+pub(crate) fn proc_alias(hwnd: usize, target: usize, target_ansi: bool, dialog: bool) -> usize {
     static NEXT: AtomicUsize = AtomicUsize::new(FIRST);
     let target = Target {
         proc: target,

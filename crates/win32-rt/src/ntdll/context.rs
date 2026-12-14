@@ -149,6 +149,48 @@ pub unsafe extern "win64" fn RtlWow64GetCpuAreaInfo(
     STATUS_SUCCESS
 }
 
+// Initialize a Win64 CONTEXT for a newly created thread (PHNT ntrtl.h /
+// ReactOS sdk/lib/rtl/amd64/stubs.c). Zeroes the 0x4D0-byte legacy CONTEXT
+// and populates user-mode segments, default MXCSR/x87 CW, EFlags, Rcx, Rsp
+// and Rip without modifying any remote process state.
+pub unsafe extern "win64" fn RtlInitializeContext(
+    _process_handle: crate::types::HANDLE,
+    thread_context: *mut u8,
+    thread_start_param: LPVOID,
+    thread_start_address: LPVOID,
+    stack_base: LPVOID,
+) {
+    const CONTEXT_SIZE: usize = 0x4D0;
+    const CONTEXT_INIT_FLAGS: u32 = 0x0010_0007; // CONTEXT_AMD64 | CONTROL | INTEGER | SEGMENTS
+    if thread_context.is_null() || inaccessible(thread_context as usize, CONTEXT_SIZE, true).is_some()
+    {
+        return;
+    }
+    let mut ctx = [0u8; CONTEXT_SIZE];
+    ctx[0x30..0x34].copy_from_slice(&CONTEXT_INIT_FLAGS.to_le_bytes());
+    ctx[0x34..0x38].copy_from_slice(&0x1F80u32.to_le_bytes()); // MxCsr
+    ctx[0x38..0x3A].copy_from_slice(&0x0033u16.to_le_bytes()); // SegCs
+    ctx[0x3A..0x3C].copy_from_slice(&0x002Bu16.to_le_bytes()); // SegDs
+    ctx[0x3C..0x3E].copy_from_slice(&0x002Bu16.to_le_bytes()); // SegEs
+    ctx[0x3E..0x40].copy_from_slice(&0x0053u16.to_le_bytes()); // SegFs
+    ctx[0x40..0x42].copy_from_slice(&0x002Bu16.to_le_bytes()); // SegGs
+    ctx[0x42..0x44].copy_from_slice(&0x002Bu16.to_le_bytes()); // SegSs
+    ctx[0x44..0x48].copy_from_slice(&0x0202u32.to_le_bytes()); // EFlags
+    ctx[0x80..0x88].copy_from_slice(&(thread_start_param as u64).to_le_bytes()); // Rcx
+    let rsp = if stack_base.is_null() {
+        0u64
+    } else {
+        ((stack_base as u64) & !0xFu64).wrapping_sub(8)
+    };
+    ctx[0x98..0xA0].copy_from_slice(&rsp.to_le_bytes()); // Rsp
+    ctx[0xF8..0x100].copy_from_slice(&(thread_start_address as u64).to_le_bytes()); // Rip
+    // Default XMM_SAVE_AREA32 control state (ControlWord=0x027F, MxCsr=0x1F80, MxCsr_Mask=0xFFFF).
+    ctx[0x100..0x102].copy_from_slice(&0x027Fu16.to_le_bytes());
+    ctx[0x118..0x11C].copy_from_slice(&0x1F80u32.to_le_bytes());
+    ctx[0x11C..0x120].copy_from_slice(&0xFFFFu32.to_le_bytes());
+    let _ = crate::kernel32::memory::write_guest_io_bytes(thread_context, &ctx);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -531,6 +573,40 @@ mod tests {
             );
             assert_eq!(info[32..36], X64.to_le_bytes());
             assert_eq!(info[36..38], 0x8664u16.to_le_bytes());
+        }
+    }
+
+    #[test]
+    fn initialize_context_sets_win64_entry_registers_and_segments() {
+        unsafe {
+            let _: unsafe extern "win64" fn(
+                crate::types::HANDLE,
+                *mut u8,
+                LPVOID,
+                LPVOID,
+                LPVOID,
+            ) = RtlInitializeContext;
+            let mut raw = [0xAAu8; 0x4D0 + 2];
+            let odd = raw.as_mut_ptr().add(1);
+            RtlInitializeContext(
+                null_mut(),
+                odd,
+                0x1122_3344usize as LPVOID,
+                0x5566_7788usize as LPVOID,
+                0x0010_0008usize as LPVOID,
+            );
+            assert_eq!(raw[0], 0xAA);
+            assert_eq!(raw[0x4D1], 0xAA);
+            assert_eq!(odd.add(0x30).cast::<u32>().read_unaligned(), 0x0010_0007);
+            assert_eq!(odd.add(0x34).cast::<u32>().read_unaligned(), 0x1F80);
+            assert_eq!(odd.add(0x38).cast::<u16>().read_unaligned(), 0x0033);
+            assert_eq!(odd.add(0x42).cast::<u16>().read_unaligned(), 0x002B);
+            assert_eq!(odd.add(0x44).cast::<u32>().read_unaligned(), 0x0202);
+            assert_eq!(odd.add(0x80).cast::<u64>().read_unaligned(), 0x1122_3344);
+            assert_eq!(odd.add(0x98).cast::<u64>().read_unaligned(), 0x000F_FFF8);
+            assert_eq!(odd.add(0xF8).cast::<u64>().read_unaligned(), 0x5566_7788);
+            // Null pointer is safely ignored.
+            RtlInitializeContext(null_mut(), null_mut(), null_mut(), null_mut(), null_mut());
         }
     }
 }

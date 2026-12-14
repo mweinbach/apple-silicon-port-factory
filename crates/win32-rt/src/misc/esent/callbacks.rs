@@ -32,7 +32,7 @@ pub(super) struct Callbacks {
     locals: BTreeMap<(u32, usize), (usize, usize)>,
 }
 
-fn valid_callback(callback: usize) -> bool {
+pub(super) fn valid_callback(callback: usize) -> bool {
     callback != 0
         && !crate::is_unregistered_host_text(callback)
         && valid_bytes(callback as *const c_void, 1, false)

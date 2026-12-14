@@ -14,6 +14,10 @@ mod avidec;
 pub(crate) mod clock;
 pub(crate) mod filters;
 pub(crate) mod graph;
+mod proxy;
+
+pub use proxy::GetProxyDllInfo;
+// @exports GetProxyDllInfo
 
 use abi::*;
 use allocator::create_memory_allocator;
@@ -450,6 +454,9 @@ pub unsafe extern "win64" fn DllGetClassObject(
     let Some(iid) = read_guid(riid as *const Guid) else {
         return E_INVALIDARG;
     };
+    if clsid == proxy::CLSID {
+        return proxy::class_object(rclsid, riid, ppv);
+    }
     let Some(kind) = classify_clsid(&clsid) else {
         return CLASS_E_CLASSNOTAVAILABLE;
     };

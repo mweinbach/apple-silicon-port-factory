@@ -524,10 +524,10 @@ impl Bar {
 
     unsafe fn measure(owner: usize, menu: usize, origin: RECT, rtl: bool) -> Option<Self> {
         let _active = Measuring::enter(menu)?;
-        let items = registry().menus.get(&menu)?.items.clone();
+        let (items, menu_rtl) = registry().menus.get(&menu).map(|m| (m.items.clone(), m.rtl))?;
         let dc = MeasurementDc(gdi::CreateCompatibleDC(0));
         let dc = MenuDc::new(dc.0, 0, items.iter().any(|i| i.state & DEFAULT != 0))?;
-        Self::calculate(owner, items, origin, &dc, rtl)
+        Self::calculate(owner, items, origin, &dc, rtl || menu_rtl)
     }
 
     unsafe fn attached(owner: usize, menu: usize) -> Option<Self> {
@@ -804,14 +804,14 @@ pub unsafe extern "win64" fn DrawMenuBarTemp(
     let Some(_active) = Measuring::enter(menu) else {
         return 0;
     };
-    let Some(items) = registry().menus.get(&menu).map(|m| m.items.clone()) else {
+    let Some((items, menu_rtl)) = registry().menus.get(&menu).map(|m| (m.items.clone(), m.rtl)) else {
         set_error(INVALID_MENU_HANDLE);
         return 0;
     };
     let Some(dc) = MenuDc::new(dc, font, items.iter().any(|i| i.state & DEFAULT != 0)) else {
         return 0;
     };
-    let rtl = window::get(hwnd as usize).is_some_and(|w| w.data().exstyle & 0x0040_0000 != 0);
+    let rtl = menu_rtl || window::get(hwnd as usize).is_some_and(|w| w.data().exstyle & 0x0040_0000 != 0);
     let Some(bar) = Bar::calculate(hwnd as usize, items, origin, &dc, rtl) else {
         return 0;
     };

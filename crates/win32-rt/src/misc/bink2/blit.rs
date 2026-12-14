@@ -451,9 +451,8 @@ pub(crate) unsafe fn copy_to_buffer_rect(
                 std::ptr::null()
             };
 
-            let mut col_start = 0usize;
             #[cfg(target_arch = "aarch64")]
-            {
+            let col_start = {
                 let is_32bit_fmt = matches!(
                     fmt,
                     BINKSURFACE32 | BINKSURFACE32R | BINKSURFACE32A | BINKSURFACE32RA
@@ -474,10 +473,14 @@ pub(crate) unsafe fn copy_to_buffer_rect(
                             &coeffs, y_row, cr_row, cb_row, a_row, dst_row, sx0, simd_px, is_rgba,
                             use_alpha,
                         );
-                        col_start = simd_px;
                     }
+                    simd_px
+                } else {
+                    0usize
                 }
-            }
+            };
+            #[cfg(not(target_arch = "aarch64"))]
+            let col_start = 0usize;
 
             for col in col_start..copy_w {
                 let sx = (srcx as usize) + col;

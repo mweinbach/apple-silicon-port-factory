@@ -13,6 +13,23 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::{Mutex, OnceLock};
 
 pub(super) mod wire;
+mod offline;
+// @exports DnsAllocateRecord DnsCopyStringEx DnsCreateReverseNameStringForIpAddress
+// @exports DnsCreateStandardDnsNameCopy DnsCreateStringCopy DnsGetBufferLengthForStringCopy
+// @exports DnsIsAMailboxType DnsIsStatusRcode DnsIsStringCountValidForTextType
+// @exports DnsMapRcodeToStatus DnsNameCompareEx_A DnsNameCompareEx_UTF8 DnsNameCompareEx_W
+// @exports DnsNameCopy DnsNameCopyAllocate DnsRecordStringForType DnsRecordStringForWritableType
+// @exports DnsRecordTypeForName DnsStatusString DnsStringCopyAllocateEx
+// @exports DnsWriteReverseNameStringForIpAddress
+pub use offline::{
+    DnsAllocateRecord, DnsCopyStringEx, DnsCreateReverseNameStringForIpAddress,
+    DnsCreateStandardDnsNameCopy, DnsCreateStringCopy, DnsGetBufferLengthForStringCopy,
+    DnsIsAMailboxType, DnsIsStatusRcode, DnsIsStringCountValidForTextType, DnsMapRcodeToStatus,
+    DnsNameCompareEx_A, DnsNameCompareEx_UTF8, DnsNameCompareEx_W, DnsNameCopy,
+    DnsNameCopyAllocate, DnsRecordStringForType, DnsRecordStringForWritableType,
+    DnsRecordTypeForName, DnsStatusString, DnsStringCopyAllocateEx,
+    DnsWriteReverseNameStringForIpAddress,
+};
 
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[];

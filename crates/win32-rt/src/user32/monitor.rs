@@ -168,6 +168,11 @@ fn window_monitor(hwnd: usize, flags: u32) -> Option<Monitor> {
     let r = match window::get(hwnd) {
         Some(w) => {
             let d = w.data();
+            if let Some(inherited) = d.inherited_monitor {
+                if let Some((_, m)) = monitor_of(inherited) {
+                    return Some(m);
+                }
+            }
             if d.minimized {
                 d.normal
             } else {
@@ -183,6 +188,37 @@ fn window_monitor(hwnd: usize, flags: u32) -> Option<Monitor> {
         }
     };
     from_rect(&r, flags)
+}
+
+/// Associates `hwnd` with `hwnd_inherit`'s monitor (or resets to owner/geometric
+/// resolution when `hwnd_inherit` is null). Backed by `WinData::inherited_monitor`
+/// and observed directly by `MonitorFromWindow` and monitor DPI/rect helpers.
+pub(crate) unsafe fn inherit_window_monitor(hwnd: HWND, hwnd_inherit: HWND) -> BOOL {
+    let Some(w) = window::get(hwnd as usize) else {
+        set_error(e::INVALID_WINDOW_HANDLE);
+        return FALSE;
+    };
+    if hwnd_inherit.is_null() {
+        let owner = {
+            let d = w.data();
+            if d.owner != 0 { d.owner } else { d.parent }
+        };
+        let mon = if owner != 0 && window::exists(owner) {
+            let h = MonitorFromWindow(owner as HWND, MONITOR_DEFAULTTONEAREST);
+            (h != 0).then_some(h)
+        } else {
+            None
+        };
+        w.data().inherited_monitor = mon;
+        return TRUE;
+    }
+    if !window::exists(hwnd_inherit as usize) {
+        set_error(e::INVALID_WINDOW_HANDLE);
+        return FALSE;
+    }
+    let mon = MonitorFromWindow(hwnd_inherit, MONITOR_DEFAULTTONEAREST);
+    w.data().inherited_monitor = (mon != 0).then_some(mon);
+    TRUE
 }
 
 pub fn work_area_for_window(hwnd: usize) -> RECT {
@@ -1592,6 +1628,41 @@ mod tests {
             let pt_near_right = ((1200i32 as u32 as u64) << 32) | (2500i32 as u32 as u64);
             assert_eq!(MonitorFromPoint(pt_near_right, MONITOR_DEFAULTTONEAREST), h_right);
             assert_eq!(MonitorFromPoint(pt_near_right, 0), 0);
+
+            // InheritWindowMonitor overrides MonitorFromWindow across monitors and clears on NULL or move.
+            let cls = crate::strings::to_wide_z("STATIC");
+            let w_left = window::CreateWindowExW(
+                0, cls.as_ptr(), std::ptr::null(), ws::POPUP,
+                50, 50, 100, 80, std::ptr::null_mut(), 0, std::ptr::null_mut(), std::ptr::null_mut(),
+            );
+            let w_right = window::CreateWindowExW(
+                0, cls.as_ptr(), std::ptr::null(), ws::POPUP,
+                2100, 50, 100, 80, std::ptr::null_mut(), 0, std::ptr::null_mut(), std::ptr::null_mut(),
+            );
+            assert!(!w_left.is_null() && !w_right.is_null());
+            assert_eq!(MonitorFromWindow(w_left, MONITOR_DEFAULTTONEAREST), h_left);
+            assert_eq!(MonitorFromWindow(w_right, MONITOR_DEFAULTTONEAREST), h_right);
+            assert_eq!(inherit_window_monitor(w_left, w_right), TRUE);
+            assert_eq!(MonitorFromWindow(w_left, MONITOR_DEFAULTTONEAREST), h_right);
+            assert_eq!(inherit_window_monitor(w_left, std::ptr::null_mut()), TRUE);
+            assert_eq!(MonitorFromWindow(w_left, MONITOR_DEFAULTTONEAREST), h_left);
+            assert_eq!(inherit_window_monitor(w_left, w_right), TRUE);
+            assert_eq!(MonitorFromWindow(w_left, MONITOR_DEFAULTTONEAREST), h_right);
+            assert_eq!(
+                window::SetWindowPos(
+                    w_left,
+                    std::ptr::null_mut(),
+                    60,
+                    60,
+                    0,
+                    0,
+                    window::SWP_NOSIZE | window::SWP_NOZORDER | window::SWP_NOACTIVATE,
+                ),
+                TRUE
+            );
+            assert_eq!(MonitorFromWindow(w_left, MONITOR_DEFAULTTONEAREST), h_left);
+            assert_eq!(window::DestroyWindow(w_left), TRUE);
+            assert_eq!(window::DestroyWindow(w_right), TRUE);
         });
     }
 

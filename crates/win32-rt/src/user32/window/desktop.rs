@@ -23,6 +23,8 @@ pub(super) struct Shell {
     setting_shell: bool,
     listeners: Vec<usize>,
     hook_message: u32,
+    ghost_to_hung: HashMap<usize, usize>,
+    hung_to_ghost: HashMap<usize, usize>,
 }
 
 impl Shell {
@@ -37,6 +39,12 @@ impl Shell {
             if *slot == hwnd {
                 *slot = 0;
             }
+        }
+        if let Some(hung) = self.ghost_to_hung.remove(&hwnd) {
+            self.hung_to_ghost.remove(&hung);
+        }
+        if let Some(ghost) = self.hung_to_ghost.remove(&hwnd) {
+            self.ghost_to_hung.remove(&ghost);
         }
     }
 }
@@ -331,4 +339,147 @@ pub unsafe extern "win64" fn PaintDesktop(hdc: usize) -> BOOL {
         return FALSE;
     }
     misc::paint_wallpaper(hdc, client)
+}
+
+// user32.spec #2005 (NONAME), NtUserSetChildWindowNoActivate.
+// Marks a WS_CHILD window so guest WM_MOUSEACTIVATE returns MA_NOACTIVATE
+// instead of activating the parent/top-level window.
+pub(crate) unsafe extern "win64" fn set_child_window_no_activate(hwnd: HWND) -> BOOL {
+    let Some(w) = require(hwnd as usize) else {
+        return FALSE;
+    };
+    let mut d = w.data();
+    if d.style & ws::CHILD == 0 {
+        set_error(e::INVALID_PARAMETER);
+        return FALSE;
+    }
+    d.child_no_activate = true;
+    TRUE
+}
+
+// Shared ghost <-> hung window pairing (NtUserRegisterGhostWindow,
+// NtUserHungWindowFromGhostWindow, NtUserGhostWindowFromHungWindow).
+// Cleaned up automatically in Shell::forget when either window is destroyed.
+pub(crate) unsafe fn register_ghost_window(ghost: HWND, hung: HWND) -> BOOL {
+    let (g, h) = (ghost as usize, hung as usize);
+    let mut t = table().write().unwrap();
+    if !t.map.contains_key(&g) || !t.map.contains_key(&h) {
+        set_error(e::INVALID_WINDOW_HANDLE);
+        return FALSE;
+    }
+    if g == h {
+        set_error(e::INVALID_PARAMETER);
+        return FALSE;
+    }
+    if misc::is_process_windows_ghosting_disabled() {
+        set_error(ACCESS_DENIED);
+        return FALSE;
+    }
+    if let Some(prev_h) = t.desktop.ghost_to_hung.remove(&g) {
+        t.desktop.hung_to_ghost.remove(&prev_h);
+    }
+    if let Some(prev_g) = t.desktop.hung_to_ghost.remove(&h) {
+        t.desktop.ghost_to_hung.remove(&prev_g);
+    }
+    t.desktop.ghost_to_hung.insert(g, h);
+    t.desktop.hung_to_ghost.insert(h, g);
+    TRUE
+}
+
+pub(crate) unsafe fn hung_window_from_ghost(ghost: HWND) -> HWND {
+    let g = ghost as usize;
+    let t = table().read().unwrap();
+    if !t.map.contains_key(&g) {
+        set_error(e::INVALID_WINDOW_HANDLE);
+        return std::ptr::null_mut();
+    }
+    t.desktop.ghost_to_hung.get(&g).copied().unwrap_or(0) as HWND
+}
+
+pub(crate) unsafe fn ghost_window_from_hung(hung: HWND) -> HWND {
+    let h = hung as usize;
+    let t = table().read().unwrap();
+    if !t.map.contains_key(&h) {
+        set_error(e::INVALID_WINDOW_HANDLE);
+        return std::ptr::null_mut();
+    }
+    t.desktop.hung_to_ghost.get(&h).copied().unwrap_or(0) as HWND
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ptr::{null, null_mut};
+
+    #[test]
+    fn child_window_no_activate_validates_child_and_suppresses_mouseactivate() {
+        let _guard = crate::user32::TEST_SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            assert_eq!(set_child_window_no_activate(null_mut()), FALSE);
+            assert_eq!(crate::teb::last_error(), e::INVALID_WINDOW_HANDLE);
+
+            let class = [83u16, 84, 65, 84, 73, 67, 0];
+            let parent = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                null(),
+                ws::POPUP,
+                0,
+                0,
+                120,
+                80,
+                null_mut(),
+                0,
+                null_mut(),
+                null_mut(),
+            );
+            let child = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                null(),
+                ws::CHILD,
+                4,
+                4,
+                40,
+                20,
+                parent,
+                0,
+                null_mut(),
+                null_mut(),
+            );
+            let grandchild = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                null(),
+                ws::CHILD,
+                2,
+                2,
+                10,
+                10,
+                child,
+                0,
+                null_mut(),
+                null_mut(),
+            );
+            assert!(!parent.is_null() && !child.is_null() && !grandchild.is_null());
+
+            // Top-level windows are rejected.
+            assert_eq!(set_child_window_no_activate(parent), FALSE);
+            assert_eq!(crate::teb::last_error(), e::INVALID_PARAMETER);
+            assert_eq!(send_message(child as usize, wm::MOUSEACTIVATE, parent as usize, 1), 1);
+
+            assert_eq!(set_child_window_no_activate(child), TRUE);
+            assert!(is_child_no_activate(child as usize));
+            assert!(is_child_no_activate(grandchild as usize));
+            assert!(!is_child_no_activate(parent as usize));
+            assert_eq!(send_message(child as usize, wm::MOUSEACTIVATE, parent as usize, 1), 3);
+            assert_eq!(send_message(grandchild as usize, wm::MOUSEACTIVATE, parent as usize, 1), 3);
+
+            assert_eq!(DestroyWindow(parent), TRUE);
+            assert_eq!(set_child_window_no_activate(child), FALSE);
+            assert_eq!(crate::teb::last_error(), e::INVALID_WINDOW_HANDLE);
+        }
+    }
 }

@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::misc::gdi32 as gdi;
-use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicBool, AtomicU32};
 
 // user32/lstr.c: a variable-width code page cannot be applied to a
 // Unicode string with these legacy entry points. Preserve last error.
@@ -82,11 +82,19 @@ pub unsafe extern "win64" fn LoadLocalFonts() {
     }
 }
 
+static GHOSTING_DISABLED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn disable_process_windows_ghosting() {
+    GHOSTING_DISABLED.store(true, Ordering::Release);
+}
+
+pub(crate) fn is_process_windows_ghosting_disabled() -> bool {
+    GHOSTING_DISABLED.load(Ordering::Acquire)
+}
+
 pub unsafe extern "win64" fn DisableProcessWindowsGhosting() {
-    // This guest has no separate ghost window manager. The original HWND
-    // remains the only owner of its surface even if its queue hangs.
-    // IsHungAppWindow must continue to report pump starvation.
-    log::trace!("DisableProcessWindowsGhosting: guest window replacement disabled");
+    disable_process_windows_ghosting();
+    log::trace!("DisableProcessWindowsGhosting: guest window ghosting disabled");
 }
 
 static DEBUG_LEVEL: AtomicU32 = AtomicU32::new(0);
@@ -102,9 +110,212 @@ pub(super) fn report_error(code: u32, kind: u32) {
     }
 }
 
+// Windows NT / ReactOS USER32 MBToWCSEx & WCSToMBEx: code-page string
+// conversion helpers with optional LMEM_FIXED (process heap) allocation.
+pub unsafe extern "win64" fn MBToWCSEx(
+    code_page: u16,
+    src: LPCSTR,
+    src_len: i32,
+    dst: *mut LPWSTR,
+    dst_len: i32,
+    allocate: BOOL,
+) -> i32 {
+    if src.is_null() || dst.is_null() {
+        set_error(e::INVALID_PARAMETER);
+        return 0;
+    }
+    if !guest::valid(dst as usize, std::mem::size_of::<LPWSTR>(), allocate != FALSE) {
+        set_error(e::NOACCESS);
+        return 0;
+    }
+    if src_len == 0 {
+        return 0;
+    }
+    let in_len = if src_len < 0 { -1 } else { src_len };
+    let cp = u32::from(code_page);
+    if allocate != FALSE {
+        let needed = crate::kernel32::string::MultiByteToWideChar(
+            cp,
+            0,
+            src,
+            in_len,
+            std::ptr::null_mut(),
+            0,
+        );
+        if needed <= 0 {
+            return 0;
+        }
+        let alloc_units = if in_len < 0 {
+            needed as usize
+        } else {
+            (needed as usize).saturating_add(1)
+        };
+        let Some(bytes) = alloc_units.checked_mul(2) else {
+            set_error(err::ERROR_NOT_ENOUGH_MEMORY);
+            return 0;
+        };
+        let mem = crate::kernel32::memory::LocalAlloc(0, bytes) as LPWSTR;
+        if mem.is_null() {
+            return 0;
+        }
+        let written = crate::kernel32::string::MultiByteToWideChar(
+            cp,
+            0,
+            src,
+            in_len,
+            mem,
+            alloc_units as i32,
+        );
+        if written <= 0 {
+            crate::kernel32::memory::LocalFree(mem.cast());
+            return 0;
+        }
+        if in_len > 0 {
+            mem.add(written as usize).write_unaligned(0);
+        }
+        dst.write_unaligned(mem);
+        written
+    } else {
+        if dst_len < 0 {
+            set_error(e::INVALID_PARAMETER);
+            return 0;
+        }
+        if dst_len == 0 {
+            return crate::kernel32::string::MultiByteToWideChar(
+                cp,
+                0,
+                src,
+                in_len,
+                std::ptr::null_mut(),
+                0,
+            );
+        }
+        let out_buf = dst.read_unaligned();
+        if out_buf.is_null() {
+            set_error(e::INVALID_PARAMETER);
+            return 0;
+        }
+        let Some(out_bytes) = (dst_len as usize).checked_mul(2) else {
+            set_error(e::INVALID_PARAMETER);
+            return 0;
+        };
+        if !guest::valid(out_buf as usize, out_bytes, true) {
+            set_error(e::NOACCESS);
+            return 0;
+        }
+        crate::kernel32::string::MultiByteToWideChar(cp, 0, src, in_len, out_buf, dst_len)
+    }
+}
+
+pub unsafe extern "win64" fn WCSToMBEx(
+    code_page: u16,
+    src: LPCWSTR,
+    src_len: i32,
+    dst: *mut LPSTR,
+    dst_len: i32,
+    allocate: BOOL,
+) -> i32 {
+    if src.is_null() || dst.is_null() {
+        set_error(e::INVALID_PARAMETER);
+        return 0;
+    }
+    if !guest::valid(dst as usize, std::mem::size_of::<LPSTR>(), allocate != FALSE) {
+        set_error(e::NOACCESS);
+        return 0;
+    }
+    if src_len == 0 {
+        return 0;
+    }
+    let in_len = if src_len < 0 { -1 } else { src_len };
+    let cp = u32::from(code_page);
+    if allocate != FALSE {
+        let needed = crate::kernel32::string::WideCharToMultiByte(
+            cp,
+            0,
+            src,
+            in_len,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+        );
+        if needed <= 0 {
+            return 0;
+        }
+        let alloc_bytes = if in_len < 0 {
+            needed as usize
+        } else {
+            (needed as usize).saturating_add(1)
+        };
+        let mem = crate::kernel32::memory::LocalAlloc(0, alloc_bytes) as LPSTR;
+        if mem.is_null() {
+            return 0;
+        }
+        let written = crate::kernel32::string::WideCharToMultiByte(
+            cp,
+            0,
+            src,
+            in_len,
+            mem,
+            alloc_bytes as i32,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+        );
+        if written <= 0 {
+            crate::kernel32::memory::LocalFree(mem.cast());
+            return 0;
+        }
+        if in_len > 0 {
+            mem.add(written as usize).write(0);
+        }
+        dst.write_unaligned(mem);
+        written
+    } else {
+        if dst_len < 0 {
+            set_error(e::INVALID_PARAMETER);
+            return 0;
+        }
+        if dst_len == 0 {
+            return crate::kernel32::string::WideCharToMultiByte(
+                cp,
+                0,
+                src,
+                in_len,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+            );
+        }
+        let out_buf = dst.read_unaligned();
+        if out_buf.is_null() {
+            set_error(e::INVALID_PARAMETER);
+            return 0;
+        }
+        if !guest::valid(out_buf as usize, dst_len as usize, true) {
+            set_error(e::NOACCESS);
+            return 0;
+        }
+        crate::kernel32::string::WideCharToMultiByte(
+            cp,
+            0,
+            src,
+            in_len,
+            out_buf,
+            dst_len,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+        )
+    }
+}
+
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+
+    pub(crate) fn set_process_windows_ghosting_disabled_for_test(disabled: bool) {
+        GHOSTING_DISABLED.store(disabled, Ordering::Release);
+    }
     #[test]
     fn code_page_unicode_queries_and_desktop_process_contract() {
         unsafe {
@@ -192,6 +403,56 @@ mod tests {
             assert_eq!(gdi::GetObjectType(b1), 2);
             assert_eq!(gdi::DeleteObject(b0), TRUE);
             assert_eq!(gdi::DeleteObject(b1), TRUE);
+        }
+    }
+
+    #[test]
+    fn mb_and_wcs_ex_convert_in_place_and_allocate_unaligned_slots() {
+        unsafe {
+            assert_eq!(MBToWCSEx(65001, std::ptr::null(), -1, std::ptr::null_mut(), 0, FALSE), 0);
+            assert_eq!(crate::teb::last_error(), e::INVALID_PARAMETER);
+            assert_eq!(WCSToMBEx(65001, std::ptr::null(), -1, std::ptr::null_mut(), 0, FALSE), 0);
+            assert_eq!(crate::teb::last_error(), e::INVALID_PARAMETER);
+
+            let utf8 = b"Hi\xC3\xA9\0";
+            let mut slot_bytes = [0xa5u8; 10];
+            let unaligned_wptr = slot_bytes.as_mut_ptr().add(1).cast::<LPWSTR>();
+            let n = MBToWCSEx(65001, utf8.as_ptr(), -1, unaligned_wptr, 0, TRUE);
+            assert_eq!(n, 4); // 'H', 'i', U+00E9, NUL
+            assert_eq!((slot_bytes[0], slot_bytes[9]), (0xa5, 0xa5));
+            let wptr = unaligned_wptr.read_unaligned();
+            assert!(!wptr.is_null());
+            assert_eq!(
+                [
+                    wptr.read_unaligned(),
+                    wptr.add(1).read_unaligned(),
+                    wptr.add(2).read_unaligned(),
+                    wptr.add(3).read_unaligned(),
+                ],
+                [b'H' as u16, b'i' as u16, 0x00e9, 0]
+            );
+
+            // Caller-provided buffer conversion via WCSToMBEx (non-allocating).
+            let mut mb_buf = [0u8; 8];
+            let mut mb_ptr = mb_buf.as_mut_ptr();
+            let mb_need = WCSToMBEx(65001, wptr, 3, &mut mb_ptr, 0, FALSE);
+            assert_eq!(mb_need, 4);
+            let mb_written = WCSToMBEx(65001, wptr, 3, &mut mb_ptr, 8, FALSE);
+            assert_eq!(mb_written, 4);
+            assert_eq!(&mb_buf[..4], b"Hi\xC3\xA9");
+
+            // Allocating WCSToMBEx with explicit length NUL-terminates the heap buffer.
+            let mut out_slot = [0x5au8; 10];
+            let unaligned_aptr = out_slot.as_mut_ptr().add(1).cast::<LPSTR>();
+            let alloc_n = WCSToMBEx(65001, wptr, 3, unaligned_aptr, 0, TRUE);
+            assert_eq!(alloc_n, 4);
+            let aptr = unaligned_aptr.read_unaligned();
+            assert!(!aptr.is_null());
+            assert_eq!(std::slice::from_raw_parts(aptr, 5), b"Hi\xC3\xA9\0");
+            assert_eq!((out_slot[0], out_slot[9]), (0x5a, 0x5a));
+
+            assert!(crate::kernel32::memory::LocalFree(aptr.cast()).is_null());
+            assert!(crate::kernel32::memory::LocalFree(wptr.cast()).is_null());
         }
     }
 }

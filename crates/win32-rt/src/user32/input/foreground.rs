@@ -3,13 +3,36 @@
 use super::*;
 
 static LOCKED: AtomicBool = AtomicBool::new(false);
+static ALLOWED_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+const ASFW_ANY: u32 = u32::MAX;
 
 pub(super) fn user_action() {
     LOCKED.store(false, Ordering::Release);
 }
 
 pub(super) fn permits(target: usize) -> bool {
-    !LOCKED.load(Ordering::Acquire) || ACTIVE.load(Ordering::Acquire) == target
+    if !LOCKED.load(Ordering::Acquire) || ACTIVE.load(Ordering::Acquire) == target {
+        return true;
+    }
+    let allowed = ALLOWED_PID.load(Ordering::Acquire);
+    allowed == ASFW_ANY || allowed == std::process::id()
+}
+
+pub(crate) unsafe fn allow_set_foreground_window(pid: u32) -> BOOL {
+    let self_pid = std::process::id();
+    if pid != ASFW_ANY && pid != self_pid {
+        set_error(e::INVALID_PARAMETER);
+        return FALSE;
+    }
+    if LOCKED.load(Ordering::Acquire) && GetForegroundWindow().is_null() {
+        set_error(err::ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
+    ALLOWED_PID.store(pid, Ordering::Release);
+    if pid == ASFW_ANY {
+        LOCKED.store(false, Ordering::Release);
+    }
+    TRUE
 }
 
 pub unsafe extern "win64" fn LockSetForegroundWindow(code: u32) -> BOOL {
@@ -20,6 +43,7 @@ pub unsafe extern "win64" fn LockSetForegroundWindow(code: u32) -> BOOL {
                 return FALSE;
             }
             LOCKED.store(true, Ordering::Release);
+            ALLOWED_PID.store(0, Ordering::Release);
         }
         2 => {
             if !LOCKED.swap(false, Ordering::AcqRel) {
@@ -67,7 +91,7 @@ mod tests {
             ACTIVE.store(old, Ordering::Release);
             APP_ACTIVE.store(was_active, Ordering::Release);
             crate::teb::set_last_error(0xcafe_cafe);
-            let pid = crate::kernel32::process::GetCurrentProcessId();
+            let pid = std::process::id();
             assert_eq!(SetProcessLaunchForegroundPolicy(pid, 4), FALSE);
             assert_eq!(crate::teb::last_error(), err::ERROR_ACCESS_DENIED);
         }

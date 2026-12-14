@@ -26,6 +26,7 @@ pub use accounts::membership::{
     NetLocalGroupAddMember, NetLocalGroupAddMembers, NetLocalGroupDelMember,
     NetLocalGroupDelMembers, NetLocalGroupSetMembers,
 };
+pub(super) mod aliases;
 mod config;
 // @exports NetServerSetInfo NetWkstaSetInfo NetWkstaUserSetInfo
 pub use config::{NetServerSetInfo, NetWkstaSetInfo, NetWkstaUserSetInfo};
@@ -41,10 +42,38 @@ pub use directory::{
     DsGetDcNextW as DsGetDcNext, DsGetDcOpenA, DsGetDcOpenW, DsGetSiteNameA, DsGetSiteNameW,
     I_BrowserQueryEmulatedDomains, I_BrowserResetNetlogonState, I_BrowserSetNetlogonState,
 };
+mod forest_trust;
+// @exports DsMergeForestTrustInformationW
+pub use forest_trust::DsMergeForestTrustInformationW;
+pub(super) mod helpers;
+// @exports I_NetListTraverse NetpCopyStringToBuffer NetpPackString NetpNtStatusToApiStatus NetpApiStatusToNtStatus
+// @exports NetpLocalTimeZoneOffset NetpGetDomainName NetpAllocConfigName NetpStringToNetBiosName
+pub use helpers::{
+    NetpAllocConfigName, NetpApiStatusToNtStatus, NetpCopyStringToBuffer, NetpGetDomainName,
+    NetpLocalTimeZoneOffset, NetpNtStatusToApiStatus, NetpPackString, NetpStringToNetBiosName,
+    NetpwListTraverse as I_NetListTraverse,
+};
 mod paths;
 mod names;
 // @exports NetpwNameCanonicalize I_NetNameCanonicalize
 pub use names::{I_NetNameCanonicalize, NetpwNameCanonicalize};
+mod netconfig;
+// @exports NetConfigGet NetConfigGetAll NetConfigSet
+// @exports NetMessageNameAdd NetMessageNameDel NetMessageNameEnum NetMessageNameGetInfo
+// @exports NetServiceEnum NetServiceGetInfo
+pub use netconfig::{
+    NetConfigGet, NetConfigGetAll, NetConfigSet, NetMessageNameAdd, NetMessageNameDel,
+    NetMessageNameEnum, NetMessageNameGetInfo, NetServiceEnum, NetServiceGetInfo,
+};
+mod replstate;
+// @exports NetReplGetInfo NetReplSetInfo NetReplExportDirAdd NetReplExportDirDel NetReplExportDirEnum NetReplExportDirGetInfo NetReplExportDirSetInfo NetReplExportDirLock NetReplExportDirUnlock
+// @exports NetReplImportDirAdd NetReplImportDirDel NetReplImportDirEnum NetReplImportDirGetInfo NetReplImportDirLock NetReplImportDirUnlock
+pub use replstate::{
+    NetReplExportDirAdd, NetReplExportDirDel, NetReplExportDirEnum, NetReplExportDirGetInfo,
+    NetReplExportDirLock, NetReplExportDirSetInfo, NetReplExportDirUnlock, NetReplGetInfo,
+    NetReplImportDirAdd, NetReplImportDirDel, NetReplImportDirEnum, NetReplImportDirGetInfo,
+    NetReplImportDirLock, NetReplImportDirUnlock, NetReplSetInfo,
+};
 mod schedule;
 mod server;
 // @exports NetFileEnum NetFileGetInfo NetFileClose NetConnectionEnum NetSessionGetInfo NetSessionDel
@@ -52,6 +81,9 @@ pub use server::{NetConnectionEnum, NetFileClose, NetFileEnum, NetFileGetInfo, N
 // @exports NetScheduleJobAdd NetScheduleJobDel NetScheduleJobEnum NetScheduleJobGetInfo
 pub use schedule::{NetScheduleJobAdd, NetScheduleJobDel, NetScheduleJobEnum, NetScheduleJobGetInfo};
 mod shares;
+mod user_set;
+// @exports NetUserSetInfo NetUserModalsSet
+pub use user_set::{NetUserModalsSet, NetUserSetInfo};
 mod users;
 pub(super) mod workstation;
 mod uses;
@@ -582,10 +614,13 @@ struct UserRecord {
     usr_comment: String,
     home_dir: String,
     script_path: String,
+    profile: String,
+    home_drive: String,
     priv_level: DWORD,
     flags: DWORD,
     password_age: DWORD,
     rid: DWORD,
+    primary_group: DWORD,
     groups: Vec<DWORD>,
 }
 
@@ -1136,6 +1171,8 @@ pub unsafe extern "win64" fn NetUserAdd(
         usr_comment: String::new(),
         home_dir,
         script_path,
+        profile: String::new(),
+        home_drive: String::new(),
         priv_level: ui.usri1_priv,
         flags: if ui.usri1_flags == 0 {
             UF_NORMAL_ACCOUNT | UF_SCRIPT
@@ -1144,6 +1181,7 @@ pub unsafe extern "win64" fn NetUserAdd(
         },
         password_age: ui.usri1_password_age,
         rid: next_rid,
+        primary_group: DOMAIN_GROUP_RID_USERS,
         groups: vec![DOMAIN_GROUP_RID_USERS],
     });
     NERR_SUCCESS
@@ -1304,7 +1342,7 @@ pub unsafe extern "win64" fn NetUserModalsGet(
             );
             p.publish(bufptr)
         }
-        0 | 3 => NERR_INTERNAL_ERROR,
+        0 | 3 => user_set::get_modals(level, bufptr),
         _ => ERROR_INVALID_LEVEL,
     }
 }

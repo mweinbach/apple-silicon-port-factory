@@ -342,6 +342,7 @@ pub(crate) unsafe fn alloc_with_flags(
         if let (Some(heap), Some(used)) = (heap, used) {
             heap.blocks.insert(p as usize);
             heap.used = used;
+            crate::ntdll::rtl_heap_ext::on_heap_alloc(handle, p, size, flags);
         }
         Ok(p)
     })
@@ -360,7 +361,9 @@ pub unsafe fn destroy_heap(heap_handle: *mut c_void) -> bool {
         if heap.owner.is_some() || Arc::strong_count(&heap.identity) != 1 {
             return false;
         }
-        heaps.remove(&id).unwrap()
+        let removed = heaps.remove(&id).unwrap();
+        crate::ntdll::rtl_heap_ext::on_heap_destroy(heap_handle);
+        removed
     };
     for ptr in heap.blocks {
         let p = ptr as *mut c_void;
@@ -572,6 +575,7 @@ pub(crate) unsafe fn free_in(handle: *mut c_void, flags: u32, p: *mut c_void) ->
             if let Some(heap) = heap {
                 heap.used = heap.used.checked_sub(block_bytes(h)).ok_or(STATUS_UNSUCCESSFUL)?;
                 heap.blocks.remove(&(p as usize));
+                crate::ntdll::rtl_heap_ext::on_heap_free(handle, p);
             }
             release(h);
             Ok(())
@@ -773,6 +777,7 @@ unsafe fn realloc_block(
             heap.blocks.insert(np as usize);
         }
         heap.used = used;
+        crate::ntdll::rtl_heap_ext::on_heap_realloc(owner(nh), p, np, old, new_size, flags);
     }
     Ok(np)
 }

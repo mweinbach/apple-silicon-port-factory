@@ -1433,6 +1433,8 @@ struct DcData {
     window_peer: Option<dc_ext::WindowPeer>,
     display_source: Option<u32>,
     printer: Option<Arc<printer::Info>>,
+    info_dc: bool,
+    temp_info_dc: bool,
     meta: Option<Arc<emf::Recorder>>,
     gamma_ramp: Option<Box<[u16; 768]>>,
     print_queue: Option<Arc<Vec<u16>>>,
@@ -1524,6 +1526,8 @@ impl DcData {
             window_peer: None,
             display_source: None,
             printer: None,
+            info_dc: false,
+            temp_info_dc: false,
             meta: None,
             gamma_ramp: None,
             print_queue: None,
@@ -2508,6 +2512,61 @@ pub(crate) fn destroy_external_surface_dc(hdc: usize, hbmp: usize) {
     super::opengl32::forget_dc_pixel_format(hdc);
 }
 
+fn bitmap_color_spaces() -> &'static Mutex<HashMap<usize, usize>> {
+    static MAP: OnceLock<Mutex<HashMap<usize, usize>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn set_bitmap_color_space(bitmap: usize, color_space: usize) -> bool {
+    let objects = objs().lock().unwrap();
+    if !matches!(objects.get(&bitmap), Some(Obj::Bitmap(_))) {
+        return false;
+    }
+    let mut map = bitmap_color_spaces().lock().unwrap();
+    if color_space == 0 {
+        map.remove(&bitmap);
+    } else {
+        map.insert(bitmap, color_space);
+    }
+    true
+}
+
+pub(crate) fn bitmap_color_space(bitmap: usize) -> Option<usize> {
+    let objects = objs().lock().unwrap();
+    if !matches!(objects.get(&bitmap), Some(Obj::Bitmap(_))) && bitmap != stock_handle(DEFAULT_STOCK_BITMAP) {
+        return None;
+    }
+    Some(bitmap_color_spaces().lock().unwrap().get(&bitmap).copied().unwrap_or(0))
+}
+
+pub(crate) fn make_info_dc(hdc: usize, set: bool) -> BOOL {
+    let mut objects = objs().lock().unwrap();
+    let Some(Obj::Dc(dc)) = objects.get_mut(&hdc) else {
+        crate::teb::set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    };
+    let is_direct = dc.window != 0 || dc.display_source.is_some() || dc.printer.is_some() || hdc == WINDOW_DC_BASE;
+    if !is_direct || dc.meta.is_some() {
+        crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if set {
+        if dc.info_dc {
+            return FALSE;
+        }
+        dc.info_dc = true;
+        dc.temp_info_dc = true;
+        TRUE
+    } else {
+        if !dc.temp_info_dc {
+            return FALSE;
+        }
+        dc.info_dc = false;
+        dc.temp_info_dc = false;
+        TRUE
+    }
+}
+
 // USER32 owns system color brushes and pens. UXTHEME owns direct theme bitmaps.
 pub(crate) fn set_system_object(handle: usize, system: bool) {
     objs().lock().unwrap().mark_system(handle, system);
@@ -2542,6 +2601,7 @@ pub unsafe extern "win64" fn DeleteObject(h: usize) -> BOOL {
             // Drop `bm` outside the global object-table lock; `BitmapBuffer::drop` frees
             // owned storage once the last shared reference (including any in-flight draw) ends.
             drop(m);
+            bitmap_color_spaces().lock().unwrap().remove(&h);
             drop(bm);
             TRUE
         }
@@ -2691,6 +2751,7 @@ pub unsafe extern "win64" fn GetObjectType(h: usize) -> u32 {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SIZE {
     pub cx: i32,
     pub cy: i32,
@@ -4238,6 +4299,9 @@ pub unsafe extern "win64" fn SetPixel(hdc: usize, x: i32, y: i32, color: u32) ->
     let Some(Obj::Dc(dc)) = m.get(&hdc) else {
         return CLR_INVALID;
     };
+    if dc.info_dc {
+        return CLR_INVALID;
+    }
     if let Some(rec) = &dc.meta {
         let p = dc.device_point(POINT { x, y });
         return if rec.write(15, &[x as u32, y as u32, color], &[], [p.x,p.y,p.x,p.y]) {

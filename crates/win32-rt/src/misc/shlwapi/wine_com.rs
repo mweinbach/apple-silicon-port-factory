@@ -1486,6 +1486,24 @@ pub unsafe extern "win64" fn SHUnlockShared(data: LPVOID) -> BOOL {
     file::UnmapViewOfFile(data.cast::<u8>().wrapping_sub(HEADER as usize).cast())
 }
 
+// SHCORE #185 (SHLWAPI #641 on Win7+; Airesoft SHGetSizeShared).
+// Reads the hidden 4-byte payload length stored by SHAllocShared right
+// before the pointer returned by SHLockShared / SHLockSharedEx.
+pub(in crate::misc) unsafe extern "win64" fn SHGetSizeShared(data: LPVOID) -> u32 {
+    if data.is_null() {
+        return 0;
+    }
+    let Some(header) = (data as usize).checked_sub(HEADER as usize) else {
+        return 0;
+    };
+    let mut raw = [0u8; 4];
+    if crate::crash::safe_read(header as u64, &mut raw) {
+        u32::from_le_bytes(raw)
+    } else {
+        0
+    }
+}
+
 pub unsafe extern "win64" fn SHFreeShared(handle: HANDLE, pid: u32) -> BOOL {
     if handle.is_null() {
         return TRUE;
@@ -3590,6 +3608,34 @@ mod tests {
             assert_eq!(ComObj::release(obj), 0);
             drop(keys);
             assert_eq!(SHGetObjectCompatFlags(null_mut(), id), 0);
+        }
+    }
+
+    #[test]
+    fn get_size_shared_reads_hidden_header_for_rw_and_ro_views() {
+        unsafe {
+            assert_eq!(SHGetSizeShared(null_mut()), 0);
+            assert_eq!(SHGetSizeShared(1usize as LPVOID), 0);
+            let pid = process::GetCurrentProcessId();
+            let payload = b"shared-size-check";
+            let h = SHAllocShared(payload.as_ptr().cast(), payload.len() as u32, pid);
+            assert!(!h.is_null());
+            let rw = SHLockShared(h, pid);
+            let ro = SHLockSharedEx(h, pid, FALSE);
+            assert!(!rw.is_null() && !ro.is_null());
+            assert_eq!(SHGetSizeShared(rw), payload.len() as u32);
+            assert_eq!(SHGetSizeShared(ro), payload.len() as u32);
+            assert_ne!(SHUnlockShared(ro), FALSE);
+            assert_ne!(SHUnlockShared(rw), FALSE);
+            assert_ne!(SHFreeShared(h, pid), FALSE);
+
+            let empty = SHAllocShared(null(), 0, pid);
+            assert!(!empty.is_null());
+            let empty_view = SHLockShared(empty, pid);
+            assert!(!empty_view.is_null());
+            assert_eq!(SHGetSizeShared(empty_view), 0);
+            assert_ne!(SHUnlockShared(empty_view), FALSE);
+            assert_ne!(SHFreeShared(empty, pid), FALSE);
         }
     }
 }

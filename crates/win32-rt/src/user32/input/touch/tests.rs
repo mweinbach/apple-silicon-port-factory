@@ -191,6 +191,19 @@ fn injected_contacts_keep_per_window_frames_and_unaligned_history() {
         }
         samples[0].pointer.pixel.x += 1;
         assert_eq!(InjectTouchInput(2, samples.as_ptr().cast()), FALSE);
+        // The second update is pending ahead of both cancellation messages.
+        // An unrelated ID must not change that queue.
+        let skip = crate::misc::win32u::NtUserDiscardPointerFrameMessages;
+        assert_eq!(skip(u32::MAX), FALSE);
+        assert_eq!(skip(id), TRUE);
+        assert_eq!(skip(id), TRUE);
+        assert_eq!(GetPointerTouchInfo(id, p), TRUE);
+        assert_eq!(p.cast::<Touch>().read_unaligned().pointer.pixel.x, 56);
+        let mut check = MSG::default();
+        assert_eq!(
+            message::PeekMessageW(&mut check, h, WM_POINTERUPDATE, WM_POINTERUPDATE, 0),
+            FALSE
+        );
         let canceled = peek(h, WM_POINTERUP);
         assert_ne!(canceled.wparam & ((CANCELED as usize) << 16), 0);
         assert_eq!(canceled.pt.x, 56);

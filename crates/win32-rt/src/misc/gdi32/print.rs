@@ -311,6 +311,9 @@ unsafe fn start(hdc: usize, info: *const u8, ansi: bool) -> i32 {
     if pending.load(Ordering::Acquire) {
         return failed(ERROR_OPERATION_ABORTED);
     }
+    if dc.info_dc {
+        return failed(err::ERROR_NOT_SUPPORTED);
+    }
     let (Some(queue), Some(printer)) = (&dc.print_queue, &dc.printer) else {
         return failed(err::ERROR_NOT_SUPPORTED);
     };
@@ -342,6 +345,58 @@ pub unsafe extern "win64" fn SetAbortProc(hdc: usize, callback: usize) -> i32 {
         dc.abort_proc = callback;
         TRUE
     })
+}
+
+pub(crate) unsafe fn do_banding(hdc: usize, start: bool) -> Option<(i32, i32, i32, i32)> {
+    let state = {
+        let objects = objs().lock().unwrap();
+        let Some(Obj::Dc(dc)) = objects.get(&hdc) else {
+            crate::teb::set_last_error(ERROR_INVALID_HANDLE);
+            return None;
+        };
+        if dc.info_dc || dc.printer.is_none() {
+            crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return None;
+        }
+        let Some(job) = current(dc) else {
+            crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
+            return None;
+        };
+        if start {
+            if !job.start_page(false) {
+                return None;
+            }
+            job.band.store(true, Ordering::Release);
+            let (w, h, _, _) = dc.device_metrics();
+            Some((0, 0, w, h))
+        } else {
+            if !job.band.swap(false, Ordering::AcqRel) {
+                return None;
+            }
+            None
+        }
+    };
+    if let Some(band) = state {
+        Some(band)
+    } else if EndPage(hdc) > 0 {
+        Some((-1, -1, 0, 0))
+    } else {
+        None
+    }
+}
+
+pub(crate) fn per_band_info(hdc: usize) -> Option<(i32, i32)> {
+    let objects = objs().lock().unwrap();
+    let Some(Obj::Dc(dc)) = objects.get(&hdc) else {
+        crate::teb::set_last_error(ERROR_INVALID_HANDLE);
+        return None;
+    };
+    if dc.printer.is_none() {
+        crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return None;
+    }
+    let (w, h, _, _) = dc.device_metrics();
+    Some((w, h))
 }
 
 pub unsafe extern "win64" fn GdiIsMetaPrintDC(hdc: usize) -> BOOL {

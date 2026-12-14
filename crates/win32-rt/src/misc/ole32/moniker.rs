@@ -330,6 +330,22 @@ pub unsafe extern "win64" fn IsValidInterface(object: Interface) -> BOOL {
         && crate::kernel32::memory::IsBadCodePtr(code as *const c_void) == FALSE) as BOOL
 }
 
+// OLE2 pointer/IID validation companions to IsValidInterface (ole32.dll).
+pub unsafe extern "win64" fn IsValidPtrIn(ptr: *const c_void, cb: u32) -> BOOL {
+    if cb == 0 {
+        return TRUE;
+    }
+    (!ptr.is_null() && inaccessible(ptr as usize, cb as usize, false).is_none()) as BOOL
+}
+
+pub unsafe extern "win64" fn IsValidPtrOut(ptr: *mut c_void, cb: u32) -> BOOL {
+    (!ptr.is_null() && inaccessible(ptr as usize, cb as usize, true).is_none()) as BOOL
+}
+
+pub unsafe extern "win64" fn IsValidIid(iid: *const Guid) -> BOOL {
+    (!iid.is_null() && inaccessible(iid as usize, size_of::<Guid>(), false).is_none()) as BOOL
+}
+
 unsafe fn bind_as(
     moniker: Interface,
     ctx: Interface,

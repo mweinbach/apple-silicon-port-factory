@@ -25,7 +25,8 @@ pub use sources::*;
 // @exports PdhBindInputDataSourceW PdhCloseLog PdhGetLogFileSize PdhGetLogFileTypeA
 // @exports PdhGetLogFileTypeW PdhOpenQueryH PdhIsRealTimeQuery PdhOpenLogA PdhOpenLogW
 // @exports PdhGetDataSourceTimeRangeH PdhGetDataSourceTimeRangeA PdhGetDataSourceTimeRangeW
-// @exports PdhSetQueryTimeRange
+// @exports PdhSetQueryTimeRange PdhUpdateLogA PdhUpdateLogW PdhVbUpdateLog
+// @exports PdhUpdateLogFileCatalog PdhReadRawLogRecord
 
 mod counters;
 mod paths;
@@ -36,31 +37,43 @@ pub use self::{
 };
 // @exports PdhAddEnglishCounterA PdhAddEnglishCounterW PdhOpenQuery
 pub use counters::{
-    PdhAddCounterA, PdhCalculateCounterFromRawValue, PdhCollectQueryDataWithTime, PdhGetCounterTimeBase,
-    PdhGetDllVersion, PdhGetFormattedCounterArrayA, PdhGetFormattedCounterArrayW, PdhGetRawCounterArrayA,
+    PdhAddCounterA, PdhCalculateCounterFromRawValue, PdhCollectQueryDataWithTime,
+    PdhComputeCounterStatistics, PdhFormatFromRawValue, PdhGetCounterTimeBase, PdhGetDllVersion,
+    PdhGetFormattedCounterArrayA, PdhGetFormattedCounterArrayW, PdhGetRawCounterArrayA,
     PdhGetRawCounterArrayW, PdhGetRawCounterValue, PdhOpenQueryA, PdhRemoveCounter,
-    PdhSetCounterScaleFactor, PdhVbAddCounter,
+    PdhSetCounterScaleFactor, PdhVbAddCounter, PdhVbIsGoodStatus, PdhVbOpenQuery,
 };
-// @exports PdhAddCounterA PdhCalculateCounterFromRawValue PdhCollectQueryDataWithTime PdhGetCounterTimeBase
-// @exports PdhGetDllVersion PdhGetFormattedCounterArrayA PdhGetFormattedCounterArrayW PdhGetRawCounterArrayA
-// @exports PdhGetRawCounterArrayW PdhGetRawCounterValue PdhOpenQueryA PdhRemoveCounter
-// @exports PdhSetCounterScaleFactor PdhVbAddCounter
+// @exports PdhAddCounterA PdhCalculateCounterFromRawValue PdhCollectQueryDataWithTime PdhComputeCounterStatistics
+// @exports PdhFormatFromRawValue PdhGetCounterTimeBase PdhGetDllVersion PdhGetFormattedCounterArrayA
+// @exports PdhGetFormattedCounterArrayW PdhGetRawCounterArrayA PdhGetRawCounterArrayW PdhGetRawCounterValue
+// @exports PdhOpenQueryA PdhRemoveCounter PdhSetCounterScaleFactor PdhVbAddCounter PdhVbIsGoodStatus
+// @exports PdhVbOpenQuery
 pub use paths::{
-    PdhEnumMachinesA, PdhEnumMachinesW, PdhEnumObjectItemsA, PdhEnumObjectItemsW, PdhEnumObjectsA,
-    PdhEnumObjectsW, PdhExpandCounterPathA, PdhExpandCounterPathW, PdhExpandWildCardPathA,
-    PdhExpandWildCardPathW,
-    PdhGetCounterInfoA, PdhGetCounterInfoW, PdhLookupPerfIndexByNameA, PdhLookupPerfIndexByNameW,
-    PdhLookupPerfNameByIndexA, PdhLookupPerfNameByIndexW, PdhMakeCounterPathA, PdhMakeCounterPathW,
-    PdhParseCounterPathA, PdhParseCounterPathW, PdhParseInstanceNameA, PdhParseInstanceNameW,
-    PdhValidatePathA, PdhValidatePathExA, PdhValidatePathExW, PdhValidatePathW,
+    PdhEnumMachinesA, PdhEnumMachinesHA, PdhEnumMachinesHW, PdhEnumMachinesW,
+    PdhEnumObjectItemsA, PdhEnumObjectItemsHA, PdhEnumObjectItemsHW, PdhEnumObjectItemsW,
+    PdhEnumObjectsA, PdhEnumObjectsHA, PdhEnumObjectsHW, PdhEnumObjectsW, PdhExpandCounterPathA,
+    PdhExpandCounterPathW, PdhExpandWildCardPathA, PdhExpandWildCardPathHA,
+    PdhExpandWildCardPathHW, PdhExpandWildCardPathW, PdhGetCounterInfoA, PdhGetCounterInfoW,
+    PdhGetDefaultPerfCounterA, PdhGetDefaultPerfCounterHA, PdhGetDefaultPerfCounterHW,
+    PdhGetDefaultPerfCounterW, PdhGetDefaultPerfObjectA, PdhGetDefaultPerfObjectHA,
+    PdhGetDefaultPerfObjectHW, PdhGetDefaultPerfObjectW, PdhLookupPerfIndexByNameA,
+    PdhLookupPerfIndexByNameW, PdhLookupPerfNameByIndexA, PdhLookupPerfNameByIndexW,
+    PdhMakeCounterPathA, PdhMakeCounterPathW, PdhParseCounterPathA, PdhParseCounterPathW,
+    PdhParseInstanceNameA, PdhParseInstanceNameW, PdhValidatePathA, PdhValidatePathExA,
+    PdhValidatePathExW, PdhValidatePathW, PdhVbGetCounterPathElements,
 };
-// @exports PdhEnumMachinesA PdhEnumMachinesW PdhEnumObjectItemsA PdhEnumObjectItemsW PdhEnumObjectsA
-// @exports PdhEnumObjectsW PdhExpandCounterPathA PdhExpandCounterPathW PdhExpandWildCardPathA
-// @exports PdhExpandWildCardPathW
-// @exports PdhGetCounterInfoA PdhGetCounterInfoW PdhLookupPerfIndexByNameA PdhLookupPerfIndexByNameW
-// @exports PdhLookupPerfNameByIndexA PdhLookupPerfNameByIndexW PdhMakeCounterPathA PdhMakeCounterPathW
-// @exports PdhParseCounterPathA PdhParseCounterPathW PdhParseInstanceNameA PdhParseInstanceNameW
-// @exports PdhValidatePathA PdhValidatePathExA PdhValidatePathExW PdhValidatePathW
+// @exports PdhEnumMachinesA PdhEnumMachinesHA PdhEnumMachinesHW PdhEnumMachinesW
+// @exports PdhEnumObjectItemsA PdhEnumObjectItemsHA PdhEnumObjectItemsHW PdhEnumObjectItemsW
+// @exports PdhEnumObjectsA PdhEnumObjectsHA PdhEnumObjectsHW PdhEnumObjectsW
+// @exports PdhExpandCounterPathA PdhExpandCounterPathW PdhExpandWildCardPathA PdhExpandWildCardPathHA
+// @exports PdhExpandWildCardPathHW PdhExpandWildCardPathW PdhGetCounterInfoA PdhGetCounterInfoW
+// @exports PdhGetDefaultPerfCounterA PdhGetDefaultPerfCounterHA PdhGetDefaultPerfCounterHW
+// @exports PdhGetDefaultPerfCounterW PdhGetDefaultPerfObjectA PdhGetDefaultPerfObjectHA
+// @exports PdhGetDefaultPerfObjectHW PdhGetDefaultPerfObjectW PdhLookupPerfIndexByNameA
+// @exports PdhLookupPerfIndexByNameW PdhLookupPerfNameByIndexA PdhLookupPerfNameByIndexW
+// @exports PdhMakeCounterPathA PdhMakeCounterPathW PdhParseCounterPathA PdhParseCounterPathW
+// @exports PdhParseInstanceNameA PdhParseInstanceNameW PdhValidatePathA PdhValidatePathExA
+// @exports PdhValidatePathExW PdhValidatePathW PdhVbGetCounterPathElements
 
 pub const ERROR_SUCCESS: i32 = 0;
 pub const PDH_MORE_DATA: i32 = 0x8000_07D2u32 as i32;

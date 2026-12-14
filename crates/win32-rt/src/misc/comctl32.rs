@@ -16,6 +16,7 @@ mod controls;
 mod draglist;
 pub(super) mod drawing;
 pub(super) mod image_stream;
+pub(super) mod reader;
 mod streams;
 
 pub use super::comctl32_v6::MirrorIcon;
@@ -157,6 +158,7 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
     crate::Export { name: "DrawStatusText", ptr: crate::Ptr(DrawStatusTextA as *const ()) },
     crate::Export { name: "ImageList_LoadImage", ptr: crate::Ptr(ImageList_LoadImageA as *const ()) },
     crate::Export { name: "PropertySheet", ptr: crate::Ptr(PropertySheetA as *const ()) },
+    crate::Export { name: "#383", ptr: crate::Ptr(reader::do_reader_mode as *const ()) },
 ];
 
 pub static ORDINALS: &[(u16, &str)] = &[
@@ -245,6 +247,7 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (376, "IntlStrEqWorkerA"),
     (377, "IntlStrEqWorkerW"),
     (382, "SmoothScrollWindow"),
+    (383, "#383"),
     (384, "SetPathWordBreakProc"),
     (385, "DPA_EnumCallback"),
     (386, "DPA_DestroyCallback"),

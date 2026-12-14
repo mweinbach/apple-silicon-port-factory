@@ -601,9 +601,7 @@ unsafe fn inject(device_id: usize, raw: *const u8, count: usize) -> Result<(), u
     device.clock = clock;
     device.revision = device.revision.wrapping_add(1);
     for delivery in batch {
-        for event in delivery.events {
-            delivery.target.post_pointer(event, delivery.frame.clone());
-        }
+        delivery.target.post_pointer_frame(delivery.events, delivery.frame);
     }
     drop(all);
     super::super::record_last_input(time);

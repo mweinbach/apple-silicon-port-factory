@@ -64,6 +64,7 @@ type Pair = (usize, usize);
 
 struct Offer {
     atoms: u32,
+    quality: Quality,
     identity: Result<DdeIdentity, u32>,
 }
 
@@ -71,7 +72,7 @@ struct Offer {
 struct Raw {
     preferences: HashMap<usize, Quality>,
     pending: HashMap<Pair, Arc<Offer>>,
-    active: HashMap<Pair, Result<DdeIdentity, u32>>,
+    active: HashMap<Pair, (Quality, Result<DdeIdentity, u32>)>,
 }
 
 static RAW: OnceLock<Mutex<Raw>> = OnceLock::new();
@@ -133,6 +134,7 @@ pub(in crate::user32) fn before_send(
                 .unwrap_or_default();
             let offer = Arc::new(Offer {
                 atoms: lp as u32,
+                quality,
                 identity: quality.capture(),
             });
             let mut state = raw().lock().unwrap();
@@ -157,7 +159,7 @@ pub(in crate::user32) fn before_send(
                 }
             }
             let offer = state.pending.remove(&key)?;
-            state.active.insert(key, offer.identity.clone());
+            state.active.insert(key, (offer.quality, offer.identity.clone()));
             None
         }
         _ => {
@@ -226,6 +228,59 @@ pub(super) fn apply(identity: Result<DdeIdentity, u32>) -> BOOL {
     }
 }
 
+pub unsafe extern "win64" fn DdeGetQualityOfService(
+    client: HWND,
+    server: HWND,
+    qos: *mut u8,
+) -> BOOL {
+    let Some(client_win) = window::get(client as usize) else {
+        set_error(e::INVALID_WINDOW_HANDLE);
+        return FALSE;
+    };
+    if qos.is_null() {
+        set_error(e::INVALID_PARAMETER);
+        return FALSE;
+    }
+    if !guest::valid(qos as usize, 12, true) {
+        set_error(e::NOACCESS);
+        return FALSE;
+    }
+    let server_hwnd = if server.is_null() {
+        None
+    } else {
+        let Some(server_win) = window::get(server as usize) else {
+            set_error(e::INVALID_WINDOW_HANDLE);
+            return FALSE;
+        };
+        Some(server_win.hwnd)
+    };
+    let result = {
+        let state = raw().lock().unwrap();
+        if let Some(sh) = server_hwnd {
+            let key = (client_win.hwnd, sh);
+            state
+                .active
+                .get(&key)
+                .map(|(q, _)| *q)
+                .or_else(|| state.pending.get(&key).map(|o| o.quality))
+        } else {
+            Some(
+                state
+                    .preferences
+                    .get(&client_win.hwnd)
+                    .copied()
+                    .unwrap_or_default(),
+            )
+        }
+    };
+    let Some(found) = result else {
+        set_error(e::INVALID_PARAMETER);
+        return FALSE;
+    };
+    qos.cast::<Quality>().write_unaligned(found);
+    TRUE
+}
+
 pub unsafe extern "win64" fn ImpersonateDdeClientWindow(client: HWND, server: HWND) -> BOOL {
     let key = (client as usize, server as usize);
     let (Some(_client), Some(server)) = (window::get(key.0), window::get(key.1)) else {
@@ -236,7 +291,7 @@ pub unsafe extern "win64" fn ImpersonateDdeClientWindow(client: HWND, server: HW
         set_error(err::ERROR_ACCESS_DENIED);
         return FALSE;
     }
-    let identity = raw().lock().unwrap().active.get(&key).cloned();
+    let identity = raw().lock().unwrap().active.get(&key).map(|(_, id)| id.clone());
     apply(identity.unwrap_or(Err(err::ERROR_ACCESS_DENIED)))
 }
 
@@ -282,6 +337,10 @@ mod tests {
             assert_eq!(DdeSetQualityOfService(c, new, old), TRUE);
             assert_eq!(old.cast::<Quality>().read_unaligned(), Quality::default());
             assert_eq!((output[0], output[13]), (0xc5, 0xc5));
+            assert_eq!(DdeGetQualityOfService(c, null_mut(), old), TRUE);
+            assert_eq!(old.cast::<Quality>().read_unaligned().level, 1);
+            assert_eq!(DdeGetQualityOfService(c, s, old), FALSE);
+            assert_eq!(crate::teb::last_error(), e::INVALID_PARAMETER);
             assert_eq!(ImpersonateDdeClientWindow(c, s), FALSE);
             let pending = before_send(s as usize, 0x3e0, c as usize, 0x10002).unwrap();
             before_send(c as usize, 0x3e4, s as usize, 0x20001);
@@ -294,6 +353,16 @@ mod tests {
             });
             assert_eq!(DdeSetQualityOfService(c, new, old), TRUE);
             assert_eq!(old.cast::<Quality>().read_unaligned().level, 1);
+            // Active conversation retains the QoS captured at WM_DDE_INITIATE,
+            // while querying with NULL server observes the updated client preference.
+            assert_eq!(DdeGetQualityOfService(c, s, old), TRUE);
+            assert_eq!(old.cast::<Quality>().read_unaligned().level, 1);
+            assert_eq!(DdeGetQualityOfService(c, null_mut(), old), TRUE);
+            assert_eq!(old.cast::<Quality>().read_unaligned().level, 0);
+            assert_eq!(DdeGetQualityOfService(null_mut(), s, old), FALSE);
+            assert_eq!(crate::teb::last_error(), e::INVALID_WINDOW_HANDLE);
+            assert_eq!(DdeGetQualityOfService(c, s, null_mut()), FALSE);
+            assert_eq!(crate::teb::last_error(), e::INVALID_PARAMETER);
             assert_eq!(ImpersonateDdeClientWindow(c, s), TRUE);
             let mut level = 0u32;
             let mut size = 0;

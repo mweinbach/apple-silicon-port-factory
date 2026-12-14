@@ -39,6 +39,7 @@ struct Server {
     idle_cleanup: bool,
     socket_sizes: [u32; 2],
     address_change: usize,
+    forward_fn: usize,
 }
 
 static SERVER: LazyLock<Mutex<Server>> = LazyLock::new(Default::default);
@@ -75,6 +76,26 @@ pub(super) fn set_address_change(callback: usize) -> i32 {
 
 pub(super) fn address_change() -> usize {
     let callback = defer_lock(&SERVER).address_change;
+    if callback != 0 && !guest_callback(callback) {
+        return 0;
+    }
+    callback
+}
+
+// rpcdcep.h I_RpcServerRegisterForwardFunction. Validates and records a
+// process-local forwarding callback; in-process ncalrpc does not perform
+// remote endpoint forwarding.
+pub(super) fn register_forward(callback: usize) -> i32 {
+    if callback != 0 && !guest_callback(callback) {
+        return INVALID_ARG;
+    }
+    defer_lock(&SERVER).forward_fn = callback;
+    OK
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn forward_function() -> usize {
+    let callback = defer_lock(&SERVER).forward_fn;
     if callback != 0 && !guest_callback(callback) {
         return 0;
     }
@@ -662,6 +683,9 @@ pub(super) mod tests {
             assert_eq!(RpcMgmtEnableIdleCleanup(), OK);
             assert_eq!(RpcMgmtSetServerStackSize(0), OK);
             assert_eq!(RpcMgmtSetServerStackSize(u32::MAX), CANNOT_SUPPORT);
+            assert_eq!(I_RpcServerRegisterForwardFunction(1), INVALID_ARG);
+            assert_eq!(I_RpcServerRegisterForwardFunction(0), OK);
+            assert_eq!(forward_function(), 0);
         }
     }
 }

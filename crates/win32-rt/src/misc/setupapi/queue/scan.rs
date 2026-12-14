@@ -225,6 +225,7 @@ pub unsafe extern "win64" fn SetupScanFileQueueA(
 ) -> BOOL {
     scan::<u8>(queue, flags, callback, context, out)
 }
+pub use self::SetupScanFileQueueA as SetupScanFileQueue;
 
 pub unsafe extern "win64" fn SetupScanFileQueueW(
     queue: HANDLE,

@@ -42,6 +42,7 @@ struct Provider {
 // registrations. Only the real codecs available here are enumerable.
 const REGISTRATIONS: &[(u16, &[u8])] = &[
     (2000, b"1.3.6.1.4.1.311.2.1.10"),
+    (2001, b"1.3.6.1.4.1.311.2.1.26"),
     (2002, b"1.3.6.1.4.1.311.2.1.27"),
     (2003, b"1.3.6.1.4.1.311.2.1.4"),
     (2004, b"1.3.6.1.4.1.311.2.1.15"),
@@ -219,6 +220,10 @@ impl Key {
         }
         Some(match number {
             2000 => pair!(WVTAsn1SpcSpAgencyInfoEncode, WVTAsn1SpcSpAgencyInfoDecode),
+            2001 => pair!(
+                WVTAsn1SpcMinimalCriteriaInfoEncode,
+                WVTAsn1SpcMinimalCriteriaInfoDecode
+            ),
             2002 => pair!(
                 WVTAsn1SpcFinancialCriteriaInfoEncode,
                 WVTAsn1SpcFinancialCriteriaInfoDecode

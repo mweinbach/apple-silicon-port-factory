@@ -1156,6 +1156,35 @@ pub(crate) mod tests {
         }
     }
 
+    /// Isolate a native test's Windows paths from the user's drive mappings.
+    pub(crate) struct TempMount {
+        pub root: PathBuf,
+        mount: Option<ScopedMountGuard>,
+    }
+
+    impl Drop for TempMount {
+        fn drop(&mut self) {
+            drop(self.mount.take());
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    pub(crate) fn temp_mount(prefix: &str) -> TempMount {
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        loop {
+            let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let root = std::env::temp_dir().join(format!("win32-mount-{}-{id}", std::process::id()));
+            match std::fs::create_dir(&root) {
+                Ok(()) => {
+                    let mount = Some(scoped_mount_for_test(prefix, &root));
+                    return TempMount { root, mount };
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("creating isolated drive for {prefix}: {e}"),
+            }
+        }
+    }
+
     pub(crate) struct ScopedMountGuard {
         key: String,
         prev: Option<(String, PathBuf)>,

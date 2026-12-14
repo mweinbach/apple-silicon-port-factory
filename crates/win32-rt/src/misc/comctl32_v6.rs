@@ -84,6 +84,10 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
         name: "PropertySheet",
         ptr: crate::Ptr(PropertySheetA as *const ()),
     },
+    crate::Export {
+        name: "#383",
+        ptr: crate::Ptr(super::comctl32::reader::do_reader_mode as *const ()),
+    },
 ];
 
 pub static ORDINALS: &[(u16, &str)] = &[
@@ -173,6 +177,7 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (380, "LoadIconMetric"),
     (381, "LoadIconWithScaleDown"),
     (382, "SmoothScrollWindow"),
+    (383, "#383"),
     (384, "SetPathWordBreakProc"),
     (385, "DPA_EnumCallback"),
     (386, "DPA_DestroyCallback"),

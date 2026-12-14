@@ -115,6 +115,12 @@ pub unsafe extern "win64" fn SetMessageQueue(_size: i32) -> BOOL {
     TRUE
 }
 
+// user32.spec #2541 (NONAME), NtUserGetQueueStatusReadonly.
+// Same status bitmask as GetQueueStatus without clearing the wake flags.
+pub(crate) unsafe extern "win64" fn get_queue_status_readonly(flags: u32) -> u32 {
+    queue_status(flags, false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -135,5 +141,26 @@ mod tests {
         assert_eq!(wait(event.clone(), 500, FALSE), 0);
         assert_eq!(wait(event.clone(), 0, FALSE), 0);
         assert_eq!(wait(event, 0, TRUE), 1);
+    }
+
+    #[test]
+    fn get_queue_status_readonly_preserves_wake_bits() {
+        std::thread::spawn(|| unsafe {
+            assert_eq!(get_queue_status_readonly(0xFFFF_FFFF), 0);
+            assert_eq!(crate::teb::last_error(), e::INVALID_FLAGS);
+            let tid = crate::teb::thread_id();
+            let _queue = current_queue();
+            assert_eq!(PostThreadMessageW(tid, wm::USER + 7, 1, 2), TRUE);
+            let expected = (QS_POSTMESSAGE << 16) | QS_POSTMESSAGE;
+            assert_eq!(get_queue_status_readonly(QS_POSTMESSAGE), expected);
+            assert_eq!(get_queue_status_readonly(QS_POSTMESSAGE), expected);
+            assert_eq!(GetQueueStatus(QS_POSTMESSAGE), expected);
+            assert_eq!(get_queue_status_readonly(QS_POSTMESSAGE), QS_POSTMESSAGE << 16);
+            let mut m = MSG::default();
+            assert_eq!(PeekMessageW(&mut m, std::ptr::null_mut(), 0, 0, PM_REMOVE), TRUE);
+            assert_eq!(get_queue_status_readonly(QS_POSTMESSAGE), 0);
+        })
+        .join()
+        .unwrap();
     }
 }

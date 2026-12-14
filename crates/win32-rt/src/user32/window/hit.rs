@@ -448,6 +448,51 @@ pub unsafe extern "win64" fn PhysicalToLogicalPointForPerMonitorDPI(
     per_monitor_point(hwnd, pt, false)
 }
 
+unsafe fn dpi_point_for_window(hwnd: HWND, out: *mut POINT, to_physical: bool) -> BOOL {
+    if out.is_null() {
+        set_error(e::INVALID_PARAMETER);
+        return FALSE;
+    }
+    let h = hwnd as usize;
+    if !desktop_handle_allowed(h) || (h != DESKTOP_HWND && !exists(h)) {
+        set_error(e::INVALID_WINDOW_HANDLE);
+        return FALSE;
+    }
+    if !guest_buffer(out, 1, false) || !guest_buffer(out, 1, true) {
+        return FALSE;
+    }
+    let logical_dpi = GetDpiForWindow(hwnd);
+    let monitor_dpi = monitor::dpi_for_window(h);
+    let pt = out.read_unaligned();
+    let converted = if to_physical {
+        map_point(pt, monitor_dpi, logical_dpi)
+    } else {
+        map_point(pt, logical_dpi, monitor_dpi)
+    };
+    let Some(converted) = converted else {
+        set_error(e::INVALID_PARAMETER);
+        return FALSE;
+    };
+    out.write_unaligned(converted);
+    TRUE
+}
+
+// user32.spec #2715 (NONAME), NtUserLogicalToPhysicalDpiPointForWindow.
+pub(crate) unsafe extern "win64" fn logical_to_physical_dpi_point_for_window(
+    hwnd: HWND,
+    pt: *mut POINT,
+) -> BOOL {
+    dpi_point_for_window(hwnd, pt, true)
+}
+
+// user32.spec #2716 (NONAME), NtUserPhysicalToLogicalDpiPointForWindow.
+pub(crate) unsafe extern "win64" fn physical_to_logical_dpi_point_for_window(
+    hwnd: HWND,
+    pt: *mut POINT,
+) -> BOOL {
+    dpi_point_for_window(hwnd, pt, false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -476,5 +521,44 @@ mod tests {
             Some(POINT { x: 602, y: 150 })
         );
         assert_eq!(mul_div(i32::MAX, 192, 96), None);
+    }
+
+    #[test]
+    fn dpi_point_for_window_scales_unaligned_points_and_validates_inputs() {
+        let _guard = crate::user32::TEST_SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let saved = crate::user32::misc::SetThreadDpiAwarenessContext(-1);
+            let h = create_virtual_dialog_hwnd(
+                "rt_dpi_point_win",
+                "",
+                0,
+                crate::user32::WNDPROC_HANDLE_DEF_WINDOW_W,
+            ) as HWND;
+            crate::user32::misc::SetThreadDpiAwarenessContext(saved);
+
+            let mut raw = [0x5au8; 12];
+            let pt = raw.as_mut_ptr().add(1).cast::<POINT>();
+            pt.write_unaligned(POINT { x: 100, y: -50 });
+            assert_eq!(logical_to_physical_dpi_point_for_window(std::ptr::null_mut(), pt), FALSE);
+            assert_eq!(crate::teb::last_error(), e::INVALID_WINDOW_HANDLE);
+            assert_eq!(logical_to_physical_dpi_point_for_window(h, std::ptr::null_mut()), FALSE);
+            assert_eq!(crate::teb::last_error(), e::INVALID_PARAMETER);
+
+            let mon_dpi = monitor::dpi_for_window(h as usize);
+            assert_eq!(logical_to_physical_dpi_point_for_window(h, pt), TRUE);
+            let phys = pt.read_unaligned();
+            assert_eq!(phys.x, mul_div(100, mon_dpi, 96).unwrap());
+            assert_eq!(phys.y, mul_div(-50, mon_dpi, 96).unwrap());
+            assert_eq!((raw[0], raw[9]), (0x5a, 0x5a));
+
+            assert_eq!(physical_to_logical_dpi_point_for_window(h, pt), TRUE);
+            assert_eq!(pt.read_unaligned(), POINT { x: 100, y: -50 });
+
+            assert_eq!(DestroyWindow(h), TRUE);
+            assert_eq!(physical_to_logical_dpi_point_for_window(h, pt), FALSE);
+            assert_eq!(crate::teb::last_error(), e::INVALID_WINDOW_HANDLE);
+        }
     }
 }

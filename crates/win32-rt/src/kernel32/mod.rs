@@ -9,6 +9,7 @@ pub mod console;
 pub mod file;
 pub(crate) mod extra_local;
 pub(crate) mod guest;
+pub mod heap_ext;
 pub mod ioring;
 // @exports LoadAppInitDlls
 pub use crate::misc::kernelbase::{
@@ -16,6 +17,7 @@ pub use crate::misc::kernelbase::{
 };
 
 pub mod legacy;
+pub mod legacy_ext;
 pub mod lz;
 pub mod memory;
 pub mod module;
@@ -28,6 +30,7 @@ pub mod tape;
 pub mod threadpool;
 pub mod threads;
 pub mod time;
+pub mod virtual_buffer;
 
 // Wine 12.0-rc2 dlls/kernel32/kernel32.spec forwards these entry points
 // to NTDLL and imports VerLanguageName from KernelBase. Keep one address

@@ -18,9 +18,10 @@
 use crate::park::{self, Parker, WordLock};
 use crate::types::*;
 use std::cell::UnsafeCell;
+use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering::*};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 // ---------------------------------------------------------------------------
@@ -632,6 +633,160 @@ pub struct CriticalSection {
     pub spin_count: usize,
 }
 
+const _: () = {
+    assert!(std::mem::size_of::<usize>() == 8);
+    assert!(std::mem::size_of::<CriticalSection>() == 40);
+};
+
+const CRITICAL_SECTION_NO_DEBUG_INFO: u32 = 0x0100_0000;
+const CRITICAL_SECTION_FORCE_DEBUG_INFO: u32 = 0x1000_0000;
+pub(crate) const RTL_CRITSECT_TYPE: u16 = 0;
+
+struct CsStats {
+    entry_count: AtomicU32,
+    contention_count: AtomicU32,
+    waiters: AtomicU32,
+}
+
+impl CsStats {
+    const fn new() -> Self {
+        Self {
+            entry_count: AtomicU32::new(0),
+            contention_count: AtomicU32::new(0),
+            waiters: AtomicU32::new(0),
+        }
+    }
+}
+
+static CS_REGISTRY: Mutex<BTreeMap<usize, Arc<CsStats>>> = Mutex::new(BTreeMap::new());
+
+fn cs_registry_register(addr: usize, track: bool) {
+    let mut reg = crate::thread::defer_lock(&CS_REGISTRY);
+    if track {
+        reg.insert(addr, Arc::new(CsStats::new()));
+    } else {
+        reg.remove(&addr);
+    }
+}
+
+fn cs_registry_remove(addr: usize) {
+    let mut reg = crate::thread::defer_lock(&CS_REGISTRY);
+    reg.remove(&addr);
+}
+
+fn cs_registry_get(addr: usize) -> Option<Arc<CsStats>> {
+    let reg = crate::thread::defer_lock(&CS_REGISTRY);
+    reg.get(&addr).cloned()
+}
+
+struct CsWaitGuard(Option<Arc<CsStats>>);
+
+impl CsWaitGuard {
+    fn enter(addr: usize) -> Self {
+        let stats = cs_registry_get(addr);
+        if let Some(ref s) = stats {
+            s.entry_count.fetch_add(1, Relaxed);
+            s.waiters.fetch_add(1, Relaxed);
+        }
+        Self(stats)
+    }
+
+    fn record_contention(&self) {
+        if let Some(ref s) = self.0 {
+            s.contention_count.fetch_add(1, Relaxed);
+        }
+    }
+}
+
+impl Drop for CsWaitGuard {
+    fn drop(&mut self) {
+        if let Some(ref s) = self.0 {
+            s.waiters.fetch_sub(1, Relaxed);
+        }
+    }
+}
+
+fn safe_read_guest(addr: usize, out: &mut [u8]) -> bool {
+    if !crate::kernel32::memory::guest_io_accessible(addr, out.len(), false) {
+        return false;
+    }
+    if crate::crash::safe_read(addr as u64, out) {
+        return true;
+    }
+    unsafe { crate::kernel32::memory::read_guest_io_bytes(addr as *const u8, out).is_ok() }
+}
+
+/// Snapshot of a live managed guest `CRITICAL_SECTION` for
+/// `RtlQueryProcessLockInformation` (`RTL_PROCESS_LOCK_INFORMATION`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CriticalSectionSnapshot {
+    pub address: usize,
+    pub lock_type: u16,
+    pub creator_backtrace_index: u16,
+    pub owning_thread: usize,
+    pub lock_count: i32,
+    pub contention_count: u32,
+    pub entry_count: u32,
+    pub recursion_count: i32,
+    pub waiting_shared: u32,
+    pub waiting_exclusive: u32,
+}
+
+pub(crate) fn snapshot_critical_sections() -> Vec<CriticalSectionSnapshot> {
+    let entries: Vec<(usize, Arc<CsStats>)> = {
+        let reg = crate::thread::defer_lock(&CS_REGISTRY);
+        reg.iter().map(|(&addr, stats)| (addr, Arc::clone(stats))).collect()
+    };
+    let mut out = Vec::with_capacity(entries.len());
+    for (addr, stats) in entries {
+        let mut raw = [0u8; 40];
+        if !safe_read_guest(addr, &mut raw) {
+            continue;
+        }
+        let debug_info = usize::from_le_bytes(raw[0x00..0x08].try_into().unwrap());
+        let raw_lock_count = i32::from_le_bytes(raw[0x08..0x0c].try_into().unwrap());
+        let raw_recursion = i32::from_le_bytes(raw[0x0c..0x10].try_into().unwrap());
+        let raw_owner = usize::from_le_bytes(raw[0x10..0x18].try_into().unwrap());
+
+        let valid_debug = if debug_info == usize::MAX {
+            true
+        } else if debug_info != 0 {
+            let mut dbg_hdr = [0u8; 16];
+            safe_read_guest(debug_info, &mut dbg_hdr)
+                && usize::from_le_bytes(dbg_hdr[8..16].try_into().unwrap()) == addr
+        } else {
+            false
+        };
+        if !valid_debug || !(-1..=1).contains(&raw_lock_count) || raw_recursion < 0 {
+            continue;
+        }
+
+        let waiters = stats.waiters.load(Relaxed);
+        let entry_count = stats.entry_count.load(Relaxed);
+        let contention_count = stats.contention_count.load(Relaxed);
+        let (owning_thread, recursion_count, lock_count) = if raw_lock_count == -1 {
+            (0, 0, 0)
+        } else {
+            let rec = raw_recursion.max(if raw_owner != 0 { 1 } else { 0 });
+            let count = 1i32.saturating_add(waiters.min(i32::MAX as u32) as i32);
+            (raw_owner, rec, count)
+        };
+        out.push(CriticalSectionSnapshot {
+            address: addr,
+            lock_type: RTL_CRITSECT_TYPE,
+            creator_backtrace_index: 0,
+            owning_thread,
+            lock_count,
+            contention_count,
+            entry_count,
+            recursion_count,
+            waiting_shared: 0,
+            waiting_exclusive: 0,
+        });
+    }
+    out
+}
+
 #[cold]
 unsafe fn cs_lock_slow(cs: &CriticalSection) {
     let key = cs as *const _ as usize;
@@ -665,6 +820,7 @@ unsafe fn cs_lock_slow(cs: &CriticalSection) {
     }
     if c != -1 {
         let _scope = crate::hitch::Scope::enter(crate::hitch::ActKind::LockWait, key as u64);
+        let wait_stats = CsWaitGuard::enter(key);
         let tracing = crate::wait_trace::enabled();
         let (t_begin, obj_gen) = if tracing {
             let t0 = crate::hitch::now_ns();
@@ -683,6 +839,7 @@ unsafe fn cs_lock_slow(cs: &CriticalSection) {
         let mut last_wake = crate::wait_trace::WakeInfo::empty();
         let mut no_if = None;
         while c != -1 {
+            wait_stats.record_contention();
             if let ParkOutcome::Unparked { wake, .. } = park_on_addr(key, TOKEN_DEFAULT, 0, None, true, &mut no_if, || {
                 cs.lock_count.load(Acquire) == 1
             }) {
@@ -718,7 +875,11 @@ pub unsafe extern "win64" fn InitializeCriticalSectionAndSpinCount(cs: *mut Crit
     InitializeCriticalSectionEx(cs, spin, 0)
 }
 
-pub unsafe extern "win64" fn InitializeCriticalSectionEx(cs: *mut CriticalSection, spin: u32, _flags: u32) -> BOOL {
+pub unsafe extern "win64" fn InitializeCriticalSectionEx(cs: *mut CriticalSection, spin: u32, flags: u32) -> BOOL {
+    if cs.is_null() {
+        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     crate::wait_trace::bump_addr_gen(crate::wait_trace::WaitObjKind::CriticalSection, cs as usize);
     let base = cs as *mut u8;
     std::ptr::write_unaligned(base as *mut usize, usize::MAX);
@@ -727,6 +888,9 @@ pub unsafe extern "win64" fn InitializeCriticalSectionEx(cs: *mut CriticalSectio
     std::ptr::write_unaligned(base.add(0x10) as *mut usize, 0);
     std::ptr::write_unaligned(base.add(0x18) as *mut usize, 0);
     std::ptr::write_unaligned(base.add(0x20) as *mut usize, (spin & 0x7fff_ffff) as usize);
+    let track = (flags & CRITICAL_SECTION_NO_DEBUG_INFO) == 0
+        || (flags & CRITICAL_SECTION_FORCE_DEBUG_INFO) != 0;
+    cs_registry_register(cs as usize, track);
     TRUE
 }
 
@@ -750,6 +914,7 @@ pub unsafe extern "win64" fn UninitializeCriticalSection(cs: *mut CriticalSectio
 
 pub unsafe extern "win64" fn DeleteCriticalSection(cs: *mut CriticalSection) {
     if !cs.is_null() {
+        cs_registry_remove(cs as usize);
         crate::wait_trace::bump_addr_gen(crate::wait_trace::WaitObjKind::CriticalSection, cs as usize);
         // Only MakeCriticalSectionGlobal owns a semaphore. Never close
         // an arbitrary guest value copied into the LockSemaphore field.
@@ -789,6 +954,7 @@ pub unsafe extern "win64" fn EnterCriticalSection(cs: *mut CriticalSection) {
             std::ptr::write_unaligned(base.add(0x08) as *mut i32, 1);
         }
         let _scope = crate::hitch::Scope::enter(crate::hitch::ActKind::LockWait, key as u64);
+        let wait_stats = CsWaitGuard::enter(key);
         let tracing = crate::wait_trace::enabled();
         let (t_begin, obj_gen) = if tracing {
             let t0 = crate::hitch::now_ns();
@@ -807,6 +973,7 @@ pub unsafe extern "win64" fn EnterCriticalSection(cs: *mut CriticalSection) {
         let mut last_wake = crate::wait_trace::WakeInfo::empty();
         let mut no_if = None;
         loop {
+            wait_stats.record_contention();
             if let ParkOutcome::Unparked { wake, .. } = park_on_addr(key, TOKEN_DEFAULT, 0, None, true, &mut no_if, || {
                 let _g = unaligned_lock(key);
                 std::ptr::read_unaligned(base.add(0x08) as *const i32) == 1
@@ -4655,6 +4822,119 @@ mod tests {
             WakeByAddressSingle(std::ptr::null_mut());
             WakeByAddressAll(std::ptr::null_mut());
             assert_eq!(crate::teb::last_error(), 0x1234_5678);
+        }
+    }
+
+    #[test]
+    fn critical_section_registry_tracks_lifecycle_recursion_contention_and_flags() {
+        let mut raw = [0u8; std::mem::size_of::<CriticalSection>() + 16];
+        let cs_aligned = unsafe {
+            let p = raw.as_mut_ptr();
+            let mis = (p as usize) & 7;
+            p.add((8 - mis) & 7).cast::<CriticalSection>()
+        };
+        let mut raw_unaligned = [0u8; std::mem::size_of::<CriticalSection>() + 16];
+        let cs_unaligned = unsafe {
+            let p = raw_unaligned.as_mut_ptr();
+            let mis = (p as usize) & 7;
+            let aligned = p.add((8 - mis) & 7);
+            aligned.add(1).cast::<CriticalSection>()
+        };
+        let mut raw_nodbg = [0u8; std::mem::size_of::<CriticalSection>() + 16];
+        let cs_nodbg = unsafe {
+            let p = raw_nodbg.as_mut_ptr();
+            let mis = (p as usize) & 7;
+            p.add((8 - mis) & 7).cast::<CriticalSection>()
+        };
+        let addr = cs_aligned as usize;
+        let uaddr = cs_unaligned as usize;
+        let naddr = cs_nodbg as usize;
+        let tid = crate::teb::thread_id() as usize;
+
+        unsafe {
+            assert_eq!(InitializeCriticalSectionEx(std::ptr::null_mut(), 0, 0), FALSE);
+            assert_eq!(InitializeCriticalSectionEx(cs_nodbg, 0, CRITICAL_SECTION_NO_DEBUG_INFO), TRUE);
+            assert!(snapshot_critical_sections().iter().all(|s| s.address != naddr));
+            assert_eq!(
+                InitializeCriticalSectionEx(
+                    cs_nodbg,
+                    0,
+                    CRITICAL_SECTION_NO_DEBUG_INFO | CRITICAL_SECTION_FORCE_DEBUG_INFO,
+                ),
+                TRUE
+            );
+            assert!(snapshot_critical_sections().iter().any(|s| s.address == naddr));
+            DeleteCriticalSection(cs_nodbg);
+            assert!(snapshot_critical_sections().iter().all(|s| s.address != naddr));
+
+            InitializeCriticalSection(cs_aligned);
+            InitializeCriticalSection(cs_unaligned);
+            let snap = snapshot_critical_sections()
+                .into_iter()
+                .find(|s| s.address == addr)
+                .expect("initialized CS tracked");
+            assert_eq!(
+                (snap.lock_type, snap.owning_thread, snap.lock_count, snap.recursion_count),
+                (RTL_CRITSECT_TYPE, 0, 0, 0)
+            );
+            assert_eq!((snap.entry_count, snap.contention_count), (0, 0));
+
+            EnterCriticalSection(cs_aligned);
+            EnterCriticalSection(cs_aligned);
+            EnterCriticalSection(cs_unaligned);
+            let held = snapshot_critical_sections()
+                .into_iter()
+                .find(|s| s.address == addr)
+                .unwrap();
+            assert_eq!((held.owning_thread, held.lock_count, held.recursion_count), (tid, 1, 2));
+            let uheld = snapshot_critical_sections()
+                .into_iter()
+                .find(|s| s.address == uaddr)
+                .unwrap();
+            assert_eq!((uheld.owning_thread, uheld.lock_count, uheld.recursion_count), (tid, 1, 1));
+            LeaveCriticalSection(cs_unaligned);
+
+            // Trigger real contention from a second thread while cs_aligned is held.
+            let waiter_started = Arc::new(AtomicBool::new(false));
+            let ws2 = Arc::clone(&waiter_started);
+            let worker = std::thread::spawn(move || {
+                ws2.store(true, Release);
+                EnterCriticalSection(addr as *mut CriticalSection);
+                LeaveCriticalSection(addr as *mut CriticalSection);
+                crate::teb::uninstall();
+            });
+            while !waiter_started.load(Acquire) {
+                std::thread::yield_now();
+            }
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut saw_contended = false;
+            while Instant::now() < deadline {
+                if let Some(s) = snapshot_critical_sections().into_iter().find(|s| s.address == addr) {
+                    if s.lock_count >= 2 && s.entry_count >= 1 && s.contention_count >= 1 {
+                        assert_eq!((s.owning_thread, s.recursion_count), (tid, 2));
+                        saw_contended = true;
+                        break;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            LeaveCriticalSection(cs_aligned);
+            LeaveCriticalSection(cs_aligned);
+            worker.join().unwrap();
+            assert!(saw_contended, "contended waiter should be observed in CS snapshot");
+
+            let after = snapshot_critical_sections()
+                .into_iter()
+                .find(|s| s.address == addr)
+                .unwrap();
+            assert_eq!((after.owning_thread, after.lock_count, after.recursion_count), (0, 0, 0));
+            assert!(after.entry_count >= 1 && after.contention_count >= 1);
+
+            DeleteCriticalSection(cs_aligned);
+            DeleteCriticalSection(cs_unaligned);
+            assert!(snapshot_critical_sections()
+                .iter()
+                .all(|s| s.address != addr && s.address != uaddr));
         }
     }
 }

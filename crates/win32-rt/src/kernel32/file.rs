@@ -3056,6 +3056,7 @@ impl BirthTime for std::fs::Metadata {
 }
 
 mod attrs;
+pub(super) mod move_identity;
 
 pub fn meta_attrs(m: &std::fs::Metadata, name: &str) -> u32 {
     let mut a = 0;

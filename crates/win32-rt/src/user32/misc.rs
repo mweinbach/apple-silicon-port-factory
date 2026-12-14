@@ -27,11 +27,13 @@ pub use jobs::UserHandleGrantAccess;
 
 mod legacy;
 // @exports AlignRects CharNextExW CharPrevExW DisableProcessWindowsGhosting GetAppCompatFlags GetAppCompatFlags2
-// @exports IsImmersiveProcess LoadLocalFonts SetDebugErrorLevel SetSysColorsTemp
+// @exports IsImmersiveProcess LoadLocalFonts MBToWCSEx SetDebugErrorLevel SetSysColorsTemp WCSToMBEx
 pub use legacy::{
     AlignRects, CharNextExW, CharPrevExW, DisableProcessWindowsGhosting, GetAppCompatFlags,
-    GetAppCompatFlags2, IsImmersiveProcess, LoadLocalFonts, SetDebugErrorLevel, SetSysColorsTemp,
+    GetAppCompatFlags2, IsImmersiveProcess, LoadLocalFonts, MBToWCSEx, SetDebugErrorLevel,
+    SetSysColorsTemp, WCSToMBEx,
 };
+pub(crate) use legacy::{disable_process_windows_ghosting, is_process_windows_ghosting_disabled};
 
 mod wallpaper;
 // @exports SetDeskWallpaper
@@ -146,6 +148,7 @@ pub use settings::{
     GetAutoRotationState, GetDisplayAutoRotationPreferences, SetDisplayAutoRotationPreferences,
     ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy, ShutdownBlockReasonQuery,
 };
+pub(crate) use settings::get_display_auto_rotation_preferences_by_process_id;
 
 pub(super) fn forget_window_settings(hwnd: usize) {
     super::dde::quality::forget(hwnd);
@@ -560,6 +563,7 @@ const SPI_GETSHOWSOUNDS: u32 = 0x0038;
 const SPI_GETSTICKYKEYS: u32 = 0x003A;
 const SPI_SETSTICKYKEYS: u32 = 0x003B;
 const SPI_GETSOUNDSENTRY: u32 = 0x0040;
+const SPI_SETSOUNDSENTRY: u32 = 0x0041;
 const SPI_GETHIGHCONTRAST: u32 = 0x0042;
 const SPI_GETSCREENREADER: u32 = 0x0046;
 const SPI_GETANIMATION: u32 = 0x0048;
@@ -616,6 +620,9 @@ struct SpiState {
     toggle_flags: u32,
     filter_keys: [u32; 5],
     mouse_keys: [u32; 6],
+    sound_sentry_flags: u32,
+    sound_sentry_win_effect: u32,
+    sound_sentry_win_msec: u32,
 }
 
 fn spi_state() -> &'static std::sync::Mutex<SpiState> {
@@ -640,6 +647,9 @@ fn spi_state() -> &'static std::sync::Mutex<SpiState> {
             toggle_flags: 0,
             filter_keys: [0; 5],
             mouse_keys: [0; 6],
+            sound_sentry_flags: 0,
+            sound_sentry_win_effect: 0,
+            sound_sentry_win_msec: 0,
         })
     })
 }
@@ -1091,16 +1101,56 @@ unsafe fn spi(action: u32, uparam: u32, pv: *mut u8, wide: bool, dpi_override: O
             TRUE
         }
         SPI_GETSOUNDSENTRY => {
-            if pv.is_null() {
+            // Win64 SOUNDSENTRYW/A is 56 bytes: dwFlags @ +4, iWindowsEffect @ +32,
+            // iWindowsEffectMSec @ +36, lpszWindowsEffectDLL @ +40, iWindowsEffectOrdinal @ +48.
+            if pv.is_null() || !guest::valid(pv as usize, 4, false) {
                 set_error(e::INVALID_PARAMETER);
                 return FALSE;
             }
             let cb = std::ptr::read_unaligned(pv as *const u32) as usize;
-            if cb < 48 {
+            if cb < 56 || !guest::valid(pv as usize, cb, true) {
                 set_error(e::INVALID_PARAMETER);
                 return FALSE;
             }
             std::ptr::write_bytes(pv.add(4), 0, cb - 4);
+            let s = spi_state().lock().unwrap();
+            std::ptr::write_unaligned(pv.add(4) as *mut u32, s.sound_sentry_flags | 2 /* SSF_AVAILABLE */);
+            std::ptr::write_unaligned(pv.add(32) as *mut u32, s.sound_sentry_win_effect);
+            std::ptr::write_unaligned(pv.add(36) as *mut u32, s.sound_sentry_win_msec);
+            TRUE
+        }
+        SPI_SETSOUNDSENTRY => {
+            if pv.is_null() || !guest::valid(pv as usize, 56, false) {
+                set_error(e::INVALID_PARAMETER);
+                return FALSE;
+            }
+            let cb = std::ptr::read_unaligned(pv as *const u32) as usize;
+            if cb < 56 {
+                set_error(e::INVALID_PARAMETER);
+                return FALSE;
+            }
+            let flags = std::ptr::read_unaligned(pv.add(4) as *const u32);
+            if flags & !0x7 != 0 {
+                set_error(e::INVALID_PARAMETER);
+                return FALSE;
+            }
+            let win_effect = std::ptr::read_unaligned(pv.add(32) as *const u32);
+            let win_msec = std::ptr::read_unaligned(pv.add(36) as *const u32);
+            match win_effect {
+                0..=2 => {} // SSWF_NONE, SSWF_TITLE, SSWF_WINDOW
+                3..=4 => {
+                    set_error(err::ERROR_NOT_SUPPORTED);
+                    return FALSE;
+                }
+                _ => {
+                    set_error(e::INVALID_PARAMETER);
+                    return FALSE;
+                }
+            }
+            let mut s = spi_state().lock().unwrap();
+            s.sound_sentry_flags = flags & !2;
+            s.sound_sentry_win_effect = win_effect;
+            s.sound_sentry_win_msec = win_msec;
             TRUE
         }
         SPI_GETANIMATION => {
@@ -2100,7 +2150,7 @@ pub use self::menu::bar::{
 pub(crate) use self::menu::bar::menu_bar_height;
 // @exports CreateMenu CreatePopupMenu IsMenu DestroyMenu GetMenu
 // @exports SetMenu GetSystemMenu DrawMenuBar GetSubMenu GetMenuItemCount
-// @exports GetMenuItemID GetMenuState AppendMenuW AppendMenuA InsertMenuW
+// @exports GetMenuItemID GetMenuIndex GetMenuState AppendMenuW AppendMenuA InsertMenuW
 // @exports InsertMenuA ModifyMenuW ModifyMenuA ChangeMenuA ChangeMenuW
 // @exports RemoveMenu DeleteMenu EnableMenuItem CheckMenuItem CheckMenuRadioItem
 // @exports SetMenuDefaultItem GetMenuDefaultItem GetMenuCheckMarkDimensions SetMenuItemBitmaps InsertMenuItemW
@@ -2111,14 +2161,14 @@ pub use self::menu::{
     AppendMenuA, AppendMenuW, ChangeMenuA, ChangeMenuW, CheckMenuItem,
     CheckMenuRadioItem, CreateMenu, CreatePopupMenu, DeleteMenu, DestroyMenu,
     DrawMenuBar, EnableMenuItem, GetMenu, GetMenuCheckMarkDimensions, GetMenuContextHelpId,
-    GetMenuDefaultItem, GetMenuInfo, GetMenuItemCount, GetMenuItemID, GetMenuItemInfoA,
+    GetMenuDefaultItem, GetMenuIndex, GetMenuInfo, GetMenuItemCount, GetMenuItemID, GetMenuItemInfoA,
     GetMenuItemInfoW, GetMenuState, GetMenuStringA, GetMenuStringW, GetSubMenu,
     GetSystemMenu, InsertMenuA, InsertMenuItemA, InsertMenuItemW, InsertMenuW,
     IsMenu, LoadMenuA, LoadMenuIndirectA, LoadMenuIndirectW, LoadMenuW,
     ModifyMenuA, ModifyMenuW, RemoveMenu, SetMenu, SetMenuContextHelpId,
     SetMenuDefaultItem, SetMenuInfo, SetMenuItemBitmaps, SetMenuItemInfoA, SetMenuItemInfoW,
 };
-pub(crate) use self::menu::{attach_menu, forget_window_menus};
+pub(crate) use self::menu::{attach_menu, forget_window_menus, set_menu_flag_rtl};
 
 mod accelerator;
 // @exports CopyAcceleratorTableA CopyAcceleratorTableW CreateAcceleratorTableA
@@ -2935,7 +2985,8 @@ fn dpi_context_bits(context: isize) -> u32 {
         -3 => 0x12,
         -4 => DPI_PER_MONITOR_V2,
         -5 => DPI_UNAWARE | DPI_GDI_SCALED,
-        _ => context as u32,
+        _ if (context as usize) <= u32::MAX as usize => context as u32,
+        _ => 0,
     }
 }
 
@@ -3095,8 +3146,13 @@ pub unsafe extern "win64" fn GetWindowDpiHostingBehavior(hwnd: HWND) -> i32 {
 }
 
 pub unsafe extern "win64" fn EnableNonClientDpiScaling(hwnd: HWND) -> BOOL {
-    if !window::exists(hwnd as usize) {
+    let Some(w) = window::get(hwnd as usize) else {
         set_error(e::INVALID_WINDOW_HANDLE);
+        return FALSE;
+    };
+    // Microsoft Learn: EnableNonClientDpiScaling supports only top-level windows.
+    if w.data().style & ws::CHILD != 0 {
+        set_error(err::ERROR_NOT_SUPPORTED);
         return FALSE;
     }
     // The runtime applies native non-client insets to per-monitor windows.
@@ -3104,6 +3160,7 @@ pub unsafe extern "win64" fn EnableNonClientDpiScaling(hwnd: HWND) -> BOOL {
         set_error(err::ERROR_NOT_SUPPORTED);
         return FALSE;
     }
+    w.data().nc_dpi_scaling = true;
     TRUE
 }
 
@@ -3205,8 +3262,22 @@ pub unsafe extern "win64" fn NotifyWinEvent(event: u32, hwnd: HWND, object: i32,
     dispatch_win_event(event, hwnd as usize, object, child);
 }
 
-pub unsafe extern "win64" fn AllowSetForegroundWindow(_pid: u32) -> BOOL {
+pub(crate) unsafe fn trigger_sound_sentry() -> BOOL {
+    let (flags, win_effect) = {
+        let s = spi_state().lock().unwrap();
+        (s.sound_sentry_flags, s.sound_sentry_win_effect)
+    };
+    if (flags & 1) != 0 && matches!(win_effect, 1 | 2) {
+        let fg = input::GetForegroundWindow();
+        if !fg.is_null() {
+            let _ = window::FlashWindow(fg, TRUE);
+        }
+    }
     TRUE
+}
+
+pub unsafe extern "win64" fn AllowSetForegroundWindow(pid: u32) -> BOOL {
+    input::allow_set_foreground_window(pid)
 }
 
 pub unsafe extern "win64" fn GetWindowTextLengthA(hwnd: HWND) -> i32 {
@@ -3952,8 +4023,12 @@ pub unsafe extern "win64" fn GetProcessUIContextInformation(
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    pub(crate) fn set_process_windows_ghosting_disabled_for_test(disabled: bool) {
+        legacy::tests::set_process_windows_ghosting_disabled_for_test(disabled);
+    }
 
     pub(in crate::user32) fn set_force_defer_guest_hooks(defer: bool) {
         FORCE_DEFER_GUEST_HOOKS.store(defer, Ordering::Release);
@@ -4995,16 +5070,24 @@ pub(super) mod tests {
     #[test]
     fn wsprintf_a_and_w_format_varargs_and_cap_at_1023() {
         unsafe {
+            // The x86-64 variadic entry is a naked thunk with no Rust
+            // parameters. Call both exports using this fixture's Win64 slots.
+            type Printf = unsafe extern "win64" fn(
+                u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64,
+            ) -> i32;
+            let print_a: Printf = std::mem::transmute(crate::lookup("user32.dll", "wsprintfA").unwrap());
+            let print_w: Printf = std::mem::transmute(crate::lookup("user32.dll", "wsprintfW").unwrap());
+
             let mut abuf = [0u8; 1040];
             let fmt_a = c"val=%d hex=%x str=%s".as_ptr() as u64;
             let s_arg = c"ok".as_ptr() as u64;
-            let n = wsprintfA(abuf.as_mut_ptr() as u64, fmt_a, 42, 0xAB, s_arg, 0, 0, 0, 0, 0, 0, 0);
+            let n = print_a(abuf.as_mut_ptr() as u64, fmt_a, 42, 0xAB, s_arg, 0, 0, 0, 0, 0, 0, 0);
             assert_eq!(n, 20);
             assert_eq!(crate::strings::from_ansi(abuf.as_ptr()), "val=42 hex=ab str=ok");
 
             // 1024-char cap (max 1023 formatted chars + NUL).
             let long_str = format!("{}\0", "X".repeat(1200));
-            let n_cap = wsprintfA(
+            let n_cap = print_a(
                 abuf.as_mut_ptr() as u64,
                 c"%s".as_ptr() as u64,
                 long_str.as_ptr() as u64,
@@ -5016,7 +5099,7 @@ pub(super) mod tests {
             let mut wbuf = [0u16; 1040];
             let fmt_w = crate::strings::to_wide_z("val=%d hex=%X str=%s");
             let ws_arg = crate::strings::to_wide_z("wide");
-            let wn = wsprintfW(
+            let wn = print_w(
                 wbuf.as_mut_ptr() as u64,
                 fmt_w.as_ptr() as u64,
                 42,
@@ -5029,7 +5112,7 @@ pub(super) mod tests {
 
             let long_w = crate::strings::to_wide_z(&"Y".repeat(1200));
             let fmt_ws = crate::strings::to_wide_z("%s");
-            let wn_cap = wsprintfW(
+            let wn_cap = print_w(
                 wbuf.as_mut_ptr() as u64,
                 fmt_ws.as_ptr() as u64,
                 long_w.as_ptr() as u64,
@@ -5056,7 +5139,7 @@ pub(super) mod tests {
             for (k, &ch) in fmt_odd_w.iter().enumerate() {
                 std::ptr::write_unaligned(odd_fmt.add(k), ch);
             }
-            let wn_odd = wsprintfW(
+            let wn_odd = print_w(
                 odd_out as u64,
                 odd_fmt as u64,
                 odd_arg as u64,
@@ -5070,7 +5153,7 @@ pub(super) mod tests {
             assert_eq!(raw[0], 0xA5);
 
             let mut abuf_odd = [0u8; 64];
-            let na_odd = wsprintfA(
+            let na_odd = print_a(
                 abuf_odd.as_mut_ptr() as u64,
                 c"S=%S ls=%ls p=%.2S".as_ptr() as u64,
                 odd_arg as u64,
@@ -5084,30 +5167,30 @@ pub(super) mod tests {
             // %c / %C with 0 argument must emit an embedded NUL, count it in the return length,
             // and continue formatting subsequent characters rather than terminating early.
             let mut nul_a = [0xFFu8; 16];
-            let n_c = wsprintfA(nul_a.as_mut_ptr() as u64, c"a%cb".as_ptr() as u64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+            let n_c = print_a(nul_a.as_mut_ptr() as u64, c"a%cb".as_ptr() as u64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
             assert_eq!(n_c, 3);
             assert_eq!(&nul_a[..4], &[b'a', 0, b'b', 0]);
 
             let mut nul_a_upper = [0xFFu8; 16];
-            let n_cu = wsprintfA(nul_a_upper.as_mut_ptr() as u64, c"a%Cb".as_ptr() as u64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+            let n_cu = print_a(nul_a_upper.as_mut_ptr() as u64, c"a%Cb".as_ptr() as u64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
             assert_eq!(n_cu, 3);
             assert_eq!(&nul_a_upper[..4], &[b'a', 0, b'b', 0]);
 
             let mut nul_w = [0xFFFFu16; 16];
             let fmt_wc0 = crate::strings::to_wide_z("a%cb");
-            let nw_c = wsprintfW(nul_w.as_mut_ptr() as u64, fmt_wc0.as_ptr() as u64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+            let nw_c = print_w(nul_w.as_mut_ptr() as u64, fmt_wc0.as_ptr() as u64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
             assert_eq!(nw_c, 3);
             assert_eq!(&nul_w[..4], &[b'a' as u16, 0, b'b' as u16, 0]);
 
             let mut nul_w_upper = [0xFFFFu16; 16];
             let fmt_wcu0 = crate::strings::to_wide_z("a%Cb");
-            let nw_cu = wsprintfW(nul_w_upper.as_mut_ptr() as u64, fmt_wcu0.as_ptr() as u64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+            let nw_cu = print_w(nul_w_upper.as_mut_ptr() as u64, fmt_wcu0.as_ptr() as u64, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
             assert_eq!(nw_cu, 3);
             assert_eq!(&nul_w_upper[..4], &[b'a' as u16, 0, b'b' as u16, 0]);
 
             // Precision must not limit %c / %C output.
             let mut prec_a = [0u8; 32];
-            let n_prec_a = wsprintfA(
+            let n_prec_a = print_a(
                 prec_a.as_mut_ptr() as u64,
                 c"%.0c|%.0C|%4.0c|%-4.0C".as_ptr() as u64,
                 b'X' as u64,
@@ -5121,7 +5204,7 @@ pub(super) mod tests {
 
             let mut prec_w = [0u16; 32];
             let fmt_wprec = crate::strings::to_wide_z("%.0c|%.0C|%4.0c|%-4.0C");
-            let n_prec_w = wsprintfW(
+            let n_prec_w = print_w(
                 prec_w.as_mut_ptr() as u64,
                 fmt_wprec.as_ptr() as u64,
                 b'X' as u64,

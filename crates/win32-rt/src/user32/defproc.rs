@@ -273,6 +273,9 @@ pub unsafe fn def_window_proc(hwnd: usize, msg: u32, wparam: WPARAM, lparam: LPA
             0
         }
         wm::MOUSEACTIVATE => {
+            if window::is_child_no_activate(hwnd) {
+                return 3; // MA_NOACTIVATE
+            }
             if let Some(parent) = child_parent(hwnd) {
                 let result = send_message(parent, msg, wparam, lparam);
                 if result != 0 { return result; }

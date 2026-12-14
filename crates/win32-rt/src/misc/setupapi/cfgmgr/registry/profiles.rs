@@ -162,6 +162,52 @@ fn read_flags(entry: &DevEntry, profile: u32) -> Result<u32, u32> {
     }
 }
 
+pub(in super::super::super) fn update_hw_prof_flags(
+    entry: &DevEntry,
+    profile: u32,
+    set_bits: u32,
+    clear_bits: u32,
+) -> Result<u32, u32> {
+    if profile != 0 {
+        let current = current_profile()?;
+        if profile != current {
+            return Err(CR_CALL_NOT_IMPLEMENTED);
+        }
+        let registered = format!(r"{PROFILES}\{current:04}");
+        let _profile = OwnedKey(open(HKLM, &registered, KEY_QUERY_VALUE, OPEN_EXISTING)?);
+    }
+    let key = OwnedKey(open_node(
+        entry,
+        KEY_READ_WRITE,
+        0,
+        OPEN_ALWAYS,
+        CM_REGISTRY_CONFIG,
+    )?);
+    let old = match dword(&key, "CSConfigFlags") {
+        Ok(bits) if bits & !CSCONFIGFLAG_BITS == 0 => bits,
+        Ok(_) => return Err(CR_INVALID_DATA),
+        Err(CR_NO_SUCH_VALUE) => 0,
+        Err(cr) => return Err(cr),
+    };
+    let updated = (old & !clear_bits) | (set_bits & CSCONFIGFLAG_BITS);
+    let value_name = to_wide_z("CSConfigFlags");
+    let raw = updated.to_le_bytes();
+    let status = unsafe {
+        crate::advapi32::RegSetValueExW(
+            key.0,
+            value_name.as_ptr(),
+            0,
+            REG_DWORD,
+            raw.as_ptr(),
+            raw.len() as u32,
+        )
+    };
+    if status != 0 {
+        return Err(map_status(status));
+    }
+    Ok(updated)
+}
+
 unsafe fn hw_flags<T: Unit>(id: *const T, profile: u32, out: *mut u32, flags: u32) -> u32 {
     if flags != 0 {
         return CR_INVALID_FLAG;

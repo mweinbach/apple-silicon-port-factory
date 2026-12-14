@@ -29,10 +29,11 @@ pub use file::{SdbOpenApphelpDetailsDatabase, SdbOpenApphelpResourceFile};
 
 mod writer;
 pub use writer::*;
-// @exports SdbWriteNULLTag SdbWriteWORDTag SdbWriteDWORDTag SdbWriteQWORDTag
-// @exports SdbWriteStringTag SdbWriteStringRefTag SdbWriteBinaryTag SdbWriteBinaryTagFromFile
+// @exports SdbWriteNULLTag SdbWriteBYTETag SdbWriteWORDTag SdbWriteDWORDTag SdbWriteQWORDTag
+// @exports SdbWriteStringTag SdbWriteStringTagDirect SdbWriteStringRefTag SdbWriteBinaryTag SdbWriteBinaryTagFromFile
 // @exports SdbBeginWriteListTag SdbEndWriteListTag SdbDeclareIndex SdbCommitIndexes
-// @exports SdbStartIndexing SdbStopIndexing SdbMakeIndexKeyFromString SdbGetIndex SdbFindFirstDWORDIndexedTag
+// @exports SdbStartIndexing SdbStopIndexing SdbMakeIndexKeyFromString SdbGetIndex
+// @exports SdbFindFirstDWORDIndexedTag SdbFindNextDWORDIndexedTag SdbFindFirstStringIndexedTag SdbFindNextStringIndexedTag
 
 mod query;
 pub use query::*;
@@ -40,7 +41,8 @@ pub use query::*;
 
 mod information;
 pub use information::*;
-// @exports SdbGetDatabaseInformation SdbFreeDatabaseInformation SdbGetStandardDatabaseGUID SdbIsStandardDatabase
+// @exports SdbGetDatabaseInformation SdbGetDatabaseInformationByName SdbFreeDatabaseInformation
+// @exports SdbGetStandardDatabaseGUID SdbIsStandardDatabase SdbReadApphelpDetailsData
 
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[];
@@ -343,6 +345,16 @@ impl PdbData {
             child = self.next_child(parent, child);
         }
         None
+    }
+
+    fn read_word(&self, tagid: u32, default: u16) -> u16 {
+        let tag = self.tag_at(tagid);
+        if (tag & TAG_TYPE_MASK) != TAG_TYPE_WORD {
+            return default;
+        }
+        self.record_bounds(tagid)
+            .and_then(|(off, _, _)| le_u16(&self.bytes, off))
+            .unwrap_or(default)
     }
 
     fn read_dword(&self, tagid: u32, default: u32) -> u32 {
@@ -1238,6 +1250,90 @@ pub unsafe extern "win64" fn SdbIsTagrefFromLocalDB(tagref: u32) -> BOOL {
     }
 }
 
+fn resolve_tagref<'a>(state: &'a ApphelpState, hsdb: HANDLE, tagref: u32) -> Option<&'a PdbData> {
+    if hsdb.is_null() || tagref & 0xF000_0000 != 0 {
+        return None;
+    }
+    let pdb = state.hsdbs.get(&(hsdb as usize))?.main_pdb;
+    let db = state.pdbs.get(&pdb)?;
+    db.contains_record(tagref).then_some(db)
+}
+
+pub unsafe extern "win64" fn SdbFindFirstTagRef(hsdb: HANDLE, parent: u32, tag: u16) -> u32 {
+    let state = apphelp_state().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(db) = resolve_tagref(&state, hsdb, parent) else {
+        return TAGID_NULL;
+    };
+    let mut cur = db.first_child(parent);
+    while cur != TAGID_NULL {
+        if db.tag_at(cur) == tag {
+            return cur;
+        }
+        cur = db.next_child(parent, cur);
+    }
+    TAGID_NULL
+}
+
+pub unsafe extern "win64" fn SdbFindNextTagRef(hsdb: HANDLE, parent: u32, prev: u32) -> u32 {
+    if prev == TAGID_NULL || (parent | prev) & 0xF000_0000 != 0 {
+        return TAGID_NULL;
+    }
+    let state = apphelp_state().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(db) = resolve_tagref(&state, hsdb, parent) else {
+        return TAGID_NULL;
+    };
+    if !db.contains_record(prev) {
+        return TAGID_NULL;
+    }
+    let wanted = db.tag_at(prev);
+    let mut cur = db.next_child(parent, prev);
+    while cur != TAGID_NULL {
+        if db.tag_at(cur) == wanted {
+            return cur;
+        }
+        cur = db.next_child(parent, cur);
+    }
+    TAGID_NULL
+}
+
+pub unsafe extern "win64" fn SdbReadWORDTagRef(hsdb: HANDLE, tagref: u32, default: u16) -> u16 {
+    let state = apphelp_state().lock().unwrap_or_else(|e| e.into_inner());
+    resolve_tagref(&state, hsdb, tagref).map_or(default, |db| db.read_word(tagref, default))
+}
+
+pub unsafe extern "win64" fn SdbReadDWORDTagRef(hsdb: HANDLE, tagref: u32, default: u32) -> u32 {
+    let state = apphelp_state().lock().unwrap_or_else(|e| e.into_inner());
+    resolve_tagref(&state, hsdb, tagref).map_or(default, |db| db.read_dword(tagref, default))
+}
+
+pub unsafe extern "win64" fn SdbReadQWORDTagRef(hsdb: HANDLE, tagref: u32, default: u64) -> u64 {
+    let state = apphelp_state().lock().unwrap_or_else(|e| e.into_inner());
+    resolve_tagref(&state, hsdb, tagref).map_or(default, |db| db.read_qword(tagref, default))
+}
+
+pub unsafe extern "win64" fn SdbReadStringTagRef(
+    hsdb: HANDLE,
+    tagref: u32,
+    buf: LPWSTR,
+    buf_chars: u32,
+) -> BOOL {
+    if buf.is_null() || buf_chars == 0 {
+        return FALSE;
+    }
+    let state = apphelp_state().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(s) = resolve_tagref(&state, hsdb, tagref).and_then(|db| db.read_string(tagref)) else {
+        return FALSE;
+    };
+    let needed = s.encode_utf16().count() + 1;
+    if (buf_chars as usize) < needed
+        || crate::kernel32::memory::inaccessible(buf as usize, needed * 2, true).is_some()
+    {
+        return FALSE;
+    }
+    write_wide_z(buf, buf_chars as usize, &s);
+    TRUE
+}
+
 pub unsafe extern "win64" fn SdbGetDatabaseID(pdb: HANDLE, guid_out: *mut Guid) -> BOOL {
     if pdb.is_null() || guid_out.is_null() {
         return FALSE;
@@ -1408,6 +1504,118 @@ mod tests {
             assert!(SdbGetBinaryTagData(handle, u32::MAX).is_null());
             SdbCloseDatabase(handle);
             assert!(SdbGetBinaryTagData(handle, binary_id).is_null());
+        }
+    }
+
+    #[test]
+    fn tagref_navigation_reads_and_exports_match_hsdb_contract() {
+        for sym in [
+            "SdbWriteBYTETag",
+            "SdbWriteStringTagDirect",
+            "SdbFindNextDWORDIndexedTag",
+            "SdbFindFirstStringIndexedTag",
+            "SdbFindNextStringIndexedTag",
+            "SdbGetDatabaseInformationByName",
+            "SdbReadApphelpDetailsData",
+            "SdbFindFirstTagRef",
+            "SdbFindNextTagRef",
+            "SdbReadWORDTagRef",
+            "SdbReadDWORDTagRef",
+            "SdbReadQWORDTagRef",
+            "SdbReadStringTagRef",
+        ] {
+            assert!(crate::lookup("apphelp.dll", sym).is_some(), "missing apphelp.dll!{sym}");
+        }
+
+        // Build an SDB with DATABASE -> two EXE entries containing WORD/DWORD/QWORD/STRINGREF.
+        let mut st_item = Vec::new();
+        for u in to_wide_z("FirstExe") {
+            st_item.extend_from_slice(&u.to_le_bytes());
+        }
+        let mut st_body = Vec::new();
+        st_body.extend_from_slice(&TAG_STRINGTABLE_ITEM.to_le_bytes());
+        st_body.extend_from_slice(&(st_item.len() as u32).to_le_bytes());
+        st_body.extend_from_slice(&st_item);
+
+        let mut exe1_body = Vec::new();
+        exe1_body.extend_from_slice(&TAG_NAME.to_le_bytes());
+        exe1_body.extend_from_slice(&6u32.to_le_bytes());
+        exe1_body.extend_from_slice(&TAG_INDEX_TAG.to_le_bytes()); // TAG_TYPE_WORD
+        exe1_body.extend_from_slice(&0xBEEFu16.to_le_bytes());
+        exe1_body.extend_from_slice(&TAG_SIZE.to_le_bytes());
+        exe1_body.extend_from_slice(&0x1122_3344u32.to_le_bytes());
+        exe1_body.extend_from_slice(&TAG_TIME.to_le_bytes());
+        exe1_body.extend_from_slice(&0x0102_0304_0506_0708u64.to_le_bytes());
+
+        let mut exe2_body = Vec::new();
+        exe2_body.extend_from_slice(&TAG_SIZE.to_le_bytes());
+        exe2_body.extend_from_slice(&0x5566_7788u32.to_le_bytes());
+
+        let mut db_body = Vec::new();
+        db_body.extend_from_slice(&TAG_EXE.to_le_bytes());
+        db_body.extend_from_slice(&(exe1_body.len() as u32).to_le_bytes());
+        db_body.extend_from_slice(&exe1_body);
+        db_body.extend_from_slice(&TAG_EXE.to_le_bytes());
+        db_body.extend_from_slice(&(exe2_body.len() as u32).to_le_bytes());
+        db_body.extend_from_slice(&exe2_body);
+
+        let mut bytes = PdbData::empty().bytes;
+        bytes.extend_from_slice(&TAG_DATABASE.to_le_bytes());
+        bytes.extend_from_slice(&(db_body.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&db_body);
+        bytes.extend_from_slice(&TAG_STRINGTABLE.to_le_bytes());
+        bytes.extend_from_slice(&(st_body.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&st_body);
+
+        let pdb_h = alloc_handle();
+        let hsdb_h = alloc_handle();
+        {
+            let mut st = apphelp_state().lock().unwrap_or_else(|e| e.into_inner());
+            st.pdbs.insert(pdb_h, PdbData::from_bytes(bytes).unwrap());
+            st.hsdbs.insert(hsdb_h, HsdbContext { main_pdb: pdb_h });
+        }
+        let hsdb = hsdb_h as HANDLE;
+
+        unsafe {
+            let tr_db = SdbFindFirstTagRef(hsdb, TAGID_ROOT, TAG_DATABASE);
+            assert_ne!(tr_db, TAGID_NULL);
+            let tr_exe1 = SdbFindFirstTagRef(hsdb, tr_db, TAG_EXE);
+            assert_ne!(tr_exe1, TAGID_NULL);
+            let tr_exe2 = SdbFindNextTagRef(hsdb, tr_db, tr_exe1);
+            assert_ne!(tr_exe2, TAGID_NULL);
+            assert_ne!(tr_exe1, tr_exe2);
+            assert_eq!(SdbFindNextTagRef(hsdb, tr_db, tr_exe2), TAGID_NULL);
+
+            let tr_word = SdbFindFirstTagRef(hsdb, tr_exe1, TAG_INDEX_TAG);
+            let tr_dword = SdbFindFirstTagRef(hsdb, tr_exe1, TAG_SIZE);
+            let tr_qword = SdbFindFirstTagRef(hsdb, tr_exe1, TAG_TIME);
+            let tr_name = SdbFindFirstTagRef(hsdb, tr_exe1, TAG_NAME);
+            let tr_size2 = SdbFindFirstTagRef(hsdb, tr_exe2, TAG_SIZE);
+
+            assert_eq!(SdbReadWORDTagRef(hsdb, tr_word, 0), 0xBEEF);
+            assert_eq!(SdbReadDWORDTagRef(hsdb, tr_dword, 0), 0x1122_3344);
+            assert_eq!(SdbReadQWORDTagRef(hsdb, tr_qword, 0), 0x0102_0304_0506_0708);
+            assert_eq!(SdbReadDWORDTagRef(hsdb, tr_size2, 0), 0x5566_7788);
+
+            // Wrong type, interior offset, and local-DB TAGREF return defaults.
+            assert_eq!(SdbReadWORDTagRef(hsdb, tr_dword, 0xCAFE), 0xCAFE);
+            assert_eq!(SdbReadDWORDTagRef(hsdb, tr_dword + 1, 7), 7);
+            assert_eq!(SdbReadDWORDTagRef(hsdb, tr_dword | 0x1000_0000, 9), 9);
+            assert_eq!(SdbReadQWORDTagRef(hsdb, tr_word, 0xDEAD), 0xDEAD);
+
+            // Unaligned wide string buffer & insufficient buffer rejection.
+            let mut raw = [0x99u8; 40];
+            let unaligned = raw.as_mut_ptr().add(1).cast::<u16>();
+            assert_eq!(SdbReadStringTagRef(hsdb, tr_name, unaligned, 4), FALSE);
+            assert_eq!(raw, [0x99; 40]);
+            assert_eq!(SdbReadStringTagRef(hsdb, tr_name, unaligned, 16), TRUE);
+            assert_eq!(read_wide_z(unaligned, 16), "FirstExe");
+            assert_eq!(raw[0], 0x99);
+            assert_eq!(SdbReadStringTagRef(hsdb, tr_dword, unaligned, 16), FALSE);
+
+            SdbReleaseDatabase(hsdb);
+            assert_eq!(SdbFindFirstTagRef(hsdb, TAGID_ROOT, TAG_DATABASE), TAGID_NULL);
+            assert_eq!(SdbReadDWORDTagRef(hsdb, tr_dword, 123), 123);
         }
     }
 }

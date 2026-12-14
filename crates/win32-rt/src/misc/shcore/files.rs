@@ -7,8 +7,8 @@ use crate::com::{self, ComObj, Guid, IID_ISequentialStream, IID_IStream};
 use crate::kernel32::{file, string::mb_to_wide, threads::CloseHandle};
 use crate::misc::{coml2::STATSTG, ole32::CoTaskMemAlloc};
 use crate::types::{
-    err, BOOL, E_FAIL, E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY, FALSE, FILETIME, HANDLE, HRESULT,
-    INVALID_HANDLE_VALUE, S_FALSE, S_OK,
+    err, BOOL, E_FAIL, E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER, FALSE, FILETIME, HANDLE,
+    HRESULT, INVALID_HANDLE_VALUE, S_FALSE, S_OK,
 };
 use std::ffi::c_void;
 use std::ptr::null_mut;
@@ -36,6 +36,7 @@ const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
 // The NT UNICODE_STRING byte length, including room for a terminator, is a USHORT.
 const MAX_PATH_UNITS: usize = u16::MAX as usize / 2;
 const CREATE_NEW: u32 = 1;
+const CREATE_ALWAYS: u32 = 2;
 const OPEN_EXISTING: u32 = 3;
 const OPEN_ALWAYS: u32 = 4;
 const FILE_BEGIN: u32 = 0;
@@ -423,6 +424,51 @@ pub unsafe extern "win64" fn SHCreateStreamOnFileA(
     };
     wide.push(0);
     SHCreateStreamOnFileW(wide.as_ptr(), mode, out)
+}
+
+/// Translate COM `STGM_*` flags into `CreateFile` access, share mode, and
+/// creation disposition parameters (SHCORE #104, SHLWAPI #486).
+/// Matches `SHCreateStreamOnFileEx` (Wine 12 `dlls/shcore/main.c` and
+/// Airesoft `_ModeToCreateFileFlags@20`).
+pub(in crate::misc) unsafe extern "win64" fn ModeToCreateFileFlags(
+    mode: u32,
+    create: BOOL,
+    desired_access: *mut u32,
+    share_mode: *mut u32,
+    disposition: *mut u32,
+) -> HRESULT {
+    use crate::misc::shell32::accessible;
+    if !accessible(desired_access, 1, true)
+        || !accessible(share_mode, 1, true)
+        || !accessible(disposition, 1, true)
+    {
+        return E_POINTER;
+    }
+    if mode & !0x0000_f0ff != 0 {
+        return E_INVALIDARG;
+    }
+    let access = match mode & 0xf {
+        STGM_READ => GENERIC_READ,
+        STGM_WRITE | STGM_READWRITE => GENERIC_READ | GENERIC_WRITE,
+        _ => return E_INVALIDARG,
+    };
+    let share = match mode & 0xf0 {
+        0 | STGM_SHARE_DENY_NONE => FILE_SHARE_READ | FILE_SHARE_WRITE,
+        STGM_SHARE_DENY_READ => FILE_SHARE_WRITE,
+        STGM_SHARE_DENY_WRITE => FILE_SHARE_READ,
+        STGM_SHARE_EXCLUSIVE => 0,
+        _ => return E_INVALIDARG,
+    };
+    let disp = match mode & 0xf000 {
+        0 if create != FALSE => CREATE_NEW,
+        0 => OPEN_EXISTING,
+        STGM_CREATE => CREATE_ALWAYS,
+        _ => return E_INVALIDARG,
+    };
+    desired_access.write_unaligned(access);
+    share_mode.write_unaligned(share);
+    disposition.write_unaligned(disp);
+    S_OK
 }
 
 #[cfg(test)]
@@ -1001,6 +1047,87 @@ mod tests {
             let reader = f.open(STGM_READ);
             assert_eq!(com_call_release(reader), 0);
             assert_eq!(std::fs::read(f.host()).unwrap(), b"untouched");
+        }
+    }
+
+    #[test]
+    fn mode_to_create_file_flags_translates_stgm_modes_and_validates_args() {
+        assert_eq!(
+            crate::lookup_ordinal("shcore.dll", 104),
+            Some(ModeToCreateFileFlags as *const ())
+        );
+        assert_eq!(
+            crate::lookup_ordinal("shlwapi.dll", 486),
+            Some(ModeToCreateFileFlags as *const ())
+        );
+        assert!(crate::lookup("shcore.dll", "ModeToCreateFileFlags").is_none());
+        assert!(crate::lookup("shlwapi.dll", "ModeToCreateFileFlags").is_none());
+        assert!(crate::lookup("shcore.dll", "#104").is_none());
+        assert!(crate::lookup("shlwapi.dll", "#486").is_none());
+
+        unsafe {
+            let mut raw = [0xaau8; 18];
+            let access = raw.as_mut_ptr().add(1).cast::<u32>();
+            let share = raw.as_mut_ptr().add(7).cast::<u32>();
+            let disp = raw.as_mut_ptr().add(13).cast::<u32>();
+
+            assert_eq!(
+                ModeToCreateFileFlags(STGM_READ | STGM_SHARE_DENY_WRITE, FALSE, access, share, disp),
+                S_OK
+            );
+            assert_eq!(access.read_unaligned(), GENERIC_READ);
+            assert_eq!(share.read_unaligned(), FILE_SHARE_READ);
+            assert_eq!(disp.read_unaligned(), OPEN_EXISTING);
+            assert_eq!((raw[0], raw[5], raw[6], raw[11], raw[12], raw[17]), (0xaa, 0xaa, 0xaa, 0xaa, 0xaa, 0xaa));
+
+            assert_eq!(
+                ModeToCreateFileFlags(STGM_WRITE | STGM_SHARE_DENY_READ, TRUE, access, share, disp),
+                S_OK
+            );
+            assert_eq!(access.read_unaligned(), GENERIC_READ | GENERIC_WRITE);
+            assert_eq!(share.read_unaligned(), FILE_SHARE_WRITE);
+            assert_eq!(disp.read_unaligned(), CREATE_NEW);
+
+            assert_eq!(
+                ModeToCreateFileFlags(STGM_READWRITE | STGM_SHARE_EXCLUSIVE | STGM_CREATE, FALSE, access, share, disp),
+                S_OK
+            );
+            assert_eq!(access.read_unaligned(), GENERIC_READ | GENERIC_WRITE);
+            assert_eq!(share.read_unaligned(), 0);
+            assert_eq!(disp.read_unaligned(), CREATE_ALWAYS);
+
+            assert_eq!(
+                ModeToCreateFileFlags(STGM_READ | STGM_SHARE_DENY_NONE, FALSE, access, share, disp),
+                S_OK
+            );
+            assert_eq!(share.read_unaligned(), FILE_SHARE_READ | FILE_SHARE_WRITE);
+
+            // Invalid or unsupported flag bits leave caller outputs untouched.
+            access.write_unaligned(0x1111_2222);
+            share.write_unaligned(0x3333_4444);
+            disp.write_unaligned(0x5555_6666);
+            for bad in [
+                3u32,
+                0x50,
+                0x0100,
+                0x2000,
+                STGM_TRANSACTED,
+                STGM_CONVERT,
+                0x0004_0000, // STGM_PRIORITY
+                STGM_DELETEONRELEASE,
+                0x8000_0000,
+                STGM_READWRITE | STGM_SHARE_EXCLUSIVE | STGM_TRANSACTED,
+            ] {
+                assert_eq!(ModeToCreateFileFlags(bad, FALSE, access, share, disp), E_INVALIDARG);
+            }
+            assert_eq!(access.read_unaligned(), 0x1111_2222);
+            assert_eq!(share.read_unaligned(), 0x3333_4444);
+            assert_eq!(disp.read_unaligned(), 0x5555_6666);
+
+            // Null or invalid output pointers fail with E_POINTER.
+            assert_eq!(ModeToCreateFileFlags(STGM_READ, FALSE, null_mut(), share, disp), E_POINTER);
+            assert_eq!(ModeToCreateFileFlags(STGM_READ, FALSE, access, null_mut(), disp), E_POINTER);
+            assert_eq!(ModeToCreateFileFlags(STGM_READ, FALSE, access, share, null_mut()), E_POINTER);
         }
     }
 }

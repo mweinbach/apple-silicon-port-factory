@@ -41,6 +41,98 @@ unsafe fn gather(count: u32, values: *const *const u8, sizes: *const u32) -> Res
     Ok(bytes)
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct KeyVerifyParams {
+    cb_size: u32,
+    encoding: u32,
+    provider: usize,
+}
+const _: () = assert!(size_of::<KeyVerifyParams>() == 16);
+
+pub unsafe extern "win64" fn CryptVerifyMessageSignatureWithKey(
+    params: *const c_void,
+    public_key_info: *const c_void,
+    encoded: *const u8,
+    len: u32,
+    decoded: *mut u8,
+    decoded_len: *mut u32,
+) -> BOOL {
+    if !guest_readable(params.cast::<KeyVerifyParams>(), 1)
+        || public_key_info.is_null()
+        || encoded.is_null()
+        || len == 0
+        || len as usize > LIMIT
+        || !guest_readable(encoded, len as usize)
+        || (!decoded.is_null() && decoded_len.is_null())
+        || (!decoded_len.is_null() && !guest_writable(decoded_len, 1))
+    {
+        return crypt_error(INVALID);
+    }
+    let para = params.cast::<KeyVerifyParams>().read_unaligned();
+    if para.cb_size < size_of::<KeyVerifyParams>() as u32
+        || (para.encoding & PKCS_7_ASN_ENCODING) == 0
+    {
+        return crypt_error(INVALID);
+    }
+    if para.provider != 0 {
+        let mut size = 0u32;
+        if crate::advapi32::CryptGetProvParam(para.provider, 16, null_mut(), &mut size, 0) == FALSE
+        {
+            return crypt_error(crate::teb::last_error());
+        }
+    }
+    let spki_der = match signature::issuer_key(1, public_key_info) {
+        Ok(der) => der,
+        Err(code) => return crypt_error(code),
+    };
+    let blob = std::slice::from_raw_parts(encoded, len as usize);
+    let Some(msg) = parse_cms_content_info(blob) else {
+        return crypt_error(CRYPT_E_ASN1_BADTAG);
+    };
+    if msg.msg_type != CMSG_SIGNED {
+        return crypt_error(CRYPT_E_INVALID_MSG_TYPE);
+    }
+    let detached_header = parse_ber_item(&msg.bare_content)
+        .and_then(|(sd, _)| ber_item_children(sd.val))
+        .and_then(|fields| fields.get(2).and_then(|part| ber_item_children(part.val)))
+        .is_some_and(|contents| contents.len() == 1);
+    if detached_header {
+        return crypt_error(CRYPT_E_INVALID_MSG_TYPE);
+    }
+    let Some(signer) = msg.signers.first() else {
+        return crypt_error(CRYPT_E_SIGNER_NOT_FOUND);
+    };
+    if !verify_cms_signer_with_spki_der(
+        signer,
+        &spki_der,
+        &msg.digest_content,
+        &msg.inner_content_type_oid_der,
+    ) {
+        return crypt_error(NTE_BAD_SIGNATURE);
+    }
+    if !decoded_len.is_null() {
+        let need = msg.content.len() as u32;
+        if decoded.is_null() {
+            decoded_len.write_unaligned(need);
+        } else {
+            let cap = decoded_len.read_unaligned();
+            if cap < need {
+                decoded_len.write_unaligned(need);
+                return crypt_error(err::ERROR_MORE_DATA);
+            }
+            if !guest_writable(decoded, msg.content.len()) {
+                return crypt_error(INVALID);
+            }
+            if !msg.content.is_empty() {
+                std::ptr::copy_nonoverlapping(msg.content.as_ptr(), decoded, msg.content.len());
+            }
+            decoded_len.write_unaligned(need);
+        }
+    }
+    TRUE
+}
+
 pub unsafe extern "win64" fn CryptVerifyDetachedMessageSignature(
     params: *const c_void,
     index: u32,
@@ -1031,6 +1123,320 @@ mod tests {
             assert!(gather(3, chunks.as_ptr(), ptr).is_err());
             assert!(gather(u32::MAX, null(), null()).is_err());
             assert_eq!(sizes[0], 0xa5);
+        }
+    }
+
+    #[test]
+    fn verify_message_signature_with_key_validates_public_key_and_payload() {
+        use crate::misc::wintrust::CertPublicKeyInfo;
+        use crate::teb::last_error;
+        unsafe {
+            type VerifyKey = unsafe extern "win64" fn(
+                *const c_void,
+                *const c_void,
+                *const u8,
+                u32,
+                *mut u8,
+                *mut u32,
+            ) -> BOOL;
+            let _: VerifyKey = CryptVerifyMessageSignatureWithKey;
+            assert!(crate::lookup("crypt32.dll", "CryptVerifyMessageSignatureWithKey").is_some());
+
+            let name = signing::blob(&[0x30, 0]);
+            let cert = store::keys::CertCreateSelfSignCertificate(
+                0,
+                addr_of!(name).cast(),
+                0,
+                null(),
+                null(),
+                null(),
+                null(),
+                null(),
+            );
+            let other = store::keys::CertCreateSelfSignCertificate(
+                0,
+                addr_of!(name).cast(),
+                0,
+                null(),
+                null(),
+                null(),
+                null(),
+                null(),
+            );
+            assert!(!cert.is_null() && !other.is_null());
+
+            let hash_oid = b"2.16.840.1.101.3.4.2.1\0";
+            let sign_para = SignParams {
+                size: size_of::<SignParams>() as u32,
+                encoding: X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
+                cert: cert.cast_const(),
+                hash: CryptAlgId {
+                    psz_obj_id: hash_oid.as_ptr(),
+                    parameters: CryptDataBlob {
+                        cb_data: 0,
+                        pb_data: null(),
+                    },
+                },
+                aux: null(),
+                cert_count: 0,
+                certs: null(),
+                crl_count: 0,
+                crls: null(),
+                auth_count: 0,
+                auth: null(),
+                unauth_count: 0,
+                unauth: null(),
+                flags: 0,
+                inner: 0,
+            };
+            let payload = b"offline-public-key-check";
+            let chunks = [payload.as_ptr()];
+            let chunk_sizes = [payload.len() as u32];
+            let mut signed_len = 0u32;
+            assert_eq!(
+                CryptSignMessage(
+                    addr_of!(sign_para).cast(),
+                    FALSE,
+                    1,
+                    chunks.as_ptr(),
+                    chunk_sizes.as_ptr(),
+                    null_mut(),
+                    &mut signed_len,
+                ),
+                TRUE
+            );
+            let mut signed = vec![0u8; signed_len as usize];
+            assert_eq!(
+                CryptSignMessage(
+                    addr_of!(sign_para).cast(),
+                    FALSE,
+                    1,
+                    chunks.as_ptr(),
+                    chunk_sizes.as_ptr(),
+                    signed.as_mut_ptr(),
+                    &mut signed_len,
+                ),
+                TRUE
+            );
+            signed.truncate(signed_len as usize);
+
+            let cert_info = cert.cast::<CertContext>().read_unaligned().p_cert_info;
+            let other_info = other.cast::<CertContext>().read_unaligned().p_cert_info;
+            let spki = addr_of!((*cert_info).subject_public_key_info).read_unaligned();
+            let other_spki = addr_of!((*other_info).subject_public_key_info).read_unaligned();
+
+            // Place CRYPT_KEY_VERIFY_MESSAGE_PARA, CERT_PUBLIC_KEY_INFO, and output size at odd offsets.
+            let mut para_buf = [0x55u8; size_of::<KeyVerifyParams>() + 2];
+            let para_ptr = para_buf.as_mut_ptr().add(1).cast::<KeyVerifyParams>();
+            para_ptr.write_unaligned(KeyVerifyParams {
+                cb_size: size_of::<KeyVerifyParams>() as u32,
+                encoding: PKCS_7_ASN_ENCODING,
+                provider: 0,
+            });
+            let mut spki_buf = [0x55u8; size_of::<CertPublicKeyInfo>() + 2];
+            let spki_ptr = spki_buf.as_mut_ptr().add(1).cast::<CertPublicKeyInfo>();
+            spki_ptr.write_unaligned(spki);
+
+            let mut len_buf = [0x55u8; 6];
+            let len_ptr = len_buf.as_mut_ptr().add(1).cast::<u32>();
+            len_ptr.write_unaligned(0);
+
+            // Sizing query.
+            assert_eq!(
+                CryptVerifyMessageSignatureWithKey(
+                    para_ptr.cast(),
+                    spki_ptr.cast(),
+                    signed.as_ptr(),
+                    signed.len() as u32,
+                    null_mut(),
+                    len_ptr,
+                ),
+                TRUE
+            );
+            assert_eq!(len_ptr.read_unaligned(), payload.len() as u32);
+            assert_eq!((len_buf[0], len_buf[5]), (0x55, 0x55));
+
+            // Undersized buffer reports ERROR_MORE_DATA without modifying output buffer.
+            let mut out_buf = vec![0xa5u8; payload.len() + 2];
+            len_ptr.write_unaligned((payload.len() - 1) as u32);
+            assert_eq!(
+                CryptVerifyMessageSignatureWithKey(
+                    para_ptr.cast(),
+                    spki_ptr.cast(),
+                    signed.as_ptr(),
+                    signed.len() as u32,
+                    out_buf.as_mut_ptr().add(1),
+                    len_ptr,
+                ),
+                FALSE
+            );
+            assert_eq!(last_error(), err::ERROR_MORE_DATA);
+            assert_eq!(len_ptr.read_unaligned(), payload.len() as u32);
+            assert!(out_buf.iter().all(|&b| b == 0xa5));
+
+            // Exact decode succeeds and leaves guard bytes untouched.
+            assert_eq!(
+                CryptVerifyMessageSignatureWithKey(
+                    para_ptr.cast(),
+                    spki_ptr.cast(),
+                    signed.as_ptr(),
+                    signed.len() as u32,
+                    out_buf.as_mut_ptr().add(1),
+                    len_ptr,
+                ),
+                TRUE
+            );
+            assert_eq!(&out_buf[1..1 + payload.len()], payload);
+            assert_eq!((out_buf[0], out_buf[payload.len() + 1]), (0xa5, 0xa5));
+
+            // Verify-only call with NULL pcbDecoded succeeds.
+            assert_eq!(
+                CryptVerifyMessageSignatureWithKey(
+                    para_ptr.cast(),
+                    spki_ptr.cast(),
+                    signed.as_ptr(),
+                    signed.len() as u32,
+                    null_mut(),
+                    null_mut(),
+                ),
+                TRUE
+            );
+
+            // Wrong public key fails with NTE_BAD_SIGNATURE.
+            assert_eq!(
+                CryptVerifyMessageSignatureWithKey(
+                    para_ptr.cast(),
+                    addr_of!(other_spki).cast(),
+                    signed.as_ptr(),
+                    signed.len() as u32,
+                    null_mut(),
+                    null_mut(),
+                ),
+                FALSE
+            );
+            assert_eq!(last_error(), NTE_BAD_SIGNATURE);
+
+            // Tampered message fails with NTE_BAD_SIGNATURE.
+            let mut tampered = signed.clone();
+            *tampered.last_mut().unwrap() ^= 1;
+            assert_eq!(
+                CryptVerifyMessageSignatureWithKey(
+                    para_ptr.cast(),
+                    spki_ptr.cast(),
+                    tampered.as_ptr(),
+                    tampered.len() as u32,
+                    null_mut(),
+                    null_mut(),
+                ),
+                FALSE
+            );
+            assert_eq!(last_error(), NTE_BAD_SIGNATURE);
+
+            // Detached message is rejected.
+            let mut det_len = 0u32;
+            assert_eq!(
+                CryptSignMessage(
+                    addr_of!(sign_para).cast(),
+                    TRUE,
+                    1,
+                    chunks.as_ptr(),
+                    chunk_sizes.as_ptr(),
+                    null_mut(),
+                    &mut det_len,
+                ),
+                TRUE
+            );
+            let mut detached = vec![0u8; det_len as usize];
+            assert_eq!(
+                CryptSignMessage(
+                    addr_of!(sign_para).cast(),
+                    TRUE,
+                    1,
+                    chunks.as_ptr(),
+                    chunk_sizes.as_ptr(),
+                    detached.as_mut_ptr(),
+                    &mut det_len,
+                ),
+                TRUE
+            );
+            assert_eq!(
+                CryptVerifyMessageSignatureWithKey(
+                    para_ptr.cast(),
+                    spki_ptr.cast(),
+                    detached.as_ptr(),
+                    det_len,
+                    null_mut(),
+                    null_mut(),
+                ),
+                FALSE
+            );
+            assert_eq!(last_error(), CRYPT_E_INVALID_MSG_TYPE);
+
+            // Parameter validation.
+            let bad_size = KeyVerifyParams {
+                cb_size: 12,
+                encoding: PKCS_7_ASN_ENCODING,
+                provider: 0,
+            };
+            assert_eq!(
+                CryptVerifyMessageSignatureWithKey(
+                    addr_of!(bad_size).cast(),
+                    spki_ptr.cast(),
+                    signed.as_ptr(),
+                    signed.len() as u32,
+                    null_mut(),
+                    null_mut(),
+                ),
+                FALSE
+            );
+            assert_eq!(last_error(), INVALID);
+
+            let bad_enc = KeyVerifyParams {
+                cb_size: 16,
+                encoding: X509_ASN_ENCODING,
+                provider: 0,
+            };
+            assert_eq!(
+                CryptVerifyMessageSignatureWithKey(
+                    addr_of!(bad_enc).cast(),
+                    spki_ptr.cast(),
+                    signed.as_ptr(),
+                    signed.len() as u32,
+                    null_mut(),
+                    null_mut(),
+                ),
+                FALSE
+            );
+            assert_eq!(last_error(), INVALID);
+
+            assert_eq!(
+                CryptVerifyMessageSignatureWithKey(
+                    para_ptr.cast(),
+                    null(),
+                    signed.as_ptr(),
+                    signed.len() as u32,
+                    null_mut(),
+                    null_mut(),
+                ),
+                FALSE
+            );
+            assert_eq!(last_error(), INVALID);
+
+            assert_eq!(
+                CryptVerifyMessageSignatureWithKey(
+                    para_ptr.cast(),
+                    spki_ptr.cast(),
+                    signed.as_ptr(),
+                    signed.len() as u32,
+                    out_buf.as_mut_ptr(),
+                    null_mut(),
+                ),
+                FALSE
+            );
+            assert_eq!(last_error(), INVALID);
+
+            assert_eq!(store::cert_free_certificate_context_impl(cert), TRUE);
+            assert_eq!(store::cert_free_certificate_context_impl(other), TRUE);
         }
     }
 }

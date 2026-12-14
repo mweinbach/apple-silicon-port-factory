@@ -60,23 +60,28 @@ fn verified_exports_bind_with_exact_win64_signatures_and_rejected_stay_wine_stub
     bound!(NtUserUpdateWindow(HWND) -> BOOL);
     bound!(NtUserWindowFromPhysicalPoint(POINT) -> HWND);
 
-    for rejected in [
+    for promoted in [
+        "NtUserDisableProcessWindowsGhosting",
+        "NtUserAllowSetForegroundWindow",
         "NtGdiCheckBitmapBits",
         "NtGdiColorCorrectPalette",
         "NtGdiDeleteColorTransform",
         "NtGdiEnumObjects",
-        "NtUserAllowSetForegroundWindow",
-        "NtUserDisableProcessWindowsGhosting",
+        "NtUserRegisterSystemThread",
+        "NtUserShutdownBlockReasonCreate",
+        "NtUserSwitchToThisWindow",
+    ] {
+        let ptr = crate::lookup("win32u.dll", promoted).unwrap();
+        assert!(!crate::is_wine_stub(ptr), "{promoted} must reach a provider");
+    }
+    for rejected in [
         "NtUserDisplayConfigSetDeviceInfo",
         "NtUserInitialize",
         "NtUserLoadKeyboardLayoutEx",
         "NtUserRegisterLogonProcess",
-        "NtUserRegisterSystemThread",
         "NtUserRegisterUserApiHook",
         "NtUserSetDisplayConfig",
         "NtUserSetWindowStationUser",
-        "NtUserShutdownBlockReasonCreate",
-        "NtUserSwitchToThisWindow",
         "NtUserUnregisterUserApiHook",
     ] {
         let ptr = crate::lookup("win32u.dll", rejected)

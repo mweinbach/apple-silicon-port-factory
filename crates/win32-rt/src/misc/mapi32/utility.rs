@@ -155,6 +155,184 @@ pub(crate) unsafe extern "win64" fn HrComposeEID(
     S_OK
 }
 
+/// Microsoft Learn, `HrSzFromEntryID`: encodes a binary `ENTRYID` as uppercase
+/// ASCII hexadecimal in a `MAPIAllocateBuffer` string.
+pub(crate) unsafe extern "win64" fn HrSzFromEntryID(
+    cb: ULONG,
+    pentry: *const u8,
+    psz: *mut LPSTR,
+) -> HRESULT {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    if !values::out(psz) {
+        return E_INVALIDARG;
+    }
+    ptr::write_unaligned(psz, ptr::null_mut());
+    if cb == 0 || pentry.is_null() || !validation::readable(pentry as usize, cb as usize) {
+        return E_INVALIDARG;
+    }
+    let out_len = match (cb as usize).checked_mul(2).and_then(|n| n.checked_add(1)) {
+        Some(n) if n <= values::LIMIT => n,
+        _ => return E_OUTOFMEMORY,
+    };
+    let Some(buf) = mailbox::Buffer::new::<u8>(out_len) else {
+        return E_OUTOFMEMORY;
+    };
+    let dst = buf.0.cast::<u8>();
+    for i in 0..(cb as usize) {
+        let b = ptr::read_unaligned(pentry.add(i));
+        ptr::write_unaligned(dst.add(i * 2), HEX[(b >> 4) as usize]);
+        ptr::write_unaligned(dst.add(i * 2 + 1), HEX[(b & 0x0F) as usize]);
+    }
+    ptr::write_unaligned(dst.add((cb as usize) * 2), 0);
+    buf.publish(psz);
+    S_OK
+}
+
+/// Microsoft Learn, `HrEntryIDFromSz`: decodes an ASCII hexadecimal string into
+/// a `MAPIAllocateBuffer` binary `ENTRYID`.
+pub(crate) unsafe extern "win64" fn HrEntryIDFromSz(
+    sz: LPSTR,
+    pcb: *mut ULONG,
+    ppentry: *mut *mut u8,
+) -> HRESULT {
+    if !values::out(pcb) || !values::out(ppentry) || sz.is_null() {
+        return E_INVALIDARG;
+    }
+    ptr::write_unaligned(pcb, 0);
+    ptr::write_unaligned(ppentry, ptr::null_mut());
+    let Ok(raw) = read_terminated_bytes::<1>(sz as usize, values::LIMIT.min(16 * 1024 * 1024)) else {
+        return E_INVALIDARG;
+    };
+    if raw.is_empty() || raw.len() % 2 != 0 {
+        return INVALID_ENTRYID;
+    }
+    let out_len = raw.len() / 2;
+    let Some(buf) = mailbox::Buffer::new::<u8>(out_len) else {
+        return E_OUTOFMEMORY;
+    };
+    let dst = buf.0.cast::<u8>();
+    for i in 0..out_len {
+        let (Some(hi), Some(lo)) = (hex_nibble(raw[i * 2]), hex_nibble(raw[i * 2 + 1])) else {
+            return INVALID_ENTRYID;
+        };
+        ptr::write_unaligned(dst.add(i), (hi << 4) | lo);
+    }
+    ptr::write_unaligned(pcb, out_len as ULONG);
+    buf.publish(ppentry);
+    S_OK
+}
+
+/// Microsoft Learn, `HrDecomposeEID`: separates a storeless entry identifier
+/// matching `HrComposeEID`. No extended store provider is installed to resolve
+/// wrapped store record keys.
+pub(crate) unsafe extern "win64" fn HrDecomposeEID(
+    _session: LPVOID,
+    cb_eid: ULONG,
+    p_eid: *const u8,
+    pcb_store_eid: *mut ULONG,
+    pp_store_eid: *mut *mut u8,
+    pcb_msg_eid: *mut ULONG,
+    pp_msg_eid: *mut *mut u8,
+) -> HRESULT {
+    if !values::out(pcb_store_eid)
+        || !values::out(pp_store_eid)
+        || !values::out(pcb_msg_eid)
+        || !values::out(pp_msg_eid)
+        || p_eid.is_null()
+        || !validation::readable(p_eid as usize, cb_eid as usize)
+    {
+        return E_INVALIDARG;
+    }
+    ptr::write_unaligned(pcb_store_eid, 0);
+    ptr::write_unaligned(pp_store_eid, ptr::null_mut());
+    ptr::write_unaligned(pcb_msg_eid, 0);
+    ptr::write_unaligned(pp_msg_eid, ptr::null_mut());
+    if cb_eid == 0 {
+        return INVALID_ENTRYID;
+    }
+    let Some(copy) = mailbox::Buffer::new::<u8>(cb_eid as usize) else {
+        return E_OUTOFMEMORY;
+    };
+    copy_bytes(p_eid, copy.0.cast(), cb_eid as usize);
+    ptr::write_unaligned(pcb_msg_eid, cb_eid);
+    copy.publish(pp_msg_eid);
+    S_OK
+}
+
+/// Microsoft Learn, `HrComposeMsgID`: composes a storeless entry identifier via
+/// `HrComposeEID` and encodes it to an ASCII string via `HrSzFromEntryID`.
+pub(crate) unsafe extern "win64" fn HrComposeMsgID(
+    session: LPVOID,
+    cb_store_search_key: ULONG,
+    p_store_search_key: *const u8,
+    cb_msg_eid: ULONG,
+    p_msg_eid: *const u8,
+    psz_msg_id: *mut LPSTR,
+) -> HRESULT {
+    if !values::out(psz_msg_id) {
+        return E_INVALIDARG;
+    }
+    ptr::write_unaligned(psz_msg_id, ptr::null_mut());
+    let mut cb: ULONG = 0;
+    let mut eid: *mut u8 = ptr::null_mut();
+    let hr = HrComposeEID(
+        session,
+        cb_store_search_key,
+        p_store_search_key,
+        cb_msg_eid,
+        p_msg_eid,
+        &mut cb,
+        &mut eid,
+    );
+    if hr != S_OK {
+        return hr;
+    }
+    let res = HrSzFromEntryID(cb, eid, psz_msg_id);
+    MAPIFreeBuffer(eid.cast());
+    res
+}
+
+/// Microsoft Learn, `HrDecomposeMsgID`: decodes an ASCII message ID via
+/// `HrEntryIDFromSz` and decomposes it via `HrDecomposeEID`.
+pub(crate) unsafe extern "win64" fn HrDecomposeMsgID(
+    session: LPVOID,
+    sz_msg_id: LPSTR,
+    pcb_store_eid: *mut ULONG,
+    pp_store_eid: *mut *mut u8,
+    pcb_msg_eid: *mut ULONG,
+    pp_msg_eid: *mut *mut u8,
+) -> HRESULT {
+    if !values::out(pcb_store_eid)
+        || !values::out(pp_store_eid)
+        || !values::out(pcb_msg_eid)
+        || !values::out(pp_msg_eid)
+        || sz_msg_id.is_null()
+    {
+        return E_INVALIDARG;
+    }
+    ptr::write_unaligned(pcb_store_eid, 0);
+    ptr::write_unaligned(pp_store_eid, ptr::null_mut());
+    ptr::write_unaligned(pcb_msg_eid, 0);
+    ptr::write_unaligned(pp_msg_eid, ptr::null_mut());
+    let mut cb: ULONG = 0;
+    let mut eid: *mut u8 = ptr::null_mut();
+    let hr = HrEntryIDFromSz(sz_msg_id, &mut cb, &mut eid);
+    if hr != S_OK {
+        return hr;
+    }
+    let res = HrDecomposeEID(
+        session,
+        cb,
+        eid,
+        pcb_store_eid,
+        pp_store_eid,
+        pcb_msg_eid,
+        pp_msg_eid,
+    );
+    MAPIFreeBuffer(eid.cast());
+    res
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -222,6 +400,67 @@ mod tests {
             assert_eq!(n, 5);
             assert_eq!(ptr::read_unaligned(out.cast::<[u8; 5]>()), [2, 7, 0, 0, 1]);
             assert_eq!(MAPIFreeBuffer(out.cast()), 0);
+        }
+    }
+
+    #[test]
+    fn entry_id_hex_and_msgid_round_trip_and_errors() {
+        unsafe {
+            let bytes = [0x00u8, 0xAB, 0xCD, 0xEF, 0x42];
+            let mut hex: LPSTR = ptr::null_mut();
+            assert_eq!(HrSzFromEntryID(bytes.len() as u32, bytes.as_ptr(), &mut hex), S_OK);
+            assert_eq!(strings::from_ansi(hex), "00ABCDEF42");
+
+            let mut cb = 0u32;
+            let mut decoded: *mut u8 = ptr::null_mut();
+            assert_eq!(HrEntryIDFromSz(hex, &mut cb, &mut decoded), S_OK);
+            assert_eq!(cb, 5);
+            assert_eq!(ptr::read_unaligned(decoded.cast::<[u8; 5]>()), bytes);
+            assert_eq!(MAPIFreeBuffer(decoded.cast()), 0);
+            assert_eq!(MAPIFreeBuffer(hex.cast()), 0);
+
+            // Invalid hex and odd length rejected with MAPI_E_INVALID_ENTRYID.
+            let mut odd = *b"ABC\0";
+            assert_eq!(HrEntryIDFromSz(odd.as_mut_ptr(), &mut cb, &mut decoded), INVALID_ENTRYID);
+            let mut bad = *b"ZZZZ\0";
+            assert_eq!(HrEntryIDFromSz(bad.as_mut_ptr(), &mut cb, &mut decoded), INVALID_ENTRYID);
+
+            // HrComposeMsgID + HrDecomposeMsgID round-trip on storeless EID.
+            let mut msg_id: LPSTR = ptr::null_mut();
+            assert_eq!(
+                HrComposeMsgID(
+                    ptr::null_mut(),
+                    0,
+                    ptr::null(),
+                    bytes.len() as u32,
+                    bytes.as_ptr(),
+                    &mut msg_id
+                ),
+                S_OK
+            );
+            assert_eq!(strings::from_ansi(msg_id), "00ABCDEF42");
+
+            let mut store_cb = 99u32;
+            let mut store_eid: *mut u8 = 1usize as *mut u8;
+            let mut msg_cb = 0u32;
+            let mut msg_eid: *mut u8 = ptr::null_mut();
+            assert_eq!(
+                HrDecomposeMsgID(
+                    ptr::null_mut(),
+                    msg_id,
+                    &mut store_cb,
+                    &mut store_eid,
+                    &mut msg_cb,
+                    &mut msg_eid
+                ),
+                S_OK
+            );
+            assert_eq!(store_cb, 0);
+            assert!(store_eid.is_null());
+            assert_eq!(msg_cb, 5);
+            assert_eq!(ptr::read_unaligned(msg_eid.cast::<[u8; 5]>()), bytes);
+            assert_eq!(MAPIFreeBuffer(msg_eid.cast()), 0);
+            assert_eq!(MAPIFreeBuffer(msg_id.cast()), 0);
         }
     }
 }

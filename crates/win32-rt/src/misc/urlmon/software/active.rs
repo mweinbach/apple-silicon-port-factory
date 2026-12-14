@@ -48,6 +48,12 @@ pub(super) fn component(id: Guid) -> Result<Component, HRESULT> {
     }
 }
 
+pub(super) fn component_id(id: Guid) -> Result<Option<String>, HRESULT> {
+    let key = format!(r"{COMPONENTS}\{id:?}");
+    let raw = zones::registry_text(zones::HKLM, &key, "ComponentID")?;
+    Ok(raw.filter(|s| !s.is_empty()))
+}
+
 pub(super) fn unit_guid(text: &str) -> Option<Guid> {
     if !text.starts_with('{') || !text.ends_with('}') || text.len() != 38 {
         return None;

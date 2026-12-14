@@ -62,7 +62,7 @@ pub unsafe extern "win64" fn CtfImmIsCiceroEnabled() -> BOOL {
 }
 
 pub unsafe extern "win64" fn CtfImmIsCiceroStartedInThread() -> BOOL {
-    (CtfImmIsCiceroEnabled() != FALSE && msctf::text_services_started()) as BOOL
+    (CtfImmIsCiceroEnabled() != FALSE && ctf::cicero_started_in_thread()) as BOOL
 }
 
 pub unsafe extern "win64" fn CtfImmHideToolbarWnd() -> u32 {

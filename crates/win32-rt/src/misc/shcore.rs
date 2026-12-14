@@ -38,8 +38,11 @@ pub use stream_text::{IStream_ReadStr, IStream_WriteStr};
 // @exports IStream_ReadStr IStream_WriteStr
 
 mod files;
+pub(super) use files::ModeToCreateFileFlags;
 pub use files::{SHCreateStreamOnFileA, SHCreateStreamOnFileEx, SHCreateStreamOnFileW};
 // @exports SHCreateStreamOnFileA SHCreateStreamOnFileEx SHCreateStreamOnFileW
+
+mod helpers;
 
 mod registry_policy;
 pub use registry_policy::SHRegGetValueFromHKCUHKLM;
@@ -71,6 +74,12 @@ pub use winrt::{
 pub static ORDINALS: &[(u16, &str)] = &[
     (102, "#102"),
     (103, "#103"),
+    (104, "#104"),
+    (107, "#107"),
+    (108, "#108"),
+    (109, "#109"),
+    (110, "#110"),
+    (120, "#120"),
     (121, "#121"),
     (122, "SHRegGetValueFromHKCUHKLM"),
     (123, "#123"),
@@ -81,12 +90,15 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (131, "#131"),
     (132, "#132"),
     (140, "#140"),
+    (141, "#141"),
     (142, "#142"),
     (143, "#143"),
     (144, "#144"),
     (145, "#145"),
     (150, "#150"),
     (151, "#151"),
+    (152, "#152"),
+    (153, "#153"),
     (160, "#160"),
     (162, "#162"),
     (170, "#170"),
@@ -99,6 +111,7 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (182, "#182"),
     (183, "#183"),
     (184, "#184"),
+    (185, "#185"),
     (186, "#186"),
     (187, "#187"),
     (188, "#188"),
@@ -117,6 +130,12 @@ pub static ORDINALS: &[(u16, &str)] = &[
 pub static EXTRA_EXPORTS: &[crate::Export] = &[
     Export { name: "#102", ptr: Ptr(super::shlwapi::SHIsEmptyStream as *const ()) },
     Export { name: "#103", ptr: Ptr(super::shlwapi::MapWin32ErrorToSTG as *const ()) },
+    Export { name: "#104", ptr: Ptr(files::ModeToCreateFileFlags as *const ()) },
+    Export { name: "#107", ptr: Ptr(stream_text::IStream_ReadStrLong as *const ()) },
+    Export { name: "#108", ptr: Ptr(stream_text::IStream_WriteStrLong as *const ()) },
+    Export { name: "#109", ptr: Ptr(helpers::SHCreateStreamOnModuleResourceW as *const ()) },
+    Export { name: "#110", ptr: Ptr(helpers::SHCreateStreamOnDllResourceW as *const ()) },
+    Export { name: "#120", ptr: Ptr(super::shlwapi::SHRegGetCLSIDKeyW as *const ()) },
     Export { name: "#121", ptr: Ptr(registry_policy::SHRegSetValue as *const ()) },
     Export { name: "#123", ptr: Ptr(registry_policy::SHRegGetBoolValueFromHKCUHKLM as *const ()) },
     Export { name: "#124", ptr: Ptr(super::shlwapi::SHGetValueGoodBootA as *const ()) },
@@ -126,12 +145,15 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
     Export { name: "#131", ptr: Ptr(counters::SHGlobalCounterIncrement as *const ()) },
     Export { name: "#132", ptr: Ptr(counters::SHGlobalCounterDecrement as *const ()) },
     Export { name: "#140", ptr: Ptr(super::shlwapi::IUnknown_ProfferService as *const ()) },
+    Export { name: "#141", ptr: Ptr(helpers::IUnknown_RemoveBackReferences as *const ()) },
     Export { name: "#142", ptr: Ptr(super::shlwapi::IUnknown_GetClassID as *const ()) },
     Export { name: "#143", ptr: Ptr(super::shlwapi::StrRetToStrW as *const ()) },
     Export { name: "#144", ptr: Ptr(super::shlwapi::StrRetToBSTR as *const ()) },
     Export { name: "#145", ptr: Ptr(super::shlwapi::StrRetToBufW as *const ()) },
     Export { name: "#150", ptr: Ptr(super::shlwapi::SHAnsiToUnicodeCP as *const ()) },
     Export { name: "#151", ptr: Ptr(super::shlwapi::SHUnicodeToAnsiCP as *const ()) },
+    Export { name: "#152", ptr: Ptr(helpers::SHUnicodeToAnsiCPAlloc as *const ()) },
+    Export { name: "#153", ptr: Ptr(helpers::SHAnsiToUnicodeCPAlloc as *const ()) },
     Export { name: "#160", ptr: Ptr(super::shlwapi::SHWaitForSendMessageThread as *const ()) },
     Export { name: "#162", ptr: Ptr(super::shlwapi::SHQueueUserWorkItem as *const ()) },
     Export { name: "#170", ptr: Ptr(super::shlwapi::PathIsNetworkPathW as *const ()) },
@@ -144,6 +166,7 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
     Export { name: "#182", ptr: Ptr(super::shlwapi::SHAllocShared as *const ()) },
     Export { name: "#183", ptr: Ptr(super::shlwapi::SHLockSharedEx as *const ()) },
     Export { name: "#184", ptr: Ptr(super::shlwapi::SHLockShared as *const ()) },
+    Export { name: "#185", ptr: Ptr(super::shlwapi::SHGetSizeShared as *const ()) },
     Export { name: "#186", ptr: Ptr(super::shlwapi::SHUnlockShared as *const ()) },
     Export { name: "#187", ptr: Ptr(super::shlwapi::SHFreeShared as *const ()) },
     Export { name: "#188", ptr: Ptr(super::shlwapi::SHCreateWorkerWindowW as *const ()) },

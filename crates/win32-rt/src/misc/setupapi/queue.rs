@@ -31,7 +31,10 @@ mod default;
 pub use default::*;
 
 mod scan;
-pub use scan::{SetupScanFileQueueA, SetupScanFileQueueW};
+pub use scan::{SetupScanFileQueue, SetupScanFileQueueA, SetupScanFileQueueW};
+
+mod backup;
+pub use backup::{SetupGetBackupInformationA, SetupGetBackupInformationW};
 
 const FILEOP_COPY: u32 = 0;
 const FILEOP_RENAME: u32 = 1;
@@ -105,6 +108,7 @@ struct Queue {
     renames: Vec<Arc<(String, String)>>,
     deletes: Vec<Arc<String>>,
     flags: u32,
+    backup_inf: Option<String>,
 }
 
 fn queues() -> &'static Mutex<HashMap<usize, Queue>> {

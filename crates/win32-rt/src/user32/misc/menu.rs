@@ -95,6 +95,7 @@ struct Menu {
     background: usize,
     help_id: u32,
     data: usize,
+    rtl: bool,
 }
 
 #[derive(Default)]
@@ -424,6 +425,36 @@ pub unsafe extern "win64" fn GetSubMenu(h: usize, pos: i32) -> usize {
     registry()
         .item(h, pos as u32, true)
         .map_or(0, |i| i.submenu)
+}
+
+// ReactOS win32ss/user/ntuser/menu.c NtUserGetMenuIndex: returns the
+// zero-based position of `submenu` inside `h`, or u32::MAX if absent.
+pub unsafe extern "win64" fn GetMenuIndex(h: usize, submenu: usize) -> u32 {
+    let r = registry();
+    let Some(menu) = r.menus.get(&h) else {
+        set_error(INVALID_MENU_HANDLE);
+        return u32::MAX;
+    };
+    if submenu == 0 || !r.menus.contains_key(&submenu) {
+        return u32::MAX;
+    }
+    menu.items
+        .iter()
+        .position(|i| i.submenu == submenu)
+        .map_or(u32::MAX, |idx| idx as u32)
+}
+
+// ReactOS win32ss/user/ntuser/menu.c NtUserSetMenuFlagRtoL: marks `h` as
+// right-to-left (MNF_RTOL), consumed by menu bar layout and automatically
+// reclaimed when DestroyMenu removes the menu entry.
+pub(crate) unsafe fn set_menu_flag_rtl(h: usize) -> BOOL {
+    let mut r = registry();
+    let Some(menu) = r.menus.get_mut(&h) else {
+        set_error(INVALID_MENU_HANDLE);
+        return FALSE;
+    };
+    menu.rtl = true;
+    TRUE
 }
 
 pub unsafe extern "win64" fn GetMenuItemCount(h: usize) -> i32 {
@@ -1518,6 +1549,23 @@ mod tests {
             assert_eq!(GetMenuItemID(h, 0), 0x0123_4567);
             assert_eq!(GetMenuState(h, 0, BY_POSITION), CHECKED);
             assert_eq!(DestroyMenu(h), TRUE);
+
+            // GetMenuIndex finds direct submenus and returns u32::MAX otherwise.
+            let root = CreateMenu();
+            let first = CreatePopupMenu();
+            let second = CreatePopupMenu();
+            let detached = CreatePopupMenu();
+            assert_eq!(AppendMenuW(root, 0, 100, std::ptr::null()), TRUE);
+            assert_eq!(AppendMenuW(root, POPUP, first, std::ptr::null()), TRUE);
+            assert_eq!(AppendMenuW(root, POPUP, second, std::ptr::null()), TRUE);
+            assert_eq!(GetMenuIndex(root, first), 1);
+            assert_eq!(GetMenuIndex(root, second), 2);
+            assert_eq!(GetMenuIndex(root, detached), u32::MAX);
+            assert_eq!(GetMenuIndex(root, 0), u32::MAX);
+            assert_eq!(GetMenuIndex(0, first), u32::MAX);
+            assert_eq!(crate::teb::last_error(), INVALID_MENU_HANDLE);
+            assert_eq!(DestroyMenu(detached), TRUE);
+            assert_eq!(DestroyMenu(root), TRUE);
         }
     }
 }

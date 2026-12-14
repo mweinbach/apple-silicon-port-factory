@@ -50,11 +50,12 @@ pub use browser::{
 
 mod software;
 pub use software::{
-    AsyncInstallDistributionUnit, CoInstall, FaultInIEFeature, GetSoftwareUpdateInfo,
-    IEInstallScope, SetSoftwareUpdateAdvertisementState,
+    AsyncGetClassBits, AsyncInstallDistributionUnit, CoInstall, FaultInIEFeature,
+    GetComponentIDFromCLSSPEC, GetSoftwareUpdateInfo, IEInstallScope,
+    SetSoftwareUpdateAdvertisementState,
 };
-// @exports AsyncInstallDistributionUnit CoInstall FaultInIEFeature GetSoftwareUpdateInfo
-// @exports IEInstallScope SetSoftwareUpdateAdvertisementState
+// @exports AsyncGetClassBits AsyncInstallDistributionUnit CoInstall FaultInIEFeature
+// @exports GetComponentIDFromCLSSPEC GetSoftwareUpdateInfo IEInstallScope SetSoftwareUpdateAdvertisementState
 
 mod features;
 pub(in crate::misc) use features::IsInternetESCEnabledLocal;

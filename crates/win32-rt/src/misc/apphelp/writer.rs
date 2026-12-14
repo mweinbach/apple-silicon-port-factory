@@ -217,6 +217,10 @@ pub extern "win64" fn SdbWriteNULLTag(handle: HANDLE, tag: u16) -> BOOL {
     write(handle, tag, TAG_TYPE_NULL, &[], 0)
 }
 
+pub extern "win64" fn SdbWriteBYTETag(handle: HANDLE, tag: u16, value: u8) -> BOOL {
+    write(handle, tag, TAG_TYPE_BYTE, &[value], u64::from(value))
+}
+
 pub extern "win64" fn SdbWriteWORDTag(handle: HANDLE, tag: u16, value: u16) -> BOOL {
     write(
         handle,
@@ -285,6 +289,23 @@ pub unsafe extern "win64" fn SdbWriteStringTag(handle: HANDLE, tag: u16, name: L
         let mut bytes = read_terminated_bytes::<2>(name as usize, 1 << 20)?;
         bytes.extend([0, 0]);
         writer.string(tag, bytes)
+    }))
+}
+
+// Writes a TAG_TYPE_STRING record inline without interning into TAG_STRINGTABLE.
+pub unsafe extern "win64" fn SdbWriteStringTagDirect(
+    handle: HANDLE,
+    tag: u16,
+    data: LPCWSTR,
+) -> BOOL {
+    boolean(edit(handle, |writer| {
+        if tag & TAG_TYPE_MASK != TAG_TYPE_STRING || tag == TAG_STRINGTABLE_ITEM {
+            return Err(ERROR_INVALID_PARAMETER);
+        }
+        let mut bytes = read_terminated_bytes::<2>(data as usize, 1 << 20)?;
+        bytes.extend([0, 0]);
+        let key = index::string_key(&bytes).ok();
+        writer.scalar(tag, &bytes, key)
     }))
 }
 

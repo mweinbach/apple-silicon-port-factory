@@ -62,6 +62,7 @@ python3 -B tools/wine_exports.py --all-dlls | cargo run --quiet -p win32-rt --ex
 PORT_TEST_INTERP_LOOPS=1 cargo test -p port-loader --target aarch64-apple-darwin --test os_guest_corpus -- win32_ --test-threads=1
 PORT_TEST_INTERP_LOOPS=1 cargo test -p port-loader --target aarch64-apple-darwin --test wine_guest_corpus -- --test-threads=1
 PORT_TEST_INTERP_LOOPS=1 cargo test -p port-loader --target aarch64-apple-darwin --test wine_abi_guests -- --ignored --test-threads=1
+PORT_TEST_INTERP_LOOPS=1 cargo test -p port-loader --target aarch64-apple-darwin --test wine_stub_exceptions -- --ignored --nocapture
 ```
 
 The Python scanner compares literal DLLs in `db/win32_apis.tsv` to the optional
@@ -73,6 +74,13 @@ difference separately.
 
 The Rust tests follow DLL aliases and selected forwards, compare the registry to
 the catalog in both directions, and check the export list used for PE synthesis.
+The export catalog test also checks that every name and ordinal marked with the Wine
+exception provider reaches a compiled exception thunk and vice versa.
+The optional `wine_stub_exceptions` test checks the compiled address of each stub
+before generating a guest that calls those entries through a Win64 exception frame.
+It checks the noncontinuable flag, module, name or ordinal payload, and instruction
+address for ordinary exports and syscalls. A passing exception test confirms the
+failure contract only.
 `wine_gaps` reads the full TSV on stdin. It emits unresolved public names, vacant
 anonymous slots and mismatched ordinals, plus the original spec line for review.
 The report stays in the ignored `out/` directory.

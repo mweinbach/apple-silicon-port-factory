@@ -128,6 +128,19 @@ pub use predefined::{
     DisablePredefinedHandleTableInternal, RemapPredefinedHandleInternal,
 };
 
+mod resource_id;
+// @exports BaseDllFreeResourceId BaseDllMapResourceIdW
+pub use resource_id::{BaseDllFreeResourceId, BaseDllMapResourceIdW};
+
+mod bem;
+// @exports BemCopyReference BemCreateReference BemFreeReference
+pub use bem::{BemCopyReference, BemCreateReference, BemFreeReference};
+
+mod etw_desc;
+// @exports NlsEventDataDescCreate
+pub use etw_desc::NlsEventDataDescCreate;
+
+
 // @exports AccessCheckAndAuditAlarmW ObjectCloseAuditAlarmW ObjectDeleteAuditAlarmW
 // @exports ObjectOpenAuditAlarmW ObjectPrivilegeAuditAlarmW PrivilegedServiceAuditAlarmW
 pub use crate::advapi32::{

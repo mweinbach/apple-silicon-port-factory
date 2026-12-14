@@ -29,6 +29,18 @@ pub use legacy::{
     __wine_ime_wnd_proc, GetKeyboardLayoutCP,
 };
 
+mod ctf;
+// @exports CtfImmCoUninitialize CtfImmDispatchDefImeMessage CtfImmEnterCoInitCountSkipMode
+// @exports CtfImmGenerateMessage CtfImmGetGuidAtom CtfImmIsGuidMapEnable
+// @exports CtfImmLastEnabledWndDestroy CtfImmLeaveCoInitCountSkipMode
+// @exports CtfImmSetAppCompatFlags CtfImmSetCiceroStartInThread CtfImmTIMActivate
+pub use ctf::{
+    CtfImmCoUninitialize, CtfImmDispatchDefImeMessage, CtfImmEnterCoInitCountSkipMode,
+    CtfImmGenerateMessage, CtfImmGetGuidAtom, CtfImmIsGuidMapEnable,
+    CtfImmLastEnabledWndDestroy, CtfImmLeaveCoInitCountSkipMode, CtfImmSetAppCompatFlags,
+    CtfImmSetCiceroStartInThread, CtfImmTIMActivate,
+};
+
 mod soft_keyboard;
 // @exports ImmCreateSoftKeyboard ImmDestroySoftKeyboard ImmShowSoftKeyboard
 pub use soft_keyboard::{ImmCreateSoftKeyboard, ImmDestroySoftKeyboard, ImmShowSoftKeyboard};
@@ -91,6 +103,30 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
     crate::Export {
         name: "ImmGetCompositionString",
         ptr: crate::Ptr(ImmGetCompositionStringA as *const ()),
+    },
+    crate::Export {
+        name: "ImmIMPGetIMEA",
+        ptr: crate::Ptr(crate::misc::winnls32::IMPGetIMEA as *const ()),
+    },
+    crate::Export {
+        name: "ImmIMPGetIMEW",
+        ptr: crate::Ptr(crate::misc::winnls32::IMPGetIMEW as *const ()),
+    },
+    crate::Export {
+        name: "ImmIMPQueryIMEA",
+        ptr: crate::Ptr(crate::misc::winnls32::IMPQueryIMEA as *const ()),
+    },
+    crate::Export {
+        name: "ImmIMPQueryIMEW",
+        ptr: crate::Ptr(crate::misc::winnls32::IMPQueryIMEW as *const ()),
+    },
+    crate::Export {
+        name: "ImmIMPSetIMEA",
+        ptr: crate::Ptr(crate::misc::winnls32::IMPSetIMEA as *const ()),
+    },
+    crate::Export {
+        name: "ImmIMPSetIMEW",
+        ptr: crate::Ptr(crate::misc::winnls32::IMPSetIMEW as *const ()),
     },
 ];
 pub static ORDINALS: &[(u16, &str)] = &[];

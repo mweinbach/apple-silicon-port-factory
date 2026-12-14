@@ -76,11 +76,12 @@ mod prt;
 pub use prt::{D3DXSHPRTCompSplitMeshSC, D3DXSHPRTCompSuperCluster};
 // @exports D3DXSHPRTCompSplitMeshSC D3DXSHPRTCompSuperCluster
 pub use prt::{
-    D3DXCreatePRTCompBuffer, D3DXSavePRTBufferToFileA, D3DXSavePRTBufferToFileW,
-    D3DXLoadPRTBufferFromFileA, D3DXLoadPRTBufferFromFileW, D3DXSavePRTCompBufferToFileA,
-    D3DXSavePRTCompBufferToFileW, D3DXLoadPRTCompBufferFromFileA, D3DXLoadPRTCompBufferFromFileW,
+    D3DXCreatePRTCompBuffer, D3DXCreatePRTEngine, D3DXSavePRTBufferToFileA,
+    D3DXSavePRTBufferToFileW, D3DXLoadPRTBufferFromFileA, D3DXLoadPRTBufferFromFileW,
+    D3DXSavePRTCompBufferToFileA, D3DXSavePRTCompBufferToFileW, D3DXLoadPRTCompBufferFromFileA,
+    D3DXLoadPRTCompBufferFromFileW,
 };
-// @exports D3DXCreatePRTCompBuffer D3DXSavePRTBufferToFileA D3DXSavePRTBufferToFileW D3DXLoadPRTBufferFromFileA D3DXLoadPRTBufferFromFileW D3DXSavePRTCompBufferToFileA D3DXSavePRTCompBufferToFileW D3DXLoadPRTCompBufferFromFileA D3DXLoadPRTCompBufferFromFileW
+// @exports D3DXCreatePRTCompBuffer D3DXCreatePRTEngine D3DXSavePRTBufferToFileA D3DXSavePRTBufferToFileW D3DXLoadPRTBufferFromFileA D3DXLoadPRTBufferFromFileW D3DXSavePRTCompBufferToFileA D3DXSavePRTCompBufferToFileW D3DXLoadPRTCompBufferFromFileA D3DXLoadPRTCompBufferFromFileW
 mod requirements;
 pub(crate) mod math;
 mod mesh;

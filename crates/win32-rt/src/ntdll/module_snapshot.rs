@@ -1,4 +1,4 @@
-//! Rtl query buffers for the current guest's module and heap lists.
+//! Rtl query buffers for the current guest's module, heap and lock lists.
 //!
 //! Wine 12.0-rc2 dlls/ntdll/debugbuffer.c (Copyright 2004 Raphael Junqueira),
 //! dlls/ntdll/tests/rtl.c and include/winternl.h describe PDI_MODULES,
@@ -24,13 +24,15 @@ use std::mem::{offset_of, size_of};
 use std::ptr::null_mut;
 use std::sync::{Mutex, MutexGuard};
 
-const PDI_MODULES: u32 = 1;
-const PDI_HEAPS: u32 = 4;
+const PDI_MODULES: u32 = 0x01;
+const PDI_HEAPS: u32 = 0x04;
+const PDI_LOCKS: u32 = 0x20;
 const PAGE: usize = 0x1000;
 const DEFAULT_VIEW: usize = 0x400000;
 
 // All unused handles and optional output pointers stay null. The public
-// Win64 layout places the module array pointer at offset 0x60.
+// Win64 layout places Modules at 0x60, BackTraces at 0x68, Heaps at 0x70,
+// and Locks at 0x78.
 #[repr(C)]
 #[derive(Default)]
 struct DebugInfo {
@@ -49,12 +51,15 @@ struct DebugInfo {
     modules: usize,
     backtraces: usize,
     heaps: usize,
-    other: [usize; 11],
+    locks: usize,
+    other: [usize; 10],
 }
 
 const HEADER: usize = size_of::<DebugInfo>();
 const _: () = {
+    assert!(offset_of!(DebugInfo, backtraces) == 0x68);
     assert!(offset_of!(DebugInfo, heaps) == 0x70);
+    assert!(offset_of!(DebugInfo, locks) == 0x78);
     assert!(HEADER == 0xd0 && offset_of!(DebugInfo, flags) == 0x40);
     assert!(offset_of!(DebugInfo, free) == 0x48 && offset_of!(DebugInfo, modules) == 0x60);
 };
@@ -100,7 +105,9 @@ impl View {
         bytes: usize,
         fill: impl FnOnce(*mut u8),
     ) -> NTSTATUS {
-        let used = HEADER + bytes;
+        let Some(used) = HEADER.checked_add(bytes) else {
+            return STATUS_NO_MEMORY;
+        };
         if used > self.reservation.size() {
             return STATUS_NO_MEMORY;
         }
@@ -135,6 +142,7 @@ impl View {
             free: used,
             modules: if flags == PDI_MODULES { list } else { 0 },
             heaps: if flags == PDI_HEAPS { list } else { 0 },
+            locks: if flags == PDI_LOCKS { list } else { 0 },
             ..self.descriptor()
         };
         // Hold the VM reservation while publishing both the result array and
@@ -283,6 +291,95 @@ pub unsafe extern "win64" fn RtlQueryProcessHeapInformation(buffer: *mut c_void)
     }
 }
 
+// Windows RTL_PROCESS_LOCKS / RTL_PROCESS_LOCK_INFORMATION (Win64, 48 bytes),
+// from PHNT ntrtl.h.
+#[repr(C)]
+struct LockInfo {
+    address: usize,
+    lock_type: u16,
+    creator_backtrace_index: u16,
+    padding: u32,
+    owning_thread: usize,
+    lock_count: i32,
+    contention_count: u32,
+    entry_count: u32,
+    recursion_count: i32,
+    waiting_shared: u32,
+    waiting_exclusive: u32,
+}
+
+const _: () = {
+    assert!(size_of::<LockInfo>() == 0x30);
+    assert!(offset_of!(LockInfo, address) == 0x00);
+    assert!(offset_of!(LockInfo, lock_type) == 0x08);
+    assert!(offset_of!(LockInfo, creator_backtrace_index) == 0x0a);
+    assert!(offset_of!(LockInfo, owning_thread) == 0x10);
+    assert!(offset_of!(LockInfo, lock_count) == 0x18);
+    assert!(offset_of!(LockInfo, contention_count) == 0x1c);
+    assert!(offset_of!(LockInfo, entry_count) == 0x20);
+    assert!(offset_of!(LockInfo, recursion_count) == 0x24);
+    assert!(offset_of!(LockInfo, waiting_shared) == 0x28);
+    assert!(offset_of!(LockInfo, waiting_exclusive) == 0x2c);
+};
+
+/// Publish an `RTL_PROCESS_LOCKS` snapshot of live managed guest critical
+/// sections into an `RtlCreateQueryDebugBuffer` view (`DebugInfo.Locks` at
+/// offset `0x78`).
+pub unsafe extern "win64" fn RtlQueryProcessLockInformation(buffer: *mut c_void) -> NTSTATUS {
+    let base = buffer as usize;
+    let Some(owner) = views().get(&base).map(|view| view.reservation) else {
+        return STATUS_INVALID_PARAMETER;
+    };
+    // Do not hold the debug buffer registry lock while snapshotting locks.
+    let snaps = crate::sync::snapshot_critical_sections();
+    let mut rows = Vec::new();
+    if rows.try_reserve_exact(snaps.len()).is_err() {
+        return STATUS_NO_MEMORY;
+    }
+    for snap in snaps {
+        rows.push(LockInfo {
+            address: snap.address,
+            lock_type: snap.lock_type,
+            creator_backtrace_index: snap.creator_backtrace_index,
+            padding: 0,
+            owning_thread: snap.owning_thread,
+            lock_count: snap.lock_count,
+            contention_count: snap.contention_count,
+            entry_count: snap.entry_count,
+            recursion_count: snap.recursion_count,
+            waiting_shared: snap.waiting_shared,
+            waiting_exclusive: snap.waiting_exclusive,
+        });
+    }
+    let Ok(count) = u32::try_from(rows.len()) else {
+        return STATUS_NO_MEMORY;
+    };
+    let Some(array_bytes) = rows.len().checked_mul(size_of::<LockInfo>()) else {
+        return STATUS_NO_MEMORY;
+    };
+    let Some(bytes) = 8usize.checked_add(array_bytes) else {
+        return STATUS_NO_MEMORY;
+    };
+    let pid = GetCurrentProcessId() as usize;
+    let mut live = views();
+    match live.get_mut(&base) {
+        Some(view) if view.reservation == owner => {
+            view.publish_view(pid, PDI_LOCKS, bytes, |out| {
+                out.cast::<u32>().write_unaligned(count);
+                out.add(4).cast::<u32>().write_unaligned(0);
+                if array_bytes > 0 {
+                    std::ptr::copy_nonoverlapping(
+                        rows.as_ptr().cast::<u8>(),
+                        out.add(8),
+                        array_bytes,
+                    );
+                }
+            })
+        }
+        _ => STATUS_INVALID_PARAMETER,
+    }
+}
+
 pub unsafe extern "win64" fn RtlQueryProcessDebugInformation(
     process_id: HANDLE,
     flags: u32,
@@ -295,6 +392,9 @@ pub unsafe extern "win64" fn RtlQueryProcessDebugInformation(
     }
     if flags == PDI_HEAPS {
         return RtlQueryProcessHeapInformation(buffer);
+    }
+    if flags == PDI_LOCKS {
+        return RtlQueryProcessLockInformation(buffer);
     }
     if flags != PDI_MODULES {
         return STATUS_NOT_SUPPORTED;
@@ -327,10 +427,12 @@ mod tests {
         let destroy: unsafe extern "win64" fn(P) -> NTSTATUS = RtlDestroyQueryDebugBuffer;
         let query: unsafe extern "win64" fn(HANDLE, u32, P) -> NTSTATUS =
             RtlQueryProcessDebugInformation;
+        let locks: unsafe extern "win64" fn(P) -> NTSTATUS = RtlQueryProcessLockInformation;
         for (name, addr) in [
             ("RtlCreateQueryDebugBuffer", create as *const ()),
             ("RtlDestroyQueryDebugBuffer", destroy as *const ()),
             ("RtlQueryProcessDebugInformation", query as *const ()),
+            ("RtlQueryProcessLockInformation", locks as *const ()),
         ] {
             assert_eq!(crate::lookup("ntdll.dll", name), Some(addr));
         }
@@ -362,7 +464,7 @@ mod tests {
                         STATUS_INVALID_CID
                     );
                 }
-                for mask in [0, 2, PDI_MODULES | 4] {
+                for mask in [0, 2, 8, 0x10, PDI_MODULES | 4, PDI_MODULES | PDI_LOCKS] {
                     assert_eq!(
                         RtlQueryProcessDebugInformation(pid as HANDLE, mask, p),
                         STATUS_NOT_SUPPORTED
@@ -592,6 +694,201 @@ mod tests {
                 RtlQueryProcessHeapInformation(view),
                 STATUS_INVALID_PARAMETER
             );
+        }
+    }
+
+    #[test]
+    fn lock_query_tracks_live_critical_sections_pdi_dispatch_and_lifecycle() {
+        use crate::ntdll::{
+            RtlDeleteCriticalSection, RtlEnterCriticalSection, RtlInitializeCriticalSection,
+            RtlInitializeCriticalSectionEx, RtlLeaveCriticalSection,
+        };
+        use crate::sync::CriticalSection;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        unsafe fn find_lock(view: *mut c_void, target: usize) -> Option<LockInfo> {
+            let desc = header(view);
+            assert_eq!(desc.flags, PDI_LOCKS);
+            assert_eq!(desc.locks, view as usize + HEADER);
+            assert_eq!((desc.modules, desc.backtraces, desc.heaps), (0, 0, 0));
+            let count = (desc.locks as *const u32).read_unaligned() as usize;
+            assert_eq!(desc.free, HEADER + 8 + count * size_of::<LockInfo>());
+            let first = (desc.locks + 8) as *const LockInfo;
+            (0..count)
+                .map(|i| first.add(i).read_unaligned())
+                .find(|row| row.address == target)
+        }
+
+        unsafe {
+            assert_eq!(
+                RtlQueryProcessLockInformation(null_mut()),
+                STATUS_INVALID_PARAMETER
+            );
+            let view = RtlCreateQueryDebugBuffer(0, 0);
+            assert!(!view.is_null());
+            assert_eq!(
+                RtlQueryProcessLockInformation(view.byte_add(1)),
+                STATUS_INVALID_PARAMETER
+            );
+
+            let pid = GetCurrentProcessId() as usize;
+            assert_eq!(
+                RtlQueryProcessDebugInformation((pid ^ 1) as HANDLE, PDI_LOCKS, view),
+                STATUS_INVALID_CID
+            );
+            assert_eq!(
+                RtlQueryProcessDebugInformation(pid as HANDLE, 0x02, view),
+                STATUS_NOT_SUPPORTED
+            );
+            assert_eq!(
+                RtlQueryProcessDebugInformation(pid as HANDLE, 0x08, view),
+                STATUS_NOT_SUPPORTED
+            );
+
+            let mut raw = [0u8; size_of::<CriticalSection>() + 16];
+            let p = raw.as_mut_ptr();
+            let aligned = p.add((8 - ((p as usize) & 7)) & 7);
+            let cs = aligned.cast::<CriticalSection>();
+            let cs_addr = cs as usize;
+
+            let mut raw_unaligned = [0u8; size_of::<CriticalSection>() + 16];
+            let up = raw_unaligned.as_mut_ptr();
+            let ucs = up.add(((8 - ((up as usize) & 7)) & 7) + 1).cast::<CriticalSection>();
+            let ucs_addr = ucs as usize;
+
+            let mut raw_nodbg = [0u8; size_of::<CriticalSection>() + 16];
+            let np = raw_nodbg.as_mut_ptr();
+            let ncs = np.add((8 - ((np as usize) & 7)) & 7).cast::<CriticalSection>();
+            let ncs_addr = ncs as usize;
+
+            let saved_err = crate::teb::last_error();
+            crate::teb::set_last_error(0x20304050);
+
+            assert_eq!(RtlInitializeCriticalSection(cs), STATUS_SUCCESS);
+            assert_eq!(RtlInitializeCriticalSection(ucs), STATUS_SUCCESS);
+            assert_eq!(RtlInitializeCriticalSectionEx(ncs, 0, 0x0100_0000), STATUS_SUCCESS);
+
+            assert_eq!(
+                RtlQueryProcessDebugInformation(pid as HANDLE, PDI_LOCKS, view),
+                STATUS_SUCCESS
+            );
+            let row = find_lock(view, cs_addr).expect("initialized CS appears in PDI_LOCKS");
+            assert_eq!(
+                (
+                    row.lock_type,
+                    row.creator_backtrace_index,
+                    row.owning_thread,
+                    row.lock_count,
+                    row.recursion_count,
+                    row.entry_count,
+                    row.contention_count,
+                    row.waiting_shared,
+                    row.waiting_exclusive,
+                ),
+                (0, 0, 0, 0, 0, 0, 0, 0, 0)
+            );
+            assert!(find_lock(view, ucs_addr).is_some());
+            assert!(find_lock(view, ncs_addr).is_none());
+
+            let tid = crate::teb::thread_id() as usize;
+            assert_eq!(RtlEnterCriticalSection(cs), STATUS_SUCCESS);
+            assert_eq!(RtlEnterCriticalSection(cs), STATUS_SUCCESS);
+            assert_eq!(RtlEnterCriticalSection(ucs), STATUS_SUCCESS);
+
+            assert_eq!(RtlQueryProcessLockInformation(view), STATUS_SUCCESS);
+            let held = find_lock(view, cs_addr).unwrap();
+            assert_eq!(
+                (held.owning_thread, held.lock_count, held.recursion_count),
+                (tid, 1, 2)
+            );
+            let uheld = find_lock(view, ucs_addr).unwrap();
+            assert_eq!(
+                (uheld.owning_thread, uheld.lock_count, uheld.recursion_count),
+                (tid, 1, 1)
+            );
+            assert_eq!(RtlLeaveCriticalSection(ucs), STATUS_SUCCESS);
+
+            let started = Arc::new(AtomicBool::new(false));
+            let s2 = Arc::clone(&started);
+            let worker = std::thread::spawn(move || {
+                s2.store(true, Ordering::Release);
+                assert_eq!(
+                    RtlEnterCriticalSection(cs_addr as *mut CriticalSection),
+                    STATUS_SUCCESS
+                );
+                assert_eq!(
+                    RtlLeaveCriticalSection(cs_addr as *mut CriticalSection),
+                    STATUS_SUCCESS
+                );
+                crate::teb::uninstall();
+            });
+            while !started.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut saw_waiter = false;
+            while Instant::now() < deadline {
+                assert_eq!(
+                    RtlQueryProcessDebugInformation(pid as HANDLE, PDI_LOCKS, view),
+                    STATUS_SUCCESS
+                );
+                if let Some(c) = find_lock(view, cs_addr) {
+                    if c.lock_count >= 2 && c.entry_count >= 1 && c.contention_count >= 1 {
+                        assert_eq!((c.owning_thread, c.recursion_count), (tid, 2));
+                        saw_waiter = true;
+                        break;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(RtlLeaveCriticalSection(cs), STATUS_SUCCESS);
+            assert_eq!(RtlLeaveCriticalSection(cs), STATUS_SUCCESS);
+            worker.join().unwrap();
+            assert!(saw_waiter, "expected live waiter and contention counters");
+
+            assert_eq!(RtlQueryProcessLockInformation(view), STATUS_SUCCESS);
+            let after = find_lock(view, cs_addr).unwrap();
+            assert_eq!(
+                (after.owning_thread, after.lock_count, after.recursion_count),
+                (0, 0, 0)
+            );
+            assert!(after.entry_count >= 1 && after.contention_count >= 1);
+
+            assert_eq!(RtlDeleteCriticalSection(cs), STATUS_SUCCESS);
+            assert_eq!(RtlDeleteCriticalSection(ucs), STATUS_SUCCESS);
+            assert_eq!(RtlDeleteCriticalSection(ncs), STATUS_SUCCESS);
+            assert_eq!(
+                RtlQueryProcessDebugInformation(pid as HANDLE, PDI_LOCKS, view),
+                STATUS_SUCCESS
+            );
+            assert!(find_lock(view, cs_addr).is_none());
+            assert!(find_lock(view, ucs_addr).is_none());
+
+            // Protected buffer rejects lock publication cleanly.
+            memory::virtual_alloc(view as usize, PAGE, memory::MEM_COMMIT, memory::PAGE_READONLY)
+                .unwrap();
+            assert_eq!(
+                RtlQueryProcessLockInformation(view),
+                STATUS_ACCESS_VIOLATION
+            );
+            memory::virtual_alloc(
+                view as usize,
+                PAGE,
+                memory::MEM_COMMIT,
+                memory::PAGE_READWRITE,
+            )
+            .unwrap();
+
+            assert_eq!(RtlDestroyQueryDebugBuffer(view), STATUS_SUCCESS);
+            assert_eq!(
+                RtlQueryProcessLockInformation(view),
+                STATUS_INVALID_PARAMETER
+            );
+            let observed = crate::teb::last_error();
+            crate::teb::set_last_error(saved_err);
+            assert_eq!(observed, 0x20304050);
         }
     }
 }

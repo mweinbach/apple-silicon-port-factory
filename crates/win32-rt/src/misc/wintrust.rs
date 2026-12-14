@@ -31,6 +31,7 @@ pub use asn1::{
     WVTAsn1SpcFinancialCriteriaInfoDecode, WVTAsn1SpcFinancialCriteriaInfoEncode,
     WVTAsn1SpcIndirectDataContentDecode, WVTAsn1SpcIndirectDataContentEncode,
     WVTAsn1SpcLinkDecode, WVTAsn1SpcLinkEncode,
+    WVTAsn1SpcMinimalCriteriaInfoDecode, WVTAsn1SpcMinimalCriteriaInfoEncode,
     WVTAsn1SpcPeImageDataDecode, WVTAsn1SpcPeImageDataEncode,
     WVTAsn1SpcSigInfoDecode, WVTAsn1SpcSigInfoEncode,
     WVTAsn1SpcSpAgencyInfoDecode, WVTAsn1SpcSpAgencyInfoEncode,
@@ -44,6 +45,7 @@ pub use asn1::{
 // @exports WVTAsn1SpcFinancialCriteriaInfoDecode WVTAsn1SpcFinancialCriteriaInfoEncode
 // @exports WVTAsn1SpcIndirectDataContentDecode WVTAsn1SpcIndirectDataContentEncode
 // @exports WVTAsn1SpcLinkDecode WVTAsn1SpcLinkEncode
+// @exports WVTAsn1SpcMinimalCriteriaInfoDecode WVTAsn1SpcMinimalCriteriaInfoEncode
 // @exports WVTAsn1SpcPeImageDataDecode WVTAsn1SpcPeImageDataEncode
 // @exports WVTAsn1SpcSigInfoDecode WVTAsn1SpcSigInfoEncode
 // @exports WVTAsn1SpcSpAgencyInfoDecode WVTAsn1SpcSpAgencyInfoEncode

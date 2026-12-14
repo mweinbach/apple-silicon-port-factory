@@ -88,15 +88,13 @@ impl Hives {
         }))
     }
 
-    pub(in super::super::super) fn select_balanced(&self, root: &str, id: &str) -> u32 {
-        with_records(|| {
-            let select = || {
-                let value = terminated(&id.encode_utf16().collect::<Vec<_>>())?;
-                let key = Key::create(self.machine, root)?;
-                save(&[(&key, "ActivePowerScheme", REG_SZ, &value)])
-            };
-            select().err().unwrap_or(0)
-        })
+    pub(in super::super::super) fn write_active_scheme_locked(&self, root: &str, id: &str) -> u32 {
+        let select = || {
+            let value = terminated(&id.encode_utf16().collect::<Vec<_>>())?;
+            let key = Key::create(self.machine, root)?;
+            save(&[(&key, "ActivePowerScheme", REG_SZ, &value)])
+        };
+        select().err().unwrap_or(0)
     }
 }
 
@@ -213,7 +211,7 @@ mod tests {
             assert_eq!(hives.delete(3), 0);
             assert_eq!(crate::teb::last_error(), err::ERROR_ACCESS_DENIED);
             assert_eq!(cfg.read(3).unwrap().machine, [6; 64]);
-            assert_eq!(hives.select_balanced("Modern", "TestGuid"), 0);
+            assert_eq!(with_records(|| hives.write_active_scheme_locked("Modern", "TestGuid")), 0);
             assert_eq!(
                 Key::open(hives.machine, "Modern", KEY_READ)
                     .unwrap()

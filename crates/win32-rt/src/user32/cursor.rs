@@ -2273,6 +2273,38 @@ pub(crate) fn forget_image(handle: usize) {
     cursors().lock().unwrap().remove(&handle);
 }
 
+pub(crate) unsafe fn set_cursor_contents(handle: usize, info: *const ICONINFO) -> BOOL {
+    if handle == 0 || (SYSTEM_BASE..SYSTEM_BASE + 0x1_0000).contains(&handle) {
+        set_error(e::INVALID_CURSOR_HANDLE);
+        return FALSE;
+    }
+    let mutable = icons()
+        .lock()
+        .unwrap()
+        .get(&handle)
+        .is_some_and(|existing| !existing.shared);
+    if !mutable {
+        set_error(e::INVALID_CURSOR_HANDLE);
+        return FALSE;
+    }
+    let raw = info.read_unaligned();
+    let Some(mut data) = icon_api::decode_bitmaps(&raw) else {
+        set_error(e::INVALID_PARAMETER);
+        return FALSE;
+    };
+    if !data.f_icon {
+        data.x_hotspot = raw.x_hotspot;
+        data.y_hotspot = raw.y_hotspot;
+    } else {
+        cursors().lock().unwrap().remove(&handle);
+    }
+    icon_api::install_at(handle, data);
+    if CURRENT.load(Ordering::Acquire) == handle {
+        update_state();
+    }
+    TRUE
+}
+
 pub(crate) fn image_origin(handle: usize) -> Option<(String, IconResId)> {
     stock_cursor::ensure(handle);
     let table = icons().lock().unwrap();

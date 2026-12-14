@@ -201,6 +201,81 @@ pub use crate::user32::window::{
     PhysicalToLogicalPointForPerMonitorDPI as NtUserPerMonitorDPIPhysicalToLogicalPoint,
 };
 
+// Additional verified syscall providers.
+mod ntcomp;
+// @exports NtDCompositionEnableMMCSS
+pub use ntcomp::*;
+
+mod ntgdi;
+// @exports NtGdiBRUSHOBJ_DeleteRbrush NtGdiBRUSHOBJ_pvAllocRbrush NtGdiBRUSHOBJ_pvGetRbrush
+// @exports NtGdiBRUSHOBJ_ulGetBrushColor NtGdiCheckBitmapBits NtGdiClearBitmapAttributes
+// @exports NtGdiClearBrushAttributes NtGdiCreateColorTransform NtGdiDDCCIGetCapabilitiesString
+// @exports NtGdiDDCCIGetCapabilitiesStringLength NtGdiDDCCIGetTimingReport NtGdiDDCCIGetVCPFeature
+// @exports NtGdiDDCCISetVCPFeature NtGdiDdQueryVisRgnUniqueness NtGdiDeleteColorTransform
+// @exports NtGdiEngComputeGlyphSet NtGdiEngGradientFill NtGdiEngPlgBlt NtGdiEnumObjects
+// @exports NtGdiGetDeviceCapsAll NtGdiGetDeviceWidth NtGdiGetNumberOfPhysicalMonitors
+// @exports NtGdiGetPhysicalMonitorDescription NtGdiGetPhysicalMonitors NtGdiHT_Get8BPPFormatPalette
+// @exports NtGdiHT_Get8BPPMaskPalette NtGdiInit NtGdiMirrorWindowOrg NtGdiMonoBitmap
+// @exports NtGdiPATHOBJ_bEnumClipLines NtGdiPATHOBJ_vEnumStartClipLines NtGdiSTROBJ_bEnum
+// @exports NtGdiSTROBJ_bEnumPositionsOnly NtGdiSTROBJ_bGetAdvanceWidths NtGdiSTROBJ_dwGetCodePage
+// @exports NtGdiSTROBJ_vEnumStart NtGdiSetBitmapAttributes NtGdiSetBrushAttributes NtGdiSetSizeDevice
+// @exports NtGdiUpdateTransform NtGdiXLATEOBJ_cGetPalette
+pub use ntgdi::*;
+
+mod gdi_objects;
+// @exports NtGdiAddRemoteFontToDC NtGdiAnyLinkedFonts NtGdiColorCorrectPalette NtGdiDoBanding
+// @exports NtGdiEngMarkBandingSurface NtGdiEngTextOut NtGdiForceUFIMapping NtGdiGetColorSpaceforBitmap
+// @exports NtGdiGetLinkedUFIs NtGdiGetPerBandInfo NtGdiGetUFI NtGdiGetUFIPathname NtGdiGetWidthTable
+// @exports NtGdiMakeInfoDC NtGdiQueryFonts NtGdiRemoveMergeFont NtGdiSetLinkedUFIs NtGdiUnmapMemFont
+pub use gdi_objects::*;
+
+mod ntgpu;
+// @exports NtDxgkEnumAdapters3 NtGdiDdDDICheckExclusiveOwnership
+pub use ntgpu::*;
+
+mod ntuser_a;
+// @exports NtUserCalculatePopupWindowPosition NtUserConvertMemHandle NtUserCreateEmptyCursorObject
+// @exports NtUserCreateLocalMemHandle NtUserDefSetText NtUserDiscardPointerFrameMessages
+// @exports NtUserFillWindow NtUserGetCIMSSM NtUserGetClassIcoCur NtUserGetControlBrush
+// @exports NtUserGetControlColor NtUserGetDisplayAutoRotationPreferencesByProcessId
+// @exports NtUserGetDpiForCurrentProcess NtUserGetGestureExtArgs NtUserGetInputDesktop
+// @exports NtUserGetMenuIndex NtUserGetPhysicalDeviceRect NtUserGetPointerCursorId
+// @exports NtUserGetPointerDevice NtUserGetPointerDeviceCursors NtUserGetPointerDeviceOrientation
+// @exports NtUserGetPointerInputTransform NtUserGetProp2 NtUserGetSystemContentRects
+// @exports NtUserGetTopLevelWindow NtUserGetUnpredictedMessagePos NtUserGetWindowBand
+// @exports NtUserGetWindowCompositionAttribute NtUserGetWindowMinimizeRect NtUserGetWindowProcessHandle
+// @exports NtUserGhostWindowFromHungWindow
+pub use ntuser_a::*;
+
+mod ntuser_b;
+// @exports NtUserHungWindowFromGhostWindow NtUserInheritWindowMonitor NtUserInjectKeyboardInput
+// @exports NtUserInjectMouseInput NtUserInjectPointerInput NtUserIsMouseInputEnabled
+// @exports NtUserIsNonClientDpiScalingEnabled NtUserIsTopLevelWindow
+// @exports NtUserIsWindowBroadcastingDpiToChildren NtUserIsWindowDisplayChangeSuppressed
+// @exports NtUserIsWindowGDIScaledDpiMessageEnabled NtUserLogicalToPhysicalDpiPointForWindow
+// @exports NtUserModifyWindowTouchCapability NtUserOpenThreadDesktop NtUserPaintMenuBar
+// @exports NtUserPhysicalToLogicalDpiPointForWindow NtUserQuerySendMessage NtUserRealInternalGetMessage
+// @exports NtUserRealWaitMessageEx NtUserRedrawFrame NtUserRedrawFrameAndHook NtUserRedrawTitle
+// @exports NtUserRegisterForTooltipDismissNotification NtUserRegisterGhostWindow
+// @exports NtUserRegisterSystemThread NtUserRemoteConnectState NtUserRemoveInjectionDevice
+// @exports NtUserSBGetParms NtUserSetChildWindowNoActivate NtUserSetDialogSystemMenu
+// @exports NtUserSetImeOwnerWindow NtUserSetMenuFlagRtoL NtUserSetProp2 NtUserSetSysMenu
+// @exports NtUserSetThreadQueueMergeSetting NtUserSetVisible NtUserSetWindowRgnEx
+// @exports NtUserSetWindowsHookAW NtUserShutdownBlockReasonCreate NtUserShutdownReasonDestroy
+// @exports NtUserSuppressWindowDisplayChange NtUserSwitchToThisWindow NtUserThreadMessageQueueAttached
+// @exports NtUserTransformPoint NtUserTransformRect NtUserUpdateClientRect NtUserUpdateWindows
+// @exports NtUserWaitAvailableMessageEx NtUserYieldTask NtUserZapActiveAndFocus
+pub use ntuser_b::*;
+
+mod wndops;
+// @exports NtUserAllowSetForegroundWindow NtUserClearWakeMask NtUserDisableProcessWindowsGhosting
+// @exports NtUserEnableMouseInPointerForWindow NtUserEnableWindowGDIScaledDpiMessage
+// @exports NtUserGetAppImeLevel NtUserGetCPD NtUserGetImeInfoEx NtUserGetInputEvent
+// @exports NtUserGetQueueStatusReadonly NtUserGetSendMessageReceiver NtUserResetDblClk
+// @exports NtUserSetAppImeLevel NtUserSetCursorContents NtUserSetImeInfoEx
+// @exports NtUserSetProcessMousewheelRoutingMode NtUserSetThreadInputBlocked NtUserSoundSentry
+pub use wndops::*;
+
 mod verified;
 // @exports NtGdiDestroyPhysicalMonitor NtUserGetAltTabInfo NtUserIsTouchWindow NtUserRegisterTasklist
 // @exports NtUserGetComboBoxInfo NtUserGetListBoxInfo NtUserImpersonateDdeClientWindow
@@ -2310,8 +2385,8 @@ pub unsafe extern "win64" fn NtGdiCreateDIBSection(
         bits.write_unaligned(std::ptr::null_mut());
     }
     // GDI32 retains a real mapped view for a supplied section.
-    if flags != 0 || color_space != 0 {
-        log::warn!("NtGdiCreateDIBSection: unsupported flags {flags:#x} or explicit color space");
+    if flags != 0 {
+        log::warn!("NtGdiCreateDIBSection: unsupported flags {flags:#x}");
         crate::teb::set_last_error(err::ERROR_NOT_SUPPORTED);
         return 0;
     }
@@ -2319,7 +2394,11 @@ pub unsafe extern "win64" fn NtGdiCreateDIBSection(
         crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
         return 0;
     }
-    gdi32::CreateDIBSection(hdc, bmi, usage, bits, section, offset)
+    let hbmp = gdi32::CreateDIBSection(hdc, bmi, usage, bits, section, offset);
+    if hbmp != 0 && color_space != 0 {
+        gdi32::set_bitmap_color_space(hbmp, color_space);
+    }
+    hbmp
 }
 
 // Wine 12.0-rc2 include/ntgdi.h and dlls/win32u/painting.c.

@@ -8,6 +8,8 @@ pub use super::netapi32::{
     I_NetNameValidate as NetpsNameValidate, I_NetPathCanonicalize as NetpsPathCanonicalize,
     I_NetPathCompare as NetpsPathCompare, I_NetPathType as NetpsPathType,
 };
+// @exports NetServerAliasAdd NetServerAliasDel NetServerAliasEnum
+pub use super::netapi32::aliases::{NetServerAliasAdd, NetServerAliasDel, NetServerAliasEnum};
 
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[];

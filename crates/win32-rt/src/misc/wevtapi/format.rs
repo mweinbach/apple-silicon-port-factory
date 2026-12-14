@@ -361,7 +361,7 @@ pub(super) fn expand_inserts(template: &str, inserts: &[String]) -> Result<Strin
     Ok(out)
 }
 
-fn xml_escape(s: &str) -> String {
+pub(super) fn xml_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         match ch {

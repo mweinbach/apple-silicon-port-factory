@@ -433,6 +433,17 @@ pub unsafe extern "win64" fn SheChangeDirW(path: LPWSTR) -> DWORD {
     change_dir(path_w(path))
 }
 
+/// Extended directory change helper (`SHELL32.SheChangeDirExA/W`, ABI from
+/// Wine `shell32.spec` and ReactOS `dll/win32/shell32/stubs.cpp`). Changes the
+/// process current directory across local or mounted guest VFS directories.
+pub unsafe extern "win64" fn SheChangeDirExA(path: LPSTR) -> DWORD {
+    change_dir(path_a(path))
+}
+
+pub unsafe extern "win64" fn SheChangeDirExW(path: LPWSTR) -> DWORD {
+    change_dir(path_w(path))
+}
+
 // SheGetDir uses 0 for the current drive and 1 for A:. Resolving "X:" in
 // the VFS follows its per-drive policy without temporarily changing process
 // state while another thread may be resolving a relative path.
@@ -2587,6 +2598,25 @@ mod tests {
                 E_INVALIDARG
             );
             assert_eq!((slots[0], slots[slots.len() - 1]), (0xa5, 0xa5));
+        }
+    }
+
+    #[test]
+    fn she_change_dir_ex_updates_cwd_and_rejects_missing_or_null_paths() {
+        let mount = Fixture::new();
+        let sub = mount.root.join("Nested");
+        fs::create_dir(&sub).unwrap();
+        unsafe {
+            assert_eq!(SheChangeDirExA(null_mut()), err::ERROR_INVALID_PARAMETER);
+            assert_eq!(SheChangeDirExW(null_mut()), err::ERROR_INVALID_PARAMETER);
+            let mut missing_a = b"Q:\\ShellPaths\\__missing__\0".to_vec();
+            assert_ne!(SheChangeDirExA(missing_a.as_mut_ptr()), err::ERROR_SUCCESS);
+            let mut target_w = to_wide_z(r"Q:\ShellPaths\Nested");
+            assert_eq!(SheChangeDirExW(target_w.as_mut_ptr()), err::ERROR_SUCCESS);
+            assert!(crate::path::cwd().eq_ignore_ascii_case(r"Q:\ShellPaths\Nested"));
+            let mut parent_a = b"Q:\\ShellPaths\0".to_vec();
+            assert_eq!(SheChangeDirExA(parent_a.as_mut_ptr()), err::ERROR_SUCCESS);
+            assert!(crate::path::cwd().eq_ignore_ascii_case(r"Q:\ShellPaths"));
         }
     }
 }

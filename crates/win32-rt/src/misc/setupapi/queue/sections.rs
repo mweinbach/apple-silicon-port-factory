@@ -11,7 +11,7 @@ use std::ptr::{null, null_mut};
 
 const SP_COPY_SOURCEPATH_ABSOLUTE: u32 = 0x80;
 
-pub(super) fn inf_directory(inf: HANDLE) -> Result<String, u32> {
+pub(super) fn inf_full_path(inf: HANDLE) -> Result<String, u32> {
     let mut needed = 0;
     unsafe {
         if SetupGetInfInformationW(inf, 1, null_mut(), 0, &mut needed) == FALSE {
@@ -21,12 +21,15 @@ pub(super) fn inf_directory(inf: HANDLE) -> Result<String, u32> {
         if SetupGetInfInformationW(inf, 1, info.as_mut_ptr(), needed, null_mut()) == FALSE {
             return Err(last_error());
         }
-        let name =
-            text(|out, cap, len| SetupQueryInfFileInformationW(info.as_ptr(), 0, out, cap, len))?;
-        name.rsplit_once(['\\', '/'])
-            .map(|(dir, _)| dir.to_owned())
-            .ok_or(err::ERROR_INVALID_DATA)
+        text(|out, cap, len| SetupQueryInfFileInformationW(info.as_ptr(), 0, out, cap, len))
     }
+}
+
+pub(super) fn inf_directory(inf: HANDLE) -> Result<String, u32> {
+    let name = inf_full_path(inf)?;
+    name.rsplit_once(['\\', '/'])
+        .map(|(dir, _)| dir.to_owned())
+        .ok_or(err::ERROR_INVALID_DATA)
 }
 
 pub(super) fn from_layout(
@@ -132,6 +135,7 @@ fn enqueue_files(
             }
         }
     }
+    let backup_inf = inf_full_path(layout).ok();
     update_queue(queue, |q| {
         // Reserve all three subqueues before publishing any entry.
         q.copies
@@ -146,6 +150,9 @@ fn enqueue_files(
         q.copies.append(&mut pending.copies);
         q.renames.append(&mut pending.renames);
         q.deletes.append(&mut pending.deletes);
+        if q.backup_inf.is_none() {
+            q.backup_inf = backup_inf;
+        }
         Ok(())
     })?
 }
@@ -165,7 +172,13 @@ unsafe fn default_copy<T: Unit>(
     let dir = file_sections::destination(inf, None)?;
     let arch = with_queue(queue, |q| q.architecture)?;
     let copy = from_layout(inf, arch, &root, &file, &dir, &target, style)?;
-    update_queue(queue, |q| q.copies.push(Arc::new(copy)))
+    let backup_inf = inf_full_path(inf).ok();
+    update_queue(queue, |q| {
+        q.copies.push(Arc::new(copy));
+        if q.backup_inf.is_none() {
+            q.backup_inf = backup_inf;
+        }
+    })
 }
 
 pub unsafe extern "win64" fn SetupQueueDefaultCopyA(

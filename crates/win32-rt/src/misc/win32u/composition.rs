@@ -102,6 +102,7 @@ pub unsafe extern "win64" fn NtDCompositionWaitForCompositorClock(
     let Some((last, period)) = dwmapi::composition_clock() else {
         return STATUS_GRAPHICS_PRESENT_OCCLUDED;
     };
+    let _scheduling = dwmapi::enter_mmcss_override();
     let until_tick = last
         .saturating_add(period)
         .saturating_sub(time::interrupt_time_100ns());

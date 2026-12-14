@@ -182,6 +182,7 @@ unsafe fn open(
                 segment_max as u16
             },
             locale,
+            stats_pages: 0,
         });
         table.next_index = 2;
     }
@@ -422,7 +423,7 @@ pub(super) unsafe fn objects(sid: usize, dbid: u32, out: *mut c_void, cb: u32, s
         } else {
             None
         };
-        let pages = if stats { long(0) } else { None };
+        let pages = if stats { long(table.stats_pages) } else { None };
         push_row(
             &mut rows,
             vec![
@@ -463,7 +464,7 @@ pub(super) fn index_rows(table: &JetTable, only: Option<&index::Index>) -> Resul
                     long(index.flags),
                     long(distinct as u32),
                     long(entries.len() as u32),
-                    long(0),
+                    long(index.stats_pages),
                     long(index.parts.len() as u32),
                     long(n as u32),
                     long(part.id),

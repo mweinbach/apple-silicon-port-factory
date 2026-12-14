@@ -19,7 +19,7 @@ use std::any::Any;
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use super::input::touch;
 mod input_state;
@@ -145,6 +145,8 @@ struct QState {
     wake: u32,
     timers: Vec<Timer>,
     paint: Vec<usize>,
+    input_event: Option<(Arc<handles::Event>, usize)>,
+    input_event_mask: u32,
 }
 
 pub struct Queue {
@@ -153,6 +155,8 @@ pub struct Queue {
     owner_attached: AtomicBool,
     last_pump: AtomicU64,
     waiting_for_input: AtomicU32,
+    sending_to: AtomicUsize,
+    input_blocked: AtomicBool,
     obj_id: u64,
     last_signal: crate::wait_trace::LastSignalStamp,
 }
@@ -185,7 +189,17 @@ pub(crate) fn detach_queue(tid: u32) {
         }
         map.remove(&tid)
     };
-    drop(retired);
+    if let Some(q) = retired {
+        let ev_handle = {
+            let g = handles::wait_lock();
+            q.st.get(&g).input_event.take().map(|(_, h)| h)
+        };
+        if let Some(h) = ev_handle {
+            handles::set_flags(h as HANDLE, handles::HANDLE_FLAG_PROTECT_FROM_CLOSE, 0);
+            let _ = handles::close(h as HANDLE);
+        }
+        drop(q);
+    }
     input::groups::retire(tid);
     touch::forget_thread(tid);
 }
@@ -199,7 +213,7 @@ thread_local! {
     /// Active stack of incoming inter-thread sent messages being processed on this thread.
     /// Each slot holds `Some(reply)` until answered early via `ReplyMessage` (which takes it
     /// to `None` and wakes the sender immediately) or when the window procedure returns.
-    static ACTIVE_REPLIES: RefCell<Vec<(u32, Option<Arc<Reply>>)>> = const { RefCell::new(Vec::new()) };
+    static ACTIVE_REPLIES: RefCell<Vec<(u32, Option<Arc<Reply>>, MSG)>> = const { RefCell::new(Vec::new()) };
     static MESSAGE_EXTRA: std::cell::Cell<LPARAM> = const { std::cell::Cell::new(0) };
 }
 
@@ -244,6 +258,8 @@ pub fn queue_for(tid: u32) -> Arc<Queue> {
                 owner_attached: AtomicBool::new(tid != 0 && tid == crate::teb::current_tid()),
                 last_pump: AtomicU64::new(now_ms()),
                 waiting_for_input: AtomicU32::new(0),
+                sending_to: AtomicUsize::new(0),
+                input_blocked: AtomicBool::new(false),
                 obj_id: crate::wait_trace::next_object_id(),
                 last_signal: crate::wait_trace::LastSignalStamp::new(),
             })
@@ -334,7 +350,13 @@ impl Queue {
         let st = self.st.get(&g);
         let bits = f(st);
         st.wake |= bits;
+        let signal = (bits & st.input_event_mask != 0)
+            .then(|| st.input_event.as_ref().map(|(ev, _)| ev.clone()))
+            .flatten();
         drop(g);
+        if let Some(ev) = signal {
+            ev.set();
+        }
         self.notify_dispatch();
     }
 
@@ -373,6 +395,9 @@ impl Queue {
     }
 
     pub(super) fn post_input_with_source(&self, mut packet: InputMsg, system: bool) {
+        if self.input_blocked.load(Ordering::Acquire) {
+            return;
+        }
         packet.seq = NEXT_MSG_SEQ.fetch_add(1, Ordering::Relaxed);
         let queued = QueuedInput::new(packet, system);
         self.push(|st| {
@@ -394,15 +419,36 @@ impl Queue {
         });
     }
 
-    pub(super) fn post_pointer(&self, msg: MSG, frame: Arc<super::input::touch::Frame>) {
-        let mut packet = InputMsg { msg, ll_checked: true, ..Default::default() };
-        packet.seq = NEXT_MSG_SEQ.fetch_add(1, Ordering::Relaxed);
-        let mut queued = QueuedInput::new(packet, false);
-        queued.source = frame.source();
-        queued.frame = Some(frame);
+    /// Publish the complete window-specific frame under one queue lock. A
+    /// receiver may discard the rest as soon as it retrieves the first packet.
+    pub(super) fn post_pointer_frame(&self, events: Vec<MSG>, frame: Arc<touch::Frame>) {
+        if events.is_empty() || self.input_blocked.load(Ordering::Acquire) {
+            return;
+        }
+        let source = frame.source();
+        let packets = events.into_iter().map(|msg| {
+            let mut queued = QueuedInput::new(InputMsg { msg, ll_checked: true, ..Default::default() }, false);
+            queued.source = source;
+            queued.frame = Some(frame.clone());
+            queued
+        }).collect::<Vec<_>>();
         self.push(|st| {
-            st.input.push_back(queued);
-            input_bits(msg.message)
+            let mut bits = 0;
+            for mut packet in packets {
+                packet.packet.seq = NEXT_MSG_SEQ.fetch_add(1, Ordering::Relaxed);
+                bits |= input_bits(packet.packet.msg.message);
+                st.input.push_back(packet);
+            }
+            bits
+        });
+    }
+
+    pub(super) fn discard_pointer_frame(&self, frame: &Arc<touch::Frame>) {
+        let g = handles::wait_lock();
+        self.st.get(&g).input.retain(|item| {
+            // Legacy WM_TOUCH handles have their own lifetime and ownership.
+            item.packet.msg.message == touch::WM_TOUCH
+                || !item.frame.as_ref().is_some_and(|f| Arc::ptr_eq(f, frame))
         });
     }
 
@@ -582,7 +628,7 @@ fn run_sent(s: Sent) {
             struct ReplyPopGuard;
             impl Drop for ReplyPopGuard {
                 fn drop(&mut self) {
-                    if let Some((_, Some(rep))) = ACTIVE_REPLIES.with(|v| v.borrow_mut().pop()) {
+                    if let Some((_, Some(rep), _)) = ACTIVE_REPLIES.with(|v| v.borrow_mut().pop()) {
                         complete_reply(rep, 0, None);
                     }
                 }
@@ -592,11 +638,20 @@ fn run_sent(s: Sent) {
                 Some(_) => ISMEX_SEND,
                 None => ISMEX_NOTIFY,
             };
-            ACTIVE_REPLIES.with(|v| v.borrow_mut().push((kind, reply)));
+            let sent_msg = MSG {
+                hwnd,
+                message: msg,
+                wparam,
+                lparam,
+                time: tick_ms(),
+                pt: cursor_point(),
+                l_private: 0,
+            };
+            ACTIVE_REPLIES.with(|v| v.borrow_mut().push((kind, reply, sent_msg)));
             let guard = ReplyPopGuard;
             super::misc::dispatch_callwndproc_hook(hwnd, msg, wparam, lparam, false);
             let r = super::window::call_window_proc(hwnd, msg, wparam, lparam);
-            let pending = ACTIVE_REPLIES.with(|v| v.borrow_mut().pop()).and_then(|(_, reply)| reply);
+            let pending = ACTIVE_REPLIES.with(|v| v.borrow_mut().pop()).and_then(|(_, reply, _)| reply);
             std::mem::forget(guard);
             if let Some(rep) = pending {
                 complete_reply(rep, r, text);
@@ -866,6 +921,50 @@ pub unsafe extern "win64" fn PeekMessageA(out: *mut MSG, hwnd: HWND, min: u32, m
     peek_message(out, hwnd as usize, min, max, flags)
 }
 
+/// Backing implementation for `win32u!NtUserRealInternalGetMessage`.
+/// Honors `PM_REMOVE`/`PM_NOREMOVE` and `PM_QS_*` filters on both blocking
+/// (`is_get_msg != FALSE`) and peeking (`is_get_msg == FALSE`) paths.
+pub(crate) unsafe fn real_internal_get_message(
+    out: *mut MSG,
+    hwnd: HWND,
+    min: u32,
+    max: u32,
+    flags: u32,
+    is_get_msg: BOOL,
+) -> BOOL {
+    if out.is_null() {
+        set_error(e::INVALID_PARAMETER);
+        return if is_get_msg != FALSE { -1 } else { FALSE };
+    }
+    if !super::guest::valid(out as usize, std::mem::size_of::<MSG>(), true) {
+        set_error(e::NOACCESS);
+        return if is_get_msg != FALSE { -1 } else { FALSE };
+    }
+    if is_get_msg == FALSE {
+        return peek_message(out, hwnd as usize, min, max, flags);
+    }
+    let h = hwnd as usize;
+    if h != 0 && h != usize::MAX && !super::window::exists(h) {
+        set_error(e::INVALID_WINDOW_HANDLE);
+        return -1;
+    }
+    let remove = flags & PM_REMOVE != 0;
+    let f = Filter {
+        hwnd: h,
+        min,
+        max,
+        kinds: qs_kinds(flags),
+    };
+    let mut m = retrieve(f, remove, true).unwrap();
+    crate::hitch::heartbeat(crate::hitch::HeartbeatKind::MessagePump);
+    if remove {
+        super::dialog::removed_directory_input(m.hwnd, m.message, m.lparam);
+    }
+    super::misc::dispatch_getmessage_hook(&mut m, remove);
+    std::ptr::write_unaligned(out, m);
+    (m.message != wm::QUIT) as BOOL
+}
+
 pub unsafe extern "win64" fn WaitMessage() -> BOOL {
     let q = current_queue();
     loop {
@@ -882,7 +981,7 @@ pub unsafe extern "win64" fn WaitMessage() -> BOOL {
     }
 }
 
-pub unsafe extern "win64" fn GetQueueStatus(flags: u32) -> u32 {
+pub(super) unsafe fn queue_status(flags: u32, clear_wake: bool) -> u32 {
     if flags & !QS_VALID_FLAGS != 0 {
         set_error(e::INVALID_FLAGS);
         return 0;
@@ -893,10 +992,16 @@ pub unsafe extern "win64" fn GetQueueStatus(flags: u32) -> u32 {
     let st = q.st.get(&g);
     let cur = status_bits(st) & flags;
     let new = st.wake & flags;
-    st.wake &= !flags;
+    if clear_wake {
+        st.wake &= !flags;
+    }
     // Wine 12.0-rc2 dlls/win32u/input.c, NtUserGetQueueStatus:
     // LOWORD is what changed since the last call, HIWORD is still present.
     (cur << 16) | new
+}
+
+pub unsafe extern "win64" fn GetQueueStatus(flags: u32) -> u32 {
+    queue_status(flags, true)
 }
 
 pub unsafe extern "win64" fn GetInputState() -> BOOL {
@@ -928,11 +1033,29 @@ const ISMEX_CALLBACK: u32 = 4;
 const ISMEX_REPLIED: u32 = 8;
 
 pub unsafe extern "win64" fn InSendMessageEx(_reserved: LPVOID) -> u32 {
-    ACTIVE_REPLIES.with(|stack| stack.borrow().last().map_or(0, |(kind, _)| *kind))
+    ACTIVE_REPLIES.with(|stack| stack.borrow().last().map_or(0, |(kind, _, _)| *kind))
 }
 
 pub unsafe extern "win64" fn InSendMessage() -> BOOL {
     ACTIVE_REPLIES.with(|v| !v.borrow().is_empty()) as BOOL
+}
+
+/// NtUserQuerySendMessage: copies the active incoming inter-thread sent `MSG`
+/// into `out` when processing a cross-thread send, returning `FALSE` otherwise.
+pub unsafe extern "win64" fn QuerySendMessage(out: *mut MSG) -> BOOL {
+    if out.is_null() {
+        set_error(e::INVALID_PARAMETER);
+        return FALSE;
+    }
+    if !guest::valid(out as usize, std::mem::size_of::<MSG>(), true) {
+        set_error(e::NOACCESS);
+        return FALSE;
+    }
+    let Some(msg) = ACTIVE_REPLIES.with(|stack| stack.borrow().last().map(|&(_, _, m)| m)) else {
+        return FALSE;
+    };
+    out.write_unaligned(msg);
+    TRUE
 }
 
 /// `TranslateMessage`: posts `WM_CHAR`/`WM_SYSCHAR` for the characters
@@ -1199,6 +1322,19 @@ fn send_timeout_impl(
         reply: Some(reply.clone()),
     });
     let mine = current_queue();
+    struct SendReceiverGuard<'a> {
+        q: &'a Queue,
+        prev: usize,
+    }
+    impl Drop for SendReceiverGuard<'_> {
+        fn drop(&mut self) {
+            self.q.sending_to.store(self.prev, Ordering::Release);
+        }
+    }
+    let _send_guard = SendReceiverGuard {
+        q: &mine,
+        prev: mine.sending_to.swap(hwnd, Ordering::AcqRel),
+    };
     let objs: [Arc<dyn KObject>; 2] = [
         reply.clone(), Arc::new(QueueWaiter { q: mine.clone(), mask: QS_SENDMESSAGE, any_available: true }),
     ];
@@ -1266,7 +1402,94 @@ pub unsafe extern "win64" fn SendMessageW(hwnd: HWND, msg: u32, wparam: WPARAM, 
 mod idle;
 // @exports WaitForInputIdle SetMessageQueue
 pub use idle::{WaitForInputIdle, SetMessageQueue};
-pub(crate) use idle::wait_for_input_idle;
+pub(crate) use idle::{get_queue_status_readonly, wait_for_input_idle};
+
+pub(crate) fn clear_wake_mask() -> BOOL {
+    let q = current_queue();
+    let reset = {
+        let g = handles::wait_lock();
+        let st = q.st.get(&g);
+        st.wake = 0;
+        st.input_event_mask = 0;
+        st.input_event.as_ref().map(|(ev, _)| ev.clone())
+    };
+    if let Some(ev) = reset {
+        ev.reset();
+    }
+    TRUE
+}
+
+pub(crate) fn reset_double_click() -> BOOL {
+    let q = current_queue();
+    let g = handles::wait_lock();
+    q.st.get(&g).last_click = None;
+    TRUE
+}
+
+pub(crate) fn get_send_message_receiver(tid: u32) -> HWND {
+    if tid == 0 {
+        set_error(e::INVALID_PARAMETER);
+        return std::ptr::null_mut();
+    }
+    let Some(q) = queue_of(tid) else {
+        return std::ptr::null_mut();
+    };
+    q.sending_to.load(Ordering::Acquire) as HWND
+}
+
+pub(crate) fn get_input_event(wake_mask: u32) -> HANDLE {
+    if wake_mask & !(QS_VALID_FLAGS | (MWMO_INPUTAVAILABLE << 16)) != 0 {
+        set_error(e::INVALID_FLAGS);
+        return std::ptr::null_mut();
+    }
+    let qs_mask = wake_mask & 0xFFFF;
+    let any_avail = ((wake_mask >> 16) & MWMO_INPUTAVAILABLE) != 0;
+    let q = current_queue();
+    let (ev, handle, signaled) = {
+        let g = handles::wait_lock();
+        let st = q.st.get(&g);
+        let (ev, h) = match st.input_event.as_ref() {
+            Some((ev, h)) => (ev.clone(), *h),
+            None => {
+                let ev = Arc::new(handles::Event::new(true, false, None));
+                let h = handles::insert_with_flags(
+                    ev.clone(),
+                    handles::HANDLE_FLAG_PROTECT_FROM_CLOSE,
+                ) as usize;
+                st.input_event = Some((ev.clone(), h));
+                (ev, h)
+            }
+        };
+        st.input_event_mask = qs_mask;
+        let ready = (st.wake & qs_mask) != 0
+            || (any_avail && (status_bits(st) & qs_mask) != 0)
+            || (!st.sent.is_empty() && (qs_mask & QS_SENDMESSAGE) != 0);
+        (ev, h, ready)
+    };
+    if signaled {
+        ev.set();
+    } else {
+        ev.reset();
+    }
+    handle as HANDLE
+}
+
+pub(crate) fn set_thread_input_blocked(tid: u32, blocked: BOOL) -> BOOL {
+    if tid == 0 {
+        set_error(e::INVALID_PARAMETER);
+        return FALSE;
+    }
+    let q = if tid == crate::teb::thread_id() {
+        current_queue()
+    } else if let Some(q) = queue_of(tid) {
+        q
+    } else {
+        set_error(e::INVALID_PARAMETER);
+        return FALSE;
+    };
+    q.input_blocked.store(blocked != FALSE, Ordering::Release);
+    TRUE
+}
 
 mod owner;
 pub(super) use owner::OwnerSignal;
@@ -1326,7 +1549,7 @@ pub unsafe extern "win64" fn SendNotifyMessageW(hwnd: HWND, msg: u32, wparam: WP
 pub unsafe extern "win64" fn ReplyMessage(r: LRESULT) -> BOOL {
     let entry = ACTIVE_REPLIES.with(|v| {
         let mut s = v.borrow_mut();
-        s.last_mut().map(|(kind, slot)| {
+        s.last_mut().map(|(kind, slot, _)| {
             if slot.is_some() {
                 *kind |= ISMEX_REPLIED;
             }
@@ -1752,6 +1975,12 @@ mod tests {
             if msg == WM_EARLY_REPLY {
                 assert_eq!(InSendMessage(), TRUE);
                 assert_eq!(InSendMessageEx(std::ptr::null_mut()), ISMEX_SEND);
+                let mut raw = [0x5au8; std::mem::size_of::<MSG>() + 2];
+                let unaligned = raw.as_mut_ptr().add(1).cast::<MSG>();
+                assert_eq!(QuerySendMessage(unaligned), TRUE);
+                let qm = unaligned.read_unaligned();
+                assert_eq!((qm.hwnd, qm.message, qm.wparam, qm.lparam), (hwnd as usize, msg, wparam, lparam));
+                assert_eq!((raw[0], raw[std::mem::size_of::<MSG>() + 1]), (0x5a, 0x5a));
                 assert_eq!(ReplyMessage(0x1234), TRUE);
                 assert_eq!(InSendMessageEx(std::ptr::null_mut()), ISMEX_SEND | ISMEX_REPLIED);
                 // Second ReplyMessage on same send returns TRUE without overwriting.
@@ -1773,10 +2002,16 @@ mod tests {
         SENDER_GOT_REPLY.store(false, Ordering::Release);
         WNDPROC_OBSERVED_SENDER_UNBLOCKED.store(false, Ordering::Release);
 
-        // Outside an inter-thread SendMessage, ReplyMessage returns FALSE.
+        // Outside an inter-thread SendMessage, ReplyMessage and QuerySendMessage return FALSE.
         unsafe {
             assert_eq!(InSendMessage(), FALSE);
             assert_eq!(ReplyMessage(1), FALSE);
+            assert_eq!(QuerySendMessage(std::ptr::null_mut()), FALSE);
+            assert_eq!(crate::teb::last_error(), e::INVALID_PARAMETER);
+            let mut probe = MSG::default();
+            probe.message = 0x1234;
+            assert_eq!(QuerySendMessage(&mut probe), FALSE);
+            assert_eq!(probe.message, 0x1234);
         }
 
         let (tx_hwnd, rx_hwnd) = std::sync::mpsc::channel::<usize>();

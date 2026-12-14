@@ -24,17 +24,26 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+mod shell_helpers;
 mod winlist;
 
 // These internal Wine 12.0-rc2 shdocvw.spec keys are ordinal-only.
 pub static EXTRA_EXPORTS: &[crate::Export] = &[
     crate::Export { name: "#111", ptr: crate::Ptr(winlist::terminate as *const ()) },
+    crate::Export { name: "#145", ptr: crate::Ptr(shell_helpers::ie_get_attributes_of as *const ()) },
+    crate::Export { name: "#146", ptr: crate::Ptr(shell_helpers::ie_bind_to_object as *const ()) },
+    crate::Export { name: "#147", ptr: crate::Ptr(shell_helpers::ie_get_name_and_flags as *const ()) },
+    crate::Export { name: "#148", ptr: crate::Ptr(shell_helpers::ie_get_display_name as *const ()) },
+    crate::Export { name: "#149", ptr: crate::Ptr(shell_helpers::ie_bind_to_object_ex as *const ()) },
+    crate::Export { name: "#171", ptr: crate::Ptr(shell_helpers::delete_pidl_dpa as *const ()) },
     crate::Export { name: "#177", ptr: crate::Ptr(winlist::notify_location as *const ()) },
     crate::Export { name: "#178", ptr: crate::Ptr(winlist::find_folder as *const ()) },
     crate::Export { name: "#179", ptr: crate::Ptr(winlist::get_shell_windows as *const ()) },
     crate::Export { name: "#180", ptr: crate::Ptr(winlist::register_pending as *const ()) },
     crate::Export { name: "#181", ptr: crate::Ptr(winlist::revoke as *const ()) },
     crate::Export { name: "#219", ptr: crate::Ptr(winlist::equal as *const ()) },
+    crate::Export { name: "#221", ptr: crate::Ptr(shell_helpers::ie_create_from_path_cp_with_bc_a as *const ()) },
+    crate::Export { name: "#222", ptr: crate::Ptr(shell_helpers::ie_create_from_path_cp_with_bc_w as *const ()) },
 ];
 
 pub static ORDINALS: &[(u16, &str)] = &[
@@ -55,12 +64,18 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (135, "IsFileUrl"),
     (136, "IsFileUrlW"),
     (137, "PathIsFilePath"),
+    (145, "#145"),
+    (146, "#146"),
+    (147, "#147"),
+    (148, "#148"),
+    (149, "#149"),
     (158, "SHRestricted2A"),
     (159, "SHRestricted2W"),
     (163, "SHAddSubscribeFavorite"),
     (164, "ResetProfileSharing"),
     (169, "ParseURLFromOutsideSourceA"),
     (170, "ParseURLFromOutsideSourceW"),
+    (171, "#171"),
     (174, "SHIsGlobalOffline"),
     (177, "#177"),
     (178, "#178"),
@@ -69,6 +84,8 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (181, "#181"),
     (218, "IEParseDisplayNameWithBCW"),
     (219, "#219"),
+    (221, "#221"),
+    (222, "#222"),
     (225, "PrepareURLForDisplayUTF8W"),
 ];
 

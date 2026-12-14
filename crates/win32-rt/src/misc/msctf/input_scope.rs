@@ -296,10 +296,7 @@ static VTABLE: Vtbl = Vtbl {
     get_xml,
 };
 
-/// Direct and tracked properties both resolve the current window at read
-/// time. A later scope replacement must not invalidate the resulting value.
-pub(super) fn snapshot(hwnd: usize) -> Option<OwnedVariant> {
-    let snapshot = live_scope(hwnd)?;
+fn new_scope_obj(scope: Arc<Scope>) -> *mut ScopeObj {
     register_vtable_ptrs(&[
         query_interface as *const () as usize,
         com_add_ref::<Arc<Scope>> as *const () as usize,
@@ -310,8 +307,34 @@ pub(super) fn snapshot(hwnd: usize) -> Option<OwnedVariant> {
         get_srgs as *const () as usize,
         get_xml as *const () as usize,
     ]);
-    let object = ComObj::new(ptr::addr_of!(VTABLE).cast(), snapshot);
+    ComObj::new(ptr::addr_of!(VTABLE).cast(), scope)
+}
+
+/// Direct and tracked properties both resolve the current window at read
+/// time. A later scope replacement must not invalidate the resulting value.
+pub(super) fn snapshot(hwnd: usize) -> Option<OwnedVariant> {
+    let snapshot = live_scope(hwnd)?;
+    let object = new_scope_obj(snapshot);
     Some(unsafe { OwnedVariant::adopt_unknown(object.cast()) })
+}
+
+pub(super) unsafe fn get_interface(hwnd: HWND, out: *mut *mut c_void) -> HRESULT {
+    if !valid_output(out) {
+        return E_INVALIDARG;
+    }
+    write_null_out(out);
+    if hwnd.is_null() || crate::user32::window::IsWindow(hwnd) == FALSE {
+        return E_INVALIDARG;
+    }
+    let scope = live_scope(hwnd as usize).unwrap_or_else(|| {
+        Arc::new(Scope {
+            ids: vec![IS_DEFAULT],
+            ..Scope::default()
+        })
+    });
+    let object = new_scope_obj(scope);
+    ptr::write_unaligned(out, object.cast());
+    S_OK
 }
 
 pub(super) fn has_scope(hwnd: usize) -> bool {

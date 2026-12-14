@@ -3,7 +3,7 @@
 mod battery;
 mod effective;
 mod policy;
-mod scheme;
+pub(crate) mod scheme;
 
 use crate::types::*;
 use std::collections::HashMap;
@@ -1081,19 +1081,7 @@ pub unsafe extern "win64" fn PowerGetActiveScheme(
     user_root_power_key: *mut c_void,
     active_policy_guid: *mut *mut c_void,
 ) -> u32 {
-    if !user_root_power_key.is_null() || active_policy_guid.is_null() {
-        return err::ERROR_INVALID_PARAMETER;
-    }
-    if !accessible(active_policy_guid, true) {
-        return err::ERROR_NOACCESS;
-    }
-    let mem = crate::kernel32::memory::LocalAlloc(0, 16) as *mut u8;
-    if mem.is_null() {
-        return err::ERROR_NOT_ENOUGH_MEMORY;
-    }
-    std::ptr::copy_nonoverlapping(GUID_TYPICAL_POWER_SAVINGS.as_ptr(), mem, 16);
-    std::ptr::write_unaligned(active_policy_guid, mem as *mut c_void);
-    0 // ERROR_SUCCESS
+    scheme::active_guid(user_root_power_key, active_policy_guid)
 }
 
 pub unsafe extern "win64" fn PowerEnumerate(
@@ -1414,7 +1402,6 @@ pub(crate) fn dispatch_suspend_resume_event(pbt_type: u32) {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "ios", test))]
 pub(crate) fn dispatch_power_setting_change(guid: [u8; 16], data: &[u8]) {
     let entries: Vec<Arc<PowerNotification>> = {
         let map = notifications().lock().unwrap();

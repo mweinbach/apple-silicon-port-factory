@@ -23,6 +23,12 @@ use std::sync::{Mutex, OnceLock};
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[];
 
+mod vidmem;
+pub use vidmem::{
+    DDHAL32_VidMemAlloc, DDHAL32_VidMemFree, HeapVidMemAllocAligned, VidMemAlloc, VidMemFree,
+};
+// @exports DDHAL32_VidMemAlloc DDHAL32_VidMemFree HeapVidMemAllocAligned VidMemAlloc VidMemFree
+
 // ---------------------------------------------------------------------------
 // CLSIDs, IIDs & Constants (<ddraw.h>)
 // ---------------------------------------------------------------------------

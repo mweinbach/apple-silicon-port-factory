@@ -57,6 +57,10 @@ unsafe fn capture() -> Result<Arc<[Layout]>, HRESULT> {
     Err(E_FAIL)
 }
 
+pub(super) fn invalidate_cache() {
+    *LAYOUTS.write().unwrap_or_else(|p| p.into_inner()) = None;
+}
+
 pub unsafe extern "win64" fn TF_InitMlngInfo() -> HRESULT {
     let saved = crate::teb::last_error();
     let result = capture();

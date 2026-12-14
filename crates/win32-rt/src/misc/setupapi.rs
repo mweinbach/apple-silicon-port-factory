@@ -469,6 +469,7 @@ pub use drivers::*;
 // @exports SetupDiEnumDriverInfoA SetupDiEnumDriverInfoW
 // @exports SetupDiGetDriverInfoDetailA SetupDiGetDriverInfoDetailW
 // @exports SetupDiCancelDriverInfoSearch SetupDiSelectBestCompatDrv SetupDiCallClassInstaller
+// @exports SetupDiChangeState SetupDiUnremoveDevice
 // @exports SetupDiGetSelectedDriverA SetupDiGetSelectedDriverW
 // @exports SetupDiSetSelectedDriverA SetupDiSetSelectedDriverW
 // @exports SetupDiGetDriverInstallParamsA SetupDiGetDriverInstallParamsW
@@ -779,6 +780,8 @@ pub use support::*;
 // @exports AssertFail DelayedMove DoesUserHavePrivilege EnablePrivilege IsUserAdmin pSetupIsUserAdmin
 // @exports pSetupGetGlobalFlags pSetupSetGlobalFlags RegistryDelnode
 // @exports SetupOpenLog SetupCloseLog SetupLogErrorA SetupLogErrorW
+// @exports pSetupGuidFromString pSetupStringFromGuid pSetupIsGuidNull
+// @exports ConcatenatePaths MyGetFileTitle GetSetFileTimestamp
 
 mod strings;
 pub use strings::*;
@@ -821,13 +824,14 @@ pub use queue::*;
 // @exports pSetupGetQueueFlags pSetupSetQueueFlags
 // @exports SetupQueueCopyA SetupQueueCopyW SetupQueueCopyIndirectA SetupQueueCopyIndirectW
 // @exports SetupQueueDeleteA SetupQueueDeleteW SetupQueueRenameA SetupQueueRenameW
-// @exports SetupScanFileQueueA SetupScanFileQueueW
+// @exports SetupScanFileQueue SetupScanFileQueueA SetupScanFileQueueW
+// @exports SetupGetBackupInformationA SetupGetBackupInformationW
 // @exports SetupQueueDefaultCopyA SetupQueueDefaultCopyW SetupQueueCopySectionA SetupQueueCopySectionW
 // @exports SetupQueueDeleteSectionA SetupQueueDeleteSectionW SetupQueueRenameSectionA SetupQueueRenameSectionW
 // @exports SetupInstallFilesFromInfSectionA SetupInstallFilesFromInfSectionW
 // @exports SetupInitDefaultQueueCallback SetupInitDefaultQueueCallbackEx SetupTermDefaultQueueCallback
 // @exports SetupCommitFileQueue SetupCommitFileQueueA SetupCommitFileQueueW
-// @exports SetupDefaultQueueCallbackA SetupDefaultQueueCallbackW
+// @exports SetupDefaultQueueCallback SetupDefaultQueueCallbackA SetupDefaultQueueCallbackW
 // @exports SetupSetPlatformPathOverrideA SetupSetPlatformPathOverrideW SetupSetDirectoryIdExA SetupSetDirectoryIdExW
 
 pub(super) mod staged;

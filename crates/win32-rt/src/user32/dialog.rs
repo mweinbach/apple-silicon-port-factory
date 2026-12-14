@@ -20,7 +20,8 @@ use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
 mod aliases;
-pub(super) use aliases::{call_proc_alias, is_proc_alias, proc_alias, proc_slot, unwrap_proc_alias};
+pub(super) use aliases::{call_proc_alias, is_proc_alias, proc_slot, unwrap_proc_alias};
+pub(crate) use aliases::proc_alias;
 mod directory;
 pub(super) use directory::{removed_directory_input, retain_directory_input, take_directory_input};
 mod encoding;

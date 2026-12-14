@@ -15,17 +15,17 @@ use crate::strings::{le_u16, le_u32};
 use crate::types::*;
 use std::ops::Range;
 
-const INVALID_IMAGE: HRESULT = 0x8013_141du32 as i32;
+pub(super) const INVALID_IMAGE: HRESULT = 0x8013_141du32 as i32;
 const INVALID_NAME: HRESULT = 0x8013_141au32 as i32;
 const SN_INFLAGS: u32 = 0x8000_001f;
 
-struct Manifest {
-    image: AssemblyImage,
+pub(super) struct Manifest {
+    pub(super) image: AssemblyImage,
     checksum: usize,
     security: usize,
-    flags: usize,
+    pub(super) flags: usize,
     header_end: usize,
-    signature: Range<usize>,
+    pub(super) signature: Range<usize>,
 }
 
 fn overlaps(a: &Range<usize>, b: &Range<usize>) -> bool {
@@ -33,7 +33,7 @@ fn overlaps(a: &Range<usize>, b: &Range<usize>) -> bool {
 }
 
 impl Manifest {
-    fn parse(bytes: &[u8]) -> Hr<Self> {
+    pub(super) fn parse(bytes: &[u8]) -> Hr<Self> {
         let image = AssemblyImage::parse(bytes).map_err(|_| INVALID_IMAGE)?;
         if image.assemblies.len() != 1 || !(1..=96).contains(&image.sections.len()) {
             return Err(INVALID_IMAGE);
@@ -119,7 +119,7 @@ impl Manifest {
         }
     }
 
-    fn digest(&self, alg: Digest) -> Vec<u8> {
+    pub(super) fn digest(&self, alg: Digest) -> Vec<u8> {
         let mut hash = IncrementalDigest::new(alg);
         self.walk(true, |chunk| hash.update(chunk));
         hash.finalize_clone()
@@ -211,7 +211,7 @@ unsafe fn snapshot(base: *const u8, size: u32) -> Hr<Manifest> {
     Manifest::parse(&bytes)
 }
 
-fn writable<T>(out: *mut T) -> Hr<()> {
+pub(super) fn writable<T>(out: *mut T) -> Hr<()> {
     if out.is_null() || inaccessible(out as usize, size_of::<T>(), true).is_some() {
         Err(E_POINTER)
     } else {

@@ -31,6 +31,16 @@ pub use strong::{
 // @exports StrongNameSignatureSize StrongNameSignatureVerification
 // @exports StrongNameSignatureVerificationEx StrongNameSignatureVerificationFromImage
 
+mod signing;
+pub use signing::{
+    StrongNameGetPublicKey, StrongNameKeyDelete, StrongNameKeyGen, StrongNameKeyGenEx,
+    StrongNameKeyInstall, StrongNameSignatureGeneration, StrongNameSignatureGenerationEx,
+};
+// @exports StrongNameGetPublicKey StrongNameKeyDelete StrongNameKeyGen StrongNameKeyGenEx
+// @exports StrongNameKeyInstall StrongNameSignatureGeneration StrongNameSignatureGenerationEx
+
+pub(super) mod axl;
+
 mod managed;
 pub use managed::{
     ClrCreateManagedInstance,

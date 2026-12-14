@@ -16,10 +16,15 @@ mod ssl;
 // @exports SslEnumProtocolProviders SslOpenProvider SslFreeObject SslFreeBuffer
 // @exports SslEnumCipherSuites SslLookupCipherSuiteInfo SslGetCipherSuitePRFHashAlgorithm
 // @exports SslIncrementProviderReferenceCount SslDecrementProviderReferenceCount
+// @exports SslLookupCipherLengths SslEnumEccCurves SslGetProviderProperty
+// @exports SslCreateHandshakeHash SslHashHandshake SslComputeSessionHash
 pub use ssl::{
-    NCryptSslCipherSuite, SslDecrementProviderReferenceCount, SslEnumCipherSuites,
-    SslEnumProtocolProviders, SslFreeBuffer, SslFreeObject, SslGetCipherSuitePRFHashAlgorithm,
-    SslIncrementProviderReferenceCount, SslLookupCipherSuiteInfo, SslOpenProvider,
+    NCryptSslCipherLengths, NCryptSslCipherSuite, NCryptSslEccCurve, SslComputeSessionHash,
+    SslCreateHandshakeHash, SslDecrementProviderReferenceCount, SslEnumCipherSuites,
+    SslEnumEccCurves, SslEnumProtocolProviders, SslFreeBuffer, SslFreeObject,
+    SslGetCipherSuitePRFHashAlgorithm, SslGetProviderProperty, SslHashHandshake,
+    SslIncrementProviderReferenceCount, SslLookupCipherLengths, SslLookupCipherSuiteInfo,
+    SslOpenProvider,
 };
 pub(super) use ssl::{schannel_suite_names, MS_SCHANNEL_PROVIDER};
 

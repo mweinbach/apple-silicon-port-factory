@@ -82,6 +82,80 @@ pub unsafe extern "win64" fn is_child_window_dpi_message_enabled(hwnd: HWND) -> 
     enabled as BOOL
 }
 
+// user32.spec #2703 (NONAME), NtUserIsNonClientDpiScalingEnabled.
+// Companion to documented EnableNonClientDpiScaling (winuser.h).
+pub(crate) unsafe extern "win64" fn is_non_client_dpi_scaling_enabled(hwnd: HWND) -> BOOL {
+    let Some(window) = window::get(hwnd as usize) else {
+        set_error(e::INVALID_WINDOW_HANDLE);
+        return FALSE;
+    };
+    let enabled = window.data().nc_dpi_scaling;
+    enabled as BOOL
+}
+
+// user32.spec #2706 (NONAME), NtUserIsWindowBroadcastingDpiToChildren.
+// Matches user32/window/dpi_changes.rs broadcast condition (PMv2 or #2704 opt-in).
+pub(crate) unsafe extern "win64" fn is_window_broadcasting_dpi_to_children(hwnd: HWND) -> BOOL {
+    let Some(window) = window::get(hwnd as usize) else {
+        set_error(e::INVALID_WINDOW_HANDLE);
+        return FALSE;
+    };
+    let broadcasting = (window.dpi_context & 0x7fff_ffff) == 0x22 || window.data().child_dpi_message;
+    broadcasting as BOOL
+}
+
+// user32.spec #2709 (NONAME), NtUserEnableWindowGDIScaledDpiMessage.
+// Opt-in applies only to windows created under DPI_AWARENESS_CONTEXT_UNAWARE_GDISCALED.
+pub(crate) unsafe extern "win64" fn enable_window_gdi_scaled_dpi_message(
+    hwnd: HWND,
+    enabled: BOOL,
+) -> BOOL {
+    let Some(window) = window::get(hwnd as usize) else {
+        set_error(e::INVALID_WINDOW_HANDLE);
+        return FALSE;
+    };
+    if window.dpi_context & 0x4000_0000 == 0 {
+        set_error(err::ERROR_NOT_SUPPORTED);
+        return FALSE;
+    }
+    window.data().gdi_scaled_dpi_message = enabled != FALSE;
+    TRUE
+}
+
+// user32.spec #2710 (NONAME), NtUserIsWindowGDIScaledDpiMessageEnabled.
+pub(crate) unsafe extern "win64" fn is_window_gdi_scaled_dpi_message_enabled(hwnd: HWND) -> BOOL {
+    let Some(window) = window::get(hwnd as usize) else {
+        set_error(e::INVALID_WINDOW_HANDLE);
+        return FALSE;
+    };
+    let enabled = window.data().gdi_scaled_dpi_message;
+    enabled as BOOL
+}
+
+// ReactOS win32ss/user/user32/windows/input.c CliImmSetHotKey /
+// sdk/include/reactos/undocuser.h SETIMEHOTKEY_ACTION. Updates the live
+// guest IME hotkey table (imm32::set_ime_hot_key) without host registry writes.
+pub unsafe extern "win64" fn CliImmSetHotKey(
+    id: u32,
+    modifiers: u32,
+    vk: u32,
+    hkl: usize,
+) -> BOOL {
+    const SETIMEHOTKEY_DELETE: u32 = 1;
+    const SETIMEHOTKEY_ADD: u32 = 2;
+    const IME_HOTKEY_DSWITCH_FIRST: u32 = 0x100;
+    const IME_HOTKEY_DSWITCH_LAST: u32 = 0x11f;
+    if vk == 0 {
+        return crate::misc::imm32::set_ime_hot_key(id, modifiers, 0, hkl, SETIMEHOTKEY_DELETE);
+    }
+    let direct_switch = (IME_HOTKEY_DSWITCH_FIRST..=IME_HOTKEY_DSWITCH_LAST).contains(&id);
+    if (direct_switch && hkl == 0) || (!direct_switch && hkl != 0) {
+        set_error(e::INVALID_PARAMETER);
+        return FALSE;
+    }
+    crate::misc::imm32::set_ime_hot_key(id, modifiers, vk, hkl, SETIMEHOTKEY_ADD)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -174,6 +248,133 @@ mod tests {
             assert_eq!(is_child_window_dpi_message_enabled(first), FALSE);
             assert_eq!(enable_child_window_dpi_message(first, TRUE), 0);
             assert_eq!(window::DestroyWindow(second), TRUE);
+        }
+    }
+
+    #[test]
+    fn dpi_queries_and_cli_imm_hotkey_reflect_window_and_ime_state() {
+        let _guard = crate::user32::TEST_SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            assert_eq!(is_non_client_dpi_scaling_enabled(null_mut()), FALSE);
+            assert_eq!(crate::teb::last_error(), e::INVALID_WINDOW_HANDLE);
+            assert_eq!(is_window_broadcasting_dpi_to_children(null_mut()), FALSE);
+            assert_eq!(crate::teb::last_error(), e::INVALID_WINDOW_HANDLE);
+            assert_eq!(enable_window_gdi_scaled_dpi_message(null_mut(), TRUE), FALSE);
+            assert_eq!(crate::teb::last_error(), e::INVALID_WINDOW_HANDLE);
+            assert_eq!(is_window_gdi_scaled_dpi_message_enabled(null_mut()), FALSE);
+            assert_eq!(crate::teb::last_error(), e::INVALID_WINDOW_HANDLE);
+
+            let saved_dpi = crate::user32::misc::SetThreadDpiAwarenessContext(-3); // PMv1
+            let class = [83u16, 84, 65, 84, 73, 67, 0];
+            let pm1 = window::CreateWindowExW(
+                0,
+                class.as_ptr(),
+                null(),
+                ws::POPUP,
+                0,
+                0,
+                80,
+                40,
+                window::HWND_MESSAGE as HWND,
+                0,
+                null_mut(),
+                null_mut(),
+            );
+            crate::user32::misc::SetThreadDpiAwarenessContext(-4); // PMv2
+            let pm2 = window::CreateWindowExW(
+                0,
+                class.as_ptr(),
+                null(),
+                ws::POPUP,
+                0,
+                0,
+                80,
+                40,
+                window::HWND_MESSAGE as HWND,
+                0,
+                null_mut(),
+                null_mut(),
+            );
+            crate::user32::misc::SetThreadDpiAwarenessContext(-5); // UNAWARE_GDISCALED
+            let gdi_win = window::CreateWindowExW(
+                0,
+                class.as_ptr(),
+                null(),
+                ws::POPUP,
+                0,
+                0,
+                80,
+                40,
+                window::HWND_MESSAGE as HWND,
+                0,
+                null_mut(),
+                null_mut(),
+            );
+            crate::user32::misc::SetThreadDpiAwarenessContext(saved_dpi);
+            assert!(!pm1.is_null() && !pm2.is_null() && !gdi_win.is_null());
+
+            // Non-client DPI scaling: auto on PMv2 top-level, opt-in on PMv1 top-level,
+            // rejected on WS_CHILD and off on GDI-scaled.
+            assert_eq!(is_non_client_dpi_scaling_enabled(pm1), FALSE);
+            assert_eq!(crate::user32::misc::EnableNonClientDpiScaling(pm1), TRUE);
+            assert_eq!(is_non_client_dpi_scaling_enabled(pm1), TRUE);
+            assert_eq!(is_non_client_dpi_scaling_enabled(pm2), TRUE);
+            assert_eq!(is_non_client_dpi_scaling_enabled(gdi_win), FALSE);
+            let pm2_child = window::CreateWindowExW(
+                0,
+                class.as_ptr(),
+                null(),
+                ws::CHILD,
+                0,
+                0,
+                20,
+                10,
+                pm2,
+                0,
+                null_mut(),
+                null_mut(),
+            );
+            assert!(!pm2_child.is_null());
+            assert_eq!(is_non_client_dpi_scaling_enabled(pm2_child), FALSE);
+            assert_eq!(crate::user32::misc::EnableNonClientDpiScaling(pm2_child), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_NOT_SUPPORTED);
+            assert_eq!(window::DestroyWindow(pm2_child), TRUE);
+
+            // Broadcasting to children: PMv2 or #2704 opt-in.
+            assert_eq!(is_window_broadcasting_dpi_to_children(pm1), FALSE);
+            assert_eq!(enable_child_window_dpi_message(pm1, TRUE), 1);
+            assert_eq!(is_window_broadcasting_dpi_to_children(pm1), TRUE);
+            assert_eq!(is_window_broadcasting_dpi_to_children(pm2), TRUE);
+            assert_eq!(is_window_broadcasting_dpi_to_children(gdi_win), FALSE);
+
+            // GDI-scaled DPI message opt-in (#2709/#2710).
+            assert_eq!(enable_window_gdi_scaled_dpi_message(pm1, TRUE), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_NOT_SUPPORTED);
+            assert_eq!(is_window_gdi_scaled_dpi_message_enabled(gdi_win), FALSE);
+            assert_eq!(enable_window_gdi_scaled_dpi_message(gdi_win, TRUE), TRUE);
+            assert_eq!(is_window_gdi_scaled_dpi_message_enabled(gdi_win), TRUE);
+            assert_eq!(enable_window_gdi_scaled_dpi_message(gdi_win, FALSE), TRUE);
+            assert_eq!(is_window_gdi_scaled_dpi_message_enabled(gdi_win), FALSE);
+
+            assert_eq!(window::DestroyWindow(pm1), TRUE);
+            assert_eq!(window::DestroyWindow(pm2), TRUE);
+            assert_eq!(window::DestroyWindow(gdi_win), TRUE);
+
+            // CliImmSetHotKey validates direct-switch HKL rules and integrates with ImmGetHotKey.
+            assert_eq!(CliImmSetHotKey(0x10a, 2, 0x45, 0), FALSE);
+            assert_eq!(crate::teb::last_error(), e::INVALID_PARAMETER);
+            assert_eq!(CliImmSetHotKey(0x31, 2, 0x45, 0x0409_0409), FALSE);
+            assert_eq!(crate::teb::last_error(), e::INVALID_PARAMETER);
+            assert_eq!(CliImmSetHotKey(0x10a, 2, 0x45, 0x0409_0409), TRUE);
+            let mut mods = 0u32;
+            let mut vk = 0u32;
+            let mut hkl = 0usize;
+            assert_eq!(crate::misc::imm32::ImmGetHotKey(0x10a, &mut mods, &mut vk, &mut hkl), TRUE);
+            assert_eq!((mods, vk, hkl), (2, 0x45, 0x0409_0409));
+            assert_eq!(CliImmSetHotKey(0x10a, 0, 0, 0), TRUE);
+            assert_eq!(crate::misc::imm32::ImmGetHotKey(0x10a, &mut mods, &mut vk, &mut hkl), FALSE);
         }
     }
 }

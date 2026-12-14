@@ -1205,6 +1205,24 @@ pub unsafe extern "win64" fn HidD_SetNumInputBuffers(h: HANDLE, n: u32) -> BOOLE
     resize_input_buffers(&mut st, n)
 }
 
+/// Undocumented HID greeting helper (`hid.dll!HidD_Hello`, ReactOS `dll/win32/hid/hid.c`).
+/// Copies up to `min(7, buffer_length)` bytes of `"Hello\n\0"` and returns `7`.
+pub unsafe extern "win64" fn HidD_Hello(buffer: *mut u8, buffer_length: u32) -> u32 {
+    const HELLO: &[u8; 7] = b"Hello\n\0";
+    if buffer.is_null() {
+        if buffer_length > 0 {
+            set_err(err::ERROR_INVALID_PARAMETER);
+            return 0;
+        }
+        return HELLO.len() as u32;
+    }
+    let copy_len = (buffer_length as usize).min(HELLO.len());
+    if copy_len > 0 {
+        std::ptr::copy_nonoverlapping(HELLO.as_ptr(), buffer, copy_len);
+    }
+    HELLO.len() as u32
+}
+
 fn resize_input_buffers(st: &mut HState, n: u32) -> BOOLEAN {
     if !(2..=512).contains(&n) {
         set_err(err::ERROR_INVALID_PARAMETER);
@@ -3375,6 +3393,25 @@ pub(crate) mod tests {
             let pp_wide = alloc_test_preparsed(&wide_range_desc[..23]);
             assert_eq!(HidP_MaxDataListLength(0, pp_wide), 65_536);
             assert_eq!(HidD_FreePreparsedData(pp_wide), 1);
+        }
+    }
+
+    #[test]
+    fn hidd_hello_copies_bounded_greeting_and_validates_null() {
+        unsafe {
+            assert_eq!(HidD_Hello(std::ptr::null_mut(), 0), 7);
+            assert_eq!(HidD_Hello(std::ptr::null_mut(), 7), 0);
+
+            let mut buf = [0xAAu8; 16];
+            assert_eq!(HidD_Hello(buf.as_mut_ptr().add(1), 15), 7);
+            assert_eq!(&buf[1..8], b"Hello\n\0");
+            assert_eq!(buf[0], 0xAA);
+            assert_eq!(buf[8], 0xAA);
+
+            let mut short = [0x55u8; 8];
+            assert_eq!(HidD_Hello(short.as_mut_ptr().add(1), 3), 7);
+            assert_eq!(&short[1..4], b"Hel");
+            assert_eq!(short[4], 0x55);
         }
     }
 }

@@ -23,12 +23,23 @@ pub use super::mscoree::{GetHashFromAssemblyFile, GetHashFromAssemblyFileW};
 
 pub use super::mscoree::{
     StrongNameCompareAssemblies, StrongNameGetBlob, StrongNameGetBlobFromImage,
+    StrongNameGetPublicKey, StrongNameKeyDelete, StrongNameKeyGen, StrongNameKeyGenEx,
+    StrongNameKeyInstall, StrongNameSignatureGeneration, StrongNameSignatureGenerationEx,
     StrongNameSignatureSize, StrongNameSignatureVerification, StrongNameSignatureVerificationEx,
     StrongNameSignatureVerificationFromImage,
 };
 // @exports StrongNameCompareAssemblies StrongNameGetBlob StrongNameGetBlobFromImage
+// @exports StrongNameGetPublicKey StrongNameKeyDelete StrongNameKeyGen StrongNameKeyGenEx
+// @exports StrongNameKeyInstall StrongNameSignatureGeneration StrongNameSignatureGenerationEx
 // @exports StrongNameSignatureSize StrongNameSignatureVerification
 // @exports StrongNameSignatureVerificationEx StrongNameSignatureVerificationFromImage
+
+pub use super::mscoree::axl::{
+    CertFreeAuthenticodeSignerInfo, CertFreeAuthenticodeTimestamperInfo,
+    _AxlPublicKeyBlobToPublicKeyToken, _AxlRSAKeyValueToPublicKeyToken,
+};
+// @exports CertFreeAuthenticodeSignerInfo CertFreeAuthenticodeTimestamperInfo
+// @exports _AxlPublicKeyBlobToPublicKeyToken _AxlRSAKeyValueToPublicKeyToken
 
 pub use super::mscoree::ClrCreateManagedInstance;
 // @exports ClrCreateManagedInstance
@@ -37,11 +48,13 @@ pub use super::mscoree::identity::GetAssemblyIdentityFromFile;
 // @exports GetAssemblyIdentityFromFile
 
 pub use super::fusion::{
-    CompareAssemblyIdentity, CreateAssemblyCache, CreateAssemblyEnum, CreateAssemblyNameObject,
-    CreateInstallReferenceEnum, GetCachePath,
+    ClearDownloadCache, CompareAssemblyIdentity, CreateAssemblyCache, CreateAssemblyEnum,
+    CreateAssemblyNameObject, CreateInstallReferenceEnum, GetCachePath, InitializeFusion,
+    NukeDownloadedCache,
 };
-// @exports CompareAssemblyIdentity CreateAssemblyCache CreateAssemblyEnum CreateAssemblyNameObject
-// @exports CreateInstallReferenceEnum GetCachePath
+// @exports ClearDownloadCache CompareAssemblyIdentity CreateAssemblyCache CreateAssemblyEnum
+// @exports CreateAssemblyNameObject CreateInstallReferenceEnum GetCachePath InitializeFusion
+// @exports NukeDownloadedCache
 
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[];
@@ -68,6 +81,13 @@ mod tests {
                     "StrongNameTokenFromAssembly",
                     "StrongNameTokenFromPublicKey",
                     "StrongNameFreeBuffer",
+                    "StrongNameKeyGen",
+                    "StrongNameKeyGenEx",
+                    "StrongNameKeyInstall",
+                    "StrongNameKeyDelete",
+                    "StrongNameGetPublicKey",
+                    "StrongNameSignatureGeneration",
+                    "StrongNameSignatureGenerationEx",
                     "_CorDllMain",
                     "_CorExeMain",
                     "_CorExeMain2",
@@ -76,10 +96,13 @@ mod tests {
             (
                 "fusion.dll",
                 &[
+                    "ClearDownloadCache",
                     "CreateAssemblyCache",
                     "CreateAssemblyNameObject",
                     "CompareAssemblyIdentity",
                     "GetCachePath",
+                    "InitializeFusion",
+                    "NukeDownloadedCache",
                 ][..],
             ),
         ] {
@@ -91,6 +114,15 @@ mod tests {
                     "{name}"
                 );
             }
+        }
+        for axl in [
+            "_AxlPublicKeyBlobToPublicKeyToken",
+            "_AxlRSAKeyValueToPublicKeyToken",
+            "CertFreeAuthenticodeSignerInfo",
+            "CertFreeAuthenticodeTimestamperInfo",
+        ] {
+            assert!(crate::lookup("mscorwks.dll", axl).is_some(), "{axl}");
+            assert!(crate::lookup("mscoree.dll", axl).is_none(), "{axl}");
         }
         assert!(crate::lookup("mscorwks.dll", "CLRCreateInstance").is_none());
         assert!(crate::lookup_ordinal("mscorwks.dll", 22).is_none());

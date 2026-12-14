@@ -178,32 +178,53 @@ impl PdbData {
         le_u16(&self.bytes, offset)
     }
 
+    fn index_at(&self, index_id: u32) -> Option<(u16, u16, Found<'_>)> {
+        if !self.contains_record(index_id) || self.tag_at(index_id) != TAG_INDEX {
+            return None;
+        }
+        let target = self.word_at(index_id, TAG_INDEX_TAG)?;
+        let key = self.word_at(index_id, TAG_INDEX_KEY)?;
+        let bits = self.find_child(index_id, TAG_INDEX_BITS)?;
+        let flags = self
+            .find_child(index_id, TAG_INDEX_FLAGS)
+            .map_or(0, |f| self.read_dword(f, 0));
+        let (offset, len, _) = self.record_bounds(bits)?;
+        if len % 12 != 0 || flags & !1 != 0 {
+            return None;
+        }
+        Some((
+            target,
+            key,
+            Found {
+                index: index_id,
+                flags,
+                data: self.bytes.get(offset..offset + len)?,
+            },
+        ))
+    }
+
     fn index(&self, target: u16, key: u16) -> Option<Found<'_>> {
         let group = self.find_child(0, TAG_INDEXES)?;
         let mut current = self.first_child(group);
         while current != 0 {
-            if self.tag_at(current) == TAG_INDEX
-                && self.word_at(current, TAG_INDEX_TAG) == Some(target)
-                && self.word_at(current, TAG_INDEX_KEY) == Some(key)
-            {
-                let bits = self.find_child(current, TAG_INDEX_BITS)?;
-                let flags = self
-                    .find_child(current, TAG_INDEX_FLAGS)
-                    .map_or(0, |f| self.read_dword(f, 0));
-                let (offset, len, _) = self.record_bounds(bits)?;
-                if len % 12 != 0 || flags & !1 != 0 {
-                    return None;
+            if let Some((t, k, found)) = self.index_at(current) {
+                if t == target && k == key {
+                    return Some(found);
                 }
-                return Some(Found {
-                    index: current,
-                    flags,
-                    data: self.bytes.get(offset..offset + len)?,
-                });
             }
             current = self.next_child(group, current);
         }
         None
     }
+}
+
+fn utf16le_to_lowercase(bytes: &[u8]) -> String {
+    let units: Vec<u16> = bytes
+        .chunks_exact(2)
+        .map(|w| u16::from_le_bytes([w[0], w[1]]))
+        .take_while(|&u| u != 0)
+        .collect();
+    String::from_utf16_lossy(&units).to_lowercase()
 }
 
 pub unsafe extern "win64" fn SdbGetIndex(
@@ -276,5 +297,186 @@ pub unsafe extern "win64" fn SdbFindFirstDWORDIndexedTag(
         std::ptr::copy_nonoverlapping(output.as_ptr(), info, 40);
         return id;
     }
+    TAGID_NULL
+}
+
+pub unsafe extern "win64" fn SdbFindNextDWORDIndexedTag(handle: HANDLE, info: *mut u8) -> u32 {
+    if inaccessible(info as usize, 40, false).is_some()
+        || inaccessible(info as usize, 40, true).is_some()
+    {
+        return TAGID_NULL;
+    }
+    let mut state_buf = [0u8; 40];
+    std::ptr::copy_nonoverlapping(info, state_buf.as_mut_ptr(), 40);
+    let ti_index = le_u32(&state_buf, 0).unwrap();
+    let t_name = le_u16(&state_buf, 12).unwrap();
+    let start_rec = le_u32(&state_buf, 16).unwrap() as usize;
+    let dw_flags = le_u32(&state_buf, 20).unwrap();
+    let ull_key = le_u64(&state_buf, 24).unwrap();
+    let dw_name = le_u32(&state_buf, 32).unwrap();
+    if t_name & TAG_TYPE_MASK != TAG_TYPE_DWORD
+        || dw_flags & 1 != 0
+        || ull_key != u64::from(dw_name)
+    {
+        return TAGID_NULL;
+    }
+    let state = apphelp_state().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(db) = state.pdbs.get(&(handle as usize)) else {
+        return TAGID_NULL;
+    };
+    let Some((target, key, index)) = db.index_at(ti_index) else {
+        return TAGID_NULL;
+    };
+    if key != t_name || index.flags & 1 != 0 {
+        return TAGID_NULL;
+    }
+    let total = index.data.len() / 12;
+    for (number, bytes) in index.data.chunks_exact(12).enumerate().skip(start_rec) {
+        let hash = le_u64(bytes, 0).unwrap();
+        if hash != ull_key {
+            continue;
+        }
+        let id = le_u32(bytes, 8).unwrap();
+        if db.tag_at(id) != target
+            || !db.contains_record(id)
+            || !db
+                .find_child(id, key)
+                .is_some_and(|field| db.read_dword(field, !dw_name) == dw_name)
+        {
+            continue;
+        }
+        state_buf[4..8].copy_from_slice(&id.to_le_bytes());
+        state_buf[16..20].copy_from_slice(&(number as u32 + 1).to_le_bytes());
+        std::ptr::copy_nonoverlapping(state_buf.as_ptr(), info, 40);
+        return id;
+    }
+    state_buf[4..8].copy_from_slice(&TAGID_NULL.to_le_bytes());
+    state_buf[16..20].copy_from_slice(&(total as u32).to_le_bytes());
+    std::ptr::copy_nonoverlapping(state_buf.as_ptr(), info, 40);
+    TAGID_NULL
+}
+
+pub unsafe extern "win64" fn SdbFindFirstStringIndexedTag(
+    handle: HANDLE,
+    target: u16,
+    key: u16,
+    name: LPCWSTR,
+    info: *mut u8,
+) -> u32 {
+    if !matches!(key & TAG_TYPE_MASK, TAG_TYPE_STRINGREF | TAG_TYPE_STRING)
+        || inaccessible(info as usize, 40, true).is_some()
+    {
+        return TAGID_NULL;
+    }
+    let Ok(raw) = read_terminated_bytes::<2>(name as usize, 1 << 20) else {
+        return TAGID_NULL;
+    };
+    let Ok(hash) = string_key(&raw) else {
+        return TAGID_NULL;
+    };
+    let wanted = utf16le_to_lowercase(&raw);
+    let state = apphelp_state().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(db) = state.pdbs.get(&(handle as usize)) else {
+        return TAGID_NULL;
+    };
+    let Some(index) = db.index(target, key) else {
+        return TAGID_NULL;
+    };
+    for (number, bytes) in index.data.chunks_exact(12).enumerate() {
+        let entry_hash = le_u64(bytes, 0).unwrap();
+        if entry_hash != hash {
+            continue;
+        }
+        let id = le_u32(bytes, 8).unwrap();
+        if db.tag_at(id) != target
+            || !db.contains_record(id)
+            || !db
+                .find_child(id, key)
+                .and_then(|field| db.read_string(field))
+                .is_some_and(|s| s.to_lowercase() == wanted)
+        {
+            continue;
+        }
+        let mut output = [0u8; 40];
+        output[0..4].copy_from_slice(&index.index.to_le_bytes());
+        output[4..8].copy_from_slice(&id.to_le_bytes());
+        if index.flags & 1 != 0 {
+            output[8..12].copy_from_slice(&id.to_le_bytes());
+        }
+        output[12..14].copy_from_slice(&key.to_le_bytes());
+        output[16..20].copy_from_slice(&(number as u32 + 1).to_le_bytes());
+        output[20..24].copy_from_slice(&index.flags.to_le_bytes());
+        output[24..32].copy_from_slice(&hash.to_le_bytes());
+        output[32..40].copy_from_slice(&(name as usize as u64).to_le_bytes());
+        std::ptr::copy_nonoverlapping(output.as_ptr(), info, 40);
+        return id;
+    }
+    TAGID_NULL
+}
+
+pub unsafe extern "win64" fn SdbFindNextStringIndexedTag(handle: HANDLE, info: *mut u8) -> u32 {
+    if inaccessible(info as usize, 40, false).is_some()
+        || inaccessible(info as usize, 40, true).is_some()
+    {
+        return TAGID_NULL;
+    }
+    let mut state_buf = [0u8; 40];
+    std::ptr::copy_nonoverlapping(info, state_buf.as_mut_ptr(), 40);
+    let ti_index = le_u32(&state_buf, 0).unwrap();
+    let t_name = le_u16(&state_buf, 12).unwrap();
+    let start_rec = le_u32(&state_buf, 16).unwrap() as usize;
+    let dw_flags = le_u32(&state_buf, 20).unwrap();
+    let ull_key = le_u64(&state_buf, 24).unwrap();
+    let name_ptr = le_u64(&state_buf, 32).unwrap() as usize;
+    if !matches!(t_name & TAG_TYPE_MASK, TAG_TYPE_STRINGREF | TAG_TYPE_STRING)
+        || dw_flags & 1 != 0
+        || name_ptr == 0
+    {
+        return TAGID_NULL;
+    }
+    let Ok(raw) = read_terminated_bytes::<2>(name_ptr, 1 << 20) else {
+        return TAGID_NULL;
+    };
+    let Ok(hash) = string_key(&raw) else {
+        return TAGID_NULL;
+    };
+    if hash != ull_key {
+        return TAGID_NULL;
+    }
+    let wanted = utf16le_to_lowercase(&raw);
+    let state = apphelp_state().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(db) = state.pdbs.get(&(handle as usize)) else {
+        return TAGID_NULL;
+    };
+    let Some((target, key, index)) = db.index_at(ti_index) else {
+        return TAGID_NULL;
+    };
+    if key != t_name || index.flags & 1 != 0 {
+        return TAGID_NULL;
+    }
+    let total = index.data.len() / 12;
+    for (number, bytes) in index.data.chunks_exact(12).enumerate().skip(start_rec) {
+        let entry_hash = le_u64(bytes, 0).unwrap();
+        if entry_hash != ull_key {
+            continue;
+        }
+        let id = le_u32(bytes, 8).unwrap();
+        if db.tag_at(id) != target
+            || !db.contains_record(id)
+            || !db
+                .find_child(id, key)
+                .and_then(|field| db.read_string(field))
+                .is_some_and(|s| s.to_lowercase() == wanted)
+        {
+            continue;
+        }
+        state_buf[4..8].copy_from_slice(&id.to_le_bytes());
+        state_buf[16..20].copy_from_slice(&(number as u32 + 1).to_le_bytes());
+        std::ptr::copy_nonoverlapping(state_buf.as_ptr(), info, 40);
+        return id;
+    }
+    state_buf[4..8].copy_from_slice(&TAGID_NULL.to_le_bytes());
+    state_buf[16..20].copy_from_slice(&(total as u32).to_le_bytes());
+    std::ptr::copy_nonoverlapping(state_buf.as_ptr(), info, 40);
     TAGID_NULL
 }

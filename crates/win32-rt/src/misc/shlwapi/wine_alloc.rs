@@ -454,6 +454,25 @@ pub(in crate::misc) unsafe extern "win64" fn SHQueueUserWorkItem(
     })
 }
 
+// Microsoft's "SHLWAPI Wrapper Functions" maps #261/#262/#264 to kernel32's
+// CreateTimerQueue, DeleteTimerQueue, and ChangeTimerQueueTimer.
+pub(super) unsafe extern "win64" fn SHCreateTimerQueue() -> HANDLE {
+    crate::kernel32::threadpool::CreateTimerQueue()
+}
+
+pub(super) unsafe extern "win64" fn SHDeleteTimerQueue(queue: HANDLE) -> BOOL {
+    crate::kernel32::threadpool::DeleteTimerQueue(queue)
+}
+
+pub(super) unsafe extern "win64" fn SHChangeTimerQueueTimer(
+    queue: HANDLE,
+    timer: HANDLE,
+    due: u32,
+    period: u32,
+) -> BOOL {
+    crate::kernel32::threadpool::ChangeTimerQueueTimer(queue, timer, due, period)
+}
+
 pub(super) unsafe extern "win64" fn SHSetTimerQueueTimer(
     queue: HANDLE,
     callback: Option<TimerRoutine>,
@@ -514,7 +533,8 @@ mod tests {
         ordinal!(
             208 => FDSA_Initialize, 209 => FDSA_Destroy, 210 => FDSA_InsertItem, 211 => FDSA_DeleteItem,
             222 => SHGlobalCounterCreate, 223 => SHGlobalCounterGetValue, 224 => SHGlobalCounterIncrement,
-            250 => GetPerfTime, 260 => SHQueueUserWorkItem, 263 => SHSetTimerQueueTimer,
+            250 => GetPerfTime, 260 => SHQueueUserWorkItem, 261 => SHCreateTimerQueue,
+            262 => SHDeleteTimerQueue, 263 => SHSetTimerQueueTimer, 264 => SHChangeTimerQueueTimer,
             265 => SHCancelTimerQueueTimer, 342 => SHInterlockedCompareExchange,
             356 => CreateAllAccessSecurityAttributes,
             422 => SHGlobalCounterCreateNamedA, 423 => SHGlobalCounterCreateNamedW, 424 => SHGlobalCounterDecrement,
@@ -968,6 +988,51 @@ mod tests {
             assert_eq!(SHGlobalCounterGetValue(b), 5);
             assert_eq!(threads::CloseHandle(a), TRUE);
             assert_eq!(threads::CloseHandle(b), TRUE);
+        }
+    }
+
+    #[test]
+    fn timer_queue_wrapper_ordinals_create_reschedule_and_delete_queues() {
+        unsafe extern "win64" fn mark_fired(ctx: LPVOID, fired: u8) {
+            if fired != 0 && !ctx.is_null() {
+                threads::SetEvent(ctx as HANDLE);
+            }
+        }
+        unsafe {
+            // Invalid queue/timer handles fail cleanly.
+            assert_eq!(SHDeleteTimerQueue(null_mut()), FALSE);
+            assert_eq!(SHChangeTimerQueueTimer(null_mut(), null_mut(), 10, 0), FALSE);
+            assert_eq!(teb::last_error(), err::ERROR_INVALID_PARAMETER);
+
+            // Explicit queue lifecycle through SHCreateTimerQueue / SHDeleteTimerQueue.
+            let queue = SHCreateTimerQueue();
+            assert!(!queue.is_null());
+            let done = threads::CreateEventW(null_mut(), TRUE, FALSE, null());
+            assert!(!done.is_null());
+            let mut timer = null_mut();
+            assert_eq!(
+                crate::kernel32::threadpool::CreateTimerQueueTimer(
+                    &mut timer,
+                    queue,
+                    Some(mark_fired),
+                    done,
+                    5_000,
+                    0,
+                    0,
+                ),
+                TRUE
+            );
+            assert!(!timer.is_null());
+            // Reschedule to fire promptly via SHChangeTimerQueueTimer.
+            assert_eq!(SHChangeTimerQueueTimer(queue, timer, 5, 0), TRUE);
+            assert_eq!(threads::WaitForSingleObject(done, 5_000), WAIT_OBJECT_0);
+            let deleted = SHDeleteTimerQueue(queue);
+            assert!(deleted != FALSE || teb::last_error() == err::ERROR_IO_PENDING);
+            assert_eq!(SHChangeTimerQueueTimer(queue, timer, 5, 0), FALSE);
+            assert_eq!(teb::last_error(), err::ERROR_INVALID_HANDLE);
+            assert_eq!(SHDeleteTimerQueue(queue), FALSE);
+            assert_eq!(teb::last_error(), err::ERROR_INVALID_HANDLE);
+            assert_eq!(threads::CloseHandle(done), TRUE);
         }
     }
 }

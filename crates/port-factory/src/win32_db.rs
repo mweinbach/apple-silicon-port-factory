@@ -1350,9 +1350,14 @@ fn collect_catalog_exports(src: &str, module_dir: &Path, items: &mut BTreeSet<St
                         continue;
                     }
                     let declaration = format!("mod {child};");
+                    // A child with restricted visibility may still re-export
+                    // public items through the parent's explicit glob.
                     if !code.lines().any(|line| {
-                        line.strip_prefix("pub ").or_else(|| line.strip_prefix("pub(crate) "))
-                            .unwrap_or(line).trim_end() == declaration
+                        line.strip_prefix("pub ")
+                            .or_else(|| line.strip_prefix("pub(crate) "))
+                            .or_else(|| line.strip_prefix("pub(super) "))
+                            .unwrap_or(line)
+                            .trim_end() == declaration
                     }) {
                         continue;
                     }
