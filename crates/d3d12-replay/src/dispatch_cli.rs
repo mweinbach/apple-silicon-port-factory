@@ -12,6 +12,7 @@ enum Mode {
     Recorded,
     Native,
     Unoptimized,
+    Root,
     Linear,
     Library(String, String),
 }
@@ -23,6 +24,7 @@ impl Mode {
             Self::Recorded => "recorded",
             Self::Native => "native",
             Self::Unoptimized => "native-unoptimized",
+            Self::Root => "root-msc",
             Self::Linear => "linear-msc",
             Self::Library(..) => "metallib",
         }
@@ -46,6 +48,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
             }
             "--inspect" if selected.is_none() => selected = Some(Mode::Inspect),
             "--linear-msc" if selected.is_none() => selected = Some(Mode::Linear),
+            "--root-msc" if selected.is_none() => selected = Some(Mode::Root),
             "--native" if selected.is_none() => selected = Some(Mode::Native),
             "--native-unoptimized" if selected.is_none() => selected = Some(Mode::Unoptimized),
             "--metallib" if library.is_none() => {
@@ -133,18 +136,20 @@ fn execute(file: &str, mode: Mode, repeat: Option<usize>, output: &mut Report) -
         }
     } else if let Some(count) = repeat {
         output.repeat_recorded(&s, count, || runner.readback(&s.kernel, Layout::Compatible))?;
-    } else if !output.recorded(runner.reference())? && !native {
+    } else if !output.recorded(runner.reference())? && !native && !matches!(mode, Mode::Root) {
         // The native path independently checks all bindings and restores
         // the original inputs, so it can still run after a reference mismatch.
         return Ok(());
     }
     match mode {
         Mode::Recorded => Ok(()),
-        Mode::Native | Mode::Unoptimized | Mode::Linear => {
+        Mode::Native | Mode::Unoptimized | Mode::Root | Mode::Linear => {
             let shader = if matches!(mode, Mode::Unoptimized) {
                 d3d12_replay::measure::unoptimized_control(&s)
             } else if native {
                 runner.compile_native()
+            } else if matches!(mode, Mode::Root) {
+                runner.compile_root_msc()
             } else {
                 runner.compile_linear_msc()
             }
@@ -158,6 +163,9 @@ fn execute(file: &str, mode: Mode, repeat: Option<usize>, output: &mut Report) -
                 output.repeat_native(&s, count, || runner.readback_native(&shader))
             } else if native {
                 output.check_candidate("native DXIL", runner.run_native(&shader))
+            } else if matches!(mode, Mode::Root) {
+                let kernel = Kernel::from_compiled(&shader, s.kernel.tbuf_masks).map_err(|e| anyhow!(e))?;
+                output.check_candidate("root MSC", runner.run(&kernel, Layout::Compatible))
             } else {
                 output.check_candidate("linear MSC", runner.run_linear(&shader))
             }

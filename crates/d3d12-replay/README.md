@@ -152,6 +152,7 @@ cargo build -p d3d12-replay --target aarch64-apple-darwin
 replay="$CARGO_TARGET_DIR/aarch64-apple-darwin/debug/d3d12-replay"
 "$replay" --dispatch "$file" --inspect
 MTL_DEBUG_LAYER=1 PORT_SHADER_BACKEND=cache-only "$replay" --dispatch "$file"
+MTL_DEBUG_LAYER=1 PORT_SHADER_COMPILER=msc "$replay" --dispatch "$file" --root-msc --json
 MTL_DEBUG_LAYER=1 "$replay" --dispatch "$file" --linear-msc
 MTL_DEBUG_LAYER=1 PORT_SHADER_COMPILER=native "$replay" --dispatch "$file" --native
 MTL_DEBUG_LAYER=1 "$replay" --dispatch "$file" --metallib "$library" --entry "$entry"
@@ -165,8 +166,9 @@ MTL_DEBUG_LAYER=1 "$replay" --dispatch "$file" --metallib "$library" --entry "$e
   pipeline settings. It needs neither the original application nor a
   converter. The device and OS must support that library and its views.
 * When recorded replay is available the command requires reference agreement.
-  If the recorded kernel completes with different bytes, `--native` also
-  compares its own output against the same capture. Either mismatch fails
+  If the recorded kernel completes with different bytes, `--native`,
+  `--native-unoptimized` and `--root-msc` still compare their own outputs
+  against the same capture. Either mismatch fails
   the command. A reference execution error still stops replay immediately.
   The linear and custom modes require an exact reference match before
   running.
@@ -179,6 +181,12 @@ MTL_DEBUG_LAYER=1 "$replay" --dispatch "$file" --metallib "$library" --entry "$e
   permitted. It compares all retained bytes directly with the recording.
   For a D3D dimension mismatch those bytes are an observation on that
   device. Even a successful comparison cannot establish portable behavior.
+* `--root-msc` compiles the original DXIL with the captured root signature
+  and runs it with the original descriptor layout and typed-buffer masks.
+  Use an empty private `PORT_SHADER_CACHE` and `PORT_SHADER_CACHE_FALLBACK=0`
+  for a fresh conversion. Repeat with `PORT_SHADER_BACKEND=cache-only` to
+  check the persisted artifact. A miss fails. The `candidate_artifact`
+  field identifies the result independently of the recorded library.
 * `--linear-msc` uses MSC
   without the root signature and remaps bindings with its linear reflection.
   `--metallib` takes a caller-supplied compatible kernel with the same dispatch
