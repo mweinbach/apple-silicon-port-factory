@@ -924,7 +924,7 @@ pub(super) fn run_with(
     }
     // Run once on the final typed graph, before emission-only plans. A
     // successful rotation removes only the private arithmetic exit.
-    if passes.rotated_exits && !passes.fuse_products {
+    if passes.rotated_exits && !passes.fuse_products && !passes.ordered_products {
         if let Some(mut rotation) = exit_tails::rotate::fold(ir, plan, &mut changes)? {
             prune(ir, &mut original, &mut changes)?;
             let mut verified =

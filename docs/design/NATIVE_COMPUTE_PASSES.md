@@ -41,6 +41,21 @@ no eligible sites.
   points. It declines a conflicting product contraction, a new side
   exit or an intervening collective. The compiler rechecks the rewritten
   graph and the saved proof before emitting code.
+* `experimental-repeated-diamonds` recognizes a conditional calculation
+  that runs on one path and then again on every path. The
+  [matcher](../../crates/dxil-metal/src/native_dxil/optimize/repeated_diamonds.rs)
+  compares the operands, operations, edges and incoming PHI values.
+  It can reuse the mandatory calculation before the outer decision.
+  A guarded divide stays inside its arm and optional reads stay under
+  their original condition. Check both outcomes, including a zero
+  denominator on the path that skips division.
+* `experimental-octahedral-coordinates` recognizes a bounded pair of
+  masked integers decoded with separate binary32 multiplies and adds.
+  The [coordinate proof](../../crates/dxil-metal/src/native_dxil/optimize/octahedral.rs)
+  derives the exact grid for the two signed coordinates. It can replace
+  the conditional fold with two signed minima. A product outside the
+  proven range, a different rounding sequence or a precise operation
+  can invalidate that identity. Exercise the diagonal and both zero signs.
 
 Specializing a guest shader requires device evidence. An x86 ordering
 setting governs the host code that submits the work. It cannot justify
@@ -76,6 +91,27 @@ proves the NaN payload unobservable. An escaping bit pattern keeps the
 payload-preserving conversion. Check both zero signs, subnormals,
 infinities and every NaN encoding. This option leaves accumulator
 precision unchanged.
+
+### Output arithmetic
+
+`experimental-ordered-products` tests a different rounding schedule.
+For a compute shader that permits refactoring, the
+[use analysis](../../crates/dxil-metal/src/native_dxil/fused/weighted.rs)
+can combine four to eight fast scalar products into a chain of FMAs.
+It retains the last rounded product. Intermediate products must have
+one consumer, and all paths from the selected sum must lead to output
+data. A use in an address, predicate, mask or wave operation blocks the
+rewrite. Only enabled store components count as output. A UAV read
+can observe an earlier store through another binding, so the pass
+skips shaders with UAV reads, atomics, coherent UAVs or dynamic UAV
+indices. Rotation of loop exits requires the split schedule. A precise
+shader retains its original evaluation. The NaN/Inf compatibility
+flag disables both product contraction passes.
+
+Compare fast-mode results with an independent model of **each** order.
+The two orders can produce different low bits. Test precise and exactly
+representable inputs against the converter as well. Keep strict output
+differences in the record even if the alternate schedule was permitted.
 
 ## Packed texture reads
 
@@ -138,6 +174,15 @@ other texels and that sample, the missing result cannot always be
 recovered. This counterexample concerns the constructed inputs. It
 does not estimate a mismatch rate in a game.
 
+The [expanded plane test](../../tools/shader-promotion/filter-layers/README.md)
+checks a different path. A full-precision texture carries RGB and a
+bound on the significant bits needed for each XY plane. The GPU samples
+two planes and checks the exactness of their difference before a final
+FMA. The test includes a case where both hardware samples are exact
+but rounding the difference changes the color. A live implementation
+also needs fresh data, a matching view and sampler, an exact fallback,
+and a measurement that includes preparation and synchronization.
+
 ### Sharing code for explicit levels
 
 `experimental-compute-level-calls` lets fixed compute sites share a
@@ -145,6 +190,13 @@ does not estimate a mismatch rate in a game.
 `experimental-shared-zero-lod` handles repeated level-zero calls. Each
 caller still performs its own sample under its original guard.
 
+* `experimental-level-zero-route` reuses the hardware fetch in an
+  outlined, non-cube compute group whose explicit levels are all +0.
+  The extra route checks the live view metadata, sampler bias and
+  minimum after the null check. Even a literal −0 level prevents that
+  specialization. At a fractional sampler minimum, compare the tagged
+  packed path with the exact CPU result and the converter with a direct
+  Metal sample. Record any hardware rounding differences separately.
 * `experimental-sample-components` limits the return value of either
   shared function to the shortest leading vector that covers **all**
   uses at **all** its call sites. Red plus blue requires RGB. Any use of
@@ -174,6 +226,29 @@ both the unoptimized native output and the independent reference.
 
 ## Run focused checks
 
+With Python 3.9+ and `z3-solver` installed, run the
+[offline math checks](../../tools/shader-promotion/prove_compute_math.py):
+
+```sh
+python3 tools/shader-promotion/prove_compute_math.py
+```
+
+The solver checks every nonnegative binary32 product up to 2 for the
+split decode, then checks both folded output words on the resulting
+grid. The mip check verifies that the extra hardware route excludes
+packed views and selects +0 with or without a view floor. The plane
+test enumerates all 65,536 XY fraction pairs and uses directed rounding
+to check the subtraction guard. `unsat` means no counterexample exists
+under the stated assumptions. Thirteen witnesses must return `sat`,
+including a four-product sum that gives +0 with split operations and
+−2⁻⁴⁶ with FMAs. For each of 10, 6 and 5 fraction bits, two examples
+show a one-step change in a nearest-even store. One contracts a multiply
+and add. The other reverses two FMAs with the same starting value.
+Counting FMAs alone cannot establish parity. A solver timeout fails the check.
+These checks assume
+IEEE arithmetic. Run the device tests to check actual shader lowering
+and texture hardware.
+
 From the repository root on a Metal development Mac, use one build job
 and one test thread. Run the same cases first with the default features
 by omitting the `--features` argument. Give each invocation a private,
@@ -194,6 +269,11 @@ cargo test --locked -j 1 -p dxil-metal --lib --target aarch64-apple-darwin \
   --features experimental-cbv-spans,experimental-zero-offset-axis,experimental-projected-planes,experimental-unscaled-planes \
   -- dispatch_cbv_spans fixed_axis_matches_independent_addressing \
   exact_unscaled_fractions_with_and_without_projection --ignored --test-threads=1
+cargo test --locked -j 1 -p dxil-metal --lib --target aarch64-apple-darwin \
+  --features experimental-repeated-diamonds,experimental-octahedral-coordinates,experimental-level-zero-route,experimental-ordered-products \
+  -- compare_product_orders repeated_guarded_divisions checked_coordinate_folds \
+  live_zero_route shared_zero::repeated_planes shared_zero::rgb_planes \
+  --ignored --test-threads=1
 ```
 
 Run device cases first in a fresh process with both validation layers

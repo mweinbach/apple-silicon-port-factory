@@ -296,7 +296,7 @@ fn checked_module(
 
 fn compile(
     req: &CompileRequest<'_>,
-    passes: Passes,
+    mut passes: Passes,
     dumps: Option<&mut (String, String)>,
     helper: Option<ShaderStage>,
 ) -> Result<Translation> {
@@ -305,6 +305,12 @@ fn compile(
         request::entry(&module, e)?;
     }
     let opts = req.options;
+    // Contraction can suppress an intermediate overflow; reassociation can
+    // introduce one. Respect the request before choosing a rounding schedule.
+    if opts.compatibility_flags & crate::compat::DISABLE_NAN_INF_OPTIMIZATION != 0 {
+        passes.fuse_products = false;
+        passes.ordered_products = false;
+    }
     if req.local_root_signature.is_some()
         || opts.ray_tracing.is_some()
         || opts.hit_group_type.is_some()
@@ -557,7 +563,7 @@ fn plan_emission(
         if passes.fuse_products {
             plan.fusions = fused::derive(ir, optimizations);
         } else if passes.ordered_products && plan.memory.masked_sync.is_none() {
-            plan.fusions = fused::weighted::derive(ir, optimizations);
+            plan.fusions = fused::weighted::derive(ir, plan, optimizations);
         }
         if passes.loop_values {
             plan.loop_values = optimize::LoopValues::derive(ir, plan, optimizations);

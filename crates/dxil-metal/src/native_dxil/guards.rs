@@ -61,6 +61,7 @@ struct Graph<'a> {
     pred: Vec<Vec<usize>>,
     bounds: Vec<Bounds>,
     stores: BTreeMap<Id, shared::Guard>,
+    predicates: edge::Predicates<'a>,
 }
 
 impl<'a> Graph<'a> {
@@ -77,6 +78,7 @@ impl<'a> Graph<'a> {
         let pred = cfg::predecessors(&ir.blocks)?;
         let parents = cfg::dominators(&order, &pred);
         let stores = shared::guards(ir, &defs, &pred).unwrap_or_default();
+        let predicates = edge::Predicates::new(ir, &defs, &stores);
         let mut position = vec![usize::MAX; ir.blocks.len()];
         let mut children = vec![vec![]; ir.blocks.len()];
         for (n, &b) in order.iter().enumerate() {
@@ -94,6 +96,7 @@ impl<'a> Graph<'a> {
             pred,
             bounds: Bounds::analyze(ir),
             stores,
+            predicates,
         })
     }
 }
@@ -174,6 +177,10 @@ fn analyze(ir: &Shader) -> Result<(Proof, Vec<PhiRefinement>)> {
     let mut checked = BTreeSet::new();
     let mut parents = BTreeMap::<Edge, Vec<Edge>>::new();
     let mut observations = Vec::new();
+    // Sibling phis often arrive together, interleaved across two or more
+    // predecessors. Only the immutable reachability facts depend solely on
+    // the block pair. Keep a bounded window local to this exact SSA graph.
+    let mut flows = Vec::new();
     while let Some((from, to, value)) = pending.pop() {
         let edge = (from, value);
         if !checked.insert(edge) {
@@ -183,7 +190,19 @@ fn analyze(ir: &Shader) -> Result<(Proof, Vec<PhiRefinement>)> {
             .checked_sub(1)
             .ok_or_else(|| unsupported("guarded phi analysis budget"))?;
         let first = pending.len();
-        match edge::Flow::new(&graph, from, to).follow(&graph, value, &mut pending, &mut proof) {
+        let key = (from, to);
+        let flow = match flows.iter().find(|(pair, _)| *pair == key) {
+            Some((_, flow)) => flow,
+            None => {
+                if flows.len() == 4 {
+                    flows.remove(0);
+                }
+                flows.push((key, edge::Flow::new(&graph, from, to)));
+                &flows.last().unwrap().1
+            }
+        };
+        // Still charge and follow each value separately, in original order.
+        match flow.follow(&graph, value, &mut pending, &mut proof) {
             Ok(true) if unique.contains(&edge) => {
                 proof.carried.insert(value);
             }

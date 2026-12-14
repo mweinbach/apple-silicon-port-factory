@@ -37,18 +37,19 @@ pub(super) fn copy_values(out: &mut String, ir: &Shader, from: usize, to: usize)
             .ok_or_else(|| invalid("missing phi edge"))?;
         let id = i.result.unwrap();
         let input = i.args[index];
-        let rhs = if let Some(choice) = ir.refined.get(&input) {
+        if let Some(choice) = ir.refined.get(&input) {
             // Snapshot along with the other incoming operands, including on
             // back edges. A sibling may still need this destination's old bits.
             writeln!(out, "// Explicit undef for v{id} on edge {from} -> {to}.").unwrap();
-            super::literal(ir.ty(input)?, choice.bits)?
+            let rhs = super::literal(ir.ty(input)?, choice.bits)?;
+            writeln!(out, "const auto next{id} = {rhs};").unwrap();
         } else if ir.undef(input) {
             writeln!(out, "// v{id} is unobserved on this edge (verified undef).").unwrap();
             continue;
         } else {
-            value(ir, input)?
-        };
-        writeln!(out, "const auto next{id} = {rhs};").unwrap();
+            let rhs = super::operand(ir, input)?;
+            writeln!(out, "const auto next{id} = {rhs};").unwrap();
+        }
         ids.push(id);
     }
     for id in ids {
@@ -58,9 +59,29 @@ pub(super) fn copy_values(out: &mut String, ir: &Shader, from: usize, to: usize)
 }
 
 pub(super) fn indented(out: &mut String, body: &str, depth: usize) {
-    let pad = "  ".repeat(depth);
+    if body.is_empty() {
+        return;
+    }
+    if depth == 0 && !body.as_bytes().contains(&b'\r') {
+        out.push_str(body);
+        if !body.ends_with('\n') {
+            out.push('\n');
+        }
+        return;
+    }
+    const SPACES: &str = "                                                                ";
+    let long;
+    let pad = if depth <= SPACES.len() / 2 {
+        &SPACES[..depth * 2]
+    } else {
+        long = "  ".repeat(depth);
+        &long
+    };
+    out.reserve(body.len() + pad.len() + 1);
     for line in body.lines() {
-        writeln!(out, "{pad}{line}").unwrap();
+        out.push_str(pad);
+        out.push_str(line);
+        out.push('\n');
     }
 }
 
@@ -616,6 +637,21 @@ pub(super) fn write(
 mod tests {
     use super::*;
     use crate::native_dxil::ir::Block;
+
+    #[test]
+    fn indentation_preserves_line_boundaries_at_all_region_depths() {
+        for depth in 0..=65 {
+            for body in ["", "\n", "a", "a\n\nb", "a\r\nb\n", "\r", "x\n\n"] {
+                let mut expected = String::from("prefix\n");
+                let mut actual = expected.clone();
+                for line in body.lines() {
+                    writeln!(expected, "{}{line}", "  ".repeat(depth)).unwrap();
+                }
+                indented(&mut actual, body, depth);
+                assert_eq!(actual, expected);
+            }
+        }
+    }
 
     #[test]
     fn crossing_intervals_and_entry_into_the_middle() {

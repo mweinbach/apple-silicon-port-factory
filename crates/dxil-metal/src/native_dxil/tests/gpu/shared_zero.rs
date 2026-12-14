@@ -54,6 +54,47 @@ fn texture(g: &Gpu, slot: usize) -> Texture {
     t
 }
 
+// The converter samples untagged packed views in hardware. A fractional
+// sampler clamp can round those channels even for dyadic inputs. Measure
+// the three packed fetches directly, independent of either DXIL compiler.
+fn packed_samples(g: &Gpu, textures: &[Texture], sampler: u64) -> Vec<u32> {
+    let probe = g.probe(
+        r#"#include <metal_stdlib>
+using namespace metal;
+struct Inputs {
+    texture2d<float> a;
+    texture2d<float> c;
+    sampler s;
+    device float4 *out;
+};
+kernel void probe(constant Inputs& v [[buffer(2)]], uint i [[thread_index_in_threadgroup]]) {
+    float2 uv = (float2(i & 7u, i >> 3) - float2(2, 1)) * 0.25f + 0.125f;
+    v.out[3*i] = v.a.sample(v.s, uv, level(0.0f));
+    v.out[3*i+1] = v.c.sample(v.s, uv, level(0.0f));
+    v.out[3*i+2] = v.a.sample(v.s, uv, level(0.0f), int2(1, -1));
+}"#
+        .into(),
+    );
+    let out = g.buffer(&[0xae; 32 * 3 * 16]);
+    let root: Vec<_> = [
+        rid(textures[0].gpuResourceID()),
+        rid(textures[2].gpuResourceID()),
+        sampler,
+        out.gpuAddress(),
+    ]
+    .into_iter()
+    .flat_map(u64::to_le_bytes)
+    .collect();
+    g.dispatch(
+        &probe,
+        &root,
+        &[&out],
+        &[&textures[0], &textures[2]],
+        [1, 1, 1],
+    );
+    read(&out)
+}
+
 fn check(g: &Gpu, k: &Kernel, rs: &RootSignature, projected: bool) {
     let textures: Vec<_> = (0..4).map(|j| texture(g, j)).collect();
     // The sampler and views vary without relinking the pipeline. Null
@@ -62,6 +103,9 @@ fn check(g: &Gpu, k: &Kernel, rs: &RootSignature, projected: bool) {
         (true, 0., 0., 0., None),
         (false, 0., 0., 0., None),
         (true, 0., 1., 0., None),
+        (true, 0., 1. / 64., 0., None),
+        (true, -0., 0., 0., None),
+        (true, -0.5, 0., 0., None),
         (true, 0.5, 0., 0., None),
         (true, 0., 0., 0.5, None),
         (true, 0., 0., 0., Some(0)),
@@ -120,6 +164,9 @@ fn check(g: &Gpu, k: &Kernel, rs: &RootSignature, projected: bool) {
         );
         let words = read(&report);
         assert_eq!(&words[BYTES / 4..], &[0xcdcd_cdcd; 4]);
+        let hardware = (k.reference && min_lod.fract() != 0.)
+            .then(|| packed_samples(g, &textures, rid(sampler.gpuResourceID())));
+        let mut differences = 0;
         for lane in 0..32 {
             let u = ((lane & 7) as f32 - 2.) * 0.25 + 0.125;
             let v = ((lane >> 3) as f32 - 1.) * 0.25 + 0.125;
@@ -152,22 +199,38 @@ fn check(g: &Gpu, k: &Kernel, rs: &RootSignature, projected: bool) {
                 } else {
                     [value, 3. * value, 20. - value, 2.]
                 };
-                let expected = if projected {
-                    let [r, g, b, _] = expected;
+                let project = |rgba: [u32; 4]| {
+                    if !projected {
+                        return rgba;
+                    }
+                    let [r, g, b, _] = rgba;
                     match sample {
                         0 => [r; 4],
                         1 => [r, g, r, g],
                         2 => [r, g, b, b],
                         3 => [r, g, g, r],
-                        _ => expected,
+                        _ => rgba,
                     }
+                };
+                let exact = project(expected.map(f32::to_bits));
+                let expected = if let Some(raw) = hardware.as_ref().filter(|_| j % 2 == 0) {
+                    let start = 4 * (3 * lane + sample / 2);
+                    project(raw[start..start + 4].try_into().unwrap())
                 } else {
-                    expected
+                    exact
                 };
                 let first = 4 * (lane * 6 + sample);
-                assert_eq!(&words[first..first+4],&expected.map(f32::to_bits),
+                differences += expected
+                    .iter()
+                    .zip(exact)
+                    .filter(|(a, b)| **a != *b)
+                    .count();
+                assert_eq!(&words[first..first+4],&expected,
                     "lane {lane} sample {sample} linear={linear} bias={bias} min={min_lod} floor={floor} null={missing:?}");
             }
+        }
+        if hardware.is_some() {
+            eprintln!("min={min_lod} projected={projected}: hardware vs exact {differences} differing words");
         }
     }
 }

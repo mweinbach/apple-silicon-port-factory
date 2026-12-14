@@ -230,7 +230,7 @@ fn merge_private_and_shared_exits_preserving_each_edge() {
 
 #[test]
 fn do_not_touch_disabled_ineligible_or_contracting_graphs() {
-    for mode in 0..8 {
+    for mode in 0..9 {
         let mut ir = graph();
         let mut plan = verify::check(&ir, None).unwrap();
         let mut options = Passes {
@@ -241,6 +241,7 @@ fn do_not_touch_disabled_ineligible_or_contracting_graphs() {
             0 => options.rotated_exits = false,
             1 => ir.disable_optimizations = true,
             2 => options.fuse_products = true,
+            8 => options.ordered_products = true,
             3 => plan.memory.masked_sync = Some((0, 0)),
             4 => ir.wave = Default::default(),
             5 => {
