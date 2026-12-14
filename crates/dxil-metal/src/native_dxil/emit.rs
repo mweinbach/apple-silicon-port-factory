@@ -1173,6 +1173,18 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
         Op::Dx { opcode: 46, .. } if plan.fuse_mad => {
             format!("fma({}, {}, {})", v(0)?, v(1)?, v(2)?)
         }
+        Op::Dx {
+            opcode: 54..=56, ..
+        } if plan.fuse_dots => {
+            // DXIL lays out both vectors consecutively. Round the X product
+            // first; fusing it instead of Y gives a different residual.
+            let n = a.len() / 2;
+            let mut sum = format!("({} * {})", v(0)?, v(n)?);
+            for lane in 1..n {
+                sum = format!("fma({}, {}, {sum})", v(lane)?, v(n + lane)?);
+            }
+            sum
+        }
         Op::Dx { opcode: 131, .. } if plan.observed_halves.contains(i.result) => {
             format!("pf_observed_half({})", v(0)?)
         }

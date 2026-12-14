@@ -121,6 +121,15 @@ range a correctly rounded reciprocal can move a binary16 store from
 `0x3c92` to `0x3c93`. Compare both paths against their own arithmetic
 models before checking the final bytes against the reference.
 
+`experimental-fused-dots` contracts non-precise `dot2`, `dot3` and
+`dot4` calls in compute functions that permit refactoring. It rounds
+the X product first, then accumulates Y, Z and W in order with `fma`.
+For example, a Y product of `(1 + 2⁻²³)(1 − 2⁻²³)` added to −1 leaves
+−2⁻⁴⁶. Swapping X and Y gives +0 instead. `dot_chain_residuals` checks
+each lane on Metal against the same cases as the solver. Precise calls
+and requests with `DISABLE_NAN_INF_OPTIMIZATION` keep separate rounding
+for both dots and FMad.
+
 `experimental-ordered-products` tests a different rounding schedule.
 For a compute shader that permits refactoring, the
 [use analysis](../../crates/dxil-metal/src/native_dxil/fused/weighted.rs)
@@ -316,6 +325,7 @@ cargo test --locked -j 1 -p dxil-metal --lib --target aarch64-apple-darwin \
   --features experimental-repeated-diamonds,experimental-octahedral-coordinates,experimental-level-zero-route,experimental-ordered-products \
   -- compare_product_orders repeated_guarded_divisions checked_coordinate_folds \
   reciprocal_bounds_and_fallback exact_fused_residuals mad_table_residuals_and_precise_veto \
+  dot_chain_residuals \
   live_zero_route packed_zero_endpoint shared_zero::repeated_planes shared_zero::rgb_planes \
   --ignored --test-threads=1
 ```

@@ -310,6 +310,8 @@ fn compile(
     if opts.compatibility_flags & crate::compat::DISABLE_NAN_INF_OPTIMIZATION != 0 {
         passes.fuse_products = false;
         passes.ordered_products = false;
+        passes.fuse_dots = false;
+        passes.fuse_mad = false;
     }
     if req.local_root_signature.is_some()
         || opts.ray_tracing.is_some()

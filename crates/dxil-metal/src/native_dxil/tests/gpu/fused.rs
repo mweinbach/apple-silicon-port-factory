@@ -65,6 +65,54 @@ fn compare_fused_residuals() {
 
 #[test]
 #[ignore = "requires physical Metal 4 and the Metal compiler"]
+fn dot_chain_residuals() {
+    use super::super::fused::{DOTS, DOTS_PRECISE};
+    let g = Gpu::new();
+    let rs = super::super::waves::two_buffers(RootDescriptorKind::Srv);
+    let opts = CompileOptions::default();
+    // Move the inexact product through every lane. With the opposite
+    // unit product before it, fusion retains -2^-46. In X it must round
+    // before the addition, so reversing the order fails this check.
+    for (code, allowed) in [(DOTS, true), (DOTS_PRECISE, false)] {
+        let req = CompileRequest::new(code, Some(&rs), &opts);
+        for fuse_dots in [false, true] {
+            let tr = translate_with_passes(
+                &req,
+                Passes {
+                    fuse_dots,
+                    ..Passes::default()
+                },
+            )
+            .unwrap();
+            let k = g.native(&tr);
+            for lane in 0..4 {
+                let mut input = [0u32; 8];
+                let unit = usize::from(lane == 0);
+                input[unit] = (-1.0f32).to_bits();
+                input[unit + 4] = 1.0f32.to_bits();
+                input[lane] = 0x3f80_0001;
+                input[lane + 4] = 0x3f7f_fffe;
+                let expected = [2, 3, 4].map(|width| {
+                    if lane >= width {
+                        (-1.0f32).to_bits()
+                    } else if allowed && fuse_dots && lane != 0 {
+                        0x8000_0000 | ((127 - 46) << 23)
+                    } else {
+                        0
+                    }
+                });
+                let actual = super::waves::dispatch(&g, &k, &rs, &input, 3, [1, 1, 1]);
+                assert_eq!(
+                    actual, expected,
+                    "lane={lane} allowed={allowed} fused={fuse_dots}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires physical Metal 4 and the Metal compiler"]
 fn mad_table_residuals_and_precise_veto() {
     use super::super::fused::{TABLE, TABLE_PRECISE};
     let gpu = Gpu::new();

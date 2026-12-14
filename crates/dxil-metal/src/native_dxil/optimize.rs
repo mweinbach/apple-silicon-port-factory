@@ -382,6 +382,8 @@ pub struct Passes {
     pub ordered_products: bool,
     /// Lower non-precise binary32 dx.op.tertiary FMad to one fused operation.
     pub fuse_mad: bool,
+    /// Accumulate non-precise binary32 dot2/3/4 with FMAs in lane order.
+    pub fuse_dots: bool,
     /// Use a scoped reciprocal with a guarded denominator for eligible fast fdiv.
     pub reciprocal: bool,
 }
@@ -563,6 +565,7 @@ impl Passes {
         fuse_products: false,
         ordered_products: false,
         fuse_mad: false,
+        fuse_dots: false,
         reciprocal: false,
     };
 }
@@ -745,6 +748,7 @@ impl Default for Passes {
             fuse_products: cfg!(feature = "experimental-fused-products"),
             ordered_products: cfg!(feature = "experimental-ordered-products"),
             fuse_mad: cfg!(feature = "experimental-fused-mad"),
+            fuse_dots: cfg!(feature = "experimental-fused-dots"),
             reciprocal: cfg!(feature = "experimental-reciprocal"),
         }
     }
@@ -975,14 +979,24 @@ pub(super) fn run_with(
     // DXIL represents precise calls by metadata, not the binary
     // instruction flags. Import proves the entire compute function free
     // of such attachments before enabling this emission-only change.
-    if passes.fuse_mad && ir.can_refactor_float {
+    if (passes.fuse_mad || passes.fuse_dots) && ir.can_refactor_float {
         for i in ir.blocks.iter().flat_map(|b| &b.code) {
-            if matches!(i.op, Op::Dx { opcode: 46, .. }) {
+            let Op::Dx { opcode, .. } = i.op else {
+                continue;
+            };
+            if passes.fuse_mad && opcode == 46 {
                 plan.fuse_mad = true;
                 changes.push(Optimization::inst(
                     "fuse_mad",
                     i,
                     "contract a non-precise binary32 multiply-add",
+                ));
+            } else if passes.fuse_dots && matches!(opcode, 54..=56) {
+                plan.fuse_dots = true;
+                changes.push(Optimization::inst(
+                    "fuse_dots",
+                    i,
+                    "contract a non-precise binary32 dot in lane order",
                 ));
             }
         }

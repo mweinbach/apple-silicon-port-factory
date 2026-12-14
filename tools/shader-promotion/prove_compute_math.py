@@ -149,6 +149,20 @@ def product_order():
         z.And(z.fpToIEEEBV(split) == 0, z.fpEQ(chain, z.FPVal(-(2**-46), F32))),
         z.sat,
     )
+    # The dot fixture moves the inexact product through every lane.
+    # In X it is the seed, so the residual disappears. In later lanes
+    # it cancels the accumulator in a single operation.
+    failures = []
+    for lane in range(4):
+        terms = [(ZERO, ZERO)] * 4
+        terms[int(lane == 0)] = (-ONE, ONE)
+        terms[lane] = (a, b)
+        acc = mul(*terms[0])
+        for i in range(1, 4):
+            acc = fma(*terms[i], acc)
+            expected = -ONE if lane > i else ZERO if lane == 0 else z.FPVal(-(2**-46), F32)
+            failures.append(z.fpToIEEEBV(acc) != z.fpToIEEEBV(expected))
+    check("dot2/3/4 lane residual differs", z.Or(*failures), z.unsat)
     largest = word(0x7F7FFFFF)
     two = z.FPVal(2, F32)
     check(

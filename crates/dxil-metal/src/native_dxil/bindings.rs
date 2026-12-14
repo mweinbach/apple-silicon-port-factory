@@ -648,6 +648,7 @@ pub(super) struct Plan {
     pub observed_halves: super::optimize::ObservedHalves,
     pub predicated_scalars: Option<super::math::Predicated>,
     pub fuse_mad: bool,
+    pub fuse_dots: bool,
     /// Specialize the unsigned volume accumulator when its eight taps fit.
     pub volume_weights: bool,
     /// Fuse two exact volume planes and round once across depth.
@@ -785,6 +786,7 @@ impl Plan {
             observed_halves: Default::default(),
             predicated_scalars: None,
             fuse_mad: false,
+            fuse_dots: false,
             volume_weights: false,
             volume_fma: false,
             volume_terms: false,
