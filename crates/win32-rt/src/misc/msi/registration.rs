@@ -43,7 +43,7 @@ pub use source::{
 use super::*;
 use crate::advapi32::{
     ConvertSidToStringSidW, GetTokenInformation, OpenProcessToken, RegCloseKey, RegEnumKeyExW,
-    RegEnumValueW, RegGetValueW, RegOpenKeyExW,
+    RegEnumValueW, RegGetValueW,
 };
 use std::ptr::null_mut;
 
@@ -223,7 +223,7 @@ impl Key {
     }
     fn open(root: HANDLE, path: &str) -> Option<Self> {
         let mut key = null_mut();
-        let status = unsafe { RegOpenKeyExW(root, to_wide_z(path).as_ptr(), 0, 0x20119, &mut key) };
+        let status = unsafe { install137::open_key(root, path, 0x20119, &mut key) };
         (status == ERROR_SUCCESS).then(|| Self(key))
     }
 
@@ -456,11 +456,13 @@ fn collect_pairs(
 struct Features {
     names: Option<Key>,
     root: HANDLE,
-    parents: Vec<u16>,
+    parents: String,
+    _pin: install137::ContextPin,
 }
 
 impl Features {
     fn open(product: &str) -> Result<Self, u32> {
+        let pin = install137::ContextPin::acquire(false)?;
         let code = packed(product).ok_or(ERROR_INVALID_PARAMETER)?;
         let user = user_sid().unwrap_or_default();
         let ctx = context(&user, &code).ok_or(ERROR_UNKNOWN_PRODUCT)?;
@@ -483,7 +485,8 @@ impl Features {
         Ok(Self {
             names,
             root,
-            parents: to_wide_z(&parents),
+            parents,
+            _pin: pin,
         })
     }
 
@@ -495,16 +498,21 @@ impl Features {
             .name(index)?;
         let mut parent = [0u16; 40];
         let mut size = std::mem::size_of_val(&parent) as u32;
-        let status = unsafe {
-            RegGetValueW(
-                self.root,
-                self.parents.as_ptr(),
+        let mut key = null_mut();
+        let status = unsafe { install137::open_key(self.root, &self.parents, 0x20119, &mut key) };
+        let status = if status == ERROR_SUCCESS {
+            let key = Key(key);
+            unsafe { RegGetValueW(
+                key.0,
+                std::ptr::null(),
                 to_wide_z(&name).as_ptr(),
                 2,
                 null_mut(),
                 parent.as_mut_ptr().cast(),
                 &mut size,
-            )
+            ) }
+        } else {
+            status
         };
         let parent = match status {
             ERROR_SUCCESS => {
@@ -527,6 +535,27 @@ impl Features {
 
 pub(super) fn feature(product: &str, index: u32) -> Result<(String, String), u32> {
     Features::open(product)?.entry(index)
+}
+
+// The installed component list drops advertised features. A descriptor
+// with no feature name must still be unambiguous across both lists.
+pub(super) fn sole_feature(product: &str) -> Result<String, u32> {
+    let list = Features::open(product)?;
+    let advertised = Key::open(list.root, &list.parents);
+    let mut name: Option<String> = None;
+    for key in [list.names, advertised].into_iter().flatten() {
+        let current = match key.name(0) {
+            Err(ERROR_NO_MORE_ITEMS) => continue,
+            other => other?,
+        };
+        if key.name(1) != Err(ERROR_NO_MORE_ITEMS)
+            || name.as_ref().is_some_and(|prev| !prev.eq_ignore_ascii_case(&current))
+        {
+            return Err(ERROR_INVALID_PARAMETER);
+        }
+        name = Some(current);
+    }
+    name.ok_or(ERROR_INVALID_PARAMETER)
 }
 
 pub(super) fn features(product: &str) -> Result<Vec<(String, String)>, u32> {
@@ -1504,7 +1533,7 @@ pub(in crate::misc::msi) mod tests {
             let _parent = Fixture::with_value(path.clone(), "Tools", "Core");
             let mut raw = null_mut();
             assert_eq!(
-                RegOpenKeyExW(HKLM, to_wide_z(&path).as_ptr(), 0, 0x2001f, &mut raw),
+                crate::advapi32::RegOpenKeyExW(HKLM, to_wide_z(&path).as_ptr(), 0, 0x2001f, &mut raw),
                 ERROR_SUCCESS
             );
             let key = Key(raw);

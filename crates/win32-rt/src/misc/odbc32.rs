@@ -12,6 +12,7 @@
 
 use std::collections::HashMap;
 use std::ffi::{c_void, CStr, CString};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use crate::misc::odbccp32;
@@ -48,15 +49,40 @@ pub use catalog::*;
 // @exports SQLTablePrivileges SQLTablePrivilegesA SQLTablePrivilegesW
 
 mod perf;
+mod odbc157;
+mod msg187;
+// @exports PostODBCComponentError PostODBCError
+pub use msg187::{PostODBCComponentError, PostODBCError};
+// @exports LockHandle
+pub use odbc157::LockHandle;
+mod retail;
+// @exports CursorLibTransact ODBCInternalConnectW ODBCQualifyFileDSNW
+// @exports PostComponentError SearchStatusCode VFreeErrors ValidateErrorQueue
+pub use retail::{
+    CursorLibTransact, ODBCInternalConnectW, ODBCQualifyFileDSNW, PostComponentError,
+    SearchStatusCode, VFreeErrors, ValidateErrorQueue,
+};
+
+// Shared dynamic-tracing flag (Microsoft Learn "Tracing" / "Dynamic Tracing",
+// MinGW lib32/odbc32.def data export, Wine odbc32.spec #300).
+static ODBC_SHARED_TRACE_FLAG: AtomicU32 = AtomicU32::new(0);
 
 // Wine 12 spells #86 without the C in ODBC. Keep the Windows name as
 // the ordinal owner and share its exact address with the spec spelling.
-pub static EXTRA_EXPORTS: &[crate::Export] = &[crate::Export {
-    name: "ODBSetTryWaitValue",
-    ptr: crate::Ptr(ODBCSetTryWaitValue as *const ()),
-}];
+pub static EXTRA_EXPORTS: &[crate::Export] = &[
+    crate::Export {
+        name: "ODBSetTryWaitValue",
+        ptr: crate::Ptr(ODBCSetTryWaitValue as *const ()),
+    },
+    crate::Export {
+        name: "ODBCSharedTraceFlag",
+        ptr: crate::Ptr(&ODBC_SHARED_TRACE_FLAG as *const AtomicU32 as *const ()),
+    },
+];
 
 pub static ORDINALS: &[(u16, &str)] = &[
+    (85, "CursorLibTransact"),
+    (301, "ODBCQualifyFileDSNW"),
     (1, "SQLAllocConnect"),
     (2, "SQLAllocEnv"),
     (3, "SQLAllocStmt"),
@@ -213,6 +239,7 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (271, "SQLDriversA"),
     (273, "SQLSetDescFieldA"),
     (276, "SQLSetStmtAttrA"),
+    (300, "ODBCSharedTraceFlag"),
 ];
 
 // ---------------------------------------------------------------------------
@@ -287,6 +314,12 @@ pub const SQL_OV_ODBC3_80: usize = 380;
 const SQL_ATTR_METADATA_ID: SQLINTEGER = 10014;
 pub const SQL_ATTR_AUTOCOMMIT: SQLINTEGER = 102;
 pub const SQL_ATTR_LOGIN_TIMEOUT: SQLINTEGER = 103;
+pub const SQL_ATTR_TRACE: SQLINTEGER = 104;
+pub const SQL_ATTR_TRACEFILE: SQLINTEGER = 105;
+pub const SQL_OPT_TRACE_OFF: usize = 0;
+pub const SQL_OPT_TRACE_ON: usize = 1;
+const SQL_OPT_TRACE_FILE_DEFAULT: &str = "\\SQL.LOG";
+const SQL_MAX_OPTION_STRING_LENGTH: SQLINTEGER = 256;
 pub const SQL_ATTR_ACCESS_MODE: SQLINTEGER = 101;
 pub const SQL_ATTR_CONNECTION_DEAD: SQLINTEGER = 1209;
 
@@ -398,6 +431,8 @@ struct DbcHandle {
     login_timeout: usize,
     access_mode: usize,
     metadata_id: bool,
+    trace_override: Option<bool>,
+    trace_file: Option<String>,
     conn_str: String,
     browse_driver: Option<String>,
     driver_name: String,
@@ -529,19 +564,40 @@ impl OdbcHandle {
 struct OdbcState {
     next_id: usize,
     handles: HashMap<usize, OdbcHandle>,
+    process_trace: bool,
+    shared_trace_snapshot: u32,
+    trace_file: String,
 }
 
 impl OdbcState {
     fn new() -> Self {
+        let shared = ODBC_SHARED_TRACE_FLAG.load(Ordering::Relaxed);
         Self {
             next_id: 0x0DBC_0001,
             handles: HashMap::new(),
+            process_trace: shared != 0,
+            shared_trace_snapshot: shared,
+            trace_file: SQL_OPT_TRACE_FILE_DEFAULT.to_string(),
         }
+    }
+
+    fn effective_process_trace(&mut self) -> bool {
+        let shared = ODBC_SHARED_TRACE_FLAG.load(Ordering::Relaxed);
+        if shared != self.shared_trace_snapshot {
+            self.shared_trace_snapshot = shared;
+            self.process_trace = shared != 0;
+        }
+        self.process_trace
+    }
+
+    fn set_process_trace(&mut self, enabled: bool) {
+        self.shared_trace_snapshot = ODBC_SHARED_TRACE_FLAG.load(Ordering::Relaxed);
+        self.process_trace = enabled;
     }
 
     fn alloc(&mut self, h: OdbcHandle) -> SQLHANDLE {
         let id = self.next_id;
-        self.next_id = self.next_id.wrapping_add(1).max(1);
+        self.next_id += 1;
         self.handles.insert(id, h);
         id as SQLHANDLE
     }
@@ -653,11 +709,22 @@ pub unsafe extern "win64" fn SQLAllocHandle(
     input_handle: SQLHANDLE,
     output_handle: *mut SQLHANDLE,
 ) -> SQLRETURN {
+    let _parent = match handle_type {
+        SQL_HANDLE_DBC => Some(odbc157::lock_handle_guard(input_handle, SQL_HANDLE_ENV)),
+        SQL_HANDLE_STMT | SQL_HANDLE_DESC => Some(odbc157::lock_handle_guard(input_handle, SQL_HANDLE_DBC)),
+        _ => None,
+    };
     if output_handle.is_null() || !metadata::writable(output_handle as usize, size_of::<SQLHANDLE>()) {
         return SQL_ERROR;
     }
     std::ptr::write_unaligned(output_handle, std::ptr::null_mut());
     let mut st = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
+    // LockHandle returns void. Refuse exhaustion here, before publishing a
+    // handle whose lock could silently fail. Statements also own four descriptors.
+    let needed = if handle_type == SQL_HANDLE_STMT { 5 } else { 1 };
+    if st.handles.len() > odbc157::MAX_HANDLES - needed || st.next_id.checked_add(needed).is_none() {
+        return SQL_ERROR;
+    }
     match handle_type {
         SQL_HANDLE_ENV => {
             if !input_handle.is_null() {
@@ -692,6 +759,8 @@ pub unsafe extern "win64" fn SQLAllocHandle(
                 login_timeout: 15,
                 access_mode: 0,
                 metadata_id: false,
+                trace_override: None,
+                trace_file: None,
                 conn_str: String::new(),
                 browse_driver: None,
                 driver_name: String::new(),
@@ -776,6 +845,7 @@ pub unsafe extern "win64" fn SQLFreeHandle(
     handle_type: SQLSMALLINT,
     handle: SQLHANDLE,
 ) -> SQLRETURN {
+    let _hlock = odbc157::lock_handle_guard(handle, handle_type);
     let id = handle as usize;
     let mut st = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
     let Some(existing_type) = st.handles.get(&id).map(|h| h.handle_type()) else {
@@ -783,6 +853,9 @@ pub unsafe extern "win64" fn SQLFreeHandle(
     };
     if existing_type != handle_type {
         return SQL_INVALID_HANDLE;
+    }
+    if retirement_blocked(&mut st, id) {
+        return SQL_ERROR;
     }
     match st.handles.get_mut(&id) {
         Some(OdbcHandle::Stmt(stmt)) if stmt.pending.is_some() => {
@@ -837,19 +910,20 @@ pub unsafe extern "win64" fn SQLFreeHandle(
             }
         }
     }
+    let mut retired = vec![id];
     let removed = st.handles.remove(&id);
     if let Some(OdbcHandle::Stmt(stmt)) = &removed {
         for descriptor in stmt.automatic {
             st.handles.remove(&descriptor);
+            retired.push(descriptor);
         }
     }
+    if handle_type == SQL_HANDLE_DBC {
+        remove_connection_children(&mut st, id, &mut retired);
+    }
+    odbc157::retire_handles(&retired);
+    drop(st);
     if let Some(OdbcHandle::Dbc(dbc)) = removed {
-        st.handles.retain(|_, v| match v {
-            OdbcHandle::Stmt(stmt) => stmt.dbc_id != id,
-            OdbcHandle::Desc(desc) => desc.dbc_id != id,
-            _ => true,
-        });
-        drop(st);
         if dbc.sqlite_db != 0 {
             winsqlite3::sqlite3_close(dbc.sqlite_db as *mut c_void);
         }
@@ -884,6 +958,7 @@ pub unsafe extern "win64" fn SQLFreeStmt(
     hstmt: SQLHANDLE,
     option: SQLUSMALLINT,
 ) -> SQLRETURN {
+    let _hlock = odbc157::lock_handle_guard(hstmt, SQL_HANDLE_STMT);
     match option {
         SQL_DROP => SQLFreeHandle(SQL_HANDLE_STMT, hstmt),
         SQL_CLOSE => close_cursor(hstmt, false),
@@ -943,6 +1018,7 @@ pub unsafe extern "win64" fn SQLSetEnvAttr(
     value: SQLPOINTER,
     _str_len: SQLINTEGER,
 ) -> SQLRETURN {
+    let _hlock = odbc157::lock_handle_guard(henv, SQL_HANDLE_ENV);
     let mut st = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
     let Some(OdbcHandle::Env(env)) = st.handles.get_mut(&(henv as usize)) else {
         return SQL_INVALID_HANDLE;
@@ -985,6 +1061,7 @@ pub unsafe extern "win64" fn SQLGetEnvAttr(
     _buf_len: SQLINTEGER,
     str_len_ptr: *mut SQLINTEGER,
 ) -> SQLRETURN {
+    let _hlock = odbc157::lock_handle_guard(henv, SQL_HANDLE_ENV);
     let mut st = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
     let Some(OdbcHandle::Env(env)) = st.handles.get_mut(&(henv as usize)) else {
         return SQL_INVALID_HANDLE;
@@ -1167,6 +1244,9 @@ fn desc_error(desc: &mut DescHandle, state: &str, message: &str) -> SQLRETURN {
 }
 
 pub unsafe extern "win64" fn SQLCopyDesc(source: SQLHANDLE, target: SQLHANDLE) -> SQLRETURN {
+    // Simultaneous A -> B and B -> A copies take the same lock order.
+    let _first = odbc157::lock_handle_guard(source.min(target), SQL_HANDLE_DESC);
+    let _second = odbc157::lock_handle_guard(source.max(target), SQL_HANDLE_DESC);
     let mut state = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
     if !matches!(state.handles.get(&(target as usize)), Some(OdbcHandle::Desc(_))) {
         return SQL_INVALID_HANDLE;
@@ -1208,6 +1288,7 @@ pub unsafe extern "win64" fn SQLSetDescRec(
     length_ptr: *mut SQLLEN,
     indicator: *mut SQLLEN,
 ) -> SQLRETURN {
+    let _hlock = odbc157::lock_handle_guard(descriptor, SQL_HANDLE_DESC);
     let mut state = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
     let desc = match descriptors::access(&mut state, descriptor as usize, number, None, true) {
         Ok(d) => d,
@@ -1255,6 +1336,7 @@ unsafe fn get_descriptor_record(
     nullable: *mut SQLSMALLINT,
     wide: bool,
 ) -> SQLRETURN {
+    let _hlock = odbc157::lock_handle_guard(descriptor, SQL_HANDLE_DESC);
     let mut state = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
     let desc = match descriptors::access(&mut state, descriptor as usize, number, None, false) {
         Ok(d) => d,
@@ -1314,6 +1396,7 @@ unsafe fn get_descriptor_field(
     length: *mut SQLINTEGER,
     wide: bool,
 ) -> SQLRETURN {
+    let _hlock = odbc157::lock_handle_guard(descriptor, SQL_HANDLE_DESC);
     let mut state = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
     let desc = match descriptors::access(&mut state, descriptor as usize, number, Some(field), false) {
         Ok(d) => d,
@@ -1330,6 +1413,7 @@ unsafe fn set_descriptor_field(
     bytes: SQLINTEGER,
     wide: bool,
 ) -> SQLRETURN {
+    let _hlock = odbc157::lock_handle_guard(descriptor, SQL_HANDLE_DESC);
     let mut state = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
     let desc = match descriptors::access(&mut state, descriptor as usize, number, Some(field), true) {
         Ok(d) => d,
@@ -1547,12 +1631,70 @@ pub unsafe extern "win64" fn SQLGetDescRecW(
     )
 }
 
-pub unsafe extern "win64" fn SQLSetConnectAttr(
+unsafe fn set_connect_attr(
     hdbc: SQLHANDLE,
     attribute: SQLINTEGER,
     value: SQLPOINTER,
-    _str_len: SQLINTEGER,
+    str_len: SQLINTEGER,
+    wide: bool,
 ) -> SQLRETURN {
+    let _hlock = odbc157::lock_handle_guard(hdbc, SQL_HANDLE_DBC);
+    if attribute == SQL_ATTR_TRACE {
+        let v = value as usize;
+        let mut st = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
+        if hdbc.is_null() {
+            if v > SQL_OPT_TRACE_ON {
+                return SQL_ERROR;
+            }
+            st.set_process_trace(v == SQL_OPT_TRACE_ON);
+            return SQL_SUCCESS;
+        }
+        let Some(OdbcHandle::Dbc(dbc)) = st.handles.get_mut(&(hdbc as usize)) else {
+            return SQL_INVALID_HANDLE;
+        };
+        dbc.diag.clear();
+        if v > SQL_OPT_TRACE_ON {
+            dbc.diag.push(DiagRecord::new("HY024", 0, "Invalid attribute value"));
+            return SQL_ERROR;
+        }
+        dbc.trace_override = Some(v == SQL_OPT_TRACE_ON);
+        return SQL_SUCCESS;
+    }
+    if attribute == SQL_ATTR_TRACEFILE {
+        let mut st = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
+        if value.is_null() {
+            if !hdbc.is_null() {
+                if let Some(OdbcHandle::Dbc(dbc)) = st.handles.get_mut(&(hdbc as usize)) {
+                    dbc.diag.clear();
+                    dbc.diag.push(DiagRecord::new("HY009", 0, "Invalid use of null pointer"));
+                } else {
+                    return SQL_INVALID_HANDLE;
+                }
+            }
+            return SQL_ERROR;
+        }
+        let path = if wide {
+            let char_len = if str_len == SQL_NTS || str_len < 0 {
+                SQL_NTS
+            } else {
+                str_len / 2
+            };
+            read_sql_str_w(value.cast(), char_len)
+        } else {
+            read_sql_str_a(value.cast(), str_len)
+        };
+        if hdbc.is_null() {
+            st.trace_file = path;
+            return SQL_SUCCESS;
+        }
+        let Some(OdbcHandle::Dbc(dbc)) = st.handles.get_mut(&(hdbc as usize)) else {
+            return SQL_INVALID_HANDLE;
+        };
+        dbc.diag.clear();
+        dbc.trace_file = Some(path);
+        return SQL_SUCCESS;
+    }
+
     let mut st = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
     let Some(OdbcHandle::Dbc(dbc)) = st.handles.get_mut(&(hdbc as usize)) else {
         return SQL_INVALID_HANDLE;
@@ -1587,13 +1729,22 @@ pub unsafe extern "win64" fn SQLSetConnectAttr(
     SQL_SUCCESS
 }
 
+pub unsafe extern "win64" fn SQLSetConnectAttr(
+    hdbc: SQLHANDLE,
+    attribute: SQLINTEGER,
+    value: SQLPOINTER,
+    str_len: SQLINTEGER,
+) -> SQLRETURN {
+    set_connect_attr(hdbc, attribute, value, str_len, false)
+}
+
 pub unsafe extern "win64" fn SQLSetConnectAttrA(
     hdbc: SQLHANDLE,
     attribute: SQLINTEGER,
     value: SQLPOINTER,
     str_len: SQLINTEGER,
 ) -> SQLRETURN {
-    SQLSetConnectAttr(hdbc, attribute, value, str_len)
+    set_connect_attr(hdbc, attribute, value, str_len, false)
 }
 
 pub unsafe extern "win64" fn SQLSetConnectAttrW(
@@ -1602,16 +1753,78 @@ pub unsafe extern "win64" fn SQLSetConnectAttrW(
     value: SQLPOINTER,
     str_len: SQLINTEGER,
 ) -> SQLRETURN {
-    SQLSetConnectAttr(hdbc, attribute, value, str_len)
+    set_connect_attr(hdbc, attribute, value, str_len, true)
 }
 
-pub unsafe extern "win64" fn SQLGetConnectAttr(
+unsafe fn get_connect_attr(
     hdbc: SQLHANDLE,
     attribute: SQLINTEGER,
     value: SQLPOINTER,
-    _buf_len: SQLINTEGER,
+    buf_len: SQLINTEGER,
     str_len_ptr: *mut SQLINTEGER,
+    wide: bool,
 ) -> SQLRETURN {
+    let _hlock = odbc157::lock_handle_guard(hdbc, SQL_HANDLE_DBC);
+    if attribute == SQL_ATTR_TRACE {
+        let mut st = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
+        let enabled = if hdbc.is_null() {
+            st.effective_process_trace()
+        } else {
+            let override_val = match st.handles.get_mut(&(hdbc as usize)) {
+                Some(OdbcHandle::Dbc(dbc)) => {
+                    dbc.diag.clear();
+                    dbc.trace_override
+                }
+                _ => return SQL_INVALID_HANDLE,
+            };
+            override_val.unwrap_or_else(|| st.effective_process_trace())
+        };
+        if !value.is_null() {
+            std::ptr::write_unaligned(value as *mut u32, u32::from(enabled));
+        }
+        if !str_len_ptr.is_null() {
+            std::ptr::write_unaligned(str_len_ptr, 4);
+        }
+        return SQL_SUCCESS;
+    }
+    if attribute == SQL_ATTR_TRACEFILE {
+        let mut st = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
+        let path = if hdbc.is_null() {
+            if buf_len < 0 {
+                return SQL_ERROR;
+            }
+            st.trace_file.clone()
+        } else {
+            let Some(OdbcHandle::Dbc(dbc)) = st.handles.get_mut(&(hdbc as usize)) else {
+                return SQL_INVALID_HANDLE;
+            };
+            dbc.diag.clear();
+            if buf_len < 0 {
+                dbc.diag.push(DiagRecord::new("HY090", 0, "Invalid string or buffer length"));
+                return SQL_ERROR;
+            }
+            dbc.trace_file.clone().unwrap_or_else(|| st.trace_file.clone())
+        };
+        let (trunc, full_bytes) = if wide {
+            let (t, chars) = write_sql_str_w(&path, value.cast(), buf_len / 2);
+            (t, chars * 2)
+        } else {
+            write_sql_str_a(&path, value.cast(), buf_len)
+        };
+        if !str_len_ptr.is_null() {
+            std::ptr::write_unaligned(str_len_ptr, full_bytes as SQLINTEGER);
+        }
+        if trunc && !value.is_null() {
+            if !hdbc.is_null() {
+                if let Some(OdbcHandle::Dbc(dbc)) = st.handles.get_mut(&(hdbc as usize)) {
+                    dbc.diag.push(DiagRecord::new("01004", 0, "String data, right truncated"));
+                }
+            }
+            return SQL_SUCCESS_WITH_INFO;
+        }
+        return SQL_SUCCESS;
+    }
+
     let mut st = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
     let Some(OdbcHandle::Dbc(dbc)) = st.handles.get_mut(&(hdbc as usize)) else {
         return SQL_INVALID_HANDLE;
@@ -1637,6 +1850,16 @@ pub unsafe extern "win64" fn SQLGetConnectAttr(
     SQL_SUCCESS
 }
 
+pub unsafe extern "win64" fn SQLGetConnectAttr(
+    hdbc: SQLHANDLE,
+    attribute: SQLINTEGER,
+    value: SQLPOINTER,
+    buf_len: SQLINTEGER,
+    str_len_ptr: *mut SQLINTEGER,
+) -> SQLRETURN {
+    get_connect_attr(hdbc, attribute, value, buf_len, str_len_ptr, false)
+}
+
 pub unsafe extern "win64" fn SQLGetConnectAttrA(
     hdbc: SQLHANDLE,
     attribute: SQLINTEGER,
@@ -1644,7 +1867,7 @@ pub unsafe extern "win64" fn SQLGetConnectAttrA(
     buf_len: SQLINTEGER,
     str_len_ptr: *mut SQLINTEGER,
 ) -> SQLRETURN {
-    SQLGetConnectAttr(hdbc, attribute, value, buf_len, str_len_ptr)
+    get_connect_attr(hdbc, attribute, value, buf_len, str_len_ptr, false)
 }
 
 pub unsafe extern "win64" fn SQLGetConnectAttrW(
@@ -1654,7 +1877,7 @@ pub unsafe extern "win64" fn SQLGetConnectAttrW(
     buf_len: SQLINTEGER,
     str_len_ptr: *mut SQLINTEGER,
 ) -> SQLRETURN {
-    SQLGetConnectAttr(hdbc, attribute, value, buf_len, str_len_ptr)
+    get_connect_attr(hdbc, attribute, value, buf_len, str_len_ptr, true)
 }
 
 pub unsafe extern "win64" fn SQLSetStmtAttr(
@@ -1663,6 +1886,7 @@ pub unsafe extern "win64" fn SQLSetStmtAttr(
     value: SQLPOINTER,
     _str_len: SQLINTEGER,
 ) -> SQLRETURN {
+    let _hlock = odbc157::lock_handle_guard(hstmt, SQL_HANDLE_STMT);
     let mut st = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
     let Some(OdbcHandle::Stmt(stmt)) = st.handles.get_mut(&(hstmt as usize)) else {
         return SQL_INVALID_HANDLE;
@@ -1766,6 +1990,7 @@ pub unsafe extern "win64" fn SQLGetStmtAttr(
     buf_len: SQLINTEGER,
     str_len_ptr: *mut SQLINTEGER,
 ) -> SQLRETURN {
+    let _hlock = odbc157::lock_handle_guard(hstmt, SQL_HANDLE_STMT);
     let mut st = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
     let Some(OdbcHandle::Stmt(stmt)) = st.handles.get_mut(&(hstmt as usize)) else {
         return SQL_INVALID_HANDLE;
@@ -1855,6 +2080,7 @@ pub unsafe extern "win64" fn SQLDrivers(
     buf_len2: SQLSMALLINT,
     attrs_len_ptr: *mut SQLSMALLINT,
 ) -> SQLRETURN {
+    let _hlock = odbc157::lock_handle_guard(henv, SQL_HANDLE_ENV);
     let drivers = odbccp32::list_installed_drivers();
     let mut st = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
     let Some(OdbcHandle::Env(env)) = st.handles.get_mut(&(henv as usize)) else {
@@ -1921,6 +2147,7 @@ pub unsafe extern "win64" fn SQLDriversW(
     buf_len2: SQLSMALLINT,
     attrs_len_ptr: *mut SQLSMALLINT,
 ) -> SQLRETURN {
+    let _hlock = odbc157::lock_handle_guard(henv, SQL_HANDLE_ENV);
     let drivers = odbccp32::list_installed_drivers();
     let mut st = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
     let Some(OdbcHandle::Env(env)) = st.handles.get_mut(&(henv as usize)) else {
@@ -1965,6 +2192,7 @@ pub unsafe extern "win64" fn SQLDataSources(
     buf_len2: SQLSMALLINT,
     name_len2_ptr: *mut SQLSMALLINT,
 ) -> SQLRETURN {
+    let _hlock = odbc157::lock_handle_guard(henv, SQL_HANDLE_ENV);
     let dsns = odbccp32::list_data_sources();
     let mut st = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
     let Some(OdbcHandle::Env(env)) = st.handles.get_mut(&(henv as usize)) else {
@@ -2031,6 +2259,7 @@ pub unsafe extern "win64" fn SQLDataSourcesW(
     buf_len2: SQLSMALLINT,
     name_len2_ptr: *mut SQLSMALLINT,
 ) -> SQLRETURN {
+    let _hlock = odbc157::lock_handle_guard(henv, SQL_HANDLE_ENV);
     let dsns = odbccp32::list_data_sources();
     let mut st = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
     let Some(OdbcHandle::Env(env)) = st.handles.get_mut(&(henv as usize)) else {
@@ -2079,6 +2308,7 @@ pub unsafe extern "win64" fn SQLGetDiagRec(
     buf_len: SQLSMALLINT,
     text_len_ptr: *mut SQLSMALLINT,
 ) -> SQLRETURN {
+    let _hlock = odbc157::lock_handle_guard(handle, handle_type);
     if rec_number < 1 {
         return SQL_ERROR;
     }
@@ -2144,6 +2374,7 @@ pub unsafe extern "win64" fn SQLGetDiagRecW(
     buf_len: SQLSMALLINT,
     text_len_ptr: *mut SQLSMALLINT,
 ) -> SQLRETURN {
+    let _hlock = odbc157::lock_handle_guard(handle, handle_type);
     if rec_number < 1 {
         return SQL_ERROR;
     }
@@ -2188,6 +2419,7 @@ pub unsafe extern "win64" fn SQLGetDiagField(
     buf_len: SQLSMALLINT,
     str_len_ptr: *mut SQLSMALLINT,
 ) -> SQLRETURN {
+    let _hlock = odbc157::lock_handle_guard(handle, handle_type);
     let st = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
     let Some(obj) = st.handles.get(&(handle as usize)) else {
         return SQL_INVALID_HANDLE;
@@ -2301,6 +2533,7 @@ pub unsafe extern "win64" fn SQLGetDiagFieldW(
     buf_len: SQLSMALLINT,
     str_len_ptr: *mut SQLSMALLINT,
 ) -> SQLRETURN {
+    let _hlock = odbc157::lock_handle_guard(handle, handle_type);
     if matches!(diag_id, SQL_DIAG_SQLSTATE | SQL_DIAG_MESSAGE_TEXT) {
         if rec_number < 1 {
             return SQL_ERROR;
@@ -2355,6 +2588,7 @@ pub unsafe extern "win64" fn SQLError(
     } else {
         (SQL_HANDLE_ENV, henv)
     };
+    let _hlock = odbc157::lock_handle_guard(h, ht);
     let rc = SQLGetDiagRec(ht, h, 1, sqlstate, native_error, message_text, buf_len, text_len_ptr);
     if rc == SQL_SUCCESS || rc == SQL_SUCCESS_WITH_INFO {
         let mut st = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
@@ -2397,6 +2631,7 @@ pub unsafe extern "win64" fn SQLErrorW(
     } else {
         (SQL_HANDLE_ENV, henv)
     };
+    let _hlock = odbc157::lock_handle_guard(h, ht);
     let rc = SQLGetDiagRecW(ht, h, 1, sqlstate, native_error, message_text, buf_len, text_len_ptr);
     if rc == SQL_SUCCESS || rc == SQL_SUCCESS_WITH_INFO {
         let mut st = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
@@ -2419,6 +2654,7 @@ unsafe fn connect_with_params(
     database: Option<&str>,
     full_conn_str: String,
 ) -> SQLRETURN {
+    let _hlock = odbc157::lock_handle_guard(hdbc, SQL_HANDLE_DBC);
     let Some(drv) = driver else {
         let mut st = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
         let Some(OdbcHandle::Dbc(dbc)) = st.handles.get_mut(&(hdbc as usize)) else {
@@ -2513,6 +2749,7 @@ unsafe fn browse_connect(
     output_len: *mut SQLSMALLINT,
     wide: bool,
 ) -> SQLRETURN {
+    let _hlock = odbc157::lock_handle_guard(hdbc, SQL_HANDLE_DBC);
     let mut state = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
     let Some(OdbcHandle::Dbc(dbc)) = state.handles.get_mut(&(hdbc as usize)) else {
         return SQL_INVALID_HANDLE;
@@ -2674,6 +2911,13 @@ pub unsafe extern "win64" fn SQLDriverConnect(
             }
         }
     }
+    if let Some(file_dsn) = kv.get("FILEDSN").cloned() {
+        if let Some(dsn_props) = odbccp32::lookup_file_dsn_props(&file_dsn) {
+            for (k, v) in dsn_props {
+                kv.entry(k.to_ascii_uppercase()).or_insert(v);
+            }
+        }
+    }
     let drv = kv.get("DRIVER").cloned();
     let db = kv.get("DATABASE").or_else(|| kv.get("DBQ")).cloned();
     let rc = connect_with_params(hdbc, drv.as_deref(), db.as_deref(), conn.clone());
@@ -2722,6 +2966,13 @@ pub unsafe extern "win64" fn SQLDriverConnectW(
     let mut kv = parse_conn_string(&conn);
     if let Some(dsn) = kv.get("DSN").cloned() {
         if let Some(dsn_props) = odbccp32::lookup_dsn_props(&dsn) {
+            for (k, v) in dsn_props {
+                kv.entry(k.to_ascii_uppercase()).or_insert(v);
+            }
+        }
+    }
+    if let Some(file_dsn) = kv.get("FILEDSN").cloned() {
+        if let Some(dsn_props) = odbccp32::lookup_file_dsn_props(&file_dsn) {
             for (k, v) in dsn_props {
                 kv.entry(k.to_ascii_uppercase()).or_insert(v);
             }
@@ -2796,7 +3047,12 @@ pub unsafe extern "win64" fn SQLConnectW(
 }
 
 pub unsafe extern "win64" fn SQLDisconnect(hdbc: SQLHANDLE) -> SQLRETURN {
+    let _hlock = odbc157::lock_handle_guard(hdbc, SQL_HANDLE_DBC);
     let mut st = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
+    if matches!(st.handles.get(&(hdbc as usize)), Some(OdbcHandle::Dbc(_)))
+        && retirement_blocked(&mut st, hdbc as usize) {
+        return SQL_ERROR;
+    }
     let Some(OdbcHandle::Dbc(dbc)) = st.handles.get_mut(&(hdbc as usize)) else {
         return SQL_INVALID_HANDLE;
     };
@@ -2825,12 +3081,50 @@ pub unsafe extern "win64" fn SQLDisconnect(hdbc: SQLHANDLE) -> SQLRETURN {
     perf::record_disconnect();
     // SQLDisconnect frees child statements and explicit descriptors. No
     // cursor, bookmark or guest binding may survive a later reconnection.
-    st.handles.retain(|_, child| match child {
-        OdbcHandle::Stmt(stmt) => stmt.dbc_id != hdbc as usize,
-        OdbcHandle::Desc(desc) => desc.dbc_id != hdbc as usize,
-        _ => true,
-    });
+    let mut retired = Vec::new();
+    remove_connection_children(&mut st, hdbc as usize, &mut retired);
+    odbc157::retire_handles(&retired);
+    drop(st);
     SQL_SUCCESS
+}
+
+fn retirement_blocked(st: &mut OdbcState, id: usize) -> bool {
+    let busy = match st.handles.get(&id) {
+        Some(OdbcHandle::Stmt(stmt)) => odbc157::busy_children(stmt.automatic.into_iter()),
+        Some(OdbcHandle::Dbc(_)) => odbc157::busy_children(st.handles.iter().filter_map(|(&key, h)| {
+            match h {
+                OdbcHandle::Stmt(s) if s.dbc_id == id => Some(key),
+                OdbcHandle::Desc(d) if d.dbc_id == id => Some(key),
+                _ => None,
+            }
+        })),
+        Some(OdbcHandle::Desc(_)) => odbc157::busy_children(st.handles.iter().filter_map(|(&key, h)| {
+            let OdbcHandle::Stmt(stmt) = h else { return None };
+            [SQL_ATTR_APP_ROW_DESC, SQL_ATTR_APP_PARAM_DESC].iter()
+                .any(|attr| stmt.attrs.get(attr) == Some(&id)).then_some(key)
+        })),
+        _ => false,
+    };
+    if busy {
+        let diag = st.handles.get_mut(&id).unwrap().diag_mut();
+        diag.clear();
+        diag.push(DiagRecord::new("HY010", 0, "Related handle in use by another thread"));
+    }
+    busy
+}
+
+fn remove_connection_children(st: &mut OdbcState, id: usize, retired: &mut Vec<usize>) {
+    st.handles.retain(|&key, child| {
+        let remove = match child {
+            OdbcHandle::Stmt(stmt) => stmt.dbc_id == id,
+            OdbcHandle::Desc(desc) => desc.dbc_id == id,
+            _ => false,
+        };
+        if remove {
+            retired.push(key);
+        }
+        !remove
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -2926,6 +3220,7 @@ unsafe fn execute_local(
     sql: &str,
     filters: Option<&[Option<String>]>,
 ) -> SQLRETURN {
+    let _hlock = odbc157::lock_handle_guard(hstmt, SQL_HANDLE_STMT);
     let mut state = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
     execute_with_inputs(&mut state, hstmt, sql, filters, None)
 }
@@ -3080,6 +3375,7 @@ unsafe fn submit_statement(
     wide: bool,
     prepare: bool,
 ) -> SQLRETURN {
+    let _hlock = odbc157::lock_handle_guard(hstmt, SQL_HANDLE_STMT);
     let mut st = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
     let (stmt, _, _, _) = match connected_statement(&mut st, hstmt) {
         Ok(parts) => parts,
@@ -3133,6 +3429,7 @@ pub unsafe extern "win64" fn SQLPrepareW(
 }
 
 pub unsafe extern "win64" fn SQLExecute(hstmt: SQLHANDLE) -> SQLRETURN {
+    let _hlock = odbc157::lock_handle_guard(hstmt, SQL_HANDLE_STMT);
     let mut st = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
     let Some(OdbcHandle::Stmt(stmt)) = st.handles.get_mut(&(hstmt as usize)) else {
         return SQL_INVALID_HANDLE;
@@ -3180,6 +3477,7 @@ pub unsafe extern "win64" fn SQLBindParameter(
     buf_len: SQLLEN,
     str_len_or_ind_ptr: *mut SQLLEN,
 ) -> SQLRETURN {
+    let _hlock = odbc157::lock_handle_guard(hstmt, SQL_HANDLE_STMT);
     let mut st = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
     let Some(OdbcHandle::Stmt(s)) = st.handles.get_mut(&(hstmt as usize)) else {
         return SQL_INVALID_HANDLE;
@@ -3253,6 +3551,7 @@ pub unsafe extern "win64" fn SQLBindCol(
     buf_len: SQLLEN,
     ind_ptr: *mut SQLLEN,
 ) -> SQLRETURN {
+    let _hlock = odbc157::lock_handle_guard(hstmt, SQL_HANDLE_STMT);
     let mut st = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
     let Some(OdbcHandle::Stmt(s)) = st.handles.get_mut(&(hstmt as usize)) else {
         return SQL_INVALID_HANDLE;
@@ -3464,6 +3763,7 @@ pub unsafe extern "win64" fn SQLNumResultCols(
     hstmt: SQLHANDLE,
     col_count_ptr: *mut SQLSMALLINT,
 ) -> SQLRETURN {
+    let _hlock = odbc157::lock_handle_guard(hstmt, SQL_HANDLE_STMT);
     let mut state = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
     let (stmt, db, _, _) = match connected_statement(&mut state, hstmt) {
         Ok(parts) => parts,
@@ -3486,6 +3786,7 @@ pub unsafe extern "win64" fn SQLRowCount(
     hstmt: SQLHANDLE,
     row_count_ptr: *mut SQLLEN,
 ) -> SQLRETURN {
+    let _hlock = odbc157::lock_handle_guard(hstmt, SQL_HANDLE_STMT);
     let mut st = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
     let Some(OdbcHandle::Stmt(s)) = st.handles.get_mut(&(hstmt as usize)) else {
         return SQL_INVALID_HANDLE;
@@ -3569,6 +3870,7 @@ unsafe fn column_attribute(
     numeric: *mut SQLLEN,
     wide: bool,
 ) -> SQLRETURN {
+    let _hlock = odbc157::lock_handle_guard(hstmt, SQL_HANDLE_STMT);
     let mut state = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
     let (stmt, db, _, _) = match connected_statement(&mut state, hstmt) {
         Ok(parts) => parts,
@@ -3732,6 +4034,7 @@ pub unsafe extern "win64" fn SQLColAttributesW(
 }
 
 fn close_cursor(hstmt: SQLHANDLE, require_open: bool) -> SQLRETURN {
+    let _hlock = odbc157::lock_handle_guard(hstmt, SQL_HANDLE_STMT);
     let mut st = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
     let Some(OdbcHandle::Stmt(s)) = st.handles.get_mut(&(hstmt as usize)) else {
         return SQL_INVALID_HANDLE;
@@ -3752,6 +4055,7 @@ pub unsafe extern "win64" fn SQLCloseCursor(hstmt: SQLHANDLE) -> SQLRETURN {
 }
 
 pub unsafe extern "win64" fn SQLMoreResults(hstmt: SQLHANDLE) -> SQLRETURN {
+    let _hlock = odbc157::lock_handle_guard(hstmt, SQL_HANDLE_STMT);
     let mut state = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
     let Some(OdbcHandle::Stmt(stmt)) = state.handles.get_mut(&(hstmt as usize)) else {
         return SQL_INVALID_HANDLE;
@@ -3881,6 +4185,7 @@ pub unsafe extern "win64" fn SQLPutData(
     data: SQLPOINTER,
     length: SQLLEN,
 ) -> SQLRETURN {
+    let _hlock = odbc157::lock_handle_guard(hstmt, SQL_HANDLE_STMT);
     let mut state = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
     let Some(OdbcHandle::Stmt(stmt)) = state.handles.get_mut(&(hstmt as usize)) else {
         return SQL_INVALID_HANDLE;
@@ -3903,6 +4208,7 @@ pub unsafe extern "win64" fn SQLPutData(
 }
 
 pub unsafe extern "win64" fn SQLParamData(hstmt: SQLHANDLE, token: *mut SQLPOINTER) -> SQLRETURN {
+    let _hlock = odbc157::lock_handle_guard(hstmt, SQL_HANDLE_STMT);
     let mut state = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
     let Some(OdbcHandle::Stmt(stmt)) = state.handles.get_mut(&(hstmt as usize)) else {
         return SQL_INVALID_HANDLE;
@@ -3959,6 +4265,7 @@ pub unsafe extern "win64" fn SQLParamData(hstmt: SQLHANDLE, token: *mut SQLPOINT
 }
 
 pub unsafe extern "win64" fn SQLCancel(hstmt: SQLHANDLE) -> SQLRETURN {
+    let _hlock = odbc157::lock_handle_guard(hstmt, SQL_HANDLE_STMT);
     let mut state = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
     let Some(OdbcHandle::Stmt(stmt)) = state.handles.get_mut(&(hstmt as usize)) else {
         return SQL_INVALID_HANDLE;
@@ -3981,7 +4288,7 @@ pub unsafe extern "win64" fn SQLSetConnectOption(
     option: SQLUSMALLINT,
     value: SQLULEN,
 ) -> SQLRETURN {
-    SQLSetConnectAttr(hdbc, option as i32, value as SQLPOINTER, 0)
+    set_connect_attr(hdbc, option as i32, value as SQLPOINTER, SQL_NTS, false)
 }
 
 pub unsafe extern "win64" fn SQLSetConnectOptionA(
@@ -3989,7 +4296,7 @@ pub unsafe extern "win64" fn SQLSetConnectOptionA(
     option: SQLUSMALLINT,
     value: SQLULEN,
 ) -> SQLRETURN {
-    SQLSetConnectOption(hdbc, option, value)
+    set_connect_attr(hdbc, option as i32, value as SQLPOINTER, SQL_NTS, false)
 }
 
 pub unsafe extern "win64" fn SQLSetConnectOptionW(
@@ -3997,7 +4304,7 @@ pub unsafe extern "win64" fn SQLSetConnectOptionW(
     option: SQLUSMALLINT,
     value: SQLULEN,
 ) -> SQLRETURN {
-    SQLSetConnectOption(hdbc, option, value)
+    set_connect_attr(hdbc, option as i32, value as SQLPOINTER, SQL_NTS, true)
 }
 
 pub unsafe extern "win64" fn SQLGetConnectOption(
@@ -4005,7 +4312,12 @@ pub unsafe extern "win64" fn SQLGetConnectOption(
     option: SQLUSMALLINT,
     value: SQLPOINTER,
 ) -> SQLRETURN {
-    SQLGetConnectAttr(hdbc, option as i32, value, 0, std::ptr::null_mut())
+    let buf_len = if option as i32 == SQL_ATTR_TRACEFILE {
+        SQL_MAX_OPTION_STRING_LENGTH
+    } else {
+        0
+    };
+    get_connect_attr(hdbc, option as i32, value, buf_len, std::ptr::null_mut(), false)
 }
 
 pub unsafe extern "win64" fn SQLGetConnectOptionA(
@@ -4021,7 +4333,12 @@ pub unsafe extern "win64" fn SQLGetConnectOptionW(
     option: SQLUSMALLINT,
     value: SQLPOINTER,
 ) -> SQLRETURN {
-    SQLGetConnectOption(hdbc, option, value)
+    let buf_len = if option as i32 == SQL_ATTR_TRACEFILE {
+        SQL_MAX_OPTION_STRING_LENGTH * 2
+    } else {
+        0
+    };
+    get_connect_attr(hdbc, option as i32, value, buf_len, std::ptr::null_mut(), true)
 }
 
 pub unsafe extern "win64" fn SQLSetStmtOption(
@@ -4051,6 +4368,7 @@ pub unsafe extern "win64" fn SQLGetStmtOption(
 }
 
 fn statement_error(hstmt: SQLHANDLE, state: &str, message: &str) -> SQLRETURN {
+    let _hlock = odbc157::lock_handle_guard(hstmt, SQL_HANDLE_STMT);
     let mut st = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
     let Some(OdbcHandle::Stmt(stmt)) = st.handles.get_mut(&(hstmt as usize)) else {
         return SQL_INVALID_HANDLE;
@@ -4123,6 +4441,7 @@ pub unsafe extern "win64" fn SQLNumParams(
     hstmt: SQLHANDLE,
     param_count_ptr: *mut SQLSMALLINT,
 ) -> SQLRETURN {
+    let _hlock = odbc157::lock_handle_guard(hstmt, SQL_HANDLE_STMT);
     let mut state = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
     let (stmt, db, _, _) = match connected_statement(&mut state, hstmt) {
         Ok(parts) => parts,
@@ -4163,6 +4482,7 @@ pub unsafe extern "win64" fn SQLEndTran(
     handle: SQLHANDLE,
     completion_type: SQLSMALLINT,
 ) -> SQLRETURN {
+    let _hlock = odbc157::lock_handle_guard(handle, handle_type);
     let mut st = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
     let Some(target) = st.handles.get_mut(&(handle as usize)) else {
         return SQL_INVALID_HANDLE;
@@ -4263,6 +4583,7 @@ pub unsafe extern "win64" fn SQLSetScrollOptions(
     keyset: SQLLEN,
     rowset: SQLUSMALLINT,
 ) -> SQLRETURN {
+    let _hlock = odbc157::lock_handle_guard(hstmt, SQL_HANDLE_STMT);
     let mut state = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
     let Some(OdbcHandle::Stmt(stmt)) = state.handles.get_mut(&(hstmt as usize)) else {
         return SQL_INVALID_HANDLE;
@@ -4293,6 +4614,7 @@ pub unsafe extern "win64" fn SQLSetPos(
     operation: SQLUSMALLINT,
     lock: SQLUSMALLINT,
 ) -> SQLRETURN {
+    let _hlock = odbc157::lock_handle_guard(hstmt, SQL_HANDLE_STMT);
     if operation == 1 && lock == 0 {
         return rowset::refresh(hstmt, row);
     }
@@ -4351,6 +4673,7 @@ pub unsafe extern "win64" fn SQLGetData(
     capacity: SQLLEN,
     indicator: *mut SQLLEN,
 ) -> SQLRETURN {
+    let _hlock = odbc157::lock_handle_guard(hstmt, SQL_HANDLE_STMT);
     let mut state = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
     let Some(OdbcHandle::Stmt(stmt)) = state.handles.get_mut(&(hstmt as usize)) else {
         return SQL_INVALID_HANDLE;
@@ -4510,6 +4833,7 @@ unsafe fn local_info(
     length: *mut SQLSMALLINT,
     wide: bool,
 ) -> SQLRETURN {
+    let _hlock = odbc157::lock_handle_guard(hdbc, SQL_HANDLE_DBC);
     let mut state = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
     let Some(OdbcHandle::Dbc(dbc)) = state.handles.get_mut(&(hdbc as usize)) else {
         return SQL_INVALID_HANDLE;
@@ -4707,6 +5031,7 @@ pub unsafe extern "win64" fn SQLGetFunctions(
     function_id: SQLUSMALLINT,
     supported_ptr: *mut SQLUSMALLINT,
 ) -> SQLRETURN {
+    let _hlock = odbc157::lock_handle_guard(hdbc, SQL_HANDLE_DBC);
     let mut st = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
     let Some(OdbcHandle::Dbc(dbc)) = st.handles.get_mut(&(hdbc as usize)) else {
         return SQL_INVALID_HANDLE;
@@ -4872,6 +5197,7 @@ unsafe fn catalog_query(
     wide: bool,
     inputs: &[(*const c_void, SQLSMALLINT)],
 ) -> SQLRETURN {
+    let _hlock = odbc157::lock_handle_guard(hstmt, SQL_HANDLE_STMT);
     let metadata_id = {
         let state = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
         let Some(OdbcHandle::Stmt(stmt)) = state.handles.get(&(hstmt as usize)) else {
@@ -5438,6 +5764,7 @@ pub unsafe extern "win64" fn SQLNativeSql(
     buf_len: SQLINTEGER,
     out_len_ptr: *mut SQLINTEGER,
 ) -> SQLRETURN {
+    let _hlock = odbc157::lock_handle_guard(hdbc, SQL_HANDLE_DBC);
     let st = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
     if !matches!(st.handles.get(&(hdbc as usize)), Some(OdbcHandle::Dbc(_))) {
         return SQL_INVALID_HANDLE;
@@ -5470,6 +5797,7 @@ pub unsafe extern "win64" fn SQLNativeSqlW(
     buf_len: SQLINTEGER,
     out_len_ptr: *mut SQLINTEGER,
 ) -> SQLRETURN {
+    let _hlock = odbc157::lock_handle_guard(hdbc, SQL_HANDLE_DBC);
     let st = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
     if !matches!(st.handles.get(&(hdbc as usize)), Some(OdbcHandle::Dbc(_))) {
         return SQL_INVALID_HANDLE;
@@ -5488,6 +5816,7 @@ pub unsafe extern "win64" fn SQLSetCursorName(
     cursor_name: *const u8,
     name_len: SQLSMALLINT,
 ) -> SQLRETURN {
+    let _hlock = odbc157::lock_handle_guard(hstmt, SQL_HANDLE_STMT);
     let name = read_sql_str_a(cursor_name, name_len as SQLINTEGER);
     let mut st = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
     let Some(OdbcHandle::Stmt(s)) = st.handles.get_mut(&(hstmt as usize)) else {
@@ -5510,6 +5839,7 @@ pub unsafe extern "win64" fn SQLSetCursorNameW(
     cursor_name: *const u16,
     name_len: SQLSMALLINT,
 ) -> SQLRETURN {
+    let _hlock = odbc157::lock_handle_guard(hstmt, SQL_HANDLE_STMT);
     let name = read_sql_str_w(cursor_name, name_len as SQLINTEGER);
     let mut st = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
     let Some(OdbcHandle::Stmt(s)) = st.handles.get_mut(&(hstmt as usize)) else {
@@ -5525,6 +5855,7 @@ pub unsafe extern "win64" fn SQLGetCursorName(
     buf_len: SQLSMALLINT,
     name_len_ptr: *mut SQLSMALLINT,
 ) -> SQLRETURN {
+    let _hlock = odbc157::lock_handle_guard(hstmt, SQL_HANDLE_STMT);
     let name = {
         let st = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
         let Some(OdbcHandle::Stmt(s)) = st.handles.get(&(hstmt as usize)) else {
@@ -5554,6 +5885,7 @@ pub unsafe extern "win64" fn SQLGetCursorNameW(
     buf_len: SQLSMALLINT,
     name_len_ptr: *mut SQLSMALLINT,
 ) -> SQLRETURN {
+    let _hlock = odbc157::lock_handle_guard(hstmt, SQL_HANDLE_STMT);
     let name = {
         let st = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
         let Some(OdbcHandle::Stmt(s)) = st.handles.get(&(hstmt as usize)) else {
@@ -6929,6 +7261,235 @@ pub(super) mod tests {
             assert_eq!(RegDeleteValueW(del_key, fc_name.as_ptr()), ERROR_SUCCESS);
             assert_eq!(RegCloseKey(del_key), ERROR_SUCCESS);
             assert_eq!(OpenODBCPerfData(std::ptr::null()), ERROR_FILE_NOT_FOUND);
+        }
+    }
+
+    #[test]
+    fn shared_trace_flag_file_dsn_connect_and_blocked_stubs() {
+        struct RestoreTrace {
+            prev_flag: u32,
+            prev_process_trace: bool,
+            prev_snapshot: u32,
+            prev_trace_file: String,
+        }
+        impl Drop for RestoreTrace {
+            fn drop(&mut self) {
+                ODBC_SHARED_TRACE_FLAG.store(self.prev_flag, Ordering::Relaxed);
+                let mut st = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
+                st.process_trace = self.prev_process_trace;
+                st.shared_trace_snapshot = self.prev_snapshot;
+                st.trace_file = self.prev_trace_file.clone();
+            }
+        }
+        let _restore = {
+            let prev_flag = ODBC_SHARED_TRACE_FLAG.load(Ordering::Relaxed);
+            let mut st = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
+            let guard = RestoreTrace {
+                prev_flag,
+                prev_process_trace: st.process_trace,
+                prev_snapshot: st.shared_trace_snapshot,
+                prev_trace_file: st.trace_file.clone(),
+            };
+            ODBC_SHARED_TRACE_FLAG.store(0, Ordering::Relaxed);
+            st.process_trace = false;
+            st.shared_trace_snapshot = 0;
+            st.trace_file = SQL_OPT_TRACE_FILE_DEFAULT.to_string();
+            guard
+        };
+
+        let flag_ptr = crate::lookup("odbc32.dll", "ODBCSharedTraceFlag").unwrap();
+        assert_eq!(crate::lookup_ordinal("odbc32.dll", 300), Some(flag_ptr));
+        assert_eq!(flag_ptr, &ODBC_SHARED_TRACE_FLAG as *const AtomicU32 as *const ());
+        assert!(!crate::is_wine_stub(flag_ptr));
+
+        for (slot, blocked) in [
+            (Some(81u16), "CursorLibLockDbc"),
+            (Some(82), "CursorLibLockDesc"),
+            (Some(83), "CursorLibLockStmt"),
+            (Some(89), "ODBCSharedPerfMon"),
+            (Some(90), "ODBCSharedVSFlag"),
+            (None, "VRetrieveDriverErrorsRowCol"),
+        ] {
+            let p = crate::lookup("odbc32.dll", blocked).expect(blocked);
+            if let Some(ord) = slot {
+                assert_eq!(crate::lookup_ordinal("odbc32.dll", ord), Some(p));
+            }
+            assert!(crate::is_wine_stub(p), "{blocked} must remain wine stub");
+        }
+
+        unsafe {
+            let mut env: SQLHANDLE = std::ptr::null_mut();
+            let mut dbc1: SQLHANDLE = std::ptr::null_mut();
+            let mut dbc2: SQLHANDLE = std::ptr::null_mut();
+            assert_eq!(SQLAllocHandle(SQL_HANDLE_ENV, std::ptr::null_mut(), &mut env), SQL_SUCCESS);
+            assert_eq!(
+                SQLSetEnvAttr(env, SQL_ATTR_ODBC_VERSION, SQL_OV_ODBC3 as SQLPOINTER, 0),
+                SQL_SUCCESS
+            );
+            assert_eq!(SQLAllocHandle(SQL_HANDLE_DBC, env, &mut dbc1), SQL_SUCCESS);
+            assert_eq!(SQLAllocHandle(SQL_HANDLE_DBC, env, &mut dbc2), SQL_SUCCESS);
+
+            // Dynamic tracing via exported ODBCSharedTraceFlag data symbol + unaligned out buffer
+            let mut raw = [0xAAu8; 16];
+            let out_val = raw.as_mut_ptr().add(1).cast::<u32>();
+            let out_len = raw.as_mut_ptr().add(7).cast::<SQLINTEGER>();
+            assert_eq!(
+                SQLGetConnectAttr(dbc1, SQL_ATTR_TRACE, out_val.cast(), 0, out_len),
+                SQL_SUCCESS
+            );
+            assert_eq!(out_val.read_unaligned(), 0);
+            assert_eq!(out_len.read_unaligned(), 4);
+
+            std::ptr::write_unaligned(flag_ptr as *mut u32, 1);
+            assert_eq!(
+                SQLGetConnectAttr(std::ptr::null_mut(), SQL_ATTR_TRACE, out_val.cast(), 0, out_len),
+                SQL_SUCCESS
+            );
+            assert_eq!(out_val.read_unaligned(), 1);
+            assert_eq!(
+                SQLGetConnectAttr(dbc1, SQL_ATTR_TRACE, out_val.cast(), 0, out_len),
+                SQL_SUCCESS
+            );
+            assert_eq!(out_val.read_unaligned(), 1);
+
+            // Local connection disable overrides shared flag for dbc1 only
+            assert_eq!(
+                SQLSetConnectAttr(dbc1, SQL_ATTR_TRACE, SQL_OPT_TRACE_OFF as SQLPOINTER, 0),
+                SQL_SUCCESS
+            );
+            assert_eq!(
+                SQLGetConnectAttr(dbc1, SQL_ATTR_TRACE, out_val.cast(), 0, out_len),
+                SQL_SUCCESS
+            );
+            assert_eq!(out_val.read_unaligned(), 0);
+            assert_eq!(
+                SQLGetConnectAttr(dbc2, SQL_ATTR_TRACE, out_val.cast(), 0, out_len),
+                SQL_SUCCESS
+            );
+            assert_eq!(out_val.read_unaligned(), 1);
+
+            let dbc_state = |dbc: SQLHANDLE| -> [u8; 5] {
+                let mut state = [0u8; 6];
+                assert_eq!(
+                    SQLGetDiagRec(
+                        SQL_HANDLE_DBC,
+                        dbc,
+                        1,
+                        state.as_mut_ptr(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        0,
+                        std::ptr::null_mut(),
+                    ),
+                    SQL_SUCCESS
+                );
+                [state[0], state[1], state[2], state[3], state[4]]
+            };
+
+            // Invalid trace value -> HY024
+            assert_eq!(
+                SQLSetConnectAttr(dbc1, SQL_ATTR_TRACE, 2 as SQLPOINTER, 0),
+                SQL_ERROR
+            );
+            assert_eq!(&dbc_state(dbc1), b"HY024");
+
+            // Turning shared flag back off updates dbc2 and NULL hdbc
+            std::ptr::write_unaligned(flag_ptr as *mut u32, 0);
+            assert_eq!(
+                SQLGetConnectAttr(dbc2, SQL_ATTR_TRACE, out_val.cast(), 0, out_len),
+                SQL_SUCCESS
+            );
+            assert_eq!(out_val.read_unaligned(), 0);
+
+            // SQL_ATTR_TRACEFILE A/W + truncation + SQLGetConnectOption
+            let mut tf_a = [0u8; 32];
+            let mut tf_len: SQLINTEGER = 0;
+            assert_eq!(
+                SQLGetConnectAttrA(dbc1, SQL_ATTR_TRACEFILE, tf_a.as_mut_ptr().cast(), 32, &mut tf_len),
+                SQL_SUCCESS
+            );
+            assert_eq!(&tf_a[..tf_len as usize], b"\\SQL.LOG");
+
+            let wide_path: Vec<u16> = "C:\\OdbcTrace\\dm.log\0".encode_utf16().collect();
+            assert_eq!(
+                SQLSetConnectAttrW(dbc1, SQL_ATTR_TRACEFILE, wide_path.as_ptr() as SQLPOINTER, SQL_NTS),
+                SQL_SUCCESS
+            );
+            let mut tf_w = [0u16; 32];
+            assert_eq!(
+                SQLGetConnectAttrW(dbc1, SQL_ATTR_TRACEFILE, tf_w.as_mut_ptr().cast(), 64, &mut tf_len),
+                SQL_SUCCESS
+            );
+            assert_eq!(tf_len, ("C:\\OdbcTrace\\dm.log".len() * 2) as i32);
+            assert_eq!(
+                String::from_utf16_lossy(&tf_w[..(tf_len as usize / 2)]),
+                "C:\\OdbcTrace\\dm.log"
+            );
+
+            // Small buffer truncates with 01004
+            let mut small_a = [0u8; 5];
+            assert_eq!(
+                SQLGetConnectAttrA(dbc1, SQL_ATTR_TRACEFILE, small_a.as_mut_ptr().cast(), 5, &mut tf_len),
+                SQL_SUCCESS_WITH_INFO
+            );
+            assert_eq!(&dbc_state(dbc1), b"01004");
+            assert_eq!(&small_a[..4], b"C:\\O");
+            assert_eq!(small_a[4], 0);
+
+            // Connect through a File DSN created by SQLCreateDataSourceExW
+            let mut parent: Vec<u16> = "C:\\OdbcTest\\".encode_utf16().chain(Some(0)).collect();
+            let mut ds_info = odbccp32::ODBC_CREATE_DATASOURCE_INFOW {
+                dwSize: std::mem::size_of::<odbccp32::ODBC_CREATE_DATASOURCE_INFOW>() as u32,
+                hwndParent: std::ptr::null_mut(),
+                DSNType: odbccp32::EV_CREATE_FILE_DSN,
+                DSNRestrictType: odbccp32::EV_CREATE_ANY_DSN,
+                dwCIFlags: odbccp32::DSNC_ATTEMPT_CONN,
+                szDSNName: [0u16; odbccp32::ODBC_MAX_PATH_DSN],
+                szParentDir: parent.as_mut_ptr(),
+            };
+            let fbase: Vec<u16> = "trace_probe".encode_utf16().collect();
+            ds_info.szDSNName[..fbase.len()].copy_from_slice(&fbase);
+            assert_eq!(odbccp32::SQLCreateDataSourceExW(&mut ds_info), crate::types::TRUE);
+
+            let fdsn_conn: Vec<u16> = "FILEDSN=C:\\OdbcTest\\trace_probe.dsn;\0"
+                .encode_utf16()
+                .collect();
+            assert_eq!(
+                SQLDriverConnectW(
+                    dbc1,
+                    std::ptr::null_mut(),
+                    fdsn_conn.as_ptr(),
+                    SQL_NTS as SQLSMALLINT,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    0,
+                ),
+                SQL_SUCCESS
+            );
+            let mut stmt: SQLHANDLE = std::ptr::null_mut();
+            assert_eq!(SQLAllocHandle(SQL_HANDLE_STMT, dbc1, &mut stmt), SQL_SUCCESS);
+            assert_eq!(
+                SQLExecDirect(stmt, c"SELECT 42".as_ptr().cast(), SQL_NTS),
+                SQL_SUCCESS
+            );
+            assert_eq!(SQLFetch(stmt), SQL_SUCCESS);
+            assert_eq!(field(stmt, 1), "42");
+            assert_eq!(SQLFreeHandle(SQL_HANDLE_STMT, stmt), SQL_SUCCESS);
+            assert_eq!(SQLDisconnect(dbc1), SQL_SUCCESS);
+            let odbc_sec: Vec<u16> = "ODBC\0".encode_utf16().collect();
+            assert_eq!(
+                odbccp32::SQLWriteFileDSNW(
+                    ds_info.szDSNName.as_ptr(),
+                    odbc_sec.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                ),
+                crate::types::TRUE
+            );
+            assert_eq!(SQLFreeHandle(SQL_HANDLE_DBC, dbc2), SQL_SUCCESS);
+            assert_eq!(SQLFreeHandle(SQL_HANDLE_DBC, dbc1), SQL_SUCCESS);
+            assert_eq!(SQLFreeHandle(SQL_HANDLE_ENV, env), SQL_SUCCESS);
         }
     }
 }

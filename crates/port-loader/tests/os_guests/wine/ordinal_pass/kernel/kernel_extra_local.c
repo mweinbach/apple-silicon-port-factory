@@ -170,8 +170,15 @@ int main(void) {
 
     BOOL on_close = 77;
     DWORD g1 = 88, s1 = 99;
+    /* Only the seventeenth argument changes. Its address must come from
+       the guest frame, even when the host forwards just sixteen slots. */
+    CHECK(!ac_list_audit_h(L"Sub", NULL, tok, L"Obj", L"Item", sd_buf, NULL, 0x10, 0, 0,
+        otl, 3, &gm, FALSE, granted, statuses, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(!ac_list_audit_h(L"Sub", NULL, tok, L"Obj", L"Item", sd_buf, NULL, 0x10, 0, 0,
+        otl, 3, &gm, FALSE, granted, statuses, (LPBOOL)(ULONG_PTR)1) && GetLastError() == ERROR_NOACCESS);
     CHECK(!ac_list_audit_h(L"Sub", NULL, tok, L"Obj", L"Item", sd_buf, NULL, 0x10, 0, 0,
         otl, 3, &gm, FALSE, granted, statuses, &on_close) && GetLastError() == ERROR_PRIVILEGE_NOT_HELD);
+    CHECK(on_close == 77 && granted[1] == 0x10 && statuses[2] == ERROR_ACCESS_DENIED);
     CHECK(!ac_list_audit_h(L"Sub", NULL, tok, L"Obj", NULL, sd_buf, NULL, 0x10, 0, 1,
         otl, 3, &gm, FALSE, granted, statuses, &on_close) && GetLastError() == ERROR_NOT_SUPPORTED);
     CHECK(!ac_audit(L"Sub", NULL, L"Obj", L"Item", sd_buf, NULL, 0x10, 0, 0,

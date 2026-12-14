@@ -128,7 +128,7 @@ pub unsafe extern "win64" fn LsaLookupAuthenticationPackage(
 
 // AuthenticationId (TOKEN_STATISTICS + 8) and TokenSessionId must match
 // GetTokenInformation for the same guest pseudo-handle.
-unsafe fn session() -> Option<(u64, u32)> {
+pub(crate) unsafe fn session() -> Option<(u64, u32)> {
     let token = -4isize as HANDLE;
     let mut stats = [0u8; 56];
     let mut session_id = 0u32;
@@ -182,6 +182,39 @@ pub unsafe extern "win64" fn LsaEnumerateLogonSessions(
     0
 }
 
+// Both Win64 records embed three counted strings followed by a SID pointer.
+// All interior pointers live in one LsaFreeReturnBuffer allocation.
+unsafe fn identity_block(
+    size: usize,
+    names_at: usize,
+    sid_field: usize,
+    names: [String; 3],
+) -> Result<*mut u8, i32> {
+    let strings = names.map(|s| s.encode_utf16().collect::<Vec<_>>());
+    if strings.iter().any(|s| s.len() > 32766 || s.contains(&0)) {
+        return Err(NAME_TOO_LONG);
+    }
+    let sid = crate::advapi32::token_user_sid();
+    let bytes = strings.iter().map(|s| (s.len() + 1) * 2).sum::<usize>();
+    let sid_at = (size + bytes + 3) & !3;
+    let ptr = allocate(sid_at + sid.len())?;
+    let mut dst = ptr.add(size);
+    for (i, text) in strings.iter().enumerate() {
+        let desc = ptr.add(names_at + 16 * i);
+        let len = 2 * text.len();
+        desc.cast::<u16>().write_unaligned(len as u16);
+        desc.add(2).cast::<u16>().write_unaligned((len + 2) as u16);
+        desc.add(8).cast::<*mut u8>().write_unaligned(dst);
+        std::ptr::copy_nonoverlapping(text.as_ptr().cast(), dst, len);
+        dst = dst.add(len + 2);
+    }
+    ptr.add(sid_field)
+        .cast::<*mut u8>()
+        .write_unaligned(ptr.add(sid_at));
+    std::ptr::copy_nonoverlapping(sid.as_ptr(), ptr.add(sid_at), sid.len());
+    Ok(ptr)
+}
+
 pub unsafe extern "win64" fn LsaGetLogonSessionData(
     logon: *const u64,
     out: *mut *mut c_void,
@@ -194,38 +227,41 @@ pub unsafe extern "win64" fn LsaGetLogonSessionData(
         return NO_SUCH_LOGON_SESSION;
     };
     let (user, machine) = guest_names();
-    let strings =
-        [user, machine, "Negotiate".to_owned()].map(|s| s.encode_utf16().collect::<Vec<_>>());
-    if strings.iter().any(|s| s.len() > 32766 || s.contains(&0)) {
-        return NAME_TOO_LONG;
-    }
-    let sid = crate::advapi32::token_user_sid();
-    let bytes = strings.iter().map(|s| (s.len() + 1) * 2).sum::<usize>();
-    let sid_at = (SESSION_SIZE + bytes + 3) & !3;
-    let Ok(ptr) = allocate(sid_at + sid.len()) else {
-        return NO_MEMORY;
+    let ptr = match identity_block(SESSION_SIZE, 16, 72, [user, machine, "Negotiate".into()]) {
+        Ok(ptr) => ptr,
+        Err(status) => return status,
     };
-    // SECURITY_LOGON_SESSION_DATA has a 4-byte-aligned LUID and three
-    // UNICODE_STRING descriptors before LogonType. Unknown timestamps and
-    // directory attributes stay empty in the zero-filled allocation.
     ptr.cast::<u32>().write_unaligned(SESSION_SIZE as u32);
     ptr.add(4).cast::<u64>().write_unaligned(id);
-    let mut dst = ptr.add(SESSION_SIZE);
-    for (i, text) in strings.iter().enumerate() {
-        let desc = ptr.add(16 + 16 * i);
-        let len = 2 * text.len();
-        desc.cast::<u16>().write_unaligned(len as u16);
-        desc.add(2).cast::<u16>().write_unaligned((len + 2) as u16);
-        desc.add(8).cast::<*mut u8>().write_unaligned(dst);
-        std::ptr::copy_nonoverlapping(text.as_ptr().cast(), dst, len);
-        dst = dst.add(len + 2);
-    }
     ptr.add(64).cast::<u32>().write_unaligned(2); // Interactive
     ptr.add(68).cast::<u32>().write_unaligned(session_id);
-    ptr.add(72)
-        .cast::<*mut u8>()
-        .write_unaligned(ptr.add(sid_at));
-    std::ptr::copy_nonoverlapping(sid.as_ptr(), ptr.add(sid_at), sid.len());
+    out.write_unaligned(ptr.cast());
+    0
+}
+
+// ntifs.h GetSecurityUserInfo, ntsecpkg.h SECURITY_USER_DATA and the
+// Win64 signature in ReactOS dll/win32/secur32/stubs.c. A null LUID
+// selects the current guest session. Flags are reserved and ignored.
+pub unsafe extern "win64" fn GetSecurityUserInfo(
+    logon: *const u64,
+    _flags: u32,
+    out: *mut *mut c_void,
+) -> i32 {
+    if !output(out) || (!logon.is_null() && !readable(logon, 8)) {
+        return INVALID_PARAMETER;
+    }
+    let Some((current, _)) = session() else {
+        return NO_SUCH_LOGON_SESSION;
+    };
+    if !logon.is_null() && logon.read_unaligned() != current {
+        return NO_SUCH_LOGON_SESSION;
+    }
+    let (user, machine) = guest_names();
+    // The local session has no remote logon server.
+    let ptr = match identity_block(56, 0, 48, [user, machine, String::new()]) {
+        Ok(ptr) => ptr,
+        Err(status) => return status,
+    };
     out.write_unaligned(ptr.cast());
     0
 }
@@ -506,9 +542,27 @@ mod tests {
             assert_eq!(ptr.add(48).cast::<u16>().read_unaligned(), 18);
             let package = ptr.add(56).cast::<*const u16>().read_unaligned();
             assert_eq!(crate::strings::from_wide(package), "Negotiate");
+            let mut raw = [0xabu8; 10];
+            let out = raw.as_mut_ptr().add(1).cast::<*mut c_void>();
+            assert_eq!(GetSecurityUserInfo(luid, 0, out), 0);
+            let user = out.read_unaligned().cast::<u8>();
+            assert_eq!((raw[0], raw[9]), (0xab, 0xab));
+            assert_eq!(
+                user.cast::<u16>().read_unaligned(),
+                ptr.add(16).cast::<u16>().read_unaligned()
+            );
+            let sid = user.add(48).cast::<*const u8>().read_unaligned();
+            let expected = crate::advapi32::token_user_sid();
+            assert_eq!(std::slice::from_raw_parts(sid, expected.len()), expected);
+            assert_eq!(LsaFreeReturnBuffer(user.cast()), 0);
             assert_eq!(LsaFreeReturnBuffer(data), 0);
             luid.write_unaligned(!id);
             let old = data;
+            assert_eq!(
+                GetSecurityUserInfo(luid, 0, &mut data),
+                NO_SUCH_LOGON_SESSION
+            );
+            assert_eq!(GetSecurityUserInfo(luid, 0, null_mut()), INVALID_PARAMETER);
             assert_eq!(
                 LsaGetLogonSessionData(luid, &mut data),
                 NO_SUCH_LOGON_SESSION

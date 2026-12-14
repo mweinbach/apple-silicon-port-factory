@@ -25,6 +25,9 @@ pub use ole_stream::{
     OleConvertOLESTREAMToIStorageEx,
 };
 
+mod ole_stg;
+pub use ole_stg::{ReadOleStg, WriteOleStg};
+
 const STGM_WRITE: u32 = 1;
 const STGM_READWRITE: u32 = 2;
 const STGM_SHARE_EXCLUSIVE: u32 = 0x10;

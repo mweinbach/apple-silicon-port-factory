@@ -34,7 +34,7 @@ fn translation(block: &[u8]) -> Option<u16> {
 // A mount can be under the platform's symlinked temporary directory.
 // Resolve only that trusted anchor. The suffix supplied by the guest
 // stays uncanonicalized for O_NOFOLLOW_ANY at the actual open.
-fn anchored_path(path: &str) -> Option<std::path::PathBuf> {
+pub(in crate::misc::imm32) fn anchored_path(path: &str) -> Option<std::path::PathBuf> {
     let host = crate::misc::shell32::checked_host(path, false).ok()?;
     let (_, root) = crate::path::list_mounts().into_iter().find(|(prefix, _)| {
         path.get(..prefix.len())

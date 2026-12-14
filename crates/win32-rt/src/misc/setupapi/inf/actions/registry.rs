@@ -125,7 +125,7 @@ fn decode(data: &[u8]) -> Api<Vec<String>> {
     Ok(out)
 }
 
-fn data(flags: u32, values: &[String]) -> Api<(u32, Vec<u8>)> {
+pub(in super::super::super) fn data(flags: u32, values: &[String]) -> Api<(u32, Vec<u8>)> {
     let kind = match flags & TYPE_MASK {
         0 => REG_SZ,
         0x10000 => REG_MULTI_SZ,

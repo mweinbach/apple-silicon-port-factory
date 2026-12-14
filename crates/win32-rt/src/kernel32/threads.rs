@@ -1181,6 +1181,10 @@ fn named_create_with_flags<T: KObject>(
 }
 
 fn named_open_with_flags<T: KObject>(name: Option<String>, inherit: BOOL) -> HANDLE {
+    named_open_grant::<T>(name, inherit, 0)
+}
+
+fn named_open_grant<T: KObject>(name: Option<String>, inherit: BOOL, grant: u32) -> HANDLE {
     let Some(n) = name.filter(|s| !s.is_empty()) else {
         set_err(err::ERROR_INVALID_PARAMETER);
         return std::ptr::null_mut();
@@ -1190,7 +1194,7 @@ fn named_open_with_flags<T: KObject>(name: Option<String>, inherit: BOOL) -> HAN
     if let Some(o) = names.get(&n) {
         if o.has_open_handles() {
             if o.as_any().is::<T>() {
-                return handles::insert_with_flags(o.clone(), handle_flags);
+                return handles::insert_with_flags(o.clone(), handle_flags | grant);
             }
             drop(names);
             set_err(err::ERROR_INVALID_HANDLE);
@@ -1215,36 +1219,38 @@ pub unsafe extern "win64" fn CreateEventA(sec: *mut c_void, manual: BOOL, initia
 }
 const CREATE_EVENT_MANUAL_RESET: u32 = 1;
 const CREATE_EVENT_INITIAL_SET: u32 = 2;
-pub unsafe extern "win64" fn CreateEventExW(sec: *mut c_void, name: LPCWSTR, flags: u32, _access: u32) -> HANDLE {
+pub unsafe extern "win64" fn CreateEventExW(sec: *mut c_void, name: LPCWSTR, flags: u32, access: u32) -> HANDLE {
     if (flags & !(CREATE_EVENT_MANUAL_RESET | CREATE_EVENT_INITIAL_SET)) != 0 {
         set_err(err::ERROR_INVALID_PARAMETER);
         return std::ptr::null_mut();
     }
-    named_create_with_flags(from_wide_opt(name), sec_attr_inherit_flags(sec), |n| {
+    named_create_with_flags(from_wide_opt(name), sec_attr_inherit_flags(sec) | handles::event_flags(access), |n| {
         Arc::new(Event::new(flags & CREATE_EVENT_MANUAL_RESET != 0, flags & CREATE_EVENT_INITIAL_SET != 0, n))
     })
 }
-pub unsafe extern "win64" fn CreateEventExA(sec: *mut c_void, name: LPCSTR, flags: u32, _access: u32) -> HANDLE {
+pub unsafe extern "win64" fn CreateEventExA(sec: *mut c_void, name: LPCSTR, flags: u32, access: u32) -> HANDLE {
     if (flags & !(CREATE_EVENT_MANUAL_RESET | CREATE_EVENT_INITIAL_SET)) != 0 {
         set_err(err::ERROR_INVALID_PARAMETER);
         return std::ptr::null_mut();
     }
-    named_create_with_flags(from_ansi_opt(name), sec_attr_inherit_flags(sec), |n| {
+    named_create_with_flags(from_ansi_opt(name), sec_attr_inherit_flags(sec) | handles::event_flags(access), |n| {
         Arc::new(Event::new(flags & CREATE_EVENT_MANUAL_RESET != 0, flags & CREATE_EVENT_INITIAL_SET != 0, n))
     })
 }
-pub unsafe extern "win64" fn OpenEventW(_a: u32, inherit: BOOL, name: LPCWSTR) -> HANDLE {
-    named_open_with_flags::<Event>(from_wide_opt(name), inherit)
+pub unsafe extern "win64" fn OpenEventW(access: u32, inherit: BOOL, name: LPCWSTR) -> HANDLE {
+    named_open_grant::<Event>(from_wide_opt(name), inherit, handles::event_flags(access))
 }
-pub unsafe extern "win64" fn OpenEventA(_a: u32, inherit: BOOL, name: LPCSTR) -> HANDLE {
-    named_open_with_flags::<Event>(from_ansi_opt(name), inherit)
+pub unsafe extern "win64" fn OpenEventA(access: u32, inherit: BOOL, name: LPCSTR) -> HANDLE {
+    named_open_grant::<Event>(from_ansi_opt(name), inherit, handles::event_flags(access))
 }
 
 fn with_event(h: HANDLE, f: impl FnOnce(&Event)) -> BOOL {
-    match handles::with_event(h, f) {
-        Some(()) => TRUE,
-        None => {
-            set_err(err::ERROR_INVALID_HANDLE);
+    match handles::with_event(h, |event| {
+        handles::event_access(h, handles::EVENT_MODIFY_STATE).map(|_| f(event))
+    }).unwrap_or(Err(err::ERROR_INVALID_HANDLE)) {
+        Ok(()) => TRUE,
+        Err(code) => {
+            set_err(code);
             FALSE
         }
     }
@@ -1770,6 +1776,20 @@ pub(crate) unsafe fn duplicate_object_inner(
         let grant = crate::ntdll::user_process::duplicate_grant(
             src, &*obj, access, options & DUPLICATE_SAME_ACCESS != 0,
         )?;
+        let mut flags = flags;
+        if obj.as_any().is::<Event>() {
+            let old = handles::event_grant(src).ok_or(DuplicateError::InvalidHandle)?;
+            let previous = handles::event_flags(old);
+            let denied = if options & DUPLICATE_SAME_ACCESS != 0 || access == 0x0200_0000 {
+                previous
+            } else {
+                handles::event_flags(access)
+            };
+            if previous & !denied != 0 {
+                return Err(DuplicateError::AccessDenied);
+            }
+            flags |= denied;
+        }
         let duplicate = handles::insert_with_flags(obj, flags);
         if let Some(mask) = grant {
             crate::ntdll::user_process::record_handle_access(duplicate, mask);
@@ -1877,6 +1897,9 @@ pub(crate) unsafe fn resolve_waitables(
     for (index, slot) in bytes.chunks_exact(8).enumerate() {
         let h = usize::from_le_bytes(slot.try_into().unwrap()) as HANDLE;
         let obj = module::kernel_object(h).ok_or(err::ERROR_INVALID_HANDLE)?;
+        if obj.as_any().is::<Event>() {
+            handles::event_access(h, handles::EVENT_SYNCHRONIZE)?;
+        }
         if obj.waitable().is_none() {
             return Err(obj.wait_error());
         }
@@ -1966,13 +1989,23 @@ pub unsafe extern "win64" fn WaitForMultipleObjects(n: u32, hs: *const HANDLE, a
 pub unsafe extern "win64" fn SignalObjectAndWait(sig: HANDLE, wait: HANDLE, ms: u32, alertable: BOOL) -> u32 {
     // Validate the wait target BEFORE mutating `sig`, so an invalid wait handle never
     // leaves `sig` signaled or released as a side effect.
-    let wait_valid = wait == handles::CURRENT_PROCESS
-        || handles::get(wait).is_some_and(|o| o.waitable().is_some());
-    if !wait_valid {
-        set_err(err::ERROR_INVALID_HANDLE);
-        return WAIT_FAILED;
+    if wait != handles::CURRENT_PROCESS {
+        let Some(target) = handles::get(wait).filter(|o| o.waitable().is_some()) else {
+            set_err(err::ERROR_INVALID_HANDLE);
+            return WAIT_FAILED;
+        };
+        if target.as_any().is::<Event>() {
+            if let Err(code) = handles::event_access(wait, handles::EVENT_SYNCHRONIZE) {
+                set_err(code);
+                return WAIT_FAILED;
+            }
+        }
     }
     if let Some(e) = handles::get_as::<Event>(sig) {
+        if let Err(code) = handles::event_access(sig, handles::EVENT_MODIFY_STATE) {
+            set_err(code);
+            return WAIT_FAILED;
+        }
         e.set();
     } else if let Some(m) = handles::get_as::<MutexObj>(sig) {
         if !m.release(teb::thread_id()) {
@@ -3127,7 +3160,7 @@ mod tests {
             assert!(!ev.is_null());
             let mut dup: HANDLE = std::ptr::null_mut();
             assert_eq!(
-                DuplicateHandle(handles::CURRENT_PROCESS, ev, handles::CURRENT_PROCESS, &mut dup, 0, FALSE, 0),
+                DuplicateHandle(handles::CURRENT_PROCESS, ev, handles::CURRENT_PROCESS, &mut dup, 0, FALSE, 2 /* DUPLICATE_SAME_ACCESS */),
                 TRUE
             );
             assert!(!dup.is_null());

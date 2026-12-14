@@ -33,18 +33,33 @@ impl Backing {
     }
 }
 
-pub(super) struct Allocation {
-    pub(super) device: u32,
+pub(in crate::misc::win32u) struct Allocation {
+    pub(in crate::misc::win32u) device: u32,
     parent: u32,
     backing: Arc<Backing>,
     locks: u32,
     pub(super) resident: u32,
-    pub(super) offered: bool,
+    pub(in crate::misc::win32u) offered: bool,
+    pub(in crate::misc::win32u) discarded: bool,
+    pub(in crate::misc::win32u) preferred_segment: u32,
+    pub(in crate::misc::win32u) unmoveable: bool,
     opened: bool,
 }
 
 impl Allocation {
-    pub(super) fn can_page(&self) -> Result {
+    pub(in crate::misc::win32u) fn byte_len(&self) -> usize {
+        self.backing.len
+    }
+
+    pub(in crate::misc::win32u) fn is_read_only(&self) -> bool {
+        self.backing.read_only
+    }
+
+    pub(in crate::misc::win32u) fn is_mapped(&self) -> bool {
+        unsafe { self.backing.mapped(false) }
+    }
+
+    pub(in crate::misc::win32u) fn can_page(&self) -> Result {
         if self.locks != 0 || self.backing.primary.is_some() {
             return Err(BUSY);
         }
@@ -138,7 +153,11 @@ impl Registry {
 
     fn remove_allocation(&mut self, token: u32) {
         if let Some(local) = self.allocations.remove(&token) {
+            if local.offered {
+                self.offer_uniqueness = self.offer_uniqueness.wrapping_add(1);
+            }
             self.primaries.retain(|_, primary| primary.token != token);
+            self.va.unmap_allocation(token);
             self.stats[if local.opened { 3 } else { 1 }].add(local.backing.len);
         }
     }
@@ -160,6 +179,10 @@ impl Registry {
         Ok((primary, global))
     }
 
+    pub(in crate::misc::win32u) fn validate_primary(&self, device: u32, token: u32) -> Result {
+        self.primary_allocation(device, token).map(|_| ())
+    }
+
     fn global(&self, token: u32) -> Result<Arc<Resource>> {
         if token & 63 != 2 {
             return Err(INVALID);
@@ -175,13 +198,25 @@ impl Registry {
 
     pub(super) fn remove_allocations(&mut self, device: u32) {
         self.resources.retain(|_, r| r.device != device);
-        self.allocations.retain(|_, a| {
+        let mut offered_removed = false;
+        let mut removed_tokens = Vec::new();
+        self.allocations.retain(|&token, a| {
             if a.device != device {
                 return true;
             }
+            if a.offered {
+                offered_removed = true;
+            }
             self.stats[if a.opened { 3 } else { 1 }].add(a.backing.len);
+            removed_tokens.push(token);
             false
         });
+        for token in removed_tokens {
+            self.va.unmap_allocation(token);
+        }
+        if offered_removed {
+            self.offer_uniqueness = self.offer_uniqueness.wrapping_add(1);
+        }
     }
 }
 
@@ -383,6 +418,9 @@ unsafe fn create(p: *mut u8, v2: bool) -> Result {
             locks: 0,
             resident: 1,
             offered: false,
+            discarded: false,
+            preferred_segment: 0,
+            unmoveable: false,
             opened: false,
         },
     );
@@ -610,6 +648,9 @@ unsafe fn open(p: *mut u8, v2: bool, nt: bool) -> Result {
             locks: 0,
             resident: 1,
             offered: false,
+            discarded: false,
+            preferred_segment: 0,
+            unmoveable: false,
             opened: true,
         },
     );
@@ -850,4 +891,37 @@ pub unsafe extern "win64" fn NtGdiDdDDIGetAllocationPriority(p: *const u8) -> NT
 }
 pub unsafe extern "win64" fn NtGdiDdDDISetAllocationPriority(p: *const u8) -> NTSTATUS {
     status(property(p, Property::SetPriority))
+}
+
+unsafe fn invalidate_cache(p: *const u8) -> Result {
+    // D3DKMT_INVALIDATECACHE (x64): hDevice(0), hAllocation(4), Offset(8), Length(16).
+    packet(p, 24, false)?;
+    let [device, token] = read::<[u32; 2]>(p, 0);
+    let offset = read::<usize>(p, 8);
+    let length = read::<usize>(p, 16);
+    let table = registry();
+    table.device(device)?;
+    let local = table
+        .allocations
+        .get(&token)
+        .filter(|a| a.device == device)
+        .ok_or(INVALID)?;
+    if local.offered {
+        return Err(BUSY);
+    }
+    if !local.backing.mapped(false) {
+        return Err(CANT_LOCK);
+    }
+    let end = offset.checked_add(length).ok_or(INVALID)?;
+    if end > local.backing.len {
+        return Err(INVALID);
+    }
+    // Apple Silicon uses unified CPU/GPU memory; enforce full sequential
+    // visibility for the validated guest-mapped range.
+    std::sync::atomic::fence(Ordering::SeqCst);
+    Ok(())
+}
+
+pub unsafe extern "win64" fn NtGdiDdDDIInvalidateCache(p: *const u8) -> NTSTATUS {
+    status(invalidate_cache(p))
 }

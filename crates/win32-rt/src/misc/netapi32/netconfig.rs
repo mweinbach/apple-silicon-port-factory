@@ -33,6 +33,8 @@ use crate::types::HANDLE;
 use std::mem::{offset_of, size_of};
 use std::ptr::{null, null_mut};
 
+pub(super) mod typed;
+
 // Error codes from lmerr.h (verified against MinGW-w64 lmerr.h)
 const NERR_CFG_COMP_NOT_FOUND: DWORD = NERR_BASE + 46; // 2146
 const NERR_CFG_PARAM_NOT_FOUND: DWORD = NERR_BASE + 47; // 2147
@@ -345,20 +347,32 @@ pub unsafe extern "win64" fn NetConfigGet(
     }
     let _key_guard = RegKeyGuard(hkey);
 
-    let param_w = to_wide_z(&param);
+    let (ty, data) = match read_parameter(hkey, &param) {
+        Ok(value) => value,
+        Err(code) => return code,
+    };
+    let formatted = match format_reg_value(ty, &data) {
+        Ok(v) => v,
+        Err(code) => return code,
+    };
+    allocate_name(&formatted, bufptr.cast())
+}
+
+unsafe fn read_parameter(hkey: HANDLE, param: &str) -> Result<(u32, Vec<u8>), DWORD> {
+    let param_w = to_wide_z(param);
     let mut ty: u32 = 0;
     let mut len: u32 = 0;
     let rc = RegQueryValueExW(hkey, param_w.as_ptr(), null_mut(), &mut ty, null_mut(), &mut len);
     if rc != ERROR_SUCCESS {
-        return if rc == ERROR_FILE_NOT_FOUND {
+        return Err(if rc == ERROR_FILE_NOT_FOUND {
             NERR_CFG_PARAM_NOT_FOUND
         } else {
             rc
-        };
+        });
     }
     let mut data = Vec::new();
     if data.try_reserve_exact(len as usize).is_err() {
-        return ERROR_NOT_ENOUGH_MEMORY;
+        return Err(ERROR_NOT_ENOUGH_MEMORY);
     }
     data.resize(len as usize, 0);
     if len != 0 {
@@ -371,25 +385,16 @@ pub unsafe extern "win64" fn NetConfigGet(
             &mut len,
         );
         if rc != ERROR_SUCCESS {
-            return if rc == ERROR_FILE_NOT_FOUND {
+            return Err(if rc == ERROR_FILE_NOT_FOUND {
                 NERR_CFG_PARAM_NOT_FOUND
             } else {
                 rc
-            };
+            });
         }
         data.truncate(len as usize);
     }
 
-    let formatted = match format_reg_value(ty, &data) {
-        Ok(v) => v,
-        Err(code) => return code,
-    };
-    let mut out_w: LPWSTR = null_mut();
-    let status = allocate_name(&formatted, &mut out_w);
-    if status == NERR_SUCCESS {
-        bufptr.write_unaligned(out_w.cast());
-    }
-    status
+    Ok((ty, data))
 }
 
 pub unsafe extern "win64" fn NetConfigGetAll(

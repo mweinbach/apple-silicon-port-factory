@@ -10,11 +10,14 @@
 //! This runtime has no attached kernel debugger or debugger exception path.
 
 use super::{
-    crt_format::debug_buffer, crt_text::strnlen, STATUS_INVALID_PARAMETER, STATUS_SUCCESS,
+    crt_format::debug_buffer, crt_text::strnlen, NtQueryInformationProcess,
+    RtlGetSystemTimePrecise, RtlTimeToElapsedTimeFields, TimeFields, STATUS_INVALID_PARAMETER,
+    STATUS_SUCCESS,
 };
 use crate::{
+    handles::CURRENT_PROCESS,
     teb,
-    types::NTSTATUS,
+    types::{HANDLE, NTSTATUS},
     va::{win64_varargs_thunk, VaList},
 };
 use std::{
@@ -163,6 +166,102 @@ unsafe extern "win64" fn dbg_print_ex(slots: *const u64) -> NTSTATUS {
 
 win64_varargs_thunk!(DbgPrint => dbg_print);
 win64_varargs_thunk!(DbgPrintEx => dbg_print_ex);
+
+const PROCESS_TIMES_CLASS: u32 = 4;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+#[allow(dead_code)]
+struct KernelUserTimes {
+    creation_time: i64,
+    exit_time: i64,
+    kernel_time: i64,
+    user_time: i64,
+}
+const _: () = assert!(std::mem::size_of::<KernelUserTimes>() == 32);
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+#[allow(dead_code)]
+struct RawTimeFields {
+    year: i16,
+    month: i16,
+    day: i16,
+    hour: i16,
+    minute: i16,
+    second: i16,
+    milliseconds: i16,
+    weekday: i16,
+}
+const _: () = assert!(std::mem::size_of::<RawTimeFields>() == std::mem::size_of::<TimeFields>());
+
+unsafe fn elapsed_fields(ticks: i64) -> RawTimeFields {
+    let clamped = ticks.max(0);
+    let mut raw = RawTimeFields::default();
+    RtlTimeToElapsedTimeFields(
+        &clamped,
+        (&mut raw as *mut RawTimeFields).cast::<TimeFields>(),
+    );
+    raw
+}
+
+unsafe fn print_process_times(process: HANDLE, sink: impl FnOnce(Record<'_>)) -> NTSTATUS {
+    let mut times = KernelUserTimes::default();
+    let status = NtQueryInformationProcess(
+        process,
+        PROCESS_TIMES_CLASS,
+        (&mut times as *mut KernelUserTimes).cast::<u8>(),
+        std::mem::size_of::<KernelUserTimes>() as u32,
+        ptr::null_mut(),
+    );
+    if status != STATUS_SUCCESS {
+        return status;
+    }
+    let now = RtlGetSystemTimePrecise();
+    let elapsed = elapsed_fields(now.saturating_sub(times.creation_time));
+    let kernel = elapsed_fields(times.kernel_time);
+    let user = elapsed_fields(times.user_time);
+    let msg = format!(
+        "Elapsed Time: {} {:02}:{:02}:{:02}.{:03}; Kernel Time: {} {:02}:{:02}:{:02}.{:03}; User Time: {} {:02}:{:02}:{:02}.{:03}\0",
+        elapsed.day,
+        elapsed.hour,
+        elapsed.minute,
+        elapsed.second,
+        elapsed.milliseconds,
+        kernel.day,
+        kernel.hour,
+        kernel.minute,
+        kernel.second,
+        kernel.milliseconds,
+        user.day,
+        user.hour,
+        user.minute,
+        user.second,
+        user.milliseconds,
+    );
+    let slots = [msg.as_ptr() as u64];
+    print(
+        b"\0".as_ptr(),
+        0,
+        0,
+        b"%s\0".as_ptr(),
+        slots.as_ptr().cast(),
+        sink,
+    )
+}
+
+/// Prints elapsed, kernel, and user times for the current process to the
+/// local `debugstr` sink without raising a debugger trap.
+///
+/// Corroborated against System Informer `phnt` `ntrtl.h`
+/// (`NTSYSAPI NTSTATUS NTAPI RtlDebugPrintTimes(VOID)`), MinGW-w64
+/// `lib32/ntdll.def` (`RtlDebugPrintTimes@0`), `lib-common/ntdll.def.in`,
+/// and Wine 12 `dlls/ntdll/ntdll.spec`.
+pub unsafe extern "win64" fn RtlDebugPrintTimes() -> NTSTATUS {
+    print_process_times(CURRENT_PROCESS, |record| {
+        log::info!(target: "debugstr", "{record}");
+    })
+}
 
 #[cfg(test)]
 mod tests {
@@ -410,6 +509,51 @@ mod tests {
                     (STATUS_INVALID_PARAMETER, None)
                 );
             }
+        }
+    }
+
+    #[test]
+    fn rtl_debug_print_times_emits_process_times_and_propagates_handle_errors() {
+        unsafe {
+            let old = teb::last_error();
+            teb::set_last_error(0x13572468);
+
+            let mut output = None;
+            let status = print_process_times(CURRENT_PROCESS, |record| {
+                output = Some(record.to_string());
+            });
+            assert_eq!(status, STATUS_SUCCESS);
+            let text = output.expect("expected process times debug output");
+            assert!(text.contains("Elapsed Time: "), "missing elapsed: {text}");
+            assert!(text.contains("Kernel Time: "), "missing kernel: {text}");
+            assert!(text.contains("User Time: "), "missing user: {text}");
+            assert_eq!(teb::last_error(), 0x13572468);
+
+            // Direct Win64 export succeeds and preserves LastError.
+            assert_eq!(RtlDebugPrintTimes(), STATUS_SUCCESS);
+            assert_eq!(teb::last_error(), 0x13572468);
+
+            // Negative: invalid process handle propagates STATUS_INVALID_HANDLE with no output.
+            let mut bad_output = None;
+            let bad_status = print_process_times(0xDEADusize as HANDLE, |record| {
+                bad_output = Some(record.to_string());
+            });
+            assert_eq!(bad_status, super::super::STATUS_INVALID_HANDLE);
+            assert!(bad_output.is_none());
+
+            // Negative ticks clamp to zero rather than underflowing fields.
+            let clamped = elapsed_fields(-50_000_000);
+            assert_eq!(
+                (
+                    clamped.day,
+                    clamped.hour,
+                    clamped.minute,
+                    clamped.second,
+                    clamped.milliseconds
+                ),
+                (0, 0, 0, 0, 0)
+            );
+            teb::set_last_error(old);
         }
     }
 }

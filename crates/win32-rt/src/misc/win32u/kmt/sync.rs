@@ -18,7 +18,7 @@ const NO_WAIT: u32 = 32;
 const NO_GPU_ACCESS: u32 = 128;
 const REWIND: u32 = 4;
 
-pub(super) enum Kind {
+pub(in crate::misc::win32u) enum Kind {
     Mutex,
     Semaphore(u32),
     Fence,
@@ -26,14 +26,14 @@ pub(super) enum Kind {
     Monitored,
 }
 
-pub(super) struct Object {
+pub(in crate::misc::win32u) struct Object {
     pub(super) luid: u64,
     global: u32,
     flags: u32,
-    pub(super) kind: Kind,
+    pub(in crate::misc::win32u) kind: Kind,
     // A separately allocated, stable 64-bit cell. It is the guest CPU
     // fence address, never a GPU virtual address or a pointer to this object.
-    pub(super) value: Box<AtomicU64>,
+    pub(in crate::misc::win32u) value: Box<AtomicU64>,
 }
 
 impl Object {
@@ -45,15 +45,15 @@ impl Object {
     }
 }
 
-pub(super) struct Local {
+pub(in crate::misc::win32u) struct Local {
     pub(super) device: Option<u32>,
-    pub(super) object: Arc<Object>,
+    pub(in crate::misc::win32u) object: Arc<Object>,
     reshare: bool,
     flags: u32,
 }
 
 impl Local {
-    pub(super) fn gpu_usable(&self, device: u32, luid: u64, signal: bool) -> Result {
+    pub(in crate::misc::win32u) fn gpu_usable(&self, device: u32, luid: u64, signal: bool) -> Result {
         if self.flags & NO_GPU_ACCESS != 0 {
             return Err(ACCESS_DENIED);
         }
@@ -81,8 +81,8 @@ impl Local {
 }
 
 #[derive(Default)]
-pub(super) struct Table {
-    pub(super) local: HashMap<u32, Local>,
+pub(in crate::misc::win32u) struct Table {
+    pub(in crate::misc::win32u) local: HashMap<u32, Local>,
     pending: Vec<Wait>,
 }
 
@@ -261,7 +261,9 @@ pub unsafe extern "win64" fn NtGdiDdDDIDestroySynchronizationObject(p: *const u8
     }
     let token = read::<u32>(p, 0);
     let mut table = registry();
-    if table.paging.values().any(|q| q.fence == token) {
+    if table.paging.values().any(|q| q.fence == token)
+        || table.hw_queues.values().any(|q| q.progress_fence == token)
+    {
         return INVALID;
     }
     status(table.sync.close(token))

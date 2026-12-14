@@ -7,6 +7,10 @@ use std::cell::Cell;
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[];
 
+mod retail;
+pub use retail::{dwLBSubclass, dwOKSubclass, LoadAlterBitmap, WantArrows};
+// @exports LoadAlterBitmap WantArrows dwLBSubclass dwOKSubclass
+
 pub(in crate::misc) mod wine_file;
 pub use wine_file::{GetOpenFileNameA, GetOpenFileNameW, GetSaveFileNameA, GetSaveFileNameW};
 // @exports GetOpenFileNameA GetOpenFileNameW GetSaveFileNameA GetSaveFileNameW

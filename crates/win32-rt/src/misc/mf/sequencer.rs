@@ -307,7 +307,7 @@ unsafe extern "win64" fn query<const OFFSET: usize>(
         TOPOLOGY
     } else if iid == IID_PRESENTATION_PROVIDER {
         PRESENTATION
-    } else if iid == IID_IMFGetService {
+    } else if iid == IID_IMFGetService || iid == super::mf182::IID_IMF_GET_MULTIPLE_SERVICE_PROVIDERS {
         SERVICE
     } else {
         return E_NOINTERFACE;
@@ -474,6 +474,26 @@ unsafe extern "win64" fn service(
     MF_E_UNSUPPORTED_SERVICE
 }
 
+unsafe extern "win64" fn service_multiple(
+    this: Object, service: *const Guid, iid: *const Guid, out: *mut Object,
+) -> HRESULT {
+    let (service, iid) = match super::mf182::validate_service_args(service, iid, out) {
+        Ok(pair) => pair,
+        Err(hr) => return hr,
+    };
+    if let Err(hr) = super::mf182::clear_out_checked(out) {
+        return hr;
+    }
+    let owner = retain::<SERVICE>(this);
+    let segment = match owner.lock().current() {
+        Ok(segment) => segment,
+        Err(MF_E_NOT_INITIALIZED) => return MF_E_UNSUPPORTED_SERVICE,
+        Err(hr) => return hr,
+    };
+    let members: Vec<_> = segment.backend.members.values().map(|m| m.as_ptr()).collect();
+    super::mf182::collect_service_providers(&members, &service, &iid, out)
+}
+
 fn provider<const OFFSET: usize>(table: &'static OnceLock<[usize; 4]>, method: usize) -> usize {
     register_vtable_once(table, || {
         [
@@ -500,7 +520,7 @@ pub(super) unsafe fn create(reserved: Object, out: *mut Object) -> HRESULT {
     static PRIMARY: OnceLock<[usize; 8]> = OnceLock::new();
     static TOPOLOGY_TABLE: OnceLock<[usize; 4]> = OnceLock::new();
     static END_TABLE: OnceLock<[usize; 4]> = OnceLock::new();
-    static SERVICE_TABLE: OnceLock<[usize; 4]> = OnceLock::new();
+    static SERVICE_TABLE: OnceLock<[usize; 5]> = OnceLock::new();
     let primary = register_vtable_once(&PRIMARY, || {
         [
             query::<0> as *const () as usize,
@@ -518,7 +538,13 @@ pub(super) unsafe fn create(reserved: Object, out: *mut Object) -> HRESULT {
         source: control::source_table(),
         topology: provider::<TOPOLOGY>(&TOPOLOGY_TABLE, topology as *const () as usize),
         presentation: provider::<PRESENTATION>(&END_TABLE, finish as *const () as usize),
-        service: provider::<SERVICE>(&SERVICE_TABLE, service as *const () as usize),
+        service: register_vtable_once(&SERVICE_TABLE, || [
+            query::<SERVICE> as *const () as usize,
+            add::<SERVICE> as *const () as usize,
+            release::<SERVICE> as *const () as usize,
+            service as *const () as usize,
+            service_multiple as *const () as usize,
+        ]) as usize,
         events,
         state: Mutex::new(State::default()),
     });

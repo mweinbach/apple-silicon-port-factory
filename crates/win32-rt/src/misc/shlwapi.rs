@@ -41,6 +41,7 @@ pub use super::shell32::{
 
 // Shell helper modules are re-exported here for the DLL export scanner.
 mod ui;
+pub(super) use ui::SHGetCurColorRes;
 mod zones;
 pub use ui::{SHIsChildOrSelf, SHSendMessageBroadcastA, SHSendMessageBroadcastW};
 // @exports SHIsChildOrSelf SHSendMessageBroadcastA SHSendMessageBroadcastW
@@ -51,6 +52,7 @@ pub use menu::GetMenuPosFromID;
 
 mod descriptor;
 mod system;
+pub(super) use system::SHGetIniStringW;
 mod stopwatch;
 pub(super) use system::write_dll_version;
 pub use system::{
@@ -106,6 +108,7 @@ pub use wine_msgbox::{SHMessageBoxCheckA, SHMessageBoxCheckW, ShellMessageBoxA, 
 // @exports SHMessageBoxCheckA SHMessageBoxCheckW ShellMessageBoxA ShellMessageBoxW
 
 mod wine_strings;
+pub(super) use wine_strings::GetUIVersion;
 pub use wine_strings::{
     ColorAdjustLuma, GetAcceptLanguagesA, GetAcceptLanguagesW, IsCharSpaceA, IsCharSpaceW,
     SHFormatDateTimeA, SHFormatDateTimeW, SHLoadIndirectString, UrlFixupW, wnsprintfA, wnsprintfW,
@@ -120,6 +123,7 @@ mod wine_shell_key;
 mod wine_alloc;
 mod wine_blocks;
 mod wine_com;
+mod retail;
 pub use wine_com::{
     ConnectToConnectionPoint, IStream_ReadPidl, IStream_WritePidl, IUnknown_GetWindow, QISearch,
     SHAllocShared, SHCreateStreamWrapper,
@@ -129,8 +133,9 @@ pub use wine_com::{
 // @exports IStream_ReadPidl IStream_WritePidl SHFreeShared SHLockShared SHSkipJunction SHUnlockShared
 
 // Internal names shared with SHCORE. Only their explicit ordinal keys are exported.
+pub(super) use assoc::QuerySourceCreateFromKeyEx;
 pub(super) use ui::{
-    SHCreateWorkerWindowW, SHRegisterClassW, SHWaitForSendMessageThread,
+    SHCreateWorkerWindowW, SHRegisterClassW, SHWaitForSendMessageThread, SHWaitForThreadWithWakeMask,
 };
 pub(super) use system::{SHGetValueGoodBootA, SHGetValueGoodBootW};
 pub(super) use wine_strings::{SHAnsiToUnicodeCP, SHLoadRegUIStringW, SHUnicodeToAnsiCP};
@@ -190,6 +195,7 @@ pub use paths::{
 // @exports PathUndecorateW PathUnquoteSpacesA PathUnquoteSpacesW
 
 mod search;
+mod shell_raw;
 pub use search::{
     PathFileExistsDefExtA, PathFileExistsDefExtW, PathFindOnPathA, PathFindOnPathExA,
     PathFindOnPathExW, PathFindOnPathW, PathIsContentTypeA, PathIsContentTypeW,
@@ -260,6 +266,10 @@ pub use usregistry::{
 // @exports SHRegQueryInfoUSKeyW SHRegQueryUSValueA SHRegQueryUSValueW SHRegSetUSValueA
 // @exports SHRegSetUSValueW SHRegWriteUSValueA SHRegWriteUSValueW
 
+mod hot71;
+mod links75;
+mod pool75;
+mod ord102;
 pub static ORDINALS: &[(u16, &str)] = &[
     (1, "ParseURLA"),
     (2, "ParseURLW"),
@@ -506,12 +516,20 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (243, "#243"),
     (244, "#244"),
     (245, "#245"),
+    (246, "#246"),
     (247, "#247"),
+    (248, "#248"),
     (249, "#249"),
     (250, "#250"),
+    (251, "#251"),
     (252, "#252"),
+    (253, "#253"),
+    (254, "#254"),
+    (255, "#255"),
     (256, "IUnknown_GetSite"),
     (257, "#257"),
+    (258, "#258"),
+    (259, "#259"),
     (260, "#260"),
     (261, "#261"),
     (262, "#262"),
@@ -524,6 +542,9 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (269, "GUIDFromStringA"),
     (270, "GUIDFromStringW"),
     (271, "#271"),
+    (273, "#273"),
+    (274, "#274"),
+    (275, "#275"),
     (276, "WhichPlatform"),
     (277, "#277"),
     (278, "#278"),
@@ -536,11 +557,15 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (285, "#285"),
     (286, "#286"),
     (287, "#287"),
+    (288, "#288"),
     (289, "#289"),
+    (290, "#290"),
     (291, "#291"),
     (292, "#292"),
     (294, "#294"),
     (295, "#295"),
+    (296, "#296"),
+    (297, "#297"),
     (298, "WritePrivateProfileStringWrapW"),
     (299, "ExtTextOutWrapW"),
     (300, "CreateFontWrapW"),
@@ -617,6 +642,8 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (371, "#371"),
     (372, "#372"),
     (373, "#373"),
+    (374, "#374"),
+    (375, "#375"),
     (376, "MLGetUILanguage"),
     (377, "MLLoadLibraryA"),
     (378, "MLLoadLibraryW"),
@@ -625,6 +652,9 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (381, "#381"),
     (382, "#382"),
     (384, "#384"),
+    (385, "#385"),
+    (386, "#386"),
+    (387, "#387"),
     (388, "ShellMessageBoxW"),
     (389, "#389"),
     (390, "#390"),
@@ -632,6 +662,10 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (392, "EndDialogWrap"),
     (393, "CreateDialogIndirectParamWrapW"),
     (394, "#394"),
+    (395, "#395"),
+    (396, "#396"),
+    (397, "#397"),
+    (398, "#398"),
     (399, "StrCpyNXA"),
     (400, "StrCpyNXW"),
     (401, "#401"),
@@ -640,12 +674,20 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (404, "#404"),
     (405, "#405"),
     (406, "#406"),
+    (407, "#407"),
     (408, "#408"),
+    (409, "#409"),
+    (410, "#410"),
+    (411, "#411"),
+    (412, "#412"),
     (413, "#413"),
+    (414, "#414"),
+    (415, "#415"),
     (416, "#416"),
     (417, "#417"),
     (418, "MLFreeLibrary"),
     (419, "#419"),
+    (421, "#421"),
     (422, "#422"),
     (423, "#423"),
     (424, "#424"),
@@ -694,6 +736,7 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (467, "SHRunIndirectRegClientCommand"),
     (468, "#468"),
     (469, "#469"),
+    (470, "#470"),
     (471, "#471"),
     (472, "#472"),
     (473, "#473"),
@@ -709,6 +752,7 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (485, "#485"),
     (486, "#486"),
     (487, "SHLoadIndirectString"),
+    (488, "#488"),
     (489, "GlobalAddAtomWrapW"),
     (490, "GlobalFindAtomWrapW"),
     (491, "#491"),
@@ -761,8 +805,10 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (543, "#543"),
     (544, "#544"),
     (545, "#545"),
+    (546, "#546"),
     (548, "#548"),
     (549, "#549"),
+    (550, "#550"),
     (551, "#551"),
 ];
 
@@ -825,6 +871,11 @@ pub unsafe extern "win64" fn SHCreateMemStream(initial: *const u8, count: u32) -
 
 #[rustfmt::skip]
 pub static EXTRA_EXPORTS: &[crate::Export] = &[
+    crate::Export { name: "#288", ptr: crate::Ptr(retail::IUnknown_CPContainerInvokeIndirect as *const ()) },
+    crate::Export { name: "#407", ptr: crate::Ptr(retail::AssocMakeProgid as *const ()) },
+    crate::Export { name: "#409", ptr: crate::Ptr(retail::AssocMakeApplicationByKeyW as *const ()) },
+    crate::Export { name: "#410", ptr: crate::Ptr(retail::AssocMakeApplicationByKeyA as *const ()) },
+    crate::Export { name: "#546", ptr: crate::Ptr(retail::IUnknown_DoContextMenuPopup as *const ()) },
     Export { name: "#11", ptr: Ptr(wine_com::SHMapHandle as *const ()) },
     Export { name: "#13", ptr: Ptr(wine_com::RegisterDefaultAcceptHeaders as *const ()) },
     Export { name: "#17", ptr: Ptr(wine_blocks::SHWriteDataBlockList as *const ()) },
@@ -915,11 +966,19 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
     Export { name: "#243", ptr: Ptr(stopwatch::StopWatchA as *const ()) },
     Export { name: "#244", ptr: Ptr(stopwatch::StopWatchW as *const ()) },
     Export { name: "#245", ptr: Ptr(stopwatch::StopWatch_TimerHandler as *const ()) },
+    Export { name: "#246", ptr: Ptr(ord102::StopWatch_CheckMsg as *const ()) },
+    Export { name: "#248", ptr: Ptr(ord102::StopWatch_MarkSameFrameStart as *const ()) },
+    Export { name: "#251", ptr: Ptr(ord102::StopWatch_DispatchTime as *const ()) },
+    Export { name: "#253", ptr: Ptr(ord102::StopWatchExA as *const ()) },
+    Export { name: "#254", ptr: Ptr(ord102::StopWatchExW as *const ()) },
+    Export { name: "#255", ptr: Ptr(ord102::EventTraceHandler as *const ()) },
     Export { name: "#247", ptr: Ptr(stopwatch::StopWatch_MarkFrameStart as *const ()) },
     Export { name: "#249", ptr: Ptr(stopwatch::StopWatch_MarkJavaStop as *const ()) },
     Export { name: "#250", ptr: Ptr(wine_alloc::GetPerfTime as *const ()) },
     Export { name: "#252", ptr: Ptr(stopwatch::StopWatch_SetMsgLastLocation as *const ()) },
     Export { name: "#257", ptr: Ptr(ui::SHCreateWorkerWindowA as *const ()) },
+    Export { name: "#258", ptr: Ptr(pool75::SHRegisterWaitForSingleObject as *const ()) },
+    Export { name: "#259", ptr: Ptr(pool75::SHUnregisterWait as *const ()) },
     Export { name: "#260", ptr: Ptr(wine_alloc::SHQueueUserWorkItem as *const ()) },
     Export { name: "#261", ptr: Ptr(wine_alloc::SHCreateTimerQueue as *const ()) },
     Export { name: "#262", ptr: Ptr(wine_alloc::SHDeleteTimerQueue as *const ()) },
@@ -930,6 +989,9 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
     Export { name: "#267", ptr: Ptr(wine_com::SHWeakQueryInterface as *const ()) },
     Export { name: "#268", ptr: Ptr(wine_com::SHWeakReleaseInterface as *const ()) },
     Export { name: "#271", ptr: Ptr(super::shell32::SHGetRestriction as *const ()) },
+    Export { name: "#273", ptr: Ptr(pool75::SHTerminateThreadPool as *const ()) },
+    Export { name: "#274", ptr: Ptr(hot71::RegisterGlobalHotkeyW as *const ()) },
+    Export { name: "#275", ptr: Ptr(hot71::RegisterGlobalHotkeyA as *const ()) },
     Export { name: "#277", ptr: Ptr(wine_msgbox::SHDialogBox as *const ()) },
     Export { name: "#278", ptr: Ptr(ui::SHCreateWorkerWindowW as *const ()) },
     Export { name: "#279", ptr: Ptr(wine_com::SHInvokeDefaultCommand as *const ()) },
@@ -941,10 +1003,13 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
     Export { name: "#286", ptr: Ptr(wine_com::IUnknown_CPContainerInvokeParam as *const ()) },
     Export { name: "#287", ptr: Ptr(wine_com::IUnknown_CPContainerOnChanged as *const ()) },
     Export { name: "#289", ptr: Ptr(super::winmm::PlaySoundW as *const ()) },
+    Export { name: "#290", ptr: Ptr(hot71::SHMirrorIcon as *const ()) },
     Export { name: "#291", ptr: Ptr(wine_msgbox::SHMessageBoxCheckExA as *const ()) },
     Export { name: "#292", ptr: Ptr(wine_msgbox::SHMessageBoxCheckExW as *const ()) },
     Export { name: "#294", ptr: Ptr(system::SHGetIniStringW as *const ()) },
     Export { name: "#295", ptr: Ptr(crate::kernel32::profile::WritePrivateProfileStringW as *const ()) },
+    Export { name: "#296", ptr: Ptr(links75::CreateURLFileContentsW as *const ()) },
+    Export { name: "#297", ptr: Ptr(links75::CreateURLFileContentsA as *const ()) },
     Export { name: "#304", ptr: Ptr(super::gdi32::CreateMetaFileW as *const ()) },
     Export { name: "#308", ptr: Ptr(crate::kernel32::memory::IsBadStringPtrW as *const ()) },
     Export { name: "#313", ptr: Ptr(SHGetFileInfoWrapW as *const ()) },
@@ -986,15 +1051,24 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
     Export { name: "#371", ptr: Ptr(crate::user32::dde::DdeInitializeW as *const ()) },
     Export { name: "#372", ptr: Ptr(crate::user32::dde::DdeCreateStringHandleW as *const ()) },
     Export { name: "#373", ptr: Ptr(crate::user32::dde::DdeQueryStringW as *const ()) },
+    Export { name: "#374", ptr: Ptr(links75::SHCheckDiskForMediaA as *const ()) },
+    Export { name: "#375", ptr: Ptr(links75::SHCheckDiskForMediaW as *const ()) },
     Export { name: "#379", ptr: Ptr(super::shell32::Shell_GetCachedImageIndexW as *const ()) },
     Export { name: "#380", ptr: Ptr(super::shell32::Shell_GetCachedImageIndexA as *const ()) },
     Export { name: "#381", ptr: Ptr(assoc::verbs::AssocCopyVerbs as *const ()) },
     Export { name: "#382", ptr: Ptr(ui::ZoneComputePaneSize as *const ()) },
     Export { name: "#384", ptr: Ptr(wine_msgbox::SHRestrictedMessageBox as *const ()) },
+    Export { name: "#385", ptr: Ptr(hot71::SHLoadRawAccelerators as *const ()) },
+    Export { name: "#386", ptr: Ptr(hot71::SHQueryRawAccelerator as *const ()) },
+    Export { name: "#387", ptr: Ptr(hot71::SHQueryRawAcceleratorMsg as *const ()) },
     Export { name: "#389", ptr: Ptr(super::comdlg32::GetSaveFileNameW as *const ()) },
     Export { name: "#390", ptr: Ptr(super::mpr::WNetRestoreConnectionW as *const ()) },
     Export { name: "#391", ptr: Ptr(super::mpr::WNetGetLastErrorW as *const ()) },
     Export { name: "#394", ptr: Ptr(super::shell32::SHChangeNotify as *const ()) },
+    Export { name: "#395", ptr: Ptr(shell_raw::MLWinHelpA as *const ()) },
+    Export { name: "#396", ptr: Ptr(ord102::MLHtmlHelpA as *const ()) },
+    Export { name: "#398", ptr: Ptr(ord102::MLHtmlHelpW as *const ()) },
+    Export { name: "#397", ptr: Ptr(shell_raw::MLWinHelpW as *const ()) },
     Export { name: "#401", ptr: Ptr(super::comdlg32::PageSetupDlgW as *const ()) },
     Export { name: "#402", ptr: Ptr(super::comdlg32::PrintDlgW as *const ()) },
     Export { name: "#403", ptr: Ptr(super::comdlg32::GetOpenFileNameW as *const ()) },
@@ -1005,7 +1079,13 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
     Export { name: "#413", ptr: Ptr(wine_strings::SHGetMachineInfo as *const ()) },
     Export { name: "#416", ptr: Ptr(ui::SHWinHelpOnDemandW as *const ()) },
     Export { name: "#417", ptr: Ptr(ui::SHWinHelpOnDemandA as *const ()) },
+    Export { name: "#411", ptr: Ptr(links75::AssocMakeFileExtsToApplicationW as *const ()) },
+    Export { name: "#414", ptr: Ptr(ord102::SHHtmlHelpOnDemandW as *const ()) },
+    Export { name: "#415", ptr: Ptr(ord102::SHHtmlHelpOnDemandA as *const ()) },
+    Export { name: "#488", ptr: Ptr(ord102::SHConvertGraphicsFile as *const ()) },
+    Export { name: "#412", ptr: Ptr(links75::AssocMakeFileExtsToApplicationA as *const ()) },
     Export { name: "#419", ptr: Ptr(ui::SHFlushSFCacheWrap as *const ()) },
+    Export { name: "#421", ptr: Ptr(links75::SHLoadPersistedDataObject as *const ()) },
     Export { name: "#422", ptr: Ptr(wine_alloc::SHGlobalCounterCreateNamedA as *const ()) },
     Export { name: "#423", ptr: Ptr(wine_alloc::SHGlobalCounterCreateNamedW as *const ()) },
     Export { name: "#424", ptr: Ptr(wine_alloc::SHGlobalCounterDecrement as *const ()) },
@@ -1031,6 +1111,7 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
     Export { name: "#466", ptr: Ptr(legacy::PathUnExpandEnvStringsForUserW as *const ()) },
     Export { name: "#468", ptr: Ptr(client::RunIndirectRegCommand as *const ()) },
     Export { name: "#469", ptr: Ptr(client::RunRegCommand as *const ()) },
+    Export { name: "#470", ptr: Ptr(links75::IUnknown_ProfferServiceOld as *const ()) },
     Export { name: "#471", ptr: Ptr(wine_reg_bag::SHCreatePropertyBagOnRegKey as *const ()) },
     Export { name: "#472", ptr: Ptr(property::SHCreatePropertyBagOnProfileSection as *const ()) },
     Export { name: "#473", ptr: Ptr(property::SHGetIniStringUTF7W as *const ()) },
@@ -1093,6 +1174,7 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
     Export { name: "#545", ptr: Ptr(context::SHForwardContextMenuMsg as *const ()) },
     Export { name: "#548", ptr: Ptr(wine_palette::SHAreIconsEqual as *const ()) },
     Export { name: "#549", ptr: Ptr(super::ole32::CoCreateInstance as *const ()) },
+    Export { name: "#550", ptr: Ptr(links75::GetTemplateInfoFromHandle as *const ()) },
     Export { name: "#551", ptr: Ptr(folder::IShellFolder_CompareIDs as *const ()) },
     Export { name: "IsInternetESCEnabled", ptr: Ptr(super::urlmon::IsInternetESCEnabledLocal as *const ()) },
     Export { name: "MLFreeLibrary", ptr: Ptr(system::MLFreeLibrary as *const ()) },

@@ -70,6 +70,8 @@ pub use frame::{
 // @exports D3DXFrameAppendChild D3DXFrameCalculateBoundingSphere D3DXFrameDestroy
 // @exports D3DXFrameFind D3DXFrameNumNamedMatrices D3DXFrameRegisterNamedMatrices
 pub(crate) mod image;
+mod compressed_animation;
+use compressed_animation::create_compressed;
 mod keyframes;
 use keyframes::create_keyframes;
 mod prt;
@@ -927,6 +929,7 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
     crate::Export { name: "D3DXCreateTextA", ptr: crate::Ptr(crate::bridge_entry!(d3dx_create_text_a_impl)) },
     crate::Export { name: "D3DXCreateTextW", ptr: crate::Ptr(crate::bridge_entry!(d3dx_create_text_w_impl)) },
     crate::Export { name: "D3DXCreateTorus", ptr: crate::Ptr(crate::bridge_entry!(d3dx_create_torus_impl)) },
+    crate::Export { name: "D3DXCreateCompressedAnimationSet", ptr: crate::Ptr(crate::bridge_entry!(create_compressed)) },
     crate::Export { name: "D3DXCreateKeyframedAnimationSet", ptr: crate::Ptr(crate::bridge_entry!(create_keyframes)) },
     crate::Export { name: "D3DXColorAdjustContrast", ptr: crate::Ptr(crate::bridge_entry!(d3dx_color_adjust_contrast_impl)) },
     crate::Export { name: "D3DXColorAdjustSaturation", ptr: crate::Ptr(crate::bridge_entry!(d3dx_color_adjust_saturation_impl)) },
@@ -2792,6 +2795,7 @@ mod tests {
             "D3DXCreateVolumeTexture",
             "D3DXCreatePRTBuffer",
             "D3DXCreatePRTBufferTex",
+            "D3DXCreateCompressedAnimationSet",
             "D3DXCreateKeyframedAnimationSet",
             "D3DXIntersect",
             "D3DXIntersectSubset",

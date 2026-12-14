@@ -527,7 +527,7 @@ int main(void) {
     HANDLE pid = (HANDLE)(ULONG_PTR)GetCurrentProcessId();
     HANDLE tid = (HANDLE)(ULONG_PTR)GetCurrentThreadId();
     CHECK(pQueryPdi((HANDLE)((ULONG_PTR)pid ^ 1), 0x20u, dbg) == (NTSTATUS)0xC000000B);
-    CHECK(pQueryPdi(pid, 0x02u, dbg) == (NTSTATUS)0xC00000BB);
+    CHECK(pQueryPdi(pid, 0x03u, dbg) == (NTSTATUS)0xC00000BB);
     CHECK(pQueryPdi(pid, 0x08u, dbg) == (NTSTATUS)0xC00000BB);
 
     CRITICAL_SECTION dbg_cs;

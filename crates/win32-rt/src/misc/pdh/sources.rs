@@ -13,7 +13,7 @@ use std::sync::{Arc, Condvar};
 use std::time::Duration;
 
 pub(super) const FILE_NOT_FOUND: i32 = 0xc000_0bd1u32 as i32;
-const FILE_ALREADY_EXISTS: i32 = 0xc000_0bd2u32 as i32;
+pub(super) const FILE_ALREADY_EXISTS: i32 = 0xc000_0bd2u32 as i32;
 const BAD_HEADER: i32 = 0xc000_0bd0u32 as i32;
 const UNKNOWN_FORMAT: i32 = 0xc000_0bd6u32 as i32;
 pub(super) const INVALID_SOURCE: i32 = 0xc000_0bddu32 as i32;
@@ -21,10 +21,10 @@ const CREATE_FAILED: i32 = 0xc000_0bc9u32 as i32;
 const OPEN_FAILED: i32 = 0xc000_0bcau32 as i32;
 const NO_MORE_DATA: i32 = 0xc000_0bccu32 as i32;
 const ENTRY_NOT_IN_LOG_FILE: i32 = 0xc000_0bcdu32 as i32;
-const ACCESS_DENIED: i32 = 0xc000_0bdbu32 as i32;
-const LOG_FILE_TOO_SMALL: i32 = 0xc000_0bdcu32 as i32;
-const UNMATCHED_APPEND_COUNTER: i32 = 0xc000_0bfcu32 as i32;
-const BAD_DATA: i32 = 0xc000_0bc6u32 as i32;
+pub(super) const ACCESS_DENIED: i32 = 0xc000_0bdbu32 as i32;
+pub(super) const LOG_FILE_TOO_SMALL: i32 = 0xc000_0bdcu32 as i32;
+pub(super) const UNMATCHED_APPEND_COUNTER: i32 = 0xc000_0bfcu32 as i32;
+pub(super) const BAD_DATA: i32 = 0xc000_0bc6u32 as i32;
 const MAX_TEXT: usize = 16 * 1024 * 1024;
 
 const PDH_LOG_READ_ACCESS: u32 = 0x0001_0000;
@@ -213,10 +213,19 @@ pub unsafe extern "win64" fn PdhCollectQueryDataEx(
     ERROR_SUCCESS
 }
 
-struct Row {
+pub(super) struct Row {
     stamp: u64,
     values: Vec<Option<f64>>,
     raw_line: String,
+}
+impl Row {
+    pub(super) fn new(stamp: u64, values: Vec<Option<f64>>, raw_line: String) -> Self {
+        Self {
+            stamp,
+            values,
+            raw_line,
+        }
+    }
 }
 pub(super) struct Log {
     size: u64,
@@ -224,6 +233,7 @@ pub(super) struct Log {
     has_user_string: bool,
     names: Vec<String>,
     rows: Vec<Row>,
+    sql_meta: Option<sql::SqlLogMeta>,
 }
 pub(super) struct WriteLog {
     file: std::fs::File,
@@ -240,6 +250,7 @@ pub(super) enum Source {
     Live,
     Text(Arc<Log>),
     Write(Arc<Mutex<WriteLog>>),
+    SqlWrite(Arc<Mutex<sql::SqlWriteLog>>),
 }
 
 fn fields(line: &str, separator: char) -> Result<Vec<String>, i32> {
@@ -304,9 +315,12 @@ fn timestamp(text: &str, minutes: i32) -> Option<u64> {
 }
 
 impl Log {
-    fn read(name: &str) -> Result<Self, i32> {
+    pub(super) fn read(name: &str) -> Result<Self, i32> {
         if name.is_empty() {
             return Err(PDH_INVALID_ARGUMENT);
+        }
+        if sql::is_sql_spec(name) {
+            return sql::read_sql_log(name);
         }
         let data = crate::advapi32::guest_log_input(name, MAX_TEXT).map_err(|code| match code {
             2 | 3 => FILE_NOT_FOUND,
@@ -314,6 +328,26 @@ impl Log {
             _ => OPEN_FAILED,
         })?;
         Self::parse(&data)
+    }
+
+    pub(super) fn from_sql(
+        size: u64,
+        names: Vec<String>,
+        rows: Vec<Row>,
+        meta: sql::SqlLogMeta,
+    ) -> Self {
+        Self {
+            size,
+            kind: sql::PDH_LOG_TYPE_SQL,
+            has_user_string: false,
+            names,
+            rows,
+            sql_meta: Some(meta),
+        }
+    }
+
+    pub(super) fn sql_meta(&self) -> Option<&sql::SqlLogMeta> {
+        self.sql_meta.as_ref()
     }
 
     fn parse(data: &[u8]) -> Result<Self, i32> {
@@ -403,6 +437,7 @@ impl Log {
             has_user_string,
             names,
             rows,
+            sql_meta: None,
         })
     }
 
@@ -436,7 +471,7 @@ impl Source {
         match self {
             Self::Live => Ok(None),
             Self::Text(log) => log.column(path).map(Some).ok_or(PDH_CSTATUS_NO_COUNTER),
-            Self::Write(_) => Err(INVALID_SOURCE),
+            Self::Write(_) | Self::SqlWrite(_) => Err(INVALID_SOURCE),
         }
     }
     pub(super) fn named(name: *const u8, wide: bool) -> Result<Self, i32> {
@@ -473,7 +508,7 @@ impl Source {
         let until = match &self {
             Self::Live => 0,
             Self::Text(log) => log.rows.len(),
-            Self::Write(_) => {
+            Self::Write(_) | Self::SqlWrite(_) => {
                 query.write_unaligned(0);
                 return INVALID_SOURCE;
             }
@@ -483,6 +518,7 @@ impl Source {
             q,
             QueryState {
                 user_data,
+                relogging: false,
                 counters: Vec::new(),
                 source: self,
                 timer: None,
@@ -543,6 +579,14 @@ pub unsafe extern "win64" fn PdhCloseLog(handle: usize, flags: u32) -> i32 {
                 None
             }
         }
+        Source::SqlWrite(writer) => {
+            let guard = writer.lock().unwrap();
+            if flags & 1 != 0 {
+                Some(guard.query_id())
+            } else {
+                None
+            }
+        }
         _ => None,
     };
     if let Some(qid) = close_query {
@@ -563,6 +607,10 @@ pub unsafe extern "win64" fn PdhGetLogFileSize(handle: usize, size: *mut i64) ->
             size.write_unaligned(writer.lock().unwrap().size as i64);
             ERROR_SUCCESS
         }
+        Ok(Source::SqlWrite(writer)) => {
+            size.write_unaligned(writer.lock().unwrap().record_count() as i64);
+            ERROR_SUCCESS
+        }
         Ok(Source::Live) => INVALID_SOURCE,
         Err(e) => e,
     }
@@ -576,7 +624,7 @@ unsafe fn file_type(name: *const u8, wide: bool, kind: *mut u32) -> i32 {
             kind.write_unaligned(log.kind);
             ERROR_SUCCESS
         }
-        Ok(Source::Live | Source::Write(_)) => INVALID_SOURCE,
+        Ok(Source::Live | Source::Write(_) | Source::SqlWrite(_)) => INVALID_SOURCE,
         Err(e) => e,
     }
 }
@@ -852,6 +900,16 @@ unsafe fn open_log(
             Ok(())
         }
         PDH_LOG_WRITE_ACCESS | PDH_LOG_UPDATE_ACCESS => {
+            if declared == sql::PDH_LOG_TYPE_SQL
+                || (declared == 0 && sql::is_sql_spec(&path_str))
+            {
+                let writer = sql::SqlWriteLog::open(
+                    &path_str, access, create, opts, query, max_size,
+                )?;
+                Source::SqlWrite(Arc::new(Mutex::new(writer))).publish(output)?;
+                kind.write_unaligned(sql::PDH_LOG_TYPE_SQL);
+                return Ok(());
+            }
             let (writer, ty) = open_write_log(
                 &path_str,
                 access,
@@ -900,6 +958,17 @@ pub unsafe extern "win64" fn PdhOpenLogW(
         handle,
     ))
 }
+pub unsafe extern "win64" fn PdhVbOpenLog(
+    name: LPCSTR,
+    flags: u32,
+    kind: *mut u32,
+    query: usize,
+    max_size: u32,
+    caption: LPCSTR,
+    handle: *mut usize,
+) -> i32 {
+    PdhOpenLogA(name, flags, kind, query, max_size, caption, handle)
+}
 
 unsafe fn update_log(handle: usize, user_string: *const u8, wide: bool) -> Result<(), i32> {
     if handle == 0 {
@@ -914,10 +983,43 @@ unsafe fn update_log(handle: usize, user_string: *const u8, wide: bool) -> Resul
     } else {
         None
     };
-    let writer = match Source::lookup(handle)? {
+    let src = Source::lookup(handle)?;
+    if let Source::SqlWrite(sql_writer) = src {
+        if user_text.is_some() {
+            return Err(PDH_INVALID_ARGUMENT);
+        }
+        let query_id = sql_writer.lock().unwrap().query_id();
+        // Collect under `state()` before locking `sql_writer` to keep lock ordering acyclic.
+        let (stamp, samples) = {
+            let mut st = state().lock().unwrap();
+            let stamp = collect_locked(&mut st, query_id)?;
+            let computer = crate::config::app_config().computer_name;
+            let ids = st
+                .queries
+                .get(&query_id)
+                .ok_or(PDH_INVALID_HANDLE)?
+                .counters
+                .clone();
+            let mut cols = Vec::with_capacity(ids.len());
+            for cid in ids {
+                if let Some(c) = st.counters.get(&cid) {
+                    let full = if c.path.starts_with(r"\\") {
+                        c.path.clone()
+                    } else {
+                        format!(r"\\{computer}{}", c.path)
+                    };
+                    cols.push((full, c.kind.perf_type(), c.last_value));
+                }
+            }
+            (stamp, cols)
+        };
+        return sql_writer.lock().unwrap().write_sample(stamp, &samples);
+    }
+    let writer = match src {
         Source::Write(writer) => writer,
         Source::Live => return Err(LIVE),
         Source::Text(_) => return Err(ACCESS_DENIED),
+        Source::SqlWrite(_) => unreachable!(),
     };
     let (query_id, user_string_enabled) = {
         let guard = writer.lock().unwrap();
@@ -1032,6 +1134,7 @@ pub unsafe extern "win64" fn PdhUpdateLogFileCatalog(handle: usize) -> i32 {
                 ERROR_SUCCESS
             }
         }
+        Ok(Source::SqlWrite(_)) => ERROR_SUCCESS,
         Ok(Source::Text(_)) => ACCESS_DENIED,
         Ok(Source::Live) => LIVE,
         Err(e) => e,
@@ -1053,7 +1156,7 @@ pub unsafe extern "win64" fn PdhReadRawLogRecord(
     let log = match Source::lookup(handle) {
         Ok(Source::Text(log)) => log,
         Ok(Source::Live) => return LIVE,
-        Ok(Source::Write(_)) => return ACCESS_DENIED,
+        Ok(Source::Write(_) | Source::SqlWrite(_)) => return ACCESS_DENIED,
         Err(e) => return e,
     };
     let Some(max_stamp) = log.rows.iter().map(|r| r.stamp).max() else {
@@ -1111,7 +1214,7 @@ unsafe fn range(
     let log = match source? {
         Source::Text(log) => log,
         Source::Live => return Err(LIVE),
-        Source::Write(_) => return Err(INVALID_SOURCE),
+        Source::Write(_) | Source::SqlWrite(_) => return Err(INVALID_SOURCE),
     };
     if !out(count as usize, 4) || !out(size as usize, 4) {
         return Err(PDH_INVALID_ARGUMENT);
@@ -1167,7 +1270,7 @@ pub unsafe extern "win64" fn PdhSetQueryTimeRange(query: usize, info: *const u8)
     let log = match &q.source {
         Source::Text(log) => log,
         Source::Live => return LIVE,
-        Source::Write(_) => return INVALID_SOURCE,
+        Source::Write(_) | Source::SqlWrite(_) => return INVALID_SOURCE,
     };
     if info.is_null() || memory::inaccessible(info as usize, 24, false).is_some() {
         return PDH_INVALID_ARGUMENT;
@@ -1177,9 +1280,15 @@ pub unsafe extern "win64" fn PdhSetQueryTimeRange(query: usize, info: *const u8)
     if start >= end {
         return PDH_INVALID_ARGUMENT;
     }
-    q.cursor = log.rows.partition_point(|r| r.stamp < start);
-    q.until = log.rows.partition_point(|r| r.stamp <= end);
+    (q.cursor, q.until) = log.sample_range(start, end);
     ERROR_SUCCESS
+}
+
+impl Log {
+    pub(super) fn sample_range(&self, start: u64, end: u64) -> (usize, usize) {
+        (self.rows.partition_point(|r| r.stamp < start),
+         self.rows.partition_point(|r| r.stamp <= end))
+    }
 }
 
 pub(super) fn collect(st: &mut PdhState, id: usize) -> Result<u64, i32> {

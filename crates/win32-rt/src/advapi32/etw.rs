@@ -162,6 +162,7 @@ struct Session {
     maximum: u32,
     flush: u32,
     lost: u32,
+    rt_buffers_lost: u32,
     written: u32,
     enabled: BTreeMap<Guid, Subscription>,
     groups: BTreeMap<Guid, Subscription>,
@@ -183,6 +184,8 @@ impl Session {
 
 struct Consumer {
     session: u64,
+    events_lost: u32,
+    buffers_lost: u32,
     id: u16,
     mode: u32,
     qpc: bool,
@@ -594,6 +597,9 @@ impl State {
             };
             if message_bytes + 72 > limit {
                 session.lost = session.lost.saturating_add(1);
+                for c in self.consumers.values_mut().filter(|c| c.session == *handle && !c.closing) {
+                    c.events_lost = session.lost;
+                }
                 result = ERROR_MORE_DATA;
                 continue;
             }
@@ -613,6 +619,11 @@ impl State {
             }
             if full {
                 session.lost = session.lost.saturating_add(1);
+                session.rt_buffers_lost = session.rt_buffers_lost.saturating_add(1);
+                for c in self.consumers.values_mut().filter(|c| c.session == *handle && !c.closing) {
+                    c.events_lost = session.lost;
+                    c.buffers_lost = session.rt_buffers_lost;
+                }
                 result = 8; // ERROR_NOT_ENOUGH_MEMORY
             } else {
                 // A completed record forms a ready buffer in the local queue.
@@ -1029,7 +1040,7 @@ impl Slots {
         write(data, 84, reserved - buffered);
         write(data, 88, session.lost);
         write(data, 92, session.written);
-        write(data, 100, session.lost);
+        write(data, 100, session.rt_buffers_lost);
         if self.logger != 0 {
             ptr::copy_nonoverlapping(text.as_ptr(), data.add(self.logger), text.len());
         }
@@ -1108,6 +1119,7 @@ unsafe fn start(handle: *mut u64, name: *const u8, data: *mut u8, wide: bool) ->
         maximum,
         flush: read::<u32>(data, 68).max(1),
         lost: 0,
+        rt_buffers_lost: 0,
         written: 0,
         enabled: BTreeMap::new(),
         groups: BTreeMap::new(),
@@ -1783,12 +1795,14 @@ unsafe fn open(data: *mut u8, wide: bool) -> Result<u64, u32> {
     write(header, 48, session.lost);
     write(header, 264, session.start);
     write(header, 272, session.clock);
-    write(header, 276, session.lost);
+    write(header, 276, session.rt_buffers_lost);
     write(local, 408, session.buffer_kb * 1024);
     write(local, 416, session.lost);
     ptr::copy_nonoverlapping(local.add(16), data.add(16), 432);
     let consumer = Consumer {
         session: handle,
+        events_lost: session.lost,
+        buffers_lost: session.rt_buffers_lost,
         id: session.logger,
         mode,
         qpc: session.clock == 1,
@@ -1804,6 +1818,16 @@ unsafe fn open(data: *mut u8, wide: bool) -> Result<u64, u32> {
     let id = t.handle();
     t.consumers.insert(id, consumer);
     Ok(id)
+}
+
+// Keep the final counters on the reader: it can outlive a stopped session.
+pub(crate) fn query_realtime_consumer(handle: u64) -> Result<(u32, u32), u32> {
+    let t = state();
+    let c = t.consumers.get(&handle).ok_or(ERROR_INVALID_HANDLE)?;
+    if c.closing || c.mode & TRACE_REALTIME == 0 {
+        return Err(ERROR_INVALID_HANDLE);
+    }
+    Ok((c.events_lost, c.buffers_lost))
 }
 
 pub unsafe extern "win64" fn OpenTraceW(data: *mut u8) -> u64 {

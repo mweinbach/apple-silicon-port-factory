@@ -83,7 +83,8 @@ unsafe fn set_hit_cursor(hwnd: usize, target: WPARAM, packed: LPARAM) -> LRESULT
         if cursor == 0 {
             return 0;
         }
-        super::cursor::set_cursor(cursor);
+        let dpi = window::GetDpiForWindow(w.hwnd as _);
+        super::cursor::set_cursor(super::cursor::dpi_cursor_for(cursor, dpi).unwrap_or(cursor));
         return 1;
     }
     let id = match hit {
@@ -134,6 +135,18 @@ pub unsafe fn def_window_proc(hwnd: usize, msg: u32, wparam: WPARAM, lparam: LPA
                 && window::get(hwnd).is_some_and(|w| w.tid == crate::teb::thread_id())
             {
                 super::input::ReleaseCapture();
+            }
+            0
+        }
+        0x0301 => { // WM_COPY (WFMSGBOX message-box text copy)
+            if let Some(w) = window::get(hwnd) {
+                let text_opt = {
+                    let d = w.data();
+                    d.is_msgbox.then(|| String::from_utf16_lossy(&d.text))
+                };
+                if let Some(text) = text_opt {
+                    super::misc::clipboard_set_text(&text);
+                }
             }
             0
         }

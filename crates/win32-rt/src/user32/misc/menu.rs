@@ -15,6 +15,18 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 pub(super) mod bar;
 pub(super) mod tracking;
 
+static PER_MONITOR_MENU_SCALING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn enable_per_monitor_menu_scaling() -> BOOL {
+    PER_MONITOR_MENU_SCALING.store(true, Ordering::Release);
+    TRUE
+}
+
+pub(super) fn per_monitor_menu_scaling_enabled() -> bool {
+    PER_MONITOR_MENU_SCALING.load(Ordering::Acquire)
+}
+
 const INVALID_MENU_HANDLE: u32 = 1401;
 const MENU_ITEM_NOT_FOUND: u32 = 1456;
 const BY_POSITION: u32 = 0x400;

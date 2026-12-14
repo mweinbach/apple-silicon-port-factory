@@ -379,53 +379,8 @@ pub unsafe extern "win64" fn NetStatisticsGet(
     netapi32::NetStatisticsGet(server, service, level, options, bufptr)
 }
 
-pub unsafe extern "win64" fn NetServerTransportEnum(
-    _servername: LPCWSTR,
-    level: DWORD,
-    bufptr: *mut *mut u8,
-    _prefmaxlen: DWORD,
-    entriesread: *mut DWORD,
-    totalentries: *mut DWORD,
-    _resume_handle: *mut DWORD,
-) -> DWORD {
-    if !bufptr.is_null() {
-        std::ptr::write_unaligned(bufptr, std::ptr::null_mut());
-    }
-    if !entriesread.is_null() {
-        std::ptr::write_unaligned(entriesread, 0);
-    }
-    if !totalentries.is_null() {
-        std::ptr::write_unaligned(totalentries, 0);
-    }
-    if bufptr.is_null() || entriesread.is_null() || totalentries.is_null() {
-        return ERROR_INVALID_PARAMETER;
-    }
-    if !matches!(level, 0 | 1) {
-        return ERROR_INVALID_LEVEL;
-    }
-    netapi32::NERR_SUCCESS
-}
-
-pub unsafe extern "win64" fn NetServerComputerNameAdd(
-    _server_name: LPCWSTR,
-    _emulated_domain_name: LPCWSTR,
-    emulated_server_name: LPCWSTR,
-) -> DWORD {
-    if emulated_server_name.is_null() {
-        return ERROR_INVALID_PARAMETER;
-    }
-    ERROR_NOT_SUPPORTED
-}
-
-pub unsafe extern "win64" fn NetServerComputerNameDel(
-    _server_name: LPCWSTR,
-    emulated_server_name: LPCWSTR,
-) -> DWORD {
-    if emulated_server_name.is_null() {
-        return ERROR_INVALID_PARAMETER;
-    }
-    ERROR_NOT_SUPPORTED
-}
+// @exports NetServerComputerNameAdd NetServerComputerNameDel NetServerTransportEnum
+pub use netapi32::{NetServerComputerNameAdd, NetServerComputerNameDel, NetServerTransportEnum};
 
 #[cfg(test)]
 mod tests {

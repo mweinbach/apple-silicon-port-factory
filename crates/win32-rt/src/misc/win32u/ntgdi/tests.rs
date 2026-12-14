@@ -4,7 +4,8 @@ use crate::misc::gdi32::{self, POINT, SIZE, XFORM};
 use crate::misc::win32u::{
     NtGdiCLIPOBJ_ppoGetPath, NtGdiDestroyPhysicalMonitor, NtGdiEngCreateBitmap, NtGdiEngCreateClip,
     NtGdiEngDeleteClip, NtGdiEngDeletePath, NtGdiEngDeleteSurface, NtGdiEngLockSurface,
-    NtGdiEngUnlockSurface,
+    NtGdiEngUnlockSurface, NtGdiPATHOBJ_bEnum, NtGdiPATHOBJ_vEnumStart, NtGdiPATHOBJ_vGetBounds,
+    UniversalFontId,
 };
 use crate::types::{err, FALSE, HANDLE, TRUE};
 use std::ptr::{null, null_mut};
@@ -544,5 +545,540 @@ fn ddi_brushobj_xlate_glyphset_gradient_plgblt_cliplines_and_strobj() {
         assert_eq!(adv[0], 8i64 << 28);
         assert_eq!(adv[2], 8i64 << 28);
         assert_eq!(adv[4], 8i64 << 28);
+    }
+}
+
+#[test]
+fn fontobj_and_xformobj_query_real_sfnt_metrics_cmap_and_apply_transforms() {
+    unsafe {
+        let dc = gdi32::CreateCompatibleDC(0);
+        assert_ne!(dc, 0);
+        let face: Vec<u16> = "Arial\0".encode_utf16().collect();
+        let font = gdi32::CreateFontW(-24, 0, 0, 0, 400, 0, 0, 0, 0, 0, 0, 0, 0, face.as_ptr());
+        assert_ne!(font, 0);
+        let prev = gdi32::SelectObject(dc, font);
+        assert_ne!(prev, 0);
+
+        let mut real_info = [24u32, 0, 0, 0, 0, 0];
+        assert_eq!(gdi32::GetFontRealizationInfo(dc, real_info.as_mut_ptr()), TRUE);
+        let inst_id = real_info[3] as usize;
+        assert_ne!(inst_id, 0);
+
+        // Build Win64 FONTOBJ (64 bytes) with iFile = inst_id, 96x96 DPI, 18pt style size.
+        let mut fo = [0u8; 64];
+        fo[24..32].copy_from_slice(&inst_id.to_le_bytes()); // iFile
+        fo[32..36].copy_from_slice(&96i32.to_le_bytes());   // sizLogResPpi.cx
+        fo[36..40].copy_from_slice(&96i32.to_le_bytes());   // sizLogResPpi.cy
+        fo[40..44].copy_from_slice(&18u32.to_le_bytes());   // ulStyleSize
+
+        // 1. NtGdiFONTOBJ_pvTrueTypeFontFile returns raw SFNT/TTC bytes.
+        let mut cj_file = 0u32;
+        let raw_ptr = NtGdiFONTOBJ_pvTrueTypeFontFile(fo.as_ptr(), &mut cj_file);
+        assert!(!raw_ptr.is_null());
+        assert!(cj_file >= 128);
+        let magic = std::slice::from_raw_parts(raw_ptr.cast::<u8>(), 4);
+        assert!(
+            magic == b"\x00\x01\x00\x00"
+                || magic == b"OTTO"
+                || magic == b"ttcf"
+                || magic == b"true"
+        );
+        assert!(NtGdiFONTOBJ_pvTrueTypeFontFile(fo.as_ptr(), null_mut()).is_null());
+
+        // 2. NtGdiFONTOBJ_cGetAllGlyphHandles matches FONTINFO.cGlyphsSupported.
+        let total_glyphs = NtGdiFONTOBJ_cGetAllGlyphHandles(fo.as_ptr(), null_mut());
+        assert!(total_glyphs >= 64);
+        let mut handles = vec![u32::MAX; total_glyphs as usize];
+        assert_eq!(
+            NtGdiFONTOBJ_cGetAllGlyphHandles(fo.as_ptr(), handles.as_mut_ptr()),
+            total_glyphs
+        );
+        assert_eq!(handles[0], 0);
+        assert_eq!(handles[1], 1);
+        assert_eq!(handles[total_glyphs as usize - 1], total_glyphs - 1);
+
+        // 3. NtGdiFONTOBJ_vGetInfo writes real FONTINFO (including partial/unaligned).
+        let mut fi_raw = [0xabu8; 32];
+        let fi_ptr = fi_raw.as_mut_ptr().add(1);
+        NtGdiFONTOBJ_vGetInfo(fo.as_ptr(), 28, fi_ptr);
+        let fi = fi_ptr.cast::<FontInfo>().read_unaligned();
+        assert_eq!(fi.cj_this, 28);
+        assert_eq!(fi.fl_caps, 2); // FO_OUTLINE_CAPABLE
+        assert_eq!(fi.c_glyphs_supported, total_glyphs);
+        assert!(fi.cj_max_glyph1 >= 16);
+        assert!(fi.cj_max_glyph4 >= fi.cj_max_glyph1);
+        assert!(fi.cj_max_glyph8 >= fi.cj_max_glyph4);
+        assert!(fi.cj_max_glyph32 >= fi.cj_max_glyph8);
+        assert_eq!(fi_raw[0], 0xab);
+        assert_eq!(fi_raw[29], 0xab);
+
+        // 4. NtGdiFONTOBJ_pfdg maps real BMP Unicode 'A' (0x0041) to a valid glyph index.
+        let pfdg = NtGdiFONTOBJ_pfdg(fo.as_ptr());
+        assert!(!pfdg.is_null());
+        let cj_this = pfdg.cast::<u32>().read_unaligned();
+        let c_supported = pfdg.add(8).cast::<u32>().read_unaligned();
+        let c_runs = pfdg.add(12).cast::<u32>().read_unaligned();
+        assert!(cj_this >= 16 + c_runs * 16 + c_supported * 4);
+        assert!(c_runs >= 1 && c_supported >= 26);
+        let mut found_a = None;
+        for r in 0..c_runs as usize {
+            let run = pfdg.add(16 + r * 16);
+            let wc_low = run.cast::<u16>().read_unaligned();
+            let count = run.add(2).cast::<u16>().read_unaligned();
+            let phg = run.add(8).cast::<usize>().read_unaligned() as *const u32;
+            assert!(!phg.is_null());
+            if (wc_low..wc_low.saturating_add(count)).contains(&0x0041) {
+                found_a = Some(phg.add((0x0041 - wc_low) as usize).read_unaligned());
+                break;
+            }
+        }
+        let gid_a = found_a.expect("BMP cmap must map U+0041");
+        assert!(gid_a > 0 && gid_a < total_glyphs);
+
+        // 5. NtGdiFONTOBJ_pxoGetXform + NtGdiXFORMOBJ_iGetXform + NtGdiXFORMOBJ_bApplyXform.
+        let pxo = NtGdiFONTOBJ_pxoGetXform(fo.as_ptr());
+        assert!(!pxo.is_null());
+        assert_eq!(NtGdiFONTOBJ_pxoGetXform(fo.as_ptr()), pxo);
+        let mut xf_buf = [0u8; 26];
+        let xf_ptr = xf_buf.as_mut_ptr().add(1).cast::<XFormL>(); // unaligned
+        let hint = NtGdiXFORMOBJ_iGetXform(pxo, xf_ptr);
+        assert_eq!(hint, NtGdiXFORMOBJ_iGetXform(pxo, null_mut()));
+        assert!(hint <= 3);
+        let xf = xf_ptr.read_unaligned();
+        assert!(xf.e_m11 > 0.0 && xf.e_m22 > 0.0);
+        assert_eq!(xf.e_m12, 0.0);
+        assert_eq!(xf.e_m21, 0.0);
+
+        // Forward XF_LTOFX and inverse XF_INV_FXTOL round-trip.
+        let pts_in: [[i32; 2]; 2] = [[1000, 500], [-2000, 1500]];
+        let mut pts_fx = [[0i32; 2]; 2];
+        assert_eq!(
+            NtGdiXFORMOBJ_bApplyXform(pxo, 2, 2, pts_in.as_ptr().cast(), pts_fx.as_mut_ptr().cast()),
+            TRUE
+        );
+        let mut pts_back = [[0i32; 2]; 2];
+        assert_eq!(
+            NtGdiXFORMOBJ_bApplyXform(pxo, 3, 2, pts_fx.as_ptr().cast(), pts_back.as_mut_ptr().cast()),
+            TRUE
+        );
+        for i in 0..2 {
+            assert!((pts_back[i][0] - pts_in[i][0]).abs() <= 8);
+            assert!((pts_back[i][1] - pts_in[i][1]).abs() <= 8);
+        }
+
+        // In-place XF_LTOL + XF_INV_LTOL round-trip.
+        let mut inplace = [[2048i32, -1024]];
+        assert_eq!(
+            NtGdiXFORMOBJ_bApplyXform(pxo, 0, 1, inplace.as_ptr().cast(), inplace.as_mut_ptr().cast()),
+            TRUE
+        );
+        assert_eq!(
+            NtGdiXFORMOBJ_bApplyXform(pxo, 1, 1, inplace.as_ptr().cast(), inplace.as_mut_ptr().cast()),
+            TRUE
+        );
+        assert!((inplace[0][0] - 2048).abs() <= 128);
+        assert!((inplace[0][1] + 1024).abs() <= 128);
+
+        // Rotated font produces GX_GENERAL (3) transform.
+        let rot_font = gdi32::CreateFontW(-24, 0, 900, 900, 400, 0, 0, 0, 0, 0, 0, 0, 0, face.as_ptr());
+        assert_ne!(rot_font, 0);
+        let mut fo_rot = [0u8; 64];
+        fo_rot[24..32].copy_from_slice(&rot_font.to_le_bytes());
+        let pxo_rot = NtGdiFONTOBJ_pxoGetXform(fo_rot.as_ptr());
+        assert!(!pxo_rot.is_null());
+        let mut xf_rot = XFormL::default();
+        assert_eq!(NtGdiXFORMOBJ_iGetXform(pxo_rot, &mut xf_rot), 3); // GX_GENERAL
+        assert_eq!(xf_rot.e_m11, 0.0);
+        assert_ne!(xf_rot.e_m12, 0.0);
+
+        // Negative validation: bogus FONTOBJ, bogus/null XFORMOBJ, invalid mode.
+        let bogus_fo = [0u8; 64];
+        assert!(NtGdiFONTOBJ_pxoGetXform(bogus_fo.as_ptr()).is_null());
+        assert!(NtGdiFONTOBJ_pfdg(bogus_fo.as_ptr()).is_null());
+        assert_eq!(NtGdiFONTOBJ_cGetAllGlyphHandles(bogus_fo.as_ptr(), null_mut()), 0);
+        assert!(NtGdiFONTOBJ_pvTrueTypeFontFile(bogus_fo.as_ptr(), &mut cj_file).is_null());
+        let dummy_xo = [0u8; 4];
+        assert_eq!(NtGdiXFORMOBJ_iGetXform(null(), &mut xf_rot), u32::MAX);
+        assert_eq!(NtGdiXFORMOBJ_iGetXform(dummy_xo.as_ptr(), &mut xf_rot), u32::MAX);
+        assert_eq!(
+            NtGdiXFORMOBJ_bApplyXform(pxo, 99, 1, pts_in.as_ptr().cast(), pts_back.as_mut_ptr().cast()),
+            FALSE
+        );
+        assert_eq!(
+            NtGdiXFORMOBJ_bApplyXform(dummy_xo.as_ptr(), 0, 1, pts_in.as_ptr().cast(), pts_back.as_mut_ptr().cast()),
+            FALSE
+        );
+
+        assert_eq!(gdi32::SelectObject(dc, prev), font);
+        assert_eq!(gdi32::DeleteObject(rot_font), TRUE);
+        assert_eq!(NtGdiXFORMOBJ_iGetXform(pxo_rot, null_mut()), u32::MAX);
+        assert_eq!(NtGdiXFORMOBJ_iGetXform(pxo, null_mut()), hint);
+        assert_eq!(gdi32::DeleteObject(font), TRUE);
+        assert_eq!(NtGdiXFORMOBJ_iGetXform(pxo, null_mut()), u32::MAX);
+        assert_eq!(gdi32::DeleteDC(dc), TRUE);
+    }
+}
+
+#[test]
+fn fontobj_pifi_glyph_attrs_and_cgetglyphs_round_trip() {
+    unsafe {
+        let dc = gdi32::CreateCompatibleDC(0);
+        assert_ne!(dc, 0);
+        let face: Vec<u16> = "Arial\0".encode_utf16().collect();
+        let font = gdi32::CreateFontW(-24, 0, 0, 0, 400, 0, 0, 0, 0, 0, 0, 0, 0, face.as_ptr());
+        assert_ne!(font, 0);
+        let prev = gdi32::SelectObject(dc, font);
+        assert_ne!(prev, 0);
+
+        let mut ri = [24u32, 0, 0, 0, 0, 0];
+        assert_eq!(gdi32::GetFontRealizationInfo(dc, ri.as_mut_ptr()), TRUE);
+        assert_ne!(ri[3], 0);
+
+        let mut fo = [0u8; 64];
+        fo[24..32].copy_from_slice(&(ri[3] as usize).to_le_bytes()); // iFile
+        fo[32..36].copy_from_slice(&96i32.to_le_bytes());
+        fo[36..40].copy_from_slice(&96i32.to_le_bytes());
+        fo[40..44].copy_from_slice(&18u32.to_le_bytes());
+
+        // 1. NtGdiFONTOBJ_pifi returns pointer-stable 192-byte IFIMETRICS + UTF-16 names.
+        let pifi = NtGdiFONTOBJ_pifi(fo.as_ptr());
+        assert!(!pifi.is_null());
+        assert_eq!(NtGdiFONTOBJ_pifi(fo.as_ptr()), pifi);
+        let ifi = pifi.cast::<IfiMetrics>().read_unaligned();
+        assert!(ifi.cj_this as usize > std::mem::size_of::<IfiMetrics>());
+        assert!(ifi.fwd_units_per_em > 0);
+        assert!(ifi.fwd_win_ascender > 0);
+        assert!(ifi.dpwsz_family_name as usize >= std::mem::size_of::<IfiMetrics>());
+        let fam_ptr = pifi.add(ifi.dpwsz_family_name as usize).cast::<u16>();
+        assert_ne!(fam_ptr.read_unaligned(), 0);
+        assert!(NtGdiFONTOBJ_pifi(null()).is_null());
+
+        // 2. NtGdiFONTOBJ_pQueryGlyphAttrs: NULL on horizontal font, real bitmask on vertical font.
+        assert!(NtGdiFONTOBJ_pQueryGlyphAttrs(fo.as_ptr(), 1).is_null());
+        assert!(NtGdiFONTOBJ_pQueryGlyphAttrs(fo.as_ptr(), 99).is_null());
+
+        let mut fo_vert = fo;
+        fo_vert[12..16].copy_from_slice(&0x0080_0000u32.to_le_bytes()); // FO_VERT_FACE
+        let pattr = NtGdiFONTOBJ_pQueryGlyphAttrs(fo_vert.as_ptr(), 1);
+        assert!(!pattr.is_null());
+        assert_eq!(NtGdiFONTOBJ_pQueryGlyphAttrs(fo_vert.as_ptr(), 1), pattr);
+        let attr_cj = pattr.cast::<u32>().read_unaligned();
+        let attr_c = pattr.add(4).cast::<u32>().read_unaligned();
+        let attr_mode = pattr.add(8).cast::<u32>().read_unaligned();
+        assert_eq!(attr_mode, 1);
+        assert!(attr_c >= 64);
+        assert_eq!(attr_cj, 12 + attr_c.div_ceil(8));
+
+        // Find real glyph ID for 'A' from NtGdiFONTOBJ_pfdg.
+        let pfdg = NtGdiFONTOBJ_pfdg(fo.as_ptr());
+        assert!(!pfdg.is_null());
+        let c_runs = pfdg.add(12).cast::<u32>().read_unaligned();
+        let mut gid_a = 0u32;
+        for r in 0..c_runs as usize {
+            let run = pfdg.add(16 + r * 16);
+            let wc_low = run.cast::<u16>().read_unaligned();
+            let count = run.add(2).cast::<u16>().read_unaligned();
+            let phg = run.add(8).cast::<usize>().read_unaligned() as *const u32;
+            if (wc_low..wc_low.saturating_add(count)).contains(&0x0041) {
+                gid_a = phg.add((0x0041 - wc_low) as usize).read_unaligned();
+                break;
+            }
+        }
+        assert!(gid_a > 0 && gid_a < attr_c);
+        let bit_a = (pattr.add(12 + (gid_a as usize) / 8).read() >> (7 - (gid_a % 8))) & 1;
+        assert_eq!(bit_a, 1); // Latin 'A' rotates in vertical mode.
+
+        // 3. NtGdiFONTOBJ_cGetGlyphs in FO_GLYPHBITS (1) and FO_PATHOBJ (2) modes.
+        let mut raw_out = [0u8; 16];
+        let out_ptr = raw_out.as_mut_ptr().add(1).cast::<*mut std::ffi::c_void>();
+        assert_eq!(
+            NtGdiFONTOBJ_cGetGlyphs(fo.as_ptr(), 1, 1, &gid_a, out_ptr),
+            1
+        );
+        let pgd = out_ptr.read_unaligned().cast::<GlyphData>();
+        assert!(!pgd.is_null());
+        let gd = pgd.read_unaligned();
+        assert_eq!(gd.hg, gid_a);
+        assert!(gd.fx_d > 0);
+        assert_eq!(gd.ptq_d[0], i64::from(gd.fx_d) << 32);
+        assert_ne!(gd.gdf, 0);
+        let pgb = gd.gdf as *const u8;
+        let gb_w = pgb.add(8).cast::<i32>().read_unaligned();
+        let gb_h = pgb.add(12).cast::<i32>().read_unaligned();
+        assert!(gb_w > 0 && gb_h > 0);
+        let gb_bytes = (gb_w as usize).div_ceil(8) * (gb_h as usize);
+        let any_lit = (0..gb_bytes).any(|i| pgb.add(16 + i).read() != 0);
+        assert!(any_lit);
+
+        // FO_PATHOBJ returns a live PATHOBJ compatible with NtGdiPATHOBJ_*.
+        assert_eq!(
+            NtGdiFONTOBJ_cGetGlyphs(fo.as_ptr(), 2, 1, &gid_a, out_ptr),
+            1
+        );
+        let pgd_path = out_ptr.read_unaligned().cast::<GlyphData>();
+        assert!(!pgd_path.is_null());
+        let gd_path = pgd_path.read_unaligned();
+        assert_eq!(gd_path.hg, gid_a);
+        assert_ne!(gd_path.gdf, 0);
+        let ppo = gd_path.gdf as *mut u8;
+        let mut bounds = [0i32; 4];
+        NtGdiPATHOBJ_vGetBounds(ppo, bounds.as_mut_ptr().cast());
+        assert!(bounds[2] > bounds[0] && bounds[3] > bounds[1]);
+        NtGdiPATHOBJ_vEnumStart(ppo);
+        let mut pd = [0u8; 16];
+        let mut total_pts = 0u32;
+        loop {
+            let more = NtGdiPATHOBJ_bEnum(ppo, pd.as_mut_ptr());
+            let cnt = pd.as_ptr().add(4).cast::<u32>().read_unaligned();
+            let pts_ptr = pd.as_ptr().add(8).cast::<usize>().read_unaligned();
+            if cnt > 0 {
+                assert_ne!(pts_ptr, 0);
+                total_pts += cnt;
+            }
+            if more == FALSE {
+                break;
+            }
+        }
+        assert!(total_pts >= 4);
+
+        // Negative validation.
+        let bad_hg = attr_c + 100;
+        assert_eq!(NtGdiFONTOBJ_cGetGlyphs(fo.as_ptr(), 99, 1, &gid_a, out_ptr), 0);
+        assert_eq!(NtGdiFONTOBJ_cGetGlyphs(fo.as_ptr(), 1, 0, &gid_a, out_ptr), 0);
+        assert_eq!(NtGdiFONTOBJ_cGetGlyphs(fo.as_ptr(), 1, 1, &bad_hg, out_ptr), 0);
+        assert_eq!(NtGdiFONTOBJ_cGetGlyphs(fo.as_ptr(), 1, 1, &gid_a, null_mut()), 0);
+
+        assert_eq!(gdi32::SelectObject(dc, prev), font);
+        assert_eq!(gdi32::DeleteObject(font), TRUE);
+        assert_eq!(gdi32::DeleteDC(dc), TRUE);
+    }
+}
+
+#[test]
+fn string_bitmap_font_enum_cookie_and_initial_fonts() {
+    unsafe {
+        // 1. NtGdiAddInitialFonts initializes baseline system fonts.
+        assert_eq!(NtGdiAddInitialFonts(), TRUE);
+
+        // 2. NtGdiSetFontEnumeration + gdi32::SetFontEnumeration share filter state.
+        let orig = NtGdiSetFontEnumeration(1);
+        assert_ne!(orig, u32::MAX);
+        assert_eq!(gdi32::SetFontEnumeration(0), 1);
+        assert_eq!(NtGdiSetFontEnumeration(0x8000_0000), u32::MAX);
+        assert_eq!(NtGdiSetFontEnumeration(orig), 0);
+
+        // 3. NtGdiGetStringBitmapW measures and rasterizes real 1bpp text.
+        let dc = gdi32::CreateCompatibleDC(0);
+        assert_ne!(dc, 0);
+        let face: Vec<u16> = "Arial\0".encode_utf16().collect();
+        let font = gdi32::CreateFontW(-20, 0, 0, 0, 400, 0, 0, 0, 0, 0, 0, 0, 0, face.as_ptr());
+        assert_ne!(font, 0);
+        let prev = gdi32::SelectObject(dc, font);
+        let text: Vec<u16> = "Hi".encode_utf16().collect();
+        let needed = NtGdiGetStringBitmapW(dc, text.as_ptr(), text.len() as u32, null_mut(), 0);
+        assert!(needed > 8);
+
+        let mut raw = vec![0xAAu8; needed as usize + 2];
+        // Short buffer fails with ERROR_INSUFFICIENT_BUFFER.
+        assert_eq!(
+            NtGdiGetStringBitmapW(dc, text.as_ptr(), text.len() as u32, raw.as_mut_ptr().add(1), needed - 1),
+            0
+        );
+        assert_eq!(crate::teb::last_error(), err::ERROR_INSUFFICIENT_BUFFER);
+        // Full unaligned buffer succeeds and writes lit glyph bits.
+        assert_eq!(
+            NtGdiGetStringBitmapW(dc, text.as_ptr(), text.len() as u32, raw.as_mut_ptr().add(1), needed),
+            needed
+        );
+        let hdr = raw.as_ptr().add(1).cast::<StringBitmapHeader>().read_unaligned();
+        assert!(hdr.ui_width > 0 && hdr.ui_height > 0);
+        let bits = &raw[9..1 + needed as usize];
+        assert!(bits.iter().any(|&b| b != 0));
+        assert_eq!(raw[0], 0xAA);
+        assert_eq!(raw[1 + needed as usize], 0xAA);
+
+        // Negative checks.
+        assert_eq!(NtGdiGetStringBitmapW(0, text.as_ptr(), 2, null_mut(), 0), 0);
+        assert_eq!(NtGdiGetStringBitmapW(dc, text.as_ptr(), 0, null_mut(), 0), 0);
+
+        // 4. NtGdiGetPublicFontTableChangeCookie increments on real font registration.
+        let mut fo = [0u8; 64];
+        fo[24..32].copy_from_slice(&font.to_le_bytes());
+        let mut cj_file = 0u32;
+        let sfnt = NtGdiFONTOBJ_pvTrueTypeFontFile(fo.as_ptr(), &mut cj_file);
+        assert!(!sfnt.is_null() && cj_file >= 128);
+        let cookie_before = NtGdiGetPublicFontTableChangeCookie();
+        let mut num_added = 0u32;
+        let mem = gdi32::AddFontMemResourceEx(sfnt.cast(), cj_file, null(), &mut num_added);
+        assert_ne!(mem, 0);
+        let cookie_after_add = NtGdiGetPublicFontTableChangeCookie();
+        assert!(cookie_after_add > cookie_before);
+        assert_eq!(gdi32::RemoveFontMemResourceEx(mem), TRUE);
+        let cookie_after_rem = NtGdiGetPublicFontTableChangeCookie();
+        assert!(cookie_after_rem > cookie_after_add);
+
+        assert_eq!(gdi32::SelectObject(dc, prev), font);
+        assert_eq!(gdi32::DeleteObject(font), TRUE);
+        assert_eq!(gdi32::DeleteDC(dc), TRUE);
+    }
+}
+
+#[test]
+fn eudc_embedded_ufi_monitor_id_and_pumpdobj_round_trip() {
+    unsafe {
+        let dc = gdi32::CreateCompatibleDC(0);
+        assert_ne!(dc, 0);
+        let face: Vec<u16> = "Arial\0".encode_utf16().collect();
+        let font = gdi32::CreateFontW(-20, 0, 0, 0, 400, 0, 0, 0, 0, 0, 0, 0, 0, face.as_ptr());
+        assert_ne!(font, 0);
+        let prev = gdi32::SelectObject(dc, font);
+
+        // 1. EUDC enable + load/unload real SFNT file + timestamps + QueryFontAssocInfo.
+        assert_eq!(NtGdiEnableEudc(FALSE), TRUE);
+        assert_eq!(NtGdiQueryFontAssocInfo(dc), 0);
+        assert_eq!(NtGdiEnableEudc(TRUE), TRUE);
+        assert_ne!(NtGdiQueryFontAssocInfo(dc), 0);
+        assert_eq!(NtGdiQueryFontAssocInfo(0), 0);
+
+        let mut fo = [0u8; 64];
+        fo[24..32].copy_from_slice(&font.to_le_bytes());
+        let mut cj_file = 0u32;
+        let sfnt = NtGdiFONTOBJ_pvTrueTypeFontFile(fo.as_ptr(), &mut cj_file);
+        assert!(!sfnt.is_null() && cj_file >= 128);
+        let sfnt_slice = std::slice::from_raw_parts(sfnt.cast::<u8>(), cj_file as usize);
+
+        let win_path = "C:\\Windows\\Temp\\ntgdi_eudc_test.ttf";
+        if let Some(host_path) = crate::path::to_host(win_path) {
+            if let Some(parent) = host_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if std::fs::write(&host_path, sfnt_slice).is_ok() {
+                let base_w: Vec<u16> = "Arial".encode_utf16().collect();
+                let path_w: Vec<u16> = win_path.encode_utf16().collect();
+                let ts0 = NtGdiGetEudcTimeStampEx(null(), 0, TRUE);
+                assert!(ts0 >= 1);
+                assert_eq!(
+                    NtGdiEudcLoadUnloadLink(
+                        base_w.as_ptr(),
+                        base_w.len() as u32,
+                        path_w.as_ptr(),
+                        path_w.len() as u32,
+                        0,
+                        2, // FACE_LINK
+                        TRUE,
+                    ),
+                    TRUE
+                );
+                let ts1 = NtGdiGetEudcTimeStampEx(null(), 0, TRUE);
+                assert!(ts1 > ts0);
+                let face_ts = NtGdiGetEudcTimeStampEx(base_w.as_ptr(), base_w.len() as u32, FALSE);
+                assert_eq!(face_ts, ts1);
+                assert_ne!(NtGdiQueryFontAssocInfo(dc) & 0x0010, 0);
+
+                // Negative validation on EUDC.
+                assert_eq!(
+                    NtGdiEudcLoadUnloadLink(null(), 0, path_w.as_ptr(), path_w.len() as u32, 0, 2, TRUE),
+                    FALSE
+                );
+                assert_eq!(
+                    NtGdiEudcLoadUnloadLink(base_w.as_ptr(), base_w.len() as u32, path_w.as_ptr(), path_w.len() as u32, -1, 2, TRUE),
+                    FALSE
+                );
+
+                // Unload link and verify timestamp advances again.
+                assert_eq!(
+                    NtGdiEudcLoadUnloadLink(
+                        base_w.as_ptr(),
+                        base_w.len() as u32,
+                        path_w.as_ptr(),
+                        path_w.len() as u32,
+                        0,
+                        2,
+                        FALSE,
+                    ),
+                    TRUE
+                );
+                let ts2 = NtGdiGetEudcTimeStampEx(null(), 0, TRUE);
+                assert!(ts2 > ts1);
+                // Double unload fails.
+                assert_eq!(
+                    NtGdiEudcLoadUnloadLink(
+                        base_w.as_ptr(),
+                        base_w.len() as u32,
+                        path_w.as_ptr(),
+                        path_w.len() as u32,
+                        0,
+                        2,
+                        FALSE,
+                    ),
+                    FALSE
+                );
+                let _ = std::fs::remove_file(&host_path);
+            }
+        }
+
+        // 2. NtGdiGetEmbUFI + NtGdiAddEmbFontToDC + NtGdiGetEmbedFonts + NtGdiChangeGhostFont.
+        let emb_before = NtGdiGetEmbedFonts();
+        let mut ufi = UniversalFontId::default();
+        let mut emb_id = 0usize;
+        assert_eq!(
+            NtGdiGetEmbUFI(dc, &mut ufi, null_mut(), null_mut(), null_mut(), null_mut(), &mut emb_id),
+            TRUE
+        );
+        assert_ne!(ufi.check_sum, 0);
+        assert_ne!(emb_id, 0);
+
+        let dc2 = gdi32::CreateCompatibleDC(0);
+        assert_ne!(dc2, 0);
+        assert_eq!(NtGdiAddEmbFontToDC(dc2, &emb_id), TRUE);
+        assert!(NtGdiGetEmbedFonts() >= emb_before + 1);
+
+        assert_eq!(NtGdiChangeGhostFont(&emb_id, TRUE), TRUE);
+        let with_ghost = NtGdiGetEmbedFonts();
+        assert!(with_ghost >= emb_before + 2);
+        assert_eq!(NtGdiChangeGhostFont(&emb_id, FALSE), TRUE);
+        assert_eq!(NtGdiGetEmbedFonts(), with_ghost - 1);
+        assert_eq!(NtGdiChangeGhostFont(&emb_id, FALSE), FALSE);
+
+        let bogus_id = 0xdead_beefusize;
+        assert_eq!(NtGdiAddEmbFontToDC(dc2, &bogus_id), FALSE);
+        assert_eq!(NtGdiAddEmbFontToDC(0, &emb_id), FALSE);
+        assert_eq!(NtGdiChangeGhostFont(&bogus_id, TRUE), FALSE);
+        assert_eq!(gdi32::DeleteDC(dc2), TRUE);
+
+        // 3. NtGdiGetMonitorID (byte-sized buffer + unaligned output).
+        let mut mon_raw = [0u8; 130];
+        assert_eq!(NtGdiGetMonitorID(0, 128, mon_raw.as_mut_ptr().add(1).cast()), FALSE);
+        assert_eq!(NtGdiGetMonitorID(dc, 4, mon_raw.as_mut_ptr().add(1).cast()), FALSE);
+        assert_eq!(crate::teb::last_error(), err::ERROR_INSUFFICIENT_BUFFER);
+        assert_eq!(NtGdiGetMonitorID(dc, 128, mon_raw.as_mut_ptr().add(1).cast()), TRUE);
+        let mut mon_units = Vec::new();
+        for i in 0..64 {
+            let u = mon_raw.as_ptr().add(1 + i * 2).cast::<u16>().read_unaligned();
+            if u == 0 {
+                break;
+            }
+            mon_units.push(u);
+        }
+        let mon_str = String::from_utf16(&mon_units).unwrap();
+        assert!(mon_str.starts_with("MONITOR\\"));
+
+        // 4. NtGdiSetPUMPDOBJ per-thread store/swap/query + pbWOW64 = FALSE.
+        let mut prev_h = 0usize;
+        let mut wow64 = TRUE;
+        assert_eq!(NtGdiSetPUMPDOBJ(0x1122_3344, TRUE, &mut prev_h, &mut wow64), TRUE);
+        assert_eq!(wow64, FALSE);
+        let mut queried = 0usize;
+        assert_eq!(NtGdiSetPUMPDOBJ(0, FALSE, &mut queried, &mut wow64), TRUE);
+        assert_eq!(queried, 0x1122_3344);
+        assert_eq!(wow64, FALSE);
+        assert_eq!(NtGdiSetPUMPDOBJ(0, TRUE, &mut queried, null_mut()), TRUE);
+        assert_eq!(queried, 0x1122_3344);
+        assert_eq!(NtGdiSetPUMPDOBJ(0, FALSE, &mut queried, null_mut()), TRUE);
+        assert_eq!(queried, 0);
+
+        assert_eq!(gdi32::SelectObject(dc, prev), font);
+        assert_eq!(gdi32::DeleteObject(font), TRUE);
+        assert_eq!(gdi32::DeleteDC(dc), TRUE);
     }
 }

@@ -16,6 +16,7 @@ const BMF_TOPDOWN: u32 = 1;
 const BMF_NOZEROINIT: u32 = 2;
 const BMF_DONTCACHE: u32 = 4;
 const BMF_USERMEM: u32 = 8;
+const HOOK_FLAGS: u32 = 0x0003_b5ff; // winddi.h:1261 union of HOOK_* flags
 const MAX_IMAGE: usize = 256 * 1024 * 1024; // GDI32 DIB size limit
 const ERROR_BUSY: u32 = 170;
 
@@ -50,6 +51,7 @@ struct Entry {
     _storage: Option<Vec<u32>>,
     locks: u32,
     banding: bool,
+    hooks: u32,
 }
 
 type Surfaces = HashMap<usize, Entry>;
@@ -75,6 +77,7 @@ fn register(mut layout: Surface, storage: Option<Vec<u32>>) -> usize {
             _storage: storage,
             locks: 0,
             banding: false,
+            hooks: 0,
         },
     );
     handle
@@ -232,6 +235,64 @@ pub(crate) fn mark_banding_surface(handle: usize) -> BOOL {
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn is_banding_surface(handle: usize) -> bool {
     surfaces().get(&handle).is_some_and(|e| e.banding)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn surface_association(handle: usize) -> Option<(usize, u32)> {
+    surfaces()
+        .get(&handle)
+        .map(|e| (e.layout.hdev, e.hooks))
+}
+
+/// WDK `EngAssociateSurface` (`winddi.h:1266`, `ntgdi.h:364`): associates a
+/// live engine surface with `hdev` (or disassociates when `hdev == 0`) and
+/// records the driver hook mask `fl_hooks` (`HOOK_FLAGS = 0x0003_b5ff`).
+pub unsafe extern "win64" fn NtGdiEngAssociateSurface(
+    hsurf: usize,
+    hdev: usize,
+    fl_hooks: u32,
+) -> BOOL {
+    if fl_hooks & !HOOK_FLAGS != 0 {
+        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    let mut all = surfaces();
+    let Some(entry) = all.get_mut(&hsurf) else {
+        crate::teb::set_last_error(err::ERROR_INVALID_HANDLE);
+        return FALSE;
+    };
+    entry.layout.hdev = hdev;
+    entry.hooks = fl_hooks;
+    if entry.locks > 0 {
+        std::ptr::addr_of_mut!((*entry.exposed.get()).hdev).write(hdev);
+    }
+    TRUE
+}
+
+/// WDK `EngCheckAbort` (`winddi.h:1290`, `ntgdi.h:423`): checks whether the
+/// print job associated with `pso` (via `NtGdiEngAssociateSurface` to a live
+/// virtual printer DC) has been aborted by `AbortDoc` or `SetAbortProc`.
+pub unsafe extern "win64" fn NtGdiEngCheckAbort(pso: *mut u8) -> BOOL {
+    if pso.is_null() {
+        return FALSE;
+    }
+    let hdev = {
+        let all = surfaces();
+        if let Some(entry) = all
+            .values()
+            .find(|e| e.exposed.get().cast::<u8>() == pso && e.locks > 0)
+        {
+            entry.layout.hdev
+        } else if let Some(s) = input::<Surface>(pso) {
+            s.hdev
+        } else {
+            return FALSE;
+        }
+    };
+    if hdev == 0 {
+        return FALSE;
+    }
+    BOOL::from(gdi32::check_print_abort(hdev) == Some(true))
 }
 
 pub(crate) unsafe fn surface_mark_changed(object: *mut u8) -> bool {

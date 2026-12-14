@@ -12,7 +12,7 @@ use crate::handles::{self, KObject, HANDLE_FLAG_INHERIT, HANDLE_FLAG_PROTECT_FRO
 use crate::types::{err, BOOL, FALSE, HANDLE, LPCSTR, LPCWSTR, TRUE};
 use crate::user32::{guest, message, window, LPARAM};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 
 mod security;
@@ -53,6 +53,7 @@ struct Object {
     name: String,
     station: Option<Arc<Object>>,
     interactive: bool,
+    locked: AtomicBool,
     security: security::Descriptor,
 }
 
@@ -150,7 +151,7 @@ pub(super) fn is_station(handle: usize) -> bool {
     lookup(handle, false).is_ok()
 }
 
-pub(super) fn is_station_or_desktop(handle: usize) -> bool {
+pub(crate) fn is_station_or_desktop(handle: usize) -> bool {
     handles::get_as::<OpenObject>(handle as HANDLE).is_some()
 }
 
@@ -209,12 +210,14 @@ impl Namespace {
     fn new() -> Self {
         let station = Arc::new(Object {
             name: "WinSta0".to_owned(),
+            locked: AtomicBool::new(false),
             station: None,
             interactive: true,
             security: Default::default(),
         });
         let desktop = Arc::new(Object {
             name: "Default".to_owned(),
+            locked: AtomicBool::new(false),
             station: Some(station.clone()),
             interactive: true,
             security: Default::default(),
@@ -397,6 +400,7 @@ fn resolve(
                 name: name.to_owned(),
                 station: parent,
                 interactive: false,
+                locked: AtomicBool::new(false),
                 security: Default::default(),
             });
             if granted & MAXIMUM_ALLOWED != 0 {
@@ -815,10 +819,22 @@ pub unsafe extern "win64" fn SetThreadDesktop(h: usize) -> BOOL {
     ASSIGNED.with(|_| as_bool(select_desktop(h)))
 }
 
+pub(in crate::user32) fn set_station_lock(h: usize, lock: bool) -> BOOL {
+    as_bool(lookup(h, false).and_then(|entry| {
+        const WINSTA_WRITEATTRIBUTES: u32 = 0x10;
+        if entry.access & WINSTA_WRITEATTRIBUTES == 0 {
+            return Err(err::ERROR_ACCESS_DENIED);
+        }
+        entry.object.locked.store(lock, Ordering::Release);
+        Ok(())
+    }))
+}
+
 fn switch_input(h: usize) -> Result<(), u32> {
     let desktop = lookup(h, true)?;
     let station = namespace().station(0)?;
-    if !desktop.object.child_of(Some(&station.object))
+    if station.object.locked.load(Ordering::Acquire)
+        || !desktop.object.child_of(Some(&station.object))
         || desktop.access & DESKTOP_SWITCHDESKTOP == 0
     {
         return Err(err::ERROR_ACCESS_DENIED);

@@ -513,3 +513,74 @@ fn line_ties_follow_the_eight_octants_and_the_last_endpoint_is_excluded() {
         assert_eq!(data.iter().filter(|&&v| v != 0).count(), 3);
     }
 }
+
+#[test]
+fn associate_surface_updates_hdev_hooks_and_tracks_printer_abort() {
+    use crate::misc::winspool_drv::state::DEFAULT_PRINTER_NAME;
+    unsafe {
+        // Negative: invalid surface handle and unsupported hook bits.
+        assert_eq!(NtGdiEngAssociateSurface(0, 0x1000, 0), FALSE);
+        assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_HANDLE);
+        assert_eq!(NtGdiEngAssociateSurface(0xdead_beef, 0x1000, 1), FALSE);
+        assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_HANDLE);
+
+        let dst = Locked::new(4, 4, 16, 6, null_mut());
+        assert_eq!(surface_association(dst.0), Some((0, 0)));
+        assert_eq!(dst.desc().hdev, 0);
+
+        // Bit 9 (0x200) and high bits are outside winddi.h HOOK_FLAGS (0x0003_b5ff).
+        assert_eq!(NtGdiEngAssociateSurface(dst.0, 0x1234, 0x0000_0200), FALSE);
+        assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+        assert_eq!(NtGdiEngAssociateSurface(dst.0, 0x1234, 0x8000_0000), FALSE);
+        assert_eq!(surface_association(dst.0), Some((0, 0)));
+
+        // Valid association updates both registry and live locked SURFOBJ.hdev.
+        let hooks = 0x0000_0001 | 0x0000_0008 | 0x0002_0000; // BITBLT | TEXTOUT | GRADIENTFILL
+        assert_eq!(NtGdiEngAssociateSurface(dst.0, 0x1234, hooks), TRUE);
+        assert_eq!(surface_association(dst.0), Some((0x1234, hooks)));
+        assert_eq!(dst.desc().hdev, 0x1234);
+
+        // Passing hdev == 0 disassociates while preserving requested hook flags.
+        assert_eq!(NtGdiEngAssociateSurface(dst.0, 0, 0), TRUE);
+        assert_eq!(surface_association(dst.0), Some((0, 0)));
+        assert_eq!(dst.desc().hdev, 0);
+
+        // Device surface association also works.
+        let dev = NtGdiEngCreateDeviceSurface(0x5555, size(8, 8), 6);
+        assert_ne!(dev, 0);
+        assert_eq!(NtGdiEngAssociateSurface(dev, 0x7777, HOOK_FLAGS), TRUE);
+        assert_eq!(surface_association(dev), Some((0x7777, HOOK_FLAGS)));
+        let dev_pso = NtGdiEngLockSurface(dev);
+        assert!(!dev_pso.is_null());
+        assert_eq!(dev_pso.cast::<Surface>().read_unaligned().hdev, 0x7777);
+        NtGdiEngUnlockSurface(dev_pso);
+        assert_eq!(NtGdiEngDeleteSurface(dev), TRUE);
+
+        // EngCheckAbort on null / unassociated surface returns FALSE.
+        assert_eq!(NtGdiEngCheckAbort(null_mut()), FALSE);
+        assert_eq!(NtGdiEngCheckAbort(dst.1), FALSE);
+
+        // Link surface to a real virtual printer DC and track StartDoc/AbortDoc/EndDoc.
+        let device: Vec<u16> = DEFAULT_PRINTER_NAME.encode_utf16().chain([0]).collect();
+        let prn_dc = gdi32::CreateDCW(null(), device.as_ptr(), null(), null());
+        assert_ne!(prn_dc, 0);
+        assert_eq!(NtGdiEngAssociateSurface(dst.0, prn_dc, 0), TRUE);
+        assert_eq!(NtGdiEngCheckAbort(dst.1), FALSE);
+
+        let mut doc_info = [40usize, 0, 0, 0, 0];
+        let job1 = gdi32::StartDocW(prn_dc, doc_info.as_mut_ptr().cast());
+        assert!(job1 > 0);
+        assert_eq!(NtGdiEngCheckAbort(dst.1), FALSE);
+        assert!(gdi32::AbortDoc(prn_dc) > 0);
+        assert_eq!(NtGdiEngCheckAbort(dst.1), TRUE);
+
+        // A new print job resets the aborted state; clean EndDoc stays non-aborted.
+        let job2 = gdi32::StartDocW(prn_dc, doc_info.as_mut_ptr().cast());
+        assert!(job2 > 0);
+        assert_eq!(NtGdiEngCheckAbort(dst.1), FALSE);
+        assert!(gdi32::EndDoc(prn_dc) > 0);
+        assert_eq!(NtGdiEngCheckAbort(dst.1), FALSE);
+
+        assert_eq!(gdi32::DeleteDC(prn_dc), TRUE);
+    }
+}

@@ -8,8 +8,18 @@ pub extern "win64" fn D3DXCheckVersion(d3d: u32, sdk: u32) -> crate::types::BOOL
     i32::from(d3d == 32 && sdk == 39)
 }
 
-// @exports D3DXCreateFragmentLinker D3DXCreateFragmentLinkerEx
-pub use super::d3dx9_43::fragments::{D3DXCreateFragmentLinker, D3DXCreateFragmentLinkerEx};
+// @exports D3DXCreateFragmentLinker D3DXCreateFragmentLinkerEx D3DXGatherFragments
+// @exports D3DXGatherFragmentsFromFileA D3DXGatherFragmentsFromFileW
+// @exports D3DXGatherFragmentsFromResourceA D3DXGatherFragmentsFromResourceW
+pub use super::d3dx9_43::fragments::{
+    D3DXCreateFragmentLinker,
+    D3DXCreateFragmentLinkerEx,
+    D3DXGatherFragments,
+    D3DXGatherFragmentsFromFileA,
+    D3DXGatherFragmentsFromFileW,
+    D3DXGatherFragmentsFromResourceA,
+    D3DXGatherFragmentsFromResourceW,
+};
 
 // @exports D3DXCreatePRTEngine
 pub use super::d3dx9_43::D3DXCreatePRTEngine;

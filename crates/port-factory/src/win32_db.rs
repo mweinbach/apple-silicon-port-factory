@@ -2535,11 +2535,17 @@ pub extern "win64" fn Shared() {{}}
         }
         for sdk in 24..=42 {
             let dll = format!("d3dx9_{sdk}.dll");
-            for name in ["D3DXCreatePMeshFromStream", "D3DXCreateSPMesh", "D3DXGeneratePMesh"] {
+            for name in [
+                "D3DXCreatePMeshFromStream", "D3DXCreateSPMesh", "D3DXGeneratePMesh",
+                "D3DXCreateCompressedAnimationSet",
+            ] {
                 let import = ImportName::Name { hint: 0, name: name.into() };
                 let entry = db.resolve(&dll, &import).unwrap();
                 assert_eq!(entry.dll, "d3dx9_43.dll");
                 assert!(!entry.impl_kind.is_stub_or_failing());
+                if name == "D3DXCreateCompressedAnimationSet" {
+                    assert_eq!(entry.impl_kind, ImplKind::Partial);
+                }
             }
         }
 

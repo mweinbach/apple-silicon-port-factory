@@ -74,14 +74,23 @@ const _: () = {
 };
 
 pub(super) struct OpenBackupFile {
-    data: Vec<u8>,
+    data: std::sync::Arc<[u8]>,
     offset: usize,
+}
+
+struct SnapshotFile {
+    path: String,
+    page_size: u32,
+    data: std::sync::Arc<[u8]>,
 }
 
 pub(super) struct ExternalBackup {
     base_name: [u8; 3],
-    db_files: Vec<(String, Vec<u8>)>, // (win_path, encoded_bytes)
+    db_files: Vec<SnapshotFile>,
     open_files: BTreeMap<usize, OpenBackupFile>,
+    surrogate: bool,
+    surrogate_gen_first: u32,
+    surrogate_gen_last: u32,
 }
 
 pub(super) unsafe fn invoke_status(
@@ -760,13 +769,20 @@ pub unsafe extern "win64" fn JetBeginExternalBackupInstance(
         inst.databases.values().filter(|d| d.attached).collect();
     attached.sort_by(|a, b| a.path.to_ascii_uppercase().cmp(&b.path.to_ascii_uppercase()));
     for db in attached {
-        db_files.push((db.path.clone(), storage::encode_database(db)));
+        db_files.push(SnapshotFile {
+            path: db.path.clone(),
+            page_size: db.space.page_size,
+            data: storage::encode_database(db).into(),
+        });
     }
     inst.backup_abort = false;
     inst.ext_backup = Some(ExternalBackup {
         base_name,
         db_files,
         open_files: BTreeMap::new(),
+        surrogate: false,
+        surrogate_gen_first: 0,
+        surrogate_gen_last: 0,
     });
     JET_errSuccess
 }
@@ -812,6 +828,116 @@ pub unsafe extern "win64" fn JetEndExternalBackup() -> JET_ERR {
     JetEndExternalBackupInstance2(0, JET_bitBackupEndNormal)
 }
 
+// ---------------------------------------------------------------------------
+// Surrogate Backup (JetBeginSurrogateBackup / JetEndSurrogateBackup)
+// Microsoft ESE jethdr.w, jetapi.cxx:18195-18263, backup.cxx:1547-1614
+// ---------------------------------------------------------------------------
+
+const JET_PARAM_CIRCULAR_LOG: u32 = 17;
+
+pub unsafe extern "win64" fn JetBeginSurrogateBackup(
+    instance: JET_INSTANCE,
+    lgen_first: u32,
+    lgen_last: u32,
+    grbit: JET_GRBIT,
+) -> JET_ERR {
+    if grbit & !JET_bitBackupIncremental != 0 {
+        return JET_errInvalidGrbit;
+    }
+    if lgen_first > lgen_last {
+        return JET_errInvalidParameter;
+    }
+    {
+        let mut st = esent_state().lock().unwrap_or_else(|e| e.into_inner());
+        let Some(id) = st.resolve_instance(instance) else {
+            return JET_errInvalidInstance;
+        };
+        let circular = st.instances[&id]
+            .params_num
+            .get(&JET_PARAM_CIRCULAR_LOG)
+            .or_else(|| st.global_params_num.get(&JET_PARAM_CIRCULAR_LOG))
+            .copied()
+            .unwrap_or(0)
+            != 0;
+        let base_name = instance_base_name(&st.instances[&id], &st);
+        let inst = st.instances.get_mut(&id).unwrap();
+        if !inst.initialized {
+            return JET_errNotInitialized;
+        }
+        if circular {
+            return JET_errInvalidBackup;
+        }
+        if lgen_last > inst.log_gen_high {
+            return JET_errInvalidParameter;
+        }
+        if inst.frozen_by_snapshot.is_some() {
+            return JET_errOSSnapshotNotAllowed;
+        }
+        if inst.backup_active || inst.ext_backup.is_some() {
+            return JET_errBackupInProgress;
+        }
+        inst.backup_abort = false;
+        inst.ext_backup = Some(ExternalBackup {
+            base_name,
+            db_files: Vec::new(),
+            open_files: BTreeMap::new(),
+            surrogate: true,
+            surrogate_gen_first: lgen_first,
+            surrogate_gen_last: lgen_last,
+        });
+    }
+    tracing::emit(tracing::JET_TRACETAG_BACKUP, None, "JetBeginSurrogateBackup");
+    JET_errSuccess
+}
+
+pub unsafe extern "win64" fn JetEndSurrogateBackup(
+    instance: JET_INSTANCE,
+    grbit: JET_GRBIT,
+) -> JET_ERR {
+    let valid_mask = JET_bitBackupEndNormal | JET_bitBackupEndAbort | JET_bitBackupTruncateDone;
+    if grbit & !valid_mask != 0 {
+        return JET_errInvalidGrbit;
+    }
+    let normal = (grbit & JET_bitBackupEndNormal) != 0;
+    let abort = (grbit & JET_bitBackupEndAbort) != 0;
+    if normal == abort {
+        return JET_errInvalidParameter;
+    }
+    let rc = {
+        let mut st = esent_state().lock().unwrap_or_else(|e| e.into_inner());
+        let Some(id) = st.resolve_instance(instance) else {
+            return JET_errInvalidInstance;
+        };
+        let inst = st.instances.get_mut(&id).unwrap();
+        let Some(ext) = inst.ext_backup.as_ref() else {
+            return JET_errNoBackup;
+        };
+        if !ext.surrogate {
+            return JET_errNoBackup;
+        }
+        let ext = inst.ext_backup.take().unwrap();
+        let server_aborted = inst.backup_abort;
+        inst.backup_abort = false;
+        if normal {
+            if server_aborted {
+                JET_errBackupAbortByServer
+            } else {
+                let target_low = ext.surrogate_gen_last.min(inst.log_gen_high);
+                if target_low >= ext.surrogate_gen_first {
+                    inst.log_gen_low = inst.log_gen_low.max(target_low);
+                }
+                JET_errSuccess
+            }
+        } else {
+            JET_errSuccess
+        }
+    };
+    if rc == JET_errSuccess {
+        tracing::emit(tracing::JET_TRACETAG_BACKUP, None, "JetEndSurrogateBackup");
+    }
+    rc
+}
+
 unsafe fn attach_info_inner(
     instance: JET_INSTANCE,
     szz: *mut c_void,
@@ -827,7 +953,7 @@ unsafe fn attach_info_inner(
         let Some(ext) = st.instances[&id].ext_backup.as_ref() else {
             return JET_errNoBackup;
         };
-        ext.db_files.iter().map(|(p, _)| p.clone()).collect()
+        ext.db_files.iter().map(|file| file.path.clone()).collect()
     };
     write_szz_out(szz, cb_max, pcb_actual, &items, wide)
 }
@@ -1052,6 +1178,7 @@ unsafe fn open_file_inner(
     pul_file_size_low: *mut u32,
     pul_file_size_high: *mut u32,
     wide: bool,
+    offset: u64,
 ) -> i32 {
     if !valid_array(phf_file, 1, true)
         || (!pul_file_size_low.is_null() && !valid_array(pul_file_size_low, 1, true))
@@ -1068,14 +1195,18 @@ unsafe fn open_file_inner(
         let Some(ext) = st.instances[&id].ext_backup.as_ref() else {
             return JET_errNoBackup;
         };
-        ext.db_files
-            .iter()
-            .find(|(p, _)| p.eq_ignore_ascii_case(&path))
-            .map(|(_, bytes)| bytes.clone())
+        ext.db_files.iter().find(|file| file.path.eq_ignore_ascii_case(&path))
     };
-    let Some(data) = data else {
+    let Some(file) = data else {
         return JET_errFileNotFound;
     };
+    // ESE backup.cxx, ErrBKOpenFile: a resumed read starts on a page
+    // boundary after the two header pages and the first database page.
+    let page = u64::from(file.page_size);
+    if offset != 0 && (offset < 3 * page || offset % page != 0 || offset > file.data.len() as u64) {
+        return JET_errInvalidParameter;
+    }
+    let data = file.data.clone();
     let len = data.len() as u64;
     let hf = st.next_file_handle;
     st.next_file_handle = hf.wrapping_add(1).max(1);
@@ -1086,7 +1217,7 @@ unsafe fn open_file_inner(
         .as_mut()
         .unwrap()
         .open_files
-        .insert(hf, OpenBackupFile { data, offset: 0 });
+        .insert(hf, OpenBackupFile { data, offset: offset as usize });
     phf_file.write_unaligned(hf);
     if !pul_file_size_low.is_null() {
         pul_file_size_low.write_unaligned(len as u32);
@@ -1111,6 +1242,7 @@ pub unsafe extern "win64" fn JetOpenFileInstanceA(
         pul_file_size_low,
         pul_file_size_high,
         false,
+        0,
     )
 }
 
@@ -1128,10 +1260,37 @@ pub unsafe extern "win64" fn JetOpenFileInstanceW(
         pul_file_size_low,
         pul_file_size_high,
         true,
+        0,
     )
 }
 
 pub use self::JetOpenFileInstanceA as JetOpenFileInstance;
+
+// Microsoft Extensible-Storage-Engine, jethdr.w and jetapi.cxx:
+// section index is ignored, requests for multiple sections return JET_wrnNyi.
+const JET_wrnNyi: JET_ERR = -1;
+
+pub unsafe extern "win64" fn JetOpenFileSectionInstanceA(
+    instance: JET_INSTANCE, name: LPCSTR, handle: *mut usize, _index: i32,
+    sections: i32, offset: u64, low: *mut u32, high: *mut i32,
+) -> JET_ERR {
+    if sections > 1 {
+        return JET_wrnNyi;
+    }
+    open_file_inner(instance, name, handle, low, high.cast(), false, offset)
+}
+
+pub unsafe extern "win64" fn JetOpenFileSectionInstanceW(
+    instance: JET_INSTANCE, name: LPCWSTR, handle: *mut usize, _index: i32,
+    sections: i32, offset: u64, low: *mut u32, high: *mut i32,
+) -> JET_ERR {
+    if sections > 1 {
+        return JET_wrnNyi;
+    }
+    open_file_inner(instance, name.cast(), handle, low, high.cast(), true, offset)
+}
+
+pub use self::JetOpenFileSectionInstanceA as JetOpenFileSectionInstance;
 
 pub unsafe extern "win64" fn JetOpenFileA(
     sz_file_name: LPCSTR,
@@ -1146,6 +1305,7 @@ pub unsafe extern "win64" fn JetOpenFileA(
         pul_file_size_low,
         pul_file_size_high,
         false,
+        0,
     )
 }
 
@@ -1162,6 +1322,7 @@ pub unsafe extern "win64" fn JetOpenFileW(
         pul_file_size_low,
         pul_file_size_high,
         true,
+        0,
     )
 }
 

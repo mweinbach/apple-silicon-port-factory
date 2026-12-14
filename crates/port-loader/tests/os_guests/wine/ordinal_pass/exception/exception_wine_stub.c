@@ -116,7 +116,7 @@ int main(void) {
     /* The two Wine syscall dispatchers use extensionless module strings
      * and the instruction pointer in the original context. */
     CHECK(!probe(GetProcAddress(u, "NtBindCompositionSurface"), "win32u", "NtBindCompositionSurface", TRUE));
-    CHECK(!probe(GetProcAddress(nt, "NtApphelpCacheControl"), "ntdll", "NtApphelpCacheControl", TRUE));
+    CHECK(!probe(GetProcAddress(nt, "NtMapUserPhysicalPagesScatter"), "ntdll", "NtMapUserPhysicalPagesScatter", TRUE));
     CHECK(!probe(named, "gdi32.dll", name, FALSE));
     puts("PASS exception_wine_stub");
     return 0;

@@ -29,8 +29,29 @@ use std::sync::{Mutex, OnceLock};
 mod data;
 use data::parts::{get_body as msg_get_body, with_body};
 mod dates;
+mod ess65;
+pub use ess65::*;
+// @exports EssContentHintDecodeEx EssContentHintEncodeEx EssKeyExchPreferenceDecodeEx EssKeyExchPreferenceEncodeEx
+// @exports EssMLHistoryDecodeEx EssMLHistoryEncodeEx EssReceiptDecodeEx EssReceiptEncodeEx
+// @exports EssReceiptRequestDecodeEx EssReceiptRequestEncodeEx EssSecurityLabelDecodeEx EssSecurityLabelEncodeEx
+mod hash_table;
 mod headers;
 mod helpers;
+mod retail;
+mod mime115;
+pub use mime115::*;
+// @exports HrAthGetFileName HrAthGetFileNameW MimeEditCreateMimeDocument
+// @exports MimeEditDocumentFromStream MimeEditGetBackgroundImageUrl MimeEditIsSafeToRun MimeEditViewSource
+pub use retail::*;
+// @exports HrAttachDataFromBodyPart HrAttachDataFromFile HrFreeAttachData
+// @exports HrGetAttachIcon HrGetAttachIconByFile HrGetDisplayNameWithSizeForFile
+// @exports HrGetLastOpenFileDirectory HrGetLastOpenFileDirectoryW HrSaveAttachToFile
+// @exports MimeOleAlgNameFromSMimeCap MimeOleAlgStrengthFromSMimeCap
+// @exports MimeOleSMimeCapAddCert MimeOleSMimeCapAddSMimeCap
+// @exports MimeOleSMimeCapGetEncAlg MimeOleSMimeCapGetHashAlg
+// @exports MimeOleSMimeCapInit MimeOleSMimeCapRelease
+// @exports MimeOleSMimeCapsFromDlg MimeOleSMimeCapsFull MimeOleSMimeCapsToDlg
+mod message_parts;
 mod parameters;
 mod properties;
 mod range_list;
@@ -40,17 +61,22 @@ mod table;
 pub use table::MimeOleCreateHeaderTable;
 // @exports CreateRangeList
 pub use range_list::CreateRangeList;
+// @exports MimeOleCreateHashTable
+pub use hash_table::MimeOleCreateHashTable;
+// @exports MimeOleCreateMessageParts
+pub use message_parts::MimeOleCreateMessageParts;
 // @exports GetDllMajorVersion MimeOleConvertEnrichedToHTML MimeOleGenerateFileName
 // @exports MimeOleGetCertsFromThumbprints MimeOleGetContentTypeExt MimeOleGetExtContentType
 // @exports MimeOleGetFileExtension MimeOleGetFileInfo MimeOleGetFileInfoW
 // @exports MimeOleGetRelatedSection MimeOleOpenFileStream MimeOleParseMhtmlUrl
 // @exports MimeOleParseRfc822Address MimeOleParseRfc822AddressW MimeOleStripHeaders
+// @exports MimeOleUnEscapeStringInPlace
 pub use helpers::{
     GetDllMajorVersion, MimeOleConvertEnrichedToHTML, MimeOleGenerateFileName,
     MimeOleGetCertsFromThumbprints, MimeOleGetContentTypeExt, MimeOleGetExtContentType,
     MimeOleGetFileExtension, MimeOleGetFileInfo, MimeOleGetFileInfoW, MimeOleGetRelatedSection,
     MimeOleOpenFileStream, MimeOleParseMhtmlUrl, MimeOleParseRfc822Address,
-    MimeOleParseRfc822AddressW, MimeOleStripHeaders,
+    MimeOleParseRfc822AddressW, MimeOleStripHeaders, MimeOleUnEscapeStringInPlace,
 };
 // @exports MimeOleEncodeHeader MimeOleDecodeHeader
 pub use headers::{MimeOleDecodeHeader, MimeOleEncodeHeader, Rfc1522Info};
@@ -1095,9 +1121,34 @@ struct MimeBodyInner {
     state: Mutex<MimeBodyState>,
 }
 
+// A copied COM header does not own a Rust message or body. Track the
+// payload address so Drop also retires instances released by internal code.
+static LIVE_MIME: std::sync::LazyLock<Mutex<HashMap<usize, usize>>> =
+    std::sync::LazyLock::new(Default::default);
+
+fn new_tracked_mime<T>(table: *const usize, inner: T) -> *mut ComObj<T> {
+    let raw = ComObj::new(table, inner);
+    let payload = raw as usize + std::mem::offset_of!(ComObj<T>, inner);
+    LIVE_MIME.lock().unwrap_or_else(|e| e.into_inner()).insert(payload, table as usize);
+    raw
+}
+
+fn live_mime<T>(object: LPVOID, table: *const usize) -> bool {
+    let Some(payload) = (object as usize).checked_add(std::mem::offset_of!(ComObj<T>, inner)) else {
+        return false;
+    };
+    LIVE_MIME.lock().unwrap_or_else(|e| e.into_inner()).get(&payload) == Some(&(table as usize))
+}
+
+impl Drop for MimeBodyInner {
+    fn drop(&mut self) {
+        LIVE_MIME.lock().unwrap_or_else(|e| e.into_inner()).remove(&(self as *mut Self as usize));
+    }
+}
+
 fn new_mime_body_obj(handle: usize) -> *mut ComObj<MimeBodyInner> {
     let default_cs = charset_state().lock().unwrap_or_else(|e| e.into_inner()).default_handle;
-    ComObj::new(
+    new_tracked_mime(
         body_vtbl(),
         MimeBodyInner {
             state: Mutex::new(MimeBodyState {
@@ -1583,6 +1634,7 @@ unsafe impl Sync for MimeMessageInner {}
 
 impl Drop for MimeMessageInner {
     fn drop(&mut self) {
+        LIVE_MIME.lock().unwrap_or_else(|e| e.into_inner()).remove(&(self as *mut Self as usize));
         if !self.root_body.is_null() {
             unsafe {
                 ComObj::release(self.root_body);
@@ -1874,7 +1926,7 @@ fn msg_vtbl() -> *const usize {
 
 fn new_mime_message_obj() -> *mut ComObj<MimeMessageInner> {
     let root = new_mime_body_obj(1);
-    ComObj::new(msg_vtbl(), MimeMessageInner { root_body: root, flags: Mutex::new(0) })
+    new_tracked_mime(msg_vtbl(), MimeMessageInner { root_body: root, flags: Mutex::new(0) })
 }
 
 // ---------------------------------------------------------------------------
@@ -1888,6 +1940,8 @@ enum InetCommClass {
     MimeSecurity,
     MimeAllocator,
     VirtualStream,
+    HashTable,
+    MimeMessageParts,
 }
 
 struct InetCommCfInner {
@@ -1925,6 +1979,8 @@ unsafe extern "win64" fn cf_create_instance(
         InetCommClass::MimeSecurity => MimeOleCreateSecurity(&mut obj),
         InetCommClass::MimeAllocator => MimeOleGetAllocator(&mut obj),
         InetCommClass::VirtualStream => MimeOleCreateVirtualStream(&mut obj),
+        InetCommClass::HashTable => hash_table::create_uninitialized(&mut obj),
+        InetCommClass::MimeMessageParts => MimeOleCreateMessageParts(&mut obj),
     };
     if hr < 0 || obj.is_null() {
         return hr;
@@ -1988,6 +2044,10 @@ pub unsafe extern "win64" fn DllGetClassObject(
         InetCommClass::MimeAllocator
     } else if clsid == CLSID_IVirtualStream {
         InetCommClass::VirtualStream
+    } else if clsid == hash_table::CLSID_IHASH_TABLE {
+        InetCommClass::HashTable
+    } else if clsid == message_parts::CLSID_IMIME_MESSAGE_PARTS {
+        InetCommClass::MimeMessageParts
     } else {
         return CLASS_E_CLASSNOTAVAILABLE;
     };
@@ -2034,6 +2094,9 @@ pub unsafe extern "win64" fn MimeOleClearDirtyTree(tree: LPVOID) -> HRESULT {
         || inaccessible(tree as usize, std::mem::size_of::<Message>(), false).is_some()
     {
         return E_INVALIDARG;
+    }
+    if !live_mime::<MimeMessageInner>(tree, msg_vtbl()) {
+        return E_NOINTERFACE;
     }
     let Some(message) = Message::from_iface(tree, msg_vtbl()) else {
         log::warn!("inetcomm MimeOleClearDirtyTree unsupported foreign message tree");
@@ -2264,6 +2327,9 @@ mod tests {
             "MimeOleSetCompatMode",
             "MimeOleGenerateMID",
             "MimeOleFileTimeToInetDate",
+            "MimeOleCreateHashTable",
+            "MimeOleCreateMessageParts",
+            "MimeOleUnEscapeStringInPlace",
         ] {
             assert!(
                 crate::lookup("inetcomm.dll", sym).is_some(),
@@ -2381,6 +2447,26 @@ mod tests {
             assert_eq!(DllGetClassObject(&CLSID_IMimeMessage, &IID_IClassFactory, &mut cf), S_OK);
             assert!(!cf.is_null());
             assert_eq!(com_call_release(cf), 0);
+
+            let mut cf_ht: LPVOID = ptr::null_mut();
+            assert_eq!(
+                DllGetClassObject(&hash_table::CLSID_IHASH_TABLE, &IID_IClassFactory, &mut cf_ht),
+                S_OK
+            );
+            assert!(!cf_ht.is_null());
+            assert_eq!(com_call_release(cf_ht), 0);
+
+            let mut cf_mp: LPVOID = ptr::null_mut();
+            assert_eq!(
+                DllGetClassObject(
+                    &message_parts::CLSID_IMIME_MESSAGE_PARTS,
+                    &IID_IClassFactory,
+                    &mut cf_mp
+                ),
+                S_OK
+            );
+            assert!(!cf_mp.is_null());
+            assert_eq!(com_call_release(cf_mp), 0);
         }
     }
 }

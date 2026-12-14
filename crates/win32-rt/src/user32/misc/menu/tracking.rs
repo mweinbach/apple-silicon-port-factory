@@ -64,6 +64,18 @@ pub unsafe extern "win64" fn EndMenu() -> BOOL {
     }
 }
 
+/// Notifies an active popup menu tracking session on the calling thread that
+/// a drag operation has left the menu surface (`NtUserMNDragLeave`).
+pub(crate) fn mn_drag_leave() -> BOOL {
+    let tid = crate::teb::thread_id();
+    let all = active();
+    if all.iter().any(|entry| entry.tid == tid && !entry.ended) {
+        TRUE
+    } else {
+        FALSE
+    }
+}
+
 struct Pane {
     menu: usize,
     hwnd: HWND,

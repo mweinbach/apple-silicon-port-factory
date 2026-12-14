@@ -7,6 +7,8 @@
 pub mod com;
 pub mod context;
 pub mod device;
+mod layer102;
+pub use layer102::{D3D11CoreCreateLayeredDevice, D3D11CoreGetLayeredDeviceSize};
 pub mod interop;
 mod kmt;
 pub mod resources;
@@ -74,6 +76,8 @@ pub use kmt::D3DKMTSetDisplayPrivateDriverFormat;
 
 pub static EXPORTS: &[crate::Export] = exports![
     D3D11CoreCreateDevice,
+    D3D11CoreCreateLayeredDevice,
+    D3D11CoreGetLayeredDeviceSize,
     D3D11CoreRegisterLayers,
     D3D11CreateDevice,
     D3D11CreateDeviceAndSwapChain,

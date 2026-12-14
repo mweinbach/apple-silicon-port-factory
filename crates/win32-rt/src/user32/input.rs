@@ -11,7 +11,7 @@ pub(crate) use groups::{register_system_thread_no_merge, set_thread_queue_merge}
 mod foreground;
 // @exports LockSetForegroundWindow SetProcessLaunchForegroundPolicy
 pub use foreground::{LockSetForegroundWindow, SetProcessLaunchForegroundPolicy};
-pub(crate) use foreground::allow_set_foreground_window;
+pub(crate) use foreground::{allow_foreground_activation, allow_set_foreground_window};
 mod delegation;
 // @exports CliImmSetHotKey DelegateInput UndelegateInput
 pub use delegation::{CliImmSetHotKey, DelegateInput, UndelegateInput, is_child_window_dpi_message_enabled};
@@ -21,14 +21,15 @@ pub(crate) use delegation::{
     is_window_broadcasting_dpi_to_children, is_window_gdi_scaled_dpi_message_enabled,
 };
 pub(crate) mod inject;
+pub(crate) mod ext;
 
 pub(crate) fn soft_key_blocked() -> bool {
     groups::injection_blocked()
 }
 mod layout;
-pub(crate) use layout::active as layout_in_use;
+pub(crate) use layout::{active as layout_in_use, load_checked, set_thread_layout_handles};
 pub(super) mod touch;
-pub(crate) use touch::discard_pointer_frame;
+pub(crate) use touch::{current_pointer_frame_times, discard_pointer_frame, inject_gesture_packet};
 // @exports RegisterTouchWindow UnregisterTouchWindow IsTouchWindow GetGestureConfig SetGestureConfig
 // @exports InitializeTouchInjection InjectTouchInput CreateSyntheticPointerDevice
 // @exports DestroySyntheticPointerDevice InjectSyntheticPointerInput
@@ -57,7 +58,8 @@ pub use pointer::{
     IsMouseInPointerEnabled,
 };
 pub(crate) use pointer::{
-    enable_mouse_in_pointer_for_thread, enable_mouse_in_pointer_for_window, pointer_info_list,
+    auto_promote_mouse_in_pointer, enable_mouse_in_pointer_for_thread,
+    enable_mouse_in_pointer_for_window, pointer_info_list, promote_mouse_in_pointer,
     record_mouse_move,
 };
 
@@ -437,8 +439,8 @@ fn tooltip_dismiss_state() -> std::sync::MutexGuard<'static, TooltipDismiss> {
 /// Registers or unregisters `hwnd` for `WM_TOOLTIPDISMISS` (`0x0345`) on
 /// solitary Ctrl release or Ctrl+Shift+F10, auto-unregistering upon delivery.
 pub(crate) unsafe fn register_tooltip_dismiss(hwnd: HWND, td_flags: u32) -> BOOL {
-    const TDF_REGISTER: u32 = 0;
-    const TDF_UNREGISTER: u32 = 1;
+    const TDF_REGISTER: u32 = 1;
+    const TDF_UNREGISTER: u32 = 2;
     let h = hwnd as usize;
     if !window::exists(h) {
         set_error(e::INVALID_WINDOW_HANDLE);
@@ -1004,12 +1006,51 @@ fn normalize_macos_chars(vk: u32, chars: Vec<u16>) -> Vec<u16> {
         .collect()
 }
 
+thread_local! {
+    static FORCE_NUMPAD_TRANSLATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(crate) fn force_enable_numpad_translation(force: BOOL) -> usize {
+    FORCE_NUMPAD_TRANSLATION.with(|c| c.replace(force != FALSE) as usize)
+}
+
+fn forced_numpad_char(vk: u32, scan: u32) -> Option<u16> {
+    if !FORCE_NUMPAD_TRANSLATION.with(std::cell::Cell::get) {
+        return None;
+    }
+    // Non-extended numpad scan codes (0x47..=0x53) translate to digits / '.'
+    // even when NumLock is off and VK is a navigation key (VK_HOME..VK_DELETE).
+    if scan & 0x0100 != 0 {
+        return None;
+    }
+    match (vk, scan & 0xFF) {
+        (0x2D, 0x52) => Some(b'0' as u16), // VK_INSERT -> '0'
+        (0x23, 0x4F) => Some(b'1' as u16), // VK_END -> '1'
+        (0x28, 0x50) => Some(b'2' as u16), // VK_DOWN -> '2'
+        (0x22, 0x51) => Some(b'3' as u16), // VK_NEXT -> '3'
+        (0x25, 0x4B) => Some(b'4' as u16), // VK_LEFT -> '4'
+        (0x0C, 0x4C) => Some(b'5' as u16), // VK_CLEAR -> '5'
+        (0x27, 0x4D) => Some(b'6' as u16), // VK_RIGHT -> '6'
+        (0x24, 0x47) => Some(b'7' as u16), // VK_HOME -> '7'
+        (0x26, 0x48) => Some(b'8' as u16), // VK_UP -> '8'
+        (0x21, 0x49) => Some(b'9' as u16), // VK_PRIOR -> '9'
+        (0x2E, 0x53) => Some(b'.' as u16), // VK_DELETE -> '.'
+        _ => None,
+    }
+}
+
 /// `ToUnicode` backed by the active macOS keyboard layout (`UCKeyTranslate`
 /// over the cached `'uchr'` table), falling back to the static US layout table
 /// when headless/unavailable or for unmapped keys.
 pub unsafe extern "win64" fn ToUnicode(vk: u32, scan: u32, state: *const u8, buf: *mut u16, cap: i32, flags: u32) -> i32 {
     // High bit of scan code signals key-up (no translation on Windows).
-    if scan & 0x8000 != 0 || !keymap::is_character_vk(vk) {
+    if scan & 0x8000 != 0 {
+        return 0;
+    }
+    if let Some(ch) = forced_numpad_char(vk, scan) {
+        return write_utf16_result(&[ch], buf, cap);
+    }
+    if !keymap::is_character_vk(vk) {
         return 0;
     }
     let (shift, caps, ctrl, alt) = if state.is_null() {
@@ -1690,8 +1731,9 @@ fn native_key_with_target(k: NativeKey, target_override: Option<usize>) {
     // raw-keyboard registration opted out via RIDEV_NOHOTKEYS.
     // Raw input (WM_INPUT) is a separate device-input stream, so deliver the raw
     // keyboard record before consuming the legacy keydown via WM_HOTKEY.
+    let target_hwnd = target_override.filter(|&h| h != 0).unwrap_or_else(|| FOCUS.load(Ordering::Acquire));
     let mut raw_delivered = false;
-    if k.down && !raw_nohotkeys_active() {
+    if k.down && !raw_nohotkeys_active() && !ext::keyboard_intercept_active(target_hwnd) {
         let mut mods = 0u32;
         if alt {
             mods |= 0x0001; // MOD_ALT
@@ -1708,37 +1750,41 @@ fn native_key_with_target(k: NativeKey, target_override: Option<usize>) {
         let is_repeat = was_down || k.repeat;
         if !ll_checked
             && super::misc::has_hooks(super::misc::WH_KEYBOARD_LL)
-            && super::misc::has_matching_hotkey(mods, key.vk as u32)
+            && (super::misc::has_matching_hotkey(mods, key.vk as u32)
+                || ext::has_matching_shell_hotkey(mods, key.vk as u32))
         {
             // Defer both WH_KEYBOARD_LL evaluation and conditional raw + WM_HOTKEY
             // delivery onto the hook-owning Win32 thread so a suppressing hook blocks both.
             let raw_key = *key;
             let vk = key.vk as u32;
             let scan = key.scan as u32;
-            let ext = key.ext;
+            let ext_flag = key.ext;
             let up = !k.down;
             let q = super::misc::ll_hook_owner_tid(super::misc::WH_KEYBOARD_LL)
                 .map(message::queue_for)
                 .or_else(|| {
-                    let target = target_override
-                        .filter(|&h| h != 0)
-                        .unwrap_or_else(|| FOCUS.load(Ordering::Acquire));
-                    window::get(target).and_then(|w| message::queue_of(w.tid))
+                    window::get(target_hwnd).and_then(|w| message::queue_of(w.tid))
                 });
             if let Some(q) = q {
                 q.call(move || {
-                    if !dispatch_keyboard_ll_hook(msg, vk, scan, ext, alt_after, up, time) {
+                    if !dispatch_keyboard_ll_hook(msg, vk, scan, ext_flag, alt_after, up, time) {
                         raw_keyboard(&raw_key, true, msg);
-                        let _ = super::misc::try_dispatch_hotkey(mods, vk, is_repeat);
+                        if !super::misc::try_dispatch_hotkey(mods, vk, is_repeat) {
+                            let _ = ext::try_dispatch_shell_hotkey(mods, vk, is_repeat);
+                        }
                     }
                 });
                 return;
             }
         }
-        if super::misc::has_matching_hotkey(mods, key.vk as u32) {
+        if super::misc::has_matching_hotkey(mods, key.vk as u32)
+            || ext::has_matching_shell_hotkey(mods, key.vk as u32)
+        {
             raw_keyboard(key, k.down, msg);
             raw_delivered = true;
-            if super::misc::try_dispatch_hotkey(mods, key.vk as u32, is_repeat) {
+            if super::misc::try_dispatch_hotkey(mods, key.vk as u32, is_repeat)
+                || ext::try_dispatch_shell_hotkey(mods, key.vk as u32, is_repeat)
+            {
                 if !ll_checked {
                     defer_keyboard_ll_hook(0, msg, key.vk as u32, key.scan as u32, key.ext, alt_after, !k.down, time);
                 }
@@ -1746,7 +1792,7 @@ fn native_key_with_target(k: NativeKey, target_override: Option<usize>) {
             }
         }
     }
-    let target = target_override.filter(|&h| h != 0).unwrap_or_else(|| FOCUS.load(Ordering::Acquire));
+    let target = target_hwnd;
     if target == 0 || !window::effective_child_enabled(target) {
         if !ll_checked {
             defer_keyboard_ll_hook(target, msg, key.vk as u32, key.scan as u32, key.ext, alt_after, !k.down, time);
@@ -2330,14 +2376,66 @@ const GIDC_REMOVAL: usize = 2;
 const RID_INPUT: u32 = 0x1000_0003;
 const RID_HEADER: u32 = 0x1000_0005;
 const HEADER_SIZE: usize = 24;
-const FAKE_MOUSE_DEVICE: usize = 0x0001_0001;
-const FAKE_KEYBOARD_DEVICE: usize = 0x0001_0002;
+pub(crate) const FAKE_MOUSE_DEVICE: usize = 0x0001_0001;
+pub(crate) const FAKE_KEYBOARD_DEVICE: usize = 0x0001_0002;
+const FAKE_MOUSE_PATH: &str =
+    "\\\\?\\HID#VID_05AC&PID_0001#Mouse#{378de44c-56ef-11d1-bc8c-00a0c91405dd}";
+const FAKE_KEYBOARD_PATH: &str =
+    "\\\\?\\HID#VID_05AC&PID_0002#Keyboard#{884b96c3-56ef-11d1-bc8c-00a0c91405dd}";
 /// Base tag for Raw Input `HANDLE`s backed by `misc::hid::Device` (`inst >= 1`).
 const HID_RAW_HANDLE_BASE: usize = 0x0001_0000_0000;
 
 #[inline]
-fn raw_hid_handle(inst: u32) -> usize {
+pub(crate) fn raw_hid_handle(inst: u32) -> usize {
     HID_RAW_HANDLE_BASE | (inst as usize)
+}
+
+/// Resolved live raw-input device backed by existing `user32::input` / `misc::hid`
+/// metadata.
+pub(crate) enum RawInputDeviceKind {
+    Mouse,
+    Keyboard,
+    Hid(std::sync::Arc<crate::misc::hid::Device>),
+}
+
+/// Resolves a live raw-input device handle without starting host HID backends.
+pub(crate) fn resolve_raw_input_device(h_device: usize) -> Option<RawInputDeviceKind> {
+    if h_device == FAKE_MOUSE_DEVICE {
+        Some(RawInputDeviceKind::Mouse)
+    } else if h_device == FAKE_KEYBOARD_DEVICE {
+        Some(RawInputDeviceKind::Keyboard)
+    } else {
+        hid_inst_from_raw_handle(h_device)
+            .and_then(crate::misc::hid::device_by_inst)
+            .map(RawInputDeviceKind::Hid)
+    }
+}
+
+/// Looks up a live raw-input device handle by its Win32 (`\\?\...`) or NT
+/// (`\??\...`) device interface path (ASCII case-insensitive), without starting
+/// host HID backends.
+pub(crate) fn find_raw_input_device_by_path(path: &str) -> Option<usize> {
+    fn strip_device_prefix(p: &str) -> Option<&str> {
+        p.strip_prefix("\\\\?\\").or_else(|| p.strip_prefix("\\??\\"))
+    }
+    let query = strip_device_prefix(path)?;
+    if query.is_empty() {
+        return None;
+    }
+    if strip_device_prefix(FAKE_MOUSE_PATH).is_some_and(|p| p.eq_ignore_ascii_case(query)) {
+        return Some(FAKE_MOUSE_DEVICE);
+    }
+    if strip_device_prefix(FAKE_KEYBOARD_PATH).is_some_and(|p| p.eq_ignore_ascii_case(query)) {
+        return Some(FAKE_KEYBOARD_DEVICE);
+    }
+    crate::misc::hid::devices()
+        .into_iter()
+        .find(|d| {
+            d.connected()
+                && strip_device_prefix(d.path.as_str())
+                    .is_some_and(|p| p.eq_ignore_ascii_case(query))
+        })
+        .map(|d| raw_hid_handle(d.inst))
 }
 
 #[inline]
@@ -2830,9 +2928,9 @@ unsafe fn raw_device_info_impl(h_device: usize, cmd: u32, data: *mut u8, pcb_siz
     match cmd {
         RIDI_DEVICENAME => {
             let name: &str = if is_mouse {
-                "\\\\?\\HID#VID_05AC&PID_0001#Mouse#{378de44c-56ef-11d1-bc8c-00a0c91405dd}"
+                FAKE_MOUSE_PATH
             } else if is_kbd {
-                "\\\\?\\HID#VID_05AC&PID_0002#Keyboard#{884b96c3-56ef-11d1-bc8c-00a0c91405dd}"
+                FAKE_KEYBOARD_PATH
             } else {
                 hid_dev.as_ref().unwrap().path.as_str()
             };
@@ -2964,6 +3062,150 @@ pub unsafe extern "win64" fn GetLastInputInfo(plii: *mut u8) -> BOOL {
     };
     (plii.add(4) as *mut u32).write_unaligned(dw_time);
     TRUE
+}
+
+/// Marks a live guest window to receive raw mouse (`(1, 2)`) `WM_INPUT` records
+/// (`NtUserMarkWindowForRawMouse`), updating `RAW_REGS` without touching host
+/// HID services.
+pub(crate) fn mark_window_for_raw_mouse(hwnd: usize) -> NTSTATUS {
+    const STATUS_INVALID_HANDLE: NTSTATUS = 0xc000_0008u32 as NTSTATUS;
+    if hwnd == 0 || hwnd == window::DESKTOP_HWND {
+        return STATUS_INVALID_HANDLE;
+    }
+    let Some(w) = window::get(hwnd) else {
+        return STATUS_INVALID_HANDLE;
+    };
+    if w.data().destroying {
+        return STATUS_INVALID_HANDLE;
+    }
+    let tid = crate::teb::thread_id();
+    let mut regs = RAW_REGS.lock().unwrap();
+    regs.retain(|r| !(r.page == 1 && r.usage == 2 && !is_page_only(r.flags)));
+    regs.push(RawReg {
+        page: 1,
+        usage: 2,
+        flags: 0,
+        target: hwnd,
+        tid,
+        devnotify_after_inst: 0,
+    });
+    drop(regs);
+    super::cursor::update_state();
+    0
+}
+
+/// Delivers a guest-local synthetic HID injection report (`RIM_TYPEHID`) to any
+/// active `RegisterRawInputDevices` listener matching `(usage_page, usage)`.
+pub(crate) fn deliver_synthetic_hid_raw(
+    device: usize,
+    usage_page: u16,
+    usage: u16,
+    report: &[u8],
+) {
+    record_last_input(tick_ms());
+    let reg = raw_reg_matches(&RAW_REGS.lock().unwrap(), usage_page, usage);
+    let Some((target, fg)) = reg.and_then(raw_active_target) else {
+        return;
+    };
+    let wparam = if fg { 0 } else { 1 }; // RIM_INPUT / RIM_INPUTSINK
+    let total_size = (HEADER_SIZE + 8 + report.len()) as u32;
+    let mut v = header(RIM_TYPEHID, total_size, device, wparam);
+    v.extend_from_slice(&(report.len() as u32).to_le_bytes()); // RAWHID.dwSizeHid
+    v.extend_from_slice(&1u32.to_le_bytes()); // RAWHID.dwCount
+    v.extend_from_slice(report);
+    let h = raw_store(v);
+    post_input_to(target, wm::INPUT, wparam, h as isize, Vec::new());
+}
+
+/// Promotes an active guest pointer contact (`2..=65535`) on the calling thread
+/// to a synthesized guest mouse message (`NtUserPromotePointer`).
+pub(crate) fn promote_pointer(pointer_id: u32, flags: u32) -> BOOL {
+    if !(2..=65535).contains(&pointer_id) || (flags & 0xFF00_0000) != 0 {
+        set_error(e::INVALID_PARAMETER);
+        return FALSE;
+    }
+    let (target, _source, kind, pointer_flags, pixel) = match touch::current_contact_info(pointer_id)
+    {
+        Ok(info) => info,
+        Err(code) => {
+            set_error(code);
+            return FALSE;
+        }
+    };
+    inject::post_promoted_pointer_mouse(target, pointer_flags, kind, pixel, pointer_id)
+}
+
+/// Retrieves a deterministic 16-byte proprietary GUID for an active 32-bit
+/// `pointer_id` on the calling thread (`NtUserGetPointerProprietaryId`).
+/// Failure sets `ERROR_NO_DATA` (or parameter/access error) without modifying
+/// `*out_guid`.
+pub(crate) unsafe fn pointer_proprietary_id(pointer_id: u32, out_guid: *mut [u8; 16]) -> BOOL {
+    const ERROR_NO_DATA: u32 = 232;
+    if out_guid.is_null() {
+        set_error(e::INVALID_PARAMETER);
+        return FALSE;
+    }
+    if !crate::user32::guest::valid(out_guid as usize, 16, true) {
+        set_error(e::NOACCESS);
+        return FALSE;
+    }
+    if pointer_id == 0 {
+        set_error(ERROR_NO_DATA);
+        return FALSE;
+    }
+    let (_target, source, kind, _flags, _pixel) = match touch::current_contact_info(pointer_id) {
+        Ok(info) => info,
+        Err(code) => {
+            let err_code = if code == e::INVALID_PARAMETER {
+                ERROR_NO_DATA
+            } else {
+                code
+            };
+            set_error(err_code);
+            return FALSE;
+        }
+    };
+    let mix = |mut z: u64| -> u64 {
+        z = z.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    };
+    let seed = ((source as u64) << 8) ^ (kind as u64) ^ 0x504f_494e_5445_5200;
+    let lo = mix(seed);
+    let hi = mix(seed ^ 0xa5a5_5a5a_f00d_cafe);
+    let mut guid = [0u8; 16];
+    guid[0..8].copy_from_slice(&lo.to_le_bytes());
+    guid[8..16].copy_from_slice(&hi.to_le_bytes());
+    // RFC 4122 version 4 / variant 1 tags so the GUID is always well-formed and non-zero.
+    guid[7] = (guid[7] & 0x0F) | 0x40;
+    guid[8] = (guid[8] & 0x3F) | 0x80;
+    out_guid.write_unaligned(guid);
+    TRUE
+}
+
+/// Activates a live top-level guest window as the guest foreground window via
+/// brokered foreground activation (`NtUserSetBrokeredForeground`), bypassing
+/// `LockSetForegroundWindow` within the guest virtual desktop.
+pub(crate) unsafe fn set_brokered_foreground(hwnd: HWND) -> BOOL {
+    let h = hwnd as usize;
+    if h == 0 || h == window::DESKTOP_HWND {
+        set_error(e::INVALID_WINDOW_HANDLE);
+        return FALSE;
+    }
+    let Some(w) = window::get(h) else {
+        set_error(e::INVALID_WINDOW_HANDLE);
+        return FALSE;
+    };
+    {
+        let d = w.data();
+        if d.destroying || d.parent != 0 || d.message_only {
+            set_error(e::INVALID_WINDOW_HANDLE);
+            return FALSE;
+        }
+    }
+    let _ = foreground::allow_foreground_activation();
+    SetForegroundWindow(hwnd)
 }
 
 #[cfg(test)]

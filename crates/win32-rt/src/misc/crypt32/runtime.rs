@@ -7,7 +7,7 @@
 use super::{crypt_error, guest_readable, guest_writable, headers::valid_callback, oid};
 use crate::handles::HandleTable;
 use crate::misc::msasn1;
-use crate::types::{err, BOOL, FALSE, HANDLE, TRUE};
+use crate::types::{err, BOOL, HANDLE, TRUE};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr::null_mut;
@@ -280,59 +280,10 @@ pub unsafe extern "win64" fn I_CryptGetOssGlobal(id: u32) -> BOOL {
     })
 }
 
-// Wine documents only the first 20 readable bytes of the private descriptor,
-// cache ownership and the miss result. Keep an owned descriptor for a real
-// empty cache. No pointer or key layout is inferred from the opaque DWORDs.
-static CACHES: HandleTable<[u8; 20]> = HandleTable::new(0x4352_4c00, 4);
-
-pub unsafe extern "win64" fn I_CryptCreateLruCache(desc: *const u8, out: *mut HANDLE) -> BOOL {
-    if !guest_readable(desc, 20) || !guest_writable(out, 1) {
-        return crypt_error(err::ERROR_INVALID_PARAMETER);
-    }
-    let cache = CACHES.insert(desc.cast::<[u8; 20]>().read_unaligned());
-    out.write_unaligned(cache as HANDLE);
-    TRUE
-}
-
-pub unsafe extern "win64" fn I_CryptCreateLruEntry(cache: HANDLE, _a: u32, _b: u32) -> BOOL {
-    if !CACHES.contains(cache as usize) {
-        return crypt_error(err::ERROR_INVALID_HANDLE);
-    }
-    log::warn!("I_CryptCreateLruEntry: no entry codec for private cache descriptors");
-    crypt_error(err::ERROR_NOT_SUPPORTED)
-}
-
-pub unsafe extern "win64" fn I_CryptFindLruEntry(_a: u32, _b: u32) -> BOOL {
-    // Wine main.c declares two DWORDs, neither is a Win64 cache handle.
-    // The empty cache has no insertion path. A miss preserves LastError.
-    log::debug!("I_CryptFindLruEntry: empty cache miss");
-    FALSE
-}
-
-pub unsafe extern "win64" fn I_CryptFindLruEntryData(_a: u32, _b: u32, _c: u32) -> BOOL {
-    log::debug!("I_CryptFindLruEntryData: empty cache miss");
-    FALSE
-}
-
-pub unsafe extern "win64" fn I_CryptFlushLruCache(cache: HANDLE, _a: u32, _b: u32) -> u32 {
-    if !CACHES.contains(cache as usize) {
-        crypt_error(err::ERROR_INVALID_HANDLE);
-    }
-    0
-}
-
-pub unsafe extern "win64" fn I_CryptFreeLruCache(cache: HANDLE, _a: u32, _b: u32) -> HANDLE {
-    if CACHES.remove(cache as usize).is_none() {
-        crypt_error(err::ERROR_INVALID_HANDLE);
-        return null_mut();
-    }
-    cache
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::ptr::null;
+    use crate::types::FALSE;
 
     #[test]
     fn asynchronous_parameter_bag_retains_oid_and_expires_at_close() {
@@ -417,27 +368,6 @@ mod tests {
             assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_HANDLE);
             assert_eq!(I_CryptGetOssGlobal(9), FALSE);
             assert_eq!(crate::teb::last_error(), err::ERROR_NOT_SUPPORTED);
-        }
-    }
-
-    #[test]
-    fn lru_cache_has_a_checked_lifetime_and_no_invented_hits() {
-        unsafe {
-            let mut handle = null_mut();
-            assert_eq!(I_CryptCreateLruCache(null(), &mut handle), FALSE);
-            assert_eq!(I_CryptCreateLruCache([0u8; 20].as_ptr(), &mut handle), TRUE);
-            assert_ne!(handle, null_mut());
-            assert_eq!(I_CryptCreateLruEntry(handle, 0, 0), FALSE);
-            assert_eq!(crate::teb::last_error(), err::ERROR_NOT_SUPPORTED);
-            crate::teb::set_last_error(0x1234);
-            assert_eq!(I_CryptFindLruEntry(0, 0), FALSE);
-            assert_eq!(I_CryptFindLruEntryData(1, 2, 3), FALSE);
-            assert_eq!(crate::teb::last_error(), 0x1234);
-            assert_eq!(I_CryptFlushLruCache(handle, 0, 0), 0);
-            assert_eq!(I_CryptFreeLruCache(handle, 0, 0), handle);
-            assert_eq!(I_CryptCreateLruEntry(handle, 0, 0), FALSE);
-            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_HANDLE);
-            assert_eq!(I_CryptFreeLruCache(handle, 0, 0), null_mut());
         }
     }
 }

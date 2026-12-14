@@ -49,13 +49,78 @@ pub mod keymap;
 pub mod message;
 pub(crate) mod meter;
 pub mod misc;
+pub mod named_more;
 pub mod monitor;
 pub(crate) mod resources;
+mod u_enum;
+mod u_focus;
+mod u_scale;
 pub mod window;
 
 // Wine 12 user32.spec. Entries keyed by #N are -noname. The syscall
 // names belong to WIN32U, outside USER32's PE name pointer table.
 pub static EXTRA_EXPORTS: &[crate::Export] = &[
+    crate::Export { name: "#2507", ptr: crate::Ptr(crate::misc::win32u::NtUserSetAutoRotation as *const ()) },
+    crate::Export { name: "#2508", ptr: crate::Ptr(crate::misc::win32u::NtUserPromotePointer as *const ()) },
+    crate::Export { name: "#2520", ptr: crate::Ptr(crate::misc::win32u::NtUserIsMouseInputEnabled as *const ()) },
+    crate::Export { name: "#2522", ptr: crate::Ptr(crate::misc::win32u::NtUserSetBrokeredForeground as *const ()) },
+    crate::Export { name: "#2523", ptr: crate::Ptr(u_enum::internal_get_window as *const ()) },
+    crate::Export { name: "#2524", ptr: crate::Ptr(u_enum::internal_enum_windows as *const ()) },
+    crate::Export { name: "#2525", ptr: crate::Ptr(u_enum::internal_enum_child_windows as *const ()) },
+    crate::Export { name: "#2526", ptr: crate::Ptr(u_enum::internal_enum_thread_windows as *const ()) },
+    crate::Export { name: "#2527", ptr: crate::Ptr(u_enum::internal_enum_desktop_windows as *const ()) },
+    crate::Export { name: "#2530", ptr: crate::Ptr(crate::misc::win32u::NtUserWaitAvailableMessageEx as *const ()) },
+    crate::Export { name: "#2534", ptr: crate::Ptr(u_enum::internal_clip_cursor as *const ()) },
+    crate::Export { name: "#2537", ptr: crate::Ptr(crate::misc::win32u::NtUserSendEventMessage as *const ()) },
+    crate::Export { name: "#2538", ptr: crate::Ptr(crate::misc::win32u::NtUserLayoutCompleted as *const ()) },
+    crate::Export { name: "#2545", ptr: crate::Ptr(crate::misc::win32u::NtUserGetPhysicalDeviceRect as *const ()) },
+    crate::Export { name: "#2550", ptr: crate::Ptr(crate::misc::win32u::NtUserCompositionInputSinkLuidFromPoint as *const ()) },
+    crate::Export { name: "#2553", ptr: crate::Ptr(u_scale::to_unicode_ex_non_destructive as *const ()) },
+    crate::Export { name: "#2557", ptr: crate::Ptr(u_scale::transform_point as *const ()) },
+    crate::Export { name: "#2558", ptr: crate::Ptr(u_scale::transform_rect as *const ()) },
+    crate::Export { name: "#2559", ptr: crate::Ptr(crate::misc::win32u::NtUserGetOwnerTransformedMonitorRect as *const ()) },
+    crate::Export { name: "#2560", ptr: crate::Ptr(u_scale::get_himetric_scale_factor_from_pixel_location as *const ()) },
+    crate::Export { name: "#2565", ptr: crate::Ptr(u_scale::is_current_process_gdi_scaled_x as *const ()) },
+    crate::Export { name: "#2568", ptr: crate::Ptr(crate::misc::win32u::NtUserSetModernAppWindow as *const ()) },
+    crate::Export { name: "#2569", ptr: crate::Ptr(crate::misc::win32u::NtUserGetModernAppWindow as *const ()) },
+    crate::Export { name: "#2570", ptr: crate::Ptr(u_focus::set_thread_queue_merge_setting as *const ()) },
+    crate::Export { name: "#2573", ptr: crate::Ptr(u_focus::is_shell_frame_window as *const ()) },
+    crate::Export { name: "#2575", ptr: crate::Ptr(u_focus::force_focus_based_mouse_wheel_routing as *const ()) },
+    crate::Export { name: "#2584", ptr: crate::Ptr(crate::misc::win32u::NtUserEnableModernAppWindowKeyboardIntercept as *const ()) },
+    crate::Export { name: "#2598", ptr: crate::Ptr(cursor::disable_dpi_cursor_scaling_for_process as *const ()) },
+    crate::Export { name: "#2600", ptr: crate::Ptr(crate::misc::win32u::NtUserForceEnableNumpadTranslation as *const ()) },
+    crate::Export { name: "#2610", ptr: crate::Ptr(crate::misc::win32u::NtUserCompositionInputSinkViewInstanceIdFromPoint as *const ()) },
+    crate::Export { name: "#2638", ptr: crate::Ptr(crate::misc::win32u::NtConfigureInputSpace as *const ()) },
+    crate::Export { name: "#2639", ptr: crate::Ptr(crate::misc::win32u::NtSetCursorInputSpace as *const ()) },
+    crate::Export { name: "#2652", ptr: crate::Ptr(crate::misc::win32u::NtUserGetUniformSpaceMapping as *const ()) },
+    crate::Export { name: "#2612", ptr: crate::Ptr(crate::misc::win32u::NtUserInitThreadCoreMessagingIocp as *const ()) },
+    crate::Export { name: "#2613", ptr: crate::Ptr(crate::misc::win32u::NtUserDrainThreadCoreMessagingCompletions as *const ()) },
+    crate::Export { name: "#2614", ptr: crate::Ptr(crate::misc::win32u::NtUserGetResizeDCompositionSynchronizationObject as *const ()) },
+    crate::Export { name: "#2615", ptr: crate::Ptr(crate::misc::win32u::NtUserEnableResizeLayoutSynchronization as *const ()) },
+    crate::Export { name: "#2616", ptr: crate::Ptr(crate::misc::win32u::NtUserBeginLayoutUpdate as *const ()) },
+    crate::Export { name: "#2617", ptr: crate::Ptr(crate::misc::win32u::NtUserIsResizeLayoutSynchronizationEnabled as *const ()) },
+    crate::Export { name: "#2621", ptr: crate::Ptr(crate::misc::win32u::NtUserConfirmResizeCommit as *const ()) },
+    crate::Export { name: "GetClipboardMetadata", ptr: crate::Ptr(crate::misc::win32u::NtUserGetClipboardMetadata as *const ()) },
+    crate::Export { name: "ApplyWindowAction", ptr: crate::Ptr(crate::misc::win32u::NtUserApplyWindowAction as *const ()) },
+    crate::Export { name: "#2635", ptr: crate::Ptr(u_scale::is_window_gdi_scaled_x as *const ()) },
+    crate::Export { name: "#2636", ptr: crate::Ptr(crate::misc::win32u::get_current_dpi_info_for_window as *const ()) },
+    crate::Export { name: "#2642", ptr: crate::Ptr(crate::misc::win32u::NtUserForceWindowToDpiForTest as *const ()) },
+    crate::Export { name: "#2643", ptr: crate::Ptr(crate::misc::win32u::NtUserRestoreWindowDpiChanges as *const ()) },
+    crate::Export { name: "#2644", ptr: crate::Ptr(crate::misc::win32u::NtUserDeferWindowDpiChanges as *const ()) },
+    crate::Export { name: "#2649", ptr: crate::Ptr(crate::misc::win32u::NtUserSetForegroundWindowForApplication as *const ()) },
+    crate::Export { name: "#2653", ptr: crate::Ptr(crate::misc::win32u::NtUserGetPointerProprietaryId as *const ()) },
+    crate::Export { name: "#2657", ptr: crate::Ptr(crate::misc::win32u::NtUserSetProcessMousewheelRoutingMode as *const ()) },
+    crate::Export { name: "#2661", ptr: crate::Ptr(crate::misc::win32u::NtUserSetDpiForWindow as *const ()) },
+    crate::Export { name: "#2669", ptr: crate::Ptr(crate::misc::win32u::NtUserInitThreadCoreMessagingIocp2 as *const ()) },
+    crate::Export { name: "#2670", ptr: crate::Ptr(crate::misc::win32u::NtUserDrainThreadCoreMessagingCompletions2 as *const ()) },
+    crate::Export { name: "ShellRegisterHotKey", ptr: crate::Ptr(crate::misc::win32u::NtUserShellRegisterHotKey as *const ()) },
+    crate::Export { name: "#2700", ptr: crate::Ptr(u_scale::get_dialog_base_units_96 as *const ()) },
+    crate::Export { name: "#2707", ptr: crate::Ptr(u_scale::get_window_dpi as *const ()) },
+    crate::Export { name: "#2708", ptr: crate::Ptr(crate::misc::win32u::NtUserBroadcastThemeChangeEvent as *const ()) },
+    crate::Export { name: "#2711", ptr: crate::Ptr(crate::misc::win32u::NtUserGetActiveProcessesDpis as *const ()) },
+    crate::Export { name: "#2712", ptr: crate::Ptr(u_scale::get_real_window_owner as *const ()) },
+    crate::Export { name: "#2713", ptr: crate::Ptr(u_scale::get_dpi_for_session as *const ()) },
+    crate::Export { name: "#2714", ptr: crate::Ptr(u_scale::get_oem_checkbox_size as *const ()) },
     crate::Export {
         name: "GetAltTabInfo",
         ptr: crate::Ptr(defproc::GetAltTabInfoA as *const ()),
@@ -144,22 +209,87 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (2005, "#2005"),
     (2503, "DelegateInput"),
     (2504, "UndelegateInput"),
+    (2507, "#2507"),
+    (2508, "#2508"),
     (2512, "#2512"),
+    (2520, "#2520"),
     (2521, "GetProcessUIContextInformation"),
+    (2522, "#2522"),
+    (2523, "#2523"),
+    (2524, "#2524"),
+    (2525, "#2525"),
+    (2526, "#2526"),
+    (2527, "#2527"),
     (2528, "IsThreadMessageQueueAttached"),
+    (2530, "#2530"),
+    (2534, "#2534"),
+    (2537, "#2537"),
+    (2538, "#2538"),
     (2541, "#2541"),
+    (2545, "#2545"),
     (2546, "#2546"),
+    (2550, "#2550"),
+    (2553, "#2553"),
+    (2557, "#2557"),
+    (2558, "#2558"),
+    (2559, "#2559"),
+    (2560, "#2560"),
     (2561, "#2561"),
+    (2565, "#2565"),
+    (2568, "#2568"),
+    (2569, "#2569"),
+    (2570, "#2570"),
+    (2573, "#2573"),
+    (2575, "#2575"),
     (2582, "#2582"),
+    (2584, "#2584"),
+    (2598, "#2598"),
+    (2600, "#2600"),
+    (2610, "#2610"),
+    (2638, "#2638"),
+    (2639, "#2639"),
+    (2652, "#2652"),
+    (2612, "#2612"),
+    (2613, "#2613"),
+    (2614, "#2614"),
+    (2615, "#2615"),
+    (2616, "#2616"),
+    (2617, "#2617"),
+    (2621, "#2621"),
+    (2635, "#2635"),
+    (2636, "#2636"),
+    (2642, "#2642"),
+    (2643, "#2643"),
+    (2644, "#2644"),
+    (2649, "#2649"),
+    (2653, "#2653"),
     (2656, "#2656"),
+    (2657, "#2657"),
+    (2661, "#2661"),
     (2665, "SetAdditionalForegroundBoostProcesses"),
+    (2666, "RegisterForTooltipDismissNotification"),
+    (2668, "GetClipboardMetadata"),
+    (2669, "#2669"),
+    (2670, "#2670"),
+    (2671, "ShellRegisterHotKey"),
+    (2681, "ApplyWindowAction"),
+    (2682, "RegisterCloakedNotification"),
+    (2684, "SuppressWindowDisplayChange"),
+    (2685, "IsWindowDisplayChangeSuppressed"),
     (2689, "RegisterPrecisionTouchpadWindow"),
+    (2700, "#2700"),
     (2703, "#2703"),
     (2704, "#2704"),
     (2705, "#2705"),
     (2706, "#2706"),
+    (2707, "#2707"),
+    (2708, "#2708"),
     (2709, "#2709"),
     (2710, "#2710"),
+    (2711, "#2711"),
+    (2712, "#2712"),
+    (2713, "#2713"),
+    (2714, "#2714"),
     (2715, "#2715"),
     (2716, "#2716"),
 ];
@@ -236,7 +366,7 @@ fn user32_defproc_thunks() -> Option<[(usize, TypedWndProc); 4]> {
 /// - opaque built-in `0xFFFF_0001..=0xFFFF_0008` handles,
 /// - the exact WNDPROC routes published by ntdll's RtlRetrieveNtUserPfn,
 /// - Rust-registered typed handles (`0xFFFF_0100..`), or
-/// - `user32.dll`'s 4 built-in `DefWindowProcW/A` / `DefDlgProcW/A` export thunk VAs.
+/// - the built-in `DefWindowProcW/A`, `DefDlgProcW/A` and `SelectTransDlg` thunks.
 ///
 /// Arbitrary raw host addresses and unrelated `VA_DISPATCH` entries NEVER match.
 pub(crate) fn resolve_typed_wndproc(p: usize) -> Option<TypedWndProc> {
@@ -267,6 +397,17 @@ pub(crate) fn resolve_typed_wndproc(p: usize) -> Option<TypedWndProc> {
             if va != 0 && va == p {
                 return Some(f);
             }
+        }
+    }
+    // Only the synthetic installer DLL's typed DLGPROC qualifies. Real
+    // guest DLL exports go through normal guest code validation.
+    if p != 0 && !is_validated_guest_wndproc_target(p) {
+        let loader = crate::try_loader()?;
+        let module = loader.get_module_handle(Some("odbccp32.dll"))?;
+        if loader.is_builtin_module(module)
+            && loader.get_proc_address(module, crate::ProcName::Name("SelectTransDlg")) == Some(p)
+        {
+            return Some(crate::misc::odbccp32::SelectTransDlg);
         }
     }
     None

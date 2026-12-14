@@ -46,13 +46,13 @@ pub(in crate::misc) mod ole_storage;
 pub use ole_storage::{
     GetDocumentBitStg, OleConvertIStorageToOLESTREAM, OleConvertIStorageToOLESTREAMEx,
     OleConvertOLESTREAMToIStorage, OleConvertOLESTREAMToIStorageEx, OleCreate, OleLoad,
-    OpenOrCreateStream, ReadFmtUserTypeStg, ReadStringStream, SetConvertStg, SetDocumentBitStg,
-    WriteFmtUserTypeStg, WriteStringStream,
+    OpenOrCreateStream, ReadFmtUserTypeStg, ReadOleStg, ReadStringStream, SetConvertStg,
+    SetDocumentBitStg, WriteFmtUserTypeStg, WriteOleStg, WriteStringStream,
 };
 // @exports GetDocumentBitStg OleConvertIStorageToOLESTREAM OleConvertIStorageToOLESTREAMEx
 // @exports OleConvertOLESTREAMToIStorage OleConvertOLESTREAMToIStorageEx OleCreate OleLoad
-// @exports OpenOrCreateStream ReadFmtUserTypeStg ReadStringStream SetConvertStg SetDocumentBitStg
-// @exports WriteFmtUserTypeStg WriteStringStream
+// @exports OpenOrCreateStream ReadFmtUserTypeStg ReadOleStg ReadStringStream SetConvertStg
+// @exports SetDocumentBitStg WriteFmtUserTypeStg WriteOleStg WriteStringStream
 
 pub(in crate::misc) mod registry;
 pub use registry::{
@@ -61,6 +61,15 @@ pub use registry::{
 };
 // @exports GetClassFile OleDoAutoConvert OleGetAutoConvert OleRegEnumFormatEtc OleRegEnumVerbs
 // @exports OleRegGetMiscStatus OleRegGetUserType OleSetAutoConvert
+
+mod retail50;
+pub(super) mod ole98;
+pub use ole98::{DllGetClassObjectWOW, EnableHookObject, GetHookInterface};
+// @exports DllGetClassObjectWOW EnableHookObject GetHookInterface
+pub use retail50::{
+    UtConvertDvtd16toDvtd32, UtConvertDvtd32toDvtd16, UtGetDvtd16Info, UtGetDvtd32Info,
+};
+// @exports UtConvertDvtd16toDvtd32 UtConvertDvtd32toDvtd16 UtGetDvtd16Info UtGetDvtd32Info
 
 mod menu;
 pub use menu::{
@@ -522,6 +531,7 @@ fn com_uninit() {
         super::combase::cancel::clear_thread();
         super::combase::set_proxy_apartment(None);
         crate::misc::oleaut32::clear_thread_error_info();
+        ole98::apartment_stopped();
     }
 }
 
@@ -543,6 +553,9 @@ pub unsafe extern "win64" fn CoInitializeEx(r: *mut c_void, model: u32) -> HRESU
         ComApartment::Mta
     };
     let hr = com_init_apartment(want);
+    if hr == S_OK {
+        ole98::apartment_started();
+    }
     super::combase::ole_tls::refresh();
     super::combase::lifecycle::notify(4, model, COM_INIT.get().com_refs, hr)
 }
@@ -665,6 +678,7 @@ pub(super) fn suspend_class_objects(suspend: bool) {
             class.suspended = suspend;
         }
     }
+    super::combase::comwin110::on_class_objects_suspended(suspend);
 }
 
 unsafe fn try_builtin_dll_get_class_object(
@@ -865,20 +879,20 @@ pub unsafe extern "win64" fn CoRegisterClassObject(
         return E_INVALIDARG;
     };
     let cookie = NEXT_CLASS_REG_COOKIE.fetch_add(1, Ordering::Relaxed);
-    REGISTERED_CLASS_OBJECTS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push(RegisteredClassObject {
-            cookie,
-            clsid,
-            punk: Arc::new(retained),
-            cls_context: if dw_cls_context & CLSCTX_LOCAL_SERVER != 0 && flags & REGCLS_MULTIPLEUSE != 0 {
-                dw_cls_context | CLSCTX_INPROC_SERVER
-            } else {
-                dw_cls_context
-            },
-            suspended: flags & REGCLS_SUSPENDED != 0,
-        });
+    let punk = Arc::new(retained);
+    let cls_context = if dw_cls_context & CLSCTX_LOCAL_SERVER != 0 && flags & REGCLS_MULTIPLEUSE != 0 {
+        dw_cls_context | CLSCTX_INPROC_SERVER
+    } else {
+        dw_cls_context
+    };
+    // Publish both indices before a concurrent suspension or revoke can see
+    // the cookie. The DDE index shares the retained reference without AddRef.
+    let mut classes = REGISTERED_CLASS_OBJECTS.lock().unwrap_or_else(|e| e.into_inner());
+    classes.push(RegisteredClassObject {
+        cookie, clsid, punk: Arc::clone(&punk), cls_context, suspended: flags & REGCLS_SUSPENDED != 0,
+    });
+    super::combase::comwin110::on_class_object_registered(cookie, clsid, punk, cls_context, flags);
+    drop(classes);
     std::ptr::write_unaligned(lpdw_register, cookie);
     S_OK
 }
@@ -896,6 +910,7 @@ pub unsafe extern "win64" fn CoRevokeClassObject(dw_register: u32) -> HRESULT {
     // Drop Arc<ComPtr> (potentially calling guest Release) strictly OUTSIDE mutex.
     match removed {
         Some(entry) => {
+            super::combase::comwin110::on_class_object_revoked(dw_register);
             drop(entry);
             S_OK
         }
@@ -989,6 +1004,9 @@ pub(super) unsafe fn create_resolved(
         crate::com::read_guid_from_bytes(iid),
     ) {
         if let Some(hr) = builtin::create_instance(c, i, outer, out) {
+            return hr;
+        }
+        if let Some(hr) = super::combase::ctx171::create_instance(c, i, outer, out) {
             return hr;
         }
         if let Some(hr) = moniker::create_instance(c, i, outer, out) {
@@ -1536,10 +1554,17 @@ unsafe extern "win64" fn cf_create_instance(
     if builtin::known_class(clsid) {
         return builtin::factory_create(clsid, riid.cast(), outer, ppv);
     }
+    if super::combase::ctx171::known_class(clsid) {
+        return super::combase::ctx171::factory_create(clsid, riid.cast(), outer, ppv);
+    }
     create_resolved(obj.clsid.as_ptr(), outer, obj.ctx, riid, ppv)
 }
 
 unsafe extern "win64" fn cf_lock_server(_this: *mut ClassFactoryObj, f_lock: BOOL) -> HRESULT {
+    lock_server(f_lock)
+}
+
+pub(super) fn lock_server(f_lock: BOOL) -> HRESULT {
     if f_lock != 0 {
         SERVER_LOCKS.fetch_add(1, Ordering::Relaxed);
     } else {
@@ -1574,6 +1599,7 @@ const CLSID_WIC_COLOR_TRANSFORM: crate::com::Guid =
 unsafe fn is_registered_com_class(clsid: &[u8; 16]) -> bool {
     if *clsid == CLSID_MMDEVICEENUMERATOR_BYTES
         || builtin::known_class(crate::com::Guid::from_bytes(*clsid))
+        || super::combase::ctx171::known_class(crate::com::Guid::from_bytes(*clsid))
         || moniker::known_class(crate::com::Guid::from_bytes(*clsid))
         || linked::known_class(crate::com::Guid::from_bytes(*clsid))
         || *clsid == super::dinput8::CLSID_DIRECTINPUT8
@@ -1598,6 +1624,7 @@ unsafe fn is_registered_com_class(clsid: &[u8; 16]) -> bool {
     }
     let clsid_g = crate::com::Guid::from_bytes(*clsid);
     if clsid_g == crate::com::CLSID_ShellItem
+        || super::shell32::is_shell_link_class(&clsid_g)
         || super::windowscodecs::is_wic_clsid(&clsid_g)
         || super::xapofx1_5::is_xapofx_com_clsid(&clsid_g)
         || clsid_g == super::wintypes::CLSID_CorMetaDataDispenser
@@ -1854,6 +1881,11 @@ struct HGlobalStreamObj {
 }
 
 static LIVE_HGLOBAL_STREAMS: LazyLock<Mutex<HashSet<usize>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
+
+pub(super) fn is_hglobal_stream(obj: *mut c_void, table: *const usize) -> bool {
+    table == std::ptr::addr_of!(ISTREAM_VTBL).cast()
+        && LIVE_HGLOBAL_STREAMS.lock().unwrap().contains(&(obj as usize))
+}
 
 fn register_stream_vtable() {
     unsafe {
@@ -5386,6 +5418,7 @@ pub(crate) unsafe fn clear_thread_state() {
         }
         if state.com_refs != 0 {
             super::combase::set_proxy_apartment(None);
+            ole98::apartment_stopped();
         }
         com_call_release(old);
         super::oleaut32::clear_thread_error_info();

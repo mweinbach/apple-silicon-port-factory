@@ -23,6 +23,10 @@ use crate::misc::mfplat::{
 };
 use crate::types::{E_INVALIDARG, E_NOINTERFACE, E_POINTER, FALSE, HRESULT, S_OK};
 
+mod retail;
+pub use retail::MFCreateVideoPresenter2;
+// @exports MFCreateVideoPresenter2
+
 // EVR forwards these image helpers to mfplat in Wine 12.0-rc2 evr.spec.
 #[rustfmt::skip]
 pub static EXTRA_EXPORTS: &[crate::Export] = &[
@@ -796,6 +800,7 @@ pub(crate) unsafe fn presenter_record_sample(
     if presenter_ptr.is_null() {
         return;
     }
+    let presenter_ptr = retail::unwrap_presenter(presenter_ptr);
     let vtbl = std::ptr::read_unaligned(presenter_ptr as *const *const usize);
     if vtbl != presenter_vtable().as_ptr() {
         return;

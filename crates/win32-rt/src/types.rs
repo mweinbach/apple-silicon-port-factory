@@ -97,6 +97,7 @@ pub mod err {
     pub const ERROR_IO_PENDING: u32 = 997;
     pub const ERROR_NOACCESS: u32 = 998;
     pub const ERROR_PRIVILEGE_NOT_HELD: u32 = 1314;
+    pub const ERROR_NONE_MAPPED: u32 = 1332;
     pub const ERROR_CANT_ACCESS_FILE: u32 = 1920;
     pub const ERROR_TIMEOUT: u32 = 1460;
     pub const ERROR_RESOURCE_DATA_NOT_FOUND: u32 = 1812;

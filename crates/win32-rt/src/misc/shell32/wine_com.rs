@@ -96,14 +96,15 @@ pub unsafe extern "win64" fn SHCoCreateInstance(
     let Some(iid_value) = read_guid_from_bytes(iid) else {
         return E_POINTER;
     };
-    // Shell classes have priority. Other activation stays inside the runtime's
-    // COM dispatcher. Never load a host DLL from an InprocServer32 string.
-    if let Some(hr) = super::create_instance(
-        &clsid.cast::<Guid>().read_unaligned(),
-        &iid_value,
-        outer,
-        out,
-    ) {
+    let Some(class) = read_guid_from_bytes(clsid) else {
+        return E_POINTER;
+    };
+    // ShellLink can be supplied by a guest class factory. COM checks
+    // CoRegisterClassObject before falling back to our built-in ShellLink.
+    if super::shlink124::is_class(&class) {
+        return CoCreateInstance(clsid, outer, CLSCTX_INPROC_SERVER, iid, out);
+    }
+    if let Some(hr) = super::create_instance(&class, &iid_value, outer, out) {
         return hr;
     }
     CoCreateInstance(clsid, outer, CLSCTX_INPROC_SERVER, iid, out)
@@ -288,6 +289,7 @@ pub unsafe extern "win64" fn DllGetClassObject(
         return E_INVALIDARG;
     };
     if class != crate::com::CLSID_ShellItem
+        && !super::shlink124::is_class(&class)
         && !FOLDER_CLASSES.contains(&class)
         && !crate::misc::shlwapi::assoc::is_class(&class)
     {

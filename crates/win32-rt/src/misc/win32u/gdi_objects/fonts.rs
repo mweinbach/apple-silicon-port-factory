@@ -9,6 +9,7 @@
 //! - `NtGdiForceUFIMapping`
 //! - `NtGdiAnyLinkedFonts`
 //! - `NtGdiAddRemoteFontToDC`
+//! - `NtGdiAddRemoteMMInstanceToDC`
 //! - `NtGdiRemoveMergeFont`
 //! - `NtGdiGetWidthTable`
 //!
@@ -551,6 +552,94 @@ pub unsafe extern "win64" fn NtGdiAddRemoteFontToDC(
         .entry(hdc)
         .or_default()
         .push(RemoteFontEntry { ufi, mem_handle });
+    TRUE
+}
+
+/// `ntgdi.h:357-362` `NtGdiAddRemoteMMInstanceToDC(HDC, DOWNLOADDESIGNVECTOR*, ULONG) -> BOOL`:
+/// validates a `DOWNLOADDESIGNVECTOR` (`UNIVERSAL_FONT_ID ufiBase` +
+/// `DESIGNVECTOR dv`) against a previously registered/realized base font UFI,
+/// registers the Multiple-Master instance via `gdi32::AddFontMemResourceEx`,
+/// and attaches it to `hdc` in the UFI registry.
+pub unsafe extern "win64" fn NtGdiAddRemoteMMInstanceToDC(
+    hdc: usize,
+    pddv: *const u8,
+    cj_ddv: u32,
+) -> BOOL {
+    if !is_valid_dc(hdc) {
+        crate::teb::set_last_error(err::ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
+    const MIN_DDV_BYTES: usize = 16; // 8-byte UNIVERSAL_FONT_ID + 8-byte DESIGNVECTOR header
+    const MAX_DDV_BYTES: usize = 16 + MM_MAX_NUMAXES * 4;
+    let len = cj_ddv as usize;
+    if len < MIN_DDV_BYTES || len > MAX_DDV_BYTES || !guest_buffer(pddv, len, false) {
+        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    let ufi_base = pddv.cast::<UniversalFontId>().read_unaligned();
+    let dv_reserved = pddv.add(8).cast::<u32>().read_unaligned();
+    let dv_num_axes = pddv.add(12).cast::<u32>().read_unaligned() as usize;
+    if dv_reserved != STAMP_DESIGNVECTOR
+        || dv_num_axes > MM_MAX_NUMAXES
+        || len < MIN_DDV_BYTES + dv_num_axes * 4
+    {
+        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    let mut axes = Vec::with_capacity(dv_num_axes);
+    for i in 0..dv_num_axes {
+        axes.push(pddv.add(16 + i * 4).cast::<i32>().read_unaligned());
+    }
+
+    let base_record = {
+        let st = state();
+        st.registry
+            .get(&ufi_base)
+            .map(|r| (r.bytes.clone(), r.face_index, r.is_ttc))
+    };
+    let Some((bytes, face_index, is_ttc)) = base_record else {
+        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
+        return FALSE;
+    };
+    let Ok(cj_bytes) = u32::try_from(bytes.len()) else {
+        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
+        return FALSE;
+    };
+    let mut num_fonts = 0u32;
+    let mem_handle = gdi32::AddFontMemResourceEx(bytes.as_ptr(), cj_bytes, null(), &mut num_fonts);
+    if mem_handle == 0 || num_fonts == 0 {
+        return FALSE;
+    }
+
+    let mut inst_cs = ufi_base
+        .check_sum
+        .wrapping_mul(0x0100_0193)
+        ^ (0x4d4d_0001u32.wrapping_add(dv_num_axes as u32));
+    for &axis in &axes {
+        inst_cs = inst_cs.wrapping_mul(0x0100_0193) ^ (axis as u32);
+    }
+    if inst_cs == 0 || inst_cs == ufi_base.check_sum {
+        inst_cs = inst_cs.wrapping_add(1).max(1);
+    }
+    let inst_ufi = UniversalFontId {
+        check_sum: inst_cs,
+        index: face_index,
+    };
+
+    let mut st = state();
+    st.prune_dead_dcs();
+    st.registry.entry(inst_ufi).or_insert_with(|| UfiRecord {
+        path: String::new(),
+        bytes,
+        face_index,
+        is_ttc,
+        is_memory: true,
+    });
+    st.timestamp = now_filetime_ticks(st.timestamp);
+    st.remote.entry(hdc).or_default().push(RemoteFontEntry {
+        ufi: inst_ufi,
+        mem_handle,
+    });
     TRUE
 }
 

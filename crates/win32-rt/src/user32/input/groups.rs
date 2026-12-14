@@ -51,8 +51,9 @@ impl Groups {
         self.state.entry(root).or_default()
     }
 
-    fn change(&mut self, from: u32, to: u32, attach: bool) -> Result<(), u32> {
+    fn change(&mut self, from: u32, to: u32, attach: bool) -> Result<bool, u32> {
         let pair = (from.min(to), from.max(to));
+        let changed;
         if attach {
             if self.no_merge.contains(&from) || self.no_merge.contains(&to) {
                 return Err(err::ERROR_ACCESS_DENIED);
@@ -61,6 +62,7 @@ impl Groups {
             *references = references
                 .checked_add(1)
                 .ok_or(err::ERROR_NOT_ENOUGH_MEMORY)?;
+            changed = *references == 1;
             let source = *self.owner.entry(from).or_insert(from);
             let target = *self.owner.entry(to).or_insert(to);
             if source != target {
@@ -80,14 +82,15 @@ impl Groups {
         } else {
             let count = self.links.get_mut(&pair).ok_or(e::INVALID_PARAMETER)?;
             *count -= 1;
-            if *count == 0 {
+            changed = *count == 0;
+            if changed {
                 self.links.remove(&pair);
                 self.split(self.root(from));
             } else {
                 self.entry(to).keys = [0; 256];
             }
         }
-        Ok(())
+        Ok(changed)
     }
 
     // Recompute just the affected connected component. Removing a bridge
@@ -283,12 +286,16 @@ pub(crate) fn register_system_thread_no_merge(tid: u32) {
 // Reports whether `tid` (or the calling thread when 0) currently shares
 // input state with another thread via AttachThreadInput.
 pub unsafe extern "win64" fn IsThreadMessageQueueAttached(tid: u32) -> BOOL {
+    let caller = message::queue_of(crate::teb::thread_id());
     let target = if tid == 0 {
         crate::teb::thread_id()
     } else {
         tid
     };
     let g = groups();
+    if let Some(q) = caller {
+        q.acknowledge_attach();
+    }
     g.links.keys().any(|&(a, b)| a == target || b == target) as BOOL
 }
 

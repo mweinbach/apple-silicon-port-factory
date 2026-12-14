@@ -4,22 +4,29 @@
 //! `pub extern "win64" fn` in this directory plus [`crate::sync`] and
 //! [`crate::unwind`] (Rtl* functions that kernel32 forwards to ntdll).
 
+pub mod appcompat_cache;
+pub mod cache132;
+pub mod retail50;
 pub mod comm;
 pub mod console;
 pub mod file;
 pub(crate) mod extra_local;
 pub(crate) mod guest;
 pub mod heap_ext;
+// @exports HeapExtend HeapUsage
+pub use crate::heap::{HeapExtend, HeapUsage};
 pub mod ioring;
 // @exports LoadAppInitDlls
 pub use crate::misc::kernelbase::{
     LoadAppInitDlls,
 };
 
+pub mod lang94;
 pub mod legacy;
 pub mod legacy_ext;
 pub mod lz;
 pub mod memory;
+pub mod nls_more;
 pub mod module;
 pub mod process;
 pub mod profile;

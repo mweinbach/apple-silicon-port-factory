@@ -32,6 +32,10 @@ fn tables() -> MutexGuard<'static, UserMap<usize, Vec<Entry>>> {
         .unwrap_or_else(|e| e.into_inner())
 }
 
+pub(crate) fn is_valid_accel(h: usize) -> bool {
+    h != 0 && tables().contains_key(&h)
+}
+
 // The runtime uses UTF-8 as its ACP. Non-virtual ANSI ACCELs carry only a
 // single byte, so a partial multibyte sequence decodes to U+FFFD.
 fn ansi_char(key: u16) -> u16 {

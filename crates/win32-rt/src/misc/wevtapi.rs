@@ -17,6 +17,19 @@ use crate::types::*;
 
 mod format;
 mod query;
+mod archive;
+// @exports EvtArchiveExportedLog
+pub use archive::EvtArchiveExportedLog;
+mod classic;
+// @exports EvtIntGetClassicLogDisplayName
+pub use classic::EvtIntGetClassicLogDisplayName;
+mod retail51;
+mod evt137;
+pub use evt137::*;
+// @exports EvtIntAssertConfig EvtIntRetractConfig EvtIntReportEventAndSourceAsync
+pub use retail51::*;
+// @exports EvtIntCreateBinXMLFromCustomXML EvtIntCreateLocalLogfile EvtIntRenderResourceEventTemplate
+// @exports EvtIntSysprepCleanup EvtIntWriteXmlEventToLocalLogfile
 
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[];
@@ -226,6 +239,7 @@ const _: () = assert!(std::mem::size_of::<EVT_RPC_LOGIN_STRUCT>() == 40);
 #[derive(Clone)]
 struct ChannelConfig {
     name: String,
+    asserted: bool,
     enabled: bool,
     isolation: u32,
     channel_type: u32,
@@ -253,6 +267,7 @@ impl ChannelConfig {
         let safe = name.replace('/', "%4");
         Self {
             name: name.to_string(),
+            asserted: false,
             enabled: true,
             isolation,
             channel_type: if classic { 0 } else { 1 },
@@ -344,7 +359,7 @@ impl EvtRecord {
              </System>\
              <EventData><Data>{}</Data></EventData>\
              </Event>",
-            self.provider_name,
+            format::xml_escape(&self.provider_name),
             g,
             self.qualifiers,
             self.event_id,
@@ -357,9 +372,9 @@ impl EvtRecord {
             self.record_id,
             self.process_id,
             self.thread_id,
-            self.channel,
-            self.computer,
-            self.message,
+            format::xml_escape(&self.channel),
+            format::xml_escape(&self.computer),
+            format::xml_escape(&self.message),
         )
     }
 }
@@ -437,6 +452,7 @@ enum EvtHandle {
     PublisherMetadata {
         publisher_id: String,
         guid: [u8; 16],
+        files: Option<[String; 3]>,
         _locale: u32,
     },
     PublisherEnum {
@@ -843,6 +859,9 @@ pub unsafe extern "win64" fn EvtOpenSession(
 }
 
 pub unsafe extern "win64" fn EvtClose(Object: HANDLE) -> BOOL {
+    if retail51::close_local_logfile(Object as usize) {
+        return TRUE;
+    }
     if Object.is_null() {
         set_last_error(ERROR_INVALID_HANDLE);
         return FALSE;
@@ -1112,7 +1131,11 @@ pub unsafe extern "win64" fn EvtSaveChannelConfig(ChannelConfig: HANDLE, Flags: 
         set_last_error(ERROR_INVALID_HANDLE);
         return FALSE;
     };
-    st.channels.insert(key, saved);
+    let Some(channel) = st.channels.get_mut(&key) else {
+        set_last_error(ERROR_EVT_CHANNEL_NOT_FOUND);
+        return FALSE;
+    };
+    *channel = saved;
     TRUE
 }
 
@@ -1621,12 +1644,17 @@ pub unsafe extern "win64" fn EvtOpenPublisherMetadata(
         set_last_error(e);
         return std::ptr::null_mut();
     }
-    let guid = deterministic_publisher_guid(&pub_id);
+    let guid = evt137::asserted_publisher_guid(&pub_id)
+        .unwrap_or_else(|| deterministic_publisher_guid(&pub_id));
+    let files = evt137::asserted_publisher_paths(&pub_id).map(|(a, b, c)| {
+        [a, b, c].map(Option::unwrap_or_default)
+    });
     alloc_handle(
         &mut st,
         EvtHandle::PublisherMetadata {
             publisher_id: pub_id,
             guid,
+            files,
             _locale: Locale,
         },
     )
@@ -1648,7 +1676,7 @@ pub unsafe extern "win64" fn EvtGetPublisherMetadataProperty(
         return FALSE;
     }
     let mut st = evt_state().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(EvtHandle::PublisherMetadata { publisher_id, guid, .. }) =
+    let Some(EvtHandle::PublisherMetadata { publisher_id, guid, files, .. }) =
         st.handles.get(&(PublisherMetadata as usize))
     else {
         set_last_error(ERROR_INVALID_HANDLE);
@@ -1703,8 +1731,10 @@ pub unsafe extern "win64" fn EvtGetPublisherMetadataProperty(
         EVT_PUBLISHER_METADATA_RESOURCE_FILE_PATH
         | EVT_PUBLISHER_METADATA_PARAMETER_FILE_PATH
         | EVT_PUBLISHER_METADATA_MESSAGE_FILE_PATH => {
+            let path = files.as_ref().map(|paths| {
+                paths[(PropertyId - EVT_PUBLISHER_METADATA_RESOURCE_FILE_PATH) as usize].clone()
+            }).unwrap_or_else(|| format!("C:\\Windows\\System32\\{pub_id}.dll"));
             drop(st);
-            let path = format!("C:\\Windows\\System32\\{pub_id}.dll");
             write_variant_string(
                 &path,
                 PublisherMetadataPropertyBufferSize,
@@ -1867,12 +1897,7 @@ pub unsafe extern "win64" fn EvtExportLog(
         set_last_error(ERROR_PATH_NOT_FOUND);
         return FALSE;
     };
-    let mut out = String::from("<Events>\n");
-    for rec in &recs {
-        out.push_str(&rec.to_xml());
-        out.push('\n');
-    }
-    out.push_str("</Events>\n");
+    let out = archive::export_xml(&recs, false);
     match std::fs::write(&host_path, out.as_bytes()) {
         Ok(()) => TRUE,
         Err(e) => {
@@ -2015,7 +2040,7 @@ pub unsafe extern "win64" fn EvtUpdateBookmark(Bookmark: HANDLE, Event: HANDLE) 
 }
 
 pub unsafe extern "win64" fn EvtCancel(Object: HANDLE) -> BOOL {
-    if Object.is_null() {
+    if Object.is_null() || retail51::is_local_logfile(Object as usize) {
         return TRUE;
     }
     let st = evt_state().lock().unwrap_or_else(|e| e.into_inner());
@@ -2045,6 +2070,9 @@ pub unsafe extern "win64" fn EvtOpenPublisherEnum(Session: HANDLE, Flags: u32) -
         }
     };
     add_pub("Microsoft-Windows-Eventlog");
+    for name in evt137::publisher_names() {
+        add_pub(&name);
+    }
     for cfg in st.channels.values() {
         add_pub(&cfg.owning_publisher);
     }
@@ -2710,6 +2738,16 @@ mod tests {
             "EvtGetPublisherMetadataProperty",
             "EvtSubscribe",
             "EvtExportLog",
+            "EvtArchiveExportedLog",
+            "EvtIntGetClassicLogDisplayName",
+            "EvtIntCreateBinXMLFromCustomXML",
+            "EvtIntCreateLocalLogfile",
+            "EvtIntRenderResourceEventTemplate",
+            "EvtIntSysprepCleanup",
+            "EvtIntWriteXmlEventToLocalLogfile",
+            "EvtIntAssertConfig",
+            "EvtIntReportEventAndSourceAsync",
+            "EvtIntRetractConfig",
             "EvtClearLog",
             "EvtGetEventInfo",
             "EvtGetQueryInfo",
@@ -2729,20 +2767,7 @@ mod tests {
         }
 
         // Unsupported / undocumented private exports must remain Wine stub exceptions.
-        for sym in [
-            "EvtArchiveExportedLog",
-            "EvtSetObjectArrayProperty",
-            "EvtIntAssertConfig",
-            "EvtIntCreateBinXMLFromCustomXML",
-            "EvtIntCreateLocalLogfile",
-            "EvtIntGetClassicLogDisplayName",
-            "EvtIntRenderResourceEventTemplate",
-            "EvtIntReportAuthzEventAndSourceAsync",
-            "EvtIntReportEventAndSourceAsync",
-            "EvtIntRetractConfig",
-            "EvtIntSysprepCleanup",
-            "EvtIntWriteXmlEventToLocalLogfile",
-        ] {
+        for sym in ["EvtSetObjectArrayProperty", "EvtIntReportAuthzEventAndSourceAsync"] {
             let ptr = crate::lookup("wevtapi.dll", sym)
                 .unwrap_or_else(|| panic!("missing Wine stub wevtapi.dll!{sym}"));
             assert!(

@@ -79,6 +79,75 @@ static int check_info(HMODULE k32) {
     return 0;
 }
 
+static int check_alternate(void) {
+    HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+    BIND(nt, LONG, LdrLoadAlternateResourceModule, HMODULE, HMODULE *, SIZE_T *, DWORD);
+    BIND(nt, BOOLEAN, LdrUnloadAlternateResourceModule, HMODULE);
+    BIND(nt, BOOLEAN, LdrFlushAlternateResourceModules, void);
+    HMODULE main = GetModuleHandleW(NULL), alt = NULL;
+    CHECK(pLdrLoadAlternateResourceModule(main, NULL, NULL, 0) < 0);
+    CHECK(!pLdrUnloadAlternateResourceModule(NULL));
+    CHECK(pLdrLoadAlternateResourceModule(main, &alt, NULL, 0) < 0 && !alt);
+    WCHAR source[1024], dir[1024], dest[1024];
+    DWORD len = GetModuleFileNameW(NULL, source, 1024);
+    CHECK(len && len < 990);
+    WCHAR *leaf = wcsrchr(source, L'\\');
+    CHECK(leaf);
+    wcscpy(dir, source);
+    wcscpy(dir + (leaf - source), L"\\en-US");
+    CHECK(CreateDirectoryW(dir, NULL) || GetLastError() == ERROR_ALREADY_EXISTS);
+    wcscpy(dest, dir);
+    wcscat(dest, leaf);
+    wcscat(dest, L".mui");
+    CHECK(CopyFileW(source, dest, FALSE));
+    /* A copy of the neutral file is not a valid satellite. */
+    CHECK(pLdrLoadAlternateResourceModule(main, &alt, NULL, 0) < 0 && !alt);
+    /* Rewrite only the RC Config of the scratch copy. The public resource
+       editor deliberately rejects edits to language-neutral MUI images. */
+    BYTE config[172];
+    DWORD rva = get32(mui_resource_tree + 0x48), offset = 0;
+    BYTE *base = (BYTE *)main;
+    IMAGE_NT_HEADERS *hdr = (void *)(base + ((IMAGE_DOS_HEADER *)base)->e_lfanew);
+    IMAGE_SECTION_HEADER *section = IMAGE_FIRST_SECTION(hdr);
+    for (WORD i = 0; i < hdr->FileHeader.NumberOfSections; ++i) {
+        DWORD delta = rva - section[i].VirtualAddress;
+        if (delta < section[i].SizeOfRawData && sizeof(config) <= section[i].SizeOfRawData - delta)
+            offset = section[i].PointerToRawData + delta;
+    }
+    CHECK(offset && get32(base + rva) == 0xfecdfecd);
+    memcpy(config, base + rva, sizeof(config));
+    set32(config + 16, 2);
+    set32(config + 116, 160);
+    set32(config + 120, 12);
+    memset(config + 124, 0, 8);
+    HANDLE update = CreateFileW(dest, GENERIC_WRITE, 0, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(update != INVALID_HANDLE_VALUE);
+    CHECK(SetFilePointer(update, offset, NULL, FILE_BEGIN) == offset);
+    DWORD written = 0;
+    CHECK(WriteFile(update, config, sizeof(config), &written, NULL) && written == sizeof(config));
+    CHECK(CloseHandle(update));
+    BYTE raw[18];
+    memset(raw, 0xac, sizeof(raw));
+    CHECK(!pLdrLoadAlternateResourceModule(main, (HMODULE *)(raw+1), (SIZE_T *)(raw+9), 0));
+    SIZE_T size;
+    memcpy(&alt, raw+1, 8);
+    memcpy(&size, raw+9, 8);
+    CHECK(alt && alt != main && size >= 4096 && raw[0] == 0xac && raw[17] == 0xac);
+    CHECK(((IMAGE_DOS_HEADER *)alt)->e_magic == IMAGE_DOS_SIGNATURE);
+    HRSRC entry = FindResourceW(alt, MAKEINTRESOURCEW(1), L"MUI");
+    CHECK(entry && SizeofResource(alt, entry) == sizeof(config));
+    CHECK(!memcmp(LockResource(LoadResource(alt, entry)), config, sizeof(config)));
+    HMODULE second = NULL;
+    CHECK(!pLdrLoadAlternateResourceModule(main, &second, NULL, 0) && second == alt);
+    CHECK(pLdrUnloadAlternateResourceModule(main));
+    CHECK(!FindResourceW(alt, MAKEINTRESOURCEW(1), L"MUI"));
+    CHECK(!pLdrLoadAlternateResourceModule(main, &alt, NULL, 0));
+    CHECK(pLdrFlushAlternateResourceModules());
+    CHECK(!FindResourceW(alt, MAKEINTRESOURCEW(1), L"MUI"));
+    CHECK(DeleteFileW(dest));
+    return 0;
+}
+
 static BOOL WINAPI language(LPCWSTR tag, LONG_PTR cookie) {
     if (tag && wcslen(tag) == 4 && (UINT64)cookie == UINT64_C(0x1234567887654321)) {
         SetLastError(0x7812);
@@ -131,6 +200,7 @@ int main(void) {
     HMODULE k32 = GetModuleHandleA("kernel32.dll"), kb = GetModuleHandleA("kernelbase.dll");
     CHECK(k32 && kb);
     CHECK(!check_info(k32));
+    CHECK(!check_alternate());
     CHECK(!check_enumerators(kb));
     CHECK(!check_pending(k32));
     puts("PASS kernel_mui");

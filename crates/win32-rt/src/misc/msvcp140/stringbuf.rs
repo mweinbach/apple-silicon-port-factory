@@ -478,6 +478,140 @@ impl<const V: u32, const WIDE: bool> Buffer<V, WIDE> {
         }
         Some(position)
     }
+
+    unsafe fn copy_locale_from(self, src: Self) {
+        if let Some(old) = sb::old(V) {
+            let dst_loc = sb::locale_ptr(V, self.0.cast());
+            let src_loc = sb::locale_ptr(V, src.0.cast());
+            if !dst_loc.is_null() && !src_loc.is_null() {
+                old.locale_assign(dst_loc, src_loc);
+            }
+        }
+    }
+
+    // Deep-copy owned heap storage and relocate get/put/seekhigh pointers so
+    // the copy never aliases or double-frees src's buffer. Allocates before
+    // tidying self so assignment leaves self intact on OOM.
+    unsafe fn copy_from(self, src: Self, replace: bool) -> bool {
+        let state = src.state();
+        if state & ALLOCATED == 0 {
+            if replace {
+                tidy::<V>(self.0);
+            } else {
+                sb::init_empty::<V>(self.0.cast());
+            }
+            sb::assign::<V>(self.0.cast(), src.0.cast());
+            self.set_high(src.high());
+            self.set_state(state & !ALLOCATED);
+            return true;
+        }
+        let gbase = src.base();
+        let pbase = sb::char_pbase::<V>(src.0.cast());
+        let first = if !gbase.is_null() { gbase } else { pbase };
+        if first.is_null() {
+            if replace {
+                tidy::<V>(self.0);
+            } else {
+                sb::init_empty::<V>(self.0.cast());
+            }
+            self.copy_locale_from(src);
+            self.set_high(ptr::null_mut());
+            self.set_state(state & !ALLOCATED);
+            return true;
+        }
+        let gcur = src.get();
+        let gend = src.get_end();
+        let pcur = src.put();
+        let pend = src.put_end();
+        let shigh = src.high().max(pcur);
+        let rel = |p: *mut u8| -> Option<Option<usize>> {
+            if p.is_null() {
+                Some(None)
+            } else {
+                Self::distance(first, p).map(Some)
+            }
+        };
+        let valid_bases =
+            (gbase.is_null() || gbase == first) && (pbase.is_null() || pbase == first);
+        let offsets = if valid_bases {
+            (|| {
+                Some((
+                    rel(gcur)?,
+                    rel(gend)?,
+                    rel(pcur)?,
+                    rel(pend)?,
+                    rel(shigh)?,
+                ))
+            })()
+        } else {
+            None
+        };
+        let Some((g_cur_off, g_end_off, p_cur_off, p_end_off, high_off)) = offsets else {
+            if replace {
+                tidy::<V>(self.0);
+            } else {
+                sb::init_empty::<V>(self.0.cast());
+            }
+            self.copy_locale_from(src);
+            self.set_high(ptr::null_mut());
+            self.set_state(state & !ALLOCATED);
+            return true;
+        };
+        let cap = [g_end_off, p_end_off, high_off, g_cur_off, p_cur_off]
+            .into_iter()
+            .flatten()
+            .max()
+            .unwrap_or(0);
+        if cap == 0 {
+            if replace {
+                tidy::<V>(self.0);
+            } else {
+                sb::init_empty::<V>(self.0.cast());
+            }
+            self.copy_locale_from(src);
+            self.set_high(ptr::null_mut());
+            self.set_state(state & !ALLOCATED);
+            return true;
+        }
+        let copy_units = [g_end_off, high_off, g_cur_off, p_cur_off]
+            .into_iter()
+            .flatten()
+            .max()
+            .unwrap_or(0)
+            .min(cap);
+        let next = Self::allocate(cap);
+        if next.is_null() {
+            return false;
+        }
+        if copy_units != 0 {
+            ptr::copy_nonoverlapping(first, next, copy_units * Self::WIDTH);
+        }
+        if cap > copy_units {
+            ptr::write_bytes(
+                next.add(copy_units * Self::WIDTH),
+                0,
+                (cap - copy_units) * Self::WIDTH,
+            );
+        }
+        if replace {
+            tidy::<V>(self.0);
+        } else {
+            sb::init_empty::<V>(self.0.cast());
+        }
+        self.copy_locale_from(src);
+        let map = |o: Option<usize>| o.map_or(ptr::null_mut(), |n| next.add(n * Self::WIDTH));
+        self.set_high(map(high_off));
+        if !gbase.is_null() {
+            let end = g_end_off.map_or(next, |n| next.add(n * Self::WIDTH));
+            self.set_get(next, map(g_cur_off), end);
+        }
+        if !pbase.is_null() {
+            let end = p_end_off.map_or(next, |n| next.add(n * Self::WIDTH));
+            self.set_put(next, map(p_cur_off), end);
+        }
+        self.set_state(state | ALLOCATED);
+        true
+    }
 }
 
 pub(in crate::misc) unsafe extern "win64" fn char_overflow<const V: u32>(
@@ -647,6 +781,63 @@ macro_rules! constructors {
 constructors!(Char, char_ctor, char_ctor_str, char_default);
 constructors!(Wide, wide_ctor, wide_ctor_str, wide_default);
 constructors!(Short, short_ctor, short_ctor_str, short_default);
+
+pub(super) unsafe fn copy60_inner<const WIDE: bool>(this: *mut u8, rhs: *const u8) -> bool {
+    if this.is_null() || rhs.is_null() {
+        return false;
+    }
+    let kind = if WIDE { Kind::Short } else { Kind::Char };
+    let base: *mut Buf = if WIDE {
+        sb::short_ctor::<60>(this.cast()).cast()
+    } else {
+        sb::char_ctor::<60>(this.cast())
+    };
+    if base.is_null() {
+        return false;
+    }
+    write_field(this, 0, vtable(60, kind));
+    write_field(this, 104, ptr::null_mut::<u8>());
+    write_field(this, 120, read_field::<_, i32>(rhs, 120));
+    if !Buffer::<60, WIDE>(this).copy_from(Buffer::<60, WIDE>(rhs.cast_mut()), false) {
+        sb::dtor::<60>(base);
+        return false;
+    }
+    true
+}
+
+pub(in crate::misc) unsafe extern "win64" fn copy60<const WIDE: bool>(
+    this: *mut u8,
+    rhs: *const u8,
+) -> *mut u8 {
+    if this.is_null() || rhs.is_null() {
+        return ptr::null_mut();
+    }
+    if ptr::eq(this, rhs) {
+        return this;
+    }
+    if !copy60_inner::<WIDE>(this, rhs) {
+        throw_bad_alloc(60);
+    }
+    this
+}
+
+pub(in crate::misc) unsafe extern "win64" fn assign60<const WIDE: bool>(
+    this: *mut u8,
+    rhs: *const u8,
+) -> *mut u8 {
+    if this.is_null() {
+        return ptr::null_mut();
+    }
+    if rhs.is_null() || ptr::eq(this, rhs) {
+        return this;
+    }
+    if !Buffer::<60, WIDE>(this).copy_from(Buffer::<60, WIDE>(rhs.cast_mut()), true) {
+        throw_bad_alloc(60);
+    }
+    write_field(this, 104, ptr::null_mut::<u8>());
+    write_field(this, 120, read_field::<_, i32>(rhs, 120));
+    this
+}
 
 pub(in crate::misc) unsafe extern "win64" fn init<const V: u32, const WIDE: bool>(
     this: *mut u8,
@@ -846,6 +1037,72 @@ mod tests {
                 assert_eq!(sb::input(v, buf, wide, true), EOF);
                 dtor(this);
                 assert_eq!(memory[1 + size(v)], 0xcc);
+            }
+        }
+    }
+
+    #[test]
+    fn vc6_stringbuf_copy_ctor_and_assign_deep_copy_without_aliasing() {
+        unsafe {
+            type CopyFn = unsafe extern "win64" fn(*mut u8, *const u8) -> *mut u8;
+            for (ty, wide) in [("D", false), ("G", true)] {
+                let class = Class(60, ty);
+                let ctor: unsafe extern "win64" fn(*mut u8, i32) -> *mut u8 =
+                    transmute(class.resolve("??0", "QEAA@H@Z"));
+                let copy_ctor: CopyFn = transmute(class.resolve("??0", "QEAA@AEBV01@@Z"));
+                let copy_assign: CopyFn = transmute(class.resolve("??4", "QEAAAEAV01@AEBV01@@Z"));
+                let get: unsafe extern "win64" fn(*const u8, *mut u8) -> *mut u8 =
+                    transmute(class.resolve("?str@", &format!("QEBA?AV{}2@XZ", class.string())));
+                let dtor: unsafe extern "win64" fn(*mut u8) =
+                    transmute(class.resolve("??1", "UEAA@XZ"));
+                assert!(copy_ctor(ptr::null_mut(), ptr::null()).is_null());
+                assert!(copy_assign(ptr::null_mut(), ptr::null()).is_null());
+
+                let mut raw_a = [0xaau8; 138];
+                let mut raw_b = [0xbbu8; 138];
+                let mut raw_c = [0xccu8; 138];
+                let a = raw_a.as_mut_ptr().add(1);
+                let b = raw_b.as_mut_ptr().add(1);
+                let c = raw_c.as_mut_ptr().add(1);
+                let width = if wide { 2 } else { 1 };
+                assert_eq!(ctor(a, IN | OUT), a);
+                for &ch in b"hello" {
+                    assert!(sb::write_unit(60, a.cast(), wide, u16::from(ch)));
+                }
+                assert_eq!(sb::input(60, a.cast(), wide, true), b'h' as i32);
+                assert_eq!(sb::input(60, a.cast(), wide, true), b'e' as i32);
+
+                assert_eq!(copy_ctor(b, a), b);
+                assert_ne!(sb::char_eback::<60>(a.cast()), sb::char_eback::<60>(b.cast()));
+                assert_eq!(sb::input(60, b.cast(), wide, true), b'l' as i32);
+                assert!(sb::write_unit(60, b.cast(), wide, b'!' as u16));
+                // Source read cursor and contents remain unaffected.
+                assert_eq!(sb::input(60, a.cast(), wide, false), b'l' as i32);
+
+                assert_eq!(ctor(c, IN | OUT), c);
+                assert!(sb::write_unit(60, c.cast(), wide, b'Z' as u16));
+                assert_eq!(copy_assign(c, ptr::null()), c);
+                assert_eq!(copy_assign(c, c), c);
+                assert_eq!(copy_assign(c, b), c);
+                assert_ne!(sb::char_eback::<60>(b.cast()), sb::char_eback::<60>(c.cast()));
+
+                // Destroy a and b before reading c to prove zero aliasing/double-free.
+                dtor(a);
+                dtor(b);
+                assert_eq!(sb::input(60, c.cast(), wide, true), b'l' as i32);
+                let old = sb::old(60).unwrap();
+                let mut out_mem = [0u8; 40];
+                let out = out_mem.as_mut_ptr().add(1);
+                assert_eq!(get(c, out), out);
+                assert_eq!(old.string_len(out), 6);
+                let data = old.unit_ptr(out, width);
+                assert_eq!(data.read_unaligned(), b'h');
+                assert_eq!(data.add(5 * width).read_unaligned(), b'!');
+                old.destroy_units(out, width);
+                dtor(c);
+                assert_eq!((raw_a[0], raw_a[1 + size(60)]), (0xaa, 0xaa));
+                assert_eq!((raw_b[0], raw_b[1 + size(60)]), (0xbb, 0xbb));
+                assert_eq!((raw_c[0], raw_c[1 + size(60)]), (0xcc, 0xcc));
             }
         }
     }

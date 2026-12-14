@@ -55,6 +55,8 @@ pub unsafe extern "win64" fn RegOverridePredefKey(root: HANDLE, replacement: HAN
         Some(key)
     };
     OVERRIDES.write().unwrap()[index] = replacement;
+    crate::misc::kernelbase::note_tz_registry_override(root);
+    crate::misc::msi::note_msi_registry_override(root);
     // RemapPredefinedHandleInternal closes the previous duplicate, completing
     // pending notifications on that handle. The guest can use either form
     // of the same predefined HKEY without affecting explicit open handles.

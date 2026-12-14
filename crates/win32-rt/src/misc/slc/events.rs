@@ -82,7 +82,7 @@ unsafe fn registration(
             .position(|item| item.key == key && item.object == object);
         match (add, index) {
             (true, None) => {
-                if listeners.try_reserve(1).is_err() {
+                if listeners.len() >= 4096 || listeners.try_reserve(1).is_err() {
                     return E_OUTOFMEMORY;
                 }
                 listeners.push(Listener {

@@ -9,6 +9,14 @@ const JET_errDatabaseInUse: i32 = -1202;
 const JET_errOSSnapshotNotAllowed: i32 = -2403;
 const JET_wrnDefragAlreadyRunning: i32 = 2000;
 const JET_wrnDefragNotRunning: i32 = 2001;
+const JET_wrnDatabaseScanAlreadyRunning: i32 = 2002;
+const JET_wrnDatabaseScanNotRunning: i32 = 2003;
+
+const JET_bitDatabaseScanBatchStart: u32 = 0x10;
+const JET_bitDatabaseScanBatchStop: u32 = 0x20;
+const JET_bitDatabaseScanZeroPages: u32 = 0x40;
+const JET_bitDatabaseScanBatchStartContinuous: u32 = 0x80;
+const JET_cbtypScanCompleted: u32 = 0x8000;
 
 const JET_snpCompact: u32 = 4;
 const JET_sntProgress: u32 = 0;
@@ -800,3 +808,108 @@ pub unsafe extern "win64" fn JetDefragment3W(
 }
 
 pub use self::JetDefragment3A as JetDefragment3;
+
+// ---------------------------------------------------------------------------
+// Online Database Scan (JetDatabaseScan)
+// Microsoft ESE jethdr.w:692-697, jetapi.cxx:20119-20129, dbscan.cxx:2590-2601
+// ---------------------------------------------------------------------------
+
+pub unsafe extern "win64" fn JetDatabaseScan(
+    sesid: JET_SESID,
+    dbid: JET_DBID,
+    pc_seconds: *mut u32,
+    _cmsec_sleep: u32,
+    pfn_callback: usize,
+    grbit: JET_GRBIT,
+) -> JET_ERR {
+    let valid_mask = JET_bitDatabaseScanBatchStart
+        | JET_bitDatabaseScanBatchStop
+        | JET_bitDatabaseScanZeroPages
+        | JET_bitDatabaseScanBatchStartContinuous;
+    if grbit & !valid_mask != 0 {
+        return JET_errInvalidGrbit;
+    }
+    let start = (grbit & JET_bitDatabaseScanBatchStart) != 0;
+    let stop = (grbit & JET_bitDatabaseScanBatchStop) != 0;
+    let continuous = (grbit & JET_bitDatabaseScanBatchStartContinuous) != 0;
+    if u8::from(start) + u8::from(stop) + u8::from(continuous) != 1 {
+        return JET_errInvalidGrbit;
+    }
+    if !pc_seconds.is_null() && !valid_array(pc_seconds, 1, true) {
+        return JET_errInvalidParameter;
+    }
+    if pfn_callback != 0 && !callbacks::valid_callback(pfn_callback) {
+        return JET_errInvalidParameter;
+    }
+
+    let (inst_id, db_key, cpg_pass) = {
+        let mut st = esent_state().lock().unwrap_or_else(|e| e.into_inner());
+        let session = jet_try!(st.session(sesid));
+        let inst_id = session.instance_id;
+        let db_key = jet_try!(session.open_dbs.get(&dbid).ok_or(JET_errInvalidDatabaseId)).clone();
+        let db = jet_try!(jet_try!(st.catalog(sesid))
+            .get(&db_key)
+            .ok_or(JET_errDatabaseNotFound));
+
+        if stop {
+            let inst = st.instances.get_mut(&inst_id).unwrap();
+            if !inst.scan_active.remove(&db_key) {
+                return JET_wrnDatabaseScanNotRunning;
+            }
+            if !pc_seconds.is_null() {
+                pc_seconds.write_unaligned(0);
+            }
+            return JET_errSuccess;
+        }
+
+        if st.instances[&inst_id].scan_active.contains(&db_key) {
+            return JET_wrnDatabaseScanAlreadyRunning;
+        }
+
+        // Verify in-memory table & index consistency and compute logical scanned pages.
+        for tbl in db.tables.values() {
+            for idx in &tbl.indexes {
+                for part in &idx.parts {
+                    jet_try!(tbl.column(part.id));
+                }
+            }
+        }
+        let cpg = db.space.reserved().max(1);
+        st.instances
+            .get_mut(&inst_id)
+            .unwrap()
+            .scan_active
+            .insert(db_key.clone());
+        (inst_id, db_key, cpg)
+    };
+
+    record_read(cpg_pass);
+
+    if start {
+        if pfn_callback != 0 {
+            let mut csec_pass: i64 = 0;
+            let mut cpg_arg: u32 = cpg_pass;
+            let _ = crate::call_guest8(
+                pfn_callback,
+                sesid as u64,
+                dbid as u64,
+                JET_tableidNil as u64,
+                JET_cbtypScanCompleted as u64,
+                std::ptr::addr_of_mut!(csec_pass) as usize as u64,
+                std::ptr::addr_of_mut!(cpg_arg) as usize as u64,
+                0,
+                0,
+            );
+        }
+        let mut st = esent_state().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(inst) = st.instances.get_mut(&inst_id) {
+            inst.scan_active.remove(&db_key);
+        }
+        if !pc_seconds.is_null() {
+            pc_seconds.write_unaligned(0);
+        }
+    }
+
+    tracing::emit(tracing::JET_TRACETAG_API, Some(dbid), "JetDatabaseScan");
+    JET_errSuccess
+}

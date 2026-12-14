@@ -11,12 +11,7 @@ pub(super) fn guest_bytes(name: &str, limit: usize) -> Result<Vec<u8>, u32> {
     with_file(name, limit, true, |_, _, bytes| Ok(bytes))
 }
 
-fn with_file<T>(
-    name: &str,
-    limit: usize,
-    complete: bool,
-    inspect: impl FnOnce(&str, u64, Vec<u8>) -> Result<T, u32>,
-) -> Result<T, u32> {
+pub(super) fn resolve_guest_host(name: &str, must_exist: bool) -> Result<(String, std::path::PathBuf), u32> {
     if name.is_empty() || name.starts_with(['\\', '/']) || name.contains('%') {
         return Err(ERROR_INVALID_PARAMETER);
     }
@@ -27,7 +22,8 @@ fn with_file<T>(
         .filter(|(prefix, _)| {
             path.get(..prefix.len())
                 .is_some_and(|part| part.eq_ignore_ascii_case(prefix))
-                && path.as_bytes().get(prefix.len()) == Some(&b'\\')
+                && (path.len() == prefix.len()
+                    || path.as_bytes().get(prefix.len()) == Some(&b'\\'))
         })
         .max_by_key(|(prefix, _)| prefix.len())
         .map(|(_, root)| root)
@@ -35,20 +31,36 @@ fn with_file<T>(
     let suffix = host
         .strip_prefix(&current)
         .map_err(|_| ERROR_ACCESS_DENIED)?;
-    for component in suffix.components() {
+    let components: Vec<_> = suffix.components().collect();
+    for (idx, component) in components.iter().enumerate() {
         current.push(component);
-        if current
-            .symlink_metadata()
-            .map_err(|_| ERROR_FILE_NOT_FOUND)?
-            .is_symlink()
-        {
-            return Err(ERROR_ACCESS_DENIED);
+        let is_last = idx + 1 == components.len();
+        match current.symlink_metadata() {
+            Ok(meta) => {
+                if meta.is_symlink() {
+                    return Err(ERROR_ACCESS_DENIED);
+                }
+            }
+            Err(_) if !must_exist && is_last => {}
+            Err(_) => return Err(ERROR_FILE_NOT_FOUND),
         }
     }
-    if !host.is_file()
-        || crate::path::device_name(&path).is_some()
+    if crate::path::device_name(&path).is_some()
         || crate::path::is_host_private_keystore_path(&host)
     {
+        return Err(ERROR_ACCESS_DENIED);
+    }
+    Ok((path, host))
+}
+
+fn with_file<T>(
+    name: &str,
+    limit: usize,
+    complete: bool,
+    inspect: impl FnOnce(&str, u64, Vec<u8>) -> Result<T, u32>,
+) -> Result<T, u32> {
+    let (path, host) = resolve_guest_host(name, true)?;
+    if !host.is_file() {
         return Err(ERROR_ACCESS_DENIED);
     }
     unsafe {
@@ -96,18 +108,42 @@ fn with_file<T>(
 // The Win64 ATTRINFO union begins on an eight-byte boundary. The guest
 // receives values only for fields actually present in the source file.
 #[repr(C)]
-struct Attribute {
-    id: u16,
-    reserved: u16,
-    flags: u32,
-    value: u64,
+pub(super) struct Attribute {
+    pub(super) id: u16,
+    pub(super) reserved: u16,
+    pub(super) flags: u32,
+    pub(super) value: u64,
 }
 const _: () = assert!(std::mem::size_of::<Attribute>() == 16);
 
 #[derive(Default)]
-struct FileAttributes {
-    items: Vec<Attribute>,
-    strings: Vec<Box<[u16]>>,
+pub(super) struct FileAttributes {
+    pub(super) items: Vec<Attribute>,
+    pub(super) strings: Vec<Box<[u16]>>,
+}
+
+// ReactOS dll/appcompat/apphelp/sdbfileattr.c SdbpCalculateFileChecksum.
+fn calculate_file_checksum(bytes: &[u8], total_size: u64) -> u32 {
+    if bytes.len() < 4 {
+        return 0;
+    }
+    let window = if total_size >= 0x1000 {
+        let start = if total_size < 0x1200 {
+            (total_size as usize).saturating_sub(0x1000)
+        } else {
+            0x200
+        };
+        let end = start.saturating_add(0x1000).min(bytes.len());
+        bytes.get(start..end).unwrap_or(&[])
+    } else {
+        bytes
+    };
+    let mut checks = 0u32;
+    for chunk in window.chunks_exact(4) {
+        let word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        checks = checks.wrapping_add(word).rotate_right(1);
+    }
+    checks
 }
 
 impl FileAttributes {
@@ -135,9 +171,31 @@ impl FileAttributes {
         }
         let checksum = le_u32(header, 64)?;
         let timestamp = le_u32(bytes, pe + 8)?;
+        self.push(TAG_MODULE_TYPE, 3u32); // MODTYPE_PE
         self.push(TAG_PE_CHECKSUM, checksum);
+        if let (Some(maj), Some(min)) = (le_u16(header, 44), le_u16(header, 46)) {
+            self.push(TAG_LINKER_VERSION, ((maj as u32) << 16) | (min as u32));
+        }
         self.push(TAG_LINK_DATE, timestamp);
+        self.push(TAG_UPTO_LINK_DATE, timestamp);
         Some(())
+    }
+
+    fn non_pe_module_type(&mut self, bytes: &[u8]) {
+        if !bytes.starts_with(b"MZ") {
+            return;
+        }
+        if bytes.len() >= 64 {
+            if let Some(off) = le_u32(bytes, 0x3c).map(|v| v as usize) {
+                if let Some(sig) = bytes.get(off..off + 2) {
+                    if sig == b"NE" || sig == b"LE" {
+                        self.push(TAG_MODULE_TYPE, 2u32); // MODTYPE_NE
+                        return;
+                    }
+                }
+            }
+        }
+        self.push(TAG_MODULE_TYPE, 1u32); // MODTYPE_DOS
     }
 
     fn version(&mut self, block: &[u8]) -> Option<()> {
@@ -148,10 +206,15 @@ impl FileAttributes {
         if size < 52 || le_u32(fixed, 0)? != 0xfeef04bd {
             return None;
         }
-        for (tag, at) in [(TAG_BIN_FILE_VERSION, 8), (TAG_BIN_PRODUCT_VERSION, 16)] {
+        for (tag, upto_tag, at) in [
+            (TAG_BIN_FILE_VERSION, TAG_UPTO_BIN_FILE_VERSION, 8),
+            (TAG_BIN_PRODUCT_VERSION, TAG_UPTO_BIN_PRODUCT_VERSION, 16),
+        ] {
             let upper = le_u32(fixed, at)? as u64;
             let lower = le_u32(fixed, at + 4)? as u64;
-            self.push(tag, (upper << 32) | lower);
+            let ver = (upper << 32) | lower;
+            self.push(tag, ver);
+            self.push(upto_tag, ver);
         }
         for (tag, at) in [
             (TAG_VERFILEOS, 32),
@@ -204,6 +267,35 @@ fn attributes() -> &'static Mutex<HashMap<usize, FileAttributes>> {
     TABLE.get_or_init(Default::default)
 }
 
+pub(super) fn collect_file_attributes(path: &str) -> Result<FileAttributes, u32> {
+    with_file(path, 65536, false, |path, size, header| {
+        let mut attrs = FileAttributes::default();
+        if let Ok(size32) = u32::try_from(size) {
+            attrs.push(TAG_SIZE, size32);
+        } else {
+            // TAG_SIZE is a DWORD. Retain the failed attribute without
+            // reporting a truncated size for a large guest file.
+            attrs.items.push(Attribute {
+                id: TAG_SIZE,
+                reserved: 0,
+                flags: 2,
+                value: 0,
+            });
+        }
+        if size > 0 {
+            attrs.push(TAG_CHECKSUM, calculate_file_checksum(&header, size));
+        }
+        if attrs.pe_header(&header).is_some() {
+            if let Some(block) = load_version_blob(path) {
+                let _ = attrs.version(&block);
+            }
+        } else {
+            attrs.non_pe_module_type(&header);
+        }
+        Ok(attrs)
+    })
+}
+
 pub unsafe extern "win64" fn SdbGetFileAttributes(
     path: LPCWSTR,
     out: *mut *mut u8,
@@ -217,27 +309,7 @@ pub unsafe extern "win64" fn SdbGetFileAttributes(
         }
         let path = read_terminated_text(path as usize, true, 32768)
             .map_err(|_| ERROR_INVALID_PARAMETER)?;
-        let mut record = with_file(&path, 65536, false, |path, size, header| {
-            let mut attrs = FileAttributes::default();
-            if let Ok(size32) = u32::try_from(size) {
-                attrs.push(TAG_SIZE, size32);
-            } else {
-                // TAG_SIZE is a DWORD. Retain the failed attribute without
-                // reporting a truncated size for a large guest file.
-                attrs.items.push(Attribute {
-                    id: TAG_SIZE,
-                    reserved: 0,
-                    flags: 2,
-                    value: 0,
-                });
-            }
-            if attrs.pe_header(&header).is_some() {
-                if let Some(block) = load_version_blob(path) {
-                    let _ = attrs.version(&block);
-                }
-            }
-            Ok(attrs)
-        })?;
+        let mut record = collect_file_attributes(&path)?;
         let n = record.items.len() as u32;
         let base = record.items.as_mut_ptr().cast::<u8>();
         attributes().lock().unwrap().insert(base as usize, record);

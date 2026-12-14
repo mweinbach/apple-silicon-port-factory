@@ -20,6 +20,43 @@ use crate::teb::set_last_error;
 use crate::types::err::*;
 use crate::types::*;
 
+mod apphelp_attrs;
+mod sdb52;
+mod sdb98;
+mod shim182;
+mod app196;
+pub use app196::{SdbShowApphelpDialog, SdbShowApphelpFromQuery};
+// @exports SdbShowApphelpDialog SdbShowApphelpFromQuery
+pub use shim182::{
+    SdbDumpSearchPathPartCaches, SdbGetShowDebugInfoOption, SdbGetShowDebugInfoOptionValue,
+    SdbSetApphelpDebugParameters,
+};
+// @exports SdbDumpSearchPathPartCaches SdbGetShowDebugInfoOption SdbGetShowDebugInfoOptionValue SdbSetApphelpDebugParameters
+mod mp110;
+pub use mp110::*;
+// @exports ApphelpFixMsiPackageExe ApphelpGetMsiProperties ApphelpGetNTVDMInfo ApphelpCreateAppcompatData
+// @exports ApphelpParseModuleData ApphelpQueryModuleData ApphelpQueryModuleDataEx
+pub use sdb98::*;
+// @exports SdbGetFileInfo SdbFreeFileInfo SdbOpenApphelpInformation SdbOpenApphelpInformationByID
+// @exports SdbQueryApphelpInformation SdbCloseApphelpInformation SdbCreateHelpCenterURL
+pub use sdb52::*;
+// @exports SdbInitDatabaseEx SdbSetImageType SdbOpenLocalDatabase SdbCloseLocalDatabase SdbGetLocalPDB
+// @exports SdbResolveDatabase SdbOpenDbFromGuid SdbGetNthUserSdb SdbAddLayerTagRefToQuery SdbGetNamedLayer
+// @exports SdbBuildCompatEnvVariables SdbGetDllPath SdbQueryBlockUpgrade SdbQueryReinstallUpgrade SdbQueryContext
+// @exports SdbQueryName SdbGetDatabaseMatch SdbFindFirstMsiPackage SdbFindFirstMsiPackage_Str SdbFindNextMsiPackage
+// @exports SdbGetMsiPackageInformation SdbEnumMsiTransforms SdbReadMsiTransformInfo SdbCreateMsiTransformFile
+mod retail;
+pub use retail::*;
+// @exports ApphelpGetFileAttributes ApphelpFreeFileAttributes SdbGetFileImageType SdbGetFileImageTypeEx
+// @exports SdbStringDuplicate SdbStringReplace SdbStringReplaceArray SdbEscapeApphelpURL SdbLoadString
+// @exports SdbOpenApphelpDetailsDatabaseSP SdbGetLayerName SdbGetItemFromItemRef SdbReadPatchBits
+// @exports SdbGetEntryFlags SdbSetEntryFlags SdbReadEntryInformation SdbReadApphelpData SdbQueryFlagInfo SdbFreeFlagInfo
+// @exports ShimDbgPrint
+pub use apphelp_attrs::ShimDbgPrint;
+mod cache;
+// @exports ShimDumpCache
+pub use cache::ShimDumpCache;
+
 mod file;
 use file::guest_bytes;
 pub use file::{SdbGetFileAttributes, SdbFreeFileAttributes};
@@ -43,6 +80,15 @@ mod information;
 pub use information::*;
 // @exports SdbGetDatabaseInformation SdbGetDatabaseInformationByName SdbFreeDatabaseInformation
 // @exports SdbGetStandardDatabaseGUID SdbIsStandardDatabase SdbReadApphelpDetailsData
+
+mod compat;
+pub use compat::*;
+// @exports SdbGetLayerTagRef SdbRegisterDatabase SdbUnregisterDatabase
+// @exports SdbPackAppCompatData SdbGetAppCompatDataSize
+
+mod grabmi;
+pub use grabmi::*;
+// @exports SdbGrabMatchingInfo SdbGrabMatchingInfoEx
 
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[];
@@ -116,11 +162,15 @@ pub const TAG_APPHELP_CONTACT: u16 = 0x601C;
 pub const TAG_SXS_MANIFEST: u16 = 0x601D;
 
 pub const TAG_DATA_STRING: u16 = 0x601E;
+pub const TAG_16BIT_MODULE_NAME: u16 = 0x6020;
+pub const TAG_EXPORT_NAME: u16 = 0x6024;
 pub const TAG_INDEX_TAG: u16 = 0x3802;
 pub const TAG_INDEX_KEY: u16 = 0x3803;
 pub const TAG_INDEX_BITS: u16 = 0x9801;
 pub const TAG_LINKER_VERSION: u16 = 0x401C;
 pub const TAG_LINK_DATE: u16 = 0x401D;
+pub const TAG_UPTO_LINK_DATE: u16 = 0x401E;
+pub const TAG_EXE_WRAPPER: u16 = 0x4031;
 
 pub const TAG_SIZE: u16 = 0x4001;
 pub const TAG_OFFSET: u16 = 0x4002;
@@ -446,8 +496,12 @@ impl PdbData {
     }
 }
 
+#[derive(Default)]
 struct HsdbContext {
     main_pdb: usize,
+    local_pdb: usize,
+    image_type: u16,
+    user_sdbs: HashMap<(bool, String), Vec<Guid>>,
 }
 
 #[derive(Default)]
@@ -535,6 +589,8 @@ fn tag_name_str(tag: u16) -> &'static str {
         TAG_PREVOSBUILDNO => "PREVOSBUILDNO",
         TAG_PROBLEMSEVERITY => "PROBLEMSEVERITY",
         TAG_DATA_STRING => "DATA_STRING",
+        TAG_16BIT_MODULE_NAME => "16BIT_MODULE_NAME",
+        TAG_EXPORT_NAME => "EXPORT_NAME",
         TAG_VER_LANGUAGE => "VER_LANGUAGE",
         TAG_LANGID => "LANGID",
         TAG_INDEX_TAG => "INDEX_TAG",
@@ -542,6 +598,8 @@ fn tag_name_str(tag: u16) -> &'static str {
         TAG_INDEX_BITS => "INDEX_BITS",
         TAG_LINKER_VERSION => "LINKER_VERSION",
         TAG_LINK_DATE => "LINK_DATE",
+        TAG_UPTO_LINK_DATE => "UPTO_LINK_DATE",
+        TAG_EXE_WRAPPER => "EXE_WRAPPER",
         TAG_HTMLHELPID => "HTMLHELPID",
         TAG_INDEX_FLAGS => "INDEX_FLAGS",
         TAG_FLAGS => "FLAGS",
@@ -744,6 +802,7 @@ pub unsafe extern "win64" fn SdbInitDatabase(flags: u32, path: LPCWSTR) -> HANDL
         hsdb,
         HsdbContext {
             main_pdb: pdb_handle,
+            ..Default::default()
         },
     );
     hsdb as HANDLE
@@ -756,6 +815,9 @@ pub unsafe extern "win64" fn SdbReleaseDatabase(hsdb: HANDLE) {
     let mut st = apphelp_state().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(ctx) = st.hsdbs.remove(&(hsdb as usize)) {
         st.pdbs.remove(&ctx.main_pdb);
+        st.pdbs.remove(&ctx.local_pdb);
+        drop(st);
+        sdb98::cleanup_hsdb_file_infos(hsdb as usize);
     }
 }
 
@@ -1190,15 +1252,6 @@ pub unsafe extern "win64" fn SdbGetMatchingExe(
 
 pub unsafe extern "win64" fn SdbReleaseMatchingExe(_hsdb: HANDLE, _tagref: u32) {}
 
-fn owner_of_tag(hsdb: HANDLE, tagref: u32) -> Option<HANDLE> {
-    if tagref & 0xf000_0000 != 0 {
-        return None;
-    }
-    let state = apphelp_state().lock().unwrap_or_else(|e| e.into_inner());
-    let pdb = state.hsdbs.get(&(hsdb as usize))?.main_pdb;
-    state.pdbs.get(&pdb)?.contains_record(tagref).then_some(pdb as HANDLE)
-}
-
 pub unsafe extern "win64" fn SdbGetTagIDFromTagRef(
     hsdb: HANDLE,
     tagref: u32,
@@ -1211,11 +1264,12 @@ pub unsafe extern "win64" fn SdbGetTagIDFromTagRef(
     {
         return FALSE;
     }
-    let Some(owner) = owner_of_tag(hsdb, tagref) else { return FALSE };
+    let state = apphelp_state().lock().unwrap_or_else(|e| e.into_inner());
+    let Some((owner, id, _)) = sdb52::resolve_tagref_any(&state, hsdb, tagref) else { return FALSE };
     if !pdb.is_null() {
-        pdb.write_unaligned(owner);
+        pdb.write_unaligned(owner as HANDLE);
     }
-    tagid.write_unaligned(tagref);
+    tagid.write_unaligned(id);
     TRUE
 }
 
@@ -1226,11 +1280,18 @@ pub unsafe extern "win64" fn SdbTagIDToTagRef(
     tagref: *mut u32,
 ) -> BOOL {
     if crate::kernel32::memory::inaccessible(tagref as usize, 4, true).is_some()
-        || owner_of_tag(hsdb, tagid) != Some(pdb)
+        || tagid & 0xf000_0000 != 0 || pdb.is_null()
     {
         return FALSE;
     }
-    tagref.write_unaligned(tagid);
+    let state = apphelp_state().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(ctx) = state.hsdbs.get(&(hsdb as usize)) else { return FALSE };
+    let prefix = if ctx.local_pdb == pdb as usize { 0x1000_0000 } else { 0 };
+    let tr = prefix | tagid;
+    if sdb52::resolve_tagref_any(&state, hsdb, tr).map(|t| t.0) != Some(pdb as usize) {
+        return FALSE;
+    }
+    tagref.write_unaligned(tr);
     TRUE
 }
 
@@ -1251,12 +1312,8 @@ pub unsafe extern "win64" fn SdbIsTagrefFromLocalDB(tagref: u32) -> BOOL {
 }
 
 fn resolve_tagref<'a>(state: &'a ApphelpState, hsdb: HANDLE, tagref: u32) -> Option<&'a PdbData> {
-    if hsdb.is_null() || tagref & 0xF000_0000 != 0 {
-        return None;
-    }
-    let pdb = state.hsdbs.get(&(hsdb as usize))?.main_pdb;
-    let db = state.pdbs.get(&pdb)?;
-    db.contains_record(tagref).then_some(db)
+    let (pdb, _, _) = sdb52::resolve_tagref_any(state, hsdb, tagref)?;
+    state.pdbs.get(&pdb)
 }
 
 pub unsafe extern "win64" fn SdbFindFirstTagRef(hsdb: HANDLE, parent: u32, tag: u16) -> u32 {
@@ -1264,10 +1321,12 @@ pub unsafe extern "win64" fn SdbFindFirstTagRef(hsdb: HANDLE, parent: u32, tag: 
     let Some(db) = resolve_tagref(&state, hsdb, parent) else {
         return TAGID_NULL;
     };
+    let prefix = parent & 0xf000_0000;
+    let parent = parent & 0x0fff_ffff;
     let mut cur = db.first_child(parent);
     while cur != TAGID_NULL {
         if db.tag_at(cur) == tag {
-            return cur;
+            return prefix | cur;
         }
         cur = db.next_child(parent, cur);
     }
@@ -1275,13 +1334,16 @@ pub unsafe extern "win64" fn SdbFindFirstTagRef(hsdb: HANDLE, parent: u32, tag: 
 }
 
 pub unsafe extern "win64" fn SdbFindNextTagRef(hsdb: HANDLE, parent: u32, prev: u32) -> u32 {
-    if prev == TAGID_NULL || (parent | prev) & 0xF000_0000 != 0 {
+    if prev & 0x0fff_ffff == TAGID_NULL || (parent ^ prev) & 0xF000_0000 != 0 {
         return TAGID_NULL;
     }
     let state = apphelp_state().lock().unwrap_or_else(|e| e.into_inner());
     let Some(db) = resolve_tagref(&state, hsdb, parent) else {
         return TAGID_NULL;
     };
+    let prefix = parent & 0xf000_0000;
+    let parent = parent & 0x0fff_ffff;
+    let prev = prev & 0x0fff_ffff;
     if !db.contains_record(prev) {
         return TAGID_NULL;
     }
@@ -1289,7 +1351,7 @@ pub unsafe extern "win64" fn SdbFindNextTagRef(hsdb: HANDLE, parent: u32, prev: 
     let mut cur = db.next_child(parent, prev);
     while cur != TAGID_NULL {
         if db.tag_at(cur) == wanted {
-            return cur;
+            return prefix | cur;
         }
         cur = db.next_child(parent, cur);
     }
@@ -1298,17 +1360,17 @@ pub unsafe extern "win64" fn SdbFindNextTagRef(hsdb: HANDLE, parent: u32, prev: 
 
 pub unsafe extern "win64" fn SdbReadWORDTagRef(hsdb: HANDLE, tagref: u32, default: u16) -> u16 {
     let state = apphelp_state().lock().unwrap_or_else(|e| e.into_inner());
-    resolve_tagref(&state, hsdb, tagref).map_or(default, |db| db.read_word(tagref, default))
+    resolve_tagref(&state, hsdb, tagref).map_or(default, |db| db.read_word(tagref & 0x0fff_ffff, default))
 }
 
 pub unsafe extern "win64" fn SdbReadDWORDTagRef(hsdb: HANDLE, tagref: u32, default: u32) -> u32 {
     let state = apphelp_state().lock().unwrap_or_else(|e| e.into_inner());
-    resolve_tagref(&state, hsdb, tagref).map_or(default, |db| db.read_dword(tagref, default))
+    resolve_tagref(&state, hsdb, tagref).map_or(default, |db| db.read_dword(tagref & 0x0fff_ffff, default))
 }
 
 pub unsafe extern "win64" fn SdbReadQWORDTagRef(hsdb: HANDLE, tagref: u32, default: u64) -> u64 {
     let state = apphelp_state().lock().unwrap_or_else(|e| e.into_inner());
-    resolve_tagref(&state, hsdb, tagref).map_or(default, |db| db.read_qword(tagref, default))
+    resolve_tagref(&state, hsdb, tagref).map_or(default, |db| db.read_qword(tagref & 0x0fff_ffff, default))
 }
 
 pub unsafe extern "win64" fn SdbReadStringTagRef(
@@ -1321,7 +1383,7 @@ pub unsafe extern "win64" fn SdbReadStringTagRef(
         return FALSE;
     }
     let state = apphelp_state().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(s) = resolve_tagref(&state, hsdb, tagref).and_then(|db| db.read_string(tagref)) else {
+    let Some(s) = resolve_tagref(&state, hsdb, tagref).and_then(|db| db.read_string(tagref & 0x0fff_ffff)) else {
         return FALSE;
     };
     let needed = s.encode_utf16().count() + 1;
@@ -1572,7 +1634,7 @@ mod tests {
         {
             let mut st = apphelp_state().lock().unwrap_or_else(|e| e.into_inner());
             st.pdbs.insert(pdb_h, PdbData::from_bytes(bytes).unwrap());
-            st.hsdbs.insert(hsdb_h, HsdbContext { main_pdb: pdb_h });
+            st.hsdbs.insert(hsdb_h, HsdbContext { main_pdb: pdb_h, ..Default::default() });
         }
         let hsdb = hsdb_h as HANDLE;
 

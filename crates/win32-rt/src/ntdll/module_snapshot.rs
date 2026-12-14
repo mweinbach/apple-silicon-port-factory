@@ -1,4 +1,4 @@
-//! Rtl query buffers for the current guest's module, heap and lock lists.
+//! Rtl query buffers for the current guest's module, backtrace, heap and lock lists.
 //!
 //! Wine 12.0-rc2 dlls/ntdll/debugbuffer.c (Copyright 2004 Raphael Junqueira),
 //! dlls/ntdll/tests/rtl.c and include/winternl.h describe PDI_MODULES,
@@ -25,6 +25,7 @@ use std::ptr::null_mut;
 use std::sync::{Mutex, MutexGuard};
 
 const PDI_MODULES: u32 = 0x01;
+pub(super) const PDI_BACKTRACES: u32 = 0x02;
 const PDI_HEAPS: u32 = 0x04;
 const PDI_LOCKS: u32 = 0x20;
 const PAGE: usize = 0x1000;
@@ -141,6 +142,7 @@ impl View {
             flags,
             free: used,
             modules: if flags == PDI_MODULES { list } else { 0 },
+            backtraces: if flags == PDI_BACKTRACES { list } else { 0 },
             heaps: if flags == PDI_HEAPS { list } else { 0 },
             locks: if flags == PDI_LOCKS { list } else { 0 },
             ..self.descriptor()
@@ -216,6 +218,26 @@ pub unsafe extern "win64" fn RtlDestroyQueryDebugBuffer(buffer: *mut c_void) -> 
     };
     live.remove(&base);
     status
+}
+
+pub(super) fn lookup_view(base: usize) -> Option<memory::GuestReservation> {
+    views().get(&base).map(|view| view.reservation)
+}
+
+pub(super) unsafe fn publish_backtraces(
+    base: usize,
+    owner: memory::GuestReservation,
+    pid: usize,
+    bytes: usize,
+    fill: impl FnOnce(*mut u8),
+) -> NTSTATUS {
+    let mut live = views();
+    match live.get_mut(&base) {
+        Some(view) if view.reservation == owner => {
+            view.publish_view(pid, PDI_BACKTRACES, bytes, fill)
+        }
+        _ => STATUS_INVALID_PARAMETER,
+    }
 }
 
 // Windows 10 RTL_PROCESS_HEAPS_V1 / RTL_HEAP_INFORMATION_V1 fields,
@@ -390,6 +412,9 @@ pub unsafe extern "win64" fn RtlQueryProcessDebugInformation(
     if process_id as usize != GetCurrentProcessId() as usize {
         return STATUS_INVALID_CID;
     }
+    if flags == PDI_BACKTRACES {
+        return super::backtraces::RtlQueryProcessBackTraceInformation(buffer);
+    }
     if flags == PDI_HEAPS {
         return RtlQueryProcessHeapInformation(buffer);
     }
@@ -464,7 +489,15 @@ mod tests {
                         STATUS_INVALID_CID
                     );
                 }
-                for mask in [0, 2, 8, 0x10, PDI_MODULES | 4, PDI_MODULES | PDI_LOCKS] {
+                for mask in [
+                    0,
+                    8,
+                    0x10,
+                    0x40,
+                    PDI_MODULES | 4,
+                    PDI_MODULES | PDI_BACKTRACES,
+                    PDI_MODULES | PDI_LOCKS,
+                ] {
                     assert_eq!(
                         RtlQueryProcessDebugInformation(pid as HANDLE, mask, p),
                         STATUS_NOT_SUPPORTED
@@ -739,7 +772,7 @@ mod tests {
                 STATUS_INVALID_CID
             );
             assert_eq!(
-                RtlQueryProcessDebugInformation(pid as HANDLE, 0x02, view),
+                RtlQueryProcessDebugInformation(pid as HANDLE, 0x10, view),
                 STATUS_NOT_SUPPORTED
             );
             assert_eq!(

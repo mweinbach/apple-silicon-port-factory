@@ -171,6 +171,46 @@ pub unsafe extern "win64" fn NetpCopyStringToBuffer(
     1
 }
 
+/// Legacy NetAPI32 export (NT logonp.h, VOID/LPWSTR/DWORD/PCHAR*).
+/// Treat the limit as a byte budget including alignment and the terminator.
+/// Stage the complete field before modifying either output on a short buffer.
+pub unsafe extern "win64" fn NetpLogonPutUnicodeString(
+    source: LPCWSTR,
+    max_bytes: DWORD,
+    cursor: *mut *mut u8,
+) {
+    if readable(cursor, 1).is_err() || writable(cursor, 1).is_err() {
+        return;
+    }
+    let dest = cursor.read_unaligned();
+    let pad = dest as usize & 1;
+    let units = (max_bytes as usize).saturating_sub(pad) / 2;
+    if dest.is_null() || units == 0 {
+        return;
+    }
+    let bytes = if source.is_null() {
+        Vec::new()
+    } else {
+        // Keep raw UTF-16 code units. A single string must fit the NT
+        // counted-string length even when the enclosing buffer is larger.
+        let Ok(bytes) = crate::kernel32::memory::read_terminated_bytes::<2>(
+            source as usize, units.min(32768),
+        ) else { return };
+        bytes
+    };
+    let len = pad + bytes.len() + 2;
+    let Some(end) = (dest as usize).checked_add(len) else { return };
+    if ((cursor as usize) < end && (cursor as usize).saturating_add(size_of::<usize>()) > dest as usize)
+        || writable(dest, len).is_err()
+    {
+        return;
+    }
+    dest.write_bytes(0, pad);
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), dest.add(pad), bytes.len());
+    dest.add(len - 2).cast::<u16>().write_unaligned(0);
+    cursor.write_unaligned(dest.add(len));
+}
+
 pub unsafe extern "win64" fn NetpPackString(
     string_ptr: *mut LPWSTR,
     fixed_data_end: *const u8,
@@ -390,11 +430,116 @@ pub unsafe extern "win64" fn NetpStringToNetBiosName(
     NERR_SUCCESS
 }
 
+/// NT Messenger's in-memory SMB1 shape check (OpenNT public/internal/ds/inc/msgrutil.h,
+/// ds/netapi/netlib/msgrutil.c). This uses the caller's frame length as the limit,
+/// not the embedded ByteCount. There is no connection or I/O involved.
+pub unsafe extern "win64" fn NetpSmbCheck(
+    buffer: *const u8,
+    size: u16,
+    command: u8,
+    words: i32,
+    fields: *const u8,
+) -> i32 {
+    if size < 32 || readable(buffer, size.into()).is_err() {
+        return 2;
+    }
+    let frame = std::slice::from_raw_parts(buffer, size as usize);
+    if frame[0] != 0xff {
+        return 3;
+    }
+    if &frame[1..4] != b"SMB" {
+        return 4;
+    }
+    if frame[4] != command {
+        return 5;
+    }
+    if frame.get(32) != Some(&(words as u8)) {
+        return 6;
+    }
+    let Some(mut data) = frame.get(35 + usize::from(words as u8) * 2..) else {
+        return 7;
+    };
+    // Every valid descriptor consumes at least one byte. Bound both walks,
+    // including the last NUL, even when the supplied vector is malformed.
+    for i in 0..=data.len() {
+        let field = fields.wrapping_add(i);
+        if readable(field, 1).is_err() {
+            return 12;
+        }
+        let desc = field.read();
+        if desc == 0 {
+            return i32::from(!data.is_empty());
+        }
+        let Some((&tag, payload)) = data.split_first() else {
+            return 12;
+        };
+        let consumed = match desc {
+            b'b' => {
+                if !matches!(tag, 1 | 5) {
+                    return 8;
+                }
+                let [lo, hi, ..] = payload else { return 12 };
+                2 + usize::from(u16::from_le_bytes([*lo, *hi]))
+            }
+            b'd' | b'p' | b's' => {
+                let expected = match desc { b'd' => 2, b'p' => 3, _ => 4 };
+                if tag != expected {
+                    return 7 + i32::from(expected);
+                }
+                let Some(end) = payload.iter().position(|&b| b == 0) else { return 12 };
+                end + 1
+            }
+            _ => return 12,
+        };
+        let Some(rest) = payload.get(consumed..) else { return 12 };
+        data = rest;
+    }
+    12
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::strings::to_wide_z;
     use std::ptr::null;
+
+    #[test]
+    fn logon_unicode_fields_charge_alignment_and_terminator() {
+        unsafe {
+            let mut words = [0xa5a5u16; 6];
+            let start = words.as_mut_ptr().cast::<u8>().add(1);
+            let mut cursor = start;
+            let text = [0xd83du16, 0xde03, 0];
+            NetpLogonPutUnicodeString(text.as_ptr(), 6, &mut cursor);
+            assert_eq!(cursor, start);
+            assert_eq!(words, [0xa5a5; 6]);
+            NetpLogonPutUnicodeString(text.as_ptr(), 7, &mut cursor);
+            assert_eq!(cursor, start.add(7));
+            NetpLogonPutUnicodeString(null(), 2, &mut cursor);
+            assert_eq!(cursor, start.add(9));
+            assert_eq!(words, [0xa5, 0xd83d, 0xde03, 0, 0, 0xa5a5]);
+        }
+    }
+
+    #[test]
+    fn messenger_validates_typed_fields_within_the_supplied_frame() {
+        let mut raw = vec![0; 36];
+        raw[1..6].copy_from_slice(b"\xffSMB\x72");
+        raw.extend_from_slice(b"\x02a\0\x03b\0\x04c\0\x05\x02\x00hi");
+        let check = |end, desc: &[u8]| unsafe {
+            NetpSmbCheck(raw.as_ptr().add(1), end, 0x72, 0, desc.as_ptr())
+        };
+        assert_eq!(check(49, b"dpsb\0"), 0);
+        assert_eq!(check(49, b"dps\0"), 1);
+        assert_eq!(check(49, b"b\0"), 8);
+        assert_eq!(check(49, b"p\0"), 10);
+        assert_eq!(check(49, b"s\0"), 11);
+        assert_eq!(check(34, b"\0"), 7);
+        for end in 35..49 {
+            assert_eq!(check(end, b"dpsb\0"), 12);
+        }
+        assert_eq!(unsafe { NetpSmbCheck(null(), 40, 0, 0, null()) }, 2);
+    }
 
     #[test]
     fn name_validators_match_ms_srvs_rules() {

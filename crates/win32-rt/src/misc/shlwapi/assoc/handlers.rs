@@ -8,13 +8,16 @@
 //! Enumeration and inspection never activate a command or class factory.
 
 use super::*;
+use crate::com::private::PrivateComTable;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::LazyLock;
 
 mod invoker;
 
 const IID_ENUM: Guid = guid("973810ae-9599-4b88-9e4d-6ee98c9552da");
 const IID_HANDLER: Guid = guid("f04061ac-1659-4a3f-a954-775aa57fc083");
+const IID_PROGID: Guid = guid("71e806fb-8dee-46fc-bf8c-7748a8a1ae13");
 const MAX_CANDIDATES: usize = 16_384;
 
 impl Key {
@@ -66,6 +69,7 @@ impl Key {
 struct Handler {
     subject: Arc<str>,
     protocol: bool,
+    progid: Option<String>,
     exe: String,
     label: String,
     icon: (String, i32),
@@ -163,9 +167,14 @@ impl Catalog {
             verb.text("", Some("MultiSelectModel")).as_deref(),
             delegate.is_some(),
         );
+        let progid = assoc
+            .progid
+            .clone()
+            .filter(|id| !id.starts_with(r"Applications\"));
         self.rows.push(Arc::new(Handler {
             subject: self.subject.clone(),
             protocol: self.protocol,
+            progid,
             exe,
             label,
             icon,
@@ -318,40 +327,182 @@ struct Enumerator {
 }
 
 type Enum = *mut ComObj<Enumerator>;
-type Item = *mut ComObj<Arc<Handler>>;
+type Item = LPVOID;
+static ITEMS: LazyLock<PrivateComTable<Handler>> =
+    LazyLock::new(|| PrivateComTable::new(MAX_CANDIDATES * 2));
+static VIEWS: LazyLock<PrivateComTable<ProgIdView>> =
+    LazyLock::new(|| PrivateComTable::new(MAX_CANDIDATES));
+
+fn valid_out<T>(out: *mut T) -> bool {
+    let size = std::mem::size_of::<T>();
+    accessible(out, 1, true)
+        && !ITEMS.overlaps_any(out as usize, size)
+        && !VIEWS.overlaps_any(out as usize, size)
+}
+
+unsafe extern "win64" fn item_add_ref(this: Item) -> u32 {
+    ITEMS.add_ref(this)
+}
+
+unsafe extern "win64" fn item_release(this: Item) -> u32 {
+    ITEMS.release(this).0
+}
 
 unsafe extern "win64" fn enum_qi(this: Enum, iid: *const Guid, out: *mut LPVOID) -> HRESULT {
     qi_helper(this, iid, out, &[IID_ENUM])
 }
 
+struct ProgIdView {
+    owner: usize,
+}
+
+impl Drop for ProgIdView {
+    fn drop(&mut self) {
+        unsafe {
+            item_release(self.owner as Item);
+        }
+    }
+}
+
+type ProgIdObj = LPVOID;
+
+unsafe extern "win64" fn progid_add_ref(this: ProgIdObj) -> u32 {
+    VIEWS.add_ref(this)
+}
+
+unsafe extern "win64" fn progid_release(this: ProgIdObj) -> u32 {
+    VIEWS.release(this).0
+}
+
+unsafe extern "win64" fn progid_qi(
+    this: ProgIdObj,
+    iid: *const Guid,
+    out: *mut LPVOID,
+) -> HRESULT {
+    if !valid_out(out) {
+        return E_POINTER;
+    }
+    write_null_out(out);
+    let Some(view) = VIEWS.pin(this) else {
+        return E_INVALIDARG;
+    };
+    if !accessible(iid, 1, false) {
+        return E_POINTER;
+    }
+    let target = iid.read_unaligned();
+    if target == IID_PROGID {
+        if progid_add_ref(this) == 0 {
+            return E_INVALIDARG;
+        }
+        out.write_unaligned(this.cast());
+        return S_OK;
+    }
+    if target == IID_IUnknown || target == IID_HANDLER {
+        let owner = view.owner as Item;
+        if item_add_ref(owner) == 0 {
+            return E_INVALIDARG;
+        }
+        out.write_unaligned(owner.cast());
+        return S_OK;
+    }
+    E_NOINTERFACE
+}
+
+unsafe extern "win64" fn progid_set(_this: ProgIdObj, _progid: LPCWSTR) -> HRESULT {
+    E_NOTIMPL
+}
+
+unsafe extern "win64" fn progid_get(this: ProgIdObj, out: *mut LPWSTR) -> HRESULT {
+    if !valid_out(out) {
+        return E_POINTER;
+    }
+    write_null_out(out);
+    let Some(view) = VIEWS.pin(this) else {
+        return E_INVALIDARG;
+    };
+    let Some(item) = ITEMS.pin(view.owner as Item) else {
+        return E_INVALIDARG;
+    };
+    let Some(progid) = item.progid.as_deref() else {
+        return E_FAIL;
+    };
+    copy_text(progid, out)
+}
+
+unsafe fn new_progid_view(owner: Item) -> Result<LPVOID, HRESULT> {
+    static TABLE: OnceLock<[usize; 5]> = OnceLock::new();
+    let vt = TABLE.get_or_init(|| {
+        [
+            progid_qi as *const () as usize,
+            progid_add_ref as *const () as usize,
+            progid_release as *const () as usize,
+            progid_set as *const () as usize,
+            progid_get as *const () as usize,
+        ]
+    });
+    register_host_vtable(IID_PROGID, vt.as_ptr(), vt.len());
+    if item_add_ref(owner) == 0 {
+        return Err(E_INVALIDARG);
+    }
+    VIEWS.alloc(vt.as_ptr(), Arc::new(ProgIdView { owner: owner as usize }))
+}
+
 unsafe extern "win64" fn item_qi(this: Item, iid: *const Guid, out: *mut LPVOID) -> HRESULT {
-    qi_helper(this, iid, out, &[IID_HANDLER])
+    if !valid_out(out) {
+        return E_POINTER;
+    }
+    write_null_out(out);
+    if ITEMS.pin(this).is_none() {
+        return E_INVALIDARG;
+    }
+    if !accessible(iid, 1, false) {
+        return E_POINTER;
+    }
+    let target = iid.read_unaligned();
+    if target == IID_IUnknown || target == IID_HANDLER {
+        if item_add_ref(this) == 0 {
+            return E_INVALIDARG;
+        }
+        out.write_unaligned(this.cast());
+        return S_OK;
+    }
+    if target == IID_PROGID {
+        return match new_progid_view(this) {
+            Ok(view) => {
+                out.write_unaligned(view);
+                S_OK
+            }
+            Err(hr) => hr,
+        };
+    }
+    E_NOINTERFACE
 }
 
 unsafe fn copy_text(text: &str, out: *mut LPWSTR) -> HRESULT {
-    if !accessible(out, 1, true) {
+    if !valid_out(out) {
         return E_POINTER;
     }
     crate::misc::shcore::SHStrDupW(to_wide_z(text).as_ptr(), out)
 }
 
 unsafe extern "win64" fn name(this: Item, out: *mut LPWSTR) -> HRESULT {
-    copy_text(&ComObj::inner(this).exe, out)
+    ITEMS.pin(this).map_or(E_INVALIDARG, |item| copy_text(&item.exe, out))
 }
 
 unsafe extern "win64" fn ui_name(this: Item, out: *mut LPWSTR) -> HRESULT {
-    copy_text(&ComObj::inner(this).label, out)
+    ITEMS.pin(this).map_or(E_INVALIDARG, |item| copy_text(&item.label, out))
 }
 
 unsafe extern "win64" fn icon(this: Item, out: *mut LPWSTR, index: *mut i32) -> HRESULT {
-    if !accessible(out, 1, true) {
+    if !valid_out(out) {
         return E_POINTER;
     }
     write_null_out(out);
-    if !accessible(index, 1, true) {
+    if !valid_out(index) {
         return E_POINTER;
     }
-    let (path, resource) = &ComObj::inner(this).icon;
+    let Some(item) = ITEMS.pin(this) else { return E_INVALIDARG };
+    let (path, resource) = &item.icon;
     let hr = copy_text(path, out);
     index.write_unaligned(if hr < 0 { 0 } else { *resource });
     hr
@@ -360,7 +511,7 @@ unsafe extern "win64" fn icon(this: Item, out: *mut LPWSTR, index: *mut i32) -> 
 unsafe extern "win64" fn recommended(this: Item) -> HRESULT {
     // IsRecommended is a live query: OpenWith settings can change after
     // the caller acquired the handler or released the enumerator.
-    let item = ComObj::inner(this);
+    let Some(item) = ITEMS.pin(this) else { return E_INVALIDARG };
     match Catalog::collect(&item.subject, item.protocol, true) {
         Ok(rows)
             if rows
@@ -384,13 +535,13 @@ unsafe extern "win64" fn make_default(_this: Item, description: LPCWSTR) -> HRES
     win32(err::ERROR_ACCESS_DENIED)
 }
 
-unsafe fn new_item(item: Arc<Handler>) -> LPVOID {
+unsafe fn new_item(item: Arc<Handler>) -> Result<LPVOID, HRESULT> {
     static TABLE: OnceLock<[usize; 10]> = OnceLock::new();
     let vt = TABLE.get_or_init(|| {
         [
             item_qi as *const () as usize,
-            com_add_ref::<Arc<Handler>> as *const () as usize,
-            com_release::<Arc<Handler>> as *const () as usize,
+            item_add_ref as *const () as usize,
+            item_release as *const () as usize,
             name as *const () as usize,
             ui_name as *const () as usize,
             icon as *const () as usize,
@@ -401,7 +552,7 @@ unsafe fn new_item(item: Arc<Handler>) -> LPVOID {
         ]
     });
     register_host_vtable(IID_HANDLER, vt.as_ptr(), vt.len());
-    ComObj::new(vt.as_ptr(), item).cast()
+    ITEMS.alloc(vt.as_ptr(), item)
 }
 
 unsafe extern "win64" fn next(
@@ -432,8 +583,20 @@ unsafe extern "win64" fn next(
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |i| Some(end(i)))
         .unwrap();
     let entries = &data.entries[start..end(start)];
-    for (index, item) in entries.iter().enumerate() {
-        out.add(index).write_unaligned(new_item(item.clone()));
+    let mut created = Vec::with_capacity(entries.len());
+    for item in entries {
+        match new_item(item.clone()) {
+            Ok(raw) => created.push(raw),
+            Err(hr) => {
+                for raw in created {
+                    item_release(raw);
+                }
+                return hr;
+            }
+        }
+    }
+    for (index, raw) in created.into_iter().enumerate() {
+        out.add(index).write_unaligned(raw);
     }
     if !fetched.is_null() {
         fetched.write_unaligned(entries.len() as u32);
@@ -783,6 +946,52 @@ mod tests {
             let mut item: LPVOID = null_mut();
             assert_eq!(call(out, 3, &[1, &mut item as *mut _ as u64, 0]), S_OK);
             assert_eq!(string(item, 3), r"Q:\AssocTest\proto.exe");
+            let mut owp: LPVOID = null_mut();
+            assert_eq!(
+                call(
+                    item,
+                    0,
+                    &[
+                        &IID_PROGID as *const Guid as u64,
+                        &mut owp as *mut LPVOID as u64
+                    ]
+                ),
+                S_OK
+            );
+            assert!(!owp.is_null());
+            assert_eq!(
+                call(owp, 3, &[to_wide_z("Ignored.ProgId").as_ptr() as u64]),
+                E_NOTIMPL
+            );
+            assert_eq!(string(owp, 4), "test-handler2");
+            let mut unk_a: LPVOID = null_mut();
+            let mut unk_b: LPVOID = null_mut();
+            assert_eq!(
+                call(
+                    item,
+                    0,
+                    &[
+                        &IID_IUnknown as *const Guid as u64,
+                        &mut unk_a as *mut LPVOID as u64
+                    ]
+                ),
+                S_OK
+            );
+            assert_eq!(
+                call(
+                    owp,
+                    0,
+                    &[
+                        &IID_IUnknown as *const Guid as u64,
+                        &mut unk_b as *mut LPVOID as u64
+                    ]
+                ),
+                S_OK
+            );
+            assert_eq!(unk_a, unk_b);
+            assert_eq!(com_call_release(unk_a), 3);
+            assert_eq!(com_call_release(unk_b), 2);
+            assert_eq!(com_call_release(owp), 0);
             assert_eq!(com_call_release(item), 0);
             assert_eq!(com_call_release(out), 0);
             std::fs::remove_file(dir.join("proto.exe")).unwrap();

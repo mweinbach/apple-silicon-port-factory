@@ -30,12 +30,24 @@ mod com;
 mod context;
 mod endpoint;
 mod extended;
+mod info170;
+mod wmi182;
+pub use wmi182::I_RpcLogEvent;
+// @exports I_RpcLogEvent
+// @exports I_RpcSystemFunction001
+pub use info170::I_RpcSystemFunction001;
 mod identity;
 mod managers;
 mod mes;
 mod mutex;
 mod names;
 mod ndr;
+mod rpc110;
+mod ndr132;
+pub use ndr132::*;
+// @exports NdrServerMarshall NdrServerUnmarshall RpcRegisterAsyncInfo
+pub use rpc110::*;
+// @exports NdrGetPartialBuffer NdrGetPipeBuffer NdrIsAppDoneWithPipes NdrMarkNextActivePipe NdrPipePull NdrPipePush NdrPipeSendReceive NdrPipesInitialize
 mod object;
 mod protocol;
 mod registration;
@@ -52,7 +64,15 @@ pub fn initialize_ndr_exports(lookup: impl Fn(&str) -> Option<usize>) {
     ndr::tables::initialize(lookup)
 }
 
+mod retail50;
+mod rpc58;
+pub use rpc58::*;
+// @exports I_RpcParseSecurity I_RpcTransConnectionAllocatePacket I_RpcTransConnectionFreePacket I_RpcTransConnectionReallocPacket I_RpcTransGetThreadEvent
+// @exports NdrStubInitializeMarshall NdrpCreateProxy NdrpCreateStub NdrpGetProcFormatString NdrpGetTypeFormatString NdrpGetTypeGenCookie NdrpReleaseTypeFormatString NdrpReleaseTypeGenCookie NdrpVarVtOfTypeDesc
+pub use retail50::{NdrGetTypeFlags, NdrOutInit, NdrUnmarshallBasetypeInline, NdrpMemoryIncrement, RpcUserFree};
+// @exports NdrGetTypeFlags NdrOutInit NdrUnmarshallBasetypeInline NdrpMemoryIncrement RpcUserFree
 pub static EXTRA_EXPORTS: &[crate::Export] = &[
+    crate::Export { name: "NdrTypeFlags", ptr: crate::Ptr(retail50::NDR_TYPE_FLAGS.as_ptr().cast()) },
     crate::Export { name: "pfnMarshallRoutines", ptr: crate::Ptr(ndr::tables::MARSHAL.as_ptr().cast()) },
     crate::Export { name: "pfnUnmarshallRoutines", ptr: crate::Ptr(ndr::tables::UNMARSHAL.as_ptr().cast()) },
     crate::Export { name: "pfnSizeRoutines", ptr: crate::Ptr(ndr::tables::SIZE.as_ptr().cast()) },

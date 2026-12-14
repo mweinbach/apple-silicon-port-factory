@@ -13,8 +13,10 @@ use super::{
     StoredCredential, CRED_MAX_ATTRIBUTES, CRED_PERSIST_SESSION, CRED_PRESERVE_CREDENTIAL_BLOB,
 };
 use crate::types::{err::*, BOOL, FILETIME, LPCSTR, LPCWSTR};
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ptr::null_mut;
+use std::sync::{LazyLock, Mutex};
 
 const GENERIC: u32 = 1;
 const DOMAIN_PASSWORD: u32 = 2;
@@ -271,11 +273,11 @@ fn generic_key(target: &str, kind: u32) -> Result<(String, u32), u32> {
         Ok((target.to_ascii_lowercase(), kind))
     }
 }
-unsafe fn optional(ptr: *const u8, limit: usize) -> Result<Option<String>, u32> {
+unsafe fn optional(ptr: *const u8, wide: bool, limit: usize) -> Result<Option<String>, u32> {
     if ptr.is_null() {
         Ok(None)
     } else {
-        io::name(ptr, false, limit).map(Some)
+        io::name(ptr, wide, limit).map(Some)
     }
 }
 unsafe fn bytes(ptr: *const u8, size: u32, limit: usize) -> Result<Vec<u8>, u32> {
@@ -291,14 +293,42 @@ unsafe fn bytes(ptr: *const u8, size: u32, limit: usize) -> Result<Vec<u8>, u32>
     Ok(result)
 }
 
-unsafe fn write_session(source: *const u8, flags: u32) -> Result<(), u32> {
+unsafe fn write_session(
+    source: *const u8,
+    flags: u32,
+    domain_info: Option<*const u8>,
+    wide: bool,
+) -> Result<(), u32> {
     safer::data_access()?;
     if flags & !CRED_PRESERVE_CREDENTIAL_BLOB != 0 {
         return Err(ERROR_INVALID_FLAGS);
     }
     let data = io::read::<80>(source)?;
-    let target = io::name(pointer(&data, 8), false, MAX_TARGET)?;
-    let key = generic_key(&target, dword(&data, 4))?;
+    let kind = dword(&data, 4);
+    let target = io::name(pointer(&data, 8), wide, MAX_TARGET)?;
+    let key = if let Some(info) = domain_info {
+        let info = TargetInfo::read(info, wide)?;
+        // wincred.h: TargetName alone is not a server or domain name.
+        // Accept exact DNS and NetBIOS server names, never wildcard scope.
+        if !matches!(kind, DOMAIN_PASSWORD | DOMAIN_CERT)
+            || target.is_empty()
+            || target.encode_utf16().count() > 337
+            || target.contains('*')
+            || !info.names[1..=2]
+                .iter()
+                .flatten()
+                .any(|s| s.eq_ignore_ascii_case(&target))
+            || (!info.types.is_empty() && !info.types.contains(&kind))
+        {
+            return Err(ERROR_INVALID_PARAMETER);
+        }
+        if kind == DOMAIN_CERT || dword(&data, 0) != 0 {
+            return Err(ERROR_NOT_SUPPORTED);
+        }
+        (target.to_ascii_lowercase(), kind)
+    } else {
+        generic_key(&target, kind)?
+    };
     let persist = dword(&data, 48);
     let count = dword(&data, 52);
     if !matches!(persist, 1..=3)
@@ -318,7 +348,7 @@ unsafe fn write_session(source: *const u8, flags: u32) -> Result<(), u32> {
     }
     for i in 0..count as usize {
         let item = io::read::<24>(base.wrapping_add(i * 24))?;
-        let keyword = io::name(pointer(&item, 0), false, 257)?;
+        let keyword = io::name(pointer(&item, 0), wide, 257)?;
         if keyword.is_empty() || dword(&item, 8) != 0 {
             return Err(ERROR_INVALID_PARAMETER);
         }
@@ -330,16 +360,31 @@ unsafe fn write_session(source: *const u8, flags: u32) -> Result<(), u32> {
     }
     let mut entry = StoredCredential {
         flags: dword(&data, 0),
-        cred_type: GENERIC,
+        cred_type: kind,
         target_name: target,
-        comment: optional(pointer(&data, 16), 257)?,
+        comment: optional(pointer(&data, 16), wide, 257)?,
         last_written: FILETIME::from_u64(crate::types::now_filetime()),
         blob: bytes(pointer(&data, 40), dword(&data, 32), MAX_BLOB)?,
         persist,
         attributes,
-        target_alias: optional(pointer(&data, 64), 257)?,
-        user_name: optional(pointer(&data, 72), 514)?,
+        target_alias: optional(pointer(&data, 64), wide, 257)?,
+        user_name: optional(pointer(&data, 72), wide, 514)?,
     };
+    if kind == DOMAIN_PASSWORD {
+        const ERROR_BAD_USERNAME: u32 = 2202;
+        let user = entry.user_name.as_deref().ok_or(ERROR_BAD_USERNAME)?;
+        if user.is_empty()
+            || user.contains(['/', ':', '*', '?', '"', '<', '>', '|'])
+            || user.split(['\\', '@']).any(str::is_empty)
+            || user.matches(['\\', '@']).count() > 1
+        {
+            return Err(ERROR_BAD_USERNAME);
+        }
+        // Domain-password blobs are UTF-16 bytes even in CREDENTIALA.
+        if entry.blob.len() % 2 != 0 {
+            return Err(ERROR_INVALID_PARAMETER);
+        }
+    }
     let mut store = session_cred_store().lock().unwrap();
     if flags != 0 {
         entry.blob = store.get(&key).ok_or(ERROR_NOT_FOUND)?.blob.clone();
@@ -380,21 +425,22 @@ impl Pack {
     }
 }
 unsafe fn read_session(
-    target: LPCSTR,
+    target: *const u8,
     kind: u32,
     flags: u32,
     out: *mut *mut c_void,
+    wide: bool,
 ) -> Result<(), u32> {
     safer::data_access()?;
     io::output(out)?;
     if flags != 0 {
         return Err(ERROR_INVALID_FLAGS);
     }
-    let key = generic_key(&io::name(target, false, MAX_TARGET)?, kind)?;
+    let key = generic_key(&io::name(target, wide, MAX_TARGET)?, kind)?;
     let mut pack = Pack::default();
     {
         let store = session_cred_store().lock().unwrap();
-        pack.record(store.get(&key).ok_or(ERROR_NOT_FOUND)?, false)?;
+        pack.record(store.get(&key).ok_or(ERROR_NOT_FOUND)?, wide)?;
     }
     out.write_unaligned(pack.finish()?);
     Ok(())
@@ -404,7 +450,12 @@ unsafe fn delete_session(target: LPCSTR, kind: u32, flags: u32) -> Result<(), u3
     if flags != 0 {
         return Err(ERROR_INVALID_FLAGS);
     }
-    let key = generic_key(&io::name(target, false, MAX_TARGET)?, kind)?;
+    let name = io::name(target, false, MAX_TARGET)?;
+    let key = if kind == DOMAIN_PASSWORD && !name.is_empty() {
+        (name.to_ascii_lowercase(), kind)
+    } else {
+        generic_key(&name, kind)?
+    };
     session_cred_store()
         .lock()
         .unwrap()
@@ -418,10 +469,43 @@ pub unsafe extern "win64" fn CredReadA(
     flags: u32,
     out: *mut *mut c_void,
 ) -> BOOL {
-    io::boolean(read_session(target, kind, flags, out))
+    io::boolean(read_session(target, kind, flags, out, false))
+}
+
+// Wincred.h: CredFindBestCredential supports generic records only. An exact
+// session match wins; never guess a broader match for an unrelated target.
+pub unsafe extern "win64" fn CredFindBestCredentialA(
+    target: LPCSTR,
+    kind: u32,
+    flags: u32,
+    out: *mut *mut c_void,
+) -> BOOL {
+    io::boolean(read_session(target, kind, flags, out, false))
+}
+pub unsafe extern "win64" fn CredFindBestCredentialW(
+    target: LPCWSTR,
+    kind: u32,
+    flags: u32,
+    out: *mut *mut c_void,
+) -> BOOL {
+    io::boolean(read_session(target.cast(), kind, flags, out, true))
 }
 pub unsafe extern "win64" fn CredWriteA(source: *const u8, flags: u32) -> BOOL {
-    io::boolean(write_session(source, flags))
+    io::boolean(write_session(source, flags, None, false))
+}
+pub unsafe extern "win64" fn CredWriteDomainCredentialsA(
+    info: *const u8,
+    source: *const u8,
+    flags: u32,
+) -> BOOL {
+    io::boolean(write_session(source, flags, Some(info), false))
+}
+pub unsafe extern "win64" fn CredWriteDomainCredentialsW(
+    info: *const u8,
+    source: *const u8,
+    flags: u32,
+) -> BOOL {
+    io::boolean(write_session(source, flags, Some(info), true))
 }
 pub unsafe extern "win64" fn CredDeleteA(target: LPCSTR, kind: u32, flags: u32) -> BOOL {
     io::boolean(delete_session(target, kind, flags))
@@ -436,8 +520,11 @@ pub unsafe extern "win64" fn CredGetSessionTypes(count: u32, persist: *mut u32) 
             return Ok(());
         }
         let mut values = vec![0; count as usize * 4];
-        if count > GENERIC {
-            values[4..8].copy_from_slice(&CRED_PERSIST_SESSION.to_le_bytes());
+        for kind in [GENERIC, DOMAIN_PASSWORD] {
+            if count > kind {
+                let start = kind as usize * 4;
+                values[start..start + 4].copy_from_slice(&CRED_PERSIST_SESSION.to_le_bytes());
+            }
         }
         io::write(persist.cast(), &values)
     })())
@@ -501,6 +588,129 @@ unsafe fn enumerate(
     })
 }
 
+// wincred.h CREDENTIAL_TARGET_INFORMATION. Cache guest-supplied target
+// metadata only, independently of whether a matching credential exists.
+#[derive(Clone)]
+struct TargetInfo {
+    names: [Option<String>; 7],
+    flags: u32,
+    types: Vec<u32>,
+}
+static TARGETS: LazyLock<Mutex<VecDeque<TargetInfo>>> = LazyLock::new(Mutex::default);
+
+impl TargetInfo {
+    unsafe fn read(info: *const u8, wide: bool) -> Result<Self, u32> {
+        let raw = io::read::<72>(info)?;
+        let flags = dword(&raw, 56);
+        if flags & !0x3f != 0 {
+            return Err(ERROR_INVALID_FLAGS);
+        }
+        let mut names: [Option<String>; 7] = Default::default();
+        for (i, item) in names.iter_mut().enumerate() {
+            let ptr = pointer(&raw, i * 8);
+            if !ptr.is_null() {
+                *item = Some(io::name(ptr, wide, 1024)?);
+            }
+        }
+        let count = dword(&raw, 60) as usize;
+        if count > 1007 {
+            return Err(ERROR_INVALID_PARAMETER);
+        }
+        let filter = pointer(&raw, 64);
+        let mut types = Vec::with_capacity(count);
+        for i in 0..count {
+            types.push(u32::from_le_bytes(io::read::<4>(
+                filter.wrapping_add(4 * i),
+            )?));
+        }
+        Ok(Self {
+            names,
+            flags,
+            types,
+        })
+    }
+
+    fn matches(&self, name: &str, resolve: bool) -> bool {
+        let end = if resolve { 3 } else { 1 };
+        self.names[..end]
+            .iter()
+            .flatten()
+            .any(|s| !s.is_empty() && s.eq_ignore_ascii_case(name))
+    }
+
+    fn cache(&self) -> Result<(), u32> {
+        let key = self.names[0]
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .ok_or(ERROR_INVALID_PARAMETER)?;
+        let mut entries = TARGETS.lock().unwrap();
+        entries.retain(|item| !item.matches(key, false));
+        entries.push_front(self.clone());
+        entries.truncate(128);
+        Ok(())
+    }
+
+    unsafe fn publish(&self, wide: bool, out: *mut *mut c_void) -> Result<(), u32> {
+        let mut pack = Pack::default();
+        pack.space(72, 8)?;
+        for (i, name) in self.names.iter().enumerate() {
+            pack.string(i * 8, name.as_deref(), wide)?;
+        }
+        pack.store(56, self.flags);
+        pack.store(60, self.types.len() as u32);
+        let bytes: Vec<_> = self.types.iter().flat_map(|v| v.to_le_bytes()).collect();
+        pack.put(64, &bytes, 4)?;
+        out.write_unaligned(pack.finish()?);
+        Ok(())
+    }
+}
+
+unsafe fn cached_target(
+    target: *const u8,
+    flags: u32,
+    out: *mut *mut c_void,
+    wide: bool,
+) -> Result<(), u32> {
+    safer::data_access()?;
+    io::output(out)?;
+    if flags & !1 != 0 {
+        return Err(ERROR_INVALID_FLAGS);
+    }
+    let key = io::name(target, wide, 1024)?;
+    if key.is_empty() {
+        return Err(ERROR_INVALID_PARAMETER);
+    }
+    let info = {
+        let entries = TARGETS.lock().unwrap();
+        entries
+            .iter()
+            .find(|item| item.matches(&key, false))
+            .or_else(|| {
+                entries
+                    .iter()
+                    .find(|item| flags == 1 && item.matches(&key, true))
+            })
+            .cloned()
+            .ok_or(ERROR_NOT_FOUND)?
+    };
+    info.publish(wide, out)
+}
+
+pub unsafe extern "win64" fn CredGetTargetInfoA(
+    target: LPCSTR,
+    flags: u32,
+    out: *mut *mut c_void,
+) -> BOOL {
+    io::boolean(cached_target(target, flags, out, false))
+}
+pub unsafe extern "win64" fn CredGetTargetInfoW(
+    target: LPCWSTR,
+    flags: u32,
+    out: *mut *mut c_void,
+) -> BOOL {
+    io::boolean(cached_target(target.cast(), flags, out, true))
+}
+
 unsafe fn domain(
     info: *const u8,
     wide: bool,
@@ -513,43 +723,20 @@ unsafe fn domain(
     // Native domain queries clear both outputs even on a miss.
     count.write_unaligned(0);
     out.write_unaligned(null_mut());
-    if flags != 0 {
+    if flags & !1 != 0 {
         return Err(ERROR_INVALID_FLAGS);
     }
-    let target = io::read::<72>(info)?;
-    if dword(&target, 56) & !7 != 0 {
-        return Err(ERROR_INVALID_FLAGS);
-    }
-    let mut names = Vec::new();
-    for offset in [0, 8, 16] {
-        let ptr = pointer(&target, offset);
-        if !ptr.is_null() {
-            let value = io::name(ptr, wide, MAX_TARGET)?;
-            if !value.is_empty() {
-                names.push(value.to_ascii_lowercase())
-            }
-        }
-    }
-    if names.is_empty() {
-        return Err(ERROR_NOT_FOUND);
-    }
-    let n = dword(&target, 60) as usize;
-    if n > 1007 {
-        return Err(ERROR_INVALID_PARAMETER);
-    }
-    let filter = pointer(&target, 64);
-    let mut types = Vec::new();
-    for i in 0..n {
-        types.push(u32::from_le_bytes(io::read::<4>(
-            filter.wrapping_add(4 * i),
-        )?));
+    let target = TargetInfo::read(info, wide)?;
+    if flags == 1 {
+        // CRED_CACHE_TARGET_INFORMATION
+        target.cache()?;
     }
     // Local metadata for exact guest targets only. No domain, package,
     // wildcard, or network fallback is attempted.
     select_records(wide, count, out, |name, ty| {
         matches!(ty, DOMAIN_PASSWORD | DOMAIN_CERT)
-            && (types.is_empty() || types.contains(&ty))
-            && names.iter().any(|s| s == name)
+            && (target.types.is_empty() || target.types.contains(&ty))
+            && target.matches(name, true)
     })
 }
 
@@ -592,6 +779,42 @@ mod tests {
     use super::*;
     use crate::advapi32::CredFree;
     use crate::types::{FALSE, TRUE};
+    #[test]
+    fn domain_password_preserve_updates_metadata_only() {
+        let target = c"session.example.invalid".as_ptr();
+        let mut data = [0u8; 81];
+        let mut info = [0u8; 73];
+        let key = ("session.example.invalid".to_owned(), DOMAIN_PASSWORD);
+        let blob = [0x41u8, 0, 0x42, 0];
+        let rec = &mut data[1..];
+        rec[4..8].copy_from_slice(&DOMAIN_PASSWORD.to_le_bytes());
+        rec[8..16].copy_from_slice(&(target as usize).to_le_bytes());
+        rec[32..36].copy_from_slice(&4u32.to_le_bytes());
+        rec[40..48].copy_from_slice(&(blob.as_ptr() as usize).to_le_bytes());
+        rec[48..52].copy_from_slice(&CRED_PERSIST_SESSION.to_le_bytes());
+        rec[72..80].copy_from_slice(&(c"local\\demo".as_ptr() as usize).to_le_bytes());
+        unsafe {
+            let p = info.as_ptr().add(1);
+            assert_eq!(CredWriteDomainCredentialsA(p, rec.as_ptr(), 0), FALSE);
+            info[17..25].copy_from_slice(&(target as usize).to_le_bytes());
+            let p = info.as_ptr().add(1);
+            assert_eq!(CredWriteDomainCredentialsA(p, rec.as_ptr(), 0), TRUE);
+            rec[32..36].fill(0);
+            rec[16..24].copy_from_slice(&(c"new".as_ptr() as usize).to_le_bytes());
+            assert_eq!(
+                CredWriteDomainCredentialsA(p, rec.as_ptr(), CRED_PRESERVE_CREDENTIAL_BLOB),
+                TRUE
+            );
+            let entry = session_cred_store().lock().unwrap().remove(&key).unwrap();
+            assert_eq!(entry.blob, blob);
+            assert_eq!(entry.comment.as_deref(), Some("new"));
+            assert_eq!(
+                CredWriteDomainCredentialsA(p, rec.as_ptr(), CRED_PRESERVE_CREDENTIAL_BLOB),
+                FALSE
+            );
+            assert_eq!(crate::teb::last_error(), ERROR_NOT_FOUND);
+        }
+    }
     #[test]
     fn identifier_wire_format_and_malformed_inputs() {
         unsafe {
@@ -645,6 +868,37 @@ mod tests {
     }
 
     #[test]
+    fn target_cache_owns_names_and_type_array_across_encodings() {
+        unsafe {
+            let mut data = [0u8; 73];
+            let mut name = *b"Cached-Test-Server\0";
+            let mut kind = 2u32;
+            data[1..9].copy_from_slice(&(name.as_ptr() as usize).to_le_bytes());
+            data[61] = 1;
+            data[65..].copy_from_slice(&(&kind as *const u32 as usize).to_le_bytes());
+            let mut count = 99;
+            let mut out = null_mut();
+            assert_eq!(
+                CredReadDomainCredentialsA(data.as_ptr().add(1), 1, &mut count, &mut out),
+                FALSE
+            );
+            assert_eq!(crate::teb::last_error(), ERROR_NOT_FOUND);
+            assert!(out.is_null() && count == 0);
+            name.fill(0);
+            std::ptr::write_volatile(&mut kind, 3);
+            let target = crate::strings::to_wide_z("cached-test-server");
+            assert_eq!(CredGetTargetInfoW(target.as_ptr(), 0, &mut out), TRUE);
+            let raw = io::read::<72>(out.cast()).unwrap();
+            assert_eq!(
+                io::name(pointer(&raw, 0), true, 64).unwrap(),
+                "Cached-Test-Server"
+            );
+            assert_eq!(pointer(&raw, 64).cast::<u32>().read_unaligned(), 2);
+            CredFree(out);
+        }
+    }
+
+    #[test]
     fn session_record_lifetime_and_unaligned_arrays() {
         unsafe {
             let target = c"Local-Record-Unit-Test".as_ptr().cast::<u8>();
@@ -655,6 +909,9 @@ mod tests {
             data[48] = 1;
             assert_eq!(CredWriteA(data.as_ptr(), 0), TRUE);
             let mut out = null_mut();
+            let wide = crate::strings::to_wide_z("LOCAL-RECORD-UNIT-TEST");
+            assert_eq!(CredFindBestCredentialW(wide.as_ptr(), 1, 0, &mut out), TRUE);
+            CredFree(out);
             assert_eq!(CredReadA(target, 1, 0, &mut out), TRUE);
             let record = io::read::<80>(out.cast()).unwrap();
             assert_eq!(

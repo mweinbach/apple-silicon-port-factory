@@ -1200,6 +1200,10 @@ unsafe fn disconnect(object: *mut c_void, reserved: u32) -> ComResult<()> {
     revoke(|packet| {
         packet.canonical == identity.as_usize() && (packet.owner == owner || packet.agile)
     });
+    if let Owner::Apartment(apartment) = owner {
+        super::cleanup58::notify_disconnect(apartment, identity.as_usize());
+        super::objref124::notify_disconnect(apartment, identity.as_usize());
+    }
     Ok(())
 }
 

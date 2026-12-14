@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::advapi32::{
-    registry_create_inheriting_with_disposition, RegDeleteKeyW, RegDeleteValueW, RegQueryInfoKeyW,
+    RegDeleteKeyW, RegDeleteValueW, RegQueryInfoKeyW,
     RegQueryValueExW, RegRenameKey, RegSetValueExW,
 };
 
@@ -61,7 +61,7 @@ fn write(key: &Key, name: &str, value: Option<&Value>) -> Result<(), u32> {
 
 fn open(hive: HANDLE, path: &str) -> Result<Key, u32> {
     let mut key = null_mut();
-    status(unsafe { RegOpenKeyExW(hive, to_wide_z(path).as_ptr(), 0, 0x2011b, &mut key) })?;
+    status(unsafe { install137::open_key(hive, path, 0x2011b, &mut key) })?;
     Ok(Key(key))
 }
 
@@ -69,9 +69,9 @@ fn create(hive: HANDLE, path: &str) -> Result<(Key, bool), u32> {
     let mut key = null_mut();
     let mut how = 0;
     status(unsafe {
-        registry_create_inheriting_with_disposition(
+        install137::create_key_inheriting(
             hive,
-            to_wide_z(path).as_ptr(),
+            path,
             0x2011b,
             &mut key,
             &mut how,
@@ -81,6 +81,7 @@ fn create(hive: HANDLE, path: &str) -> Result<(Key, bool), u32> {
 }
 
 fn delete_empty(hive: HANDLE, path: &str) -> Result<(), u32> {
+    install137::reject_offline_write()?;
     let key = open(hive, path)?;
     let (mut children, mut values) = (0, 0);
     status(unsafe {
@@ -245,6 +246,7 @@ impl Journal {
         from: &str,
         to: &str,
     ) -> Result<(), u32> {
+        install137::reject_offline_write()?;
         if !matches!(branch, "UserData" | "Managed")
             || [from, to].iter().any(|s| {
                 !s.starts_with("S-1-") || *s == LOCAL_SYSTEM || s.contains(['\\', '/', '\0'])

@@ -42,6 +42,13 @@ fn object(h: HANDLE) -> Result<Arc<dyn KObject>, NTSTATUS> {
     handles::get(h).ok_or(STATUS_INVALID_HANDLE)
 }
 
+fn check_event(h: HANDLE, access: u32) -> Result<(), NTSTATUS> {
+    handles::event_access(h, access).map_err(|code| match code {
+        crate::types::err::ERROR_ACCESS_DENIED => super::STATUS_ACCESS_DENIED,
+        _ => STATUS_INVALID_HANDLE,
+    })
+}
+
 // All three BasicInformation records are eight bytes. The mutant record
 // has two BOOLEANs and two bytes of tail padding, which remain untouched.
 unsafe fn query<T: KObject>(
@@ -68,6 +75,11 @@ unsafe fn query<T: KObject>(
     let Some(typed) = obj.as_any().downcast_ref::<T>() else {
         return STATUS_OBJECT_TYPE_MISMATCH;
     };
+    if obj.as_any().is::<Event>() {
+        if let Err(status) = check_event(h, handles::EVENT_QUERY_STATE) {
+            return status;
+        }
+    }
     let (first, second, width) = snapshot(typed);
     out.cast::<i32>().write_unaligned(first);
     if width == 2 {
@@ -146,6 +158,11 @@ unsafe fn change<T: KObject>(
     let Some(typed) = obj.as_any().downcast_ref::<T>() else {
         return STATUS_OBJECT_TYPE_MISMATCH;
     };
+    if obj.as_any().is::<Event>() {
+        if let Err(status) = check_event(handle, handles::EVENT_MODIFY_STATE) {
+            return status;
+        }
+    }
     match apply(typed) {
         Ok(was) => {
             if !previous.is_null() {
@@ -155,6 +172,12 @@ unsafe fn change<T: KObject>(
         }
         Err(status) => status,
     }
+}
+
+pub(super) unsafe fn set_event(handle: HANDLE, previous: *mut i32) -> NTSTATUS {
+    change(handle, previous, |event: &Event| {
+        Ok(i32::from(event.set_returning_prev()))
+    })
 }
 
 pub unsafe extern "win64" fn NtResetEvent(handle: HANDLE, previous: *mut i32) -> NTSTATUS {
@@ -316,8 +339,10 @@ impl Kind {
     }
 
     fn accepts(self, access: u32) -> bool {
-        // Local wait handles do not track per-handle access grants. Never
-        // turn a query-only request into a handle that can change state.
+        if matches!(self, Self::Event) {
+            return access & !0xf21f_0003 == 0;
+        }
+        // Other wait objects do not track per-handle grants.
         let all = if matches!(self, Self::Mutant) {
             0x001f_0001
         } else {
@@ -368,12 +393,15 @@ pub(super) fn find_named<'a>(
         })
 }
 
-fn acquire(kind: Kind, op: Operation, attrs: Attributes) -> Result<(HANDLE, NTSTATUS), NTSTATUS> {
-    let flags = if attrs.flags & OBJ_INHERIT == 0 {
+fn acquire(kind: Kind, op: Operation, attrs: Attributes, access: u32) -> Result<(HANDLE, NTSTATUS), NTSTATUS> {
+    let mut flags = if attrs.flags & OBJ_INHERIT == 0 {
         0
     } else {
         handles::HANDLE_FLAG_INHERIT
     };
+    if matches!(kind, Kind::Event) {
+        flags |= handles::event_flags(access);
+    }
     let Some(name) = attrs.name else {
         if matches!(op, Operation::Open) {
             return Err(STATUS_OBJECT_PATH_SYNTAX_BAD);
@@ -431,7 +459,7 @@ unsafe fn connect(
     // Snapshot all guest inputs before locking the object table. Write the
     // result only after releasing the table lock.
     match Attributes::parse_for(attributes, !matches!(op, Operation::Open))
-        .and_then(|attrs| acquire(kind, op, attrs))
+        .and_then(|attrs| acquire(kind, op, attrs, access))
     {
         Ok((h, status)) => {
             output.write_unaligned(h);
@@ -723,6 +751,40 @@ pub(super) mod tests {
             obj.add(16).cast::<*mut u8>().write_unaligned(string);
             obj.add(24).cast::<u32>().write_unaligned(flags);
             test(obj.cast())
+        }
+    }
+
+    #[test]
+    fn event_grants_survive_flag_changes_and_duplication() {
+        unsafe {
+            let mut write = null_mut();
+            let mut read = null_mut();
+            named("\\BaseNamedObjects\\NativeEventGrants", 0, |attrs| {
+                assert_eq!(NtCreateEvent(&mut write, 2, attrs, 1, 0), 0);
+                assert_eq!(NtOpenEvent(&mut read, 0x100001, attrs), 0);
+            });
+            assert!(handles::set_flags(read, 1, 1));
+            assert_eq!(handles::get_flags(read), Some(1));
+            let alias = handles::duplicate(read).unwrap();
+            assert_eq!(NtClose(read), 0);
+            let mut info = [0u8; 56];
+            assert_eq!(crate::ntdll::NtQueryObject(alias, 0, info.as_mut_ptr(), 56, null_mut()), 0);
+            assert_eq!(u32::from_le_bytes(info[4..8].try_into().unwrap()), 0x100001);
+            let denied = crate::ntdll::STATUS_ACCESS_DENIED;
+            let mut prev = 71;
+            assert_eq!(NtSetEvent(alias, &mut prev), denied);
+            assert_eq!(NtSetEvent(write, null_mut()), 0);
+            assert_eq!(NtPulseEvent(alias, &mut prev), denied);
+            assert_eq!(NtResetEvent(alias, &mut prev), denied);
+            assert_eq!(crate::ntdll::NtClearEvent(alias), denied);
+            assert_eq!(prev, 71);
+            assert_eq!(NtQueryEvent(write, 0, info.as_mut_ptr(), 8, null_mut()), denied);
+            assert_eq!(NtWaitForSingleObject(write, 1, &0), denied);
+            assert_eq!(basic(NtQueryEvent, alias), [1, 1]);
+            assert_eq!(NtWaitForSingleObject(alias, 0, &0), 0);
+            assert_eq!(basic(NtQueryEvent, alias), [1, 0]);
+            assert_eq!(NtClose(alias), 0);
+            assert_eq!(NtClose(write), 0);
         }
     }
 

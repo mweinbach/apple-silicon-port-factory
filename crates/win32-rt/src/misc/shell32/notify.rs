@@ -57,13 +57,11 @@ struct Subscription {
 }
 
 struct Clients {
-    next: u32,
     entries: BTreeMap<u32, Subscription>,
     pending: Vec<(u32, Option<Subscription>)>,
 }
 
 static CLIENTS: Mutex<Clients> = Mutex::new(Clients {
-    next: 1,
     entries: BTreeMap::new(),
     pending: Vec::new(),
 });
@@ -121,6 +119,12 @@ pub unsafe extern "win64" fn SHChangeNotifyRegisterThread(status: i32) {
 
 pub(super) fn forget_window(hwnd: usize) {
     active().entries.retain(|_, sub| sub.recipient.hwnd != hwnd);
+}
+
+// Windows.Storage #761, SHChangeNotifyDeregisterWindow (x64 RVA 0x55e400).
+// Remove all subscriptions for this HWND, including queued registrations.
+pub(crate) unsafe extern "win64" fn deregister_window(hwnd: HWND) {
+    forget_window(hwnd as usize);
 }
 
 fn fail(code: u32) -> u32 {
@@ -221,9 +225,8 @@ pub unsafe extern "win64" fn SHChangeNotifyRegister(
     let id = {
         let mut clients = CLIENTS.lock().unwrap();
         let id = loop {
-            let id = clients.next;
-            clients.next = id.wrapping_add(1).max(1);
-            if !clients.contains(id) {
+            let id = crate::misc::windows_storage::globals::next_change_id();
+            if id != 0 && !clients.contains(id) {
                 break id;
             }
         };
@@ -578,12 +581,22 @@ pub unsafe extern "win64" fn SHChangeNotify(
     item1: *const c_void,
     item2: *const c_void,
 ) {
+    deliver_change(event, flags, item1, item2, true)
+}
+
+pub(super) unsafe fn deliver_change(
+    event: i32,
+    flags: u32,
+    item1: *const c_void,
+    item2: *const c_void,
+    notify_internals: bool,
+) {
     let kind = event as u32 & !INTERRUPT;
     let Some(mut items) = decode_event(kind, flags & TYPE_MASK, item1, item2) else {
         log::debug!("SHChangeNotify: unsupported event or payload {event:#x}, flags={flags:#x}");
         return;
     };
-    if kind == ASSOC_CHANGED {
+    if notify_internals && kind == ASSOC_CHANGED {
         super::wine_icons::invalidate_icon_cache();
     }
     // Like Wine, take a snapshot and release the subscription lock before
@@ -871,6 +884,15 @@ mod tests {
             SHChangeNotify(2, 0x1001, b"C:\\one\0".as_ptr().cast(), null());
             SEEN.with(|v| assert_eq!(v.borrow().len(), 1));
             assert_eq!(SHChangeNotifyDeregister(second), TRUE);
+            let third = register();
+            let fourth = register();
+            assert_ne!(third, 0);
+            assert_ne!(fourth, 0);
+            deregister_window(std::ptr::null_mut());
+            assert!(active().contains(third));
+            deregister_window(hwnd);
+            assert_eq!(SHChangeNotifyDeregister(third), FALSE);
+            assert_eq!(SHChangeNotifyDeregister(fourth), FALSE);
             SHChangeNotifyRegisterThread(1);
             let clients = CLIENTS.lock().unwrap();
             assert!(clients.pending.is_empty());

@@ -88,6 +88,40 @@ pub(crate) fn active(hkl: usize) -> bool {
         .is_some_and(|lock| lock.lock().unwrap().in_use(hkl))
 }
 
+/// Switches the calling thread's active keyboard layout handle (`NtUserSetThreadLayoutHandles`).
+/// Validates `new_hkl` is loaded (or default US `0x0409_0409`) and, when `old_hkl` is non-zero,
+/// verifies it matches the thread's current active layout.
+pub(crate) fn set_thread_layout_handles(new_hkl: usize, old_hkl: usize) -> BOOL {
+    let Some(next) = canonical(new_hkl) else {
+        set_error(ERROR_INVALID_KEYBOARD_HANDLE);
+        return FALSE;
+    };
+    let tid = crate::teb::thread_id();
+    if OWNER.try_with(|_| ()).is_err() {
+        return FALSE;
+    }
+    let mut state = table().lock().unwrap_or_else(|e| e.into_inner());
+    let cur = state.current(tid);
+    if old_hkl != 0 {
+        let Some(expected) = canonical(old_hkl) else {
+            set_error(ERROR_INVALID_KEYBOARD_HANDLE);
+            return FALSE;
+        };
+        if cur != expected {
+            set_error(e::INVALID_PARAMETER);
+            return FALSE;
+        }
+    }
+    if !state.order.contains(&next) || state.retiring.contains(&next) {
+        set_error(ERROR_INVALID_KEYBOARD_HANDLE);
+        return FALSE;
+    }
+    state.active.insert(tid, next);
+    drop(state);
+    CURRENT.with(|slot| slot.set(next));
+    TRUE
+}
+
 pub(super) fn current(tid: u32) -> usize {
     // The input backend may request layout information while processing
     // native events. Never adopt the platform main thread to read this TLS.
@@ -175,6 +209,12 @@ fn parse_klid(s: &str) -> Option<usize> {
 }
 
 pub(super) unsafe fn load(name: *const u8, ansi: bool, flags: u32) -> usize {
+    load_checked(name, ansi, flags, None)
+}
+
+pub(crate) unsafe fn load_checked(
+    name: *const u8, ansi: bool, flags: u32, expected: Option<usize>,
+) -> usize {
     let Some(mut value) = crate::user32::guest::text(name, ansi, 9) else {
         set_error(e::INVALID_PARAMETER);
         return 0;
@@ -195,6 +235,11 @@ pub(super) unsafe fn load(name: *const u8, ansi: bool, flags: u32) -> usize {
         set_error(ERROR_INVALID_KEYBOARD_HANDLE);
         return 0;
     };
+    // Check the substituted layout before loading an IME or activating it.
+    if expected.is_some_and(|id| id != hkl) {
+        set_error(ERROR_INVALID_KEYBOARD_HANDLE);
+        return 0;
+    }
     if hkl != DEFAULT && crate::misc::imm32::ImmLoadIME(hkl) == FALSE {
         set_error(ERROR_INVALID_KEYBOARD_HANDLE);
         return 0;

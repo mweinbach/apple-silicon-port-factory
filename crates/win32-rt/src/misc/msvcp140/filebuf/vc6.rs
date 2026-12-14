@@ -38,6 +38,39 @@ pub(super) unsafe fn destroy(buf: *mut Buf) {
     V60.locale_dtor(retained(buf));
 }
 
+pub(super) unsafe fn clone_string(src: *mut u8) -> Result<*mut u8, ()> {
+    if src.is_null() {
+        return Ok(null_mut());
+    }
+    let dst = heap::calloc(1, V60.string_size()).cast::<u8>();
+    if dst.is_null() {
+        return Err(());
+    }
+    let len = V60.string_len(src);
+    if len > 0 {
+        let data = V60.string_cstr(src);
+        if data.is_null() || V60.string_write(dst, data, len).is_null() {
+            V60.string_dtor(dst);
+            heap::free(dst.cast());
+            return Err(());
+        }
+    }
+    Ok(dst)
+}
+
+pub(super) unsafe fn replace_string(buf: *mut Buf, next: *mut u8) {
+    let old_str: *mut u8 = read_field(buf, STRING);
+    write_field(buf, STRING, next);
+    if !old_str.is_null() {
+        V60.string_dtor(old_str);
+        heap::free(old_str.cast());
+    }
+}
+
+pub(super) unsafe fn assign_retained_locale(dst: *mut Buf, src: *const Buf) {
+    V60.locale_assign(retained(dst), retained(src.cast_mut()));
+}
+
 impl View {
     pub(super) unsafe fn retain_vc6_facet(self, facet: *const Facet, converts: bool) -> bool {
         let index = locale::id_value(codecvt::facet_id::<60>(self.kind));

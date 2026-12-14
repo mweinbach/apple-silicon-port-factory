@@ -589,15 +589,12 @@ mod tests {
         assert!(!crate::is_wine_stub(ord409));
         assert!(!crate::is_wine_stub(ord410));
 
-        // Uncorroborated anonymous slots stay unclaimed in propsys::ORDINALS.
-        for slot in [
-            400u16, 402, 403, 404, 405, 406, 407, 408, 411, 412, 413, 414, 415, 416, 417, 418,
-            420, 421, 422,
-        ] {
-            assert!(!ORDINALS.iter().any(|&(ord, _)| ord == slot));
-            let stub = crate::lookup_ordinal("propsys.dll", slot).expect("wine stub slot");
-            assert!(crate::is_wine_stub(stub), "slot #{slot} should stay a Wine stub");
+        for slot in [400u16, 415, 416] {
+            assert!(ORDINALS.iter().any(|&(ord, _)| ord == slot));
+            assert!(!crate::is_wine_stub(crate::lookup_ordinal("propsys.dll", slot).unwrap()));
         }
+        // #417 requires a shell-folder-backed fallback store.
+        assert!(crate::is_wine_stub(crate::lookup_ordinal("propsys.dll", 417).unwrap()));
 
         unsafe {
             let get_named: unsafe extern "win64" fn(*const u8, u32, LPCWSTR, *mut u8) -> HRESULT =

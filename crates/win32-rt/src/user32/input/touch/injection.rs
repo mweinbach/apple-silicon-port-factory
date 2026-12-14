@@ -183,9 +183,13 @@ pub unsafe extern "win64" fn DestroySyntheticPointerDevice(device: usize) {
     if let Some(removed) = (device != 0).then(|| all.remove(&device)).flatten() {
         notifications::range(device, !removed.active.is_empty(), false);
         notifications::changed(device, notifications::REMOVAL);
-    } else {
-        fail(err::ERROR_INVALID_HANDLE);
+        return;
     }
+    drop(all);
+    if super::super::ext::remove_input_device(device) {
+        return;
+    }
+    fail(err::ERROR_INVALID_HANDLE);
 }
 
 unsafe fn stamp(first: &PointerInfo, device: &Device) -> Result<(Clock, u32, u64), u32> {
@@ -401,6 +405,7 @@ struct Delivery {
 fn prepare(
     samples: Vec<Contact>,
     automatic: bool,
+    input_processor_start_qpc: u64,
 ) -> Result<(Vec<Delivery>, Vec<legacy::Prepared>), u32> {
     let mut groups: BTreeMap<usize, Vec<Contact>> = BTreeMap::new();
     for sample in samples {
@@ -418,7 +423,7 @@ fn prepare(
             return Err(err::ERROR_ACCESS_DENIED);
         }
         let queue = message::queue_of(w.tid).ok_or(e::INVALID_WINDOW_HANDLE)?;
-        let frame = Arc::new(Frame { target, contacts });
+        let frame = Arc::new(Frame::new(target, contacts, input_processor_start_qpc));
         let mut events = Vec::new();
         if let Some(mut items) = legacy::prepare(&frame, w.tid, automatic) {
             packets.append(&mut items);
@@ -504,6 +509,7 @@ unsafe fn inject(device_id: usize, raw: *const u8, count: usize) -> Result<(), u
             .collect();
     }
     let frame = next_frame();
+    let input_processor_start_qpc = qpc_now();
     let mut primary = device.active.is_empty();
     let dpi = window::dpi();
     let mut next = BTreeMap::new();
@@ -574,7 +580,7 @@ unsafe fn inject(device_id: usize, raw: *const u8, count: usize) -> Result<(), u
             next.insert(requested_id, *sample);
         }
     }
-    let (mut batch, packets) = prepare(samples, clock == Clock::System)?;
+    let (mut batch, packets) = prepare(samples, clock == Clock::System, input_processor_start_qpc)?;
     let revision = device.revision;
     let mut all = devices().lock().unwrap();
     let device = all.get_mut(&device_id).ok_or(err::ERROR_INVALID_HANDLE)?;
@@ -600,7 +606,9 @@ unsafe fn inject(device_id: usize, raw: *const u8, count: usize) -> Result<(), u
     device.active = next;
     device.clock = clock;
     device.revision = device.revision.wrapping_add(1);
+    let generate_messages_qpc = qpc_now();
     for delivery in batch {
+        delivery.frame.note_messages_generated(generate_messages_qpc);
         delivery.target.post_pointer_frame(delivery.events, delivery.frame);
     }
     drop(all);

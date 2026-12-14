@@ -41,6 +41,10 @@ pub static EXTRA_EXPORTS: &[Export] = &[
 ];
 pub static ORDINALS: &[(u16, &str)] = &[];
 
+mod retail;
+pub use retail::{BeginFileMapEnumeration, CloseFileMapEnumeration, GetNextFileMapContent};
+// @exports BeginFileMapEnumeration CloseFileMapEnumeration GetNextFileMapContent
+
 const MAX_PATH: usize = 260;
 const MAX_NAME_UNITS: usize = 32_768; // UNICODE_STRING_MAX_CHARS plus the terminator
 const KEY_WOW64_64KEY: u32 = 0x0100;

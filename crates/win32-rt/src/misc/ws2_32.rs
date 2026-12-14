@@ -293,6 +293,52 @@ fn lookup_fd(s: usize) -> Option<i32> {
     SOCKETS.lock().unwrap().get(&s).map(|m| m.fd)
 }
 
+// DisconnectEx can replace a socket's descriptor. Pin it under the table
+// lock and check both endpoints on that same descriptor before each I/O.
+fn try_loopback_io(s: usize, io: impl FnOnce(i32) -> isize) -> Result<usize, i32> {
+    use std::os::fd::AsRawFd;
+    let (meta, fd) = {
+        let sockets = SOCKETS.lock().unwrap();
+        let meta = sockets.get(&s).ok_or(WSAENOTSOCK as i32)?;
+        if meta.sock_type != libc::SOCK_STREAM
+            || !matches!(meta.family, libc::AF_INET | libc::AF_INET6)
+            || !matches!(meta.protocol, 0 | libc::IPPROTO_TCP)
+        {
+            return Err(WSAEACCES as i32);
+        }
+        let fd = unsafe { BorrowedFd::borrow_raw(meta.fd) }.try_clone_to_owned()
+            .map_err(|e| errno_to_wsa(e.raw_os_error().unwrap_or(libc::EBADF)) as i32)?;
+        (meta.clone(), fd)
+    };
+    let stream = std::net::TcpStream::from(fd);
+    for address in [stream.local_addr(), stream.peer_addr()] {
+        let addr = address.map_err(|e| errno_to_wsa(e.raw_os_error().unwrap_or(libc::ENOTCONN)) as i32)?;
+        if !addr.ip().to_canonical().is_loopback() {
+            return Err(WSAEACCES as i32);
+        }
+    }
+    let n = io(stream.as_raw_fd());
+    if n < 0 {
+        return Err(last_errno_wsa() as i32);
+    }
+    tcp_stats::sample_after_io(s, &meta);
+    Ok(n as usize)
+}
+
+pub(crate) fn try_recv_nonblocking(s: usize, buf: &mut [u8]) -> Result<usize, i32> {
+    let result = try_loopback_io(s, |fd| unsafe {
+        libc::recv(fd, buf.as_mut_ptr().cast(), buf.len(), libc::MSG_DONTWAIT)
+    });
+    event_select_rearm_read(s, false);
+    result
+}
+
+pub(crate) fn try_send_nonblocking(s: usize, buf: &[u8]) -> Result<usize, i32> {
+    try_loopback_io(s, |fd| unsafe {
+        libc::send(fd, buf.as_ptr().cast(), buf.len(), libc::MSG_DONTWAIT)
+    })
+}
+
 /// Copy only this runtime's guest-owned sockets for IP Helper and NSI.
 /// The table lock excludes closesocket and descriptor replacement until
 /// every duplicate is acquired. Callers query the owned descriptors after

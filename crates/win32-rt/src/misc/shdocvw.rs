@@ -24,23 +24,74 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+mod restrictions;
+mod retail;
+mod search94;
+mod ie107;
+mod shortcuts53;
+mod url94;
 mod shell_helpers;
+mod url_sub;
 mod winlist;
 
 // These internal Wine 12.0-rc2 shdocvw.spec keys are ordinal-only.
 pub static EXTRA_EXPORTS: &[crate::Export] = &[
+    crate::Export { name: "#139", ptr: crate::Ptr(ie107::open_pidl_order_stream as *const ()) },
+    crate::Export { name: "#162", ptr: crate::Ptr(ie107::cdde_auto_navigate as *const ()) },
+    crate::Export { name: "#185", ptr: crate::Ptr(ie107::fire_event_quit as *const ()) },
+    crate::Export { name: "#187", ptr: crate::Ptr(ie107::shd_get_page_location as *const ()) },
+    crate::Export { name: "#192", ptr: crate::Ptr(ie107::sh_get_history_pidl as *const ()) },
+    crate::Export { name: "#200", ptr: crate::Ptr(ie107::sh_get_view_stream as *const ()) },
+    crate::Export { name: "#203", ptr: crate::Ptr(ie107::nav_to_url_using_ie_a as *const ()) },
+    crate::Export { name: "#204", ptr: crate::Ptr(ie107::nav_to_url_using_ie_w as *const ()) },
+    crate::Export { name: "#208", ptr: crate::Ptr(ie107::search_for_element_in_head as *const ()) },
+    crate::Export { name: "#209", ptr: crate::Ptr(ie107::jit_co_create_instance as *const ()) },
+    crate::Export { name: "#211", ptr: crate::Ptr(ie107::clear_auto_suggest_for_forms as *const ()) },
+    crate::Export { name: "#212", ptr: crate::Ptr(ie107::get_link_info as *const ()) },
+    crate::Export { name: "#143", ptr: crate::Ptr(url94::il_is_web as *const ()) },
+    crate::Export { name: "#153", ptr: crate::Ptr(url94::is_url_child as *const ()) },
+    crate::Export { name: "#172", ptr: crate::Ptr(url94::iurl_qualify as *const ()) },
+    crate::Export { name: "#183", ptr: crate::Ptr(url94::sh_map_nbsp_to_sp as *const ()) },
+    crate::Export { name: "#191", ptr: crate::Ptr(search94::sh_is_registered_client as *const ()) },
+    crate::Export { name: "#198", ptr: crate::Ptr(url94::is_error_url as *const ()) },
+    crate::Export { name: "#210", ptr: crate::Ptr(url94::url_hits_net_w as *const ()) },
+    crate::Export { name: "#213", ptr: crate::Ptr(search94::use_custom_internet_search as *const ()) },
+    crate::Export { name: "#214", ptr: crate::Ptr(search94::get_search_assistant_url_w as *const ()) },
+    crate::Export { name: "#215", ptr: crate::Ptr(search94::get_search_assistant_url_a as *const ()) },
+    crate::Export { name: "#216", ptr: crate::Ptr(search94::get_default_internet_search_url_w as *const ()) },
+    crate::Export { name: "#217", ptr: crate::Ptr(search94::get_default_internet_search_url_a as *const ()) },
+    crate::Export { name: "#224", ptr: crate::Ptr(search94::is_reset_web_settings_required as *const ()) },
+    crate::Export { name: "#226", ptr: crate::Ptr(url94::ie_is_link_safe as *const ()) },
+    crate::Export { name: "#227", ptr: crate::Ptr(search94::sh_use_classic_toolbar_glyphs as *const ()) },
+    crate::Export { name: "#103", ptr: crate::Ptr(shortcuts53::create_shortcut_in_dir_w as *const ()) },
+    crate::Export { name: "#105", ptr: crate::Ptr(shortcuts53::create_shortcut_in_dir_ex as *const ()) },
+    crate::Export { name: "#141", ptr: crate::Ptr(shortcuts53::ie_invalidate_image_list as *const ()) },
+    crate::Export { name: "#142", ptr: crate::Ptr(shortcuts53::ie_map_pidl_to_system_image_list_index as *const ()) },
+    crate::Export { name: "#228", ptr: crate::Ptr(retail::safe_open_prompt_for_shell_exec as *const ()) },
     crate::Export { name: "#111", ptr: crate::Ptr(winlist::terminate as *const ()) },
+    crate::Export { name: "#138", ptr: crate::Ptr(url_sub::url_sub_load_string as *const ()) },
     crate::Export { name: "#145", ptr: crate::Ptr(shell_helpers::ie_get_attributes_of as *const ()) },
     crate::Export { name: "#146", ptr: crate::Ptr(shell_helpers::ie_bind_to_object as *const ()) },
     crate::Export { name: "#147", ptr: crate::Ptr(shell_helpers::ie_get_name_and_flags as *const ()) },
     crate::Export { name: "#148", ptr: crate::Ptr(shell_helpers::ie_get_display_name as *const ()) },
     crate::Export { name: "#149", ptr: crate::Ptr(shell_helpers::ie_bind_to_object_ex as *const ()) },
+    crate::Export { name: "#150", ptr: crate::Ptr(url_sub::get_std_location as *const ()) },
+    crate::Export { name: "#151", ptr: crate::Ptr(url_sub::url_sub_reg_query_a as *const ()) },
+    crate::Export { name: "#160", ptr: crate::Ptr(restrictions::sh_is_restricted2_w as *const ()) },
+    crate::Export { name: "#165", ptr: crate::Ptr(url_sub::url_substitution as *const ()) },
+    crate::Export { name: "#167", ptr: crate::Ptr(retail::is_ie_default_browser as *const ()) },
     crate::Export { name: "#171", ptr: crate::Ptr(shell_helpers::delete_pidl_dpa as *const ()) },
+    crate::Export { name: "#173", ptr: crate::Ptr(restrictions::sh_is_restricted as *const ()) },
     crate::Export { name: "#177", ptr: crate::Ptr(winlist::notify_location as *const ()) },
     crate::Export { name: "#178", ptr: crate::Ptr(winlist::find_folder as *const ()) },
     crate::Export { name: "#179", ptr: crate::Ptr(winlist::get_shell_windows as *const ()) },
     crate::Export { name: "#180", ptr: crate::Ptr(winlist::register_pending as *const ()) },
     crate::Export { name: "#181", ptr: crate::Ptr(winlist::revoke as *const ()) },
+    crate::Export { name: "#189", ptr: crate::Ptr(shell_helpers::ie_get_display_name as *const ()) },
+    crate::Export {
+        name: "#190",
+        ptr: crate::Ptr(crate::misc::shlwapi::SHRunIndirectRegClientCommand as *const ()),
+    },
     crate::Export { name: "#219", ptr: crate::Ptr(winlist::equal as *const ()) },
     crate::Export { name: "#221", ptr: crate::Ptr(shell_helpers::ie_create_from_path_cp_with_bc_a as *const ()) },
     crate::Export { name: "#222", ptr: crate::Ptr(shell_helpers::ie_create_from_path_cp_with_bc_w as *const ()) },
@@ -48,7 +99,9 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
 
 pub static ORDINALS: &[(u16, &str)] = &[
     (101, "IEWinMain"),
+    (103, "#103"),
     (104, "WhichPlatform"),
+    (105, "#105"),
     (106, "HlinkFindFrame"),
     (107, "SetShellOfflineState"),
     (108, "AddUrlToFavorites"),
@@ -64,29 +117,68 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (135, "IsFileUrl"),
     (136, "IsFileUrlW"),
     (137, "PathIsFilePath"),
+    (138, "#138"),
+    (139, "#139"),
+    (141, "#141"),
+    (142, "#142"),
+    (143, "#143"),
     (145, "#145"),
     (146, "#146"),
     (147, "#147"),
     (148, "#148"),
     (149, "#149"),
+    (150, "#150"),
+    (151, "#151"),
+    (153, "#153"),
     (158, "SHRestricted2A"),
     (159, "SHRestricted2W"),
+    (160, "#160"),
+    (162, "#162"),
     (163, "SHAddSubscribeFavorite"),
     (164, "ResetProfileSharing"),
+    (165, "#165"),
+    (167, "#167"),
     (169, "ParseURLFromOutsideSourceA"),
     (170, "ParseURLFromOutsideSourceW"),
     (171, "#171"),
+    (172, "#172"),
+    (173, "#173"),
     (174, "SHIsGlobalOffline"),
     (177, "#177"),
     (178, "#178"),
     (179, "#179"),
     (180, "#180"),
     (181, "#181"),
+    (183, "#183"),
+    (185, "#185"),
+    (187, "#187"),
+    (189, "#189"),
+    (190, "#190"),
+    (191, "#191"),
+    (192, "#192"),
+    (198, "#198"),
+    (200, "#200"),
+    (203, "#203"),
+    (204, "#204"),
+    (208, "#208"),
+    (209, "#209"),
+    (210, "#210"),
+    (211, "#211"),
+    (212, "#212"),
+    (213, "#213"),
+    (214, "#214"),
+    (215, "#215"),
+    (216, "#216"),
+    (217, "#217"),
     (218, "IEParseDisplayNameWithBCW"),
     (219, "#219"),
     (221, "#221"),
     (222, "#222"),
+    (224, "#224"),
     (225, "PrepareURLForDisplayUTF8W"),
+    (226, "#226"),
+    (227, "#227"),
+    (228, "#228"),
 ];
 
 // ---------------------------------------------------------------------------
@@ -810,8 +902,8 @@ pub unsafe extern "win64" fn DllUnregisterServer() -> HRESULT {
     S_OK
 }
 
-pub unsafe extern "win64" fn DllRegisterWindowClasses(_p_info: *const c_void) -> BOOL {
-    TRUE
+pub unsafe extern "win64" fn DllRegisterWindowClasses(info: *const c_void) -> BOOL {
+    retail::dll_register_window_classes(info)
 }
 
 pub unsafe extern "win64" fn IEWinMain(_cmdline: LPSTR, _show: i32) -> u32 {
@@ -892,11 +984,11 @@ pub unsafe extern "win64" fn SHIsGlobalOffline() -> BOOL {
 }
 
 pub unsafe extern "win64" fn SHRestricted2W(
-    _restriction: u32,
-    _url: LPCWSTR,
-    _reserved: u32,
+    restriction: u32,
+    url: LPCWSTR,
+    reserved: u32,
 ) -> u32 {
-    0
+    restrictions::sh_restricted2_w(restriction, url, reserved)
 }
 
 pub unsafe extern "win64" fn SHRestricted2A(

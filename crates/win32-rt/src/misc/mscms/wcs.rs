@@ -31,6 +31,31 @@ pub(super) struct Settings {
 }
 
 impl Settings {
+    pub(super) fn user_profiles(&self, key: &str) -> Vec<String> {
+        self.associations.get(key).cloned().unwrap_or_default()
+    }
+
+    pub(super) fn rename_device(&mut self, old: &str, new: &str, class: u32) {
+        if let Some(list) = self.associations.remove(old) {
+            self.associations.insert(new.to_owned(), list);
+        }
+        if self.enabled.remove(&(old.to_owned(), class)) {
+            self.enabled.insert((new.to_owned(), class));
+        }
+        let keys: Vec<_> = self
+            .defaults
+            .keys()
+            .filter(|k| k.1 == old)
+            .cloned()
+            .collect();
+        for mut key in keys {
+            if let Some(value) = self.defaults.remove(&key) {
+                key.1 = new.to_owned();
+                self.defaults.insert(key, value);
+            }
+        }
+    }
+
     pub fn forget(&mut self, profile: &str) {
         for list in self.associations.values_mut() {
             list.retain(|n| !n.eq_ignore_ascii_case(profile));
@@ -51,6 +76,19 @@ impl Settings {
     fn clear_device_default(&mut self, scope: u32, device: &str) {
         self.defaults
             .retain(|(s, key, _, _), _| *s != scope || key != device);
+    }
+}
+
+pub(super) fn replace_profiles(scope: u32, key: &str, profiles: Vec<String>) {
+    let mut g = state().lock().unwrap_or_else(|e| e.into_inner());
+    g.settings.clear_device_default(scope, key);
+    if scope == USER {
+        g.settings.associations.insert(key.to_owned(), profiles);
+    } else {
+        g.device_associations
+            .insert(key.to_owned(), profiles.clone());
+        drop(g);
+        spool::publish(key, &profiles);
     }
 }
 

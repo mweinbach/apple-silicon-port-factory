@@ -501,6 +501,32 @@ fn ufi_linked_remote_fonts_and_width_table_round_trip() {
         assert_eq!(NtGdiRemoveMergeFont(dc, &remote_ufi), TRUE);
         assert_eq!(NtGdiRemoveMergeFont(dc, &remote_ufi), FALSE);
 
+        // 3b. NtGdiAddRemoteMMInstanceToDC with unaligned DOWNLOADDESIGNVECTOR.
+        let mut ddv_raw = [0u8; 29]; // 1-byte misalignment + 24 bytes (8 ufi + 8 hdr + 2 axes)
+        let ddv = ddv_raw.as_mut_ptr().add(1);
+        ddv.cast::<UniversalFontId>().write_unaligned(ufi);
+        ddv.add(8).cast::<u32>().write_unaligned(0x0800_7664); // STAMP_DESIGNVECTOR
+        ddv.add(12).cast::<u32>().write_unaligned(2); // 2 axes
+        ddv.add(16).cast::<i32>().write_unaligned(400);
+        ddv.add(20).cast::<i32>().write_unaligned(100);
+        let before_count = NtGdiQueryFonts(null_mut(), 0, null_mut());
+        assert_eq!(NtGdiAddRemoteMMInstanceToDC(dc, ddv, 24), TRUE);
+        let after_count = NtGdiQueryFonts(null_mut(), 0, null_mut());
+        assert!(after_count >= before_count + 1);
+        // Reject invalid DC, truncated size, wrong stamp, unknown base UFI, >16 axes.
+        assert_eq!(NtGdiAddRemoteMMInstanceToDC(0, ddv, 24), FALSE);
+        assert_eq!(NtGdiAddRemoteMMInstanceToDC(dc, ddv, 20), FALSE); // too small for 2 axes
+        assert_eq!(NtGdiAddRemoteMMInstanceToDC(dc, ddv, 12), FALSE); // < 16
+        ddv.add(8).cast::<u32>().write_unaligned(0x1234_5678); // bad stamp
+        assert_eq!(NtGdiAddRemoteMMInstanceToDC(dc, ddv, 24), FALSE);
+        ddv.add(8).cast::<u32>().write_unaligned(0x0800_7664);
+        ddv.add(12).cast::<u32>().write_unaligned(17); // > MM_MAX_NUMAXES
+        assert_eq!(NtGdiAddRemoteMMInstanceToDC(dc, ddv, 24), FALSE);
+        ddv.add(12).cast::<u32>().write_unaligned(1);
+        ddv.cast::<UniversalFontId>()
+            .write_unaligned(UniversalFontId { check_sum: 0xDEAD_C0DE, index: 77 });
+        assert_eq!(NtGdiAddRemoteMMInstanceToDC(dc, ddv, 20), FALSE);
+
         // 4. NtGdiGetWidthTable matches GetCharWidth32W & TEXTMETRICW.
         let chars = [b'A' as u16, b'W' as u16, b' ' as u16];
         let mut widths = [0u16; 3];

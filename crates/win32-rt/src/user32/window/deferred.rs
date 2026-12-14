@@ -13,6 +13,10 @@ fn batches() -> &'static Mutex<crate::user32::meter::UserMap<usize, Vec<WINDOWPO
     BATCHES.get_or_init(Default::default)
 }
 
+pub(crate) fn is_valid_dwp(h: usize) -> bool {
+    h != 0 && batches().lock().unwrap_or_else(|e| e.into_inner()).contains_key(&h)
+}
+
 pub unsafe extern "win64" fn BeginDeferWindowPos(count: i32) -> HANDLE {
     if count < 0 {
         set_error(e::INVALID_PARAMETER);

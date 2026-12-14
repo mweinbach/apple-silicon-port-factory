@@ -1,8 +1,7 @@
 // Ported from Wine 11.23 dlls/ktmw32/ (LGPL-2.1-or-later)
 //! `ktmw32.dll`: Windows Kernel Transaction Manager (KTM) Win32 API.
 //!
-//! Wires `CreateTransaction` / `CommitTransaction` to `crate::ntdll` when native NT KTM objects
-//! are returned, and backs transactions with real waitable `crate::handles::KObject` kernel
+//! Backs transactions with waitable `crate::handles::KObject` kernel
 //! handles (compatible with `CloseHandle`, `DuplicateHandle`, and `WaitForSingleObject`) keyed by
 //! UOW GUID so `OpenTransaction`, `CommitTransaction{,Async}`, `RollbackTransaction{,Async}`,
 //! `GetTransactionInformation`, `SetTransactionInformation`, and `GetTransactionId` all operate
@@ -10,7 +9,7 @@
 
 use std::any::Any;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Mutex, OnceLock, Weak};
 
 use crate::handles::{self, KObject, WaitGuard, Waitable};
 use crate::kernel32::file::{IoCompletionPort, OVERLAPPED};
@@ -20,6 +19,9 @@ use crate::types::err::*;
 use crate::types::*;
 
 mod engine;
+mod retail;
+// @exports PrivCreateTransaction PrivIsLogWritableTransactionManager
+pub use retail::{PrivCreateTransaction, PrivIsLogWritableTransactionManager};
 pub use engine::{
     ENLISTMENT_MAXIMUM_OPTION, ENLISTMENT_SUPERIOR, ERROR_ENLISTMENT_NOT_FOUND,
     ERROR_ENLISTMENT_NOT_SUPERIOR, ERROR_RESOURCEMANAGER_NOT_FOUND, ERROR_TM_VOLATILE,
@@ -60,11 +62,10 @@ pub const TRANSACTION_OUTCOME_ABORTED: u32 = 3;
 pub const ERROR_TRANSACTION_NOT_ACTIVE: u32 = 6701;
 pub const ERROR_TRANSACTION_ALREADY_ABORTED: u32 = 6704;
 pub const ERROR_TRANSACTION_ALREADY_COMMITTED: u32 = 6705;
-pub const ERROR_TRANSACTION_NOT_FOUND: u32 = 6707;
+pub const ERROR_TRANSACTION_NOT_FOUND: u32 = 6715;
 const ERROR_BUFFER_OVERFLOW: u32 = 111;
 
 const STATUS_SUCCESS: NTSTATUS = 0;
-const STATUS_NOT_IMPLEMENTED: NTSTATUS = 0xC000_0002u32 as i32;
 
 const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
 
@@ -232,78 +233,20 @@ pub unsafe extern "win64" fn CreateTransaction(
     Timeout: u32,
     Description: LPCWSTR,
 ) -> HANDLE {
-    // First probe `crate::ntdll::NtCreateTransaction`; if `ntdll` provides native KTM objects,
-    // use that handle directly. Otherwise fall back to our in-process `handles::KObject` KTM object.
-    let mut nt_handle: HANDLE = std::ptr::null_mut();
-    let timeout_val = if Timeout == INFINITE || Timeout == 0 {
-        None
-    } else {
-        Some(-(Timeout as i64) * 10_000)
-    };
-    let timeout_ptr = timeout_val
-        .as_ref()
-        .map_or(std::ptr::null(), |v| v as *const i64);
-    let nt_status = crate::ntdll::NtCreateTransaction(
-        &mut nt_handle,
-        0x0012_003F, // TRANSACTION_ALL_ACCESS
-        std::ptr::null(),
-        UOW,
-        std::ptr::null_mut(),
-        CreateOptions,
-        IsolationLevel,
-        IsolationFlags,
-        timeout_ptr,
-        std::ptr::null(),
-    );
-    if nt_status == STATUS_SUCCESS && !nt_handle.is_null() {
-        return nt_handle;
-    }
-    if nt_status != STATUS_NOT_IMPLEMENTED {
-        set_last_error(crate::ntdll::RtlNtStatusToDosError(nt_status));
-        return INVALID_HANDLE_VALUE;
-    }
-
-    if (CreateOptions & !TRANSACTION_MAXIMUM_OPTION) != 0 {
+    // Only the private entry point allows a caller-provided unit of work.
+    if !UOW.is_null() {
         set_last_error(ERROR_INVALID_PARAMETER);
         return INVALID_HANDLE_VALUE;
     }
-
-    let uow = if UOW.is_null() {
-        crate::misc::new_guid()
-    } else {
-        let g = read_guid_unaligned(UOW);
-        if g == [0u8; 16] {
-            crate::misc::new_guid()
-        } else {
-            g
-        }
-    };
-
-    let desc = if Description.is_null() {
-        String::new()
-    } else {
-        let s = from_wide(Description);
-        s.chars().take(MAX_TRANSACTION_DESCRIPTION_LENGTH).collect()
-    };
-
-    let inherit = !lpTransactionAttributes.is_null()
-        && std::ptr::read_unaligned(std::ptr::addr_of!((*lpTransactionAttributes).bInheritHandle)) != FALSE;
-    let handle_flags = if inherit { HANDLE_FLAG_INHERIT } else { 0 };
-
-    let effective_timeout = if Timeout == 0 { INFINITE } else { Timeout };
-    let obj = Arc::new(KtmTransactionObj::new(
-        uow,
+    PrivCreateTransaction(
+        lpTransactionAttributes,
+        UOW,
         CreateOptions,
         IsolationLevel,
         IsolationFlags,
-        effective_timeout,
-        desc,
-    ));
-    {
-        let mut reg = uow_registry().lock().unwrap_or_else(|e| e.into_inner());
-        reg.insert(uow, Arc::downgrade(&obj));
-    }
-    handles::insert_with_flags(obj, handle_flags)
+        Timeout,
+        Description,
+    )
 }
 
 pub unsafe extern "win64" fn OpenTransaction(
@@ -1152,6 +1095,8 @@ mod tests {
     #[test]
     fn ktm_full_export_surface_and_blocked_priv_stubs() {
         for sym in [
+            "PrivCreateTransaction",
+            "PrivIsLogWritableTransactionManager",
             "CreateTransactionManager",
             "OpenTransactionManager",
             "OpenTransactionManagerById",
@@ -1187,8 +1132,6 @@ mod tests {
             assert!(!crate::is_wine_stub(p), "{sym} should not be a wine stub");
         }
         for priv_sym in [
-            "PrivCreateTransaction",
-            "PrivIsLogWritableTransactionManager",
             "PrivPropagationComplete",
             "PrivPropagationFailed",
             "PrivRegisterProtocolAddressInformation",
@@ -1783,6 +1726,7 @@ mod tests {
     #[test]
     fn sync_rollback_and_commit_wait_for_subordinate_completion() {
         use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
         unsafe {
             let tm = CreateTransactionManager(
                 std::ptr::null(),

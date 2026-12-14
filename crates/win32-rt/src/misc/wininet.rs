@@ -14,6 +14,10 @@ use std::mem::size_of;
 // Wine 12.0-rc2 dlls/wininet/wininet.spec marks these slots -noname.
 // These keys remain internal to the ordinal table and PE address array.
 pub static EXTRA_EXPORTS: &[crate::Export] = &[
+    crate::Export { name: "#120", ptr: crate::Ptr(inet132::map_resource_to_policy as *const ()) },
+    crate::Export { name: "#121", ptr: crate::Ptr(inet132::get_p3p_policy as *const ()) },
+    crate::Export { name: "#122", ptr: crate::Ptr(inet132::free_p3p_object as *const ()) },
+    crate::Export { name: "#123", ptr: crate::Ptr(inet132::get_p3p_request_status as *const ()) },
     crate::Export {
         name: "#101",
         ptr: crate::Ptr(connect::do_connectoids_exist as *const ()),
@@ -66,14 +70,21 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
         name: "#117",
         ptr: crate::Ptr(cookies::is_domain_legal_cookie_domain_w as *const ()),
     },
+    crate::Export {
+        name: "#118",
+        ptr: crate::Ptr(cookies::find_p3p_policy_symbol as *const ()),
+    },
 ];
 pub static ORDINALS: &[(u16, &str)] = &[
     (101, "#101"), (102, "#102"), (103, "#103"), (104, "#104"),
     (105, "#105"), (108, "#108"), (109, "#109"), (110, "#110"),
     (111, "#111"), (112, "#112"), (116, "#116"), (117, "#117"),
+    (118, "#118"),
+    (120, "#120"), (121, "#121"), (122, "#122"), (123, "#123"),
 ];
 
 mod cache;
+mod inet132;
 mod cache_files;
 pub(super) use cache_files::TempFile;
 pub(super) use connect::loopback as loopback_address;
@@ -208,7 +219,8 @@ pub use response::{InternetGetLastResponseInfoA, InternetGetLastResponseInfoW};
 mod security;
 pub use security::{
     CreateMD5SSOHash, InternetAlgIdToStringA, InternetAlgIdToStringW, InternetErrorDlg,
-    InternetFortezzaCommand, InternetGetSecurityInfoByURLA,
+    InternetFortezzaCommand, InternetGetCertByURLA,
+    InternetGetCertByURLA as InternetGetCertByURL, InternetGetSecurityInfoByURLA,
     InternetGetSecurityInfoByURLA as InternetGetSecurityInfoByURL, InternetGetSecurityInfoByURLW,
     InternetQueryFortezzaStatus, InternetSecurityProtocolToStringA, InternetSecurityProtocolToStringW,
     InternetShowSecurityInfoByURLA, InternetShowSecurityInfoByURLA as InternetShowSecurityInfoByURL,
@@ -216,7 +228,8 @@ pub use security::{
     ShowSecurityInfo, ShowX509EncodedCertificate,
 };
 // @exports CreateMD5SSOHash InternetAlgIdToStringA InternetAlgIdToStringW InternetErrorDlg
-// @exports InternetFortezzaCommand InternetGetSecurityInfoByURL InternetGetSecurityInfoByURLA
+// @exports InternetFortezzaCommand InternetGetCertByURL InternetGetCertByURLA
+// @exports InternetGetSecurityInfoByURL InternetGetSecurityInfoByURLA
 // @exports InternetGetSecurityInfoByURLW InternetQueryFortezzaStatus InternetSecurityProtocolToStringA
 // @exports InternetSecurityProtocolToStringW InternetShowSecurityInfoByURL InternetShowSecurityInfoByURLA
 // @exports InternetShowSecurityInfoByURLW ParseX509EncodedCertificateForListBoxEntry ShowClientAuthCerts

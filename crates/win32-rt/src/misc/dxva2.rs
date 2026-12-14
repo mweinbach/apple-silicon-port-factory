@@ -1347,6 +1347,7 @@ fn vd_service_vtbl() -> *const usize {
 
 #[derive(Clone, Debug)]
 struct PhysicalMonitorState {
+    display_id: u32,
     description: String,
     refresh_hz: u32,
     height_px: u32,
@@ -1363,8 +1364,9 @@ struct PhysicalMonitorState {
 }
 
 impl PhysicalMonitorState {
-    fn new(description: String, refresh_hz: u32, rect: RECT) -> Self {
+    fn new(display_id: u32, description: String, refresh_hz: u32, rect: RECT) -> Self {
         Self {
+            display_id,
             description,
             refresh_hz: refresh_hz.max(1),
             height_px: rect.height().max(1) as u32,
@@ -1528,6 +1530,13 @@ fn phys_monitors() -> &'static Mutex<HashMap<usize, PhysicalMonitorState>> {
     PHYSICAL_MONITORS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+// Simulate monitor nonvolatile storage for the guest process. Independent
+// handles open with the last saved settings, not another handle's edits.
+fn saved_settings() -> &'static Mutex<HashMap<u32, PhysicalMonitorState>> {
+    static SAVED: OnceLock<Mutex<HashMap<u32, PhysicalMonitorState>>> = OnceLock::new();
+    SAVED.get_or_init(Default::default)
+}
+
 fn lookup_display_for_hmonitor(hmonitor: HANDLE) -> Option<crate::macos::display::Monitor> {
     let h = hmonitor as usize;
     if h == 0 {
@@ -1553,7 +1562,13 @@ fn allocate_physical_monitor(m: &crate::macos::display::Monitor) -> (HANDLE, Str
     } else {
         m.name.clone()
     };
-    let state = PhysicalMonitorState::new(desc.clone(), m.refresh_hz, m.rect);
+    let mut state = saved_settings()
+        .lock().unwrap_or_else(|e| e.into_inner())
+        .get(&m.id).filter(|st| st.description == desc).cloned()
+        .unwrap_or_else(|| PhysicalMonitorState::new(m.id, desc.clone(), m.refresh_hz, m.rect));
+    // A display mode change does not restore the previous geometry.
+    state.refresh_hz = m.refresh_hz.max(1);
+    state.height_px = m.rect.height().max(1) as u32;
     phys_monitors()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -2288,10 +2303,12 @@ pub unsafe extern "win64" fn RestoreMonitorFactoryColorDefaults(hmonitor: HANDLE
 
 pub unsafe extern "win64" fn SaveCurrentMonitorSettings(hmonitor: HANDLE) -> BOOL {
     let map = phys_monitors().lock().unwrap_or_else(|e| e.into_inner());
-    if !map.contains_key(&(hmonitor as usize)) {
+    let Some(state) = map.get(&(hmonitor as usize)) else {
         set_last_error(ERROR_INVALID_HANDLE);
         return FALSE;
-    }
+    };
+    saved_settings().lock().unwrap_or_else(|e| e.into_inner())
+        .insert(state.display_id, state.clone());
     TRUE
 }
 

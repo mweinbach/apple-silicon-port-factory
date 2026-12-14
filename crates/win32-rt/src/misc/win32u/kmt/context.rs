@@ -13,7 +13,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar};
 use sync::{Kind, Object};
 
-static IDLE: Condvar = Condvar::new();
+pub(super) static IDLE: Condvar = Condvar::new();
 
 /// Dedicated guest-writable storage, independent of the registry's maps.
 /// The ABI expresses command size in bytes, both list sizes in elements.
@@ -45,8 +45,9 @@ impl Buffer {
     }
 }
 
-pub(super) struct Context {
-    device: u32,
+pub(in crate::misc::win32u) struct Context {
+    pub(in crate::misc::win32u) device: u32,
+    pub(in crate::misc::win32u) virtual_addressing: bool,
     priority: i32,
     local_priority: i32,
     buffers: Option<[Buffer; 3]>,
@@ -95,6 +96,7 @@ unsafe fn create(p: *mut u8, virtual_addressing: bool) -> Result {
         token,
         Context {
             device,
+            virtual_addressing,
             priority: 0,
             local_priority: 0,
             buffers,
@@ -122,6 +124,7 @@ pub unsafe extern "win64" fn NtGdiDdDDIDestroyContext(p: *const u8) -> NTSTATUS 
     if table.contexts.remove(&handle).is_none() {
         return INVALID;
     }
+    table.va.remove_context(handle);
     // A broadcast referencing a destroyed stream cannot execute later.
     for context in table.contexts.values_mut() {
         context
@@ -258,12 +261,13 @@ pub unsafe extern "win64" fn NtGdiDdDDIRender(p: *mut u8) -> NTSTATUS {
     status(render(p))
 }
 
-struct Operand {
-    object: Arc<Object>,
-    value: u64,
+pub(in crate::misc::win32u) struct Operand {
+    pub(in crate::misc::win32u) object: Arc<Object>,
+    pub(in crate::misc::win32u) value: u64,
 }
 
-enum Operation {
+pub(in crate::misc::win32u) enum Operation {
+    Barrier,
     Wait(Vec<Operand>),
     Signal(Vec<Operand>, bool),
     Event(Arc<Event>),
@@ -275,9 +279,9 @@ struct Command {
 }
 
 impl Operation {
-    fn ready(&self) -> bool {
+    pub(super) fn ready(&self) -> bool {
         match self {
-            Self::Event(_) => true,
+            Self::Event(_) | Self::Barrier => true,
             Self::Wait(list) => list.iter().all(|operand| {
                 let current = operand.object.value.load(Ordering::Acquire);
                 match operand.object.kind {
@@ -297,8 +301,9 @@ impl Operation {
         }
     }
 
-    fn execute(&self) {
+    pub(super) fn execute(&self) {
         match self {
+            Self::Barrier => std::sync::atomic::fence(Ordering::SeqCst),
             Self::Event(event) => event.set(),
             Self::Wait(list) => {
                 for operand in list {
@@ -347,6 +352,10 @@ impl Registry {
                 .contexts
                 .values()
                 .any(|ctx| ctx.device == handle && !ctx.queue.is_empty())
+                || self
+                    .hw_queues
+                    .values()
+                    .any(|q| q.device == handle && !q.queue.is_empty())
             {
                 return Err(0xc01e_0102u32 as i32);
             }
@@ -362,11 +371,14 @@ impl Registry {
         IDLE.notify_all();
     }
 
-    pub(super) fn advance(&mut self) {
+    pub(in crate::misc::win32u) fn advance(&mut self) {
         // Snapshot CPU wait completions at each transition, including
         // a signal that is immediately followed by a permitted rewind.
         loop {
             self.sync.notify();
+            if self.drain_ready_va_updates() {
+                continue;
+            }
             let next = self
                 .contexts
                 .iter()
@@ -394,17 +406,33 @@ impl Registry {
                 })
                 .max_by_key(|(rank, _)| *rank)
                 .map(|(_, op)| Arc::clone(op));
-            let Some(command) = next else {
-                break;
-            };
-            for handle in &command.contexts {
-                if let Some(context) = self.contexts.get_mut(handle) {
-                    context.queue.pop_front();
+            if let Some(command) = next {
+                for handle in &command.contexts {
+                    if let Some(context) = self.contexts.get_mut(handle) {
+                        context.queue.pop_front();
+                    }
                 }
+                command.operation.execute();
+                continue;
             }
-            command.operation.execute();
+            if let Some(command) = self.next_hw_command() {
+                for handle in &command.queues {
+                    if let Some(queue) = self.hw_queues.get_mut(handle) {
+                        queue.queue.pop_front();
+                    }
+                }
+                command.operation.execute();
+                continue;
+            }
+            break;
         }
         IDLE.notify_all();
+    }
+
+    // A null-render broadcast has no DMA payload, but still takes a slot
+    // in every participating FIFO. Later signals must wait for all of them.
+    pub(in crate::misc::win32u) fn enqueue_barrier(&mut self, contexts: Vec<u32>) -> Result {
+        self.enqueue(Command { contexts, operation: Operation::Barrier })
     }
 
     fn enqueue(&mut self, command: Command) -> Result {
@@ -437,6 +465,10 @@ pub unsafe extern "win64" fn NtGdiDdDDIWaitForIdle(p: *const u8) -> NTSTATUS {
             .contexts
             .values()
             .any(|c| c.device == device && !c.queue.is_empty())
+            && !table
+                .hw_queues
+                .values()
+                .any(|q| q.device == device && !q.queue.is_empty())
         {
             return STATUS_SUCCESS;
         }

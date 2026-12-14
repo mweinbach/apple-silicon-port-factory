@@ -73,6 +73,9 @@ unsafe extern "win64" fn walk(input: *mut Context, _cursor: usize) -> u64 {
     if write_guest_io_bytes(out, bytes).is_err() {
         return 0;
     }
+    if !selected.is_empty() {
+        let _ = super::backtraces::record_guest_backtrace(selected);
+    }
     selected.len() as u64
 }
 
@@ -92,8 +95,11 @@ unsafe extern "win64" fn callers(input: *mut Context, _cursor: usize) -> u64 {
     // is the PC immediately following the guest's call to this function.
     let frames = guest_backtrace(&ctx, 3);
     let address = |i: usize| frames.get(i).copied().unwrap_or(0).to_le_bytes();
-    if write_guest_io_bytes(caller, &address(1)).is_ok() {
-        let _ = write_guest_io_bytes(parent, &address(2));
+    if write_guest_io_bytes(caller, &address(1)).is_ok()
+        && write_guest_io_bytes(parent, &address(2)).is_ok()
+        && !frames.is_empty()
+    {
+        let _ = super::backtraces::record_guest_backtrace(&frames);
     }
     0
 }

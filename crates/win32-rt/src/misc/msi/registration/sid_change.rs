@@ -62,6 +62,7 @@ fn move_user<T>(before: &Cache<T>, from: &str, to: &str) -> Result<Cache<T>, u32
 }
 
 fn notify<T>(old: *const T, new: *const T) -> Result<(), u32> {
+    let _pin = install137::ContextPin::acquire(true)?;
     let from = canonical(old)?;
     let to = canonical(new)?;
     if from == to {

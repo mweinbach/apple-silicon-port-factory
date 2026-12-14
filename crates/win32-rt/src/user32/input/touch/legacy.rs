@@ -48,7 +48,7 @@ const _: () =
 #[derive(Clone)]
 enum Data {
     Touch(Arc<[TouchInput]>),
-    Gesture(GestureInfo),
+    Gesture(GestureInfo, Arc<[u8]>),
 }
 
 #[derive(Clone)]
@@ -62,7 +62,7 @@ impl Packet {
     fn matches(&self, msg: u32) -> bool {
         matches!(
             (&self.data, msg),
-            (Data::Touch(_), WM_TOUCH) | (Data::Gesture(_), WM_GESTURE)
+            (Data::Touch(_), WM_TOUCH) | (Data::Gesture(..), WM_GESTURE)
         )
     }
 }
@@ -220,7 +220,7 @@ pub unsafe extern "win64" fn GetGestureInfo(handle: usize, output: *mut u8) -> B
         return fail(err::ERROR_NOACCESS);
     }
     let value = match read(handle) {
-        Ok(Data::Gesture(value)) => value,
+        Ok(Data::Gesture(value, _)) => value,
         Ok(_) => return fail(INVALID_HANDLE),
         Err(e) => return fail(e),
     };
@@ -228,19 +228,92 @@ pub unsafe extern "win64" fn GetGestureInfo(handle: usize, output: *mut u8) -> B
     TRUE
 }
 
-pub unsafe extern "win64" fn GetGestureExtraArgs(handle: usize, count: u32, _args: *mut u8) -> BOOL {
-    // The gesture recognizer only produces standard Windows gestures with
-    // cbExtraArgs == 0. Reading the empty payload never consumes the handle.
-    match read(handle) {
-        Ok(Data::Gesture(info)) if count == 0 && info.extra == 0 => TRUE,
-        Ok(Data::Gesture(_)) => fail(NO_DATA),
-        Ok(_) => fail(INVALID_HANDLE),
-        Err(code) => fail(code),
+pub unsafe extern "win64" fn GetGestureExtraArgs(handle: usize, count: u32, args: *mut u8) -> BOOL {
+    let (info, extra) = match read(handle) {
+        Ok(Data::Gesture(info, extra)) => (info, extra),
+        Ok(_) => return fail(INVALID_HANDLE),
+        Err(code) => return fail(code),
+    };
+    // Standard recognized gestures carry cbExtraArgs == 0; reading the empty
+    // payload never consumes the handle.
+    if extra.is_empty() && info.extra == 0 {
+        return if count == 0 { TRUE } else { fail(NO_DATA) };
     }
+    if args.is_null() {
+        return fail(INVALID);
+    }
+    if (count as usize) < extra.len() {
+        return fail(err::ERROR_INSUFFICIENT_BUFFER);
+    }
+    if !guest::valid(args as usize, extra.len(), true)
+        || crate::kernel32::memory::write_guest_io_bytes(args, &*extra).is_err()
+    {
+        return fail(err::ERROR_INVALID_ADDRESS);
+    }
+    TRUE
 }
 
 pub unsafe extern "win64" fn CloseGestureInfoHandle(handle: usize) -> BOOL {
     close(handle, WM_GESTURE, None).map_or_else(fail, |_| TRUE)
+}
+
+/// Allocates a target-thread-owned `HGESTUREINFO` packet for `hwnd`/`tid`,
+/// posts `WM_GESTURE (0x0119)` with `wParam = dwID` and `lParam = handle`,
+/// and frees the handle if posting fails or races window destruction.
+pub(crate) fn inject_gesture_packet(
+    hwnd: usize,
+    tid: u32,
+    raw_info: &[u8; GESTURE_SIZE],
+    extra: &[u8],
+) -> Result<(), u32> {
+    let info = GestureInfo {
+        size: u32::from_le_bytes(raw_info[0x00..0x04].try_into().unwrap()),
+        flags: u32::from_le_bytes(raw_info[0x04..0x08].try_into().unwrap()),
+        id: u32::from_le_bytes(raw_info[0x08..0x0c].try_into().unwrap()),
+        reserved: u32::from_le_bytes(raw_info[0x0c..0x10].try_into().unwrap()),
+        target: u64::from_le_bytes(raw_info[0x10..0x18].try_into().unwrap()) as usize,
+        location: [
+            i16::from_le_bytes(raw_info[0x18..0x1a].try_into().unwrap()),
+            i16::from_le_bytes(raw_info[0x1a..0x1c].try_into().unwrap()),
+        ],
+        instance: u32::from_le_bytes(raw_info[0x1c..0x20].try_into().unwrap()),
+        sequence: u32::from_le_bytes(raw_info[0x20..0x24].try_into().unwrap()),
+        padding: u32::from_le_bytes(raw_info[0x24..0x28].try_into().unwrap()),
+        args: u64::from_le_bytes(raw_info[0x28..0x30].try_into().unwrap()),
+        extra: u32::from_le_bytes(raw_info[0x30..0x34].try_into().unwrap()),
+        trailing: u32::from_le_bytes(raw_info[0x34..0x38].try_into().unwrap()),
+    };
+    let handle = {
+        let mut map = packets().lock().unwrap();
+        if map.len() >= MAX_PACKETS {
+            return Err(err::ERROR_NOT_ENOUGH_QUOTA);
+        }
+        let h = NEXT_HANDLE.fetch_add(4, Ordering::Relaxed);
+        map.insert(
+            h,
+            Packet {
+                hwnd,
+                tid,
+                data: Data::Gesture(info, Arc::from(extra)),
+            },
+        );
+        h
+    };
+    if message::post_message(hwnd, WM_GESTURE, info.id as usize, handle as isize) == FALSE {
+        let code = crate::teb::last_error();
+        packets().lock().unwrap().remove(&handle);
+        return Err(if code != 0 {
+            code
+        } else {
+            e::INVALID_WINDOW_HANDLE
+        });
+    }
+    if !window::exists(hwnd) {
+        packets().lock().unwrap().remove(&handle);
+        return Err(e::INVALID_WINDOW_HANDLE);
+    }
+    super::super::record_last_input(tick_ms());
+    Ok(())
 }
 
 fn touch_data(frame: &Frame, flags: u32, clock: bool) -> Option<Data> {
@@ -291,20 +364,23 @@ fn touch_data(frame: &Frame, flags: u32, clock: bool) -> Option<Data> {
 }
 
 fn gesture_data(p: &PointerInfo, id: u32, flags: u32) -> Data {
-    Data::Gesture(GestureInfo {
-        size: GESTURE_SIZE as u32,
-        flags,
-        id,
-        reserved: 0,
-        target: p.target,
-        location: [p.pixel.x as i16, p.pixel.y as i16],
-        instance: p.id,
-        sequence: p.id,
-        padding: 0,
-        args: 0, // no inertia is synthesized
-        extra: 0,
-        trailing: 0,
-    })
+    Data::Gesture(
+        GestureInfo {
+            size: GESTURE_SIZE as u32,
+            flags,
+            id,
+            reserved: 0,
+            target: p.target,
+            location: [p.pixel.x as i16, p.pixel.y as i16],
+            instance: p.id,
+            sequence: p.id,
+            padding: 0,
+            args: 0, // no inertia is synthesized
+            extra: 0,
+            trailing: 0,
+        },
+        Arc::<[u8]>::from(&[][..]),
+    )
 }
 
 pub(super) struct Prepared {
@@ -321,7 +397,7 @@ pub(super) fn prepare(frame: &Frame, tid: u32, automatic: bool) -> Option<Vec<Pr
     let mut append = |p: &PointerInfo, data: Data| {
         let (message, count) = match &data {
             Data::Touch(records) => (WM_TOUCH, records.len()),
-            Data::Gesture(_) => (WM_GESTURE, 0),
+            Data::Gesture(..) => (WM_GESTURE, 0),
         };
         pending.push(Prepared {
             message: MSG {

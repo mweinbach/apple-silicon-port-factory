@@ -9,11 +9,13 @@
 
 use super::{kind, rtti, size, Buf, Kind, View, FILE};
 use crate::misc::msvcp140::{
-    ios::legacy as ios,
+    ios::{self as base_ios, legacy as ios},
+    ios_rdbuf_get,
     istream::{
         self,
         legacy::{
-            derived_offset, destroy_derived, finish_derived, initialize_derived, DerivedTables,
+            copy_gcount, derived_offset, destroy_derived, finish_derived, initialize_derived,
+            DerivedTables,
         },
     },
     stream_ios, BasicIos,
@@ -134,6 +136,41 @@ pub(in crate::misc) unsafe extern "win64" fn copy60<const K: u8, const CLASS: u8
     }
     let fp = View::new::<60, K>(rdbuf::<CLASS>(source)).file();
     ctor_file::<60, K, CLASS>(this, fp, most)
+}
+
+// VC6 basic_{i,o,}fstream implicitly exports copy assignment. It assigns
+// the shared virtual basic_ios base once (keeping rdbuf bound to this's own
+// embedded filebuf when source pointed to its own), copies gcount for input
+// and duplex streams, and assigns the embedded filebuf (closing any prior
+// owned FILE* if different and borrowing source's FILE* with close = 0).
+pub(in crate::misc) unsafe extern "win64" fn assign60<const K: u8, const CLASS: u8>(
+    this: *mut u8,
+    source: *const u8,
+) -> *mut u8 {
+    if this.is_null() {
+        return null_mut();
+    }
+    if source.is_null() || std::ptr::eq(this, source) {
+        return this;
+    }
+    let dst_ios = stream_ios(this);
+    let src_ios = stream_ios(source.cast_mut());
+    let dst_buf = rdbuf::<CLASS>(this);
+    let src_buf = rdbuf::<CLASS>(source);
+    if !dst_ios.is_null() && !src_ios.is_null() {
+        let src_owned_buf = ios_rdbuf_get(src_ios) == src_buf;
+        if ios::basic_assign_inner60(dst_ios, src_ios, K != b'D').is_null() {
+            return null_mut();
+        }
+        if src_owned_buf {
+            base_ios::replace_buffer(dst_ios, dst_buf.cast());
+        }
+    }
+    if CLASS != OUTPUT {
+        copy_gcount(this, source);
+    }
+    super::assign60::<K>(dst_buf, src_buf);
+    this
 }
 
 const fn mode(class: u8, value: i32) -> i32 {

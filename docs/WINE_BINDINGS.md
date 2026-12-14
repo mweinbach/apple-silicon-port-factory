@@ -20,8 +20,8 @@ ordinal. The priority row is a subset of the first two rows.
 
 | Original gap set | Provider or forward (route) | Wine stub exception | Feature-gated (`wine-extensions`) | Still absent |
 |---|---:|---:|---:|---:|
-| 11,213 public names | 7,910 | 3,288 | 15 | 0 |
-| 827 anonymous slots | 304 | 523 | 0 | 0 |
+| 11,213 public names | 9,950 | 1,248 | 15 | 0 |
+| 827 anonymous slots | 619 | 208 | 0 | 0 |
 | 263 priority nonstub ordinals (subset of above) | 263 | 0 | 0 | 0 |
 
 Across all 71,805 public names, 15 do not resolve by default. No slot is vacant among
@@ -30,32 +30,48 @@ Across all 71,805 public names, 15 do not resolve by default. No slot is vacant 
 [ODBC32 slot 86](../crates/win32-rt/src/misc/odbc32.rs).
 
 **A route establishes linkage only.** A provider may accept a subset of requests or
-report an absent service. Of 7,935 Wine stub declarations, 4,124 route to providers or
-forwards. The remaining 3,811 invoke [the exception handler](../crates/win32-rt/src/wine_unavailable.rs).
+report an absent service. Of the 7,935 Wine stub declarations in the original gap set,
+6,479 route to providers or forwards. The remaining 1,456 invoke
+[the exception handler](../crates/win32-rt/src/wine_unavailable.rs).
 Each thunk records a failing hit and raises noncontinuable `EXCEPTION_WINE_STUB`
 (`0x80000100`). An illegal continuation raises `STATUS_NONCONTINUABLE_EXCEPTION`
 (`0xc0000025`). Repeated attempts terminate the process. Exposing these names may
 change feature detection. None of the exception paths count as working implementations.
 
 The [opt-in feature](../crates/win32-rt/src/wine_extensions.rs) exposes two Kernel32 and
-13 NTDLL Wine markers. The feature build resolves all 71,805 public names, with the
-same set of 3,811 exception targets and no vacant or mismatched ordinals. No Wine server
-or host descriptor bridge is provided.
+13 NTDLL Wine markers. The last full feature check resolved all 71,805 public
+names. The feature supplies neither a Wine server nor a host descriptor bridge.
 
 ### Replacing exception paths
 
-Of the 4,554 previously exception-backed keys, 743 across 72 DLLs now reach a
-provider. They include 698 public names and 45 anonymous ordinals. The catalog
-classifies 511 as `partial` and 232 as `real`. The latter label indicates no
-declared restriction in the source scan. The tests exercise selected behavior.
-Multiple DLL versions can share one implementation.
+Of the 4,554 previously exception-backed keys, 3,098 across 118 DLLs now reach a
+provider. They include 2,738 public names and 360 anonymous ordinals.
+Multiple DLL versions can share one implementation. Check the
+[provider limits](../crates/win32-rt/src/provider_limits.tsv) for restrictions.
+
+Some Wine declarations have no positive operation to implement on Windows.
+For example, `RtlRevertMemoryStream` and `RtlWriteMemoryStream` return
+`E_NOTIMPL` on the checked Windows releases. `windows.storage.dll` ordinal
+897 does the same on Windows 11 build 26100.863, even though the corresponding
+Shell32 ordinal has a different implementation. `NsiObjectSecurity` is not
+the verified `NsiGetObjectSecurity` export. The manifest retains all four
+exceptions rather than redirecting them to unrelated functions.
+
+For a reproducible example, the x64 `ntdll.dll` build `10.0.26100.863`
+with SHA-256 `00764ed639f847be59ec00d8a71a3abd844c85d31025ee7817645bbb1366dc69`
+maps `RtlRevertMemoryStream` and `RtlWriteMemoryStream` to the same RVA,
+`0x1357a0`. That function returns `0x80004001` without reading its arguments.
+The separate `RtlSetPropertyClassId` declaration has no verified Win64 ABI.
+The [NT property set implementation](../crates/win32-rt/src/ntdll/property_sets.rs)
+explains why `RtlSetPropertySetClassId` cannot stand in for it.
 
 | Area | Behavior exercised | Remaining boundary |
 |---|---|---|
 | NT and Kernel | Registry transactions, heap tags, file identity, memory streams and lock snapshots | The registry is process-local. Identity transfer requires the non-trackable option and two existing regular guest files. |
 | Windows and GDI | Shared window state, same-frame pointer message removal, drawing, palette and font queries | Native driver surfaces and remote displays need separate providers. |
 | Data and services | Guest ESENT backup and restore, transaction notifications, PDH and ODBC counters, service state | The local backup format cannot read Windows EDB files. Incremental log replay is unavailable. ODBC title indices come from guest registry configuration. |
-| Graphics | CPU precomputed radiance transfer for `D3DXCreatePRTEngine` in SDKs 24–43 | Hardware acceleration, compressed animation sets and the legacy fragment compiler remain unavailable. |
+| Graphics | CPU precomputed radiance transfer and compressed animation-set storage in D3DX9 SDKs 24–43 | Animation sets preserve buffers and callbacks. They do not decode proprietary tracks. |
+| D3DX9 fragment metadata | SDKs 24–41 preprocess HLSL, resolve entry points and expose fragment names and targets through the linker. | `AddFragments` accepts only live, unmodified buffers from this provider. Copied data, native fragment binaries and shader linking are unsupported. |
 | Shell and runtime libraries | Ordinal-only storage and stream helpers, OLE, MAPI, RPC and media operations | Support varies by data format and local provider. No new remote transport or protected media service is implied. |
 
 The [runtime catalog check](../crates/win32-rt/tests/export_catalog.rs) compares
@@ -66,6 +82,74 @@ the exception code, noncontinuable flag, address and module and target arguments
 An ordinary provider must have an established Win64 signature and positive
 behavior tests before it replaces an exception. Event Log archive metadata,
 for example, still requires a compatible localized archive writer.
+
+### Follow-up to `ad71abfe4`
+
+`ad71abfe4` had 3,811 exceptions. The local follow-up replaces 2,355 of
+those routes across 112 DLLs, including 315 anonymous ordinals. The catalog
+classifies 2,318 replacements as `partial` and 37 as `real`.
+The [Win64 guests](../crates/port-loader/tests/os_guests/wine/ordinal_pass/providers)
+exercise the supported cases and check rejection paths. Examples:
+
+| Guest | Behavior under test |
+|---|---|
+| `zero_nsi215` | Read and change guest table DACLs. Check active and persistent access, impersonation, notification registration and registry key replacement. |
+| `zero_pf207` | Match offline IPv4 packets against guest filters, collect counters and validate event rights and log buffers. |
+| `zero_links213`, `zero_assoc213` | Create links from shell data objects, roll back failed saves and enumerate guest protocol handlers. |
+| `zero_date226` | Round-trip date grouping intervals through `IPersistStream` and reject forged interfaces. |
+| `zero_asf207` | Resolve seekable ASF streams, cancel pending work and check callback and state lifetime. |
+| `zero_protect215` | Use key protectors registered by a loaded guest CNG provider. |
+| `zero_views226`, `zero_list244` | Load guest folder and view definitions, apply user overrides and update list settings when optional properties are absent. |
+| `zero_parser256`, `zero_transfer256` | Parse XML with DOMDocument60 and remove guest structured storage elements while preserving sibling streams. |
+| `zero_nsc234` | Decode local `audio/L16` byte streams and verify sample order, reader state and callback ownership. |
+| `zero_behavior256` | Choose a D3D12 application registry entry and cache the signed decimal behavior values for this process. |
+| `zero_cache238`, `zero_nls238` | Invalidate guest MSI feature states and read locale overrides with counted output buffers. |
+| `zero_d3dxmore` | Check compressed animation sets and fragment metadata. Reject copied buffers and detect changes to live HLSL declarations. |
+| `kernel_extra_local` | Vary the seventeenth argument to the KernelBase audit call. Distinguish null and inaccessible outputs from a valid output on a token without audit privilege. |
+
+#### Local verification on 14 December 2026
+
+All 1,401 guest groups and 25 compiler-generated ABI guests passed in live JIT,
+prewarmed AOT and interpreter modes. The runner and corpus hashes stayed fixed
+throughout the full guest sweep. A separate test checked the exception payloads
+for all 1,456 outstanding declarations. Passing that test means the expected
+exception was raised.
+
+The serial Win32 suite passed 11,051 tests with one ignored. The factory suites
+passed 2,237 with 315 ignored. The 10 catalog tests and two Wine reference tests
+passed. Regeneration reproduced the Wine manifest byte for byte. The default and
+`wine-extensions` builds agreed on the exception set. Intel macOS, iOS, the iOS
+simulator and `aw2-game --no-default-features` received compile checks only.
+
+#### Earlier 58-name checkpoint
+
+The first seven fixtures covered 58 public names across nine DLLs:
+
+| Guest | Names | What callers can do |
+|---|---:|---|
+| `next_netconfig` | 23 | Manage local DFS links and targets, server names and transport records through NetAPI32, SrvCli and WksCli. No SMB listener, domain changes or DFS referrals. |
+| `next_webdav` | 14 | Parse WebDAV paths, inspect WNet mappings, assign another drive to an existing session and cancel by drive, resource or host. No remote authentication or WebClient service. |
+| `next_gdi` | 10 | Associate guest surfaces, check virtual printer cancellation, register design vectors, inspect realized fonts and apply transforms. Design vectors do not generate variable outlines. |
+| `database` | 5 | Resume a single-section guest ESE backup, count instance resources and set the temporary table limit before initialization. The backend uses its own file format. |
+| `next_mime` | 3 | Store opaque values under ANSI keys, enumerate and reassemble MIME fragments, and unescape strings. Reassembly accepts up to 65,536 parts and 32 MiB of input. |
+| `next_propnames` | 2 | Convert counted OLE property names and FMTIDs using the legacy `propapi.h` contract. Special image names and modern Windows parity remain open. |
+| `next_ifnames` | 1 | Allocate IPv4 interface names on the caller's heap using the NSI snapshot. No device GUID or dial-up state. |
+
+The two existing `NetWkstaTransportEnum` routes and three SrvSvc exports now
+share the same transport records. They were already callable and are excluded
+from the 58.
+
+All seven fixtures raised `EXCEPTION_WINE_STUB` on the `ad71abfe4` runner.
+At that checkpoint, all 1,033 default fixtures and 25 ABI guests passed in
+live JIT, prewarmed AOT and interpreter modes. The separate exception sweep
+verified the failure payloads for all 3,753 remaining entries in each mode.
+The default and opt-in builds reported identical exception sets. Regenerating
+the Wine declaration table produced a byte-for-byte match.
+
+The serial Win32 suite passed 9,683 tests with one ignored. The factory suites
+passed 2,236 with 315 ignored. All 12 catalog and reference tests passed, as
+did synthetic PE readback, `doctor` and library checks for Intel macOS, iOS
+and the iOS simulator.
 
 ### Newly routed operations
 
@@ -120,9 +204,9 @@ lookup-only fallback for unrepresentable RVAs.
 
 On the ARM64 build, the explicitly enabled
 [wine_pe_data](../crates/port-loader/tests/wine_pe_data.rs) guest and raw readback check agreed
-across live JIT, prewarmed AOT, and interpreter loops over 625 synthetic modules, 75,110 PE
-names, 5,459 fixed slots, 1,029 anonymous keys, and 2,134 data exports backed by 991 distinct
-host objects. All 14 fixed data slots matched the provider addresses. The check also
+across live JIT, prewarmed AOT, and interpreter loops over 625 synthetic modules, 75,170 PE
+names, 5,475 fixed slots, 1,020 anonymous keys, and 2,137 data exports backed by 994 distinct
+host objects. All 15 fixed data slots matched the provider addresses. The check also
 covered the original 1,881 data exports.
 
 The NTDLL `_fltused` export now points to a read-only data object. A synthetic x64
@@ -163,8 +247,10 @@ Resolved providers remain bounded by host-OS isolation and unverified Windows pa
   with no OpenGL sharing.
 - **CRT, C++ runtimes, CLR, COM, and RPC:** Legacy VC6–VC12 C++/CRT facets, Concurrency
   Runtime, and COM/WinRT/UIA/RPC marshaling operate in-process. Thirteen CRT symbols (i386-only
-  `_NLG_*` labels and unidentified `__lc_collate`) and 42 VC6 copy/assignment stubs remain on
-  the exception path. CLR hosting and metadata helpers do not embed a full .NET JIT runtime.
+  `_NLG_*` labels and unidentified `__lc_collate`) remain on the exception path.
+  The 42 VC6 copy and assignment providers are partial. File-buffer copies borrow the
+  source `FILE`, so its owner must outlive them. CLR hosting and metadata helpers do
+  not embed a full .NET JIT runtime.
 - **Networking, Crypto, Trust, Data, Installer, Setup, and Aux:** `wldap32.dll` supports BER
   and explicit StartTLS/StopTLS over `rustls` without LDAPS, SSPI/Kerberos, or SASL wrapping.
   `tbs.dll` reports no guest TPM. `wintrust.dll` lacks a WHQL policy provider.
@@ -179,7 +265,7 @@ Resolved providers remain bounded by host-OS isolation and unverified Windows pa
 ### Catalog and runtime limits
 
 The 75 diagnostic sites reviewed at `93e1fea99` spanned shared helpers, public entry
-points and opt-in extensions. Their count is independent of the 3,811 exceptions and
+points and opt-in extensions. Their count is independent of the exception set and
 the number of DLL names. The [provider limits](../crates/win32-rt/src/provider_limits.tsv)
 record restrictions that the source scanner cannot infer from wrappers. `partial`
 identifies supported subsets. `failing` identifies unavailable operations with an
@@ -200,10 +286,12 @@ cover invalid transient away mode, explicit semaphore access and locale table ma
 
 ### Local verification on 13 December 2026
 
+These results describe `ad71abfe4`, before the 58-name follow-up.
+
 | Check | Result | Scope |
 |---|---|---|
 | Default guest corpus | 1,027 passed | Live JIT, prewarmed AOT and interpreter loops for every fixture |
-| Explicit exception sweep | 3,811 of 3,811 | The Win64 handler checked every remaining exception in all three modes |
+| Explicit exception sweep | 3,811 of 3,811 | The Win64 handler checked every exception at that revision in all three modes |
 | Compiler-generated C++ and exception guests | 25 passed | Same three execution modes |
 | Feature-only LDAP guest | Passed | Separate runner and harness with `wine-extensions` |
 | Serial Win32 unit tests | 9,667 passed, 1 ignored | Audible default-device tone excluded |

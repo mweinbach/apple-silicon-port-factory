@@ -21,6 +21,9 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, Once, OnceLock};
 
+#[path = "com/private.rs"]
+pub(crate) mod private;
+
 // ---------------------------------------------------------------------------
 // GUID + IID name registry
 // ---------------------------------------------------------------------------

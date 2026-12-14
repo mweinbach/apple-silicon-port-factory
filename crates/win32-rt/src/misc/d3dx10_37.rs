@@ -2,7 +2,11 @@
 //! Shared names are listed in port_manifest::d3dx_forwards.
 
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
-pub static ORDINALS: &[(u16, &str)] = &[];
+pub static ORDINALS: &[(u16, &str)] = &[(1, "D3DX10CreateReduction")];
+
+mod reduction168;
+// @exports D3DX10CreateReduction
+pub use reduction168::D3DX10CreateReduction;
 
 pub use super::d3dx10_43::shader::legacy::{
     D3DX10CreateEffectFromFileA, D3DX10CreateEffectFromFileW, D3DX10CreateEffectFromMemory,

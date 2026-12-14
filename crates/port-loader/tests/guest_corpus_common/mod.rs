@@ -320,6 +320,11 @@ pub fn run_guest(
     std::fs::create_dir_all(aot_dir).unwrap();
 
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_port-runner"));
+    if work_dir.join("removable").is_dir() {
+        let media = work_dir.join("removable").join(tag);
+        std::fs::create_dir_all(&media).unwrap();
+        cmd.arg("--mount").arg(format!("removable:R:\\={}", media.display()));
+    }
     let jit = if mode == ExecMode::InterpreterLoops { "0" } else { "1" };
     cmd.arg("--pe")
         .arg(exe_path)

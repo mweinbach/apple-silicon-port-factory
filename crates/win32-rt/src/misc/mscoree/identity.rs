@@ -136,7 +136,7 @@ fn architecture(image: &AssemblyImage, bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
-fn display_name(image: &AssemblyImage) -> Hr<String> {
+pub(super) fn display_name(image: &AssemblyImage) -> Hr<String> {
     let row = image.assemblies.first().ok_or(BAD_IMAGE)?;
     let name = image.get_string(row.name);
     let culture = image.get_string(row.culture);
@@ -181,7 +181,9 @@ pub unsafe extern "win64" fn GetAssemblyIdentityFromFile(
     let Some(iid) = read_guid(iid) else {
         return E_INVALIDARG;
     };
-    if iid != fusion::IID_IAssemblyName && iid != IID_IUnknown {
+    let wants_ref = iid == super::isolation::IID_IReferenceIdentity;
+    let wants_def = iid == super::isolation::IID_IDefinitionIdentity;
+    if iid != fusion::IID_IAssemblyName && iid != IID_IUnknown && !wants_ref && !wants_def {
         return E_NOINTERFACE;
     }
     let name = super::read_image(file).and_then(|(bytes, _)| {
@@ -189,6 +191,15 @@ pub unsafe extern "win64" fn GetAssemblyIdentityFromFile(
         display_name(&image)
     });
     match name {
+        Ok(display) if wants_ref || wants_def => {
+            match super::isolation::create_identity_from_display(&display, wants_def) {
+                Ok(ptr) => {
+                    out.write_unaligned(ptr);
+                    S_OK
+                }
+                Err(hr) => hr,
+            }
+        }
         Ok(display) => fusion::CreateAssemblyNameObject(
             out,
             crate::strings::to_wide_z(&display).as_ptr(),
@@ -234,5 +245,47 @@ mod tests {
         ] {
             assert!(Query::parse(invalid).is_err());
         }
+    }
+
+    #[test]
+    fn get_assembly_identity_from_file_supports_isolation_interfaces() {
+        use crate::com::{com_call_release, com_call_slot_raw};
+        use crate::misc::ole32::CoTaskMemFree;
+        use crate::strings::{from_wide, to_wide_z};
+
+        let raw = TestAsmBuilder::new("IsoProbe").build();
+        let root = std::env::temp_dir().join(format!("clr_iso_file_{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let prefix = format!(r"C:\test_iso_file_{}", std::process::id());
+        crate::path::add_mount(&prefix, &root);
+        std::fs::write(root.join("probe.dll"), &raw).unwrap();
+        let file_w = to_wide_z(&format!(r"{prefix}\probe.dll"));
+
+        unsafe {
+            for iid in [
+                super::super::isolation::IID_IReferenceIdentity,
+                super::super::isolation::IID_IDefinitionIdentity,
+            ] {
+                let mut obj = null_mut();
+                assert_eq!(GetAssemblyIdentityFromFile(file_w.as_ptr(), &iid, &raw mut obj), S_OK);
+                assert!(!obj.is_null());
+                let attr_name = to_wide_z("Name");
+                let mut val: LPWSTR = null_mut();
+                assert_eq!(
+                    com_call_slot_raw(
+                        obj,
+                        3,
+                        &[0, attr_name.as_ptr() as u64, (&raw mut val) as u64],
+                    )
+                    .unwrap() as HRESULT,
+                    S_OK
+                );
+                assert_eq!(from_wide(val), "IsoProbe");
+                CoTaskMemFree(val.cast());
+                assert_eq!(com_call_release(obj), 0);
+            }
+        }
+        let _ = std::fs::remove_file(root.join("probe.dll"));
+        let _ = std::fs::remove_dir(root);
     }
 }

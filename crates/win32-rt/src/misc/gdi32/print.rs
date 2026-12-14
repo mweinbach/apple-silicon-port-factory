@@ -301,16 +301,26 @@ unsafe fn start(hdc: usize, info: *const u8, ansi: bool) -> i32 {
             return failed(ERROR_INVALID_PARAMETER);
         }
         if crate::call_guest8(callback, hdc as u64, 0, 0, 0, 0, 0, 0, 0) as i32 == FALSE {
+            let mut objects = objs().lock().unwrap();
+            if let Some(Obj::Dc(dc)) = objects.get_mut(&hdc) {
+                dc.print_aborted = true;
+            }
             return 0;
         }
     }
     let mut objects = objs().lock().unwrap();
-    let Some(Obj::Dc(dc)) = objects.get(&hdc) else {
+    if !matches!(objects.get(&hdc), Some(Obj::Dc(_))) {
         return failed(ERROR_INVALID_HANDLE);
-    };
+    }
     if pending.load(Ordering::Acquire) {
+        if let Some(Obj::Dc(dc)) = objects.get_mut(&hdc) {
+            dc.print_aborted = true;
+        }
         return failed(ERROR_OPERATION_ABORTED);
     }
+    let Some(Obj::Dc(dc)) = objects.get(&hdc) else {
+        unreachable!()
+    };
     if dc.info_dc {
         return failed(err::ERROR_NOT_SUPPORTED);
     }
@@ -329,6 +339,7 @@ unsafe fn start(hdc: usize, info: *const u8, ansi: bool) -> i32 {
     let Some(Obj::Dc(dc)) = objects.get_mut(&hdc) else {
         unreachable!()
     };
+    dc.print_aborted = false;
     dc.meta = Some(rec);
     id
 }
@@ -448,6 +459,9 @@ unsafe fn finish(hdc: usize, document: bool, abort: bool) -> i32 {
         unreachable!()
     };
     dc.meta = next;
+    if document && ok {
+        dc.print_aborted = abort;
+    }
     drop(objects);
     drop(job);
     if ok {
@@ -465,6 +479,42 @@ pub unsafe extern "win64" fn EndDoc(hdc: usize) -> i32 {
 }
 pub unsafe extern "win64" fn AbortDoc(hdc: usize) -> i32 {
     finish(hdc, true, true)
+}
+
+/// Queries whether the virtual printer DC `hdc` has an aborted print job,
+/// invoking any registered `SetAbortProc` callback outside the GDI object
+/// lock. Returns `None` if `hdc` is not a live virtual printer DC.
+pub(crate) unsafe fn check_print_abort(hdc: usize) -> Option<bool> {
+    let callback = {
+        let objects = objs().lock().unwrap();
+        let Obj::Dc(dc) = objects.get(&hdc)? else {
+            return None;
+        };
+        if dc.printer.is_none() {
+            return None;
+        }
+        if dc.print_aborted {
+            return Some(true);
+        }
+        let Some(job) = current(dc) else {
+            return Some(false);
+        };
+        if !job.live.load(Ordering::Acquire) {
+            return Some(true);
+        }
+        dc.abort_proc
+    };
+    if callback == 0 || !wmf::valid_callback(callback) {
+        return Some(false);
+    }
+    if crate::call_guest8(callback, hdc as u64, 0, 0, 0, 0, 0, 0, 0) as i32 == FALSE {
+        let mut objects = objs().lock().unwrap();
+        if let Some(Obj::Dc(dc)) = objects.get_mut(&hdc) {
+            dc.print_aborted = true;
+        }
+        return Some(true);
+    }
+    Some(false)
 }
 
 /// Signal the active operation. A cancelled playback or StartDoc observes

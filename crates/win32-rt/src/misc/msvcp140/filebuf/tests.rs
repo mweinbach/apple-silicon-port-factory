@@ -691,3 +691,103 @@ fn file_stream_inherited_constructor_preserves_virtual_ios_and_duplex_rtti() {
         assert_eq!(read_field::<_, [u8; 32]>(this, 160), [0xff; 32]);
     }
 }
+
+#[test]
+fn vc6_filebuf_and_fstream_copies_borrow_file_without_double_close() {
+    use crate::misc::msvcp140::{ios::legacy as ios, ios_rdbuf_get, stream_ios};
+    type BufCtor = unsafe extern "win64" fn(*mut Buf, *mut FILE) -> *mut Buf;
+    type BufCopy = unsafe extern "win64" fn(*mut Buf, *const Buf) -> *mut Buf;
+    type BufInit = unsafe extern "win64" fn(*mut Buf, *mut FILE, i32);
+    type BufIsOpen = unsafe extern "win64" fn(*const Buf) -> u8;
+    type BufDtor = unsafe extern "win64" fn(*mut Buf);
+    type StreamCtor = unsafe extern "win64" fn(*mut u8, i32) -> *mut u8;
+    type StreamAssign = unsafe extern "win64" fn(*mut u8, *const u8) -> *mut u8;
+    type StreamDtor = unsafe extern "win64" fn(*mut u8);
+    unsafe {
+        for ty in ["D", "G"] {
+            let ctor: BufCtor = load(60, "??0", ty, "QEAA@PEAU_iobuf@@@Z");
+            let init: BufInit = load(60, "?_Init@", ty, "IEAAXPEAU_iobuf@@W4_Initfl@12@@Z");
+            let copy_ctor: BufCopy = load(60, "??0", ty, "QEAA@AEBV01@@Z");
+            let copy_assign: BufCopy = load(60, "??4", ty, "QEAAAEAV01@AEBV01@@Z");
+            let is_open: BufIsOpen = load(60, "?is_open@", ty, "QEBA_NXZ");
+            let dtor: BufDtor = load(60, "??1", ty, "UEAA@XZ");
+            assert!(copy_ctor(null_mut(), null()).is_null());
+            assert!(copy_assign(null_mut(), null()).is_null());
+
+            let fp_a = stdio::tmpfile();
+            let fp_c = stdio::tmpfile();
+            assert!(!fp_a.is_null() && !fp_c.is_null());
+            assert_eq!(stdio::fwrite(b"XY".as_ptr().cast(), 1, 2, fp_a), 2);
+            assert_eq!(stdio::fflush(fp_a), 0);
+            assert_eq!(stdio::fseek(fp_a, 0, 0), 0);
+
+            let mut mem_a = [u64::MAX; 20];
+            let mut mem_b = [u64::MAX; 20];
+            let mut mem_c = [u64::MAX; 20];
+            let a = odd::<Buf>(&mut mem_a);
+            let b = odd::<Buf>(&mut mem_b);
+            let c = odd::<Buf>(&mut mem_c);
+            assert_eq!(ctor(a, null_mut()), a);
+            init(a, fp_a, 1);
+            assert_eq!(is_open(a), 1);
+            assert_eq!(read_field::<_, u8>(a, layout(60).close), 1);
+
+            assert_eq!(copy_ctor(b, a), b);
+            assert_eq!(is_open(b), 1);
+            assert_eq!(read_field::<_, *mut FILE>(b, layout(60).file), fp_a);
+            assert_eq!(read_field::<_, u8>(b, layout(60).close), 0);
+
+            assert_eq!(ctor(c, null_mut()), c);
+            init(c, fp_c, 1);
+            assert_eq!(copy_assign(c, null()), c);
+            assert_eq!(copy_assign(c, c), c);
+            // Assigning a into c closes fp_c (owned) and borrows fp_a (non-owning).
+            assert_eq!(copy_assign(c, a), c);
+            assert_eq!(read_field::<_, *mut FILE>(c, layout(60).file), fp_a);
+            assert_eq!(read_field::<_, u8>(c, layout(60).close), 0);
+            // Assigning b back into a preserves a's ownership of fp_a.
+            assert_eq!(copy_assign(a, b), a);
+            assert_eq!(read_field::<_, u8>(a, layout(60).close), 1);
+
+            // Destroy borrows first, then owner closes fp_a exactly once.
+            dtor(b);
+            dtor(c);
+            assert_eq!(stdio::fgetc(fp_a), b'X' as i32);
+            dtor(a);
+
+            // basic_{i,o,}fstream copy assignment preserves state and own embedded filebuf.
+            for mode in [1u8, 2, 3] {
+                let spec = Class(60, ty, mode);
+                let sctor: StreamCtor = spec.resolve("??0", "QEAA@XZ");
+                let sassign: StreamAssign = spec.resolve("??4", "QEAAAEAV01@AEBV01@@Z");
+                let sdtor: StreamDtor = spec.resolve("??_D", "QEAAXXZ");
+                assert!(sassign(null_mut(), null()).is_null());
+
+                let mut sa_mem = [u64::MAX; 38];
+                let mut sb_mem = [u64::MAX; 38];
+                let sa = odd::<u8>(&mut sa_mem);
+                let sb = odd::<u8>(&mut sb_mem);
+                assert_eq!(sctor(sa, 1), sa);
+                assert_eq!(sctor(sb, 1), sb);
+                let fp = stdio::tmpfile();
+                assert!(!fp.is_null());
+                init(spec.buffer(sa), fp, 1);
+                ios::set_width(60, stream_ios(sa), 29);
+                ios::basic_setstate_reraise(60, stream_ios(sa), 1, 0);
+
+                assert_eq!(sassign(sb, null()), sb);
+                assert_eq!(sassign(sb, sb), sb);
+                assert_eq!(sassign(sb, sa), sb);
+                assert_eq!(ios_rdbuf_get(stream_ios(sb)), spec.buffer(sb));
+                assert_eq!(ios::width(60, stream_ios(sb)), 29);
+                assert_eq!(ios::rdstate(60, stream_ios(sb)), 1);
+                assert_eq!(read_field::<_, *mut FILE>(spec.buffer(sb), layout(60).file), fp);
+                assert_eq!(read_field::<_, u8>(spec.buffer(sb), layout(60).close), 0);
+
+                sdtor(sb);
+                assert_eq!(read_field::<_, u8>(spec.buffer(sa), layout(60).close), 1);
+                sdtor(sa);
+            }
+        }
+    }
+}

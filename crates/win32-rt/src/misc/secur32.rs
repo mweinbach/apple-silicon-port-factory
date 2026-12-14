@@ -22,6 +22,8 @@
 //! and include/secext.h, Copyright (C) 2004 Mike McCormack (LGPL-2.1-or-later).
 
 mod extended;
+// @exports SecpFreeMemory
+pub use super::sspicli::retail::SecpFreeMemory;
 mod schannel;
 // @exports AddCredentialsA AddCredentialsW AddSecurityPackageA AddSecurityPackageW
 // @exports ChangeAccountPasswordA ChangeAccountPasswordW DeleteSecurityPackageA DeleteSecurityPackageW
@@ -47,11 +49,12 @@ pub use extended::{
     SetCredentialsAttributesW, TranslateNameA, TranslateNameW, VerifySignature,
 };
 mod lsa;
+pub(crate) use lsa::session as guest_logon_session;
 // @exports LsaConnectUntrusted LsaDeregisterLogonProcess LsaRegisterLogonProcess LsaLogonUser
 // @exports LsaLookupAuthenticationPackage LsaCallAuthenticationPackage LsaFreeReturnBuffer
-// @exports LsaEnumerateLogonSessions LsaGetLogonSessionData
+// @exports LsaEnumerateLogonSessions LsaGetLogonSessionData GetSecurityUserInfo
 pub use lsa::{
-    LsaCallAuthenticationPackage, LsaConnectUntrusted, LsaDeregisterLogonProcess,
+    GetSecurityUserInfo, LsaCallAuthenticationPackage, LsaConnectUntrusted, LsaDeregisterLogonProcess,
     LsaEnumerateLogonSessions, LsaFreeReturnBuffer, LsaGetLogonSessionData, LsaLogonUser,
     LsaLookupAuthenticationPackage, LsaRegisterLogonProcess,
 };

@@ -15,7 +15,7 @@ Related docs: [End Goal](END_GOAL.md) · [What's Needed](WHATS_NEEDED.md) ·
 <!-- opsdb:catalog -->
 
 - x86-64 operations — 58 families (57 JIT_ARM64, 1 TRAP_BOUNDARY), 1049 distinct mnemonics, 5995 cataloged vectors.
-- Win32 — 62794 exports across 625 DLLs (58204 real, 629 partial, 3811 stub, 150 failing).
+- Win32 — 62826 exports across 625 DLLs (58149 real, 3084 partial, 1456 stub, 137 failing).
 - Stub inventory — 0 sites across 0 DLLs.
 - A64 emitter — 1196 test words checked against 4743 encoding forms.
 
@@ -28,13 +28,15 @@ provider limitation. Individual API behavior still needs a guest test.
 ### Windows API bindings
 
 The [Wine 12.0-rc2 audit](WINE_BINDINGS.md#local-wine-12-follow-up) covers 594 x64 DLL
-specifications. Of the original 12,040 gaps, 7,910 named and 304 anonymous keys now
-reach providers or forwards. This includes all 263 priority ordinals. Another 3,288
-names and 523 anonymous slots raise the noncontinuable Wine stub exception. These
+specifications. Of the original 12,040 gaps, 9,950 named and 619 anonymous keys now
+reach providers or forwards. This includes all 263 priority ordinals. Another 1,248
+names and 208 anonymous slots raise the noncontinuable Wine stub exception. These
 entries may affect feature detection and cannot be counted as working implementations.
 
-The [exception review](WINE_BINDINGS.md#replacing-exception-paths) moved 743 of
-4,554 keys to providers, including 511 with declared limitations.
+The [exception review](WINE_BINDINGS.md#replacing-exception-paths) moved 3,098 of
+4,554 keys to providers. The [local follow-up](WINE_BINDINGS.md#follow-up-to-ad71abfe4)
+includes guest network policy, Storage COM objects, multimedia sources,
+input, graphics and registry operations.
 
 The default scan leaves only the 15 opt-in `wine-extensions` names unresolved.
 The feature build resolves all 71,805 public names. The new NTDLL routes cover guest
@@ -43,14 +45,14 @@ direct and indirect DXBC compute on the CPU. All 1,475 anonymous slots are occup
 ordinal conflicts were found. See [provider limits](../crates/win32-rt/src/provider_limits.tsv)
 and [behavioral follow-ups](stub-backlog.d/wine12.md) before interpreting coverage.
 
-The ARM64 synthetic PE check covers 625 modules, 75,110 names and 5,459 fixed slots.
-Its 2,134 data exports refer to 991 objects, including 14 fixed data slots. The
+The ARM64 synthetic PE check covered 625 modules, 75,170 names and 5,475 fixed slots.
+Its 2,137 data exports refer to 994 objects, including 15 fixed data slots. The
 [placement code](../crates/port-loader/src/builtin_image/placement.rs) uses a bounded
 16 MiB writable, non-executable reserve. Legacy x86-64 retains a lookup-only fallback
-for unrepresentable RVAs. The [local verification results](WINE_BINDINGS.md#local-verification-on-13-december-2026)
-include all 1,027 default guests, 25 compiler-generated fixtures and the feature-only
-LDAP probe. Both Swift hosts linked. A synthetic x64 environment and feature
-isolation probe passed on the iOS simulator. Physical device execution was outside scope.
+for unrepresentable RVAs. The [local follow-up](WINE_BINDINGS.md#local-verification-on-14-december-2026)
+passed 1,401 guest groups, 25 compiler-generated fixtures and the full exception
+sweep. The [earlier verification](WINE_BINDINGS.md#local-verification-on-13-december-2026)
+also covered the feature-only LDAP probe, Swift host links and simulator smoke test.
 
 ### Diagnostics delivered in #11 and #12
 

@@ -539,6 +539,9 @@ int main(void) {
 
         RECT dev_rc = {0};
         CHECK(NtUserGetPhysicalDeviceRect(dev, &dev_rc) && dev_rc.right > dev_rc.left && dev_rc.bottom > dev_rc.top);
+        GetPhysRectFn get_rect = (void *)GetProcAddress(u, MAKEINTRESOURCEA(2545));
+        RECT via_slot = {0};
+        CHECK(get_rect && get_rect(dev, &via_slot) && !memcmp(&via_slot, &dev_rc, sizeof(RECT)));
 
         ULONG orient = 77u;
         CHECK(NtUserGetPointerDeviceOrientation(dev, &orient) && orient == 0u);
@@ -581,8 +584,7 @@ int main(void) {
     // 8. Verify blocked & withheld syscalls still raise the original Wine stub exception.
     CHECK(!probe_blocked_stub(nt, "NtUserAcquireIAMKey"));
     CHECK(!probe_blocked_stub(nt, "NtUserConsoleControl"));
-    CHECK(!probe_blocked_stub(nt, "NtUserCallHwndLock"));
-    CHECK(!probe_blocked_stub(nt, "NtUserDeferWindowDpiChanges"));
+    CHECK(!probe_blocked_stub(nt, "NtUserDestroyActivationGroup"));
     CHECK(!probe_blocked_stub(nt, "NtUserCreateActivationGroup"));
 
     puts("PASS ntuser_a");

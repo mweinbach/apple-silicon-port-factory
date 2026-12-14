@@ -18,6 +18,9 @@ use crate::strings::{read_ansi_z, read_wide_z, to_wide_z};
 use crate::types::*;
 
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
+mod retail;
+pub use retail::{SQLLoadDataSourcesListBox, SQLLoadDriverListBox, SelectTransDlg};
+// @exports SelectTransDlg SQLLoadDriverListBox SQLLoadDataSourcesListBox
 
 pub static ORDINALS: &[(u16, &str)] = &[
     (2, "SQLInstallDriver"),
@@ -49,6 +52,7 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (28, "SQLSetConfigMode"),
     (29, "SQLInstallTranslatorEx"),
     (101, "ODBCCPlApplet"),
+    (112, "SelectTransDlg"),
     (202, "SQLInstallDriverW"),
     (203, "SQLInstallDriverManagerW"),
     (204, "SQLGetInstalledDriversW"),
@@ -72,6 +76,9 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (225, "SQLWriteFileDSNW"),
     (226, "SQLInstallDriverExW"),
     (229, "SQLInstallTranslatorExW"),
+    (230, "SQLCreateDataSourceExW"),
+    (231, "SQLLoadDriverListBox"),
+    (232, "SQLLoadDataSourcesListBox"),
 ];
 
 // ---------------------------------------------------------------------------
@@ -120,6 +127,38 @@ pub const ODBC_ERROR_WRITING_SYSINFO_FAILED: u32 = 19;
 pub const ODBC_ERROR_REMOVE_DSN_FAILED: u32 = 20;
 pub const ODBC_ERROR_OUT_OF_MEM: u32 = 21;
 pub const ODBC_ERROR_OUTPUT_STRING_TRUNCATED: u32 = 22;
+
+// Microsoft Learn SQLCreateDataSourceExW / ODBC_CREATE_DATASOURCE_INFOW ABI.
+pub const EV_CREATE_ANY_DSN: u32 = 0;
+pub const EV_CREATE_MACHINE_DSN: u32 = 1;
+pub const EV_CREATE_USER_DSN: u32 = 2;
+pub const EV_CREATE_SYSTEM_DSN: u32 = 3;
+pub const EV_CREATE_FILE_DSN: u32 = 4;
+
+pub const DSNC_ATTEMPT_CONN: u32 = 0x0000_0001;
+pub const DSNC_DRIVER_ONLY: u32 = 0x0000_0002;
+
+pub const ODBC_MAX_PATH_DSN: usize = 260 + 1;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+#[allow(non_camel_case_types, non_snake_case)]
+pub struct ODBC_CREATE_DATASOURCE_INFOW {
+    pub dwSize: u32,
+    pub hwndParent: HWND,
+    pub DSNType: u32,
+    pub DSNRestrictType: u32,
+    pub dwCIFlags: u32,
+    pub szDSNName: [u16; ODBC_MAX_PATH_DSN],
+    pub szParentDir: LPWSTR,
+}
+const _: () = assert!(std::mem::size_of::<ODBC_CREATE_DATASOURCE_INFOW>() == 560);
+const _: () = assert!(std::mem::offset_of!(ODBC_CREATE_DATASOURCE_INFOW, hwndParent) == 8);
+const _: () = assert!(std::mem::offset_of!(ODBC_CREATE_DATASOURCE_INFOW, DSNType) == 16);
+const _: () = assert!(std::mem::offset_of!(ODBC_CREATE_DATASOURCE_INFOW, DSNRestrictType) == 20);
+const _: () = assert!(std::mem::offset_of!(ODBC_CREATE_DATASOURCE_INFOW, dwCIFlags) == 24);
+const _: () = assert!(std::mem::offset_of!(ODBC_CREATE_DATASOURCE_INFOW, szDSNName) == 28);
+const _: () = assert!(std::mem::offset_of!(ODBC_CREATE_DATASOURCE_INFOW, szParentDir) == 552);
 
 const MAX_INSTALLER_ERRORS: usize = 8;
 pub const BUILTIN_SQLITE_DRIVER: &str = "SQLite3 ODBC Driver";
@@ -306,6 +345,22 @@ pub(crate) fn lookup_dsn_props(dsn: &str) -> Option<BTreeMap<String, String>> {
     } else {
         Some(props)
     }
+}
+
+/// Lookup `[ODBC]` section properties for a virtual File DSN for `odbc32::SQLDriverConnect*`.
+pub(crate) fn lookup_file_dsn_props(file_dsn: &str) -> Option<BTreeMap<String, String>> {
+    let st = config_state().lock().unwrap_or_else(|e| e.into_inner());
+    let key = norm_ini_name(file_dsn);
+    let fmap = st.ini.get(&key).or_else(|| {
+        if !key.ends_with(".DSN") {
+            st.ini.get(&format!("{key}.DSN"))
+        } else {
+            None
+        }
+    })?;
+    fmap.iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("ODBC"))
+        .map(|(_, v)| v.clone())
 }
 
 fn is_valid_dsn_str(dsn: &str) -> bool {
@@ -1516,6 +1571,255 @@ pub unsafe extern "win64" fn SQLCreateDataSource(_hwnd: HWND, _lpsz_ds: LPCSTR) 
     FALSE
 }
 
+fn dsn_type_mask(kind: u32) -> Option<u8> {
+    const USER: u8 = 0x1;
+    const SYSTEM: u8 = 0x2;
+    const FILE: u8 = 0x4;
+    match kind {
+        EV_CREATE_ANY_DSN => Some(USER | SYSTEM | FILE),
+        EV_CREATE_MACHINE_DSN => Some(USER | SYSTEM),
+        EV_CREATE_USER_DSN => Some(USER),
+        EV_CREATE_SYSTEM_DSN => Some(SYSTEM),
+        EV_CREATE_FILE_DSN => Some(FILE),
+        _ => None,
+    }
+}
+
+fn resolve_create_dsn_kind(dsn_type: u32, restrict_type: u32, config_mode: u16) -> Option<u32> {
+    const USER: u8 = 0x1;
+    const SYSTEM: u8 = 0x2;
+    const FILE: u8 = 0x4;
+    let compat = dsn_type_mask(dsn_type)? & dsn_type_mask(restrict_type)?;
+    if compat == 0 {
+        return None;
+    }
+    if compat == FILE {
+        Some(EV_CREATE_FILE_DSN)
+    } else if compat == SYSTEM {
+        Some(EV_CREATE_SYSTEM_DSN)
+    } else if compat == USER {
+        Some(EV_CREATE_USER_DSN)
+    } else if config_mode == ODBC_SYSTEM_DSN && (compat & SYSTEM) != 0 {
+        Some(EV_CREATE_SYSTEM_DSN)
+    } else {
+        Some(EV_CREATE_USER_DSN)
+    }
+}
+
+fn is_valid_file_dsn_name(name: &str) -> bool {
+    if name.is_empty() || name.ends_with('\\') || name.ends_with('/') {
+        return false;
+    }
+    !name
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '*' | '?' | '<' | '>' | '|' | '"'))
+}
+
+fn is_windows_rooted(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    (bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && matches!(bytes[2], b'\\' | b'/'))
+        || path.starts_with("\\\\")
+        || path.starts_with('/')
+}
+
+fn probe_sqlite_memory_connection() -> bool {
+    unsafe {
+        let mut db: *mut c_void = std::ptr::null_mut();
+        let rc = crate::misc::winsqlite3::sqlite3_open(c":memory:".as_ptr(), &mut db);
+        let ok = rc == crate::misc::winsqlite3::SQLITE_OK && !db.is_null();
+        if !db.is_null() {
+            crate::misc::winsqlite3::sqlite3_close(db);
+        }
+        ok
+    }
+}
+
+// Microsoft Learn SQLCreateDataSourceExW (ordinal #230): local SQLite machine and file DSNs.
+pub unsafe extern "win64" fn SQLCreateDataSourceExW(
+    p_create_ds_info_w: *mut ODBC_CREATE_DATASOURCE_INFOW,
+) -> BOOL {
+    let mut st = config_state().lock().unwrap_or_else(|e| e.into_inner());
+    st.clear_errors();
+    if p_create_ds_info_w.is_null() {
+        st.push_error(ODBC_ERROR_INVALID_PARAM_SEQUENCE, "NULL creation info pointer");
+        return FALSE;
+    }
+    let mut info = std::ptr::read_unaligned(p_create_ds_info_w);
+    if info.dwSize != std::mem::size_of::<ODBC_CREATE_DATASOURCE_INFOW>() as u32 {
+        st.push_error(ODBC_ERROR_INVALID_BUFF_LEN, "Invalid ODBC_CREATE_DATASOURCE_INFOW size");
+        return FALSE;
+    }
+    if (info.dwCIFlags & !(DSNC_ATTEMPT_CONN | DSNC_DRIVER_ONLY)) != 0 {
+        st.push_error(ODBC_ERROR_INVALID_PARAM_SEQUENCE, "Invalid creation flags");
+        return FALSE;
+    }
+    let Some(resolved_kind) =
+        resolve_create_dsn_kind(info.DSNType, info.DSNRestrictType, st.config_mode)
+    else {
+        st.push_error(
+            ODBC_ERROR_INVALID_PARAM_SEQUENCE,
+            "Invalid or incompatible DSN type and restriction",
+        );
+        return FALSE;
+    };
+
+    let name_end = info
+        .szDSNName
+        .iter()
+        .position(|&u| u == 0)
+        .unwrap_or(info.szDSNName.len());
+    let raw_name = String::from_utf16_lossy(&info.szDSNName[..name_end])
+        .trim()
+        .to_string();
+    if raw_name.is_empty() {
+        st.push_error(ODBC_ERROR_INVALID_DSN, "Missing DSN name");
+        return FALSE;
+    }
+
+    let sqlite_installed = st
+        .ini
+        .get("ODBCINST.INI")
+        .and_then(|i| i.get("ODBC Drivers"))
+        .and_then(|d| {
+            d.iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(BUILTIN_SQLITE_DRIVER))
+                .map(|(_, v)| v.eq_ignore_ascii_case("Installed"))
+        })
+        .unwrap_or(false);
+    if !sqlite_installed {
+        st.push_error(
+            ODBC_ERROR_COMPONENT_NOT_FOUND,
+            "SQLite3 ODBC Driver is not installed",
+        );
+        return FALSE;
+    }
+
+    let attempt_conn = (info.dwCIFlags & DSNC_ATTEMPT_CONN) != 0;
+    let driver_only = (info.dwCIFlags & DSNC_DRIVER_ONLY) != 0;
+
+    if resolved_kind == EV_CREATE_FILE_DSN {
+        if !is_valid_file_dsn_name(&raw_name) {
+            st.push_error(ODBC_ERROR_INVALID_PATH, "Invalid File DSN path");
+            return FALSE;
+        }
+        let with_ext = if raw_name.to_ascii_lowercase().ends_with(".dsn") {
+            raw_name
+        } else {
+            format!("{raw_name}.dsn")
+        };
+        let parent = if info.szParentDir.is_null() {
+            String::new()
+        } else {
+            read_wide_z(info.szParentDir, 4096).trim().to_string()
+        };
+        if !parent.is_empty()
+            && parent
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '*' | '?' | '<' | '>' | '|' | '"'))
+        {
+            st.push_error(ODBC_ERROR_INVALID_PATH, "Invalid File DSN parent directory");
+            return FALSE;
+        }
+        let full_path = if !parent.is_empty() && !is_windows_rooted(&with_ext) {
+            let base = parent.trim_end_matches(['\\', '/']);
+            format!("{base}\\{with_ext}")
+        } else {
+            with_ext
+        };
+        let wide_units: Vec<u16> = full_path.encode_utf16().collect();
+        if wide_units.len() >= ODBC_MAX_PATH_DSN {
+            st.push_error(ODBC_ERROR_INVALID_PATH, "File DSN path exceeds _MAX_PATH");
+            return FALSE;
+        }
+        drop(st);
+        if attempt_conn && !probe_sqlite_memory_connection() {
+            let mut st = config_state().lock().unwrap_or_else(|e| e.into_inner());
+            st.push_error(ODBC_ERROR_CREATE_DSN_FAILED, "SQLite connection test failed");
+            return FALSE;
+        }
+        let mut st = config_state().lock().unwrap_or_else(|e| e.into_inner());
+        let file_key = norm_ini_name(&full_path);
+        st.write_profile(
+            file_key.clone(),
+            "ODBC".to_string(),
+            Some("DRIVER".to_string()),
+            Some(BUILTIN_SQLITE_DRIVER.to_string()),
+        );
+        if !driver_only {
+            let has_db = st
+                .ini
+                .get(&file_key)
+                .and_then(|f| f.iter().find(|(k, _)| k.eq_ignore_ascii_case("ODBC")))
+                .map(|(_, s)| {
+                    s.keys()
+                        .any(|k| k.eq_ignore_ascii_case("Database") || k.eq_ignore_ascii_case("DBQ"))
+                })
+                .unwrap_or(false);
+            if !has_db {
+                st.write_profile(
+                    file_key,
+                    "ODBC".to_string(),
+                    Some("Database".to_string()),
+                    Some(":memory:".to_string()),
+                );
+            }
+        }
+        drop(st);
+        info.DSNType = EV_CREATE_FILE_DSN;
+        info.szDSNName.fill(0);
+        info.szDSNName[..wide_units.len()].copy_from_slice(&wide_units);
+        std::ptr::write_unaligned(p_create_ds_info_w, info);
+        return TRUE;
+    }
+
+    if !is_valid_dsn_str(&raw_name) {
+        st.push_error(ODBC_ERROR_INVALID_DSN, "Invalid DSN name");
+        return FALSE;
+    }
+    drop(st);
+    if attempt_conn && !probe_sqlite_memory_connection() {
+        let mut st = config_state().lock().unwrap_or_else(|e| e.into_inner());
+        st.push_error(ODBC_ERROR_CREATE_DSN_FAILED, "SQLite connection test failed");
+        return FALSE;
+    }
+    let mut st = config_state().lock().unwrap_or_else(|e| e.into_inner());
+    st.write_profile(
+        "ODBC.INI".to_string(),
+        "ODBC Data Sources".to_string(),
+        Some(raw_name.clone()),
+        Some(BUILTIN_SQLITE_DRIVER.to_string()),
+    );
+    st.write_profile(
+        "ODBC.INI".to_string(),
+        raw_name.clone(),
+        Some("Driver".to_string()),
+        Some(BUILTIN_SQLITE_DRIVER.to_string()),
+    );
+    if !driver_only {
+        let has_db = st
+            .ini
+            .get("ODBC.INI")
+            .and_then(|f| f.iter().find(|(k, _)| k.eq_ignore_ascii_case(&raw_name)))
+            .map(|(_, s)| {
+                s.keys()
+                    .any(|k| k.eq_ignore_ascii_case("Database") || k.eq_ignore_ascii_case("DBQ"))
+            })
+            .unwrap_or(false);
+        if !has_db {
+            st.write_profile(
+                "ODBC.INI".to_string(),
+                raw_name,
+                Some("Database".to_string()),
+                Some(":memory:".to_string()),
+            );
+        }
+    }
+    drop(st);
+    info.DSNType = resolved_kind;
+    std::ptr::write_unaligned(p_create_ds_info_w, info);
+    TRUE
+}
+
 pub unsafe extern "win64" fn ODBCCPlApplet(
     _hwnd: HWND,
     _msg: u32,
@@ -1733,11 +2037,223 @@ mod tests {
             "SQLValidDSN",
             "SQLGetConfigMode",
             "SQLSetConfigMode",
+            "SQLCreateDataSourceExW",
         ] {
             assert!(
                 crate::lookup("odbccp32.dll", sym).is_some(),
                 "missing odbccp32.dll!{sym}"
             );
+        }
+    }
+
+    #[test]
+    fn create_data_source_ex_w_machine_file_and_blocked_stubs() {
+        struct Restore(OdbcConfigState);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let mut st = config_state().lock().unwrap_or_else(|e| e.into_inner());
+                std::mem::swap(&mut *st, &mut self.0);
+            }
+        }
+        let _guard = {
+            let mut st = config_state().lock().unwrap_or_else(|e| e.into_inner());
+            Restore(std::mem::replace(&mut *st, OdbcConfigState::new()))
+        };
+
+        let ptr = crate::lookup("odbccp32.dll", "SQLCreateDataSourceExW").unwrap();
+        assert_eq!(
+            crate::lookup_ordinal("odbccp32.dll", 230),
+            Some(ptr),
+            "ordinal 230 must bind SQLCreateDataSourceExW"
+        );
+        assert_eq!(ptr, SQLCreateDataSourceExW as *const ());
+        assert!(!crate::is_wine_stub(ptr));
+
+        {
+            let (slot, blocked) = (30u16, "SQLCreateDataSourceEx");
+            let stub_ptr = crate::lookup("odbccp32.dll", blocked).expect(blocked);
+            assert_eq!(crate::lookup_ordinal("odbccp32.dll", slot), Some(stub_ptr));
+            assert!(crate::is_wine_stub(stub_ptr), "{blocked} must remain wine stub");
+        }
+
+        let make_info = |dsn_type: u32, restrict: u32, flags: u32, name: &str, parent: LPWSTR| {
+            let mut info = ODBC_CREATE_DATASOURCE_INFOW {
+                dwSize: std::mem::size_of::<ODBC_CREATE_DATASOURCE_INFOW>() as u32,
+                hwndParent: std::ptr::null_mut(),
+                DSNType: dsn_type,
+                DSNRestrictType: restrict,
+                dwCIFlags: flags,
+                szDSNName: [0u16; ODBC_MAX_PATH_DSN],
+                szParentDir: parent,
+            };
+            let units: Vec<u16> = name.encode_utf16().collect();
+            let n = units.len().min(ODBC_MAX_PATH_DSN - 1);
+            info.szDSNName[..n].copy_from_slice(&units[..n]);
+            info
+        };
+
+        unsafe {
+            let mut err_code = 0u32;
+            // NULL pointer and bad dwSize
+            assert_eq!(SQLCreateDataSourceExW(std::ptr::null_mut()), FALSE);
+            assert_eq!(
+                SQLInstallerError(1, &mut err_code, std::ptr::null_mut(), 0, std::ptr::null_mut()),
+                SQL_SUCCESS_WITH_INFO
+            );
+            assert_eq!(err_code, ODBC_ERROR_INVALID_PARAM_SEQUENCE);
+
+            let mut bad_size = make_info(
+                EV_CREATE_USER_DSN,
+                EV_CREATE_ANY_DSN,
+                0,
+                "BadSizeDsn",
+                std::ptr::null_mut(),
+            );
+            bad_size.dwSize = 128;
+            assert_eq!(SQLCreateDataSourceExW(&mut bad_size), FALSE);
+            assert_eq!(
+                SQLInstallerError(1, &mut err_code, std::ptr::null_mut(), 0, std::ptr::null_mut()),
+                SQL_SUCCESS_WITH_INFO
+            );
+            assert_eq!(err_code, ODBC_ERROR_INVALID_BUFF_LEN);
+
+            // Unknown flag bit & incompatible restriction
+            let mut bad_flags = make_info(
+                EV_CREATE_USER_DSN,
+                EV_CREATE_ANY_DSN,
+                0x4,
+                "BadFlagsDsn",
+                std::ptr::null_mut(),
+            );
+            assert_eq!(SQLCreateDataSourceExW(&mut bad_flags), FALSE);
+            assert_eq!(
+                SQLInstallerError(1, &mut err_code, std::ptr::null_mut(), 0, std::ptr::null_mut()),
+                SQL_SUCCESS_WITH_INFO
+            );
+            assert_eq!(err_code, ODBC_ERROR_INVALID_PARAM_SEQUENCE);
+
+            let mut conflict = make_info(
+                EV_CREATE_SYSTEM_DSN,
+                EV_CREATE_USER_DSN,
+                0,
+                "ConflictDsn",
+                std::ptr::null_mut(),
+            );
+            assert_eq!(SQLCreateDataSourceExW(&mut conflict), FALSE);
+
+            let mut invalid_name = make_info(
+                EV_CREATE_USER_DSN,
+                EV_CREATE_ANY_DSN,
+                0,
+                "Bad[Dsn]",
+                std::ptr::null_mut(),
+            );
+            assert_eq!(SQLCreateDataSourceExW(&mut invalid_name), FALSE);
+            assert_eq!(
+                SQLInstallerError(1, &mut err_code, std::ptr::null_mut(), 0, std::ptr::null_mut()),
+                SQL_SUCCESS_WITH_INFO
+            );
+            assert_eq!(err_code, ODBC_ERROR_INVALID_DSN);
+
+            // Unaligned struct write for User DSN with DSNC_ATTEMPT_CONN
+            let mut raw = vec![0x5Au8; std::mem::size_of::<ODBC_CREATE_DATASOURCE_INFOW>() + 2];
+            let unaligned_ptr = raw.as_mut_ptr().add(1).cast::<ODBC_CREATE_DATASOURCE_INFOW>();
+            let user_info = make_info(
+                EV_CREATE_ANY_DSN,
+                EV_CREATE_MACHINE_DSN,
+                DSNC_ATTEMPT_CONN,
+                "ExUserDsn",
+                std::ptr::null_mut(),
+            );
+            std::ptr::write_unaligned(unaligned_ptr, user_info);
+            assert_eq!(SQLCreateDataSourceExW(unaligned_ptr), TRUE);
+            assert_eq!(raw[0], 0x5A);
+            assert_eq!(*raw.last().unwrap(), 0x5A);
+            let out_user = std::ptr::read_unaligned(unaligned_ptr);
+            assert_eq!(out_user.DSNType, EV_CREATE_USER_DSN);
+            let props = lookup_dsn_props("ExUserDsn").unwrap();
+            assert_eq!(props.get("Driver").map(String::as_str), Some(BUILTIN_SQLITE_DRIVER));
+            assert_eq!(props.get("Database").map(String::as_str), Some(":memory:"));
+
+            // System DSN mode with DSNC_DRIVER_ONLY
+            assert_eq!(SQLSetConfigMode(ODBC_SYSTEM_DSN), TRUE);
+            let mut sys_info = make_info(
+                EV_CREATE_ANY_DSN,
+                EV_CREATE_MACHINE_DSN,
+                DSNC_DRIVER_ONLY,
+                "ExSysDsn",
+                std::ptr::null_mut(),
+            );
+            assert_eq!(SQLCreateDataSourceExW(&mut sys_info), TRUE);
+            assert_eq!(sys_info.DSNType, EV_CREATE_SYSTEM_DSN);
+            let sys_props = lookup_dsn_props("ExSysDsn").unwrap();
+            assert_eq!(sys_props.get("Driver").map(String::as_str), Some(BUILTIN_SQLITE_DRIVER));
+            assert!(!sys_props.contains_key("Database"));
+            assert_eq!(SQLSetConfigMode(ODBC_BOTH_DSN), TRUE);
+
+            // File DSN with parent directory qualification and SQLReadFileDSNW roundtrip
+            let mut parent = to_wide_z("C:\\OdbcFiles\\");
+            let mut file_info = make_info(
+                EV_CREATE_FILE_DSN,
+                EV_CREATE_ANY_DSN,
+                DSNC_ATTEMPT_CONN,
+                "local_sqlite",
+                parent.as_mut_ptr(),
+            );
+            assert_eq!(SQLCreateDataSourceExW(&mut file_info), TRUE);
+            assert_eq!(file_info.DSNType, EV_CREATE_FILE_DSN);
+            let qualified = read_wide_z(file_info.szDSNName.as_ptr(), ODBC_MAX_PATH_DSN);
+            assert_eq!(qualified, "C:\\OdbcFiles\\local_sqlite.dsn");
+            let fprops = lookup_file_dsn_props(&qualified).unwrap();
+            assert_eq!(fprops.get("DRIVER").map(String::as_str), Some(BUILTIN_SQLITE_DRIVER));
+            assert_eq!(fprops.get("Database").map(String::as_str), Some(":memory:"));
+
+            let mut out_drv = [0u16; 64];
+            let mut out_len = 0u16;
+            assert_eq!(
+                SQLReadFileDSNW(
+                    file_info.szDSNName.as_ptr(),
+                    to_wide_z("ODBC").as_ptr(),
+                    to_wide_z("DRIVER").as_ptr(),
+                    out_drv.as_mut_ptr(),
+                    64,
+                    &mut out_len,
+                ),
+                TRUE
+            );
+            assert_eq!(read_wide_z(out_drv.as_ptr(), 64), BUILTIN_SQLITE_DRIVER);
+
+            // Invalid file DSN character -> ODBC_ERROR_INVALID_PATH
+            let mut bad_file = make_info(
+                EV_CREATE_FILE_DSN,
+                EV_CREATE_FILE_DSN,
+                0,
+                "bad*file",
+                std::ptr::null_mut(),
+            );
+            assert_eq!(SQLCreateDataSourceExW(&mut bad_file), FALSE);
+            assert_eq!(
+                SQLInstallerError(1, &mut err_code, std::ptr::null_mut(), 0, std::ptr::null_mut()),
+                SQL_SUCCESS_WITH_INFO
+            );
+            assert_eq!(err_code, ODBC_ERROR_INVALID_PATH);
+
+            // Missing SQLite driver -> ODBC_ERROR_COMPONENT_NOT_FOUND
+            let mut usage = 0u32;
+            assert_eq!(SQLRemoveDriverW(to_wide_z(BUILTIN_SQLITE_DRIVER).as_ptr(), FALSE, &mut usage), TRUE);
+            let mut missing_drv = make_info(
+                EV_CREATE_USER_DSN,
+                EV_CREATE_ANY_DSN,
+                0,
+                "NoDriverDsn",
+                std::ptr::null_mut(),
+            );
+            assert_eq!(SQLCreateDataSourceExW(&mut missing_drv), FALSE);
+            assert_eq!(
+                SQLInstallerError(1, &mut err_code, std::ptr::null_mut(), 0, std::ptr::null_mut()),
+                SQL_SUCCESS_WITH_INFO
+            );
+            assert_eq!(err_code, ODBC_ERROR_COMPONENT_NOT_FOUND);
         }
     }
 }

@@ -132,6 +132,37 @@ pub unsafe extern "win64" fn GetTextFaceA(hdc: usize, count: i32, name: *mut u8)
     n as i32
 }
 
+fn font_xform_scales(hdc: usize) -> (f64, f64) {
+    match super::dc_ext::font_xform(hdc) {
+        Some((ex, ey)) => (f64::from(ex), f64::from(ey)),
+        None => (1.0, 1.0),
+    }
+}
+
+fn scale_advance(width: f64, scale: f64) -> f64 {
+    if scale == 1.0 {
+        return width;
+    }
+    let scaled = width * scale;
+    if scaled.is_finite() {
+        scaled.clamp(0.0, i32::MAX as f64)
+    } else {
+        0.0
+    }
+}
+
+fn scale_extent_height(height: i32, scale_y: f64) -> i32 {
+    if scale_y == 1.0 || height <= 0 {
+        return height;
+    }
+    let scaled = (height as f64 * scale_y).round();
+    if scaled.is_finite() {
+        (scaled as i64).clamp(1, i32::MAX as i64) as i32
+    } else {
+        height
+    }
+}
+
 unsafe fn char_widths(
     hdc: usize,
     first: u32,
@@ -161,7 +192,8 @@ unsafe fn char_widths(
     let list = codes
         .as_ref()
         .map_or(std::ptr::null(), |units| units.as_ptr());
-    write_char_widths(&font, first, last - first + 1, list, floats, out)
+    let (scale_x, _) = font_xform_scales(hdc);
+    write_char_widths(&font, first, last - first + 1, list, floats, scale_x, out)
 }
 
 unsafe fn write_char_widths(
@@ -170,9 +202,11 @@ unsafe fn write_char_widths(
     count: u32,
     chars: *const u16,
     floats: bool,
+    scale_x: f64,
     out: *mut i32,
 ) -> BOOL {
     font_extensions::for_advances(font, first, count, chars, false, |i, _, width| {
+        let width = scale_advance(width, scale_x);
         out.add(i).write_unaligned(if floats {
             (width as f32).to_bits() as i32
         } else {
@@ -194,7 +228,8 @@ pub(in crate::misc) unsafe fn character_list_widths(
     let Some((font, _)) = selected_font(hdc) else {
         return FALSE;
     };
-    write_char_widths(&font, 0, count, chars, floats, widths)
+    let (scale_x, _) = font_xform_scales(hdc);
+    write_char_widths(&font, 0, count, chars, floats, scale_x, widths)
 }
 
 pub unsafe extern "win64" fn GetCharWidth32W(
@@ -387,16 +422,24 @@ struct TextPositions {
     height: i32,
     extra: i32,
     spacing: BreakSpacing,
+    scale_x: f64,
     width: i32,
 }
 
 impl TextPositions {
-    fn new(font: &FontData, extra: i32, spacing: BreakSpacing) -> Option<Self> {
+    fn new(
+        font: &FontData,
+        extra: i32,
+        spacing: BreakSpacing,
+        scale_x: f64,
+        scale_y: f64,
+    ) -> Option<Self> {
         Some(Self {
             face: font_extensions::MeasuringFont::new(font)?,
-            height: font_height(font),
+            height: scale_extent_height(font_height(font), scale_y),
             extra,
             spacing,
+            scale_x,
             width: 0,
         })
     }
@@ -425,9 +468,10 @@ impl TextPositions {
                 } else {
                     1
                 };
+                let advance = scale_advance(advances[index][0], self.scale_x).round() as i32;
                 self.width = self
                     .width
-                    .saturating_add(advances[index][0].round() as i32)
+                    .saturating_add(advance)
                     .saturating_add(self.extra);
                 if ch == 32 {
                     self.width = self.width.saturating_add(self.spacing.advance());
@@ -480,7 +524,8 @@ unsafe fn extent(
         }
         cursor = end;
     };
-    let Some(mut measured) = TextPositions::new(&font, extra, spacing) else {
+    let (scale_x, scale_y) = font_xform_scales(hdc);
+    let Some(mut measured) = TextPositions::new(&font, extra, spacing, scale_x, scale_y) else {
         return FALSE;
     };
     match text {
@@ -847,7 +892,8 @@ pub unsafe extern "win64" fn ExtTextOutW(
             });
         }
     } else {
-        let Some(mut measured) = TextPositions::new(&font, dc.char_extra, spacing) else {
+        let (scale_x, scale_y) = font_xform_scales(hdc);
+        let Some(mut measured) = TextPositions::new(&font, dc.char_extra, spacing, scale_x, scale_y) else {
             return FALSE;
         };
         measured.append(text.chars(), |_, x| positions.push(POINT { x, y: 0 }));
@@ -1195,6 +1241,7 @@ unsafe fn for_glyph_advances(
     first: u32,
     glyphs: *const u16,
     count: usize,
+    scale_x: f64,
     mut emit: impl FnMut(usize, u16, i32),
 ) -> bool {
     font_extensions::for_advances(
@@ -1203,7 +1250,7 @@ unsafe fn for_glyph_advances(
         count as u32,
         glyphs,
         true,
-        |i, glyph, width| emit(i, glyph, width.round() as i32),
+        |i, glyph, width| emit(i, glyph, scale_advance(width, scale_x).round() as i32),
     )
 }
 
@@ -1228,7 +1275,8 @@ pub unsafe extern "win64" fn GetCharWidthI(
     let Some((font, _)) = selected_font(hdc) else {
         return FALSE;
     };
-    for_glyph_advances(&font, first, glyphs, count as usize, |i, _, v| {
+    let (scale_x, _) = font_xform_scales(hdc);
+    for_glyph_advances(&font, first, glyphs, count as usize, scale_x, |i, _, v| {
         widths.add(i).write_unaligned(v)
     }) as BOOL
 }
@@ -1248,10 +1296,11 @@ pub unsafe extern "win64" fn GetTextExtentExPointI(
     let Some((font, extra, spacing)) = selected_layout(hdc) else {
         return FALSE;
     };
+    let (scale_x, scale_y) = font_xform_scales(hdc);
     let (mut x, mut nfit) = (0i32, 0);
     let mut spacing = spacing;
     let space = spacing.break_glyph(&font);
-    if !for_glyph_advances(&font, 0, glyphs, count as usize, |i, glyph, v| {
+    if !for_glyph_advances(&font, 0, glyphs, count as usize, scale_x, |i, glyph, v| {
         x = x.saturating_add(v).saturating_add(extra);
         if Some(glyph) == space {
             x = x.saturating_add(spacing.advance());
@@ -1270,7 +1319,7 @@ pub unsafe extern "win64" fn GetTextExtentExPointI(
     }
     size.write_unaligned(SIZE {
         cx: x,
-        cy: font_height(&font),
+        cy: scale_extent_height(font_height(&font), scale_y),
     });
     TRUE
 }

@@ -656,7 +656,9 @@ unsafe fn file_operation(path: LPCWSTR, op: FileOperation) -> BOOL {
         return FALSE;
     }
     let saved = last_error();
-    super::SHChangeNotify(event, SHCNF_PATHW, ptr.cast(), null());
+    if !create || !crate::misc::shcore::IsNotifySuspended() {
+        super::SHChangeNotify(event, SHCNF_PATHW, ptr.cast(), null());
+    }
     set_last_error(saved);
     TRUE
 }

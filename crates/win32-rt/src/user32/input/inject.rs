@@ -204,12 +204,14 @@ pub(crate) fn keyboard(vk: u16, scan: u16, flags: u32, time: u32, extra: usize) 
     crate::misc::gameinput::on_keyboard_changed();
     if !unicode {
         raw_keyboard_extra(&key, down, code, extra as u32);
-        if down && !raw_nohotkeys_active() {
+        if down && !raw_nohotkeys_active() && !ext::keyboard_intercept_active(msg.hwnd) {
             let mods = (async_down(VK_MENU) as u32)
                 | ((async_down(VK_CONTROL) as u32) << 1)
                 | ((async_down(VK_SHIFT) as u32) << 2)
                 | (((async_down(0x5b) || async_down(0x5c)) as u32) << 3);
-            if misc::try_dispatch_hotkey(mods, key.vk as u32, was_down) {
+            if misc::try_dispatch_hotkey(mods, key.vk as u32, was_down)
+                || ext::try_dispatch_shell_hotkey(mods, key.vk as u32, was_down)
+            {
                 return true;
             }
         }
@@ -433,6 +435,65 @@ pub(crate) unsafe fn send_input(count: u32, inputs: *const u8, size: i32) -> u32
         }
     }
     count
+}
+
+/// Posts a synthesized mouse message (`WM_LBUTTONDOWN`, `WM_LBUTTONUP`, or
+/// `WM_MOUSEMOVE`) promoted from an active pointer contact (`NtUserPromotePointer`)
+/// with the Windows `MI_WP_SIGNATURE` extra-info tag (`0xFF515700 | pen/touch | id`).
+pub(crate) fn post_promoted_pointer_mouse(
+    target: usize,
+    pointer_flags: u32,
+    kind: u32,
+    screen_pt: POINT,
+    pointer_id: u32,
+) -> BOOL {
+    const POINTER_FLAG_INCONTACT: u32 = 0x0000_0004;
+    const POINTER_FLAG_DOWN: u32 = 0x0001_0000;
+    const POINTER_FLAG_UP: u32 = 0x0004_0000;
+    const PT_TOUCH: u32 = 2;
+    const MI_WP_SIGNATURE: usize = 0xFF51_5700;
+    const MK_LBUTTON: usize = 0x0001;
+
+    if target == 0 || !window::exists(target) {
+        set_error(e::INVALID_WINDOW_HANDLE);
+        return FALSE;
+    }
+    let local = client_of(target, screen_pt).unwrap_or(screen_pt);
+    let (code, button_mask) = if pointer_flags & POINTER_FLAG_DOWN != 0 {
+        (wm::LBUTTONDOWN, MK_LBUTTON)
+    } else if pointer_flags & POINTER_FLAG_UP != 0 {
+        (wm::LBUTTONUP, 0)
+    } else {
+        (
+            wm::MOUSEMOVE,
+            if pointer_flags & POINTER_FLAG_INCONTACT != 0 {
+                MK_LBUTTON
+            } else {
+                0
+            },
+        )
+    };
+    let touch_bit = if kind == PT_TOUCH { 0x80usize } else { 0 };
+    let extra = MI_WP_SIGNATURE | touch_bit | ((pointer_id as usize) & 0x7F);
+    let time = tick_ms();
+    record_last_input(time);
+    let msg = MSG {
+        hwnd: target,
+        message: code,
+        wparam: button_mask | mk_state(),
+        lparam: make_long(local.x, local.y),
+        time,
+        pt: screen_pt,
+        l_private: 0,
+    };
+    let injected = Injected {
+        extra,
+        no_coalesce: true,
+        vk: 0,
+        scan: 0,
+    };
+    injected.post(msg, Vec::new());
+    TRUE
 }
 
 #[cfg(test)]

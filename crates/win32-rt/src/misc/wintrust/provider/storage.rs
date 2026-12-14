@@ -190,7 +190,7 @@ unsafe fn append(
     replace(data, base, count_offset, offset, kind, stride, &bytes)
 }
 
-pub(super) unsafe fn add_store(data: Guest, store: Guest) -> Result<()> {
+pub(in crate::misc::wintrust) unsafe fn add_store(data: Guest, store: Guest) -> Result<()> {
     provider(data)?;
     let mut size = 0;
     if crypt32::CertGetStoreProperty(store.ptr(), 14, null_mut(), &mut size) == 0 {

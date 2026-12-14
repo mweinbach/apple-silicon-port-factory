@@ -16,14 +16,24 @@ use crate::dxgi::adapter::{REVISION_APPLE, SUBSYS_APPLE, UMD_DRIVER_VERSION, VEN
 use crate::misc::d3d9;
 use crate::types::*;
 use crate::user32::RECT;
+use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[];
+mod retail51;
+pub use retail51::{DDInternalLock, DDInternalUnlock, DSoundHelp};
+// @exports DDInternalLock DDInternalUnlock DSoundHelp
 
 mod vidmem;
+mod vid175;
+pub use vid175::{VidMemAmountFree, VidMemFini, VidMemInit, VidMemLargestFree};
+// @exports VidMemAmountFree VidMemFini VidMemInit VidMemLargestFree
+mod mip115;
+pub use mip115::{GetNextMipMap, InternalLock, InternalUnlock, LateAllocateSurfaceMem};
+// @exports GetNextMipMap InternalLock InternalUnlock LateAllocateSurfaceMem
 pub use vidmem::{
     DDHAL32_VidMemAlloc, DDHAL32_VidMemFree, HeapVidMemAllocAligned, VidMemAlloc, VidMemFree,
 };
@@ -560,6 +570,7 @@ fn palette_vtbl() -> *const usize {
 
 struct DDrawSurface {
     ddraw: PDDraw,
+    self_addr: AtomicUsize,
     desc: Mutex<DDSURFACEDESC2>,
     pixels: Mutex<Vec<u8>>,
     attached: Mutex<Vec<*mut c_void>>,
@@ -577,6 +588,12 @@ unsafe impl Sync for DDrawSurface {}
 
 impl Drop for DDrawSurface {
     fn drop(&mut self) {
+        let addr = self.self_addr.swap(0, Ordering::AcqRel);
+        if addr != 0 {
+            if let Some(id) = unregister_live_surface(addr) {
+                notify_surface_retired(id);
+            }
+        }
         let attached = {
             let mut g = self.attached.lock().unwrap_or_else(|e| e.into_inner());
             std::mem::take(&mut *g)
@@ -607,6 +624,188 @@ impl Drop for DDrawSurface {
 }
 type PSurface = *mut ComObj<DDrawSurface>;
 
+static NEXT_SURFACE_ID: AtomicU64 = AtomicU64::new(1);
+static SURFACE_RETIRE_HOOK: OnceLock<fn(u64)> = OnceLock::new();
+
+fn live_surfaces() -> &'static Mutex<HashMap<usize, u64>> {
+    static REG: OnceLock<Mutex<HashMap<usize, u64>>> = OnceLock::new();
+    REG.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+#[allow(dead_code)]
+fn register_surface_retire_hook(hook: fn(u64)) {
+    if SURFACE_RETIRE_HOOK.get().is_none() {
+        let _ = SURFACE_RETIRE_HOOK.set(hook);
+    }
+}
+
+fn register_live_surface(surf: PSurface) {
+    let addr = surf as usize;
+    let id = NEXT_SURFACE_ID.fetch_add(1, Ordering::Relaxed);
+    unsafe {
+        (*surf).inner.self_addr.store(addr, Ordering::Release);
+    }
+    live_surfaces()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(addr, id);
+}
+
+fn unregister_live_surface(addr: usize) -> Option<u64> {
+    live_surfaces()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&addr)
+}
+
+fn notify_surface_retired(id: u64) {
+    if let Some(&hook) = SURFACE_RETIRE_HOOK.get() {
+        hook(id);
+    }
+}
+
+/// RAII pin for a privately registered, live runtime `ComObj<DDrawSurface>`.
+///
+/// Holds a COM reference acquired via a non-resurrecting atomic increment while
+/// the live-surface registry lock prevents retirement, and releases it outside
+/// all locks on drop.
+#[allow(dead_code)]
+struct PinnedSurface {
+    ptr: PSurface,
+    id: u64,
+}
+
+#[allow(dead_code)]
+impl PinnedSurface {
+    #[inline]
+    fn id(&self) -> u64 {
+        self.id
+    }
+
+    #[inline]
+    fn as_ref(&self) -> &ComObj<DDrawSurface> {
+        // SAFETY: `self.ptr` was verified in `live_surfaces()` and pinned with a
+        // non-resurrecting COM reference (`refs >= 1`) held until `Drop`.
+        unsafe { &*self.ptr }
+    }
+}
+
+impl Drop for PinnedSurface {
+    fn drop(&mut self) {
+        // SAFETY: Releases the COM reference acquired in `lookup_live_surface`
+        // outside all registry and surface locks.
+        unsafe {
+            release_live_surface(self.ptr);
+        }
+    }
+}
+
+/// Classification of an opaque pointer against the private live runtime
+/// `DDrawSurface` allocation registry.
+#[allow(dead_code)]
+enum LiveSurfaceLookup {
+    /// Privately registered live `ComObj<DDrawSurface>`, pinned via a
+    /// non-resurrecting COM reference.
+    Live(PinnedSurface),
+    /// Not a live registered allocation (or already retiring with `refs == 0`),
+    /// yet its header carries `surface_vtbl()` (forged or retired runtime header).
+    /// Callers must reject immediately without falling back to `DDRAWI_*` DDI paths.
+    ForgedOrRetired,
+    /// Neither a live registered runtime surface nor a `surface_vtbl()` header.
+    NotRuntime,
+}
+
+#[allow(dead_code)]
+unsafe fn lookup_live_surface(ptr: *mut c_void) -> LiveSurfaceLookup {
+    if ptr.is_null() {
+        return LiveSurfaceLookup::NotRuntime;
+    }
+    let addr = ptr as usize;
+
+    let found = {
+        let reg = live_surfaces().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&id) = reg.get(&addr) {
+            let surf_ptr = addr as PSurface;
+            let pinned = (*surf_ptr)
+                .refs
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |r| {
+                    if r > 0 {
+                        r.checked_add(1)
+                    } else {
+                        None
+                    }
+                })
+                .is_ok();
+            Some(if pinned {
+                LiveSurfaceLookup::Live(PinnedSurface { ptr: surf_ptr, id })
+            } else {
+                LiveSurfaceLookup::ForgedOrRetired
+            })
+        } else {
+            None
+        }
+    };
+    if let Some(res) = found {
+        return res;
+    }
+
+    if crate::kernel32::memory::guest_io_accessible(addr, std::mem::size_of::<usize>(), false) {
+        let vt = std::ptr::read_unaligned(ptr.cast::<*const usize>());
+        if vt == surface_vtbl() {
+            return LiveSurfaceLookup::ForgedOrRetired;
+        }
+    }
+
+    LiveSurfaceLookup::NotRuntime
+}
+
+unsafe fn release_live_surface(this: PSurface) -> u32 {
+    if this.is_null() {
+        return 0;
+    }
+    let prev = match (*this)
+        .refs
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |r| {
+            (r > 0).then_some(r - 1)
+        }) {
+        Ok(prev) => prev,
+        Err(_) => return 0,
+    };
+    if prev > 1 {
+        return prev - 1;
+    }
+    // Unregister BEFORE taking exclusive `Box::from_raw` ownership so any
+    // concurrent `lookup_live_surface` finishes inspecting `refs` first.
+    let retired_id = unregister_live_surface(this as usize);
+    (*this).inner.self_addr.store(0, Ordering::Release);
+    if let Some(id) = retired_id {
+        notify_surface_retired(id);
+    }
+    drop(Box::from_raw(this));
+    0
+}
+
+unsafe extern "win64" fn dds_add_ref(this: PSurface) -> u32 {
+    if this.is_null() {
+        return 0;
+    }
+    (*this)
+        .refs
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |r| {
+            if r > 0 {
+                r.checked_add(1)
+            } else {
+                None
+            }
+        })
+        .map(|prev| prev + 1)
+        .unwrap_or(0)
+}
+
+unsafe extern "win64" fn dds_release(this: PSurface) -> u32 {
+    release_live_surface(this)
+}
+
 unsafe fn new_dd_surface(ddraw: PDDraw, mut desc: DDSURFACEDESC2) -> PSurface {
     let mode = d3d9::current_display_mode(0);
     if desc.width == 0 {
@@ -629,6 +828,7 @@ unsafe fn new_dd_surface(ddraw: PDDraw, mut desc: DDSURFACEDESC2) -> PSurface {
         surface_vtbl(),
         DDrawSurface {
             ddraw,
+            self_addr: AtomicUsize::new(0),
             desc: Mutex::new(desc),
             pixels: Mutex::new(vec![0u8; total]),
             attached: Mutex::new(Vec::new()),
@@ -642,6 +842,7 @@ unsafe fn new_dd_surface(ddraw: PDDraw, mut desc: DDSURFACEDESC2) -> PSurface {
             private: Mutex::new(PrivateData::default()),
         },
     );
+    register_live_surface(surf);
 
     // If DDSCAPS_COMPLEX + DDSCAPS_FLIP + backbuffer count > 0, attach backbuffer surface(s)
     if (desc.dds_caps.caps & (DDSCAPS_COMPLEX | DDSCAPS_FLIP)) == (DDSCAPS_COMPLEX | DDSCAPS_FLIP)
@@ -1056,8 +1257,8 @@ fn surface_vtbl() -> *const usize {
     static VTBL: OnceLock<[usize; 49]> = OnceLock::new();
     register_vtable_once(&VTBL, || [
         dds_qi as *const () as usize,                 // 0
-        com_add_ref::<DDrawSurface> as *const () as usize, // 1
-        com_release::<DDrawSurface> as *const () as usize, // 2
+        dds_add_ref as *const () as usize,            // 1
+        dds_release as *const () as usize,            // 2
         dds_add_attached as *const () as usize,       // 3
         dds_add_overlay_dirty as *const () as usize,  // 4
         dds_blt as *const () as usize,                // 5

@@ -11,6 +11,22 @@ const TT_KEY: u32 = 0x40;
 const TT_DESCENDING: u32 = 0x80;
 
 impl EsentState {
+    pub(super) fn temporary_count(&self, instance: JET_INSTANCE) -> usize {
+        self.sessions
+            .values()
+            .filter(|s| s.instance_id == instance)
+            .map(|s| s.temporary.len())
+            .sum()
+    }
+
+    pub(super) fn temporary_limit(&self, instance: JET_INSTANCE) -> Option<usize> {
+        self.instances[&instance]
+            .params_num
+            .get(&JET_paramMaxTemporaryTables)
+            .or_else(|| self.global_params_num.get(&JET_paramMaxTemporaryTables))
+            .copied()
+    }
+
     pub(super) fn release_temporary(&mut self, sid: usize) {
         let cursors = &self.cursors;
         if let Some(s) = self.sessions.get_mut(&sid) {
@@ -26,18 +42,8 @@ impl EsentState {
         read_only: bool,
     ) -> Result<usize, i32> {
         let s = self.session(sid)?;
-        let limit = self.instances[&s.instance_id]
-            .params_num
-            .get(&10)
-            .or_else(|| self.global_params_num.get(&10));
-        if let Some(&max) = limit {
-            let current: usize = self
-                .sessions
-                .values()
-                .filter(|x| x.instance_id == s.instance_id)
-                .map(|x| x.temporary.len())
-                .sum();
-            if current >= max {
+        if let Some(max) = self.temporary_limit(s.instance_id) {
+            if self.temporary_count(s.instance_id) >= max {
                 return Err(TOO_MANY_SORTS);
             }
         }

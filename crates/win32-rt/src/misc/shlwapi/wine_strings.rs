@@ -1289,7 +1289,7 @@ pub(super) unsafe extern "win64" fn SHGetWebFolderFilePathA(
 // Wine's .spec assigns GetUIVersion to #542, despite an older C comment.
 // This runtime binds the builtin shell32 directly. Query its DLLVERSIONINFO
 // instead of loading a second copy or guessing the shell's version.
-pub(super) unsafe extern "win64" fn GetUIVersion() -> u32 {
+pub(in crate::misc) unsafe extern "win64" fn GetUIVersion() -> u32 {
     let mut version = [20u32, 0, 0, 0, 0];
     if crate::misc::shell32::DllGetVersion(version.as_mut_ptr().cast()) == S_OK && version[1] != 0 {
         version[1]

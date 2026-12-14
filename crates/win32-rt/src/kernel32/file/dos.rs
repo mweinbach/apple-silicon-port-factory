@@ -115,6 +115,24 @@ pub(super) fn folders() -> Vec<String> {
         .collect()
 }
 
+pub(super) struct LinkSnapshot {
+    pub(super) name: String,
+    pub(super) nt: String,
+    pub(super) volume: bool,
+}
+
+pub(super) fn snapshot_links() -> Vec<LinkSnapshot> {
+    defer_lock(&LINKS)
+        .values()
+        .filter_map(|m| m.last())
+        .map(|link| LinkSnapshot {
+            name: link.name.clone(),
+            nt: link.nt.clone(),
+            volume: link.volume,
+        })
+        .collect()
+}
+
 unsafe fn read(p: *const u8, wide: bool) -> Result<String, u32> {
     String::from_utf16(&guest::text(p, wide, 32768)?).map_err(|_| err::ERROR_NO_UNICODE_TRANSLATION)
 }
@@ -388,12 +406,17 @@ unsafe fn set_mount(p: *const u8, volume_name: *const u8, wide: bool) -> BOOL {
                 return Err(err::ERROR_DIR_NOT_EMPTY);
             }
         }
+        let folder = (name.len() > 2).then(|| format!("{name}\\"));
         insert(Link {
             name,
             target: r"C:\".to_owned(),
             nt: path::dos_device_target('C'),
             volume: true,
-        })
+        })?;
+        if let Some(dir) = folder {
+            super::mountmgr::notify_folder_mount(&dir, volume::ROOT, true);
+        }
+        Ok(())
     })())
 }
 
@@ -403,11 +426,22 @@ pub unsafe extern "win64" fn SetVolumeMountPointW(name: *const u16, volume: *con
 pub unsafe extern "win64" fn SetVolumeMountPointA(name: *const u8, volume: *const u8) -> BOOL {
     set_mount(name, volume, false)
 }
+unsafe fn delete_mount(p: *const u8, wide: bool) -> BOOL {
+    status((|| {
+        let name = mount_path(p, wide)?;
+        let folder = (name.len() > 2).then(|| format!("{name}\\"));
+        remove(&name, true, "", false)?;
+        if let Some(dir) = folder {
+            super::mountmgr::notify_folder_mount(&dir, volume::ROOT, false);
+        }
+        Ok(())
+    })())
+}
 pub unsafe extern "win64" fn DeleteVolumeMountPointW(name: *const u16) -> BOOL {
-    status(mount_path(name.cast(), true).and_then(|path| remove(&path, true, "", false)))
+    delete_mount(name.cast(), true)
 }
 pub unsafe extern "win64" fn DeleteVolumeMountPointA(name: *const u8) -> BOOL {
-    status(mount_path(name, false).and_then(|path| remove(&path, true, "", false)))
+    delete_mount(name, false)
 }
 
 struct Search(Mutex<std::vec::IntoIter<String>>);

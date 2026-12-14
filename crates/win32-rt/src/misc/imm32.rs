@@ -13,13 +13,16 @@
 use crate::kernel32::memory;
 use crate::types::*;
 use crate::user32::{message, window, POINT};
-use std::cell::{Cell, UnsafeCell};
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::ptr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 mod legacy;
+mod client115;
+pub use client115::{ImmLockClientImc, ImmUnlockClientImc, ImmLockImeDpi, ImmUnlockImeDpi};
+// @exports ImmLockClientImc ImmUnlockClientImc ImmLockImeDpi ImmUnlockImeDpi
 // @exports CtfImmHideToolbarWnd CtfImmRestoreToolbarWnd CtfImmIsCiceroEnabled CtfImmIsCiceroStartedInThread
 // @exports CtfImmIsTextFrameServiceDisabled ImmDisableLegacyIME ImmDisableTextFrameService
 // @exports __wine_ime_wnd_proc GetKeyboardLayoutCP
@@ -30,6 +33,9 @@ pub use legacy::{
 };
 
 mod ctf;
+mod retail;
+// @exports CtfImmGetIMEFileName
+pub use retail::CtfImmGetIMEFileName;
 // @exports CtfImmCoUninitialize CtfImmDispatchDefImeMessage CtfImmEnterCoInitCountSkipMode
 // @exports CtfImmGenerateMessage CtfImmGetGuidAtom CtfImmIsGuidMapEnable
 // @exports CtfImmLastEnabledWndDestroy CtfImmLeaveCoInitCountSkipMode
@@ -39,6 +45,14 @@ pub use ctf::{
     CtfImmGenerateMessage, CtfImmGetGuidAtom, CtfImmIsGuidMapEnable,
     CtfImmLastEnabledWndDestroy, CtfImmLeaveCoInitCountSkipMode, CtfImmSetAppCompatFlags,
     CtfImmSetCiceroStartInThread, CtfImmTIMActivate,
+};
+
+mod system;
+// @exports ImmGetImeInfoEx ImmLoadLayout ImmPutImeMenuItemsIntoMappedFile
+// @exports ImmSetActiveContextConsoleIME ImmSystemHandler
+pub use system::{
+    ImmGetImeInfoEx, ImmLoadLayout, ImmPutImeMenuItemsIntoMappedFile,
+    ImmSetActiveContextConsoleIME, ImmSystemHandler,
 };
 
 mod soft_keyboard;
@@ -229,7 +243,7 @@ struct ImeContext {
     active_window: Cell<usize>,
     // Stable across hash table growth. The pointer returned to a guest must
     // never refer to refcounts or Rust containers.
-    input: Box<UnsafeCell<InputContext>>,
+    input: client115::InputStorage,
     // Opaque UINT_PTR supplied by a win32u client. It is never a Rust
     // InputContext, nor can it be dereferenced as one by IMM32.
     client_ptr: usize,
@@ -248,7 +262,7 @@ impl ImeContext {
         let mut ctx = Self {
             selection: driver::Selection::default(),
             active_window: Cell::new(0),
-            input: Box::new(UnsafeCell::new(input)),
+            input: client115::InputStorage::new(input)?,
             client_ptr,
             owner,
             locks: Cell::new(0),
@@ -302,7 +316,11 @@ impl Drop for ContextOwner {
             .retain(|_, (window, _)| window.upgrade().is_some_and(|w| w.tid != self.0));
         // Reclaim abandoned explicit contexts as well. A different thread
         // can query these handles, but cannot destroy or modify them.
-        st.contexts.retain(|_, ctx| ctx.owner != self.0);
+        st.contexts.retain(|&h, ctx| {
+            if ctx.owner != self.0 { return true; }
+            client115::on_context_destroy(h, &ctx.input);
+            false
+        });
     }
 }
 
@@ -670,7 +688,9 @@ pub(super) fn destroy_input_context(himc: usize, protect_locked: bool) -> BOOL {
         st = crate::thread::defer_lock(state());
         if !can_destroy(&st) { return FALSE; }
     }
-    st.contexts.remove(&himc);
+    if let Some(ctx) = st.contexts.remove(&himc) {
+        client115::on_context_destroy(himc, &ctx.input);
+    }
     st.window_himc.retain(|_, (_, v)| *v != himc);
     TRUE
 }

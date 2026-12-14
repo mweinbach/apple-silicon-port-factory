@@ -5,14 +5,15 @@
 
 use super::*;
 use crate::misc::mswsock::storage::{read, writable};
+use crate::misc::nsi::change137;
 use crate::misc::nsi::routes::HostRoute;
 use std::collections::BTreeMap;
 use std::sync::{LazyLock, Mutex};
 
 const ERROR_BAD_NET_NAME: u32 = 67;
 const ERROR_OBJECT_ALREADY_EXISTS: u32 = 5010;
-type RouteKey = (u64, [u8; 4], u8, [u8; 4]);
-type NeighbourKey = (u64, [u8; 4]);
+pub(super) type RouteKey = (u64, [u8; 4], u8, [u8; 4]);
+pub(super) type NeighbourKey = (u64, [u8; 4]);
 
 #[derive(Clone)]
 pub(in crate::misc) struct Neighbour {
@@ -23,8 +24,9 @@ pub(in crate::misc) struct Neighbour {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Operation {
+pub(in crate::misc) enum Operation {
     Create,
+    CreateOrSet,
     Update,
     Delete,
 }
@@ -32,27 +34,149 @@ enum Operation {
 #[derive(Default)]
 struct GuestTables {
     routes: BTreeMap<RouteKey, HostRoute<4>>,
+    adapter_gateways: BTreeMap<u64, RouteKey>,
     neighbours: BTreeMap<NeighbourKey, Neighbour>,
 }
 
 static TABLES: LazyLock<Mutex<GuestTables>> = LazyLock::new(|| Mutex::new(GuestTables::default()));
 
-fn mutate<K: Ord, V>(table: &mut BTreeMap<K, V>, key: K, value: V, op: Operation) -> u32 {
+fn mutate_tracked<K: Ord, V>(
+    table: &mut BTreeMap<K, V>,
+    key: K,
+    value: V,
+    op: Operation,
+) -> Result<u32, u32> {
     use std::collections::btree_map::Entry;
     match (op, table.entry(key)) {
         (Operation::Create, Entry::Vacant(entry)) => {
             entry.insert(value);
+            Ok(change137::NSI_ADD_INSTANCE)
         }
-        (Operation::Create, Entry::Occupied(_)) => return ERROR_OBJECT_ALREADY_EXISTS,
+        (Operation::Create, Entry::Occupied(_)) => Err(ERROR_OBJECT_ALREADY_EXISTS),
+        (Operation::CreateOrSet, Entry::Vacant(entry)) => {
+            entry.insert(value);
+            Ok(change137::NSI_ADD_INSTANCE)
+        }
+        (Operation::CreateOrSet, Entry::Occupied(mut entry)) => {
+            entry.insert(value);
+            Ok(change137::NSI_PARAMETER_NOTIFICATION)
+        }
         (Operation::Update, Entry::Occupied(mut entry)) => {
             entry.insert(value);
+            Ok(change137::NSI_PARAMETER_NOTIFICATION)
         }
         (Operation::Delete, Entry::Occupied(entry)) => {
             entry.remove();
+            Ok(change137::NSI_DELETE_INSTANCE)
         }
-        (_, Entry::Vacant(_)) => return err::ERROR_NOT_FOUND,
+        (_, Entry::Vacant(_)) => Err(err::ERROR_NOT_FOUND),
     }
-    ERROR_SUCCESS
+}
+
+pub(super) fn apply_guest_route_raw(row: HostRoute<4>, op: Operation) -> Result<u32, u32> {
+    let mut tables = TABLES.lock().unwrap();
+    let key = route_key(&row);
+    let outcome = mutate_tracked(&mut tables.routes, key, row, op);
+    if op == Operation::Delete && outcome.is_ok() && tables.adapter_gateways.get(&row.luid) == Some(&key) {
+        tables.adapter_gateways.remove(&row.luid);
+    }
+    outcome
+}
+
+pub(in crate::misc) fn apply_guest_route(row: HostRoute<4>, op: Operation) -> u32 {
+    let key = route_key(&row);
+    match apply_guest_route_raw(row, op) {
+        Ok(notification) => {
+            if !admin::notifications_suppressed() {
+                change137::notify_ipv4_route(key.0, key.1, key.2, key.3, notification);
+            }
+            ERROR_SUCCESS
+        }
+        Err(code) => code,
+    }
+}
+
+pub(super) fn set_adapter_gateway_route_raw(
+    luid: u64,
+    route: Option<HostRoute<4>>,
+) -> [Option<(RouteKey, u32)>; 2] {
+    let mut tables = TABLES.lock().unwrap();
+    let prev = tables.adapter_gateways.remove(&luid);
+    match (prev, route) {
+        (Some(prev_key), Some(row)) => {
+            let key = route_key(&row);
+            if prev_key == key {
+                let replaced = tables.routes.insert(key, row).is_some();
+                tables.adapter_gateways.insert(luid, key);
+                let notif = if replaced {
+                    change137::NSI_PARAMETER_NOTIFICATION
+                } else {
+                    change137::NSI_ADD_INSTANCE
+                };
+                [Some((key, notif)), None]
+            } else {
+                let removed_prev = tables.routes.remove(&prev_key).is_some();
+                let replaced_new = tables.routes.insert(key, row).is_some();
+                tables.adapter_gateways.insert(luid, key);
+                let new_notif = if replaced_new {
+                    change137::NSI_PARAMETER_NOTIFICATION
+                } else {
+                    change137::NSI_ADD_INSTANCE
+                };
+                [
+                    removed_prev.then_some((prev_key, change137::NSI_DELETE_INSTANCE)),
+                    Some((key, new_notif)),
+                ]
+            }
+        }
+        (None, Some(row)) => {
+            let key = route_key(&row);
+            let replaced = tables.routes.insert(key, row).is_some();
+            tables.adapter_gateways.insert(luid, key);
+            let notif = if replaced {
+                change137::NSI_PARAMETER_NOTIFICATION
+            } else {
+                change137::NSI_ADD_INSTANCE
+            };
+            [Some((key, notif)), None]
+        }
+        (Some(prev_key), None) => {
+            let removed_prev = tables.routes.remove(&prev_key).is_some();
+            [
+                removed_prev.then_some((prev_key, change137::NSI_DELETE_INSTANCE)),
+                None,
+            ]
+        }
+        (None, None) => [None, None],
+    }
+}
+
+pub(super) fn emit_ipv4_route_events(events: [Option<(RouteKey, u32)>; 2]) {
+    if admin::notifications_suppressed() {
+        return;
+    }
+    for (key, notification) in events.into_iter().flatten() {
+        change137::notify_ipv4_route(key.0, key.1, key.2, key.3, notification);
+    }
+}
+
+pub(super) fn apply_guest_neighbour_raw(item: Neighbour, op: Operation) -> Result<u32, u32> {
+    let mut tables = TABLES.lock().unwrap();
+    let key = (item.luid, item.ip);
+    mutate_tracked(&mut tables.neighbours, key, item, op)
+}
+
+pub(in crate::misc) fn apply_guest_neighbour(item: Neighbour, op: Operation) -> u32 {
+    let (luid, ip) = (item.luid, item.ip);
+    match apply_guest_neighbour_raw(item, op) {
+        Ok(notification) => {
+            if !admin::notifications_suppressed() {
+                change137::notify_ipv4_neighbour(luid, ip, notification);
+            }
+            ERROR_SUCCESS
+        }
+        Err(code) => code,
+    }
 }
 
 fn route_key(row: &HostRoute<4>) -> RouteKey {
@@ -141,7 +265,7 @@ unsafe fn route(ptr: *const u8, op: Operation) -> u32 {
     if !admin::can_write() {
         return err::ERROR_ACCESS_DENIED;
     }
-    mutate(&mut TABLES.lock().unwrap().routes, route_key(&row), row, op)
+    apply_guest_route(row, op)
 }
 
 pub unsafe extern "win64" fn CreateIpForwardEntry(row: *const u8) -> u32 {
@@ -152,6 +276,16 @@ pub unsafe extern "win64" fn SetIpForwardEntry(row: *const u8) -> u32 {
 }
 pub unsafe extern "win64" fn DeleteIpForwardEntry(row: *const u8) -> u32 {
     route(row, Operation::Delete)
+}
+// lib32/iphlpapi.def (@4): single PMIB_IPFORWARDROW internal entry points.
+pub unsafe extern "win64" fn InternalCreateIpForwardEntry(row: *const u8) -> u32 {
+    CreateIpForwardEntry(row)
+}
+pub unsafe extern "win64" fn InternalSetIpForwardEntry(row: *const u8) -> u32 {
+    SetIpForwardEntry(row)
+}
+pub unsafe extern "win64" fn InternalDeleteIpForwardEntry(row: *const u8) -> u32 {
+    DeleteIpForwardEntry(row)
 }
 
 #[repr(C)]
@@ -193,12 +327,7 @@ unsafe fn neighbour(ptr: *const u8, op: Operation) -> u32 {
             row.physical[..row.length as usize].to_vec()
         },
     };
-    mutate(
-        &mut TABLES.lock().unwrap().neighbours,
-        (item.luid, item.ip),
-        item,
-        op,
-    )
+    apply_guest_neighbour(item, op)
 }
 
 pub unsafe extern "win64" fn CreateIpNetEntry(row: *const u8) -> u32 {
@@ -210,6 +339,38 @@ pub unsafe extern "win64" fn SetIpNetEntry(row: *const u8) -> u32 {
 pub unsafe extern "win64" fn DeleteIpNetEntry(row: *const u8) -> u32 {
     neighbour(row, Operation::Delete)
 }
+// lib32/iphlpapi.def (@4): single PMIB_IPNETROW internal entry points.
+pub unsafe extern "win64" fn InternalCreateIpNetEntry(row: *const u8) -> u32 {
+    CreateIpNetEntry(row)
+}
+pub unsafe extern "win64" fn InternalSetIpNetEntry(row: *const u8) -> u32 {
+    SetIpNetEntry(row)
+}
+pub unsafe extern "win64" fn InternalDeleteIpNetEntry(row: *const u8) -> u32 {
+    DeleteIpNetEntry(row)
+}
+
+pub(super) fn flush_guest_neighbours_raw(target_luid: Option<u64>) -> Vec<NeighbourKey> {
+    let mut tables = TABLES.lock().unwrap();
+    let mut removed = Vec::new();
+    tables.neighbours.retain(|&key, n| {
+        let keep = n.permanent || target_luid.is_some_and(|luid| n.luid != luid);
+        if !keep {
+            removed.push(key);
+        }
+        keep
+    });
+    removed
+}
+
+pub(super) fn flush_guest_neighbours(target_luid: Option<u64>) {
+    let removed = flush_guest_neighbours_raw(target_luid);
+    if !admin::notifications_suppressed() {
+        for (luid, ip) in removed {
+            change137::notify_ipv4_neighbour(luid, ip, change137::NSI_DELETE_INSTANCE);
+        }
+    }
+}
 
 pub extern "win64" fn FlushIpNetTable(index: u32) -> u32 {
     let Ok(iface) = admin::interface(index) else {
@@ -218,11 +379,7 @@ pub extern "win64" fn FlushIpNetTable(index: u32) -> u32 {
     if !admin::can_write() {
         return err::ERROR_ACCESS_DENIED;
     }
-    TABLES
-        .lock()
-        .unwrap()
-        .neighbours
-        .retain(|_, n| n.luid != iface.luid() || n.permanent);
+    flush_guest_neighbours(Some(iface.luid()));
     ERROR_SUCCESS
 }
 
@@ -303,6 +460,14 @@ pub unsafe extern "win64" fn SendARP(
 mod tests {
     use super::*;
     use crate::misc::nsi::interfaces::HostIpv4;
+
+    fn set_adapter_gateway_route(luid: u64, route: Option<HostRoute<4>>) {
+        emit_ipv4_route_events(set_adapter_gateway_route_raw(luid, route));
+    }
+
+    fn mutate<K: Ord, V>(table: &mut BTreeMap<K, V>, key: K, value: V, op: Operation) -> u32 {
+        mutate_tracked(table, key, value, op).map_or_else(|code| code, |_| ERROR_SUCCESS)
+    }
 
     #[test]
     fn changes_are_keyed_and_do_not_update_on_duplicate_or_missing() {
@@ -397,11 +562,20 @@ mod tests {
                 DeleteIpForwardEntry,
                 CreateIpNetEntry,
                 SetIpNetEntry,
+                InternalCreateIpForwardEntry,
+                InternalSetIpForwardEntry,
+                InternalDeleteIpForwardEntry,
+                InternalCreateIpNetEntry,
+                InternalSetIpNetEntry,
             ] {
                 assert_eq!(op(row), ERROR_INVALID_PARAMETER);
                 assert_eq!(op(std::ptr::null()), ERROR_INVALID_PARAMETER);
             }
             assert_eq!(DeleteIpNetEntry(std::ptr::null()), ERROR_INVALID_PARAMETER);
+            assert_eq!(
+                InternalDeleteIpNetEntry(std::ptr::null()),
+                ERROR_INVALID_PARAMETER
+            );
             assert_eq!(FlushIpNetTable(0), ERROR_INVALID_PARAMETER);
             assert_eq!(SendARP(1, 0, row, &mut length), ERROR_BUFFER_OVERFLOW);
             assert_eq!(length, 5);
@@ -411,5 +585,51 @@ mod tests {
             );
             assert_eq!(bytes, before);
         }
+    }
+
+    #[test]
+    fn create_or_set_and_adapter_gateway_helpers_update_and_clean_up() {
+        let mut table = BTreeMap::new();
+        let key = (9u64, [198, 51, 100, 10]);
+        assert_eq!(mutate(&mut table, key, 1, Operation::CreateOrSet), ERROR_SUCCESS);
+        assert_eq!(table[&key], 1);
+        assert_eq!(mutate(&mut table, key, 2, Operation::CreateOrSet), ERROR_SUCCESS);
+        assert_eq!(table[&key], 2);
+
+        let luid = crate::misc::nsi::make_luid(IF_TYPE_ETHERNET_CSMACD, 999_001);
+        let iface = HostInterface {
+            index: 999_001,
+            if_type: IF_TYPE_ETHERNET_CSMACD,
+            flags: libc::IFF_UP as u32,
+            ..Default::default()
+        };
+        let gw1 = HostRoute {
+            prefix: [0; 4],
+            prefix_len: 0,
+            next_hop: [192, 0, 2, 1],
+            if_index: iface.index,
+            luid,
+            is_gateway: true,
+            is_loopback: false,
+            metric: 10,
+        };
+        let gw2 = HostRoute {
+            next_hop: [192, 0, 2, 254],
+            ..gw1
+        };
+        set_adapter_gateway_route(luid, Some(gw1));
+        let mut snap = Vec::new();
+        apply_routes(&mut snap, &[iface.clone()]);
+        assert_eq!(snap, [gw1]);
+
+        set_adapter_gateway_route(luid, Some(gw2));
+        snap.clear();
+        apply_routes(&mut snap, &[iface.clone()]);
+        assert_eq!(snap, [gw2]);
+
+        set_adapter_gateway_route(luid, None);
+        snap.clear();
+        apply_routes(&mut snap, &[iface]);
+        assert!(snap.is_empty());
     }
 }

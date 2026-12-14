@@ -68,9 +68,6 @@
 //!   is an unconditional `TRUE` stub without foreground-permission state.
 //! - `NtUserDisableProcessWindowsGhosting`: Win11 returns `LOGICAL` vs `user32`
 //!   `()`; `user32` tracks no ghosting state (returning `TRUE` would be a stub).
-//! - `NtUserDisplayConfigSetDeviceInfo`: internal `NTSTATUS`/LUID contract not
-//!   independently verified and `user32::monitor::DisplayConfigSetDeviceInfo`
-//!   rejects all valid packets without LUID checks.
 //! - `NtUserInitialize`: `win32k` subsystem init `(DWORD, HANDLE, HANDLE) ->
 //!   NTSTATUS`, unrelated to `wminet_utils!Initialize`.
 //! - `NtUserLoadKeyboardLayoutEx`: 7/8-arg `(HANDLE, offTable, ..., HKL,
@@ -82,9 +79,6 @@
 //!   ignores `flags`.
 //! - `NtUserRegisterUserApiHook`: 4-`PCUNICODE_STRING` NT ABI differs from
 //!   Wine's 2-arg function-table `user32::misc::api_hook::RegisterUserApiHook`.
-//! - `NtUserSetDisplayConfig`: internal return/arity contract not independently
-//!   verified (`phnt` contradicts itself on `NTSTATUS` vs Win32 error; `drsyscall`
-//!   marks `UNKNOWN`).
 //! - `NtUserSetWindowStationUser`: 4-arg `(HWINSTA, PLUID, PSID, ULONG)` ABI
 //!   differs from Wine's 2-DWORD unsupported stub.
 //! - `NtUserShutdownBlockReasonCreate`: NT syscall takes `(HWND, PWSTR, ULONG)`

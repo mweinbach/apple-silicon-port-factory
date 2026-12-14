@@ -282,7 +282,10 @@ fn set(ty: u32, data: String) -> Result<(), u32> {
 
 fn result(value: Result<(), u32>) -> BOOL {
     match value {
-        Ok(()) => TRUE,
+        Ok(()) => {
+            crate::kernel32::nls_more::bump_cache_update_count();
+            TRUE
+        }
         Err(error) => {
             set_err(error);
             FALSE
@@ -382,6 +385,7 @@ pub(super) unsafe fn set_year(lcid: u32, cal: u32, ty: u32, data: *const u8, wid
 // loaded, and existing overrides remain present in the guest registry.
 pub(super) fn invalidate() {
     CACHE.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    crate::kernel32::nls_more::bump_cache_update_count();
 }
 
 #[cfg(test)]

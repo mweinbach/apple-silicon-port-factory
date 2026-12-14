@@ -116,13 +116,18 @@ pub(super) fn ip(family: u16) -> Result<IpStats, u32> {
     let module = ip_module(family);
     let (_, dyn_s, stat_s): ((), NsiIpIpstatsDynamic, NsiIpIpstatsStatic) =
         unsafe { parameters(&module, NSI_IP_IPSTATS_TABLE, ())? };
-    let (rw, cmpt, _): (NsiIpCmptRw, NsiIpCmptDynamic, ()) = unsafe {
+    let (mut rw, cmpt, _): (NsiIpCmptRw, NsiIpCmptDynamic, ()) = unsafe {
         parameters(
             &module,
             NSI_IP_COMPARTMENT_TABLE,
             GetCurrentThreadCompartmentId(),
         )?
     };
+    if family == WIN_AF_INET6 {
+        if let Some(ttl) = admin::ipv6_default_ttl() {
+            rw.default_ttl = ttl.into();
+        }
+    }
     Ok(ip_row(dyn_s, stat_s, rw, cmpt))
 }
 

@@ -90,6 +90,65 @@ impl State {
     }
 }
 
+/// Pin the original token while a guest helper temporarily enables privileges.
+/// Reopening the current thread token on release would modify the wrong user
+/// after an intervening SetThreadToken or RevertToSelf.
+pub(crate) struct TemporaryPrivileges {
+    state: Arc<Mutex<State>>,
+    enabled: Vec<u64>,
+}
+
+impl TemporaryPrivileges {
+    pub(crate) fn enable(token: HANDLE, requests: &[u32]) -> Result<Self, u32> {
+        let token = TokenObj::resolve(token, TOKEN_QUERY | TOKEN_ADJUST_PRIVILEGES)?;
+        let mut state = token.state.lock().unwrap();
+        if requests.iter().any(|&id| !state.privileges.iter().any(|p| p.0 == u64::from(id))) {
+            return Err(ERROR_NOT_ALL_ASSIGNED);
+        }
+        let mut enabled = Vec::new();
+        for (id, flags) in &mut state.privileges {
+            if *flags & SE_PRIVILEGE_ENABLED == 0
+                && requests.iter().any(|&request| u64::from(request) == *id)
+            {
+                enabled.push(*id);
+                *flags |= SE_PRIVILEGE_ENABLED;
+            }
+        }
+        if !enabled.is_empty() {
+            state.touch();
+        }
+        drop(state);
+        Ok(Self { state: token.state, enabled })
+    }
+
+    pub(crate) fn revert_if_current(&self) {
+        if super::current_thread_impersonation_token()
+            .is_some_and(|t| Arc::ptr_eq(&t.state, &self.state))
+        {
+            super::set_current_thread_impersonation_token(None);
+        }
+    }
+}
+
+impl Drop for TemporaryPrivileges {
+    fn drop(&mut self) {
+        if self.enabled.is_empty() {
+            return;
+        }
+        let mut state = self.state.lock().unwrap();
+        let mut changed = false;
+        for (id, flags) in &mut state.privileges {
+            if self.enabled.contains(id) && *flags & SE_PRIVILEGE_ENABLED != 0 {
+                *flags &= !SE_PRIVILEGE_ENABLED;
+                changed = true;
+            }
+        }
+        if changed {
+            state.touch();
+        }
+    }
+}
+
 impl TokenObj {
     pub(super) fn snapshot(&self) -> State {
         self.state.lock().unwrap().clone()

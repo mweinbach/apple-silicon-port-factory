@@ -770,13 +770,13 @@ fn parse_pe_headers(
     Ok((is_pe32_plus, size_of_headers, sections, cor20, cor_off))
 }
 
-struct MetadataStreams {
-    version_string: String,
-    tables_stream: Vec<u8>,
-    strings_heap: Vec<u8>,
-    us_heap: Vec<u8>,
-    guid_heap: Vec<u8>,
-    blob_heap: Vec<u8>,
+pub(crate) struct MetadataStreams {
+    pub(crate) version_string: String,
+    pub(crate) tables_stream: Vec<u8>,
+    pub(crate) strings_heap: Vec<u8>,
+    pub(crate) us_heap: Vec<u8>,
+    pub(crate) guid_heap: Vec<u8>,
+    pub(crate) blob_heap: Vec<u8>,
 }
 
 fn parse_bsjb_streams(
@@ -804,7 +804,7 @@ fn parse_bsjb_streams(
     parse_metadata_streams(md)
 }
 
-fn parse_metadata_streams(md: &[u8]) -> Result<MetadataStreams, MetadataError> {
+pub(crate) fn parse_metadata_streams(md: &[u8]) -> Result<MetadataStreams, MetadataError> {
     if md.len() < 16 || rd_u32(md, 0)? != 0x424A_5342 {
         return Err(err("invalid CLR metadata root signature (expected BSJB)"));
     }

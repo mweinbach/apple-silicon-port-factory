@@ -19,13 +19,32 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 mod composition;
+pub(crate) mod frames;
 pub(super) mod shared;
 pub(crate) use composition::try_get_activation_factory;
 pub use composition::{DllGetActivationFactory, DllGetClassObject};
 // @exports DllGetActivationFactory DllGetClassObject
 
-pub static EXTRA_EXPORTS: &[crate::Export] = &[];
-pub static ORDINALS: &[(u16, &str)] = &[];
+mod visual53;
+mod fx65;
+// @exports CreateEffectDescription DeserializeEffectDescription SerializeEffectDescription
+pub use fx65::{CreateEffectDescription, DeserializeEffectDescription, SerializeEffectDescription};
+
+#[rustfmt::skip]
+pub static EXTRA_EXPORTS: &[crate::Export] = &[
+    crate::Export { name: "#1017", ptr: crate::Ptr(visual53::dcomp_ord_1017 as *const ()) },
+    crate::Export { name: "#1031", ptr: crate::Ptr(visual53::dcomp_ord_1031 as *const ()) },
+    crate::Export { name: "#1038", ptr: crate::Ptr(visual53::dcomp_ord_1038 as *const ()) },
+    crate::Export { name: "#1039", ptr: crate::Ptr(visual53::dcomp_ord_1039 as *const ()) },
+    crate::Export { name: "#1041", ptr: crate::Ptr(visual53::dcomp_ord_1041 as *const ()) },
+];
+pub static ORDINALS: &[(u16, &str)] = &[
+    (1017, "#1017"),
+    (1031, "#1031"),
+    (1038, "#1038"),
+    (1039, "#1039"),
+    (1041, "#1041"),
+];
 
 // ---------------------------------------------------------------------------
 // GUIDs & Constants (<dcomp.idl>, <dcomptypes.idl>, <dcompanimation.idl>)
@@ -1977,6 +1996,14 @@ unsafe fn dev_commit_impl(dev: *mut DCompDeviceObj) -> HRESULT {
     }
     st.commit_count += 1;
     st.last_commit_qpc = qpc_now();
+    let target_hwnds: Vec<usize> = st
+        .targets
+        .iter()
+        .map(|t| ComObj::<TargetInner>::inner(t.as_ptr().cast()).hwnd)
+        .collect();
+    let commit_qpc = st.last_commit_qpc;
+    drop(st);
+    frames::record_commit_frame(commit_qpc, &target_hwnds);
     S_OK
 }
 

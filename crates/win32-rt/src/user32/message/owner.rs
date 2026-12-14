@@ -29,6 +29,7 @@ impl OwnerSignal {
                 q: mine.clone(),
                 mask: QS_SENDMESSAGE,
                 any_available: true,
+                wait_for_attach: false,
             }),
         ];
         let deadline = now_ms().saturating_add(timeout_ms as u64);

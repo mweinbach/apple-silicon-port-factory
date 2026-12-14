@@ -516,6 +516,7 @@ unsafe fn transfer_rows(
     request: Request,
     extended: Option<(*mut usize, *mut u16)>,
 ) -> SQLRETURN {
+    let _hlock = odbc157::lock_handle_guard(hstmt, SQL_HANDLE_STMT);
     let mut state = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
     let (Some(application), Some(implementation)) = (
         descriptor_data(&state, hstmt, SQL_ATTR_APP_ROW_DESC),

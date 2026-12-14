@@ -174,6 +174,9 @@ pub use callbacks::{
 mod storage;
 
 mod backup;
+mod ese53;
+pub use ese53::JetConfigureProcessForCrashDump;
+// @exports JetConfigureProcessForCrashDump
 // @exports JetBackup JetBackupA JetBackupW
 // @exports JetBackupInstance JetBackupInstanceA JetBackupInstanceW
 // @exports JetStopBackup JetStopBackupInstance
@@ -191,10 +194,12 @@ mod backup;
 // @exports JetTruncateLog JetTruncateLogInstance
 // @exports JetOpenFile JetOpenFileA JetOpenFileW
 // @exports JetOpenFileInstance JetOpenFileInstanceA JetOpenFileInstanceW
+// @exports JetOpenFileSectionInstance JetOpenFileSectionInstanceA JetOpenFileSectionInstanceW
 // @exports JetReadFile JetReadFileInstance
 // @exports JetCloseFile JetCloseFileInstance
 // @exports JetExternalRestore JetExternalRestoreA JetExternalRestoreW
 // @exports JetExternalRestore2 JetExternalRestore2A JetExternalRestore2W
+// @exports JetBeginSurrogateBackup JetEndSurrogateBackup
 pub use backup::{
     JetBackup, JetBackupA, JetBackupW,
     JetBackupInstance, JetBackupInstanceA, JetBackupInstanceW,
@@ -204,6 +209,7 @@ pub use backup::{
     JetRestoreInstance, JetRestoreInstanceA, JetRestoreInstanceW,
     JetBeginExternalBackup, JetBeginExternalBackupInstance,
     JetEndExternalBackup, JetEndExternalBackupInstance, JetEndExternalBackupInstance2,
+    JetBeginSurrogateBackup, JetEndSurrogateBackup,
     JetGetAttachInfo, JetGetAttachInfoA, JetGetAttachInfoW,
     JetGetAttachInfoInstance, JetGetAttachInfoInstanceA, JetGetAttachInfoInstanceW,
     JetGetLogInfo, JetGetLogInfoA, JetGetLogInfoW,
@@ -213,6 +219,7 @@ pub use backup::{
     JetTruncateLog, JetTruncateLogInstance,
     JetOpenFile, JetOpenFileA, JetOpenFileW,
     JetOpenFileInstance, JetOpenFileInstanceA, JetOpenFileInstanceW,
+    JetOpenFileSectionInstance, JetOpenFileSectionInstanceA, JetOpenFileSectionInstanceW,
     JetReadFile, JetReadFileInstance,
     JetCloseFile, JetCloseFileInstance,
     JetExternalRestore, JetExternalRestoreA, JetExternalRestoreW,
@@ -239,14 +246,41 @@ mod maintenance;
 // @exports JetDefragment2 JetDefragment2A JetDefragment2W
 // @exports JetDefragment3 JetDefragment3A JetDefragment3W
 // @exports JetComputeStats JetGetCursorInfo JetGetInstanceMiscInfo
-// @exports JetGetThreadStats
+// @exports JetGetThreadStats JetDatabaseScan
 pub use maintenance::{
     JetCompact, JetCompactA, JetCompactW,
     JetDefragment, JetDefragmentA, JetDefragmentW,
     JetDefragment2, JetDefragment2A, JetDefragment2W,
     JetDefragment3, JetDefragment3A, JetDefragment3W,
     JetComputeStats, JetGetCursorInfo, JetGetInstanceMiscInfo,
-    JetGetThreadStats,
+    JetGetThreadStats, JetDatabaseScan,
+};
+
+mod tracing;
+// @exports JetTracing DebugExtensionInitialize
+pub use tracing::{DebugExtensionInitialize, JetTracing};
+
+mod ddl;
+// @exports JetConvertDDL JetConvertDDLA JetConvertDDLW
+pub use ddl::{JetConvertDDL, JetConvertDDLA, JetConvertDDLW};
+
+mod pages;
+// @exports JetGetPageInfo JetGetPageInfo2
+// @exports JetGetLogFileInfo JetGetLogFileInfoA JetGetLogFileInfoW
+// @exports JetRemoveLogfileA JetRemoveLogfileW
+// @exports JetGetDatabasePages
+// @exports JetBeginDatabaseIncrementalReseed JetBeginDatabaseIncrementalReseedA JetBeginDatabaseIncrementalReseedW
+// @exports JetPatchDatabasePages JetPatchDatabasePagesA JetPatchDatabasePagesW
+// @exports JetEndDatabaseIncrementalReseed JetEndDatabaseIncrementalReseedA JetEndDatabaseIncrementalReseedW
+// @exports JetDBUtilities JetDBUtilitiesA JetDBUtilitiesW
+pub use pages::{
+    JetBeginDatabaseIncrementalReseed, JetBeginDatabaseIncrementalReseedA,
+    JetBeginDatabaseIncrementalReseedW, JetDBUtilities, JetDBUtilitiesA, JetDBUtilitiesW,
+    JetEndDatabaseIncrementalReseed, JetEndDatabaseIncrementalReseedA,
+    JetEndDatabaseIncrementalReseedW, JetGetDatabasePages, JetGetLogFileInfo,
+    JetGetLogFileInfoA, JetGetLogFileInfoW, JetGetPageInfo, JetGetPageInfo2,
+    JetPatchDatabasePages, JetPatchDatabasePagesA, JetPatchDatabasePagesW, JetRemoveLogfileA,
+    JetRemoveLogfileW,
 };
 
 // Win64 assigns a slot each to cbDataMost and grbit. Darwin would
@@ -456,6 +490,8 @@ struct JetInstance {
     backup_abort: bool,
     ext_backup: Option<backup::ExternalBackup>,
     defrag_active: HashSet<String>,
+    scan_active: HashSet<String>,
+    reseed_sessions: HashMap<String, pages::ReseedSession>,
     frozen_by_snapshot: Option<usize>,
 }
 
@@ -540,6 +576,8 @@ impl EsentState {
                 backup_abort: false,
                 ext_backup: None,
                 defrag_active: HashSet::new(),
+                scan_active: HashSet::new(),
+                reseed_sessions: HashMap::new(),
                 frozen_by_snapshot: None,
             },
         );
@@ -734,6 +772,8 @@ pub unsafe extern "win64" fn JetInit3W(
     if !pinstance.is_null() {
         std::ptr::write_unaligned(pinstance, inst_id);
     }
+    drop(st);
+    tracing::emit(tracing::JET_TRACETAG_INSTANCES, None, "JetInit");
     JET_errSuccess
 }
 
@@ -937,6 +977,78 @@ pub unsafe extern "win64" fn JetGetSystemParameter(
     JetGetSystemParameterA(instance, sesid, paramid, plparam, sz_param, cb_max)
 }
 
+// Microsoft ESE jethdr.w and jetapi.cxx: CurrentUse on a non-null instance
+// counts objects, and MaxUse for SCBs maps to the temporary table limit.
+const JET_resoperMaxUse: u32 = 5;
+const JET_resoperCurrentUse: u32 = 7;
+const JET_residFUCB: u32 = 2;
+const JET_residPIB: u32 = 5;
+const JET_residSCB: u32 = 6;
+const JET_paramMaxTemporaryTables: u32 = 10;
+const JET_paramEnableAdvanced: u32 = 130;
+
+pub unsafe extern "win64" fn JetSetResourceParam(
+    instance: JET_INSTANCE, operation: u32, resource: u32, value: usize,
+) -> JET_ERR {
+    if operation == 0 || resource == 0 {
+        return JET_errInvalidParameter;
+    }
+    if operation != JET_resoperMaxUse || resource != JET_residSCB
+        || instance == 0 || instance == JET_instanceNil
+    {
+        return JET_errFeatureNotAvailable;
+    }
+    let mut st = esent_state().lock().unwrap_or_else(|e| e.into_inner());
+    let global = st.global_params_num.get(&JET_paramEnableAdvanced).copied();
+    let Some(inst) = st.instances.get_mut(&instance) else {
+        return JET_errInvalidInstance;
+    };
+    // ESE ignores resource settings when advanced parameters are disabled.
+    if inst.params_num.get(&JET_paramEnableAdvanced).copied().or(global) == Some(0) {
+        return JET_errSuccess;
+    }
+    if inst.initialized {
+        return JET_errAlreadyInitialized;
+    }
+    if value > i32::MAX as usize {
+        return JET_errInvalidParameter;
+    }
+    inst.params_num.insert(JET_paramMaxTemporaryTables, value);
+    JET_errSuccess
+}
+
+pub unsafe extern "win64" fn JetGetResourceParam(
+    instance: JET_INSTANCE, operation: u32, resource: u32, value: *mut usize,
+) -> JET_ERR {
+    if !valid_array(value, 1, true) || operation == 0 || resource == 0 {
+        return JET_errInvalidParameter;
+    }
+    if instance == 0 || instance == JET_instanceNil {
+        return JET_errFeatureNotAvailable;
+    }
+    let st = esent_state().lock().unwrap_or_else(|e| e.into_inner());
+    if !st.instances.contains_key(&instance) {
+        return JET_errInvalidInstance;
+    }
+    let count = match (operation, resource) {
+        (JET_resoperMaxUse, JET_residSCB) => {
+            let Some(limit) = st.temporary_limit(instance) else {
+                return JET_errFeatureNotAvailable;
+            };
+            limit
+        }
+        (JET_resoperCurrentUse, JET_residPIB) =>
+            st.sessions.values().filter(|s| s.instance_id == instance).count(),
+        (JET_resoperCurrentUse, JET_residSCB) => st.temporary_count(instance),
+        (JET_resoperCurrentUse, JET_residFUCB) => st.cursors.values().filter(|cursor| {
+            st.sessions.get(&cursor.sesid).is_some_and(|s| s.instance_id == instance)
+        }).count(),
+        _ => return JET_errFeatureNotAvailable,
+    };
+    value.write_unaligned(count);
+    JET_errSuccess
+}
+
 // ---------------------------------------------------------------------------
 // Session, Version, and Transaction APIs
 // ---------------------------------------------------------------------------
@@ -971,6 +1083,8 @@ pub unsafe extern "win64" fn JetBeginSessionW(
         },
     );
     std::ptr::write_unaligned(psesid, sid);
+    drop(st);
+    tracing::emit(tracing::JET_TRACETAG_SESSIONS, None, "JetBeginSession");
     JET_errSuccess
 }
 
@@ -1017,6 +1131,8 @@ pub unsafe extern "win64" fn JetDupSession(
         },
     );
     std::ptr::write_unaligned(psesid, sid);
+    drop(st);
+    tracing::emit(tracing::JET_TRACETAG_SESSIONS, None, "JetBeginSession");
     JET_errSuccess
 }
 
@@ -1041,6 +1157,7 @@ pub unsafe extern "win64" fn JetGetVersion(sesid: JET_SESID, pw_version: *mut u3
     drop(st);
     // Windows 10/11 ESE version word (0x0500_0000 = JET Blue 5.x).
     std::ptr::write_unaligned(pw_version, 0x0500_0000);
+    tracing::emit(tracing::JET_TRACETAG_API, None, "JetGetVersion");
     JET_errSuccess
 }
 
@@ -1062,15 +1179,27 @@ pub unsafe extern "win64" fn JetBeginTransaction(sesid: JET_SESID) -> JET_ERR {
 }
 
 pub unsafe extern "win64" fn JetBeginTransaction2(sesid: JET_SESID, grbit: JET_GRBIT) -> JET_ERR {
-    transaction::begin(sesid, grbit)
+    let rc = transaction::begin(sesid, grbit);
+    if rc == JET_errSuccess {
+        tracing::emit(tracing::JET_TRACETAG_TRANSACTIONS, None, "JetBeginTransaction");
+    }
+    rc
 }
 
 pub unsafe extern "win64" fn JetCommitTransaction(sesid: JET_SESID, grbit: JET_GRBIT) -> JET_ERR {
-    transaction::commit(sesid, grbit)
+    let rc = transaction::commit(sesid, grbit);
+    if rc == JET_errSuccess {
+        tracing::emit(tracing::JET_TRACETAG_TRANSACTIONS, None, "JetCommitTransaction");
+    }
+    rc
 }
 
 pub unsafe extern "win64" fn JetRollback(sesid: JET_SESID, grbit: JET_GRBIT) -> JET_ERR {
-    transaction::rollback(sesid, grbit)
+    let rc = transaction::rollback(sesid, grbit);
+    if rc == JET_errSuccess {
+        tracing::emit(tracing::JET_TRACETAG_TRANSACTIONS, None, "JetRollback");
+    }
+    rc
 }
 
 // ---------------------------------------------------------------------------
@@ -1084,7 +1213,15 @@ pub unsafe extern "win64" fn JetCreateDatabase2W(
     pdbid: *mut JET_DBID,
     grbit: JET_GRBIT,
 ) -> JET_ERR {
-    database::create(sesid, sz_filename.cast(), cpg_db_size_max, pdbid, grbit, true)
+    let rc = database::create(sesid, sz_filename.cast(), cpg_db_size_max, pdbid, grbit, true);
+    if rc == JET_errSuccess && !pdbid.is_null() {
+        tracing::emit(
+            tracing::JET_TRACETAG_DATABASES,
+            Some(pdbid.read_unaligned()),
+            "JetCreateDatabase",
+        );
+    }
+    rc
 }
 
 pub unsafe extern "win64" fn JetCreateDatabase2A(
@@ -1094,7 +1231,15 @@ pub unsafe extern "win64" fn JetCreateDatabase2A(
     pdbid: *mut JET_DBID,
     grbit: JET_GRBIT,
 ) -> JET_ERR {
-    database::create(sesid, sz_filename.cast(), cpg_db_size_max, pdbid, grbit, false)
+    let rc = database::create(sesid, sz_filename.cast(), cpg_db_size_max, pdbid, grbit, false);
+    if rc == JET_errSuccess && !pdbid.is_null() {
+        tracing::emit(
+            tracing::JET_TRACETAG_DATABASES,
+            Some(pdbid.read_unaligned()),
+            "JetCreateDatabase",
+        );
+    }
+    rc
 }
 
 pub unsafe extern "win64" fn JetCreateDatabase2(
@@ -1248,10 +1393,16 @@ pub unsafe extern "win64" fn JetCloseDatabase(
     let Some(s) = st.sessions.get_mut(&sesid) else {
         return JET_errInvalidSesid;
     };
-    if s.open_dbs.remove(&dbid).is_none() {
+    let inst_id = s.instance_id;
+    let Some(db_key) = s.open_dbs.remove(&dbid) else {
         return JET_errInvalidDatabaseId;
-    }
+    };
     s.db_options.remove(&dbid);
+    if !st.in_use(inst_id, &db_key) {
+        if let Some(inst) = st.instances.get_mut(&inst_id) {
+            inst.scan_active.remove(&db_key);
+        }
+    }
     st.cursors.retain(|_, c| c.sesid != sesid || c.dbid != dbid);
     callbacks::flush(st);
     JET_errSuccess
@@ -1874,6 +2025,40 @@ pub unsafe extern "win64" fn JetEnableMultiInstance(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resource_usage_is_scoped_to_the_requested_instance() {
+        unsafe {
+            let mut a = JET_instanceNil;
+            let mut b = JET_instanceNil;
+            assert_eq!(JetCreateInstanceA(&mut a, b"UsageA\0".as_ptr()), 0);
+            assert_eq!(JetCreateInstanceA(&mut b, b"UsageB\0".as_ptr()), 0);
+            let mut limit = 0;
+            assert_eq!(JetSetResourceParam(a, 5, 6, usize::MAX), JET_errInvalidParameter);
+            assert_eq!(JetSetResourceParam(a, 5, 6, 3), 0);
+            assert_eq!(JetSetSystemParameterA(&mut a, 0, 130, 0, std::ptr::null()), 0);
+            assert_eq!(JetSetResourceParam(a, 5, 6, 5), 0);
+            assert_eq!(JetGetSystemParameterA(a, 0, 10, &mut limit, std::ptr::null_mut(), 0), 0);
+            assert_eq!(limit, 3);
+            assert_eq!(JetInit(&mut a), 0);
+            assert_eq!(JetInit(&mut b), 0);
+            let mut raw = [0x55u8; 10];
+            let out = raw.as_mut_ptr().add(1).cast::<usize>();
+            let mut sid = JET_sesidNil;
+            assert_eq!(JetBeginSessionA(a, &mut sid, std::ptr::null(), std::ptr::null()), 0);
+            assert_eq!(JetGetResourceParam(a, 7, 5, out), 0);
+            assert_eq!(out.read_unaligned(), 1);
+            assert_eq!(JetGetResourceParam(b, 7, 5, out), 0);
+            assert_eq!(out.read_unaligned(), 0);
+            assert_eq!(JetEndSession(sid, 0), 0);
+            assert_eq!(JetGetResourceParam(a, 7, 5, out), 0);
+            assert_eq!(out.read_unaligned(), 0);
+            assert_eq!((raw[0], raw[9]), (0x55, 0x55));
+            assert_eq!(JetTerm(a), 0);
+            assert_eq!(JetGetResourceParam(a, 7, 5, out), JET_errInvalidInstance);
+            assert_eq!(JetTerm(b), 0);
+        }
+    }
 
     #[test]
     fn esent_instance_session_table_record_lifecycle() {

@@ -247,9 +247,16 @@ fn external_backup_streaming_and_external_restore_round_trip() {
             grbit: 1,
         };
         assert_eq!(JetAddColumnA(sid, tid, b"N\0".as_ptr(), &def, null(), 0, &mut col), 0);
+        // Keep a nontrivial payload beyond the first three pages even when
+        // another test has configured the maximum 32 KiB database page size.
+        let blob: Vec<u8> = (0..131072).map(|n| (n % 251) as u8).collect();
+        let long_def = JET_COLUMNDEF { coltyp: 11, cbMax: blob.len() as u32, grbit: 2, ..def };
+        let mut long_col = 0;
+        assert_eq!(JetAddColumnA(sid, tid, b"Blob\0".as_ptr(), &long_def, null(), 0, &mut long_col), 0);
         assert_eq!(JetBeginTransaction(sid), 0);
         assert_eq!(JetPrepareUpdate(sid, tid, JET_prepInsert), 0);
         let payload: u32 = 4242;
+        assert_eq!(JetSetColumn(sid, tid, long_col, blob.as_ptr().cast(), blob.len() as u32, 0, null()), 0);
         assert_eq!(
             JetSetColumn(sid, tid, col, (&payload as *const u32).cast(), 4, 0, null()),
             0
@@ -342,6 +349,27 @@ fn external_backup_streaming_and_external_restore_round_trip() {
         assert_eq!(streamed.len(), sz_lo as usize);
         assert_eq!(JetCloseFileInstance(inst, hf), 0);
         assert_eq!(JetCloseFileInstance(inst, hf), JET_errInvalidParameter);
+
+        let start = 3 * 32768;
+        let path = attach_buf.as_ptr().add(1);
+        let mut high = -1;
+        let mut low = 0;
+        let mut resumed = 0;
+        assert_eq!(
+            JetOpenFileSectionInstanceA(inst, path, &mut resumed, 0, 1, start + 1, &mut low, &mut high),
+            JET_errInvalidParameter
+        );
+        assert_eq!((resumed, low, high), (0, 0, -1));
+        assert_eq!(
+            JetOpenFileSectionInstanceA(inst, path, &mut resumed, 0, 1, start, &mut low, &mut high),
+            0
+        );
+        assert_eq!((low, high), (sz_lo, 0));
+        let mut got = 0;
+        assert_eq!(JetReadFileInstance(inst, resumed, chunk.as_mut_ptr().cast(), 1024, &mut got), 0);
+        assert_eq!(got, 1024);
+        assert_eq!(chunk, streamed[start as usize..][..1024]);
+        assert_eq!(JetCloseFileInstance(inst, resumed), 0);
 
         // Write streamed image to a relocated guest VFS file.
         let copy_host = tmp.join("ext_copy.edb");
@@ -815,7 +843,177 @@ fn new_database_exports_present_in_esent_table() {
             "missing provider for esent.dll!{sym}"
         );
     }
-    // Withheld: no WER/minidump page-cache callback exists in this runtime.
     assert!(crate::lookup("esent.dll", "JetConfigureProcessForCrashDump")
-        .is_some_and(crate::is_wine_stub));
+        .is_some_and(|p| !crate::is_wine_stub(p)));
+}
+
+#[test]
+fn surrogate_backup_lifecycle_and_validation() {
+    use std::ptr::{null, null_mut};
+    unsafe {
+        let mut inst = JET_instanceNil;
+        assert_eq!(JetCreateInstanceA(&mut inst, b"SurrBak\0".as_ptr()), 0);
+        // Uninitialized instance rejected
+        assert_eq!(JetBeginSurrogateBackup(inst, 1, 1, 0), JET_errNotInitialized);
+        assert_eq!(JetInit(&mut inst), 0);
+
+        let mut sid = JET_sesidNil;
+        assert_eq!(JetBeginSessionA(inst, &mut sid, null(), null()), 0);
+        let mut db = 0u32;
+        assert_eq!(JetCreateDatabaseA(sid, b"surr.edb\0".as_ptr(), null(), &mut db, 0), 0);
+        let mut tid = 0usize;
+        assert_eq!(JetCreateTableA(sid, db, b"T\0".as_ptr(), 0, 80, &mut tid), 0);
+        let def = JET_COLUMNDEF {
+            cbStruct: 28,
+            columnid: 0,
+            coltyp: 4,
+            wCountry: 0,
+            langid: 0,
+            cp: 0,
+            wCollate: 0,
+            cbMax: 4,
+            grbit: COLUMN_FIXED,
+        };
+        let mut cid = 0u32;
+        assert_eq!(JetAddColumnA(sid, tid, b"V\0".as_ptr(), &def, null(), 0, &mut cid), 0);
+
+        // Two dirty commits advance log_gen_high to >= 3
+        for v in [1u32, 2u32] {
+            assert_eq!(JetBeginTransaction(sid), 0);
+            assert_eq!(JetPrepareUpdate(sid, tid, JET_prepInsert), 0);
+            assert_eq!(JetSetColumn(sid, tid, cid, (&v as *const u32).cast(), 4, 0, null()), 0);
+            assert_eq!(JetUpdate(sid, tid, null_mut(), 0, null_mut()), 0);
+            assert_eq!(JetCommitTransaction(sid, 0), 0);
+        }
+
+        // Negative checks: invalid range, ahead of tip, bad grbit, end without begin
+        assert_eq!(JetBeginSurrogateBackup(inst, 3, 2, 0), JET_errInvalidParameter);
+        assert_eq!(JetBeginSurrogateBackup(inst, 1, 999, 0), JET_errInvalidParameter);
+        assert_eq!(JetBeginSurrogateBackup(inst, 1, 2, 0x8000), JET_errInvalidGrbit);
+        assert_eq!(JetEndSurrogateBackup(inst, 1), -520); // JET_errNoBackup
+
+        // Begin -> concurrent begin rejected -> invalid end grbits -> abort end
+        assert_eq!(JetBeginSurrogateBackup(inst, 1, 2, 0), 0);
+        assert_eq!(JetBeginSurrogateBackup(inst, 1, 2, 0), -505); // JET_errBackupInProgress
+        assert_eq!(JetEndSurrogateBackup(inst, 0), JET_errInvalidParameter);
+        assert_eq!(JetEndSurrogateBackup(inst, 3), JET_errInvalidParameter);
+        assert_eq!(JetEndSurrogateBackup(inst, 2), 0); // JET_bitBackupEndAbort
+
+        // Normal completion advances log_gen_low
+        assert_eq!(JetBeginSurrogateBackup(inst, 1, 2, 0), 0);
+        assert_eq!(JetEndSurrogateBackup(inst, 1), 0); // JET_bitBackupEndNormal
+        assert_eq!(JetEndSurrogateBackup(inst, 1), -520);
+
+        assert_eq!(JetCloseTable(sid, tid), 0);
+        assert_eq!(JetCloseDatabase(sid, db, 0), 0);
+        assert_eq!(JetEndSession(sid, 0), 0);
+        assert_eq!(JetTerm(inst), 0);
+    }
+}
+
+#[test]
+fn database_scan_callback_and_continuous_stop() {
+    use std::ptr::{null, null_mut};
+    use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
+
+    static SCAN_CB_COUNT: AtomicU32 = AtomicU32::new(0);
+    static SCAN_REENTER_RC: AtomicI32 = AtomicI32::new(0);
+
+    unsafe extern "win64" fn scan_cb(
+        sid: JET_SESID,
+        dbid: JET_DBID,
+        _tid: JET_TABLEID,
+        cbtyp: u32,
+        arg1: *mut c_void,
+        arg2: *mut c_void,
+        _ctx: *mut c_void,
+        _unused: usize,
+    ) -> JET_ERR {
+        if cbtyp == 0x8000 && !arg1.is_null() && !arg2.is_null() {
+            let cpg = arg2.cast::<u32>().read_unaligned();
+            if cpg >= 1 {
+                SCAN_CB_COUNT.fetch_add(1, Ordering::SeqCst);
+                let rc = JetDatabaseScan(sid, dbid, null_mut(), 0, 0, 0x10);
+                SCAN_REENTER_RC.store(rc, Ordering::SeqCst);
+            }
+        }
+        0
+    }
+
+    unsafe {
+        let mut inst = JET_instanceNil;
+        assert_eq!(JetCreateInstanceA(&mut inst, b"ScanInst\0".as_ptr()), 0);
+        assert_eq!(JetInit(&mut inst), 0);
+        let mut sid = JET_sesidNil;
+        assert_eq!(JetBeginSessionA(inst, &mut sid, null(), null()), 0);
+        let mut db = 0u32;
+        assert_eq!(JetCreateDatabaseA(sid, b"scan.edb\0".as_ptr(), null(), &mut db, 0), 0);
+
+        // Negative checks: invalid grbits, stop when not running
+        assert_eq!(JetDatabaseScan(sid, db, null_mut(), 0, 0, 0), JET_errInvalidGrbit);
+        assert_eq!(JetDatabaseScan(sid, db, null_mut(), 0, 0, 0x30), JET_errInvalidGrbit);
+        assert_eq!(JetDatabaseScan(sid, db, null_mut(), 0, 0, 0x20), 2003); // wrnDatabaseScanNotRunning
+
+        // Single-pass scan with callback; re-entrant BatchStart sees wrnDatabaseScanAlreadyRunning
+        let cb = scan_cb as *const () as usize;
+        crate::register_native_va(cb as u64, cb);
+        SCAN_CB_COUNT.store(0, Ordering::SeqCst);
+        SCAN_REENTER_RC.store(0, Ordering::SeqCst);
+        let mut secs = 5u32;
+        assert_eq!(JetDatabaseScan(sid, db, &mut secs, 0, cb, 0x10), 0);
+        assert_eq!(SCAN_CB_COUNT.load(Ordering::SeqCst), 1);
+        assert_eq!(SCAN_REENTER_RC.load(Ordering::SeqCst), 2002);
+
+        // Continuous scan stays active until BatchStop
+        assert_eq!(JetDatabaseScan(sid, db, null_mut(), 0, 0, 0x80), 0);
+        assert_eq!(JetDatabaseScan(sid, db, null_mut(), 0, 0, 0x10), 2002);
+        assert_eq!(JetDatabaseScan(sid, db, &mut secs, 0, 0, 0x20), 0);
+        assert_eq!(JetDatabaseScan(sid, db, null_mut(), 0, 0, 0x20), 2003);
+
+        assert_eq!(JetCloseDatabase(sid, db, 0), 0);
+        assert_eq!(JetEndSession(sid, 0), 0);
+        assert_eq!(JetTerm(inst), 0);
+    }
+}
+
+#[test]
+fn zero_ese_new_exports_are_live_and_blocked_remain_wine_stubs() {
+    for sym in [
+        "DebugExtensionInitialize",
+        "JetTracing",
+        "JetConvertDDL", "JetConvertDDLA", "JetConvertDDLW",
+        "JetBeginSurrogateBackup", "JetEndSurrogateBackup",
+        "JetDatabaseScan",
+        "JetGetPageInfo", "JetGetPageInfo2",
+        "JetGetLogFileInfo", "JetGetLogFileInfoA", "JetGetLogFileInfoW",
+        "JetRemoveLogfileA", "JetRemoveLogfileW",
+        "JetGetDatabasePages",
+        "JetBeginDatabaseIncrementalReseed",
+        "JetBeginDatabaseIncrementalReseedA",
+        "JetBeginDatabaseIncrementalReseedW",
+        "JetPatchDatabasePages",
+        "JetPatchDatabasePagesA",
+        "JetPatchDatabasePagesW",
+        "JetEndDatabaseIncrementalReseed",
+        "JetEndDatabaseIncrementalReseedA",
+        "JetEndDatabaseIncrementalReseedW",
+        "JetDBUtilities", "JetDBUtilitiesA", "JetDBUtilitiesW",
+    ] {
+        assert!(
+            crate::lookup("esent.dll", sym).is_some_and(|p| !crate::is_wine_stub(p)),
+            "missing provider for esent.dll!{sym}"
+        );
+    }
+    for blocked in [
+        "DebugExtensionNotify", "DebugExtensionUninitialize",
+        "JetAttachDatabaseWithStreaming", "JetCreateDatabaseWithStreaming",
+        "JetEnableFaultInjection",
+        "JetGetCounter", "JetResetCounter", "JetPrepareToCommitTransaction",
+        "JetSnapshotStart", "JetSnapshotStop", "JetTest", "JetUpgradeDatabase",
+    ] {
+        assert!(
+            crate::lookup("esent.dll", blocked).is_some_and(crate::is_wine_stub),
+            "unexpected provider for blocked esent.dll!{blocked}"
+        );
+    }
 }

@@ -20,6 +20,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 mod channels;
+mod auth175;
+mod colors187;
+mod ramp196;
+// @exports InternalRefreshCalibration
+pub use ramp196::InternalRefreshCalibration;
+// @exports InternalGetPS2PreviewCRD
+pub use colors187::InternalGetPS2PreviewCRD;
+pub use auth175::WcsGpCanInstallOrUninstallProfiles;
+// @exports WcsGpCanInstallOrUninstallProfiles
 // @exports WcsCheckColors
 pub use self::channels::{WcsCheckColors, WcsTranslateColors};
 crate::win64_bridge!(fn WcsTranslateColors(HANDLE, u32, u32, u32, u32, *const u8, u32, u32, u32, *mut u8) -> BOOL);
@@ -27,6 +36,17 @@ mod catalog;
 pub(super) use self::catalog::{device_has_profile, update_legacy};
 mod matrix;
 mod postscript;
+mod retail;
+pub use self::retail::*;
+// @exports InternalGetPS2CSAFromLCS InternalGetPS2ColorRenderingDictionary InternalGetPS2ColorSpaceArray
+// @exports InternalGetDeviceConfig InternalSetDeviceConfig InternalWcsAssociateColorProfileWithDevice
+// @exports DeviceRenameEvent OpenDisplay CloseDisplay DccwGetGamutSize
+// @exports DccwCreateDisplayProfileAssociationList DccwReleaseDisplayProfileAssociationList
+// @exports DccwGetDisplayProfileAssociationList DccwSetDisplayProfileAssociationList
+// @exports ColorCplInitialize ColorCplUninitialize ColorCplGetDefaultProfileScope ColorCplGetDefaultRenderingIntentScope
+// @exports ColorCplGetProfileProperties ColorCplReleaseProfileProperties ColorCplSetUsePerUserProfiles
+// @exports ColorCplHasSystemWideAssociationListChanged ColorCplResetSystemWideAssociationListChangedWarning
+// @exports ColorCplOverwritePerUserAssociationList ColorCplMergeAssociationLists ColorCplSaveAssociationList ColorCplLoadAssociationList
 mod wcs;
 // @exports WcsGetDefaultColorProfileSize WcsGetDefaultColorProfile WcsGetDefaultRenderingIntent WcsSetDefaultRenderingIntent
 // @exports WcsSetDefaultColorProfile WcsGetUsePerUserProfiles WcsSetUsePerUserProfiles WcsGetCalibrationManagementState WcsSetCalibrationManagementState
@@ -43,7 +63,11 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
     crate::Export { name: "WcsTranslateColors", ptr: crate::Ptr(crate::bridge_entry!(WcsTranslateColors)) },
     crate::Export { name: "GenerateCopyFilePaths", ptr: crate::Ptr(crate::bridge_entry!(GenerateCopyFilePaths)) },
 ];
-pub static ORDINALS: &[(u16, &str)] = &[];
+pub static ORDINALS: &[(u16, &str)] = &[
+    (62, "InternalGetPS2PreviewCRD"),
+    (63, "InternalRefreshCalibration"),
+    (99, "WcsGpCanInstallOrUninstallProfiles"),
+];
 
 // ---------------------------------------------------------------------------
 // Constants & Struct Layouts (<icm.h>, <wingdi.h>)

@@ -316,7 +316,7 @@ pub(super) const ACCOUNTS: &[(u32, &str, &str, u32)] = &[
     ),
 ];
 
-pub(super) fn known_sid(data: &[u8]) -> Option<(&'static str, &'static str, u32)> {
+pub(super) fn known_sid(data: &[u8]) -> Option<(String, String, u32)> {
     type Entry = (&'static str, &'static str, u32);
     static INDEX: std::sync::LazyLock<std::collections::HashMap<Vec<u8>, Entry>> =
         std::sync::LazyLock::new(|| {
@@ -327,29 +327,35 @@ pub(super) fn known_sid(data: &[u8]) -> Option<(&'static str, &'static str, u32)
                 })
                 .collect()
         });
-    INDEX.get(data).copied()
+    INDEX.get(data)
+        .map(|&(name, domain, usage)| (name.to_owned(), domain.to_owned(), usage))
+        .or_else(|| super::policy::sidmap::lookup_sid(data))
 }
 
-pub(super) fn known_account(value: &str) -> Option<(Vec<u8>, &'static str, u32)> {
+pub(super) fn known_account(value: &str) -> Option<(Vec<u8>, String, u32)> {
     let (qualifier, name) = match value.split_once('\\') {
         Some((domain, account)) => (Some(domain), account),
         None => (None, value),
     };
-    let &(kind, _, domain, usage) = ACCOUNTS.iter().find(|&&(kind, account, domain, _)| {
+    let Some(&(kind, _, domain, usage)) = ACCOUNTS.iter().find(|&&(kind, account, domain, _)| {
         qualifier.is_none_or(|q| q.eq_ignore_ascii_case(domain))
             && (account.eq_ignore_ascii_case(name)
                 || (kind == 23 && name.eq_ignore_ascii_case("LOCALSERVICE"))
                 || (kind == 24 && name.eq_ignore_ascii_case("NETWORKSERVICE")))
-    })?;
-    Some((sid::fixed_sid(kind)?, domain, usage))
+    }) else {
+        return super::policy::sidmap::lookup_account(value);
+    };
+    Some((sid::fixed_sid(kind)?, domain.to_owned(), usage))
 }
 
-// Every name in the fixed table is ASCII, so ANSI bytes and UTF-16 units
-// have the same count. On a successful query, lengths exclude the NUL.
+fn account_units(text: &str, wide: bool) -> usize {
+    if wide { text.encode_utf16().count() } else { text.len() }
+}
+
 unsafe fn put_account_text(text: &str, out: *mut u8, wide: bool) {
     if !out.is_null() {
         if wide {
-            strings::write_wide_buf(text, out.cast(), text.len() + 1);
+            strings::write_wide_buf(text, out.cast(), account_units(text, true) + 1);
         } else {
             strings::write_ansi_buf(text, out, text.len() + 1);
         }
@@ -380,15 +386,16 @@ unsafe fn lookup_name(
     let sid_cap = sid_size.read_unaligned() as usize;
     let domain_cap = domain_size.read_unaligned() as usize;
     sid_size.write_unaligned(data.len() as u32);
-    if sid_cap < data.len() || domain_cap <= domain.len() {
-        domain_size.write_unaligned(domain.len() as u32 + 1);
+    let units = account_units(&domain, wide);
+    if sid_cap < data.len() || domain_cap <= units {
+        domain_size.write_unaligned(units as u32 + 1);
         return err(ERROR_INSUFFICIENT_BUFFER, FALSE);
     }
     if !sid_out.is_null() {
         ptr::copy_nonoverlapping(data.as_ptr(), sid_out, data.len());
     }
-    put_account_text(domain, domain_out, wide);
-    domain_size.write_unaligned(domain.len() as u32);
+    put_account_text(&domain, domain_out, wide);
+    domain_size.write_unaligned(units as u32);
     usage.write_unaligned(kind);
     TRUE
 }
@@ -463,17 +470,19 @@ unsafe fn lookup_sid(
     };
     let ac = account_size.read_unaligned() as usize;
     let dc = domain_size.read_unaligned() as usize;
-    if ac <= name.len() || (dc <= group.len() && !group.is_empty()) {
-        account_size.write_unaligned(name.len() as u32 + 1);
-        domain_size.write_unaligned(group.len() as u32 + 1);
+    let n = account_units(&name, wide);
+    let d = account_units(&group, wide);
+    if ac <= n || (dc <= d && !group.is_empty()) {
+        account_size.write_unaligned(n as u32 + 1);
+        domain_size.write_unaligned(d as u32 + 1);
         return err(ERROR_INSUFFICIENT_BUFFER, FALSE);
     }
-    put_account_text(name, account, wide);
+    put_account_text(&name, account, wide);
     if dc != 0 {
-        put_account_text(group, domain, wide);
+        put_account_text(&group, domain, wide);
     }
-    account_size.write_unaligned(name.len() as u32);
-    domain_size.write_unaligned(group.len() as u32 + u32::from(dc == 0));
+    account_size.write_unaligned(n as u32);
+    domain_size.write_unaligned(d as u32 + u32::from(dc == 0));
     usage.write_unaligned(kind);
     TRUE
 }

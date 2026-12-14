@@ -68,13 +68,27 @@ mod audit;
 // @exports AccessCheckAndAuditAlarmA ObjectCloseAuditAlarmA ObjectOpenAuditAlarmA
 // @exports ObjectPrivilegeAuditAlarmA PrivilegedServiceAuditAlarmA AccessCheckAndAuditAlarmW
 // @exports ObjectCloseAuditAlarmW ObjectOpenAuditAlarmW ObjectPrivilegeAuditAlarmW
-// @exports PrivilegedServiceAuditAlarmW ObjectDeleteAuditAlarmW AuditQuerySystemPolicy
+// @exports PrivilegedServiceAuditAlarmW ObjectDeleteAuditAlarmW
 pub use self::audit::*;
+
+#[path = "advapi32/audit_policy.rs"]
+mod audit_policy;
+// @exports AuditComputeEffectivePolicyBySid AuditComputeEffectivePolicyByToken
+// @exports AuditEnumerateCategories AuditEnumeratePerUserPolicy AuditEnumerateSubCategories
+// @exports AuditFree AuditLookupCategoryGuidFromCategoryId AuditLookupCategoryIdFromCategoryGuid
+// @exports AuditLookupCategoryNameA AuditLookupCategoryNameW
+// @exports AuditLookupSubCategoryNameA AuditLookupSubCategoryNameW
+// @exports AuditQueryGlobalSaclA AuditQueryGlobalSaclW AuditQueryPerUserPolicy
+// @exports AuditQuerySecurity AuditQuerySystemPolicy
+// @exports AuditSetGlobalSaclA AuditSetGlobalSaclW AuditSetPerUserPolicy
+// @exports AuditSetSecurity AuditSetSystemPolicy
+pub use self::audit_policy::*;
 
 #[path = "advapi32/service_config.rs"]
 mod service_config;
 // @exports ChangeServiceConfigW ChangeServiceConfigA ChangeServiceConfig2A ChangeServiceConfig2W
 // @exports StartServiceW StartServiceA
+// @exports I_ScSetServiceBitsA I_ScSetServiceBitsW
 pub use self::service_config::*;
 
 #[path = "advapi32/efs.rs"]
@@ -100,12 +114,19 @@ mod safer;
 // @exports SaferComputeTokenFromLevel SaferiIsExecutableFileType SaferIdentifyLevel
 pub use self::safer::*;
 
+#[path = "advapi32/credential_protection.rs"]
+mod credential_protection;
+// @exports CredProtectA CredProtectW CredUnprotectA CredUnprotectW CredIsProtectedA CredIsProtectedW
+pub use self::credential_protection::*;
+
 #[path = "advapi32/credential_session.rs"]
 mod credential_session;
 // @exports CredMarshalCredentialA CredUnmarshalCredentialA CredIsMarshaledCredentialA
 // @exports CredMarshalCredentialW CredUnmarshalCredentialW CredIsMarshaledCredentialW CredReadA
 // @exports CredWriteA CredDeleteA CredGetSessionTypes CredEnumerateA CredReadDomainCredentialsA
 // @exports CredEnumerateW CredReadDomainCredentialsW
+// @exports CredWriteDomainCredentialsA CredWriteDomainCredentialsW
+// @exports CredFindBestCredentialA CredFindBestCredentialW CredGetTargetInfoA CredGetTargetInfoW
 pub use self::credential_session::*;
 
 #[path = "advapi32/conditional.rs"]
@@ -133,7 +154,7 @@ pub use self::sid::{
 mod registry_info;
 pub(crate) use self::registry_info::{
     registry_key_info, registry_native_open, registry_value_batch, registry_value_info,
-    registry_values_snapshot, RegistryKeyInfo,
+    registry_values_snapshot, win31_ini_mappings, RegistryKeyInfo,
 };
 
 #[path = "advapi32/registry_native_write.rs"]
@@ -247,6 +268,11 @@ pub use self::descriptor::{
     SetSecurityDescriptorGroup, SetSecurityDescriptorOwner, SetSecurityDescriptorSacl,
 };
 
+#[path = "advapi32/eventmore.rs"]
+mod eventmore;
+// @exports GetSiteSidFromToken
+pub use self::eventmore::GetSiteSidFromToken;
+
 #[path = "advapi32/eventlog.rs"]
 mod eventlog;
 // @exports BackupEventLogA BackupEventLogW OpenBackupEventLogA OpenBackupEventLogW
@@ -280,7 +306,7 @@ pub use self::etw::{
     ProcessTrace, QueryAllTracesA, QueryAllTracesW, QueryTraceA, QueryTraceW, StartTraceA,
     StartTraceW, StopTraceA, StopTraceW, TraceSetInformation, UpdateTraceA, UpdateTraceW,
 };
-pub(crate) use self::etw::{query_trace_processing_handle, trace_query_information};
+pub(crate) use self::etw::{query_realtime_consumer, query_trace_processing_handle, trace_query_information};
 
 // @exports CreateTraceInstanceId SetTraceCallback RemoveTraceCallback WmiEnumerateGuids WmiOpenBlock
 // @exports WmiCloseBlock WmiQueryGuidInformation WmiMofEnumerateResourcesA WmiMofEnumerateResourcesW
@@ -305,10 +331,16 @@ pub use self::etw::classic::{
     GetTraceEnableFlags, GetTraceEnableLevel, GetTraceLoggerHandle, RegisterTraceGuidsA,
     TraceEvent, TraceEventInstance, TraceMessage, TraceMessageVa,
 };
-pub(crate) use self::etw::classic::{classic_register, classic_register_host, classic_unregister};
+pub(crate) use self::etw::classic::{
+    classic_register, classic_register_host, classic_unregister, trace_classic_header,
+};
 
 #[path = "advapi32/sddl.rs"]
 mod sddl;
+pub use self::sddl::{
+    ConvertSDToStringSDRootDomainW, ConvertStringSDToSDDomainA, ConvertStringSDToSDDomainW,
+    ConvertStringSDToSDRootDomainW,
+};
 // @exports ConvertSecurityDescriptorToStringSecurityDescriptorA
 // @exports ConvertSecurityDescriptorToStringSecurityDescriptorW
 // @exports ConvertStringSecurityDescriptorToSecurityDescriptorA
@@ -350,12 +382,18 @@ pub(crate) use self::service_notify::{
 
 #[path = "advapi32/policy.rs"]
 mod policy;
+// @exports LsaICLookupNames LsaICLookupSids
+pub use crate::misc::sechost::{LsaICLookupNames, LsaICLookupSids};
+// @exports LsaCreateAccount LsaAddPrivilegesToAccount LsaRemovePrivilegesFromAccount LsaSetSystemAccessAccount
+// @exports LsaCreateSecret LsaDelete LsaOpenSecret LsaQuerySecret
+// @exports LsaCreateTrustedDomain LsaOpenTrustedDomain LsaQueryInfoTrustedDomain LsaSetInformationTrustedDomain
 // @exports LsaClose LsaEnumeratePrivileges LsaFreeMemory LsaLookupNames LsaLookupNames2
 // @exports LsaLookupPrivilegeDisplayName
 // @exports LsaLookupPrivilegeName LsaLookupSids LsaOpenPolicy
 // @exports LsaRegisterPolicyChangeNotification LsaUnregisterPolicyChangeNotification LsaGetUserName
 // @exports LsaQueryInformationPolicy LsaSetInformationPolicy LsaEnumerateAccountRights
 // @exports LsaEnumerateAccountsWithUserRight LsaEnumerateAccounts LsaEnumerateTrustedDomains
+// @exports LsaOpenAccount LsaGetSystemAccessAccount LsaEnumeratePrivilegesOfAccount
 // @exports LsaEnumerateTrustedDomainsEx LsaAddAccountRights LsaRemoveAccountRights
 // @exports LsaRetrievePrivateData LsaStorePrivateData LsaSetSecret LsaQueryTrustedDomainInfo
 // @exports LsaQueryTrustedDomainInfoByName LsaOpenTrustedDomainByName LsaSetTrustedDomainInformation
@@ -387,6 +425,11 @@ mod encryption_status;
 pub use self::encryption_status::{
     FileEncryptionStatusA, FileEncryptionStatusW,
 };
+
+#[path = "advapi32/service_more.rs"]
+mod service_more;
+// @exports WaitServiceState NotifyServiceStatusChange I_QueryTagInformation
+pub use self::service_more::{I_QueryTagInformation, NotifyServiceStatusChange, WaitServiceState};
 
 #[path = "advapi32/service_notify.rs"]
 mod service_notify;
@@ -1025,6 +1068,50 @@ fn resolve_key_with_access(h: HANDLE, required: u32) -> Result<String, u32> {
     Ok(path)
 }
 
+/// Unlike RegGetKeySecurity, preserve the distinction between an unconfigured
+/// key and a stored descriptor that happens to look like the default.
+pub(crate) fn registry_key_security(h: HANDLE) -> Result<Option<Vec<u8>>, u32> {
+    let reg = registry().lock().unwrap();
+    let name = resolve_key_with_access(h, 0x0002_0000)?; // READ_CONTROL
+    if !reg.keys.contains_key(&name) {
+        return Err(ERROR_FILE_NOT_FOUND);
+    }
+    Ok(reg.metadata.get(&name)
+        .and_then(|m| m.security.as_ref())
+        .map(|sd| sd.selected(7))) // owner, primary group and DACL
+}
+
+/// A policy is tied to the live key, even when a replacement at the same
+/// path has byte-for-byte identical security.
+pub(crate) struct RegistrySecuritySnapshot {
+    key: Arc<RegPath>,
+    pub(crate) descriptor: Vec<u8>,
+}
+
+impl PartialEq for RegistrySecuritySnapshot {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.key, &other.key) && self.descriptor == other.descriptor
+    }
+}
+
+/// Read machine policy under a single registry lock. A caller denied access
+/// to the key must still be subject to its DACL, not a weaker parent policy.
+pub(crate) fn machine_security_snapshot(paths: &[String]) -> Option<RegistrySecuritySnapshot> {
+    let mut reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+    // Policy belongs to the machine hive, independent of the caller's
+    // RegOverridePredefKey mapping. Registry metadata uses lowercase roots.
+    let root = predefined_name(configured_hive(true))?.to_ascii_lowercase();
+    for path in paths {
+        let name = join_reg_path(&root, path);
+        if let Some(sd) = reg.metadata.get(&name).and_then(|m| m.security.as_ref()) {
+            let descriptor = sd.selected(7);
+            let key = Arc::clone(&reg.open_key(&name, 0).path);
+            return Some(RegistrySecuritySnapshot { key, descriptor });
+        }
+    }
+    None
+}
+
 fn join_reg_path(base: &str, sub: &str) -> String {
     let mut out = base.to_string();
     for seg in sub.split(['\\', '/']).filter(|s| !s.is_empty()) {
@@ -1623,6 +1710,104 @@ pub unsafe extern "win64" fn RegSetValueExW(key: HANDLE, name: LPCWSTR, _r: u32,
     ERROR_SUCCESS
 }
 
+/// Publish a prevalidated batch under a single child of a live registry key.
+/// The final check may link preallocated storage, but must never call the
+/// guest or reenter the registry. No fallible operation follows it.
+pub(crate) fn set_registry_child_values(
+    key: HANDLE,
+    child: &str,
+    values: Vec<(String, u32, Vec<u8>)>,
+    before_commit: impl FnOnce() -> Result<(), u32>,
+) -> Result<(), u32> {
+    if child.is_empty() || child.contains(['\\', '/', '\0']) {
+        return Err(ERROR_INVALID_PARAMETER);
+    }
+    let mut reg = registry().lock().unwrap();
+    let parent = resolve_key_with_access(key, 4 /* KEY_CREATE_SUB_KEY */)?;
+    if !reg.keys.contains_key(&parent) {
+        return Err(ERROR_KEY_DELETED);
+    }
+    let path = join_reg_path(&parent, child);
+    let create = !reg.keys.contains_key(&path);
+    let (target, access) = if create { (&parent, 4) } else { (&path, 2) };
+    if let Some(sd) = reg.metadata.get(target).and_then(|m| m.security.as_ref()) {
+        user_object_check(&sd.selected(7), access, [0x20019, 0x20006, 0x20019, 0xf003f])?;
+    }
+    before_commit()?;
+    let mut fired = Vec::new();
+    if create {
+        let volatile = reg.metadata.get(&parent).is_some_and(|m| m.volatile);
+        reg.metadata.entry(path.clone()).or_default().volatile = volatile;
+        reg.key_names.insert(path.clone(), child.to_owned());
+        reg.record_write(&parent);
+        fired = reg.take_triggered(&[&parent], REG_NOTIFY_CHANGE_NAME);
+    }
+    let vals = reg.keys.entry(path.clone()).or_default();
+    for (name, ty, data) in values {
+        vals.insert(name.to_ascii_lowercase(), RegValue { name, ty, data });
+    }
+    reg.record_write(&path);
+    fired.extend(reg.take_triggered(&[&path], REG_NOTIFY_CHANGE_LAST_SET));
+    drop(reg);
+    signal_reg_events(fired);
+    Ok(())
+}
+
+/// Replace a versioned index and rename its binary values atomically. Both
+/// the original index and every destination are checked under the write lock.
+pub(crate) fn migrate_registry_index(
+    key: HANDLE,
+    source: &str,
+    expected: &[u8],
+    target: &str,
+    index: Vec<u8>,
+    moves: &[(String, String)],
+    item_limit: usize,
+    mut budget: usize,
+) -> Result<(), u32> {
+    use crate::types::err::{ERROR_ALREADY_EXISTS, ERROR_INVALID_DATA, ERROR_NOT_ENOUGH_MEMORY};
+    let mut reg = registry().lock().unwrap();
+    let path = resolve_key_with_access(key, 3 /* KEY_QUERY_VALUE | KEY_SET_VALUE */)?;
+    let vals = reg.keys.get_mut(&path).ok_or(ERROR_KEY_DELETED)?;
+    let src = source.to_ascii_lowercase();
+    let dst = target.to_ascii_lowercase();
+    let old = vals.get(&src).ok_or(ERROR_FILE_NOT_FOUND)?;
+    if old.ty != REG_SZ || old.data != expected {
+        return Err(ERROR_INVALID_DATA);
+    }
+    let mut seen = std::collections::BTreeSet::from([src.clone(), dst.clone()]);
+    if src == dst || vals.contains_key(&dst) {
+        return Err(ERROR_ALREADY_EXISTS);
+    }
+    for (from, to) in moves {
+        let from = from.to_ascii_lowercase();
+        let to = to.to_ascii_lowercase();
+        let item = vals.get(&from).ok_or(ERROR_FILE_NOT_FOUND)?;
+        if item.ty != REG_BINARY || !seen.insert(from) || !seen.insert(to.clone()) {
+            return Err(ERROR_INVALID_DATA);
+        }
+        if vals.contains_key(&to) {
+            return Err(ERROR_ALREADY_EXISTS);
+        }
+        if item.data.len() > item_limit {
+            return Err(ERROR_NOT_ENOUGH_MEMORY);
+        }
+        budget = budget.checked_sub(item.data.len()).ok_or(ERROR_NOT_ENOUGH_MEMORY)?;
+    }
+    for (from, to) in moves {
+        let mut item = vals.remove(&from.to_ascii_lowercase()).unwrap();
+        item.name = to.clone();
+        vals.insert(to.to_ascii_lowercase(), item);
+    }
+    vals.remove(&src);
+    vals.insert(dst, RegValue { name: target.to_owned(), ty: REG_BINARY, data: index });
+    reg.record_write(&path);
+    let fired = reg.take_triggered(&[&path], REG_NOTIFY_CHANGE_LAST_SET);
+    drop(reg);
+    signal_reg_events(fired);
+    Ok(())
+}
+
 pub unsafe extern "win64" fn RegFlushKey(key: HANDLE) -> u32 {
     resolve_key_path(key).map_or_else(|e| e, |_| ERROR_SUCCESS)
 }
@@ -1715,13 +1900,42 @@ pub unsafe extern "win64" fn RegDeleteKeyExW(key: HANDLE, sub: LPCWSTR, _sam: u3
 }
 
 pub unsafe extern "win64" fn RegDeleteTreeW(key: HANDLE, sub: LPCWSTR) -> u32 {
+    let sub = crate::strings::from_wide_opt(sub).unwrap_or_default();
+    delete_tree_if(key, &sub, |_, _| true)
+}
+
+/// Delete an instance only while its originally opened child still owns the
+/// specified REG_SZ. Re-check both under the lock that retires the keys.
+pub(crate) fn delete_tree_if_child_string(
+    root: HANDLE, sub: &str, child: HANDLE, leaf: &str, name: &str, expected: &str,
+) -> u32 {
+    if sub.is_empty() || leaf.is_empty() || leaf.contains(['\\', '/']) {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let expected: Vec<_> = expected.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+    delete_tree_if(root, sub, |reg, full| {
+        // An overridden machine root may be a read-only handle. Resolve its
+        // grant under the same registry lock as the identity comparison.
+        if resolve_key_with_access(root, 0x0001_000b).is_err() {
+            return false;
+        }
+        let Ok(path) = resolve_key_with_access(child, 1) else { return false };
+        path == join_reg_path(full, leaf)
+            && reg.keys.get(&path)
+                .and_then(|values| values.get(&name.to_ascii_lowercase()))
+                .is_some_and(|value| value.ty == REG_SZ && value.data == expected)
+    })
+}
+
+fn delete_tree_if(
+    key: HANDLE, sub_str: &str, matches: impl FnOnce(&Registry, &str) -> bool,
+) -> u32 {
     let mut reg = registry().lock().unwrap();
     let base = match resolve_key_path(key) {
         Ok(path) => path,
         Err(error) => return error,
     };
-    let sub_str = crate::strings::from_wide_opt(sub).unwrap_or_default();
-    let full = join_reg_path(&base, &sub_str);
+    let full = join_reg_path(&base, sub_str);
     let prefix = format!("{full}\\");
     // A path containing only separators must never retire the caller's own
     // key. In particular, do not delete or recursively clear an entire hive.
@@ -1733,7 +1947,7 @@ pub unsafe extern "win64" fn RegDeleteTreeW(key: HANDLE, sub: LPCWSTR) -> u32 {
             return error;
         }
     }
-    if !reg.keys.contains_key(&full) {
+    if !reg.keys.contains_key(&full) || !matches(&reg, &full) {
         return ERROR_FILE_NOT_FOUND;
     }
     let retired: Vec<_> = reg.open_paths.keys()
@@ -2804,7 +3018,7 @@ const SE_SACL_PRESENT: u16 = 0x0010;
 const SE_SACL_DEFAULTED: u16 = 0x0020;
 const SE_SELF_RELATIVE: u16 = 0x8000;
 
-const ERROR_NONE_MAPPED: u32 = 1332;
+use crate::types::err::ERROR_NONE_MAPPED;
 const ERROR_INVALID_SID: u32 = 1337;
 const ERROR_INVALID_SECURITY_DESCR: u32 = 1338;
 
@@ -3460,6 +3674,7 @@ enum ServiceHandler {
 
 struct ServiceEntry {
     service_bits: std::sync::atomic::AtomicU32,
+    run: std::sync::Mutex<Option<ServiceRun>>,
     security: std::sync::Mutex<Option<object_security::Security>>,
     // A stable resume cursor survives records being removed between pages.
     sequence: u32,
@@ -3475,6 +3690,7 @@ impl ServiceEntry {
         static SEQUENCE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
         Self {
             sequence: SEQUENCE.fetch_add(1, Ordering::Relaxed),
+            run: std::sync::Mutex::default(),
             service_bits: std::sync::atomic::AtomicU32::new(0),
             security: std::sync::Mutex::default(),
             name,
@@ -3520,6 +3736,14 @@ impl handles::KObject for ServiceHandleObj {
 struct ServiceStatusHandleObj {
     entry: Arc<ServiceEntry>,
 }
+
+pub(crate) fn service_status_handle_name(handle: HANDLE) -> Option<String> {
+    let sh = handles::get_as::<ServiceStatusHandleObj>(handle)?;
+    let entry = &sh.entry;
+    let table = services().lock().unwrap();
+    Arc::ptr_eq(table.get(&entry.name.to_ascii_lowercase())?, entry)
+        .then(|| entry.name.clone())
+}
 impl handles::KObject for ServiceStatusHandleObj {
     fn type_name(&self) -> &'static str {
         "ServiceStatusHandle"
@@ -3533,6 +3757,30 @@ fn services() -> &'static std::sync::Mutex<std::collections::HashMap<String, Arc
     static SVCS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, Arc<ServiceEntry>>>> =
         std::sync::OnceLock::new();
     SVCS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct ServiceRun {
+    pub start_secs: u32,
+    pub permission_errors: u32,
+}
+
+/// Keep measured counters on the service object. Recreating a service with
+/// the same name or restarting it must not preserve the previous run.
+pub(crate) fn guest_server_run(permission_error: bool) -> Option<ServiceRun> {
+    let entry = services().lock().unwrap().get("lanmanserver")?.clone();
+    let mut run = entry.run.lock().unwrap();
+    let current = run.as_mut()?;
+    if permission_error {
+        current.permission_errors = current.permission_errors.saturating_add(1);
+    }
+    Some(*current)
+}
+
+pub(crate) fn guest_workstation_run() -> Option<ServiceRun> {
+    let entry = services().lock().unwrap().get("lanmanworkstation")?.clone();
+    let run = *entry.run.lock().unwrap();
+    run
 }
 
 /// Only active, local guest services can advertise guest server flags.
@@ -3581,8 +3829,21 @@ pub unsafe extern "win64" fn SetServiceBits(
 pub(crate) fn power_event_handler(
     handle: HANDLE,
 ) -> Result<Arc<dyn Fn() -> Option<(usize, usize)> + Send + Sync>, u32> {
-    const SERVICE_RUNNING: u32 = 4;
     const SERVICE_ACCEPT_POWEREVENT: u32 = 0x40;
+    service_event_handler(handle, SERVICE_ACCEPT_POWEREVENT)
+}
+
+pub(crate) fn service_sequence(handle: HANDLE) -> Option<u32> {
+    let object = handles::get_as::<ServiceHandleObj>(handle)?;
+    let entry = &object.entry;
+    let table = services().lock().unwrap();
+    Arc::ptr_eq(table.get(&entry.name.to_ascii_lowercase())?, entry).then_some(entry.sequence)
+}
+
+pub(crate) fn service_event_handler(
+    handle: HANDLE, required: u32,
+) -> Result<Arc<dyn Fn() -> Option<(usize, usize)> + Send + Sync>, u32> {
+    const SERVICE_RUNNING: u32 = 4;
     let object = handles::get_as::<ServiceHandleObj>(handle).ok_or(ERROR_INVALID_HANDLE)?;
     let weak = Arc::downgrade(&object.entry);
     let name = object.entry.name.to_ascii_lowercase();
@@ -3592,7 +3853,7 @@ pub(crate) fn power_event_handler(
             return None;
         }
         let status = *entry.status.lock().unwrap();
-        if status.dwCurrentState != SERVICE_RUNNING || status.dwControlsAccepted & SERVICE_ACCEPT_POWEREVENT == 0 {
+        if status.dwCurrentState != SERVICE_RUNNING || status.dwControlsAccepted & required != required {
             return None;
         }
         let handler = *entry.handler.lock().unwrap();
@@ -3918,16 +4179,18 @@ pub unsafe extern "win64" fn ControlService(
     dw_control: u32,
     lp_service_status: *mut SERVICE_STATUS,
 ) -> BOOL {
-    if lp_service_status.is_null() {
+    let output_valid = || !lp_service_status.is_null() && crate::kernel32::memory::inaccessible(
+        lp_service_status as usize, std::mem::size_of::<SERVICE_STATUS>(), true,
+    ).is_none();
+    if !output_valid() {
         return err(ERROR_INVALID_PARAMETER, FALSE);
     }
     let Some(svc) = handles::get_as::<ServiceHandleObj>(h_service) else {
         return err(ERROR_INVALID_HANDLE, FALSE);
     };
-    let handler = *svc.entry.handler.lock().unwrap();
-    let Some(handler) = handler else {
+    if svc.entry.handler.lock().unwrap().is_none() {
         return err(ERROR_SERVICE_NOT_ACTIVE, FALSE);
-    };
+    }
     let cur = *svc.entry.status.lock().unwrap();
     let accepted = match dw_control {
         SERVICE_CONTROL_INTERROGATE | 128..=255 => true,
@@ -3939,6 +4202,24 @@ pub unsafe extern "win64" fn ControlService(
     if !accepted {
         return err(ERROR_INVALID_SERVICE_CONTROL, FALSE);
     }
+    if dw_control == 0x60 {
+        let forward = crate::misc::sechost::should_forward_low_resources(&svc.entry.name);
+        if !output_valid() {
+            return err(ERROR_INVALID_PARAMETER, FALSE);
+        }
+        if !forward {
+            lp_service_status.write_unaligned(*svc.entry.status.lock().unwrap());
+            return TRUE;
+        }
+        if !services().lock().unwrap().get(&svc.entry.name.to_ascii_lowercase())
+            .is_some_and(|e| Arc::ptr_eq(e, &svc.entry)) {
+            return err(ERROR_SERVICE_NOT_ACTIVE, FALSE);
+        }
+    }
+    // The notification callback may have replaced or removed the handler.
+    let Some(handler) = *svc.entry.handler.lock().unwrap() else {
+        return err(ERROR_SERVICE_NOT_ACTIVE, FALSE);
+    };
     // Invoke handler with NO locks held so handler can call SetServiceStatus re-entrantly.
     match handler {
         ServiceHandler::Legacy(proc_addr) => {
@@ -3947,12 +4228,14 @@ pub unsafe extern "win64" fn ControlService(
         ServiceHandler::Ex(proc_addr, ctx) => {
             let rc = crate::call_guest8(proc_addr, dw_control as u64, 0, 0, ctx as u64, 0, 0, 0, 0) as u32;
             if rc != ERROR_SUCCESS {
+                if !output_valid() { return err(ERROR_INVALID_PARAMETER, FALSE); }
                 let updated = *svc.entry.status.lock().unwrap();
                 std::ptr::write_unaligned(lp_service_status, updated);
                 return err(rc, FALSE);
             }
         }
     }
+    if !output_valid() { return err(ERROR_INVALID_PARAMETER, FALSE); }
     let updated = *svc.entry.status.lock().unwrap();
     std::ptr::write_unaligned(lp_service_status, updated);
     TRUE
@@ -7364,6 +7647,11 @@ pub unsafe extern "win64" fn CredWriteW(cred_ptr: *const c_void, flags: u32) -> 
             TRUE
         }
         CRED_PERSIST_LOCAL_MACHINE | CRED_PERSIST_ENTERPRISE => {
+            // A session-only domain password must not migrate into a file
+            // through a preserve-blob metadata update.
+            if c.cred_type == 2 && preserve_blob {
+                return err(crate::types::err::ERROR_NOT_SUPPORTED, FALSE);
+            }
             let _guard = match acquire_cred_store_lock() {
                 Ok(g) => g,
                 Err(_) => return err(ERROR_WRITE_FAULT_CRED, FALSE),
@@ -7443,9 +7731,15 @@ pub unsafe extern "win64" fn CredReadW(target: LPCWSTR, ty: u32, _flags: u32, ou
             found
         }
     };
-    let Some(e) = entry else {
+    let Some(mut e) = entry else {
         return err(ERROR_NOT_FOUND, FALSE);
     };
+
+    // CRED_TYPE_DOMAIN_PASSWORD and DOMAIN_CERTIFICATE blobs are reserved
+    // for authentication packages, not returned by application reads.
+    if matches!(ty, 2 | 3) {
+        e.blob.clear();
+    }
 
     // Pack `CredentialW` + `CredentialAttributeW[]` + strings + blobs into one heap allocation for `CredFree`.
     let target_w = crate::strings::to_wide_z(&e.target_name);
@@ -7632,6 +7926,23 @@ pub(crate) fn test_power_service(proc_addr: usize, context: usize) -> (HANDLE, H
     let service = handles::insert(Arc::new(ServiceHandleObj { access: 4, entry: entry.clone() }));
     let status = handles::insert(Arc::new(ServiceStatusHandleObj { entry: entry.clone() }));
     (service, status, Fixture { key, entry, service, status })
+}
+
+// Give native provider tests a private token, without changing process rights
+// or adding an access-check override to any production mutation path.
+#[cfg(test)]
+pub(crate) fn test_admin_token() -> impl Drop {
+    struct Restore(Option<Arc<TokenObj>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            set_current_thread_impersonation_token(self.0.take());
+        }
+    }
+    let restore = Restore(current_thread_impersonation_token());
+    let token = new_token_obj(TOKEN_IMPERSONATION, SECURITY_IMPERSONATION, 8);
+    token.state.lock().unwrap().groups.push((build_sid(5, &[32, 544]), SE_GROUP_ENABLED));
+    set_current_thread_impersonation_token(Some(token));
+    restore
 }
 
 #[cfg(test)]

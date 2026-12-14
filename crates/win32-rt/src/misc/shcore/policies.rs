@@ -33,7 +33,10 @@ enum Constraint {
 struct Rule(Guid, &'static str, &'static str, Constraint);
 use Constraint::*;
 
+const DEFAULT_LIBRARIES_LOCATION: Guid = guid("b306baa3-3afa-4664-8cfa-900446d72749");
+
 const RULES: &[Rule] = &[
+    Rule(DEFAULT_LIBRARIES_LOCATION, SHELL, "DefaultLibrariesLocation", Text),
     Rule(
         guid("1ff8f603-056a-4f52-89cc-82ad1ca1c19a"),
         EXPLORER,
@@ -267,6 +270,15 @@ pub(super) unsafe extern "win64" fn SHWindowsPolicyGetValue(
         return UNEXPECTED;
     };
     read(rule, [MACHINE, USER], data, bytes)
+}
+
+pub(crate) fn library_policy_enabled() -> bool {
+    let mut path = [0u16; 260];
+    let mut size = std::mem::size_of_val(&path) as DWORD;
+    let hr = unsafe {
+        SHWindowsPolicyGetValue(&DEFAULT_LIBRARIES_LOCATION, path.as_mut_ptr().cast(), &mut size)
+    };
+    hr >= 0 && size >= 2
 }
 
 pub(super) unsafe extern "win64" fn SHWindowsPolicy(id: *const Guid) -> BOOL {

@@ -286,6 +286,15 @@ pub use devices::{
 // @exports SetupDiRemoveDevice SetupDiRemoveDeviceInterface SetupDiGetDeviceInterfaceAlias
 
 mod devices;
+mod setup150;
+mod runonce153;
+pub use runonce153::{pSetupAccessRunOnceNodeList, pSetupDestroyRunOnceNodeList};
+// @exports pSetupAccessRunOnceNodeList pSetupDestroyRunOnceNodeList
+mod mini153;
+pub use mini153::{AddMiniIconToList, pSetupAddMiniIconToList};
+// @exports AddMiniIconToList pSetupAddMiniIconToList
+pub use setup150::AcquireSCMLock;
+// @exports AcquireSCMLock
 pub use devices::{
     SetupDiCreateDeviceInfoList, SetupDiCreateDeviceInfoListExA, SetupDiCreateDeviceInfoListExW,
     SetupDiDestroyDeviceInfoList, SetupDiGetDeviceInfoListClass, SetupDiGetDeviceInfoListDetailA,
@@ -596,7 +605,7 @@ pub use cfgmgr::{
 // @exports SwDeviceCreate SwDeviceClose SwDeviceGetLifetime SwDeviceSetLifetime
 // @exports SwDeviceInterfaceRegister SwDeviceInterfaceSetState SwDevicePropertySet SwDeviceInterfacePropertySet SwMemFree
 
-mod cfgmgr;
+pub(crate) mod cfgmgr;
 pub(crate) use cfgmgr::notify_hid_change;
 pub use cfgmgr::{
     SetupDiDrawMiniIcon, SetupDiGetClassBitmapIndex, SetupDiLoadClassIcon, SetupDiGetClassImageList,
@@ -614,7 +623,7 @@ pub use cfgmgr::{
     CM_Get_HW_Prof_FlagsA, CM_Get_HW_Prof_Flags_ExA,
     CM_Get_HW_Prof_FlagsW, CM_Get_HW_Prof_Flags_ExW,
     CM_Is_Dock_Station_Present, CM_Is_Dock_Station_Present_Ex,
-    SetupDiDeleteDevRegKey, SetupDiDeleteDeviceInterfaceRegKey,
+    SetupDiDeleteDevRegKey, SetupDiDeleteDeviceRegKey, SetupDiDeleteDeviceInterfaceRegKey,
     CM_Delete_DevNode_Key, CM_Delete_DevNode_Key_Ex,
     CM_Delete_Device_Interface_KeyA, CM_Delete_Device_Interface_Key_ExA,
     CM_Delete_Device_Interface_KeyW, CM_Delete_Device_Interface_Key_ExW,
@@ -697,7 +706,7 @@ pub use cfgmgr::{
 // @exports CM_Get_HW_Prof_FlagsA CM_Get_HW_Prof_Flags_ExA
 // @exports CM_Get_HW_Prof_FlagsW CM_Get_HW_Prof_Flags_ExW
 // @exports CM_Is_Dock_Station_Present CM_Is_Dock_Station_Present_Ex
-// @exports SetupDiDeleteDevRegKey SetupDiDeleteDeviceInterfaceRegKey
+// @exports SetupDiDeleteDevRegKey SetupDiDeleteDeviceRegKey SetupDiDeleteDeviceInterfaceRegKey
 // @exports CM_Delete_DevNode_Key CM_Delete_DevNode_Key_Ex
 // @exports CM_Delete_Device_Interface_KeyA CM_Delete_Device_Interface_Key_ExA
 // @exports CM_Delete_Device_Interface_KeyW CM_Delete_Device_Interface_Key_ExW
@@ -782,8 +791,31 @@ pub use support::*;
 // @exports SetupOpenLog SetupCloseLog SetupLogErrorA SetupLogErrorW
 // @exports pSetupGuidFromString pSetupStringFromGuid pSetupIsGuidNull
 // @exports ConcatenatePaths MyGetFileTitle GetSetFileTimestamp
+// @exports CenterWindowRelativeToParent GetVersionInfoFromImage pSetupMakeSurePathExists
+// @exports AddTagToGroupOrderListEntry pSetupAddTagToGroupOrderListEntry
+
+mod propsheets;
+pub use propsheets::*;
+// @exports SetupDiGetClassDevPropertySheetsA SetupDiGetClassDevPropertySheetsW
+// @exports ExtensionPropSheetPageProc SetupDiGetWizardPage
 
 mod strings;
+mod text71;
+mod paths75;
+mod txt98;
+mod dev110;
+pub use dev110::ShouldDeviceBeExcluded;
+// @exports ShouldDeviceBeExcluded
+pub use txt98::*;
+// @exports pSetupAppendStringToMultiSz AppendStringToMultiSz ReadAsciiOrUnicodeTextFile DestroyTextFileReadBuffer GetCurrentDriverSigningPolicy
+// @exports InfIsFromOemLocation pSetupDirectoryIdToPath pSetupGetOsLoaderDriveAndPath pSetupGetVersionDatum
+pub use paths75::{InfIsFromOemLocation, pSetupDirectoryIdToPath, pSetupGetOsLoaderDriveAndPath, pSetupGetVersionDatum};
+pub use text71::{DelimStringToMultiSz, FreeStringArray, LookUpStringInTable, MultiSzFromSearchControl};
+// @exports DelimStringToMultiSz FreeStringArray LookUpStringInTable MultiSzFromSearchControl
+mod retail;
+pub use retail::*;
+// @exports pSetupStringTableEnum StringTableEnum DriverStoreEnumDriverPackageW DriverStoreEnumDriverPackageA
+// @exports QueryMultiSzValueToArray SetArrayToMultiSzValue RetrieveServiceConfig
 pub use strings::*;
 // @exports StringTableInitialize StringTableInitializeEx StringTableDuplicate StringTableDestroy
 // @exports StringTableAddString StringTableAddStringEx StringTableLookUpString StringTableLookUpStringEx
@@ -875,7 +907,7 @@ pub use inf::{
     SetupDiGetINFClassW, SetupEnumInfSectionsA, SetupEnumInfSectionsW, SetupFindFirstLineA, SetupFindFirstLineW,
     SetupFindNextLine, SetupFindNextMatchLineA, SetupFindNextMatchLineW, SetupGetBinaryField, SetupGetFieldCount,
     SetupGetInfFileListA, SetupGetInfFileListW, SetupGetInfInformationA, SetupGetInfInformationW,
-    SetupGetIntField, SetupGetLineByIndexA, SetupGetLineByIndexW, SetupGetLineCountA, SetupGetLineCountW,
+    SetupGetInfSections, SetupGetIntField, SetupGetLineByIndexA, SetupGetLineByIndexW, SetupGetLineCountA, SetupGetLineCountW,
     SetupGetLineTextA, SetupGetLineTextW, SetupGetMultiSzFieldA, SetupGetMultiSzFieldW,
     SetupGetSourceFileLocationA, SetupGetSourceFileLocationW, SetupGetSourceFileSizeA, SetupGetSourceFileSizeW,
     SetupGetSourceInfoA, SetupGetSourceInfoW, SetupGetStringFieldA, SetupGetStringFieldW, SetupGetTargetPathA,
@@ -890,7 +922,7 @@ pub use inf::{
 // @exports SetupDiGetINFClassW SetupEnumInfSectionsA SetupEnumInfSectionsW SetupFindFirstLineA
 // @exports SetupFindFirstLineW SetupFindNextLine SetupFindNextMatchLineA SetupFindNextMatchLineW
 // @exports SetupGetBinaryField SetupGetFieldCount SetupGetInfFileListA SetupGetInfFileListW
-// @exports SetupGetInfInformationA SetupGetInfInformationW SetupGetIntField SetupGetLineByIndexA
+// @exports SetupGetInfInformationA SetupGetInfInformationW SetupGetInfSections SetupGetIntField SetupGetLineByIndexA
 // @exports SetupGetLineByIndexW SetupGetLineCountA SetupGetLineCountW SetupGetLineTextA SetupGetLineTextW
 // @exports SetupGetMultiSzFieldA SetupGetMultiSzFieldW SetupGetSourceFileLocationA SetupGetSourceFileLocationW
 // @exports SetupGetSourceFileSizeA SetupGetSourceFileSizeW SetupGetSourceInfoA SetupGetSourceInfoW

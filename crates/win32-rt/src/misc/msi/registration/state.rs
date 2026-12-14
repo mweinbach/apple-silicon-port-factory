@@ -96,12 +96,21 @@ pub(in crate::misc::msi) fn feature_state(
 ) -> Result<INSTALLSTATE, u32> {
     let code = packed(product).ok_or(ERROR_INVALID_PARAMETER)?;
     let (mode, user) = Context::resolve(ctx, sid)?;
-    let key = registered(mode, &user, "Features", &code).ok_or(ERROR_UNKNOWN_PRODUCT)?;
+    let _pin = install137::ContextPin::acquire(false)?;
+    crate::misc::msi::cache238::cached_feature_state(ctx, &user, &code, feature, || {
+        read_feature_state(mode, &user, &code, feature)
+    })
+}
+
+fn read_feature_state(
+    mode: Context, user: &str, code: &str, feature: &str,
+) -> Result<INSTALLSTATE, u32> {
+    let key = registered(mode, user, "Features", code).ok_or(ERROR_UNKNOWN_PRODUCT)?;
     let parent = key.text(feature)?.ok_or(ERROR_UNKNOWN_FEATURE)?;
     if parent.starts_with('\u{6}') {
         return Ok(INSTALLSTATE_ABSENT);
     }
-    let Some(data) = user_product(&user, &code, "Features") else {
+    let Some(data) = user_product(user, code, "Features") else {
         return Ok(INSTALLSTATE_ADVERTISED);
     };
     let Some(components) = data.text(feature)? else {
@@ -117,10 +126,10 @@ pub(in crate::misc::msi) fn feature_state(
             break;
         };
         let component = packed(&guid).ok_or(ERROR_BAD_CONFIGURATION)?;
-        let Some(key) = component_key(&user, &component) else {
+        let Some(key) = component_key(user, &component) else {
             return Ok(INSTALLSTATE_ADVERTISED);
         };
-        let Some(path) = key.text(&code)? else {
+        let Some(path) = key.text(code)? else {
             return Ok(INSTALLSTATE_ADVERTISED);
         };
         source |= is_source(&path);

@@ -78,6 +78,58 @@ fn tables() -> &'static Mutex<HashMap<usize, Table>> {
     TABLES.get_or_init(Default::default)
 }
 
+pub(in crate::misc::setupapi) struct EnumEntry {
+    pub id: u32,
+    pub text: Vec<u8>,
+    pub extra: Vec<u8>,
+}
+
+// Guest callbacks can grow or destroy the table. Use only the private arena
+// bounds and retain the bytes independently until enumeration finishes.
+pub(in crate::misc::setupapi) fn enum_entries(
+    handle: HANDLE,
+    capacity: Option<u32>,
+) -> Option<Vec<EnumEntry>> {
+    let tables = tables().lock().unwrap();
+    let t = tables.get(&(handle as usize))?;
+    if capacity.is_some_and(|n| n < t.extra) || t.next > 64 * 1024 * 1024 {
+        return None;
+    }
+    let mut result = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    result.try_reserve_exact(t.text_bytes.len()).ok()?;
+    seen.try_reserve(t.text_bytes.len()).ok()?;
+    for bucket in 0..BUCKETS {
+        let mut link = (bucket * 4) as usize;
+        loop {
+            let id = u32::from_le_bytes(t.data.get(link..link + 4)?.try_into().ok()?);
+            if id == END {
+                break;
+            }
+            if id as usize <= link || !seen.insert(id) {
+                return None;
+            }
+            let end = t.extra_start(id)?;
+            link = id as usize;
+            let text = t.data.get(link + 4..end)?;
+            if !text.ends_with(&[0, 0]) {
+                return None;
+            }
+            let extra = if capacity.is_some() {
+                t.data.get(end..end + t.extra as usize)?.to_vec()
+            } else {
+                Vec::new()
+            };
+            result.push(EnumEntry {
+                id,
+                text: text.to_vec(),
+                extra,
+            });
+        }
+    }
+    (result.len() == t.text_bytes.len()).then_some(result)
+}
+
 fn register(mut table: Table) -> HANDLE {
     table.refresh_header();
     let handle = std::ptr::from_mut(table.header.as_mut()).cast();

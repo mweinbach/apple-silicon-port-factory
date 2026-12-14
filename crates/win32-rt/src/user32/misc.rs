@@ -27,10 +27,10 @@ pub use jobs::UserHandleGrantAccess;
 
 mod legacy;
 // @exports AlignRects CharNextExW CharPrevExW DisableProcessWindowsGhosting GetAppCompatFlags GetAppCompatFlags2
-// @exports IsImmersiveProcess LoadLocalFonts MBToWCSEx SetDebugErrorLevel SetSysColorsTemp WCSToMBEx
+// @exports IsImmersiveProcess LoadLocalFonts LoadRemoteFonts MBToWCSEx SetDebugErrorLevel SetSysColorsTemp WCSToMBEx
 pub use legacy::{
     AlignRects, CharNextExW, CharPrevExW, DisableProcessWindowsGhosting, GetAppCompatFlags,
-    GetAppCompatFlags2, IsImmersiveProcess, LoadLocalFonts, MBToWCSEx, SetDebugErrorLevel,
+    GetAppCompatFlags2, IsImmersiveProcess, LoadLocalFonts, LoadRemoteFonts, MBToWCSEx, SetDebugErrorLevel,
     SetSysColorsTemp, WCSToMBEx,
 };
 pub(crate) use legacy::{disable_process_windows_ghosting, is_process_windows_ghosting_disabled};
@@ -148,7 +148,9 @@ pub use settings::{
     GetAutoRotationState, GetDisplayAutoRotationPreferences, SetDisplayAutoRotationPreferences,
     ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy, ShutdownBlockReasonQuery,
 };
-pub(crate) use settings::get_display_auto_rotation_preferences_by_process_id;
+pub(crate) use settings::{
+    get_display_auto_rotation_preferences_by_process_id, set_auto_rotation,
+};
 
 pub(super) fn forget_window_settings(hwnd: usize) {
     super::dde::quality::forget(hwnd);
@@ -477,10 +479,29 @@ pub unsafe extern "win64" fn GetSystemMetrics(index: i32) -> i32 {
         0x1000 => 0,                                                      // SM_REMOTESESSION
         0x2000 => 0,                                                      // SM_SHUTTINGDOWN
         0x2001 => 0,                                                      // SM_REMOTECONTROL
-        0x2003 => if is_ios { 0 } else { 1 },                             // SM_CONVERTIBLESLATEMODE (1 = not slate)
-        0x2004 => 0,                                                      // SM_SYSTEMDOCKED
+        0x2003 => {
+            let ov = CONVERTIBLE_SLATE_OVERRIDE.load(Ordering::Acquire);
+            if ov >= 0 { ov as i32 } else if is_ios { 0 } else { 1 }
+        } // SM_CONVERTIBLESLATEMODE (1 = not slate)
+        0x2004 => {
+            let ov = SYSTEM_DOCKED_OVERRIDE.load(Ordering::Acquire);
+            if ov >= 0 { ov as i32 } else { 0 }
+        } // SM_SYSTEMDOCKED
         _ => 0,                                                           // Undefined index: Windows returns 0
     }
+}
+
+static CONVERTIBLE_SLATE_OVERRIDE: std::sync::atomic::AtomicI8 =
+    std::sync::atomic::AtomicI8::new(-1);
+static SYSTEM_DOCKED_OVERRIDE: std::sync::atomic::AtomicI8 =
+    std::sync::atomic::AtomicI8::new(-1);
+
+pub(crate) fn set_convertible_slate_override(val: i8) {
+    CONVERTIBLE_SLATE_OVERRIDE.store(val, Ordering::Release);
+}
+
+pub(crate) fn set_system_docked_override(val: i8) {
+    SYSTEM_DOCKED_OVERRIDE.store(val, Ordering::Release);
 }
 
 pub unsafe extern "win64" fn GetSystemMetricsForDpi(index: i32, dpi: u32) -> i32 {
@@ -863,7 +884,7 @@ fn scale_dpi(val: i32, dpi: u32) -> i32 {
     }
 }
 
-unsafe fn spi(action: u32, uparam: u32, pv: *mut u8, wide: bool, dpi_override: Option<u32>) -> BOOL {
+unsafe fn spi(action: u32, uparam: u32, pv: *mut u8, wide: bool, winini: u32, dpi_override: Option<u32>) -> BOOL {
     let dpi = dpi_override.unwrap_or(96);
     let put_u32 = |v: u32| {
         if pv.is_null() {
@@ -874,6 +895,9 @@ unsafe fn spi(action: u32, uparam: u32, pv: *mut u8, wide: bool, dpi_override: O
         TRUE
     };
     match action {
+        0x009e | 0x009f | 0x00a5..=0x00a7 if dpi_override.is_none() => {
+            crate::misc::shcore::scale157::spi_scaling_override(action, uparam, pv, winini)
+        }
         SPI_SETDOUBLECLICKTIME => {
             // SetDoubleClickTime documents zero as 500 ms and a 5 s ceiling.
             DOUBLE_CLICK_MS.store(if uparam == 0 { 500 } else { uparam.min(5000) }, Ordering::Relaxed);
@@ -1278,16 +1302,16 @@ unsafe fn spi(action: u32, uparam: u32, pv: *mut u8, wide: bool, dpi_override: O
     }
 }
 
-pub unsafe extern "win64" fn SystemParametersInfoA(action: u32, uparam: u32, pv: *mut u8, _winini: u32) -> BOOL {
-    spi(action, uparam, pv, false, None)
+pub unsafe extern "win64" fn SystemParametersInfoA(action: u32, uparam: u32, pv: *mut u8, winini: u32) -> BOOL {
+    spi(action, uparam, pv, false, winini, None)
 }
 
-pub unsafe extern "win64" fn SystemParametersInfoW(action: u32, uparam: u32, pv: *mut u8, _winini: u32) -> BOOL {
-    spi(action, uparam, pv, true, None)
+pub unsafe extern "win64" fn SystemParametersInfoW(action: u32, uparam: u32, pv: *mut u8, winini: u32) -> BOOL {
+    spi(action, uparam, pv, true, winini, None)
 }
 
-pub unsafe extern "win64" fn SystemParametersInfoForDpi(action: u32, uparam: u32, pv: *mut u8, _winini: u32, dpi: u32) -> BOOL {
-    spi(action, uparam, pv, true, Some(dpi))
+pub unsafe extern "win64" fn SystemParametersInfoForDpi(action: u32, uparam: u32, pv: *mut u8, winini: u32, dpi: u32) -> BOOL {
+    spi(action, uparam, pv, true, winini, Some(dpi))
 }
 
 // ---------------------------------------------------------------------------
@@ -1303,7 +1327,7 @@ const UOI_IO: i32 = 6;
 const WSF_VISIBLE: u32 = 1;
 
 pub(crate) mod station;
-pub(crate) use station::same_desktop;
+pub(crate) use station::{is_station_or_desktop, same_desktop};
 // @exports GetProcessWindowStation SetProcessWindowStation CloseWindowStation
 // @exports CreateWindowStationA CreateWindowStationW OpenWindowStationA OpenWindowStationW
 // @exports GetThreadDesktop SetThreadDesktop OpenInputDesktop CloseDesktop SwitchDesktop
@@ -1721,6 +1745,15 @@ fn hook_slot(id_hook: i32) -> Option<usize> {
     } else {
         None
     }
+}
+
+pub(crate) fn is_valid_hook(handle: usize) -> bool {
+    handle != 0
+        && HOOKS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|entry| entry.handle == handle)
 }
 
 #[inline]
@@ -2168,9 +2201,13 @@ pub use self::menu::{
     ModifyMenuA, ModifyMenuW, RemoveMenu, SetMenu, SetMenuContextHelpId,
     SetMenuDefaultItem, SetMenuInfo, SetMenuItemBitmaps, SetMenuItemInfoA, SetMenuItemInfoW,
 };
-pub(crate) use self::menu::{attach_menu, forget_window_menus, set_menu_flag_rtl};
+pub(crate) use self::menu::{
+    attach_menu, enable_per_monitor_menu_scaling, forget_window_menus, set_menu_flag_rtl,
+};
+pub(crate) use self::menu::tracking::mn_drag_leave;
 
 mod accelerator;
+pub(crate) use accelerator::is_valid_accel;
 // @exports CopyAcceleratorTableA CopyAcceleratorTableW CreateAcceleratorTableA
 // @exports CreateAcceleratorTableW DestroyAcceleratorTable LoadAcceleratorsA
 // @exports LoadAcceleratorsW TranslateAccelerator TranslateAcceleratorA
@@ -2216,6 +2253,7 @@ pub(crate) struct ClipboardWire {
 
 struct ClipboardState {
     formats: std::collections::BTreeMap<u32, usize>,
+    synthetic: std::collections::BTreeSet<u32>,
     wire: std::collections::BTreeMap<u32, ClipboardWire>,
     /// Transferred HGLOBALs and synthesized text, deduplicated across formats.
     /// The value is the nested HMETAFILE of a transferred METAFILEPICT, or zero.
@@ -2239,6 +2277,7 @@ fn clipboard_state() -> &'static std::sync::Mutex<ClipboardState> {
     S.get_or_init(|| {
         std::sync::Mutex::new(ClipboardState {
             formats: std::collections::BTreeMap::new(),
+            synthetic: Default::default(),
             wire: std::collections::BTreeMap::new(),
             owned_handles: std::collections::HashMap::new(),
             retired: Vec::new(),
@@ -2404,6 +2443,7 @@ unsafe fn release_unused_format(st: &mut ClipboardState, fmt: u32, handle: usize
 
 unsafe fn insert_owned_format(st: &mut ClipboardState, fmt: u32, h: usize) {
     if h == 0 { return; }
+    st.synthetic.remove(&fmt);
     st.wire.remove(&fmt);
     if let Some(old) = st.formats.insert(fmt, h) {
         if old != 0 && old != h { release_unused_format(st, fmt, old); }
@@ -2413,7 +2453,24 @@ unsafe fn insert_owned_format(st: &mut ClipboardState, fmt: u32, h: usize) {
     if clipboard_storage(fmt) == ClipboardStorage::Global { st.owned_handles.entry(h).or_insert(0); }
 }
 
+unsafe fn insert_synthetic_text(st: &mut ClipboardState, fmt: u32, h: usize) {
+    if h != 0 {
+        insert_owned_format(st, fmt, h);
+        st.synthetic.insert(fmt);
+    }
+}
+
+pub(crate) fn clipboard_metadata(fmt: u32) -> Result<(bool, bool), u32> {
+    let st = lock_clipboard();
+    if st.open_thread != Some(crate::teb::thread_id()) {
+        return Err(ERROR_CLIPBOARD_NOT_OPEN);
+    }
+    let handle = st.formats.get(&fmt).ok_or(err::ERROR_NOT_FOUND)?;
+    Ok((*handle == 0, st.synthetic.contains(&fmt)))
+}
+
 unsafe fn clear_all_formats(st: &mut ClipboardState) {
+    st.synthetic.clear();
     st.format_order.clear();
     st.wire.clear();
     let mut graphics = std::collections::HashSet::new();
@@ -2432,6 +2489,7 @@ unsafe fn clear_all_formats(st: &mut ClipboardState) {
 unsafe fn remove_text_formats(st: &mut ClipboardState) {
     st.format_order.retain(|&fmt| !matches!(fmt, CF_TEXT | CF_OEMTEXT | CF_UNICODETEXT));
     for fmt in [CF_TEXT, CF_OEMTEXT, CF_UNICODETEXT] {
+        st.synthetic.remove(&fmt);
         st.wire.remove(&fmt);
         if let Some(old) = st.formats.remove(&fmt) {
             release_unused_format(st, fmt, old);
@@ -2448,8 +2506,8 @@ unsafe fn populate_text_formats_from_win_str(st: &mut ClipboardState, win_text: 
     }
     let a_handle = alloc_clipboard_bytes(&ansi);
     let w_handle = alloc_clipboard_bytes(&wide);
-    insert_owned_format(st, CF_TEXT, a_handle);
-    insert_owned_format(st, CF_OEMTEXT, a_handle);
+    insert_synthetic_text(st, CF_TEXT, a_handle);
+    insert_synthetic_text(st, CF_OEMTEXT, a_handle);
     insert_owned_format(st, CF_UNICODETEXT, w_handle);
 }
 
@@ -2655,6 +2713,11 @@ pub unsafe extern "win64" fn EmptyClipboard() -> BOOL {
     TRUE
 }
 
+pub(crate) fn clipboard_has_data_or_owner() -> bool {
+    let st = lock_clipboard();
+    st.owner != 0 || !st.formats.is_empty()
+}
+
 pub unsafe extern "win64" fn GetClipboardOwner() -> HWND {
     lock_clipboard().owner as HWND
 }
@@ -2850,6 +2913,7 @@ pub(crate) unsafe fn set_clipboard_data(fmt: u32, h: usize, wire: Option<Clipboa
         return 0;
     }
     if h == 0 {
+        st.synthetic.remove(&fmt);
         st.wire.remove(&fmt);
         if let Some(old) = st.formats.insert(fmt, 0) {
             if old != 0 { release_unused_format(&mut st, fmt, old); }
@@ -2894,8 +2958,8 @@ pub(crate) unsafe fn set_clipboard_data(fmt: u32, h: usize, wire: Option<Clipboa
         let mut ansi = s.as_bytes().to_vec();
         ansi.push(0);
         let a_handle = alloc_clipboard_bytes(&ansi);
-        insert_owned_format(&mut st, CF_TEXT, a_handle);
-        insert_owned_format(&mut st, CF_OEMTEXT, a_handle);
+        insert_synthetic_text(&mut st, CF_TEXT, a_handle);
+        insert_synthetic_text(&mut st, CF_OEMTEXT, a_handle);
         if let Some(cc) = crate::macos::clipboard_set_text(win_to_macos_newlines(s)) {
             st.last_macos_change = Some(cc);
         }
@@ -2905,12 +2969,12 @@ pub(crate) unsafe fn set_clipboard_data(fmt: u32, h: usize, wire: Option<Clipboa
             wide.extend_from_slice(&u.to_le_bytes());
         }
         let w_handle = alloc_clipboard_bytes(&wide);
-        insert_owned_format(&mut st, CF_UNICODETEXT, w_handle);
+        insert_synthetic_text(&mut st, CF_UNICODETEXT, w_handle);
         let other = if fmt == CF_TEXT { CF_OEMTEXT } else { CF_TEXT };
         let mut ansi = s.as_bytes().to_vec();
         ansi.push(0);
         let a_handle = alloc_clipboard_bytes(&ansi);
-        insert_owned_format(&mut st, other, a_handle);
+        insert_synthetic_text(&mut st, other, a_handle);
         if let Some(cc) = crate::macos::clipboard_set_text(win_to_macos_newlines(s)) {
             st.last_macos_change = Some(cc);
         }

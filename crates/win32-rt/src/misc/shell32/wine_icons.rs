@@ -1687,7 +1687,13 @@ unsafe fn system_images() -> Option<&'static ShellImages> {
         let images = ShellImages::initialize()?;
         let _ = IMAGES.set(images);
     }
-    IMAGES.get()
+    let images = IMAGES.get()?;
+    static PUBLISHED: std::sync::Once = std::sync::Once::new();
+    PUBLISHED.call_once(|| {
+        let entries = images.entries.lock().unwrap_or_else(|e| e.into_inner());
+        crate::misc::windows_storage::globals::publish_images(&images.handles, entries.len());
+    });
+    Some(images)
 }
 
 // Ordinal 660 reinitializes the system image lists after a settings
@@ -1727,6 +1733,7 @@ unsafe fn reset_icons(images: &ShellImages) -> BOOL {
         return FALSE;
     }
     std::mem::swap(&mut *active, staged);
+    crate::misc::windows_storage::globals::publish_images(&images.handles, active.len());
     let removed = images.handlers().reset();
     drop(active);
     // Release may enter guest code, including a new SHGetFileInfo call.
@@ -2891,7 +2898,7 @@ unsafe extern "win64" fn task_status(this: *mut IconTask) -> u32 {
     ComObj::inner(this).state().phase
 }
 
-pub(super) unsafe extern "win64" fn SHMapIDListToImageListIndexAsync(
+pub(in crate::misc) unsafe extern "win64" fn SHMapIDListToImageListIndexAsync(
     scheduler: *mut c_void,
     folder: *mut c_void,
     pidl: *const u8,

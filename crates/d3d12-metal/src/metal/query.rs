@@ -397,6 +397,18 @@ pub fn hardware_timestamp_frequency() -> Option<u64> {
         .filter(|&f| f != 0)
 }
 
+/// Sample both clocks on the same device. The GPU's epoch need not match Mach time.
+pub fn hardware_clock_pair() -> Option<(u64, u64, u64)> {
+    let device = super::device()?;
+    let frequency = device.dev.queryTimestampFrequency();
+    let (mut cpu, mut gpu) = (0, 0);
+    // SAFETY: distinct, writable MTLTimestamp slots live across the synchronous call.
+    unsafe {
+        device.dev.sampleTimestamps_gpuTimestamp((&mut cpu).into(), (&mut gpu).into());
+    }
+    (frequency != 0 && cpu != 0 && gpu != 0).then_some((frequency, gpu, cpu))
+}
+
 impl QueryHeap {
     /// Returns `(chunk_buffer, local_index)` for logical occlusion query `index`.
     #[inline]

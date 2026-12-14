@@ -23,8 +23,10 @@ mod handlers;
 pub use handlers::{SHAssocEnumHandlers, SHAssocEnumHandlersForProtocolByApplication};
 
 pub(super) mod source;
+pub(in crate::misc) use source::QuerySourceCreateFromKeyEx;
 pub(super) mod verbs;
 mod registration;
+pub(in crate::misc) use registration::effective_protocol;
 pub use registration::SHCreateAssociationRegistration;
 
 const CLSID_QUERY: Guid = guid("a07034fd-6caa-4954-ac3f-97a27216f98a");

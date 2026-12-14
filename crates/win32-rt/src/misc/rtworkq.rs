@@ -238,6 +238,8 @@ impl PeriodicEntry {
 
 struct RtwqState {
     generation: u64,
+    mf_sockets: bool,
+    private_workqueues: bool,
     timer: Option<Arc<async_work::TimerScheduler>>,
     cached_result_locks: u32,
     queues: HashMap<u32, QueueMeta>,
@@ -253,6 +255,8 @@ impl RtwqState {
     fn new() -> Self {
         Self {
             generation: 0,
+            mf_sockets: false,
+            private_workqueues: false,
             timer: None,
             cached_result_locks: 0,
             queues: HashMap::new(),
@@ -298,6 +302,10 @@ pub(super) fn active_timer(create: bool) -> Option<Arc<async_work::TimerSchedule
 pub(super) fn active_generation() -> Option<u64> {
     let st = state().lock().unwrap_or_else(|e| e.into_inner());
     is_platform_active().then_some(st.generation)
+}
+
+pub(super) fn private_workqueues() -> bool {
+    state().lock().unwrap_or_else(|e| e.into_inner()).private_workqueues
 }
 
 #[inline]
@@ -398,6 +406,14 @@ impl Drop for AsyncResultLock {
 }
 
 pub unsafe extern "win64" fn RtwqStartup() -> HRESULT {
+    startup(false)
+}
+
+pub(super) fn mf_sockets_active() -> bool {
+    state().lock().unwrap_or_else(|e| e.into_inner()).mf_sockets
+}
+
+pub(super) unsafe fn startup(enable_mf_sockets: bool) -> HRESULT {
     let listeners = {
         let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
         let prev = startup_ref_count();
@@ -407,11 +423,15 @@ pub unsafe extern "win64" fn RtwqStartup() -> HRESULT {
         if prev == 0 && change_platform_locks(1) < 0 {
             return E_FAIL;
         }
+        // RTWorkQ can be started before MF. A full MF startup enables sockets
+        // for this generation only, before initialization listeners run.
+        st.mf_sockets |= enable_mf_sockets;
         STARTUP_COUNT.store(next, Ordering::Release);
         if prev != 0 {
             return S_OK;
         }
         st.generation = st.generation.wrapping_add(1);
+        st.private_workqueues = mfplat::read_queue_assignment();
         st.platform_events.clone()
     };
     for listener in &listeners {
@@ -422,7 +442,7 @@ pub unsafe extern "win64" fn RtwqStartup() -> HRESULT {
 }
 
 pub unsafe extern "win64" fn RtwqShutdown() -> HRESULT {
-    let (listeners, periodics, waiting, timer, joins, pools) = {
+    let (generation, listeners, periodics, waiting, timer, joins, pools) = {
         let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
         let Some(next) = startup_ref_count().checked_sub(1) else {
             return S_OK;
@@ -435,6 +455,8 @@ pub unsafe extern "win64" fn RtwqShutdown() -> HRESULT {
             return E_FAIL;
         }
         STARTUP_COUNT.store(0, Ordering::Release);
+        st.mf_sockets = false;
+        st.private_workqueues = false;
         st.cached_result_locks = 0;
         st.platform_mmcss = None;
         st.queues.retain(|queue, _| queue & RTWQ_CALLBACK_QUEUE_PRIVATE_MASK != 0);
@@ -447,6 +469,7 @@ pub unsafe extern "win64" fn RtwqShutdown() -> HRESULT {
             timer.close();
         }
         (
+            st.generation,
             st.platform_events.clone(),
             std::mem::take(&mut st.periodic_items),
             std::mem::take(&mut st.waiting_items),
@@ -455,6 +478,7 @@ pub unsafe extern "win64" fn RtwqShutdown() -> HRESULT {
             async_work::retire_system_queues(),
         )
     };
+    mfplat::retire_io_port(generation);
     for listener in &listeners {
         // IRtwqPlatformEvents::ShutdownStart
         let _ = com_call_slot(listener.ptr as *mut c_void, 4, 0, 0, 0);

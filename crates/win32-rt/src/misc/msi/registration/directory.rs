@@ -143,6 +143,10 @@ pub unsafe extern "win64" fn MsiCreateAndVerifyInstallerDirectory(reserved: u32)
     if reserved != 0 {
         return ERROR_INVALID_PARAMETER;
     }
+    let _pin = match install137::ContextPin::acquire(true) {
+        Ok(pin) => pin,
+        Err(error) => return error,
+    };
     if verify().is_some() {
         ERROR_SUCCESS
     } else {

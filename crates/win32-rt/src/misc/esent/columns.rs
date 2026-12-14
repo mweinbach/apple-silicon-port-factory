@@ -14,7 +14,7 @@ const SET_INTRINSIC: u32 = 0x400;
 const RETRIEVE_COPY: u32 = 1;
 const RETRIEVE_TAG: u32 = 8;
 const MAX_BYTES: usize = 16 * 1024 * 1024;
-const COLUMN_MAX_TRUNCATED: i32 = 1512;
+pub(super) const COLUMN_MAX_TRUNCATED: i32 = 1512;
 const MULTI_DUPLICATE: i32 = -1525;
 
 #[derive(Clone, Copy)]

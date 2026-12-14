@@ -164,6 +164,7 @@ pub unsafe extern "win64" fn NtGdiDdDDISetGammaRamp(p: *const u8) -> NTSTATUS {
 }
 
 const NOT_OWNER: NTSTATUS = 0xc01e_0000u32 as i32;
+const BUSY: NTSTATUS = 0xc01e_0102u32 as i32;
 const ALLOCATION_INVALID: NTSTATUS = 0xc01e_0106u32 as i32;
 
 // Only uncompressed, page-rounded guest primaries for the current virtual
@@ -230,6 +231,9 @@ unsafe fn set_mode(p: *const u8) -> Result {
     }
     if !dxgi::kmt_exclusive_owner(layout.id, device) {
         return Err(NOT_OWNER);
+    }
+    if table.primary_locks.contains_key(&layout.id) {
+        return Err(BUSY);
     }
     // Preserve the existing progressive, unrotated guest output mode.
     // Binding a new primary changes the handle exposed to OpenGL clients.
@@ -397,4 +401,66 @@ unsafe fn query_vidpn(p: *mut u8) -> Result {
 
 pub unsafe extern "win64" fn NtGdiDdDDIQueryVidPnExclusiveOwnership(p: *mut u8) -> NTSTATUS {
     status(query_vidpn(p))
+}
+
+unsafe fn shared_primary_lock(p: *const u8) -> Result {
+    // D3DKMT_SHAREDPRIMARYLOCKNOTIFICATION (x64): AdapterLuid(0:u64),
+    // VidPnSourceId(8:u32), LockRect(12:[i32; 4]).
+    packet(p, 28, false)?;
+    let luid = read::<u64>(p, 0);
+    let source = read::<u32>(p, 8);
+    let [left, top, right, bottom] = read::<[i32; 4]>(p, 12);
+    if luid == 0 || luid != dxgi::adapter_luid() {
+        return Err(INVALID);
+    }
+    let outputs = monitors();
+    let m = outputs.get(source as usize).ok_or(INVALID_SOURCE)?;
+    let (width, height) = (m.rect.width(), m.rect.height());
+    let all_zero = left == 0 && top == 0 && right == 0 && bottom == 0;
+    if !all_zero
+        && (left < 0
+            || top < 0
+            || left >= right
+            || top >= bottom
+            || right > width
+            || bottom > height)
+    {
+        return Err(INVALID);
+    }
+    let mut table = registry();
+    table.primary_locks.try_reserve(1).map_err(|_| NO_MEMORY)?;
+    let entry = table.primary_locks.entry(m.id).or_insert(0);
+    *entry = entry.checked_add(1).ok_or(BUSY)?;
+    Ok(())
+}
+
+unsafe fn shared_primary_unlock(p: *const u8) -> Result {
+    // D3DKMT_SHAREDPRIMARYUNLOCKNOTIFICATION (x64): AdapterLuid(0:u64),
+    // VidPnSourceId(8:u32).
+    packet(p, 12, false)?;
+    let luid = read::<u64>(p, 0);
+    let source = read::<u32>(p, 8);
+    if luid == 0 || luid != dxgi::adapter_luid() {
+        return Err(INVALID);
+    }
+    let outputs = monitors();
+    let m = outputs.get(source as usize).ok_or(INVALID_SOURCE)?;
+    let mut table = registry();
+    let Some(count) = table.primary_locks.get_mut(&m.id) else {
+        return Err(INVALID);
+    };
+    if *count <= 1 {
+        table.primary_locks.remove(&m.id);
+    } else {
+        *count -= 1;
+    }
+    Ok(())
+}
+
+pub unsafe extern "win64" fn NtGdiDdDDISharedPrimaryLockNotification(p: *const u8) -> NTSTATUS {
+    status(shared_primary_lock(p))
+}
+
+pub unsafe extern "win64" fn NtGdiDdDDISharedPrimaryUnLockNotification(p: *const u8) -> NTSTATUS {
+    status(shared_primary_unlock(p))
 }

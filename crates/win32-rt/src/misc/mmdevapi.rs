@@ -12,8 +12,32 @@ use crate::types::*;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-pub static EXTRA_EXPORTS: &[crate::Export] = &[];
-pub static ORDINALS: &[(u16, &str)] = &[(17, "ActivateAudioInterfaceAsync")];
+mod audio53;
+
+#[rustfmt::skip]
+pub static EXTRA_EXPORTS: &[crate::Export] = &[
+    crate::Export { name: "#4", ptr: crate::Ptr(audio53::Ord4_CreateRegistryPropertyStore as *const ()) },
+    crate::Export { name: "#5", ptr: crate::Ptr(audio53::Ord5_GetMMDeviceEnumerator as *const ()) },
+    crate::Export { name: "#7", ptr: crate::Ptr(audio53::Ord7_GetEndpointType as *const ()) },
+    crate::Export { name: "#8", ptr: crate::Ptr(audio53::Ord8_GetEndpointGuid as *const ()) },
+    crate::Export { name: "#9", ptr: crate::Ptr(audio53::Ord9_GetEndpointInstanceId as *const ()) },
+    crate::Export { name: "#10", ptr: crate::Ptr(audio53::Ord10_RegisterNotificationClient as *const ()) },
+    crate::Export { name: "#11", ptr: crate::Ptr(audio53::Ord11_UnregisterNotificationClient as *const ()) },
+    crate::Export { name: "#12", ptr: crate::Ptr(audio53::Ord12_SendNotification as *const ()) },
+    crate::Export { name: "#16", ptr: crate::Ptr(audio53::DllCanUnloadNow as *const ()) },
+];
+pub static ORDINALS: &[(u16, &str)] = &[
+    (4, "#4"),
+    (5, "#5"),
+    (7, "#7"),
+    (8, "#8"),
+    (9, "#9"),
+    (10, "#10"),
+    (11, "#11"),
+    (12, "#12"),
+    (16, "#16"),
+    (17, "ActivateAudioInterfaceAsync"),
+];
 
 pub unsafe extern "win64" fn ActivateAudioInterfaceAsync(
     path: *const u16,

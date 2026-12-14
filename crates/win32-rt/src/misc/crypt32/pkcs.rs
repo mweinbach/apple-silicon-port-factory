@@ -39,6 +39,7 @@ pub(super) const CMSG_SIGNER_AUTH_ATTR_PARAM: u32 = 9;
 pub(super) const CMSG_SIGNER_UNAUTH_ATTR_PARAM: u32 = 10;
 pub(super) const CMSG_CERT_COUNT_PARAM: u32 = 11;
 pub(super) const CMSG_CERT_PARAM: u32 = 12;
+pub(super) const CMSG_ENCODED_SIGNER: u32 = 28;
 pub(super) const CMSG_ENCODED_MESSAGE: u32 = 29;
 pub(super) const CMSG_VERSION_PARAM: u32 = 30;
 
@@ -810,6 +811,7 @@ pub(super) fn verify_cms_signer_with_spki_der(
 // ---------------------------------------------------------------------------
 
 pub(super) mod cms;
+pub(super) mod countersign;
 pub(super) mod data;
 pub(super) mod pfx;
 
@@ -819,6 +821,7 @@ enum Message {
 }
 
 struct DecodingMsg {
+    encoding_type: u32,
     provider: usize,
     hashed: Option<data::Decoded>,
     flags: u32,
@@ -828,6 +831,7 @@ struct DecodingMsg {
     detached_data: Vec<u8>,
     header_done: bool,
     parsed: Option<CmsSignedMessage>,
+    generation: u64,
 }
 
 static MESSAGES: HandleTable<Message> = HandleTable::new(0x5500_0001, 1);
@@ -862,6 +866,7 @@ pub(super) unsafe fn crypt_msg_open_to_decode_impl(
         None
     };
     let id = MESSAGES.insert(Message::Decode(DecodingMsg {
+        encoding_type: dw_msg_encoding_type,
         provider: h_crypt_prov,
         hashed: None,
         flags: dw_flags,
@@ -871,6 +876,7 @@ pub(super) unsafe fn crypt_msg_open_to_decode_impl(
         detached_data: Vec::new(),
         header_done: false,
         parsed: None,
+        generation: 0,
     }));
     id as *mut c_void
 }
@@ -897,6 +903,7 @@ pub(super) unsafe fn crypt_msg_update_impl(
         };
         if let Some(hashed) = m.hashed.as_mut() {
             hashed.update(chunk, f_final != FALSE)?;
+            m.generation = m.generation.wrapping_add(1);
             if f_final != FALSE {
                 return Ok(m.stream_output.map(|cb| data::Delivery::single(cb, hashed.content())));
             }
@@ -904,6 +911,7 @@ pub(super) unsafe fn crypt_msg_update_impl(
         }
         if (m.flags & CMSG_DETACHED_FLAG) != 0 && m.header_done {
             m.detached_data.extend_from_slice(chunk);
+            m.generation = m.generation.wrapping_add(1);
             if f_final != 0 {
                 if let Some(ref mut p) = m.parsed {
                     p.content = m.detached_data.clone();
@@ -915,6 +923,7 @@ pub(super) unsafe fn crypt_msg_update_impl(
             return Ok(None);
         }
         m.buf.extend_from_slice(chunk);
+        m.generation = m.generation.wrapping_add(1);
         if f_final != 0 {
             let detached = m.flags & CMSG_DETACHED_FLAG != 0;
             if let Some(hashed) = data::Decoded::parse(&m.buf, m.expected_msg_type, detached)? {
@@ -981,136 +990,188 @@ pub(super) unsafe fn try_get_message_param(
     pv_data: *mut c_void,
     pcb_data: *mut u32,
 ) -> Option<BOOL> {
-    let write_bytes = |src: &[u8]| super::store::write_bytes(src, pv_data.cast(), pcb_data);
-    MESSAGES.with_mut(h_crypt_msg, |message| {
+    enum ParamAction {
+        Done(BOOL),
+        Error(u32),
+        Bytes(Vec<u8>),
+        DecodeObject {
+            struct_type: usize,
+            raw: Vec<u8>,
+        },
+        SignerCertInfo {
+            issuer_raw: Vec<u8>,
+            serial_be: Vec<u8>,
+        },
+    }
+
+    let action = MESSAGES.with_mut(h_crypt_msg, |message| {
         let m = match message {
-            Message::Encode(encoder) => return encoder.get(dw_param_type, pv_data.cast(), pcb_data),
+            Message::Encode(encoder) => {
+                return ParamAction::Done(encoder.get(dw_param_type, pv_data.cast(), pcb_data));
+            }
             Message::Decode(m) => m,
         };
         if let Some(hashed) = &m.hashed {
-            return hashed.get(dw_param_type, pv_data.cast(), pcb_data);
+            return ParamAction::Done(hashed.get(dw_param_type, pv_data.cast(), pcb_data));
         }
         let Some(ref msg) = m.parsed else {
-            crate::teb::set_last_error(CRYPT_E_NOT_FOUND);
-            return FALSE;
+            return ParamAction::Error(CRYPT_E_NOT_FOUND);
         };
         match dw_param_type {
-            CMSG_TYPE_PARAM => write_bytes(&msg.msg_type.to_le_bytes()),
-            CMSG_VERSION_PARAM => write_bytes(&msg.version.to_le_bytes()),
-            CMSG_CONTENT_PARAM => write_bytes(&msg.content),
-            CMSG_BARE_CONTENT_PARAM => write_bytes(&msg.bare_content),
+            CMSG_TYPE_PARAM => ParamAction::Bytes(msg.msg_type.to_le_bytes().to_vec()),
+            CMSG_VERSION_PARAM => ParamAction::Bytes(msg.version.to_le_bytes().to_vec()),
+            CMSG_CONTENT_PARAM => ParamAction::Bytes(msg.content.clone()),
+            CMSG_BARE_CONTENT_PARAM => ParamAction::Bytes(msg.bare_content.clone()),
             CMSG_INNER_CONTENT_TYPE_PARAM => {
                 let mut v = msg.inner_content_type_oid.as_bytes().to_vec();
                 v.push(0);
-                write_bytes(&v)
+                ParamAction::Bytes(v)
             }
-            CMSG_ENCODED_MESSAGE => write_bytes(&msg.raw_encoded),
-            CMSG_SIGNER_COUNT_PARAM => write_bytes(&(msg.signers.len() as u32).to_le_bytes()),
-            CMSG_CERT_COUNT_PARAM => write_bytes(&(msg.certs_der.len() as u32).to_le_bytes()),
-            CMSG_CERT_PARAM => {
-                let Some(der) = msg.certs_der.get(dw_index as usize) else {
-                    crate::teb::set_last_error(CRYPT_E_NOT_FOUND);
-                    return FALSE;
-                };
-                write_bytes(der)
+            CMSG_ENCODED_MESSAGE => ParamAction::Bytes(msg.raw_encoded.clone()),
+            CMSG_SIGNER_COUNT_PARAM => {
+                ParamAction::Bytes((msg.signers.len() as u32).to_le_bytes().to_vec())
             }
-            CMSG_SIGNER_INFO_PARAM => {
-                let Some(signer) = msg.signers.get(dw_index as usize) else {
-                    crate::teb::set_last_error(CRYPT_E_NOT_FOUND);
-                    return FALSE;
-                };
-                // Decode the full SignerInfo DER (including AuthAttrs and UnauthAttrs with
-                // relocated backing storage) via PKCS7_SIGNER_INFO.
-                super::decode::crypt_decode_object_ex_impl(
-                    X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
-                    super::decode::PKCS7_SIGNER_INFO as *const u8,
-                    signer.signer_info_raw.as_ptr(),
-                    signer.signer_info_raw.len() as u32,
-                    0,
-                    std::ptr::null(),
-                    pv_data,
-                    pcb_data,
-                )
+            CMSG_CERT_COUNT_PARAM => {
+                ParamAction::Bytes((msg.certs_der.len() as u32).to_le_bytes().to_vec())
             }
-            CMSG_SIGNER_CERT_INFO_PARAM => {
-                let Some(signer) = msg.signers.get(dw_index as usize) else {
-                    crate::teb::set_last_error(CRYPT_E_NOT_FOUND);
-                    return FALSE;
-                };
-                // CERT_INFO with Issuer + SerialNumber populated
-                let hdr_sz = std::mem::size_of::<wintrust::CertInfo>();
-                let mut serial_le = signer.serial_be.clone();
-                serial_le.reverse();
-                let need = (hdr_sz + signer.issuer_raw.len() + serial_le.len()) as u32;
-                if pv_data.is_null() {
-                    std::ptr::write_unaligned(pcb_data, need);
-                    return TRUE;
-                }
-                let cap = std::ptr::read_unaligned(pcb_data);
-                if cap < need {
-                    std::ptr::write_unaligned(pcb_data, need);
-                    crate::teb::set_last_error(err::ERROR_MORE_DATA);
-                    return FALSE;
-                }
-                let base = pv_data as *mut u8;
-                std::ptr::write_bytes(base, 0, hdr_sz);
-                let iss_ptr = base.add(hdr_sz);
-                std::ptr::copy_nonoverlapping(
-                    signer.issuer_raw.as_ptr(),
-                    iss_ptr,
-                    signer.issuer_raw.len(),
-                );
-                let ser_ptr = iss_ptr.add(signer.issuer_raw.len());
-                std::ptr::copy_nonoverlapping(serial_le.as_ptr(), ser_ptr, serial_le.len());
-                let ci = base as *mut wintrust::CertInfo;
-                std::ptr::write_unaligned(
-                    std::ptr::addr_of_mut!((*ci).issuer),
-                    CryptDataBlob {
-                        cb_data: signer.issuer_raw.len() as u32,
-                        pb_data: iss_ptr,
-                    },
-                );
-                std::ptr::write_unaligned(
-                    std::ptr::addr_of_mut!((*ci).serial_number),
-                    CryptDataBlob {
-                        cb_data: serial_le.len() as u32,
-                        pb_data: ser_ptr,
-                    },
-                );
-                std::ptr::write_unaligned(pcb_data, need);
-                TRUE
-            }
+            CMSG_CERT_PARAM => match msg.certs_der.get(dw_index as usize) {
+                Some(der) => ParamAction::Bytes(der.clone()),
+                None => ParamAction::Error(CRYPT_E_NOT_FOUND),
+            },
+            CMSG_ENCODED_SIGNER => match msg.signers.get(dw_index as usize) {
+                Some(signer) => ParamAction::Bytes(signer.signer_info_raw.clone()),
+                None => ParamAction::Error(CRYPT_E_NOT_FOUND),
+            },
+            CMSG_SIGNER_INFO_PARAM => match msg.signers.get(dw_index as usize) {
+                Some(signer) => ParamAction::DecodeObject {
+                    struct_type: super::decode::PKCS7_SIGNER_INFO,
+                    raw: signer.signer_info_raw.clone(),
+                },
+                None => ParamAction::Error(CRYPT_E_NOT_FOUND),
+            },
+            CMSG_SIGNER_CERT_INFO_PARAM => match msg.signers.get(dw_index as usize) {
+                Some(signer) => ParamAction::SignerCertInfo {
+                    issuer_raw: signer.issuer_raw.clone(),
+                    serial_be: signer.serial_be.clone(),
+                },
+                None => ParamAction::Error(CRYPT_E_NOT_FOUND),
+            },
             CMSG_SIGNER_AUTH_ATTR_PARAM | CMSG_SIGNER_UNAUTH_ATTR_PARAM => {
                 let Some(signer) = msg.signers.get(dw_index as usize) else {
-                    crate::teb::set_last_error(CRYPT_E_NOT_FOUND);
-                    return FALSE;
+                    return ParamAction::Error(CRYPT_E_NOT_FOUND);
                 };
                 let raw_opt = if dw_param_type == CMSG_SIGNER_AUTH_ATTR_PARAM {
                     signer.auth_attrs_raw.as_deref()
                 } else {
                     signer.unauth_attrs_raw.as_deref()
                 };
-                let Some(raw) = raw_opt else {
-                    crate::teb::set_last_error(CRYPT_E_NOT_FOUND);
-                    return FALSE;
-                };
-                super::decode::crypt_decode_object_ex_impl(
-                    X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
-                    super::decode::PKCS_ATTRIBUTES as *const u8,
-                    raw.as_ptr(),
-                    raw.len() as u32,
-                    0,
-                    std::ptr::null(),
-                    pv_data,
-                    pcb_data,
-                )
+                match raw_opt {
+                    Some(raw) => ParamAction::DecodeObject {
+                        struct_type: super::decode::PKCS_ATTRIBUTES,
+                        raw: raw.to_vec(),
+                    },
+                    None => ParamAction::Error(CRYPT_E_NOT_FOUND),
+                }
             }
-            _ => {
-                crate::teb::set_last_error(CRYPT_E_NOT_FOUND);
-                FALSE
-            }
+            _ => ParamAction::Error(CRYPT_E_NOT_FOUND),
         }
-    })
+    })?;
+
+    // All guest writes and decode dispatches (which may consult OID tables) run
+    // strictly after releasing MESSAGES so reentrant calls cannot deadlock.
+    let result = match action {
+        ParamAction::Done(b) => b,
+        ParamAction::Error(code) => {
+            crate::teb::set_last_error(code);
+            FALSE
+        }
+        ParamAction::Bytes(bytes) => super::store::write_bytes(&bytes, pv_data.cast(), pcb_data),
+        ParamAction::DecodeObject { struct_type, raw } => {
+            super::decode::crypt_decode_object_ex_impl(
+                X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
+                struct_type as *const u8,
+                raw.as_ptr(),
+                raw.len() as u32,
+                0,
+                std::ptr::null(),
+                pv_data,
+                pcb_data,
+            )
+        }
+        ParamAction::SignerCertInfo {
+            issuer_raw,
+            mut serial_be,
+        } => {
+            if !super::guest_writable(pcb_data, 1) {
+                crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
+                return Some(FALSE);
+            }
+            let hdr_sz = std::mem::size_of::<wintrust::CertInfo>();
+            serial_be.reverse();
+            let serial_le = serial_be;
+            let Some(need_usize) = hdr_sz
+                .checked_add(issuer_raw.len())
+                .and_then(|n| n.checked_add(serial_le.len()))
+            else {
+                crate::teb::set_last_error(err::ERROR_OUTOFMEMORY);
+                return Some(FALSE);
+            };
+            let Ok(need) = u32::try_from(need_usize) else {
+                crate::teb::set_last_error(err::ERROR_OUTOFMEMORY);
+                return Some(FALSE);
+            };
+            if pv_data.is_null() {
+                std::ptr::write_unaligned(pcb_data, need);
+                return Some(TRUE);
+            }
+            let cap = std::ptr::read_unaligned(pcb_data);
+            if cap < need {
+                std::ptr::write_unaligned(pcb_data, need);
+                crate::teb::set_last_error(err::ERROR_MORE_DATA);
+                return Some(FALSE);
+            }
+            let base = pv_data as *mut u8;
+            if !super::guest_writable(base, need_usize) {
+                crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
+                return Some(FALSE);
+            }
+            std::ptr::write_bytes(base, 0, hdr_sz);
+            let iss_ptr = base.add(hdr_sz);
+            if !issuer_raw.is_empty() {
+                std::ptr::copy_nonoverlapping(issuer_raw.as_ptr(), iss_ptr, issuer_raw.len());
+            }
+            let ser_ptr = iss_ptr.add(issuer_raw.len());
+            if !serial_le.is_empty() {
+                std::ptr::copy_nonoverlapping(serial_le.as_ptr(), ser_ptr, serial_le.len());
+            }
+            let ci = base as *mut wintrust::CertInfo;
+            std::ptr::write_unaligned(
+                std::ptr::addr_of_mut!((*ci).issuer),
+                CryptDataBlob {
+                    cb_data: issuer_raw.len() as u32,
+                    pb_data: if issuer_raw.is_empty() {
+                        std::ptr::null()
+                    } else {
+                        iss_ptr.cast_const()
+                    },
+                },
+            );
+            std::ptr::write_unaligned(
+                std::ptr::addr_of_mut!((*ci).serial_number),
+                CryptDataBlob {
+                    cb_data: serial_le.len() as u32,
+                    pb_data: if serial_le.is_empty() {
+                        std::ptr::null()
+                    } else {
+                        ser_ptr.cast_const()
+                    },
+                },
+            );
+            std::ptr::write_unaligned(pcb_data, need);
+            TRUE
+        }
+    };
+    Some(result)
 }
 
 // ---------------------------------------------------------------------------

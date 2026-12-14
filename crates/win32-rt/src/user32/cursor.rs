@@ -2614,6 +2614,71 @@ pub(super) fn reset_system_cursors() {
 
 static CURRENT: AtomicUsize = AtomicUsize::new(SYSTEM_BASE + 32512);
 static SHOW_COUNT: AtomicI32 = AtomicI32::new(0);
+static NO_CAPTURE_HIDDEN: AtomicBool = AtomicBool::new(false);
+
+fn dpi_cursor_links() -> &'static Mutex<HashMap<(usize, u32), usize>> {
+    static LINKS: std::sync::OnceLock<Mutex<HashMap<(usize, u32), usize>>> =
+        std::sync::OnceLock::new();
+    LINKS.get_or_init(Default::default)
+}
+
+pub(crate) fn is_valid_cursor_or_icon(handle: usize) -> bool {
+    if handle == 0 {
+        return false;
+    }
+    if (SYSTEM_BASE..SYSTEM_BASE + 0x10000).contains(&handle)
+        && system_shape((handle - SYSTEM_BASE) as u16).is_some()
+    {
+        return true;
+    }
+    icons().lock().unwrap_or_else(|e| e.into_inner()).contains_key(&handle)
+        || cursors().lock().unwrap_or_else(|e| e.into_inner()).contains_key(&handle)
+}
+
+pub(crate) fn link_dpi_cursor(base: usize, dpi_cursor: usize, dpi: u32) -> BOOL {
+    if !is_valid_cursor_or_icon(base) || !is_valid_cursor_or_icon(dpi_cursor) {
+        set_error(e::INVALID_CURSOR_HANDLE);
+        return FALSE;
+    }
+    if !(48..=960).contains(&dpi) {
+        set_error(e::INVALID_PARAMETER);
+        return FALSE;
+    }
+    dpi_cursor_links()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert((base, dpi), dpi_cursor);
+    TRUE
+}
+
+static DPI_CURSOR_SCALING_DISABLED: AtomicBool = AtomicBool::new(false);
+
+// USER32 26100, ordinal 2598 (RVA 76f30): one-way process setting.
+pub(super) unsafe extern "win64" fn disable_dpi_cursor_scaling_for_process() -> BOOL {
+    DPI_CURSOR_SCALING_DISABLED.store(true, Ordering::Release);
+    TRUE
+}
+
+pub(crate) fn dpi_cursor_for(base: usize, dpi: u32) -> Option<usize> {
+    if DPI_CURSOR_SCALING_DISABLED.load(Ordering::Acquire) {
+        return None;
+    }
+    let linked = dpi_cursor_links()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(base, dpi))
+        .copied()?;
+    is_valid_cursor_or_icon(linked).then_some(linked)
+}
+
+pub(crate) fn hide_cursor_no_capture() -> usize {
+    if super::input::capture_window() != 0 {
+        return 0;
+    }
+    NO_CAPTURE_HIDDEN.store(true, Ordering::Release);
+    update_state();
+    1
+}
 static RELATIVE: AtomicBool = AtomicBool::new(false);
 static POS_X: AtomicI32 = AtomicI32::new(0);
 static POS_Y: AtomicI32 = AtomicI32::new(0);
@@ -2768,6 +2833,7 @@ pub fn update_state() {
 }
 
 pub fn set_cursor(h: usize) -> usize {
+    NO_CAPTURE_HIDDEN.store(false, Ordering::Release);
     let old = CURRENT.swap(h, Ordering::AcqRel);
     if old != h {
         update_state();
@@ -2824,6 +2890,9 @@ pub unsafe extern "win64" fn GetCursor() -> usize {
 /// Process-wide display counter (Windows keeps one per thread; AW2 funnels
 /// every call through its pump thread). Returns the new count.
 pub unsafe extern "win64" fn ShowCursor(show: BOOL) -> i32 {
+    if show != 0 {
+        NO_CAPTURE_HIDDEN.store(false, Ordering::Release);
+    }
     let n = if show != 0 { SHOW_COUNT.fetch_add(1, Ordering::AcqRel) + 1 } else { SHOW_COUNT.fetch_sub(1, Ordering::AcqRel) - 1 };
     if n == 0 || n == -1 {
         update_state();
@@ -3003,9 +3072,12 @@ pub unsafe extern "win64" fn GetCursorInfo(ci: *mut CURSORINFO) -> BOOL {
         return FALSE;
     }
     let cursor = GetCursor();
+    let visible = cursor != 0
+        && SHOW_COUNT.load(Ordering::Acquire) >= 0
+        && !NO_CAPTURE_HIDDEN.load(Ordering::Acquire);
     ci.write_unaligned(CURSORINFO {
         cb_size: size as u32,
-        flags: (cursor != 0 && SHOW_COUNT.load(Ordering::Acquire) >= 0) as u32,
+        flags: visible as u32,
         cursor,
         pos: cursor_pos(),
     });

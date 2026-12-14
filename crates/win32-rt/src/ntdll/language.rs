@@ -48,7 +48,9 @@ pub(crate) fn default_ui_language() -> u16 {
 }
 
 pub unsafe extern "win64" fn NtSetDefaultLocale(user: u8, lcid: u32) -> NTSTATUS {
-    locale_slot(user != 0).store(lcid, Ordering::Release);
+    if locale_slot(user != 0).swap(lcid, Ordering::AcqRel) != lcid {
+        crate::kernel32::nls_more::bump_cache_update_count();
+    }
     STATUS_SUCCESS
 }
 

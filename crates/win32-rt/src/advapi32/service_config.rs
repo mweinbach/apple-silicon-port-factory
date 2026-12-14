@@ -528,6 +528,31 @@ pub unsafe extern "win64" fn StartServiceA(
     io::boolean(start(handle, count, args, false))
 }
 
+// ReactOS advapi32/service/sctrl.c and services/rpcserver.c: the fifth
+// argument is reserved. SetServiceBits uses the same live service record.
+pub unsafe extern "win64" fn I_ScSetServiceBitsW(
+    status: HANDLE,
+    bits: u32,
+    set: BOOL,
+    immediate: BOOL,
+    reserved: LPCWSTR,
+) -> BOOL {
+    if !reserved.is_null() {
+        return io::boolean(Err(ERROR_INVALID_PARAMETER));
+    }
+    super::SetServiceBits(status, bits, set, immediate)
+}
+
+pub unsafe extern "win64" fn I_ScSetServiceBitsA(
+    status: HANDLE,
+    bits: u32,
+    set: BOOL,
+    immediate: BOOL,
+    reserved: LPCSTR,
+) -> BOOL {
+    I_ScSetServiceBitsW(status, bits, set, immediate, reserved.cast())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -551,6 +576,13 @@ mod tests {
             };
             let old = server_flags(101);
             assert_eq!(old & 4, 0);
+            assert_eq!(I_ScSetServiceBitsA(status, 4, TRUE, TRUE, b"x\0".as_ptr()), FALSE);
+            assert_eq!(last_error(), ERROR_INVALID_PARAMETER);
+            assert_eq!(server_flags(101), old);
+            assert_eq!(I_ScSetServiceBitsW(status, 4, TRUE, TRUE, null()), TRUE);
+            assert_eq!(server_flags(101), old | 4);
+            assert_eq!(I_ScSetServiceBitsA(status, 4, FALSE, FALSE, null()), TRUE);
+            assert_eq!(server_flags(102), old);
             assert_eq!(adv::SetServiceBits(service, 4, TRUE, TRUE), FALSE);
             assert_eq!(last_error(), ERROR_INVALID_HANDLE);
             assert_eq!(adv::SetServiceBits(status, 5, TRUE, TRUE), FALSE);

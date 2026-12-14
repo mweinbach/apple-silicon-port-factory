@@ -37,6 +37,7 @@ fn loaded_ime_information_uses_driver_capabilities() {
     let provider = Provider {
         module: 1,
         entry: [0; 16],
+        ui_class: [0; 16],
         info: [10, 0x90000, 5, 6, 7, 8, 9],
     };
     assert!(provider.wide());

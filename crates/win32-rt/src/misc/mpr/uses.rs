@@ -68,11 +68,79 @@ fn matching_key(state: &MprState, name: &str) -> Option<String> {
         .map(|(key, _)| key.clone())
 }
 
+// Bind another drive to an existing guest disk session. Check both the
+// source and the destination under the lock so cancellation cannot race us.
+pub(in crate::misc) fn alias_disk(
+    drive: &str,
+    remote: &str,
+    user: Option<&str>,
+    provider: &str,
+) -> DWORD {
+    let mut state = mpr_state().lock().unwrap();
+    let key = canonical_key(drive);
+    if !is_valid_drive_device(drive) {
+        return WN_BAD_LOCALNAME;
+    }
+    if state.active.contains_key(&key) {
+        return WN_ALREADY_CONNECTED;
+    }
+    if state
+        .remembered
+        .get(&key)
+        .is_some_and(|row| !row.remote_name.eq_ignore_ascii_case(remote))
+    {
+        return WN_DEVICE_ALREADY_REMEMBERED;
+    }
+    let Some(mut source) = state
+        .active
+        .values()
+        .find(|row| {
+            row.resource_type == RESOURCETYPE_DISK
+                && row.remote_name.eq_ignore_ascii_case(remote)
+                && row
+                    .user_name
+                    .as_deref()
+                    .unwrap_or_default()
+                    .eq_ignore_ascii_case(user.unwrap_or_default())
+        })
+        .cloned()
+    else {
+        return WN_NOT_CONNECTED;
+    };
+    source.local_name = Some(key.clone());
+    source.provider = provider.to_owned();
+    source.use_count = 1;
+    state.active.insert(key, source);
+    WN_SUCCESS
+}
+
+pub(in crate::misc) fn remove_disks_matching(matches: impl Fn(&str) -> bool) -> DWORD {
+    let mut state = mpr_state().lock().unwrap();
+    let before = state.active.len();
+    state
+        .active
+        .retain(|_, row| row.resource_type != RESOURCETYPE_DISK || !matches(&row.remote_name));
+    if before == state.active.len() {
+        WN_NOT_CONNECTED
+    } else {
+        WN_SUCCESS
+    }
+}
+
 pub(in crate::misc) fn remove(name: &str, force: DWORD) -> DWORD {
+    remove_if_remote(name, force, None)
+}
+
+// A provider may have inspected the mapping before acquiring this lock.
+// Don't cancel a different share that has since reused the drive letter.
+pub(in crate::misc) fn remove_if_remote(name: &str, force: DWORD, remote: Option<&str>) -> DWORD {
     let mut state = mpr_state().lock().unwrap();
     let Some(key) = matching_key(&state, name) else {
         return NERR_USE_NOT_FOUND;
     };
+    if remote.is_some_and(|r| !state.active[&key].remote_name.eq_ignore_ascii_case(r)) {
+        return NERR_USE_NOT_FOUND;
+    }
     if force != 2 {
         if let Some(row) = state.active.get_mut(&key).filter(|row| row.use_count > 1) {
             row.use_count -= 1;

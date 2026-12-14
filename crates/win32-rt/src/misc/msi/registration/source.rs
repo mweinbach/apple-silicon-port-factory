@@ -53,7 +53,7 @@ impl Key {
     fn open_source(root: HANDLE, path: &str, write: bool) -> ResultCode<Self> {
         let mut key = null_mut();
         let access = if write { 0x2001f } else { 0x20019 };
-        let rc = unsafe { RegOpenKeyExW(root, to_wide_z(path).as_ptr(), 0, access, &mut key) };
+        let rc = unsafe { install137::open_key(root, path, access, &mut key) };
         status(rc)?;
         Ok(Key(key))
     }
@@ -61,6 +61,7 @@ impl Key {
         if !create {
             return Self::open_source(self.0, name, false);
         }
+        install137::reject_offline_write()?;
         let mut key = null_mut();
         let rc = unsafe {
             registry_create_inheriting(self.0, to_wide_z(name).as_ptr(), 0x2001f, &mut key)
@@ -383,6 +384,7 @@ unsafe fn edit_source<T: Text>(
         .ok_or(ERROR_INVALID_PARAMETER)?;
     let location = Location::new(code, sid, ctx, flags)?;
     let _guard = LIST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _pin = install137::ContextPin::acquire(true)?;
     let root = if remove {
         location.open(true)?
     } else {
@@ -462,6 +464,7 @@ unsafe fn set_info<T: Text>(
     }
     let location = Location::new(code, sid, ctx, flags)?;
     let _guard = LIST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _pin = install137::ContextPin::acquire(true)?;
     let root = location.open(true)?;
     match name.as_str() {
         "PackageName" => root.set_text(&name, &value, 1),
@@ -486,6 +489,7 @@ unsafe fn force<T: Text>(code: *const T, sid: *const T, ctx: u32, flags: u32) ->
     validate_flags(flags)?;
     let location = Location::new(code, sid, ctx, flags)?;
     let _guard = LIST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _pin = install137::ContextPin::acquire(true)?;
     location.open(true)?.remove(LAST)
 }
 
@@ -507,6 +511,7 @@ unsafe fn edit_media<T: Text>(
     }
     let location = Location::new(code, sid, ctx, flags)?;
     let _guard = LIST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _pin = install137::ContextPin::acquire(true)?;
     let root = location.open(true)?;
     let name = entry_name(MEDIA, disk);
     if remove {
@@ -619,6 +624,7 @@ unsafe fn clear_all<T: Text>(
     }
     let location = Location::new(code, sid, ctx, flags)?;
     let _guard = LIST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _pin = install137::ContextPin::acquire(true)?;
     let root = location.open(true)?;
     if location.remove_unowned_patch(&root, flags, None)? {
         return Ok(());
@@ -678,6 +684,7 @@ unsafe fn legacy<T: Text>(
     }
     let product = T::input(code).ok_or(ERROR_INVALID_PARAMETER)?;
     let account = T::input(user).unwrap_or_default();
+    let _pin = install137::ContextPin::acquire(true)?;
     let location = legacy_location(&product, &account)?;
     let _guard = LIST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     action(&location.open(true)?)

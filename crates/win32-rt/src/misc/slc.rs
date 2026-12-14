@@ -14,6 +14,9 @@ use std::sync::{Mutex, OnceLock};
 use crate::types::*;
 
 mod events;
+mod evt175;
+pub use evt175::{SLRegisterWindowsEvent, SLUnregisterWindowsEvent};
+// @exports SLRegisterWindowsEvent SLUnregisterWindowsEvent
 pub use events::{SLFireEvent, SLRegisterEvent, SLUnregisterEvent};
 // @exports SLFireEvent SLRegisterEvent SLUnregisterEvent
 
@@ -23,12 +26,21 @@ pub use inventory::{
 };
 // @exports SLGetInstalledSAMLicenseApplications SLGetSAMLicense SLInstallSAMLicense SLUninstallSAMLicense
 
+pub(super) mod policies;
+pub use policies::{
+    SLGetPolicyInformation, SLGetPolicyInformationDWORD, SLPersistApplicationPolicies,
+};
+// @exports SLGetPolicyInformation SLGetPolicyInformationDWORD SLPersistApplicationPolicies
+
 pub(super) mod queries;
 pub use queries::{SLGetProductSkuInformation, SLGetSLIDList, SLGetServiceInformation};
 // @exports SLGetProductSkuInformation SLGetSLIDList SLGetServiceInformation
 
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
-pub static ORDINALS: &[(u16, &str)] = &[];
+pub static ORDINALS: &[(u16, &str)] = &[
+    (34, "SLRegisterWindowsEvent"),
+    (40, "SLUnregisterWindowsEvent"),
+];
 
 // ---------------------------------------------------------------------------
 // Constants & ABI structures (slpublic.h / slerror.h, Win64)
@@ -65,7 +77,7 @@ pub const SL_E_DATATYPE_MISMATCHED: HRESULT = 0xC004_F01Eu32 as i32;
 const LMEM_ZEROINIT: u32 = 0x0040;
 
 /// Standard Windows 10/11 Pro Desktop SKU GUID `{2DE67392-B7A7-462A-B1CA-108DD189F588}`.
-const WINDOWS_DESKTOP_SKU_ID: GUID = GUID {
+pub(super) const WINDOWS_DESKTOP_SKU_ID: GUID = GUID {
     data1: 0x2DE6_7392,
     data2: 0xB7A7,
     data3: 0x462A,
@@ -260,17 +272,6 @@ pub unsafe extern "win64" fn SLGetLicensingStatusInformation(
     S_OK
 }
 
-pub unsafe extern "win64" fn SLPersistApplicationPolicies(
-    pApplicationId: *const GUID,
-    _pProductSkuId: *const GUID,
-    _dwFlags: u32,
-) -> HRESULT {
-    if pApplicationId.is_null() {
-        return E_INVALIDARG;
-    }
-    S_OK
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -285,6 +286,8 @@ mod tests {
             "SLOpen",
             "SLClose",
             "SLGetLicensingStatusInformation",
+            "SLGetPolicyInformation",
+            "SLGetPolicyInformationDWORD",
             "SLPersistApplicationPolicies",
         ] {
             assert!(crate::lookup("slc.dll", sym).is_some(), "missing slc.dll!{sym}");

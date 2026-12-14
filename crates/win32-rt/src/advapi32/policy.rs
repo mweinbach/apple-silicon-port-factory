@@ -1,4 +1,4 @@
-//! Read-only translation of well-known local Windows account and privilege names.
+//! Translation of well-known and guest-local Windows account and privilege names.
 //! There is no host LSA connection, account database, or grant of policy rights.
 //!
 //! Adapted from Wine 12.0-rc2 dlls/advapi32/lsa.c (Copyright 1999 Juergen
@@ -20,6 +20,10 @@ use std::fmt::Write;
 use std::ptr::null_mut;
 use std::sync::{Arc, LazyLock, Mutex};
 
+#[path = "lsa_sidmap.rs"]
+pub(super) mod sidmap;
+pub use self::sidmap::LsaLookupManageSidNameMapping;
+
 const STATUS_SOME_NOT_MAPPED: NTSTATUS = 0x107;
 const STATUS_NO_SUCH_PRIVILEGE: NTSTATUS = 0xc0000060u32 as i32;
 const STATUS_NONE_MAPPED: NTSTATUS = 0xc0000073u32 as i32;
@@ -28,10 +32,19 @@ const STATUS_TOO_MANY_NAMES: NTSTATUS = 0xc00000cdu32 as i32;
 const STATUS_TOO_MANY_SIDS: NTSTATUS = 0xc000017eu32 as i32;
 const RPC_NT_SERVER_UNAVAILABLE: NTSTATUS = 0xc0020017u32 as i32;
 const POLICY_VIEW_LOCAL_INFORMATION: u32 = 1;
+const POLICY_GET_PRIVATE_INFORMATION: u32 = 4;
+const POLICY_CREATE_SECRET: u32 = 32;
 const POLICY_LOOKUP_NAMES: u32 = 0x0800;
+const POLICY_READ: u32 = 0x0002_0006;
+const POLICY_WRITE: u32 = 0x0002_07F8;
 const POLICY_EXECUTE: u32 = 0x0002_0001 | POLICY_LOOKUP_NAMES;
+const POLICY_ALL_ACCESS: u32 = 0x000F_0FFF;
+const POLICY_MAX_VALID: u32 = 0x000F_1FFF;
 const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+const GENERIC_ALL: u32 = 0x1000_0000;
 const GENERIC_EXECUTE: u32 = 0x2000_0000;
+const GENERIC_WRITE: u32 = 0x4000_0000;
+const GENERIC_READ: u32 = 0x8000_0000;
 const LSA_LOOKUP_ISOLATED_AS_LOCAL: u32 = 0x8000_0000;
 const SID_DOMAIN: u32 = 3;
 const SID_UNKNOWN: u32 = 8;
@@ -99,6 +112,32 @@ fn unicode_string(addr: usize) -> Result<String, NTSTATUS> {
     String::from_utf16(&unicode_units(addr)?).map_err(|_| STATUS_INVALID_PARAMETER)
 }
 
+fn caller_is_admin() -> bool {
+    super::TokenObj::resolve(-6isize as HANDLE, 0x0008).is_ok_and(|tok| {
+        tok.imp_level >= super::SECURITY_IMPERSONATION
+            && !tok.anonymous
+            && super::token_is_elevated(&tok.snapshot())
+    })
+}
+
+fn map_policy_access(desired: u32) -> u32 {
+    let mut mask =
+        desired & !(GENERIC_READ | GENERIC_WRITE | GENERIC_EXECUTE | GENERIC_ALL | MAXIMUM_ALLOWED);
+    if desired & GENERIC_READ != 0 {
+        mask |= POLICY_READ;
+    }
+    if desired & GENERIC_WRITE != 0 {
+        mask |= POLICY_WRITE;
+    }
+    if desired & GENERIC_EXECUTE != 0 {
+        mask |= POLICY_EXECUTE;
+    }
+    if desired & GENERIC_ALL != 0 {
+        mask |= POLICY_ALL_ACCESS;
+    }
+    mask
+}
+
 pub unsafe extern "win64" fn LsaOpenPolicy(
     system: *const u8,
     attributes: *const u8,
@@ -125,22 +164,40 @@ pub unsafe extern "win64" fn LsaOpenPolicy(
             return RPC_NT_SERVER_UNAVAILABLE;
         }
     }
-    // The guest's standard user can translate names. Never grant private
-    // information, creation, policy writes, audit management or administration.
-    if desired_access & !(POLICY_EXECUTE | MAXIMUM_ALLOWED | GENERIC_EXECUTE) != 0 {
+    // Standard guest tokens can translate names and query local workstation info.
+    // Elevated administrative tokens (BUILTIN\Administrators) can also request
+    // administrative policy rights such as secret and private-data access.
+    let admin = caller_is_admin();
+    let max_granted = if admin {
+        POLICY_ALL_ACCESS
+    } else {
+        POLICY_EXECUTE
+    };
+    let allowed_request = if admin {
+        POLICY_MAX_VALID
+    } else {
+        POLICY_EXECUTE
+    };
+    let explicit = map_policy_access(desired_access);
+    if explicit & !allowed_request != 0 {
         return STATUS_ACCESS_DENIED;
     }
-    let access = if desired_access & (MAXIMUM_ALLOWED | GENERIC_EXECUTE) != 0 {
-        POLICY_EXECUTE
+    let access = if desired_access & MAXIMUM_ALLOWED != 0 {
+        max_granted | explicit
     } else {
-        desired_access
+        explicit
     };
     out.write_unaligned(handles::insert(Arc::new(Policy { access })));
     STATUS_SUCCESS
 }
 
 pub unsafe extern "win64" fn LsaClose(handle: HANDLE) -> NTSTATUS {
-    if handles::get_as::<Policy>(handle).is_some() && handles::close(handle) {
+    if (handles::get_as::<Policy>(handle).is_some()
+        || accounts::is_account_handle(handle)
+        || handles::get_as::<trust::TrustedDomain>(handle).is_some()
+        || handles::get_as::<secrets::SecretHandle>(handle).is_some())
+        && handles::close(handle)
+    {
         STATUS_SUCCESS
     } else {
         STATUS_INVALID_HANDLE
@@ -165,9 +222,7 @@ struct Block {
 }
 
 fn string_space(text: &str) -> usize {
-    // All returned text comes from static English names or formatted SID/RID digits.
-    debug_assert!(text.is_ascii());
-    (text.len() * 2 + 2).next_multiple_of(4)
+    (text.encode_utf16().count() * 2 + 2).next_multiple_of(4)
 }
 
 impl Block {
@@ -207,12 +262,12 @@ impl Block {
     }
 
     fn string(&mut self, field: usize, name: &str) {
-        let len = (name.len() * 2) as u16;
+        let len = (name.encode_utf16().count() * 2) as u16;
         self.put(field, &len.to_le_bytes());
         self.put(field + 2, &(len + 2).to_le_bytes());
         self.pointer(field + 8, self.tail);
-        for (i, byte) in name.bytes().enumerate() {
-            self.put(self.tail + i * 2, &[byte]);
+        for (i, unit) in name.encode_utf16().enumerate() {
+            self.put(self.tail + i * 2, &unit.to_le_bytes());
         }
         self.tail += string_space(name);
     }
@@ -361,7 +416,7 @@ fn split_account(sid: &[u8]) -> Option<(Vec<u8>, u32)> {
     Some((domain, u32::from_le_bytes(sid[at..].try_into().unwrap())))
 }
 
-fn unmapped_domain(prefix: &[u8]) -> Option<&'static str> {
+fn unmapped_domain(prefix: &[u8]) -> Option<String> {
     static AUTHORITIES: LazyLock<HashMap<Vec<u8>, &'static str>> = LazyLock::new(|| {
         names::ACCOUNTS
             .iter()
@@ -371,7 +426,7 @@ fn unmapped_domain(prefix: &[u8]) -> Option<&'static str> {
             })
             .collect()
     });
-    AUTHORITIES.get(prefix).copied()
+    AUTHORITIES.get(prefix).map(|&s| s.to_owned()).or_else(|| sidmap::lookup_domain_by_prefix(prefix))
 }
 
 fn text_sid(sid: &[u8]) -> String {
@@ -398,7 +453,7 @@ struct Translation {
 
 #[derive(Default)]
 struct Batch {
-    domains: Vec<(Vec<u8>, &'static str)>,
+    domains: Vec<(Vec<u8>, String)>,
     entries: Vec<Translation>,
     mapped: usize,
 }
@@ -411,7 +466,7 @@ enum Output {
 }
 
 impl Batch {
-    fn domain(&mut self, sid: Vec<u8>, name: &'static str) -> u32 {
+    fn domain(&mut self, sid: Vec<u8>, name: String) -> u32 {
         if let Some(i) = self.domains.iter().position(|d| d.0 == sid) {
             return i as u32;
         }
@@ -420,7 +475,7 @@ impl Batch {
         i as u32
     }
 
-    fn known(&mut self, sid: Vec<u8>, usage: u32, account: &str, domain: &'static str) {
+    fn known(&mut self, sid: Vec<u8>, usage: u32, account: &str, domain: String) {
         // Only account SIDs have a relative identifier. Domain SIDs are
         // themselves the complete key of a referenced domain.
         let (prefix, rid) = if usage == SID_DOMAIN {
@@ -443,9 +498,17 @@ impl Batch {
         if let Some((sid, domain, usage)) = names::known_account(text) {
             self.known(sid, usage, "", domain);
         } else {
+            // A qualified name can identify a referenced domain even when
+            // the account itself has no mapping.
+            let domain = text
+                .split_once('\\')
+                .and_then(|(name, _)| sidmap::lookup_account(name))
+                .filter(|(_, _, usage)| *usage == SID_DOMAIN)
+                .map(|(sid, name, _)| self.domain(sid, name))
+                .unwrap_or(NO_DOMAIN);
             self.entries.push(Translation {
                 usage: SID_UNKNOWN,
-                domain: NO_DOMAIN,
+                domain,
                 sid: Vec::new(),
                 rid: 0,
                 name: String::new(),
@@ -463,7 +526,7 @@ impl Batch {
             return Err(STATUS_INVALID_SID);
         }
         if let Some((name, domain, usage)) = names::known_sid(&sid) {
-            self.known(sid, usage, name, domain);
+            self.known(sid, usage, &name, domain);
         } else {
             // The LSA contract returns a decimal RID for unrecognized accounts
             // in a known domain, and the entire SID for an unknown domain.
@@ -626,14 +689,34 @@ pub unsafe extern "win64" fn LsaLookupSids(
 
 #[path = "policy_state.rs"]
 mod state;
+#[path = "policy/accounts.rs"]
+mod accounts;
+pub use self::accounts::{
+    LsaCreateAccount, LsaAddPrivilegesToAccount, LsaRemovePrivilegesFromAccount,
+    LsaSetSystemAccessAccount,
+};
+#[path = "policy/secrets.rs"]
+mod secrets;
+#[path = "policy/trust.rs"]
+mod trust;
+pub(crate) use self::trust::outbound_trust_names;
+pub use self::trust::{
+    LsaCreateTrustedDomain, LsaOpenTrustedDomain, LsaQueryInfoTrustedDomain,
+    LsaSetInformationTrustedDomain,
+};
+pub use self::secrets::{
+    LsaCreateSecret, LsaDelete, LsaOpenSecret, LsaQuerySecret, LsaRetrievePrivateData,
+    LsaSetSecret, LsaStorePrivateData,
+};
 pub use self::state::{
     LsaAddAccountRights, LsaCreateTrustedDomainEx, LsaDeleteTrustedDomain,
     LsaEnumerateAccountRights, LsaEnumerateAccounts, LsaEnumerateAccountsWithUserRight,
+    LsaEnumeratePrivilegesOfAccount, LsaGetSystemAccessAccount, LsaOpenAccount,
     LsaEnumerateTrustedDomains, LsaEnumerateTrustedDomainsEx, LsaGetUserName,
     LsaOpenTrustedDomainByName, LsaQueryInformationPolicy, LsaQueryTrustedDomainInfo,
     LsaQueryTrustedDomainInfoByName, LsaRegisterPolicyChangeNotification, LsaRemoveAccountRights,
-    LsaRetrievePrivateData, LsaSetInformationPolicy, LsaSetSecret, LsaSetTrustedDomainInfoByName,
-    LsaSetTrustedDomainInformation, LsaStorePrivateData, LsaUnregisterPolicyChangeNotification,
+    LsaSetInformationPolicy, LsaSetTrustedDomainInfoByName, LsaSetTrustedDomainInformation,
+    LsaUnregisterPolicyChangeNotification,
 };
 
 #[cfg(test)]

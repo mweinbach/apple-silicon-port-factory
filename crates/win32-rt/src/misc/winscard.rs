@@ -9,15 +9,17 @@
 //! connections (`SCardConnectA/W`, `SCardReconnect`, `SCardDisconnect`,
 //! `SCardStatusA/W`, `SCardState`, `SCardBeginTransaction`,
 //! `SCardEndTransaction`, `SCardTransmit`, `SCardControl`, `SCardGetAttrib`,
-//! `SCardSetAttrib`), started event (`SCardAccessStartedEvent`), and the
+//! `SCardSetAttrib`), event notifications (`SCardAccessStartedEvent`,
+//! `SCardReleaseStartedEvent`, `SCardAccessNewReaderEvent`,
+//! `SCardReleaseNewReaderEvent`, `SCardReleaseAllEvents`), and the
 //! `g_rgSCardT0Pci` / `g_rgSCardT1Pci` / `g_rgSCardRawPci` data exports.
 
 use crate::heap::process_heap;
 use crate::kernel32::memory::{HeapAlloc, HeapFree};
-use crate::kernel32::threads::CreateEventW;
+use crate::kernel32::threads::{CloseHandle, CreateEventW, SetEvent};
 use crate::strings;
 use crate::types::{
-    BYTE, DWORD, GUID, HANDLE, LONG, LPCSTR, LPCVOID, LPCWSTR, LPSTR, LPVOID, LPWSTR, TRUE,
+    BYTE, DWORD, FALSE, GUID, HANDLE, LONG, LPCSTR, LPCVOID, LPCWSTR, LPSTR, LPVOID, LPWSTR, TRUE,
     ULONG_PTR,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -202,6 +204,9 @@ struct ScardState {
     /// Known card types (name -> card type metadata).
     cards: BTreeMap<String, CardTypeEntry>,
     started_event: usize,
+    started_refs: u32,
+    new_reader_event: usize,
+    new_reader_refs: u32,
 }
 
 impl Default for ScardState {
@@ -216,6 +221,9 @@ impl Default for ScardState {
             groups,
             cards: BTreeMap::new(),
             started_event: 0,
+            started_refs: 0,
+            new_reader_event: 0,
+            new_reader_refs: 0,
         }
     }
 }
@@ -534,25 +542,139 @@ unsafe fn write_multisz_w(
 // 1. Context lifecycle & memory management
 // ---------------------------------------------------------------------------
 
+fn signal_new_reader_event(evt: usize) {
+    if evt != 0 {
+        unsafe {
+            SetEvent(evt as HANDLE);
+        }
+    }
+}
+
 pub unsafe extern "win64" fn SCardAccessStartedEvent() -> HANDLE {
-    let existing = scard_state().lock().unwrap_or_else(|e| e.into_inner()).started_event;
-    if existing != 0 {
-        return existing as HANDLE;
+    {
+        let mut st = scard_state().lock().unwrap_or_else(|e| e.into_inner());
+        if st.started_event != 0 {
+            st.started_refs = st.started_refs.saturating_add(1);
+            return st.started_event as HANDLE;
+        }
     }
     let evt = CreateEventW(ptr::null_mut(), TRUE, TRUE, ptr::null());
     if evt.is_null() {
         return ptr::null_mut();
     }
-    let mut st = scard_state().lock().unwrap_or_else(|e| e.into_inner());
-    if st.started_event == 0 {
-        st.started_event = evt as usize;
-        evt
-    } else {
-        st.started_event as HANDLE
+    let (chosen, duplicate) = {
+        let mut st = scard_state().lock().unwrap_or_else(|e| e.into_inner());
+        if st.started_event == 0 {
+            st.started_event = evt as usize;
+            st.started_refs = 1;
+            (evt, ptr::null_mut())
+        } else {
+            st.started_refs = st.started_refs.saturating_add(1);
+            (st.started_event as HANDLE, evt)
+        }
+    };
+    if !duplicate.is_null() {
+        CloseHandle(duplicate);
+    }
+    chosen
+}
+
+pub unsafe extern "win64" fn SCardReleaseStartedEvent() {
+    let to_close = {
+        let mut st = scard_state().lock().unwrap_or_else(|e| e.into_inner());
+        if st.started_refs == 0 {
+            0
+        } else {
+            st.started_refs -= 1;
+            if st.started_refs == 0 {
+                std::mem::take(&mut st.started_event)
+            } else {
+                0
+            }
+        }
+    };
+    if to_close != 0 {
+        CloseHandle(to_close as HANDLE);
     }
 }
 
-pub unsafe extern "win64" fn SCardReleaseStartedEvent() {}
+/// Returns a refcounted manual-reset Win32 event handle signaled whenever a new
+/// virtual reader is introduced into the guest PC/SC database.
+/// Zero-parameter Win32 ABI verified against MinGW-w64 `lib32/winscard.def`
+/// (`SCardAccessNewReaderEvent@0`) and ReactOS `dll/win32/winscard/winscard.spec`.
+pub unsafe extern "win64" fn SCardAccessNewReaderEvent() -> HANDLE {
+    {
+        let mut st = scard_state().lock().unwrap_or_else(|e| e.into_inner());
+        if st.new_reader_event != 0 {
+            st.new_reader_refs = st.new_reader_refs.saturating_add(1);
+            return st.new_reader_event as HANDLE;
+        }
+    }
+    let evt = CreateEventW(ptr::null_mut(), TRUE, FALSE, ptr::null());
+    if evt.is_null() {
+        return ptr::null_mut();
+    }
+    let (chosen, duplicate) = {
+        let mut st = scard_state().lock().unwrap_or_else(|e| e.into_inner());
+        if st.new_reader_event == 0 {
+            st.new_reader_event = evt as usize;
+            st.new_reader_refs = 1;
+            (evt, ptr::null_mut())
+        } else {
+            st.new_reader_refs = st.new_reader_refs.saturating_add(1);
+            (st.new_reader_event as HANDLE, evt)
+        }
+    };
+    if !duplicate.is_null() {
+        CloseHandle(duplicate);
+    }
+    chosen
+}
+
+/// Decrements the reference count for the handle returned by
+/// `SCardAccessNewReaderEvent` and closes it when the count reaches zero.
+/// Zero-parameter Win32 ABI verified against MinGW-w64 `lib32/winscard.def`
+/// (`SCardReleaseNewReaderEvent@0`).
+pub unsafe extern "win64" fn SCardReleaseNewReaderEvent() {
+    let to_close = {
+        let mut st = scard_state().lock().unwrap_or_else(|e| e.into_inner());
+        if st.new_reader_refs == 0 {
+            0
+        } else {
+            st.new_reader_refs -= 1;
+            if st.new_reader_refs == 0 {
+                std::mem::take(&mut st.new_reader_event)
+            } else {
+                0
+            }
+        }
+    };
+    if to_close != 0 {
+        CloseHandle(to_close as HANDLE);
+    }
+}
+
+/// Releases and closes all active WinSCard event handles (`Started` and
+/// `NewReader`) regardless of outstanding reference counts.
+/// Zero-parameter Win32 ABI verified against MinGW-w64 `lib32/winscard.def`
+/// (`SCardReleaseAllEvents@0`) and ReactOS `dll/win32/winscard/winscard.spec`.
+pub unsafe extern "win64" fn SCardReleaseAllEvents() {
+    let (started, new_reader) = {
+        let mut st = scard_state().lock().unwrap_or_else(|e| e.into_inner());
+        st.started_refs = 0;
+        st.new_reader_refs = 0;
+        (
+            std::mem::take(&mut st.started_event),
+            std::mem::take(&mut st.new_reader_event),
+        )
+    };
+    if started != 0 {
+        CloseHandle(started as HANDLE);
+    }
+    if new_reader != 0 {
+        CloseHandle(new_reader as HANDLE);
+    }
+}
 
 pub unsafe extern "win64" fn SCardEstablishContext(
     dw_scope: DWORD,
@@ -735,8 +857,12 @@ fn introduce_reader_impl(h_context: SCARDCONTEXT, reader: String) -> LONG {
     if !st.contexts.contains_key(&h_context) {
         return ERROR_INVALID_HANDLE;
     }
+    let is_new = !st.readers.contains_key(&reader);
     let entry = st.readers.entry(reader).or_default();
     entry.insert(DEFAULT_READER_GROUP.to_string());
+    if is_new {
+        signal_new_reader_event(st.new_reader_event);
+    }
     SCARD_S_SUCCESS
 }
 
@@ -882,8 +1008,12 @@ pub unsafe extern "win64" fn SCardAddReaderToGroupA(
     if !st.contexts.contains_key(&h_context) {
         return ERROR_INVALID_HANDLE;
     }
+    let is_new = !st.readers.contains_key(&reader);
     st.groups.insert(group.clone());
     st.readers.entry(reader).or_default().insert(group);
+    if is_new {
+        signal_new_reader_event(st.new_reader_event);
+    }
     SCARD_S_SUCCESS
 }
 
@@ -901,8 +1031,12 @@ pub unsafe extern "win64" fn SCardAddReaderToGroupW(
     if !st.contexts.contains_key(&h_context) {
         return ERROR_INVALID_HANDLE;
     }
+    let is_new = !st.readers.contains_key(&reader);
     st.groups.insert(group.clone());
     st.readers.entry(reader).or_default().insert(group);
+    if is_new {
+        signal_new_reader_event(st.new_reader_event);
+    }
     SCARD_S_SUCCESS
 }
 
@@ -2163,13 +2297,20 @@ mod tests {
             "SCardFreeMemory",
             "SCardStatusA",
             "SCardStatusW",
+            "SCardAccessStartedEvent",
+            "SCardReleaseStartedEvent",
+            "SCardAccessNewReaderEvent",
+            "SCardReleaseNewReaderEvent",
+            "SCardReleaseAllEvents",
             "g_rgSCardT0Pci",
             "g_rgSCardT1Pci",
             "g_rgSCardRawPci",
         ] {
+            let ptr = crate::lookup("winscard.dll", sym)
+                .unwrap_or_else(|| panic!("missing winscard.dll!{sym}"));
             assert!(
-                crate::lookup("winscard.dll", sym).is_some(),
-                "missing winscard.dll!{sym}"
+                !crate::is_wine_stub(ptr),
+                "winscard.dll!{sym} must not be wine stub"
             );
         }
         unsafe {
@@ -2501,6 +2642,110 @@ mod tests {
             assert_eq!(SCardForgetCardTypeA(ctx, card_a.as_ptr()), SCARD_S_SUCCESS);
             assert_eq!(SCardForgetCardTypeW(ctx, card_w.as_ptr()), SCARD_S_SUCCESS);
             assert_eq!(SCardForgetCardTypeA(ctx, card_a.as_ptr()), SCARD_E_UNKNOWN_CARD);
+            assert_eq!(SCardReleaseContext(ctx), SCARD_S_SUCCESS);
+        }
+    }
+
+    #[test]
+    fn new_reader_and_release_all_events_lifecycle() {
+        use crate::kernel32::threads::{ResetEvent, WaitForSingleObject};
+        const WAIT_OBJECT_0: u32 = 0;
+        const WAIT_TIMEOUT: u32 = 258;
+        const WAIT_FAILED: u32 = 0xFFFF_FFFF;
+
+        unsafe {
+            // Safe no-fault releases when no event handles are active.
+            SCardReleaseAllEvents();
+            SCardReleaseNewReaderEvent();
+            SCardReleaseStartedEvent();
+
+            let mut ctx: SCARDCONTEXT = 0;
+            assert_eq!(
+                SCardEstablishContext(SCARD_SCOPE_USER, ptr::null(), ptr::null(), &mut ctx),
+                SCARD_S_SUCCESS
+            );
+
+            // SCardAccessNewReaderEvent returns an initially unsignaled refcounted event.
+            let h1 = SCardAccessNewReaderEvent();
+            assert!(!h1.is_null());
+            assert_eq!(WaitForSingleObject(h1, 0), WAIT_TIMEOUT);
+
+            let h2 = SCardAccessNewReaderEvent();
+            assert_eq!(h2, h1);
+
+            // Introducing a new reader signals the event; re-introducing the same reader does not.
+            let reader_a = b"ZeroReaderEventA\0";
+            let reader_w: Vec<u16> = "ZeroReaderEventW\0".encode_utf16().collect();
+            let reader_g = b"ZeroReaderGroupAdd\0";
+            let group_g = b"ZeroReaderGroup\0";
+
+            assert_eq!(
+                SCardIntroduceReaderA(ctx, reader_a.as_ptr(), ptr::null()),
+                SCARD_S_SUCCESS
+            );
+            assert_eq!(WaitForSingleObject(h1, 0), WAIT_OBJECT_0);
+
+            assert_eq!(ResetEvent(h1), TRUE);
+            assert_eq!(WaitForSingleObject(h1, 0), WAIT_TIMEOUT);
+            assert_eq!(
+                SCardIntroduceReaderA(ctx, reader_a.as_ptr(), ptr::null()),
+                SCARD_S_SUCCESS
+            );
+            assert_eq!(WaitForSingleObject(h1, 0), WAIT_TIMEOUT);
+
+            assert_eq!(
+                SCardIntroduceReaderW(ctx, reader_w.as_ptr(), ptr::null()),
+                SCARD_S_SUCCESS
+            );
+            assert_eq!(WaitForSingleObject(h1, 0), WAIT_OBJECT_0);
+
+            assert_eq!(ResetEvent(h1), TRUE);
+            assert_eq!(
+                SCardAddReaderToGroupA(ctx, reader_g.as_ptr(), group_g.as_ptr()),
+                SCARD_S_SUCCESS
+            );
+            assert_eq!(WaitForSingleObject(h1, 0), WAIT_OBJECT_0);
+
+            // First release keeps the handle valid; second release closes it.
+            SCardReleaseNewReaderEvent();
+            assert_eq!(WaitForSingleObject(h1, 0), WAIT_OBJECT_0);
+            SCardReleaseNewReaderEvent();
+            assert_eq!(WaitForSingleObject(h1, 0), WAIT_FAILED);
+            SCardReleaseNewReaderEvent();
+
+            // SCardReleaseAllEvents closes both Started and NewReader events even with refcount > 1.
+            let hs1 = SCardAccessStartedEvent();
+            let hs2 = SCardAccessStartedEvent();
+            assert!(!hs1.is_null());
+            assert_eq!(hs1, hs2);
+            assert_eq!(WaitForSingleObject(hs1, 0), WAIT_OBJECT_0);
+
+            let hn1 = SCardAccessNewReaderEvent();
+            let hn2 = SCardAccessNewReaderEvent();
+            assert!(!hn1.is_null());
+            assert_eq!(hn1, hn2);
+            assert_eq!(WaitForSingleObject(hn1, 0), WAIT_TIMEOUT);
+
+            SCardReleaseAllEvents();
+            assert_eq!(WaitForSingleObject(hs1, 0), WAIT_FAILED);
+            assert_eq!(WaitForSingleObject(hn1, 0), WAIT_FAILED);
+
+            // Re-acquiring after SCardReleaseAllEvents yields fresh valid handles.
+            let hs3 = SCardAccessStartedEvent();
+            let hn3 = SCardAccessNewReaderEvent();
+            assert!(!hs3.is_null() && !hn3.is_null());
+            assert_eq!(WaitForSingleObject(hs3, 0), WAIT_OBJECT_0);
+            assert_eq!(WaitForSingleObject(hn3, 0), WAIT_TIMEOUT);
+            SCardReleaseStartedEvent();
+            SCardReleaseNewReaderEvent();
+            assert_eq!(WaitForSingleObject(hs3, 0), WAIT_FAILED);
+            assert_eq!(WaitForSingleObject(hn3, 0), WAIT_FAILED);
+
+            // Cleanup readers & context.
+            assert_eq!(SCardForgetReaderA(ctx, reader_a.as_ptr()), SCARD_S_SUCCESS);
+            assert_eq!(SCardForgetReaderW(ctx, reader_w.as_ptr()), SCARD_S_SUCCESS);
+            assert_eq!(SCardForgetReaderA(ctx, reader_g.as_ptr()), SCARD_S_SUCCESS);
+            assert_eq!(SCardForgetReaderGroupA(ctx, group_g.as_ptr()), SCARD_S_SUCCESS);
             assert_eq!(SCardReleaseContext(ctx), SCARD_S_SUCCESS);
         }
     }

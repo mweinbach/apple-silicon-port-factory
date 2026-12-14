@@ -6,6 +6,60 @@ use super::*;
 
 const DENIED: u32 = err::ERROR_ACCESS_DENIED;
 
+// IPersistFile::Save can create a file and still fail. Only the descriptor
+// from the actual exclusive creation proves which file belongs to this call.
+// Scope captures to the innermost synchronous save, never to other threads.
+struct Creation {
+    name: String,
+    file: Option<Result<File, u32>>,
+}
+
+thread_local! {
+    static CREATIONS: std::cell::RefCell<Vec<Creation>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+pub(in crate::kernel32::file) fn note_created(name: &str, file: &File) {
+    CREATIONS.with_borrow_mut(|stack| {
+        if let Some(c) = stack.last_mut() {
+            if c.file.is_none() && c.name.eq_ignore_ascii_case(name) {
+                c.file = Some(file.try_clone().map_err(|e| io_err(&e)));
+            }
+        }
+    });
+}
+
+pub(crate) fn capture_creation<T>(
+    name: &str,
+    save: impl FnOnce() -> T,
+) -> Result<(T, Result<Slot, u32>), u32> {
+    struct Scope;
+    impl Drop for Scope {
+        fn drop(&mut self) {
+            CREATIONS.with_borrow_mut(|stack| stack.pop());
+        }
+    }
+    CREATIONS.with_borrow_mut(|stack| {
+        if stack.len() >= 16 {
+            return Err(err::ERROR_NOT_ENOUGH_MEMORY);
+        }
+        stack.push(Creation { name: name.to_owned(), file: None });
+        Ok(())
+    })?;
+    let scope = Scope;
+    let result = save();
+    let file = CREATIONS.with_borrow_mut(|stack| stack.last_mut().unwrap().file.take());
+    drop(scope);
+    let saved = file.unwrap_or(Err(err::ERROR_FILE_NOT_FOUND)).and_then(|pin| {
+        let slot = Slot::destination(name)?;
+        let meta = pin.metadata().map_err(|e| io_err(&e))?;
+        if slot.original != Some(stamp(&meta)) {
+            return Err(DENIED);
+        }
+        Ok(slot)
+    });
+    Ok((result, saved))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Stamp {
     id: Identity,
@@ -235,6 +289,21 @@ impl Slot {
         Err(err::ERROR_FILE_EXISTS)
     }
 
+    /// For batch creation keep the installed inode pinned until the entire
+    /// batch is committed. Rollback must not reopen an unrelated replacement.
+    pub(crate) fn install_new(mut self, temp: Temporary) -> Result<Self, u32> {
+        if self.exists() {
+            return Err(err::ERROR_FILE_EXISTS);
+        }
+        let pinned = Arc::clone(temp.slot.object()?);
+        self.install(temp)?;
+        let meta = pinned.file().metadata().map_err(|e| io_err(&e))?;
+        self.original = Some(stamp(&meta));
+        self.file = Some(pinned);
+        self.verify(false)?;
+        Ok(self)
+    }
+
     pub(crate) fn install(&self, mut temp: Temporary) -> Result<(), u32> {
         self.verify(false)?;
         temp.slot.verify(temp.cleanup)?;
@@ -272,6 +341,9 @@ impl Slot {
             return Err(errno_to_win32(last_errno()));
         }
         temp.cleanup = false;
+        if !self.exists() {
+            note_created(&self.name, object.file());
+        }
         if let Some(link) = to {
             link.commit(None);
         }

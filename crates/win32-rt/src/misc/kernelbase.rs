@@ -11,6 +11,35 @@
 // Additional exact imports from the same Win32 providers.
 // @exports PathIsFileSpecA PathIsFileSpecW UrlIsNoHistoryA UrlIsNoHistoryW DelayLoadFailureHook
 pub use super::shlwapi::{DelayLoadFailureHook, PathIsFileSpecA, PathIsFileSpecW, UrlIsNoHistoryA, UrlIsNoHistoryW};
+// @exports BaseCheckAppcompatCache BaseDumpAppcompatCache
+pub use crate::kernel32::appcompat_cache::{BaseCheckAppcompatCache, BaseDumpAppcompatCache};
+// @exports BaseInitAppcompatCacheSupport BaseCleanupAppcompatCacheSupport SetLastConsoleEventActive
+pub use crate::kernel32::cache132::{
+    BaseCleanupAppcompatCacheSupport, BaseInitAppcompatCacheSupport, SetLastConsoleEventActive,
+};
+// @exports BaseUpdateAppcompatCache
+pub use crate::kernel32::retail50::BaseUpdateAppcompatCache;
+mod retail50;
+mod local71;
+mod nls86;
+mod mui150;
+// @exports NotifyRedirectedStringChange
+pub use mui150::NotifyRedirectedStringChange;
+mod cache102;
+// @exports InvalidateTzSpecificCache
+pub use cache102::InvalidateTzSpecificCache;
+pub(crate) use cache102::{
+    invalidate_tz_specific_cache, lookup_or_compute_cutovers, lookup_or_compute_zone_for_year,
+    note_tz_registry_override, note_tz_registry_write,
+};
+// @exports GetCPHashNode NlsGetACPFromLocale SpecialMBToWC NlsIsUserDefaultLocale NlsWriteEtwEvent
+pub use nls86::*;
+pub use local71::*;
+// @exports BaseGetProcessDllPath BaseGetProcessExePath BaseInvalidateDllSearchPathCache
+// @exports BaseInvalidateProcessSearchPathCache BaseReleaseProcessDllPath BaseReleaseProcessExePath
+pub use retail50::*;
+// @exports CheckGroupPolicyEnabled NlsCheckPolicy InternalLcidToName Internal_EnumSystemLocales
+// @exports NlsDispatchAnsiEnumProc NlsUpdateLocale NlsUpdateSystemLocale OpenRegKey
 // @exports AdjustTokenPrivileges DuplicateToken DuplicateTokenEx ImpersonateLoggedOnUser
 // @exports ImpersonateNamedPipeClient RevertToSelf
 pub use crate::advapi32::{
@@ -136,6 +165,20 @@ mod bem;
 // @exports BemCopyReference BemCreateReference BemFreeReference
 pub use bem::{BemCopyReference, BemCreateReference, BemFreeReference};
 
+// @exports NotifyMountMgr
+pub use crate::kernel32::file::mountmgr::NotifyMountMgr;
+
+mod offline200;
+pub use offline200::GetStringTableEntry;
+mod nls238;
+// @exports GetUserInfo GetUserInfoWord
+pub use nls238::{GetUserInfo, GetUserInfoWord};
+// @exports GetStringTableEntry
+
+mod bem163;
+// @exports BemCreateContractFrom BemFreeContract
+pub use bem163::{BemCreateContractFrom, BemFreeContract};
+
 mod etw_desc;
 // @exports NlsEventDataDescCreate
 pub use etw_desc::NlsEventDataDescCreate;
@@ -205,6 +248,8 @@ pub use crate::kernel32::string::internal::{
 };
 
 mod internal;
+// @exports GetCPFileNameFromRegistry NlsGetCacheUpdateCount
+pub use crate::kernel32::nls_more::kernelbase::{GetCPFileNameFromRegistry, NlsGetCacheUpdateCount};
 // @exports KernelBaseGetGlobalData GetIntegratedDisplaySize
 pub use internal::{
     KernelBaseGetGlobalData, GetIntegratedDisplaySize,

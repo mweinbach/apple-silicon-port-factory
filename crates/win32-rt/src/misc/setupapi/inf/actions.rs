@@ -7,6 +7,7 @@ use crate::teb::last_error;
 use std::ptr::{null, null_mut};
 
 mod registry;
+pub(in super::super) use registry::data as registry_data;
 mod section;
 pub use section::{
     InstallHinfSection, InstallHinfSectionA, InstallHinfSectionW, SetupInstallFromInfSectionA,
@@ -28,7 +29,7 @@ impl Row {
     pub fn get(&self, index: usize) -> &str {
         self.fields.get(index).map_or("", String::as_str)
     }
-    fn number(&self, index: usize) -> Api<u32> {
+    pub(in super::super) fn number(&self, index: usize) -> Api<u32> {
         let s = self.get(index);
         if s.is_empty() {
             Ok(0)

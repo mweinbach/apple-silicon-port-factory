@@ -140,6 +140,10 @@ unsafe fn is_neutral(path: &str, flags: u32) -> bool {
     }
 }
 
+pub(crate) unsafe fn alternate_path(path: &str) -> Option<(String, String)> {
+    locate(path, LANGUAGE_NAME | PREFERRED | NEUTRAL_FILE, "", 0).ok()
+}
+
 unsafe fn locate(
     path: &str,
     flags: u32,

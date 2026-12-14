@@ -56,7 +56,9 @@ int main(void) {
     caps->dwItem = MCI_GETDEVCAPS_DEVICE_TYPE;
     CHECK(!p_mciSendCommandW(id, MCI_GETDEVCAPS, MCI_GETDEVCAPS_ITEM, (DWORD_PTR)caps));
     CHECK(caps->dwReturn == MCI_DEVTYPE_WAVEFORM_AUDIO && caps->dwItem == MCI_GETDEVCAPS_DEVICE_TYPE);
-    CHECK(p_mciExecute("set TestWave time format samples"));
+    __typeof__(p_mciExecute) execute = (void *)GetProcAddress(mm, MAKEINTRESOURCEA(3));
+    CHECK(execute && execute("set TestWave time format samples"));
+    CHECK(execute == p_mciExecute);
     BYTE out[18];
     memset(out, 0xab, sizeof(out));
     CHECK(!p_mciSendStringW(L"status testwave time format", (WCHAR *)(out + 1), 8, NULL));
@@ -69,6 +71,7 @@ int main(void) {
     CHECK(p_mciGetYieldProc(id, &data) == yield_callback && data == 0x12345678);
     CHECK(p_mciDriverYield(id) == (0xabcdef01U ^ 0x12345678U));
     CHECK(!p_mciSendStringA("close testwave", NULL, 0, NULL));
+    CHECK(!execute("close testwave"));
     CHECK(!p_mciGetDeviceIDW(L"TestWave") && !p_mciGetDriverData(id));
     CHECK(p_mciSendCommandA(id, MCI_CLOSE, 0, 0) == MCIERR_INVALID_DEVICE_ID);
     CHECK(!p_mciSetYieldProc(id, yield_callback, 0));

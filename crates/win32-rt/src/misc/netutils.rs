@@ -8,5 +8,11 @@ pub use super::netapi32::helpers::{
     NetpIsShareNameValid, NetpIsUserNameValid, NetpwListTraverse,
 };
 
+// @exports NetpwListCanonicalize
+pub use super::netapi32::lists::NetpwListCanonicalize;
+
+mod names52;
+pub use names52::NetpIsRemote;
+// @exports NetpIsRemote
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[];

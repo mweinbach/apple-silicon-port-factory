@@ -151,7 +151,7 @@ pub(super) unsafe fn create_media_event(
         status: hr_status,
         value: stored_pv,
     });
-    std::ptr::write_unaligned(pp_event, Box::into_raw(obj) as *mut c_void);
+    std::ptr::write_unaligned(pp_event, super::attributes::publish_attribute(obj, media_event_vtable()));
     S_OK
 }
 

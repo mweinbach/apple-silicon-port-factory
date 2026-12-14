@@ -254,6 +254,11 @@ pub unsafe extern "win64" fn SetTcpEntry(row: *const u8) -> u32 {
     }
 }
 
+// lib32/iphlpapi.def (@4): single PMIB_TCPROW internal entry point.
+pub unsafe extern "win64" fn InternalSetTcpEntry(row: *const u8) -> u32 {
+    SetTcpEntry(row)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -457,6 +462,21 @@ mod tests {
                 err::ERROR_NOT_FOUND
             );
             assert_eq!(config, [0xa5; 10]);
+            assert_eq!(InternalSetTcpEntry(null()), ERROR_INVALID_PARAMETER);
+            assert_eq!(InternalSetTcpEntry(row.as_ptr()), ERROR_INVALID_PARAMETER);
+            let mut tcp_row = [0x5au8; 22];
+            tcp_row[1..5].copy_from_slice(&MIB_TCP_STATE_DELETE_TCB.to_le_bytes());
+            let before_tcp = tcp_row;
+            let rc = InternalSetTcpEntry(tcp_row.as_ptr().add(1));
+            assert_eq!(
+                rc,
+                if permitted {
+                    err::ERROR_NOT_FOUND
+                } else {
+                    err::ERROR_ACCESS_DENIED
+                }
+            );
+            assert_eq!(tcp_row, before_tcp);
         }
     }
 }

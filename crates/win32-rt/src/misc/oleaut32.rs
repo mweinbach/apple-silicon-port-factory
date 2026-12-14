@@ -71,6 +71,20 @@ pub use marshal::{
 // @exports LPSAFEARRAY_UserMarshal LPSAFEARRAY_UserSize LPSAFEARRAY_UserUnmarshal VARIANT_UserFree
 // @exports VARIANT_UserMarshal VARIANT_UserSize VARIANT_UserUnmarshal
 
+mod user_wire;
+pub use user_wire::{
+    UserBSTR_free_inst, UserBSTR_free_local, UserBSTR_from_local, UserBSTR_to_local,
+    UserEXCEPINFO_free_inst, UserEXCEPINFO_free_local, UserEXCEPINFO_from_local,
+    UserEXCEPINFO_to_local, UserHWND_free_inst, UserHWND_free_local, UserHWND_from_local,
+    UserHWND_to_local, UserMSG_free_inst, UserMSG_free_local, UserMSG_from_local, UserMSG_to_local,
+    UserVARIANT_free_inst, UserVARIANT_free_local, UserVARIANT_from_local, UserVARIANT_to_local,
+};
+// @exports UserHWND_from_local UserHWND_to_local UserHWND_free_inst UserHWND_free_local
+// @exports UserBSTR_from_local UserBSTR_to_local UserBSTR_free_inst UserBSTR_free_local
+// @exports UserVARIANT_from_local UserVARIANT_to_local UserVARIANT_free_inst UserVARIANT_free_local
+// @exports UserEXCEPINFO_from_local UserEXCEPINFO_to_local UserEXCEPINFO_free_inst UserEXCEPINFO_free_local
+// @exports UserMSG_from_local UserMSG_to_local UserMSG_free_inst UserMSG_free_local
+
 #[rustfmt::skip]
 pub static EXTRA_EXPORTS: &[crate::Export] = &[
     crate::Export { name: "VarBstrFromDate", ptr: crate::Ptr(crate::bridge_entry!(VarBstrFromDate)) },
@@ -491,6 +505,26 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (377, "VarI1FromUI8"),
     (378, "VarUI2FromI8"),
     (379, "VarUI2FromUI8"),
+    (380, "UserHWND_from_local"),
+    (381, "UserHWND_to_local"),
+    (382, "UserHWND_free_inst"),
+    (383, "UserHWND_free_local"),
+    (384, "UserBSTR_from_local"),
+    (385, "UserBSTR_to_local"),
+    (386, "UserBSTR_free_inst"),
+    (387, "UserBSTR_free_local"),
+    (388, "UserVARIANT_from_local"),
+    (389, "UserVARIANT_to_local"),
+    (390, "UserVARIANT_free_inst"),
+    (391, "UserVARIANT_free_local"),
+    (392, "UserEXCEPINFO_from_local"),
+    (393, "UserEXCEPINFO_to_local"),
+    (394, "UserEXCEPINFO_free_inst"),
+    (395, "UserEXCEPINFO_free_local"),
+    (396, "UserMSG_from_local"),
+    (397, "UserMSG_to_local"),
+    (398, "UserMSG_free_inst"),
+    (399, "UserMSG_free_local"),
     (401, "OleLoadPictureEx"),
     (402, "OleLoadPictureFileEx"),
     (411, "SafeArrayCreateVector"),

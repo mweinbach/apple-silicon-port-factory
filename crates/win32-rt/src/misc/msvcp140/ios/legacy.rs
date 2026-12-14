@@ -1037,6 +1037,75 @@ pub(in crate::misc) unsafe extern "win64" fn assign<const V: u32>(
     copyfmt::<V>(this, rhs)
 }
 
+// VC6 basic_ios<D/G> implicitly exports copy construction and copy
+// assignment because the template specialization is dllexport and does
+// not declare them private. Copy construction delegates ios_base to
+// base_copy_ctor::<60> (refcounting shared extension nodes and the
+// embedded VC6 locale) and copies rdbuf, tie and fillch.
+pub(in crate::misc) unsafe fn basic_copy60(
+    this: *mut BasicIos,
+    rhs: *const BasicIos,
+    short: bool,
+) -> *mut BasicIos {
+    if this.is_null() || rhs.is_null() {
+        return ptr::null_mut();
+    }
+    if ptr::eq(this, rhs) {
+        return this;
+    }
+    if base_copy_ctor::<60>(this, rhs).is_null() {
+        return ptr::null_mut();
+    }
+    let kind = if short { Kind::Short } else { Kind::Char };
+    write_field(this, 0, table(60, Some(kind)));
+    super::replace_buffer(this, crt::ios_rdbuf_get(rhs).cast());
+    super::set_tie(this, crt::ios_tie_get(rhs));
+    if short {
+        crt::ios_w_fill_set(this.cast(), crt::ios_w_fill_get(rhs.cast()));
+    } else {
+        crt::ios_fill_set(this, crt::ios_fill_get(rhs));
+    }
+    this
+}
+
+pub(in crate::misc) unsafe extern "win64" fn basic_copy_ctor60<const SHORT: bool>(
+    this: *mut BasicIos,
+    rhs: *const BasicIos,
+) -> *mut BasicIos {
+    basic_copy60(this, rhs, SHORT)
+}
+
+pub(in crate::misc) unsafe fn basic_assign_inner60(
+    this: *mut BasicIos,
+    rhs: *const BasicIos,
+    short: bool,
+) -> *mut BasicIos {
+    if this.is_null() {
+        return ptr::null_mut();
+    }
+    if rhs.is_null() || ptr::eq(this, rhs) {
+        return this;
+    }
+    if assign::<60>(this, rhs).is_null() {
+        return ptr::null_mut();
+    }
+    super::replace_buffer(this, crt::ios_rdbuf_get(rhs).cast());
+    super::set_tie(this, crt::ios_tie_get(rhs));
+    if short {
+        crt::ios_w_fill_set(this.cast(), crt::ios_w_fill_get(rhs.cast()));
+    } else {
+        crt::ios_fill_set(this, crt::ios_fill_get(rhs));
+    }
+    this
+}
+
+pub(in crate::misc) unsafe extern "win64" fn basic_assign60<const SHORT: bool>(
+    this: *mut BasicIos,
+    rhs: *const BasicIos,
+) -> *mut BasicIos {
+    basic_assign_inner60(this, rhs, SHORT)
+}
+
 pub(in crate::misc) unsafe extern "win64" fn basic_copyfmt<const V: u32, const WIDE: bool>(
     this: *mut BasicIos,
     rhs: *const BasicIos,
@@ -1977,6 +2046,89 @@ mod tests {
                 release_locale(v, &mut home);
                 base_dtor(v, stream);
                 assert_eq!((storage[0], storage[size_of::<BasicIos>() + 1]), (0, 0));
+            }
+        }
+    }
+
+    #[test]
+    fn vc6_basic_ios_copy_ctor_and_assign_preserve_state_and_safe_lifetimes() {
+        unsafe {
+            type CopyFn = unsafe extern "win64" fn(*mut BasicIos, *const BasicIos) -> *mut BasicIos;
+            type Dtor = unsafe extern "win64" fn(*mut BasicIos);
+            for (ty, short) in [("D", false), ("G", true)] {
+                let class = format!("?$basic_ios@{ty}U?$char_traits@{ty}@std@@@std@@");
+                let copy_ctor: CopyFn = transmute(lookup(60, &format!("??0{class}QEAA@AEBV01@@Z")));
+                let copy_assign: CopyFn =
+                    transmute(lookup(60, &format!("??4{class}QEAAAEAV01@AEBV01@@Z")));
+                let dtor: Dtor = transmute(lookup(60, &format!("??1{class}UEAA@XZ")));
+                let expected_vt = lookup(60, &format!("??_7{class}6B@"));
+                assert!(copy_ctor(ptr::null_mut(), ptr::null()).is_null());
+                assert!(copy_assign(ptr::null_mut(), ptr::null()).is_null());
+                let mut raw_a = [0xa5u8; size_of::<BasicIos>() + 2];
+                let mut raw_b = [0xb6u8; size_of::<BasicIos>() + 2];
+                let mut raw_c = [0xc7u8; size_of::<BasicIos>() + 2];
+                let a = raw_a.as_mut_ptr().add(1).cast::<BasicIos>();
+                let b = raw_b.as_mut_ptr().add(1).cast::<BasicIos>();
+                let c = raw_c.as_mut_ptr().add(1).cast::<BasicIos>();
+                let fake_sb = 0x1234_5678usize as *mut Buf;
+                let fake_tie = 0x8765_4321usize as *mut c_void;
+                let kind = if short { Kind::Short } else { Kind::Char };
+                basic_ctor(60, a, kind);
+                init_buffer(60, a, fake_sb, 0, short);
+                set_flags::<60>(a, HEX | 0x20);
+                set_precision::<60>(a, 11);
+                set_width(60, a, 17);
+                basic_setstate_reraise(60, a, FAIL, 0);
+                super::super::set_tie(a, fake_tie);
+                if short {
+                    crt::ios_w_fill_set(a.cast(), 0x2605);
+                } else {
+                    crt::ios_fill_set(a, b'*');
+                }
+                *iword60(a, 9) = 4242;
+                assert!(copy_ctor(b, ptr::null()).is_null());
+                assert_eq!(copy_ctor(b, a), b);
+                assert_eq!(read_field::<_, *const ()>(b, 0), expected_vt);
+                assert_eq!(rdstate(60, b), FAIL);
+                assert_eq!(flags(60, b), HEX | 0x20);
+                assert_eq!(precision(60, b), 11);
+                assert_eq!(width(60, b), 17);
+                assert_eq!(crt::ios_rdbuf_get(b), fake_sb);
+                assert_eq!(crt::ios_tie_get(b), fake_tie);
+                assert_eq!(
+                    fillch(60, b, kind),
+                    if short { 0x2605 } else { u16::from(b'*') }
+                );
+                assert_eq!(*iword60(b, 9), 4242);
+
+                basic_ctor(60, c, kind);
+                init_buffer(60, c, ptr::null_mut(), 0, short);
+                assert_eq!(copy_assign(c, ptr::null()), c);
+                assert_eq!(copy_assign(c, c), c);
+                assert_eq!(copy_assign(c, a), c);
+                assert_eq!(read_field::<_, *const ()>(c, 0), expected_vt);
+                assert_eq!(rdstate(60, c), FAIL);
+                assert_eq!(flags(60, c), HEX | 0x20);
+                assert_eq!(precision(60, c), 11);
+                assert_eq!(width(60, c), 17);
+                assert_eq!(crt::ios_rdbuf_get(c), fake_sb);
+                assert_eq!(crt::ios_tie_get(c), fake_tie);
+                assert_eq!(
+                    fillch(60, c, kind),
+                    if short { 0x2605 } else { u16::from(b'*') }
+                );
+                assert_eq!(*iword60(c, 9), 4242);
+                // Deep copy in operator= isolates iword storage from a/b.
+                *iword60(c, 9) = 9999;
+                assert_eq!(*iword60(a, 9), 4242);
+                dtor(a);
+                assert_eq!(*iword60(b, 9), 4242);
+                dtor(b);
+                assert_eq!(*iword60(c, 9), 9999);
+                dtor(c);
+                assert_eq!((raw_a[0], raw_a[size_of::<BasicIos>() + 1]), (0xa5, 0xa5));
+                assert_eq!((raw_b[0], raw_b[size_of::<BasicIos>() + 1]), (0xb6, 0xb6));
+                assert_eq!((raw_c[0], raw_c[size_of::<BasicIos>() + 1]), (0xc7, 0xc7));
             }
         }
     }

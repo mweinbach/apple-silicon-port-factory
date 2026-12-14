@@ -420,5 +420,88 @@ pub extern "win64" fn DevFreeObjectProperties(count: u32, props: *const u8) {
     output::release(true, count, props)
 }
 
+/// Write a batch of `DEVPROPERTY` records to a supported local guest device,
+/// interface, setup class, or interface class object (`cfgmgr32!DevSetObjectProperties`).
+///
+/// Validates the target object and every `DEVPROPERTY` entry before writing any
+/// property to the virtual guest registry. Rejects `DEVPROP_STORE_USER`,
+/// non-empty locales, derived container objects, and read-only system properties.
+pub(crate) unsafe fn dev_set_object_properties(
+    kind: u32,
+    id: LPCWSTR,
+    count: u32,
+    props: *const u8,
+) -> HRESULT {
+    const E_ACCESSDENIED: HRESULT = 0x8007_0005u32 as i32;
+    if kind == 0 || id.is_null() {
+        return E_INVALIDARG;
+    }
+    if let Err(hr) = check_pair(count, props, size_of::<Property>()) {
+        return hr;
+    }
+    let query = match Query::read(kind, 0, 0, null(), 0, null(), 0, null()) {
+        Ok(q) => q,
+        Err(hr) => return hr,
+    };
+    let Ok(id_str) =
+        crate::kernel32::memory::read_terminated_text(id as usize, true, MAX_INPUT_ITEMS as usize)
+    else {
+        return E_INVALIDARG;
+    };
+    if id_str.is_empty() {
+        return E_INVALIDARG;
+    }
+    let subject = match query.lookup(&id_str) {
+        Ok(entry) => entry,
+        Err(hr) => return hr,
+    };
+    let target = match &subject {
+        Subject::Device(dev) => registry::properties::Target::Device(dev),
+        Subject::Interface(dev) => registry::properties::Target::Interface(dev),
+        Subject::Class { guid, flags } => registry::properties::Target::Class(*guid, *flags != 0),
+        Subject::Container(_) => return E_ACCESSDENIED,
+    };
+
+    // Parse and validate every record before mutating guest registry storage.
+    let mut staged: Vec<(Key, u32, Vec<u8>)> = Vec::with_capacity(count as usize);
+    let mut remaining = MAX_RESULT_BYTES;
+    for index in 0..count as usize {
+        let item = props.cast::<Property>().add(index).read_unaligned();
+        if let Err(hr) = item.key.validate() {
+            return hr;
+        }
+        if item.key.store != 0 {
+            return E_NOTIMPL;
+        }
+        let size = item.size as usize;
+        if (size == 0) != (item.data == 0) {
+            return E_INVALIDARG;
+        }
+        if size > remaining {
+            return E_OUTOFMEMORY;
+        }
+        if size > 0 && !accessible(item.data, size, false) {
+            return E_INVALIDARG;
+        }
+        let mut bytes = vec![0u8; size];
+        if size > 0 {
+            std::ptr::copy_nonoverlapping(item.data as *const u8, bytes.as_mut_ptr(), size);
+        }
+        remaining -= size;
+        let key = item.key.key();
+        if key.1 < 2 || key.0 == [0; 16] || !registry::properties::valid_value(item.ty, &bytes) {
+            return E_INVALIDARG;
+        }
+        staged.push((key, item.ty, bytes));
+    }
+
+    for (key, ty, bytes) in staged {
+        if let Err(cr) = target.set(key, ty, &bytes) {
+            return inventory::class_error(cr);
+        }
+    }
+    S_OK
+}
+
 #[cfg(test)]
 mod tests;

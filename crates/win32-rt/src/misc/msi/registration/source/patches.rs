@@ -26,6 +26,7 @@ impl Owner {
 
 impl Location {
     pub(super) fn open_for_add(&self) -> ResultCode<Key> {
+        install137::reject_offline_write()?;
         match self.open(true) {
             Err(ERROR_UNKNOWN_PATCH) => {
                 let mut key = null_mut();
@@ -49,6 +50,7 @@ impl Location {
         flags: u32,
         source: Option<&str>,
     ) -> ResultCode<bool> {
+        install137::reject_offline_write()?;
         let Some(owner) = &self.patch else {
             return Ok(false);
         };

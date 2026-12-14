@@ -194,35 +194,54 @@ struct Mini {
     icon: Arc<Icon>,
 }
 
+struct MiniState {
+    classes: HashMap<Class, Mini>,
+    custom: HashMap<i32, Arc<Icon>>,
+    next_index: i32,
+}
+
+impl Default for MiniState {
+    fn default() -> Self {
+        Self {
+            classes: HashMap::new(),
+            custom: HashMap::new(),
+            next_index: UNKNOWN_INDEX + 1,
+        }
+    }
+}
+
 #[derive(Default)]
-struct MiniCache(Mutex<HashMap<Class, Mini>>);
+struct MiniCache(Mutex<MiniState>);
 
 impl MiniCache {
     fn get(&self, class: Class, source: Resource) -> Option<(i32, Arc<Icon>)> {
         let cached = |entry: &Mini| (entry.index, Arc::clone(&entry.icon));
         let same = |entry: &&Mini| entry.source == source;
-        if let Some(entry) = self.0.lock().unwrap().get(&class).filter(same) {
+        if let Some(entry) = self.0.lock().unwrap().classes.get(&class).filter(same) {
             return Some(cached(entry));
         }
         // Never perform file IO or icon destruction with the cache locked.
         let icon = Arc::new(source.extract(true)?);
-        let mut map = self.0.lock().unwrap();
-        if let Some(entry) = map.get(&class).filter(same) {
+        let mut state = self.0.lock().unwrap();
+        if let Some(entry) = state.classes.get(&class).filter(same) {
             return Some(cached(entry));
         }
         // Keep an existing class's slot stable if its registration changes.
         // A concurrent image-list builder retains its old image until copied.
-        let index = predefined(class).unwrap_or_else(|| {
-            map.get(&class).map_or_else(
-                || {
-                    UNKNOWN_INDEX
-                        + 1
-                        + map.keys().filter(|c| predefined(**c).is_none()).count() as i32
-                },
-                |entry| entry.index,
-            )
-        });
-        let old = map.insert(
+        let index = if let Some(slot) = predefined(class) {
+            slot
+        } else if let Some(entry) = state.classes.get(&class) {
+            entry.index
+        } else {
+            let slot = state.next_index;
+            let Some(next) = slot.checked_add(1) else {
+                drop(state);
+                return None;
+            };
+            state.next_index = next;
+            slot
+        };
+        let old = state.classes.insert(
             class,
             Mini {
                 source,
@@ -230,15 +249,50 @@ impl MiniCache {
                 icon: Arc::clone(&icon),
             },
         );
-        drop(map);
+        drop(state);
         drop(old);
         Some((index, icon))
+    }
+
+    fn add_custom(&self, icon: Icon) -> Option<i32> {
+        let icon = Arc::new(icon);
+        let mut state = self.0.lock().unwrap();
+        // Custom slots have process lifetime and no individual removal API.
+        if state.custom.len() >= 4096 {
+            return None;
+        }
+        let slot = state.next_index;
+        let Some(next) = slot.checked_add(1) else {
+            drop(state);
+            return None;
+        };
+        state.next_index = next;
+        state.custom.insert(slot, icon);
+        Some(slot)
+    }
+
+    fn lookup(&self, index: i32) -> Option<Arc<Icon>> {
+        let state = self.0.lock().unwrap();
+        state.custom.get(&index).map(Arc::clone).or_else(|| {
+            state
+                .classes
+                .values()
+                .find(|entry| entry.index == index)
+                .map(|entry| Arc::clone(&entry.icon))
+        })
     }
 }
 
 fn mini_cache() -> &'static MiniCache {
     static MINI: OnceLock<MiniCache> = OnceLock::new();
     MINI.get_or_init(Default::default)
+}
+
+pub(in super::super) fn add_custom_mini_icon(handle: usize) -> Option<i32> {
+    if handle == 0 {
+        return None;
+    }
+    mini_cache().add_custom(Icon(handle))
 }
 
 fn registered_mini(class: Class) -> Option<(i32, Arc<Icon>)> {
@@ -481,13 +535,7 @@ unsafe fn draw_mini(
     if w <= 0 || h <= 0 {
         return Err(ERROR_INVALID_PARAMETER);
     }
-    let known = cache
-        .0
-        .lock()
-        .unwrap()
-        .values()
-        .find(|entry| entry.index == index)
-        .map(|entry| Arc::clone(&entry.icon));
+    let known = cache.lookup(index);
     let icon = known
         .or_else(|| {
             CLASSES

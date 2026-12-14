@@ -92,6 +92,11 @@ mod tests {
             ("TF_CreateCicLoadMutex", TF_CreateCicLoadMutex as *const ()),
             ("TF_InitSystem", TF_InitSystem as *const ()),
             ("TF_IsCtfmonRunning", TF_IsCtfmonRunning as *const ()),
+            (
+                "TF_GetMlngIconIndex",
+                mlng::TF_GetMlngIconIndex as *const (),
+            ),
+            ("TF_InatExtractIcon", mlng::TF_InatExtractIcon as *const ()),
         ] {
             let ptr = crate::lookup("msctf.dll", name).expect(name);
             assert_eq!(ptr, expected, "{name}");
@@ -104,9 +109,6 @@ mod tests {
             "TF_ClearLangBarAddIns",
             "TF_DllDetachInOther",
             "TF_GetLangIcon",
-            "TF_GetMlngIconIndex",
-            "TF_GetThreadFlags",
-            "TF_InatExtractIcon",
             "TF_IsInMarshaling",
             "TF_RunInputCPL",
         ] {

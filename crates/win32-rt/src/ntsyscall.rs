@@ -793,6 +793,7 @@ mod tests {
             }};
         }
         named!(NtAddAtom, (*const u16, u32, *mut u16) -> NTSTATUS);
+        named!(NtApphelpCacheControl, (u32, P) -> NTSTATUS);
         named!(NtDeleteAtom, (u32) -> NTSTATUS);
         named!(NtFindAtom, (*const u16, u32, *mut u16) -> NTSTATUS);
         named!(NtQueryInformationAtom, (u32, u32, *mut u8, u32, *mut u32) -> NTSTATUS);
@@ -994,6 +995,7 @@ mod tests {
         named!(NtSetThreadExecutionState, (u32, *mut u32) -> NTSTATUS);
         named!(NtShutdownSystem, (u32) -> NTSTATUS);
         named!(NtTraceControl, (u32, R, u32, P, u32, *mut u32) -> NTSTATUS);
+        named!(NtTraceEvent, (HANDLE, u32, u32, *const u8) -> NTSTATUS);
         named!(NtUnloadDriver, (*const ntdll::UNICODE_STRING) -> NTSTATUS);
         named!(NtWorkerFactoryWorkerReady, (HANDLE) -> NTSTATUS);
 

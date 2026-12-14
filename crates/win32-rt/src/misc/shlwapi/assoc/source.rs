@@ -362,10 +362,11 @@ fn registry_table(old: bool) -> *const usize {
     })
 }
 
-unsafe fn create(
+unsafe fn create_with_access(
     root: HANDLE,
     sub: LPCWSTR,
     create_sub: BOOL,
+    desired_access: u32,
     iid: *const Guid,
     out: *mut LPVOID,
     old: bool,
@@ -381,7 +382,13 @@ unsafe fn create(
         return E_INVALIDARG;
     }
     let mut key = null_mut();
-    let access = if old { MAXIMUM_ALLOWED } else { KEY_READ };
+    let access = if desired_access != 0 {
+        desired_access
+    } else if old {
+        MAXIMUM_ALLOWED
+    } else {
+        KEY_READ
+    };
     let status = if create_sub != FALSE {
         reg::registry_create_inheriting(root, sub, access, &mut key)
     } else {
@@ -403,6 +410,32 @@ unsafe fn create(
     hr
 }
 
+unsafe fn create(
+    root: HANDLE,
+    sub: LPCWSTR,
+    create_sub: BOOL,
+    iid: *const Guid,
+    out: *mut LPVOID,
+    old: bool,
+) -> HRESULT {
+    create_with_access(root, sub, create_sub, 0, iid, out, old)
+}
+
+/// SHCORE #127 (`QuerySourceCreateFromKeyEx`, SHLWAPI 6.1+ #576).
+/// Extends `QuerySourceCreateFromKey` with an explicit registry `ACCESS_MASK`
+/// (`0` selects the default `KEY_READ` / pre-Vista `MAXIMUM_ALLOWED` access).
+pub(in crate::misc) unsafe extern "win64" fn QuerySourceCreateFromKeyEx(
+    root: HANDLE,
+    sub: LPCWSTR,
+    create_sub: BOOL,
+    desired_access: u32,
+    iid: *const Guid,
+    out: *mut LPVOID,
+) -> HRESULT {
+    let version = crate::kernel32::sysinfo::GetVersion();
+    create_with_access(root, sub, create_sub, desired_access, iid, out, version & 255 < 6)
+}
+
 pub(in crate::misc::shlwapi) unsafe extern "win64" fn QuerySourceCreateFromKey(
     root: HANDLE,
     sub: LPCWSTR,
@@ -410,8 +443,7 @@ pub(in crate::misc::shlwapi) unsafe extern "win64" fn QuerySourceCreateFromKey(
     iid: *const Guid,
     out: *mut LPVOID,
 ) -> HRESULT {
-    let version = crate::kernel32::sysinfo::GetVersion();
-    create(root, sub, create_sub, iid, out, version & 255 < 6)
+    QuerySourceCreateFromKeyEx(root, sub, create_sub, 0, iid, out)
 }
 
 #[cfg(test)]
@@ -564,6 +596,93 @@ mod tests {
             CoTaskMemFree(data[1].cast());
             assert_eq!(call(&names, 3, &args), S_FALSE);
             assert_eq!(n, 0);
+        }
+    }
+
+    #[test]
+    fn query_source_create_from_key_ex_handles_access_create_and_errors() {
+        unsafe {
+            let mut keys = Keys::default();
+            let root = keys.create(HKCU, r"Software\PortSource-ex71");
+            let sub = to_wide_z("Child");
+
+            // Missing subkey when create_sub == FALSE returns FILE_NOT_FOUND.
+            let mut raw: LPVOID = null_mut();
+            assert_eq!(
+                QuerySourceCreateFromKeyEx(
+                    root.raw(),
+                    sub.as_ptr(),
+                    FALSE,
+                    KEY_READ,
+                    &QUERY_VISTA,
+                    &mut raw
+                ),
+                FILE_NOT_FOUND
+            );
+            assert!(raw.is_null());
+
+            // Create subkey with explicit KEY_READ | KEY_WRITE (0x2001f) and unaligned IID/out.
+            let mut iid_buf = [0x5au8; 18];
+            iid_buf[1..17].copy_from_slice(&QUERY_VISTA.to_bytes());
+            let mut out_buf = [0xa5u8; 10];
+            let unaligned_out = out_buf.as_mut_ptr().add(1).cast::<LPVOID>();
+            assert_eq!(
+                QuerySourceCreateFromKeyEx(
+                    root.raw(),
+                    sub.as_ptr(),
+                    TRUE,
+                    0x2001f,
+                    iid_buf.as_ptr().add(1).cast::<Guid>(),
+                    unaligned_out,
+                ),
+                S_OK
+            );
+            assert_eq!((out_buf[0], out_buf[9]), (0xa5, 0xa5));
+            let created = ComPtr::from_raw(unaligned_out.read_unaligned()).unwrap();
+
+            // Write a value through the opened key, then query it through a default-access (0) Ex open.
+            let mut writable = null_mut();
+            assert_eq!(reg::RegOpenKeyExW(root.raw(), sub.as_ptr(), 0, 0x2, &mut writable), 0);
+            let child = Key(writable as usize);
+            put(&child, "Greeting", "HelloEx");
+            drop(child);
+            drop(created);
+
+            let mut reopened: LPVOID = null_mut();
+            assert_eq!(
+                QuerySourceCreateFromKeyEx(
+                    root.raw(),
+                    sub.as_ptr(),
+                    FALSE,
+                    0,
+                    &QUERY_VISTA,
+                    &mut reopened
+                ),
+                S_OK
+            );
+            let obj = ComPtr::from_raw(reopened).unwrap();
+            let name = to_wide_z("Greeting");
+            let mut val: LPWSTR = null_mut();
+            assert_eq!(
+                call(&obj, 4, &[0, name.as_ptr() as u64, (&raw mut val) as u64]),
+                S_OK
+            );
+            assert_eq!(from_wide(val), "HelloEx");
+            CoTaskMemFree(val.cast());
+
+            // Negative checks: null out, null iid, create_sub with null subkey.
+            assert_eq!(
+                QuerySourceCreateFromKeyEx(root.raw(), null(), FALSE, 0, &QUERY_VISTA, null_mut()),
+                E_POINTER
+            );
+            assert_eq!(
+                QuerySourceCreateFromKeyEx(root.raw(), null(), FALSE, 0, null(), &mut raw),
+                E_POINTER
+            );
+            assert_eq!(
+                QuerySourceCreateFromKeyEx(root.raw(), null(), TRUE, 0, &QUERY_VISTA, &mut raw),
+                E_INVALIDARG
+            );
         }
     }
 }

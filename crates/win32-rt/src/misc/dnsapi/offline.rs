@@ -132,7 +132,8 @@ const RECORD_TYPE_TABLE: &[(WORD, &CStr, bool)] = &[
 // ---------------------------------------------------------------------------
 
 pub unsafe extern "win64" fn DnsAllocateRecord(w_buffer_length: WORD) -> *mut u8 {
-    let rec = alloc_record_raw(w_buffer_length as usize);
+    let size = (DNS_RECORD_HEADER_SIZE + w_buffer_length as usize).max(DNS_RECORD_MIN_SIZE);
+    let rec = zone137::allocate_record(size);
     if rec.is_null() {
         set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return std::ptr::null_mut();

@@ -18,7 +18,7 @@ struct Data<'a> {
 }
 
 impl PdbData {
-    fn named_tag(&self, parent: u32, wanted: u16, name_tag: u16, name: &str) -> u32 {
+    pub(super) fn named_tag(&self, parent: u32, wanted: u16, name_tag: u16, name: &str) -> u32 {
         let expected = name.to_lowercase();
         let mut item = self.first_child(parent);
         while item != 0 {

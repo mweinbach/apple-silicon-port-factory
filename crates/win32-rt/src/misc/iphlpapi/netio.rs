@@ -4,14 +4,20 @@
 //! 2006 Juan Lang, 2009 Robert Shearman and 2021 Huw Davies. LGPL-2.1-or-later.
 
 use super::*;
+use crate::misc::mswsock::storage::{read, writable};
+use crate::misc::nsi::change137;
+use crate::misc::nsi::interfaces::{HostIpv4, HostIpv6};
+use crate::misc::nsi::routes::HostRoute;
 use crate::misc::nsi::*;
-#[cfg(target_os = "macos")]
-use crate::misc::nsi::interfaces::HostIpv6;
+use std::collections::BTreeMap;
 use std::mem::{offset_of, size_of};
 #[cfg(target_os = "macos")]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::sync::{LazyLock, Mutex};
 
 const ERROR_NETWORK_UNREACHABLE: u32 = 1231;
+const ERROR_OBJECT_ALREADY_EXISTS: u32 = 5010;
+const NLNS_PERMANENT: u32 = 6;
 
 // SOCKADDR_INET is a 28-byte union, including the 16-byte IPv4 layout.
 // Only address fields are part of a row key, never the port or flow label.
@@ -219,6 +225,120 @@ const _: () = {
     assert!(offset_of!(Interface, mtu) == 152);
 };
 
+#[derive(Clone, Copy)]
+struct RouteMeta {
+    site_prefix_length: u8,
+    valid: u32,
+    preferred: u32,
+    metric: u32,
+    protocol: u32,
+    loopback: u8,
+    autoconfigure: u8,
+    publish: u8,
+    immortal: u8,
+    origin: u32,
+}
+
+#[derive(Clone, Copy)]
+struct NeighbourMeta {
+    flags: u8,
+    state: u32,
+}
+
+#[derive(Clone, Copy)]
+struct UnicastMeta {
+    prefix_origin: u32,
+    suffix_origin: u32,
+    valid: u32,
+    preferred: u32,
+    prefix_length: u8,
+    skip_source: u8,
+}
+
+#[derive(Default)]
+struct GuestNetio {
+    route_meta_v4: BTreeMap<(u64, [u8; 4], u8, [u8; 4]), RouteMeta>,
+    routes_v6: BTreeMap<(u64, [u8; 16], u8, [u8; 16]), Route>,
+    neighbour_meta_v4: BTreeMap<(u64, [u8; 4]), NeighbourMeta>,
+    neighbours_v6: BTreeMap<(u64, [u8; 16]), Neighbour>,
+    interfaces: BTreeMap<(u16, u64), Interface>,
+    unicast_meta: BTreeMap<(u16, u64, [u8; 16]), UnicastMeta>,
+}
+
+static GUEST_NETIO: LazyLock<Mutex<GuestNetio>> =
+    LazyLock::new(|| Mutex::new(GuestNetio::default()));
+
+fn addr_key_16(addr: &Address) -> [u8; 16] {
+    let mut key = [0u8; 16];
+    let raw = addr.ip();
+    key[..raw.len()].copy_from_slice(raw);
+    key
+}
+
+fn addr_v4(addr: &Address) -> [u8; 4] {
+    addr.ip().try_into().unwrap()
+}
+
+fn addr_v6(addr: &Address) -> [u8; 16] {
+    addr.ip().try_into().unwrap()
+}
+
+fn valid_unicast_addr(addr: &Address) -> bool {
+    match addr.family {
+        WIN_AF_INET => {
+            let ip = addr_v4(addr);
+            ip[0] != 0 && ip[0] < 224
+        }
+        WIN_AF_INET6 => {
+            let ip = addr_v6(addr);
+            ip != [0; 16] && ip[0] != 0xff
+        }
+        _ => false,
+    }
+}
+
+fn resolve_interface(luid: u64, index: u32) -> Result<HostInterface, u32> {
+    if luid == 0 && index == 0 {
+        return Err(ERROR_INVALID_PARAMETER);
+    }
+    let ifaces = try_enumerate_host_interfaces()?;
+    let iface = if luid != 0 {
+        ifaces.into_iter().find(|i| i.luid() == luid)
+    } else {
+        ifaces.into_iter().find(|i| i.index == index)
+    }
+    .ok_or(err::ERROR_NOT_FOUND)?;
+    if luid != 0 && index != 0 && iface.index != index {
+        return Err(ERROR_INVALID_PARAMETER);
+    }
+    Ok(iface)
+}
+
+fn apply_interface_override(row: &mut Interface, ov: &Interface) {
+    row.min_advertisement = ov.min_advertisement;
+    row.max_advertisement = ov.max_advertisement;
+    row.advertising = ov.advertising;
+    row.forwarding = ov.forwarding;
+    row.weak_host_send = ov.weak_host_send;
+    row.weak_host_receive = ov.weak_host_receive;
+    row.auto_metric = ov.auto_metric;
+    row.neighbor_detection = ov.neighbor_detection;
+    row.managed = ov.managed;
+    row.stateful = ov.stateful;
+    row.advertise_default = ov.advertise_default;
+    row.discovery = ov.discovery;
+    row.dad_transmits = ov.dad_transmits;
+    row.base_reachable = ov.base_reachable;
+    row.retransmit = ov.retransmit;
+    row.path_mtu_timeout = ov.path_mtu_timeout;
+    row.link_local = ov.link_local;
+    row.link_timeout = ov.link_timeout;
+    row.site_prefix_length = ov.site_prefix_length;
+    row.metric = ov.metric;
+    row.mtu = ov.mtu;
+    row.disable_default = ov.disable_default;
+}
+
 // The K/R/D/S types in each call must match NSI's key, read-write, dynamic,
 // and static integer records for the given module and table. Keep the four
 // NSI allocations local. No pointers into them escape into a returned MIB.
@@ -423,6 +543,22 @@ fn unicast(family: u16) -> Result<Vec<Unicast>, u32> {
             )?;
         }
     }
+    let state = GUEST_NETIO.lock().unwrap();
+    if !state.unicast_meta.is_empty() {
+        for row in &mut rows {
+            if let Some(meta) = state
+                .unicast_meta
+                .get(&(row.address.family, row.luid, addr_key_16(&row.address)))
+            {
+                row.prefix_origin = meta.prefix_origin;
+                row.suffix_origin = meta.suffix_origin;
+                row.valid = meta.valid;
+                row.preferred = meta.preferred;
+                row.prefix_length = meta.prefix_length;
+                row.skip_source = meta.skip_source;
+            }
+        }
+    }
     Ok(rows)
 }
 
@@ -472,6 +608,45 @@ fn neighbours(family: u16) -> Result<Vec<Neighbour>, u32> {
                     neighbour(key.luid, Address::v6(key.addr, 0), rw, d)
                 },
             )?;
+        }
+    }
+    let (meta_v4, extra_v6) = {
+        let state = GUEST_NETIO.lock().unwrap();
+        let meta = if family != WIN_AF_INET6 && !state.neighbour_meta_v4.is_empty() {
+            state.neighbour_meta_v4.clone()
+        } else {
+            BTreeMap::new()
+        };
+        let extra: Vec<_> = if family != WIN_AF_INET && !state.neighbours_v6.is_empty() {
+            state.neighbours_v6.values().copied().collect()
+        } else {
+            Vec::new()
+        };
+        (meta, extra)
+    };
+    if !meta_v4.is_empty() {
+        for row in &mut rows {
+            if row.address.family == WIN_AF_INET {
+                if let Some(meta) = meta_v4.get(&(row.luid, addr_v4(&row.address))) {
+                    row.flags = meta.flags;
+                    if meta.state != 0 {
+                        row.state = meta.state;
+                    }
+                }
+            }
+        }
+    }
+    if !extra_v6.is_empty() {
+        let ifaces = try_enumerate_host_interfaces()?;
+        for item in extra_v6 {
+            if ifaces.iter().any(|i| i.luid() == item.luid) {
+                rows.retain(|r| {
+                    !(r.address.family == WIN_AF_INET6
+                        && r.luid == item.luid
+                        && r.address.ip() == item.address.ip())
+                });
+                rows.push(item);
+            }
         }
     }
     Ok(rows)
@@ -540,6 +715,58 @@ fn routes(family: u16) -> Result<Vec<Route>, u32> {
             )?;
         }
     }
+    let (meta_v4, extra_v6) = {
+        let state = GUEST_NETIO.lock().unwrap();
+        let meta = if family != WIN_AF_INET6 && !state.route_meta_v4.is_empty() {
+            state.route_meta_v4.clone()
+        } else {
+            BTreeMap::new()
+        };
+        let extra: Vec<_> = if family != WIN_AF_INET && !state.routes_v6.is_empty() {
+            state.routes_v6.values().copied().collect()
+        } else {
+            Vec::new()
+        };
+        (meta, extra)
+    };
+    if !meta_v4.is_empty() {
+        for row in &mut rows {
+            if row.prefix.family == WIN_AF_INET {
+                let key = (
+                    row.luid,
+                    addr_v4(&row.prefix),
+                    row.prefix_length,
+                    addr_v4(&row.next_hop),
+                );
+                if let Some(meta) = meta_v4.get(&key) {
+                    row.site_prefix_length = meta.site_prefix_length;
+                    row.valid = meta.valid;
+                    row.preferred = meta.preferred;
+                    row.protocol = meta.protocol;
+                    row.loopback = meta.loopback;
+                    row.autoconfigure = meta.autoconfigure;
+                    row.publish = meta.publish;
+                    row.immortal = meta.immortal;
+                    row.origin = meta.origin;
+                }
+            }
+        }
+    }
+    if !extra_v6.is_empty() {
+        let ifaces = try_enumerate_host_interfaces()?;
+        for item in extra_v6 {
+            if ifaces.iter().any(|i| i.luid() == item.luid) {
+                rows.retain(|r| {
+                    !(r.prefix.family == WIN_AF_INET6
+                        && r.luid == item.luid
+                        && r.prefix_length == item.prefix_length
+                        && r.prefix.ip() == item.prefix.ip()
+                        && r.next_hop.ip() == item.next_hop.ip())
+                });
+                rows.push(item);
+            }
+        }
+    }
     Ok(rows)
 }
 
@@ -592,6 +819,14 @@ fn interfaces(family: u16) -> Result<Vec<Interface>, u32> {
                     }
                 },
             )?;
+        }
+    }
+    let state = GUEST_NETIO.lock().unwrap();
+    if !state.interfaces.is_empty() {
+        for row in &mut rows {
+            if let Some(ov) = state.interfaces.get(&(row.family, row.luid)) {
+                apply_interface_override(row, ov);
+            }
         }
     }
     Ok(rows)
@@ -1215,6 +1450,755 @@ pub(super) unsafe fn sorted_pairs(
     Ok(())
 }
 
+// NetIO guest mutations: Windows SDK netioapi.h / Microsoft Learn contracts.
+// All mutations stay in process-local guest overlays and require administrative
+// access (`admin::can_write()`); host networking is never modified.
+
+fn validate_route_prefix_and_hop(route: &Route) -> Result<(), u32> {
+    if !matches!(route.prefix.family, WIN_AF_INET | WIN_AF_INET6)
+        || route.prefix.family != route.next_hop.family
+    {
+        return Err(ERROR_INVALID_PARAMETER);
+    }
+    if route.prefix.family == WIN_AF_INET {
+        if route.prefix_length > 32 {
+            return Err(ERROR_INVALID_PARAMETER);
+        }
+        let prefix = addr_v4(&route.prefix);
+        let hop = addr_v4(&route.next_hop);
+        let mask = if route.prefix_length == 0 {
+            0u32
+        } else {
+            u32::MAX << (32 - route.prefix_length)
+        };
+        if (u32::from_be_bytes(prefix) & !mask) != 0 || prefix[0] >= 224 || hop[0] >= 224 {
+            return Err(ERROR_INVALID_PARAMETER);
+        }
+    } else {
+        if route.prefix_length > 128 {
+            return Err(ERROR_INVALID_PARAMETER);
+        }
+        let prefix = addr_v6(&route.prefix);
+        let hop = addr_v6(&route.next_hop);
+        let mask = if route.prefix_length == 0 {
+            0u128
+        } else {
+            u128::MAX << (128 - route.prefix_length)
+        };
+        if (u128::from_be_bytes(prefix) & !mask) != 0 || prefix[0] == 0xff || hop[0] == 0xff {
+            return Err(ERROR_INVALID_PARAMETER);
+        }
+    }
+    Ok(())
+}
+
+unsafe fn mutate_route2(ptr: *const u8, op: tables::Operation) -> u32 {
+    let Ok(input) = read::<Route>(ptr.cast()) else {
+        return ERROR_INVALID_PARAMETER;
+    };
+    if let Err(code) = validate_route_prefix_and_hop(&input) {
+        return code;
+    }
+    let delete = op == tables::Operation::Delete;
+    let site_prefix_length = if delete || input.site_prefix_length == u8::MAX {
+        0
+    } else if (input.prefix.family == WIN_AF_INET && input.site_prefix_length != 0)
+        || input.site_prefix_length > 128
+    {
+        return ERROR_INVALID_PARAMETER;
+    } else {
+        input.site_prefix_length
+    };
+    let iface = match resolve_interface(input.luid, input.index) {
+        Ok(iface) => iface,
+        Err(code) => return code,
+    };
+    if !admin::can_write() {
+        return err::ERROR_ACCESS_DENIED;
+    }
+    let metric = if input.metric == u32::MAX { 0 } else { input.metric };
+    let protocol = if input.protocol == 0 || input.protocol == u32::MAX {
+        MIB_IPROUTE_PROTO_NETMGMT
+    } else {
+        input.protocol
+    };
+    let meta = RouteMeta {
+        site_prefix_length,
+        valid: input.valid,
+        preferred: input.preferred,
+        metric,
+        protocol,
+        loopback: u8::from(input.loopback != 0),
+        autoconfigure: u8::from(input.autoconfigure != 0),
+        publish: u8::from(input.publish != 0),
+        immortal: u8::from(input.immortal != 0),
+        origin: if input.origin == 0 { 1 } else { input.origin },
+    };
+
+    if input.prefix.family == WIN_AF_INET {
+        let prefix = addr_v4(&input.prefix);
+        let hop = addr_v4(&input.next_hop);
+        let key = (iface.luid(), prefix, input.prefix_length, hop);
+        let effective_metric = if op == tables::Operation::Update && input.metric == u32::MAX {
+            GUEST_NETIO
+                .lock()
+                .unwrap()
+                .route_meta_v4
+                .get(&key)
+                .map_or(0, |m| m.metric)
+        } else {
+            metric
+        };
+        let host_route = HostRoute {
+            prefix,
+            prefix_len: input.prefix_length,
+            next_hop: hop,
+            if_index: iface.index,
+            luid: iface.luid(),
+            is_gateway: hop != [0; 4],
+            is_loopback: iface.is_loopback(),
+            metric: effective_metric,
+        };
+        let notification = {
+            let _nested = admin::NestedProducerGuard::enter();
+            let notification = match tables::apply_guest_route_raw(host_route, op) {
+                Ok(notif) => notif,
+                Err(code) => return code,
+            };
+            let mut state = GUEST_NETIO.lock().unwrap();
+            if delete {
+                state.route_meta_v4.remove(&key);
+            } else {
+                let mut stored_meta = meta;
+                stored_meta.metric = effective_metric;
+                state.route_meta_v4.insert(key, stored_meta);
+            }
+            notification
+        };
+        if !admin::notifications_suppressed() {
+            change137::notify_ipv4_route(
+                iface.luid(),
+                prefix,
+                input.prefix_length,
+                hop,
+                notification,
+            );
+        }
+        return ERROR_SUCCESS;
+    }
+
+    let prefix = addr_v6(&input.prefix);
+    let hop = addr_v6(&input.next_hop);
+    let key = (iface.luid(), prefix, input.prefix_length, hop);
+    let stored = Route {
+        luid: iface.luid(),
+        index: iface.index,
+        prefix: Address::v6(prefix, 0),
+        prefix_length: input.prefix_length,
+        pad: [0; 3],
+        next_hop: Address::v6(hop, 0),
+        site_prefix_length: meta.site_prefix_length,
+        reserved: [0; 3],
+        valid: meta.valid,
+        preferred: meta.preferred,
+        metric,
+        protocol: meta.protocol,
+        loopback: meta.loopback,
+        autoconfigure: meta.autoconfigure,
+        publish: meta.publish,
+        immortal: meta.immortal,
+        age: 0,
+        origin: meta.origin,
+    };
+    let outcome = {
+        let mut state = GUEST_NETIO.lock().unwrap();
+        match (op, state.routes_v6.entry(key)) {
+            (tables::Operation::Create, std::collections::btree_map::Entry::Vacant(e)) => {
+                e.insert(stored);
+                Ok(change137::NSI_ADD_INSTANCE)
+            }
+            (tables::Operation::Create, std::collections::btree_map::Entry::Occupied(_)) => {
+                Err(ERROR_OBJECT_ALREADY_EXISTS)
+            }
+            (tables::Operation::Update, std::collections::btree_map::Entry::Occupied(mut e)) => {
+                let mut next = stored;
+                if input.metric == u32::MAX {
+                    next.metric = e.get().metric;
+                }
+                e.insert(next);
+                Ok(change137::NSI_PARAMETER_NOTIFICATION)
+            }
+            (tables::Operation::Delete, std::collections::btree_map::Entry::Occupied(e)) => {
+                e.remove();
+                Ok(change137::NSI_DELETE_INSTANCE)
+            }
+            _ => Err(err::ERROR_NOT_FOUND),
+        }
+    };
+    match outcome {
+        Ok(notification) => {
+            if !admin::notifications_suppressed() {
+                change137::notify_ipv6_route(
+                    iface.luid(),
+                    prefix,
+                    input.prefix_length,
+                    hop,
+                    notification,
+                );
+            }
+            ERROR_SUCCESS
+        }
+        Err(code) => code,
+    }
+}
+
+pub(super) unsafe fn create_route_entry2(row: *const u8) -> u32 {
+    mutate_route2(row, tables::Operation::Create)
+}
+
+pub(super) unsafe fn set_route_entry2(row: *const u8) -> u32 {
+    mutate_route2(row, tables::Operation::Update)
+}
+
+pub(super) unsafe fn delete_route_entry2(row: *const u8) -> u32 {
+    mutate_route2(row, tables::Operation::Delete)
+}
+
+pub(super) unsafe fn neighbour_entry2(row: *mut u8) -> u32 {
+    if writable(row, size_of::<Neighbour>()).is_err() {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let input = row.cast::<Neighbour>().read_unaligned();
+    if !matches!(input.address.family, WIN_AF_INET | WIN_AF_INET6) {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let iface = match resolve_interface(input.luid, input.index) {
+        Ok(iface) => iface,
+        Err(code) => return code,
+    };
+    let rows = match neighbours(input.address.family) {
+        Ok(rows) => rows,
+        Err(code) => return code,
+    };
+    let Some(found) = rows
+        .into_iter()
+        .find(|item| item.luid == iface.luid() && item.address.ip() == input.address.ip())
+    else {
+        return err::ERROR_NOT_FOUND;
+    };
+    row.cast::<Neighbour>().write_unaligned(found);
+    ERROR_SUCCESS
+}
+
+unsafe fn mutate_neighbour2(ptr: *const u8, op: tables::Operation) -> u32 {
+    let Ok(input) = read::<Neighbour>(ptr.cast()) else {
+        return ERROR_INVALID_PARAMETER;
+    };
+    if !valid_unicast_addr(&input.address) {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let delete = op == tables::Operation::Delete;
+    if !delete
+        && (input.physical_len as usize > IF_MAX_PHYS_ADDRESS_LENGTH
+            || (op == tables::Operation::Update && input.state > NLNS_PERMANENT))
+    {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let iface = match resolve_interface(input.luid, input.index) {
+        Ok(iface) => iface,
+        Err(code) => return code,
+    };
+    if !admin::can_write() {
+        return err::ERROR_ACCESS_DENIED;
+    }
+    let len = input.physical_len as usize;
+    let state_val = if op == tables::Operation::Create || input.state == 0 {
+        NLNS_PERMANENT
+    } else {
+        input.state
+    };
+    let flags = input.flags & 0x03;
+
+    if input.address.family == WIN_AF_INET {
+        let ip = addr_v4(&input.address);
+        let item = tables::Neighbour {
+            luid: iface.luid(),
+            ip,
+            physical: if delete {
+                Vec::new()
+            } else {
+                input.physical[..len].to_vec()
+            },
+            permanent: state_val == NLNS_PERMANENT,
+        };
+        let notification = {
+            let _nested = admin::NestedProducerGuard::enter();
+            let notification = match tables::apply_guest_neighbour_raw(item, op) {
+                Ok(notif) => notif,
+                Err(code) => return code,
+            };
+            let mut state = GUEST_NETIO.lock().unwrap();
+            if delete {
+                state.neighbour_meta_v4.remove(&(iface.luid(), ip));
+            } else {
+                state.neighbour_meta_v4.insert(
+                    (iface.luid(), ip),
+                    NeighbourMeta {
+                        flags,
+                        state: state_val,
+                    },
+                );
+            }
+            notification
+        };
+        if !admin::notifications_suppressed() {
+            change137::notify_ipv4_neighbour(iface.luid(), ip, notification);
+        }
+        return ERROR_SUCCESS;
+    }
+
+    let ip = addr_v6(&input.address);
+    let mut stored = Neighbour {
+        address: Address::v6(ip, 0),
+        index: iface.index,
+        luid: iface.luid(),
+        physical: [0; IF_MAX_PHYS_ADDRESS_LENGTH],
+        physical_len: input.physical_len,
+        state: state_val,
+        flags,
+        pad: [0; 3],
+        time: input.time,
+    };
+    if !delete && len > 0 {
+        stored.physical[..len].copy_from_slice(&input.physical[..len]);
+    }
+    let outcome = {
+        let mut state = GUEST_NETIO.lock().unwrap();
+        match (op, state.neighbours_v6.entry((iface.luid(), ip))) {
+            (tables::Operation::Create, std::collections::btree_map::Entry::Vacant(e)) => {
+                e.insert(stored);
+                Ok(change137::NSI_ADD_INSTANCE)
+            }
+            (tables::Operation::Create, std::collections::btree_map::Entry::Occupied(_)) => {
+                Err(ERROR_OBJECT_ALREADY_EXISTS)
+            }
+            (tables::Operation::Update, std::collections::btree_map::Entry::Occupied(mut e)) => {
+                e.insert(stored);
+                Ok(change137::NSI_PARAMETER_NOTIFICATION)
+            }
+            (tables::Operation::Delete, std::collections::btree_map::Entry::Occupied(e)) => {
+                e.remove();
+                Ok(change137::NSI_DELETE_INSTANCE)
+            }
+            _ => Err(err::ERROR_NOT_FOUND),
+        }
+    };
+    match outcome {
+        Ok(notification) => {
+            if !admin::notifications_suppressed() {
+                change137::notify_ipv6_neighbour(iface.luid(), ip, notification);
+            }
+            ERROR_SUCCESS
+        }
+        Err(code) => code,
+    }
+}
+
+pub(super) unsafe fn create_neighbour_entry2(row: *const u8) -> u32 {
+    mutate_neighbour2(row, tables::Operation::Create)
+}
+
+pub(super) unsafe fn set_neighbour_entry2(row: *const u8) -> u32 {
+    mutate_neighbour2(row, tables::Operation::Update)
+}
+
+pub(super) unsafe fn delete_neighbour_entry2(row: *const u8) -> u32 {
+    mutate_neighbour2(row, tables::Operation::Delete)
+}
+
+pub(super) fn flush_neighbour_table2(family: u16, index: u32) -> u32 {
+    if check_family(family).is_err() {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let target_luid = if index == 0 {
+        None
+    } else {
+        match resolve_interface(0, index) {
+            Ok(iface) => Some(iface.luid()),
+            Err(code) => return code,
+        }
+    };
+    if !admin::can_write() {
+        return err::ERROR_ACCESS_DENIED;
+    }
+    let (removed_v4, removed_v6) = {
+        let _nested = admin::NestedProducerGuard::enter();
+        let removed_v4 = if family != WIN_AF_INET6 {
+            let removed = tables::flush_guest_neighbours_raw(target_luid);
+            GUEST_NETIO.lock().unwrap().neighbour_meta_v4.retain(|&(luid, _), meta| {
+                meta.state == NLNS_PERMANENT || target_luid.is_some_and(|t| luid != t)
+            });
+            removed
+        } else {
+            Vec::new()
+        };
+        let removed_v6 = if family != WIN_AF_INET {
+            let mut removed = Vec::new();
+            GUEST_NETIO.lock().unwrap().neighbours_v6.retain(|&(luid, ip), n| {
+                let keep = n.state == NLNS_PERMANENT || target_luid.is_some_and(|t| n.luid != t);
+                if !keep {
+                    removed.push((luid, ip));
+                }
+                keep
+            });
+            removed
+        } else {
+            Vec::new()
+        };
+        (removed_v4, removed_v6)
+    };
+    if !admin::notifications_suppressed() {
+        for (luid, ip) in removed_v4 {
+            change137::notify_ipv4_neighbour(luid, ip, change137::NSI_DELETE_INSTANCE);
+        }
+        for (luid, ip) in removed_v6 {
+            change137::notify_ipv6_neighbour(luid, ip, change137::NSI_DELETE_INSTANCE);
+        }
+    }
+    ERROR_SUCCESS
+}
+
+pub(super) unsafe fn set_interface_entry(row: *const u8) -> u32 {
+    let Ok(input) = read::<Interface>(row.cast()) else {
+        return ERROR_INVALID_PARAMETER;
+    };
+    if !matches!(input.family, WIN_AF_INET | WIN_AF_INET6) {
+        return ERROR_INVALID_PARAMETER;
+    }
+    if input.family == WIN_AF_INET && input.site_prefix_length != 0 {
+        return ERROR_INVALID_PARAMETER;
+    }
+    if input.family == WIN_AF_INET6
+        && input.site_prefix_length != u32::MAX
+        && input.site_prefix_length > 128
+    {
+        return ERROR_INVALID_PARAMETER;
+    }
+    if input.mtu != 0 && input.mtu != u32::MAX {
+        let min_mtu = if input.family == WIN_AF_INET { 68 } else { 1280 };
+        if input.mtu < min_mtu || input.mtu > 65536 {
+            return ERROR_INVALID_PARAMETER;
+        }
+    }
+    let iface = match resolve_interface(input.luid, input.index) {
+        Ok(iface) => iface,
+        Err(code) => return code,
+    };
+    if !admin::can_write() {
+        return err::ERROR_ACCESS_DENIED;
+    }
+    if input.forwarding == 1 {
+        return err::ERROR_NOT_SUPPORTED;
+    }
+    let mut updated = match interfaces(input.family) {
+        Ok(rows) => match rows.into_iter().find(|r| r.luid == iface.luid()) {
+            Some(row) => row,
+            None => return err::ERROR_NOT_FOUND,
+        },
+        Err(code) => return code,
+    };
+    if input.mtu != 0 && input.mtu != u32::MAX {
+        updated.mtu = input.mtu;
+    }
+    if input.auto_metric <= 1 {
+        updated.auto_metric = input.auto_metric;
+    }
+    if input.metric != u32::MAX && (updated.auto_metric == 0 || input.metric != 0) {
+        updated.metric = input.metric;
+    }
+    if input.family == WIN_AF_INET6 && input.site_prefix_length != u32::MAX {
+        updated.site_prefix_length = input.site_prefix_length;
+    }
+    for (dst, src) in [
+        (&mut updated.min_advertisement, input.min_advertisement),
+        (&mut updated.max_advertisement, input.max_advertisement),
+        (&mut updated.discovery, input.discovery),
+        (&mut updated.dad_transmits, input.dad_transmits),
+        (&mut updated.base_reachable, input.base_reachable),
+        (&mut updated.retransmit, input.retransmit),
+        (&mut updated.path_mtu_timeout, input.path_mtu_timeout),
+        (&mut updated.link_local, input.link_local),
+        (&mut updated.link_timeout, input.link_timeout),
+    ] {
+        if src != u32::MAX {
+            *dst = src;
+        }
+    }
+    for (dst, src) in [
+        (&mut updated.advertising, input.advertising),
+        (&mut updated.forwarding, input.forwarding),
+        (&mut updated.weak_host_send, input.weak_host_send),
+        (&mut updated.weak_host_receive, input.weak_host_receive),
+        (&mut updated.neighbor_detection, input.neighbor_detection),
+        (&mut updated.managed, input.managed),
+        (&mut updated.stateful, input.stateful),
+        (&mut updated.advertise_default, input.advertise_default),
+        (&mut updated.disable_default, input.disable_default),
+    ] {
+        if src <= 1 {
+            *dst = src;
+        }
+    }
+    {
+        GUEST_NETIO
+            .lock()
+            .unwrap()
+            .interfaces
+            .insert((input.family, iface.luid()), updated);
+    }
+    if !admin::notifications_suppressed() {
+        change137::notify_ip_interface(
+            input.family == WIN_AF_INET6,
+            iface.luid(),
+            change137::NSI_PARAMETER_NOTIFICATION,
+        );
+    }
+    ERROR_SUCCESS
+}
+
+unsafe fn mutate_unicast(ptr: *const u8, op: tables::Operation) -> u32 {
+    let Ok(input) = read::<Unicast>(ptr.cast()) else {
+        return ERROR_INVALID_PARAMETER;
+    };
+    if !valid_unicast_addr(&input.address) {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let delete = op == tables::Operation::Delete;
+    let max_prefix = if input.address.family == WIN_AF_INET { 32u8 } else { 128u8 };
+    if !delete && input.prefix_length != u8::MAX && !(1..=max_prefix).contains(&input.prefix_length)
+    {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let iface = match resolve_interface(input.luid, input.index) {
+        Ok(iface) => iface,
+        Err(code) => return code,
+    };
+    if input.address.family == WIN_AF_INET {
+        let ip = addr_v4(&input.address);
+        if iface.is_loopback() != (ip[0] == 127) {
+            return ERROR_INVALID_PARAMETER;
+        }
+    }
+    if !admin::can_write() {
+        return err::ERROR_ACCESS_DENIED;
+    }
+    let key16 = addr_key_16(&input.address);
+    let meta_key = (input.address.family, iface.luid(), key16);
+
+    match op {
+        tables::Operation::Create => {
+            let prefix_len = if input.prefix_length == u8::MAX {
+                max_prefix
+            } else {
+                input.prefix_length
+            };
+            let status = {
+                let _nested = admin::NestedProducerGuard::enter();
+                let status = if input.address.family == WIN_AF_INET {
+                    let ip = addr_v4(&input.address);
+                    if iface.ipv4.iter().any(|a| a.addr == ip) {
+                        return ERROR_OBJECT_ALREADY_EXISTS;
+                    }
+                    let mask = (u32::MAX << (32 - prefix_len)).to_be_bytes();
+                    admin::create_guest_unicast_v4(
+                        iface.luid(),
+                        HostIpv4 {
+                            addr: ip,
+                            mask,
+                            prefix_len,
+                        },
+                    )
+                } else {
+                    let ip = addr_v6(&input.address);
+                    if iface.ipv6.iter().any(|a| a.addr == ip) {
+                        return ERROR_OBJECT_ALREADY_EXISTS;
+                    }
+                    let scope_id = if ip[0] == 0xfe && ip[1] & 0xc0 == 0x80 {
+                        iface.index
+                    } else {
+                        0
+                    };
+                    admin::create_guest_unicast_v6(
+                        iface.luid(),
+                        HostIpv6 {
+                            addr: ip,
+                            scope_id,
+                            prefix_len,
+                            contiguous_mask: true,
+                        },
+                    )
+                };
+                if status == ERROR_SUCCESS {
+                    GUEST_NETIO.lock().unwrap().unicast_meta.insert(
+                        meta_key,
+                        UnicastMeta {
+                            prefix_origin: if input.prefix_origin == 16 { 1 } else { input.prefix_origin },
+                            suffix_origin: if input.suffix_origin == 16 { 1 } else { input.suffix_origin },
+                            valid: input.valid,
+                            preferred: input.preferred,
+                            prefix_length: prefix_len,
+                            skip_source: u8::from(input.skip_source != 0),
+                        },
+                    );
+                }
+                status
+            };
+            if status == ERROR_SUCCESS && !admin::notifications_suppressed() {
+                if input.address.family == WIN_AF_INET {
+                    change137::notify_ipv4_unicast(
+                        iface.luid(),
+                        addr_v4(&input.address),
+                        change137::NSI_ADD_INSTANCE,
+                    );
+                } else {
+                    change137::notify_ipv6_unicast(
+                        iface.luid(),
+                        addr_v6(&input.address),
+                        change137::NSI_ADD_INSTANCE,
+                    );
+                }
+            }
+            status
+        }
+        tables::Operation::Update => {
+            {
+                let _nested = admin::NestedProducerGuard::enter();
+                let existing_prefix = if input.address.family == WIN_AF_INET {
+                    let ip = addr_v4(&input.address);
+                    let Some(found) = iface.ipv4.iter().find(|a| a.addr == ip) else {
+                        return err::ERROR_NOT_FOUND;
+                    };
+                    let prefix_len = if input.prefix_length == u8::MAX {
+                        found.prefix_len
+                    } else {
+                        input.prefix_length
+                    };
+                    let mask = (u32::MAX << (32 - prefix_len)).to_be_bytes();
+                    admin::update_guest_unicast_v4(
+                        iface.luid(),
+                        HostIpv4 {
+                            addr: ip,
+                            mask,
+                            prefix_len,
+                        },
+                    );
+                    prefix_len
+                } else {
+                    let ip = addr_v6(&input.address);
+                    let Some(found) = iface.ipv6.iter().find(|a| a.addr == ip) else {
+                        return err::ERROR_NOT_FOUND;
+                    };
+                    let prefix_len = if input.prefix_length == u8::MAX {
+                        found.prefix_len
+                    } else {
+                        input.prefix_length
+                    };
+                    admin::update_guest_unicast_v6(
+                        iface.luid(),
+                        HostIpv6 {
+                            addr: ip,
+                            scope_id: found.scope_id,
+                            prefix_len,
+                            contiguous_mask: true,
+                        },
+                    );
+                    prefix_len
+                };
+                let mut state = GUEST_NETIO.lock().unwrap();
+                let prev = state.unicast_meta.get(&meta_key).copied();
+                state.unicast_meta.insert(
+                    meta_key,
+                    UnicastMeta {
+                        prefix_origin: if input.prefix_origin == 16 {
+                            prev.map_or(1, |m| m.prefix_origin)
+                        } else {
+                            input.prefix_origin
+                        },
+                        suffix_origin: if input.suffix_origin == 16 {
+                            prev.map_or(1, |m| m.suffix_origin)
+                        } else {
+                            input.suffix_origin
+                        },
+                        valid: input.valid,
+                        preferred: input.preferred,
+                        prefix_length: existing_prefix,
+                        skip_source: u8::from(input.skip_source != 0),
+                    },
+                );
+            }
+            if !admin::notifications_suppressed() {
+                if input.address.family == WIN_AF_INET {
+                    change137::notify_ipv4_unicast(
+                        iface.luid(),
+                        addr_v4(&input.address),
+                        change137::NSI_PARAMETER_NOTIFICATION,
+                    );
+                } else {
+                    change137::notify_ipv6_unicast(
+                        iface.luid(),
+                        addr_v6(&input.address),
+                        change137::NSI_PARAMETER_NOTIFICATION,
+                    );
+                }
+            }
+            ERROR_SUCCESS
+        }
+        tables::Operation::Delete => {
+            let status = {
+                let _nested = admin::NestedProducerGuard::enter();
+                let status = if input.address.family == WIN_AF_INET {
+                    admin::delete_guest_unicast_v4(iface.luid(), addr_v4(&input.address))
+                } else {
+                    admin::delete_guest_unicast_v6(iface.luid(), addr_v6(&input.address))
+                };
+                if status == ERROR_SUCCESS {
+                    GUEST_NETIO.lock().unwrap().unicast_meta.remove(&meta_key);
+                }
+                status
+            };
+            if status == ERROR_SUCCESS && !admin::notifications_suppressed() {
+                if input.address.family == WIN_AF_INET {
+                    change137::notify_ipv4_unicast(
+                        iface.luid(),
+                        addr_v4(&input.address),
+                        change137::NSI_DELETE_INSTANCE,
+                    );
+                } else {
+                    change137::notify_ipv6_unicast(
+                        iface.luid(),
+                        addr_v6(&input.address),
+                        change137::NSI_DELETE_INSTANCE,
+                    );
+                }
+            }
+            status
+        }
+        tables::Operation::CreateOrSet => ERROR_INVALID_PARAMETER,
+    }
+}
+
+pub(super) unsafe fn create_unicast_entry(row: *const u8) -> u32 {
+    mutate_unicast(row, tables::Operation::Create)
+}
+
+pub(super) unsafe fn set_unicast_entry(row: *const u8) -> u32 {
+    mutate_unicast(row, tables::Operation::Update)
+}
+
+pub(super) unsafe fn delete_unicast_entry(row: *const u8) -> u32 {
+    mutate_unicast(row, tables::Operation::Delete)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1773,6 +2757,388 @@ mod tests {
             );
             assert_eq!((row[0], row[105]), (0xa5, 0xa5));
             assert_eq!((source[0], source[29]), (0xad, 0xad));
+        }
+    }
+
+    #[test]
+    fn route2_mutations_validate_enforce_acl_and_round_trip_v4_and_v6() {
+        unsafe {
+            let ifaces = try_enumerate_host_interfaces().unwrap();
+            let lo = ifaces.iter().find(|i| i.is_loopback()).unwrap();
+
+            assert_eq!(CreateIpForwardEntry2(null()), ERROR_INVALID_PARAMETER);
+            assert_eq!(SetIpForwardEntry2(null()), ERROR_INVALID_PARAMETER);
+            assert_eq!(DeleteIpForwardEntry2(null()), ERROR_INVALID_PARAMETER);
+
+            let mut raw = [0x5au8; size_of::<Route>() + 2];
+            let p = raw.as_mut_ptr().add(1);
+            InitializeIpForwardEntry(p);
+            let mut r4 = p.cast::<Route>().read_unaligned();
+            r4.luid = lo.luid();
+            r4.index = lo.index + 999; // mismatch
+            r4.prefix = Address::v4([198, 51, 100, 0]);
+            r4.prefix_length = 24;
+            r4.next_hop = Address::v4([0; 4]);
+            p.cast::<Route>().write_unaligned(r4);
+            assert_eq!(CreateIpForwardEntry2(p), ERROR_INVALID_PARAMETER);
+
+            // Non-zero host bits rejected before ACL.
+            r4.index = lo.index;
+            r4.prefix = Address::v4([198, 51, 100, 1]);
+            p.cast::<Route>().write_unaligned(r4);
+            assert_eq!(CreateIpForwardEntry2(p), ERROR_INVALID_PARAMETER);
+
+            // Valid IPv4 route hits ACL when unprivileged.
+            r4.prefix = Address::v4([198, 51, 100, 0]);
+            r4.metric = 33;
+            r4.publish = 1;
+            p.cast::<Route>().write_unaligned(r4);
+            assert_eq!(CreateIpForwardEntry2(p), err::ERROR_ACCESS_DENIED);
+            assert_eq!(SetIpForwardEntry2(p), err::ERROR_ACCESS_DENIED);
+            assert_eq!(DeleteIpForwardEntry2(p), err::ERROR_ACCESS_DENIED);
+
+            let _token = crate::advapi32::test_admin_token();
+
+            // IPv4 positive round trip: Create -> Get -> Duplicate -> Set -> Get -> Delete -> NotFound.
+            assert_eq!(CreateIpForwardEntry2(p), ERROR_SUCCESS);
+            assert_eq!(CreateIpForwardEntry2(p), ERROR_OBJECT_ALREADY_EXISTS);
+
+            let mut qraw = [0xa5u8; size_of::<Route>() + 2];
+            let qp = qraw.as_mut_ptr().add(1);
+            let query4 = Route {
+                luid: lo.luid(),
+                prefix: Address::v4([198, 51, 100, 0]),
+                prefix_length: 24,
+                next_hop: Address::v4([0; 4]),
+                ..Default::default()
+            };
+            qp.cast::<Route>().write_unaligned(query4);
+            assert_eq!(GetIpForwardEntry2(qp), ERROR_SUCCESS);
+            let got4 = qp.cast::<Route>().read_unaligned();
+            assert_eq!((got4.metric, got4.publish, got4.protocol), (33, 1, MIB_IPROUTE_PROTO_NETMGMT));
+
+            r4.metric = 47;
+            r4.publish = 0;
+            r4.valid = 1200;
+            p.cast::<Route>().write_unaligned(r4);
+            assert_eq!(SetIpForwardEntry2(p), ERROR_SUCCESS);
+            qp.cast::<Route>().write_unaligned(query4);
+            assert_eq!(GetIpForwardEntry2(qp), ERROR_SUCCESS);
+            let got4_updated = qp.cast::<Route>().read_unaligned();
+            assert_eq!((got4_updated.metric, got4_updated.publish, got4_updated.valid), (47, 0, 1200));
+
+            assert_eq!(DeleteIpForwardEntry2(p), ERROR_SUCCESS);
+            assert_eq!(DeleteIpForwardEntry2(p), err::ERROR_NOT_FOUND);
+            qp.cast::<Route>().write_unaligned(query4);
+            assert_eq!(GetIpForwardEntry2(qp), err::ERROR_NOT_FOUND);
+
+            // IPv6 positive round trip.
+            let v6_prefix = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+            let mut r6 = Route {
+                luid: lo.luid(),
+                index: lo.index,
+                prefix: Address::v6(v6_prefix, 0),
+                prefix_length: 64,
+                next_hop: Address::v6([0; 16], 0),
+                metric: 21,
+                protocol: MIB_IPROUTE_PROTO_NETMGMT,
+                ..Default::default()
+            };
+            p.cast::<Route>().write_unaligned(r6);
+            assert_eq!(CreateIpForwardEntry2(p), ERROR_SUCCESS);
+            assert_eq!(CreateIpForwardEntry2(p), ERROR_OBJECT_ALREADY_EXISTS);
+
+            let query6 = Route {
+                luid: lo.luid(),
+                prefix: Address::v6(v6_prefix, 0),
+                prefix_length: 64,
+                next_hop: Address::v6([0; 16], 0),
+                ..Default::default()
+            };
+            qp.cast::<Route>().write_unaligned(query6);
+            assert_eq!(GetIpForwardEntry2(qp), ERROR_SUCCESS);
+            assert_eq!(qp.cast::<Route>().read_unaligned().metric, 21);
+
+            r6.metric = 55;
+            p.cast::<Route>().write_unaligned(r6);
+            assert_eq!(SetIpForwardEntry2(p), ERROR_SUCCESS);
+            qp.cast::<Route>().write_unaligned(query6);
+            assert_eq!(GetIpForwardEntry2(qp), ERROR_SUCCESS);
+            assert_eq!(qp.cast::<Route>().read_unaligned().metric, 55);
+
+            assert_eq!(DeleteIpForwardEntry2(p), ERROR_SUCCESS);
+            qp.cast::<Route>().write_unaligned(query6);
+            assert_eq!(GetIpForwardEntry2(qp), err::ERROR_NOT_FOUND);
+            assert_eq!((raw[0], raw[size_of::<Route>() + 1]), (0x5a, 0x5a));
+            assert_eq!((qraw[0], qraw[size_of::<Route>() + 1]), (0xa5, 0xa5));
+        }
+    }
+
+    #[test]
+    fn neighbour2_mutations_and_flush2_round_trip_v4_and_v6() {
+        unsafe {
+            let ifaces = try_enumerate_host_interfaces().unwrap();
+            let lo = ifaces.iter().find(|i| i.is_loopback()).unwrap();
+
+            assert_eq!(GetIpNetEntry2(null_mut()), ERROR_INVALID_PARAMETER);
+            assert_eq!(CreateIpNetEntry2(null()), ERROR_INVALID_PARAMETER);
+            assert_eq!(SetIpNetEntry2(null()), ERROR_INVALID_PARAMETER);
+            assert_eq!(DeleteIpNetEntry2(null()), ERROR_INVALID_PARAMETER);
+            assert_eq!(FlushIpNetTable2(99, 0), ERROR_INVALID_PARAMETER);
+            assert_eq!(FlushIpNetTable2(WIN_AF_INET, 0x00ff_ffff), err::ERROR_NOT_FOUND);
+            assert_eq!(FlushIpNetTable2(WIN_AF_INET, lo.index), err::ERROR_ACCESS_DENIED);
+
+            let mut raw = [0x5au8; size_of::<Neighbour>() + 2];
+            let p = raw.as_mut_ptr().add(1);
+            let mut n4 = Neighbour {
+                address: Address::v4([224, 0, 0, 1]), // multicast -> invalid
+                index: lo.index,
+                luid: lo.luid(),
+                physical_len: 6,
+                ..Default::default()
+            };
+            p.cast::<Neighbour>().write_unaligned(n4);
+            assert_eq!(CreateIpNetEntry2(p), ERROR_INVALID_PARAMETER);
+
+            n4.address = Address::v4([198, 51, 100, 71]);
+            n4.physical[..6].copy_from_slice(&[0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x01]);
+            n4.flags = 1; // IsRouter
+            p.cast::<Neighbour>().write_unaligned(n4);
+            assert_eq!(CreateIpNetEntry2(p), err::ERROR_ACCESS_DENIED);
+
+            let _token = crate::advapi32::test_admin_token();
+
+            // IPv4 permanent neighbour via CreateIpNetEntry2.
+            assert_eq!(CreateIpNetEntry2(p), ERROR_SUCCESS);
+            assert_eq!(CreateIpNetEntry2(p), ERROR_OBJECT_ALREADY_EXISTS);
+
+            let mut qraw = [0xa5u8; size_of::<Neighbour>() + 2];
+            let qp = qraw.as_mut_ptr().add(1);
+            let q4 = Neighbour {
+                address: Address::v4([198, 51, 100, 71]),
+                luid: lo.luid(),
+                ..Default::default()
+            };
+            qp.cast::<Neighbour>().write_unaligned(q4);
+            assert_eq!(GetIpNetEntry2(qp), ERROR_SUCCESS);
+            let got4 = qp.cast::<Neighbour>().read_unaligned();
+            assert_eq!(got4.physical_len, 6);
+            assert_eq!(&got4.physical[..6], &[0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x01]);
+            assert_eq!((got4.state, got4.flags), (NLNS_PERMANENT, 1));
+
+            // Update MAC & flags via SetIpNetEntry2.
+            n4.physical[5] = 0x02;
+            n4.flags = 0;
+            p.cast::<Neighbour>().write_unaligned(n4);
+            assert_eq!(SetIpNetEntry2(p), ERROR_SUCCESS);
+            qp.cast::<Neighbour>().write_unaligned(q4);
+            assert_eq!(GetIpNetEntry2(qp), ERROR_SUCCESS);
+            let got4_upd = qp.cast::<Neighbour>().read_unaligned();
+            assert_eq!(&got4_upd.physical[..6], &[0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0x02]);
+            assert_eq!(got4_upd.flags, 0);
+
+            // Add a dynamic IPv4 neighbour via CreateIpNetEntry, verify FlushIpNetTable2 removes
+            // the dynamic entry while preserving the permanent entry.
+            let mut dyn_row = [0u8; MIB_IPNETROW_SIZE];
+            dyn_row[0..4].copy_from_slice(&lo.index.to_ne_bytes());
+            dyn_row[4..8].copy_from_slice(&6u32.to_ne_bytes());
+            dyn_row[8..14].copy_from_slice(&[0x02, 0x10, 0x20, 0x30, 0x40, 0x50]);
+            dyn_row[16..20].copy_from_slice(&[198, 51, 100, 72]);
+            dyn_row[20..24].copy_from_slice(&3u32.to_ne_bytes()); // dynamic
+            assert_eq!(CreateIpNetEntry(dyn_row.as_ptr()), ERROR_SUCCESS);
+            let q4_dyn = Neighbour {
+                address: Address::v4([198, 51, 100, 72]),
+                luid: lo.luid(),
+                ..Default::default()
+            };
+            qp.cast::<Neighbour>().write_unaligned(q4_dyn);
+            assert_eq!(GetIpNetEntry2(qp), ERROR_SUCCESS);
+
+            assert_eq!(FlushIpNetTable2(WIN_AF_INET, lo.index), ERROR_SUCCESS);
+            qp.cast::<Neighbour>().write_unaligned(q4_dyn);
+            assert_eq!(GetIpNetEntry2(qp), err::ERROR_NOT_FOUND);
+            qp.cast::<Neighbour>().write_unaligned(q4);
+            assert_eq!(GetIpNetEntry2(qp), ERROR_SUCCESS);
+
+            assert_eq!(DeleteIpNetEntry2(p), ERROR_SUCCESS);
+            assert_eq!(DeleteIpNetEntry2(p), err::ERROR_NOT_FOUND);
+
+            // IPv6 neighbour round trip.
+            let v6_ip = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x71];
+            let mut n6 = Neighbour {
+                address: Address::v6(v6_ip, 0),
+                index: lo.index,
+                luid: lo.luid(),
+                physical_len: 6,
+                ..Default::default()
+            };
+            n6.physical[..6].copy_from_slice(&[0x02, 0x01, 0x02, 0x03, 0x04, 0x05]);
+            p.cast::<Neighbour>().write_unaligned(n6);
+            assert_eq!(CreateIpNetEntry2(p), ERROR_SUCCESS);
+            let q6 = Neighbour {
+                address: Address::v6(v6_ip, 0),
+                luid: lo.luid(),
+                ..Default::default()
+            };
+            qp.cast::<Neighbour>().write_unaligned(q6);
+            assert_eq!(GetIpNetEntry2(qp), ERROR_SUCCESS);
+            assert_eq!(&qp.cast::<Neighbour>().read_unaligned().physical[..6], &[0x02, 0x01, 0x02, 0x03, 0x04, 0x05]);
+
+            n6.physical[5] = 0x09;
+            p.cast::<Neighbour>().write_unaligned(n6);
+            assert_eq!(SetIpNetEntry2(p), ERROR_SUCCESS);
+            qp.cast::<Neighbour>().write_unaligned(q6);
+            assert_eq!(GetIpNetEntry2(qp), ERROR_SUCCESS);
+            assert_eq!(qp.cast::<Neighbour>().read_unaligned().physical[5], 0x09);
+
+            assert_eq!(DeleteIpNetEntry2(p), ERROR_SUCCESS);
+            qp.cast::<Neighbour>().write_unaligned(q6);
+            assert_eq!(GetIpNetEntry2(qp), err::ERROR_NOT_FOUND);
+            assert_eq!((raw[0], raw[size_of::<Neighbour>() + 1]), (0x5a, 0x5a));
+            assert_eq!((qraw[0], qraw[size_of::<Neighbour>() + 1]), (0xa5, 0xa5));
+        }
+    }
+
+    #[test]
+    fn set_ip_interface_entry_and_unicast_mutations_round_trip() {
+        unsafe {
+            let ifaces = try_enumerate_host_interfaces().unwrap();
+            let lo = ifaces.iter().find(|i| i.is_loopback()).unwrap();
+
+            assert_eq!(SetIpInterfaceEntry(null()), ERROR_INVALID_PARAMETER);
+            assert_eq!(CreateUnicastIpAddressEntry(null()), ERROR_INVALID_PARAMETER);
+            assert_eq!(SetUnicastIpAddressEntry(null()), ERROR_INVALID_PARAMETER);
+            assert_eq!(DeleteUnicastIpAddressEntry(null()), ERROR_INVALID_PARAMETER);
+
+            // SetIpInterfaceEntry validation & positive round trip.
+            let mut iraw = [0x5au8; size_of::<Interface>() + 2];
+            let ip = iraw.as_mut_ptr().add(1);
+            let mut row = Interface {
+                family: WIN_AF_INET,
+                luid: lo.luid(),
+                ..Default::default()
+            };
+            ip.cast::<Interface>().write_unaligned(row);
+            assert_eq!(GetIpInterfaceEntry(ip), ERROR_SUCCESS);
+            let orig = ip.cast::<Interface>().read_unaligned();
+
+            // IPv4 SitePrefixLength must be 0 per Microsoft Learn.
+            row = orig;
+            row.site_prefix_length = 16;
+            ip.cast::<Interface>().write_unaligned(row);
+            assert_eq!(SetIpInterfaceEntry(ip), ERROR_INVALID_PARAMETER);
+
+            // MTU < 68 invalid for IPv4.
+            row.site_prefix_length = 0;
+            row.mtu = 40;
+            ip.cast::<Interface>().write_unaligned(row);
+            assert_eq!(SetIpInterfaceEntry(ip), ERROR_INVALID_PARAMETER);
+
+            // Valid change rejected without admin token.
+            row.mtu = 1480;
+            row.auto_metric = 0;
+            row.metric = 37;
+            row.weak_host_send = 1;
+            ip.cast::<Interface>().write_unaligned(row);
+            assert_eq!(SetIpInterfaceEntry(ip), err::ERROR_ACCESS_DENIED);
+
+            let _token = crate::advapi32::test_admin_token();
+
+            // Forwarding enabled is unsupported.
+            let mut fwd_row = row;
+            fwd_row.forwarding = 1;
+            ip.cast::<Interface>().write_unaligned(fwd_row);
+            assert_eq!(SetIpInterfaceEntry(ip), err::ERROR_NOT_SUPPORTED);
+
+            // Positive round trip.
+            ip.cast::<Interface>().write_unaligned(row);
+            assert_eq!(SetIpInterfaceEntry(ip), ERROR_SUCCESS);
+            let mut qrow = Interface {
+                family: WIN_AF_INET,
+                luid: lo.luid(),
+                ..Default::default()
+            };
+            ip.cast::<Interface>().write_unaligned(qrow);
+            assert_eq!(GetIpInterfaceEntry(ip), ERROR_SUCCESS);
+            qrow = ip.cast::<Interface>().read_unaligned();
+            assert_eq!((qrow.mtu, qrow.auto_metric, qrow.metric, qrow.weak_host_send), (1480, 0, 37, 1));
+
+            // Clean up interface override so other tests see pristine snapshot.
+            GUEST_NETIO.lock().unwrap().interfaces.remove(&(WIN_AF_INET, lo.luid()));
+
+            // Unicast IPv4 + IPv6 positive round trips.
+            let mut uraw = [0x33u8; size_of::<Unicast>() + 2];
+            let up = uraw.as_mut_ptr().add(1);
+            InitializeUnicastIpAddressEntry(up);
+            let mut u4 = up.cast::<Unicast>().read_unaligned();
+            u4.luid = lo.luid();
+            u4.index = lo.index;
+            u4.address = Address::v4([127, 0, 0, 42]);
+            u4.prefix_length = 8;
+            u4.valid = 3600;
+            u4.preferred = 1800;
+            up.cast::<Unicast>().write_unaligned(u4);
+            assert_eq!(CreateUnicastIpAddressEntry(up), ERROR_SUCCESS);
+            assert_eq!(CreateUnicastIpAddressEntry(up), ERROR_OBJECT_ALREADY_EXISTS);
+
+            let q4 = Unicast {
+                address: Address::v4([127, 0, 0, 42]),
+                luid: lo.luid(),
+                ..Default::default()
+            };
+            up.cast::<Unicast>().write_unaligned(q4);
+            assert_eq!(GetUnicastIpAddressEntry(up), ERROR_SUCCESS);
+            let got_u4 = up.cast::<Unicast>().read_unaligned();
+            assert_eq!((got_u4.prefix_length, got_u4.valid, got_u4.preferred, got_u4.skip_source), (8, 3600, 1800, 0));
+
+            u4.prefix_length = 16;
+            u4.skip_source = 1;
+            up.cast::<Unicast>().write_unaligned(u4);
+            assert_eq!(SetUnicastIpAddressEntry(up), ERROR_SUCCESS);
+            up.cast::<Unicast>().write_unaligned(q4);
+            assert_eq!(GetUnicastIpAddressEntry(up), ERROR_SUCCESS);
+            let got_u4_upd = up.cast::<Unicast>().read_unaligned();
+            assert_eq!((got_u4_upd.prefix_length, got_u4_upd.skip_source), (16, 1));
+
+            up.cast::<Unicast>().write_unaligned(q4);
+            assert_eq!(DeleteUnicastIpAddressEntry(up), ERROR_SUCCESS);
+            assert_eq!(DeleteUnicastIpAddressEntry(up), err::ERROR_NOT_FOUND);
+            up.cast::<Unicast>().write_unaligned(q4);
+            assert_eq!(GetUnicastIpAddressEntry(up), err::ERROR_NOT_FOUND);
+
+            // IPv6 unicast round trip.
+            let v6 = [0xfc, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x42];
+            InitializeUnicastIpAddressEntry(up);
+            let mut u6 = up.cast::<Unicast>().read_unaligned();
+            u6.luid = lo.luid();
+            u6.index = lo.index;
+            u6.address = Address::v6(v6, 0);
+            u6.prefix_length = 64;
+            up.cast::<Unicast>().write_unaligned(u6);
+            assert_eq!(CreateUnicastIpAddressEntry(up), ERROR_SUCCESS);
+            let q6 = Unicast {
+                address: Address::v6(v6, 0),
+                luid: lo.luid(),
+                ..Default::default()
+            };
+            up.cast::<Unicast>().write_unaligned(q6);
+            assert_eq!(GetUnicastIpAddressEntry(up), ERROR_SUCCESS);
+            assert_eq!(up.cast::<Unicast>().read_unaligned().prefix_length, 64);
+
+            u6.prefix_length = 128;
+            u6.skip_source = 1;
+            up.cast::<Unicast>().write_unaligned(u6);
+            assert_eq!(SetUnicastIpAddressEntry(up), ERROR_SUCCESS);
+            up.cast::<Unicast>().write_unaligned(q6);
+            assert_eq!(GetUnicastIpAddressEntry(up), ERROR_SUCCESS);
+            let got_u6 = up.cast::<Unicast>().read_unaligned();
+            assert_eq!((got_u6.prefix_length, got_u6.skip_source), (128, 1));
+
+            up.cast::<Unicast>().write_unaligned(q6);
+            assert_eq!(DeleteUnicastIpAddressEntry(up), ERROR_SUCCESS);
+            assert_eq!(GetUnicastIpAddressEntry(up), err::ERROR_NOT_FOUND);
+            assert_eq!((iraw[0], iraw[size_of::<Interface>() + 1]), (0x5a, 0x5a));
+            assert_eq!((uraw[0], uraw[size_of::<Unicast>() + 1]), (0x33, 0x33));
         }
     }
 }

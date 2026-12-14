@@ -12,8 +12,24 @@ use std::sync::{Mutex, Once, OnceLock};
 
 pub(super) mod identity;
 mod imports;
+mod clr54;
+mod xml73;
+// @exports GetPermissionRequests TranslateSecurityAttributes
+pub use super::mscorwks::{GetPermissionRequests, TranslateSecurityAttributes};
+// @exports GetXMLObject
+pub use xml73::GetXMLObject;
+pub use clr54::*;
+// @exports GetCORRootDirectory GetStartupFlags GetHostConfigurationFile CorBindToRuntimeByPath CorBindToRuntimeByPathEx
+// @exports CorDllMainWorker LoadLibraryWithPolicyShim GetTargetForVTableEntry
 pub use imports::{GetAssemblyMDImport, ReOpenMetaDataWithMemory, ReOpenMetaDataWithMemoryEx};
 pub use super::rometadata::MetaDataGetDispenser;
+// The CLR shim dispatches these to the runtime selected for the process.
+// Win64 mscoree RVAs 1da90, 1dbe0, 1dcf0. Use the embedded read-only reader.
+pub use super::mscorwks::{
+    GetMetaDataInternalInterface, GetMetaDataInternalInterfaceFromPublic,
+    GetMetaDataPublicInterfaceFromInternal,
+};
+// @exports GetMetaDataInternalInterface GetMetaDataInternalInterfaceFromPublic GetMetaDataPublicInterfaceFromInternal
 // @exports GetAssemblyMDImport MetaDataGetDispenser ReOpenMetaDataWithMemory ReOpenMetaDataWithMemoryEx
 
 pub use hash::{
@@ -40,6 +56,13 @@ pub use signing::{
 // @exports StrongNameKeyInstall StrongNameSignatureGeneration StrongNameSignatureGenerationEx
 
 pub(super) mod axl;
+pub(super) mod clr_identity;
+pub(super) mod fusion_ctx;
+pub(super) mod isolation;
+
+mod perf;
+pub use perf::{CloseCtrs, CollectCtrs, OpenCtrs};
+// @exports CloseCtrs CollectCtrs OpenCtrs
 
 mod managed;
 pub use managed::{
@@ -58,6 +81,9 @@ pub use fixups::GetTokenForVTableEntry;
 // @exports GetTokenForVTableEntry
 
 mod legacy;
+pub(super) mod legacy_clr;
+pub use legacy_clr::{PostError, RuntimeOSHandle, RuntimeOpenImage, RuntimeReleaseHandle};
+// @exports PostError RuntimeOSHandle RuntimeOpenImage RuntimeReleaseHandle
 pub use legacy::{
     CallFunctionShim, CoInitializeCor, CoInitializeEE, CoUninitializeCor, CoUninitializeEE, CorGetSvc,
     CorIsLatestSvc, CorTickleSvc, CorMarkThreadInThreadPool, GetCORRequiredVersion, GetRealProcAddress,
@@ -106,7 +132,7 @@ pub use runtime::{
 // @exports CorBindToCurrentRuntime CorBindToRuntime CorBindToRuntimeByCfg CorBindToRuntimeHost CreateInterface GetFileVersion GetRequestedRuntimeInfo GetRequestedRuntimeVersion LoadLibraryShim
 
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
-pub static ORDINALS: &[(u16, &str)] = &[(22, "LoadStringRC"), (23, "ReOpenMetaDataWithMemory")];
+pub static ORDINALS: &[(u16, &str)] = &[(18, "PostError"), (22, "LoadStringRC"), (23, "ReOpenMetaDataWithMemory")];
 
 // Standard Windows CLR COM GUIDs (little-endian byte layouts).
 const IID_IUNKNOWN: [u8; 16] = [

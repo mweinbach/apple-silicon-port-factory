@@ -398,7 +398,6 @@ int main(void) {
     // 10. Verify rejected candidates preserve Wine stub exception identity.
     CHECK(!probe_rejected_stub(nt, "NtUserInitialize"));
     CHECK(!probe_rejected_stub(nt, "NtGdiBeginGdiRendering"));
-    CHECK(!probe_rejected_stub(nt, "NtUserDeferWindowDpiChanges"));
     CHECK(!probe_rejected_stub(nt, "NtUserRegisterUserApiHook"));
 
     puts("PASS win32u_verified");

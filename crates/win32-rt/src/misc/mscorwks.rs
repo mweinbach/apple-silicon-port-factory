@@ -47,6 +47,21 @@ pub use super::mscoree::ClrCreateManagedInstance;
 pub use super::mscoree::identity::GetAssemblyIdentityFromFile;
 // @exports GetAssemblyIdentityFromFile
 
+pub use super::mscoree::clr_identity::GetCLRIdentityManager;
+// @exports GetCLRIdentityManager
+
+pub use super::mscoree::isolation::{GetAppIdAuthority, GetIdentityAuthority};
+// @exports GetAppIdAuthority GetIdentityAuthority
+
+pub use super::mscoree::fusion_ctx::CreateApplicationContext;
+// @exports CreateApplicationContext
+
+pub use super::mscoree::legacy_clr::{
+    CopyPDBs, DllGetClassObjectInternal, GetHistoryFileDirectory, PostErrorVA, PreBindAssembly,
+    PreBindAssemblyEx,
+};
+// @exports CopyPDBs DllGetClassObjectInternal GetHistoryFileDirectory PostErrorVA PreBindAssembly PreBindAssemblyEx
+
 pub use super::fusion::{
     ClearDownloadCache, CompareAssemblyIdentity, CreateAssemblyCache, CreateAssemblyEnum,
     CreateAssemblyNameObject, CreateInstallReferenceEnum, GetCachePath, InitializeFusion,
@@ -56,6 +71,13 @@ pub use super::fusion::{
 // @exports CreateAssemblyNameObject CreateInstallReferenceEnum GetCachePath InitializeFusion
 // @exports NukeDownloadedCache
 
+mod clr53;
+mod perm86;
+// @exports GetPermissionRequests TranslateSecurityAttributes _AxlGetIssuerPublicKeyHash
+pub use perm86::{GetPermissionRequests, TranslateSecurityAttributes, _AxlGetIssuerPublicKeyHash};
+pub use clr53::*;
+// @exports CreateActContext CreateActContextInternal CreateCMSFromXml CreateCMSFromXmlInternal ParseManifest ParseManifestInternal
+// @exports CreateHistoryReader LookupHistoryAssembly GetMetaDataInternalInterface GetMetaDataInternalInterfaceFromPublic GetMetaDataPublicInterfaceFromInternal
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[];
 
@@ -115,14 +137,29 @@ mod tests {
                 );
             }
         }
-        for axl in [
+        for mscorwks_only in [
             "_AxlPublicKeyBlobToPublicKeyToken",
             "_AxlRSAKeyValueToPublicKeyToken",
             "CertFreeAuthenticodeSignerInfo",
             "CertFreeAuthenticodeTimestamperInfo",
+            "GetCLRIdentityManager",
+            "GetIdentityAuthority",
+            "GetAppIdAuthority",
+            "CreateApplicationContext",
+            "DeleteShadowCache",
         ] {
-            assert!(crate::lookup("mscorwks.dll", axl).is_some(), "{axl}");
-            assert!(crate::lookup("mscoree.dll", axl).is_none(), "{axl}");
+            assert!(
+                crate::lookup("mscorwks.dll", mscorwks_only).is_some(),
+                "{mscorwks_only}"
+            );
+            assert!(
+                crate::lookup("mscoree.dll", mscorwks_only).is_none(),
+                "{mscorwks_only}"
+            );
+        }
+        for mscoree_perf in ["OpenCtrs", "CollectCtrs", "CloseCtrs"] {
+            assert!(crate::lookup("mscoree.dll", mscoree_perf).is_some(), "{mscoree_perf}");
+            assert!(crate::lookup("mscorwks.dll", mscoree_perf).is_none(), "{mscoree_perf}");
         }
         assert!(crate::lookup("mscorwks.dll", "CLRCreateInstance").is_none());
         assert!(crate::lookup_ordinal("mscorwks.dll", 22).is_none());

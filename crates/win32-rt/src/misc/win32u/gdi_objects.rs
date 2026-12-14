@@ -20,9 +20,10 @@ pub use eng::{
     NtGdiDoBanding, NtGdiEngMarkBandingSurface, NtGdiEngTextOut, NtGdiGetPerBandInfo, PerBandInfo,
 };
 pub use fonts::{
-    NtGdiAddRemoteFontToDC, NtGdiAnyLinkedFonts, NtGdiForceUFIMapping, NtGdiGetLinkedUFIs,
-    NtGdiGetUFI, NtGdiGetUFIPathname, NtGdiGetWidthTable, NtGdiQueryFonts, NtGdiRemoveMergeFont,
-    NtGdiSetLinkedUFIs, NtGdiUnmapMemFont, UniversalFontId, WidthData,
+    NtGdiAddRemoteFontToDC, NtGdiAddRemoteMMInstanceToDC, NtGdiAnyLinkedFonts,
+    NtGdiForceUFIMapping, NtGdiGetLinkedUFIs, NtGdiGetUFI, NtGdiGetUFIPathname, NtGdiGetWidthTable,
+    NtGdiQueryFonts, NtGdiRemoveMergeFont, NtGdiSetLinkedUFIs, NtGdiUnmapMemFont, UniversalFontId,
+    WidthData,
 };
 
 #[cfg(test)]

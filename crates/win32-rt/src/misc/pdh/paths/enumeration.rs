@@ -133,7 +133,7 @@ unsafe fn check_live_machine<T: Unit>(machine: *const T) -> Result<(), i32> {
     Ok(())
 }
 
-fn machines_for_source(source: &sources::Source) -> Result<Vec<String>, i32> {
+pub(in crate::misc::pdh) fn machines_for_source(source: &sources::Source) -> Result<Vec<String>, i32> {
     match source {
         sources::Source::Live => Ok(vec![format!(
             r"\\{}",
@@ -150,7 +150,7 @@ fn machines_for_source(source: &sources::Source) -> Result<Vec<String>, i32> {
             }
             Ok(list)
         }
-        sources::Source::Write(_) => Err(sources::INVALID_SOURCE),
+        sources::Source::Write(_) | sources::Source::SqlWrite(_) => Err(sources::INVALID_SOURCE),
     }
 }
 
@@ -198,7 +198,7 @@ fn detail_level(detail: u32) -> Result<(), i32> {
     }
 }
 
-fn objects_for_source(
+pub(in crate::misc::pdh) fn objects_for_source(
     source: &sources::Source,
     machine: Option<&str>,
 ) -> Result<Vec<String>, i32> {
@@ -240,7 +240,7 @@ fn objects_for_source(
             }
             Ok(list)
         }
-        sources::Source::Write(_) => Err(sources::INVALID_SOURCE),
+        sources::Source::Write(_) | sources::Source::SqlWrite(_) => Err(sources::INVALID_SOURCE),
     }
 }
 
@@ -309,7 +309,7 @@ pub unsafe extern "win64" fn PdhEnumObjectsHW(
         .unwrap_or(ERROR_SUCCESS)
 }
 
-fn items_for_source(
+pub(in crate::misc::pdh) fn items_for_source(
     source: &sources::Source,
     machine: Option<&str>,
     obj_name: &str,
@@ -381,7 +381,7 @@ fn items_for_source(
             }
             Ok((counters, has_instance.then_some(instances)))
         }
-        sources::Source::Write(_) => Err(sources::INVALID_SOURCE),
+        sources::Source::Write(_) | sources::Source::SqlWrite(_) => Err(sources::INVALID_SOURCE),
     }
 }
 
@@ -739,7 +739,9 @@ unsafe fn expand_from<T: Unit>(
     let expanded = match &source {
         sources::Source::Live => expand_paths(&text, flags)?,
         sources::Source::Text(log) => expand_log_paths(log, &text, flags)?,
-        sources::Source::Write(_) => return Err(sources::INVALID_SOURCE),
+        sources::Source::Write(_) | sources::Source::SqlWrite(_) => {
+            return Err(sources::INVALID_SOURCE)
+        }
     };
     deliver(out, len, &multi(expanded))
 }

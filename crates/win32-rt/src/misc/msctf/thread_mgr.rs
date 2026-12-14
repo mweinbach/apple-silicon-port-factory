@@ -1373,6 +1373,7 @@ pub(super) unsafe fn global_compartment_mgr(pp_comp_mgr: *mut *mut c_void) -> HR
 pub(super) unsafe fn get_or_create_thread_mgr() -> *mut ThreadMgrObj {
     register_thread_mgr_vtables();
     let tid = current_tid();
+    super::retail::ensure_current_thread_tls(tid);
     let mut reg = THREAD_MGR_REGISTRY.lock().unwrap();
     if let Some(&raw) = reg.get(&tid) {
         let ptr = raw as *mut ThreadMgrObj;
@@ -1403,6 +1404,19 @@ pub(super) unsafe fn get_or_create_thread_mgr() -> *mut ThreadMgrObj {
     }));
     reg.insert(tid, ptr as usize);
     ptr
+}
+
+pub(super) fn active_flags(tid: u32) -> u32 {
+    let state = {
+        let reg = THREAD_MGR_REGISTRY.lock().unwrap();
+        let Some(&raw) = reg.get(&tid) else { return 0 };
+        // Final release removes the manager under this lock. Pin only the
+        // private state, then drop the registry lock before reading it.
+        let obj = unsafe { &*(raw as *const ThreadMgrObj) };
+        Arc::clone(&obj.state)
+    };
+    let flags = state.lock().unwrap().active_flags;
+    flags
 }
 
 /// Returns an `AddRef`'d `ThreadMgrObj` for the calling Win32 thread if one

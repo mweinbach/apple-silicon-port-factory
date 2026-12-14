@@ -14,5 +14,15 @@ pub use super::slc::{SLGetProductSkuInformation, SLGetSLIDList, SLGetServiceInfo
 pub use super::slc::{SLFireEvent, SLRegisterEvent, SLUnregisterEvent};
 // @exports SLFireEvent SLRegisterEvent SLUnregisterEvent
 
+pub use super::slc::policies::{
+    SLGetApplicationPolicy, SLLoadApplicationPolicies, SLUnloadApplicationPolicies,
+};
+pub use super::slc::{SLGetPolicyInformation, SLGetPolicyInformationDWORD};
+// @exports SLGetApplicationPolicy SLGetPolicyInformation SLGetPolicyInformationDWORD SLLoadApplicationPolicies SLUnloadApplicationPolicies
+
+mod spp58;
+pub use spp58::{SLGetGenuineInformation, SLGetInstalledProductKeyIds, SLSetGenuineInformation};
+// @exports SLGetGenuineInformation SLGetInstalledProductKeyIds SLSetGenuineInformation
+
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[];

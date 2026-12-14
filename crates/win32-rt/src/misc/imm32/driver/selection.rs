@@ -32,6 +32,11 @@ impl Default for Selection {
 }
 
 impl Selection {
+    pub(in crate::misc::imm32) fn layout(&self) -> usize { self.layout }
+    pub(in crate::misc::imm32) fn is_wide(&self) -> bool {
+        self.ime.as_ref().is_none_or(|ime| ime.wide())
+    }
+
     pub(in crate::misc::imm32) fn external(&self) -> bool {
         self.ime.is_some()
     }

@@ -33,6 +33,7 @@ pub(super) struct Installation(());
 
 pub(super) fn enter() -> Result<Installation, u32> {
     let mut state = msi_state().lock().unwrap_or_else(|e| e.into_inner());
+    install137::allow_install()?;
     if state.running_installation {
         return Err(ERROR_INSTALL_ALREADY_RUNNING);
     }
@@ -56,6 +57,12 @@ pub(super) fn snapshot() -> Registration {
 }
 
 impl Registration {
+    pub(in crate::misc::msi) fn purge_user_sid(&mut self, sid: &str) {
+        Arc::make_mut(&mut self.patches).retain(|(_, owner, _), _| owner != sid);
+        Arc::make_mut(&mut self.transforms).retain(|(_, owner, _), _| owner != sid);
+        self.advance();
+    }
+
     fn advance(&mut self) {
         self.revision = self.revision.wrapping_add(1);
     }
@@ -82,6 +89,7 @@ impl Registration {
         apply: impl FnOnce(&mut Journal) -> Result<(), u32>,
     ) -> Result<(), u32> {
         let mut state = msi_state().lock().unwrap_or_else(|e| e.into_inner());
+        install137::allow_install()?;
         if self.revision != state.registration.revision {
             return Err(ERROR_INSTALL_ALREADY_RUNNING);
         }
@@ -132,6 +140,7 @@ unsafe fn begin<T: Text>(
         return Err(ERROR_INVALID_PARAMETER);
     }
     let mut state = msi_state().lock().unwrap_or_else(|e| e.into_inner());
+    install137::allow_install()?;
     if state.running_installation || active(&mut state).is_some() {
         return Err(ERROR_INSTALL_ALREADY_RUNNING);
     }

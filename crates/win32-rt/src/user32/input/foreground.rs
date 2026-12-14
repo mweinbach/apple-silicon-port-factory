@@ -35,6 +35,13 @@ pub(crate) unsafe fn allow_set_foreground_window(pid: u32) -> BOOL {
     TRUE
 }
 
+/// Clears foreground activation lock for the calling guest session (`NtUserAllowForegroundActivation`).
+pub(crate) fn allow_foreground_activation() -> BOOL {
+    ALLOWED_PID.store(ASFW_ANY, Ordering::Release);
+    LOCKED.store(false, Ordering::Release);
+    TRUE
+}
+
 pub unsafe extern "win64" fn LockSetForegroundWindow(code: u32) -> BOOL {
     match code {
         1 => {

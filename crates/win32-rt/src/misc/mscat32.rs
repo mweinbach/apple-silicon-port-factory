@@ -14,7 +14,9 @@ pub use super::wintrust::{
     CryptCATEnumerateMember, CryptCATGetAttrInfo, CryptCATGetCatAttrInfo, CryptCATGetMemberInfo,
     CryptCATHandleFromStore, CryptCATOpen, CryptCATPersistStore, CryptCATPutAttrInfo,
     CryptCATPutCatAttrInfo, CryptCATPutMemberInfo, CryptCATStoreFromHandle, IsCatalogFile,
+    MsCatConstructHashTag, MsCatFreeHashTag,
 };
+// @exports MsCatConstructHashTag MsCatFreeHashTag
 // @exports CryptCATAdminAddCatalog
 // @exports CryptCATAdminAcquireContext CryptCATAdminCalcHashFromFileHandle
 // @exports CryptCATAdminEnumCatalogFromHash CryptCATAdminReleaseCatalogContext

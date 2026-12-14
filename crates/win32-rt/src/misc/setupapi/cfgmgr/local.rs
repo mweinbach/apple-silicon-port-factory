@@ -265,6 +265,23 @@ fn insert_node(
     })
 }
 
+// Serialize the final AddReg publication with removal and transitions to
+// phantom. Use the pinned node directly; never reacquire a device-set lock.
+pub(in super::super) fn install_parameters(
+    node: &Arc<Node>,
+    values: Vec<(String, u32, Vec<u8>)>,
+    publish: impl FnOnce() -> Result<(), u32>,
+) -> Result<(), u32> {
+    let nodes = table().lock().unwrap();
+    if !node.present() || !nodes.get(&node.inst).is_some_and(|live| Arc::ptr_eq(node, live)) {
+        return Err(0xe000_020b); // ERROR_NO_SUCH_DEVINST
+    }
+    if values.is_empty() {
+        return publish();
+    }
+    registry::install_parameters(node, values, publish)
+}
+
 pub(in super::super) fn register(node: &Arc<Node>) -> Result<(), u32> {
     let guard = table().lock().unwrap();
     if !guard.contains_key(&node.inst) {

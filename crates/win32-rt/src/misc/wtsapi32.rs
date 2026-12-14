@@ -91,6 +91,7 @@ pub const WTS_TYPE_SESSION_INFO_LEVEL1: u32 = 2;
 const WINSTATIONNAME_LENGTH: usize = 32;
 const USERNAME_LENGTH: usize = 20;
 const DOMAIN_LENGTH: usize = 17;
+const MAX_PATH_WTS: usize = 260;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -255,8 +256,59 @@ pub struct WTS_CLIENT_DISPLAY {
 }
 const _: () = assert!(std::mem::size_of::<WTS_CLIENT_DISPLAY>() == 12);
 
+/// `WTSCONFIGINFOW` (`wtsapi32.h`, Win64 1668 bytes).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct WTSCONFIGINFOW {
+    pub version: u32,
+    pub fConnectClientDrivesAtLogon: u32,
+    pub fConnectPrinterAtLogon: u32,
+    pub fDisablePrinterRedirection: u32,
+    pub fDisableDefaultMainClientPrinter: u32,
+    pub ShadowSettings: u32,
+    pub LogonUserName: [u16; USERNAME_LENGTH + 1],
+    pub LogonDomain: [u16; DOMAIN_LENGTH + 1],
+    pub WorkDirectory: [u16; MAX_PATH_WTS + 1],
+    pub InitialProgram: [u16; MAX_PATH_WTS + 1],
+    pub ApplicationName: [u16; MAX_PATH_WTS + 1],
+}
+const _: () = {
+    assert!(std::mem::size_of::<WTSCONFIGINFOW>() == 1668);
+    assert!(std::mem::offset_of!(WTSCONFIGINFOW, LogonUserName) == 24);
+    assert!(std::mem::offset_of!(WTSCONFIGINFOW, LogonDomain) == 66);
+    assert!(std::mem::offset_of!(WTSCONFIGINFOW, WorkDirectory) == 102);
+    assert!(std::mem::offset_of!(WTSCONFIGINFOW, InitialProgram) == 624);
+    assert!(std::mem::offset_of!(WTSCONFIGINFOW, ApplicationName) == 1146);
+};
+
+/// `WTSCONFIGINFOA` (`wtsapi32.h`, Win64 848 bytes with explicit trailing zero pad).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct WTSCONFIGINFOA {
+    pub version: u32,
+    pub fConnectClientDrivesAtLogon: u32,
+    pub fConnectPrinterAtLogon: u32,
+    pub fDisablePrinterRedirection: u32,
+    pub fDisableDefaultMainClientPrinter: u32,
+    pub ShadowSettings: u32,
+    pub LogonUserName: [u8; USERNAME_LENGTH + 1],
+    pub LogonDomain: [u8; DOMAIN_LENGTH + 1],
+    pub WorkDirectory: [u8; MAX_PATH_WTS + 1],
+    pub InitialProgram: [u8; MAX_PATH_WTS + 1],
+    pub ApplicationName: [u8; MAX_PATH_WTS + 1],
+    pub _pad0: [u8; 2],
+}
+const _: () = {
+    assert!(std::mem::size_of::<WTSCONFIGINFOA>() == 848);
+    assert!(std::mem::offset_of!(WTSCONFIGINFOA, LogonUserName) == 24);
+    assert!(std::mem::offset_of!(WTSCONFIGINFOA, LogonDomain) == 45);
+    assert!(std::mem::offset_of!(WTSCONFIGINFOA, WorkDirectory) == 63);
+    assert!(std::mem::offset_of!(WTSCONFIGINFOA, InitialProgram) == 324);
+    assert!(std::mem::offset_of!(WTSCONFIGINFOA, ApplicationName) == 585);
+};
+
 // ---------------------------------------------------------------------------
-// Internal state (opened servers & session notification windows)
+// Internal state (opened servers, per-session properties & notifications)
 // ---------------------------------------------------------------------------
 
 struct WtsServerEntry {
@@ -264,10 +316,30 @@ struct WtsServerEntry {
     is_local: bool,
 }
 
+#[derive(Clone, Default)]
+struct WtsSessionProps {
+    initial_program: String,
+    application_name: String,
+    working_directory: String,
+    oem_id: String,
+    client_name: String,
+    client_directory: String,
+    client_display: Option<WTS_CLIENT_DISPLAY>,
+    config_version: u32,
+    connect_client_drives: u32,
+    connect_printer: u32,
+    disable_printer_redirection: u32,
+    disable_default_main_printer: u32,
+    shadow_settings: u32,
+    logon_user_name: Option<String>,
+    logon_domain: Option<String>,
+}
+
 #[derive(Default)]
 struct WtsState {
     servers: HashMap<usize, WtsServerEntry>,
     notifications: HashMap<usize, u32>,
+    session_props: HashMap<u32, WtsSessionProps>,
     child_sessions_enabled: bool,
     boot_filetime: u64,
 }
@@ -280,6 +352,7 @@ fn wts_state() -> &'static Mutex<WtsState> {
         Mutex::new(WtsState {
             servers: HashMap::new(),
             notifications: HashMap::new(),
+            session_props: HashMap::new(),
             child_sessions_enabled: false,
             boot_filetime: now_filetime(),
         })
@@ -414,7 +487,8 @@ fn open_server_inner(name: String) -> HANDLE {
 }
 
 /// Resolve `session_id` to `(resolved_id, winstation_name, connect_state)`.
-fn resolve_session(session_id: u32) -> Result<(u32, &'static str, u32), u32> {
+/// Queries live guest-local WinStation names from `misc::winsta` outside `wts_state()` lock.
+fn resolve_session(session_id: u32) -> Result<(u32, String, u32), u32> {
     let console_id = current_session_id();
     let effective = if session_id == WTS_CURRENT_SESSION {
         console_id
@@ -422,12 +496,36 @@ fn resolve_session(session_id: u32) -> Result<(u32, &'static str, u32), u32> {
         session_id
     };
     if effective == console_id {
-        Ok((console_id, "Console", WTS_ACTIVE))
+        let name = super::winsta::session_name_for_id(console_id)
+            .unwrap_or_else(|| "Console".to_string());
+        Ok((console_id, name, WTS_ACTIVE))
     } else if effective == 0 {
-        Ok((0, "Services", WTS_DISCONNECTED))
+        let name =
+            super::winsta::session_name_for_id(0).unwrap_or_else(|| "Services".to_string());
+        Ok((0, name, WTS_DISCONNECTED))
     } else {
         Err(ERROR_CTX_WINSTATION_NOT_FOUND)
     }
+}
+
+fn read_session_props(sid: u32) -> WtsSessionProps {
+    wts_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .session_props
+        .get(&sid)
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn decode_wide_slice(units: &[u16]) -> String {
+    let end = units.iter().position(|&c| c == 0).unwrap_or(units.len());
+    String::from_utf16_lossy(&units[..end])
+}
+
+fn decode_ansi_slice(bytes: &[u8]) -> String {
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    String::from_utf8_lossy(&bytes[..end]).into_owned()
 }
 
 fn alloc_wts_bytes(bytes: &[u8]) -> Option<*mut u8> {
@@ -573,7 +671,17 @@ pub unsafe extern "win64" fn WTSQuerySessionInformationW(
     match WTSInfoClass {
         WTS_INITIAL_PROGRAM | WTS_APPLICATION_NAME | WTS_WORKING_DIRECTORY | WTS_OEM_ID
         | WTS_CLIENT_NAME | WTS_CLIENT_DIRECTORY => {
-            let Some((p, bytes)) = alloc_wts_wide_str("") else {
+            let props = read_session_props(sid);
+            let value = match WTSInfoClass {
+                WTS_INITIAL_PROGRAM => props.initial_program,
+                WTS_APPLICATION_NAME => props.application_name,
+                WTS_WORKING_DIRECTORY => props.working_directory,
+                WTS_OEM_ID => props.oem_id,
+                WTS_CLIENT_NAME => props.client_name,
+                WTS_CLIENT_DIRECTORY => props.client_directory,
+                _ => String::new(),
+            };
+            let Some((p, bytes)) = alloc_wts_wide_str(&value) else {
                 set_last_error(ERROR_OUTOFMEMORY);
                 return FALSE;
             };
@@ -601,7 +709,7 @@ pub unsafe extern "win64" fn WTSQuerySessionInformationW(
             TRUE
         }
         WTS_WIN_STATION_NAME => {
-            let Some((p, bytes)) = alloc_wts_wide_str(winstation) else {
+            let Some((p, bytes)) = alloc_wts_wide_str(&winstation) else {
                 set_last_error(ERROR_OUTOFMEMORY);
                 return FALSE;
             };
@@ -664,11 +772,13 @@ pub unsafe extern "win64" fn WTSQuerySessionInformationW(
             TRUE
         }
         WTS_CLIENT_DISPLAY => {
-            let disp = WTS_CLIENT_DISPLAY {
-                HorizontalResolution: 0,
-                VerticalResolution: 0,
-                ColorDepth: 0,
-            };
+            let disp = read_session_props(sid)
+                .client_display
+                .unwrap_or(WTS_CLIENT_DISPLAY {
+                    HorizontalResolution: 0,
+                    VerticalResolution: 0,
+                    ColorDepth: 0,
+                });
             let raw = std::slice::from_raw_parts(
                 (&disp as *const WTS_CLIENT_DISPLAY) as *const u8,
                 std::mem::size_of::<WTS_CLIENT_DISPLAY>(),
@@ -679,6 +789,34 @@ pub unsafe extern "win64" fn WTSQuerySessionInformationW(
             };
             std::ptr::write_unaligned(ppBuffer, p as LPWSTR);
             std::ptr::write_unaligned(pBytesReturned, raw.len() as u32);
+            TRUE
+        }
+        WTS_CONFIG_INFO => {
+            let props = read_session_props(sid);
+            let def_user = if sid == 0 { String::new() } else { current_user_name() };
+            let def_dom = current_computer_name();
+            let cfg = WTSCONFIGINFOW {
+                version: if props.config_version == 0 { 1 } else { props.config_version },
+                fConnectClientDrivesAtLogon: props.connect_client_drives,
+                fConnectPrinterAtLogon: props.connect_printer,
+                fDisablePrinterRedirection: props.disable_printer_redirection,
+                fDisableDefaultMainClientPrinter: props.disable_default_main_printer,
+                ShadowSettings: props.shadow_settings,
+                LogonUserName: copy_wide_fixed(props.logon_user_name.as_deref().unwrap_or(&def_user)),
+                LogonDomain: copy_wide_fixed(props.logon_domain.as_deref().unwrap_or(&def_dom)),
+                WorkDirectory: copy_wide_fixed(&props.working_directory),
+                InitialProgram: copy_wide_fixed(&props.initial_program),
+                ApplicationName: copy_wide_fixed(&props.application_name),
+            };
+            let p = crate::heap::alloc(std::mem::size_of::<WTSCONFIGINFOW>(), true)
+                as *mut WTSCONFIGINFOW;
+            if p.is_null() {
+                set_last_error(ERROR_OUTOFMEMORY);
+                return FALSE;
+            }
+            std::ptr::write_unaligned(p, cfg);
+            std::ptr::write_unaligned(ppBuffer, p as LPWSTR);
+            std::ptr::write_unaligned(pBytesReturned, std::mem::size_of::<WTSCONFIGINFOW>() as u32);
             TRUE
         }
         WTS_SESSION_INFO => {
@@ -695,7 +833,7 @@ pub unsafe extern "win64" fn WTSQuerySessionInformationW(
                 OutgoingFrames: 0,
                 IncomingCompressedBytes: 0,
                 OutgoingCompressedBytes: 0,
-                WinStationName: copy_wide_fixed(winstation),
+                WinStationName: copy_wide_fixed(&winstation),
                 Domain: copy_wide_fixed(&domain),
                 UserName: copy_wide_fixed(&user),
                 ConnectTime: boot_ft,
@@ -775,7 +913,17 @@ pub unsafe extern "win64" fn WTSQuerySessionInformationA(
         }
         WTS_INITIAL_PROGRAM | WTS_APPLICATION_NAME | WTS_WORKING_DIRECTORY | WTS_OEM_ID
         | WTS_CLIENT_NAME | WTS_CLIENT_DIRECTORY => {
-            let Some((p, bytes)) = alloc_wts_ansi_str("") else {
+            let props = read_session_props(sid);
+            let value = match WTSInfoClass {
+                WTS_INITIAL_PROGRAM => props.initial_program,
+                WTS_APPLICATION_NAME => props.application_name,
+                WTS_WORKING_DIRECTORY => props.working_directory,
+                WTS_OEM_ID => props.oem_id,
+                WTS_CLIENT_NAME => props.client_name,
+                WTS_CLIENT_DIRECTORY => props.client_directory,
+                _ => String::new(),
+            };
+            let Some((p, bytes)) = alloc_wts_ansi_str(&value) else {
                 set_last_error(ERROR_OUTOFMEMORY);
                 return FALSE;
             };
@@ -794,7 +942,7 @@ pub unsafe extern "win64" fn WTSQuerySessionInformationA(
             TRUE
         }
         WTS_WIN_STATION_NAME => {
-            let Some((p, bytes)) = alloc_wts_ansi_str(winstation) else {
+            let Some((p, bytes)) = alloc_wts_ansi_str(&winstation) else {
                 set_last_error(ERROR_OUTOFMEMORY);
                 return FALSE;
             };
@@ -812,6 +960,35 @@ pub unsafe extern "win64" fn WTSQuerySessionInformationA(
             std::ptr::write_unaligned(pBytesReturned, bytes);
             TRUE
         }
+        WTS_CONFIG_INFO => {
+            let props = read_session_props(sid);
+            let def_user = if sid == 0 { String::new() } else { current_user_name() };
+            let def_dom = current_computer_name();
+            let cfg = WTSCONFIGINFOA {
+                version: if props.config_version == 0 { 1 } else { props.config_version },
+                fConnectClientDrivesAtLogon: props.connect_client_drives,
+                fConnectPrinterAtLogon: props.connect_printer,
+                fDisablePrinterRedirection: props.disable_printer_redirection,
+                fDisableDefaultMainClientPrinter: props.disable_default_main_printer,
+                ShadowSettings: props.shadow_settings,
+                LogonUserName: copy_ansi_fixed(props.logon_user_name.as_deref().unwrap_or(&def_user)),
+                LogonDomain: copy_ansi_fixed(props.logon_domain.as_deref().unwrap_or(&def_dom)),
+                WorkDirectory: copy_ansi_fixed(&props.working_directory),
+                InitialProgram: copy_ansi_fixed(&props.initial_program),
+                ApplicationName: copy_ansi_fixed(&props.application_name),
+                _pad0: [0; 2],
+            };
+            let p = crate::heap::alloc(std::mem::size_of::<WTSCONFIGINFOA>(), true)
+                as *mut WTSCONFIGINFOA;
+            if p.is_null() {
+                set_last_error(ERROR_OUTOFMEMORY);
+                return FALSE;
+            }
+            std::ptr::write_unaligned(p, cfg);
+            std::ptr::write_unaligned(ppBuffer, p as LPSTR);
+            std::ptr::write_unaligned(pBytesReturned, std::mem::size_of::<WTSCONFIGINFOA>() as u32);
+            TRUE
+        }
         WTS_SESSION_INFO => {
             let boot_ft = wts_state().lock().unwrap_or_else(|e| e.into_inner()).boot_filetime as i64;
             let now_ft = now_filetime() as i64;
@@ -826,7 +1003,7 @@ pub unsafe extern "win64" fn WTSQuerySessionInformationA(
                 OutgoingFrames: 0,
                 IncomingCompressedBytes: 0,
                 OutgoingCompressedBytes: 0,
-                WinStationName: copy_ansi_fixed(winstation),
+                WinStationName: copy_ansi_fixed(&winstation),
                 Domain: copy_ansi_fixed(&domain),
                 UserName: copy_ansi_fixed(&user),
                 ConnectTime: boot_ft,
@@ -855,6 +1032,204 @@ pub unsafe extern "win64" fn WTSQuerySessionInformationA(
     }
 }
 
+/// Sets guest-local session metadata (`mingw-w64` `wtsapi32.def` `WTSSetSessionInformationW@20`).
+/// Supports writable session properties (`WTSInitialProgram`, `WTSApplicationName`,
+/// `WTSWorkingDirectory`, `WTSOEMId`, `WTSClientName`, `WTSClientDirectory`, `WTSClientDisplay`,
+/// `WTSConfigInfo`) reflected immediately in `WTSQuerySessionInformationW/A`.
+/// Read-only/unsupported classes fail with `ERROR_NOT_SUPPORTED`.
+pub unsafe extern "win64" fn WTSSetSessionInformationW(
+    hServer: HANDLE,
+    SessionId: u32,
+    WTSInfoClass: u32,
+    pBuffer: LPWSTR,
+    DataLength: u32,
+) -> BOOL {
+    if let Err(e) = validate_server(hServer) {
+        set_last_error(e);
+        return FALSE;
+    }
+    let (sid, _, _) = match resolve_session(SessionId) {
+        Ok(v) => v,
+        Err(e) => {
+            set_last_error(e);
+            return FALSE;
+        }
+    };
+    if pBuffer.is_null() {
+        set_last_error(ERROR_INVALID_USER_BUFFER);
+        return FALSE;
+    }
+    let byte_len = DataLength as usize;
+    if byte_len == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if !crate::user32::guest::valid(pBuffer as usize, byte_len, false) {
+        set_last_error(ERROR_INVALID_USER_BUFFER);
+        return FALSE;
+    }
+
+    match WTSInfoClass {
+        WTS_INITIAL_PROGRAM | WTS_APPLICATION_NAME | WTS_WORKING_DIRECTORY | WTS_OEM_ID
+        | WTS_CLIENT_NAME | WTS_CLIENT_DIRECTORY => {
+            if byte_len < 2 || byte_len % 2 != 0 || byte_len > (MAX_PATH_WTS + 1) * 2 {
+                set_last_error(ERROR_INVALID_PARAMETER);
+                return FALSE;
+            }
+            let units_len = byte_len / 2;
+            let mut units = Vec::with_capacity(units_len);
+            for i in 0..units_len {
+                units.push(std::ptr::read_unaligned(pBuffer.add(i)));
+            }
+            let val = decode_wide_slice(&units);
+            let mut st = wts_state().lock().unwrap_or_else(|e| e.into_inner());
+            let entry = st.session_props.entry(sid).or_default();
+            match WTSInfoClass {
+                WTS_INITIAL_PROGRAM => entry.initial_program = val,
+                WTS_APPLICATION_NAME => entry.application_name = val,
+                WTS_WORKING_DIRECTORY => entry.working_directory = val,
+                WTS_OEM_ID => entry.oem_id = val,
+                WTS_CLIENT_NAME => entry.client_name = val,
+                WTS_CLIENT_DIRECTORY => entry.client_directory = val,
+                _ => unreachable!(),
+            }
+            set_last_error(ERROR_SUCCESS);
+            TRUE
+        }
+        WTS_CLIENT_DISPLAY => {
+            if byte_len < std::mem::size_of::<WTS_CLIENT_DISPLAY>() {
+                set_last_error(ERROR_INVALID_PARAMETER);
+                return FALSE;
+            }
+            let disp = std::ptr::read_unaligned(pBuffer as *const WTS_CLIENT_DISPLAY);
+            let mut st = wts_state().lock().unwrap_or_else(|e| e.into_inner());
+            st.session_props.entry(sid).or_default().client_display = Some(disp);
+            set_last_error(ERROR_SUCCESS);
+            TRUE
+        }
+        WTS_CONFIG_INFO => {
+            if byte_len < std::mem::size_of::<WTSCONFIGINFOW>() {
+                set_last_error(ERROR_INVALID_PARAMETER);
+                return FALSE;
+            }
+            let cfg = std::ptr::read_unaligned(pBuffer as *const WTSCONFIGINFOW);
+            let mut st = wts_state().lock().unwrap_or_else(|e| e.into_inner());
+            let entry = st.session_props.entry(sid).or_default();
+            entry.config_version = if cfg.version == 0 { 1 } else { cfg.version };
+            entry.connect_client_drives = cfg.fConnectClientDrivesAtLogon;
+            entry.connect_printer = cfg.fConnectPrinterAtLogon;
+            entry.disable_printer_redirection = cfg.fDisablePrinterRedirection;
+            entry.disable_default_main_printer = cfg.fDisableDefaultMainClientPrinter;
+            entry.shadow_settings = cfg.ShadowSettings;
+            let user = decode_wide_slice(&cfg.LogonUserName);
+            let dom = decode_wide_slice(&cfg.LogonDomain);
+            // None means never configured. An explicit empty name on logoff
+            // must not fall back to the default logged-in identity.
+            entry.logon_user_name = Some(user);
+            entry.logon_domain = Some(dom);
+            entry.working_directory = decode_wide_slice(&cfg.WorkDirectory);
+            entry.initial_program = decode_wide_slice(&cfg.InitialProgram);
+            entry.application_name = decode_wide_slice(&cfg.ApplicationName);
+            set_last_error(ERROR_SUCCESS);
+            TRUE
+        }
+        _ => {
+            set_last_error(ERROR_NOT_SUPPORTED);
+            FALSE
+        }
+    }
+}
+
+/// ANSI counterpart of `WTSSetSessionInformationW` (`mingw-w64` `WTSSetSessionInformationA@20`).
+pub unsafe extern "win64" fn WTSSetSessionInformationA(
+    hServer: HANDLE,
+    SessionId: u32,
+    WTSInfoClass: u32,
+    pBuffer: LPSTR,
+    DataLength: u32,
+) -> BOOL {
+    if let Err(e) = validate_server(hServer) {
+        set_last_error(e);
+        return FALSE;
+    }
+    let (sid, _, _) = match resolve_session(SessionId) {
+        Ok(v) => v,
+        Err(e) => {
+            set_last_error(e);
+            return FALSE;
+        }
+    };
+    if pBuffer.is_null() {
+        set_last_error(ERROR_INVALID_USER_BUFFER);
+        return FALSE;
+    }
+    let byte_len = DataLength as usize;
+    if byte_len == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if !crate::user32::guest::valid(pBuffer as usize, byte_len, false) {
+        set_last_error(ERROR_INVALID_USER_BUFFER);
+        return FALSE;
+    }
+
+    match WTSInfoClass {
+        WTS_CLIENT_DISPLAY => {
+            WTSSetSessionInformationW(hServer, SessionId, WTSInfoClass, pBuffer as LPWSTR, DataLength)
+        }
+        WTS_INITIAL_PROGRAM | WTS_APPLICATION_NAME | WTS_WORKING_DIRECTORY | WTS_OEM_ID
+        | WTS_CLIENT_NAME | WTS_CLIENT_DIRECTORY => {
+            if byte_len > MAX_PATH_WTS + 1 {
+                set_last_error(ERROR_INVALID_PARAMETER);
+                return FALSE;
+            }
+            let bytes = std::slice::from_raw_parts(pBuffer, byte_len);
+            let val = decode_ansi_slice(bytes);
+            let mut st = wts_state().lock().unwrap_or_else(|e| e.into_inner());
+            let entry = st.session_props.entry(sid).or_default();
+            match WTSInfoClass {
+                WTS_INITIAL_PROGRAM => entry.initial_program = val,
+                WTS_APPLICATION_NAME => entry.application_name = val,
+                WTS_WORKING_DIRECTORY => entry.working_directory = val,
+                WTS_OEM_ID => entry.oem_id = val,
+                WTS_CLIENT_NAME => entry.client_name = val,
+                WTS_CLIENT_DIRECTORY => entry.client_directory = val,
+                _ => unreachable!(),
+            }
+            set_last_error(ERROR_SUCCESS);
+            TRUE
+        }
+        WTS_CONFIG_INFO => {
+            if byte_len < std::mem::size_of::<WTSCONFIGINFOA>() {
+                set_last_error(ERROR_INVALID_PARAMETER);
+                return FALSE;
+            }
+            let cfg = std::ptr::read_unaligned(pBuffer as *const WTSCONFIGINFOA);
+            let mut st = wts_state().lock().unwrap_or_else(|e| e.into_inner());
+            let entry = st.session_props.entry(sid).or_default();
+            entry.config_version = if cfg.version == 0 { 1 } else { cfg.version };
+            entry.connect_client_drives = cfg.fConnectClientDrivesAtLogon;
+            entry.connect_printer = cfg.fConnectPrinterAtLogon;
+            entry.disable_printer_redirection = cfg.fDisablePrinterRedirection;
+            entry.disable_default_main_printer = cfg.fDisableDefaultMainClientPrinter;
+            entry.shadow_settings = cfg.ShadowSettings;
+            let user = decode_ansi_slice(&cfg.LogonUserName);
+            let dom = decode_ansi_slice(&cfg.LogonDomain);
+            entry.logon_user_name = Some(user);
+            entry.logon_domain = Some(dom);
+            entry.working_directory = decode_ansi_slice(&cfg.WorkDirectory);
+            entry.initial_program = decode_ansi_slice(&cfg.InitialProgram);
+            entry.application_name = decode_ansi_slice(&cfg.ApplicationName);
+            set_last_error(ERROR_SUCCESS);
+            TRUE
+        }
+        _ => {
+            set_last_error(ERROR_NOT_SUPPORTED);
+            FALSE
+        }
+    }
+}
+
 pub unsafe extern "win64" fn WTSEnumerateSessionsW(
     hServer: HANDLE,
     Reserved: u32,
@@ -872,9 +1247,13 @@ pub unsafe extern "win64" fn WTSEnumerateSessionsW(
     }
 
     let console_id = current_session_id();
+    let svc_name =
+        super::winsta::session_name_for_id(0).unwrap_or_else(|| "Services".to_string());
+    let con_name = super::winsta::session_name_for_id(console_id)
+        .unwrap_or_else(|| "Console".to_string());
     let sessions: [(u32, &str, u32); 2] = [
-        (0, "Services", WTS_DISCONNECTED),
-        (console_id, "Console", WTS_ACTIVE),
+        (0, &svc_name, WTS_DISCONNECTED),
+        (console_id, &con_name, WTS_ACTIVE),
     ];
 
     let wide_names: Vec<Vec<u16>> = sessions.iter().map(|(_, n, _)| to_wide_z(n)).collect();
@@ -924,9 +1303,13 @@ pub unsafe extern "win64" fn WTSEnumerateSessionsA(
     }
 
     let console_id = current_session_id();
+    let svc_name =
+        super::winsta::session_name_for_id(0).unwrap_or_else(|| "Services".to_string());
+    let con_name = super::winsta::session_name_for_id(console_id)
+        .unwrap_or_else(|| "Console".to_string());
     let sessions: [(u32, &str, u32); 2] = [
-        (0, "Services", WTS_DISCONNECTED),
-        (console_id, "Console", WTS_ACTIVE),
+        (0, &svc_name, WTS_DISCONNECTED),
+        (console_id, &con_name, WTS_ACTIVE),
     ];
 
     let hdr_bytes = sessions.len() * std::mem::size_of::<WTS_SESSION_INFOA>();
@@ -981,11 +1364,15 @@ pub unsafe extern "win64" fn WTSEnumerateSessionsExW(
     }
 
     let console_id = current_session_id();
+    let svc_name =
+        super::winsta::session_name_for_id(0).unwrap_or_else(|| "Services".to_string());
+    let con_name = super::winsta::session_name_for_id(console_id)
+        .unwrap_or_else(|| "Console".to_string());
     let host = current_computer_name();
     let user = current_user_name();
     let entries: [(u32, u32, &str, &str, &str); 2] = [
-        (0, WTS_DISCONNECTED, "Services", "", ""),
-        (console_id, WTS_ACTIVE, "Console", &user, &host),
+        (0, WTS_DISCONNECTED, &svc_name, "", ""),
+        (console_id, WTS_ACTIVE, &con_name, &user, &host),
     ];
 
     let mut string_pool: Vec<Vec<u16>> = Vec::new();
@@ -1068,11 +1455,15 @@ pub unsafe extern "win64" fn WTSEnumerateSessionsExA(
     }
 
     let console_id = current_session_id();
+    let svc_name =
+        super::winsta::session_name_for_id(0).unwrap_or_else(|| "Services".to_string());
+    let con_name = super::winsta::session_name_for_id(console_id)
+        .unwrap_or_else(|| "Console".to_string());
     let host = current_computer_name();
     let user = current_user_name();
     let entries: [(u32, u32, &str, &str, &str); 2] = [
-        (0, WTS_DISCONNECTED, "Services", "", ""),
-        (console_id, WTS_ACTIVE, "Console", &user, &host),
+        (0, WTS_DISCONNECTED, &svc_name, "", ""),
+        (console_id, WTS_ACTIVE, &con_name, &user, &host),
     ];
 
     let hdr_bytes = entries.len() * std::mem::size_of::<WTS_SESSION_INFO_1A>();
@@ -2019,6 +2410,261 @@ mod tests {
 
             assert_eq!(WTSQueryUserToken(42, &mut tok), FALSE);
             assert_eq!(last_error(), ERROR_NO_TOKEN);
+        }
+    }
+
+    #[test]
+    fn set_session_information_w_and_a_roundtrip() {
+        for (name, expected) in [
+            ("WTSSetSessionInformationW", WTSSetSessionInformationW as *const ()),
+            ("WTSSetSessionInformationA", WTSSetSessionInformationA as *const ()),
+        ] {
+            let ptr = crate::lookup("wtsapi32.dll", name).expect(name);
+            assert_eq!(ptr, expected, "{name}");
+            assert!(!crate::is_wine_stub(ptr), "{name} must not be wine stub");
+        }
+
+        unsafe {
+            // Negative checks: null buffer, zero length, unknown session, invalid/remote server, read-only class
+            assert_eq!(
+                WTSSetSessionInformationW(
+                    WTS_CURRENT_SERVER_HANDLE,
+                    WTS_CURRENT_SESSION,
+                    WTS_INITIAL_PROGRAM,
+                    std::ptr::null_mut(),
+                    4,
+                ),
+                FALSE
+            );
+            assert_eq!(last_error(), ERROR_INVALID_USER_BUFFER);
+
+            let prog_w = to_wide_z("C:\\App\\launcher.exe");
+            assert_eq!(
+                WTSSetSessionInformationW(
+                    WTS_CURRENT_SERVER_HANDLE,
+                    WTS_CURRENT_SESSION,
+                    WTS_INITIAL_PROGRAM,
+                    prog_w.as_ptr() as LPWSTR,
+                    0,
+                ),
+                FALSE
+            );
+            assert_eq!(last_error(), ERROR_INVALID_PARAMETER);
+
+            assert_eq!(
+                WTSSetSessionInformationW(
+                    WTS_CURRENT_SERVER_HANDLE,
+                    9999,
+                    WTS_INITIAL_PROGRAM,
+                    prog_w.as_ptr() as LPWSTR,
+                    (prog_w.len() * 2) as u32,
+                ),
+                FALSE
+            );
+            assert_eq!(last_error(), ERROR_CTX_WINSTATION_NOT_FOUND);
+
+            let mut dummy_sid = 1u32;
+            assert_eq!(
+                WTSSetSessionInformationW(
+                    WTS_CURRENT_SERVER_HANDLE,
+                    WTS_CURRENT_SESSION,
+                    WTS_SESSION_ID,
+                    (&mut dummy_sid as *mut u32).cast(),
+                    4,
+                ),
+                FALSE
+            );
+            assert_eq!(last_error(), ERROR_NOT_SUPPORTED);
+
+            let h_remote = WTSOpenServerA(c"remote-set.invalid".as_ptr() as LPSTR);
+            assert!(!h_remote.is_null());
+            assert_eq!(
+                WTSSetSessionInformationW(
+                    h_remote,
+                    WTS_CURRENT_SESSION,
+                    WTS_INITIAL_PROGRAM,
+                    prog_w.as_ptr() as LPWSTR,
+                    (prog_w.len() * 2) as u32,
+                ),
+                FALSE
+            );
+            assert_eq!(last_error(), RPC_S_SERVER_UNAVAILABLE);
+            WTSCloseServer(h_remote);
+
+            // Set InitialProgram via W (unaligned buffer) and read back via W and A.
+            let mut odd_prog = vec![0xA5u8; prog_w.len() * 2 + 2];
+            std::ptr::copy_nonoverlapping(
+                prog_w.as_ptr() as *const u8,
+                odd_prog.as_mut_ptr().add(1),
+                prog_w.len() * 2,
+            );
+            assert_eq!(
+                WTSSetSessionInformationW(
+                    WTS_CURRENT_SERVER_HANDLE,
+                    WTS_CURRENT_SESSION,
+                    WTS_INITIAL_PROGRAM,
+                    odd_prog.as_mut_ptr().add(1).cast(),
+                    (prog_w.len() * 2) as u32,
+                ),
+                TRUE
+            );
+
+            let mut buf_w: LPWSTR = std::ptr::null_mut();
+            let mut bytes = 0u32;
+            assert_eq!(
+                WTSQuerySessionInformationW(
+                    WTS_CURRENT_SERVER_HANDLE,
+                    WTS_CURRENT_SESSION,
+                    WTS_INITIAL_PROGRAM,
+                    &mut buf_w,
+                    &mut bytes,
+                ),
+                TRUE
+            );
+            assert_eq!(from_wide(buf_w), "C:\\App\\launcher.exe");
+            WTSFreeMemory(buf_w as LPVOID);
+
+            let mut buf_a: LPSTR = std::ptr::null_mut();
+            assert_eq!(
+                WTSQuerySessionInformationA(
+                    WTS_CURRENT_SERVER_HANDLE,
+                    WTS_CURRENT_SESSION,
+                    WTS_INITIAL_PROGRAM,
+                    &mut buf_a,
+                    &mut bytes,
+                ),
+                TRUE
+            );
+            assert_eq!(from_ansi(buf_a), "C:\\App\\launcher.exe");
+            WTSFreeMemory(buf_a as LPVOID);
+
+            // Set WorkingDirectory via A and read back via W.
+            let wd_a = b"C:\\WorkDir\0";
+            assert_eq!(
+                WTSSetSessionInformationA(
+                    WTS_CURRENT_SERVER_HANDLE,
+                    WTS_CURRENT_SESSION,
+                    WTS_WORKING_DIRECTORY,
+                    wd_a.as_ptr() as LPSTR,
+                    wd_a.len() as u32,
+                ),
+                TRUE
+            );
+            assert_eq!(
+                WTSQuerySessionInformationW(
+                    WTS_CURRENT_SERVER_HANDLE,
+                    WTS_CURRENT_SESSION,
+                    WTS_WORKING_DIRECTORY,
+                    &mut buf_w,
+                    &mut bytes,
+                ),
+                TRUE
+            );
+            assert_eq!(from_wide(buf_w), "C:\\WorkDir");
+            WTSFreeMemory(buf_w as LPVOID);
+
+            // Set WTSClientDisplay (unaligned) and read back.
+            let disp = WTS_CLIENT_DISPLAY {
+                HorizontalResolution: 1920,
+                VerticalResolution: 1080,
+                ColorDepth: 32,
+            };
+            let mut odd_disp = [0u8; 16];
+            std::ptr::write_unaligned(odd_disp.as_mut_ptr().add(1).cast(), disp);
+            assert_eq!(
+                WTSSetSessionInformationA(
+                    WTS_CURRENT_SERVER_HANDLE,
+                    WTS_CURRENT_SESSION,
+                    WTS_CLIENT_DISPLAY,
+                    odd_disp.as_mut_ptr().add(1),
+                    std::mem::size_of::<WTS_CLIENT_DISPLAY>() as u32,
+                ),
+                TRUE
+            );
+            assert_eq!(
+                WTSQuerySessionInformationW(
+                    WTS_CURRENT_SERVER_HANDLE,
+                    WTS_CURRENT_SESSION,
+                    WTS_CLIENT_DISPLAY,
+                    &mut buf_w,
+                    &mut bytes,
+                ),
+                TRUE
+            );
+            assert_eq!(bytes as usize, std::mem::size_of::<WTS_CLIENT_DISPLAY>());
+            let got_disp = std::ptr::read_unaligned(buf_w as *const WTS_CLIENT_DISPLAY);
+            assert_eq!(got_disp.HorizontalResolution, 1920);
+            assert_eq!(got_disp.VerticalResolution, 1080);
+            assert_eq!(got_disp.ColorDepth, 32);
+            WTSFreeMemory(buf_w as LPVOID);
+
+            // Set WTSConfigInfo via W and query via A & W.
+            let mut cfg_w: WTSCONFIGINFOW = std::mem::zeroed();
+            cfg_w.version = 1;
+            cfg_w.fConnectClientDrivesAtLogon = 1;
+            cfg_w.ShadowSettings = 2;
+            cfg_w.ApplicationName = copy_wide_fixed("StudioApp");
+            cfg_w.WorkDirectory = copy_wide_fixed("C:\\Studio");
+            cfg_w.InitialProgram = copy_wide_fixed("C:\\Studio\\app.exe");
+            assert_eq!(
+                WTSSetSessionInformationW(
+                    WTS_CURRENT_SERVER_HANDLE,
+                    WTS_CURRENT_SESSION,
+                    WTS_CONFIG_INFO,
+                    (&mut cfg_w as *mut WTSCONFIGINFOW).cast(),
+                    std::mem::size_of::<WTSCONFIGINFOW>() as u32,
+                ),
+                TRUE
+            );
+            assert_eq!(
+                WTSQuerySessionInformationA(
+                    WTS_CURRENT_SERVER_HANDLE,
+                    WTS_CURRENT_SESSION,
+                    WTS_CONFIG_INFO,
+                    &mut buf_a,
+                    &mut bytes,
+                ),
+                TRUE
+            );
+            assert_eq!(bytes as usize, std::mem::size_of::<WTSCONFIGINFOA>());
+            let got_cfg_a = std::ptr::read_unaligned(buf_a as *const WTSCONFIGINFOA);
+            assert_eq!(got_cfg_a.version, 1);
+            assert_eq!(got_cfg_a.fConnectClientDrivesAtLogon, 1);
+            assert_eq!(got_cfg_a.ShadowSettings, 2);
+            assert_eq!(decode_ansi_slice(&got_cfg_a.ApplicationName), "StudioApp");
+            assert_eq!(decode_ansi_slice(&got_cfg_a.WorkDirectory), "C:\\Studio");
+            assert_eq!(decode_ansi_slice(&got_cfg_a.InitialProgram), "C:\\Studio\\app.exe");
+            WTSFreeMemory(buf_a as LPVOID);
+
+            // Reset session props to empty defaults so other tests observe clean initial state.
+            let empty_w = [0u16; 1];
+            for cls in [WTS_INITIAL_PROGRAM, WTS_APPLICATION_NAME, WTS_WORKING_DIRECTORY] {
+                assert_eq!(
+                    WTSSetSessionInformationW(
+                        WTS_CURRENT_SERVER_HANDLE,
+                        WTS_CURRENT_SESSION,
+                        cls,
+                        empty_w.as_ptr() as LPWSTR,
+                        2,
+                    ),
+                    TRUE
+                );
+            }
+            let zero_disp = WTS_CLIENT_DISPLAY {
+                HorizontalResolution: 0,
+                VerticalResolution: 0,
+                ColorDepth: 0,
+            };
+            assert_eq!(
+                WTSSetSessionInformationW(
+                    WTS_CURRENT_SERVER_HANDLE,
+                    WTS_CURRENT_SESSION,
+                    WTS_CLIENT_DISPLAY,
+                    (&zero_disp as *const WTS_CLIENT_DISPLAY).cast_mut().cast(),
+                    std::mem::size_of::<WTS_CLIENT_DISPLAY>() as u32,
+                ),
+                TRUE
+            );
         }
     }
 }

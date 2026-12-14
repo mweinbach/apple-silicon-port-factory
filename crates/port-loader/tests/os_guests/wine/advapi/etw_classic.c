@@ -42,6 +42,8 @@ static void WINAPI consume_legacy(PEVENT_TRACE e) {
     if (!memcmp(&e->Header.Guid, &child, sizeof(GUID)) && e->Header.Class.Type == 7 &&
         e->Header.Class.Version == 0x1234 && e->MofLength == 3 && !memcmp(e->MofData, "abc", 3))
         legacy |= 1;
+    if (e->Header.Class.Type == 8 && e->MofLength == 3 && !memcmp(e->MofData, "nt!", 3))
+        legacy |= 8;
     if (!memcmp(&e->Header.Guid, &parent, sizeof(GUID)) && e->MofLength == 6 &&
         !memcmp(e->MofData, "onetwo", 6))
         legacy |= 2;
@@ -55,6 +57,9 @@ static void WINAPI consume_record(PEVENT_RECORD e) {
         e->EventHeader.EventDescriptor.Opcode == 7 && e->EventHeader.EventDescriptor.Version == 0x34 &&
         e->UserDataLength == 3 && !memcmp(e->UserData, "abc", 3))
         modern |= 1;
+    if (e->EventHeader.EventDescriptor.Opcode == 8 && e->UserDataLength == 3 &&
+        !memcmp(e->UserData, "nt!", 3))
+        modern |= 8;
     if (!memcmp(&e->EventHeader.ProviderId, &parent, sizeof(GUID)) && e->UserDataLength == 6 &&
         !memcmp(e->UserData, "onetwo", 6))
         modern |= 2;
@@ -88,6 +93,8 @@ int main(void) {
     LOAD(nt, EtwGetTraceEnableFlags, nt_flags);
     LOAD(nt, EtwGetTraceEnableLevel, nt_level);
     BIND(nt, EtwLogTraceEvent, TraceEvent, nt_send);
+    LONG (WINAPI *native_send)(HANDLE, ULONG, ULONG, void *);
+    LOAD(nt, NtTraceEvent, native_send);
     BIND(nt, EtwRegisterTraceGuidsA, RegisterTraceGuidsA, nt_register_a);
     BIND(nt, EtwRegisterTraceGuidsW, RegisterTraceGuidsW, nt_register_w);
     BIND(nt, EtwUnregisterTraceGuids, UnregisterTraceGuids, release);
@@ -139,6 +146,12 @@ int main(void) {
     CHECK(pTraceEvent(destination, &first.header) == ERROR_INVALID_FLAG_NUMBER);
     first.header.Flags = WNODE_FLAG_TRACED_GUID;
     CHECK(!pTraceEvent(destination, &first.header));
+    first.header.Class.Type = 8;
+    memcpy(first.payload, "nt!", 3);
+    HANDLE logger = (HANDLE)(uintptr_t)destination;
+    CHECK(native_send(logger, 0x100, first.header.Size - 1, &first) < 0);
+    CHECK(native_send(logger, 0x300, first.header.Size, &first) < 0);
+    CHECK(!native_send(logger, 0x100, first.header.Size, &first));
     memset(first.payload, 0, 3);
     struct {
         EVENT_TRACE_HEADER header;
@@ -166,9 +179,10 @@ int main(void) {
     CHECK(!pTraceEventInstance(destination, &linked, &a, &b));
     CHECK(!pStopTraceA(session, NULL, props) && callbacks == 7);
     CHECK(pTraceEvent(destination, &first.header) == ERROR_INVALID_HANDLE);
+    CHECK(native_send(logger, 0x100, first.header.Size, &first) == (LONG)0xc0000008);
     CHECK(!release(reg));
-    CHECK(!pProcessTrace(&local, 1, NULL, NULL) && legacy == 7);
-    CHECK(!pProcessTrace(&reader, 1, NULL, NULL) && modern == 7);
+    CHECK(!pProcessTrace(&local, 1, NULL, NULL) && legacy == 15);
+    CHECK(!pProcessTrace(&reader, 1, NULL, NULL) && modern == 15);
     CHECK(!pCloseTrace(local) && !pCloseTrace(reader));
     puts("PASS etw_classic");
     return 0;

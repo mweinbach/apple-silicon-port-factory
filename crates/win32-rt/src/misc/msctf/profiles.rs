@@ -1981,6 +1981,10 @@ const _: () =
 // IMM32's toolbar operations must observe the same flags as ITfLangBarMgr.
 static FLOATING: AtomicU32 = AtomicU32::new(8); // TF_SFT_HIDDEN
 
+pub(super) fn floating_flags() -> u32 {
+    FLOATING.load(Ordering::Acquire)
+}
+
 pub(crate) fn hide_language_bar() -> u32 {
     let previous = FLOATING.fetch_update(Ordering::AcqRel, Ordering::Acquire, |flags| {
         (flags & 0x800 == 0).then_some(8)

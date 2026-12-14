@@ -17,7 +17,7 @@ use std::ptr::{null, null_mut};
 use std::sync::{Arc, Mutex, OnceLock};
 
 mod rot;
-pub(in crate::misc) use rot::uninitialize;
+pub(in crate::misc) use rot::{detach_table, uninitialize};
 pub use rot::{DestroyRunningObjectTable, GetRunningObjectTable};
 
 type Interface = *mut c_void;

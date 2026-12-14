@@ -20,8 +20,33 @@ use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
-pub static EXTRA_EXPORTS: &[crate::Export] = &[];
-pub static ORDINALS: &[(u16, &str)] = &[];
+mod retail;
+
+#[rustfmt::skip]
+pub static EXTRA_EXPORTS: &[crate::Export] = &[
+    crate::Export { name: "#1", ptr: crate::Ptr(retail::StgOpenAsyncDocfileOnIFillLockBytes as *const ()) },
+    crate::Export { name: "#2", ptr: crate::Ptr(retail::StgGetIFillLockBytesOnILockBytes as *const ()) },
+    crate::Export { name: "#3", ptr: crate::Ptr(retail::StgGetIFillLockBytesOnFile as *const ()) },
+    crate::Export { name: "#4", ptr: crate::Ptr(retail::StgConvertVariantToProperty as *const ()) },
+    crate::Export { name: "#5", ptr: crate::Ptr(retail::StgConvertPropertyToVariant as *const ()) },
+    crate::Export { name: "#6", ptr: crate::Ptr(retail::StgPropertyLengthAsVariant as *const ()) },
+    crate::Export { name: "#7", ptr: crate::Ptr(retail::StgOpenStorageOnHandle as *const ()) },
+    crate::Export { name: "#8", ptr: crate::Ptr(retail::StgPropVariantChangeType as *const ()) },
+    crate::Export { name: "#11", ptr: crate::Ptr(retail::DfGetClass as *const ()) },
+    crate::Export { name: "#12", ptr: crate::Ptr(retail::GetDocumentBitStg as *const ()) },
+];
+pub static ORDINALS: &[(u16, &str)] = &[
+    (1, "#1"),
+    (2, "#2"),
+    (3, "#3"),
+    (4, "#4"),
+    (5, "#5"),
+    (6, "#6"),
+    (7, "#7"),
+    (8, "#8"),
+    (11, "#11"),
+    (12, "#12"),
+];
 
 // ---------------------------------------------------------------------------
 // Constants & IIDs

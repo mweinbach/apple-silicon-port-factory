@@ -12,6 +12,10 @@ use std::mem::size_of;
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[];
 
+mod retail;
+pub use retail::{Tbsi_Create_Attestation_From_Log, Tbsi_FilterLog, Tbsi_ShaHash};
+// @exports Tbsi_Create_Attestation_From_Log Tbsi_FilterLog Tbsi_ShaHash
+
 const TBS_E_BAD_PARAMETER: u32 = 0x8028_4002;
 const TBS_E_INVALID_OUTPUT_POINTER: u32 = 0x8028_4003;
 const TBS_E_INVALID_CONTEXT: u32 = 0x8028_4004;

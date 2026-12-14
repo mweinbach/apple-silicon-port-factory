@@ -262,6 +262,7 @@ fn usage() -> ! {
            --pe PATH               direct path to any Windows x86-64 .exe or .dll file\n\
            --drive-c DIR           custom Windows C:\\ prefix directory (default: $TRANSLATOR_HOME / $AW2_DRIVE_C)\n\
            --mount WIN=HOST        mount a Windows drive or folder to a host directory (repeatable, or $PORT_MOUNTS / $AW2_MOUNTS)\n\
+                                   use removable:R:\\=HOST for a removable guest drive\n\
            --upscaler MODE         MetalFX upscaler mode: temporal (default), spatial (no temporal AA), or off (bilinear / 1:1 blit; $PORT_UPSCALER)\n\
            --knobs                 list all registered runtime knobs with effective values and provenance, then exit\n\
            --prewarm-aot           offline-precompile relocatable ARM64 .aot block caches for all mapped PEs and exit\n\

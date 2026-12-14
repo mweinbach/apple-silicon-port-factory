@@ -438,7 +438,53 @@ pub(super) unsafe fn create_stream_descriptor(
         stream_id: dw_stream_identifier,
         handler: handler as usize,
     });
-    std::ptr::write_unaligned(pp_descriptor, Box::into_raw(obj) as *mut c_void);
+    std::ptr::write_unaligned(pp_descriptor, super::attributes::publish_attribute(obj, stream_desc_vtable()));
+    S_OK
+}
+
+pub(super) unsafe fn protect_stream_descriptor_media_types(
+    sd: *mut c_void,
+    major: &Guid,
+    subtype: &Guid,
+) -> HRESULT {
+    use super::attributes::{media_type_vtable, pin_attribute, wrap_media_type};
+    let Some(descriptor) = pin_attribute(sd, stream_desc_vtable()) else {
+        return E_INVALIDARG;
+    };
+    let handler = (*descriptor.as_ptr().cast::<StreamDescriptorObj>()).handler;
+    let Some(h) = mth_ref(handler) else { return E_INVALIDARG };
+    // Pin only native media types. No foreign AddRef/Release under state.
+    let mut snapshot = Vec::new();
+    {
+        let st = h.state.lock().unwrap_or_else(|e| e.into_inner());
+        for &p in &st.media_types {
+            let Some(mt) = pin_attribute(p as *mut c_void, media_type_vtable()) else {
+                return E_INVALIDARG;
+            };
+            snapshot.push(mt);
+        }
+    }
+    let mut replacements = Vec::with_capacity(snapshot.len());
+    for mt in &snapshot {
+        let mut out = std::ptr::null_mut();
+        let hr = wrap_media_type(mt.as_ptr(), major, subtype, &mut out);
+        if hr < 0 {
+            return hr;
+        }
+        let Some(wrapper) = crate::com::ComPtr::from_raw(out) else { return E_POINTER };
+        replacements.push(wrapper);
+    }
+    let old = {
+        let mut st = h.state.lock().unwrap_or_else(|e| e.into_inner());
+        if !st.media_types.iter().copied().eq(snapshot.iter().map(|mt| mt.as_ptr() as usize)) {
+            return crate::types::E_FAIL;
+        }
+        let new = replacements.into_iter().map(|p| p.into_raw() as usize).collect();
+        std::mem::replace(&mut st.media_types, new)
+    };
+    for p in old {
+        com_call_release(p as *mut c_void);
+    }
     S_OK
 }
 

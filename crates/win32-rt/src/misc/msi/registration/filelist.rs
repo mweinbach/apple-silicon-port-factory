@@ -103,6 +103,14 @@ pub(in crate::misc::msi) fn valid_cache_path(name: &str) -> bool {
 }
 
 pub(super) fn package_bytes(filename: &str, budget: &mut usize, error: u32) -> Result<Vec<u8>, u32> {
+    let _pin = install137::ContextPin::acquire(false)?;
+    let mapped;
+    let filename = if install137::is_offline_active() {
+        mapped = install137::remap_installer_path(filename).ok_or(error)?;
+        mapped.as_str()
+    } else {
+        filename
+    };
     // Reject escaped paths before VFS case lookup can follow a link.
     if !valid_cache_path(filename) || !feature::installed_path_exists(filename) {
         return Err(error);

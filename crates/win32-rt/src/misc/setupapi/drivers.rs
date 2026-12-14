@@ -1,5 +1,6 @@
-//! In-memory class and compatible driver lists over guest INF metadata. These
-//! APIs enumerate and select candidates. They never install or load a driver.
+//! In-memory class and compatible driver lists over guest INF metadata, plus
+//! guest-local device installation for registered synthetic guest devnodes.
+//! Host hardware is never modified and no external process is ever launched.
 //! Adapted from Wine 12.0-rc2 dlls/setupapi/devinst.c, tests/devinst.c and
 //! include/setupapi.h, Copyright (C) 2000 Andreas Mohr for CodeWeavers,
 //! 2006 Christian Gmeiner. LGPL-2.1-or-later.

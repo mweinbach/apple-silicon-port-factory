@@ -16,6 +16,25 @@ use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 
 const ERROR_FILENAME_EXCED_RANGE: u32 = 206;
+mod retail;
+mod ico98;
+mod shlink124;
+mod exec140;
+pub(super) use exec140::validate_guest_exe_candidate;
+pub use exec140::{RealShellExecuteA, RealShellExecuteExA, RealShellExecuteExW, RealShellExecuteW};
+// @exports RealShellExecuteA RealShellExecuteExA RealShellExecuteExW RealShellExecuteW
+pub(super) use shlink124::is_class as is_shell_link_class;
+pub use shlink124::{ILGetPseudoNameW, Link_AddExtraDataSection, Link_ReadExtraDataSection, Link_RemoveExtraDataSection};
+// @exports ILGetPseudoNameW Link_AddExtraDataSection Link_ReadExtraDataSection Link_RemoveExtraDataSection
+pub use ico98::*;
+// @exports ExtractIconResInfoA ExtractIconResInfoW InternalExtractIconListA InternalExtractIconListW SHGetFileIcon
+mod she98;
+pub use she98::*;
+// @exports RealDriveTypeFlags SheConvertPathW SheFullPathA SheFullPathW SheGetCurDrive
+// @exports SheGetDirExW SheGetPathOffsetW SheShortenPathA SheShortenPathW
+pub use retail::*;
+// @exports DragQueryFileAorW DragQueryInfo SheSetCurDrive Printers_AddPrinterPropPages
+// @exports PrintersGetCommand_RunDLL PrintersGetCommand_RunDLLA PrintersGetCommand_RunDLLW
 
 // SHELL32.704 accepts the exact braced GUID grammar. CLSIDFromString
 // would also consult the class registry for non-GUID input.
@@ -35,6 +54,7 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
     crate::Export { name: "#60", ptr: crate::Ptr(wine_prompts::ExitWindowsDialog as *const ()) },
     crate::Export { name: "#61", ptr: crate::Ptr(wine_prompts::RunFileDlgAW as *const ()) },
     crate::Export { name: "#65", ptr: crate::Ptr(wine_legacy::InvalidateDriveType as *const ()) },
+    crate::Export { name: "#69", ptr: crate::Ptr(retail::SHGetNetResource as *const ()) },
     crate::Export { name: "#70", ptr: crate::Ptr(wine_com::SHCreateDefClassObject as *const ()) },
     crate::Export { name: "#78", ptr: crate::Ptr(ole_text::copy_n as *const ()) },
     crate::Export { name: "#79", ptr: crate::Ptr(ole_text::copy_n as *const ()) },
@@ -260,12 +280,14 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (66, "IsNetDrive"),
     (67, "Shell_MergeMenus"),
     (68, "SHGetSetSettings"),
+    (69, "#69"),
     (70, "#70"),
     (71, "Shell_GetImageLists"),
     (72, "Shell_GetCachedImageIndex"),
     (73, "SHShellFolderView_Message"),
     (74, "SHCreateStdEnumFmtEtc"),
     (75, "PathYetAnotherMakeUniqueName"),
+    (76, "DragQueryInfo"),
     (77, "SHMapPIDLToSystemImageListIndex"),
     (78, "#78"),
     (79, "#79"),
@@ -364,6 +386,7 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (183, "ShellMessageBoxA"),
     (184, "#184"),
     (186, "#186"),
+    (187, "ILGetPseudoNameW"),
     (188, "#188"),
     (189, "ILCreateFromPathA"),
     (190, "ILCreateFromPathW"),
@@ -374,14 +397,19 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (195, "SHFree"),
     (196, "SHAlloc"),
     (198, "#198"),
+    (199, "SHGetFileIcon"),
     (200, "SHLocalAlloc"),
     (201, "SHLocalFree"),
     (202, "SHLocalReAlloc"),
     (203, "AddCommasW"),
     (204, "ShortSizeFormatW"),
     (205, "Printer_LoadIconsW"),
+    (206, "Link_AddExtraDataSection"),
+    (207, "Link_ReadExtraDataSection"),
+    (208, "Link_RemoveExtraDataSection"),
     (209, "Int64ToString"),
     (210, "LargeIntegerToString"),
+    (212, "Printers_AddPrinterPropPages"),
     (213, "Printers_RegisterWindowW"),
     (214, "Printers_UnregisterWindow"),
     (215, "#215"),
@@ -406,11 +434,14 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (522, "#522"),
     (523, "#523"),
     (524, "RealDriveType"),
+    (525, "RealDriveTypeFlags"),
     (526, "SHFlushSFCache"),
     (640, "#640"),
     (641, "#641"),
+    (643, "SHChangeNotifyReceive"),
     (644, "SHChangeNotification_Lock"),
     (645, "SHChangeNotification_Unlock"),
+    (646, "SHChangeRegistrationReceive"),
     (650, "PathIsSameRoot"),
     (651, "#651"),
     (652, "#652"),
@@ -1176,6 +1207,7 @@ pub use wine_com::{
 // @exports SHGetDataFromIDListW SHGetDesktopFolder SHGetRealIDL SHShellFolderView_Message
 
 mod wine_icons;
+pub(super) use wine_icons::SHMapIDListToImageListIndexAsync;
 pub(crate) use wine_icons::{builtin_icon_index, extract_builtin_icons};
 pub use wine_icons::{
     DuplicateIcon, ExtractAssociatedIconA, ExtractAssociatedIconExA, ExtractAssociatedIconExW,
@@ -1699,6 +1731,10 @@ pub unsafe extern "win64" fn SHCreateDirectoryExA(_hwnd: HWND, path: LPCSTR, _se
 }
 
 mod notify;
+mod shell196;
+pub use shell196::{SHChangeNotifyReceive, SHChangeRegistrationReceive};
+// @exports SHChangeNotifyReceive SHChangeRegistrationReceive
+pub(crate) use notify::deregister_window;
 pub use notify::SHChangeNotifySuspendResume;
 // @exports SHChangeNotifySuspendResume
 pub use notify::{
@@ -4566,6 +4602,11 @@ fn decode_pidl_bytes_to_path(bytes: &[u8]) -> Option<String> {
                     }
                 }
             }
+            0x21 if cb == 0x29 && base.is_none() && parts.is_empty() => {
+                let guid = crate::com::Guid::from_bytes(item[0x19..].try_into().ok()?);
+                let root = format!(r"\\?\Volume{}\", guid.to_string_braced_opt()?);
+                base = Some(crate::kernel32::file::drive_for_volume(&root)?);
+            }
             0x23 | 0x25 | 0x29 | 0x2E | PT_DRIVE1 => {
                 let raw = &item[3..];
                 let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
@@ -6241,6 +6282,9 @@ pub(crate) unsafe fn create_instance(
     outer: *mut c_void,
     out: *mut *mut c_void,
 ) -> Option<HRESULT> {
+    if let Some(hr) = shlink124::create_instance(clsid, iid, outer, out) {
+        return Some(hr);
+    }
     if *clsid != crate::com::CLSID_ShellItem {
         if let Some(hr) = super::shlwapi::assoc::create_instance(clsid, iid, outer, out) {
             return Some(hr);

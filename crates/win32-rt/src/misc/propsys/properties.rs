@@ -160,6 +160,7 @@ fn column_label(desc: &SystemPropDesc) -> Option<&str> {
     }
     Some(match desc.canonical_name.as_ref() {
         "System.ItemNameDisplay" => "Name",
+        "System.ItemTypeText" => "Type",
         "System.Size" => "Size",
         "System.FileAttributes" => "Attributes",
         "System.DateModified" => "Date modified",
@@ -567,7 +568,7 @@ mod tests {
                 (0, SYSTEM_PROPERTIES.len()),
                 (1, SYSTEM_PROPERTIES.len()),
                 (2, 0),
-                (3, 35),
+                (3, 36), // Includes the viewable System.ItemTypeText column.
                 (4, 0),
                 (5, 0),
                 (6, 31),

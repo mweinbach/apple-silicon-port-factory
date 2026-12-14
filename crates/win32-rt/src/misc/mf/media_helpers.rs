@@ -224,7 +224,12 @@ pub(super) unsafe fn segment_offset(value: *const u8) -> Option<(u32, i64)> {
         return None;
     }
     let object = value.add(8).cast::<*const ComObj<SegmentOffset>>().read_unaligned();
-    if object.is_null() || std::ptr::addr_of!((*object).vtbl).read_unaligned() != offset_vtable() {
+    if object.is_null()
+        || !crate::kernel32::memory::guest_io_accessible(
+            object as usize, std::mem::size_of::<ComObj<SegmentOffset>>(), false,
+        )
+        || std::ptr::addr_of!((*object).vtbl).read_unaligned() != offset_vtable()
+    {
         return None;
     }
     Some((

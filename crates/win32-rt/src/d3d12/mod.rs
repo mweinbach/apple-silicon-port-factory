@@ -12,11 +12,15 @@
 //! Agility SDK `D3D12SDKVersion` / `D3D12SDKPath` exports on the game exe are
 //! satisfied without loading Microsoft's Windows WDDM `D3D12Core.dll`.
 
+mod behavior256;
+pub use behavior256::GetBehaviorValue;
 pub mod cmdlist;
 pub mod com;
 pub mod cs;
 pub mod descheap;
 pub mod device;
+mod d3d140;
+pub use d3d140::{D3D12CoreCreateLayeredDevice, D3D12CoreGetLayeredDeviceSize, D3D12CoreRegisterLayers};
 mod dsv_trace;
 pub mod fence;
 pub mod heap;
@@ -36,6 +40,10 @@ use vtables::*;
 use crate::types::*;
 
 pub static EXPORTS: &[crate::Export] = exports![
+    GetBehaviorValue,
+    D3D12CoreCreateLayeredDevice,
+    D3D12CoreGetLayeredDeviceSize,
+    D3D12CoreRegisterLayers,
     D3D12CreateDevice,
     D3D12GetDebugInterface,
     D3D12SerializeRootSignature,
@@ -48,8 +56,12 @@ pub static EXPORTS: &[crate::Export] = exports![
 
 /// d3d12.dll ordinals (NRI imports #101 / #102).
 pub static ORDINALS: &[(u16, &str)] = &[
+    (100, "GetBehaviorValue"),
     (101, "D3D12CreateDevice"),
     (102, "D3D12GetDebugInterface"),
+    (104, "D3D12CoreCreateLayeredDevice"),
+    (105, "D3D12CoreGetLayeredDeviceSize"),
+    (106, "D3D12CoreRegisterLayers"),
     (107, "D3D12CreateRootSignatureDeserializer"),
     (108, "D3D12CreateVersionedRootSignatureDeserializer"),
     (110, "D3D12EnableExperimentalFeatures"),

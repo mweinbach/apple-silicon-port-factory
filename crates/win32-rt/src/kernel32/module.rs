@@ -910,6 +910,7 @@ pub unsafe fn data_dir(base: usize, idx: usize) -> Option<(u32, u32)> {
 // ---------------------------------------------------------------------------
 
 mod mui;
+pub(crate) use mui::{alternate_path, matching_satellite};
 mod update;
 // @exports BeginUpdateResourceA BeginUpdateResourceW UpdateResourceA UpdateResourceW
 // @exports EndUpdateResourceA EndUpdateResourceW

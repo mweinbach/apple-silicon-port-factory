@@ -126,6 +126,10 @@ pub(in crate::misc::uxtheme) fn system_font(theme: usize, id: i32) -> Option<[u8
     class(theme).ok()?.system_font(id)
 }
 
+pub(in crate::misc::uxtheme) fn system_font_96(theme: usize, id: i32) -> Option<[u8; 92]> {
+    class(theme).ok()?.style.metrics.get(&id)?.font(96)
+}
+
 fn typed<T>(
     theme: usize,
     part: i32,

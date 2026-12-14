@@ -46,6 +46,25 @@ int main(void) {
     IMPORT(EvtOpenEventMetadataEnum);
     IMPORT(EvtNextEventMetadata);
     IMPORT(EvtGetEventMetadataProperty);
+    IMPORT(EvtExportLog);
+    IMPORT(EvtArchiveExportedLog);
+
+    WCHAR temp[MAX_PATH], log[MAX_PATH];
+    DWORD n = GetTempPathW(MAX_PATH, temp);
+    CHECK(n && n < MAX_PATH && GetTempFileNameW(temp, L"evt", 0, log));
+    CHECK(DeleteFileW(log));
+    CHECK(pEvtExportLog(NULL, L"System", L"*", log, EvtExportLogChannelPath));
+    CHECK(!pEvtArchiveExportedLog(NULL, log, 0, 1) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(pEvtArchiveExportedLog(NULL, log, 0x409, 0));
+    CHECK(pEvtArchiveExportedLog(NULL, log, 0, 0));
+    HANDLE stream = CreateFileW(log, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(stream != INVALID_HANDLE_VALUE);
+    char content[4096] = {0};
+    CHECK(ReadFile(stream, content, sizeof(content) - 1, &n, NULL) && n && CloseHandle(stream));
+    CHECK(strstr(content, "<Message>The Event log service was started.</Message>"));
+    CHECK(strstr(content, "<Level>Information</Level>"));
+    CHECK(DeleteFileW(log));
+    CHECK(!pEvtArchiveExportedLog(NULL, log, 0x409, 0));
 
     // 1. Direct query + EvtGetQueryInfo + EvtGetEventInfo on seeded System event 6005.
     EVT_HANDLE dq = pEvtQuery(NULL, L"System", NULL, EvtQueryChannelPath);

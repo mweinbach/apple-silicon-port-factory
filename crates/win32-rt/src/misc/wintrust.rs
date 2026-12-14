@@ -17,6 +17,11 @@ use super::bcrypt::{Digest, RsaPublicKey};
 use std::collections::HashMap;
 use std::ffi::c_void;
 mod state;
+mod retail;
+// @exports CryptSIPGetInfo CryptSIPGetRegWorkingFlags MsCatConstructHashTag MsCatFreeHashTag
+// @exports TrustDecode TrustFindIssuerCertificate TrustFreeDecode TrustOpenStores
+// @exports WTHelperCheckCertUsage WTHelperGetAgencyInfo WTHelperIsInRootStore WTHelperOpenKnownStores
+pub use retail::*;
 
 // WinTrust supplies the file-format provider for Crypt32's SIP query.
 pub use super::crypt32::CryptSIPGetSignedDataMsg;

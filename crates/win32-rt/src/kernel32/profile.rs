@@ -857,9 +857,69 @@ pub unsafe extern "win64" fn GetPrivateProfileStructW(
     get_struct(section, entry, data, len, filename)
 }
 
+/// Historical winbasep.h and dllini.c. The count includes one list terminator
+/// even if no triples fit, in which case the buffer is not touched.
+pub unsafe extern "win64" fn QueryWin31IniFilesMappedToRegistry(
+    flags: DWORD, buffer: LPWSTR, capacity: DWORD, used: *mut DWORD,
+) -> BOOL {
+    use super::guest;
+    if !guest::writable(used, 4) {
+        return guest::fail(err::ERROR_NOACCESS);
+    }
+    let mut units = crate::advapi32::win31_ini_mappings(flags, capacity as usize);
+    let count = units.len() as u32 + 1;
+    if !units.is_empty() {
+        units.push(0);
+        let bytes = std::slice::from_raw_parts(units.as_ptr().cast::<u8>(), units.len() * 2);
+        if let Err(code) = guest::write(buffer, bytes) {
+            return guest::fail(code);
+        }
+    }
+    match guest::write(used, &count.to_le_bytes()) {
+        Ok(()) => TRUE,
+        Err(code) => guest::fail(code),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ini_import_query_keeps_whole_triples_and_filters_scope() {
+        use crate::advapi32::*;
+        unsafe {
+            let path = strings::to_wide_z(r"Software\Microsoft\Windows NT\CurrentVersion\IniFileMapping\Odd.ini");
+            let mut key = ptr::null_mut();
+            let root = 0x80000002usize as HANDLE;
+            assert_eq!(RegCreateKeyExW(root, path.as_ptr(), 0, ptr::null_mut(), 0, 0xf003f,
+                ptr::null_mut(), &mut key, ptr::null_mut()), 0);
+            for (app, target) in [("Map", "!#usr:Data"), ("Skip", "USR:Other"), ("Bad", "#SYS:\\Bad")] {
+                let data = strings::to_wide_z(target);
+                assert_eq!(RegSetValueExW(key, strings::to_wide_z(app).as_ptr(), 0, 1,
+                    data.as_ptr().cast(), (data.len() * 2) as u32), 0);
+            }
+            let expected: Vec<u16> = "Odd.ini\0Map\0\0\0".encode_utf16().collect();
+            let mut bytes = [0xabu8; 64];
+            let out = bytes.as_mut_ptr().add(1).cast();
+            let mut used = 0;
+            let cap = expected.len() as u32;
+            for (flags, size) in [(1, 30), (2, cap), (0, 30)] {
+                assert_eq!(QueryWin31IniFilesMappedToRegistry(flags, out, size, &mut used), TRUE);
+                assert_eq!(used, 1);
+                assert_eq!(bytes, [0xab; 64]);
+            }
+            assert_eq!(QueryWin31IniFilesMappedToRegistry(2, out, cap + 1, &mut used), TRUE);
+            assert_eq!(used, cap);
+            assert_eq!(bytes[0], 0xab);
+            assert_eq!(bytes[1 + expected.len() * 2], 0xab);
+            for (i, unit) in expected.into_iter().enumerate() {
+                assert_eq!(out.add(i).read_unaligned(), unit);
+            }
+            assert_eq!(RegCloseKey(key), 0);
+            assert_eq!(RegDeleteTreeW(root, path.as_ptr()), 0);
+        }
+    }
 
     #[test]
     fn snapshot_sections_preserve_entries_and_reject_damaged_input() {

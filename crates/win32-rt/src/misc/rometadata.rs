@@ -99,6 +99,7 @@ const TABLE_NAMES: [&str; 45] = [
 struct ParsedScope {
     scope_name: String,
     image: AssemblyImage,
+    root: std::sync::Arc<[u8]>,
 }
 
 impl std::ops::Deref for ParsedScope {
@@ -119,9 +120,16 @@ fn parse_scope_bytes(bytes: &[u8], scope_name: String) -> Result<ParsedScope, HR
     if image.table_counts.iter().all(|&n| n == 0) || image.assemblies.len() > 1 {
         return Err(CLDB_E_FILE_CORRUPT);
     }
-    // The COM reader only returns pointers into the four metadata heaps.
+    // Preserve only the validated metadata directory. Internal imports need
+    // exact table bytes, including rows not exposed by the public interfaces.
+    let root = if bytes.starts_with(b"BSJB") {
+        bytes
+    } else {
+        image.bytes_at_rva(image.cor20.metadata_rva, image.cor20.metadata_size as usize)
+            .ok_or(CLDB_E_FILE_CORRUPT)?
+    }.into();
     image.raw = Vec::new();
-    Ok(ParsedScope { scope_name, image })
+    Ok(ParsedScope { scope_name, image, root })
 }
 
 impl ParsedScope {
@@ -220,6 +228,18 @@ impl RoMetaDataScopeObj {
 
 static LIVE_SCOPES: LazyLock<Mutex<HashSet<usize>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
+
+/// Pin the current root across ReOpenMetaDataWithMemory. The caller holds
+/// a reference to IMetaDataImport. Never dispatch through a foreign vtable.
+pub(super) fn import_root(import: *mut c_void) -> Option<std::sync::Arc<[u8]>> {
+    let base = (import as usize).checked_sub(offset_of!(RoMetaDataScopeObj, import_vtbl))?;
+    let live = LIVE_SCOPES.lock().unwrap_or_else(|e| e.into_inner());
+    if !live.contains(&base) {
+        return None;
+    }
+    let obj = unsafe { &*(base as *const RoMetaDataScopeObj) };
+    Some(obj.data().root.clone())
+}
 
 
 #[inline]

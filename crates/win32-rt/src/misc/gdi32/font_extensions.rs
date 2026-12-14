@@ -998,6 +998,124 @@ mod native {
             Some((gm, draw_glyph_bitmap(path.ptr, gm, mode, out, size)?))
         }
 
+        pub(super) unsafe fn render_wd_glyph(
+            &self,
+            glyph: u16,
+            want_bits: bool,
+            want_path: bool,
+        ) -> Option<RealizedGlyphRender> {
+            if glyph as isize >= CTFontGetGlyphCount(self.0.ptr) {
+                return None;
+            }
+            let (bounds, advance) = self.metrics(&[glyph]);
+            let b = bounds[0];
+            let adv_x = advance[0][0];
+            if !adv_x.is_finite()
+                || !b.x.is_finite()
+                || !b.y.is_finite()
+                || !b.w.is_finite()
+                || !b.h.is_finite()
+            {
+                return None;
+            }
+            let to_fx = |v: f64| -> i32 {
+                (v * 16.0).round().clamp(i32::MIN as f64, i32::MAX as f64) as i32
+            };
+            let advance_fx = to_fx(adv_x);
+            let lsb_fx = to_fx(b.x);
+            let ab_fx = to_fx(b.x + b.w);
+            let ink_top_fx = to_fx(b.y + b.h);
+            let ink_bottom_fx = to_fx(b.y);
+
+            let min_x = b.x.floor() as i32;
+            let max_x = (b.x + b.w).ceil() as i32;
+            let min_y = b.y.floor() as i32;
+            let max_y = (b.y + b.h).ceil() as i32;
+            let width = (max_x - min_x).clamp(0, 4096);
+            let height = (max_y - min_y).clamp(0, 4096);
+            let origin_x = min_x;
+            let origin_y = -max_y;
+            let rcl_ink = [origin_x, origin_y, origin_x + width, origin_y + height];
+            let ptq_d = [i64::from(advance_fx) << 32, 0];
+
+            let mut bits = Vec::new();
+            let mut subpaths = Vec::new();
+
+            if width > 0 && height > 0 && (want_bits || want_path) {
+                let path = Owned::new(CTFontCreatePathForGlyph(self.0.ptr, glyph, null()));
+                if let Some(path) = path.filter(|p| !CGPathIsEmpty(p.ptr)) {
+                    if want_bits {
+                        let w = width as usize;
+                        let h = height as usize;
+                        let gray_pitch = w.div_ceil(4) * 4;
+                        let gray_len = h.checked_mul(gray_pitch)?;
+                        if gray_len <= 16 * 1024 * 1024 {
+                            let mut mask = vec![0u8; gray_len];
+                            let space = CGColorSpaceCreateDeviceGray();
+                            if !space.is_null() {
+                                let ctx = CGBitmapContextCreate(
+                                    mask.as_mut_ptr().cast(),
+                                    w,
+                                    h,
+                                    8,
+                                    gray_pitch,
+                                    space,
+                                    0,
+                                );
+                                CGColorSpaceRelease(space);
+                                if !ctx.is_null() {
+                                    CGContextSetShouldAntialias(ctx, false);
+                                    CGContextSetGrayFillColor(ctx, 1.0, 1.0);
+                                    CGContextTranslateCTM(ctx, -(min_x as f64), -(min_y as f64));
+                                    CGContextAddPath(ctx, path.ptr);
+                                    CGContextFillPath(ctx);
+                                    CGContextRelease(ctx);
+                                    let row_bytes = w.div_ceil(8);
+                                    bits.resize(h * row_bytes, 0);
+                                    for (y, row) in mask.chunks_exact(gray_pitch).enumerate() {
+                                        for (x, &px) in row[..w].iter().enumerate() {
+                                            if px >= 128 {
+                                                bits[y * row_bytes + x / 8] |= 0x80 >> (x % 8);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if want_path {
+                        let mut builder = FixedOutlineBuilder::new();
+                        CGPathApply(
+                            path.ptr,
+                            (&mut builder as *mut FixedOutlineBuilder).cast(),
+                            emit_segment::<FixedOutlineBuilder>,
+                        );
+                        subpaths = builder
+                            .subpaths
+                            .into_iter()
+                            .filter(|sp| sp.len() >= 2)
+                            .collect();
+                    }
+                }
+            }
+
+            Some(RealizedGlyphRender {
+                origin_x,
+                origin_y,
+                width,
+                height,
+                advance_fx,
+                lsb_fx,
+                ab_fx,
+                ink_top_fx,
+                ink_bottom_fx,
+                rcl_ink,
+                ptq_d,
+                bits,
+                subpaths,
+            })
+        }
+
         pub(super) fn names(&self) -> Option<[String; 4]> {
             unsafe {
                 let font = self.0.ptr;
@@ -1476,6 +1594,9 @@ mod native {
                 let Some(data) = Face(font).enum_data(dpi) else {
                     continue;
                 };
+                if (font_enumeration_filter() & FE_FILTER_TRUETYPE != 0) && (data.kind & 4 == 0) {
+                    continue;
+                }
                 if !visit(&data) {
                     return true;
                 }
@@ -3719,6 +3840,7 @@ fn add_resource(bytes: &[u8], flags: u32, path: String, write_time: u64) -> Opti
         });
         let token = NEXT.fetch_add(4, Ordering::Relaxed);
         registrations().lock().unwrap().insert(token, resource);
+        bump_font_table_cookie();
         return Some((token, count));
     }
     #[cfg(not(any(target_os = "macos", target_os = "ios")))]
@@ -3765,6 +3887,7 @@ pub(super) fn remove_memory_font(token: usize) -> BOOL {
     let old = registry.remove(&token);
     drop(registry);
     drop(old);
+    bump_font_table_cookie();
     TRUE
 }
 
@@ -3774,14 +3897,19 @@ fn font_timestamp(metadata: &std::fs::Metadata) -> u64 {
 }
 
 fn read_font_file(path: &str) -> Option<(Vec<u8>, u64)> {
+    read_font_file_bounded(path, u32::MAX as u64 - 1)
+}
+
+fn read_font_file_bounded(path: &str, limit: u64) -> Option<(Vec<u8>, u64)> {
     use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
     let host = crate::path::to_host(path)?;
     if !host.is_file() {
         return None;
     }
-    let file = std::fs::File::open(host).ok()?;
+    let file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(host).ok()?;
     let metadata = file.metadata().ok()?;
-    if !metadata.is_file() || !(12..u32::MAX as u64).contains(&metadata.len()) {
+    if !metadata.is_file() || !(12..=limit).contains(&metadata.len()) {
         return None;
     }
     let mut bytes = Vec::new();
@@ -3791,6 +3919,40 @@ fn read_font_file(path: &str) -> Option<(Vec<u8>, u64)> {
         return None;
     }
     Some((bytes, font_timestamp(&metadata)))
+}
+
+/// Registry discovery borrows an existing public registration, unlike
+/// AddFontResourceW, which always creates another removable reference.
+pub(crate) fn discover_session_font(name: &str) -> bool {
+    use crate::kernel32::sysinfo::{SYSTEM_DIR, WINDOWS_DIR};
+    if name.starts_with(['\\', '/']) || name.contains(['|', '\0']) {
+        return false;
+    }
+    let mut paths = vec![crate::path::absolute(name)];
+    if !name.contains(['\\', '/', ':']) {
+        paths.push(format!(r"{WINDOWS_DIR}\Fonts\{name}"));
+        paths.push(format!(r"{SYSTEM_DIR}\{name}"));
+    }
+    const MAX_BYTES: usize = 256 * 1024 * 1024;
+    // No guest callbacks in this path. Serialize discovery only, never
+    // hold the registration map while reading files or invoking CoreText.
+    static DISCOVERY: Mutex<()> = Mutex::new(());
+    let _guard = DISCOVERY.lock().unwrap();
+    for path in paths {
+        let remaining = {
+            let files = registrations().lock().unwrap();
+            if files.len() >= 4096 || files.values().any(|r| r.flags == 0 && r.path.eq_ignore_ascii_case(&path)) {
+                return false;
+            }
+            files.values().fold(MAX_BYTES, |left, r| left.saturating_sub(r.data.bytes.len()))
+        };
+        if let Some((bytes, time)) = read_font_file_bounded(&path, remaining.min(64 * 1024 * 1024) as u64) {
+            if add_resource(&bytes, 0, path, time).is_some() {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn add_file_resource(path: &str, flags: u32) -> Option<i32> {
@@ -3807,6 +3969,7 @@ fn remove_file_resource(path: &str, flags: u32) -> Option<i32> {
     let registration = registry.remove(&key);
     drop(registry);
     drop(registration);
+    bump_font_table_cookie();
     Some(TRUE)
 }
 
@@ -4174,14 +4337,19 @@ impl FontFile {
     }
 }
 
-#[derive(Clone)]
-struct Realization {
+pub(crate) struct Realization {
     sequence: u32,
     file: Arc<FontFile>,
+    // These views escape to the guest. Keep their addresses stable until
+    // release_font, even if other threads realize many more fonts.
+    bytes: OnceLock<Arc<[u8]>>,
+    pub(crate) glyphset: OnceLock<Box<[u64]>>,
+    pub(crate) ifimetrics: OnceLock<Box<[u64]>>,
+    pub(crate) glyph_attrs: OnceLock<Box<[u64]>>,
 }
 
-fn realizations() -> &'static Mutex<HashMap<u32, Realization>> {
-    static DATA: OnceLock<Mutex<HashMap<u32, Realization>>> = OnceLock::new();
+fn realizations() -> &'static Mutex<HashMap<u32, Arc<Realization>>> {
+    static DATA: OnceLock<Mutex<HashMap<u32, Arc<Realization>>>> = OnceLock::new();
     DATA.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -4279,16 +4447,20 @@ unsafe fn realize(hdc: usize) -> Option<[u32; 5]> {
         (handle, font)
     };
     let id = u32::try_from(handle).ok()?;
-    let fields = |r: &Realization| [3, r.sequence, id, 1, u32::from(r.file.index)];
+    let r = realize_handle(handle, id, &font)?;
+    Some([3, r.sequence, id, 1, u32::from(r.file.index)])
+}
+
+unsafe fn realize_handle(handle: usize, id: u32, font: &FontData) -> Option<Arc<Realization>> {
     if let Some(r) = realizations().lock().unwrap().get(&id) {
-        return Some(fields(r));
+        return Some(r.clone());
     }
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     {
         let file = if let Some(binding) = &font.private_face {
             FontFile::registered(binding, false)?
         } else {
-            native::Face::new(&font)?.file(false)?
+            native::Face::new(font)?.file(false)?
         };
         // Recheck after the unlocked CoreText operation. Holding the object
         // lock through insertion prevents a stale entry after DeleteObject.
@@ -4299,13 +4471,17 @@ unsafe fn realize(hdc: usize) -> Option<[u32; 5]> {
         let mut cache = realizations().lock().unwrap();
         let realized = cache.entry(id).or_insert_with(|| {
             static SEQUENCE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
-            Realization {
+            Arc::new(Realization {
                 sequence: SEQUENCE.fetch_add(1, Ordering::Relaxed),
                 file: Arc::new(file),
-            }
+                bytes: OnceLock::new(),
+                glyphset: OnceLock::new(),
+                ifimetrics: OnceLock::new(),
+                glyph_attrs: OnceLock::new(),
+            })
         });
         // These SFNT faces are scalable and do not synthesize bold/italic.
-        return Some(fields(realized));
+        return Some(realized.clone());
     }
     #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     None
@@ -4352,6 +4528,258 @@ pub(crate) unsafe fn realize_font_info(hdc: usize) -> Option<RealizedFontInfo> {
         is_private,
         design,
     })
+}
+
+pub(crate) struct RealizedFontSnapshot {
+    pub id: u32,
+    pub owner: Arc<Realization>,
+    pub bytes: Arc<[u8]>,
+    pub face_offset: u32,
+    pub height: i32,
+    pub width: i32,
+    pub escapement: i32,
+    pub face: String,
+    pub charset: u8,
+    pub pitch_and_family: u8,
+    pub weight: i32,
+    pub italic: u8,
+}
+
+pub(crate) unsafe fn realized_font_snapshot(handle_or_id: usize) -> Option<RealizedFontSnapshot> {
+    if handle_or_id == 0 {
+        return None;
+    }
+    let id = u32::try_from(handle_or_id).ok()?;
+    let font = {
+        let objects = objs().lock().unwrap();
+        match objects.get(&handle_or_id) {
+            Some(Obj::Font(f)) => Some(f.clone()),
+            _ => stock_index(handle_or_id).and_then(stock_font),
+        }
+    };
+    let font = font?;
+    let owner = realize_handle(handle_or_id, id, &font)?;
+    if owner.bytes.get().is_none() {
+        let len = owner.file.length as usize;
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(len).ok()?;
+        bytes.resize(len, 0);
+        owner.file.copy(0, bytes.as_mut_ptr(), len)?;
+        let _ = owner.bytes.set(bytes.into());
+    }
+    Some(RealizedFontSnapshot {
+        id,
+        bytes: owner.bytes.get()?.clone(),
+        face_offset: owner.file.offset,
+        owner,
+        height: font.height,
+        width: font.width,
+        escapement: font.escapement,
+        face: font.face,
+        charset: font.charset,
+        pitch_and_family: font.pitch_and_family,
+        weight: font.weight,
+        italic: font.italic,
+    })
+}
+
+pub(crate) struct RealizedGlyphRender {
+    pub origin_x: i32,
+    pub origin_y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub advance_fx: i32,
+    pub lsb_fx: i32,
+    pub ab_fx: i32,
+    pub ink_top_fx: i32,
+    pub ink_bottom_fx: i32,
+    pub rcl_ink: [i32; 4],
+    pub ptq_d: [i64; 2],
+    pub bits: Vec<u8>,
+    pub subpaths: Vec<Vec<[i32; 2]>>,
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+struct FixedOutlineBuilder {
+    subpaths: Vec<Vec<[i32; 2]>>,
+    current: [f64; 2],
+    in_subpath: bool,
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+impl FixedOutlineBuilder {
+    fn new() -> Self {
+        Self {
+            subpaths: Vec::new(),
+            current: [0.0, 0.0],
+            in_subpath: false,
+        }
+    }
+
+    fn to_fx(p: [f64; 2]) -> [i32; 2] {
+        let x = (p[0] * 16.0).round().clamp(i32::MIN as f64, i32::MAX as f64) as i32;
+        let y = (-p[1] * 16.0)
+            .round()
+            .clamp(i32::MIN as f64, i32::MAX as f64) as i32;
+        [x, y]
+    }
+
+    fn push_pt(&mut self, p: [f64; 2]) {
+        if let Some(sp) = self.subpaths.last_mut() {
+            let fx = Self::to_fx(p);
+            if sp.last() != Some(&fx) && sp.len() < 4096 {
+                sp.push(fx);
+            }
+        }
+        self.current = p;
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios"))]
+impl SegmentBuilder for FixedOutlineBuilder {
+    fn segment(&mut self, kind: i32, points: &[[f64; 2]]) {
+        match (kind, points) {
+            (0, &[start]) => {
+                if self.subpaths.len() < 512 {
+                    self.subpaths.push(vec![Self::to_fx(start)]);
+                    self.current = start;
+                    self.in_subpath = true;
+                }
+            }
+            (1, &[end]) if self.in_subpath => {
+                self.push_pt(end);
+            }
+            (2, &[ctrl, end]) if self.in_subpath => {
+                let p0 = self.current;
+                for step in 1..=6 {
+                    let t = f64::from(step) / 6.0;
+                    let mt = 1.0 - t;
+                    let x = mt * mt * p0[0] + 2.0 * mt * t * ctrl[0] + t * t * end[0];
+                    let y = mt * mt * p0[1] + 2.0 * mt * t * ctrl[1] + t * t * end[1];
+                    self.push_pt([x, y]);
+                }
+            }
+            (3, &[c1, c2, end]) if self.in_subpath => {
+                let p0 = self.current;
+                for step in 1..=8 {
+                    let t = f64::from(step) / 8.0;
+                    let mt = 1.0 - t;
+                    let x = mt * mt * mt * p0[0]
+                        + 3.0 * mt * mt * t * c1[0]
+                        + 3.0 * mt * t * t * c2[0]
+                        + t * t * t * end[0];
+                    let y = mt * mt * mt * p0[1]
+                        + 3.0 * mt * mt * t * c1[1]
+                        + 3.0 * mt * t * t * c2[1]
+                        + t * t * t * end[1];
+                    self.push_pt([x, y]);
+                }
+            }
+            (4, _) => {
+                self.in_subpath = false;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Realizes metrics, optional byte-aligned 1bpp `GLYPHBITS` pixels, and
+/// optional 28.4 fixed-point vector outline subpaths for `glyph` in `handle_or_id`.
+pub(crate) unsafe fn realized_glyph_render(
+    handle_or_id: usize,
+    glyph: u16,
+    want_bits: bool,
+    want_path: bool,
+) -> Option<RealizedGlyphRender> {
+    if handle_or_id == 0 {
+        return None;
+    }
+    let font = {
+        let objects = objs().lock().unwrap();
+        match objects.get(&handle_or_id) {
+            Some(Obj::Font(f)) => Some(f.clone()),
+            _ => stock_index(handle_or_id).and_then(stock_font),
+        }
+    }?;
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        let face = native::Face::new(&font)?;
+        return face.render_wd_glyph(glyph, want_bits, want_path);
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    {
+        let _ = (font, glyph, want_bits, want_path);
+        None
+    }
+}
+
+const FE_FILTER_TRUETYPE: u32 = 0x0000_0001;
+
+static FONT_TABLE_COOKIE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static FONT_ENUM_FILTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static INITIAL_FONTS_READY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static EUDC_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub(crate) fn bump_font_table_cookie() {
+    FONT_TABLE_COOKIE.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn public_font_table_change_cookie() -> u64 {
+    FONT_TABLE_COOKIE.load(Ordering::Relaxed)
+}
+
+pub(crate) fn font_enumeration_filter() -> u32 {
+    FONT_ENUM_FILTER.load(Ordering::Relaxed)
+}
+
+pub(crate) fn set_font_enumeration(ul_type: u32) -> u32 {
+    if ul_type & !FE_FILTER_TRUETYPE != 0 {
+        crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return GDI_ERROR;
+    }
+    FONT_ENUM_FILTER.swap(ul_type, Ordering::Relaxed)
+}
+
+pub unsafe extern "win64" fn SetFontEnumeration(ul_type: u32) -> u32 {
+    set_font_enumeration(ul_type)
+}
+
+pub(crate) unsafe fn add_initial_fonts() -> bool {
+    let _ = objs();
+    if INITIAL_FONTS_READY.load(Ordering::Relaxed) {
+        return true;
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        let mut found = false;
+        let _ = native::walk_faces("", 96, |_| {
+            found = true;
+            false
+        });
+        if found {
+            INITIAL_FONTS_READY.store(true, Ordering::Relaxed);
+            return true;
+        }
+        false
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    {
+        false
+    }
+}
+
+pub(crate) fn eudc_enabled() -> bool {
+    EUDC_ENABLED.load(Ordering::Relaxed)
+}
+
+pub(crate) fn set_eudc_enabled(enable: bool) -> bool {
+    EUDC_ENABLED.swap(enable, Ordering::Relaxed)
+}
+
+pub(crate) fn selected_font_face_and_charset(hdc: usize) -> Option<(String, u8)> {
+    let (font, _) = text::selected_font(hdc)?;
+    Some((font.face, font.charset))
 }
 
 pub(crate) fn registered_font_infos() -> Vec<RealizedFontInfo> {

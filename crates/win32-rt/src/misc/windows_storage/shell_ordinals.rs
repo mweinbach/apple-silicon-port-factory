@@ -348,10 +348,13 @@ mod tests {
             (77, "SHMapPIDLToSystemImageListIndex"),
             (95, "SHLogILFromFSIL"),
             (172, "SHCreateLinks"),
+            (243, "SHGetPropertyStoreFromIDList"),
             (244, "SHInitRestricted"),
             (660, "FileIconInit"),
             (740, "SHCreateFileDataObject"),
             (750, "SHGetAttributesFromDataObject"),
+            (764, "AssocCreateElement"),
+            (765, "AssocElemCreateForKey"),
         ] {
             let ptr = crate::lookup_ordinal("windows.storage.dll", ord)
                 .unwrap_or_else(|| panic!("missing windows.storage.dll!#{ord}"));
@@ -364,16 +367,15 @@ mod tests {
             assert_eq!(crate::lookup("windows.storage.dll", hidden_name), None);
         }
 
-        // Unsupported slots must keep raising the original Wine stub exception.
-        for (dll, ord) in [
-            ("windows.storage.dll", 243u16),
-            ("windows.storage.dll", 761u16),
-            ("appxdeploymentclient.dll", 1u16),
-            ("windows.networking.dll", 1u16),
+        for (dll, ord, stub) in [
+            ("windows.storage.dll", 761u16, false),
+            ("windows.storage.dll", 897u16, true),
+            ("appxdeploymentclient.dll", 1u16, true),
+            ("windows.networking.dll", 1u16, false),
         ] {
             let ptr = crate::lookup_ordinal(dll, ord)
                 .unwrap_or_else(|| panic!("missing {dll}!#{ord}"));
-            assert!(crate::is_wine_stub(ptr), "{dll}!#{ord} must stay a Wine stub");
+            assert_eq!(crate::is_wine_stub(ptr), stub, "{dll}!#{ord}");
         }
         let q = crate::lookup("query.dll", "_AbortMerges@16").expect("query stub");
         assert!(crate::is_wine_stub(q));
@@ -544,6 +546,7 @@ mod tests {
 
     #[test]
     fn forwarded_shell_ordinals_execute_real_local_behavior() {
+        let _profile = crate::path::tests::temp_mount(r"C:\Users");
         let win_dir = String::from(r"C:\Temp\ws_ordinals");
         let mount = crate::path::tests::temp_mount(&win_dir);
         let host_dir = &mount.root;

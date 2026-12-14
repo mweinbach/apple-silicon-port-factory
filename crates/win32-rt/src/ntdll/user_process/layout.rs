@@ -204,42 +204,30 @@ unsafe fn read_param_unicode_string(
 }
 
 unsafe fn parse_unicode_env_block(env: usize) -> Result<Vec<(String, String)>, NTSTATUS> {
-    let mut units = Vec::new();
-    let mut index = 0usize;
-    let mut after_nul = true;
-    while index < DEFAULT_MAX_STR_LEN {
-        let addr = env.wrapping_add(index * 2);
-        let page_left = 0x1000 - (addr & 0xFFF);
-        let chunk = (page_left / 2).max(1).min(DEFAULT_MAX_STR_LEN - index);
-        let byte_len = chunk * 2;
-        let mut raw = vec![0u8; byte_len];
-        if !memory::guest_io_accessible(addr, byte_len, false)
-            || memory::read_guest_io_bytes(addr as *const u8, &mut raw).is_err()
-        {
-            return Err(STATUS_ACCESS_VIOLATION);
+    // A heap-allocated page scratch buffer can share the final page with
+    // the environment itself. Use the checked string scanner, which stages
+    // on the stack and handles WCHARs split across guest pages.
+    let mut vars = Vec::new();
+    let mut addr = env;
+    let mut remaining = DEFAULT_MAX_STR_LEN;
+    while remaining != 0 {
+        let raw = memory::read_terminated_bytes::<2>(addr, remaining).map_err(|err| match err {
+            crate::types::err::ERROR_INSUFFICIENT_BUFFER => STATUS_INVALID_PARAMETER,
+            _ => STATUS_ACCESS_VIOLATION,
+        })?;
+        if raw.is_empty() {
+            return Ok(vars);
         }
-        for i in 0..chunk {
-            let unit = u16::from_le_bytes([raw[i * 2], raw[i * 2 + 1]]);
-            units.push(unit);
-            let zero = unit == 0;
-            if after_nul && zero {
-                let mut vars = Vec::new();
-                for row in units.split(|&u| u == 0) {
-                    if row.is_empty() {
-                        break;
-                    }
-                    let text = String::from_utf16_lossy(row);
-                    if let Some(eq) = text.find('=') {
-                        if eq > 0 {
-                            vars.push((text[..eq].to_string(), text[eq + 1..].to_string()));
-                        }
-                    }
-                }
-                return Ok(vars);
+        remaining -= raw.len() / 2 + 1;
+        addr = addr.checked_add(raw.len() + 2).ok_or(STATUS_ACCESS_VIOLATION)?;
+        let text: String = char::decode_utf16(
+            raw.chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])),
+        ).map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER)).collect();
+        if let Some((name, value)) = text.split_once('=') {
+            if !name.is_empty() {
+                vars.push((name.to_owned(), value.to_owned()));
             }
-            after_nul = zero;
         }
-        index += chunk;
     }
     Err(STATUS_INVALID_PARAMETER)
 }

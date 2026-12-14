@@ -20,10 +20,23 @@ mod execution;
 mod feature;
 mod format;
 mod input;
+mod cache238;
+// @exports MsiInvalidateFeatureCache
+pub use cache238::MsiInvalidateFeatureCache;
+pub(crate) use cache238::{note_msi_registry_override, note_msi_registry_write};
+mod install137;
+pub use install137::{MsiDeleteUserDataA, MsiDeleteUserDataW, MsiSetOfflineContextW};
+// @exports MsiDeleteUserDataA MsiDeleteUserDataW MsiSetOfflineContextW
 mod interchange;
 mod logging;
 mod preview;
 mod registration;
+mod retail;
+// @exports MsiConfigureFeatureFromDescriptorA MsiConfigureFeatureFromDescriptorW
+// @exports MsiReinstallFeatureFromDescriptorA MsiReinstallFeatureFromDescriptorW
+// @exports MsiGetProductCodeFromPackageCodeA MsiGetProductCodeFromPackageCodeW
+// @exports MsiQueryFeatureStateFromDescriptorA MsiQueryFeatureStateFromDescriptorW QueryInstanceCount
+pub use retail::*;
 mod session;
 mod storage;
 mod ui;
@@ -220,6 +233,15 @@ use crate::types::*;
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 
 pub static ORDINALS: &[(u16, &str)] = &[
+    (12, "MsiConfigureFeatureFromDescriptorA"),
+    (13, "MsiConfigureFeatureFromDescriptorW"),
+    (127, "MsiReinstallFeatureFromDescriptorA"),
+    (128, "MsiReinstallFeatureFromDescriptorW"),
+    (183, "MsiGetProductCodeFromPackageCodeA"),
+    (184, "MsiGetProductCodeFromPackageCodeW"),
+    (187, "MsiQueryFeatureStateFromDescriptorA"),
+    (188, "MsiQueryFeatureStateFromDescriptorW"),
+    (295, "QueryInstanceCount"),
     (5, "MsiAdvertiseProductA"),
     (6, "MsiAdvertiseProductW"),
     (7, "MsiCloseAllHandles"),
@@ -400,6 +422,7 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (186, "MsiCreateTransformSummaryInfoW"),
     (189, "MsiConfigureProductExA"),
     (190, "MsiConfigureProductExW"),
+    (191, "MsiInvalidateFeatureCache"),
     (192, "MsiUseFeatureExA"),
     (193, "MsiUseFeatureExW"),
     (194, "MsiGetFileVersionA"),
@@ -441,6 +464,8 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (230, "MsiNotifySidChangeW"),
     (231, "MsiOpenPackageExA"),
     (232, "MsiOpenPackageExW"),
+    (233, "MsiDeleteUserDataA"),
+    (234, "MsiDeleteUserDataW"),
     (235, "Migrate10CachedPackagesA"),
     (236, "Migrate10CachedPackagesW"),
     (237, "MsiRemovePatchesA"),
@@ -494,6 +519,7 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (285, "MsiBeginTransactionW"),
     (286, "MsiEndTransaction"),
     (287, "MsiJoinTransaction"),
+    (288, "MsiSetOfflineContextW"),
     (289, "MsiEnumComponentsExA"),
     (290, "MsiEnumComponentsExW"),
     (291, "MsiEnumClientsExA"),
@@ -2360,6 +2386,10 @@ pub unsafe extern "win64" fn MsiOpenProductW(
     if !is_valid_guid_braced(&prod) {
         return ERROR_INVALID_PARAMETER;
     }
+    let _pin = match install137::ContextPin::acquire(false) {
+        Ok(pin) => pin,
+        Err(error) => return error,
+    };
     let props = match registration::product::open_product(&prod) {
         Ok(props) => props,
         Err(error) => return error,
@@ -2372,6 +2402,16 @@ pub unsafe extern "win64" fn MsiOpenProductW(
     if !registration::filelist::valid_cache_path(cached) {
         return ERROR_INSTALL_PACKAGE_OPEN_FAILED;
     }
+    let offline_cache;
+    let cached = if install137::is_offline_active() {
+        let Some(mapped) = install137::remap_installer_path(cached) else {
+            return ERROR_INSTALL_PACKAGE_OPEN_FAILED;
+        };
+        offline_cache = mapped;
+        &offline_cache
+    } else {
+        cached
+    };
     let mut db = match open_database_inner(cached, MSIDBOPEN_READONLY, None) {
         Ok(db) => db,
         Err(ERROR_OPEN_FAILED) => return ERROR_UNKNOWN_PRODUCT,

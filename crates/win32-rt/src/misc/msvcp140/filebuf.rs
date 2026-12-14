@@ -8,8 +8,12 @@
 //! ownership to the destructor. close() itself always closes an open FILE.
 
 use super::{
-    codecvt, fiopen, locale::Kind, read_field, rtti, streambuf::legacy as base, write_field,
-    BasicStreambuf as Buf, Facet,
+    codecvt, fiopen,
+    legacy::exceptions::throw_bad_alloc,
+    locale::{legacy::Old, Kind},
+    read_field, rtti,
+    streambuf::legacy as base,
+    write_field, BasicStreambuf as Buf, Facet,
 };
 use crate::ucrt::stdio::{self, FILE};
 use crate::Ptr;
@@ -262,6 +266,91 @@ pub(in crate::misc) unsafe extern "win64" fn uninitialized<const V: u32, const K
     _tag: i32,
 ) -> *mut Buf {
     construct::<V, K>(this, true)
+}
+
+// VC6 basic_filebuf<D/G> implicitly exports copy construction and copy
+// assignment. Copying borrows the underlying FILE* (close = 0, matching
+// Wine's VC6 basic_{i,o,}fstream copy constructors) so destroying both
+// buffers never double-closes the FILE*, while deep-copying VC6's saved
+// multibyte putback string and retaining both VC6 locales.
+unsafe fn copy_from60<const K: u8>(dst: *mut Buf, src: *const Buf, replace: bool) -> bool {
+    let dst_view = View::new::<60, K>(dst);
+    let src_view = View::new::<60, K>(src.cast_mut());
+    let src_fp = src_view.file();
+    let src_cvt = src_view.cvt();
+    let src_saved: u32 = read_field(src, vc6::SAVED);
+    let src_state = src_view.get_state();
+    let src_str: *mut u8 = read_field(src, vc6::STRING);
+    let Ok(new_str) = vc6::clone_string(src_str) else {
+        return false;
+    };
+    let owned = if replace {
+        let dst_fp = dst_view.file();
+        let dst_owned = read_field::<_, u8>(dst, layout(60).close) != 0;
+        if !dst_fp.is_null() && dst_owned && dst_fp != src_fp {
+            dst_view.close();
+            false
+        } else if !dst_fp.is_null() && dst_fp == src_fp {
+            dst_owned
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    dst_view.attach(src_fp, owned);
+    if !src_cvt.is_null() {
+        super::streambuf_init_empty(dst_view.cells());
+        write_field(dst, layout(60).cvt, src_cvt);
+    }
+    write_field(dst, vc6::SAVED, src_saved);
+    dst_view.set_state(src_state);
+    vc6::replace_string(dst, new_str);
+    vc6::assign_retained_locale(dst, src);
+    let dst_loc = base::locale_ptr(60, dst);
+    let src_loc = base::locale_ptr(60, src.cast_mut());
+    if !dst_loc.is_null() && !src_loc.is_null() {
+        Old::V60.locale_assign(dst_loc, src_loc);
+    }
+    true
+}
+
+pub(in crate::misc) unsafe extern "win64" fn copy60<const K: u8>(
+    this: *mut Buf,
+    src: *const Buf,
+) -> *mut Buf {
+    if this.is_null() || src.is_null() {
+        return null_mut();
+    }
+    if std::ptr::eq(this, src) {
+        return this;
+    }
+    let buf = construct::<60, K>(this, false);
+    if buf.is_null() {
+        return null_mut();
+    }
+    View::new::<60, K>(buf).attach(null_mut(), false);
+    if !copy_from60::<K>(buf, src, false) {
+        dtor::<60, K>(buf);
+        throw_bad_alloc(60);
+    }
+    buf
+}
+
+pub(in crate::misc) unsafe extern "win64" fn assign60<const K: u8>(
+    this: *mut Buf,
+    src: *const Buf,
+) -> *mut Buf {
+    if this.is_null() {
+        return null_mut();
+    }
+    if src.is_null() || std::ptr::eq(this, src) {
+        return this;
+    }
+    if !copy_from60::<K>(this, src, true) {
+        throw_bad_alloc(60);
+    }
+    this
 }
 
 pub(in crate::misc) unsafe extern "win64" fn init<const V: u32, const K: u8>(

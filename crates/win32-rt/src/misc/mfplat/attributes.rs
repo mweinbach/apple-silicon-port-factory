@@ -348,6 +348,32 @@ pub(crate) struct AttrHeader {
     pub(crate) attrs: AttrStore,
 }
 
+// Private MF entry points require an actual allocation, not a copy of a
+// public vtable. Serialize acquisition with retirement at the last Release.
+static LIVE_ATTRIBUTES: std::sync::LazyLock<Mutex<std::collections::HashMap<usize, usize>>> =
+    std::sync::LazyLock::new(Default::default);
+
+pub(super) fn publish_attribute<T>(obj: Box<T>, vtable: &[usize]) -> *mut c_void {
+    let raw = Box::into_raw(obj).cast::<c_void>();
+    LIVE_ATTRIBUTES.lock().unwrap().insert(raw as usize, vtable.as_ptr() as usize);
+    raw
+}
+
+pub(super) unsafe fn pin_attribute(raw: *mut c_void, vtable: &[usize]) -> Option<crate::com::ComPtr> {
+    let live = LIVE_ATTRIBUTES.lock().unwrap();
+    if live.get(&(raw as usize)).copied() != Some(vtable.as_ptr() as usize) {
+        return None;
+    }
+    let header = &*raw.cast::<AttrHeader>();
+    if header.vtbl != vtable.as_ptr() {
+        return None;
+    }
+    header.refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+        if n == 0 { None } else { n.checked_add(1) }
+    }).ok()?;
+    crate::com::ComPtr::from_raw(raw)
+}
+
 #[repr(C)]
 struct AttrObj {
     hdr: AttrHeader,
@@ -564,6 +590,7 @@ unsafe extern "win64" fn attr_release_obj<T>(this: usize) -> u32 {
     let prev = h.refs.fetch_sub(1, Ordering::AcqRel);
     let next = prev.saturating_sub(1);
     if next == 0 {
+        LIVE_ATTRIBUTES.lock().unwrap().remove(&this);
         drop(Box::from_raw(this as *mut T));
     }
     next
@@ -1500,7 +1527,7 @@ unsafe extern "win64" fn mediatype_free_representation(
     super::representations::free_representation(repr)
 }
 
-fn media_type_vtable() -> &'static [usize; 38] {
+pub(super) fn media_type_vtable() -> &'static [usize; 38] {
     static VTBL: OnceLock<[usize; 38]> = OnceLock::new();
     VTBL.get_or_init(|| {
         let base = fill_attr_slots::<MediaTypeObj>(mediatype_qi as *const () as usize);
@@ -1528,7 +1555,7 @@ pub(super) unsafe fn create_media_type(pp_mf_type: *mut *mut c_void) -> HRESULT 
         audio: FormatView::new(audio_vtable().as_ptr()),
         video: FormatView::new(video_vtable().as_ptr()),
     });
-    std::ptr::write_unaligned(pp_mf_type, Box::into_raw(obj) as *mut c_void);
+    std::ptr::write_unaligned(pp_mf_type, publish_attribute(obj, media_type_vtable()));
     S_OK
 }
 

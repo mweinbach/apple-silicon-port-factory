@@ -78,11 +78,16 @@ int main(void) {
     DECORATED(pf_bind, bind_ip, "_PfBindInterfaceToIPAddress@12");
     DECORATED(pf_handle, release, "_PfDeleteInterface@4");
     DECORATED(pf_handle, unbind_ip, "_PfUnBindInterface@4");
-    CHECK(create(0, 0, 1, FALSE, TRUE, (HANDLE *)(b + 1)) == ERROR_CALL_NOT_IMPLEMENTED);
+    for (unsigned i = 0; i < sizeof(b); i++) CHECK(b[i] == 0x5a);
+    CHECK(create(0, 0, 1, FALSE, TRUE, (HANDLE *)(b + 1)) == NO_ERROR);
+    HANDLE filter = NULL;
+    memcpy(&filter, b + 1, sizeof(filter));
+    CHECK(filter && release(filter) == NO_ERROR);
     CHECK(bind_ip((HANDLE)1, 1, b) == 23003);
     CHECK(unbind_ip(NULL) == 23000);
     CHECK(release(NULL) == 23000);
-    for (unsigned i = 0; i < sizeof(b); i++) CHECK(b[i] == 0x5a);
+    CHECK(b[0] == 0x5a);
+    for (unsigned i = 1 + sizeof(filter); i < sizeof(b); i++) CHECK(b[i] == 0x5a);
     puts("PASS network_ipconfig");
     return 0;
 }

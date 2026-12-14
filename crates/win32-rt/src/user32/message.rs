@@ -147,12 +147,19 @@ struct QState {
     paint: Vec<usize>,
     input_event: Option<(Arc<handles::Event>, usize)>,
     input_event_mask: u32,
+    pump_hook_count: u32,
+    qf_flags: u32,
+    user_thread_flags: u32,
 }
 
 pub struct Queue {
     pub tid: u32,
+    pub(crate) dispatcher_port: OnceLock<Arc<crate::kernel32::file::IoCompletionPort>>,
+    pub(crate) dispatcher_windows: Mutex<[std::sync::Weak<window::Window>; 2]>,
     st: Guarded<QState>,
     owner_attached: AtomicBool,
+    pub(crate) wait_for_attach: AtomicBool,
+    attach_pending: AtomicBool,
     last_pump: AtomicU64,
     waiting_for_input: AtomicU32,
     sending_to: AtomicUsize,
@@ -181,6 +188,7 @@ pub(crate) fn detach_queue(tid: u32) {
     if tid == 0 {
         return;
     }
+    crate::misc::win32u::retire_magnification_thread(tid);
     let Some(map) = QUEUES.get() else { return };
     let retired = {
         let mut map = map.lock().unwrap_or_else(|p| p.into_inner());
@@ -243,6 +251,108 @@ pub fn queue_of(tid: u32) -> Option<Arc<Queue>> {
     queues().lock().unwrap().get(&tid).cloned()
 }
 
+pub(crate) fn has_queue(tid: u32) -> bool {
+    tid != 0 && queues().lock().unwrap_or_else(|e| e.into_inner()).contains_key(&tid)
+}
+
+pub(crate) fn thread_is_hung(tid: u32, timeout_ms: u32) -> bool {
+    let Some(q) = queue_of(tid) else {
+        return false;
+    };
+    let threshold = u64::from(if timeout_ms == 0 { 5000 } else { timeout_ms });
+    q.waiting_for_input.load(Ordering::Acquire) == 0
+        && now_ms().saturating_sub(q.last_pump.load(Ordering::Acquire)) >= threshold
+}
+
+pub(crate) fn do_init_message_pump_hook() -> BOOL {
+    let q = current_queue();
+    let g = handles::wait_lock();
+    let st = q.st.get(&g);
+    let Some(next) = st.pump_hook_count.checked_add(1) else {
+        return FALSE;
+    };
+    st.pump_hook_count = next;
+    TRUE
+}
+
+pub(crate) fn do_uninit_message_pump_hook() -> BOOL {
+    let q = current_queue();
+    let g = handles::wait_lock();
+    let st = q.st.get(&g);
+    if st.pump_hook_count == 0 {
+        return FALSE;
+    }
+    st.pump_hook_count -= 1;
+    TRUE
+}
+
+// ReactOS win32ss/user/ntuser/msgqueue.h user-modifiable QF_* queue flags.
+const QF_USER_MASK: u32 = 0x0000_0004 // QF_FMENUSTATUSBREAK
+    | 0x0000_0008 // QF_FMENUSTATUS
+    | 0x0000_0010 // QF_FF10STATUS
+    | 0x0000_0080 // QF_TABSWITCHING
+    | 0x0000_4000; // QF_DIALOGACTIVE
+
+pub(crate) fn set_thread_state(state: i32, mask: i32) -> u32 {
+    let s = state as u32;
+    let m = mask as u32;
+    if (s & !QF_USER_MASK) != 0 || (m & !QF_USER_MASK) != 0 {
+        return 0;
+    }
+    let q = current_queue();
+    let g = handles::wait_lock();
+    let st = q.st.get(&g);
+    let prev = st.qf_flags;
+    if s != 0 {
+        st.qf_flags |= s & m;
+    } else if m != 0 {
+        st.qf_flags &= !m;
+    }
+    prev
+}
+
+pub(crate) fn query_thread_user_flags(tid: u32) -> u32 {
+    let Some(q) = queue_of(tid) else {
+        return 0;
+    };
+    let g = handles::wait_lock();
+    q.st.get(&g).user_thread_flags
+}
+
+pub(crate) fn set_thread_user_flags(tid: u32, flags: u64) -> bool {
+    const SETTABLE_FLAG: u64 = 0x0002_0000;
+    if flags & !SETTABLE_FLAG != 0 {
+        return false;
+    }
+    let q = queue_for(tid);
+    let g = handles::wait_lock();
+    let st = q.st.get(&g);
+    st.user_thread_flags = (st.user_thread_flags & !(SETTABLE_FLAG as u32)) | (flags as u32);
+    true
+}
+
+pub(crate) fn validate_timer_callback(proc_: usize) -> BOOL {
+    if proc_ == 0 {
+        return FALSE;
+    }
+    // Snapshot queue Arcs before acquiring the global wait lock so we never
+    // nest `wait_lock()` inside `queues().lock()`.
+    let snapshot: Vec<Arc<Queue>> = queues()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .values()
+        .cloned()
+        .collect();
+    let g = handles::wait_lock();
+    let found = snapshot.iter().any(|q| {
+        q.st.get(&g)
+            .timers
+            .iter()
+            .any(|t| t.message == wm::TIMER && t.proc_ == proc_)
+    });
+    found as BOOL
+}
+
 /// Queue of thread `tid`, creating it if that thread has not pumped messages yet.
 pub fn queue_for(tid: u32) -> Arc<Queue> {
     queues()
@@ -252,10 +362,14 @@ pub fn queue_for(tid: u32) -> Arc<Queue> {
         .or_insert_with(|| {
             Arc::new(Queue {
                 tid,
+                dispatcher_port: OnceLock::new(),
+                dispatcher_windows: Mutex::default(),
                 st: Guarded::new(QState::default()),
                 // An input producer can reserve a queue before its owner
                 // pumps events. Reserving a stale TID must not revive it.
                 owner_attached: AtomicBool::new(tid != 0 && tid == crate::teb::current_tid()),
+                wait_for_attach: AtomicBool::new(false),
+                attach_pending: AtomicBool::new(false),
                 last_pump: AtomicU64::new(now_ms()),
                 waiting_for_input: AtomicU32::new(0),
                 sending_to: AtomicUsize::new(0),
@@ -272,13 +386,25 @@ pub fn queue_for(tid: u32) -> Arc<Queue> {
 pub(super) fn with_input_queues(
     from: u32,
     to: u32,
-    attach: impl FnOnce() -> Result<(), u32>,
+    attach: impl FnOnce() -> Result<bool, u32>,
 ) -> Result<(), u32> {
     let map = queues().lock().unwrap_or_else(|p| p.into_inner());
     if [from, to].iter().all(|tid| {
         map.get(tid).is_some_and(|queue| queue.owner_attached.load(Ordering::Acquire))
     }) {
-        attach()
+        if attach()? {
+            let endpoints = [map[&to].clone(), map[&from].clone()];
+            for q in &endpoints {
+                q.attach_pending.store(true, Ordering::Release);
+            }
+            drop(map);
+            for q in endpoints {
+                if q.wait_for_attach.load(Ordering::Acquire) {
+                    q.notify_dispatch();
+                }
+            }
+        }
+        Ok(())
     } else {
         Err(e::INVALID_PARAMETER)
     }
@@ -333,6 +459,10 @@ impl Drop for InputWait<'_> {
 }
 
 impl Queue {
+    pub(super) fn acknowledge_attach(&self) {
+        self.attach_pending.store(false, Ordering::Release);
+    }
+
     fn input_wait(&self) -> InputWait<'_> {
         self.waiting_for_input.fetch_add(1, Ordering::Release);
         InputWait(self)
@@ -503,6 +633,7 @@ struct QueueWaiter {
     q: Arc<Queue>,
     mask: u32,
     any_available: bool,
+    wait_for_attach: bool,
 }
 
 impl KObject for QueueWaiter {
@@ -519,6 +650,9 @@ impl KObject for QueueWaiter {
 
 impl Waitable for QueueWaiter {
     fn is_signaled(&self, g: &WaitGuard, _tid: u32) -> bool {
+        if self.wait_for_attach && self.q.attach_pending.load(Ordering::Acquire) {
+            return true;
+        }
         let st = self.q.st.get(g);
         if !st.sent.is_empty() && self.mask & QS_SENDMESSAGE != 0 {
             return true;
@@ -788,7 +922,7 @@ pub fn retrieve(f: Filter, remove: bool, wait: bool) -> Option<MSG> {
             let now = now_ms();
             st.timers.iter().map(|t| t.due.saturating_sub(now)).min().map(|d| d.min(u32::MAX as u64 - 1) as u32).unwrap_or(INFINITE)
         };
-        let w: Arc<dyn KObject> = Arc::new(QueueWaiter { q: q.clone(), mask: QS_ALLINPUT, any_available: false });
+        let w: Arc<dyn KObject> = Arc::new(QueueWaiter { q: q.clone(), mask: QS_ALLINPUT, any_available: false, wait_for_attach: false });
         let _waiting = q.input_wait();
         idle::before_wait(&q, timeout.min(tracking));
         let _ = handles::wait_for(&[w], false, timeout.min(tracking), false);
@@ -971,7 +1105,7 @@ pub unsafe extern "win64" fn WaitMessage() -> BOOL {
         if process_sent(&q) {
             return TRUE;
         }
-        let w: Arc<dyn KObject> = Arc::new(QueueWaiter { q: q.clone(), mask: QS_ALLINPUT, any_available: false });
+        let w: Arc<dyn KObject> = Arc::new(QueueWaiter { q: q.clone(), mask: QS_ALLINPUT, any_available: false, wait_for_attach: false });
         let timeout = window::poll_window_timers();
         let _waiting = q.input_wait();
         idle::before_wait(&q, timeout);
@@ -1336,7 +1470,7 @@ fn send_timeout_impl(
         prev: mine.sending_to.swap(hwnd, Ordering::AcqRel),
     };
     let objs: [Arc<dyn KObject>; 2] = [
-        reply.clone(), Arc::new(QueueWaiter { q: mine.clone(), mask: QS_SENDMESSAGE, any_available: true }),
+        reply.clone(), Arc::new(QueueWaiter { q: mine.clone(), mask: QS_SENDMESSAGE, any_available: true, wait_for_attach: false }),
     ];
     let block = flags & SMTO_BLOCK != 0;
     let deadline = (timeout_ms != INFINITE).then(|| now_ms() + timeout_ms as u64);
@@ -1675,6 +1809,7 @@ fn kill_timer(hwnd: HWND, id: usize, message: u32) -> BOOL {
 const MWMO_WAITALL: u32 = 1;
 const MWMO_ALERTABLE: u32 = 2;
 const MWMO_INPUTAVAILABLE: u32 = 4;
+const MWMO_WAITFORQUEUEATTACH: u32 = 8;
 
 pub unsafe extern "win64" fn MsgWaitForMultipleObjectsEx(n: u32, hs: *const HANDLE, ms: u32, mask: u32, flags: u32) -> u32 {
     if n > 63 || (n > 0 && hs.is_null()) {
@@ -1696,12 +1831,16 @@ pub unsafe extern "win64" fn MsgWaitForMultipleObjectsEx(n: u32, hs: *const HAND
     let _waiting = (mask & QS_ALLINPUT != 0).then(|| q.input_wait());
     let wait_all = flags & MWMO_WAITALL != 0;
     let any_available = flags & MWMO_INPUTAVAILABLE != 0;
+    if flags & MWMO_WAITFORQUEUEATTACH != 0 {
+        q.wait_for_attach.store(true, Ordering::Release);
+    }
+    let wait_for_attach = q.wait_for_attach.load(Ordering::Acquire);
     if wait_all {
-        if mask != 0 || n == 0 {
-            objs.push(Arc::new(QueueWaiter { q: q.clone(), mask, any_available }));
+        if mask != 0 || n == 0 || wait_for_attach {
+            objs.push(Arc::new(QueueWaiter { q: q.clone(), mask, any_available, wait_for_attach }));
         }
     } else {
-        objs.push(Arc::new(QueueWaiter { q: q.clone(), mask: mask | QS_SENDMESSAGE, any_available }));
+        objs.push(Arc::new(QueueWaiter { q: q.clone(), mask: mask | QS_SENDMESSAGE, any_available, wait_for_attach }));
     }
     let deadline = (ms != INFINITE).then(|| now_ms() + u64::from(ms));
     loop {

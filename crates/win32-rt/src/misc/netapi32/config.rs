@@ -125,6 +125,7 @@ pub unsafe extern "win64" fn NetServerSetInfo(
         return e;
     }
     if !server_operator() {
+        crate::advapi32::guest_server_run(true);
         return ERROR_ACCESS_DENIED;
     }
     let result = settings().lock().unwrap().update(level, buf);

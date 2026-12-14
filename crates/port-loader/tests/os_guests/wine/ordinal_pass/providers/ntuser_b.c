@@ -491,6 +491,8 @@ int main(void) {
 
     // 4. Input injection, pointer device removal, touch capability, hooks.
     CHECK(NtUserIsMouseInputEnabled());
+    VoidBoolFn mouse_enabled = (void *)GetProcAddress(u, MAKEINTRESOURCEA(2520));
+    CHECK(mouse_enabled && mouse_enabled());
     SetFocus(top);
     BYTE kbd_raw[26];
     memset(kbd_raw, 0, sizeof(kbd_raw));
@@ -530,6 +532,8 @@ int main(void) {
     // 5. Queue wait, yield, zap focus, 3-arg shutdown block, desktop, queue merge, tooltip, console state.
     CHECK(PostMessageW(top, WM_USER + 7, 11, 22));
     CHECK(NtUserWaitAvailableMessageEx(QS_ALLINPUT, 5));
+    WaitMsgExFn wait_slot = (void *)GetProcAddress(u, MAKEINTRESOURCEA(2530));
+    CHECK(wait_slot && wait_slot(QS_ALLINPUT, 5));
     BYTE msg_raw[sizeof(MSG) + 2];
     memset(msg_raw, 0x44, sizeof(msg_raw));
     // PM_NOREMOVE on is_get_msg=TRUE path must peek without removing
@@ -589,7 +593,7 @@ int main(void) {
     CloseHandle(qctx.stop);
 
     // Tooltip dismiss posts WM_TOOLTIPDISMISS (0x0345) on solo Ctrl up and auto-unregisters
-    CHECK(NtUserRegisterForTooltipDismissNotification(top, 0));
+    CHECK(NtUserRegisterForTooltipDismissNotification(top, 1));
     KeybdInput64 ctrl_down = { VK_CONTROL, 0, 0, 0, 0, 0 };
     KeybdInput64 ctrl_up = { VK_CONTROL, 0, KEYEVENTF_KEYUP, 0, 0, 0 };
     KeybdInput64 a_down = { 'A', 0, 0, 0, 0, 0 };
@@ -606,7 +610,7 @@ int main(void) {
     CHECK(NtUserInjectKeyboardInput(&ctrl_down, 1));
     CHECK(NtUserInjectKeyboardInput(&ctrl_up, 1));
     CHECK(!PeekMessageW(&td_msg, top, 0x0345, 0x0345, PM_REMOVE));
-    CHECK(NtUserRegisterForTooltipDismissNotification(top, 1));
+    CHECK(NtUserRegisterForTooltipDismissNotification(top, 2));
     CHECK(!NtUserRegisterForTooltipDismissNotification(top, 9) && GetLastError() == ERROR_INVALID_PARAMETER);
     CHECK(NtUserRemoteConnectState() == 0);
 
@@ -617,10 +621,9 @@ int main(void) {
 
     // 6. Verify blocked & withheld stubs preserve Wine noncontinuable exception identity.
     CHECK(!verify_blocked_stub(nt, "NtUserInitialize"));
-    CHECK(!verify_blocked_stub(nt, "NtUserScaleSystemMetricForDPIWithoutCache"));
     CHECK(!verify_blocked_stub(nt, "NtUserRemoteConnect"));
-    CHECK(!verify_blocked_stub(nt, "NtUserSetDialogControlDpiChangeBehavior"));
-    CHECK(!verify_blocked_stub(nt, "NtUserSetWindowFeedbackSetting"));
+    CHECK(!verify_blocked_stub(nt, "NtUserEnableShellWindowManagementBehavior"));
+    CHECK(!verify_blocked_stub(nt, "NtUserEnableWindowShellWindowManagementBehavior"));
 
     CHECK(SetMenu(top, NULL) && DestroyMenu(menu));
     CHECK(DestroyWindow(gdi_wnd) && DestroyWindow(unaware) && DestroyWindow(pm1));

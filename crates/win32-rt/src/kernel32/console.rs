@@ -26,11 +26,14 @@ pub use pseudo::{
 };
 
 mod ext;
-// @exports GetConsoleNlsMode SetConsoleMaximumWindowSize SetConsoleNlsMode SetConsolePalette
-// @exports ShowConsoleCursor
+// @exports ConsoleMenuControl GetConsoleHardwareState GetConsoleNlsMode RegisterConsoleIME
+// @exports RegisterConsoleVDM SetConsoleHardwareState SetConsoleMaximumWindowSize
+// @exports SetConsoleMenuClose SetConsoleNlsMode SetConsolePalette ShowConsoleCursor
+// @exports VDMConsoleOperation
 pub use ext::{
-    GetConsoleNlsMode, SetConsoleMaximumWindowSize, SetConsoleNlsMode, SetConsolePalette,
-    ShowConsoleCursor,
+    ConsoleMenuControl, GetConsoleHardwareState, GetConsoleNlsMode, RegisterConsoleIME,
+    RegisterConsoleVDM, SetConsoleHardwareState, SetConsoleMaximumWindowSize, SetConsoleMenuClose,
+    SetConsoleNlsMode, SetConsolePalette, ShowConsoleCursor, VDMConsoleOperation,
 };
 
 const ERROR_INVALID_ACCESS: u32 = 12;
@@ -59,7 +62,8 @@ fn attached() -> Result<MutexGuard<'static, file::ConsoleSession>, u32> {
 
 #[derive(Default)]
 pub(super) struct Console {
-    lifetime: Arc<()>,
+    pub(super) lifetime: Arc<()>,
+    pub(super) vdm_dirs: Vec<u8>,
     input: Arc<InputQueue>,
     primary: ScreenRef,
     active: Weak<Mutex<Screen>>,
@@ -69,6 +73,12 @@ pub(super) struct Console {
     icon: Option<crate::user32::cursor::IconPayload>,
     aliases: BTreeMap<Vec<u16>, AliasTable>,
     nls_mode: u32,
+    owner_thread_id: u32,
+    sys_menu: ext::OwnedMenu,
+    menu_close_disabled: bool,
+    ime_hwnd: usize,
+    vdm: Option<ext::VdmRegistration>,
+    vdm_hidden: bool,
 }
 
 // Legacy console notifications live on the attachment and are discarded
@@ -138,6 +148,7 @@ impl Console {
         let data = Self {
             primary: Arc::new(Mutex::new(screen)),
             original_title: image_path().encode_utf16().collect(),
+            owner_thread_id: unsafe { threads::GetCurrentThreadId() },
             ..Self::default()
         };
         for handle in handles {
@@ -1396,6 +1407,8 @@ pub(super) struct Screen {
     cursor_blink: bool,
     cursor_double: bool,
     cursor_show_count: i32,
+    hw_flags: u32,
+    hw_state: u32,
     attributes: u16,
     default_attributes: u16,
     vt: Vt,
@@ -1430,6 +1443,8 @@ impl Screen {
             cursor_blink: true,
             cursor_double: false,
             cursor_show_count: 0,
+            hw_flags: 0,
+            hw_state: 0,
             attributes: 7,
             default_attributes: 7,
             vt: Vt::default(),

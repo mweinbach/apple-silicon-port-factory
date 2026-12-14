@@ -23,6 +23,40 @@ use crate::types::*;
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[];
 
+mod licensing;
+mod retail;
+mod station_ops;
+mod sta98;
+pub use sta98::*;
+// @exports WinStationEnumerate_IndexedW WinStationEnumerate_IndexedA
+// @exports WinStationGetLanAdapterNameW WinStationGetLanAdapterNameA
+// @exports _WinStationNotifyLogon _WinStationNotifyLogoff _WinStationUpdateUserConfig
+// @exports _WinStationReadRegistry _WinStationUpdateSettings
+
+// @exports ServerLicensingLoadPolicy ServerLicensingUnloadPolicy
+pub use retail::{ServerLicensingLoadPolicy, ServerLicensingUnloadPolicy};
+// @exports ServerLicensingOpenA ServerLicensingOpenW ServerLicensingClose
+// @exports ServerLicensingGetAvailablePolicyIds ServerLicensingGetPolicy ServerLicensingSetPolicy
+// @exports ServerLicensingDeactivateCurrentPolicy ServerLicensingGetPolicyInformationA
+// @exports ServerLicensingGetPolicyInformationW ServerLicensingFreePolicyInformation
+pub use licensing::{
+    ServerLicensingClose, ServerLicensingDeactivateCurrentPolicy,
+    ServerLicensingFreePolicyInformation, ServerLicensingGetAvailablePolicyIds,
+    ServerLicensingGetPolicy, ServerLicensingGetPolicyInformationA,
+    ServerLicensingGetPolicyInformationW, ServerLicensingOpenA, ServerLicensingOpenW,
+    ServerLicensingSetPolicy, LCPOLICYINFOGENERICA, LCPOLICYINFOGENERICW,
+};
+
+// @exports WinStationRenameA WinStationRenameW WinStationCheckLoopBack
+// @exports WinStationQueryUpdateRequired WinStationBroadcastSystemMessage
+// @exports WinStationSendWindowMessage WinStationShadow WinStationShadowStop
+// @exports _WinStationShadowTarget
+pub use station_ops::{
+    WinStationBroadcastSystemMessage, WinStationCheckLoopBack, WinStationQueryUpdateRequired,
+    WinStationRenameA, WinStationRenameW, WinStationSendWindowMessage, WinStationShadow,
+    WinStationShadowStop, _WinStationShadowTarget, WINSTATIONSHADOW,
+};
+
 // ---------------------------------------------------------------------------
 // Constants & ABI structures (winsta.h / winternl.h, Win64)
 // ---------------------------------------------------------------------------
@@ -62,6 +96,7 @@ pub const WINSTATION_ENCRYPTION_OFF: u32 = 11;
 pub const WINSTATION_ENCRYPTION_PERM: u32 = 12;
 pub const WINSTATION_WIN_STATION_NAME: u32 = 13;
 pub const WINSTATION_USER_TOKEN: u32 = 14;
+pub const WINSTATION_SHADOW_INFO: u32 = 26;
 pub const WINSTATION_LOCKED_STATE: u32 = 28;
 pub const WINSTATION_REMOTE_ADDRESS: u32 = 29;
 pub const WINSTATION_IS_SESSION_REMOTEABLE: u32 = 30;
@@ -260,6 +295,8 @@ struct WinStaState {
     servers: HashMap<usize, ServerEntry>,
     notifications: HashMap<(usize, usize), ULONG>,
     gap_allocs: HashSet<usize>,
+    session_names: HashMap<ULONG, String>,
+    shadows: HashMap<ULONG, station_ops::ShadowEntry>,
     boot_filetime: u64,
 }
 
@@ -272,6 +309,8 @@ fn winsta_state() -> &'static Mutex<WinStaState> {
             servers: HashMap::new(),
             notifications: HashMap::new(),
             gap_allocs: HashSet::new(),
+            session_names: HashMap::new(),
+            shadows: HashMap::new(),
             boot_filetime: now_filetime(),
         })
     })
@@ -402,7 +441,25 @@ fn open_server_inner(name: String) -> HANDLE {
     id as HANDLE
 }
 
-fn resolve_logon_id(logon_id: ULONG) -> Result<(ULONG, &'static str, u32), u32> {
+pub(crate) fn session_name_for_id(session_id: ULONG) -> Option<String> {
+    let console_id = current_session_id();
+    let default_name = if session_id == console_id {
+        "Console"
+    } else if session_id == 0 {
+        "Services"
+    } else {
+        return None;
+    };
+    let st = winsta_state().lock().unwrap_or_else(|e| e.into_inner());
+    Some(
+        st.session_names
+            .get(&session_id)
+            .cloned()
+            .unwrap_or_else(|| default_name.to_string()),
+    )
+}
+
+fn resolve_logon_id(logon_id: ULONG) -> Result<(ULONG, String, u32), u32> {
     let console_id = current_session_id();
     let effective = if logon_id == LOGONID_CURRENT {
         console_id
@@ -410,12 +467,29 @@ fn resolve_logon_id(logon_id: ULONG) -> Result<(ULONG, &'static str, u32), u32> 
         logon_id
     };
     if effective == console_id {
-        Ok((console_id, "Console", STATE_ACTIVE))
+        let name = session_name_for_id(console_id).unwrap_or_else(|| "Console".to_string());
+        Ok((console_id, name, STATE_ACTIVE))
     } else if effective == 0 {
-        Ok((0, "Services", STATE_DISCONNECTED))
+        let name = session_name_for_id(0).unwrap_or_else(|| "Services".to_string());
+        Ok((0, name, STATE_DISCONNECTED))
     } else {
         Err(ERROR_CTX_WINSTATION_NOT_FOUND)
     }
+}
+
+fn find_logon_id_by_name(name: &str) -> Option<ULONG> {
+    let console_id = current_session_id();
+    let console_name = session_name_for_id(console_id).unwrap_or_else(|| "Console".to_string());
+    if name.eq_ignore_ascii_case(&console_name) {
+        return Some(console_id);
+    }
+    if console_id != 0 {
+        let svc_name = session_name_for_id(0).unwrap_or_else(|| "Services".to_string());
+        if name.eq_ignore_ascii_case(&svc_name) {
+            return Some(0);
+        }
+    }
+    None
 }
 
 fn copy_wide_fixed<const N: usize>(src: &str) -> [u16; N] {
@@ -530,24 +604,26 @@ pub unsafe extern "win64" fn WinStationEnumerateW(
     }
 
     let console_id = current_session_id();
+    let console_name = session_name_for_id(console_id).unwrap_or_else(|| "Console".to_string());
     let entries = if console_id == 0 {
         vec![SESSIONIDW {
             SessionId: 0,
-            WinStationName: copy_wide_fixed("Console"),
+            WinStationName: copy_wide_fixed(&console_name),
             _pad0: [0; 2],
             State: STATE_ACTIVE,
         }]
     } else {
+        let svc_name = session_name_for_id(0).unwrap_or_else(|| "Services".to_string());
         vec![
             SESSIONIDW {
                 SessionId: 0,
-                WinStationName: copy_wide_fixed("Services"),
+                WinStationName: copy_wide_fixed(&svc_name),
                 _pad0: [0; 2],
                 State: STATE_DISCONNECTED,
             },
             SESSIONIDW {
                 SessionId: console_id,
-                WinStationName: copy_wide_fixed("Console"),
+                WinStationName: copy_wide_fixed(&console_name),
                 _pad0: [0; 2],
                 State: STATE_ACTIVE,
             },
@@ -587,24 +663,26 @@ pub unsafe extern "win64" fn WinStationEnumerateA(
     }
 
     let console_id = current_session_id();
+    let console_name = session_name_for_id(console_id).unwrap_or_else(|| "Console".to_string());
     let entries = if console_id == 0 {
         vec![SESSIONIDA {
             SessionId: 0,
-            WinStationName: copy_ansi_fixed("Console"),
+            WinStationName: copy_ansi_fixed(&console_name),
             _pad0: [0; 3],
             State: STATE_ACTIVE,
         }]
     } else {
+        let svc_name = session_name_for_id(0).unwrap_or_else(|| "Services".to_string());
         vec![
             SESSIONIDA {
                 SessionId: 0,
-                WinStationName: copy_ansi_fixed("Services"),
+                WinStationName: copy_ansi_fixed(&svc_name),
                 _pad0: [0; 3],
                 State: STATE_DISCONNECTED,
             },
             SESSIONIDA {
                 SessionId: console_id,
-                WinStationName: copy_ansi_fixed("Console"),
+                WinStationName: copy_ansi_fixed(&console_name),
                 _pad0: [0; 3],
                 State: STATE_ACTIVE,
             },
@@ -647,7 +725,7 @@ pub unsafe extern "win64" fn WinStationNameFromLogonIdW(
             return FALSE;
         }
     };
-    let fixed = copy_wide_fixed::<{ WINSTATIONNAME_LENGTH + 1 }>(name);
+    let fixed = copy_wide_fixed::<{ WINSTATIONNAME_LENGTH + 1 }>(&name);
     std::ptr::copy_nonoverlapping(
         fixed.as_ptr() as *const u8,
         p_winstation_name as *mut u8,
@@ -676,7 +754,7 @@ pub unsafe extern "win64" fn WinStationNameFromLogonIdA(
             return FALSE;
         }
     };
-    let fixed = copy_ansi_fixed::<{ WINSTATIONNAME_LENGTH + 1 }>(name);
+    let fixed = copy_ansi_fixed::<{ WINSTATIONNAME_LENGTH + 1 }>(&name);
     std::ptr::copy_nonoverlapping(fixed.as_ptr(), p_winstation_name, fixed.len());
     TRUE
 }
@@ -695,11 +773,8 @@ pub unsafe extern "win64" fn LogonIdFromWinStationNameW(
         return FALSE;
     }
     let name = from_wide(p_winstation_name);
-    if name.eq_ignore_ascii_case("Console") {
-        std::ptr::write_unaligned(p_logon_id, current_session_id());
-        TRUE
-    } else if name.eq_ignore_ascii_case("Services") {
-        std::ptr::write_unaligned(p_logon_id, 0);
+    if let Some(sid) = find_logon_id_by_name(&name) {
+        std::ptr::write_unaligned(p_logon_id, sid);
         TRUE
     } else {
         set_last_error(ERROR_CTX_WINSTATION_NOT_FOUND);
@@ -721,11 +796,8 @@ pub unsafe extern "win64" fn LogonIdFromWinStationNameA(
         return FALSE;
     }
     let name = from_ansi(p_winstation_name);
-    if name.eq_ignore_ascii_case("Console") {
-        std::ptr::write_unaligned(p_logon_id, current_session_id());
-        TRUE
-    } else if name.eq_ignore_ascii_case("Services") {
-        std::ptr::write_unaligned(p_logon_id, 0);
+    if let Some(sid) = find_logon_id_by_name(&name) {
+        std::ptr::write_unaligned(p_logon_id, sid);
         TRUE
     } else {
         set_last_error(ERROR_CTX_WINSTATION_NOT_FOUND);
@@ -767,7 +839,7 @@ pub unsafe extern "win64" fn WinStationQueryInformationW(
             let user = if sid == 0 { String::new() } else { current_user_name() };
             let info = WINSTATIONINFORMATIONW {
                 ConnectState: state,
-                WinStationName: copy_wide_fixed(winstation),
+                WinStationName: copy_wide_fixed(&winstation),
                 _pad0: [0; 2],
                 LogonId: sid,
                 _pad1: [0; 4],
@@ -788,10 +860,18 @@ pub unsafe extern "win64" fn WinStationQueryInformationW(
             write_bytes_checked(p_info, info_length, bytes, p_return_length)
         }
         WINSTATION_WIN_STATION_NAME => {
-            let fixed = copy_wide_fixed::<{ WINSTATIONNAME_LENGTH + 1 }>(winstation);
+            let fixed = copy_wide_fixed::<{ WINSTATIONNAME_LENGTH + 1 }>(&winstation);
             let bytes = std::slice::from_raw_parts(
                 fixed.as_ptr() as *const u8,
                 std::mem::size_of_val(&fixed),
+            );
+            write_bytes_checked(p_info, info_length, bytes, p_return_length)
+        }
+        WINSTATION_SHADOW_INFO => {
+            let shadow = station_ops::query_shadow_info(sid);
+            let bytes = std::slice::from_raw_parts(
+                (&shadow as *const WINSTATIONSHADOW) as *const u8,
+                std::mem::size_of::<WINSTATIONSHADOW>(),
             );
             write_bytes_checked(p_info, info_length, bytes, p_return_length)
         }
@@ -897,7 +977,7 @@ pub unsafe extern "win64" fn WinStationQueryInformationA(
             let user = if sid == 0 { String::new() } else { current_user_name() };
             let info = WINSTATIONINFORMATIONA {
                 ConnectState: state,
-                WinStationName: copy_ansi_fixed(winstation),
+                WinStationName: copy_ansi_fixed(&winstation),
                 _pad0: [0; 3],
                 LogonId: sid,
                 _pad1: [0; 4],
@@ -918,7 +998,7 @@ pub unsafe extern "win64" fn WinStationQueryInformationA(
             write_bytes_checked(p_info, info_length, bytes, p_return_length)
         }
         WINSTATION_WIN_STATION_NAME => {
-            let fixed = copy_ansi_fixed::<{ WINSTATIONNAME_LENGTH + 1 }>(winstation);
+            let fixed = copy_ansi_fixed::<{ WINSTATIONNAME_LENGTH + 1 }>(&winstation);
             write_bytes_checked(p_info, info_length, &fixed, p_return_length)
         }
         _ => WinStationQueryInformationW(h_server, logon_id, info_class, p_info, info_length, p_return_length),
@@ -1725,11 +1805,7 @@ mod tests {
 
         for blocked in [
             "RemoteAssistancePrepareSystemRestore",
-            "ServerLicensingOpenW",
-            "WinStationShadow",
             "WinStationQueryLogonCredentialsW",
-            "WinStationRenameW",
-            "_WinStationNotifyLogon",
         ] {
             let stub = crate::lookup("winsta.dll", blocked).expect(blocked);
             assert!(crate::is_wine_stub(stub), "{blocked} must remain wine stub");
@@ -1793,6 +1869,471 @@ mod tests {
             assert_eq!(c1.Value, 1);
             assert_eq!(c2.CounterHead.Result, 0);
             assert_eq!(c2.Value, 0);
+        }
+    }
+
+    #[test]
+    fn new_station_and_licensing_exports_registered() {
+        for (name, expected) in [
+            ("ServerLicensingOpenA", ServerLicensingOpenA as *const ()),
+            ("ServerLicensingOpenW", ServerLicensingOpenW as *const ()),
+            ("ServerLicensingClose", ServerLicensingClose as *const ()),
+            (
+                "ServerLicensingGetAvailablePolicyIds",
+                ServerLicensingGetAvailablePolicyIds as *const (),
+            ),
+            ("ServerLicensingGetPolicy", ServerLicensingGetPolicy as *const ()),
+            ("ServerLicensingSetPolicy", ServerLicensingSetPolicy as *const ()),
+            (
+                "ServerLicensingDeactivateCurrentPolicy",
+                ServerLicensingDeactivateCurrentPolicy as *const (),
+            ),
+            (
+                "ServerLicensingGetPolicyInformationA",
+                ServerLicensingGetPolicyInformationA as *const (),
+            ),
+            (
+                "ServerLicensingGetPolicyInformationW",
+                ServerLicensingGetPolicyInformationW as *const (),
+            ),
+            (
+                "ServerLicensingFreePolicyInformation",
+                ServerLicensingFreePolicyInformation as *const (),
+            ),
+            ("WinStationRenameA", WinStationRenameA as *const ()),
+            ("WinStationRenameW", WinStationRenameW as *const ()),
+            ("WinStationCheckLoopBack", WinStationCheckLoopBack as *const ()),
+            (
+                "WinStationQueryUpdateRequired",
+                WinStationQueryUpdateRequired as *const (),
+            ),
+            (
+                "WinStationBroadcastSystemMessage",
+                WinStationBroadcastSystemMessage as *const (),
+            ),
+            (
+                "WinStationSendWindowMessage",
+                WinStationSendWindowMessage as *const (),
+            ),
+            ("WinStationShadow", WinStationShadow as *const ()),
+            ("WinStationShadowStop", WinStationShadowStop as *const ()),
+            ("_WinStationShadowTarget", _WinStationShadowTarget as *const ()),
+        ] {
+            let ptr = crate::lookup("winsta.dll", name).expect(name);
+            assert_eq!(ptr, expected, "{name}");
+            assert!(!crate::is_wine_stub(ptr), "{name} must not be wine stub");
+        }
+    }
+
+    #[test]
+    fn server_licensing_full_lifecycle() {
+        unsafe {
+            // Remote server and non-pointer reserved value fail honestly.
+            let remote_a = b"remote-lic.invalid\0";
+            assert!(ServerLicensingOpenA(remote_a.as_ptr()).is_null());
+            assert_eq!(get_last_error(), RPC_S_SERVER_UNAVAILABLE);
+
+            let remote_w = to_wide_z("remote-lic.invalid");
+            assert!(ServerLicensingOpenW(remote_w.as_ptr()).is_null());
+            assert_eq!(get_last_error(), RPC_S_SERVER_UNAVAILABLE);
+            assert!(ServerLicensingOpenW(1usize as LPCWSTR).is_null());
+            assert_eq!(get_last_error(), RPC_S_SERVER_UNAVAILABLE);
+
+            // Open local contexts (A & W).
+            let h_a = ServerLicensingOpenA(b"localhost\0".as_ptr());
+            assert!(!h_a.is_null());
+            let h_w = ServerLicensingOpenW(std::ptr::null());
+            assert!(!h_w.is_null());
+
+            // Enumerate available policy IDs with unaligned out pointers.
+            let mut raw_ids = [0u8; 16];
+            let mut raw_cnt = [0u8; 8];
+            let pp_ids = raw_ids.as_mut_ptr().add(1).cast::<*mut ULONG>();
+            let p_cnt = raw_cnt.as_mut_ptr().add(1).cast::<ULONG>();
+            assert_eq!(ServerLicensingGetAvailablePolicyIds(h_w, pp_ids, p_cnt), TRUE);
+            let ids_ptr = pp_ids.read_unaligned();
+            let count = p_cnt.read_unaligned();
+            assert!(!ids_ptr.is_null());
+            assert_eq!(count, 3);
+            let ids: Vec<ULONG> = (0..count as usize)
+                .map(|i| std::ptr::read_unaligned(ids_ptr.add(i)))
+                .collect();
+            assert!(ids.contains(&licensing::POLICY_ID_PER_DEVICE));
+            assert!(ids.contains(&licensing::POLICY_ID_PER_USER));
+            assert!(ids.contains(&licensing::POLICY_ID_NOT_CONFIGURED));
+            assert!(crate::kernel32::memory::LocalFree(ids_ptr as HANDLE).is_null());
+
+            // Set / Get / Deactivate policy.
+            let mut status_raw = [0u8; 8];
+            let p_status = status_raw.as_mut_ptr().add(1).cast::<ULONG>();
+            assert_eq!(
+                ServerLicensingSetPolicy(h_w, licensing::POLICY_ID_PER_USER, p_status),
+                ERROR_SUCCESS
+            );
+            assert_eq!(p_status.read_unaligned(), ERROR_SUCCESS);
+
+            let mut cur_policy = 0u32;
+            assert_eq!(ServerLicensingGetPolicy(h_a, &mut cur_policy), TRUE);
+            assert_eq!(cur_policy, licensing::POLICY_ID_PER_USER);
+
+            // Unknown policy ID reports ERROR_INVALID_PARAMETER in PolicyValue without changing active policy.
+            assert_eq!(ServerLicensingSetPolicy(h_w, 9999, p_status), ERROR_SUCCESS);
+            assert_eq!(p_status.read_unaligned(), ERROR_INVALID_PARAMETER);
+            assert_eq!(ServerLicensingGetPolicy(h_w, &mut cur_policy), TRUE);
+            assert_eq!(cur_policy, licensing::POLICY_ID_PER_USER);
+
+            // Policy information W & A with version clamping (5 -> 1) and free leaving caller slot intact.
+            let mut ver_w = 5u32;
+            let mut info_w: *mut LCPOLICYINFOGENERICW = std::ptr::null_mut();
+            assert_eq!(
+                ServerLicensingGetPolicyInformationW(
+                    h_w,
+                    licensing::POLICY_ID_PER_USER,
+                    &mut ver_w,
+                    &mut info_w,
+                ),
+                TRUE
+            );
+            assert_eq!(ver_w, 1);
+            assert!(!info_w.is_null());
+            let rec_w = std::ptr::read_unaligned(info_w);
+            assert_eq!(rec_w.Version, 1);
+            assert_eq!(from_wide(rec_w.Name), "Per User");
+            assert!(!from_wide(rec_w.Value).is_empty());
+            let saved_w = info_w;
+            ServerLicensingFreePolicyInformation(&mut info_w);
+            assert_eq!(info_w, saved_w); // caller slot is NOT cleared per phnt contract
+
+            let mut ver_a = 0u32;
+            let mut info_a: *mut LCPOLICYINFOGENERICA = std::ptr::null_mut();
+            assert_eq!(
+                ServerLicensingGetPolicyInformationA(
+                    h_a,
+                    licensing::POLICY_ID_PER_DEVICE,
+                    &mut ver_a,
+                    &mut info_a,
+                ),
+                TRUE
+            );
+            assert_eq!(ver_a, 1);
+            assert!(!info_a.is_null());
+            let rec_a = std::ptr::read_unaligned(info_a);
+            assert_eq!(rec_a.Version, 1);
+            assert_eq!(from_ansi(rec_a.Name), "Per Device");
+            ServerLicensingFreePolicyInformation(
+                (&mut info_a as *mut *mut LCPOLICYINFOGENERICA).cast(),
+            );
+
+            // Unknown policy info fails honestly.
+            assert_eq!(
+                ServerLicensingGetPolicyInformationW(h_w, 4242, &mut ver_w, &mut info_w),
+                FALSE
+            );
+            assert_eq!(get_last_error(), ERROR_NOT_FOUND);
+            assert!(info_w.is_null());
+
+            // Deactivate active policy, then verify second deactivate fails and restore default.
+            assert_eq!(ServerLicensingDeactivateCurrentPolicy(h_w), TRUE);
+            assert_eq!(ServerLicensingGetPolicy(h_w, &mut cur_policy), TRUE);
+            assert_eq!(cur_policy, licensing::POLICY_ID_NONE);
+            assert_eq!(ServerLicensingDeactivateCurrentPolicy(h_w), FALSE);
+            assert_eq!(get_last_error(), ERROR_NOT_FOUND);
+
+            assert_eq!(
+                ServerLicensingSetPolicy(h_w, licensing::POLICY_ID_NOT_CONFIGURED, p_status),
+                ERROR_SUCCESS
+            );
+            assert_eq!(p_status.read_unaligned(), ERROR_SUCCESS);
+
+            // Close and verify closed handle is rejected.
+            ServerLicensingClose(h_a);
+            ServerLicensingClose(h_w);
+            assert_eq!(ServerLicensingGetPolicy(h_w, &mut cur_policy), FALSE);
+            assert_eq!(get_last_error(), ERROR_INVALID_HANDLE);
+            ServerLicensingClose(std::ptr::null_mut());
+            ServerLicensingFreePolicyInformation(std::ptr::null_mut());
+        }
+    }
+
+    #[test]
+    fn rename_loopback_update_and_shadow_lifecycle() {
+        unsafe {
+            // 1. WinStationRenameW / WinStationRenameA roundtrip + restore
+            let custom_w = to_wide_z("GuestStation1");
+            assert_eq!(
+                WinStationRenameW(SERVERNAME_CURRENT, LOGONID_CURRENT, custom_w.as_ptr()),
+                TRUE
+            );
+            let mut out_w = [0u16; WINSTATIONNAME_LENGTH + 1];
+            assert_eq!(
+                WinStationNameFromLogonIdW(SERVERNAME_CURRENT, LOGONID_CURRENT, out_w.as_mut_ptr()),
+                TRUE
+            );
+            assert_eq!(from_wide(out_w.as_ptr()), "GuestStation1");
+            let mut lid = 999u32;
+            assert_eq!(
+                LogonIdFromWinStationNameW(SERVERNAME_CURRENT, custom_w.as_ptr(), &mut lid),
+                TRUE
+            );
+            assert_eq!(lid, current_session_id());
+
+            // Duplicate collision with Services (session 0) fails with ERROR_ALREADY_EXISTS.
+            if current_session_id() != 0 {
+                let dup = to_wide_z("Services");
+                assert_eq!(
+                    WinStationRenameW(SERVERNAME_CURRENT, LOGONID_CURRENT, dup.as_ptr()),
+                    FALSE
+                );
+                assert_eq!(get_last_error(), ERROR_ALREADY_EXISTS);
+            }
+            // Empty or null name fails.
+            assert_eq!(
+                WinStationRenameA(SERVERNAME_CURRENT, LOGONID_CURRENT, b"\0".as_ptr()),
+                FALSE
+            );
+            assert_eq!(get_last_error(), ERROR_INVALID_PARAMETER);
+            // Restore via ANSI variant.
+            assert_eq!(
+                WinStationRenameA(SERVERNAME_CURRENT, LOGONID_CURRENT, b"Console\0".as_ptr()),
+                TRUE
+            );
+
+            // 2. WinStationCheckLoopBack (unaligned PBOOLEAN)
+            let mut lb_raw = [0xAAu8; 4];
+            let lb_ptr = lb_raw.as_mut_ptr().add(1);
+            assert_eq!(
+                WinStationCheckLoopBack(
+                    SERVERNAME_CURRENT,
+                    LOGONID_CURRENT,
+                    current_session_id(),
+                    lb_ptr,
+                ),
+                TRUE
+            );
+            assert_eq!(*lb_ptr, 1);
+            if current_session_id() != 0 {
+                assert_eq!(
+                    WinStationCheckLoopBack(SERVERNAME_CURRENT, current_session_id(), 0, lb_ptr),
+                    TRUE
+                );
+                assert_eq!(*lb_ptr, 0);
+            }
+            assert_eq!(
+                WinStationCheckLoopBack(SERVERNAME_CURRENT, 9999, 0, lb_ptr),
+                FALSE
+            );
+            assert_eq!(get_last_error(), ERROR_CTX_WINSTATION_NOT_FOUND);
+
+            // 3. WinStationQueryUpdateRequired (unaligned PBOOLEAN)
+            let mut upd_raw = [0xBBu8; 4];
+            let upd_ptr = upd_raw.as_mut_ptr().add(1);
+            assert_eq!(WinStationQueryUpdateRequired(SERVERNAME_CURRENT, upd_ptr), TRUE);
+            assert_eq!(*upd_ptr, 0);
+            assert_eq!(
+                WinStationQueryUpdateRequired(SERVERNAME_CURRENT, std::ptr::null_mut()),
+                FALSE
+            );
+            assert_eq!(get_last_error(), ERROR_INVALID_PARAMETER);
+
+            // 4. Shadow start / query WINSTATION_SHADOW_INFO / stop + _WinStationShadowTarget
+            if current_session_id() != 0 {
+                // Self-shadow fails with ERROR_CTX_SHADOW_INVALID.
+                assert_eq!(
+                    WinStationShadow(
+                        SERVERNAME_CURRENT,
+                        std::ptr::null(),
+                        LOGONID_CURRENT,
+                        0x6A,
+                        station_ops::KBDCTRL,
+                    ),
+                    FALSE
+                );
+                assert_eq!(get_last_error(), station_ops::ERROR_CTX_SHADOW_INVALID);
+
+                // Invalid modifiers fail.
+                assert_eq!(
+                    WinStationShadow(SERVERNAME_CURRENT, std::ptr::null(), 0, 0x6A, 0x0080),
+                    FALSE
+                );
+                assert_eq!(get_last_error(), ERROR_INVALID_PARAMETER);
+
+                // Start shadow of session 0 from console session.
+                assert_eq!(
+                    WinStationShadow(
+                        SERVERNAME_CURRENT,
+                        std::ptr::null(),
+                        0,
+                        0x6A,
+                        station_ops::KBDCTRL,
+                    ),
+                    TRUE
+                );
+                let mut sh_console: WINSTATIONSHADOW = std::mem::zeroed();
+                let mut ret_len = 0u32;
+                assert_eq!(
+                    WinStationQueryInformationW(
+                        SERVERNAME_CURRENT,
+                        LOGONID_CURRENT,
+                        WINSTATION_SHADOW_INFO,
+                        &mut sh_console as *mut _ as LPVOID,
+                        std::mem::size_of::<WINSTATIONSHADOW>() as ULONG,
+                        &mut ret_len,
+                    ),
+                    TRUE
+                );
+                assert_eq!(ret_len, 16);
+                assert_eq!(sh_console.ShadowState, station_ops::STATE_SHADOWING);
+                assert_eq!(sh_console.SessionId, 0);
+
+                let mut sh_target: WINSTATIONSHADOW = std::mem::zeroed();
+                assert_eq!(
+                    WinStationQueryInformationW(
+                        SERVERNAME_CURRENT,
+                        0,
+                        WINSTATION_SHADOW_INFO,
+                        &mut sh_target as *mut _ as LPVOID,
+                        std::mem::size_of::<WINSTATIONSHADOW>() as ULONG,
+                        &mut ret_len,
+                    ),
+                    TRUE
+                );
+                assert_eq!(sh_target.ShadowState, station_ops::STATE_SHADOWED);
+                assert_eq!(sh_target.SessionId, current_session_id());
+
+                // Stop shadow and verify state resets + second stop fails.
+                assert_eq!(WinStationShadowStop(SERVERNAME_CURRENT, LOGONID_CURRENT, 1), TRUE);
+                assert_eq!(WinStationShadowStop(SERVERNAME_CURRENT, LOGONID_CURRENT, 1), FALSE);
+                assert_eq!(get_last_error(), station_ops::ERROR_CTX_SHADOW_NOT_RUNNING);
+            }
+
+            // _WinStationShadowTarget with exact 0x28E8 config and 0x80 address buffers.
+            let cfg = vec![0u8; station_ops::WINSTATIONCONFIG2W_LENGTH];
+            let addr = [0u8; station_ops::STACK_ADDRESS_LENGTH];
+            let client = to_wide_z("SHADOWCLIENT");
+            assert_eq!(
+                _WinStationShadowTarget(
+                    SERVERNAME_CURRENT,
+                    LOGONID_CURRENT,
+                    std::ptr::null(),
+                    addr.as_ptr(),
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                ),
+                0xC000_000Du32 as i32
+            );
+            assert_eq!(
+                _WinStationShadowTarget(
+                    SERVERNAME_CURRENT,
+                    LOGONID_CURRENT,
+                    cfg.as_ptr(),
+                    addr.as_ptr(),
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    client.as_ptr(),
+                    client.len() as ULONG,
+                ),
+                0
+            );
+            assert_eq!(WinStationShadowStop(SERVERNAME_CURRENT, LOGONID_CURRENT, 0), TRUE);
+        }
+    }
+
+    #[test]
+    fn broadcast_and_send_window_message_validation() {
+        unsafe {
+            // BroadcastSystemMessage to session 0 (non-interactive) and local console (unaligned response).
+            let mut resp_raw = [0u8; 8];
+            let resp_ptr = resp_raw.as_mut_ptr().add(1).cast::<LONG>();
+            let mut recips_raw = [0u8; 8];
+            let recips_ptr = recips_raw.as_mut_ptr().add(1).cast::<ULONG>();
+            recips_ptr.write_unaligned(0x8); // BSM_APPLICATIONS
+            assert_eq!(
+                WinStationBroadcastSystemMessage(
+                    SERVERNAME_CURRENT,
+                    0,
+                    0,
+                    100,
+                    0,
+                    recips_ptr,
+                    26, // WM_SETTINGCHANGE
+                    0,
+                    0,
+                    resp_ptr,
+                ),
+                TRUE
+            );
+            assert_eq!(resp_ptr.read_unaligned(), 1);
+
+            // Unknown session fails honestly.
+            assert_eq!(
+                WinStationBroadcastSystemMessage(
+                    SERVERNAME_CURRENT,
+                    0,
+                    9999,
+                    100,
+                    0,
+                    recips_ptr,
+                    26,
+                    0,
+                    0,
+                    resp_ptr,
+                ),
+                FALSE
+            );
+            assert_eq!(get_last_error(), ERROR_CTX_WINSTATION_NOT_FOUND);
+
+            // SendWindowMessage rejects null result, invalid HWND, and unknown session.
+            assert_eq!(
+                WinStationSendWindowMessage(
+                    SERVERNAME_CURRENT,
+                    LOGONID_CURRENT,
+                    0x10040,
+                    0,
+                    26,
+                    0,
+                    0,
+                    std::ptr::null_mut(),
+                ),
+                FALSE
+            );
+            assert_eq!(get_last_error(), ERROR_INVALID_PARAMETER);
+
+            let mut res_out = 0u32;
+            assert_eq!(
+                WinStationSendWindowMessage(
+                    SERVERNAME_CURRENT,
+                    LOGONID_CURRENT,
+                    0,
+                    0,
+                    26,
+                    0,
+                    0,
+                    &mut res_out,
+                ),
+                FALSE
+            );
+            assert_eq!(get_last_error(), ERROR_INVALID_WINDOW_HANDLE);
+
+            assert_eq!(
+                WinStationSendWindowMessage(
+                    SERVERNAME_CURRENT,
+                    9999,
+                    0x10040,
+                    0,
+                    26,
+                    0,
+                    0,
+                    &mut res_out,
+                ),
+                FALSE
+            );
+            assert_eq!(get_last_error(), ERROR_CTX_WINSTATION_NOT_FOUND);
         }
     }
 }

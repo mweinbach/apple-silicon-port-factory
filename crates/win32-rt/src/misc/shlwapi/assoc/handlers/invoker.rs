@@ -84,7 +84,7 @@ unsafe fn extension(items: LPVOID, index: u32) -> Option<String> {
 impl Invocation {
     unsafe fn prepare(this: Item, object: LPVOID) -> Result<Self, HRESULT> {
         Ok(Self {
-            handler: ComObj::inner(this).clone(),
+            handler: ITEMS.pin(this).ok_or(E_INVALIDARG)?,
             selection: selection(object)?,
         })
     }

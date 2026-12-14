@@ -237,6 +237,18 @@ pub(crate) struct KtmTransactionManagerObj {
 }
 
 impl KtmTransactionManagerObj {
+    // Check the same log mapping used by rename and reopen under their
+    // lock order. A volatile manager has no recoverable clock to publish.
+    pub(super) fn probe_log(&self) -> Result<(), u32> {
+        let mut reg = tm_registry().lock().unwrap_or_else(|e| e.into_inner());
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let name = state.log_file_name.as_deref().ok_or(ERROR_TM_VOLATILE)?;
+        if reg.by_log.get(&canonical_log_key(name)) != Some(&self.id) {
+            return Err(ERROR_TRANSACTIONMANAGER_NOT_FOUND);
+        }
+        reg.closed_durable.try_reserve(1).map_err(|_| ERROR_NOT_ENOUGH_MEMORY)
+    }
+
     pub(super) fn is_volatile(&self) -> bool {
         (self.create_options & TRANSACTION_MANAGER_VOLATILE) != 0
     }

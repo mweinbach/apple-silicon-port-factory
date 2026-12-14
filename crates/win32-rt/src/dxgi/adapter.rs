@@ -82,7 +82,29 @@ impl Drop for Adapter {
 
 static ADAPTER_CLASS: OnceLock<Class> = OnceLock::new();
 
+// Raw pointers passed to layered-device creation need allocation identity.
+// A guest can copy an adapter vtable without owning an adapter.
+static LIVE_ADAPTERS: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<usize>>> =
+    std::sync::LazyLock::new(Default::default);
+
+pub(crate) fn retain_live_adapter(ptr: *mut c_void) -> bool {
+    let live = LIVE_ADAPTERS.lock().unwrap();
+    if !live.contains(&(ptr as usize)) {
+        return false;
+    }
+    let adapter = unsafe { &*ptr.cast::<Obj<Adapter>>() };
+    use std::sync::atomic::Ordering;
+    adapter.vtbl == Adapter::class().vtbl && adapter.refs.fetch_update(
+        Ordering::AcqRel, Ordering::Acquire, |n| if n == 0 { None } else { n.checked_add(1) }
+    ).is_ok()
+}
+
 impl ComClass for Adapter {
+    fn final_release(&self) {
+        let address = self as *const Self as usize - std::mem::offset_of!(Obj<Self>, inner);
+        LIVE_ADAPTERS.lock().unwrap().remove(&address);
+    }
+
     fn class() -> &'static Class {
         class_once(&ADAPTER_CLASS, || {
             let mut s = dxgi_object_slots::<Adapter>();
@@ -114,7 +136,9 @@ type PA = *mut Obj<Adapter>;
 
 pub unsafe fn new_adapter(factory: *mut Obj<Factory>) -> PA {
     Obj::add_ref(factory);
-    Obj::new(Adapter { factory })
+    let adapter = Obj::new(Adapter { factory });
+    LIVE_ADAPTERS.lock().unwrap().insert(adapter as usize);
+    adapter
 }
 
 unsafe extern "win64" fn adapter_get_parent(this: PA, riid: *const Guid, out: *mut *mut c_void) -> HRESULT {

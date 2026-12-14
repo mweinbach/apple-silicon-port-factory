@@ -53,6 +53,9 @@ impl Motion {
 #[derive(Clone, Debug)]
 pub(super) struct Inertia {
     previous: Instant,
+    // Guest timestamps belong to one inertia run, not to the handle.
+    guest_ms: Option<u32>,
+    initial_time_set: bool,
     direction: Position,
     translation: Motion,
     rotation: Motion,
@@ -71,6 +74,8 @@ impl Inertia {
         let speed = v.velocity_x.hypot(v.velocity_y);
         let motion = Self {
             previous: Instant::now(),
+            guest_ms: None,
+            initial_time_set: false,
             direction: if speed > 0.0 {
                 Position {
                     x: v.velocity_x / speed,
@@ -138,6 +143,70 @@ impl Inertia {
 }
 
 impl Gesture {
+    pub(in crate::misc::ninput) fn inertia_end(
+        &self,
+    ) -> Option<(MANIPULATION_TRANSFORM, u32, u32, u32)> {
+        let mut motion = self.inertia.clone()?;
+        let duration = |axis: Motion| {
+            if axis.speed == 0.0 {
+                0.0
+            } else {
+                axis.speed.abs() / axis.deceleration
+            }
+        };
+        let translation = duration(motion.translation);
+        let rotation = duration(motion.rotation);
+        let mut expansion = duration(motion.expansion);
+        // Contraction can reach radius zero before deceleration stops it.
+        let speed = -motion.expansion.speed;
+        let radius = f64::from(motion.radius);
+        let discriminant = speed * speed - 2.0 * motion.expansion.deceleration * radius;
+        if speed > 0.0 && discriminant > 0.0 {
+            expansion = 2.0 * radius / (speed + discriminant.sqrt());
+        }
+        let (delta, _) = motion.step(f64::INFINITY);
+        Some((
+            delta,
+            translation.ceil() as u32,
+            rotation.ceil() as u32,
+            expansion.ceil() as u32,
+        ))
+    }
+
+    pub(in crate::misc::ninput) fn predict(&self, ms: f64) -> MANIPULATION_TRANSFORM {
+        self.inertia
+            .clone()
+            .map_or_else(identity, |mut motion| motion.step(ms).0)
+    }
+
+    pub(in crate::misc::ninput) fn set_initial_ms(&mut self, ms: u32) -> bool {
+        let Some(motion) = self.inertia.as_mut() else {
+            return false;
+        };
+        if motion.initial_time_set {
+            return false;
+        }
+        motion.initial_time_set = true;
+        motion.guest_ms = Some(ms);
+        true
+    }
+
+    pub(in crate::misc::ninput) fn tick_guest(&mut self, ms: u32) -> Result<Option<Output>, ()> {
+        let Some(motion) = self.inertia.as_mut() else {
+            return Ok(None);
+        };
+        let elapsed = ms.wrapping_sub(*motion.guest_ms.get_or_insert(ms));
+        if elapsed > 0x8000_0000 || (elapsed == 0x8000_0000 && ms >= 0x8000_0000) {
+            return Err(());
+        }
+        motion.guest_ms = Some(ms);
+        if elapsed == 0 {
+            return Ok(None);
+        }
+        motion.previous = Instant::now();
+        Ok(self.advance(f64::from(elapsed)))
+    }
+
     pub(in crate::misc::ninput) fn tick(&mut self, now: Instant) -> Option<Output> {
         let motion = self.inertia.as_mut()?;
         let dt = now.saturating_duration_since(motion.previous).as_secs_f64() * 1000.0;
@@ -145,6 +214,12 @@ impl Gesture {
             return None;
         }
         motion.previous = now;
+        motion.guest_ms = None;
+        self.advance(dt)
+    }
+
+    fn advance(&mut self, dt: f64) -> Option<Output> {
+        let motion = self.inertia.as_mut()?;
         let (delta, velocity) = motion.step(dt);
         let done = !motion.active();
         self.velocity = velocity;

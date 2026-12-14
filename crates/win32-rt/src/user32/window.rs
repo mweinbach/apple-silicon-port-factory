@@ -56,12 +56,15 @@ pub(super) fn poll_window_timers() -> u32 {
 mod deferred;
 // @exports BeginDeferWindowPos DeferWindowPos EndDeferWindowPos
 pub use deferred::{BeginDeferWindowPos, DeferWindowPos, EndDeferWindowPos};
+pub(crate) use deferred::is_valid_dwp;
 
 mod desktop;
 // @exports GetShellWindow SetShellWindow SetShellWindowEx GetProgmanWindow SetProgmanWindow
+// @exports GetShellChangeNotifyWindow SetShellChangeNotifyWindow
 // @exports GetTaskmanWindow SetTaskmanWindow PaintDesktop
 // @exports RegisterShellHookWindow DeregisterShellHookWindow
 pub use desktop::{
+    GetShellChangeNotifyWindow, SetShellChangeNotifyWindow,
     DeregisterShellHookWindow, GetProgmanWindow, GetShellWindow, GetTaskmanWindow, PaintDesktop,
     RegisterShellHookWindow, SetProgmanWindow, SetShellWindow, SetShellWindowEx, SetTaskmanWindow,
 };
@@ -273,6 +276,26 @@ pub struct WinData {
     pub(crate) suppress_display_change: bool,
     /// Per-window application IME compatibility level (`NtUserGetAppImeLevel` / `NtUserSetAppImeLevel`).
     pub(crate) app_ime_level: u32,
+    /// Per-window touch/pen visual feedback overrides (`FEEDBACK_TYPE` 1..=11).
+    pub(crate) feedback_settings: [Option<bool>; 12],
+    /// Per-control PMv2 dialog DPI change behavior (`DCDC_*` bitmask).
+    pub(crate) dialog_ctrl_dpi_behavior: u32,
+    /// Dialog state pointer stored via `NtUserSetDialogPointer`.
+    pub(crate) dialog_pointer: usize,
+    /// Message box marker flag (`WFMSGBOX`, set via `NtUserSetMsgBox`).
+    pub(crate) is_msgbox: bool,
+    /// Z-order window band (`ZBID_*`, default `ZBID_DESKTOP = 1`).
+    pub(crate) window_band: u32,
+    /// Explicit window DPI override (`NtUserSetDpiForWindow` / `NtUserForceWindowToDpiForTest`).
+    pub(crate) override_dpi: Option<u32>,
+    /// True while DPI change notifications are deferred (`NtUserDeferWindowDpiChanges`).
+    pub(crate) dpi_changes_deferred: bool,
+    /// Deferred target DPI awaiting `NtUserRestoreWindowDpiChanges`.
+    pub(crate) deferred_dpi: Option<u32>,
+    /// Saved DPI override prior to `NtUserDeferWindowDpiChanges`.
+    pub(crate) pre_defer_dpi: Option<u32>,
+    /// Last IME show status delivered to this window (`NtUserBroadcastImeShowStatusChange` / `NtUserCheckImeShowStatusInThread`).
+    pub(crate) ime_show_notified: Option<bool>,
 }
 
 pub struct Window {
@@ -1084,6 +1107,16 @@ pub unsafe fn create_window(mut a: CreateArgs) -> usize {
             inherited_monitor: None,
             suppress_display_change: false,
             app_ime_level: 0,
+            feedback_settings: [None; 12],
+            dialog_ctrl_dpi_behavior: 0,
+            dialog_pointer: 0,
+            is_msgbox: false,
+            window_band: 1,
+            override_dpi: None,
+            dpi_changes_deferred: false,
+            deferred_dpi: None,
+            pre_defer_dpi: None,
+            ime_show_notified: None,
         }),
     });
     {
@@ -1361,8 +1394,20 @@ fn free_window(hwnd: usize) {
     // Retire touch ownership before purging the queue. Late delivery must
     // not enqueue new input destined for this destroyed HWND.
     super::misc::forget_window_settings(hwnd);
+    crate::misc::win32u::retire_magnification_window(hwnd);
+    crate::misc::win32u::retire_dcomp_target_window(hwnd);
+    crate::misc::win32u::retire_visual_window(hwnd);
+    crate::misc::combase::comwin110::on_window_destroyed(hwnd);
     if let Some(w) = w {
         if let Some(q) = message::queue_of(w.tid) {
+            {
+                let mut slots = q.dispatcher_windows.lock().unwrap_or_else(|e| e.into_inner());
+                for slot in slots.iter_mut() {
+                    if slot.as_ptr() == Arc::as_ptr(&w) {
+                        *slot = Default::default();
+                    }
+                }
+            }
             q.purge_window(hwnd);
         }
         let (native, native_control) = {
@@ -3635,11 +3680,19 @@ pub unsafe extern "win64" fn GetDpiForWindow(hwnd: HWND) -> u32 {
         set_error(e::INVALID_WINDOW_HANDLE);
         return 0;
     };
+    if let Some(d) = w.data().override_dpi {
+        return d;
+    }
     match w.dpi_context & 0xf {
         0 => 96,
         1 => dpi(),
         _ => super::monitor::dpi_for_window(h),
     }
+}
+
+pub(crate) unsafe fn apply_dpi_change(hwnd: usize, old_dpi: u32, new_dpi: u32) {
+    let Some(w) = get(hwnd) else { return };
+    dpi_changes::notify_with_relayout(&w, old_dpi, new_dpi);
 }
 
 pub unsafe extern "win64" fn GetDpiForSystem() -> u32 {
@@ -3744,6 +3797,16 @@ pub(crate) fn create_virtual_dialog_hwnd(
             inherited_monitor: None,
             suppress_display_change: false,
             app_ime_level: 0,
+            feedback_settings: [None; 12],
+            dialog_ctrl_dpi_behavior: 0,
+            dialog_pointer: 0,
+            is_msgbox: false,
+            window_band: 1,
+            override_dpi: None,
+            dpi_changes_deferred: false,
+            deferred_dpi: None,
+            pre_defer_dpi: None,
+            ime_show_notified: None,
         }),
     });
     table().write().unwrap().map.insert(hwnd, win);

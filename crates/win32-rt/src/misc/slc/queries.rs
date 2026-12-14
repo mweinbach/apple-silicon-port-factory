@@ -16,10 +16,10 @@ use std::ptr::null_mut;
 const SL_ID_APPLICATION: u32 = 0;
 const SL_ID_PRODUCT_SKU: u32 = 1;
 const SL_ID_LAST: u32 = 8;
-const SL_E_NOT_SUPPORTED: HRESULT = 0xc004_f016u32 as i32;
+pub(super) const SL_E_NOT_SUPPORTED: HRESULT = 0xc004_f016u32 as i32;
 
 // Windows platform application ID shared by desktop product SKUs.
-const WINDOWS_APPLICATION_ID: GUID = GUID {
+pub(super) const WINDOWS_APPLICATION_ID: GUID = GUID {
     data1: 0x55c9_2734,
     data2: 0xd682,
     data3: 0x4d71,
@@ -27,7 +27,7 @@ const WINDOWS_APPLICATION_ID: GUID = GUID {
 };
 
 pub(super) type Id = (u32, u16, u16, [u8; 8]);
-const fn key(id: GUID) -> Id {
+pub(super) const fn key(id: GUID) -> Id {
     (id.data1, id.data2, id.data3, id.data4)
 }
 
@@ -65,7 +65,7 @@ pub(super) fn outputs(fields: &[(usize, usize)]) -> bool {
     })
 }
 
-pub(super) fn valid(session: HANDLE) -> bool {
+pub(in crate::misc) fn valid(session: HANDLE) -> bool {
     !session.is_null()
         && super::slc_handles()
             .lock()

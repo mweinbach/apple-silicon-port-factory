@@ -26,6 +26,8 @@ pub(super) struct Metadata {
 impl Registry {
     pub(super) fn record_write(&mut self, path: &str) {
         self.metadata.entry(path.to_owned()).or_default().modified = now_filetime();
+        crate::misc::kernelbase::note_tz_registry_write(path);
+        crate::misc::msi::note_msi_registry_write();
     }
 
     fn attributes(&self, path: &str) -> (&str, u64) {
@@ -210,6 +212,73 @@ fn owned_data(bytes: &[u8]) -> Result<Vec<u8>, u32> {
         .map_err(|_| ERROR_NOT_ENOUGH_MEMORY)?;
     data.extend_from_slice(bytes);
     Ok(data)
+}
+
+// OpenNT srvini.c, BaseSrvSaveMappingTarget. Only '#' mappings participate
+// in initial import. USR: selects the user hive; absolute paths are system.
+fn ini_import_scope(value: &super::RegValue) -> u32 {
+    if value.ty != super::REG_SZ || value.data.len() % 2 != 0 || value.data.len() > 65536 {
+        return 0;
+    }
+    let units = value.data.chunks_exact(2)
+        .map(|b| u16::from_le_bytes([b[0], b[1]]))
+        .take_while(|&c| c != 0);
+    let Ok(target) = char::decode_utf16(units).collect::<Result<String, _>>() else { return 0 };
+    let path = target.trim_start_matches(['!', '@', '#']);
+    if !target[..target.len() - path.len()].contains('#') {
+        return 0;
+    }
+    if path.is_empty() || path.starts_with('\\') {
+        return 1;
+    }
+    match path.get(..4) {
+        Some(prefix) if !path[4..].starts_with('\\') && prefix.eq_ignore_ascii_case("USR:") => 2,
+        Some(prefix) if !path[4..].starts_with('\\') && prefix.eq_ignore_ascii_case("SYS:") => 1,
+        _ => 0,
+    }
+}
+
+/// Capture whole file / application / variable triples in one registry view.
+/// No guest pointer is accessed while taking this snapshot.
+pub(crate) fn win31_ini_mappings(flags: u32, capacity: usize) -> Vec<u16> {
+    const ROOT: &str = r"hklm\software\microsoft\windows nt\currentversion\inifilemapping";
+    let reg = registry().lock().unwrap();
+    let mut out = Vec::new();
+    for (path, values) in reg.keys.range(ROOT.to_owned()..) {
+        let Some(rest) = path.strip_prefix(ROOT) else { break };
+        let (file, section) = if rest.is_empty() {
+            ("", None)
+        } else if let Some(tail) = rest.strip_prefix('\\') {
+            if let Some((file, section)) = tail.split_once('\\') {
+                if section.contains('\\') { continue }
+                let parent = &path[..path.len() - section.len() - 1];
+                (reg.key_names.get(parent).map_or(file, String::as_str),
+                 Some(reg.key_names.get(path).map_or(section, String::as_str)))
+            } else {
+                (reg.key_names.get(path).map_or(tail, String::as_str), None)
+            }
+        } else {
+            continue;
+        };
+        for value in values.values() {
+            if (rest.is_empty() && !value.name.is_empty()) || flags & ini_import_scope(value) == 0 {
+                continue;
+            }
+            let fields = match section {
+                Some(section) => [file, section, value.name.as_str()],
+                None => [file, value.name.as_str(), ""],
+            };
+            let len: usize = fields.iter().map(|s| s.encode_utf16().count() + 1).sum();
+            // BaseDllCheckInitFromIniFile uses a strict inequality even
+            // after allowing for the list terminator. Skip non-fitting rows.
+            if out.len() + len + 1 < capacity {
+                for field in fields {
+                    out.extend(field.encode_utf16().chain([0]));
+                }
+            }
+        }
+    }
+    out
 }
 
 /// RtlQueryRegistryValues callbacks may reenter the registry. Capture all

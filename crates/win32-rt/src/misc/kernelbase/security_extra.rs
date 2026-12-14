@@ -616,8 +616,48 @@ pub unsafe extern "win64" fn AccessCheckByTypeResultListAndAuditAlarmW(
     }
 }
 
+#[cfg(not(target_arch = "aarch64"))]
+pub use audit_by_handle as AccessCheckByTypeResultListAndAuditAlarmByHandleW;
+
+// The ARM64 host dispatcher forwards only slots 1..=16. Slot 17 in its
+// native frame contains a saved register, not the guest's output pointer.
+#[cfg(target_arch = "aarch64")]
 #[allow(clippy::too_many_arguments)]
 pub unsafe extern "win64" fn AccessCheckByTypeResultListAndAuditAlarmByHandleW(
+    subsystem: LPCWSTR,
+    handle_id: LPVOID,
+    client_token: HANDLE,
+    object_type_name: LPCWSTR,
+    object_name: LPCWSTR,
+    sd: *const u8,
+    principal: *const u8,
+    desired: u32,
+    audit_type_slot: usize,
+    flags_slot: usize,
+    list: *const u8,
+    count_slot: usize,
+    mapping: *const u8,
+    object_creation_slot: usize,
+    granted_list: *mut u32,
+    status_list: *mut u32,
+) -> BOOL {
+    let (rsp, limit) = crate::incoming_rsp();
+    // The published window starts at the caller's 32 bytes of shadow space.
+    if rsp == 0 || limit.saturating_sub(rsp) < 17 * 8 {
+        return guest::fail(err::ERROR_NOACCESS);
+    }
+    let Ok(slot) = guest::read::<8>((rsp + 16 * 8) as *const u8) else {
+        return guest::fail(err::ERROR_NOACCESS);
+    };
+    audit_by_handle(
+        subsystem, handle_id, client_token, object_type_name, object_name, sd, principal,
+        desired, audit_type_slot, flags_slot, list, count_slot, mapping, object_creation_slot,
+        granted_list, status_list, u64::from_le_bytes(slot) as *mut BOOL,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "win64" fn audit_by_handle(
     subsystem: LPCWSTR,
     _handle_id: LPVOID,
     client_token: HANDLE,
@@ -901,7 +941,7 @@ mod tests {
         unsafe {
             // Unmapped generic access fails before token lookup.
             assert_eq!(
-                AccessCheckByTypeResultListAndAuditAlarmByHandleW(
+                audit_by_handle(
                     sub.as_ptr(),
                     null_mut(),
                     tok,
@@ -926,7 +966,7 @@ mod tests {
 
             // Missing SeAuditPrivilege returns ERROR_PRIVILEGE_NOT_HELD.
             assert_eq!(
-                AccessCheckByTypeResultListAndAuditAlarmByHandleW(
+                audit_by_handle(
                     sub.as_ptr(),
                     null_mut(),
                     tok,
@@ -951,7 +991,7 @@ mod tests {
 
             // AUDIT_ALLOW_NO_PRIVILEGE reaches the unsupported audit-log boundary.
             assert_eq!(
-                AccessCheckByTypeResultListAndAuditAlarmByHandleW(
+                audit_by_handle(
                     sub.as_ptr(),
                     null_mut(),
                     tok,

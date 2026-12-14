@@ -55,7 +55,7 @@ struct Activity {
     active: Vec<ThreadId>,
 }
 
-struct Registration {
+pub(super) struct Registration {
     cookie: usize,
     callback: usize,
     context: usize,
@@ -64,7 +64,17 @@ struct Registration {
 }
 
 impl Registration {
-    fn dispatch(&self, call: impl FnOnce(usize, usize)) {
+    pub(super) fn new(cookie: usize, callback: usize, context: usize) -> Self {
+        Self {
+            cookie,
+            callback,
+            context,
+            activity: Mutex::default(),
+            released: Condvar::new(),
+        }
+    }
+
+    pub(super) fn dispatch(&self, call: impl FnOnce(usize, usize)) {
         let mut activity = self.activity.lock().unwrap();
         if activity.removed {
             return;
@@ -85,7 +95,7 @@ impl Registration {
 
     // Once this returns the guest can retire its context. Recursion and
     // self-unregistration must not wait on the caller's own stack frames.
-    fn retire(&self) {
+    pub(super) fn retire(&self) {
         let mut activity = self.activity.lock().unwrap();
         activity.removed = true;
         let current = std::thread::current().id();
@@ -127,13 +137,7 @@ pub unsafe extern "win64" fn LdrRegisterDllNotification(
     if registry::write(cookie.cast(), &id.to_le_bytes()).is_err() {
         return STATUS_ACCESS_VIOLATION;
     }
-    callbacks.push(Arc::new(Registration {
-        cookie: id,
-        callback,
-        context: context as usize,
-        activity: Mutex::default(),
-        released: Condvar::new(),
-    }));
+    callbacks.push(Arc::new(Registration::new(id, callback, context as usize)));
     STATUS_SUCCESS
 }
 
@@ -250,13 +254,20 @@ fn counted(text: &str) -> (Vec<u16>, UNICODE_STRING) {
 /// dispatcher, and keep the image mapped during synchronous notification.
 pub unsafe fn notify_module(loaded: bool, base: usize, size: u32, path: &str) {
     let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
-    if !loaded {
+    if loaded {
+        // Module acquisition has already succeeded. A failed probe is
+        // diagnostic only and leaves this module without an implicit context.
+        let _ = super::manifest_prober::probe_module(base, path);
+    } else {
+        super::manifest_prober::release_module(base);
+        super::alternate_resources::release(base);
         trace_unload(base, size, name);
     }
     let listeners = CALLBACKS.lock().unwrap().clone();
     if listeners.is_empty() {
         return;
     }
+    let _active = loaded.then(|| super::manifest_prober::activate_module(base));
     let (_full, full_name) = counted(path);
     let (_short, base_name) = counted(name);
     let info = Notification {

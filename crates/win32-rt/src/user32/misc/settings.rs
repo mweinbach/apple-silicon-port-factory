@@ -8,11 +8,19 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+const AR_DISABLED: u32 = 0x01;
 const AR_MULTIMON: u32 = 0x08;
 const AR_NOT_SUPPORTED: u32 = 0x20;
 const ORIENTATIONS: u32 = 0x0f;
 static PREFERENCE: AtomicU32 = AtomicU32::new(0);
+static AUTO_ROTATION_DISABLED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 static REASONS: OnceLock<Mutex<HashMap<usize, Vec<u16>>>> = OnceLock::new();
+
+pub(crate) fn set_auto_rotation(enable: bool) -> BOOL {
+    AUTO_ROTATION_DISABLED.store(!enable, Ordering::Release);
+    TRUE
+}
 
 fn failed(error: u32) -> BOOL {
     set_error(error);
@@ -39,7 +47,12 @@ pub unsafe extern "win64" fn GetAutoRotationState(state: *mut u32) -> BOOL {
     } else {
         0
     };
-    write(state, AR_NOT_SUPPORTED | multi)
+    let disabled = if AUTO_ROTATION_DISABLED.load(Ordering::Acquire) {
+        AR_DISABLED
+    } else {
+        0
+    };
+    write(state, AR_NOT_SUPPORTED | multi | disabled)
 }
 
 pub unsafe extern "win64" fn GetDisplayAutoRotationPreferences(orientation: *mut u32) -> BOOL {

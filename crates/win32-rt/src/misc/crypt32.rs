@@ -24,6 +24,14 @@ mod signature;
 pub use signature::{
     CryptVerifyCertificateSignature, CryptVerifyCertificateSignatureEx,
 };
+mod retail50;
+mod capi102;
+pub use capi102::*;
+// @exports CryptEnumProvidersU CryptSetProviderU CryptSignHashU CryptVerifySignatureU
+// @exports RegCreateHKCUKeyExU RegCreateKeyExU RegDeleteValueU RegEnumValueU
+// @exports RegOpenHKCUKeyExU RegOpenKeyExU RegQueryInfoKeyU RegQueryValueExU RegSetValueExU
+pub use retail50::*;
+// @exports CryptLoadSip I_CryptGetDefaultCryptProvForEncrypt I_CryptInsertLruEntry I_CryptReleaseLruEntry
 mod runtime;
 // @exports CryptCloseAsyncHandle CryptCreateAsyncHandle CryptGetAsyncParam
 // @exports CryptSetAsyncParam I_CryptCreateLruCache I_CryptCreateLruEntry
@@ -33,8 +41,7 @@ mod runtime;
 // @exports I_CryptUninstallAsn1Module
 pub use runtime::{
     CryptCloseAsyncHandle, CryptCreateAsyncHandle, CryptGetAsyncParam, CryptSetAsyncParam,
-    I_CryptCreateLruCache, I_CryptCreateLruEntry, I_CryptFindLruEntry, I_CryptFindLruEntryData,
-    I_CryptFlushLruCache, I_CryptFreeLruCache, I_CryptGetAsn1Decoder, I_CryptGetAsn1Encoder,
+    I_CryptGetAsn1Decoder, I_CryptGetAsn1Encoder,
     I_CryptGetOssGlobal, I_CryptInstallAsn1Module, I_CryptInstallOssGlobal,
     I_CryptUninstallAsn1Module,
 };
@@ -55,7 +62,17 @@ pub use oid::registry::{
     CryptSetOIDFunctionValue, CryptUnregisterDefaultOIDFunction, CryptUnregisterOIDFunction,
     CryptUnregisterOIDInfo,
 };
+mod extra_more;
+// @exports CryptDecryptAndVerifyMessageSignature CryptDecryptMessage CryptExportPKCS8
+// @exports CryptImportPKCS8 CryptMsgCountersignEncoded CryptSignAndEncryptMessage
+// @exports CryptSignMessageWithKey
+pub use extra_more::{
+    CryptDecryptAndVerifyMessageSignature, CryptDecryptMessage, CryptExportPKCS8,
+    CryptImportPKCS8, CryptMsgCountersignEncoded, CryptSignAndEncryptMessage, CryptSignMessageWithKey,
+};
 mod pkcs;
+// @exports CryptMsgCountersign
+pub use pkcs::countersign::CryptMsgCountersign;
 // @exports CryptEncryptMessage CryptMsgEncodeAndSignCTL CryptMsgSignCTL
 // @exports CryptSignMessage CryptVerifyDetachedMessageSignature CryptVerifyMessageSignatureWithKey
 // @exports CryptMsgGetAndVerifySigner CryptMsgVerifyCountersignatureEncoded

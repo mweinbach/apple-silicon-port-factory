@@ -981,7 +981,16 @@ fn virtual_desktop_registration_is_exclusive_and_follows_window_lifetime() {
         assert!(SetTaskmanWindow(null_mut()).is_null());
         assert_eq!(SetTaskmanWindow(list), list);
         assert_eq!(GetTaskmanWindow(), list);
+        assert!(GetShellChangeNotifyWindow().is_null());
+        assert_eq!(SetShellChangeNotifyWindow(root), TRUE);
+        assert_eq!(GetShellChangeNotifyWindow(), root);
+        assert_eq!(SetShellChangeNotifyWindow(0xdead as HWND), FALSE);
+        assert_eq!(GetShellChangeNotifyWindow(), root);
+        assert_eq!(crate::misc::win32u::NtUserCallOneParam(list as usize, 83), 1);
+        assert_eq!(GetShellChangeNotifyWindow(), list);
+        assert_eq!(GetShellWindow(), shell);
         assert_eq!(DestroyWindow(shell), TRUE);
+        assert!(GetShellChangeNotifyWindow().is_null());
         assert!(GetShellWindow().is_null());
         assert!(GetProgmanWindow().is_null());
         assert!(GetTaskmanWindow().is_null());

@@ -58,6 +58,13 @@ pub use software::{
 // @exports GetComponentIDFromCLSSPEC GetSoftwareUpdateInfo IEInstallScope SetSoftwareUpdateAdvertisementState
 
 mod features;
+mod retail;
+pub use retail::{
+    CDLGetLongPathNameA, CDLGetLongPathNameW, GetMarkOfTheWeb, PrivateCoInstall,
+    URLDownloadA, URLDownloadW, UrlMkBuildVersion, ZonesReInit,
+};
+// @exports CDLGetLongPathNameA CDLGetLongPathNameW GetMarkOfTheWeb PrivateCoInstall
+// @exports URLDownloadA URLDownloadW UrlMkBuildVersion ZonesReInit
 pub(in crate::misc) use features::IsInternetESCEnabledLocal;
 pub use features::{
     CoInternetIsFeatureEnabled, CoInternetIsFeatureEnabledForUrl,
@@ -242,6 +249,8 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
 ];
 
 pub static ORDINALS: &[(u16, &str)] = &[
+    (1, "CDLGetLongPathNameA"),
+    (2, "CDLGetLongPathNameW"),
     (108, "#108"),
     (111, "#111"),
     (328, "VariantCompare"),

@@ -77,6 +77,7 @@ const D3DX9: Names = &[
     ("D3DXCreateAnimationController", 24),
     ("D3DXCreateBox", 24),
     ("D3DXCreateBuffer", 24),
+    ("D3DXCreateCompressedAnimationSet", 24),
     ("D3DXCreateCubeTexture", 24),
     ("D3DXCreateCubeTextureFromFileA", 24),
     ("D3DXCreateCubeTextureFromFileExA", 24),

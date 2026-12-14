@@ -377,6 +377,109 @@ constructors!(
     io_short_move
 );
 
+pub(in crate::misc) unsafe fn copy_gcount(dst: *mut u8, src: *const u8) {
+    count(dst, gcount(src));
+}
+
+// VC6 basic_istream and basic_iostream implicitly export a copy constructor
+// (taking the MSVC virtual-base hidden `most` parameter) and a copy
+// assignment operator. When `most != 0`, this installs the vbtable(s) and
+// copy-constructs the shared virtual basic_ios base; when `most == 0`, the
+// enclosing derived class owns the vbtable(s) and virtual basic_ios base.
+unsafe fn copy_stream60(
+    this: *mut u8,
+    rhs: *const u8,
+    short: bool,
+    duplex: bool,
+    most: i32,
+) -> *mut u8 {
+    if this.is_null() || rhs.is_null() {
+        return ptr::null_mut();
+    }
+    if ptr::eq(this, rhs) {
+        return this;
+    }
+    mp::ensure_vtables_registered();
+    let kind = if short { Kind::Short } else { Kind::Char };
+    if most != 0 {
+        let src_base = base_of(rhs.cast_mut());
+        if src_base.is_null() {
+            return ptr::null_mut();
+        }
+        if duplex {
+            let (a, b) = if short {
+                (IO_WIDE_VB1, IO_WIDE_VB2)
+            } else {
+                (IO_CHAR_VB1, IO_CHAR_VB2)
+            };
+            mp::write_field(this, 0, a);
+            mp::write_field(this, 0x10, b);
+        } else {
+            mp::write_field(this, 0, vbtable(60, kind));
+        }
+        let dst_base = base_of(this);
+        if dst_base.is_null() || ios::basic_copy60(dst_base, src_base, short).is_null() {
+            return ptr::null_mut();
+        }
+    }
+    let dst_base = base_of(this);
+    if !dst_base.is_null() {
+        mp::write_field(dst_base, 0, vtable(60, kind, duplex));
+    }
+    count(this, gcount(rhs));
+    this
+}
+
+// C++98 [class.copy]/13 leaves virtual-base assignment count unspecified;
+// assigning the shared basic_ios once avoids duplicating copyfmt callbacks.
+unsafe fn assign_stream60(this: *mut u8, rhs: *const u8, short: bool) -> *mut u8 {
+    if this.is_null() {
+        return ptr::null_mut();
+    }
+    if rhs.is_null() || ptr::eq(this, rhs) {
+        return this;
+    }
+    let dst_base = base_of(this);
+    let src_base = base_of(rhs.cast_mut());
+    if !dst_base.is_null() && !src_base.is_null() {
+        if ios::basic_assign_inner60(dst_base, src_base, short).is_null() {
+            return ptr::null_mut();
+        }
+    }
+    count(this, gcount(rhs));
+    this
+}
+
+pub(in crate::misc) unsafe extern "win64" fn copy60<const SHORT: bool>(
+    this: *mut u8,
+    rhs: *const u8,
+    most: i32,
+) -> *mut u8 {
+    copy_stream60(this, rhs, SHORT, false, most)
+}
+
+pub(in crate::misc) unsafe extern "win64" fn io_copy60<const SHORT: bool>(
+    this: *mut u8,
+    rhs: *const u8,
+    most: i32,
+) -> *mut u8 {
+    copy_stream60(this, rhs, SHORT, true, most)
+}
+
+pub(in crate::misc) unsafe extern "win64" fn assign60<const SHORT: bool>(
+    this: *mut u8,
+    rhs: *const u8,
+) -> *mut u8 {
+    assign_stream60(this, rhs, SHORT)
+}
+
+pub(in crate::misc) unsafe extern "win64" fn io_assign60<const SHORT: bool>(
+    this: *mut u8,
+    rhs: *const u8,
+) -> *mut u8 {
+    assign_stream60(this, rhs, SHORT)
+}
+
 unsafe fn destroy(version: u32, base: *mut u8, duplex: bool) {
     if duplex {
         super::IO_DTOR(base);
@@ -1207,6 +1310,110 @@ pub(super) mod tests {
                 assert_eq!(dst, [0xcc, b'1', b'2', b'3', 0xcc]);
                 assert_eq!(ios::rdstate(v, base_of(this)), 0);
                 class.finish(this, buf);
+            }
+        }
+    }
+
+    #[test]
+    fn vc6_istream_and_iostream_copy_ctor_and_assign_handle_vbase_and_gcount() {
+        unsafe {
+            type CopyCtor = unsafe extern "win64" fn(*mut u8, *const u8, i32) -> *mut u8;
+            type Assign = unsafe extern "win64" fn(*mut u8, *const u8) -> *mut u8;
+            type Dtor = unsafe extern "win64" fn(*mut u8);
+            for (ty, short) in [("D", false), ("G", true)] {
+                let class = Class(60, ty);
+                for (name, duplex) in [("istream", false), ("iostream", true)] {
+                    let copy_ctor: CopyCtor =
+                        transmute(class.entry(name, "??0", "QEAA@AEBV01@@Z"));
+                    let copy_assign: Assign =
+                        transmute(class.entry(name, "??4", "QEAAAEAV01@AEBV01@@Z"));
+                    let vbase_dtor: Dtor = transmute(class.entry(name, "??_D", "QEAAXXZ"));
+                    let expected_vt = class.entry(name, "??_7", "6B@");
+                    assert!(copy_ctor(ptr::null_mut(), ptr::null(), 1).is_null());
+                    assert!(copy_assign(ptr::null_mut(), ptr::null()).is_null());
+
+                    let mut buf_mem = [0u64; 16];
+                    let buf = odd::<Buf>(&mut buf_mem);
+                    let init_buf: unsafe extern "win64" fn(*mut Buf) -> *mut Buf =
+                        transmute(class.entry("streambuf", "??0", "IEAA@XZ"));
+                    let dtor_buf: unsafe extern "win64" fn(*mut Buf) =
+                        transmute(class.entry("streambuf", "??1", "UEAA@XZ"));
+                    assert_eq!(init_buf(buf), buf);
+
+                    let mut src_mem = [0xeeu8; 160];
+                    let mut dst_mem = [0xddu8; 160];
+                    let mut sub_mem = [0xccu8; 200];
+                    let src = src_mem.as_mut_ptr().add(1);
+                    let dst = dst_mem.as_mut_ptr().add(1);
+                    let sub = sub_mem.as_mut_ptr().add(1);
+                    if duplex {
+                        let io_ctor: unsafe extern "win64" fn(*mut u8, *mut Buf, i32) -> *mut u8 =
+                            transmute(class.entry(
+                                "iostream",
+                                "??0",
+                                &format!(
+                                    "QEAA@PEAV?$basic_streambuf@{ty}U?$char_traits@{ty}@std@@@1@@Z"
+                                ),
+                            ));
+                        assert_eq!(io_ctor(src, buf, 1), src);
+                    } else {
+                        let in_ctor: unsafe extern "win64" fn(
+                            *mut u8,
+                            *mut Buf,
+                            u8,
+                            i32,
+                        ) -> *mut u8 = transmute(class.input(
+                            "??0",
+                            &format!(
+                                "QEAA@PEAV?$basic_streambuf@{ty}U?$char_traits@{ty}@std@@@1@_N@Z"
+                            ),
+                        ));
+                        assert_eq!(in_ctor(src, buf, 0, 1), src);
+                    }
+                    count(src, 37);
+                    ios::set_width(60, base_of(src), 13);
+                    ios::basic_setstate_reraise(60, base_of(src), FAIL, 0);
+                    *ios::iword60(base_of(src), 3) = 777;
+
+                    assert_eq!(copy_ctor(dst, src, 1), dst);
+                    assert_eq!(gcount(dst), 37);
+                    assert_eq!(read_field::<_, *const ()>(base_of(dst), 0), expected_vt);
+                    assert_eq!(ios::width(60, base_of(dst)), 13);
+                    assert_eq!(ios::rdstate(60, base_of(dst)), FAIL);
+                    assert_eq!(mp::ios_rdbuf_get(base_of(dst)), buf);
+                    if duplex {
+                        assert_eq!(base_of(dst), base_of(dst.add(0x10)));
+                    }
+
+                    // most == 0 preserves caller's vbtable and pre-initialized virtual basic_ios.
+                    let custom_vb = [0i32, 64];
+                    write_field(sub, 0, custom_vb.as_ptr());
+                    let sub_ios = sub.add(64).cast::<BasicIos>();
+                    let kind = if short { Kind::Short } else { Kind::Char };
+                    ios::basic_ctor(60, sub_ios, kind);
+                    ios::set_width(60, sub_ios, 99);
+                    assert_eq!(copy_ctor(sub, src, 0), sub);
+                    assert_eq!(gcount(sub), 37);
+                    assert_eq!(base_of(sub), sub_ios);
+                    assert_eq!(ios::width(60, sub_ios), 99);
+                    assert_eq!(read_field::<_, *const ()>(sub_ios, 0), expected_vt);
+
+                    // Copy assignment updates virtual basic_ios and gcount without clobbering vbtable.
+                    assert_eq!(copy_assign(sub, ptr::null()), sub);
+                    assert_eq!(copy_assign(sub, sub), sub);
+                    count(src, 88);
+                    ios::set_width(60, base_of(src), 21);
+                    assert_eq!(copy_assign(sub, src), sub);
+                    assert_eq!(base_of(sub), sub_ios);
+                    assert_eq!(gcount(sub), 88);
+                    assert_eq!(ios::width(60, sub_ios), 21);
+                    assert_eq!(*ios::iword60(sub_ios, 3), 777);
+
+                    vbase_dtor(src);
+                    vbase_dtor(dst);
+                    ios::base_dtor(60, sub_ios);
+                    dtor_buf(buf);
+                }
             }
         }
     }

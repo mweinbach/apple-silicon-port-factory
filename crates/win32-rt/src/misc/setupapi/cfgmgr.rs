@@ -66,7 +66,7 @@ fn machines() -> &'static Mutex<std::collections::HashSet<usize>> {
     MACHINES.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
 }
 
-pub(super) fn local_machine(machine: HANDLE) -> bool {
+pub(crate) fn local_machine(machine: HANDLE) -> bool {
     machine.is_null() || machines().lock().unwrap().contains(&(machine as usize))
 }
 
@@ -158,7 +158,7 @@ impl Unit for u16 {
     }
 }
 
-pub(super) fn accessible(address: usize, size: usize, write: bool) -> bool {
+pub(crate) fn accessible(address: usize, size: usize, write: bool) -> bool {
     size == 0
         || address != 0 && crate::kernel32::memory::inaccessible(address, size, write).is_none()
 }
@@ -1325,9 +1325,9 @@ pub use ranges::*;
 mod callback;
 use callback::Callback;
 mod relations;
-mod icons;
+pub(super) mod icons;
 pub use icons::*;
-mod query;
+pub(crate) mod query;
 pub use query::*;
 mod notifications;
 pub(crate) use notifications::notify_hid_change;

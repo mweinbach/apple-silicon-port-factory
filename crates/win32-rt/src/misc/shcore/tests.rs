@@ -342,3 +342,19 @@ fn is_os_uses_runtime_workstation_profile() {
         }
     }
 }
+
+#[test]
+fn ordinal_127_and_activation_factory_resolve_with_expected_visibility() {
+    assert_eq!(
+        crate::lookup("shcore.dll", "DllGetActivationFactory"),
+        Some(DllGetActivationFactory as *const ())
+    );
+    assert_eq!(
+        crate::lookup_ordinal("shcore.dll", 127),
+        Some(crate::misc::shlwapi::QuerySourceCreateFromKeyEx as *const ())
+    );
+    assert_eq!(
+        crate::lookup("shcore.dll", "QuerySourceCreateFromKeyEx"),
+        None
+    );
+}

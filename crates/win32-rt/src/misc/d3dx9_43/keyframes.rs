@@ -21,15 +21,15 @@ use std::mem::{offset_of, size_of};
 use std::ptr::{addr_of, addr_of_mut, null, null_mut};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
-const IID_SET: Guid = guid("698cfb3f-9289-4d95-9a57-33a94b5a65f9");
+pub(super) const IID_SET: Guid = guid("698cfb3f-9289-4d95-9a57-33a94b5a65f9");
 const IID_KEYFRAMED: Guid = guid("fa4e8e3a-9786-407d-8b4c-5995893764af");
-const LOOP: u32 = 0;
-const ONCE: u32 = 1;
-const PINGPONG: u32 = 2;
-const EXCLUDE_INITIAL: u32 = 1;
-const SEARCH_BEHIND: u32 = 2;
+pub(super) const LOOP: u32 = 0;
+pub(super) const ONCE: u32 = 1;
+pub(super) const PINGPONG: u32 = 2;
+pub(super) const EXCLUDE_INITIAL: u32 = 1;
+pub(super) const SEARCH_BEHIND: u32 = 2;
 
-type SetResult<T> = Result<T, HRESULT>;
+pub(super) type SetResult<T> = Result<T, HRESULT>;
 type Interface = *mut ComObj<AnimationSet>;
 
 #[repr(C)]
@@ -46,7 +46,7 @@ const _: () = {
     assert!(offset_of!(Key<usize>, value) == 8);
 };
 
-unsafe fn copy_name(ptr: *const u8) -> SetResult<Vec<u8>> {
+pub(super) unsafe fn copy_name(ptr: *const u8) -> SetResult<Vec<u8>> {
     let bytes = name_bytes(ptr)?.ok_or(D3DERR_INVALIDCALL)?;
     let mut name = Vec::new();
     name.try_reserve_exact(bytes.len() + 1)
@@ -57,9 +57,9 @@ unsafe fn copy_name(ptr: *const u8) -> SetResult<Vec<u8>> {
 }
 
 #[derive(Clone, Copy)]
-struct Timing {
-    rate: f64,
-    playback: u32,
+pub(super) struct Timing {
+    pub(super) rate: f64,
+    pub(super) playback: u32,
 }
 
 impl Timing {
@@ -74,7 +74,7 @@ impl Timing {
     }
 }
 
-trait Value: Copy {
+pub(super) trait Value: Copy {
     fn finite(self) -> bool;
 }
 
@@ -127,13 +127,13 @@ impl<T: Copy> Key<T> {
 
 // Keep key indices stable when Set*Key changes a time. A separate sorted
 // index supports logarithmic interpolation without reordering Get*Keys.
-struct Keys<T> {
-    values: Vec<Key<T>>,
+pub(super) struct Keys<T> {
+    pub(super) values: Vec<Key<T>>,
     order: Vec<u32>,
 }
 
 impl<T: Value> Keys<T> {
-    unsafe fn copy_from(ptr: *const Key<T>, count: u32, timing: Timing) -> SetResult<Self> {
+    pub(super) unsafe fn copy_from(ptr: *const Key<T>, count: u32, timing: Timing) -> SetResult<Self> {
         let count = count as usize;
         check(ptr, count, false)?;
         let mut values = Vec::new();
@@ -168,13 +168,13 @@ impl<T: Value> Keys<T> {
         });
     }
 
-    fn last_tick(&self) -> f32 {
+    pub(super) fn last_tick(&self) -> f32 {
         self.order
             .last()
             .map_or(0.0, |&i| self.values[i as usize].time)
     }
 
-    unsafe fn get(&self, index: Option<u32>, out: *mut Key<T>) -> SetResult<()> {
+    pub(super) unsafe fn get(&self, index: Option<u32>, out: *mut Key<T>) -> SetResult<()> {
         let keys = match index {
             Some(i) => std::slice::from_ref(self.values.get(i as usize).ok_or(D3DERR_INVALIDCALL)?),
             None => &self.values[..],
@@ -418,7 +418,88 @@ impl CallbackCursor {
     }
 }
 
-struct AnimationSet {
+pub(super) fn periodic_position(playback: u32, position: f64, period: f64) -> f64 {
+    if period == 0.0 {
+        return 0.0;
+    }
+    match playback {
+        ONCE => position.clamp(0.0, period),
+        PINGPONG => {
+            let cycle = 2.0 * period;
+            let phase = position.rem_euclid(cycle);
+            phase.min(cycle - phase)
+        }
+        _ => position.rem_euclid(period),
+    }
+}
+
+// Enumerate one candidate per callback phase. Positions stay on the
+// original timeline. A signed interval describes subsequent occurrences.
+pub(super) fn callback_candidates(
+    timing: Timing,
+    callbacks: &Keys<usize>,
+    period: f64,
+    position: f64,
+    flags: u32,
+    mut visit: impl FnMut(CallbackCursor, usize) -> SetResult<()>,
+) -> SetResult<()> {
+    let reverse = flags & SEARCH_BEHIND != 0;
+    let exclude = flags & EXCLUDE_INITIAL != 0;
+    let in_direction = |at: f64| {
+        (!exclude && at == position)
+            || if reverse {
+                at < position
+            } else {
+                at > position
+            }
+    };
+    let interval = match timing.playback {
+        LOOP => period,
+        PINGPONG => 2.0 * period,
+        _ => 0.0,
+    };
+    let step = if reverse { -interval } else { interval };
+    for key in &callbacks.values {
+        let mut candidate = |offset: f64| -> SetResult<()> {
+            let mut cursor = CallbackCursor::near(offset, step, position)?;
+            let end = if reverse { -f64::MAX } else { f64::MAX };
+            if !in_direction(cursor.at) && !cursor.advance(end)? {
+                return Ok(());
+            }
+            if in_direction(cursor.at) {
+                visit(cursor, key.value)?;
+            }
+            Ok(())
+        };
+        let time = key.time as f64 / timing.rate;
+        candidate(time)?;
+        if timing.playback == PINGPONG && time > 0.0 && time < period {
+            candidate(interval - time)?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn find_callback(
+    timing: Timing,
+    callbacks: &Keys<usize>,
+    period: f64,
+    position: f64,
+    flags: u32,
+) -> SetResult<(f64, usize)> {
+    let reverse = flags & SEARCH_BEHIND != 0;
+    let mut best = None;
+    callback_candidates(timing, callbacks, period, position, flags, |cursor, data| {
+        let at = cursor.at;
+        if best.is_none_or(|(prev, _)| if reverse { at > prev } else { at < prev }) {
+            best = Some((at, data));
+        }
+        Ok(())
+    })?;
+    best.ok_or(D3DERR_NOTFOUND)
+}
+
+pub(super) struct AnimationSet {
     name: Vec<u8>,
     timing: Timing,
     capacity: u32,
@@ -431,83 +512,21 @@ impl AnimationSet {
     }
 
     fn periodic(&self, position: f64, period: f64) -> f64 {
-        if period == 0.0 {
-            return 0.0;
-        }
-        match self.timing.playback {
-            ONCE => position.clamp(0.0, period),
-            PINGPONG => {
-                let cycle = 2.0 * period;
-                let phase = position.rem_euclid(cycle);
-                phase.min(cycle - phase)
-            }
-            _ => position.rem_euclid(period),
-        }
-    }
-
-    // Enumerate one candidate per callback phase. Positions stay on the
-    // original timeline. A signed interval describes subsequent occurrences.
-    fn candidates(
-        &self,
-        state: &State,
-        position: f64,
-        flags: u32,
-        mut visit: impl FnMut(CallbackCursor, usize) -> SetResult<()>,
-    ) -> SetResult<()> {
-        let reverse = flags & SEARCH_BEHIND != 0;
-        let exclude = flags & EXCLUDE_INITIAL != 0;
-        let in_direction = |at: f64| {
-            (!exclude && at == position)
-                || if reverse {
-                    at < position
-                } else {
-                    at > position
-                }
-        };
-        let interval = match self.timing.playback {
-            LOOP => state.period,
-            PINGPONG => 2.0 * state.period,
-            _ => 0.0,
-        };
-        let step = if reverse { -interval } else { interval };
-        for key in &state.callbacks.values {
-            let mut candidate = |offset: f64| -> SetResult<()> {
-                let mut cursor = CallbackCursor::near(offset, step, position)?;
-                let end = if reverse { -f64::MAX } else { f64::MAX };
-                if !in_direction(cursor.at) && !cursor.advance(end)? {
-                    return Ok(());
-                }
-                if in_direction(cursor.at) {
-                    visit(cursor, key.value)?;
-                }
-                Ok(())
-            };
-            let time = key.time as f64 / self.timing.rate;
-            candidate(time)?;
-            if self.timing.playback == PINGPONG && time > 0.0 && time < state.period {
-                candidate(interval - time)?;
-            }
-        }
-        Ok(())
+        periodic_position(self.timing.playback, position, period)
     }
 
     fn callback(&self, state: &State, position: f64, flags: u32) -> SetResult<(f64, usize)> {
-        let reverse = flags & SEARCH_BEHIND != 0;
-        let mut best = None;
-        self.candidates(state, position, flags, |cursor, data| {
-            let at = cursor.at;
-            if best.is_none_or(|(prev, _)| if reverse { at > prev } else { at < prev }) {
-                best = Some((at, data));
-            }
-            Ok(())
-        })?;
-        best.ok_or(D3DERR_NOTFOUND)
+        find_callback(self.timing, &state.callbacks, state.period, position, flags)
     }
 }
 
-// Only retain objects from this factory. Native reference changes and pose
-// sampling cannot dispatch into guest code under the controller's mutex.
-pub(super) struct NativeSet(Interface);
+// Only retain objects from our native animation set factories. Native
+// reference changes and pose sampling cannot dispatch into guest code under
+// the controller's mutex.
+pub(super) enum NativeSet {
+    Keyframed(Interface),
+    Compressed(super::compressed_animation::CompressedInterface),
+}
 
 // Already validated X-file channels can be transferred directly to an
 // owned animation set. Build every index before publishing the interface.
@@ -563,34 +582,49 @@ impl NativeSet {
             capacity,
             state: Mutex::new(state),
         };
-        Ok(Self(ComObj::new(vtable(), set)))
+        Ok(Self::Keyframed(ComObj::new(vtable(), set)))
     }
 
     pub(super) unsafe fn retain(ptr: *mut c_void) -> SetResult<Self> {
-        let this = ptr.cast::<ComObj<AnimationSet>>();
-        object(this)?;
-        ComObj::add_ref(this);
-        Ok(Self(this))
+        let keyframed = ptr.cast::<ComObj<AnimationSet>>();
+        if object(keyframed).is_ok() {
+            ComObj::add_ref(keyframed);
+            return Ok(Self::Keyframed(keyframed));
+        }
+        let compressed = ptr.cast::<ComObj<super::compressed_animation::CompressedSet>>();
+        super::compressed_animation::object(compressed)?;
+        ComObj::add_ref(compressed);
+        Ok(Self::Compressed(compressed))
     }
 
     pub(super) fn ptr(&self) -> *mut c_void {
-        self.0.cast()
+        match *self {
+            Self::Keyframed(p) => p.cast(),
+            Self::Compressed(p) => p.cast(),
+        }
     }
 
     pub(super) fn copy_out(&self) -> *mut c_void {
         unsafe {
-            ComObj::add_ref(self.0);
+            match *self {
+                Self::Keyframed(p) => {
+                    ComObj::add_ref(p);
+                    p.cast()
+                }
+                Self::Compressed(p) => {
+                    ComObj::add_ref(p);
+                    p.cast()
+                }
+            }
         }
-        self.ptr()
-    }
-
-    fn set(&self) -> &AnimationSet {
-        // The checked native interface is held alive by our own reference.
-        unsafe { ComObj::inner(self.0) }
     }
 
     pub(super) fn name(&self) -> &[u8] {
-        let name = &self.set().name;
+        // The checked native interface is held alive by our own reference.
+        let name = match *self {
+            Self::Keyframed(p) => &unsafe { ComObj::inner(p) }.name,
+            Self::Compressed(p) => &unsafe { ComObj::inner(p) }.name,
+        };
         &name[..name.len() - 1]
     }
 
@@ -603,7 +637,10 @@ impl NativeSet {
                 .map(|&i| keys.values[i as usize])
                 .collect()
         }
-        let set = self.set();
+        let Self::Keyframed(p) = *self else {
+            return Err(E_NOTIMPL);
+        };
+        let set = unsafe { ComObj::inner(p) };
         let state = set.lock();
         if set.timing.playback == PINGPONG || !state.callbacks.values.is_empty() {
             return Err(D3DERR_INVALIDCALL);
@@ -623,7 +660,10 @@ impl NativeSet {
     }
 
     pub(super) fn pose(&self, position: f64, mut visit: impl FnMut(&[u8], Srt)) -> SetResult<()> {
-        let set = self.set();
+        let Self::Keyframed(p) = *self else {
+            return Ok(());
+        };
+        let set = unsafe { ComObj::inner(p) };
         let state = set.lock();
         let ticks = set.periodic(position, state.period) * set.timing.rate;
         for animation in &state.animations {
@@ -639,28 +679,48 @@ impl NativeSet {
         to: f64,
         mut visit: impl FnMut(CallbackCursor, usize) -> SetResult<()>,
     ) -> SetResult<()> {
-        let set = self.set();
         let flags = EXCLUDE_INITIAL | if to < from { SEARCH_BEHIND } else { 0 };
-        set.candidates(&set.lock(), from, flags, |cursor, data| {
+        let handle = |cursor: CallbackCursor, data: usize| -> SetResult<()> {
             if (to < from && cursor.at >= to) || (to > from && cursor.at <= to) {
                 cursor.check_end(to)?;
                 visit(cursor, data)?;
             }
             Ok(())
-        })
+        };
+        match *self {
+            Self::Keyframed(p) => {
+                let set = unsafe { ComObj::inner(p) };
+                let state = set.lock();
+                callback_candidates(set.timing, &state.callbacks, state.period, from, flags, handle)
+            }
+            Self::Compressed(p) => {
+                let set = unsafe { ComObj::inner(p) };
+                callback_candidates(set.timing, &set.callbacks, set.period, from, flags, handle)
+            }
+        }
     }
 }
 
 impl Clone for NativeSet {
     fn clone(&self) -> Self {
-        Self(self.copy_out().cast())
+        match *self {
+            Self::Keyframed(_) => Self::Keyframed(self.copy_out().cast()),
+            Self::Compressed(_) => Self::Compressed(self.copy_out().cast()),
+        }
     }
 }
 
 impl Drop for NativeSet {
     fn drop(&mut self) {
         unsafe {
-            ComObj::release(self.0);
+            match *self {
+                Self::Keyframed(p) => {
+                    ComObj::release(p);
+                }
+                Self::Compressed(p) => {
+                    ComObj::release(p);
+                }
+            }
         }
     }
 }

@@ -727,6 +727,9 @@ pub unsafe extern "win64" fn OpenThemeDataForDpi(hwnd: HWND, list: LPCWSTR, dpi:
 }
 
 pub unsafe extern "win64" fn CloseThemeData(theme: usize) -> HRESULT {
+    if let Some(hr) = super::retail::close_object_theme(theme) {
+        return hr;
+    }
     let removed = CLASSES
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -739,6 +742,10 @@ pub unsafe extern "win64" fn CloseThemeData(theme: usize) -> HRESULT {
 }
 
 pub unsafe extern "win64" fn IsThemePartDefined(theme: usize, part: i32, state: i32) -> BOOL {
+    if super::retail::is_object_theme(theme) {
+        crate::teb::set_last_error(0);
+        return (part <= 0 && state <= 0) as BOOL;
+    }
     let Ok(c) = class(theme) else {
         crate::teb::set_last_error(E_HANDLE as u32);
         return FALSE;

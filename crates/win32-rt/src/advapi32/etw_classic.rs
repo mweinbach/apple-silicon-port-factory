@@ -363,6 +363,7 @@ impl Instance {
 unsafe fn trace(
     logger: u64,
     header: *const u8,
+    available: usize,
     instance: Option<(*const u8, *const u8)>,
 ) -> Result<u32, u32> {
     if logger == 0 || header.is_null() {
@@ -372,11 +373,14 @@ unsafe fn trace(
         .classic_session(logger)
         .ok_or(ERROR_INVALID_HANDLE)?;
     let length = if instance.is_some() { 56 } else { 48 };
+    if available < length {
+        return Err(ERROR_INVALID_PARAMETER);
+    }
     let mut fields = [0u8; 56];
     capture(header, &mut fields[..length])?;
     let p = fields.as_ptr();
     let size = read::<u16>(p, 0) as usize;
-    if size < length {
+    if size < length || size > available {
         return Err(ERROR_INVALID_PARAMETER);
     }
     let flags = read::<u32>(p, 44);
@@ -446,7 +450,11 @@ unsafe fn trace(
 }
 
 pub unsafe extern "win64" fn TraceEvent(logger: u64, header: *const u8) -> u32 {
-    trace(logger, header, None).unwrap_or_else(|e| e)
+    trace_classic_header(logger, header, u32::MAX)
+}
+
+pub(crate) unsafe fn trace_classic_header(logger: u64, header: *const u8, size: u32) -> u32 {
+    trace(logger, header, size as usize, None).unwrap_or_else(|e| e)
 }
 
 pub unsafe extern "win64" fn TraceEventInstance(
@@ -455,7 +463,7 @@ pub unsafe extern "win64" fn TraceEventInstance(
     current: *const u8,
     parent: *const u8,
 ) -> u32 {
-    trace(logger, header, Some((current, parent))).unwrap_or_else(|e| e)
+    trace(logger, header, usize::MAX, Some((current, parent))).unwrap_or_else(|e| e)
 }
 
 // Microsoft Learn TraceMessage / TraceMessageVa, Windows SDK evntrace.h
@@ -822,7 +830,11 @@ mod tests {
             write(h, 48, *b"abc");
             assert_eq!(TraceEvent(logger, h), ERROR_INVALID_FLAG_NUMBER);
             write(h, 44, WNODE_TRACED_GUID);
-            assert_eq!(TraceEvent(logger, h), 0);
+            let send = |flags, size| crate::ntdll::NtTraceEvent(logger as _, flags, size, h);
+            assert_eq!(send(0x100, 47), crate::ntdll::STATUS_INVALID_PARAMETER);
+            assert_eq!(send(0x100, 50), crate::ntdll::STATUS_INVALID_PARAMETER);
+            assert_eq!(send(0x300, 51), crate::ntdll::STATUS_NOT_SUPPORTED);
+            assert_eq!(send(0x100, 51), 0);
             write(h, 0, 80u16);
             write(h, 24, parent.as_ptr());
             write(

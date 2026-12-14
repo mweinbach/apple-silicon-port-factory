@@ -16,14 +16,24 @@ use std::ptr::null_mut;
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 
 mod contact;
+mod dwm132;
+pub use dwm132::DwmTetherTextContact;
+// @exports DwmTetherTextContact
+mod extra;
 mod frame;
 mod iconic;
+mod mode73;
 mod presentation;
 mod record;
+mod retail;
+pub use retail::{DwmpAllocateSecurityDescriptor, DwmpDxgiIsThreadDesktopComposited, DwmpFreeSecurityDescriptor};
+// @exports DwmpAllocateSecurityDescriptor DwmpDxgiIsThreadDesktopComposited DwmpFreeSecurityDescriptor
 mod thumbnail;
 
 pub use contact::DwmShowContact;
 // @exports DwmShowContact
+pub use extra::{DwmpDxGetWindowSharedSurface, DwmpDxUpdateWindowSharedSurface};
+// @exports DwmpDxGetWindowSharedSurface DwmpDxUpdateWindowSharedSurface
 pub use frame::{DwmEnableBlurBehindWindow, DwmExtendFrameIntoClientArea};
 // @exports DwmEnableBlurBehindWindow DwmExtendFrameIntoClientArea
 pub use iconic::{DwmInvalidateIconicBitmaps, DwmSetIconicLivePreviewBitmap, DwmSetIconicThumbnail};
@@ -45,6 +55,8 @@ pub use thumbnail::{
 pub(crate) fn forget_window(hwnd: usize) {
     HWND_ATTRS.lock().unwrap_or_else(|e| e.into_inner()).remove(&hwnd);
     contact::forget_window(hwnd);
+    dwm132::forget_window(hwnd);
+    extra::forget_window(hwnd);
     frame::forget_window(hwnd);
     thumbnail::forget_window(hwnd);
     iconic::forget_window(hwnd);
@@ -63,7 +75,8 @@ pub(crate) unsafe fn compose_client(w: &window::Window, dest: usize) -> bool {
     let saved = crate::teb::last_error();
     let _scheduling = presentation::Override::enter();
     let ok = frame::compose(w, dest) && thumbnail::compose(w, dest)
-        && iconic::compose(w, dest) && contact::compose(w, dest);
+        && iconic::compose(w, dest) && contact::compose(w, dest)
+        && dwm132::compose(w, dest);
     DRAWING.set(false);
     if ok {
         crate::teb::set_last_error(saved);
@@ -73,22 +86,52 @@ pub(crate) unsafe fn compose_client(w: &window::Window, dest: usize) -> bool {
 
 #[rustfmt::skip]
 pub static EXTRA_EXPORTS: &[crate::Export] = &[
+    crate::Export { name: "#107", ptr: crate::Ptr(dwm132::DwmpGetGlobalState as *const ()) },
+    crate::Export { name: "#142", ptr: crate::Ptr(dwm132::DwmpUpdateDesktopThumbnail as *const ()) },
+    crate::Export { name: "#150", ptr: crate::Ptr(dwm132::DwmpCreateAnimationClock as *const ()) },
+    crate::Export { name: "#151", ptr: crate::Ptr(dwm132::DwmpBeginAnimationClock as *const ()) },
+    crate::Export { name: "#152", ptr: crate::Ptr(dwm132::DwmpEndAnimationClock as *const ()) },
+    crate::Export { name: "#153", ptr: crate::Ptr(dwm132::DwmpGetAnimationClockTime as *const ()) },
+    crate::Export { name: "#154", ptr: crate::Ptr(dwm132::DwmpSetAnimationClockTime as *const ()) },
+    crate::Export { name: "#106", ptr: crate::Ptr(retail::DwmpIsCompositionCapable as *const ()) },
+    crate::Export { name: "#124", ptr: crate::Ptr(retail::DwmpRegisterThumbnail as *const ()) },
+    crate::Export { name: "#132", ptr: crate::Ptr(retail::DwmpGetCompositionTimingInfoEx as *const ()) },
     crate::Export { name: "#113", ptr: crate::Ptr(iconic::DwmpActivateLivePreview as *const ()) },
     crate::Export { name: "#114", ptr: crate::Ptr(thumbnail::DwmpQueryThumbnailType as *const ()) },
     crate::Export { name: "#127", ptr: crate::Ptr(DwmpGetColorizationParameters as *const ()) },
     crate::Export { name: "#131", ptr: crate::Ptr(DwmpSetColorizationParameters as *const ()) },
+    crate::Export { name: "#146", ptr: crate::Ptr(DwmInvalidateIconicBitmaps as *const ()) },
     crate::Export { name: "#147", ptr: crate::Ptr(thumbnail::DwmpCreateSharedThumbnailVisual as *const ()) },
+    crate::Export { name: "#160", ptr: crate::Ptr(mode73::DwmpSetIconicThumbnail as *const ()) },
     crate::Export { name: "#162", ptr: crate::Ptr(thumbnail::DwmpQueryWindowThumbnailSourceSize as *const ()) },
     crate::Export { name: "#163", ptr: crate::Ptr(thumbnail::DwmpCreateSharedVirtualDesktopVisual as *const ()) },
     crate::Export { name: "#164", ptr: crate::Ptr(thumbnail::DwmpUpdateSharedVirtualDesktopVisual as *const ()) },
 ];
 pub static ORDINALS: &[(u16, &str)] = &[
+    (100, "DwmpDxGetWindowSharedSurface"),
+    (101, "DwmpDxUpdateWindowSharedSurface"),
     (102, "DwmEnableComposition"),
+    (106, "#106"),
+    (107, "#107"),
     (113, "#113"),
     (114, "#114"),
+    (124, "#124"),
     (127, "#127"),
+    (128, "DwmpDxgiIsThreadDesktopComposited"),
     (131, "#131"),
+    (132, "#132"),
+    (136, "DwmpAllocateSecurityDescriptor"),
+    (137, "DwmpFreeSecurityDescriptor"),
+    (142, "#142"),
+    (146, "#146"),
     (147, "#147"),
+    (150, "#150"),
+    (151, "#151"),
+    (152, "#152"),
+    (153, "#153"),
+    (154, "#154"),
+    (156, "DwmTetherTextContact"),
+    (160, "#160"),
     (162, "#162"),
     (163, "#163"),
     (164, "#164"),
@@ -151,7 +194,7 @@ struct Attributes {
 static HWND_ATTRS: LazyLock<Mutex<HashMap<usize, Attributes>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-fn live_window(hwnd: HWND) -> Option<Arc<window::Window>> {
+pub(crate) fn live_window(hwnd: HWND) -> Option<Arc<window::Window>> {
     if !composition_enabled() {
         return None;
     }
@@ -322,8 +365,11 @@ fn set_attribute(win: &Arc<window::Window>, attr: u32, value: u32, explicit_dark
         entry.values.insert(DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1, value);
         entry.explicit_dark = explicit_dark;
     }
-    entry.values.insert(attr, value);
+    let previous = entry.values.insert(attr, value).unwrap_or(0);
     drop(attrs);
+    if attr == DWMWA_CLOAK && (previous != 0) != (value != 0) {
+        unsafe { crate::user32::named_more::notify_cloaked_state_changed(win.hwnd, value != 0); }
+    }
     if matches!(attr, DWMWA_FORCE_ICONIC_REPRESENTATION | DWMWA_HAS_ICONIC_BITMAP) {
         if value == 0 {
             iconic::forget_window(win.hwnd);
@@ -1407,7 +1453,9 @@ mod tests {
             DwmUpdateThumbnailProperties,
             DwmSetIconicThumbnail,
             DwmSetIconicLivePreviewBitmap,
-            DwmInvalidateIconicBitmaps
+            DwmInvalidateIconicBitmaps,
+            DwmpDxGetWindowSharedSurface,
+            DwmpDxUpdateWindowSharedSurface
         );
     }
 }

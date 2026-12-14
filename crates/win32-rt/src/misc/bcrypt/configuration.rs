@@ -28,6 +28,7 @@ const CRYPT_ALL_FUNCTIONS: u32 = 1;
 const CRYPT_ALL_PROVIDERS: u32 = 2;
 const NCRYPT_KEY_STORAGE_INTERFACE: u32 = 0x10001;
 const NCRYPT_SCHANNEL_INTERFACE: u32 = 0x10002;
+const NCRYPT_KEY_PROTECTION_INTERFACE: u32 = 0x10004;
 const NCRYPT_KEY_STORAGE_ALGORITHM: &str = "KEY_STORAGE";
 const PRIMITIVE_IMAGE: &str = "bcryptprimitives.dll";
 const CONTEXTS: [&str; 2] = ["Default", "SSL"];
@@ -301,6 +302,21 @@ pub unsafe extern "win64" fn BCryptEnumContextFunctions(
 ) -> i32 {
     query(size, out, STATUS_BUFFER_TOO_SMALL, || {
         let context = Context::lookup(table, context)?;
+        if interface == NCRYPT_KEY_PROTECTION_INTERFACE {
+            if !matches!(&context, Context::Default) {
+                return Err(if matches!(&context, Context::Guest(_)) {
+                    STATUS_NOT_SUPPORTED
+                } else {
+                    STATUS_NOT_FOUND
+                });
+            }
+            let functions = registration::interface_functions(NCRYPT_KEY_PROTECTION_INTERFACE);
+            if functions.is_empty() {
+                return Err(STATUS_NOT_FOUND);
+            }
+            let names: Vec<&str> = functions.iter().map(String::as_str).collect();
+            return Ok(Reply::names(&names));
+        }
         Ok(Reply::names(&context.functions(interface)?))
     })
 }
@@ -315,6 +331,22 @@ pub unsafe extern "win64" fn BCryptEnumContextFunctionProviders(
 ) -> i32 {
     query(size, out, STATUS_BUFFER_TOO_SMALL, || {
         let context = Context::lookup(table, context)?;
+        if interface == NCRYPT_KEY_PROTECTION_INTERFACE {
+            if !matches!(&context, Context::Default) {
+                return Err(if matches!(&context, Context::Guest(_)) {
+                    STATUS_NOT_SUPPORTED
+                } else {
+                    STATUS_NOT_FOUND
+                });
+            }
+            let name = identifier(function)?;
+            let providers = registration::interface_providers(NCRYPT_KEY_PROTECTION_INTERFACE, &name);
+            if providers.is_empty() {
+                return Err(STATUS_NOT_FOUND);
+            }
+            let names: Vec<&str> = providers.iter().map(String::as_str).collect();
+            return Ok(Reply::names(&names));
+        }
         let function = context.function(interface, function)?;
         if context
             .entry(interface, function)
@@ -356,6 +388,20 @@ pub unsafe extern "win64" fn BCryptQueryContextFunctionConfiguration(
 ) -> i32 {
     query(size, out, STATUS_BUFFER_TOO_SMALL, || {
         let context = Context::lookup(table, context)?;
+        if interface == NCRYPT_KEY_PROTECTION_INTERFACE {
+            if !matches!(&context, Context::Default) {
+                return Err(if matches!(&context, Context::Guest(_)) {
+                    STATUS_NOT_SUPPORTED
+                } else {
+                    STATUS_NOT_FOUND
+                });
+            }
+            let name = identifier(function)?;
+            if !registration::has_interface_function(NCRYPT_KEY_PROTECTION_INTERFACE, &name) {
+                return Err(STATUS_NOT_FOUND);
+            }
+            return Ok(Reply::configuration(0));
+        }
         let function = context.function(interface, function)?;
         let flags = context.entry(interface, function).map_or(0, |f| f.flags);
         Ok(Reply::configuration(flags))
@@ -437,15 +483,89 @@ pub unsafe extern "win64" fn BCryptResolveProviders(
                 NCRYPT_SCHANNEL_INTERFACE
             } else if name.eq_ignore_ascii_case(NCRYPT_KEY_STORAGE_ALGORITHM) {
                 NCRYPT_KEY_STORAGE_INTERFACE
+            } else if let Some(alg) = cng_algorithms().find(|a| a.name.eq_ignore_ascii_case(name)) {
+                alg.class()
+            } else if matches!(&context, Context::Default)
+                && registration::has_interface_function(NCRYPT_KEY_PROTECTION_INTERFACE, name)
+            {
+                NCRYPT_KEY_PROTECTION_INTERFACE
             } else {
-                cng_algorithms()
-                    .find(|a| a.name.eq_ignore_ascii_case(name))
-                    .ok_or(STATUS_NOT_FOUND)?
-                    .class()
+                return Err(STATUS_NOT_FOUND);
             }
         } else {
             interface
         };
+        if interface == NCRYPT_KEY_PROTECTION_INTERFACE {
+            if !matches!(&context, Context::Default) {
+                return Err(if matches!(&context, Context::Guest(_)) {
+                    STATUS_NOT_SUPPORTED
+                } else {
+                    STATUS_NOT_FOUND
+                });
+            }
+            let provider_filter = if provider.is_null() {
+                None
+            } else {
+                Some(identifier(provider)?)
+            };
+            let mut resolved: Vec<(String, std::sync::Arc<registration::Registration>)> = Vec::new();
+            for reg in registration::snapshot() {
+                if provider_filter
+                    .as_deref()
+                    .is_some_and(|wanted| !reg.matches(wanted))
+                {
+                    continue;
+                }
+                if let Some(ref wanted_fn) = requested {
+                    if let Some(canon) =
+                        reg.match_interface_function(NCRYPT_KEY_PROTECTION_INTERFACE, wanted_fn)
+                    {
+                        resolved.push((canon.to_owned(), std::sync::Arc::clone(&reg)));
+                    }
+                } else if let Some(funcs) =
+                    reg.interface_functions(NCRYPT_KEY_PROTECTION_INTERFACE)
+                {
+                    for f in funcs {
+                        resolved.push((f.clone(), std::sync::Arc::clone(&reg)));
+                    }
+                }
+            }
+            if resolved.is_empty() {
+                return Err(STATUS_NOT_FOUND);
+            }
+            let all_funcs = (flags & CRYPT_ALL_FUNCTIONS) != 0;
+            let all_provs = (flags & CRYPT_ALL_PROVIDERS) != 0;
+            match (all_funcs, all_provs) {
+                (false, false) => resolved.truncate(1),
+                (true, false) => {
+                    let mut seen: Vec<String> = Vec::new();
+                    resolved.retain(|(func, _)| {
+                        if seen.iter().any(|s| s.eq_ignore_ascii_case(func)) {
+                            false
+                        } else {
+                            seen.push(func.clone());
+                            true
+                        }
+                    });
+                }
+                (false, true) => {
+                    let first_fn = resolved[0].0.clone();
+                    resolved.retain(|(func, _)| func.eq_ignore_ascii_case(&first_fn));
+                }
+                (true, true) => {}
+            }
+            let mut reply = Reply::new(16); // CRYPT_PROVIDER_REFS
+            let entries = reply.vector(0, resolved.len());
+            for (i, (func_name, reg)) in resolved.into_iter().enumerate() {
+                let entry = reply.object(entries + 8 * i, 56); // CRYPT_PROVIDER_REF
+                reply.ulong(entry, NCRYPT_KEY_PROTECTION_INTERFACE);
+                reply.string(entry + 8, &func_name);
+                reply.string(entry + 16, &reg.name);
+                let image = reply.object(entry + 40, 16); // CRYPT_IMAGE_REF
+                reply.string(image, reg.image());
+            }
+            return Ok(reply);
+        }
         let mut functions = if let Context::Guest(profile) = &context {
             profile.resolve(interface, requested.as_deref())?
         } else {

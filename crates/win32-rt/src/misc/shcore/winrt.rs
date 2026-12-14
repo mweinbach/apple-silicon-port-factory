@@ -6,17 +6,20 @@
 
 use crate::com::{
     self, com_call_qi, com_call_slot_raw, guid, register_vtable_once, ComObj, ComPtr, Guid,
-    IID_IAgileObject, IID_IInspectable, IID_ISequentialStream, IID_IStream, IID_IUnknown,
+    IID_IActivationFactory, IID_IAgileObject, IID_IInspectable, IID_ISequentialStream,
+    IID_IStream, IID_IUnknown,
 };
 use crate::kernel32::memory::{read_guest_io_bytes, write_guest_io_bytes};
-use crate::misc::combase::rust_to_hstring;
+use crate::misc::combase::{hstring_to_rust, rust_to_hstring};
 use crate::misc::coml2::STATSTG;
 use crate::misc::ole32::{CoTaskMemAlloc, CoTaskMemFree};
+use crate::misc::shell32::accessible;
 use crate::misc::windows_storage::{
     create_buffer, create_completed_async_op, AsyncResultVal, IID_IAsyncInfo,
     IID_IAsyncOperationWithProgress_IBuffer_UINT32, IID_IAsyncOperationWithProgress_UINT32_UINT32,
-    IID_IAsyncOperation_boolean, IID_IBufferByteAccess, IID_IClosable, IID_IInputStream,
-    IID_IOutputStream, IID_IRandomAccessStream, RO_E_CLOSED,
+    IID_IAsyncOperationWithProgress_UINT64_UINT64, IID_IAsyncOperation_boolean,
+    IID_IBufferByteAccess, IID_IClosable, IID_IInputStream, IID_IOutputStream,
+    IID_IRandomAccessStream, RO_E_CLOSED,
 };
 use crate::types::{
     E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_OUTOFMEMORY, E_POINTER, HRESULT, S_FALSE,
@@ -48,6 +51,10 @@ const STGM_READWRITE: u32 = 2;
 const STGM_SHARE_DENY_WRITE: u32 = 0x20;
 // Microsoft SDK ShObjIdl_core.h, IDestinationStreamFactory::GetDestinationStream.
 const IID_DESTINATION_STREAM_FACTORY: Guid = guid("8a87781b-39a7-4a1f-aab3-a39b9c34a7d9");
+// Wine 12.0-rc2 include/windows.storage.streams.idl, Windows.Storage.Streams.IRandomAccessStreamStatics.
+const IID_IRANDOM_ACCESS_STREAM_STATICS: Guid = guid("524cedcf-6e29-4ce5-9573-6b753db66c3a");
+const RC_RANDOM_ACCESS_STREAM: &str = "Windows.Storage.Streams.RandomAccessStream";
+const CLASS_E_CLASSNOTAVAILABLE: HRESULT = 0x8004_0111u32 as i32;
 
 fn check(hr: HRESULT) -> Hr<()> {
     if hr < 0 {
@@ -1087,12 +1094,362 @@ pub unsafe extern "win64" fn CreateStreamOverRandomAccessStream(
     })
 }
 
+// ---------------------------------------------------------------------------
+// SHCore DllGetActivationFactory: Windows.Storage.Streams.RandomAccessStream
+// (IRandomAccessStreamStatics: CopyAsync, CopySizeAsync, CopyAndCloseAsync)
+// ---------------------------------------------------------------------------
+
+unsafe fn readable_com(obj: Object, slots: usize) -> bool {
+    if obj.is_null() {
+        return false;
+    }
+    let table_ptr = obj.cast::<*const usize>();
+    if !accessible(table_ptr, 1, false) {
+        return false;
+    }
+    let table = table_ptr.read_unaligned();
+    !table.is_null() && accessible(table, slots, false)
+}
+
+unsafe fn read_winrt_chunk(input: Object, scratch: &mut [u8]) -> Hr<u32> {
+    let len = scratch.len() as u32;
+    let buffer = ComPtr::from_raw(create_buffer(len, &[])?).ok_or(E_UNEXPECTED)?;
+    let mut op: Object = null_mut();
+    check(call(
+        input,
+        6,
+        &[
+            buffer.as_usize() as u64,
+            len as u64,
+            0,
+            std::ptr::addr_of_mut!(op) as u64,
+        ],
+    ))?;
+    let result = ComPtr::from_raw(completed::<Object>(op, true)?).ok_or(E_UNEXPECTED)?;
+    let got = buffer_length(result.as_ptr())?;
+    if got > len {
+        return Err(STG_E_READFAULT);
+    }
+    if got != 0 {
+        let (_access, data) = byte_access(result.as_ptr(), got)?;
+        read_guest_io_bytes(data, &mut scratch[..got as usize])
+            .map_err(|_| STG_E_INVALIDPOINTER)?;
+    }
+    Ok(got)
+}
+
+unsafe fn copy_winrt_streams(
+    source: Object,
+    dest: Object,
+    limit: Option<u64>,
+    close_dest: bool,
+) -> Hr<u64> {
+    let mut total = 0u64;
+    let mut scratch = transfer_buffer(TRANSFER_LIMIT)?;
+    loop {
+        let want: u32 = match limit {
+            Some(max) => {
+                let rem = max.saturating_sub(total);
+                if rem == 0 {
+                    break;
+                }
+                rem.min(u64::from(TRANSFER_LIMIT)) as u32
+            }
+            None => TRANSFER_LIMIT,
+        };
+        let got = read_winrt_chunk(source, &mut scratch[..want as usize])?;
+        if got == 0 {
+            break;
+        }
+        let mut sent = 0u32;
+        while sent < got {
+            let n = winrt_write(dest, scratch.as_ptr().add(sent as usize), got - sent)?;
+            if n == 0 {
+                return Err(STG_E_WRITEFAULT);
+            }
+            sent += n;
+        }
+        total = total.checked_add(u64::from(got)).ok_or(STG_E_MEDIUMFULL)?;
+    }
+    if close_dest {
+        let mut flush_op: Object = null_mut();
+        check(call(dest, 7, &[std::ptr::addr_of_mut!(flush_op) as u64]))?;
+        let flushed: u8 = completed(flush_op, false)?;
+        if flushed == 0 {
+            return Err(STG_E_WRITEFAULT);
+        }
+        if let Ok(closable) = query(dest, &IID_IClosable) {
+            check(call(closable.as_ptr(), 6, &[]))?;
+        }
+    }
+    Ok(total)
+}
+
+#[repr(C)]
+struct RasStaticsObj {
+    vtbl_factory: *const usize,
+    vtbl_statics: *const usize,
+    refs: AtomicU32,
+}
+
+static RAS_FACTORY_VTBL: OnceLock<[usize; 7]> = OnceLock::new();
+static RAS_STATICS_VTBL: OnceLock<[usize; 9]> = OnceLock::new();
+
+unsafe fn ras_statics_from_secondary(p: Object) -> *mut RasStaticsObj {
+    p.cast::<u8>()
+        .sub(std::mem::offset_of!(RasStaticsObj, vtbl_statics))
+        .cast()
+}
+
+unsafe extern "win64" fn ras_fac_qi(
+    this: *mut RasStaticsObj,
+    riid: *const Guid,
+    out: *mut Object,
+) -> HRESULT {
+    if !accessible(out, 1, true) {
+        return E_POINTER;
+    }
+    out.write_unaligned(null_mut());
+    if this.is_null() || !accessible(riid, 1, false) {
+        return E_POINTER;
+    }
+    let iid = riid.read_unaligned();
+    if iid == IID_IUnknown
+        || iid == IID_IInspectable
+        || iid == IID_IAgileObject
+        || iid == IID_IActivationFactory
+    {
+        ras_fac_add_ref(this);
+        out.write_unaligned(this.cast());
+        S_OK
+    } else if iid == IID_IRANDOM_ACCESS_STREAM_STATICS {
+        ras_fac_add_ref(this);
+        out.write_unaligned(std::ptr::addr_of_mut!((*this).vtbl_statics).cast());
+        S_OK
+    } else {
+        E_NOINTERFACE
+    }
+}
+
+unsafe extern "win64" fn ras_fac_add_ref(this: *mut RasStaticsObj) -> u32 {
+    (*this).refs.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+unsafe extern "win64" fn ras_fac_release(this: *mut RasStaticsObj) -> u32 {
+    let prev = (*this).refs.fetch_sub(1, Ordering::AcqRel);
+    if prev <= 1 {
+        drop(Box::from_raw(this));
+        0
+    } else {
+        prev - 1
+    }
+}
+
+unsafe extern "win64" fn ras_fac_get_iids(
+    _this: *mut RasStaticsObj,
+    count: *mut u32,
+    out: *mut *mut Guid,
+) -> HRESULT {
+    if !accessible(count, 1, true) || !accessible(out, 1, true) {
+        return E_POINTER;
+    }
+    count.write_unaligned(0);
+    out.write_unaligned(null_mut());
+    let list = [IID_IActivationFactory, IID_IRANDOM_ACCESS_STREAM_STATICS];
+    let mem = CoTaskMemAlloc(std::mem::size_of_val(&list)).cast::<Guid>();
+    if mem.is_null() {
+        return E_OUTOFMEMORY;
+    }
+    for (idx, g) in list.iter().enumerate() {
+        mem.add(idx).write_unaligned(*g);
+    }
+    count.write_unaligned(list.len() as u32);
+    out.write_unaligned(mem);
+    S_OK
+}
+
+unsafe extern "win64" fn ras_fac_get_rcn(_this: *mut RasStaticsObj, out: *mut usize) -> HRESULT {
+    if !accessible(out, 1, true) {
+        return E_POINTER;
+    }
+    publish(out, || rust_to_hstring(RC_RANDOM_ACCESS_STREAM))
+}
+
+unsafe extern "win64" fn ras_fac_get_trust(_this: *mut RasStaticsObj, out: *mut i32) -> HRESULT {
+    if !accessible(out, 1, true) {
+        return E_POINTER;
+    }
+    publish(out, || Ok(0))
+}
+
+unsafe extern "win64" fn ras_fac_activate(
+    _this: *mut RasStaticsObj,
+    out: *mut Object,
+) -> HRESULT {
+    if !accessible(out, 1, true) {
+        return E_POINTER;
+    }
+    out.write_unaligned(null_mut());
+    E_NOTIMPL
+}
+
+unsafe extern "win64" fn ras_stat_qi(p: Object, riid: *const Guid, out: *mut Object) -> HRESULT {
+    if p.is_null() {
+        if accessible(out, 1, true) {
+            out.write_unaligned(null_mut());
+        }
+        return E_POINTER;
+    }
+    ras_fac_qi(ras_statics_from_secondary(p), riid, out)
+}
+
+unsafe extern "win64" fn ras_stat_add_ref(p: Object) -> u32 {
+    ras_fac_add_ref(ras_statics_from_secondary(p))
+}
+
+unsafe extern "win64" fn ras_stat_release(p: Object) -> u32 {
+    ras_fac_release(ras_statics_from_secondary(p))
+}
+
+unsafe extern "win64" fn ras_stat_get_iids(
+    p: Object,
+    count: *mut u32,
+    out: *mut *mut Guid,
+) -> HRESULT {
+    ras_fac_get_iids(ras_statics_from_secondary(p), count, out)
+}
+
+unsafe extern "win64" fn ras_stat_get_rcn(p: Object, out: *mut usize) -> HRESULT {
+    ras_fac_get_rcn(ras_statics_from_secondary(p), out)
+}
+
+unsafe extern "win64" fn ras_stat_get_trust(p: Object, out: *mut i32) -> HRESULT {
+    ras_fac_get_trust(ras_statics_from_secondary(p), out)
+}
+
+unsafe fn ras_stat_copy_common(
+    source: Object,
+    dest: Object,
+    limit: Option<u64>,
+    close_dest: bool,
+    out: *mut Object,
+) -> HRESULT {
+    if !accessible(out, 1, true) {
+        return E_POINTER;
+    }
+    out.write_unaligned(null_mut());
+    if !readable_com(source, 7) || !readable_com(dest, 8) {
+        return E_INVALIDARG;
+    }
+    let (hr, total) = match copy_winrt_streams(source, dest, limit, close_dest) {
+        Ok(total) => (S_OK, total),
+        Err(hr) => (hr, 0),
+    };
+    let op = create_completed_async_op(
+        IID_IAsyncOperationWithProgress_UINT64_UINT64,
+        true,
+        hr,
+        AsyncResultVal::U64(total),
+    );
+    out.write_unaligned(op);
+    S_OK
+}
+
+unsafe extern "win64" fn ras_stat_copy_async(
+    _p: Object,
+    source: Object,
+    dest: Object,
+    out: *mut Object,
+) -> HRESULT {
+    ras_stat_copy_common(source, dest, None, false, out)
+}
+
+unsafe extern "win64" fn ras_stat_copy_size_async(
+    _p: Object,
+    source: Object,
+    dest: Object,
+    bytes_to_copy: u64,
+    out: *mut Object,
+) -> HRESULT {
+    ras_stat_copy_common(source, dest, Some(bytes_to_copy), false, out)
+}
+
+unsafe extern "win64" fn ras_stat_copy_and_close_async(
+    _p: Object,
+    source: Object,
+    dest: Object,
+    out: *mut Object,
+) -> HRESULT {
+    ras_stat_copy_common(source, dest, None, true, out)
+}
+
+fn ras_factory_vtable() -> *const usize {
+    register_vtable_once(&RAS_FACTORY_VTBL, || {
+        [
+            ras_fac_qi as *const () as usize,
+            ras_fac_add_ref as *const () as usize,
+            ras_fac_release as *const () as usize,
+            ras_fac_get_iids as *const () as usize,
+            ras_fac_get_rcn as *const () as usize,
+            ras_fac_get_trust as *const () as usize,
+            ras_fac_activate as *const () as usize,
+        ]
+    })
+}
+
+fn ras_statics_vtable() -> *const usize {
+    register_vtable_once(&RAS_STATICS_VTBL, || {
+        [
+            ras_stat_qi as *const () as usize,
+            ras_stat_add_ref as *const () as usize,
+            ras_stat_release as *const () as usize,
+            ras_stat_get_iids as *const () as usize,
+            ras_stat_get_rcn as *const () as usize,
+            ras_stat_get_trust as *const () as usize,
+            ras_stat_copy_async as *const () as usize,
+            ras_stat_copy_size_async as *const () as usize,
+            ras_stat_copy_and_close_async as *const () as usize,
+        ]
+    })
+}
+
+/// `shcore.dll!DllGetActivationFactory`.
+/// Serves `Windows.Storage.Streams.RandomAccessStream` (`IRandomAccessStreamStatics`).
+pub unsafe extern "win64" fn DllGetActivationFactory(
+    activatable_class_id: usize,
+    factory: *mut Object,
+) -> HRESULT {
+    if !accessible(factory, 1, true) {
+        return E_POINTER;
+    }
+    factory.write_unaligned(null_mut());
+    if activatable_class_id == 0 {
+        return E_INVALIDARG;
+    }
+    let class_name = hstring_to_rust(activatable_class_id);
+    if class_name.is_empty() {
+        return E_INVALIDARG;
+    }
+    if class_name == RC_RANDOM_ACCESS_STREAM {
+        let obj = Box::into_raw(Box::new(RasStaticsObj {
+            vtbl_factory: ras_factory_vtable(),
+            vtbl_statics: ras_statics_vtable(),
+            refs: AtomicU32::new(1),
+        }));
+        let hr = ras_fac_qi(obj, &IID_IActivationFactory, factory);
+        ras_fac_release(obj);
+        hr
+    } else {
+        CLASS_E_CLASSNOTAVAILABLE
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::misc::combase::{WindowsDeleteString, WindowsGetStringRawBuffer};
     use crate::misc::shlwapi::SHCreateMemStream;
-    use crate::misc::windows_storage::DllGetActivationFactory;
+    use crate::misc::windows_storage::DllGetActivationFactory as ws_get_activation_factory;
 
     unsafe fn classic(data: &[u8]) -> ComPtr {
         ComPtr::from_raw(SHCreateMemStream(data.as_ptr(), data.len() as u32)).unwrap()
@@ -1101,7 +1458,7 @@ mod tests {
     unsafe fn memory_ras() -> ComPtr {
         let name = rust_to_hstring("Windows.Storage.Streams.InMemoryRandomAccessStream").unwrap();
         let mut factory = null_mut();
-        assert_eq!(DllGetActivationFactory(name, &mut factory), S_OK);
+        assert_eq!(ws_get_activation_factory(name, &mut factory), S_OK);
         WindowsDeleteString(name);
         let factory = ComPtr::from_raw(factory).unwrap();
         ComPtr::from_raw(get(factory.as_ptr(), 6).unwrap()).unwrap()
@@ -1841,6 +2198,132 @@ mod tests {
                 AsyncResultVal::U32(0),
             );
             assert_eq!(completed::<u32>(failed, true), Err(STG_E_WRITEFAULT));
+        }
+    }
+
+    #[test]
+    fn dll_get_activation_factory_copies_random_access_streams() {
+        unsafe {
+            // Negative checks: null out, null/empty class ID, unknown class ID.
+            assert_eq!(DllGetActivationFactory(0, null_mut()), E_POINTER);
+            let mut out: Object = null_mut();
+            assert_eq!(DllGetActivationFactory(0, &mut out), E_INVALIDARG);
+            let unknown = rust_to_hstring("Windows.Storage.Streams.DoesNotExist").unwrap();
+            assert_eq!(
+                DllGetActivationFactory(unknown, &mut out),
+                CLASS_E_CLASSNOTAVAILABLE
+            );
+            assert!(out.is_null());
+            WindowsDeleteString(unknown);
+
+            // Positive activation with unaligned out pointer.
+            let cls = rust_to_hstring(RC_RANDOM_ACCESS_STREAM).unwrap();
+            let mut raw = [0x5au8; 10];
+            let unaligned = raw.as_mut_ptr().add(1).cast::<Object>();
+            assert_eq!(DllGetActivationFactory(cls, unaligned), S_OK);
+            assert_eq!((raw[0], raw[9]), (0x5a, 0x5a));
+            WindowsDeleteString(cls);
+            let fac = ComPtr::from_raw(unaligned.read_unaligned()).unwrap();
+
+            // ActivateInstance is E_NOTIMPL on static-only RandomAccessStream.
+            let mut inst: Object = null_mut();
+            assert_eq!(
+                call(fac.as_ptr(), 6, &[std::ptr::addr_of_mut!(inst) as u64]),
+                E_NOTIMPL
+            );
+            assert!(inst.is_null());
+
+            let statics = fac
+                .query_interface(&IID_IRANDOM_ACCESS_STREAM_STATICS)
+                .unwrap();
+
+            // CopySizeAsync: copy 5 bytes from a 12-byte stream into a fresh memory RAS.
+            let src_classic = classic(b"0123456789AB");
+            let src_ras = forward(&src_classic);
+            let src_in = src_ras.query_interface(&IID_IInputStream).unwrap();
+            let dst_ras = memory_ras();
+            let dst_out = dst_ras.query_interface(&IID_IOutputStream).unwrap();
+
+            let mut op: Object = null_mut();
+            assert_eq!(
+                call(
+                    statics.as_ptr(),
+                    7,
+                    &[
+                        src_in.as_usize() as u64,
+                        dst_out.as_usize() as u64,
+                        5,
+                        std::ptr::addr_of_mut!(op) as u64,
+                    ],
+                ),
+                S_OK
+            );
+            assert_eq!(completed::<u64>(op, true), Ok(5));
+            assert_eq!(call(dst_ras.as_ptr(), 11, &[0]), S_OK);
+            assert_eq!(read_ras(&dst_ras, 16).unwrap(), b"01234");
+
+            // CopyAsync: copy the remaining 7 bytes.
+            let dst2_ras = memory_ras();
+            let dst2_out = dst2_ras.query_interface(&IID_IOutputStream).unwrap();
+            let mut op2: Object = null_mut();
+            assert_eq!(
+                call(
+                    statics.as_ptr(),
+                    6,
+                    &[
+                        src_in.as_usize() as u64,
+                        dst2_out.as_usize() as u64,
+                        std::ptr::addr_of_mut!(op2) as u64,
+                    ],
+                ),
+                S_OK
+            );
+            assert_eq!(completed::<u64>(op2, true), Ok(7));
+            assert_eq!(call(dst2_ras.as_ptr(), 11, &[0]), S_OK);
+            assert_eq!(read_ras(&dst2_ras, 16).unwrap(), b"56789AB");
+
+            // CopyAndCloseAsync: copy full stream and close destination adapter.
+            let src3 = classic(b"close-me!");
+            let src3_ras = forward(&src3);
+            let src3_in = src3_ras.query_interface(&IID_IInputStream).unwrap();
+            let dst3_classic = classic(&[]);
+            let dst3_ras = forward(&dst3_classic);
+            let dst3_out = dst3_ras.query_interface(&IID_IOutputStream).unwrap();
+            let mut op3: Object = null_mut();
+            assert_eq!(
+                call(
+                    statics.as_ptr(),
+                    8,
+                    &[
+                        src3_in.as_usize() as u64,
+                        dst3_out.as_usize() as u64,
+                        std::ptr::addr_of_mut!(op3) as u64,
+                    ],
+                ),
+                S_OK
+            );
+            assert_eq!(completed::<u64>(op3, true), Ok(9));
+            // Destination RandomAccessStreamOverStream was closed by CopyAndCloseAsync.
+            assert_eq!(get::<u64>(dst3_ras.as_ptr(), 6), Err(RO_E_CLOSED));
+            // Underlying classic IStream retained the flushed bytes.
+            assert_eq!(seek_stream(&dst3_classic, 0, 0), 0);
+            let mut back = [0u8; 9];
+            assert_eq!(
+                call(dst3_classic.as_ptr(), 3, &[back.as_mut_ptr() as u64, 9, 0]),
+                S_OK
+            );
+            assert_eq!(&back, b"close-me!");
+
+            // Invalid arguments on statics methods.
+            assert_eq!(call(statics.as_ptr(), 6, &[0, 0, 0]), E_POINTER);
+            assert_eq!(
+                call(
+                    statics.as_ptr(),
+                    6,
+                    &[0, dst2_out.as_usize() as u64, std::ptr::addr_of_mut!(op) as u64]
+                ),
+                E_INVALIDARG
+            );
         }
     }
 }

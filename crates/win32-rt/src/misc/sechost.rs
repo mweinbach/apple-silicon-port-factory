@@ -8,7 +8,22 @@ use crate::kernel32::{memory, threadpool};
 use crate::Export;
 use std::ffi::c_void;
 
-mod audit_catalog;
+// @exports WaitServiceState NotifyServiceStatusChange I_QueryTagInformation
+pub use crate::advapi32::{I_QueryTagInformation, NotifyServiceStatusChange, WaitServiceState};
+// @exports I_ScSetServiceBitsA I_ScSetServiceBitsW
+pub use crate::advapi32::{I_ScSetServiceBitsA, I_ScSetServiceBitsW};
+// @exports CredProtectA CredProtectW CredUnprotectA CredUnprotectW CredIsProtectedA CredIsProtectedW
+pub use crate::advapi32::{
+    CredProtectA, CredProtectW, CredUnprotectA, CredUnprotectW, CredIsProtectedA, CredIsProtectedW,
+};
+// @exports CredWriteDomainCredentialsA CredWriteDomainCredentialsW
+pub use crate::advapi32::{CredWriteDomainCredentialsA, CredWriteDomainCredentialsW};
+// @exports CredFindBestCredentialA CredFindBestCredentialW CredGetTargetInfoA CredGetTargetInfoW
+pub use crate::advapi32::{
+    CredFindBestCredentialA, CredFindBestCredentialW, CredGetTargetInfoA, CredGetTargetInfoW,
+};
+
+pub(crate) mod audit_catalog;
 // @exports AuditEnumerateCategories AuditEnumerateSubCategories AuditFree
 // @exports AuditLookupCategoryNameW AuditLookupSubCategoryNameW
 pub use self::audit_catalog::{
@@ -16,9 +31,44 @@ pub use self::audit_catalog::{
     AuditLookupSubCategoryNameW,
 };
 
+pub(crate) mod audit_policy;
+// @exports AuditComputeEffectivePolicyBySid AuditEnumeratePerUserPolicy AuditQueryGlobalSaclW
+// @exports AuditQueryPerUserPolicy AuditQuerySecurity AuditQuerySystemPolicy
+// @exports AuditSetGlobalSaclW AuditSetPerUserPolicy AuditSetSecurity AuditSetSystemPolicy
+pub use self::audit_policy::{
+    AuditComputeEffectivePolicyBySid, AuditEnumeratePerUserPolicy, AuditQueryGlobalSaclW,
+    AuditQueryPerUserPolicy, AuditQuerySecurity, AuditQuerySystemPolicy, AuditSetGlobalSaclW,
+    AuditSetPerUserPolicy, AuditSetSecurity, AuditSetSystemPolicy,
+};
+
+mod retail50;
+mod sc54;
+mod id71;
+mod svc110;
+mod event124;
+pub(crate) use event124::should_forward_low_resources;
+pub use event124::{EtwQueryRealtimeConsumer, I_RegisterSvchostNotificationCallback, I_ScPnPGetServiceName};
+// @exports EtwQueryRealtimeConsumer I_RegisterSvchostNotificationCallback I_ScPnPGetServiceName
+pub use svc110::*;
+// @exports I_ScBroadcastServiceControlMessage I_ScQueryServiceConfig I_ScRegisterPreshutdownRestart
+// @exports I_ScReparseServiceDatabase I_ScSendPnPMessage I_ScSendTSMessage I_ScValidatePnPService
+pub use id71::*;
+// @exports EnumerateIdentityProviders GetDefaultIdentityProvider GetIdentityProviderInfoByGUID GetIdentityProviderInfoByName ReleaseIdentityProviderEnumContext
+pub use sc54::*;
+// @exports CreateServiceEx I_ScRpcBindA I_ScRpcBindW QueryLocalUserServiceName QueryUserServiceName QueryUserServiceNameForContext
+pub use retail50::*;
+// @exports FreeTransientObjectSecurityDescriptor QueryTransientObjectSecurityDescriptor
+// @exports BuildSecurityDescriptorForSharingAccess BuildSecurityDescriptorForSharingAccessEx
+// @exports LocalGetConditionForString LocalGetReferencedTokenTypesForCondition LocalGetStringForCondition
 mod etw_security;
 // @exports EventAccessControl EventAccessQuery EventAccessRemove
 pub use self::etw_security::{EventAccessControl, EventAccessQuery, EventAccessRemove};
+
+mod luid187;
+// @exports LsaICLookupNames LsaICLookupSids
+pub use luid187::{LsaICLookupNames, LsaICLookupSids};
+// @exports LsaCreateSecret LsaDelete LsaOpenSecret LsaQuerySecret
+pub use crate::advapi32::{LsaCreateSecret, LsaDelete, LsaOpenSecret, LsaQuerySecret};
 
 pub static EXTRA_EXPORTS: &[Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[];
@@ -373,6 +423,16 @@ pub unsafe extern "win64" fn QueryTraceProcessingHandle(
         return_len,
     )
 }
+
+// @exports ConvertSDToStringSDRootDomainW ConvertStringSDToSDDomainA
+// @exports ConvertStringSDToSDDomainW ConvertStringSDToSDRootDomainW
+pub use crate::advapi32::{
+    ConvertSDToStringSDRootDomainW, ConvertStringSDToSDDomainA, ConvertStringSDToSDDomainW,
+    ConvertStringSDToSDRootDomainW,
+};
+
+// @exports LsaLookupManageSidNameMapping
+pub use crate::advapi32::LsaLookupManageSidNameMapping;
 
 pub unsafe extern "win64" fn LsaLookupOpenLocalPolicy(
     object_attributes: *const u8,

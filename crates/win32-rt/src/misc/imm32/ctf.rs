@@ -199,6 +199,11 @@ mod tests {
             ("CtfImmCoUninitialize", CtfImmCoUninitialize as *const ()),
             ("CtfImmIsGuidMapEnable", CtfImmIsGuidMapEnable as *const ()),
             ("CtfImmGetGuidAtom", CtfImmGetGuidAtom as *const ()),
+            ("ImmGetImeInfoEx", ImmGetImeInfoEx as *const ()),
+            ("ImmLoadLayout", ImmLoadLayout as *const ()),
+            ("ImmPutImeMenuItemsIntoMappedFile", ImmPutImeMenuItemsIntoMappedFile as *const ()),
+            ("ImmSetActiveContextConsoleIME", ImmSetActiveContextConsoleIME as *const ()),
+            ("ImmSystemHandler", ImmSystemHandler as *const ()),
         ] {
             let ptr = crate::lookup("imm32.dll", name).expect(name);
             assert_eq!(ptr, expected, "{name}");
@@ -208,22 +213,12 @@ mod tests {
         for blocked in [
             "CtfImmAppCompatEnableIMEonProtectedCode",
             "CtfImmGetCompatibleKeyboardLayout",
-            "CtfImmGetIMEFileName",
             "CtfImmGetTMAEFlags",
             "CtfImmNotify",
             "CtfImmSetDefaultRemoteKeyboardLayout",
-            "ImmGetImeInfoEx",
-            "ImmLoadLayout",
-            "ImmLockClientImc",
-            "ImmLockImeDpi",
             "ImmPenAuxInput",
-            "ImmPutImeMenuItemsIntoMappedFile",
             "ImmRegisterClient",
             "ImmSendMessageToActiveDefImeWndW",
-            "ImmSetActiveContextConsoleIME",
-            "ImmSystemHandler",
-            "ImmUnlockClientImc",
-            "ImmUnlockImeDpi",
         ] {
             let ptr = crate::lookup("imm32.dll", blocked).expect(blocked);
             assert!(crate::is_wine_stub(ptr), "{blocked} must remain wine stub");

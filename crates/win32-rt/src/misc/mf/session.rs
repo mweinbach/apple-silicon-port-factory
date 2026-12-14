@@ -682,7 +682,10 @@ struct LoadedTopology {
     topology: usize, // AddRef'd IMFTopology*
     sources: Vec<ResolvedSource>,
     routes: Vec<StreamRoute>,
-    sinks: Vec<usize>, // Deduplicated AddRef'd IMFMediaSink*
+    sinks: Vec<usize>,
+    // Own the source and sink references together. Service lookups pin this
+    // snapshot without invoking guest AddRef under the session state lock.
+    providers: Arc<Vec<ComRef>>,
     started: bool,
     ended: bool,
 }
@@ -722,32 +725,7 @@ impl LoadedTopology {
                 com_call_release(r.stream_sink as *mut c_void);
             }
         }
-        let mut to_shutdown = Vec::new();
-        for s in self.sinks.drain(..) {
-            if s == 0 {
-                continue;
-            }
-            if keep_sinks.contains(&s) {
-                // Sink is still referenced by the current or a queued topology: release this
-                // topology's reference without shutting the sink down.
-                com_call_release(s as *mut c_void);
-            } else {
-                to_shutdown.push(s);
-            }
-        }
-        shutdown_and_release_sinks(to_shutdown);
-        for rs in self.sources.drain(..) {
-            if rs.pd != 0 {
-                com_call_release(rs.pd as *mut c_void);
-            }
-            if rs.source != 0 {
-                com_call_release(rs.source as *mut c_void);
-            }
-        }
-        if self.topology != 0 {
-            let p = std::mem::replace(&mut self.topology, 0);
-            com_call_release(p as *mut c_void);
-        }
+        shutdown_sinks(self.sinks.iter().copied().filter(|s| !keep_sinks.contains(s)));
     }
 }
 
@@ -761,17 +739,9 @@ impl Drop for LoadedTopology {
                     com_call_release(r.stream_sink as *mut c_void);
                 }
             }
-            for s in self.sinks.drain(..) {
-                if s != 0 {
-                    com_call_release(s as *mut c_void);
-                }
-            }
             for rs in self.sources.drain(..) {
                 if rs.pd != 0 {
                     com_call_release(rs.pd as *mut c_void);
-                }
-                if rs.source != 0 {
-                    com_call_release(rs.source as *mut c_void);
                 }
             }
             if self.topology != 0 {
@@ -2221,6 +2191,7 @@ unsafe fn resolve_topology_pipeline(p_topology: *mut c_void) -> Result<LoadedTop
         sources: Vec::new(),
         routes: Vec::new(),
         sinks: Vec::new(),
+        providers: Arc::default(),
         started: false,
         ended: false,
     };
@@ -2404,6 +2375,7 @@ unsafe fn resolve_topology_pipeline(p_topology: *mut c_void) -> Result<LoadedTop
 
         // Deduplicate (source, pd) pairs and media sinks.
         if !loaded.sources.iter().any(|rs| rs.source == src as usize) {
+            Arc::get_mut(&mut loaded.providers).unwrap().push(ComRef::new(src));
             loaded.sources.push(ResolvedSource {
                 source: src as usize,
                 pd: pd as usize,
@@ -2414,6 +2386,7 @@ unsafe fn resolve_topology_pipeline(p_topology: *mut c_void) -> Result<LoadedTop
         }
         if !media_sink.is_null() {
             if !loaded.sinks.contains(&(media_sink as usize)) {
+                Arc::get_mut(&mut loaded.providers).unwrap().push(ComRef::new(media_sink));
                 loaded.sinks.push(media_sink as usize);
             } else {
                 com_call_release(media_sink);
@@ -2464,7 +2437,7 @@ unsafe fn attach_clock_to_sinks(sinks: &[usize], clock: *mut c_void) -> HRESULT 
     S_OK
 }
 
-unsafe fn shutdown_and_release_sinks(sinks: Vec<usize>) {
+unsafe fn shutdown_sinks(sinks: impl Iterator<Item = usize>) {
     for s in sinks {
         if s == 0 {
             continue;
@@ -2476,7 +2449,6 @@ unsafe fn shutdown_and_release_sinks(sinks: Vec<usize>) {
             let _ = com_call_slot(sd, 3, 0, 0, 0);
             com_call_release(sd);
         }
-        com_call_release(s as *mut c_void);
     }
 }
 
@@ -2619,7 +2591,7 @@ unsafe fn session_qi_inner(
         obj.refs.fetch_add(1, Ordering::AcqRel);
         std::ptr::write_unaligned(ppv, base as *mut c_void);
         S_OK
-    } else if iid == IID_IMFGetService {
+    } else if iid == IID_IMFGetService || iid == super::mf182::IID_IMF_GET_MULTIPLE_SERVICE_PROVIDERS {
         obj.refs.fetch_add(1, Ordering::AcqRel);
         std::ptr::write_unaligned(ppv, (base + SESSION_SERVICE_OFFSET) as *mut c_void);
         S_OK
@@ -4367,14 +4339,39 @@ fn session_vtable() -> &'static [usize; 17] {
     })
 }
 
-fn session_service_vtable() -> &'static [usize; 4] {
-    static VTBL: OnceLock<[usize; 4]> = OnceLock::new();
+unsafe extern "win64" fn session_get_multiple_service_providers(
+    this: usize, service: *const Guid, iid: *const Guid, out: *mut *mut c_void,
+) -> HRESULT {
+    let Some(obj) = session_from_offset(this, SESSION_SERVICE_OFFSET) else {
+        return E_INVALIDARG;
+    };
+    let (service, iid) = match super::mf182::validate_service_args(service, iid, out) {
+        Ok(pair) => pair,
+        Err(hr) => return hr,
+    };
+    if let Err(hr) = super::mf182::clear_out_checked(out) {
+        return hr;
+    }
+    let (server, providers) = {
+        let st = obj.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.shutdown {
+            return MF_E_SHUTDOWN;
+        }
+        (st.pmp_server.clone(), st.current_topology.as_ref().map(|t| t.providers.clone()))
+    };
+    let raw: Vec<_> = providers.iter().flat_map(|p| p.iter().map(ComRef::as_ptr)).collect();
+    super::mf182::collect_session_service_providers(server, &raw, &service, &iid, out)
+}
+
+fn session_service_vtable() -> &'static [usize; 5] {
+    static VTBL: OnceLock<[usize; 5]> = OnceLock::new();
     VTBL.get_or_init(|| {
         register_vtable([
             session_svc_qi as *const () as usize,
             session_svc_add_ref as *const () as usize,
             session_svc_release as *const () as usize,
             session_get_service as *const () as usize,
+            session_get_multiple_service_providers as *const () as usize,
         ])
     })
 }

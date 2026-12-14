@@ -14,7 +14,7 @@ use super::{
 };
 use crate::strings;
 use crate::thread::defer_lock;
-use crate::types::{err, LPCWSTR, LPWSTR};
+use crate::types::{err, LPCSTR, LPCWSTR, LPWSTR};
 
 const URLZONE_LOCAL_MACHINE: u32 = 0;
 const URLZONE_INTRANET: u32 = 1;
@@ -74,9 +74,9 @@ const QUALIFIED: &[&str] = &[
 ];
 const _: () = assert!(BASIC.len() + QUALIFIED.len() * 4 <= 128);
 
-fn token_bit(token: &str) -> Option<u128> {
+fn token_index(token: &str) -> Option<usize> {
     if let Some(index) = BASIC.iter().position(|&s| s == token) {
-        return Some(1u128 << index);
+        return Some(index);
     }
     let base = token.get(..3)?;
     let index = QUALIFIED.iter().position(|&s| s == base)?;
@@ -87,7 +87,50 @@ fn token_bit(token: &str) -> Option<u128> {
         "o" => 3,
         _ => return None,
     };
-    Some(1u128 << (BASIC.len() + index * 4 + qualifier))
+    Some(BASIC.len() + index * 4 + qualifier)
+}
+
+fn token_bit(token: &str) -> Option<u128> {
+    token_index(token).map(|index| 1u128 << index)
+}
+
+/// Maps a W3C P3P 1.0 compact-policy token to a unique non-negative index
+/// (`0..100`), or `-1` for null, malformed, or unrecognized input.
+///
+/// WinSDK `Winineti.h`: `INTERNETAPI_(int) FindP3PPolicySymbol(_In_ const char *pszSymbol);`
+/// Wine 12 `dlls/wininet/wininet.spec`: `118 stub -noname FindP3PPolicySymbol`.
+/// Exported strictly by ordinal `#118` (`-noname`).
+#[inline(never)]
+pub(in crate::misc::wininet) unsafe extern "win64" fn find_p3p_policy_symbol(
+    symbol: LPCSTR,
+) -> i32 {
+    if symbol.is_null() {
+        return -1;
+    }
+    // W3C P3P 1.0 compact-policy tokens are 3 or 4 ASCII bytes. Reading at
+    // most 8 bytes up to NUL avoids scanning unbounded guest memory and stays
+    // safe at unaligned addresses and page boundaries.
+    let mut bytes = [0u8; 8];
+    let mut len = 0usize;
+    while len < bytes.len() {
+        let ptr = symbol.add(len);
+        if crate::kernel32::memory::inaccessible(ptr as usize, 1, false).is_some() {
+            return -1;
+        }
+        let b = ptr.read_unaligned();
+        if b == 0 {
+            break;
+        }
+        bytes[len] = b;
+        len += 1;
+    }
+    if len == bytes.len() {
+        return -1;
+    }
+    let Ok(text) = std::str::from_utf8(&bytes[..len]) else {
+        return -1;
+    };
+    token_index(text).map_or(-1, |index| index as i32)
 }
 
 #[derive(Clone, Copy)]
@@ -379,4 +422,70 @@ pub unsafe extern "win64" fn PrivacyGetZonePreferenceW(
     strings::write_wide_z(out, count as usize + 1, text);
     length.write_unaligned(count);
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+    use std::ptr::null;
+
+    #[test]
+    fn p3p_policy_symbol_maps_all_w3c_compact_tokens_uniquely() {
+        unsafe {
+            crate::teb::set_last_error(413);
+            let mut seen = HashSet::new();
+            for &tok in BASIC {
+                let raw = std::ffi::CString::new(tok).unwrap();
+                let idx = find_p3p_policy_symbol(raw.as_ptr().cast());
+                assert!(idx >= 0, "expected non-negative index for {tok}");
+                assert!(seen.insert(idx), "duplicate index {idx} for {tok}");
+                assert_eq!(find_p3p_policy_symbol(raw.as_ptr().cast()), idx);
+                assert_eq!(token_bit(tok), Some(1u128 << (idx as u32)));
+            }
+            for &base in QUALIFIED {
+                for suffix in ["", "a", "i", "o"] {
+                    let tok = format!("{base}{suffix}");
+                    let mut buf = [0x5au8; 8];
+                    buf[1..1 + tok.len()].copy_from_slice(tok.as_bytes());
+                    buf[1 + tok.len()] = 0;
+                    let idx = find_p3p_policy_symbol(buf.as_ptr().add(1));
+                    assert!(idx >= 0, "expected non-negative index for {tok}");
+                    assert!(seen.insert(idx), "duplicate index {idx} for {tok}");
+                    assert_eq!(token_bit(&tok), Some(1u128 << (idx as u32)));
+                }
+            }
+            assert_eq!(seen.len(), BASIC.len() + QUALIFIED.len() * 4);
+            assert_eq!(crate::teb::last_error(), 413);
+        }
+    }
+
+    #[test]
+    fn p3p_policy_symbol_rejects_null_invalid_and_case_mismatched_tokens() {
+        unsafe {
+            crate::teb::set_last_error(419);
+            assert_eq!(find_p3p_policy_symbol(null()), -1);
+            assert_eq!(find_p3p_policy_symbol(usize::MAX as LPCSTR), -1);
+            for bad in [
+                b"\0".as_slice(),
+                b"noi\0",
+                b"NOI \0",
+                b" NOI\0",
+                b"CURa\0",
+                b"OURi\0",
+                b"ADMx\0",
+                b"ADMaX\0",
+                b"XYZ\0",
+                b"LONGTOKEN\0",
+                &[0xff, 0xfe, 0x00],
+            ] {
+                assert_eq!(
+                    find_p3p_policy_symbol(bad.as_ptr()),
+                    -1,
+                    "unexpected match for {bad:?}"
+                );
+            }
+            assert_eq!(crate::teb::last_error(), 419);
+        }
+    }
 }

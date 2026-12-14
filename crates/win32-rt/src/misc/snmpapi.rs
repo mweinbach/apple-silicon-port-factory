@@ -21,6 +21,9 @@ use std::time::Instant;
 
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[];
+mod retail51;
+pub use retail51::SnmpSvcAddrToSocket;
+// @exports SnmpSvcAddrToSocket
 
 // ---------------------------------------------------------------------------
 // ASN.1 & SNMP constants (include/snmp.h)

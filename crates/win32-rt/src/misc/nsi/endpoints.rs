@@ -10,6 +10,7 @@ use std::os::fd::{AsRawFd, OwnedFd};
 
 const WIN_AF_INET: u16 = 2;
 const WIN_AF_INET6: u16 = 23;
+const MIB_TCP_STATE_CLOSED: u32 = 1;
 const MIB_TCP_STATE_LISTEN: u32 = 2;
 const MIB_TCP_STATE_ESTAB: u32 = 5;
 const MIB_TCP_STATE_CLOSE_WAIT: u32 = 8;
@@ -27,7 +28,7 @@ const _: () = {
 // ESTABLISHED than Win32 tcpmib.h. Never assume ESTABLISHED on query failure.
 fn mib_state(state: u8) -> Result<u32, u32> {
     match state {
-        0 => Ok(1), // CLOSED
+        0 => Ok(MIB_TCP_STATE_CLOSED),
         1 => Ok(MIB_TCP_STATE_LISTEN),
         2 => Ok(3), // SYN_SENT
         3 => Ok(4), // SYN_RECEIVED
@@ -115,7 +116,22 @@ fn tcp_row(fd: &OwnedFd, family: i32, table: u32) -> Result<Option<TableRow>, u3
     {
         return Ok(None);
     }
-    let key = tcp_key(fd, family)?;
+    // After an abort, Darwin retains the descriptor but getpeername can
+    // return EINVAL. Preserve CLOSED rows and their local address without
+    // probing a nonexistent peer. Also handle reset during the snapshot.
+    let key = if state == MIB_TCP_STATE_CLOSED {
+        let local = address(fd, family, false)?;
+        let mut remote = [0; 28];
+        remote[..2].copy_from_slice(&local[..2]);
+        NsiTcpConnKey { local, remote }
+    } else {
+        match tcp_key(fd, family) {
+            Err(err::ERROR_INVALID_PARAMETER) if tcp_state(fd)? == MIB_TCP_STATE_CLOSED => {
+                return Ok(None);
+            }
+            result => result?,
+        }
+    };
     let dynamic = NsiTcpConnDynamic {
         state,
         ..Default::default()

@@ -15,6 +15,11 @@ typedef LONG (WINAPI *lookup_fn)(HANDLE, LSA_STRING *, ULONG *);
 typedef LONG (WINAPI *call_fn)(HANDLE, ULONG, void *, ULONG, void **, ULONG *, LONG *);
 typedef LONG (WINAPI *enum_fn)(ULONG *, LUID **);
 typedef LONG (WINAPI *data_fn)(LUID *, SECURITY_LOGON_SESSION_DATA **);
+typedef struct {
+    LSA_UNICODE_STRING user, domain, server;
+    PSID sid;
+} guest_user_data;
+typedef LONG (WINAPI *user_fn)(LUID *, ULONG, guest_user_data **);
 typedef LONG (WINAPI *free_fn)(void *);
 typedef LONG (WINAPI *profiles_fn)(LPWSTR *, ULONG *);
 
@@ -86,6 +91,20 @@ int main(void) {
     CHECK(!details(ids, &data) && data);
     CHECK(data->Size >= sizeof(*data) && !memcmp(&data->LogonId, ids, sizeof(*ids)));
     CHECK(data->AuthenticationPackage.Length == 18 && data->Sid);
+    user_fn queries[] = {API(sec, user_fn, GetSecurityUserInfo), API(sspi, user_fn, GetSecurityUserInfo)};
+    for (int i = 0; i < 2; i++) {
+        guest_user_data *info = NULL;
+        LUID missing = *ids;
+        missing.LowPart ^= 1;
+        CHECK(queries[i] && (ULONG)queries[i](&missing, 0, &info) == 0xc000005fu && !info);
+        CHECK(!queries[i](i ? NULL : ids, 0, &info) && info);
+        CHECK(info->user.Length == data->UserName.Length &&
+              !memcmp(info->user.Buffer, data->UserName.Buffer, info->user.Length));
+        CHECK(info->domain.Length == data->LogonDomain.Length &&
+              !memcmp(info->domain.Buffer, data->LogonDomain.Buffer, info->domain.Length));
+        CHECK(!info->server.Length && info->sid && !memcmp(info->sid, data->Sid, 12));
+        CHECK(!free_lsa(info));
+    }
     CHECK(!free_lsa(data) && !free_lsa(ids));
     CHECK(!close_lsa(lsa));
     CHECK((ULONG)close_lsa(lsa) == 0xc0000008u);

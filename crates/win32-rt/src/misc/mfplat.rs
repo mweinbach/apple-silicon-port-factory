@@ -22,8 +22,24 @@
 //! (Copyright 2017 Alistair Leslie-Hughes), LGPL-2.1-or-later.
 
 pub(super) mod async_work;
+mod work94;
+mod host115;
+pub use host115::*;
+// @exports MFBeginGetHostByName MFEndGetHostByName MFCreateSocket MFCreateSocketListener MFCreateUdpSockets
+pub use work94::*;
+// @exports MFCreateSystemUnderlyingClock MFGetPrivateWorkqueues MFGetIoPortHandle MFJoinIoPort
+// @exports MFIsQueueThread MFBlockThread MFUnblockThread
+pub use async_work::{MFIsQueueThread, MFBlockThread, MFUnblockThread};
 pub(crate) mod attributes;
 mod buffer;
+mod addrmf54;
+mod var54;
+pub use var54::*;
+// @exports MFGetPlatformVersion MFGetRandomNumber CreatePropVariant CopyPropVariant DestroyPropVariant
+// @exports MFGetConfigurationDWORD MFGetConfigurationString MFGetConfigurationStore MFGetConfigurationPolicy
+pub use addrmf54::*;
+// @exports MFCompareSockaddrAddresses MFSetSockaddrAny MFGetSockaddrFromNumericName MFGetNumericNameFromSockaddr
+// @exports MFGetAdaptersAddresses MFFreeAdaptersAddresses
 pub(super) mod byte_stream;
 mod d3d12_sync;
 mod legacy_buffer;
@@ -31,10 +47,18 @@ pub(crate) mod descriptors;
 mod dxgi_buffer;
 mod dxgi_manager;
 mod events;
+mod event107;
+pub use event107::*;
+// @exports MFSerializeEvent MFDeserializeEvent MFCreateGuid MFIsFeatureEnabled MFStreamDescriptorProtectMediaType
 pub(crate) mod format_helpers;
 mod merit;
 pub(crate) mod mft_enum;
 mod presentation;
+mod retail;
+pub use retail::*;
+// @exports MFPlatformBigEndian MFPlatformLittleEndian FormatTagFromWfx ValidateWaveFormat
+// @exports GetAMSubtypeFromD3DFormat GetD3DFormatFromMFSubtype MFAppendCollection MFCreateMemoryStream
+// @exports MFSerializeMediaTypeToStream MFDeserializeMediaTypeFromStream PropVariantToStream PropVariantFromStream
 pub(crate) mod representations;
 pub(crate) mod sample;
 pub(super) mod sink_io;
@@ -216,7 +240,11 @@ pub unsafe extern "win64" fn MFStartup(version: u32, dw_flags: u32) -> HRESULT {
         log::warn!(target: "mfplat", "MFStartup(version={version:#x}, flags={dw_flags:#x}) -> MF_E_BAD_STARTUP_VERSION");
         return MF_E_BAD_STARTUP_VERSION;
     }
-    crate::misc::rtworkq::RtwqStartup()
+    let hr = crate::misc::rtworkq::startup(dw_flags & MFSTARTUP_NOSOCKET == 0);
+    if hr >= 0 {
+        var54::record_platform_version(version);
+    }
+    hr
 }
 
 pub unsafe extern "win64" fn MFShutdown() -> HRESULT {

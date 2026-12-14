@@ -60,6 +60,64 @@ pub(super) unsafe fn notify(w: &Window, wp: WPARAM, suggested: &mut RECT) -> boo
     true
 }
 
+const DCDC_DISABLE_RELAYOUT: u32 = 0x0002;
+
+fn scale_coord(v: i32, old_dpi: u32, new_dpi: u32) -> i32 {
+    if old_dpi == 0 || new_dpi == 0 || old_dpi == new_dpi {
+        return v;
+    }
+    let num = i64::from(v) * i64::from(new_dpi);
+    let half = i64::from(old_dpi / 2);
+    let rounded = if num < 0 { num - half } else { num + half };
+    (rounded / i64::from(old_dpi)).clamp(i32::MIN as i64, i32::MAX as i64) as i32
+}
+
+/// Deliver `WM_DPICHANGED` and proportionally relayout direct/descendant child
+/// controls unless opted out with `DCDC_DISABLE_RELAYOUT` via
+/// `NtUserSetDialogControlDpiChangeBehavior`.
+pub(super) unsafe fn notify_with_relayout(w: &Window, old_dpi: u32, new_dpi: u32) {
+    let cur = w.data().rect;
+    let new_w = scale_coord(cur.right - cur.left, old_dpi, new_dpi).max(1);
+    let new_h = scale_coord(cur.bottom - cur.top, old_dpi, new_dpi).max(1);
+    let mut suggested = RECT::new(cur.left, cur.top, cur.left + new_w, cur.top + new_h);
+    let wp = ((new_dpi & 0xffff) << 16 | (new_dpi & 0xffff)) as WPARAM;
+    let _ = notify(w, wp, &mut suggested);
+    if old_dpi == 0 || new_dpi == 0 || old_dpi == new_dpi {
+        return;
+    }
+    for child in descendants(w) {
+        let Some(cw) = get(child) else { continue };
+        let (skip, parent, cr) = {
+            let d = cw.data();
+            (d.dialog_ctrl_dpi_behavior & DCDC_DISABLE_RELAYOUT != 0, d.parent, d.rect)
+        };
+        if skip || parent == 0 {
+            continue;
+        }
+        let parent_origin = get(parent).map_or(POINT { x: 0, y: 0 }, |pw| {
+            let pd = pw.data();
+            POINT { x: pd.client.left, y: pd.client.top }
+        });
+        let rel_x = cr.left - parent_origin.x;
+        let rel_y = cr.top - parent_origin.y;
+        let cw_old = cr.right - cr.left;
+        let ch_old = cr.bottom - cr.top;
+        let nx = scale_coord(rel_x, old_dpi, new_dpi);
+        let ny = scale_coord(rel_y, old_dpi, new_dpi);
+        let nw = scale_coord(cw_old, old_dpi, new_dpi).max(1);
+        let nh = scale_coord(ch_old, old_dpi, new_dpi).max(1);
+        let _ = SetWindowPos(
+            child as HWND,
+            std::ptr::null_mut(),
+            nx,
+            ny,
+            nw,
+            nh,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

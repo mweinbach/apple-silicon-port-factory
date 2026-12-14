@@ -19,6 +19,30 @@ use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 pub(crate) mod interface;
+pub(crate) mod comwin110;
+mod objref124;
+pub(super) mod ctx171;
+mod light187;
+pub use light187::{CoDeactivateObject, CoReactivateObject};
+// @exports CoDeactivateObject CoReactivateObject
+pub use ctx171::{CoCreateObjectInContext, CoPopServiceDomain, CoPushServiceDomain, DcomChannelSetHResult};
+// @exports CoCreateObjectInContext CoPopServiceDomain CoPushServiceDomain DcomChannelSetHResult
+pub(super) mod com150;
+pub use com150::{ClearCleanupFlag, SetCleanupFlag};
+// @exports ClearCleanupFlag SetCleanupFlag
+pub use objref124::{
+    InternalCompleteObjRef, InternalFillLocalOXIDInfo, InternalFreeObjRef,
+    InternalMarshalObjRef, InternalReleaseMarshalObjRef, InternalUnmarshalObjRef,
+};
+// @exports InternalCompleteObjRef InternalFillLocalOXIDInfo InternalFreeObjRef
+// @exports InternalMarshalObjRef InternalReleaseMarshalObjRef InternalUnmarshalObjRef
+pub use comwin110::*;
+// @exports InternalCCGetClassInformationForDde InternalCCGetClassInformationFromKey
+// @exports InternalCCSetDdeServerWindow InternalGetWindowPropInterface InternalRegisterWindowPropInterface
+mod retail;
+pub use retail::*;
+// @exports CoGetApartmentID CoGetProcessIdentifier FreePropVariantArrayWorker GetFuncDescs
+// @exports InternalCCFreeUnused InternalIsApartmentInitialized NdrpFindInterface ReleaseFuncDescs
 pub use interface::{
     CoDisconnectObject, CoGetInterfaceAndReleaseStream, CoGetMarshalSizeMax, CoGetStandardMarshal,
     CoGetStdMarshalEx, CoMarshalInterThreadInterfaceInStream, CoMarshalInterface, CoReleaseMarshalData,
@@ -63,6 +87,21 @@ pub use proxy::*;
 // @exports NdrProxyForwardingFunction30 NdrProxyForwardingFunction31 NdrProxyForwardingFunction32
 
 pub(super) mod activation;
+pub use activation::InternalCoIsSurrogateProcess;
+// @exports InternalCoIsSurrogateProcess
+mod com52;
+mod cleanup58;
+pub use super::ole32::ole98::{
+    EnableHookObject, GetHookInterface, HkOleRegisterObject, InternalAppInvokeExceptionFilter,
+    InternalCallAsProxyExceptionFilter, InternalCallFrameExceptionFilter, InternalCanMakeOutCall,
+    InternalServerExceptionFilter,
+};
+// @exports EnableHookObject GetHookInterface HkOleRegisterObject InternalAppInvokeExceptionFilter
+// @exports InternalCallAsProxyExceptionFilter InternalCallFrameExceptionFilter InternalCanMakeOutCall InternalServerExceptionFilter
+pub use cleanup58::{InternalCoRegisterDisconnectCallback, InternalCoUnregisterDisconnectCallback};
+// @exports InternalCoRegisterDisconnectCallback InternalCoUnregisterDisconnectCallback
+pub use com52::{NdrExtStubInitialize, NdrOleDllGetClassObject, RoReportCapabilityCheckFailure};
+// @exports NdrExtStubInitialize NdrOleDllGetClassObject RoReportCapabilityCheckFailure
 pub use activation::{
     CoRegisterActivationFilter, CoRegisterChannelHook, CoRegisterSurrogate, CoRegisterSurrogateEx,
     DllDebugObjectRPCHook,
@@ -93,6 +132,10 @@ pub use runtime::{
 // @exports CoIsOle1Class DllGetActivationFactory RoFailFastWithErrorContext
 // @exports RoFailFastWithErrorContextInternal RoFailFastWithErrorContextInternal2
 // @exports RoGetServerActivatableClasses
+
+mod class_info;
+pub use class_info::{CLSIDFromOle1Class, CoGetClassVersion, CoGetModuleType};
+// @exports CLSIDFromOle1Class CoGetClassVersion CoGetModuleType
 
 mod irot;
 pub use irot::{
@@ -1188,10 +1231,7 @@ pub unsafe extern "win64" fn CoGetApartmentType(
 }
 
 fn current_context_token() -> Option<usize> {
-    match current_apartment_id()? {
-        ApartmentId::Mta(_) => Some(*MTA_CONTEXT_TOKEN),
-        ApartmentId::Sta(_) => Some(STA_CONTEXT_TOKEN.with(|token| token.0)),
-    }
+    ctx171::current_service_context_token().or_else(ctx171::default_apartment_context_token)
 }
 
 pub unsafe extern "win64" fn CoGetContextToken(token: *mut usize) -> HRESULT {
@@ -1215,7 +1255,10 @@ pub unsafe extern "win64" fn CoGetObjectContext(
         return E_POINTER;
     }
     write_null_out(out);
-    let Some(token) = current_context_token() else {
+    if let Some(hr) = ctx171::query_active_service_context(iid, out) {
+        return hr;
+    }
+    let Some(token) = ctx171::default_apartment_context_token() else {
         return CO_E_NOTINITIALIZED;
     };
     obj_context_qi(token as *mut ContextObj, iid, out)
@@ -1237,7 +1280,7 @@ pub unsafe extern "win64" fn CoGetDefaultContext(
     {
         return E_INVALIDARG;
     }
-    let Some(current) = current_context_token() else {
+    let Some(current) = ctx171::default_apartment_context_token() else {
         return CO_E_NOTINITIALIZED;
     };
     let token = match apartment {
@@ -2688,19 +2731,38 @@ thread_local! {
 
 pub(super) fn set_proxy_apartment(mta: Option<bool>) {
     let previous = PROXY_APARTMENT.with(|current| current.replace(mta.map(ProxyApartment::new)));
-    if let Some(id) = previous.and_then(|mut apartment| apartment.release()) {
+    let retired = previous.and_then(|mut apartment| apartment.release());
+    if mta.is_none() {
+        ctx171::uninitialize_thread();
+    }
+    if let Some(id) = retired {
         retire_apartment(id);
     }
 }
 
 fn retire_apartment(id: ApartmentId) {
     // Drop guest references only after releasing registry locks and TLS borrows.
+    ctx171::uninitialize_apartment(id);
+    light187::uninitialize_apartment(id);
+    unsafe { comwin110::uninitialize(id) };
+    objref124::uninitialize(id);
     lifecycle::uninitialize(id);
-    ole32::moniker::uninitialize(id);
+    if com150::rot_cleanup_enabled() {
+        ole32::moniker::uninitialize(id);
+    }
     ole32::builtin::uninitialize(id);
     interface::uninitialize(id);
+    cleanup58::uninitialize(id);
     wait::uninitialize(id);
     ole32::libraries::uninitialize(id);
+    // A Release above may already have started another COM apartment.
+    // Serialize the final detach with initialization, then release the
+    // detached objects after unlocking so callbacks can enter COM again.
+    let detached = {
+        let registry = PROXY_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+        (registry.users == 0).then(com150::on_process_uninitialize)
+    };
+    drop(detached);
 }
 
 fn retain_proxy_registry(mta: bool) -> ApartmentId {

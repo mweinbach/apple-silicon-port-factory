@@ -279,6 +279,10 @@ fn access<R>(set: HANDLE, f: impl FnOnce(&mut DevSet) -> Result<R, u32>) -> Resu
     f(table.get_mut(&(set as usize)).ok_or(ERROR_INVALID_HANDLE)?)
 }
 
+pub(super) fn set_class(set: HANDLE) -> Result<Option<[u8; 16]>, u32> {
+    access(set, |list| Ok(list.class))
+}
+
 pub(super) unsafe fn entry(set: HANDLE, data: *const u8, interface: bool) -> Result<DevEntry, u32> {
     access(set, |list| {
         if interface {

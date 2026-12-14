@@ -18,9 +18,170 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+pub(crate) mod globals;
+pub use globals::*;
+// @exports Global_WindowsStorage_tlsThreadFlags Global_WindowsStorage_tlsIconCache Global_WindowsStorage_dwThreadBindCtx
+// @exports Global_WindowsStorage_tlsChangeClientProxy Global_WindowsStorage_iUseLinkPrefix Global_WindowsStorage_iLastSystemColorDepth
+// @exports Global_WindowsStorage_dwThreadInitializing Global_WindowsStorage_MaxIcons Global_WindowsStorage_nImageManagerVersion
+// @exports Global_WindowsStorage_Untyped_pFileClassCacheTable Global_WindowsStorage_lProcessClassCount Global_WindowsStorage_Untyped_FileClassSRWLock
+// @exports Global_WindowsStorage_Untyped_pFileHanderMap Global_WindowsStorage_ulNextID Global_WindowsStorage_esServerMode
+// @exports Global_WindowsStorage_iLastSysIcon Global_WindowsStorage_hwndSCN Global_WindowsStorage_fNeedsInitBroadcast
+// @exports Global_WindowsStorage_fEndInitialized Global_WindowsStorage_Untyped_rgshil Global_WindowsStorage_fIconCacheHasBeenSuccessfullyCreated
+// @exports Global_WindowsStorage_fIconCacheIsValid Global_WindowsStorage_afNotRedirected Global_WindowsStorage_ccIcon
+// @exports Global_WindowsStorage_lrFlags Global_WindowsStorage_csSCN Global_WindowsStorage_csIconCache
 mod shell_ordinals;
+mod storage_exports;
+mod storage_conditions;
+mod storage_properties;
+mod storage_arrays;
+mod storage_files;
+mod storage_cached;
+pub use storage_cached::*;
+// @exports CCachedShellItem_CreateInstance CCollectionFactory_CreateInstance CDesktopFolder_CreateInstanceWithBindContext
+// @exports CFSFolder_CreateFolder STORAGE_CEnumFiles_CreateInstance
+mod storage_choice;
+pub use storage_choice::*;
+// @exports GetUserChoiceForUrl SHCoCreateInstanceWorker SHCreateAssocHandler
+mod storage_links;
+pub use storage_links::*;
+// @exports CreateLocalizationDesktopIni DeserializeTextToLink SerializeLinkToText
+mod storage_recent;
+mod scache110;
+mod mru115;
+mod files124;
+mod prop171;
+mod persist171;
+mod status182;
+mod undo200;
+pub use undo200::GetFileUndoText;
+// @exports GetFileUndoText
+mod confirm213;
+mod icon213;
+mod assoc213;
+mod links213;
+mod date226;
+mod element226;
+mod filter226;
+mod views226;
+mod list244;
+mod parser256;
+mod transfer256;
+pub use confirm213::SHSysErrorMessageBox;
+// @exports SHSysErrorMessageBox
+pub use status182::{CFileOperationRecorder_CreateInstance, STORAGE_CStatusProvider_CreateInstance};
+// @exports CFileOperationRecorder_CreateInstance STORAGE_CStatusProvider_CreateInstance
+// @exports CTaskAddDoc_Create STORAGE_MakeDestinationItem
+pub use persist171::{CTaskAddDoc_Create, STORAGE_MakeDestinationItem};
+// @exports CreateStorageProviderPropertyStore CustomStatePropertyDescription_CreateWithItemPropertyStore CustomStatePropertyDescription_CreateWithStateIdentifier
+pub use prop171::{
+    CreateStorageProviderPropertyStore, CustomStatePropertyDescription_CreateWithItemPropertyStore,
+    CustomStatePropertyDescription_CreateWithStateIdentifier,
+};
+mod lib137;
+pub use lib137::{CopyDefaultLibrariesFromGroupPolicy, DetermineFolderDestinationParentAppID};
+// @exports CopyDefaultLibrariesFromGroupPolicy DetermineFolderDestinationParentAppID
+mod verbs137;
+pub use verbs137::{GetCommandProviderForFolderType, GetRegDataDrivenCommand, GetRegDataDrivenCommandWithAssociation};
+// @exports GetCommandProviderForFolderType GetRegDataDrivenCommand GetRegDataDrivenCommandWithAssociation
+pub use files124::{CRegFolder_CreateAndInit, CRegFolder_CreateInstance, CViewSettings_CreateInstance, GetInfoForFileInUse};
+// @exports CRegFolder_CreateAndInit CRegFolder_CreateInstance CViewSettings_CreateInstance GetInfoForFileInUse
+pub use mru115::CMruLongList_CreateInstance;
+// @exports CMruLongList_CreateInstance
+pub use scache110::*;
+// @exports SHPrepareKnownFoldersCommon SHPrepareKnownFoldersUser GatherProviderSettings ApplyProviderSettings _CleanRecentDocs _PredictReasonableImpact
+mod notify71;
+pub use notify71::{RegisterChangeNotifications, SendNotificationsForLibraryItem, UnregisterChangeNotifications};
+// @exports RegisterChangeNotifications SendNotificationsForLibraryItem UnregisterChangeNotifications
+pub use storage_recent::*;
+// @exports STORAGE_AddItemToRecentDocs STORAGE_AddNewFolderToFrequentPlaces STORAGE_SHAddToRecentDocsEx
+mod storage_policy;
+mod lib58;
+pub use lib58::{IsLibraryCreatedByPolicy, IsLibraryPolicyEnabled};
+// @exports IsLibraryCreatedByPolicy IsLibraryPolicyEnabled
+pub use storage_policy::*;
+// @exports CFSFolder_IsCommonItem NeverProvidedByJunction RegistryVerbs_GetHandlerMultiSelectModel
+// @exports StorageItemHelpers_IsSupportedRemovablePath
+mod storage_sort;
+pub use storage_sort::*;
+// @exports CreateSortColumnArray STORAGE_CreateSortColumnArrayFromListDesc CFSFolder_AdjustForSlowColumn
+pub use storage_files::*;
+// @exports RebaseOnDriveLetter RebaseOnVolumeID SHFileOperationWithAdditionalFlags SHGetKnownFolderIDList_Internal
+// @exports STORAGE_PathIsEqualOrSubFolderOfKnownFolders STORAGE_SHCreateDirectoryExWWorker STORAGE_SHFileOperation
+// @exports STORAGE_SHGetPathFromMsUri STORAGE_SHValidateMSUri
+pub use storage_properties::{CreateExtrinsicPropertyStore, CreateVolatilePropertyStore};
+pub use storage_arrays::*;
+// @exports CreateExtrinsicPropertyStore CreateVolatilePropertyStore
+// @exports CShellItemArray_CreateInstance CShellItemArrayWithCommonParent_CreateInstance
+// @exports CShellItemArrayAsCollection_CreateInstance CShellItemArrayAsVirtualizedObjectArray_CreateInstance
+// @exports CreateItemArrayFromObjectArray CreateItemArrayFromItemStore CFreeThreadedItemContainer_CreateInstance
+// @exports EnumShellItemsFromEnumFullIdList GetSelectionStateFromItemArray CShellItem_CreateInstance
+mod storage_items;
+mod items63;
+pub use items63::*;
+// @exports CreateStorageItemFromShellItem CreateStorageItemFromPath_FullTrustCaller_ForPackage CreateStorageItemFromShellItem_FullTrustCaller_ForPackage
+// @exports STORAGE_CreateStorageItemFromPath_FullTrustCaller_ForPackage STORAGE_CreateStorageItemFromShellItem_FullTrustCaller STORAGE_CreateStorageItemFromShellItem_FullTrustCaller_ForPackage
+// @exports STORAGE_CreateStorageItemFromShellItem_FullTrustCaller_ForPackage_WithProcessHandle STORAGE_CreateStorageItemFromShellItem_FullTrustCaller_UseImplicitFlagsAndPackage
+// @exports STORAGE_CStorageItem_GetValidatedStorageItem CStorageItem_GetValidatedStorageItemObject STORAGE_CStorageItem_GetValidatedStorageItemObject
+mod storage_path;
+pub use storage_items::{
+    CreateStorageItemFromPath_FullTrustCaller, SHCreateItemWithParentAndChildId,
+    SHCreateShellItemArrayWithFolderParent, STORAGE_CreateStorageItemFromPath_FullTrustCaller,
+    STORAGE_GetShellItemFromStorageItem, STORAGE_SHGetDesktopFolderWorker,
+};
+pub use storage_path::{
+    GetFindDataForPath, GetFindDataFromFileInformationByHandle, GetThreadFlags, HideExtension,
+    IsNameListedUnderKey, SetThreadFlags,
+};
+// @exports CreateStorageItemFromPath_FullTrustCaller STORAGE_CreateStorageItemFromPath_FullTrustCaller
+// @exports SHCreateItemWithParentAndChildId SHCreateShellItemArrayWithFolderParent
+// @exports STORAGE_GetShellItemFromStorageItem STORAGE_SHGetDesktopFolderWorker
+// @exports GetFindDataForPath GetFindDataFromFileInformationByHandle GetThreadFlags HideExtension IsNameListedUnderKey SetThreadFlags
+pub use storage_exports::{SHKnownFolderFromCSIDL, SHKnownFolderToCSIDL};
+// @exports SHKnownFolderFromCSIDL SHKnownFolderToCSIDL
 
 pub static EXTRA_EXPORTS: &[crate::Export] = &[
+    crate::Export { name: "#2001", ptr: crate::Ptr(persist171::test_hook_cshellitem_get_property as *const ()) },
+    crate::Export { name: "#2005", ptr: crate::Ptr(persist171::test_hook_query_feature_state as *const ()) },
+    crate::Export { name: "#2008", ptr: crate::Ptr(persist171::test_hook_is_deferred_precreate_allowed as *const ()) },
+    crate::Export { name: "#764", ptr: crate::Ptr(element226::assoc_create_element as *const ()) },
+    crate::Export { name: "#765", ptr: crate::Ptr(element226::assoc_elem_create_for_key as *const ()) },
+    crate::Export { name: "#818", ptr: crate::Ptr(filter226::sh_create_filter as *const ()) },
+    crate::Export { name: "#819", ptr: crate::Ptr(filter226::sh_load_filter_from_stream as *const ()) },
+    crate::Export { name: "#823", ptr: crate::Ptr(views226::sh_get_folder_type_description as *const ()) },
+    crate::Export { name: "#824", ptr: crate::Ptr(scache110::sh_get_folder_type_from_canonical_name as *const ()) },
+    crate::Export { name: "#851", ptr: crate::Ptr(views226::sh_get_top_view_description as *const ()) },
+    crate::Export { name: "#862", ptr: crate::Ptr(scache110::sh_compare_ids_full as *const ()) },
+    crate::Export { name: "#866", ptr: crate::Ptr(scache110::sh_ext_co_create_instance as *const ()) },
+    crate::Export { name: "#873", ptr: crate::Ptr(icon213::sh_icon_index_from_pidl as *const ()) },
+    crate::Export { name: "#880", ptr: crate::Ptr(parser256::create_auto_list_parser as *const ()) },
+    crate::Export { name: "#887", ptr: crate::Ptr(scache110::sh_ext_co_create_instance_check_category as *const ()) },
+    crate::Export { name: "#898", ptr: crate::Ptr(links213::sh_create_links_ex as *const ()) },
+    crate::Export { name: "#910", ptr: crate::Ptr(date226::create_date_group_description as *const ()) },
+    crate::Export { name: "#911", ptr: crate::Ptr(list244::update_auto_list_init_from_top_view_desc as *const ()) },
+    crate::Export { name: "#915", ptr: crate::Ptr(assoc213::sh_assoc_enum_handlers_for_url as *const ()) },
+    crate::Export { name: "#916", ptr: crate::Ptr(assoc213::sh_assoc_enum_handlers_for_protocol_by_application_internal as *const ()) },
+    crate::Export { name: "#914", ptr: crate::Ptr(scache110::create_sort_column_array_from_list_desc as *const ()) },
+    crate::Export { name: "#928", ptr: crate::Ptr(transfer256::sh_create_transfer_fallback as *const ()) },
+    crate::Export { name: "#1003", ptr: crate::Ptr(scache110::sh_change_notify_autoplay_drive as *const ()) },
+    crate::Export { name: "#243", ptr: crate::Ptr(storage_properties::sh_get_property_store_from_id_list as *const ()) },
+    crate::Export { name: "#264", ptr: crate::Ptr(storage_properties::create_info_tip_from_item2 as *const ()) },
+    crate::Export { name: "#781", ptr: crate::Ptr(storage_properties::sh_apply_properties_to_item as *const ()) },
+    crate::Export { name: "#788", ptr: crate::Ptr(storage_properties::sh_create_related_item_from_id_list as *const ()) },
+    crate::Export { name: "#789", ptr: crate::Ptr(storage_properties::sh_create_related_item_with_parent as *const ()) },
+    crate::Export { name: "#791", ptr: crate::Ptr(storage_properties::sh_create_related_item as *const ()) },
+    crate::Export { name: "#814", ptr: crate::Ptr(storage_conditions::sh_create_leaf_condition_ex as *const ()) },
+    crate::Export { name: "#815", ptr: crate::Ptr(storage_conditions::sh_create_and_or_condition_ex as *const ()) },
+    crate::Export { name: "#816", ptr: crate::Ptr(storage_conditions::sh_create_and_or_condition as *const ()) },
+    crate::Export { name: "#817", ptr: crate::Ptr(storage_conditions::sh_create_leaf_condition as *const ()) },
+    crate::Export { name: "#825", ptr: crate::Ptr(storage_conditions::sh_combine_multiple_conditions as *const ()) },
+    crate::Export { name: "#830", ptr: crate::Ptr(storage_conditions::sh_create_not_condition_ex as *const ()) },
+    crate::Export { name: "#844", ptr: crate::Ptr(storage_conditions::sh_create_not_condition as *const ()) },
+    crate::Export { name: "#845", ptr: crate::Ptr(storage_conditions::create_condition_range as *const ()) },
+    crate::Export { name: "#847", ptr: crate::Ptr(storage_conditions::sh_combine_multiple_conditions_ex as *const ()) },
+    crate::Export { name: "#849", ptr: crate::Ptr(storage_conditions::sh_create_condition_factory as *const ()) },
+    crate::Export { name: "#850", ptr: crate::Ptr(storage_path::path_compare_paths as *const ()) },
+    crate::Export { name: "#913", ptr: crate::Ptr(storage_path::create_unique_name as *const ()) },
+    crate::Export { name: "#923", ptr: crate::Ptr(storage_items::get_shell_item_from_storage_item as *const ()) },
     crate::Export { name: "DragQueryFileW", ptr: crate::Ptr(shell32::DragQueryFileW as *const ()) },
     crate::Export { name: "ILClone", ptr: crate::Ptr(shell32::ILClone as *const ()) },
     crate::Export { name: "ILCloneFirst", ptr: crate::Ptr(shell32::ILCloneFirst as *const ()) },
@@ -77,11 +238,51 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
     crate::Export { name: "#660", ptr: crate::Ptr(shell_ordinals::file_icon_init as *const ()) },
     crate::Export { name: "#740", ptr: crate::Ptr(shell_ordinals::sh_create_file_data_object as *const ()) },
     crate::Export { name: "#750", ptr: crate::Ptr(shell_ordinals::sh_get_attributes_from_data_object as *const ()) },
+    crate::Export { name: "#761", ptr: crate::Ptr(shell32::deregister_window as *const ()) },
+    // Verified Windows 10 shell32 -> windows.storage STORAGE_SH* forwarders (shlobj.h / shobjidl.h / shellapi.h).
+    crate::Export { name: "STORAGE_SHAddToRecentDocs", ptr: crate::Ptr(shell32::SHAddToRecentDocs as *const ()) },
+    crate::Export { name: "STORAGE_SHCreateDirectory", ptr: crate::Ptr(shell32::SHCreateDirectory as *const ()) },
+    crate::Export { name: "STORAGE_SHCreateDirectoryExA", ptr: crate::Ptr(shell32::SHCreateDirectoryExA as *const ()) },
+    crate::Export { name: "STORAGE_SHCreateShellItemArray", ptr: crate::Ptr(shell32::SHCreateShellItemArray as *const ()) },
+    crate::Export { name: "STORAGE_SHCreateShellItemArrayFromDataObject", ptr: crate::Ptr(shell32::SHCreateShellItemArrayFromDataObject as *const ()) },
+    crate::Export { name: "STORAGE_SHCreateShellItemArrayFromIDLists", ptr: crate::Ptr(shell32::SHCreateShellItemArrayFromIDLists as *const ()) },
+    crate::Export { name: "STORAGE_SHCreateShellItemArrayFromShellItem", ptr: crate::Ptr(shell32::SHCreateShellItemArrayFromShellItem as *const ()) },
+    crate::Export { name: "STORAGE_SHFileOperationA", ptr: crate::Ptr(shell32::SHFileOperationA as *const ()) },
+    crate::Export { name: "STORAGE_SHFreeNameMappings", ptr: crate::Ptr(shell32::SHFreeNameMappings as *const ()) },
+    crate::Export { name: "STORAGE_SHOpenFolderAndSelectItems", ptr: crate::Ptr(shell32::SHOpenFolderAndSelectItems as *const ()) },
+    crate::Export { name: "STORAGE_SHPathPrepareForWriteA", ptr: crate::Ptr(shell32::SHPathPrepareForWriteA as *const ()) },
+    crate::Export { name: "STORAGE_SHPathPrepareForWriteW", ptr: crate::Ptr(shell32::SHPathPrepareForWriteW as *const ()) },
 ];
 
 pub static ORDINALS: &[(u16, &str)] = &[
+    (764, "#764"),
+    (765, "#765"),
+    (818, "#818"),
+    (819, "#819"),
+    (823, "#823"),
+    (824, "#824"),
+    (851, "#851"),
+    (862, "#862"),
+    (866, "#866"),
+    (873, "#873"),
+    (880, "#880"),
+    (887, "#887"),
+    (898, "#898"),
+    (910, "#910"),
+    (911, "#911"),
+    (915, "#915"),
+    (916, "#916"),
+    (914, "#914"),
+    (928, "#928"),
+    (1003, "#1003"),
     (2, "SHChangeNotifyRegister"),
     (4, "SHChangeNotifyDeregister"),
+    (5, "CreateStorageItemFromPath_FullTrustCaller"),
+    (6, "CreateStorageItemFromPath_FullTrustCaller_ForPackage"),
+    (7, "GatherProviderSettings"),
+    (8, "GetUserChoiceForUrl"),
+    (10, "RegisterChangeNotifications"),
+    (11, "UnregisterChangeNotifications"),
     (27, "ILSaveToStream"),
     (28, "SHILCreateFromPath"),
     (42, "IsLFNDriveW"),
@@ -92,18 +293,51 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (90, "SHFindFiles"),
     (95, "#95"),
     (100, "SHRestricted"),
+    (112, "CFileOperationRecorder_CreateInstance"),
+    (140, "CTaskAddDoc_Create"),
     (147, "SHCLSIDFromString"),
     (172, "#172"),
+    (243, "#243"),
     (244, "#244"),
     (245, "SHTestTokenMembership"),
+    (264, "#264"),
+    (537, "STORAGE_CStatusProvider_CreateInstance"),
+    (553, "STORAGE_MakeDestinationItem"),
+    (609, "StorageItemHelpers_IsSupportedRemovablePath"),
     (644, "SHChangeNotification_Lock"),
     (645, "SHChangeNotification_Unlock"),
     (660, "#660"),
     (680, "IsUserAnAdmin"),
     (740, "#740"),
     (750, "#750"),
+    (761, "#761"),
+    (781, "#781"),
+    (788, "#788"),
+    (789, "#789"),
+    (791, "#791"),
+    (814, "#814"),
+    (815, "#815"),
+    (816, "#816"),
+    (817, "#817"),
+    (825, "#825"),
+    (830, "#830"),
+    (844, "#844"),
+    (845, "#845"),
     (846, "ILLoadFromStreamEx"),
+    (847, "#847"),
+    (849, "#849"),
+    (850, "#850"),
+    (913, "#913"),
+    (923, "#923"),
+    (925, "CreateStorageItemFromShellItem_FullTrustCaller_ForPackage"),
+    (942, "CreateStorageItemFromShellItem"),
+    (943, "CreateExtrinsicPropertyStore"),
+    (945, "GetInfoForFileInUse"),
     (946, "SHChangeNotifySuspendResume"),
+    (947, "CreateStorageProviderPropertyStore"),
+    (2001, "#2001"),
+    (2005, "#2005"),
+    (2008, "#2008"),
 ];
 
 const CLASS_E_CLASSNOTAVAILABLE: HRESULT = 0x8004_0111u32 as i32;
@@ -146,6 +380,8 @@ pub(crate) const IID_IAsyncOperationWithProgress_IBuffer_UINT32: Guid =
     guid("d26b2819-897f-5c7d-84d6-56d796561431");
 pub(crate) const IID_IAsyncOperationWithProgress_UINT32_UINT32: Guid =
     guid("eccb574a-c684-5572-a679-6b0842cfb57f");
+pub(crate) const IID_IAsyncOperationWithProgress_UINT64_UINT64: Guid =
+    guid("8f1db6e3-6556-5516-825c-1021ee27cd0c");
 
 // FileAttributes / StorageItemTypes
 const FILE_ATTRIBUTE_DIRECTORY_WINRT: u32 = 0x10;
@@ -187,6 +423,34 @@ struct BufferObj {
 }
 
 static BUFFER_VTBL: OnceLock<[usize; 9]> = OnceLock::new();
+// A copied vtable does not establish that a guest pointer owns a Rust Box.
+static LIVE_BUFFERS: std::sync::LazyLock<Mutex<std::collections::HashSet<usize>>> =
+    std::sync::LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
+
+/// Access a live, owned buffer without dispatching guest COM methods. The
+/// closure only copies bytes or updates length; it must not reenter COM.
+pub(crate) unsafe fn runtime_buffer_access<T>(
+    buffer: *mut c_void,
+    retain: bool,
+    f: impl FnOnce(*mut u8, u32, &AtomicU32) -> Result<T, HRESULT>,
+) -> Result<T, HRESULT> {
+    let live = LIVE_BUFFERS.lock().unwrap_or_else(|e| e.into_inner());
+    if !live.contains(&(buffer as usize)) {
+        if crate::kernel32::memory::inaccessible(buffer as usize, 8, false).is_some() {
+            return Err(E_POINTER);
+        }
+        return Err(E_INVALIDARG);
+    }
+    let obj = buffer.cast::<BufferObj>();
+    if (*obj).vtbl_buf != buffer_vtbl() || (*obj).copy_back.is_some() {
+        return Err(E_INVALIDARG);
+    }
+    let value = f((*obj).data.as_mut_ptr(), (*obj).capacity, &(*obj).length)?;
+    if retain {
+        buf_add_ref(obj);
+    }
+    Ok(value)
+}
 static BUFFER_ACCESS_VTBL: OnceLock<[usize; 4]> = OnceLock::new();
 static BUFFER_FACTORY_VTBL: OnceLock<[usize; 7]> = OnceLock::new();
 static BUFFER_IFACTORY_VTBL: OnceLock<[usize; 7]> = OnceLock::new();
@@ -227,8 +491,11 @@ unsafe extern "win64" fn buf_add_ref(this: *mut BufferObj) -> u32 {
     (*this).refs.fetch_add(1, Ordering::AcqRel) + 1
 }
 unsafe extern "win64" fn buf_release(this: *mut BufferObj) -> u32 {
+    let mut live = LIVE_BUFFERS.lock().unwrap_or_else(|e| e.into_inner());
     let prev = (*this).refs.fetch_sub(1, Ordering::AcqRel);
     if prev <= 1 {
+        live.remove(&(this as usize));
+        drop(live);
         drop(Box::from_raw(this));
         0
     } else {
@@ -373,6 +640,7 @@ pub(super) unsafe fn create_buffer_copy(
         data: vec.into_boxed_slice(),
         copy_back,
     }));
+    LIVE_BUFFERS.lock().unwrap_or_else(|e| e.into_inner()).insert(obj as usize);
     Ok(obj as *mut c_void)
 }
 
@@ -543,6 +811,7 @@ static NEXT_ASYNC_ID: AtomicU32 = AtomicU32::new(1);
 pub(crate) enum AsyncResultVal {
     Bool(u8),
     U32(u32),
+    U64(u64),
     ComPtr(usize),
 }
 
@@ -773,6 +1042,7 @@ unsafe extern "win64" fn ao_get_results(
     match (*this).result {
         AsyncResultVal::Bool(b) => std::ptr::write_unaligned(out as *mut u8, b),
         AsyncResultVal::U32(v) => std::ptr::write_unaligned(out as *mut u32, v),
+        AsyncResultVal::U64(v) => std::ptr::write_unaligned(out as *mut u64, v),
         AsyncResultVal::ComPtr(p) => {
             if p != 0 {
                 com_call_add_ref(p as *mut c_void);
@@ -912,9 +1182,11 @@ pub(crate) fn create_completed_async_op(
 struct StorageFolderObj {
     vtbl_folder: *const usize,
     vtbl_item: *const usize,
+    vtbl_internal: *const usize,
     refs: AtomicU32,
     win_path: String,
     is_file: bool,
+    simple: bool,
 }
 
 static STORAGE_FOLDER_VTBL: OnceLock<[usize; 16]> = OnceLock::new();
@@ -949,6 +1221,10 @@ unsafe extern "win64" fn sf_qi(
     } else if iid == IID_IStorageItem {
         sf_add_ref(this);
         std::ptr::write_unaligned(ppv, std::ptr::addr_of_mut!((*this).vtbl_item) as *mut c_void);
+        S_OK
+    } else if iid == storage_items::IID_STORAGE_ITEM_INTERNAL_CROSS_PROCESS && !(*this).vtbl_internal.is_null() {
+        sf_add_ref(this);
+        ppv.write_unaligned(std::ptr::addr_of_mut!((*this).vtbl_internal).cast());
         S_OK
     } else {
         E_NOINTERFACE
@@ -1367,11 +1643,20 @@ unsafe extern "win64" fn si_get_attributes(p: *mut c_void, out: *mut u32) -> HRE
     std::ptr::write_unaligned(out, attrs);
     S_OK
 }
-unsafe extern "win64" fn si_get_date_created(_p: *mut c_void, out: *mut i64) -> HRESULT {
+unsafe extern "win64" fn si_get_date_created(p: *mut c_void, out: *mut i64) -> HRESULT {
     if out.is_null() {
         return E_POINTER;
     }
-    std::ptr::write_unaligned(out, crate::types::now_filetime() as i64);
+    let Some(path) = crate::path::to_host(&(*sf_from_item(p)).win_path) else {
+        return E_FAIL;
+    };
+    let Ok(created) = std::fs::metadata(path).and_then(|meta| meta.created()) else {
+        return E_FAIL;
+    };
+    let Ok(delta) = created.duration_since(std::time::UNIX_EPOCH) else {
+        return E_FAIL;
+    };
+    out.write_unaligned(unix_to_filetime(delta.as_secs() as i64, delta.subsec_nanos() as i64) as i64);
     S_OK
 }
 unsafe extern "win64" fn si_is_of_type(p: *mut c_void, ty: i32, out: *mut u8) -> HRESULT {
@@ -1461,26 +1746,26 @@ fn storage_item_vtbl() -> *const usize {
 /// Create a WinRT `StorageFolder` (`IStorageFolder` + `IStorageItem`) for `win_path`.
 pub(crate) unsafe fn create_storage_folder(win_path: String) -> *mut c_void {
     ensure_vfs_dir(&win_path);
-    let obj = Box::into_raw(Box::new(StorageFolderObj {
-        vtbl_folder: storage_folder_vtbl(),
-        vtbl_item: storage_item_vtbl(),
-        refs: AtomicU32::new(1),
-        win_path,
-        is_file: false,
-    }));
-    obj as *mut c_void
+    storage_object(win_path, false, false, std::ptr::null()).cast()
 }
 
 /// Create a WinRT `StorageFile` (`IStorageFile` + `IStorageItem`) for `win_path`.
 pub(crate) unsafe fn create_storage_file(win_path: String) -> *mut c_void {
-    let obj = Box::into_raw(Box::new(StorageFolderObj {
-        vtbl_folder: storage_file_vtbl(),
+    storage_object(win_path, true, false, std::ptr::null()).cast()
+}
+
+// Parsing a path must never create a directory. Only known-folder callers
+// above ensure the directory exists before constructing the shared object.
+fn storage_object(win_path: String, is_file: bool, simple: bool, vtbl_internal: *const usize) -> *mut StorageFolderObj {
+    Box::into_raw(Box::new(StorageFolderObj {
+        vtbl_folder: if is_file { storage_file_vtbl() } else { storage_folder_vtbl() },
         vtbl_item: storage_item_vtbl(),
+        vtbl_internal,
         refs: AtomicU32::new(1),
         win_path,
-        is_file: true,
-    }));
-    obj as *mut c_void
+        is_file,
+        simple,
+    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -2521,6 +2806,9 @@ pub unsafe extern "win64" fn DllGetClassObject(
     _riid: *const u8,
     ppv: *mut *mut c_void,
 ) -> HRESULT {
+    if let Some(hr) = mru115::get_class_object(_rclsid, _riid, ppv) {
+        return hr;
+    }
     write_null_out(ppv);
     CLASS_E_CLASSNOTAVAILABLE
 }

@@ -16,12 +16,14 @@ use crate::types::{err, BOOL, FALSE, HWND, TRUE};
 use crate::user32::{e, guest, make_long, message, misc, tick_ms, window, MSG, POINT, RECT};
 use std::cell::RefCell;
 use std::mem::size_of;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 mod config;
 mod devices;
 mod injection;
 mod legacy;
+pub(crate) use legacy::inject_gesture_packet;
 mod proximity;
 
 pub use config::RegisterTouchHitTestingWindow;
@@ -137,12 +139,51 @@ impl Contact {
     }
 }
 
+pub(super) fn qpc_now() -> u64 {
+    let mut qpc = 0i64;
+    unsafe {
+        crate::kernel32::time::QueryPerformanceCounter(&mut qpc);
+    }
+    qpc.max(0) as u64
+}
+
 pub(in crate::user32) struct Frame {
     target: usize,
     contacts: Vec<Contact>,
+    /// Real QPC timestamp captured when guest touch/pen frame processing begins
+    /// (`TELEMETRY_POINTER_FRAME_TIMES.InputProcessorStartQPC`, `+0x18`).
+    input_processor_start_qpc: u64,
+    /// Real QPC timestamp captured when `WM_POINTER*` messages are generated
+    /// and committed (`TELEMETRY_POINTER_FRAME_TIMES.GenerateMessagesQPC`, `+0x30`).
+    generate_messages_qpc: AtomicU64,
+    /// Real QPC timestamp captured when the owning thread retrieves a message
+    /// for this frame (`TELEMETRY_POINTER_FRAME_TIMES.AppInputRetrieveQPC`, `+0x38`).
+    app_input_retrieve_qpc: AtomicU64,
 }
 
 impl Frame {
+    fn new(
+        target: usize,
+        contacts: Vec<Contact>,
+        input_processor_start_qpc: u64,
+    ) -> Self {
+        Self {
+            target,
+            contacts,
+            input_processor_start_qpc,
+            generate_messages_qpc: AtomicU64::new(0),
+            app_input_retrieve_qpc: AtomicU64::new(0),
+        }
+    }
+
+    pub(super) fn note_messages_generated(&self, qpc: u64) {
+        self.generate_messages_qpc.store(qpc, Ordering::Release);
+    }
+
+    fn note_app_retrieved(&self, qpc: u64) {
+        self.app_input_retrieve_qpc.store(qpc, Ordering::Release);
+    }
+
     pub(in crate::user32) fn source(&self) -> [u32; 2] {
         // IMDT_TOUCH / IMDT_PEN and IMO_INJECTED.
         [
@@ -167,6 +208,9 @@ thread_local! {
 }
 
 pub(in crate::user32) fn accept(frame: Option<Arc<Frame>>) {
+    if let Some(ref current_frame) = frame {
+        current_frame.note_app_retrieved(qpc_now());
+    }
     CURRENT.with(|current| *current.borrow_mut() = frame);
 }
 
@@ -195,6 +239,32 @@ pub(crate) fn discard_pointer_frame(id: u32) -> BOOL {
         message::current_queue().discard_pointer_frame(&frame);
     }
     TRUE
+}
+
+/// Returns `(target_hwnd, source_handle, pointer_kind, pointer_flags, pixel_point)`
+/// for an exact 32-bit `pointer_id` in the calling thread's current pointer frame.
+pub(crate) fn current_contact_info(id: u32) -> Result<(usize, usize, u32, u32, POINT), u32> {
+    let frame = current(id)?;
+    let contact = frame.find(id).ok_or(INVALID)?;
+    let p = contact.pointer();
+    Ok((frame.target, p.source, p.kind, p.flags, p.pixel))
+}
+
+/// Returns `(history_count, input_processor_start_qpc, generate_messages_qpc,
+/// app_input_retrieve_qpc)` for an exact `pointer_id` in the calling thread's
+/// current retrieved pointer frame, verifying live target window ownership.
+pub(crate) fn current_pointer_frame_times(id: u32) -> Result<(u32, u64, u64, u64), u32> {
+    let frame = current(id)?;
+    let contact = frame.find(id).ok_or(INVALID)?;
+    let history_count = contact.pointer().history;
+    let generate_messages_qpc = frame.generate_messages_qpc.load(Ordering::Acquire);
+    let app_input_retrieve_qpc = frame.app_input_retrieve_qpc.load(Ordering::Acquire);
+    Ok((
+        history_count,
+        frame.input_processor_start_qpc,
+        generate_messages_qpc,
+        app_input_retrieve_qpc,
+    ))
 }
 
 pub(super) unsafe fn pointer_type(id: u32, out: *mut u32) -> BOOL {

@@ -173,6 +173,9 @@ pub(super) fn registry_text(root: HANDLE, key: &str, name: &str) -> Result<Optio
 pub(super) fn low_rights(zone: u32) -> bool {
     let key = format!(r"{ZONES}\{zone}");
     for root in [HKCU, HKLM] {
+        if root == HKCU && super::retail::machine_zones_only() {
+            continue;
+        }
         match dword(root, &key, "2500") {
             Ok(Some(value)) => return value & 0xf == 0,
             Ok(None) => {}
@@ -191,6 +194,7 @@ pub(super) fn action_policy(zone: u32, action: u32, hive: u32) -> Result<u32, HR
         return Ok(3);
     }
     let roots: &[HANDLE] = match hive {
+        0 if super::retail::machine_zones_only() => &[HKLM],
         0 => &[HKCU, HKLM],
         1 => &[HKLM],
         2 => &[HKCU],

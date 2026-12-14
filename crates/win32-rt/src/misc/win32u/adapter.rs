@@ -243,6 +243,11 @@ fn opened(handle: u32) -> Option<Identity> {
         .copied()
 }
 
+pub(super) fn has_open_luid(luid: u64) -> bool {
+    adapters().lock().unwrap_or_else(|e| e.into_inner())
+        .open.values().any(|id| id.luid == luid)
+}
+
 pub(super) fn current_luid(handle: u32) -> Result<u64, NTSTATUS> {
     let identity = opened(handle).ok_or(INVALID_PARAMETER)?;
     if Identity::current() == Some(identity) {

@@ -878,7 +878,7 @@ pub unsafe extern "win64" fn NtUserSetThreadQueueMergeSetting(tid: u32, flags: u
 }
 
 /// Registers or unregisters `hwnd` for `WM_TOOLTIPDISMISS` (`0x0345`)
-/// notifications in `user32::input` (`TDF_REGISTER = 0`, `TDF_UNREGISTER = 1`).
+/// notifications in `user32::input` (`TDF_REGISTER = 1`, `TDF_UNREGISTER = 2`).
 /// Matches Microsoft Learn `RegisterForTooltipDismissNotification` and PHNT.
 pub unsafe extern "win64" fn NtUserRegisterForTooltipDismissNotification(
     hwnd: HWND,
@@ -916,8 +916,8 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
 
     const ERROR_INVALID_MENU_HANDLE: u32 = 1401;
-    const TDF_REGISTER: u32 = 0;
-    const TDF_UNREGISTER: u32 = 1;
+    const TDF_REGISTER: u32 = 1;
+    const TDF_UNREGISTER: u32 = 2;
 
     unsafe fn make_top_level(class_name: &str, title: &str) -> HWND {
         window::create_virtual_dialog_hwnd(class_name, title, 0, WNDPROC_HANDLE_DEF_WINDOW_W)

@@ -96,7 +96,7 @@ impl Container {
     }
 }
 
-fn class_error(cr: u32) -> HRESULT {
+pub(super) fn class_error(cr: u32) -> HRESULT {
     (0x8007_0000 | (CM_MapCrToWin32Err(cr, 31) & 0xffff)) as HRESULT
 }
 

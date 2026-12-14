@@ -14,7 +14,7 @@ use crate::misc::crypt32;
 use crate::misc::cryptui::{CryptUIDlgViewCertificateW, CryptUiViewCertificateStructW};
 use crate::misc::winhttp::{wininet_peer_certificates, wininet_request_status};
 use crate::strings;
-use crate::types::{err, BOOL, HWND, LPCSTR, LPCWSTR, LPSTR, LPWSTR, TRUE};
+use crate::types::{err, BOOL, FILETIME, HWND, LPCSTR, LPCWSTR, LPSTR, LPWSTR, SYSTEMTIME, TRUE};
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr::{null, null_mut};
@@ -140,6 +140,117 @@ pub unsafe extern "win64" fn InternetGetSecurityInfoByURLW(
     flags: *mut u32,
 ) -> BOOL {
     get_security_info(url.cast(), out, flags, true)
+}
+
+unsafe fn cert_name_a(cert: *mut c_void, flags: u32) -> String {
+    // Prefer CERT_NAME_RDN_TYPE (2); fall back to CERT_NAME_SIMPLE_DISPLAY_TYPE (4).
+    for ty in [2u32, 4u32] {
+        let required = crypt32::CertGetNameStringA(cert, ty, flags, null_mut(), null_mut(), 0);
+        if required > 1 {
+            let mut buf = vec![0u8; required as usize];
+            let written = crypt32::CertGetNameStringA(
+                cert,
+                ty,
+                flags,
+                null_mut(),
+                buf.as_mut_ptr(),
+                required,
+            );
+            if written > 1 {
+                let end = (written as usize).saturating_sub(1).min(buf.len());
+                if let Ok(s) = std::str::from_utf8(&buf[..end]) {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() {
+                        return trimmed.to_string();
+                    }
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+unsafe fn format_filetime_utc(ft_u64: u64) -> String {
+    let ft = FILETIME::from_u64(ft_u64);
+    let mut st: SYSTEMTIME = std::mem::zeroed();
+    if crate::kernel32::time::FileTimeToSystemTime(&ft, &mut st) == TRUE {
+        format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC",
+            st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
+        )
+    } else {
+        "(unknown)".to_string()
+    }
+}
+
+unsafe fn format_cert_text(der: &[u8]) -> Result<String, u32> {
+    let cert = Cert::from_der(der.as_ptr(), der.len() as u32)?;
+    let subject = cert_name_a(cert.0, 0);
+    let issuer = cert_name_a(cert.0, 1); // CERT_NAME_ISSUER_FLAG
+    let cc = std::ptr::read_unaligned(cert.0.cast::<crate::misc::wintrust::CertContext>());
+    let (effective, expiration) = if cc.p_cert_info.is_null() {
+        ("(unknown)".to_string(), "(unknown)".to_string())
+    } else {
+        let ci = std::ptr::read_unaligned(cc.p_cert_info);
+        (
+            format_filetime_utc(ci.not_before),
+            format_filetime_utc(ci.not_after),
+        )
+    };
+    // Layout follows Wine 12 dlls/wininet/http.c INTERNET_OPTION_SECURITY_CERTIFICATE.
+    Ok(format!(
+        "Subject:\r\n{subject}\r\n\
+         Issuer:\r\n{issuer}\r\n\
+         Effective Date:\t{effective}\r\n\
+         Expiration Date:\t{expiration}"
+    ))
+}
+
+unsafe fn write_cert_text(der: &[u8], out: LPSTR, capacity: u32) -> BOOL {
+    let text = match format_cert_text(der) {
+        Ok(text) => text,
+        Err(code) => return fail(code),
+    };
+    let bytes = text.as_bytes();
+    if (capacity as usize) < bytes.len() + 1 {
+        return fail(err::ERROR_INSUFFICIENT_BUFFER);
+    }
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), out, bytes.len());
+    out.add(bytes.len()).write_unaligned(0);
+    TRUE
+}
+
+/// Formats the verified peer leaf certificate for `url` into `out` (ANSI,
+/// NUL-terminated) when `capacity` (in bytes) is sufficient.
+///
+/// WinSDK `Winineti.h` comment (lines 284–288):
+/// `BOOLAPI InternetGetCertByURL(_In_ LPSTR lpszURL, _Inout_updates_bytes_(dwcbCertText) LPSTR lpszCertText, _Inout_ DWORD dwcbCertText);`
+/// MinGW-w64 `lib32/wininet.def`: `InternetGetCertByURL@12`, `InternetGetCertByURLA@12`.
+pub unsafe extern "win64" fn InternetGetCertByURLA(
+    url: LPCSTR,
+    out: LPSTR,
+    capacity: u32,
+) -> BOOL {
+    if url.is_null()
+        || out.is_null()
+        || capacity == 0
+        || crate::kernel32::memory::inaccessible(url as usize, 1, false).is_some()
+        || crate::kernel32::memory::inaccessible(out as usize, capacity as usize, true).is_some()
+    {
+        return fail(err::ERROR_INVALID_PARAMETER);
+    }
+    let Ok(url) = guest_text(url, false) else {
+        return fail(ERROR_INTERNET_ITEM_NOT_FOUND);
+    };
+    // Strictly process-local verified peer certificates; no host keychain or
+    // external network fetches are performed.
+    let Some(chain) = wininet_peer_certificates(&url) else {
+        return fail(ERROR_INTERNET_ITEM_NOT_FOUND);
+    };
+    let Some(leaf) = chain.first() else {
+        return fail(err::ERROR_INVALID_DATA);
+    };
+    write_cert_text(leaf, out, capacity)
 }
 
 unsafe fn view(parent: HWND, leaf: *const c_void) -> u32 {
@@ -577,6 +688,71 @@ mod tests {
                 FALSE
             );
             assert_eq!(out, before);
+        }
+    }
+
+    #[test]
+    fn cert_by_url_formats_leaf_text_and_validates_buffers_and_unknown_origins() {
+        unsafe {
+            let formatted = format_cert_text(TEST_LEAF_DER).expect("leaf cert text");
+            assert!(formatted.contains("Subject:\r\n"));
+            assert!(formatted.contains("test.example.com"));
+            assert!(formatted.contains("Issuer:\r\n"));
+            assert!(formatted.contains("PortFactory Test CA"));
+            assert!(formatted.contains("Effective Date:\t2020-01-01 00:00:00 UTC"));
+            assert!(formatted.contains("Expiration Date:\t2095-01-01 00:00:00 UTC"));
+
+            let needed = formatted.len() + 1;
+            let mut raw = vec![0xaa; needed + 2];
+            let dst = raw.as_mut_ptr().add(1);
+            // Short buffer must fail and leave output untouched.
+            assert_eq!(write_cert_text(TEST_LEAF_DER, dst, formatted.len() as u32), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INSUFFICIENT_BUFFER);
+            assert!(raw.iter().all(|&b| b == 0xaa));
+
+            // Exact unaligned capacity writes NUL-terminated text without touching guards.
+            assert_eq!(write_cert_text(TEST_LEAF_DER, dst, needed as u32), TRUE);
+            assert_eq!(raw[0], 0xaa);
+            assert_eq!(raw[needed + 1], 0xaa);
+            assert_eq!(strings::from_ansi(dst), formatted);
+
+            // Corrupt DER fails without overwriting output.
+            raw.fill(0x55);
+            assert_eq!(write_cert_text(b"bad", dst, needed as u32), FALSE);
+            assert!(raw.iter().all(|&b| b == 0x55));
+
+            // Parameter validation and unknown/offline URLs preserve output buffer.
+            let mut out = [0x77u8; 64];
+            let p = out.as_mut_ptr().add(1);
+            assert_eq!(InternetGetCertByURLA(null(), p, 60), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+            assert_eq!(
+                InternetGetCertByURLA(b"https://offline.invalid/\0".as_ptr(), null_mut(), 60),
+                FALSE
+            );
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+            assert_eq!(
+                InternetGetCertByURLA(b"https://offline.invalid/\0".as_ptr(), p, 0),
+                FALSE
+            );
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+            assert_eq!(InternetGetCertByURLA(usize::MAX as LPCSTR, p, 60), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+            assert_eq!(
+                InternetGetCertByURLA(
+                    b"https://offline.invalid/\0".as_ptr(),
+                    usize::MAX as LPSTR,
+                    16
+                ),
+                FALSE
+            );
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+            let mut url_raw = [0u8; 40];
+            let u = b"https://offline.invalid/\0";
+            url_raw[1..1 + u.len()].copy_from_slice(u);
+            assert_eq!(InternetGetCertByURLA(url_raw.as_ptr().add(1), p, 60), FALSE);
+            assert_eq!(crate::teb::last_error(), ERROR_INTERNET_ITEM_NOT_FOUND);
+            assert!(out.iter().all(|&b| b == 0x77));
         }
     }
 }

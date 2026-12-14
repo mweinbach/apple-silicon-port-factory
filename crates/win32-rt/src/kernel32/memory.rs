@@ -22,6 +22,23 @@ pub use controls::{
 mod working_set;
 pub(super) use working_set::trim_guest_private_pages;
 
+pub unsafe extern "win64" fn AddSecureMemoryCacheCallback(callback: usize) -> BOOL {
+    let status = crate::ntdll::RtlRegisterSecureMemoryCacheCallback(callback);
+    if status != 0 {
+        crate::teb::set_last_error(crate::ntdll::RtlNtStatusToDosError(status));
+        return FALSE;
+    }
+    TRUE
+}
+
+pub unsafe extern "win64" fn RemoveSecureMemoryCacheCallback(callback: usize) -> BOOL {
+    if crate::ntdll::RtlDeregisterSecureMemoryCacheCallback(callback) == 0 {
+        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    TRUE
+}
+
 pub const MEM_COMMIT: u32 = 0x1000;
 pub const MEM_RESERVE: u32 = 0x2000;
 pub const MEM_REPLACE_PLACEHOLDER: u32 = 0x4000;
@@ -279,7 +296,8 @@ struct Alloc {
     builtin_image: bool,
     write_watch: bool,
     placeholder: Placeholder,
-    /// Zero for ordinary views. Only explicit NT data owners request an ID.
+    /// Zero until tracked. Odd IDs belong to runtime reservations; even
+    /// IDs identify ordinary VirtualAlloc views borrowed by guest heaps.
     generation: u64,
 }
 
@@ -1919,6 +1937,17 @@ impl GuestReservation {
         self.size
     }
 
+    /// Check ownership and protections under the same VM lock as the copy.
+    pub(crate) fn read_prefix(self, dst: &mut [u8]) -> Option<()> {
+        let vm = vm_lock();
+        self.allocation(&vm)?;
+        if !dst.is_empty() {
+            check_private_span(&vm, self.base, dst.len(), false)?;
+            unsafe { std::ptr::copy(self.base as *const u8, dst.as_mut_ptr(), dst.len()) };
+        }
+        Some(())
+    }
+
     fn allocation(self, vm: &VmState) -> Option<Alloc> {
         let &view = vm.allocs.get(&self.base)?;
         (view.generation == self.generation && self.generation != 0
@@ -1975,20 +2004,106 @@ impl GuestReservation {
         }
         with_private_rw_owner(Some(self), &[(self.base + offset, len)], action)
     }
+
+    fn can_protect_heap(self, vm: &VmState, start: usize, len: usize, from: u32) -> bool {
+        let Some(end) = start.checked_add(len) else { return false };
+        if len == 0 || (start | len) & (PAGE - 1) != 0 || start < self.base
+            || end > self.base + self.size
+        {
+            return false;
+        }
+        if self.allocation(vm).is_none() {
+            return false;
+        }
+        let mut at = start;
+        while at < end {
+            let Some((_, seg)) = vm.segs.range(..=at).next_back() else { return false };
+            if seg.end <= at || seg.state != MEM_COMMIT || seg.prot != from {
+                return false;
+            }
+            at = end.min(seg.end);
+        }
+        heap_siblings_safe(vm, start, end)
+    }
+}
+
+/// Validate every reservation before changing any page. Keep VM ownership
+/// pinned through rollback, including the partially applied final range.
+pub(crate) unsafe fn protect_heap_ranges(
+    ranges: &[(GuestReservation, usize, usize)],
+    read_only: bool,
+) -> bool {
+    let (from, to) = if read_only {
+        (PAGE_READWRITE, PAGE_READONLY)
+    } else {
+        (PAGE_READONLY, PAGE_READWRITE)
+    };
+    let mut vm = vm_lock();
+    if !ranges.iter().all(|&(owner, base, len)| owner.can_protect_heap(&vm, base, len, from)) {
+        return false;
+    }
+    for (i, &(_, start, len)) in ranges.iter().enumerate() {
+        if apply_range_host_prot(&vm, start, start + len, to, false) != 0 {
+            for &(_, base, size) in ranges[..=i].iter().rev() {
+                if apply_range_host_prot(&vm, base, base + size, from, false) != 0 {
+                    log::error!("RtlProtectHeap: could not restore host protection at {base:#x}");
+                }
+                vm.set_range(base, base + size, MEM_COMMIT, from);
+            }
+            return false;
+        }
+        // Later ranges may share a hardware page with this one.
+        vm.set_range(start, start + len, MEM_COMMIT, to);
+    }
+    true
+}
+
+fn heap_siblings_safe(vm: &VmState, start: usize, end: usize) -> bool {
+    let first = start & !(HOST_PAGE - 1);
+    let Some(last) = end.checked_next_multiple_of(HOST_PAGE) else { return false };
+    (first..start).chain(end..last).step_by(PAGE).all(|at| {
+        vm.segs.range(..=at).next_back().is_none_or(|(_, seg)| {
+            at >= seg.end || seg.state != MEM_COMMIT || !is_exec(seg.prot)
+        })
+    })
+}
+
+fn next_generation() -> Result<u64, u32> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(2))
+        .map_err(|_| err::ERROR_NOT_ENOUGH_MEMORY)
+}
+
+pub(crate) fn borrow_heap_range(start: usize, len: usize) -> Option<GuestReservation> {
+    let mut vm = vm_lock();
+    let (base, view) = vm.alloc_containing(start)?;
+    let end = start.checked_add(len)?;
+    if view.generation & 1 != 0 || view.kind != MEM_PRIVATE || view.write_watch
+        || view.placeholder != Placeholder::Ordinary || view.prot != PAGE_READWRITE
+        || end - base > view.size || !heap_siblings_safe(&vm, start, end)
+    {
+        return None;
+    }
+    let generation = if view.generation == 0 {
+        let id = next_generation().ok()?.checked_add(1)?;
+        vm.allocs.get_mut(&base)?.generation = id;
+        id
+    } else {
+        view.generation
+    };
+    let token = GuestReservation { base, size: view.size, generation };
+    drop(vm);
+    token.with_writable(start - base, len, || token)
 }
 
 /// Reserve private, initially uncommitted data for a debug buffer.
 /// Return Win32 errors just like virtual_alloc.
 pub(crate) unsafe fn reserve_guest_owned(size: usize) -> Result<GuestReservation, u32> {
-    use std::sync::atomic::{AtomicU64, Ordering};
     if size == 0 {
         return Err(err::ERROR_INVALID_PARAMETER);
     }
-    // Ordinary VirtualAlloc calls use generation zero and never touch this
-    // counter. Fail on exhaustion so a token cannot become valid again.
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    let generation = NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-        .map_err(|_| err::ERROR_NOT_ENOUGH_MEMORY)?;
+    let generation = next_generation()?;
     let requirements = MemAddressRequirements { alignment: GRANULARITY, ..Default::default() };
     let (_, base, size) = virtual_alloc_tagged(0, size, MEM_RESERVE, PAGE_READWRITE, requirements, generation)
         .map_err(NtVmError::to_win32)?;
@@ -1996,6 +2111,9 @@ pub(crate) unsafe fn reserve_guest_owned(size: usize) -> Result<GuestReservation
 }
 
 pub(crate) unsafe fn release_guest_owned(token: GuestReservation) -> Result<(), u32> {
+    if token.generation & 1 == 0 {
+        return Err(err::ERROR_INVALID_PARAMETER);
+    }
     let mut vm = vm_lock();
     let allocation = token.allocation(&vm).ok_or(err::ERROR_INVALID_ADDRESS)?;
     release_private_view(&mut vm, token.base, allocation).map_err(NtVmError::to_win32)
@@ -2796,33 +2914,66 @@ fn with_private_rw_owner<R>(
         token.allocation(&vm)?;
     }
     for &(start, len) in ranges {
-        let end = start.checked_add(len)?;
-        if start == 0 || len == 0 || end > isize::MAX as usize {
-            return None;
-        }
-        let (base, allocation) = vm.alloc_containing(start)?;
-        if allocation.kind != MEM_PRIVATE || allocation.placeholder != Placeholder::Ordinary
-            || allocation.prot != PAGE_READWRITE || allocation.write_watch
-            || end - base > allocation.size
-        {
-            return None;
-        }
-        let mut at = start;
-        while at < end {
-            let (_, seg) = vm.segs.range(..=at).next_back()?;
-            if at >= seg.end || seg.state != MEM_COMMIT || seg.prot != PAGE_READWRITE {
-                return None;
-            }
-            at = end.min(seg.end);
-        }
-        let mut at = start;
-        while at < end {
-            at = end.min(accessible_host_end(at, false)?).min(accessible_host_end(at, true)?);
-        }
+        check_private_span(&vm, start, len, true)?;
     }
     let result = action();
     drop(vm);
     Some(result)
+}
+
+fn check_private_span(vm: &VmState, start: usize, len: usize, write: bool) -> Option<()> {
+    let end = start.checked_add(len)?;
+    if start == 0 || len == 0 || end > isize::MAX as usize {
+        return None;
+    }
+    let (base, allocation) = vm.alloc_containing(start)?;
+    if allocation.kind != MEM_PRIVATE || allocation.placeholder != Placeholder::Ordinary
+        || allocation.prot != PAGE_READWRITE || allocation.write_watch
+        || end - base > allocation.size
+    {
+        return None;
+    }
+    let mut at = start;
+    while at < end {
+        let (_, seg) = vm.segs.range(..=at).next_back()?;
+        if at >= seg.end || seg.state != MEM_COMMIT
+            || !(seg.prot == PAGE_READWRITE || (!write && seg.prot == PAGE_READONLY))
+        {
+            return None;
+        }
+        at = end.min(seg.end);
+    }
+    let mut at = start;
+    while at < end {
+        let mut next = end.min(accessible_host_end(at, false)?);
+        if write {
+            next = next.min(accessible_host_end(at, true)?);
+        }
+        if next <= at {
+            return None;
+        }
+        at = next;
+    }
+    Some(())
+}
+
+/// Pin all heap mappings together, including both ends of a moving realloc.
+/// The action must only access the validated memory and cannot take locks.
+pub(crate) fn with_heap_spans<R>(
+    spans: &[(GuestReservation, usize, usize, bool)],
+    action: impl FnOnce() -> R,
+) -> Option<R> {
+    let vm = vm_lock();
+    for &(token, start, len, write) in spans {
+        token.allocation(&vm)?;
+        if start.checked_sub(token.base)?.checked_add(len)? > token.size
+            || (write && !heap_siblings_safe(&vm, start & !(PAGE - 1), (start + len).checked_next_multiple_of(PAGE)?))
+        {
+            return None;
+        }
+        check_private_span(&vm, start, len, write)?;
+    }
+    Some(action())
 }
 
 /// Run `f` while holding the global `VM` mutex so concurrent `VirtualProtect` /
@@ -4069,6 +4220,8 @@ struct MovableBlock {
     data: usize,
     flags: u32,
     locks: u8,
+    // Borrowed runtime memory is visible to LocalLock, never guest-owned.
+    borrowed_size: Option<usize>,
 }
 
 impl MovableBlock {
@@ -4093,12 +4246,15 @@ struct MovableTable {
     entries: Vec<Option<MovableBlock>>,
     free: Vec<usize>,
     by_data: BTreeMap<usize, usize>,
+    // An owner can retire a view while guest LocalLock calls are outstanding.
+    retired_views: BTreeMap<usize, Box<[std::cell::UnsafeCell<u64>]>>,
 }
 
 static MOVABLE: Mutex<MovableTable> = Mutex::new(MovableTable {
     entries: Vec::new(),
     free: Vec::new(),
     by_data: BTreeMap::new(),
+    retired_views: BTreeMap::new(),
 });
 
 fn slot_handle(index: usize) -> HANDLE {
@@ -4148,6 +4304,7 @@ impl MovableTable {
             data: data as usize,
             flags: attrs,
             locks: 0,
+            borrowed_size: None,
         };
         self.entries[index] = Some(block);
         if !data.is_null() {
@@ -4155,6 +4312,65 @@ impl MovableTable {
         }
         block.publish(index);
         handle
+    }
+}
+
+/// A stable, word-aligned guest buffer. Only the owner and the last guest
+/// unlock together can release the allocation and recycle the handle.
+pub(crate) struct LocalView {
+    index: usize,
+    words: Box<[std::cell::UnsafeCell<u64>]>,
+}
+
+impl LocalView {
+    pub(crate) fn new(size: usize) -> Option<Self> {
+        if size == 0 {
+            return None;
+        }
+        let mut words = Vec::new();
+        words.try_reserve_exact(size.div_ceil(8)).ok()?;
+        words.resize_with(size.div_ceil(8), || std::cell::UnsafeCell::new(0u64));
+        let words = words.into_boxed_slice();
+        let data = words[0].get();
+        let mut table = crate::thread::defer_lock(&MOVABLE);
+        let handle = unsafe { table.insert(std::ptr::null_mut(), 0, false, None) };
+        let index = table.index(handle)?;
+        let block = table.entries[index].as_mut()?;
+        block.data = data as usize;
+        block.borrowed_size = Some(size);
+        block.publish(index);
+        table.by_data.insert(data as usize, index);
+        Some(Self { index, words })
+    }
+
+    pub(crate) fn data(&self) -> *mut u8 {
+        self.words.as_ptr().cast_mut().cast()
+    }
+
+    pub(crate) fn handle(&self) -> HANDLE {
+        slot_handle(self.index)
+    }
+}
+
+impl Drop for LocalView {
+    fn drop(&mut self) {
+        let mut table = crate::thread::defer_lock(&MOVABLE);
+        if table.entries[self.index].unwrap().locks != 0 {
+            table.retired_views.insert(self.index, std::mem::take(&mut self.words));
+        } else {
+            table.release_view(self.index);
+        }
+    }
+}
+
+impl MovableTable {
+    fn release_view(&mut self, index: usize) {
+        use std::sync::atomic::Ordering::Release;
+        let block = self.entries[index].take().unwrap();
+        self.by_data.remove(&block.data);
+        GLOBAL_SLOTS[index].data.store(0, Release);
+        GLOBAL_SLOTS[index].state.store(0, Release);
+        self.free.push(index);
     }
 }
 
@@ -4248,6 +4464,10 @@ unsafe fn local_free(handle: HANDLE) -> HANDLE {
     }
     let mut table = crate::thread::defer_lock(&MOVABLE);
     if let Some(index) = table.index(handle) {
+        if table.entries[index].unwrap().borrowed_size.is_some() {
+            crate::teb::set_last_error(err::ERROR_INVALID_HANDLE);
+            return handle;
+        }
         let data = table.entries[index].unwrap().data;
         if heap::free_in(heap::process_heap(), heap::HEAP_NO_SERIALIZE, data as HANDLE) {
             table.by_data.remove(&data);
@@ -4268,6 +4488,9 @@ unsafe fn local_free(handle: HANDLE) -> HANDLE {
 }
 
 pub unsafe extern "win64" fn GlobalFree(handle: HANDLE) -> HANDLE {
+    if !super::retail50::notify_wow_global_free(handle) {
+        return std::ptr::null_mut();
+    }
     LocalFree(handle)
 }
 
@@ -4292,6 +4515,9 @@ unsafe fn local_realloc(handle: HANDLE, size: usize, flags: u32, global: bool) -
         return resize_local_data(handle, size, flags, !movable, None);
     };
     let mut block = table.entries[index].unwrap();
+    if block.borrowed_size.is_some() {
+        return memory_error(err::ERROR_INVALID_HANDLE);
+    }
     if flags & LMEM_MODIFY != 0 {
         if flags & LMEM_DISCARDABLE != 0 {
             block.flags |= GMEM_DISCARDABLE;
@@ -4365,6 +4591,9 @@ unsafe fn local_lock(handle: HANDLE) -> LPVOID {
         if block.data == 0 {
             return memory_error(ERROR_DISCARDED);
         }
+        if block.borrowed_size.is_some() && block.locks == u8::MAX {
+            return memory_error(err::ERROR_NOT_ENOUGH_MEMORY);
+        }
         block.locks = block.locks.saturating_add(1);
         block.publish(index);
         return block.data as LPVOID;
@@ -4388,6 +4617,9 @@ unsafe fn local_unlock(handle: HANDLE, global: bool) -> BOOL {
             block.publish(index);
             if block.locks != 0 {
                 return TRUE;
+            }
+            if block.borrowed_size.is_some() && table.retired_views.remove(&index).is_some() {
+                table.release_view(index);
             }
             crate::teb::set_last_error(0);
             return FALSE;
@@ -4417,6 +4649,9 @@ pub unsafe extern "win64" fn LocalSize(handle: HANDLE) -> usize {
 unsafe fn local_size(handle: HANDLE) -> usize {
     let table = crate::thread::defer_lock(&MOVABLE);
     let ptr = if let Some(index) = table.index(handle) {
+        if let Some(size) = table.entries[index].unwrap().borrowed_size {
+            return size;
+        }
         let data = table.entries[index].unwrap().data;
         if data == 0 {
             return 0;
@@ -4444,6 +4679,11 @@ unsafe fn local_handle(ptr: *const c_void) -> HANDLE {
         return memory_error(err::ERROR_INVALID_PARAMETER);
     }
     let table = crate::thread::defer_lock(&MOVABLE);
+    if let Some(&index) = table.by_data.get(&(ptr as usize)) {
+        if table.entries[index].unwrap().borrowed_size.is_some() {
+            return slot_handle(index);
+        }
+    }
     match heap::user_info(heap::process_heap(), heap::HEAP_NO_SERIALIZE, ptr.cast_mut(), None, None) {
         Ok((Some(value), _)) => value,
         Ok((None, _)) => table.by_data.get(&(ptr as usize)).map_or(ptr.cast_mut(), |&i| slot_handle(i)),

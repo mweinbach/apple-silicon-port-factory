@@ -498,6 +498,39 @@ pub unsafe extern "win64" fn SetMiterLimit(hdc: usize, limit: f32, old: *mut f32
     set_miter_limit_bits(hdc, limit.to_bits(), old)
 }
 
+/// Active per-DC `(exScale, eyScale)` font scale set via `NtGdiSetFontXform`.
+pub(crate) fn font_xform(hdc: usize) -> Option<(f32, f32)> {
+    match objs().lock().unwrap().get(&hdc) {
+        Some(Obj::Dc(dc)) => dc.font_xform,
+        _ => None,
+    }
+}
+
+/// `ntgdi.h:217` `NtGdiSetFontXform(HDC, DWORD dwxScale, DWORD dwyScale)`:
+/// sets or resets (`0.0, 0.0`) the per-DC IEEE-754 font X/Y scale factors.
+/// Like `NtGdiSetMiterLimit`, the Win64 syscall passes IEEE-754 `f32` bit
+/// patterns in integer GPR slots.
+pub(crate) unsafe fn set_font_xform_bits(hdc: usize, dwx_scale: u32, dwy_scale: u32) -> BOOL {
+    let mut m = objs().lock().unwrap();
+    let Some(Obj::Dc(dc)) = m.get_mut(&hdc) else {
+        crate::teb::set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    };
+    let ex = f32::from_bits(dwx_scale);
+    let ey = f32::from_bits(dwy_scale);
+    if !ex.is_finite() || !ey.is_finite() || ex < 0.0 || ey < 0.0 {
+        crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    // Either both 0.0 (clear override back to 1.0x1.0) or both strictly positive.
+    if (ex == 0.0) != (ey == 0.0) {
+        crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    dc.font_xform = (ex != 0.0).then_some((ex, ey));
+    TRUE
+}
+
 pub unsafe extern "win64" fn SetMapperFlags(hdc: usize, flags: u32) -> u32 {
     change_dc_attr(hdc, u32::MAX, |dc| {
         std::mem::replace(&mut dc.mapper_flags, flags)
@@ -1630,6 +1663,52 @@ mod tests {
             for handle in [a, b, copy, reflected, rotated] {
                 assert_eq!(DeleteObject(handle), TRUE);
             }
+        }
+    }
+
+    #[test]
+    fn set_font_xform_bits_scales_text_and_rejects_invalid_inputs() {
+        unsafe {
+            crate::teb::set_last_error(0);
+            assert_eq!(set_font_xform_bits(0, 2.0f32.to_bits(), 2.0f32.to_bits()), FALSE);
+            assert_eq!(crate::teb::last_error(), ERROR_INVALID_HANDLE);
+
+            let dc = CreateCompatibleDC(0);
+            assert_ne!(dc, 0);
+            assert_eq!(font_xform(dc), None);
+
+            for (x, y) in [
+                (f32::NAN.to_bits(), 1.0f32.to_bits()),
+                (f32::INFINITY.to_bits(), 1.0f32.to_bits()),
+                ((-2.0f32).to_bits(), 1.0f32.to_bits()),
+                (1.5f32.to_bits(), 0.0f32.to_bits()),
+                (0.0f32.to_bits(), 1.5f32.to_bits()),
+            ] {
+                crate::teb::set_last_error(0);
+                assert_eq!(set_font_xform_bits(dc, x, y), FALSE);
+                assert_eq!(crate::teb::last_error(), ERROR_INVALID_PARAMETER);
+            }
+
+            let text: Vec<u16> = "Test".encode_utf16().collect();
+            let mut base = SIZE::default();
+            assert_eq!(GetTextExtentPoint32W(dc, text.as_ptr(), text.len() as i32, &mut base), TRUE);
+            assert!(base.cx > 0 && base.cy > 0);
+
+            assert_eq!(set_font_xform_bits(dc, 2.0f32.to_bits(), 2.0f32.to_bits()), TRUE);
+            assert_eq!(font_xform(dc), Some((2.0, 2.0)));
+            let mut scaled = SIZE::default();
+            assert_eq!(GetTextExtentPoint32W(dc, text.as_ptr(), text.len() as i32, &mut scaled), TRUE);
+            assert!((scaled.cx - base.cx * 2).abs() <= text.len() as i32);
+            assert_eq!(scaled.cy, base.cy * 2);
+
+            assert_eq!(set_font_xform_bits(dc, 0, 0), TRUE);
+            assert_eq!(font_xform(dc), None);
+            let mut reset = SIZE::default();
+            assert_eq!(GetTextExtentPoint32W(dc, text.as_ptr(), text.len() as i32, &mut reset), TRUE);
+            assert_eq!(reset, base);
+
+            assert_eq!(DeleteDC(dc), TRUE);
+            assert_eq!(set_font_xform_bits(dc, 0, 0), FALSE);
         }
     }
 }

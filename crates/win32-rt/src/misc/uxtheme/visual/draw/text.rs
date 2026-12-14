@@ -291,6 +291,9 @@ pub unsafe extern "win64" fn DrawThemeText(
     flags2: u32,
     rect: *const RECT,
 ) -> HRESULT {
+    if let Some(hr) = crate::misc::uxtheme::retail::draw_text(theme, dc, id, state, text, count, flags, flags2, rect) {
+        return hr;
+    }
     let Ok(c) = class(theme) else { return E_HANDLE };
     let Ok(rect) = buffered::input(rect) else {
         return E_POINTER;
@@ -327,6 +330,9 @@ pub unsafe extern "win64" fn DrawThemeTextEx(
     rect: *mut RECT,
     raw_options: *const u8,
 ) -> HRESULT {
+    if let Some(hr) = crate::misc::uxtheme::retail::draw_text_ex(theme, dc, id, state, text, count, flags, rect, raw_options) {
+        return hr;
+    }
     let Ok(c) = class(theme) else { return E_HANDLE };
     let Ok(bounds) = buffered::input(rect) else {
         return E_POINTER;

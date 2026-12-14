@@ -180,6 +180,9 @@ unsafe fn adjust_bounds(
     out: *mut RECT,
     expand: bool,
 ) -> HRESULT {
+    if let Some(hr) = super::super::retail::adjust_bounds(theme, id, state, rect, out, expand) {
+        return hr;
+    }
     let Ok(c) = class(theme) else { return E_HANDLE };
     let Ok(rect) = buffered::input(rect) else {
         return E_POINTER;
@@ -227,6 +230,9 @@ pub unsafe extern "win64" fn GetThemePartSize(
     size: i32,
     out: *mut [i32; 2],
 ) -> HRESULT {
+    if let Some(hr) = super::super::retail::part_size(theme, id, state, size, out) {
+        return hr;
+    }
     let Ok(c) = class(theme) else { return E_HANDLE };
     if !(0..=2).contains(&size) {
         return E_INVALIDARG;
@@ -270,6 +276,9 @@ pub unsafe extern "win64" fn IsThemeBackgroundPartiallyTransparent(
     id: i32,
     state: i32,
 ) -> BOOL {
+    if let Some(value) = super::super::retail::is_partially_transparent(theme, id, state) {
+        return value;
+    }
     let Ok(c) = class(theme) else { return FALSE };
     let part = Part {
         class: &c,
@@ -553,6 +562,9 @@ pub unsafe extern "win64" fn DrawThemeBackgroundEx(
     rect: *const RECT,
     options: *const u8,
 ) -> HRESULT {
+    if let Some(hr) = super::super::retail::draw_background_ex(theme, dc, id, state, rect, options) {
+        return hr;
+    }
     let Ok(c) = class(theme) else { return E_HANDLE };
     let (flags, clip) = if options.is_null() {
         (0, None)
@@ -591,6 +603,9 @@ pub unsafe extern "win64" fn DrawThemeBackground(
     rect: *const u8,
     clip: *const u8,
 ) -> HRESULT {
+    if let Some(hr) = super::super::retail::draw_background(theme, dc, id, state, rect.cast(), clip.cast()) {
+        return hr;
+    }
     let Ok(c) = class(theme) else { return E_HANDLE };
     let clip = if clip.is_null() {
         None

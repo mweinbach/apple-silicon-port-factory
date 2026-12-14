@@ -22,6 +22,9 @@ use std::thread::ThreadId;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 mod ctl;
+mod retail;
+pub use retail::{I_CryptNetEnumUrlCacheEntry, I_CryptNetGetHostNameFromUrl};
+// @exports I_CryptNetEnumUrlCacheEntry I_CryptNetGetHostNameFromUrl
 mod ldap;
 mod registration;
 pub use ldap::LdapProvOpenStore;

@@ -7,6 +7,32 @@
 //! Discovery Protocol (SDP) binary stream parser.
 
 mod strings;
+mod bt207;
+pub use bt207::{
+    BluetoothGetServicePnpInstance, BthpCleanupBRDeviceNode, BthpCleanupLEDeviceNodes,
+    BthpEnableAllServices,
+};
+// @exports BluetoothGetServicePnpInstance BthpCleanupBRDeviceNode BthpCleanupLEDeviceNodes BthpEnableAllServices
+mod radio196;
+pub use radio196::{BthpEnableRadioSoftware, BthpIsRadioSoftwareEnabled};
+// @exports BthpEnableRadioSoftware BthpIsRadioSoftwareEnabled
+mod bt53;
+pub use bt53::*;
+mod sdp63;
+pub use sdp63::*;
+// @exports BluetoothFindFirstService BluetoothFindFirstServiceEx BluetoothFindNextService BluetoothFindServiceClose
+// @exports BluetoothEnumerateInstalledServices BluetoothEnumerateInstalledServicesEx BluetoothEnumerateLocalServices
+// @exports BluetoothGetLocalServiceInfo BluetoothSetLocalServiceInfo BluetoothSetServiceState BluetoothSetServiceStateEx
+// @exports BthpSetServiceState BthpSetServiceStateEx BluetoothUpdateDeviceRecord BthpFindPnpInfo BthpIsTopOfServiceGroup
+// @exports BthpIsBluetoothServiceRunning FindNextOpenVCOMPort InstallIncomingComPort
+// @exports BthpCleanupDeviceLocalServices BthpCleanupDeviceRemoteServices
+// @exports BluetoothAddressToString BthpTranspose16Bits BthpTranspose32Bits BthpTransposeAndExtendBytes BthpInnerRecord BthpNextRecord BthpMapStatusToErr
+// @exports BluetoothFindFirstBrowseGroup BluetoothFindNextBrowseGroup BluetoothFindBrowseGroupClose
+// @exports BluetoothFindFirstClassId BluetoothFindNextClassId BluetoothFindClassIdClose
+// @exports BluetoothFindFirstProfileDescriptor BluetoothFindNextProfileDescriptor BluetoothFindProfileDescriptorClose
+// @exports BluetoothFindFirstProtocolDescriptorStack BluetoothFindNextProtocolDescriptorStack BluetoothFindProtocolDescriptorStackClose
+// @exports BluetoothFindFirstProtocolEntry BluetoothFindNextProtocolEntry BluetoothFindProtocolEntryClose
+// @exports BthpCheckForUnsupportedGuid ShouldForceAuthentication BthpRegisterForAuthentication
 
 use std::collections::HashMap;
 use std::ffi::c_void;

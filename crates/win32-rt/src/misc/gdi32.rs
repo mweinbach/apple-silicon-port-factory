@@ -16,6 +16,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 // per function, including ScriptPlaceOpenType's 18-argument entry point.
 #[rustfmt::skip]
 pub static EXTRA_EXPORTS: &[crate::Export] = &[
+    crate::Export { name: "#1004", ptr: crate::Ptr(retail::DrvQueryAdapterPopulationUniqueness as *const ()) },
+    crate::Export { name: "#1015", ptr: crate::Ptr(retail::DrvQueryPrivateDisplayChangeUniqueness as *const ()) },
+    crate::Export { name: "#1016", ptr: crate::Ptr(retail::DrvQueryMonitorUniqueness as *const ()) },
     crate::Export { name: "pfnSelectPalette", ptr: crate::Ptr(std::ptr::addr_of!(palette::exports::SELECT).cast()) },
     crate::Export { name: "pfnRealizePalette", ptr: crate::Ptr(std::ptr::addr_of!(palette::exports::REALIZE).cast()) },
     crate::Export { name: "Arc", ptr: crate::Ptr(crate::bridge_entry!(DrawArc)) },
@@ -70,7 +73,8 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
     crate::Export { name: "ScriptTextOut", ptr: crate::Ptr(super::usp10::ScriptTextOut as *const ()) },
     crate::Export { name: "ScriptXtoCP", ptr: crate::Ptr(super::usp10::ScriptXtoCP as *const ()) },
 ];
-pub static ORDINALS: &[(u16, &str)] = &[];
+pub static ORDINALS: &[(u16, &str)] = &[(1004, "#1004"), (1015, "#1015"), (1016, "#1016")];
+mod retail;
 
 // USER32 owns the DLL names. The rasterizer needs access to the GDI object lock.
 mod icon_draw;
@@ -228,7 +232,7 @@ mod font_extensions;
 // @exports GdiRealizationInfo GetFontRealizationInfo GetFontFileInfo GetFontFileData
 // @exports FontIsLinked
 // @exports CreateScalableFontResourceA CreateScalableFontResourceW
-// @exports GetFontResourceInfoW
+// @exports GetFontResourceInfoW SetFontEnumeration
 // @exports GetAspectRatioFilterEx
 pub use font_extensions::*;
 
@@ -1437,8 +1441,10 @@ struct DcData {
     temp_info_dc: bool,
     meta: Option<Arc<emf::Recorder>>,
     gamma_ramp: Option<Box<[u16; 768]>>,
+    private_gamma_ramp: Option<Box<[u16; 768]>>,
     print_queue: Option<Arc<Vec<u16>>>,
     abort_proc: usize,
+    print_aborted: bool,
     starting: std::sync::Weak<std::sync::atomic::AtomicBool>,
     playing: std::sync::Weak<std::sync::atomic::AtomicBool>,
     // Preview transforms point to a physical DC. Compatible copies can share
@@ -1467,6 +1473,7 @@ struct DcState {
     mapper_flags: u32,
     rel_abs_mode: i32,
     miter_limit: f32,
+    font_xform: Option<(f32, f32)>,
     layout: u32,
     layout_width: i32,
     bounds: bounds::Tracker,
@@ -1530,8 +1537,10 @@ impl DcData {
             temp_info_dc: false,
             meta: None,
             gamma_ramp: None,
+            private_gamma_ramp: None,
             print_queue: None,
             abort_proc: 0,
+            print_aborted: false,
             starting: std::sync::Weak::new(),
             playing: std::sync::Weak::new(),
             lifetime: Arc::new(()),
@@ -1558,6 +1567,7 @@ impl Default for DcState {
             mapper_flags: 0,
             rel_abs_mode: 1, // ABSOLUTE
             miter_limit: 10.0,
+            font_xform: None,
             layout: 0,
             layout_width: 1,
             bounds: bounds::Tracker::default(),
@@ -2223,6 +2233,11 @@ pub(crate) fn copy_bitmap_bgra(hbm: usize) -> Option<(u32, u32, u16, Vec<u8>)> {
 
 pub unsafe extern "win64" fn GetStockObject(i: i32) -> usize {
     batch::barrier();
+    if i as u32 == DEFAULT_GUI_FONT {
+        if let Some(font) = super::win32u::default_gui_font_for_current_thread() {
+            return font;
+        }
+    }
     // WHITE_BRUSH..DC_PEN (0..=19), 9 is unused.
     if !(0..=19).contains(&i) || i == 9 {
         return 0;
@@ -6159,33 +6174,122 @@ pub unsafe extern "win64" fn DPtoLP(hdc: usize, pts: *mut POINT, count: i32) -> 
     transform_points(hdc, pts, pts, count, true)
 }
 
+const MAX_DISPLAY_GAMMA_ENTRIES: usize = 64;
+
+fn display_gamma_sink() -> &'static Mutex<HashMap<u32, Arc<[u16; 768]>>> {
+    static SINK: OnceLock<Mutex<HashMap<u32, Arc<[u16; 768]>>>> = OnceLock::new();
+    SINK.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn identity_gamma_ramp() -> [u16; 768] {
+    std::array::from_fn(|i| ((i & 0xFF) as u16) << 8)
+}
+
+pub(super) fn display_calibration_gamma(source: u32) -> Option<[u16; 768]> {
+    let id = crate::macos::display::monitors().get(source as usize)?.id;
+    let ramp = {
+        let map = display_gamma_sink()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        map.get(&id).cloned()
+    };
+    ramp.map(|r| *r)
+}
+
+/// Installs or clears the guest-local display calibration gamma ramp for active
+/// VidPN `source` (`0`-based monitor index). Never mutates host display hardware.
+/// Respects KMT/DXGI exclusive display ownership (`ERROR_ACCESS_DENIED`).
+/// Passing `None` or an exact default identity ramp clears the stored entry.
+pub(super) fn set_display_calibration_gamma(
+    source: u32,
+    ramp: Option<[u16; 768]>,
+) -> Result<(), u32> {
+    let monitors = crate::macos::display::monitors();
+    let Some(mon) = monitors.get(source as usize) else {
+        return Err(crate::types::err::ERROR_INVALID_PARAMETER);
+    };
+    let id = mon.id;
+    if crate::dxgi::adapter::monitor_exclusively_owned(id) {
+        return Err(crate::types::err::ERROR_ACCESS_DENIED);
+    }
+    let active_ids: Vec<u32> = monitors.iter().map(|m| m.id).collect();
+    let mut map = display_gamma_sink()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    map.retain(|k, _| active_ids.contains(k));
+    match ramp {
+        None => {
+            map.remove(&id);
+        }
+        Some(table) if table == identity_gamma_ramp() => {
+            map.remove(&id);
+        }
+        Some(table) => {
+            if !map.contains_key(&id) && map.len() >= MAX_DISPLAY_GAMMA_ENTRIES {
+                return Err(crate::types::err::ERROR_NOT_ENOUGH_MEMORY);
+            }
+            map.insert(id, Arc::new(table));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn set_private_gamma_ramp(hdc: usize, ramp: Option<Box<[u16; 768]>>) -> BOOL {
+    let mut m = objs().lock().unwrap();
+    let Some(Obj::Dc(dc)) = m.get_mut(&hdc) else {
+        return FALSE;
+    };
+    dc.private_gamma_ramp = ramp;
+    TRUE
+}
+
+// Per-DC ramps belong to the DC, so deletion (including window teardown)
+// drops them together. Shared display calibration ramps persist per active
+// guest monitor behind KMT exclusive ramps. Never hold the GDI lock while
+// consulting USER32, KMT, or the shared display gamma sink.
+pub(super) fn gamma_ramps(hdc: usize) -> Option<([u16; 768], Option<[u16; 768]>)> {
+    let (private, public, source, window_hwnd) = {
+        let m = objs().lock().unwrap();
+        let Obj::Dc(dc) = m.get(&hdc)? else { return None };
+        let window_hwnd = if dc.display_source.is_none()
+            && dc.printer.is_none()
+            && dc.meta.is_none()
+            && (dc.window != 0 || hdc == WINDOW_DC_BASE)
+        {
+            Some(if dc.window == 0 {
+                crate::user32::window::DESKTOP_HWND
+            } else {
+                dc.window
+            })
+        } else {
+            None
+        };
+        (
+            dc.private_gamma_ramp.as_deref().copied(),
+            dc.gamma_ramp.as_deref().copied(),
+            dc.display_source,
+            window_hwnd,
+        )
+    };
+    let effective_source = source.or_else(|| {
+        window_hwnd.and_then(|hwnd| {
+            crate::user32::monitor::window_display_source(hwnd)
+                .or_else(|| crate::user32::monitor::display_source(None))
+        })
+    });
+    let public = public
+        .or_else(|| effective_source.and_then(crate::misc::win32u::kmt::gamma_for_dc))
+        .or_else(|| effective_source.and_then(display_calibration_gamma))
+        .unwrap_or_else(identity_gamma_ramp);
+    Some((public, private))
+}
+
 pub unsafe extern "win64" fn GetDeviceGammaRamp(hdc: usize, ramp: *mut u16) -> BOOL {
     if !guest_buffer(ramp, 768, true) {
         return FALSE;
     }
-    let m = objs().lock().unwrap();
-    let Some(Obj::Dc(dc)) = m.get(&hdc) else {
-        return FALSE;
-    };
-    if let Some(ref stored) = dc.gamma_ramp {
-        for (i, &val) in stored.iter().enumerate() {
-            ramp.add(i).write_unaligned(val);
-        }
-    } else {
-        // Named display DCs inherit the guest VidPN owner's ramp unless
-        // this DC has a local override. Keep the GDI and KMT locks separate.
-        let source = dc.display_source;
-        drop(m);
-        if let Some(rgb) = source.and_then(crate::misc::win32u::kmt::gamma_for_dc) {
-            ramp.cast::<[u16; 768]>().write_unaligned(rgb);
-            return TRUE;
-        }
-        for c in 0..3usize {
-            for i in 0..256usize {
-                ramp.add(c * 256 + i).write_unaligned((i as u16) << 8);
-            }
-        }
-    }
+    let Some((rgb, _)) = gamma_ramps(hdc) else { return FALSE };
+    ramp.cast::<[u16; 768]>().write_unaligned(rgb);
     TRUE
 }
 
@@ -6830,6 +6934,82 @@ mod tests {
             assert_eq!(SetDeviceGammaRamp(0, custom.as_ptr()), FALSE);
 
             DeleteDC(dc);
+        }
+    }
+
+    #[test]
+    fn shared_display_gamma_sink_feeds_display_dcs_and_font73_without_affecting_memdc() {
+        let _serial = crate::user32::TEST_SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let drv: Vec<u16> = "DISPLAY".encode_utf16().chain([0]).collect();
+            let dc1 = CreateDCW(drv.as_ptr(), std::ptr::null(), std::ptr::null(), std::ptr::null());
+            assert_ne!(dc1, 0);
+            let source = display_dc_source(dc1).expect("primary display source");
+            assert_eq!(
+                set_display_calibration_gamma(u32::MAX, None),
+                Err(crate::types::err::ERROR_INVALID_PARAMETER)
+            );
+
+            let mut cal = [0u16; 768];
+            for c in 0..3usize {
+                for i in 0..256usize {
+                    let v = ((i * (3 - c)) / 4).min(255) as u16;
+                    cal[c * 256 + i] = v << 8;
+                }
+            }
+            assert_eq!(set_display_calibration_gamma(source, Some(cal)), Ok(()));
+            assert_eq!(display_calibration_gamma(source), Some(cal));
+
+            // Fresh display DC and screen DC observe the shared calibration sink.
+            let dc2 = CreateDCW(drv.as_ptr(), std::ptr::null(), std::ptr::null(), std::ptr::null());
+            let screen_dc = crate::user32::window::GetDC(std::ptr::null_mut());
+            let mem_dc = CreateCompatibleDC(0);
+            let mut got = [0u16; 768];
+            assert_eq!(GetDeviceGammaRamp(dc2, got.as_mut_ptr()), TRUE);
+            assert_eq!(got, cal);
+            assert_eq!(GetDeviceGammaRamp(screen_dc, got.as_mut_ptr()), TRUE);
+            assert_eq!(got, cal);
+            assert_eq!(
+                crate::misc::win32u::NtGdiGetAppliedDeviceGammaRamp(dc2, got.as_mut_ptr()),
+                TRUE
+            );
+            assert_eq!(got, cal);
+
+            // Memory DC stays isolated on identity.
+            assert_eq!(GetDeviceGammaRamp(mem_dc, got.as_mut_ptr()), TRUE);
+            assert_eq!(got, identity_gamma_ramp());
+
+            // Per-DC SetDeviceGammaRamp overrides only that DC.
+            let mut local = [0u16; 768];
+            for c in 0..3usize {
+                for i in 0..256usize {
+                    local[c * 256 + i] = ((i / 2) as u16) << 8;
+                }
+            }
+            assert_eq!(SetDeviceGammaRamp(dc1, local.as_ptr()), TRUE);
+            assert_eq!(GetDeviceGammaRamp(dc1, got.as_mut_ptr()), TRUE);
+            assert_eq!(got, local);
+            assert_eq!(GetDeviceGammaRamp(dc2, got.as_mut_ptr()), TRUE);
+            assert_eq!(got, cal);
+
+            // Exact identity ramp clears the stored sink entry cleanly.
+            assert_eq!(
+                set_display_calibration_gamma(source, Some(identity_gamma_ramp())),
+                Ok(())
+            );
+            assert_eq!(display_calibration_gamma(source), None);
+            assert_eq!(GetDeviceGammaRamp(dc2, got.as_mut_ptr()), TRUE);
+            assert_eq!(got, identity_gamma_ramp());
+
+            assert_eq!(
+                crate::user32::window::ReleaseDC(std::ptr::null_mut(), screen_dc),
+                1
+            );
+            assert_eq!(DeleteDC(mem_dc), TRUE);
+            assert_eq!(DeleteDC(dc2), TRUE);
+            assert_eq!(DeleteDC(dc1), TRUE);
         }
     }
 

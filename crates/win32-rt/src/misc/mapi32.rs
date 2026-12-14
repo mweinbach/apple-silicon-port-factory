@@ -29,6 +29,7 @@ use std::sync::{Mutex, OnceLock};
 // Wine 12.0-rc2 declares only decorated names for these fixed slots.
 // Keep the implementations out of the automatic undecorated export scan.
 mod advise;
+pub(super) mod omi196;
 mod mailbox;
 mod cmc;
 pub(crate) use cmc::{cmc_free, cmc_logon, cmc_logoff, cmc_act_on, cmc_list, cmc_read, cmc_look_up, cmc_send, cmc_send_documents};
@@ -44,6 +45,10 @@ pub(super) const MESSAGE_ENTRY: crate::Ptr = crate::Ptr(crate::bridge_entry!(Ope
 pub(crate) use message::{OpenIMsgSession, CloseIMsgSession, MapStorageSCode, OpenIMsgOnIStg, GetAttribIMsgOnIStg, SetAttribIMsgOnIStg};
 mod display_table;
 pub(crate) use display_table::BuildDisplayTable;
+mod forms;
+pub(crate) use forms::MAPIOpenFormMgr;
+mod session;
+pub(crate) use session::{ScMAPIXFromCMC, ScMAPIXFromSMAPI};
 mod subtree;
 pub(crate) use subtree::HrValidateIPMSubtree;
 mod utility;
@@ -577,7 +582,38 @@ unsafe fn com_call_slot(obj: LPVOID, slot: usize, args: &[u64]) -> Option<u64> {
 // Exported extra aliases (@N stdcall decorations) & ordinals
 // ---------------------------------------------------------------------------
 
+pub(super) mod mail54;
+pub(super) mod legacy65;
+pub(super) mod unk98;
+pub(super) mod mapi132;
 pub static EXTRA_EXPORTS: &[crate::Export] = &[
+    crate::Export { name: "PRProviderInit", ptr: crate::Ptr(omi196::PRProviderInit as *const ()) },
+    crate::Export { name: "HrGetOmiProvidersFlags", ptr: crate::Ptr(omi196::HrGetOmiProvidersFlags as *const ()) },
+    crate::Export { name: "HrGetOmiProvidersFlags@8", ptr: crate::Ptr(omi196::HrGetOmiProvidersFlags as *const ()) },
+    crate::Export { name: "HrSetOmiProvidersFlagsInvalid", ptr: crate::Ptr(omi196::HrSetOmiProvidersFlagsInvalid as *const ()) },
+    crate::Export { name: "HrSetOmiProvidersFlagsInvalid@4", ptr: crate::Ptr(omi196::HrSetOmiProvidersFlagsInvalid as *const ()) },
+    crate::Export { name: "BMAPISaveMail", ptr: crate::Ptr(mapi132::BMAPISaveMail as *const ()) },
+    crate::Export { name: "BMAPIReadMail", ptr: crate::Ptr(mapi132::BMAPIReadMail as *const ()) },
+    crate::Export { name: "BMAPIGetReadMail", ptr: crate::Ptr(mapi132::BMAPIGetReadMail as *const ()) },
+    crate::Export { name: "BMAPIFindNext", ptr: crate::Ptr(mapi132::BMAPIFindNext as *const ()) },
+    crate::Export { name: "BMAPIResolveName", ptr: crate::Ptr(mapi132::BMAPIResolveName as *const ()) },
+    crate::Export { name: "FtDivFtBogus@20", ptr: crate::Ptr(unk98::FtDivFtBogus as *const ()) },
+    crate::Export { name: "UNKOBJ_ScAllocate@12", ptr: crate::Ptr(unk98::UNKOBJ_ScAllocate as *const ()) },
+    crate::Export { name: "UNKOBJ_ScAllocateMore@16", ptr: crate::Ptr(unk98::UNKOBJ_ScAllocateMore as *const ()) },
+    crate::Export { name: "UNKOBJ_Free@8", ptr: crate::Ptr(unk98::UNKOBJ_Free as *const ()) },
+    crate::Export { name: "UNKOBJ_FreeRows@8", ptr: crate::Ptr(unk98::UNKOBJ_FreeRows as *const ()) },
+    crate::Export { name: "UNKOBJ_ScCOAllocate@12", ptr: crate::Ptr(unk98::UNKOBJ_ScCOAllocate as *const ()) },
+    crate::Export { name: "UNKOBJ_ScCOReallocate@12", ptr: crate::Ptr(unk98::UNKOBJ_ScCOReallocate as *const ()) },
+    crate::Export { name: "UNKOBJ_COFree@8", ptr: crate::Ptr(unk98::UNKOBJ_COFree as *const ()) },
+    crate::Export { name: "UNKOBJ_ScSzFromIdsAlloc@20", ptr: crate::Ptr(unk98::UNKOBJ_ScSzFromIdsAlloc as *const ()) },
+    crate::Export { name: "EncodeID@12", ptr: crate::Ptr(unk98::EncodeID as *const ()) },
+    crate::Export { name: "FDecodeID@12", ptr: crate::Ptr(unk98::FDecodeID as *const ()) },
+    crate::Export { name: "CchOfEncoding@4", ptr: crate::Ptr(unk98::CchOfEncoding as *const ()) },
+    crate::Export { name: "FixMAPI", ptr: crate::Ptr(legacy65::FixMAPI as *const ()) },
+    crate::Export { name: "FixMAPI@0", ptr: crate::Ptr(legacy65::FixMAPI as *const ()) },
+    crate::Export { name: "__ValidateParameters@8", ptr: crate::Ptr(mail54::__ValidateParameters as *const ()) },
+    crate::Export { name: "__CPPValidateParameters@8", ptr: crate::Ptr(mail54::__CPPValidateParameters as *const ()) },
+    crate::Export { name: "HrValidateParameters@8", ptr: crate::Ptr(mail54::HrValidateParameters as *const ()) },
     crate::Export { name: "RTFSync@12", ptr: crate::Ptr(RTFSync as *const ()) },
     crate::Export { name: "RTFSync", ptr: crate::Ptr(RTFSync as *const ()) },
     crate::Export { name: "CreateTable@36", ptr: crate::Ptr(CreateTable as *const ()) },
@@ -619,6 +655,8 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
     crate::Export { name: "MAPIAdminProfiles@8", ptr: crate::Ptr(MAPIAdminProfiles as *const ()) },
     crate::Export { name: "MAPIInitialize@4", ptr: crate::Ptr(MAPIInitialize as *const ()) },
     crate::Export { name: "MAPIUninitialize@0", ptr: crate::Ptr(MAPIUninitialize as *const ()) },
+    crate::Export { name: "MAPIOpenFormMgr", ptr: crate::Ptr(MAPIOpenFormMgr as *const ()) },
+    crate::Export { name: "MAPIOpenFormMgr@8", ptr: crate::Ptr(MAPIOpenFormMgr as *const ()) },
     crate::Export {
         name: "MAPIOpenLocalFormContainer@4",
         ptr: crate::Ptr(MAPIOpenLocalFormContainer as *const ()),
@@ -731,6 +769,8 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
     crate::Export { name: "FBadEntryList@4", ptr: crate::Ptr(FBadEntryList as *const ()) },
     crate::Export { name: "FBadRestriction@4", ptr: crate::Ptr(FBadRestriction as *const ()) },
     crate::Export { name: "HrIStorageFromStream@16", ptr: crate::Ptr(HrIStorageFromStream as *const ()) },
+    crate::Export { name: "ScMAPIXFromCMC", ptr: crate::Ptr(ScMAPIXFromCMC as *const ()) },
+    crate::Export { name: "ScMAPIXFromSMAPI", ptr: crate::Ptr(ScMAPIXFromSMAPI as *const ()) },
     crate::Export { name: "CbOfEncoded@4", ptr: crate::Ptr(CbOfEncoded as *const ()) },
     crate::Export {
         name: "HrDispatchNotifications@4",
@@ -755,8 +795,11 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (21, "MAPIInitialize@4"),
     (22, "MAPIUninitialize"),
     (23, "MAPIUninitialize@0"),
+    (24, "PRProviderInit"),
     (27, "DllGetClassObject"),
     (28, "DllCanUnloadNow"),
+    (29, "MAPIOpenFormMgr"),
+    (30, "MAPIOpenFormMgr@8"),
     (31, "MAPIOpenLocalFormContainer"),
     (32, "MAPIOpenLocalFormContainer@4"),
     (33, "ScInitMapiUtil@4"),
@@ -804,6 +847,18 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (124, "FtMulDw@12"),
     (125, "FtMulDwDw@8"),
     (126, "FtNegFt@8"),
+    (127, "FtDivFtBogus@20"),
+    (156, "UNKOBJ_ScAllocate@12"),
+    (157, "UNKOBJ_ScAllocateMore@16"),
+    (158, "UNKOBJ_Free@8"),
+    (159, "UNKOBJ_FreeRows@8"),
+    (160, "UNKOBJ_ScCOAllocate@12"),
+    (161, "UNKOBJ_ScCOReallocate@12"),
+    (162, "UNKOBJ_COFree@8"),
+    (163, "UNKOBJ_ScSzFromIdsAlloc@20"),
+    (204, "EncodeID@12"),
+    (205, "FDecodeID@12"),
+    (206, "CchOfEncoding@4"),
     (128, "UlAddRef@4"),
     (129, "UlRelease@4"),
     (130, "SzFindCh@8"),
@@ -851,6 +906,8 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (184, "RTFSync"),
     (185, "WrapCompressedRTFStream@12"),
     (186, "WrapCompressedRTFStream"),
+    (187, "__ValidateParameters@8"),
+    (188, "__CPPValidateParameters@8"),
     (189, "FBadSortOrderSet@4"),
     (190, "FBadEntryList@4"),
     (191, "FBadRestriction@4"),
@@ -864,6 +921,8 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (199, "SetAttribIMsgOnIStg@16"),
     (200, "GetAttribIMsgOnIStg@12"),
     (201, "MapStorageSCode@4"),
+    (202, "ScMAPIXFromCMC"),
+    (203, "ScMAPIXFromSMAPI"),
     (207, "CbOfEncoded@4"),
     (208, "MAPISendDocuments"),
     (209, "MAPILogon"),
@@ -876,6 +935,11 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (217, "MAPIAddress"),
     (218, "MAPIDetails"),
     (219, "MAPIResolveName"),
+    (221, "BMAPISaveMail"),
+    (222, "BMAPIReadMail"),
+    (223, "BMAPIGetReadMail"),
+    (224, "BMAPIFindNext"),
+    (228, "BMAPIResolveName"),
     (229, "cmc_act_on"),
     (230, "cmc_free"),
     (231, "cmc_list"),
@@ -887,7 +951,14 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (237, "cmc_send"),
     (238, "cmc_send_documents"),
     (239, "HrDispatchNotifications@4"),
+    (241, "HrValidateParameters@8"),
     (244, "ScCreateConversationIndex@16"),
+    (246, "HrGetOmiProvidersFlags"),
+    (247, "HrGetOmiProvidersFlags@8"),
+    (248, "HrSetOmiProvidersFlagsInvalid"),
+    (249, "HrSetOmiProvidersFlagsInvalid@4"),
+    (252, "FixMAPI"),
+    (253, "FixMAPI@0"),
     (254, "FGetComponentPath"),
     (255, "FGetComponentPath@20"),
     (256, "MAPISendMailW"),
@@ -1198,8 +1269,7 @@ pub unsafe extern "win64" fn MAPIAdminProfiles(_flags: ULONG, lpp_prof_admin: *m
 }
 
 pub unsafe extern "win64" fn MAPIOpenLocalFormContainer(lpp_fcnt: *mut LPVOID) -> HRESULT {
-    write_null_out(lpp_fcnt);
-    MAPI_E_NO_SUPPORT
+    forms::open_local_form_container(lpp_fcnt)
 }
 
 pub unsafe extern "win64" fn MAPISendMail(
@@ -3489,6 +3559,12 @@ mod tests {
             "SwapPword",
             "CreateIProp",
             "MAPIGetDefaultMalloc",
+            "MAPIOpenFormMgr",
+            "MAPIOpenFormMgr@8",
+            "MAPIOpenLocalFormContainer",
+            "MAPIOpenLocalFormContainer@4",
+            "ScMAPIXFromCMC",
+            "ScMAPIXFromSMAPI",
         ] {
             assert!(
                 crate::lookup("mapi32.dll", sym).is_some(),

@@ -594,21 +594,29 @@ impl FileObj {
     }
 }
 
-fn duplicate_console_grant(
+fn expand_file_access(mask: u32) -> u32 {
+    // FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_GENERIC_EXECUTE and
+    // FILE_ALL_ACCESS from winnt.h. Preserve specific rights too.
+    let mut rights = mask & 0x0fff_ffff;
+    if mask & GENERIC_READ != 0 { rights |= 0x0012_0089; }
+    if mask & GENERIC_WRITE != 0 { rights |= 0x0012_0116; }
+    if mask & 0x2000_0000 != 0 { rights |= 0x0012_00a0; }
+    if mask & GENERIC_ALL != 0 { rights |= 0x001f_01ff; }
+    rights
+}
+
+fn duplicate_device_grant(
     obj: Arc<dyn KObject>,
     desired: u32,
 ) -> Result<Arc<dyn KObject>, super::threads::DuplicateError> {
     use super::threads::DuplicateError;
 
-    fn expand_access(mask: u32) -> u32 {
-        // FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_GENERIC_EXECUTE and
-        // FILE_ALL_ACCESS from winnt.h. Preserve specific rights too.
-        let mut rights = mask & 0x0fff_ffff;
-        if mask & GENERIC_READ != 0 { rights |= 0x0012_0089; }
-        if mask & GENERIC_WRITE != 0 { rights |= 0x0012_0116; }
-        if mask & 0x2000_0000 != 0 { rights |= 0x0012_00a0; }
-        if mask & GENERIC_ALL != 0 { rights |= 0x001f_01ff; }
-        rights
+    let requested = expand_file_access(desired);
+    if let Some(manager) = obj.as_any().downcast_ref::<mountmgr::MountMgrHandle>() {
+        if requested & !expand_file_access(manager.access) != 0 {
+            return Err(DuplicateError::AccessDenied);
+        }
+        return Ok(Arc::new(mountmgr::MountMgrHandle { access: requested }));
     }
 
     let Some(source) = obj.as_any().downcast_ref::<FileObj>() else { return Ok(obj) };
@@ -616,8 +624,7 @@ fn duplicate_console_grant(
     if !super::console::is_live(source) {
         return Err(DuplicateError::InvalidHandle);
     }
-    let allowed = expand_access(source.access);
-    let requested = expand_access(desired);
+    let allowed = expand_file_access(source.access);
     if requested & !allowed != 0 {
         return Err(DuplicateError::AccessDenied);
     }
@@ -1012,7 +1019,10 @@ pub unsafe extern "win64" fn GenerateConsoleCtrlEvent(ctrl_event: u32, process_g
 // A guest control thread may deliver close, logoff and shutdown too.
 // Snapshot before entering guest code to permit handler self-removal.
 pub unsafe extern "win64" fn CtrlRoutine(arg: *mut c_void) -> u32 {
-    let ctrl_event = arg as usize as u32;
+    let ctrl_event = (arg as usize as u32) & 0x7fff_ffff;
+    if ctrl_event == 3 && !super::cache132::is_last_console_event_active() {
+        return 0;
+    }
     let snapshot: Vec<usize> = {
         let st = console_ctrl_state().lock().unwrap();
         if ctrl_event == 0 && st.ignore_ctrl_c {
@@ -1166,6 +1176,9 @@ fn create_file_inner(name: &str, access: u32, share: u32, disposition: u32, flag
     if let Some(writer) = mailslot::open_writer(name, access, share, disposition, handle_flags) {
         return writer;
     }
+    if let Some(manager) = mountmgr::open(name, access, share, disposition, flags, handle_flags) {
+        return manager;
+    }
 
     if is_raw_device(name)? {
         if disposition != OPEN_EXISTING {
@@ -1277,13 +1290,18 @@ fn create_file_inner(name: &str, access: u32, share: u32, disposition: u32, flag
     if delete_on_close {
         share_access |= DELETE_ACCESS;
     }
-    let lease = reserve_file_share(f.as_fd(), share_access, share)?;
+    let lease = crate::misc::shcore::reserve_guest_file_open(f.as_fd(), &host, share_access, share)?;
     if truncate {
         f.set_len(0).map_err(|e| io_err(&e))?;
     }
     if !exists && flags & attrs::MASK != 0 {
         let metadata = f.metadata().map_err(|e| io_err(&e))?;
         attrs::remember(&metadata, flags, &win);
+    }
+    if !exists && (matches!(disposition, CREATE_NEW | CREATE_ALWAYS)
+        || (disposition == OPEN_ALWAYS && wants_write))
+    {
+        staging::note_created(&win, &f);
     }
     let mut o = FileObj::new(f, FileKind::Disk, win, Some(host), access, flags);
     o.share = Some(lease);
@@ -4423,8 +4441,15 @@ pub(crate) enum IocpDequeue {
     IoCompletion,
 }
 
+// A guest can post any combination of key, status, and context. Keep the
+// dispatcher wake's provenance separate so cancellation never eats user I/O.
+enum PortEntry {
+    Packet(IocpPacket<usize>),
+    DispatcherWake(u64),
+}
+
 pub(crate) struct IoCompletionPort {
-    queue: std::sync::Mutex<std::collections::VecDeque<IocpPacket<usize>>>,
+    queue: std::sync::Mutex<std::collections::VecDeque<PortEntry>>,
     pub(crate) name: Option<String>,
     open_handles: AtomicUsize,
     /// Auto-reset event signaled whenever packets are available; enables
@@ -4491,10 +4516,26 @@ impl IoCompletionPort {
     pub(crate) fn post_native(&self, pkt: IocpPacket<usize>) {
         {
             let mut q = self.queue.lock().unwrap();
-            q.push_back(pkt);
+            q.push_back(PortEntry::Packet(pkt));
         }
         self.ready
             .set_with_context(crate::wait_trace::SignalContext::file_io(self.ready.obj_id()));
+    }
+
+    pub(crate) fn wake_dispatcher(&self, id: u64) {
+        let mut q = self.queue.lock().unwrap();
+        if q.iter().any(|entry| matches!(entry, PortEntry::DispatcherWake(owner) if *owner == id)) {
+            return;
+        }
+        q.push_back(PortEntry::DispatcherWake(id));
+        drop(q);
+        self.ready.set_with_context(crate::wait_trace::SignalContext::file_io(self.ready.obj_id()));
+    }
+
+    pub(crate) fn remove_dispatcher_wake(&self, id: u64) -> bool {
+        let mut q = self.queue.lock().unwrap();
+        let pos = q.iter().position(|entry| matches!(entry, PortEntry::DispatcherWake(owner) if *owner == id));
+        pos.and_then(|i| q.remove(i)).is_some()
     }
 
     fn try_pop_up_to(&self, max: usize) -> Vec<IocpPacket<usize>> {
@@ -4506,7 +4547,12 @@ impl IoCompletionPort {
         let mut out = Vec::with_capacity(n);
         for _ in 0..n {
             if let Some(pkt) = q.pop_front() {
-                out.push(pkt);
+                out.push(match pkt {
+                    PortEntry::Packet(pkt) => pkt,
+                    PortEntry::DispatcherWake(_) => IocpPacket {
+                        bytes: 0, key: 0, overlapped: 0, internal_status: 0,
+                    },
+                });
             }
         }
         let more = !q.is_empty();
@@ -5639,6 +5685,7 @@ pub unsafe extern "win64" fn GetTempFileNameA(dir: LPCSTR, prefix: LPCSTR, uniqu
 }
 
 mod dos;
+pub(crate) mod mountmgr;
 pub(crate) use dos::guest_dos_target;
 // @exports DefineDosDeviceA DefineDosDeviceW FindFirstVolumeMountPointA
 // @exports FindFirstVolumeMountPointW FindNextVolumeMountPointA FindNextVolumeMountPointW
@@ -5651,6 +5698,15 @@ pub use dos::{
 };
 
 mod volume;
+
+/// Resolve only guest volume identities, excluding DOS substitutions.
+pub(crate) fn drive_for_volume(root: &str) -> Option<String> {
+    if !root.eq_ignore_ascii_case(volume::ROOT) {
+        return None;
+    }
+    mounted_drive_letters().into_iter().map(|drive| format!("{drive}:"))
+        .find(|drive| dos::mount_status(drive) != Some(false))
+}
 pub(crate) use self::volume::volume_geometry;
 // @exports GetDiskSpaceInformationA GetDiskSpaceInformationW GetVolumeNameForVolumeMountPointA
 // @exports GetVolumePathNamesForVolumeNameA GetVolumePathNamesForVolumeNameW SetVolumeLabelA SetVolumeLabelW
@@ -5726,12 +5782,35 @@ pub unsafe extern "win64" fn GetDiskFreeSpaceA(
     GetDiskFreeSpaceW(w.as_ref().map_or(std::ptr::null(), |w| w.as_ptr()), sectors_per_cluster, bytes_per_sector, free_clusters, total_clusters)
 }
 
-pub unsafe extern "win64" fn GetDriveTypeW(_root: LPCWSTR) -> u32 {
+unsafe fn drive_type(root: *const u8, wide: bool) -> u32 {
+    let name = if root.is_null() {
+        path::cwd()
+    } else {
+        let Ok(units) = super::guest::text(root, wide, 32768) else {
+            return 0; // DRIVE_UNKNOWN
+        };
+        String::from_utf16_lossy(&units)
+    };
+    let full = dos::guest_dos_target(path::normalize(&name));
+    if path::is_removable(&full) {
+        return 2; // DRIVE_REMOVABLE
+    }
+    if let [letter, b':', ..] = full.as_bytes() {
+        if letter.is_ascii_alphabetic()
+            && GetLogicalDrives() & (1 << (letter.to_ascii_uppercase() - b'A')) == 0
+        {
+            return 1; // DRIVE_NO_ROOT_DIR
+        }
+    }
     3 // DRIVE_FIXED
 }
 
-pub unsafe extern "win64" fn GetDriveTypeA(_root: LPCSTR) -> u32 {
-    3 // DRIVE_FIXED
+pub unsafe extern "win64" fn GetDriveTypeW(root: LPCWSTR) -> u32 {
+    drive_type(root.cast(), true)
+}
+
+pub unsafe extern "win64" fn GetDriveTypeA(root: LPCSTR) -> u32 {
+    drive_type(root, false)
 }
 
 pub unsafe extern "win64" fn GetLogicalDrives() -> u32 {
@@ -9480,7 +9559,7 @@ pub(super) fn duplicate_mapping_grant(
     desired: u32,
 ) -> Result<Arc<dyn KObject>, super::threads::DuplicateError> {
     let Some(mut grant) = MappingGrant::from_object(Arc::clone(&obj)) else {
-        return duplicate_console_grant(obj, desired);
+        return duplicate_device_grant(obj, desired);
     };
     let desired = sections::normalized_access(desired);
     if desired & !grant.access != 0 {
@@ -9553,6 +9632,35 @@ fn anon_backing(size: u64) -> std::io::Result<File> {
 
 pub fn mapping_size(h: HANDLE) -> Option<u64> {
     MappingGrant::get(h).map(|m| m.logical_size)
+}
+
+/// Pin an anonymous section and its original read/write grant without
+/// publishing another handle. Asynchronous writers must never resolve the
+/// caller's handle again, or write past the unrounded requested extent.
+pub(crate) struct SharedOutput(MappingGrant);
+
+impl SharedOutput {
+    pub(crate) fn acquire(h: HANDLE) -> Result<Self, crate::types::NTSTATUS> {
+        use crate::ntdll::{STATUS_ACCESS_DENIED, STATUS_INVALID_HANDLE, STATUS_OBJECT_TYPE_MISMATCH};
+        let obj = handles::get(h).ok_or(STATUS_INVALID_HANDLE)?;
+        let grant = MappingGrant::from_object(obj).ok_or(STATUS_OBJECT_TYPE_MISMATCH)?;
+        if !grant.pagefile || !grant.allows(true, false) || !grant.allows(false, false) || grant.exec {
+            return Err(STATUS_ACCESS_DENIED);
+        }
+        Ok(Self(grant))
+    }
+
+    pub(crate) fn fits(&self, bytes: usize) -> bool {
+        bytes as u64 <= self.0.logical_size
+    }
+
+    pub(crate) fn write(&self, bytes: &[u8]) -> std::io::Result<()> {
+        use std::os::unix::fs::FileExt;
+        if !self.fits(bytes.len()) {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        self.0.file.write_all_at(bytes, 0)
+    }
 }
 
 pub unsafe fn create_mapping(h: HANDLE, protect: u32, size: u64, name: Option<String>) -> HANDLE {
@@ -10463,6 +10571,9 @@ pub unsafe extern "win64" fn DeviceIoControl(
     ret: *mut u32,
     ov: *mut OVERLAPPED,
 ) -> BOOL {
+    if let Some(result) = mountmgr::device_io_control(h, code, inp, in_len, out, out_len, ret, ov) {
+        return result;
+    }
     if !ret.is_null() {
         std::ptr::write_unaligned(ret, 0);
     }

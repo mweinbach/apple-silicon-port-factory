@@ -37,6 +37,7 @@ fn wait(event: Arc<handles::Event>, timeout: u32, wow: BOOL) -> u32 {
             q: q.clone(),
             mask: QS_SENDMESSAGE,
             any_available: true,
+            wait_for_attach: false,
         }));
     }
     let deadline = (timeout != INFINITE).then(|| now_ms().saturating_add(timeout as u64));

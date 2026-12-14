@@ -258,6 +258,10 @@ pub(super) fn turn_on() -> i32 {
     OK
 }
 
+pub(super) fn propagation_enabled() -> bool {
+    PROPAGATE.load(Ordering::Acquire)
+}
+
 pub(super) fn latest() -> i32 {
     let (Some(chains), Some(owner)) = (CHAINS.get(), thread::current_thread_object()) else {
         return OK;
@@ -493,6 +497,11 @@ pub(super) unsafe fn count(handle: *mut u8, out: *mut i32) -> i32 {
     }
     out.write_unaligned(snapshot.records.len() as i32);
     OK
+}
+
+#[cfg(test)]
+pub(super) fn swap_propagation_for_test(enabled: bool) -> bool {
+    PROPAGATE.swap(enabled, Ordering::AcqRel)
 }
 
 #[cfg(test)]

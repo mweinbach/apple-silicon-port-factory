@@ -14,7 +14,7 @@ use std::sync::Mutex;
 mod config;
 // @exports SetDisplayConfig
 pub use config::SetDisplayConfig;
-pub(super) use config::monitors as guest_monitors;
+pub(crate) use config::{monitors as guest_monitors, set_dpi_steps};
 
 const HMONITOR_BASE: usize = 0x1000_0000;
 const MONITOR_DEFAULTTONULL: u32 = 0;
@@ -63,6 +63,15 @@ pub fn primary_work_area() -> RECT {
     primary().work
 }
 
+pub(crate) fn monitor_bounds(h: usize) -> Option<RECT> {
+    monitor_of(h).map(|(_, m)| m.rect)
+}
+
+pub(crate) fn set_monitor_work_area(h: usize, work: RECT) -> Option<bool> {
+    let (_, m) = monitor_of(h)?;
+    Some(config::set_work_area(&m, work))
+}
+
 pub fn primary_rect() -> RECT {
     primary().rect
 }
@@ -73,6 +82,10 @@ pub fn primary_dpi() -> u32 {
 
 pub fn dpi_for_monitor(h: usize) -> Option<u32> {
     monitor_of(h).map(|(_, m)| m.dpi())
+}
+
+pub(crate) fn dpi_for_source(index: usize) -> Option<u32> {
+    guest_monitors(false).get(index).map(|m| m.dpi())
 }
 
 pub fn dpi_for_window(hwnd: usize) -> u32 {
@@ -786,7 +799,7 @@ pub unsafe extern "win64" fn ChangeDisplaySettingsExA(
 /// Use the same guest-visible identity as DXGI and D3DKMT. In a session
 /// without a DXGI adapter retain the preexisting virtual desktop identity
 /// for USER32 alone. Do not promote the fallback to a KMT adapter.
-fn ccd_adapter_luid() -> u64 {
+pub(crate) fn ccd_adapter_luid() -> u64 {
     match crate::dxgi::adapter::adapter_luid() {
         0 => 0x0000_063a,
         luid => luid,
@@ -811,6 +824,7 @@ const QDC_VIRTUAL_MODE_AWARE: u32 = 0x10;
 const DISPLAYCONFIG_PATH_ACTIVE: u32 = 1;
 const DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE: u32 = 8;
 const DISPLAYCONFIG_PATH_CLONE_GROUP_INVALID: u32 = 0xffff;
+const DISPLAYCONFIG_TARGET_FORCED_AVAILABILITY_BOOT: u32 = 4;
 
 fn ccd_counts(flags: u32, monitors: usize) -> Option<(u32, u32)> {
     // The backend lists the currently attached, active paths. Each has a
@@ -852,7 +866,10 @@ const DISPLAYCONFIG_DEVICE_INFO_GET_MONITOR_SPECIALIZATION: u32 = 12;
 const DISPLAYCONFIG_DEVICE_INFO_SET_MONITOR_SPECIALIZATION: u32 = 13;
 const DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO_2: u32 = 15;
 const DISPLAYCONFIG_DEVICE_INFO_SET_HDR_STATE: u32 = 16;
+const DISPLAYCONFIG_DEVICE_INFO_SET_WCG_STATE: u32 = 18;
 const DISPLAYCONFIG_DEVICE_INFO_GET_DPI_SCALE: u32 = (-3i32) as u32;
+const DISPLAYCONFIG_DEVICE_INFO_SET_DPI_SCALE: u32 = (-4i32) as u32;
+const DISPLAYCONFIG_SET_MONITOR_SPECIALIZATION_SIZE: usize = 312;
 
 unsafe fn write_wide_fixed(dst: *mut u16, cap: usize, s: &str) {
     if cap == 0 {
@@ -955,7 +972,11 @@ pub unsafe extern "win64" fn QueryDisplayConfig(
         (pi.add(52) as *mut u32).write_unaligned(rden); // refreshRate.Denominator
         (pi.add(56) as *mut u32).write_unaligned(1); // DISPLAYCONFIG_SCANLINE_ORDERING_PROGRESSIVE
         (pi.add(60) as *mut u32).write_unaligned(1); // targetAvailable = TRUE
-        (pi.add(64) as *mut u32).write_unaligned(1); // DISPLAYCONFIG_TARGET_IN_USE
+        let mut target_status = 1u32; // DISPLAYCONFIG_TARGET_IN_USE
+        if config::target_boot_persistence(i) {
+            target_status |= DISPLAYCONFIG_TARGET_FORCED_AVAILABILITY_BOOT;
+        }
+        (pi.add(64) as *mut u32).write_unaligned(target_status);
         // flags @68
         (pi.add(68) as *mut u32).write_unaligned(path_flags);
 
@@ -1122,7 +1143,8 @@ unsafe fn display_config_device_info(pkt: *mut u8, strict: bool) -> i32 {
         }
         DISPLAYCONFIG_DEVICE_INFO_GET_SUPPORT_VIRTUAL_RESOLUTION => {
             // DISPLAYCONFIG_SUPPORT_VIRTUAL_RESOLUTION (24 bytes): header @0..20, disableMonitorVirtualResolution @20.
-            (pkt.add(20) as *mut u32).write_unaligned(0);
+            let disabled = u32::from(config::target_disable_virtual_resolution(id));
+            (pkt.add(20) as *mut u32).write_unaligned(disabled);
             0
         }
         DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO => {
@@ -1150,13 +1172,13 @@ unsafe fn display_config_device_info(pkt: *mut u8, strict: bool) -> i32 {
             0
         }
         DISPLAYCONFIG_DEVICE_INFO_GET_DPI_SCALE => {
-            // Undocumented CCD DPI scale query (32 bytes: header @0..20, minScaleRel @20, curScaleRel @24, maxScaleRel @28).
-            let dpi = mon.map_or(96u32, |m| m.dpi().max(96));
-            // Relative steps from recommended 100% (96 DPI): 0 = 100%, 1 = 125%, 2 = 150%, 3 = 175%, 4 = 200%.
-            let steps = ((dpi.saturating_sub(96) + 12) / 24).min(4) as i32;
-            (pkt.add(20) as *mut i32).write_unaligned(-steps);
-            (pkt.add(24) as *mut i32).write_unaligned(0);
-            (pkt.add(28) as *mut i32).write_unaligned(4 - steps);
+            // CCD source DPI scale query (32 bytes: header @0..20, minScaleRel @20, curScaleRel @24, maxScaleRel @28).
+            let Some((min_rel, cur_rel, max_rel)) = config::source_dpi_scale(id) else {
+                return err::ERROR_GEN_FAILURE as i32;
+            };
+            (pkt.add(20) as *mut i32).write_unaligned(min_rel);
+            (pkt.add(24) as *mut i32).write_unaligned(cur_rel);
+            (pkt.add(28) as *mut i32).write_unaligned(max_rel);
             0
         }
         _ => {
@@ -1166,28 +1188,122 @@ unsafe fn display_config_device_info(pkt: *mut u8, strict: bool) -> i32 {
     }
 }
 
-/// Native-unsupported on macOS/iOS: WDDM/CCD display hardware state mutations
-/// (`SET_TARGET_PERSISTENCE`, `SET_SUPPORT_VIRTUAL_RESOLUTION`, `SET_ADVANCED_COLOR_STATE`,
-/// `SET_MONITOR_SPECIALIZATION`, `SET_HDR_STATE`) have no global app-writable equivalent on
-/// macOS (Metal configures EDR per-layer). Matches Microsoft Learn `DisplayConfigSetDeviceInfo`:
-/// returns `ERROR_INVALID_PARAMETER` for null/undersized/unknown packets and `ERROR_NOT_SUPPORTED`
-/// when the display driver does not support the requested set operation.
+/// Guest-only CCD device-info setter (`DisplayConfigSetDeviceInfo`).
+///
+/// Updates guest display session state without modifying host macOS/iOS display
+/// hardware:
+/// - `SET_TARGET_PERSISTENCE` (5): toggles `DISPLAYCONFIG_TARGET_FORCED_AVAILABILITY_BOOT`
+///   observed via `QueryDisplayConfig`.
+/// - `SET_SUPPORT_VIRTUAL_RESOLUTION` (8): toggles `disableMonitorVirtualResolution`
+///   observed via `DisplayConfigGetDeviceInfo(GET_SUPPORT_VIRTUAL_RESOLUTION)`.
+/// - `SET_SOURCE_DPI_SCALE` (-4): sets the per-source relative DPI scale step observed
+///   via `GET_SOURCE_DPI_SCALE`, `GetDpiForMonitor`, `GetDpiForWindow`, and GDI DPI
+///   scaling syscalls.
+/// - Hardware-unsupported SDR/specialization setters (`SET_ADVANCED_COLOR_STATE`,
+///   `SET_MONITOR_SPECIALIZATION`, `SET_HDR_STATE`, `SET_WCG_STATE`) validate packet
+///   structure, reserved bits, adapter LUID, and target ID, then return
+///   `ERROR_NOT_SUPPORTED`.
 pub unsafe extern "win64" fn DisplayConfigSetDeviceInfo(pkt: *const u32) -> i32 {
-    if !guest::valid(pkt as usize, 8, false) {
-        return e::INVALID_PARAMETER as i32;
+    display_config_set_device_info(pkt.cast::<u8>(), false)
+}
+
+/// Syscall entry (`NtUserDisplayConfigSetDeviceInfo`) returning `NTSTATUS` and
+/// requiring the exact adapter LUID reported by `QueryDisplayConfig`, symmetric
+/// with `nt_display_config_get_device_info`.
+pub(crate) unsafe fn nt_display_config_set_device_info(pkt: *const u8) -> NTSTATUS {
+    match display_config_set_device_info(pkt, true) as u32 {
+        0 => 0,
+        err::ERROR_INVALID_PARAMETER | err::ERROR_INSUFFICIENT_BUFFER => 0xc000_000du32 as i32,
+        err::ERROR_NOACCESS => 0xc000_0005u32 as i32,
+        err::ERROR_ACCESS_DENIED => 0xc000_0022u32 as i32,
+        err::ERROR_NOT_SUPPORTED => 0xc000_00bbu32 as i32,
+        _ => 0xc000_0001u32 as i32, // STATUS_UNSUCCESSFUL
     }
-    let ty = pkt.read_unaligned();
-    let sz = pkt.add(1).read_unaligned() as usize;
+}
+
+unsafe fn display_config_set_device_info(pkt: *const u8, strict: bool) -> i32 {
+    let header_error = if strict {
+        err::ERROR_GEN_FAILURE
+    } else {
+        err::ERROR_INVALID_PARAMETER
+    };
+    if pkt.is_null() || !guest::valid(pkt as usize, 8, false) {
+        return header_error as i32;
+    }
+    let ty = pkt.cast::<u32>().read_unaligned();
+    let sz = pkt.add(4).cast::<u32>().read_unaligned() as usize;
     if sz < 20 {
-        return e::INVALID_PARAMETER as i32;
+        return header_error as i32;
     }
-    match ty {
+    let required = match ty {
         DISPLAYCONFIG_DEVICE_INFO_SET_TARGET_PERSISTENCE
         | DISPLAYCONFIG_DEVICE_INFO_SET_SUPPORT_VIRTUAL_RESOLUTION
         | DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE
-        | DISPLAYCONFIG_DEVICE_INFO_SET_MONITOR_SPECIALIZATION
-        | DISPLAYCONFIG_DEVICE_INFO_SET_HDR_STATE => {
-            if sz < 24 {
+        | DISPLAYCONFIG_DEVICE_INFO_SET_HDR_STATE
+        | DISPLAYCONFIG_DEVICE_INFO_SET_WCG_STATE
+        | DISPLAYCONFIG_DEVICE_INFO_SET_DPI_SCALE => 24,
+        DISPLAYCONFIG_DEVICE_INFO_SET_MONITOR_SPECIALIZATION => {
+            DISPLAYCONFIG_SET_MONITOR_SPECIALIZATION_SIZE
+        }
+        _ => return e::INVALID_PARAMETER as i32,
+    };
+    if sz < required {
+        return e::INVALID_PARAMETER as i32;
+    }
+    if !guest::valid(pkt as usize, required, false) {
+        return err::ERROR_NOACCESS as i32;
+    }
+    let luid = pkt.add(8).cast::<u64>().read_unaligned();
+    if (strict || luid != 0) && luid != ccd_adapter_luid() {
+        return err::ERROR_GEN_FAILURE as i32;
+    }
+    let id = pkt.add(16).cast::<u32>().read_unaligned() as usize;
+    let monitors = display::monitors();
+    if id >= monitors.len() {
+        return err::ERROR_GEN_FAILURE as i32;
+    }
+    if !misc::station::on_interactive_station() {
+        return err::ERROR_ACCESS_DENIED as i32;
+    }
+    match ty {
+        DISPLAYCONFIG_DEVICE_INFO_SET_TARGET_PERSISTENCE => {
+            let val = pkt.add(20).cast::<u32>().read_unaligned();
+            if val & !1 != 0 {
+                return e::INVALID_PARAMETER as i32;
+            }
+            if config::set_target_boot_persistence(id, val & 1 != 0) {
+                0
+            } else {
+                err::ERROR_GEN_FAILURE as i32
+            }
+        }
+        DISPLAYCONFIG_DEVICE_INFO_SET_SUPPORT_VIRTUAL_RESOLUTION => {
+            let val = pkt.add(20).cast::<u32>().read_unaligned();
+            if val & !1 != 0 {
+                return e::INVALID_PARAMETER as i32;
+            }
+            if config::set_target_disable_virtual_resolution(id, val & 1 != 0) {
+                0
+            } else {
+                err::ERROR_GEN_FAILURE as i32
+            }
+        }
+        DISPLAYCONFIG_DEVICE_INFO_SET_DPI_SCALE => {
+            let rel_step = pkt.add(20).cast::<i32>().read_unaligned();
+            match config::set_source_dpi_scale(id, rel_step) {
+                Ok(()) => {
+                    crate::misc::shcore::scale157::notify_scaling_override_changed();
+                    0
+                }
+                Err(code) => code,
+            }
+        }
+        DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE
+        | DISPLAYCONFIG_DEVICE_INFO_SET_HDR_STATE
+        | DISPLAYCONFIG_DEVICE_INFO_SET_WCG_STATE
+        | DISPLAYCONFIG_DEVICE_INFO_SET_MONITOR_SPECIALIZATION => {
+            let val = pkt.add(20).cast::<u32>().read_unaligned();
+            if val & !1 != 0 {
                 return e::INVALID_PARAMETER as i32;
             }
             e::NOT_SUPPORTED as i32
@@ -1522,6 +1638,7 @@ mod tests {
 
     #[test]
     fn display_config_get_and_set_device_info() {
+        let _g = super::super::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         unsafe {
             // GET_TARGET_BASE_TYPE (6)
             let mut base_pkt = [0u32; 6];
@@ -1535,12 +1652,65 @@ mod tests {
             vr_pkt[0] = DISPLAYCONFIG_DEVICE_INFO_GET_SUPPORT_VIRTUAL_RESOLUTION;
             vr_pkt[1] = 24;
             assert_eq!(DisplayConfigGetDeviceInfo(vr_pkt.as_mut_ptr() as *mut u8), 0);
+            let orig_vr = vr_pkt[5];
+
+            // SET_SUPPORT_VIRTUAL_RESOLUTION (8) roundtrips through GET_SUPPORT_VIRTUAL_RESOLUTION (7).
+            let mut set_vr = [0u32; 6];
+            set_vr[0] = DISPLAYCONFIG_DEVICE_INFO_SET_SUPPORT_VIRTUAL_RESOLUTION;
+            set_vr[1] = 24;
+            set_vr[5] = 2; // reserved bit set -> ERROR_INVALID_PARAMETER
+            assert_eq!(DisplayConfigSetDeviceInfo(set_vr.as_ptr()), e::INVALID_PARAMETER as i32);
+            set_vr[5] = 1;
+            assert_eq!(DisplayConfigSetDeviceInfo(set_vr.as_ptr()), 0);
+            assert_eq!(DisplayConfigGetDeviceInfo(vr_pkt.as_mut_ptr() as *mut u8), 0);
+            assert_eq!(vr_pkt[5], 1);
+            set_vr[5] = orig_vr;
+            assert_eq!(DisplayConfigSetDeviceInfo(set_vr.as_ptr()), 0);
+
+            // SET_TARGET_PERSISTENCE (5) toggles DISPLAYCONFIG_TARGET_FORCED_AVAILABILITY_BOOT.
+            let mut set_bp = [0u32; 6];
+            set_bp[0] = DISPLAYCONFIG_DEVICE_INFO_SET_TARGET_PERSISTENCE;
+            set_bp[1] = 24;
+            set_bp[5] = 1;
+            assert_eq!(DisplayConfigSetDeviceInfo(set_bp.as_ptr()), 0);
+            let (mut np, mut nm) = (0u32, 0u32);
+            assert_eq!(GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut np, &mut nm), 0);
+            let mut paths = vec![0u8; (np as usize) * DISPLAYCONFIG_PATH_INFO_SIZE];
+            let mut modes = vec![0u8; (nm as usize) * DISPLAYCONFIG_MODE_INFO_SIZE];
+            assert_eq!(
+                QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &mut np, paths.as_mut_ptr(), &mut nm, modes.as_mut_ptr(), std::ptr::null_mut()),
+                0
+            );
+            assert_ne!(
+                paths.as_ptr().add(64).cast::<u32>().read_unaligned() & DISPLAYCONFIG_TARGET_FORCED_AVAILABILITY_BOOT,
+                0
+            );
+            set_bp[5] = 0;
+            assert_eq!(DisplayConfigSetDeviceInfo(set_bp.as_ptr()), 0);
+            assert_eq!(
+                QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &mut np, paths.as_mut_ptr(), &mut nm, modes.as_mut_ptr(), std::ptr::null_mut()),
+                0
+            );
+            assert_eq!(
+                paths.as_ptr().add(64).cast::<u32>().read_unaligned() & DISPLAYCONFIG_TARGET_FORCED_AVAILABILITY_BOOT,
+                0
+            );
 
             // GET_MONITOR_SPECIALIZATION (12)
             let mut spec_pkt = [0u32; 6];
             spec_pkt[0] = DISPLAYCONFIG_DEVICE_INFO_GET_MONITOR_SPECIALIZATION;
             spec_pkt[1] = 24;
             assert_eq!(DisplayConfigGetDeviceInfo(spec_pkt.as_mut_ptr() as *mut u8), 0);
+
+            // SET_MONITOR_SPECIALIZATION (13) requires 312 bytes and returns ERROR_NOT_SUPPORTED.
+            let mut set_spec_small = [0u32; 6];
+            set_spec_small[0] = DISPLAYCONFIG_DEVICE_INFO_SET_MONITOR_SPECIALIZATION;
+            set_spec_small[1] = 24;
+            assert_eq!(DisplayConfigSetDeviceInfo(set_spec_small.as_ptr()), e::INVALID_PARAMETER as i32);
+            let mut set_spec = [0u32; DISPLAYCONFIG_SET_MONITOR_SPECIALIZATION_SIZE / 4];
+            set_spec[0] = DISPLAYCONFIG_DEVICE_INFO_SET_MONITOR_SPECIALIZATION;
+            set_spec[1] = DISPLAYCONFIG_SET_MONITOR_SPECIALIZATION_SIZE as u32;
+            assert_eq!(DisplayConfigSetDeviceInfo(set_spec.as_ptr()), e::NOT_SUPPORTED as i32);
 
             // GET_ADVANCED_COLOR_INFO_2 (15)
             let mut ac2_pkt = [0u32; 9];
@@ -1549,11 +1719,23 @@ mod tests {
             assert_eq!(DisplayConfigGetDeviceInfo(ac2_pkt.as_mut_ptr() as *mut u8), 0);
             assert_eq!(ac2_pkt[7], 8); // 8 bpc
 
-            // GET_DPI_SCALE (-3)
+            // GET_DPI_SCALE (-3) and SET_DPI_SCALE (-4)
             let mut dpi_pkt = [0u32; 8];
             dpi_pkt[0] = DISPLAYCONFIG_DEVICE_INFO_GET_DPI_SCALE;
             dpi_pkt[1] = 32;
             assert_eq!(DisplayConfigGetDeviceInfo(dpi_pkt.as_mut_ptr() as *mut u8), 0);
+            let orig_step = dpi_pkt[6] as i32;
+            let max_step = dpi_pkt[7] as i32;
+            let next_step = if orig_step < max_step { orig_step + 1 } else { orig_step - 1 };
+            let mut set_dpi = [0u32; 6];
+            set_dpi[0] = DISPLAYCONFIG_DEVICE_INFO_SET_DPI_SCALE;
+            set_dpi[1] = 24;
+            set_dpi[5] = next_step as u32;
+            assert_eq!(DisplayConfigSetDeviceInfo(set_dpi.as_ptr()), 0);
+            assert_eq!(DisplayConfigGetDeviceInfo(dpi_pkt.as_mut_ptr() as *mut u8), 0);
+            assert_eq!(dpi_pkt[6] as i32, next_step);
+            set_dpi[5] = orig_step as u32;
+            assert_eq!(DisplayConfigSetDeviceInfo(set_dpi.as_ptr()), 0);
 
             // Unknown GET type returns ERROR_INVALID_PARAMETER.
             let mut bad_pkt = [0u32; 8];
@@ -1561,7 +1743,7 @@ mod tests {
             bad_pkt[1] = 32;
             assert_eq!(DisplayConfigGetDeviceInfo(bad_pkt.as_mut_ptr() as *mut u8), e::INVALID_PARAMETER as i32);
 
-            // SET_* returns ERROR_NOT_SUPPORTED (native-unsupported on macOS) for valid CCD packets,
+            // SDR-only advanced color setter returns ERROR_NOT_SUPPORTED for valid CCD packets,
             // and ERROR_INVALID_PARAMETER for null/undersized/unknown packets.
             assert_eq!(DisplayConfigSetDeviceInfo(std::ptr::null()), e::INVALID_PARAMETER as i32);
             let mut set_hdr = [0u32; 6];

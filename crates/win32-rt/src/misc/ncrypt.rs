@@ -12,13 +12,35 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::sync::{LazyLock, Mutex};
 
+mod retail50;
+// @exports NCryptNotifyChangeKey NCryptTranslateHandle
+pub use retail50::{NCryptNotifyChangeKey, NCryptTranslateHandle};
+
 mod ssl;
+mod notify175;
+mod protect215;
+// @exports NCryptOpenKeyProtector NCryptCloseKeyProtector NCryptDuplicateKeyProtectorHandle
+// @exports NCryptProtectKey NCryptUnprotectKey
+pub use protect215::{
+    NCryptCloseKeyProtector, NCryptDuplicateKeyProtectorHandle, NCryptOpenKeyProtector,
+    NCryptProtectKey, NCryptUnprotectKey,
+};
+pub use notify175::SslGeneratePreMasterKey;
+// @exports SslGeneratePreMasterKey
 // @exports SslEnumProtocolProviders SslOpenProvider SslFreeObject SslFreeBuffer
 // @exports SslEnumCipherSuites SslLookupCipherSuiteInfo SslGetCipherSuitePRFHashAlgorithm
 // @exports SslIncrementProviderReferenceCount SslDecrementProviderReferenceCount
 // @exports SslLookupCipherLengths SslEnumEccCurves SslGetProviderProperty
 // @exports SslCreateHandshakeHash SslHashHandshake SslComputeSessionHash
+// @exports SslCreateClientAuthHash SslComputeClientAuthHash SslComputeFinishedHash
+// @exports SslComputeEapKeyBlock SslExportKeyingMaterial SslCreateEphemeralKey SslOpenPrivateKey
+// @exports SslExportKey SslImportKey SslGetKeyProperty SslSignHash SslVerifySignature
+// @exports SslGenerateMasterKey SslImportMasterKey SslGenerateSessionKeys SslEncryptPacket SslDecryptPacket
 pub use ssl::{
+    SslCreateClientAuthHash, SslComputeClientAuthHash, SslComputeFinishedHash,
+    SslComputeEapKeyBlock, SslExportKeyingMaterial, SslCreateEphemeralKey, SslOpenPrivateKey,
+    SslExportKey, SslImportKey, SslGetKeyProperty, SslSignHash, SslVerifySignature,
+    SslGenerateMasterKey, SslImportMasterKey, SslGenerateSessionKeys, SslEncryptPacket, SslDecryptPacket,
     NCryptSslCipherLengths, NCryptSslCipherSuite, NCryptSslEccCurve, SslComputeSessionHash,
     SslCreateHandshakeHash, SslDecrementProviderReferenceCount, SslEnumCipherSuites,
     SslEnumEccCurves, SslEnumProtocolProviders, SslFreeBuffer, SslFreeObject,
@@ -27,6 +49,21 @@ pub use ssl::{
     SslOpenProvider,
 };
 pub(super) use ssl::{schannel_suite_names, MS_SCHANNEL_PROVIDER};
+
+mod protect;
+// @exports NCryptCreateProtectionDescriptor NCryptCloseProtectionDescriptor
+// @exports NCryptGetProtectionDescriptorInfo NCryptRegisterProtectionDescriptorName
+// @exports NCryptQueryProtectionDescriptorName NCryptProtectSecret NCryptUnprotectSecret
+// @exports NCryptStreamOpenToProtect NCryptStreamOpenToUnprotect
+// @exports NCryptStreamOpenToUnprotectEx NCryptStreamUpdate NCryptStreamClose
+pub use protect::{
+    NCryptAllocPara, NCryptCloseProtectionDescriptor, NCryptCreateProtectionDescriptor,
+    NCryptGetProtectionDescriptorInfo, NCryptProtectSecret, NCryptProtectStreamInfo,
+    NCryptProtectStreamInfoEx, NCryptQueryProtectionDescriptorName,
+    NCryptRegisterProtectionDescriptorName, NCryptStreamClose, NCryptStreamOpenToProtect,
+    NCryptStreamOpenToUnprotect, NCryptStreamOpenToUnprotectEx, NCryptStreamUpdate,
+    NCryptUnprotectSecret,
+};
 
 // Wine 12.0-rc2 dlls/ncrypt/ncrypt.spec and dlls/bcrypt/bcrypt.spec,
 // Wine project authors (LGPL-2.1-or-later). Both DLLs export these CNG
@@ -689,6 +726,7 @@ struct NcryptState {
     /// Active key enumeration states (also freed via `NCryptFreeBuffer`).
     enums: HashMap<usize, KeyEnumState>,
     ssl: ssl::ProtocolState,
+    protect: protect::ProtectState,
 }
 
 impl NcryptState {
@@ -700,6 +738,7 @@ impl NcryptState {
             buffers: HashSet::new(),
             enums: HashMap::new(),
             ssl: ssl::ProtocolState::default(),
+            protect: protect::ProtectState::default(),
         }
     }
 
@@ -1121,6 +1160,7 @@ unsafe fn persist_key_record(st: &mut NcryptState, key: &KeyObject) -> Result<()
         props: key.props.clone(),
     };
     st.persisted.insert((key.machine_key, name.to_ascii_lowercase()), rec);
+    retail50::notify_key_change(key.machine_key);
     Ok(())
 }
 
@@ -1726,7 +1766,9 @@ pub unsafe extern "win64" fn NCryptDeleteKey(h_key: usize, dw_flags: u32) -> SEC
         return NTE_INVALID_HANDLE;
     };
     if let Some(ref name) = k.key_name {
-        st.persisted.remove(&(k.machine_key, name.to_ascii_lowercase()));
+        if st.persisted.remove(&(k.machine_key, name.to_ascii_lowercase())).is_some() {
+            retail50::notify_key_change(k.machine_key);
+        }
     }
     st.provider_release(k.provider_handle);
     drop(st);

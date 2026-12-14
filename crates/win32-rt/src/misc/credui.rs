@@ -292,8 +292,13 @@ unsafe fn try_read_existing_cred(
     generic: bool,
     cur_user: &str,
 ) -> Option<(String, String)> {
+    // A redacted domain password is not an empty password. Only generic
+    // credentials can supply an application-readable password for this prompt.
+    if !generic {
+        return None;
+    }
     let w_target = crate::strings::to_wide_z(target);
-    let ty = if generic { CRED_TYPE_GENERIC } else { CRED_TYPE_DOMAIN_PASSWORD };
+    let ty = CRED_TYPE_GENERIC;
     let mut out_ptr: *mut c_void = std::ptr::null_mut();
     if advapi32::CredReadW(w_target.as_ptr(), ty, 0, &mut out_ptr) == FALSE || out_ptr.is_null() {
         return None;

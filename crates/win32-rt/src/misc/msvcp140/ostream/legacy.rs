@@ -290,6 +290,62 @@ pub(in crate::misc) unsafe extern "win64" fn wide_move<const V: u32, const SHORT
     this
 }
 
+// VC6 basic_ostream<D/G> implicitly exports a copy constructor (taking the
+// MSVC virtual-base hidden `most` parameter) and a copy assignment operator.
+pub(in crate::misc) unsafe extern "win64" fn copy60<const SHORT: bool>(
+    this: *mut u8,
+    rhs: *const u8,
+    most: i32,
+) -> *mut u8 {
+    if this.is_null() || rhs.is_null() {
+        return std::ptr::null_mut();
+    }
+    if std::ptr::eq(this, rhs) {
+        return this;
+    }
+    crt::ensure_vtables_registered();
+    let kind = if SHORT { Kind::Short } else { Kind::Char };
+    if most != 0 {
+        let src_base = base(rhs.cast_mut());
+        if src_base.is_null() {
+            return std::ptr::null_mut();
+        }
+        this.cast::<*const i32>()
+            .write_unaligned(vbtable(60, kind));
+        let dst_base = base(this);
+        if dst_base.is_null() || ios::basic_copy60(dst_base, src_base, SHORT).is_null() {
+            return std::ptr::null_mut();
+        }
+    }
+    let dst_base = base(this);
+    if !dst_base.is_null() {
+        dst_base
+            .cast::<*const Ptr>()
+            .write_unaligned(vtable(60, kind));
+    }
+    this
+}
+
+pub(in crate::misc) unsafe extern "win64" fn assign60<const SHORT: bool>(
+    this: *mut u8,
+    rhs: *const u8,
+) -> *mut u8 {
+    if this.is_null() {
+        return std::ptr::null_mut();
+    }
+    if rhs.is_null() || std::ptr::eq(this, rhs) {
+        return this;
+    }
+    let dst_base = base(this);
+    let src_base = base(rhs.cast_mut());
+    if !dst_base.is_null() && !src_base.is_null() {
+        if ios::basic_assign_inner60(dst_base, src_base, SHORT).is_null() {
+            return std::ptr::null_mut();
+        }
+    }
+    this
+}
+
 pub(in crate::misc) unsafe extern "win64" fn vbase_dtor<const V: u32>(this: *mut u8) {
     if !this.is_null() {
         let ios = this.add(offset(V));
@@ -1368,6 +1424,73 @@ mod tests {
                 assert!((1..=8).contains(&crt::read_field::<_, usize>(base(this), 8)));
                 vbase_dtor::<80>(this);
                 assert_eq!((stream[0], stream[105]), (0xad, 0xad));
+            }
+        }
+    }
+
+    #[test]
+    fn vc6_ostream_copy_ctor_and_assign_preserve_state_and_honor_most_derived() {
+        unsafe {
+            type CopyCtor = unsafe extern "win64" fn(*mut u8, *const u8, i32) -> *mut u8;
+            type Assign = unsafe extern "win64" fn(*mut u8, *const u8) -> *mut u8;
+            for (k, short) in [("D", false), ("G", true)] {
+                let ty = format!("?$basic_ostream@{k}U?$char_traits@{k}@std@@@std@@");
+                let copy_ctor: CopyCtor = transmute(lookup(60, &format!("??0{ty}QEAA@AEBV01@@Z")));
+                let copy_assign: Assign =
+                    transmute(lookup(60, &format!("??4{ty}QEAAAEAV01@AEBV01@@Z")));
+                let expected_vt = lookup(60, &format!("??_7{ty}6B@"));
+                assert!(copy_ctor(std::ptr::null_mut(), std::ptr::null(), 1).is_null());
+                assert!(copy_assign(std::ptr::null_mut(), std::ptr::null()).is_null());
+
+                let mut sb_mem = [0u8; 106];
+                let sb = if short {
+                    buf::short_ctor::<60>(sb_mem.as_mut_ptr().add(1).cast()).cast()
+                } else {
+                    buf::char_ctor::<60>(sb_mem.as_mut_ptr().add(1).cast())
+                };
+                let mut src_mem = [0xbau8; 106];
+                let mut dst_mem = [0xdcu8; 106];
+                let mut sub_mem = [0xefu8; 160];
+                let src = src_mem.as_mut_ptr().add(1);
+                let dst = dst_mem.as_mut_ptr().add(1);
+                let sub = sub_mem.as_mut_ptr().add(1);
+                construct_registered::<60>(src, sb, k);
+                ios::set_width(60, base(src), 19);
+                ios::set_precision::<60>(base(src), 4);
+                ios::basic_setstate_reraise(60, base(src), FAIL, 0);
+
+                assert_eq!(copy_ctor(dst, src, 1), dst);
+                assert_eq!(base(dst).cast::<u8>(), dst.add(8));
+                assert_eq!(crt::read_field::<_, *const ()>(base(dst), 0), expected_vt);
+                assert_eq!(ios::width(60, base(dst)), 19);
+                assert_eq!(ios::precision(60, base(dst)), 4);
+                assert_eq!(ios::rdstate(60, base(dst)), FAIL);
+                assert_eq!(crt::ios_rdbuf_get(base(dst)), sb);
+
+                let custom_vb = [0i32, 48];
+                crt::write_field(sub, 0, custom_vb.as_ptr());
+                let sub_ios = sub.add(48).cast::<BasicIos>();
+                let kind = if short { Kind::Short } else { Kind::Char };
+                ios::basic_ctor(60, sub_ios, kind);
+                ios::set_width(60, sub_ios, 55);
+                assert_eq!(copy_ctor(sub, src, 0), sub);
+                assert_eq!(base(sub), sub_ios);
+                assert_eq!(ios::width(60, sub_ios), 55);
+                assert_eq!(crt::read_field::<_, *const ()>(sub_ios, 0), expected_vt);
+
+                assert_eq!(copy_assign(sub, std::ptr::null()), sub);
+                assert_eq!(copy_assign(sub, sub), sub);
+                assert_eq!(copy_assign(sub, src), sub);
+                assert_eq!(ios::width(60, sub_ios), 19);
+                assert_eq!(ios::precision(60, sub_ios), 4);
+                assert_eq!(ios::rdstate(60, sub_ios), FAIL);
+
+                vbase_dtor::<60>(src);
+                vbase_dtor::<60>(dst);
+                ios::base_dtor(60, sub_ios);
+                buf::dtor::<60>(sb);
+                assert_eq!((src_mem[0], src_mem[105]), (0xba, 0xba));
+                assert_eq!((dst_mem[0], dst_mem[105]), (0xdc, 0xdc));
             }
         }
     }

@@ -75,9 +75,8 @@ pub unsafe extern "win64" fn GdiEntry13() -> u32 {
 }
 
 pub unsafe extern "win64" fn EnableEUDC(enable: BOOL) -> BOOL {
-    log::debug!("EnableEUDC({enable}): no session EUDC font overlay is registered");
-    crate::teb::set_last_error(err::ERROR_NOT_SUPPORTED);
-    FALSE
+    let _ = font_extensions::set_eudc_enabled(enable != FALSE);
+    TRUE
 }
 
 pub unsafe extern "win64" fn GdiInitializeLanguagePack(flags: u32) -> u32 {

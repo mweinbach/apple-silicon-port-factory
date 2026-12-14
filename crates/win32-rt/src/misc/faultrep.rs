@@ -8,10 +8,17 @@
 //! record and honestly returns `frrvErrNoDW` (4) per `errorrep.h`.
 
 use crate::advapi32::{RegCloseKey, RegCreateKeyExW, RegSetValueExW};
+use crate::kernel32::file::{CreateFileW, DeleteFileW};
+use crate::kernel32::memory::read_terminated_text;
+use crate::kernel32::process::{GetCurrentProcess, GetCurrentProcessId};
+use crate::kernel32::threads::CloseHandle;
+use crate::misc::dbghelp::MiniDumpWriteDump;
 use crate::strings::{from_ansi, from_wide, to_wide_z};
-use crate::teb::set_last_error;
-use crate::types::err::{ERROR_INVALID_PARAMETER, ERROR_SUCCESS};
-use crate::types::{BOOL, FALSE, HANDLE, LPCSTR, LPCWSTR, TRUE};
+use crate::teb::{last_error, set_last_error};
+use crate::types::err::{
+    ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, ERROR_SUCCESS,
+};
+use crate::types::{BOOL, DWORD, FALSE, HANDLE, INVALID_HANDLE_VALUE, LPCSTR, LPCWSTR, TRUE};
 use std::ffi::c_void;
 use std::ptr::null_mut;
 
@@ -86,6 +93,84 @@ pub unsafe extern "win64" fn ReportFault(pep: *const c_void, dw_opt: u32) -> u32
     FRRV_ERR_NO_DW
 }
 
+// Legacy Windows XP / Server 2003 `faultrep.dll` minidump wrapper:
+// `BOOL WINAPI CreateMinidumpW(DWORD dwProcessId, LPCWSTR lpFileName, struct tagSMDumpOptions *pDumpOptions)`
+// (`CreateMinidumpW@12`; public research by Osanda Malith Jayathissa).
+// Writes a real Windows `MDMP` dump for the current guest process via `dbghelp!MiniDumpWriteDump`.
+// Non-NULL `pDumpOptions` is rejected with `ERROR_NOT_SUPPORTED` because `tagSMDumpOptions` layout
+// is undocumented, and foreign PIDs are rejected with `ERROR_ACCESS_DENIED` to prevent host exposure.
+pub unsafe extern "win64" fn CreateMinidumpW(
+    dw_process_id: DWORD,
+    lp_file_name: LPCWSTR,
+    p_dump_options: *const c_void,
+) -> BOOL {
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const CREATE_ALWAYS: u32 = 2;
+    const FILE_ATTRIBUTE_NORMAL: u32 = 0x0000_0080;
+    const MAX_PATH_UNITS: usize = 32_768;
+
+    if lp_file_name.is_null() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    let path = match read_terminated_text(lp_file_name as usize, true, MAX_PATH_UNITS) {
+        Ok(s) => s,
+        Err(e) => {
+            set_last_error(e);
+            return FALSE;
+        }
+    };
+    if path.is_empty() || crate::path::device_name(&path).is_some() {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if !p_dump_options.is_null() {
+        set_last_error(ERROR_NOT_SUPPORTED);
+        return FALSE;
+    }
+    if dw_process_id == 0 {
+        set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if dw_process_id != GetCurrentProcessId() {
+        set_last_error(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
+
+    let wide_path = to_wide_z(&path);
+    let h_file = CreateFileW(
+        wide_path.as_ptr(),
+        GENERIC_WRITE,
+        0,
+        null_mut(),
+        CREATE_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        null_mut(),
+    );
+    if h_file == INVALID_HANDLE_VALUE {
+        return FALSE;
+    }
+
+    // `dbghelp::MiniDumpWriteDump` supports `MiniDumpNormal` (0) and `MiniDumpFilterModulePaths`.
+    let ok = MiniDumpWriteDump(
+        GetCurrentProcess(),
+        dw_process_id,
+        h_file,
+        0,
+        std::ptr::null(),
+        std::ptr::null(),
+        std::ptr::null(),
+    );
+    let err = if ok == FALSE { last_error() } else { ERROR_SUCCESS };
+    CloseHandle(h_file);
+    if ok == FALSE {
+        let _ = DeleteFileW(wide_path.as_ptr());
+        set_last_error(err);
+        return FALSE;
+    }
+    TRUE
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -93,7 +178,6 @@ mod tests {
     #[test]
     fn exclusions_validate_and_share_the_legacy_registry_value() {
         use crate::advapi32::{RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW};
-        use crate::teb::last_error;
 
         unsafe {
             for symbol in ["AddERExcludedApplicationA", "AddERExcludedApplicationW"] {
@@ -145,6 +229,54 @@ mod tests {
             let ep = [&rec_code as *const u32 as *const c_void, std::ptr::null()];
             assert_eq!(ReportFault(ep.as_ptr().cast(), 0), FRRV_ERR_NO_DW);
             assert!(crate::lookup("faultrep.dll", "ReportFault").is_some());
+        }
+    }
+
+    #[test]
+    fn create_minidump_writes_mdmp_and_validates_inputs() {
+        unsafe {
+            assert!(!crate::is_wine_stub(crate::lookup("faultrep.dll", "CreateMinidumpW").unwrap()));
+
+            let pid = GetCurrentProcessId();
+            let mount = crate::path::tests::temp_mount("Q:\\");
+
+            // Invalid/unsupported inputs
+            assert_eq!(CreateMinidumpW(pid, std::ptr::null(), std::ptr::null()), FALSE);
+            assert_eq!(last_error(), ERROR_INVALID_PARAMETER);
+            assert_eq!(CreateMinidumpW(pid, to_wide_z("CON").as_ptr(), std::ptr::null()), FALSE);
+            assert_eq!(last_error(), ERROR_INVALID_PARAMETER);
+
+            let path = to_wide_z(r"Q:\dump_w.dmp");
+            let dummy_opts = [0u8; 16];
+            assert_eq!(
+                CreateMinidumpW(pid, path.as_ptr(), dummy_opts.as_ptr().cast()),
+                FALSE
+            );
+            assert_eq!(last_error(), ERROR_NOT_SUPPORTED);
+
+            assert_eq!(CreateMinidumpW(0, path.as_ptr(), std::ptr::null()), FALSE);
+            assert_eq!(last_error(), ERROR_INVALID_PARAMETER);
+
+            assert_eq!(
+                CreateMinidumpW(pid.wrapping_add(1), path.as_ptr(), std::ptr::null()),
+                FALSE
+            );
+            assert_eq!(last_error(), ERROR_ACCESS_DENIED);
+
+            // Positive Wide dump with 1-byte misaligned UTF-16 guest path
+            let mut raw_w = vec![0xAAu8];
+            for ch in path {
+                raw_w.extend_from_slice(&ch.to_le_bytes());
+            }
+            assert_eq!(
+                CreateMinidumpW(pid, raw_w.as_ptr().add(1).cast(), std::ptr::null()),
+                TRUE
+            );
+            let data_w = std::fs::read(mount.root.join("dump_w.dmp")).unwrap();
+            assert!(data_w.len() >= 32);
+            assert_eq!(&data_w[0..4], b"MDMP");
+            assert_eq!(u16::from_le_bytes([data_w[4], data_w[5]]), 0xA793);
+
         }
     }
 }

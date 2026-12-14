@@ -306,25 +306,6 @@ unsafe fn privilege(
     audit_right()
 }
 
-pub unsafe extern "win64" fn AuditQuerySystemPolicy(
-    guids: *const u8,
-    count: u32,
-    policy: *mut *mut u8,
-) -> u8 {
-    let result = (|| {
-        if count == 0 || count > u32::MAX / 36 {
-            return Err(ERROR_INVALID_PARAMETER);
-        }
-        io::output(policy)?;
-        io::check(guids as usize, count as usize * 16, false)?;
-        // Querying the audit-policy security object requires either an
-        // AUDIT_QUERY_SYSTEM_POLICY grant or SeSecurityPrivilege. The
-        // standalone guest has neither and must not invent audit settings.
-        Err(ERROR_ACCESS_DENIED)
-    })();
-    io::boolean(result) as u8
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -401,12 +382,6 @@ mod tests {
             assert_eq!(crate::teb::last_error(), ERROR_PRIVILEGE_NOT_HELD);
             assert_eq!(RevertToSelf(), 1);
             assert_eq!((granted, allowed, close), (0xa5a5, 2, 3));
-            let mut policy = 0x1234usize as *mut u8;
-            assert_eq!(AuditQuerySystemPolicy(null(), 0, &mut policy), 0);
-            assert_eq!(crate::teb::last_error(), ERROR_INVALID_PARAMETER);
-            assert_eq!(AuditQuerySystemPolicy([0; 16].as_ptr(), 1, &mut policy), 0);
-            assert_eq!(crate::teb::last_error(), ERROR_ACCESS_DENIED);
-            assert_eq!(policy as usize, 0x1234);
 
             // Close, delete, object-privilege and privileged-service alarms all require
             // SeAuditPrivilege on the calling process token.

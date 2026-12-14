@@ -23,6 +23,7 @@ use std::sync::Mutex;
 #[path = "privacy.rs"]
 mod privacy;
 pub use privacy::{PrivacyGetZonePreferenceW, PrivacySetZonePreferenceW};
+pub(super) use privacy::find_p3p_policy_symbol;
 
 #[path = "cookies_file.rs"]
 mod file;

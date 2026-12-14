@@ -22,7 +22,19 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
+mod retail;
+mod pen175;
+
+#[rustfmt::skip]
 pub static EXTRA_EXPORTS: &[crate::Export] = &[
+    crate::Export { name: "DefaultInputHandler", ptr: crate::Ptr(pen175::DefaultInputHandler as *const ()) },
+    crate::Export { name: "#2506", ptr: crate::Ptr(pen175::ConfigureDownlevelInput as *const ()) },
+    crate::Export { name: "#2500", ptr: crate::Ptr(retail::GetInertiaEndInteractionContext as *const ()) },
+    crate::Export { name: "#2501", ptr: crate::Ptr(retail::ProcessInertiaWithTimeInteractionContext as *const ()) },
+    crate::Export { name: "#2503", ptr: crate::Ptr(retail::TransformOutputInteractionContext as *const ()) },
+    crate::Export { name: "#2504", ptr: crate::Ptr(retail::SetInertiaInitialTimeInteractionContext as *const ()) },
+    crate::Export { name: "#2505", ptr: crate::Ptr(retail::OutputPredictionInteractionContext as *const ()) },
+
     crate::Export {
         name: "SetTapParameterInteractionContext",
         ptr: crate::Ptr(crate::bridge_entry!(set_tap_parameter_impl)),
@@ -49,7 +61,16 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
     },
 ];
 
-pub static ORDINALS: &[(u16, &str)] = &[(2502, "NINPUT_2502")];
+pub static ORDINALS: &[(u16, &str)] = &[
+    (1, "DefaultInputHandler"),
+    (2500, "#2500"),
+    (2501, "#2501"),
+    (2502, "NINPUT_2502"),
+    (2503, "#2503"),
+    (2504, "#2504"),
+    (2505, "#2505"),
+    (2506, "#2506"),
+];
 
 // ---------------------------------------------------------------------------
 // Constants & Win64 ABI Structures (<interactioncontext.h>, <winuser.h>)
@@ -299,7 +320,7 @@ unsafe fn dispatch_outputs(handle: usize, outputs: &[INTERACTION_CONTEXT_OUTPUT2
             let Some(ctx) = map.get(&handle) else { return };
             ctx.callback
         };
-        if callback.function == 0 {
+        if !crate::kernel32::threadpool::valid_callback(callback.function) {
             return;
         }
         let v1;
@@ -316,6 +337,7 @@ unsafe fn dispatch_outputs(handle: usize, outputs: &[INTERACTION_CONTEXT_OUTPUT2
             };
             &v1 as *const INTERACTION_CONTEXT_OUTPUT as u64
         };
+        let _guard = retail::CallbackGuard::enter(handle);
         crate::call_guest8(callback.function, callback.data as u64, address, 0, 0, 0, 0, 0, 0);
     }
 }
@@ -1013,19 +1035,31 @@ pub unsafe fn SetPivotInteractionContext(handle: usize, x: f32, y: f32, radius: 
     set_pivot_impl(handle, x, y, radius)
 }
 
-/// Undocumented export at ordinal 2502 (matches Wine 11.23 `ninput` conformance tests).
-pub unsafe extern "win64" fn NINPUT_2502(
-    handle: usize,
-    _p1: *mut c_void,
-    _p2: *mut c_void,
-) -> HRESULT {
-    if handle == 0 {
-        return E_HANDLE;
+/// StopWithTimeInteractionContext, x64 ninput 26100 RVA 0x322f0.
+pub unsafe extern "win64" fn NINPUT_2502(handle: usize, timestamp_us: u64) -> HRESULT {
+    let mut outputs = Vec::new();
+    {
+        let mut map = contexts().lock().unwrap_or_else(|e| e.into_inner());
+        let Some(ctx) = map.get_mut(&handle) else { return E_HANDLE };
+        if retail::is_in_callback(handle) {
+            return retail::E_INTERACTION_CONTEXT_REENTRANT_CALL;
+        }
+        // Stop and discard buffered input before any callback can start a
+        // new gesture. Include the final elapsed displacement exactly once.
+        match ctx.gesture.tick_guest((timestamp_us / 1000) as u32) {
+            Ok(Some(mut out)) => {
+                if out.interaction_flags & INTERACTION_FLAG_END == 0 {
+                    out.interaction_flags |= INTERACTION_FLAG_END | INTERACTION_FLAG_CANCEL;
+                }
+                outputs.push(out);
+                ctx.gesture = Gesture::default();
+            }
+            Ok(None) => ctx.gesture.cancel(&mut outputs),
+            Err(()) => return retail::E_INTERACTION_CONTEXT_OUT_OF_ORDER_TIMESTAMP,
+        }
+        ctx.buffered_packets.clear();
     }
-    let map = contexts().lock().unwrap_or_else(|e| e.into_inner());
-    if !map.contains_key(&handle) {
-        return E_HANDLE;
-    }
+    dispatch_outputs(handle, &outputs);
     S_OK
 }
 
@@ -1395,8 +1429,8 @@ mod tests {
             assert_eq!(SetPropertyInteractionContext(0, INTERACTION_CONTEXT_PROPERTY_FILTER_POINTERS, 0), E_HANDLE);
 
             // Ordinal 2502.
-            assert_eq!(NINPUT_2502(0, std::ptr::null_mut(), std::ptr::null_mut()), E_HANDLE);
-            assert_eq!(NINPUT_2502(ctx, std::ptr::null_mut(), std::ptr::null_mut()), S_OK);
+            assert_eq!(NINPUT_2502(0, 0), E_HANDLE);
+            assert_eq!(NINPUT_2502(ctx, 0), S_OK);
 
             assert_eq!(DestroyInteractionContext(ctx), S_OK);
             // Double destroy returns E_HANDLE.

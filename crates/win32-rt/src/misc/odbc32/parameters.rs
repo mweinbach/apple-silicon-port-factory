@@ -557,6 +557,7 @@ pub unsafe extern "win64" fn SQLDescribeParam(
     decimal_digits: *mut SQLSMALLINT,
     nullable: *mut SQLSMALLINT,
 ) -> SQLRETURN {
+    let _hlock = odbc157::lock_handle_guard(hstmt, SQL_HANDLE_STMT);
     let mut state = odbc_state().lock().unwrap_or_else(|e| e.into_inner());
     let (stmt, db, _, _) = match connected_statement(&mut state, hstmt) {
         Ok(parts) => parts,

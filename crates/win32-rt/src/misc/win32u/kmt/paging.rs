@@ -44,13 +44,13 @@ pub unsafe extern "win64" fn NtGdiDdDDIDestroyPagingQueue(p: *const u8) -> NTSTA
 }
 
 impl Registry {
-    fn paging_device(&self, token: u32) -> Result<(u32, u32)> {
+    pub(in crate::misc::win32u) fn paging_device(&self, token: u32) -> Result<(u32, u32)> {
         let q = self.paging.get(&token).ok_or(INVALID)?;
         self.device(q.device)?;
         Ok((q.device, q.fence))
     }
 
-    fn complete_paging(&mut self, fence: u32) -> u64 {
+    pub(in crate::misc::win32u) fn complete_paging(&mut self, fence: u32) -> u64 {
         // The fence is retired alongside the queue, under this same lock.
         let done = &self.sync.local[&fence].object.value;
         let next = done.load(Ordering::Acquire).saturating_add(1);
@@ -195,13 +195,24 @@ unsafe fn offer(p: *mut u8, op: Operation) -> Result {
         }
     }
     for (i, token) in tokens.into_iter().enumerate() {
-        table.allocations.get_mut(&token).ok_or(INVALID)?.offered = offering;
+        let local = table.allocations.get_mut(&token).ok_or(INVALID)?;
+        let was_discarded = if offering {
+            local.discarded = false;
+            false
+        } else {
+            let d = local.discarded;
+            local.discarded = false;
+            d
+        };
+        local.offered = offering;
         if !discarded.is_null() {
-            // D3DDDI_RECLAIM_RESULT_OK and BOOL FALSE are both zero.
-            // The guest retains the mapping, so its contents survive.
-            discarded.add(i).write_unaligned(0);
+            // D3DDDI_RECLAIM_RESULT_OK (0) / BOOL FALSE (0), or
+            // D3DDDI_RECLAIM_RESULT_DISCARDED (1) / BOOL TRUE (1) when
+            // NtGdiDdDDITrimProcessCommitment trimmed the offered allocation.
+            discarded.add(i).write_unaligned(u32::from(was_discarded));
         }
     }
+    table.offer_uniqueness = table.offer_uniqueness.wrapping_add(1);
     if op == Operation::Reclaim2 {
         write(p, 32, table.complete_paging(fence));
     }
@@ -216,4 +227,27 @@ pub unsafe extern "win64" fn NtGdiDdDDIReclaimAllocations(p: *const u8) -> NTSTA
 }
 pub unsafe extern "win64" fn NtGdiDdDDIReclaimAllocations2(p: *mut u8) -> NTSTATUS {
     status(offer(p, Operation::Reclaim2))
+}
+
+unsafe fn query_process_offer_info(p: *mut u8) -> Result {
+    // D3DKMT_QUERYPROCESSOFFERINFO (x64): cbSize(0), pad(4), hProcess(8),
+    // DecommitUniqueness(16), DecommittableBytes(24).
+    packet(p, 32, true)?;
+    if read::<u32>(p, 0) != 32 {
+        return Err(INVALID);
+    }
+    current_process(read(p, 8))?;
+    let table = registry();
+    let decommittable = table
+        .allocations
+        .values()
+        .filter(|a| a.offered && !a.discarded)
+        .fold(0u64, |acc, a| acc.saturating_add(a.byte_len() as u64));
+    write(p, 16, table.offer_uniqueness);
+    write(p, 24, decommittable);
+    Ok(())
+}
+
+pub unsafe extern "win64" fn NtGdiDdDDIQueryProcessOfferInfo(p: *mut u8) -> NTSTATUS {
+    status(query_process_offer_info(p))
 }

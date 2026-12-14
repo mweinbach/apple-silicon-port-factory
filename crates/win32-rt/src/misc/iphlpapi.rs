@@ -24,37 +24,102 @@ mod icmp;
 mod netio;
 mod params;
 mod pf;
+mod pf207;
+mod retail;
+mod stack75;
+mod set94;
+pub use set94::*;
+// @exports SetIfEntryToStack SetIpForwardEntryToStack SetIpNetEntryToStack
+// @exports SetIpRouteEntryToStack SetIpStatsToStack SetTcpEntryToStack
+pub use stack75::*;
+// @exports AllocateAndGetArpEntTableFromStack FlushIpNetTableFromStack GetBestInterfaceFromStack
+// @exports GetBestRouteFromStack GetIcmpStatsFromStack GetIfEntryFromStack GetIfTableFromStack
+// @exports GetIpAddrTableFromStack GetIpForwardTableFromStack GetIpNetTableFromStack
+// @exports GetIpStatsFromStack GetTcpStatsFromStack GetTcpTableFromStack GetUdpStatsFromStack
+// @exports GetUdpTableFromStack IsLocalAddress NhpGetInterfaceIndexFromStack
+pub use retail::*;
+// @exports InternalGetIfTable InternalGetIpAddrTable InternalGetIpForwardTable
+// @exports InternalGetIpNetTable InternalGetTcpTable InternalGetUdpTable
 mod stats;
 pub(super) mod tables;
 mod transport;
 
-// @exports GetPerTcpConnectionEStats GetPerTcp6ConnectionEStats SetPerTcpConnectionEStats SetPerTcp6ConnectionEStats SetTcpEntry
+// @exports GetPerTcpConnectionEStats GetPerTcp6ConnectionEStats SetPerTcpConnectionEStats SetPerTcp6ConnectionEStats SetTcpEntry InternalSetTcpEntry
 pub use estats::{
-    GetPerTcp6ConnectionEStats, GetPerTcpConnectionEStats, SetPerTcp6ConnectionEStats,
-    SetPerTcpConnectionEStats, SetTcpEntry,
+    GetPerTcp6ConnectionEStats, GetPerTcpConnectionEStats, InternalSetTcpEntry,
+    SetPerTcp6ConnectionEStats, SetPerTcpConnectionEStats, SetTcpEntry,
 };
 
 // @exports CreateIpForwardEntry SetIpForwardEntry DeleteIpForwardEntry
+// @exports InternalCreateIpForwardEntry InternalSetIpForwardEntry InternalDeleteIpForwardEntry
 // @exports CreateIpNetEntry SetIpNetEntry DeleteIpNetEntry FlushIpNetTable SendARP
+// @exports InternalCreateIpNetEntry InternalSetIpNetEntry InternalDeleteIpNetEntry
 pub use tables::{
     CreateIpForwardEntry, CreateIpNetEntry, DeleteIpForwardEntry, DeleteIpNetEntry,
-    FlushIpNetTable, SendARP, SetIpForwardEntry, SetIpNetEntry,
+    FlushIpNetTable, InternalCreateIpForwardEntry, InternalCreateIpNetEntry,
+    InternalDeleteIpForwardEntry, InternalDeleteIpNetEntry, InternalSetIpForwardEntry,
+    InternalSetIpNetEntry, SendARP, SetIpForwardEntry, SetIpNetEntry,
 };
 
 // @exports IcmpSendEcho IcmpSendEcho2 IcmpSendEcho2Ex Icmp6SendEcho2 GetRTTAndHopCount
 pub use echo::{GetRTTAndHopCount, Icmp6SendEcho2, IcmpSendEcho, IcmpSendEcho2, IcmpSendEcho2Ex};
 // @exports do_echo_rep do_echo_req register_icmp
 pub use icmp::{do_echo_rep, do_echo_req, register_icmp};
-// @exports AddIPAddress DeleteIPAddress SetIfEntry SetCurrentThreadCompartmentId SetIpTTL SetIpStatistics
+// @exports AddIPAddress DeleteIPAddress SetIfEntry InternalSetIfEntry SetCurrentThreadCompartmentId SetIpTTL SetIpStatistics SetIpStatisticsEx InternalSetIpStats SetAdapterIpAddress
 // @exports GetUniDirectionalAdapterInfo IpRenewAddress IpReleaseAddress EnableRouter UnenableRouter
 // @exports CreateProxyArpEntry DeleteProxyArpEntry
 pub use admin::{
     AddIPAddress, CreateProxyArpEntry, DeleteIPAddress, DeleteProxyArpEntry, EnableRouter,
-    GetUniDirectionalAdapterInfo, IpReleaseAddress, IpRenewAddress, SetCurrentThreadCompartmentId,
-    SetIfEntry, SetIpStatistics, SetIpTTL, UnenableRouter,
+    GetUniDirectionalAdapterInfo, InternalSetIfEntry, InternalSetIpStats, IpReleaseAddress,
+    IpRenewAddress, SetAdapterIpAddress, SetCurrentThreadCompartmentId, SetIfEntry,
+    SetIpStatistics, SetIpStatisticsEx, SetIpTTL, UnenableRouter,
 };
 
 pub static EXTRA_EXPORTS: &[crate::Export] = &[
+    crate::Export {
+        name: "_PfAddFiltersToInterface@24",
+        ptr: crate::Ptr(pf207::PfAddFiltersToInterface as *const ()),
+    },
+    crate::Export {
+        name: "_PfAddGlobalFilterToInterface@8",
+        ptr: crate::Ptr(pf207::PfAddGlobalFilterToInterface as *const ()),
+    },
+    crate::Export {
+        name: "_PfDeleteLog@0",
+        ptr: crate::Ptr(pf207::PfDeleteLog as *const ()),
+    },
+    crate::Export {
+        name: "_PfGetInterfaceStatistics@16",
+        ptr: crate::Ptr(pf207::PfGetInterfaceStatistics as *const ()),
+    },
+    crate::Export {
+        name: "_PfMakeLog@4",
+        ptr: crate::Ptr(pf207::PfMakeLog as *const ()),
+    },
+    crate::Export {
+        name: "_PfRebindFilters@8",
+        ptr: crate::Ptr(pf207::PfRebindFilters as *const ()),
+    },
+    crate::Export {
+        name: "_PfRemoveFilterHandles@12",
+        ptr: crate::Ptr(pf207::PfRemoveFilterHandles as *const ()),
+    },
+    crate::Export {
+        name: "_PfRemoveFiltersFromInterface@20",
+        ptr: crate::Ptr(pf207::PfRemoveFiltersFromInterface as *const ()),
+    },
+    crate::Export {
+        name: "_PfRemoveGlobalFilterFromInterface@8",
+        ptr: crate::Ptr(pf207::PfRemoveGlobalFilterFromInterface as *const ()),
+    },
+    crate::Export {
+        name: "_PfSetLogBuffer@28",
+        ptr: crate::Ptr(pf207::PfSetLogBuffer as *const ()),
+    },
+    crate::Export {
+        name: "_PfTestPacket@20",
+        ptr: crate::Ptr(pf207::PfTestPacket as *const ()),
+    },
     crate::Export {
         name: "_PfBindInterfaceToIPAddress@12",
         ptr: crate::Ptr(pf::PfBindInterfaceToIPAddress as *const ()),
@@ -745,6 +810,76 @@ pub unsafe extern "win64" fn ConvertInterfaceLuidToGuid(luid: *const u64, guid: 
             guid.write_unaligned(crate::com::Guid::ZERO.to_win_guid());
             return error;
         }
+    };
+    guid.write_unaligned(iface.guid());
+    ERROR_SUCCESS
+}
+
+// lib32/iphlpapi.def: NhGetInterfaceNameFromGuid@20; ReactOS iphlpapi_main.c.
+// `out_buf_len` is measured in bytes including the NUL terminator.
+pub unsafe extern "win64" fn NhGetInterfaceNameFromGuid(
+    guid: *const GUID,
+    name: *mut u16,
+    out_buf_len: *mut u32,
+    _cache: u32,
+    _refresh: u32,
+) -> u32 {
+    use crate::misc::mswsock::storage::{readable, writable};
+    if readable(guid, 1).is_err() || writable(out_buf_len, 1).is_err() {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let id = guid.read_unaligned();
+    let iface = match find_interface(|iface| iface.guid() == id, err::ERROR_NOT_FOUND) {
+        Ok(iface) => iface,
+        Err(error) => {
+            if error == err::ERROR_NOT_FOUND {
+                crate::teb::set_last_error(err::ERROR_PATH_NOT_FOUND);
+            }
+            return error;
+        }
+    };
+    let units = iface.name.encode_utf16().count();
+    let needed_bytes = (units + 1) * std::mem::size_of::<u16>();
+    let cap_bytes = out_buf_len.read_unaligned() as usize;
+    if name.is_null() || cap_bytes < needed_bytes {
+        out_buf_len.write_unaligned(needed_bytes as u32);
+        return ERROR_INSUFFICIENT_BUFFER;
+    }
+    let name_start = name as usize;
+    let len_start = out_buf_len as usize;
+    if name_start < len_start.saturating_add(4)
+        && len_start < name_start.saturating_add(needed_bytes)
+    {
+        return ERROR_INVALID_PARAMETER;
+    }
+    if writable(name.cast::<u8>(), needed_bytes).is_err() {
+        return ERROR_INVALID_PARAMETER;
+    }
+    write_wide_z(name, units + 1, &iface.name);
+    out_buf_len.write_unaligned(needed_bytes as u32);
+    ERROR_SUCCESS
+}
+
+// lib32/iphlpapi.def: NhGetGuidFromInterfaceName@16; ReactOS iphlpapi_main.c.
+pub unsafe extern "win64" fn NhGetGuidFromInterfaceName(
+    name: *const u16,
+    guid: *mut GUID,
+    _cache: u32,
+    _refresh: u32,
+) -> u32 {
+    use crate::misc::mswsock::storage::writable;
+    if name.is_null() || writable(guid, 1).is_err() {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let Some(text) = wide_input(name, IF_MAX_STRING_SIZE + 1).filter(|s| !s.is_empty()) else {
+        return ERROR_INVALID_PARAMETER;
+    };
+    let iface = match find_interface(
+        |iface| iface.name.eq_ignore_ascii_case(&text),
+        err::ERROR_FILE_NOT_FOUND,
+    ) {
+        Ok(iface) => iface,
+        Err(error) => return error,
     };
     guid.write_unaligned(iface.guid());
     ERROR_SUCCESS
@@ -1601,6 +1736,62 @@ pub unsafe extern "win64" fn AllocateAndGetIfTableFromStack(
     allocate_legacy_table(table, order, heap, flags, GetIfTable)
 }
 
+// iphlpapi.h, iptypes.h: unlike MIB tables, IP_INTERFACE_NAME_INFO_W2KSP1
+// has a separate count and one row per IPv4 interface, not per address.
+#[repr(C)]
+struct InterfaceNameInfo {
+    index: u32,
+    media_type: u32,
+    connection: u8,
+    access: u8,
+    reserved: [u8; 2],
+    device_guid: GUID,
+    interface_guid: GUID,
+}
+const _: () = assert!(size_of::<InterfaceNameInfo>() == 44);
+
+pub unsafe extern "win64" fn NhpAllocateAndGetInterfaceInfoFromStack(
+    table: *mut *mut u8, count: *mut u32, order: BOOL, heap: HANDLE, flags: u32,
+) -> u32 {
+    if table.is_null() || count.is_null() || heap.is_null() {
+        return ERROR_INVALID_PARAMETER;
+    }
+    table.write_unaligned(std::ptr::null_mut());
+    count.write_unaligned(0);
+    let mut interfaces = match try_enumerate_host_interfaces() {
+        Ok(interfaces) => interfaces,
+        Err(error) => return error,
+    };
+    interfaces.retain(|iface| !iface.ipv4.is_empty());
+    if interfaces.is_empty() {
+        return ERROR_NO_DATA;
+    }
+    if order != FALSE {
+        interfaces.sort_unstable_by_key(|iface| iface.index);
+    }
+    let Some(bytes) = table_bytes(interfaces.len(), size_of::<InterfaceNameInfo>(), 0) else {
+        return err::ERROR_NOT_ENOUGH_MEMORY;
+    };
+    let rows = crate::kernel32::memory::HeapAlloc(heap, flags, bytes).cast::<InterfaceNameInfo>();
+    if rows.is_null() {
+        return err::ERROR_NOT_ENOUGH_MEMORY;
+    }
+    for (i, iface) in interfaces.iter().enumerate() {
+        rows.add(i).write_unaligned(InterfaceNameInfo {
+            index: iface.index,
+            media_type: iface.if_type,
+            connection: 1, // NET_IF_CONNECTION_DEDICATED, as in write_if_row2
+            access: iface.media().2 as u8,
+            reserved: [0; 2],
+            device_guid: crate::com::Guid::ZERO.to_win_guid(),
+            interface_guid: iface.guid(),
+        });
+    }
+    table.write_unaligned(rows.cast());
+    count.write_unaligned(interfaces.len() as u32);
+    ERROR_SUCCESS
+}
+
 pub unsafe extern "win64" fn AllocateAndGetIpAddrTableFromStack(
     table: *mut *mut u8, order: BOOL, heap: HANDLE, flags: u32,
 ) -> u32 {
@@ -1796,6 +1987,18 @@ pub unsafe extern "win64" fn InitializeUnicastIpAddressEntry(row: *mut u8) {
     netio::init_unicast(row);
 }
 
+pub unsafe extern "win64" fn CreateUnicastIpAddressEntry(row: *const u8) -> u32 {
+    netio::create_unicast_entry(row)
+}
+
+pub unsafe extern "win64" fn SetUnicastIpAddressEntry(row: *const u8) -> u32 {
+    netio::set_unicast_entry(row)
+}
+
+pub unsafe extern "win64" fn DeleteUnicastIpAddressEntry(row: *const u8) -> u32 {
+    netio::delete_unicast_entry(row)
+}
+
 pub unsafe extern "win64" fn GetIpInterfaceTable(family: u16, out: *mut *mut u8) -> u32 {
     netio::interface_table(family, out)
 }
@@ -1808,6 +2011,10 @@ pub unsafe extern "win64" fn InitializeIpInterfaceEntry(row: *mut u8) {
     netio::init_interface(row);
 }
 
+pub unsafe extern "win64" fn SetIpInterfaceEntry(row: *const u8) -> u32 {
+    netio::set_interface_entry(row)
+}
+
 pub unsafe extern "win64" fn GetIpForwardTable2(family: u16, out: *mut *mut u8) -> u32 {
     netio::route_table(family, out)
 }
@@ -1818,6 +2025,38 @@ pub unsafe extern "win64" fn GetIpForwardEntry2(row: *mut u8) -> u32 {
 
 pub unsafe extern "win64" fn InitializeIpForwardEntry(row: *mut u8) {
     netio::init_route(row);
+}
+
+pub unsafe extern "win64" fn CreateIpForwardEntry2(row: *const u8) -> u32 {
+    netio::create_route_entry2(row)
+}
+
+pub unsafe extern "win64" fn SetIpForwardEntry2(row: *const u8) -> u32 {
+    netio::set_route_entry2(row)
+}
+
+pub unsafe extern "win64" fn DeleteIpForwardEntry2(row: *const u8) -> u32 {
+    netio::delete_route_entry2(row)
+}
+
+pub unsafe extern "win64" fn GetIpNetEntry2(row: *mut u8) -> u32 {
+    netio::neighbour_entry2(row)
+}
+
+pub unsafe extern "win64" fn CreateIpNetEntry2(row: *const u8) -> u32 {
+    netio::create_neighbour_entry2(row)
+}
+
+pub unsafe extern "win64" fn SetIpNetEntry2(row: *const u8) -> u32 {
+    netio::set_neighbour_entry2(row)
+}
+
+pub unsafe extern "win64" fn DeleteIpNetEntry2(row: *const u8) -> u32 {
+    netio::delete_neighbour_entry2(row)
+}
+
+pub extern "win64" fn FlushIpNetTable2(family: u16, interface_index: u32) -> u32 {
+    netio::flush_neighbour_table2(family, interface_index)
 }
 
 pub unsafe extern "win64" fn GetBestRoute2(
@@ -1986,6 +2225,45 @@ mod tests {
             write_if_row2(row, &iface, false);
             assert_eq!(row.add(1152).read(), 0);
             assert_eq!((modern[0], modern[MIB_IF_ROW2_SIZE + 1]), (0xa5, 0xa5));
+        }
+    }
+
+    #[test]
+    fn legacy_ipv4_interface_names_use_caller_heap_and_unaligned_outputs() {
+        use crate::kernel32::memory::{HeapCreate, HeapDestroy, HeapFree, HeapSize};
+        unsafe {
+            let heap = HeapCreate(0, 0, 0);
+            assert!(!heap.is_null());
+            let mut out = [0x55u8; 14];
+            let table = out.as_mut_ptr().add(1).cast::<*mut u8>();
+            let count = out.as_mut_ptr().add(9).cast::<u32>();
+            let query = NhpAllocateAndGetInterfaceInfoFromStack;
+            assert_eq!(query(table, std::ptr::null_mut(), TRUE, heap, 0), ERROR_INVALID_PARAMETER);
+            assert_eq!(out, [0x55; 14]);
+            assert_eq!(query(table, count, TRUE, heap, 8), ERROR_SUCCESS);
+            assert_eq!((out[0], out[13]), (0x55, 0x55));
+            let base = table.read_unaligned();
+            let n = count.read_unaligned() as usize;
+            assert!(n > 0 && !base.is_null());
+            let bytes = HeapSize(heap, 0, base.cast());
+            assert!(bytes != usize::MAX && bytes >= n * 44);
+            let mut previous = 0;
+            let mut loopback = false;
+            for i in 0..n {
+                let row = base.cast::<InterfaceNameInfo>().add(i).read_unaligned();
+                assert!(row.index > previous);
+                previous = row.index;
+                if row.media_type == IF_TYPE_SOFTWARE_LOOPBACK {
+                    assert_eq!(row.access, 1);
+                    let mut luid = 0;
+                    assert_eq!(ConvertInterfaceGuidToLuid(&row.interface_guid, &mut luid), ERROR_SUCCESS);
+                    assert_eq!(luid, crate::misc::nsi::make_luid(row.media_type, row.index));
+                    loopback = true;
+                }
+            }
+            assert!(loopback);
+            assert_eq!(HeapFree(heap, 0, base.cast()), TRUE);
+            assert_eq!(HeapDestroy(heap), TRUE);
         }
     }
 
@@ -2833,6 +3111,94 @@ mod tests {
             assert_eq!(GetBestInterface(0, std::ptr::null_mut()), ERROR_INVALID_PARAMETER);
             assert_eq!(GetIpAddrTable(std::ptr::null_mut(), std::ptr::null_mut(), FALSE), ERROR_INVALID_PARAMETER);
             assert_eq!(GetIfTable(std::ptr::null_mut(), std::ptr::null_mut(), FALSE), ERROR_INVALID_PARAMETER);
+        }
+    }
+
+    #[test]
+    fn nh_interface_name_and_guid_round_trip_with_unaligned_buffers() {
+        unsafe {
+            let saved = crate::teb::last_error();
+            let interfaces = try_enumerate_host_interfaces().unwrap();
+            let lo = interfaces.iter().find(|i| i.is_loopback()).unwrap();
+            let mut guid_raw = [0x5au8; std::mem::size_of::<GUID>() + 2];
+            let guid_ptr = guid_raw.as_mut_ptr().add(1).cast::<GUID>();
+            guid_ptr.write_unaligned(lo.guid());
+
+            let mut len_raw = [0xa5u8; 6];
+            let len_ptr = len_raw.as_mut_ptr().add(1).cast::<u32>();
+            len_ptr.write_unaligned(0);
+
+            assert_eq!(
+                NhGetInterfaceNameFromGuid(std::ptr::null(), std::ptr::null_mut(), len_ptr, 0, 0),
+                ERROR_INVALID_PARAMETER
+            );
+            assert_eq!(
+                NhGetInterfaceNameFromGuid(guid_ptr, std::ptr::null_mut(), std::ptr::null_mut(), 0, 0),
+                ERROR_INVALID_PARAMETER
+            );
+            assert_eq!(
+                NhGetInterfaceNameFromGuid(guid_ptr, std::ptr::null_mut(), len_ptr, 0, 0),
+                ERROR_INSUFFICIENT_BUFFER
+            );
+            let needed = len_ptr.read_unaligned() as usize;
+            assert_eq!(needed, (lo.name.encode_utf16().count() + 1) * 2);
+            assert_eq!((len_raw[0], len_raw[5]), (0xa5, 0xa5));
+
+            let mut name_raw = vec![0x5au8; needed + 2];
+            let name_ptr = name_raw.as_mut_ptr().add(1).cast::<u16>();
+            len_ptr.write_unaligned((needed - 2) as u32);
+            assert_eq!(
+                NhGetInterfaceNameFromGuid(guid_ptr, name_ptr, len_ptr, 0, 0),
+                ERROR_INSUFFICIENT_BUFFER
+            );
+            assert_eq!(len_ptr.read_unaligned() as usize, needed);
+            assert!(name_raw.iter().all(|&b| b == 0x5a));
+
+            assert_eq!(
+                NhGetInterfaceNameFromGuid(guid_ptr, name_ptr, len_ptr, 0, 0),
+                ERROR_SUCCESS
+            );
+            assert_eq!((name_raw[0], name_raw[needed + 1]), (0x5a, 0x5a));
+            assert_eq!(read_wide_z(name_ptr, needed / 2), lo.name);
+
+            let mut back_raw = [0x33u8; std::mem::size_of::<GUID>() + 2];
+            let back_ptr = back_raw.as_mut_ptr().add(1).cast::<GUID>();
+            assert_eq!(
+                NhGetGuidFromInterfaceName(name_ptr, back_ptr, 0, 0),
+                ERROR_SUCCESS
+            );
+            assert_eq!((back_raw[0], back_raw[std::mem::size_of::<GUID>() + 1]), (0x33, 0x33));
+            assert_eq!(back_ptr.read_unaligned(), lo.guid());
+
+            let upper = crate::strings::to_wide_z(&lo.name.to_ascii_uppercase());
+            assert_eq!(
+                NhGetGuidFromInterfaceName(upper.as_ptr(), back_ptr, 0, 0),
+                ERROR_SUCCESS
+            );
+            assert_eq!(back_ptr.read_unaligned(), lo.guid());
+
+            let missing_name = crate::strings::to_wide_z("definitely_no_such_iface_999");
+            assert_eq!(
+                NhGetGuidFromInterfaceName(missing_name.as_ptr(), back_ptr, 0, 0),
+                err::ERROR_FILE_NOT_FOUND
+            );
+            assert_eq!(
+                NhGetGuidFromInterfaceName(std::ptr::null(), back_ptr, 0, 0),
+                ERROR_INVALID_PARAMETER
+            );
+            assert_eq!(
+                NhGetGuidFromInterfaceName(upper.as_ptr(), std::ptr::null_mut(), 0, 0),
+                ERROR_INVALID_PARAMETER
+            );
+
+            let zero_guid = crate::com::Guid::ZERO.to_win_guid();
+            crate::teb::set_last_error(0);
+            assert_eq!(
+                NhGetInterfaceNameFromGuid(&zero_guid, name_ptr, len_ptr, 0, 0),
+                err::ERROR_NOT_FOUND
+            );
+            assert_eq!(crate::teb::last_error(), err::ERROR_PATH_NOT_FOUND);
+            crate::teb::set_last_error(saved);
         }
     }
 }

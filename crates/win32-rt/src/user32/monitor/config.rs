@@ -26,28 +26,197 @@ const REORDER: u32 = 0x2000;
 const VIRTUAL: u32 = 0x8000;
 const REFRESH_AWARE: u32 = 0x20000;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct TargetDeviceState {
+    boot_persistence: bool,
+    disable_virtual_resolution: bool,
+}
+
+/// Standard Windows CCD source DPI scale percentages (`100%..=500%`, matching
+/// Wine 12 `dlls/user32/tests/monitor.c` `test_DisplayConfigSetDeviceInfo`).
+const DPI_SCALE_PERCENT: [u32; 12] = [100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500];
+
+fn recommended_scale_index(m: &Monitor) -> usize {
+    let pct = ((u64::from(m.dpi().max(96)) * 100 + 48) / 96) as u32;
+    DPI_SCALE_PERCENT
+        .iter()
+        .enumerate()
+        .min_by_key(|&(_, &s)| s.abs_diff(pct))
+        .map_or(0, |(idx, _)| idx)
+}
+
+fn dpi_scale_bounds(m: &Monitor) -> (usize, i32, i32) {
+    let rec = recommended_scale_index(m);
+    let min_rel = -(rec as i32);
+    let max_rel = (DPI_SCALE_PERCENT.len() - 1 - rec) as i32;
+    (rec, min_rel, max_rel)
+}
+
 struct Session {
     hardware: Vec<Monitor>,
     active: Vec<Monitor>,
     database: Vec<Monitor>,
+    targets: Vec<TargetDeviceState>,
+    source_dpi_steps: Vec<Option<i32>>,
+}
+
+impl Session {
+    fn from_hardware(hardware: Vec<Monitor>) -> Self {
+        let len = hardware.len();
+        Self {
+            active: hardware.clone(),
+            database: hardware.clone(),
+            hardware,
+            targets: vec![TargetDeviceState::default(); len],
+            source_dpi_steps: vec![None; len],
+        }
+    }
+
+    fn is_default(&self) -> bool {
+        self.active == self.hardware
+            && self.database == self.hardware
+            && self.targets.iter().all(|t| *t == TargetDeviceState::default())
+            && self.source_dpi_steps.iter().all(Option::is_none)
+    }
 }
 
 static SESSION: Mutex<Option<Session>> = Mutex::new(None);
 
-pub(in crate::user32) fn monitors(database: bool) -> Vec<Monitor> {
+fn sync_session<'a>(slot: &'a mut Option<Session>, hardware: &[Monitor]) -> Option<&'a mut Session> {
+    if slot.as_ref().is_some_and(|s| s.hardware != hardware) {
+        *slot = None;
+    }
+    slot.as_mut()
+}
+
+fn ensure_session(slot: &mut Option<Session>, hardware: Vec<Monitor>) -> &mut Session {
+    if slot.as_ref().is_some_and(|s| s.hardware != hardware) {
+        *slot = None;
+    }
+    slot.get_or_insert_with(|| Session::from_hardware(hardware))
+}
+
+pub(crate) fn monitors(database: bool) -> Vec<Monitor> {
     let current = display::monitors();
     let mut state = SESSION.lock().unwrap();
-    if let Some(s) = state.as_ref() {
-        if current == s.hardware {
-            return if database {
-                s.database.clone()
-            } else {
-                s.active.clone()
-            };
-        }
-        *state = None;
+    if let Some(s) = sync_session(&mut state, &current) {
+        return if database {
+            s.database.clone()
+        } else {
+            s.active.clone()
+        };
     }
     current
+}
+
+/// The shell's work area belongs to the active topology, not to the saved
+/// display database. Revalidate the hardware ID and geometry under the lock.
+pub(super) fn set_work_area(monitor: &Monitor, work: RECT) -> bool {
+    let current = display::monitors();
+    let mut state = SESSION.lock().unwrap();
+    let session = ensure_session(&mut state, current);
+    let Some(target) = session.active.iter_mut().find(|m| m.id == monitor.id) else {
+        return false;
+    };
+    if target.rect != monitor.rect || target.rect.intersect(&work) != Some(work) {
+        return false;
+    }
+    target.work = work;
+    if session.is_default() {
+        *state = None;
+    }
+    true
+}
+
+pub(super) fn target_boot_persistence(id: usize) -> bool {
+    let current = display::monitors();
+    let mut state = SESSION.lock().unwrap();
+    sync_session(&mut state, &current)
+        .and_then(|s| s.targets.get(id))
+        .is_some_and(|t| t.boot_persistence)
+}
+
+pub(super) fn set_target_boot_persistence(id: usize, enabled: bool) -> bool {
+    let current = display::monitors();
+    if id >= current.len() {
+        return false;
+    }
+    let mut state = SESSION.lock().unwrap();
+    let session = ensure_session(&mut state, current);
+    session.targets[id].boot_persistence = enabled;
+    if session.is_default() {
+        *state = None;
+    }
+    true
+}
+
+pub(super) fn target_disable_virtual_resolution(id: usize) -> bool {
+    let current = display::monitors();
+    let mut state = SESSION.lock().unwrap();
+    sync_session(&mut state, &current)
+        .and_then(|s| s.targets.get(id))
+        .is_some_and(|t| t.disable_virtual_resolution)
+}
+
+pub(super) fn set_target_disable_virtual_resolution(id: usize, disabled: bool) -> bool {
+    let current = display::monitors();
+    if id >= current.len() {
+        return false;
+    }
+    let mut state = SESSION.lock().unwrap();
+    let session = ensure_session(&mut state, current);
+    session.targets[id].disable_virtual_resolution = disabled;
+    if session.is_default() {
+        *state = None;
+    }
+    true
+}
+
+pub(super) fn source_dpi_scale(id: usize) -> Option<(i32, i32, i32)> {
+    let current = display::monitors();
+    let hw = current.get(id)?;
+    let (_, min_rel, max_rel) = dpi_scale_bounds(hw);
+    let mut state = SESSION.lock().unwrap();
+    let cur_rel = sync_session(&mut state, &current)
+        .and_then(|s| s.source_dpi_steps.get(id).copied().flatten())
+        .unwrap_or(0);
+    Some((min_rel, cur_rel, max_rel))
+}
+
+pub(super) fn set_source_dpi_scale(id: usize, rel_step: i32) -> Result<(), i32> {
+    set_dpi_steps(Some(id), rel_step)
+}
+
+/// Validate every affected source first, then publish all step changes
+/// under a single session lock. Readers never observe a partial topology.
+pub(crate) fn set_dpi_steps(source: Option<usize>, rel_step: i32) -> Result<(), i32> {
+    let current = display::monitors();
+    if current.is_empty() || source.is_some_and(|i| i >= current.len()) {
+        return Err(err::ERROR_GEN_FAILURE as i32);
+    }
+    let ids = source.map_or(0..current.len(), |id| id..id + 1);
+    for id in ids.clone() {
+        let (_, min_rel, max_rel) = dpi_scale_bounds(&current[id]);
+        if !(min_rel..=max_rel).contains(&rel_step) {
+            return Err(INVALID);
+        }
+    }
+    let mut state = SESSION.lock().unwrap();
+    let session = ensure_session(&mut state, current);
+    for id in ids {
+        let hw = &session.hardware[id];
+        session.source_dpi_steps[id] = (rel_step != 0).then_some(rel_step);
+        session.active[id].scale_factor = if rel_step == 0 {
+            hw.scale_factor
+        } else {
+            let index = (recommended_scale_index(hw) as i32 + rel_step) as usize;
+            DPI_SCALE_PERCENT[index] as f64 / 100.0
+        };
+    }
+    if session.is_default() {
+        *state = None;
+    }
+    Ok(())
 }
 
 fn topology(monitors: &[Monitor]) -> u32 {
@@ -343,12 +512,25 @@ unsafe fn set(np: u32, p: *const u8, nm: u32, m: *const u8, flags: u32) -> Resul
     let previous = state.as_ref().filter(|s| s.hardware == hardware);
     let active = previous.map_or(&hardware, |s| &s.active);
     let saved = previous.map_or(&hardware, |s| &s.database);
+    let targets = previous
+        .map(|s| s.targets.clone())
+        .unwrap_or_else(|| vec![TargetDeviceState::default(); hardware.len()]);
+    let source_dpi_steps = previous
+        .map(|s| s.source_dpi_steps.clone())
+        .unwrap_or_else(|| vec![None; hardware.len()]);
     let initial = if flags & USE_SUPPLIED != 0 {
         active
     } else {
         saved
     };
-    let next = plan(&paths, &modes, flags, luid, &hardware, initial.clone())?;
+    let mut next = plan(&paths, &modes, flags, luid, &hardware, initial.clone())?;
+    for (i, step) in source_dpi_steps.iter().enumerate() {
+        if let Some(rel_step) = *step {
+            let (rec, _, _) = dpi_scale_bounds(&hardware[i]);
+            let target_idx = (rec as i32 + rel_step) as usize;
+            next[i].scale_factor = DPI_SCALE_PERCENT[target_idx] as f64 / 100.0;
+        }
+    }
     if flags & VALIDATE != 0 {
         return Ok(());
     }
@@ -364,14 +546,17 @@ unsafe fn set(np: u32, p: *const u8, nm: u32, m: *const u8, flags: u32) -> Resul
     } else {
         saved.clone()
     };
-    *state = if next == hardware && database == hardware {
+    let candidate = Session {
+        hardware,
+        active: next,
+        database,
+        targets,
+        source_dpi_steps,
+    };
+    *state = if candidate.is_default() {
         None
     } else {
-        Some(Session {
-            hardware,
-            active: next,
-            database,
-        })
+        Some(candidate)
     };
     drop(state);
     if changed {
@@ -460,6 +645,88 @@ mod tests {
                     (0x21, 0x21, 0x43, 0x43)
                 );
             })
+        });
+    }
+
+    #[test]
+    fn ccd_device_info_state_persists_across_set_display_config_and_resets_on_hw_change() {
+        let _serial = crate::user32::TEST_SERIAL
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let d1 = display::build_displays_with_modes(
+            &[display::ScreenDesc {
+                id: 758,
+                frame_pt: (0.0, 0.0, 1920.0, 1080.0),
+                visible_pt: (0.0, 0.0, 1920.0, 1040.0),
+                backing_scale: 1.0,
+                refresh_hz: 60,
+                name: "CCD State 1".into(),
+            }],
+            &[],
+            28.0,
+            true,
+        );
+        let d2 = display::build_displays_with_modes(
+            &[display::ScreenDesc {
+                id: 759,
+                frame_pt: (0.0, 0.0, 2560.0, 1440.0),
+                visible_pt: (0.0, 0.0, 2560.0, 1400.0),
+                backing_scale: 2.0,
+                refresh_hz: 120,
+                name: "CCD State 2".into(),
+            }],
+            &[],
+            28.0,
+            true,
+        );
+        display::with_test_displays(d1, || {
+            crate::macos::with_single_surface_mode(false, || unsafe {
+                assert!(!target_boot_persistence(0));
+                assert!(!target_disable_virtual_resolution(0));
+                assert_eq!(source_dpi_scale(0), Some((0, 0, 11)));
+                assert_eq!(primary_dpi(), 96);
+
+                assert!(set_target_boot_persistence(0, true));
+                assert!(set_target_disable_virtual_resolution(0, true));
+                assert_eq!(set_source_dpi_scale(0, 4), Ok(())); // 200% -> 192 DPI
+                assert_eq!(set_source_dpi_scale(0, -1), Err(INVALID));
+                assert_eq!(set_source_dpi_scale(0, 12), Err(INVALID));
+                assert_eq!(set_source_dpi_scale(9, 0), Err(err::ERROR_GEN_FAILURE as i32));
+                assert!(!set_target_boot_persistence(9, true));
+
+                assert!(target_boot_persistence(0));
+                assert!(target_disable_virtual_resolution(0));
+                assert_eq!(source_dpi_scale(0), Some((0, 4, 11)));
+                assert_eq!(primary_dpi(), 192);
+
+                // Applying a SetDisplayConfig topology restore must keep device-info overrides.
+                assert_eq!(SetDisplayConfig(0, null(), 0, null(), TOPOLOGY | APPLY), 0);
+                assert!(target_boot_persistence(0));
+                assert!(target_disable_virtual_resolution(0));
+                assert_eq!(source_dpi_scale(0), Some((0, 4, 11)));
+                assert_eq!(primary_dpi(), 192);
+
+                // Resetting back to defaults restores hardware DPI and clears session cleanly.
+                assert!(set_target_boot_persistence(0, false));
+                assert!(set_target_disable_virtual_resolution(0, false));
+                assert_eq!(set_source_dpi_scale(0, 0), Ok(()));
+                assert_eq!(primary_dpi(), 96);
+                assert!(!target_boot_persistence(0));
+                assert!(!target_disable_virtual_resolution(0));
+
+                // Re-enable overrides so hardware-change invalidation is verified below.
+                assert!(set_target_boot_persistence(0, true));
+                assert_eq!(set_source_dpi_scale(0, 2), Ok(())); // 150% -> 144 DPI
+                assert_eq!(primary_dpi(), 144);
+            });
+        });
+
+        // Physical monitor cache change invalidates prior guest overrides.
+        display::with_test_displays(d2, || {
+            assert!(!target_boot_persistence(0));
+            assert!(!target_disable_virtual_resolution(0));
+            assert_eq!(source_dpi_scale(0), Some((-4, 0, 7)));
+            assert_eq!(primary_dpi(), 192);
         });
     }
 }

@@ -43,7 +43,9 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[crate::Export {
     name: "PlaySound",
     ptr: crate::Ptr(PlaySoundA as *const ()),
 }];
-pub static ORDINALS: &[(u16, &str)] = &[(2, "PlaySoundA")];
+// Desktop x64 WINMM (19041 and 26100) names the two slots Wine leaves
+// anonymous. The OneCore time-only forwarder has a different ordinal base.
+pub static ORDINALS: &[(u16, &str)] = &[(2, "PlaySoundA"), (3, "mciExecute"), (4, "CloseDriver")];
 
 pub unsafe extern "win64" fn PlaySoundA(sound: LPCSTR, module: HMODULE, flags: u32) -> BOOL {
     playsound::play(sound, module, flags, false)

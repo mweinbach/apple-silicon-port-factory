@@ -69,6 +69,8 @@ pub use collections::*;
 // @exports VariantToUInt16ArrayAlloc VariantToUInt32Array VariantToUInt32ArrayAlloc VariantToUInt64Array
 // @exports VariantToUInt64ArrayAlloc
 
+mod retail;
+mod props163;
 mod storage;
 pub use storage::*;
 // @exports PSGetNamedPropertyFromPropertyStorage PSGetPropertyFromPropertyStorage
@@ -123,6 +125,24 @@ pub use scalars::*;
 // @exports VariantToUInt32WithDefault VariantToInt64WithDefault VariantToUInt64WithDefault VariantToBooleanWithDefault
 
 pub static EXTRA_EXPORTS: &[crate::Export] = &[
+    crate::Export { name: "#400", ptr: crate::Ptr(props163::PropsysOrdinal400 as *const ()) },
+    crate::Export { name: "#402", ptr: crate::Ptr(retail::InitPropVariantFromDateVector as *const ()) },
+    crate::Export { name: "#403", ptr: crate::Ptr(retail::PropsysOrdinal403 as *const ()) },
+    crate::Export { name: "#404", ptr: crate::Ptr(retail::PropVariantToSystemTime as *const ()) },
+    crate::Export { name: "#405", ptr: crate::Ptr(retail::PropsysOrdinal405 as *const ()) },
+    crate::Export { name: "#406", ptr: crate::Ptr(retail::PropsysOrdinal406 as *const ()) },
+    crate::Export { name: "#407", ptr: crate::Ptr(retail::PropsysOrdinal407 as *const ()) },
+    crate::Export { name: "#408", ptr: crate::Ptr(retail::PropsysOrdinal408 as *const ()) },
+    crate::Export { name: "#411", ptr: crate::Ptr(retail::PropsysOrdinal411 as *const ()) },
+    crate::Export { name: "#412", ptr: crate::Ptr(retail::PropsysOrdinal412 as *const ()) },
+    crate::Export { name: "#413", ptr: crate::Ptr(retail::PropsysOrdinal413 as *const ()) },
+    crate::Export { name: "#414", ptr: crate::Ptr(retail::PropsysOrdinal414 as *const ()) },
+    crate::Export { name: "#415", ptr: crate::Ptr(props163::PropsysOrdinal415 as *const ()) },
+    crate::Export { name: "#416", ptr: crate::Ptr(props163::PropsysOrdinal416 as *const ()) },
+    crate::Export { name: "#418", ptr: crate::Ptr(retail::PropsysOrdinal418 as *const ()) },
+    crate::Export { name: "#420", ptr: crate::Ptr(retail::PropsysOrdinal420 as *const ()) },
+    crate::Export { name: "#421", ptr: crate::Ptr(retail::PropsysOrdinal421 as *const ()) },
+    crate::Export { name: "#422", ptr: crate::Ptr(retail::PropsysOrdinal422 as *const ()) },
     crate::Export {
         name: "InitPropVariantFromDouble",
         ptr: crate::Ptr(crate::bridge_entry!(init_prop_variant_from_double_impl)),
@@ -148,8 +168,26 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
 ];
 pub static ORDINALS: &[(u16, &str)] = &[
     (3, "GetProxyDllInfo"),
+    (400, "#400"),
+    (402, "#402"),
+    (403, "#403"),
+    (404, "#404"),
+    (405, "#405"),
+    (406, "#406"),
+    (407, "#407"),
+    (408, "#408"),
     (409, "#409"),
     (410, "#410"),
+    (411, "#411"),
+    (412, "#412"),
+    (413, "#413"),
+    (414, "#414"),
+    (415, "#415"),
+    (416, "#416"),
+    (418, "#418"),
+    (420, "#420"),
+    (421, "#421"),
+    (422, "#422"),
 ];
 
 // ---------------------------------------------------------------------------
@@ -365,6 +403,7 @@ const SYSTEM_PROPERTIES: &[BuiltinProperty] = &[
     // Keep the pre-existing DEVPKEY_Device_DeviceDesc lookup separate from
     // the similarly named PKEY_Devices_DeviceDescription1 and 2.
     BuiltinProperty { canonical_name: "System.Devices.DeviceDesc", fmtid: FMTID_DEVICE_PROP, pid: 2, vt: VT_LPWSTR },
+    BuiltinProperty { canonical_name: "System.ItemTypeText", fmtid: FMTID_STORAGE, pid: 4, vt: VT_LPWSTR },
     BuiltinProperty { canonical_name: "System.ItemNameDisplay", fmtid: FMTID_STORAGE, pid: 10, vt: VT_LPWSTR },
     BuiltinProperty { canonical_name: "System.Size", fmtid: FMTID_STORAGE, pid: 12, vt: VT_UI8 },
     BuiltinProperty { canonical_name: "System.FileAttributes", fmtid: FMTID_STORAGE, pid: 13, vt: VT_UI4 },

@@ -263,11 +263,12 @@ impl ResourceImage {
                 .ok_or(STATUS_RESOURCE_DATA_NOT_FOUND)?;
             // Both data-file tags use virtual section RVAs in this loader.
             (base, size, Some(mapping))
-        } else {
-            let (size, _) = loader
-                .module_image_info(handle)
-                .ok_or(STATUS_RESOURCE_DATA_NOT_FOUND)?;
+        } else if let Some((size, _)) = loader.module_image_info(handle) {
             (handle, size as usize, None)
+        } else {
+            let (size, guard) = super::alternate_resources::pin(handle)
+                .ok_or(STATUS_RESOURCE_DATA_NOT_FOUND)?;
+            (handle, size, Some(guard))
         };
         Self::from_mapping(GuestImage { base, size }, guard)
     }

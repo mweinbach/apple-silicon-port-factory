@@ -23,7 +23,7 @@ struct Monitor {
 }
 
 fn snapshot() -> Vec<Monitor> {
-    let mut items = crate::macos::display::monitors()
+    let mut items = crate::user32::monitor::guest_monitors(false)
         .into_iter()
         .map(|m| Monitor {
             id: m.id,
@@ -93,7 +93,7 @@ fn register(target: Target) -> Result<u32, HRESULT> {
         state.monitors = snapshot();
     }
     let token = loop {
-        state.next = state.next.wrapping_add(1).max(1);
+        state.next = (state.next.wrapping_add(1) & 0x7fff_ffff).max(1);
         if !state.entries.iter().any(|(id, _)| *id == state.next) {
             break state.next;
         }
@@ -185,6 +185,9 @@ pub unsafe extern "win64" fn RegisterScaleChangeNotifications(
 }
 
 pub unsafe extern "win64" fn RevokeScaleChangeNotifications(device: i32, cookie: u32) -> HRESULT {
+    if cookie & 0x8000_0000 != 0 {
+        return super::factory137::revoke_device_sink(device, cookie);
+    }
     revoke(
         cookie as usize,
         |target| matches!(target,Target::Window{device: actual,..} if device == *actual),
@@ -204,6 +207,7 @@ pub unsafe extern "win64" fn GetDpiForShellUIComponent(component: i32) -> u32 {
 // window procedures, create thread state, or wait for a guest on the UI
 // thread. Take the snapshot under the same lock used to add a subscriber.
 pub(crate) fn display_scales_changed() {
+    unsafe { super::factory137::refresh_device_sinks() };
     let (flags, targets) = {
         let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
         if state.entries.is_empty() {

@@ -537,7 +537,7 @@ int main(void) {
     CHECK(selected_stub && invoke_ntgdi_stub() == 1);
     CHECK(exc_code == 0x80000100u && (exc_flags & EXCEPTION_NONCONTINUABLE));
     exc_code = 0; exc_flags = 0;
-    selected_stub = GetProcAddress(nt, "NtGdiDDCCISaveCurrentSettings");
+    selected_stub = GetProcAddress(nt, "NtGdiGetOPMRandomNumber");
     CHECK(selected_stub && invoke_ntgdi_stub() == 1);
     CHECK(exc_code == 0x80000100u && (exc_flags & EXCEPTION_NONCONTINUABLE));
 

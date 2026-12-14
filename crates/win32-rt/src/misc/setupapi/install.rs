@@ -218,6 +218,7 @@ impl ClassParams {
             0x0f => 24,        // SP_DETECTDEVICE_PARAMS
             0x12 => 20,        // SP_PROPCHANGE_PARAMS
             0x13 => 28,        // SP_ENABLECLASS_PARAMS
+            0x23 | 0x24 => 192, // SP_ADDPROPERTYPAGE_DATA (SP_NEWDEVICEWIZARD_DATA)
             0x01 | 0x26 | 0x27 => {
                 if size != text_size(function, wide) || !accessible(p as usize, size, false) {
                     return Err(ERROR_INVALID_PARAMETER);

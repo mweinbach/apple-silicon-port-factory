@@ -1295,7 +1295,9 @@ unsafe fn looks_like_call_return(ret_va: u64) -> bool {
         return false;
     }
     let mut prev = [0u8; 7];
-    if !safe_read_bytes((m - 7) as u64, &mut prev) {
+    // A stack word can be the module base itself. Guest page protections
+    // alone don't establish that the preceding host page is even mapped.
+    if !backtrace_read((m - 7) as u64, &mut prev) {
         return false;
     }
     // E8 rel32 (5 bytes): prev[2] == 0xE8
@@ -1311,6 +1313,13 @@ unsafe fn looks_like_call_return(ret_va: u64) -> bool {
     false
 }
 
+fn backtrace_read(addr: u64, out: &mut [u8]) -> bool {
+    addr >= 0x10000
+        && addr <= (isize::MAX as u64).saturating_sub(out.len() as u64)
+        && win32_rt::kernel32::memory::is_speculative_read_safe(addr as usize, out.len())
+        && win32_rt::crash::safe_read(addr, out)
+}
+
 unsafe fn capture_guest_backtrace(rsp: u64) -> Vec<String> {
     let mut frames = Vec::new();
     if rsp < 0x10000 {
@@ -1320,7 +1329,7 @@ unsafe fn capture_guest_backtrace(rsp: u64) -> Vec<String> {
     for i in 0..160u64 {
         let slot = aligned.wrapping_add(i * 8);
         let mut buf = [0u8; 8];
-        if !safe_read_bytes(slot, &mut buf) {
+        if !backtrace_read(slot, &mut buf) {
             break;
         }
         let cand = u64::from_le_bytes(buf);
@@ -1667,6 +1676,24 @@ fn record_host_event(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backtrace_probe_stops_at_unreadable_host_page() {
+        unsafe {
+            let page = libc::sysconf(libc::_SC_PAGESIZE) as usize;
+            let mem = libc::mmap(std::ptr::null_mut(), page * 2, libc::PROT_NONE,
+                libc::MAP_ANON | libc::MAP_PRIVATE, -1, 0);
+            assert_ne!(mem, libc::MAP_FAILED);
+            let start = mem.cast::<u8>().add(page);
+            assert_eq!(libc::mprotect(start.cast(), page, libc::PROT_READ | libc::PROT_WRITE), 0);
+            start.add(2).write(0xe8);
+            let mut bytes = [0; 7];
+            assert!(!backtrace_read(start as u64 - 4, &mut bytes));
+            assert!(backtrace_read(start as u64, &mut bytes));
+            assert_eq!(bytes[2], 0xe8);
+            assert_eq!(libc::munmap(mem, page * 2), 0);
+        }
+    }
 
     #[test]
     fn va_range_parses_absolute_and_module_spans() {

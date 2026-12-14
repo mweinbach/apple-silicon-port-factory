@@ -14,6 +14,12 @@
 //!   `IMFPresentationClock` + `IMFGetService`)
 
 mod aggregate;
+mod asf207;
+pub use asf207::MFCreateASFByteStreamPlugin;
+// @exports MFCreateASFByteStreamPlugin
+mod nsc234;
+pub use nsc234::MFCreateLPCMByteStreamPlugin;
+// @exports MFCreateLPCMByteStreamPlugin
 mod asf_activation;
 mod asf_index;
 mod asf_selector;
@@ -22,13 +28,33 @@ pub(crate) mod compressed_audio;
 mod credential_cache;
 mod device_source;
 mod media_helpers;
+mod media73;
+// @exports AppendPropVariant ConvertPropVariant CopyPropertyStore ExtractPropVariant MFReadSequencerSegmentOffset
+pub use media73::{
+    AppendPropVariant, ConvertPropVariant, CopyPropertyStore, ExtractPropVariant,
+    MFReadSequencerSegmentOffset,
+};
+mod net_scheme_plugin;
+mod plugin124;
+mod audio150;
+pub use audio150::MFCreateSAMIByteStreamPlugin;
+// @exports MFCreateSAMIByteStreamPlugin
+pub use plugin124::{MFCreateFileBlockMap, MFCreateFileSchemePlugin};
+// @exports MFCreateFileBlockMap MFCreateFileSchemePlugin
 mod pmp;
 mod proxy;
 mod quality;
+mod remote_desktop;
 mod sample_copier;
 mod sample_grabber;
 mod sequencer;
 mod session;
+mod mf182;
+mod url196;
+pub use url196::MFCreateUrlmonSchemePlugin;
+// @exports MFCreateUrlmonSchemePlugin
+pub use mf182::MFGetMultipleServiceProviders;
+// @exports MFGetMultipleServiceProviders
 pub mod source_reader;
 pub(crate) mod source_resolver;
 mod topo_loader;
@@ -62,8 +88,12 @@ pub use credential_cache::MFCreateCredentialCache;
 // @exports MFCreateCredentialCache
 pub use device_source::{MFCreateDeviceSource, MFCreateDeviceSourceActivate, MFEnumDeviceSources};
 // @exports MFCreateDeviceSource MFCreateDeviceSourceActivate MFEnumDeviceSources
+pub use net_scheme_plugin::MFCreateNetSchemePlugin;
+// @exports MFCreateNetSchemePlugin
 pub use pmp::{MFCreatePMPMediaSession, MFCreatePMPServer};
 // @exports MFCreatePMPMediaSession MFCreatePMPServer
+pub use remote_desktop::MFCreateRemoteDesktopPlugin;
+// @exports MFCreateRemoteDesktopPlugin
 
 // The Windows SDK exposes these factories through mf.dll. Keep the exact
 // entry points used by the split sink DLLs (mfidl.h and wmcontainer.h).

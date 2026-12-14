@@ -45,8 +45,59 @@ struct Context {
     manifest: Arc<Manifest>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ModuleBinding {
+    pub(super) context: usize,
+    pub(super) ldr_entry: usize,
+    pub(super) release: usize,
+}
+
 static CONTEXTS: LazyLock<Mutex<HashMap<usize, Context>>> = LazyLock::new(Mutex::default);
+static MODULE_CONTEXTS: LazyLock<Mutex<HashMap<usize, ModuleBinding>>> =
+    LazyLock::new(Mutex::default);
 static NEXT_CONTEXT: AtomicUsize = AtomicUsize::new(1);
+
+pub(super) fn is_valid_context(id: usize) -> bool {
+    id != 0 && acquire(id, false).is_ok()
+}
+
+pub(super) fn module_context(base: usize) -> usize {
+    MODULE_CONTEXTS
+        .lock()
+        .unwrap()
+        .get(&base)
+        .map_or(0, |b| b.context)
+}
+
+pub(super) fn set_module_context(
+    base: usize,
+    context: usize,
+    ldr_entry: usize,
+    release: usize,
+) -> Option<ModuleBinding> {
+    let mut map = MODULE_CONTEXTS.lock().unwrap();
+    if context == 0 {
+        map.remove(&base)
+    } else {
+        map.insert(base, ModuleBinding { context, ldr_entry, release })
+    }
+}
+
+pub(super) fn take_module_context(base: usize) -> Option<ModuleBinding> {
+    MODULE_CONTEXTS.lock().unwrap().remove(&base)
+}
+
+pub(super) unsafe fn activate_module_context(base: usize) -> Option<usize> {
+    let id = module_context(base);
+    if id == 0 {
+        return None;
+    }
+    push(id, None).ok()
+}
+
+pub(super) unsafe fn deactivate_module_context(cookie: usize) {
+    let _ = deactivate(0, cookie);
+}
 
 fn install(manifest: Manifest) -> Result<usize> {
     let id = NEXT_CONTEXT
@@ -614,8 +665,7 @@ pub unsafe extern "win64" fn RtlQueryInformationActivationContext(
             if flags & 8 != 0 && module != ctx as usize {
                 return 0xc000_0135u32 as i32;
             }
-            // This loader has no implicit per-module activation context.
-            0
+            module_context(module)
         }
         _ => return STATUS_INVALID_PARAMETER,
     };
@@ -841,6 +891,37 @@ mod tests {
                 STATUS_INVALID_PARAMETER
             );
             assert_eq!(ctx as usize, 0xcd);
+        }
+    }
+
+    #[test]
+    fn module_context_binding_and_activation_roundtrip() {
+        unsafe {
+            let base = 0x7700_1000usize;
+            assert_eq!(module_context(base), 0);
+            assert!(activate_module_context(base).is_none());
+            let id = context_from_xml(XML).unwrap();
+            assert!(is_valid_context(id));
+            assert!(!is_valid_context(0));
+            assert!(!is_valid_context(usize::MAX));
+            assert_eq!(set_module_context(base, id, 0x1234, 0), None);
+            assert_eq!(module_context(base), id);
+            let cookie = activate_module_context(base).unwrap();
+            assert_eq!(RtlIsActivationContextActive(id as HANDLE), 1);
+            deactivate_module_context(cookie);
+            assert_eq!(RtlIsActivationContextActive(id as HANDLE), 0);
+            assert_eq!(
+                take_module_context(base),
+                Some(ModuleBinding {
+                    context: id,
+                    ldr_entry: 0x1234,
+                    release: 0,
+                })
+            );
+            assert_eq!(module_context(base), 0);
+            assert_eq!(RtlZombifyActivationContext(id as HANDLE), 0);
+            assert!(!is_valid_context(id));
+            RtlReleaseActivationContext(id as HANDLE);
         }
     }
 }

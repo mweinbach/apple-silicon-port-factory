@@ -439,6 +439,26 @@ mod tests {
             let second = EnterCriticalPolicySection(FALSE);
             assert!(!first.is_null() && !second.is_null());
             assert_ne!(first, second);
+            // Ensure shared `HKCU\Software\Policies` parent is non-volatile first
+            // so creating the volatile leaf does not poison `Policies` for other tests.
+            let policies_parent = strings::to_wide_z(r"Software\Policies");
+            let mut parent_key = null_mut();
+            assert_eq!(
+                reg::RegCreateKeyExW(
+                    HKCU,
+                    policies_parent.as_ptr(),
+                    0,
+                    null_mut(),
+                    0,
+                    0x000f003f,
+                    null_mut(),
+                    &mut parent_key,
+                    null_mut()
+                ),
+                0
+            );
+            assert_eq!(reg::RegCloseKey(parent_key), 0);
+
             let name = strings::to_wide_z(r"Software\Policies\ServicesPolicyNotification");
             let mut key = null_mut();
             let mut created = 0;

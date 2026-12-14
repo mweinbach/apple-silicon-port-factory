@@ -18,6 +18,7 @@ mod monitor;
 mod neighbours;
 mod notify;
 pub(super) mod routes;
+mod set;
 mod stats;
 
 pub(super) use changes::{
@@ -27,6 +28,19 @@ use interfaces::{try_enumerate_host_interfaces, HostInterface};
 pub(super) use monitor::{subscribe as watch_changes, Subscription as ChangeWatch};
 pub(crate) use monitor::{watch_network_locations, NetworkLocationWatch};
 
+mod retail;
+mod security215;
+pub use security215::{NsiGetObjectSecurity, NsiObjectSecurityParams, NsiSetObjectSecurity};
+// @exports NsiGetObjectSecurity NsiSetObjectSecurity
+pub(in crate::misc) mod change137;
+pub use change137::{
+    NsiDeregisterChangeNotification, NsiDeregisterChangeNotificationEx,
+    NsiRegisterChangeNotification, NsiRegisterChangeNotificationEx,
+};
+// @exports NsiDeregisterChangeNotification NsiDeregisterChangeNotificationEx NsiRegisterChangeNotification NsiRegisterChangeNotificationEx
+// @exports NsiAllocateAndGetPersistentDataWithMaskTable NsiEnumerateObjectsAllPersistentParametersWithMask
+// @exports NsiFreePersistentDataWithMaskTable NsiGetAllPersistentParametersWithMask NsiSetAllPersistentParametersWithMask
+pub use retail::*;
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[];
 
@@ -262,6 +276,39 @@ pub struct NsiRequestChangeNotificationEx {
     pub table: usize,
     pub ovr: LPVOID,
     pub handle: *mut HANDLE,
+}
+
+// lib32/netio.def: NsiSetAllParametersEx@4 / NsiSetParameterEx@4.
+// Header layout mirrors NsiGetAllParametersEx / NsiGetParameterEx with
+// store (0x20) and action (0x24), matching nsiproxy IOCTL 0x120013.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NsiSetAllParametersEx {
+    pub unknown: [*mut c_void; 2],
+    pub module: *const NpiModuleId,
+    pub table: usize,
+    pub store: u32,
+    pub action: u32,
+    pub key: *const c_void,
+    pub key_size: u32,
+    pub rw_data: *const c_void,
+    pub rw_size: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NsiSetParameterEx {
+    pub unknown: [*mut c_void; 2],
+    pub module: *const NpiModuleId,
+    pub table: usize,
+    pub store: u32,
+    pub action: u32,
+    pub key: *const c_void,
+    pub key_size: u32,
+    pub param_type: usize,
+    pub data: *const c_void,
+    pub data_size: u32,
+    pub data_offset: u32,
 }
 
 // ---------------------------------------------------------------------------
@@ -941,7 +988,11 @@ unsafe fn query_table(
         return Err(ERROR_INVALID_PARAMETER);
     }
     let table = DWORD::try_from(table).map_err(|_| ERROR_INVALID_PARAMETER)?;
+    if crate::kernel32::memory::inaccessible(module as usize, size_of::<NpiModuleId>(), false).is_some() {
+        return Err(crate::types::err::ERROR_NOACCESS);
+    }
     let kind = identify_module(&module.read_unaligned()).ok_or(ERROR_NOT_SUPPORTED)?;
+    security215::check_read(kind, table)?;
     build_table(kind, table, query)
 }
 
@@ -1889,6 +1940,72 @@ pub unsafe extern "win64" fn NsiRequestChangeNotification(
 
 pub unsafe extern "win64" fn NsiCancelChangeNotification(ovr: LPVOID) -> DWORD {
     notify::cancel(ovr)
+}
+
+pub unsafe extern "win64" fn NsiSetAllParametersEx(
+    params: *mut NsiSetAllParametersEx,
+) -> DWORD {
+    set::set_all_ex(params.cast_const())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "win64" fn NsiSetAllParameters(
+    store: DWORD,
+    action: DWORD,
+    module: *const NpiModuleId,
+    table: DWORD,
+    key: *const c_void,
+    key_size: DWORD,
+    rw_data: *const c_void,
+    rw_size: DWORD,
+) -> DWORD {
+    let mut params = NsiSetAllParametersEx {
+        unknown: [std::ptr::null_mut(); 2],
+        module,
+        table: table as usize,
+        store,
+        action,
+        key,
+        key_size,
+        rw_data,
+        rw_size,
+    };
+    NsiSetAllParametersEx(&mut params)
+}
+
+pub unsafe extern "win64" fn NsiSetParameterEx(params: *mut NsiSetParameterEx) -> DWORD {
+    set::set_param_ex(params.cast_const())
+}
+
+// DataSize and DataOffset are adjacent DWORDs in stack slots nine and ten.
+// Consume the full Win64 slot so Darwin ARM64 cannot pack them into one.
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "win64" fn NsiSetParameter(
+    store: DWORD,
+    action: DWORD,
+    module: *const NpiModuleId,
+    table: DWORD,
+    key: *const c_void,
+    key_size: DWORD,
+    param_type: DWORD,
+    data: *const c_void,
+    data_size_slot: u64,
+    data_offset: DWORD,
+) -> DWORD {
+    let mut params = NsiSetParameterEx {
+        unknown: [std::ptr::null_mut(); 2],
+        module,
+        table: table as usize,
+        store,
+        action,
+        key,
+        key_size,
+        param_type: param_type as usize,
+        data,
+        data_size: data_size_slot as DWORD,
+        data_offset,
+    };
+    NsiSetParameterEx(&mut params)
 }
 
 // ---------------------------------------------------------------------------

@@ -127,7 +127,7 @@ static SUBCATEGORIES: &[AuditSubCategory] = &[
 
 static AUDIT_ALLOCS: LazyLock<Mutex<HashSet<usize>>> = LazyLock::new(Mutex::default);
 
-unsafe fn alloc_audit_bytes(bytes: &[u8]) -> Result<*mut u8, u32> {
+pub(crate) unsafe fn alloc_audit_bytes(bytes: &[u8]) -> Result<*mut u8, u32> {
     let size = bytes.len().max(1);
     let ptr = crate::heap::alloc(size, false).cast::<u8>();
     if ptr.is_null() {
@@ -140,7 +140,16 @@ unsafe fn alloc_audit_bytes(bytes: &[u8]) -> Result<*mut u8, u32> {
     Ok(ptr)
 }
 
-unsafe fn read_guid(ptr: *const u8) -> Result<[u8; 16], u32> {
+pub(crate) unsafe fn alloc_audit_zeroed(size: usize) -> Result<*mut u8, u32> {
+    let ptr = crate::heap::alloc(size.max(1), true).cast::<u8>();
+    if ptr.is_null() {
+        return Err(ERROR_NOT_ENOUGH_MEMORY);
+    }
+    AUDIT_ALLOCS.lock().unwrap().insert(ptr as usize);
+    Ok(ptr)
+}
+
+pub(crate) unsafe fn read_guid(ptr: *const u8) -> Result<[u8; 16], u32> {
     if ptr.is_null() {
         return Err(ERROR_INVALID_PARAMETER);
     }
@@ -152,6 +161,35 @@ unsafe fn read_guid(ptr: *const u8) -> Result<[u8; 16], u32> {
         *b = ptr.add(i).read_unaligned();
     }
     Ok(out)
+}
+
+pub(crate) fn category_guid_from_id(id: u32) -> Option<[u8; 16]> {
+    CATEGORIES.get(id as usize).map(|c| c.id)
+}
+
+pub(crate) fn category_id_from_guid(cat_guid: &[u8; 16]) -> Option<u32> {
+    CATEGORIES
+        .iter()
+        .position(|c| &c.id == cat_guid)
+        .map(|idx| idx as u32)
+}
+
+pub(crate) fn category_guid_for_subcategory(sub_guid: &[u8; 16]) -> Option<[u8; 16]> {
+    SUBCATEGORIES
+        .iter()
+        .find(|s| &s.id == sub_guid)
+        .and_then(|s| category_guid_from_id(s.category_index as u32))
+}
+
+pub(crate) fn category_name(cat_guid: &[u8; 16]) -> Option<&'static str> {
+    CATEGORIES.iter().find(|c| &c.id == cat_guid).map(|c| c.name)
+}
+
+pub(crate) fn subcategory_name(sub_guid: &[u8; 16]) -> Option<&'static str> {
+    SUBCATEGORIES
+        .iter()
+        .find(|s| &s.id == sub_guid)
+        .map(|s| s.name)
 }
 
 pub unsafe extern "win64" fn AuditFree(buffer: *mut c_void) {
@@ -216,11 +254,11 @@ pub unsafe extern "win64" fn AuditEnumerateSubCategories(
                 return 0;
             }
         };
-        let Some(idx) = CATEGORIES.iter().position(|c| c.id == id) else {
+        let Some(idx) = category_id_from_guid(&id) else {
             crate::teb::set_last_error(ERROR_INVALID_PARAMETER);
             return 0;
         };
-        Some(idx)
+        Some(idx as usize)
     };
     let mut buf = Vec::new();
     let mut count = 0u32;
@@ -279,18 +317,16 @@ unsafe fn lookup_name(
 
 pub unsafe extern "win64" fn AuditLookupCategoryNameW(
     category_guid: *const u8,
-    category_name: *mut *mut u16,
+    category_name_out: *mut *mut u16,
 ) -> u8 {
-    lookup_name(category_guid, category_name, |id| {
-        CATEGORIES.iter().find(|c| c.id == id).map(|c| c.name)
-    })
+    lookup_name(category_guid, category_name_out, |id| category_name(&id))
 }
 
 pub unsafe extern "win64" fn AuditLookupSubCategoryNameW(
     subcategory_guid: *const u8,
-    subcategory_name: *mut *mut u16,
+    subcategory_name_out: *mut *mut u16,
 ) -> u8 {
-    lookup_name(subcategory_guid, subcategory_name, |id| {
-        SUBCATEGORIES.iter().find(|s| s.id == id).map(|s| s.name)
+    lookup_name(subcategory_guid, subcategory_name_out, |id| {
+        subcategory_name(&id)
     })
 }

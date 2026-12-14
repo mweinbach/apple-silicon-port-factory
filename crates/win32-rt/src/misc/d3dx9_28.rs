@@ -4,6 +4,9 @@
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[];
 
+// @exports D3DXGetTargetDescByName D3DXGetTargetDescByVersion
+pub use super::d3dx9_24::{D3DXGetTargetDescByName, D3DXGetTargetDescByVersion};
+
 pub extern "win64" fn D3DXCheckVersion(d3d: u32, sdk: u32) -> crate::types::BOOL {
     i32::from(d3d == 32 && sdk == 28)
 }
@@ -11,8 +14,16 @@ pub extern "win64" fn D3DXCheckVersion(d3d: u32, sdk: u32) -> crate::types::BOOL
 // @exports D3DXCpuOptimizations
 pub use super::d3dx10_43::D3DXCpuOptimizations;
 
-// @exports D3DXCreateFragmentLinker
-pub use super::d3dx9_43::fragments::D3DXCreateFragmentLinker;
+// @exports D3DXCreateFragmentLinker D3DXGatherFragments D3DXGatherFragmentsFromFileA
+// @exports D3DXGatherFragmentsFromFileW D3DXGatherFragmentsFromResourceA D3DXGatherFragmentsFromResourceW
+pub use super::d3dx9_43::fragments::{
+    D3DXCreateFragmentLinker,
+    D3DXGatherFragments,
+    D3DXGatherFragmentsFromFileA,
+    D3DXGatherFragmentsFromFileW,
+    D3DXGatherFragmentsFromResourceA,
+    D3DXGatherFragmentsFromResourceW,
+};
 
 pub use super::d3dx9_43::effects::sdk36::{
     D3DXCreateEffect,

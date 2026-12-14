@@ -18,6 +18,9 @@ use std::sync::{Mutex, OnceLock};
 
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[];
+mod retail51;
+pub use retail51::{DbgHelpCreateUserDump, DbgHelpCreateUserDumpW, SymGetOmapBlockBase};
+// @exports DbgHelpCreateUserDump DbgHelpCreateUserDumpW SymGetOmapBlockBase
 
 mod unwind_info;
 pub use unwind_info::SymGetUnwindInfo;

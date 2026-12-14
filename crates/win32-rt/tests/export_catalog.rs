@@ -232,7 +232,7 @@ fn versioned_dll_slots_keep_their_own_call_shapes() {
 fn d3dx_sdk_images_include_exactly_their_local_entries_and_named_forwards() {
     use port_manifest::d3dx_forwards;
     for (series, first, check, expected) in [
-        (9, 24, "D3DXCheckVersion", 5_981),
+        (9, 24, "D3DXCheckVersion", 6_000),
         (10, 33, "D3DX10CheckVersion", 1_709),
         (11, 42, "D3DX11CheckVersion", 43),
     ] {
@@ -244,6 +244,12 @@ fn d3dx_sdk_images_include_exactly_their_local_entries_and_named_forwards() {
             assert_eq!(module.name, dll);
             assert_eq!(d3dx_forwards::provider(&dll, check), None);
             assert!(module.exports.iter().any(|e| e.name == check));
+            if series == 9 {
+                // SDKs 24 through 42 share the SDK 43 animation provider.
+                let name = "D3DXCreateCompressedAnimationSet";
+                assert_eq!(d3dx_forwards::provider(&dll, name), Some(latest.as_str()));
+                assert!(!win32_rt::is_wine_stub(lookup(&dll, name).unwrap()));
+            }
             let mut image = BTreeSet::new();
             for entry in module.image_exports() {
                 assert!(image.insert(entry.name), "duplicate {dll}!{}", entry.name);

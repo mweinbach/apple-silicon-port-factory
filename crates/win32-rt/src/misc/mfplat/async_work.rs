@@ -14,10 +14,11 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::com::{
-    com_call_add_ref, com_call_release, com_call_slot, read_guid, register_vtable,
+    com_call_add_ref, com_call_release, read_guid, register_vtable,
     warn_qi_failed_once, write_null_out, ComPtr, Guid, IID_IUnknown,
 };
 use crate::types::{E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_POINTER, HANDLE, HRESULT, S_OK};
+use crate::misc::combase::interface::method as checked_method;
 
 use super::{
     IID_IMFAsyncResult, MFASYNC_CALLBACK_QUEUE_IO, MFASYNC_CALLBACK_QUEUE_LONG_FUNCTION,
@@ -45,14 +46,26 @@ struct MfAsyncResultHeader {
 
 const _: () = assert!(std::mem::size_of::<MfAsyncResultHeader>() == 64);
 
+/// An asynchronous bridge may already own the guest's state reference. Keep
+/// that lease rather than retaining a raw pointer across guest callbacks.
+pub(in crate::misc) trait StateLease: Send + Sync {
+    fn as_unknown(&self) -> *mut c_void;
+    unsafe fn copy_to(&self, out: *mut *mut c_void) -> HRESULT;
+}
+
+enum ResultState {
+    Direct(ComPtr),
+    Leased(Arc<dyn StateLease>),
+}
+
 #[repr(C)]
 struct AsyncResultObj {
     /// Exact public `MFASYNCRESULT` prefix so callers casting `IMFAsyncResult*` to
     /// `MFASYNCRESULT*` observe the documented Windows offsets.
     pub_hdr: MfAsyncResultHeader,
     refs: AtomicU32,
-    callback: Option<ComPtr>,
-    state: Option<ComPtr>,
+    callback: Option<CallbackRef>,
+    state: Option<ResultState>,
     // Only the object can be rebound. An Arc pins it while GetObject calls
     // guest AddRef without holding the mutex across an external call.
     inner: Mutex<Option<Arc<ComPtr>>>,
@@ -82,21 +95,23 @@ pub(in crate::misc) unsafe fn async_extension<'a>(
     result: *mut c_void,
 ) -> Option<&'a OnceLock<Box<dyn std::any::Any + Send + Sync>>> {
     let obj = result.cast::<AsyncResultObj>();
-    if obj.is_null() || !obj.is_aligned() || !is_live_native_result(result)
-        || result.cast::<*const usize>().read_unaligned() != async_result_vtable().as_ptr()
-    {
+    if obj.is_null() || !obj.is_aligned() {
+        return None;
+    }
+    let address = (result as usize).checked_add(OVERLAPPED_OFFSET)?;
+    let live = live_overlapped_results().lock().unwrap_or_else(|e| e.into_inner());
+    if !live.contains(&address) || (*obj).pub_hdr.vtbl != async_result_vtable().as_ptr() {
         return None;
     }
     Some(&(*obj).extension)
 }
 
-#[inline]
-unsafe fn async_res_ref<'a>(this: usize) -> Option<&'a AsyncResultObj> {
-    if this == 0 || !(this as *const AsyncResultObj).is_aligned() {
-        None
-    } else {
-        Some(&*(this as *const AsyncResultObj))
-    }
+fn valid_result_out(this: usize, out: *mut *mut c_void) -> bool {
+    let start = out as usize;
+    start != 0
+        && (start.saturating_add(8) <= this
+            || start >= this.saturating_add(std::mem::size_of::<AsyncResultObj>()))
+        && crate::kernel32::memory::inaccessible(start, 8, true).is_none()
 }
 
 unsafe extern "win64" fn async_res_qi(
@@ -104,19 +119,23 @@ unsafe extern "win64" fn async_res_qi(
     riid: *const Guid,
     ppv: *mut *mut c_void,
 ) -> HRESULT {
-    if ppv.is_null() {
+    if !valid_result_out(this, ppv) {
         return E_POINTER;
     }
+    let iid = if crate::kernel32::memory::inaccessible(riid as usize, 16, false).is_none() {
+        read_guid(riid)
+    } else {
+        None
+    };
     write_null_out(ppv);
-    let Some(r) = async_res_ref(this) else {
+    let Some(pin) = pin_native_result(this as *mut c_void) else {
         return E_INVALIDARG;
     };
-    let Some(g) = read_guid(riid) else {
+    let Some(g) = iid else {
         return E_POINTER;
     };
     if g == IID_IUnknown || g == IID_IMFAsyncResult {
-        r.refs.fetch_add(1, Ordering::Relaxed);
-        std::ptr::write_unaligned(ppv, this as *mut c_void);
+        std::ptr::write_unaligned(ppv, pin.into_raw());
         return S_OK;
     }
     warn_qi_failed_once("IMFAsyncResult", &g);
@@ -124,21 +143,37 @@ unsafe extern "win64" fn async_res_qi(
 }
 
 unsafe extern "win64" fn async_res_add_ref(this: usize) -> u32 {
-    let Some(r) = async_res_ref(this) else {
+    let Some(address) = this.checked_add(OVERLAPPED_OFFSET) else { return 0 };
+    let live = live_overlapped_results().lock().unwrap_or_else(|e| e.into_inner());
+    if !live.contains(&address) {
         return 0;
-    };
-    r.refs.fetch_add(1, Ordering::Relaxed) + 1
+    }
+    let r = &*(this as *const AsyncResultObj);
+    if r.pub_hdr.vtbl != async_result_vtable().as_ptr() {
+        return 0;
+    }
+    r.refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+        if n == 0 { None } else { n.checked_add(1) }
+    }).map_or(0, |n| n + 1)
 }
 
 unsafe extern "win64" fn async_res_release(this: usize) -> u32 {
-    let Some(r) = async_res_ref(this) else {
+    let Some(address) = this.checked_add(OVERLAPPED_OFFSET) else { return 0 };
+    let mut live = live_overlapped_results().lock().unwrap_or_else(|e| e.into_inner());
+    if !live.contains(&address) {
+        return 0;
+    }
+    let r = &*(this as *const AsyncResultObj);
+    if r.pub_hdr.vtbl != async_result_vtable().as_ptr() {
+        return 0;
+    }
+    let Ok(prev) = r.refs.fetch_update(Ordering::Release, Ordering::Relaxed, |n| n.checked_sub(1)) else {
         return 0;
     };
-    let prev = r.refs.fetch_sub(1, Ordering::Release);
     if prev == 1 {
         std::sync::atomic::fence(Ordering::Acquire);
-        live_overlapped_results().lock().unwrap_or_else(|e| e.into_inner())
-            .remove(&(this + OVERLAPPED_OFFSET));
+        live.remove(&address);
+        drop(live); // State and callback Release may reenter this registry.
         drop(Box::from_raw(this as *mut AsyncResultObj));
         0
     } else {
@@ -147,58 +182,96 @@ unsafe extern "win64" fn async_res_release(this: usize) -> u32 {
 }
 
 unsafe extern "win64" fn async_res_get_state(this: usize, out: *mut *mut c_void) -> HRESULT {
-    if out.is_null() {
+    if !valid_result_out(this, out) {
         return E_POINTER;
     }
     write_null_out(out);
-    let Some(r) = async_res_ref(this) else {
+    let Some(pin) = pin_native_result(this as *mut c_void) else {
         return E_INVALIDARG;
     };
-    let Some(state) = &r.state else {
-        return E_POINTER;
+    let state = {
+        let r = &*pin.as_ptr().cast::<AsyncResultObj>();
+        match &r.state {
+            Some(ResultState::Leased(lease)) => Ok(Arc::clone(lease)),
+            Some(ResultState::Direct(state)) => Err(state.as_ptr()),
+            None => return E_POINTER,
+        }
     };
-    com_call_add_ref(state.as_ptr());
-    out.write_unaligned(state.as_ptr());
-    S_OK
+    match state {
+        Ok(lease) => lease.copy_to(out),
+        Err(ptr) => {
+            if com_call_add_ref(ptr) == 0 {
+                return E_POINTER;
+            }
+            if !valid_result_out(this, out) {
+                com_call_release(ptr);
+                return E_POINTER;
+            }
+            out.write_unaligned(ptr);
+            S_OK
+        }
+    }
 }
 
 unsafe extern "win64" fn async_res_get_status(this: usize) -> HRESULT {
-    let Some(r) = async_res_ref(this) else {
+    let Some(pin) = pin_native_result(this as *mut c_void) else {
         return E_INVALIDARG;
     };
+    let r = &*pin.as_ptr().cast::<AsyncResultObj>();
     r.pub_hdr.hr_status_result.load(Ordering::Acquire)
 }
 
 unsafe extern "win64" fn async_res_set_status(this: usize, hr: HRESULT) -> HRESULT {
-    let Some(r) = async_res_ref(this) else {
+    let Some(pin) = pin_native_result(this as *mut c_void) else {
         return E_INVALIDARG;
     };
+    let r = &*pin.as_ptr().cast::<AsyncResultObj>();
     r.pub_hdr.hr_status_result.store(hr, Ordering::Release);
     S_OK
 }
 
 unsafe extern "win64" fn async_res_get_object(this: usize, out: *mut *mut c_void) -> HRESULT {
-    if out.is_null() {
+    if !valid_result_out(this, out) {
         return E_POINTER;
     }
     write_null_out(out);
-    let Some(r) = async_res_ref(this) else {
+    let Some(pin) = pin_native_result(this as *mut c_void) else {
         return E_INVALIDARG;
     };
-    let object = r.inner.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let object = {
+        let r = &*pin.as_ptr().cast::<AsyncResultObj>();
+        r.inner.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    };
     let Some(object) = object else {
         return E_POINTER;
     };
-    com_call_add_ref(object.as_ptr());
+    if com_call_add_ref(object.as_ptr()) == 0 {
+        return E_POINTER;
+    }
+    if !valid_result_out(this, out) {
+        com_call_release(object.as_ptr());
+        return E_POINTER;
+    }
     out.write_unaligned(object.as_ptr());
     S_OK
 }
 
 unsafe extern "win64" fn async_res_get_state_no_add_ref(this: usize) -> *mut c_void {
-    let Some(r) = async_res_ref(this) else {
+    let Some(pin) = pin_native_result(this as *mut c_void) else {
         return std::ptr::null_mut();
     };
-    r.state.as_ref().map_or(std::ptr::null_mut(), ComPtr::as_ptr)
+    let state = {
+        let r = &*pin.as_ptr().cast::<AsyncResultObj>();
+        match &r.state {
+            Some(ResultState::Leased(lease)) => Ok(Arc::clone(lease)),
+            Some(ResultState::Direct(state)) => Err(state.as_ptr()),
+            None => return std::ptr::null_mut(),
+        }
+    };
+    match state {
+        Ok(lease) => lease.as_unknown(),
+        Err(ptr) => ptr,
+    }
 }
 
 fn async_result_vtable() -> &'static [usize; 8] {
@@ -219,12 +292,12 @@ fn async_result_vtable() -> &'static [usize; 8] {
 
 /// Internal helper: bind an `IUnknown*` (takes an AddRef) onto one of our `AsyncResultObj`s.
 pub(super) unsafe fn async_result_set_object(async_res: *mut c_void, obj: *mut c_void) -> bool {
-    if async_extension(async_res).is_none() {
+    let Some(pin) = pin_native_result(async_res) else {
         return false;
-    }
+    };
     let object = ComPtr::retain(obj).map(Arc::new);
     let old = {
-        let r = &*async_res.cast::<AsyncResultObj>();
+        let r = &*pin.as_ptr().cast::<AsyncResultObj>();
         let mut stored = r.inner.lock().unwrap_or_else(|e| e.into_inner());
         std::mem::replace(&mut *stored, object)
     };
@@ -232,35 +305,121 @@ pub(super) unsafe fn async_result_set_object(async_res: *mut c_void, obj: *mut c
     true
 }
 
+fn has_readable_vtable(ptr: *mut c_void, slots: usize) -> Option<*const usize> {
+    if ptr.is_null() {
+        return None;
+    }
+    let vt = crate::crash::read_u64(ptr as usize as u64)? as usize;
+    if vt == 0 {
+        return None;
+    }
+    let mut table = [0u8; 40];
+    let len = slots.checked_mul(std::mem::size_of::<usize>())?;
+    if len < 24 || len > table.len() || !crate::crash::safe_read(vt as u64, &mut table[..len]) {
+        return None;
+    }
+    let add_ref = usize::from_ne_bytes(table[8..16].try_into().unwrap());
+    let release = usize::from_ne_bytes(table[16..24].try_into().unwrap());
+    if add_ref == 0 || release == 0 {
+        return None;
+    }
+    Some(vt as *const usize)
+}
+
+unsafe fn retain_foreign_com(ptr: *mut c_void) -> Option<ComPtr> {
+    let vt = has_readable_vtable(ptr, 3)?;
+    if vt == async_result_vtable().as_ptr() || is_live_native_result(ptr) {
+        return None;
+    }
+    checked_method(ptr, 2).ok()?;
+    let add = checked_method(ptr, 1).ok()?;
+    if crate::call_guest8(add, ptr as u64, 0, 0, 0, 0, 0, 0, 0) as u32 == 0 {
+        return None;
+    }
+    checked_method(ptr, 2).ok()?;
+    ComPtr::from_raw(ptr)
+}
+
+// Guest AddRef, GetParameters and Invoke can all change the callback's
+// vtable. Read and validate the exact slot at each dispatch, including
+// cleanup on a different worker.
+struct CallbackRef(usize);
+
+impl CallbackRef {
+    unsafe fn retain(ptr: *mut c_void) -> Option<Self> {
+        let held = retain_foreign_com(ptr)?;
+        let callback = Self(held.into_raw() as usize);
+        checked_method(ptr, 4).ok()?;
+        Some(callback)
+    }
+
+    fn as_ptr(&self) -> *mut c_void {
+        self.0 as *mut c_void
+    }
+}
+
+impl Drop for CallbackRef {
+    fn drop(&mut self) {
+        unsafe {
+            if let Ok(release) = checked_method(self.as_ptr(), 2) {
+                crate::call_guest8(release, self.0 as u64, 0, 0, 0, 0, 0, 0, 0);
+            }
+        }
+    }
+}
+
+fn acquire_event(
+    has_callback: bool,
+    event: usize,
+) -> Result<Option<Arc<crate::handles::Event>>, HRESULT> {
+    if event == 0 {
+        return Ok(None);
+    }
+    let object = crate::handles::get_as::<crate::handles::Event>(event as HANDLE);
+    if !has_callback && object.is_none() {
+        return Err(super::E_HANDLE);
+    }
+    // The worker keeps only the object, so check the handle's grant
+    // here, before dispatch loses the distinction between duplicates.
+    if object.is_some() {
+        crate::handles::event_access(event as HANDLE, crate::handles::EVENT_MODIFY_STATE)
+            .map_err(|code| (0x8007_0000 | code) as HRESULT)?;
+    }
+    Ok(object)
+}
+
 /// A queued callback and any event are pinned before guest code can close
 /// a handle or release the last external reference. Dispatch never relies
 /// on the handle still referring to the same object.
 struct AsyncTarget {
-    callback: Option<ComPtr>,
+    callback: Option<CallbackRef>,
     event: Option<Arc<crate::handles::Event>>,
 }
 
 impl AsyncTarget {
     unsafe fn acquire(callback: usize, event: usize) -> Result<Self, HRESULT> {
-        let event = if event == 0 {
+        let event = acquire_event(callback != 0, event)?;
+        let callback = if callback == 0 {
             None
         } else {
-            let object = crate::handles::get_as::<crate::handles::Event>(event as HANDLE);
-            if callback == 0 && object.is_none() {
-                return Err(super::E_HANDLE);
-            }
-            object
+            let Some(cb) = CallbackRef::retain(callback as *mut c_void) else {
+                return Err(E_INVALIDARG);
+            };
+            Some(cb)
         };
-        if callback == 0 && event.is_none() {
+        if callback.is_none() && event.is_none() {
             return Err(E_INVALIDARG);
         }
-        Ok(Self { callback: ComPtr::retain(callback as *mut c_void), event })
+        Ok(Self { callback, event })
     }
 
     unsafe fn invoke(self, delivered: *mut c_void) -> HRESULT {
         let mut hr = S_OK;
         if let Some(callback) = self.callback {
-            hr = com_call_slot(callback.as_ptr(), 4, delivered as u64, 0, 0);
+            hr = match checked_method(callback.as_ptr(), 4) {
+                Ok(invoke) => crate::call_guest8(invoke, callback.0 as u64, delivered as u64, 0, 0, 0, 0, 0, 0) as HRESULT,
+                Err(e) => e,
+            };
         }
         if let Some(event) = self.event {
             event.set();
@@ -269,46 +428,132 @@ impl AsyncTarget {
     }
 }
 
-/// Read the MFASYNCRESULT targets using unaligned-safe access. The caller
-/// holds a reference to the result for the duration of this call.
-unsafe fn extract_async_target(async_res: *mut c_void) -> Result<AsyncTarget, HRESULT> {
-    if async_res.is_null() {
+enum AcquiredResult {
+    Reply(Arc<ReplyGate>),
+    Ready {
+        result: Option<ComPtr>,
+        target: AsyncTarget,
+    },
+}
+
+/// Pin a native `AsyncResultObj` before dereferencing it, or validate and
+/// optionally retain a foreign guest `MFASYNCRESULT` without calling untrusted
+/// methods on invalid pointers or forged native vtables.
+unsafe fn acquire_result_and_target(
+    p_result: *mut c_void,
+    require_result_pin: bool,
+    intercept_reply: bool,
+) -> Result<AcquiredResult, HRESULT> {
+    if p_result.is_null() {
         return Err(E_INVALIDARG);
     }
-    let mut vt_bytes = [0u8; 8];
-    if !crate::crash::safe_read(async_res as usize as u64, &mut vt_bytes) {
-        return Err(E_INVALIDARG);
-    }
-    let vt = usize::from_ne_bytes(vt_bytes) as *const usize;
-    if vt == async_result_vtable().as_ptr() {
-        if !async_res.cast::<AsyncResultObj>().is_aligned() || !is_live_native_result(async_res) {
-            return Err(E_INVALIDARG);
+    if let Some(pin) = pin_native_result(p_result) {
+        if intercept_reply {
+            if let Some(gate) = pinned_reply_gate(&pin) {
+                drop(pin);
+                return Ok(AcquiredResult::Reply(gate));
+            }
         }
-        let r = &*async_res.cast::<AsyncResultObj>();
-        let callback = r.callback.as_ref().map_or(0, ComPtr::as_usize);
-        // Wine 12.0-rc2 dlls/mfplat/tests/mfplat.c, test_MFInvokeCallback:
-        // a native result with a callback owns hEvent but doesn't signal it.
-        let event = if callback == 0 {
-            r.pub_hdr.h_event.load(Ordering::Acquire)
-        } else {
-            0
+        let (callback_ptr, event_handle) = {
+            let r = &*pin.as_ptr().cast::<AsyncResultObj>();
+            let callback_ptr = r.callback.as_ref().map_or(0, |cb| cb.0);
+            // Wine 12.0-rc2 dlls/mfplat/tests/mfplat.c, test_MFInvokeCallback:
+            // a native result with a callback owns hEvent but doesn't signal it.
+            let event_handle = if callback_ptr == 0 {
+                r.pub_hdr.h_event.load(Ordering::Acquire)
+            } else {
+                0
+            };
+            (callback_ptr, event_handle)
         };
-        return AsyncTarget::acquire(callback, event);
+        // Keep `pin` alive across callback AddRef so reentrant or concurrent
+        // Release cannot free `AsyncResultObj` or its held callback.
+        let target = AsyncTarget::acquire(callback_ptr, event_handle)?;
+        let result = if require_result_pin || target.callback.is_some() {
+            Some(pin)
+        } else {
+            drop(pin);
+            None
+        };
+        return Ok(AcquiredResult::Ready { result, target });
+    }
+    // Reject native results whose vtable was overwritten rather than falling
+    // through to the foreign guest path.
+    if is_live_native_result(p_result) {
+        return Err(E_INVALIDARG);
     }
 
     // Preserve the runtime's completion notification for foreign guest
     // MFASYNCRESULT implementations that supply both fields.
     let mut hdr = [0u8; 64];
-    if !crate::crash::safe_read(async_res as usize as u64, &mut hdr) {
+    if !crate::crash::safe_read(p_result as usize as u64, &mut hdr) {
         return Err(E_INVALIDARG);
     }
-    let callback = usize::from_le_bytes(hdr[0x28..0x30].try_into().unwrap());
-    let event = usize::from_le_bytes(hdr[0x38..0x40].try_into().unwrap());
-    AsyncTarget::acquire(callback, event)
+    let vt = usize::from_ne_bytes(hdr[0..8].try_into().unwrap()) as *const usize;
+    if vt == async_result_vtable().as_ptr() {
+        return Err(E_INVALIDARG);
+    }
+    if !vt.is_null() && has_readable_vtable(p_result, 3).is_none() {
+        return Err(E_INVALIDARG);
+    }
+    let callback_ptr = usize::from_le_bytes(hdr[0x28..0x30].try_into().unwrap());
+    let event_handle = usize::from_le_bytes(hdr[0x38..0x40].try_into().unwrap());
+    let event = acquire_event(callback_ptr != 0, event_handle)?;
+    if callback_ptr == 0 && event.is_none() {
+        return Err(E_INVALIDARG);
+    }
+    if callback_ptr != 0 {
+        let Some(cb_vt) = has_readable_vtable(callback_ptr as *mut c_void, 5) else {
+            return Err(E_INVALIDARG);
+        };
+        if cb_vt == async_result_vtable().as_ptr() {
+            return Err(E_INVALIDARG);
+        }
+    }
+    let need_pin = require_result_pin || callback_ptr != 0;
+    let result = if need_pin {
+        let Some(pin) = retain_foreign_com(p_result) else {
+            return Err(E_INVALIDARG);
+        };
+        Some(pin)
+    } else {
+        None
+    };
+    let callback = if callback_ptr == 0 {
+        None
+    } else {
+        let Some(cb) = CallbackRef::retain(callback_ptr as *mut c_void) else {
+            return Err(E_INVALIDARG);
+        };
+        Some(cb)
+    };
+    Ok(AcquiredResult::Ready {
+        result,
+        target: AsyncTarget { callback, event },
+    })
+}
+
+/// Read the MFASYNCRESULT targets using unaligned-safe access. Native results
+/// are pinned across dereference and callback retention.
+unsafe fn extract_async_target(async_res: *mut c_void) -> Result<AsyncTarget, HRESULT> {
+    match acquire_result_and_target(async_res, false, false)? {
+        AcquiredResult::Ready { result, target } => {
+            drop(result);
+            Ok(target)
+        }
+        AcquiredResult::Reply(_) => Err(E_INVALIDARG),
+    }
 }
 
 pub(in crate::misc) unsafe fn validate_target(result: *mut c_void) -> Result<(), HRESULT> {
-    extract_async_target(result).map(drop)
+    match acquire_result_and_target(result, true, false)? {
+        AcquiredResult::Ready { result, target } => {
+            drop(target);
+            drop(result);
+            Ok(())
+        }
+        AcquiredResult::Reply(_) => Err(E_INVALIDARG),
+    }
 }
 
 pub(super) unsafe fn create_async_result(
@@ -317,8 +562,29 @@ pub(super) unsafe fn create_async_result(
     punk_state: *mut c_void,
     pp_async_result: *mut *mut c_void,
 ) -> HRESULT {
+    create_result(punk_object, p_callback, || ComPtr::retain(punk_state).map(ResultState::Direct), pp_async_result)
+}
+
+pub(in crate::misc) unsafe fn create_leased_result(
+    object: *mut c_void,
+    callback: *mut c_void,
+    state: Option<Arc<dyn StateLease>>,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    create_result(object, callback, || state.map(ResultState::Leased), out)
+}
+
+unsafe fn create_result(
+    punk_object: *mut c_void,
+    p_callback: *mut c_void,
+    state: impl FnOnce() -> Option<ResultState>,
+    pp_async_result: *mut *mut c_void,
+) -> HRESULT {
     if pp_async_result.is_null() {
         return E_INVALIDARG;
+    }
+    if crate::kernel32::memory::inaccessible(pp_async_result as usize, 8, true).is_some() {
+        return E_POINTER;
     }
     write_null_out(pp_async_result);
     let platform_lock = match crate::misc::rtworkq::AsyncResultLock::acquire() {
@@ -335,12 +601,21 @@ pub(super) unsafe fn create_async_result(
             h_event: AtomicUsize::new(0),
         },
         refs: AtomicU32::new(1),
-        callback: ComPtr::retain(p_callback),
-        state: ComPtr::retain(punk_state),
+        callback: if p_callback.is_null() {
+            None
+        } else if let Some(cb) = CallbackRef::retain(p_callback) {
+            Some(cb)
+        } else {
+            return E_INVALIDARG;
+        },
+        state: state(),
         inner: Mutex::new(ComPtr::retain(punk_object).map(Arc::new)),
         extension: OnceLock::new(),
         _platform_lock: platform_lock,
     });
+    if !valid_result_out(&*obj as *const _ as usize, pp_async_result) {
+        return E_POINTER;
+    }
     {
         let mut live = live_overlapped_results().lock().unwrap_or_else(|e| e.into_inner());
         if live.try_reserve(1).is_err() {
@@ -361,11 +636,39 @@ fn live_overlapped_results() -> &'static Mutex<std::collections::HashSet<usize>>
     LIVE.get_or_init(Default::default)
 }
 
-fn is_live_native_result(result: *mut c_void) -> bool {
+pub(in crate::misc) fn is_live_native_result(result: *mut c_void) -> bool {
     let Some(address) = (result as usize).checked_add(OVERLAPPED_OFFSET) else {
         return false;
     };
     live_overlapped_results().lock().unwrap_or_else(|e| e.into_inner()).contains(&address)
+}
+
+/// The caller holds a native result pin. Use the private reference rather
+/// than the callback field in the guest-writable MFASYNCRESULT prefix.
+pub(in crate::misc) unsafe fn result_targets(result: &ComPtr, callback: *mut c_void) -> bool {
+    let Some(pin) = pin_native_result(result.as_ptr()) else {
+        return false;
+    };
+    let obj = &*pin.as_ptr().cast::<AsyncResultObj>();
+    obj.callback.as_ref().is_some_and(|held| held.as_ptr() == callback)
+}
+
+/// Pin while indexed, before dereferencing any guest-supplied result. Final
+/// release removes the entry under this mutex before freeing the allocation.
+pub(in crate::misc) unsafe fn pin_native_result(result: *mut c_void) -> Option<ComPtr> {
+    let address = (result as usize).checked_add(OVERLAPPED_OFFSET)?;
+    let live = live_overlapped_results().lock().unwrap_or_else(|e| e.into_inner());
+    if !live.contains(&address) {
+        return None;
+    }
+    let obj = &*result.cast::<AsyncResultObj>();
+    if obj.pub_hdr.vtbl != async_result_vtable().as_ptr() {
+        return None;
+    }
+    obj.refs.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+        if n == 0 { None } else { n.checked_add(1) }
+    }).ok()?;
+    ComPtr::from_raw(result)
 }
 
 const OVERLAPPED_OFFSET: usize = std::mem::offset_of!(MfAsyncResultHeader, overlapped);
@@ -450,15 +753,16 @@ pub(in crate::misc) unsafe fn invoke_at_priority(
     if p_async_result.is_null() {
         return E_POINTER;
     }
-    // An acknowledgement must bypass the queue it unblocks.
-    if let Some(gate) = reply_gate(p_async_result) {
-        return gate.signal(REPLY_RECEIVED);
-    }
-    let target = match extract_async_target(p_async_result) {
-        Ok(target) => target,
+    let (result, target) = match acquire_result_and_target(p_async_result, false, true) {
+        // An acknowledgement must bypass the queue it unblocks.
+        Ok(AcquiredResult::Reply(gate)) => return gate.signal(REPLY_RECEIVED),
+        Ok(AcquiredResult::Ready { result, target }) => (result, target),
         Err(hr) => return hr,
     };
-    if let Some(callback) = target.callback {
+    if let Some(callback) = target.callback.as_ref() {
+        let Some(result) = result else {
+            return E_INVALIDARG;
+        };
         // GetParameters may name a private queue. Pin it before the
         // guest's Release can free its last reference, as Wine does in
         // invoke_async_callback. A stale preference uses the default queue.
@@ -468,11 +772,27 @@ pub(in crate::misc) unsafe fn invoke_at_priority(
         } else {
             MFASYNC_CALLBACK_QUEUE_STANDARD
         };
-        drop(callback);
-        let hr = enqueue_result(queue_id, priority, p_async_result, None, None, generation);
+        let hr = match lookup_queue(queue_id) {
+            Some(q) => enqueue_acquired_on_queue(
+                q,
+                queue_id,
+                priority,
+                result,
+                target,
+                None,
+                None,
+                generation,
+            ),
+            None => {
+                drop(target);
+                drop(result);
+                MF_E_INVALID_WORKQUEUE
+            }
+        };
         crate::misc::rtworkq::RtwqUnlockWorkQueue(queue_id);
         hr
     } else if let Some(event) = target.event {
+        drop(result);
         event.set();
         S_OK
     } else {
@@ -509,10 +829,11 @@ fn spawn_mf_worker(body: Box<dyn FnOnce() -> u32 + Send>) -> bool {
 
 struct QueuedWorkItem {
     queue_id: u32,
-    result: ComPtr,
     // Joined I/O is captured without guest calls, so it resolves the
     // callback on its worker. Normal items own the target from submission.
+    // Drop `target` before `result` if an unrun item is discarded.
     target: Option<AsyncTarget>,
+    result: ComPtr,
     reply: Option<SerialReply>,
     submitted: Instant,
     priority: i32,
@@ -530,6 +851,7 @@ struct WorkQueueInner {
     finishing_workers: usize,
     idle_workers: usize,
     long_running_workers: usize,
+    blocked_workers: usize,
     max_workers: usize,
 }
 
@@ -595,7 +917,10 @@ impl Drop for WindowWake {
 }
 
 thread_local! {
-    static IN_MF_WORKER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    // The worker closure pins this queue for the entire thread lifetime. Compare
+    // pool identities, not IDs: a restart can reuse a system queue number.
+    static WORKER_POOL: std::cell::Cell<*const WorkQueue> = const { std::cell::Cell::new(std::ptr::null()) };
+    static BLOCK_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 struct WorkQueue {
@@ -622,6 +947,7 @@ impl WorkQueue {
                 finishing_workers: 0,
                 idle_workers: 0,
                 long_running_workers: 0,
+                blocked_workers: 0,
                 max_workers: max_workers.max(1),
             }),
             cv: Condvar::new(),
@@ -642,7 +968,7 @@ impl WorkQueue {
     fn make_worker_body(self: &Arc<Self>) -> Box<dyn FnOnce() -> u32 + Send> {
         let q = Arc::clone(self);
         Box::new(move || {
-            IN_MF_WORKER.set(true);
+            WORKER_POOL.set(Arc::as_ptr(&q));
             let apartment = WorkerApartment::enter();
             'worker: loop {
                 if let Some(window) = &q.window {
@@ -651,6 +977,14 @@ impl WorkQueue {
                 let next = {
                     let mut st = q.inner.lock().unwrap_or_else(|e| e.into_inner());
                     loop {
+                        // A spare standard worker must retire before taking
+                        // more work once the original callback is unblocked.
+                        let surplus = st.live_workers > st.max_workers + st.blocked_workers;
+                        if st.spawning_workers == 0 && surplus && st.max_workers == 1 {
+                            st.live_workers -= 1;
+                            st.finishing_workers += 1;
+                            break None;
+                        }
                         if let Some(front) = st.items.front() {
                             let priority = front.priority.signum();
                             let ready = st.items.iter()
@@ -665,9 +999,7 @@ impl WorkQueue {
                             }
                             break Some((item, long_running));
                         }
-                        // Retire compensation capacity as soon as the pool
-                        // is idle. A standard or window queue never grows.
-                        if st.spawning_workers == 0 && (st.closed || st.live_workers > st.max_workers) {
+                        if st.spawning_workers == 0 && (st.closed || surplus) {
                             st.live_workers = st.live_workers.saturating_sub(1);
                             st.finishing_workers += 1;
                             break None;
@@ -710,9 +1042,12 @@ impl WorkQueue {
                 if let Some(on_done) = item.on_done {
                     on_done();
                 }
+                // A callback that forgot to unblock cannot leak its spare
+                // worker into the next callback or platform generation.
+                q.finish_block();
             }
             drop(apartment);
-            IN_MF_WORKER.set(false);
+            WORKER_POOL.set(std::ptr::null());
             let mut st = q.inner.lock().unwrap_or_else(|e| e.into_inner());
             st.finishing_workers -= 1;
             q.spawn_cv.notify_all();
@@ -722,6 +1057,50 @@ impl WorkQueue {
 
     fn enqueue_item(self: &Arc<Self>, item: QueuedWorkItem) -> HRESULT {
         self.enqueue_item_with(item, spawn_mf_worker)
+    }
+
+    fn finish_block(&self) {
+        if BLOCK_DEPTH.replace(0) != 0 {
+            let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            st.blocked_workers -= 1;
+            self.notify(true);
+        }
+    }
+
+    fn block(self: &Arc<Self>) -> HRESULT {
+        let depth = BLOCK_DEPTH.get();
+        if depth != 0 {
+            let Some(next) = depth.checked_add(1) else { return E_FAIL };
+            BLOCK_DEPTH.set(next);
+            return S_OK;
+        }
+        let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        // An in-flight spawn may still fail. Do not count it as a worker
+        // that can make progress while this callback waits.
+        while st.spawning_workers != 0 && !st.closed {
+            st = self.spawn_cv.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        if st.closed {
+            return super::MF_E_SHUTDOWN;
+        }
+        if st.blocked_workers + 1 >= st.live_workers {
+            if st.live_workers >= MULTITHREADED_MAX_WORKERS {
+                return E_FAIL;
+            }
+            st.spawning_workers += 1;
+            drop(st);
+            let spawned = spawn_mf_worker(self.make_worker_body());
+            st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            st.spawning_workers -= 1;
+            st.live_workers += usize::from(spawned);
+            self.spawn_cv.notify_all();
+            self.notify(true);
+            if !spawned { return E_FAIL; }
+            if st.closed { return super::MF_E_SHUTDOWN; }
+        }
+        st.blocked_workers += 1;
+        BLOCK_DEPTH.set(1);
+        S_OK
     }
 
     fn enqueue_item_with<F>(self: &Arc<Self>, item: QueuedWorkItem, spawner: F) -> HRESULT
@@ -862,9 +1241,15 @@ struct SerialReply {
 
 type ReplyCallback = crate::com::ComObj<Arc<ReplyGate>>;
 
+unsafe fn pinned_reply_gate(pin: &ComPtr) -> Option<Arc<ReplyGate>> {
+    let obj = &*pin.as_ptr().cast::<AsyncResultObj>();
+    obj.extension.get()?.downcast_ref::<Arc<ReplyGate>>().cloned()
+}
+
 unsafe fn reply_gate(result: *mut c_void) -> Option<Arc<ReplyGate>> {
     // Advancing the queue may drop its last reference to the token.
-    async_extension(result)?.get()?.downcast_ref::<Arc<ReplyGate>>().cloned()
+    let pin = pin_native_result(result)?;
+    pinned_reply_gate(&pin)
 }
 
 unsafe extern "win64" fn reply_qi(
@@ -890,10 +1275,13 @@ unsafe extern "win64" fn reply_parameters(
 }
 
 unsafe extern "win64" fn reply_invoke(this: *mut ReplyCallback, result: *mut c_void) -> HRESULT {
+    if this.is_null() {
+        return E_INVALIDARG;
+    }
     let Some(gate) = reply_gate(result) else {
         return E_INVALIDARG;
     };
-    if this.is_null() || !Arc::ptr_eq(&gate, &(*this).inner) {
+    if !Arc::ptr_eq(&gate, &(*this).inner) {
         return E_INVALIDARG;
     }
     gate.signal(REPLY_RECEIVED)
@@ -971,11 +1359,16 @@ impl SerialWorkQueue {
             .filter(|reply| std::ptr::eq(reply.gate.queue.as_ptr(), Arc::as_ptr(self)))
             .map(|reply| {
                 let held = (item.result.clone(), reply.token.clone());
-                let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                if !st.closed {
-                    debug_assert!(st.awaiting_reply.is_none());
-                    st.awaiting_reply = Some(held);
-                }
+                let prev = {
+                    let mut st = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    if !st.closed {
+                        debug_assert!(st.awaiting_reply.is_none());
+                        st.awaiting_reply.replace(held)
+                    } else {
+                        Some(held)
+                    }
+                };
+                drop(prev);
                 Arc::clone(&reply.gate)
             });
         let q = Arc::clone(self);
@@ -1134,7 +1527,7 @@ impl RetiringPools {
     pub(in crate::misc) fn finish_shutdown(self) {
         // MFShutdown must not be called from a work-queue thread. Even
         // there, signal shutdown without attempting to join the caller.
-        if IN_MF_WORKER.get() {
+        if !WORKER_POOL.get().is_null() {
             return;
         }
         for pool in self.0.into_values() {
@@ -1178,6 +1571,43 @@ fn lookup_queue(dw_queue: u32) -> Option<QueueHandle> {
         )));
     }
     reg.custom.get(&dw_queue).map(|(_, q)| q.clone())
+}
+
+fn current_pool(id: u32) -> Option<Arc<WorkQueue>> {
+    let current = WORKER_POOL.get();
+    if current.is_null() || id == MFASYNC_CALLBACK_QUEUE_LONG_FUNCTION {
+        return None;
+    }
+    let reg = work_queues().lock().unwrap_or_else(|e| e.into_inner());
+    let pool = match reg.standard.get(&id) {
+        Some(q) => q,
+        None => match reg.custom.get(&id)? {
+            (_, QueueHandle::Pool(q)) => q,
+            _ => return None,
+        },
+    };
+    (Arc::as_ptr(pool) == current).then(|| Arc::clone(pool))
+}
+
+// Win7 SP1 x64 MFPlat: IsQueueThread 0x288fc, BlockThread 0x31eec,
+// UnblockThread 0x31198. Only the standard pool gains a spare worker.
+pub unsafe extern "win64" fn MFIsQueueThread(id: u32) -> i32 {
+    i32::from(current_pool(id).is_some())
+}
+
+pub unsafe extern "win64" fn MFBlockThread() -> HRESULT {
+    current_pool(MFASYNC_CALLBACK_QUEUE_STANDARD).map_or(S_OK, |pool| pool.block())
+}
+
+pub unsafe extern "win64" fn MFUnblockThread() -> HRESULT {
+    if let Some(pool) = current_pool(MFASYNC_CALLBACK_QUEUE_STANDARD) {
+        match BLOCK_DEPTH.get() {
+            0 => {}
+            1 => pool.finish_block(),
+            depth => BLOCK_DEPTH.set(depth - 1),
+        }
+    }
+    S_OK
 }
 
 pub(in crate::misc) unsafe fn allocate_work_queue(
@@ -1328,6 +1758,15 @@ fn release_queue_chain(mut dw_work_queue: u32, cleanup: &mut QueueCleanup) -> HR
     }
 }
 
+unsafe fn callback_parameters(callback: *mut c_void, flags: &mut u32, queue: &mut u32) -> HRESULT {
+    match checked_method(callback, 3) {
+        Ok(get) => crate::call_guest8(
+            get, callback as u64, flags as *mut u32 as u64, queue as *mut u32 as u64, 0, 0, 0, 0, 0,
+        ) as HRESULT,
+        Err(hr) => hr,
+    }
+}
+
 /// Query `IMFAsyncCallback::GetParameters` (slot 3) to honor a callback's preferred work queue,
 /// falling back to `MFASYNC_CALLBACK_QUEUE_STANDARD` if `E_NOTIMPL` or unset.
 pub(super) unsafe fn callback_preferred_queue(p_callback: *mut c_void) -> u32 {
@@ -1336,13 +1775,7 @@ pub(super) unsafe fn callback_preferred_queue(p_callback: *mut c_void) -> u32 {
     }
     let mut flags = 0u32;
     let mut queue = 0u32;
-    let hr = com_call_slot(
-        p_callback,
-        3,
-        (&mut flags as *mut u32) as u64,
-        (&mut queue as *mut u32) as u64,
-        0,
-    );
+    let hr = callback_parameters(p_callback, &mut flags, &mut queue);
     if hr >= 0 && (is_standard_queue(queue) || lookup_queue(queue).is_some()) {
         queue
     } else {
@@ -1394,32 +1827,36 @@ unsafe fn enqueue_result(
     let Some(q) = lookup_queue(dw_queue) else {
         return MF_E_INVALID_WORKQUEUE;
     };
-    if let Some(gate) = reply_gate(p_result) {
-        return if gate.queue_id == dw_queue {
-            gate.signal(REPLY_RECEIVED)
-        } else {
-            E_INVALIDARG
-        };
-    }
-    // Ensure the async result carries a callback or completion event before scheduling it.
-    let target = match extract_async_target(p_result) {
-        Ok(target) => target,
+    let (result, target) = match acquire_result_and_target(p_result, true, true) {
+        Ok(AcquiredResult::Reply(gate)) => {
+            return if gate.queue_id == dw_queue {
+                gate.signal(REPLY_RECEIVED)
+            } else {
+                E_INVALIDARG
+            };
+        }
+        Ok(AcquiredResult::Ready { result: Some(result), target }) => (result, target),
+        Ok(AcquiredResult::Ready { result: None, .. }) => return E_INVALIDARG,
         Err(hr) => return hr,
     };
-    let Some(result) = ComPtr::retain(p_result) else {
-        return E_INVALIDARG;
-    };
+    enqueue_acquired_on_queue(q, dw_queue, l_priority, result, target, on_start, on_done, generation)
+}
+
+unsafe fn enqueue_acquired_on_queue(
+    q: QueueHandle,
+    dw_queue: u32,
+    l_priority: i32,
+    result: ComPtr,
+    target: AsyncTarget,
+    on_start: Option<Box<dyn FnOnce() -> HRESULT + Send>>,
+    on_done: Option<Box<dyn FnOnce() + Send>>,
+    generation: Option<u64>,
+) -> HRESULT {
     let mut reply = None;
     if let (QueueHandle::Serial(serial), Some(callback), None) = (&q, target.callback.as_ref(), &on_start) {
         let mut flags = 0u32;
         let mut queue = 0u32;
-        let hr = com_call_slot(
-            callback.as_ptr(),
-            3,
-            (&mut flags as *mut u32) as u64,
-            (&mut queue as *mut u32) as u64,
-            0,
-        );
+        let hr = callback_parameters(callback.as_ptr(), &mut flags, &mut queue);
         if hr >= 0 && flags & MFASYNC_REPLY_CALLBACK != 0 {
             match SerialReply::new(dw_queue, serial) {
                 Ok(receipt) => reply = Some(receipt),
@@ -1628,12 +2065,15 @@ unsafe fn schedule_on_timer(
     timeout_ms: i64,
     p_key: *mut u64,
 ) -> HRESULT {
-    if let Err(hr) = validate_target(p_result) {
-        return hr;
-    }
-    let Some(result) = ComPtr::retain(p_result) else {
-        return E_INVALIDARG;
+    let (result, target) = match acquire_result_and_target(p_result, true, false) {
+        Ok(AcquiredResult::Ready { result: Some(result), target }) => (result, target),
+        Ok(AcquiredResult::Ready { result: None, .. } | AcquiredResult::Reply(_)) => {
+            return E_INVALIDARG;
+        }
+        Err(hr) => return hr,
     };
+    // Release the temporary target pin outside any lock while `result` stays pinned.
+    drop(target);
     if let Err(hr) = timer.start() {
         return hr;
     }
@@ -1651,6 +2091,7 @@ unsafe fn schedule_on_timer(
     };
     let mut st = timer.state.lock().unwrap_or_else(|e| e.into_inner());
     if st.closed || !crate::misc::rtworkq::is_platform_active() {
+        drop(st);
         return super::MF_E_SHUTDOWN;
     }
     let key = loop {
@@ -1661,6 +2102,7 @@ unsafe fn schedule_on_timer(
         }
     };
     if st.entries.try_reserve(1).is_err() {
+        drop(st);
         return crate::types::E_OUTOFMEMORY;
     }
     st.entries.push(ScheduledEntry { key, start, delay, result });
@@ -1839,6 +2281,23 @@ pub(super) fn test_concurrent_initial_spawn_failure(
 }
 
 #[test]
+fn event_only_completion_rejects_wait_only_handle() {
+    use crate::kernel32::threads::{CreateEventExW, WaitForSingleObject};
+    use std::ptr::null_mut;
+    unsafe {
+        let event = CreateEventExW(null_mut(), std::ptr::null(), 0, crate::handles::EVENT_SYNCHRONIZE);
+        assert!(!event.is_null());
+        let mut result = null_mut();
+        assert_eq!(create_async_result(null_mut(), null_mut(), null_mut(), &mut result), S_OK);
+        (*result.cast::<AsyncResultObj>()).pub_hdr.h_event.store(event as usize, Ordering::Release);
+        assert_eq!(invoke_callback(result), 0x8007_0005u32 as HRESULT);
+        assert_eq!(WaitForSingleObject(event, 0), 258);
+        assert_eq!(com_call_release(result), 0);
+        assert!(crate::handles::event_grant(event).is_none());
+    }
+}
+
+#[test]
 fn stream_queue_lives_across_startup_and_can_be_released_by_its_worker() {
     use crate::misc::{mfplat, rtworkq};
     unsafe {
@@ -1884,5 +2343,340 @@ fn stream_queue_lives_across_startup_and_can_be_released_by_its_worker() {
         start.send(()).unwrap();
         assert_eq!(completed.recv_timeout(limit).unwrap(), MF_E_INVALID_WORKQUEUE);
         assert_eq!(rtworkq::RtwqShutdown(), S_OK);
+    }
+}
+
+#[test]
+fn forged_and_invalid_results_are_rejected_without_retaining() {
+    use crate::kernel32::threads::{CloseHandle, CreateEventW, ResetEvent, WaitForSingleObject};
+    use crate::misc::rtworkq;
+    use std::ptr::null_mut;
+
+    #[allow(dead_code)]
+    #[repr(C)]
+    struct ForeignEventResult {
+        hdr: MfAsyncResultHeader,
+        refs: AtomicU32,
+    }
+
+    unsafe extern "win64" fn foreign_qi(
+        _this: usize,
+        _riid: *const Guid,
+        out: *mut *mut c_void,
+    ) -> HRESULT {
+        if !out.is_null() {
+            std::ptr::write_unaligned(out, null_mut());
+        }
+        E_NOINTERFACE
+    }
+
+    unsafe extern "win64" fn foreign_add_ref(this: usize) -> u32 {
+        (&*(this as *const ForeignEventResult)).refs.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    unsafe extern "win64" fn foreign_release(this: usize) -> u32 {
+        let prev = (&*(this as *const ForeignEventResult)).refs.fetch_sub(1, Ordering::AcqRel);
+        prev.saturating_sub(1)
+    }
+
+    unsafe {
+        let event = CreateEventW(null_mut(), 1, 0, std::ptr::null());
+        assert!(!event.is_null());
+
+        // Keep the shorter forged header separate from stack outputs. A
+        // native result's private tail would otherwise overlap those slots.
+        let mut forged = Box::new(MfAsyncResultHeader {
+            vtbl: async_result_vtable().as_ptr(),
+            overlapped: std::cell::UnsafeCell::new([0u8; 32]),
+            p_callback: 0,
+            hr_status_result: AtomicI32::new(S_OK),
+            dw_bytes_transferred: AtomicU32::new(0),
+            h_event: AtomicUsize::new(event as usize),
+        });
+        let forged_ptr = std::ptr::addr_of_mut!(*forged).cast::<c_void>();
+        let mut out = null_mut();
+        assert!(!is_live_native_result(forged_ptr));
+        assert!(pin_native_result(forged_ptr).is_none());
+        assert!(reply_gate(forged_ptr).is_none());
+        assert_eq!(async_res_qi(forged_ptr as usize, &IID_IUnknown, &mut out), E_INVALIDARG);
+        assert_eq!(async_res_add_ref(forged_ptr as usize), 0);
+        assert_eq!(async_res_release(forged_ptr as usize), 0);
+        assert_eq!(async_res_get_state(forged_ptr as usize, &mut out), E_INVALIDARG);
+        assert_eq!(async_res_get_status(forged_ptr as usize), E_INVALIDARG);
+        assert_eq!(async_res_set_status(forged_ptr as usize, S_OK), E_INVALIDARG);
+        assert_eq!(async_res_get_object(forged_ptr as usize, &mut out), E_INVALIDARG);
+        assert!(async_res_get_state_no_add_ref(forged_ptr as usize).is_null());
+        assert_eq!(extract_async_target(forged_ptr).err(), Some(E_INVALIDARG));
+        assert_eq!(validate_target(forged_ptr), Err(E_INVALIDARG));
+
+        assert_eq!(rtworkq::RtwqStartup(), S_OK);
+        let mut key = 0u64;
+        assert_eq!(invoke_callback(forged_ptr), E_INVALIDARG);
+        assert_eq!(put_work_item_ex2(MFASYNC_CALLBACK_QUEUE_STANDARD, 0, forged_ptr), E_INVALIDARG);
+        assert_eq!(schedule_work_item_ex(forged_ptr, -10, &mut key), E_INVALIDARG);
+        assert_eq!(key, 0);
+        assert_eq!(WaitForSingleObject(event, 0), 258);
+
+        let invalid = 0x1234usize as *mut c_void;
+        assert_eq!(extract_async_target(invalid).err(), Some(E_INVALIDARG));
+        assert_eq!(validate_target(invalid), Err(E_INVALIDARG));
+        assert_eq!(invoke_callback(invalid), E_INVALIDARG);
+        assert_eq!(put_work_item_ex2(MFASYNC_CALLBACK_QUEUE_STANDARD, 0, invalid), E_INVALIDARG);
+        assert_eq!(schedule_work_item_ex(invalid, -10, &mut key), E_INVALIDARG);
+
+        forged.vtbl = 0xdead_beefusize as *const usize;
+        let forged_ptr = std::ptr::addr_of_mut!(*forged).cast::<c_void>();
+        assert_eq!(extract_async_target(forged_ptr).err(), Some(E_INVALIDARG));
+        assert_eq!(validate_target(forged_ptr), Err(E_INVALIDARG));
+        assert_eq!(invoke_callback(forged_ptr), E_INVALIDARG);
+        assert_eq!(put_work_item_ex2(MFASYNC_CALLBACK_QUEUE_STANDARD, 0, forged_ptr), E_INVALIDARG);
+        assert_eq!(schedule_work_item_ex(forged_ptr, -10, &mut key), E_INVALIDARG);
+        assert_eq!(WaitForSingleObject(event, 0), 258);
+
+        static FOREIGN_VTBL: OnceLock<[usize; 3]> = OnceLock::new();
+        let foreign_vtbl = FOREIGN_VTBL.get_or_init(|| {
+            register_vtable([
+                foreign_qi as *const () as usize,
+                foreign_add_ref as *const () as usize,
+                foreign_release as *const () as usize,
+            ])
+        });
+        let mut foreign = ForeignEventResult {
+            hdr: MfAsyncResultHeader {
+                vtbl: foreign_vtbl.as_ptr(),
+                overlapped: std::cell::UnsafeCell::new([0u8; 32]),
+                p_callback: 0x1234,
+                hr_status_result: AtomicI32::new(S_OK),
+                dw_bytes_transferred: AtomicU32::new(0),
+                h_event: AtomicUsize::new(event as usize),
+            },
+            refs: AtomicU32::new(1),
+        };
+        let foreign_ptr = (&mut foreign as *mut ForeignEventResult).cast::<c_void>();
+        assert_eq!(invoke_callback(foreign_ptr), E_INVALIDARG);
+        assert_eq!(put_work_item_ex2(MFASYNC_CALLBACK_QUEUE_STANDARD, 0, foreign_ptr), E_INVALIDARG);
+        assert_eq!(foreign.refs.load(Ordering::Acquire), 1);
+
+        foreign.hdr.p_callback = 0;
+        assert_eq!(invoke_callback(foreign_ptr), S_OK);
+        assert_eq!(WaitForSingleObject(event, 0), 0);
+        assert_eq!(ResetEvent(event), 1);
+        assert_eq!(put_work_item_ex2(MFASYNC_CALLBACK_QUEUE_STANDARD, 0, foreign_ptr), S_OK);
+        assert_eq!(WaitForSingleObject(event, 3000), 0);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while foreign.refs.load(Ordering::Acquire) != 1 {
+            assert!(Instant::now() < deadline, "foreign event-only result leaked reference");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        assert_eq!(rtworkq::RtwqShutdown(), S_OK);
+        assert_eq!(CloseHandle(event), 1);
+    }
+}
+
+#[test]
+fn reentrant_release_during_callbacks_keeps_native_result_alive() {
+    use crate::misc::rtworkq;
+    use std::ptr::null_mut;
+
+    #[allow(dead_code)]
+    #[repr(C)]
+    struct ReentrantCallback {
+        vtbl: *const usize,
+        refs: AtomicU32,
+        release_on_addref: AtomicUsize,
+        release_on_params: AtomicUsize,
+        invoked: AtomicU32,
+        done_mu: Mutex<bool>,
+        done_cv: Condvar,
+    }
+
+    unsafe extern "win64" fn cb_qi(
+        _this: usize,
+        _riid: *const Guid,
+        out: *mut *mut c_void,
+    ) -> HRESULT {
+        if !out.is_null() {
+            std::ptr::write_unaligned(out, null_mut());
+        }
+        E_NOINTERFACE
+    }
+
+    unsafe extern "win64" fn cb_add_ref(this: usize) -> u32 {
+        let cb = &*(this as *const ReentrantCallback);
+        let refs = cb.refs.fetch_add(1, Ordering::AcqRel) + 1;
+        let target = cb.release_on_addref.swap(0, Ordering::AcqRel);
+        if target != 0 {
+            com_call_release(target as *mut c_void);
+        }
+        refs
+    }
+
+    unsafe extern "win64" fn cb_release(this: usize) -> u32 {
+        let cb = &*(this as *const ReentrantCallback);
+        let prev = cb.refs.fetch_sub(1, Ordering::AcqRel);
+        if prev == 1 {
+            std::sync::atomic::fence(Ordering::Acquire);
+            drop(Box::from_raw(this as *mut ReentrantCallback));
+            0
+        } else {
+            prev.saturating_sub(1)
+        }
+    }
+
+    unsafe extern "win64" fn cb_get_params(
+        this: usize,
+        flags: *mut u32,
+        queue: *mut u32,
+    ) -> HRESULT {
+        let cb = &*(this as *const ReentrantCallback);
+        let target = cb.release_on_params.swap(0, Ordering::AcqRel);
+        if target != 0 {
+            com_call_release(target as *mut c_void);
+        }
+        if !flags.is_null() {
+            flags.write_unaligned(0);
+        }
+        if !queue.is_null() {
+            queue.write_unaligned(MFASYNC_CALLBACK_QUEUE_STANDARD);
+        }
+        S_OK
+    }
+
+    unsafe extern "win64" fn cb_invoke(this: usize, result: *mut c_void) -> HRESULT {
+        let cb = &*(this as *const ReentrantCallback);
+        if async_res_get_status(result as usize) == S_OK {
+            cb.invoked.fetch_add(1, Ordering::AcqRel);
+        }
+        let mut done = cb.done_mu.lock().unwrap_or_else(|e| e.into_inner());
+        *done = true;
+        cb.done_cv.notify_all();
+        S_OK
+    }
+
+    unsafe fn wait_done(cb: *const ReentrantCallback) {
+        let cb = &*cb;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut done = cb.done_mu.lock().unwrap_or_else(|e| e.into_inner());
+        while !*done {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            assert!(!rem.is_zero(), "timed out waiting for reentrant callback invocation");
+            done = cb.done_cv.wait_timeout(done, rem).unwrap_or_else(|e| e.into_inner()).0;
+        }
+        *done = false;
+    }
+
+    unsafe {
+        static VTBL: OnceLock<[usize; 5]> = OnceLock::new();
+        let vtbl = VTBL.get_or_init(|| {
+            register_vtable([
+                cb_qi as *const () as usize,
+                cb_add_ref as *const () as usize,
+                cb_release as *const () as usize,
+                cb_get_params as *const () as usize,
+                cb_invoke as *const () as usize,
+            ])
+        });
+        let cb = Box::into_raw(Box::new(ReentrantCallback {
+            vtbl: vtbl.as_ptr(),
+            refs: AtomicU32::new(1),
+            release_on_addref: AtomicUsize::new(0),
+            release_on_params: AtomicUsize::new(0),
+            invoked: AtomicU32::new(0),
+            done_mu: Mutex::new(false),
+            done_cv: Condvar::new(),
+        }));
+
+        for slot in [3usize, 6usize] {
+            let mut result = null_mut();
+            assert_eq!(create_async_result(cb.cast(), null_mut(), cb.cast(), &mut result), S_OK);
+            (*cb).release_on_addref.store(result as usize, Ordering::Release);
+            let mut out = null_mut();
+            assert_eq!(crate::com::com_call_slot(result, slot, (&mut out as *mut *mut c_void) as u64, 0, 0), S_OK);
+            assert_eq!(out, cb.cast());
+            assert!(!is_live_native_result(result));
+            com_call_release(out);
+        }
+
+        assert_eq!(rtworkq::RtwqStartup(), S_OK);
+
+        let mut res_invoke = null_mut();
+        assert_eq!(create_async_result(null_mut(), cb.cast(), null_mut(), &mut res_invoke), S_OK);
+        (*cb).release_on_params.store(res_invoke as usize, Ordering::Release);
+        assert_eq!(invoke_callback(res_invoke), S_OK);
+        wait_done(cb);
+
+        let mut res_enqueue = null_mut();
+        assert_eq!(create_async_result(null_mut(), cb.cast(), null_mut(), &mut res_enqueue), S_OK);
+        (*cb).release_on_addref.store(res_enqueue as usize, Ordering::Release);
+        assert_eq!(put_work_item_ex2(MFASYNC_CALLBACK_QUEUE_STANDARD, 0, res_enqueue), S_OK);
+        wait_done(cb);
+
+        let mut res_timer = null_mut();
+        assert_eq!(create_async_result(null_mut(), cb.cast(), null_mut(), &mut res_timer), S_OK);
+        (*cb).release_on_addref.store(res_timer as usize, Ordering::Release);
+        let mut key = 0u64;
+        assert_eq!(schedule_work_item_ex(res_timer, -1, &mut key), S_OK);
+        assert_ne!(key, 0);
+        wait_done(cb);
+
+        assert_eq!((*cb).invoked.load(Ordering::Acquire), 3);
+        assert_eq!(rtworkq::RtwqShutdown(), S_OK);
+        assert_eq!((*cb).refs.load(Ordering::Acquire), 1);
+        assert_eq!(com_call_release(cb.cast()), 0);
+    }
+}
+
+#[test]
+fn concurrent_final_release_races_safely_with_result_methods() {
+    use std::ptr::null_mut;
+    use std::sync::Barrier;
+
+    for iter in 0..128usize {
+        unsafe {
+            let mut result = null_mut();
+            assert_eq!(create_async_result(null_mut(), null_mut(), null_mut(), &mut result), S_OK);
+            let raw = result as usize;
+            let barrier = Arc::new(Barrier::new(2));
+            let b1 = Arc::clone(&barrier);
+            let b2 = Arc::clone(&barrier);
+
+            let releaser = std::thread::spawn(move || {
+                b1.wait();
+                com_call_release(raw as *mut c_void)
+            });
+            let reader = std::thread::spawn(move || {
+                b2.wait();
+                match iter % 5 {
+                    0 => {
+                        let hr = async_res_get_status(raw);
+                        assert!(hr == S_OK || hr == E_INVALIDARG);
+                    }
+                    1 => {
+                        let hr = async_res_set_status(raw, S_OK);
+                        assert!(hr == S_OK || hr == E_INVALIDARG);
+                    }
+                    2 => {
+                        let mut out = null_mut();
+                        let hr = async_res_qi(raw, &IID_IUnknown, &mut out);
+                        assert!(hr == S_OK || hr == E_INVALIDARG);
+                        if hr == S_OK {
+                            assert_eq!(out, raw as *mut c_void);
+                            com_call_release(out);
+                        }
+                    }
+                    3 => {
+                        assert!(reply_gate(raw as *mut c_void).is_none());
+                    }
+                    _ => {
+                        assert!(async_res_get_state_no_add_ref(raw).is_null());
+                    }
+                }
+            });
+
+            let _ = releaser.join().unwrap();
+            reader.join().unwrap();
+            assert!(!is_live_native_result(raw as *mut c_void));
+        }
     }
 }

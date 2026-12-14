@@ -454,6 +454,9 @@ pub use enumerate::{
 // @exports GdipEnumerateMetafileSrcRectDestRect GdipEnumerateMetafileSrcRectDestRectI
 
 mod playback;
+mod retail;
+pub use retail::GdipPlayTSClientRecord;
+// @exports GdipPlayTSClientRecord
 pub use playback::GdipPlayMetafileRecord;
 // @exports GdipPlayMetafileRecord
 
@@ -1527,6 +1530,7 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (627, "GdipConvertToEmfPlus"),
     (628, "GdipConvertToEmfPlusToFile"),
     (629, "GdipConvertToEmfPlusToStream"),
+    (630, "GdipPlayTSClientRecord"),
 ];
 
 // Both GraphicsPath methods are reserved in GDI+ 1.0. In particular,
@@ -3227,6 +3231,7 @@ pub unsafe extern "win64" fn GdiplusShutdown(token: usize) {
         tokens.remove(&token) && tokens.is_empty()
     };
     if now_empty {
+        retail::clear();
         images().lock().unwrap_or_else(|e| e.into_inner()).clear();
         matrices().lock().unwrap_or_else(|e| e.into_inner()).clear();
         brushes().lock().unwrap_or_else(|e| e.into_inner()).clear();

@@ -303,7 +303,8 @@ int main(void) {
     DispatchMessageW(&msg);
     CHECK(g_wheel_target == w1);
 
-    CHECK(NtUserSetProcessMousewheelRoutingMode(2));
+    FnSetProcessMousewheelRoutingMode set_routing = (void *)GetProcAddress(u32, MAKEINTRESOURCEA(2657));
+    CHECK(set_routing && set_routing(2));
     g_wheel_target = NULL;
     CHECK(SendInput(1, &wi, sizeof(INPUT)) == 1);
     CHECK(PeekMessageW(&msg, NULL, WM_MOUSEWHEEL, WM_MOUSEWHEEL, PM_REMOVE));

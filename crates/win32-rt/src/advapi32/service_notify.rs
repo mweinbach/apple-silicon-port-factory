@@ -131,6 +131,24 @@ pub(super) fn update(entry: &ServiceEntry, status: SERVICE_STATUS) {
     let mut all = entry.notifications.lock().unwrap();
     let old = {
         let mut current = entry.status.lock().unwrap();
+        if entry.name.eq_ignore_ascii_case("LanmanServer")
+            || entry.name.eq_ignore_ascii_case("LanmanWorkstation")
+        {
+            let mut run = entry.run.lock().unwrap();
+            match status.dwCurrentState {
+                4 if run.is_none() => {
+                    let start = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default();
+                    *run = Some(super::ServiceRun {
+                        start_secs: start.as_secs().min(u32::MAX as u64) as u32,
+                        permission_errors: 0,
+                    });
+                }
+                4..=7 => {} // running, pause or resume
+                _ => *run = None,
+            }
+        }
         if status.dwCurrentState == super::SERVICE_STOPPED {
             entry
                 .service_bits

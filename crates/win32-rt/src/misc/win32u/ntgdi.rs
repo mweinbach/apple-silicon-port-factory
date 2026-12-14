@@ -8,9 +8,14 @@
 //! - `halftone`: WDK 8-bpp format and CMY mask halftone palettes
 //! - `ddi`: `BRUSHOBJ`, `XLATEOBJ`, `EngComputeGlyphSet`, `EngGradientFill`,
 //!   `EngPlgBlt`, `PATHOBJ` clip lines, and `STROBJ` enumeration
+//! - `fontobj`: WDK `FONTOBJ` and `XFORMOBJ` realized font queries and 2D affine transforms
+//! - `font_services`: string bitmaps, font enumeration/change cookies, EUDC links,
+//!   embedded/ghost UFI fonts, monitor hardware IDs, and per-thread UMPD handles
 
 mod dc_ops;
 mod ddi;
+mod font_services;
+mod fontobj;
 mod halftone;
 mod icm;
 mod monitors;
@@ -27,6 +32,18 @@ pub use ddi::{
     NtGdiPATHOBJ_bEnumClipLines, NtGdiPATHOBJ_vEnumStartClipLines, NtGdiSTROBJ_bEnum,
     NtGdiSTROBJ_bEnumPositionsOnly, NtGdiSTROBJ_bGetAdvanceWidths, NtGdiSTROBJ_dwGetCodePage,
     NtGdiSTROBJ_vEnumStart, NtGdiXLATEOBJ_cGetPalette,
+};
+pub use font_services::{
+    NtGdiAddEmbFontToDC, NtGdiAddInitialFonts, NtGdiChangeGhostFont, NtGdiEnableEudc,
+    NtGdiEudcLoadUnloadLink, NtGdiGetEmbUFI, NtGdiGetEmbedFonts, NtGdiGetEudcTimeStampEx,
+    NtGdiGetMonitorID, NtGdiGetPublicFontTableChangeCookie, NtGdiGetStringBitmapW,
+    NtGdiQueryFontAssocInfo, NtGdiSetFontEnumeration, NtGdiSetPUMPDOBJ, StringBitmapHeader,
+};
+pub use fontobj::{
+    FontInfo, GlyphData, IfiMetrics, NtGdiFONTOBJ_cGetAllGlyphHandles, NtGdiFONTOBJ_cGetGlyphs,
+    NtGdiFONTOBJ_pQueryGlyphAttrs, NtGdiFONTOBJ_pfdg, NtGdiFONTOBJ_pifi,
+    NtGdiFONTOBJ_pvTrueTypeFontFile, NtGdiFONTOBJ_pxoGetXform, NtGdiFONTOBJ_vGetInfo,
+    NtGdiXFORMOBJ_bApplyXform, NtGdiXFORMOBJ_iGetXform, XFormL,
 };
 pub use halftone::{NtGdiHT_Get8BPPFormatPalette, NtGdiHT_Get8BPPMaskPalette};
 pub use icm::{NtGdiCheckBitmapBits, NtGdiCreateColorTransform, NtGdiDeleteColorTransform};

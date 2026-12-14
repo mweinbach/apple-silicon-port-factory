@@ -9,10 +9,7 @@ use crate::ntdll::{STATUS_INVALID_INFO_CLASS, STATUS_OBJECT_NAME_NOT_FOUND};
 use std::sync::Weak;
 
 const POLICY_VIEW_AUDIT_INFORMATION: u32 = 2;
-const POLICY_GET_PRIVATE_INFORMATION: u32 = 4;
 const POLICY_TRUST_ADMIN: u32 = 8;
-const POLICY_CREATE_ACCOUNT: u32 = 16;
-const POLICY_CREATE_SECRET: u32 = 32;
 const POLICY_SET_DEFAULT_QUOTA_LIMITS: u32 = 128;
 const POLICY_SET_AUDIT_REQUIREMENTS: u32 = 256;
 const POLICY_AUDIT_LOG_ADMIN: u32 = 512;
@@ -234,8 +231,6 @@ pub unsafe extern "win64" fn LsaSetInformationPolicy(
 
 fn policy_write(handle: HANDLE, required: u32) -> NTSTATUS {
     debug_assert_ne!(required & !POLICY_EXECUTE, 0);
-    // LsaOpenPolicy restricts all guest handles to POLICY_EXECUTE, so
-    // check_policy returns STATUS_INVALID_HANDLE or STATUS_ACCESS_DENIED.
     if let Err(e) = check_policy(handle, required) {
         return e;
     }
@@ -257,45 +252,38 @@ fn guest_sid(sid: *const u8) -> Result<Vec<u8>, NTSTATUS> {
     Ok(bytes)
 }
 
-const LOGON_RIGHTS: &[&str] = &[
-    "SeInteractiveLogonRight",
-    "SeNetworkLogonRight",
-    "SeBatchLogonRight",
-    "SeServiceLogonRight",
-    "SeDenyInteractiveLogonRight",
-    "SeDenyNetworkLogonRight",
-    "SeDenyBatchLogonRight",
-    "SeDenyServiceLogonRight",
-    "SeRemoteInteractiveLogonRight",
-    "SeDenyRemoteInteractiveLogonRight",
-];
-
 fn read_right(ptr: *const u8) -> Result<String, NTSTATUS> {
     let name = unicode_string(ptr as usize)?;
     if !PRIVILEGES
         .iter()
         .any(|(privilege, _)| name.eq_ignore_ascii_case(privilege))
-        && !LOGON_RIGHTS
+        && !accounts::SYSTEM_ACCESS_RIGHTS
             .iter()
-            .any(|right| name.eq_ignore_ascii_case(right))
+            .any(|(_, right)| name.eq_ignore_ascii_case(right))
     {
         return Err(STATUS_NO_SUCH_PRIVILEGE);
     }
     Ok(name)
 }
 
-// A single local account in the guest has the rights carried by the default
-// process token. There is no host policy, account or credential enumeration.
-fn guest_rights() -> Vec<&'static str> {
-    super::super::token_default_privileges()
-        .into_iter()
-        .filter_map(|(id, _)| {
-            PRIVILEGES
-                .iter()
-                .find(|(_, n)| *n as u64 == id)
-                .map(|&(name, _)| name)
-        })
-        .collect()
+pub unsafe extern "win64" fn LsaOpenAccount(
+    policy: HANDLE,
+    sid: *const u8,
+    desired: u32,
+    out: *mut HANDLE,
+) -> NTSTATUS {
+    accounts::open_account(policy, sid, desired, out)
+}
+
+pub unsafe extern "win64" fn LsaGetSystemAccessAccount(handle: HANDLE, out: *mut u32) -> NTSTATUS {
+    accounts::get_system_access_account(handle, out)
+}
+
+pub unsafe extern "win64" fn LsaEnumeratePrivilegesOfAccount(
+    handle: HANDLE,
+    out: *mut *mut u8,
+) -> NTSTATUS {
+    accounts::enumerate_privileges_of_account(handle, out)
 }
 
 fn valid_array_output(out: *mut *mut u8, count: *mut u32) -> bool {
@@ -315,10 +303,8 @@ pub unsafe extern "win64" fn LsaEnumerateAccountRights(
     count.write_unaligned(0);
     status((|| {
         check_lookup(handle)?;
-        if guest_sid(sid)? != super::super::token_user_sid() {
-            return Err(STATUS_OBJECT_NAME_NOT_FOUND);
-        }
-        let rights = guest_rights();
+        let rights = accounts::account_rights_for_sid(&guest_sid(sid)?)
+            .ok_or(STATUS_OBJECT_NAME_NOT_FOUND)?;
         if rights.is_empty() {
             return Err(STATUS_OBJECT_NAME_NOT_FOUND);
         }
@@ -335,15 +321,6 @@ pub unsafe extern "win64" fn LsaEnumerateAccountRights(
     })())
 }
 
-unsafe fn account_array(out: *mut *mut u8, count: *mut u32) -> Result<(), NTSTATUS> {
-    let sid = super::super::token_user_sid();
-    let mut block = Block::new(8, sid.len())?;
-    block.sid(0, &sid);
-    block.publish(out);
-    count.write_unaligned(1);
-    Ok(())
-}
-
 pub unsafe extern "win64" fn LsaEnumerateAccountsWithUserRight(
     handle: HANDLE,
     name: *const u8,
@@ -357,47 +334,17 @@ pub unsafe extern "win64" fn LsaEnumerateAccountsWithUserRight(
     count.write_unaligned(0);
     status((|| {
         check_policy(handle, POLICY_VIEW_LOCAL_INFORMATION | POLICY_LOOKUP_NAMES)?;
-        let rights = guest_rights();
-        if !name.is_null() {
-            let filter = read_right(name)?;
-            if !rights.iter().any(|r| r.eq_ignore_ascii_case(&filter)) {
-                return Err(STATUS_NO_MORE_ENTRIES);
-            }
-        }
-        if rights.is_empty() {
+        let filter = (!name.is_null()).then(|| read_right(name)).transpose()?;
+        let sids = accounts::sids_with_user_right(filter.as_deref());
+        if sids.is_empty() {
             return Err(STATUS_NO_MORE_ENTRIES);
         }
-        account_array(out, count)
-    })())
-}
-
-unsafe fn page(
-    handle: HANDLE,
-    cursor: *mut u32,
-    out: *mut *mut u8,
-    count: *mut u32,
-    domains: bool,
-) -> NTSTATUS {
-    if cursor.is_null()
-        || out.is_null()
-        || count.is_null()
-        || !valid_outputs(&[(cursor as usize, 4), (out as usize, 8), (count as usize, 4)])
-    {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let Ok(raw) = read::<4>(cursor as usize) else {
-        return STATUS_INVALID_PARAMETER;
-    };
-    out.write_unaligned(null_mut());
-    count.write_unaligned(0);
-    status((|| {
-        check_policy(handle, POLICY_VIEW_LOCAL_INFORMATION)?;
-        // The guest is a member of a workgroup and has zero trusted domains.
-        if domains || u32::from_le_bytes(raw) != 0 || guest_rights().is_empty() {
-            return Err(STATUS_NO_MORE_ENTRIES);
+        let mut block = Block::new(sids.len() * 8, sids.iter().map(Vec::len).sum())?;
+        for (i, sid) in sids.iter().enumerate() {
+            block.sid(i * 8, sid);
         }
-        account_array(out, count)?;
-        cursor.write_unaligned(1);
+        block.publish(out);
+        count.write_unaligned(sids.len() as u32);
         Ok(())
     })())
 }
@@ -406,30 +353,30 @@ pub unsafe extern "win64" fn LsaEnumerateAccounts(
     handle: HANDLE,
     cursor: *mut u32,
     out: *mut *mut u8,
-    _preferred: u32,
+    preferred: u32,
     count: *mut u32,
 ) -> NTSTATUS {
-    page(handle, cursor, out, count, false)
+    accounts::enumerate_accounts(handle, cursor, out, preferred, count)
 }
 
 pub unsafe extern "win64" fn LsaEnumerateTrustedDomains(
     handle: HANDLE,
     cursor: *mut u32,
     out: *mut *mut u8,
-    _preferred: u32,
+    preferred: u32,
     count: *mut u32,
 ) -> NTSTATUS {
-    page(handle, cursor, out, count, true)
+    trust::enumerate_trusted_domains(handle, cursor, out, preferred, count, false)
 }
 
 pub unsafe extern "win64" fn LsaEnumerateTrustedDomainsEx(
     handle: HANDLE,
     cursor: *mut u32,
     out: *mut *mut u8,
-    _preferred: u32,
+    preferred: u32,
     count: *mut u32,
 ) -> NTSTATUS {
-    page(handle, cursor, out, count, true)
+    trust::enumerate_trusted_domains(handle, cursor, out, preferred, count, true)
 }
 
 fn change_rights(
@@ -437,20 +384,22 @@ fn change_rights(
     sid: *const u8,
     names: *const u8,
     count: u32,
+    remove: bool,
     remove_all: bool,
 ) -> NTSTATUS {
     status((|| {
         check_lookup(handle)?;
-        guest_sid(sid)?;
+        let sid = guest_sid(sid)?;
+        let mut rights = Vec::new();
         if !remove_all {
             if names.is_null() || !(1..=1024).contains(&count) {
                 return Err(STATUS_INVALID_PARAMETER);
             }
             for i in 0..count {
-                read_right(names.wrapping_add(i as usize * 16))?;
+                rights.push(read_right(names.wrapping_add(i as usize * 16))?);
             }
         }
-        Err(policy_write(handle, POLICY_CREATE_ACCOUNT))
+        accounts::change_rights(handle, sid, &rights, remove, remove_all)
     })())
 }
 
@@ -460,7 +409,7 @@ pub unsafe extern "win64" fn LsaAddAccountRights(
     names: *const u8,
     count: u32,
 ) -> NTSTATUS {
-    change_rights(handle, sid, names, count, false)
+    change_rights(handle, sid, names, count, false, false)
 }
 
 pub unsafe extern "win64" fn LsaRemoveAccountRights(
@@ -470,87 +419,7 @@ pub unsafe extern "win64" fn LsaRemoveAccountRights(
     names: *const u8,
     count: u32,
 ) -> NTSTATUS {
-    change_rights(handle, sid, names, count, all != 0)
-}
-
-fn validate_ident(name: *const u8) -> Result<(), NTSTATUS> {
-    let text = unicode_string(name as usize)?;
-    if text.is_empty() || text.contains('\0') {
-        return Err(STATUS_INVALID_PARAMETER);
-    }
-    Ok(())
-}
-
-// No secret objects can be created with the guest policy access mask.
-// Never dereference any secret body or ask a host credential provider.
-pub unsafe extern "win64" fn LsaRetrievePrivateData(
-    handle: HANDLE,
-    key: *const u8,
-    value: *mut *mut u8,
-) -> NTSTATUS {
-    if key.is_null() || value.is_null() || !valid_outputs(&[(value as usize, 8)]) {
-        return STATUS_INVALID_PARAMETER;
-    }
-    value.write_unaligned(null_mut());
-    status((|| {
-        check_policy(handle, POLICY_GET_PRIVATE_INFORMATION)?;
-        validate_ident(key)?;
-        Err(STATUS_OBJECT_NAME_NOT_FOUND)
-    })())
-}
-
-pub unsafe extern "win64" fn LsaStorePrivateData(
-    handle: HANDLE,
-    key: *const u8,
-    _value: *const u8,
-) -> NTSTATUS {
-    if key.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    policy_write(handle, POLICY_CREATE_SECRET)
-}
-
-pub unsafe extern "win64" fn LsaSetSecret(
-    handle: HANDLE,
-    _current: *const u8,
-    _old: *const u8,
-) -> NTSTATUS {
-    // This takes a SECRET handle. A policy handle is a different type.
-    if handles::get_as::<Policy>(handle).is_some() {
-        return crate::ntdll::STATUS_OBJECT_TYPE_MISMATCH;
-    }
-    STATUS_INVALID_HANDLE
-}
-
-enum Trust {
-    Name(*const u8),
-    Sid(*const u8),
-}
-
-impl Trust {
-    fn validate(&self) -> Result<(), NTSTATUS> {
-        match self {
-            Trust::Name(name) => validate_ident(*name),
-            Trust::Sid(sid) => guest_sid(*sid).map(drop),
-        }
-    }
-}
-
-unsafe fn query_trust(handle: HANDLE, trust: Trust, class: u32, out: *mut *mut u8) -> NTSTATUS {
-    if out.is_null() || !valid_outputs(&[(out as usize, 8)]) {
-        return STATUS_INVALID_PARAMETER;
-    }
-    out.write_unaligned(null_mut());
-    status((|| {
-        let access = match class {
-            1 | 2 | 3 | 5 | 6 | 13 => POLICY_VIEW_LOCAL_INFORMATION,
-            4 | 7..=12 => POLICY_GET_PRIVATE_INFORMATION,
-            _ => return Err(STATUS_INVALID_INFO_CLASS),
-        };
-        check_policy(handle, access)?;
-        trust.validate()?;
-        Err(STATUS_OBJECT_NAME_NOT_FOUND)
-    })())
+    change_rights(handle, sid, names, count, true, all != 0)
 }
 
 pub unsafe extern "win64" fn LsaQueryTrustedDomainInfo(
@@ -559,7 +428,7 @@ pub unsafe extern "win64" fn LsaQueryTrustedDomainInfo(
     class: u32,
     out: *mut *mut u8,
 ) -> NTSTATUS {
-    query_trust(handle, Trust::Sid(sid), class, out)
+    trust::query_trusted_domain_by_sid(handle, sid, class, out)
 }
 
 pub unsafe extern "win64" fn LsaQueryTrustedDomainInfoByName(
@@ -568,30 +437,16 @@ pub unsafe extern "win64" fn LsaQueryTrustedDomainInfoByName(
     class: u32,
     out: *mut *mut u8,
 ) -> NTSTATUS {
-    query_trust(handle, Trust::Name(name), class, out)
+    trust::query_trusted_domain_by_name(handle, name, class, out)
 }
 
 pub unsafe extern "win64" fn LsaOpenTrustedDomainByName(
     handle: HANDLE,
     name: *const u8,
-    _access: u32,
+    access: u32,
     out: *mut HANDLE,
 ) -> NTSTATUS {
-    query_trust(handle, Trust::Name(name), 1, out.cast())
-}
-
-fn set_trust(handle: HANDLE, trust: Trust, class: u32, data: *const u8) -> NTSTATUS {
-    if data.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    if !(1..=13).contains(&class) {
-        return STATUS_INVALID_INFO_CLASS;
-    }
-    status((|| {
-        check_policy(handle, POLICY_TRUST_ADMIN)?;
-        trust.validate()?;
-        Err(STATUS_OBJECT_NAME_NOT_FOUND)
-    })())
+    trust::open_trusted_domain_by_name(handle, name, access, out)
 }
 
 pub unsafe extern "win64" fn LsaSetTrustedDomainInformation(
@@ -600,7 +455,7 @@ pub unsafe extern "win64" fn LsaSetTrustedDomainInformation(
     class: u32,
     data: *const u8,
 ) -> NTSTATUS {
-    set_trust(handle, Trust::Sid(sid), class, data)
+    trust::set_trusted_domain_by_sid(handle, sid, class, data)
 }
 
 pub unsafe extern "win64" fn LsaSetTrustedDomainInfoByName(
@@ -609,28 +464,21 @@ pub unsafe extern "win64" fn LsaSetTrustedDomainInfoByName(
     class: u32,
     data: *const u8,
 ) -> NTSTATUS {
-    set_trust(handle, Trust::Name(name), class, data)
+    trust::set_trusted_domain_by_name(handle, name, class, data)
 }
 
 pub unsafe extern "win64" fn LsaDeleteTrustedDomain(handle: HANDLE, sid: *const u8) -> NTSTATUS {
-    if sid.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    policy_write(handle, POLICY_TRUST_ADMIN)
+    trust::delete_trusted_domain(handle, sid)
 }
 
 pub unsafe extern "win64" fn LsaCreateTrustedDomainEx(
     handle: HANDLE,
     domain: *const u8,
     auth: *const u8,
-    _access: u32,
+    access: u32,
     out: *mut HANDLE,
 ) -> NTSTATUS {
-    if domain.is_null() || auth.is_null() || out.is_null() || !valid_outputs(&[(out as usize, 8)]) {
-        return STATUS_INVALID_PARAMETER;
-    }
-    out.write_unaligned(null_mut());
-    policy_write(handle, POLICY_TRUST_ADMIN)
+    trust::create_trusted_domain_ex(handle, domain, auth, access, out)
 }
 
 #[cfg(test)]
@@ -689,6 +537,98 @@ mod tests {
             let name = out.read_unaligned();
             assert_eq!(unicode_string(name as usize).unwrap(), "玩家");
             assert_eq!(LsaFreeMemory(name), STATUS_SUCCESS);
+        }
+    }
+
+    #[test]
+    fn account_view_is_independent_of_policy_access_and_lifetime() {
+        unsafe {
+            let policy = open(0);
+            let mut storage = [0x55u8; 10];
+            let out = storage.as_mut_ptr().add(1).cast::<HANDLE>();
+            let mut sid = crate::advapi32::token_user_sid();
+            assert_eq!(
+                LsaOpenAccount(policy, null(), 1, out),
+                STATUS_INVALID_PARAMETER
+            );
+            sid[8] ^= 1;
+            assert_eq!(
+                LsaOpenAccount(policy, sid.as_ptr(), 1, out),
+                STATUS_OBJECT_NAME_NOT_FOUND
+            );
+            sid[8] ^= 1;
+            assert_eq!(
+                LsaOpenAccount(policy, sid.as_ptr(), 2, out),
+                STATUS_ACCESS_DENIED
+            );
+            assert!(out.read_unaligned().is_null());
+            assert_eq!(
+                LsaOpenAccount(policy, sid.as_ptr(), GENERIC_EXECUTE, out),
+                0
+            );
+            let denied = out.read_unaligned();
+            let mut mask = 99;
+            assert_eq!(
+                LsaGetSystemAccessAccount(denied, &mut mask),
+                STATUS_ACCESS_DENIED
+            );
+            assert_eq!(mask, 99);
+            assert_eq!(LsaClose(denied), 0);
+            assert_eq!(
+                LsaOpenAccount(policy, sid.as_ptr(), MAXIMUM_ALLOWED, out),
+                0
+            );
+            let account = out.read_unaligned();
+            assert_eq!(LsaClose(policy), 0);
+            assert_eq!(LsaGetSystemAccessAccount(account, &mut mask), 0);
+            assert_eq!(mask, 0);
+            assert_eq!(LsaEnumeratePrivilegesOfAccount(account, out.cast()), 0);
+            let set = out.read_unaligned().cast::<u8>();
+            assert_eq!((storage[0], storage[9]), (0x55, 0x55));
+            assert_eq!(LsaClose(account), 0);
+            assert_eq!(
+                LsaGetSystemAccessAccount(account, &mut mask),
+                STATUS_INVALID_HANDLE
+            );
+            assert_eq!(set.cast::<u32>().read_unaligned(), 1);
+            assert_eq!(set.add(8).cast::<u64>().read_unaligned(), 23);
+            assert_eq!(LsaFreeMemory(set), 0);
+        }
+    }
+
+    #[test]
+    fn named_rights_share_account_handles_and_delete_empty_objects() {
+        let _admin = crate::advapi32::test_admin_token();
+        unsafe {
+            let policy = open(POLICY_ALL_ACCESS);
+            let sid = crate::advapi32::build_sid(5, &[21, 111, 222, 333, 2299]);
+            let names = ["SeBatchLogonRight", "SeBackupPrivilege"];
+            let mut block = Block::new(32, names.iter().map(|name| string_space(name)).sum()).unwrap();
+            for (i, name) in names.iter().enumerate() {
+                block.string(i * 16, name);
+            }
+            let mut rights = null_mut();
+            block.publish(&mut rights);
+            assert_eq!(LsaAddAccountRights(policy, sid.as_ptr(), rights, 2), STATUS_SUCCESS);
+            let mut handle = null_mut();
+            assert_eq!(LsaOpenAccount(policy, sid.as_ptr(), 1, &mut handle), STATUS_SUCCESS);
+            let mut mask = 0;
+            assert_eq!(LsaGetSystemAccessAccount(handle, &mut mask), STATUS_SUCCESS);
+            assert_eq!(mask, 4);
+            assert_eq!(LsaRemoveAccountRights(policy, sid.as_ptr(), 0, rights, 1), STATUS_SUCCESS);
+            assert_eq!(LsaGetSystemAccessAccount(handle, &mut mask), STATUS_SUCCESS);
+            assert_eq!(mask, 0);
+            let mut result = null_mut();
+            let mut count = 0;
+            assert_eq!(LsaEnumerateAccountRights(policy, sid.as_ptr(), &mut result, &mut count), STATUS_SUCCESS);
+            assert_eq!(count, 1);
+            assert_eq!(unicode_string(result as usize).unwrap(), names[1]);
+            assert_eq!(LsaFreeMemory(result), STATUS_SUCCESS);
+            assert_eq!(LsaRemoveAccountRights(policy, sid.as_ptr(), 0, rights.add(16), 1), STATUS_SUCCESS);
+            assert_eq!(LsaGetSystemAccessAccount(handle, &mut mask), STATUS_OBJECT_NAME_NOT_FOUND);
+            assert_eq!(LsaFreeMemory(rights), STATUS_SUCCESS);
+            assert_eq!(LsaClose(handle), STATUS_SUCCESS);
+            assert_eq!(LsaClose(policy), STATUS_SUCCESS);
         }
     }
 
@@ -782,13 +722,19 @@ mod tests {
             let policy = open(POLICY_VIEW_LOCAL_INFORMATION);
             let mut out = null_mut();
             // Class 7: PolicyReplicaSourceInformation (two empty LSA_UNICODE_STRINGs)
-            assert_eq!(LsaQueryInformationPolicy(policy, 7, &mut out), STATUS_SUCCESS);
+            assert_eq!(
+                LsaQueryInformationPolicy(policy, 7, &mut out),
+                STATUS_SUCCESS
+            );
             assert!(!out.is_null());
             assert_eq!(std::slice::from_raw_parts(out, 32), &[0u8; 32]);
             assert_eq!(LsaFreeMemory(out), STATUS_SUCCESS);
 
             // Class 8: PolicyDefaultQuotaInformation (QUOTA_LIMITS, 48 bytes)
-            assert_eq!(LsaQueryInformationPolicy(policy, 8, &mut out), STATUS_SUCCESS);
+            assert_eq!(
+                LsaQueryInformationPolicy(policy, 8, &mut out),
+                STATUS_SUCCESS
+            );
             let quota = std::slice::from_raw_parts(out, 48);
             assert_eq!(u64::from_le_bytes(quota[0..8].try_into().unwrap()), 0);
             assert_eq!(u64::from_le_bytes(quota[8..16].try_into().unwrap()), 0);
@@ -805,7 +751,10 @@ mod tests {
             assert_eq!(LsaFreeMemory(out), STATUS_SUCCESS);
 
             // Class 9: PolicyModificationInformation (ModifiedId + DatabaseCreationTime)
-            assert_eq!(LsaQueryInformationPolicy(policy, 9, &mut out), STATUS_SUCCESS);
+            assert_eq!(
+                LsaQueryInformationPolicy(policy, 9, &mut out),
+                STATUS_SUCCESS
+            );
             let modi = std::slice::from_raw_parts(out, 16);
             assert_eq!(i64::from_le_bytes(modi[0..8].try_into().unwrap()), 1);
             assert_eq!(
@@ -848,7 +797,13 @@ mod tests {
             );
             let mut trust_handle = 1usize as HANDLE;
             assert_eq!(
-                LsaCreateTrustedDomainEx(policy, dummy.as_ptr(), dummy.as_ptr(), 0, &mut trust_handle),
+                LsaCreateTrustedDomainEx(
+                    policy,
+                    dummy.as_ptr(),
+                    dummy.as_ptr(),
+                    0,
+                    &mut trust_handle
+                ),
                 STATUS_ACCESS_DENIED
             );
             assert!(trust_handle.is_null());

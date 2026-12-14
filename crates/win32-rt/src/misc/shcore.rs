@@ -19,12 +19,22 @@ use std::sync::atomic::{AtomicI32, AtomicPtr, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 mod counters;
+mod compatibility;
+mod private;
+pub(super) use private::IsNotifySuspended;
+use private::ScaleRelativePixelsForDevice;
+crate::win64_bridge!(fn ScaleRelativePixelsForDevice(i32, f32) -> i32);
 mod policies;
+pub(crate) use policies::library_policy_enabled;
 mod features;
 pub use features::{GetFeatureEnabledState, RecordFeatureUsage, SubscribeFeatureStateChangeNotification};
 // @exports GetFeatureEnabledState RecordFeatureUsage SubscribeFeatureStateChangeNotification
 
 mod scales;
+mod factory137;
+pub use factory137::DllGetClassObject;
+pub(crate) use factory137::reserve_guest_file_open;
+// @exports DllGetClassObject
 pub(crate) use scales::display_scales_changed;
 pub use scales::{
     GetDpiForShellUIComponent, RegisterScaleChangeEvent, RegisterScaleChangeNotifications,
@@ -38,6 +48,7 @@ pub use stream_text::{IStream_ReadStr, IStream_WriteStr};
 // @exports IStream_ReadStr IStream_WriteStr
 
 mod files;
+pub(super) use files::is_file_stream_table;
 pub(super) use files::ModeToCreateFileFlags;
 pub use files::{SHCreateStreamOnFileA, SHCreateStreamOnFileEx, SHCreateStreamOnFileW};
 // @exports SHCreateStreamOnFileA SHCreateStreamOnFileEx SHCreateStreamOnFileW
@@ -67,18 +78,26 @@ pub use registry::{
 mod winrt;
 pub use winrt::{
     CreateRandomAccessStreamOnFile, CreateRandomAccessStreamOverStream,
-    CreateStreamOverRandomAccessStream,
+    CreateStreamOverRandomAccessStream, DllGetActivationFactory,
 };
-// @exports CreateRandomAccessStreamOnFile CreateRandomAccessStreamOverStream CreateStreamOverRandomAccessStream
+// @exports CreateRandomAccessStreamOnFile CreateRandomAccessStreamOverStream CreateStreamOverRandomAccessStream DllGetActivationFactory
 
 pub static ORDINALS: &[(u16, &str)] = &[
+    (1, "#1"),
+    (100, "#100"),
+    (101, "#101"),
     (102, "#102"),
     (103, "#103"),
     (104, "#104"),
+    (105, "#105"),
+    (106, "#106"),
     (107, "#107"),
     (108, "#108"),
     (109, "#109"),
     (110, "#110"),
+    (111, "#111"),
+    (115, "#115"),
+    (116, "#116"),
     (120, "#120"),
     (121, "#121"),
     (122, "SHRegGetValueFromHKCUHKLM"),
@@ -86,9 +105,11 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (124, "#124"),
     (125, "#125"),
     (126, "#126"),
+    (127, "#127"),
     (130, "#130"),
     (131, "#131"),
     (132, "#132"),
+    (133, "#133"),
     (140, "#140"),
     (141, "#141"),
     (142, "#142"),
@@ -100,6 +121,7 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (152, "#152"),
     (153, "#153"),
     (160, "#160"),
+    (161, "#161"),
     (162, "#162"),
     (170, "#170"),
     (171, "#171"),
@@ -115,22 +137,87 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (186, "#186"),
     (187, "#187"),
     (188, "#188"),
+    (189, "#189"),
     (190, "#190"),
     (191, "#191"),
+    (192, "#192"),
     (193, "#193"),
     (200, "#200"),
+    (220, "#220"),
+    (222, "#222"),
+    (223, "#223"),
+    (224, "#224"),
+    (225, "#225"),
+    (226, "#226"),
+    (227, "#227"),
+    (228, "#228"),
+    (229, "#229"),
+    (230, "#230"),
+    (231, "#231"),
+    (232, "#232"),
+    (233, "#233"),
     (234, "#234"),
+    (240, "#240"),
+    (241, "#241"),
+    (242, "#242"),
+    (244, "#244"),
+    (245, "#245"),
+    (246, "#246"),
+    (247, "#247"),
+    (248, "#248"),
+    (249, "#249"),
+    (250, "#250"),
+    (251, "#251"),
+    (252, "#252"),
+    (253, "#253"),
+    (254, "#254"),
+    (255, "#255"),
+    (260, "#260"),
+    (261, "#261"),
+    (270, "#270"),
+    (280, "#280"),
     (281, "#281"),
+    (282, "#282"),
+    (283, "#283"),
+    (284, "#284"),
     (290, "#290"),
     (291, "#291"),
     (292, "#292"),
 ];
 
+mod streams54;
+mod scale54;
+pub(crate) mod scale157;
+
 #[rustfmt::skip]
 pub static EXTRA_EXPORTS: &[crate::Export] = &[
+    crate::Export { name: "#1", ptr: crate::Ptr(streams54::SHCreateReadOnlySharedMemoryStream as *const ()) },
+    crate::Export { name: "#100", ptr: crate::Ptr(streams54::SHManagedCreateStreamOnFile as *const ()) },
+    crate::Export { name: "#101", ptr: crate::Ptr(streams54::SHManagedCreateFile as *const ()) },
+    crate::Export { name: "#105", ptr: crate::Ptr(streams54::CreateTempStreamName as *const ()) },
+    crate::Export { name: "#111", ptr: crate::Ptr(streams54::CreateWritableSharedMemoryStream as *const ()) },
+    crate::Export { name: "#115", ptr: crate::Ptr(streams54::CreateRandomAccessStreamOnFileWithOptions as *const ()) },
+    crate::Export { name: "#116", ptr: crate::Ptr(streams54::RandomAccessStreamCopyAsync as *const ()) },
+    crate::Export { name: "#189", ptr: crate::Ptr(factory137::SHCreateOplockProvider as *const ()) },
+    crate::Export { name: "#225", ptr: crate::Ptr(scale157::CanOverrideScaleFactor as *const ()) },
+    crate::Export { name: "#226", ptr: crate::Ptr(scale157::GetScalingOverride as *const ()) },
+    crate::Export { name: "#227", ptr: crate::Ptr(factory137::RegisterScaleChangeSink as *const ()) },
+    crate::Export { name: "#228", ptr: crate::Ptr(scale54::SetDesignModeScaleFactor as *const ()) },
+    crate::Export { name: "#240", ptr: crate::Ptr(scale54::RegisterScaleChangeSinkForWindow as *const ()) },
+    crate::Export { name: "#245", ptr: crate::Ptr(scale54::RegisterScaleChangeNotificationsForWindow as *const ()) },
+    crate::Export { name: "#246", ptr: crate::Ptr(scale54::RevokeScaleChangeNotificationsForWindow as *const ()) },
+    crate::Export { name: "#249", ptr: crate::Ptr(scale54::UpdateScalingInfoCache as *const ()) },
+    crate::Export { name: "#250", ptr: crate::Ptr(scale54::RegisterCurrentWindowChangeListener as *const ()) },
+    crate::Export { name: "#251", ptr: crate::Ptr(scale54::RegisterWindowMonitorChangeListener as *const ()) },
+    crate::Export { name: "#252", ptr: crate::Ptr(scale54::UnregisterCurrentWindowChangeListener as *const ()) },
+    crate::Export { name: "#253", ptr: crate::Ptr(scale54::UnregisterWindowMonitorChangeListener as *const ()) },
+    crate::Export { name: "#254", ptr: crate::Ptr(scale54::AddCurrentWindowCandidate as *const ()) },
+    crate::Export { name: "#255", ptr: crate::Ptr(scale54::GetCurrentWindow as *const ()) },
+    crate::Export { name: "#270", ptr: crate::Ptr(streams54::SHCreateMemoryStreamOnSharedBuffer as *const ()) },
     Export { name: "#102", ptr: Ptr(super::shlwapi::SHIsEmptyStream as *const ()) },
     Export { name: "#103", ptr: Ptr(super::shlwapi::MapWin32ErrorToSTG as *const ()) },
     Export { name: "#104", ptr: Ptr(files::ModeToCreateFileFlags as *const ()) },
+    Export { name: "#106", ptr: Ptr(helpers::StreamCopyTo as *const ()) },
     Export { name: "#107", ptr: Ptr(stream_text::IStream_ReadStrLong as *const ()) },
     Export { name: "#108", ptr: Ptr(stream_text::IStream_WriteStrLong as *const ()) },
     Export { name: "#109", ptr: Ptr(helpers::SHCreateStreamOnModuleResourceW as *const ()) },
@@ -141,9 +228,11 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
     Export { name: "#124", ptr: Ptr(super::shlwapi::SHGetValueGoodBootA as *const ()) },
     Export { name: "#125", ptr: Ptr(super::shlwapi::SHGetValueGoodBootW as *const ()) },
     Export { name: "#126", ptr: Ptr(super::shlwapi::SHLoadRegUIStringW as *const ()) },
+    Export { name: "#127", ptr: Ptr(super::shlwapi::QuerySourceCreateFromKeyEx as *const ()) },
     Export { name: "#130", ptr: Ptr(counters::SHGlobalCounterGetValue as *const ()) },
     Export { name: "#131", ptr: Ptr(counters::SHGlobalCounterIncrement as *const ()) },
     Export { name: "#132", ptr: Ptr(counters::SHGlobalCounterDecrement as *const ()) },
+    Export { name: "#133", ptr: Ptr(counters::SHGlobalCounterSetValue as *const ()) },
     Export { name: "#140", ptr: Ptr(super::shlwapi::IUnknown_ProfferService as *const ()) },
     Export { name: "#141", ptr: Ptr(helpers::IUnknown_RemoveBackReferences as *const ()) },
     Export { name: "#142", ptr: Ptr(super::shlwapi::IUnknown_GetClassID as *const ()) },
@@ -155,6 +244,7 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
     Export { name: "#152", ptr: Ptr(helpers::SHUnicodeToAnsiCPAlloc as *const ()) },
     Export { name: "#153", ptr: Ptr(helpers::SHAnsiToUnicodeCPAlloc as *const ()) },
     Export { name: "#160", ptr: Ptr(super::shlwapi::SHWaitForSendMessageThread as *const ()) },
+    Export { name: "#161", ptr: Ptr(super::shlwapi::SHWaitForThreadWithWakeMask as *const ()) },
     Export { name: "#162", ptr: Ptr(super::shlwapi::SHQueueUserWorkItem as *const ()) },
     Export { name: "#170", ptr: Ptr(super::shlwapi::PathIsNetworkPathW as *const ()) },
     Export { name: "#171", ptr: Ptr(super::shlwapi::PathIsNetworkPathA as *const ()) },
@@ -172,10 +262,31 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
     Export { name: "#188", ptr: Ptr(super::shlwapi::SHCreateWorkerWindowW as *const ()) },
     Export { name: "#190", ptr: Ptr(policies::SHWindowsPolicy as *const ()) },
     Export { name: "#191", ptr: Ptr(policies::SHWindowsPolicyGetValue as *const ()) },
+    Export { name: "#192", ptr: Ptr(compatibility::IsAppCompatModeEnabled as *const ()) },
     Export { name: "#193", ptr: Ptr(super::shlwapi::SHGetObjectCompatFlags as *const ()) },
     Export { name: "#200", ptr: Ptr(super::shlwapi::GUIDFromStringW as *const ()) },
+    Export { name: "#220", ptr: Ptr(private::GetPhysicalDpiForDevice as *const ()) },
+    Export { name: "#222", ptr: Ptr(crate::bridge_entry!(ScaleRelativePixelsForDevice)) },
+    Export { name: "#223", ptr: Ptr(private::PhysicalRectFromScaledRect as *const ()) },
+    Export { name: "#224", ptr: Ptr(private::ScaleAndMapRelativeRectForDevice as *const ()) },
+    Export { name: "#229", ptr: Ptr(private::GetProposedScaleFactorForWindow as *const ()) },
+    Export { name: "#230", ptr: Ptr(private::SHSetWindowSubclass as *const ()) },
+    Export { name: "#231", ptr: Ptr(private::SHGetWindowSubclassData as *const ()) },
+    Export { name: "#232", ptr: Ptr(private::SHRemoveWindowSubclass as *const ()) },
+    Export { name: "#233", ptr: Ptr(super::uxtheme::DefSubclassProc as *const ()) },
     Export { name: "#234", ptr: Ptr(super::shlwapi::SHRegisterClassW as *const ()) },
+    Export { name: "#241", ptr: Ptr(private::ScaleAndMapRelativeRect as *const ()) },
+    Export { name: "#242", ptr: Ptr(private::RelativeRectFromPhysicalRectWithScale as *const ()) },
+    Export { name: "#244", ptr: Ptr(private::GetScaleFactorForWindow as *const ()) },
+    Export { name: "#247", ptr: Ptr(private::GetOverrideScaleFactorForWindow as *const ()) },
+    Export { name: "#248", ptr: Ptr(private::GetSystemScaleFactorForWindow as *const ()) },
+    Export { name: "#260", ptr: Ptr(private::PhysicalRectFromRelativeRectWithScales as *const ()) },
+    Export { name: "#261", ptr: Ptr(private::RelativeRectFromPhysicalRectWithScales as *const ()) },
+    Export { name: "#280", ptr: Ptr(compatibility::create_directory_helper as *const ()) },
     Export { name: "#281", ptr: Ptr(super::shell32::Win32CreateDirectory as *const ()) },
+    Export { name: "#282", ptr: Ptr(private::SuspendSHNotify as *const ()) },
+    Export { name: "#283", ptr: Ptr(private::ResumeSHNotify as *const ()) },
+    Export { name: "#284", ptr: Ptr(IsNotifySuspended as *const ()) },
     Export { name: "#290", ptr: Ptr(super::shell32::SHCreateDirectoryExW as *const ()) },
     Export { name: "#291", ptr: Ptr(super::shell32::SHCreateDirectoryExA as *const ()) },
     Export { name: "#292", ptr: Ptr(super::shell32::SHCreateDirectory as *const ()) },

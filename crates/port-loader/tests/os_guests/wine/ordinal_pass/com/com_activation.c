@@ -47,6 +47,7 @@ int main(void) {
     register_fn reg = (register_fn)(void *)GetProcAddress(com,"CoRegisterActivationFilter");
     register_fn again = (register_fn)(void *)GetProcAddress(ole,"CoRegisterActivationFilter");
     register_fn server = (register_fn)(void *)GetProcAddress(ole,"CoRegisterSurrogate");
+    BOOL (WINAPI *is_surrogate)(void) = (void *)GetProcAddress(com,"InternalCoIsSurrogateProcess");
     register_id_fn special = (register_id_fn)(void *)GetProcAddress(com,"CoRegisterSurrogateEx");
     register_id_fn channel = (register_id_fn)(void *)GetProcAddress(com,"CoRegisterChannelHook");
     debug_fn debug = (debug_fn)(void *)GetProcAddress(ole,"DllDebugObjectRPCHook");
@@ -75,7 +76,9 @@ int main(void) {
     CHECK(debug(FALSE,NULL) && hook.refs == 3 && hook.calls == 0);
     CHECK(special(&original,&surrogate) == E_INVALIDARG);
     CHECK(special(&original,NULL) == E_NOTIMPL && surrogate.refs == 1);
+    CHECK(is_surrogate && !is_surrogate());
     CHECK(server(&surrogate) == S_OK && surrogate.refs == 2);
+    CHECK(is_surrogate() == TRUE);
     CHECK(server(&surrogate) == CO_E_ALREADYINITIALIZED && surrogate.refs == 2);
     uninit();
     puts("PASS com_activation");

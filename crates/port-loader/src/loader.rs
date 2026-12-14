@@ -939,10 +939,25 @@ impl Loader {
         cfg: &w::kernel32::module::DllSearchConfig,
     ) -> (Option<PathBuf>, bool) {
         use w::kernel32::module::*;
+        use std::os::unix::fs::MetadataExt;
 
         let mut skipped = Vec::new();
         let mut find_valid = |dir: &Path| -> Option<PathBuf> {
             let p = find_in_dir_ci(dir, norm)?;
+            // An executable in System32 can find a parent runner's on-disk
+            // builtin through the application directory, CWD or a mount alias.
+            // Its thunks have no dispatch registrations in this process. Apply
+            // the same exclusion as the System32 search step below, leaving
+            // the routing policy and search flags to decide builtin fallback.
+            if opts.flags & DATAFILE_LOAD_FLAGS_MASK == 0 && w::find_builtin(norm).is_some() {
+                if let Some(system) = w::path::to_host(r"C:\Windows\System32") {
+                    if let (Ok(a), Ok(b)) = (dir.metadata(), system.metadata()) {
+                        if (a.dev(), a.ino()) == (b.dev(), b.ino()) {
+                            return None;
+                        }
+                    }
+                }
+            }
             accept_search_candidate(norm, p, &mut skipped)
         };
 
@@ -2229,6 +2244,7 @@ impl Loader {
                 &format!("DllMain({})", m.name),
             );
             m.notify(true);
+            let _active = unsafe { w::ntdll::activate_module(m.base) };
             let reserved = if static_load { 1usize } else { 0 };
             m.call_tls_callbacks(DLL_PROCESS_ATTACH);
             let entry = m.entry();

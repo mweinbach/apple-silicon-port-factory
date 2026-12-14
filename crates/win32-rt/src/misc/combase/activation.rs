@@ -68,6 +68,11 @@ pub unsafe extern "win64" fn CoRegisterSurrogate(surrogate: *mut c_void) -> HRES
     register(&SURROGATE, surrogate, 4)
 }
 
+// Win64 combase RVA 0x16be30 tests the process surrogate pointer.
+pub extern "win64" fn InternalCoIsSurrogateProcess() -> BOOL {
+    BOOL::from(SURROGATE.get().is_some())
+}
+
 pub unsafe extern "win64" fn CoRegisterSurrogateEx(
     appid: *const Guid,
     reserved: *mut c_void,

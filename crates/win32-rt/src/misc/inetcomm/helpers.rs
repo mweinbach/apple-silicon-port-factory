@@ -1165,7 +1165,7 @@ pub unsafe extern "win64" fn MimeOleParseRfc822AddressW(
 // 6. MimeOleConvertEnrichedToHTML (RFC 1896 text/enriched -> HTML)
 // ---------------------------------------------------------------------------
 
-unsafe fn read_all_stream(src: LPVOID, limit: usize) -> Result<Vec<u8>, HRESULT> {
+pub(super) unsafe fn read_all_stream(src: LPVOID, limit: usize) -> Result<Vec<u8>, HRESULT> {
     if src.is_null() {
         return Err(E_INVALIDARG);
     }
@@ -1700,6 +1700,47 @@ pub unsafe extern "win64" fn MimeOleGetCertsFromThumbprints(
     S_OK
 }
 
+// ---------------------------------------------------------------------------
+// 10. MimeOleUnEscapeStringInPlace
+// ---------------------------------------------------------------------------
+
+/// Removes backslash escapes (`\`) before `\`, `"`, `(`, and `)` in place,
+/// shifting remaining bytes left and NUL-terminating the result.
+///
+/// Prototype from Microsoft Windows 10 SDK `10.0.16299.0/um/mimeole.idl:3476-3477`
+/// (`MIMEOLEAPI MimeOleUnEscapeStringInPlace(_Inout_opt_ LPSTR pszIn);`) and
+/// Microsoft Learn `MimeOleUnEscapeStringInPlace`.
+pub unsafe extern "win64" fn MimeOleUnEscapeStringInPlace(psz_in: LPSTR) -> HRESULT {
+    if psz_in.is_null() {
+        return E_INVALIDARG;
+    }
+    let Ok(raw) = read_terminated_bytes::<1>(psz_in as usize, strings::DEFAULT_MAX_STR_LEN) else {
+        return E_INVALIDARG;
+    };
+    if inaccessible(psz_in as usize, raw.len() + 1, true).is_some() {
+        return E_INVALIDARG;
+    }
+    let mut write_idx = 0usize;
+    let mut read_idx = 0usize;
+    while read_idx < raw.len() {
+        let b = raw[read_idx];
+        if b == b'\\' && read_idx + 1 < raw.len() {
+            let next = raw[read_idx + 1];
+            if matches!(next, b'\\' | b'"' | b'(' | b')') {
+                ptr::write_unaligned(psz_in.add(write_idx), next);
+                write_idx += 1;
+                read_idx += 2;
+                continue;
+            }
+        }
+        ptr::write_unaligned(psz_in.add(write_idx), b);
+        write_idx += 1;
+        read_idx += 1;
+    }
+    ptr::write_unaligned(psz_in.add(write_idx), 0);
+    S_OK
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1911,6 +1952,16 @@ mod tests {
             );
             assert_eq!(cs[0], CERTIFICATE_NOT_PRESENT);
             assert!(certs[0].is_null());
+
+            // MimeOleUnEscapeStringInPlace
+            assert_eq!(MimeOleUnEscapeStringInPlace(ptr::null_mut()), E_INVALIDARG);
+            let mut esc = b"\\\"Alice \\(A\\)\\\\B\\\"\\x\\\0".to_vec();
+            assert_eq!(MimeOleUnEscapeStringInPlace(esc.as_mut_ptr()), S_OK);
+            assert_eq!(strings::from_ansi(esc.as_ptr()), "\"Alice (A)\\B\"\\x\\");
+
+            let mut empty = [0u8; 1];
+            assert_eq!(MimeOleUnEscapeStringInPlace(empty.as_mut_ptr()), S_OK);
+            assert_eq!(empty[0], 0);
         }
     }
 }

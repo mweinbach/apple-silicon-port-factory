@@ -15,6 +15,8 @@ macro_rules! bound {
 #[test]
 fn verified_exports_bind_with_exact_win64_signatures_and_rejected_stay_wine_stubs() {
     bound!(NtGdiDestroyPhysicalMonitor(HANDLE) -> NTSTATUS);
+    bound!(NtUserDisplayConfigSetDeviceInfo(*const u8) -> NTSTATUS);
+    bound!(NtUserSetDisplayConfig(u32, *const u8, u32, *const u8, u32) -> i32);
     bound!(NtUserGetAltTabInfo(HWND, i32, *mut u8, *mut u8, u32, BOOL) -> BOOL);
     bound!(NtUserIsTouchWindow(HWND, *mut u32) -> BOOL);
     bound!(NtUserRegisterTasklist(HWND) -> BOOL);
@@ -61,6 +63,9 @@ fn verified_exports_bind_with_exact_win64_signatures_and_rejected_stay_wine_stub
     bound!(NtUserWindowFromPhysicalPoint(POINT) -> HWND);
 
     for promoted in [
+        "NtUserLoadKeyboardLayoutEx",
+        "NtUserInjectGesture",
+        "NtUserReportInertia",
         "NtUserDisableProcessWindowsGhosting",
         "NtUserAllowSetForegroundWindow",
         "NtGdiCheckBitmapBits",
@@ -75,12 +80,9 @@ fn verified_exports_bind_with_exact_win64_signatures_and_rejected_stay_wine_stub
         assert!(!crate::is_wine_stub(ptr), "{promoted} must reach a provider");
     }
     for rejected in [
-        "NtUserDisplayConfigSetDeviceInfo",
         "NtUserInitialize",
-        "NtUserLoadKeyboardLayoutEx",
         "NtUserRegisterLogonProcess",
         "NtUserRegisterUserApiHook",
-        "NtUserSetDisplayConfig",
         "NtUserSetWindowStationUser",
         "NtUserUnregisterUserApiHook",
     ] {

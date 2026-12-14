@@ -419,6 +419,9 @@ unsafe fn set_wall_time(st: *const SYSTEMTIME, local: bool) -> BOOL {
         log::warn!("{api} denied a privileged request because the guest clock is read-only (ERROR_NOT_SUPPORTED)");
     }
     crate::teb::set_last_error(error);
+    if local {
+        crate::misc::kernelbase::invalidate_tz_specific_cache();
+    }
     FALSE
 }
 
@@ -801,6 +804,16 @@ fn transition_ticks(rule: SYSTEMTIME, year: i64) -> Option<i128> {
 }
 
 impl ZoneInfo {
+    fn to_bytes(self) -> [u8; 172] {
+        let mut raw = [0u8; 172];
+        unsafe { raw.as_mut_ptr().cast::<Self>().write_unaligned(self) };
+        raw
+    }
+
+    fn from_bytes(raw: [u8; 172]) -> Self {
+        unsafe { raw.as_ptr().cast::<Self>().read_unaligned() }
+    }
+
     fn with_host_names(self, year: u16) -> Self {
         zones::host_key().and_then(|key| self.with_windows_names(&key, year)).unwrap_or(self)
     }
@@ -848,8 +861,12 @@ impl ZoneInfo {
         if self.daylight_date.wMonth != 0 {
             let base = if to_utc { raw } else { raw - bias };
             let year = civil_from_days(base.div_euclid(TICKS_PER_DAY) as i64 - 134774).0;
-            let start = transition_ticks(self.daylight_date, year)?;
-            let end = transition_ticks(self.standard_date, year)?;
+            let (start, end) = crate::misc::kernelbase::lookup_or_compute_cutovers(
+                &self.to_bytes(), year, || Some((
+                    transition_ticks(self.daylight_date, year)?,
+                    transition_ticks(self.standard_date, year)?,
+                )),
+            )?;
             let daylight = self.daylight_bias as i128 * TICKS_PER_MINUTE;
             let standard = self.standard_bias as i128 * TICKS_PER_MINUTE;
             let after_start = (if to_utc { base } else { base - standard }) >= start;
@@ -876,20 +893,25 @@ unsafe fn convert_zone_time(
     if source.is_null() || dest.is_null() {
         return invalid_time_parameter();
     }
-    let date = source.read_unaligned();
-    let Some(ticks) = systemtime_to_filetime(&date) else { return invalid_time_parameter() };
-    let info = if dynamic {
-        match zone_for_year(zone, date.wYear) {
-            Ok(info) => info,
-            Err(e) => {
-                crate::teb::set_last_error(e);
-                return FALSE;
-            }
+    let date = match super::guest::read::<16>(source.cast()) {
+        Ok(raw) => raw.as_ptr().cast::<SYSTEMTIME>().read_unaligned(),
+        Err(e) => {
+            crate::teb::set_last_error(e);
+            return FALSE;
         }
-    } else if zone.is_null() {
-        local_zone(0)
+    };
+    let Some(ticks) = systemtime_to_filetime(&date) else { return invalid_time_parameter() };
+    let info = if dynamic || zone.is_null() {
+        zone_for_year(zone, if dynamic { date.wYear } else { 0 })
     } else {
-        zone.cast::<ZoneInfo>().read_unaligned()
+        super::guest::read(zone).map(ZoneInfo::from_bytes)
+    };
+    let info = match info {
+        Ok(info) => info,
+        Err(e) => {
+            crate::teb::set_last_error(e);
+            return FALSE;
+        }
     };
     let Some(mut result) = info.convert(ticks, to_utc) else { return invalid_time_parameter() };
     if dynamic && !to_utc && result.wYear != date.wYear {
@@ -905,7 +927,12 @@ unsafe fn convert_zone_time(
         let Some(corrected) = other.convert(ticks, false) else { return invalid_time_parameter() };
         result = corrected;
     }
-    dest.write_unaligned(result);
+    let mut bytes = [0u8; size_of::<SYSTEMTIME>()];
+    bytes.as_mut_ptr().cast::<SYSTEMTIME>().write_unaligned(result);
+    if let Err(e) = super::guest::write(dest, &bytes) {
+        crate::teb::set_last_error(e);
+        return FALSE;
+    }
     TRUE
 }
 
@@ -945,30 +972,35 @@ unsafe fn zone_key(zone: *const u8) -> Result<String, u32> {
     if zone.is_null() {
         return Err(err::ERROR_INVALID_PARAMETER);
     }
-    let name = zone.add(172).cast::<u16>();
-    let mut units = [0u16; 128];
-    for (i, unit) in units.iter_mut().enumerate() {
-        *unit = name.add(i).read_unaligned();
-        if *unit == 0 {
-            let key = String::from_utf16(&units[..i]).map_err(|_| err::ERROR_INVALID_PARAMETER)?;
-            if key.contains(['/', '\\']) {
-                return Err(err::ERROR_INVALID_PARAMETER);
-            }
-            return Ok(key);
-        }
+    if (zone as usize).checked_add(428).is_none() {
+        return Err(err::ERROR_NOACCESS);
     }
-    Err(err::ERROR_INVALID_PARAMETER)
+    let units = super::guest::wide(zone.wrapping_add(172).cast(), 128)?;
+    let key = String::from_utf16(&units).map_err(|_| err::ERROR_INVALID_PARAMETER)?;
+    if key.contains(['/', '\\']) {
+        return Err(err::ERROR_INVALID_PARAMETER);
+    }
+    Ok(key)
 }
 
 unsafe fn zone_for_year(zone: *const u8, year: u16) -> Result<ZoneInfo, u32> {
+    use crate::misc::kernelbase::lookup_or_compute_zone_for_year;
     if zone.is_null() {
-        let host = local_zone(year);
-        let year = if year == 0 { local_year(now_unix()) } else { year };
-        return Ok(host.with_host_names(year));
+        return lookup_or_compute_zone_for_year(None, year, false, || {
+            let host = local_zone(year);
+            let effective = if year == 0 { local_year(now_unix()) } else { year };
+            Ok(host.with_host_names(effective).to_bytes())
+        }).map(ZoneInfo::from_bytes);
     }
     let key = zone_key(zone)?;
-    let disabled = zone.add(428).read() != 0;
-    let named = zones::for_year(&key, year, disabled);
+    let disabled = super::guest::read::<1>(zone.wrapping_add(428))?[0] != 0;
+    lookup_or_compute_zone_for_year(Some(&key), year, disabled, || {
+        named_zone_for_year(&key, year, disabled).map(ZoneInfo::to_bytes)
+    }).map(ZoneInfo::from_bytes)
+}
+
+fn named_zone_for_year(key: &str, year: u16, disabled: bool) -> Result<ZoneInfo, u32> {
+    let named = zones::for_year(key, year, disabled);
     if matches!(named, Err(err::ERROR_FILE_NOT_FOUND)) {
         // An unmatched current zone keeps its host abbreviation. In that
         // case the host can still supply historical rules for that zone.
@@ -1033,7 +1065,10 @@ pub unsafe extern "win64" fn GetTimeZoneInformationForYear(
     }
     match zone_for_year(zone, year) {
         Ok(info) => {
-            out.cast::<ZoneInfo>().write_unaligned(info);
+            if let Err(e) = super::guest::write(out, &info.to_bytes()) {
+                crate::teb::set_last_error(e);
+                return FALSE;
+            }
             TRUE
         }
         Err(e) => {

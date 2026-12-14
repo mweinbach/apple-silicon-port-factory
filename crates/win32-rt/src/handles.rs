@@ -714,9 +714,41 @@ const MAX_FAST_INDEX: usize = MAX_CHUNKS * CHUNK_SIZE;
 
 const SLOT_LIVE: u32 = 1 << 31;
 const SLOT_FLAGS_MASK: u32 = HANDLE_FLAG_INHERIT | HANDLE_FLAG_PROTECT_FROM_CLOSE;
+// Store denied event rights beside the public flags so publication, duplication
+// and close need no side table. Ordinary CreateEvent handles have full access.
+const EVENT_ALL_ACCESS: u32 = 0x001f_0003;
+pub(crate) const EVENT_QUERY_STATE: u32 = 1;
+pub(crate) const EVENT_MODIFY_STATE: u32 = 2;
+pub(crate) const EVENT_SYNCHRONIZE: u32 = 0x0010_0000;
+const EVENT_DENIED_MASK: u32 = EVENT_ALL_ACCESS << 2;
+
+pub(crate) fn event_flags(access: u32) -> u32 {
+    if access & (0x1000_0000 | 0x0200_0000) != 0 { // GENERIC_ALL / MAXIMUM_ALLOWED
+        return 0;
+    }
+    let mut granted = access;
+    if access & 0x8000_0000 != 0 { granted |= 0x20001; }
+    if access & 0x4000_0000 != 0 { granted |= 0x20002; }
+    if access & 0x2000_0000 != 0 { granted |= 0x120000; }
+    (!granted & EVENT_ALL_ACCESS) << 2
+}
+
+pub(crate) fn event_grant(h: HANDLE) -> Option<u32> {
+    slot_flags(h).map(|flags| EVENT_ALL_ACCESS & !(flags >> 2))
+}
+
+// Call after resolving the object. Closed slots must not regain full access.
+pub(crate) fn event_access(h: HANDLE, required: u32) -> Result<(), u32> {
+    let grant = event_grant(h).ok_or(err::ERROR_INVALID_HANDLE)?;
+    if grant & required != required {
+        return Err(err::ERROR_ACCESS_DENIED);
+    }
+    Ok(())
+}
 
 struct HandleSlot {
     /// Bit 31: `SLOT_LIVE` (1 iff slot currently holds an open handle).
+    /// Bits 2..22: denied event access bits.
     /// Bits 0..1: Win32 handle flags (`INHERIT` / `PROTECT_FROM_CLOSE`).
     state: AtomicU32,
     /// Inline object storage. Immutable while `SLOT_LIVE` is set; only dropped by
@@ -934,7 +966,7 @@ pub fn live_count() -> u32 {
 
 pub fn insert_with_flags(obj: Arc<dyn KObject>, flags: u32) -> HANDLE {
     obj.on_handle_open();
-    let masked_flags = flags & SLOT_FLAGS_MASK;
+    let masked_flags = flags & (SLOT_FLAGS_MASK | EVENT_DENIED_MASK);
     let mut t = crate::thread::defer_write(table_mut());
     let hv = t.next;
     t.next += 4;
@@ -961,6 +993,10 @@ pub fn insert_with_flags(obj: Arc<dyn KObject>, flags: u32) -> HANDLE {
 }
 
 pub fn get_flags(h: HANDLE) -> Option<u32> {
+    slot_flags(h).map(|flags| flags & SLOT_FLAGS_MASK)
+}
+
+fn slot_flags(h: HANDLE) -> Option<u32> {
     if h == CURRENT_PROCESS || h == CURRENT_THREAD {
         return Some(0);
     }
@@ -968,7 +1004,7 @@ pub fn get_flags(h: HANDLE) -> Option<u32> {
     if let Some(slot) = fast_slot(hv) {
         let s = slot.state.load(Ordering::Acquire);
         return if (s & SLOT_LIVE) != 0 {
-            Some(s & SLOT_FLAGS_MASK)
+            Some(s & !SLOT_LIVE)
         } else {
             None
         };
@@ -984,6 +1020,7 @@ pub fn get_flags(h: HANDLE) -> Option<u32> {
 }
 
 pub fn set_flags(h: HANDLE, mask: u32, flags: u32) -> bool {
+    let mask = mask & SLOT_FLAGS_MASK;
     if h == CURRENT_PROCESS || h == CURRENT_THREAD {
         return true;
     }
@@ -994,15 +1031,14 @@ pub fn set_flags(h: HANDLE, mask: u32, flags: u32) -> bool {
         if (cur & SLOT_LIVE) == 0 {
             return false;
         }
-        let next_flags = ((cur & !mask) | (flags & mask)) & SLOT_FLAGS_MASK;
-        slot.state.store(SLOT_LIVE | next_flags, Ordering::Release);
+        slot.state.store((cur & !mask) | (flags & mask), Ordering::Release);
         return true;
     }
     if !t.map.contains_key(&hv) {
         return false;
     }
     let cur = t.flags.get(&hv).copied().unwrap_or(0);
-    let next = ((cur & !mask) | (flags & mask)) & SLOT_FLAGS_MASK;
+    let next = (cur & !mask) | (flags & mask);
     if next == 0 {
         t.flags.remove(&hv);
     } else {
@@ -1203,7 +1239,10 @@ pub fn wait_single_handle(h: HANDLE, timeout: Option<Duration>, alertable: bool)
             if let Some(s) = obj.as_any().downcast_ref::<Semaphore>() {
                 fast_res = Some(s.wait_single_fast(timeout));
             } else if let Some(e) = obj.as_any().downcast_ref::<Event>() {
-                fast_res = Some(e.wait_single_fast(timeout));
+                fast_res = Some(match event_access(h, EVENT_SYNCHRONIZE) {
+                    Ok(()) => e.wait_single_fast(timeout),
+                    Err(code) => WaitResult::Failed(code),
+                });
             } else {
                 fallback_obj = Some(Arc::clone(obj));
             }
@@ -1219,6 +1258,10 @@ pub fn wait_single_handle(h: HANDLE, timeout: Option<Duration>, alertable: bool)
         }
     }
     match get(h) {
+        Some(obj) if obj.as_any().is::<Event>() => match event_access(h, EVENT_SYNCHRONIZE) {
+            Ok(()) => wait_for_duration(&[obj], false, timeout, alertable),
+            Err(code) => WaitResult::Failed(code),
+        },
         Some(obj) => wait_for_duration(std::slice::from_ref(&obj), false, timeout, alertable),
         None => WaitResult::Failed(err::ERROR_INVALID_HANDLE),
     }
@@ -1318,7 +1361,7 @@ pub fn close(h: HANDLE) -> bool {
 
 pub fn duplicate(h: HANDLE) -> Option<HANDLE> {
     let o = get(h)?;
-    Some(insert(o))
+    Some(insert_with_flags(o, slot_flags(h)? & EVENT_DENIED_MASK))
 }
 
 // ---------------------------------------------------------------------------

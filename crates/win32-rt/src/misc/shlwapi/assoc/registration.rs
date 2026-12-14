@@ -91,6 +91,10 @@ fn resolve(name: &str, ty: u32, level: u32) -> Result<String, HRESULT> {
         .ok_or(NO_ASSOCIATION)
 }
 
+pub(in crate::misc) fn effective_protocol(name: &str) -> Result<String, HRESULT> {
+    resolve(name, PROTOCOL, EFFECTIVE)
+}
+
 unsafe extern "win64" fn query_interface(
     this: Object,
     iid: *const Guid,

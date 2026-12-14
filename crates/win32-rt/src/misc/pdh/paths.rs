@@ -6,6 +6,7 @@
 //! for PdhParseCounterPathW, PdhParseInstanceNameW and PDH_COUNTER_INFO_W.
 
 mod enumeration;
+pub(super) use enumeration::{items_for_source, machines_for_source, objects_for_source};
 pub use enumeration::{
     PdhEnumMachinesA, PdhEnumMachinesHA, PdhEnumMachinesHW, PdhEnumMachinesW,
     PdhEnumObjectItemsA, PdhEnumObjectItemsHA, PdhEnumObjectItemsHW, PdhEnumObjectItemsW,
@@ -55,7 +56,7 @@ pub(super) unsafe fn copy_units<T: Unit>(data: &[T], output: *mut u8) {
 }
 
 // Lengths for ordinary strings count TCHARs, including the terminator.
-unsafe fn write_string<T: Unit>(text: &str, output: *mut T, size: *mut u32) -> i32 {
+pub(super) unsafe fn write_string<T: Unit>(text: &str, output: *mut T, size: *mut u32) -> i32 {
     if size.is_null() {
         return PDH_INVALID_ARGUMENT;
     }
@@ -153,6 +154,30 @@ impl<'a> Path<'a> {
 
     pub(super) fn instance(&self) -> &str {
         self.instance.name.unwrap_or_default()
+    }
+
+    pub(super) fn machine_name(&self) -> Option<&'a str> {
+        self.machine
+    }
+
+    pub(super) fn object_name(&self) -> &'a str {
+        self.object
+    }
+
+    pub(super) fn counter_name(&self) -> &'a str {
+        self.counter
+    }
+
+    pub(super) fn instance_opt(&self) -> Option<&'a str> {
+        self.instance.name
+    }
+
+    pub(super) fn parent_opt(&self) -> Option<&'a str> {
+        self.instance.parent
+    }
+
+    pub(super) fn instance_index(&self) -> u32 {
+        self.instance.index
     }
 
     fn strings<T: Unit>(&self, base: usize) -> Vec<(usize, Vec<T>)> {

@@ -148,7 +148,7 @@ pub(in crate::misc) unsafe extern "win64" fn SHGetValueGoodBootA(
     shcore::SHGetValueA(key, sub, name, ty, data, bytes)
 }
 
-pub(super) unsafe extern "win64" fn SHGetIniStringW(
+pub(in crate::misc) unsafe extern "win64" fn SHGetIniStringW(
     section: LPCWSTR,
     key: LPCWSTR,
     out: LPWSTR,

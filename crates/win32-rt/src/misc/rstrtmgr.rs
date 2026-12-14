@@ -15,6 +15,10 @@ use crate::strings::from_wide;
 use crate::types::err::*;
 use crate::types::*;
 
+mod retail;
+pub use retail::RmReserveHeap;
+// @exports RmReserveHeap
+
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[];
 
@@ -132,7 +136,7 @@ struct RmFilterEntry {
 
 #[derive(Default)]
 struct RmSessionData {
-    key: String,
+    _key: Option<retail::SessionKey>,
     files: Vec<String>,
     processes: Vec<RM_UNIQUE_PROCESS>,
     services: Vec<String>,
@@ -231,19 +235,17 @@ pub unsafe extern "win64" fn RmStartSession(
     }
 
     let key = generate_session_key();
+    let Some(buffer) = retail::SessionKey::new(&key) else { return ERROR_NOT_ENOUGH_MEMORY; };
+    buffer.publish(strSessionKey);
     let handle = NEXT_SESSION_HANDLE.fetch_add(1, Ordering::Relaxed);
     let data = Arc::new(Mutex::new(RmSessionData {
-        key: key.clone(),
+        _key: Some(buffer),
         ..Default::default()
     }));
     st.by_key.insert(key.to_ascii_uppercase(), Arc::clone(&data));
     st.handles.insert(handle, RmHandleEntry { data, is_primary: true });
     drop(st);
 
-    for (i, ch) in key.encode_utf16().enumerate() {
-        std::ptr::write_unaligned(strSessionKey.add(i), ch);
-    }
-    std::ptr::write_unaligned(strSessionKey.add(CCH_RM_SESSION_KEY), 0);
     std::ptr::write_unaligned(pSessionHandle, handle);
     ERROR_SUCCESS
 }
@@ -277,8 +279,7 @@ pub unsafe extern "win64" fn RmEndSession(dwSessionHandle: u32) -> u32 {
         return ERROR_INVALID_HANDLE;
     };
     if entry.is_primary {
-        let key = entry.data.lock().unwrap_or_else(|e| e.into_inner()).key.clone();
-        st.by_key.remove(&key.to_ascii_uppercase());
+        st.by_key.retain(|_, data| !Arc::ptr_eq(data, &entry.data));
     }
     ERROR_SUCCESS
 }

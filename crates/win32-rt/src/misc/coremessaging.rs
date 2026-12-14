@@ -832,6 +832,7 @@ struct QueuedTask {
 
 struct QueueState {
     owner_thread: Option<ThreadId>,
+    wake_enabled: bool,
     shutting_down: bool,
     tasks: VecDeque<QueuedTask>,
     shutdown_starting: Vec<(i64, ComPtr)>,
@@ -842,13 +843,18 @@ struct QueueState {
 struct QueueCore {
     mu: Mutex<QueueState>,
     cv: Condvar,
+    owner_queue: Option<std::sync::Weak<crate::user32::message::Queue>>,
+    wake_id: u64,
 }
 
 impl QueueCore {
     fn new(owner_thread: Option<ThreadId>) -> Arc<Self> {
         Arc::new(Self {
+            owner_queue: owner_thread.map(|_| Arc::downgrade(&crate::user32::message::current_queue())),
+            wake_id: crate::wait_trace::next_object_id(),
             mu: Mutex::new(QueueState {
                 owner_thread,
+                wake_enabled: true,
                 shutting_down: false,
                 tasks: VecDeque::new(),
                 shutdown_starting: Vec::new(),
@@ -904,6 +910,10 @@ impl QueueCore {
         }
     }
 
+    fn port(&self) -> Option<Arc<crate::kernel32::file::IoCompletionPort>> {
+        self.owner_queue.as_ref()?.upgrade()?.dispatcher_port.get().cloned()
+    }
+
     fn enqueue(&self, priority: i32, callback: ComPtr) -> bool {
         let mut st = self.mu.lock().unwrap_or_else(|e| e.into_inner());
         if st.shutting_down {
@@ -918,6 +928,11 @@ impl QueueCore {
             .position(|t| t.priority < priority)
             .unwrap_or(st.tasks.len());
         st.tasks.insert(pos, QueuedTask { priority, callback });
+        if st.wake_enabled {
+            if let Some(port) = self.port() {
+                port.wake_dispatcher(self.wake_id);
+            }
+        }
         self.cv.notify_one();
         true
     }
@@ -929,6 +944,9 @@ impl QueueCore {
                 return;
             }
             st.shutting_down = true;
+            if let Some(port) = self.port() {
+                port.remove_dispatcher_wake(self.wake_id);
+            }
             let starting = std::mem::take(&mut st.shutdown_starting);
             let worker = st.worker.take();
             let tid = st.owner_thread;
@@ -1012,6 +1030,57 @@ unsafe fn create_dispatcher_queue_obj(core: Arc<QueueCore>) -> *mut DispatcherQu
 
 thread_local! {
     static THREAD_DISPATCHER_QUEUE: RefCell<Option<ComPtr>> = const { RefCell::new(None) };
+}
+
+pub(crate) enum CompletionAction {
+    Attach,
+    Cancel,
+    Rearm,
+    Remove,
+    Drain,
+}
+
+/// Only current-thread DispatcherQueues participate. Do not hold a TLS borrow,
+/// the dispatcher lock or the IOCP lock across an application callback.
+pub(crate) fn dispatcher_completion(action: CompletionAction) -> bool {
+    use CompletionAction::*;
+    let core = THREAD_DISPATCHER_QUEUE.with(|slot| {
+        let queue = slot.borrow();
+        let ptr = queue.as_ref()?.as_ptr().cast::<DispatcherQueueObj>();
+        // TLS retains an object constructed by create_dispatcher_queue_obj.
+        Some(unsafe { Arc::clone(&(*ptr).core) })
+    });
+    let Some(core) = core else { return false };
+    let Some(port) = core.port() else { return false };
+    let mut st = core.mu.lock().unwrap();
+    if st.shutting_down || st.owner_thread != Some(thread::current().id()) {
+        return false;
+    }
+    match action {
+        Attach | Rearm => {
+            if matches!(action, Rearm) {
+                st.wake_enabled = true;
+            }
+            if st.wake_enabled && !st.tasks.is_empty() {
+                port.wake_dispatcher(core.wake_id);
+            }
+        }
+        Cancel => {
+            st.wake_enabled = false;
+            port.remove_dispatcher_wake(core.wake_id);
+        }
+        Remove => return port.remove_dispatcher_wake(core.wake_id),
+        Drain => {
+            port.remove_dispatcher_wake(core.wake_id);
+            // Process a snapshot. Reentrant enqueues signal the next batch.
+            let batch = std::mem::take(&mut st.tasks);
+            drop(st);
+            for task in batch {
+                unsafe { com_call_slot(task.callback.as_ptr(), 3, 0, 0, 0); }
+            }
+        }
+    }
+    true
 }
 
 unsafe extern "win64" fn queue_qi(
@@ -2441,6 +2510,34 @@ mod tests {
             let mut cur_q: *mut c_void = std::ptr::null_mut();
             assert_eq!(GetDispatcherQueueForCurrentThread(&mut cur_q), S_OK);
             assert!(!cur_q.is_null());
+
+            use crate::misc::win32u::*;
+            let port = NtUserInitThreadCoreMessagingIocp(std::ptr::null_mut());
+            let other = NtUserGetQueueIocp();
+            let io = crate::handles::get_as::<crate::kernel32::file::IoCompletionPort>(other).unwrap();
+            assert!(crate::handles::close(port));
+            assert!(std::thread::spawn(|| NtUserGetQueueIocp().is_null()).join().unwrap());
+            let ran = Arc::new(AtomicBool::new(false));
+            let handler = Box::into_raw(Box::new(MockHandler {
+                vtbl: mock_handler_vtbl(),
+                refs: AtomicU32::new(1),
+                invoked: Arc::clone(&ran),
+            })) as *mut c_void;
+            let mut queued = 0u8;
+            assert_eq!(com_call_slot(cur_q, 7, handler as u64, &mut queued as *mut u8 as u64, 0), S_OK);
+            com_call_release(handler);
+            assert_eq!(queued, 1);
+            assert_eq!(io.depth(), 1);
+            assert_eq!(NtUserCancelQueueEventCompletionPacket(), 1);
+            assert_eq!(io.depth(), 0);
+            assert_eq!(NtUserReassociateQueueEventCompletionPacket(), 1);
+            assert_eq!(io.depth(), 1);
+            assert_eq!(NtUserRemoveQueueCompletion(), 1);
+            assert_eq!(NtUserRemoveQueueCompletion(), 0);
+            assert!(!ran.load(Ordering::Acquire));
+            assert_eq!(NtUserDrainThreadCoreMessagingCompletions(), 1);
+            assert!(ran.load(Ordering::Acquire));
+            assert!(crate::handles::close(other));
 
             // CreateTimer (slot 6)
             let mut timer: *mut c_void = std::ptr::null_mut();

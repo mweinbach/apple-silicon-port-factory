@@ -299,8 +299,13 @@ unsafe extern "win64" fn stat(this: Stream, out: *mut STATSTG, flags: u32) -> HR
     S_OK
 }
 
+static TABLE: OnceLock<[usize; 14]> = OnceLock::new();
+
+pub(crate) fn is_file_stream_table(ptr: *const usize) -> bool {
+    TABLE.get().is_some_and(|table| table.as_ptr() == ptr)
+}
+
 fn vtable() -> *const usize {
-    static TABLE: OnceLock<[usize; 14]> = OnceLock::new();
     let slots = TABLE.get_or_init(|| {
         [
             query_interface as *const () as usize,

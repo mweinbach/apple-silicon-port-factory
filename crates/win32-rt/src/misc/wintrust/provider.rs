@@ -39,6 +39,7 @@ pub use issuer::{
 pub(super) use messages::member_file;
 pub use messages::{SoftpubLoadMessage, SoftpubLoadSignature, WTHelperCertCheckValidSignature};
 pub(super) use storage::utility_functions;
+pub(super) use storage::add_store as append_known_store;
 use storage::{allocate, attach, cleanup, owned, Allocation, Reference};
 
 // wintrust.h, TRUSTERROR_STEP_FINAL_*

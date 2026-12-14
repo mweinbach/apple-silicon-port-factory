@@ -277,7 +277,7 @@ pub(super) unsafe extern "win64" fn SHDefWindowProc(
     }
 }
 
-pub(super) unsafe extern "win64" fn SHGetCurColorRes() -> u32 {
+pub(in crate::misc) unsafe extern "win64" fn SHGetCurColorRes() -> u32 {
     let dc = window::GetDC(null_mut());
     if dc == 0 {
         return 0;
@@ -321,11 +321,17 @@ pub(in crate::misc) unsafe extern "win64" fn SHWaitForSendMessageThread(
     timeout: u32,
 ) -> u32 {
     const QS_SENDMESSAGE: u32 = 0x40;
+    SHWaitForThreadWithWakeMask(handle, timeout, QS_SENDMESSAGE)
+}
+
+pub(in crate::misc) unsafe extern "win64" fn SHWaitForThreadWithWakeMask(
+    handle: HANDLE, timeout: u32, mask: u32,
+) -> u32 {
     const WAIT_TIMEOUT: u32 = 258;
     let start = std::time::Instant::now();
     let mut remaining = timeout;
     loop {
-        let result = message::MsgWaitForMultipleObjectsEx(1, &handle, remaining, QS_SENDMESSAGE, 0);
+        let result = message::MsgWaitForMultipleObjectsEx(1, &handle, remaining, mask, 0);
         if result != 1 {
             return result;
         }

@@ -16,41 +16,46 @@ use crate::user32::guest;
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
-mod allocation;
-mod context;
+pub(super) mod allocation;
+pub(super) mod context;
 mod display;
+mod kmt_device;
+pub(super) mod hwqueue;
 mod paging;
 mod share;
-mod sync;
+pub(super) mod sync;
+pub(super) mod va;
 pub use allocation::*;
 pub use context::*;
 pub use display::*;
+pub use kmt_device::*;
+pub use hwqueue::*;
 pub use paging::*;
 pub use share::*;
 pub use sync::*;
 
-const INVALID: NTSTATUS = 0xc000_000du32 as i32;
-const INVALID_HANDLE: NTSTATUS = 0xc000_0008u32 as i32;
-const ACCESS_DENIED: NTSTATUS = 0xc000_0022u32 as i32;
-const NO_MEMORY: NTSTATUS = 0xc000_0017u32 as i32;
-const UNSUPPORTED: NTSTATUS = 0xc000_00bbu32 as i32;
-const REMOVED: NTSTATUS = 0xc000_02b6u32 as i32;
+pub(super) const INVALID: NTSTATUS = 0xc000_000du32 as i32;
+pub(super) const INVALID_HANDLE: NTSTATUS = 0xc000_0008u32 as i32;
+pub(super) const ACCESS_DENIED: NTSTATUS = 0xc000_0022u32 as i32;
+pub(super) const NO_MEMORY: NTSTATUS = 0xc000_0017u32 as i32;
+pub(super) const UNSUPPORTED: NTSTATUS = 0xc000_00bbu32 as i32;
+pub(super) const REMOVED: NTSTATUS = 0xc000_02b6u32 as i32;
 const INVALID_SOURCE: NTSTATUS = 0xc01e_0304u32 as i32;
 const DEFAULT_LIMIT: u32 = 3;
-type Result<T = ()> = std::result::Result<T, NTSTATUS>;
+pub(super) type Result<T = ()> = std::result::Result<T, NTSTATUS>;
 
-fn status(result: Result) -> NTSTATUS {
+pub(super) fn status(result: Result) -> NTSTATUS {
     result.err().unwrap_or(STATUS_SUCCESS)
 }
 
-fn unsupported(operation: &str) -> NTSTATUS {
+pub(super) fn unsupported(operation: &str) -> NTSTATUS {
     log::warn!("win32u: unsupported D3DKMT {operation}");
     UNSUPPORTED
 }
 
 /// Packet access checks always precede changes to a handle table. Some
 /// calls have a read-only input packet and write through separate pointers.
-unsafe fn packet(ptr: *const u8, size: usize, write: bool) -> Result {
+pub(super) unsafe fn packet(ptr: *const u8, size: usize, write: bool) -> Result {
     if !guest::valid(ptr as usize, size, false)
         || (write && !guest::valid(ptr as usize, size, true))
     {
@@ -59,10 +64,10 @@ unsafe fn packet(ptr: *const u8, size: usize, write: bool) -> Result {
     Ok(())
 }
 
-unsafe fn read<T: Copy>(p: *const u8, offset: usize) -> T {
+pub(super) unsafe fn read<T: Copy>(p: *const u8, offset: usize) -> T {
     p.add(offset).cast::<T>().read_unaligned()
 }
-unsafe fn write<T>(p: *mut u8, offset: usize, value: T) {
+pub(super) unsafe fn write<T>(p: *mut u8, offset: usize, value: T) {
     p.add(offset).cast::<T>().write_unaligned(value);
 }
 
@@ -73,25 +78,30 @@ fn overlaps(a: *const u8, a_len: usize, b: *const u8, b_len: usize) -> bool {
         && (b as usize) < (a as usize).saturating_add(a_len)
 }
 
-struct Device {
-    luid: u64,
+pub(super) struct Device {
+    pub(super) luid: u64,
     present_limit: u32,
     stopped: bool,
 }
 
 #[derive(Default)]
-struct Registry {
+pub(super) struct Registry {
     next: u32,
     devices: HashMap<u32, Device>,
-    contexts: HashMap<u32, context::Context>,
+    pub(super) contexts: HashMap<u32, context::Context>,
+    hw_contexts: HashMap<u32, hwqueue::HwContext>,
+    pub(super) hw_queues: HashMap<u32, hwqueue::HwQueue>,
     ramps: HashMap<u32, display::Ramp>,
     primaries: HashMap<u32, display::Primary>,
+    primary_locks: HashMap<u32, u32>,
     process_priority: Option<u32>,
     resources: HashMap<u32, allocation::LocalResource>,
-    allocations: HashMap<u32, allocation::Allocation>,
+    pub(super) allocations: HashMap<u32, allocation::Allocation>,
+    pub(super) offer_uniqueness: u64,
     stats: [allocation::Count; 4], // created, destroyed, opened, closed
-    sync: sync::Table,
+    pub(super) sync: sync::Table,
     paging: HashMap<u32, paging::Queue>,
+    pub(super) va: va::Space,
     removal_declared: bool,
     created_device: bool,
 }
@@ -108,7 +118,7 @@ impl Registry {
         Ok(token)
     }
 
-    fn device(&self, handle: u32) -> Result<&Device> {
+    pub(super) fn device(&self, handle: u32) -> Result<&Device> {
         let dev = self.devices.get(&handle).ok_or(INVALID)?;
         if dev.stopped || dev.luid != dxgi::adapter_luid() {
             return Err(REMOVED);
@@ -117,12 +127,16 @@ impl Registry {
     }
 }
 
-fn registry() -> MutexGuard<'static, Registry> {
+pub(super) fn registry() -> MutexGuard<'static, Registry> {
     static TABLE: OnceLock<Mutex<Registry>> = OnceLock::new();
     TABLE
         .get_or_init(Default::default)
         .lock()
         .unwrap_or_else(|e| e.into_inner())
+}
+
+pub(super) fn has_device_for_luid(luid: u64) -> bool {
+    registry().devices.values().any(|device| device.luid == luid)
 }
 
 unsafe fn create_device(p: *mut u8) -> Result {
@@ -175,8 +189,10 @@ pub unsafe extern "win64" fn NtGdiDdDDIDestroyDevice(p: *const u8) -> NTSTATUS {
         return INVALID;
     }
     table.sync.remove_device(device);
+    table.va.remove_device(device);
     table.paging.retain(|_, q| q.device != device);
     table.remove_contexts(device);
+    table.remove_hw_contexts(device);
     table.remove_allocations(device);
     table.release_outputs(device);
     status(dxgi::update_kmt_owners(device, &[]))
@@ -210,8 +226,8 @@ unsafe fn set_owners(p: *const u8) -> Result {
         updates.push((id, modes.add(i).read_unaligned()));
     }
     let mut table = registry();
-    table.device(device)?;
-    dxgi::update_kmt_owners(device, &updates)?;
+    let luid = table.device(device)?.luid;
+    kmt_device::update_owners(luid, device, &updates)?;
     table
         .ramps
         .retain(|&id, ramp| dxgi::kmt_exclusive_owner(id, ramp.owner));
@@ -291,8 +307,10 @@ pub unsafe extern "win64" fn NtGdiDdDDIMarkDeviceAsError(p: *const u8) -> NTSTAT
     };
     dev.stopped = true;
     table.sync.remove_device(handle);
+    table.va.remove_device(handle);
     table.paging.retain(|_, q| q.device != handle);
     table.remove_contexts(handle);
+    table.remove_hw_contexts(handle);
     table.release_outputs(handle);
     status(dxgi::update_kmt_owners(handle, &[]))
 }
@@ -326,7 +344,7 @@ pub unsafe extern "win64" fn NtGdiDdDDIWaitForVerticalBlankEvent2(p: *const u8) 
     status(wait_vblank(p, true))
 }
 
-fn current_process(handle: HANDLE) -> Result {
+pub(super) fn current_process(handle: HANDLE) -> Result {
     if handle.is_null() || handle == crate::handles::CURRENT_PROCESS {
         return Ok(());
     }
@@ -398,6 +416,7 @@ pub unsafe extern "win64" fn NtGdiDdDDIReleaseProcessVidPnSourceOwners(
     }
     table.ramps.clear();
     table.primaries.clear();
+    table.primary_locks.clear();
     STATUS_SUCCESS
 }
 

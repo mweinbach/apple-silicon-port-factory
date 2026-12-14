@@ -42,6 +42,13 @@ pub(super) unsafe extern "win64" fn SHGlobalCounterDecrement(id: u32) -> i32 {
     counter(id).map_or(0, |c| c.fetch_sub(1, Ordering::SeqCst).wrapping_sub(1))
 }
 
+// SHCore x64 10.0.26100.863 #133 exchanges a LONG and has no return value.
+pub(super) unsafe extern "win64" fn SHGlobalCounterSetValue(id: u32, value: i32) {
+    if let Some(slot) = counter(id) {
+        slot.store(value, Ordering::SeqCst);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -69,6 +76,9 @@ mod tests {
             assert_eq!(SHGlobalCounterGetValue(u32::MAX), 0);
             assert_eq!(teb::last_error(), err::ERROR_INVALID_PARAMETER);
             assert_eq!(SHGlobalCounterGetValue(id), before);
+            SHGlobalCounterSetValue(id, i32::MAX);
+            assert_eq!(SHGlobalCounterIncrement(id), i32::MIN);
+            SHGlobalCounterSetValue(id, before);
         }
     }
 

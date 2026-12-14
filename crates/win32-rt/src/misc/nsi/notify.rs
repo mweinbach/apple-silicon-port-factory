@@ -370,6 +370,10 @@ pub(super) unsafe fn request(
             return ERROR_NOT_SUPPORTED;
         }
     };
+    if let Err(status) = super::security215::check_read(module, table) {
+        crate::teb::set_last_error(status);
+        return status;
+    }
     let status = arm(scope, sample, ov.cast(), out).unwrap_or_else(|e| e);
     if status != ERROR_SUCCESS {
         crate::teb::set_last_error(status);
@@ -599,5 +603,90 @@ mod tests {
         );
         worker.join().unwrap();
         assert!(CALLS.load(Ordering::Acquire) >= 2);
+    }
+
+    #[test]
+    fn object_security_dacl_denies_and_restores_change_notification_requests() {
+        use super::super::security215::{
+            NsiObjectSecurityParams, NsiSetObjectSecurity, ResetObjectSecurityGuard,
+        };
+        use crate::advapi32::ConvertStringSecurityDescriptorToSecurityDescriptorW;
+        use crate::kernel32::memory::LocalFree;
+        use crate::strings::to_wide_z;
+
+        let _guard = ResetObjectSecurityGuard::new(NsiModuleKind::Ipv4, NSI_IP_UNICAST_TABLE);
+        let saved_err = crate::teb::last_error();
+
+        let apply_sddl = |sddl: &str| unsafe {
+            let _admin = crate::advapi32::test_admin_token();
+            let wide = to_wide_z(sddl);
+            let mut sd: LPVOID = null_mut();
+            let mut sd_len: DWORD = 0;
+            assert_eq!(
+                ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    wide.as_ptr(),
+                    1,
+                    &mut sd,
+                    &mut sd_len,
+                ),
+                TRUE
+            );
+            let mut params = NsiObjectSecurityParams {
+                module_handle: 0,
+                _pad0: 0,
+                module_id: &NPI_MS_IPV4_MODULEID,
+                object_index: NSI_IP_UNICAST_TABLE,
+                _pad1: 0,
+                security_information: 4, // DACL_SECURITY_INFORMATION
+                _pad2: 0,
+                security_descriptor: sd,
+                security_descriptor_length: sd_len,
+                _pad3: 0,
+            };
+            assert_eq!(NsiSetObjectSecurity(&mut params), ERROR_SUCCESS);
+            assert!(LocalFree(sd).is_null());
+        };
+
+        apply_sddl("D:(A;;0xF003F;;;BA)");
+
+        unsafe {
+            let mut ov: OVERLAPPED = std::mem::zeroed();
+            ov.internal = 0x11223344;
+            let mut handle = 0xfeedfaceusize as HANDLE;
+            assert_eq!(
+                NsiRequestChangeNotification(
+                    0,
+                    &NPI_MS_IPV4_MODULEID,
+                    NSI_IP_UNICAST_TABLE,
+                    std::ptr::addr_of_mut!(ov).cast(),
+                    &mut handle,
+                ),
+                err::ERROR_ACCESS_DENIED
+            );
+            assert_eq!(crate::teb::last_error(), err::ERROR_ACCESS_DENIED);
+            assert_eq!(ov.internal, 0x11223344);
+            assert_eq!(handle as usize, 0xfeedface);
+
+            apply_sddl("D:(A;;0xF003F;;;BA)(A;;0x20019;;;WD)");
+
+            let mut ov2: OVERLAPPED = std::mem::zeroed();
+            let mut handle2 = null_mut();
+            assert_eq!(
+                NsiRequestChangeNotification(
+                    0,
+                    &NPI_MS_IPV4_MODULEID,
+                    NSI_IP_UNICAST_TABLE,
+                    std::ptr::addr_of_mut!(ov2).cast(),
+                    &mut handle2,
+                ),
+                ERROR_IO_PENDING
+            );
+            assert!(!handle2.is_null());
+            assert_eq!(
+                NsiCancelChangeNotification(std::ptr::addr_of_mut!(ov2).cast()),
+                ERROR_SUCCESS
+            );
+            crate::teb::set_last_error(saved_err);
+        }
     }
 }

@@ -175,6 +175,11 @@ macro_rules! icu_sym {
 mod handles;
 use handles::*;
 
+mod icu152;
+pub use icu152::*;
+// @exports CloseDefaultICUGroupingLetters GetDefaultICUGroupingLetters GetICUGroupingLetter
+// @exports SortCloseHandle SortGetHandle SortGetSearchKey
+
 // The misc DLL scanner reads the parent source file only.
 // ICU leaf exports
 mod bidi;

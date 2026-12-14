@@ -20,6 +20,7 @@ pub(super) struct Shell {
     list_view: usize,
     progman: usize,
     taskman: usize,
+    change_notify: usize,
     setting_shell: bool,
     listeners: Vec<usize>,
     hook_message: u32,
@@ -30,11 +31,15 @@ pub(super) struct Shell {
 impl Shell {
     pub(super) fn forget(&mut self, hwnd: usize) {
         self.listeners.retain(|&h| h != hwnd);
+        if self.change_notify == hwnd {
+            crate::misc::windows_storage::globals::publish_notify_window(0);
+        }
         for slot in [
             &mut self.shell,
             &mut self.list_view,
             &mut self.progman,
             &mut self.taskman,
+            &mut self.change_notify,
         ] {
             if *slot == hwnd {
                 *slot = 0;
@@ -221,6 +226,31 @@ pub(in crate::user32) fn notify_shell_activation(hwnd: usize) {
 
 pub unsafe extern "win64" fn GetShellWindow() -> HWND {
     table().read().unwrap().desktop.shell as HWND
+}
+
+// PHNT ntuser.h: SetShellChangeNotifyWindow forwards to
+// NtUserSetShellChangeNotifyHWND. GetShellChangeNotifyWindow reads the
+// same desktop slot. This is distinct from subscription IDs in shell32.
+pub unsafe extern "win64" fn GetShellChangeNotifyWindow() -> HWND {
+    table().read().unwrap().desktop.change_notify as HWND
+}
+
+pub unsafe extern "win64" fn SetShellChangeNotifyWindow(hwnd: HWND) -> BOOL {
+    let mut t = table().write().unwrap();
+    let Some(window) = t.map.get(&(hwnd as usize)) else {
+        set_error(e::INVALID_WINDOW_HANDLE);
+        return FALSE;
+    };
+    let tid = crate::teb::thread_id();
+    if window.tid != tid
+        || t.map.get(&t.desktop.change_notify).is_some_and(|prev| prev.tid != tid)
+    {
+        set_error(ACCESS_DENIED);
+        return FALSE;
+    }
+    t.desktop.change_notify = hwnd as usize;
+    crate::misc::windows_storage::globals::publish_notify_window(hwnd as usize);
+    TRUE
 }
 
 pub unsafe extern "win64" fn GetProgmanWindow() -> HWND {

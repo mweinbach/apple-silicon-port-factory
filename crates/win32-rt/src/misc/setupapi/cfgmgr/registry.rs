@@ -286,6 +286,16 @@ fn open_node(
     open(root, &path, access, disposition)
 }
 
+pub(super) fn install_parameters(
+    node: &Arc<local::Node>,
+    values: Vec<(String, u32, Vec<u8>)>,
+    publish: impl FnOnce() -> Result<(), u32>,
+) -> Result<(), u32> {
+    let root = format!(r"{ENUM}\{}", node.id);
+    let key = OwnedKey(open(HKLM, &root, KEY_READ_WRITE, OPEN_EXISTING).map_err(setup_status)?);
+    crate::advapi32::set_registry_child_values(key.0, "Device Parameters", values, publish)
+}
+
 local_cm!(CM_Open_DevNode_Key, CM_Open_DevNode_Key_Ex,
 (node: u32, access: u32, profile: u32, disposition: u32, out: *mut HANDLE, flags: u32), {
     cm_key(out, || {
@@ -600,6 +610,8 @@ pub unsafe extern "win64" fn SetupDiDeleteDevRegKey(
     }
     setup_result(delete_parameters(&entry, false))
 }
+
+pub use self::SetupDiDeleteDevRegKey as SetupDiDeleteDeviceRegKey;
 
 pub unsafe extern "win64" fn SetupDiDeleteDeviceInterfaceRegKey(
     set: HANDLE,

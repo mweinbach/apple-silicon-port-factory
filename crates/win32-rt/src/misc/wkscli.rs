@@ -8,6 +8,12 @@ pub use super::netapi32::workstation::{
     NetRemoveAlternateComputerName, NetRenameMachineInDomain, NetSetPrimaryComputerName,
     NetUnjoinDomain,
 };
+// @exports NetWkstaTransportAdd NetWkstaTransportDel
+pub use super::netapi32::transports::{NetWkstaTransportAdd, NetWkstaTransportDel};
+
+mod wkstats;
+// @exports NetWkstaStatisticsGet
+pub use wkstats::NetWkstaStatisticsGet;
 
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[];

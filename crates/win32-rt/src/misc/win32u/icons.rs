@@ -46,6 +46,7 @@ const _: () = {
 
 struct Image {
     shared: bool,
+    animation_frame: bool,
     bitmaps: HashSet<usize>,
     children: Vec<usize>,
     steps: Vec<(usize, u32)>,
@@ -178,20 +179,27 @@ pub unsafe extern "win64" fn NtUserFindExistingCursorIcon(
         .unwrap_or(0)
 }
 
-unsafe fn install(
+pub(super) fn is_animation_frame(handle: usize) -> bool {
+    matches!(crate::thread::defer_lock(store()).entries.get(&handle),
+        Some(Entry::Ready(image)) if image.animation_frame)
+}
+
+pub(super) unsafe fn install(
     handle: usize,
     module: *const UnicodeString,
     name: *const UnicodeString,
-    desc: *const Description,
+    desc: *const u8,
+    icon_override: Option<bool>,
+    animation_frame: bool,
 ) -> Result<(), u32> {
     let is_icon = match crate::thread::defer_lock(store()).entries.get(&handle) {
-        Some(Entry::Empty(is_icon)) => *is_icon,
+        Some(Entry::Empty(is_icon)) => icon_override.unwrap_or(*is_icon),
         _ => return Err(e::INVALID_CURSOR_HANDLE),
     };
     if !guest::valid(desc as usize, 48, false) {
         return Err(err::ERROR_NOACCESS);
     }
-    let desc = desc.read_unaligned();
+    let desc = desc.cast::<Description>().read_unaligned();
     let steps = desc.steps as usize;
     let frames = if steps == 0 { 1 } else { desc.frames as usize };
     // The same 4096 x 4096 aggregate pixel limit as the USER32 decoder.
@@ -213,6 +221,7 @@ unsafe fn install(
     };
     let mut image = Image {
         shared: desc.flags & LR_SHARED != 0,
+        animation_frame,
         bitmaps: HashSet::new(),
         children: Vec::new(),
         steps: Vec::with_capacity(steps),
@@ -303,7 +312,7 @@ pub unsafe extern "win64" fn NtUserSetCursorIconData(
     desc: *const u8,
 ) -> BOOL {
     let last = crate::teb::last_error();
-    match install(handle, module, name, desc.cast()) {
+    match install(handle, module, name, desc, None, false) {
         Ok(()) => {
             crate::teb::set_last_error(last);
             TRUE

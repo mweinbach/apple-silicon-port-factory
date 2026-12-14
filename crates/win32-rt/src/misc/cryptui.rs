@@ -17,18 +17,42 @@ use std::ffi::c_void;
 
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 
+mod retail;
+mod dlg132;
+pub use dlg132::*;
+// @exports CryptUIDlgViewCRLA CryptUIDlgViewCRLW CryptUIDlgViewCTLA CryptUIDlgViewCTLW
+// @exports CryptUIDlgViewCertificatePropertiesA CryptUIDlgViewCertificatePropertiesW
+pub use retail::*;
+// @exports CryptUIDlgFreeCAContext CryptUIFreeCertificatePropertiesPagesA CryptUIFreeCertificatePropertiesPagesW
+// @exports CryptUIFreeViewSignaturesPagesA CryptUIFreeViewSignaturesPagesW CryptUIGetCertificatePropertiesPagesA
+// @exports CryptUIGetCertificatePropertiesPagesW CryptUIGetViewSignaturesPagesA CryptUIGetViewSignaturesPagesW
 pub static ORDINALS: &[(u16, &str)] = &[
     (2, "CryptUIDlgCertMgr"),
+    (3, "CryptUIDlgFreeCAContext"),
     (5, "CryptUIDlgSelectCertificateA"),
     (6, "CryptUIDlgSelectCertificateFromStore"),
     (7, "CryptUIDlgSelectCertificateW"),
     (8, "CryptUIDlgSelectStoreA"),
     (9, "CryptUIDlgSelectStoreW"),
+    (10, "CryptUIDlgViewCRLA"),
+    (11, "CryptUIDlgViewCRLW"),
+    (12, "CryptUIDlgViewCTLA"),
+    (13, "CryptUIDlgViewCTLW"),
     (14, "CryptUIDlgViewCertificateA"),
+    (15, "CryptUIDlgViewCertificatePropertiesA"),
+    (16, "CryptUIDlgViewCertificatePropertiesW"),
     (17, "CryptUIDlgViewCertificateW"),
     (18, "CryptUIDlgViewContext"),
     (19, "CryptUIDlgViewSignerInfoA"),
     (20, "CryptUIDlgViewSignerInfoW"),
+    (21, "CryptUIFreeCertificatePropertiesPagesA"),
+    (22, "CryptUIFreeCertificatePropertiesPagesW"),
+    (23, "CryptUIFreeViewSignaturesPagesA"),
+    (24, "CryptUIFreeViewSignaturesPagesW"),
+    (25, "CryptUIGetCertificatePropertiesPagesA"),
+    (26, "CryptUIGetCertificatePropertiesPagesW"),
+    (27, "CryptUIGetViewSignaturesPagesA"),
+    (28, "CryptUIGetViewSignaturesPagesW"),
     (33, "CryptUIWizDigitalSign"),
     (34, "CryptUIWizExport"),
     (36, "CryptUIWizFreeDigitalSignContext"),

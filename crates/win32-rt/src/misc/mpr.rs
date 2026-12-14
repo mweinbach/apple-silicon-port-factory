@@ -32,10 +32,17 @@ pub use cache::{
 mod format;
 // @exports WNetFormatNetworkNameA WNetFormatNetworkNameW
 pub use format::{WNetFormatNetworkNameA, WNetFormatNetworkNameW};
+mod metadata;
+// @exports WNetFMXGetPermCaps WNetGetPropertyTextA WNetRestoreConnection
+pub use metadata::{WNetFMXGetPermCaps, WNetGetPropertyTextA, WNetRestoreConnection};
 mod notify;
 // @exports NPSNotifyRegisterA NPSNotifyGetContextA
 pub use notify::{NPSNotifyGetContextA, NPSNotifyRegisterA};
 mod provider;
+mod retail;
+mod mr150;
+// @exports WNetGetHomeDirectoryW
+pub use retail::WNetGetHomeDirectoryW;
 pub(super) mod uses;
 // @exports NPSAuthenticationDialogA NPSSetCustomTextA PwdGetPasswordStatusA PwdGetPasswordStatusW
 // @exports PwdSetPasswordStatusA PwdSetPasswordStatusW PwdChangePasswordA PwdChangePasswordW
@@ -48,6 +55,13 @@ pub use provider::{
 
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[
+    (12, "MultinetGetConnectionPerformanceW"),
+    (13, "MultinetGetErrorTextA"),
+    (14, "MultinetGetErrorTextW"),
+    (15, "WNetAddConnection2A"),
+    (16, "WNetAddConnection2W"),
+    (17, "WNetAddConnection3A"),
+    (18, "WNetAddConnection3W"),
     (22, "MPR_Alloc"),
     (23, "MPR_ReAlloc"),
     (24, "MPR_Free"),
@@ -411,7 +425,7 @@ unsafe fn write_ansi_trunc(s: &str, dst: LPSTR, cap_bytes: DWORD) {
     std::ptr::write_unaligned(dst.add(n), 0);
 }
 
-fn current_posix_username() -> String {
+pub(super) fn current_posix_username() -> String {
     unsafe {
         let uid = libc::geteuid();
         let mut buf_len: usize = 1024;
@@ -441,7 +455,7 @@ fn current_posix_username() -> String {
         .unwrap_or_else(|_| "user".to_string())
 }
 
-fn is_valid_drive_device(name: &str) -> bool {
+pub(super) fn is_valid_drive_device(name: &str) -> bool {
     let b = name.as_bytes();
     b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
 }
@@ -489,7 +503,7 @@ fn is_known_provider(name: &str) -> bool {
     name.eq_ignore_ascii_case(DEFAULT_PROVIDER_NAME)
 }
 
-fn finish_wnet(code: DWORD) -> DWORD {
+pub(super) fn finish_wnet(code: DWORD) -> DWORD {
     if code != WN_SUCCESS {
         set_last_error(code);
     }
@@ -1301,35 +1315,17 @@ pub unsafe extern "win64" fn WNetClearConnections(_hwnd_owner: HWND) -> DWORD {
 }
 
 pub unsafe extern "win64" fn WNetRestoreConnectionA(
-    _hwnd_owner: HWND,
+    hwnd_owner: HWND,
     lpsz_device: LPCSTR,
 ) -> DWORD {
-    let Some(name) = read_ansi_opt(lpsz_device) else {
-        return finish_wnet(WN_BAD_LOCALNAME);
-    };
-    let key = canonical_key(&name);
-    let mut state = mpr_state().lock().unwrap();
-    if let Some(conn) = state.remembered.get(&key).cloned() {
-        state.active.insert(key, conn);
-        return WN_SUCCESS;
-    }
-    finish_wnet(WN_NOT_CONNECTED)
+    metadata::restore_connection_ansi(hwnd_owner, lpsz_device)
 }
 
 pub unsafe extern "win64" fn WNetRestoreConnectionW(
-    _hwnd_owner: HWND,
+    hwnd_owner: HWND,
     lpsz_device: LPCWSTR,
 ) -> DWORD {
-    let Some(name) = read_wide_opt(lpsz_device) else {
-        return finish_wnet(WN_BAD_LOCALNAME);
-    };
-    let key = canonical_key(&name);
-    let mut state = mpr_state().lock().unwrap();
-    if let Some(conn) = state.remembered.get(&key).cloned() {
-        state.active.insert(key, conn);
-        return WN_SUCCESS;
-    }
-    finish_wnet(WN_NOT_CONNECTED)
+    metadata::restore_connection_wide(hwnd_owner, lpsz_device)
 }
 
 pub unsafe extern "win64" fn WNetSetConnectionA(
@@ -2401,90 +2397,26 @@ pub unsafe extern "win64" fn MultinetGetConnectionPerformanceA(
     lp_net_resource: *mut NetResourceA,
     lp_net_connect_info: *mut NetConnectInfoStruct,
 ) -> DWORD {
-    if lp_net_resource.is_null() || lp_net_connect_info.is_null() {
-        return finish_wnet(WN_BAD_POINTER);
-    }
-    let info = std::ptr::read_unaligned(lp_net_connect_info);
-    if (info.cb_structure as usize) < size_of::<NetConnectInfoStruct>() {
-        return finish_wnet(WN_BAD_VALUE);
-    }
-    let nr = std::ptr::read_unaligned(lp_net_resource);
-    let local = read_ansi_opt(nr.lp_local_name).filter(|s| !s.is_empty());
-    let remote = read_ansi_opt(nr.lp_remote_name).filter(|s| !s.is_empty());
-    notify::performance(local.as_deref(), remote.as_deref(), lp_net_connect_info, || {
-        let connected = {
-            let state = mpr_state().lock().unwrap();
-            local
-                .as_deref()
-                .is_some_and(|l| state.active.contains_key(&canonical_key(l)))
-                || remote
-                    .as_deref()
-                    .is_some_and(|r| state.active.contains_key(&canonical_key(r)))
-        };
-        if !connected {
-            return finish_wnet(WN_NOT_CONNECTED);
-        }
-        std::ptr::write_unaligned(
-            lp_net_connect_info,
-            NetConnectInfoStruct {
-                cb_structure: size_of::<NetConnectInfoStruct>() as DWORD,
-                dw_flags: WNCON_FORNETCARD,
-                dw_speed: 100_000, // 10 Mbps in 100 bps units
-                dw_delay: 0,
-                dw_opt_data_size: 4096,
-            },
-        );
-        WN_NO_ERROR
-    })
+    mr150::performance(lp_net_resource.cast(), lp_net_connect_info, false)
 }
 
 pub unsafe extern "win64" fn MultinetGetConnectionPerformanceW(
     lp_net_resource: *mut NetResourceW,
     lp_net_connect_info: *mut NetConnectInfoStruct,
 ) -> DWORD {
-    if lp_net_resource.is_null() || lp_net_connect_info.is_null() {
-        return finish_wnet(WN_BAD_POINTER);
-    }
-    let info = std::ptr::read_unaligned(lp_net_connect_info);
-    if (info.cb_structure as usize) < size_of::<NetConnectInfoStruct>() {
-        return finish_wnet(WN_BAD_VALUE);
-    }
-    let nr = std::ptr::read_unaligned(lp_net_resource);
-    let local = read_wide_opt(nr.lp_local_name).filter(|s| !s.is_empty());
-    let remote = read_wide_opt(nr.lp_remote_name).filter(|s| !s.is_empty());
-    notify::performance(local.as_deref(), remote.as_deref(), lp_net_connect_info, || {
-        let connected = {
-            let state = mpr_state().lock().unwrap();
-            local
-                .as_deref()
-                .is_some_and(|l| state.active.contains_key(&canonical_key(l)))
-                || remote
-                    .as_deref()
-                    .is_some_and(|r| state.active.contains_key(&canonical_key(r)))
-        };
-        if !connected {
-            return finish_wnet(WN_NOT_CONNECTED);
-        }
-        std::ptr::write_unaligned(
-            lp_net_connect_info,
-            NetConnectInfoStruct {
-                cb_structure: size_of::<NetConnectInfoStruct>() as DWORD,
-                dw_flags: WNCON_FORNETCARD,
-                dw_speed: 100_000,
-                dw_delay: 0,
-                dw_opt_data_size: 4096,
-            },
-        );
-        WN_NO_ERROR
-    })
+    mr150::multinet_get_connection_performance_w(lp_net_resource, lp_net_connect_info)
 }
 
-pub extern "win64" fn MultinetGetErrorTextA(_x: DWORD, _y: DWORD, _z: DWORD) -> DWORD {
-    0
+pub unsafe extern "win64" fn MultinetGetErrorTextA(
+    text: LPSTR, text_size: *mut DWORD, provider: LPSTR, provider_size: *mut DWORD,
+) -> DWORD {
+    retail::multinet_get_error_text_a(text, text_size, provider, provider_size)
 }
 
-pub extern "win64" fn MultinetGetErrorTextW(_x: DWORD, _y: DWORD, _z: DWORD) -> DWORD {
-    0
+pub unsafe extern "win64" fn MultinetGetErrorTextW(
+    text: LPWSTR, text_size: *mut DWORD, provider: LPWSTR, provider_size: *mut DWORD,
+) -> DWORD {
+    retail::multinet_get_error_text_w(text, text_size, provider, provider_size)
 }
 
 pub extern "win64" fn WNetConnectionDialog(_hwnd: HWND, _dw_type: DWORD) -> DWORD {
@@ -2696,7 +2628,8 @@ mod tests {
                 dw_opt_data_size: 0,
             };
             assert_eq!(MultinetGetConnectionPerformanceW(&mut nr, &mut perf), WN_NO_ERROR);
-            assert!(perf.dw_speed > 0);
+            assert_eq!(perf.dw_flags, WNCON_FORNETCARD);
+            assert!(perf.dw_opt_data_size > 0);
 
             // Enumerate connected resources
             let mut h_enum: HANDLE = std::ptr::null_mut();

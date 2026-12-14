@@ -72,6 +72,7 @@ legacy_remedy_migration = false
 | `--aot-dir DIR` | Override `.aot` cache directory (default `PORT_AOT_DIR` or `~/Library/Caches/port-factory/aot`). |
 | `--drive-c DIR` | Override the virtual Windows `C:\` root (default `$TRANSLATOR_HOME` or `~/Translator`). |
 | `--mount WIN=HOST` | Mount a Windows path to a macOS directory (repeatable, or `$PORT_MOUNTS`). |
+| `--mount 'removable:R:\=/path/to/media'` | Present an existing directory as a removable guest drive. Only drive roots accept `removable:`. A more specific folder mount keeps its own type. |
 | `--ops-report` | Disassemble the PE against `port-factory`'s x86-64 → ARM64 ops catalog and print coverage. |
 | `--list-exports` | Print the target PE's exported symbols and exit. |
 | `--call-export SYM` | Initialize the target PE and call export `SYM` (or `#ORD`) with arguments passed after `--`. |

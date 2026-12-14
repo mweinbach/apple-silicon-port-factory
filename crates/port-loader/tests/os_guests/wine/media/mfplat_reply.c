@@ -72,6 +72,26 @@ int main(void) {
     BIND(rt, RtwqInvokeCallback, HRESULT, (result *));
     notify = pMFInvokeCallback;
     CHECK(pMFStartup(0x20070, 1) == S_OK);
+    result *event_result = NULL;
+    CHECK(pMFCreateAsyncResult(NULL, NULL, NULL, &event_result) == S_OK && event_result);
+    HANDLE wait_only = CreateEventExW(NULL, NULL, 0, SYNCHRONIZE);
+    CHECK(wait_only);
+    memcpy((BYTE *)event_result + 0x38, &wait_only, sizeof(wait_only));
+    CHECK(pMFInvokeCallback(event_result) == E_ACCESSDENIED);
+    CHECK(WaitForSingleObject(wait_only, 0) == WAIT_TIMEOUT);
+    CHECK(((ref_fn)event_result->vt[2])(event_result) == 0);
+    // A readable vtable is not sufficient: a data pointer is not an
+    // executable AddRef, and Invoke may change after the first retain.
+    void *changed[] = {qi, (void *)&count, release, parameters, invoke};
+    struct callback bad = {.vt = changed, .refs = 1};
+    result *invalid = NULL;
+    CHECK(pMFCreateAsyncResult(NULL, &bad, NULL, &invalid) == E_INVALIDARG);
+    CHECK(!invalid && bad.refs == 1);
+    changed[1] = addref;
+    CHECK(pMFCreateAsyncResult(NULL, &bad, NULL, &invalid) == S_OK && bad.refs == 2);
+    changed[4] = (void *)&count;
+    CHECK(pMFInvokeCallback(invalid) == E_INVALIDARG && bad.refs == 2);
+    CHECK(((ref_fn)invalid->vt[2])(invalid) == 0 && bad.refs == 1);
     DWORD inner = 0, outer = 0;
     CHECK(pMFAllocateSerialWorkQueue(5, &inner) == S_OK && inner);
     CHECK(pMFAllocateSerialWorkQueue(inner, &outer) == S_OK && outer && outer != inner);

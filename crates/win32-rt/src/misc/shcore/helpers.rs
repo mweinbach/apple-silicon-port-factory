@@ -1,13 +1,16 @@
 //! Verified SHCORE ordinal-only helpers:
+//! - #106 `StreamCopyTo`
 //! - #109 `SHCreateStreamOnModuleResourceW`
 //! - #110 `SHCreateStreamOnDllResourceW`
 //! - #141 `IUnknown_RemoveBackReferences`
 //! - #152 `SHUnicodeToAnsiCPAlloc`
 //! - #153 `SHAnsiToUnicodeCPAlloc`
 //!
-//! Contracts verified from Microsoft SDK (`shobjidl_core.h` `IObjectWithBackReferences`,
-//! `libloaderapi.h`, `stringapiset.h`, `combaseapi.h`), Airesoft Undocumented Windows
-//! Functions, and Geoff Chappell's SHLWAPI -> SHCORE ordinal forwarding tables.
+//! Contracts verified from Microsoft SDK (`mmos/wpcoreutil.h` `StreamCopyTo`,
+//! `objidl.h` `IStream::CopyTo`, `shobjidl_core.h` `IObjectWithBackReferences`,
+//! `libloaderapi.h`, `stringapiset.h`, `combaseapi.h`), Airesoft Undocumented
+//! Windows Functions, and Geoff Chappell's SHLWAPI -> SHCORE ordinal forwarding
+//! tables.
 
 use crate::com::{com_call_qi, com_call_release, com_call_slot, guid, Guid};
 use crate::kernel32::{module, string as nls};
@@ -21,6 +24,7 @@ use std::ptr::{copy_nonoverlapping, null, null_mut};
 
 const IID_IOBJECT_WITH_BACK_REFERENCES: Guid = guid("321a6a6a-d61f-4bf3-97ae-14be2986bb36");
 const CP_WINUNICODE: u32 = 1200;
+const STG_E_WRITEFAULT: HRESULT = 0x8003_001du32 as i32;
 
 fn win32_error(code: u32) -> HRESULT {
     match code as i32 {
@@ -37,6 +41,117 @@ unsafe fn valid_vtable(obj: LPVOID, slot: usize) -> bool {
     }
     let table = table_ptr.read_unaligned();
     accessible(table, slot + 1, false) && table.add(slot).read_unaligned() != 0
+}
+
+unsafe fn check_stream_slot(obj: LPVOID, slot: usize) -> Result<(), HRESULT> {
+    let table_ptr = obj.cast::<*const usize>();
+    if !accessible(table_ptr, 1, false) {
+        return Err(E_POINTER);
+    }
+    let table = table_ptr.read_unaligned();
+    if !accessible(table, slot + 1, false) {
+        return Err(E_POINTER);
+    }
+    if table.add(slot).read_unaligned() == 0 {
+        return Err(E_NOTIMPL);
+    }
+    Ok(())
+}
+
+/// SHCORE #106 (`StreamCopyTo`).
+/// Generic `IStream::CopyTo` helper declared in Microsoft Windows 10 SDK
+/// `mmos/wpcoreutil.h` and matching COM `objidl.h` `IStream::CopyTo`.
+/// Copies up to `cb` bytes via `ISequentialStream::Read` (slot 3) and
+/// `ISequentialStream::Write` (slot 4) without invoking `IStream::CopyTo`
+/// (slot 7), so stream implementations can delegate directly to it.
+pub(super) unsafe extern "win64" fn StreamCopyTo(
+    from: LPVOID,
+    to: LPVOID,
+    cb: u64,
+    pcb_read: *mut u64,
+    pcb_written: *mut u64,
+) -> HRESULT {
+    if (!pcb_read.is_null() && !accessible(pcb_read, 1, true))
+        || (!pcb_written.is_null() && !accessible(pcb_written, 1, true))
+    {
+        return E_POINTER;
+    }
+    if !pcb_read.is_null() {
+        pcb_read.write_unaligned(0);
+    }
+    if !pcb_written.is_null() {
+        pcb_written.write_unaligned(0);
+    }
+    if let Err(hr) = check_stream_slot(from, 3).and_then(|()| check_stream_slot(to, 4)) {
+        return hr;
+    }
+
+    let mut buf = [0u8; 4096];
+    let mut remaining = cb;
+    let mut total_read = 0u64;
+    let mut total_written = 0u64;
+    let mut result = S_OK;
+
+    while remaining > 0 {
+        let want = remaining.min(buf.len() as u64) as u32;
+        let mut got = 0u32;
+        let read_hr = com_call_slot(
+            from,
+            3,
+            buf.as_mut_ptr() as u64,
+            want as u64,
+            (&raw mut got) as u64,
+        );
+        if read_hr < 0 {
+            result = read_hr;
+            break;
+        }
+        let got = got.min(want);
+        if got == 0 {
+            break;
+        }
+        total_read += u64::from(got);
+
+        let mut offset = 0u32;
+        while offset < got {
+            let chunk = got - offset;
+            let mut sent = 0u32;
+            let write_hr = com_call_slot(
+                to,
+                4,
+                buf.as_ptr().add(offset as usize) as u64,
+                chunk as u64,
+                (&raw mut sent) as u64,
+            );
+            let sent = sent.min(chunk);
+            if write_hr < 0 {
+                total_written += u64::from(sent);
+                result = write_hr;
+                break;
+            }
+            if sent == 0 {
+                result = STG_E_WRITEFAULT;
+                break;
+            }
+            offset += sent;
+            total_written += u64::from(sent);
+        }
+        if result < 0 {
+            break;
+        }
+        remaining -= u64::from(got);
+        if read_hr == S_FALSE && got < want {
+            break;
+        }
+    }
+
+    if !pcb_read.is_null() {
+        pcb_read.write_unaligned(total_read);
+    }
+    if !pcb_written.is_null() {
+        pcb_written.write_unaligned(total_written);
+    }
+    result
 }
 
 /// SHCORE #109 (SHLWAPI #628 on Vista+).
@@ -339,6 +454,7 @@ mod tests {
     #[test]
     fn shcore_helper_ordinals_stay_anonymous() {
         let slots: &[(u16, &str, *const ())] = &[
+            (106, "StreamCopyTo", StreamCopyTo as *const ()),
             (109, "SHCreateStreamOnModuleResourceW", SHCreateStreamOnModuleResourceW as *const ()),
             (110, "SHCreateStreamOnDllResourceW", SHCreateStreamOnDllResourceW as *const ()),
             (120, "SHRegGetCLSIDKey", crate::misc::shlwapi::SHRegGetCLSIDKeyW as *const ()),
@@ -518,6 +634,338 @@ mod tests {
             assert_eq!(SHAnsiToUnicodeCPAlloc(nls::CP_UTF8, 1usize as LPCSTR, &mut bad_w), E_POINTER);
             assert!(SHAnsiToUnicodeCPAlloc(999_999, empty_a.as_ptr(), &mut bad_w) < 0);
             assert!(bad_w.is_null());
+        }
+    }
+
+    #[test]
+    fn stream_copy_to_copies_multi_chunk_partial_and_eof_with_unaligned_counts() {
+        use crate::misc::shcore::{IStream_Reset, IStream_Write};
+        use std::sync::Mutex;
+
+        struct ChunkedStream {
+            data: Mutex<Vec<u8>>,
+            pos: Mutex<usize>,
+            max_read: usize,
+            max_write: usize,
+            fail_read_after: Option<(usize, HRESULT)>,
+            fail_write_after: Option<(usize, HRESULT)>,
+            stall_write: bool,
+        }
+
+        unsafe extern "win64" fn chunked_qi(
+            this: *mut ComObj<ChunkedStream>,
+            iid: *const Guid,
+            out: *mut *mut c_void,
+        ) -> HRESULT {
+            com::qi_helper(this, iid, out, &[com::IID_ISequentialStream, com::IID_IStream])
+        }
+
+        unsafe extern "win64" fn chunked_read(
+            this: *mut ComObj<ChunkedStream>,
+            dst: *mut c_void,
+            count: u32,
+            done: *mut u32,
+        ) -> HRESULT {
+            let s = ComObj::inner(this);
+            let data = s.data.lock().unwrap();
+            let mut pos = s.pos.lock().unwrap();
+            if let Some((limit, hr)) = s.fail_read_after {
+                if *pos >= limit {
+                    if !done.is_null() {
+                        done.write_unaligned(0);
+                    }
+                    return hr;
+                }
+            }
+            let avail = data.len().saturating_sub(*pos);
+            let take = avail.min(count as usize).min(s.max_read);
+            if take != 0 {
+                copy_nonoverlapping(data.as_ptr().add(*pos), dst.cast(), take);
+                *pos += take;
+            }
+            if !done.is_null() {
+                done.write_unaligned(take as u32);
+            }
+            if take == 0 && count != 0 {
+                S_FALSE
+            } else {
+                S_OK
+            }
+        }
+
+        unsafe extern "win64" fn chunked_write(
+            this: *mut ComObj<ChunkedStream>,
+            src: *const c_void,
+            count: u32,
+            done: *mut u32,
+        ) -> HRESULT {
+            let s = ComObj::inner(this);
+            if s.stall_write {
+                if !done.is_null() {
+                    done.write_unaligned(0);
+                }
+                return S_OK;
+            }
+            let mut data = s.data.lock().unwrap();
+            if let Some((limit, hr)) = s.fail_write_after {
+                let rem = limit.saturating_sub(data.len());
+                let take = rem.min(count as usize);
+                if take != 0 {
+                    data.extend_from_slice(std::slice::from_raw_parts(src.cast::<u8>(), take));
+                }
+                if !done.is_null() {
+                    done.write_unaligned(take as u32);
+                }
+                if take < count as usize || data.len() >= limit {
+                    return hr;
+                }
+                return S_OK;
+            }
+            let take = (count as usize).min(s.max_write);
+            if take != 0 {
+                data.extend_from_slice(std::slice::from_raw_parts(src.cast::<u8>(), take));
+            }
+            if !done.is_null() {
+                done.write_unaligned(take as u32);
+            }
+            S_OK
+        }
+
+        // Leave slot 7 (IStream::CopyTo) null to prove StreamCopyTo uses Read/Write only.
+        fn chunked_vtable() -> *const usize {
+            static VT: OnceLock<[usize; 8]> = OnceLock::new();
+            com::register_vtable_once(&VT, || {
+                [
+                    chunked_qi as *const () as usize,
+                    com::com_add_ref::<ChunkedStream> as *const () as usize,
+                    com::com_release::<ChunkedStream> as *const () as usize,
+                    chunked_read as *const () as usize,
+                    chunked_write as *const () as usize,
+                    0,
+                    0,
+                    0,
+                ]
+            })
+        }
+
+        unsafe {
+            let payload: Vec<u8> = (0..9001).map(|i| ((i * 37 + 11) % 251) as u8).collect();
+            let src = ComPtr::from_raw(SHCreateMemStream(payload.as_ptr(), payload.len() as u32))
+                .unwrap();
+            let dst = ComPtr::from_raw(SHCreateMemStream(null(), 0)).unwrap();
+
+            // Advance both cursors before copying.
+            let mut first = 0u8;
+            assert_eq!(IStream_Read(src.as_ptr(), (&raw mut first).cast(), 1), S_OK);
+            assert_eq!(first, payload[0]);
+            assert_eq!(IStream_Write(dst.as_ptr(), b"Z".as_ptr().cast(), 1), S_OK);
+
+            // Zero-byte copy does not advance either stream.
+            let mut read_raw = [0xaau8; 10];
+            let mut write_raw = [0xbbu8; 10];
+            let pcb_read = read_raw.as_mut_ptr().add(1).cast::<u64>();
+            let pcb_written = write_raw.as_mut_ptr().add(1).cast::<u64>();
+            pcb_read.write_unaligned(0x1122_3344_5566_7788);
+            pcb_written.write_unaligned(0x8877_6655_4433_2211);
+            assert_eq!(StreamCopyTo(src.as_ptr(), dst.as_ptr(), 0, pcb_read, pcb_written), S_OK);
+            assert_eq!((pcb_read.read_unaligned(), pcb_written.read_unaligned()), (0, 0));
+            assert_eq!((read_raw[0], read_raw[9], write_raw[0], write_raw[9]), (0xaa, 0xaa, 0xbb, 0xbb));
+
+            // Multi-chunk exact copy (5000 bytes > 4096 stack buffer).
+            assert_eq!(
+                StreamCopyTo(src.as_ptr(), dst.as_ptr(), 5000, pcb_read, pcb_written),
+                S_OK
+            );
+            assert_eq!((pcb_read.read_unaligned(), pcb_written.read_unaligned()), (5000, 5000));
+            assert_eq!((read_raw[0], read_raw[9], write_raw[0], write_raw[9]), (0xaa, 0xaa, 0xbb, 0xbb));
+
+            // Copy remaining 4000 bytes to EOF with u64::MAX.
+            assert_eq!(
+                StreamCopyTo(src.as_ptr(), dst.as_ptr(), u64::MAX, pcb_read, pcb_written),
+                S_OK
+            );
+            assert_eq!((pcb_read.read_unaligned(), pcb_written.read_unaligned()), (4000, 4000));
+
+            // Already at EOF -> S_OK with 0/0.
+            assert_eq!(
+                StreamCopyTo(src.as_ptr(), dst.as_ptr(), 64, pcb_read, pcb_written),
+                S_OK
+            );
+            assert_eq!((pcb_read.read_unaligned(), pcb_written.read_unaligned()), (0, 0));
+
+            let mut total_size = 0u64;
+            assert_eq!(IStream_Size(dst.as_ptr(), &mut total_size), S_OK);
+            assert_eq!(total_size, payload.len() as u64);
+            assert_eq!(IStream_Reset(dst.as_ptr()), S_OK);
+            let mut copied = vec![0u8; payload.len()];
+            assert_eq!(
+                IStream_Read(dst.as_ptr(), copied.as_mut_ptr().cast(), copied.len() as u32),
+                S_OK
+            );
+            assert_eq!(copied[0], b'Z');
+            assert_eq!(&copied[1..], &payload[1..]);
+
+            // Optional null output pointers (both null, read-only, write-only).
+            assert_eq!(IStream_Reset(src.as_ptr()), S_OK);
+            let dst2 = ComPtr::from_raw(SHCreateMemStream(null(), 0)).unwrap();
+            assert_eq!(StreamCopyTo(src.as_ptr(), dst2.as_ptr(), 10, null_mut(), null_mut()), S_OK);
+            assert_eq!(StreamCopyTo(src.as_ptr(), dst2.as_ptr(), 15, pcb_read, null_mut()), S_OK);
+            assert_eq!(pcb_read.read_unaligned(), 15);
+            assert_eq!(StreamCopyTo(src.as_ptr(), dst2.as_ptr(), 20, null_mut(), pcb_written), S_OK);
+            assert_eq!(pcb_written.read_unaligned(), 20);
+            assert_eq!(IStream_Size(dst2.as_ptr(), &mut total_size), S_OK);
+            assert_eq!(total_size, 45);
+
+            // Partial reads (5 bytes/call) + partial writes (3 bytes/call) + null slot 7.
+            let csrc = ComObj::new(
+                chunked_vtable(),
+                ChunkedStream {
+                    data: Mutex::new(b"0123456789abcdefXYZ".to_vec()),
+                    pos: Mutex::new(0),
+                    max_read: 5,
+                    max_write: 16,
+                    fail_read_after: None,
+                    fail_write_after: None,
+                    stall_write: false,
+                },
+            );
+            let cdst = ComObj::new(
+                chunked_vtable(),
+                ChunkedStream {
+                    data: Mutex::new(Vec::new()),
+                    pos: Mutex::new(0),
+                    max_read: 16,
+                    max_write: 3,
+                    fail_read_after: None,
+                    fail_write_after: None,
+                    stall_write: false,
+                },
+            );
+            assert_eq!(
+                StreamCopyTo(csrc.cast(), cdst.cast(), u64::MAX, pcb_read, pcb_written),
+                S_OK
+            );
+            assert_eq!((pcb_read.read_unaligned(), pcb_written.read_unaligned()), (19, 19));
+            assert_eq!(ComObj::inner(cdst).data.lock().unwrap().as_slice(), b"0123456789abcdefXYZ");
+            assert_eq!(ComObj::release(csrc), 0);
+            assert_eq!(ComObj::release(cdst), 0);
+
+            // Mid-read failure propagates exact HRESULT and preserves earlier counts.
+            const STG_E_READFAULT: HRESULT = 0x8003_001eu32 as i32;
+            let err_src = ComObj::new(
+                chunked_vtable(),
+                ChunkedStream {
+                    data: Mutex::new(b"abcdefghij".to_vec()),
+                    pos: Mutex::new(0),
+                    max_read: 4,
+                    max_write: 4,
+                    fail_read_after: Some((4, STG_E_READFAULT)),
+                    fail_write_after: None,
+                    stall_write: false,
+                },
+            );
+            let sink = ComPtr::from_raw(SHCreateMemStream(null(), 0)).unwrap();
+            assert_eq!(
+                StreamCopyTo(err_src.cast(), sink.as_ptr(), 10, pcb_read, pcb_written),
+                STG_E_READFAULT
+            );
+            assert_eq!((pcb_read.read_unaligned(), pcb_written.read_unaligned()), (4, 4));
+            assert_eq!(ComObj::release(err_src), 0);
+
+            // Mid-write failure after partial bytes propagates exact HRESULT and read/write counts.
+            const STG_E_MEDIUMFULL: HRESULT = 0x8003_0070u32 as i32;
+            let full_dst = ComObj::new(
+                chunked_vtable(),
+                ChunkedStream {
+                    data: Mutex::new(Vec::new()),
+                    pos: Mutex::new(0),
+                    max_read: 16,
+                    max_write: 16,
+                    fail_read_after: None,
+                    fail_write_after: Some((5, STG_E_MEDIUMFULL)),
+                    stall_write: false,
+                },
+            );
+            let small_src = ComPtr::from_raw(SHCreateMemStream(b"0123456789".as_ptr(), 10)).unwrap();
+            assert_eq!(
+                StreamCopyTo(small_src.as_ptr(), full_dst.cast(), 10, pcb_read, pcb_written),
+                STG_E_MEDIUMFULL
+            );
+            assert_eq!((pcb_read.read_unaligned(), pcb_written.read_unaligned()), (10, 5));
+            assert_eq!(ComObj::inner(full_dst).data.lock().unwrap().as_slice(), b"01234");
+            assert_eq!(ComObj::release(full_dst), 0);
+
+            // Stalled zero-progress Write fails cleanly instead of looping forever.
+            let stall_dst = ComObj::new(
+                chunked_vtable(),
+                ChunkedStream {
+                    data: Mutex::new(Vec::new()),
+                    pos: Mutex::new(0),
+                    max_read: 16,
+                    max_write: 16,
+                    fail_read_after: None,
+                    fail_write_after: None,
+                    stall_write: true,
+                },
+            );
+            assert_eq!(IStream_Reset(small_src.as_ptr()), S_OK);
+            assert_eq!(
+                StreamCopyTo(small_src.as_ptr(), stall_dst.cast(), 4, pcb_read, pcb_written),
+                STG_E_WRITEFAULT
+            );
+            assert_eq!((pcb_read.read_unaligned(), pcb_written.read_unaligned()), (4, 0));
+            assert_eq!(ComObj::release(stall_dst), 0);
+        }
+    }
+
+    #[test]
+    fn stream_copy_to_rejects_null_inaccessible_and_unimplemented_slots() {
+        unsafe {
+            let mem = ComPtr::from_raw(SHCreateMemStream(b"abc".as_ptr(), 3)).unwrap();
+            let mut r = 99u64;
+            let mut w = 88u64;
+
+            assert_eq!(StreamCopyTo(null_mut(), mem.as_ptr(), 3, &mut r, &mut w), E_POINTER);
+            assert_eq!((r, w), (0, 0));
+
+            r = 77;
+            w = 66;
+            assert_eq!(StreamCopyTo(mem.as_ptr(), null_mut(), 0, &mut r, &mut w), E_POINTER);
+            assert_eq!((r, w), (0, 0));
+
+            assert_eq!(
+                StreamCopyTo(1usize as LPVOID, mem.as_ptr(), 3, &mut r, &mut w),
+                E_POINTER
+            );
+            assert_eq!(
+                StreamCopyTo(mem.as_ptr(), 1usize as LPVOID, 3, &mut r, &mut w),
+                E_POINTER
+            );
+
+            // Invalid pcb_written leaves valid pcb_read untouched.
+            r = 55;
+            assert_eq!(
+                StreamCopyTo(mem.as_ptr(), mem.as_ptr(), 1, &mut r, 1usize as *mut u64),
+                E_POINTER
+            );
+            assert_eq!(r, 55);
+            assert_eq!(
+                StreamCopyTo(mem.as_ptr(), mem.as_ptr(), 1, 1usize as *mut u64, &mut w),
+                E_POINTER
+            );
+
+            // Null Read / Write vtable slots return E_NOTIMPL.
+            let empty_vt = com::register_vtable([0usize; 5]);
+            let mut fake_obj = empty_vt.as_ptr();
+            let fake: LPVOID = (&raw mut fake_obj).cast();
+            r = 12;
+            w = 34;
+            assert_eq!(StreamCopyTo(fake, mem.as_ptr(), 3, &mut r, &mut w), E_NOTIMPL);
+            assert_eq!((r, w), (0, 0));
+            r = 12;
+            w = 34;
+            assert_eq!(StreamCopyTo(mem.as_ptr(), fake, 3, &mut r, &mut w), E_NOTIMPL);
+            assert_eq!((r, w), (0, 0));
         }
     }
 }

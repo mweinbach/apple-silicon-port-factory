@@ -11,15 +11,26 @@
 // 1998 Ulrich Weigand. SPDX-License-Identifier: LGPL-2.1-or-later
 
 use crate::ntdll::{
-    STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER, STATUS_NOT_SUPPORTED, STATUS_NO_MEMORY,
-    STATUS_NO_MORE_ENTRIES, STATUS_UNSUCCESSFUL,
+    STATUS_ACCESS_VIOLATION, STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER, STATUS_NOT_SUPPORTED,
+    STATUS_NO_MEMORY, STATUS_NO_MORE_ENTRIES, STATUS_UNSUCCESSFUL,
 };
 use crate::types::NTSTATUS;
-use std::collections::{BTreeMap, BTreeSet};
+use crate::kernel32::memory::with_heap_spans;
+use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::ptr::{addr_of, addr_of_mut, null_mut};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
+
+#[path = "heap/ext.rs"]
+mod ext;
+#[path = "heap/heap_usage.rs"]
+mod heap_usage;
+pub use heap_usage::HeapUsage;
+#[path = "heap/segment.rs"]
+mod segment;
+
+pub use ext::{HeapExtend, RtlExtendHeap, RtlProtectHeap};
 
 const MAGIC: u32 = 0x4157_3248; // "AW2H"
 const HDR: usize = 16;
@@ -89,9 +100,12 @@ static NEXT_HEAP: AtomicUsize = AtomicUsize::new(0x0002_0000);
 
 struct PrivateHeap {
     // A weak snapshot identifies this heap across handle reuse. Only an
-    // active enumeration callback holds an additional strong reference.
+    // active enumeration callback or usage snapshot holds an additional strong reference.
     identity: Arc<()>,
-    blocks: BTreeSet<usize>,
+    blocks: BTreeMap<usize, Option<segment::BlockMeta>>,
+    segments: Vec<segment::HeapSegment>,
+    next_seg_id: u64,
+    protected: bool,
     flags: u32,
     owner: Option<(std::thread::ThreadId, u32)>,
     limit: usize,
@@ -126,7 +140,10 @@ pub(crate) fn create_with_options(flags: u32, limit: usize) -> *mut c_void {
             id,
             PrivateHeap {
                 identity: Arc::new(()),
-                blocks: BTreeSet::new(),
+                blocks: BTreeMap::new(),
+                segments: Vec::new(),
+                next_seg_id: 1,
+                protected: false,
                 flags,
                 owner: None,
                 limit,
@@ -274,7 +291,7 @@ pub(crate) fn with_process_heap_gate<T>(action: impl FnOnce() -> T) -> T {
 }
 
 // Keep membership and accounting changes in one critical section. Never
-// call guest code or acquire the guest VM-map lock from inside the action.
+// call guest code. VM-backed segments take the VM lock last, for short copies.
 // A thread blocked behind HeapLock releases the entire map while waiting.
 fn with_heap<T>(
     handle: *mut c_void,
@@ -327,25 +344,65 @@ pub(crate) unsafe fn alloc_with_flags(
     flags: u32,
 ) -> Result<*mut c_void, NTSTATUS> {
     with_heap(handle, flags, |heap| {
-        let flags = flags | heap.as_ref().map_or(0, |h| h.flags);
+        if let Some(heap) = heap {
+            segment::check_writable_heap(heap.protected)?;
+            let flags = flags | heap.flags;
+            let total = bytes(size, flags & HEAP_ADD_USER_INFO != 0).ok_or(STATUS_NO_MEMORY)?;
+            let used = resized_usage(heap, 0, total)?;
+            let id = (handle as usize >> 16) as u16;
+            if crate::shadow::heap_on() {
+                let p = alloc_block(id, size, flags, total);
+                if p.is_null() {
+                    return Err(STATUS_NO_MEMORY);
+                }
+                heap.blocks.insert(p as usize, None);
+                heap.used = used;
+                crate::ntdll::rtl_heap_ext::on_heap_alloc(handle, p, size, flags);
+                return Ok(p);
+            }
+            let slot_len = segment::slot_bytes(total).ok_or(STATUS_NO_MEMORY)?;
+            let (user_addr, meta) = alloc_in_vm_segments(heap, id, size, flags, slot_len)?;
+            heap.blocks.insert(user_addr, Some(meta));
+            segment::register_private_block(user_addr, handle as usize as u32, meta);
+            heap.used = used;
+            let p = user_addr as *mut c_void;
+            crate::ntdll::rtl_heap_ext::on_heap_alloc(handle, p, size, flags);
+            return Ok(p);
+        }
         let total = bytes(size, flags & HEAP_ADD_USER_INFO != 0).ok_or(STATUS_NO_MEMORY)?;
-        let used = heap.as_ref().map(|h| resized_usage(h, 0, total)).transpose()?;
-        let id = if heap.is_some() {
-            (handle as usize >> 16) as u16
-        } else {
-            0
-        };
-        let p = alloc_block(id, size, flags, total);
+        let p = alloc_block(0, size, flags, total);
         if p.is_null() {
             return Err(STATUS_NO_MEMORY);
         }
-        if let (Some(heap), Some(used)) = (heap, used) {
-            heap.blocks.insert(p as usize);
-            heap.used = used;
-            crate::ntdll::rtl_heap_ext::on_heap_alloc(handle, p, size, flags);
-        }
         Ok(p)
     })
+}
+
+unsafe fn alloc_in_vm_segments(
+    heap: &mut PrivateHeap,
+    id: u16,
+    size: usize,
+    flags: u32,
+    slot_len: usize,
+) -> Result<(usize, segment::BlockMeta), NTSTATUS> {
+    for seg in &mut heap.segments {
+        if let Some(hit) = seg.try_alloc(id, size, flags, slot_len) {
+            return Ok(hit);
+        }
+    }
+    let existing_owned = heap.segments.iter().filter(|s| !s.is_user()).count();
+    segment::check_segment_capacity(heap.segments.len())?;
+    let reserve = segment::choose_owned_reserve(heap.limit, existing_owned, slot_len)
+        .ok_or(STATUS_NO_MEMORY)?;
+    let seg_id = heap.next_seg_id;
+    heap.next_seg_id = heap.next_seg_id.wrapping_add(1);
+    let mut seg = segment::HeapSegment::new_owned(seg_id, reserve, slot_len)?;
+    let Some(hit) = seg.try_alloc(id, size, flags, slot_len) else {
+        let _ = crate::kernel32::memory::release_guest_owned(seg.reservation());
+        return Err(STATUS_NO_MEMORY);
+    };
+    heap.segments.push(seg);
+    Ok(hit)
 }
 
 pub unsafe fn destroy_heap(heap_handle: *mut c_void) -> bool {
@@ -362,13 +419,24 @@ pub unsafe fn destroy_heap(heap_handle: *mut c_void) -> bool {
             return false;
         }
         let removed = heaps.remove(&id).unwrap();
+        segment::unregister_private_blocks(id, removed.blocks.keys().copied());
         crate::ntdll::rtl_heap_ext::on_heap_destroy(heap_handle);
         removed
     };
-    for ptr in heap.blocks {
+    heap_usage::retire_sessions(&heap.identity);
+    if !heap.segments.is_empty() {
+        // Keep extensions claimed until the last header write is complete.
+        let bases: Vec<_> = heap.segments.iter().filter(|s| s.is_user()).map(|s| s.base()).collect();
+        segment::release_destroyed_segments(heap.segments, heap.protected, &heap.blocks);
+        segment::release_user_segment_ranges(bases);
+    }
+    for (ptr, meta) in heap.blocks {
+        if meta.is_some() {
+            continue;
+        }
         let p = ptr as *mut c_void;
-        if let Some(h) = header(p).filter(|&h| owner(h) == heap_handle) {
-            release(h);
+        if let Some(h) = header(p).filter(|h| h.owner == heap_handle) {
+            release(h.ptr);
         }
     }
     true
@@ -388,27 +456,27 @@ pub(crate) unsafe fn walk_checked(
     with_heap(handle, 0, |heap| {
         let heap = heap.ok_or(STATUS_NOT_SUPPORTED)?;
         let next = if previous.is_null() {
-            heap.blocks.first()
+            heap.blocks.first_key_value()
         } else {
             let addr = previous as usize;
-            if !heap.blocks.contains(&addr) {
+            if !heap.blocks.contains_key(&addr) {
                 return Err(STATUS_INVALID_PARAMETER);
             }
             heap.blocks
                 .range((std::ops::Bound::Excluded(addr), std::ops::Bound::Unbounded))
                 .next()
         };
-        let ptr = *next.ok_or(STATUS_NO_MORE_ENTRIES)? as *mut c_void;
-        let h = checked_header(ptr, true)
-            .filter(|&h| owner(h) == handle)
+        let (&addr, &meta) = next.ok_or(STATUS_NO_MORE_ENTRIES)?;
+        let ptr = addr as *mut c_void;
+        let h = checked_header_with_meta(ptr, true, meta.map(|m| (handle as usize as u32, m)))
+            .filter(|h| h.owner == handle)
             .ok_or(STATUS_UNSUCCESSFUL)?;
-        let size = addr_of!((*h).size).read_unaligned();
-        Ok((ptr, size, (block_bytes(h) - size) as u8))
+        Ok((ptr, h.size, (h.total - h.size) as u8))
     })
 }
 
-/// Sum only actual host allocations. The process heap does not maintain
-/// an index, and a shadow arena cannot report individual malloc extents.
+/// Sum live private-heap allocations and committed backing slots. The process
+/// heap does not maintain an index, and a shadow arena cannot report extents.
 pub(crate) unsafe fn summary(handle: *mut c_void) -> Result<(usize, usize), NTSTATUS> {
     summary_with_flags(handle, 0)
 }
@@ -420,16 +488,14 @@ pub(crate) unsafe fn summary_with_flags(handle: *mut c_void, flags: u32) -> Resu
     with_heap(handle, flags, |heap| {
         let heap = heap.ok_or(STATUS_NOT_SUPPORTED)?;
         let (mut allocated, mut committed, mut used) = (0usize, 0usize, 0usize);
-        for &addr in &heap.blocks {
-            let h = checked_header(addr as *mut c_void, true)
-                .filter(|&h| owner(h) == handle)
+        for (&addr, &meta) in &heap.blocks {
+            let h = checked_header_with_meta(addr as *mut c_void, true, meta.map(|m| (handle as usize as u32, m)))
+                .filter(|h| h.owner == handle)
                 .ok_or(STATUS_UNSUCCESSFUL)?;
-            let size = addr_of!((*h).size).read_unaligned();
-            allocated = allocated.checked_add(size).ok_or(STATUS_UNSUCCESSFUL)?;
-            committed = committed
-                .checked_add(libc::malloc_size(h.cast()))
-                .ok_or(STATUS_UNSUCCESSFUL)?;
-            used = used.checked_add(block_bytes(h)).ok_or(STATUS_UNSUCCESSFUL)?;
+            allocated = allocated.checked_add(h.size).ok_or(STATUS_UNSUCCESSFUL)?;
+            let extent = meta.map_or_else(|| libc::malloc_size(h.ptr.cast()), |m| m.slot_len);
+            committed = committed.checked_add(extent).ok_or(STATUS_UNSUCCESSFUL)?;
+            used = used.checked_add(h.total).ok_or(STATUS_UNSUCCESSFUL)?;
         }
         if used != heap.used || used > heap.limit {
             return Err(STATUS_UNSUCCESSFUL);
@@ -444,6 +510,72 @@ pub unsafe fn alloc(size: usize, zero: bool) -> *mut c_void {
         return null_mut();
     };
     alloc_block(0, size, if zero { HEAP_ZERO_MEMORY } else { 0 }, total)
+}
+
+/// A process-heap block lent to a guest by an API with its own destructor.
+/// Size queries use the normal heap header, but only this owner may retire
+/// the block. Neither the header nor a guest-visible list is proof of ownership.
+pub(crate) struct ProcessView {
+    address: usize,
+    size: usize,
+}
+
+// Keep ordinary CRT frees off the registry mutex. A bucket collision only
+// causes a lookup; it never changes whether an allocation can be freed.
+static VIEW_BUCKETS: [AtomicUsize; 4096] = [const { AtomicUsize::new(0) }; 4096];
+static VIEWS: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
+
+fn view_bucket(addr: usize) -> &'static AtomicUsize {
+    &VIEW_BUCKETS[((addr >> 4) ^ (addr >> 16)) % VIEW_BUCKETS.len()]
+}
+
+fn borrowed(p: *mut c_void) -> bool {
+    let addr = p as usize;
+    view_bucket(addr).load(Ordering::Acquire) != 0
+        && !crate::shadow::heap_on()
+        && VIEWS.lock().unwrap().contains_key(&addr)
+}
+
+impl ProcessView {
+    pub(crate) fn wide(units: &[u16]) -> Option<Self> {
+        let view = Self::new(units.len().checked_add(1)?.checked_mul(2)?)?;
+        // New blocks are zero-filled, including the trailing WCHAR.
+        unsafe {
+            std::ptr::copy_nonoverlapping(units.as_ptr(), view.as_ptr().cast(), units.len());
+        }
+        Some(view)
+    }
+
+    pub(crate) fn new(size: usize) -> Option<Self> {
+        if crate::shadow::heap_on() {
+            return None;
+        }
+        let address = unsafe { alloc(size, true) } as usize;
+        if address == 0 {
+            return None;
+        }
+        VIEWS.lock().unwrap().insert(address, size);
+        view_bucket(address).fetch_add(1, Ordering::Release);
+        Some(Self { address, size })
+    }
+
+    pub(crate) fn as_ptr(&self) -> *mut c_void {
+        self.address as *mut c_void
+    }
+}
+
+impl Drop for ProcessView {
+    fn drop(&mut self) {
+        let mut views = VIEWS.lock().unwrap();
+        if views.remove(&self.address) != Some(self.size) {
+            return;
+        }
+        // Use the original allocation size, never a guest-edited header.
+        unsafe { libc::free((self.address - HDR) as *mut c_void) };
+        PROCESS_PAYLOAD.fetch_sub(self.size, Ordering::Relaxed);
+        PROCESS_OVERHEAD.fetch_sub(HDR, Ordering::Relaxed);
+        view_bucket(self.address).fetch_sub(1, Ordering::Release);
+    }
 }
 
 unsafe fn alloc_block(id: u16, size: usize, flags: u32, total: usize) -> *mut c_void {
@@ -489,37 +621,65 @@ unsafe fn block_bytes(h: *mut Header) -> usize {
     HDR + addr_of!((*h).size).read_unaligned() + if info != 0 { INFO_BYTES } else { 0 }
 }
 
+// VM-backed headers can disappear after a probe. Use the checked fields for
+// accounting and pin the original reservation again before accessing `ptr`.
+struct CheckedHeader {
+    ptr: *mut Header,
+    owner: *mut c_void,
+    size: usize,
+    total: usize,
+    meta: Option<segment::BlockMeta>,
+}
+
 /// Guest callers pass arbitrary addresses to HeapSize, HeapValidate,
 /// GlobalHandle and resource decoders. A plausible magic value inside
 /// another object does not make an interior pointer an allocation.
-unsafe fn checked_header(p: *mut c_void, probe: bool) -> Option<*mut Header> {
+unsafe fn checked_header_with_meta(
+    p: *mut c_void,
+    probe: bool,
+    known: Option<(u32, segment::BlockMeta)>,
+) -> Option<CheckedHeader> {
     let addr = p as usize;
     let base = addr.checked_sub(HDR)?;
     if base == 0 || base & 15 != 0 {
         return None;
     }
     let shadow = crate::shadow::heap_on();
-    let capacity = if shadow {
+    let (capacity, private) = if let Some((id, meta)) = known {
+        (meta.slot_len, Some((id, meta)))
+    } else if shadow {
         // Forked shadow runs can hold both arena and inherited process
         // blocks. Never enter the host allocator or acquire a lock there.
-        usize::MAX - addr
+        (usize::MAX - base, None)
     } else {
         // Darwin reports the allocation extent (including any padding)
         // only for a block start. No global lock on the process heap.
-        libc::malloc_size(base as *const c_void).checked_sub(HDR)?
+        let host_extent = libc::malloc_size(base as *const c_void);
+        if host_extent >= HDR {
+            (host_extent, None)
+        } else {
+            // Fall back to the VM-backed private-heap block index.
+            let entry = segment::lookup_private_block(addr)?;
+            (entry.1.slot_len, Some(entry))
+        }
     };
-    // A guest probe can target a protected page. Check the actual host
-    // mapping without taking the guest VM lock or accessing a TEB.
-    if (shadow || probe) && crate::kernel32::memory::accessible_host_end(base, !probe)? < addr {
-        return None;
-    }
     let h = base as *mut Header;
-    if addr_of!((*h).magic).read_unaligned() != MAGIC {
+    let fields = if let Some((_, meta)) = private {
+        with_heap_spans(&[(meta.reservation, base, HDR, false)], || h.read_unaligned())?
+    } else {
+        if (shadow || probe) && crate::kernel32::memory::accessible_host_end(base, !probe)? < addr {
+            return None;
+        }
+        h.read_unaligned()
+    };
+    let info = fields.user_info;
+    let size = fields.size;
+    let total = bytes(size, info != 0)?;
+    if fields.magic != MAGIC || info > 1 || fields.heap == 1 || total > capacity {
         return None;
     }
-    let info = addr_of!((*h).user_info).read_unaligned();
-    let size = addr_of!((*h).size).read_unaligned();
-    if info > 1 || addr_of!((*h).heap).read_unaligned() == 1 || bytes(size, info != 0)? - HDR > capacity {
+    let id = (fields.heap as u32) << 16;
+    if private.is_some_and(|(expected, _)| id != expected) || (!shadow && private.is_none() && id != 0) {
         return None;
     }
     if shadow && info != 0 {
@@ -528,10 +688,17 @@ unsafe fn checked_header(p: *mut c_void, probe: bool) -> Option<*mut Header> {
             return None;
         }
     }
-    Some(h)
+    Some(CheckedHeader {
+        ptr: h, size, total, meta: private.map(|(_, m)| m),
+        owner: if id == 0 { process_heap() } else { id as usize as *mut c_void },
+    })
 }
 
-unsafe fn header(p: *mut c_void) -> Option<*mut Header> {
+unsafe fn checked_header(p: *mut c_void, probe: bool) -> Option<CheckedHeader> {
+    checked_header_with_meta(p, probe, None)
+}
+
+unsafe fn header(p: *mut c_void) -> Option<CheckedHeader> {
     checked_header(p, false)
 }
 
@@ -544,14 +711,19 @@ unsafe fn with_block<T>(
     flags: u32,
     p: *mut c_void,
     probe: bool,
-    action: impl FnOnce(*mut Header, Option<&mut PrivateHeap>) -> Result<T, NTSTATUS>,
+    action: impl FnOnce(CheckedHeader, Option<&mut PrivateHeap>) -> Result<T, NTSTATUS>,
 ) -> Result<T, NTSTATUS> {
     with_heap(handle, flags, |heap| {
-        if heap.as_ref().is_some_and(|h| !h.blocks.contains(&(p as usize))) {
-            return Err(STATUS_INVALID_PARAMETER);
-        }
-        let h = checked_header(p, probe)
-            .filter(|&h| owner(h) == handle)
+        let known = if let Some(h) = heap.as_ref() {
+            let Some(&meta) = h.blocks.get(&(p as usize)) else {
+                return Err(STATUS_INVALID_PARAMETER);
+            };
+            meta.map(|m| (handle as usize as u32, m))
+        } else {
+            None
+        };
+        let h = checked_header_with_meta(p, probe, known)
+            .filter(|h| h.owner == handle)
             .ok_or(STATUS_INVALID_PARAMETER)?;
         action(h, heap)
     })
@@ -570,31 +742,82 @@ unsafe fn release(h: *mut Header) {
 }
 
 pub(crate) unsafe fn free_in(handle: *mut c_void, flags: u32, p: *mut c_void) -> bool {
-    p.is_null()
-        || with_block(handle, flags, p, false, |h, heap| {
-            if let Some(heap) = heap {
-                heap.used = heap.used.checked_sub(block_bytes(h)).ok_or(STATUS_UNSUCCESSFUL)?;
-                heap.blocks.remove(&(p as usize));
-                crate::ntdll::rtl_heap_ext::on_heap_free(handle, p);
+    if p.is_null() {
+        return true;
+    }
+    if borrowed(p) {
+        return false;
+    }
+    let result = with_block(handle, flags, p, true, |block, heap| {
+        let h = block.ptr;
+        if let Some(heap) = heap {
+            segment::check_writable_heap(heap.protected)?;
+            let meta = heap.blocks.get(&(p as usize)).copied().flatten();
+            let used = heap
+                .used
+                .checked_sub(block.total)
+                .ok_or(STATUS_UNSUCCESSFUL)?;
+            let mut overflow = None;
+            if let Some(meta) = meta {
+                let seg = heap
+                    .segments
+                    .iter_mut()
+                    .find(|s| s.id == meta.seg_id)
+                    .ok_or(STATUS_UNSUCCESSFUL)?;
+                if seg
+                    .with_rw(meta.offset, HDR, || {
+                        addr_of_mut!((*h).magic).write_unaligned(0xDEAD_BEEF);
+                    })
+                    .is_none()
+                {
+                    return Err(STATUS_ACCESS_VIOLATION);
+                }
+                seg.insert_free(meta.offset, meta.slot_len);
+                seg.live_count = seg.live_count.saturating_sub(1);
+                overflow = segment::take_releasable_overflow(&mut heap.segments, meta.seg_id);
+            } else {
+                release(h);
             }
-            release(h);
-            Ok(())
-        })
-        .is_ok()
+            heap.used = used;
+            heap.blocks.remove(&(p as usize));
+            segment::unregister_private_block(p as usize);
+            crate::ntdll::rtl_heap_ext::on_heap_free(handle, p);
+            return Ok(overflow);
+        }
+        if crate::kernel32::memory::accessible_host_end(h as usize, true)
+            .is_none_or(|end| end < h as usize + HDR)
+        {
+            return Err(STATUS_ACCESS_VIOLATION);
+        }
+        release(h);
+        Ok(None)
+    });
+    match result {
+        Ok(overflow) => {
+            if let Some(res) = overflow {
+                let _ = crate::kernel32::memory::release_guest_owned(res);
+            }
+            true
+        }
+        Err(_) => false,
+    }
 }
 
 pub unsafe fn free(p: *mut c_void) -> bool {
     if p.is_null() {
         return true;
     }
+    if borrowed(p) {
+        return false;
+    }
     let _defer = crate::thread::TerminateDeferGuard::enter();
     let Some(h) = header(p) else {
         log::error!("heap free of foreign/corrupt pointer {p:p} (caller should crash on Windows too); leaking");
         return false;
     };
-    let handle = owner(h);
+    let handle = h.owner;
     if handle == process_heap() {
-        release(h);
+        release(h.ptr);
         true
     } else {
         free_in(handle, 0, p)
@@ -602,12 +825,12 @@ pub unsafe fn free(p: *mut c_void) -> bool {
 }
 
 pub unsafe fn size(p: *mut c_void) -> Option<usize> {
-    checked_header(p, true).map(|h| addr_of!((*h).size).read_unaligned())
+    checked_header(p, true).map(|h| h.size)
 }
 
 pub(crate) unsafe fn size_in(handle: *mut c_void, flags: u32, p: *const c_void) -> Option<usize> {
     with_block(handle, flags, p.cast_mut(), true, |h, _| {
-        Ok(addr_of!((*h).size).read_unaligned())
+        Ok(h.size)
     })
     .ok()
 }
@@ -635,22 +858,24 @@ pub(crate) unsafe fn user_info(
 ) -> Result<(Option<*mut c_void>, u32), NTSTATUS> {
     static PROCESS_INFO: Mutex<()> = Mutex::new(());
     let write = value.is_some() || change.is_some();
-    with_block(handle, flags, p, true, |h, heap| {
+    with_block(handle, flags, p, true, |block, heap| {
+        if write && heap.as_ref().is_some_and(|h| h.protected) {
+            return Err(STATUS_ACCESS_VIOLATION);
+        }
         let _guard =
             (heap.is_none() && !crate::shadow::heap_on()).then(|| crate::thread::defer_lock(&PROCESS_INFO));
+        let access = || {
+        let h = block.ptr;
         let bits = addr_of_mut!((*h).user_flags);
         let old = ((bits.read_unaligned() as u32) << 8) & HEAP_USER_FLAGS;
-        if addr_of!((*h).user_info).read_unaligned() == 0 {
+        if block.total == HDR + block.size {
             return if write {
                 Err(STATUS_INVALID_PARAMETER)
             } else {
                 Ok((None, old))
             };
         }
-        let size = addr_of!((*h).size).read_unaligned();
-        let slot = user_slot(p, size);
-        // Do not acquire the guest VM lock under a heap lock. The validated
-        // header bounds the slot, but the guest can separately protect it.
+        let slot = user_slot(p, block.size);
         let end = crate::kernel32::memory::accessible_host_end(slot as usize, value.is_some());
         if end.is_none_or(|end| end < slot as usize + 8) {
             return Err(STATUS_INVALID_PARAMETER);
@@ -670,12 +895,22 @@ pub(crate) unsafe fn user_info(
             old
         };
         Ok((Some(slot.read_unaligned()), new))
+        };
+        if let Some(meta) = block.meta {
+            with_heap_spans(&[(meta.reservation, block.ptr as usize, block.total, write)], access)
+                .ok_or(STATUS_ACCESS_VIOLATION)?
+        } else {
+            access()
+        }
     })
 }
 
 pub unsafe fn realloc(p: *mut c_void, new_size: usize, zero: bool, in_place_only: bool) -> *mut c_void {
     if p.is_null() {
         return alloc(new_size, zero);
+    }
+    if borrowed(p) {
+        return null_mut();
     }
     let _defer = crate::thread::TerminateDeferGuard::enter();
     let Some(h) = header(p) else {
@@ -686,10 +921,10 @@ pub unsafe fn realloc(p: *mut c_void, new_size: usize, zero: bool, in_place_only
     if in_place_only {
         flags |= HEAP_REALLOC_IN_PLACE_ONLY;
     }
-    let handle = owner(h);
+    let handle = h.owner;
     if handle == process_heap() {
         // Keep the raw CRT path lock-free and avoid probing malloc_size twice.
-        realloc_block(h, None, p, new_size, flags).unwrap_or(null_mut())
+        realloc_block(h.ptr, None, p, new_size, flags).unwrap_or(null_mut())
     } else {
         realloc_with_flags(handle, p, new_size, flags).unwrap_or(null_mut())
     }
@@ -701,9 +936,141 @@ pub(crate) unsafe fn realloc_with_flags(
     new_size: usize,
     flags: u32,
 ) -> Result<*mut c_void, NTSTATUS> {
-    with_block(handle, flags, p, false, |h, heap| {
-        realloc_block(h, heap, p, new_size, flags)
-    })
+    if borrowed(p) {
+        return Err(STATUS_INVALID_PARAMETER);
+    }
+    let mut overflow = None;
+    let out = with_block(handle, flags, p, true, |h, heap| match heap {
+        Some(heap) => {
+            segment::check_writable_heap(heap.protected)?;
+            if !crate::shadow::heap_on() {
+                let (np, rel) = realloc_vm_block(handle, h, heap, p, new_size, flags)?;
+                overflow = rel;
+                return Ok(np);
+            }
+            realloc_block(h.ptr, Some(heap), p, new_size, flags)
+        }
+        None => realloc_block(h.ptr, None, p, new_size, flags),
+    });
+    if let Some(res) = overflow {
+        let _ = crate::kernel32::memory::release_guest_owned(res);
+    }
+    out
+}
+
+unsafe fn realloc_vm_block(
+    handle: *mut c_void,
+    block: CheckedHeader,
+    heap: &mut PrivateHeap,
+    p: *mut c_void,
+    new_size: usize,
+    flags: u32,
+) -> Result<(*mut c_void, Option<crate::kernel32::memory::GuestReservation>), NTSTATUS> {
+    let flags = flags | heap.flags;
+    let h = block.ptr;
+    let old = block.size;
+    let old_total = block.total;
+    let info = flags & HEAP_ADD_USER_INFO != 0;
+    let total = bytes(new_size, info).ok_or(STATUS_NO_MEMORY)?;
+    let used = resized_usage(heap, old_total, total)?;
+    let old_info = old_total != HDR + old;
+    let in_place = flags & HEAP_REALLOC_IN_PLACE_ONLY != 0;
+    let old_meta = heap
+        .blocks
+        .get(&(p as usize))
+        .copied()
+        .flatten()
+        .ok_or(STATUS_UNSUCCESSFUL)?;
+    let new_slot_len = segment::slot_bytes(total).ok_or(STATUS_NO_MEMORY)?;
+
+    if in_place && (new_size > old || total > old_total) {
+        return Err(STATUS_NO_MEMORY);
+    }
+
+    if in_place || new_slot_len <= old_meta.slot_len {
+        let seg = heap
+            .segments
+            .iter_mut()
+            .find(|s| s.id == old_meta.seg_id)
+            .ok_or(STATUS_UNSUCCESSFUL)?;
+        let updated = seg.with_rw(old_meta.offset, old_meta.slot_len, || {
+            addr_of_mut!((*h).size).write_unaligned(new_size);
+            addr_of_mut!((*h).user_info).write_unaligned(info as u8);
+            addr_of_mut!((*h).user_flags).write_unaligned(((flags & HEAP_USER_FLAGS) >> 8) as u8);
+            if new_size > old {
+                let exposed = new_size - old;
+                let clear = if flags & HEAP_ZERO_MEMORY != 0 {
+                    exposed
+                } else if old_info {
+                    exposed.min(INFO_BYTES)
+                } else {
+                    0
+                };
+                p.cast::<u8>().add(old).write_bytes(0, clear);
+            }
+            if info {
+                p.cast::<u8>().add(new_size).write_bytes(0, INFO_BYTES);
+            }
+        });
+        if updated.is_none() {
+            return Err(STATUS_ACCESS_VIOLATION);
+        }
+        seg.shrink_live_in_place(old_meta.offset, old_meta.slot_len, new_slot_len);
+        let new_meta = segment::BlockMeta {
+            slot_len: new_slot_len,
+            ..old_meta
+        };
+        heap.blocks.insert(p as usize, Some(new_meta));
+        segment::register_private_block(p as usize, handle as usize as u32, new_meta);
+        heap.used = used;
+        crate::ntdll::rtl_heap_ext::on_heap_realloc(handle, p, p, old, new_size, flags);
+        return Ok((p, None));
+    }
+
+    // Grow by allocating a new VM-backed slot, copying payload, and freeing old slot.
+    let id = (handle as usize >> 16) as u16;
+    let (np_addr, new_meta) = alloc_in_vm_segments(heap, id, new_size, flags, new_slot_len)?;
+    let np = np_addr as *mut c_void;
+    let copy_len = old.min(new_size);
+    let copied = {
+        with_heap_spans(&[
+            (old_meta.reservation, h as usize, old_meta.slot_len, true),
+            (new_meta.reservation, np_addr - HDR, new_meta.slot_len, true),
+        ], || {
+            if copy_len > 0 {
+                std::ptr::copy_nonoverlapping(p.cast::<u8>(), np.cast::<u8>(), copy_len);
+            }
+            if new_size > old && flags & HEAP_ZERO_MEMORY == 0 && old_info {
+                let clear = (new_size - old).min(INFO_BYTES);
+                np.cast::<u8>().add(old).write_bytes(0, clear);
+            }
+            addr_of_mut!((*h).magic).write_unaligned(0xDEAD_BEEF);
+        })
+    };
+    if copied.is_none() {
+        // Roll back the newly allocated slot.
+        if let Some(dst_seg) = heap.segments.iter_mut().find(|s| s.id == new_meta.seg_id) {
+            dst_seg.insert_free(new_meta.offset, new_meta.slot_len);
+            dst_seg.live_count = dst_seg.live_count.saturating_sub(1);
+        }
+        return Err(STATUS_ACCESS_VIOLATION);
+    }
+
+    let overflow = if let Some(old_seg) = heap.segments.iter_mut().find(|s| s.id == old_meta.seg_id) {
+        old_seg.insert_free(old_meta.offset, old_meta.slot_len);
+        old_seg.live_count = old_seg.live_count.saturating_sub(1);
+        segment::take_releasable_overflow(&mut heap.segments, old_meta.seg_id)
+    } else {
+        None
+    };
+
+    heap.blocks.remove(&(p as usize));
+    heap.blocks.insert(np_addr, Some(new_meta));
+    segment::unregister_private_block(p as usize);
+    segment::register_private_block(np_addr, handle as usize as u32, new_meta);
+    heap.used = used;
+    crate::ntdll::rtl_heap_ext::on_heap_realloc(handle, p, np, old, new_size, flags);
+    Ok((np, overflow))
 }
 
 unsafe fn realloc_block(
@@ -774,7 +1141,7 @@ unsafe fn realloc_block(
     if let (Some(heap), Some(used)) = (heap, used) {
         if np != p {
             heap.blocks.remove(&(p as usize));
-            heap.blocks.insert(np as usize);
+            heap.blocks.insert(np as usize, None);
         }
         heap.used = used;
         crate::ntdll::rtl_heap_ext::on_heap_realloc(owner(nh), p, np, old, new_size, flags);
@@ -839,6 +1206,28 @@ pub unsafe fn aligned_realloc(p: *mut c_void, size: usize, align: usize, offset:
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn process_view_rejects_guest_retirement_even_after_header_changes() {
+        let view = ProcessView::wide(&[65, 66]).unwrap();
+        let address = view.as_ptr() as usize;
+        unsafe {
+            assert_eq!(size_in(process_heap(), 0, view.as_ptr()), Some(6));
+            assert_eq!(view.as_ptr().cast::<u16>().add(2).read_unaligned(), 0);
+            std::thread::spawn(move || {
+                let ptr = address as *mut c_void;
+                assert!(!free_in(process_heap(), 0, ptr));
+                assert!(realloc(ptr, 64, false, false).is_null());
+            }).join().unwrap();
+            let h = (address - HDR) as *mut Header;
+            addr_of_mut!((*h).size).write_unaligned(1);
+            assert!(!free(view.as_ptr()));
+            assert!(realloc_with_flags(process_heap(), view.as_ptr(), 8, 0).is_err());
+            assert_eq!(view.as_ptr().cast::<u16>().read_unaligned(), 65);
+        }
+        drop(view);
+        assert!(!VIEWS.lock().unwrap().contains_key(&address));
+    }
+
     #[test]
     fn heap_probes_reject_interior_pointers_even_with_forged_metadata() {
         unsafe {
@@ -906,12 +1295,12 @@ mod tests {
         unsafe {
             let h = create_heap();
             let p = alloc_with_flags(h, 17, HEAP_ADD_USER_INFO).unwrap();
-            let header = header(p).unwrap();
+            let header = header(p).unwrap().ptr;
             let size_field = addr_of_mut!((*header).size);
             let owner_field = addr_of_mut!((*header).heap);
             let info_field = addr_of_mut!((*header).user_info);
             let original_owner = owner_field.read_unaligned();
-            let capacity = libc::malloc_size(header.cast()) - HDR;
+            let capacity = segment::lookup_private_block(p as usize).unwrap().1.slot_len - HDR;
 
             // A plausible payload is still invalid if it leaves no room
             // for the tagged tail. Do not write the slot or remove the block.
@@ -922,6 +1311,8 @@ mod tests {
             assert!(!free_in(h, 0, p));
             size_field.write_unaligned(17);
             owner_field.write_unaligned(0);
+            assert!(!is_ours(p));
+            assert!(!free(p));
             assert_eq!(size_in(h, 0, p), None);
             assert_eq!(walk_checked(h, std::ptr::null()), Err(STATUS_UNSUCCESSFUL));
             owner_field.write_unaligned(original_owner);

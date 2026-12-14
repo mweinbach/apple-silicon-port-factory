@@ -10,6 +10,8 @@ pub use immersive::{GetImmersiveColorFromColorSetEx, GetImmersiveUserColorSetPre
 // @exports GetImmersiveColorFromColorSetEx GetImmersiveUserColorSetPreference
 mod services;
 mod visual;
+mod theme71;
+mod retail;
 pub use visual::{
     CloseThemeData, DrawThemeBackground, DrawThemeBackgroundEx, DrawThemeEdge, DrawThemeIcon, DrawThemeText,
     DrawThemeTextEx, EnableTheming, GetCurrentThemeName, GetThemeBackgroundContentRect,
@@ -46,6 +48,7 @@ pub use buffered::{
 // These Wine noname slots do not publish the debug-symbol spellings.
 #[rustfmt::skip]
 pub static EXTRA_EXPORTS: &[crate::Export] = &[
+    crate::Export { name: "#60", ptr: crate::Ptr(retail::CreateThemeDataFromObjects as *const ()) },
     crate::Export { name: "#1", ptr: crate::Ptr(services::QueryThemeServices as *const ()) },
     crate::Export { name: "#2", ptr: crate::Ptr(visual::files::OpenThemeFile as *const ()) },
     crate::Export { name: "#3", ptr: crate::Ptr(visual::files::CloseThemeFile as *const ()) },
@@ -56,10 +59,19 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
     crate::Export { name: "#10", ptr: crate::Ptr(visual::files::EnumThemeSizes as *const ()) },
     crate::Export { name: "#11", ptr: crate::Ptr(visual::ini::ParseThemeIniFile as *const ()) },
     crate::Export { name: "#13", ptr: crate::Ptr(visual::preview::DrawNCPreview as *const ()) },
+    crate::Export { name: "#14", ptr: crate::Ptr(visual::files::RegisterDefaultTheme as *const ()) },
+    crate::Export { name: "#15", ptr: crate::Ptr(visual::files::DumpLoadedThemeToTextFile as *const ()) },
     crate::Export { name: "#16", ptr: crate::Ptr(visual::files::OpenThemeDataFromFile as *const ()) },
+    crate::Export { name: "#17", ptr: crate::Ptr(visual::files::OpenThemeFileFromData as *const ()) },
+    crate::Export { name: "#18", ptr: crate::Ptr(theme71::GetThemeSysSize96 as *const ()) },
+    crate::Export { name: "#19", ptr: crate::Ptr(theme71::GetThemeSysFont96 as *const ()) },
     crate::Export { name: "#29", ptr: crate::Ptr(visual::files::CheckThemeSignature as *const ()) },
+    crate::Export { name: "#31", ptr: crate::Ptr(theme71::InitUserTheme as *const ()) },
+    crate::Export { name: "#32", ptr: crate::Ptr(theme71::InitUserRegistry as *const ()) },
     crate::Export { name: "#34", ptr: crate::Ptr(services::ThemeHooksInstall as *const ()) },
     crate::Export { name: "#35", ptr: crate::Ptr(services::ThemeHooksRemove as *const ()) },
+    crate::Export { name: "#36", ptr: crate::Ptr(theme71::RefreshThemeForTS as *const ()) },
+    crate::Export { name: "#63", ptr: crate::Ptr(theme71::MarkSection as *const ()) },
     crate::Export { name: "#43", ptr: crate::Ptr(crate::user32::misc::GetSystemMetrics as *const ()) },
     crate::Export { name: "#44", ptr: crate::Ptr(crate::user32::misc::SystemParametersInfoA as *const ()) },
     crate::Export { name: "#45", ptr: crate::Ptr(crate::user32::misc::SystemParametersInfoW as *const ()) },
@@ -89,10 +101,18 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (10, "#10"),
     (11, "#11"),
     (13, "#13"),
+    (14, "#14"),
+    (15, "#15"),
     (16, "#16"),
+    (17, "#17"),
+    (18, "#18"),
+    (19, "#19"),
     (29, "#29"),
+    (31, "#31"),
+    (32, "#32"),
     (34, "#34"),
     (35, "#35"),
+    (36, "#36"),
     (43, "#43"),
     (44, "#44"),
     (45, "#45"),
@@ -100,7 +120,9 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (47, "DrawThemeBackgroundEx"),
     (48, "#48"),
     (49, "#49"),
+    (60, "#60"),
     (61, "OpenThemeDataEx"),
+    (63, "#63"),
     (95, "GetImmersiveColorFromColorSetEx"),
     (96, "#96"),
     (98, "GetImmersiveUserColorSetPreference"),
@@ -1793,6 +1815,7 @@ pub unsafe extern "win64" fn TaskDialogIndirect(
 
 #[derive(Clone, Copy, Debug)]
 struct SubclassNode {
+    shcore: bool,
     seq: u64,
     pfn: usize,
     id: usize,
@@ -1942,6 +1965,12 @@ pub unsafe extern "win64" fn SetWindowSubclass(
     u_id_subclass: usize,
     dw_ref_data: usize,
 ) -> BOOL {
+    set_subclass(hwnd, pfn_subclass, u_id_subclass, dw_ref_data, false)
+}
+
+pub(super) unsafe fn set_subclass(
+    hwnd: HWND, pfn_subclass: usize, u_id_subclass: usize, dw_ref_data: usize, shcore: bool,
+) -> BOOL {
     let h = hwnd as usize;
     if h == 0 || !crate::user32::window::exists(h) {
         crate::teb::set_last_error(err::ERROR_INVALID_WINDOW_HANDLE);
@@ -1975,7 +2004,7 @@ pub unsafe extern "win64" fn SetWindowSubclass(
     if let Some(existing) = hdr
         .nodes
         .iter_mut()
-        .find(|n| n.pfn == pfn_subclass && n.id == u_id_subclass)
+        .find(|n| n.shcore == shcore && n.pfn == pfn_subclass && n.id == u_id_subclass)
     {
         existing.ref_data = dw_ref_data;
         return TRUE;
@@ -1984,6 +2013,7 @@ pub unsafe extern "win64" fn SetWindowSubclass(
     let seq = hdr.next_seq;
     hdr.next_seq = hdr.next_seq.saturating_add(1);
     hdr.nodes.push(SubclassNode {
+        shcore,
         seq,
         pfn: pfn_subclass,
         id: u_id_subclass,
@@ -1997,6 +2027,12 @@ pub unsafe extern "win64" fn GetWindowSubclass(
     pfn_subclass: usize,
     u_id_subclass: usize,
     pdw_ref_data: *mut usize,
+) -> BOOL {
+    get_subclass(hwnd, pfn_subclass, u_id_subclass, pdw_ref_data, false)
+}
+
+pub(super) unsafe fn get_subclass(
+    hwnd: HWND, pfn_subclass: usize, u_id_subclass: usize, pdw_ref_data: *mut usize, shcore: bool,
 ) -> BOOL {
     let h = hwnd as usize;
     if h == 0 || !crate::user32::window::exists(h) {
@@ -2017,7 +2053,7 @@ pub unsafe extern "win64" fn GetWindowSubclass(
     let map = subclass_table().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(node) = map
         .get(&h)
-        .and_then(|hdr| hdr.nodes.iter().find(|n| n.pfn == pfn_subclass && n.id == u_id_subclass))
+        .and_then(|hdr| hdr.nodes.iter().find(|n| n.shcore == shcore && n.pfn == pfn_subclass && n.id == u_id_subclass))
     {
         if !pdw_ref_data.is_null() {
             pdw_ref_data.write_unaligned(node.ref_data);
@@ -2035,6 +2071,12 @@ pub unsafe extern "win64" fn RemoveWindowSubclass(
     hwnd: HWND,
     pfn_subclass: usize,
     u_id_subclass: usize,
+) -> BOOL {
+    remove_subclass(hwnd, pfn_subclass, u_id_subclass, false)
+}
+
+pub(super) unsafe fn remove_subclass(
+    hwnd: HWND, pfn_subclass: usize, u_id_subclass: usize, shcore: bool,
 ) -> BOOL {
     let h = hwnd as usize;
     if h == 0 || !crate::user32::window::exists(h) {
@@ -2054,7 +2096,7 @@ pub unsafe extern "win64" fn RemoveWindowSubclass(
         let Some(pos) = hdr
             .nodes
             .iter()
-            .position(|n| n.pfn == pfn_subclass && n.id == u_id_subclass)
+            .position(|n| n.shcore == shcore && n.pfn == pfn_subclass && n.id == u_id_subclass)
         else {
             return FALSE;
         };

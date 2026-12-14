@@ -262,6 +262,7 @@ mod allocations;
 mod connections;
 mod extensions;
 mod prepare;
+mod sqlite187;
 mod values;
 mod vfs;
 use connections::connections;
@@ -878,6 +879,10 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
     crate::Export {
         name: "sqlite3_fts3_may_be_corrupt",
         ptr: crate::Ptr(&SQLITE3_FTS3_MAY_BE_CORRUPT as *const AtomicI32 as *const ()),
+    },
+    crate::Export {
+        name: "sqlite3_unsupported_selecttrace",
+        ptr: crate::Ptr(std::ptr::addr_of!(sqlite187::SQLITE3_UNSUPPORTED_SELECTTRACE).cast()),
     },
 ];
 

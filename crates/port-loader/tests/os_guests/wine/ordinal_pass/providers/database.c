@@ -95,6 +95,7 @@ int main(void) {
     CHECK(dll != NULL);
 
     API(JetCreateInstanceA); API(JetInit); API(JetTerm);
+    API(JetOpenTempTable);
     API(JetBeginSessionA); API(JetDupSession); API(JetEndSession);
     API(JetCreateDatabaseA); API(JetAttachDatabaseA); API(JetAttachDatabaseW);
     API(JetOpenDatabaseA); API(JetOpenDatabaseW); API(JetCloseDatabase);
@@ -143,9 +144,20 @@ int main(void) {
     JET_SESID s = JET_sesidNil, s2 = JET_sesidNil;
     JET_DBID db = 0;
     JET_TABLEID t = 0;
-    CHECK(!pJetCreateInstanceA(&inst, "WineEseSrc") && !pJetInit(&inst));
+    LONG (WINAPI *set_resource)(JET_INSTANCE, ULONG, ULONG, ULONG_PTR) =
+        (void *)GetProcAddress(dll, "JetSetResourceParam");
+    CHECK(set_resource && !pJetCreateInstanceA(&inst, "WineEseSrc"));
+    CHECK(!set_resource(inst, 5, 6, 1) && !pJetInit(&inst));
+    CHECK(set_resource(inst, 5, 6, 2) == JET_errAlreadyInitialized);
     CHECK(!pJetBeginSessionA(inst, &s, NULL, NULL));
     CHECK(!pJetDupSession(s, &s2));
+    LONG (WINAPI *usage)(JET_INSTANCE, ULONG, ULONG, ULONG_PTR *) =
+        (void *)GetProcAddress(dll, "JetGetResourceParam");
+    ULONG_PTR used = 0;
+    CHECK(usage && !usage(inst, 7, 5, &used) && used == 2);
+    CHECK(usage(inst, 7, 2, NULL) == JET_errInvalidParameter);
+    CHECK(usage(inst, 5, 2, &used) == JET_errFeatureNotAvailable && used == 2);
+    CHECK(!usage(inst, 7, 2, &used) && used == 0);
     CHECK(!pJetCreateDatabaseA(s, "C:\\EseTest\\live.edb", NULL, &db, 0));
     CHECK(!pJetCreateTableA(s, db, "Records", 0, 0, &t));
     JET_COLUMNDEF coldef = {0};
@@ -153,6 +165,16 @@ int main(void) {
     coldef.coltyp = JET_coltypLong;
     coldef.cbMax = 4;
     coldef.grbit = 1;
+    JET_TABLEID temp = 0, other = 0;
+    JET_COLUMNID tmp_col = 0;
+    CHECK(!usage(inst, 5, 6, &used) && used == 1);
+    CHECK(!pJetOpenTempTable(s, &coldef, 1, 0, &temp, &tmp_col));
+    CHECK(!usage(inst, 7, 6, &used) && used == 1);
+    CHECK(pJetOpenTempTable(s2, &coldef, 1, 0, &other, &tmp_col) == JET_errTooManySorts);
+    CHECK(!other && !pJetCloseTable(s, temp));
+    CHECK(!usage(inst, 7, 6, &used) && used == 0);
+    CHECK(!pJetOpenTempTable(s2, &coldef, 1, 0, &other, &tmp_col));
+    CHECK(!pJetCloseTable(s2, other));
     JET_COLUMNID col = 0;
     CHECK(!pJetAddColumnA(s, t, "Value", &coldef, NULL, 0, &col));
     CHECK(!pJetCreateIndexA(s, t, "ByVal", 0, "+Value\0", 8, 80));
@@ -170,6 +192,7 @@ int main(void) {
     JET_TABLEID t_s2 = 0;
     CHECK(!pJetOpenDatabaseA(s2, "C:\\EseTest\\live.edb", NULL, &db_s2, 0));
     CHECK(!pJetOpenTableA(s2, db_s2, "Records", NULL, 0, 0, &t_s2));
+    CHECK(!usage(inst, 7, 2, &used) && used == 2);
     CHECK(!pJetMove(s2, t_s2, INT32_MIN, 0));
     CHECK(!pJetBeginTransaction(s2) && !pJetGetLock(s2, t_s2, 2));
     CHECK(pJetGetCursorInfo(s, t, NULL, 0, 0) == -1102);
@@ -263,6 +286,7 @@ int main(void) {
     CHECK(!pJetCommitTransaction(s2, 0));
     CHECK(!pJetMove(s2, t_s2, INT32_MAX, 0) && !pJetDelete(s2, t_s2));
     CHECK(!pJetCloseTable(s2, t_s2) && !pJetCloseDatabase(s2, db_s2, 0));
+    CHECK(!usage(inst, 7, 2, &used) && used == 1);
     CHECK(!pJetOSSnapshotTruncateLogInstance(snap, inst, 0));
     CHECK(!pJetOSSnapshotEnd(snap, 0));
     CHECK(pJetOSSnapshotAbort(snap, 0) == JET_errOSSnapshotInvalidSnapId);
@@ -339,6 +363,27 @@ int main(void) {
     unsigned long fsz_lo = 0, fsz_hi = 0;
     CHECK(!pJetOpenFileInstanceA(inst, attach_buf + 1, &hf, &fsz_lo, &fsz_hi));
     CHECK(hf != 0 && fsz_lo >= 4096 && fsz_hi == 0);
+    typedef LONG (WINAPI *open_section)(JET_INSTANCE, const void *, JET_HANDLE *,
+                                        LONG, LONG, ULONGLONG, ULONG *, LONG *);
+    const char *exports[] = {"JetOpenFileSectionInstance", "JetOpenFileSectionInstanceA",
+                             "JetOpenFileSectionInstanceW"};
+    for (int i = 0; i < 3; ++i) {
+        open_section open = (open_section)(void *)GetProcAddress(dll, exports[i]);
+        const void *path = i == 2 ? (const void *)L"C:\\EseTest\\live.edb" : (const void *)(attach_buf + 1);
+        JET_HANDLE section = 0;
+        ULONG low = 0, got = 0;
+        LONG high = -1;
+        char magic[4];
+        CHECK(open);
+        CHECK(open(inst, path, &section, 0, 2, 0, &low, &high) == -1);
+        CHECK(open(inst, path, &section, 0, 1, 1ULL << 32, &low, &high) == JET_errInvalidParameter);
+        CHECK(!section && !low && high == -1);
+        CHECK(!open(inst, path, &section, 0, 1, 0, &low, &high));
+        CHECK(section && section != hf && low == fsz_lo && high == 0);
+        CHECK(!pJetReadFileInstance(inst, section, magic, sizeof(magic), &got));
+        CHECK(got == 4 && !memcmp(magic, "ESE0", 4));
+        CHECK(!pJetCloseFileInstance(inst, section));
+    }
     HANDLE h_out = CreateFileA("C:\\EseTest\\ext_copy.edb", GENERIC_WRITE, 0, NULL,
                                CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     CHECK(h_out != INVALID_HANDLE_VALUE);

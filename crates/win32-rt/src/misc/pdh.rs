@@ -18,12 +18,44 @@ use std::time::Instant;
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[];
 
+mod dialogs;
+mod perf75;
+// @exports PdhPlaStartW PdhPlaStartA PdhPlaStopW PdhPlaStopA
+pub use perf75::*;
+// @exports PdhListLogFileHeaderW PdhListLogFileHeaderA PdhRelogW PdhRelogA
+// @exports PdhLogServiceControlW PdhLogServiceControlA PdhLogServiceCommandW PdhLogServiceCommandA
+// @exports PlaTimeInfoToMilliSeconds PdhiPlaFormatBlanksW PdhiPlaGetVersion PdhiPla2003SP1Installed
+// @exports PdhPlaValidateInfoW PdhPlaCreateW PdhPlaDeleteW PdhPlaDeleteA PdhPlaEnumCollectionsW
+// @exports PdhPlaGetInfoW PdhPlaSetInfoW PdhPlaAddItemW PdhPlaSetItemListW
+// @exports PdhPlaRemoveAllItemsW PdhPlaRemoveAllItemsA PdhPlaScheduleW PdhPlaScheduleA PdhPlaGetScheduleW
+// @exports PdhPlaGetLogFileNameW
+// @exports PdhPlaSetRunAsW PdhiPlaSetRunAs
+mod retail;
+pub use retail::*;
+// @exports PdhTranslate009CounterW PdhTranslateLocaleCounterW PdhTranslate009CounterA PdhTranslateLocaleCounterA
+// @exports PdhAdd009CounterW PdhAdd009CounterA PdhVbGetLogFileSize
 mod sources;
+mod sql;
+// @exports PdhBrowseCountersA PdhBrowseCountersW PdhBrowseCountersHA PdhBrowseCountersHW
+// @exports PdhSelectDataSourceA PdhSelectDataSourceW
+// @exports PdhVbCreateCounterPathList PdhVbGetCounterPathFromList PdhVbGetOneCounterPath
+pub use dialogs::{
+    PdhBrowseCountersA, PdhBrowseCountersHA, PdhBrowseCountersHW, PdhBrowseCountersW,
+    PdhSelectDataSourceA, PdhSelectDataSourceW, PdhVbCreateCounterPathList,
+    PdhVbGetCounterPathFromList, PdhVbGetOneCounterPath,
+};
+// @exports PdhCreateSQLTablesA PdhCreateSQLTablesW PdhVerifySQLDBA PdhVerifySQLDBW
+// @exports PdhEnumLogSetNamesA PdhEnumLogSetNamesW PdhGetLogSetGUID PdhSetLogSetRunID
+pub use sql::{
+    PdhCreateSQLTablesA, PdhCreateSQLTablesW, PdhEnumLogSetNamesA, PdhEnumLogSetNamesW,
+    PdhGetLogSetGUID, PdhSetLogSetRunID, PdhVerifySQLDBA, PdhVerifySQLDBW,
+};
 pub use sources::*;
 // @exports PdhConnectMachineA PdhConnectMachineW PdhSetDefaultRealTimeDataSource
 // @exports PdhVbGetDoubleCounterValue PdhCollectQueryDataEx PdhBindInputDataSourceA
 // @exports PdhBindInputDataSourceW PdhCloseLog PdhGetLogFileSize PdhGetLogFileTypeA
 // @exports PdhGetLogFileTypeW PdhOpenQueryH PdhIsRealTimeQuery PdhOpenLogA PdhOpenLogW
+// @exports PdhVbOpenLog
 // @exports PdhGetDataSourceTimeRangeH PdhGetDataSourceTimeRangeA PdhGetDataSourceTimeRangeW
 // @exports PdhSetQueryTimeRange PdhUpdateLogA PdhUpdateLogW PdhVbUpdateLog
 // @exports PdhUpdateLogFileCatalog PdhReadRawLogRecord
@@ -153,6 +185,7 @@ struct CounterState {
 
 struct QueryState {
     source: sources::Source,
+    relogging: bool,
     timer: Option<sources::Timer>,
     cursor: usize,
     until: usize,

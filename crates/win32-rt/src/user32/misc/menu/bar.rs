@@ -162,8 +162,22 @@ impl Drop for MenuDc {
     }
 }
 
+unsafe fn menu_bar_metric(owner: usize, index: i32) -> i32 {
+    if super::per_monitor_menu_scaling_enabled() && owner != 0 {
+        let dpi = window::GetDpiForWindow(owner as HWND);
+        if dpi >= 48 {
+            return misc::GetSystemMetricsForDpi(index, dpi);
+        }
+    }
+    misc::GetSystemMetrics(index)
+}
+
 impl MenuDc {
     unsafe fn new(dc: usize, font: usize, bold: bool) -> Option<Self> {
+        Self::new_for_owner(0, dc, font, bold)
+    }
+
+    unsafe fn new_for_owner(owner: usize, dc: usize, font: usize, bold: bool) -> Option<Self> {
         let saved = gdi::SaveDC(dc);
         if saved == 0 {
             return None;
@@ -176,7 +190,7 @@ impl MenuDc {
             own_normal: font == 0,
             char_width: 0,
             height: 0,
-            row: misc::GetSystemMetrics(15).saturating_sub(1).max(1),
+            row: menu_bar_metric(owner, 15).saturating_sub(1).max(1),
         };
         let mut lf = misc::LogFontW::segoe_ui_9pt();
         if font == 0 {
@@ -526,7 +540,7 @@ impl Bar {
         let _active = Measuring::enter(menu)?;
         let (items, menu_rtl) = registry().menus.get(&menu).map(|m| (m.items.clone(), m.rtl))?;
         let dc = MeasurementDc(gdi::CreateCompatibleDC(0));
-        let dc = MenuDc::new(dc.0, 0, items.iter().any(|i| i.state & DEFAULT != 0))?;
+        let dc = MenuDc::new_for_owner(owner, dc.0, 0, items.iter().any(|i| i.state & DEFAULT != 0))?;
         Self::calculate(owner, items, origin, &dc, rtl || menu_rtl)
     }
 
@@ -808,7 +822,7 @@ pub unsafe extern "win64" fn DrawMenuBarTemp(
         set_error(INVALID_MENU_HANDLE);
         return 0;
     };
-    let Some(dc) = MenuDc::new(dc, font, items.iter().any(|i| i.state & DEFAULT != 0)) else {
+    let Some(dc) = MenuDc::new_for_owner(hwnd as usize, dc, font, items.iter().any(|i| i.state & DEFAULT != 0)) else {
         return 0;
     };
     let rtl = menu_rtl || window::get(hwnd as usize).is_some_and(|w| w.data().exstyle & 0x0040_0000 != 0);
@@ -830,7 +844,7 @@ pub unsafe extern "win64" fn DrawMenuBarTemp(
     }
     rect.write_unaligned(bar.rect);
     if bar.items.is_empty() {
-        misc::GetSystemMetrics(15) as u32
+        menu_bar_metric(hwnd as usize, 15) as u32
     } else {
         bar.rect.height() as u32
     }

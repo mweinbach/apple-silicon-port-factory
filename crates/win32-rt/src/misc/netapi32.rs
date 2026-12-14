@@ -16,6 +16,8 @@ use crate::types::{
 use std::sync::{Mutex, OnceLock};
 
 mod accounts;
+pub use super::netutils::NetpIsRemote;
+// @exports NetpIsRemote
 // @exports NetGroupAdd NetGroupDel NetGroupSetInfo NetGroupAddUser NetGroupDelUser NetGroupSetUsers NetUserSetGroups
 pub use accounts::groups::{
     NetGroupAdd, NetGroupAddUser, NetGroupDel, NetGroupDelUser, NetGroupSetInfo,
@@ -34,7 +36,40 @@ mod dav;
 mod dav_callbacks;
 // @exports DavRegisterAuthCallback DavUnregisterAuthCallback
 pub use dav_callbacks::{DavRegisterAuthCallback, DavUnregisterAuthCallback};
+mod debug_output;
+mod svc_local;
+// @exports NetpAssertFailed
+pub use svc_local::NetpAssertFailed;
+// @exports NetpDbgDisplayServerInfo NetpDbgPrint NetpHexDump
+pub use debug_output::{NetpDbgDisplayServerInfo, NetpDbgPrint, NetpHexDump};
+mod dfs_more;
+// @exports I_NetDfsCreateExitPoint I_NetDfsCreateLocalPartition I_NetDfsDeleteExitPoint
+// @exports I_NetDfsDeleteLocalPartition I_NetDfsFixLocalVolume I_NetDfsGetVersion
+// @exports I_NetDfsModifyPrefix I_NetDfsSetLocalVolumeState NetDfsManagerGetConfigInfo
+pub use dfs_more::{
+    I_NetDfsCreateExitPoint, I_NetDfsCreateLocalPartition, I_NetDfsDeleteExitPoint,
+    I_NetDfsDeleteLocalPartition, I_NetDfsFixLocalVolume, I_NetDfsGetVersion,
+    I_NetDfsModifyPrefix, I_NetDfsSetLocalVolumeState, NetDfsManagerGetConfigInfo,
+};
+mod dfs;
+mod legacy_log;
+// @exports I_NetServerSetServiceBits I_NetServerSetServiceBitsEx
+// @exports NetAlertRaise NetAlertRaiseEx NetAuditClear NetAuditRead NetAuditWrite
+// @exports NetErrorLogClear NetErrorLogRead NetErrorLogWrite NetMessageBufferSend
+// @exports NetServiceControl NetServiceInstall
+pub use legacy_log::{
+    I_NetServerSetServiceBits, I_NetServerSetServiceBitsEx, NetAlertRaise, NetAlertRaiseEx,
+    NetAuditClear, NetAuditRead, NetAuditWrite, NetErrorLogClear, NetErrorLogRead,
+    NetErrorLogWrite, NetMessageBufferSend, NetServiceControl, NetServiceInstall,
+};
+// @exports NetDfsAdd NetDfsEnum NetDfsGetInfo NetDfsMove NetDfsRemove NetDfsRename NetDfsSetInfo
+pub use dfs::{
+    NetDfsAdd, NetDfsEnum, NetDfsGetInfo, NetDfsMove, NetDfsRemove, NetDfsRename, NetDfsSetInfo,
+};
 mod directory;
+mod site124;
+pub use site124::{DsValidateSubnetName, DsValidateSubnetNameA, DsValidateSubnetNameW};
+// @exports DsValidateSubnetName DsValidateSubnetNameA DsValidateSubnetNameW
 // @exports DsGetDcOpenA DsGetDcOpenW DsGetDcNext DsGetDcNextA DsGetDcNextW DsGetDcClose DsGetDcCloseW
 // @exports DsGetSiteNameA DsGetSiteNameW I_BrowserQueryEmulatedDomains I_BrowserSetNetlogonState I_BrowserResetNetlogonState
 pub use directory::{
@@ -48,16 +83,50 @@ pub use forest_trust::DsMergeForestTrustInformationW;
 pub(super) mod helpers;
 // @exports I_NetListTraverse NetpCopyStringToBuffer NetpPackString NetpNtStatusToApiStatus NetpApiStatusToNtStatus
 // @exports NetpLocalTimeZoneOffset NetpGetDomainName NetpAllocConfigName NetpStringToNetBiosName
+// @exports NetpSmbCheck NetpLogonPutUnicodeString
 pub use helpers::{
     NetpAllocConfigName, NetpApiStatusToNtStatus, NetpCopyStringToBuffer, NetpGetDomainName,
-    NetpLocalTimeZoneOffset, NetpNtStatusToApiStatus, NetpPackString, NetpStringToNetBiosName,
+    NetpLocalTimeZoneOffset, NetpLogonPutUnicodeString, NetpNtStatusToApiStatus, NetpPackString, NetpSmbCheck, NetpStringToNetBiosName,
     NetpwListTraverse as I_NetListTraverse,
 };
 mod paths;
+mod netbios_helpers;
+// @exports NetpNetBiosReset NetpNetBiosGetAdapterNumbers NetpNetBiosAddName NetpNetBiosDelName
+// @exports NetpNetBiosCall NetpNetBiosReceive NetpNetBiosSend NetpNetBiosHangup
+pub use netbios_helpers::{
+    NetpNetBiosReset, NetpNetBiosGetAdapterNumbers, NetpNetBiosAddName, NetpNetBiosDelName,
+    NetpNetBiosCall, NetpNetBiosReceive, NetpNetBiosSend, NetpNetBiosHangup,
+};
+mod security_helpers;
+// @exports NetpCreateSecurityObject NetpAccessCheck NetpGetFileSecurity NetpSetFileSecurity
+// @exports NetpGetPrivilege NetpReleasePrivilege
+pub use security_helpers::{
+    NetpCreateSecurityObject, NetpAccessCheck, NetpGetFileSecurity, NetpSetFileSecurity,
+    NetpGetPrivilege, NetpReleasePrivilege,
+};
+pub(super) mod lists;
+pub(super) mod browser_stats;
+// @exports I_BrowserQueryOtherDomains I_BrowserQueryStatistics I_BrowserResetStatistics
+// @exports I_BrowserServerEnum NetBrowserStatisticsGet
+pub use browser_stats::{
+    I_BrowserQueryOtherDomains, I_BrowserQueryStatistics, I_BrowserResetStatistics,
+    I_BrowserServerEnum, NetBrowserStatisticsGet,
+};
+// @exports I_NetListCanonicalize
+pub use lists::I_NetListCanonicalize;
 mod names;
 // @exports NetpwNameCanonicalize I_NetNameCanonicalize
 pub use names::{I_NetNameCanonicalize, NetpwNameCanonicalize};
 mod netconfig;
+// @exports NetpOpenConfigData NetpCloseConfigData NetpGetConfigValue
+// @exports NetpGetConfigBool NetpGetConfigDword NetpGetConfigTStrArray
+// @exports NetpSetConfigBool NetpSetConfigDword NetpSetConfigTStrArray
+// @exports NetpAllocStrFromStr NetpAllocTStrFromString
+pub use netconfig::typed::{
+    NetpAllocStrFromStr, NetpAllocTStrFromString, NetpCloseConfigData, NetpGetConfigBool,
+    NetpGetConfigDword, NetpGetConfigTStrArray, NetpGetConfigValue, NetpOpenConfigData,
+    NetpSetConfigBool, NetpSetConfigDword, NetpSetConfigTStrArray,
+};
 // @exports NetConfigGet NetConfigGetAll NetConfigSet
 // @exports NetMessageNameAdd NetMessageNameDel NetMessageNameEnum NetMessageNameGetInfo
 // @exports NetServiceEnum NetServiceGetInfo
@@ -65,6 +134,20 @@ pub use netconfig::{
     NetConfigGet, NetConfigGetAll, NetConfigSet, NetMessageNameAdd, NetMessageNameDel,
     NetMessageNameEnum, NetMessageNameGetInfo, NetServiceEnum, NetServiceGetInfo,
 };
+mod rx_local;
+// @exports RxNetAccessAdd RxNetAccessDel RxNetAccessEnum RxNetAccessGetInfo
+// @exports RxNetAccessGetUserPerms RxNetAccessSetInfo RxNetServerEnum
+pub use rx_local::*;
+
+mod rpl;
+// @exports NetRplOpen NetRplClose NetRplGetInfo NetRplSetInfo
+// @exports NetRplAdapterAdd NetRplAdapterDel NetRplAdapterEnum
+// @exports NetRplVendorAdd NetRplVendorDel NetRplVendorEnum
+// @exports NetRplBootAdd NetRplBootDel NetRplBootEnum
+// @exports NetRplConfigAdd NetRplConfigDel NetRplConfigEnum
+// @exports NetRplProfileAdd NetRplProfileClone NetRplProfileDel NetRplProfileEnum NetRplProfileGetInfo NetRplProfileSetInfo
+// @exports NetRplWkstaAdd NetRplWkstaClone NetRplWkstaDel NetRplWkstaEnum NetRplWkstaGetInfo NetRplWkstaSetInfo
+pub use rpl::*;
 mod replstate;
 // @exports NetReplGetInfo NetReplSetInfo NetReplExportDirAdd NetReplExportDirDel NetReplExportDirEnum NetReplExportDirGetInfo NetReplExportDirSetInfo NetReplExportDirLock NetReplExportDirUnlock
 // @exports NetReplImportDirAdd NetReplImportDirDel NetReplImportDirEnum NetReplImportDirGetInfo NetReplImportDirLock NetReplImportDirUnlock
@@ -81,6 +164,14 @@ pub use server::{NetConnectionEnum, NetFileClose, NetFileEnum, NetFileGetInfo, N
 // @exports NetScheduleJobAdd NetScheduleJobDel NetScheduleJobEnum NetScheduleJobGetInfo
 pub use schedule::{NetScheduleJobAdd, NetScheduleJobDel, NetScheduleJobEnum, NetScheduleJobGetInfo};
 mod shares;
+pub(super) mod transports;
+// @exports NetServerComputerNameAdd NetServerComputerNameDel NetServerTransportAdd NetServerTransportAddEx NetServerTransportDel NetServerTransportEnum
+// @exports NetWkstaTransportAdd NetWkstaTransportDel NetWkstaTransportEnum
+pub use transports::{
+    NetServerComputerNameAdd, NetServerComputerNameDel, NetServerTransportAdd,
+    NetServerTransportAddEx, NetServerTransportDel, NetServerTransportEnum, NetWkstaTransportAdd,
+    NetWkstaTransportDel, NetWkstaTransportEnum,
+};
 mod user_set;
 // @exports NetUserSetInfo NetUserModalsSet
 pub use user_set::{NetUserModalsSet, NetUserSetInfo};
@@ -1586,7 +1677,8 @@ pub unsafe extern "win64" fn NetServerGetInfo(
                 sv101_name: p.push_wstr(&comp),
                 sv101_version_major: WIN_VER_MAJOR,
                 sv101_version_minor: WIN_VER_MINOR,
-                sv101_type: SV_TYPE_WORKSTATION | SV_TYPE_NT | crate::advapi32::guest_service_bits(),
+                sv101_type: SV_TYPE_WORKSTATION | SV_TYPE_NT | crate::advapi32::guest_service_bits()
+                    | legacy_log::server_service_bits(),
                 sv101_comment: p.push_wstr(&config.comment),
             };
             std::ptr::write_unaligned(p.base() as *mut ServerInfo101, info);
@@ -1606,7 +1698,8 @@ pub unsafe extern "win64" fn NetServerGetInfo(
                 sv102_name: p.push_wstr(&comp),
                 sv102_version_major: WIN_VER_MAJOR,
                 sv102_version_minor: WIN_VER_MINOR,
-                sv102_type: SV_TYPE_WORKSTATION | SV_TYPE_NT | crate::advapi32::guest_service_bits(),
+                sv102_type: SV_TYPE_WORKSTATION | SV_TYPE_NT | crate::advapi32::guest_service_bits()
+                    | legacy_log::server_service_bits(),
                 sv102_comment: p.push_wstr(&config.comment),
                 sv102_users: config.users,
                 sv102_disc: config.disc,
@@ -2844,11 +2937,12 @@ pub unsafe extern "win64" fn NetStatisticsGet(
     // lmsname.h defines only SERVICE_WORKSTATION and SERVICE_SERVER here.
     let service = read_wide_z(service, 128);
     if service.eq_ignore_ascii_case("LanmanWorkstation") {
-        log::warn!("netapi32!NetStatisticsGet: workstation service is not running");
-        NERR_WKSTA_NOT_STARTED
+        browser_stats::NetWkstaStatisticsGet(server, level, options, bufptr)
     } else if service.eq_ignore_ascii_case("LanmanServer") {
-        log::warn!("netapi32!NetStatisticsGet: server service is not running");
-        NERR_SERVER_NOT_STARTED
+        if crate::advapi32::guest_server_run(false).is_none() {
+            return NERR_SERVER_NOT_STARTED;
+        }
+        browser_stats::NetServerStatisticsGet(server, level, options, bufptr)
     } else {
         ERROR_INVALID_PARAMETER
     }
@@ -2961,6 +3055,45 @@ pub unsafe extern "win64" fn DsGetDcNameA(
     }
     std::ptr::write_unaligned(dc_info, std::ptr::null_mut());
     ERROR_NO_SUCH_DOMAIN
+}
+
+// lmaccess.h; MS-NRPC 3.5.4.7.3 and 2.2.1.6.1. The public wrapper returns
+// the NetAPI-owned UTF-16 list, not the RPC DOMAIN_NAME_BUFFER descriptor.
+pub unsafe extern "win64" fn NetEnumerateTrustedDomains(
+    server: LPCWSTR,
+    names: *mut LPWSTR,
+) -> crate::types::NTSTATUS {
+    use crate::ntdll::{STATUS_INVALID_PARAMETER, STATUS_NO_MEMORY, STATUS_SUCCESS};
+    const STATUS_INVALID_COMPUTER_NAME: i32 = 0xc000_0122u32 as i32;
+    if names.is_null() || !crate::kernel32::memory::guest_io_accessible(names as usize, 8, true) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    names.write_unaligned(std::ptr::null_mut());
+    if !server.is_null() && local_request(server).is_err() {
+        return STATUS_INVALID_COMPUTER_NAME;
+    }
+    let domains = crate::advapi32::outbound_trust_names();
+    let units = (1 + domains.iter().map(|name| name.len() + 1).sum::<usize>()).max(2);
+    let Ok(bytes) = u32::try_from(units * 2) else { return STATUS_NO_MEMORY };
+    let mut buffer = std::ptr::null_mut();
+    if NetApiBufferAllocate(bytes, &mut buffer) != NERR_SUCCESS {
+        return STATUS_NO_MEMORY;
+    }
+    let mut cursor = buffer.cast::<u16>();
+    for domain in domains {
+        for unit in domain {
+            cursor.write_unaligned(unit);
+            cursor = cursor.add(1);
+        }
+        cursor.write_unaligned(0);
+        cursor = cursor.add(1);
+    }
+    cursor.write_unaligned(0);
+    if units == 2 {
+        cursor.add(1).write_unaligned(0);
+    }
+    names.write_unaligned(buffer.cast());
+    STATUS_SUCCESS
 }
 
 pub unsafe extern "win64" fn DsEnumerateDomainTrustsW(
@@ -3264,27 +3397,6 @@ pub unsafe extern "win64" fn NetGroupGetUsers(
     )
 }
 
-pub unsafe extern "win64" fn NetWkstaTransportEnum(
-    _servername: LPCWSTR,
-    _level: DWORD,
-    bufptr: *mut *mut u8,
-    _prefmaxlen: DWORD,
-    entriesread: *mut DWORD,
-    totalentries: *mut DWORD,
-    _resume_handle: *mut DWORD,
-) -> DWORD {
-    if !bufptr.is_null() {
-        std::ptr::write_unaligned(bufptr, std::ptr::null_mut());
-    }
-    if !entriesread.is_null() {
-        std::ptr::write_unaligned(entriesread, 0);
-    }
-    if !totalentries.is_null() {
-        std::ptr::write_unaligned(totalentries, 0);
-    }
-    ERROR_NOT_SUPPORTED
-}
-
 pub unsafe extern "win64" fn DavGetHTTPFromUNCPath(
     unc_path: LPCWSTR,
     buf: LPWSTR,
@@ -3323,14 +3435,7 @@ pub struct Ncb {
 }
 
 pub unsafe extern "win64" fn Netbios(pncb: *mut u8) -> u8 {
-    // NRC_BRIDGE (0x23) when NetBIOS transport is unavailable.
-    if pncb.is_null() {
-        return 0x03; // NRC_ILLCMD
-    }
-    // Win64 NCB layout: ncb_retcode@1, ncb_cmd_cplt@65.
-    std::ptr::write_unaligned(pncb.add(std::mem::offset_of!(Ncb, ncb_retcode)), 0x23);
-    std::ptr::write_unaligned(pncb.add(std::mem::offset_of!(Ncb, ncb_cmd_cplt)), 0x23);
-    0x23
+    netbios_helpers::netbios(pncb)
 }
 
 // Wine 12.0-rc2 dlls/netapi32/netapi32.spec forwards this directly to ntdll.
@@ -5981,6 +6086,7 @@ mod tests {
         unsafe {
             let mut ncb = std::mem::zeroed::<Ncb>();
             ncb.ncb_name = *b"TESTNAME0123456Z";
+            ncb.ncb_lana_num = 1; // only the guest loopback adapter is present
             assert_eq!(Netbios((&mut ncb as *mut Ncb).cast()), 0x23);
             assert_eq!(ncb.ncb_retcode, 0x23);
             assert_eq!(ncb.ncb_cmd_cplt, 0x23);

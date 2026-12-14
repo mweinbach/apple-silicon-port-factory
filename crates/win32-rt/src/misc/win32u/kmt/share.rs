@@ -30,6 +30,36 @@ pub(super) struct Shared {
 }
 
 impl Shared {
+    // Retain an unpublished bundle member under the caller's single KMT
+    // registry snapshot. The bundle owns one open reference until extraction
+    // handles and the bundle itself have independent lifetimes.
+    pub(super) fn bundle_member(
+        table: &Registry, token: u32, name: Option<String>, access: u32,
+    ) -> Result<Arc<Self>> {
+        let (resource, sync) = if let Some(res) = table.resources.get(&token) {
+            table.device(res.device)?;
+            (Some(res.share()?), None)
+        } else {
+            let local = table.sync.local.get(&token).ok_or(INVALID)?;
+            if let Some(device) = local.device {
+                table.device(device)?;
+            }
+            (None, Some(local.share()?))
+        };
+        Ok(Arc::new(Self {
+            resource,
+            sync,
+            mutex: None,
+            name,
+            open: AtomicUsize::new(1),
+            access: access | STANDARD_RIGHTS_ALL,
+        }))
+    }
+
+    pub(super) fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+
     pub(super) fn sync_only(&self) -> Result<&Arc<sync::Object>> {
         self.sync
             .as_ref()

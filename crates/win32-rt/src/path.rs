@@ -10,12 +10,14 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{OnceLock, RwLock};
 
+#[derive(Clone)]
 struct Mount {
     /// Normalized, uppercase, no trailing backslash (e.g. `C:\GAMES\ALANWAKE2`).
     key: String,
     /// Original-case prefix used when mapping host -> Windows.
     display: String,
     host: PathBuf,
+    removable: bool,
 }
 
 static MOUNTS: RwLock<Vec<Mount>> = RwLock::new(Vec::new());
@@ -27,28 +29,48 @@ fn path_cache() -> &'static RwLock<HashMap<String, PathBuf>> {
 }
 
 pub fn add_mount(win_prefix: &str, host: &Path) {
+    install_mount(win_prefix, host, false);
+}
+
+fn install_mount(win_prefix: &str, host: &Path, removable: bool) {
     let display = normalize(win_prefix).trim_end_matches('\\').to_string();
     let key = display.to_ascii_uppercase();
     let mut m = MOUNTS.write().unwrap();
     m.retain(|x| x.key != key);
-    m.push(Mount { key, display, host: host.to_path_buf() });
+    m.push(Mount { key, display, host: host.to_path_buf(), removable });
     m.sort_by(|a, b| b.key.len().cmp(&a.key.len()));
     drop(m);
     path_cache().write().unwrap().clear();
 }
 
-/// Parse and register a `WIN_PREFIX=HOST_PATH` mount string (e.g. `D:\Data=/Volumes/Data`).
+/// Parse `WIN_PREFIX=HOST_PATH` or `removable:R:\=HOST_PATH`. The latter
+/// models a guest volume, independent of the host drive's hardware type.
 pub fn add_mount_spec(spec: &str) -> Result<(String, PathBuf), String> {
     let Some((win, host)) = spec.split_once('=') else {
         return Err(format!("invalid mount spec {spec:?}: expected WIN_PATH=HOST_PATH"));
     };
     let win = win.trim();
+    let removable = win.strip_prefix("removable:");
+    let win = removable.unwrap_or(win);
     let host = PathBuf::from(host.trim());
     if win.is_empty() || host.as_os_str().is_empty() {
         return Err(format!("invalid mount spec {spec:?}: empty prefix or path"));
     }
-    add_mount(win, &host);
+    if removable.is_some()
+        && (!matches!(win.as_bytes(), [letter, b':', b'\\' | b'/'] if letter.is_ascii_alphabetic())
+            || !host.is_dir())
+    {
+        return Err(format!("invalid removable mount {spec:?}: expected a drive root and an existing directory"));
+    }
+    install_mount(win, &host, removable.is_some());
     Ok((normalize(win), host))
+}
+
+/// Use the same longest-prefix rule as file opens. A fixed folder mounted
+/// inside a removable drive must not inherit its parent's media type.
+pub(crate) fn is_removable(full: &str) -> bool {
+    let upper = full.to_ascii_uppercase();
+    MOUNTS.read().unwrap().iter().find(|m| m.matches(&upper)).is_some_and(|m| m.removable)
 }
 
 /// Return a snapshot of all currently registered `(windows_prefix, host_path)` mounts.
@@ -601,7 +623,7 @@ pub fn to_host(win: &str) -> Option<PathBuf> {
         if unc.is_some() && unc_body(&m.key).and_then(unc_parts).is_none() {
             continue;
         }
-        if up == m.key || (up.starts_with(&m.key) && up.as_bytes().get(m.key.len()) == Some(&b'\\')) {
+        if m.matches(&up) {
             let rest = full[m.key.len()..].trim_start_matches('\\');
             let comps: Vec<&str> = rest.split('\\').filter(|c| !c.is_empty()).collect();
             let direct = comps.iter().fold(m.host.clone(), |acc, c| acc.join(c));
@@ -648,6 +670,11 @@ pub fn to_win(host: &Path) -> Option<String> {
 }
 
 impl Mount {
+    fn matches(&self, upper: &str) -> bool {
+        upper == self.key
+            || (upper.starts_with(&self.key) && upper.as_bytes().get(self.key.len()) == Some(&b'\\'))
+    }
+
     fn key_display(&self) -> String {
         self.display.clone()
     }
@@ -1077,6 +1104,16 @@ pub fn is_protected_host_alias_target(host: &Path) -> bool {
 /// Check the open object against native inode exclusions and, on Apple,
 /// recheck its current path against native and private keystore exclusions.
 pub fn is_protected_fd(fd: i32) -> bool {
+    protected_fd_for(fd, is_protected_host_remove_or_rename)
+}
+
+/// Opening a parent for an `openat` walk does not remove or rename it.
+/// Check the actual child again before permitting any mutation.
+pub(crate) fn is_protected_traversal_fd(fd: i32) -> bool {
+    protected_fd_for(fd, is_protected_host_write)
+}
+
+fn protected_fd_for(fd: i32, check_path: fn(&Path) -> bool) -> bool {
     if fd < 0 {
         return false;
     }
@@ -1100,7 +1137,7 @@ pub fn is_protected_fd(fd: i32) -> bool {
         if unsafe { libc::fcntl(fd, libc::F_GETPATH, buf.as_mut_ptr()) } == 0 {
             let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
             let file = Path::new(std::ffi::OsStr::from_bytes(&buf[..len]));
-            return is_protected_host_remove_or_rename(file);
+            return check_path(file);
         }
     }
     false
@@ -1187,19 +1224,15 @@ pub(crate) mod tests {
 
     pub(crate) struct ScopedMountGuard {
         key: String,
-        prev: Option<(String, PathBuf)>,
+        prev: Option<Mount>,
     }
 
     impl Drop for ScopedMountGuard {
         fn drop(&mut self) {
             let mut m = MOUNTS.write().unwrap_or_else(|e| e.into_inner());
             m.retain(|x| x.key != self.key);
-            if let Some((display, host)) = self.prev.take() {
-                m.push(Mount {
-                    key: self.key.clone(),
-                    display,
-                    host,
-                });
+            if let Some(previous) = self.prev.take() {
+                m.push(previous);
                 m.sort_by(|a, b| b.key.len().cmp(&a.key.len()));
             }
             drop(m);
@@ -1214,7 +1247,7 @@ pub(crate) mod tests {
             let m = MOUNTS.read().unwrap_or_else(|e| e.into_inner());
             m.iter()
                 .find(|x| x.key == key)
-                .map(|x| (x.display.clone(), x.host.clone()))
+                .cloned()
         };
         add_mount(win_prefix, host);
         ScopedMountGuard { key, prev }

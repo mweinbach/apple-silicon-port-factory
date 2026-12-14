@@ -167,9 +167,9 @@ pub use self::custom_cp::{
 
 #[path = "ntdll/debug_print.rs"]
 mod debug_print;
-// @exports NtSetDebugFilterState DbgPrint DbgPrintEx vDbgPrintEx vDbgPrintExWithPrefix
+// @exports NtSetDebugFilterState DbgPrint DbgPrintEx vDbgPrintEx vDbgPrintExWithPrefix RtlDebugPrintTimes
 pub use self::debug_print::{
-    NtSetDebugFilterState,
+    NtSetDebugFilterState, RtlDebugPrintTimes,
     DbgPrint, DbgPrintEx, vDbgPrintEx, vDbgPrintExWithPrefix,
 };
 
@@ -302,6 +302,22 @@ mod range_list;
 // @exports RtlDeleteOwnersRanges RtlDeleteRange RtlFindRange
 pub use self::range_list::{RtlDeleteOwnersRanges, RtlDeleteRange, RtlFindRange};
 
+#[path = "ntdll/property_sets.rs"]
+mod property_sets;
+// @exports RtlClosePropertySet RtlCreatePropertySet RtlEnumerateProperties RtlFlushPropertySet
+// @exports RtlQueryProperties RtlQueryPropertyNames RtlQueryPropertySet RtlSetProperties
+// @exports RtlSetPropertyNames RtlSetPropertySetClassId
+pub use self::property_sets::{
+    RtlClosePropertySet, RtlCreatePropertySet, RtlEnumerateProperties, RtlFlushPropertySet,
+    RtlQueryProperties, RtlQueryPropertyNames, RtlQueryPropertySet, RtlSetProperties,
+    RtlSetPropertyNames, RtlSetPropertySetClassId,
+};
+
+#[path = "ntdll/property_names.rs"]
+mod property_names;
+// @exports RtlGuidToPropertySetName RtlPropertySetNameToGuid
+pub use self::property_names::{RtlGuidToPropertySetName, RtlPropertySetNameToGuid};
+
 #[path = "ntdll/mem_stream.rs"]
 mod mem_stream;
 // @exports RtlFinalReleaseOutOfProcessMemoryStream RtlQueryInterfaceMemoryStream
@@ -396,6 +412,11 @@ pub use self::loader_path::{
     RtlGetExePath, RtlGetSearchPath, RtlReleasePath, RtlSetSearchPathMode,
 };
 
+#[path = "ntdll/backtraces.rs"]
+mod backtraces;
+// @exports RtlQueryProcessBackTraceInformation
+pub use self::backtraces::RtlQueryProcessBackTraceInformation;
+
 #[path = "ntdll/module_snapshot.rs"]
 mod module_snapshot;
 // @exports RtlQueryProcessHeapInformation RtlQueryProcessLockInformation
@@ -466,6 +487,12 @@ pub use self::resource::{
 
 #[path = "ntdll/resource_directory.rs"]
 mod resource_directory;
+#[path = "ntdll/alternate_resources.rs"]
+mod alternate_resources;
+// @exports LdrFlushAlternateResourceModules LdrLoadAlternateResourceModule LdrUnloadAlternateResourceModule
+pub use self::alternate_resources::{
+    LdrFlushAlternateResourceModules, LdrLoadAlternateResourceModule, LdrUnloadAlternateResourceModule,
+};
 pub(crate) use self::resource_directory::{ResourceImage, ResourceKey};
 // @exports LdrAccessResource LdrEnumResources LdrFindResourceDirectory_U LdrFindResource_U RtlFindMessage
 pub use self::resource_directory::{LdrAccessResource, LdrFindResource_U, RtlFindMessage};
@@ -485,6 +512,11 @@ pub use self::rtl_acl::{
     RtlAddProcessTrustLabelAce, RtlCreateAcl, RtlDeleteAce, RtlFirstFreeAce, RtlGetAce,
     RtlQueryInformationAcl, RtlSetInformationAcl, RtlValidAcl,
 };
+
+// @exports NtApphelpCacheControl
+pub use crate::kernel32::appcompat_cache::nt::NtApphelpCacheControl;
+// @exports RtlExtendHeap RtlProtectHeap
+pub use crate::heap::{RtlExtendHeap, RtlProtectHeap};
 
 #[path = "ntdll/rtl_heap.rs"]
 mod rtl_heap;
@@ -831,6 +863,13 @@ pub use self::alpc_attributes::{
 
 #[path = "ntdll/loader_events.rs"]
 mod loader_events;
+#[path = "ntdll/secure_cache.rs"]
+mod secure_cache;
+// @exports RtlRegisterSecureMemoryCacheCallback RtlDeregisterSecureMemoryCacheCallback RtlFlushSecureMemoryCache
+pub use self::secure_cache::{
+    RtlDeregisterSecureMemoryCacheCallback, RtlFlushSecureMemoryCache,
+    RtlRegisterSecureMemoryCacheCallback,
+};
 pub use self::loader_events::notify_module;
 // @exports LdrFindEntryForAddress LdrRegisterDllNotification LdrUnregisterDllNotification
 // @exports RtlGetUnloadEventTrace RtlGetUnloadEventTraceEx
@@ -862,6 +901,11 @@ pub use self::native_machine::{
     RtlWow64EnableFsRedirectionEx, RtlWow64GetCurrentCpuArea, RtlWow64GetThreadSelectorEntry,
     RtlWow64SetThreadContext, RtlWow64SuspendThread,
 };
+
+#[path = "ntdll/manifest_prober.rs"]
+mod manifest_prober;
+// @exports LdrSetDllManifestProber
+pub use self::manifest_prober::{activate_module, ActiveModuleActCtx, LdrSetDllManifestProber};
 
 #[path = "ntdll/activation.rs"]
 pub(crate) mod activation;
@@ -2670,6 +2714,26 @@ pub use crate::advapi32::{
     TraceMessageVa as EtwTraceMessageVa,
 };
 
+// phnt/ntwmi.h, ETW_NT_FLAGS_TRACE_HEADER. The other packet types have
+// distinct layouts and must not be decoded as an EVENT_TRACE_HEADER.
+pub unsafe extern "win64" fn NtTraceEvent(
+    logger: HANDLE,
+    flags: u32,
+    size: u32,
+    fields: *const u8,
+) -> NTSTATUS {
+    if flags != 0x100 {
+        return STATUS_NOT_SUPPORTED;
+    }
+    match crate::advapi32::trace_classic_header(logger as u64, fields, size) {
+        0 => STATUS_SUCCESS,
+        err::ERROR_INVALID_HANDLE => STATUS_INVALID_HANDLE,
+        err::ERROR_NOT_ENOUGH_MEMORY => STATUS_NO_MEMORY,
+        err::ERROR_MORE_DATA => STATUS_BUFFER_OVERFLOW,
+        _ => STATUS_INVALID_PARAMETER,
+    }
+}
+
 pub unsafe extern "win64" fn EtwRegisterTraceGuidsW(
     callback: *const c_void,
     context: *mut c_void,
@@ -4392,17 +4456,7 @@ pub unsafe extern "win64" fn NtSetEvent(
     event_handle: HANDLE,
     previous_state: *mut i32,
 ) -> NTSTATUS {
-    let Some(obj) = crate::handles::get(event_handle) else {
-        return STATUS_INVALID_HANDLE;
-    };
-    let Some(ev) = obj.as_any().downcast_ref::<crate::handles::Event>() else {
-        return STATUS_OBJECT_TYPE_MISMATCH;
-    };
-    let prev = ev.set_returning_prev();
-    if !previous_state.is_null() {
-        std::ptr::write_unaligned(previous_state, i32::from(prev));
-    }
-    STATUS_SUCCESS
+    sync_objects::set_event(event_handle, previous_state)
 }
 
 pub unsafe extern "win64" fn ZwSetEvent(
@@ -4413,14 +4467,7 @@ pub unsafe extern "win64" fn ZwSetEvent(
 }
 
 pub unsafe extern "win64" fn NtClearEvent(event_handle: HANDLE) -> NTSTATUS {
-    let Some(obj) = crate::handles::get(event_handle) else {
-        return STATUS_INVALID_HANDLE;
-    };
-    let Some(ev) = obj.as_any().downcast_ref::<crate::handles::Event>() else {
-        return STATUS_OBJECT_TYPE_MISMATCH;
-    };
-    ev.reset();
-    STATUS_SUCCESS
+    sync_objects::NtResetEvent(event_handle, std::ptr::null_mut())
 }
 
 pub unsafe extern "win64" fn ZwClearEvent(event_handle: HANDLE) -> NTSTATUS {
@@ -4440,7 +4487,7 @@ unsafe fn object_attributes_flags(obj_attr: *const c_void) -> u32 {
 
 pub unsafe extern "win64" fn NtCreateEvent(
     event_handle: *mut HANDLE,
-    _desired_access: u32,
+    desired_access: u32,
     object_attributes: *const c_void,
     event_type: u32,
     initial_state: u8,
@@ -4461,6 +4508,7 @@ pub unsafe extern "win64" fn NtCreateEvent(
     } else {
         0
     };
+    let handle_flags = handle_flags | crate::handles::event_flags(desired_access);
     let manual_reset = event_type == 0;
     let initial = initial_state != 0;
 
@@ -4908,7 +4956,17 @@ pub unsafe extern "win64" fn NtQueryObject(
         let Some(obj) = crate::handles::get(handle) else {
             return STATUS_INVALID_HANDLE;
         };
-        let fl = crate::handles::get_flags(handle).unwrap_or(0);
+        let Some(fl) = crate::handles::get_flags(handle) else {
+            return STATUS_INVALID_HANDLE;
+        };
+        let event_access = if obj.as_any().is::<crate::handles::Event>() {
+            let Some(access) = crate::handles::event_grant(handle) else {
+                return STATUS_INVALID_HANDLE;
+            };
+            Some(access)
+        } else {
+            None
+        };
         let (access, hcnt, pointers) = keyed::basic_info(&*obj).unwrap_or_else(|| {
             let access = obj
                 .as_any()
@@ -4918,6 +4976,7 @@ pub unsafe extern "win64" fn NtQueryObject(
                 .or_else(|| directory::granted_access(&*obj))
                 .or_else(|| completion::granted_access(&*obj))
                 .or_else(|| debug_objects::granted_access(&*obj))
+                .or(event_access)
                 .or_else(|| user_process::granted_access_for_handle(handle))
                 .unwrap_or(match obj.type_name() {
                     "Job" => 0x001F_003F,

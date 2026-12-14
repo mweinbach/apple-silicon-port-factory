@@ -24,6 +24,9 @@ int main(void) {
     LOAD(dwm, DwmSetIconicThumbnail);
     LOAD(dwm, DwmSetIconicLivePreviewBitmap);
     LOAD(dwm, DwmInvalidateIconicBitmaps);
+    __typeof__(&DwmInvalidateIconicBitmaps) invalidate146 =
+        (void *)GetProcAddress(dwm, MAKEINTRESOURCEA(146));
+    CHECK(invalidate146 && !GetProcAddress(dwm, "#146"));
     LOAD(u, PrintWindow);
     LOAD(g, CreateCompatibleDC);
     LOAD(g, CreateDIBSection);
@@ -88,6 +91,9 @@ int main(void) {
     const DWORD colors[2] = {0xff112233, 0xff4499aa};
     memcpy(bits, colors, sizeof(colors));
     CHECK(pDwmSetIconicThumbnail(src, icon, 2) == E_INVALIDARG);
+    CHECK(pDwmSetIconicThumbnail(src, icon, 0) == S_OK && kind(handle, &type) == S_OK && type == 4);
+    CHECK(invalidate146(NULL) == E_HANDLE);
+    CHECK(invalidate146(src) == S_OK && kind(handle, &type) == S_OK && type == 3);
     CHECK(pDwmSetIconicThumbnail(src, icon, 0) == S_OK && kind(handle, &type) == S_OK && type == 4);
     POINT offset = {2, 5};
     CHECK(pDwmSetIconicLivePreviewBitmap(src, icon, &offset, 0) == S_OK);

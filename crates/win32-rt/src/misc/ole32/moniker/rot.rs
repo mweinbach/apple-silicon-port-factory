@@ -9,7 +9,8 @@
 //! runs while holding the table lock.
 
 use super::*;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use crate::misc::combase::com150;
 
 const IID_ROT: Guid = guid("00000010-0000-0000-c000-000000000046");
 const IID_WEAK_REFERENCE_SOURCE: Guid = guid("00000038-0000-0000-c000-000000000046");
@@ -72,6 +73,7 @@ struct Registration {
 }
 
 static REGISTRATIONS: Mutex<Vec<Arc<Registration>>> = Mutex::new(Vec::new());
+static CREATED: AtomicBool = AtomicBool::new(false);
 
 pub(in crate::misc) fn uninitialize(id: ApartmentId) {
     let removed = {
@@ -378,13 +380,25 @@ pub unsafe extern "win64" fn GetRunningObjectTable(reserved: u32, out: Output) -
         ]
     });
     let object = OBJECT.get_or_init(|| table as usize) as *const usize as Interface;
+    {
+        let _entries = REGISTRATIONS.lock().unwrap_or_else(|e| e.into_inner());
+        if !CREATED.swap(true, Ordering::Relaxed) {
+            com150::on_rot_created();
+        }
+    }
     out.write_unaligned(object);
     add_ref(object);
     S_OK
 }
 
+/// The returned collection owns the final Releases. Drop it outside all locks.
+pub(in crate::misc) fn detach_table() -> impl Sized {
+    let mut entries = REGISTRATIONS.lock().unwrap_or_else(|e| e.into_inner());
+    com150::on_rot_destroyed();
+    CREATED.store(false, Ordering::Relaxed);
+    std::mem::take(&mut *entries)
+}
+
 pub unsafe extern "win64" fn DestroyRunningObjectTable() {
-    if let Some(owner) = current_apartment_id() {
-        uninitialize(owner);
-    }
+    drop(detach_table());
 }

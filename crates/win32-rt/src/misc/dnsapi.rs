@@ -13,7 +13,53 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::{Mutex, OnceLock};
 
 pub(super) mod wire;
+mod local;
+mod update115;
+mod reg115;
+mod zone137;
+pub use zone137::{DnsApiHeapReset, DnsFindAuthoritativeZone, DnsNotifyResolver};
+// @exports DnsApiHeapReset DnsFindAuthoritativeZone DnsNotifyResolver
+pub use reg115::*;
+// @exports DnsAsyncRegisterHostAddrs_A DnsAsyncRegisterHostAddrs_UTF8 DnsAsyncRegisterHostAddrs_W
+// @exports DnsAsyncRegisterInit DnsAsyncRegisterTerm DnsDhcpSrvRegisterHostName_W
+// @exports DnsDhcpSrvRegisterInit DnsDhcpSrvRegisterTerm DnsServiceNotificationDeregister_A
+// @exports DnsServiceNotificationDeregister_UTF8 DnsServiceNotificationDeregister_W
+// @exports DnsServiceNotificationRegister_A DnsServiceNotificationRegister_UTF8 DnsServiceNotificationRegister_W
+pub use update115::*;
+// @exports DnsAddRecordSet_A DnsAddRecordSet_UTF8 DnsAddRecordSet_W
+// @exports DnsModifyRecordSet_A DnsModifyRecordSet_UTF8 DnsModifyRecordSet_W DnsUpdate
+mod addr54;
+mod legacy75;
+mod dns98;
+mod policy107;
+mod names107;
+pub use names107::*;
+// @exports DnsCheckNameCollision_A DnsCheckNameCollision_UTF8 DnsCheckNameCollision_W
+// @exports DnsRelationalCompare_UTF8 DnsRelationalCompare_W DnsWinsRecordFlagForString DnsWinsRecordFlagString
+pub use policy107::*;
+// @exports DnsDisableAdapterDomainNameRegistration DnsDisableDynamicRegistration
+// @exports DnsEnableAdapterDomainNameRegistration DnsEnableDynamicRegistration
+// @exports DnsGetMaxNumberOfAddressesToRegister DnsIsAdapterDomainNameRegistrationEnabled
+// @exports DnsIsDynamicRegistrationEnabled DnsSetMaxNumberOfAddressesToRegister
+pub use dns98::*;
+// @exports DnsFreeAdapterInformation DnsFreeNetworkInformation DnsFreeSearchInformation
+// @exports DnsGetDnsServerList DnsGetHostName_A DnsGetHostName_UTF8 DnsGetHostName_W
+// @exports DnsGetIpAddressList DnsGetNetworkInformation DnsGetPrimaryDomainName_UTF8
+// @exports DnsGetPrimaryDomainName_W DnsGetSearchInformation
+// @exports DnsGetIpAddressInfoList
+pub use legacy75::DnsGetIpAddressInfoList;
+pub use addr54::*;
+// @exports DnsGetDomainName DnsGetPrimaryDomainName_A DnsIpv6AddressToString DnsIpv6StringToAddress DnsRecordBuild_UTF8 DnsRecordBuild_W
 mod offline;
+mod retail;
+// @exports DnsDowncaseDnsNameLabel DnsUnicodeToUtf8 DnsUtf8ToUnicode DnsValidateUtf8Byte
+pub use retail::{DnsDowncaseDnsNameLabel, DnsUnicodeToUtf8, DnsUtf8ToUnicode, DnsValidateUtf8Byte};
+// @exports DnsRemoveRegistrations DnsReplaceRecordSet_A DnsReplaceRecordSet_UTF8
+// @exports DnsReplaceRecordSet_W DnsUpdateTest_A DnsUpdateTest_UTF8 DnsUpdateTest_W
+pub use local::{
+    DnsRemoveRegistrations, DnsReplaceRecordSet_A, DnsReplaceRecordSet_UTF8,
+    DnsReplaceRecordSet_W, DnsUpdateTest_A, DnsUpdateTest_UTF8, DnsUpdateTest_W,
+};
 // @exports DnsAllocateRecord DnsCopyStringEx DnsCreateReverseNameStringForIpAddress
 // @exports DnsCreateStandardDnsNameCopy DnsCreateStringCopy DnsGetBufferLengthForStringCopy
 // @exports DnsIsAMailboxType DnsIsStatusRcode DnsIsStringCountValidForTextType
@@ -635,11 +681,11 @@ unsafe fn cache_flush_all() {
 }
 
 unsafe fn cache_flush_entry(name: &str) {
-    let lower = name.to_ascii_lowercase();
+    let lower = name.trim_end_matches('.').to_ascii_lowercase();
     let mut map = dns_cache().lock().unwrap_or_else(|e| e.into_inner());
     let to_remove: Vec<CacheKey> = map
         .keys()
-        .filter(|k| k.name_lower == lower)
+        .filter(|k| k.name_lower.trim_end_matches('.') == lower)
         .cloned()
         .collect();
     let mut removed = Vec::new();
@@ -1611,45 +1657,55 @@ pub unsafe extern "win64" fn GetCurrentTimeInSeconds() -> DWORD {
     now_unix_secs() as DWORD
 }
 
-const DNS_CONTEXT_HANDLE_SENTINEL: usize = 0x0000_0000_D450_0001;
+// Opaque guest-local update contexts. Never accept a stale token or use
+// caller-supplied credentials to authenticate as the host.
+static DNS_CONTEXTS: Mutex<std::collections::BTreeSet<usize>> =
+    Mutex::new(std::collections::BTreeSet::new());
+
+fn valid_update_context(context: HANDLE) -> bool {
+    context.is_null() || DNS_CONTEXTS.lock().unwrap_or_else(|e| e.into_inner()).contains(&(context as usize))
+}
 
 pub unsafe extern "win64" fn DnsAcquireContextHandle_A(
-    _flags: DWORD,
-    _cred: LPVOID,
+    flags: DWORD,
+    cred: LPVOID,
     context: *mut HANDLE,
 ) -> LONG {
-    if context.is_null() {
+    if context.is_null() || crate::kernel32::memory::inaccessible(context as usize, std::mem::size_of::<HANDLE>(), true).is_some() {
         return ERROR_INVALID_PARAMETER as LONG;
     }
-    std::ptr::write_unaligned(context, DNS_CONTEXT_HANDLE_SENTINEL as HANDLE);
+    context.write_unaligned(std::ptr::null_mut());
+    if flags != 0 || !cred.is_null() {
+        return ERROR_NOT_SUPPORTED as LONG;
+    }
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0xD450_0001);
+    let mut live = DNS_CONTEXTS.lock().unwrap_or_else(|e| e.into_inner());
+    if live.len() >= 4096 { return ERROR_NOT_ENOUGH_MEMORY as LONG; }
+    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    live.insert(id);
+    context.write_unaligned(id as HANDLE);
     ERROR_SUCCESS as LONG
 }
 
 pub unsafe extern "win64" fn DnsAcquireContextHandle_UTF8(
-    _flags: DWORD,
-    _cred: LPVOID,
+    flags: DWORD,
+    cred: LPVOID,
     context: *mut HANDLE,
 ) -> LONG {
-    if context.is_null() {
-        return ERROR_INVALID_PARAMETER as LONG;
-    }
-    std::ptr::write_unaligned(context, DNS_CONTEXT_HANDLE_SENTINEL as HANDLE);
-    ERROR_SUCCESS as LONG
+    DnsAcquireContextHandle_A(flags, cred, context)
 }
 
 pub unsafe extern "win64" fn DnsAcquireContextHandle_W(
-    _flags: DWORD,
-    _cred: LPVOID,
+    flags: DWORD,
+    cred: LPVOID,
     context: *mut HANDLE,
 ) -> LONG {
-    if context.is_null() {
-        return ERROR_INVALID_PARAMETER as LONG;
-    }
-    std::ptr::write_unaligned(context, DNS_CONTEXT_HANDLE_SENTINEL as HANDLE);
-    ERROR_SUCCESS as LONG
+    DnsAcquireContextHandle_A(flags, cred, context)
 }
 
-pub unsafe extern "win64" fn DnsReleaseContextHandle(_context: HANDLE) {}
+pub unsafe extern "win64" fn DnsReleaseContextHandle(context: HANDLE) {
+    DNS_CONTEXTS.lock().unwrap_or_else(|e| e.into_inner()).remove(&(context as usize));
+}
 
 pub unsafe extern "win64" fn DnsFlushResolverCache() {
     cache_flush_all();
@@ -1804,7 +1860,12 @@ struct RecordView {
 }
 
 unsafe fn checked_record(base: *const u8) -> Option<RecordView> {
+    checked_record_bounded(base, usize::MAX)
+}
+
+unsafe fn checked_record_bounded(base: *const u8, capacity: usize) -> Option<RecordView> {
     use crate::kernel32::memory::inaccessible;
+    let available = capacity.checked_sub(DNS_RECORD_HEADER_SIZE)?;
     if base.is_null() || inaccessible(base as usize, DNS_RECORD_HEADER_SIZE, false).is_some() {
         return None;
     }
@@ -1822,7 +1883,7 @@ unsafe fn checked_record(base: *const u8) -> Option<RecordView> {
         DNS_TYPE_NXT => (10, declared),
         DNS_TYPE_SIG => (32, declared),
         DNS_TYPE_HINFO | DNS_TYPE_ISDN | DNS_TYPE_TEXT | DNS_TYPE_X25 => {
-            if declared < 4 || inaccessible(data, 4, false).is_some() {
+            if declared < 4 || available < 4 || inaccessible(data, 4, false).is_some() {
                 return None;
             }
             let count = rd_data_u32(base, 0) as usize;
@@ -1832,7 +1893,7 @@ unsafe fn checked_record(base: *const u8) -> Option<RecordView> {
         _ => (0, declared),
     };
     let inline = declared.min(size);
-    if declared < minimum || (inline != 0 && inaccessible(data, inline, false).is_some()) {
+    if declared < minimum || inline > available || (inline != 0 && inaccessible(data, inline, false).is_some()) {
         return None;
     }
     Some(RecordView { base, header, inline })
@@ -2295,61 +2356,68 @@ pub unsafe extern "win64" fn DnsRecordListFree(list: *mut u8, free_type: u32) {
     }
     match free_type {
         DNS_FREE_RECORD_LIST => {
-            let Some(records) = checked_record_set(list) else {
-                return;
-            };
-            for record in records {
-                let cur = record.base;
+            // Snapshot every link and nested pointer before freeing anything:
+            // a malformed string slot can alias a later record, and allocator
+            // callbacks may reenter the DNS APIs.
+            let mut nodes = std::collections::HashSet::new();
+            let mut strings = std::collections::HashSet::new();
+            let mut cur = list as *const u8;
+            while !cur.is_null() {
+                let Some(capacity) = zone137::record_capacity(cur as usize) else { return };
+                if capacity < DNS_RECORD_HEADER_SIZE || nodes.len() >= 65_536 || !nodes.insert(cur) {
+                    return;
+                }
+                let Some(record) = checked_record_bounded(cur, capacity) else { return };
                 let hdr = record.header;
-                crate::heap::free(hdr.p_name as LPVOID);
+                strings.insert(hdr.p_name as usize);
+                let mut field = |offset| {
+                    strings.insert(rd_data_ptr(cur, offset) as usize);
+                };
                 match hdr.w_type {
                     DNS_TYPE_HINFO | DNS_TYPE_ISDN | DNS_TYPE_TEXT | DNS_TYPE_X25 => {
-                        let count = record.inline.saturating_sub(8) / 8;
-                        for i in 0..count {
-                            crate::heap::free(rd_data_ptr(cur, 8 + i * 8) as LPVOID);
+                        for offset in (8..record.inline).step_by(8) {
+                            field(offset);
                         }
                     }
-                    DNS_TYPE_MINFO | DNS_TYPE_RP => {
-                        crate::heap::free(rd_data_ptr(cur, 0) as LPVOID);
-                        crate::heap::free(rd_data_ptr(cur, 8) as LPVOID);
+                    DNS_TYPE_MINFO | DNS_TYPE_RP | DNS_TYPE_SOA => {
+                        field(0);
+                        field(8);
                     }
-                    DNS_TYPE_AFSDB | DNS_TYPE_RT | DNS_TYPE_MX => {
-                        crate::heap::free(rd_data_ptr(cur, 0) as LPVOID);
-                    }
-                    DNS_TYPE_NXT => {
-                        crate::heap::free(rd_data_ptr(cur, 0) as LPVOID);
-                    }
-                    DNS_TYPE_CNAME
-                    | DNS_TYPE_MB
-                    | DNS_TYPE_MD
-                    | DNS_TYPE_MF
-                    | DNS_TYPE_MG
-                    | DNS_TYPE_MR
-                    | DNS_TYPE_NS
-                    | DNS_TYPE_PTR => {
-                        crate::heap::free(rd_data_ptr(cur, 0) as LPVOID);
-                    }
-                    DNS_TYPE_SIG => {
-                        crate::heap::free(rd_data_ptr(cur, 24) as LPVOID);
-                    }
-                    DNS_TYPE_SOA => {
-                        crate::heap::free(rd_data_ptr(cur, 0) as LPVOID);
-                        crate::heap::free(rd_data_ptr(cur, 8) as LPVOID);
-                    }
-                    DNS_TYPE_SRV => {
-                        crate::heap::free(rd_data_ptr(cur, 0) as LPVOID);
-                    }
-                    DNS_TYPE_WINSR => {
-                        crate::heap::free(rd_data_ptr(cur, 16) as LPVOID);
-                    }
+                    DNS_TYPE_AFSDB | DNS_TYPE_RT | DNS_TYPE_MX | DNS_TYPE_NXT
+                    | DNS_TYPE_CNAME | DNS_TYPE_MB | DNS_TYPE_MD | DNS_TYPE_MF
+                    | DNS_TYPE_MG | DNS_TYPE_MR | DNS_TYPE_NS | DNS_TYPE_PTR
+                    | DNS_TYPE_SRV => field(0),
+                    DNS_TYPE_SIG => field(24),
+                    DNS_TYPE_WINSR => field(16),
                     _ => {}
                 }
-                crate::heap::free(cur as LPVOID);
+                if strings.len() > 1_048_576 {
+                    return;
+                }
+                cur = hdr.p_next;
             }
+            for addr in strings {
+                if addr != 0 && !nodes.contains(&(addr as *const u8)) {
+                    crate::heap::free(addr as LPVOID);
+                }
+            }
+            let mut custom = Vec::new();
+            for cur in nodes {
+                if let Some(block) = zone137::take_block(cur as LPVOID, false) {
+                    custom.push(block);
+                } else {
+                    crate::heap::free(cur as LPVOID);
+                }
+            }
+            // A free callback can reenter and invalidate the remaining records.
+            drop(custom);
         }
         DNS_FREE_FLAT | DNS_FREE_PARSED_MESSAGE_FIELDS => {
-            crate::heap::free(list as LPVOID);
+            if zone137::take_block(list.cast(), false).is_none() {
+                crate::heap::free(list as LPVOID);
+            }
         }
+        zone137::DNS_FREE_XP_NETINFO => zone137::free_xp_netinfo(list.cast()),
         _ => {}
     }
 }
@@ -2568,6 +2636,16 @@ pub unsafe extern "win64" fn DnsQuery_UTF8(
     let no_hosts = (options & DNS_QUERY_NO_HOSTS_FILE) != 0;
     let no_wire = (options & DNS_QUERY_NO_WIRE_QUERY) != 0;
 
+    if !wire_only {
+        if let Some(recs) = local::query_local_records(&name_str, qtype) {
+            if !bypass_cache {
+                cache_store(0, &name_str, qtype, recs);
+            }
+            std::ptr::write_unaligned(result, recs);
+            return ERROR_SUCCESS as LONG;
+        }
+    }
+
     if !wire_only && name_str.trim_end_matches('.').eq_ignore_ascii_case(&crate::config::app_config().computer_name) {
         let mut head = std::ptr::null_mut();
         let mut tail = std::ptr::null_mut();
@@ -2613,8 +2691,8 @@ pub unsafe extern "win64" fn DnsQuery_UTF8(
         }
     }
 
-    // 3. A / AAAA / ANY via POSIX getaddrinfo (unless WIRE_ONLY).
-    if !wire_only && matches!(qtype, DNS_TYPE_A | DNS_TYPE_AAAA | DNS_TYPE_ANY) {
+    // 3. A / AAAA / ANY via POSIX getaddrinfo (unless WIRE_ONLY or NO_WIRE_QUERY).
+    if !wire_only && !no_wire && matches!(qtype, DNS_TYPE_A | DNS_TYPE_AAAA | DNS_TYPE_ANY) {
         match query_via_getaddrinfo(&name_str, qtype) {
             Ok(recs) => {
                 cache_store(1, &name_str, qtype, recs);
@@ -2840,13 +2918,19 @@ unsafe fn write_dns_addr_array(
 pub unsafe extern "win64" fn DnsQueryConfig(
     config: u32,
     _flag: DWORD,
-    _adapter: LPCWSTR,
+    adapter: LPCWSTR,
     _reserved: LPVOID,
     buffer: LPVOID,
     len: *mut DWORD,
 ) -> LONG {
     if len.is_null() {
         return ERROR_INVALID_PARAMETER as LONG;
+    }
+    if matches!(config, policy107::DNS_CONFIG_PRIMARY_HOST_NAME_REGISTRATION_ENABLED
+        | policy107::DNS_CONFIG_ADAPTER_HOST_NAME_REGISTRATION_ENABLED
+        | policy107::DNS_CONFIG_ADDRESS_REGISTRATION_MAX_COUNT)
+    {
+        return policy107::query_config_dword(config, adapter, buffer, len);
     }
     let (short_host, fqdn, domain) = host_short_and_fqdn();
     match config {
@@ -2920,66 +3004,97 @@ pub unsafe extern "win64" fn DnsQueryConfig(
 }
 
 pub unsafe extern "win64" fn DnsModifyRecordsInSet_A(
-    _add: LPVOID,
-    _delete: LPVOID,
-    _options: DWORD,
-    _context: HANDLE,
-    _servers: LPVOID,
-    _reserved: LPVOID,
+    add: LPVOID,
+    delete: LPVOID,
+    options: DWORD,
+    context: HANDLE,
+    servers: LPVOID,
+    reserved: LPVOID,
 ) -> LONG {
-    DNS_ERROR_RCODE_NOT_IMPLEMENTED
+    local::modify_records_in_set(
+        add,
+        delete,
+        options,
+        context,
+        servers,
+        reserved,
+        DNS_CHARSET_ANSI,
+    )
 }
 
 pub unsafe extern "win64" fn DnsModifyRecordsInSet_UTF8(
-    _add: LPVOID,
-    _delete: LPVOID,
-    _options: DWORD,
-    _context: HANDLE,
-    _servers: LPVOID,
-    _reserved: LPVOID,
+    add: LPVOID,
+    delete: LPVOID,
+    options: DWORD,
+    context: HANDLE,
+    servers: LPVOID,
+    reserved: LPVOID,
 ) -> LONG {
-    DNS_ERROR_RCODE_NOT_IMPLEMENTED
+    local::modify_records_in_set(
+        add,
+        delete,
+        options,
+        context,
+        servers,
+        reserved,
+        DNS_CHARSET_UTF8,
+    )
 }
 
 pub unsafe extern "win64" fn DnsModifyRecordsInSet_W(
-    _add: LPVOID,
-    _delete: LPVOID,
-    _options: DWORD,
-    _context: HANDLE,
-    _servers: LPVOID,
-    _reserved: LPVOID,
+    add: LPVOID,
+    delete: LPVOID,
+    options: DWORD,
+    context: HANDLE,
+    servers: LPVOID,
+    reserved: LPVOID,
 ) -> LONG {
-    DNS_ERROR_RCODE_NOT_IMPLEMENTED
+    local::modify_records_in_set(
+        add,
+        delete,
+        options,
+        context,
+        servers,
+        reserved,
+        DNS_CHARSET_UNICODE,
+    )
 }
 
 pub unsafe extern "win64" fn DnsReplaceRecordSetA(
-    _set: LPVOID,
-    _options: DWORD,
-    _context: HANDLE,
-    _servers: LPVOID,
-    _reserved: LPVOID,
+    set: LPVOID,
+    options: DWORD,
+    context: HANDLE,
+    servers: LPVOID,
+    reserved: LPVOID,
 ) -> LONG {
-    DNS_ERROR_RCODE_NOT_IMPLEMENTED
+    local::replace_record_set(set, options, context, servers, reserved, DNS_CHARSET_ANSI)
 }
 
 pub unsafe extern "win64" fn DnsReplaceRecordSetUTF8(
-    _set: LPVOID,
-    _options: DWORD,
-    _context: HANDLE,
-    _servers: LPVOID,
-    _reserved: LPVOID,
+    set: LPVOID,
+    options: DWORD,
+    context: HANDLE,
+    servers: LPVOID,
+    reserved: LPVOID,
 ) -> LONG {
-    DNS_ERROR_RCODE_NOT_IMPLEMENTED
+    local::replace_record_set(set, options, context, servers, reserved, DNS_CHARSET_UTF8)
 }
 
 pub unsafe extern "win64" fn DnsReplaceRecordSetW(
-    _set: LPVOID,
-    _options: DWORD,
-    _context: HANDLE,
-    _servers: LPVOID,
-    _reserved: LPVOID,
+    set: LPVOID,
+    options: DWORD,
+    context: HANDLE,
+    servers: LPVOID,
+    reserved: LPVOID,
 ) -> LONG {
-    DNS_ERROR_RCODE_NOT_IMPLEMENTED
+    local::replace_record_set(
+        set,
+        options,
+        context,
+        servers,
+        reserved,
+        DNS_CHARSET_UNICODE,
+    )
 }
 
 // Service-instance ownership follows Wine 12.0-rc2 dlls/dnsapi/main.c

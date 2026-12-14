@@ -347,6 +347,38 @@ pub unsafe extern "win64" fn SetupEnumInfSectionsW(
     result(enumerate(h, index, out, capacity, needed))
 }
 
+/// Return all unique section names in an open `HINF` (including appended files)
+/// as a UTF-16 `MULTI_SZ` string (`sec1\0sec2\0...\0\0`).
+/// Signature verified against MinGW-w64 `lib32/setupapi.def` (`SetupGetInfSections@16`).
+pub unsafe extern "win64" fn SetupGetInfSections(
+    h: HANDLE,
+    out: LPWSTR,
+    capacity: u32,
+    needed: *mut u32,
+) -> BOOL {
+    result((|| {
+        let snapshot = files(h)?;
+        if out.is_null() && capacity != 0 {
+            return Err(ERROR_INVALID_USER_BUFFER);
+        }
+        let mut units: Vec<u16> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for f in &snapshot {
+            for s in &f.sections {
+                if seen.insert(s.name.to_ascii_lowercase()) {
+                    units.extend(s.name.encode_utf16());
+                    units.push(0);
+                }
+            }
+        }
+        if units.is_empty() {
+            units.push(0);
+        }
+        units.push(0);
+        emit(&units, out, capacity, needed)
+    })())
+}
+
 unsafe fn line_count<T: Unit>(h: HANDLE, section: *const T) -> Api<i32> {
     let name = T::input(section).ok_or(ERROR_INVALID_PARAMETER)?;
     let mut count = None;
@@ -1248,5 +1280,75 @@ mod tests {
             std::fs::remove_file(dir.join(name)).unwrap();
         }
         std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn setup_get_inf_sections_returns_deduplicated_multi_sz_with_unaligned_outputs() {
+        let _mount = crate::path::tests::temp_mount(r"C:\InfSecTest");
+        let base_path = crate::path::to_host(r"C:\InfSecTest\base.inf").unwrap();
+        let extra_path = crate::path::to_host(r"C:\InfSecTest\extra.inf").unwrap();
+        std::fs::write(
+            &base_path,
+            "[Version]\r\nSignature=\"$Windows NT$\"\r\n[Alpha]\r\nk=1\r\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &extra_path,
+            "[Version]\r\nSignature=\"$Windows NT$\"\r\n[Beta]\r\nk=2\r\n",
+        )
+        .unwrap();
+        unsafe {
+            let h = SetupOpenInfFileW(
+                to_wide_z(r"C:\InfSecTest\base.inf").as_ptr(),
+                null(),
+                2,
+                null_mut(),
+            );
+            assert_ne!(h, INVALID_HANDLE_VALUE);
+            assert_eq!(
+                SetupOpenAppendInfFileW(to_wide_z(r"C:\InfSecTest\extra.inf").as_ptr(), h, null_mut()),
+                TRUE
+            );
+
+            // Probe size with unaligned size_needed pointer.
+            let mut need_raw = [0xAAu8; 6];
+            let need_ptr = need_raw.as_mut_ptr().add(1).cast::<u32>();
+            assert_eq!(SetupGetInfSections(h, null_mut(), 0, need_ptr), TRUE);
+            let need = need_ptr.read_unaligned();
+            // "Version\0Alpha\0Beta\0\0" = 8 + 6 + 5 + 1 = 20 WCHARs.
+            assert_eq!(need, 20);
+            assert_eq!((need_raw[0], need_raw[5]), (0xAA, 0xAA));
+
+            // Null buffer with nonzero capacity fails with ERROR_INVALID_USER_BUFFER.
+            assert_eq!(SetupGetInfSections(h, null_mut(), 4, need_ptr), FALSE);
+            assert_eq!(crate::teb::last_error(), ERROR_INVALID_USER_BUFFER);
+
+            // Too-small buffer reports required size and ERROR_INSUFFICIENT_BUFFER.
+            let mut small = [0u16; 8];
+            assert_eq!(SetupGetInfSections(h, small.as_mut_ptr(), 8, need_ptr), FALSE);
+            assert_eq!(crate::teb::last_error(), ERROR_INSUFFICIENT_BUFFER);
+            assert_eq!(need_ptr.read_unaligned(), 20);
+
+            // Exact unaligned wide buffer receives double-NUL section list.
+            let mut buf_raw = [0xCCu8; 42];
+            let out = buf_raw.as_mut_ptr().add(1).cast::<u16>();
+            assert_eq!(SetupGetInfSections(h, out, need, need_ptr), TRUE);
+            assert_eq!((buf_raw[0], buf_raw[41]), (0xCC, 0xCC));
+            let mut words = Vec::with_capacity(need as usize);
+            for i in 0..need as usize {
+                words.push(out.add(i).read_unaligned());
+            }
+            let sections: Vec<String> = words[..words.len() - 1]
+                .split(|&u| u == 0)
+                .filter(|s| !s.is_empty())
+                .map(String::from_utf16_lossy)
+                .collect();
+            assert_eq!(sections, vec!["Version", "Alpha", "Beta"]);
+            assert_eq!(words[words.len() - 1], 0);
+
+            SetupCloseInfFile(h);
+            assert_eq!(SetupGetInfSections(h, null_mut(), 0, need_ptr), FALSE);
+            assert_eq!(crate::teb::last_error(), ERROR_INVALID_HANDLE);
+        }
     }
 }

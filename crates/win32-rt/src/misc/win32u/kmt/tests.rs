@@ -1011,3 +1011,412 @@ fn kmt_reservation_is_shared_with_dxgi_and_isolated_by_segment() {
         close_adapter(adapter);
     }
 }
+
+#[test]
+fn kmt_hw_context_and_hw_queue_sync_fifo_and_lifecycle() {
+    unsafe {
+        assert_eq!(NtGdiDdDDICreateHwContext(null_mut()), INVALID);
+        assert_eq!(NtGdiDdDDIDestroyHwContext(null()), INVALID);
+        assert_eq!(NtGdiDdDDICreateHwQueue(null_mut()), INVALID);
+        assert_eq!(NtGdiDdDDIDestroyHwQueue(null()), INVALID);
+        assert_eq!(NtGdiDdDDISubmitWaitForSyncObjectsToHwQueue(null()), INVALID);
+        assert_eq!(
+            NtGdiDdDDISubmitSignalSyncObjectsToHwQueue(null()),
+            INVALID
+        );
+        let Some(adapter) = open_adapter() else {
+            return;
+        };
+        let d = make_device(adapter);
+        let other_dev = make_device(adapter);
+
+        // Unaligned D3DKMT_CREATEHWCONTEXT with guard and padding checks.
+        let mut ctx_raw = [0xabu8; 42];
+        let cp = ctx_raw.as_mut_ptr().add(1);
+        write(cp, 0, [d, 1u32, 0, 0, 0]);
+        assert_eq!(NtGdiDdDDICreateHwContext(cp), INVALID);
+        write(cp, 0, [d, 0u32, 0, 1, 0]);
+        assert_eq!(NtGdiDdDDICreateHwContext(cp), INVALID);
+        write(cp, 0, [d, 0u32, 0, 0, 8]);
+        assert_eq!(NtGdiDdDDICreateHwContext(cp), UNSUPPORTED);
+        write(cp, 0, [d, 0u32, 1, 0, 0]);
+        write(cp, 24, 0u64);
+        assert_eq!(NtGdiDdDDICreateHwContext(cp), STATUS_SUCCESS);
+        let hw_ctx = read::<u32>(cp, 32);
+        assert_ne!(hw_ctx, 0);
+        assert_eq!(hw_ctx & 63, 0);
+        assert_eq!(read::<u32>(cp, 20), 0xabab_abab);
+        assert_eq!(read::<u32>(cp, 36), 0xabab_abab);
+        assert_eq!((ctx_raw[0], ctx_raw[41]), (0xab, 0xab));
+
+        // Second hw context on other_dev for cross-device rejection tests.
+        let mut other_ctx_raw = [0u8; 40];
+        write(other_ctx_raw.as_mut_ptr(), 0, other_dev);
+        assert_eq!(
+            NtGdiDdDDICreateHwContext(other_ctx_raw.as_mut_ptr()),
+            STATUS_SUCCESS
+        );
+        let other_hw_ctx = read::<u32>(other_ctx_raw.as_ptr(), 32);
+
+        // Unaligned D3DKMT_CREATEHWQUEUE with flag & private-data validation.
+        let mut q_raw = [0xcdu8; 50];
+        let qp = q_raw.as_mut_ptr().add(1);
+        write(qp, 0, [hw_ctx, 0x80u32, 0]);
+        assert_eq!(NtGdiDdDDICreateHwQueue(qp), INVALID);
+        write(qp, 0, [hw_ctx, 1u32, 0]); // DisableGpuTimeout unsupported
+        assert_eq!(NtGdiDdDDICreateHwQueue(qp), UNSUPPORTED);
+        write(qp, 0, [hw_ctx, 0x10u32, 0]); // UserModeSubmission unsupported
+        assert_eq!(NtGdiDdDDICreateHwQueue(qp), UNSUPPORTED);
+        write(qp, 0, [hw_ctx, 0u32, 4]); // PrivateDriverDataSize unsupported
+        assert_eq!(NtGdiDdDDICreateHwQueue(qp), UNSUPPORTED);
+        write(qp, 0, [hw_ctx, 8u32, 0]); // NoKmdAccess supported
+        write(qp, 16, 0u64);
+        assert_eq!(NtGdiDdDDICreateHwQueue(qp), STATUS_SUCCESS);
+        let [q_a, pf_a] = read::<[u32; 2]>(qp, 24);
+        let pf_a_cpu = read::<*const u64>(qp, 32);
+        assert_ne!(q_a, 0);
+        assert_ne!(pf_a, 0);
+        assert!(!pf_a_cpu.is_null());
+        assert_eq!(pf_a_cpu.read_unaligned(), 0);
+        assert_eq!(read::<u64>(qp, 40), 0);
+        assert_eq!(read::<u32>(qp, 12), 0xcdcd_cdcd);
+        assert_eq!((q_raw[0], q_raw[49]), (0xcd, 0xcd));
+
+        // Progress fence cannot be manually destroyed while hw queue lives.
+        assert_eq!(
+            NtGdiDdDDIDestroySynchronizationObject(std::ptr::addr_of!(pf_a).cast()),
+            INVALID
+        );
+
+        // Create second queue on same hw context and a NoBroadcastSignal queue.
+        let mut q2_buf = [0u8; 48];
+        write(q2_buf.as_mut_ptr(), 0, [hw_ctx, 0u32, 0]);
+        assert_eq!(NtGdiDdDDICreateHwQueue(q2_buf.as_mut_ptr()), STATUS_SUCCESS);
+        let q_b = read::<u32>(q2_buf.as_ptr(), 24);
+
+        let mut q3_buf = [0u8; 48];
+        write(q3_buf.as_mut_ptr(), 0, [hw_ctx, 2u32, 0]); // NoBroadcastSignal
+        assert_eq!(NtGdiDdDDICreateHwQueue(q3_buf.as_mut_ptr()), STATUS_SUCCESS);
+        let q_nobcast = read::<u32>(q3_buf.as_ptr(), 24);
+
+        let mut q_other_buf = [0u8; 48];
+        write(q_other_buf.as_mut_ptr(), 0, [other_hw_ctx, 0u32, 0]);
+        assert_eq!(
+            NtGdiDdDDICreateHwQueue(q_other_buf.as_mut_ptr()),
+            STATUS_SUCCESS
+        );
+        let q_other = read::<u32>(q_other_buf.as_ptr(), 24);
+
+        // Monitored fences for FIFO ordering and broadcast signaling.
+        let (f1, _, cpu1) = fence(d, 0, 1);
+        let (f2, _, cpu2) = fence(d, 0, 5);
+
+        // Wait on f1 >= 10 on q_a (unaligned packet).
+        let mut w_raw = [0u8; 26];
+        let wp = w_raw.as_mut_ptr().add(1);
+        let target1 = 10u64;
+        write(wp, 0, [q_a, 1u32]);
+        write(wp, 8, std::ptr::addr_of!(f1));
+        write(wp, 16, std::ptr::addr_of!(target1));
+        assert_eq!(NtGdiDdDDISubmitWaitForSyncObjectsToHwQueue(wp), STATUS_SUCCESS);
+
+        // Broadcast signal f2 = 20 across [q_a, q_b]. Blocked behind q_a's wait.
+        let pair = [q_a, q_b];
+        let target2 = 20u64;
+        let mut s_raw = [0u8; 42];
+        let sp = s_raw.as_mut_ptr().add(1);
+        // Reject EnqueueCpuEvent (bit 1), duplicate queue, cross-device, NoBroadcastSignal.
+        write(sp, 0, [2u32, 1u32]);
+        write(sp, 8, std::ptr::addr_of!(q_a));
+        write(sp, 16, 1u32);
+        write(sp, 24, std::ptr::addr_of!(f2));
+        write(sp, 32, std::ptr::addr_of!(target2));
+        assert_eq!(NtGdiDdDDISubmitSignalSyncObjectsToHwQueue(sp), INVALID);
+        let dup = [q_a, q_a];
+        write(sp, 0, [0u32, 2u32]);
+        write(sp, 8, dup.as_ptr());
+        assert_eq!(NtGdiDdDDISubmitSignalSyncObjectsToHwQueue(sp), INVALID);
+        let cross = [q_a, q_other];
+        write(sp, 8, cross.as_ptr());
+        assert_eq!(NtGdiDdDDISubmitSignalSyncObjectsToHwQueue(sp), INVALID);
+        let nobcast = [q_a, q_nobcast];
+        write(sp, 8, nobcast.as_ptr());
+        assert_eq!(NtGdiDdDDISubmitSignalSyncObjectsToHwQueue(sp), INVALID);
+
+        // Single-queue signal on q_nobcast succeeds immediately.
+        let val_nb = 6u64;
+        write(sp, 0, [0u32, 1u32]);
+        write(sp, 8, std::ptr::addr_of!(q_nobcast));
+        write(sp, 32, std::ptr::addr_of!(val_nb));
+        assert_eq!(
+            NtGdiDdDDISubmitSignalSyncObjectsToHwQueue(sp),
+            STATUS_SUCCESS
+        );
+        assert_eq!(cpu2.read_unaligned(), 6);
+
+        // Decreasing value without REWIND fails; with REWIND succeeds.
+        let lower = 4u64;
+        write(sp, 32, std::ptr::addr_of!(lower));
+        assert_eq!(NtGdiDdDDISubmitSignalSyncObjectsToHwQueue(sp), INVALID);
+        write(sp, 0, [4u32, 1u32]);
+        assert_eq!(
+            NtGdiDdDDISubmitSignalSyncObjectsToHwQueue(sp),
+            STATUS_SUCCESS
+        );
+        assert_eq!(cpu2.read_unaligned(), 4);
+
+        // Now submit the valid broadcast signal on [q_a, q_b].
+        write(sp, 0, [0u32, 2u32]);
+        write(sp, 8, pair.as_ptr());
+        write(sp, 32, std::ptr::addr_of!(target2));
+        assert_eq!(
+            NtGdiDdDDISubmitSignalSyncObjectsToHwQueue(sp),
+            STATUS_SUCCESS
+        );
+        assert_eq!(cpu2.read_unaligned(), 4);
+
+        // CPU signal below threshold keeps broadcast blocked; reaching threshold fires it.
+        assert_eq!(signal_cpu(d, &[f1], &[9], 0), STATUS_SUCCESS);
+        assert_eq!(cpu2.read_unaligned(), 4);
+        assert_eq!(signal_cpu(d, &[f1], &[10], 0), STATUS_SUCCESS);
+        assert_eq!(cpu1.read_unaligned(), 10);
+        assert_eq!(cpu2.read_unaligned(), 20);
+        assert_eq!(
+            NtGdiDdDDIWaitForIdle(std::ptr::addr_of!(d).cast()),
+            STATUS_SUCCESS
+        );
+
+        // Destroying q_a closes pf_a and rejects double destroy.
+        assert_eq!(
+            NtGdiDdDDIDestroyHwQueue(std::ptr::addr_of!(q_a).cast()),
+            STATUS_SUCCESS
+        );
+        assert_eq!(
+            NtGdiDdDDIDestroyHwQueue(std::ptr::addr_of!(q_a).cast()),
+            INVALID
+        );
+        assert_eq!(
+            NtGdiDdDDIDestroySynchronizationObject(std::ptr::addr_of!(pf_a).cast()),
+            INVALID
+        );
+
+        // Destroying hw_ctx cascades to remaining child queues q_b and q_nobcast.
+        assert_eq!(
+            NtGdiDdDDIDestroyHwContext(std::ptr::addr_of!(hw_ctx).cast()),
+            STATUS_SUCCESS
+        );
+        assert_eq!(
+            NtGdiDdDDIDestroyHwContext(std::ptr::addr_of!(hw_ctx).cast()),
+            INVALID
+        );
+        assert_eq!(
+            NtGdiDdDDIDestroyHwQueue(std::ptr::addr_of!(q_b).cast()),
+            INVALID
+        );
+        assert_eq!(
+            NtGdiDdDDIDestroyHwQueue(std::ptr::addr_of!(q_nobcast).cast()),
+            INVALID
+        );
+
+        release_sync(f1);
+        release_sync(f2);
+        destroy_device(other_dev);
+        assert_eq!(
+            NtGdiDdDDIDestroyHwContext(std::ptr::addr_of!(other_hw_ctx).cast()),
+            INVALID
+        );
+        assert_eq!(
+            NtGdiDdDDIDestroyHwQueue(std::ptr::addr_of!(q_other).cast()),
+            INVALID
+        );
+        destroy_device(d);
+        close_adapter(adapter);
+    }
+}
+
+#[test]
+fn kmt_query_process_offer_info_and_invalidate_cache() {
+    unsafe {
+        assert_eq!(NtGdiDdDDIQueryProcessOfferInfo(null_mut()), INVALID);
+        assert_eq!(NtGdiDdDDIInvalidateCache(null()), INVALID);
+        let Some(adapter) = open_adapter() else {
+            return;
+        };
+        let d = make_device(adapter);
+        let other = make_device(adapter);
+        let mut backing = Page([0x22; 4096]);
+        let (resource, _, allocation) =
+            make_heap(d, backing.0.as_mut_ptr(), 4096, false, false, &[], &[]);
+
+        // Validate D3DKMT_QUERYPROCESSOFFERINFO cbSize, process handle, padding & guards.
+        let mut info_raw = [0xeeu8; 34];
+        let ip = info_raw.as_mut_ptr().add(1);
+        write(ip, 0, 24u32);
+        write(ip, 8, crate::handles::CURRENT_PROCESS);
+        assert_eq!(NtGdiDdDDIQueryProcessOfferInfo(ip), INVALID);
+        write(ip, 0, 32u32);
+        write(ip, 8, 0xdead_beefusize);
+        assert_eq!(NtGdiDdDDIQueryProcessOfferInfo(ip), INVALID_HANDLE);
+        write(ip, 8, crate::handles::CURRENT_PROCESS);
+        assert_eq!(NtGdiDdDDIQueryProcessOfferInfo(ip), STATUS_SUCCESS);
+        let u0 = read::<u64>(ip, 16);
+        let b0 = read::<u64>(ip, 24);
+        assert_eq!(read::<u32>(ip, 4), 0xeeee_eeee);
+        assert_eq!((info_raw[0], info_raw[33]), (0xee, 0xee));
+
+        // D3DKMT_INVALIDATECACHE validation (unaligned).
+        let mut inv_raw = [0x33u8; 26];
+        let vp = inv_raw.as_mut_ptr().add(1);
+        write(vp, 0, [other, allocation]);
+        write(vp, 8, [0usize, 4096]);
+        assert_eq!(NtGdiDdDDIInvalidateCache(vp), INVALID);
+        write(vp, 0, [d, allocation]);
+        write(vp, 8, [4096usize, 1]);
+        assert_eq!(NtGdiDdDDIInvalidateCache(vp), INVALID);
+        write(vp, 8, [usize::MAX, 16]);
+        assert_eq!(NtGdiDdDDIInvalidateCache(vp), INVALID);
+        write(vp, 8, [256usize, 1024]);
+        assert_eq!(NtGdiDdDDIInvalidateCache(vp), STATUS_SUCCESS);
+        write(vp, 8, [0usize, 4096]);
+        assert_eq!(NtGdiDdDDIInvalidateCache(vp), STATUS_SUCCESS);
+        assert_eq!((inv_raw[0], inv_raw[25]), (0x33, 0x33));
+
+        // Offering increases DecommittableBytes by 4096, bumps uniqueness, blocks InvalidateCache.
+        let mut offer = [0u8; 40];
+        let op = offer.as_mut_ptr();
+        write(op, 0, d);
+        write(op, 16, std::ptr::addr_of!(allocation));
+        write(op, 24, [1u32, 2, 0]);
+        assert_eq!(NtGdiDdDDIOfferAllocations(op), STATUS_SUCCESS);
+        assert_eq!(NtGdiDdDDIInvalidateCache(vp), 0xc01e_0102u32 as i32);
+        assert_eq!(NtGdiDdDDIQueryProcessOfferInfo(ip), STATUS_SUCCESS);
+        let u1 = read::<u64>(ip, 16);
+        let b1 = read::<u64>(ip, 24);
+        assert_ne!(u1, u0);
+        assert_eq!(b1, b0 + 4096);
+
+        // Reclaiming restores bytes and bumps uniqueness again.
+        let mut discarded = 1u32;
+        let mut reclaim = [0u8; 40];
+        let rp = reclaim.as_mut_ptr();
+        write(rp, 0, d);
+        write(rp, 16, std::ptr::addr_of!(allocation));
+        write(rp, 24, std::ptr::addr_of_mut!(discarded));
+        write(rp, 32, 1u32);
+        assert_eq!(NtGdiDdDDIReclaimAllocations(rp), STATUS_SUCCESS);
+        assert_eq!(discarded, 0);
+        assert_eq!(NtGdiDdDDIQueryProcessOfferInfo(ip), STATUS_SUCCESS);
+        let u2 = read::<u64>(ip, 16);
+        let b2 = read::<u64>(ip, 24);
+        assert_ne!(u2, u1);
+        assert_eq!(b2, b0);
+        assert_eq!(NtGdiDdDDIInvalidateCache(vp), STATUS_SUCCESS);
+
+        // Re-offer and destroy resource: bytes drop back to baseline and uniqueness advances.
+        assert_eq!(NtGdiDdDDIOfferAllocations(op), STATUS_SUCCESS);
+        assert_eq!(drop_resource(d, resource), STATUS_SUCCESS);
+        assert_eq!(NtGdiDdDDIQueryProcessOfferInfo(ip), STATUS_SUCCESS);
+        assert_ne!(read::<u64>(ip, 16), u2);
+        assert_eq!(read::<u64>(ip, 24), b0);
+
+        destroy_device(other);
+        destroy_device(d);
+        close_adapter(adapter);
+    }
+}
+
+#[test]
+fn kmt_shared_primary_lock_unlock_notifications() {
+    let _serial = crate::user32::TEST_SERIAL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    unsafe {
+        assert_eq!(NtGdiDdDDISharedPrimaryLockNotification(null()), INVALID);
+        assert_eq!(NtGdiDdDDISharedPrimaryUnLockNotification(null()), INVALID);
+        let Some(adapter) = open_adapter() else {
+            return;
+        };
+        let luid = dxgi::adapter_luid();
+        let monitors = crate::macos::display::monitors();
+        if monitors.is_empty() {
+            close_adapter(adapter);
+            return;
+        }
+        let rect = monitors[0].rect;
+
+        // Unaligned unlock before lock fails.
+        let mut ul_raw = [0x77u8; 14];
+        let up = ul_raw.as_mut_ptr().add(1);
+        write(up, 0, luid);
+        write(up, 8, 0u32);
+        assert_eq!(NtGdiDdDDISharedPrimaryUnLockNotification(up), INVALID);
+        write(up, 8, u32::MAX);
+        assert_eq!(
+            NtGdiDdDDISharedPrimaryUnLockNotification(up),
+            INVALID_SOURCE
+        );
+        write(up, 0, 0u64);
+        write(up, 8, 0u32);
+        assert_eq!(NtGdiDdDDISharedPrimaryUnLockNotification(up), INVALID);
+
+        // Unaligned lock validation (bad LUID, bad source, inverted/out-of-bounds rect).
+        let mut lk_raw = [0x88u8; 30];
+        let lp = lk_raw.as_mut_ptr().add(1);
+        write(lp, 0, luid ^ 1);
+        write(lp, 8, 0u32);
+        write(lp, 12, [0i32, 0, 0, 0]);
+        assert_eq!(NtGdiDdDDISharedPrimaryLockNotification(lp), INVALID);
+        write(lp, 0, luid);
+        write(lp, 8, u32::MAX);
+        assert_eq!(
+            NtGdiDdDDISharedPrimaryLockNotification(lp),
+            INVALID_SOURCE
+        );
+        write(lp, 8, 0u32);
+        write(lp, 12, [10i32, 10, 5, 20]); // inverted
+        assert_eq!(NtGdiDdDDISharedPrimaryLockNotification(lp), INVALID);
+        write(lp, 12, [0i32, 0, rect.width() + 1, rect.height()]); // out of bounds
+        assert_eq!(NtGdiDdDDISharedPrimaryLockNotification(lp), INVALID);
+
+        // Valid whole-primary (all-zero rect) and sub-rect nested locks.
+        write(lp, 12, [0i32, 0, 0, 0]);
+        assert_eq!(NtGdiDdDDISharedPrimaryLockNotification(lp), STATUS_SUCCESS);
+        write(lp, 12, [0i32, 0, rect.width().min(16), rect.height().min(16)]);
+        assert_eq!(NtGdiDdDDISharedPrimaryLockNotification(lp), STATUS_SUCCESS);
+        assert_eq!((lk_raw[0], lk_raw[29]), (0x88, 0x88));
+
+        // SetDisplayMode returns BUSY while a shared primary lock notification is active.
+        let d = make_device(adapter);
+        let bytes = (rect.width() as usize * rect.height() as usize * 4 + 4095) & !4095;
+        let mut pages = vec![0u8; bytes + 4096];
+        let base = pages.as_mut_ptr();
+        let addr = base.add(base.align_offset(4096));
+        let (resource, _, allocation) = make_heap(d, addr, bytes, false, true, &[], &[]);
+        assert_eq!(own_output(d, 0, 2), STATUS_SUCCESS);
+        let mut mode = [d, allocation, 1, 1, 0, 0, 0];
+        assert_eq!(
+            NtGdiDdDDISetDisplayMode(mode.as_mut_ptr().cast()),
+            0xc01e_0102u32 as i32
+        );
+
+        // Unlock both nested locks; SetDisplayMode succeeds once unlocked.
+        write(up, 0, luid);
+        write(up, 8, 0u32);
+        assert_eq!(NtGdiDdDDISharedPrimaryUnLockNotification(up), STATUS_SUCCESS);
+        assert_eq!(
+            NtGdiDdDDISetDisplayMode(mode.as_mut_ptr().cast()),
+            0xc01e_0102u32 as i32
+        );
+        assert_eq!(NtGdiDdDDISharedPrimaryUnLockNotification(up), STATUS_SUCCESS);
+        assert_eq!(NtGdiDdDDISharedPrimaryUnLockNotification(up), INVALID);
+        assert_eq!((ul_raw[0], ul_raw[13]), (0x77, 0x77));
+        assert_eq!(
+            NtGdiDdDDISetDisplayMode(mode.as_mut_ptr().cast()),
+            STATUS_SUCCESS
+        );
+
+        assert_eq!(drop_resource(d, resource), STATUS_SUCCESS);
+        destroy_device(d);
+        close_adapter(adapter);
+    }
+}

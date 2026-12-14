@@ -65,6 +65,8 @@ static int exercise(HMODULE mm, HMODULE module) {
     GET(SendDriverMessage, send_fn);
     GET(DrvSendMessage, send_fn);
     GET(CloseDriver, close_fn);
+    close_fn close_ordinal = (void *)GetProcAddress(mm, MAKEINTRESOURCEA(4));
+    CHECK(close_ordinal);
     GET(DrvClose, close_fn);
     GET(GetDriverModuleHandle, module_fn);
     GET(DrvGetModuleHandle, module_fn);
@@ -131,11 +133,11 @@ static int exercise(HMODULE mm, HMODULE module) {
         CHECK(p_GetDriverModuleHandle(drv) == module && p_DrvGetModuleHandle(drv) == module);
         send_fn send = i & 1 ? p_DrvSendMessage : p_SendDriverMessage;
         CHECK((DWORD_PTR)send(drv, DRV_TEST, (LPARAM)COOKIE, (LPARAM)~COOKIE) == (COOKIE ^ 0x5a));
-        close_fn close = i & 1 ? p_DrvClose : p_CloseDriver;
+        close_fn close = i == 0 ? close_ordinal : (i & 1 ? p_DrvClose : p_CloseDriver);
         CHECK(close(drv, 0, 0) == 1 && !p_GetDriverFlags(drv));
         CHECK(!send(drv, DRV_TEST, (LPARAM)COOKIE, (LPARAM)~COOKIE) && !close(drv, 0, 0));
     }
-    CHECK(counts() == 0x03080803);
+    CHECK(close_ordinal == p_CloseDriver && counts() == 0x03080803);
     return 0;
 }
 

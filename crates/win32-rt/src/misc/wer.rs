@@ -16,6 +16,32 @@ use crate::strings::{from_wide, to_wide_z};
 use crate::types::err::*;
 use crate::types::*;
 
+mod retail;
+pub use retail::*;
+mod wer52;
+mod store58;
+mod param168;
+mod werr187;
+// @exports WerpAddAppCompatData
+pub use werr187::WerpAddAppCompatData;
+// @exports WerpAddSecondaryParameter WerpGetNumSecParams WerpGetSecParamByIndex WerpAddTextToReport
+pub use param168::{WerpAddSecondaryParameter, WerpGetNumSecParams, WerpGetSecParamByIndex, WerpAddTextToReport};
+mod wer110;
+pub use wer110::{WerpGetReportConsent, WerpIsDisabled, WerpGetResponseUrl, WerpArchiveReport};
+// @exports WerpGetReportConsent WerpIsDisabled WerpGetResponseUrl WerpArchiveReport
+pub use store58::*;
+// @exports WerpOpenMachineArchive WerpOpenMachineQueue WerpCloseStore WerpEnumerateStoreStart WerpEnumerateStoreNext
+// @exports WerpLoadReport WerpGetStoreLocation WerpGetStoreType WerpDeleteReport WerpGetTextFromReport
+pub use wer52::*;
+// @exports WerpGetReportFinalConsent WerpGetUploadTime WerpGetResponseId
+// @exports WerpGetBucketId WerpGetWerStringData WerpDestroyWerString
+// @exports WerpReportCancel WerpCancelUpload WerpAddMemoryBlock WerpAddRegisteredDataToReport
+// @exports WerpExtractReportFiles WerpSetReportUploadContextToken
+// @exports WerpGetEventType WerpSetEventName WerpGetReportType WerpGetReportFlags WerpSetReportFlags
+// @exports WerpGetReportInformation WerpSetReportInformation WerpGetReportTime WerpSetReportTime
+// @exports WerpGetNumSigParams WerpGetSigParamByIndex WerpGetUIParamByIndex
+// @exports WerpSetDynamicParameter WerpGetDynamicParameter WerpAddFile WerpGetNumFiles
+// @exports WerpGetFileByIndex WerpGetFilePathByIndex
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[];
 
@@ -165,6 +191,10 @@ struct WerReportDump {
 }
 
 struct WerReport {
+    ext: Box<retail::RetailReportExt>,
+    submission: wer52::Submission,
+    store: store58::StoreReportExt,
+    sec_params: param168::SecParamExt,
     event_type: String,
     report_type: u32,
     local_application: bool,
@@ -192,11 +222,6 @@ static NEXT_REPORT_HANDLE: AtomicUsize = AtomicUsize::new(0x5745_0001);
 fn wer_state() -> &'static Mutex<WerProcessState> {
     static STATE: OnceLock<Mutex<WerProcessState>> = OnceLock::new();
     STATE.get_or_init(|| Mutex::new(WerProcessState::default()))
-}
-
-fn wide_array_to_string(arr: &[u16]) -> String {
-    let end = arr.iter().position(|&c| c == 0).unwrap_or(arr.len());
-    String::from_utf16_lossy(&arr[..end])
 }
 
 /// Extract basename after the last `\` for `WerAdd/RemoveExcludedApplication`.
@@ -482,44 +507,40 @@ pub unsafe extern "win64" fn WerReportCreate(
     pReportInformation: *const WER_REPORT_INFORMATION,
     phReportHandle: *mut HANDLE,
 ) -> HRESULT {
-    if !phReportHandle.is_null() {
-        std::ptr::write_unaligned(phReportHandle, std::ptr::null_mut());
-    }
-    if pwzEventType.is_null() || phReportHandle.is_null() || repType >= WER_REPORT_INVALID {
+    if crate::kernel32::memory::inaccessible(phReportHandle as usize, size_of::<HANDLE>(), true).is_some() {
         return E_INVALIDARG;
     }
-    let event_type = from_wide(pwzEventType);
+    phReportHandle.write_unaligned(std::ptr::null_mut());
+    if pwzEventType.is_null() || repType >= WER_REPORT_INVALID {
+        return E_INVALIDARG;
+    }
+    let Ok(event_type) = crate::kernel32::memory::read_terminated_text(pwzEventType as usize, true, 32768) else {
+        return E_INVALIDARG;
+    };
     if event_type.is_empty() {
         return E_INVALIDARG;
     }
 
-    let (friendly_name, app_name, local_application) = if !pReportInformation.is_null() {
-        let sz = std::ptr::read_unaligned(std::ptr::addr_of!((*pReportInformation).dwSize));
-        if (sz as usize) < std::mem::size_of::<WER_REPORT_INFORMATION>() {
-            return E_INVALIDARG;
-        }
-        let info = std::ptr::read_unaligned(pReportInformation);
-        (
-            wide_array_to_string(&info.wzFriendlyEventName),
-            wide_array_to_string(&info.wzApplicationName),
-            info.hProcess.is_null() || crate::kernel32::process::is_self(info.hProcess),
-        )
-    } else {
-        (String::new(), String::new(), true)
-    };
-
-    let report = WerReport {
+    let mut report = WerReport {
+        ext: Box::new(retail::RetailReportExt::new()),
+        submission: Default::default(),
+        store: Default::default(),
+        sec_params: Default::default(),
         event_type,
         report_type: repType,
-        local_application,
-        friendly_name,
-        app_name,
+        local_application: true,
+        friendly_name: String::new(),
+        app_name: String::new(),
         params: Default::default(),
         files: Vec::new(),
         dumps: Vec::new(),
         ui_options: HashMap::new(),
     };
 
+    if !pReportInformation.is_null() {
+        let hr = retail::update_information(&mut report, pReportInformation);
+        if hr != S_OK { return hr; }
+    }
     let id = NEXT_REPORT_HANDLE.fetch_add(4, Ordering::Relaxed);
     let mut st = wer_state().lock().unwrap_or_else(|e| e.into_inner());
     st.reports.insert(id, report);
@@ -646,16 +667,18 @@ pub unsafe extern "win64" fn WerReportSubmit(
     dwFlags: u32,
     pSubmitResult: *mut u32,
 ) -> HRESULT {
-    if hReportHandle.is_null() || pSubmitResult.is_null() {
+    if hReportHandle.is_null() || crate::kernel32::memory::inaccessible(pSubmitResult as usize, 4, true).is_some() {
         return E_INVALIDARG;
     }
     if consent == 0 || consent >= WER_CONSENT_MAX {
         return E_INVALIDARG;
     }
-    let st = wer_state().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(report) = st.reports.get(&(hReportHandle as usize)) else {
+    let mut st = wer_state().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(report) = st.reports.get_mut(&(hReportHandle as usize)) else {
         return E_INVALIDARG;
     };
+    report.submission.final_consent = consent;
+    let cancelled = report.submission.cancelled || consent == WER_CONSENT_DENIED;
     let set_params = report.params.iter().filter(|p| p.is_some()).count();
     let file_paths: Vec<&str> = report.files.iter().map(|f| f.path.as_str()).collect();
     let dump_summary: Vec<(u32, Option<u32>)> = report
@@ -664,7 +687,7 @@ pub unsafe extern "win64" fn WerReportSubmit(
         .map(|d| (d.dump_type, d.exception_code))
         .collect();
     log::info!(
-        "wer!WerReportSubmit(event={:?}, type={}, app={:?}, friendly={:?}, params={}, files={:?}, dumps={:?}, flags={:#x}) -> WerDisabled",
+        "wer!WerReportSubmit(event={:?}, type={}, app={:?}, friendly={:?}, params={}, files={:?}, dumps={:?}, flags={:#x}, cancelled={cancelled}, memory_blocks={}, exclusions={})",
         report.event_type,
         report.report_type,
         report.app_name,
@@ -672,9 +695,11 @@ pub unsafe extern "win64" fn WerReportSubmit(
         set_params,
         file_paths,
         dump_summary,
-        dwFlags
+        dwFlags,
+        report.submission.memory_blocks.len(),
+        report.submission.excluded_memory_blocks.len()
     );
-    let result = if consent == WER_CONSENT_DENIED {
+    let result = if cancelled {
         WER_REPORT_CANCELLED
     } else {
         WER_DISABLED
@@ -682,7 +707,7 @@ pub unsafe extern "win64" fn WerReportSubmit(
     // Honor the explicit synchronous local WER_SUBMIT_HONOR_RECOVERY
     // request only. Sending a report or launching an external WER client
     // remains disabled. Drop the lock before a reentrant guest callback.
-    let recover = dwFlags & (1 | 0x20 | 0x400) == 1
+    let recover = !cancelled && dwFlags & (1 | 0x20 | 0x400) == 1
         && consent == WER_CONSENT_APPROVED
         && report.local_application
         && matches!(report.report_type, WER_REPORT_APPLICATION_CRASH | WER_REPORT_APPLICATION_HANG);
@@ -701,7 +726,9 @@ pub unsafe extern "win64" fn WerReportCloseHandle(hReportHandle: HANDLE) -> HRES
         return E_INVALIDARG;
     }
     let mut st = wer_state().lock().unwrap_or_else(|e| e.into_inner());
-    if st.reports.remove(&(hReportHandle as usize)).is_some() {
+    let removed = st.reports.remove(&(hReportHandle as usize));
+    drop(st); // Report destruction can close a duplicated token.
+    if removed.is_some() {
         S_OK
     } else {
         E_INVALIDARG

@@ -256,6 +256,7 @@ thread_local! {
     // reentrantly by its window procedure.
     static CURRENT: Cell<Option<PointerInfo>> = const { Cell::new(None) };
     static THREAD_ENABLED: Cell<bool> = const { Cell::new(false) };
+    static AUTO_PROMOTE: Cell<bool> = const { Cell::new(false) };
 }
 
 pub unsafe extern "win64" fn EnableMouseInPointer(enable: BOOL) -> BOOL {
@@ -274,8 +275,23 @@ pub(crate) fn enable_mouse_in_pointer_for_thread() -> BOOL {
     TRUE
 }
 
+pub(crate) fn auto_promote_mouse_in_pointer(promote: u32) -> BOOL {
+    AUTO_PROMOTE.with(|v| v.set(promote != 0));
+    TRUE
+}
+
+pub(crate) fn promote_mouse_in_pointer() -> BOOL {
+    if !enabled() {
+        return fail(err::ERROR_NOT_SUPPORTED);
+    }
+    AUTO_PROMOTE.with(|v| v.set(true));
+    TRUE
+}
+
 fn enabled() -> bool {
-    POLICY.load(Ordering::Acquire) == ENABLED || THREAD_ENABLED.with(Cell::get)
+    POLICY.load(Ordering::Acquire) == ENABLED
+        || THREAD_ENABLED.with(Cell::get)
+        || AUTO_PROMOTE.with(Cell::get)
 }
 
 pub unsafe extern "win64" fn IsMouseInPointerEnabled() -> BOOL {

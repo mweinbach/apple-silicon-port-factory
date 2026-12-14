@@ -16,7 +16,7 @@ use std::sync::Arc;
 
 mod request;
 pub(crate) use request::send_ime_request;
-mod install;
+pub(super) mod install;
 pub use install::{ImmInstallIMEA, ImmInstallIMEW};
 mod hotkey;
 pub use hotkey::ImmSimulateHotKey;
@@ -82,10 +82,11 @@ const REQUIRED: [(Api, &str); 16] = [
     (Api::Menu, "ImeGetImeMenuItems"),
 ];
 
-struct Provider {
+pub(super) struct Provider {
     module: usize,
     entry: [usize; REQUIRED.len()],
     info: [u32; 7], // IMEINFO, all DWORDs
+    ui_class: [u16; 16],
 }
 
 fn callable() -> bool {
@@ -93,6 +94,16 @@ fn callable() -> bool {
 }
 
 impl Provider {
+    pub(super) fn module(&self) -> usize { self.module }
+    pub(super) fn info(&self) -> [u32; 7] { self.info }
+    pub(super) fn ui_class(&self) -> [u16; 16] { self.ui_class }
+    pub(super) fn dpi_entries(&self) -> [usize; 16] {
+        use Api::*;
+        [Inquire, Conversion, Register, Unregister, Styles, Enum, Configure, Destroy,
+            Escape, ProcessKey, Select, Active, ToAscii, Notify, Composition, Menu]
+            .map(|api| self.entry[api as usize])
+    }
+
     fn wide(&self) -> bool {
         self.info[1] & IME_PROP_UNICODE != 0
     }
@@ -139,6 +150,7 @@ impl Provider {
             module,
             entry: [0; REQUIRED.len()],
             info: [0; 7],
+            ui_class: [0; 16],
         };
         for (api, name) in REQUIRED {
             let address = loader.get_proc_address(module, ProcName::Name(name))?;
@@ -172,11 +184,24 @@ impl Provider {
             return None;
         }
         ime.info = info;
+        if ime.wide() {
+            ime.ui_class.copy_from_slice(&class[..16]);
+        } else {
+            let bytes = std::slice::from_raw_parts(class.as_ptr().cast::<u8>(), std::mem::size_of_val(&class));
+            let Some(text) = decode_fixed(bytes, false) else {
+                ime.call(Api::Destroy, [0; 6]);
+                return None;
+            };
+            for (unit, ch) in ime.ui_class.iter_mut().zip(text.encode_utf16()) {
+                *unit = ch;
+            }
+        }
+        ime.ui_class[15] = 0;
         Some(ime)
     }
 }
 
-fn provider_path(value: &str) -> Option<String> {
+pub(super) fn provider_path(value: &str) -> Option<String> {
     // Restrict the DLL name before the load, including paths that would
     // otherwise resolve through a search directory, UNC or a device name.
     let dir = crate::kernel32::sysinfo::SYSTEM_DIR;
@@ -237,6 +262,12 @@ fn key(hkl: usize) -> Option<usize> {
         return None;
     }
     Some(value as usize)
+}
+
+pub(super) fn loaded_provider(hkl: usize) -> Option<(usize, Arc<Provider>)> {
+    let hkl = key(hkl)?;
+    let provider = crate::thread::defer_lock(providers()).live.get(&hkl)?.clone();
+    crate::try_loader()?.is_module_live(provider.module).then_some((hkl, provider))
 }
 
 unsafe fn acquire(hkl: usize) -> Option<Arc<Provider>> {
@@ -317,6 +348,7 @@ pub unsafe extern "win64" fn ImmFreeLayout(hkl: usize) -> BOOL {
         cache.live.remove(&hkl).unwrap()
     };
     let destroyed = provider.call(Api::Destroy, [0; 6]) as BOOL;
+    super::client115::on_layout_unloaded(hkl);
     selection::forget(hkl);
     let released = crate::try_loader().is_some_and(|loader| loader.free_library(provider.module));
     crate::thread::defer_lock(providers()).changing.remove(&hkl);
@@ -396,3 +428,10 @@ fn encode_fixed(out: &mut [u8], wide: bool, text: &str) -> usize {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+impl Provider {
+    pub(super) fn for_test(module: usize, entry: [usize; 16], info: [u32; 7], ui_class: [u16; 16]) -> Self {
+        Self { module, entry, info, ui_class }
+    }
+}

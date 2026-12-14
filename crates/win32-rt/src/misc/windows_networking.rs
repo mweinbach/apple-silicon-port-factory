@@ -12,8 +12,12 @@ use crate::types::*;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-pub static EXTRA_EXPORTS: &[crate::Export] = &[];
-pub static ORDINALS: &[(u16, &str)] = &[];
+mod retail;
+pub static EXTRA_EXPORTS: &[crate::Export] = &[crate::Export {
+    name: "#1",
+    ptr: crate::Ptr(retail::make_stream_socket_with_socket_handle as *const ()),
+}];
+pub static ORDINALS: &[(u16, &str)] = &[(1, "#1")];
 
 static SOCKET_MEDIA_STREAMING_MODE: AtomicBool = AtomicBool::new(false);
 

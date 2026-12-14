@@ -59,27 +59,14 @@ pub unsafe extern "win64" fn IsImmersiveProcess(process: HANDLE) -> BOOL {
 }
 
 pub unsafe extern "win64" fn LoadLocalFonts() {
-    // The local font collection is already available to GDI. Materialize
-    // the built-in UI and fixed-pitch faces through its normal font path.
-    let saved = crate::teb::last_error();
-    let dc = gdi::CreateCompatibleDC(0);
-    if dc == 0 {
-        return;
-    }
-    let mut metrics = std::mem::MaybeUninit::<gdi::TEXTMETRICW>::uninit();
-    let mut ok = true;
-    for index in [13, 16, 17] {
-        let old = gdi::SelectObject(dc, gdi::GetStockObject(index));
-        if old == 0 || gdi::GetTextMetricsW(dc, metrics.as_mut_ptr()) == FALSE {
-            ok = false;
-            break;
-        }
-        gdi::SelectObject(dc, old);
-    }
-    gdi::DeleteDC(dc);
-    if ok {
-        set_error(saved);
-    }
+    crate::misc::win32u::NtUserLW_LoadFonts(FALSE);
+}
+
+// USER32 26100.863 RVA 0x680e0: refresh the per-user font collection,
+// then tail-call EnableEUDC regardless of the refresh result.
+pub unsafe extern "win64" fn LoadRemoteFonts() -> BOOL {
+    crate::misc::win32u::NtUserLW_LoadFonts(TRUE);
+    gdi::EnableEUDC(TRUE)
 }
 
 static GHOSTING_DISABLED: AtomicBool = AtomicBool::new(false);

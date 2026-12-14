@@ -213,24 +213,13 @@ impl Config {
     }
 }
 
-unsafe fn query_image(
-    module: HMODULE,
-    flags: u32,
-    info: *mut u8,
-    capacity: u32,
-    size: *mut u32,
-) -> Result<(), u32> {
-    let ordinary = || Config::ordinary().write(0, flags, info, capacity, size);
-    let Some(image) = ResourceImage::open_optional(module).map_err(|_| BAD_FORMAT)? else {
-        // Modules with no resource directory have no RC Config.
-        return ordinary();
-    };
+unsafe fn rc_config(image: &ResourceImage) -> Result<(usize, Config), u32> {
     let ty = ResourceKey::Name("MUI".encode_utf16().collect());
     let entry = match image.find_resource(&ty, &ResourceKey::Id(1), 0) {
         Ok(entry) => entry,
         Err(status) => match crate::ntdll::ntstatus_to_win32(status as u32) {
             err::ERROR_RESOURCE_TYPE_NOT_FOUND | err::ERROR_RESOURCE_NAME_NOT_FOUND | 1815 => {
-                return ordinary()
+                return Ok((0, Config::ordinary()))
             }
             _ => return Err(BAD_FORMAT),
         },
@@ -241,7 +230,49 @@ unsafe fn query_image(
     if !crate::crash::safe_read(base as u64, header) {
         return Err(BAD_FORMAT);
     }
-    Config::parse(header, len)?.write(base, flags, info, capacity, size)
+    Ok((base, Config::parse(header, len)?))
+}
+
+unsafe fn query_image(
+    module: HMODULE,
+    flags: u32,
+    info: *mut u8,
+    capacity: u32,
+    size: *mut u32,
+) -> Result<(), u32> {
+    let Some(image) = ResourceImage::open_optional(module).map_err(|_| BAD_FORMAT)? else {
+        return Config::ordinary().write(0, flags, info, capacity, size);
+    };
+    let (base, config) = rc_config(&image)?;
+    config.write(base, flags, info, capacity, size)
+}
+
+pub(crate) use paths::alternate_path;
+
+pub(crate) unsafe fn matching_satellite(
+    source: &ResourceImage,
+    satellite: &ResourceImage,
+    language: &str,
+) -> bool {
+    let (Ok((_, main)), Ok((base, alt))) = (rc_config(source), rc_config(satellite)) else {
+        return false;
+    };
+    if main.kind != FILE_MAIN || alt.kind != FILE_MUI || main.checksum != alt.checksum {
+        return false;
+    }
+    let field = alt.language;
+    if field.start == 0 || !(2..=170).contains(&field.len) || field.len % 2 != 0 {
+        return false;
+    }
+    let mut raw = [0u8; 170];
+    if !crate::crash::safe_read((base + field.start) as u64, &mut raw[..field.len]) {
+        return false;
+    }
+    let units: Vec<_> = raw[..field.len].chunks_exact(2)
+        .map(|p| u16::from_le_bytes([p[0], p[1]])).collect();
+    units.strip_suffix(&[0]).is_some_and(|name| {
+        String::from_utf16(name).is_ok_and(|s| s.eq_ignore_ascii_case(language))
+    })
 }
 
 unsafe fn query(flags: u32, path: LPCWSTR, info: *mut u8, size: *mut u32) -> Result<(), u32> {

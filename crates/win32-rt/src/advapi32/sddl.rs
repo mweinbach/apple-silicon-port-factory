@@ -143,38 +143,54 @@ fn mask_text(mask: u32, label: bool) -> String {
     }
 }
 
-fn sid_bytes(text: &str) -> Result<Vec<u8>, u32> {
+// [MS-DTYP] 2.4.2.4 and 2.5.1.1. Resolve aliases only in SID fields:
+// the same letters have different meanings in ACE rights and flags.
+const DOMAIN_RIDS: &[(&str, u32)] = &[
+    ("LA", 500),
+    ("LG", 501),
+    ("DA", 512),
+    ("DU", 513),
+    ("DG", 514),
+    ("DC", 515),
+    ("DD", 516),
+    ("CA", 517),
+    ("PA", 520),
+    ("CN", 522),
+    ("AP", 525),
+    ("KA", 526),
+    ("RS", 553),
+];
+const ROOT_RIDS: &[(&str, u32)] = &[("RO", 498), ("SA", 518), ("EA", 519), ("EK", 527)];
+
+#[derive(Default)]
+struct Domains {
+    domain: Option<Vec<u8>>,
+    root: Option<Vec<u8>>,
+}
+
+fn sid_bytes(text: &str, domains: &Domains) -> Result<Vec<u8>, u32> {
     let text = text.trim_matches(' ');
     if let Some(sid) = sid::string_sid(text) {
         return Ok(sid);
     }
-    // A domain-relative alias needs an explicit guest domain. Never synthesize
-    // S-1-5-21-0-0-0 as its domain authority.
-    if matches!(
-        text,
-        "LA" | "LG"
-            | "DA"
-            | "DU"
-            | "DG"
-            | "DC"
-            | "DD"
-            | "CA"
-            | "SA"
-            | "EA"
-            | "PA"
-            | "RS"
-            | "RO"
-            | "CN"
-            | "AP"
-            | "KA"
-            | "EK"
-    ) {
-        return Err(ERROR_NONE_MAPPED);
+    for (aliases, base) in [(DOMAIN_RIDS, &domains.domain), (ROOT_RIDS, &domains.root)] {
+        if let Some(&(_, rid)) = aliases
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(text))
+        {
+            let mut sid = base.clone().ok_or(ERROR_NONE_MAPPED)?;
+            if sid[1] == 15 {
+                return Err(ERROR_INVALID_SID);
+            }
+            sid[1] += 1;
+            sid.extend_from_slice(&rid.to_le_bytes());
+            return Ok(sid);
+        }
     }
     Err(ERROR_INVALID_SID)
 }
 
-fn sid_text(s: &[u8]) -> Result<String, u32> {
+fn sid_text(s: &[u8], root: Option<&[u8]>) -> Result<String, u32> {
     static ALIASES: LazyLock<Vec<(&'static str, Vec<u8>)>> = LazyLock::new(|| {
         sid::ALIASES
             .iter()
@@ -191,6 +207,14 @@ fn sid_text(s: &[u8]) -> Result<String, u32> {
     }
     if let Some((name, _)) = ALIASES.iter().find(|(_, bytes)| bytes.as_slice() == s) {
         return Ok((*name).to_string());
+    }
+    if let Some(base) = root {
+        if s.len() == base.len() + 4 && s[2..base.len()] == base[2..] {
+            let rid = u32::from_le_bytes(s[base.len()..].try_into().unwrap());
+            if let Some(&(alias, _)) = ROOT_RIDS.iter().find(|(_, value)| *value == rid) {
+                return Ok(alias.to_owned());
+            }
+        }
     }
     let authority = u32::from_be_bytes(s[4..8].try_into().unwrap());
     let mut text = format!("S-1-{authority}");
@@ -218,7 +242,7 @@ fn object_guid(text: &str) -> Result<Option<[u8; 16]>, u32> {
     }
 }
 
-fn parse_ace(item: &str) -> Result<ParsedAce, u32> {
+fn parse_ace(item: &str, domains: &Domains) -> Result<ParsedAce, u32> {
     let mut fields = item.split(';').map(|s| s.trim_start_matches(' '));
     let mut take = || fields.next().ok_or(ERROR_INVALID_ACL);
     let token = take()?;
@@ -243,7 +267,7 @@ fn parse_ace(item: &str) -> Result<ParsedAce, u32> {
     let mask = rights(take()?)?;
     let object = object_guid(take()?)?;
     let inherited = object_guid(take()?)?;
-    let sid = sid_bytes(take()?).map_err(|e| {
+    let sid = sid_bytes(take()?, domains).map_err(|e| {
         if e == ERROR_INVALID_SID {
             ERROR_INVALID_ACL
         } else {
@@ -286,7 +310,7 @@ fn parse_ace(item: &str) -> Result<ParsedAce, u32> {
     })
 }
 
-fn parse_acl(mut section: &str, sacl: bool) -> Result<(u16, Vec<u8>), u32> {
+fn parse_acl(mut section: &str, sacl: bool, domains: &Domains) -> Result<(u16, Vec<u8>), u32> {
     let mut flags = if sacl {
         SE_SACL_PRESENT
     } else {
@@ -312,7 +336,7 @@ fn parse_acl(mut section: &str, sacl: bool) -> Result<(u16, Vec<u8>), u32> {
         if item.contains('(') {
             return Err(ERROR_NOT_SUPPORTED);
         }
-        let entry = parse_ace(item)?;
+        let entry = parse_ace(item, domains)?;
         size += entry
             .raw_body
             .as_ref()
@@ -329,7 +353,11 @@ fn parse_acl(mut section: &str, sacl: bool) -> Result<(u16, Vec<u8>), u32> {
     ))
 }
 
-pub(super) fn parse_sddl(mut text: &str) -> Result<Vec<u8>, u32> {
+pub(super) fn parse_sddl(text: &str) -> Result<Vec<u8>, u32> {
+    parse_with_domains(text, &Domains::default())
+}
+
+fn parse_with_domains(mut text: &str, domains: &Domains) -> Result<Vec<u8>, u32> {
     if !text.is_ascii() {
         return Err(ERROR_INVALID_PARAMETER);
     }
@@ -361,9 +389,9 @@ pub(super) fn parse_sddl(mut text: &str) -> Result<Vec<u8>, u32> {
         let section = body[..end].trim_matches(' ');
         text = &body[end..];
         if index < 2 {
-            parts[index] = sid_bytes(section)?;
+            parts[index] = sid_bytes(section, domains)?;
         } else {
-            let (control, acl) = parse_acl(section, index == 2)?;
+            let (control, acl) = parse_acl(section, index == 2, domains)?;
             flags |= control;
             parts[index] = acl;
         }
@@ -376,7 +404,7 @@ fn guid_text(guid: &[u8; 16]) -> String {
     text[1..text.len() - 1].to_ascii_lowercase()
 }
 
-fn append_ace(out: &mut String, entry: &ParsedAce) -> Result<(), u32> {
+fn append_ace(out: &mut String, entry: &ParsedAce, root: Option<&[u8]>) -> Result<(), u32> {
     let kind = entry.ace_type;
     let &(token, _) = TYPES
         .iter()
@@ -414,12 +442,17 @@ fn append_ace(out: &mut String, entry: &ParsedAce) -> Result<(), u32> {
         }
     }
     let mask = mask_text(mask, kind == LABEL);
-    let sid = sid_text(sid)?;
+    let sid = sid_text(sid, root)?;
     let _ = write!(out, ";{mask};{object};{inherited};{sid})");
     Ok(())
 }
 
-fn format_sddl(control: u16, parts: &[Vec<u8>; 4], info: u32) -> Result<String, u32> {
+fn format_sddl(
+    control: u16,
+    parts: &[Vec<u8>; 4],
+    info: u32,
+    root: Option<&[u8]>,
+) -> Result<String, u32> {
     // Owner, primary group, DACL, SACL, mandatory label. No synthesized
     // resource claims, central policy or access-filter entries.
     if info & !0x1f != 0 {
@@ -429,7 +462,7 @@ fn format_sddl(control: u16, parts: &[Vec<u8>; 4], info: u32) -> Result<String, 
     for (index, key) in [(0, "O:"), (1, "G:")] {
         if info & (1 << index) != 0 && !parts[index].is_empty() {
             out.push_str(key);
-            out.push_str(&sid_text(&parts[index])?);
+            out.push_str(&sid_text(&parts[index], root)?);
         }
     }
     for (sacl, index, bit, key, present) in [
@@ -460,7 +493,7 @@ fn format_sddl(control: u16, parts: &[Vec<u8>; 4], info: u32) -> Result<String, 
         }
         for entry in &aces {
             if !label_only || entry.ace_type == LABEL {
-                append_ace(&mut out, entry)?;
+                append_ace(&mut out, entry, root)?;
             }
         }
     }
@@ -520,6 +553,7 @@ unsafe fn encode(
     output: *mut *mut u8,
     len: *mut u32,
     wide: bool,
+    root: Option<&[u8]>,
 ) -> BOOL {
     if sd.is_null() || !slots(output, len) {
         return err(ERROR_INVALID_PARAMETER, FALSE);
@@ -530,7 +564,7 @@ unsafe fn encode(
     let Some((flags, parts)) = descriptor::read_parts(sd.cast()) else {
         return err(ERROR_INVALID_SECURITY_DESCR, FALSE);
     };
-    let text = match format_sddl(flags, &parts, info) {
+    let text = match format_sddl(flags, &parts, info, root) {
         Ok(text) => text,
         Err(e) => return err(e, FALSE),
     };
@@ -574,7 +608,7 @@ pub unsafe extern "win64" fn ConvertSecurityDescriptorToStringSecurityDescriptor
     output: *mut LPSTR,
     len: *mut u32,
 ) -> BOOL {
-    encode(sd, revision, info, output, len, false)
+    encode(sd, revision, info, output, len, false, None)
 }
 
 pub unsafe extern "win64" fn ConvertSecurityDescriptorToStringSecurityDescriptorW(
@@ -584,7 +618,119 @@ pub unsafe extern "win64" fn ConvertSecurityDescriptorToStringSecurityDescriptor
     output: *mut LPWSTR,
     len: *mut u32,
 ) -> BOOL {
-    encode(sd, revision, info, output.cast(), len, true)
+    encode(sd, revision, info, output.cast(), len, true, None)
+}
+
+// x64 sechost 10.0.26100.863: DomainA/W require a valid domain SID
+// followed by an optional forest root SID. RootDomainW has just one SID.
+// Never substitute a host domain or construct an authority for missing SIDs.
+unsafe fn decode_scoped(
+    domain: Option<*const u8>,
+    root: *const u8,
+    text: *const u8,
+    wide: bool,
+    revision: u32,
+    output: *mut *mut c_void,
+    size: *mut u32,
+) -> BOOL {
+    if text.is_null() || !slots(output.cast(), size) {
+        return err(ERROR_INVALID_PARAMETER, FALSE);
+    }
+    let Ok(domain) = domain.map(super::access::read_sid).transpose() else {
+        return err(ERROR_INVALID_PARAMETER, FALSE);
+    };
+    let Ok(root) = (!root.is_null())
+        .then(|| super::access::read_sid(root))
+        .transpose()
+    else {
+        return err(ERROR_INVALID_PARAMETER, FALSE);
+    };
+    if revision != 1 {
+        return err(ERROR_UNKNOWN_REVISION, FALSE);
+    }
+    let input = crate::kernel32::memory::read_terminated_text(text as usize, wide, 65536);
+    match input.and_then(|text| parse_with_domains(&text, &Domains { domain, root })) {
+        Ok(bytes) => {
+            let result = publish(&bytes, bytes.len(), output.cast(), size);
+            if result != FALSE {
+                crate::teb::set_last_error(0);
+            }
+            result
+        }
+        Err(code) => err(code, FALSE),
+    }
+}
+
+pub unsafe extern "win64" fn ConvertStringSDToSDDomainA(
+    domain: *const u8,
+    root: *const u8,
+    text: LPCSTR,
+    revision: u32,
+    output: *mut *mut c_void,
+    size: *mut u32,
+) -> BOOL {
+    decode_scoped(Some(domain), root, text, false, revision, output, size)
+}
+
+pub unsafe extern "win64" fn ConvertStringSDToSDDomainW(
+    domain: *const u8,
+    root: *const u8,
+    text: LPCWSTR,
+    revision: u32,
+    output: *mut *mut c_void,
+    size: *mut u32,
+) -> BOOL {
+    decode_scoped(
+        Some(domain),
+        root,
+        text.cast(),
+        true,
+        revision,
+        output,
+        size,
+    )
+}
+
+pub unsafe extern "win64" fn ConvertStringSDToSDRootDomainW(
+    root: *const u8,
+    text: LPCWSTR,
+    revision: u32,
+    output: *mut *mut c_void,
+    size: *mut u32,
+) -> BOOL {
+    decode_scoped(None, root, text.cast(), true, revision, output, size)
+}
+
+pub unsafe extern "win64" fn ConvertSDToStringSDRootDomainW(
+    root: *const u8,
+    sd: *const c_void,
+    revision: u32,
+    info: u32,
+    output: *mut LPWSTR,
+    len: *mut u32,
+) -> BOOL {
+    if info == 0 {
+        return err(ERROR_INVALID_PARAMETER, FALSE);
+    }
+    let Ok(root) = (!root.is_null())
+        .then(|| super::access::read_sid(root))
+        .transpose()
+    else {
+        return err(ERROR_INVALID_PARAMETER, FALSE);
+    };
+    let result = encode(
+        sd,
+        revision,
+        info,
+        output.cast(),
+        len,
+        true,
+        root.as_deref(),
+    );
+    if result != FALSE {
+        crate::teb::set_last_error(0);
+    }
+    result
 }
 
 #[cfg(test)]
@@ -593,6 +739,29 @@ mod tests {
     use crate::kernel32::memory::LocalFree;
     use crate::teb::last_error;
     use std::ptr::{null, null_mut};
+
+    #[test]
+    fn scoped_aliases_use_distinct_authorities_without_changing_ordinary_sddl() {
+        let domain = sid::string_sid("S-1-5-21-11-22-33").unwrap();
+        let root = sid::string_sid("S-1-5-21-11-22-44").unwrap();
+        let scopes = Domains {
+            domain: Some(domain.clone()),
+            root: Some(root.clone()),
+        };
+        let bytes = parse_with_domains("O:DAG:EAD:(A;;GA;;;SA)", &scopes).unwrap();
+        let (control, parts) = descriptor::read_parts(bytes.as_ptr()).unwrap();
+        assert_eq!(parts[0], sid::string_sid("S-1-5-21-11-22-33-512").unwrap());
+        assert_eq!(parts[1], sid::string_sid("S-1-5-21-11-22-44-519").unwrap());
+        assert_eq!(
+            format_sddl(control, &parts, 6, Some(&root)).unwrap(),
+            "G:EAD:(A;;GA;;;SA)"
+        );
+        assert_eq!(
+            format_sddl(control, &parts, 2, Some(&domain)).unwrap(),
+            "G:S-1-5-21-11-22-44-519"
+        );
+        assert_eq!(parse_sddl("O:DA"), Err(ERROR_NONE_MAPPED));
+    }
 
     #[test]
     fn conversion_signatures_are_registered() {
@@ -639,7 +808,7 @@ mod tests {
     fn roundtrip(text: &str, info: u32) -> String {
         let bytes = parse_sddl(text).unwrap();
         let (control, parts) = descriptor::read_parts(bytes.as_ptr()).unwrap();
-        format_sddl(control, &parts, info).unwrap()
+        format_sddl(control, &parts, info, None).unwrap()
     }
 
     #[test]
