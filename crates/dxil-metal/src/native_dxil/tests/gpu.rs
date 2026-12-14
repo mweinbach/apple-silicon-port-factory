@@ -16,6 +16,7 @@ mod guarded_floors;
 mod threaded_joins;
 mod compute_root_rows;
 mod convergence;
+mod draw;
 mod gather;
 mod images;
 mod numeric;

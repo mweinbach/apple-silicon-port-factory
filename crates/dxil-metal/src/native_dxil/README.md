@@ -414,6 +414,34 @@ cargo test --locked -p dxil-metal --lib --target aarch64-apple-darwin \
   -- structured_words --ignored --test-threads=1
 ```
 
+### Static constant rows and half conversion
+
+`experimental-table-rows` checks the last requested word of a fixed
+table CBV row once. A row that uses only Y and W still needs 16 bytes
+for the fast path. A shorter view can supply Y alone. The
+[fallback](emit/partial_record.metal) checks each live word and returns
+zero for a missing word or a null binding. This pass works in compute
+and ordinary graphics stages, independently of structured SRV grouping.
+
+`experimental-draw-half-carry` and `experimental-half-carry` select
+the same widening operation for graphics and compute respectively.
+The [fragment test](fixtures/draw_half.hlsl) exposes the bits of both
+results as integers. Each pixel receives a different low half and its
+complement in the high half. The test compares all 65,536 pairs with a
+CPU oracle, including the sign and signaling bit of each NaN.
+
+Run the [math proofs](../../../../docs/design/NATIVE_COMPUTE_PASSES.md)
+and check the emitted code on a physical Metal 4 device. Repeat the
+device checks with Metal API and shader validation enabled.
+
+```sh
+cargo test --locked -p dxil-metal --lib --target aarch64-apple-darwin \
+  -- --ignored dispatch_cbv_spans half_widen_preserves_every_encoding \
+  draw_half_carry_preserves_every_encoding --test-threads=1
+```
+
+### Static runs and cube terms
+
 Two independent compute experiments share checks at different points in
 the shader. Both are disabled by default.
 
