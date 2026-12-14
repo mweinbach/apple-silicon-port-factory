@@ -186,9 +186,10 @@ impl<'a> Predicates<'a> {
                 }
             }
         }
+        let mut visited = vec![false; defs.len()];
         let mut needed = vec![false; defs.len()];
         while let Some(v) = pending.pop() {
-            if std::mem::replace(&mut needed[v], true) {
+            if std::mem::replace(&mut visited[v], true) {
                 continue;
             }
             if let Some((_, i)) = defs[v] {
@@ -198,10 +199,14 @@ impl<'a> Predicates<'a> {
                     i.op,
                     Op::Phi(_)
                         | Op::Cast(1 | 2)
-                        | Op::Compare { .. }
+                        | Op::Compare {
+                            predicate: 32..=37,
+                            ..
+                        }
                         | Op::Binary { code: 10..=12, .. }
                         | Op::Select
                 ) {
+                    needed[v] = true;
                     pending.extend_from_slice(&i.args);
                 }
             }
@@ -290,6 +295,57 @@ fn targets(g: &Graph<'_>, b: usize, known: &[Option<bool>]) -> Vec<usize> {
             next
         }
         exit => exit.targets(),
+    }
+}
+
+/// A negative filter for repeated single-phi searches on the same SSA graph.
+/// Colliding result IDs only cause extra scans. No bit proves a use, permits
+/// a store or substitutes for the per-edge `missing` check.
+#[derive(Clone, Copy, Default)]
+pub(super) struct PhiUses {
+    ordinary: u64,
+    copies: u64,
+}
+
+impl PhiUses {
+    fn bit(id: Id) -> u64 {
+        1 << (id % 64)
+    }
+
+    pub(super) fn collect(ir: &Shader, order: &[usize]) -> Vec<Self> {
+        let mut uses = vec![Self::default(); ir.blocks.len()];
+        let mut sources = vec![0; ir.values.len()];
+        // Like follow, visit ordinary uses in dominance order. Start a new
+        // lifetime at every phi. Ignore reachability and take both select arms.
+        for &b in order {
+            let block = &ir.blocks[b];
+            for i in &block.code {
+                if matches!(i.op, Op::Phi(_)) {
+                    let id = i.result.unwrap();
+                    sources[id] = Self::bit(id);
+                } else {
+                    let mask = i.args.iter().fold(0, |m, &v| m | sources[v]);
+                    uses[b].ordinary |= mask;
+                    if mask != 0 && transports(i) {
+                        sources[i.result.unwrap()] = mask;
+                    }
+                }
+            }
+            if let Some(id) = block.exit.operand() {
+                uses[b].ordinary |= sources[id];
+            }
+        }
+        // A back-edge input may be defined after the phi. Copy uses are
+        // independent of whether the destination is live in this lifetime.
+        for &b in order {
+            for i in &ir.blocks[b].code {
+                let Op::Phi(_) = i.op else { break };
+                for &v in &i.args {
+                    uses[b].copies |= sources[v];
+                }
+            }
+        }
+        uses
     }
 }
 
@@ -417,9 +473,10 @@ impl Flow {
         let ir = g.ir;
         let mut missing = vec![false; ir.values.len()];
         missing[id] = true;
+        let bit = PhiUses::bit(id);
         let mut read = false;
         for &b in &g.order {
-            if !self.live[b] {
+            if !self.live[b] || g.uses[b].ordinary & bit == 0 {
                 continue;
             }
             let block = &ir.blocks[b];
@@ -465,6 +522,9 @@ impl Flow {
             }
         }
         for &b in &g.order {
+            if g.uses[b].copies & bit == 0 {
+                continue;
+            }
             for i in &ir.blocks[b].code {
                 let Op::Phi(pred) = &i.op else { break };
                 for (&p, &v) in pred.iter().zip(&i.args) {
@@ -480,7 +540,7 @@ impl Flow {
 }
 
 #[test]
-fn predicate_slice_preserves_every_observable_fact() {
+fn sliced_and_dense_phi_searches_agree() {
     use crate::{
         bitcode, dxbc,
         native_dxil::{decode, stream},
@@ -495,12 +555,18 @@ fn predicate_slice_preserves_every_observable_fact() {
     ];
     let mut saw_store = false;
     let mut saw_back_edge = false;
+    let mut followed = 0;
+    let mut copies = 0;
     for bytes in fixtures {
         let c = dxbc::Container::parse(bytes).unwrap();
         let bits = bitcode::dxil_part_bitcode(c.part(dxbc::FOURCC_DXIL).unwrap()).unwrap();
         let ir = decode::import(&stream::module(bits).unwrap(), &c, c.program().unwrap()).unwrap();
         let sliced = Graph::new(&ir).unwrap();
         let mut dense = Graph::new(&ir).unwrap();
+        dense.uses.fill(PhiUses {
+            ordinary: u64::MAX,
+            copies: u64::MAX,
+        });
         // The original algorithm visited every result, in block order.
         // Collect consumers independently of which definitions survived.
         let mut consumers: Vec<_> = dense.stores.values().map(|g| g.flag).collect();
@@ -526,10 +592,29 @@ fn predicate_slice_preserves_every_observable_fact() {
                 for &id in &consumers {
                     assert_eq!(a.known[id], b.known[id], "{from} -> {to}, v{id}");
                 }
+                for i in &ir.blocks[to].code {
+                    let Op::Phi(_) = i.op else { break };
+                    let id = i.result.unwrap();
+                    let follow = |flow: &Flow, graph: &Graph<'_>| {
+                        let mut pending = vec![];
+                        let mut proof = Proof::default();
+                        let result = flow.follow(graph, id, &mut pending, &mut proof);
+                        let stores: Vec<_> = proof
+                            .stores
+                            .iter()
+                            .map(|(&p, g)| (p, g.flag, g.nonzero))
+                            .collect();
+                        (result, pending, stores)
+                    };
+                    let expected = follow(&a, &dense);
+                    followed += 1;
+                    copies += expected.1.len();
+                    assert_eq!(follow(&b, &sliced), expected, "{from} -> {to}, v{id}");
+                }
             }
         }
     }
-    assert!(saw_store && saw_back_edge);
+    assert!(saw_store && saw_back_edge && followed > 0 && copies > 0);
 }
 
 #[test]

@@ -62,6 +62,7 @@ struct Graph<'a> {
     bounds: Vec<Bounds>,
     stores: BTreeMap<Id, shared::Guard>,
     predicates: edge::Predicates<'a>,
+    uses: Vec<edge::PhiUses>,
 }
 
 impl<'a> Graph<'a> {
@@ -79,6 +80,7 @@ impl<'a> Graph<'a> {
         let parents = cfg::dominators(&order, &pred);
         let stores = shared::guards(ir, &defs, &pred).unwrap_or_default();
         let predicates = edge::Predicates::new(ir, &defs, &stores);
+        let uses = edge::PhiUses::collect(ir, &order);
         let mut position = vec![usize::MAX; ir.blocks.len()];
         let mut children = vec![vec![]; ir.blocks.len()];
         for (n, &b) in order.iter().enumerate() {
@@ -97,6 +99,7 @@ impl<'a> Graph<'a> {
             bounds: Bounds::analyze(ir),
             stores,
             predicates,
+            uses,
         })
     }
 }
