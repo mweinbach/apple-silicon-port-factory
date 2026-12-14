@@ -62,6 +62,45 @@ fn check_full_two_and_three_word_prefixes_once() {
 }
 
 #[test]
+fn standalone_rows_cover_sparse_words_without_a_structured_pass() {
+    let rs = layout();
+    let opts = CompileOptions::default();
+    let req = CompileRequest::new(CODE, Some(&rs), &opts);
+    let base = Passes {
+        narrow_reads: true,
+        ..Passes::NONE
+    };
+    let control = inspect(&req, base).unwrap();
+    let mut trial = inspect(
+        &req,
+        Passes {
+            table_rows: true,
+            ..base
+        },
+    )
+    .unwrap();
+    let t = &mut trial.translation;
+    assert_eq!(t.msl.matches("uint4 pf_partial_record(").count(), 1);
+    assert!(t.msl.contains("uint(size) >= 64u"));
+    assert!(t
+        .msl
+        .contains("pf_partial_record(p, uint(size) >> 2, 12u, 10u)"));
+    for word in 12..16 {
+        assert_eq!(t.msl.contains(&format!("p[{word}u]")), word % 2 != 0);
+    }
+    assert_eq!(
+        t.optimizations
+            .iter()
+            .filter(|o| o.pass == "table_rows")
+            .count(),
+        4
+    );
+    t.optimizations.retain(|o| o.pass != "table_rows");
+    t.msl.clone_from(&control.translation.msl);
+    assert_eq!(trial, control);
+}
+
+#[test]
 fn do_not_introduce_a_cold_helper_or_replace_a_dominating_bound() {
     let rs = layout();
     let opts = CompileOptions::default();
@@ -100,7 +139,7 @@ fn reject_a_stale_binding_row_or_lane_mask() {
         plan.structured_words = emit::StructuredWords::derive(&ir, &plan, &mut vec![]);
         emit::StructuredWords::mark_static(&ir, &mut plan, &mut vec![]);
         let mut log = vec![];
-        emit::CheckedCbv::mark_spans(&ir, &mut plan, &mut log);
+        emit::CheckedCbv::mark_spans(&ir, &mut plan, &mut log, false);
         assert_eq!(log.len(), 3);
         assert!(emit::source(&ir, &plan, "original").is_ok());
         let id = log[1].value.unwrap();

@@ -3,6 +3,40 @@ use super::*;
 const ROWS: &[u8] = include_bytes!("../../fixtures/indexed_draw.rows.dxil");
 
 #[test]
+fn fragment_table_rows_preserve_dynamic_checks_and_root_loads() {
+    let opts = CompileOptions::default();
+    let table = layout_with_arguments(
+        Param::DescriptorTable(vec![range(Class::Cbv, 0, 1, 0)]),
+        Param::DescriptorTable(vec![range(Class::Srv, 0, 1, 0)]),
+    );
+    let run = |rs: &RootSignature, table_rows| {
+        translate_with_passes(
+            &CompileRequest::new(ROWS, Some(rs), &opts),
+            Passes {
+                table_rows,
+                narrow_reads: true,
+                ..Passes::NONE
+            },
+        )
+        .unwrap()
+    };
+    let root = cbv_layout();
+    assert_eq!(run(&root, true), run(&root, false));
+    let before = run(&table, false);
+    let mut after = run(&table, true);
+    for (first, mask) in [(8, 9), (60, 6), (64, 5), (68, 3)] {
+        assert!(after.msl.contains(&format!(
+            "pf_partial_record(p, uint(size) >> 2, {first}u, {mask}u)"
+        )));
+    }
+    // One fixed scalar and the dynamic palette subscript.
+    assert_eq!(after.msl.matches("pf_load(p, size, base +").count(), 2);
+    after.optimizations.retain(|o| o.pass != "table_rows");
+    after.msl.clone_from(&before.msl);
+    assert_eq!(before, after);
+}
+
+#[test]
 fn static_multiword_rows_share_only_the_base() {
     let opts = CompileOptions::default();
     let cbv = cbv_layout();

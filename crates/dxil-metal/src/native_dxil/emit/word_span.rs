@@ -1,4 +1,4 @@
-//! One fast guard for a contiguous prefix of an aligned table row.
+//! One fast guard for the live words of an aligned table row.
 //! Keep all addressing inside the successful branch. A short row can
 //! still expose some words, and a null address must expose none.
 use super::*;
@@ -13,16 +13,24 @@ pub(super) struct WordSpan {
 
 impl WordSpan {
     pub(super) fn new(first: u32, mask: u32, ty: Ty) -> Option<Self> {
+        if !matches!(mask, 3 | 7 | 15) {
+            return None;
+        }
+        Self::masked(first, mask, ty)
+    }
+
+    pub(super) fn masked(first: u32, mask: u32, ty: Ty) -> Option<Self> {
         let component = match ty {
             Ty::Resource(Scalar::F32) | Ty::CBuffer(Scalar::F32) => "float",
             Ty::Resource(Scalar::U32) | Ty::CBuffer(Scalar::U32) => "uint",
             _ => return None,
         };
-        if !matches!(mask, 3 | 7 | 15) {
+        if mask > 15 || mask.count_ones() < 2 {
             return None;
         }
-        // The byte limit in a table descriptor is only 32 bits wide.
-        let end = first.checked_add(mask.count_ones())?.checked_mul(4)?;
+        // The last live lane, not the population count, determines the
+        // required extent. Table descriptor lengths are 32-bit byte counts.
+        let end = first.checked_add(mask.ilog2() + 1)?.checked_mul(4)?;
         Some(Self {
             first,
             mask,
@@ -39,7 +47,10 @@ impl WordSpan {
             component,
         } = self;
         writeln!(s, "    if ((p != nullptr) & (uint(size) >= {end}u)) {{").unwrap();
-        for lane in 0..mask.count_ones() {
+        for lane in 0..4 {
+            if mask & (1 << lane) == 0 {
+                continue;
+            }
             let word = first + lane;
             writeln!(s, "      v{id}[{lane}] = as_type<{component}>(p[{word}u]);").unwrap();
         }

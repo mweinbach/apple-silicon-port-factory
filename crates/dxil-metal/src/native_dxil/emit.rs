@@ -166,7 +166,7 @@ pub(super) fn preamble_for(plan: &Plan) -> String {
     if plan.constant_srvs.active() {
         plan.constant_srvs.declare(&mut s);
     }
-    if needs_partial_record(plan) {
+    if needs_partial_record(plan) || plan.checked_cbv.needs_helper() {
         s.push_str(include_str!("emit/partial_record.metal"));
     }
     if !plan.constant_cbv.is_empty() || plan.constant_srvs.active() {

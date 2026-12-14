@@ -85,6 +85,24 @@ overflow keep the original access plan. Run
 [the prefix tests](../../crates/dxil-metal/src/native_dxil/tests/gpu/cbv_spans.rs)
 with null bindings and every byte limit in the fixture.
 
+`experimental-table-rows` applies the same short-buffer fallback to
+compute and ordinary graphics shaders without requiring a structured
+buffer. It takes precedence over `experimental-cbv-spans`. For a static
+row with two or more live words, one check covers the last live word.
+For example, Y and W need 16 bytes, even though the shader reads only
+eight. Neither path reads X or Z. Dynamic rows, root descriptors and
+possible atomic aliases keep their existing checks. The extra helper
+can cost more than it saves on a small shader. Compare both builds on
+the same dispatch or draw.
+
+`experimental-half-carry` for compute and `experimental-draw-half-carry`
+for ordinary graphics stages use the same binary16 widening helper.
+The helper maps exponent 31 to 15 before widening, then restores the
+high exponent bit in the binary32 result. This keeps signaling NaN bits
+out of the numeric conversion and preserves the payload even when a
+shader reinterprets the result as an integer. Neither option changes
+the precision of subsequent arithmetic.
+
 `experimental-observed-halves` allows native half widening only when
 the [use analysis](../../crates/dxil-metal/src/native_dxil/optimize/observed_halves.rs)
 proves the NaN payload unobservable. An escaping bit pattern keeps the
@@ -232,6 +250,13 @@ With Python 3.9+ and `z3-solver` installed, run the
 ```sh
 python3 tools/shader-promotion/prove_compute_math.py
 ```
+
+The solver checks table byte limits and word indices for every multiword
+mask and arbitrary 32-bit row and size inputs. It also compares the
+half-carry result with IEEE widening and explicit exponent-31 bits for
+every packed operand, including unrelated upper bits. Run
+`dispatch_cbv_spans` and `half_widen_preserves_every_encoding` on hardware
+to test the generated Metal as well.
 
 The solver checks every nonnegative binary32 product up to 2 for the
 split decode, then checks both folded output words on the resulting

@@ -60,6 +60,51 @@ def check(name, condition, expected):
     print(f"{name}: {result}")
 
 
+def table_rows():
+    # Model the original widened byte check independently of the optimized
+    # 32-bit word check. A descriptor may end in the middle of a word.
+    row, size = z.BitVecs("row size", 32)
+    bound = z.Bool("bound")
+    first = row * 4
+    wide = z.ZeroExt(32, row) * 16
+    failures = []
+    for mask in range(16):
+        if not mask & (mask - 1):
+            continue
+        extent = 4 * mask.bit_length()
+        admitted = z.ULE(wide + extent, 0xffffffff)
+        complete = z.And(bound, z.UGE(size, first * 4 + extent))
+        for lane in range(4):
+            if not mask & (1 << lane):
+                continue
+            original = z.And(bound, z.UGE(z.ZeroExt(32, size), wide + 4 * (lane + 1)))
+            partial = z.And(bound, z.ULT(first + lane, z.LShR(size, 2)))
+            failures.append(z.And(admitted, z.Or(
+                original != z.Or(complete, partial),
+                z.ZeroExt(32, first + lane) * 4 != wide + 4 * lane,
+            )))
+    check("table row bound or word address differs", z.Or(*failures), z.unsat)
+    # Two live lanes can still require all four words.
+    check("population count admits a short YW row",
+          z.And(bound, z.UGE(size, 8), z.ULT(size, 16)), z.sat)
+
+
+def half_carry():
+    h = z.BitVec("half_operand", 32)
+    carry = ((h & 0x7c00) + 0x0400) & 0x8000
+    safe = z.Extract(15, 0, h ^ z.LShR(carry, 1))
+    value = z.fpToFP(RNE, z.fpBVToFP(safe, z.Float16()), F32)
+    widened = z.fpToIEEEBV(value) | (carry << 15)
+    # Construct special values as words so that signaling NaN payloads
+    # never pass through the solver's unspecified NaN-to-bits conversion.
+    original = z.fpBVToFP(z.Extract(15, 0, h), z.Float16())
+    expected = z.If((h & 0x7c00) == 0x7c00,
+                    ((h & 0x8000) << 16) | 0x7f800000 | ((h & 1023) << 13),
+                    z.fpToIEEEBV(z.fpToFP(RNE, original, F32)))
+    check("nonfinite conversion or changed half bits",
+          z.Or((safe & 0x7c00) == 0x7c00, widened != expected), z.unsat)
+
+
 def coordinates():
     # The mask and positive scale bound the separately rounded product by
     # 2. Quantify over *all* possible binary32 products in that interval.
@@ -247,6 +292,8 @@ def planes():
 
 
 if __name__ == "__main__":
+    table_rows()
+    half_carry()
     coordinates()
     product_order()
     storage_rounding()

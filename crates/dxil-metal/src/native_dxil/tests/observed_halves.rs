@@ -4,6 +4,37 @@ use ir::{Op, Shader};
 pub(super) const CODE: &[u8] = include_bytes!("../fixtures/observed_halves.dxil");
 
 #[test]
+fn draw_half_carry_preserves_escaping_payloads_and_the_stage_contract() {
+    let code = include_bytes!("../fixtures/draw_half.dxil");
+    let opts = CompileOptions::default();
+    let rs = root(vec![]);
+    let req = CompileRequest::new(code, Some(&rs), &opts);
+    let run = |draw_half_carry| {
+        inspect(
+            &req,
+            Passes {
+                draw_half_carry,
+                ..Passes::NONE
+            },
+        )
+        .unwrap()
+    };
+    let control = run(false);
+    let mut trial = run(true);
+    let t = &mut trial.translation;
+    assert_eq!(t.reflection.stage, ShaderStage::Fragment);
+    assert!(t.msl.contains("as_type<uint>(finite_value) | (carry << 15)"));
+    assert!(!t.msl.contains("pf_observed_half("));
+    assert_eq!(t.optimizations.len(), 2);
+    t.optimizations.retain(|o| o.pass != "draw_half_carry");
+    let body = |s: &str| s.find("inline uint pf_first_hi(").unwrap();
+    let original = &control.translation.msl;
+    assert_eq!(&t.msl[body(&t.msl)..], &original[body(original)..]);
+    t.msl.clone_from(original);
+    assert_eq!(trial, control);
+}
+
+#[test]
 fn only_discard_unobservable_nan_payloads() {
     assert!(!Passes::NONE.observed_halves);
     assert_eq!(

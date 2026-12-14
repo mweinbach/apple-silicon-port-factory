@@ -74,6 +74,8 @@ pub struct Passes {
     pub half_widen: bool,
     /// Repair exponent-31 bits after finite widening when half_widen is enabled.
     pub half_carry: bool,
+    /// Use finite widening with exponent repair on ordinary graphics stages.
+    pub draw_half_carry: bool,
     /// Use native half conversion on compute chains that discard NaN bits.
     pub observed_halves: bool,
     pub prune_control_flow: bool,
@@ -370,6 +372,8 @@ pub struct Passes {
     pub checked_cbv: bool,
     /// Group consecutive words in constant table CBV rows when a short-record helper is present.
     pub cbv_spans: bool,
+    /// Check all live words of a static table CBV row together, including sparse masks.
+    pub table_rows: bool,
     /// Contract a single-use fast multiply and fast add or subtract.
     pub fuse_products: bool,
     /// Contract ordered fast product trees used only as output data.
@@ -402,6 +406,7 @@ impl Passes {
         complement_comparisons: false,
         half_widen: false,
         half_carry: false,
+        draw_half_carry: false,
         observed_halves: false,
         prune_control_flow: false,
         shared_pixel_outputs: false,
@@ -551,6 +556,7 @@ impl Passes {
         compute_root_rows: false,
         checked_cbv: false,
         cbv_spans: false,
+        table_rows: false,
         fuse_products: false,
         ordered_products: false,
         fuse_mad: false,
@@ -581,6 +587,7 @@ impl Default for Passes {
             complement_comparisons: cfg!(feature = "experimental-complement-comparisons"),
             half_widen: cfg!(feature = "experimental-half-widen"),
             half_carry: cfg!(feature = "experimental-half-carry"),
+            draw_half_carry: cfg!(feature = "experimental-draw-half-carry"),
             observed_halves: cfg!(feature = "experimental-observed-halves"),
             prune_control_flow: true,
             shared_pixel_outputs: cfg!(feature = "experimental-shared-pixel-outputs"),
@@ -730,6 +737,7 @@ impl Default for Passes {
             compute_root_rows: cfg!(feature = "experimental-compute-root-rows"),
             checked_cbv: cfg!(feature = "experimental-checked-cbv"),
             cbv_spans: cfg!(feature = "experimental-cbv-spans"),
+            table_rows: cfg!(feature = "experimental-table-rows"),
             fuse_products: cfg!(feature = "experimental-fused-products"),
             ordered_products: cfg!(feature = "experimental-ordered-products"),
             fuse_mad: cfg!(feature = "experimental-fused-mad"),

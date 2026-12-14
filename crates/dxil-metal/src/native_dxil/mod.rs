@@ -548,8 +548,8 @@ fn plan_emission(
                 emit::RecordReads::refine_compute(ir, plan, passes, optimizations);
             }
         }
-        if passes.cbv_spans {
-            emit::CheckedCbv::mark_spans(ir, plan, optimizations);
+        if passes.cbv_spans && !passes.table_rows {
+            emit::CheckedCbv::mark_spans(ir, plan, optimizations, false);
         }
         if passes.shared_vectors {
             plan.memory.plan_vectors(ir, optimizations);
@@ -667,6 +667,25 @@ fn plan_emission(
         && (passes.coordinate_casts || passes.coordinate_fractions)
     {
         optimize::coordinate_bounds(ir, plan, passes, optimizations);
+    }
+    if passes.table_rows && (stage == ShaderStage::Compute || ordinary_draw) {
+        emit::CheckedCbv::mark_spans(ir, plan, optimizations, true);
+    }
+    if passes.draw_half_carry
+        && ordinary_draw
+        && stage != ShaderStage::Compute
+        && !ir.disable_optimizations
+    {
+        for i in ir.blocks.iter().flat_map(|b| &b.code) {
+            if matches!(i.op, ir::Op::Dx { opcode: 131, .. }) {
+                plan.half_widen = math::HalfWiden::Carry;
+                optimizations.push(Optimization::inst(
+                    "draw_half_carry",
+                    i,
+                    "widen a finite half and restore the original exponent-31 sign and payload",
+                ));
+            }
+        }
     }
     if passes.observed_halves && stage == ShaderStage::Compute {
         plan.observed_halves = optimize::ObservedHalves::derive(ir, plan, optimizations);
