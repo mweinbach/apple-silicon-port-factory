@@ -271,6 +271,36 @@ fn repeated_planes() {
 
 #[test]
 #[ignore = "requires a physical Metal 4 device"]
+fn packed_zero_endpoint() {
+    let g = Gpu::new();
+    let opts = CompileOptions::default();
+    let rs = layout();
+    for (bytes, projected) in [
+        (CODE, false),
+        (crate::native_dxil::tests::level_calls::RGB_PLANES, true),
+    ] {
+        let req = CompileRequest::new(bytes, Some(&rs), &opts);
+        let tr = translate_with_passes(
+            &req,
+            Passes {
+                share_zero_lod: true,
+                packed_zero_lod: true,
+                plane_fma: true,
+                rgb_words: true,
+                sample_components: projected,
+                plane_words: projected,
+                fixed_axis: projected,
+                ..Passes::NONE
+            },
+        )
+        .unwrap();
+        assert!(tr.msl.contains("(smp.spatial & 255ul) == 1ul"));
+        check(&g, &g.native(&tr), &rs, projected);
+    }
+}
+
+#[test]
+#[ignore = "requires a physical Metal 4 device"]
 fn live_zero_route() {
     let g = Gpu::new();
     let opts = CompileOptions::default();

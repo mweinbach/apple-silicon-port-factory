@@ -160,6 +160,20 @@ def product_order():
 
 
 def storage_rounding():
+    # Even a correctly rounded reciprocal can change a binary16 store.
+    # Direct division lands on the tie above the even half 0x3c92.
+    x = z.FPVal(15 * 2341 / 2048, F32)
+    y = z.FPVal(15, F32)
+    direct = z.fpDiv(RNE, x, y)
+    scaled = z.fpMul(RNE, x, z.fpDiv(RNE, ONE, y))
+    check(
+        "reciprocal multiply crosses a binary16 midpoint",
+        z.And(z.fpEQ(direct, z.FPVal(2341 / 2048, F32)),
+              z.fpToIEEEBV(z.fpToFP(RNE, direct, z.Float16())) == 0x3C92,
+              z.fpToIEEEBV(z.fpToFP(RNE, scaled, z.Float16())) == 0x3C93),
+        z.sat,
+    )
+
     # The product contains a 2^-25 term. A separate multiply loses it.
     # At the sum, the split path ties at a binary32 midpoint, while the
     # contracted path rounds one step higher. This straddles the midpoint
@@ -243,6 +257,28 @@ def zero_level():
         z.And(view == 0, sampler == (linear << 32), last == 1,
               (sampler & (mask ^ (1 << 32))) == 0, z.Not(added),
               z.fpEQ(clamped(requested), z.FPVal(1 / 64, F32))),
+        z.sat,
+    )
+
+    # A tagged plane uses integer reads. Decode the original address
+    # modes and LOD independently, before restricting to the view extent.
+    spatial = z.BitVec("spatial", 64)
+    fast = z.And(packed, z.Extract(31, 0, view) == 0, (sampler & mask) == 0,
+                 limits != 0, z.Not(extended), (spatial & 255) == 1)
+    x = z.Extract(4, 2, spatial) ^ 3
+    y = z.Extract(7, 5, spatial) ^ 3
+    ordinary_lod = z.fpMax(lo, z.fpMin(endpoint(23, 12), requested))
+    check(
+        "packed endpoint changes the spatial filter, address or mip",
+        z.And(fast, z.Or(z.Extract(1, 0, spatial) != 1, x != 3, y != 3,
+                         z.fpGT(floor, ZERO), z.fpToIEEEBV(ordinary_lod) != 0)),
+        z.unsat,
+    )
+    # Dropping the Y check can map the negative half-texel to the last
+    # row rather than the first on a multi-row texture.
+    check(
+        "checking X alone admits wrap on Y",
+        z.And((spatial & 31) == 1, y == 1, z.Not((spatial & 255) == 1)),
         z.sat,
     )
 

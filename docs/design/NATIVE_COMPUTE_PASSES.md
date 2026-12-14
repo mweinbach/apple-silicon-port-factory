@@ -112,6 +112,15 @@ precision unchanged.
 
 ### Output arithmetic
 
+Test `experimental-fused-products`, `experimental-fused-mad` and
+`experimental-reciprocal` separately and together. They change the
+rounding points of fast multiply-add pairs, non-precise FMad calls
+and eligible fast divisions respectively. The reciprocal helper
+keeps direct division outside its denominator range. Even inside that
+range a correctly rounded reciprocal can move a binary16 store from
+`0x3c92` to `0x3c93`. Compare both paths against their own arithmetic
+models before checking the final bytes against the reference.
+
 `experimental-ordered-products` tests a different rounding schedule.
 For a compute shader that permits refactoring, the
 [use analysis](../../crates/dxil-metal/src/native_dxil/fused/weighted.rs)
@@ -208,6 +217,13 @@ and a measurement that includes preparation and synchronization.
 `experimental-shared-zero-lod` handles repeated level-zero calls. Each
 caller still performs its own sample under its original guard.
 
+* `experimental-packed-zero-lod` skips mip selection for tagged 2D
+  views with a zero view floor, +0 bias, zero sampler minimum, linear
+  min/mag and clamp-to-edge on both axes. It checks those fields at
+  each call. The original snapped coordinates, active texel reads and
+  exact planar accumulator still determine the color. Extended limits
+  and other address modes use the general filter. Run `packed_zero_endpoint`
+  on a Metal device to exercise rebinding and the fallback in one PSO.
 * `experimental-level-zero-route` reuses the hardware fetch in an
   outlined, non-cube compute group whose explicit levels are all +0.
   The extra route checks the live view metadata, sampler bias and
@@ -261,10 +277,12 @@ to test the generated Metal as well.
 The solver checks every nonnegative binary32 product up to 2 for the
 split decode, then checks both folded output words on the resulting
 grid. The mip check verifies that the extra hardware route excludes
-packed views and selects +0 with or without a view floor. The plane
-test enumerates all 65,536 XY fraction pairs and uses directed rounding
+packed views and selects +0 with or without a view floor. A separate
+check proves that the tagged route selects mip zero with linear clamp
+on both axes. The plane test enumerates all 65,536 XY fraction pairs
+and uses directed rounding
 to check the subtraction guard. `unsat` means no counterexample exists
-under the stated assumptions. Thirteen witnesses must return `sat`,
+under the stated assumptions. Sixteen witnesses must return `sat`,
 including a four-product sum that gives +0 with split operations and
 −2⁻⁴⁶ with FMAs. For each of 10, 6 and 5 fraction bits, two examples
 show a one-step change in a nearest-even store. One contracts a multiply
@@ -297,7 +315,8 @@ cargo test --locked -j 1 -p dxil-metal --lib --target aarch64-apple-darwin \
 cargo test --locked -j 1 -p dxil-metal --lib --target aarch64-apple-darwin \
   --features experimental-repeated-diamonds,experimental-octahedral-coordinates,experimental-level-zero-route,experimental-ordered-products \
   -- compare_product_orders repeated_guarded_divisions checked_coordinate_folds \
-  live_zero_route shared_zero::repeated_planes shared_zero::rgb_planes \
+  reciprocal_bounds_and_fallback exact_fused_residuals mad_table_residuals_and_precise_veto \
+  live_zero_route packed_zero_endpoint shared_zero::repeated_planes shared_zero::rgb_planes \
   --ignored --test-threads=1
 ```
 

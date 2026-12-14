@@ -2,6 +2,48 @@ use super::*;
 pub(super) const CODE: &[u8] = include_bytes!("../fixtures/shared_zero.dxil");
 
 #[test]
+fn packed_endpoint_requires_both_shared_calls_and_exact_planes() {
+    let opts = CompileOptions::default();
+    let root = sample_run::layout();
+    let req = CompileRequest::new(CODE, Some(&root), &opts);
+    for (share_zero_lod, plane_fma) in [(false, true), (true, false), (true, true)] {
+        let tr = |packed_zero_lod| {
+            translate_with_passes(
+                &req,
+                Passes {
+                    share_zero_lod,
+                    plane_fma,
+                    rgb_words: true,
+                    packed_zero_lod,
+                    ..Passes::NONE
+                },
+            )
+            .unwrap()
+        };
+        let original = tr(false);
+        let mut after = tr(true);
+        if !share_zero_lod || !plane_fma {
+            assert_eq!(after, original);
+            continue;
+        }
+        let src = &after.msl;
+        assert_eq!(src.matches("(smp.spatial & 255ul) == 1ul").count(), 1);
+        assert!(src.contains("word != 0u && (word >> 24) != 0x4eu"));
+        assert!(src.contains("uint(t.meta >> 32) != 0u && uint(t.meta) == 0u"));
+        assert_eq!(src.matches("if (!is_null_texture(t.tex))").count(), 6);
+        assert_eq!(
+            src.matches("pf_packed_filter(").count(),
+            original.msl.matches("pf_packed_filter(").count()
+        );
+        let before = after.optimizations.len();
+        after.optimizations.retain(|c| c.pass != "packed_zero_lod");
+        assert_eq!(before - after.optimizations.len(), 4);
+        after.msl = original.msl.clone();
+        assert_eq!(after, original);
+    }
+}
+
+#[test]
 fn share_four_lookups_and_preserve_offsets_levels_and_guards() {
     let opts = CompileOptions::default();
     let root = sample_run::layout();

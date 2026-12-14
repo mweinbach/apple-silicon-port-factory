@@ -360,6 +360,8 @@ pub struct Passes {
     pub sample_runs: bool,
     /// Outline repeated guarded 2D level-zero samples in compute.
     pub share_zero_lod: bool,
+    /// Specialize linear clamp on a tagged shared zero-level plane.
+    pub packed_zero_lod: bool,
     /// Share repeated compute SampleLevel code including each texture null check.
     pub level_calls: bool,
     /// Recognize an ordinary level-zero endpoint inside shared 2D filters.
@@ -550,6 +552,7 @@ impl Passes {
         sample_priority: false,
         sample_runs: false,
         share_zero_lod: false,
+        packed_zero_lod: false,
         level_calls: false,
         level_zero_route: false,
         sample_components: false,
@@ -731,6 +734,7 @@ impl Default for Passes {
             sample_priority: cfg!(feature = "experimental-sample-priority"),
             sample_runs: cfg!(feature = "experimental-sample-runs"),
             share_zero_lod: cfg!(feature = "experimental-shared-zero-lod"),
+            packed_zero_lod: cfg!(feature = "experimental-packed-zero-lod"),
             level_calls: cfg!(feature = "experimental-compute-level-calls"),
             level_zero_route: cfg!(feature = "experimental-level-zero-route"),
             sample_components: cfg!(feature = "experimental-sample-components"),
@@ -1453,6 +1457,13 @@ pub(super) fn share_zero_lod(ir: &Shader, plan: &mut Plan, changes: &mut Vec<Opt
                 i,
                 "share the guarded zero-level 2D filter across repeated samples",
             ));
+            if plan.packed_zero_lod {
+                changes.push(Optimization::inst(
+                    "packed_zero_lod",
+                    i,
+                    "select mip zero directly on a tagged linear clamp plane",
+                ));
+            }
         }
     }
 }

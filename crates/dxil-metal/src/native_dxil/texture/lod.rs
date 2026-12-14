@@ -588,10 +588,28 @@ static __attribute__((noinline)) {ty} {name}(
     constant PFSampler& smp, float2 pf_pos) {{
   if (t.meta == 0ul && {ZERO_BIAS_AND_MIN}) {{
     return t.tex.sample(smp.state, pf_pos, level(0.0f), int2(0, 0)){channels};
-  }}
-  float4 pf_out;"
+  }}"
         )
         .unwrap();
+        if plan.packed_zero_lod {
+            // An ordinary zero minimum and bias, with no view floor, give
+            // mip zero regardless of the upper limit. The low byte selects
+            // linear min and mag and clamp on X/Y. No tap can hit a border.
+            // Keep the same snapped axes, active reads and exact fallback.
+            writeln!(
+                s,
+                "  uint word = uint(smp.meta >> 32);
+  if (uint(t.meta >> 32) != 0u && uint(t.meta) == 0u && {ZERO_BIAS_AND_MIN} &&
+      word != 0u && (word >> 24) != 0x4eu && (smp.spatial & 255ul) == 1ul) {{
+    int3 extent(t.tex.get_width(0u), t.tex.get_height(0u), 1u);
+    auto tex = t.tex;
+    auto read_texel = [&](uint3 p) {{ return tex.read(p.xy, 0u); }};
+    return pf_plane_spatial(float3(pf_pos, 0.5f), extent, int3(0), 1u, true, float4(0.0f), read_texel, (uint(t.meta >> 32) & 255u) == 26u){channels};
+  }}"
+            )
+            .unwrap();
+        }
+        s.push_str("  float4 pf_out;\n");
         let level = format!("{} + pf_bias", value(ir, i.args[9])?);
         lower(
             s,

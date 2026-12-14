@@ -580,6 +580,7 @@ fn plan_emission(
             );
         }
         if passes.share_zero_lod {
+            plan.packed_zero_lod = passes.packed_zero_lod && plan.plane_fma;
             optimize::share_zero_lod(ir, plan, optimizations);
         }
         if passes.level_calls {
