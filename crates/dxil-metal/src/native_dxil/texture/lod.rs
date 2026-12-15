@@ -943,10 +943,12 @@ fn lower(
         } else if !helper && plan.hardware_zero_lod.contains(&id) {
             // Reuse the original fetch: it includes the literal offset and
             // any projected mip. The null and projection checks dominate it.
+            // Two filter bits followed by three address bits per spatial axis.
+            let mask = (1u32 << (2 + 3 * dim.axes)) - 1;
             writeln!(
                 s,
                 "      if (pf_sampler_limits == 0u || (pf_packed && uint(t.meta) == 0u &&
-          {ZERO_BIAS_AND_MIN} && {ORDINARY_MIP} && (smp.spatial & 255ul) == 1ul)) {{"
+          {ZERO_BIAS_AND_MIN} && {ORDINARY_MIP} && (smp.spatial & {mask}ul) == 1ul)) {{"
             )
             .unwrap();
         } else {

@@ -15,6 +15,53 @@ pub(super) fn layout() -> std::sync::Arc<RootSignature> {
 }
 
 #[test]
+fn hardware_volume_requires_inline_zero_and_all_three_clamp_axes() {
+    let root = layout();
+    for (bytes, runs, protected, expected) in [
+        (CODE, false, false, 4),
+        (CODE, true, false, 0),
+        (CODE, false, true, 0),
+        (shared_zero::CODE, false, false, 0),
+    ] {
+        let opts = CompileOptions {
+            compatibility_flags: if protected {
+                crate::compat::DISABLE_NAN_INF_OPTIMIZATION
+            } else {
+                0
+            },
+            ..Default::default()
+        };
+        let req = CompileRequest::new(bytes, Some(&root), &opts);
+        let tr = |hardware_volume_zero| {
+            translate_with_passes(
+                &req,
+                Passes {
+                    hardware_volume_zero,
+                    sample_runs: runs,
+                    ..Passes::NONE
+                },
+            )
+            .unwrap()
+        };
+        let before = tr(false);
+        let mut after = tr(true);
+        let count = after.optimizations.len();
+        after
+            .optimizations
+            .retain(|o| o.pass != "hardware_volume_zero");
+        assert_eq!(count - after.optimizations.len(), expected);
+        assert_eq!(
+            after.msl.matches("(smp.spatial & 2047ul) == 1ul").count(),
+            expected
+        );
+        if expected != 0 {
+            after.msl.clone_from(&before.msl);
+        }
+        assert_eq!(after, before);
+    }
+}
+
+#[test]
 fn limits_the_loop_to_verified_table_slots() {
     let opts = CompileOptions::default();
     let root = layout();
@@ -69,6 +116,14 @@ fn limits_the_loop_to_verified_table_slots() {
                 }
             );
             assert!(!run.optimizations.iter().any(|o| o.pass == "ordered_levels"));
+            let count = original.optimizations.len();
+            original
+                .optimizations
+                .retain(|o| o.pass != "hardware_volume_zero");
+            assert_eq!(
+                count - original.optimizations.len(),
+                if base.hardware_volume_zero { 4 } else { 0 }
+            );
             run.optimizations.retain(|o| o.pass != "sample_runs");
             run.msl = original.msl.clone();
             assert_eq!(run, original);

@@ -242,6 +242,11 @@ caller still performs its own sample under its original guard.
   The mip is provably zero, but hardware can round a channel differently
   from the integer filter. `hardware_zero_endpoint` checks those samples
   against direct Metal reads and the fallback against the CPU model.
+* `experimental-hardware-volume-zero` independently allows that rounding
+  for explicit +0 compute samples on tagged 3D textures. All three axes
+  must clamp. Volume runs and shared level helpers keep their own filters.
+  `hardware_volume_endpoint` exercises the same PSO with different depths,
+  untagged views, null descriptors and a wrapped depth axis.
 * `experimental-level-zero-route` reuses the hardware fetch in an
   outlined, non-cube compute group whose explicit levels are all +0.
   The extra route checks the live view metadata, sampler bias and

@@ -364,6 +364,8 @@ pub struct Passes {
     pub packed_zero_lod: bool,
     /// Permit hardware spatial rounding on tagged linear clamp planes at mip zero.
     pub hardware_zero_lod: bool,
+    /// Permit hardware spatial rounding on tagged linear clamp volumes at mip zero.
+    pub hardware_volume_zero: bool,
     /// Share repeated compute SampleLevel code including each texture null check.
     pub level_calls: bool,
     /// Recognize an ordinary level-zero endpoint inside shared 2D filters.
@@ -558,6 +560,7 @@ impl Passes {
         share_zero_lod: false,
         packed_zero_lod: false,
         hardware_zero_lod: false,
+        hardware_volume_zero: false,
         level_calls: false,
         level_zero_route: false,
         sample_components: false,
@@ -742,6 +745,7 @@ impl Default for Passes {
             share_zero_lod: cfg!(feature = "experimental-shared-zero-lod"),
             packed_zero_lod: cfg!(feature = "experimental-packed-zero-lod"),
             hardware_zero_lod: cfg!(feature = "experimental-hardware-zero-lod"),
+            hardware_volume_zero: cfg!(feature = "experimental-hardware-volume-zero"),
             level_calls: cfg!(feature = "experimental-compute-level-calls"),
             level_zero_route: cfg!(feature = "experimental-level-zero-route"),
             sample_components: cfg!(feature = "experimental-sample-components"),
@@ -1488,7 +1492,13 @@ pub(super) fn share_zero_lod(ir: &Shader, plan: &mut Plan, changes: &mut Vec<Opt
 
 /// This changes spatial precision. A different caller of the same helper
 /// must never inherit a constant level from the first call.
-pub(super) fn hardware_zero_lod(ir: &Shader, plan: &mut Plan, changes: &mut Vec<Optimization>) {
+pub(super) fn hardware_zero_lod(
+    ir: &Shader,
+    plan: &mut Plan,
+    passes: &Passes,
+    changes: &mut Vec<Optimization>,
+) {
+    use super::bindings::ResourceKind;
     if ir.disable_optimizations || !ir.can_refactor_float {
         return;
     }
@@ -1503,21 +1513,28 @@ pub(super) fn hardware_zero_lod(ir: &Shader, plan: &mut Plan, changes: &mut Vec<
             }
             let id = i.result.unwrap();
             let r = &plan.access[plan.handles[&i.args[0]]];
-            if !matches!(
-                r.kind,
-                super::bindings::ResourceKind::Texture2d { component: 9 }
-            ) || !r.float16_filter
+            if !r.float16_filter
                 || r.comparison
                 || plan.shared_levels.contains(&id)
                 || plan.level_calls.contains(id)
+                || ir.sample_runs.contains(id)
             {
                 continue;
             }
+            let pass = match r.kind {
+                ResourceKind::Texture2d { component: 9 } if passes.hardware_zero_lod => {
+                    "hardware_zero_lod"
+                }
+                ResourceKind::Texture3d { component: 9 } if passes.hardware_volume_zero => {
+                    "hardware_volume_zero"
+                }
+                _ => continue,
+            };
             plan.hardware_zero_lod.insert(id);
             changes.push(Optimization::inst(
-                "hardware_zero_lod",
+                pass,
                 i,
-                "use Metal interpolation for a live linear clamp plane at mip zero",
+                "use Metal interpolation for a live linear clamp view at mip zero",
             ));
         }
     }

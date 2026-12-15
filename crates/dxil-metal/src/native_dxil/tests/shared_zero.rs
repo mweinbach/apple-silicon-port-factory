@@ -12,7 +12,11 @@ fn hardware_zero_requires_permission_to_refactor() {
         ir.disable_optimizations = disabled;
         ir.can_refactor_float = allowed;
         let mut changes = Vec::new();
-        optimize::hardware_zero_lod(&ir, &mut plan, &mut changes);
+        let passes = Passes {
+            hardware_zero_lod: true,
+            ..Passes::NONE
+        };
+        optimize::hardware_zero_lod(&ir, &mut plan, &passes, &mut changes);
         let count = if !disabled && allowed { 5 } else { 0 };
         assert_eq!(changes.len(), count);
         assert_eq!(plan.hardware_zero_lod.len(), count);

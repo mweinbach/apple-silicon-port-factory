@@ -294,6 +294,13 @@ def zero_level():
     hardware = z.And(packed, z.Extract(31, 0, view) == 0, (sampler & mask) == 0,
                      z.Or(tag == 0xA1, tag == 0xA3), (spatial & 255) == 1)
     check("hardware plane escapes the mip-zero proof", z.And(hardware, z.Not(fast)), z.unsat)
+    depth_mode = z.Extract(10, 8, spatial) ^ 3
+    volume = z.And(packed, z.Extract(31, 0, view) == 0, (sampler & mask) == 0,
+                   z.Or(tag == 0xA1, tag == 0xA3), (spatial & 2047) == 1)
+    check("volume admits a non-clamp axis or escapes the plane proof",
+          z.And(volume, z.Or(depth_mode != 3, z.Not(hardware))), z.unsat)
+    check("plane guard alone admits wrap on Z",
+          z.And(hardware, depth_mode == 1, z.Not(volume)), z.sat)
     check("packed endpoint also admits anisotropy", z.And(fast, tag == 0xB2, z.Not(hardware)), z.sat)
     # A 1/256 interpolation between consecutive values in e5m6 need
     # not fit in a half. No proof of the mip implies identical colors.
