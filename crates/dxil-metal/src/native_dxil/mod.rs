@@ -572,6 +572,9 @@ fn plan_emission(
         if passes.loop_values {
             plan.loop_values = optimize::LoopValues::derive(ir, plan, optimizations);
         }
+        if passes.gather_snap && !ir.disable_optimizations {
+            texture::plan_gather_snap(ir, plan, optimizations);
+        }
         if passes.gather_runs && !passes.loop_values && !passes.sample_join {
             plan.gather_runs = emit::GatherRuns::derive(ir, plan, optimizations);
         }

@@ -329,6 +329,32 @@ def zero_level():
     )
 
 
+def gather_snap():
+    # q = exact reduced product in 1/256 texel units. A single FMA
+    # rounds q+bias on the integer grid, including at the two endpoints.
+    q = z.Real("gather_q")
+    n, biased, shifted = z.Ints("extent biased shifted")
+    bias = 3 << 22
+
+    def rounds(x, i):
+        d = z.Abs(x - i)
+        return z.Or(d < z.Q(1, 2), z.And(d == z.Q(1, 2), i % 2 == 0))
+
+    solver = z.Solver()
+    solver.set(timeout=60_000)
+    solver.add(n >= 1, n <= 16384, q >= -256*n, q <= 256*n,
+               rounds(q + bias, biased), rounds(q - 128, shifted),
+               z.Or(biased < 1 << 23, biased > 1 << 24, biased - bias != shifted + 128))
+    if solver.check() != z.unsat:
+        raise RuntimeError("unproved gather spacing or tie translation")
+    print("gather spacing and tie translation: unsat")
+    b = z.BitVec("biased_bits", 32)
+    check("gather right tap including both endpoints",
+          z.And(z.UGE(b, 0x4B000000), z.ULE(b, 0x4B800000),
+                z.LShR(b + 128, 8) - 0x4B4000 != ((b - 0x4B400080) >> 8) + 1),
+          z.unsat)
+
+
 def planes():
     # After removing q low bits, a weighted sum of four nonnegative
     # w-bit integers is at most (2**w - 1) * 2**(16 - q). Check the
@@ -380,4 +406,5 @@ if __name__ == "__main__":
     product_order()
     storage_rounding()
     zero_level()
+    gather_snap()
     planes()

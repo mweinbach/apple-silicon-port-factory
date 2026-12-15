@@ -306,6 +306,40 @@ fn run(g: &Gpu, k: &Kernel, case: Case, size: [usize; 2], grid: Grid) {
 
 #[test]
 #[ignore = "requires Metal 4 hardware"]
+fn dispatch_gather_snap() {
+    let g = Gpu::new();
+    let rs = signature();
+    let opts = CompileOptions::default();
+    for case in [
+        Case::Color,
+        Case::Integer,
+        Case::Unorm,
+        Case::Run,
+        Case::Views,
+    ] {
+        let req = CompileRequest::new(case.fixture(), Some(&rs), &opts);
+        let tr = translate_with_passes(
+            &req,
+            Passes {
+                gather_snap: true,
+                gather_runs: true,
+                ..Passes::NONE
+            },
+        )
+        .unwrap();
+        assert!(tr.optimizations.iter().any(|o| o.pass == "gather_snap"));
+        let k = g.native(&tr);
+        run(&g, &k, case, [7, 5], Grid::Stress);
+        if matches!(case, Case::Color | Case::Run) {
+            for size in [[1, 1], [16383, 1], [1, 16384]] {
+                run(&g, &k, case, size, Grid::Stress);
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires Metal 4 hardware"]
 fn dispatch_gather_runs() {
     let g = Gpu::new();
     let rs = signature();

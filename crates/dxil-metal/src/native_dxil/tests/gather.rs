@@ -6,6 +6,42 @@ pub(super) const COLOR: &[u8] = include_bytes!("../fixtures/gather.dxil");
 pub(super) const RUN: &[u8] = include_bytes!("../fixtures/gather_run.dxil");
 
 #[test]
+fn gather_snap_preserves_contract_and_only_changes_compute_coordinates() {
+    let rs = signature();
+    let opts = CompileOptions::default();
+    for bytes in [RUN, COLOR, INTEGER, PIXEL] {
+        let req = CompileRequest::new(bytes, Some(&rs), &opts);
+        for gather_runs in [false, true] {
+            let tr = |gather_snap| {
+                translate_with_passes(
+                    &req,
+                    Passes {
+                        gather_snap,
+                        gather_runs,
+                        ..Passes::NONE
+                    },
+                )
+                .unwrap()
+            };
+            let before = tr(false);
+            let mut after = tr(true);
+            if bytes == PIXEL {
+                assert_eq!(after, before);
+                continue;
+            }
+            let count = after.optimizations.len();
+            after.optimizations.retain(|o| o.pass != "gather_snap");
+            assert_eq!(after.optimizations.len() + 1, count);
+            let snap = include_str!("../texture/gather_snap.metal");
+            let cell = include_str!("../texture/gather_cell.metal");
+            assert_eq!(after.msl.matches(snap).count(), 1);
+            after.msl = after.msl.replace(snap, cell);
+            assert_eq!(after, before);
+        }
+    }
+}
+
+#[test]
 fn gather_runs_preserve_slots_offsets_and_components() {
     let rs = signature();
     let opts = CompileOptions::default();

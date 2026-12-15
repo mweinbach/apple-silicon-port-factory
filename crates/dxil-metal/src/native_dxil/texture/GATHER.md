@@ -58,6 +58,15 @@ gives the same value.
    half a texel from either change of footprint. Keep the native compiler's
    safe math and explicit FMA.
 
+`experimental-gather-snap` replaces step 2 in compute shaders. Multiply
+the reduced coordinate by `256*N` and add `3*2^22` in one FMA. The
+result lies in `[2^23, 2^24]`, where every integer is representable.
+The bias and the half-texel shift of 128 are even, so ties round in
+the same direction. In this range the float bits advance by one per
+integer, including the upper endpoint. Add 128, shift right by eight,
+then subtract the shifted bias to obtain the signed right tap. Steps
+1, 3 and 4 are shared with the cell test.
+
 One zero-offset Metal gather now fetches the exact neighborhood using the
 original sampler. This preserves independent per-tap addressing, border
 values, format conversion, component defaults and view swizzles. D3D
