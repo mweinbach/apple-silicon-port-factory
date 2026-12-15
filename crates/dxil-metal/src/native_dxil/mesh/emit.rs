@@ -81,6 +81,7 @@ impl Interface {
         ir: &Shader,
         i: &Inst,
         op: u32,
+        direct: bool,
     ) -> Result<()> {
         let a = &i.args;
         let v = |n: usize| emit::value(ir, a[n]);
@@ -100,6 +101,12 @@ impl Interface {
             return Err(invalid("unverified amplification operation"));
         };
         match op {
+            168 if direct => writeln!(
+                s,
+                "  if (local_index == 0u) pf_out.set_primitive_count({});",
+                v(1)?
+            )
+            .unwrap(),
             168 => writeln!(
                 s,
                 "  if (local_index == 0u) pf_counts = uint2({}, {});",
@@ -118,6 +125,14 @@ impl Interface {
                     )
                     .unwrap();
                 }
+            }
+            171 if direct => {
+                let (field, _) = self.vertex.element(ir.uint(a[0])?)?;
+                write!(s, "  vertex_out.PFVertex_{}", field.offset).unwrap();
+                if field.row.width > 1 {
+                    write!(s, "[{}]", ir.uint(a[2])?).unwrap();
+                }
+                writeln!(s, " = {};", v(3)?).unwrap();
             }
             171 | 172 => {
                 let (outputs, data) = if op == 171 {
@@ -263,6 +278,12 @@ impl Interface {
         }
         self.parameters(s, ir, plan)?;
         super::super::indexed::draw::prologue(s, plan)?;
+        if plan.direct_mesh_export {
+            s.push_str("  PFVertex vertex_out;\n  [&]() {\n");
+            emit::body_in_scope(s, ir, plan, "return;")?;
+            s.push_str("  }();\n  pf_out.set_vertex(local_index, vertex_out);\n}\n");
+            return Ok(());
+        }
         if guard {
             s.push_str("  threadgroup atomic_uint pf_bad_mesh;\n  if (local_index == 0u) atomic_store_explicit(&pf_bad_mesh, 0u, memory_order_relaxed);\n");
         }

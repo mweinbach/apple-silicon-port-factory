@@ -1,6 +1,7 @@
 //! Native amplification and mesh stages. The cache checks the original
 //! payload and raster interfaces even when no build tools are available.
 
+pub(super) mod direct;
 mod emit;
 mod grid;
 mod interface;

@@ -685,6 +685,8 @@ pub(super) struct Plan {
     pub structured_words: BTreeMap<super::ir::Id, super::emit::StructuredWords>,
     /// Only the compute emitter uses this proof. Binding and hazard facts stay intact.
     pub terminal_texture_writes: std::collections::BTreeSet<super::ir::Location>,
+    /// Each invocation owns exactly one complete mesh vertex.
+    pub direct_mesh_export: bool,
     /// A single explicit level-zero result eligible for a live descriptor check.
     pub direct_zero_lod: Option<super::ir::Id>,
     pub fusions: BTreeMap<super::ir::Id, super::fused::Action>,
@@ -817,6 +819,7 @@ impl Plan {
             structured_words: BTreeMap::new(),
             load_lanes: BTreeMap::new(),
             terminal_texture_writes: Default::default(),
+            direct_mesh_export: false,
             direct_zero_lod: None,
             fusions: BTreeMap::new(),
             reciprocals: Default::default(),

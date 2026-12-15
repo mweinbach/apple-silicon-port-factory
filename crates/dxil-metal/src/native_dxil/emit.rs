@@ -1130,7 +1130,7 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
                 .mesh
                 .as_ref()
                 .ok_or_else(|| invalid("missing mesh stage"))?
-                .instruction(s, ir, i, op);
+                .instruction(s, ir, i, op, plan.direct_mesh_export);
         }
         Op::Dx { opcode, .. } if wave::is_opcode(opcode) => return wave::emit(s, ir, i, opcode),
         Op::Dx { opcode, .. } if super::graphics::handles(opcode) && ir.graphics.is_some() => {

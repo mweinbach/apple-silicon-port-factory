@@ -16,6 +16,92 @@ fn imported_bytes(bytes: &[u8]) -> Shader {
     decode::import(&stream::module(bits).unwrap(), &c, c.program().unwrap()).unwrap()
 }
 
+const LANE_TILE: &[u8] = include_bytes!("../fixtures/lane_tile.dxil");
+
+#[test]
+fn export_complete_vertices_from_their_own_lanes() {
+    use super::super::{translate_with_passes, Passes};
+    let opts = CompileOptions::default();
+    let req = CompileRequest::new(LANE_TILE, None, &opts).stage(ShaderStage::Mesh);
+    let translate = |direct_mesh_export| {
+        translate_with_passes(
+            &req,
+            Passes {
+                direct_mesh_export,
+                ..Passes::default()
+            },
+        )
+        .unwrap()
+    };
+    let base = translate(false);
+    let mut direct = translate(true);
+    assert!(base.msl.contains("threadgroup uint pf_v["));
+    assert!(direct
+        .msl
+        .contains("pf_out.set_vertex(local_index, vertex_out);"));
+    assert!(direct.msl.contains("pf_out.set_primitive_count(2u);"));
+    assert_eq!(direct.msl.matches("vertex_out.PFVertex_").count(), 6);
+    assert!(!direct.msl.contains("threadgroup_barrier"));
+    assert!(!direct.msl.contains("pf_v["));
+    assert_eq!(
+        direct.optimizations.pop().unwrap().pass,
+        "direct_mesh_export"
+    );
+    direct.msl.clone_from(&base.msl);
+    assert_eq!(direct, base);
+}
+
+#[test]
+fn decline_incomplete_or_cross_lane_mesh_exports() {
+    use super::direct::eligible;
+    let fixture = || imported_bytes(LANE_TILE);
+    let ir = fixture();
+    assert!(eligible(&ir).is_some());
+    let entry = &ir.blocks[0].code;
+    let store = entry
+        .iter()
+        .position(|i| matches!(i.op, Op::Dx { opcode: 171, .. }))
+        .unwrap();
+    let count = entry
+        .iter()
+        .position(|i| matches!(i.op, Op::Dx { opcode: 168, .. }))
+        .unwrap();
+    let lane = entry[store].args[4];
+    let zero = entry[store].args[1];
+    for (index, arg, value) in [
+        (store, 4, zero),
+        (store, 1, lane),
+        (count, 0, lane),
+        (count, 1, lane),
+        (count, 0, zero),
+        (count, 1, zero),
+    ] {
+        let mut bad = fixture();
+        bad.blocks[0].code[index].args[arg] = value;
+        assert!(eligible(&bad).is_none());
+    }
+    let mut missing = fixture();
+    let conditional = missing.blocks[0].code.remove(store);
+    assert!(eligible(&missing).is_none());
+    missing.blocks[1].code.push(conditional);
+    assert!(eligible(&missing).is_none());
+    let mut duplicate = fixture();
+    let next = duplicate.blocks[0]
+        .code
+        .iter_mut()
+        .skip(store + 1)
+        .find(|i| matches!(i.op, Op::Dx { opcode: 171, .. }))
+        .unwrap();
+    next.args[2] = entry[store].args[2];
+    assert!(eligible(&duplicate).is_none());
+    let mut threads = fixture();
+    threads.threads[0] *= 2;
+    assert!(eligible(&threads).is_none());
+    for other in [MS, GATHER, AS, DIRECT] {
+        assert!(eligible(&imported_bytes(other)).is_none());
+    }
+}
+
 #[test]
 fn import_direct_mesh_with_a_stage_visible_root() {
     let mut desc = root();
