@@ -17,6 +17,7 @@ mod guarded_floors;
 mod observed_halves;
 mod loop_values;
 mod identities;
+mod ratio_residuals;
 mod reciprocal;
 mod octahedral;
 mod repeated_diamonds;

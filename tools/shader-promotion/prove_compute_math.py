@@ -414,6 +414,46 @@ def terminal_tiles():
     check("unshifted vertical base may alias", collision(x << 1, y), z.sat)
 
 
+
+def ratio_residuals():
+    # These are rounded ratios, not the original numerators. The matcher
+    # does not establish a range. Even on the unit simplex, each order can
+    # be closer. The two witnesses below use exact powers of two.
+    tiny = z.FPVal(2.0**-25, F32)
+    half = z.FPVal(0.5, F32)
+    for x, expected, label in [
+        (tiny, True, "grouped"),
+        (half, False, "ordered"),
+    ]:
+        ordered = z.fpSub(RNE, z.fpSub(RNE, ONE, x), tiny)
+        grouped = z.fpSub(RNE, ONE, z.fpAdd(RNE, x, tiny))
+        # The exact answer in both cases is the predecessor of 1 or 1/2.
+        target = word(0x3F7FFFFF if expected else 0x3EFFFFFF)
+        right, wrong = (grouped, ordered) if expected else (ordered, grouped)
+        check(
+            f"only the {label} residual is exact",
+            z.Or(z.Not(z.fpEQ(right, target)), z.fpEQ(wrong, target)),
+            z.unsat,
+        )
+
+    # Conditional error bound for round-to-nearest in [-1, 1], where
+    # half of the largest binary32 spacing is 2^-25. Model each rounding
+    # independently so the proof also covers a first step rounded upward.
+    x, y, p, t, a, b = z.Reals("x y partial total ordered grouped")
+    eps = z.RealVal(1) / (1 << 25)
+    exact = 1 - x - y
+    solver = z.SolverFor("QF_LRA")
+    solver.set(timeout=60_000)
+    solver.add(x >= 0, y >= 0, x + y <= 1, p >= 0, p <= 1, t >= 0, t <= 1)
+    solver.add(z.Abs(p - (1 - x)) <= eps, z.Abs(t - (x + y)) <= eps)
+    solver.add(z.Abs(a - (p - y)) <= eps, z.Abs(b - (1 - t)) <= eps)
+    solver.add(z.Or(z.Abs(a - exact) > 2 * eps, z.Abs(b - exact) > 2 * eps))
+    result = solver.check()
+    if result != z.unsat:
+        raise RuntimeError(f"unit simplex residual bound: {result}")
+    print("unit simplex residual bound: unsat")
+
+
 if __name__ == "__main__":
     table_rows()
     half_carry()
@@ -424,3 +464,4 @@ if __name__ == "__main__":
     gather_snap()
     planes()
     terminal_tiles()
+    ratio_residuals()

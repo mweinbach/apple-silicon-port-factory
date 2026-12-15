@@ -308,6 +308,7 @@ fn compile(
     // Contraction can suppress an intermediate overflow; reassociation can
     // introduce one. Respect the request before choosing a rounding schedule.
     if opts.compatibility_flags & crate::compat::DISABLE_NAN_INF_OPTIMIZATION != 0 {
+        passes.ratio_residuals = false;
         passes.fuse_products = false;
         passes.ordered_products = false;
         passes.fuse_dots = false;

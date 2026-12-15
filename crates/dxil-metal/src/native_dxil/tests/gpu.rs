@@ -28,6 +28,7 @@ mod fixed_axis;
 mod fused;
 mod products;
 mod identities;
+mod ratio_residuals;
 mod reciprocal;
 mod octahedral;
 mod repeated_diamonds;

@@ -130,6 +130,20 @@ each lane on Metal against the same cases as the solver. Precise calls
 and requests with `DISABLE_NAN_INF_OPTIMIZATION` keep separate rounding
 for both dots and FMad.
 
+`experimental-ratio-residuals` groups `(1 - x) - y` as `1 - (x + y)`
+when two fast scalar divisions use the same dynamic divisor in a
+compute block. Both subtractions must allow refactoring, be adjacent
+and have matching fast flags. The first result must have one use.
+`DISABLE_NAN_INF_OPTIMIZATION` vetoes the rewrite.
+
+This changes rounding. For `x = y = 2⁻²⁵`, grouping gives the exact
+answer. For `x = 0.5` and `y = 2⁻²⁵`, the original order is exact.
+If the rounded ratios are nonnegative and sum to at most one, both
+orders have absolute error at most 2⁻²⁴ under round-to-nearest.
+A shared divisor alone does not imply that range. The bound does
+not cover later arithmetic or guarantee identical stored bytes.
+`dispatch_ratio_residuals` compares both orders with a CPU model.
+
 `experimental-ordered-products` tests a different rounding schedule.
 For a compute shader that permits refactoring, the
 [use analysis](../../crates/dxil-metal/src/native_dxil/fused/weighted.rs)

@@ -23,6 +23,7 @@ mod observed;
 mod observed_halves;
 pub(super) use observed_halves::ObservedHalves;
 mod pixel_outputs;
+mod ratio_residuals;
 mod repeated_saturates;
 mod repeated_diamonds;
 pub(super) mod repeated_texels;
@@ -41,6 +42,8 @@ pub struct Passes {
     pub repeated_diamonds: bool,
     /// Reuse identical fixed SRV reads dominated by a checked TextureLoad.
     pub repeated_texels: bool,
+    /// Group two fast ratios before subtracting their sum from one.
+    pub ratio_residuals: bool,
     /// Fold WaveGetLaneCount under the final compute pipeline width check.
     pub checked_wave_width: bool,
     /// Reuse the same compute branch decision on both sides of a phi-only join.
@@ -407,6 +410,7 @@ impl Passes {
         repeated_saturates: false,
         repeated_diamonds: false,
         repeated_texels: false,
+        ratio_residuals: false,
         checked_wave_width: false,
         threaded_joins: false,
         shared_exit_tails: false,
@@ -596,6 +600,7 @@ impl Default for Passes {
         Self {
             repeated_saturates: cfg!(feature = "experimental-repeated-saturates"),
             repeated_diamonds: cfg!(feature = "experimental-repeated-diamonds"),
+            ratio_residuals: cfg!(feature = "experimental-ratio-residuals"),
             repeated_texels: cfg!(feature = "experimental-repeated-texels"),
             checked_wave_width: cfg!(feature = "experimental-checked-wave-width"),
             threaded_joins: cfg!(feature = "experimental-threaded-joins"),
@@ -884,6 +889,10 @@ pub(super) fn run_with(
             };
         validate("repeated_texels", ir, &changes, plan)?;
         let start = changes.len();
+        if round == 0 && passes.ratio_residuals {
+            ratio_residuals::fold(ir, &mut changes);
+            validate("ratio_residuals", ir, &changes, plan)?;
+        }
         if round == 0 && passes.checked_wave_width && super::wave::is_compute(ir) {
             specialize_width(ir, &mut changes);
             specialized = changes.len() != start;
