@@ -15,6 +15,7 @@ mod constant_srv;
 mod entry_words;
 mod fixed_level;
 mod flow;
+mod gather_runs;
 mod gradients;
 mod null_regions;
 mod paired_zero;
@@ -31,6 +32,7 @@ pub(super) use constant_srv::ConstantSrvs;
 pub(super) use entry_words::EntryWords;
 pub(super) use fixed_level::Level as FixedLevel;
 pub(super) use flow::{FragmentTail, QuadReadLoops};
+pub(super) use gather_runs::GatherRuns;
 pub(super) use null_regions::NullRegions;
 pub(super) use paired_zero::PairedZero;
 pub(super) use record_reads::RecordReads;
@@ -631,6 +633,14 @@ pub(super) fn body_with(
                     .sample_runs
                     .emit(&mut text, ir, plan, i)
                     .map_err(|e| e.at(i.loc))?
+                {
+                    continue;
+                }
+                if matches!(i.op, Op::Dx { opcode: 73, .. })
+                    && plan
+                        .gather_runs
+                        .emit(&mut text, ir, plan, &b.code, id)
+                        .map_err(|e| e.at(i.loc))?
                 {
                     continue;
                 }

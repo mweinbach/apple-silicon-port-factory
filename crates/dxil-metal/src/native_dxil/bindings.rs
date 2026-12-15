@@ -721,6 +721,7 @@ pub(super) struct Plan {
     /// Only populated while emitting the alternate fragment of a checked draw.
     pub prepared_reads: std::collections::BTreeSet<super::ir::Id>,
     pub page_runs: super::indexed::draw::PageRuns,
+    pub gather_runs: super::emit::GatherRuns,
     pub level_runs: super::indexed::draw::LevelRuns,
     pub mip_extents: BTreeMap<super::ir::Id, super::ir::Id>,
     pub capped_mips: std::collections::BTreeSet<super::ir::Id>,
@@ -848,6 +849,7 @@ impl Plan {
             prepared_regions: Default::default(),
             prepared_reads: Default::default(),
             page_runs: Default::default(),
+            gather_runs: Default::default(),
             level_runs: Default::default(),
             mip_extents: Default::default(),
             capped_mips: Default::default(),

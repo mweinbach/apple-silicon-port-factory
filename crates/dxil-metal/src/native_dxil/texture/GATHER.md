@@ -74,6 +74,16 @@ trilinear sampler whose minimum LOD is one. See Apple's
 [MSL specification](https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf)
 §§6.13 and 8 and the [view minimum LOD rules](https://developer.apple.com/documentation/metal/mtltextureviewdescriptor/minlod).
 
+## Repeated color gathers
+
+`experimental-gather-runs` shares the live null check and snapped footprints
+for 3 to 16 fixed compute gathers using the same 2D float view and sampler.
+Only identical SSA coordinates and offsets reuse a footprint. The pass keeps
+the original gather order and channels, and stops before an operation other
+than a gather or extract, or a gather that consumes a local extract.
+`dispatch_gather_runs` checks all four channels against the CPU tap oracle,
+including dynamic offsets, boundaries, addressing modes and a null view.
+
 ## Limits and integration
 
 The public translation entry points, compiler selection, descriptor layout

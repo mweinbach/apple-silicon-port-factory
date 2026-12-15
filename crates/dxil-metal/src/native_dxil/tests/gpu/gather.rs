@@ -1,6 +1,6 @@
 //! Dispatch unmodified DXC fixtures. Check every lane and the output guard.
 use super::super::{
-    gather::{signature, COLOR, INTEGER},
+    gather::{signature, COLOR, INTEGER, RUN},
     selections::replay_cache,
 };
 use super::*;
@@ -13,6 +13,7 @@ mod oracle;
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Case {
     Color,
+    Run,
     // Single-channel 2D with default alpha, independently swizzled array.
     Views,
     Integer,
@@ -24,6 +25,7 @@ impl Case {
         match self {
             Self::Color | Self::Views | Self::Unorm => COLOR,
             Self::Integer => INTEGER,
+            Self::Run => RUN,
         }
     }
 
@@ -177,6 +179,12 @@ impl State {
                 }),
                 taps(false, 0, [-32, 31]),
             ],
+            Case::Run => vec![
+                taps(false, 0, p.offset),
+                taps(false, 1, [-32, 31]),
+                taps(false, 2, p.offset),
+                taps(false, 3, [-32, 31]),
+            ],
             Case::Integer => vec![taps(false, 0, p.offset), taps(true, 3, p.offset)],
         }
     }
@@ -293,6 +301,28 @@ fn run(g: &Gpu, k: &Kernel, case: Case, size: [usize; 2], grid: Grid) {
                 );
             }
         }
+    }
+}
+
+#[test]
+#[ignore = "requires Metal 4 hardware"]
+fn dispatch_gather_runs() {
+    let g = Gpu::new();
+    let rs = signature();
+    let opts = CompileOptions::default();
+    let req = CompileRequest::new(RUN, Some(&rs), &opts);
+    let tr = translate_with_passes(
+        &req,
+        Passes {
+            gather_runs: true,
+            ..Passes::NONE
+        },
+    )
+    .unwrap();
+    assert!(tr.optimizations.iter().any(|o| o.pass == "gather_runs"));
+    let k = g.native(&tr);
+    for size in [[7, 5], [1, 1], [16383, 1], [1, 16384]] {
+        run(&g, &k, Case::Run, size, Grid::Stress);
     }
 }
 

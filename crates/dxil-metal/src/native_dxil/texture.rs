@@ -27,7 +27,7 @@ pub(super) use sample_guards::SampleGuards;
 mod gather;
 mod lod;
 pub(super) use explicit::check_sampling;
-pub(super) use gather::declarations as gather_declarations;
+pub(super) use gather::{coord as gather_coord, declarations as gather_declarations};
 pub(super) use lod::{
     paired_guard, paired_sample, shared_filters, shared_gradients, shared_levels, shared_zero_lod, LevelCalls,
 };

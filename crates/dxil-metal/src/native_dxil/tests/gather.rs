@@ -3,6 +3,80 @@ use crate::runtime::DescriptorTableEntry as Slot;
 use ir::{Data, Inst, Op, Shader, Value, UINT};
 
 pub(super) const COLOR: &[u8] = include_bytes!("../fixtures/gather.dxil");
+pub(super) const RUN: &[u8] = include_bytes!("../fixtures/gather_run.dxil");
+
+#[test]
+fn gather_runs_preserve_slots_offsets_and_components() {
+    let rs = signature();
+    let opts = CompileOptions::default();
+    for bytes in [RUN, COLOR, INTEGER, PIXEL] {
+        let req = CompileRequest::new(bytes, Some(&rs), &opts);
+        let tr = |gather_runs| {
+            translate_with_passes(
+                &req,
+                Passes {
+                    gather_runs,
+                    ..Passes::NONE
+                },
+            )
+            .unwrap()
+        };
+        let before = tr(false);
+        let mut after = tr(true);
+        if bytes != RUN {
+            assert_eq!(before, after);
+            continue;
+        }
+        assert_eq!(after.msl.matches("pf_gather_coord(float2(").count(), 2);
+        assert_eq!(after.msl.matches("if (!is_null_texture(t.tex))").count(), 1);
+        assert_eq!(after.msl.matches(".gather(").count(), 4);
+        for c in ["x", "y", "z", "w"] {
+            assert_eq!(after.msl.matches(&format!("component::{c}")).count(), 1);
+        }
+        assert_eq!(
+            after
+                .optimizations
+                .iter()
+                .filter(|o| o.pass == "gather_runs")
+                .count(),
+            1
+        );
+        after.optimizations.retain(|o| o.pass != "gather_runs");
+        after.msl = before.msl.clone();
+        assert_eq!(before, after);
+    }
+}
+
+#[test]
+fn gather_runs_stop_at_dependent_coordinates() {
+    let rs = signature();
+    let mut shader = imported(RUN);
+    let mut plan = verify::prepare(&mut shader, Some(&rs)).unwrap();
+    link_access(&mut shader, Some(&rs), &mut plan, Some(Passes::NONE)).unwrap();
+    compute_guards(&shader, &mut plan);
+    let runs = |ir: &Shader| {
+        let mut changes = Vec::new();
+        emit::GatherRuns::derive(ir, &plan, &mut changes);
+        changes.len()
+    };
+    assert_eq!(runs(&shader), 1);
+    let code = &mut shader.blocks[0].code;
+    let sites: Vec<_> = code
+        .iter()
+        .enumerate()
+        .filter_map(|(j, i)| matches!(i.op, Op::Dx { opcode: 73, .. }).then_some(j))
+        .collect();
+    let first = code[sites[0]].result.unwrap();
+    let lane = code[sites[0] + 1..sites[1]]
+        .iter()
+        .find(|i| matches!(i.op, Op::Extract(0)) && i.args == [first])
+        .unwrap()
+        .result
+        .unwrap();
+    code[sites[2]].args[2] = lane;
+    assert_eq!(runs(&shader), 0);
+}
+
 const DEPTH: &[u8] = include_bytes!("../fixtures/gather_depth.dxil");
 const RAW: &[u8] = include_bytes!("../fixtures/gather_raw.dxil");
 pub(super) const INTEGER: &[u8] = include_bytes!("../fixtures/gather_int.dxil");

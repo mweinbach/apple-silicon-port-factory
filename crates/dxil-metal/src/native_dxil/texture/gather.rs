@@ -72,6 +72,21 @@ pub(in crate::native_dxil) fn declarations(s: &mut String, ir: &Shader, plan: &P
     }
 }
 
+pub(in crate::native_dxil) fn coord(ir: &Shader, i: &Inst) -> Result<String> {
+    let a = &i.args;
+    let v = |j: usize| value(ir, a[j]);
+    let offset = if ir.undef(a[6]) {
+        "uint2(0)".to_owned()
+    } else {
+        format!("uint2({}, {})", v(6)?, v(7)?)
+    };
+    Ok(format!(
+        "pf_gather_coord(float2({}, {}), float2(t.tex.get_width(), t.tex.get_height()), {offset})",
+        v(2)?,
+        v(3)?
+    ))
+}
+
 /// Called inside the null texture guard. The original sampler addresses
 /// the four taps, in the same order on Metal and D3D.
 pub(super) fn emit(
@@ -83,20 +98,11 @@ pub(super) fn emit(
     vector: &str,
 ) -> Result<()> {
     let a = &i.args;
-    let v = |j: usize| value(ir, a[j]);
     let smp = sampler(plan, &plan.access[plan.handles[&a[1]]])?;
     let args = if dim.cube {
         dim.sample_coords(ir, &a[2..6])?
     } else {
-        let offset = if ir.undef(a[6]) {
-            "uint2(0)".to_owned()
-        } else {
-            format!("uint2({}, {})", v(6)?, v(7)?)
-        };
-        let mut coords = format!(
-            "pf_gather_coord(float2({}, {}), float2(t.tex.get_width(), t.tex.get_height()), {offset})",
-            v(2)?, v(3)?
-        );
+        let mut coords = coord(ir, i)?;
         dim.append_layer(&mut coords, ir, &a[2..6])?;
         coords.push_str(", int2(0)");
         coords

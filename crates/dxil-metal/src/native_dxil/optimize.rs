@@ -358,6 +358,8 @@ pub struct Passes {
     pub sample_priority: bool,
     /// Share identical coordinate work in consecutive fixed volume samples.
     pub sample_runs: bool,
+    /// Share snapped coordinates across consecutive fixed 2D gathers.
+    pub gather_runs: bool,
     /// Outline repeated guarded 2D level-zero samples in compute.
     pub share_zero_lod: bool,
     /// Specialize linear clamp on a tagged shared zero-level plane.
@@ -561,6 +563,7 @@ impl Passes {
         sample_join: false,
         sample_priority: false,
         sample_runs: false,
+        gather_runs: false,
         share_zero_lod: false,
         packed_zero_lod: false,
         paired_zero: false,
@@ -748,6 +751,7 @@ impl Default for Passes {
             sample_join: cfg!(feature = "experimental-sample-join"),
             sample_priority: cfg!(feature = "experimental-sample-priority"),
             sample_runs: cfg!(feature = "experimental-sample-runs"),
+            gather_runs: cfg!(feature = "experimental-gather-runs"),
             share_zero_lod: cfg!(feature = "experimental-shared-zero-lod"),
             packed_zero_lod: cfg!(feature = "experimental-packed-zero-lod"),
             paired_zero: cfg!(feature = "experimental-paired-zero"),
