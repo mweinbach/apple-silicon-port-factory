@@ -296,6 +296,8 @@ pub struct Passes {
     pub narrow_reads: bool,
     /// Omit a per-thread texture fence when no later operation can observe the write.
     pub terminal_texture_writes: bool,
+    /// Extend terminal_texture_writes to disjoint 2x2 tiles in one fixed UAV.
+    pub terminal_tiles: bool,
     /// Keep both sides of a closed compute texel update under one null check.
     pub texture_updates: bool,
     /// Guard a direct level-zero sample with the actual texture and sampler metadata.
@@ -534,6 +536,7 @@ impl Passes {
         dead_values: false,
         narrow_reads: false,
         terminal_texture_writes: false,
+        terminal_tiles: false,
         texture_updates: false,
         direct_zero_lod: false,
         rgb_words: false,
@@ -723,6 +726,7 @@ impl Default for Passes {
             dead_values: true,
             narrow_reads: true,
             terminal_texture_writes: true,
+            terminal_tiles: cfg!(feature = "experimental-terminal-tiles"),
             texture_updates: cfg!(feature = "experimental-texture-updates"),
             direct_zero_lod: cfg!(feature = "experimental-sample-lod"),
             rgb_words: cfg!(feature = "experimental-rgb-words"),
@@ -1146,7 +1150,7 @@ pub(super) fn run_with(
         select_lanes(ir, plan, true, &mut changes)?;
     }
     if passes.terminal_texture_writes && super::wave::is_compute(ir) {
-        terminal_texture_writes(ir, plan, &mut changes)?;
+        terminal_texture_writes(ir, plan, &mut changes, passes.terminal_tiles)?;
     }
     Ok(changes)
 }
@@ -1585,6 +1589,7 @@ fn terminal_texture_writes(
     ir: &Shader,
     plan: &mut Plan,
     changes: &mut Vec<Optimization>,
+    tiles: bool,
 ) -> Result<()> {
     if !plan
         .access
@@ -1634,9 +1639,64 @@ fn terminal_texture_writes(
                 i,
                 "no subsequent memory operation on any path, omit the per-thread texture fence",
             ));
+            if tiles && super::texture::fixed_uav_2d(r) {
+                if let Some(earlier) = terminal_tile(ir, &ir.blocks[b].code, &stores) {
+                    for store in earlier {
+                        plan.terminal_texture_writes.insert(store.loc);
+                        changes.push(Optimization::inst(
+                            "terminal_tiles",
+                            store,
+                            "only disjoint stores follow in a terminal 2x2 UAV tile",
+                        ));
+                    }
+                }
+            }
         }
     }
     Ok(())
+}
+
+/// The caller proved that no effect follows the last store on any path.
+/// Only cross pure instructions within this block. Requiring the same SSA
+/// handle keeps descriptor selection and all access qualifiers identical.
+fn terminal_tile<'a>(
+    ir: &Shader,
+    code: &'a [Inst],
+    stores: &BTreeMap<Location, usize>,
+) -> Option<[&'a Inst; 3]> {
+    let mut effects = code.iter().rev().filter(|i| !pure(i));
+    let d = effects.next()?;
+    let c = effects.next()?;
+    let b = effects.next()?;
+    let a = effects.next()?;
+    if ![a, b, c].iter().all(|i| {
+        matches!(i.op, Op::Dx { opcode: 67, .. })
+            && i.args[0] == d.args[0]
+            && stores[&i.loc] == 1
+    }) {
+        return None;
+    }
+
+    // Both base coordinates are even, including when the shift wraps.
+    // Setting bit zero gives the other texel on that axis. Require the
+    // Cartesian product, not just four different SSA coordinate pairs.
+    let operand = |id: Id, op: u32| {
+        let i = code.iter().find(|i| i.result == Some(id))?;
+        let [lhs, rhs] = i.args[..] else { return None };
+        (ir.values[id].ty == UINT
+            && matches!(i.op, Op::Binary { code, flags: 0 } if code == op)
+            && bits(&ir.values, rhs) == Some(1))
+        .then_some(lhs)
+    };
+    let (x, y) = (a.args[1], a.args[2]);
+    let (right, bottom) = (d.args[1], d.args[2]);
+    operand(x, 7)?;
+    operand(y, 7)?;
+    (operand(right, 11)? == x
+        && operand(bottom, 11)? == y
+        && b.args[1..3] == [right, y]
+        && c.args[1..3] == [x, bottom])
+        .then_some([a, b, c])
 }
 
 /// An indexed draw directory and the original table are immutable for a draw.

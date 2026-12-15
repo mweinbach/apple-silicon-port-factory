@@ -45,6 +45,7 @@ mod static_run;
 mod structured_words;
 mod storage;
 mod subgroup_captures;
+mod terminal_tiles;
 mod tessellation;
 mod uav;
 mod unsigned64;

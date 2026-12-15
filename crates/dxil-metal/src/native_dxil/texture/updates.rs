@@ -18,23 +18,7 @@ pub(in crate::native_dxil) struct Updates {
 }
 
 fn eligible(r: &ResourceAccess) -> bool {
-    r.class == Class::Uav
-        && matches!(r.kind, Kind::Texture2d { .. })
-        && matches!(r.binding, Binding::Table { .. })
-        && r.count == Some(1)
-        && r.index_value.is_none()
-        && r.root_index.is_none()
-        && r.mip_guard.is_none()
-        && r.inactive.is_none()
-        && !r.guarded_index()
-        && !r.nonuniform
-        && !r.comparison
-        && !r.atomic
-        && !r.raster_ordered
-        && !r.globally_coherent
-        && r.read
-        && r.write
-        && r.texel_load
+    fixed_uav_2d(r) && r.read && r.write && r.texel_load
 }
 
 // Counts include phi operands in any block and all exit selectors.

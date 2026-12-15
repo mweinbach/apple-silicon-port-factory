@@ -399,6 +399,21 @@ def planes():
     )
 
 
+
+def terminal_tiles():
+    # Coordinates wrap as i32. Only the low bit matters for separation
+    # within one thread. Other threads may have the same shifted base.
+    x, y = z.BitVecs("tile_x tile_y", 32)
+
+    def collision(a, b):
+        points = [(a, b), (a | 1, b), (a, b | 1), (a | 1, b | 1)]
+        return z.Not(z.Distinct(*(z.Concat(i, j) for i, j in points)))
+
+    check("terminal tile has four texels", collision(x << 1, y << 1), z.unsat)
+    check("unshifted horizontal base may alias", collision(x, y << 1), z.sat)
+    check("unshifted vertical base may alias", collision(x << 1, y), z.sat)
+
+
 if __name__ == "__main__":
     table_rows()
     half_carry()
@@ -408,3 +423,4 @@ if __name__ == "__main__":
     zero_level()
     gather_snap()
     planes()
+    terminal_tiles()

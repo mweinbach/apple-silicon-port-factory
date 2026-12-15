@@ -32,6 +32,23 @@ pub(super) use lod::{
     paired_guard, paired_sample, shared_filters, shared_gradients, shared_levels, shared_zero_lod, LevelCalls,
 };
 
+pub(super) fn fixed_uav_2d(r: &ResourceAccess) -> bool {
+    r.class == Class::Uav
+        && matches!(r.kind, Kind::Texture2d { .. })
+        && matches!(r.binding, Binding::Table { .. })
+        && r.count == Some(1)
+        && r.index_value.is_none()
+        && r.root_index.is_none()
+        && r.mip_guard.is_none()
+        && r.inactive.is_none()
+        && !r.guarded_index()
+        && !r.nonuniform
+        && !r.comparison
+        && !r.atomic
+        && !r.raster_ordered
+        && !r.globally_coherent
+}
+
 /// Coordinate arity, offset arity and the array axis are independent. For
 /// example a 2D array takes three coordinates but only two address offsets.
 #[derive(Clone, Copy)]

@@ -295,6 +295,16 @@ of 2D sites with different component masks. Run the device comparisons with the 
 original inputs and fresh caches for each compiler. Compare against
 both the unoptimized native output and the independent reference.
 
+`experimental-terminal-tiles` extends the final texture store check to
+four writes through one fixed 2D UAV handle. Each base coordinate must
+be a left shift by one. Setting the low bit selects the next texel, even
+if the shift wrapped. The four stores must cover the tile in row order,
+with only pure instructions between them and no later effect on any
+successor path. This removes three per-thread fences. It keeps all four
+writes, null checks and any earlier fence protecting a read. The proof
+concerns one thread and makes no claim about other threads' coordinates.
+Run `dispatch_terminal_tiles` and `reference_terminal_tiles` on Metal.
+
 ## Run focused checks
 
 With Python 3.9+ and `z3-solver` installed, run the
