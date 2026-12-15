@@ -38,8 +38,6 @@ int main(void) {
     }
 
     const char *sspicli_withheld[] = {
-        "CredMarshalTargetInfo",
-        "CredUnmarshalTargetInfo",
         "LogonUserExExW",
         "SecCacheSspiPackages",
         "SecDeleteUserModeContext",
@@ -49,7 +47,6 @@ int main(void) {
         "SspiDecryptAuthIdentityEx",
         "SspiEncryptAuthIdentity",
         "SspiEncryptAuthIdentityEx",
-        "SspiUnmarshalAuthIdentityInternal",
     };
     for (size_t i = 0; i < sizeof(sspicli_withheld) / sizeof(sspicli_withheld[0]); i++) {
         FARPROC fp = GetProcAddress(sspi, sspicli_withheld[i]);

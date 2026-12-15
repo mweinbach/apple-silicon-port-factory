@@ -68,11 +68,8 @@
 //!   320-byte Wine 12 `TlsData`, conflict with `ole_tls.rs!CleanupTlsOleState`
 //!   (which frees the current thread's `TlsData` and clears `TEB->ReservedForOle`),
 //!   and have no `IClipboardBroker` producer in `win32-rt`.
-//! - `InternalSetAptCallCtrlOnTlsIfRequired` (`#419`/`#520`):
-//!   Allocates and constructs private C++ `CAptCallCtrl` (`0x38` bytes in Win10
-//!   `10240` vs `0x30` bytes in Win11 `26100`) into private `tagSOleTlsData+0xb0`
-//!   solely for `ole32!CDdeObject::SendMsgAndWaitForReply`; conflicting private
-//!   layout with zero consumers in `win32-rt`.
+//! - `wait::controller513` uses the Win11 `0x30`-byte call controller layout
+//!   for classic STA waits rather than the older Win10 `0x38`-byte layout.
 //!
 //! SPDX-License-Identifier: LGPL-2.1-or-later
 

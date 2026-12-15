@@ -563,12 +563,21 @@ enum PrintfType {
 #[derive(Default)]
 struct PrintfSlots {
     indexed: Vec<Option<PrintfType>>,
+    // Opt in only for checked, non-positional diagnostic calls.
+    capture: Option<Vec<PrintfType>>,
     sequential: bool,
     overflow: bool,
 }
 
 impl PrintfSlots {
     fn record(&mut self, index: Option<usize>, ty: PrintfType) -> Option<()> {
+        if let Some(types) = &mut self.capture {
+            if index.is_some() || types.len() == ARG_MAX {
+                return None;
+            }
+            types.push(ty);
+            return Some(());
+        }
         let Some(index) = index else {
             self.sequential = true;
             return self.indexed.is_empty().then_some(());
@@ -586,6 +595,59 @@ impl PrintfSlots {
         *slot = Some(ty);
         Some(())
     }
+}
+
+/// Snapshot the format, Win64 slots and string arguments before formatting
+/// a bounded diagnostic. Use the same grammar for both passes, so `*` and
+/// length modifiers cannot desynchronize pointer validation. No %n or %Z.
+pub(crate) unsafe fn diagnostic_record(
+    slots: *const u64, count: usize, limit: usize,
+) -> Option<Vec<u8>> {
+    use crate::kernel32::guest;
+    let slot = |i: usize| {
+        if i >= count {
+            return None;
+        }
+        guest::read(slots.wrapping_add(i).cast()).ok().map(u64::from_le_bytes)
+    };
+    let mut format = guest::ansi(slot(0)? as *const u8, 4096).ok()?;
+    format.push(0);
+    let fmt = Fmt::Narrow(format.as_ptr());
+    let opts = LEGACY_MSVCRT_COMPATIBILITY | LEGACY_THREE_DIGIT_EXPONENTS;
+    let mut types = PrintfSlots { capture: Some(Vec::new()), ..Default::default() };
+    let mut unread = VaList::new(std::ptr::null());
+    format_pass::<true>(
+        fmt, Out::new(false, 0), opts, std::ptr::null_mut(), &mut unread,
+        Some(&mut types), Caller::Win32,
+    )?;
+
+    let mut strings = Vec::new();
+    let mut args = Vec::new();
+    for (i, ty) in types.capture?.into_iter().enumerate() {
+        let mut value = slot(i + 1)?;
+        if let PrintfType::String { wide, counted } = ty {
+            if counted {
+                return None;
+            }
+            if value != 0 {
+                let mut bytes = if wide {
+                    guest::wide(value as *const u16, 4096).ok()?.into_iter()
+                        .flat_map(u16::to_le_bytes).collect()
+                } else {
+                    guest::ansi(value as *const u8, 4096).ok()?
+                };
+                bytes.extend_from_slice(&[0, 0]);
+                value = bytes.as_ptr() as u64;
+                strings.push(bytes);
+            }
+        }
+        args.push(value);
+    }
+    let mut va = VaList::new(args.as_ptr().cast());
+    let out = format_pass::<true>(
+        fmt, Out::new(false, limit), opts, std::ptr::null_mut(), &mut va, None, Caller::Win32,
+    )?;
+    Some(units_to_bytes(&out.units))
 }
 
 impl Fmt {

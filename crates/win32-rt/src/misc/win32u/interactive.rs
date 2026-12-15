@@ -43,22 +43,70 @@ pub unsafe extern "win64" fn NtUserRegisterTouchPadCapable(capable: BOOL) -> BOO
     TRUE
 }
 
-// USER32 ordinal 2689. Window registrations are last-writer-wins, separate
-// from the thread count. They must never change the source of *other*
-// windows' messages or enable thread-wide touchpad enumeration.
+// USER32 ordinal 2689 (`win32kfull.sys` 26100 `0x2a3da0` -> `0x21f154`).
+// Window registrations require same-thread ownership, are last-writer-wins,
+// stay separate from the thread count, and opt the registered window into
+// real `PT_TOUCHPAD` `WM_POINTER*` contacts in `ptp298`.
 pub unsafe extern "win64" fn NtUserRegisterPrecisionTouchpadWindow(
     hwnd: HWND,
     capable: BOOL,
 ) -> BOOL {
-    let Some(w) = window::get(hwnd as usize) else {
-        return failed(err::ERROR_INVALID_WINDOW_HANDLE);
-    };
-    let mut d = w.data();
-    if d.destroying {
+    let h = hwnd as usize;
+    if h == 0 || h == window::DESKTOP_HWND {
         return failed(err::ERROR_INVALID_WINDOW_HANDLE);
     }
-    d.touchpad_capable = capable != FALSE;
+    let Some(w) = window::get(h) else {
+        return failed(err::ERROR_INVALID_WINDOW_HANDLE);
+    };
+    if w.data().destroying {
+        return failed(err::ERROR_INVALID_WINDOW_HANDLE);
+    }
+    if w.tid != crate::teb::thread_id() {
+        return failed(err::ERROR_ACCESS_DENIED);
+    }
+    let enable = capable != FALSE;
+    {
+        let mut d = w.data();
+        if d.destroying {
+            return failed(err::ERROR_INVALID_WINDOW_HANDLE);
+        }
+        if enable {
+            d.touchpad_registration.get_or_insert_with(|| std::sync::Arc::new(()));
+        } else {
+            d.touchpad_registration = None;
+        }
+    }
+    if !enable {
+        super::ptp298::on_window_touchpad_unregistered(h);
+    }
     TRUE
+}
+
+/// Resolves the nearest live, enabled window in `hwnd`'s self-or-ancestor chain
+/// currently registered via `NtUserRegisterPrecisionTouchpadWindow`.
+pub(crate) fn registered_touchpad_window(hwnd: usize) -> Option<std::sync::Arc<window::Window>> {
+    let mut cur = hwnd;
+    for _ in 0..64 {
+        if cur == 0 || cur == window::DESKTOP_HWND {
+            break;
+        }
+        let w = window::get(cur)?;
+        let (destroying, message_only, capable, parent) = {
+            let d = w.data();
+            (d.destroying, d.message_only, d.touchpad_registration.is_some(), d.parent)
+        };
+        if destroying || message_only {
+            break;
+        }
+        if capable && window::effective_child_enabled(w.hwnd) {
+            return Some(w);
+        }
+        if parent == cur {
+            break;
+        }
+        cur = parent;
+    }
+    None
 }
 
 pub unsafe extern "win64" fn NtUserSetAdditionalForegroundBoostProcesses(
@@ -375,11 +423,11 @@ mod tests {
             let hwnd = h as HWND;
             let w = window::get(h).unwrap();
             assert_eq!(NtUserRegisterPrecisionTouchpadWindow(hwnd, TRUE), TRUE);
-            assert!(w.data().touchpad_capable);
+            assert!(w.data().touchpad_registration.is_some());
             assert!(!touchpad_thread());
             assert_eq!(NtUserRegisterPrecisionTouchpadWindow(hwnd, FALSE), TRUE);
             assert_eq!(NtUserRegisterPrecisionTouchpadWindow(hwnd, FALSE), TRUE);
-            assert!(!w.data().touchpad_capable);
+            assert!(w.data().touchpad_registration.is_none());
             let group = NtUserSetAdditionalForegroundBoostProcesses;
             assert_eq!(group(hwnd, 1, null()), FALSE);
             assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
@@ -397,6 +445,75 @@ mod tests {
             assert_eq!(window::DestroyWindow(hwnd), TRUE);
             assert_eq!(group(hwnd, 0, null()), FALSE);
             assert_eq!(NtUserRegisterPrecisionTouchpadWindow(hwnd, TRUE), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_WINDOW_HANDLE);
+        }
+    }
+
+    #[test]
+    fn precision_touchpad_window_requires_same_thread_and_resolves_registered_target() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        unsafe {
+            assert_eq!(NtUserRegisterPrecisionTouchpadWindow(null_mut(), TRUE), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_WINDOW_HANDLE);
+            assert_eq!(
+                NtUserRegisterPrecisionTouchpadWindow(window::DESKTOP_HWND as HWND, TRUE),
+                FALSE
+            );
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_WINDOW_HANDLE);
+
+            let h = window::create_virtual_dialog_hwnd(
+                "PtpSameThreadTest",
+                "",
+                0,
+                WNDPROC_HANDLE_DEF_WINDOW_W,
+            );
+            let hwnd = h as HWND;
+            let w = window::get(h).unwrap();
+
+            assert!(registered_touchpad_window(h).is_none());
+            crate::teb::set_last_error(0x2a3d_0001);
+            assert_eq!(NtUserRegisterPrecisionTouchpadWindow(hwnd, TRUE), TRUE);
+            assert_eq!(crate::teb::last_error(), 0x2a3d_0001);
+            assert!(w.data().touchpad_registration.is_some());
+            assert_eq!(registered_touchpad_window(h).map(|t| t.hwnd), Some(h));
+
+            // Foreign thread cannot unregister or register another thread's window.
+            let foreign = std::thread::spawn(move || {
+                let h_foreign = h as HWND;
+                let r_off = NtUserRegisterPrecisionTouchpadWindow(h_foreign, FALSE);
+                let e_off = crate::teb::last_error();
+                let r_on = NtUserRegisterPrecisionTouchpadWindow(h_foreign, TRUE);
+                let e_on = crate::teb::last_error();
+                (r_off, e_off, r_on, e_on)
+            })
+            .join()
+            .unwrap();
+            assert_eq!(
+                foreign,
+                (
+                    FALSE,
+                    err::ERROR_ACCESS_DENIED,
+                    FALSE,
+                    err::ERROR_ACCESS_DENIED,
+                )
+            );
+            assert!(w.data().touchpad_registration.is_some());
+
+            assert_eq!(NtUserRegisterPrecisionTouchpadWindow(hwnd, FALSE), TRUE);
+            assert!(w.data().touchpad_registration.is_none());
+            assert!(registered_touchpad_window(h).is_none());
+
+            // Foreign thread cannot register an unregistered window either.
+            let foreign_on = std::thread::spawn(move || {
+                let r = NtUserRegisterPrecisionTouchpadWindow(h as HWND, TRUE);
+                (r, crate::teb::last_error())
+            })
+            .join()
+            .unwrap();
+            assert_eq!(foreign_on, (FALSE, err::ERROR_ACCESS_DENIED));
+            assert!(w.data().touchpad_registration.is_none());
+
+            assert_eq!(window::DestroyWindow(hwnd), TRUE);
         }
     }
 

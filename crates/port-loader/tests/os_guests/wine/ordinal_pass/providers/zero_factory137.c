@@ -6,9 +6,7 @@
 //   - #227 RegisterScaleChangeSink (device-scoped IScaleChangeSink + RevokeScaleChangeNotifications,
 //     executable slot validation, reentrant cross-revoke, generation-aware dispatch)
 //
-// Withheld Wine stub ordinals (#117 CreateRandomAccessStreamOnPlaceholderFile,
-// #225 CanOverrideScaleFactor, #226 GetScalingOverride) are verified to remain
-// distinct unresolved stub thunks without invoking them.
+// Check that the stream and scale ordinals are distinct from the factory routes.
 #undef _WIN32_WINNT
 #include "check.h"
 #include <stddef.h>
@@ -350,8 +348,7 @@ int main(void) {
         CHECK(probe_sink.refs == 1);
     }
 
-    // Withheld Wine exception-backed ordinals (#117, #225, #226) remain
-    // distinct unresolved stub thunks and are never invoked.
+    // Their behavior is exercised in the placeholder and scale guests.
     FARPROC pOrd117 = GetProcAddress(shcore, MAKEINTRESOURCEA(117));
     FARPROC pOrd225 = GetProcAddress(shcore, MAKEINTRESOURCEA(225));
     FARPROC pOrd226 = GetProcAddress(shcore, MAKEINTRESOURCEA(226));

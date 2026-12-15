@@ -77,8 +77,15 @@ mod tests {
     use super::*;
     use std::ptr::{null, null_mut};
 
+    const MB_HELP: u32 = 0x4000;
+    const MB_DEFAULT_DESKTOP_ONLY: u32 = 0x20000;
+    const ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION: u32 = 1459;
+
     #[test]
     fn installer_message_box_uses_user32_validation_without_showing_a_window() {
+        let _serial = crate::user32::TEST_SERIAL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let _: unsafe extern "win64" fn(HWND, LPCSTR, LPCSTR, u32, u16, u32) -> u32 =
             MsiMessageBoxA;
         let _: unsafe extern "win64" fn(HWND, LPCWSTR, LPCWSTR, u32, u16, u32) -> u32 =
@@ -100,10 +107,25 @@ mod tests {
             assert_eq!(MsiMessageBoxA(null_mut(), null(), null(), 7, 0, 0), 0);
             assert_eq!(crate::teb::last_error(), ERROR_INVALID_FLAGS);
             assert_eq!(
-                MsiMessageBoxW(null_mut(), null(), null(), 0x4000, 0x409, 0),
+                MsiMessageBoxW(
+                    null_mut(),
+                    null(),
+                    null(),
+                    MB_DEFAULT_DESKTOP_ONLY,
+                    0x409,
+                    0
+                ),
                 0
             );
             assert_eq!(crate::teb::last_error(), ERROR_NOT_SUPPORTED);
+            assert_eq!(
+                MsiMessageBoxW(null_mut(), null(), null(), MB_HELP, 0x409, 0),
+                0
+            );
+            assert_eq!(
+                crate::teb::last_error(),
+                ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION
+            );
             assert_eq!(MsiMessageBoxExA(null_mut(), null(), null(), 7, 1, 0, 0), 0);
             assert_eq!(crate::teb::last_error(), ERROR_NOT_SUPPORTED);
             assert_eq!(MsiMessageBoxExW(null_mut(), null(), null(), 7, 0, 0, 2), 0);

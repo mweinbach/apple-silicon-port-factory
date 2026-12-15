@@ -10,7 +10,8 @@
 //! - `CorBindToRuntimeByPathEx(LPCWSTR, BOOL*, DWORD) -> HRESULT`
 //! - `CorDllMainWorker(HINSTANCE, DWORD, LPVOID) -> BOOL`
 //! - `LoadLibraryWithPolicyShim(LPCWSTR, LPCWSTR, BOOL, HMODULE*) -> HRESULT`
-//! - `GetTargetForVTableEntry(HINSTANCE, LPVOID*) -> LPVOID` (read-only)
+//! - `GetTargetForVTableEntry(HINSTANCE, LPVOID*) -> LPVOID`
+//! - `SetTargetForVTableEntry(HINSTANCE, LPVOID*, LPVOID)` for writable guest data
 
 use super::runtime::{file_error, load_framework_library, parse_version};
 use crate::kernel32::{
@@ -337,11 +338,30 @@ pub unsafe extern "win64" fn GetTargetForVTableEntry(
     _hinst: usize,
     entry: *const *const c_void,
 ) -> *mut c_void {
-    if entry.is_null() || inaccessible(entry as usize, size_of::<*const c_void>(), false).is_some()
+    use crate::kernel32::memory;
+    let mut bytes = [0; size_of::<usize>()];
+    if !memory::guest_io_accessible(entry as usize, bytes.len(), false)
+        || memory::read_guest_io_bytes(entry.cast(), &mut bytes).is_err()
     {
         return null_mut();
     }
-    entry.read_unaligned() as *mut c_void
+    usize::from_ne_bytes(bytes) as *mut c_void
+}
+
+/// `mscoreei` x64 RVA 0x39940 writes R8 to the slot in RDX. The caller
+/// type in mscorwks.pdb is `void(HINSTANCE, BYTE **, BYTE *)`. Only accept
+/// slots already writable in one guest data region. Never make code writable.
+pub unsafe extern "win64" fn SetTargetForVTableEntry(
+    _hinst: usize,
+    entry: *mut *mut c_void,
+    target: *mut c_void,
+) {
+    use crate::kernel32::memory;
+    // Pin the private mapping through the store so VirtualFree or a
+    // protection change cannot replace the validated slot under us.
+    let _ = memory::with_private_rw_ranges(&[(entry as usize, size_of::<usize>())], || {
+        entry.write_unaligned(target);
+    });
 }
 
 #[cfg(test)]
@@ -349,6 +369,24 @@ mod tests {
     use super::*;
     use crate::strings::from_wide;
     use std::ptr::null;
+
+    #[test]
+    fn vtable_fixup_updates_only_writable_guest_slots() {
+        use crate::kernel32::memory::*;
+        unsafe {
+            let mem = VirtualAlloc(null_mut(), 0x4000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            assert!(!mem.is_null());
+            let slot = mem.cast::<u8>().add(1).cast();
+            SetTargetForVTableEntry(0, slot, mem);
+            assert_eq!(GetTargetForVTableEntry(0, slot.cast()), mem);
+            let mut old = 0;
+            assert_eq!(VirtualProtect(mem, 0x4000, PAGE_READONLY, &mut old), TRUE);
+            SetTargetForVTableEntry(0, slot, null_mut());
+            assert_eq!(GetTargetForVTableEntry(0, slot.cast()), mem);
+            assert_eq!(query(mem as usize).unwrap().protect, PAGE_READONLY);
+            assert_eq!(VirtualFree(mem, 0, MEM_RELEASE), TRUE);
+        }
+    }
 
     #[test]
     fn get_cor_root_directory_sizing_unaligned_and_errors() {

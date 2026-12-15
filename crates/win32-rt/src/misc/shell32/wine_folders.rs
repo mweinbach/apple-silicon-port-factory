@@ -112,6 +112,7 @@ fn mark(path: &str, directory: bool) -> Result<(), HRESULT> {
 struct Section {
     entries: Vec<(String, Option<String>)>,
     units: usize,
+    original: Vec<u16>,
 }
 
 impl Section {
@@ -155,7 +156,10 @@ impl Section {
         if n >= MAX_SECTION - 2 {
             return Err(INSUFFICIENT_BUFFER);
         }
-        Self::from_list(&String::from_utf16(&buffer[..n]).map_err(|_| BAD_DATA)?)
+        let mut section = Self::from_list(&String::from_utf16(&buffer[..n]).map_err(|_| BAD_DATA)?)?;
+        buffer.truncate(n);
+        section.original = buffer;
+        Ok(section)
     }
 
     fn from_list(list: &str) -> Result<Self, HRESULT> {
@@ -171,7 +175,7 @@ impl Section {
                 entries.push((line.to_owned(), None));
             }
         }
-        Ok(Self { entries, units })
+        Ok(Self { entries, units, original: Vec::new() })
     }
 
     fn key_matches(left: &str, right: &str) -> bool {
@@ -233,6 +237,7 @@ impl Section {
             {
                 return Err(last_failure());
             }
+            crate::misc::windows_storage::profile498::invalidate(filename);
         }
         // Each profile write has completed. A provider that cannot store
         // the attributes must not silently report a fully applied change.
@@ -417,6 +422,8 @@ unsafe fn custom_settings(
             write_wide_buf(name, text.ptr, text.chars as usize);
             addr_of_mut!((*settings).icon_index).write_unaligned(index);
         }
+        drop(_guard);
+        crate::misc::windows_storage::profile498::record(&filename, &existing.original);
         return Ok(());
     }
 

@@ -84,31 +84,16 @@
 //!   `};`
 //!   `// @exports EnableHookObject GetHookInterface HkOleRegisterObject InternalAppInvokeExceptionFilter InternalCallAsProxyExceptionFilter InternalCallFrameExceptionFilter InternalCanMakeOutCall InternalServerExceptionFilter`
 //!
-//! # Withheld remaining rows (46 of 57)
+//! # Remaining exceptions in this group
 //! Withheld to avoid inert no-ops, failure-only shims, RPCSS/SCM brokering, or
 //! private internal `combase` C++ layouts:
 //! - Inert / retired / `CO_E_NOT_SUPPORTED`: `CoQueryReleaseObject` (ICF `S_FALSE`),
 //!   `CoUnloadingWOW` (both DLLs, inert `S_OK`), `InternalSetOleThunkWowPtr`
 //!   (`ret 0`), `InternalStubInvoke` (`CO_E_NOT_SUPPORTED`), `CoGetTIDFromIPID`
 //!   and `I_RemoteMain` (not exported in Win10; private IPID / NT4 RPCSS).
-//! - RPCSS/SCM/COM+ catalog RPCs: `CoRetireServer`, `GetCatalogHelper`,
-//!   `InternalDoATClassCreate`, `InternalGetWindowPropInterface`,
-//!   `InternalRegisterWindowPropInterface`, `InternalNotifyDDStartOrStop`,
+//! - RPCSS/SCM/COM+ catalog RPCs: `CoRetireServer`, `InternalNotifyDDStartOrStop`,
 //!   `UpdateDCOMSettings` (both DLLs), `UpdateProcessTracing`.
-//! - Private internal `combase` C++ layouts / AppVerifier: `CleanupOleStateInAllTls`,
-//!   `ClearCleanupFlag`, `SetCleanupFlag`, `CoCreateObjectInContext`,
-//!   `CoDeactivateObject`, `CoReactivateObject`, `CoPopServiceDomain`,
-//!   `CoPushServiceDomain`, `CoVrfCheckThreadState`, `CoVrfGetThreadState`,
-//!   `CoVrfReleaseThreadState`, `DcomChannelSetHResult`,
-//!   `InternalCCGetClassInformationForDde`, `InternalCCGetClassInformationFromKey`,
-//!   `InternalCCSetDdeServerWindow`, `InternalCMLSendReceive`,
-//!   `InternalCallerIsAppContainer`, `InternalCoRegisterSurrogatedObject`,
-//!   `InternalCompleteObjRef`, `InternalCreateCAggId`,
-//!   `InternalCreateIdentityHandler`, `InternalFillLocalOXIDInfo`,
-//!   `InternalFreeObjRef`, `InternalMarshalObjRef`, `InternalOleModalLoopBlockFn`,
-//!   `InternalReleaseMarshalObjRef`, `InternalSTAInvoke`,
-//!   `InternalSetAptCallCtrlOnTlsIfRequired`, `InternalUnmarshalObjRef`,
-//!   `NdrOleInitializeExtension`.
+//! - Private `combase` clipboard TLS state: `CleanupOleStateInAllTls`.
 //!
 //! SPDX-License-Identifier: LGPL-2.1-or-later
 

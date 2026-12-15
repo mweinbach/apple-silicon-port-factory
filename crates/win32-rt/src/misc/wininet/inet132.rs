@@ -50,7 +50,7 @@
 //!   `<INCLUDE>`/`<EXCLUDE>`/`<METHOD>` evaluation, and `<POLICIES><POLICY>`
 //!   fragment selection.
 //!
-//! # Intentionally left unresolved (7 remaining `wininet.dll` rows)
+//! # Intentionally left unresolved (3 remaining `wininet.dll` rows)
 //! - `InternetOpenServerPushParse` and `InternetServerPushParse`: absent from
 //!   retail x64 Windows 10 `wininet.dll` (`10240.16384`, `14393.479`) and their
 //!   matched `wininet.pdb` files, absent from WinSDK `WinInet.h`/`Winineti.h`
@@ -59,25 +59,11 @@
 //!   WinINet export indexes confirm both were undocumented 32-bit-only IE4
 //!   exports present solely in `wininet.dll` 4.71/4.72 and removed in 5.0+.
 //!   No verifiable signature or handle ABI exists.
-//! - `ForceNexusLookup` (`14393.479` RVA `0x144660`, `10240.16384` RVA `0x16aa10`)
-//!   and `ForceNexusLookupExW` (`14393.479` RVA `0x1446b0`, `10240.16384` RVA
-//!   `0x16aa60`): call `PP_InitContext` -> `WININET_SESSION::GetDAInfoFromPPNexus`
-//!   -> `PP_FreeContext`, performing outbound HTTPS requests to Microsoft
-//!   Passport/Live ID Nexus servers (disallowed by no-external-network and
-//!   no-Passport-provider rules).
-//! - `InternetAutodialCallback` (`14393.479` RVA `0x108d80`, `10240.16384` RVA
-//!   `0x123e40`): reduced to WPP ETW trace logging + `ret` (void no-op) in
-//!   retail Windows 10; historically a Winsock2 RAS modem autodial hook.
 //! - `ShowCertificate` (`14393.479` RVA `0x14d2e0`, `10240.16384` RVA `0x1734c0`):
 //!   absent from WinSDK `WinInet.h`/`Winineti.h`, collapsed in retail Win10 to a
 //!   failure-only `ERROR_CALL_NOT_IMPLEMENTED` (`0x78`) stub shared with
 //!   `ShowClientAuthCerts` and `ParseX509EncodedCertificateForListBoxEntry`;
 //!   second argument struct type is not declared in any public WinSDK header.
-//! - `UrlZonesDetach` (`14393.479` RVA `0x148940`, `10240.16384` RVA `0x16eb10`):
-//!   `VOID WINAPI UrlZonesDetach(VOID)` releases WinINet's cached process-global
-//!   `g_pSecMgr`/`g_pZoneMgr` COM pointers under `g_csZoneMgr`. Existing WinINet
-//!   modules in this runtime do not maintain cached COM zone-manager singletons,
-//!   so exporting `UrlZonesDetach` alone would be a void no-op.
 //!
 //! # Documented limits
 //! - Strictly guest-local: documents are streamed only from the guest's WinINet

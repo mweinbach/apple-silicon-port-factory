@@ -193,6 +193,9 @@ pub(super) unsafe fn compose(w: &window::Window, dc: usize) -> bool {
         .map(|(&id, feedback)| (id, feedback.clone()))
         .collect::<Vec<_>>();
     for (id, feedback) in items {
+        if crate::misc::win32u::visual297::is_contact_hidden(id) {
+            continue;
+        }
         let Some(current) = sample(id) else { continue };
         let events = feedback.active(current);
         if events != 0

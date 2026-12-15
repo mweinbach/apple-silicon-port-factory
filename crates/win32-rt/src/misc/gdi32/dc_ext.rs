@@ -697,7 +697,9 @@ pub unsafe extern "win64" fn GetRandomRgn(hdc: usize, hrgn: usize, code: i32) ->
     let Some(Obj::Region(dst)) = m.get_mut(&hrgn) else {
         return -1;
     };
-    *dst = region;
+    if dst.replace(region).is_none() {
+        return -1;
+    }
     1
 }
 
@@ -751,7 +753,9 @@ pub unsafe extern "win64" fn MirrorRgn(hwnd: usize, hrgn: usize) -> BOOL {
     let Some(Obj::Region(region)) = m.get_mut(&hrgn) else {
         return FALSE;
     };
-    mirror_region(region, width)
+    region
+        .mutate(|data| (mirror_region(data, width) != FALSE).then_some(TRUE))
+        .unwrap_or(FALSE)
 }
 
 // Pairwise unions avoid re-scanning all previous bands for every incoming

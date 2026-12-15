@@ -91,6 +91,85 @@ pub(in crate::misc) unsafe fn method(object: *mut c_void, slot: usize) -> ComRes
     validate_function(vtable.add(slot).read_unaligned())
 }
 
+/// A borrowed input that must still belong to the original mapping after a
+/// guest call. Static PE data cannot be pinned as a private heap reservation.
+pub(in crate::misc) struct InputWatch {
+    addr: usize,
+    len: usize,
+    image: Option<u64>,
+    reservation: Option<memory::GuestReservation>,
+    watch: crate::heap::OutputWatch,
+}
+
+impl InputWatch {
+    pub(in crate::misc) unsafe fn capture(addr: usize, len: usize) -> ComResult<Self> {
+        let watch = crate::heap::OutputWatch::new(addr, len).ok_or(E_POINTER)?;
+        check(addr as *const u8, len, false).map_err(|_| E_POINTER)?;
+        let image = memory::image_generation(addr, len);
+        let reservation = if image.is_none() {
+            crate::heap::private_output_reservation(addr, len).map_err(|_| E_POINTER)?
+        } else {
+            None
+        };
+        Ok(Self { addr, len, image, reservation, watch })
+    }
+
+    pub(in crate::misc) fn live(&self) -> bool {
+        self.watch.with_live(|| {
+            if let Some(token) = self.reservation {
+                return memory::with_heap_spans(&[(token, self.addr, self.len, false)], || ()).is_some();
+            }
+            memory::image_generation(self.addr, self.len) == self.image
+                && memory::inaccessible(self.addr, self.len, false).is_none()
+        }).unwrap_or(false)
+    }
+}
+
+/// Pin the identity of the object, its vtable and the exact callback targets
+/// before entering guest code. Only the requested slots need to be callable.
+pub(in crate::misc) struct MethodWatch<const N: usize> {
+    object: InputWatch,
+    table: InputWatch,
+    slots: [(usize, usize, Option<u64>); N],
+}
+
+impl<const N: usize> MethodWatch<N> {
+    pub(in crate::misc) fn overlaps(&self, range: std::ops::Range<usize>) -> bool {
+        [&self.object, &self.table].iter().any(|input| {
+            input.addr < range.end && range.start < input.addr.saturating_add(input.len)
+        })
+    }
+
+    pub(in crate::misc) unsafe fn capture(object: *mut c_void, slots: [usize; N]) -> ComResult<Self> {
+        let object = InputWatch::capture(object as usize, size_of::<usize>())?;
+        let table = (object.addr as *const usize).read_unaligned();
+        let len = slots.iter().max().and_then(|s| s.checked_add(1))
+            .and_then(|n| n.checked_mul(size_of::<usize>())).ok_or(E_POINTER)?;
+        let table = InputWatch::capture(table, len)?;
+        let mut targets = [(0, 0, None); N];
+        for (entry, slot) in targets.iter_mut().zip(slots) {
+            let target = method(object.addr as *mut c_void, slot)?;
+            *entry = (slot, target, memory::callback_generation(target));
+        }
+        Ok(Self { object, table, slots: targets })
+    }
+
+    pub(in crate::misc) unsafe fn target(&self, slot: usize) -> ComResult<usize> {
+        if !self.object.live() || !self.table.live()
+            || (self.object.addr as *const usize).read_unaligned() != self.table.addr
+        {
+            return Err(E_POINTER);
+        }
+        let &(_, target, generation) = self.slots.iter().find(|s| s.0 == slot).ok_or(E_POINTER)?;
+        if method(self.object.addr as *mut c_void, slot)? != target
+            || memory::callback_generation(target) != generation
+        {
+            return Err(E_POINTER);
+        }
+        Ok(target)
+    }
+}
+
 // Shared by direct IDispatch callbacks, which have no enclosing vtable.
 pub(in crate::misc) fn validate_function(target: usize) -> ComResult<usize> {
     if target == 0 {
@@ -2168,6 +2247,30 @@ mod tests {
 
     unsafe fn refs(object: *mut c_void) -> u32 {
         ComObj::<TestObject>::ref_count(object.cast())
+    }
+
+    #[test]
+    fn callback_watch_rejects_slot_table_and_allocation_replacement() {
+        unsafe {
+            let obj = test_object(false, false);
+            let original = obj.cast::<*const usize>().read_unaligned();
+            let mut table = [original.add(1).read_unaligned(), original.add(2).read_unaligned()];
+            let view = crate::heap::ProcessView::new(9).unwrap();
+            let cell = view.as_ptr().cast::<u8>().add(1).cast::<*const usize>();
+            cell.write_unaligned(table.as_ptr());
+            let watch = MethodWatch::capture(cell.cast(), [0, 1]).unwrap();
+            assert_eq!(watch.target(0), Ok(table[0]));
+            table.swap(0, 1);
+            assert_eq!(watch.target(0), Err(E_POINTER));
+            table.swap(0, 1);
+            cell.write_unaligned(original.add(1));
+            assert_eq!(watch.target(1), Err(E_POINTER));
+            cell.write_unaligned(table.as_ptr());
+            assert_eq!(watch.target(1), Ok(table[1]));
+            drop(view);
+            assert_eq!(watch.target(1), Err(E_POINTER));
+            com_call_release(obj);
+        }
     }
 
     fn apartment(model: u32, test: impl FnOnce() + Send + 'static) {

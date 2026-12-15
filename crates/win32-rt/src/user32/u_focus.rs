@@ -36,19 +36,12 @@
 //!   (cursor-position routing with focus fallback).
 //!
 //! # Audited candidates intentionally left unimplemented
-//! - `#2572` (`0x12c20`) `IsCoreWindow`: reads `tagWND+0xe9` bit 1; no guest
-//!   CoreWindow HWND producer exists (`NtUserSetCoreWindow` `#2571` is
-//!   unimplemented and `Windows.UI.Core.CoreWindow::GetForCurrentThread`
-//!   returns `NULL`), so implementing it would be an always-`FALSE` classifier.
 //! - `#2574` (`0x15d00`) `IsShellManagedWindow`: reads `tagWND+0xe8` bit 6;
 //!   no shell-window-management producer exists (see `win32u::wndactions`), so
 //!   implementing it would be an always-`FALSE` classifier.
 //! - `#2576` (`0x74360`) `NtUserSetCoreWindowPartner` (`SetCoreWindowPartner`),
 //!   `#2578` (`0x73eb0`) `NtUserNavigateFocus` (`NavigateFocus`),
-//!   `#2579` (`0x74650`) `NtUserSetWindowShowState` (`SetWindowShowState`),
-//!   `#2581` (`0x63f40`) `GetWindowTrackInfoAsync`,
-//!   `#2585` (`0x74840`) `NtUserUpdateWindowTrackingInfo`
-//!   (`UpdateWindowTrackingInfo`): pure tail-jump thunks to unimplemented
+//!   are tail-jump thunks to unimplemented
 //!   `win32u` syscalls with unverified or conflicting ABIs and/or no guest
 //!   consumer (see `win32u::wndactions`).
 //! - `#2599` (`0x57980`) `HasDeferredKeyboardInput`: tail-jumps to
@@ -187,6 +180,26 @@ mod tests {
         );
         assert!(!hwnd.is_null());
         hwnd
+    }
+
+    #[test]
+    fn core_window_creation_and_reparent_use_distinct_parent_bits() {
+        unsafe {
+            let root = make_window("rt_core_root", ws::POPUP, 0, 0, 80, 60, null_mut());
+            let child = make_window("rt_core_child", ws::CHILD, 0, 0, 40, 30, root);
+            assert_eq!(win32u::NtUserSetCoreWindow(root, 1), 1);
+            let leaf = make_window("rt_core_leaf", ws::CHILD, 0, 0, 20, 10, child);
+            assert_eq!(window::is_core_window(leaf), 1);
+            assert_eq!(window::set_parent(leaf, root), child);
+            assert_eq!(window::is_core_window(leaf), 1);
+            assert_eq!(window::set_parent(leaf, child), root);
+            assert_eq!(window::is_core_window(leaf), 0);
+            assert_eq!(window::SetCoreWindow(root, 0), 1);
+            assert_eq!(window::is_core_window(child), 0);
+            assert_ne!(window::DestroyWindow(root), 0);
+            assert_eq!(window::is_core_window(leaf), 0);
+            assert_eq!(crate::teb::last_error(), e::INVALID_WINDOW_HANDLE);
+        }
     }
 
     #[test]

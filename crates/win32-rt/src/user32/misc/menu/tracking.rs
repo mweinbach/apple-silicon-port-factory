@@ -18,6 +18,7 @@ const TPM_RIGHTBUTTON: u32 = 2;
 const TPM_NONOTIFY: u32 = 0x80;
 const TPM_RETURNCMD: u32 = 0x100;
 const MNS_NOTIFYBYPOS: u32 = 0x0800_0000;
+const MNS_DRAGDROP: u32 = 0x2000_0000;
 const HILITE: u32 = 0x80;
 const POPUP_ALREADY_ACTIVE: u32 = 1446;
 const WM_CANCELMODE: u32 = 0x1f;
@@ -31,13 +32,20 @@ const WM_MENUCOMMAND: u32 = 0x126;
 const WM_ENTERMENULOOP: u32 = 0x211;
 const WM_EXITMENULOOP: u32 = 0x212;
 
-// Only identity, cancellation and screen geometry are shared. Never hold
-// this or the HMENU registry lock across callbacks or window creation.
+// Never hold this or the HMENU registry lock across callbacks or window creation.
 struct Active {
     tid: u32,
+    owner: usize,
     root: usize,
     ended: bool,
-    geometry: Vec<(usize, Vec<RECT>)>,
+    geometry: Vec<PopupGeometry>,
+    drag_boundary: Option<(usize, u32, u32)>,
+}
+
+struct PopupGeometry {
+    menu: usize,
+    bounds: RECT,
+    rows: Vec<RECT>,
 }
 
 fn active() -> MutexGuard<'static, Vec<Active>> {
@@ -49,8 +57,8 @@ pub(super) fn active_rows(menu: usize) -> Option<Vec<RECT>> {
     active()
         .iter()
         .flat_map(|state| &state.geometry)
-        .find(|(handle, _)| *handle == menu)
-        .map(|(_, rows)| rows.clone())
+        .find(|pane| pane.menu == menu)
+        .map(|pane| pane.rows.clone())
 }
 
 pub unsafe extern "win64" fn EndMenu() -> BOOL {
@@ -68,12 +76,57 @@ pub unsafe extern "win64" fn EndMenu() -> BOOL {
 /// a drag operation has left the menu surface (`NtUserMNDragLeave`).
 pub(crate) fn mn_drag_leave() -> BOOL {
     let tid = crate::teb::thread_id();
-    let all = active();
-    if all.iter().any(|entry| entry.tid == tid && !entry.ended) {
+    let mut all = active();
+    if let Some(session) = all.iter_mut().rev().find(|entry| entry.tid == tid).filter(|s| !s.ended) {
+        session.drag_boundary = None;
         TRUE
     } else {
         FALSE
     }
+}
+
+/// Query the current popup directly. A recursive menu shadows its parent
+/// until it leaves the modal loop, even after EndMenu marks it for closure.
+pub(crate) fn mn_drag_hit(
+    pt: crate::user32::POINT,
+    gap: i32,
+) -> Option<(usize, usize, u32, u32)> {
+    let tid = crate::teb::thread_id();
+    let (root, owner) = {
+        let all = active();
+        let s = all.iter().rev().find(|s| s.tid == tid)?;
+        if s.ended { return None; }
+        (s.root, s.owner)
+    };
+    if !window::exists(owner) || registry().menus.get(&root)?.style & MNS_DRAGDROP == 0 {
+        return None;
+    }
+    let mut all = active();
+    let s = all.iter_mut().rev().find(|s| s.tid == tid)?;
+    if s.ended || s.root != root { return None; }
+    let Some(pane) = s.geometry.iter().rev().find(|p| p.bounds.contains(pt.x, pt.y)) else {
+        s.drag_boundary = None;
+        return None;
+    };
+    use crate::misc::win32u::focus301::{
+        MNGOF_BOTTOMGAP as BOTTOM, MNGOF_CROSSBOUNDARY as CROSS, MNGOF_TOPGAP as TOP,
+    };
+    let (index, edge) = pane.rows.iter().enumerate()
+        .find(|(_, r)| r.contains(pt.x, pt.y))
+        .map_or((u32::MAX, 0), |(i, row)| {
+            if pt.y <= row.top.saturating_add(gap) {
+                (i as u32, TOP)
+            } else if pt.y >= row.bottom.saturating_sub(gap) {
+                (i as u32 + 1, BOTTOM)
+            } else {
+                (i as u32, 0)
+            }
+        });
+    // The bottom of row i and the top of i+1 are the same insertion gap.
+    // A hit inside row i+1 is distinct from either edge.
+    let boundary = (pane.menu, index, u32::from(edge != 0));
+    let changed = s.drag_boundary.replace(boundary) != Some(boundary);
+    Some((owner, pane.menu, index, edge | if changed { CROSS } else { 0 }))
 }
 
 struct Pane {
@@ -103,7 +156,7 @@ struct Command {
 
 impl Tracker {
     unsafe fn begin(owner: HWND, menu: usize, flags: u32) -> Result<Self, u32> {
-        if !registry().menus.contains_key(&menu) {
+        if !super::cap384::check_menu_access(menu, super::cap384::MENU_ACCESS_QUERY) {
             return Err(INVALID_MENU_HANDLE);
         }
         if !window::exists(owner as usize) {
@@ -117,16 +170,18 @@ impl Tracker {
         let mut all = active();
         if all.iter().any(|s| {
             s.root == menu
-                || s.geometry.iter().any(|(m, _)| *m == menu)
+                || s.geometry.iter().any(|p| p.menu == menu)
                 || (s.tid == tid && flags & TPM_RECURSE == 0)
         }) {
             return Err(POPUP_ALREADY_ACTIVE);
         }
         all.push(Active {
             tid,
+            owner: owner as usize,
             root: menu,
             ended: false,
             geometry: Vec::new(),
+            drag_boundary: None,
         });
         Ok(Self {
             owner: owner as usize,
@@ -169,14 +224,14 @@ impl Tracker {
         {
             let mut all = active();
             if all.iter().any(|s| {
-                (s.root == menu && self.root != menu) || s.geometry.iter().any(|(m, _)| *m == menu)
+                (s.root == menu && self.root != menu) || s.geometry.iter().any(|p| p.menu == menu)
             }) {
                 return Err(POPUP_ALREADY_ACTIVE);
             }
             let Some(state) = all.iter_mut().find(|s| s.root == self.root) else {
                 return Err(INVALID_MENU_HANDLE);
             };
-            state.geometry.push((menu, Vec::new()));
+            state.geometry.push(PopupGeometry { menu, bounds: RECT::default(), rows: Vec::new() });
         }
         self.notify(
             WM_INITMENUPOPUP,
@@ -259,8 +314,9 @@ impl Tracker {
             .map(|r| r.offset(bounds.left, bounds.top))
             .collect();
         if let Some(state) = active().iter_mut().find(|s| s.root == self.root) {
-            if let Some((_, geometry)) = state.geometry.last_mut() {
-                *geometry = rows;
+            if let Some(pane) = state.geometry.last_mut() {
+                pane.bounds = bounds;
+                pane.rows = rows;
             }
         }
         if !layout.paint(self.owner, menu, hwnd) && self.native {
@@ -280,6 +336,9 @@ impl Tracker {
     fn uninit(&self, menu: usize) {
         if let Some(state) = active().iter_mut().find(|s| s.root == self.root) {
             state.geometry.pop();
+            if state.drag_boundary.is_some_and(|(last, _, _)| last == menu) {
+                state.drag_boundary = None;
+            }
         }
         self.notify(WM_UNINITMENUPOPUP, menu, (self.system() as isize) << 16);
     }

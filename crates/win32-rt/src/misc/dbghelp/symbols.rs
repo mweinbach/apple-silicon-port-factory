@@ -419,6 +419,20 @@ fn add(
     size: u32,
     wide: bool,
 ) -> Result<()> {
+    with_state(process, |state| {
+        insert_user_symbol(state, base, name, address, size, wide, |_| Ok(()))
+    })
+}
+
+fn insert_user_symbol(
+    state: &mut SymState,
+    base: u64,
+    name: Option<String>,
+    address: u64,
+    size: u32,
+    wide: bool,
+    before_publish: impl FnOnce(&Entry) -> Result<()>,
+) -> Result<()> {
     let name = name
         .filter(|s| !s.is_empty())
         .ok_or(err::ERROR_INVALID_PARAMETER)?;
@@ -430,32 +444,50 @@ fn add(
     {
         return Err(err::ERROR_INVALID_PARAMETER);
     }
-    with_state(process, |state| {
-        check_address(state, base, address)?;
-        let store = state.records.entry(base).or_default();
-        store.resolve();
-        let pos = store.entries.partition_point(|s| s.address <= address);
-        let index = next_index(&mut state.last_index)?;
-        store
-            .entries
-            .try_reserve(1)
-            .map_err(|_| err::ERROR_NOT_ENOUGH_MEMORY)?;
-        store.entries.insert(
-            pos,
-            Arc::new(Entry {
-                base,
-                scope: 0,
-                address,
-                index,
-                name,
-                size,
-                type_index: 0,
-                tag: TAG_CUSTOM,
-                flags: FLAG_VIRTUAL,
-            }),
-        );
-        Ok(())
-    })
+    check_address(state, base, address)?;
+    let store = state.records.entry(base).or_default();
+    store.resolve();
+    let pos = store.entries.partition_point(|s| s.address <= address);
+    let mut index = state.last_index;
+    next_index(&mut index)?;
+    store.entries.try_reserve(1).map_err(|_| err::ERROR_NOT_ENOUGH_MEMORY)?;
+    let entry = Arc::new(Entry {
+        base, scope: 0, address, index, name, size,
+        type_index: 0, tag: TAG_CUSTOM, flags: FLAG_VIRTUAL,
+    });
+    before_publish(&entry)?;
+    store.entries.insert(pos, entry);
+    state.last_index = index;
+    Ok(())
+}
+
+// Keep conflict detection, copyout and insertion in the same session. A
+// failed copy must never delete another caller's identically named symbol.
+pub(super) unsafe fn set_legacy_symbol(
+    process: HANDLE,
+    address: u64,
+    name: LPCSTR,
+    out: *mut u8,
+) -> BOOL {
+    if name.is_null() {
+        return fail(err::ERROR_INVALID_PARAMETER);
+    }
+    finish(with_state(process, |state| {
+        let module = state.modules.iter().find(|m| m.contains(address)).ok_or(ERROR_MOD_NOT_FOUND)?;
+        let base = module.base;
+        if let Some(store) = state.records.get_mut(&base) {
+            store.resolve();
+            let end = store.entries.partition_point(|s| s.address <= address);
+            if store.entries[..end].iter().rev().any(|s| s.covers(address)) {
+                return Err(err::ERROR_ALREADY_EXISTS);
+            }
+        }
+        let name = text(name).map_err(|code| match code {
+            206 => err::ERROR_INVALID_PARAMETER, // ERROR_FILENAME_EXCED_RANGE
+            _ => code,
+        })?;
+        insert_user_symbol(state, base, name, address, 0, false, |entry| Layout::Legacy.write(out, entry))
+    }))
 }
 
 // A bad mask or name must not become an unfiltered search or deletion.

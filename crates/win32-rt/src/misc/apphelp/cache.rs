@@ -4,8 +4,6 @@
 //! - ReactOS `dll/appcompat/apphelp/apphelp.c`:
 //!   `BOOL WINAPI ShimDumpCache(HWND, HINSTANCE, LPCSTR, int)` delegating to
 //!   `kernel32!BaseDumpAppcompatCache`.
-//!
-//! `ApphelpUpdateCacheEntry` has no corroborated public header/ABI and is left untouched.
 
 use crate::kernel32::appcompat_cache::BaseDumpAppcompatCache;
 use crate::types::{BOOL, HINSTANCE, HWND, LPCSTR};

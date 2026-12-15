@@ -17,6 +17,7 @@ const HSHELL_FLASH: WPARAM = 0x8006;
 #[derive(Default)]
 pub(super) struct Shell {
     shell: usize,
+    boosted_at: Option<std::time::Instant>,
     list_view: usize,
     progman: usize,
     taskman: usize,
@@ -30,6 +31,10 @@ pub(super) struct Shell {
 
 impl Shell {
     pub(super) fn forget(&mut self, hwnd: usize) {
+        if self.shell == hwnd {
+            self.boosted_at = None;
+            crate::user32::cursor::set_shell_clip(1, Vec::new());
+        }
         self.listeners.retain(|&h| h != hwnd);
         if self.change_notify == hwnd {
             crate::misc::windows_storage::globals::publish_notify_window(0);
@@ -228,11 +233,55 @@ pub unsafe extern "win64" fn GetShellWindow() -> HWND {
     table().read().unwrap().desktop.shell as HWND
 }
 
+pub(crate) fn publish_shell_clip(owner: &Window, rotation: u32, regions: Vec<RECT>) -> bool {
+    let t = table().read().unwrap();
+    let Some(live) = t.map.get(&t.desktop.shell) else { return false };
+    if !std::ptr::eq(&**live, owner) || live.data().destroying {
+        return false;
+    }
+    crate::user32::cursor::set_shell_clip(rotation, regions);
+    true
+}
+
+/// Under the registration lock, apply the shell boost source for this guest.
+/// win32kfull 26100.863 OnDaemonTimer (0x1f37d0) expires it after 5 seconds.
+/// Expiry is lazy: deboost never clears the last foreground PID.
+pub(crate) fn set_shell_boost(enable: bool, console: bool) -> bool {
+    let mut t = table().write().unwrap();
+    let Some(w) = t.map.get(&t.desktop.shell) else { return false };
+    if w.data().destroying {
+        return false;
+    }
+    let now = std::time::Instant::now();
+    let was_active = t.desktop.boosted_at.is_some_and(|start| {
+        now.duration_since(start) < std::time::Duration::from_secs(5)
+    });
+    t.desktop.boosted_at = enable.then_some(now);
+    if console && enable && !was_active {
+        crate::teb::publish_console_foreground(std::process::id());
+    }
+    true
+}
+
 // PHNT ntuser.h: SetShellChangeNotifyWindow forwards to
 // NtUserSetShellChangeNotifyHWND. GetShellChangeNotifyWindow reads the
 // same desktop slot. This is distinct from subscription IDs in shell32.
 pub unsafe extern "win64" fn GetShellChangeNotifyWindow() -> HWND {
     table().read().unwrap().desktop.change_notify as HWND
+}
+
+/// Repair the writable Storage cache only if this worker still owns
+/// the desktop slot. Hold the window table through publication so that
+/// destruction cannot leave a stale HWND in the cache.
+pub(crate) fn refresh_notify_worker(hwnd: usize, tid: u32, proc: usize) -> bool {
+    let t = table().read().unwrap();
+    let Some(w) = t.map.get(&hwnd) else { return false };
+    let data = w.data();
+    if t.desktop.change_notify != hwnd || w.tid != tid || data.destroying || data.wndproc != proc {
+        return false;
+    }
+    crate::misc::windows_storage::globals::publish_notify_window(hwnd);
+    true
 }
 
 pub unsafe extern "win64" fn SetShellChangeNotifyWindow(hwnd: HWND) -> BOOL {
@@ -341,6 +390,8 @@ pub unsafe extern "win64" fn SetShellWindowEx(shell: HWND, list_view: HWND) -> B
     }
     t.desktop.shell = shell as usize;
     t.desktop.list_view = list_view as usize;
+    // Publish the shell and its single-use key under the same table lock.
+    crate::misc::win32u::on_shell_window_set(&window);
     TRUE
 }
 

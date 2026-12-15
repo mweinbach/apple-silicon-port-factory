@@ -139,20 +139,9 @@
 //!     (`STATUS_INVALID_PARAMETER` on mismatch) and writes `[guid(16) | len(4) |
 //!     data(len)]*`.
 //!
-//! # Intentionally omitted `NtFlipObject*` rows (6)
-//! - `NtFlipObjectConsumerBeginProcessPresent` (`0x2db10`),
-//!   `NtFlipObjectConsumerAcquirePresent` (`0x27070`),
-//!   `NtFlipObjectConsumerEndProcessPresent` (`0x1d070`),
-//!   `NtFlipObjectConsumerQueryBufferInfo` (`0x603e0`),
-//!   `NtFlipObjectConsumerAdjustUsageReference` (`0x98c70`), and
-//!   `NtFlipObjectPresentCancel` (`0x98f10`): all depend on
-//!   `NtTokenManagerCreateFlipObjectTokenHandle` (`0x95a50`) /
-//!   `NtTokenManagerCreateFlipObjectReturnTokenHandle` (`0x26a50`) and session
-//!   `CTokenManager` token submission to enqueue `CFlipPresentUpdate` entries
-//!   and populate the consumer `CEndpointResourceStateManager` (`obj+0x88`).
-//!   Without session `TokenManager` flip token delivery, the first four would
-//!   be failure-only (`STATUS_UNSUCCESSFUL` / `STATUS_INVALID_PARAMETER`) and
-//!   the last two would have no observable present-queue state transition.
+//! # Present processing
+//! - `present472` connects producer updates to the consumer through KMT
+//!   Model 9 submissions and monitored fence completion.
 //! - `NtFlipObjectSetMaximumBackchannelQueueDepth` (present in retail Windows
 //!   10 `10.0.19041.7940` `win32u.dll` / `dxgkrnl.sys`, removed in Windows 11)
 //!   is implemented in `win32u::flip152` and updates this module's per-object
@@ -176,6 +165,10 @@ use std::any::Any;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+
+mod present472;
+pub use present472::*;
+pub(super) use present472::{mark_pending, PendingFlip};
 
 const STATUS_INTEGER_OVERFLOW: NTSTATUS = 0xC000_0095u32 as i32;
 
@@ -236,9 +229,9 @@ impl FlipPropertySet {
 }
 
 struct PoolBuffer {
-    _shared_resource: Arc<dyn KObject>,
-    _adapter_luid: u64,
-    _properties: Option<FlipPropertySet>,
+    shared_resource: Arc<dyn KObject>,
+    adapter_luid: u64,
+    properties: Option<FlipPropertySet>,
     available_event: Arc<Event>,
     usage_refs: u32,
 }
@@ -263,10 +256,21 @@ impl PoolBuffer {
 }
 
 struct ContentResource {
-    _properties: Option<FlipPropertySet>,
-    _comp_surface: Option<Arc<dyn KObject>>,
+    generation: Arc<()>,
+    properties: Option<FlipPropertySet>,
+    comp_surface: Option<Arc<dyn KObject>>,
+    comp_surface_id: Option<u64>,
     bound_buffer: Option<Arc<Mutex<PoolBuffer>>>,
-    _bound_properties: Option<FlipPropertySet>,
+    binding: Option<Arc<()>>,
+    bound_properties: Option<FlipPropertySet>,
+}
+
+impl Drop for ContentResource {
+    fn drop(&mut self) {
+        if let Some(surface_id) = self.comp_surface_id {
+            super::bind309::unbind_inactive_by_id(surface_id);
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -277,6 +281,7 @@ enum ConsumerState {
 }
 
 struct FlipManagerState {
+    presents: present472::Presents,
     producer_connected: bool,
     consumer: ConsumerState,
     pool_buffers: HashMap<u64, Arc<Mutex<PoolBuffer>>>,
@@ -289,6 +294,7 @@ struct FlipManagerState {
 impl FlipManagerState {
     fn new() -> Self {
         Self {
+            presents: Default::default(),
             producer_connected: false,
             consumer: ConsumerState::Disconnected,
             pool_buffers: HashMap::new(),
@@ -307,6 +313,7 @@ impl FlipManagerState {
         }
         self.pool_buffers.clear();
         self.backchannel_queue.clear();
+        self.presents.changed();
         producer_event.reset();
         self.producer_connected = false;
     }
@@ -315,6 +322,7 @@ impl FlipManagerState {
         if !force_dwm && self.consumer == ConsumerState::DwmBound {
             return;
         }
+        self.presents.disconnect();
         consumer_event.reset();
         self.consumer = ConsumerState::Disconnected;
     }
@@ -327,6 +335,7 @@ struct FlipManagerInner {
     lost_event: Arc<Event>,
     _shared_sync: Option<Arc<dyn KObject>>,
     open_handles: AtomicUsize,
+    consumer_handles: AtomicUsize,
 }
 
 impl FlipManagerInner {
@@ -338,6 +347,7 @@ impl FlipManagerInner {
             lost_event: Arc::new(Event::new(true, false, None)),
             _shared_sync: shared_sync,
             open_handles: AtomicUsize::new(0),
+            consumer_handles: AtomicUsize::new(0),
         }
     }
 
@@ -368,9 +378,25 @@ impl KObject for FlipHandleObject {
 
     fn on_handle_open(&self) {
         self.inner.open_handles.fetch_add(1, Ordering::AcqRel);
+        if self.access & FLIP_CONSUMER_ACCESS != 0 {
+            self.inner.consumer_handles.fetch_add(1, Ordering::AcqRel);
+        }
     }
 
     fn on_handle_close(&self) {
+        if self.access & FLIP_CONSUMER_ACCESS != 0
+            && self.inner.consumer_handles.fetch_sub(1, Ordering::AcqRel) == 1
+        {
+            let mut st = self.inner.lock();
+            // A surface-bound manager cannot open another local reader.
+            // Retire queued holds and fence waits when its last alias closes.
+            if st.consumer == ConsumerState::DwmBound
+                && self.inner.consumer_handles.load(Ordering::Acquire) == 0
+            {
+                st.presents.disconnect();
+                self.inner.consumer_event.reset();
+            }
+        }
         if self.inner.open_handles.fetch_sub(1, Ordering::AcqRel) == 1 {
             self.inner.on_last_handle_closed();
         }
@@ -603,26 +629,11 @@ pub unsafe extern "win64" fn NtFlipObjectOpen(
         return STATUS_INVALID_PARAMETER;
     }
 
-    let (endpoint_access, event_obj, prev_producer, prev_consumer) = if producer {
-        let prev = state.producer_connected;
-        state.producer_connected = true;
-        (
-            FLIP_PRODUCER_ACCESS,
-            Arc::clone(&inner.producer_event) as Arc<dyn KObject>,
-            prev,
-            state.consumer,
-        )
+    let (endpoint_access, event_obj) = if producer {
+        (FLIP_PRODUCER_ACCESS, inner.producer_event.clone())
     } else {
-        let prev = state.consumer;
-        state.consumer = ConsumerState::Connected;
-        (
-            FLIP_CONSUMER_ACCESS,
-            Arc::clone(&inner.consumer_event) as Arc<dyn KObject>,
-            state.producer_connected,
-            prev,
-        )
+        (FLIP_CONSUMER_ACCESS, inner.consumer_event.clone())
     };
-    drop(state);
 
     let endpoint_handle = handles::insert(Arc::new(FlipHandleObject {
         inner: Arc::clone(&inner),
@@ -630,20 +641,19 @@ pub unsafe extern "win64" fn NtFlipObjectOpen(
     }));
     let event_handle = handles::insert(event_obj);
 
-    if let Err(status) = write_guest_handle(out_endpoint_handle, endpoint_handle)
-        .and_then(|()| write_guest_handle(out_event_handle, event_handle))
+    if let Err(status) = write_guest_handle(out_event_handle, event_handle)
+        .and_then(|()| write_guest_handle(out_endpoint_handle, endpoint_handle))
     {
+        drop(state);
         handles::close(event_handle);
         handles::close(endpoint_handle);
-        let mut rollback = inner.lock();
-        if producer {
-            rollback.producer_connected = prev_producer;
-        } else {
-            rollback.consumer = prev_consumer;
-        }
         return status;
     }
-
+    if producer {
+        state.producer_connected = true;
+    } else {
+        state.consumer = ConsumerState::Connected;
+    }
     STATUS_SUCCESS
 }
 
@@ -769,13 +779,14 @@ pub unsafe extern "win64" fn NtFlipObjectAddPoolBuffer(
         return STATUS_NO_MEMORY;
     }
     let buffer = Arc::new(Mutex::new(PoolBuffer {
-        _shared_resource: resource,
-        _adapter_luid: luid,
-        _properties: properties,
+        shared_resource: resource,
+        adapter_luid: luid,
+        properties,
         available_event: Arc::new(Event::new(true, true, None)),
         usage_refs: 0,
     }));
     state.pool_buffers.insert(buffer_id, buffer);
+    state.presents.changed();
     STATUS_SUCCESS
 }
 
@@ -807,9 +818,12 @@ pub unsafe extern "win64" fn NtFlipObjectRemovePoolBuffer(
             .is_some_and(|bound| Arc::ptr_eq(bound, &removed))
         {
             content.bound_buffer = None;
+            content.binding = None;
+            content.bound_properties = None;
             lock_buf(&removed).remove_usage_ref();
         }
     }
+    state.presents.changed();
     STATUS_SUCCESS
 }
 
@@ -876,6 +890,7 @@ pub unsafe extern "win64" fn NtFlipObjectAddContent(
     }
 
     let mut bind_dwm = false;
+    let mut comp_surface_id = None;
     let comp_surface = if let Some(raw_handle) = properties
         .as_ref()
         .and_then(|p| p.find_bytes(&GUID_FLIP_CONTENT_HCOMPSURF, 8))
@@ -884,24 +899,22 @@ pub unsafe extern "win64" fn NtFlipObjectAddContent(
             u64::from_le_bytes(raw_handle.try_into().unwrap()) as usize as HANDLE;
         if h_surf.is_null() {
             None
-        } else if h_surf == handles::CURRENT_PROCESS || h_surf == handles::CURRENT_THREAD {
-            return STATUS_INVALID_HANDLE;
-        } else if let Some((_luid, access)) = dcomp::composition_surface_info(h_surf) {
-            if (access & dcomp::COMPOSITIONOBJECT_WRITE) == 0 {
-                return STATUS_ACCESS_DENIED;
-            }
-            let Some(obj) = handles::get(h_surf) else {
-                return STATUS_INVALID_HANDLE;
+        } else {
+            let (luid, obj) = match super::bind309::resolve_surface(h_surf, dcomp::COMPOSITIONOBJECT_WRITE) {
+                Ok(pair) => pair,
+                Err(status) => return status,
             };
+            // Retail CContentResource::Initialize (dxgkrnl.sys 0x5382e..0x53838)
+            // rejects surfaces that currently have an active bound buffer.
+            if super::bind309::has_active_binding(luid) {
+                return STATUS_INVALID_PARAMETER;
+            }
             if state.consumer == ConsumerState::Connected {
                 return STATUS_ACCESS_DENIED;
             }
             bind_dwm = true;
+            comp_surface_id = Some(luid);
             Some(obj)
-        } else if handles::get(h_surf).is_some() {
-            return STATUS_OBJECT_TYPE_MISMATCH;
-        } else {
-            return STATUS_INVALID_HANDLE;
         }
     } else {
         None
@@ -916,12 +929,16 @@ pub unsafe extern "win64" fn NtFlipObjectAddContent(
     state.contents.insert(
         cid,
         ContentResource {
-            _properties: properties,
-            _comp_surface: comp_surface,
+            generation: Arc::new(()),
+            properties,
+            comp_surface,
+            comp_surface_id,
             bound_buffer: None,
-            _bound_properties: None,
+            binding: None,
+            bound_properties: None,
         },
     );
+    state.presents.changed();
     STATUS_SUCCESS
 }
 
@@ -948,6 +965,7 @@ pub unsafe extern "win64" fn NtFlipObjectRemoveContent(
     if let Some(buf) = removed.bound_buffer.take() {
         lock_buf(&buf).remove_usage_ref();
     }
+    state.presents.changed();
     STATUS_SUCCESS
 }
 
@@ -1009,16 +1027,25 @@ pub unsafe extern "win64" fn NtFlipObjectSetContent(
         (None, None) => false,
         _ => true,
     };
+    if !changed && content.bound_properties.is_none() && properties.is_none() {
+        return STATUS_SUCCESS;
+    }
     if changed {
         if let Some(ref target) = new_buf {
-            lock_buf(target).add_usage_ref();
+            let mut target = lock_buf(target);
+            if target.usage_refs == u32::MAX {
+                return STATUS_INTEGER_OVERFLOW;
+            }
+            target.add_usage_ref();
         }
         if let Some(old) = content.bound_buffer.take() {
             lock_buf(&old).remove_usage_ref();
         }
         content.bound_buffer = new_buf;
     }
-    content._bound_properties = properties;
+    content.bound_properties = properties;
+    content.binding = Some(Arc::new(()));
+    state.presents.changed();
     STATUS_SUCCESS
 }
 
@@ -1183,7 +1210,7 @@ mod tests {
     use crate::kernel32::memory::{VirtualAlloc, VirtualFree, VirtualProtect};
     use crate::kernel32::process::GetCurrentProcess;
     use crate::kernel32::threads::{CloseHandle, CreateEventW, DuplicateHandle, WaitForSingleObject};
-    use crate::misc::win32u::{adapter, composition, kmt};
+    use crate::misc::win32u::{adapter, composition, kmt, surf74};
     use crate::teb;
     use crate::types::{FALSE, TRUE, WAIT_OBJECT_0, WAIT_TIMEOUT};
     use std::ptr::{null, null_mut};
@@ -1438,6 +1465,135 @@ mod tests {
             assert_eq!(CloseHandle(h_prod_ev), TRUE);
             assert_eq!(CloseHandle(h_cons_ev), TRUE);
             assert_eq!(CloseHandle(h_lost), TRUE);
+        }
+    }
+
+    #[test]
+    fn return_token_pins_disconnected_manager_until_fence_completion() {
+        unsafe {
+            let [mut base, mut cons, mut event, mut token] = [null_mut(); 4];
+            assert_eq!(NtFlipObjectCreate(null_mut(), &mut base), STATUS_SUCCESS);
+            assert_eq!(NtFlipObjectOpen(base, 0, &mut cons, &mut event), STATUS_SUCCESS);
+            let weak = Arc::downgrade(&resolve_flip_handle(base, 0).unwrap());
+            assert_eq!(NtTokenManagerCreateFlipObjectReturnTokenHandle(cons, &91, &mut token), STATUS_SUCCESS);
+            for h in [base, cons, event] {
+                assert_eq!(CloseHandle(h), TRUE);
+            }
+            let owner = weak.upgrade().expect("unsubmitted return owns the manager");
+            assert_eq!(owner.open_handles.load(Ordering::Acquire), 0);
+            assert!(owner.lock().consumer == ConsumerState::Disconnected);
+            drop(owner);
+            let pending = mark_pending(token, 0).unwrap();
+            assert_eq!(mark_pending(token, 0).err(), Some(STATUS_UNSUCCESSFUL));
+            assert_eq!(CloseHandle(token), TRUE);
+            assert!(!pending.retired() && weak.upgrade().is_some());
+            pending.complete();
+            assert!(weak.upgrade().is_none());
+        }
+    }
+
+    #[test]
+    fn redirected_present_waits_for_fence_and_revokes_pending_bindings() {
+        unsafe {
+            let Some((adapter, dev, luid)) = open_kmt_device() else { return };
+            let (sync, shared_sync) = make_shared_sync(dev);
+            let mut page = AlignedPage([0; 4096]);
+            let (_, shared) = make_shared_resource(dev, page.0.as_mut_ptr());
+            let [mut base, mut prod, mut cons, mut pe, mut ce, mut avail] = [null_mut(); 6];
+            assert_eq!(NtFlipObjectCreate(null_mut(), &mut base), STATUS_SUCCESS);
+            assert_eq!(NtFlipObjectOpen(base, 1, &mut prod, &mut pe), STATUS_SUCCESS);
+            assert_eq!(NtFlipObjectOpen(base, 0, &mut cons, &mut ce), STATUS_SUCCESS);
+            let bid = 0x100000011u64;
+            let cid = 0x200000012u64;
+            assert_eq!(NtFlipObjectAddPoolBuffer(prod, &bid, shared, &luid, 0, null()), STATUS_SUCCESS);
+            assert_eq!(NtFlipObjectQueryBufferAvailableEvent(prod, &bid, &mut avail), STATUS_SUCCESS);
+            let token = |expected| {
+                let mut h = null_mut();
+                let mut id = 0;
+                assert_eq!(NtTokenManagerCreateFlipObjectTokenHandle(
+                    prod, null(), 0, 0, 0, null(), &mut h, &mut id,
+                ), STATUS_SUCCESS);
+                assert_eq!(id, expected);
+                h
+            };
+            let submit = |h: HANDLE, threshold: u64| {
+                let mut packet = [0u8; 0x460];
+                let p = packet.as_mut_ptr();
+                kmt::write(p, 0, [sync, dev]);
+                kmt::write(p, 8, threshold);
+                kmt::write(p, 16, 9u32);
+                kmt::write(p, 32, h);
+                kmt::NtGdiDdDDIPresentRedirected(p)
+            };
+            let signal = |value: u64| {
+                let mut packet = [0u8; 32];
+                let p = packet.as_mut_ptr();
+                kmt::write(p, 0, [dev, 1]);
+                kmt::write(p, 8, &sync as *const u32);
+                kmt::write(p, 16, &value as *const u64);
+                assert_eq!(kmt::NtGdiDdDDISignalSynchronizationObjectFromCpu(p), STATUS_SUCCESS);
+            };
+            let stale = token(1);
+            assert_eq!(NtFlipObjectAddContent(prod, &cid, 0, null()), STATUS_SUCCESS);
+            assert_eq!(NtFlipObjectSetContent(prod, &cid, &bid, 0, null()), STATUS_SUCCESS);
+            assert_eq!(submit(stale, 0), STATUS_UNSUCCESSFUL);
+            let abandoned = token(1);
+            assert_eq!(CloseHandle(abandoned), TRUE);
+            assert_eq!(WaitForSingleObject(avail, 0), WAIT_TIMEOUT);
+            let first = token(1);
+            assert_eq!(CloseHandle(stale), TRUE);
+            assert_eq!(submit(first, 2), STATUS_SUCCESS);
+            assert_eq!(submit(first, 2), STATUS_UNSUCCESSFUL);
+            assert_eq!(CloseHandle(first), TRUE);
+            signal(1);
+            assert_eq!(WaitForSingleObject(ce, 0), WAIT_TIMEOUT);
+            let (mut n, mut m) = (0, 0);
+            assert_eq!(NtFlipObjectConsumerBeginProcessPresent(cons, &mut n, &mut m), STATUS_UNSUCCESSFUL);
+            signal(2);
+            assert_eq!(WaitForSingleObject(ce, 0), WAIT_OBJECT_0);
+            assert_eq!(NtFlipObjectConsumerBeginProcessPresent(cons, &mut n, &mut n), STATUS_INVALID_PARAMETER);
+            assert_eq!(NtFlipObjectConsumerBeginProcessPresent(cons, &mut n, &mut m), STATUS_SUCCESS);
+            assert_eq!(WaitForSingleObject(ce, 0), WAIT_TIMEOUT);
+            assert_eq!((n, m), (80, 0));
+            let mut commands = [0u64; 10];
+            assert_eq!(NtFlipObjectConsumerAcquirePresent(cons, n, m, commands.as_mut_ptr().cast(), null_mut()), STATUS_SUCCESS);
+            assert_eq!(commands, [2, bid, 0, 3, cid, 0, 4, cid, bid, 0]);
+            let mut reopened = null_mut();
+            let mut observed = 0;
+            assert_eq!(NtFlipObjectConsumerQueryBufferInfo(cons, &bid, &mut observed, &mut reopened), STATUS_SUCCESS);
+            assert_eq!(observed, luid);
+            assert!(Arc::ptr_eq(&handles::get(shared).unwrap(), &handles::get(reopened).unwrap()));
+            assert_eq!(NtFlipObjectConsumerAdjustUsageReference(cons, &bid, 1), STATUS_SUCCESS);
+            assert_eq!(NtFlipObjectConsumerEndProcessPresent(cons), STATUS_SUCCESS);
+            assert_eq!(NtFlipObjectConsumerAdjustUsageReference(cons, &bid, 0), STATUS_SUCCESS);
+            assert_eq!(WaitForSingleObject(avail, 0), WAIT_TIMEOUT);
+            let mut ret = null_mut();
+            assert_eq!(NtTokenManagerCreateFlipObjectReturnTokenHandle(cons, &bid, &mut ret), STATUS_SUCCESS);
+            assert_eq!(submit(ret, 3), STATUS_SUCCESS);
+            assert_eq!(WaitForSingleObject(avail, 0), WAIT_TIMEOUT);
+            signal(3);
+            assert_eq!(WaitForSingleObject(avail, 0), WAIT_OBJECT_0);
+            assert_eq!(NtFlipObjectSetContent(prod, &cid, &bid, 0, null()), STATUS_SUCCESS);
+            let second = token(2);
+            assert_eq!(submit(second, 4), STATUS_SUCCESS);
+            assert_eq!(WaitForSingleObject(avail, 0), WAIT_TIMEOUT);
+            assert_eq!(NtFlipObjectDisconnectEndpoint(cons, 0), STATUS_SUCCESS);
+            assert_eq!(WaitForSingleObject(avail, 0), WAIT_OBJECT_0);
+            let (mut reopened_cons, mut reopened_ev) = (null_mut(), null_mut());
+            assert_eq!(NtFlipObjectOpen(base, 0, &mut reopened_cons, &mut reopened_ev), STATUS_SUCCESS);
+            assert_eq!(NtFlipObjectSetContent(prod, &cid, &bid, 0, null()), STATUS_SUCCESS);
+            let third = token(3);
+            assert_eq!(submit(third, 5), STATUS_SUCCESS);
+            signal(4);
+            assert_eq!(WaitForSingleObject(reopened_ev, 0), WAIT_TIMEOUT);
+            assert_eq!(WaitForSingleObject(avail, 0), WAIT_TIMEOUT);
+            assert_eq!(kmt::NtGdiDdDDIDestroySynchronizationObject(std::ptr::addr_of!(sync).cast()), STATUS_SUCCESS);
+            assert_eq!(WaitForSingleObject(avail, 0), WAIT_OBJECT_0);
+            assert_eq!(WaitForSingleObject(ce, 0), WAIT_TIMEOUT);
+            for h in [third, reopened_cons, reopened_ev, second, ret, reopened, avail, shared, shared_sync, ce, pe, cons, prod, base] {
+                assert_eq!(CloseHandle(h), TRUE);
+            }
+            close_kmt_device(adapter, dev);
         }
     }
 
@@ -1741,6 +1897,696 @@ mod tests {
             assert_eq!(CloseHandle(h_flip), TRUE);
             assert_eq!(VirtualFree(ro_page.cast(), 0, MEM_RELEASE), TRUE);
             assert_eq!(VirtualFree(guard_pair.cast(), 0, MEM_RELEASE), TRUE);
+        }
+    }
+
+    #[test]
+    fn consumer_adjust_before_end_keeps_update_ref_until_end_process_present() {
+        unsafe {
+            let Some((ad, dev, luid)) = open_kmt_device() else {
+                return;
+            };
+            let (sync, shared_sync) = make_shared_sync(dev);
+            let mut page1 = AlignedPage([0; 4096]);
+            let mut page2 = AlignedPage([0; 4096]);
+            let (res1, shared1) = make_shared_resource(dev, page1.0.as_mut_ptr());
+            let (res2, shared2) = make_shared_resource(dev, page2.0.as_mut_ptr());
+
+            let [mut base, mut prod, mut cons, mut pe, mut ce, mut avail1, mut avail2] =
+                [null_mut(); 7];
+            assert_eq!(NtFlipObjectCreate(null_mut(), &mut base), STATUS_SUCCESS);
+            assert_eq!(NtFlipObjectOpen(base, 1, &mut prod, &mut pe), STATUS_SUCCESS);
+            assert_eq!(NtFlipObjectOpen(base, 0, &mut cons, &mut ce), STATUS_SUCCESS);
+
+            let bid1 = 0x1000_00101u64;
+            let bid2 = 0x1000_00102u64;
+            let cid = 0x2000_00103u64;
+            assert_eq!(
+                NtFlipObjectAddPoolBuffer(prod, &bid1, shared1, &luid, 0, null()),
+                STATUS_SUCCESS
+            );
+            assert_eq!(
+                NtFlipObjectAddPoolBuffer(prod, &bid2, shared2, &luid, 0, null()),
+                STATUS_SUCCESS
+            );
+            assert_eq!(
+                NtFlipObjectQueryBufferAvailableEvent(prod, &bid1, &mut avail1),
+                STATUS_SUCCESS
+            );
+            assert_eq!(
+                NtFlipObjectQueryBufferAvailableEvent(prod, &bid2, &mut avail2),
+                STATUS_SUCCESS
+            );
+            assert_eq!(NtFlipObjectAddContent(prod, &cid, 0, null()), STATUS_SUCCESS);
+
+            let make_token = |expected: u64| {
+                let mut h = null_mut();
+                let mut id = 0u64;
+                assert_eq!(
+                    NtTokenManagerCreateFlipObjectTokenHandle(
+                        prod, null(), 0, 0, 0, null(), &mut h, &mut id,
+                    ),
+                    STATUS_SUCCESS
+                );
+                assert_eq!(id, expected);
+                h
+            };
+            let submit = |h: HANDLE, threshold: u64| {
+                let mut packet = [0u8; 0x460];
+                let p = packet.as_mut_ptr();
+                kmt::write(p, 0, [sync, dev]);
+                kmt::write(p, 8, threshold);
+                kmt::write(p, 16, 9u32);
+                kmt::write(p, 32, h);
+                kmt::NtGdiDdDDIPresentRedirected(p)
+            };
+            let signal = |value: u64| {
+                let mut packet = [0u8; 32];
+                let p = packet.as_mut_ptr();
+                kmt::write(p, 0, [dev, 1]);
+                kmt::write(p, 8, &sync as *const u32);
+                kmt::write(p, 16, &value as *const u64);
+                assert_eq!(
+                    kmt::NtGdiDdDDISignalSynchronizationObjectFromCpu(p),
+                    STATUS_SUCCESS
+                );
+            };
+
+            assert_eq!(
+                NtFlipObjectSetContent(prod, &cid, &bid1, 0, null()),
+                STATUS_SUCCESS
+            );
+            let p1 = make_token(1);
+            assert_eq!(submit(p1, 1), STATUS_SUCCESS);
+            signal(1);
+
+            let (mut n, mut m) = (0u32, 0u32);
+            assert_eq!(
+                NtFlipObjectConsumerBeginProcessPresent(cons, &mut n, &mut m),
+                STATUS_SUCCESS
+            );
+            // Releasing consumer ref before EndProcessPresent must not signal
+            // available_event while the active update still holds its own ref.
+            assert_eq!(
+                NtFlipObjectConsumerAdjustUsageReference(cons, &bid1, 0),
+                STATUS_SUCCESS
+            );
+            assert_eq!(WaitForSingleObject(avail1, 0), WAIT_TIMEOUT);
+            assert_eq!(NtFlipObjectConsumerEndProcessPresent(cons), STATUS_SUCCESS);
+            assert_eq!(WaitForSingleObject(avail1, 0), WAIT_OBJECT_0);
+
+            // Rebinding cid to bid2 then back to bid1 acquires and releases
+            // consumer content-binding refs cleanly on BeginProcessPresent.
+            assert_eq!(
+                NtFlipObjectSetContent(prod, &cid, &bid2, 0, null()),
+                STATUS_SUCCESS
+            );
+            let p2 = make_token(2);
+            assert_eq!(submit(p2, 2), STATUS_SUCCESS);
+            signal(2);
+            assert_eq!(
+                NtFlipObjectConsumerBeginProcessPresent(cons, &mut n, &mut m),
+                STATUS_SUCCESS
+            );
+            assert_eq!(NtFlipObjectConsumerEndProcessPresent(cons), STATUS_SUCCESS);
+            assert_eq!(WaitForSingleObject(avail2, 0), WAIT_TIMEOUT);
+
+            assert_eq!(
+                NtFlipObjectSetContent(prod, &cid, &bid1, 0, null()),
+                STATUS_SUCCESS
+            );
+            let p3 = make_token(3);
+            assert_eq!(submit(p3, 3), STATUS_SUCCESS);
+            signal(3);
+            assert_eq!(
+                NtFlipObjectConsumerBeginProcessPresent(cons, &mut n, &mut m),
+                STATUS_SUCCESS
+            );
+            assert_eq!(WaitForSingleObject(avail2, 0), WAIT_OBJECT_0);
+            assert_eq!(WaitForSingleObject(avail1, 0), WAIT_TIMEOUT);
+            // Adjust targets the shared count. An extra decrement can
+            // signal availability, but cannot destroy the active update.
+            assert_eq!(NtFlipObjectConsumerAdjustUsageReference(cons, &bid1, 0), STATUS_SUCCESS);
+            assert_eq!(WaitForSingleObject(avail1, 0), WAIT_TIMEOUT);
+            assert_eq!(
+                NtFlipObjectConsumerAdjustUsageReference(cons, &bid1, 0),
+                STATUS_SUCCESS
+            );
+            assert_eq!(WaitForSingleObject(avail1, 0), WAIT_OBJECT_0);
+            assert_eq!(NtFlipObjectConsumerAdjustUsageReference(cons, &bid1, 0), STATUS_SUCCESS);
+            assert_eq!(NtFlipObjectConsumerEndProcessPresent(cons), STATUS_SUCCESS);
+            assert_eq!(WaitForSingleObject(avail1, 0), WAIT_OBJECT_0);
+            // Disconnect drops the content binding once, not the two
+            // adjustments. The producer can still observe the busy event.
+            for _ in 0..2 {
+                assert_eq!(NtFlipObjectConsumerAdjustUsageReference(cons, &bid1, 1), STATUS_SUCCESS);
+            }
+            assert_eq!(NtFlipObjectDisconnectEndpoint(cons, 0), STATUS_SUCCESS);
+            assert_eq!(WaitForSingleObject(avail1, 0), WAIT_TIMEOUT);
+
+            for h in [
+                p3, p2, p1, avail2, avail1, shared2, shared1, shared_sync, ce, pe, cons, prod, base,
+            ] {
+                assert_eq!(CloseHandle(h), TRUE);
+            }
+            let mut dpkt = [0u8; 24];
+            kmt::write(dpkt.as_mut_ptr(), 0, [dev, res1]);
+            assert_eq!(kmt::NtGdiDdDDIDestroyAllocation2(dpkt.as_ptr()), STATUS_SUCCESS);
+            kmt::write(dpkt.as_mut_ptr(), 0, [dev, res2]);
+            assert_eq!(kmt::NtGdiDdDDIDestroyAllocation2(dpkt.as_ptr()), STATUS_SUCCESS);
+            assert_eq!(
+                kmt::NtGdiDdDDIDestroySynchronizationObject(std::ptr::addr_of!(sync).cast()),
+                STATUS_SUCCESS
+            );
+            close_kmt_device(ad, dev);
+        }
+    }
+
+    #[test]
+    fn producer_disconnect_preserves_consumer_lifetimes_and_isolates_new_generation() {
+        unsafe {
+            let Some((ad, dev, luid)) = open_kmt_device() else {
+                return;
+            };
+            let (sync, shared_sync) = make_shared_sync(dev);
+            let mut page_old = AlignedPage([0; 4096]);
+            let mut page_new = AlignedPage([0; 4096]);
+            let (res_old, shared_old) = make_shared_resource(dev, page_old.0.as_mut_ptr());
+            let (res_new, shared_new) = make_shared_resource(dev, page_new.0.as_mut_ptr());
+
+            let [mut base, mut prod1, mut pe1, mut cons, mut ce] = [null_mut(); 5];
+            assert_eq!(NtFlipObjectCreate(null_mut(), &mut base), STATUS_SUCCESS);
+            assert_eq!(NtFlipObjectOpen(base, 1, &mut prod1, &mut pe1), STATUS_SUCCESS);
+            assert_eq!(NtFlipObjectOpen(base, 0, &mut cons, &mut ce), STATUS_SUCCESS);
+
+            let bid = 0x1000_00201u64;
+            let cid = 0x2000_00202u64;
+            assert_eq!(
+                NtFlipObjectAddPoolBuffer(prod1, &bid, shared_old, &luid, 0, null()),
+                STATUS_SUCCESS
+            );
+            let mut avail_old = null_mut();
+            assert_eq!(
+                NtFlipObjectQueryBufferAvailableEvent(prod1, &bid, &mut avail_old),
+                STATUS_SUCCESS
+            );
+            assert_eq!(NtFlipObjectAddContent(prod1, &cid, 0, null()), STATUS_SUCCESS);
+            assert_eq!(
+                NtFlipObjectSetContent(prod1, &cid, &bid, 0, null()),
+                STATUS_SUCCESS
+            );
+
+            let make_token = |producer_h: HANDLE, keep: i32, expected: u64| {
+                let mut h = null_mut();
+                let mut id = 0u64;
+                assert_eq!(
+                    NtTokenManagerCreateFlipObjectTokenHandle(
+                        producer_h, null(), keep, 0, 0, null(), &mut h, &mut id,
+                    ),
+                    STATUS_SUCCESS
+                );
+                assert_eq!(id, expected);
+                h
+            };
+            let submit = |h: HANDLE, threshold: u64| {
+                let mut packet = [0u8; 0x460];
+                let p = packet.as_mut_ptr();
+                kmt::write(p, 0, [sync, dev]);
+                kmt::write(p, 8, threshold);
+                kmt::write(p, 16, 9u32);
+                kmt::write(p, 32, h);
+                kmt::NtGdiDdDDIPresentRedirected(p)
+            };
+            let signal = |value: u64| {
+                let mut packet = [0u8; 32];
+                let p = packet.as_mut_ptr();
+                kmt::write(p, 0, [dev, 1]);
+                kmt::write(p, 8, &sync as *const u32);
+                kmt::write(p, 16, &value as *const u64);
+                assert_eq!(
+                    kmt::NtGdiDdDDISignalSynchronizationObjectFromCpu(p),
+                    STATUS_SUCCESS
+                );
+            };
+
+            // P1 (keep=1) becomes active on the consumer; consumer adds an explicit
+            // hold and queues a delayed ReturnToken on fence 10.
+            let p1 = make_token(prod1, 1, 1);
+            assert_eq!(submit(p1, 1), STATUS_SUCCESS);
+            signal(1);
+            let (mut n, mut m) = (0u32, 0u32);
+            assert_eq!(
+                NtFlipObjectConsumerBeginProcessPresent(cons, &mut n, &mut m),
+                STATUS_SUCCESS
+            );
+            assert_eq!((n, m), (80, 0));
+            assert_eq!(
+                NtFlipObjectConsumerAdjustUsageReference(cons, &bid, 1),
+                STATUS_SUCCESS
+            );
+            let mut ret_old = null_mut();
+            assert_eq!(
+                NtTokenManagerCreateFlipObjectReturnTokenHandle(cons, &bid, &mut ret_old),
+                STATUS_SUCCESS
+            );
+            assert_eq!(submit(ret_old, 10), STATUS_SUCCESS);
+
+            // P2 (keep=0) is submitted and still waiting on fence 2 when producer disconnects.
+            let p2 = make_token(prod1, 0, 2);
+            assert_eq!(submit(p2, 2), STATUS_SUCCESS);
+
+            // Disconnect producer: must retain consumer active update, holds, and waiting present.
+            assert_eq!(NtFlipObjectDisconnectEndpoint(prod1, 1), STATUS_SUCCESS);
+            let mut conn = 99u32;
+            assert_eq!(
+                NtFlipObjectQueryEndpointConnected(base, 1, &mut conn),
+                STATUS_SUCCESS
+            );
+            assert_eq!(conn, 0);
+            assert_eq!(
+                NtFlipObjectQueryEndpointConnected(base, 0, &mut conn),
+                STATUS_SUCCESS
+            );
+            assert_eq!(conn, 1);
+
+            let mut cmds1 = [0u64; 10];
+            assert_eq!(
+                NtFlipObjectConsumerAcquirePresent(
+                    cons,
+                    n,
+                    m,
+                    cmds1.as_mut_ptr().cast(),
+                    null_mut(),
+                ),
+                STATUS_SUCCESS
+            );
+            assert_eq!(cmds1, [2, bid, 0, 3, cid, 0, 4, cid, bid, 0]);
+            let (mut obs_luid, mut reopened_old) = (0u64, null_mut());
+            assert_eq!(
+                NtFlipObjectConsumerQueryBufferInfo(cons, &bid, &mut obs_luid, &mut reopened_old),
+                STATUS_SUCCESS
+            );
+            assert_eq!(obs_luid, luid);
+            assert!(Arc::ptr_eq(
+                &handles::get(shared_old).unwrap(),
+                &handles::get(reopened_old).unwrap(),
+            ));
+            assert_eq!(WaitForSingleObject(avail_old, 0), WAIT_TIMEOUT);
+            assert_eq!(NtFlipObjectConsumerEndProcessPresent(cons), STATUS_SUCCESS);
+            assert_eq!(WaitForSingleObject(avail_old, 0), WAIT_TIMEOUT);
+
+            // Fence 2 completes after producer disconnect -> enqueues P2 and signals consumer event.
+            signal(2);
+            assert_eq!(WaitForSingleObject(ce, 0), WAIT_OBJECT_0);
+            assert_eq!(
+                NtFlipObjectConsumerBeginProcessPresent(cons, &mut n, &mut m),
+                STATUS_SUCCESS
+            );
+            assert_eq!((n, m), (0, 0));
+            assert_eq!(NtFlipObjectConsumerEndProcessPresent(cons), STATUS_SUCCESS);
+            // Release one consumer hold; one remains until replaced by the new generation.
+            assert_eq!(
+                NtFlipObjectConsumerAdjustUsageReference(cons, &bid, 0),
+                STATUS_SUCCESS
+            );
+            assert_eq!(WaitForSingleObject(avail_old, 0), WAIT_TIMEOUT);
+
+            // Reconnect producer #2: verify unsubmitted staged token is revoked on disconnect.
+            let (mut prod2, mut pe2) = (null_mut(), null_mut());
+            assert_eq!(NtFlipObjectOpen(base, 1, &mut prod2, &mut pe2), STATUS_SUCCESS);
+            assert_eq!(
+                NtFlipObjectAddPoolBuffer(prod2, &bid, shared_new, &luid, 0, null()),
+                STATUS_SUCCESS
+            );
+            let mut avail_disc = null_mut();
+            assert_eq!(
+                NtFlipObjectQueryBufferAvailableEvent(prod2, &bid, &mut avail_disc),
+                STATUS_SUCCESS
+            );
+            assert_eq!(NtFlipObjectAddContent(prod2, &cid, 0, null()), STATUS_SUCCESS);
+            assert_eq!(
+                NtFlipObjectSetContent(prod2, &cid, &bid, 0, null()),
+                STATUS_SUCCESS
+            );
+            let stale_staged = make_token(prod2, 0, 3);
+            assert_eq!(NtFlipObjectDisconnectEndpoint(prod2, 1), STATUS_SUCCESS);
+            assert_eq!(WaitForSingleObject(avail_disc, 0), WAIT_OBJECT_0);
+            assert_eq!(submit(stale_staged, 3), STATUS_UNSUCCESSFUL);
+
+            // Reconnect producer #3 with same bid/cid (new generation).
+            let (mut prod3, mut pe3) = (null_mut(), null_mut());
+            assert_eq!(NtFlipObjectOpen(base, 1, &mut prod3, &mut pe3), STATUS_SUCCESS);
+            assert_eq!(
+                NtFlipObjectAddPoolBuffer(prod3, &bid, shared_new, &luid, 0, null()),
+                STATUS_SUCCESS
+            );
+            let mut avail_new = null_mut();
+            assert_eq!(
+                NtFlipObjectQueryBufferAvailableEvent(prod3, &bid, &mut avail_new),
+                STATUS_SUCCESS
+            );
+            assert_eq!(WaitForSingleObject(avail_new, 0), WAIT_OBJECT_0);
+            assert_eq!(NtFlipObjectAddContent(prod3, &cid, 0, null()), STATUS_SUCCESS);
+            assert_eq!(
+                NtFlipObjectSetContent(prod3, &cid, &bid, 0, null()),
+                STATUS_SUCCESS
+            );
+            let p3 = make_token(prod3, 0, 3);
+            assert_eq!(submit(p3, 3), STATUS_SUCCESS);
+            signal(3);
+            assert_eq!(WaitForSingleObject(ce, 0), WAIT_OBJECT_0);
+
+            assert_eq!(
+                NtFlipObjectConsumerBeginProcessPresent(cons, &mut n, &mut m),
+                STATUS_SUCCESS
+            );
+            assert_eq!((n, m), (112, 0));
+            let mut cmds3 = [0u64; 14];
+            assert_eq!(
+                NtFlipObjectConsumerAcquirePresent(
+                    cons,
+                    n,
+                    m,
+                    cmds3.as_mut_ptr().cast(),
+                    null_mut(),
+                ),
+                STATUS_SUCCESS
+            );
+            assert_eq!(
+                cmds3,
+                [0, bid, 1, cid, 2, bid, 0, 3, cid, 0, 4, cid, bid, 0]
+            );
+            // Old generation holds were drained with zero leakage; buffer info points to new gen.
+            assert_eq!(WaitForSingleObject(avail_old, 0), WAIT_OBJECT_0);
+            let mut reopened_new = null_mut();
+            assert_eq!(
+                NtFlipObjectConsumerQueryBufferInfo(cons, &bid, &mut obs_luid, &mut reopened_new),
+                STATUS_SUCCESS
+            );
+            assert!(Arc::ptr_eq(
+                &handles::get(shared_new).unwrap(),
+                &handles::get(reopened_new).unwrap(),
+            ));
+            assert_eq!(NtFlipObjectConsumerEndProcessPresent(cons), STATUS_SUCCESS);
+            assert_eq!(WaitForSingleObject(avail_new, 0), WAIT_TIMEOUT);
+
+            // The same consumer now resolves bid to the new buffer. The
+            // return token carries the ID through the producer reconnect.
+            signal(10);
+            assert_eq!(WaitForSingleObject(avail_new, 0), WAIT_OBJECT_0);
+
+            for h in [
+                reopened_new,
+                p3,
+                avail_new,
+                pe3,
+                prod3,
+                stale_staged,
+                avail_disc,
+                pe2,
+                prod2,
+                reopened_old,
+                p2,
+                ret_old,
+                p1,
+                avail_old,
+                shared_new,
+                shared_old,
+                shared_sync,
+                ce,
+                cons,
+                pe1,
+                prod1,
+                base,
+            ] {
+                assert_eq!(CloseHandle(h), TRUE);
+            }
+            let mut dpkt = [0u8; 24];
+            kmt::write(dpkt.as_mut_ptr(), 0, [dev, res_old]);
+            assert_eq!(kmt::NtGdiDdDDIDestroyAllocation2(dpkt.as_ptr()), STATUS_SUCCESS);
+            kmt::write(dpkt.as_mut_ptr(), 0, [dev, res_new]);
+            assert_eq!(kmt::NtGdiDdDDIDestroyAllocation2(dpkt.as_ptr()), STATUS_SUCCESS);
+            assert_eq!(
+                kmt::NtGdiDdDDIDestroySynchronizationObject(std::ptr::addr_of!(sync).cast()),
+                STATUS_SUCCESS
+            );
+            close_kmt_device(ad, dev);
+        }
+    }
+
+    #[test]
+    fn coalesced_discardable_bind_skips_spurious_unbind_and_frame_tick() {
+        unsafe {
+            let Some((ad, dev, luid)) = open_kmt_device() else {
+                return;
+            };
+            let (sync, shared_sync) = make_shared_sync(dev);
+            let mut page1 = AlignedPage([0; 4096]);
+            let mut page2 = AlignedPage([0; 4096]);
+            let (res1, shared1) = make_shared_resource(dev, page1.0.as_mut_ptr());
+            let (res2, shared2) = make_shared_resource(dev, page2.0.as_mut_ptr());
+
+            let (mut surf1, mut surf2) = (null_mut(), null_mut());
+            assert_eq!(
+                composition::NtCreateCompositionSurfaceHandle(
+                    0,
+                    dcomp::COMPOSITIONOBJECT_ALL_ACCESS,
+                    &mut surf1,
+                ),
+                STATUS_SUCCESS
+            );
+            assert_eq!(
+                composition::NtCreateCompositionSurfaceHandle(
+                    0,
+                    dcomp::COMPOSITIONOBJECT_ALL_ACCESS,
+                    &mut surf2,
+                ),
+                STATUS_SUCCESS
+            );
+
+            let [mut base, mut prod, mut pe, mut cons, mut ce] = [null_mut(); 5];
+            assert_eq!(NtFlipObjectCreate(null_mut(), &mut base), STATUS_SUCCESS);
+            assert_eq!(NtFlipObjectOpen(base, 1, &mut prod, &mut pe), STATUS_SUCCESS);
+            assert_eq!(NtFlipObjectOpen(base, 0, &mut cons, &mut ce), STATUS_SUCCESS);
+            // Keep local consumer handle alive while allowing DWM surface contents.
+            assert_eq!(NtFlipObjectDisconnectEndpoint(cons, 0), STATUS_SUCCESS);
+
+            let bid1 = 0x1000_00301u64;
+            let bid2 = 0x1000_00302u64;
+            let cid1 = 0x2000_00301u64;
+            let cid2 = 0x2000_00302u64;
+            assert_eq!(
+                NtFlipObjectAddPoolBuffer(prod, &bid1, shared1, &luid, 0, null()),
+                STATUS_SUCCESS
+            );
+            assert_eq!(
+                NtFlipObjectAddPoolBuffer(prod, &bid2, shared2, &luid, 0, null()),
+                STATUS_SUCCESS
+            );
+            let (mut avail1, mut avail2) = (null_mut(), null_mut());
+            assert_eq!(
+                NtFlipObjectQueryBufferAvailableEvent(prod, &bid1, &mut avail1),
+                STATUS_SUCCESS
+            );
+            assert_eq!(
+                NtFlipObjectQueryBufferAvailableEvent(prod, &bid2, &mut avail2),
+                STATUS_SUCCESS
+            );
+
+            let s1_raw = surf1 as usize as u64;
+            let s2_raw = surf2 as usize as u64;
+            let prop1 = FlipPropertyItem {
+                guid: GUID_FLIP_CONTENT_HCOMPSURF,
+                size: 8,
+                pad: 0,
+                data: (&s1_raw as *const u64).cast(),
+            };
+            let prop2 = FlipPropertyItem {
+                guid: GUID_FLIP_CONTENT_HCOMPSURF,
+                size: 8,
+                pad: 0,
+                data: (&s2_raw as *const u64).cast(),
+            };
+            assert_eq!(
+                NtFlipObjectAddContent(prod, &cid1, 1, (&prop1 as *const FlipPropertyItem).cast()),
+                STATUS_SUCCESS
+            );
+            assert_eq!(
+                NtFlipObjectAddContent(prod, &cid2, 1, (&prop2 as *const FlipPropertyItem).cast()),
+                STATUS_SUCCESS
+            );
+
+            let make_token = |discardable: i32, expected: u64| {
+                let mut h = null_mut();
+                let mut id = 0u64;
+                assert_eq!(
+                    NtTokenManagerCreateFlipObjectTokenHandle(
+                        prod, null(), 0, discardable, 0, null(), &mut h, &mut id,
+                    ),
+                    STATUS_SUCCESS
+                );
+                assert_eq!(id, expected);
+                h
+            };
+            let submit = |h: HANDLE, threshold: u64| {
+                let mut packet = [0u8; 0x460];
+                let p = packet.as_mut_ptr();
+                kmt::write(p, 0, [sync, dev]);
+                kmt::write(p, 8, threshold);
+                kmt::write(p, 16, 9u32);
+                kmt::write(p, 32, h);
+                kmt::NtGdiDdDDIPresentRedirected(p)
+            };
+            let signal = |value: u64| {
+                let mut packet = [0u8; 32];
+                let p = packet.as_mut_ptr();
+                kmt::write(p, 0, [dev, 1]);
+                kmt::write(p, 8, &sync as *const u32);
+                kmt::write(p, 16, &value as *const u64);
+                assert_eq!(
+                    kmt::NtGdiDdDDISignalSynchronizationObjectFromCpu(p),
+                    STATUS_SUCCESS
+                );
+            };
+            let wait_tick = || {
+                let t0 = crate::kernel32::time::GetTickCount();
+                while crate::kernel32::time::GetTickCount() == t0 {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            };
+
+            // P0 establishes buffers and contents (both unbound) on the consumer.
+            let p0 = make_token(0, 1);
+            assert_eq!(submit(p0, 1), STATUS_SUCCESS);
+            signal(1);
+            let (mut n, mut m) = (0u32, 0u32);
+            assert_eq!(
+                NtFlipObjectConsumerBeginProcessPresent(cons, &mut n, &mut m),
+                STATUS_SUCCESS
+            );
+            assert_eq!(NtFlipObjectConsumerEndProcessPresent(cons), STATUS_SUCCESS);
+
+            // P1: discardable bind of cid1 -> bid1 (keep=0 clears producer cid1).
+            assert_eq!(
+                NtFlipObjectSetContent(prod, &cid1, &bid1, 0, null()),
+                STATUS_SUCCESS
+            );
+            let p1 = make_token(1, 2);
+            assert_eq!(submit(p1, 2), STATUS_SUCCESS);
+            signal(2);
+            assert_eq!(WaitForSingleObject(avail1, 0), WAIT_TIMEOUT);
+
+            // P2: keep=0 bind of different cid2 -> bid2 coalesces over never-applied P1.
+            assert_eq!(
+                NtFlipObjectSetContent(prod, &cid2, &bid2, 0, null()),
+                STATUS_SUCCESS
+            );
+            let p2 = make_token(0, 3);
+            assert_eq!(submit(p2, 3), STATUS_SUCCESS);
+            signal(3);
+            assert_eq!(WaitForSingleObject(avail1, 0), WAIT_OBJECT_0);
+
+            assert_eq!(
+                NtFlipObjectConsumerBeginProcessPresent(cons, &mut n, &mut m),
+                STATUS_SUCCESS
+            );
+            assert_eq!((n, m), (32, 0));
+            let mut cmds2 = [0u64; 4];
+            assert_eq!(
+                NtFlipObjectConsumerAcquirePresent(
+                    cons,
+                    n,
+                    m,
+                    cmds2.as_mut_ptr().cast(),
+                    null_mut(),
+                ),
+                STATUS_SUCCESS
+            );
+            assert_eq!(cmds2, [4, cid2, bid2, 0]);
+            assert_eq!(NtFlipObjectConsumerEndProcessPresent(cons), STATUS_SUCCESS);
+
+            wait_tick();
+            let (mut fps1, mut fps2) = (99u32, 99u32);
+            assert_eq!(
+                surf74::NtQueryCompositionSurfaceFrameRate(surf1, &mut fps1),
+                STATUS_SUCCESS
+            );
+            assert_eq!(
+                surf74::NtQueryCompositionSurfaceFrameRate(surf2, &mut fps2),
+                STATUS_SUCCESS
+            );
+            assert_eq!(fps1, 0);
+            assert!(fps2 > 0);
+
+            // Contrast: when base already had cid2 bound (to bid2), coalescing a
+            // discardable P3 (cid2 -> bid1) with keep=0 P4 (cid1 -> bid2) must
+            // preserve the real unbind of cid2 alongside cid1's bind.
+            assert_eq!(
+                NtFlipObjectSetContent(prod, &cid2, &bid1, 0, null()),
+                STATUS_SUCCESS
+            );
+            let p3 = make_token(1, 4);
+            assert_eq!(submit(p3, 4), STATUS_SUCCESS);
+            signal(4);
+            assert_eq!(
+                NtFlipObjectSetContent(prod, &cid1, &bid2, 0, null()),
+                STATUS_SUCCESS
+            );
+            let p4 = make_token(0, 5);
+            assert_eq!(submit(p4, 5), STATUS_SUCCESS);
+            signal(5);
+            assert_eq!(WaitForSingleObject(avail1, 0), WAIT_OBJECT_0);
+
+            assert_eq!(
+                NtFlipObjectConsumerBeginProcessPresent(cons, &mut n, &mut m),
+                STATUS_SUCCESS
+            );
+            assert_eq!((n, m), (64, 0));
+            let mut cmds4 = [0u64; 8];
+            assert_eq!(
+                NtFlipObjectConsumerAcquirePresent(
+                    cons,
+                    n,
+                    m,
+                    cmds4.as_mut_ptr().cast(),
+                    null_mut(),
+                ),
+                STATUS_SUCCESS
+            );
+            let first = [cmds4[0], cmds4[1], cmds4[2], cmds4[3]];
+            let second = [cmds4[4], cmds4[5], cmds4[6], cmds4[7]];
+            let unbind_cid2 = [4, cid2, 0, 0];
+            let bind_cid1 = [4, cid1, bid2, 0];
+            assert!(
+                (first == unbind_cid2 && second == bind_cid1)
+                    || (first == bind_cid1 && second == unbind_cid2)
+            );
+            assert_eq!(NtFlipObjectConsumerEndProcessPresent(cons), STATUS_SUCCESS);
+            assert_eq!(WaitForSingleObject(avail2, 0), WAIT_TIMEOUT);
+
+            wait_tick();
+            assert_eq!(
+                surf74::NtQueryCompositionSurfaceFrameRate(surf1, &mut fps1),
+                STATUS_SUCCESS
+            );
+            assert!(fps1 > 0);
+
+            for h in [
+                p4, p3, p2, p1, p0, avail2, avail1, surf2, surf1, shared2, shared1, shared_sync,
+                ce, cons, pe, prod, base,
+            ] {
+                assert_eq!(CloseHandle(h), TRUE);
+            }
+            let mut dpkt = [0u8; 24];
+            kmt::write(dpkt.as_mut_ptr(), 0, [dev, res1]);
+            assert_eq!(kmt::NtGdiDdDDIDestroyAllocation2(dpkt.as_ptr()), STATUS_SUCCESS);
+            kmt::write(dpkt.as_mut_ptr(), 0, [dev, res2]);
+            assert_eq!(kmt::NtGdiDdDDIDestroyAllocation2(dpkt.as_ptr()), STATUS_SUCCESS);
+            assert_eq!(
+                kmt::NtGdiDdDDIDestroySynchronizationObject(std::ptr::addr_of!(sync).cast()),
+                STATUS_SUCCESS
+            );
+            close_kmt_device(ad, dev);
         }
     }
 }

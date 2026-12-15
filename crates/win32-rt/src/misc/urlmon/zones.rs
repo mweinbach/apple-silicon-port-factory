@@ -187,6 +187,15 @@ pub(super) fn low_rights(zone: u32) -> bool {
     matches!(zone, URLZONE_INTERNET | 4)
 }
 
+// GetZoneActionPolicy returns E_FAIL for both absent and malformed values.
+// Only the former may fall back to WinINet's local privacy preferences.
+pub(in crate::misc) fn cookie_policy_absent(zone: u32) -> bool {
+    let key = format!(r"{ZONES}\{zone}");
+    (zone as usize) < STANDARD.len()
+        && (super::retail::machine_zones_only() || matches!(dword(HKCU, &key, "1A10"), Ok(None)))
+        && matches!(dword(HKLM, &key, "1A10"), Ok(None))
+}
+
 pub(super) fn action_policy(zone: u32, action: u32, hive: u32) -> Result<u32, HRESULT> {
     // URLACTION_ACTIVEX_OVERRIDE_SCRIPT_SAFETY and URLACTION_SCRIPT_OVERRIDE_SAFETY
     // are always URLPOLICY_DISALLOW, even if a registry override is present.

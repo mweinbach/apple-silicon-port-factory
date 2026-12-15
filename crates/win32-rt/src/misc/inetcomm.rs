@@ -38,6 +38,15 @@ mod hash_table;
 mod headers;
 mod helpers;
 mod retail;
+mod attachments307;
+mod transports326;
+// @exports CreateIMAPTransport CreateIMAPTransport2 CreateNNTPTransport CreateRASTransport
+pub use transports326::{
+    CreateIMAPTransport2 as CreateIMAPTransport, CreateIMAPTransport2, CreateNNTPTransport,
+    CreateRASTransport,
+};
+// @exports HrSaveAttachmentAs HrDoAttachmentVerb
+pub use attachments307::{HrDoAttachmentVerb, HrSaveAttachmentAs};
 mod mime115;
 pub use mime115::*;
 // @exports HrAthGetFileName HrAthGetFileNameW MimeEditCreateMimeDocument
@@ -90,7 +99,7 @@ pub use properties::{
 pub use dates::MimeOleInetDateToFileTime;
 
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
-pub static ORDINALS: &[(u16, &str)] = &[];
+pub static ORDINALS: &[(u16, &str)] = &[(8, "CreateRASTransport")];
 
 // ---------------------------------------------------------------------------
 // CLSIDs, IIDs & MIME error codes (include/mimeole.idl, dlls/inetcomm/inetcomm.idl)
@@ -2019,7 +2028,11 @@ fn cf_vtbl() -> *const usize {
 // ---------------------------------------------------------------------------
 
 pub unsafe extern "win64" fn DllCanUnloadNow() -> HRESULT {
-    S_OK
+    if transports326::in_use() || !LIVE_MIME.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+        S_FALSE
+    } else {
+        S_OK
+    }
 }
 
 pub unsafe extern "win64" fn DllGetClassObject(
@@ -2030,10 +2043,18 @@ pub unsafe extern "win64" fn DllGetClassObject(
     if ppv.is_null() {
         return E_POINTER;
     }
-    write_null_out(ppv);
-    let Some(clsid) = read_guid(rclsid) else {
+    let Ok(clsid) = crate::kernel32::guest::read(rclsid.cast()).map(Guid::from_bytes) else {
+        if crate::kernel32::guest::write(ppv, &[0; 8]).is_err() {
+            return E_POINTER;
+        }
         return E_INVALIDARG;
     };
+    if clsid == transports326::ras_factory::CLSID {
+        return transports326::ras_factory::get(riid, ppv);
+    }
+    if crate::kernel32::guest::write(ppv, &[0; 8]).is_err() {
+        return E_POINTER;
+    }
     let kind = if clsid == CLSID_IMimeMessage {
         InetCommClass::MimeMessage
     } else if clsid == CLSID_IMimeBody {
@@ -2292,11 +2313,6 @@ pub unsafe extern "win64" fn CreateSMTPTransport(pp_transport: *mut LPVOID) -> H
 }
 
 pub unsafe extern "win64" fn CreatePOP3Transport(pp_transport: *mut LPVOID) -> HRESULT {
-    write_null_out(pp_transport);
-    E_NOTIMPL
-}
-
-pub unsafe extern "win64" fn CreateIMAPTransport(pp_transport: *mut LPVOID) -> HRESULT {
     write_null_out(pp_transport);
     E_NOTIMPL
 }

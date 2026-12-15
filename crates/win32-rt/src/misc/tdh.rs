@@ -8,10 +8,19 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use crate::com::Guid;
-use crate::strings::{le_u16, le_u32, le_u64, read_wide_z_opt, write_wide_z};
+use crate::strings::{le_u16, le_u32, le_u64, read_wide_z_opt};
 use crate::types::err::*;
 use crate::types::*;
 
+mod best573;
+// @exports TdhpGetBestTraceEventInfoWBEM
+pub use best573::TdhpGetBestTraceEventInfoWBEM;
+mod find574;
+// @exports TdhpFindMatchClassFromWBEM
+pub use find574::TdhpFindMatchClassFromWBEM;
+mod map575;
+// @exports TdhpGetEventMapInfoWBEM
+pub use map575::TdhpGetEventMapInfoWBEM;
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[];
 
@@ -1305,8 +1314,8 @@ pub unsafe extern "win64" fn TdhGetPropertyOffsetAndSize(
 }
 
 pub unsafe extern "win64" fn TdhFormatProperty(
-    _event_info: *const c_void,
-    _map_info: *const c_void,
+    event_info: *const c_void,
+    map_info: *const c_void,
     pointer_size: u32,
     property_in_type: u16,
     property_out_type: u16,
@@ -1317,34 +1326,76 @@ pub unsafe extern "win64" fn TdhFormatProperty(
     buffer: LPWSTR,
     user_data_consumed: *mut u16,
 ) -> u32 {
-    if buffer_size.is_null() || user_data_consumed.is_null() {
+    use crate::kernel32::guest::{self, OutputBatch, RecordInput};
+    // Win11 26100 c155..c206 validates the common arguments and rejects
+    // WPP before choosing the mapped or ordinary formatter.
+    if event_info.is_null()
+        || !matches!(pointer_size, 4 | 8)
+        || user_data_length == 0
+        || user_data.is_null()
+        || buffer_size.is_null()
+    {
         return ERROR_INVALID_PARAMETER;
     }
-    let cap_bytes = std::ptr::read_unaligned(buffer_size) as usize;
-    if cap_bytes > 0 && buffer.is_null() {
-        return ERROR_INVALID_PARAMETER;
-    }
-    let data = if user_data.is_null() || user_data_length == 0 {
-        &[][..]
-    } else {
-        std::slice::from_raw_parts(user_data, user_data_length as usize)
+    let Some(length) = OutputBatch::capture([(buffer_size as usize, 4)]) else {
+        return ERROR_NOACCESS;
     };
-
-    let (formatted, consumed) =
-        match format_tdh_value(pointer_size, property_in_type, property_out_type, property_length, data) {
-            Ok(v) => v,
-            Err(e) => return e,
-        };
-
-    let units_len = formatted.encode_utf16().count();
-    let needed_bytes = (units_len + 1) * 2;
-    std::ptr::write_unaligned(buffer_size, needed_bytes as u32);
-    if cap_bytes < needed_bytes || buffer.is_null() {
-        return ERROR_INSUFFICIENT_BUFFER;
+    let Some(cap) = length.read_count(0) else {
+        return ERROR_NOACCESS;
+    };
+    if (cap == 0) != buffer.is_null() || user_data_consumed.is_null() {
+        return ERROR_INVALID_PARAMETER;
     }
-    write_wide_z(buffer, cap_bytes / 2, &formatted);
-    std::ptr::write_unaligned(user_data_consumed, consumed);
-    ERROR_SUCCESS
+    const SOURCE: usize = std::mem::offset_of!(TRACE_EVENT_INFO_HEADER, DecodingSource);
+    let Ok(header) = guest::read::<{ SOURCE + 4 }>(event_info.cast()) else {
+        return ERROR_NOACCESS;
+    };
+    if header[SOURCE..] == 2u32.to_le_bytes() {
+        return ERROR_NOT_SUPPORTED;
+    }
+    let result = if map_info.is_null() {
+        let mut data = vec![0; user_data_length as usize];
+        let Some(input) = RecordInput::new(user_data as usize, data.len()) else {
+            return ERROR_NOACCESS;
+        };
+        if !input.copy(user_data, &mut data) {
+            return ERROR_NOACCESS;
+        }
+        format_tdh_value(pointer_size, property_in_type, property_out_type, property_length, &data)
+            .map(|(text, consumed)| {
+                let bytes = text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
+                (bytes, consumed)
+            })
+    } else {
+        map575::format(map_info, property_in_type, user_data_length, user_data)
+    };
+    let (bytes, consumed) = match result {
+        Ok(value) => value,
+        Err(code) => return code,
+    };
+    let needed = (bytes.len() as u32).to_le_bytes();
+    if (cap as usize) < bytes.len() {
+        return if length.publish([&needed]) {
+            ERROR_INSUFFICIENT_BUFFER
+        } else {
+            ERROR_NOACCESS
+        };
+    }
+    let Some(outputs) = OutputBatch::capture_after(
+        Some(length),
+        [
+            (buffer_size as usize, 4),
+            (buffer as usize, bytes.len()),
+            (user_data_consumed as usize, 2),
+        ],
+    ) else {
+        return ERROR_NOACCESS;
+    };
+    if outputs.publish([&needed, &bytes, &consumed.to_le_bytes()]) {
+        ERROR_SUCCESS
+    } else {
+        ERROR_NOACCESS
+    }
 }
 
 fn collect_provider_fields(
@@ -1581,13 +1632,13 @@ pub unsafe extern "win64" fn TdhGetDecodingParameter(
 pub unsafe extern "win64" fn TdhGetEventMapInformation(
     event: *const EVENT_RECORD,
     map_name: LPWSTR,
-    _buffer: *mut c_void,
+    buffer: *mut c_void,
     buffer_size: *mut u32,
 ) -> u32 {
     if event.is_null() || map_name.is_null() || buffer_size.is_null() {
         return ERROR_INVALID_PARAMETER;
     }
-    ERROR_NOT_FOUND
+    map575::copy_map(event, map_name, buffer, buffer_size)
 }
 
 pub unsafe extern "win64" fn TdhCreatePayloadFilter(
@@ -1900,13 +1951,14 @@ mod tests {
     #[test]
     fn format_property_and_decoding_handles() {
         unsafe {
+            let info = TRACE_EVENT_INFO_HEADER::default();
             let val_u32 = 42u32.to_le_bytes();
             let mut buf = [0u16; 32];
             let mut bsz = (buf.len() * 2) as u32;
             let mut consumed = 0u16;
             assert_eq!(
                 TdhFormatProperty(
-                    std::ptr::null(),
+                    std::ptr::addr_of!(info).cast(),
                     std::ptr::null(),
                     8,
                     TDH_INTYPE_UINT32,
@@ -1928,7 +1980,7 @@ mod tests {
             bsz = (buf.len() * 2) as u32;
             assert_eq!(
                 TdhFormatProperty(
-                    std::ptr::null(),
+                    std::ptr::addr_of!(info).cast(),
                     std::ptr::null(),
                     8,
                     TDH_INTYPE_HEXINT64,

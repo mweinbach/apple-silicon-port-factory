@@ -304,6 +304,23 @@ pub(super) fn active_generation() -> Option<u64> {
     is_platform_active().then_some(st.generation)
 }
 
+// The Win7 data accessor checks startup references, independently of
+// MFLockPlatform. The caller holds IO_PORT; shutdown retires that port
+// only after dropping the state lock.
+pub(super) fn started_generation() -> Option<u64> {
+    let st = state().lock().unwrap_or_else(|e| e.into_inner());
+    (startup_ref_count() != 0).then_some(st.generation)
+}
+
+pub(super) fn platform_record(generation: u64, port: usize) -> usize {
+    let st = state().lock().unwrap_or_else(|e| e.into_inner());
+    let count = startup_ref_count();
+    if count == 0 || st.generation != generation {
+        return 0;
+    }
+    mfplat::platform533::query(generation, count, st.mf_sockets, port)
+}
+
 pub(super) fn private_workqueues() -> bool {
     state().lock().unwrap_or_else(|e| e.into_inner()).private_workqueues
 }
@@ -428,6 +445,7 @@ pub(super) unsafe fn startup(enable_mf_sockets: bool) -> HRESULT {
         st.mf_sockets |= enable_mf_sockets;
         STARTUP_COUNT.store(next, Ordering::Release);
         if prev != 0 {
+            mfplat::platform533::refresh(st.generation, next, st.mf_sockets);
             return S_OK;
         }
         st.generation = st.generation.wrapping_add(1);
@@ -449,6 +467,7 @@ pub unsafe extern "win64" fn RtwqShutdown() -> HRESULT {
         };
         if next != 0 {
             STARTUP_COUNT.store(next, Ordering::Release);
+            mfplat::platform533::refresh(st.generation, next, st.mf_sockets);
             return S_OK;
         }
         if change_platform_locks(-1 - st.cached_result_locks as i32) < 0 {
@@ -456,6 +475,7 @@ pub unsafe extern "win64" fn RtwqShutdown() -> HRESULT {
         }
         STARTUP_COUNT.store(0, Ordering::Release);
         st.mf_sockets = false;
+        mfplat::platform533::refresh(st.generation, 0, false);
         st.private_workqueues = false;
         st.cached_result_locks = 0;
         st.platform_mmcss = None;

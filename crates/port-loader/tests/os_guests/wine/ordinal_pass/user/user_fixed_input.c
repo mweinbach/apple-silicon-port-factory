@@ -2,7 +2,7 @@
 #undef _WIN32_WINNT
 #include "check.h"
 typedef UINT_PTR (WINAPI *delegate_fn)(void *, void *, void *, void *, void *, void *);
-typedef void (WINAPI *undelegate_fn)(void *, void *);
+typedef BOOL (WINAPI *undelegate_fn)(HWND, UINT);
 typedef BOOL (WINAPI *touch_fn)(BOOL);
 typedef BOOL (WINAPI *boost_fn)(HWND, DWORD, const HANDLE *);
 typedef LRESULT (WINAPI *enable_fn)(HWND, BOOL);
@@ -32,12 +32,14 @@ int main(void) {
     CHECK(!GetProcAddress(u, "NtUserIsChildWindowDpiMessageEnabled"));
     SetLastError(0x12345678);
     CHECK(!delegate(NULL, NULL, NULL, NULL, NULL, NULL));
-    release(NULL, NULL);
-    CHECK(GetLastError() == 0x12345678);
+    CHECK(GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
+    SetLastError(0);
+    CHECK(!release(NULL, 0));
+    CHECK(GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
     BYTE bytes[16];
     memset(bytes, 0xac, sizeof(bytes));
     CHECK(!delegate(NULL, NULL, NULL, NULL, NULL, bytes + 1));
-    CHECK(GetLastError() == ERROR_CALL_NOT_IMPLEMENTED);
+    CHECK(GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
     CHECK(bytes[0] == 0xac && bytes[1] == 0xac && bytes[15] == 0xac);
     CHECK(touch(TRUE) && touch(TRUE) && touch(FALSE) && touch(FALSE));
     CHECK(!touch(FALSE) && GetLastError() == ERROR_NOT_FOUND);

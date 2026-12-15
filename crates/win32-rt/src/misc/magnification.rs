@@ -72,6 +72,7 @@ struct MagGlobalState {
     fullscreen_x: i32,
     fullscreen_y: i32,
     fullscreen_color: MagColorEffect,
+    desktop_color: MagColorEffect,
     fullscreen_smoothing: bool,
     input_transform_enabled: bool,
     input_src: RECT,
@@ -87,6 +88,7 @@ impl Default for MagGlobalState {
             fullscreen_x: 0,
             fullscreen_y: 0,
             fullscreen_color: MagColorEffect::default(),
+            desktop_color: MagColorEffect::default(),
             fullscreen_smoothing: false,
             input_transform_enabled: false,
             input_src: RECT::default(),
@@ -149,7 +151,12 @@ pub unsafe extern "win64" fn MagUninitialize() -> BOOL {
             Ok(_) => {
                 if cur == 1 {
                     let mut st = mag_state().lock().unwrap_or_else(|e| e.into_inner());
-                    *st = MagGlobalState::default();
+                    // The persistent desktop effect belongs to the desktop,
+                    // not the last transient magnifier client.
+                    *st = MagGlobalState {
+                        desktop_color: st.desktop_color,
+                        ..MagGlobalState::default()
+                    };
                 }
                 return TRUE;
             }
@@ -356,11 +363,46 @@ pub unsafe extern "win64" fn MagGetFullscreenTransform(
     TRUE
 }
 
+pub(crate) unsafe fn read_color_effect(p: *const MagColorEffect) -> Option<MagColorEffect> {
+    let mut bytes = [0u8; size_of::<MagColorEffect>()];
+    if !crate::kernel32::memory::guest_io_accessible(p as usize, bytes.len(), false) {
+        return None;
+    }
+    crate::kernel32::memory::read_guest_io_bytes(p.cast(), &mut bytes).ok()?;
+    Some(bytes.as_ptr().cast::<MagColorEffect>().read_unaligned())
+}
+
+pub(crate) fn set_desktop_color(effect: MagColorEffect) {
+    mag_state().lock().unwrap_or_else(|e| e.into_inner()).desktop_color = effect;
+}
+
+/// uDWM 26100 CFullScreenMagnifier::UpdateColorTransform (0xb488c)
+/// multiplies the persistent matrix by the transient one for row vectors.
+/// DWMCore CColorTransformLayer::Create (0xad32c) discards column five
+/// only after that multiplication.
+pub(crate) fn desktop_color_matrix() -> Option<[[f32; 4]; 5]> {
+    let (a, b) = {
+        let st = mag_state().lock().unwrap_or_else(|e| e.into_inner());
+        (st.desktop_color.transform, st.fullscreen_color.transform)
+    };
+    let identity = MagColorEffect::default().transform;
+    if a == identity && b == identity {
+        return None;
+    }
+    Some(std::array::from_fn(|r| {
+        std::array::from_fn(|c| (0..5).map(|i| a[r][i] * b[i][c]).sum())
+    }))
+}
+
 pub unsafe extern "win64" fn MagSetFullscreenColorEffect(p_effect: *const MagColorEffect) -> BOOL {
     let effect = if p_effect.is_null() {
         MagColorEffect::default()
     } else {
-        std::ptr::read_unaligned(p_effect)
+        let Some(effect) = read_color_effect(p_effect) else {
+            crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
+            return FALSE;
+        };
+        effect
     };
     mag_state()
         .lock()
@@ -370,7 +412,8 @@ pub unsafe extern "win64" fn MagSetFullscreenColorEffect(p_effect: *const MagCol
 }
 
 pub unsafe extern "win64" fn MagGetFullscreenColorEffect(p_effect: *mut MagColorEffect) -> BOOL {
-    if p_effect.is_null() {
+    let len = size_of::<MagColorEffect>();
+    if !crate::kernel32::memory::guest_io_accessible(p_effect as usize, len, true) {
         crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -378,7 +421,11 @@ pub unsafe extern "win64" fn MagGetFullscreenColorEffect(p_effect: *mut MagColor
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .fullscreen_color;
-    std::ptr::write_unaligned(p_effect, eff);
+    let bytes = std::slice::from_raw_parts(std::ptr::addr_of!(eff).cast::<u8>(), len);
+    if crate::kernel32::memory::write_guest_io_bytes(p_effect.cast(), bytes).is_err() {
+        crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     TRUE
 }
 

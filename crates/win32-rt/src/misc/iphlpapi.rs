@@ -21,16 +21,23 @@ mod changes;
 mod echo;
 mod estats;
 mod icmp;
+mod igmp655;
+pub use igmp655::GetIgmpList;
+// @exports GetIgmpList
 mod netio;
 mod params;
 mod pf;
 mod pf207;
+pub(super) mod proxy655;
+pub use proxy655::SetProxyArpEntryToStack;
+// @exports SetProxyArpEntryToStack
 mod retail;
 mod stack75;
 mod set94;
 pub use set94::*;
 // @exports SetIfEntryToStack SetIpForwardEntryToStack SetIpNetEntryToStack
 // @exports SetIpRouteEntryToStack SetIpStatsToStack SetTcpEntryToStack
+// @exports SetBlockRoutes SetIpMultihopRouteEntryToStack SetRouteWithRef
 pub use stack75::*;
 // @exports AllocateAndGetArpEntTableFromStack FlushIpNetTableFromStack GetBestInterfaceFromStack
 // @exports GetBestRouteFromStack GetIcmpStatsFromStack GetIfEntryFromStack GetIfTableFromStack
@@ -1941,6 +1948,16 @@ pub unsafe extern "win64" fn NotifyAddrChange(handle: *mut HANDLE, ov: LPVOID) -
 pub unsafe extern "win64" fn NotifyRouteChange(handle: *mut HANDLE, ov: LPVOID) -> u32 {
     use super::nsi::*;
     NsiRequestChangeNotification(0, &NPI_MS_IPV4_MODULEID, NSI_IP_FORWARD_TABLE, ov, handle)
+}
+
+/// Server 2003 x64 3790.2706 RVA 13d70. Either missing pointer selects
+/// synchronous I/O. Only the guest IPv4 route table produces changes.
+pub unsafe extern "win64" fn NotifyRouteChangeEx(
+    handle: *mut HANDLE,
+    ov: LPVOID,
+    subset: BOOL,
+) -> u32 {
+    super::nsi::legacy_route_change(handle, ov, subset != 0)
 }
 
 pub unsafe extern "win64" fn CancelIPChangeNotify(ov: LPVOID) -> BOOL {

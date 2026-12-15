@@ -51,7 +51,7 @@
 //!   and enforces the 64 MiB total queued payload memory cap (`STATUS_NO_MEMORY`)
 //!   without pre-allocating `max_depth`.
 //!
-//! # Intentionally omitted syscall (1)
+//! # Consumer usage references
 //! - `NtFlipObjectConsumerAdjustUsageReference` (`dxgkrnl.sys` `10.0.26100.863`
 //!   `0x098c70` -> `FlipManagerObject::ConsumerAdjustUsageReference` `0x027238`;
 //!   `10.0.19041.7940` `0x069870` -> `0x068d48`; `dcomp.dll` `10.0.19041.7811`
@@ -70,10 +70,7 @@
 //!     `EnqueueConsumerUpdate` (`0x2bacc`) <- `CreatePresentUpdateForProducer`
 //!     (`0x29d78`) <- `FlipManagerCreateProducerTokenInitInfo` (`0x99230`) <-
 //!     `NtTokenManagerCreateFlipObjectTokenHandle` (`0x95a50`).
-//!   - Without `NtTokenManagerCreateFlipObjectTokenHandle` and
-//!     `NtFlipObjectConsumerBeginProcessPresent`, the consumer list is always
-//!     empty, so an honest implementation would be strictly failure-only
-//!     (`STATUS_INVALID_PARAMETER`). It is therefore left unresolved.
+//!   - `flip110::present472` owns this list and applies completed updates.
 //!
 //! # Documented limits
 //! - Strictly process-local guest FlipManager backchannel state shared with

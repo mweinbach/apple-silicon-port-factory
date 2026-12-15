@@ -24,6 +24,12 @@ use std::ptr::null_mut;
 
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[];
+mod queue271;
+// @exports ReportHang
+pub use queue271::ReportHang;
+mod local460;
+// @exports ReportFaultToQueue ReportEREvent
+pub use local460::{ReportEREvent, ReportFaultToQueue};
 
 // The legacy PCHealth list is separate from wer.dll's ExcludedApplications.
 // These writes use the runtime's virtual registry. There is no host WER service.

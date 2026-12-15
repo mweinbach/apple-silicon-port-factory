@@ -8,7 +8,9 @@
 //! No hardware handle or host input service is exposed.
 
 use super::*;
+use crate::misc::win32u::ptp298::{self, LivePtpDevice};
 use crate::types::HANDLE;
+use crate::misc::win32u::prop315::has_required_ptp_usages;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock, Weak};
 
@@ -19,6 +21,11 @@ pub(super) const ARRIVAL: usize = 1;
 pub(super) const REMOVAL: usize = 2;
 pub(super) const MAPPING_CHANGE: usize = 0x100;
 pub(super) const RESOLUTION: usize = 0x200;
+
+// Public Win32 POINTER_DEVICE_TYPE_TOUCH_PAD (winuser.h). Retail win32kfull.sys
+// `_GetPointerDeviceInfoProperties` (0x1c4c9c) maps internal win32kbase.sys RIM
+// type 7 (`RIMIDESetPointerDeviceType` 0x1f8ac0) to public type 4.
+const POINTER_DEVICE_TYPE_TOUCH_PAD: u32 = 4;
 
 #[derive(Clone, Copy)]
 pub(super) struct Source {
@@ -157,6 +164,51 @@ unsafe fn copy_records<T: Copy>(count: *mut u32, out: *mut u8, values: &[T]) -> 
     TRUE
 }
 
+fn live_valid_ptp_device(handle: usize) -> Option<LivePtpDevice> {
+    let dev = ptp298::live_ptp_device(handle)?;
+    if dev.live.upgrade().is_none() || !has_required_ptp_usages(&dev.usages) {
+        return None;
+    }
+    Some(dev)
+}
+
+fn ptp_device_info(dev: &LivePtpDevice) -> DeviceInfo {
+    let mut product = [0u16; 520];
+    for (unit, dst) in "Synthetic touchpad".encode_utf16().zip(&mut product) {
+        *dst = unit;
+    }
+    DeviceInfo {
+        orientation: 0,
+        _pad0: 0,
+        handle: dev.handle,
+        kind: POINTER_DEVICE_TYPE_TOUCH_PAD,
+        _pad1: 0,
+        // Retail win32kbase.sys `RIMIDECreatePointerDeviceInfo` (0x1f902d..0x1f9045):
+        // indirect Precision Touchpad (internal type 7) has NULL monitor binding.
+        monitor: 0,
+        first_cursor: dev.cursor,
+        contacts: dev.max_contacts.min(u16::MAX as u32) as u16,
+        product,
+        _pad2: 0,
+    }
+}
+
+fn ptp_device_properties(dev: &LivePtpDevice) -> Vec<Property> {
+    dev.usages
+        .iter()
+        .map(|u| Property {
+            min: u.logical_minimum,
+            max: u.logical_maximum,
+            physical_min: u.physical_minimum,
+            physical_max: u.physical_maximum,
+            unit: u32::from(u.unit),
+            exponent: u32::from(u.exponent),
+            page: u.page,
+            usage: u.usage,
+        })
+        .collect()
+}
+
 pub unsafe extern "win64" fn GetPointerDevices(count: *mut u32, out: *mut u8) -> BOOL {
     // Input is mapped across the virtual desktop. There is no unique
     // HMONITOR when the mapping spans multiple displays.
@@ -165,10 +217,15 @@ pub unsafe extern "win64" fn GetPointerDevices(count: *mut u32, out: *mut u8) ->
         _ => 0,
     };
     let sources = injection::sources();
-    let infos: Vec<_> = sources
+    let mut infos: Vec<DeviceInfo> = sources
         .into_iter()
         .map(|source| source.info(monitor))
         .collect();
+    for ptp in ptp298::live_ptp_devices() {
+        if ptp.live.upgrade().is_some() && has_required_ptp_usages(&ptp.usages) {
+            infos.push(ptp_device_info(&ptp));
+        }
+    }
     copy_records(count, out, &infos)
 }
 
@@ -177,14 +234,18 @@ pub unsafe extern "win64" fn GetPointerDeviceProperties(
     count: *mut u32,
     out: *mut u8,
 ) -> BOOL {
-    let Some(source) = injection::source(device as usize) else {
-        return fail(err::ERROR_INVALID_HANDLE);
-    };
-    copy_records(count, out, &source.properties(misc::virtual_screen()))
+    let handle = device as usize;
+    if let Some(source) = injection::source(handle) {
+        return copy_records(count, out, &source.properties(misc::virtual_screen()));
+    }
+    if let Some(ptp) = live_valid_ptp_device(handle) {
+        return copy_records(count, out, &ptp_device_properties(&ptp));
+    }
+    fail(err::ERROR_INVALID_HANDLE)
 }
 
 pub(in crate::user32::input) fn is_pointer_source(handle: usize) -> bool {
-    injection::source(handle).is_some()
+    injection::source(handle).is_some() || live_valid_ptp_device(handle).is_some()
 }
 
 fn raw_value(contact: &Contact, property: Property, screen: RECT) -> Option<i32> {
@@ -556,6 +617,162 @@ mod tests {
             DestroySyntheticPointerDevice(handle);
             assert_eq!(peek(hwnd, OUT_OF_RANGE_MSG).lparam as usize, handle);
             assert_eq!(peek(hwnd, DEVICE_CHANGE).wparam, REMOVAL);
+        });
+    }
+
+    #[test]
+    fn ptp_device_enumeration_requires_valid_hid_usages_and_ends_on_remove() {
+        use crate::misc::win32u::{
+            NtUserGetPointerDevice, NtUserGetPointerDeviceCursors,
+            NtUserGetPointerDeviceInputSpace, NtUserGetPointerDeviceOrientation,
+        };
+        use crate::user32::input::ext::{initialize_input_device_injection, remove_input_device, UsageProperties};
+        const HID_PAGE_GENERIC_DESKTOP: u16 = 0x01;
+        const HID_USAGE_X: u16 = 0x30;
+        const HID_USAGE_Y: u16 = 0x31;
+        const HID_PAGE_BUTTON: u16 = 0x09;
+        const HID_USAGE_BUTTON_1: u16 = 0x01;
+        const HID_PAGE_DIGITIZER: u16 = 0x0D;
+        const HID_USAGE_TIP_SWITCH: u16 = 0x42;
+        const HID_USAGE_CONFIDENCE: u16 = 0x47;
+        const HID_USAGE_CONTACT_ID: u16 = 0x51;
+
+        struct PtpGuard(usize);
+        impl Drop for PtpGuard {
+            fn drop(&mut self) {
+                if self.0 != 0 {
+                    let _ = remove_input_device(self.0);
+                }
+            }
+        }
+
+        let mk_usage = |page: u16, usage: u16, lo: i32, hi: i32| UsageProperties {
+            level: 1,
+            page,
+            usage,
+            logical_minimum: lo,
+            logical_maximum: hi,
+            unit: 0x11,
+            exponent: 0x0e,
+            count: 1,
+            physical_minimum: lo,
+            physical_maximum: hi,
+        };
+
+        fixture("PointerPtpDevice", move |_hwnd| unsafe {
+            let before = count_devices();
+
+            // Incomplete (0x0D, 0x05) device missing Confidence (0x0D/0x47) must not enumerate.
+            let incomplete_usages = [
+                mk_usage(HID_PAGE_GENERIC_DESKTOP, HID_USAGE_X, 0, 1000),
+                mk_usage(HID_PAGE_GENERIC_DESKTOP, HID_USAGE_Y, 0, 800),
+                mk_usage(HID_PAGE_DIGITIZER, HID_USAGE_TIP_SWITCH, 0, 1),
+                mk_usage(HID_PAGE_DIGITIZER, HID_USAGE_CONTACT_ID, 0, 5),
+                mk_usage(HID_PAGE_BUTTON, HID_USAGE_BUTTON_1, 0, 1),
+            ];
+            let mut h_bad: HANDLE = null_mut();
+            assert_eq!(
+                initialize_input_device_injection(
+                    HID_PAGE_DIGITIZER,
+                    0x05,
+                    incomplete_usages.as_ptr(),
+                    incomplete_usages.len() as u32,
+                    null_mut(),
+                    3,
+                    &mut h_bad,
+                ),
+                TRUE
+            );
+            let bad_guard = PtpGuard(h_bad as usize);
+            assert_eq!(count_devices(), before);
+            assert!(!is_pointer_source(bad_guard.0));
+            let mut prop_n = 0u32;
+            assert_eq!(GetPointerDeviceProperties(h_bad, &mut prop_n, null_mut()), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_HANDLE);
+            drop(bad_guard);
+
+            // Genuine clickpad PTP with all required HID usages enumerates as type 4 (internal 7).
+            let valid_usages = [
+                mk_usage(HID_PAGE_GENERIC_DESKTOP, HID_USAGE_X, 0, 1200),
+                mk_usage(HID_PAGE_GENERIC_DESKTOP, HID_USAGE_Y, 0, 900),
+                mk_usage(HID_PAGE_DIGITIZER, HID_USAGE_TIP_SWITCH, 0, 1),
+                mk_usage(HID_PAGE_DIGITIZER, HID_USAGE_CONFIDENCE, 0, 1),
+                mk_usage(HID_PAGE_DIGITIZER, HID_USAGE_CONTACT_ID, 0, 5),
+                mk_usage(HID_PAGE_DIGITIZER, 0x55, 1, 5),
+                mk_usage(HID_PAGE_BUTTON, HID_USAGE_BUTTON_1, 0, 1),
+            ];
+            let mut h_ptp: HANDLE = null_mut();
+            assert_eq!(
+                initialize_input_device_injection(
+                    HID_PAGE_DIGITIZER,
+                    0x05,
+                    valid_usages.as_ptr(),
+                    valid_usages.len() as u32,
+                    null_mut(),
+                    3,
+                    &mut h_ptp,
+                ),
+                TRUE
+            );
+            let ptp_guard = PtpGuard(h_ptp as usize);
+            assert!(is_pointer_source(ptp_guard.0));
+            let expected = before + 1;
+            assert_eq!(count_devices(), expected);
+
+            let mut list = vec![0xabu8; 1080 * expected as usize + 2];
+            let ptr = list.as_mut_ptr().add(1);
+            let mut count = expected;
+            assert_eq!(GetPointerDevices(&mut count, ptr), TRUE);
+            let info = (0..count as usize)
+                .map(|i| ptr.cast::<DeviceInfo>().add(i).read_unaligned())
+                .find(|d| d.handle == ptp_guard.0)
+                .expect("live PTP device must appear in GetPointerDevices");
+            assert_eq!(
+                (info.kind, info.monitor, info.orientation, info.contacts),
+                (POINTER_DEVICE_TYPE_TOUCH_PAD, 0, 0, 5)
+            );
+            assert!(info.first_cursor > 1 && info.product[0] != 0);
+            assert_eq!((list[0], list[list.len() - 1]), (0xab, 0xab));
+
+            // Cross-API consistency: NtUserGetPointerDevice, properties, rects, cursors, orientation, input space.
+            let mut single = [0x55u8; 1082];
+            assert_eq!(NtUserGetPointerDevice(h_ptp, single.as_mut_ptr().add(1)), TRUE);
+            let single_info = single.as_ptr().add(1).cast::<DeviceInfo>().read_unaligned();
+            assert_eq!((single_info.handle, single_info.kind, single_info.contacts), (ptp_guard.0, 4, 5));
+
+            let mut props_raw = vec![0xddu8; valid_usages.len() * 28 + 2];
+            let mut pn = 2u32;
+            assert_eq!(GetPointerDeviceProperties(h_ptp, &mut pn, props_raw.as_mut_ptr().add(1)), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INSUFFICIENT_BUFFER);
+            assert_eq!(pn, valid_usages.len() as u32);
+            assert_eq!(GetPointerDeviceProperties(h_ptp, &mut pn, props_raw.as_mut_ptr().add(1)), TRUE);
+            let first_prop = props_raw.as_ptr().add(1).cast::<Property>().read_unaligned();
+            assert_eq!((first_prop.page, first_prop.usage, first_prop.min, first_prop.max), (1, 0x30, 0, 1200));
+
+            let (mut logical, mut actual) = (RECT::default(), RECT::default());
+            assert_eq!(input::GetPointerDeviceRects(h_ptp, &mut logical, &mut actual), TRUE);
+            let mut cn = 0u32;
+            assert_eq!(NtUserGetPointerDeviceCursors(h_ptp, &mut cn, null_mut()), TRUE);
+            assert_eq!(cn, 1);
+            let mut orient = 99u32;
+            assert_eq!(NtUserGetPointerDeviceOrientation(h_ptp, &mut orient), TRUE);
+            assert_eq!(orient, 0);
+            let mut luid = 0u64;
+            assert_eq!(NtUserGetPointerDeviceInputSpace(h_ptp, &mut luid), TRUE);
+
+            // Lifetime ends immediately with remove_input_device across every API.
+            let stale = h_ptp;
+            drop(ptp_guard);
+            assert_eq!(count_devices(), before);
+            assert!(!is_pointer_source(stale as usize));
+            assert_eq!(NtUserGetPointerDevice(stale, single.as_mut_ptr().add(1)), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_HANDLE);
+            assert_eq!(GetPointerDeviceProperties(stale, &mut pn, props_raw.as_mut_ptr().add(1)), FALSE);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_HANDLE);
+            assert_eq!(input::GetPointerDeviceRects(stale, &mut logical, &mut actual), FALSE);
+            assert_eq!(NtUserGetPointerDeviceCursors(stale, &mut cn, null_mut()), FALSE);
+            assert_eq!(NtUserGetPointerDeviceOrientation(stale, &mut orient), FALSE);
+            assert_eq!(NtUserGetPointerDeviceInputSpace(stale, &mut luid), FALSE);
         });
     }
 }

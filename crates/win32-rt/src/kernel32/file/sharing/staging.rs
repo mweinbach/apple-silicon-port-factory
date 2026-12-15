@@ -3,6 +3,8 @@
 //! guest share table, live mount checks and Win32 byte locks also apply to
 //! files opened by internal implementation code.
 use super::*;
+mod directory;
+pub(crate) use directory::FixedDirectory;
 
 const DENIED: u32 = err::ERROR_ACCESS_DENIED;
 
@@ -66,6 +68,14 @@ pub(crate) struct Stamp {
     length: u64,
     change: (i64, i64),
 }
+
+/// Identifies a privately created file and its containing directory without
+/// keeping either open or preventing subsequent guest writes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ChildStamp {
+    parent: Identity,
+    file: Stamp,
+}
 fn stamp(meta: &std::fs::Metadata) -> Stamp {
     Stamp {
         id: (meta.dev(), meta.ino()),
@@ -85,6 +95,7 @@ pub(crate) struct Slot {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Intent {
     Read,
+    ReadDenyDelete,
     Replace,
     Create,
 }
@@ -107,6 +118,10 @@ impl Slot {
     }
 
     fn open(name: &str, intent: Intent) -> Result<Self, u32> {
+        Self::open_for(name, intent, None)
+    }
+
+    fn open_for(name: &str, intent: Intent, source: Option<&FileShareLease>) -> Result<Self, u32> {
         if name.is_empty()
             || name.contains('%')
             || name.ends_with(['\\', '/'])
@@ -133,7 +148,7 @@ impl Slot {
 
         let flags = libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK;
         let (flags, access) = match intent {
-            Intent::Read => (flags | libc::O_RDONLY, GENERIC_READ),
+            Intent::Read | Intent::ReadDenyDelete => (flags | libc::O_RDONLY, GENERIC_READ),
             Intent::Replace => (flags | libc::O_RDONLY, GENERIC_READ | DELETE_ACCESS),
             Intent::Create => (
                 flags | libc::O_RDWR | libc::O_CREAT | libc::O_EXCL,
@@ -171,7 +186,11 @@ impl Slot {
                 return Err(DENIED);
             }
             attrs::validate_open_file(&file, &slot.name, &meta)?;
-            let lease = reserve_file_share(file.as_fd(), access, 5)?;
+            let share = if intent == Intent::ReadDenyDelete { 1 } else { 5 };
+            let lease = match source {
+                Some(src) => acquire_for(stamp(&meta).id, access_mask(access), share as u8, Some(src))?,
+                None => reserve_file_share(file.as_fd(), access, share)?,
+            };
             Ok((lease, stamp(&meta)))
         })();
         let (lease, original) = match prepared {
@@ -202,6 +221,37 @@ impl Slot {
     }
     pub(crate) fn stamp(&self) -> Option<Stamp> {
         self.original
+    }
+
+    pub(crate) fn child_stamp(&self) -> Option<ChildStamp> {
+        Some(ChildStamp {
+            parent: stamp(&self.entry.parent.metadata().ok()?).id,
+            file: self.original?,
+        })
+    }
+
+    /// Never recurse or remove a replacement directory. The still-open
+    /// parent pins its identity across the two namespace operations.
+    pub(crate) fn remove_only_child(self, expected: ChildStamp) -> Result<(), u32> {
+        if self.child_stamp() != Some(expected) {
+            return Err(DENIED);
+        }
+        let (dir, _) = self.name.rsplit_once('\\').ok_or(DENIED)?;
+        let parent = self.host.parent().ok_or(DENIED)?;
+        if host_path(dir)? != parent || !parent.symlink_metadata().is_ok_and(|m| {
+            m.is_dir() && stamp(&m).id == expected.parent
+        }) {
+            return Err(DENIED);
+        }
+        let mut items = std::fs::read_dir(parent).map_err(|e| io_err(&e))?;
+        if items.next().transpose().map_err(|e| io_err(&e))?.is_none_or(|e| e.path() != self.host)
+            || items.next().is_some()
+        {
+            return Err(err::ERROR_DIR_NOT_EMPTY);
+        }
+        self.verify(false)?;
+        remove_pinned(&self.name, self.object()?.file())?;
+        remove_checked(dir, true, Some(expected.parent), None)
     }
 
     fn object(&self) -> Result<&Arc<FileObj>, u32> {

@@ -19,15 +19,16 @@ use super::message::{self, send_message};
 use super::*;
 use crate::types::*;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
 
 // Wine 12.0-rc2 window operations are implemented in the individual modules
 // below. The user32 export scanner reads the immediate directory only.
 mod dpi_changes;
 mod reparent;
-// @exports CloseWindow
-pub use reparent::CloseWindow;
+// @exports CloseWindow SetCoreWindow
+pub use reparent::{CloseWindow, SetCoreWindow};
+pub(super) use reparent::is_core_window;
 pub(crate) use reparent::set_parent;
 mod animation;
 // @exports AnimateWindow DrawAnimatedRects
@@ -50,7 +51,10 @@ pub(super) use tracking::track_mouse_move;
 // no pending work. Returning a relative delay preserves the caller's own
 // wait timeout and avoids creating guest-visible WM_TIMER messages.
 pub(super) fn poll_window_timers() -> u32 {
+    use crate::misc::win32u::palm294;
+    palm294::flush_expired_delay_zones();
     tracking::poll_mouse_tracking().min(flash::poll())
+        .min(palm294::next_delay_deadline_ms().unwrap_or(u32::MAX))
 }
 
 mod deferred;
@@ -73,7 +77,7 @@ pub(super) use desktop::{
 };
 pub(crate) use desktop::{
     ghost_window_from_hung, hung_window_from_ghost, register_ghost_window,
-    set_child_window_no_activate,
+    publish_shell_clip, refresh_notify_worker, set_child_window_no_activate, set_shell_boost,
 };
 
 mod drawing;
@@ -109,6 +113,11 @@ mod nonclient;
 // @exports IsWindowArranged SetWindowCompositionAttribute
 pub use nonclient::{IsWindowArranged, SetWindowCompositionAttribute};
 pub(super) use nonclient::{move_size_window, nonclient_message};
+pub(crate) use nonclient::{bind_sizing, sizing_session, update_drag_track_limits, SizingSession};
+pub(crate) use nonclient::{
+    active_move_drag_for_thread, bind_custom_dock, custom_dock_session, is_active_move_drag,
+    update_custom_dock_session, CustomDockSession,
+};
 
 mod owned;
 // @exports AnyPopup ShowOwnedPopups OpenIcon SwitchToThisWindow InternalGetWindowText
@@ -132,12 +141,24 @@ pub(super) use paint::{consume_internal_paint, set_redraw, sync_paint};
 pub(crate) use paint::invalidate_frame;
 
 mod placement;
+
+pub(crate) fn thread_in_move_size(tid: u32) -> bool {
+    nonclient::move_size_window(tid) != 0
+}
+
+pub(crate) unsafe fn maximize_bounds_for(w: &Window) -> Option<RECT> {
+    placement::maximize_bounds(w)
+}
 // @exports GetInternalWindowPos SetInternalWindowPos
 pub use placement::{GetInternalWindowPos, SetInternalWindowPos};
 
 mod scroll;
 // @exports ScrollDC ScrollWindow ScrollWindowEx
 pub use scroll::{ScrollDC, ScrollWindow, ScrollWindowEx};
+
+pub(super) mod projection516;
+pub use projection516::{NtUserDWP_GetEnabledPopupOffset, NtUserMapDesktopObject};
+pub(crate) use projection516::enabled_popup_of;
 
 fn guest_buffer<T>(p: *const T, count: usize, write: bool) -> bool {
     let Some(bytes) = count.checked_mul(std::mem::size_of::<T>()) else {
@@ -210,6 +231,9 @@ pub struct WinData {
     pub style: u32,
     pub exstyle: u32,
     pub parent: usize,
+    // Explicit designation and the effective (subtree) flag are independent.
+    core_root: bool,
+    core_member: bool,
     pub owner: usize,
     last_active_popup: usize,
     pub id: usize,
@@ -231,7 +255,7 @@ pub struct WinData {
     gesture: Option<nonclient::Gesture>,
     // A snapped window keeps its target through minimize and maximize.
     // The normal rectangle remains the pre-snap placement.
-    arranged: Option<RECT>,
+    pub(crate) arranged: Option<RECT>,
     close_pending: bool,
     animating: bool,
     pub rect: RECT,
@@ -242,7 +266,7 @@ pub struct WinData {
     pub visible: bool,
     pub minimized: bool,
     pub maximized: bool,
-    restore_maximized: bool,
+    pub(crate) restore_maximized: bool,
     pub enabled: bool,
     pub topmost: bool,
     pub native: bool,
@@ -259,7 +283,7 @@ pub struct WinData {
     /// Ordinary GetClassName still reports the class used at creation.
     pub(crate) builtin_class: Option<&'static str>,
     /// Window-local registration is independent of the thread's capability count.
-    pub(crate) touchpad_capable: bool,
+    pub(crate) touchpad_registration: Option<Arc<()>>,
     /// Only the already foreground-eligible owning process is supported.
     pub(crate) foreground_self: bool,
     /// Ordinal #2005 (`SetChildWindowNoActivate`): suppress mouse activation.
@@ -286,6 +310,7 @@ pub struct WinData {
     pub(crate) is_msgbox: bool,
     /// Z-order window band (`ZBID_*`, default `ZBID_DESKTOP = 1`).
     pub(crate) window_band: u32,
+    pub(super) message_capabilities: super::misc::MessageCapabilities,
     /// Explicit window DPI override (`NtUserSetDpiForWindow` / `NtUserForceWindowToDpiForTest`).
     pub(crate) override_dpi: Option<u32>,
     /// True while DPI change notifications are deferred (`NtUserDeferWindowDpiChanges`).
@@ -313,9 +338,113 @@ pub struct Window {
     d: Mutex<WinData>,
 }
 
+thread_local! {
+    static ANCESTRY_LOCK_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static ANCESTRY_DIRTY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Defers HWND filter ancestry invalidation and waiter wakes until every
+/// window table / `WinData` lock held on the current thread is released.
+struct AncestryLockScope;
+
+impl AncestryLockScope {
+    #[inline]
+    fn enter() -> Self {
+        let _ = ANCESTRY_LOCK_DEPTH.try_with(|d| d.set(d.get() + 1));
+        Self
+    }
+}
+
+impl Drop for AncestryLockScope {
+    #[inline]
+    fn drop(&mut self) {
+        let flush = ANCESTRY_LOCK_DEPTH
+            .try_with(|d| {
+                let next = d.get().saturating_sub(1);
+                d.set(next);
+                next == 0
+                    && ANCESTRY_DIRTY
+                        .try_with(|dirty| dirty.replace(false))
+                        .unwrap_or(false)
+            })
+            .unwrap_or(false);
+        if flush {
+            message::on_window_ancestry_changed();
+        }
+    }
+}
+
+#[inline]
+fn mark_ancestry_dirty() {
+    message::invalidate_ancestry();
+    let Ok(in_scope) = ANCESTRY_LOCK_DEPTH.try_with(|d| d.get() > 0) else {
+        message::on_window_ancestry_changed();
+        return;
+    };
+    if in_scope {
+        let _ = ANCESTRY_DIRTY.try_with(|dirty| dirty.set(true));
+    } else {
+        message::on_window_ancestry_changed();
+    }
+}
+
+pub struct WinDataGuard<'a> {
+    window: &'a Window,
+    guard: Option<MutexGuard<'a, WinData>>,
+    mutated: bool,
+    orig_parent: usize,
+    orig_child: bool,
+    _scope: AncestryLockScope,
+}
+
+impl std::ops::Deref for WinDataGuard<'_> {
+    type Target = WinData;
+    fn deref(&self) -> &WinData {
+        self.guard.as_ref().unwrap()
+    }
+}
+
+impl std::ops::DerefMut for WinDataGuard<'_> {
+    fn deref_mut(&mut self) -> &mut WinData {
+        self.mutated = true;
+        self.guard.as_mut().unwrap()
+    }
+}
+
+impl Drop for WinDataGuard<'_> {
+    fn drop(&mut self) {
+        let Some(guard) = self.guard.take() else {
+            return;
+        };
+        let ancestry_changed = self.mutated
+            && (guard.parent != self.orig_parent
+                || (guard.style & ws::CHILD != 0) != self.orig_child);
+        // Lock order: table -> window -> projection -> VM. Publish in mutation
+        // order without reacquiring the table or looking up another window.
+        if self.mutated && projection516::is_active() {
+            projection516::sync_window(self.window, &guard);
+        }
+        if ancestry_changed {
+            mark_ancestry_dirty();
+        }
+        drop(guard);
+    }
+}
+
 impl Window {
-    pub fn data(&self) -> MutexGuard<'_, WinData> {
-        self.d.lock().unwrap_or_else(|e| e.into_inner())
+    pub fn data(&self) -> WinDataGuard<'_> {
+        let scope = AncestryLockScope::enter();
+        let guard = self.d.lock().unwrap_or_else(|e| e.into_inner());
+        let orig_parent = guard.parent;
+        let orig_child = guard.style & ws::CHILD != 0;
+        WinDataGuard {
+            window: self,
+            guard: Some(guard),
+            mutated: false,
+            orig_parent,
+            orig_child,
+            _scope: scope,
+        }
     }
 }
 
@@ -331,7 +460,7 @@ struct Table {
 
 fn table() -> &'static RwLock<Table> {
     static T: OnceLock<RwLock<Table>> = OnceLock::new();
-    T.get_or_init(|| RwLock::new(Table::default()))
+    T.get_or_init(Default::default)
 }
 
 static NEXT_HWND: AtomicUsize = AtomicUsize::new(0x0001_0040);
@@ -357,6 +486,27 @@ pub fn get(hwnd: usize) -> Option<Arc<Window>> {
 
 pub fn exists(hwnd: usize) -> bool {
     table().read().unwrap().map.contains_key(&hwnd)
+}
+
+/// Serialize a short state update with `free_window`. The closure must not
+/// call guest code or enter the window table again.
+pub(crate) fn with_live_window<T>(hwnd: usize, f: impl FnOnce(&Window) -> T) -> Option<T> {
+    let _ancestry = AncestryLockScope::enter();
+    let t = table().read().unwrap();
+    Some(f(t.map.get(&hwnd)?))
+}
+
+/// Revalidate both ends of a positioning operation after window callbacks.
+/// As with `with_live_window`, the closure runs under the table read lock.
+pub(crate) fn with_position_targets<T>(
+    target: &Arc<Window>,
+    after: Option<&Arc<Window>>,
+    f: impl FnOnce(&Window) -> T,
+) -> Option<T> {
+    let _ancestry = AncestryLockScope::enter();
+    let t = table().read().unwrap();
+    let matches = |w: &Arc<Window>| t.map.get(&w.hwnd).is_some_and(|live| Arc::ptr_eq(live, w));
+    (matches(target) && after.is_none_or(matches)).then(|| f(target))
 }
 
 pub(super) fn is_child_no_activate(mut hwnd: usize) -> bool {
@@ -387,8 +537,20 @@ pub(crate) fn window_shape(hwnd: usize) -> Option<crate::misc::gdi32::RegionData
     get(hwnd).and_then(|w| w.data().shape.clone())
 }
 
-pub fn any_window_of_class(atom: ATOM) -> bool {
-    table().read().unwrap().map.values().any(|w| w.class.atom == atom)
+pub(crate) fn unload_class_module(selector: u16) -> bool {
+    let windows = table().read().unwrap();
+    class::unload_module(selector, |c| windows.map.values().any(|w| Arc::ptr_eq(&w.class, c)))
+}
+
+// Window table -> class table -> projection. A pending CreateWindowEx
+// rechecks the same Arc under the window write lock before inserting it.
+pub(super) fn with_unused_class(c: &Arc<Class>, remove: impl FnOnce() -> BOOL) -> BOOL {
+    let t = table().read().unwrap();
+    if t.map.values().any(|w| Arc::ptr_eq(&w.class, c)) {
+        set_error(e::CLASS_HAS_WINDOWS);
+        return FALSE;
+    }
+    remove()
 }
 
 pub fn top_level_windows() -> Vec<usize> {
@@ -453,6 +615,9 @@ fn reorder(t: &mut Table, hwnd: usize, mut after: usize, child: bool) {
     };
     order.remove(old);
     order.insert(next - usize::from(next > old), hwnd);
+    if !child {
+        projection516::sync_order(order);
+    }
     let mut d = win.data();
     d.topmost = topmost;
     if topmost {
@@ -477,6 +642,59 @@ pub fn is_child_of(h: usize, parent: usize) -> bool {
         cur = d.parent;
     }
     false
+}
+
+/// Snapshot all `WS_CHILD` descendants of `root` reachable within 64 hops
+/// (matching [`is_child_of`]) across all threads, sorted for binary search.
+/// Must be called outside `handles::wait_lock()`.
+pub(super) fn snapshot_child_descendants(root: usize) -> Option<Arc<[usize]>> {
+    let mut edges: Vec<(usize, usize)> = Vec::new();
+    let mut has_direct_child = false;
+    {
+        let t = table().read().unwrap();
+        for (&hwnd, w) in t.map.iter() {
+            let d = w.data();
+            if d.style & ws::CHILD != 0 && d.parent != 0 {
+                if d.parent == root {
+                    has_direct_child = true;
+                }
+                edges.push((d.parent, hwnd));
+            }
+        }
+    }
+    if !has_direct_child {
+        return None;
+    }
+    edges.sort_unstable_by_key(|&(parent, _)| parent);
+    let mut descendants: Vec<usize> = Vec::new();
+    let mut visited = std::collections::HashSet::new();
+    visited.insert(root);
+    let mut frontier = vec![root];
+    let mut next_frontier = Vec::new();
+    for _ in 0..64 {
+        next_frontier.clear();
+        for parent in frontier.drain(..) {
+            let start = edges.partition_point(|&(p, _)| p < parent);
+            for &(p, child) in &edges[start..] {
+                if p != parent {
+                    break;
+                }
+                if visited.insert(child) {
+                    descendants.push(child);
+                    next_frontier.push(child);
+                }
+            }
+        }
+        if next_frontier.is_empty() {
+            break;
+        }
+        std::mem::swap(&mut frontier, &mut next_frontier);
+    }
+    if descendants.is_empty() {
+        return None;
+    }
+    descendants.sort_unstable();
+    Some(Arc::from(descendants))
 }
 
 fn layout_child(d: &WinData) -> bool {
@@ -700,12 +918,15 @@ pub unsafe extern "win64" fn AdjustWindowRectExForDpi(r: *mut RECT, style: u32, 
 // ---------------------------------------------------------------------------
 
 fn native_desc(w: &Window, d: &WinData) -> crate::macos::NativeDesc {
+    // Guest topmost groups apply even on a virtual desktop. Only promote a
+    // host window when the user explicitly opted into fullscreen takeover.
+    let allow_topmost = !crate::macos::single_surface_mode() && crate::macos::fullscreen_takeover();
     crate::macos::NativeDesc {
         client: d.client,
         style: d.style,
-        exstyle: d.exstyle,
+        exstyle: if allow_topmost { d.exstyle } else { d.exstyle & !ws::EX_TOPMOST },
         title: String::from_utf16_lossy(&d.text),
-        topmost: d.topmost,
+        topmost: allow_topmost && d.topmost,
         dblclks: w.class.style.load(Ordering::Relaxed) & class::CS_DBLCLKS != 0,
     }
 }
@@ -889,22 +1110,6 @@ fn single_surface_top_level_rect(style: u32) -> Option<RECT> {
     }
 }
 
-/// Normalize top-level window styles for macOS without clobbering the game's
-/// requested Windowed (`WS_CAPTION`) vs Borderless (`WS_POPUP`) mode.
-///
-/// Unless `AW2_FULLSCREEN=1` explicitly opts into always-on-top takeover, strip
-/// `WS_EX_TOPMOST` so macOS apps (Cmd+Tab, overlays) remain usable.
-fn normalize_top_level_style(style: u32, exstyle: u32) -> (u32, u32) {
-    if style & ws::CHILD != 0 {
-        return (style, exstyle);
-    }
-    if crate::macos::single_surface_mode() || !crate::macos::fullscreen_takeover() {
-        (style, exstyle & !ws::EX_TOPMOST)
-    } else {
-        (style, exstyle)
-    }
-}
-
 /// On Windows, `rcWork.top` equals `rcMonitor.top` (the taskbar sits at the
 /// bottom), so games frequently place full-display borderless windows at
 /// `(rcWork.left, rcWork.top)` or subtract the workspace origin (`-rcWork.top`)
@@ -984,6 +1189,26 @@ const EX_NOINHERITLAYOUT: u32 = 0x0010_0000;
 const EX_LAYOUTRTL: u32 = 0x0040_0000;
 const EX_MDICHILD: u32 = 0x0000_0040;
 
+// PROCESSINFO's UIAccess Z-order bit is independent of TokenUIAccess.
+// Only the guest window manager consults it, never the host window backend.
+pub(crate) static UIACCESS_ZORDER: AtomicBool = AtomicBool::new(false);
+pub(crate) static WINDOW_FILTER_DISABLED: AtomicBool = AtomicBool::new(false);
+pub(crate) const ZBID_UIACCESS: u32 = 2;
+
+fn initial_band(parent: usize, message_only: bool, topmost: bool, style: u32) -> u32 {
+    // win32kfull 26100.863 xxxCreateWindowEx, RVAs 87014 and 87095.
+    if message_only {
+        return 1;
+    }
+    if parent != 0 && parent != DESKTOP_HWND {
+        return get(parent).map_or(1, |w| w.data().window_band);
+    }
+    if topmost && style & ws::CHILD == 0 && UIACCESS_ZORDER.load(Ordering::Acquire) {
+        return ZBID_UIACCESS;
+    }
+    1
+}
+
 pub unsafe fn create_window(mut a: CreateArgs) -> usize {
     let Some(cls) = class::find(&a.class) else {
         log::warn!("CreateWindowEx: class {} not registered", a.class);
@@ -1026,9 +1251,6 @@ pub unsafe fn create_window(mut a: CreateArgs) -> usize {
     if style & (ws::CHILD | ws::POPUP) == 0 && !message_only {
         style |= ws::CAPTION;
     }
-    if !message_only {
-        (style, exstyle) = normalize_top_level_style(style, exstyle);
-    }
     let (x, y, w, h, initial_show) = default_rect(style, &a);
     let tid = crate::teb::thread_id();
     let _ = message::current_queue();
@@ -1059,6 +1281,8 @@ pub unsafe fn create_window(mut a: CreateArgs) -> usize {
             style: style & !ws::VISIBLE,
             exstyle,
             parent: if style & ws::CHILD != 0 { parent } else { 0 },
+            core_root: false,
+            core_member: false,
             owner: if style & ws::CHILD == 0 { parent } else { 0 },
             last_active_popup: hwnd,
             id: if style & ws::CHILD != 0 { a.menu } else { 0 },
@@ -1098,7 +1322,7 @@ pub unsafe fn create_window(mut a: CreateArgs) -> usize {
             style_dirty: false,
             child_dpi_message: false,
             builtin_class: None,
-            touchpad_capable: false,
+            touchpad_registration: None,
             foreground_self: false,
             child_no_activate: false,
             nc_dpi_scaling: (dpi_context & 0x7fff_ffff) == 0x22 && (style & ws::CHILD == 0),
@@ -1111,7 +1335,8 @@ pub unsafe fn create_window(mut a: CreateArgs) -> usize {
             dialog_ctrl_dpi_behavior: 0,
             dialog_pointer: 0,
             is_msgbox: false,
-            window_band: 1,
+            window_band: initial_band(parent, message_only, topmost, style),
+            message_capabilities: Default::default(),
             override_dpi: None,
             dpi_changes_deferred: false,
             deferred_dpi: None,
@@ -1120,8 +1345,21 @@ pub unsafe fn create_window(mut a: CreateArgs) -> usize {
         }),
     });
     {
+        let _ancestry = AncestryLockScope::enter();
         let mut t = table().write().unwrap();
+        if !class::still_registered(&cls) {
+            set_error(e::CANNOT_FIND_WND_CLASS);
+            return 0;
+        }
+        // win32kfull 26100.863 RVA 0x88d7d: inherit the effective bit at
+        // creation, before the first guest callback. Owners are not parents.
+        if style & ws::CHILD != 0 {
+            if let Some(p) = t.map.get(&parent) {
+                win.data().core_member = p.data().core_member;
+            }
+        }
         t.map.insert(hwnd, win.clone());
+        mark_ancestry_dirty();
         if style & ws::CHILD != 0 {
             t.children.push(hwnd);
             if topmost {
@@ -1142,6 +1380,8 @@ pub unsafe fn create_window(mut a: CreateArgs) -> usize {
         String::from_utf16_lossy(&a.name),
     );
 
+    // Insertion can promote a popup into its owner's topmost group.
+    let exstyle = win.data().exstyle;
     let mut cs = CREATESTRUCT {
         create_params: a.param,
         instance: a.instance,
@@ -1243,7 +1483,7 @@ fn client_origin_in_parent(_w: &Window, c: &RECT, _r: &RECT) -> POINT {
     POINT { x: c.left, y: c.top }
 }
 
-fn default_minmax(style: u32, exstyle: u32) -> MINMAXINFO {
+pub(crate) fn default_minmax(style: u32, exstyle: u32) -> MINMAXINFO {
     let work = super::monitor::primary_work_area();
     let full = window_from_client(&work, style, exstyle);
     MINMAXINFO {
@@ -1385,18 +1625,37 @@ fn create_native_control(win: &Arc<Window>) {
 
 fn free_window(hwnd: usize) {
     let w = {
+        let _ancestry = AncestryLockScope::enter();
         let mut t = table().write().unwrap();
         t.zorder.retain(|&h| h != hwnd);
+        projection516::retire_window(hwnd);
+        projection516::sync_order(&t.zorder);
         t.children.retain(|&h| h != hwnd);
         t.desktop.forget(hwnd);
-        t.map.remove(&hwnd)
+        crate::misc::win32u::container453::on_window_destroyed(hwnd);
+        crate::misc::win32u::retire_iam_window(hwnd);
+        crate::misc::win32u::retire_dde_window(hwnd);
+        crate::misc::win32u::con294::retire_console_window(hwnd);
+        let removed = t.map.remove(&hwnd);
+        if removed.is_some() {
+            mark_ancestry_dirty();
+        }
+        removed
     };
     // Retire touch ownership before purging the queue. Late delivery must
     // not enqueue new input destined for this destroyed HWND.
+    if let Some(window) = &w {
+        window.data().touchpad_registration = None;
+    }
     super::misc::forget_window_settings(hwnd);
+    crate::misc::win32u::target301::on_window_destroyed(hwnd);
+    crate::misc::win32u::delegate316::on_window_destroyed(hwnd);
+    crate::misc::win32u::dial319::on_window_destroyed(hwnd);
+    // The final overlay can broadcast WM_SETTINGCHANGE. Release the table first.
+    crate::misc::win32u::focus301::on_window_destroyed(hwnd);
+    crate::misc::win32u::retire_activation_window(hwnd);
     crate::misc::win32u::retire_magnification_window(hwnd);
     crate::misc::win32u::retire_dcomp_target_window(hwnd);
-    crate::misc::win32u::retire_visual_window(hwnd);
     crate::misc::combase::comwin110::on_window_destroyed(hwnd);
     if let Some(w) = w {
         if let Some(q) = message::queue_of(w.tid) {
@@ -1803,11 +2062,6 @@ unsafe fn set_window_pos_core(
         (d.native, d.native_control, d.minimized, before)
     };
     if flags & SWP_NOZORDER == 0 {
-        // A guest can change insert_after in WM_WINDOWPOSCHANGING. Retain
-        // the same host takeover policy as the original request.
-        if wp.insert_after == HWND_TOPMOST && normalize_top_level_style(style, ws::EX_TOPMOST).1 == 0 {
-            wp.insert_after = HWND_TOP;
-        }
         let child = layout_child(&w.data());
         reorder(&mut table().write().unwrap(), hwnd, wp.insert_after, child);
     }
@@ -2049,9 +2303,6 @@ pub unsafe extern "win64" fn SetWindowPos(hwnd: HWND, after: HWND, mut x: i32, m
             (is_top_level(&d), d.style)
         };
         if top_level {
-            if a == HWND_TOPMOST {
-                a = HWND_TOP;
-            }
             if let Some(locked) = single_surface_top_level_rect(style) {
                 if flags & (SWP_NOMOVE | SWP_NOSIZE) != (SWP_NOMOVE | SWP_NOSIZE) {
                     x = locked.left;
@@ -2068,9 +2319,6 @@ pub unsafe extern "win64" fn SetWindowPos(hwnd: HWND, after: HWND, mut x: i32, m
             (is_top_level(&d), d.rect, d.style)
         };
         if top_level {
-            if !crate::macos::fullscreen_takeover() && a == HWND_TOPMOST {
-                a = HWND_TOP;
-            }
             if style & ws::CAPTION != ws::CAPTION && flags & (SWP_NOMOVE | SWP_NOSIZE) != (SWP_NOMOVE | SWP_NOSIZE) {
                 let rx = if flags & SWP_NOMOVE != 0 { old_rect.left } else { x };
                 let ry = if flags & SWP_NOMOVE != 0 { old_rect.top } else { y };
@@ -2307,6 +2555,9 @@ pub unsafe fn show_window_impl(w: &Arc<Window>, cmd: i32, from_guest: bool) -> b
             }
             if super::input::active_window() == hwnd {
                 super::input::window_hidden(hwnd);
+                if !child && cmd == SW_MINIMIZE && super::input::active_window() == 0 {
+                    crate::misc::win32u::activate_on_minimize(hwnd);
+                }
             }
             return was_visible;
         }
@@ -2797,13 +3048,15 @@ pub unsafe extern "win64" fn GetDesktopWindow() -> HWND {
 
 pub unsafe extern "win64" fn GetWindowThreadProcessId(hwnd: HWND, pid: *mut u32) -> u32 {
     let Some(w) = require(hwnd as usize) else { return 0 };
+    let (owner_pid, owner_tid) = crate::misc::win32u::con294::console_window_owner(hwnd as usize)
+        .unwrap_or_else(|| (libc::getpid() as u32, w.tid));
     if !pid.is_null() {
         if !guest_buffer(pid, 1, true) {
             return 0;
         }
-        std::ptr::write_unaligned(pid, libc::getpid() as u32);
+        std::ptr::write_unaligned(pid, owner_pid);
     }
-    w.tid
+    owner_tid
 }
 
 pub unsafe extern "win64" fn GetParent(hwnd: HWND) -> HWND {
@@ -2890,6 +3143,13 @@ pub(crate) fn children_of(parent: usize) -> Vec<usize> {
     order
 }
 
+/// IsNonImmersiveBand (win32kfull 26100.863 RVA 18aeb8). Desktop and
+/// message roots are pseudo-handles, outside the normal window table.
+pub(crate) fn non_immersive(hwnd: usize) -> bool {
+    matches!(hwnd, DESKTOP_HWND | HWND_MESSAGE)
+        || get(hwnd).is_some_and(|w| matches!(w.data().window_band, 1 | 2 | 16))
+}
+
 pub unsafe extern "win64" fn GetWindow(hwnd: HWND, cmd: u32) -> HWND {
     if !desktop_handle_allowed(hwnd as usize) { return std::ptr::null_mut(); }
     let h = hwnd as usize;
@@ -2897,40 +3157,31 @@ pub unsafe extern "win64" fn GetWindow(hwnd: HWND, cmd: u32) -> HWND {
         set_error(e::INVALID_WINDOW_HANDLE);
         return std::ptr::null_mut();
     }
+    // USER32 26100.712 _GetWindow, RVAs 8111..819a. The public navigation
+    // path uses the client copy. InternalGetWindow deliberately skips this.
+    let teb = crate::teb::current();
+    let unfiltered = crate::teb::field::<u8>(teb, 0x81c) & 8 != 0
+        || crate::teb::field::<u8>(teb, crate::teb::off::WIN32_CLIENT_FLAGS) & 7 != 0;
+    let visible = |&candidate: &usize| unfiltered || non_immersive(candidate);
     let r = match cmd {
         GW_CHILD => {
             if h == DESKTOP_HWND {
-                top_level_windows().first().copied()
+                top_level_windows().into_iter().find(visible)
             } else {
-                children_of(h).first().copied()
+                children_of(h).into_iter().find(visible)
             }
         }
         GW_OWNER => get(h).map(|w| w.data().owner).filter(|&o| o != 0),
-        GW_ENABLEDPOPUP => {
-            // Wine win32u/window.c get_window_relative returns the first
-            // enabled, visible owned top-level window in Z order. It may
-            // also be an overlapped window without the WS_POPUP bit.
-            if !get(h).is_some_and(|w| is_top_level(&w.data())) {
-                return std::ptr::null_mut();
-            }
-            top_level_windows().into_iter().find(|&candidate| {
-                get(candidate).is_some_and(|w| {
-                    let d = w.data();
-                    d.owner == h && d.visible && d.enabled && !d.destroying
-                })
-            })
-        }
-        GW_HWNDFIRST => siblings_of(h).first().copied(),
-        GW_HWNDLAST => siblings_of(h).last().copied(),
+        GW_ENABLEDPOPUP => projection516::enabled_popup_of(h).filter(visible),
+        GW_HWNDFIRST => siblings_of(h).into_iter().find(visible),
+        GW_HWNDLAST => siblings_of(h).into_iter().rev().find(visible),
         GW_HWNDNEXT | GW_HWNDPREV => {
             let s = siblings_of(h);
             s.iter().position(|&x| x == h).and_then(|i| {
                 if cmd == GW_HWNDNEXT {
-                    s.get(i + 1).copied()
-                } else if i > 0 {
-                    s.get(i - 1).copied()
+                    s[i + 1..].iter().copied().find(visible)
                 } else {
-                    None
+                    s[..i].iter().rev().copied().find(visible)
                 }
             })
         }
@@ -2954,7 +3205,12 @@ pub unsafe extern "win64" fn EnumWindows(cb: usize, lparam: LPARAM) -> BOOL {
     if cb == 0 {
         return FALSE;
     }
-    for h in top_level_windows() {
+    let unfiltered = WINDOW_FILTER_DISABLED.load(Ordering::Acquire);
+    let mut handles = top_level_windows();
+    if !unfiltered {
+        handles.retain(|&h| non_immersive(h));
+    }
+    for h in handles {
         if crate::call_guest8(cb, h as u64, lparam as u64, 0, 0, 0, 0, 0, 0) as BOOL == 0 {
             return FALSE;
         }
@@ -3155,6 +3411,7 @@ struct STYLESTRUCT {
 // Keep the GWLP_HWNDPARENT validity check and write together. Otherwise
 // simultaneous A->B and B->A owner changes can both see an acyclic chain.
 fn replace_parent_slot(hwnd: usize, new: usize) -> isize {
+    let _ancestry = AncestryLockScope::enter();
     let t = table().write().unwrap();
     let Some(w) = t.map.get(&hwnd) else {
         set_error(e::INVALID_WINDOW_HANDLE);
@@ -3221,8 +3478,6 @@ pub(crate) fn set_long(hwnd: usize, idx: i32, val: isize, size: usize) -> isize 
                     let was_en = d.enabled;
                     // A style change alone cannot restore a minimized window.
                     ss.new |= d.style & ws::MINIMIZE;
-                    let (s, _) = normalize_top_level_style(ss.new, d.exstyle);
-                    ss.new = s;
                     // WS_VISIBLE changes the visibility state directly (no messages).
                     d.visible = ss.new & ws::VISIBLE != 0;
                     d.enabled = ss.new & ws::DISABLED == 0;
@@ -3243,8 +3498,6 @@ pub(crate) fn set_long(hwnd: usize, idx: i32, val: isize, size: usize) -> isize 
                     // WS_EX_TOPMOST is controlled by SetWindowPos. A raw
                     // style write cannot move an HWND between Z-order groups.
                     ss.new = (ss.new & !ws::EX_TOPMOST) | (d.exstyle & ws::EX_TOPMOST);
-                    let (_, ex) = normalize_top_level_style(d.style, ss.new);
-                    ss.new = ex;
                     if d.exstyle != ss.new {
                         if (d.exstyle ^ ss.new) & layered::EX_LAYERED != 0 {
                             d.layer = layered::Layer::default();
@@ -3371,7 +3624,10 @@ fn class_extra(w: &Window, offset: usize, width: usize, replacement: Option<usiz
     };
     let mut previous = [0u8; 8];
     previous[..width].copy_from_slice(bytes);
-    if let Some(value) = replacement { bytes.copy_from_slice(&value.to_le_bytes()[..width]); }
+    if let Some(value) = replacement {
+        bytes.copy_from_slice(&value.to_le_bytes()[..width]);
+        projection516::sync_class_extra(&w.class, offset, bytes);
+    }
     usize::from_le_bytes(previous)
 }
 
@@ -3401,14 +3657,11 @@ fn replace_class_value(hwnd: HWND, idx: i32, size: usize, v: usize) -> usize {
     let Some(w) = require(hwnd as usize) else { return 0 };
     if idx >= 0 { return class_extra(&w, idx as usize, size, Some(v)); }
     match idx {
-        GCLP_MENUNAME => w.class.menu_name.swap(v, Ordering::AcqRel),
-        GCLP_HBRBACKGROUND => w.class.background.swap(v, Ordering::AcqRel),
+        GCLP_MENUNAME | GCLP_HBRBACKGROUND | GCLP_HMODULE | GCLP_WNDPROC | GCLP_HICONSM =>
+            projection516::set_class_field(&w.class, idx, v),
         GCLP_HCURSOR => std::mem::replace(&mut *w.class.cursor.lock().unwrap(), v),
         GCLP_HICON => w.class.icon.swap(v, Ordering::AcqRel),
-        GCLP_HMODULE => w.class.instance.swap(v, Ordering::AcqRel),
-        GCLP_WNDPROC => w.class.wndproc.swap(v, Ordering::AcqRel),
-        GCL_STYLE => w.class.style.swap(v as u32, Ordering::AcqRel) as usize,
-        GCLP_HICONSM => w.class.icon_sm.swap(v, Ordering::AcqRel),
+        GCL_STYLE => projection516::set_class_style(&w.class, v as u32) as usize,
         _ => {
             set_error(ERROR_INVALID_INDEX);
             0
@@ -3726,7 +3979,8 @@ pub(crate) fn create_virtual_dialog_hwnd(
                 menu_name: 0,
                 unicode: true,
             });
-            class::find(&cls_key).expect("virtual dialog class registration failed")
+            let Some(c) = class::find(&cls_key) else { return 0 };
+            c
         }
     };
     let tid = crate::teb::thread_id();
@@ -3749,6 +4003,8 @@ pub(crate) fn create_virtual_dialog_hwnd(
             style,
             exstyle: 0,
             parent: 0,
+            core_root: false,
+            core_member: false,
             owner: if owner != 0 && exists(owner) { owner } else { 0 },
             last_active_popup: hwnd,
             id: 0,
@@ -3788,7 +4044,7 @@ pub(crate) fn create_virtual_dialog_hwnd(
             style_dirty: false,
             child_dpi_message: false,
             builtin_class: None,
-            touchpad_capable: false,
+            touchpad_registration: None,
             foreground_self: false,
             child_no_activate: false,
             nc_dpi_scaling: (dpi_context & 0x7fff_ffff) == 0x22,
@@ -3802,6 +4058,7 @@ pub(crate) fn create_virtual_dialog_hwnd(
             dialog_pointer: 0,
             is_msgbox: false,
             window_band: 1,
+            message_capabilities: Default::default(),
             override_dpi: None,
             dpi_changes_deferred: false,
             deferred_dpi: None,
@@ -3809,7 +4066,16 @@ pub(crate) fn create_virtual_dialog_hwnd(
             ime_show_notified: None,
         }),
     });
-    table().write().unwrap().map.insert(hwnd, win);
+    {
+        let _ancestry = AncestryLockScope::enter();
+        let mut windows = table().write().unwrap();
+        if !class::still_registered(&win.class) {
+            set_error(e::CLASS_DOES_NOT_EXIST);
+            return 0;
+        }
+        windows.map.insert(hwnd, win);
+        mark_ancestry_dirty();
+    }
     hwnd
 }
 
@@ -4057,6 +4323,12 @@ pub unsafe extern "win64" fn PhysicalToLogicalPoint(hwnd: HWND, lp_point: *mut P
         return FALSE;
     }
     guest_buffer(lp_point, 1, true) as BOOL
+}
+
+#[cfg(test)]
+pub(super) fn with_table_write_lock_for_test<R>(f: impl FnOnce() -> R) -> R {
+    let _t = table().write().unwrap();
+    f()
 }
 
 #[cfg(test)]

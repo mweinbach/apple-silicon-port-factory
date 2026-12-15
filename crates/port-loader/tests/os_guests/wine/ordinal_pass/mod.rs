@@ -48,6 +48,10 @@ mod providers {
     guest!(providers, zero_domaincred);
     guest!(providers, zero_d3dxmore);
     guest!(providers, zero_dconn);
+    guest!(providers, zero_clock650);
+    guest!(providers, zero_transport651);
+    guest!(providers, zero_dwm659);
+    guest!(providers, zero_redirect660);
     guest!(providers, zero_dbgout);
     guest!(providers, zero_dfsmore);
     guest!(providers, zero_dispconfig);
@@ -101,6 +105,9 @@ mod providers {
     guest!(providers, zero_ktmw32_retail);
     guest!(providers, zero_wintrust_retail);
     guest!(providers, zero_sspicli_retail);
+    guest!(providers, zero_target550);
+    guest!(providers, zero_call553);
+    guest!(providers, zero_ex2568);
     guest!(providers, zero_comdlg32_retail);
     guest!(providers, zero_cryptnet_retail);
     guest!(providers, zero_urlmon_retail);
@@ -110,6 +117,7 @@ mod providers {
     guest!(providers, zero_coml2_retail);
     guest!(providers, zero_msctf_retail);
     guest!(providers, zero_tbs_retail);
+    guest!(providers, zero_tbs611, "advapi32");
     guest!(providers, zero_odbccp32_retail);
     guest!(providers, zero_evr_retail);
     guest!(providers, zero_sfc_os_retail);
@@ -235,6 +243,7 @@ mod providers {
     guest!(providers, zero_mode73);
     guest!(providers, zero_font73);
     guest!(providers, zero_fx65);
+    guest!(providers, zero_effect647);
     guest!(providers, zero_surf74);
     guest!(providers, zero_kstats74);
     guest!(providers, zero_xml73);
@@ -253,6 +262,8 @@ mod providers {
     guest!(providers, zero_paths75);
     guest!(providers, zero_perf75);
     guest!(providers, zero_set94);
+    guest!(providers, zero_igmp655);
+    guest!(providers, zero_routes655);
     guest!(providers, zero_lang94);
     guest!(providers, zero_search94);
     guest!(providers, zero_url94);
@@ -306,6 +317,7 @@ mod providers {
     guest!(providers, zero_dwm132);
     guest!(providers, zero_dlg132);
     guest!(providers, zero_inet132);
+    guest!(providers, zero_nexus597, "advapi32");
     guest!(providers, zero_ndr132);
     guest!(providers, zero_zone137);
     guest!(providers, zero_change137);
@@ -397,6 +409,307 @@ mod providers {
     guest!(providers, zero_parser256, "oleaut32");
     guest!(providers, zero_behavior256);
     guest!(providers, zero_transfer256);
+    guest!(providers, zero_select_device);
+    guest!(providers, zero_oemdisk269);
+    guest!(providers, zero_cache269);
+    guest!(providers, zero_http269);
+    guest!(providers, zero_details270);
+    guest!(providers, zero_schedule269);
+    guest!(providers, zero_removal272);
+    guest!(providers, zero_gamma272);
+    guest!(providers, zero_feature272);
+    guest!(providers, zero_ca270);
+    guest!(providers, zero_ctl270);
+    guest!(providers, zero_archive271);
+    guest!(providers, zero_queue271);
+    guest!(providers, zero_flags273);
+    guest!(providers, zero_confirm273);
+    guest!(providers, zero_oem275);
+    guest!(providers, zero_transform275);
+    guest!(providers, zero_deleted278);
+    guest!(providers, zero_accent283, "user32", "gdi32");
+    guest!(providers, zero_bitmap282, "user32", "gdi32");
+    guest!(providers, zero_trigger283);
+    guest!(providers, zero_groups282, "user32");
+    guest!(providers, zero_iam286, "user32");
+    guest!(providers, zero_path285, "user32", "comctl32");
+    guest!(providers, zero_share286);
+    guest!(providers, zero_policy286, "user32");
+    guest!(providers, zero_mmdev285);
+    guest!(providers, zero_sheet288, "user32", "comctl32");
+    guest!(providers, zero_filter292, "user32");
+    guest!(providers, zero_shell286, "user32");
+    guest!(providers, zero_help291, "user32");
+    guest!(providers, zero_mgr290, "user32");
+    guest!(providers, zero_addr285);
+    guest!(providers, zero_shdoc290, "user32");
+    guest!(providers, zero_suppress293, "user32");
+    guest!(providers, zero_install294);
+    guest!(providers, zero_moves294, "user32");
+    guest!(providers, zero_position294, "user32");
+    guest!(providers, zero_palm294, "user32");
+    guest!(providers, zero_con294, "user32");
+    guest!(providers, zero_arrange294, "user32");
+    guest!(providers, zero_tsf295, "user32", "ole32");
+    guest!(providers, zero_glocal296);
+    guest!(providers, zero_visual297, "user32", "gdi32");
+    guest!(providers, zero_glass297, "user32");
+    guest!(providers, zero_shared296);
+    guest!(providers, zero_auto296, "user32");
+    guest!(providers, zero_desktop298, "user32", "gdi32");
+    guest!(providers, zero_act298, "user32");
+    guest!(providers, zero_async298, "user32");
+    guest!(providers, zero_focus301, "user32");
+    guest!(providers, zero_ptp298, "user32", "advapi32");
+    guest!(providers, zero_target301, "user32");
+    guest!(providers, zero_pkg301);
+    guest!(providers, zero_ord307, "user32", "gdi32");
+    guest!(providers, zero_transition301, "user32", "gdi32");
+    guest!(providers, zero_attachments307, "user32", "ole32");
+    guest!(providers, zero_bind309);
+    guest!(providers, zero_surface660);
+    guest!(providers, zero_xml661);
+    guest!(providers, zero_rowset662);
+    guest!(providers, zero_budget663);
+    guest!(providers, zero_realization664);
+    guest!(providers, zero_sink668);
+    guest!(providers, zero_capture668);
+    guest!(providers, zero_delivery677);
+    guest!(providers, zero_generic309, "user32");
+    guest!(providers, zero_compat314, "advapi32");
+    guest!(providers, zero_props315);
+    guest!(providers, zero_prop315, "user32");
+    guest!(providers, zero_delegate316, "user32");
+    guest!(providers, zero_properties320);
+    guest!(providers, zero_dial319, "user32");
+    guest!(providers, zero_feature323, "user32");
+    guest!(providers, zero_rotation324, "user32");
+    guest!(providers, zero_interaction333, "user32");
+    guest!(providers, zero_ink323, "user32");
+    guest!(providers, zero_wait325);
+    guest!(providers, zero_transports326);
+    guest!(providers, zero_ras629, "ole32", "user32", "rasapi32");
+    guest!(providers, zero_desktop325, "user32");
+    guest!(providers, zero_clr_functions343);
+    guest!(providers, zero_clr_flag343);
+    guest!(providers, zero_clr_slot343);
+    guest!(providers, zero_engine558);
+    guest!(providers, zero_heap646);
+    guest!(providers, zero_shadow562);
+    guest!(providers, zero_zap573, "advapi32");
+    guest!(providers, zero_worker593);
+    guest!(providers, zero_axl608, "crypt32");
+    guest!(providers, zero_send339);
+    guest!(providers, zero_dx_bitmap344);
+    guest!(providers, zero_trust339);
+    guest!(providers, zero_processor347);
+    guest!(providers, zero_ccd346);
+    guest!(providers, zero_ansi355);
+    guest!(providers, zero_address351);
+    guest!(providers, zero_zones356);
+    guest!(providers, zero_query358, "user32");
+    guest!(providers, zero_core359, "user32");
+    guest!(providers, zero_eudc369, "user32", "gdi32", "advapi32");
+    guest!(providers, zero_init369);
+    // The first runtime bind consumes LockClrVersion. Exercise each entry
+    // as the first caller in a separate process.
+    macro_rules! first_bind {
+        ($name:ident, $entry:literal) => {
+            #[test]
+            fn $name() {
+                super::super::run_core_guest(
+                    stringify!($name),
+                    concat!(
+                        "#define FIRST ", $entry, "\n#define TEST_NAME \"", stringify!($name), "\"\n",
+                        include_str!("providers/zero_bind623.c")
+                    ),
+                    &[],
+                );
+            }
+        };
+    }
+    first_bind!(zero_bind623_auto, 19);
+    first_bind!(zero_bind623_update, 20);
+    first_bind!(zero_bind623_compile, 0);
+    first_bind!(zero_bind623_retired, 1);
+    guest!(providers, zero_contexts369);
+    guest!(providers, zero_block369, "user32");
+    guest!(providers, zero_regasm372, "advapi32");
+    guest!(providers, zero_store372);
+    guest!(providers, zero_property374, "user32");
+    guest!(providers, zero_cuas376);
+    guest!(providers, zero_caps376);
+    guest!(providers, zero_migrate376, "user32");
+    guest!(providers, zero_edgy376, "user32");
+    guest!(providers, zero_notify383);
+    guest!(providers, zero_cache383);
+    guest!(providers, zero_dfshim381);
+    guest!(providers, zero_state381);
+    guest!(providers, zero_menu384);
+    guest!(providers, zero_dupl384);
+    guest!(providers, zero_cursor672);
+    guest!(providers, zero_software674);
+    guest!(providers, zero_vblank675);
+    guest!(providers, zero_stereo682);
+    guest!(providers, zero_manager682);
+    guest!(providers, zero_locale387);
+    guest!(providers, zero_scn389, "user32");
+    guest!(providers, zero_cpl390);
+    guest!(providers, zero_drive391, "user32");
+    guest!(providers, zero_profile614, "user32");
+    guest!(providers, zero_reconnect614, "user32");
+    guest!(providers, zero_broadcast615, "user32", "advapi32");
+    guest!(providers, zero_threaded615, "user32");
+    guest!(providers, zero_config394);
+    guest!(providers, zero_input397);
+    guest!(providers, zero_rect398);
+    guest!(providers, zero_purge399);
+    guest!(providers, zero_redir400, "user32");
+    guest!(providers, zero_mag400);
+    guest!(providers, zero_band401);
+    guest!(providers, zero_cache401);
+    guest!(providers, zero_activate402);
+    guest!(providers, zero_send405, "user32");
+    guest!(providers, zero_prefix406);
+    guest!(providers, zero_find407);
+    guest!(providers, zero_msg408, "user32");
+    guest!(providers, zero_filter410, "user32");
+    guest!(providers, zero_ccd410);
+    guest!(providers, zero_sprite410);
+    guest!(providers, zero_dest411);
+    guest!(providers, zero_placeholder415);
+    guest!(providers, zero_cookie420);
+    guest!(providers, zero_flick422);
+    guest!(providers, zero_story424);
+    guest!(providers, zero_tab564, "user32");
+    guest!(providers, zero_theme563, "user32");
+    guest!(providers, zero_capture426, "user32");
+    guest!(providers, zero_sta428);
+    guest!(providers, zero_help434);
+    guest!(providers, zero_webview439, "advapi32");
+    guest!(providers, zero_folder438);
+    guest!(providers, zero_browsedde438);
+    guest!(providers, zero_drag438);
+    guest!(providers, zero_splash438);
+    guest!(providers, zero_idle439);
+    guest!(providers, zero_pack439);
+    guest!(providers, zero_nsc440);
+    guest!(providers, zero_cache440);
+    guest!(providers, zero_playlist440);
+    guest!(providers, zero_lang447);
+    guest!(providers, zero_keys448);
+    guest!(providers, zero_assoc450);
+    guest!(providers, zero_reset450);
+    guest!(providers, zero_upsell450);
+    guest!(providers, zero_prompt450);
+    guest!(providers, zero_ptp434, "user32", "advapi32");
+    guest!(providers, zero_container453);
+    guest!(providers, zero_xfer458);
+    guest!(providers, zero_verifier457);
+    guest!(providers, zero_fault460);
+    guest!(providers, zero_recovery466);
+    guest!(providers, zero_response622, "httpapi", "advapi32");
+    guest!(providers, zero_submit627, "advapi32");
+    guest!(providers, zero_client469);
+    guest!(providers, zero_catalog469);
+    guest!(providers, zero_sassoc469);
+    guest!(providers, zero_flip472);
+    guest!(providers, zero_factory485);
+    guest!(providers, zero_factory598, "ole32");
+    guest!(providers, zero_wizard604);
+    guest!(providers, zero_notice603, "user32");
+    guest!(providers, zero_agg477);
+    guest!(providers, zero_ext485);
+    guest!(providers, zero_profile498);
+    guest!(providers, zero_surrogate500);
+    guest!(providers, zero_children485);
+    guest!(providers, zero_dispmgr496);
+    guest!(providers, zero_boost489);
+    guest!(providers, zero_cit505, "user32");
+    guest!(providers, zero_calendar507);
+    guest!(providers, zero_named511);
+    guest!(providers, zero_parse514);
+    guest!(providers, zero_target515);
+    guest!(providers, zero_meta516);
+    guest!(providers, zero_ctrl513, "user32");
+    guest!(providers, zero_projection516, "user32");
+    guest!(providers, zero_sysmenu521, "user32");
+    guest!(providers, zero_class573, "user32");
+    guest!(providers, zero_unload574, "user32");
+    guest!(providers, zero_cleanup580, "user32");
+    guest!(providers, zero_passive582);
+    guest!(providers, zero_minuser585);
+    guest!(providers, zero_best573);
+    guest!(providers, zero_find574);
+    guest!(providers, zero_map575);
+    guest!(providers, zero_trace522, "advapi32", "ole32");
+    guest!(providers, zero_mixed635);
+    guest!(providers, zero_exempt636, "advapi32");
+    guest!(providers, zero_autodial638);
+    guest!(providers, zero_jet642);
+    guest!(providers, zero_seq523);
+    guest!(providers, zero_pmp530);
+    guest!(providers, zero_platform533);
+    guest!(providers, zero_csr536);
+    guest!(providers, zero_sync538);
+    guest!(providers, zero_library539, "advapi32");
+    guest!(providers, zero_shellclip540, "user32");
+    guest!(providers, zero_account543, "advapi32");
+    guest!(providers, zero_material544, "user32", "advapi32");
+    guest!(providers, zero_wall549);
+    guest!(providers, zero_color489);
+    guest!(providers, zero_stats460);
+    guest!(providers, zero_ink461);
+    guest!(providers, zero_effect463);
+    guest!(providers, zero_imm463);
+    #[test]
+    fn zero_natural410() {
+        use super::super::*;
+        let tmp = TempDir::new("zero_natural410");
+        write_guest_header(tmp.path());
+        let zig = find_zig().unwrap();
+        for (stem, src) in [
+            ("zero_natural410_handler", include_str!("providers/zero_natural410_handler.c")),
+            ("zero_natural410_alt", include_str!("providers/zero_natural410_alt.c")),
+            ("zero_natural410_noexport", include_str!("providers/zero_natural410_noexport.c")),
+        ] {
+            let input = tmp.path().join(format!("{stem}.c"));
+            std::fs::write(&input, src).unwrap();
+            let output = std::process::Command::new(&zig)
+                .args(["cc", "-target", "x86_64-windows-gnu", "-O2", "-shared", "-Wall", "-Wextra"])
+                .arg(input).arg("-o").arg(tmp.path().join(format!("{stem}.dll")))
+                .env("ZIG_LOCAL_CACHE_DIR", tmp.path().join("zig-cache"))
+                .output().unwrap();
+            assert!(output.status.success(), "{stem}: {}", String::from_utf8_lossy(&output.stderr));
+        }
+        let exe = compile_c_guest(&zig, tmp.path(), "zero_natural410",
+            include_str!("providers/zero_natural410.c"), &[]);
+        // Registration caches misses for the entire process. Start a fresh
+        // runner and drive per case, using the executable name as selector.
+        for case in ["zero_natural410", "sys32_only", "missing_reg", "noexport_dll", "lazy_defproc"] {
+            let dir = tmp.path().join(case);
+            std::fs::create_dir(&dir).unwrap();
+            let image = dir.join(format!("{case}.exe"));
+            std::fs::copy(&exe, &image).unwrap();
+            for suffix in ["handler", "alt", "noexport"] {
+                let name = format!("zero_natural410_{suffix}.dll");
+                std::fs::copy(tmp.path().join(&name), dir.join(&name)).unwrap();
+            }
+            run_guest_both_modes(case, &image, &dir, &["PASS zero_natural410"], TIMEOUT);
+        }
+    }
+    #[test]
+    fn zero_trace403() {
+        use super::super::*;
+        let tmp = TempDir::new("zero_trace403");
+        write_guest_header(tmp.path());
+        let exe = compile_c_guest(&find_zig().unwrap(), tmp.path(), "zero_trace403",
+            include_str!("providers/zero_trace403.c"), &[]);
+        run_guest_both_modes("zero_trace403", &exe, tmp.path(), &[
+            "audio403=left/right/0000007b/4294967297 1.25",
+            "slots403=01234567890123456end", "PASS zero_trace403",
+        ], TIMEOUT);
+    }
     guest!(providers, zero_wkstats);
     guest!(providers, zero_winddi, "gdi32");
     guest!(providers, zero_wininetmore);

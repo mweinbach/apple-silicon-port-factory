@@ -14,8 +14,8 @@ use super::state::{
     ERROR_INVALID_PARAMETER, ERROR_WINHTTP_INCORRECT_HANDLE_TYPE,
     ERROR_WINHTTP_INVALID_SERVER_RESPONSE as BAD_RESPONSE, HANDLES,
 };
+use crate::kernel32::guest::OutputBatch;
 use crate::misc::wininet;
-use crate::strings;
 use crate::types::{err, BOOL, FALSE, TRUE};
 use std::sync::Arc;
 
@@ -106,6 +106,52 @@ fn parse(header: &[u8], body: Vec<u8>, flags: u32) -> Result<HttpResponse, u32> 
     })
 }
 
+/// A bodyless GET without explicit FROM_CACHE may use a fresh response.
+/// Decline validation, variants and cache directives we cannot evaluate.
+pub(in crate::misc) fn fresh_header(
+    cached: wininet::CachedResponse,
+    field: &str,
+) -> Result<(String, Arc<wininet::RequestFile>, Arc<[u8]>), u32> {
+    let wininet::CachedResponse {
+        header,
+        body,
+        lease,
+    } = cached;
+    if !header.is_ascii() {
+        return Err(BAD_RESPONSE);
+    }
+    let response = parse(&header, body, 0)?;
+    if response.status_code != 200 {
+        return Err(BAD_RESPONSE);
+    }
+    let mut result = None;
+    for (name, value) in response.headers {
+        if name.eq_ignore_ascii_case(field) {
+            if result.replace(value).is_some() {
+                return Err(BAD_RESPONSE);
+            }
+        } else if [
+            "Cache-Control",
+            "Pragma",
+            "Age",
+            "Warning",
+            "Expires",
+            "ETag",
+            "Last-Modified",
+            "Vary",
+        ]
+        .iter()
+        .any(|h| name.eq_ignore_ascii_case(h))
+        {
+            return Err(err::ERROR_NOT_SUPPORTED);
+        }
+    }
+    let result = result.ok_or(BAD_RESPONSE)?;
+    // The caller commits the lease only after validating the field and
+    // successfully publishing its results.
+    Ok((result, lease, header))
+}
+
 pub(super) fn open(
     url: &str,
     flags: u32,
@@ -148,6 +194,29 @@ pub(super) fn valid(handle: usize) -> bool {
     }
 }
 
+unsafe fn option_result(
+    buffer: *mut u8,
+    count: *mut u32,
+    bytes: &[u8],
+    report_short: bool,
+) -> Result<(), u32> {
+    let first = (count as usize, 4);
+    let size = OutputBatch::capture([first]).ok_or(err::ERROR_NOACCESS)?;
+    let required = (bytes.len() as u32).to_le_bytes();
+    if buffer.is_null() || (size.read_count(0).ok_or(err::ERROR_NOACCESS)? as usize) < bytes.len() {
+        if report_short && !size.publish([&required]) {
+            return Err(err::ERROR_NOACCESS);
+        }
+        return Err(ERROR_INSUFFICIENT_BUFFER);
+    }
+    let result = OutputBatch::capture_after(Some(size), [first, (buffer as usize, bytes.len())])
+        .ok_or(err::ERROR_NOACCESS)?;
+    result
+        .publish([&required, bytes])
+        .then_some(())
+        .ok_or(err::ERROR_NOACCESS)
+}
+
 unsafe fn file_name(
     handle: usize,
     buffer: *mut u8,
@@ -161,31 +230,22 @@ unsafe fn file_name(
         })
         .ok_or(ERROR_INVALID_HANDLE)??;
     let Some(lease) = lease else {
-        strings::wr(count, 0);
+        crate::kernel32::guest::write(count, &[0; 4])?;
         return Err(ERROR_INTERNET_ITEM_NOT_FOUND);
     };
     lease.verify()?;
     let name = lease.path();
-    let required = if ansi {
-        name.len() + 1
+    let bytes: Vec<u8> = if ansi {
+        name.bytes().chain([0]).collect()
     } else {
-        (name.encode_utf16().count() + 1) * 2
+        name.encode_utf16()
+            .chain([0])
+            .flat_map(u16::to_le_bytes)
+            .collect()
     };
     // This option, unlike INTERNET_OPTION_URL, includes the NUL on
     // success and leaves the input size alone on a short buffer.
-    if buffer.is_null() || (strings::rd(count) as usize) < required {
-        return Err(ERROR_INSUFFICIENT_BUFFER);
-    }
-    if ansi {
-        std::ptr::copy_nonoverlapping(name.as_ptr(), buffer, name.len());
-        *buffer.add(name.len()) = 0;
-    } else {
-        for (index, unit) in name.encode_utf16().chain([0]).enumerate() {
-            strings::wr(buffer.cast::<u16>().add(index), unit);
-        }
-    }
-    strings::wr(count, required as u32);
-    Ok(())
+    option_result(buffer, count, &bytes, false)
 }
 
 unsafe fn request_flags(handle: usize, buffer: *mut u8, count: *mut u32) -> Result<(), u32> {
@@ -199,13 +259,7 @@ unsafe fn request_flags(handle: usize, buffer: *mut u8, count: *mut u32) -> Resu
             _ => Err(ERROR_WINHTTP_INCORRECT_HANDLE_TYPE),
         })
         .ok_or(ERROR_INVALID_HANDLE)??;
-    if buffer.is_null() || strings::rd(count) < 4 {
-        strings::wr(count, 4);
-        return Err(ERROR_INSUFFICIENT_BUFFER);
-    }
-    strings::wr(buffer.cast::<u32>(), flags);
-    strings::wr(count, 4);
-    Ok(())
+    option_result(buffer, count, &flags.to_le_bytes(), true)
 }
 
 pub(super) unsafe fn query_option(
@@ -340,6 +394,13 @@ mod tests {
             let mut bytes = [0xa5u8; 8];
             let count = bytes.as_mut_ptr().add(1).cast::<u32>();
             count.write_unaligned(4);
+            let original = bytes;
+            assert_eq!(
+                InternetQueryOptionA(request, 23, bytes.as_mut_ptr(), count),
+                FALSE
+            );
+            assert_eq!(crate::teb::last_error(), err::ERROR_NOACCESS);
+            assert_eq!(bytes, original);
             let mut name = [0x5au8; 16];
             assert_eq!(
                 InternetQueryOptionA(request, 33, name.as_mut_ptr(), count),

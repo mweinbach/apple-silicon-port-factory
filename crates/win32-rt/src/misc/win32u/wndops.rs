@@ -172,10 +172,8 @@ pub unsafe extern "win64" fn NtUserAllowSetForegroundWindow(pid: u32) -> BOOL {
     input::allow_set_foreground_window(pid)
 }
 
-/// Clears the calling thread's message-queue wake flags and resets its input
-/// event without discarding queued messages (`phnt/include/ntuser.h`
-/// `SFI_CLEARWAKEMASK`, ReactOS `simplecall.c` / `msgqueue.c`
-/// `IntMsqClearWakeMask`).
+/// Win11 26100 win32kfull!xxxClearWakeMask (RVA 0x6e500) disarms
+/// future wakes without acknowledging changes or resetting the event.
 pub unsafe extern "win64" fn NtUserClearWakeMask() -> BOOL {
     message::clear_wake_mask()
 }
@@ -259,6 +257,9 @@ pub unsafe extern "win64" fn NtUserSetAppImeLevel(hwnd: HWND, level: u32) -> BOO
 /// `HKL` or case-insensitive `wszImeFile` (`phnt/include/ntuser.h`, ReactOS
 /// `ime.c` `NtUserGetImeInfoEx` & `imm32_undoc.h`, Dr. Memory).
 pub unsafe extern "win64" fn NtUserGetImeInfoEx(info: *mut u8, search_type: u32) -> BOOL {
+    if !super::imm463::require_imm() {
+        return FALSE;
+    }
     if info.is_null() {
         return fail_bool(err::ERROR_INVALID_PARAMETER);
     }
@@ -310,6 +311,9 @@ pub unsafe extern "win64" fn NtUserGetImeInfoEx(info: *mut u8, search_type: u32)
 /// the guest IME table, preserving records once `fLoadFlag != 0`
 /// (`phnt/include/ntuser.h`, ReactOS `ime.c` `NtUserSetImeInfoEx`, Dr. Memory).
 pub unsafe extern "win64" fn NtUserSetImeInfoEx(info: *const u8) -> BOOL {
+    if !super::imm463::require_imm() {
+        return FALSE;
+    }
     if info.is_null() {
         return fail_bool(err::ERROR_INVALID_PARAMETER);
     }
@@ -582,7 +586,7 @@ mod tests {
             assert_eq!(NtUserClearWakeMask(), TRUE);
             assert_eq!(
                 NtUserGetQueueStatusReadonly(message::QS_POSTMESSAGE as usize),
-                message::QS_POSTMESSAGE << 16
+                (message::QS_POSTMESSAGE << 16) | message::QS_POSTMESSAGE
             );
             assert_eq!(crate::kernel32::threads::WaitForSingleObject(ev, 0), 258);
             let mut m = MSG::default();

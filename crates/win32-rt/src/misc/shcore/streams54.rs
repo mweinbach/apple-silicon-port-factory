@@ -3,9 +3,7 @@
 //!
 //! Static Win64 ABI contracts verified against SHCore 10.0.26100.863
 //! (`shcore26100.map`) and Wine 12.0-rc2 `dlls/shcore/shcore.spec`.
-//! `#117 CreateRandomAccessStreamOnPlaceholderFile` is intentionally omitted
-//! because it requires undocumented Cloud Files placeholder hydration COM
-//! interfaces (`c8b34e60-...`, `3bbe1335-...`, `ae9d26fb-...`).
+//! `#117` shares the managed handle implementation for already-complete files.
 
 use crate::com::{
     self, com_call_qi, com_call_release, com_call_slot_raw, guid, register_vtable_once, ComObj,
@@ -1071,13 +1069,22 @@ struct ManagedFileHandle {
     vtbl_inspectable: *const usize,
     vtbl_file_handle: *const usize,
     vtbl_closable: *const usize,
-    refs: AtomicU32,
+}
+
+// A placeholder provider can retain IFileHandle past the update callback.
+// Expose only the three interface pointers, never mutable handle ownership.
+struct ManagedState {
     handle: AtomicUsize,
-    mutex: HANDLE,
+    mutex: usize,
     closed: AtomicBool,
 }
 
-impl Drop for ManagedFileHandle {
+fn managed_files() -> &'static crate::com::private::PrivateComTable<ManagedState, 3> {
+    static FILES: OnceLock<crate::com::private::PrivateComTable<ManagedState, 3>> = OnceLock::new();
+    FILES.get_or_init(|| crate::com::private::PrivateComTable::new(4096))
+}
+
+impl Drop for ManagedState {
     fn drop(&mut self) {
         let h = self
             .handle
@@ -1085,9 +1092,7 @@ impl Drop for ManagedFileHandle {
         if h != INVALID_HANDLE_VALUE && !h.is_null() {
             unsafe { CloseHandle(h) };
         }
-        if !self.mutex.is_null() && self.mutex != INVALID_HANDLE_VALUE {
-            unsafe { CloseHandle(self.mutex) };
-        }
+        unsafe { CloseHandle(self.mutex as HANDLE) };
     }
 }
 
@@ -1097,13 +1102,13 @@ static MFH_CLOSABLE_VTBL: OnceLock<[usize; 7]> = OnceLock::new();
 
 unsafe fn mfh_from_file_handle(p: Object) -> *mut ManagedFileHandle {
     p.cast::<u8>()
-        .sub(std::mem::offset_of!(ManagedFileHandle, vtbl_file_handle))
+        .wrapping_sub(std::mem::offset_of!(ManagedFileHandle, vtbl_file_handle))
         .cast()
 }
 
 unsafe fn mfh_from_closable(p: Object) -> *mut ManagedFileHandle {
     p.cast::<u8>()
-        .sub(std::mem::offset_of!(ManagedFileHandle, vtbl_closable))
+        .wrapping_sub(std::mem::offset_of!(ManagedFileHandle, vtbl_closable))
         .cast()
 }
 
@@ -1112,43 +1117,37 @@ unsafe extern "win64" fn mfh_qi(
     riid: *const Guid,
     out: *mut Object,
 ) -> HRESULT {
-    if !accessible(out, 1, true) {
+    if !managed_output(out as usize, size_of::<Object>()) {
         return E_POINTER;
     }
-    out.write_unaligned(null_mut());
     if this.is_null() || !accessible(riid, 1, false) {
+        out.write_unaligned(null_mut());
         return E_POINTER;
     }
     let iid = riid.read_unaligned();
-    if iid == IID_IUnknown || iid == IID_IInspectable || iid == IID_IAgileObject {
-        mfh_add_ref(this);
-        out.write_unaligned(this.cast());
-        S_OK
+    out.write_unaligned(null_mut());
+    let index = if iid == IID_IUnknown || iid == IID_IInspectable || iid == IID_IAgileObject {
+        0
     } else if iid == IID_IFILE_HANDLE {
-        mfh_add_ref(this);
-        out.write_unaligned(std::ptr::addr_of_mut!((*this).vtbl_file_handle).cast());
-        S_OK
+        1
     } else if iid == IID_IClosable {
-        mfh_add_ref(this);
-        out.write_unaligned(std::ptr::addr_of_mut!((*this).vtbl_closable).cast());
-        S_OK
+        2
     } else {
-        E_NOINTERFACE
+        return E_NOINTERFACE;
+    };
+    if mfh_add_ref(this) == 0 {
+        return E_POINTER;
     }
+    out.write_unaligned(this.cast::<usize>().add(index).cast());
+    S_OK
 }
 
 unsafe extern "win64" fn mfh_add_ref(this: *mut ManagedFileHandle) -> u32 {
-    (*this).refs.fetch_add(1, Ordering::AcqRel) + 1
+    managed_files().add_ref(this.cast())
 }
 
 unsafe extern "win64" fn mfh_release(this: *mut ManagedFileHandle) -> u32 {
-    let prev = (*this).refs.fetch_sub(1, Ordering::AcqRel);
-    if prev <= 1 {
-        drop(Box::from_raw(this));
-        0
-    } else {
-        prev - 1
-    }
+    managed_files().release(this.cast()).0
 }
 
 unsafe extern "win64" fn mfh_get_iids(
@@ -1199,29 +1198,62 @@ unsafe extern "win64" fn mfh_fh_release(p: Object) -> u32 {
     mfh_release(mfh_from_file_handle(p))
 }
 
-unsafe extern "win64" fn mfh_lock(p: Object, out_handle: *mut HANDLE) -> HRESULT {
-    if !accessible(out_handle, 1, true) {
-        return E_POINTER;
+pub(super) struct ProviderFile(pub(super) Object, Arc<ManagedState>);
+
+impl ProviderFile {
+    pub(super) unsafe fn new(handle: HANDLE) -> Result<Self, HRESULT> {
+        let (face, state) = allocate_managed_file(handle)?;
+        Ok(Self(face, state))
     }
+
+    pub(super) unsafe fn intact(&self) -> bool {
+        managed_files()
+            .pin(mfh_from_file_handle(self.0).cast())
+            .is_some_and(|s| Arc::ptr_eq(&s, &self.1))
+    }
+}
+
+impl Drop for ProviderFile {
+    fn drop(&mut self) {
+        // Release only the borrowed call's reference. A provider may retain
+        // the interface or have a pending lock on another thread.
+        unsafe { managed_files().release_pinned(mfh_from_file_handle(self.0).cast(), &self.1) };
+    }
+}
+
+fn managed_output(addr: usize, len: usize) -> bool {
+    !managed_files().overlaps_any(addr, len)
+        && accessible(addr as *mut u8, len, true)
+}
+
+unsafe extern "win64" fn mfh_lock(p: Object, out_handle: *mut HANDLE) -> HRESULT {
+    let Some(output) = crate::heap::OutputSpan::capture(
+        out_handle as usize, size_of::<HANDLE>(), managed_output,
+    ) else {
+        return E_POINTER;
+    };
     out_handle.write_unaligned(INVALID_HANDLE_VALUE);
     if p.is_null() {
         return E_POINTER;
     }
-    let this = &*mfh_from_file_handle(p);
-    let wait = WaitForSingleObject(this.mutex, u32::MAX);
+    let Some(this) = managed_files().pin(mfh_from_file_handle(p).cast()) else { return E_POINTER };
+    let wait = WaitForSingleObject(this.mutex as HANDLE, u32::MAX);
     if wait != 0 && wait != 0x80 {
         return win32_error(crate::teb::last_error());
     }
     if this.closed.load(Ordering::Acquire) {
-        ReleaseMutex(this.mutex);
+        ReleaseMutex(this.mutex as HANDLE);
         return RO_E_CLOSED;
     }
     let h = this.handle.load(Ordering::Acquire) as HANDLE;
     if h == INVALID_HANDLE_VALUE || h.is_null() {
-        ReleaseMutex(this.mutex);
+        ReleaseMutex(this.mutex as HANDLE);
         return E_ACCESSDENIED;
     }
-    out_handle.write_unaligned(h);
+    if !output.publish(None, || out_handle.write_unaligned(h)) {
+        ReleaseMutex(this.mutex as HANDLE);
+        return E_POINTER;
+    }
     S_OK
 }
 
@@ -1229,26 +1261,28 @@ unsafe extern "win64" fn mfh_unlock(p: Object) -> HRESULT {
     if p.is_null() {
         return E_POINTER;
     }
-    let this = &*mfh_from_file_handle(p);
+    let Some(this) = managed_files().pin(mfh_from_file_handle(p).cast()) else { return E_POINTER };
     if this.closed.load(Ordering::Acquire) {
         return RO_E_CLOSED;
     }
-    if ReleaseMutex(this.mutex) == FALSE {
+    if ReleaseMutex(this.mutex as HANDLE) == FALSE {
         return win32_error(crate::teb::last_error());
     }
     S_OK
 }
 
 unsafe extern "win64" fn mfh_duplicate(p: Object, out: *mut Object) -> HRESULT {
-    if !accessible(out, 1, true) {
+    let Some(output) = crate::heap::OutputSpan::capture(
+        out as usize, size_of::<Object>(), managed_output,
+    ) else {
         return E_POINTER;
-    }
+    };
     out.write_unaligned(null_mut());
     if p.is_null() {
         return E_POINTER;
     }
-    let this = &*mfh_from_file_handle(p);
-    let wait = WaitForSingleObject(this.mutex, u32::MAX);
+    let Some(this) = managed_files().pin(mfh_from_file_handle(p).cast()) else { return E_POINTER };
+    let wait = WaitForSingleObject(this.mutex as HANDLE, u32::MAX);
     if wait != 0 && wait != 0x80 {
         return win32_error(crate::teb::last_error());
     }
@@ -1268,12 +1302,13 @@ unsafe extern "win64" fn mfh_duplicate(p: Object, out: *mut Object) -> HRESULT {
             }
         }
     };
-    ReleaseMutex(this.mutex);
+    ReleaseMutex(this.mutex as HANDLE);
     match res {
-        Ok(dup) => match alloc_managed_file_handle(dup) {
+        Ok(dup) => match wrap_managed_file_handle(dup) {
+            Ok(obj) if output.publish(None, || out.write_unaligned(obj)) => S_OK,
             Ok(obj) => {
-                out.write_unaligned(std::ptr::addr_of_mut!((*obj).vtbl_file_handle).cast());
-                S_OK
+                mfh_fh_release(obj);
+                E_POINTER
             }
             Err(hr) => {
                 CloseHandle(dup);
@@ -1322,8 +1357,8 @@ unsafe extern "win64" fn mfh_close(p: Object) -> HRESULT {
     if p.is_null() {
         return E_POINTER;
     }
-    let this = &*mfh_from_closable(p);
-    let wait = WaitForSingleObject(this.mutex, u32::MAX);
+    let Some(this) = managed_files().pin(mfh_from_closable(p).cast()) else { return E_POINTER };
+    let wait = WaitForSingleObject(this.mutex as HANDLE, u32::MAX);
     if wait != 0 && wait != 0x80 {
         return win32_error(crate::teb::last_error());
     }
@@ -1334,7 +1369,7 @@ unsafe extern "win64" fn mfh_close(p: Object) -> HRESULT {
     if h != INVALID_HANDLE_VALUE && !h.is_null() {
         CloseHandle(h);
     }
-    ReleaseMutex(this.mutex);
+    ReleaseMutex(this.mutex as HANDLE);
     S_OK
 }
 
@@ -1378,20 +1413,27 @@ fn mfh_closable_vtable() -> *const usize {
     })
 }
 
-unsafe fn alloc_managed_file_handle(handle: HANDLE) -> Result<*mut ManagedFileHandle, HRESULT> {
+/// Takes ownership only on success. Returns the IFileHandle face.
+unsafe fn wrap_managed_file_handle(handle: HANDLE) -> Result<Object, HRESULT> {
+    allocate_managed_file(handle).map(|(face, _)| face)
+}
+
+unsafe fn allocate_managed_file(handle: HANDLE) -> Result<(Object, Arc<ManagedState>), HRESULT> {
     let mutex = CreateMutexW(null_mut(), FALSE, null());
     if mutex.is_null() {
         return Err(win32_error(crate::teb::last_error()));
     }
-    Ok(Box::into_raw(Box::new(ManagedFileHandle {
-        vtbl_inspectable: mfh_inspectable_vtable(),
-        vtbl_file_handle: mfh_file_handle_vtable(),
-        vtbl_closable: mfh_closable_vtable(),
-        refs: AtomicU32::new(1),
-        handle: AtomicUsize::new(handle as usize),
-        mutex,
+    let state = Arc::new(ManagedState {
+        handle: AtomicUsize::new(INVALID_HANDLE_VALUE as usize),
+        mutex: mutex as usize,
         closed: AtomicBool::new(false),
-    })))
+    });
+    let base = managed_files().alloc_interfaces(
+        [mfh_inspectable_vtable(), mfh_file_handle_vtable(), mfh_closable_vtable()],
+        Arc::clone(&state),
+    )?;
+    state.handle.store(handle as usize, Ordering::Release);
+    Ok((base.cast::<usize>().add(1).cast(), state))
 }
 
 /// `shcore.dll!#101` (`SHManagedCreateFile`).
@@ -1438,9 +1480,9 @@ pub(super) unsafe extern "win64" fn SHManagedCreateFile(
     if handle == INVALID_HANDLE_VALUE {
         return win32_error(crate::teb::last_error());
     }
-    match alloc_managed_file_handle(handle) {
+    match wrap_managed_file_handle(handle) {
         Ok(obj) => {
-            out.write_unaligned(std::ptr::addr_of_mut!((*obj).vtbl_file_handle).cast());
+            out.write_unaligned(obj);
             S_OK
         }
         Err(hr) => {
@@ -2055,6 +2097,34 @@ mod tests {
             let rendered = from_wide(long_dst.as_ptr());
             assert!(rendered.starts_with("\\\\?\\C:\\"));
             assert!(rendered.ends_with("file.txt.~tmp"));
+        }
+    }
+
+    #[test]
+    fn runtime_file_reference_is_bound_to_the_original_allocation() {
+        unsafe {
+            // The guest cannot turn a lock or a duplicate into a header write.
+            let file = ProviderFile::new(CreateMutexW(null_mut(), FALSE, null())).unwrap();
+            let base = mfh_from_file_handle(file.0);
+            assert_eq!(mfh_lock(file.0, base.cast()), E_POINTER);
+            assert_eq!(mfh_duplicate(file.0, file.0.cast()), E_POINTER);
+            assert!(file.intact());
+
+            let second = ProviderFile::new(CreateMutexW(null_mut(), FALSE, null())).unwrap();
+            managed_files().release_pinned(base.cast(), &second.1);
+            assert!(file.intact());
+            assert!(second.intact());
+
+            // Simulate a provider scribbling over the borrowed interface.
+            // Guest methods must reject it; runtime cleanup must still work.
+            let state = Arc::downgrade(&file.1);
+            file.0.cast::<usize>().write_unaligned(0);
+            assert!(!file.intact());
+            assert_eq!(mfh_fh_add_ref(file.0), 0);
+            drop(file);
+            assert!(state.upgrade().is_none());
+            assert!(!managed_files().contains(base as usize));
+            assert!(second.intact());
         }
     }
 

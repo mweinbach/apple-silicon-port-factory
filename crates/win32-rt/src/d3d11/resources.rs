@@ -11,12 +11,19 @@ use d3d12_metal::metal::resource::{CreateError, Resource as MtlResource};
 use d3d12_metal::metal::views;
 use d3d12_metal::types::{dim, heap_type, resource_flags, HeapProperties, ResourceDesc};
 
+use crate::d3d12::com::IID_IUnknown;
 use crate::handles::KObject;
 use crate::types::*;
 
 use super::com::*;
 use super::device::DeviceCore;
 use super::types::*;
+
+mod keyed383;
+pub(crate) use super::device::upload_duplication_bgra;
+pub(crate) use keyed383::duplication_target;
+pub use keyed383::{DxgiKeyedMutex, IDXGI_KEYED_MUTEX_SLOT_COUNT, IID_IDXGIKeyedMutex};
+pub(super) use keyed383::KeyedMutexOpen;
 
 /// Allocate a committed `d3d12_metal` resource without importing `objc2_metal`.
 pub fn new_committed_resource(
@@ -170,6 +177,9 @@ pub struct ResourceCore {
     has_remote_devices: AtomicBool,
     /// All devices currently sharing this resource (populated only for multi-device sharing).
     shared_devices: Mutex<Vec<Weak<DeviceCore>>>,
+    /// Shared keyed mutex (`D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX`), owned directly via
+    /// `Arc` with zero back-references to `ResourceCore` or COM wrappers.
+    pub(crate) keyed_mutex: Option<Arc<crate::misc::win32u::keyed_mutex::NtShare>>,
 }
 
 impl Drop for ResourceCore {
@@ -341,7 +351,12 @@ impl ResourceCore {
         Ok((buf, layouts))
     }
 
-    fn new_core(device: Arc<DeviceCore>, kind: ResourceKind, mtl: Arc<MtlResource>) -> Arc<Self> {
+    fn new_core(
+        device: Arc<DeviceCore>,
+        kind: ResourceKind,
+        mtl: Arc<MtlResource>,
+        keyed_mutex: Option<Arc<crate::misc::win32u::keyed_mutex::NtShare>>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             device,
             kind,
@@ -356,6 +371,7 @@ impl ResourceCore {
             legacy_shared_handle: AtomicUsize::new(0),
             has_remote_devices: AtomicBool::new(false),
             shared_devices: Mutex::new(Vec::new()),
+            keyed_mutex,
         })
     }
 
@@ -433,6 +449,7 @@ impl ResourceCore {
             // Windows zeroes StructureByteStride on non-structured buffers.
             desc.StructureByteStride = 0;
         }
+        keyed383::validate_sharing_flags(desc.Usage, desc.MiscFlags)?;
         let (rdesc, hp) = buffer_d3d12_desc(&desc);
         let mtl = match new_committed_resource(&rdesc, &hp, "d3d11 buffer") {
             Ok(r) => Arc::new(r),
@@ -440,7 +457,8 @@ impl ResourceCore {
             Err(e) => return Err(d11_failed!(E_INVALIDARG, "CreateBuffer: {e:?}")),
         };
         mtl.register_ptr();
-        Ok(Self::new_core(device, ResourceKind::Buffer(desc), mtl))
+        let keyed_mutex = keyed383::create_share_for_misc(desc.MiscFlags)?;
+        Ok(Self::new_core(device, ResourceKind::Buffer(desc), mtl, keyed_mutex))
     }
 
     pub fn alloc_fresh_buffer_mtl(&self) -> Result<Arc<MtlResource>, String> {
@@ -460,6 +478,7 @@ impl ResourceCore {
         if desc.Width == 0 || desc.ArraySize == 0 {
             return Err(d11_failed!(E_INVALIDARG, "CreateTexture1D: invalid size {desc:?}"));
         }
+        keyed383::validate_sharing_flags(desc.Usage, desc.MiscFlags)?;
         let rdesc = ResourceDesc {
             Dimension: dim::TEXTURE1D,
             Alignment: 0,
@@ -481,7 +500,8 @@ impl ResourceCore {
         };
         mtl.register_ptr();
         desc.MipLevels = mtl.desc.mip_levels();
-        Ok(Self::new_core(device, ResourceKind::Texture1D(desc), mtl))
+        let keyed_mutex = keyed383::create_share_for_misc(desc.MiscFlags)?;
+        Ok(Self::new_core(device, ResourceKind::Texture1D(desc), mtl, keyed_mutex))
     }
 
     pub fn new_texture2d(device: Arc<DeviceCore>, mut desc: D3D11_TEXTURE2D_DESC) -> Result<Arc<Self>, HRESULT> {
@@ -491,6 +511,7 @@ impl ResourceCore {
         if desc.SampleDesc.Count == 0 {
             desc.SampleDesc.Count = 1;
         }
+        keyed383::validate_sharing_flags(desc.Usage, desc.MiscFlags)?;
         let rdesc = ResourceDesc {
             Dimension: dim::TEXTURE2D,
             Alignment: 0,
@@ -512,7 +533,8 @@ impl ResourceCore {
         };
         mtl.register_ptr();
         desc.MipLevels = mtl.desc.mip_levels();
-        Ok(Self::new_core(device, ResourceKind::Texture2D(desc), mtl))
+        let keyed_mutex = keyed383::create_share_for_misc(desc.MiscFlags)?;
+        Ok(Self::new_core(device, ResourceKind::Texture2D(desc), mtl, keyed_mutex))
     }
 
     pub fn wrap_texture2d(
@@ -521,13 +543,14 @@ impl ResourceCore {
         desc: D3D11_TEXTURE2D_DESC,
     ) -> Arc<Self> {
         mtl.register_ptr();
-        Self::new_core(device, ResourceKind::Texture2D(desc), mtl)
+        Self::new_core(device, ResourceKind::Texture2D(desc), mtl, None)
     }
 
     pub fn new_texture3d(device: Arc<DeviceCore>, mut desc: D3D11_TEXTURE3D_DESC) -> Result<Arc<Self>, HRESULT> {
         if desc.Width == 0 || desc.Height == 0 || desc.Depth == 0 {
             return Err(d11_failed!(E_INVALIDARG, "CreateTexture3D: invalid size {desc:?}"));
         }
+        keyed383::validate_sharing_flags(desc.Usage, desc.MiscFlags)?;
         let rdesc = ResourceDesc {
             Dimension: dim::TEXTURE3D,
             Alignment: 0,
@@ -549,7 +572,8 @@ impl ResourceCore {
         };
         mtl.register_ptr();
         desc.MipLevels = mtl.desc.mip_levels();
-        Ok(Self::new_core(device, ResourceKind::Texture3D(desc), mtl))
+        let keyed_mutex = keyed383::create_share_for_misc(desc.MiscFlags)?;
+        Ok(Self::new_core(device, ResourceKind::Texture3D(desc), mtl, keyed_mutex))
     }
 }
 
@@ -578,15 +602,20 @@ static LEGACY_HANDLE_NEXT: AtomicUsize = AtomicUsize::new(0x4000_0004);
 
 struct SharedNtResource {
     core: Arc<ResourceCore>,
-    _access: u32,
+    access: u32,
     name_key: Option<String>,
+    open_handles: AtomicUsize,
 }
 
-impl Drop for SharedNtResource {
-    fn drop(&mut self) {
+impl SharedNtResource {
+    fn unregister_name(&self) {
         if let Some(ref k) = self.name_key {
             if let Ok(mut reg) = shared_registry().lock() {
-                if reg.named_nt.get(k).is_some_and(|w| w.upgrade().is_none()) {
+                if reg
+                    .named_nt
+                    .get(k)
+                    .is_some_and(|w| std::ptr::eq(w.as_ptr(), self) && !self.has_open_handles())
+                {
                     reg.named_nt.remove(k);
                 }
             }
@@ -594,6 +623,8 @@ impl Drop for SharedNtResource {
     }
 }
 
+// Last handle close owns name retirement. An Arc upgraded during named
+// lookup can be the last reference dropped under the registry lock.
 impl KObject for SharedNtResource {
     fn type_name(&self) -> &'static str {
         "D3D11SharedResource"
@@ -601,27 +632,22 @@ impl KObject for SharedNtResource {
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
+    fn on_handle_open(&self) {
+        self.open_handles.fetch_add(1, Ordering::AcqRel);
+    }
+    fn on_handle_close(&self) {
+        if self.open_handles.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.unregister_name();
+        }
+    }
+    fn has_open_handles(&self) -> bool {
+        self.open_handles.load(Ordering::Acquire) != 0
+    }
 }
 
 /// Read a NUL-terminated UTF-16 string safely from potentially unaligned guest memory.
 pub unsafe fn read_wide_unaligned(p: *const u16) -> Option<String> {
-    if p.is_null() {
-        return None;
-    }
-    let mut units = Vec::new();
-    let mut i = 0usize;
-    loop {
-        let ch = std::ptr::read_unaligned(p.add(i));
-        if ch == 0 {
-            break;
-        }
-        units.push(ch);
-        i += 1;
-        if i >= 32768 {
-            break;
-        }
-    }
-    Some(String::from_utf16_lossy(&units))
+    keyed383::checked_read_wide(p).ok().flatten()
 }
 
 pub fn get_or_create_legacy_shared_handle(core: &Arc<ResourceCore>) -> Result<HANDLE, HRESULT> {
@@ -654,6 +680,15 @@ pub fn create_nt_shared_handle(
     access: u32,
     name: Option<String>,
 ) -> Result<HANDLE, HRESULT> {
+    create_nt_shared_handle_with_flags(core, access, name, 0)
+}
+
+fn create_nt_shared_handle_with_flags(
+    core: &Arc<ResourceCore>,
+    access: u32,
+    name: Option<String>,
+    handle_flags: u32,
+) -> Result<HANDLE, HRESULT> {
     let misc = core.kind.misc_flags();
     if (misc & misc_flag::SHARED_NTHANDLE) == 0 {
         return Err(d11_failed!(
@@ -661,16 +696,21 @@ pub fn create_nt_shared_handle(
             "IDXGIResource1::CreateSharedHandle: resource misc_flags={misc:#x} lacks D3D11_RESOURCE_MISC_SHARED_NTHANDLE"
         ));
     }
-    if access == 0 {
+    if !keyed383::valid_access(access) {
         return Err(d11_failed!(
             E_INVALIDARG,
-            "IDXGIResource1::CreateSharedHandle: dwAccess == 0"
+            "IDXGIResource1::CreateSharedHandle: unsupported dwAccess {access:#x}"
         ));
     }
     let name_key = name.filter(|s| !s.is_empty()).map(|s| s.to_lowercase());
     let mut reg = shared_registry().lock().unwrap();
     if let Some(ref k) = name_key {
-        if reg.named_nt.get(k).and_then(|w| w.upgrade()).is_some() {
+        if reg
+            .named_nt
+            .get(k)
+            .and_then(|w| w.upgrade())
+            .is_some_and(|e| e.has_open_handles())
+        {
             return Err(d11_failed!(
                 DXGI_ERROR_NAME_ALREADY_EXISTS,
                 "IDXGIResource1::CreateSharedHandle: name {:?} already exists",
@@ -680,14 +720,16 @@ pub fn create_nt_shared_handle(
     }
     let entry = Arc::new(SharedNtResource {
         core: core.clone(),
-        _access: access,
+        access,
         name_key: name_key.clone(),
+        open_handles: AtomicUsize::new(0),
     });
+    let handle = crate::handles::insert_with_flags(entry.clone(), handle_flags);
     if let Some(k) = name_key {
         reg.named_nt.insert(k, Arc::downgrade(&entry));
     }
     drop(reg);
-    Ok(crate::handles::insert(entry))
+    Ok(handle)
 }
 
 pub fn lookup_legacy_shared_resource(h: HANDLE) -> Result<Arc<ResourceCore>, HRESULT> {
@@ -710,7 +752,9 @@ pub fn lookup_nt_shared_resource(h: HANDLE) -> Result<Arc<ResourceCore>, HRESULT
         return Err(E_INVALIDARG);
     }
     if let Some(entry) = crate::handles::get_as::<SharedNtResource>(h) {
-        return Ok(entry.core.clone());
+        if entry.has_open_handles() {
+            return Ok(entry.core.clone());
+        }
     }
     Err(E_HANDLE)
 }
@@ -722,7 +766,10 @@ pub fn lookup_named_shared_resource(name: &str, access: u32) -> Result<Arc<Resou
     let key = name.to_lowercase();
     let mut reg = shared_registry().lock().unwrap();
     if let Some(w) = reg.named_nt.get(&key) {
-        if let Some(entry) = w.upgrade() {
+        if let Some(entry) = w.upgrade().filter(|e| e.has_open_handles()) {
+            if !keyed383::access_allows(entry.access, access) {
+                return Err(keyed383::E_ACCESSDENIED);
+            }
             return Ok(entry.core.clone());
         }
         reg.named_nt.remove(&key);
@@ -731,7 +778,8 @@ pub fn lookup_named_shared_resource(name: &str, access: u32) -> Result<Arc<Resou
 }
 
 /// Wrap an existing shared `ResourceCore` in a fresh COM wrapper on `device`
-/// and QueryInterface it for `riid`.
+/// (with its own distinct keyed-mutex local open when keyed) and QueryInterface
+/// it for `riid`.
 pub unsafe fn wrap_shared_resource(
     device: Arc<DeviceCore>,
     core: Arc<ResourceCore>,
@@ -739,20 +787,38 @@ pub unsafe fn wrap_shared_resource(
     out: *mut *mut c_void,
 ) -> HRESULT {
     if !out.is_null() {
+        if !keyed383::checked_span(out as usize, std::mem::size_of::<*mut c_void>(), true) {
+            return E_POINTER;
+        }
         std::ptr::write_unaligned(out, std::ptr::null_mut());
     }
     if riid.is_null() {
         return E_INVALIDARG;
+    }
+    if !keyed383::checked_span(riid as usize, std::mem::size_of::<Guid>(), false) {
+        return E_POINTER;
     }
     if out.is_null() {
         return E_POINTER;
     }
     core.register_shared_device(&device);
     let raw: *mut c_void = match core.kind {
-        ResourceKind::Buffer(_) => Obj::new(D3d11Buffer { device, core }) as *mut c_void,
-        ResourceKind::Texture1D(_) => Obj::new(D3d11Texture1D { device, core }) as *mut c_void,
-        ResourceKind::Texture2D(_) => Obj::new(D3d11Texture2D { device, core }) as *mut c_void,
-        ResourceKind::Texture3D(_) => Obj::new(D3d11Texture3D { device, core }) as *mut c_void,
+        ResourceKind::Buffer(_) => match D3d11Buffer::new_com(device, core) {
+            Ok(o) => o as *mut c_void,
+            Err(hr) => return hr,
+        },
+        ResourceKind::Texture1D(_) => match D3d11Texture1D::new_com(device, core) {
+            Ok(o) => o as *mut c_void,
+            Err(hr) => return hr,
+        },
+        ResourceKind::Texture2D(_) => match D3d11Texture2D::new_com(device, core) {
+            Ok(o) => o as *mut c_void,
+            Err(hr) => return hr,
+        },
+        ResourceKind::Texture3D(_) => match D3d11Texture3D::new_com(device, core) {
+            Ok(o) => o as *mut c_void,
+            Err(hr) => return hr,
+        },
     };
     let hr = query_out(raw, riid, out);
     com_release(raw);
@@ -808,18 +874,53 @@ fn buffer_d3d12_desc(desc: &D3D11_BUFFER_DESC) -> (ResourceDesc, HeapProperties)
 pub struct D3d11Buffer {
     pub device: Arc<DeviceCore>,
     pub core: Arc<ResourceCore>,
+    pub(crate) keyed: Option<Arc<KeyedMutexOpen>>,
 }
 pub struct D3d11Texture1D {
     pub device: Arc<DeviceCore>,
     pub core: Arc<ResourceCore>,
+    pub(crate) keyed: Option<Arc<KeyedMutexOpen>>,
 }
 pub struct D3d11Texture2D {
     pub device: Arc<DeviceCore>,
     pub core: Arc<ResourceCore>,
+    pub(crate) keyed: Option<Arc<KeyedMutexOpen>>,
 }
 pub struct D3d11Texture3D {
     pub device: Arc<DeviceCore>,
     pub core: Arc<ResourceCore>,
+    pub(crate) keyed: Option<Arc<KeyedMutexOpen>>,
+}
+
+impl D3d11Buffer {
+    pub fn new_com(device: Arc<DeviceCore>, core: Arc<ResourceCore>) -> Result<*mut Obj<Self>, HRESULT> {
+        let keyed = keyed383::open_for_resource(&device, &core)?;
+        Ok(Obj::new(Self { device, core, keyed }))
+    }
+}
+impl D3d11Texture1D {
+    pub fn new_com(device: Arc<DeviceCore>, core: Arc<ResourceCore>) -> Result<*mut Obj<Self>, HRESULT> {
+        let keyed = keyed383::open_for_resource(&device, &core)?;
+        Ok(Obj::new(Self { device, core, keyed }))
+    }
+}
+impl D3d11Texture2D {
+    pub fn new_com(device: Arc<DeviceCore>, core: Arc<ResourceCore>) -> Result<*mut Obj<Self>, HRESULT> {
+        let keyed = keyed383::open_for_resource(&device, &core)?;
+        Ok(Obj::new(Self { device, core, keyed }))
+    }
+
+    /// Infallible wrapper for non-keyed swapchain backbuffers (`MiscFlags == 0`).
+    pub fn new_unkeyed(device: Arc<DeviceCore>, core: Arc<ResourceCore>) -> *mut Obj<Self> {
+        debug_assert!(core.keyed_mutex.is_none());
+        Obj::new(Self { device, core, keyed: None })
+    }
+}
+impl D3d11Texture3D {
+    pub fn new_com(device: Arc<DeviceCore>, core: Arc<ResourceCore>) -> Result<*mut Obj<Self>, HRESULT> {
+        let keyed = keyed383::open_for_resource(&device, &core)?;
+        Ok(Obj::new(Self { device, core, keyed }))
+    }
 }
 
 impl HasDeviceCore for D3d11Buffer {
@@ -847,20 +948,25 @@ unsafe extern "win64" fn res_get_eviction_priority<T: HasResourceCore>(this: *mu
     Obj::get(this).res_core().eviction_priority.load(Ordering::Relaxed)
 }
 
-pub trait HasResourceCore: HasDeviceCore {
+pub(crate) trait HasResourceCore: HasDeviceCore {
     fn res_core(&self) -> &Arc<ResourceCore>;
+    fn keyed_open(&self) -> Option<&Arc<KeyedMutexOpen>>;
 }
 impl HasResourceCore for D3d11Buffer {
     fn res_core(&self) -> &Arc<ResourceCore> { &self.core }
+    fn keyed_open(&self) -> Option<&Arc<KeyedMutexOpen>> { self.keyed.as_ref() }
 }
 impl HasResourceCore for D3d11Texture1D {
     fn res_core(&self) -> &Arc<ResourceCore> { &self.core }
+    fn keyed_open(&self) -> Option<&Arc<KeyedMutexOpen>> { self.keyed.as_ref() }
 }
 impl HasResourceCore for D3d11Texture2D {
     fn res_core(&self) -> &Arc<ResourceCore> { &self.core }
+    fn keyed_open(&self) -> Option<&Arc<KeyedMutexOpen>> { self.keyed.as_ref() }
 }
 impl HasResourceCore for D3d11Texture3D {
     fn res_core(&self) -> &Arc<ResourceCore> { &self.core }
+    fn keyed_open(&self) -> Option<&Arc<KeyedMutexOpen>> { self.keyed.as_ref() }
 }
 
 fn resource_prefix_slots<T: HasResourceCore>() -> Vec<(&'static str, Option<*const ()>)> {
@@ -919,6 +1025,17 @@ fn is_dxgi_resource_iid(iid: &Guid) -> bool {
 }
 
 unsafe fn query_dxgi_resource<T: HasResourceCore>(this: *mut Obj<T>, iid: &Guid) -> Option<*mut c_void> {
+    if *iid == IID_IDXGIKeyedMutex {
+        let r = Obj::get(this);
+        let open = r.keyed_open()?;
+        Obj::add_ref(this);
+        return Some(keyed383::new_keyed_mutex_com(
+            this as usize,
+            r.device_core().clone(),
+            r.res_core().clone(),
+            open.clone(),
+        ));
+    }
     if is_dxgi_resource_iid(iid) {
         Obj::add_ref(this);
         let r = Obj::get(this);
@@ -1040,6 +1157,7 @@ impl ComClass for DxgiResource {
     fn class() -> &'static Class {
         class_once(&DXGI_RES_CLASS, || {
             let mut s = dxgi_object_slots::<DxgiResource>();
+            s[0] = ("QueryInterface", Some(dxgi_res_qi as *const ()));
             s.extend([
                 ("GetParent", Some(dxgi_res_get_parent as *const ())),
                 ("GetDevice", Some(dxgi_res_get_device as *const ())),
@@ -1065,14 +1183,34 @@ impl ComClass for DxgiResource {
             }
         })
     }
+}
 
-    unsafe fn query_extra(this: *mut Obj<Self>, iid: &Guid) -> Option<*mut c_void> {
-        let mut out: *mut c_void = std::ptr::null_mut();
-        if com_query(Obj::get(this).res_com as *mut c_void, iid, &mut out) == S_OK && !out.is_null() {
-            return Some(out);
-        }
-        None
+unsafe extern "win64" fn dxgi_res_qi(
+    this: *mut Obj<DxgiResource>,
+    riid: *const Guid,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    if !keyed383::checked_span(out as usize, std::mem::size_of::<*mut c_void>(), true) {
+        return E_POINTER;
     }
+    std::ptr::write_unaligned(out, std::ptr::null_mut());
+    if !keyed383::checked_span(riid as usize, std::mem::size_of::<Guid>(), false) {
+        return E_POINTER;
+    }
+    let iid = std::ptr::read_unaligned(riid);
+    let r = Obj::get(this);
+    if iid == IID_IUnknown {
+        let p = r.res_com as *mut c_void;
+        com_add_ref(p);
+        std::ptr::write_unaligned(out, p);
+        return S_OK;
+    }
+    if DxgiResource::class().iids.contains(&iid) {
+        Obj::add_ref(this);
+        std::ptr::write_unaligned(out, this as *mut c_void);
+        return S_OK;
+    }
+    com_query(r.res_com as *mut c_void, &iid, out)
 }
 
 unsafe extern "win64" fn dxgi_res_get_parent(
@@ -1098,7 +1236,9 @@ unsafe extern "win64" fn dxgi_res_get_shared_handle(
     this: *mut Obj<DxgiResource>,
     out_handle: *mut HANDLE,
 ) -> HRESULT {
-    if out_handle.is_null() {
+    if out_handle.is_null()
+        || !keyed383::checked_span(out_handle as usize, std::mem::size_of::<HANDLE>(), true)
+    {
         return E_INVALIDARG;
     }
     std::ptr::write_unaligned(out_handle, std::ptr::null_mut());
@@ -1189,24 +1329,33 @@ unsafe extern "win64" fn dxgi_res_create_subresource_surface(
     com_add_ref(r.res_com as *mut c_void);
     std::ptr::write_unaligned(
         out_surf,
-        DxgiSurface::new_com(r.res_com, r.device.clone(), r.core.clone(), index),
+        DxgiSurface::new_subresource_com(r.res_com, r.device.clone(), r.core.clone(), index),
     );
     S_OK
 }
 
 unsafe extern "win64" fn dxgi_res_create_shared_handle(
     this: *mut Obj<DxgiResource>,
-    _attributes: *const c_void,
+    attributes: *const c_void,
     access: u32,
     name_w: LPCWSTR,
     out_handle: *mut HANDLE,
 ) -> HRESULT {
-    if out_handle.is_null() {
+    if out_handle.is_null()
+        || !keyed383::checked_span(out_handle as usize, std::mem::size_of::<HANDLE>(), true)
+    {
         return E_INVALIDARG;
     }
     std::ptr::write_unaligned(out_handle, std::ptr::null_mut());
-    let name = read_wide_unaligned(name_w);
-    match create_nt_shared_handle(&Obj::get(this).core, access, name) {
+    let handle_flags = match keyed383::parse_security_attributes_flags(attributes) {
+        Ok(f) => f,
+        Err(hr) => return hr,
+    };
+    let name = match keyed383::checked_read_wide(name_w) {
+        Ok(n) => n,
+        Err(hr) => return hr,
+    };
+    match create_nt_shared_handle_with_flags(&Obj::get(this).core, access, name, handle_flags) {
         Ok(h) => {
             std::ptr::write_unaligned(out_handle, h);
             S_OK
@@ -1232,11 +1381,13 @@ pub struct DxgiSurface {
     device: Arc<DeviceCore>,
     core: Arc<ResourceCore>,
     subresource: u32,
+    delegates_iunknown: bool,
     dc_state: Mutex<Option<SurfaceDcState>>,
 }
 
 impl DxgiSurface {
-    /// Wrap an already-AddRef'd `ID3D11Texture2D` pointer as an `IDXGISurface2` COM object.
+    /// Wrap an already-AddRef'd `ID3D11Texture2D` pointer as an `IDXGISurface2` COM object
+    /// sharing canonical `IUnknown` identity with the texture.
     pub fn new_com(
         tex_com: usize,
         device: Arc<DeviceCore>,
@@ -1248,6 +1399,23 @@ impl DxgiSurface {
             device,
             core,
             subresource,
+            delegates_iunknown: true,
+            dc_state: Mutex::new(None),
+        }) as *mut c_void
+    }
+
+    fn new_subresource_com(
+        tex_com: usize,
+        device: Arc<DeviceCore>,
+        core: Arc<ResourceCore>,
+        subresource: u32,
+    ) -> *mut c_void {
+        Obj::new(DxgiSurface {
+            tex_com,
+            device,
+            core,
+            subresource,
+            delegates_iunknown: false,
             dc_state: Mutex::new(None),
         }) as *mut c_void
     }
@@ -1272,6 +1440,7 @@ impl ComClass for DxgiSurface {
     fn class() -> &'static Class {
         class_once(&SURF_CLASS, || {
             let mut s = dxgi_object_slots::<DxgiSurface>();
+            s[0] = ("QueryInterface", Some(surf_qi as *const ()));
             s.extend([
                 ("GetParent", Some(surf_get_parent as *const ())),
                 ("GetDevice", Some(surf_get_device as *const ())),
@@ -1299,19 +1468,62 @@ impl ComClass for DxgiSurface {
     }
 
     unsafe fn query_extra(this: *mut Obj<Self>, iid: &Guid) -> Option<*mut c_void> {
+        let surf = Obj::get(this);
         if *iid == IID_ID3D11Texture2D || *iid == IID_ID3D11Resource || *iid == IID_ID3D11DeviceChild {
-            let p = Obj::get(this).tex_com as *mut c_void;
+            let p = surf.tex_com as *mut c_void;
             com_add_ref(p);
             return Some(p);
         }
-        if *iid == IID_IDXGIResource || *iid == IID_IDXGIResource1 {
+        if *iid == IID_IDXGIResource
+            || *iid == IID_IDXGIResource1
+            || (*iid == IID_IDXGIKeyedMutex && surf.delegates_iunknown)
+        {
             let mut out: *mut c_void = std::ptr::null_mut();
-            if com_query(Obj::get(this).tex_com as *mut c_void, iid, &mut out) == S_OK && !out.is_null() {
+            if com_query(surf.tex_com as *mut c_void, iid, &mut out) == S_OK && !out.is_null() {
                 return Some(out);
             }
         }
         None
     }
+}
+
+unsafe extern "win64" fn surf_qi(
+    this: *mut Obj<DxgiSurface>,
+    riid: *const Guid,
+    out: *mut *mut c_void,
+) -> HRESULT {
+    if !keyed383::checked_span(out as usize, std::mem::size_of::<*mut c_void>(), true) {
+        return E_POINTER;
+    }
+    std::ptr::write_unaligned(out, std::ptr::null_mut());
+    if !keyed383::checked_span(riid as usize, std::mem::size_of::<Guid>(), false) {
+        return E_POINTER;
+    }
+    let iid = std::ptr::read_unaligned(riid);
+    let surf = Obj::get(this);
+    if iid == IID_IUnknown {
+        if surf.delegates_iunknown {
+            let p = surf.tex_com as *mut c_void;
+            com_add_ref(p);
+            std::ptr::write_unaligned(out, p);
+        } else {
+            Obj::add_ref(this);
+            std::ptr::write_unaligned(out, this as *mut c_void);
+        }
+        return S_OK;
+    }
+    let c = DxgiSurface::class();
+    if c.iids.contains(&iid) {
+        Obj::add_ref(this);
+        std::ptr::write_unaligned(out, this as *mut c_void);
+        return S_OK;
+    }
+    if let Some(p) = DxgiSurface::query_extra(this, &iid) {
+        std::ptr::write_unaligned(out, p);
+        return S_OK;
+    }
+    crate::com::warn_qi_failed_once(c.name, &iid);
+    E_NOINTERFACE
 }
 
 unsafe extern "win64" fn surf_get_parent(this: *mut Obj<DxgiSurface>, riid: *const Guid, out: *mut *mut c_void) -> HRESULT {

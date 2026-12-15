@@ -80,6 +80,23 @@ impl ProfilesState {
 static PROFILES_STATE: LazyLock<Mutex<ProfilesState>> =
     LazyLock::new(|| Mutex::new(ProfilesState::new_default()));
 
+pub(super) fn has_language(langid: u16) -> bool {
+    let state = PROFILES_STATE.lock().unwrap_or_else(|p| p.into_inner());
+    state.current_langid == langid || state.profiles.iter().any(|p| p.langid == langid)
+}
+
+/// Snapshot the active keyboard TIP without exposing an enumerator or holding
+/// the profile lock across IMM's registry lookup.
+pub(crate) fn active_keyboard_tip(langid: u16) -> Option<(Guid, Guid, HKL)> {
+    let state = PROFILES_STATE.lock().unwrap_or_else(|p| p.into_inner());
+    let tip = state.profiles.iter().find(|p| {
+        langid != 0 && p.langid == langid && p.active && p.enabled
+            && p.profile_type == TF_PROFILETYPE_INPUTPROCESSOR
+            && p.catid == GUID_TFCAT_TIP_KEYBOARD && p.clsid != GUID_NULL
+    })?;
+    Some((tip.clsid, tip.guid_profile, tip.hkl_substitute))
+}
+
 pub(super) fn layout_label(hkl: HKL) -> Option<String> {
     let state = PROFILES_STATE.lock().unwrap_or_else(|p| p.into_inner());
     state.profiles.iter().find(|p| p.hkl == hkl).map(|p| p.desc.clone())
@@ -422,9 +439,9 @@ pub(super) struct ITfInputProcessorProfileMgrVtbl {
         u32,
         u32,
         HKL,
-        u32,
-        BOOL,
-        u32,
+        usize,
+        usize,
+        usize,
     ) -> HRESULT,
     pub(super) unregister_profile:
         unsafe extern "win64" fn(*mut c_void, *const u8, u16, *const u8, u32) -> HRESULT,
@@ -1042,10 +1059,13 @@ unsafe extern "win64" fn ippm_register_profile(
     _cch_file: u32,
     _u_icon_index: u32,
     hkl_substitute: HKL,
-    _dw_preferred_layout: u32,
-    b_enabled_by_default: BOOL,
-    _dw_flags: u32,
+    // Apple ARM64 packs consecutive DWORDs on the stack. The bridge
+    // forwards Win64 slots 11..13 at eight-byte intervals.
+    _dw_preferred_layout: usize,
+    b_enabled_by_default: usize,
+    _dw_flags: usize,
 ) -> HRESULT {
+    let b_enabled_by_default = b_enabled_by_default as BOOL;
     let (Some(clsid), Some(gp)) = (read_guid_from_bytes(rclsid), read_guid_from_bytes(guid_profile))
     else {
         return E_INVALIDARG;

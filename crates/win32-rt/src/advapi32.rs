@@ -152,6 +152,8 @@ pub use self::sid::{
 
 #[path = "advapi32/registry_info.rs"]
 mod registry_info;
+#[path = "advapi32/registration.rs"]
+pub(crate) mod registration;
 pub(crate) use self::registry_info::{
     registry_key_info, registry_native_open, registry_value_batch, registry_value_info,
     registry_values_snapshot, win31_ini_mappings, RegistryKeyInfo,
@@ -292,6 +294,7 @@ pub use self::eventlog::{
 
 #[path = "advapi32/etw.rs"]
 mod etw;
+pub(crate) use self::etw::trace_mixed_dpi;
 // @exports CloseTrace ControlTraceA ControlTraceW EnableTrace EnableTraceEx EnableTraceEx2
 // @exports EnumerateTraceGuids EnumerateTraceGuidsEx EventActivityIdControl EventEnabled
 // @exports EventProviderEnabled EventRegister EventSetInformation EventUnregister EventWriteEx
@@ -332,7 +335,8 @@ pub use self::etw::classic::{
     TraceEvent, TraceEventInstance, TraceMessage, TraceMessageVa,
 };
 pub(crate) use self::etw::classic::{
-    classic_register, classic_register_host, classic_unregister, trace_classic_header,
+    classic_register, classic_register_host, classic_unregister, classic_unregister_guest,
+    trace_classic_header, ClassicLogger, EnablePolicy,
 };
 
 #[path = "advapi32/sddl.rs"]
@@ -413,7 +417,7 @@ pub use self::private_object::{
 
 #[path = "advapi32/access.rs"]
 mod access;
-pub(crate) use self::access::{access_check, privilege_check, user_object_check};
+pub(crate) use self::access::{access_check, labeled_user_object_check, privilege_check, user_object_check};
 // @exports AccessCheck AccessCheckByType
 pub use self::access::{
     AccessCheck, AccessCheckByType,
@@ -1710,6 +1714,101 @@ pub unsafe extern "win64" fn RegSetValueExW(key: HANDLE, name: LPCWSTR, _r: u32,
     ERROR_SUCCESS
 }
 
+/// Publish related guest settings together. Readers and key watchers should
+/// see either the previous set or all the new values.
+pub(crate) fn set_registry_dwords(key: HANDLE, entries: &[(&str, u32)]) -> Result<(), u32> {
+    let mut reg = registry().lock().unwrap();
+    let path = resolve_key_with_access(key, 2 /* KEY_SET_VALUE */)?;
+    let values = reg.keys.get_mut(&path).ok_or(ERROR_KEY_DELETED)?;
+    for &(name, value) in entries {
+        values.insert(name.to_ascii_lowercase(), RegValue {
+            name: name.to_owned(),
+            ty: REG_DWORD,
+            data: value.to_le_bytes().to_vec(),
+        });
+    }
+    reg.record_write(&path);
+    let fired = reg.take_triggered(&[&path], REG_NOTIFY_CHANGE_LAST_SET);
+    drop(reg);
+    signal_reg_events(fired);
+    Ok(())
+}
+
+/// Publish a bounded registry queue entry and its processing command together.
+/// The timestamp reader runs under the registry lock and must not reenter it.
+/// Return displaced names for file cleanup only after both writes commit.
+pub(crate) fn publish_registry_queue_entry(
+    queue: HANDLE,
+    entry: (&str, u32, Vec<u8>),
+    command_key: HANDLE,
+    command: (&str, u32, Vec<u8>),
+    limit: usize,
+    timestamp: impl Fn(u32, &[u8]) -> Option<u64>,
+) -> Result<Vec<String>, u32> {
+    use crate::types::err::ERROR_NOT_ENOUGH_QUOTA;
+    let mut reg = registry().lock().unwrap();
+    let path = resolve_key_with_access(queue, 3 /* KEY_QUERY_VALUE | KEY_SET_VALUE */)?;
+    let run = resolve_key_with_access(command_key, 2 /* KEY_SET_VALUE */)?;
+    if path == run {
+        return Err(ERROR_INVALID_PARAMETER);
+    }
+    if !reg.keys.contains_key(&run) {
+        return Err(ERROR_KEY_DELETED);
+    }
+    let values = reg.keys.get_mut(&path).ok_or(ERROR_KEY_DELETED)?;
+    let index = entry.0.to_ascii_lowercase();
+    let mut removed = Vec::new();
+    if limit == 0 || values.len() > 4096 {
+        return Err(ERROR_NOT_ENOUGH_QUOTA);
+    }
+    if values.len() - usize::from(values.contains_key(&index)) >= limit {
+        let mut ranked = Vec::with_capacity(values.len());
+        for (key, value) in values.iter() {
+            if key != &index {
+                if key.len() > 32768 {
+                    return Err(ERROR_NOT_ENOUGH_QUOTA);
+                }
+                ranked.push((timestamp(value.ty, &value.data), key));
+            }
+        }
+        ranked.sort_unstable();
+        let mut evict = Vec::new();
+        let mut remaining = ranked.len();
+        for (time, key) in ranked {
+            if time.is_some() && remaining < limit {
+                break;
+            }
+            evict.push(key.clone());
+            remaining -= 1;
+        }
+        for key in evict {
+            removed.push(values.remove(&key).unwrap().name);
+        }
+    }
+    values.insert(
+        index,
+        RegValue {
+            name: entry.0.into(),
+            ty: entry.1,
+            data: entry.2,
+        },
+    );
+    reg.keys.get_mut(&run).unwrap().insert(
+        command.0.to_ascii_lowercase(),
+        RegValue {
+            name: command.0.into(),
+            ty: command.1,
+            data: command.2,
+        },
+    );
+    reg.record_write(&path);
+    reg.record_write(&run);
+    let fired = reg.take_triggered(&[&path, &run], REG_NOTIFY_CHANGE_LAST_SET);
+    drop(reg);
+    signal_reg_events(fired);
+    Ok(removed)
+}
+
 /// Publish a prevalidated batch under a single child of a live registry key.
 /// The final check may link preallocated storage, but must never call the
 /// guest or reenter the registry. No fallible operation follows it.
@@ -2014,6 +2113,196 @@ pub(crate) fn guest_registry_bytes() -> usize {
 
 fn configured_hive(machine: bool) -> HANDLE {
     if machine { 0x8000_0002usize as HANDLE } else { 0x8000_0001usize as HANDLE }
+}
+
+/// Win11 ntoskrnl!ExQueryFastCacheDevLicense (a27fe0, a28064, a282cc)
+/// reads the fixed machine hive, independent of RegOverridePredefKey.
+/// Resolve both values under one lock. Missing or invalid small values
+/// yield the 0xffff fallback; an oversized query fails instead.
+pub(crate) fn guest_developer_mode() -> bool {
+    let reg = registry().lock().unwrap();
+    let values = [
+        r"hklm\software\policies\microsoft\windows\appx",
+        r"hklm\software\microsoft\windows\currentversion\appmodelunlock",
+    ].map(|path| reg.keys.get(path)?.get("allowdevelopmentwithoutdevlicense"));
+    developer_mode_enabled(values)
+}
+
+fn developer_mode_enabled(values: [Option<&RegValue>; 2]) -> bool {
+    for v in values.into_iter().flatten() {
+        if v.data.len() > 12 {
+            return false;
+        }
+        if v.ty == 4 && v.data.len() >= 4 {
+            match u32::from_le_bytes(v.data[..4].try_into().unwrap()) {
+                0 => return false,
+                1 => return true,
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+/// Read related HKCU values and optionally replace them as one transaction.
+/// `validate` runs after access checks, under the registry lock. It may check
+/// or publish a captured output, but cannot call the guest or reenter the registry.
+pub(crate) fn user_value_transaction<T>(
+    entries: &[(&str, &str, Option<(u32, &[u8])>)],
+    insert_only: bool,
+    validate: impl FnOnce(&[Option<(u32, &[u8])>]) -> Result<T, u32>,
+) -> Result<T, u32> {
+    value_transaction(false, entries, insert_only, validate)
+}
+
+/// Same transaction for guest HKLM. Both the effective caller and process
+/// must have at least medium integrity; low-integrity brokering is unavailable.
+pub(crate) fn machine_value_transaction<T>(
+    entries: &[(&str, &str, Option<(u32, &[u8])>)],
+    validate: impl FnOnce(&[Option<(u32, &[u8])>]) -> Result<T, u32>,
+) -> Result<T, u32> {
+    value_transaction(true, entries, false, validate)
+}
+
+fn machine_writer() -> Result<token_state::State, u32> {
+    let caller = TokenObj::resolve(-6isize as HANDLE, 8)?;
+    if caller.anonymous {
+        return Err(ERROR_ACCESS_DENIED);
+    }
+    if caller.token_type == TOKEN_IMPERSONATION && caller.imp_level < SECURITY_IMPERSONATION {
+        return Err(1346); // ERROR_BAD_IMPERSONATION_LEVEL
+    }
+    let effective = caller.snapshot();
+    let process = TokenObj::resolve(-4isize as HANDLE, 8)?.snapshot();
+    for state in [&process, &effective] {
+        let sid = state.integrity();
+        if sid.len() != 12 || sid[..8] != [1, 1, 0, 0, 0, 0, 0, 16]
+            || u32::from_le_bytes(sid[8..].try_into().unwrap()) < 0x2000
+        {
+            return Err(ERROR_ACCESS_DENIED);
+        }
+    }
+    Ok(effective)
+}
+
+fn value_transaction<T>(
+    machine: bool,
+    entries: &[(&str, &str, Option<(u32, &[u8])>)],
+    insert_only: bool,
+    validate: impl FnOnce(&[Option<(u32, &[u8])>]) -> Result<T, u32>,
+) -> Result<T, u32> {
+    let mut reg = registry().lock().unwrap();
+    // Use one effective identity for every DACL in a machine write.
+    let writer = (machine && entries.iter().any(|e| e.2.is_some()))
+        .then(machine_writer).transpose()?;
+    let root = resolve_key_with_access(configured_hive(machine), 1)?;
+    if !reg.keys.contains_key(&root) {
+        return Err(ERROR_KEY_DELETED);
+    }
+    let mut current = Vec::with_capacity(entries.len());
+    let mut create = std::collections::BTreeMap::new();
+    let mut writes = Vec::new();
+    let check = |path: &str, rights| -> Result<(), u32> {
+        if let Some(sd) = reg.metadata.get(path).and_then(|m| m.security.as_ref()) {
+            let map = [0x20019, 0x20006, 0x20019, 0xf003f];
+            if let Some(state) = &writer {
+                access::check_snapshot(&sd.selected(7), rights, map, 0x2000, state)?;
+            } else {
+                user_object_check(&sd.selected(7), rights, map)?;
+            }
+        }
+        Ok(())
+    };
+    for &(sub, name, replacement) in entries {
+        let path = join_reg_path(&root, sub);
+        let index = name.to_ascii_lowercase();
+        let prior = reg.keys.get(&path).and_then(|k| k.get(&index));
+        current.push(prior.map(|v| (v.ty, v.data.as_slice())));
+        let Some((ty, data)) = replacement.filter(|_| !insert_only || prior.is_none()) else {
+            check(&path, 1)?;
+            continue;
+        };
+        check(&path, 3)?;
+        let mut parent = root.clone();
+        for part in sub.split('\\') {
+            if part.is_empty() || part.contains(['/', '\0']) {
+                return Err(ERROR_INVALID_PARAMETER);
+            }
+            let child = join_reg_path(&parent, part);
+            if !reg.keys.contains_key(&child) {
+                check(&parent, 4)?;
+                create.insert(child.clone(), part.to_owned());
+            }
+            parent = child;
+        }
+        writes.push((path, index, RegValue { name: name.into(), ty, data: data.to_vec() }));
+    }
+    if !writes.is_empty() {
+        let access = if create.is_empty() { 3 } else { 7 };
+        if resolve_key_with_access(configured_hive(machine), access)? != root {
+            return Err(ERROR_KEY_DELETED);
+        }
+    }
+    let result = validate(&current)?;
+    let mut events = Vec::new();
+    for (path, name) in create {
+        let parent = parent_reg_path(&path).unwrap();
+        let volatile = reg.metadata.get(parent).is_some_and(|m| m.volatile);
+        reg.keys.entry(path.clone()).or_default();
+        reg.key_names.insert(path.clone(), name);
+        reg.metadata.entry(path.clone()).or_default().volatile = volatile;
+        reg.record_write(parent);
+        reg.record_write(&path);
+        events.extend(reg.take_triggered(&[parent], REG_NOTIFY_CHANGE_NAME));
+    }
+    for (path, index, value) in writes {
+        reg.keys.get_mut(&path).unwrap().insert(index, value);
+        reg.record_write(&path);
+        events.extend(reg.take_triggered(&[&path], REG_NOTIFY_CHANGE_LAST_SET));
+    }
+    drop(reg);
+    signal_reg_events(events);
+    Ok(result)
+}
+
+/// Borrow a single view of HKLM, including any guest override, for linked
+/// metadata reads. No callbacks or other registry calls inside `read`.
+pub(crate) struct RegistryRead<'a> {
+    reg: &'a Registry,
+    root: String,
+}
+
+impl RegistryRead<'_> {
+    pub(crate) fn value(&self, sub: &str, field: &str) -> Option<(u32, &[u8])> {
+        let values = self.reg.keys.get(&join_reg_path(&self.root, sub))?;
+        let value = values.get(&field.to_ascii_lowercase())?;
+        Some((value.ty, &value.data))
+    }
+
+    pub(crate) fn children(&self, sub: &str, limit: usize) -> Result<Vec<String>, u32> {
+        let prefix = format!("{}\\", join_reg_path(&self.root, sub));
+        let mut result = Vec::new();
+        let mut budget = 64 * 1024;
+        for (i, (key, _)) in self.reg.keys.range(prefix.clone()..).enumerate() {
+            let Some(name) = key.strip_prefix(&prefix) else { break };
+            if i >= 65_536 {
+                return Err(err::ERROR_NOT_ENOUGH_MEMORY);
+            }
+            if name.is_empty() || name.contains('\\') { continue; }
+            if result.len() == limit || name.len() > budget {
+                return Err(err::ERROR_NOT_ENOUGH_MEMORY);
+            }
+            budget -= name.len();
+            result.push(name.to_owned());
+        }
+        Ok(result)
+    }
+}
+
+pub(crate) fn with_machine_registry<T>(read: impl FnOnce(&RegistryRead<'_>) -> T) -> Result<T, u32> {
+    let reg = registry().lock().unwrap_or_else(|e| e.into_inner());
+    let root = resolve_key_with_access(configured_hive(true), 1 | 8)?;
+    Ok(read(&RegistryRead { reg: &reg, root }))
 }
 
 /// Read a guest DWORD without expanding the value or coercing another type.
@@ -2331,6 +2620,20 @@ pub(crate) fn token_user_sid() -> Vec<u8> {
     build_sid(5, &[1000])
 }
 
+pub(crate) const ACCOUNT_DOMAIN_SUBS: [u32; 4] = [21, 1000, 2000, 3000];
+
+/// TokenUser for NtOpenThreadToken(OpenAsSelf=TRUE), with process fallback
+/// only when there is no thread token. Keep the token private to this query.
+pub(crate) fn effective_user_sid() -> Result<Vec<u8>, NTSTATUS> {
+    let token = current_thread_impersonation_token()
+        .unwrap_or_else(|| new_process_token_handle(0x0008));
+    if token.anonymous || (token.token_type == TOKEN_IMPERSONATION && token.imp_level == 0) {
+        return Err(0xc000_00a6u32 as i32); // STATUS_CANT_OPEN_ANONYMOUS
+    }
+    // All supported non-anonymous duplicates have the same TokenUser SID.
+    Ok(token_user_sid())
+}
+
 fn token_primary_group_sid() -> Vec<u8> {
     // S-1-5-32-545 (BUILTIN\Users)
     build_sid(5, &[32, 545])
@@ -2466,6 +2769,18 @@ impl Drop for ThreadImpersonationCleanup {
 thread_local! {
     static THREAD_IMPERSONATION_CLEANUP: ThreadImpersonationCleanup =
         const { ThreadImpersonationCleanup(std::cell::Cell::new(0)) };
+}
+
+/// win32k GetProcessLuid uses the recipient's impersonation token only
+/// at SecurityImpersonation or above. All guest windows share one process.
+pub(crate) fn window_logon_id(tid: u32) -> u64 {
+    let id = thread_impersonation_tokens()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&tid)
+        .filter(|t| t.imp_level >= SECURITY_IMPERSONATION)
+        .map(|t| t.auth_id);
+    id.unwrap_or_else(|| new_process_token_handle(0).auth_id)
 }
 
 fn current_thread_impersonation_token() -> Option<Arc<TokenObj>> {
@@ -7279,12 +7594,6 @@ fn session_cred_store() -> &'static std::sync::Mutex<std::collections::HashMap<(
     M.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
-fn cred_allocs() -> &'static std::sync::Mutex<std::collections::HashSet<usize>> {
-    static S: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<usize>>> =
-        std::sync::OnceLock::new();
-    S.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CredVaultKind {
     LocalMachine,
@@ -7844,7 +8153,7 @@ pub unsafe extern "win64" fn CredReadW(target: LPCWSTR, ty: u32, _flags: u32, ou
             user_name: user_ptr,
         },
     );
-    cred_allocs().lock().unwrap().insert(base as usize);
+    crate::heap::ResultOwner::CredFree.register(base as usize);
     std::ptr::write_unaligned(out, base as *mut c_void);
     TRUE
 }
@@ -7875,12 +8184,7 @@ pub unsafe extern "win64" fn CredDeleteW(target: LPCWSTR, ty: u32, _flags: u32) 
 }
 
 pub unsafe extern "win64" fn CredFree(p: *mut c_void) {
-    if p.is_null() {
-        return;
-    }
-    if cred_allocs().lock().unwrap().remove(&(p as usize)) {
-        crate::heap::free(p);
-    }
+    crate::kernel32::memory::free_local_result(p, crate::heap::ResultOwner::CredFree);
 }
 
 /// Isolated data record for guest power notification tests. No service is
@@ -7948,6 +8252,26 @@ pub(crate) fn test_admin_token() -> impl Drop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn developer_mode_policy_partial_information_limits() {
+        let on = RegValue { name: String::new(), ty: 4, data: 1u32.to_le_bytes().to_vec() };
+        let mut policy = on.clone();
+        let enabled = |p: &RegValue| developer_mode_enabled([Some(p), Some(&on)]);
+        assert!(!developer_mode_enabled([None, None]));
+        assert!(developer_mode_enabled([Some(&on), None]));
+        policy.data = vec![0; 3];
+        assert!(enabled(&policy));
+        policy.data.resize(12, 0);
+        assert!(!enabled(&policy));
+        policy.ty = 3;
+        assert!(enabled(&policy));
+        policy.data.push(0);
+        assert!(!enabled(&policy));
+        policy.ty = 4;
+        policy.data = u32::MAX.to_le_bytes().to_vec();
+        assert!(enabled(&policy));
+    }
 
     #[test]
     fn default_provider_reports_real_algorithm_ids_only() {

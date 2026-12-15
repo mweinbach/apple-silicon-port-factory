@@ -2,6 +2,10 @@
 //! Pure-Rust XML 1.0 DOM tree, parser, serializer, and XPath 1.0 evaluator
 //! shared across `msxml.dll`, `msxml2.dll`, `msxml3.dll`, `msxml4.dll`, and `msxml6.dll`.
 
+use super::budget::Arena;
+use super::handles661::DocHandleTable;
+use super::rowset662::ExternalRowset;
+use crate::types::{E_FAIL, E_NOTIMPL, E_OUTOFMEMORY, HRESULT};
 use std::collections::HashMap;
 
 pub const NODE_ELEMENT: i32 = 1;
@@ -17,11 +21,21 @@ pub const NODE_DOCUMENT_TYPE: i32 = 10;
 pub const NODE_DOCUMENT_FRAGMENT: i32 = 11;
 pub const NODE_NOTATION: i32 = 12;
 
+pub const XML_E_INVALIDATROOTLEVEL: i32 = 0xC00C_E555u32 as i32;
 pub const XML_E_SYNTAX: i32 = 0xC00C_E556u32 as i32;
 pub const XML_E_UNCLOSEDTAG: i32 = 0xC00C_E557u32 as i32;
 pub const XML_E_MISMATCHEDTAG: i32 = 0xC00C_E558u32 as i32;
 pub const XML_E_DUPLICATEATTR: i32 = 0xC00C_E559u32 as i32;
 pub const XML_E_MISSINGROOT: i32 = 0xC00C_E55Au32 as i32;
+
+/// `SetDOMFlags` bit 0: bypass XML 1.0 single-root-element check under `NODE_DOCUMENT`.
+pub const DOM_FLAG_ALLOW_MULTI_ROOT: u32 = 0x1;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DomMutateError {
+    Invalid,
+    InvalidAtRootLevel,
+}
 
 pub type NodeId = usize;
 
@@ -34,6 +48,12 @@ pub struct ParseErrorInfo {
     pub line: i32,
     pub linepos: i32,
     pub filepos: i32,
+}
+
+impl From<HRESULT> for ParseErrorInfo {
+    fn from(error_code: HRESULT) -> Self {
+        Self { error_code, ..Self::default() }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -91,10 +111,14 @@ impl XmlNode {
 }
 
 /// Complete DOM document arena.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct XmlDocument {
-    pub nodes: Vec<XmlNode>,
+    pub nodes: Arena<XmlNode>,
+    pub(super) rowset: Option<ExternalRowset>,
     pub root_id: NodeId,
+    pub doc_epoch: u64,
+    pub dom_flags: u32,
+    pub(super) handles: DocHandleTable,
     pub parse_error: ParseErrorInfo,
     pub url: String,
     pub async_mode: bool,
@@ -106,7 +130,8 @@ pub struct XmlDocument {
 }
 
 impl XmlDocument {
-    pub fn new() -> Self {
+    pub fn new() -> Result<Self, HRESULT> {
+        let mut nodes = Arena::new(1)?;
         let root = XmlNode {
             id: 0,
             kind: NODE_DOCUMENT,
@@ -119,9 +144,14 @@ impl XmlDocument {
         };
         let mut props = HashMap::new();
         props.insert("SelectionLanguage".to_string(), "XPath".to_string());
-        Self {
-            nodes: vec![root],
+        nodes.push(root)?;
+        Ok(Self {
+            nodes,
+            rowset: None,
             root_id: 0,
+            doc_epoch: 1,
+            dom_flags: 0,
+            handles: DocHandleTable::default(),
             parse_error: ParseErrorInfo::default(),
             url: String::new(),
             async_mode: true,
@@ -130,11 +160,16 @@ impl XmlDocument {
             preserve_whitespace: false,
             properties: props,
             selection_namespaces: HashMap::new(),
-        }
+        })
     }
 
-    pub fn alloc_node(&mut self, kind: i32, name: String, value: String, ns_uri: String) -> NodeId {
+    pub fn alloc_node(&mut self, kind: i32, name: String, value: String, ns_uri: String) -> Result<NodeId, HRESULT> {
         let id = self.nodes.len();
+        // The attached accessor can back one resident page. Crossing a
+        // page boundary needs the external SQLXML page codec.
+        if self.rowset.is_some() && id >= 250 {
+            return Err(E_NOTIMPL);
+        }
         self.nodes.push(XmlNode {
             id,
             kind,
@@ -144,16 +179,36 @@ impl XmlDocument {
             parent: None,
             children: Vec::new(),
             attrs: Vec::new(),
-        });
-        id
+        })?;
+        Ok(id)
     }
 
     pub fn get(&self, id: NodeId) -> Option<&XmlNode> {
         self.nodes.get(id)
     }
 
-    pub fn get_mut(&mut self, id: NodeId) -> Option<&mut XmlNode> {
-        self.nodes.get_mut(id)
+    pub fn is_live_node(&self, doc_epoch: u64, id: NodeId) -> bool {
+        if id == self.root_id {
+            self.nodes.get(id).is_some()
+        } else {
+            self.doc_epoch == doc_epoch && self.nodes.get(id).is_some()
+        }
+    }
+
+    pub fn get_live(&self, doc_epoch: u64, id: NodeId) -> Option<&XmlNode> {
+        if self.is_live_node(doc_epoch, id) {
+            self.nodes.get(id)
+        } else {
+            None
+        }
+    }
+
+    pub fn get_live_mut(&mut self, doc_epoch: u64, id: NodeId) -> Option<&mut XmlNode> {
+        if self.is_live_node(doc_epoch, id) {
+            self.nodes.get_mut(id)
+        } else {
+            None
+        }
     }
 
     pub fn document_element(&self) -> Option<NodeId> {
@@ -164,13 +219,15 @@ impl XmlDocument {
             .find(|&cid| self.nodes[cid].kind == NODE_ELEMENT)
     }
 
-    pub fn set_document_element(&mut self, elem: Option<NodeId>) {
-        let existing = self.document_element();
-        if let Some(old) = existing {
-            self.remove_child(self.root_id, old);
-        }
-        if let Some(new_el) = elem {
-            self.append_child(self.root_id, new_el);
+    pub fn set_document_element(&mut self, elem: Option<NodeId>) -> Result<(), DomMutateError> {
+        match (self.document_element(), elem) {
+            (Some(old), Some(new)) => self.try_replace_child(self.root_id, new, old),
+            (None, Some(new)) => self.try_append_child(self.root_id, new),
+            (Some(old), None) => {
+                self.remove_child(self.root_id, old);
+                Ok(())
+            }
+            (None, None) => Ok(()),
         }
     }
 
@@ -184,33 +241,106 @@ impl XmlDocument {
         }
     }
 
-    pub fn append_child(&mut self, parent: NodeId, child: NodeId) -> bool {
-        if parent >= self.nodes.len() || child >= self.nodes.len() || parent == child {
-            return false;
+    fn check_insertion(
+        &self,
+        parent: NodeId,
+        incoming: NodeId,
+        replacing: Option<NodeId>,
+    ) -> Result<(), DomMutateError> {
+        if matches!(self.nodes[incoming].kind, NODE_DOCUMENT | NODE_ATTRIBUTE) {
+            return Err(DomMutateError::Invalid);
         }
+        if self.nodes[parent].kind == NODE_ATTRIBUTE
+            && !matches!(self.nodes[incoming].kind, NODE_TEXT | NODE_ENTITY_REFERENCE)
+        {
+            return Err(DomMutateError::Invalid);
+        }
+        // Check before detaching any node, including fragment children.
+        let mut ancestor = Some(parent);
+        while let Some(id) = ancestor {
+            if id == incoming {
+                return Err(DomMutateError::Invalid);
+            }
+            ancestor = self.nodes[id].parent;
+        }
+        if self.nodes[parent].kind != NODE_DOCUMENT {
+            return Ok(());
+        }
+        if (self.dom_flags & DOM_FLAG_ALLOW_MULTI_ROOT) != 0 {
+            return Ok(());
+        }
+        let incoming_elems = if self.nodes[incoming].kind == NODE_ELEMENT {
+            1usize
+        } else if self.nodes[incoming].kind == NODE_DOCUMENT_FRAGMENT {
+            self.nodes[incoming]
+                .children
+                .iter()
+                .filter(|&&fc| self.nodes[fc].kind == NODE_ELEMENT)
+                .count()
+        } else {
+            0usize
+        };
+        if incoming_elems == 0 {
+            return Ok(());
+        }
+        let existing_elems = self.nodes[parent]
+            .children
+            .iter()
+            .filter(|&&cid| {
+                self.nodes[cid].kind == NODE_ELEMENT
+                    && Some(cid) != replacing
+                    && cid != incoming
+            })
+            .count();
+        if existing_elems + incoming_elems > 1 {
+            return Err(DomMutateError::InvalidAtRootLevel);
+        }
+        Ok(())
+    }
+
+    pub fn try_append_child(&mut self, parent: NodeId, child: NodeId) -> Result<(), DomMutateError> {
+        if parent >= self.nodes.len() || child >= self.nodes.len() || parent == child {
+            return Err(DomMutateError::Invalid);
+        }
+        self.check_insertion(parent, child, None)?;
         if self.nodes[child].kind == NODE_DOCUMENT_FRAGMENT {
             let frag_children = self.nodes[child].children.clone();
             for fc in frag_children {
-                self.append_child(parent, fc);
+                self.detach(fc);
+                self.nodes[fc].parent = Some(parent);
+                self.nodes[parent].children.push(fc);
             }
-            return true;
+            return Ok(());
         }
         self.detach(child);
         self.nodes[child].parent = Some(parent);
         self.nodes[parent].children.push(child);
-        true
+        Ok(())
     }
 
-    pub fn insert_before(&mut self, parent: NodeId, new_child: NodeId, ref_child: Option<NodeId>) -> bool {
+    pub fn append_child(&mut self, parent: NodeId, child: NodeId) -> bool {
+        self.try_append_child(parent, child).is_ok()
+    }
+
+    pub fn try_insert_before(
+        &mut self,
+        parent: NodeId,
+        new_child: NodeId,
+        ref_child: Option<NodeId>,
+    ) -> Result<(), DomMutateError> {
         let Some(ref_id) = ref_child else {
-            return self.append_child(parent, new_child);
+            return self.try_append_child(parent, new_child);
         };
         if parent >= self.nodes.len() || new_child >= self.nodes.len() || parent == new_child {
-            return false;
+            return Err(DomMutateError::Invalid);
         }
         let Some(pos) = self.nodes[parent].children.iter().position(|&c| c == ref_id) else {
-            return false;
+            return Err(DomMutateError::Invalid);
         };
+        if new_child == ref_id {
+            return Ok(());
+        }
+        self.check_insertion(parent, new_child, None)?;
         if self.nodes[new_child].kind == NODE_DOCUMENT_FRAGMENT {
             let frag_children = self.nodes[new_child].children.clone();
             let mut insert_at = pos;
@@ -220,7 +350,7 @@ impl XmlDocument {
                 self.nodes[parent].children.insert(insert_at, fc);
                 insert_at += 1;
             }
-            return true;
+            return Ok(());
         }
         self.detach(new_child);
         let pos = self.nodes[parent]
@@ -230,7 +360,11 @@ impl XmlDocument {
             .unwrap_or(self.nodes[parent].children.len());
         self.nodes[new_child].parent = Some(parent);
         self.nodes[parent].children.insert(pos, new_child);
-        true
+        Ok(())
+    }
+
+    pub fn insert_before(&mut self, parent: NodeId, new_child: NodeId, ref_child: Option<NodeId>) -> bool {
+        self.try_insert_before(parent, new_child, ref_child).is_ok()
     }
 
     pub fn remove_child(&mut self, parent: NodeId, child: NodeId) -> bool {
@@ -247,15 +381,38 @@ impl XmlDocument {
         }
     }
 
-    pub fn replace_child(&mut self, parent: NodeId, new_child: NodeId, old_child: NodeId) -> bool {
-        if parent >= self.nodes.len() || new_child >= self.nodes.len() || old_child >= self.nodes.len() {
-            return false;
+    pub fn try_replace_child(
+        &mut self,
+        parent: NodeId,
+        new_child: NodeId,
+        old_child: NodeId,
+    ) -> Result<(), DomMutateError> {
+        if parent >= self.nodes.len()
+            || new_child >= self.nodes.len()
+            || old_child >= self.nodes.len()
+            || parent == new_child
+        {
+            return Err(DomMutateError::Invalid);
         }
         let Some(pos) = self.nodes[parent].children.iter().position(|&c| c == old_child) else {
-            return false;
+            return Err(DomMutateError::Invalid);
         };
         if new_child == old_child {
-            return true;
+            return Ok(());
+        }
+        self.check_insertion(parent, new_child, Some(old_child))?;
+        if self.nodes[new_child].kind == NODE_DOCUMENT_FRAGMENT {
+            let frag_children = self.nodes[new_child].children.clone();
+            self.nodes[old_child].parent = None;
+            self.nodes[parent].children.remove(pos);
+            let mut insert_at = pos;
+            for fc in frag_children {
+                self.detach(fc);
+                self.nodes[fc].parent = Some(parent);
+                self.nodes[parent].children.insert(insert_at, fc);
+                insert_at += 1;
+            }
+            return Ok(());
         }
         self.detach(new_child);
         let pos = self.nodes[parent]
@@ -266,32 +423,39 @@ impl XmlDocument {
         self.nodes[old_child].parent = None;
         self.nodes[new_child].parent = Some(parent);
         self.nodes[parent].children[pos] = new_child;
-        true
+        Ok(())
     }
 
-    pub fn clone_node(&mut self, id: NodeId, deep: bool) -> Option<NodeId> {
-        let src = self.nodes.get(id)?.clone();
-        let copy = self.alloc_node(src.kind, src.name, src.value, src.namespace_uri);
+    pub fn clone_node(&mut self, id: NodeId, deep: bool) -> Result<NodeId, HRESULT> {
+        let checkpoint = self.nodes.checkpoint();
+        let result = self.copy_subtree(id, deep);
+        if result.is_err() {
+            self.nodes.rollback(checkpoint);
+        }
+        result
+    }
+
+    fn copy_subtree(&mut self, id: NodeId, deep: bool) -> Result<NodeId, HRESULT> {
+        let src = self.nodes.get(id).ok_or(E_FAIL)?.clone();
+        let copy = self.alloc_node(src.kind, src.name, src.value, src.namespace_uri)?;
         for aid in src.attrs {
-            if let Some(a_copy) = self.clone_node(aid, true) {
-                self.nodes[a_copy].parent = Some(copy);
-                self.nodes[copy].attrs.push(a_copy);
-            }
+            let a_copy = self.copy_subtree(aid, true)?;
+            self.nodes[a_copy].parent = Some(copy);
+            self.nodes[copy].attrs.push(a_copy);
         }
         if deep {
             for cid in src.children {
-                if let Some(c_copy) = self.clone_node(cid, true) {
-                    self.nodes[c_copy].parent = Some(copy);
-                    self.nodes[copy].children.push(c_copy);
-                }
+                let c_copy = self.copy_subtree(cid, true)?;
+                self.nodes[c_copy].parent = Some(copy);
+                self.nodes[copy].children.push(c_copy);
             }
         }
-        Some(copy)
+        Ok(copy)
     }
 
-    pub fn set_attribute(&mut self, elem_id: NodeId, name: &str, value: &str) -> Option<NodeId> {
-        if self.nodes.get(elem_id)?.kind != NODE_ELEMENT {
-            return None;
+    pub fn set_attribute(&mut self, elem_id: NodeId, name: &str, value: &str) -> Result<NodeId, HRESULT> {
+        if self.nodes.get(elem_id).ok_or(E_FAIL)?.kind != NODE_ELEMENT {
+            return Err(E_FAIL);
         }
         let existing = self.nodes[elem_id]
             .attrs
@@ -300,17 +464,17 @@ impl XmlDocument {
             .find(|&aid| self.nodes[aid].name == name);
         if let Some(aid) = existing {
             self.nodes[aid].value = value.to_string();
-            return Some(aid);
+            return Ok(aid);
         }
         let aid = self.alloc_node(
             NODE_ATTRIBUTE,
             name.to_string(),
             value.to_string(),
             String::new(),
-        );
+        )?;
         self.nodes[aid].parent = Some(elem_id);
         self.nodes[elem_id].attrs.push(aid);
-        Some(aid)
+        Ok(aid)
     }
 
     pub fn set_attribute_node(&mut self, elem_id: NodeId, attr_id: NodeId) -> Option<Option<NodeId>> {
@@ -318,6 +482,13 @@ impl XmlDocument {
             || self.nodes.get(attr_id)?.kind != NODE_ATTRIBUTE
         {
             return None;
+        }
+        let mut ancestor = Some(elem_id);
+        while let Some(id) = ancestor {
+            if id == attr_id {
+                return None;
+            }
+            ancestor = self.nodes[id].parent;
         }
         let name = self.nodes[attr_id].name.clone();
         self.detach(attr_id);
@@ -406,33 +577,32 @@ impl XmlDocument {
         }
     }
 
-    pub fn set_text_content(&mut self, id: NodeId, text: &str) -> bool {
+    pub fn set_text_content(&mut self, id: NodeId, text: &str) -> Result<(), HRESULT> {
         let Some(kind) = self.nodes.get(id).map(|n| n.kind) else {
-            return false;
+            return Err(E_FAIL);
         };
         match kind {
             NODE_TEXT | NODE_CDATA_SECTION | NODE_ATTRIBUTE | NODE_COMMENT
             | NODE_PROCESSING_INSTRUCTION => {
                 self.nodes[id].value = text.to_string();
-                true
+                Ok(())
             }
             NODE_ELEMENT | NODE_DOCUMENT_FRAGMENT => {
+                let replacement = if text.is_empty() {
+                    None
+                } else {
+                    Some(self.alloc_node(NODE_TEXT, "#text".to_string(), text.to_string(), String::new())?)
+                };
                 let old_children = std::mem::take(&mut self.nodes[id].children);
                 for cid in old_children {
                     self.nodes[cid].parent = None;
                 }
-                if !text.is_empty() {
-                    let tid = self.alloc_node(
-                        NODE_TEXT,
-                        "#text".to_string(),
-                        text.to_string(),
-                        String::new(),
-                    );
+                if let Some(tid) = replacement {
                     self.append_child(id, tid);
                 }
-                true
+                Ok(())
             }
-            _ => false,
+            _ => Err(E_FAIL),
         }
     }
 
@@ -584,33 +754,37 @@ impl XmlDocument {
     }
 
     /// Replace document contents by parsing `xml_str`. Returns `true` on well-formed XML.
-    pub fn load_xml(&mut self, xml_str: &str) -> bool {
-        let saved_async = self.async_mode;
-        let saved_val = self.validate_on_parse;
-        let saved_ext = self.resolve_externals;
-        let saved_ws = self.preserve_whitespace;
-        let saved_props = self.properties.clone();
-        let saved_ns = self.selection_namespaces.clone();
+    pub fn load_xml(&mut self, xml_str: &str) -> Result<bool, HRESULT> {
+        let next_epoch = self.doc_epoch.checked_add(1).ok_or(E_FAIL)?;
 
-        let mut fresh = XmlDocument::new();
-        fresh.async_mode = saved_async;
-        fresh.validate_on_parse = saved_val;
-        fresh.resolve_externals = saved_ext;
-        fresh.preserve_whitespace = saved_ws;
-        fresh.properties = saved_props;
-        fresh.selection_namespaces = saved_ns;
+        let mut fresh = XmlDocument::new()?;
+        fresh.doc_epoch = next_epoch;
+        fresh.dom_flags = self.dom_flags;
+        fresh.async_mode = self.async_mode;
+        fresh.validate_on_parse = self.validate_on_parse;
+        fresh.resolve_externals = self.resolve_externals;
+        fresh.preserve_whitespace = self.preserve_whitespace;
 
-        let mut parser = XmlParser::new(xml_str, &mut fresh);
+        let mut parser = XmlParser::new(xml_str, &mut fresh)?;
         match parser.parse_document() {
             Ok(()) => {
+                if self.rowset.is_some() && fresh.nodes.len() > 250 {
+                    return Err(E_NOTIMPL);
+                }
+                fresh.rowset = self.rowset.take();
+                fresh.properties = std::mem::take(&mut self.properties);
+                fresh.selection_namespaces = std::mem::take(&mut self.selection_namespaces);
                 *self = fresh;
-                true
+                Ok(true)
             }
+            Err(err) if err.error_code == E_OUTOFMEMORY => Err(E_OUTOFMEMORY),
             Err(err) => {
+                self.doc_epoch = next_epoch;
+                self.handles.invalidate_on_reload();
                 self.nodes.truncate(1);
                 self.nodes[0].children.clear();
                 self.parse_error = err;
-                false
+                Ok(false)
             }
         }
     }
@@ -679,23 +853,27 @@ pub fn decode_xml_bytes(raw: &[u8]) -> String {
 
 struct XmlParser<'a> {
     src: &'a str,
-    chars: Vec<(usize, char)>,
+    chars: Arena<(usize, char)>,
     pos: usize,
     doc: &'a mut XmlDocument,
     ns_stack: Vec<HashMap<String, String>>,
 }
 
 impl<'a> XmlParser<'a> {
-    fn new(src: &'a str, doc: &'a mut XmlDocument) -> Self {
+    fn new(src: &'a str, doc: &'a mut XmlDocument) -> Result<Self, HRESULT> {
+        let mut chars = Arena::new(src.chars().count())?;
+        for entry in src.char_indices() {
+            chars.push(entry)?;
+        }
         let mut base_ns = HashMap::new();
         base_ns.insert("xml".to_string(), "http://www.w3.org/XML/1998/namespace".to_string());
-        Self {
+        Ok(Self {
             src,
-            chars: src.char_indices().collect(),
+            chars,
             pos: 0,
             doc,
             ns_stack: vec![base_ns],
-        }
+        })
     }
 
     fn eof(&self) -> bool {
@@ -899,7 +1077,7 @@ impl<'a> XmlParser<'a> {
         self.advance(2);
         Ok(self
             .doc
-            .alloc_node(NODE_PROCESSING_INSTRUCTION, target, data, String::new()))
+            .alloc_node(NODE_PROCESSING_INSTRUCTION, target, data, String::new())?)
     }
 
     fn parse_comment(&mut self) -> Result<NodeId, ParseErrorInfo> {
@@ -915,7 +1093,7 @@ impl<'a> XmlParser<'a> {
         self.advance(3);
         Ok(self
             .doc
-            .alloc_node(NODE_COMMENT, "#comment".to_string(), text, String::new()))
+            .alloc_node(NODE_COMMENT, "#comment".to_string(), text, String::new())?)
     }
 
     fn parse_cdata(&mut self) -> Result<NodeId, ParseErrorInfo> {
@@ -934,7 +1112,7 @@ impl<'a> XmlParser<'a> {
             "#cdata-section".to_string(),
             text,
             String::new(),
-        ))
+        )?)
     }
 
     fn parse_doctype(&mut self) -> Result<NodeId, ParseErrorInfo> {
@@ -962,7 +1140,7 @@ impl<'a> XmlParser<'a> {
         }
         Ok(self
             .doc
-            .alloc_node(NODE_DOCUMENT_TYPE, name, String::new(), String::new()))
+            .alloc_node(NODE_DOCUMENT_TYPE, name, String::new(), String::new())?)
     }
 
     fn parse_element(&mut self) -> Result<NodeId, ParseErrorInfo> {
@@ -1041,7 +1219,7 @@ impl<'a> XmlParser<'a> {
         };
         let elem_id = self
             .doc
-            .alloc_node(NODE_ELEMENT, tag_name.clone(), String::new(), elem_ns);
+            .alloc_node(NODE_ELEMENT, tag_name.clone(), String::new(), elem_ns)?;
 
         for (aname, aval) in raw_attrs {
             let attr_ns = if aname == "xmlns" || aname.starts_with("xmlns:") {
@@ -1051,7 +1229,7 @@ impl<'a> XmlParser<'a> {
             } else {
                 String::new()
             };
-            let aid = self.doc.alloc_node(NODE_ATTRIBUTE, aname, aval, attr_ns);
+            let aid = self.doc.alloc_node(NODE_ATTRIBUTE, aname, aval, attr_ns)?;
             self.doc.nodes[aid].parent = Some(elem_id);
             self.doc.nodes[elem_id].attrs.push(aid);
         }
@@ -1107,7 +1285,7 @@ impl<'a> XmlParser<'a> {
                             "#text".to_string(),
                             decoded,
                             String::new(),
-                        );
+                        )?;
                         self.doc.append_child(elem_id, tid);
                     }
                 }
@@ -1659,4 +1837,210 @@ fn split_op<'a>(s: &'a str, op: &str) -> Option<(&'a str, &'a str)> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::budget::{set_limit, used};
+    use super::super::{
+        create_dom_document_from_xml, doc_get_doc_element, doc_import_node, DomNodeInner,
+    };
+    use super::*;
+    use crate::com::{com_call_release, ComObj};
+    use crate::types::S_OK;
+    use std::ffi::c_void;
+    use std::mem::size_of;
+    use std::ptr::null_mut;
+
+    struct LimitGuard;
+
+    impl Drop for LimitGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = set_limit(0);
+            }
+        }
+    }
+
+    #[test]
+    fn failed_clone_rolls_back_growth_and_preserves_spare_capacity() {
+        let _guard = LimitGuard;
+        let node_bytes = size_of::<XmlNode>() as i32;
+        unsafe {
+            assert_eq!(set_limit(0), S_OK);
+            assert_eq!(used(), 0);
+
+            // 1. Failed clone hitting OOM after using spare slot preserves len, cap, and budget.
+            assert_eq!(set_limit(4 * node_bytes), S_OK);
+            let mut doc = XmlDocument::new().unwrap();
+            let root = doc
+                .alloc_node(NODE_ELEMENT, "root".into(), String::new(), String::new())
+                .unwrap();
+            let child = doc
+                .alloc_node(NODE_ELEMENT, "child".into(), String::new(), String::new())
+                .unwrap();
+            doc.append_child(0, root);
+            doc.append_child(root, child);
+            assert_eq!(doc.nodes.len(), 3);
+            assert_eq!(doc.nodes.capacity(), 4);
+            assert_eq!(used(), 4 * node_bytes);
+
+            assert_eq!(doc.clone_node(root, true), Err(E_OUTOFMEMORY));
+            assert_eq!(doc.nodes.len(), 3);
+            assert_eq!(doc.nodes.capacity(), 4);
+            assert_eq!(used(), 4 * node_bytes);
+            drop(doc);
+            assert_eq!(used(), 0);
+
+            // 2. Clone that grows capacity (2 -> 4) then fails mid-subtree refunds exact growth.
+            assert_eq!(set_limit(8 * node_bytes), S_OK);
+            let mut doc = XmlDocument::new().unwrap();
+            let root = doc
+                .alloc_node(NODE_ELEMENT, "root".into(), String::new(), String::new())
+                .unwrap();
+            doc.append_child(0, root);
+            doc.nodes[root].children.push(999); // forces E_FAIL after cloning root grows 2 -> 4
+            assert_eq!(doc.nodes.len(), 2);
+            assert_eq!(doc.nodes.capacity(), 2);
+            assert_eq!(used(), 2 * node_bytes);
+
+            assert_eq!(doc.clone_node(root, true), Err(E_FAIL));
+            assert_eq!(doc.nodes.len(), 2);
+            assert_eq!(doc.nodes.capacity(), 2);
+            assert_eq!(used(), 2 * node_bytes);
+            drop(doc);
+            assert_eq!(used(), 0);
+        }
+    }
+
+    #[test]
+    fn failed_import_truncates_and_refunds_attempted_growth() {
+        let _guard = LimitGuard;
+        let node_bytes = size_of::<XmlNode>() as i32;
+        let char_bytes = size_of::<(usize, char)>() as i32;
+        unsafe {
+            assert_eq!(set_limit(0), S_OK);
+            assert_eq!(used(), 0);
+
+            // Source document allocated while accounting is disabled stays uncharged.
+            let src_xml = "<r><a/><b/><c/></r>";
+            let src = create_dom_document_from_xml(src_xml);
+            assert!(!src.is_null());
+            assert_eq!(used(), 0);
+
+            let mut src_el: *mut c_void = null_mut();
+            assert_eq!(
+                doc_get_doc_element(src as *mut ComObj<DomNodeInner>, &mut src_el),
+                S_OK
+            );
+            assert!(!src_el.is_null());
+
+            // Limit allows dst(2) + tmp parse peak(1 + 8 + chars) and dst growth 2 -> 4 (12 nodes),
+            // but rejects dst growth 4 -> 8 (16 nodes) during copy_across_docs.
+            let parse_peak = 11 * node_bytes + (src_xml.chars().count() as i32) * char_bytes;
+            let limit = parse_peak.max(12 * node_bytes);
+            assert!(limit < 16 * node_bytes);
+            assert_eq!(set_limit(limit), S_OK);
+
+            let dst = create_dom_document_from_xml("<d/>");
+            assert!(!dst.is_null());
+            assert_eq!(used(), 2 * node_bytes);
+
+            let mut imported: *mut c_void = null_mut();
+            assert_eq!(
+                doc_import_node(
+                    dst as *mut ComObj<DomNodeInner>,
+                    src_el,
+                    -1,
+                    &mut imported,
+                ),
+                E_OUTOFMEMORY
+            );
+            assert!(imported.is_null());
+            assert_eq!(used(), 2 * node_bytes);
+
+            {
+                let d = ComObj::inner(dst as *mut ComObj<DomNodeInner>)
+                    .doc
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                assert_eq!(d.nodes.len(), 2);
+                assert_eq!(d.nodes.capacity(), 2);
+                assert_eq!(d.serialize_node(0), "<d/>");
+            }
+
+            com_call_release(src_el);
+            com_call_release(src);
+            com_call_release(dst);
+            assert_eq!(used(), 0);
+        }
+    }
+
+    #[test]
+    fn failed_parse_refunds_temp_and_truncated_arena_across_limit_toggles() {
+        let _guard = LimitGuard;
+        let node_bytes = size_of::<XmlNode>() as i32;
+        let char_bytes = size_of::<(usize, char)>() as i32;
+        unsafe {
+            assert_eq!(set_limit(0), S_OK);
+            assert_eq!(used(), 0);
+
+            // 1. OOM mid-parse after temporary fresh.nodes grows (1 -> 2 -> 4) refunds all temp
+            //    arenas and leaves the existing document intact.
+            assert_eq!(set_limit(64 * node_bytes), S_OK);
+            let mut doc = XmlDocument::new().unwrap();
+            assert_eq!(doc.load_xml("<ok><a/></ok>"), Ok(true));
+            assert_eq!(doc.nodes.len(), 3);
+            assert_eq!(doc.nodes.capacity(), 4);
+            assert_eq!(used(), 4 * node_bytes);
+
+            let big_xml = "<big><a/><b/><c/><d/></big>";
+            let oom_limit = 8 * node_bytes + (big_xml.chars().count() as i32) * char_bytes;
+            assert_eq!(set_limit(oom_limit), S_OK);
+            assert_eq!(doc.load_xml(big_xml), Err(E_OUTOFMEMORY));
+            assert_eq!(used(), 4 * node_bytes);
+            assert_eq!(doc.serialize_node(0), "<ok><a/></ok>");
+
+            // 2. Malformed XML truncates existing doc to root node and refunds released capacity.
+            assert_eq!(set_limit(64 * node_bytes), S_OK);
+            assert_eq!(doc.load_xml("<ok><a/><b/><c/><d/></ok>"), Ok(true));
+            assert_eq!(doc.nodes.len(), 6);
+            assert_eq!(doc.nodes.capacity(), 8);
+            assert_eq!(used(), 8 * node_bytes);
+
+            assert_eq!(doc.load_xml("<bad><unclosed></bad>"), Ok(false));
+            assert_eq!(doc.nodes.len(), 1);
+            assert_eq!(doc.nodes.capacity(), 1);
+            assert_eq!(used(), node_bytes);
+            drop(doc);
+            assert_eq!(used(), 0);
+
+            // 3. Uncharged root + charged growth: malformed reload refunds only charged tail.
+            assert_eq!(set_limit(0), S_OK);
+            let mut doc = XmlDocument::new().unwrap();
+            assert_eq!(used(), 0);
+
+            assert_eq!(set_limit(32 * node_bytes), S_OK);
+            let root = doc
+                .alloc_node(NODE_ELEMENT, "root".into(), String::new(), String::new())
+                .unwrap();
+            assert!(doc.append_child(0, root));
+            for name in ["a", "b"] {
+                let id = doc
+                    .alloc_node(NODE_ELEMENT, name.into(), String::new(), String::new())
+                    .unwrap();
+                assert!(doc.append_child(root, id));
+            }
+            assert_eq!(doc.nodes.len(), 4);
+            assert_eq!(doc.nodes.capacity(), 4);
+            assert_eq!(used(), 3 * node_bytes);
+
+            assert_eq!(doc.load_xml("<bad>"), Ok(false));
+            assert_eq!(doc.nodes.len(), 1);
+            assert_eq!(doc.nodes.capacity(), 1);
+            assert_eq!(used(), 0);
+            drop(doc);
+            assert_eq!(used(), 0);
+        }
+    }
 }

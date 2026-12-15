@@ -5,6 +5,72 @@
 
 use super::*;
 
+// Win11 26100.863 win32kfull!SetWindowSubtreeCoreWindowStatus (0x7b8f0).
+// With the table write-locked, publish the root and its descendants together.
+// The explicit bit guards the root of this operation, not each descendant.
+fn set_subtree_core(t: &Table, root: usize, enabled: bool) {
+    {
+        let mut d = t.map[&root].data();
+        if d.core_member == enabled || (d.core_root && !enabled) {
+            return;
+        }
+        d.core_member = enabled;
+    }
+    let mut children = HashMap::<usize, Vec<usize>>::new();
+    for &child in &t.children {
+        if let Some(w) = t.map.get(&child) {
+            children.entry(w.data().parent).or_default().push(child);
+        }
+    }
+    let mut pending = vec![root];
+    while let Some(parent) = pending.pop() {
+        if let Some(nodes) = children.remove(&parent) {
+            for child in nodes {
+                t.map[&child].data().core_member = enabled;
+                pending.push(child);
+            }
+        }
+    }
+}
+
+// USER32 #2571 jumps to NtUserSetCoreWindow (0x2a53c0). ValidateHWNDND
+// (0x204b10) excludes the desktop and message roots, not ordinary children.
+pub unsafe extern "win64" fn SetCoreWindow(hwnd: HWND, enabled: BOOL) -> BOOL {
+    let h = full_window_handle(hwnd as usize);
+    let t = table().write().unwrap();
+    let Some(w) = t.map.get(&h) else {
+        set_error(e::INVALID_PARAMETER);
+        return FALSE;
+    };
+    {
+        let mut d = w.data();
+        if d.destroying || matches!(h, DESKTOP_HWND | HWND_MESSAGE) {
+            set_error(e::INVALID_PARAMETER);
+            return FALSE;
+        }
+        d.core_root = enabled != FALSE;
+    }
+    set_subtree_core(&t, h, enabled != FALSE);
+    TRUE
+}
+
+// USER32 26100.712 #2572 (0x12c20) reads shared window byte 0xe9 bit 1.
+pub(crate) unsafe extern "win64" fn is_core_window(hwnd: HWND) -> BOOL {
+    let h = full_window_handle(hwnd as usize);
+    if !desktop_handle_allowed(h) || h == DESKTOP_HWND {
+        return FALSE;
+    }
+    with_live_window(h, |w| {
+        let d = w.data();
+        (!d.destroying).then_some(d.core_member as BOOL)
+    })
+    .flatten()
+    .unwrap_or_else(|| {
+        set_error(e::INVALID_WINDOW_HANDLE);
+        FALSE
+    })
+}
+
 fn parent_of(d: &WinData) -> usize {
     if d.message_only {
         HWND_MESSAGE
@@ -79,6 +145,7 @@ fn sync_controls(hwnd: usize, changed_root: bool) {
 }
 
 fn commit(hwnd: usize, parent: usize) -> Result<(usize, RECT), u32> {
+    let _ancestry = AncestryLockScope::enter();
     let mut t = table().write().unwrap();
     // WM_SHOWWINDOW may have destroyed or reparented either window.
     // Serialize both cycle detection and insertion under the table lock.
@@ -94,6 +161,9 @@ fn commit(hwnd: usize, parent: usize) -> Result<(usize, RECT), u32> {
         };
         (old, d.rect)
     };
+    if old != parent {
+        mark_ancestry_dirty();
+    }
     t.children.retain(|&h| h != hwnd);
     t.zorder.retain(|&h| h != hwnd);
     if parent == DESKTOP_HWND {
@@ -101,6 +171,11 @@ fn commit(hwnd: usize, parent: usize) -> Result<(usize, RECT), u32> {
     } else if parent != HWND_MESSAGE {
         t.children.push(hwnd);
     }
+    projection516::sync_order(&t.zorder);
+    // Unlike creation, xxxSetParent (0x7acc5) tests the new parent's
+    // explicit flag (+0x178 bit 12), not its inherited shared flag.
+    let core = t.map.get(&parent).is_some_and(|p| p.data().core_root);
+    set_subtree_core(&t, hwnd, core);
     Ok((old, rect))
 }
 

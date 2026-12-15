@@ -20,8 +20,8 @@ ordinal. The priority row is a subset of the first two rows.
 
 | Original gap set | Provider or forward (route) | Wine stub exception | Feature-gated (`wine-extensions`) | Still absent |
 |---|---:|---:|---:|---:|
-| 11,213 public names | 9,950 | 1,248 | 15 | 0 |
-| 827 anonymous slots | 619 | 208 | 0 | 0 |
+| 11,213 public names | 10,333 | 865 | 15 | 0 |
+| 827 anonymous slots | 727 | 100 | 0 | 0 |
 | 263 priority nonstub ordinals (subset of above) | 263 | 0 | 0 | 0 |
 
 Across all 71,805 public names, 15 do not resolve by default. No slot is vacant among
@@ -31,7 +31,7 @@ Across all 71,805 public names, 15 do not resolve by default. No slot is vacant 
 
 **A route establishes linkage only.** A provider may accept a subset of requests or
 report an absent service. Of the 7,935 Wine stub declarations in the original gap set,
-6,479 route to providers or forwards. The remaining 1,456 invoke
+6,970 route to providers or forwards. The remaining 965 invoke
 [the exception handler](../crates/win32-rt/src/wine_unavailable.rs).
 Each thunk records a failing hit and raises noncontinuable `EXCEPTION_WINE_STUB`
 (`0x80000100`). An illegal continuation raises `STATUS_NONCONTINUABLE_EXCEPTION`
@@ -44,8 +44,9 @@ names. The feature supplies neither a Wine server nor a host descriptor bridge.
 
 ### Replacing exception paths
 
-Of the 4,554 previously exception-backed keys, 3,098 across 118 DLLs now reach a
-provider. They include 2,738 public names and 360 anonymous ordinals.
+Of the 4,554 previously exception-backed keys, 3,589 across 122 DLLs now reach a
+provider. They include 3,121 public names and 468 anonymous ordinals.
+The catalog classifies 3,320 as `partial` and 269 as `real`.
 Multiple DLL versions can share one implementation. Check the
 [provider limits](../crates/win32-rt/src/provider_limits.tsv) for restrictions.
 
@@ -83,9 +84,103 @@ An ordinary provider must have an established Win64 signature and positive
 behavior tests before it replaces an exception. Event Log archive metadata,
 for example, still requires a compatible localized archive writer.
 
+### Follow-up to `56df7b0b5`
+
+This follow-up replaces 491 more exceptions across 42 DLLs, including 108
+anonymous ordinals. Of those, 490 have restricted implementations.
+`WizardFree` releases non-null local allocations.
+
+| Guest | What it checks |
+|---|---|
+| `zero_delegate316` | Touch and pen frames keep their identity through delegation, callback delivery and redispatch. Attaching input queues invalidates delegation. |
+| `zero_feature323`, `zero_dial319`, `zero_rotation324`, `zero_interaction333` | Synthetic HID reports drive contact limits and dial rotation. The guest can choose wheel or hotkey zoom. No physical haptics are involved. |
+| `zero_share286`, `zero_shared296`, `zero_bind309` | Shared triggers and visuals follow channel ownership. A surface can bind one live guest FlipEx buffer. |
+| `zero_desktop325`, `zero_wait325` | A guest tray owns a Progman window and runs its message loop. Shell file-open waits use current-process shared sections and auto-reset events. |
+| `zero_transports326`, `zero_attachments307` | Disconnected IMAP and NNTP objects retain callbacks. Attachment saves require a new local guest file. |
+| `zero_send339`, `zero_address351`, `zero_omi196` | Basic MAPI selects and delivers to live local session identities. Extended MAPI forwards calls by ordinal or exact name to a guest AMD64 provider. |
+| `zero_processor347` | Direct, synchronous source streams deliver LPCM bytes to a processor stream. Paused, stopped and ended streams reject requests. |
+| `zero_dx_bitmap344`, `win32u_clients` | DX bitmap drawing uses a live shared primary and a paired drawing interval. Classic metafile slots expose their type, generation and owner. |
+| `zero_query358`, `zero_core359` | Activation queries read live cookies and foreground state. CoreWindow flags follow creation and reparenting independently of window ownership. |
+| `zero_zones356` | WinINet drops its URLMON managers and reloads cookie policy without losing guest privacy preferences. |
+| `zero_ntuser`, `user32_dde` | DDE server instances share a monitor mask. Guest `MF_ERRORS` monitors receive a private copy of the error record through a callback-scoped `HDDEDATA`. |
+| `zero_init369` | The CLR shim writes the optional initialization flag before calling the registered version-lock callback. |
+| `zero_eudc369` | A legacy console uses its guest CP932 registry ranges, paired text cells and live VDM registration to draw custom glyphs. |
+| `zero_dupl384` | The first desktop frame reaches a shared D3D11 texture through a keyed mutex. Continuous updates are unsupported. |
+| `zero_scn389`, `zero_drive391` | A shell subscriber consumes shared notification packets. Drive dialogs follow the identity of the selected guest mapping. |
+| `zero_cpl390`, `zero_input397` | A guest process or applet runs the selected Control Panel action. |
+| `zero_purge399`, `zero_activate402`, `zero_trace403` | Held audio endpoint interfaces survive cache purges. Guest DLL activation and debugger output exercise the private MMDevAPI ordinals. |
+| `zero_band401`, `zero_filter410` | A window cannot change bands if a callback revokes permission. New threads inherit the process window filter setting. |
+| `zero_find407`, `zero_msg408`, `zero_send405` | The shell invokes a registered search provider. Windows retain per-message capabilities and receive live touch and gesture packets. |
+| `zero_natural410` | Five fresh processes exercise System32 handler selection, cached misses and default window dispatch. |
+| `zero_ccd410` | Private display paths and state tokens reflect guest monitors. Validation rejects stale tokens, unsupported timings and cloned paths. |
+| `zero_sprite410` | Desktop capture reads color-keyed pixels from a published sprite. Destroying the sprite leaves its memory DC usable. |
+| `zero_dest411` | Clearing custom Jump Lists handles known categories and preserves malformed or locked files. |
+| `zero_placeholder415` | A local, fully hydrated placeholder opens as a read-only random-access stream. Independent cursors share the same backing file. |
+| `zero_cookie420` | The per-process GDI cookie decodes live region attributes. GDI consumes edits only when the dirty flags permit them. |
+| `zero_flick422` | Desktop capture shows the requested flick glyph and its replacement until the visual expires. |
+| `zero_story424`, `zero_trigger283`, `zero_tab564`, `zero_theme563` | Storyboard 93 needs a live tab-switch target at final End. An empty storyboard cancels. A targeted clock finishes immediately at zero duration or runs for the duration in the active guest theme. DirectComposition observes the resulting trigger time. |
+| `zero_capture426` | Only the delegate for a live window can claim its injected contact. The owner receives a capture change if it already took input for that DOWN frame. |
+| `zero_sta428` | A classic STA invokes a nonthrowing guest RPC stub. Message filters can reject or retry through a guest private channel. The runtime cannot catch guest SEH faults at this boundary. |
+| `zero_help434`, `zero_drag438`, `zero_pack439` | Guest dialog hooks drive mapped help and package selection. Drag callbacks cannot replace the destination allocation. |
+| `zero_assoc450`, `zero_reset450` | Guest browser settings change through an association dialog or supported entries in a local `iereset.inf`. |
+| `zero_ptp434`, `zero_container453` | Live listeners receive precision touchpad input. Replacing the registration revokes earlier frames. |
+| `zero_idle439`, `zero_lang447`, `zero_client469`, `zero_imm463` | TSF idle notifications follow the active manager. Guest layout and session settings control language icons, remote keyboard defaults and IME access. |
+| `zero_nsc440`, `zero_playlist440`, `zero_cache440` | A registered COM handler receives NSC requests. The playlist manager reads WinINet snapshots. A local block map persists byte-cache segments across reopen. |
+| `zero_verifier457` | A loaded guest verifier receives COM state mismatches. The snapshot tracks apartment and service context identities. |
+| `zero_fault460`, `zero_recovery466`, `zero_prompt450`, `zero_upsell450` | Local PCHealth queues retain private fault snapshots. WER dispatches recovery callbacks and processes guest dialog choices without external submission. |
+| `zero_xfer458`, `zero_stats460` | Compatible memory DCs track transfer preparation. The historical pool-tagging query counts live guest GDI objects. |
+| `zero_effect463`, `zero_ink461` | The Windows 10 ordinal creates a shared visual. Ink work signals the connection event of a live application channel. |
+| `zero_flip472` | A monitored fence controls when a consumer can reopen the shared buffer and read its pixels. Return tokens resolve buffer IDs when the fence fires. The Windows 11 frame-rate query counts applied binding changes. The producer uses the Windows 10 eight-argument ABI. |
+| `zero_catalog469`, `zero_agg477` | COM resolves guest registry and built-in WinRT entries. Aggregated identities delegate to a local handler and enforce apartment affinity. |
+| `zero_sassoc469` | Local zone rules, token identity and backed library folders govern guest shell and storage decisions. |
+| `zero_factory485` | CredUI factories, empty string enumerators and explicit server locks each keep the DLL in use. |
+| `zero_ext485`, `zero_surrogate500` | A dedicated STA hosts COM factories and dispatches accelerators to registered objects. The guest exercises local NDR32 calls, message-filter retries and caller identity during server dispatch. |
+| `zero_children485`, `zero_dispmgr496` | Display enumeration and polling use the guest adapter. Named display-manager handles retain their identity and grants until the last close. They do not acquire display targets. |
+| `zero_boost489`, `zero_cit505` | Shell foreground boosts update the shared process ID. The class-1 input syscall and USER32 ordinal 2597 publish coalesced input ticks for a live foreground process. |
+| `zero_color489` | Desktop captures show the combined persistent and temporary magnification color transforms. |
+| `zero_profile498` | Reads of local `desktop.ini` files populate an Explorer-mode cache. Replacing a source file or revoking the guest COM manager during allocation prevents publication. |
+| `zero_calendar507` | Gregorian era names match `GetCalendarInfoW`. Calendar pointers and the string pool share the NTDLL locale mapping. An unrelated mapping at the same address invalidates cached pointers. |
+| `zero_named511` | Named locale records follow the guest's default locale and honor user overrides. |
+| `zero_ctrl513` | STA waits and retries share one call controller. Its filter flag clears when a callback returns. |
+| `zero_parse514`, `zero_target515`, `zero_meta516` | Sechost parses caller-supplied names and converts target metadata and attributes. Credential records must have an empty secret blob. |
+| `zero_projection516`, `zero_sysmenu521` | Read-only desktop records track window ownership, enabled popups and system menu changes. Destroyed slots stay retired. |
+| `zero_class573`, `zero_unload574`, `zero_cleanup580` | Ordinary windows share a live class record. Module unload refuses classes with windows. The Windows 11 build 22000 cleanup path retires task-zero accelerator tables only when there are no other live USER objects or timers. |
+| `zero_best573`, `zero_find574`, `zero_map575` | A guest WBEM service supplies a single event without payload properties. TDH selects it by opcode and version. Two numeric WMI maps use the same qualifiers as the COM classes. |
+| `zero_zap573` | CLR 2 Zapper handles query the active native-image index under the default guest cache. The read-only search checks sharing on the index file and counts indexed matches even when the manifest is absent. |
+| `zero_passive582` | An unnamed image section supplies a threadless process with a private PEB and image snapshot. The guest checks handle rights, process identity, waits and termination. No guest code runs in the child. |
+| `zero_minuser585`, `zero_wait152`, `wndops` | Queue owners create and retire base windows. A borrowed input event stays protected until release. The guest checks wake masks, queue attachment and event reset behavior. |
+| `zero_worker593` | A CLR 2 worker holds the caller's lifetime lock and queries the default native-image index. Compilation and printing matching entries remain unsupported. |
+| `zero_nexus597` | WinINet reads discovery metadata from a fresh guest cache file, honors short buffers and updates the guest registry. It never starts a network request. |
+| `zero_factory598`, `zero_wizard604`, `zero_notice603` | A caller-owned COM cache retains live interfaces. The guest releases a local allocation and dismisses the Win7 data-protection warning through a dialog hook. |
+| `zero_axl608` | The CLR 2 builder returns exact unsigned UTF-16 XML bytes on the process heap for a simple certificate subject and an empty assembly identity. |
+| `zero_tbs611` | The guest reads public digests of 1 to 4,096 bytes from its registry as bytes and padded Base64. No host TPM or device identity is involved. |
+| `zero_profile614`, `zero_reconnect614`, `zero_threaded615` | MPR displays profile warnings and reconnect status. The guest checks ready and failure events, cross-thread cancellation and closure, and queued updates after the caller frees and reuses a text buffer. |
+| `zero_broadcast615` | MPR sends drive changes synchronously to top-level windows on the current desktop with a matching logon ID. Each recipient gets its own volume record. |
+| `zero_trace522` | A guest ETW session enables COM tracing and observes reinitialization records. |
+| `zero_seq523`, `zero_pmp530`, `zero_platform533` | In-process streams deliver samples against pending requests. A clear-content host holds its server lock until shutdown. The platform record exposes the live completion port. |
+| `zero_csr536`, `zero_sync538` | Local BaseSrv messages update shutdown settings and invalidate NLS data. Composition waits require one or two successful publications. |
+| `zero_library539`, `zero_shellclip540` | Library invalidation clears cached access denials. Cursor motion respects app clipping, shell regions and relative rotation. |
+| `zero_material544`, `zero_wall549` | Material lookups preserve object identity and restrict access. Wallpaper survives compositor disconnect until replacement or clear. |
+| `zero_account543`, `zero_target550`, `zero_call553` | Account lookup uses guest SIDs. SSPICLI converts caller-supplied target metadata and keeps call flags and address bytes on the guest thread across fiber switches. |
+| `zero_engine558` | The CLR 2 workstation singleton supplies separate fiber records, exit callbacks, private waitables and non-executable memory. A new mutex owner observes abandonment when the previous owner exits. |
+| `zero_clrmore`, `zero_shadow562` | Fusion caches the application directory after successful copyout. Shadow cleanup checks the parent hash and file identities on a fixed guest mount. Locked entries remain pending. It never follows the codebase URL. |
+| `zero_ex2568` | SSPICLI copies contiguous Unicode EX2 metadata into an independent local allocation. The guest validates and marshals the copy, checks the optional byte count and releases it. Packed credentials and protected identities are unsupported. |
+| `win32u_kmt` | Scanline queries and vblank waits share the headless display's refresh clock. The software raster does not measure physical scanout. |
+| `zero_bind623`, `zero_heap646`, `zero_engine558` | The shim selects a runtime before looking up optional exports. The guest executes translated x64 code from the shared CLR heap, exhausts its mapping slots and retries a move. The host pages stay non-executable. |
+| `zero_response622`, `zero_submit627` | WER sends requests to a live guest HTTP queue, handles cancellation and writes response bytes at the current file position. The Sysprep case checks the report mutex, one-shot callback and disabled result. |
+| `zero_ras629` | A disconnected RAS transport retains and releases callbacks, reports errors and populates a guest ComboBox. It cannot dial. |
+| `zero_mixed635`, `zero_exempt636`, `zero_shellclip540` | Guest ETW sessions receive mixed-DPI events. Guest Developer Mode controls UI exemptions. USER32 ordinal 2637 updates shell cursor clipping. |
+| `zero_autodial638` | A guest classic ETW session receives filtered WinINet callback entry and exit records without dialing. |
+| `aux_vss`, `zero_jet642` | A live initialized VSS writer enables filtered entry and exit records for 18 Jet hooks. The four completion hooks preserve the caller's result. The hooks do not create snapshots. |
+| `zero_fx65`, `zero_effect647` | Serialized external GaussianBlur graphs retain their interface revision through compilation. Windows 10 build 14393 uses 11 compiled slots and requires hard borders. Build 17763 uses 12 slots. Graphs requiring FXC remain unsupported. |
+| `zero_xml661`, `zero_rowset662`, `zero_budget663` | MSXML3 checks document ownership, local rowset access and parser memory limits. |
+| `zero_sink668`, `zero_capture668`, `zero_delivery677` | The guest updates input transforms and consumes pointer captures and channel records through the compositor connection. |
+| `zero_cursor672`, `zero_software674`, `zero_vblank675` | Desktop duplication delivers cursor metadata or composites cursor pixels. Refresh events follow the local display clock. |
+| `zero_stereo682`, `zero_manager682` | The guest reads the stereo preference and change stamp, then checks display manager and port access. Hardware stereo and broker connections remain unsupported. |
+
 ### Follow-up to `ad71abfe4`
 
-`ad71abfe4` had 3,811 exceptions. The local follow-up replaces 2,355 of
+`ad71abfe4` had 3,811 exceptions. Commit `56df7b0b5` replaced 2,355 of
 those routes across 112 DLLs, including 315 anonymous ordinals. The catalog
 classifies 2,318 replacements as `partial` and 37 as `real`.
 The [Win64 guests](../crates/port-loader/tests/os_guests/wine/ordinal_pass/providers)
@@ -109,7 +204,7 @@ exercise the supported cases and check rejection paths. Examples:
 
 #### Local verification on 14 December 2026
 
-All 1,401 guest groups and 25 compiler-generated ABI guests passed in live JIT,
+At `56df7b0b5`, all 1,401 guest groups and 25 compiler-generated ABI guests passed in live JIT,
 prewarmed AOT and interpreter modes. The runner and corpus hashes stayed fixed
 throughout the full guest sweep. A separate test checked the exception payloads
 for all 1,456 outstanding declarations. Passing that test means the expected

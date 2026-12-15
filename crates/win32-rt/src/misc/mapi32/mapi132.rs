@@ -23,11 +23,10 @@
 //!   top-level `VB_Message`/`VB_Recip` structs), `EncodeID`/`FDecodeID`
 //!   EntryID string codec, and MAPI error codes (RVAs `0x36fb0..0x38aaa`).
 //!
-//! Note on unsupported `BMAPI*` exports intentionally left unresolved:
-//! - `BMAPISendMail` (220), `BMAPIAddress` (225), `BMAPIGetAddress` (226), and
-//!   `BMAPIDetails` (227) wrap `MAPISendMail`, `MAPIAddress`, and `MAPIDetails`,
-//!   which require external mail transport or interactive UI dialogs and return
-//!   `MAPI_E_NOT_SUPPORTED` in `mapi32.rs`.
+//! `address351` selects live local session identities for `send339`.
+
+pub(crate) mod address351;
+pub(crate) mod send339;
 
 use super::unk98::{CchOfEncoding, EncodeID, FDecodeID};
 use super::validation::{readable, string_bytes, writable};
@@ -405,7 +404,7 @@ fn insert_read_handle(buf: OwnedMapiBuffer, bytes: usize) -> Result<u32, ULONG> 
     let mut id = table.next_id;
     let mut attempts = 0usize;
     while id == 0 || table.entries.contains_key(&id) {
-        id = id.wrapping_add(1);
+        id = id.wrapping_add(1) & 0x7fff_ffff;
         attempts += 1;
         if attempts > MAX_READ_HANDLES + 2 {
             return Err(MAPI_E_INSUFFICIENT_MEMORY);
@@ -414,7 +413,8 @@ fn insert_read_handle(buf: OwnedMapiBuffer, bytes: usize) -> Result<u32, ULONG> 
     if table.entries.try_reserve(1).is_err() {
         return Err(MAPI_E_INSUFFICIENT_MEMORY);
     }
-    table.next_id = id.wrapping_add(1);
+    // The high half belongs to the address picker, even after rollover.
+    table.next_id = id.wrapping_add(1) & 0x7fff_ffff;
     if table.next_id == 0 {
         table.next_id = 1;
     }

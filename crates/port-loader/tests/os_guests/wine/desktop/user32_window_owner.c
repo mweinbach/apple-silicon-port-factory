@@ -80,7 +80,7 @@ int main(void) {
     tracked = c;
     pSetActiveWindow(c);
     CHECK(observed == c && activepopup(shell) == c && activepopup(a) == c);
-    CHECK(pGetWindow(shell, GW_ENABLEDPOPUP) == b && pGetWindow(a, GW_ENABLEDPOPUP) == c);
+    CHECK(pGetWindow(shell, GW_ENABLEDPOPUP) == c && pGetWindow(a, GW_ENABLEDPOPUP) == c);
     CHECK(!pSetWindowLongPtrW(a, GWLP_HWNDPARENT, (LONG_PTR)c));
     CHECK(GetLastError() == ERROR_INVALID_PARAMETER && pGetParent(a) == shell);
     pSetActiveWindow(b);

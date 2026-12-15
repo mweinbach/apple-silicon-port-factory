@@ -90,9 +90,14 @@ impl Section {
             return Err(last_status());
         }
         let base = addr as usize;
+        let Some(generation) = memory::allocation_generation(base) else {
+            file::UnmapViewOfFile(addr);
+            return Err(STATUS_UNSUCCESSFUL);
+        };
         Ok(View {
             base,
             size: size.next_multiple_of(4096),
+            generation,
             identity: file::mapped_file_identity_at(base),
         })
     }
@@ -146,12 +151,18 @@ impl Drop for Handle {
 pub(super) struct View {
     pub base: usize,
     pub size: usize,
+    pub(super) generation: u64,
     identity: Option<(u64, u64)>,
 }
 
 impl View {
+    pub(super) fn generated(self) -> bool {
+        self.identity.is_none() && file::mapped_file_path_at(self.base) == Some(None)
+    }
+
     pub(super) fn live(self) -> bool {
-        file::mapped_file_path_at(self.base).is_some()
+        memory::allocation_generation(self.base) == Some(self.generation)
+            && file::mapped_file_path_at(self.base).is_some()
             && file::mapped_file_identity_at(self.base) == self.identity
             && memory::inaccessible(self.base, 32, false).is_none()
     }

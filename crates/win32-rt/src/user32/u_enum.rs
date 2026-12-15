@@ -119,21 +119,7 @@ pub(crate) unsafe extern "win64" fn internal_get_window(hwnd: HWND, cmd: u32) ->
     let result = match cmd {
         GW_CHILD => window::children_of(h).first().copied(),
         GW_OWNER => window::get(h).map(|w| w.data().owner).filter(|&o| o != 0),
-        GW_ENABLEDPOPUP => {
-            let is_top = window::get(h).is_some_and(|w| {
-                let d = w.data();
-                !is_layout_child(d.parent) && !d.message_only
-            });
-            if !is_top {
-                return null_mut();
-            }
-            window::top_level_windows().into_iter().find(|&candidate| {
-                window::get(candidate).is_some_and(|w| {
-                    let d = w.data();
-                    d.owner == h && d.visible && d.enabled && !d.destroying
-                })
-            })
-        }
+        GW_ENABLEDPOPUP => window::enabled_popup_of(h),
         GW_HWNDFIRST => siblings_of(h).first().copied(),
         GW_HWNDLAST => siblings_of(h).last().copied(),
         GW_HWNDNEXT | GW_HWNDPREV => {

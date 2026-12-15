@@ -40,14 +40,11 @@
 //! - Strictly guest-local: operates only on live `HREPORT` handles, guest
 //!   virtual registry keys (`HKLM`/`HKCU`), guest `%ALLUSERSPROFILE%`, and
 //!   guest virtual filesystem paths.
-//! - Withheld in this module: `WerpSetCallBack` (no guest-local consumer that
-//!   invokes stored report callbacks) and `WerpAddAppCompatData` (unverified
-//!   AppCompat XML schema).
+//! - Report callbacks and AppCompat data are handled by `recovery466` and `werr187`.
 //! - Historical Vista/Win7/Win8 exports absent from Windows 10 RTM (`10240`)
 //!   (`WerpAddSecondaryParameter`, `WerpGetNumSecParams`,
 //!   `WerpGetSecParamByIndex`, `WerpAddTextToReport`), ABI-divergent
-//!   `WerpCreateMachineStore`, failure-only `WerpOpenUserArchive` and
-//!   `WerpOpenUserQueue`, and network/UI/sysprep/service
+//!   `WerpCreateMachineStore`, and network/UI/service
 //!   exports remain withheld.
 //! SPDX-License-Identifier: LGPL-2.1-or-later
 
@@ -580,14 +577,14 @@ unsafe fn reg_query_tier_dword(
     None
 }
 
-unsafe fn is_sysprep_locked() -> bool {
+pub(super) unsafe fn is_sysprep_locked() -> bool {
     let sub_z = to_wide_z(WER_SYSPREP_LOCK);
     let mut hkey: HANDLE = ptr::null_mut();
     if RegOpenKeyExW(
         HKEY_LOCAL_MACHINE,
         sub_z.as_ptr(),
         0,
-        KEY_READ,
+        0x101, // KEY_QUERY_VALUE | KEY_WOW64_64KEY (WerpIsSysprepLocked)
         &mut hkey,
     ) == ERROR_SUCCESS
     {
@@ -1334,10 +1331,13 @@ pub unsafe extern "win64" fn WerpArchiveReport(
     let wer_name: Vec<u16> = "Report.wer".encode_utf16().collect();
     let src_wer_z = units_to_vec_z(&join_path_units(&src_dir, &wer_name));
     let dst_wer_z = units_to_vec_z(&join_path_units(&dst_dir, &wer_name));
-    if CopyFileW(src_wer_z.as_ptr(), dst_wer_z.as_ptr(), TRUE) == FALSE {
-        let err = current_last_error_or(ERROR_FILE_NOT_FOUND);
-        return hresult_from_win32(err);
-    }
+    let owned = match super::MachineReport::create(&dst_dir, || {
+        CopyFileW(src_wer_z.as_ptr(), dst_wer_z.as_ptr(), TRUE) != FALSE
+    }) {
+        Ok(report) => report,
+        Err(0) => return hresult_from_win32(ERROR_FILE_NOT_FOUND),
+        Err(code) => return hresult_from_win32(code),
+    };
     archive_dir_guard.copied_files.push(dst_wer_z);
 
     if archive_setting == 2 {
@@ -1435,6 +1435,11 @@ pub unsafe extern "win64" fn WerpArchiveReport(
     archive_dir_guard.commit();
     archive_key_guard.commit();
     stage_guard.commit();
+    if archive_dir_guard.copied_files.len() == 1 {
+        if let Some(report) = owned {
+            report.publish();
+        }
+    }
     if !pbArchived.is_null() {
         ptr::write_unaligned(pbArchived, TRUE);
     }

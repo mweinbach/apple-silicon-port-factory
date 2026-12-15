@@ -10,10 +10,8 @@
 //! - `IXMLParser` / `IXMLNodeSource` / `IXMLParser2` 31-slot COM vtable
 //! - 48-byte Win64 `XML_NODE_INFO` layout and `IXMLNodeFactory` callbacks
 //!
-//! `GetXMLElement`, `GetXMLElementAttribute`, `InitErrors`, and `UpdateError`
-//! are intentionally excluded because Win11 `mscoree.dll` only exposes shim
-//! forwarders (`E_FAIL` in fallback mode or absent `mscorwks!#17/#20` ordinals)
-//! without verified positive-path reference binaries in this checkout.
+//! `GetXMLElement` and `GetXMLElementAttribute` return `E_FAIL` in fallback
+//! mode. The separate error-initialization shim lives in `legacy`.
 
 use crate::com::{
     com_add_ref, com_release, guid, register_vtable_once, ComObj, Guid, IID_IStream, IID_IUnknown,

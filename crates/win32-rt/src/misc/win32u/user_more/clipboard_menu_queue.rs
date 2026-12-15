@@ -26,10 +26,10 @@ use crate::types::*;
 use crate::user32::{
     cursor, e, guest, input, message, misc as u32_misc, monitor, window, LPARAM, RECT, WPARAM,
 };
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 
 const STATUS_SUCCESS: NTSTATUS = 0;
 const STATUS_INVALID_INFO_CLASS: NTSTATUS = 0xc000_0003u32 as NTSTATUS;
@@ -198,16 +198,124 @@ pub unsafe extern "win64" fn NtUserSendEventMessage(
 #[derive(Clone, Copy)]
 struct DdeKernelInst {
     hwnd: usize,
-    _flags: i32,
-    _client_ctx: usize,
+    tid: u32,
+    flags: u32,
+    // A raw client-context address is never a DDEML callback or instance ID.
+    client_id: Option<u32>,
 }
 
-fn dde_instances() -> &'static Mutex<HashMap<usize, DdeKernelInst>> {
-    static INSTS: OnceLock<Mutex<HashMap<usize, DdeKernelInst>>> = OnceLock::new();
-    INSTS.get_or_init(Default::default)
-}
-
+type DdeInstances = BTreeMap<usize, DdeKernelInst>;
+static DDE_INSTANCES: Mutex<DdeInstances> = Mutex::new(BTreeMap::new());
 static NEXT_DDE_INST: AtomicUsize = AtomicUsize::new(0x6D00_0010);
+const MAX_DDE_INSTANCES: usize = 1024;
+
+// win32kfull 26100.863 xxxChangeMonitorFlags (0x1d0448) maintains
+// per-flag reference counts at session+0xef5c. Recompute their union for
+// the bounded guest set, including shared subscriptions. The ten masks in
+// aMonitorCount (19041 x64 RVA 0x330c40, 22000 x64 0x32ef60) include both
+// registration-skip bits and the high bit of MF_MASK.
+fn monitor_union(instances: &DdeInstances) -> u32 {
+    instances.values().fold(0, |mask, i| mask | i.flags) & 0xff18_0000
+}
+
+fn register_dde(instances: &mut DdeInstances, entry: DdeKernelInst) -> Option<usize> {
+    if instances.len() >= MAX_DDE_INSTANCES {
+        return None;
+    }
+    let handle = NEXT_DDE_INST.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |h| h.checked_add(4)).ok()?;
+    instances.insert(handle, entry);
+    Some(handle)
+}
+
+pub(crate) fn register_dde_client(hwnd: usize, id: u32, flags: u32) -> Option<usize> {
+    register_dde(&mut DDE_INSTANCES.lock().unwrap(), DdeKernelInst {
+        hwnd, tid: crate::teb::thread_id(), flags, client_id: Some(id),
+    })
+}
+
+pub(crate) fn update_dde_client(handle: usize, id: u32, flags: u32) -> bool {
+    let mut instances = DDE_INSTANCES.lock().unwrap();
+    let Some(entry) = instances.get_mut(&handle).filter(|e| e.client_id == Some(id)) else {
+        return false;
+    };
+    entry.flags = flags;
+    true
+}
+
+pub(crate) fn dde_error_subscribed(handle: usize, id: u32) -> bool {
+    DDE_INSTANCES.lock().unwrap().get(&handle).is_some_and(|e| {
+        e.client_id == Some(id) && e.tid == crate::teb::thread_id() && e.flags & MF_ERRORS != 0
+    })
+}
+
+const MF_ERRORS: u32 = 0x1000_0000;
+
+pub(crate) fn dispatch_dde_error(payload: [u8; 24]) -> u32 {
+    // xxxCsEvent snapshots the recipients before sending. The server-side
+    // WM_DDEMLEVENT carries a kernel pointer, never a guest window message.
+    let mut targets = Vec::new();
+    {
+        let instances = DDE_INSTANCES.lock().unwrap();
+        if targets.try_reserve_exact(instances.len()).is_err() {
+            return 0x4008;
+        }
+        for entry in instances.values() {
+            if entry.flags & MF_ERRORS != 0 {
+                targets.extend(entry.client_id);
+            }
+        }
+    }
+    crate::user32::dde::monitor_error(targets, payload)
+}
+
+// win32kfull 26100.863 NtUserEvent (0x29e610), xxxCsEvent (0x2d0d08);
+// USER32 26100.712 _ClientEventCallback (0x6736a). Only the positive-sense
+// MF_ERRORS packet has a supported producer and consumer here.
+pub unsafe extern "win64" fn NtUserEvent(packet: *const u8) -> u32 {
+    if packet as usize & 3 != 0 || !guest::valid(packet as usize, 8, false) {
+        return DMLERR_NO_ERROR; // initial probe exception
+    }
+    let [kind, descriptor] = packet.cast::<[u32; 2]>().read_unaligned();
+    if kind != MF_ERRORS || descriptor as u16 == 0 || descriptor >> 16 != 24 {
+        return DMLERR_INVALIDPARAMETER;
+    }
+    if !guest::valid(packet as usize, 32, false) {
+        return DMLERR_INVALIDPARAMETER;
+    }
+    let payload = packet.add(8).cast::<[u8; 24]>().read_unaligned();
+    if payload[..4] != 24u32.to_le_bytes() {
+        return DMLERR_INVALIDPARAMETER;
+    }
+    dispatch_dde_error(payload)
+}
+
+pub(crate) fn retire_dde_window(hwnd: usize) {
+    DDE_INSTANCES.lock().unwrap().retain(|_, i| i.hwnd != hwnd);
+}
+
+pub(crate) fn retire_dde_thread(tid: u32) {
+    DDE_INSTANCES.lock().unwrap().retain(|_, i| i.tid != tid);
+}
+
+// NtUserUpdateInstance (0x2a9590): probe DWORD, validate the type-9
+// server instance (not its HWND), replace subscriptions and return the
+// new session-wide mask. Invalid targets leave the caller's word intact.
+pub unsafe extern "win64" fn NtUserUpdateInstance(
+    instance: HANDLE,
+    monitor_flags: *mut u32,
+    flags: u32,
+) -> u32 {
+    if !guest::valid(monitor_flags as usize, 4, true) {
+        return DMLERR_INVALIDPARAMETER;
+    }
+    let mut instances = DDE_INSTANCES.lock().unwrap();
+    let Some(entry) = instances.get_mut(&(instance as usize)) else {
+        return DMLERR_INVALIDPARAMETER;
+    };
+    entry.flags = flags;
+    monitor_flags.write_unaligned(monitor_union(&instances));
+    DMLERR_NO_ERROR
+}
 
 /// Creates a guest-local DDE instance handle and its hidden service window.
 /// Returns a DDE error code (`DMLERR_NO_ERROR = 0` on success,
@@ -217,7 +325,7 @@ pub unsafe extern "win64" fn NtUserDdeInitialize(
     instance_window: *mut HWND,
     monitor_flags: *mut u32,
     flags: i32,
-    client_ctx: usize,
+    _client_ctx: usize,
 ) -> u32 {
     if instance.is_null() || instance_window.is_null() || monitor_flags.is_null() {
         return DMLERR_INVALIDPARAMETER;
@@ -247,22 +355,36 @@ pub unsafe extern "win64" fn NtUserDdeInitialize(
     if hwnd.is_null() {
         return DMLERR_SYS_ERROR;
     }
-    let handle = NEXT_DDE_INST.fetch_add(4, Ordering::Relaxed);
-    dde_instances()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(
-            handle,
-            DdeKernelInst {
-                hwnd: hwnd as usize,
-                _flags: flags,
-                _client_ctx: client_ctx,
-            },
-        );
-    instance.write_unaligned(handle as HANDLE);
-    instance_window.write_unaligned(hwnd);
-    monitor_flags.write_unaligned(0);
-    DMLERR_NO_ERROR
+    // Creation hooks can destroy the service window or revoke any output.
+    // Serialize publication and retirement in window-table -> DDE order.
+    let result = window::with_live_window(hwnd as usize, |w| {
+        if w.data().destroying || w.tid != crate::teb::thread_id() {
+            return DMLERR_SYS_ERROR;
+        }
+        if !guest::valid(instance as usize, size_of::<HANDLE>(), true)
+            || !guest::valid(instance_window as usize, size_of::<HWND>(), true)
+            || !guest::valid(monitor_flags as usize, 4, true)
+        {
+            return DMLERR_INVALIDPARAMETER;
+        }
+        let mut instances = DDE_INSTANCES.lock().unwrap();
+        let Some(handle) = register_dde(&mut instances, DdeKernelInst {
+            hwnd: hwnd as usize,
+            tid: w.tid,
+            flags: flags as u32,
+            client_id: None,
+        }) else {
+            return DMLERR_SYS_ERROR;
+        };
+        instance.write_unaligned(handle as HANDLE);
+        instance_window.write_unaligned(hwnd);
+        monitor_flags.write_unaligned(monitor_union(&instances));
+        DMLERR_NO_ERROR
+    }).unwrap_or(DMLERR_SYS_ERROR);
+    if result != DMLERR_NO_ERROR && window::exists(hwnd as usize) {
+        window::DestroyWindow(hwnd);
+    }
+    result
 }
 
 /// Destroys a DDE instance created by `NtUserDdeInitialize` and tears down its
@@ -272,10 +394,13 @@ pub unsafe extern "win64" fn NtUserCsDdeUninitialize(inst: HANDLE) -> BOOL {
     if key == 0 {
         return fail_bool(err::ERROR_INVALID_HANDLE);
     }
-    let removed = dde_instances()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&key);
+    let removed = {
+        let mut instances = DDE_INSTANCES.lock().unwrap();
+        if instances.get(&key).is_some_and(|i| i.tid != crate::teb::thread_id()) {
+            return TRUE; // xxxDestroyThreadDDEObject ignores a different owner.
+        }
+        instances.remove(&key)
+    };
     let Some(entry) = removed else {
         return fail_bool(err::ERROR_INVALID_HANDLE);
     };

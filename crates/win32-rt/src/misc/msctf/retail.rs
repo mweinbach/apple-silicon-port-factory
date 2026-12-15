@@ -29,21 +29,10 @@
 //!       `(active_flags & 0x2) << 27`, RVAs `0x85d73..0x85d83`).
 //!
 //! - **Withheld (remain Wine 12 stubs in `db/wine12_exports.tsv`)**:
-//!   - `TF_CUASAppFix` (retail ord `#44`, RVA `0x950e0`, parser `0x941d8`, 21-entry
-//!     table `0x100050`, delay-load call `0x1371a8` ->
-//!     `imm32!CtfImmAppCompatEnableIMEonProtectedCode`): parses space-delimited
-//!     ANSI fix names and ORs bits into `g_dwCuasAppCompatFlags` (`0x180128510`),
-//!     which has no observable consumer in the guest runtime (`TF_GetAppCompatFlags`
-//!     at `0x11f50` is not exported and `imm32!CtfImmAppCompatEnableIMEonProtectedCode`
-//!     remains a withheld Wine stub). Withheld to avoid an inert write-only sink.
-//!   - `TF_RunInputCPL` (retail ord `#1`, RVA `0x94c90`, helper `0xbbc48`): spawns
-//!     `%SystemRoot%\System32\Rundll32.exe shell32.dll,Control_RunDLL input.dll`
-//!     via `CreateProcessW`. Withheld because no guest Control Panel applet exists
-//!     and host system Control Panel invocation is forbidden.
-//!   - `TF_CheckThreadInputIdle`, `TF_ClearLangBarAddIns`, `TF_DllDetachInOther`,
-//!     `TF_GetLangIcon`, `TF_IsInMarshaling`: absent from the verified retail x64
-//!     `msctf.dll` export table (retired legacy exports); withheld to avoid
-//!     unverified ABI guesses.
+//!   - `TF_ClearLangBarAddIns`, `TF_DllDetachInOther`,
+//!     `TF_IsInMarshaling`: absent from the verified retail x64 `msctf.dll`
+//!     export table (retired legacy exports); withheld to avoid unverified ABI
+//!     guesses. `idle439.rs` and `lang447.rs` use WS03 x64 `msctf.dll`.
 //!
 //! # Scope and limitations
 //! - Strictly guest-local and single-process: no host `ctfmon.exe` ALPC IPC, no
@@ -282,13 +271,9 @@ mod tests {
         );
 
         for withheld in [
-            "TF_CUASAppFix",
-            "TF_CheckThreadInputIdle",
             "TF_ClearLangBarAddIns",
             "TF_DllDetachInOther",
-            "TF_GetLangIcon",
             "TF_IsInMarshaling",
-            "TF_RunInputCPL",
         ] {
             let stub_ptr = crate::lookup("msctf.dll", withheld).expect(withheld);
             assert!(

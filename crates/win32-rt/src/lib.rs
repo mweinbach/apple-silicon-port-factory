@@ -1030,6 +1030,18 @@ pub trait LoaderOps: Send + Sync {
         let _ = search_path;
         self.load_library(name, flags)
     }
+    /// Map and initialize an explicit absolute guest path from an already-opened
+    /// regular file and its inspected bytes without reopening the path for mapping
+    /// or falling back to builtins or DLL search order.
+    fn load_verified_library(
+        &self,
+        name: &str,
+        file: &std::fs::File,
+        bytes: Vec<u8>,
+    ) -> Result<usize, u32> {
+        let _ = (name, file, bytes);
+        Err(types::err::ERROR_NOT_SUPPORTED)
+    }
     fn free_library(&self, hmod: usize) -> bool;
     /// Increment a live image reference, or pin it for the process lifetime.
     /// Embedders without reference tracking must reject the request.

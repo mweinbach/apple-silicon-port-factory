@@ -25,6 +25,19 @@ pub use pseudo::{
     CreatePseudoConsole, ResizePseudoConsole, ClosePseudoConsole,
 };
 
+mod bitmap282;
+// @exports InvalidateConsoleDIBits SetConsoleCursor
+pub use bitmap282::{InvalidateConsoleDIBits, SetConsoleCursor};
+pub(super) use bitmap282::console_window;
+
+mod eudc369;
+// @exports SetConsoleLocalEUDC
+pub use eudc369::SetConsoleLocalEUDC;
+
+pub(super) fn invalidate_text() {
+    eudc369::invalidate(None);
+}
+
 mod ext;
 // @exports ConsoleMenuControl GetConsoleHardwareState GetConsoleNlsMode RegisterConsoleIME
 // @exports RegisterConsoleVDM SetConsoleHardwareState SetConsoleMaximumWindowSize
@@ -62,6 +75,7 @@ fn attached() -> Result<MutexGuard<'static, file::ConsoleSession>, u32> {
 
 #[derive(Default)]
 pub(super) struct Console {
+    window: bitmap282::OwnedConsoleWindow,
     pub(super) lifetime: Arc<()>,
     pub(super) vdm_dirs: Vec<u8>,
     input: Arc<InputQueue>,
@@ -78,6 +92,7 @@ pub(super) struct Console {
     menu_close_disabled: bool,
     ime_hwnd: usize,
     vdm: Option<ext::VdmRegistration>,
+    eudc: eudc369::LocalFonts,
     vdm_hidden: bool,
 }
 
@@ -147,6 +162,7 @@ impl Console {
             .unwrap_or_default();
         let data = Self {
             primary: Arc::new(Mutex::new(screen)),
+            eudc: eudc369::LocalFonts::from_guest_nls(),
             original_title: image_path().encode_utf16().collect(),
             owner_thread_id: unsafe { threads::GetCurrentThreadId() },
             ..Self::default()
@@ -826,7 +842,13 @@ fn with_screen<T: Default>(
     f: impl FnOnce(&mut Screen, u32) -> Result<T, u32>,
 ) -> T {
     match screen_handle(handle, mask) {
-        Ok((buffer, cp)) => f(&mut buffer.lock().unwrap(), cp).unwrap_or_else(fail),
+        Ok((buffer, cp)) => {
+            let result = f(&mut buffer.lock().unwrap(), cp);
+            if mask == WRITE && result.is_ok() {
+                eudc369::invalidate(Some(&buffer));
+            }
+            result.unwrap_or_else(fail)
+        }
         Err(e) => fail(e),
     }
 }
@@ -1394,6 +1416,7 @@ fn ansi_index(index: u16) -> u16 {
 }
 
 pub(super) struct Screen {
+    graphics: Option<bitmap282::GraphicsBuffer>,
     width: i32,
     height: i32,
     max_window: [i32; 2],
@@ -1432,6 +1455,7 @@ impl Default for Screen {
 impl Screen {
     fn primary(cols: i32, rows: i32) -> Self {
         Self {
+            graphics: None,
             width: cols,
             height: rows.max(9000),
             max_window: [cols, rows],
@@ -1545,6 +1569,9 @@ impl Screen {
     }
 
     fn resize(&mut self, [w, h]: [i32; 2]) -> Result<(), u32> {
+        if self.graphics.is_some() && [w, h] != [self.width, self.height] {
+            return Err(err::ERROR_NOT_SUPPORTED);
+        }
         let [view_w, view_h] = self.window_size();
         if w < view_w || h < view_h {
             return Err(err::ERROR_INVALID_PARAMETER);
@@ -1708,6 +1735,7 @@ pub(super) fn set_buffer_size(handle: HANDLE, size: u32) -> BOOL {
         }
     }
     notify_resize(&buffer, [width, height]);
+    eudc369::invalidate(Some(&buffer));
     TRUE
 }
 
@@ -1787,6 +1815,7 @@ pub(super) unsafe fn set_screen_info(handle: HANDLE, info: *const u8) -> BOOL {
     if resized {
         notify_resize(&buffer, [w, h]);
     }
+    eudc369::invalidate(Some(&buffer));
     TRUE
 }
 
@@ -2162,7 +2191,8 @@ pub unsafe extern "win64" fn CreateConsoleScreenBuffer(
     flags: u32,
     data: *mut std::ffi::c_void,
 ) -> HANDLE {
-    if flags != 1 || !data.is_null() || share & !3 != 0 {
+    if !matches!(flags, 1 | bitmap282::CONSOLE_GRAPHICS_BUFFER)
+        || (flags == 1) != data.is_null() || share & !3 != 0 {
         return invalid_handle(err::ERROR_INVALID_PARAMETER);
     }
     let mut handle_flags = 0;
@@ -2182,6 +2212,9 @@ pub unsafe extern "win64" fn CreateConsoleScreenBuffer(
         if inherit != 0 {
             handle_flags = crate::handles::HANDLE_FLAG_INHERIT;
         }
+    }
+    if flags == bitmap282::CONSOLE_GRAPHICS_BUFFER {
+        return bitmap282::create_graphics_screen_buffer(access, handle_flags, data);
     }
     let session = match attached() {
         Ok(s) => s,
@@ -2218,6 +2251,8 @@ pub unsafe extern "win64" fn SetConsoleActiveScreenBuffer(handle: HANDLE) -> BOO
     // Holding only a weak reference lets closing the last handle reactivate
     // the original buffer without leaking the alternate buffer's contents.
     session.data.active = Arc::downgrade(&screen);
+    drop(session);
+    bitmap282::on_active_screen_changed(&screen);
     TRUE
 }
 
@@ -3171,6 +3206,7 @@ pub(super) unsafe fn write_stream(
     let error = effects.error;
     if active {
         effects.publish(&buffer);
+        eudc369::invalidate(Some(&buffer));
     }
     if let Some(e) = error {
         return fail(e);

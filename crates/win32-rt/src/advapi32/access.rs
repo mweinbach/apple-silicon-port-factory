@@ -299,6 +299,15 @@ impl Request {
         descriptor: *const u8,
         token: &super::token_state::State,
     ) -> Result<Decision, u32> {
+        self.evaluate_at_integrity(descriptor, token, 0x2000)
+    }
+
+    fn evaluate_at_integrity(
+        &self,
+        descriptor: *const u8,
+        token: &super::token_state::State,
+        object_rid: u32,
+    ) -> Result<Decision, u32> {
         let (_, [owner, group, sacl, dacl]) =
             descriptor::read_parts(descriptor).ok_or(ERROR_INVALID_SECURITY_DESCR)?;
         if owner.is_empty() || group.is_empty() {
@@ -316,16 +325,41 @@ impl Request {
                 return Err(ERROR_NOT_SUPPORTED);
             }
         }
-        // The runtime's guest token has only SeChangeNotifyPrivilege. System
-        // security access always needs SeSecurityPrivilege, even for a NULL DACL.
+        let maximum = self.desired & MAXIMUM_ALLOWED != 0;
+        let specific = self.desired & !MAXIMUM_ALLOWED;
+        // SepMandatoryIntegrityCheck (26100, 220bb6, 220da0..220ee1):
+        // unlabeled objects default to medium integrity, NO_WRITE_UP.
+        // Apply this ceiling even to null DACLs and implicit owner rights.
+        // Explicit policy ACEs have already been rejected above.
+        let mut ceiling = u32::MAX;
+        if token.mandatory_policy & super::TOKEN_MANDATORY_POLICY_NO_WRITE_UP != 0 {
+            let rid = match token.integrity() {
+                [] => 0, // No integrity SID: untrusted (220f5a).
+                sid if sid.len() == 12 => u32::from_le_bytes(sid[8..12].try_into().unwrap()),
+                _ => return Err(ERROR_INVALID_SID),
+            };
+            if rid < object_rid {
+                ceiling = self.map.map(0xa000_0000) | 0x0012_0000; // read, execute, READ_CONTROL, SYNCHRONIZE
+                if specific & !ceiling != 0 {
+                    return Ok(Decision::Deny(ERROR_ACCESS_DENIED));
+                }
+            }
+        }
+        // SepAccessCheckByType (37ab56, 37ab9d) applies mandatory policy
+        // before checking SeSecurityPrivilege, even for a null DACL.
         if self.desired & ACCESS_SYSTEM_SECURITY != 0 {
             return Ok(Decision::Deny(ERROR_PRIVILEGE_NOT_HELD));
         }
-        let maximum = self.desired & MAXIMUM_ALLOWED != 0;
-        let specific = self.desired & !MAXIMUM_ALLOWED;
+        let limit = |mask: u32| {
+            if maximum && mask != 0 && mask & ceiling == 0 {
+                Decision::Deny(ERROR_ACCESS_DENIED)
+            } else {
+                Decision::Grant(mask & ceiling)
+            }
+        };
         if dacl.is_empty() {
             let mapped = self.map.map(0x1000_0000) & !(MAXIMUM_ALLOWED | ACCESS_SYSTEM_SECURITY);
-            return Ok(Decision::Grant(if maximum {
+            return Ok(limit(if maximum {
                 mapped | specific
             } else {
                 specific
@@ -334,14 +368,14 @@ impl Request {
 
         let decision =
             self.evaluate_dacl(&owner, &dacl, &Subject::from_state(token), self.desired)?;
-        if token.restricted.is_empty() {
-            return Ok(decision);
-        }
         // Restricting SIDs are a second, independent ACL pass. The result
         // must be granted by both lists, including for MAXIMUM_ALLOWED.
         let Decision::Grant(first) = decision else {
             return Ok(decision);
         };
+        if token.restricted.is_empty() {
+            return Ok(limit(first));
+        }
         let restricted = Subject {
             user: Vec::new(),
             groups: token.restricted.clone(),
@@ -362,7 +396,7 @@ impl Request {
         if specific & !accepted != 0 || (maximum && accepted == 0) {
             return Ok(Decision::Deny(ERROR_ACCESS_DENIED));
         }
-        Ok(Decision::Grant(accepted))
+        Ok(limit(accepted))
     }
 
     fn evaluate_dacl(
@@ -519,14 +553,35 @@ pub(crate) fn user_object_check(
     desired: u32,
     mapping: [u32; 4],
 ) -> Result<u32, u32> {
+    labeled_user_object_check(descriptor, desired, mapping, 0x2000)
+}
+
+/// A USER object may store its integrity label separately from the DACL.
+/// The caller still enforces any additional NO_READ_UP or NO_EXECUTE_UP.
+pub(crate) fn labeled_user_object_check(
+    descriptor: &[u8],
+    desired: u32,
+    mapping: [u32; 4],
+    object_rid: u32,
+) -> Result<u32, u32> {
+    let state = query_token(std::ptr::null_mut(), true)?;
+    check_snapshot(descriptor, desired, mapping, object_rid, &state)
+}
+
+pub(super) fn check_snapshot(
+    descriptor: &[u8],
+    desired: u32,
+    mapping: [u32; 4],
+    object_rid: u32,
+    state: &super::token_state::State,
+) -> Result<u32, u32> {
     let request = Request {
         desired,
         map: GenericMap::read(mapping.as_ptr().cast())?,
         tree: ObjectTree::read(null(), 0)?,
         principal: None,
     };
-    let state = query_token(std::ptr::null_mut(), true)?;
-    match request.evaluate(descriptor.as_ptr(), &state)? {
+    match request.evaluate_at_integrity(descriptor.as_ptr(), state, object_rid)? {
         Decision::Grant(granted) => Ok(granted),
         Decision::Deny(code) => Err(code),
     }
@@ -652,6 +707,45 @@ mod tests {
         }
         .evaluate(sd.as_ptr(), &crate::advapi32::token_state::State::process())
         .unwrap()
+    }
+
+    #[test]
+    fn low_integrity_limits_unlabeled_objects_even_with_null_dacl() {
+        use Decision::{Deny, Grant};
+        let mut token = super::super::token_state::State::process();
+        let label = token.integrity().to_vec();
+        let sid = &mut token.groups.iter_mut().find(|(s, _)| *s == label).unwrap().0;
+        sid[8..12].copy_from_slice(&0x1000u32.to_le_bytes());
+        for sddl in ["O:SYG:BA", "O:SYG:BAD:(A;;GA;;;WD)"] {
+            let sd = parse_sddl(sddl).unwrap();
+            let check = |desired| Request {
+                desired,
+                map: GenericMap::read(MAPPING.as_ptr().cast()).unwrap(),
+                tree: ObjectTree::read(null(), 0).unwrap(),
+                principal: None,
+            }.evaluate(sd.as_ptr(), &token).unwrap();
+            assert_eq!(check(1), Grant(1));
+            assert_eq!(check(2), Deny(ERROR_ACCESS_DENIED));
+            assert_eq!(check(0x10001), Deny(ERROR_ACCESS_DENIED));
+            assert_eq!(check(ACCESS_SYSTEM_SECURITY), Deny(ERROR_ACCESS_DENIED));
+            assert_eq!(check(MAXIMUM_ALLOWED), Grant(5));
+            let write = Request {
+                desired: 2,
+                map: GenericMap::read(MAPPING.as_ptr().cast()).unwrap(),
+                tree: ObjectTree::read(null(), 0).unwrap(),
+                principal: None,
+            };
+            assert_eq!(write.evaluate_at_integrity(sd.as_ptr(), &token, 0x1000), Ok(Grant(2)));
+        }
+        token.groups.clear();
+        let sd = parse_sddl("O:SYG:BA").unwrap();
+        let request = Request {
+            desired: 2,
+            map: GenericMap::read(MAPPING.as_ptr().cast()).unwrap(),
+            tree: ObjectTree::read(null(), 0).unwrap(),
+            principal: None,
+        };
+        assert_eq!(request.evaluate(sd.as_ptr(), &token), Ok(Deny(ERROR_ACCESS_DENIED)));
     }
 
     #[test]

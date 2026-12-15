@@ -83,6 +83,9 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (120, "#120"), (121, "#121"), (122, "#122"), (123, "#123"),
 ];
 
+mod autodial638;
+// @exports InternetAutodialCallback
+pub use autodial638::InternetAutodialCallback;
 mod cache;
 mod inet132;
 mod cache_files;
@@ -120,8 +123,12 @@ pub use cache::containers::{
 // @exports GetUrlCacheHeaderData IncrementUrlCacheHeaderData LoadUrlCacheContent
 // @exports RegisterUrlCacheNotification RunOnceUrlCache SetUrlCacheHeaderData UpdateUrlCacheContentPath
 
+mod nexus597;
+// @exports ForceNexusLookup ForceNexusLookupExW
+pub use nexus597::{ForceNexusLookup, ForceNexusLookupExW};
+
 pub(super) use cache::{
-    begin_cache_write, cached_response, cancel_cache_reservation, CachedResponse, RequestFile,
+    begin_cache_write, cache_snapshot, cached_response, cancel_cache_reservation, CachedResponse, RequestFile,
 };
 pub use cache::{
     CommitUrlCacheEntryA, CommitUrlCacheEntryW, CreateUrlCacheEntryA, CreateUrlCacheEntryW,
@@ -238,8 +245,9 @@ pub use security::{
 mod zones;
 pub use zones::{
     InternetConfirmZoneCrossingA, InternetConfirmZoneCrossingA as InternetConfirmZoneCrossing,
-    InternetConfirmZoneCrossingW,
+    InternetConfirmZoneCrossingW, UrlZonesDetach,
 };
+// @exports UrlZonesDetach
 // @exports InternetConfirmZoneCrossing InternetConfirmZoneCrossingA InternetConfirmZoneCrossingW
 
 pub use super::winhttp::upload::{
@@ -734,8 +742,12 @@ pub unsafe extern "win64" fn InternetSetFilePointer(
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::misc) mod tests {
     use super::*;
+
+    pub(in crate::misc) fn mount_content_cache() -> crate::path::tests::TempMount {
+        crate::path::tests::temp_mount(&cache_files::directory(0x20).unwrap())
+    }
 
     #[test]
     fn canonicalization_maps_wininet_flags_and_combines_relative_paths() {

@@ -17,8 +17,10 @@ use crate::com::{
     com_call_add_ref, com_call_release, read_guid, register_vtable,
     warn_qi_failed_once, write_null_out, ComPtr, Guid, IID_IUnknown,
 };
-use crate::types::{E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_POINTER, HANDLE, HRESULT, S_OK};
-use crate::misc::combase::interface::method as checked_method;
+use crate::types::{
+    E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL, E_POINTER, HANDLE, HRESULT, S_OK,
+};
+use crate::misc::combase::interface::MethodWatch;
 
 use super::{
     IID_IMFAsyncResult, MFASYNC_CALLBACK_QUEUE_IO, MFASYNC_CALLBACK_QUEUE_LONG_FUNCTION,
@@ -106,7 +108,7 @@ pub(in crate::misc) unsafe fn async_extension<'a>(
     Some(&(*obj).extension)
 }
 
-fn valid_result_out(this: usize, out: *mut *mut c_void) -> bool {
+pub(in crate::misc) fn valid_result_out(this: usize, out: *mut *mut c_void) -> bool {
     let start = out as usize;
     start != 0
         && (start.saturating_add(8) <= this
@@ -331,38 +333,169 @@ unsafe fn retain_foreign_com(ptr: *mut c_void) -> Option<ComPtr> {
     if vt == async_result_vtable().as_ptr() || is_live_native_result(ptr) {
         return None;
     }
-    checked_method(ptr, 2).ok()?;
-    let add = checked_method(ptr, 1).ok()?;
+    let watch = MethodWatch::capture(ptr, [1, 2]).ok()?;
+    let add = watch.target(1).ok()?;
+    if add == async_res_add_ref as *const () as usize
+        || watch.target(2).ok()? == async_res_release as *const () as usize
+        || is_live_native_result(ptr)
+    {
+        return None;
+    }
     if crate::call_guest8(add, ptr as u64, 0, 0, 0, 0, 0, 0, 0) as u32 == 0 {
         return None;
     }
-    checked_method(ptr, 2).ok()?;
+    watch.target(2).ok()?;
     ComPtr::from_raw(ptr)
 }
 
-// Guest AddRef, GetParameters and Invoke can all change the callback's
-// vtable. Read and validate the exact slot at each dispatch, including
-// cleanup on a different worker.
-struct CallbackRef(usize);
+// Pin the callback object, its vtable, and the exact IMFAsyncCallback slots
+// ([1, 2, 3, 4], or [1, 2, 4] when optional GetParameters is NULL/E_NOTIMPL).
+enum CallbackWatch {
+    WithParams(MethodWatch<4>),
+    WithoutParams(MethodWatch<3>),
+}
+
+impl CallbackWatch {
+    unsafe fn capture_foreign(ptr: *mut c_void) -> Option<Self> {
+        let vt = has_readable_vtable(ptr, 5)?;
+        if vt == async_result_vtable().as_ptr() || is_live_native_result(ptr) {
+            return None;
+        }
+        let watch = match MethodWatch::capture(ptr, [1, 2, 3, 4]) {
+            Ok(watch) => Self::WithParams(watch),
+            Err(E_NOTIMPL) => Self::WithoutParams(MethodWatch::capture(ptr, [1, 2, 4]).ok()?),
+            Err(_) => return None,
+        };
+        // Reject forged or concurrently swapped native AsyncResultObj vtables.
+        if watch.target(1).ok()? == async_res_add_ref as *const () as usize
+            || watch.target(2).ok()? == async_res_release as *const () as usize
+            || is_live_native_result(ptr)
+        {
+            return None;
+        }
+        Some(watch)
+    }
+
+    unsafe fn target(&self, slot: usize) -> Result<usize, HRESULT> {
+        match self {
+            Self::WithParams(watch) => watch.target(slot),
+            Self::WithoutParams(watch) => {
+                if slot == 3 {
+                    Err(E_NOTIMPL)
+                } else {
+                    watch.target(slot)
+                }
+            }
+        }
+    }
+
+    unsafe fn validate(&self) -> Result<(), HRESULT> {
+        self.target(1)?;
+        self.target(2)?;
+        if matches!(self, Self::WithParams(_)) {
+            self.target(3)?;
+        }
+        self.target(4)?;
+        Ok(())
+    }
+}
+
+// Guest AddRef, GetParameters and Invoke can all replace or revoke the
+// callback's allocation or vtable. Pin the original MethodWatch across
+// retain, reacquire, GetParameters, Invoke and Drop (including cross-thread
+// worker cleanup).
+struct CallbackRef {
+    ptr: usize,
+    watch: Arc<CallbackWatch>,
+}
 
 impl CallbackRef {
     unsafe fn retain(ptr: *mut c_void) -> Option<Self> {
-        let held = retain_foreign_com(ptr)?;
-        let callback = Self(held.into_raw() as usize);
-        checked_method(ptr, 4).ok()?;
+        let watch = CallbackWatch::capture_foreign(ptr)?;
+        Self::retain_watched(ptr, Arc::new(watch))
+    }
+
+    unsafe fn retain_watched(ptr: *mut c_void, watch: Arc<CallbackWatch>) -> Option<Self> {
+        if ptr.is_null() || is_live_native_result(ptr) {
+            return None;
+        }
+        watch.validate().ok()?;
+        let add = watch.target(1).ok()?;
+        if crate::call_guest8(add, ptr as u64, 0, 0, 0, 0, 0, 0, 0) as u32 == 0 {
+            return None;
+        }
+        let callback = Self { ptr: ptr as usize, watch };
+        callback.watch.validate().ok()?;
         Some(callback)
     }
 
     fn as_ptr(&self) -> *mut c_void {
-        self.0 as *mut c_void
+        self.ptr as *mut c_void
+    }
+
+    unsafe fn validate(&self) -> Result<(), HRESULT> {
+        self.watch.validate()
+    }
+
+    unsafe fn get_parameters(&self, flags: &mut u32, queue: &mut u32) -> Result<HRESULT, HRESULT> {
+        self.watch.validate()?;
+        let get = match self.watch.target(3) {
+            Ok(get) => get,
+            Err(E_NOTIMPL) => return Ok(E_NOTIMPL),
+            Err(hr) => return Err(hr),
+        };
+        let hr = crate::call_guest8(
+            get,
+            self.ptr as u64,
+            flags as *mut u32 as u64,
+            queue as *mut u32 as u64,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ) as HRESULT;
+        self.watch.validate()?;
+        Ok(hr)
+    }
+
+    unsafe fn preferred_queue(&self) -> Result<u32, HRESULT> {
+        let mut flags = 0u32;
+        let mut queue = 0u32;
+        let hr = self.get_parameters(&mut flags, &mut queue)?;
+        if hr >= 0 && (is_standard_queue(queue) || lookup_queue(queue).is_some()) {
+            Ok(queue)
+        } else {
+            Ok(MFASYNC_CALLBACK_QUEUE_STANDARD)
+        }
+    }
+
+    unsafe fn invoke(&self, delivered: *mut c_void) -> HRESULT {
+        if let Err(hr) = self.watch.validate() {
+            return hr;
+        }
+        match self.watch.target(4) {
+            Ok(invoke) => crate::call_guest8(
+                invoke,
+                self.ptr as u64,
+                delivered as u64,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ) as HRESULT,
+            Err(hr) => hr,
+        }
     }
 }
 
 impl Drop for CallbackRef {
     fn drop(&mut self) {
         unsafe {
-            if let Ok(release) = checked_method(self.as_ptr(), 2) {
-                crate::call_guest8(release, self.0 as u64, 0, 0, 0, 0, 0, 0, 0);
+            if let Ok(release) = self.watch.target(2) {
+                crate::call_guest8(release, self.ptr as u64, 0, 0, 0, 0, 0, 0, 0);
             }
         }
     }
@@ -397,15 +530,19 @@ struct AsyncTarget {
 }
 
 impl AsyncTarget {
-    unsafe fn acquire(callback: usize, event: usize) -> Result<Self, HRESULT> {
-        let event = acquire_event(callback != 0, event)?;
-        let callback = if callback == 0 {
-            None
-        } else {
-            let Some(cb) = CallbackRef::retain(callback as *mut c_void) else {
-                return Err(E_INVALIDARG);
-            };
-            Some(cb)
+    unsafe fn reacquire_native(
+        callback: Option<(usize, Arc<CallbackWatch>)>,
+        event: usize,
+    ) -> Result<Self, HRESULT> {
+        let event = acquire_event(callback.is_some(), event)?;
+        let callback = match callback {
+            None => None,
+            Some((ptr, watch)) => {
+                let Some(cb) = CallbackRef::retain_watched(ptr as *mut c_void, watch) else {
+                    return Err(E_INVALIDARG);
+                };
+                Some(cb)
+            }
         };
         if callback.is_none() && event.is_none() {
             return Err(E_INVALIDARG);
@@ -416,10 +553,7 @@ impl AsyncTarget {
     unsafe fn invoke(self, delivered: *mut c_void) -> HRESULT {
         let mut hr = S_OK;
         if let Some(callback) = self.callback {
-            hr = match checked_method(callback.as_ptr(), 4) {
-                Ok(invoke) => crate::call_guest8(invoke, callback.0 as u64, delivered as u64, 0, 0, 0, 0, 0, 0) as HRESULT,
-                Err(e) => e,
-            };
+            hr = callback.invoke(delivered);
         }
         if let Some(event) = self.event {
             event.set();
@@ -454,21 +588,22 @@ unsafe fn acquire_result_and_target(
                 return Ok(AcquiredResult::Reply(gate));
             }
         }
-        let (callback_ptr, event_handle) = {
+        let (held_callback, event_handle) = {
             let r = &*pin.as_ptr().cast::<AsyncResultObj>();
-            let callback_ptr = r.callback.as_ref().map_or(0, |cb| cb.0);
+            let held_callback = r.callback.as_ref().map(|cb| (cb.ptr, Arc::clone(&cb.watch)));
             // Wine 12.0-rc2 dlls/mfplat/tests/mfplat.c, test_MFInvokeCallback:
             // a native result with a callback owns hEvent but doesn't signal it.
-            let event_handle = if callback_ptr == 0 {
+            let event_handle = if held_callback.is_none() {
                 r.pub_hdr.h_event.load(Ordering::Acquire)
             } else {
                 0
             };
-            (callback_ptr, event_handle)
+            (held_callback, event_handle)
         };
         // Keep `pin` alive across callback AddRef so reentrant or concurrent
-        // Release cannot free `AsyncResultObj` or its held callback.
-        let target = AsyncTarget::acquire(callback_ptr, event_handle)?;
+        // Release cannot free `AsyncResultObj` or its held callback, and
+        // revalidate the original native result callback watch before reacquiring.
+        let target = AsyncTarget::reacquire_native(held_callback, event_handle)?;
         let result = if require_result_pin || target.callback.is_some() {
             Some(pin)
         } else {
@@ -502,14 +637,14 @@ unsafe fn acquire_result_and_target(
     if callback_ptr == 0 && event.is_none() {
         return Err(E_INVALIDARG);
     }
-    if callback_ptr != 0 {
-        let Some(cb_vt) = has_readable_vtable(callback_ptr as *mut c_void, 5) else {
+    let callback_watch = if callback_ptr == 0 {
+        None
+    } else {
+        let Some(watch) = CallbackWatch::capture_foreign(callback_ptr as *mut c_void) else {
             return Err(E_INVALIDARG);
         };
-        if cb_vt == async_result_vtable().as_ptr() {
-            return Err(E_INVALIDARG);
-        }
-    }
+        Some(Arc::new(watch))
+    };
     let need_pin = require_result_pin || callback_ptr != 0;
     let result = if need_pin {
         let Some(pin) = retain_foreign_com(p_result) else {
@@ -519,13 +654,14 @@ unsafe fn acquire_result_and_target(
     } else {
         None
     };
-    let callback = if callback_ptr == 0 {
-        None
-    } else {
-        let Some(cb) = CallbackRef::retain(callback_ptr as *mut c_void) else {
-            return Err(E_INVALIDARG);
-        };
-        Some(cb)
+    let callback = match callback_watch {
+        None => None,
+        Some(watch) => {
+            let Some(cb) = CallbackRef::retain_watched(callback_ptr as *mut c_void, watch) else {
+                return Err(E_INVALIDARG);
+            };
+            Some(cb)
+        }
     };
     Ok(AcquiredResult::Ready {
         result,
@@ -613,12 +749,16 @@ unsafe fn create_result(
         extension: OnceLock::new(),
         _platform_lock: platform_lock,
     });
+    if obj.callback.as_ref().is_some_and(|cb| cb.validate().is_err()) {
+        return E_INVALIDARG;
+    }
     if !valid_result_out(&*obj as *const _ as usize, pp_async_result) {
         return E_POINTER;
     }
     {
         let mut live = live_overlapped_results().lock().unwrap_or_else(|e| e.into_inner());
         if live.try_reserve(1).is_err() {
+            drop(live);
             return crate::types::E_OUTOFMEMORY;
         }
         live.insert(std::ptr::addr_of!(obj.pub_hdr.overlapped) as usize);
@@ -766,7 +906,14 @@ pub(in crate::misc) unsafe fn invoke_at_priority(
         // GetParameters may name a private queue. Pin it before the
         // guest's Release can free its last reference, as Wine does in
         // invoke_async_callback. A stale preference uses the default queue.
-        let requested = callback_preferred_queue(callback.as_ptr());
+        let requested = match callback.preferred_queue() {
+            Ok(q) => q,
+            Err(hr) => {
+                drop(target);
+                drop(result);
+                return hr;
+            }
+        };
         let queue_id = if crate::misc::rtworkq::RtwqLockWorkQueue(requested) >= 0 {
             requested
         } else {
@@ -1758,25 +1905,38 @@ fn release_queue_chain(mut dw_work_queue: u32, cleanup: &mut QueueCleanup) -> HR
     }
 }
 
-unsafe fn callback_parameters(callback: *mut c_void, flags: &mut u32, queue: &mut u32) -> HRESULT {
-    match checked_method(callback, 3) {
-        Ok(get) => crate::call_guest8(
-            get, callback as u64, flags as *mut u32 as u64, queue as *mut u32 as u64, 0, 0, 0, 0, 0,
-        ) as HRESULT,
-        Err(hr) => hr,
-    }
-}
-
 /// Query `IMFAsyncCallback::GetParameters` (slot 3) to honor a callback's preferred work queue,
 /// falling back to `MFASYNC_CALLBACK_QUEUE_STANDARD` if `E_NOTIMPL` or unset.
 pub(super) unsafe fn callback_preferred_queue(p_callback: *mut c_void) -> u32 {
-    if p_callback.is_null() {
+    if p_callback.is_null() || is_live_native_result(p_callback) {
+        return MFASYNC_CALLBACK_QUEUE_STANDARD;
+    }
+    let Ok(watch) = MethodWatch::capture(p_callback, [3]) else {
+        return MFASYNC_CALLBACK_QUEUE_STANDARD;
+    };
+    let Ok(get) = watch.target(3) else {
+        return MFASYNC_CALLBACK_QUEUE_STANDARD;
+    };
+    if get == async_res_get_state as *const () as usize || is_live_native_result(p_callback) {
         return MFASYNC_CALLBACK_QUEUE_STANDARD;
     }
     let mut flags = 0u32;
     let mut queue = 0u32;
-    let hr = callback_parameters(p_callback, &mut flags, &mut queue);
-    if hr >= 0 && (is_standard_queue(queue) || lookup_queue(queue).is_some()) {
+    let hr = crate::call_guest8(
+        get,
+        p_callback as u64,
+        &mut flags as *mut u32 as u64,
+        &mut queue as *mut u32 as u64,
+        0,
+        0,
+        0,
+        0,
+        0,
+    ) as HRESULT;
+    if hr >= 0
+        && watch.target(3).is_ok()
+        && (is_standard_queue(queue) || lookup_queue(queue).is_some())
+    {
         queue
     } else {
         MFASYNC_CALLBACK_QUEUE_STANDARD
@@ -1856,12 +2016,20 @@ unsafe fn enqueue_acquired_on_queue(
     if let (QueueHandle::Serial(serial), Some(callback), None) = (&q, target.callback.as_ref(), &on_start) {
         let mut flags = 0u32;
         let mut queue = 0u32;
-        let hr = callback_parameters(callback.as_ptr(), &mut flags, &mut queue);
+        let hr = match callback.get_parameters(&mut flags, &mut queue) {
+            Ok(hr) => hr,
+            Err(hr) => return hr,
+        };
         if hr >= 0 && flags & MFASYNC_REPLY_CALLBACK != 0 {
             match SerialReply::new(dw_queue, serial) {
                 Ok(receipt) => reply = Some(receipt),
                 Err(hr) => return hr,
             }
+        }
+    }
+    if let Some(callback) = target.callback.as_ref() {
+        if let Err(hr) = callback.validate() {
+            return hr;
         }
     }
     // A callback can re-enter startup and shutdown from GetParameters
@@ -2678,5 +2846,556 @@ fn concurrent_final_release_races_safely_with_result_methods() {
             reader.join().unwrap();
             assert!(!is_live_native_result(raw as *mut c_void));
         }
+    }
+}
+
+#[test]
+fn callback_watch_rejects_replacement_and_revocation_across_retain_reacquire_and_dispatch() {
+    use crate::misc::rtworkq;
+    use std::ptr::null_mut;
+
+    #[repr(C)]
+    struct WatchedCb {
+        vtbl: AtomicUsize,
+        refs: AtomicU32,
+        add_refs: AtomicU32,
+        releases: AtomicU32,
+        get_params_calls: AtomicU32,
+        invokes: AtomicU32,
+        stale_releases: AtomicU32,
+        stale_invokes: AtomicU32,
+        swap_vtbl_on_addref: AtomicUsize,
+        tamper_slot_on_addref: AtomicUsize,
+        tamper_slot_on_params: AtomicUsize,
+        params_flags: AtomicU32,
+        params_queue: AtomicU32,
+        tamper_target: usize,
+        mutable_vtbl: *const [AtomicUsize; 5],
+    }
+
+    unsafe extern "win64" fn w_qi(
+        _this: usize,
+        _riid: *const Guid,
+        out: *mut *mut c_void,
+    ) -> HRESULT {
+        if !out.is_null() {
+            std::ptr::write_unaligned(out, null_mut());
+        }
+        E_NOINTERFACE
+    }
+
+    unsafe extern "win64" fn w_add_ref(this: usize) -> u32 {
+        let cb = &*(this as *const WatchedCb);
+        cb.add_refs.fetch_add(1, Ordering::AcqRel);
+        let refs = cb.refs.fetch_add(1, Ordering::AcqRel) + 1;
+        let swap = cb.swap_vtbl_on_addref.swap(0, Ordering::AcqRel);
+        if swap != 0 {
+            cb.vtbl.store(swap, Ordering::Release);
+        }
+        let slot = cb.tamper_slot_on_addref.swap(0, Ordering::AcqRel);
+        if slot != 0 {
+            (&*cb.mutable_vtbl)[slot].store(cb.tamper_target, Ordering::Release);
+        }
+        refs
+    }
+
+    unsafe extern "win64" fn w_release(this: usize) -> u32 {
+        let cb = &*(this as *const WatchedCb);
+        cb.releases.fetch_add(1, Ordering::AcqRel);
+        cb.refs.fetch_sub(1, Ordering::AcqRel).saturating_sub(1)
+    }
+
+    unsafe extern "win64" fn w_get_params(
+        this: usize,
+        flags: *mut u32,
+        queue: *mut u32,
+    ) -> HRESULT {
+        let cb = &*(this as *const WatchedCb);
+        cb.get_params_calls.fetch_add(1, Ordering::AcqRel);
+        if !flags.is_null() {
+            flags.write_unaligned(cb.params_flags.load(Ordering::Acquire));
+        }
+        if !queue.is_null() {
+            queue.write_unaligned(cb.params_queue.load(Ordering::Acquire));
+        }
+        let slot = cb.tamper_slot_on_params.swap(0, Ordering::AcqRel);
+        if slot != 0 {
+            (&*cb.mutable_vtbl)[slot].store(cb.tamper_target, Ordering::Release);
+        }
+        S_OK
+    }
+
+    unsafe extern "win64" fn w_invoke(this: usize, _result: *mut c_void) -> HRESULT {
+        let cb = &*(this as *const WatchedCb);
+        cb.invokes.fetch_add(1, Ordering::AcqRel);
+        S_OK
+    }
+
+    unsafe extern "win64" fn w_stale_release(this: usize) -> u32 {
+        let cb = &*(this as *const WatchedCb);
+        cb.stale_releases.fetch_add(1, Ordering::AcqRel);
+        0
+    }
+
+    unsafe extern "win64" fn w_stale_invoke(this: usize, _result: *mut c_void) -> HRESULT {
+        let cb = &*(this as *const WatchedCb);
+        cb.stale_invokes.fetch_add(1, Ordering::AcqRel);
+        S_OK
+    }
+
+    #[allow(dead_code)]
+    #[repr(C)]
+    struct HeapCb {
+        vtbl: AtomicUsize,
+        hits: *const AtomicU32,
+    }
+
+    unsafe extern "win64" fn heap_add_ref(this: usize) -> u32 {
+        let cb = &*(this as *const HeapCb);
+        (&*cb.hits).fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    unsafe extern "win64" fn heap_release(this: usize) -> u32 {
+        let cb = &*(this as *const HeapCb);
+        (&*cb.hits).fetch_add(1, Ordering::AcqRel);
+        0
+    }
+
+    unsafe extern "win64" fn heap_invoke(this: usize, _result: *mut c_void) -> HRESULT {
+        let cb = &*(this as *const HeapCb);
+        (&*cb.hits).fetch_add(1, Ordering::AcqRel);
+        S_OK
+    }
+
+    unsafe {
+        static BASE_VTBL: OnceLock<[usize; 5]> = OnceLock::new();
+        let base = BASE_VTBL.get_or_init(|| {
+            register_vtable([
+                w_qi as *const () as usize,
+                w_add_ref as *const () as usize,
+                w_release as *const () as usize,
+                w_get_params as *const () as usize,
+                w_invoke as *const () as usize,
+            ])
+        });
+        static STALE_VTBL: OnceLock<[usize; 5]> = OnceLock::new();
+        let stale = STALE_VTBL.get_or_init(|| {
+            register_vtable([
+                w_qi as *const () as usize,
+                w_add_ref as *const () as usize,
+                w_stale_release as *const () as usize,
+                w_get_params as *const () as usize,
+                w_stale_invoke as *const () as usize,
+            ])
+        });
+        static HEAP_VTBL: OnceLock<[usize; 5]> = OnceLock::new();
+        let heap_vtbl = HEAP_VTBL.get_or_init(|| {
+            register_vtable([
+                0,
+                heap_add_ref as *const () as usize,
+                heap_release as *const () as usize,
+                0,
+                heap_invoke as *const () as usize,
+            ])
+        });
+
+        let mut_vtbl = Box::new([
+            AtomicUsize::new(base[0]),
+            AtomicUsize::new(base[1]),
+            AtomicUsize::new(base[2]),
+            AtomicUsize::new(base[3]),
+            AtomicUsize::new(base[4]),
+        ]);
+        let mut_vtbl_ptr = std::ptr::addr_of!(*mut_vtbl);
+        let cb = Box::new(WatchedCb {
+            vtbl: AtomicUsize::new(mut_vtbl_ptr as usize),
+            refs: AtomicU32::new(1),
+            add_refs: AtomicU32::new(0),
+            releases: AtomicU32::new(0),
+            get_params_calls: AtomicU32::new(0),
+            invokes: AtomicU32::new(0),
+            stale_releases: AtomicU32::new(0),
+            stale_invokes: AtomicU32::new(0),
+            swap_vtbl_on_addref: AtomicUsize::new(0),
+            tamper_slot_on_addref: AtomicUsize::new(0),
+            tamper_slot_on_params: AtomicUsize::new(0),
+            params_flags: AtomicU32::new(0),
+            params_queue: AtomicU32::new(MFASYNC_CALLBACK_QUEUE_STANDARD),
+            tamper_target: stale[4],
+            mutable_vtbl: mut_vtbl_ptr,
+        });
+        let cb_ptr = std::ptr::addr_of!(*cb) as *mut c_void;
+
+        // 1. AddRef mutates Invoke slot: retain fails and balances Release on intact slot 2.
+        cb.tamper_slot_on_addref.store(4, Ordering::Release);
+        let mut res = null_mut();
+        assert_eq!(create_async_result(null_mut(), cb_ptr, null_mut(), &mut res), E_INVALIDARG);
+        assert!(res.is_null());
+        assert_eq!(cb.add_refs.load(Ordering::Acquire), 1);
+        assert_eq!(cb.releases.load(Ordering::Acquire), 1);
+        assert_eq!(cb.refs.load(Ordering::Acquire), 1);
+        assert_eq!(cb.stale_releases.load(Ordering::Acquire), 0);
+        mut_vtbl[4].store(base[4], Ordering::Release);
+
+        // 2. AddRef swaps vtable: retain fails and Drop does not call stale Release.
+        cb.swap_vtbl_on_addref.store(stale.as_ptr() as usize, Ordering::Release);
+        assert_eq!(create_async_result(null_mut(), cb_ptr, null_mut(), &mut res), E_INVALIDARG);
+        assert!(res.is_null());
+        assert_eq!(cb.releases.load(Ordering::Acquire), 1);
+        assert_eq!(cb.stale_releases.load(Ordering::Acquire), 0);
+        cb.vtbl.store(mut_vtbl_ptr as usize, Ordering::Release);
+        cb.refs.store(1, Ordering::Release);
+
+        assert_eq!(rtworkq::RtwqStartup(), S_OK);
+
+        // 3. Native AsyncResultObj revalidates its original CallbackWatch before reacquiring.
+        assert_eq!(create_async_result(null_mut(), cb_ptr, null_mut(), &mut res), S_OK);
+        let add_before = cb.add_refs.load(Ordering::Acquire);
+        let params_before = cb.get_params_calls.load(Ordering::Acquire);
+        let invokes_before = cb.invokes.load(Ordering::Acquire);
+        cb.vtbl.store(stale.as_ptr() as usize, Ordering::Release);
+        let mut key = 0u64;
+        assert_eq!(invoke_callback(res), E_INVALIDARG);
+        assert_eq!(put_work_item_ex2(MFASYNC_CALLBACK_QUEUE_STANDARD, 0, res), E_INVALIDARG);
+        assert_eq!(validate_target(res), Err(E_INVALIDARG));
+        assert_eq!(schedule_work_item_ex(res, -10, &mut key), E_INVALIDARG);
+        assert_eq!(key, 0);
+        assert_eq!(cb.add_refs.load(Ordering::Acquire), add_before);
+        assert_eq!(cb.get_params_calls.load(Ordering::Acquire), params_before);
+        assert_eq!(cb.invokes.load(Ordering::Acquire), invokes_before);
+        assert_eq!(cb.stale_invokes.load(Ordering::Acquire), 0);
+        assert_eq!(com_call_release(res), 0);
+        assert_eq!(cb.stale_releases.load(Ordering::Acquire), 0);
+        cb.vtbl.store(mut_vtbl_ptr as usize, Ordering::Release);
+        cb.refs.store(1, Ordering::Release);
+
+        // 4. Heap-allocated callback freed/reused after create_async_result is rejected.
+        let heap_hits = AtomicU32::new(0);
+        let view = crate::heap::ProcessView::new(std::mem::size_of::<HeapCb>()).unwrap();
+        std::ptr::write(
+            view.as_ptr().cast::<HeapCb>(),
+            HeapCb {
+                vtbl: AtomicUsize::new(heap_vtbl.as_ptr() as usize),
+                hits: std::ptr::addr_of!(heap_hits),
+            },
+        );
+        let mut heap_res = null_mut();
+        assert_eq!(create_async_result(null_mut(), view.as_ptr(), null_mut(), &mut heap_res), S_OK);
+        assert_eq!(heap_hits.load(Ordering::Acquire), 1);
+        drop(view);
+        let replacement = crate::heap::ProcessView::new(std::mem::size_of::<HeapCb>()).unwrap();
+        std::ptr::write(
+            replacement.as_ptr().cast::<HeapCb>(),
+            HeapCb {
+                vtbl: AtomicUsize::new(heap_vtbl.as_ptr() as usize),
+                hits: std::ptr::addr_of!(heap_hits),
+            },
+        );
+        assert_eq!(invoke_callback(heap_res), E_INVALIDARG);
+        assert_eq!(validate_target(heap_res), Err(E_INVALIDARG));
+        assert_eq!(com_call_release(heap_res), 0);
+        assert_eq!(heap_hits.load(Ordering::Acquire), 1);
+        drop(replacement);
+
+        // 5. GetParameters tampering rejects both invoke_callback and serial put_work_item_ex2.
+        assert_eq!(create_async_result(null_mut(), cb_ptr, null_mut(), &mut res), S_OK);
+        cb.tamper_slot_on_params.store(4, Ordering::Release);
+        assert_eq!(invoke_callback(res), E_POINTER);
+        assert_eq!(cb.invokes.load(Ordering::Acquire), invokes_before);
+        assert_eq!(cb.stale_invokes.load(Ordering::Acquire), 0);
+        mut_vtbl[4].store(base[4], Ordering::Release);
+
+        let mut serial = 0u32;
+        assert_eq!(allocate_serial_work_queue(MFASYNC_CALLBACK_QUEUE_STANDARD, &mut serial), S_OK);
+        cb.params_flags.store(MFASYNC_REPLY_CALLBACK, Ordering::Release);
+        cb.params_queue.store(serial, Ordering::Release);
+        cb.tamper_slot_on_params.store(4, Ordering::Release);
+        assert_eq!(put_work_item_ex2(serial, 0, res), E_POINTER);
+        assert_eq!(cb.invokes.load(Ordering::Acquire), invokes_before);
+        assert_eq!(cb.stale_invokes.load(Ordering::Acquire), 0);
+        mut_vtbl[4].store(base[4], Ordering::Release);
+        cb.params_flags.store(0, Ordering::Release);
+        cb.params_queue.store(MFASYNC_CALLBACK_QUEUE_STANDARD, Ordering::Release);
+        assert_eq!(com_call_release(res), 0);
+        assert_eq!(rtworkq::RtwqUnlockWorkQueue(serial), S_OK);
+
+        // 6. Replacement while queued blocks AsyncTarget::invoke and CallbackRef::drop.
+        let mut priv_q = 0u32;
+        assert_eq!(rtworkq::RtwqAllocateWorkQueue(rtworkq::RTWQ_STANDARD_WORKQUEUE, &mut priv_q), S_OK);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let limit = Duration::from_secs(3);
+
+        let mut blocker_ar = null_mut();
+        assert_eq!(create_async_result(null_mut(), null_mut(), null_mut(), &mut blocker_ar), S_OK);
+        let blocker_ev = crate::kernel32::threads::CreateEventW(null_mut(), 0, 0, std::ptr::null());
+        assert!(!blocker_ev.is_null());
+        (*blocker_ar.cast::<AsyncResultObj>()).pub_hdr.h_event.store(blocker_ev as usize, Ordering::Release);
+        assert_eq!(
+            queue_control_item(
+                priv_q,
+                blocker_ar,
+                Box::new(move || {
+                    let _ = entered_tx.send(());
+                    gate_rx.recv_timeout(limit).map_or(E_FAIL, |()| S_OK)
+                }),
+                Box::new(|| {}),
+            ),
+            S_OK
+        );
+        assert_eq!(com_call_release(blocker_ar), 1);
+        entered_rx.recv_timeout(limit).unwrap();
+
+        assert_eq!(create_async_result(null_mut(), cb_ptr, null_mut(), &mut res), S_OK);
+        assert_eq!(put_work_item_ex2(priv_q, 0, res), S_OK);
+        assert_eq!(com_call_release(res), 1);
+
+        let mut sentinel_ar = null_mut();
+        assert_eq!(create_async_result(null_mut(), null_mut(), null_mut(), &mut sentinel_ar), S_OK);
+        let sentinel_ev = crate::kernel32::threads::CreateEventW(null_mut(), 0, 0, std::ptr::null());
+        assert!(!sentinel_ev.is_null());
+        (*sentinel_ar.cast::<AsyncResultObj>()).pub_hdr.h_event.store(sentinel_ev as usize, Ordering::Release);
+        assert_eq!(
+            queue_control_item(
+                priv_q,
+                sentinel_ar,
+                Box::new(|| S_OK),
+                Box::new(move || {
+                    let _ = done_tx.send(());
+                }),
+            ),
+            S_OK
+        );
+        assert_eq!(com_call_release(sentinel_ar), 1);
+
+        // Swap the callback's vtable before the queued target runs.
+        cb.vtbl.store(stale.as_ptr() as usize, Ordering::Release);
+        gate_tx.send(()).unwrap();
+        done_rx.recv_timeout(limit).unwrap();
+
+        assert_eq!(cb.invokes.load(Ordering::Acquire), invokes_before);
+        assert_eq!(cb.stale_invokes.load(Ordering::Acquire), 0);
+        assert_eq!(cb.stale_releases.load(Ordering::Acquire), 0);
+        assert_eq!(rtworkq::RtwqUnlockWorkQueue(priv_q), S_OK);
+        assert_eq!(rtworkq::RtwqShutdown(), S_OK);
+    }
+}
+
+#[test]
+fn optional_get_parameters_and_foreign_addref_tampering() {
+    use crate::kernel32::threads::{CloseHandle, CreateEventW, WaitForSingleObject};
+    use crate::misc::rtworkq;
+    use std::ptr::null_mut;
+
+    #[repr(C)]
+    struct OptionalParamsCb {
+        vtbl: AtomicUsize,
+        refs: AtomicU32,
+        add_refs: AtomicU32,
+        invoked: AtomicU32,
+        done_mu: Mutex<u32>,
+        done_cv: Condvar,
+    }
+
+    unsafe extern "win64" fn opt_add_ref(this: usize) -> u32 {
+        let cb = &*(this as *const OptionalParamsCb);
+        cb.add_refs.fetch_add(1, Ordering::AcqRel);
+        cb.refs.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    unsafe extern "win64" fn opt_release(this: usize) -> u32 {
+        let cb = &*(this as *const OptionalParamsCb);
+        cb.refs.fetch_sub(1, Ordering::AcqRel).saturating_sub(1)
+    }
+
+    unsafe extern "win64" fn opt_invoke(this: usize, _result: *mut c_void) -> HRESULT {
+        let cb = &*(this as *const OptionalParamsCb);
+        let count = cb.invoked.fetch_add(1, Ordering::AcqRel) + 1;
+        let mut done = cb.done_mu.lock().unwrap_or_else(|e| e.into_inner());
+        *done = count;
+        cb.done_cv.notify_all();
+        S_OK
+    }
+
+    #[allow(dead_code)]
+    #[repr(C)]
+    struct ForeignTamperingResult {
+        hdr: MfAsyncResultHeader,
+        refs: AtomicU32,
+        tamper_cb: AtomicUsize,
+        replacement_vtbl: usize,
+    }
+
+    unsafe extern "win64" fn f_qi(
+        _this: usize,
+        _riid: *const Guid,
+        out: *mut *mut c_void,
+    ) -> HRESULT {
+        if !out.is_null() {
+            std::ptr::write_unaligned(out, null_mut());
+        }
+        E_NOINTERFACE
+    }
+
+    unsafe extern "win64" fn f_add_ref(this: usize) -> u32 {
+        let ar = &*(this as *const ForeignTamperingResult);
+        let refs = ar.refs.fetch_add(1, Ordering::AcqRel) + 1;
+        let cb = ar.tamper_cb.swap(0, Ordering::AcqRel);
+        if cb != 0 {
+            (&*(cb as *const OptionalParamsCb))
+                .vtbl
+                .store(ar.replacement_vtbl, Ordering::Release);
+        }
+        refs
+    }
+
+    unsafe extern "win64" fn f_release(this: usize) -> u32 {
+        let ar = &*(this as *const ForeignTamperingResult);
+        ar.refs.fetch_sub(1, Ordering::AcqRel).saturating_sub(1)
+    }
+
+    fn wait_for(cb: &OptionalParamsCb, expected: u32) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut done = cb.done_mu.lock().unwrap_or_else(|e| e.into_inner());
+        while *done < expected {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            assert!(!rem.is_zero(), "timed out waiting for optional GetParameters callback");
+            done = cb.done_cv.wait_timeout(done, rem).unwrap_or_else(|e| e.into_inner()).0;
+        }
+    }
+
+    unsafe {
+        static OPT_VTBL: OnceLock<[usize; 5]> = OnceLock::new();
+        let opt_vtbl = OPT_VTBL.get_or_init(|| {
+            register_vtable([
+                0,
+                opt_add_ref as *const () as usize,
+                opt_release as *const () as usize,
+                0,
+                opt_invoke as *const () as usize,
+            ])
+        });
+        static ALT_VTBL: OnceLock<[usize; 5]> = OnceLock::new();
+        let alt_vtbl = ALT_VTBL.get_or_init(|| {
+            register_vtable([
+                0,
+                opt_add_ref as *const () as usize,
+                opt_release as *const () as usize,
+                0,
+                opt_invoke as *const () as usize,
+            ])
+        });
+        static BAD_PARAMS_VTBL: OnceLock<[usize; 5]> = OnceLock::new();
+        let bad_params_vtbl = BAD_PARAMS_VTBL.get_or_init(|| {
+            let mut slots = [
+                0,
+                opt_add_ref as *const () as usize,
+                opt_release as *const () as usize,
+                0,
+                opt_invoke as *const () as usize,
+            ];
+            let _ = register_vtable(slots);
+            slots[3] = 0x1234;
+            slots
+        });
+        static FOREIGN_VTBL: OnceLock<[usize; 3]> = OnceLock::new();
+        let foreign_vtbl = FOREIGN_VTBL.get_or_init(|| {
+            register_vtable([
+                f_qi as *const () as usize,
+                f_add_ref as *const () as usize,
+                f_release as *const () as usize,
+            ])
+        });
+
+        let cb = Box::new(OptionalParamsCb {
+            vtbl: AtomicUsize::new(opt_vtbl.as_ptr() as usize),
+            refs: AtomicU32::new(1),
+            add_refs: AtomicU32::new(0),
+            invoked: AtomicU32::new(0),
+            done_mu: Mutex::new(0),
+            done_cv: Condvar::new(),
+        });
+        let cb_ptr = std::ptr::addr_of!(*cb) as *mut c_void;
+
+        assert_eq!(callback_preferred_queue(cb_ptr), MFASYNC_CALLBACK_QUEUE_STANDARD);
+
+        // Non-zero invalid GetParameters slot is still rejected.
+        let bad_cb = Box::new(OptionalParamsCb {
+            vtbl: AtomicUsize::new(bad_params_vtbl.as_ptr() as usize),
+            refs: AtomicU32::new(1),
+            add_refs: AtomicU32::new(0),
+            invoked: AtomicU32::new(0),
+            done_mu: Mutex::new(0),
+            done_cv: Condvar::new(),
+        });
+        let mut res = null_mut();
+        assert_eq!(
+            create_async_result(
+                null_mut(),
+                std::ptr::addr_of!(*bad_cb) as *mut c_void,
+                null_mut(),
+                &mut res,
+            ),
+            E_INVALIDARG
+        );
+        assert!(res.is_null());
+
+        assert_eq!(rtworkq::RtwqStartup(), S_OK);
+
+        // Optional NULL GetParameters works on standard and serial work queues.
+        assert_eq!(create_async_result(null_mut(), cb_ptr, null_mut(), &mut res), S_OK);
+        assert_eq!(invoke_callback(res), S_OK);
+        wait_for(&cb, 1);
+
+        let mut serial = 0u32;
+        assert_eq!(allocate_serial_work_queue(MFASYNC_CALLBACK_QUEUE_STANDARD, &mut serial), S_OK);
+        assert_eq!(put_work_item_ex2(serial, 0, res), S_OK);
+        wait_for(&cb, 2);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while cb.refs.load(Ordering::Acquire) != 2 {
+            assert!(Instant::now() < deadline, "worker did not release queued result");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(rtworkq::RtwqUnlockWorkQueue(serial), S_OK);
+        assert_eq!(com_call_release(res), 0);
+        assert_eq!(cb.refs.load(Ordering::Acquire), 1);
+
+        // Foreign MFASYNCRESULT with optional GetParameters callback + hEvent signals both.
+        let event = CreateEventW(null_mut(), 1, 0, std::ptr::null());
+        assert!(!event.is_null());
+        let foreign = Box::new(ForeignTamperingResult {
+            hdr: MfAsyncResultHeader {
+                vtbl: foreign_vtbl.as_ptr(),
+                overlapped: std::cell::UnsafeCell::new([0u8; 32]),
+                p_callback: cb_ptr as usize,
+                hr_status_result: AtomicI32::new(S_OK),
+                dw_bytes_transferred: AtomicU32::new(0),
+                h_event: AtomicUsize::new(event as usize),
+            },
+            refs: AtomicU32::new(1),
+            tamper_cb: AtomicUsize::new(0),
+            replacement_vtbl: alt_vtbl.as_ptr() as usize,
+        });
+        let foreign_ptr = std::ptr::addr_of!(*foreign) as *mut c_void;
+        assert_eq!(invoke_callback(foreign_ptr), S_OK);
+        wait_for(&cb, 3);
+        assert_eq!(WaitForSingleObject(event, 3000), 0);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while foreign.refs.load(Ordering::Acquire) != 1 || cb.refs.load(Ordering::Acquire) != 1 {
+            assert!(Instant::now() < deadline, "foreign result or callback leaked reference");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        // Foreign MFASYNCRESULT::AddRef swapping callback vtable rejects before callback AddRef.
+        let add_before = cb.add_refs.load(Ordering::Acquire);
+        foreign.tamper_cb.store(cb_ptr as usize, Ordering::Release);
+        assert_eq!(invoke_callback(foreign_ptr), E_INVALIDARG);
+        assert_eq!(cb.add_refs.load(Ordering::Acquire), add_before);
+        assert_eq!(cb.invoked.load(Ordering::Acquire), 3);
+        assert_eq!(foreign.refs.load(Ordering::Acquire), 1);
+
+        assert_eq!(rtworkq::RtwqShutdown(), S_OK);
+        assert_eq!(CloseHandle(event), 1);
     }
 }

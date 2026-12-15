@@ -370,7 +370,7 @@ impl Operation {
     }
 }
 
-pub(super) fn find_named<'a>(
+pub(crate) fn find_named<'a>(
     names: &'a std::collections::HashMap<String, Arc<dyn KObject>>,
     name: &str,
     insensitive: bool,

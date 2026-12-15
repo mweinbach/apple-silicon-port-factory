@@ -61,10 +61,8 @@
 //! ## Withheld Wine 12 exceptions
 //! - Absent from retail x64 `kernel32.dll`: `ConsoleSubst`.
 //! - Console APIs with no corresponding guest-visible backend:
-//!   `InvalidateConsoleDIBits` (`#926`, RVA `0x73630`, requires unsupported
-//!   `CONSOLE_GRAPHICS_BUFFER`), `RegisterConsoleOS2` (`#1239`, RVA `0x72f80`),
-//!   `SetConsoleCursor` (`#1321`, RVA `0x72860`), `SetConsoleLocalEUDC` (`#1333`,
-//!   RVA `0x730a0`), `SetConsoleOS2OemFormat` (`#1340`, RVA `0x73220`).
+//!   `RegisterConsoleOS2` (`#1239`, RVA `0x72f80`),
+//!   `SetConsoleOS2OemFormat` (`#1340`, RVA `0x73220`).
 //! - CSRSS `basesrv` 16-bit NTVDM/WOW process-launch RPCs with no 16-bit VDM
 //!   task launcher in this runtime (3): `GetNextVDMCommand` (`#687`, RVA `0x5f140`),
 //!   `RegisterWowExec` (`#1246`, RVA `0x60050`, raw `NTSTATUS` return),
@@ -658,6 +656,7 @@ mod tests {
             "ExitVDM",
             "GetVDMCurrentDirectories",
             "RegisterWowBaseHandlers",
+            "SetConsoleLocalEUDC",
             "SetVDMCurrentDirectories",
         ] {
             let ptr = crate::lookup("kernel32.dll", name).expect(name);
@@ -669,11 +668,8 @@ mod tests {
         for withheld in [
             "ConsoleSubst",
             "GetNextVDMCommand",
-            "InvalidateConsoleDIBits",
             "RegisterConsoleOS2",
             "RegisterWowExec",
-            "SetConsoleCursor",
-            "SetConsoleLocalEUDC",
             "SetConsoleOS2OemFormat",
             "VDMOperationStarted",
         ] {

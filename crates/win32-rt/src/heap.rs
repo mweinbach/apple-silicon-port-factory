@@ -71,6 +71,243 @@ pub fn process_heap() -> *mut c_void {
 static PROCESS_PAYLOAD: AtomicUsize = AtomicUsize::new(0);
 static PROCESS_OVERHEAD: AtomicUsize = AtomicUsize::new(0);
 
+// Some APIs accept only their own results for release, but callers may
+// also release the same blocks via LocalFree. Retire the association
+// before the allocator can recycle the address.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResultOwner {
+    CredFree,
+    SspiIdentity,
+}
+struct ResultBlock {
+    owner: ResultOwner,
+    wipe_len: usize,
+}
+type ResultTable = BTreeMap<usize, ResultBlock>;
+static RESULT_COUNT: AtomicUsize = AtomicUsize::new(0);
+static RESULTS: Mutex<ResultTable> = Mutex::new(BTreeMap::new());
+
+impl ResultOwner {
+    pub(crate) fn register(self, addr: usize) {
+        self.register_with_wipe(addr, 0);
+    }
+
+    pub(crate) fn register_with_wipe(self, addr: usize, wipe_len: usize) {
+        if crate::shadow::heap_on() {
+            return;
+        }
+        let mut results = crate::thread::defer_lock(&RESULTS);
+        results.insert(addr, ResultBlock { owner: self, wipe_len });
+        RESULT_COUNT.store(results.len(), Ordering::Release);
+    }
+
+    // MOVABLE is held by the caller. Raw heap operations bypass MOVABLE,
+    // so keep the result identity pinned through validation and retirement.
+    pub(crate) unsafe fn free_fixed(self, p: *mut c_void) {
+        if crate::shadow::heap_on() || borrowed(p) {
+            return;
+        }
+        let addr = p as usize;
+        let mut results = crate::thread::defer_lock(&RESULTS);
+        let Some(result) = results.get(&addr) else { return };
+        if result.owner != self {
+            return;
+        }
+        let Some(block) = checked_header(p, true) else { return };
+        if block.owner != process_heap()
+            || crate::kernel32::memory::accessible_host_end(block.ptr as usize, true)
+                .is_none_or(|end| end < addr)
+        {
+            return;
+        }
+        // Wipe the original extent only. Neither a caller-edited heap
+        // header nor an interior pointer specifies the length.
+        if result.wipe_len != 0 {
+            if block.size != result.wipe_len
+                || crate::kernel32::memory::inaccessible(addr, result.wipe_len, true).is_some()
+            {
+                return;
+            }
+            for i in 0..result.wipe_len {
+                p.cast::<u8>().add(i).write_volatile(0);
+            }
+        }
+        release(block.ptr);
+        results.remove(&addr);
+        RESULT_COUNT.store(results.len(), Ordering::Release);
+    }
+}
+
+// Watch caller-owned output ranges across callbacks, including interior
+// pointers. HeapSize cannot distinguish a free followed by same-address reuse.
+// Normal allocations need no tracking. Releases only take the lock while a
+// caller is watching. Lock order: custom heap -> watches -> guest VM.
+static WATCH_COUNT: AtomicUsize = AtomicUsize::new(0);
+static WATCHES: Mutex<BTreeMap<usize, (usize, usize)>> = Mutex::new(BTreeMap::new());
+
+pub(crate) struct OutputWatch(usize);
+
+/// A guest output borrowed across a callback or a blocking operation.
+/// Watch heap retirement even for interior pointers and pin registered
+/// mappings by generation for the duration of the final copy.
+pub(crate) struct OutputSpan {
+    addr: usize,
+    len: usize,
+    watch: OutputWatch,
+    reservation: Option<crate::kernel32::memory::GuestReservation>,
+    writable: fn(usize, usize) -> bool,
+}
+
+impl OutputSpan {
+    pub(crate) unsafe fn capture(
+        addr: usize,
+        len: usize,
+        writable: fn(usize, usize) -> bool,
+    ) -> Option<Self> {
+        let watch = OutputWatch::new(addr, len)?;
+        if !writable(addr, len) {
+            return None;
+        }
+        let reservation = private_output_reservation(addr, len).ok()?;
+        Some(Self { addr, len, watch, reservation, writable })
+    }
+
+    /// For a mixed direct/staged pair, the VM writer must pin both
+    /// generations under one lock rather than nesting two publish calls.
+    pub(crate) fn io_watch(&self) -> Option<(&OutputWatch, Option<u64>)> {
+        (self.writable)(self.addr, self.len)
+            .then(|| (&self.watch, self.reservation.map(|r| r.generation())))
+    }
+
+    /// Only copy prepared bytes inside `write`. The heap watch and possibly
+    /// the VM lock are held. Neither span can be retired between writes.
+    pub(crate) fn publish(&self, other: Option<&Self>, write: impl FnOnce()) -> bool {
+        let mut spans = Vec::with_capacity(2);
+        for out in std::iter::once(self).chain(other) {
+            if !(out.writable)(out.addr, out.len) {
+                return false;
+            }
+            if let Some(token) = out.reservation {
+                spans.push((token, out.addr, out.len, true));
+            }
+        }
+        let pin = || {
+            if spans.is_empty() {
+                write();
+                true
+            } else {
+                crate::kernel32::memory::with_heap_spans(&spans, write).is_some()
+            }
+        };
+        match other {
+            Some(out) => self.watch.with_pair(&out.watch, pin),
+            None => self.watch.with_live(pin),
+        }
+        .unwrap_or(false)
+    }
+}
+
+impl OutputWatch {
+    pub(crate) fn new(start: usize, len: usize) -> Option<Self> {
+        static NEXT: AtomicUsize = AtomicUsize::new(1);
+        if crate::shadow::heap_on() || len == 0 {
+            return None;
+        }
+        let end = start.checked_add(len)?;
+        let mut watches = crate::thread::defer_lock(&WATCHES);
+        if watches.len() >= 4096 {
+            return None;
+        }
+        let id = NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1)).ok()?;
+        watches.insert(id, (start, end));
+        WATCH_COUNT.fetch_add(1, Ordering::Release);
+        Some(Self(id))
+    }
+
+    /// The closure must not enter the heap or call guest code.
+    pub(crate) fn with_live<T>(&self, write: impl FnOnce() -> T) -> Option<T> {
+        let watches = crate::thread::defer_lock(&WATCHES);
+        watches.get(&self.0)?;
+        Some(write())
+    }
+
+    /// The closure must not enter the heap or call guest code.
+    pub(crate) fn with_pair<T>(&self, other: &Self, write: impl FnOnce() -> T) -> Option<T> {
+        Self::with_all([self, other], write)
+    }
+
+    pub(crate) fn with_all<T, const N: usize>(
+        outputs: [&Self; N], write: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let watches = crate::thread::defer_lock(&WATCHES);
+        for output in outputs {
+            watches.get(&output.0)?;
+        }
+        Some(write())
+    }
+}
+
+impl Drop for OutputWatch {
+    fn drop(&mut self) {
+        let mut watches = crate::thread::defer_lock(&WATCHES);
+        watches.remove(&self.0);
+        WATCH_COUNT.fetch_sub(1, Ordering::Release);
+    }
+}
+
+#[inline]
+fn retire_range(start: usize, size: usize) {
+    if WATCH_COUNT.load(Ordering::Acquire) != 0 && !crate::shadow::heap_on() {
+        let end = start.saturating_add(size);
+        crate::thread::defer_lock(&WATCHES).retain(|_, (lo, hi)| *lo >= end || *hi <= start);
+    }
+}
+
+// A readable header does not guarantee we can write the whole slot. Keep
+// publishers out during the VM check and invalidate only on a committed
+// mutation. Lock order: private heap -> watches -> VM.
+fn retire_on_vm_write(start: usize, size: usize, write: impl FnOnce() -> Option<()>) -> Option<()> {
+    let mut watches = crate::thread::defer_lock(&WATCHES);
+    write()?;
+    let end = start.saturating_add(size);
+    watches.retain(|_, (lo, hi)| *lo >= end || *hi <= start);
+    Some(())
+}
+
+// Pin before reading the header. An API-specific release could otherwise
+// retire the allocation between header validation and free/realloc. Keep
+// the entry through allocator failure and publish removal only on success.
+struct ResultPin {
+    addr: usize,
+    entries: crate::thread::DeferLockGuard<std::sync::MutexGuard<'static, ResultTable>>,
+}
+
+impl ResultPin {
+    #[inline]
+    fn acquire(p: *mut c_void) -> Option<Self> {
+        if RESULT_COUNT.load(Ordering::Acquire) == 0 || crate::shadow::heap_on() {
+            return None;
+        }
+        let addr = p as usize;
+        let entries = crate::thread::defer_lock(&RESULTS);
+        entries.contains_key(&addr).then_some(Self { addr, entries })
+    }
+
+    fn retire(mut self) {
+        self.entries.remove(&self.addr);
+        RESULT_COUNT.store(self.entries.len(), Ordering::Release);
+    }
+}
+
+// The guest can shrink the apparent size in a process-heap header before
+// freeing it. Invalidate interior watches across the actual host allocation.
+#[inline]
+unsafe fn retire_host_watches(h: *mut Header) {
+    if WATCH_COUNT.load(Ordering::Acquire) != 0 && !crate::shadow::heap_on() {
+        retire_range(h as usize, libc::malloc_size(h.cast()));
+    }
+}
+
 pub(crate) const ENTRY_OVERHEAD: usize = HDR;
 
 pub(crate) fn process_heap_usage() -> (usize, usize) {
@@ -99,6 +336,9 @@ pub(crate) fn compact_capacity(handle: *mut c_void, flags: u32) -> Result<usize,
 static NEXT_HEAP: AtomicUsize = AtomicUsize::new(0x0002_0000);
 
 struct PrivateHeap {
+    // Process-owned heap for translated x86 bytes. Never selected by an
+    // allocation flag supplied by a caller.
+    code_heap: bool,
     // A weak snapshot identifies this heap across handle reuse. Only an
     // active enumeration callback or usage snapshot holds an additional strong reference.
     identity: Arc<()>,
@@ -129,7 +369,23 @@ pub fn create_heap() -> *mut c_void {
 }
 
 pub(crate) fn create_with_options(flags: u32, limit: usize) -> *mut c_void {
+    create_private_heap(flags, limit, false)
+}
+
+pub(crate) fn process_code_heap() -> *mut c_void {
+    if crate::shadow::heap_on() || !cfg!(target_arch = "aarch64") {
+        return null_mut();
+    }
+    create_private_heap(0x40000, usize::MAX, true)
+}
+
+fn create_private_heap(flags: u32, limit: usize, code_heap: bool) -> *mut c_void {
     let mut heaps = crate::thread::defer_lock(custom_heaps());
+    if code_heap {
+        if let Some((&id, _)) = heaps.iter().find(|(_, h)| h.code_heap) {
+            return id as usize as *mut c_void;
+        }
+    }
     // Never overwrite a live allocation set on 32-bit ID wrap.
     for _ in 0..=u16::MAX {
         let id = NEXT_HEAP.fetch_add(0x1_0000, Ordering::Relaxed) as u32;
@@ -139,6 +395,7 @@ pub(crate) fn create_with_options(flags: u32, limit: usize) -> *mut c_void {
         heaps.insert(
             id,
             PrivateHeap {
+                code_heap,
                 identity: Arc::new(()),
                 blocks: BTreeMap::new(),
                 segments: Vec::new(),
@@ -309,6 +566,9 @@ fn with_heap<T>(
     let mut map = custom_heaps().lock().unwrap_or_else(|e| e.into_inner());
     loop {
         let heap = map.get_mut(&id).ok_or(STATUS_INVALID_HANDLE)?;
+        if heap.code_heap && crate::shadow::heap_on() {
+            return Err(STATUS_NOT_SUPPORTED);
+        }
         if flags & HEAP_NO_SERIALIZE != 0
             || heap
                 .owner
@@ -385,18 +645,34 @@ unsafe fn alloc_in_vm_segments(
     flags: u32,
     slot_len: usize,
 ) -> Result<(usize, segment::BlockMeta), NTSTATUS> {
-    for seg in &mut heap.segments {
-        if let Some(hit) = seg.try_alloc(id, size, flags, slot_len) {
-            return Ok(hit);
+    if !heap.code_heap {
+        for seg in &mut heap.segments {
+            if let Some(hit) = seg.try_alloc(id, size, flags, slot_len) {
+                return Ok(hit);
+            }
         }
     }
-    let existing_owned = heap.segments.iter().filter(|s| !s.is_user()).count();
     segment::check_segment_capacity(heap.segments.len())?;
-    let reserve = segment::choose_owned_reserve(heap.limit, existing_owned, slot_len)
-        .ok_or(STATUS_NO_MEMORY)?;
     let seg_id = heap.next_seg_id;
     heap.next_seg_id = heap.next_seg_id.wrapping_add(1);
-    let mut seg = segment::HeapSegment::new_owned(seg_id, reserve, slot_len)?;
+    let mut seg = if heap.code_heap {
+        // Charge complete host mappings, including retained slack after a
+        // shrink and both reservations during a move. Bound the commit before
+        // the VM creates page records or HEAP_ZERO_MEMORY touches any pages.
+        const CODE_HEAP_BUDGET: usize = 256 << 20;
+        let available = heap.segments.iter().fold(CODE_HEAP_BUDGET, |free, s| {
+            free.saturating_sub(s.reservation().size())
+        });
+        if slot_len > available {
+            return Err(STATUS_NO_MEMORY);
+        }
+        segment::HeapSegment::new_code_block(seg_id, slot_len)?
+    } else {
+        let existing_owned = heap.segments.iter().filter(|s| !s.is_user()).count();
+        let reserve = segment::choose_owned_reserve(heap.limit, existing_owned, slot_len)
+            .ok_or(STATUS_NO_MEMORY)?;
+        segment::HeapSegment::new_owned(seg_id, reserve, slot_len)?
+    };
     let Some(hit) = seg.try_alloc(id, size, flags, slot_len) else {
         let _ = crate::kernel32::memory::release_guest_owned(seg.reservation());
         return Err(STATUS_NO_MEMORY);
@@ -415,10 +691,13 @@ pub unsafe fn destroy_heap(heap_handle: *mut c_void) -> bool {
         let Some(heap) = heaps.get(&id) else {
             return false;
         };
-        if heap.owner.is_some() || Arc::strong_count(&heap.identity) != 1 {
+        if heap.code_heap || heap.owner.is_some() || Arc::strong_count(&heap.identity) != 1 {
             return false;
         }
         let removed = heaps.remove(&id).unwrap();
+        for seg in &removed.segments {
+            retire_range(seg.base(), seg.reserved_size());
+        }
         segment::unregister_private_blocks(id, removed.blocks.keys().copied());
         crate::ntdll::rtl_heap_ext::on_heap_destroy(heap_handle);
         removed
@@ -529,7 +808,7 @@ fn view_bucket(addr: usize) -> &'static AtomicUsize {
     &VIEW_BUCKETS[((addr >> 4) ^ (addr >> 16)) % VIEW_BUCKETS.len()]
 }
 
-fn borrowed(p: *mut c_void) -> bool {
+pub(crate) fn borrowed(p: *mut c_void) -> bool {
     let addr = p as usize;
     view_bucket(addr).load(Ordering::Acquire) != 0
         && !crate::shadow::heap_on()
@@ -570,6 +849,7 @@ impl Drop for ProcessView {
         if views.remove(&self.address) != Some(self.size) {
             return;
         }
+        retire_range(self.address, self.size);
         // Use the original allocation size, never a guest-edited header.
         unsafe { libc::free((self.address - HDR) as *mut c_void) };
         PROCESS_PAYLOAD.fetch_sub(self.size, Ordering::Relaxed);
@@ -698,6 +978,27 @@ unsafe fn checked_header(p: *mut c_void, probe: bool) -> Option<CheckedHeader> {
     checked_header_with_meta(p, probe, None)
 }
 
+pub(crate) unsafe fn private_output_reservation(
+    addr: usize,
+    len: usize,
+) -> Result<Option<crate::kernel32::memory::GuestReservation>, ()> {
+    let Some((base, id, meta)) = segment::containing_private_block(addr) else {
+        use crate::kernel32::memory;
+        let last = addr.checked_add(len.checked_sub(1).ok_or(())?).ok_or(())?;
+        // A registered VM range must be pinnable. Never fall back to checking
+        // raw address permissions after a guest unmap/remap across a callback.
+        if memory::registered_view_pair(addr, last).iter().any(Option::is_some) {
+            return memory::borrow_heap_range(addr, len).map(Some).ok_or(());
+        }
+        return Ok(None);
+    };
+    let header = checked_header_with_meta(base as *mut c_void, true, Some((id, meta))).ok_or(())?;
+    if (addr - base).checked_add(len).ok_or(())? > header.size {
+        return Err(());
+    }
+    Ok(Some(meta.reservation))
+}
+
 unsafe fn header(p: *mut c_void) -> Option<CheckedHeader> {
     checked_header(p, false)
 }
@@ -710,10 +1011,15 @@ unsafe fn with_block<T>(
     handle: *mut c_void,
     flags: u32,
     p: *mut c_void,
-    probe: bool,
+    retire_on_success: bool,
     action: impl FnOnce(CheckedHeader, Option<&mut PrivateHeap>) -> Result<T, NTSTATUS>,
 ) -> Result<T, NTSTATUS> {
     with_heap(handle, flags, |heap| {
+        let pin = if retire_on_success && heap.is_none() {
+            ResultPin::acquire(p)
+        } else {
+            None
+        };
         let known = if let Some(h) = heap.as_ref() {
             let Some(&meta) = h.blocks.get(&(p as usize)) else {
                 return Err(STATUS_INVALID_PARAMETER);
@@ -722,14 +1028,19 @@ unsafe fn with_block<T>(
         } else {
             None
         };
-        let h = checked_header_with_meta(p, probe, known)
+        let h = checked_header_with_meta(p, true, known)
             .filter(|h| h.owner == handle)
             .ok_or(STATUS_INVALID_PARAMETER)?;
-        action(h, heap)
+        let result = action(h, heap)?;
+        if let Some(pin) = pin {
+            pin.retire();
+        }
+        Ok(result)
     })
 }
 
 unsafe fn release(h: *mut Header) {
+    retire_host_watches(h);
     addr_of_mut!((*h).magic).write_unaligned(0xDEAD_BEEF);
     if !crate::shadow::heap_on() {
         if owner(h) == process_heap() {
@@ -764,17 +1075,17 @@ pub(crate) unsafe fn free_in(handle: *mut c_void, flags: u32, p: *mut c_void) ->
                     .iter_mut()
                     .find(|s| s.id == meta.seg_id)
                     .ok_or(STATUS_UNSUCCESSFUL)?;
-                if seg
-                    .with_rw(meta.offset, HDR, || {
+                if retire_on_vm_write(h as usize, meta.slot_len, || {
+                    seg.with_rw(meta.offset, HDR, || {
                         addr_of_mut!((*h).magic).write_unaligned(0xDEAD_BEEF);
                     })
-                    .is_none()
+                }).is_none()
                 {
                     return Err(STATUS_ACCESS_VIOLATION);
                 }
                 seg.insert_free(meta.offset, meta.slot_len);
                 seg.live_count = seg.live_count.saturating_sub(1);
-                overflow = segment::take_releasable_overflow(&mut heap.segments, meta.seg_id);
+                overflow = segment::take_releasable_overflow(&mut heap.segments, meta.seg_id, heap.code_heap);
             } else {
                 release(h);
             }
@@ -811,6 +1122,7 @@ pub unsafe fn free(p: *mut c_void) -> bool {
         return false;
     }
     let _defer = crate::thread::TerminateDeferGuard::enter();
+    let pin = ResultPin::acquire(p);
     let Some(h) = header(p) else {
         log::error!("heap free of foreign/corrupt pointer {p:p} (caller should crash on Windows too); leaking");
         return false;
@@ -818,8 +1130,12 @@ pub unsafe fn free(p: *mut c_void) -> bool {
     let handle = h.owner;
     if handle == process_heap() {
         release(h.ptr);
+        if let Some(pin) = pin {
+            pin.retire();
+        }
         true
     } else {
+        drop(pin);
         free_in(handle, 0, p)
     }
 }
@@ -829,7 +1145,7 @@ pub unsafe fn size(p: *mut c_void) -> Option<usize> {
 }
 
 pub(crate) unsafe fn size_in(handle: *mut c_void, flags: u32, p: *const c_void) -> Option<usize> {
-    with_block(handle, flags, p.cast_mut(), true, |h, _| {
+    with_block(handle, flags, p.cast_mut(), false, |h, _| {
         Ok(h.size)
     })
     .ok()
@@ -858,7 +1174,7 @@ pub(crate) unsafe fn user_info(
 ) -> Result<(Option<*mut c_void>, u32), NTSTATUS> {
     static PROCESS_INFO: Mutex<()> = Mutex::new(());
     let write = value.is_some() || change.is_some();
-    with_block(handle, flags, p, true, |block, heap| {
+    with_block(handle, flags, p, false, |block, heap| {
         if write && heap.as_ref().is_some_and(|h| h.protected) {
             return Err(STATUS_ACCESS_VIOLATION);
         }
@@ -913,6 +1229,7 @@ pub unsafe fn realloc(p: *mut c_void, new_size: usize, zero: bool, in_place_only
         return null_mut();
     }
     let _defer = crate::thread::TerminateDeferGuard::enter();
+    let pin = ResultPin::acquire(p);
     let Some(h) = header(p) else {
         log::error!("heap realloc of foreign pointer {p:p}");
         return null_mut();
@@ -923,9 +1240,15 @@ pub unsafe fn realloc(p: *mut c_void, new_size: usize, zero: bool, in_place_only
     }
     let handle = h.owner;
     if handle == process_heap() {
-        // Keep the raw CRT path lock-free and avoid probing malloc_size twice.
-        realloc_block(h.ptr, None, p, new_size, flags).unwrap_or(null_mut())
+        let Ok(np) = realloc_block(h.ptr, None, p, new_size, flags) else {
+            return null_mut();
+        };
+        if let Some(pin) = pin {
+            pin.retire();
+        }
+        np
     } else {
+        drop(pin);
         realloc_with_flags(handle, p, new_size, flags).unwrap_or(null_mut())
     }
 }
@@ -993,7 +1316,7 @@ unsafe fn realloc_vm_block(
             .iter_mut()
             .find(|s| s.id == old_meta.seg_id)
             .ok_or(STATUS_UNSUCCESSFUL)?;
-        let updated = seg.with_rw(old_meta.offset, old_meta.slot_len, || {
+        let update = || {
             addr_of_mut!((*h).size).write_unaligned(new_size);
             addr_of_mut!((*h).user_info).write_unaligned(info as u8);
             addr_of_mut!((*h).user_flags).write_unaligned(((flags & HEAP_USER_FLAGS) >> 8) as u8);
@@ -1011,8 +1334,10 @@ unsafe fn realloc_vm_block(
             if info {
                 p.cast::<u8>().add(new_size).write_bytes(0, INFO_BYTES);
             }
-        });
-        if updated.is_none() {
+        };
+        if retire_on_vm_write(h as usize, old_meta.slot_len, || {
+            seg.with_rw(old_meta.offset, old_meta.slot_len, update)
+        }).is_none() {
             return Err(STATUS_ACCESS_VIOLATION);
         }
         seg.shrink_live_in_place(old_meta.offset, old_meta.slot_len, new_slot_len);
@@ -1032,7 +1357,7 @@ unsafe fn realloc_vm_block(
     let (np_addr, new_meta) = alloc_in_vm_segments(heap, id, new_size, flags, new_slot_len)?;
     let np = np_addr as *mut c_void;
     let copy_len = old.min(new_size);
-    let copied = {
+    let copied = retire_on_vm_write(h as usize, old_meta.slot_len, || {
         with_heap_spans(&[
             (old_meta.reservation, h as usize, old_meta.slot_len, true),
             (new_meta.reservation, np_addr - HDR, new_meta.slot_len, true),
@@ -1046,12 +1371,15 @@ unsafe fn realloc_vm_block(
             }
             addr_of_mut!((*h).magic).write_unaligned(0xDEAD_BEEF);
         })
-    };
+    });
     if copied.is_none() {
         // Roll back the newly allocated slot.
         if let Some(dst_seg) = heap.segments.iter_mut().find(|s| s.id == new_meta.seg_id) {
             dst_seg.insert_free(new_meta.offset, new_meta.slot_len);
             dst_seg.live_count = dst_seg.live_count.saturating_sub(1);
+        }
+        if let Some(res) = segment::take_releasable_overflow(&mut heap.segments, new_meta.seg_id, heap.code_heap) {
+            let _ = crate::kernel32::memory::release_guest_owned(res);
         }
         return Err(STATUS_ACCESS_VIOLATION);
     }
@@ -1059,7 +1387,7 @@ unsafe fn realloc_vm_block(
     let overflow = if let Some(old_seg) = heap.segments.iter_mut().find(|s| s.id == old_meta.seg_id) {
         old_seg.insert_free(old_meta.offset, old_meta.slot_len);
         old_seg.live_count = old_seg.live_count.saturating_sub(1);
-        segment::take_releasable_overflow(&mut heap.segments, old_meta.seg_id)
+        segment::take_releasable_overflow(&mut heap.segments, old_meta.seg_id, heap.code_heap)
     } else {
         None
     };
@@ -1096,6 +1424,7 @@ unsafe fn realloc_block(
         if new_size > old || total > old_total {
             return Err(STATUS_NO_MEMORY);
         }
+        retire_host_watches(h);
         p
     } else if crate::shadow::heap_on() {
         let id = addr_of!((*h).heap).read_unaligned();
@@ -1107,6 +1436,9 @@ unsafe fn realloc_block(
         release(h);
         np
     } else {
+        // Invalidate before handing the allocation to the host allocator.
+        // A failed reallocation conservatively cancels any pending copyout.
+        retire_host_watches(h);
         let base = libc::realloc(h.cast(), total).cast::<u8>();
         if base.is_null() {
             return Err(STATUS_NO_MEMORY);
@@ -1206,6 +1538,59 @@ pub unsafe fn aligned_realloc(p: *mut c_void, size: usize, align: usize, offset:
 #[cfg(test)]
 mod tests {
     use super::*;
+    impl ResultOwner {
+        pub(crate) fn owns(self, addr: usize) -> bool {
+            crate::thread::defer_lock(&RESULTS).get(&addr).is_some_and(|r| r.owner == self)
+        }
+    }
+
+    #[test]
+    fn paired_outputs_reject_reused_vm_even_when_both_addresses_are_writable() {
+        use crate::kernel32::memory::{
+            inaccessible, VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
+        };
+        fn writable(addr: usize, len: usize) -> bool {
+            inaccessible(addr, len, true).is_none()
+        }
+        unsafe {
+            let mut slot = 0usize;
+            let out = OutputSpan::capture(&raw mut slot as usize, size_of::<usize>(), writable).unwrap();
+            let flags = MEM_RESERVE | MEM_COMMIT;
+            let base = VirtualAlloc(std::ptr::null_mut(), 0x10000, flags, PAGE_READWRITE);
+            assert!(!base.is_null());
+            let p = base.cast::<u8>().add(5);
+            let data = OutputSpan::capture(p as usize, 4, writable).unwrap();
+            assert!(out.publish(Some(&data), || slot = p as usize));
+            assert_eq!(slot, p as usize);
+            assert_ne!(VirtualFree(base, 0, MEM_RELEASE), 0);
+            assert_eq!(VirtualAlloc(base, 0x10000, flags, PAGE_READWRITE), base);
+            assert!(writable(p as usize, 4));
+            assert!(!out.publish(Some(&data), || slot = 0));
+            assert_eq!(slot, p as usize);
+            assert_ne!(VirtualFree(base, 0, MEM_RELEASE), 0);
+        }
+    }
+
+    #[test]
+    fn callback_outputs_follow_interior_ranges_on_realloc_and_view_drop() {
+        unsafe {
+            let view = ProcessView::new(32).unwrap();
+            let first = OutputWatch::new(view.as_ptr() as usize + 7, 4).unwrap();
+            let block = alloc(8192, true);
+            assert!(!block.is_null());
+            let second = OutputWatch::new(block as usize + 6001, 8).unwrap();
+            assert_eq!(first.with_pair(&second, || 42), Some(42));
+            let shrunk = realloc(block, 16, false, true);
+            assert_eq!(shrunk, block);
+            assert_eq!(first.with_pair(&second, || 42), None);
+            let third = OutputWatch::new(shrunk as usize + 1, 4).unwrap();
+            assert!(first.with_pair(&third, || ()).is_some());
+            drop(view);
+            assert!(first.with_pair(&third, || ()).is_none());
+            assert!(free(shrunk));
+        }
+    }
+
     #[test]
     fn process_view_rejects_guest_retirement_even_after_header_changes() {
         let view = ProcessView::wide(&[65, 66]).unwrap();

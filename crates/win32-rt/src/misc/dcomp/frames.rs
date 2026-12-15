@@ -23,6 +23,15 @@ pub(crate) const COMPOSITION_FRAME_ID_COMPLETED: i32 = 2;
 
 pub(crate) const COMPOSITION_STATS_MAX_TARGETS: u32 = 256;
 
+pub(super) const D3D_FEATURE_LEVEL_11_0: u32 = 0xb000;
+pub(super) const D3D_FEATURE_LEVEL_12_0: u32 = 0xc000;
+
+// win32kbase 26100.863 11beb5: initial low-feature software fallback.
+// dwmcore 26100.1000 2002e4: min/max FL, effects flags, VBlank boost.
+pub(in crate::misc) const INITIAL_CAPS: [u32; 5] = [0x9100, 0x9100, 1, 0, 0];
+pub(in crate::misc) const LOCAL_CAPS: [u32; 5] =
+    [D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_12_0, 0, 1, 0];
+
 const MAX_RETAINED_FRAMES: usize = 64;
 
 #[repr(C)]
@@ -151,6 +160,9 @@ struct FrameRecord {
 #[derive(Default)]
 struct FrameHistory {
     next_id: u64,
+    completed: u64,
+    // The most recent BeginFrame supplies clock data before it is confirmed.
+    clock: Option<(i64, i64, [u32; 5])>,
     last_commit_qpc: i64,
     target_presents: HashMap<CompositionTargetId, u32>,
     frames: VecDeque<FrameRecord>,
@@ -158,7 +170,49 @@ struct FrameHistory {
 
 static HISTORY: LazyLock<Mutex<FrameHistory>> = LazyLock::new(Default::default);
 
-pub(super) fn record_commit_frame(commit_qpc: i64, target_hwnds: &[usize]) -> u64 {
+impl FrameHistory {
+    fn record(&mut self, frame: FrameRecord) {
+        // Both local graph commits and explicit zero-target confirmations
+        // complete synchronously. A late confirmation cannot rewind the clock.
+        self.completed = self.completed.max(frame.id);
+        if self.frames.len() >= MAX_RETAINED_FRAMES {
+            self.frames.pop_front();
+        }
+        self.frames.push_back(frame);
+    }
+}
+
+/// Caller holds the explicit connection lock. Publish the ID under the same
+/// history lock used by device commits; failed copyout consumes no ID.
+pub(in crate::misc) fn begin_empty_frame(
+    target: i64,
+    period: i64,
+    caps: [u32; 5],
+    publish: impl FnOnce(u64) -> bool,
+) -> Option<u64> {
+    let mut history = crate::thread::defer_lock(&HISTORY);
+    let id = history.next_id.wrapping_add(1).max(1);
+    if !publish(id) {
+        return None;
+    }
+    history.next_id = id;
+    history.clock = Some((target, period, caps));
+    Some(id)
+}
+
+pub(in crate::misc) fn confirm_empty_frame(id: u64, stats: CompositionFrameStats) {
+    crate::thread::defer_lock(&HISTORY).record(FrameRecord {
+        id,
+        stats,
+        targets: Vec::new(),
+    });
+}
+
+pub(super) fn record_commit_frame(
+    commit_qpc: i64,
+    target_hwnds: &[usize],
+    responses: Option<crate::misc::win32u::CompositionResponses>,
+) -> u64 {
     let freq = qpc_freq();
     let hz = primary_refresh_hz();
     let frame_period = ((freq / hz as i64).max(1)) as u64;
@@ -169,10 +223,11 @@ pub(super) fn record_commit_frame(commit_qpc: i64, target_hwnds: &[usize]) -> u6
     let luid_high = (luid >> 32) as i32;
     let refresh_count = (start_time / frame_period) as u32;
 
-    let mut history = HISTORY.lock().unwrap_or_else(|e| e.into_inner());
-    history.next_id = history.next_id.saturating_add(1);
+    let mut history = crate::thread::defer_lock(&HISTORY);
+    history.next_id = history.next_id.wrapping_add(1).max(1);
     let id = history.next_id;
     history.last_commit_qpc = commit_qpc;
+    history.clock = Some((commit_qpc, frame_period as i64, LOCAL_CAPS));
 
     let mut targets = Vec::with_capacity(target_hwnds.len().min(COMPOSITION_STATS_MAX_TARGETS as usize));
     for &hwnd in target_hwnds {
@@ -215,10 +270,7 @@ pub(super) fn record_commit_frame(commit_qpc: i64, target_hwnds: &[usize]) -> u6
         targets.push((tid, tstats));
     }
 
-    if history.frames.len() >= MAX_RETAINED_FRAMES {
-        history.frames.pop_front();
-    }
-    history.frames.push_back(FrameRecord {
+    history.record(FrameRecord {
         id,
         stats: CompositionFrameStats {
             start_time,
@@ -227,19 +279,21 @@ pub(super) fn record_commit_frame(commit_qpc: i64, target_hwnds: &[usize]) -> u6
         },
         targets,
     });
-    // Serialize confirmation with the frame ID assignment. The channel lock
-    // is always taken second; no callbacks run under either lock.
+    // Serialize response advancement and confirmation with frame ID assignment.
+    // Different devices may commit concurrently. Only advance on successful frames.
+    if let Some(responses) = responses {
+        responses.complete();
+    }
+    // Take the channel lock second. No callbacks run under either lock.
     crate::misc::win32u::confirm_channel_batches(id);
     id
 }
 
 pub(crate) fn latest_frame_id(frame_id_type: i32) -> Option<u64> {
     match frame_id_type {
-        COMPOSITION_FRAME_ID_CREATED
-        | COMPOSITION_FRAME_ID_CONFIRMED
-        | COMPOSITION_FRAME_ID_COMPLETED => {
-            let history = HISTORY.lock().unwrap_or_else(|e| e.into_inner());
-            Some(history.next_id)
+        COMPOSITION_FRAME_ID_CREATED => Some(crate::thread::defer_lock(&HISTORY).next_id),
+        COMPOSITION_FRAME_ID_CONFIRMED | COMPOSITION_FRAME_ID_COMPLETED => {
+            Some(crate::thread::defer_lock(&HISTORY).completed)
         }
         _ => None,
     }
@@ -264,6 +318,37 @@ pub(crate) fn frame_statistics_snapshot() -> DCOMPOSITION_FRAME_STATISTICS {
         time_frequency: freq,
         next_estimated_frame_time: now.saturating_add(frame_ticks),
     }
+}
+
+/// win32kbase 26100.863 fd786..fd80e. The syscall returns a QPC ratio
+/// and predicts the second boundary after now, relative to the last frame.
+pub(crate) fn kernel_frame_statistics() -> ([u8; 40], [u8; 20]) {
+    let freq = qpc_freq();
+    let nominal = (freq / i64::from(primary_refresh_hz())).max(1);
+    let (last, period, caps) = crate::thread::defer_lock(&HISTORY)
+        .clock
+        .unwrap_or((0, nominal, INITIAL_CAPS));
+    let now = qpc_now();
+    let periods = if now < last {
+        1
+    } else {
+        ((now - last) / period).saturating_add(2)
+    };
+    let stats = DCOMPOSITION_FRAME_STATISTICS {
+        last_frame_time: last,
+        current_composition_rate: DXGI_RATIONAL {
+            numerator: freq as u32,
+            denominator: period as u32,
+        },
+        current_time: now,
+        time_frequency: freq,
+        next_estimated_frame_time: last.saturating_add(periods.saturating_mul(period)),
+    };
+    let mut bytes = [0; 20];
+    for (field, value) in bytes.chunks_exact_mut(4).zip(caps) {
+        field.copy_from_slice(&value.to_le_bytes());
+    }
+    (dcomp_frame_stats_to_le_bytes(stats), bytes)
 }
 
 pub(crate) fn query_statistics(
@@ -301,7 +386,7 @@ mod tests {
     #[test]
     fn commit_frame_records_stats_targets_and_present_counts() {
         let hwnd = 0x55aausize;
-        let f1 = record_commit_frame(1_000_000, &[hwnd, hwnd]);
+        let f1 = record_commit_frame(1_000_000, &[hwnd, hwnd], None);
         assert!(f1 > 0);
         assert_eq!(latest_frame_id(COMPOSITION_FRAME_ID_CREATED), Some(f1));
         assert_eq!(latest_frame_id(COMPOSITION_FRAME_ID_CONFIRMED), Some(f1));
@@ -321,7 +406,7 @@ mod tests {
         assert!(ts1.presented_stats.present_count >= 1);
         assert_eq!(ts1.completed_stats, ts1.presented_stats);
 
-        let f2 = record_commit_frame(2_000_000, &[hwnd]);
+        let f2 = record_commit_frame(2_000_000, &[hwnd], None);
         assert!(f2 > f1);
         let ts2 = query_target_statistics(f2, tids1[0]).expect("target 2 stats");
         assert_eq!(

@@ -116,15 +116,11 @@ int main(void) {
     GET(msctf, fn_TF_CreateThreadMgr, TF_CreateThreadMgr);
     GET(msctf, fn_TF_CreateLangBarMgr, TF_CreateLangBarMgr);
 
-    /* All 7 withheld exports still resolve in msctf.dll as distinct thunks (not called). */
+    /* Withheld exports still resolve in msctf.dll as distinct thunks (not called). */
     const char *withheld_names[] = {
-        "TF_CUASAppFix",
-        "TF_CheckThreadInputIdle",
         "TF_ClearLangBarAddIns",
         "TF_DllDetachInOther",
-        "TF_GetLangIcon",
         "TF_IsInMarshaling",
-        "TF_RunInputCPL",
     };
     for (size_t i = 0; i < sizeof(withheld_names) / sizeof(withheld_names[0]); i++) {
         FARPROC fp = GetProcAddress(msctf, withheld_names[i]);

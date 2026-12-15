@@ -64,6 +64,8 @@ int main(void) {
     BIND(nt, NtGdiDdDDIOpenAdapterFromLuid);
     BIND(nt, NtGdiDdDDIOpenAdapterFromHdc);
     BIND(nt, NtGdiDdDDIQueryAdapterInfo);
+    BIND(nt, NtGdiDdDDIGetScanLine);
+    BIND(nt, NtGdiDdDDIWaitForVerticalBlankEvent);
     BIND(nt, NtGdiDdDDICloseAdapter);
     BIND(nt, NtUserDisplayConfigGetDeviceInfo);
     HDC(WINAPI * create)(LPCWSTR, LPCWSTR, LPCWSTR, const DEVMODEW *) =
@@ -133,7 +135,34 @@ int main(void) {
     FromDisplay display = {L"\\\\.\\display1", 0, {0}, 99};
     CHECK(D3DKMTOpenAdapterFromGdiDisplayName(&display) == 0 && display.source == 0);
     CHECK(!memcmp(&display.luid, &info.luid, 8));
+    // D3DKMT_GETSCANLINE: 1-byte BOOLEAN, three untouched padding bytes.
+    BYTE raw[18];
+    memset(raw, 0xa5, sizeof(raw));
+    memcpy(raw + 1, &display.handle, 4);
+    memcpy(raw + 5, &display.source, 4);
+    UINT wait[] = { display.handle, 0, display.source };
+    CHECK(NtGdiDdDDIWaitForVerticalBlankEvent(wait) == 0);
+    UINT first = 0, different = 0;
+    for (int i = 0; i < 16; ++i) {
+        CHECK(NtGdiDdDDIGetScanLine(raw + 1) == 0);
+        UINT line;
+        memcpy(&line, raw + 13, 4);
+        // Headless mode is 1080p; dxgkrnl software raster has 43 + 5 blank lines.
+        CHECK(line < 1128 && raw[9] == (line < 43 || line > 1123));
+        CHECK(raw[0] == 0xa5 && raw[17] == 0xa5);
+        CHECK(raw[10] == 0xa5 && raw[11] == 0xa5 && raw[12] == 0xa5);
+        if (!i) first = line;
+        if (first != line) { different = 1; break; }
+        Sleep(1);
+    }
+    CHECK(different);
+    memset(raw + 5, 0xff, 4);
+    memset(raw + 9, 0xa5, 8);
+    CHECK(NtGdiDdDDIGetScanLine(raw + 1) == BAD_ARG);
+    memcpy(raw + 5, &display.source, 4);
     CHECK(NtGdiDdDDICloseAdapter(&display.handle) == 0);
+    CHECK(NtGdiDdDDIGetScanLine(raw + 1) == BAD_ARG);
+    for (int i = 9; i < 18; ++i) CHECK(raw[i] == 0xa5);
     HDC dc = create(L"DISPLAY", display.name, NULL, NULL);
     CHECK(dc);
     FromDC h = {dc, 0, {0}, 9};

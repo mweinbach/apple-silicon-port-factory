@@ -227,7 +227,7 @@ int main(void) {
     CHECK(get_frame_id(-1, &f1_completed) == STATUS_INVALID_PARAMETER);
     CHECK(get_frame_id(COMPOSITION_FRAME_ID_CREATED, NULL) == STATUS_ACCESS_VIOLATION);
 
-    // Unaligned NtDCompositionGetFrameStatistics (40B) + non-null AdditionalStatistics rejection.
+    // Unaligned timing and COMPOSITION_CAPABILITY_INFO from the same frame.
     BYTE fstat_buf[42];
     memset(fstat_buf, 0xDD, sizeof(fstat_buf));
     CHECK(get_frame_stats(fstat_buf + 1, NULL) == STATUS_SUCCESS);
@@ -238,10 +238,20 @@ int main(void) {
     CHECK(fs.current_composition_rate.numerator > 0 && fs.current_composition_rate.denominator > 0);
     CHECK(fs.next_estimated_frame_time >= fs.current_time);
 
-    BYTE extra[20];
+    CHECK(fs.current_composition_rate.numerator == fs.time_frequency);
+    CHECK((fs.next_estimated_frame_time - fs.last_frame_time) %
+          fs.current_composition_rate.denominator == 0);
+    BYTE extra[22];
     memset(extra, 0x55, sizeof(extra));
-    CHECK(get_frame_stats(fstat_buf + 1, extra) == STATUS_NOT_SUPPORTED);
-    CHECK(get_frame_stats(NULL, NULL) == STATUS_ACCESS_VIOLATION);
+    CHECK(get_frame_stats(fstat_buf + 1, extra + 1) == STATUS_SUCCESS);
+    const DWORD caps[5] = {0xb000, 0xc000, 0, 1, 0};
+    CHECK(extra[0] == 0x55 && extra[21] == 0x55);
+    CHECK(!memcmp(extra + 1, caps, sizeof(caps)));
+    memset(fstat_buf, 0xAB, sizeof(fstat_buf));
+    CHECK(get_frame_stats(fstat_buf + 1, fstat_buf + 2) == STATUS_ACCESS_VIOLATION);
+    CHECK(get_frame_stats(fstat_buf + 1, (void *)1) == STATUS_ACCESS_VIOLATION);
+    for (int i = 0; i < 42; ++i) CHECK(fstat_buf[i] == 0xAB);
+    CHECK(get_frame_stats(NULL, NULL) == STATUS_INVALID_PARAMETER);
 
     // Unaligned NtDCompositionGetStatistics (24B + 28B target array).
     BYTE cstats_buf[26];

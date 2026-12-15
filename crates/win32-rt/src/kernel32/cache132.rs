@@ -116,9 +116,7 @@
 //!   `dprintf`.
 //! - Unsupported 16-bit NTVDM/WOW CSRSS RPCs (3): `GetNextVDMCommand`,
 //!   `RegisterWowExec`, `VDMOperationStarted`.
-//! - Unsupported console OS/2, EUDC, and `CONSOLE_GRAPHICS_BUFFER` RPCs (5):
-//!   `InvalidateConsoleDIBits`, `RegisterConsoleOS2`, `SetConsoleCursor`,
-//!   `SetConsoleLocalEUDC`, `SetConsoleOS2OemFormat`.
+//! - Unsupported console OS/2 RPCs (2): `RegisterConsoleOS2`, `SetConsoleOS2OemFormat`.
 //!
 //! All state stays strictly process-local inside the guest runtime and guest
 //! registry; no host files, host environment, or host registry are modified.
@@ -1365,13 +1363,10 @@ mod tests {
             "GetNextVDMCommand",
             "GetProductName",
             "HeapSetFlags",
-            "InvalidateConsoleDIBits",
             "NotifyNLSUserCache",
             "RegisterConsoleOS2",
             "RegisterSysMsgHandler",
             "RegisterWowExec",
-            "SetConsoleCursor",
-            "SetConsoleLocalEUDC",
             "SetConsoleOS2OemFormat",
             "SetDaylightFlag",
             "SetMessageWaitingIndicator",

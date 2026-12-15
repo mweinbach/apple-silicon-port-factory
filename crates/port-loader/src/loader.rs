@@ -128,6 +128,9 @@ pub struct Module {
     /// Canonical host path for mapped guest PEs (`None` for builtins).
     pub host_path: Option<PathBuf>,
     file_identity: Option<(u64, u64)>,
+    // An inode survives an in-place rewrite. Verified loads may reuse only
+    // a DLL loaded from the same bytes, with imports resolved.
+    dll_digest: Option<Vec<u8>>,
     pub base: usize,
     pub size: usize,
     pub kind: Kind,
@@ -870,6 +873,142 @@ impl Loader {
             .cloned()
     }
 
+    fn find_loaded_by_verified_identity(
+        &self,
+        host_canon: &Path,
+        identity: (u64, u64),
+    ) -> Option<Arc<Module>> {
+        self.modules
+            .read()
+            .unwrap()
+            .iter()
+            .find(|m| {
+                m.file_identity == Some(identity)
+                    && m.host_path.as_deref() == Some(host_canon)
+            })
+            .cloned()
+    }
+
+    /// Resolve an explicit absolute guest path directly through the mount table
+    /// (never builtins, fallback directories, or DLL search), reject symlink or
+    /// guest-link path substitution, and verify that the live host path has the
+    /// exact `(dev, ino)` of the still-open regular `file`.
+    fn resolve_verified_host_path(
+        name: &str,
+        file: &std::fs::File,
+    ) -> Result<(PathBuf, PathBuf, String, (u64, u64)), u32> {
+        use std::os::unix::fs::MetadataExt;
+        use std::path::Component;
+
+        if name.is_empty()
+            || name != name.trim()
+            || name.contains('\0')
+            || !w::kernel32::module::is_absolute_win_path(name)
+            || w::path::device_name(name).is_some()
+        {
+            return Err(w::types::err::ERROR_INVALID_PARAMETER);
+        }
+        let leaf = name.rsplit(['\\', '/']).next().unwrap_or("");
+        if matches!(leaf, "" | "." | "..") {
+            return Err(w::types::err::ERROR_INVALID_PARAMETER);
+        }
+
+        let file_meta = file
+            .metadata()
+            .map_err(|_| w::types::err::ERROR_INVALID_HANDLE)?;
+        if !file_meta.file_type().is_file() {
+            return Err(w::types::err::ERROR_ACCESS_DENIED);
+        }
+        let identity = (file_meta.dev(), file_meta.ino());
+
+        let norm_win = w::path::normalize(name);
+        let upper = norm_win.to_ascii_uppercase();
+        let (mount_key, mount_host) = w::path::list_mounts()
+            .into_iter()
+            .find_map(|(display, host_dir)| {
+                let key = display.to_ascii_uppercase();
+                if key.is_empty() {
+                    return None;
+                }
+                let matches = upper == key
+                    || (upper.starts_with(&key)
+                        && upper.as_bytes().get(key.len()) == Some(&b'\\'));
+                matches.then_some((key, host_dir))
+            })
+            .ok_or(w::types::err::ERROR_MOD_NOT_FOUND)?;
+
+        let rest = norm_win
+            .get(mount_key.len()..)
+            .unwrap_or("")
+            .trim_start_matches('\\');
+        let expected_comps: Vec<&str> = rest.split('\\').filter(|c| !c.is_empty()).collect();
+        if expected_comps.is_empty() {
+            return Err(w::types::err::ERROR_INVALID_PARAMETER);
+        }
+
+        let host = w::path::to_host(name).ok_or(w::types::err::ERROR_MOD_NOT_FOUND)?;
+        let rel_host = host
+            .strip_prefix(&mount_host)
+            .map_err(|_| w::types::err::ERROR_ACCESS_DENIED)?;
+        let mut rel_comps: Vec<&std::ffi::OsStr> = Vec::with_capacity(expected_comps.len());
+        for comp in rel_host.components() {
+            match comp {
+                Component::Normal(s) => rel_comps.push(s),
+                _ => return Err(w::types::err::ERROR_ACCESS_DENIED),
+            }
+        }
+        if rel_comps.len() != expected_comps.len()
+            || !rel_comps
+                .iter()
+                .zip(expected_comps.iter())
+                .all(|(actual, expected)| {
+                    actual
+                        .to_str()
+                        .is_some_and(|s| s.eq_ignore_ascii_case(expected))
+                })
+        {
+            return Err(w::types::err::ERROR_ACCESS_DENIED);
+        }
+
+        let map_meta_err = |e: std::io::Error| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                w::types::err::ERROR_MOD_NOT_FOUND
+            } else {
+                w::types::err::ERROR_ACCESS_DENIED
+            }
+        };
+
+        let mut cur = mount_host;
+        for (idx, comp) in rel_comps.iter().enumerate() {
+            cur.push(comp);
+            let meta = std::fs::symlink_metadata(&cur).map_err(map_meta_err)?;
+            if meta.file_type().is_symlink() {
+                return Err(w::types::err::ERROR_ACCESS_DENIED);
+            }
+            if idx + 1 < rel_comps.len() {
+                if !meta.file_type().is_dir() {
+                    return Err(w::types::err::ERROR_MOD_NOT_FOUND);
+                }
+            } else if !meta.file_type().is_file() || (meta.dev(), meta.ino()) != identity {
+                return Err(w::types::err::ERROR_ACCESS_DENIED);
+            }
+        }
+
+        let host_canon = std::fs::canonicalize(&host).map_err(map_meta_err)?;
+        let canon_meta = std::fs::symlink_metadata(&host_canon).map_err(map_meta_err)?;
+        if canon_meta.file_type().is_symlink()
+            || !canon_meta.file_type().is_file()
+            || (canon_meta.dev(), canon_meta.ino()) != identity
+        {
+            return Err(w::types::err::ERROR_ACCESS_DENIED);
+        }
+
+        let win_path = w::path::to_win(&host)
+            .filter(|win| win.eq_ignore_ascii_case(&norm_win))
+            .unwrap_or(norm_win);
+        Ok((host, host_canon, win_path, identity))
+    }
+
     pub fn module_at(&self, addr: usize) -> Option<Arc<Module>> {
         self.modules.read().unwrap().iter().find(|m| m.contains(addr)).cloned()
     }
@@ -1253,7 +1392,15 @@ impl Loader {
                     m.inc_ref();
                     return Ok(m);
                 }
-                let win = w::path::to_win(&p).unwrap_or_else(|| format!("{}\\{}", self.game_win_dir, norm));
+                // A child started inside System32 can have a second mount for
+                // its application directory. Preserve the guest's explicit
+                // path when it resolved to this file, so GetModuleHandleW
+                // can find the same image by that path after LoadLibraryW.
+                let win = if has_sep && w::path::to_host(name).as_ref() == Some(&p) {
+                    w::path::absolute(name)
+                } else {
+                    w::path::to_win(&p).unwrap_or_else(|| format!("{}\\{}", self.game_win_dir, norm))
+                };
                 // Lifted / natively patched DLLs map at their pinned base (fail-soft: if it
                 // is taken the image is relocated and those replacements stay off).
                 self.load_pe_with_opts(
@@ -1449,6 +1596,7 @@ impl Loader {
             win_path: win_path.clone(),
             host_path: None,
             file_identity: None,
+            dll_digest: None,
             base,
             size,
             kind: Kind::Builtin {
@@ -1763,11 +1911,37 @@ impl Loader {
         strict_deps: bool,
         opts: &LoadOptions,
     ) -> Result<Arc<Module>> {
+        let (data, identity) = read_image_file(host)?;
+        let host_canon = std::fs::canonicalize(host).unwrap_or_else(|_| host.to_path_buf());
+        self.load_pe_from_bytes(
+            host,
+            host_canon,
+            data,
+            identity,
+            norm,
+            win_path,
+            placement,
+            strict_deps,
+            opts,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn load_pe_from_bytes(
+        &self,
+        host: &Path,
+        host_canon: PathBuf,
+        data: Vec<u8>,
+        identity: (u64, u64),
+        norm: &str,
+        win_path: String,
+        placement: Placement,
+        strict_deps: bool,
+        opts: &LoadOptions,
+    ) -> Result<Arc<Module>> {
         use w::kernel32::module::*;
 
         w::hitch::heartbeat_stage(w::hitch::HeartbeatKind::LoaderMap, &format!("map {norm}"));
-        let (data, identity) = read_image_file(host)?;
-        let host_canon = std::fs::canonicalize(host).unwrap_or_else(|_| host.to_path_buf());
         #[cfg(all(feature = "cli", target_os = "macos"))]
         let hooks = crate::pspc::image_hooks(norm, &host_canon, &data)?;
         #[cfg(not(all(feature = "cli", target_os = "macos")))]
@@ -1905,6 +2079,8 @@ impl Loader {
             win_path: win_path.clone(),
             host_path: Some(host_canon),
             file_identity: Some(identity),
+            dll_digest: (h.is_dll() && !dont_resolve && !opts.prewarm && data.len() <= u32::MAX as usize)
+                .then(|| w::misc::bcrypt::Digest::Sha256.hash(&data)),
             base,
             size,
             kind: Kind::Pe {
@@ -2622,6 +2798,75 @@ impl w::LoaderOps for Loader {
             Err(e) => {
                 let code = load_error_to_win32(&e);
                 log::warn!("LoadLibrary({name:?}, 0x{flags:x}) failed (err={code}): {e:#}");
+                Err(code)
+            }
+        }
+    }
+
+    fn load_verified_library(
+        &self,
+        name: &str,
+        file: &std::fs::File,
+        bytes: Vec<u8>,
+    ) -> Result<usize, u32> {
+        let _g = self.lock.lock();
+        let (host, host_canon, win_path, identity) =
+            Self::resolve_verified_host_path(name, file)?;
+        if bytes.len() > u32::MAX as usize
+            || !Pe::parse(&bytes).is_ok_and(|pe| pe.headers.is_dll())
+        {
+            return Err(ERROR_BAD_EXE_FORMAT);
+        }
+        let norm = pe_image::normalize_dll_name(&win_path);
+        if w::is_native_authoritative_dll(&w::canonical_dll(&norm)) {
+            log::warn!(
+                "LoadVerifiedLibrary({name:?}): {norm} is claimed by native-module binding — refusing guest PE"
+            );
+            return Err(w::types::err::ERROR_ACCESS_DENIED);
+        }
+        if let Some(m) = self.find_loaded_by_verified_identity(&host_canon, identity) {
+            if !m.initialized.load(Ordering::Acquire)
+                || m.dll_digest.as_deref() != Some(w::misc::bcrypt::Digest::Sha256.hash(&bytes).as_slice())
+            {
+                return Err(ERROR_BAD_EXE_FORMAT);
+            }
+            m.inc_ref();
+            log::info!(
+                "LoadVerifiedLibrary({name:?}) -> {} 0x{:x} (existing)",
+                m.name,
+                m.base
+            );
+            return Ok(m.base);
+        }
+        let opts = LoadOptions {
+            flags: 0,
+            extra_search_dirs: Vec::new(),
+            dll_load_dir: None,
+            static_import: false,
+            prewarm: false,
+        };
+        let mark = self.pending_mark();
+        match self.load_pe_from_bytes(
+            &host,
+            host_canon,
+            bytes,
+            identity,
+            &norm,
+            win_path,
+            Placement::Preferred(x86_runtime::dll_native::pinned_base(&norm)),
+            true,
+            &opts,
+        ) {
+            Ok(m) => {
+                if !self.run_init_since(mark, false) {
+                    return Err(w::types::err::ERROR_DLL_INIT_FAILED);
+                }
+                log::info!("LoadVerifiedLibrary({name:?}) -> {} 0x{:x}", m.name, m.base);
+                Ok(m.base)
+            }
+            Err(e) => {
+                let code = load_error_to_win32(&e);
+                log::warn!("LoadVerifiedLibrary({name:?}) failed (err={code}): {e:#}");
                 Err(code)
             }
         }
@@ -4653,6 +4898,257 @@ bundled_plugins = ["dbghelp.dll", "arm64_only.dll", "corrupt.dll", "valid_plugin
         assert!(l.free_library(h_nt));
         assert_eq!(m_nt.refs.load(Ordering::Acquire), PINNED_REF);
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn explicit_guest_dll_path_survives_more_specific_application_mount() {
+        use w::LoaderOps as _;
+
+        let root = std::env::temp_dir().join(format!("loader-alias-{}", std::process::id()));
+        let app = root.join("Windows/System32");
+        std::fs::create_dir_all(&app).unwrap();
+        let image = app.join("alias_plugin.dll");
+        std::fs::write(
+            &image,
+            build_synthetic_plugin_pe("alias_plugin.dll", 0x1_7E00_0000, true, None, None, false),
+        ).unwrap();
+        w::path::add_mount(r"T:\AliasRoot", &root);
+        w::path::add_mount(r"T:\AliasApp", &app);
+        let explicit = r"T:\AliasRoot\Windows\System32\alias_plugin.dll";
+        assert_eq!(w::path::to_win(&image).as_deref(), Some(r"T:\AliasApp\alias_plugin.dll"));
+        let loader = Loader::new_instance(
+            app, r"T:\AliasApp".into(), false, port_manifest::DllRoutingTable::new(), false,
+        );
+        let base = loader.load_library(explicit, 0).unwrap();
+        assert_eq!(loader.module_path(Some(base)).as_deref(), Some(explicit));
+        assert!(loader.loaded_modules().iter().any(|(h, _, name)| *h == base && name == explicit));
+        assert!(loader.free_library(base));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn load_verified_library_checks_identity_symlinks_and_maps_inspected_bytes() {
+        use std::io::Write as _;
+        use std::os::unix::fs::MetadataExt as _;
+        use w::kernel32::module::reset_dll_search_state;
+        use w::LoaderOps as _;
+
+        reset_dll_search_state();
+        let root = std::env::temp_dir().join(format!(
+            "port-loader-verified-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let app_dir = root.join("app");
+        std::fs::create_dir_all(&app_dir).unwrap();
+        w::path::add_mount("T:\\VerifiedTest", &root);
+
+        let mut pe_v1 = build_synthetic_plugin_pe(
+            "verified.dll",
+            0x1_7B00_0000,
+            true,
+            None,
+            None,
+            true,
+        );
+        pe_v1[0xA08..0xA0C].copy_from_slice(&0x1122_3344u32.to_le_bytes());
+
+        let verified_path = app_dir.join("verified.dll");
+        let other_path = app_dir.join("other.dll");
+        let stale_path = app_dir.join("stale.dll");
+        let missing_dep_path = app_dir.join("missing_dep_verified.dll");
+        let dbghelp_path = app_dir.join("dbghelp.dll");
+
+        std::fs::write(&verified_path, &pe_v1).unwrap();
+        std::fs::write(&other_path, &pe_v1).unwrap();
+        std::fs::write(&stale_path, &pe_v1).unwrap();
+        let missing_dep_pe = build_synthetic_plugin_pe(
+            "missing_dep_verified.dll",
+            0x1_7C00_0000,
+            true,
+            Some(("no_such_verified_dep.dll", "Missing")),
+            None,
+            false,
+        );
+        std::fs::write(&missing_dep_path, &missing_dep_pe).unwrap();
+        let dbghelp_pe = build_synthetic_plugin_pe(
+            "dbghelp.dll",
+            0x1_7D00_0000,
+            true,
+            None,
+            None,
+            false,
+        );
+        std::fs::write(&dbghelp_path, &dbghelp_pe).unwrap();
+
+        let l = Loader::new_instance(
+            app_dir.clone(),
+            "T:\\VerifiedTest\\app".into(),
+            false,
+            port_manifest::DllRoutingTable::new(),
+            false,
+        );
+
+        let verified_file = std::fs::File::open(&verified_path).unwrap();
+        let other_file = std::fs::File::open(&other_path).unwrap();
+
+        // 1. Bare, relative, builtin-named, and unmapped paths must fail without fallback or search.
+        assert_eq!(
+            l.load_verified_library("verified.dll", &verified_file, pe_v1.clone()),
+            Err(w::types::err::ERROR_INVALID_PARAMETER)
+        );
+        assert_eq!(
+            l.load_verified_library("app\\verified.dll", &verified_file, pe_v1.clone()),
+            Err(w::types::err::ERROR_INVALID_PARAMETER)
+        );
+        assert_eq!(
+            l.load_verified_library("kernel32.dll", &verified_file, pe_v1.clone()),
+            Err(w::types::err::ERROR_INVALID_PARAMETER)
+        );
+        assert_eq!(
+            l.load_verified_library(
+                "T:\\VerifiedTest\\app\\does_not_exist.dll",
+                &verified_file,
+                pe_v1.clone(),
+            ),
+            Err(w::types::err::ERROR_MOD_NOT_FOUND)
+        );
+
+        // 2. Identity (dev/ino) mismatch between explicit guest path and open File is rejected before DllMain.
+        assert_eq!(
+            l.load_verified_library(
+                "T:\\VerifiedTest\\app\\verified.dll",
+                &other_file,
+                pe_v1.clone(),
+            ),
+            Err(w::types::err::ERROR_ACCESS_DENIED)
+        );
+        assert!(l.modules().is_empty());
+
+        // 3. Stale File whose path was atomically replaced by a new inode is rejected before DllMain.
+        let stale_file = std::fs::File::open(&stale_path).unwrap();
+        let stale_moved = app_dir.join("stale_moved.dll");
+        std::fs::rename(&stale_path, &stale_moved).unwrap();
+        std::fs::copy(&stale_moved, &stale_path).unwrap();
+        assert_eq!(
+            l.load_verified_library(
+                "T:\\VerifiedTest\\app\\stale.dll",
+                &stale_file,
+                pe_v1.clone(),
+            ),
+            Err(w::types::err::ERROR_ACCESS_DENIED)
+        );
+        assert!(l.modules().is_empty());
+
+        // 4. Final leaf symlink and intermediate directory symlink are strictly rejected even when target matches dev/ino.
+        std::os::unix::fs::symlink(&verified_path, app_dir.join("leaf_link.dll")).unwrap();
+        std::os::unix::fs::symlink(&app_dir, root.join("dir_link")).unwrap();
+        assert_eq!(
+            l.load_verified_library(
+                "T:\\VerifiedTest\\app\\leaf_link.dll",
+                &verified_file,
+                pe_v1.clone(),
+            ),
+            Err(w::types::err::ERROR_ACCESS_DENIED)
+        );
+        assert_eq!(
+            l.load_verified_library(
+                "T:\\VerifiedTest\\dir_link\\verified.dll",
+                &verified_file,
+                pe_v1.clone(),
+            ),
+            Err(w::types::err::ERROR_ACCESS_DENIED)
+        );
+        assert!(l.modules().is_empty());
+
+        // 5. Missing static dependency is rejected strictly before mapping/DllMain.
+        let missing_dep_file = std::fs::File::open(&missing_dep_path).unwrap();
+        assert_eq!(
+            l.load_verified_library(
+                "T:\\VerifiedTest\\app\\missing_dep_verified.dll",
+                &missing_dep_file,
+                missing_dep_pe,
+            ),
+            Err(w::types::err::ERROR_MOD_NOT_FOUND)
+        );
+        assert!(l.modules().is_empty());
+
+        // 6. Overwriting the same inode in place after inspection proves exact inspected `bytes`
+        //    are mapped without path-reopening, while preserving identity, TLS/DllMain init, and refcounts.
+        let expected_meta = verified_file.metadata().unwrap();
+        let expected_id = (expected_meta.dev(), expected_meta.ino());
+        let mut pe_disk_mutated = pe_v1.clone();
+        pe_disk_mutated[0xA08..0xA0C].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+        {
+            let mut wfile = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&verified_path)
+                .unwrap();
+            wfile.write_all(&pe_disk_mutated).unwrap();
+        }
+        assert_eq!(
+            std::fs::symlink_metadata(&verified_path).unwrap().ino(),
+            expected_id.1
+        );
+
+        let h1 = l
+            .load_verified_library(
+                "T:\\VerifiedTest\\app\\verified.dll",
+                &verified_file,
+                pe_v1.clone(),
+            )
+            .expect("verified load must map exact inspected bytes");
+        assert!(l.is_module_live(h1));
+        assert!(!l.is_builtin_module(h1));
+        assert_eq!(l.mapped_image_identity(h1 + 0x1000), Some(expected_id));
+        unsafe {
+            assert_eq!(std::ptr::read_unaligned((h1 + 0x3000) as *const u32), 1);
+            assert_eq!(std::ptr::read_unaligned((h1 + 0x3004) as *const u32), 1);
+            assert_eq!(
+                std::ptr::read_unaligned((h1 + 0x3008) as *const u32),
+                0x1122_3344
+            );
+        }
+
+        // A second inspection of the same inode can produce different bytes.
+        assert_eq!(
+            l.load_verified_library(
+                "T:\\VerifiedTest\\app\\verified.dll",
+                &verified_file,
+                pe_disk_mutated,
+            ),
+            Err(ERROR_BAD_EXE_FORMAT)
+        );
+        assert_eq!(l.module_by_base(h1).unwrap().refs.load(Ordering::Acquire), 1);
+        // Duplicate load of the exact same verified file bumps refcount without re-mapping.
+        let h2 = l
+            .load_verified_library(
+                "T:\\VerifiedTest\\app\\verified.dll",
+                &verified_file,
+                pe_v1,
+            )
+            .expect("duplicate verified load must reuse loaded module");
+        assert_eq!(h2, h1);
+        assert_eq!(l.module_by_base(h1).unwrap().refs.load(Ordering::Acquire), 2);
+        assert!(l.free_library(h1));
+        assert_eq!(l.module_by_base(h1).unwrap().refs.load(Ordering::Acquire), 1);
+
+        // 7. Explicit guest path whose basename matches a builtin maps the verified guest PE (never builtin).
+        let dbghelp_file = std::fs::File::open(&dbghelp_path).unwrap();
+        let dbghelp_meta = dbghelp_file.metadata().unwrap();
+        let dbghelp_id = (dbghelp_meta.dev(), dbghelp_meta.ino());
+        let h_dbg = l
+            .load_verified_library(
+                "T:\\VerifiedTest\\app\\dbghelp.dll",
+                &dbghelp_file,
+                dbghelp_pe,
+            )
+            .expect("explicit verified guest PE must not redirect to builtin");
+        assert!(!l.is_builtin_module(h_dbg));
+        assert_eq!(l.mapped_image_identity(h_dbg), Some(dbghelp_id));
+
+        reset_dll_search_state();
         let _ = std::fs::remove_dir_all(&root);
     }
 }

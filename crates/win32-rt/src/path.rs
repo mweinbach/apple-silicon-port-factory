@@ -73,6 +73,14 @@ pub(crate) fn is_removable(full: &str) -> bool {
     MOUNTS.read().unwrap().iter().find(|m| m.matches(&upper)).is_some_and(|m| m.removable)
 }
 
+/// The mount that owns this absolute guest spelling, before following links.
+pub(crate) fn fixed_mount_root(full: &str) -> Option<PathBuf> {
+    let upper = full.to_ascii_uppercase();
+    let mounts = MOUNTS.read().unwrap();
+    let mount = mounts.iter().find(|m| m.matches(&upper))?;
+    (!mount.removable && !mount.key.is_empty()).then(|| mount.host.clone())
+}
+
 /// Return a snapshot of all currently registered `(windows_prefix, host_path)` mounts.
 pub fn list_mounts() -> Vec<(String, PathBuf)> {
     MOUNTS

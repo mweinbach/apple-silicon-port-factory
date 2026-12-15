@@ -174,6 +174,22 @@ pub(super) fn add(
     user: Option<String>,
     flags: DWORD,
 ) -> Result<(Option<String>, String), DWORD> {
+    add_checked(owner, fields, local, remote, comment, provider, user, flags, || true)
+        .map(|(assigned, remote, _)| (assigned, remote))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn add_checked(
+    owner: HWND,
+    fields: [DWORD; 4],
+    local: Option<String>,
+    remote: Option<String>,
+    comment: Option<String>,
+    provider: Option<String>,
+    user: Option<String>,
+    flags: DWORD,
+    validate: impl FnOnce() -> bool,
+) -> Result<(Option<String>, String, std::sync::Arc<()>), DWORD> {
     let mut local_copy = text(local.as_deref());
     let mut remote_copy = text(remote.as_deref());
     let mut comment_copy = text(comment.as_deref());
@@ -200,12 +216,14 @@ pub(super) fn add(
         context: 0,
     };
     let list = List::begin(0, &raw mut record);
-    let result = add_connection_impl(
-        fields[1], local, remote, comment, provider, user, flags, false,
-    );
+    let result = if validate() {
+        add_connection_impl(fields[1], local, remote, comment, provider, user, flags, false)
+    } else {
+        Err(WN_BAD_POINTER)
+    };
     let mut access;
     let mut capacity;
-    if let Ok((assigned, remote)) = &result {
+    if let Ok((assigned, remote, _)) = &result {
         access = text(Some(assigned.as_ref().unwrap_or(remote)));
         capacity = access.len() as DWORD;
         record.access = pointer(&mut access);
@@ -222,6 +240,15 @@ pub(super) fn add(
 }
 
 pub(super) fn cancel(name: &str, flags: DWORD, force: BOOL) -> DWORD {
+    cancel_checked(name, flags, force, || cancel_connection_impl(name, flags))
+}
+
+pub(super) fn cancel_checked(
+    name: &str,
+    flags: DWORD,
+    force: BOOL,
+    operation: impl FnOnce() -> DWORD,
+) -> DWORD {
     let mut name_copy = text(Some(name));
     let mut provider = text(Some(DEFAULT_PROVIDER_NAME));
     let mut record = Cancel {
@@ -233,7 +260,7 @@ pub(super) fn cancel(name: &str, flags: DWORD, force: BOOL) -> DWORD {
         force,
     };
     let list = List::begin(1, &raw mut record);
-    let result = cancel_connection_impl(name, flags);
+    let result = operation();
     list.end(&raw mut record, result);
     result
 }

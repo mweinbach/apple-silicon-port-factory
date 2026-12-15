@@ -2,8 +2,8 @@
 //   - MFCreateFileSchemePlugin (IMFSchemeHandler over guest VFS, no network)
 //   - MFCreateFileBlockMap (IMFBlockMap + IMFMediaBuffer over guest VFS)
 //
-// MFCreateByteCacheFile and MFCreateCacheManager are intentionally left
-// unresolved due to missing x64 retail ABI / SDK evidence.
+// Byte-cache and playlist consumers have separate zero_cache440 and
+// zero_playlist440 fixtures.
 #undef _WIN32_WINNT
 #include "check.h"
 #include <objbase.h>

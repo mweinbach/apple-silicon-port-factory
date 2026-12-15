@@ -115,11 +115,6 @@ mod tests {
         );
 
         for withheld in [
-            "CtfImmAppCompatEnableIMEonProtectedCode",
-            "CtfImmGetCompatibleKeyboardLayout",
-            "CtfImmGetTMAEFlags",
-            "CtfImmNotify",
-            "CtfImmSetDefaultRemoteKeyboardLayout",
             "ImmPenAuxInput",
             "ImmRegisterClient",
             "ImmSendMessageToActiveDefImeWndW",

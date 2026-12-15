@@ -1,7 +1,7 @@
 //! Retail-verified guest-local `cfgmgr32.dll` exports replacing Wine 12 stub
 //! declarations in `db/wine12_exports.tsv`.
 //!
-//! # Reassessment of remaining `cfgmgr32.dll` Wine 12 stub rows (`db/wine12_exports.tsv`, 13 rows)
+//! # Reassessment of `cfgmgr32.dll` Wine 12 stub rows (see also `install294`)
 //! Verified via read-only `xcrun llvm-objdump -p -d -s` against the SHA-verified
 //! Microsoft x64 `cfgmgr32.dll` reference binary
 //! (`sha256: a8027c8671a07b130d72d145254b3417c8e816f53547b8ecde4f5fc189439bfb`,
@@ -29,7 +29,7 @@
 //!     `CM_Unregister_Notification` draining to the existing
 //!     `setupapi::cfgmgr::notifications` provider.
 //!
-//! - **Withheld (12 exports — remain Wine 12 exception thunks)**:
+//! - **Withheld (6 exports remain Wine 12 exception thunks)**:
 //!   - Retired failure-only stubs in retail x64 `cfgmgr32.dll` (4 exports):
 //!     - `CMP_GetBlockedDriverInfo` (ord `#1`, RVA `0x26ae0`): checks
 //!       `Length != NULL`, `Buffer != NULL || *Length == 0` (`CR_INVALID_POINTER`),
@@ -53,23 +53,6 @@
 //!       handshake that only tests `ecx == 0x07020420` (`CR_SUCCESS` vs
 //!       `CR_INVALID_DATA`), ignores its second argument, and has zero
 //!       observable state or side effect.
-//!   - Undocumented `DeviceInstall` async RPC client stubs requiring an external
-//!     `umpnpmgr`/`drvinst` service and driver-verification provider (6 exports):
-//!     - `CM_Add_Driver_PackageW` (ord `#11`, RVA `0x22aa0`, inner `0x22bc0`,
-//!       NDR64 proc `#5`) and `CM_Add_Driver_Package_ExW` (ord `#12`, RVA
-//!       `0x27180`): 9-arg (+ `hMachine`) RPC client stub; `cfgmgr32.dll` does
-//!       not validate `ulFlags` or expose the server-side semantics of its
-//!       optional string parameters or `[out] PULONG` status word, and no guest
-//!       driver-store mutation / `DRIVER_ACTION_VERIFY` service exists.
-//!     - `CM_Delete_Driver_PackageW` (ord `#38`, RVA `0x272a0`, inner `0x2d534`,
-//!       NDR64 proc `#6`) and `CM_Delete_Driver_Package_ExW` (ord `#39`, RVA
-//!       `0x27390`): 5-arg (+ `hMachine`) RPC client stub with no guest driver
-//!       package deletion service (`DriverStoreDeleteDriverPackageW` itself
-//!       denies mutations).
-//!     - `CM_Install_DevNodeW` (ord `#162`, RVA `0x23e90`, inner `0x32360`,
-//!       NDR64 proc `#2`) and `CM_Install_DevNode_ExW` (ord `#163`, RVA
-//!       `0x2cf00`): 7-arg (+ `hMachine`) RPC client stub (`ulFlags` mask
-//!       `0x3ff`) requiring an external device-driver installation service.
 //!
 //! # Scope and limits
 //! - Reuses `setupapi::cfgmgr::notifications` (`CM_Register_Notification` /
@@ -355,12 +338,6 @@ mod tests {
             "CMP_Init_Detection",
             "CMP_RegisterServiceNotification",
             "CMP_Report_LogOn",
-            "CM_Add_Driver_PackageW",
-            "CM_Add_Driver_Package_ExW",
-            "CM_Delete_Driver_PackageW",
-            "CM_Delete_Driver_Package_ExW",
-            "CM_Install_DevNodeW",
-            "CM_Install_DevNode_ExW",
             "CM_Run_Detection",
             "CM_Run_Detection_Ex",
         ] {

@@ -3,6 +3,10 @@
 use super::*;
 
 static LOCKED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn foreground_locked() -> bool {
+    LOCKED.load(Ordering::Acquire)
+}
 static ALLOWED_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 const ASFW_ANY: u32 = u32::MAX;
 

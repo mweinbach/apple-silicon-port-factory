@@ -116,6 +116,9 @@ cell!(
     AtomicU32,
     0
 );
+pub(super) fn explorer_server_mode() -> bool {
+    SERVER_MODE.load(Ordering::Acquire) == 3
+}
 cell!(
     Global_WindowsStorage_iLastSysIcon,
     LAST_SYS_ICON,

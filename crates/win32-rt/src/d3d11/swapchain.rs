@@ -200,7 +200,7 @@ unsafe fn wrap_buffers(device: &Arc<DeviceCore>, sc: &MtlSwapchain) -> Vec<*mut 
         .iter()
         .map(|b| {
             let core = ResourceCore::wrap_texture2d(device.clone(), b.clone(), td);
-            Obj::new(D3d11Texture2D { device: device.clone(), core })
+            D3d11Texture2D::new_unkeyed(device.clone(), core)
         })
         .collect()
 }

@@ -57,16 +57,13 @@
 //! - `NtUserSetWindowArrangement`, `NtUserSuppressWindowActions`,
 //!   `NtUserGetSuppressedWindowActions`, `NtUserRequestMoveSizeOperation`,
 //!   `NtUserInternalStartMoveSize`, `NtUserSetFallbackForeground`,
-//!   `NtUserCreateWindowGroup`, `NtUserDeleteWindowGroup`,
-//!   `NtUserSetWindowGroup`, `NtUserGetWindowGroupId`,
 //!   `NtUserEnableWindowGroupPolicy`: absent from `phnt`, ReactOS, and
 //!   Microsoft Learn; no verified ABI.
-//! - `NtUserEnableShellWindowManagementBehavior`,
-//!   `NtUserEnableWindowShellWindowManagementBehavior`,
+//! - `NtUserEnableWindowShellWindowManagementBehavior`,
 //!   `NtUserSetActivationFilter`, `NtUserShellForegroundBoostProcess`,
-//!   `NtUserSetSystemContentRects`, `NtUserUpdateWindowTrackingInfo` (also
-//!   1-arg Dr. Memory vs 3-arg `phnt`), `NtUserSetProcessLaunchForegroundPolicy`,
-//!   `NtUserSetProcessUIAccessZorder`: require IAM / registered shell window
+//!   `NtUserUpdateWindowTrackingInfo` (also
+//!   1-arg Dr. Memory vs 3-arg `phnt`), `NtUserSetProcessLaunchForegroundPolicy`:
+//!   require IAM / registered shell window
 //!   management / `windowManagementSystem` capability / shell process /
 //!   UIAccess context (implementing without those would be failure-only or a
 //!   privilege bypass).
@@ -78,14 +75,11 @@
 //!   changing foreground state (pure no-op).
 //! - `NtUserEnableWindowResizeOptimization`: `phnt` marks parameter meanings
 //!   and units unconfirmed.
-//! - `NtUserGetSysMenuOffset`, `NtUserDWP_GetEnabledPopupOffset`: return
-//!   Win32k shared desktop-heap client-delta offsets (`win32-rt` has no shared
-//!   kernel desktop heap).
-//! - `NtUserGetWindowTrackInfoAsync`, `NtUserRegisterWindowArrangementCallout`,
+//! - `NtUserGetWindowTrackInfoAsync`,
 //!   `NtUserNotifyOverlayWindow`, `NtUserSetCancelRotationDelayHintWindow`,
 //!   `NtUserDisableImmersiveOwner`, `NtUserDisableProcessWindowFiltering`,
 //!   `NtUserSetActiveProcessForMonitor`, `NtUserSetBridgeWindowChild`,
-//!   `NtUserSetCoreWindow`, `NtUserSetCoreWindowPartner`, `NtUserShowStartGlass`:
+//!   `NtUserSetCoreWindowPartner`:
 //!   no observable guest consumer or unverified return encoding.
 
 use crate::types::*;

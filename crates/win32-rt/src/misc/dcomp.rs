@@ -21,28 +21,39 @@ use std::sync::{Arc, Mutex, OnceLock};
 mod composition;
 pub(crate) mod frames;
 pub(super) mod shared;
+pub(super) mod trigger283;
 pub(crate) use composition::try_get_activation_factory;
 pub use composition::{DllGetActivationFactory, DllGetClassObject};
 // @exports DllGetActivationFactory DllGetClassObject
 
 mod visual53;
+mod ord307;
+mod effect463;
 mod fx65;
-// @exports CreateEffectDescription DeserializeEffectDescription SerializeEffectDescription
-pub use fx65::{CreateEffectDescription, DeserializeEffectDescription, SerializeEffectDescription};
+// @exports CompileEffectDescription CreateEffectDescription DeserializeEffectDescription SerializeEffectDescription
+pub use fx65::{CompileEffectDescription, CreateEffectDescription, DeserializeEffectDescription, SerializeEffectDescription};
 
 #[rustfmt::skip]
 pub static EXTRA_EXPORTS: &[crate::Export] = &[
     crate::Export { name: "#1017", ptr: crate::Ptr(visual53::dcomp_ord_1017 as *const ()) },
+    crate::Export { name: "#1019", ptr: crate::Ptr(ord307::dcomp_ord_1019 as *const ()) },
+    crate::Export { name: "#1028", ptr: crate::Ptr(ord307::dcomp_ord_1028 as *const ()) },
     crate::Export { name: "#1031", ptr: crate::Ptr(visual53::dcomp_ord_1031 as *const ()) },
+    crate::Export { name: "#1033", ptr: crate::Ptr(ord307::dcomp_ord_1033 as *const ()) },
     crate::Export { name: "#1038", ptr: crate::Ptr(visual53::dcomp_ord_1038 as *const ()) },
     crate::Export { name: "#1039", ptr: crate::Ptr(visual53::dcomp_ord_1039 as *const ()) },
+    crate::Export { name: "#1040", ptr: crate::Ptr(effect463::dcomp_ord_1040 as *const ()) },
     crate::Export { name: "#1041", ptr: crate::Ptr(visual53::dcomp_ord_1041 as *const ()) },
 ];
 pub static ORDINALS: &[(u16, &str)] = &[
     (1017, "#1017"),
+    (1019, "#1019"),
+    (1028, "#1028"),
     (1031, "#1031"),
+    (1033, "#1033"),
     (1038, "#1038"),
     (1039, "#1039"),
+    (1040, "#1040"),
     (1041, "#1041"),
 ];
 
@@ -204,8 +215,15 @@ fn register_iid_names() {
 // ---------------------------------------------------------------------------
 
 pub(crate) struct CompositionSurfaceHandle {
-    id: u64,
-    access: u32,
+    pub(super) id: u64,
+    pub(super) access: u32,
+    pub(super) rate: Mutex<crate::misc::win32u::surf74::PresentRate>,
+}
+
+impl Drop for CompositionSurfaceHandle {
+    fn drop(&mut self) {
+        crate::misc::win32u::bind309::retire_surface(self.id);
+    }
 }
 
 impl KObject for CompositionSurfaceHandle {
@@ -227,7 +245,7 @@ pub(crate) fn composition_surface_info(handle: HANDLE) -> Option<(u64, u32)> {
 }
 
 // ---------------------------------------------------------------------------
-// IDCompositionAnimation (9 slots)
+// IDCompositionAnimation (9 public slots plus SetAnimationTrigger)
 // ---------------------------------------------------------------------------
 
 #[allow(dead_code)]
@@ -240,29 +258,95 @@ enum AnimSegment {
 }
 
 struct AnimationInner {
-    begin_time: Mutex<Option<i64>>,
+    owner: std::sync::Weak<shared::Graph>,
+    start: Mutex<trigger283::Start>,
     segments: Mutex<Vec<AnimSegment>>,
 }
 
-type PAnim = *mut ComObj<AnimationInner>;
+impl AnimationInner {
+    fn ended(&self) -> bool {
+        matches!(self.segments.lock().unwrap_or_else(|e| e.into_inner()).last(),
+            Some(AnimSegment::End { .. }))
+    }
+
+    // IDCompositionAnimation::AddCubic uses seconds relative to the current
+    // segment. End replaces the polynomial with a constant at its offset.
+    fn sample(&self, now: i64, pending: &mut Vec<Arc<OnceLock<i64>>>) -> Option<f32> {
+        let start = self.start.lock().unwrap_or_else(|e| e.into_inner());
+        let begin = match &*start {
+            trigger283::Start::Implicit(cell) if cell.get().is_none() => {
+                pending.push(Arc::clone(cell));
+                now
+            }
+            _ => start.qpc()?,
+        };
+        let ticks = now.checked_sub(begin)?;
+        let seconds = ticks as f64 / crate::kernel32::time::QPC_FREQUENCY as f64;
+        let segments = self.segments.lock().unwrap_or_else(|e| e.into_inner());
+        for segment in segments.iter().rev() {
+            match *segment {
+                AnimSegment::End { offset, value } if seconds >= offset => return Some(value),
+                AnimSegment::Cubic { offset, c0, c1, c2, c3 } if seconds >= offset => {
+                    let t = seconds - offset;
+                    let value = (((c3 as f64 * t + c2 as f64) * t + c1 as f64) * t + c0 as f64) as f32;
+                    return value.is_finite().then_some(value);
+                }
+                AnimSegment::Cubic { .. } | AnimSegment::End { .. } => {}
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    fn append(&self, segment: AnimSegment) -> HRESULT {
+        let mut segments = self.segments.lock().unwrap_or_else(|e| e.into_inner());
+        let offset = |s: &AnimSegment| match *s {
+            AnimSegment::Cubic { offset, .. } | AnimSegment::Sinusoidal { offset, .. }
+            | AnimSegment::Repeat { offset, .. } | AnimSegment::End { offset, .. } => offset,
+        };
+        if matches!(segments.last(), Some(AnimSegment::End { .. }))
+            || segments.last().is_some_and(|prev| offset(prev) >= offset(&segment))
+            || (segments.is_empty() && matches!(segment, AnimSegment::End { .. }))
+        {
+            return E_INVALIDARG;
+        }
+        if segments.len() >= 65536 || segments.try_reserve(1).is_err() {
+            return crate::types::E_OUTOFMEMORY;
+        }
+        segments.push(segment);
+        S_OK
+    }
+}
+
+type PAnim = *mut c_void;
+static ANIMATIONS: std::sync::LazyLock<crate::com::private::PrivateComTable<AnimationInner>> =
+    std::sync::LazyLock::new(|| crate::com::private::PrivateComTable::new(65536));
 
 unsafe extern "win64" fn anim_qi(this: PAnim, riid: *const Guid, ppv: *mut *mut c_void) -> HRESULT {
-    qi_helper(this, riid, ppv, &[IID_IDCompositionAnimation])
+    ANIMATIONS.query_interface(this, riid, ppv,
+        &[IID_IDCompositionAnimation, trigger283::IID_IDCompositionAnimationInternal],
+        |p| trigger283::valid_output(p as usize))
+}
+unsafe extern "win64" fn anim_add_ref(this: PAnim) -> u32 {
+    ANIMATIONS.add_ref(this)
+}
+unsafe extern "win64" fn anim_release(this: PAnim) -> u32 {
+    ANIMATIONS.release(this).0
 }
 unsafe extern "win64" fn anim_reset(this: PAnim) -> HRESULT {
-    if this.is_null() {
-        return E_INVALIDARG;
-    }
-    let inner = ComObj::inner(this);
-    *inner.begin_time.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    let Some(inner) = ANIMATIONS.pin(this) else { return E_INVALIDARG };
+    let mut start = inner.start.lock().unwrap_or_else(|e| e.into_inner());
+    *start = trigger283::Start::Implicit(Arc::default());
     inner.segments.lock().unwrap_or_else(|e| e.into_inner()).clear();
     S_OK
 }
 unsafe extern "win64" fn anim_set_begin_time(this: PAnim, time: i64) -> HRESULT {
-    if this.is_null() {
-        return E_INVALIDARG;
+    let Some(inner) = ANIMATIONS.pin(this) else { return E_INVALIDARG };
+    let mut start = inner.start.lock().unwrap_or_else(|e| e.into_inner());
+    if matches!(*start, trigger283::Start::Trigger(_)) || inner.ended() {
+        return trigger283::E_ACCESSDENIED;
     }
-    *ComObj::inner(this).begin_time.lock().unwrap_or_else(|e| e.into_inner()) = Some(time);
+    *start = trigger283::Start::Absolute(time);
     S_OK
 }
 unsafe extern "win64" fn anim_add_cubic(
@@ -273,15 +357,11 @@ unsafe extern "win64" fn anim_add_cubic(
     c2: f32,
     c3: f32,
 ) -> HRESULT {
-    if this.is_null() || offset < 0.0 || !offset.is_finite() {
+    if offset < 0.0 || !offset.is_finite() || ![c0, c1, c2, c3].iter().all(|v| v.is_finite()) {
         return E_INVALIDARG;
     }
-    ComObj::inner(this)
-        .segments
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push(AnimSegment::Cubic { offset, c0, c1, c2, c3 });
-    S_OK
+    let Some(inner) = ANIMATIONS.pin(this) else { return E_INVALIDARG };
+    inner.append(AnimSegment::Cubic { offset, c0, c1, c2, c3 })
 }
 crate::win64_bridge!(fn anim_add_cubic(PAnim, f64, f32, f32, f32, f32) -> HRESULT);
 
@@ -293,85 +373,120 @@ unsafe extern "win64" fn anim_add_sinusoidal(
     frequency: f32,
     phase: f32,
 ) -> HRESULT {
-    if this.is_null() || offset < 0.0 || !offset.is_finite() {
+    if offset < 0.0 || !offset.is_finite() || ![bias, amplitude, frequency, phase].iter().all(|v| v.is_finite()) {
         return E_INVALIDARG;
     }
-    ComObj::inner(this)
-        .segments
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push(AnimSegment::Sinusoidal { offset, bias, amplitude, frequency, phase });
-    S_OK
+    let Some(inner) = ANIMATIONS.pin(this) else { return E_INVALIDARG };
+    inner.append(AnimSegment::Sinusoidal { offset, bias, amplitude, frequency, phase })
 }
 crate::win64_bridge!(fn anim_add_sinusoidal(PAnim, f64, f32, f32, f32, f32) -> HRESULT);
 
 unsafe extern "win64" fn anim_add_repeat(this: PAnim, offset: f64, duration: f64) -> HRESULT {
-    if this.is_null() || offset < 0.0 || duration < 0.0 {
+    if offset < 0.0 || duration < 0.0 || !offset.is_finite() || !duration.is_finite() {
         return E_INVALIDARG;
     }
-    ComObj::inner(this)
-        .segments
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push(AnimSegment::Repeat { offset, duration });
-    S_OK
+    let Some(inner) = ANIMATIONS.pin(this) else { return E_INVALIDARG };
+    inner.append(AnimSegment::Repeat { offset, duration })
 }
 crate::win64_bridge!(fn anim_add_repeat(PAnim, f64, f64) -> HRESULT);
 
 unsafe extern "win64" fn anim_end(this: PAnim, offset: f64, value: f32) -> HRESULT {
-    if this.is_null() || offset < 0.0 {
+    if offset < 0.0 || !offset.is_finite() || !value.is_finite() {
         return E_INVALIDARG;
     }
-    ComObj::inner(this)
-        .segments
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push(AnimSegment::End { offset, value });
-    S_OK
+    let Some(inner) = ANIMATIONS.pin(this) else { return E_INVALIDARG };
+    inner.append(AnimSegment::End { offset, value })
 }
 crate::win64_bridge!(fn anim_end(PAnim, f64, f32) -> HRESULT);
 
 fn anim_vtbl() -> *const usize {
-    static VTBL: OnceLock<[usize; 9]> = OnceLock::new();
+    static VTBL: OnceLock<[usize; 10]> = OnceLock::new();
     register_vtable_once(&VTBL, || {
         [
             anim_qi as *const () as usize,
-            com_add_ref::<AnimationInner> as *const () as usize,
-            com_release::<AnimationInner> as *const () as usize,
+            anim_add_ref as *const () as usize,
+            anim_release as *const () as usize,
             anim_reset as *const () as usize,
             anim_set_begin_time as *const () as usize,
             crate::bridge_entry!(anim_add_cubic) as usize,
             crate::bridge_entry!(anim_add_sinusoidal) as usize,
             crate::bridge_entry!(anim_add_repeat) as usize,
             crate::bridge_entry!(anim_end) as usize,
+            trigger283::anim_set_animation_trigger as *const () as usize,
         ]
     })
 }
 
-fn new_animation() -> PAnim {
-    ComObj::new(
-        anim_vtbl(),
-        AnimationInner { begin_time: Mutex::new(None), segments: Mutex::new(Vec::new()) },
-    )
+unsafe fn new_animation(device: *mut c_void, out: *mut *mut c_void) -> HRESULT {
+    if !trigger283::valid_output(out as usize) { return E_POINTER; }
+    let Some(graph) = shared::Graph::lookup(device) else { return E_INVALIDARG };
+    let state = Arc::new(AnimationInner {
+        owner: Arc::downgrade(&graph),
+        start: Mutex::new(trigger283::Start::Implicit(Arc::default())),
+        segments: Mutex::new(Vec::new()),
+    });
+    match ANIMATIONS.alloc(anim_vtbl(), state) {
+        Ok(p) => { out.write_unaligned(p); S_OK }
+        Err(hr) => { write_null_out(out); hr }
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Generic Property-Backed Transforms, Clips & Effects
 // ---------------------------------------------------------------------------
 
+// External animation interfaces still get COM lifetime calls outside the
+// object lock. Only our own animations can participate in graph sampling.
+enum AnimationRef {
+    Local(usize),
+    External { _retained: ComPtr },
+}
+
+impl AnimationRef {
+    unsafe fn retain(anim: PAnim) -> Option<Self> {
+        if ANIMATIONS.contains(anim as usize) {
+            return (ANIMATIONS.add_ref(anim) != 0).then_some(Self::Local(anim as usize));
+        }
+        let mut bytes = [0; size_of::<usize>()];
+        crate::kernel32::memory::read_guest_io_bytes(anim.cast(), &mut bytes).ok()?;
+        let vtbl = usize::from_le_bytes(bytes);
+        if vtbl == anim_vtbl() as usize || vtbl == 0
+            || !crate::kernel32::memory::guest_io_accessible(vtbl, 3 * size_of::<usize>(), false)
+        {
+            return None;
+        }
+        ComPtr::retain(anim).map(|p| Self::External { _retained: p })
+    }
+
+    fn local(&self) -> Option<Arc<AnimationInner>> {
+        match self {
+            Self::Local(addr) => unsafe { ANIMATIONS.pin(*addr as PAnim) },
+            Self::External { .. } => None,
+        }
+    }
+}
+
+impl Drop for AnimationRef {
+    fn drop(&mut self) {
+        if let Self::Local(addr) = self {
+            unsafe { anim_release(*addr as PAnim); }
+        }
+    }
+}
+
 #[derive(Default)]
 struct AnimatableProp {
     value: f32,
-    anim: Option<ComPtr>,
+    anim: Option<AnimationRef>,
 }
 
 impl AnimatableProp {
-    fn set_scalar(&mut self, v: f32) -> Option<ComPtr> {
+    fn set_scalar(&mut self, v: f32) -> Option<AnimationRef> {
         self.value = v;
         self.anim.take()
     }
 
-    fn set_anim(&mut self, cp: ComPtr) -> Option<ComPtr> {
+    fn set_anim(&mut self, cp: AnimationRef) -> Option<AnimationRef> {
         self.anim.replace(cp)
     }
 }
@@ -407,7 +522,7 @@ unsafe fn xform_set_prop_anim(this: PTransform, idx: usize, anim: *mut c_void) -
     if this.is_null() || anim.is_null() {
         return E_INVALIDARG;
     }
-    let Some(cp) = ComPtr::retain(anim) else {
+    let Some(cp) = AnimationRef::retain(anim) else {
         return E_INVALIDARG;
     };
     let mut incoming = Some(cp);
@@ -1463,7 +1578,7 @@ unsafe extern "win64" fn vis_set_offset_x_anim(this: PVisual, anim: *mut c_void)
     if this.is_null() || anim.is_null() {
         return E_INVALIDARG;
     }
-    let Some(cp) = ComPtr::retain(anim) else {
+    let Some(cp) = AnimationRef::retain(anim) else {
         return E_INVALIDARG;
     };
     let old = {
@@ -1493,7 +1608,7 @@ unsafe extern "win64" fn vis_set_offset_y_anim(this: PVisual, anim: *mut c_void)
     if this.is_null() || anim.is_null() {
         return E_INVALIDARG;
     }
-    let Some(cp) = ComPtr::retain(anim) else {
+    let Some(cp) = AnimationRef::retain(anim) else {
         return E_INVALIDARG;
     };
     let old = {
@@ -1946,7 +2061,8 @@ impl DCompDeviceObj {
         };
         let ptr = if iid == IID_IUnknown || iid == IID_IDCompositionDevice {
             &raw mut (*this).vtbl_dev1 as *mut c_void
-        } else if iid == IID_IDCompositionDevice2 || iid == IID_IDCompositionDesktopDevice {
+        } else if iid == IID_IDCompositionDevice2 || iid == IID_IDCompositionDesktopDevice
+            || iid == trigger283::IID_IDCompositionDesktopDevicePartner {
             &raw mut (*this).vtbl_dev2 as *mut c_void
         } else if iid == IID_IDCompositionDevice3 {
             &raw mut (*this).vtbl_dev3 as *mut c_void
@@ -1991,19 +2107,21 @@ unsafe fn dev_commit_impl(dev: *mut DCompDeviceObj) -> HRESULT {
         return E_INVALIDARG;
     }
     let mut st = (*dev).state.lock().unwrap_or_else(|e| e.into_inner());
-    if let Err(hr) = (*dev).graph.commit(&st.targets) {
+    let responses = crate::misc::win32u::pending_composition_responses();
+    let commit_qpc = qpc_now();
+    if let Err(hr) = (*dev).graph.commit(&st.targets, commit_qpc) {
         return hr;
     }
     st.commit_count += 1;
-    st.last_commit_qpc = qpc_now();
+    st.last_commit_qpc = commit_qpc;
     let target_hwnds: Vec<usize> = st
         .targets
         .iter()
         .map(|t| ComObj::<TargetInner>::inner(t.as_ptr().cast()).hwnd)
         .collect();
-    let commit_qpc = st.last_commit_qpc;
     drop(st);
-    frames::record_commit_frame(commit_qpc, &target_hwnds);
+    frames::record_commit_frame(commit_qpc, &target_hwnds, responses);
+    crate::misc::gdi32::on_composed_frame();
     S_OK
 }
 
@@ -2338,10 +2456,8 @@ macro_rules! dev_iface_thunks {
                 out.write_unaligned(make_prop_obj(rect_clip_vtbl(), IIDS_RECT_CLIP, 12, Vec::new()) as *mut c_void);
                 S_OK
             }
-            pub unsafe extern "win64" fn create_animation(_this: *mut c_void, out: *mut *mut c_void) -> HRESULT {
-                if out.is_null() { return E_POINTER; }
-                out.write_unaligned(new_animation() as *mut c_void);
-                S_OK
+            pub unsafe extern "win64" fn create_animation(this: *mut c_void, out: *mut *mut c_void) -> HRESULT {
+                new_animation(this, out)
             }
             pub unsafe extern "win64" fn check_device_state(this: *mut c_void, valid: *mut BOOL) -> HRESULT {
                 if valid.is_null() { return E_POINTER; }
@@ -2423,7 +2539,7 @@ fn device1_vtbl() -> *const usize {
 }
 
 fn device2_vtbl() -> *const usize {
-    static V: OnceLock<[usize; 27]> = OnceLock::new();
+    static V: OnceLock<[usize; 30]> = OnceLock::new();
     register_vtable_once(&V, || {
         [
             dev2::qi as *const () as usize,
@@ -2454,6 +2570,9 @@ fn device2_vtbl() -> *const usize {
             dev2::create_target as *const () as usize,
             dev2::create_surface_from_handle as *const () as usize,
             dev2::create_surface_from_hwnd as *const () as usize,
+            trigger283::dev2_create_shared_resource as *const () as usize,
+            trigger283::dev2_open_shared_resource_handle as *const () as usize,
+            trigger283::dev2_open_shared_resource as *const () as usize,
         ]
     })
 }
@@ -2561,16 +2680,28 @@ pub unsafe extern "win64" fn DCompositionCreateSurfaceHandle(
     _security_attributes: *const c_void,
     surface_handle: *mut HANDLE,
 ) -> HRESULT {
-    if surface_handle.is_null() {
+    use crate::kernel32::memory;
+    let out = surface_handle.cast::<u8>();
+    let size = std::mem::size_of::<HANDLE>();
+    if !memory::guest_io_accessible(out as usize, size, true) {
         return E_INVALIDARG;
     }
-    surface_handle.write_unaligned(std::ptr::null_mut());
     if desired_access == 0 || (desired_access & !0x001F_FFFF) != 0 {
+        let _ = memory::write_guest_io_bytes(out, &0usize.to_le_bytes());
         return E_INVALIDARG;
     }
     let id = NEXT_SURFACE_HANDLE_ID.fetch_add(1, Ordering::Relaxed);
-    let h = handles::insert(Arc::new(CompositionSurfaceHandle { id, access: desired_access }));
-    surface_handle.write_unaligned(h);
+    let h = handles::insert(Arc::new(CompositionSurfaceHandle {
+        id,
+        access: desired_access,
+        rate: Mutex::default(),
+    }));
+    if !memory::guest_io_accessible(out as usize, size, true)
+        || memory::write_guest_io_bytes(out, &(h as usize).to_le_bytes()).is_err()
+    {
+        handles::close(h);
+        return E_INVALIDARG;
+    }
     S_OK
 }
 
@@ -2782,6 +2913,10 @@ mod tests {
 
             // Surface handle creation + CreateSurfaceFromHandle + CloseHandle.
             let mut h_surf: HANDLE = std::ptr::null_mut();
+            assert_eq!(
+                DCompositionCreateSurfaceHandle(COMPOSITIONOBJECT_ALL_ACCESS, std::ptr::null(), 1usize as *mut HANDLE),
+                E_INVALIDARG
+            );
             assert_eq!(DCompositionCreateSurfaceHandle(0, std::ptr::null(), &mut h_surf), E_INVALIDARG);
             assert_eq!(DCompositionCreateSurfaceHandle(COMPOSITIONOBJECT_ALL_ACCESS, std::ptr::null(), &mut h_surf), S_OK);
             assert!(!h_surf.is_null());
@@ -2842,10 +2977,10 @@ mod tests {
             assert_eq!(create_anim(dev, &mut anim), S_OK);
             assert_eq!(anim_add_cubic(anim as PAnim, 0.0, 0.0, 1.0, 0.0, 0.0), S_OK);
             assert_eq!(anim_end(anim as PAnim, 1.0, 1.0), S_OK);
-            assert_eq!(ComObj::inner(anim as PAnim).segments.lock().unwrap().len(), 2);
+            assert_eq!(ANIMATIONS.pin(anim).unwrap().segments.lock().unwrap().len(), 2);
             let reset: unsafe extern "win64" fn(*mut c_void) -> HRESULT = vtbl_fn(anim, 3);
             assert_eq!(reset(anim), S_OK);
-            assert!(ComObj::inner(anim as PAnim).segments.lock().unwrap().is_empty());
+            assert!(ANIMATIONS.pin(anim).unwrap().segments.lock().unwrap().is_empty());
 
             com_call_release(anim);
             com_call_release(clip);

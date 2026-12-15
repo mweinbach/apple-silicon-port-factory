@@ -103,7 +103,10 @@ pub unsafe extern "win64" fn FrameRgn(
     width: i32,
     height: i32,
 ) -> BOOL {
-    let m = objs().lock().unwrap();
+    let mut m = objs().lock().unwrap();
+    if !sync_region(m.get_mut(&hrgn)) {
+        return FALSE;
+    }
     let (Some(Obj::Dc(dc)), Some(Obj::Region(src))) = (m.get(&hdc), m.get(&hrgn)) else {
         return FALSE;
     };
@@ -116,7 +119,7 @@ pub unsafe extern "win64" fn FrameRgn(
     {
         return FALSE;
     }
-    let Some(frame) = framed_region(src, width, height) else {
+    let Some(frame) = framed_region(src.synced_data(), width, height) else {
         return FALSE;
     };
     paint::fill_logical_region(dc, bm, &frame, &dc.brush(&m, brush), false)

@@ -59,6 +59,40 @@ unsafe fn load(set: HANDLE, data: *mut u8, kind: u32) {
 }
 
 #[test]
+fn modal_selection_filters_bad_drivers_and_preserves_reentrant_changes() {
+    unsafe {
+        let (set, mut dev) = display();
+        let d = dev.as_mut_ptr().add(1);
+        load(set, d, COMPAT);
+        with_params(set, d, |state| {
+            state.drivers.compatible[0].flags |= DNF_BAD_DRIVER;
+            Ok(())
+        }).unwrap();
+        dev[5..21].fill(0);
+        selection::select(set, d, |_, text| {
+            assert!(text.contains("Exact match") && text.contains("1 of 1"));
+            Ok(true)
+        }).unwrap();
+        assert_eq!(&dev[5..21], &GUID_DEVCLASS_DISPLAY);
+        let mut out = [0u8; 800];
+        out[..4].copy_from_slice(&800u32.to_le_bytes());
+        assert_eq!(SetupDiGetSelectedDriverA(set, d, out.as_mut_ptr()), TRUE);
+        assert_eq!(crate::strings::from_ansi(out.as_ptr().add(16)), "Exact match");
+        assert_eq!(selection::select(set, d, |_, _| {
+            assert_eq!(SetupDiSetSelectedDriverA(set, d, null_mut()), TRUE);
+            Ok(true)
+        }), Err(ERROR_INVALID_PARAMETER));
+        assert_eq!(SetupDiGetSelectedDriverA(set, d, out.as_mut_ptr()), FALSE);
+        assert_eq!(selection::select(set, d, |_, _| {
+            load(set, d, COMPAT);
+            Ok(true)
+        }), Err(ERROR_INVALID_PARAMETER));
+        assert_eq!(SetupDiGetSelectedDriverA(set, d, out.as_mut_ptr()), FALSE);
+        assert_eq!(SetupDiDestroyDeviceInfoList(set), TRUE);
+    }
+}
+
+#[test]
 fn default_class_request_selects_an_existing_candidate_only_when_enabled() {
     unsafe {
         let (set, mut dev) = display();

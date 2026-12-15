@@ -38,9 +38,8 @@
 //! - Retired inert-`S_OK` (`0xc610`: `#103`, `#105`, `#143`, `#156`) and failure-only
 //!   (`0xb040`: `#104`, `#108`; `0xc940`: `#109`, `#110`, `#112`) exports are intentionally
 //!   omitted.
-//! - Out-of-process DWM ALPC (`0x400000xx`), shell-only (`GetShellWindow` PID check: `#160`,
-//!   `#161`), and missing-backend `user32` wrappers (`#139`/`#141` `SetWindowCompositionTransition`,
-//!   `#142` `UpdateDefaultDesktopThumbnail`) are intentionally omitted.
+//! - Out-of-process DWM ALPC and shell-only `#161` are omitted. The local
+//!   transition and desktop thumbnail wrappers live in `dwm132`.
 //! - Modern public exports reuse some older private slots. Keep the Wine ABI for those slots.
 
 use super::{

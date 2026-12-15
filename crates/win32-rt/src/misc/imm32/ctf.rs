@@ -17,10 +17,35 @@ static APP_COMPAT_FLAGS: AtomicU32 = AtomicU32::new(0);
 thread_local! {
     /// Explicit per-thread override from `CtfImmSetCiceroStartInThread`.
     static CICERO_STARTED_OVERRIDE: Cell<Option<bool>> = const { Cell::new(None) };
+    // TEB Win32ClientInfo bit 13 belongs to the TIM activation, independent
+    // of the Cicero override and any external ITfThreadMgr references.
+    static TIM_COMLESS: Cell<bool> = const { Cell::new(false) };
+    static TIM: Cell<Option<msctf::TimLease>> = const { Cell::new(None) };
+    static TIM_DEPTH: Cell<u32> = const { Cell::new(0) };
+    static TIM_EXITING: Cell<bool> = const { Cell::new(false) };
     /// Nesting count for `CtfImmEnterCoInitCountSkipMode` / `CtfImmLeaveCoInitCountSkipMode`.
     static CO_INIT_SKIP_DEPTH: Cell<u32> = const { Cell::new(0) };
     /// Balanced COM initialization count acquired by this thread's CTF bridge.
     static CTF_CO_INIT_COUNT: Cell<u32> = const { Cell::new(0) };
+}
+
+pub(super) fn tim_comless() -> bool {
+    TIM_COMLESS.get()
+}
+
+fn release_tim() {
+    TIM_DEPTH.set(0);
+    TIM_COMLESS.set(false);
+    // Take the lease before deactivation can re-enter IMM via a focus sink.
+    CICERO_STARTED_OVERRIDE.set(None);
+    drop(TIM.take());
+}
+
+pub(crate) fn clear_thread_state() {
+    TIM_EXITING.set(true);
+    if TIM_DEPTH.get() != 0 {
+        release_tim();
+    }
 }
 
 pub(super) fn cicero_started_in_thread() -> bool {
@@ -86,33 +111,37 @@ pub unsafe extern "win64" fn CtfImmDispatchDefImeMessage(
 }
 
 pub unsafe extern "win64" fn CtfImmTIMActivate(_hkl: usize) -> HRESULT {
-    if legacy::CtfImmIsCiceroEnabled() == FALSE {
+    if TIM_EXITING.get() || legacy::CtfImmIsCiceroEnabled() == FALSE {
         return S_OK;
     }
-    let hr = msctf::activate_text_services();
-    if hr >= 0 {
-        CICERO_STARTED_OVERRIDE.set(Some(true));
+    let Some(depth) = TIM_DEPTH.get().checked_add(1) else {
+        return E_OUTOFMEMORY;
+    };
+    if depth == 1 {
+        TIM_COMLESS.set(super::flags273::is_explicit_mta_apartment());
+        match msctf::activate_text_services(super::CtfImmGetTMAEFlags()) {
+            Ok(lease) => TIM.set(Some(lease)),
+            Err(hr) => {
+                TIM_COMLESS.set(false);
+                return hr;
+            }
+        }
     }
-    hr
+    TIM_DEPTH.set(depth);
+    CICERO_STARTED_OVERRIDE.set(Some(true));
+    S_OK
 }
 
 pub unsafe extern "win64" fn CtfImmLastEnabledWndDestroy(b_create: BOOL) -> HRESULT {
-    if legacy::CtfImmIsCiceroEnabled() == FALSE {
-        return S_OK;
-    }
     if b_create != FALSE {
-        let hr = msctf::activate_text_services();
-        if hr >= 0 {
-            CICERO_STARTED_OVERRIDE.set(Some(true));
-        }
-        hr
-    } else {
-        let hr = msctf::deactivate_text_services();
-        if hr >= 0 && !msctf::text_services_started() {
-            CICERO_STARTED_OVERRIDE.set(Some(false));
-        }
-        hr
+        return CtfImmTIMActivate(0);
     }
+    match TIM_DEPTH.get() {
+        0 => {}
+        1 => release_tim(),
+        depth => TIM_DEPTH.set(depth - 1),
+    }
+    S_OK
 }
 
 pub unsafe extern "win64" fn CtfImmEnterCoInitCountSkipMode() {
@@ -211,11 +240,6 @@ mod tests {
         }
 
         for blocked in [
-            "CtfImmAppCompatEnableIMEonProtectedCode",
-            "CtfImmGetCompatibleKeyboardLayout",
-            "CtfImmGetTMAEFlags",
-            "CtfImmNotify",
-            "CtfImmSetDefaultRemoteKeyboardLayout",
             "ImmPenAuxInput",
             "ImmRegisterClient",
             "ImmSendMessageToActiveDefImeWndW",

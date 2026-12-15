@@ -8,19 +8,17 @@
 //! and the IE6 Administration Kit SP1 Deployment Guide, pp. 414–415.
 //! https://learn.microsoft.com/windows/win32/api/wininet/nf-wininet-privacysetzonepreferencew
 
+use super::super::zones::cache::{
+    self as zone_cache, ZoneCookiePolicy, URLZONE_INTERNET, URLZONE_INTRANET,
+    URLZONE_LOCAL_MACHINE, URLZONE_TRUSTED, URLZONE_UNTRUSTED,
+};
 use super::{
     guest_text, site_key, Profile, COOKIE_STATE_ACCEPT, COOKIE_STATE_DOWNGRADE, COOKIE_STATE_LEASH,
-    COOKIE_STATE_REJECT, INTERNET_COOKIE_THIRD_PARTY, INTERNET_FLAG_RESTRICTED_ZONE, PROFILE,
+    COOKIE_STATE_REJECT, INTERNET_COOKIE_THIRD_PARTY, PROFILE,
 };
 use crate::strings;
 use crate::thread::defer_lock;
 use crate::types::{err, LPCSTR, LPCWSTR, LPWSTR};
-
-const URLZONE_LOCAL_MACHINE: u32 = 0;
-const URLZONE_INTRANET: u32 = 1;
-const URLZONE_TRUSTED: u32 = 2;
-const URLZONE_INTERNET: u32 = 3;
-const URLZONE_UNTRUSTED: u32 = 4;
 
 const PRIVACY_TEMPLATE_NO_COOKIES: u32 = 0;
 const PRIVACY_TEMPLATE_HIGH: u32 = 1;
@@ -312,14 +310,49 @@ fn action(text: &str) -> Result<u32, u32> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct ZonePolicy {
+    zone: u32,
+    policy: ZoneCookiePolicy,
+}
+
+impl ZonePolicy {
+    pub(super) fn is_untrusted(self) -> bool {
+        self.zone == URLZONE_UNTRUSTED
+    }
+}
+
+/// Resolve the live URLMON zone and `URLACTION_COOKIES_ENABLED` (`0x1a10`)
+/// policy outside any `PROFILE` lock.
+pub(super) unsafe fn resolve_zone_policy(url: &str, host: &str, restricted: bool) -> ZonePolicy {
+    let zone = if restricted {
+        URLZONE_UNTRUSTED
+    } else {
+        match zone_cache::map_url_to_zone(url) {
+            Ok(URLZONE_INTERNET) if host_zone(host) == URLZONE_INTRANET => URLZONE_INTRANET,
+            Ok(zone) => zone,
+            Err(_) => return ZonePolicy { zone: URLZONE_UNTRUSTED, policy: ZoneCookiePolicy::Disallow },
+        }
+    };
+    let policy = zone_cache::zone_cookie_policy(zone);
+    ZonePolicy { zone, policy }
+}
+
 impl Profile {
-    pub(super) fn rule(&self, host: &str, flags: u32, legacy_set: bool) -> Rule<'_> {
+    pub(super) fn rule(
+        &self,
+        host: &str,
+        flags: u32,
+        resolved: ZonePolicy,
+        legacy_set: bool,
+    ) -> Rule<'_> {
+        match resolved.policy {
+            ZoneCookiePolicy::Allow => return Rule::All(COOKIE_STATE_ACCEPT),
+            ZoneCookiePolicy::Disallow => return Rule::All(COOKIE_STATE_REJECT),
+            ZoneCookiePolicy::Query => {}
+        }
         let third = flags & INTERNET_COOKIE_THIRD_PARTY != 0;
-        let zone = if flags & INTERNET_FLAG_RESTRICTED_ZONE != 0 {
-            URLZONE_UNTRUSTED
-        } else {
-            host_zone(host)
-        };
+        let zone = resolved.zone;
         let pref = self.preferences.get(&(zone, u32::from(third)));
         let template = pref.map_or_else(|| default_template(zone), |p| p.template);
         // Explicit site choices override intermediate templates only.
@@ -373,6 +406,8 @@ unsafe fn set(zone: u32, kind: u32, template: u32, preference: LPCWSTR) -> Resul
         PRIVACY_TEMPLATE_ADVANCED => return Err(err::ERROR_NOT_SUPPORTED),
         _ => return Err(err::ERROR_INVALID_PARAMETER),
     };
+    // The guest URLMON manager is read-only. Store only the profile
+    // preference; a live zone override takes precedence on subsequent reads.
     defer_lock(&PROFILE).preferences.insert((zone, kind), value);
     Ok(())
 }
@@ -403,9 +438,16 @@ pub unsafe extern "win64" fn PrivacyGetZonePreferenceW(
     if !out.is_null() && length.is_null() {
         return err::ERROR_INVALID_PARAMETER;
     }
+    // Retail PrivacyGetZonePreferenceW (0x97080 -> 0xe130) checks whether
+    // URLACTION_COOKIES_ENABLED is URLPOLICY_DISALLOW on the cached zone manager.
+    let blocked_by_zone = zone_cache::is_zone_cookies_blocked(zone);
     let profile = defer_lock(&PROFILE);
-    let preference = profile.preferences.get(&(zone, kind));
-    let current = preference.map_or_else(|| default_template(zone), |p| p.template);
+    let preference = profile.preferences.get(&(zone, kind)).filter(|_| !blocked_by_zone);
+    let current = if blocked_by_zone {
+        PRIVACY_TEMPLATE_NO_COOKIES
+    } else {
+        preference.map_or_else(|| default_template(zone), |p| p.template)
+    };
     if !template.is_null() {
         template.write_unaligned(current);
     }

@@ -8,7 +8,7 @@
 use crate::types::*;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Mutex, Once, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, Once, OnceLock};
 
 pub(super) mod identity;
 mod imports;
@@ -20,7 +20,7 @@ pub use super::mscorwks::{GetPermissionRequests, TranslateSecurityAttributes};
 pub use xml73::GetXMLObject;
 pub use clr54::*;
 // @exports GetCORRootDirectory GetStartupFlags GetHostConfigurationFile CorBindToRuntimeByPath CorBindToRuntimeByPathEx
-// @exports CorDllMainWorker LoadLibraryWithPolicyShim GetTargetForVTableEntry
+// @exports CorDllMainWorker LoadLibraryWithPolicyShim GetTargetForVTableEntry SetTargetForVTableEntry
 pub use imports::{GetAssemblyMDImport, ReOpenMetaDataWithMemory, ReOpenMetaDataWithMemoryEx};
 pub use super::rometadata::MetaDataGetDispenser;
 // The CLR shim dispatches these to the runtime selected for the process.
@@ -80,6 +80,13 @@ mod fixups;
 pub use fixups::GetTokenForVTableEntry;
 // @exports GetTokenForVTableEntry
 
+pub(super) mod contexts369;
+pub(super) mod regasm372;
+// @exports EEDllRegisterServer EEDllUnregisterServer
+pub use regasm372::{EEDllRegisterServer, EEDllUnregisterServer};
+pub use contexts369::GetPrivateContextsPerfCounters;
+// @exports GetPrivateContextsPerfCounters
+
 mod legacy;
 pub(super) mod legacy_clr;
 pub use legacy_clr::{PostError, RuntimeOSHandle, RuntimeOpenImage, RuntimeReleaseHandle};
@@ -87,11 +94,13 @@ pub use legacy_clr::{PostError, RuntimeOSHandle, RuntimeOpenImage, RuntimeReleas
 pub use legacy::{
     CallFunctionShim, CoInitializeCor, CoInitializeEE, CoUninitializeCor, CoUninitializeEE, CorGetSvc,
     CorIsLatestSvc, CorTickleSvc, CorMarkThreadInThreadPool, GetCORRequiredVersion, GetRealProcAddress,
-    GetRequestedRuntimeVersionForCLSID, GetVersionFromProcess, LockClrVersion,
+    GetCompileInfo, GetProcessExecutableHeap, GetRequestedRuntimeVersionForCLSID, GetVersionFromProcess, InitErrors,
+    InitSSAutoEnterThread, LockClrVersion, UpdateError,
 };
 // @exports CallFunctionShim CoInitializeCor CoInitializeEE CoUninitializeCor CoUninitializeEE CorGetSvc
 // @exports CorIsLatestSvc CorTickleSvc CorMarkThreadInThreadPool GetCORRequiredVersion GetRealProcAddress
-// @exports GetRequestedRuntimeVersionForCLSID GetVersionFromProcess LockClrVersion
+// @exports GetRequestedRuntimeVersionForCLSID GetVersionFromProcess InitErrors LockClrVersion
+// @exports GetCompileInfo GetProcessExecutableHeap InitSSAutoEnterThread UpdateError
 
 mod messages;
 pub use messages::{LoadStringRC, LoadStringRCEx};
@@ -132,7 +141,14 @@ pub use runtime::{
 // @exports CorBindToCurrentRuntime CorBindToRuntime CorBindToRuntimeByCfg CorBindToRuntimeHost CreateInterface GetFileVersion GetRequestedRuntimeInfo GetRequestedRuntimeVersion LoadLibraryShim
 
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
-pub static ORDINALS: &[(u16, &str)] = &[(18, "PostError"), (22, "LoadStringRC"), (23, "ReOpenMetaDataWithMemory")];
+pub static ORDINALS: &[(u16, &str)] = &[
+    (17, "InitErrors"),
+    (18, "PostError"),
+    (19, "InitSSAutoEnterThread"),
+    (20, "UpdateError"),
+    (22, "LoadStringRC"),
+    (23, "ReOpenMetaDataWithMemory"),
+];
 
 // Standard Windows CLR COM GUIDs (little-endian byte layouts).
 const IID_IUNKNOWN: [u8; 16] = [
@@ -301,48 +317,57 @@ struct AppDomainComVtbl {
     release: unsafe extern "win64" fn(*mut c_void) -> u32,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 #[repr(C)]
 struct AppDomainCom {
     vtbl: *const AppDomainComVtbl,
-    ref_count: AtomicU32,
-    domain_id: u32,
+}
+
+// Only IUnknown is exposed. A caller must not be able to edit a domain
+// number in the wrapper or present an unrelated interface to UnloadDomain.
+static APP_DOMAINS: LazyLock<crate::com::private::PrivateComTable<u32>> =
+    LazyLock::new(|| crate::com::private::PrivateComTable::new(4096));
+
+fn valid_domain_output(out: *mut *mut c_void) -> bool {
+    !out.is_null()
+        && !APP_DOMAINS.overlaps_any(out as usize, 8)
+        && crate::kernel32::memory::inaccessible(out as usize, 8, true).is_none()
+}
+
+unsafe extern "win64" fn appdomain_qi(
+    this: *mut c_void, riid: *const u8, out: *mut *mut c_void,
+) -> HRESULT {
+    APP_DOMAINS.query_interface(this, riid.cast(), out, &[], valid_domain_output)
 }
 
 unsafe extern "win64" fn appdomain_addref(this: *mut c_void) -> u32 {
-    if this.is_null() {
-        return 0;
-    }
-    let obj = &*(this as *const AppDomainCom);
-    obj.ref_count.fetch_add(1, Ordering::AcqRel) + 1
+    APP_DOMAINS.add_ref(this)
 }
 
 unsafe extern "win64" fn appdomain_release(this: *mut c_void) -> u32 {
-    if this.is_null() {
-        return 0;
-    }
-    let obj = &*(this as *const AppDomainCom);
-    let prev = obj.ref_count.fetch_sub(1, Ordering::AcqRel);
-    if prev <= 1 {
-        drop(Box::from_raw(this as *mut AppDomainCom));
-        0
-    } else {
-        prev - 1
-    }
+    APP_DOMAINS.release(this).0
 }
 
 static APPDOMAIN_VTBL: AppDomainComVtbl = AppDomainComVtbl {
-    query_interface: singleton_qi,
+    query_interface: appdomain_qi,
     add_ref: appdomain_addref,
     release: appdomain_release,
 };
 
-fn alloc_app_domain_com(domain_id: u32) -> *mut c_void {
+unsafe fn publish_domain(domain_id: u32, out: *mut *mut c_void) -> HRESULT {
+    if !valid_domain_output(out) {
+        return E_POINTER;
+    }
     ensure_vtables_registered();
-    Box::into_raw(Box::new(AppDomainCom {
-        vtbl: &APPDOMAIN_VTBL,
-        ref_count: AtomicU32::new(1),
-        domain_id,
-    })) as *mut c_void
+    let obj = match APP_DOMAINS.alloc(std::ptr::addr_of!(APPDOMAIN_VTBL).cast(), Arc::new(domain_id)) {
+        Ok(obj) => obj,
+        Err(hr) => return hr,
+    };
+    if crate::kernel32::guest::write(out, &(obj as usize).to_le_bytes()).is_err() {
+        APP_DOMAINS.revoke(obj);
+        return E_POINTER;
+    }
+    S_OK
 }
 
 // ---------------------------------------------------------------------------
@@ -624,6 +649,9 @@ struct DomainEnumState {
     pos: usize,
 }
 
+static DOMAIN_ENUMS: crate::handles::HandleTable<DomainEnumState> =
+    crate::handles::HandleTable::new(0x434c_5245_0001, 4);
+
 #[repr(C)]
 #[allow(dead_code)]
 struct CorRuntimeHostVtbl {
@@ -719,13 +747,18 @@ unsafe extern "win64" fn cor_host_create_domain(
     _identity: *mut c_void,
     app_domain: *mut *mut c_void,
 ) -> HRESULT {
-    if app_domain.is_null() {
+    if !valid_domain_output(app_domain) {
         return E_POINTER;
     }
-    let name = crate::strings::from_wide_opt(friendly_name).unwrap_or_else(|| "AppDomain".into());
+    let Ok(name) = crate::kernel32::memory::read_terminated_text(friendly_name as usize, true, 32768) else {
+        return E_INVALIDARG;
+    };
     let id = super::clr::mscoree_create_domain(&name);
-    std::ptr::write_unaligned(app_domain, alloc_app_domain_com(id));
-    S_OK
+    let hr = publish_domain(id, app_domain);
+    if hr < 0 {
+        super::clr::mscoree_unload_domain(id);
+    }
+    hr
 }
 
 unsafe extern "win64" fn cor_host_get_default_domain(
@@ -736,20 +769,22 @@ unsafe extern "win64" fn cor_host_get_default_domain(
         return E_POINTER;
     }
     let _ = super::clr::mono_jit_init("DefaultDomain");
-    std::ptr::write_unaligned(app_domain, alloc_app_domain_com(1));
-    S_OK
+    publish_domain(1, app_domain)
 }
 
 unsafe extern "win64" fn cor_host_enum_domains(
     _this: *mut c_void,
     h_enum: *mut *mut c_void,
 ) -> HRESULT {
-    if h_enum.is_null() {
+    if !valid_domain_output(h_enum) {
         return E_POINTER;
     }
     let ids = super::clr::mscoree_domain_ids();
-    let state = Box::into_raw(Box::new(DomainEnumState { ids, pos: 0 })) as *mut c_void;
-    std::ptr::write_unaligned(h_enum, state);
+    let token = DOMAIN_ENUMS.insert(DomainEnumState { ids, pos: 0 });
+    if crate::kernel32::guest::write(h_enum, &token.to_le_bytes()).is_err() {
+        DOMAIN_ENUMS.remove(token);
+        return E_POINTER;
+    }
     S_OK
 }
 
@@ -758,30 +793,22 @@ unsafe extern "win64" fn cor_host_next_domain(
     h_enum: *mut c_void,
     app_domain: *mut *mut c_void,
 ) -> HRESULT {
-    if app_domain.is_null() {
+    if !valid_domain_output(app_domain) {
         return E_POINTER;
     }
     std::ptr::write_unaligned(app_domain, std::ptr::null_mut());
-    if h_enum.is_null() {
-        return E_INVALIDARG;
-    }
-    let st = &mut *(h_enum as *mut DomainEnumState);
-    if st.pos < st.ids.len() {
-        let id = st.ids[st.pos];
-        st.pos += 1;
-        std::ptr::write_unaligned(app_domain, alloc_app_domain_com(id));
-        S_OK
-    } else {
-        S_FALSE
-    }
+    DOMAIN_ENUMS.with_mut(h_enum as usize, |st| {
+        let Some(&id) = st.ids.get(st.pos) else { return S_FALSE };
+        let hr = publish_domain(id, app_domain);
+        if hr == S_OK {
+            st.pos += 1;
+        }
+        hr
+    }).unwrap_or(E_INVALIDARG)
 }
 
 unsafe extern "win64" fn cor_host_close_enum(_this: *mut c_void, h_enum: *mut c_void) -> HRESULT {
-    if h_enum.is_null() {
-        return E_INVALIDARG;
-    }
-    drop(Box::from_raw(h_enum as *mut DomainEnumState));
-    S_OK
+    DOMAIN_ENUMS.remove(h_enum as usize).map_or(E_INVALIDARG, |_| S_OK)
 }
 
 unsafe extern "win64" fn cor_host_create_domain_ex(
@@ -801,19 +828,17 @@ unsafe extern "win64" fn cor_host_create_setup_or_evidence(
     if out.is_null() {
         return E_POINTER;
     }
-    std::ptr::write_unaligned(out, alloc_app_domain_com(0));
-    S_OK
+    publish_domain(0, out)
 }
 
 unsafe extern "win64" fn cor_host_unload_domain(
     _this: *mut c_void,
     app_domain: *mut c_void,
 ) -> HRESULT {
-    if app_domain.is_null() {
+    let Some(id) = APP_DOMAINS.pin(app_domain) else {
         return E_INVALIDARG;
-    }
-    let obj = &*(app_domain as *const AppDomainCom);
-    super::clr::mscoree_unload_domain(obj.domain_id)
+    };
+    super::clr::mscoree_unload_domain(*id)
 }
 
 static COR_RUNTIME_HOST_VTBL: CorRuntimeHostVtbl = CorRuntimeHostVtbl {
@@ -1222,6 +1247,7 @@ fn ensure_vtables_registered() {
             singleton_release as *const (),
             clr_ctrl_get_manager as *const (),
             clr_ctrl_set_app_domain_manager as *const (),
+            appdomain_qi as *const (),
             appdomain_addref as *const (),
             appdomain_release as *const (),
             enum_addref as *const (),

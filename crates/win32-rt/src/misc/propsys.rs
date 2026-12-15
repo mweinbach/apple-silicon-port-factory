@@ -71,6 +71,7 @@ pub use collections::*;
 
 mod retail;
 mod props163;
+mod ord315;
 mod storage;
 pub use storage::*;
 // @exports PSGetNamedPropertyFromPropertyStorage PSGetPropertyFromPropertyStorage
@@ -139,6 +140,7 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
     crate::Export { name: "#414", ptr: crate::Ptr(retail::PropsysOrdinal414 as *const ()) },
     crate::Export { name: "#415", ptr: crate::Ptr(props163::PropsysOrdinal415 as *const ()) },
     crate::Export { name: "#416", ptr: crate::Ptr(props163::PropsysOrdinal416 as *const ()) },
+    crate::Export { name: "#417", ptr: crate::Ptr(ord315::PropsysOrdinal417 as *const ()) },
     crate::Export { name: "#418", ptr: crate::Ptr(retail::PropsysOrdinal418 as *const ()) },
     crate::Export { name: "#420", ptr: crate::Ptr(retail::PropsysOrdinal420 as *const ()) },
     crate::Export { name: "#421", ptr: crate::Ptr(retail::PropsysOrdinal421 as *const ()) },
@@ -184,6 +186,7 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (414, "#414"),
     (415, "#415"),
     (416, "#416"),
+    (417, "#417"),
     (418, "#418"),
     (420, "#420"),
     (421, "#421"),

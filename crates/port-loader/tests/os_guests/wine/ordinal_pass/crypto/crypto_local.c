@@ -39,7 +39,10 @@ int main(void) {
     UINT32 used = 16;
     BOOL backed = 42;
     CHECK(device((WCHAR *)(data + 1), 8, &used, &backed) == E_NOTIMPL);
-    CHECK(used == 16 && backed == 42 && !memcmp(copy, data, sizeof(data)));
+    CHECK(!used && !backed && data[0] == 0xa9 && !data[1] && !data[2]);
+    CHECK(!memcmp(copy + 3, data + 3, sizeof(data) - 3));
+    memcpy(data, copy, sizeof(data));
+    used = 16;
     CHECK(log_query(0, data + 1, &used) == 0x8028400F);
     CHECK(used == 16 && !memcmp(copy, data, sizeof(data)));
     puts("PASS crypto_local");

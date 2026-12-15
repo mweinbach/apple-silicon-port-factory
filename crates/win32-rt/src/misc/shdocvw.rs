@@ -28,18 +28,36 @@ mod restrictions;
 mod retail;
 mod search94;
 mod ie107;
+mod dialog290;
+mod desktop325;
+pub(crate) use desktop325::clear_thread_desktops;
+mod automation296;
 mod shortcuts53;
 mod url94;
 mod shell_helpers;
 mod url_sub;
 mod winlist;
+mod webview;
+mod folder438;
+mod dde438;
+mod drag438;
+mod splash438;
+mod pack439;
+mod assoc450;
+mod reset450;
 
 // These internal Wine 12.0-rc2 shdocvw.spec keys are ordinal-only.
 pub static EXTRA_EXPORTS: &[crate::Export] = &[
+    crate::Export { name: "#152", ptr: crate::Ptr(automation296::cshell_ui_helper_create_instance2 as *const ()) },
+    crate::Export { name: "#194", ptr: crate::Ptr(automation296::ie_clean_up_automation_object as *const ()) },
+    crate::Export { name: "#195", ptr: crate::Ptr(automation296::ie_on_first_browser_creation as *const ()) },
+    crate::Export { name: "#196", ptr: crate::Ptr(automation296::iedde_window_destroyed as *const ()) },
+    crate::Export { name: "#197", ptr: crate::Ptr(automation296::iedde_new_window as *const ()) },
     crate::Export { name: "#139", ptr: crate::Ptr(ie107::open_pidl_order_stream as *const ()) },
     crate::Export { name: "#162", ptr: crate::Ptr(ie107::cdde_auto_navigate as *const ()) },
     crate::Export { name: "#185", ptr: crate::Ptr(ie107::fire_event_quit as *const ()) },
     crate::Export { name: "#187", ptr: crate::Ptr(ie107::shd_get_page_location as *const ()) },
+    crate::Export { name: "#188", ptr: crate::Ptr(dialog290::sh_ie_error_msg_box as *const ()) },
     crate::Export { name: "#192", ptr: crate::Ptr(ie107::sh_get_history_pidl as *const ()) },
     crate::Export { name: "#200", ptr: crate::Ptr(ie107::sh_get_view_stream as *const ()) },
     crate::Export { name: "#203", ptr: crate::Ptr(ie107::nav_to_url_using_ie_a as *const ()) },
@@ -60,6 +78,8 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
     crate::Export { name: "#215", ptr: crate::Ptr(search94::get_search_assistant_url_a as *const ()) },
     crate::Export { name: "#216", ptr: crate::Ptr(search94::get_default_internet_search_url_w as *const ()) },
     crate::Export { name: "#217", ptr: crate::Ptr(search94::get_default_internet_search_url_a as *const ()) },
+    crate::Export { name: "#175", ptr: crate::Ptr(assoc450::detect_and_fix_associations as *const ()) },
+    crate::Export { name: "#223", ptr: crate::Ptr(reset450::reset_web_settings as *const ()) },
     crate::Export { name: "#224", ptr: crate::Ptr(search94::is_reset_web_settings_required as *const ()) },
     crate::Export { name: "#226", ptr: crate::Ptr(url94::ie_is_link_safe as *const ()) },
     crate::Export { name: "#227", ptr: crate::Ptr(search94::sh_use_classic_toolbar_glyphs as *const ()) },
@@ -68,7 +88,15 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
     crate::Export { name: "#141", ptr: crate::Ptr(shortcuts53::ie_invalidate_image_list as *const ()) },
     crate::Export { name: "#142", ptr: crate::Ptr(shortcuts53::ie_map_pidl_to_system_image_list_index as *const ()) },
     crate::Export { name: "#228", ptr: crate::Ptr(retail::safe_open_prompt_for_shell_exec as *const ()) },
+    crate::Export { name: "#229", ptr: crate::Ptr(pack439::safe_open_prompt_for_packager as *const ()) },
     crate::Export { name: "#111", ptr: crate::Ptr(winlist::terminate as *const ()) },
+    crate::Export { name: "#115", ptr: crate::Ptr(folder438::CreateFromDesktop as *const ()) },
+    crate::Export { name: "#116", ptr: crate::Ptr(dde438::DDECreatePostNotify as *const ()) },
+    crate::Export { name: "#117", ptr: crate::Ptr(dde438::DDEHandleViewFolderNotify as *const ()) },
+    crate::Export { name: "#131", ptr: crate::Ptr(splash438::SHCreateSplashScreen as *const ()) },
+    crate::Export { name: "#140", ptr: crate::Ptr(drag438::DragDrop as *const ()) },
+    crate::Export { name: "#119", ptr: crate::Ptr(desktop325::sh_create_desktop as *const ()) },
+    crate::Export { name: "#120", ptr: crate::Ptr(desktop325::sh_desktop_message_loop as *const ()) },
     crate::Export { name: "#138", ptr: crate::Ptr(url_sub::url_sub_load_string as *const ()) },
     crate::Export { name: "#145", ptr: crate::Ptr(shell_helpers::ie_get_attributes_of as *const ()) },
     crate::Export { name: "#146", ptr: crate::Ptr(shell_helpers::ie_bind_to_object as *const ()) },
@@ -82,6 +110,7 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
     crate::Export { name: "#167", ptr: crate::Ptr(retail::is_ie_default_browser as *const ()) },
     crate::Export { name: "#171", ptr: crate::Ptr(shell_helpers::delete_pidl_dpa as *const ()) },
     crate::Export { name: "#173", ptr: crate::Ptr(restrictions::sh_is_restricted as *const ()) },
+    crate::Export { name: "#176", ptr: crate::Ptr(webview::ensure_settings as *const ()) },
     crate::Export { name: "#177", ptr: crate::Ptr(winlist::notify_location as *const ()) },
     crate::Export { name: "#178", ptr: crate::Ptr(winlist::find_folder as *const ()) },
     crate::Export { name: "#179", ptr: crate::Ptr(winlist::get_shell_windows as *const ()) },
@@ -107,18 +136,25 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (108, "AddUrlToFavorites"),
     (110, "WinList_Init"),
     (111, "#111"),
+    (115, "#115"),
+    (116, "#116"),
+    (117, "#117"),
     (118, "ShellDDEInit"),
+    (119, "#119"),
+    (120, "#120"),
     (121, "StopWatchModeFORWARD"),
     (122, "StopWatchFlushFORWARD"),
     (123, "StopWatchAFORWARD"),
     (124, "StopWatchWFORWARD"),
     (125, "RunInstallUninstallStubs"),
     (130, "RunInstallUninstallStubs2"),
+    (131, "#131"),
     (135, "IsFileUrl"),
     (136, "IsFileUrlW"),
     (137, "PathIsFilePath"),
     (138, "#138"),
     (139, "#139"),
+    (140, "#140"),
     (141, "#141"),
     (142, "#142"),
     (143, "#143"),
@@ -129,6 +165,7 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (149, "#149"),
     (150, "#150"),
     (151, "#151"),
+    (152, "#152"),
     (153, "#153"),
     (158, "SHRestricted2A"),
     (159, "SHRestricted2W"),
@@ -143,6 +180,8 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (171, "#171"),
     (172, "#172"),
     (173, "#173"),
+    (175, "#175"),
+    (176, "#176"),
     (174, "SHIsGlobalOffline"),
     (177, "#177"),
     (178, "#178"),
@@ -152,10 +191,15 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (183, "#183"),
     (185, "#185"),
     (187, "#187"),
+    (188, "#188"),
     (189, "#189"),
     (190, "#190"),
     (191, "#191"),
     (192, "#192"),
+    (194, "#194"),
+    (195, "#195"),
+    (196, "#196"),
+    (197, "#197"),
     (198, "#198"),
     (200, "#200"),
     (203, "#203"),
@@ -174,11 +218,13 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (219, "#219"),
     (221, "#221"),
     (222, "#222"),
+    (223, "#223"),
     (224, "#224"),
     (225, "PrepareURLForDisplayUTF8W"),
     (226, "#226"),
     (227, "#227"),
     (228, "#228"),
+    (229, "#229"),
 ];
 
 // ---------------------------------------------------------------------------

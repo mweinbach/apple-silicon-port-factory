@@ -37,6 +37,7 @@ const XTYP_REGISTER: u32 = 0x80a2;
 const XTYP_DISCONNECT: u32 = 0x80c2;
 const XTYP_UNREGISTER: u32 = 0x80d2;
 const XTYP_WILDCONNECT: u32 = 0x20e2;
+const XTYP_MONITOR: u32 = 0x80f2;
 const ST_CONNECTED: u32 = 1;
 const ST_ISLOCAL: u32 = 4;
 const ST_CLIENT: u32 = 0x10;
@@ -175,6 +176,26 @@ pub(super) fn event_window(unicode: bool) -> Option<usize> {
     Some(hwnd)
 }
 
+pub(crate) fn monitor_error(targets: Vec<u32>, payload: [u8; 24]) -> u32 {
+    if targets.is_empty() {
+        return 0;
+    }
+    let event = Event {
+        kind: XTYP_MONITOR,
+        body: Some(std::sync::Arc::new(payload.to_vec())),
+        arg2: MF_ERRORS as usize,
+        ..Event::default()
+    };
+    for id in targets {
+        match event.clone().call(id) {
+            // An earlier callback can unregister a later target.
+            Ok(_) | Err(DMLERR_SERVER_DIED) => (),
+            Err(error) => return error,
+        }
+    }
+    0
+}
+
 fn broadcast(service: &Service, kind: u32) {
     let mut targets = store().instances.keys().copied().collect::<Vec<_>>();
     targets.sort_unstable();
@@ -301,7 +322,7 @@ impl Query {
     unsafe fn parse(id: u32, service: usize, topic: usize, ctx: *const u32) -> Option<Self> {
         let mut s = store();
         let i = s.instance(id)?;
-        if i.closing {
+        if i.closing || i.flags & APPCLASS_MONITOR != 0 {
             i.error = DMLERR_DLL_USAGE;
             return None;
         }

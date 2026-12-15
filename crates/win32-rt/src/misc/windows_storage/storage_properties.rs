@@ -13,9 +13,8 @@
 //! `windows.storage.dll`, Microsoft public PDB RVA map (`storage1.map`), Wine 12
 //! `windows.storage.spec`, and Windows SDK `shobjidl.h` / `propsys.h`.
 //!
-//! Note: `STORAGE_FillResultWithNullForKeys` (Win11 `#550`, RVA `0x339440`) is
-//! COMDAT-folded in retail `windows.storage.dll` to `mov eax, E_NOTIMPL; ret`
-//! with no active retail ABI or behavior and is intentionally not implemented here.
+//! `keys448.rs` uses the Win10 10240 implementation of the named
+//! `STORAGE_FillResultWithNullForKeys` export. Win11 #550 returns E_NOTIMPL.
 
 use crate::com::{
     com_add_ref, com_call_qi, com_call_release, com_call_slot, com_call_slot_raw, com_release,

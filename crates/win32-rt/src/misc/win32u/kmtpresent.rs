@@ -2,7 +2,8 @@
 //! post-composition capability, and GDI-name VidPN source query syscalls for
 //! `win32u.dll`.
 //!
-//! # Exports (7)
+//! # Exports (8)
+//! - `NtGdiDdDDIGetScanLine` (`D3DKMT_GETSCANLINE`, 16 B, headless software output only)
 //! - `NtGdiDdDDICheckMonitorPowerState` (`D3DKMT_CHECKMONITORPOWERSTATE`, 8 B)
 //! - `NtGdiDdDDIGetMultiPlaneOverlayCaps` (`D3DKMT_GET_MULTIPLANE_OVERLAY_CAPS`, 32 B)
 //! - `NtGdiDdDDIGetPostCompositionCaps` (`D3DKMT_GET_POST_COMPOSITION_CAPS`, 16 B)
@@ -38,8 +39,7 @@
 //! - `NtGdiDdDDIQueryRemoteVidPnSourceFromGdiDisplayName` resolves active guest
 //!   display names (`\\.\DISPLAY1` .. `\\.\DISPLAY<N>`) via
 //!   `crate::user32::monitor::display_source` without a separate RDP/IDD stack.
-//! - Intentionally left untouched (blocked without synthetic clocks, DWM
-//!   privilege bypass, or unimplemented producers): `NtGdiDdDDIGetScanLine`,
+//! - The following require DWM privileges or missing event producers:
 //!   `NtGdiDdDDIGetPresentHistory`, `NtGdiDdDDIGetPresentQueueEvent`, and
 //!   `NtGdiDdDDIGetDWMVerticalBlankEvent`.
 
@@ -162,6 +162,37 @@ unsafe fn check_monitor_power_state(p: *const u8) -> Result {
 
 pub unsafe extern "win64" fn NtGdiDdDDICheckMonitorPowerState(p: *const u8) -> NTSTATUS {
     status(check_monitor_power_state(p))
+}
+
+// dxgkrnl!BLTQUEUE::UpdateDisplayModeInfoWorker (RVA 0x26766c) and
+// GetScanLineEmulation (0x2669ec), x64 26100. Software BLT queues count
+// from the start of top blanking. The last active line is inclusive.
+fn software_scanline(height: u32, phase: u64, period: u64) -> (u8, u32) {
+    let first = height / 25;
+    let last = first + height;
+    let lines = last + height / 200;
+    let line = (u128::from(phase) * u128::from(lines) / u128::from(period)) as u32;
+    (u8::from(line < first || line > last), line)
+}
+
+unsafe fn scan_line(p: *mut u8) -> Result {
+    packet(p, 16, true)?;
+    let [handle, source] = read::<[u32; 2]>(p, 0);
+    adapter::current_luid(handle)?;
+    let displays = monitors();
+    let output = displays.get(source as usize).ok_or(INVALID)?;
+    let Some((height, phase, period)) = monitor::headless_raster(output.id) else {
+        return Err(super::kmt::unsupported("physical scanline query"));
+    };
+    let (blank, line) = software_scanline(height, phase, period);
+    // InVerticalBlank is a BOOLEAN, not a Win32 BOOL.
+    write(p, 8, blank);
+    write(p, 12, line);
+    Ok(())
+}
+
+pub unsafe extern "win64" fn NtGdiDdDDIGetScanLine(p: *mut u8) -> NTSTATUS {
+    status(scan_line(p))
 }
 
 unsafe fn get_mpo_caps(p: *mut u8) -> Result {
@@ -402,6 +433,35 @@ mod tests {
             kmt::NtGdiDdDDIDestroyDevice((&h_device as *const u32).cast()),
             STATUS_SUCCESS
         );
+    }
+
+    #[test]
+    fn software_scanline_includes_last_visible_line_and_preserves_padding() {
+        for (tick, blank) in [(0, 1), (42, 1), (43, 0), (1123, 0), (1124, 1), (1127, 1)] {
+            assert_eq!(software_scanline(1080, tick, 1128), (blank, tick as u32));
+        }
+        unsafe {
+            assert_eq!(NtGdiDdDDIGetScanLine(null_mut()), INVALID);
+            let Some((handle, _)) = open_adapter() else { return };
+            let mut data = [0xa5u8; 18];
+            let p = data.as_mut_ptr().add(1);
+            write(p, 0, [handle, 0u32]);
+            let original = data;
+            let result = NtGdiDdDDIGetScanLine(p);
+            if crate::macos::display::is_headless() {
+                assert_eq!(result, STATUS_SUCCESS);
+                assert_eq!(&data[10..13], &[0xa5; 3]);
+                assert!(data[9] <= 1);
+                assert_ne!(read::<u32>(p, 12), 0xa5a5a5a5);
+            } else {
+                assert_eq!(result, kmt::UNSUPPORTED);
+                assert_eq!(data, original);
+            }
+            close_adapter(handle);
+            let before = data;
+            assert_eq!(NtGdiDdDDIGetScanLine(p), INVALID);
+            assert_eq!(data, before);
+        }
     }
 
     #[test]

@@ -1,7 +1,8 @@
 //! Guest-local visual identifier and point-based composition input sink syscalls
 //! for `win32u.dll` (`win32u::visual86`).
 //!
-//! # Implemented exports (5 `win32u.dll` syscalls)
+//! # Implemented exports (6 `win32u.dll` syscalls)
+//! - `NtMapVisualRelativePoints(from: HANDLE, to: HANDLE, count: u32, src: *const f32, dst: *mut f32) -> BOOL`
 //! - `NtUserAddVisualIdentifier(sink_handle: HANDLE, luid: *const u64) -> BOOL`
 //! - `NtUserRemoveVisualIdentifier(luid: *const u64) -> BOOL`
 //! - `NtUserMapPointsByVisualIdentifier(from_luid: *const u64, to_luid: *const u64, count: u32, src_points: *const f32, dst_points: *mut f32) -> BOOL`
@@ -92,14 +93,8 @@ const COMPOSITION_TRANSFORM_SIZE: usize = 0x40;
 const GA_PARENT: u32 = 1;
 const MAX_ANCESTOR_DEPTH: usize = 64;
 
-struct BoundWindow {
-    hwnd: usize,
-    weak: Weak<window::Window>,
-}
-
 struct VisualEntry {
     sink: Arc<CompositionInputSinkObject>,
-    windows: Vec<BoundWindow>,
     seq: u64,
 }
 
@@ -111,18 +106,6 @@ struct VisualState {
 
 static VISUAL_STATE: LazyLock<Mutex<VisualState>> =
     LazyLock::new(|| Mutex::new(VisualState::default()));
-
-/// Retires visual/input-sink bindings referencing a destroyed guest `HWND`.
-/// Must be called from `user32::window::free_window` outside any window lock
-/// cycle; never invokes guest code or acquires window table locks.
-pub(crate) fn retire_visual_window(hwnd: usize) {
-    let mut state = VISUAL_STATE.lock().unwrap_or_else(|e| e.into_inner());
-    for entry in state.by_visual_luid.values_mut() {
-        entry
-            .windows
-            .retain(|bw| bw.hwnd != hwnd && bw.weak.strong_count() > 0);
-    }
-}
 
 fn encode_transform(m: &[f32; 16]) -> [u8; COMPOSITION_TRANSFORM_SIZE] {
     let mut out = [0u8; COMPOSITION_TRANSFORM_SIZE];
@@ -180,41 +163,24 @@ fn inverse_transform_point(pt: [f32; 2], m: &[f32; 16]) -> [f32; 2] {
     [u, v]
 }
 
-fn live_window_origin(hwnd: usize) -> Option<(f32, f32)> {
-    let win = window::get(hwnd)?;
-    if win.data().destroying {
+fn window_transform(
+    base: &[f32; 16],
+    hwnd: usize,
+    expected: &Weak<window::Window>,
+) -> Option<[f32; 16]> {
+    let win = expected.upgrade()?;
+    let rect = window::window_rect_screen(hwnd)?;
+    if !Arc::ptr_eq(&win, &window::get(hwnd)?) || win.data().destroying {
         return None;
     }
-    let rect = window::window_rect_screen(hwnd)?;
-    Some((rect.left as f32, rect.top as f32))
+    Some(compose_translation(base, rect.left as f32, rect.top as f32))
 }
 
-fn effective_transform_for_hwnd(base: &[f32; 16], hwnd: Option<usize>) -> [f32; 16] {
-    if let Some(h) = hwnd {
-        if let Some((tx, ty)) = live_window_origin(h) {
-            return compose_translation(base, tx, ty);
-        }
-    }
-    *base
-}
-
-fn first_live_hwnd(windows: &[(usize, Weak<window::Window>)]) -> Option<usize> {
-    for (hwnd, weak) in windows {
-        if let Some(win) = weak.upgrade() {
-            if !win.data().destroying {
-                return Some(*hwnd);
-            }
-        }
-    }
-    None
-}
-
-fn snapshot_windows(windows: &[BoundWindow]) -> Vec<(usize, Weak<window::Window>)> {
-    windows
-        .iter()
-        .filter(|bw| bw.weak.strong_count() > 0)
-        .map(|bw| (bw.hwnd, bw.weak.clone()))
-        .collect()
+pub(super) fn sink_screen_transform(sink: &CompositionInputSinkObject) -> [f32; 16] {
+    let transform = sink.transform();
+    sink.windows()
+        .find_map(|(hwnd, expected)| window_transform(&transform, hwnd, &expected))
+        .unwrap_or(transform)
 }
 
 unsafe fn read_guest_u64(ptr: *const u64) -> Option<u64> {
@@ -272,25 +238,13 @@ unsafe fn hit_test_sink_at_point(pt: POINT) -> Option<HitSink> {
         cur = parent;
     }
 
-    let mut candidates: Vec<(usize, u64, u64, u32, usize, [f32; 16], Weak<window::Window>)> = {
+    let mut candidates = {
         let state = VISUAL_STATE.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::new();
-        for (depth, &cand) in chain.iter().enumerate() {
-            for entry in state.by_visual_luid.values() {
-                if let Some(bw) = entry
-                    .windows
-                    .iter()
-                    .find(|bw| bw.hwnd == cand && bw.weak.strong_count() > 0)
-                {
-                    out.push((
-                        depth,
-                        entry.seq,
-                        entry.sink.luid,
-                        entry.sink.view_id,
-                        cand,
-                        entry.sink.transform,
-                        bw.weak.clone(),
-                    ));
+        for entry in state.by_visual_luid.values() {
+            for (hwnd, weak) in entry.sink.windows() {
+                if let Some(depth) = chain.iter().position(|&cand| cand == hwnd) {
+                    out.push((depth, entry.seq, entry.sink.clone(), hwnd, weak));
                 }
             }
         }
@@ -298,21 +252,13 @@ unsafe fn hit_test_sink_at_point(pt: POINT) -> Option<HitSink> {
     };
     candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
 
-    for (_, _, sink_luid, view_id, cand_hwnd, base_transform, weak) in candidates {
-        let Some(win) = weak.upgrade() else {
+    for (_, _, sink, cand_hwnd, weak) in candidates {
+        let Some(transform) = window_transform(&sink.transform(), cand_hwnd, &weak) else {
             continue;
         };
-        if win.data().destroying {
-            continue;
-        }
-        drop(win);
-        if live_window_origin(cand_hwnd).is_none() {
-            continue;
-        }
-        let transform = effective_transform_for_hwnd(&base_transform, Some(cand_hwnd));
         return Some(HitSink {
-            sink_luid,
-            view_id,
+            sink_luid: sink.luid,
+            view_id: sink.view_id,
             hwnd: cand_hwnd as HWND,
             transform,
         });
@@ -339,16 +285,6 @@ pub unsafe extern "win64" fn NtUserAddVisualIdentifier(
             return FALSE;
         }
     };
-    let mut windows = Vec::<BoundWindow>::new();
-    for hwnd in sink.window_handles() {
-        if windows.iter().any(|bw| bw.hwnd == hwnd) {
-            continue;
-        }
-        if let Some(win) = window::get(hwnd).filter(|w| !w.data().destroying) {
-            windows.push(BoundWindow { hwnd, weak: Arc::downgrade(&win) });
-        }
-    }
-
     let mut state = VISUAL_STATE.lock().unwrap_or_else(|e| e.into_inner());
     if state.by_visual_luid.contains_key(&vis_luid) {
         drop(state);
@@ -357,14 +293,7 @@ pub unsafe extern "win64" fn NtUserAddVisualIdentifier(
     }
     state.next_seq = state.next_seq.wrapping_add(1).max(1);
     let seq = state.next_seq;
-    state.by_visual_luid.insert(
-        vis_luid,
-        VisualEntry {
-            sink,
-            windows,
-            seq,
-        },
-    );
+    state.by_visual_luid.insert(vis_luid, VisualEntry { sink, seq });
     TRUE
 }
 
@@ -397,6 +326,49 @@ pub unsafe extern "win64" fn NtUserMapPointsByVisualIdentifier(
     src_points: *const f32,
     dst_points: *mut f32,
 ) -> BOOL {
+    map_points(Spaces::Visuals(from_luid, to_luid), count, src_points, dst_points)
+}
+
+/// Win64 win32kbase 26100.863, 0x1c9160 -> KernelMapVisualRelativePoint
+/// (0x1c87d4). These are sink handles, not visual LUIDs or HWNDs.
+pub unsafe extern "win64" fn NtMapVisualRelativePoints(
+    from: HANDLE,
+    to: HANDLE,
+    count: u32,
+    src_points: *const f32,
+    dst_points: *mut f32,
+) -> BOOL {
+    map_points(Spaces::Handles(from, to), count, src_points, dst_points)
+}
+
+enum Spaces {
+    Visuals(*const u64, *const u64),
+    Handles(HANDLE, HANDLE),
+}
+
+type Sink = Option<Arc<CompositionInputSinkObject>>;
+
+fn map_handles(from: HANDLE, to: HANDLE) -> Result<(Sink, Sink), u32> {
+    let resolve = |h: HANDLE| {
+        if h.is_null() || h as usize == usize::MAX {
+            Ok(None)
+        } else {
+            resolve_sink_handle(h)
+                .map(Some)
+                .map_err(|status| unsafe { ntdll::RtlNtStatusToDosError(status) })
+        }
+    };
+    let first = resolve(from)?;
+    let second = if from == to { first.clone() } else { resolve(to)? };
+    Ok((first, second))
+}
+
+unsafe fn map_points(
+    spaces: Spaces,
+    count: u32,
+    src_points: *const f32,
+    dst_points: *mut f32,
+) -> BOOL {
     let byte_len_u64 = (count as u64) << 3;
     if byte_len_u64 > 16 * 1024 * 1024 {
         teb::set_last_error(err::ERROR_NOT_ENOUGH_MEMORY);
@@ -407,25 +379,25 @@ pub unsafe extern "win64" fn NtUserMapPointsByVisualIdentifier(
         return TRUE;
     }
 
-    let from_id = if !from_luid.is_null() {
-        let Some(id) = read_guest_u64(from_luid) else {
-            teb::set_last_error(err::ERROR_NOACCESS);
-            return FALSE;
-        };
-        Some(id)
-    } else {
-        None
-    };
-
-    let to_id = if !to_luid.is_null() {
-        let Some(id) = read_guest_u64(to_luid) else {
-            teb::set_last_error(err::ERROR_NOACCESS);
-            return FALSE;
-        };
-        Some(id)
-    } else {
-        None
-    };
+    let mut ids = [None; 2];
+    let valid_dst = || !dst_points.is_null()
+        && (dst_points as usize) & 3 == 0
+        && memory::guest_io_accessible(dst_points as usize, byte_len, true);
+    if let Spaces::Visuals(from, to) = spaces {
+        for (id, ptr) in ids.iter_mut().zip([from, to]) {
+            if !ptr.is_null() {
+                *id = read_guest_u64(ptr);
+                if id.is_none() {
+                    teb::set_last_error(err::ERROR_NOACCESS);
+                    return FALSE;
+                }
+            }
+        }
+    } else if !valid_dst() {
+        // Handle-based mapping probes both arrays before handle resolution.
+        teb::set_last_error(err::ERROR_NOACCESS);
+        return FALSE;
+    }
 
     // win32kbase!0x1d5ac5..0x1d5ad5 enforces 4-byte alignment on native x64.
     if src_points.is_null()
@@ -441,54 +413,37 @@ pub unsafe extern "win64" fn NtUserMapPointsByVisualIdentifier(
         return FALSE;
     }
 
-    // Snapshot visual entries under leaf lock VISUAL_STATE, then resolve live
-    // window origins outside VISUAL_STATE to keep lock ordering acyclic.
-    let (from_info, to_info) = {
-        let state = VISUAL_STATE.lock().unwrap_or_else(|e| e.into_inner());
-        let f_info = if let Some(id) = from_id {
-            let Some(e) = state.by_visual_luid.get(&id) else {
-                drop(state);
+    let (from, to) = match spaces {
+        Spaces::Handles(from, to) => match map_handles(from, to) {
+            Ok(pair) => pair,
+            Err(error) => {
+                teb::set_last_error(error);
+                return FALSE;
+            }
+        },
+        Spaces::Visuals(..) => {
+            let state = VISUAL_STATE.lock().unwrap_or_else(|e| e.into_inner());
+            let [from, to] = ids.map(|id| {
+                id.and_then(|key| state.by_visual_luid.get(&key).map(|e| e.sink.clone()))
+            });
+            if (ids[0].is_some() && from.is_none()) || (ids[1].is_some() && to.is_none()) {
                 teb::set_last_error(err::ERROR_NOT_FOUND);
                 return FALSE;
-            };
-            Some((e.sink.transform, snapshot_windows(&e.windows)))
-        } else {
-            None
-        };
-        let t_info = if let Some(id) = to_id {
-            let Some(e) = state.by_visual_luid.get(&id) else {
-                drop(state);
-                teb::set_last_error(err::ERROR_NOT_FOUND);
-                return FALSE;
-            };
-            Some((e.sink.transform, snapshot_windows(&e.windows)))
-        } else {
-            None
-        };
-        (f_info, t_info)
+            }
+            (from, to)
+        }
     };
-
-    let from_mat = from_info
-        .map(|(base, wins)| effective_transform_for_hwnd(&base, first_live_hwnd(&wins)));
-    let to_mat =
-        to_info.map(|(base, wins)| effective_transform_for_hwnd(&base, first_live_hwnd(&wins)));
-
-    let mut dst_bytes = vec![0u8; byte_len];
-    for idx in 0..(count as usize) {
-        let off = idx * 8;
+    // Use one snapshot for aliases, including two different handles or
+    // visual identifiers referring to the same moving window.
+    let from_mat = from.as_deref().map(sink_screen_transform);
+    let to_mat = match (&from, &to) {
+        (Some(a), Some(b)) if Arc::ptr_eq(a, b) => from_mat,
+        _ => to.as_deref().map(sink_screen_transform),
+    };
+    for bytes in src_bytes.chunks_exact_mut(8) {
         let mut pt = [
-            f32::from_le_bytes([
-                src_bytes[off],
-                src_bytes[off + 1],
-                src_bytes[off + 2],
-                src_bytes[off + 3],
-            ]),
-            f32::from_le_bytes([
-                src_bytes[off + 4],
-                src_bytes[off + 5],
-                src_bytes[off + 6],
-                src_bytes[off + 7],
-            ]),
+            f32::from_le_bytes(bytes[..4].try_into().unwrap()),
+            f32::from_le_bytes(bytes[4..].try_into().unwrap()),
         ];
         if let Some(ref m) = from_mat {
             pt = transform_point(pt, m);
@@ -496,15 +451,12 @@ pub unsafe extern "win64" fn NtUserMapPointsByVisualIdentifier(
         if let Some(ref m) = to_mat {
             pt = inverse_transform_point(pt, m);
         }
-        dst_bytes[off..off + 4].copy_from_slice(&pt[0].to_le_bytes());
-        dst_bytes[off + 4..off + 8].copy_from_slice(&pt[1].to_le_bytes());
+        bytes[..4].copy_from_slice(&pt[0].to_le_bytes());
+        bytes[4..].copy_from_slice(&pt[1].to_le_bytes());
     }
 
     // win32kbase!0x1d5bb1..0x1d5bc0 ProbeForWrite(dst_points, byte_len, 4).
-    if dst_points.is_null()
-        || (dst_points as usize) & 3 != 0
-        || !memory::guest_io_accessible(dst_points as usize, byte_len, true)
-        || memory::write_guest_io_bytes(dst_points.cast(), &dst_bytes).is_err()
+    if !valid_dst() || memory::write_guest_io_bytes(dst_points.cast(), &src_bytes).is_err()
     {
         teb::set_last_error(err::ERROR_NOACCESS);
         return FALSE;
@@ -701,6 +653,49 @@ mod tests {
     }
 
     #[test]
+    fn replacing_drop_target_moves_registered_visual_and_handle_mapping_together() {
+        use crate::misc::win32u::sink68::{NtCompositionSetDropTarget, NtDuplicateCompositionInputSink};
+        let _guard = crate::user32::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let a = make_window("drop_a", null_mut(), ws::POPUP | ws::VISIBLE, 22, 44, 60, 60);
+            let b = make_window("drop_b", null_mut(), ws::POPUP | ws::VISIBLE, 240, 90, 60, 60);
+            let (sink, id) = make_sink(null_mut(), 19, true);
+            let mut dup = null_mut();
+            assert_eq!(NtDuplicateCompositionInputSink(sink, &mut dup), STATUS_SUCCESS);
+            assert_eq!(NtUserAddVisualIdentifier(sink, &id), TRUE);
+            let mut queue = [0u8; 0x39];
+            queue[1..5].copy_from_slice(&CIQ_WINDOW.to_le_bytes());
+            let mut luid = [0xcc; 10];
+            let pt = [1.25_f32, 2.5];
+            let mut out = [0.0; 2];
+            for (hwnd, origin) in [(a, [22.0, 44.0]), (b, [240.0, 90.0])] {
+                queue[9..17].copy_from_slice(&(hwnd as usize).to_le_bytes());
+                assert_eq!(
+                    NtCompositionSetDropTarget(dup, queue.as_ptr().add(1), luid.as_mut_ptr().add(1).cast()),
+                    STATUS_SUCCESS
+                );
+                assert_eq!(&luid[1..9], &id.to_le_bytes());
+                assert_eq!((luid[0], luid[9]), (0xcc, 0xcc));
+                assert_eq!(NtMapVisualRelativePoints(sink, null_mut(), 1, pt.as_ptr(), out.as_mut_ptr()), TRUE);
+                assert_eq!(out, [pt[0] + origin[0], pt[1] + origin[1]]);
+                assert_eq!(NtUserMapPointsByVisualIdentifier(null(), &id, 1, out.as_ptr(), out.as_mut_ptr()), TRUE);
+                assert_eq!(out, pt);
+            }
+            assert!(hit_test_sink_at_point(POINT { x: 30, y: 50 }).is_none());
+            assert_eq!(hit_test_sink_at_point(POINT { x: 250, y: 100 }).unwrap().sink_luid, id);
+            let retained = window::get(b as usize).unwrap();
+            assert_eq!(window::DestroyWindow(b), TRUE);
+            assert_eq!(NtMapVisualRelativePoints(sink, null_mut(), 1, pt.as_ptr(), out.as_mut_ptr()), TRUE);
+            assert_eq!(out, pt);
+            drop(retained);
+            assert_eq!(NtUserRemoveVisualIdentifier(&id), TRUE);
+            assert_eq!(NtCloseCompositionInputSink(dup), STATUS_SUCCESS);
+            assert_eq!(NtCloseCompositionInputSink(sink), STATUS_SUCCESS);
+            assert_eq!(window::DestroyWindow(a), TRUE);
+        }
+    }
+
+    #[test]
     fn projective_transform_and_inverse_match_win32kbase_formulas_and_singular_fallback() {
         // Non-trivial projective matrix with scale, shear, translation, and perspective.
         let m: [f32; 16] = [
@@ -734,6 +729,7 @@ mod tests {
         unsafe {
             let w1 = make_window("vis86_w1", null_mut(), ws::POPUP | ws::VISIBLE, 60, 80, 140, 100);
             let child = make_window("vis86_child", w1, ws::CHILD | ws::VISIBLE, 20, 15, 60, 40);
+            assert!(!child.is_null());
             let w2 = make_window("vis86_w2", null_mut(), ws::POPUP | ws::VISIBLE, 260, 120, 120, 90);
             let w_hidden = make_window("vis86_hidden", null_mut(), ws::POPUP, 420, 80, 100, 100);
 
@@ -881,10 +877,8 @@ mod tests {
             );
             assert_eq!(teb::last_error(), 0x8600_4444);
 
-            // Teardown: DestroyWindow + retire_visual_window stops hit-testing on w1's rect.
+            // Teardown: DestroyWindow retires queue identity even while a visual retains the sink.
             assert_eq!(window::DestroyWindow(w1), TRUE);
-            retire_visual_window(w1 as usize);
-            retire_visual_window(child as usize);
             assert_eq!(
                 NtUserCompositionInputSinkLuidFromPoint(0, &pt_moved, &mut out_luid, null_mut(), null_mut()),
                 FALSE
@@ -911,8 +905,6 @@ mod tests {
             assert_eq!(NtCloseCompositionInputSink(s_hid), STATUS_SUCCESS);
             assert_eq!(window::DestroyWindow(w2), TRUE);
             assert_eq!(window::DestroyWindow(w_hidden), TRUE);
-            retire_visual_window(w2 as usize);
-            retire_visual_window(w_hidden as usize);
         }
     }
 
@@ -1063,7 +1055,6 @@ mod tests {
             assert_ne!(CloseHandle(ev), 0);
             assert_ne!(memory::VirtualFree(ro, 0, MEM_RELEASE), 0);
             assert_eq!(window::DestroyWindow(w), TRUE);
-            retire_visual_window(w as usize);
         }
     }
 }

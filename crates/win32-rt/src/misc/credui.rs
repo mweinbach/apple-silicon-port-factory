@@ -14,11 +14,14 @@ use std::sync::{LazyLock, Mutex};
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[];
 
+mod factory485;
+pub use factory485::DllGetClassObject;
+// @exports DllGetClassObject
+
 // ---------------------------------------------------------------------------
 // Constants & Win64 ABI structures (wincred.h / ntsecapi.h)
 // ---------------------------------------------------------------------------
 
-const S_FALSE: HRESULT = 1;
 const ERROR_CANCELLED: u32 = 1223;
 const ERROR_NO_SUCH_PACKAGE: u32 = 1364;
 const ERROR_NOT_CAPABLE: u32 = 775;
@@ -1027,7 +1030,7 @@ pub unsafe extern "win64" fn CredUIInitControls() -> BOOL {
 }
 
 pub unsafe extern "win64" fn DllCanUnloadNow() -> HRESULT {
-    S_FALSE
+    factory485::can_unload()
 }
 
 pub unsafe extern "win64" fn DllRegisterServer() -> HRESULT {

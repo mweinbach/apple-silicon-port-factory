@@ -27,25 +27,8 @@
 //!   `PathIsExe`). When no guest shell window is registered, non-link kinds fall back to the
 //!   guest-local `shell32::SHAddToRecentDocs` MRU provider.
 //!
-//! # Documented omissions (no fake/inert success, no destructive cleanup, no external services)
-//! - `STORAGE_ClearDestinationsForAllApps` (`#540`, RVA `0x51ea00` -> `0x180517588`):
-//!   `HRESULT(DWORD dwFlags)` enumerates and destructively mutates/deletes (`DeleteFileW`)
-//!   `<FOLDERID_Recent>\AutomaticDestinations\*.automaticDestinations-ms` and
-//!   `CustomDestinations\*.customDestinations-ms`. Omitted because `win32-rt` has no Jump List
-//!   destination-list store provider and avoids destructive file cleanup.
-//! - `_CleanRecentDocs` (`#625`, RVA `0x506050`):
-//!   `HRESULT(void)` deletes `HKCU\...\RecentDocs`, runs wildcard
-//!   `SHFileOperationWithAdditionalFlags(FO_DELETE, "<FOLDERID_Recent>\\*.lnk", 0x1694)`, and
-//!   requires `CoCreateInstance(CLSID_HomeFolderSettings, IID_IHomeFolderSettings)`
-//!   (`{f0ae1542-f497-484b-a175-a20db09144ba}` / `{e9c5ef8d-fd41-4f72-ba87-eb03bad5817c}`) before
-//!   `SHChangeNotify` and `S_OK`. Omitted due to destructive wildcard deletion and unimplemented
-//!   external HomeFolder service.
-//! - `STORAGE_MakeDestinationItem` (`#553`, RVA `0x51ea80` -> `0x1800b4a70`):
-//!   7-arg `HRESULT(IShellItem*, IApplicationResolver*, LPCWSTR, DWORD, LPCWSTR, DWORD, LPWSTR*)`
-//!   depends on undocumented `CLSID_StartMenuCacheAndAppResolver` / `IApplicationResolver`
-//!   (`{660b90c8-73a9-4b58-8cae-355b7f55341b}` / `{de25675a-72de-44b4-9373-05170450c140}`),
-//!   `IShellItem::BindToHandler(BHID_EnumAssocHandlers)` (unsupported by `ShellItemObj`), and
-//!   `IShellItem2::Update` `"ExplicitProgid"`/`"ExplicitApplication"` bind-context injection.
+//! See `dest411` for custom Jump Lists, `scache110` for `_CleanRecentDocs`
+//! and `persist171` for `STORAGE_MakeDestinationItem`.
 
 use crate::com::{
     com_call_qi, com_call_slot, com_call_slot_raw, guid, ComPtr, Guid, IID_IPersistIDList,

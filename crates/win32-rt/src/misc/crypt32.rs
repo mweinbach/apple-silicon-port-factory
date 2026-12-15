@@ -90,7 +90,7 @@ mod sip;
 mod store;
 // @exports CertVerifyCTLUsage
 pub use store::ctl::CertVerifyCTLUsage;
-pub(super) use store::is_transient_memory_store;
+pub(super) use store::{is_transient_memory_store, registered_subject_cn};
 // @exports CertCreateSelfSignCertificate CryptAcquireCertificatePrivateKey
 // @exports CryptFindCertificateKeyProvInfo CryptSetKeyIdentifierProperty
 pub use store::keys::{

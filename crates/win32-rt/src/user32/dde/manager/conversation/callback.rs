@@ -139,7 +139,19 @@ impl Event {
         let second = handle(&self.second);
         let callback = {
             let mut s = store();
-            let i = s.instance(id).ok_or(DMLERR_SERVER_DIED)?;
+            let i = s.instances.get_mut(&id).ok_or(DMLERR_SERVER_DIED)?;
+            if i.tid != crate::teb::thread_id() {
+                return Err(DMLERR_SERVER_DIED);
+            }
+            if self.kind == XTYP_MONITOR {
+                if i.flags & APPCLASS_MONITOR == 0 || i.closing || i.callbacks != 0
+                    || !win32u::dde_error_subscribed(i.server, id)
+                {
+                    return Ok(Answer::Value(0));
+                }
+            } else if i.flags & APPCLASS_MONITOR != 0 {
+                return Ok(Answer::Value(0));
+            }
             if i.closing || i.callbacks >= 64 {
                 return Err(DMLERR_REENTRANCY);
             }

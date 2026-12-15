@@ -33,6 +33,12 @@ mod format;
 // @exports WNetFormatNetworkNameA WNetFormatNetworkNameW
 pub use format::{WNetFormatNetworkNameA, WNetFormatNetworkNameW};
 mod metadata;
+mod property374;
+mod dialog391;
+mod broadcast615;
+mod reconnect614;
+// @exports WNetPropertyDialogA
+pub use property374::WNetPropertyDialogA;
 // @exports WNetFMXGetPermCaps WNetGetPropertyTextA WNetRestoreConnection
 pub use metadata::{WNetFMXGetPermCaps, WNetGetPropertyTextA, WNetRestoreConnection};
 mod notify;
@@ -53,8 +59,24 @@ pub use provider::{
     WNetLogoffA, WNetLogoffW, WNetLogonA, WNetLogonW, WNetVerifyPasswordA, WNetVerifyPasswordW,
 };
 
-pub static EXTRA_EXPORTS: &[crate::Export] = &[];
+// Win10 and Win11 x64: WNet[Dis]ConnectionDialog2 tail-call the public pair.
+pub static EXTRA_EXPORTS: &[crate::Export] = &[
+    crate::Export { name: "#1", ptr: crate::Ptr(broadcast615::drive as *const ()) },
+    crate::Export { name: "#4", ptr: crate::Ptr(reconnect614::profile as *const ()) },
+    crate::Export { name: "#5", ptr: crate::Ptr(reconnect614::show as *const ()) },
+    crate::Export { name: "#6", ptr: crate::Ptr(reconnect614::end as *const ()) },
+    crate::Export { name: "#7", ptr: crate::Ptr(reconnect614::update as *const ()) },
+    crate::Export { name: "#8", ptr: crate::Ptr(WNetConnectionDialog as *const ()) },
+    crate::Export { name: "#9", ptr: crate::Ptr(WNetDisconnectDialog as *const ()) },
+];
 pub static ORDINALS: &[(u16, &str)] = &[
+    (1, "#1"),
+    (4, "#4"),
+    (5, "#5"),
+    (6, "#6"),
+    (7, "#7"),
+    (8, "#8"),
+    (9, "#9"),
     (12, "MultinetGetConnectionPerformanceW"),
     (13, "MultinetGetErrorTextA"),
     (14, "MultinetGetErrorTextW"),
@@ -125,6 +147,7 @@ pub const WNNC_CON_GETCONNECTIONS: DWORD = 0x0000_0004;
 pub const WNNC_CON_ADDCONNECTION3: DWORD = 0x0000_0008;
 pub const WNNC_CON_GETPERFORMANCE: DWORD = 0x0000_0040;
 pub const WNNC_DIALOG: DWORD = 0x0000_0008;
+pub const WNNC_DLG_PROPERTYDIALOG: DWORD = 0x0000_0020;
 pub const WNNC_DLG_GETRESOURCEPARENT: DWORD = 0x0000_0200;
 pub const WNNC_DLG_GETRESOURCEINFORMATION: DWORD = 0x0000_0800;
 pub const WNNC_ADMIN: DWORD = 0x0000_0009;
@@ -267,6 +290,7 @@ pub struct NetConnectInfoStruct {
 
 #[derive(Clone, Debug)]
 struct NetConnection {
+    lifetime: std::sync::Arc<()>,
     local_name: Option<String>,
     remote_name: String,
     comment: String,
@@ -880,7 +904,7 @@ fn add_connection_impl(
     user_name: Option<String>,
     flags: DWORD,
     count_uses: bool,
-) -> Result<(Option<String>, String), DWORD> {
+) -> Result<(Option<String>, String, std::sync::Arc<()>), DWORD> {
     if (flags & CONNECT_INTERACTIVE) != 0 {
         return Err(WN_BAD_NETNAME);
     }
@@ -955,6 +979,7 @@ fn add_connection_impl(
         .clone()
         .unwrap_or_else(|| canonical_key(&remote));
     let conn = NetConnection {
+        lifetime: std::sync::Arc::new(()),
         local_name: assigned_local.clone(),
         remote_name: remote.clone(),
         comment: comment.unwrap_or_default(),
@@ -977,9 +1002,10 @@ fn add_connection_impl(
                 return Err(WN_BAD_DEV_TYPE);
             }
             existing.use_count = existing.use_count.checked_add(1).ok_or(WN_OUT_OF_MEMORY)?;
-            return Ok((assigned_local, remote));
+            return Ok((assigned_local, remote, existing.lifetime.clone()));
         }
     }
+    let lifetime = conn.lifetime.clone();
     state.active.insert(key.clone(), conn.clone());
     // A deviceless or explicitly temporary connection is never a profile entry.
     if assigned_local.is_some()
@@ -988,7 +1014,7 @@ fn add_connection_impl(
         state.remembered.insert(key, conn);
     }
 
-    Ok((assigned_local, remote))
+    Ok((assigned_local, remote, lifetime))
 }
 
 fn cancel_connection_impl(name: &str, flags: DWORD) -> DWORD {
@@ -997,9 +1023,13 @@ fn cancel_connection_impl(name: &str, flags: DWORD) -> DWORD {
     }
     let key = canonical_key(name);
     let mut state = mpr_state().lock().unwrap();
-    let removed_active = state.active.remove(&key).is_some();
+    cancel_locked(&mut state, &key, flags)
+}
+
+fn cancel_locked(state: &mut MprState, key: &str, flags: DWORD) -> DWORD {
+    let removed_active = state.active.remove(key).is_some();
     let removed_rem = if (flags & CONNECT_UPDATE_PROFILE) != 0 {
-        state.remembered.remove(&key).is_some()
+        state.remembered.remove(key).is_some()
     } else {
         false
     };
@@ -1008,6 +1038,48 @@ fn cancel_connection_impl(name: &str, flags: DWORD) -> DWORD {
     } else {
         WN_NOT_CONNECTED
     }
+}
+
+fn dialog_add(
+    owner: HWND,
+    local: &str,
+    remote: &str,
+    persist: bool,
+    validate: impl FnOnce() -> bool,
+) -> Result<std::sync::Arc<()>, DWORD> {
+    let flags = if persist { CONNECT_UPDATE_PROFILE } else { CONNECT_TEMPORARY };
+    notify::add_checked(
+        owner,
+        [0, RESOURCETYPE_DISK, 0, 0],
+        Some(local.to_owned()),
+        Some(remote.to_owned()),
+        None, None, None, flags, validate,
+    ).map(|(_, _, lifetime)| lifetime)
+}
+
+// The popup holds the original Arc for the duration of both NPS callbacks.
+// A callback can unmap a letter and reuse it for the same UNC path.
+fn dialog_cancel(
+    local: &str,
+    lifetime: &std::sync::Arc<()>,
+    flags: DWORD,
+    validate: impl FnOnce() -> bool,
+) -> DWORD {
+    let key = canonical_key(local);
+    notify::cancel_checked(local, flags, FALSE, || {
+        if !validate() {
+            return WN_BAD_HANDLE;
+        }
+        let mut state = mpr_state().lock().unwrap();
+        if !state.active.get(&key).is_some_and(|conn| {
+            conn.resource_type == RESOURCETYPE_DISK
+                && conn.use_count == 1
+                && std::sync::Arc::ptr_eq(&conn.lifetime, lifetime)
+        }) {
+            return WN_NOT_CONNECTED;
+        }
+        cancel_locked(&mut state, &key, flags)
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1880,7 +1952,7 @@ pub extern "win64" fn WNetGetCapabilities(n_index: DWORD) -> DWORD {
                 | WNNC_CON_ADDCONNECTION3
                 | WNNC_CON_GETPERFORMANCE
         }
-        WNNC_DIALOG => WNNC_DLG_GETRESOURCEPARENT | WNNC_DLG_GETRESOURCEINFORMATION,
+        WNNC_DIALOG => WNNC_DLG_PROPERTYDIALOG | WNNC_DLG_GETRESOURCEPARENT | WNNC_DLG_GETRESOURCEINFORMATION,
         WNNC_ADMIN => WNNC_ADM_GETDIRECTORYTYPE,
         WNNC_ENUMERATION => WNNC_ENUM_GLOBAL | WNNC_ENUM_LOCAL | WNNC_ENUM_CONTEXT,
         WNNC_START => WNNC_WAIT_FOR_START,
@@ -2419,28 +2491,28 @@ pub unsafe extern "win64" fn MultinetGetErrorTextW(
     retail::multinet_get_error_text_w(text, text_size, provider, provider_size)
 }
 
-pub extern "win64" fn WNetConnectionDialog(_hwnd: HWND, _dw_type: DWORD) -> DWORD {
-    finish_wnet(WN_CANCEL)
+pub unsafe extern "win64" fn WNetConnectionDialog(hwnd: HWND, dw_type: DWORD) -> DWORD {
+    dialog391::connect(hwnd, dw_type)
 }
 
-pub extern "win64" fn WNetConnectionDialog1A(_lp_conn_dlg: LPVOID) -> DWORD {
-    finish_wnet(WN_CANCEL)
+pub unsafe extern "win64" fn WNetConnectionDialog1A(packet: LPVOID) -> DWORD {
+    dialog391::connect1(packet, false)
 }
 
-pub extern "win64" fn WNetConnectionDialog1W(_lp_conn_dlg: LPVOID) -> DWORD {
-    finish_wnet(WN_CANCEL)
+pub unsafe extern "win64" fn WNetConnectionDialog1W(packet: LPVOID) -> DWORD {
+    dialog391::connect1(packet, true)
 }
 
-pub extern "win64" fn WNetDisconnectDialog(_hwnd: HWND, _dw_type: DWORD) -> DWORD {
-    finish_wnet(WN_CANCEL)
+pub unsafe extern "win64" fn WNetDisconnectDialog(hwnd: HWND, dw_type: DWORD) -> DWORD {
+    dialog391::disconnect(hwnd, dw_type)
 }
 
-pub extern "win64" fn WNetDisconnectDialog1A(_lp_disc_dlg: LPVOID) -> DWORD {
-    finish_wnet(WN_CANCEL)
+pub unsafe extern "win64" fn WNetDisconnectDialog1A(packet: LPVOID) -> DWORD {
+    dialog391::disconnect1(packet, false)
 }
 
-pub extern "win64" fn WNetDisconnectDialog1W(_lp_disc_dlg: LPVOID) -> DWORD {
-    finish_wnet(WN_CANCEL)
+pub unsafe extern "win64" fn WNetDisconnectDialog1W(packet: LPVOID) -> DWORD {
+    dialog391::disconnect1(packet, true)
 }
 
 // ---------------------------------------------------------------------------
@@ -2509,6 +2581,26 @@ mod tests {
         assert_eq!(offset_of!(NetInfoStruct, dw_printers), 28);
         assert_eq!(offset_of!(NetInfoStruct, dw_drives), 32);
         assert_eq!(size_of::<NetConnectInfoStruct>(), 20);
+    }
+
+    #[test]
+    fn dialog_disconnect_rejects_a_replacement_during_notification() {
+        let _guard = CONNECTION_TEST.lock().unwrap();
+        let drive = "R:";
+        let share = r"\\server\dialog-replacement";
+        let new_mapping = || dialog_add(std::ptr::null_mut(), drive, share, true, || true).unwrap();
+        let original = new_mapping();
+        let result = dialog_cancel(drive, &original, CONNECT_UPDATE_PROFILE, || {
+            assert_eq!(cancel_connection_impl(drive, CONNECT_UPDATE_PROFILE), WN_SUCCESS);
+            new_mapping();
+            true
+        });
+        assert_eq!(result, WN_NOT_CONNECTED);
+        let replacement = mpr_state().lock().unwrap().active[drive].lifetime.clone();
+        assert!(!std::sync::Arc::ptr_eq(&replacement, &original));
+        assert_eq!(dialog_cancel(drive, &replacement, 0, || true), WN_SUCCESS);
+        assert!(mpr_state().lock().unwrap().remembered.contains_key(drive));
+        assert_eq!(cancel_connection_impl(drive, CONNECT_UPDATE_PROFILE), WN_SUCCESS);
     }
 
     #[test]
@@ -2828,7 +2920,19 @@ mod tests {
         check!(NPSCopyStringA(LPCSTR, LPVOID, *mut DWORD));
         assert!(crate::lookup("mpr.dll", "NPSCopyStringW").is_none());
         for &(ordinal, name) in ORDINALS {
-            let target = crate::lookup("mpr.dll", name).expect("ordinal implementation");
+            let target = match name {
+                "#1" => broadcast615::drive as *const (),
+                "#4" => reconnect614::profile as *const (),
+                "#5" => reconnect614::show as *const (),
+                "#6" => reconnect614::end as *const (),
+                "#7" => reconnect614::update as *const (),
+                "#8" => WNetConnectionDialog as *const (),
+                "#9" => WNetDisconnectDialog as *const (),
+                _ => crate::lookup("mpr.dll", name).expect("ordinal implementation"),
+            };
+            if name.starts_with('#') {
+                assert!(crate::lookup("mpr.dll", name).is_none());
+            }
             assert_eq!(crate::lookup_ordinal("mpr.dll", ordinal), Some(target));
         }
     }

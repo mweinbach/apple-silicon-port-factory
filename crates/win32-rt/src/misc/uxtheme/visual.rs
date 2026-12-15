@@ -22,6 +22,8 @@ use std::collections::{HashMap, HashSet};
 use std::ptr::null_mut;
 use std::sync::{Arc, LazyLock, Mutex};
 
+mod animation562;
+pub(crate) use animation562::animation_duration;
 mod draw;
 pub(super) mod files;
 pub(super) mod ini;

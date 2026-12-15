@@ -1,12 +1,14 @@
 //! Historical Windows Server 2003 SP2 / XP SP3 `iphlpapi.dll` legacy
-//! `Set*ToStack` exports (6 wired `db/wine12_exports.tsv` rows backed by
-//! existing guest-local IP Helper mutation providers and interoperating readers):
+//! `Set*ToStack` and `SetBlockRoutes` exports backed by guest-local IP Helper
+//! mutation providers and interoperating readers:
 //! - `SetIfEntryToStack`
 //! - `SetIpForwardEntryToStack`
 //! - `SetIpNetEntryToStack`
 //! - `SetIpRouteEntryToStack`
 //! - `SetIpStatsToStack`
 //! - `SetTcpEntryToStack`
+//! - `SetBlockRoutes`
+//! - `SetIpMultihopRouteEntryToStack`
 //!
 //! # Historical Microsoft symbol server binary evidence
 //! Verified read-only via PE headers, CodeView RSDS GUID/age matching, PDB
@@ -63,34 +65,46 @@
 //!   `CO_TL_ENTITY` (`0x400`) `TCP_MIB_ADDRTABLE_ENTRY_ID` (`0x101`). Delegates
 //!   to guest-local `SetTcpEntry` (aborts guest-owned loopback flows only).
 //!
-//! # Withheld `Set*ToStack` rows (2 rows intentionally left unwired)
-//! - `SetProxyArpEntryToStack` (`_SetProxyArpEntryToStack@20`, 2k3 ord 150
-//!   `0x00f06a` / XP ord 148 `0x00e5e4`): no existing guest Proxy ARP mutation
-//!   provider or interoperating Proxy ARP reader (`CreateProxyArpEntry` /
-//!   `DeleteProxyArpEntry` return `ERROR_NOT_SUPPORTED` unconditionally).
-//! - `SetIpMultihopRouteEntryToStack` (`_SetIpMultihopRouteEntryToStack@4`, 2k3
-//!   ord 143 `0x00f2ba` / XP ord 141 `0x00e834`): dispatches opaque kernel
-//!   `IOCTL_IP_SET_MULTIHOP_ROUTE` (`0x128074`) with unconfirmed Win64
-//!   `IPMultihopRouteEntry` / `IPRouteNextHopEntry` field & flag contracts and
-//!   no existing multihop route table provider.
+//! - `SetBlockRoutes` (Win64 `iphlpapi.dll` RVA `0x12f40`, IOCTL `0x12805c`;
+//!   `tcpip.sys` RVAs `0x56fd0`, `0x56ce0`):
+//!   `DWORD WINAPI SetBlockRoutes(const void *block, u32 *out_len, i32 *statuses)`.
+//!   Accepts `4 + N * 52` byte block (`1 <= N <= 1024`), validates `out_len` and
+//!   `statuses` via checked `RecordInput` / `OutputBatch`, returns
+//!   `ERROR_INSUFFICIENT_BUFFER` with `*out_len = 4 * N` on short output, stages
+//!   all per-entry guest route mutations under `TABLES` lock before publishing
+//!   `4 * N` `NTSTATUS` values, and emits normal NSI route notifications after unlock.
+//! - `SetIpMultihopRouteEntryToStack` (Win64 `iphlpapi.dll` RVA `0x18550`,
+//!   IOCTL `0x128074`; `tcpip.sys` RVAs `0x572e0`, `0x57180`, `0x56ce0`):
+//!   `DWORD WINAPI SetIpMultihopRouteEntryToStack(const void *entry)`.
+//!   Accepts 76-byte `IPMultihopRouteEntry` (`8 + 52 + 16`) for `count = 1..=2`
+//!   and `8 + 52 + (count - 1) * 16` for bounded multihop (`count <= 64`) with
+//!   `flags == 0` (rejects prefix flush flags / `count == 0` delete flush).
+//!   Stages atomically under `TABLES` lock and emits restricted NSI route
+//!   notifications (`flags = 6` suppresses subset `0x12007c`) after unlock.
+//!
+//! - `SetRouteWithRef` (AMD64 3790.2706 RVA 13090, IOCTL 128060)
+//!   accepts one 52-byte entry and passes flags 5 to the same kernel worker.
 //!
 //! # Safety and scope boundaries
 //! - Strictly guest-local mutations backed by `admin`, `tables`, and `estats`;
 //!   never modifies host interfaces, kernel routing tables, host ARP caches, or
 //!   external/non-guest TCP connections.
-//! - All guest memory accesses are checked via `mswsock::storage::{read, readable}`
-//!   and performed with unaligned-safe reads.
+//! - All guest memory accesses are checked via `kernel32::guest::{RecordInput, OutputBatch}`
+//!   or `mswsock::storage::{read, readable}` and performed with unaligned-safe reads.
 
 use super::{
-    admin, find_interface, tables, SetIpStatistics, SetTcpEntry, ERROR_INVALID_PARAMETER,
-    ERROR_SUCCESS, MIB_IFROW_SIZE, MIB_IPFORWARDROW_SIZE, MIB_IPNETROW_SIZE,
-    MIB_IPROUTE_PROTO_NETMGMT, MIB_IPROUTE_TYPE_DIRECT, MIB_IPROUTE_TYPE_INDIRECT,
-    MIB_IPSTATS_SIZE, MIB_TCPROW_SIZE,
+    admin, find_interface, tables, try_enumerate_host_interfaces, HostInterface, SetIpStatistics,
+    SetTcpEntry, ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER, ERROR_SUCCESS, MIB_IFROW_SIZE,
+    MIB_IPFORWARDROW_SIZE, MIB_IPNETROW_SIZE, MIB_IPROUTE_PROTO_NETMGMT, MIB_IPROUTE_TYPE_DIRECT,
+    MIB_IPROUTE_TYPE_INDIRECT, MIB_IPSTATS_SIZE, MIB_TCPROW_SIZE,
 };
+use crate::kernel32::guest::{OutputBatch, RecordInput};
 use crate::misc::mswsock::storage::{read, readable};
 use crate::misc::nsi::routes::HostRoute;
+use crate::ntdll::STATUS_INVALID_PARAMETER;
 use crate::types::err::{
-    ERROR_ACCESS_DENIED, ERROR_INVALID_DATA, ERROR_NOT_SUPPORTED,
+    ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_INVALID_DATA, ERROR_NOACCESS,
+    ERROR_NOT_SUPPORTED,
 };
 use crate::types::BOOL;
 use std::mem::size_of;
@@ -106,6 +120,21 @@ const MIB_IF_ADMIN_STATUS_DOWN: u32 = 2;
 const IP_ROUTE_ENTRY_SIZE: usize = 0x34;
 const MIB_IPROUTE_TYPE_INVALID: u32 = 2;
 
+// `SetBlockRoutes` (`iphlpapi.dll` RVA `0x12f40`, `tcpip.sys` RVA `0x56fd0`):
+// 4-byte count + `N` * 52-byte `IPRouteEntry` (minimum 56 bytes, guest cap 1024).
+const BLOCK_ROUTES_MIN_SIZE: usize = 4 + IP_ROUTE_ENTRY_SIZE;
+const MAX_BLOCK_ROUTES: usize = 1024;
+
+// `SetIpMultihopRouteEntryToStack` (`iphlpapi.dll` RVA `0x18550`, `tcpip.sys` RVAs `0x572e0`, `0x57180`):
+// 8-byte header (`imre_numnexthops`, `imre_flags`) + 52-byte `IPRouteEntry` +
+// at least one 16-byte `IPRouteNextHopEntry` = 76 bytes (`0x4c`) minimum.
+const MULTIHOP_HEADER_SIZE: usize = 8;
+const MULTIHOP_NEXT_HOP_SIZE: usize = 0x10;
+const MULTIHOP_MIN_SIZE: usize =
+    MULTIHOP_HEADER_SIZE + IP_ROUTE_ENTRY_SIZE + MULTIHOP_NEXT_HOP_SIZE;
+const MAX_MULTIHOP_NEXT_HOPS: usize = 64;
+const IMRE_FLAG_FLUSH_PREFIX: u32 = 1;
+
 // Server 2003 SP2 `_InternalDeleteIpNetEntry@4` (`0x76cfce76`): `dwType = 2` deletes.
 const MIB_IPNET_TYPE_INVALID: u32 = 2;
 const MIB_IPNET_TYPE_DYNAMIC: u32 = 3;
@@ -115,6 +144,8 @@ const _: () = assert!(MIB_IFROW_SIZE == 0x35c);
 const _: () = assert!(IF_ENTRY_STACK_READ_BYTES as usize <= MIB_IFROW_SIZE);
 const _: () = assert!(MIB_IPFORWARDROW_SIZE == 0x38);
 const _: () = assert!(IP_ROUTE_ENTRY_SIZE == 0x34);
+const _: () = assert!(BLOCK_ROUTES_MIN_SIZE == 0x38);
+const _: () = assert!(MULTIHOP_MIN_SIZE == 0x4c);
 const _: () = assert!(MIB_IPNETROW_SIZE == 0x18);
 const _: () = assert!(MIB_IPSTATS_SIZE == 0x5c);
 const _: () = assert!(MIB_TCPROW_SIZE == 0x14);
@@ -130,57 +161,92 @@ struct StackIpNetRow {
 }
 const _: () = assert!(size_of::<StackIpNetRow>() == MIB_IPNETROW_SIZE);
 
-/// Applies a decoded 13-DWORD `IPRouteEntry` (`ire_dest`, `ire_index`,
+fn spans_overlap(a: usize, a_len: usize, b: usize, b_len: usize) -> bool {
+    if a_len == 0 || b_len == 0 {
+        return false;
+    }
+    let a_end = a.saturating_add(a_len);
+    let b_end = b.saturating_add(b_len);
+    a < b_end && b < a_end
+}
+
+fn parse_route_entry_bytes(bytes: &[u8]) -> [u32; 13] {
+    std::array::from_fn(|i| {
+        let at = i * 4;
+        u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]])
+    })
+}
+
+/// Validates and decodes a 13-DWORD `IPRouteEntry` (`ire_dest`, `ire_index`,
 /// `ire_metric1..4`, `ire_nexthop`, `ire_type`, `ire_proto`, `ire_age`,
-/// `ire_mask`, `ire_metric5`, `ire_context`) to the guest-local route table.
-fn apply_ip_route_entry(fields: [u32; 13]) -> u32 {
+/// `ire_mask`, `ire_metric5`, `ire_context`) into a guest `HostRoute<4>` and
+/// mutation `Operation`. Rejects unsupported destination loopback (`127/8`)
+/// and multicast/reserved (`>= 224`) ranges per `tcpip.sys` `0x66d3f..0x66d62`.
+fn decode_ip_route_entry(
+    fields: [u32; 13],
+    interfaces: Option<&[HostInterface]>,
+) -> Result<(HostRoute<4>, tables::Operation), u32> {
     let [dest, index, metric1, _, _, _, next_hop, kind, proto, _, mask, _, _] = fields;
     let op = match kind {
         MIB_IPROUTE_TYPE_INVALID => tables::Operation::Delete,
         MIB_IPROUTE_TYPE_DIRECT | MIB_IPROUTE_TYPE_INDIRECT => tables::Operation::CreateOrSet,
-        _ => return ERROR_INVALID_PARAMETER,
+        _ => return Err(ERROR_INVALID_PARAMETER),
     };
     let delete = op == tables::Operation::Delete;
-    let Ok(prefix_len) = admin::mask_length(mask) else {
-        return ERROR_INVALID_PARAMETER;
-    };
+    let prefix_len = admin::mask_length(mask)?;
+    let dest_bytes = dest.to_ne_bytes();
+    let next_bytes = next_hop.to_ne_bytes();
     if index == 0
         || dest & !mask != 0
-        || dest.to_ne_bytes()[0] >= 224
-        || next_hop.to_ne_bytes()[0] >= 224
+        || dest_bytes[0] == 127
+        || dest_bytes[0] >= 224
+        || next_bytes[0] >= 224
         || (!delete && proto != MIB_IPROUTE_PROTO_NETMGMT)
     {
-        return ERROR_INVALID_PARAMETER;
+        return Err(ERROR_INVALID_PARAMETER);
     }
-    let iface = match admin::interface(index) {
-        Ok(iface) => iface,
-        Err(code) => return code,
+    let owned;
+    let iface = match interfaces {
+        Some(list) => list
+            .iter()
+            .find(|i| i.index == index)
+            .ok_or(ERROR_FILE_NOT_FOUND)?,
+        None => {
+            owned = admin::interface(index)?;
+            &owned
+        }
     };
-    let direct =
-        next_hop == 0 || iface.ipv4.iter().any(|ip| ip.addr == next_hop.to_ne_bytes());
+    let direct = next_hop == 0 || iface.ipv4.iter().any(|ip| ip.addr == next_bytes);
     if !delete && direct != (kind == MIB_IPROUTE_TYPE_DIRECT) {
-        return ERROR_INVALID_PARAMETER;
+        return Err(ERROR_INVALID_PARAMETER);
     }
     if !delete && metric1 < iface.metric() {
-        return ERROR_INVALID_PARAMETER;
+        return Err(ERROR_INVALID_PARAMETER);
     }
+    Ok((
+        HostRoute {
+            prefix: dest_bytes,
+            prefix_len,
+            next_hop: if direct { [0; 4] } else { next_bytes },
+            if_index: index,
+            luid: iface.luid(),
+            is_gateway: !direct,
+            is_loopback: iface.is_loopback(),
+            metric: metric1.saturating_sub(iface.metric()),
+        },
+        op,
+    ))
+}
+
+/// Applies a decoded 13-DWORD `IPRouteEntry` to the guest-local route table.
+fn apply_ip_route_entry(fields: [u32; 13]) -> u32 {
+    let (row, op) = match decode_ip_route_entry(fields, None) {
+        Ok(pair) => pair,
+        Err(code) => return code,
+    };
     if !admin::can_write() {
         return ERROR_ACCESS_DENIED;
     }
-    let row = HostRoute {
-        prefix: dest.to_ne_bytes(),
-        prefix_len,
-        next_hop: if direct {
-            [0; 4]
-        } else {
-            next_hop.to_ne_bytes()
-        },
-        if_index: index,
-        luid: iface.luid(),
-        is_gateway: !direct,
-        is_loopback: iface.is_loopback(),
-        metric: metric1.saturating_sub(iface.metric()),
-    };
     tables::apply_guest_route(row, op)
 }
 
@@ -288,6 +354,189 @@ pub unsafe extern "win64" fn SetTcpEntryToStack(row: *const u8) -> u32 {
     SetTcpEntry(row)
 }
 
+pub unsafe extern "win64" fn SetRouteWithRef(entry: *const u8) -> u32 {
+    let Ok(bytes) = crate::kernel32::guest::read::<IP_ROUTE_ENTRY_SIZE>(entry) else {
+        return ERROR_INVALID_PARAMETER;
+    };
+    match decode_ip_route_entry(parse_route_entry_bytes(&bytes), None) {
+        Ok(_) if !admin::can_write() => ERROR_ACCESS_DENIED,
+        Ok((row, op)) => tables::referenced_route(row, op),
+        Err(ERROR_FILE_NOT_FOUND) => ERROR_INVALID_PARAMETER,
+        Err(code) => code,
+    }
+}
+
+pub unsafe extern "win64" fn SetBlockRoutes(
+    block: *const u8,
+    out_len: *mut u32,
+    statuses: *mut i32,
+) -> u32 {
+    if out_len.is_null() || RecordInput::new(out_len as usize, 4).is_none() {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let Some(length_out) = OutputBatch::capture([(out_len as usize, 4)]) else {
+        return ERROR_NOACCESS;
+    };
+    let Some(out_cap) = length_out.read_count(0) else {
+        return ERROR_NOACCESS;
+    };
+    let Some(input) = RecordInput::new(block as usize, BLOCK_ROUTES_MIN_SIZE) else {
+        return ERROR_INVALID_PARAMETER;
+    };
+    let mut count_bytes = [0u8; 4];
+    if !input.copy(block, &mut count_bytes) {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let count = u32::from_le_bytes(count_bytes) as usize;
+    if count == 0 || count > MAX_BLOCK_ROUTES {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let entries_bytes = count * IP_ROUTE_ENTRY_SIZE;
+    let total_in_bytes = 4 + entries_bytes;
+    if (block as usize)
+        .checked_add(total_in_bytes)
+        .is_none_or(|end| end > isize::MAX as usize)
+    {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let mut raw_entries = vec![0u8; entries_bytes];
+    if !input.copy(block.wrapping_add(4), &mut raw_entries) {
+        return ERROR_INVALID_PARAMETER;
+    }
+    if !admin::can_write() {
+        return ERROR_ACCESS_DENIED;
+    }
+    let needed_out = count * 4;
+    let needed_out_bytes = (needed_out as u32).to_le_bytes();
+    if (out_cap as usize) < needed_out {
+        return if length_out.publish([&needed_out_bytes]) {
+            ERROR_INSUFFICIENT_BUFFER
+        } else {
+            ERROR_NOACCESS
+        };
+    }
+    if statuses.is_null() || spans_overlap(out_len as usize, 4, statuses as usize, needed_out) {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let Some(outputs) = OutputBatch::capture_after(
+        Some(length_out),
+        [(out_len as usize, 4), (statuses as usize, needed_out)],
+    ) else {
+        return ERROR_NOACCESS;
+    };
+    let interfaces = match try_enumerate_host_interfaces() {
+        Ok(list) => list,
+        Err(code) => return code,
+    };
+    let mut decoded = Vec::with_capacity(count);
+    for chunk in raw_entries.chunks_exact(IP_ROUTE_ENTRY_SIZE) {
+        let fields = parse_route_entry_bytes(chunk);
+        decoded.push(
+            decode_ip_route_entry(fields, Some(&interfaces))
+                .map_err(|_| STATUS_INVALID_PARAMETER),
+        );
+    }
+    match tables::apply_guest_route_batch(&decoded, |status_bytes| unsafe {
+        outputs.publish([&needed_out_bytes, status_bytes])
+    }) {
+        Ok(()) => ERROR_SUCCESS,
+        Err(code) => code,
+    }
+}
+
+pub unsafe extern "win64" fn SetIpMultihopRouteEntryToStack(entry: *const u8) -> u32 {
+    let Some(input) = RecordInput::new(entry as usize, MULTIHOP_MIN_SIZE) else {
+        return ERROR_INVALID_PARAMETER;
+    };
+    let mut base_buf = [0u8; MULTIHOP_MIN_SIZE];
+    if !input.copy(entry, &mut base_buf) {
+        return ERROR_INVALID_PARAMETER;
+    }
+    let count = u32::from_le_bytes([base_buf[0], base_buf[1], base_buf[2], base_buf[3]]) as usize;
+    let flags = u32::from_le_bytes([base_buf[4], base_buf[5], base_buf[6], base_buf[7]]);
+    let base_fields = parse_route_entry_bytes(
+        &base_buf[MULTIHOP_HEADER_SIZE..MULTIHOP_HEADER_SIZE + IP_ROUTE_ENTRY_SIZE],
+    );
+
+    if count == 0 {
+        // tcpip.sys `0x67359`: count==0 with ire_type==2 flushes all routes for the prefix.
+        return if base_fields[7] == MIB_IPROUTE_TYPE_INVALID {
+            ERROR_NOT_SUPPORTED
+        } else {
+            ERROR_INVALID_PARAMETER
+        };
+    }
+    if count > MAX_MULTIHOP_NEXT_HOPS {
+        return ERROR_INVALID_PARAMETER;
+    }
+    if flags & !IMRE_FLAG_FLUSH_PREFIX != 0 {
+        return ERROR_INVALID_PARAMETER;
+    }
+    if flags != 0 {
+        // tcpip.sys `0x67337`: flags bit 0 flushes the prefix before adding hops.
+        return ERROR_NOT_SUPPORTED;
+    }
+
+    let extra_hops = count - 1;
+    let mut raw_hops = Vec::new();
+    let extra_slice: &[u8] = if extra_hops == 0 {
+        &[]
+    } else if extra_hops == 1 {
+        &base_buf[MULTIHOP_HEADER_SIZE + IP_ROUTE_ENTRY_SIZE..MULTIHOP_MIN_SIZE]
+    } else {
+        let extra_bytes = extra_hops * MULTIHOP_NEXT_HOP_SIZE;
+        let total_bytes = MULTIHOP_HEADER_SIZE + IP_ROUTE_ENTRY_SIZE + extra_bytes;
+        if (entry as usize)
+            .checked_add(total_bytes)
+            .is_none_or(|end| end > isize::MAX as usize)
+        {
+            return ERROR_INVALID_PARAMETER;
+        }
+        raw_hops.resize(extra_bytes, 0);
+        if !input.copy(
+            entry.wrapping_add(MULTIHOP_HEADER_SIZE + IP_ROUTE_ENTRY_SIZE),
+            &mut raw_hops,
+        ) {
+            return ERROR_INVALID_PARAMETER;
+        }
+        &raw_hops
+    };
+
+    let mut hop_fields_list = Vec::with_capacity(count);
+    hop_fields_list.push(base_fields);
+    for chunk in extra_slice.chunks_exact(MULTIHOP_NEXT_HOP_SIZE) {
+        // tcpip.sys `0x67200..0x6721c`: IPRouteNextHopEntry overlays
+        // (ire_type, ire_nexthop, ire_index, ire_context) onto imre_routeinfo.
+        let hop_type = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let hop_next = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
+        let hop_index = u32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]);
+        let hop_ctx = u32::from_le_bytes([chunk[12], chunk[13], chunk[14], chunk[15]]);
+        let mut fields = base_fields;
+        fields[7] = hop_type;
+        fields[6] = hop_next;
+        fields[1] = hop_index;
+        fields[12] = hop_ctx;
+        hop_fields_list.push(fields);
+    }
+
+    let interfaces = match try_enumerate_host_interfaces() {
+        Ok(list) => list,
+        Err(code) => return code,
+    };
+    let mut decoded = Vec::with_capacity(count);
+    for fields in hop_fields_list {
+        match decode_ip_route_entry(fields, Some(&interfaces)) {
+            Ok(pair) => decoded.push(pair),
+            Err(code) => return code,
+        }
+    }
+    if !admin::can_write() {
+        return ERROR_ACCESS_DENIED;
+    }
+    let is_add = base_fields[7] != MIB_IPROUTE_TYPE_INVALID;
+    tables::apply_guest_route_multihop(&decoded, is_add)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -295,16 +544,17 @@ mod tests {
     use crate::misc::iphlpapi::{
         FlushIpNetTableFromStack, GetIfEntry, GetIfEntryFromStack, GetIpForwardTable,
         GetIpForwardTableFromStack, GetIpNetTableFromStack, GetIpStatistics, GetIpStatsFromStack,
-        GetTcpTableFromStack, SendARP, try_enumerate_host_interfaces, ERROR_INSUFFICIENT_BUFFER,
+        GetTcpTableFromStack, SendARP,
     };
     use crate::misc::ws2_32;
-    use crate::types::err::{ERROR_FILE_NOT_FOUND, ERROR_NOT_FOUND};
+    use crate::types::err::ERROR_NOT_FOUND;
     use crate::types::{FALSE, TRUE};
     use std::ptr::{null, null_mut};
 
     const MEM_COMMIT_RESERVE: u32 = 0x0000_3000;
     const MEM_RELEASE: u32 = 0x0000_8000;
     const PAGE_NOACCESS: u32 = 0x01;
+    const PAGE_READONLY: u32 = 0x02;
     const PAGE_READWRITE: u32 = 0x04;
     const MIB_TCP_STATE_DELETE_TCB: u32 = 12;
 
@@ -380,6 +630,70 @@ mod tests {
             }
         }
         None
+    }
+
+    unsafe fn find_forward_metric_hop(
+        dest: [u8; 4],
+        mask: [u8; 4],
+        next_hop: [u8; 4],
+        if_index: u32,
+    ) -> Option<u32> {
+        let mut needed = 0u32;
+        let _ = GetIpForwardTable(null_mut(), &mut needed, TRUE);
+        let len = (needed as usize).max(4) + 8 * MIB_IPFORWARDROW_SIZE;
+        let mut buf = vec![0u8; len];
+        if GetIpForwardTableFromStack(buf.as_mut_ptr(), len as u32, TRUE) != ERROR_SUCCESS {
+            return None;
+        }
+        let count = buf.as_ptr().cast::<u32>().read_unaligned() as usize;
+        for i in 0..count {
+            let p = buf.as_ptr().add(4 + i * MIB_IPFORWARDROW_SIZE);
+            let d = p.cast::<[u8; 4]>().read_unaligned();
+            let m = p.add(0x04).cast::<[u8; 4]>().read_unaligned();
+            let nh = p.add(0x0c).cast::<[u8; 4]>().read_unaligned();
+            let idx = p.add(0x10).cast::<u32>().read_unaligned();
+            if d == dest && m == mask && nh == next_hop && idx == if_index {
+                return Some(p.add(0x24).cast::<u32>().read_unaligned());
+            }
+        }
+        None
+    }
+
+    fn build_route_block(entries: &[[u32; 13]]) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(4 + entries.len() * IP_ROUTE_ENTRY_SIZE);
+        buf.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+        for entry in entries {
+            for word in entry {
+                buf.extend_from_slice(&word.to_le_bytes());
+            }
+        }
+        buf
+    }
+
+    fn build_multihop_entry(
+        count: u32,
+        flags: u32,
+        base: [u32; 13],
+        more: &[[u32; 4]],
+    ) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(
+            MULTIHOP_MIN_SIZE.max(MULTIHOP_HEADER_SIZE + IP_ROUTE_ENTRY_SIZE + more.len() * 16),
+        );
+        buf.extend_from_slice(&count.to_le_bytes());
+        buf.extend_from_slice(&flags.to_le_bytes());
+        for word in base {
+            buf.extend_from_slice(&word.to_le_bytes());
+        }
+        if more.is_empty() {
+            buf.extend_from_slice(&[0u8; MULTIHOP_NEXT_HOP_SIZE]);
+        } else {
+            for hop in more {
+                for word in hop {
+                    buf.extend_from_slice(&word.to_le_bytes());
+                }
+            }
+        }
+        buf
     }
 
     unsafe fn find_net_row(if_index: u32, ip: [u8; 4]) -> Option<([u8; 8], u32, u32)> {
@@ -984,6 +1298,596 @@ mod tests {
                     "aborted guest loopback flow must not remain in GetTcpTableFromStack"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn restricted_multihop_and_last_reference_use_distinct_change_lists() {
+        use crate::kernel32::file::OVERLAPPED;
+        use crate::kernel32::threads::{CreateEventW, WaitForSingleObject};
+        use crate::misc::iphlpapi::NotifyRouteChangeEx;
+        unsafe {
+            let _admin = crate::advapi32::test_admin_token();
+            let interfaces = try_enumerate_host_interfaces().unwrap();
+            let lo = interfaces.iter().find(|i| i.is_loopback()).unwrap();
+            let row = make_route_entry([192, 0, 2, 81], [255; 4], [0; 4], lo.index, 3, 3, 245);
+            let mut del = row;
+            del[7] = 2;
+            let add = build_multihop_entry(1, 0, row, &[]);
+            let mut ov: [OVERLAPPED; 2] = std::mem::zeroed();
+            let mut dev = null_mut();
+            let events = [CreateEventW(null_mut(), 1, 1, null()), CreateEventW(null_mut(), 1, 1, null())];
+            let arm = |i: usize, request: &mut OVERLAPPED, dev: &mut _| {
+                request.h_event = events[i];
+                assert_eq!(NotifyRouteChangeEx(dev, std::ptr::from_mut(request).cast(), i as i32), 997);
+                assert_eq!(WaitForSingleObject(events[i], 0), 258);
+            };
+            arm(0, &mut ov[0], &mut dev);
+            arm(1, &mut ov[1], &mut dev);
+            assert_eq!(SetIpMultihopRouteEntryToStack(add.as_ptr()), 0);
+            assert_eq!(WaitForSingleObject(events[0], 1000), 0);
+            assert_eq!(WaitForSingleObject(events[1], 0), 258);
+            assert_eq!(SetRouteWithRef(row.as_ptr().cast()), 0);
+            assert_eq!(WaitForSingleObject(events[1], 1000), 0);
+            arm(0, &mut ov[0], &mut dev);
+            arm(1, &mut ov[1], &mut dev);
+            assert_eq!(SetRouteWithRef(del.as_ptr().cast()), 0);
+            for event in events {
+                assert_eq!(WaitForSingleObject(event, 0), 258);
+            }
+            assert_eq!(SetRouteWithRef(del.as_ptr().cast()), 0);
+            for event in events {
+                assert_eq!(WaitForSingleObject(event, 1000), 0);
+                assert!(crate::handles::close(event));
+            }
+        }
+    }
+
+    #[test]
+    fn referenced_route_lives_until_last_release_or_unconditional_delete() {
+        unsafe {
+            let _token = crate::advapi32::test_admin_token();
+            let interfaces = try_enumerate_host_interfaces().unwrap();
+            let lo = interfaces.iter().find(|i| i.is_loopback()).unwrap();
+            let dest = [198, 51, 100, 172];
+            let mask = [255; 4];
+            let mut row = make_route_entry(dest, mask, [0; 4], lo.index, 3, 3, 251);
+            let mut del = row;
+            del[7] = 2;
+            let get = || find_forward_metric(dest, mask, lo.index);
+            assert_eq!(SetRouteWithRef(null()), ERROR_INVALID_PARAMETER);
+            assert_eq!(SetRouteWithRef(row.as_ptr().cast()), 0);
+            row[2] += 1;
+            assert_eq!(SetRouteWithRef(row.as_ptr().cast()), 0);
+            assert_eq!(get(), Some(252));
+            assert_eq!(SetRouteWithRef(del.as_ptr().cast()), 0);
+            assert_eq!(get(), Some(252));
+            assert_eq!(SetRouteWithRef(del.as_ptr().cast()), 0);
+            assert_eq!(get(), None);
+            assert_eq!(SetIpRouteEntryToStack(row.as_ptr().cast()), 0);
+            assert_eq!(SetRouteWithRef(row.as_ptr().cast()), 0);
+            assert_eq!(SetRouteWithRef(del.as_ptr().cast()), 0);
+            assert_eq!(get(), Some(252));
+            assert_eq!(SetRouteWithRef(row.as_ptr().cast()), 0);
+            assert_eq!(SetIpRouteEntryToStack(del.as_ptr().cast()), 0);
+            assert_eq!(get(), None);
+        }
+    }
+
+    #[test]
+    fn set_block_routes_validates_buffers_stages_and_round_trips() {
+        unsafe {
+            let ifaces = try_enumerate_host_interfaces().expect("host interfaces");
+            let lo = ifaces.iter().find(|i| i.is_loopback()).expect("loopback");
+            let lo_idx = lo.index;
+            let base_metric = lo.metric().max(1);
+
+            let d1 = [198, 51, 100, 64];
+            let d2 = [198, 51, 100, 192];
+            let mask = [255, 255, 255, 192];
+            let gw = [198, 51, 100, 1];
+
+            struct CleanupBlock(u32, [u8; 4], [u8; 4], [u8; 4], [u8; 4]);
+            impl Drop for CleanupBlock {
+                fn drop(&mut self) {
+                    let _admin = crate::advapi32::test_admin_token();
+                    let r1 = make_route_entry(
+                        self.1,
+                        self.3,
+                        [0; 4],
+                        self.0,
+                        MIB_IPROUTE_TYPE_INVALID,
+                        0,
+                        0,
+                    );
+                    let r2 = make_route_entry(
+                        self.2,
+                        self.3,
+                        self.4,
+                        self.0,
+                        MIB_IPROUTE_TYPE_INVALID,
+                        0,
+                        0,
+                    );
+                    unsafe {
+                        let _ = SetIpRouteEntryToStack(r1.as_ptr().cast());
+                        let _ = SetIpRouteEntryToStack(r2.as_ptr().cast());
+                    }
+                }
+            }
+            let _cleanup = CleanupBlock(lo_idx, d1, d2, mask, gw);
+
+            let valid_entry = make_route_entry(
+                d1,
+                mask,
+                [0; 4],
+                lo_idx,
+                MIB_IPROUTE_TYPE_DIRECT,
+                MIB_IPROUTE_PROTO_NETMGMT,
+                base_metric + 30,
+            );
+            let one_block = build_route_block(&[valid_entry]);
+            let mut out_len = 4u32;
+            let mut st = [0i32; 4];
+
+            // Null / unmapped pointers and invalid counts.
+            assert_eq!(
+                SetBlockRoutes(null(), &mut out_len, st.as_mut_ptr()),
+                ERROR_INVALID_PARAMETER
+            );
+            assert_eq!(
+                SetBlockRoutes(one_block.as_ptr(), null_mut(), st.as_mut_ptr()),
+                ERROR_INVALID_PARAMETER
+            );
+            assert_eq!(
+                SetBlockRoutes(
+                    one_block.as_ptr(),
+                    0x1000usize as *mut u32,
+                    st.as_mut_ptr(),
+                ),
+                ERROR_INVALID_PARAMETER
+            );
+            let mut zero_block = [0u8; BLOCK_ROUTES_MIN_SIZE];
+            assert_eq!(
+                SetBlockRoutes(zero_block.as_ptr(), &mut out_len, st.as_mut_ptr()),
+                ERROR_INVALID_PARAMETER
+            );
+            zero_block[0..4].copy_from_slice(&((MAX_BLOCK_ROUTES + 1) as u32).to_le_bytes());
+            assert_eq!(
+                SetBlockRoutes(zero_block.as_ptr(), &mut out_len, st.as_mut_ptr()),
+                ERROR_INVALID_PARAMETER
+            );
+
+            // Truncated input block and read-only output / out_len before NOACCESS page.
+            let pages = VirtualAlloc(null_mut(), 0x8000, MEM_COMMIT_RESERVE, PAGE_READWRITE);
+            assert!(!pages.is_null());
+            let mut old_prot = 0u32;
+            assert_eq!(
+                VirtualProtect(
+                    pages.cast::<u8>().add(0x4000).cast(),
+                    0x4000,
+                    PAGE_NOACCESS,
+                    &mut old_prot,
+                ),
+                TRUE
+            );
+            let short_block = pages.cast::<u8>().add(0x4000 - 80);
+            short_block.cast::<u32>().write_unaligned(2);
+            assert_eq!(
+                SetBlockRoutes(short_block, &mut out_len, st.as_mut_ptr()),
+                ERROR_INVALID_PARAMETER
+            );
+
+            // Non-admin rejected without mutating out_len, statuses, or tables.
+            if !admin::can_write() {
+                let mut cap = 4u32;
+                let mut untouched = [0x1122_3344i32; 1];
+                assert_eq!(
+                    SetBlockRoutes(one_block.as_ptr(), &mut cap, untouched.as_mut_ptr()),
+                    ERROR_ACCESS_DENIED
+                );
+                assert_eq!(cap, 4);
+                assert_eq!(untouched[0], 0x1122_3344);
+                assert_eq!(find_forward_metric(d1, mask, lo_idx), None);
+            }
+
+            let _admin = crate::advapi32::test_admin_token();
+
+            // Read-only out_len rejected with ERROR_NOACCESS.
+            pages.cast::<u32>().write_unaligned(16);
+            assert_eq!(
+                VirtualProtect(pages, 0x4000, PAGE_READONLY, &mut old_prot),
+                TRUE
+            );
+            assert_eq!(
+                SetBlockRoutes(one_block.as_ptr(), pages.cast(), st.as_mut_ptr()),
+                ERROR_NOACCESS
+            );
+            // Read-only statuses rejected with ERROR_NOACCESS without adding routes.
+            let mut ro_cap = 4u32;
+            assert_eq!(
+                SetBlockRoutes(one_block.as_ptr(), &mut ro_cap, pages.cast()),
+                ERROR_NOACCESS
+            );
+            assert_eq!(ro_cap, 4);
+            assert_eq!(find_forward_metric(d1, mask, lo_idx), None);
+
+            // Restore RW on first page to test truncated statuses straddling NOACCESS.
+            assert_eq!(
+                VirtualProtect(pages, 0x4000, PAGE_READWRITE, &mut old_prot),
+                TRUE
+            );
+            let two_block = build_route_block(&[valid_entry, valid_entry]);
+            let mut trunc_cap = 8u32;
+            let trunc_statuses = pages.cast::<u8>().add(0x4000 - 4).cast::<i32>();
+            assert_eq!(
+                SetBlockRoutes(two_block.as_ptr(), &mut trunc_cap, trunc_statuses),
+                ERROR_NOACCESS
+            );
+            assert_eq!(trunc_cap, 8);
+            assert_eq!(find_forward_metric(d1, mask, lo_idx), None);
+            assert_eq!(VirtualFree(pages, 0, MEM_RELEASE), TRUE);
+
+            // Short output buffer reports required 4*N bytes and leaves statuses/tables untouched.
+            let mut probe_len = 0u32;
+            assert_eq!(
+                SetBlockRoutes(two_block.as_ptr(), &mut probe_len, null_mut()),
+                ERROR_INSUFFICIENT_BUFFER
+            );
+            assert_eq!(probe_len, 8);
+            let mut short_len = 4u32;
+            let mut guard_st = [0x5555_5555i32; 2];
+            assert_eq!(
+                SetBlockRoutes(two_block.as_ptr(), &mut short_len, guard_st.as_mut_ptr()),
+                ERROR_INSUFFICIENT_BUFFER
+            );
+            assert_eq!(short_len, 8);
+            assert_eq!(guard_st, [0x5555_5555; 2]);
+            assert_eq!(find_forward_metric(d1, mask, lo_idx), None);
+
+            // Null statuses with sufficient cap or overlapping out_len/statuses rejected.
+            let mut cap_ok = 8u32;
+            assert_eq!(
+                SetBlockRoutes(two_block.as_ptr(), &mut cap_ok, null_mut()),
+                ERROR_INVALID_PARAMETER
+            );
+            let mut alias_buf = [8u32, 0, 0];
+            assert_eq!(
+                SetBlockRoutes(
+                    two_block.as_ptr(),
+                    alias_buf.as_mut_ptr(),
+                    alias_buf.as_mut_ptr().cast(),
+                ),
+                ERROR_INVALID_PARAMETER
+            );
+
+            // Unaligned mixed batch: valid direct + dest loopback + dest multicast + valid indirect.
+            let lo_dest = make_route_entry(
+                [127, 0, 0, 0],
+                [255, 0, 0, 0],
+                [0; 4],
+                lo_idx,
+                MIB_IPROUTE_TYPE_DIRECT,
+                MIB_IPROUTE_PROTO_NETMGMT,
+                base_metric + 10,
+            );
+            let mcast_dest = make_route_entry(
+                [224, 0, 0, 0],
+                [240, 0, 0, 0],
+                [0; 4],
+                lo_idx,
+                MIB_IPROUTE_TYPE_DIRECT,
+                MIB_IPROUTE_PROTO_NETMGMT,
+                base_metric + 10,
+            );
+            let indirect_entry = make_route_entry(
+                d2,
+                mask,
+                gw,
+                lo_idx,
+                MIB_IPROUTE_TYPE_INDIRECT,
+                MIB_IPROUTE_PROTO_NETMGMT,
+                base_metric + 50,
+            );
+            let mixed = build_route_block(&[valid_entry, lo_dest, mcast_dest, indirect_entry]);
+            let mut raw_blk = vec![0x3au8; mixed.len() + 2];
+            raw_blk[1..1 + mixed.len()].copy_from_slice(&mixed);
+            let mut raw_len = [0x4bu8; 6];
+            raw_len[1..5].copy_from_slice(&16u32.to_le_bytes());
+            let mut raw_st = [0x5cu8; 18];
+
+            assert_eq!(
+                SetBlockRoutes(
+                    raw_blk.as_ptr().add(1),
+                    raw_len.as_mut_ptr().add(1).cast(),
+                    raw_st.as_mut_ptr().add(1).cast(),
+                ),
+                ERROR_SUCCESS
+            );
+            assert_eq!((raw_blk[0], raw_blk[mixed.len() + 1]), (0x3a, 0x3a));
+            assert_eq!((raw_len[0], raw_len[5]), (0x4b, 0x4b));
+            assert_eq!((raw_st[0], raw_st[17]), (0x5c, 0x5c));
+            assert_eq!(
+                u32::from_le_bytes(raw_len[1..5].try_into().unwrap()),
+                16
+            );
+            let out_statuses: [i32; 4] = std::array::from_fn(|i| {
+                i32::from_le_bytes(raw_st[1 + i * 4..5 + i * 4].try_into().unwrap())
+            });
+            assert_eq!(
+                out_statuses,
+                [0, STATUS_INVALID_PARAMETER, STATUS_INVALID_PARAMETER, 0]
+            );
+            assert_eq!(find_forward_metric(d1, mask, lo_idx), Some(base_metric + 30));
+            assert_eq!(
+                find_forward_metric_hop(d2, mask, gw, lo_idx),
+                Some(base_metric + 50)
+            );
+
+            // Delete both routes plus a duplicate delete in one batch.
+            let del1 = make_route_entry(d1, mask, [0; 4], lo_idx, MIB_IPROUTE_TYPE_INVALID, 0, 0);
+            let del2 = make_route_entry(d2, mask, gw, lo_idx, MIB_IPROUTE_TYPE_INVALID, 0, 0);
+            let del_blk = build_route_block(&[del1, del2, del1]);
+            let mut del_len = 12u32;
+            let mut del_st = [0i32; 3];
+            assert_eq!(
+                SetBlockRoutes(del_blk.as_ptr(), &mut del_len, del_st.as_mut_ptr()),
+                ERROR_SUCCESS
+            );
+            assert_eq!(del_len, 12);
+            assert_eq!(del_st, [0, 0, STATUS_INVALID_PARAMETER]);
+            assert_eq!(find_forward_metric(d1, mask, lo_idx), None);
+            assert_eq!(find_forward_metric_hop(d2, mask, gw, lo_idx), None);
+        }
+    }
+
+    #[test]
+    fn set_ip_multihop_route_entry_to_stack_validates_and_round_trips() {
+        unsafe {
+            let ifaces = try_enumerate_host_interfaces().expect("host interfaces");
+            let lo = ifaces.iter().find(|i| i.is_loopback()).expect("loopback");
+            let lo_idx = lo.index;
+            let base_metric = lo.metric().max(1);
+
+            let d_single = [198, 51, 100, 0];
+            let d_multi = [198, 51, 100, 64];
+            let mask = [255, 255, 255, 192];
+            let hop1 = [198, 51, 100, 10];
+            let hop2 = [198, 51, 100, 11];
+
+            struct CleanupMultihop(u32, [u8; 4], [u8; 4], [u8; 4], [u8; 4], [u8; 4]);
+            impl Drop for CleanupMultihop {
+                fn drop(&mut self) {
+                    let _admin = crate::advapi32::test_admin_token();
+                    for (d, nh) in [(self.1, [0; 4]), (self.2, self.4), (self.2, self.5)] {
+                        let del = make_route_entry(
+                            d,
+                            self.3,
+                            nh,
+                            self.0,
+                            MIB_IPROUTE_TYPE_INVALID,
+                            0,
+                            0,
+                        );
+                        unsafe {
+                            let _ = SetIpRouteEntryToStack(del.as_ptr().cast());
+                        }
+                    }
+                }
+            }
+            let _cleanup = CleanupMultihop(lo_idx, d_single, d_multi, mask, hop1, hop2);
+
+            // Null / unmapped pointers.
+            assert_eq!(SetIpMultihopRouteEntryToStack(null()), ERROR_INVALID_PARAMETER);
+            assert_eq!(
+                SetIpMultihopRouteEntryToStack(0x1000usize as *const u8),
+                ERROR_INVALID_PARAMETER
+            );
+
+            // Truncated buffers before NOACCESS: 60B for count=1 (needs 76B) and 76B for count=3 (needs 92B).
+            let pages = VirtualAlloc(null_mut(), 0x8000, MEM_COMMIT_RESERVE, PAGE_READWRITE);
+            assert!(!pages.is_null());
+            let mut old_prot = 0u32;
+            assert_eq!(
+                VirtualProtect(
+                    pages.cast::<u8>().add(0x4000).cast(),
+                    0x4000,
+                    PAGE_NOACCESS,
+                    &mut old_prot,
+                ),
+                TRUE
+            );
+            let short_1 = pages.cast::<u8>().add(0x4000 - 60);
+            short_1.cast::<[u32; 2]>().write_unaligned([1, 0]);
+            assert_eq!(SetIpMultihopRouteEntryToStack(short_1), ERROR_INVALID_PARAMETER);
+
+            let short_3 = pages.cast::<u8>().add(0x4000 - MULTIHOP_MIN_SIZE);
+            short_3.cast::<[u32; 2]>().write_unaligned([3, 0]);
+            assert_eq!(SetIpMultihopRouteEntryToStack(short_3), ERROR_INVALID_PARAMETER);
+            assert_eq!(VirtualFree(pages, 0, MEM_RELEASE), TRUE);
+
+            let single_add = make_route_entry(
+                d_single,
+                mask,
+                [0; 4],
+                lo_idx,
+                MIB_IPROUTE_TYPE_DIRECT,
+                MIB_IPROUTE_PROTO_NETMGMT,
+                base_metric + 20,
+            );
+            let single_del = make_route_entry(
+                d_single,
+                mask,
+                [0; 4],
+                lo_idx,
+                MIB_IPROUTE_TYPE_INVALID,
+                0,
+                0,
+            );
+
+            // Count=0 add -> invalid; count=0 delete (prefix flush) -> unsupported; flags!=0 rejected.
+            assert_eq!(
+                SetIpMultihopRouteEntryToStack(build_multihop_entry(0, 0, single_add, &[]).as_ptr()),
+                ERROR_INVALID_PARAMETER
+            );
+            assert_eq!(
+                SetIpMultihopRouteEntryToStack(build_multihop_entry(0, 0, single_del, &[]).as_ptr()),
+                ERROR_NOT_SUPPORTED
+            );
+            assert_eq!(
+                SetIpMultihopRouteEntryToStack(
+                    build_multihop_entry(1, IMRE_FLAG_FLUSH_PREFIX, single_add, &[]).as_ptr()
+                ),
+                ERROR_NOT_SUPPORTED
+            );
+            assert_eq!(
+                SetIpMultihopRouteEntryToStack(build_multihop_entry(1, 2, single_add, &[]).as_ptr()),
+                ERROR_INVALID_PARAMETER
+            );
+            assert_eq!(
+                SetIpMultihopRouteEntryToStack(
+                    build_multihop_entry((MAX_MULTIHOP_NEXT_HOPS + 1) as u32, 0, single_add, &[])
+                        .as_ptr()
+                ),
+                ERROR_INVALID_PARAMETER
+            );
+
+            // Destination loopback / multicast rejected.
+            let bad_lo = make_route_entry(
+                [127, 0, 0, 0],
+                [255, 0, 0, 0],
+                [0; 4],
+                lo_idx,
+                MIB_IPROUTE_TYPE_DIRECT,
+                MIB_IPROUTE_PROTO_NETMGMT,
+                base_metric + 10,
+            );
+            let bad_mc = make_route_entry(
+                [224, 0, 0, 0],
+                [240, 0, 0, 0],
+                [0; 4],
+                lo_idx,
+                MIB_IPROUTE_TYPE_DIRECT,
+                MIB_IPROUTE_PROTO_NETMGMT,
+                base_metric + 10,
+            );
+            assert_eq!(
+                SetIpMultihopRouteEntryToStack(build_multihop_entry(1, 0, bad_lo, &[]).as_ptr()),
+                ERROR_INVALID_PARAMETER
+            );
+            assert_eq!(
+                SetIpMultihopRouteEntryToStack(build_multihop_entry(1, 0, bad_mc, &[]).as_ptr()),
+                ERROR_INVALID_PARAMETER
+            );
+
+            // Unaligned 76-byte count=1 struct with sentinels; enforce admin first.
+            let mh_bytes = build_multihop_entry(1, 0, single_add, &[]);
+            assert_eq!(mh_bytes.len(), MULTIHOP_MIN_SIZE);
+            let mut raw = [0x6du8; MULTIHOP_MIN_SIZE + 2];
+            raw[1..1 + MULTIHOP_MIN_SIZE].copy_from_slice(&mh_bytes);
+
+            if !admin::can_write() {
+                assert_eq!(
+                    SetIpMultihopRouteEntryToStack(raw.as_ptr().add(1)),
+                    ERROR_ACCESS_DENIED
+                );
+                assert_eq!(find_forward_metric(d_single, mask, lo_idx), None);
+            }
+
+            let _admin = crate::advapi32::test_admin_token();
+
+            // 1. Single-hop create, update, delete, and idempotent second delete.
+            assert_eq!(
+                SetIpMultihopRouteEntryToStack(raw.as_ptr().add(1)),
+                ERROR_SUCCESS
+            );
+            assert_eq!((raw[0], raw[MULTIHOP_MIN_SIZE + 1]), (0x6d, 0x6d));
+            assert_eq!(
+                find_forward_metric(d_single, mask, lo_idx),
+                Some(base_metric + 20)
+            );
+
+            let single_upd = make_route_entry(
+                d_single,
+                mask,
+                [0; 4],
+                lo_idx,
+                MIB_IPROUTE_TYPE_DIRECT,
+                MIB_IPROUTE_PROTO_NETMGMT,
+                base_metric + 45,
+            );
+            assert_eq!(
+                SetIpMultihopRouteEntryToStack(build_multihop_entry(1, 0, single_upd, &[]).as_ptr()),
+                ERROR_SUCCESS
+            );
+            assert_eq!(
+                find_forward_metric(d_single, mask, lo_idx),
+                Some(base_metric + 45)
+            );
+
+            let del_bytes = build_multihop_entry(1, 0, single_del, &[]);
+            assert_eq!(SetIpMultihopRouteEntryToStack(del_bytes.as_ptr()), ERROR_SUCCESS);
+            assert_eq!(find_forward_metric(d_single, mask, lo_idx), None);
+            assert_eq!(SetIpMultihopRouteEntryToStack(del_bytes.as_ptr()), ERROR_SUCCESS);
+
+            // 2. Bounded true multihop (count=2): invalid second hop must not commit first hop.
+            let mh_base = make_route_entry(
+                d_multi,
+                mask,
+                hop1,
+                lo_idx,
+                MIB_IPROUTE_TYPE_INDIRECT,
+                MIB_IPROUTE_PROTO_NETMGMT,
+                base_metric + 60,
+            );
+            let bad_second = build_multihop_entry(
+                2,
+                0,
+                mh_base,
+                &[[9, u32::from_ne_bytes(hop2), lo_idx, 0]],
+            );
+            assert_eq!(
+                SetIpMultihopRouteEntryToStack(bad_second.as_ptr()),
+                ERROR_INVALID_PARAMETER
+            );
+            assert_eq!(find_forward_metric_hop(d_multi, mask, hop1, lo_idx), None);
+
+            // Valid 2-hop add and delete.
+            let good_two = build_multihop_entry(
+                2,
+                0,
+                mh_base,
+                &[[MIB_IPROUTE_TYPE_INDIRECT, u32::from_ne_bytes(hop2), lo_idx, 0]],
+            );
+            assert_eq!(good_two.len(), MULTIHOP_MIN_SIZE);
+            assert_eq!(SetIpMultihopRouteEntryToStack(good_two.as_ptr()), ERROR_SUCCESS);
+            assert_eq!(
+                find_forward_metric_hop(d_multi, mask, hop1, lo_idx),
+                Some(base_metric + 60)
+            );
+            assert_eq!(
+                find_forward_metric_hop(d_multi, mask, hop2, lo_idx),
+                Some(base_metric + 60)
+            );
+
+            let mh_del_base = make_route_entry(
+                d_multi,
+                mask,
+                hop1,
+                lo_idx,
+                MIB_IPROUTE_TYPE_INVALID,
+                0,
+                0,
+            );
+            let del_two = build_multihop_entry(
+                2,
+                0,
+                mh_del_base,
+                &[[MIB_IPROUTE_TYPE_INVALID, u32::from_ne_bytes(hop2), lo_idx, 0]],
+            );
+            assert_eq!(SetIpMultihopRouteEntryToStack(del_two.as_ptr()), ERROR_SUCCESS);
+            assert_eq!(find_forward_metric_hop(d_multi, mask, hop1, lo_idx), None);
+            assert_eq!(find_forward_metric_hop(d_multi, mask, hop2, lo_idx), None);
         }
     }
 }

@@ -50,9 +50,8 @@
 //! - `NlsIsUserDefaultLocale` (Win7 ord `#445` RVA `0xcfb0`; Win10 ord `#1117` RVA `0x50ca0`;
 //!   corroborated by `kernel32.dll` call sites RVA `0x11314`, `0x14021`):
 //!   `BOOL WINAPI NlsIsUserDefaultLocale(const void *pLocaleToken)`.
-//!   Compares `pLocaleToken` by pointer identity against the current user-default locale token
-//!   from `kernel32::string::internal::NlsValidateLocale(&mut LOCALE_USER_DEFAULT, 0)` without
-//!   dereferencing `pLocaleToken`, preserving LastError.
+//!   Matches the Wine record by identity or a live named node by its privately
+//!   stored LCID against the resolved user default. Preserves LastError.
 //!
 //! - `NlsWriteEtwEvent` (Win7 ord `#449` RVA `0x2e560`, provider GUID
 //!   `{3aa52b8b-6357-4c18-a92e-b53fb177853b}` at RVA `0x53c20`; removed in Win10):
@@ -63,19 +62,14 @@
 //!   `advapi32::EventUnregister` when `RegHandle == 0`.
 //!
 //! # Excluded exports and limitations
-//! - `GetFallbackDisplayName` (Win7 `#224` RVA `0x36e80`; Win10 `#590` RVA `0xc2600`)
-//!   dereferences `LOC_HASH` at build-specific offsets (`+0x20` on Win7, `+0x28` on Win10)
-//!   plus `+0x30` (`locale.nls` string pool), conflicting with `kernel32::string::internal::NlsValidateLocale`'s
-//!   flat `0x148`-byte Wine `NLS_LOCALE_DATA` token.
+//! - `locale387` resolves `GetFallbackDisplayName` for Wine records and Win11
+//!   nodes. It does not accept the Win7 `LOC_HASH` layout.
 //! - `GetUserInfo` (Win7 `#333` RVA `0x10840`; Win10 `#878` RVA `0x13e0a0`) and
 //!   `GetUserInfoWord` (Win7 `#334` RVA `0xcd40`; Win10 `#879` RVA `0x13e0d0`) take
 //!   Windows-build-private byte offsets into `NLS_USER_INFO` (`0x5e4` bytes on Win7 vs
 //!   `0x694` bytes on Win10) plus `LOC_HASH` pointer identity.
-//! - `GetEraNameCountedString` (Win7 `#220` RVA `0x43500`; Win10 `#582` RVA `0x87070`) takes
-//!   Windows' private `PCALINFO` / `locale.nls` / `g_JapaneseEraTable` pointers and changed
-//!   its 4th argument ABI incompatibly between Win7 (`BOOL bAbbrev`) and Win10 (`CALTYPE`).
-//! - `GetNamedLocaleHashNode`, `GetLocaleInfoHelper`, `GetCalendar`, `GetPtrCalData`,
-//!   `GetPtrCalDataArray` depend on the same private `LOC_HASH`/`CALINFO`/`locale.nls` layouts.
+//! - `calendar507` handles Win11 Gregorian era selectors and counted arrays.
+//!   `named511` supplies a separate Win11 `LOC_HASH` layout.
 //! - `GetStringTableEntry` requires `winnlsres.dll` (absent from builtins).
 //! - `InvalidateTzSpecificCache` (Win7 `#388` RVA `0x3d890`) has no backing timezone cache in
 //!   `kernel32::time::zones` and is omitted rather than implemented as a no-op.
@@ -597,6 +591,10 @@ pub unsafe extern "win64" fn NlsIsUserDefaultLocale(locale_token: *const c_void)
     let _preserve = LastErrorGuard::save();
     if locale_token.is_null() {
         return FALSE;
+    }
+    if let Some((loc, _)) = string::internal::named511::lookup(locale_token.cast()) {
+        return BOOL::from(string::resolve_lcid(string::GetUserDefaultLCID())
+            .is_some_and(|user| user.lcid == loc.lcid));
     }
     let mut user_lcid = LOCALE_USER_DEFAULT;
     let user_token = string::internal::NlsValidateLocale(&mut user_lcid, 0);

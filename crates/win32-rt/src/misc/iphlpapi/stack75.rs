@@ -113,13 +113,13 @@
 //!   accessing guest memory, and all reads/writes are unaligned-safe.
 
 use super::{
-    find_interface, parse_interface_guid, query_host_ipv4_routes, try_enumerate_host_interfaces,
-    wide_input, write_if_row, write_ipv4_route, FlushIpNetTable, GetBestInterface, GetBestRoute,
-    GetIcmpStatistics, GetIpAddrTable, GetIpNetTable, GetIpStatistics, GetTcpStatistics,
-    GetTcpTable, GetUdpStatistics, GetUdpTable, ERROR_INSUFFICIENT_BUFFER,
-    ERROR_INVALID_PARAMETER, ERROR_NO_DATA, ERROR_SUCCESS, MIB_IFROW_SIZE, MIB_IPADDRROW_SIZE,
-    MIB_IPFORWARDROW_SIZE, MIB_IPNETROW_SIZE, MIB_IPSTATS_SIZE, MIB_TCPROW_SIZE,
-    MIB_TCPSTATS_SIZE, MIB_UDPROW_SIZE, MIB_UDPSTATS_SIZE,
+    find_interface, parse_interface_guid, proxy655, query_host_ipv4_routes,
+    try_enumerate_host_interfaces, wide_input, write_if_row, write_ipv4_route, FlushIpNetTable,
+    GetBestInterface, GetBestRoute, GetIcmpStatistics, GetIpAddrTable, GetIpNetTable,
+    GetIpStatistics, GetTcpStatistics, GetTcpTable, GetUdpStatistics, GetUdpTable, HostInterface,
+    ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER, ERROR_NO_DATA, ERROR_SUCCESS,
+    MIB_IFROW_SIZE, MIB_IPADDRROW_SIZE, MIB_IPFORWARDROW_SIZE, MIB_IPNETROW_SIZE, MIB_IPSTATS_SIZE,
+    MIB_TCPROW_SIZE, MIB_TCPSTATS_SIZE, MIB_UDPROW_SIZE, MIB_UDPSTATS_SIZE,
 };
 use crate::kernel32::memory::{inaccessible, HeapAlloc, HeapFree, HeapReAlloc};
 use crate::types::err::{
@@ -274,33 +274,27 @@ unsafe fn allocate_arp_ent_entries(
     ERROR_SUCCESS
 }
 
-unsafe fn collect_arp_entity_indices() -> Result<Vec<u32>, u32> {
+fn collect_arp_entity_indices_from(ifaces: &[HostInterface]) -> Vec<u32> {
+    // Reconciled with wsock32!WsControl ENTITY_LIST_ID and proxy655::is_at_interface:
+    // list eligible non-loopback IPv4 interfaces only (never loopback, even when
+    // loopback has guest ARP entries), deduplicated by full LUID and index.
+    let mut seen_luids = BTreeSet::new();
+    let mut seen_indices = BTreeSet::new();
+    let mut indices = Vec::new();
+    for iface in ifaces {
+        if proxy655::is_at_interface(iface)
+            && seen_luids.insert(iface.luid())
+            && seen_indices.insert(iface.index)
+        {
+            indices.push(iface.index);
+        }
+    }
+    indices
+}
+
+fn collect_arp_entity_indices() -> Result<Vec<u32>, u32> {
     let ifaces = try_enumerate_host_interfaces()?;
-    let mut indices = BTreeSet::new();
-    for iface in &ifaces {
-        if !iface.is_loopback() && !iface.ipv4.is_empty() {
-            indices.insert(iface.index);
-        }
-    }
-    if let Ok(snap) = query_table_snapshot(FALSE, |b, s, o| GetIpNetTable(b, s, o)) {
-        if snap.len() >= 4 {
-            let count = u32::from_le_bytes([snap[0], snap[1], snap[2], snap[3]]) as usize;
-            let max_in_snap = (snap.len() - 4) / MIB_IPNETROW_SIZE;
-            for i in 0..count.min(max_in_snap) {
-                let off = 4 + i * MIB_IPNETROW_SIZE;
-                let idx = u32::from_le_bytes([
-                    snap[off],
-                    snap[off + 1],
-                    snap[off + 2],
-                    snap[off + 3],
-                ]);
-                if idx != 0 {
-                    indices.insert(idx);
-                }
-            }
-        }
-    }
-    Ok(indices.into_iter().collect())
+    Ok(collect_arp_entity_indices_from(&ifaces))
 }
 
 unsafe fn write_partial_ip_net_table(
@@ -1095,6 +1089,190 @@ mod tests {
 
             assert_eq!(VirtualFree(page, 0, MEM_RELEASE), TRUE);
             assert!(!GetProcessHeap().is_null());
+        }
+    }
+
+    #[test]
+    fn arp_entity_table_reconciles_with_at_eligibility_and_tdi_entity_list() {
+        use crate::misc::iphlpapi::{CreateIpNetEntry, DeleteIpNetEntry};
+        use crate::misc::nsi::interfaces::HostIpv4;
+        use crate::misc::nsi::{
+            IF_TYPE_ETHERNET_CSMACD, IF_TYPE_IEEE80211, IF_TYPE_SOFTWARE_LOOPBACK,
+        };
+        use crate::misc::wsock32::WsControl;
+
+        let make_iface = |index: u32, if_type: u32, ipv4: Vec<([u8; 4], [u8; 4], u8)>| {
+            HostInterface {
+                index,
+                if_type,
+                flags: if if_type == IF_TYPE_SOFTWARE_LOOPBACK {
+                    (libc::IFF_UP | libc::IFF_LOOPBACK) as u32
+                } else {
+                    libc::IFF_UP as u32
+                },
+                ipv4: ipv4
+                    .into_iter()
+                    .map(|(addr, mask, prefix_len)| HostIpv4 {
+                        addr,
+                        mask,
+                        prefix_len,
+                    })
+                    .collect(),
+                ..Default::default()
+            }
+        };
+
+        let synthetic = [
+            make_iface(
+                1,
+                IF_TYPE_SOFTWARE_LOOPBACK,
+                vec![([127, 0, 0, 1], [255, 0, 0, 0], 8)],
+            ),
+            make_iface(
+                0,
+                IF_TYPE_ETHERNET_CSMACD,
+                vec![([10, 0, 0, 1], [255, 255, 255, 0], 24)],
+            ),
+            make_iface(4, IF_TYPE_ETHERNET_CSMACD, Vec::new()),
+            make_iface(
+                7,
+                IF_TYPE_ETHERNET_CSMACD,
+                vec![([10, 1, 2, 5], [255, 255, 255, 0], 24)],
+            ),
+            make_iface(
+                7,
+                IF_TYPE_IEEE80211,
+                vec![([10, 1, 3, 5], [255, 255, 255, 0], 24)],
+            ),
+            make_iface(
+                12,
+                IF_TYPE_ETHERNET_CSMACD,
+                vec![([192, 0, 2, 9], [255, 255, 255, 0], 24)],
+            ),
+        ];
+        assert_ne!(synthetic[3].luid(), synthetic[4].luid());
+        assert_eq!(collect_arp_entity_indices_from(&synthetic), vec![7, 12]);
+
+        unsafe {
+            let heap = HeapCreate(0, 0, 0);
+            assert!(!heap.is_null());
+
+            let mut ents_ptr = null_mut();
+            let mut ents_cnt = 0u32;
+            assert_eq!(
+                AllocateAndGetArpEntTableFromStack(&mut ents_ptr, &mut ents_cnt, heap, 0, 0),
+                ERROR_SUCCESS
+            );
+            assert!(!ents_ptr.is_null());
+            let arp_ents: Vec<u32> = (0..ents_cnt as usize)
+                .map(|i| ents_ptr.add(i).read_unaligned())
+                .collect();
+            assert_eq!(HeapFree(heap, 0, ents_ptr.cast()), TRUE);
+
+            // Reconcile against WsControl ENTITY_LIST_ID, ENTITY_TYPE_ID, and AddrXlatInfo.
+            let list_req = [0u32, 0, 0x100, 0x100, 0];
+            let mut entities_buf = [0u32; 2048];
+            let mut entities_len = (entities_buf.len() * 4) as u32;
+            assert_eq!(
+                WsControl(
+                    6,
+                    0,
+                    list_req.as_ptr().cast(),
+                    &20,
+                    entities_buf.as_mut_ptr().cast(),
+                    &mut entities_len,
+                ),
+                ERROR_SUCCESS
+            );
+            assert_eq!(entities_len % 8, 0);
+            let tdi_at_ents: Vec<u32> = entities_buf[..(entities_len as usize / 4)]
+                .chunks_exact(2)
+                .filter_map(|pair| (pair[0] == 0x280).then_some(pair[1]))
+                .collect();
+            assert_eq!(arp_ents, tdi_at_ents);
+
+            for &inst in &arp_ents {
+                let type_req = [0x280u32, inst, 0x100, 0x100, 1];
+                let mut kind = 0u32;
+                let mut kind_len = 4u32;
+                assert_eq!(
+                    WsControl(
+                        6,
+                        0,
+                        type_req.as_ptr().cast(),
+                        &20,
+                        (&mut kind as *mut u32).cast(),
+                        &mut kind_len,
+                    ),
+                    ERROR_SUCCESS
+                );
+                assert_eq!((kind_len, kind), (4, 0x280));
+
+                let info_req = [0x280u32, inst, 0x200, 0x100, 1];
+                let mut info = [0u32; 2];
+                let mut info_len = 8u32;
+                assert_eq!(
+                    WsControl(
+                        6,
+                        0,
+                        info_req.as_ptr().cast(),
+                        &20,
+                        info.as_mut_ptr().cast(),
+                        &mut info_len,
+                    ),
+                    ERROR_SUCCESS
+                );
+                assert_eq!((info_len, info[1]), (8, inst));
+            }
+
+            // Loopback stays excluded even while it has a guest-local ARP entry.
+            let ifaces = try_enumerate_host_interfaces().expect("host interfaces");
+            if let Some(lo) = ifaces.iter().find(|i| i.is_loopback()) {
+                assert!(!arp_ents.contains(&lo.index));
+                let mut lo_row = [0u8; MIB_IPNETROW_SIZE];
+                lo_row[0..4].copy_from_slice(&lo.index.to_le_bytes());
+                lo_row[4..8].copy_from_slice(&6u32.to_le_bytes());
+                lo_row[8..14].copy_from_slice(&[0x02, 0x00, 0x00, 0x00, 0x75, 0xb1]);
+                lo_row[16..20].copy_from_slice(&[198, 51, 100, 177]);
+                lo_row[20..24].copy_from_slice(&4u32.to_le_bytes());
+
+                struct LoCleanup(Option<[u8; MIB_IPNETROW_SIZE]>);
+                impl Drop for LoCleanup {
+                    fn drop(&mut self) {
+                        if let Some(row) = self.0 {
+                            let _admin = crate::advapi32::test_admin_token();
+                            unsafe {
+                                let _ = DeleteIpNetEntry(row.as_ptr());
+                            }
+                        }
+                    }
+                }
+
+                let _admin = crate::advapi32::test_admin_token();
+                let mut cleanup = LoCleanup(None);
+                if CreateIpNetEntry(lo_row.as_ptr()) == ERROR_SUCCESS {
+                    cleanup.0 = Some(lo_row);
+                    let mut after_ptr = null_mut();
+                    let mut after_cnt = 0u32;
+                    assert_eq!(
+                        AllocateAndGetArpEntTableFromStack(
+                            &mut after_ptr,
+                            &mut after_cnt,
+                            heap,
+                            0,
+                            0,
+                        ),
+                        ERROR_SUCCESS
+                    );
+                    let after_ents: Vec<u32> = (0..after_cnt as usize)
+                        .map(|i| after_ptr.add(i).read_unaligned())
+                        .collect();
+                    assert_eq!(HeapFree(heap, 0, after_ptr.cast()), TRUE);
+                    assert!(!after_ents.contains(&lo.index));
+                }
+            }
+
+            assert_eq!(HeapDestroy(heap), TRUE);
         }
     }
 }

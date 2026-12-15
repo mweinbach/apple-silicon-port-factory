@@ -437,9 +437,14 @@ pub fn probe_pe_arch_bytes(data: &[u8]) -> PeArchProbe {
 
 /// Fast header-only PE architecture probe on a file on disk (reads at most 90 header bytes).
 pub fn probe_pe_arch_file(path: &std::path::Path) -> std::io::Result<PeArchProbe> {
+    probe_pe_arch_open(&mut std::fs::File::open(path)?)
+}
+
+/// Probe an already opened image without resolving its pathname again.
+/// Reads from the start of the file and advances the file position.
+pub fn probe_pe_arch_open(f: &mut std::fs::File) -> std::io::Result<PeArchProbe> {
     use std::io::{ErrorKind, Read, Seek, SeekFrom};
 
-    let mut f = std::fs::File::open(path)?;
     let meta = f.metadata()?;
     if !meta.is_file() {
         return Ok(PeArchProbe::NotPe);
@@ -449,6 +454,7 @@ pub fn probe_pe_arch_file(path: &std::path::Path) -> std::io::Result<PeArchProbe
         return Ok(PeArchProbe::NotPe);
     }
     let mut dos = [0u8; 64];
+    f.rewind()?;
     match f.read_exact(&mut dos) {
         Ok(()) => {}
         Err(e) if e.kind() == ErrorKind::UnexpectedEof => return Ok(PeArchProbe::NotPe),
@@ -1851,6 +1857,11 @@ mod tests {
             let p = dir.join(name);
             std::fs::write(&p, bytes).unwrap();
             assert_eq!(probe_pe_arch_file(&p).unwrap(), expected, "{name}");
+            let mut pinned = std::fs::File::open(&p).unwrap();
+            std::fs::remove_file(&p).unwrap();
+            std::fs::write(&p, b"replacement").unwrap();
+            assert_eq!(probe_pe_arch_open(&mut pinned).unwrap(), expected);
+            assert_eq!(probe_pe_arch_open(&mut pinned).unwrap(), expected);
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

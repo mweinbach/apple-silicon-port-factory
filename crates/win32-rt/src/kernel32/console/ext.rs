@@ -121,7 +121,10 @@ pub unsafe extern "win64" fn ShowConsoleCursor(handle: HANDLE, show: BOOL) -> i3
             } else {
                 screen.cursor_show_count = screen.cursor_show_count.saturating_sub(1);
             }
-            screen.cursor_show_count
+            let count = screen.cursor_show_count;
+            drop(screen);
+            super::bitmap282::notify_cursor_change(&buffer);
+            count
         }
         Err(e) => {
             teb::set_last_error(e);
@@ -361,6 +364,8 @@ pub unsafe extern "win64" fn RegisterConsoleVDM(
             if session.data.vdm.take().is_none() {
                 return fail(err::ERROR_INVALID_PARAMETER);
             }
+            drop(session);
+            eudc369::invalidate(None);
             TRUE
         }
         CONSOLE_REGISTER_VDM | CONSOLE_REGISTER_WOW => {
@@ -482,6 +487,8 @@ pub unsafe extern "win64" fn RegisterConsoleVDM(
                 }
             }
             session.data.vdm = Some(reg);
+            drop(session);
+            eudc369::invalidate(None);
             TRUE
         }
         _ => fail(err::ERROR_INVALID_PARAMETER),

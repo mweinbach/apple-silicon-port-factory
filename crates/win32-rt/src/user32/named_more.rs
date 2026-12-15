@@ -720,6 +720,7 @@ pub unsafe extern "win64" fn UpdatePerUserSystemParameters(_reserved: u32, enabl
     let saved = crate::teb::last_error();
     if enable != FALSE {
         apply_per_user_registry_parameters();
+        crate::misc::win32u::NtUserUpdatePerUserImmEnabling();
         // WM_SETTINGCHANGE carries a pointer and requires synchronous delivery.
         message::SendMessageTimeoutW(
             HWND_BROADCAST as HWND, WM_SETTINGCHANGE, 0, 0, 2 /* SMTO_ABORTIFHUNG */, 1000, null_mut(),

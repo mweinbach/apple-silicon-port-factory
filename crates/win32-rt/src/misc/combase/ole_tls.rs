@@ -9,14 +9,16 @@
 use super::{
     current_context_token, ole32, CALL_CANCEL_DEPTH, CALL_CONTEXT, CO_E_NOT_SUPPORTED, E_UNEXPECTED,
 };
+use crate::heap::ProcessView;
 use crate::misc::oleaut32::marshal::check;
 use crate::types::*;
-use std::cell::Cell;
+use std::cell::RefCell;
 use std::mem::{offset_of, size_of};
 use std::ptr::null_mut;
 
 pub(super) const RESERVED_FOR_OLE: usize = 0x1758;
 pub(super) const ERROR_OFFSET: usize = offset_of!(TlsData, error_info);
+pub(super) const CALL_CTRL_OFFSET: usize = offset_of!(TlsData, call_ctrl);
 const _: () = assert!(RESERVED_FOR_OLE + 8 <= crate::teb::TEB_SIZE);
 
 #[repr(C)]
@@ -34,48 +36,106 @@ struct TlsData {
     reserved1: u32,
     context: usize,
     call_state: usize,
-    reserved2: [u32; 46],
+    reserved2a: [u32; 22],
+    // Win11 22621 CAptCallCtrl* (TEB->ReservedForOle + 0xb0).
+    call_ctrl: usize,
+    reserved2b: [u32; 22],
     cancel_object: usize,
     state: usize,
     spies: [usize; 2],
     spies_lock: u32,
     cancel_count: u32,
     implicit_mta: usize,
+    reserved3: usize,
+    // Win11 22621 InternalCoRegisterSurrogatedObject (1b1e22).
+    surrogates: usize,
 }
 
 const _: () = {
-    assert!(size_of::<TlsData>() == 320);
+    assert!(offset_of!(TlsData, surrogates) == 0x148);
     assert!(offset_of!(TlsData, context) == 72);
+    assert!(CALL_CTRL_OFFSET == 0xb0);
     assert!(offset_of!(TlsData, spies) == 288);
     assert!(offset_of!(TlsData, cancel_count) == 308);
 };
 
-struct Owner(Cell<*mut TlsData>);
-
-impl Owner {
-    unsafe fn clear(&self) {
-        let p = self.0.replace(null_mut());
-        if !p.is_null() && crate::heap::size(p.cast()) == Some(size_of::<TlsData>()) {
-            crate::heap::free(p.cast());
-        }
-    }
-}
-
-impl Drop for Owner {
-    fn drop(&mut self) {
-        // A late host thread destructor must not adopt a new TEB or dispatch
-        // guest code. Normal guest teardown clears the slot before this.
-        unsafe { self.clear() }
-    }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CallCtrlSlot {
+    Uninstalled,
+    Inaccessible,
+    Value(usize),
 }
 
 thread_local! {
-    static DATA: Owner = const { Owner(Cell::new(null_mut())) };
+    // Guest code may inspect the mirror but cannot retire and recycle it.
+    static DATA: RefCell<Option<ProcessView>> = const { RefCell::new(None) };
+}
+
+fn address(data: &RefCell<Option<ProcessView>>) -> *mut TlsData {
+    data.borrow()
+        .as_ref()
+        .map_or(null_mut(), |view| view.as_ptr().cast())
+}
+
+pub(super) fn set_surrogates(head: usize) -> bool {
+    let mut written = false;
+    update(|p| unsafe {
+        let teb = crate::teb::current_raw();
+        if !teb.is_null() && crate::teb::field::<*mut TlsData>(teb, RESERVED_FOR_OLE) == p {
+            std::ptr::addr_of_mut!((*p).surrogates).write_unaligned(head);
+            written = true;
+        }
+    });
+    written
+}
+
+pub(super) fn read_call_ctrl() -> CallCtrlSlot {
+    DATA.try_with(|data| unsafe {
+        let p = address(data);
+        if p.is_null() {
+            return CallCtrlSlot::Uninstalled;
+        }
+        let teb = crate::teb::current_raw();
+        if teb.is_null() || crate::teb::field::<*mut TlsData>(teb, RESERVED_FOR_OLE) != p {
+            return CallCtrlSlot::Uninstalled;
+        }
+        if crate::heap::size(p.cast()) != Some(size_of::<TlsData>())
+            || check(p.cast(), size_of::<TlsData>(), false).is_err()
+        {
+            return CallCtrlSlot::Inaccessible;
+        }
+        CallCtrlSlot::Value(std::ptr::addr_of!((*p).call_ctrl).read_unaligned())
+    })
+    .unwrap_or(CallCtrlSlot::Uninstalled)
+}
+
+pub(super) fn set_call_ctrl(ctrl: usize) -> bool {
+    let mut written = false;
+    update(|p| unsafe {
+        let teb = crate::teb::current_raw();
+        if !teb.is_null() && crate::teb::field::<*mut TlsData>(teb, RESERVED_FOR_OLE) == p {
+            std::ptr::addr_of_mut!((*p).call_ctrl).write_unaligned(ctrl);
+            written = true;
+        }
+    });
+    written
+}
+
+pub(super) fn clear_call_ctrl(expected: usize) {
+    update(|p| unsafe {
+        let teb = crate::teb::current_raw();
+        if !teb.is_null() && crate::teb::field::<*mut TlsData>(teb, RESERVED_FOR_OLE) == p {
+            let slot = std::ptr::addr_of_mut!((*p).call_ctrl);
+            if expected == 0 || slot.read_unaligned() == expected {
+                slot.write_unaligned(0);
+            }
+        }
+    });
 }
 
 fn update(write: impl FnOnce(*mut TlsData)) {
     let _ = DATA.try_with(|data| unsafe {
-        let p = data.0.get();
+        let p = address(data);
         if !p.is_null()
             && crate::heap::size(p.cast()) == Some(size_of::<TlsData>())
             && check(p.cast(), size_of::<TlsData>(), true).is_ok()
@@ -98,6 +158,12 @@ pub(in crate::misc) fn refresh() {
         std::ptr::addr_of_mut!((*p).cancel_count).write_unaligned(CALL_CANCEL_DEPTH.get());
         let token = current_context_token().unwrap_or(0);
         std::ptr::addr_of_mut!((*p).context).write_unaligned(token);
+        if let Some(ctrl) = super::wait::current_call_ctrl_mirror() {
+            let slot = std::ptr::addr_of_mut!((*p).call_ctrl);
+            if slot.read_unaligned() == 0 {
+                slot.write_unaligned(ctrl);
+            }
+        }
     });
 }
 
@@ -114,23 +180,25 @@ pub unsafe extern "win64" fn InternalTlsAllocData(out: *mut *mut u8) -> HRESULT 
     }
     let teb = crate::teb::current();
     let installed = crate::teb::field::<*mut TlsData>(teb, RESERVED_FOR_OLE);
-    let own = DATA.with(|data| data.0.get());
+    let own = DATA.with(address);
     if !installed.is_null() && installed != own {
         log::warn!("InternalTlsAllocData refused an externally supplied ReservedForOle slot");
         return CO_E_NOT_SUPPORTED;
     }
     let block = if own.is_null() {
-        let p = crate::heap::alloc(size_of::<TlsData>(), true).cast::<TlsData>();
-        if p.is_null() {
+        let Some(view) = ProcessView::new(size_of::<TlsData>()) else {
             out.write_unaligned(null_mut());
             return E_OUTOFMEMORY;
-        }
+        };
+        let p = view.as_ptr().cast::<TlsData>();
         let head = std::ptr::addr_of_mut!((*p).spies);
         head.write_unaligned([head as usize; 2]);
-        DATA.with(|data| data.0.set(p));
+        DATA.with(|data| data.replace(Some(view)));
         p
     } else {
-        if crate::heap::size(own.cast()) != Some(size_of::<TlsData>()) {
+        if crate::heap::size(own.cast()) != Some(size_of::<TlsData>())
+            || check(own.cast(), size_of::<TlsData>(), true).is_err()
+        {
             return E_UNEXPECTED;
         }
         own
@@ -143,15 +211,19 @@ pub unsafe extern "win64" fn InternalTlsAllocData(out: *mut *mut u8) -> HRESULT 
 
 pub unsafe extern "win64" fn CleanupTlsOleState(address: *mut u8) {
     let _ = DATA.try_with(|data| {
-        let p = data.0.get();
-        if p.is_null() || (!address.is_null() && address != p.cast()) {
+        let p = self::address(data);
+        if !address.is_null() && (p.is_null() || address != p.cast()) {
             return;
         }
-        let teb = crate::teb::current_raw();
-        if !teb.is_null() && crate::teb::field::<*mut TlsData>(teb, RESERVED_FOR_OLE) == p {
-            crate::teb::set_field(teb, RESERVED_FOR_OLE, 0usize);
+        if !p.is_null() {
+            let teb = crate::teb::current_raw();
+            if !teb.is_null() && crate::teb::field::<*mut TlsData>(teb, RESERVED_FOR_OLE) == p {
+                crate::teb::set_field(teb, RESERVED_FOR_OLE, 0usize);
+            }
+            data.take();
+            super::surrogate500::clear();
         }
-        data.clear();
+        super::wait::cleanup_tls();
     });
 }
 
@@ -191,6 +263,36 @@ mod tests {
             CleanupTlsOleState(p);
             assert_eq!(crate::teb::field::<usize>(teb, RESERVED_FOR_OLE), 0);
             CleanupTlsOleState(null_mut());
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn call_ctrl_slot_mirrors_at_b0_and_clears_on_cleanup() {
+        std::thread::spawn(|| unsafe {
+            assert_eq!(CALL_CTRL_OFFSET, 0xb0);
+            assert_eq!(read_call_ctrl(), CallCtrlSlot::Uninstalled);
+            assert!(!set_call_ctrl(0x1234));
+
+            let mut tls = null_mut();
+            assert_eq!(InternalTlsAllocData(&mut tls), S_OK);
+            assert!(!tls.is_null());
+            assert_eq!(tls.add(0xb0).cast::<usize>().read_unaligned(), 0);
+            assert_eq!(read_call_ctrl(), CallCtrlSlot::Value(0));
+
+            assert!(set_call_ctrl(0x55aa));
+            assert_eq!(tls.add(0xb0).cast::<usize>().read_unaligned(), 0x55aa);
+            assert_eq!(read_call_ctrl(), CallCtrlSlot::Value(0x55aa));
+
+            // clear_call_ctrl with non-matching expected leaves the slot untouched.
+            clear_call_ctrl(0x9999);
+            assert_eq!(read_call_ctrl(), CallCtrlSlot::Value(0x55aa));
+            clear_call_ctrl(0x55aa);
+            assert_eq!(read_call_ctrl(), CallCtrlSlot::Value(0));
+
+            CleanupTlsOleState(tls);
+            assert_eq!(read_call_ctrl(), CallCtrlSlot::Uninstalled);
         })
         .join()
         .unwrap();

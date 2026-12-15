@@ -108,6 +108,7 @@ pub(in crate::misc) fn alias_disk(
         return WN_NOT_CONNECTED;
     };
     source.local_name = Some(key.clone());
+    source.lifetime = std::sync::Arc::new(());
     source.provider = provider.to_owned();
     source.use_count = 1;
     state.active.insert(key, source);

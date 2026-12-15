@@ -7,8 +7,16 @@
 //! `ISAXXMLReader`, `ISAXAttributes`, `IXMLHTTPRequest`, `IServerXMLHTTPRequest`/`2`)
 //! shared by `msxml.dll`, `msxml2.dll`, `msxml3.dll`, `msxml4.dll`, and `msxml6.dll`.
 
+mod budget;
 mod dom;
+mod handles661;
+mod rowset662;
 mod sax_http;
+
+pub(crate) use handles661::{
+    msxml3_get_dom_node_from_handle, msxml3_get_dom_node_handle,
+    msxml3_release_dom_node_handle, msxml3_set_dom_flags,
+};
 
 use crate::com::{
     com_add_ref, com_call_add_ref, com_call_qi, com_call_release, com_call_slot_raw, com_release,
@@ -19,17 +27,28 @@ use crate::misc::oleaut32::{SysAllocString, VariantClear, VariantInit};
 use crate::strings::{from_wide, to_wide_z};
 use crate::types::*;
 use dom::{
-    decode_xml_bytes, NodeId, ParseErrorInfo, XmlDocument, NODE_ATTRIBUTE, NODE_CDATA_SECTION,
-    NODE_COMMENT, NODE_DOCUMENT, NODE_DOCUMENT_FRAGMENT, NODE_DOCUMENT_TYPE, NODE_ELEMENT,
-    NODE_ENTITY_REFERENCE, NODE_PROCESSING_INSTRUCTION, NODE_TEXT,
+    decode_xml_bytes, DomMutateError, NodeId, ParseErrorInfo, XmlDocument, NODE_ATTRIBUTE,
+    NODE_CDATA_SECTION, NODE_COMMENT, NODE_DOCUMENT, NODE_DOCUMENT_FRAGMENT, NODE_DOCUMENT_TYPE,
+    NODE_ELEMENT, NODE_ENTITY_REFERENCE, NODE_PROCESSING_INSTRUCTION, NODE_TEXT,
+    XML_E_INVALIDATROOTLEVEL,
 };
 use sax_http::{create_sax_attributes, create_sax_reader, create_xml_http_request};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-pub static EXTRA_EXPORTS: &[crate::Export] = &[];
-pub static ORDINALS: &[(u16, &str)] = &[];
+pub static EXTRA_EXPORTS: &[crate::Export] = &[
+    crate::Export { name: "#6", ptr: crate::Ptr(msxml3_get_dom_node_from_handle as *const ()) },
+    crate::Export { name: "#7", ptr: crate::Ptr(msxml3_get_dom_node_handle as *const ()) },
+    crate::Export { name: "#8", ptr: crate::Ptr(budget::used as *const ()) },
+    crate::Export { name: "#9", ptr: crate::Ptr(msxml3_release_dom_node_handle as *const ()) },
+    crate::Export { name: "#10", ptr: crate::Ptr(msxml3_set_dom_flags as *const ()) },
+    crate::Export { name: "#11", ptr: crate::Ptr(set_document_rowset as *const ()) },
+    crate::Export { name: "#12", ptr: crate::Ptr(budget::set_limit as *const ()) },
+];
+pub static ORDINALS: &[(u16, &str)] = &[
+    (6, "#6"), (7, "#7"), (8, "#8"), (9, "#9"), (10, "#10"), (11, "#11"), (12, "#12"),
+];
 
 pub(crate) static ACTIVE_OBJECTS: AtomicU32 = AtomicU32::new(0);
 
@@ -277,43 +296,34 @@ type SharedDoc = Arc<Mutex<XmlDocument>>;
 
 struct DomNodeInner {
     doc: SharedDoc,
+    doc_epoch: u64,
     node_id: NodeId,
     kind: i32,
+    reg_addr: AtomicUsize,
+    reg_gen: u64,
 }
 
 impl Drop for DomNodeInner {
     fn drop(&mut self) {
+        let addr = self.reg_addr.load(Ordering::Acquire);
+        if addr != 0 {
+            handles661::unregister_live_dom(addr, self.reg_gen);
+        }
         ACTIVE_OBJECTS.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
-unsafe fn extract_node_inner(ptr: *mut c_void) -> Option<(SharedDoc, NodeId, i32)> {
-    if ptr.is_null() {
-        return None;
-    }
-    let vt = std::ptr::read_unaligned(ptr as *const *const usize);
-    if vt == dom_doc_vtbl()
-        || vt == dom_elem_vtbl()
-        || vt == dom_attr_vtbl()
-        || vt == dom_text_vtbl()
-        || vt == dom_pi_vtbl()
-        || vt == dom_doctype_vtbl()
-        || vt == dom_node_vtbl()
-    {
-        let obj = &*(ptr as *const ComObj<DomNodeInner>);
-        Some((Arc::clone(&obj.inner.doc), obj.inner.node_id, obj.inner.kind))
-    } else {
-        None
-    }
+fn extract_node_inner(ptr: *mut c_void) -> Option<(SharedDoc, u64, NodeId, i32)> {
+    let cap = handles661::capture_live_dom(ptr)?;
+    Some((cap.doc, cap.doc_epoch, cap.node_id, cap.kind))
 }
 
-fn create_node_wrapper(doc: SharedDoc, node_id: NodeId) -> *mut c_void {
-    let kind = doc
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(node_id)
-        .map(|n| n.kind)
-        .unwrap_or(NODE_ELEMENT);
+fn create_node_wrapper_for_snapshot(
+    doc: SharedDoc,
+    doc_epoch: u64,
+    node_id: NodeId,
+    kind: i32,
+) -> *mut c_void {
     let vtbl = match kind {
         NODE_DOCUMENT => dom_doc_vtbl(),
         NODE_ELEMENT => dom_elem_vtbl(),
@@ -323,17 +333,118 @@ fn create_node_wrapper(doc: SharedDoc, node_id: NodeId) -> *mut c_void {
         NODE_DOCUMENT_TYPE => dom_doctype_vtbl(),
         _ => dom_node_vtbl(),
     };
+    let reg_gen = handles661::next_wrapper_gen();
     ACTIVE_OBJECTS.fetch_add(1, Ordering::AcqRel);
-    ComObj::new(vtbl, DomNodeInner { doc, node_id, kind }) as *mut c_void
+    let raw = ComObj::new(
+        vtbl,
+        DomNodeInner {
+            doc: Arc::clone(&doc),
+            doc_epoch,
+            node_id,
+            kind,
+            reg_addr: AtomicUsize::new(0),
+            reg_gen,
+        },
+    );
+    let addr = raw as usize;
+    unsafe {
+        (*raw).inner.reg_addr.store(addr, Ordering::Release);
+    }
+    handles661::register_live_dom(addr, reg_gen, &doc, doc_epoch, node_id, kind);
+    raw as *mut c_void
+}
+
+fn create_node_wrapper(doc: SharedDoc, node_id: NodeId) -> *mut c_void {
+    let (kind, doc_epoch) = {
+        let d = doc.lock().unwrap_or_else(|e| e.into_inner());
+        let kind = d.get(node_id).map(|n| n.kind).unwrap_or(NODE_ELEMENT);
+        (kind, d.doc_epoch)
+    };
+    create_node_wrapper_for_snapshot(doc, doc_epoch, node_id, kind)
+}
+
+fn create_live_node_wrapper(
+    doc: SharedDoc,
+    doc_epoch: u64,
+    node_id: NodeId,
+) -> Option<*mut c_void> {
+    let (kind, epoch) = {
+        let d = doc.lock().unwrap_or_else(|e| e.into_inner());
+        let n = d.get_live(doc_epoch, node_id)?;
+        (n.kind, d.doc_epoch)
+    };
+    Some(create_node_wrapper_for_snapshot(doc, epoch, node_id, kind))
 }
 
 pub(crate) fn create_dom_document_from_xml(xml: &str) -> *mut c_void {
-    let mut doc = XmlDocument::new();
-    if !xml.is_empty() {
-        let _ = doc.load_xml(xml);
+    let Ok(mut doc) = XmlDocument::new() else {
+        return std::ptr::null_mut();
+    };
+    if !xml.is_empty() && doc.load_xml(xml).is_err() {
+        return std::ptr::null_mut();
     }
     let shared = Arc::new(Mutex::new(doc));
     create_node_wrapper(shared, 0)
+}
+
+// SP7 Document::SetExternalRowset (84250). Acquire and validate OLE DB before
+// allocating the replacement root, and drop rowsets outside locks. Reentrant
+// load/attach must not be overwritten on return.
+unsafe extern "win64" fn set_document_rowset(
+    document: *mut c_void,
+    rowset: *mut c_void,
+    bindings: *mut c_void,
+) -> HRESULT {
+    let Some(owner) = handles661::capture_live_dom(document) else {
+        return E_INVALIDARG;
+    };
+    if owner.kind != NODE_DOCUMENT || owner.node_id != 0 {
+        return E_INVALIDARG;
+    }
+    let epoch = crate::thread::defer_lock(&owner.doc).doc_epoch;
+    let Some(next) = epoch.checked_add(1) else { return E_FAIL };
+    let rowset = match rowset662::ExternalRowset::acquire(rowset, bindings) {
+        Ok(rowset) => rowset,
+        Err(hr) => return hr,
+    };
+    let stale = !owner.still_registered(document)
+        || crate::thread::defer_lock(&owner.doc).doc_epoch != epoch;
+    if stale {
+        drop(rowset);
+        return E_FAIL;
+    }
+    let Ok(mut fresh) = XmlDocument::new() else {
+        drop(rowset);
+        return E_OUTOFMEMORY;
+    };
+    let replaced = {
+        let mut d = crate::thread::defer_lock(&owner.doc);
+        if d.doc_epoch != epoch || !owner.still_registered(document) {
+            Err((fresh, rowset))
+        } else {
+            fresh.doc_epoch = next;
+            fresh.dom_flags = d.dom_flags;
+            fresh.async_mode = d.async_mode;
+            fresh.validate_on_parse = d.validate_on_parse;
+            fresh.resolve_externals = d.resolve_externals;
+            fresh.preserve_whitespace = d.preserve_whitespace;
+            fresh.properties = std::mem::take(&mut d.properties);
+            fresh.selection_namespaces = std::mem::take(&mut d.selection_namespaces);
+            fresh.rowset = Some(rowset);
+            Ok(std::mem::replace(&mut *d, fresh))
+        }
+    };
+    match replaced {
+        Ok(prior) => {
+            drop(prior);
+            S_OK
+        }
+        Err((fresh, rowset)) => {
+            drop(fresh);
+            drop(rowset);
+            E_FAIL
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -576,6 +687,7 @@ fn create_dom_impl() -> *mut c_void {
 
 struct NodeEnumInner {
     doc: SharedDoc,
+    doc_epoch: u64,
     nodes: Vec<NodeId>,
     pos: Mutex<usize>,
 }
@@ -612,17 +724,22 @@ unsafe extern "win64" fn nev_next(
         *p += take;
         slice
     };
-    for (i, nid) in ids.iter().enumerate() {
-        let dst = rgvar.add(i * 24);
+    let mut written = 0u32;
+    for nid in ids.iter() {
+        let Some(obj) = create_live_node_wrapper(Arc::clone(&inner.doc), inner.doc_epoch, *nid)
+        else {
+            break;
+        };
+        let dst = rgvar.add((written as usize) * 24);
         VariantInit(dst);
-        let obj = create_node_wrapper(Arc::clone(&inner.doc), *nid);
         std::ptr::write_unaligned(dst as *mut u16, VT_DISPATCH);
         std::ptr::write_unaligned(dst.add(8) as *mut *mut c_void, obj);
+        written += 1;
     }
     if !pfetched.is_null() {
-        std::ptr::write_unaligned(pfetched, ids.len() as u32);
+        std::ptr::write_unaligned(pfetched, written);
     }
-    if (ids.len() as u32) < celt {
+    if written < celt {
         S_FALSE
     } else {
         S_OK
@@ -671,6 +788,7 @@ unsafe extern "win64" fn nev_clone(
         node_enum_vtbl(),
         NodeEnumInner {
             doc: Arc::clone(&inner.doc),
+            doc_epoch: inner.doc_epoch,
             nodes: inner.nodes.clone(),
             pos: Mutex::new(pos),
         },
@@ -694,12 +812,13 @@ fn node_enum_vtbl() -> *const usize {
     })
 }
 
-fn create_node_enum(doc: SharedDoc, nodes: Vec<NodeId>) -> *mut c_void {
+fn create_node_enum(doc: SharedDoc, doc_epoch: u64, nodes: Vec<NodeId>) -> *mut c_void {
     ACTIVE_OBJECTS.fetch_add(1, Ordering::AcqRel);
     ComObj::new(
         node_enum_vtbl(),
         NodeEnumInner {
             doc,
+            doc_epoch,
             nodes,
             pos: Mutex::new(0),
         },
@@ -712,6 +831,7 @@ fn create_node_enum(doc: SharedDoc, nodes: Vec<NodeId>) -> *mut c_void {
 
 struct NodeListInner {
     doc: SharedDoc,
+    doc_epoch: u64,
     nodes: Vec<NodeId>,
     pos: Mutex<usize>,
 }
@@ -748,7 +868,13 @@ unsafe extern "win64" fn nl_item(
     if idx < 0 || (idx as usize) >= inner.nodes.len() {
         return S_FALSE;
     }
-    let obj = create_node_wrapper(Arc::clone(&inner.doc), inner.nodes[idx as usize]);
+    let Some(obj) = create_live_node_wrapper(
+        Arc::clone(&inner.doc),
+        inner.doc_epoch,
+        inner.nodes[idx as usize],
+    ) else {
+        return S_FALSE;
+    };
     std::ptr::write_unaligned(pp_node, obj);
     S_OK
 }
@@ -786,7 +912,10 @@ unsafe extern "win64" fn nl_next_node(
     let Some(id) = nid else {
         return S_FALSE;
     };
-    std::ptr::write_unaligned(pp_node, create_node_wrapper(Arc::clone(&inner.doc), id));
+    let Some(obj) = create_live_node_wrapper(Arc::clone(&inner.doc), inner.doc_epoch, id) else {
+        return S_FALSE;
+    };
+    std::ptr::write_unaligned(pp_node, obj);
     S_OK
 }
 
@@ -812,7 +941,7 @@ unsafe extern "win64" fn nl_new_enum(
     let inner = ComObj::inner(this);
     std::ptr::write_unaligned(
         pp_unk,
-        create_node_enum(Arc::clone(&inner.doc), inner.nodes.clone()),
+        create_node_enum(Arc::clone(&inner.doc), inner.doc_epoch, inner.nodes.clone()),
     );
     S_OK
 }
@@ -830,7 +959,10 @@ unsafe extern "win64" fn nl_peek_node(
     let Some(&id) = inner.nodes.get(pos) else {
         return S_FALSE;
     };
-    std::ptr::write_unaligned(pp_node, create_node_wrapper(Arc::clone(&inner.doc), id));
+    let Some(obj) = create_live_node_wrapper(Arc::clone(&inner.doc), inner.doc_epoch, id) else {
+        return S_FALSE;
+    };
+    std::ptr::write_unaligned(pp_node, obj);
     S_OK
 }
 
@@ -871,12 +1003,13 @@ fn node_list_vtbl() -> *const usize {
     })
 }
 
-fn create_node_list(doc: SharedDoc, nodes: Vec<NodeId>) -> *mut c_void {
+fn create_node_list(doc: SharedDoc, doc_epoch: u64, nodes: Vec<NodeId>) -> *mut c_void {
     ACTIVE_OBJECTS.fetch_add(1, Ordering::AcqRel);
     ComObj::new(
         node_list_vtbl(),
         NodeListInner {
             doc,
+            doc_epoch,
             nodes,
             pos: Mutex::new(0),
         },
@@ -889,6 +1022,7 @@ fn create_node_list(doc: SharedDoc, nodes: Vec<NodeId>) -> *mut c_void {
 
 struct NamedMapInner {
     doc: SharedDoc,
+    doc_epoch: u64,
     elem_id: NodeId,
     pos: Mutex<usize>,
 }
@@ -920,12 +1054,18 @@ unsafe extern "win64" fn nm_get_named_item(
     let inner = ComObj::inner(this);
     let aid = {
         let d = inner.doc.lock().unwrap_or_else(|e| e.into_inner());
+        if !d.is_live_node(inner.doc_epoch, inner.elem_id) {
+            return S_FALSE;
+        }
         d.get_attribute_node(inner.elem_id, &key)
     };
     let Some(id) = aid else {
         return S_FALSE;
     };
-    std::ptr::write_unaligned(pp_node, create_node_wrapper(Arc::clone(&inner.doc), id));
+    let Some(obj) = create_live_node_wrapper(Arc::clone(&inner.doc), inner.doc_epoch, id) else {
+        return S_FALSE;
+    };
+    std::ptr::write_unaligned(pp_node, obj);
     S_OK
 }
 
@@ -938,7 +1078,7 @@ unsafe extern "win64" fn nm_set_named_item(
     if this.is_null() || new_node.is_null() {
         return E_INVALIDARG;
     }
-    let Some((src_doc, aid, kind)) = extract_node_inner(new_node) else {
+    let Some((src_doc, src_epoch, aid, kind)) = extract_node_inner(new_node) else {
         return E_INVALIDARG;
     };
     if kind != NODE_ATTRIBUTE {
@@ -950,12 +1090,17 @@ unsafe extern "win64" fn nm_set_named_item(
     }
     {
         let mut d = inner.doc.lock().unwrap_or_else(|e| e.into_inner());
+        if !d.is_live_node(inner.doc_epoch, inner.elem_id) || !d.is_live_node(src_epoch, aid) {
+            return E_INVALIDARG;
+        }
         if d.set_attribute_node(inner.elem_id, aid).is_none() {
             return E_FAIL;
         }
     }
     if !pp_out.is_null() {
-        std::ptr::write_unaligned(pp_out, create_node_wrapper(Arc::clone(&inner.doc), aid));
+        if let Some(obj) = create_live_node_wrapper(Arc::clone(&inner.doc), inner.doc_epoch, aid) {
+            std::ptr::write_unaligned(pp_out, obj);
+        }
     }
     S_OK
 }
@@ -973,13 +1118,18 @@ unsafe extern "win64" fn nm_remove_named_item(
     let inner = ComObj::inner(this);
     let removed = {
         let mut d = inner.doc.lock().unwrap_or_else(|e| e.into_inner());
+        if !d.is_live_node(inner.doc_epoch, inner.elem_id) {
+            return S_FALSE;
+        }
         d.remove_attribute(inner.elem_id, &key)
     };
     let Some(id) = removed else {
         return S_FALSE;
     };
     if !pp_out.is_null() {
-        std::ptr::write_unaligned(pp_out, create_node_wrapper(Arc::clone(&inner.doc), id));
+        if let Some(obj) = create_live_node_wrapper(Arc::clone(&inner.doc), inner.doc_epoch, id) {
+            std::ptr::write_unaligned(pp_out, obj);
+        }
     }
     S_OK
 }
@@ -999,13 +1149,16 @@ unsafe extern "win64" fn nm_item(
     let inner = ComObj::inner(this);
     let aid = {
         let d = inner.doc.lock().unwrap_or_else(|e| e.into_inner());
-        d.get(inner.elem_id)
+        d.get_live(inner.doc_epoch, inner.elem_id)
             .and_then(|n| n.attrs.get(idx as usize).copied())
     };
     let Some(id) = aid else {
         return S_FALSE;
     };
-    std::ptr::write_unaligned(pp_out, create_node_wrapper(Arc::clone(&inner.doc), id));
+    let Some(obj) = create_live_node_wrapper(Arc::clone(&inner.doc), inner.doc_epoch, id) else {
+        return S_FALSE;
+    };
+    std::ptr::write_unaligned(pp_out, obj);
     S_OK
 }
 
@@ -1019,7 +1172,9 @@ unsafe extern "win64" fn nm_length(
     let inner = ComObj::inner(this);
     let len = {
         let d = inner.doc.lock().unwrap_or_else(|e| e.into_inner());
-        d.get(inner.elem_id).map(|n| n.attrs.len()).unwrap_or(0)
+        d.get_live(inner.doc_epoch, inner.elem_id)
+            .map(|n| n.attrs.len())
+            .unwrap_or(0)
     };
     std::ptr::write_unaligned(plen, len as i32);
     S_OK
@@ -1044,7 +1199,7 @@ unsafe extern "win64" fn nm_get_qualified_item(
     let inner = ComObj::inner(this);
     let aid = {
         let d = inner.doc.lock().unwrap_or_else(|e| e.into_inner());
-        d.get(inner.elem_id).and_then(|n| {
+        d.get_live(inner.doc_epoch, inner.elem_id).and_then(|n| {
             n.attrs.iter().copied().find(|&a| {
                 let an = &d.nodes[a];
                 an.base_name() == local && an.namespace_uri == uri
@@ -1054,7 +1209,10 @@ unsafe extern "win64" fn nm_get_qualified_item(
     let Some(id) = aid else {
         return S_FALSE;
     };
-    std::ptr::write_unaligned(pp_out, create_node_wrapper(Arc::clone(&inner.doc), id));
+    let Some(obj) = create_live_node_wrapper(Arc::clone(&inner.doc), inner.doc_epoch, id) else {
+        return S_FALSE;
+    };
+    std::ptr::write_unaligned(pp_out, obj);
     S_OK
 }
 
@@ -1077,7 +1235,7 @@ unsafe extern "win64" fn nm_remove_qualified_item(
     let inner = ComObj::inner(this);
     let removed = {
         let mut d = inner.doc.lock().unwrap_or_else(|e| e.into_inner());
-        let found = d.get(inner.elem_id).and_then(|n| {
+        let found = d.get_live(inner.doc_epoch, inner.elem_id).and_then(|n| {
             n.attrs.iter().copied().find(|&a| {
                 let an = &d.nodes[a];
                 an.base_name() == local && an.namespace_uri == uri
@@ -1093,7 +1251,9 @@ unsafe extern "win64" fn nm_remove_qualified_item(
         return S_FALSE;
     };
     if !pp_out.is_null() {
-        std::ptr::write_unaligned(pp_out, create_node_wrapper(Arc::clone(&inner.doc), id));
+        if let Some(obj) = create_live_node_wrapper(Arc::clone(&inner.doc), inner.doc_epoch, id) {
+            std::ptr::write_unaligned(pp_out, obj);
+        }
     }
     S_OK
 }
@@ -1111,7 +1271,7 @@ unsafe extern "win64" fn nm_next_node(
         let mut p = inner.pos.lock().unwrap_or_else(|e| e.into_inner());
         let d = inner.doc.lock().unwrap_or_else(|e| e.into_inner());
         let res = d
-            .get(inner.elem_id)
+            .get_live(inner.doc_epoch, inner.elem_id)
             .and_then(|n| n.attrs.get(*p).copied());
         if res.is_some() {
             *p += 1;
@@ -1121,7 +1281,10 @@ unsafe extern "win64" fn nm_next_node(
     let Some(id) = aid else {
         return S_FALSE;
     };
-    std::ptr::write_unaligned(pp_out, create_node_wrapper(Arc::clone(&inner.doc), id));
+    let Some(obj) = create_live_node_wrapper(Arc::clone(&inner.doc), inner.doc_epoch, id) else {
+        return S_FALSE;
+    };
+    std::ptr::write_unaligned(pp_out, obj);
     S_OK
 }
 
@@ -1147,11 +1310,14 @@ unsafe extern "win64" fn nm_new_enum(
     let inner = ComObj::inner(this);
     let attrs = {
         let d = inner.doc.lock().unwrap_or_else(|e| e.into_inner());
-        d.get(inner.elem_id)
+        d.get_live(inner.doc_epoch, inner.elem_id)
             .map(|n| n.attrs.clone())
             .unwrap_or_default()
     };
-    std::ptr::write_unaligned(pp_unk, create_node_enum(Arc::clone(&inner.doc), attrs));
+    std::ptr::write_unaligned(
+        pp_unk,
+        create_node_enum(Arc::clone(&inner.doc), inner.doc_epoch, attrs),
+    );
     S_OK
 }
 
@@ -1180,12 +1346,13 @@ fn named_map_vtbl() -> *const usize {
     })
 }
 
-fn create_named_map(doc: SharedDoc, elem_id: NodeId) -> *mut c_void {
+fn create_named_map(doc: SharedDoc, doc_epoch: u64, elem_id: NodeId) -> *mut c_void {
     ACTIVE_OBJECTS.fetch_add(1, Ordering::AcqRel);
     ComObj::new(
         named_map_vtbl(),
         NamedMapInner {
             doc,
+            doc_epoch,
             elem_id,
             pos: Mutex::new(0),
         },
@@ -1307,7 +1474,11 @@ unsafe extern "win64" fn node_get_name(
     let inner = ComObj::inner(this);
     let name = {
         let d = inner.doc.lock().unwrap_or_else(|e| e.into_inner());
-        d.get(inner.node_id).map(|n| n.name.clone()).unwrap_or_default()
+        let Some(n) = d.get_live(inner.doc_epoch, inner.node_id) else {
+            write_null_out(pout);
+            return E_FAIL;
+        };
+        n.name.clone()
     };
     std::ptr::write_unaligned(pout, alloc_bstr_str(&name));
     S_OK
@@ -1323,11 +1494,15 @@ unsafe extern "win64" fn node_get_value(
     let inner = ComObj::inner(this);
     let val = {
         let d = inner.doc.lock().unwrap_or_else(|e| e.into_inner());
-        d.get(inner.node_id).and_then(|n| match n.kind {
+        let Some(n) = d.get_live(inner.doc_epoch, inner.node_id) else {
+            write_variant_null(pvar);
+            return E_FAIL;
+        };
+        match n.kind {
             NODE_TEXT | NODE_CDATA_SECTION | NODE_ATTRIBUTE | NODE_COMMENT
             | NODE_PROCESSING_INSTRUCTION => Some(n.value.clone()),
             _ => None,
-        })
+        }
     };
     match val {
         Some(s) => write_variant_bstr(pvar, &s),
@@ -1348,7 +1523,7 @@ unsafe extern "win64" fn node_put_value(
     let inner = ComObj::inner(this);
     let s = variant_to_string(var).unwrap_or_default();
     let mut d = inner.doc.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(n) = d.get_mut(inner.node_id) else {
+    let Some(n) = d.get_live_mut(inner.doc_epoch, inner.node_id) else {
         return E_FAIL;
     };
     match n.kind {
@@ -1381,20 +1556,25 @@ unsafe extern "win64" fn node_get_parent(
         return E_INVALIDARG;
     }
     let inner = ComObj::inner(this);
-    let pid = {
+    let found = {
         let d = inner.doc.lock().unwrap_or_else(|e| e.into_inner());
-        d.get(inner.node_id).and_then(|n| {
-            if n.kind == NODE_ATTRIBUTE {
-                None
-            } else {
-                n.parent
-            }
-        })
+        d.get_live(inner.doc_epoch, inner.node_id)
+            .and_then(|n| {
+                if n.kind == NODE_ATTRIBUTE {
+                    None
+                } else {
+                    n.parent
+                }
+            })
+            .map(|p| (p, d.doc_epoch))
     };
-    let Some(p) = pid else {
+    let Some((p, epoch)) = found else {
         return S_FALSE;
     };
-    std::ptr::write_unaligned(pp_out, create_node_wrapper(Arc::clone(&inner.doc), p));
+    let Some(w) = create_live_node_wrapper(Arc::clone(&inner.doc), epoch, p) else {
+        return S_FALSE;
+    };
+    std::ptr::write_unaligned(pp_out, w);
     S_OK
 }
 
@@ -1407,13 +1587,17 @@ unsafe extern "win64" fn node_get_child_nodes(
         return E_INVALIDARG;
     }
     let inner = ComObj::inner(this);
-    let children = {
+    let (epoch, children) = {
         let d = inner.doc.lock().unwrap_or_else(|e| e.into_inner());
-        d.get(inner.node_id)
-            .map(|n| n.children.clone())
-            .unwrap_or_default()
+        let Some(n) = d.get_live(inner.doc_epoch, inner.node_id) else {
+            return E_FAIL;
+        };
+        (d.doc_epoch, n.children.clone())
     };
-    std::ptr::write_unaligned(pp_list, create_node_list(Arc::clone(&inner.doc), children));
+    std::ptr::write_unaligned(
+        pp_list,
+        create_node_list(Arc::clone(&inner.doc), epoch, children),
+    );
     S_OK
 }
 
@@ -1428,12 +1612,17 @@ unsafe extern "win64" fn node_get_first_child(
     let inner = ComObj::inner(this);
     let first = {
         let d = inner.doc.lock().unwrap_or_else(|e| e.into_inner());
-        d.get(inner.node_id).and_then(|n| n.children.first().copied())
+        d.get_live(inner.doc_epoch, inner.node_id)
+            .and_then(|n| n.children.first().copied())
+            .map(|id| (id, d.doc_epoch))
     };
-    let Some(id) = first else {
+    let Some((id, epoch)) = first else {
         return S_FALSE;
     };
-    std::ptr::write_unaligned(pp_out, create_node_wrapper(Arc::clone(&inner.doc), id));
+    let Some(w) = create_live_node_wrapper(Arc::clone(&inner.doc), epoch, id) else {
+        return S_FALSE;
+    };
+    std::ptr::write_unaligned(pp_out, w);
     S_OK
 }
 
@@ -1448,12 +1637,17 @@ unsafe extern "win64" fn node_get_last_child(
     let inner = ComObj::inner(this);
     let last = {
         let d = inner.doc.lock().unwrap_or_else(|e| e.into_inner());
-        d.get(inner.node_id).and_then(|n| n.children.last().copied())
+        d.get_live(inner.doc_epoch, inner.node_id)
+            .and_then(|n| n.children.last().copied())
+            .map(|id| (id, d.doc_epoch))
     };
-    let Some(id) = last else {
+    let Some((id, epoch)) = last else {
         return S_FALSE;
     };
-    std::ptr::write_unaligned(pp_out, create_node_wrapper(Arc::clone(&inner.doc), id));
+    let Some(w) = create_live_node_wrapper(Arc::clone(&inner.doc), epoch, id) else {
+        return S_FALSE;
+    };
+    std::ptr::write_unaligned(pp_out, w);
     S_OK
 }
 
@@ -1468,12 +1662,18 @@ unsafe extern "win64" fn node_get_prev_sibling(
     let inner = ComObj::inner(this);
     let prev = {
         let d = inner.doc.lock().unwrap_or_else(|e| e.into_inner());
-        d.sibling_prev(inner.node_id)
+        if !d.is_live_node(inner.doc_epoch, inner.node_id) {
+            return S_FALSE;
+        }
+        d.sibling_prev(inner.node_id).map(|id| (id, d.doc_epoch))
     };
-    let Some(id) = prev else {
+    let Some((id, epoch)) = prev else {
         return S_FALSE;
     };
-    std::ptr::write_unaligned(pp_out, create_node_wrapper(Arc::clone(&inner.doc), id));
+    let Some(w) = create_live_node_wrapper(Arc::clone(&inner.doc), epoch, id) else {
+        return S_FALSE;
+    };
+    std::ptr::write_unaligned(pp_out, w);
     S_OK
 }
 
@@ -1488,12 +1688,18 @@ unsafe extern "win64" fn node_get_next_sibling(
     let inner = ComObj::inner(this);
     let next = {
         let d = inner.doc.lock().unwrap_or_else(|e| e.into_inner());
-        d.sibling_next(inner.node_id)
+        if !d.is_live_node(inner.doc_epoch, inner.node_id) {
+            return S_FALSE;
+        }
+        d.sibling_next(inner.node_id).map(|id| (id, d.doc_epoch))
     };
-    let Some(id) = next else {
+    let Some((id, epoch)) = next else {
         return S_FALSE;
     };
-    std::ptr::write_unaligned(pp_out, create_node_wrapper(Arc::clone(&inner.doc), id));
+    let Some(w) = create_live_node_wrapper(Arc::clone(&inner.doc), epoch, id) else {
+        return S_FALSE;
+    };
+    std::ptr::write_unaligned(pp_out, w);
     S_OK
 }
 
@@ -1509,9 +1715,16 @@ unsafe extern "win64" fn node_get_attributes(
     if inner.kind != NODE_ELEMENT {
         return S_FALSE;
     }
+    let epoch = {
+        let d = inner.doc.lock().unwrap_or_else(|e| e.into_inner());
+        if !d.is_live_node(inner.doc_epoch, inner.node_id) {
+            return S_FALSE;
+        }
+        d.doc_epoch
+    };
     std::ptr::write_unaligned(
         pp_map,
-        create_named_map(Arc::clone(&inner.doc), inner.node_id),
+        create_named_map(Arc::clone(&inner.doc), epoch, inner.node_id),
     );
     S_OK
 }
@@ -1526,36 +1739,57 @@ unsafe extern "win64" fn node_insert_before(
     if this.is_null() || new_node.is_null() {
         return E_INVALIDARG;
     }
-    let Some((src_doc, child_id, _)) = extract_node_inner(new_node) else {
+    let Some((src_doc, src_epoch, child_id, _)) = extract_node_inner(new_node) else {
         return E_INVALIDARG;
     };
     let inner = ComObj::inner(this);
     if !Arc::ptr_eq(&inner.doc, &src_doc) {
         return E_INVALIDARG;
     }
-    let ref_id = if !ref_var.is_null() {
+    let ref_target = if !ref_var.is_null() {
         let vt = std::ptr::read_unaligned(ref_var as *const u16);
         if vt == VT_DISPATCH || vt == VT_UNKNOWN {
             let p = std::ptr::read_unaligned(ref_var.add(8) as *const *mut c_void);
-            extract_node_inner(p).map(|(_, id, _)| id)
+            if p.is_null() {
+                None
+            } else {
+                let Some((ref_doc, ref_epoch, ref_id, _)) = extract_node_inner(p) else {
+                    return E_INVALIDARG;
+                };
+                if !Arc::ptr_eq(&inner.doc, &ref_doc) {
+                    return E_INVALIDARG;
+                }
+                Some((ref_epoch, ref_id))
+            }
         } else {
             None
         }
     } else {
         None
     };
-    let ok = {
+    let epoch = {
         let mut d = inner.doc.lock().unwrap_or_else(|e| e.into_inner());
-        d.insert_before(inner.node_id, child_id, ref_id)
+        if !d.is_live_node(inner.doc_epoch, inner.node_id) || !d.is_live_node(src_epoch, child_id) {
+            return E_INVALIDARG;
+        }
+        let ref_id = if let Some((ref_epoch, rid)) = ref_target {
+            if !d.is_live_node(ref_epoch, rid) {
+                return E_INVALIDARG;
+            }
+            Some(rid)
+        } else {
+            None
+        };
+        match d.try_insert_before(inner.node_id, child_id, ref_id) {
+            Ok(()) => d.doc_epoch,
+            Err(DomMutateError::InvalidAtRootLevel) => return XML_E_INVALIDATROOTLEVEL,
+            Err(DomMutateError::Invalid) => return E_FAIL,
+        }
     };
-    if !ok {
-        return E_FAIL;
-    }
     if !pp_out.is_null() {
-        std::ptr::write_unaligned(
-            pp_out,
-            create_node_wrapper(Arc::clone(&inner.doc), child_id),
-        );
+        if let Some(w) = create_live_node_wrapper(Arc::clone(&inner.doc), epoch, child_id) {
+            std::ptr::write_unaligned(pp_out, w);
+        }
     }
     S_OK
 }
@@ -1570,25 +1804,34 @@ unsafe extern "win64" fn node_replace_child(
     if this.is_null() || new_node.is_null() || old_node.is_null() {
         return E_INVALIDARG;
     }
-    let Some((d1, new_id, _)) = extract_node_inner(new_node) else {
+    let Some((d1, e1, new_id, _)) = extract_node_inner(new_node) else {
         return E_INVALIDARG;
     };
-    let Some((d2, old_id, _)) = extract_node_inner(old_node) else {
+    let Some((d2, e2, old_id, _)) = extract_node_inner(old_node) else {
         return E_INVALIDARG;
     };
     let inner = ComObj::inner(this);
     if !Arc::ptr_eq(&inner.doc, &d1) || !Arc::ptr_eq(&inner.doc, &d2) {
         return E_INVALIDARG;
     }
-    let ok = {
+    let epoch = {
         let mut d = inner.doc.lock().unwrap_or_else(|e| e.into_inner());
-        d.replace_child(inner.node_id, new_id, old_id)
+        if !d.is_live_node(inner.doc_epoch, inner.node_id)
+            || !d.is_live_node(e1, new_id)
+            || !d.is_live_node(e2, old_id)
+        {
+            return E_INVALIDARG;
+        }
+        match d.try_replace_child(inner.node_id, new_id, old_id) {
+            Ok(()) => d.doc_epoch,
+            Err(DomMutateError::InvalidAtRootLevel) => return XML_E_INVALIDATROOTLEVEL,
+            Err(DomMutateError::Invalid) => return E_INVALIDARG,
+        }
     };
-    if !ok {
-        return E_INVALIDARG;
-    }
     if !pp_out.is_null() {
-        std::ptr::write_unaligned(pp_out, create_node_wrapper(Arc::clone(&inner.doc), old_id));
+        if let Some(w) = create_live_node_wrapper(Arc::clone(&inner.doc), epoch, old_id) {
+            std::ptr::write_unaligned(pp_out, w);
+        }
     }
     S_OK
 }
@@ -1602,22 +1845,27 @@ unsafe extern "win64" fn node_remove_child(
     if this.is_null() || child.is_null() {
         return E_INVALIDARG;
     }
-    let Some((src_doc, cid, _)) = extract_node_inner(child) else {
+    let Some((src_doc, src_epoch, cid, _)) = extract_node_inner(child) else {
         return E_INVALIDARG;
     };
     let inner = ComObj::inner(this);
     if !Arc::ptr_eq(&inner.doc, &src_doc) {
         return E_INVALIDARG;
     }
-    let ok = {
+    let (ok, epoch) = {
         let mut d = inner.doc.lock().unwrap_or_else(|e| e.into_inner());
-        d.remove_child(inner.node_id, cid)
+        if !d.is_live_node(inner.doc_epoch, inner.node_id) || !d.is_live_node(src_epoch, cid) {
+            return E_INVALIDARG;
+        }
+        (d.remove_child(inner.node_id, cid), d.doc_epoch)
     };
     if !ok {
         return E_INVALIDARG;
     }
     if !pp_old.is_null() {
-        std::ptr::write_unaligned(pp_old, create_node_wrapper(Arc::clone(&inner.doc), cid));
+        if let Some(w) = create_live_node_wrapper(Arc::clone(&inner.doc), epoch, cid) {
+            std::ptr::write_unaligned(pp_old, w);
+        }
     }
     S_OK
 }
@@ -1631,22 +1879,28 @@ unsafe extern "win64" fn node_append_child(
     if this.is_null() || new_node.is_null() {
         return E_INVALIDARG;
     }
-    let Some((src_doc, cid, _)) = extract_node_inner(new_node) else {
+    let Some((src_doc, src_epoch, cid, _)) = extract_node_inner(new_node) else {
         return E_INVALIDARG;
     };
     let inner = ComObj::inner(this);
     if !Arc::ptr_eq(&inner.doc, &src_doc) {
         return E_INVALIDARG;
     }
-    let ok = {
+    let epoch = {
         let mut d = inner.doc.lock().unwrap_or_else(|e| e.into_inner());
-        d.append_child(inner.node_id, cid)
+        if !d.is_live_node(inner.doc_epoch, inner.node_id) || !d.is_live_node(src_epoch, cid) {
+            return E_INVALIDARG;
+        }
+        match d.try_append_child(inner.node_id, cid) {
+            Ok(()) => d.doc_epoch,
+            Err(DomMutateError::InvalidAtRootLevel) => return XML_E_INVALIDATROOTLEVEL,
+            Err(DomMutateError::Invalid) => return E_FAIL,
+        }
     };
-    if !ok {
-        return E_FAIL;
-    }
     if !pp_out.is_null() {
-        std::ptr::write_unaligned(pp_out, create_node_wrapper(Arc::clone(&inner.doc), cid));
+        if let Some(w) = create_live_node_wrapper(Arc::clone(&inner.doc), epoch, cid) {
+            std::ptr::write_unaligned(pp_out, w);
+        }
     }
     S_OK
 }
@@ -1661,7 +1915,7 @@ unsafe extern "win64" fn node_has_child_nodes(
     let inner = ComObj::inner(this);
     let has = {
         let d = inner.doc.lock().unwrap_or_else(|e| e.into_inner());
-        d.get(inner.node_id)
+        d.get_live(inner.doc_epoch, inner.node_id)
             .is_some_and(|n| !n.children.is_empty())
     };
     std::ptr::write_unaligned(pbool, if has { VARIANT_TRUE } else { VARIANT_FALSE });
@@ -1694,14 +1948,22 @@ unsafe extern "win64" fn node_clone_node(
         return E_INVALIDARG;
     }
     let inner = ComObj::inner(this);
-    let copy_id = {
+    let copied = {
         let mut d = inner.doc.lock().unwrap_or_else(|e| e.into_inner());
+        if !d.is_live_node(inner.doc_epoch, inner.node_id) {
+            return E_FAIL;
+        }
         d.clone_node(inner.node_id, deep != 0)
+            .map(|id| (id, d.doc_epoch))
     };
-    let Some(id) = copy_id else {
+    let (id, epoch) = match copied {
+        Ok(pair) => pair,
+        Err(hr) => return hr,
+    };
+    let Some(w) = create_live_node_wrapper(Arc::clone(&inner.doc), epoch, id) else {
         return E_FAIL;
     };
-    std::ptr::write_unaligned(pp_out, create_node_wrapper(Arc::clone(&inner.doc), id));
+    std::ptr::write_unaligned(pp_out, w);
     S_OK
 }
 
@@ -1715,9 +1977,11 @@ unsafe extern "win64" fn node_get_type_string(
     let inner = ComObj::inner(this);
     let ts = {
         let d = inner.doc.lock().unwrap_or_else(|e| e.into_inner());
-        d.get(inner.node_id)
-            .map(|n| n.node_type_string())
-            .unwrap_or("invalid")
+        let Some(n) = d.get_live(inner.doc_epoch, inner.node_id) else {
+            write_null_out(pout);
+            return E_FAIL;
+        };
+        n.node_type_string()
     };
     std::ptr::write_unaligned(pout, alloc_bstr_str(ts));
     S_OK
@@ -1733,6 +1997,10 @@ unsafe extern "win64" fn node_get_text(
     let inner = ComObj::inner(this);
     let txt = {
         let d = inner.doc.lock().unwrap_or_else(|e| e.into_inner());
+        if !d.is_live_node(inner.doc_epoch, inner.node_id) {
+            write_null_out(pout);
+            return E_FAIL;
+        }
         d.text_content(inner.node_id)
     };
     std::ptr::write_unaligned(pout, alloc_bstr_str(&txt));
@@ -1754,9 +2022,12 @@ unsafe extern "win64" fn node_put_text(
     let inner = ComObj::inner(this);
     let ok = {
         let mut d = inner.doc.lock().unwrap_or_else(|e| e.into_inner());
+        if !d.is_live_node(inner.doc_epoch, inner.node_id) {
+            return E_FAIL;
+        }
         d.set_text_content(inner.node_id, &s)
     };
-    if ok { S_OK } else { E_FAIL }
+    ok.map_or_else(|hr| hr, |()| S_OK)
 }
 
 unsafe extern "win64" fn node_get_specified(
@@ -1788,6 +2059,10 @@ unsafe extern "win64" fn node_get_typed_value(
     let inner = ComObj::inner(this);
     let txt = {
         let d = inner.doc.lock().unwrap_or_else(|e| e.into_inner());
+        if !d.is_live_node(inner.doc_epoch, inner.node_id) {
+            write_variant_null(pvar);
+            return E_FAIL;
+        }
         d.text_content(inner.node_id)
     };
     write_variant_bstr(pvar, &txt)
@@ -1803,11 +2078,10 @@ unsafe extern "win64" fn node_put_typed_value(
     let s = variant_to_string(var).unwrap_or_default();
     let inner = ComObj::inner(this);
     let mut d = inner.doc.lock().unwrap_or_else(|e| e.into_inner());
-    if d.set_text_content(inner.node_id, &s) {
-        S_OK
-    } else {
-        E_FAIL
+    if !d.is_live_node(inner.doc_epoch, inner.node_id) {
+        return E_FAIL;
     }
+    d.set_text_content(inner.node_id, &s).map_or_else(|hr| hr, |()| S_OK)
 }
 
 unsafe extern "win64" fn node_get_data_type(
@@ -1835,6 +2109,10 @@ unsafe extern "win64" fn node_get_xml(
     let inner = ComObj::inner(this);
     let xml = {
         let d = inner.doc.lock().unwrap_or_else(|e| e.into_inner());
+        if !d.is_live_node(inner.doc_epoch, inner.node_id) {
+            write_null_out(pout);
+            return E_FAIL;
+        }
         d.serialize_node(inner.node_id)
     };
     std::ptr::write_unaligned(pout, alloc_bstr_str(&xml));
@@ -1865,11 +2143,18 @@ unsafe extern "win64" fn node_select_nodes(
     let inner = ComObj::inner(this);
     let result = {
         let d = inner.doc.lock().unwrap_or_else(|e| e.into_inner());
+        if !d.is_live_node(inner.doc_epoch, inner.node_id) {
+            return E_FAIL;
+        }
         d.select_nodes(inner.node_id, &query)
+            .map(|ids| (d.doc_epoch, ids))
     };
     match result {
-        Ok(ids) => {
-            std::ptr::write_unaligned(pp_list, create_node_list(Arc::clone(&inner.doc), ids));
+        Ok((epoch, ids)) => {
+            std::ptr::write_unaligned(
+                pp_list,
+                create_node_list(Arc::clone(&inner.doc), epoch, ids),
+            );
             S_OK
         }
         Err(_) => E_FAIL,
@@ -1889,11 +2174,18 @@ unsafe extern "win64" fn node_select_single_node(
     let inner = ComObj::inner(this);
     let result = {
         let d = inner.doc.lock().unwrap_or_else(|e| e.into_inner());
+        if !d.is_live_node(inner.doc_epoch, inner.node_id) {
+            return E_FAIL;
+        }
         d.select_single_node(inner.node_id, &query)
+            .map(|opt| opt.map(|id| (d.doc_epoch, id)))
     };
     match result {
-        Ok(Some(id)) => {
-            std::ptr::write_unaligned(pp_node, create_node_wrapper(Arc::clone(&inner.doc), id));
+        Ok(Some((epoch, id))) => {
+            let Some(w) = create_live_node_wrapper(Arc::clone(&inner.doc), epoch, id) else {
+                return S_FALSE;
+            };
+            std::ptr::write_unaligned(pp_node, w);
             S_OK
         }
         Ok(None) => S_FALSE,
@@ -1922,9 +2214,11 @@ unsafe extern "win64" fn node_get_namespace_uri(
     let inner = ComObj::inner(this);
     let uri = {
         let d = inner.doc.lock().unwrap_or_else(|e| e.into_inner());
-        d.get(inner.node_id)
-            .map(|n| n.namespace_uri.clone())
-            .unwrap_or_default()
+        let Some(n) = d.get_live(inner.doc_epoch, inner.node_id) else {
+            write_null_out(pout);
+            return E_FAIL;
+        };
+        n.namespace_uri.clone()
     };
     std::ptr::write_unaligned(pout, alloc_bstr_str(&uri));
     if uri.is_empty() { S_FALSE } else { S_OK }
@@ -1940,9 +2234,11 @@ unsafe extern "win64" fn node_get_prefix(
     let inner = ComObj::inner(this);
     let pfx = {
         let d = inner.doc.lock().unwrap_or_else(|e| e.into_inner());
-        d.get(inner.node_id)
-            .map(|n| n.prefix().to_string())
-            .unwrap_or_default()
+        let Some(n) = d.get_live(inner.doc_epoch, inner.node_id) else {
+            write_null_out(pout);
+            return E_FAIL;
+        };
+        n.prefix().to_string()
     };
     std::ptr::write_unaligned(pout, alloc_bstr_str(&pfx));
     if pfx.is_empty() { S_FALSE } else { S_OK }
@@ -1958,9 +2254,11 @@ unsafe extern "win64" fn node_get_base_name(
     let inner = ComObj::inner(this);
     let base = {
         let d = inner.doc.lock().unwrap_or_else(|e| e.into_inner());
-        d.get(inner.node_id)
-            .map(|n| n.base_name().to_string())
-            .unwrap_or_default()
+        let Some(n) = d.get_live(inner.doc_epoch, inner.node_id) else {
+            write_null_out(pout);
+            return E_FAIL;
+        };
+        n.base_name().to_string()
     };
     std::ptr::write_unaligned(pout, alloc_bstr_str(&base));
     if base.is_empty() { S_FALSE } else { S_OK }
@@ -2045,6 +2343,10 @@ unsafe extern "win64" fn elem_get_attribute(
     let inner = ComObj::inner(this);
     let val = {
         let d = inner.doc.lock().unwrap_or_else(|e| e.into_inner());
+        if !d.is_live_node(inner.doc_epoch, inner.node_id) {
+            write_variant_null(pvar);
+            return E_FAIL;
+        }
         d.get_attribute(inner.node_id, &key).map(|s| s.to_string())
     };
     match val {
@@ -2068,11 +2370,10 @@ unsafe extern "win64" fn elem_set_attribute(
     let val = variant_to_string(var).unwrap_or_default();
     let inner = ComObj::inner(this);
     let mut d = inner.doc.lock().unwrap_or_else(|e| e.into_inner());
-    if d.set_attribute(inner.node_id, &key, &val).is_some() {
-        S_OK
-    } else {
-        E_FAIL
+    if !d.is_live_node(inner.doc_epoch, inner.node_id) {
+        return E_FAIL;
     }
+    d.set_attribute(inner.node_id, &key, &val).map_or_else(|hr| hr, |_| S_OK)
 }
 
 unsafe extern "win64" fn elem_remove_attribute(
@@ -2085,6 +2386,9 @@ unsafe extern "win64" fn elem_remove_attribute(
     let key = from_wide(name);
     let inner = ComObj::inner(this);
     let mut d = inner.doc.lock().unwrap_or_else(|e| e.into_inner());
+    if !d.is_live_node(inner.doc_epoch, inner.node_id) {
+        return E_FAIL;
+    }
     let _ = d.remove_attribute(inner.node_id, &key);
     S_OK
 }
@@ -2100,14 +2404,21 @@ unsafe extern "win64" fn elem_get_attribute_node(
     }
     let key = from_wide(name);
     let inner = ComObj::inner(this);
-    let aid = {
+    let found = {
         let d = inner.doc.lock().unwrap_or_else(|e| e.into_inner());
+        if !d.is_live_node(inner.doc_epoch, inner.node_id) {
+            return E_FAIL;
+        }
         d.get_attribute_node(inner.node_id, &key)
+            .map(|id| (id, d.doc_epoch))
     };
-    let Some(id) = aid else {
+    let Some((id, epoch)) = found else {
         return S_FALSE;
     };
-    std::ptr::write_unaligned(pp_attr, create_node_wrapper(Arc::clone(&inner.doc), id));
+    let Some(w) = create_live_node_wrapper(Arc::clone(&inner.doc), epoch, id) else {
+        return S_FALSE;
+    };
+    std::ptr::write_unaligned(pp_attr, w);
     S_OK
 }
 
@@ -2120,7 +2431,7 @@ unsafe extern "win64" fn elem_set_attribute_node(
     if this.is_null() || attr.is_null() {
         return E_INVALIDARG;
     }
-    let Some((src_doc, aid, kind)) = extract_node_inner(attr) else {
+    let Some((src_doc, src_epoch, aid, kind)) = extract_node_inner(attr) else {
         return E_INVALIDARG;
     };
     if kind != NODE_ATTRIBUTE {
@@ -2130,16 +2441,21 @@ unsafe extern "win64" fn elem_set_attribute_node(
     if !Arc::ptr_eq(&inner.doc, &src_doc) {
         return E_INVALIDARG;
     }
-    let old = {
+    let (old, epoch) = {
         let mut d = inner.doc.lock().unwrap_or_else(|e| e.into_inner());
+        if !d.is_live_node(inner.doc_epoch, inner.node_id) || !d.is_live_node(src_epoch, aid) {
+            return E_INVALIDARG;
+        }
         match d.set_attribute_node(inner.node_id, aid) {
-            Some(prev) => prev,
+            Some(prev) => (prev, d.doc_epoch),
             None => return E_FAIL,
         }
     };
     if let Some(old_id) = old {
         if !pp_old.is_null() {
-            std::ptr::write_unaligned(pp_old, create_node_wrapper(Arc::clone(&inner.doc), old_id));
+            if let Some(w) = create_live_node_wrapper(Arc::clone(&inner.doc), epoch, old_id) {
+                std::ptr::write_unaligned(pp_old, w);
+            }
         }
     }
     S_OK
@@ -2154,29 +2470,35 @@ unsafe extern "win64" fn elem_remove_attribute_node(
     if this.is_null() || attr.is_null() {
         return E_INVALIDARG;
     }
-    let Some((src_doc, aid, _)) = extract_node_inner(attr) else {
+    let Some((src_doc, src_epoch, aid, _)) = extract_node_inner(attr) else {
         return E_INVALIDARG;
     };
     let inner = ComObj::inner(this);
     if !Arc::ptr_eq(&inner.doc, &src_doc) {
         return E_INVALIDARG;
     }
-    let ok = {
+    let (ok, epoch) = {
         let mut d = inner.doc.lock().unwrap_or_else(|e| e.into_inner());
+        if !d.is_live_node(inner.doc_epoch, inner.node_id) || !d.is_live_node(src_epoch, aid) {
+            return E_INVALIDARG;
+        }
         let before = d.nodes[inner.node_id].attrs.len();
         d.nodes[inner.node_id].attrs.retain(|&x| x != aid);
-        if d.nodes[inner.node_id].attrs.len() < before {
+        let removed = if d.nodes[inner.node_id].attrs.len() < before {
             d.nodes[aid].parent = None;
             true
         } else {
             false
-        }
+        };
+        (removed, d.doc_epoch)
     };
     if !ok {
         return E_INVALIDARG;
     }
     if !pp_old.is_null() {
-        std::ptr::write_unaligned(pp_old, create_node_wrapper(Arc::clone(&inner.doc), aid));
+        if let Some(w) = create_live_node_wrapper(Arc::clone(&inner.doc), epoch, aid) {
+            std::ptr::write_unaligned(pp_old, w);
+        }
     }
     S_OK
 }
@@ -2192,11 +2514,17 @@ unsafe extern "win64" fn elem_get_elements_by_tag_name(
     }
     let t = from_wide(tag);
     let inner = ComObj::inner(this);
-    let ids = {
+    let (epoch, ids) = {
         let d = inner.doc.lock().unwrap_or_else(|e| e.into_inner());
-        d.get_elements_by_tag_name(inner.node_id, &t)
+        if !d.is_live_node(inner.doc_epoch, inner.node_id) {
+            return E_FAIL;
+        }
+        (d.doc_epoch, d.get_elements_by_tag_name(inner.node_id, &t))
     };
-    std::ptr::write_unaligned(pp_list, create_node_list(Arc::clone(&inner.doc), ids));
+    std::ptr::write_unaligned(
+        pp_list,
+        create_node_list(Arc::clone(&inner.doc), epoch, ids),
+    );
     S_OK
 }
 
@@ -2206,6 +2534,9 @@ unsafe extern "win64" fn elem_normalize(this: *mut ComObj<DomNodeInner>) -> HRES
     }
     let inner = ComObj::inner(this);
     let mut d = inner.doc.lock().unwrap_or_else(|e| e.into_inner());
+    if !d.is_live_node(inner.doc_epoch, inner.node_id) {
+        return E_FAIL;
+    }
     d.normalize_element(inner.node_id);
     S_OK
 }
@@ -2272,9 +2603,16 @@ unsafe extern "win64" fn doctype_get_empty_map(
         return E_INVALIDARG;
     }
     let inner = ComObj::inner(this);
+    let epoch = {
+        let d = inner.doc.lock().unwrap_or_else(|e| e.into_inner());
+        if !d.is_live_node(inner.doc_epoch, inner.node_id) {
+            return E_FAIL;
+        }
+        d.doc_epoch
+    };
     std::ptr::write_unaligned(
         pp_map,
-        create_named_map(Arc::clone(&inner.doc), inner.node_id),
+        create_named_map(Arc::clone(&inner.doc), epoch, inner.node_id),
     );
     S_OK
 }
@@ -2306,9 +2644,10 @@ unsafe extern "win64" fn char_get_length(
     let inner = ComObj::inner(this);
     let len = {
         let d = inner.doc.lock().unwrap_or_else(|e| e.into_inner());
-        d.get(inner.node_id)
-            .map(|n| n.value.encode_utf16().count())
-            .unwrap_or(0)
+        let Some(n) = d.get_live(inner.doc_epoch, inner.node_id) else {
+            return E_FAIL;
+        };
+        n.value.encode_utf16().count()
     };
     std::ptr::write_unaligned(plen, len as i32);
     S_OK
@@ -2326,10 +2665,11 @@ unsafe extern "win64" fn char_substring(
     let inner = ComObj::inner(this);
     let sub: String = {
         let d = inner.doc.lock().unwrap_or_else(|e| e.into_inner());
-        let units: Vec<u16> = d
-            .get(inner.node_id)
-            .map(|n| n.value.encode_utf16().collect())
-            .unwrap_or_default();
+        let Some(n) = d.get_live(inner.doc_epoch, inner.node_id) else {
+            write_null_out(pout);
+            return E_FAIL;
+        };
+        let units: Vec<u16> = n.value.encode_utf16().collect();
         let start = (offset as usize).min(units.len());
         let end = start.saturating_add(count as usize).min(units.len());
         String::from_utf16_lossy(&units[start..end])
@@ -2351,9 +2691,10 @@ unsafe extern "win64" fn char_append(
     let extra = from_wide(data);
     let inner = ComObj::inner(this);
     let mut d = inner.doc.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(n) = d.get_mut(inner.node_id) {
-        n.value.push_str(&extra);
-    }
+    let Some(n) = d.get_live_mut(inner.doc_epoch, inner.node_id) else {
+        return E_FAIL;
+    };
+    n.value.push_str(&extra);
     S_OK
 }
 
@@ -2372,13 +2713,14 @@ unsafe extern "win64" fn char_insert(
     };
     let inner = ComObj::inner(this);
     let mut d = inner.doc.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(n) = d.get_mut(inner.node_id) {
-        let mut units: Vec<u16> = n.value.encode_utf16().collect();
-        let off = (offset as usize).min(units.len());
-        let ins_u: Vec<u16> = ins.encode_utf16().collect();
-        units.splice(off..off, ins_u);
-        n.value = String::from_utf16_lossy(&units);
-    }
+    let Some(n) = d.get_live_mut(inner.doc_epoch, inner.node_id) else {
+        return E_FAIL;
+    };
+    let mut units: Vec<u16> = n.value.encode_utf16().collect();
+    let off = (offset as usize).min(units.len());
+    let ins_u: Vec<u16> = ins.encode_utf16().collect();
+    units.splice(off..off, ins_u);
+    n.value = String::from_utf16_lossy(&units);
     S_OK
 }
 
@@ -2392,13 +2734,14 @@ unsafe extern "win64" fn char_delete(
     }
     let inner = ComObj::inner(this);
     let mut d = inner.doc.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(n) = d.get_mut(inner.node_id) {
-        let mut units: Vec<u16> = n.value.encode_utf16().collect();
-        let start = (offset as usize).min(units.len());
-        let end = start.saturating_add(count as usize).min(units.len());
-        units.drain(start..end);
-        n.value = String::from_utf16_lossy(&units);
-    }
+    let Some(n) = d.get_live_mut(inner.doc_epoch, inner.node_id) else {
+        return E_FAIL;
+    };
+    let mut units: Vec<u16> = n.value.encode_utf16().collect();
+    let start = (offset as usize).min(units.len());
+    let end = start.saturating_add(count as usize).min(units.len());
+    units.drain(start..end);
+    n.value = String::from_utf16_lossy(&units);
     S_OK
 }
 
@@ -2418,14 +2761,15 @@ unsafe extern "win64" fn char_replace(
     };
     let inner = ComObj::inner(this);
     let mut d = inner.doc.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(n) = d.get_mut(inner.node_id) {
-        let mut units: Vec<u16> = n.value.encode_utf16().collect();
-        let start = (offset as usize).min(units.len());
-        let end = start.saturating_add(count as usize).min(units.len());
-        let rep_u: Vec<u16> = rep.encode_utf16().collect();
-        units.splice(start..end, rep_u);
-        n.value = String::from_utf16_lossy(&units);
-    }
+    let Some(n) = d.get_live_mut(inner.doc_epoch, inner.node_id) else {
+        return E_FAIL;
+    };
+    let mut units: Vec<u16> = n.value.encode_utf16().collect();
+    let start = (offset as usize).min(units.len());
+    let end = start.saturating_add(count as usize).min(units.len());
+    let rep_u: Vec<u16> = rep.encode_utf16().collect();
+    units.splice(start..end, rep_u);
+    n.value = String::from_utf16_lossy(&units);
     S_OK
 }
 
@@ -2439,10 +2783,10 @@ unsafe extern "win64" fn text_split_text(
         return E_INVALIDARG;
     }
     let inner = ComObj::inner(this);
-    let new_id = {
+    let (new_id, epoch) = {
         let mut d = inner.doc.lock().unwrap_or_else(|e| e.into_inner());
         let (units, parent, kind, name) = {
-            let Some(n) = d.get(inner.node_id) else {
+            let Some(n) = d.get_live(inner.doc_epoch, inner.node_id) else {
                 return E_FAIL;
             };
             (
@@ -2457,15 +2801,21 @@ unsafe extern "win64" fn text_split_text(
         }
         let left = String::from_utf16_lossy(&units[..offset as usize]);
         let right = String::from_utf16_lossy(&units[offset as usize..]);
+        let nid = match d.alloc_node(kind, name, right, String::new()) {
+            Ok(id) => id,
+            Err(hr) => return hr,
+        };
         d.nodes[inner.node_id].value = left;
-        let nid = d.alloc_node(kind, name, right, String::new());
         if let Some(pid) = parent {
             let next_sib = d.sibling_next(inner.node_id);
             d.insert_before(pid, nid, next_sib);
         }
-        nid
+        (nid, d.doc_epoch)
     };
-    std::ptr::write_unaligned(pp_new, create_node_wrapper(Arc::clone(&inner.doc), new_id));
+    let Some(w) = create_live_node_wrapper(Arc::clone(&inner.doc), epoch, new_id) else {
+        return E_FAIL;
+    };
+    std::ptr::write_unaligned(pp_new, w);
     S_OK
 }
 
@@ -2508,11 +2858,12 @@ unsafe extern "win64" fn doc_get_doctype(
             .iter()
             .copied()
             .find(|&cid| d.nodes[cid].kind == NODE_DOCUMENT_TYPE)
+            .map(|id| (id, d.doc_epoch))
     };
-    let Some(id) = dt else {
+    let Some((id, epoch)) = dt else {
         return S_FALSE;
     };
-    std::ptr::write_unaligned(pp_out, create_node_wrapper(Arc::clone(&inner.doc), id));
+    pp_out.write_unaligned(create_node_wrapper_for_snapshot(inner.doc.clone(), epoch, id, NODE_DOCUMENT_TYPE));
     S_OK
 }
 
@@ -2539,12 +2890,12 @@ unsafe extern "win64" fn doc_get_doc_element(
     let inner = ComObj::inner(this);
     let el = {
         let d = inner.doc.lock().unwrap_or_else(|e| e.into_inner());
-        d.document_element()
+        d.document_element().map(|id| (id, d.doc_epoch))
     };
-    let Some(id) = el else {
+    let Some((id, epoch)) = el else {
         return S_FALSE;
     };
-    std::ptr::write_unaligned(pp_elem, create_node_wrapper(Arc::clone(&inner.doc), id));
+    pp_elem.write_unaligned(create_node_wrapper_for_snapshot(inner.doc.clone(), epoch, id, NODE_ELEMENT));
     S_OK
 }
 
@@ -2558,17 +2909,42 @@ unsafe extern "win64" fn doc_putref_doc_element(
     let inner = ComObj::inner(this);
     if elem.is_null() {
         let mut d = inner.doc.lock().unwrap_or_else(|e| e.into_inner());
-        d.set_document_element(None);
-        return S_OK;
+        return d.set_document_element(None).map_or_else(|_| E_FAIL, |()| S_OK);
     }
-    let Some((src_doc, eid, kind)) = extract_node_inner(elem) else {
+    let Some((src_doc, src_epoch, eid, kind)) = extract_node_inner(elem) else {
         return E_INVALIDARG;
     };
     if kind != NODE_ELEMENT || !Arc::ptr_eq(&inner.doc, &src_doc) {
         return E_INVALIDARG;
     }
     let mut d = inner.doc.lock().unwrap_or_else(|e| e.into_inner());
-    d.set_document_element(Some(eid));
+    if !d.is_live_node(src_epoch, eid) {
+        return E_INVALIDARG;
+    }
+    match d.set_document_element(Some(eid)) {
+        Ok(()) => S_OK,
+        Err(DomMutateError::InvalidAtRootLevel) => XML_E_INVALIDATROOTLEVEL,
+        Err(DomMutateError::Invalid) => E_FAIL,
+    }
+}
+
+unsafe fn new_dom_node(
+    inner: &DomNodeInner,
+    kind: i32,
+    name: String,
+    value: String,
+    uri: String,
+    output: *mut *mut c_void,
+) -> HRESULT {
+    let (id, epoch) = {
+        let mut d = crate::thread::defer_lock(&inner.doc);
+        match d.alloc_node(kind, name, value, uri) {
+            Ok(id) => (id, d.doc_epoch),
+            Err(hr) => return hr,
+        }
+    };
+    let node = create_node_wrapper_for_snapshot(inner.doc.clone(), epoch, id, kind);
+    output.write_unaligned(node);
     S_OK
 }
 
@@ -2586,12 +2962,7 @@ unsafe extern "win64" fn doc_create_element(
         return E_FAIL;
     }
     let inner = ComObj::inner(this);
-    let id = {
-        let mut d = inner.doc.lock().unwrap_or_else(|e| e.into_inner());
-        d.alloc_node(NODE_ELEMENT, name, String::new(), String::new())
-    };
-    std::ptr::write_unaligned(pp_elem, create_node_wrapper(Arc::clone(&inner.doc), id));
-    S_OK
+    new_dom_node(inner, NODE_ELEMENT, name, String::new(), String::new(), pp_elem)
 }
 
 unsafe extern "win64" fn doc_create_fragment(
@@ -2603,17 +2974,7 @@ unsafe extern "win64" fn doc_create_fragment(
         return E_INVALIDARG;
     }
     let inner = ComObj::inner(this);
-    let id = {
-        let mut d = inner.doc.lock().unwrap_or_else(|e| e.into_inner());
-        d.alloc_node(
-            NODE_DOCUMENT_FRAGMENT,
-            "#document-fragment".to_string(),
-            String::new(),
-            String::new(),
-        )
-    };
-    std::ptr::write_unaligned(pp_frag, create_node_wrapper(Arc::clone(&inner.doc), id));
-    S_OK
+    new_dom_node(inner, NODE_DOCUMENT_FRAGMENT, "#document-fragment".into(), String::new(), String::new(), pp_frag)
 }
 
 unsafe extern "win64" fn doc_create_text(
@@ -2627,12 +2988,7 @@ unsafe extern "win64" fn doc_create_text(
     }
     let s = if data.is_null() { String::new() } else { from_wide(data) };
     let inner = ComObj::inner(this);
-    let id = {
-        let mut d = inner.doc.lock().unwrap_or_else(|e| e.into_inner());
-        d.alloc_node(NODE_TEXT, "#text".to_string(), s, String::new())
-    };
-    std::ptr::write_unaligned(pp_text, create_node_wrapper(Arc::clone(&inner.doc), id));
-    S_OK
+    new_dom_node(inner, NODE_TEXT, "#text".into(), s, String::new(), pp_text)
 }
 
 unsafe extern "win64" fn doc_create_comment(
@@ -2646,12 +3002,7 @@ unsafe extern "win64" fn doc_create_comment(
     }
     let s = if data.is_null() { String::new() } else { from_wide(data) };
     let inner = ComObj::inner(this);
-    let id = {
-        let mut d = inner.doc.lock().unwrap_or_else(|e| e.into_inner());
-        d.alloc_node(NODE_COMMENT, "#comment".to_string(), s, String::new())
-    };
-    std::ptr::write_unaligned(pp_cm, create_node_wrapper(Arc::clone(&inner.doc), id));
-    S_OK
+    new_dom_node(inner, NODE_COMMENT, "#comment".into(), s, String::new(), pp_cm)
 }
 
 unsafe extern "win64" fn doc_create_cdata(
@@ -2665,17 +3016,7 @@ unsafe extern "win64" fn doc_create_cdata(
     }
     let s = if data.is_null() { String::new() } else { from_wide(data) };
     let inner = ComObj::inner(this);
-    let id = {
-        let mut d = inner.doc.lock().unwrap_or_else(|e| e.into_inner());
-        d.alloc_node(
-            NODE_CDATA_SECTION,
-            "#cdata-section".to_string(),
-            s,
-            String::new(),
-        )
-    };
-    std::ptr::write_unaligned(pp_cd, create_node_wrapper(Arc::clone(&inner.doc), id));
-    S_OK
+    new_dom_node(inner, NODE_CDATA_SECTION, "#cdata-section".into(), s, String::new(), pp_cd)
 }
 
 unsafe extern "win64" fn doc_create_pi(
@@ -2691,12 +3032,7 @@ unsafe extern "win64" fn doc_create_pi(
     let t = from_wide(target);
     let s = if data.is_null() { String::new() } else { from_wide(data) };
     let inner = ComObj::inner(this);
-    let id = {
-        let mut d = inner.doc.lock().unwrap_or_else(|e| e.into_inner());
-        d.alloc_node(NODE_PROCESSING_INSTRUCTION, t, s, String::new())
-    };
-    std::ptr::write_unaligned(pp_pi, create_node_wrapper(Arc::clone(&inner.doc), id));
-    S_OK
+    new_dom_node(inner, NODE_PROCESSING_INSTRUCTION, t, s, String::new(), pp_pi)
 }
 
 unsafe extern "win64" fn doc_create_attribute(
@@ -2710,12 +3046,7 @@ unsafe extern "win64" fn doc_create_attribute(
     }
     let n = from_wide(name);
     let inner = ComObj::inner(this);
-    let id = {
-        let mut d = inner.doc.lock().unwrap_or_else(|e| e.into_inner());
-        d.alloc_node(NODE_ATTRIBUTE, n, String::new(), String::new())
-    };
-    std::ptr::write_unaligned(pp_attr, create_node_wrapper(Arc::clone(&inner.doc), id));
-    S_OK
+    new_dom_node(inner, NODE_ATTRIBUTE, n, String::new(), String::new(), pp_attr)
 }
 
 unsafe extern "win64" fn doc_create_entity_ref(
@@ -2729,12 +3060,7 @@ unsafe extern "win64" fn doc_create_entity_ref(
     }
     let n = from_wide(name);
     let inner = ComObj::inner(this);
-    let id = {
-        let mut d = inner.doc.lock().unwrap_or_else(|e| e.into_inner());
-        d.alloc_node(NODE_ENTITY_REFERENCE, n, String::new(), String::new())
-    };
-    std::ptr::write_unaligned(pp_er, create_node_wrapper(Arc::clone(&inner.doc), id));
-    S_OK
+    new_dom_node(inner, NODE_ENTITY_REFERENCE, n, String::new(), String::new(), pp_er)
 }
 
 unsafe extern "win64" fn doc_create_node(
@@ -2784,12 +3110,7 @@ unsafe extern "win64" fn doc_create_node(
         from_wide(ns_uri)
     };
     let inner = ComObj::inner(this);
-    let id = {
-        let mut d = inner.doc.lock().unwrap_or_else(|e| e.into_inner());
-        d.alloc_node(kind, n, String::new(), uri)
-    };
-    std::ptr::write_unaligned(pp_node, create_node_wrapper(Arc::clone(&inner.doc), id));
-    S_OK
+    new_dom_node(inner, kind, n, String::new(), uri, pp_node)
 }
 
 unsafe extern "win64" fn doc_node_from_id(
@@ -2810,16 +3131,16 @@ unsafe extern "win64" fn doc_node_from_id(
                 && (d.get_attribute(n.id, "id") == Some(target.as_str())
                     || d.get_attribute(n.id, "xml:id") == Some(target.as_str()))
             {
-                Some(n.id)
+                Some((n.id, d.doc_epoch))
             } else {
                 None
             }
         })
     };
-    let Some(id) = found else {
+    let Some((id, epoch)) = found else {
         return S_FALSE;
     };
-    std::ptr::write_unaligned(pp_node, create_node_wrapper(Arc::clone(&inner.doc), id));
+    pp_node.write_unaligned(create_node_wrapper_for_snapshot(inner.doc.clone(), epoch, id, NODE_ELEMENT));
     S_OK
 }
 
@@ -2831,9 +3152,25 @@ unsafe extern "win64" fn doc_load(
     if this.is_null() || source_var.is_null() || pbool.is_null() {
         return E_INVALIDARG;
     }
-    std::ptr::write_unaligned(pbool, VARIANT_FALSE);
+    let Some(out) = crate::kernel32::guest::OutputBatch::capture([(
+        pbool as usize,
+        std::mem::size_of::<i16>(),
+    )]) else {
+        return E_POINTER;
+    };
+    if !out.publish([&VARIANT_FALSE.to_le_bytes()]) {
+        return E_POINTER;
+    }
+    let this_ptr = this as *mut c_void;
+    let Some(owner) = handles661::capture_live_dom(this_ptr) else {
+        return E_INVALIDARG;
+    };
+    if owner.kind != NODE_DOCUMENT || owner.node_id != 0 {
+        return E_INVALIDARG;
+    }
+    let doc = Arc::clone(&owner.doc);
+    let epoch = crate::thread::defer_lock(&doc).doc_epoch;
     let vt = std::ptr::read_unaligned(source_var as *const u16);
-    let inner = ComObj::inner(this);
 
     let (xml_opt, url_str) = if vt == VT_BSTR {
         let b = std::ptr::read_unaligned(source_var.add(8) as *const *const u16);
@@ -2852,12 +3189,16 @@ unsafe extern "win64" fn doc_load(
         let obj = std::ptr::read_unaligned(source_var.add(8) as *const *mut c_void);
         if obj.is_null() {
             (None, String::new())
-        } else if let Some((other_doc, nid, _)) = extract_node_inner(obj) {
+        } else if let Some((other_doc, other_epoch, nid, _)) = extract_node_inner(obj) {
             let xml = {
-                let d = other_doc.lock().unwrap_or_else(|e| e.into_inner());
-                d.serialize_node(nid)
+                let d = crate::thread::defer_lock(&other_doc);
+                if d.is_live_node(other_epoch, nid) {
+                    Some(d.serialize_node(nid))
+                } else {
+                    None
+                }
             };
-            (Some(xml), String::new())
+            (xml, String::new())
         } else {
             // Try IStream / ISequentialStream
             let mut strm: *mut c_void = std::ptr::null_mut();
@@ -2875,8 +3216,15 @@ unsafe extern "win64" fn doc_load(
         return E_INVALIDARG;
     };
 
+    if !out.publish([&VARIANT_FALSE.to_le_bytes()]) {
+        return E_POINTER;
+    }
+
     let Some(xml) = xml_opt else {
-        let mut d = inner.doc.lock().unwrap_or_else(|e| e.into_inner());
+        let mut d = crate::thread::defer_lock(&doc);
+        if d.doc_epoch != epoch || !owner.still_registered(this_ptr) {
+            return E_FAIL;
+        }
         d.parse_error = ParseErrorInfo {
             error_code: 0x800C_0006u32 as i32, // INET_E_OBJECT_NOT_FOUND
             url: url_str,
@@ -2890,11 +3238,22 @@ unsafe extern "win64" fn doc_load(
     };
 
     let ok = {
-        let mut d = inner.doc.lock().unwrap_or_else(|e| e.into_inner());
-        d.url = url_str;
-        d.load_xml(&xml)
+        let mut d = crate::thread::defer_lock(&doc);
+        if d.doc_epoch != epoch || !owner.still_registered(this_ptr) {
+            return E_FAIL;
+        }
+        match d.load_xml(&xml) {
+            Ok(ok) => {
+                d.url = url_str;
+                ok
+            }
+            Err(hr) => return hr,
+        }
     };
-    std::ptr::write_unaligned(pbool, if ok { VARIANT_TRUE } else { VARIANT_FALSE });
+    let val = if ok { VARIANT_TRUE } else { VARIANT_FALSE };
+    if !out.publish([&val.to_le_bytes()]) {
+        return E_POINTER;
+    }
     if ok { S_OK } else { S_FALSE }
 }
 
@@ -2992,7 +3351,10 @@ unsafe extern "win64" fn doc_load_xml(
     let inner = ComObj::inner(this);
     let ok = {
         let mut d = inner.doc.lock().unwrap_or_else(|e| e.into_inner());
-        d.load_xml(&xml)
+        match d.load_xml(&xml) {
+            Ok(ok) => ok,
+            Err(hr) => return hr,
+        }
     };
     std::ptr::write_unaligned(pbool, if ok { VARIANT_TRUE } else { VARIANT_FALSE });
     if ok { S_OK } else { S_FALSE }
@@ -3239,53 +3601,72 @@ unsafe extern "win64" fn doc_import_node(
     if this.is_null() || node.is_null() || pp_clone.is_null() {
         return E_INVALIDARG;
     }
-    let Some((src_doc, src_id, _)) = extract_node_inner(node) else {
+    let Some((src_doc, src_epoch, src_id, _)) = extract_node_inner(node) else {
         return E_INVALIDARG;
     };
     let inner = ComObj::inner(this);
     if Arc::ptr_eq(&inner.doc, &src_doc) {
-        let mut d = inner.doc.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(cid) = d.clone_node(src_id, deep != 0) else {
+        let (cid, epoch) = {
+            let mut d = inner.doc.lock().unwrap_or_else(|e| e.into_inner());
+            if !d.is_live_node(src_epoch, src_id) {
+                return E_INVALIDARG;
+            }
+            let cid = match d.clone_node(src_id, deep != 0) {
+                Ok(id) => id,
+                Err(hr) => return hr,
+            };
+            (cid, d.doc_epoch)
+        };
+        let Some(w) = create_live_node_wrapper(Arc::clone(&inner.doc), epoch, cid) else {
             return E_FAIL;
         };
-        drop(d);
-        std::ptr::write_unaligned(pp_clone, create_node_wrapper(Arc::clone(&inner.doc), cid));
+        std::ptr::write_unaligned(pp_clone, w);
         return S_OK;
     }
     // Cross-document import: serialize subtree from source doc and re-parse / clone
     let xml = {
         let sd = src_doc.lock().unwrap_or_else(|e| e.into_inner());
+        if !sd.is_live_node(src_epoch, src_id) {
+            return E_INVALIDARG;
+        }
         sd.serialize_node(src_id)
     };
-    let mut tmp = XmlDocument::new();
-    if tmp.load_xml(&xml) {
-        if let Some(root_el) = tmp.document_element() {
-            let mut dst = inner.doc.lock().unwrap_or_else(|e| e.into_inner());
-            let new_id = copy_across_docs(&tmp, root_el, &mut dst, deep != 0);
-            drop(dst);
-            std::ptr::write_unaligned(pp_clone, create_node_wrapper(Arc::clone(&inner.doc), new_id));
-            return S_OK;
-        }
+    let Ok(mut tmp) = XmlDocument::new() else { return E_OUTOFMEMORY };
+    if let Err(hr) = tmp.load_xml(&xml) {
+        return hr;
     }
-    E_FAIL
+    let Some(root_el) = tmp.document_element() else { return E_FAIL };
+    let mut dst = crate::thread::defer_lock(&inner.doc);
+    let checkpoint = dst.nodes.checkpoint();
+    let new_id = match copy_across_docs(&tmp, root_el, &mut dst, deep != 0) {
+        Ok(id) => id,
+        Err(hr) => {
+            dst.nodes.rollback(checkpoint);
+            return hr;
+        }
+    };
+    let epoch = dst.doc_epoch;
+    drop(dst);
+    pp_clone.write_unaligned(create_node_wrapper_for_snapshot(inner.doc.clone(), epoch, new_id, NODE_ELEMENT));
+    S_OK
 }
 
-fn copy_across_docs(src: &XmlDocument, sid: NodeId, dst: &mut XmlDocument, deep: bool) -> NodeId {
+fn copy_across_docs(src: &XmlDocument, sid: NodeId, dst: &mut XmlDocument, deep: bool) -> Result<NodeId, HRESULT> {
     let n = &src.nodes[sid];
-    let did = dst.alloc_node(n.kind, n.name.clone(), n.value.clone(), n.namespace_uri.clone());
+    let did = dst.alloc_node(n.kind, n.name.clone(), n.value.clone(), n.namespace_uri.clone())?;
     for &aid in &n.attrs {
         let a = &src.nodes[aid];
-        let da = dst.alloc_node(a.kind, a.name.clone(), a.value.clone(), a.namespace_uri.clone());
+        let da = dst.alloc_node(a.kind, a.name.clone(), a.value.clone(), a.namespace_uri.clone())?;
         dst.nodes[da].parent = Some(did);
         dst.nodes[did].attrs.push(da);
     }
     if deep {
         for &cid in &n.children {
-            let dc = copy_across_docs(src, cid, dst, true);
+            let dc = copy_across_docs(src, cid, dst, true)?;
             dst.append_child(did, dc);
         }
     }
-    did
+    Ok(did)
 }
 
 fn dom_doc_vtbl() -> *const usize {
@@ -3385,6 +3766,9 @@ unsafe extern "win64" fn cf_create_instance(
         MsxmlFactoryKind::SaxAttributes => create_sax_attributes(Vec::new()),
         MsxmlFactoryKind::XmlHttp => create_xml_http_request(),
     };
+    if obj.is_null() {
+        return E_OUTOFMEMORY;
+    }
     let hr = com_call_qi(obj, riid, ppv);
     com_call_release(obj);
     hr

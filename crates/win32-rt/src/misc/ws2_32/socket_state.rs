@@ -88,8 +88,169 @@ pub(super) struct Shared {
     pub(super) udp: udp::Policy,
     pub(super) incoming: Mutex<socket_options::Incoming>,
     pub(super) remote_window: OnceLock<Mutex<Option<tcp_stats::Window>>>,
+    igmp_groups: IgmpMemberships,
     listening: std::sync::atomic::AtomicBool,
     connected_at: Mutex<Option<Instant>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Membership {
+    interface: [u8; 4],
+    group: [u8; 4],
+}
+
+#[derive(Default)]
+struct IgmpMemberships(OnceLock<Mutex<Vec<Membership>>>);
+
+impl Drop for IgmpMemberships {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+struct GroupEntry {
+    count: usize,
+    joined: u64,
+}
+
+/// Process-wide IGMP group lifetimes for guest sockets.
+/// First-join ordering is tracked per interface (and for wildcard joins) so
+/// closing or dropping the earliest of multiple owners preserves bucket order
+/// until the last owner on that interface leaves.
+#[derive(Default)]
+struct IgmpTable {
+    next_seq: u64,
+    wildcard: HashMap<[u8; 4], GroupEntry>,
+    specific: HashMap<([u8; 4], [u8; 4]), GroupEntry>,
+}
+
+static IGMP_TABLE: LazyLock<Mutex<IgmpTable>> = LazyLock::new(|| Mutex::new(IgmpTable::default()));
+
+fn tracked_in_igmp_table(interface: [u8; 4], group: [u8; 4]) -> bool {
+    interface[0] != 127 && group != [224, 0, 0, 1]
+}
+
+impl IgmpTable {
+    fn alloc_seq(&mut self) -> u64 {
+        self.next_seq = self
+            .next_seq
+            .checked_add(1)
+            .expect("ws2_32: IGMP join sequence overflow");
+        self.next_seq
+    }
+
+    fn add(&mut self, interface: [u8; 4], group: [u8; 4]) {
+        if interface == [0; 4] {
+            if let Some(entry) = self.wildcard.get_mut(&group) {
+                entry.count += 1;
+            } else {
+                let joined = self.alloc_seq();
+                self.wildcard.insert(group, GroupEntry { count: 1, joined });
+            }
+            return;
+        }
+        if let Some(entry) = self.specific.get_mut(&(interface, group)) {
+            entry.count += 1;
+        } else {
+            // If a wildcard join already activated this group, inherit its
+            // first-join order on this interface so dropping the wildcard
+            // later preserves bucket order.
+            let joined = match self.wildcard.get(&group) {
+                Some(entry) => entry.joined,
+                None => self.alloc_seq(),
+            };
+            self.specific
+                .insert((interface, group), GroupEntry { count: 1, joined });
+        }
+    }
+
+    fn remove(&mut self, interface: [u8; 4], group: [u8; 4]) {
+        if interface == [0; 4] {
+            let remove_wildcard = match self.wildcard.get_mut(&group) {
+                Some(entry) if entry.count > 1 => {
+                    entry.count -= 1;
+                    false
+                }
+                Some(_) => true,
+                None => false,
+            };
+            if remove_wildcard {
+                self.wildcard.remove(&group);
+                self.specific
+                    .retain(|&(_, g), entry| !(g == group && entry.count == 0));
+            }
+            return;
+        }
+        let drop_entry = match self.specific.get_mut(&(interface, group)) {
+            Some(entry) if entry.count > 1 => {
+                entry.count -= 1;
+                false
+            }
+            Some(entry) => {
+                entry.count = 0;
+                // Keep a zero-count specific record while a wildcard owner
+                // still keeps this group continuously alive on `interface`.
+                !self.wildcard.contains_key(&group)
+            }
+            None => false,
+        };
+        if drop_entry {
+            self.specific.remove(&(interface, group));
+        }
+    }
+
+    fn collect(&self, interface: [u8; 4]) -> Vec<[u8; 4]> {
+        let mut groups = std::collections::BTreeMap::from([([224, 0, 0, 1], 0u64)]);
+        if interface[0] == 127 || interface == [0; 4] {
+            return groups.into_keys().collect();
+        }
+        for (&group, entry) in &self.wildcard {
+            groups
+                .entry(group)
+                .and_modify(|order| *order = (*order).min(entry.joined))
+                .or_insert(entry.joined);
+        }
+        for (&(iface, group), entry) in &self.specific {
+            if iface == interface {
+                groups
+                    .entry(group)
+                    .and_modify(|order| *order = (*order).min(entry.joined))
+                    .or_insert(entry.joined);
+            }
+        }
+        // GetIgmpList (66c3e): 32 buckets, new entries at the head.
+        let mut ordered: Vec<_> = groups.into_iter().collect();
+        ordered.sort_unstable_by_key(|(group, joined)| (group[3] & 31, std::cmp::Reverse(*joined)));
+        ordered.into_iter().map(|(group, _)| group).collect()
+    }
+}
+
+pub(super) fn collect_igmp_groups(interface: [u8; 4]) -> Vec<[u8; 4]> {
+    IGMP_TABLE.lock().unwrap().collect(interface)
+}
+
+impl IgmpMemberships {
+    fn has_any(&self) -> bool {
+        self.0
+            .get()
+            .is_some_and(|slot| !slot.lock().unwrap().is_empty())
+    }
+
+    fn release(&self) {
+        let Some(slot) = self.0.get() else {
+            return;
+        };
+        let mut groups = slot.lock().unwrap();
+        if groups.is_empty() {
+            return;
+        }
+        let mut table = IGMP_TABLE.lock().unwrap();
+        for m in groups.drain(..) {
+            if tracked_in_igmp_table(m.interface, m.group) {
+                table.remove(m.interface, m.group);
+            }
+        }
+    }
 }
 
 impl Shared {
@@ -100,9 +261,80 @@ impl Shared {
             udp: Default::default(),
             incoming: Default::default(),
             remote_window: Default::default(),
+            igmp_groups: Default::default(),
             connected_at: Mutex::new(Some(Instant::now())),
             listening: Default::default(),
         }
+    }
+
+    pub(super) fn record_igmp_add(&self, mreq: libc::ip_mreq) {
+        let group = mreq.imr_multiaddr.s_addr.to_ne_bytes();
+        if !Ipv4Addr::from(group).is_multicast() {
+            return;
+        }
+        let iface = mreq.imr_interface.s_addr.to_ne_bytes();
+        let mut groups = self
+            .igmp_groups
+            .0
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap();
+        if !groups.iter().any(|m| m.interface == iface && m.group == group) {
+            groups.push(Membership {
+                interface: iface,
+                group,
+            });
+            if tracked_in_igmp_table(iface, group) {
+                IGMP_TABLE.lock().unwrap().add(iface, group);
+            }
+        }
+    }
+
+    pub(super) fn record_igmp_drop(&self, mreq: libc::ip_mreq) {
+        let Some(slot) = self.igmp_groups.0.get() else {
+            return;
+        };
+        let group = mreq.imr_multiaddr.s_addr.to_ne_bytes();
+        let iface = mreq.imr_interface.s_addr.to_ne_bytes();
+        let mut groups = slot.lock().unwrap();
+        let pos = groups
+            .iter()
+            .position(|m| m.group == group && m.interface == iface)
+            .or_else(|| {
+                if iface == [0; 4] {
+                    groups.iter().position(|m| m.group == group)
+                } else if iface[0] == 127 {
+                    groups
+                        .iter()
+                        .position(|m| m.group == group && m.interface[0] == 127)
+                        .or_else(|| {
+                            groups
+                                .iter()
+                                .position(|m| m.group == group && m.interface == [0; 4])
+                        })
+                } else {
+                    groups
+                        .iter()
+                        .position(|m| m.group == group && m.interface == [0; 4])
+                }
+            });
+        if let Some(pos) = pos {
+            let removed = groups.remove(pos);
+            if tracked_in_igmp_table(removed.interface, removed.group) {
+                IGMP_TABLE
+                    .lock()
+                    .unwrap()
+                    .remove(removed.interface, removed.group);
+            }
+        }
+    }
+
+    pub(super) fn has_igmp_memberships(&self) -> bool {
+        self.igmp_groups.has_any()
+    }
+
+    pub(super) fn release_igmp_memberships(&self) {
+        self.igmp_groups.release();
     }
 
     fn elapsed(&self, kind: i32, now: Instant) -> u32 {
@@ -661,5 +893,49 @@ mod tests {
         assert_eq!(state.elapsed(libc::SOCK_STREAM, now), 3);
         assert_eq!(state.elapsed(libc::SOCK_DGRAM, now), u32::MAX);
         assert_eq!(Shared::default().elapsed(libc::SOCK_STREAM, now), u32::MAX);
+    }
+
+    #[test]
+    fn igmp_table_tracks_per_interface_lifetimes_and_prunes_wildcard_handoffs() {
+        let mut table = IgmpTable::default();
+        let any = [0, 0, 0, 0];
+        let if_a = [192, 0, 2, 10];
+        let if_b = [192, 0, 2, 11];
+        let lo = [127, 0, 0, 1];
+        let all = [224, 0, 0, 1];
+        let g1 = [239, 1, 2, 2];
+        let g2 = [239, 1, 2, 34]; // same bucket (2) as g1
+
+        // Earliest specific owner joins g1 on if_a, then g2 on if_a, then wildcard g1.
+        table.add(if_a, g1);
+        table.add(if_a, g2);
+        table.add(if_b, g2);
+        table.add(any, g1);
+        // Removing specific (if_a, g1) while wildcard is active retains if_a's original order.
+        table.remove(if_a, g1);
+        assert_eq!(table.collect(if_a), [all, g2, g1]);
+        assert_eq!(table.collect(if_b), [all, g1, g2]);
+        assert_eq!(table.collect(lo), [all]);
+        assert_eq!(table.collect(any), [all]);
+
+        // Re-acquiring specific (if_a, g1) before wildcard drops carries the original order forward.
+        table.add(if_a, g1);
+        table.remove(any, g1);
+        assert_eq!(table.collect(if_a), [all, g2, g1]);
+        assert_eq!(table.collect(if_b), [all, g2]);
+
+        // Dropping the last owner on if_a ends its lifetime; a fresh join moves to bucket head.
+        table.remove(if_a, g1);
+        assert_eq!(table.collect(if_a), [all, g2]);
+        table.add(if_a, g1);
+        assert_eq!(table.collect(if_a), [all, g1, g2]);
+
+        // Clean teardown leaves zero retained entries.
+        table.remove(if_a, g1);
+        table.remove(if_a, g2);
+        table.remove(if_b, g2);
+        assert!(table.wildcard.is_empty());
+        assert!(table.specific.is_empty());
+        assert_eq!(table.collect(if_a), [all]);
     }
 }

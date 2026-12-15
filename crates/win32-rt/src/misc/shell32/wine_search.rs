@@ -231,6 +231,58 @@ pub unsafe extern "win64" fn SHFindFiles(folder: *const u8, saved: *const u8) ->
 }
 
 const IID_MENU: Guid = guid("000214e4-0000-0000-c000-000000000046");
+
+// shell32 #91, Windows.Storage!SHFindComputer RVA 567e30. The legacy
+// PIDLs are ignored. The guest ShellSearchExt owns the command and UI.
+pub unsafe extern "win64" fn SHFindComputer(_folder: *const u8, _saved: *const u8) -> BOOL {
+    use crate::heap::ProcessView;
+    use crate::misc::{combase::interface::method, ole32::CoCreateInstance};
+    const SEARCH_EXT: Guid = guid("169a0691-8df9-11d1-a1c4-00c04fd75d13");
+    const PARAMETERS: &[u8] = b"{996E1EB1-B524-11d1-9120-00A0C98BA67D}\0";
+    const SIZE: usize = 56;
+    thread_local! { static DEPTH: Cell<u8> = const { Cell::new(0) }; }
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            DEPTH.set(DEPTH.get() - 1);
+        }
+    }
+    if DEPTH.get() >= 8 {
+        return FALSE;
+    }
+    DEPTH.set(DEPTH.get() + 1);
+    let _reset = Reset;
+    let Some(args) = ProcessView::new(40) else { return FALSE };
+    let Some(command) = ProcessView::new(SIZE + PARAMETERS.len()) else { return FALSE };
+    let clsid = args.as_ptr().cast::<u8>();
+    let iid = clsid.add(16);
+    let out = clsid.add(32).cast::<*mut c_void>();
+    clsid.cast::<Guid>().write_unaligned(SEARCH_EXT);
+    iid.cast::<Guid>().write_unaligned(IID_MENU);
+    if CoCreateInstance(clsid, null_mut(), 1, iid, out) < 0 || !readable(out, 1) {
+        return FALSE;
+    }
+    let menu = out.read_unaligned();
+    if method(menu, 2).is_err() {
+        return FALSE;
+    }
+    let result = if let Ok(invoke) = method(menu, 4) {
+        let info = command.as_ptr().cast::<u8>();
+        let params = info.add(SIZE);
+        // Zero-filled CMINVOKECOMMANDINFOA with MAKEINTRESOURCEA(0).
+        info.cast::<u32>().write_unaligned(SIZE as u32);
+        std::ptr::copy_nonoverlapping(PARAMETERS.as_ptr(), params, PARAMETERS.len());
+        info.add(24).cast::<*mut u8>().write_unaligned(params);
+        info.add(40).cast::<i32>().write_unaligned(1);
+        crate::call_guest8(invoke, menu as u64, info as u64, 0, 0, 0, 0, 0, 0) as HRESULT
+    } else {
+        E_NOINTERFACE
+    };
+    if let Ok(release) = method(menu, 2) {
+        crate::call_guest8(release, menu as u64, 0, 0, 0, 0, 0, 0, 0);
+    }
+    (result >= 0) as BOOL
+}
 struct Owner(usize);
 type Menu = ComObj<Owner>;
 
@@ -376,6 +428,12 @@ pub unsafe extern "win64" fn SHFind_InitMenuPopup(
 mod tests {
     use super::*;
     use crate::com::{com_call_release, com_call_slot_raw};
+    #[test]
+    fn computer_search_requires_a_guest_search_extension() {
+        unsafe {
+            assert_eq!(SHFindComputer(null(), null()), FALSE);
+        }
+    }
     #[test]
     fn search_menu_inserts_a_valid_context_command_and_preserves_collisions() {
         let _lock = crate::user32::TEST_SERIAL

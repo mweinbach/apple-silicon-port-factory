@@ -30,7 +30,7 @@
 //!   (`rcMonitor`), work area (`rcWork`), primary flags, or per-monitor DPI changes.
 //!
 //! # Documented limits & intentionally withheld `gdi32.dll` Wine 12 stubs
-//! - `#1000`..`#1003`, `#1005`..`#1010`, `#1013`, `#1014` (`Dwm*` HL-surface/compositor
+//! - `#1000`..`#1003`, `#1006`..`#1010`, `#1013`, `#1014` (`Dwm*` HL-surface/compositor
 //!   remoting exports) are pure delay-load jumps (or for `#1008`, an API-set presence
 //!   wrapper) with no implementation body or verifiable struct ABI in `gdi32.dll` and no
 //!   guest `HLSURF` kernel compositor object; `#1000` and `#1014` are also probed by

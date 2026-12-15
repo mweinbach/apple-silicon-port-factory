@@ -66,7 +66,8 @@ pub unsafe extern "win64" fn NtUserQueryWindow(hwnd: HWND, class: u32) -> HANDLE
     }
     // WINDOWINFOCLASS values are not the USERTHREADSTATECLASS selectors.
     let result = match class {
-        0 | 1 => pid as usize,
+        0 => pid as usize,
+        1 => libc::getpid() as usize,
         2 => tid as usize,
         3 | 4 => {
             gui_thread(tid).map_or(0, |info| if class == 3 { info.active } else { info.focus })

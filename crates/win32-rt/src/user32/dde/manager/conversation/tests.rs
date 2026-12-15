@@ -314,6 +314,46 @@ fn dde_async_pause_resume_abandon_advise_and_reconnect() {
 }
 
 #[test]
+fn dde_monitor_rechecks_subscriptions_on_owner_queue() {
+    with_guest(|va| unsafe {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let (ready, wait) = mpsc::sync_channel(1);
+        let (stop, done) = mpsc::sync_channel(1);
+        let worker = std::thread::spawn(move || {
+            let mut id = 0;
+            assert_eq!(DdeInitializeW(&mut id, va, APPCLASS_MONITOR | MF_ERRORS, 0), 0);
+            let q = message::current_queue();
+            let handle = store().instances[&id].server;
+            ready.send((q.tid, handle)).unwrap();
+            while let Err(mpsc::RecvTimeoutError::Timeout) =
+                done.recv_timeout(Duration::from_millis(2))
+            {
+                message::process_sent(&q);
+            }
+            assert_eq!(DdeUninitialize(id), TRUE);
+        });
+        let (tid, server) = wait.recv().unwrap();
+        let mut packet = [MF_ERRORS, (24 << 16) | 1, 24, DMLERR_BUSY, 42, 0, 123, 0];
+        let send = |p: &[u32; 8]| win32u::NtUserEvent(p.as_ptr().cast());
+        assert_eq!(send(&packet), 0);
+        let mut flags = 0;
+        assert_eq!(win32u::NtUserUpdateInstance(server as HANDLE, &mut flags, 0), 0);
+        assert_eq!(flags & MF_ERRORS, 0);
+        assert_eq!(send(&packet), 0);
+        packet[1] &= !1;
+        assert_eq!(send(&packet), DMLERR_INVALIDPARAMETER);
+        stop.send(()).unwrap();
+        worker.join().unwrap();
+        assert_eq!(win32u::NtUserUpdateInstance(server as HANDLE, &mut flags, MF_ERRORS), DMLERR_INVALIDPARAMETER);
+        let log = TRACE.lock().unwrap();
+        assert_eq!(log.len(), 1);
+        assert_eq!((log[0].kind, log[0].tid), (XTYP_MONITOR, tid));
+        assert_eq!(log[0].data, packet[2..].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>());
+    });
+}
+
+#[test]
 fn dde_cross_thread_callback_uses_owner_and_cancelled_work_drops_payload() {
     with_guest(|va| unsafe {
         use std::sync::mpsc;

@@ -221,6 +221,32 @@ pub unsafe extern "win64" fn Printers_UnregisterWindow(token: HANDLE, hwnd: HWND
     }
 }
 
+/// Shell32 #160 (Win10 x64 RVA 0x24ec30; Win11 forwards to Windows.Storage
+/// #504 at 0x596a10). Unlike ordinal 215, returns the provider's DWORD.
+pub unsafe extern "win64" fn SHNetConnectionDialog(
+    owner: HWND,
+    remote: LPCWSTR,
+    kind: DWORD,
+) -> DWORD {
+    let mut resource = mpr::NetResourceW {
+        dw_scope: 0,
+        dw_type: kind,
+        dw_display_type: 0,
+        dw_usage: 0,
+        lp_local_name: null_mut(),
+        lp_remote_name: remote.cast_mut(),
+        lp_comment: null_mut(),
+        lp_provider: null_mut(),
+    };
+    let mut info = [0u8; 32];
+    info[..4].copy_from_slice(&32u32.to_le_bytes());
+    info[8..16].copy_from_slice(&(owner as usize).to_le_bytes());
+    info[16..24].copy_from_slice(&(&raw mut resource as usize).to_le_bytes());
+    // CONNDLG_USE_MRU without a path, CONNDLG_RO_PATH otherwise.
+    info[24..28].copy_from_slice(&if remote.is_null() { 4u32 } else { 1u32 }.to_le_bytes());
+    mpr::WNetConnectionDialog1W(info.as_mut_ptr().cast())
+}
+
 pub(super) unsafe extern "win64" fn SHStartNetConnectionDialog(
     owner: HWND,
     remote: LPCSTR,
@@ -361,7 +387,7 @@ mod tests {
             assert_eq!(SHStartNetConnectionDialog(NULL, null(), 42), E_INVALIDARG);
             assert_eq!(
                 SHStartNetConnectionDialog(NULL, null(), 1),
-                hresult_from_win32(mpr::WN_CANCEL)
+                hresult_from_win32(1459)
             );
         }
     }

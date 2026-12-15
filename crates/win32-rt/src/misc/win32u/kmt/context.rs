@@ -268,6 +268,8 @@ pub(in crate::misc::win32u) struct Operand {
 
 pub(in crate::misc::win32u) enum Operation {
     Barrier,
+    // Occupies the FIFO until the submitting thread finishes its HWND paint.
+    PresentPending,
     Wait(Vec<Operand>),
     Signal(Vec<Operand>, bool),
     Event(Arc<Event>),
@@ -282,6 +284,7 @@ impl Operation {
     pub(super) fn ready(&self) -> bool {
         match self {
             Self::Event(_) | Self::Barrier => true,
+            Self::PresentPending => false,
             Self::Wait(list) => list.iter().all(|operand| {
                 let current = operand.object.value.load(Ordering::Acquire);
                 match operand.object.kind {
@@ -304,6 +307,7 @@ impl Operation {
     pub(super) fn execute(&self) {
         match self {
             Self::Barrier => std::sync::atomic::fence(Ordering::SeqCst),
+            Self::PresentPending => unreachable!("pending presentations cannot be dequeued"),
             Self::Event(event) => event.set(),
             Self::Wait(list) => {
                 for operand in list {

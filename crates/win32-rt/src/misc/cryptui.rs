@@ -18,6 +18,21 @@ use std::ffi::c_void;
 pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 
 mod retail;
+mod ca270;
+mod ctl270;
+mod mgr290;
+mod factory598;
+mod notice603;
+pub(super) use notice603::show_warning;
+// @exports I_CryptUIProtectFailure
+pub use notice603::I_CryptUIProtectFailure;
+// @exports EnrollmentCOMObjectFactory_getInstance
+pub use factory598::EnrollmentCOMObjectFactory_getInstance;
+// @exports ACUIProviderInvokeUI CryptUIStartCertMgr
+pub use mgr290::{ACUIProviderInvokeUI, CryptUIStartCertMgr};
+pub use ca270::CryptUIDlgSelectCA;
+pub use ctl270::CryptUIWizBuildCTL;
+// @exports CryptUIDlgSelectCA CryptUIWizBuildCTL
 mod dlg132;
 pub use dlg132::*;
 // @exports CryptUIDlgViewCRLA CryptUIDlgViewCRLW CryptUIDlgViewCTLA CryptUIDlgViewCTLW
@@ -27,8 +42,10 @@ pub use retail::*;
 // @exports CryptUIFreeViewSignaturesPagesA CryptUIFreeViewSignaturesPagesW CryptUIGetCertificatePropertiesPagesA
 // @exports CryptUIGetCertificatePropertiesPagesW CryptUIGetViewSignaturesPagesA CryptUIGetViewSignaturesPagesW
 pub static ORDINALS: &[(u16, &str)] = &[
+    (1, "ACUIProviderInvokeUI"),
     (2, "CryptUIDlgCertMgr"),
     (3, "CryptUIDlgFreeCAContext"),
+    (4, "CryptUIDlgSelectCA"),
     (5, "CryptUIDlgSelectCertificateA"),
     (6, "CryptUIDlgSelectCertificateFromStore"),
     (7, "CryptUIDlgSelectCertificateW"),
@@ -53,12 +70,17 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (26, "CryptUIGetCertificatePropertiesPagesW"),
     (27, "CryptUIGetViewSignaturesPagesA"),
     (28, "CryptUIGetViewSignaturesPagesW"),
+    (29, "CryptUIStartCertMgr"),
+    (30, "CryptUIWizBuildCTL"),
     (33, "CryptUIWizDigitalSign"),
     (34, "CryptUIWizExport"),
     (36, "CryptUIWizFreeDigitalSignContext"),
     (37, "CryptUIWizImport"),
     (40, "DllRegisterServer"),
     (41, "DllUnregisterServer"),
+    (42, "EnrollmentCOMObjectFactory_getInstance"),
+    (44, "I_CryptUIProtectFailure"),
+    (48, "WizardFree"),
 ];
 
 // ---------------------------------------------------------------------------
@@ -1030,9 +1052,34 @@ pub unsafe extern "win64" fn DllUnregisterServer() -> HRESULT {
     S_OK
 }
 
+/// Win7 SP1 AMD64 cryptui!WizardFree (RVA 0x28884) forwards non-null
+/// allocations directly to LocalFree, including movable local handles.
+pub unsafe extern "win64" fn WizardFree(block: crate::types::HANDLE) {
+    if !block.is_null() {
+        crate::kernel32::memory::LocalFree(block);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wizard_free_respects_local_allocation_ownership() {
+        use crate::kernel32::memory::{LocalAlloc, LocalSize};
+        unsafe {
+            crate::teb::set_last_error(604);
+            WizardFree(std::ptr::null_mut());
+            assert_eq!(crate::teb::last_error(), 604);
+            for flags in [0x40, 0x42] {
+                let block = LocalAlloc(flags, 67);
+                assert!(!block.is_null());
+                assert!(LocalSize(block) >= 67);
+                WizardFree(block);
+                assert_eq!(LocalSize(block), 0);
+            }
+        }
+    }
 
     const TEST_CERT: &[u8] = &[
         0x30, 0x81, 0xcf, 0x02, 0x01, 0x01, 0x30, 0x02, 0x06, 0x00, 0x30, 0x15, 0x31, 0x13, 0x30,

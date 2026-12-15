@@ -573,6 +573,9 @@ pub unsafe extern "win64" fn NtUserSetImeOwnerWindow(ime_hwnd: HWND, focus_hwnd:
     let Some(ime_w) = window::get(ime_hwnd as usize) else {
         return fail_bool(err::ERROR_INVALID_WINDOW_HANDLE);
     };
+    if !super::imm463::require_imm() {
+        return FALSE;
+    }
     let is_ime = ime_w.class.name.eq_ignore_ascii_case("IME")
         || ime_hwnd == crate::misc::imm32::ImmGetDefaultIMEWnd(null_mut());
     if !is_ime {
@@ -704,7 +707,7 @@ pub unsafe extern "win64" fn NtUserModifyWindowTouchCapability(
 /// (`phnt/include/ntuser.h` `NtUserIsMouseInputEnabled`, Wine `user32.spec`
 /// #2520).
 pub unsafe extern "win64" fn NtUserIsMouseInputEnabled() -> BOOL {
-    (u32_misc::GetSystemMetrics(SM_MOUSEPRESENT) != 0) as BOOL
+    (u32_misc::GetSystemMetrics(SM_MOUSEPRESENT) != 0 && super::suppress293::is_mouse_input_enabled()) as BOOL
 }
 
 /// Installs a thread-local ANSI or Unicode hook (`phnt/include/ntuser.h`,

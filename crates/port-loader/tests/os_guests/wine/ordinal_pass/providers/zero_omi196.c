@@ -24,6 +24,9 @@
 #define HR_INVALIDARG ((HRESULT)0x80070057L)
 
 typedef HRESULT (WINAPI *fn_HrGetOmiProvidersFlags)(ULONG_PTR, DWORD *);
+typedef HRESULT (WINAPI *fn_ordinal8)(ULONG_PTR, ULONG_PTR, DWORD, ULONG_PTR *);
+typedef HRESULT (WINAPI *fn_wizard)(HWND, DWORD, const char **, DWORD, char *);
+typedef void (WINAPI *fn_filter)(DWORD);
 typedef HRESULT (WINAPI *fn_HrSetOmiProvidersFlagsInvalid)(ULONG_PTR);
 typedef HRESULT (WINAPI *fn_PRProviderInit)(
     HINSTANCE, void *, void *, void *, void *, ULONG, ULONG, ULONG *, void **);
@@ -48,6 +51,23 @@ static int g_reenter_arm = 0;
 static DWORD g_reenter_invalid_arg = 0;
 static char g_reenter_swap_path[MAX_PATH];
 static DWORD g_exe_provider_flags = 0x00778800u;
+static DWORD filter_flags;
+
+// These exports belong to the guest provider. Verify which profile it
+// selected, not just whether control reached a provider function.
+__declspec(dllexport) void WINAPI InstallFilterHook(DWORD flags) {
+    filter_flags = flags;
+}
+
+__declspec(dllexport) HRESULT WINAPI LaunchWizard(
+    HWND owner, DWORD flags, const char **services, DWORD capacity, char *out
+) {
+    if ((uintptr_t)owner != 0x123456789abcull || flags != filter_flags ||
+        !services || !services[0] || !out || capacity <= strlen(services[0]))
+        return HR_INVALIDARG;
+    memcpy(out, services[0], strlen(services[0]) + 1);
+    return HR_OK;
+}
 
 static void put_u16(BYTE *p, uint16_t v) {
     p[0] = (BYTE)(v & 0xFFu);
@@ -233,10 +253,16 @@ static void build_provider_dll(BYTE img[0x800], uint32_t initial_flags) {
     };
     memcpy(img + 0x280, code_pr_init, sizeof(code_pr_init));
 
+    // Unnamed export #8 computes *r9 = rcx ^ rdx ^ r8, then returns S_OK.
+    static const BYTE code_ordinal8[] = {
+        0x48, 0x31, 0xd1, 0x4c, 0x31, 0xc1, 0x49, 0x89, 0x09, 0x31, 0xc0, 0xc3
+    };
+    memcpy(img + 0x300, code_ordinal8, sizeof(code_ordinal8));
+
     // .rdata at raw 0x400 (RVA 0x2000): Export Directory (sorted ASCII names)
     size_t exp = 0x400;
-    put_u32(img + exp + 16, 1u);       // Base
-    put_u32(img + exp + 20, 3u);       // NumberOfFunctions
+    put_u32(img + exp + 16, 5u);       // Base
+    put_u32(img + exp + 20, 4u);       // NumberOfFunctions
     put_u32(img + exp + 24, 3u);       // NumberOfNames
     put_u32(img + exp + 28, 0x2030u);  // AddressOfFunctions
     put_u32(img + exp + 32, 0x2040u);  // AddressOfNames
@@ -245,6 +271,7 @@ static void build_provider_dll(BYTE img[0x800], uint32_t initial_flags) {
     put_u32(img + 0x430, 0x1020u);
     put_u32(img + 0x434, 0x1050u);
     put_u32(img + 0x438, 0x1080u);
+    put_u32(img + 0x43c, 0x1100u);
 
     put_u16(img + 0x450, 0u);
     put_u16(img + 0x452, 1u);
@@ -410,6 +437,9 @@ int main(void) {
     // 1. Verify exact name, decorated name, and ordinal wiring on both mapi32 and mapistub.
     struct { WORD ord; const char *name; } slots[] = {
         { 24,  "PRProviderInit" },
+        { 25,  "LAUNCHWIZARD" },
+        { 26,  "LaunchWizard@20" },
+        { 51,  "InstallFilterHook@4" },
         { 246, "HrGetOmiProvidersFlags" },
         { 247, "HrGetOmiProvidersFlags@8" },
         { 248, "HrSetOmiProvidersFlagsInvalid" },
@@ -446,6 +476,22 @@ int main(void) {
     g_nested_set_invalid = pSetStub4;
 
     clean_mail_registry();
+
+    fn_ordinal8 by_ord[2];
+    fn_wizard wizard[2];
+    fn_filter filter[2];
+    ULONG_PTR value = 0;
+    for (int i = 0; i < 2; ++i) {
+        HMODULE mod = i ? stub : mapi;
+        by_ord[i] = (fn_ordinal8)(void *)GetProcAddress(mod, MAKEINTRESOURCEA(8));
+        wizard[i] = (fn_wizard)(void *)GetProcAddress(mod, i ? "LaunchWizard@20" : "LAUNCHWIZARD");
+        filter[i] = (fn_filter)(void *)GetProcAddress(mod, "InstallFilterHook@4");
+        CHECK(by_ord[i] && wizard[i] && filter[i]);
+        CHECK(by_ord[i](0, 0, 0, &value) == HR_FAIL);
+        CHECK(wizard[i](NULL, 0, NULL, 0, NULL) == HR_FAIL);
+        filter[i](9);
+        CHECK(filter_flags == 0);
+    }
 
     // Allocate 2 * 0x4000 region with second page PAGE_NOACCESS for guard-page checks.
     BYTE *region = (BYTE *)VirtualAlloc(
@@ -494,6 +540,13 @@ int main(void) {
 
     // 3. Direct HKLM\Software\Clients\Mail DLLPathEx -> standalone prov_a.dll.
     CHECK(reg_set_str(HKEY_LOCAL_MACHINE, "Software\\Clients\\Mail", "DLLPathEx", REG_SZ, path_a));
+
+    for (int i = 0; i < 2; ++i) {
+        ULONG_PTR lhs = 0xabcdef123456ull + i, rhs = 0xab1234567890ull;
+        CHECK(by_ord[i](lhs, rhs, 0xf1234567u, &value) == HR_OK);
+        CHECK(value == (lhs ^ rhs ^ 0xf1234567u));
+        CHECK(wizard[i](NULL, 0, NULL, 0, NULL) == HR_FAIL);
+    }
 
     // Unaligned output pointer for HrGetOmiProvidersFlags.
     BYTE raw_flags[8];
@@ -621,6 +674,18 @@ int main(void) {
     // 9. Guest .exe-exported provider: live MAPI allocator round-trip + re-entrant Arc pin.
     CHECK(GetProcAddress(GetModuleHandleA(NULL), "PRProviderInit") != NULL);
     CHECK(reg_set_str(HKEY_LOCAL_MACHINE, "Software\\Clients\\Mail", "DLLPathEx", REG_SZ, exe_path));
+
+    for (int i = 0; i < 2; ++i) {
+        const char *services[] = {i ? "local-B" : "local-A", NULL};
+        char choice[32] = {0};
+        HWND owner = (HWND)(uintptr_t)0x123456789abcull;
+        DWORD flags = 0x11001122u + i;
+        filter[i](flags);
+        CHECK(filter_flags == flags);
+        CHECK(wizard[i](owner, flags, services, 1, choice) == HR_INVALIDARG && !choice[0]);
+        CHECK(wizard[i](owner, flags, services, sizeof(choice), choice) == HR_OK);
+        CHECK(!strcmp(choice, services[0]));
+    }
 
     void *alloc_prov = NULL;
     ULONG alloc_ver = 0;

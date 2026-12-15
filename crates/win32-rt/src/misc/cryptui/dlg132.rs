@@ -1539,10 +1539,7 @@ thread_local! {
 fn has_guest_driver(custom_pages: &[CustomPageSpec], sheet_callback: usize) -> bool {
     sheet_callback != 0
         || custom_pages.iter().any(CustomPageSpec::is_guest_driven)
-        || misc::has_hooks(misc::WH_CALLWNDPROC)
-        || misc::has_hooks(misc::WH_GETMESSAGE)
-        || misc::has_hooks(misc::WH_MSGFILTER)
-        || misc::has_hooks(misc::WH_SYSMSGFILTER)
+        || misc::has_modal_driver()
 }
 
 fn push_dlg_item(
@@ -2274,10 +2271,7 @@ unsafe fn run_property_sheet(
     // or supplied no dialog proc in a headless session.
     let has_active_driver = sheet_callback != 0
         || active_custom.iter().any(|p| p.pfn_dlg_proc != 0)
-        || misc::has_hooks(misc::WH_CALLWNDPROC)
-        || misc::has_hooks(misc::WH_GETMESSAGE)
-        || misc::has_hooks(misc::WH_MSGFILTER)
-        || misc::has_hooks(misc::WH_SYSMSGFILTER);
+        || misc::has_modal_driver();
     if !interactive() && !has_active_driver {
         drop(guard);
         set_last_error(ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION);

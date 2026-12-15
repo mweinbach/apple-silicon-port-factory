@@ -15,7 +15,7 @@ const READ_CONTROL: u32 = 0x0002_0000;
 const SEC_COMMIT: u32 = 0x0800_0000;
 const SEC_RESERVE: u32 = 0x0400_0000;
 
-pub(super) fn normalized_access(mut access: u32) -> u32 {
+pub(crate) fn normalized_access(mut access: u32) -> u32 {
     if access & (GENERIC_ALL | MAXIMUM_ALLOWED) != 0 {
         access |= SECTION_ALL_ACCESS;
     }
@@ -102,6 +102,56 @@ pub(crate) fn mapping_info(h: HANDLE) -> Option<(u64, u32, u32)> {
             if m.pagefile { SEC_COMMIT } else { SEC_FILE },
         )
     })
+}
+
+/// A runtime-owned alias of a guest pagefile section. The alias is never
+/// registered as a guest view, so UnmapViewOfFile cannot retire or rebind
+/// it while a provider is reading the header or tearing down the mapping.
+pub(crate) struct SectionAlias {
+    base: usize,
+    len: usize,
+}
+
+impl MappingObj {
+    pub(crate) fn writable_pagefile_alias(&self, len: usize) -> Result<SectionAlias, u32> {
+        if !self.pagefile || !self.writable || self.exec {
+            return Err(err::ERROR_ACCESS_DENIED);
+        }
+        if len == 0 || len as u64 > self.logical_size {
+            return Err(err::ERROR_INVALID_PARAMETER);
+        }
+        let p = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(), len, libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED, self.file.as_raw_fd(), 0,
+            )
+        };
+        if p == libc::MAP_FAILED {
+            return Err(errno_to_win32(last_errno()));
+        }
+        Ok(SectionAlias { base: p as usize, len })
+    }
+}
+
+impl SectionAlias {
+    pub(crate) fn read_word(&self, offset: usize) -> Option<u32> {
+        if offset % 4 != 0 || offset.checked_add(4)? > self.len {
+            return None;
+        }
+        let word = (self.base + offset) as *mut u32;
+        Some(unsafe { std::sync::atomic::AtomicU32::from_ptr(word).load(Ordering::Acquire) })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn range(&self) -> (usize, usize) {
+        (self.base, self.len)
+    }
+}
+
+impl Drop for SectionAlias {
+    fn drop(&mut self) {
+        unsafe { libc::munmap(self.base as LPVOID, self.len); }
+    }
 }
 
 const GRANULARITY: usize = 0x10000;

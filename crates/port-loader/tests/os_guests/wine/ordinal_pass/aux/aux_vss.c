@@ -15,6 +15,8 @@ typedef GUID *(WINAPI *set_id)(void *, GUID *);
 typedef HRESULT (WINAPI *device_name)(void *, LPCWSTR, LPCWSTR *);
 typedef HRESULT (WINAPI *failure)(void *, HRESULT);
 typedef BYTE (WINAPI *path_query)(void *, LPCWSTR);
+typedef BYTE (WINAPI *jet_end)(void *, BYTE);
+typedef BYTE (WINAPI *jet_backup_end)(void *, void *, BYTE);
 
 int main(void) {
     CHECK(is_port_builtin(GetModuleHandleA("kernel32.dll")));
@@ -65,6 +67,23 @@ int main(void) {
     path_query affected = GET(path_query, "?IsPathAffected@CVssJetWriter@@IEBA_NPEBG@Z");
     CHECK(create && close && init && uninit && level && count && fail && set && device && affected);
     CHECK(create(writer) == writer && data[0] == 0x67 && data[64] == 0x67);
+    // An override calling the base must see the Jet operation's own result.
+    // The component pointer occupies RDX on the backup path, not the result.
+    const char *ends[] = {
+        "?OnPrepareSnapshotEnd@CVssJetWriter@@UEAA_N_N@Z",
+        "?OnFreezeEnd@CVssJetWriter@@UEAA_N_N@Z",
+        "?OnThawEnd@CVssJetWriter@@UEAA_N_N@Z"
+    };
+    memcpy(before, data, sizeof(data));
+    for (unsigned i = 0; i < sizeof(ends)/sizeof(ends[0]); ++i) {
+        jet_end end = GET(jet_end, ends[i]);
+        CHECK(end && end(writer, 1) == 1 && end(writer, 0) == 0);
+    }
+    jet_backup_end backup_end = GET(jet_backup_end,
+        "?OnPrepareBackupEnd@CVssJetWriter@@UEAA_NPEAVIVssWriterComponents@@_N@Z");
+    CHECK(backup_end && backup_end(writer, NULL, 1) == 1);
+    CHECK(backup_end(writer, data + 3, 0) == 0);
+    CHECK(!memcmp(before, data, sizeof(data)) && !count(writer));
     CHECK(init(writer, zero, name, 0, 0, NULL, NULL, 60000) == E_INVALIDARG);
     CHECK(init(writer, id, L"Auxiliary", 0, 0, NULL, NULL, 60000) == E_NOTIMPL);
     CHECK(level(writer) == -1 && !count(writer) && !affected(writer, name));

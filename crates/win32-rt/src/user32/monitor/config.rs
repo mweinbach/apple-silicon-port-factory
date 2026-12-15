@@ -82,6 +82,38 @@ impl Session {
 
 static SESSION: Mutex<Option<Session>> = Mutex::new(None);
 
+// The fallback desktop starts on the guest QPC timeline. A committed mode
+// change starts a new refresh interval, including when restoring defaults.
+// Read and write the origin under SESSION along with the active mode.
+static RASTER_ORIGIN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Active height, elapsed ticks within the refresh, and refresh period.
+/// KMT scanline reads and DXGI/KMT vblank waits share this software clock.
+pub(crate) fn headless_raster(display_id: u32) -> Option<(u32, u64, u64)> {
+    use crate::kernel32::time::{interrupt_time_100ns, QPC_FREQUENCY};
+    if !display::is_headless() {
+        return None;
+    }
+    let hardware = display::monitors();
+    let state = SESSION.lock().unwrap();
+    let active = state.as_ref().filter(|s| s.hardware == hardware)
+        .map_or(&hardware, |s| &s.active);
+    let m = active.iter().find(|m| m.id == display_id)?;
+    if !display::is_headless() {
+        return None;
+    }
+    let (num, den) = m.refresh_rational();
+    let period = (QPC_FREQUENCY as u64 * u64::from(den) / u64::from(num)).max(1);
+    let now = interrupt_time_100ns();
+    let mut origin = RASTER_ORIGIN.load(std::sync::atomic::Ordering::Relaxed);
+    if origin == 0 || now < origin {
+        origin = now;
+        RASTER_ORIGIN.store(origin, std::sync::atomic::Ordering::Relaxed);
+    }
+    let elapsed = now - origin;
+    Some((m.rect.height() as u32, elapsed % period, period))
+}
+
 fn sync_session<'a>(slot: &'a mut Option<Session>, hardware: &[Monitor]) -> Option<&'a mut Session> {
     if slot.as_ref().is_some_and(|s| s.hardware != hardware) {
         *slot = None;
@@ -128,7 +160,7 @@ pub(super) fn set_work_area(monitor: &Monitor, work: RECT) -> bool {
     true
 }
 
-pub(super) fn target_boot_persistence(id: usize) -> bool {
+pub(crate) fn target_boot_persistence(id: usize) -> bool {
     let current = display::monitors();
     let mut state = SESSION.lock().unwrap();
     sync_session(&mut state, &current)
@@ -541,6 +573,12 @@ unsafe fn set(np: u32, p: *const u8, nm: u32, m: *const u8, flags: u32) -> Resul
         .ok_or(BAD_CONFIG)?
         .rect;
     let changed = *active != next || flags & NO_OPTIMIZATION != 0;
+    if changed && display::is_headless() {
+        RASTER_ORIGIN.store(
+            crate::kernel32::time::interrupt_time_100ns(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
     let database = if flags & SAVE != 0 {
         next.clone()
     } else {

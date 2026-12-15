@@ -1,7 +1,9 @@
 //! Guest-local composition input sink syscalls for `win32u.dll`
 //! (`win32u::sink68`).
 //!
-//! # Implemented exports (9 `win32u.dll` syscalls)
+//! # Implemented exports
+//! - `NtUpdateInputSinkTransforms(entries: *const u8, count: u32) -> NTSTATUS`
+//! - `NtCompositionSetDropTarget(handle: HANDLE, queue: *const u8, luid: *mut u64) -> NTSTATUS`
 //! - `NtCreateCompositionInputSink(params: *const u8, out_handle: *mut HANDLE) -> NTSTATUS`
 //! - `NtCreateImplicitCompositionInputSink(params: *const u8, out_handle: *mut HANDLE) -> NTSTATUS`
 //! - `NtCloseCompositionInputSink(handle: HANDLE) -> NTSTATUS`
@@ -61,7 +63,6 @@
 //!     handle via `CompositionObject::CreateHandle` (`0x923a0`), and writes
 //!     8-byte `HANDLE` to `rdx`. (In `26100.863` `0x24f3e0` this entry was
 //!     deprecated to `STATUS_NOT_SUPPORTED` in favor of `DuplicateHandle`.)
-//! - `db/wine12_exports.tsv`: confirms all 9 `win32u.dll` syscall names.
 //!
 //! # Documented limits
 //! - Strictly single-process, guest-local state: there is no external `dwm.exe`
@@ -74,24 +75,26 @@
 //!   deprecation stub (`STATUS_NOT_SUPPORTED`); Win32 `DuplicateHandle`,
 //!   `CloseHandle`, and `NtClose` also interoperate directly via
 //!   `crate::handles`.
-//! - The 4x4 transform matrix initializes to the identity matrix
-//!   (`CInputSink` ctor `0xc2a67`) and remains identity because
-//!   `NtUpdateInputSinkTransforms` is not part of this module.
-//! - Unresolved `CompositionInput` thunks (`NtCompositionInputThread`,
-//!   `NtUserCompositionInputSinkLuidFromPoint`,
-//!   `NtUserCompositionInputSinkViewInstanceIdFromPoint`) are intentionally
-//!   left untouched.
+//! - The 4x4 transform initializes to identity (`CInputSink` ctor `0xc2a67`).
+//!   Updates use the 26100 ABI, not the padded 19041 record.
 
 use crate::handles::{self, KObject};
+use crate::kernel32::guest::{self, OutputBatch};
 use crate::kernel32::{memory, process};
+use crate::misc::dcomp::{
+    COMPOSITIONOBJECT_ALL_ACCESS as ALL, COMPOSITIONOBJECT_READ as READ,
+    COMPOSITIONOBJECT_WRITE as WRITE,
+};
 use crate::ntdll::{
-    NtClose, STATUS_ACCESS_VIOLATION, STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER,
+    NtClose, STATUS_ACCESS_DENIED, STATUS_ACCESS_VIOLATION, STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER,
     STATUS_OBJECT_TYPE_MISMATCH, STATUS_SUCCESS, STATUS_UNSUCCESSFUL,
 };
+use crate::thread::defer_lock;
 use crate::types::{HANDLE, NTSTATUS};
 use crate::user32::window;
 use std::any::Any;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 
 /// V1 `COMPOSITION_INPUT_SINK` size: `cbSize` + `viewId` + 4 queues (`0xe8`).
 const COMPOSITION_INPUT_SINK_V1_SIZE: usize = 0xe8;
@@ -122,27 +125,28 @@ const IDENTITY_TRANSFORM: [f32; 16] = [
     0.0, 0.0, 0.0, 1.0,
 ];
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum InputQueue {
     None,
     Message,
     Window {
         queue_type: u32,
         hwnd: u64,
+        window: Weak<window::Window>,
         payload: [u8; COMPOSITION_INPUT_QUEUE_PAYLOAD_LEN],
     },
 }
 
 impl InputQueue {
-    fn queue_type(self) -> u32 {
+    fn queue_type(&self) -> u32 {
         match self {
             Self::None => CIQ_NONE,
             Self::Message => CIQ_MESSAGE,
-            Self::Window { queue_type, .. } => queue_type,
+            Self::Window { queue_type, .. } => *queue_type,
         }
     }
 
-    fn encode(self) -> [u8; COMPOSITION_INPUT_QUEUE_SIZE] {
+    fn encode(&self) -> [u8; COMPOSITION_INPUT_QUEUE_SIZE] {
         let mut out = [0u8; COMPOSITION_INPUT_QUEUE_SIZE];
         match self {
             Self::None => {}
@@ -153,10 +157,11 @@ impl InputQueue {
                 queue_type,
                 hwnd,
                 payload,
+                ..
             } => {
                 out[0x00..0x04].copy_from_slice(&queue_type.to_le_bytes());
                 out[0x08..0x10].copy_from_slice(&hwnd.to_le_bytes());
-                out[0x10..0x38].copy_from_slice(&payload);
+                out[0x10..0x38].copy_from_slice(payload);
             }
         }
         out
@@ -167,20 +172,66 @@ pub(super) struct CompositionInputSinkObject {
     pub(super) luid: u64,
     pub(super) view_id: u32,
     flags: u32,
+    handles: AtomicU32,
+    state: Mutex<SinkState>,
+}
+
+struct SinkState {
     queues: [InputQueue; COMPOSITION_INPUT_QUEUE_SLOTS],
-    pub(super) transform: [f32; 16],
+    transform: [f32; 16],
 }
 
 impl CompositionInputSinkObject {
-    pub(super) fn window_handles(&self) -> impl Iterator<Item = usize> + '_ {
-        self.queues.iter().filter_map(|queue| match queue {
-            InputQueue::Window { hwnd, .. } => Some(*hwnd as usize),
-            _ => None,
-        })
+    pub(super) fn transform(&self) -> [f32; 16] {
+        defer_lock(&self.state).transform
+    }
+
+    // Capture identities when the queue is created, not when a visual or
+    // palm zone is registered. Never take a window lock under the queue lock.
+    pub(super) fn windows(&self) -> impl Iterator<Item = (usize, Weak<window::Window>)> {
+        let entries = defer_lock(&self.state).queues
+            .each_ref().map(|queue| match queue {
+                InputQueue::Window { hwnd, window, .. } => Some((*hwnd as usize, window.clone())),
+                _ => None,
+            });
+        entries.into_iter().flatten()
+    }
+
+    fn snapshot(&self) -> ([InputQueue; COMPOSITION_INPUT_QUEUE_SLOTS], [f32; 16]) {
+        let (mut queues, transform) = {
+            let state = defer_lock(&self.state);
+            (state.queues.clone(), state.transform)
+        };
+        for queue in &mut queues {
+            if let InputQueue::Window { hwnd, window, .. } = queue {
+                if !window::get(*hwnd as usize).is_some_and(|w| {
+                    Arc::as_ptr(&w) == window.as_ptr() && !w.data().destroying
+                }) {
+                    *queue = InputQueue::None;
+                }
+            }
+        }
+        (queues, transform)
     }
 }
 
-impl KObject for CompositionInputSinkObject {
+struct SinkGrant {
+    object: Arc<CompositionInputSinkObject>,
+    access: u32,
+}
+
+// 26100.863 sc_CompositionRights, RVA 2784d0.
+pub(crate) const SINK_MAPPING: [u32; 4] = [0x20001, 0x20002, 0x20000, 0xf0003];
+
+impl KObject for SinkGrant {
+    fn on_handle_open(&self) {
+        self.object.handles.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn on_handle_close(&self) {
+        self.object.handles.fetch_sub(1, Ordering::Relaxed);
+    }
+
     fn type_name(&self) -> &'static str {
         "CompositionInputSink"
     }
@@ -190,14 +241,56 @@ impl KObject for CompositionInputSinkObject {
     }
 }
 
+pub(crate) fn duplicate_sink_grant(
+    owner: Arc<dyn KObject>,
+    access: u32,
+) -> Result<Arc<dyn KObject>, crate::kernel32::threads::DuplicateError> {
+    let Some(grant) = owner.as_any().downcast_ref::<SinkGrant>() else {
+        return Ok(owner);
+    };
+    const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+    let mut mapped = access & !(0xf000_0000 | MAXIMUM_ALLOWED);
+    for (i, rights) in SINK_MAPPING.iter().enumerate() {
+        if access & (0x8000_0000 >> i) != 0 {
+            mapped |= rights;
+        }
+    }
+    if mapped & !grant.access != 0 {
+        return Err(crate::kernel32::threads::DuplicateError::AccessDenied);
+    }
+    if access & MAXIMUM_ALLOWED != 0 || mapped == grant.access {
+        return Ok(owner);
+    }
+    Ok(Arc::new(SinkGrant { object: grant.object.clone(), access: mapped }))
+}
+
+pub(crate) fn sink_identity(owner: &dyn KObject) -> Option<usize> {
+    let grant = owner.as_any().downcast_ref::<SinkGrant>()?;
+    Some(Arc::as_ptr(&grant.object) as usize)
+}
+
+pub(crate) fn sink_basic_info(owner: &dyn KObject) -> Option<(u32, u32, u32)> {
+    let grant = owner.as_any().downcast_ref::<SinkGrant>()?;
+    let handles = grant.object.handles.load(Ordering::Relaxed);
+    let pointers = handles.max(Arc::strong_count(&grant.object) as u32);
+    Some((grant.access, handles, pointers.saturating_add(1)))
+}
+
 pub(super) fn resolve_sink_handle(handle: HANDLE) -> Result<Arc<CompositionInputSinkObject>, NTSTATUS> {
+    Ok(resolve_grant(handle, READ)?.object.clone())
+}
+
+fn resolve_grant(handle: HANDLE, required: u32) -> Result<Arc<SinkGrant>, NTSTATUS> {
     if handle.is_null()
         || handle == handles::CURRENT_PROCESS
         || handle == handles::CURRENT_THREAD
     {
         return Err(STATUS_INVALID_HANDLE);
     }
-    if let Some(obj) = handles::get_as::<CompositionInputSinkObject>(handle) {
+    if let Some(obj) = handles::get_as::<SinkGrant>(handle) {
+        if required & !obj.access != 0 {
+            return Err(STATUS_ACCESS_DENIED);
+        }
         Ok(obj)
     } else if handles::get(handle).is_some() {
         Err(STATUS_OBJECT_TYPE_MISMATCH)
@@ -240,6 +333,7 @@ fn parse_queue_slot(raw: &[u8]) -> Result<InputQueue, NTSTATUS> {
             Ok(InputQueue::Window {
                 queue_type,
                 hwnd,
+                window: Arc::downgrade(&win),
                 payload,
             })
         }
@@ -296,11 +390,11 @@ unsafe fn create_sink_impl(
         return STATUS_ACCESS_VIOLATION;
     }
 
-    if !memory::guest_io_accessible(out_handle as usize, std::mem::size_of::<HANDLE>(), true) {
+    let Some(output) = OutputBatch::capture([(out_handle as usize, 8)]) else {
         return STATUS_ACCESS_VIOLATION;
-    }
+    };
 
-    let mut queues = [InputQueue::None; COMPOSITION_INPUT_QUEUE_SLOTS];
+    let mut queues = [const { InputQueue::None }; COMPOSITION_INPUT_QUEUE_SLOTS];
     for (idx, slot) in queues.iter_mut().take(slot_count).enumerate() {
         let start = 0x08 + idx * COMPOSITION_INPUT_QUEUE_SIZE;
         let end = start + COMPOSITION_INPUT_QUEUE_SIZE;
@@ -329,13 +423,27 @@ unsafe fn create_sink_impl(
         luid,
         view_id,
         flags,
-        queues,
-        transform: IDENTITY_TRANSFORM,
+        handles: AtomicU32::new(0),
+        state: Mutex::new(SinkState { queues, transform: IDENTITY_TRANSFORM }),
     });
-    let handle = handles::insert(obj);
-    let raw_handle = (handle as u64).to_le_bytes();
-    if memory::write_guest_io_bytes(out_handle.cast(), &raw_handle).is_err() {
-        let _ = handles::close(handle);
+    // KernelCreateCompositionInputSink (c0ce8): DWM requests the two
+    // specific rights; other callers request generic read and write.
+    let access = if super::dconn::connected_peer().is_some() {
+        ALL
+    } else {
+        SINK_MAPPING[0] | SINK_MAPPING[1]
+    };
+    publish_sink(Arc::new(SinkGrant { object: obj, access }), output)
+}
+
+unsafe fn publish_sink(grant: Arc<SinkGrant>, output: OutputBatch<1>) -> NTSTATUS {
+    let _defer = crate::thread::TerminateDeferGuard::enter();
+    let handle = handles::insert(grant.clone());
+    if handle.is_null() {
+        return crate::ntdll::STATUS_NO_MEMORY;
+    }
+    if !output.publish([&(handle as usize).to_le_bytes()]) {
+        handles::close_owned(handle, &*grant);
         return STATUS_ACCESS_VIOLATION;
     }
     STATUS_SUCCESS
@@ -378,17 +486,47 @@ pub unsafe extern "win64" fn NtDuplicateCompositionInputSink(
     handle: HANDLE,
     out_handle: *mut HANDLE,
 ) -> NTSTATUS {
-    let obj = match resolve_sink_handle(handle) {
+    let grant = match resolve_grant(handle, READ) {
         Ok(obj) => obj,
         Err(status) => return status,
     };
-    if !memory::guest_io_accessible(out_handle as usize, std::mem::size_of::<HANDLE>(), true) {
+    let Some(output) = OutputBatch::capture([(out_handle as usize, 8)]) else {
+        return STATUS_ACCESS_VIOLATION;
+    };
+    publish_sink(grant, output)
+}
+
+/// Win64 win32kbase 26100.863, 0xbe7f0 -> 0xbe954 -> 0xc0790.
+/// A descriptor fault precedes mutation. Queue creation failure leaves slot
+/// five empty, whereas a LUID copyout fault occurs after replacement.
+pub unsafe extern "win64" fn NtCompositionSetDropTarget(
+    handle: HANDLE,
+    queue: *const u8,
+    out_luid: *mut u64,
+) -> NTSTATUS {
+    if queue.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let mut raw = [0; COMPOSITION_INPUT_QUEUE_SIZE];
+    if !memory::guest_io_accessible(queue as usize, raw.len(), false)
+        || memory::read_guest_io_bytes(queue, &mut raw).is_err()
+    {
         return STATUS_ACCESS_VIOLATION;
     }
-    let dup = handles::insert(obj);
-    let raw_dup = (dup as u64).to_le_bytes();
-    if memory::write_guest_io_bytes(out_handle.cast(), &raw_dup).is_err() {
-        let _ = handles::close(dup);
+    let obj = match resolve_grant(handle, WRITE) {
+        Ok(grant) => grant.object.clone(),
+        Err(status) => return status,
+    };
+    let parsed = parse_queue_slot(&raw);
+    let status = parsed.as_ref().err().copied();
+    defer_lock(&obj.state).queues[4] = parsed.unwrap_or(InputQueue::None);
+    if let Some(status) = status {
+        return status;
+    }
+    if !out_luid.is_null()
+        && (!memory::guest_io_accessible(out_luid as usize, 8, true)
+            || memory::write_guest_io_bytes(out_luid.cast(), &obj.luid.to_le_bytes()).is_err())
+    {
         return STATUS_ACCESS_VIOLATION;
     }
     STATUS_SUCCESS
@@ -481,7 +619,7 @@ pub unsafe extern "win64" fn NtQueryCompositionInputSink(
 
     let mut resp = [0u8; COMPOSITION_INPUT_QUERY_V2_SIZE];
     resp[0x00..0x04].copy_from_slice(&(COMPOSITION_INPUT_QUERY_V1_SIZE as u32).to_le_bytes());
-    for (idx, q) in obj.queues.iter().enumerate() {
+    for (idx, q) in obj.snapshot().0.iter().enumerate() {
         let off = 0x04 + idx * 4;
         resp[off..off + 4].copy_from_slice(&q.queue_type().to_le_bytes());
     }
@@ -505,23 +643,47 @@ pub unsafe extern "win64" fn NtQueryCompositionInputQueueAndTransform(
         Ok(obj) => obj,
         Err(status) => return status,
     };
-    if !memory::guest_io_accessible(out_queue as usize, COMPOSITION_INPUT_QUEUE_SIZE, true)
-        || !memory::guest_io_accessible(out_transform as usize, COMPOSITION_TRANSFORM_SIZE, true)
-    {
+    let Some(output) = OutputBatch::capture([
+        (out_queue as usize, COMPOSITION_INPUT_QUEUE_SIZE),
+        (out_transform as usize, COMPOSITION_TRANSFORM_SIZE),
+    ]) else {
         return STATUS_ACCESS_VIOLATION;
-    }
-
+    };
+    let (queues, transform) = obj.snapshot();
     let queue_bytes = match input_type {
-        1..=5 => obj.queues[(input_type - 1) as usize].encode(),
+        1..=5 => queues[(input_type - 1) as usize].encode(),
         _ => [0u8; COMPOSITION_INPUT_QUEUE_SIZE],
     };
-    let transform_bytes = encode_transform(&obj.transform);
-
-    if memory::write_guest_io_bytes(out_queue, &queue_bytes).is_err() {
+    if !output.publish([&queue_bytes, &encode_transform(&transform)]) {
         return STATUS_ACCESS_VIOLATION;
     }
-    if memory::write_guest_io_bytes(out_transform, &transform_bytes).is_err() {
-        return STATUS_ACCESS_VIOLATION;
+    STATUS_SUCCESS
+}
+
+/// win32kbase 26100.863, RVA 15ca0. Each record commits separately.
+/// A later probe or handle failure leaves earlier transforms in effect.
+pub unsafe extern "win64" fn NtUpdateInputSinkTransforms(entries: *const u8, count: u32) -> NTSTATUS {
+    let Some(peer) = super::dconn::PeerLease::capture() else {
+        return STATUS_ACCESS_DENIED;
+    };
+    for i in 0..count as usize {
+        let Some(addr) = (entries as usize).checked_add(i * 0x48) else {
+            return STATUS_ACCESS_VIOLATION;
+        };
+        let Ok(record) = guest::read::<0x48>(addr as *const u8) else {
+            return STATUS_ACCESS_VIOLATION;
+        };
+        let handle = usize::from_le_bytes(record[..8].try_into().unwrap()) as HANDLE;
+        let sink = match resolve_grant(handle, WRITE) {
+            Ok(grant) => grant,
+            Err(status) => return status,
+        };
+        let transform = std::array::from_fn(|index| {
+            let start = 8 + index * 4;
+            f32::from_le_bytes(record[start..start + 4].try_into().unwrap())
+        });
+        let Some(_session) = peer.lock() else { return STATUS_ACCESS_DENIED };
+        defer_lock(&sink.object.state).transform = transform;
     }
     STATUS_SUCCESS
 }
@@ -544,6 +706,42 @@ mod tests {
     const MEM_RELEASE: u32 = 0x8000;
     const PAGE_READONLY: u32 = 0x02;
     const PAGE_READWRITE: u32 = 0x04;
+
+    #[test]
+    fn transform_update_keeps_prior_entries_and_checks_grants_and_peer_generation() {
+        use super::super::dconn::{NtDCompositionCreateConnection, NtDCompositionDestroyConnection, PeerLease};
+        unsafe {
+            let mut descriptor = [0; COMPOSITION_INPUT_SINK_V3_SIZE];
+            descriptor[..4].copy_from_slice(&(COMPOSITION_INPUT_SINK_V3_SIZE as u32).to_le_bytes());
+            let (mut sink, mut alias, mut conn) = (null_mut(), null_mut(), null_mut());
+            assert_eq!(NtCreateCompositionInputSink(descriptor.as_ptr(), &mut sink), STATUS_SUCCESS);
+            assert_eq!(NtUpdateInputSinkTransforms(null(), 0), STATUS_ACCESS_DENIED);
+            assert_eq!(NtDCompositionCreateConnection(TRUE, null_mut(), &mut conn), STATUS_SUCCESS);
+            let peer = PeerLease::capture().unwrap();
+            assert_ne!(DuplicateHandle(handles::CURRENT_PROCESS, sink, handles::CURRENT_PROCESS,
+                &mut alias, 0x8000_0000, FALSE, 0), FALSE);
+            assert_eq!(sink_basic_info(&*handles::get(alias).unwrap()).unwrap().0, 0x20001);
+            assert_eq!(crate::ntdll::NtCompareObjects(sink, alias), STATUS_SUCCESS);
+            let mut records = [0; 0x90];
+            write_u64_le(&mut records, 0, sink as u64);
+            write_u64_le(&mut records, 0x48, alias as u64);
+            let mut matrix = IDENTITY_TRANSFORM;
+            matrix[12] = 24.5;
+            matrix[13] = -7.25;
+            records[8..0x48].copy_from_slice(&encode_transform(&matrix));
+            assert_eq!(NtUpdateInputSinkTransforms(records.as_ptr(), 2), STATUS_ACCESS_DENIED);
+            assert_eq!(resolve_sink_handle(alias).unwrap().transform(), matrix);
+            let mut denied = null_mut();
+            assert_eq!(DuplicateHandle(handles::CURRENT_PROCESS, alias, handles::CURRENT_PROCESS,
+                &mut denied, ALL, FALSE, 0), FALSE);
+            assert_eq!(NtDCompositionDestroyConnection(conn), STATUS_SUCCESS);
+            assert_eq!(NtDCompositionCreateConnection(TRUE, null_mut(), &mut conn), STATUS_SUCCESS);
+            assert!(peer.lock().is_none());
+            assert_eq!(NtDCompositionDestroyConnection(conn), STATUS_SUCCESS);
+            assert_eq!(NtCloseCompositionInputSink(alias), STATUS_SUCCESS);
+            assert_eq!(NtCloseCompositionInputSink(sink), STATUS_SUCCESS);
+        }
+    }
 
     fn wide_z(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()

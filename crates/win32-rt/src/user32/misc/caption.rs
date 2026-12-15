@@ -4,7 +4,7 @@
 //! SPDX-License-Identifier: LGPL-2.1-or-later
 
 use super::{
-    DrawFrameControl, DrawTextW, FillRect, GetMenuState, GetSysColor, GetSysColorBrush,
+    DrawFrameControl, FillRect, GetMenuState, GetSysColor, GetSysColorBrush,
     GetSystemMenu, GetSystemMetrics, NonClientMetricsW, SystemParametersInfoW,
     SPI_GETNONCLIENTMETRICS,
 };
@@ -309,7 +309,7 @@ impl Caption {
             0
         };
         // SINGLELINE | VCENTER | NOPREFIX | END_ELLIPSIS
-        DrawTextW(
+        super::text::draw_caption_text(
             dc,
             self.text.as_ptr(),
             self.text.len() as i32,
@@ -473,6 +473,34 @@ mod tests {
     use crate::types::{S_OK, TRUE};
 
     const WS_EX_LAYOUTRTL: u32 = 0x400000;
+
+    #[test]
+    fn caption_language_registration_changes_visual_order() {
+        use crate::misc::win32u::NtUserRegisterLPK;
+        let _guard = crate::user32::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let dc = gdi::CreateCompatibleDC(0);
+            let bitmap = gdi::CreateCompatibleBitmap(dc, 160, 32);
+            let old = gdi::SelectObject(dc, bitmap);
+            let bounds = RECT::new(0, 0, 160, 32);
+            let text = crate::strings::to_wide_z("\u{202e}WiZ\u{202c}");
+            let paint = |flags| {
+                assert_eq!(NtUserRegisterLPK(flags), TRUE);
+                assert_eq!(DrawCaptionTempW(std::ptr::null_mut(), dc, &bounds, 0, 0, text.as_ptr(), DC_TEXT), TRUE);
+                (0..32).flat_map(|y| (0..160).map(move |x| gdi::GetPixel(dc, x, y))).collect::<Vec<_>>()
+            };
+            let raw = paint(0);
+            let shaped = paint(1);
+            let other = paint(0x8000_0008);
+            let high = paint(0xffff_fff0);
+            NtUserRegisterLPK(0);
+            gdi::SelectObject(dc, old);
+            gdi::DeleteObject(bitmap);
+            gdi::DeleteDC(dc);
+            assert!(raw != shaped);
+            assert!(other == shaped && high == raw);
+        }
+    }
 
     #[test]
     fn caption_flags_and_explicit_text_are_isolated_from_caller_dc() {

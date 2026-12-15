@@ -74,13 +74,8 @@ int main(void) {
     GET(adv, fn_RegDeleteValueW, RegDeleteValueW);
     GET(adv, fn_RegCloseKey, RegCloseKey);
 
-    /* All 12 withheld exports still resolve in imm32.dll as distinct thunks (not called). */
+    /* Withheld exports still resolve in imm32.dll as distinct thunks (not called). */
     const char *withheld_names[] = {
-        "CtfImmAppCompatEnableIMEonProtectedCode",
-        "CtfImmGetCompatibleKeyboardLayout",
-        "CtfImmGetTMAEFlags",
-        "CtfImmNotify",
-        "CtfImmSetDefaultRemoteKeyboardLayout",
         "ImmPenAuxInput",
         "ImmRegisterClient",
         "ImmSendMessageToActiveDefImeWndW",

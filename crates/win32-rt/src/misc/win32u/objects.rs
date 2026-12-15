@@ -236,12 +236,15 @@ fn children_of(parent: usize) -> Vec<usize> {
     }
 }
 
-fn descendants(parent: usize) -> Vec<usize> {
+fn descendants(parent: usize, filter_roots: bool) -> Vec<usize> {
     // Preorder in the USER32 z-order. Avoid both recursion on guest-created
     // trees and revisiting a handle if the tree changes during enumeration.
     let mut result = Vec::new();
     let mut seen = HashSet::from([parent]);
     let mut todo = children_of(parent);
+    if filter_roots {
+        todo.retain(|&h| window::non_immersive(h));
+    }
     todo.reverse();
     while let Some(hwnd) = todo.pop() {
         if seen.insert(hwnd) {
@@ -284,7 +287,7 @@ pub unsafe extern "win64" fn NtUserBuildHwndList(
     desktop: usize,
     hwnd: HWND,
     children: BOOL,
-    _non_immersive: BOOL,
+    non_immersive: BOOL,
     thread: u32,
     capacity: u32,
     out: *mut HWND,
@@ -312,7 +315,13 @@ pub unsafe extern "win64" fn NtUserBuildHwndList(
     if !gdi32::guest_buffer(size, 1, true) {
         return STATUS_ACCESS_VIOLATION;
     }
-    // All runtime windows are classic desktop windows. A specified desktop
+    // win32kfull 26100.863 RVAs 61493, 1d9a58 and 6b835: the kernel
+    // consults the process bit, never the caller-writable TEB copy. The
+    // recursive call at 6b859 drops the filter flag after the first level.
+    let filter = non_immersive != FALSE && !window::WINDOW_FILTER_DISABLED.load(
+        std::sync::atomic::Ordering::Acquire,
+    );
+    // A specified desktop
     // takes precedence over a valid input HWND. A null HWND alone selects
     // just the top level even when the children argument is true.
     let mut entries = if !hosting || (desktop != 0 && children != FALSE) {
@@ -320,13 +329,16 @@ pub unsafe extern "win64" fn NtUserBuildHwndList(
     } else if desktop != 0 || hwnd == 0 {
         window::top_level_windows()
     } else if children != FALSE {
-        descendants(hwnd)
+        descendants(hwnd, filter)
     } else {
         let Some(siblings) = siblings_from(hwnd) else {
             return STATUS_INVALID_HANDLE;
         };
         siblings
     };
+    if filter && (children == FALSE || hwnd == 0 || desktop != 0) {
+        entries.retain(|&h| window::non_immersive(h));
+    }
     if thread != 0 {
         entries.retain(|&h| window::get(h).is_some_and(|w| w.tid == thread));
     }

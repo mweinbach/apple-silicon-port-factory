@@ -60,6 +60,7 @@ pub(in crate::user32) unsafe extern "win64" fn get_info(hwnd: HWND, create: BOOL
         map.entry(h).or_insert_with(|| DialogState {
             proc_ansi: false,
             cleanup: None,
+            private_post: None,
             unicode: Some(true),
             ended: false,
             result: 0,

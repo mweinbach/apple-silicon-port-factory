@@ -11,6 +11,7 @@
 
 use super::{GlobalAlloc, GlobalFree, GlobalLock, GlobalSize, GlobalUnlock, GMEM_DDESHARE};
 use crate::kernel32::{memory::GlobalReAlloc, process, string::lstrcmpiW};
+use crate::misc::win32u;
 use crate::types::{BOOL, FALSE, HANDLE, LPCSTR, LPCWSTR, LPSTR, LPWSTR, TRUE};
 use crate::user32::{guest, message};
 use std::collections::HashMap;
@@ -21,6 +22,8 @@ pub(super) mod conversation;
 
 const CP_WINANSI: i32 = 1004;
 const CP_WINUNICODE: i32 = 1200;
+const APPCLASS_MONITOR: u32 = 1;
+const MF_ERRORS: u32 = 0x1000_0000;
 const APPCMD_CLIENTONLY: u32 = 0x10;
 const APPCMD_FILTERINITS: u32 = 0x20;
 const CBF_FAIL_ALLSVRXACTIONS: u32 = 0x0003_f000;
@@ -51,6 +54,7 @@ enum Callback {
 }
 
 struct Instance {
+    server: usize,
     tid: u32,
     callback: Callback,
     hwnd: usize,
@@ -64,7 +68,8 @@ struct Instance {
 }
 
 fn client_only(flags: u32) -> bool {
-    flags & APPCMD_CLIENTONLY != 0 || flags & CBF_FAIL_ALLSVRXACTIONS == CBF_FAIL_ALLSVRXACTIONS
+    flags & (APPCLASS_MONITOR | APPCMD_CLIENTONLY) != 0
+        || flags & CBF_FAIL_ALLSVRXACTIONS == CBF_FAIL_ALLSVRXACTIONS
 }
 
 #[derive(Clone, Copy)]
@@ -182,11 +187,11 @@ unsafe fn initialize(
     {
         return DMLERR_INVALIDPARAMETER;
     }
-    // No monitor or foreign-process event stream is advertised.
-    if flags & 1 != 0 {
-        return DMLERR_DLL_USAGE;
-    }
-    if flags
+    if flags & APPCLASS_MONITOR != 0 {
+        if flags != (APPCLASS_MONITOR | MF_ERRORS) || !matches!(callback, Callback::Guest(_)) {
+            return DMLERR_DLL_USAGE;
+        }
+    } else if flags
         & !(APPCMD_CLIENTONLY
             | APPCMD_FILTERINITS
             | CBF_FAIL_ALLSVRXACTIONS
@@ -206,6 +211,8 @@ unsafe fn initialize(
             || !matches!((callback, inst.callback), (Callback::Guest(a), Callback::Guest(b)) if a == b)
             || unicode != inst.unicode
             || client_only(flags) != client_only(inst.flags)
+            || (flags ^ inst.flags) & APPCLASS_MONITOR != 0
+            || !win32u::update_dde_client(inst.server, id, flags)
         {
             inst.error = DMLERR_INVALIDPARAMETER;
             return DMLERR_INVALIDPARAMETER;
@@ -218,8 +225,18 @@ unsafe fn initialize(
     let Some(hwnd) = conversation::event_window(unicode) else {
         return DMLERR_MEMORY_ERROR;
     };
+    if !guest::valid(out as usize, 4, true) {
+        crate::user32::window::DestroyWindow(hwnd as _);
+        return DMLERR_INVALIDPARAMETER;
+    }
     let mut s = store();
     let Some(id) = s.next_id.checked_add(1) else {
+        drop(s);
+        crate::user32::window::DestroyWindow(hwnd as _);
+        return DMLERR_LOW_MEMORY;
+    };
+    let flags = flags | APPCMD_FILTERINITS;
+    let Some(server) = win32u::register_dde_client(hwnd, id, flags) else {
         drop(s);
         crate::user32::window::DestroyWindow(hwnd as _);
         return DMLERR_LOW_MEMORY;
@@ -228,6 +245,7 @@ unsafe fn initialize(
     s.instances.insert(
         id,
         Instance {
+            server,
             tid,
             callback,
             hwnd,
@@ -235,7 +253,7 @@ unsafe fn initialize(
             closing: false,
             borrowed: HashMap::new(),
             unicode,
-            flags: flags | APPCMD_FILTERINITS,
+            flags,
             error: 0,
             strings: HashMap::new(),
         },
@@ -512,6 +530,25 @@ fn object_size(count: u32, offset: u32) -> Result<u32, u32> {
     Ok(end)
 }
 
+// USER32 SetLastDDEMLError (26100.712 RVA 0x38854). Keep the error on
+// the originating instance and release the store before entering monitors.
+fn data_error(mut s: MutexGuard<'_, Store>, id: u32, error: u32) -> usize {
+    let inst = s.instances.get_mut(&id).unwrap();
+    inst.error = error;
+    if inst.flags & APPCLASS_MONITOR != 0 || inst.closing {
+        return 0;
+    }
+    let tid = i64::from(inst.tid as i32);
+    drop(s);
+    let mut payload = [0u8; 24];
+    payload[..4].copy_from_slice(&24u32.to_le_bytes());
+    payload[4..8].copy_from_slice(&error.to_le_bytes());
+    payload[8..12].copy_from_slice(&unsafe { crate::kernel32::time::GetTickCount() }.to_le_bytes());
+    payload[16..].copy_from_slice(&tid.to_le_bytes());
+    let _ = win32u::dispatch_dde_error(payload);
+    0
+}
+
 pub unsafe extern "win64" fn DdeCreateDataHandle(
     id: u32,
     src: *const u8,
@@ -522,19 +559,17 @@ pub unsafe extern "win64" fn DdeCreateDataHandle(
     flags: u32,
 ) -> usize {
     let mut s = store();
-    let Some(inst) = s.instance(id) else { return 0 };
+    if s.instance(id).is_none() {
+        return 0;
+    }
     if flags & !HDATA_APPOWNED != 0
         || (!src.is_null() && count > 0 && !guest::valid(src as usize, count as usize, false))
     {
-        inst.error = DMLERR_INVALIDPARAMETER;
-        return 0;
+        return data_error(s, id, DMLERR_INVALIDPARAMETER);
     }
     let size = match object_size(count, offset) {
         Ok(size) => size,
-        Err(error) => {
-            inst.error = error;
-            return 0;
-        }
+        Err(error) => return data_error(s, id, error),
     };
     let data = Data {
         owner: id,
@@ -547,14 +582,12 @@ pub unsafe extern "win64" fn DdeCreateDataHandle(
     };
     let h = GlobalAlloc(DATA_FLAGS, HEADER + size as usize);
     if h.is_null() {
-        inst.error = DMLERR_LOW_MEMORY;
-        return 0;
+        return data_error(s, id, DMLERR_LOW_MEMORY);
     }
     let ptr = GlobalLock(h).cast::<u8>();
     if ptr.is_null() {
         GlobalFree(h);
-        inst.error = DMLERR_MEMORY_ERROR;
-        return 0;
+        return data_error(s, id, DMLERR_MEMORY_ERROR);
     }
     ptr.cast::<[u16; 2]>().write_unaligned(data.header());
     if !src.is_null() && count != 0 {

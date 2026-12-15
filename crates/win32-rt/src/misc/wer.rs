@@ -20,6 +20,9 @@ mod retail;
 pub use retail::*;
 mod wer52;
 mod store58;
+mod archive271;
+pub use archive271::{WerpOpenUserArchive, WerpOpenUserQueue};
+// @exports WerpOpenUserArchive WerpOpenUserQueue
 mod param168;
 mod werr187;
 // @exports WerpAddAppCompatData
@@ -27,11 +30,32 @@ pub use werr187::WerpAddAppCompatData;
 // @exports WerpAddSecondaryParameter WerpGetNumSecParams WerpGetSecParamByIndex WerpAddTextToReport
 pub use param168::{WerpAddSecondaryParameter, WerpGetNumSecParams, WerpGetSecParamByIndex, WerpAddTextToReport};
 mod wer110;
+mod owned399;
+pub(in crate::misc) use owned399::Report as MachineReport;
+pub(in crate::misc) use owned399::purge_owned_machine_reports;
+mod config394;
+mod sysprep399;
+mod upsell450;
+mod prompt450;
+mod recovery466;
+mod response622;
+pub use response622::{WerpCancelResponseDownload, WerpDownloadResponse, WerpDownloadResponseTemplate};
+// @exports WerpCancelResponseDownload WerpDownloadResponse WerpDownloadResponseTemplate
+pub use recovery466::WerpSetCallBack;
+// @exports WerpSetCallBack
+// @exports WerpShowUpsellUI WerpPromtUser
+pub use upsell450::WerpShowUpsellUI;
+pub use prompt450::WerpPromtUser;
+// @exports WerSysprepCleanup WerSysprepGeneralize
+pub use sysprep399::{WerSysprepCleanup, WerSysprepGeneralize};
+// @exports WerSysprepSpecialize WerUnattendedSetup
+pub use config394::{WerSysprepSpecialize, WerUnattendedSetup};
 pub use wer110::{WerpGetReportConsent, WerpIsDisabled, WerpGetResponseUrl, WerpArchiveReport};
 // @exports WerpGetReportConsent WerpIsDisabled WerpGetResponseUrl WerpArchiveReport
 pub use store58::*;
 // @exports WerpOpenMachineArchive WerpOpenMachineQueue WerpCloseStore WerpEnumerateStoreStart WerpEnumerateStoreNext
 // @exports WerpLoadReport WerpGetStoreLocation WerpGetStoreType WerpDeleteReport WerpGetTextFromReport
+// @exports WerpSubmitReportFromStore
 pub use wer52::*;
 // @exports WerpGetReportFinalConsent WerpGetUploadTime WerpGetResponseId
 // @exports WerpGetBucketId WerpGetWerStringData WerpDestroyWerString
@@ -191,6 +215,9 @@ struct WerReportDump {
 }
 
 struct WerReport {
+    download: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    callback: Option<std::sync::Arc<recovery466::CallbackEntry>>,
+    dispatching: bool,
     ext: Box<retail::RetailReportExt>,
     submission: wer52::Submission,
     store: store58::StoreReportExt,
@@ -522,6 +549,9 @@ pub unsafe extern "win64" fn WerReportCreate(
     }
 
     let mut report = WerReport {
+        download: None,
+        callback: None,
+        dispatching: false,
         ext: Box::new(retail::RetailReportExt::new()),
         submission: Default::default(),
         store: Default::default(),
@@ -667,9 +697,9 @@ pub unsafe extern "win64" fn WerReportSubmit(
     dwFlags: u32,
     pSubmitResult: *mut u32,
 ) -> HRESULT {
-    if hReportHandle.is_null() || crate::kernel32::memory::inaccessible(pSubmitResult as usize, 4, true).is_some() {
+    let Some(output) = crate::kernel32::guest::WatchedDword::capture(pSubmitResult) else {
         return E_INVALIDARG;
-    }
+    };
     if consent == 0 || consent >= WER_CONSENT_MAX {
         return E_INVALIDARG;
     }
@@ -677,6 +707,16 @@ pub unsafe extern "win64" fn WerReportSubmit(
     let Some(report) = st.reports.get_mut(&(hReportHandle as usize)) else {
         return E_INVALIDARG;
     };
+    if report.store.loaded {
+        if report.store.submitted {
+            drop(st);
+            if !output.write(WER_REPORT_FAILED) {
+                return E_INVALIDARG;
+            }
+            return hresult_from_win32(5023);
+        }
+        report.store.submitted = true;
+    }
     report.submission.final_consent = consent;
     let cancelled = report.submission.cancelled || consent == WER_CONSENT_DENIED;
     let set_params = report.params.iter().filter(|p| p.is_some()).count();
@@ -714,10 +754,10 @@ pub unsafe extern "win64" fn WerReportSubmit(
     let exception = report.dumps.iter().find_map(|dump| dump.exception_code)
         .filter(|code| code & 0xc000_0000 == 0xc000_0000);
     drop(st);
-    std::ptr::write_unaligned(pSubmitResult, result);
-    if recover {
-        crate::kernel32::process::recover_submitted_application(exception);
+    if !output.write(result) {
+        return E_INVALIDARG;
     }
+    recovery466::run_submit_callbacks_and_recovery(hReportHandle, result, recover, exception);
     S_OK
 }
 
@@ -727,6 +767,9 @@ pub unsafe extern "win64" fn WerReportCloseHandle(hReportHandle: HANDLE) -> HRES
     }
     let mut st = wer_state().lock().unwrap_or_else(|e| e.into_inner());
     let removed = st.reports.remove(&(hReportHandle as usize));
+    if let Some(cancel) = removed.as_ref().and_then(|report| report.download.as_ref()) {
+        cancel.store(true, Ordering::Release);
+    }
     drop(st); // Report destruction can close a duplicated token.
     if removed.is_some() {
         S_OK

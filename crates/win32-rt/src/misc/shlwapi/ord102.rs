@@ -9,6 +9,8 @@
 //! - `#398` `MLHtmlHelpW`
 //! - `#414` `SHHtmlHelpOnDemandW`
 //! - `#415` `SHHtmlHelpOnDemandA`
+//! - `#482` `SHMessageBoxHelpA`
+//! - `#483` `SHMessageBoxHelpW`
 //! - `#488` `SHConvertGraphicsFile`
 //!
 //! # Retail PE/PDB verification
@@ -94,15 +96,18 @@
 //!     forward directly to `_HtmlHelpA@16` (`0x4f261`) / `_HtmlHelpW@16` (`0x4f31b`).
 //!   - `#488` (`0x41e9c`) identical `SHConvertGraphicsFile` flow.
 //!
-//! # Withheld / unwired ordinals (unbacked modal UI)
-//! - `#482` `SHMessageBoxHelpA` (XP `0x64a8c`, WS03 `0x45498`, Vista `0x4a5d2`) and
-//!   `#483` `SHMessageBoxHelpW` (XP `0x64b30`, WS03 `0x4553c`, Vista `0x4a67a`):
-//!   `int WINAPI SHMessageBoxHelpA/W(HWND, LPCSTR/LPCWSTR, LPCSTR/LPCWSTR, UINT, HRESULT, const HRESULTHELPMAPPING *, DWORD)`.
-//!   Exclusively invoke modal `DialogBoxParamA(g_hinst, #0x131, ...)` wrapping
-//!   `MessageBoxW(..., uType | MB_HELP)` and `WM_HELP` -> `HtmlHelpA`. The runtime
-//!   has no `MB_HELP` modal dialog surface (`user32::misc::msgbox` rejects
-//!   `MB_HELP` with `ERROR_NOT_SUPPORTED`) and no embedded shlwapi dialog template
-//!   `#0x131`. Both remain intentionally unwired.
+//! - Windows Server 2003 SP2 x64 `shlwapi.dll` 6.0.3790.4603 matching
+//!   `shlwapi.pdb` (`EA1B523D743A47C193C1EE9094F33D8B2`):
+//!   - `#482` `SHMessageBoxHelpA` (`0x6ba60`) and `#483` `SHMessageBoxHelpW`
+//!     (`0x6bc20`), implemented in child module [`help434`]:
+//!     `int WINAPI SHMessageBoxHelpA/W(HWND, LPCSTR/LPCWSTR, LPCSTR/LPCWSTR, UINT, HRESULT, const HRESULTHELPMAPPING *, DWORD)`.
+//!     Uses 24-byte `{hr, pad, ANSI file, ANSI topic}` entries even for `W`,
+//!     first matching `hr` else default `ERROR_NO_NETWORK` (`0x800704c6`) ->
+//!     `tshoot00.chm>windefault` / `w0networking.htm`, `WCHAR[1024]` /
+//!     `WCHAR[256]` ANSI conversion (empty on failure/NULL), `#0x131` wrapper
+//!     dialog owning the modal message box, `"\n\nFor more information, click Help."`
+//!     suffix when matched (else stripping `MB_HELP`), and
+//!     `WM_HELP` -> guest `HtmlHelpA` `#14` command `0`.
 //!
 //! Strictly guest-local: operates only on guest memory, guest registry keys,
 //! guest windows/timers, guest classic ETW sessions, guest named events, guest
@@ -128,6 +133,9 @@ use std::mem::size_of;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, Once, OnceLock};
+
+mod help434;
+pub(super) use help434::{SHMessageBoxHelpA, SHMessageBoxHelpW};
 
 const CHANNEL: &str = "shlwapi::ord102";
 
@@ -1001,7 +1009,7 @@ unsafe fn query_hhctrl_path() -> Option<String> {
     Some(String::from_utf8_lossy(&slice[..nul]).into_owned())
 }
 
-unsafe fn dispatch_html_help<L: HtmlHelpLoader>(
+unsafe fn dispatch_html_help<L: HtmlHelpLoader + ?Sized>(
     loader: &L,
     hwnd_caller: HWND,
     psz_file: usize,
@@ -1597,6 +1605,8 @@ mod tests {
             (398, "MLHtmlHelpW", MLHtmlHelpW as *const ()),
             (414, "SHHtmlHelpOnDemandW", SHHtmlHelpOnDemandW as *const ()),
             (415, "SHHtmlHelpOnDemandA", SHHtmlHelpOnDemandA as *const ()),
+            (482, "SHMessageBoxHelpA", SHMessageBoxHelpA as *const ()),
+            (483, "SHMessageBoxHelpW", SHMessageBoxHelpW as *const ()),
             (
                 488,
                 "SHConvertGraphicsFile",

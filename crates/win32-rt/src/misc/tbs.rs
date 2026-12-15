@@ -1,5 +1,6 @@
 //! TPM Base Services for a guest without a TPM device or TBS driver.
-//! The runtime exposes no TPM contexts, device identities or hardware operations.
+//! A guest may read its own cached public digest. No host identity, TPM
+//! contexts, provisioning service or hardware operations are exposed.
 //!
 //! Wine 12.0-rc2 dlls/tbs/tbs.spec, dlls/tbs/tbs.c and include/tbs.h
 //! (Copyright 2021 Alex Henrie, LGPL-2.1-or-later). The Windows SDK tbs.h
@@ -13,6 +14,9 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[];
 
 mod retail;
+mod digest611;
+// @exports GetDeviceIDWithTimeout
+pub use digest611::GetDeviceIDWithTimeout;
 pub use retail::{Tbsi_Create_Attestation_From_Log, Tbsi_FilterLog, Tbsi_ShaHash};
 // @exports Tbsi_Create_Attestation_From_Log Tbsi_FilterLog Tbsi_ShaHash
 
@@ -93,28 +97,13 @@ pub unsafe extern "win64" fn Tbsi_GetDeviceInfo(size: u32, info: *mut c_void) ->
 }
 
 // tbs.h exposes these as HRESULTs, unlike the TBS_RESULT log queries.
-// There is no guest attestation identity, including a software fallback.
-// Keep Wine's GetDeviceIDString E_NOTIMPL and preserve every caller buffer.
-fn device_id<T>(buf: *mut T, count: u32, used: *mut u32, protected: *mut i32) -> i32 {
-    if invalid_output(used)
-        || (!protected.is_null() && invalid_output(protected))
-        || (count != 0
-            && (buf.is_null()
-                || inaccessible(buf as usize, count as usize * size_of::<T>(), true).is_some()))
-    {
-        return crate::types::E_INVALIDARG;
-    }
-    log::warn!("TBS device identity: no guest TPM or attestation provider (E_NOTIMPL)");
-    crate::types::E_NOTIMPL
-}
-
 pub unsafe extern "win64" fn GetDeviceIDString(
     buf: *mut u16,
     count: u32,
     used: *mut u32,
     protected: *mut i32,
 ) -> i32 {
-    device_id(buf, count, used, protected)
+    digest611::string(buf, count, used, protected)
 }
 
 pub unsafe extern "win64" fn GetDeviceID(
@@ -123,7 +112,7 @@ pub unsafe extern "win64" fn GetDeviceID(
     used: *mut u32,
     protected: *mut i32,
 ) -> i32 {
-    device_id(buf, size, used, protected)
+    GetDeviceIDWithTimeout(buf, size, used, 0, protected)
 }
 
 // Context-taking APIs cannot accept an arbitrary handle in this profile.
@@ -220,7 +209,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn no_guest_aik_or_log_leaves_output_untouched() {
+    fn only_device_string_clears_outputs_without_a_guest_aik_or_log() {
         use std::ptr::null_mut;
         unsafe {
             let mut bytes = [0xabu8; 30];
@@ -231,14 +220,21 @@ mod tests {
                 GetDeviceIDString(buf.cast(), 8, used, protected),
                 crate::types::E_NOTIMPL
             );
+            let mut cleared = [0xab; 30];
+            cleared[1..3].fill(0);
+            cleared[17..25].fill(0);
+            assert_eq!(bytes, cleared);
+            bytes.fill(0xab);
             assert_eq!(
                 GetDeviceID(buf, 16, used, protected),
                 crate::types::E_NOTIMPL
             );
             assert_eq!(
                 GetDeviceIDString(null_mut(), 1, used, protected),
-                crate::types::E_INVALIDARG
+                crate::types::E_NOTIMPL
             );
+            assert_eq!((used.read_unaligned(), protected.read_unaligned()), (0, 0));
+            bytes.fill(0xab);
             assert_eq!(
                 GetDeviceID(null_mut(), 0, null_mut(), null_mut()),
                 crate::types::E_INVALIDARG

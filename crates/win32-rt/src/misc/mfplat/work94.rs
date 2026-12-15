@@ -31,21 +31,23 @@
 use std::ffi::c_void;
 use std::mem::offset_of;
 use std::ptr::{null_mut, write_unaligned};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use crate::com::{
     com_add_ref, com_release, guid, register_vtable, ComObj, Guid, IID_IUnknown,
 };
+use crate::handles;
 use crate::kernel32::file::{
-    CreateIoCompletionPort, GetQueuedCompletionStatus, PostQueuedCompletionStatus,
-    INVALID_HANDLE_VALUE, OVERLAPPED,
+    CreateIoCompletionPort, IoCompletionPort, IocpDequeue, is_io_success_status,
+    ntstatus_to_win32_local,
 };
 use crate::kernel32::memory::inaccessible;
 use crate::kernel32::process::GetLastError;
-use crate::kernel32::threads::CloseHandle;
 use crate::misc::mf::IID_IMFClock;
 use crate::misc::mferror::MF_E_PLATFORM_NOT_INITIALIZED;
-use crate::misc::rtworkq::active_generation;
+use crate::misc::rtworkq::{active_generation, platform_record, started_generation};
 use crate::types::{E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_POINTER, HANDLE, HRESULT, S_OK};
 
 use super::async_work::{capture_io_result, dispatch_io_result};
@@ -79,13 +81,6 @@ const CLOCK_TOLERANCE_HNS: u32 = 50_000;
 const CLOCK_JITTER_HNS: u32 = 1;
 const DEFAULT_MAX_SLEW: f64 = 0.25;
 const MAX_SLEW_PERCENT: u32 = 100;
-
-/// Internal sentinel completion key used to wake the I/O port pump thread on
-/// platform generation retirement.
-const IO_PORT_SHUTDOWN_KEY: usize = usize::MAX;
-const IO_PORT_POLL_TIMEOUT_MS: u32 = 50;
-const ERROR_INVALID_HANDLE: u32 = 6;
-const ERROR_ABANDONED_WAIT_0: u32 = 735;
 
 /// UTF-16LE NUL-terminated `"TimeManager\\MaxSystemTimeSlewPercent"` (RVA `0x479f0`).
 const CONFIG_MAX_SLEW_PERCENT: &[u16] = &[
@@ -497,6 +492,17 @@ pub(in crate::misc) unsafe fn read_queue_assignment() -> bool {
 struct ActiveIoPort {
     generation: u64,
     handle: usize,
+    port: Arc<IoCompletionPort>,
+    retired: Arc<AtomicBool>,
+    projected: bool,
+}
+
+impl Drop for ActiveIoPort {
+    fn drop(&mut self) {
+        self.retired.store(true, Ordering::Release);
+        self.port.wake_dispatcher(self.generation);
+        handles::close_owned(self.handle as HANDLE, self.port.as_ref());
+    }
 }
 
 static IO_PORT: Mutex<Option<ActiveIoPort>> = Mutex::new(None);
@@ -505,57 +511,39 @@ static IO_PORT: Mutex<Option<ActiveIoPort>> = Mutex::new(None);
 // generation under IO_PORT. A concurrent restart may already own a new port.
 pub(in crate::misc) unsafe fn retire_io_port(generation: u64) {
     let mut guard = IO_PORT.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(port) = guard.take_if(|p| p.generation == generation) {
-        let _ = PostQueuedCompletionStatus(port.handle as HANDLE, 0, IO_PORT_SHUTDOWN_KEY, null_mut());
-    }
+    drop(guard.take_if(|p| p.generation == generation));
 }
 
-fn io_port_worker(port_raw: usize, generation: u64) -> u32 {
-    let port = port_raw as HANDLE;
-    while active_generation() == Some(generation) {
-        let mut bytes = 0u32;
-        let mut key = 0usize;
-        let mut overlapped: *mut OVERLAPPED = null_mut();
-        let ok = unsafe {
-            GetQueuedCompletionStatus(
-                port,
-                &mut bytes,
-                &mut key,
-                &mut overlapped,
-                IO_PORT_POLL_TIMEOUT_MS,
-            )
+fn io_port_worker(port: Arc<IoCompletionPort>, generation: u64, retired: Arc<AtomicBool>) -> u32 {
+    // A duplicate may consume the wake, so also bound the wait. A guest
+    // completion key is never an instruction to retire the worker.
+    let timeout = Some(Duration::from_millis(50));
+    while !retired.load(Ordering::Acquire) {
+        let IocpDequeue::Packets(packets) = port.dequeue_up_to_duration(1, timeout, false) else {
+            continue;
         };
-        if active_generation() != Some(generation) {
+        if retired.load(Ordering::Acquire) || started_generation() != Some(generation) {
             break;
         }
-        if overlapped.is_null() {
-            if ok != 0 {
-                continue;
-            }
-            let err = unsafe { GetLastError() };
-            if err == ERROR_INVALID_HANDLE || err == ERROR_ABANDONED_WAIT_0 {
-                break;
-            }
-            continue;
-        }
+        let Some(pkt) = packets.first() else { continue };
         // Mirror Win7 CCompletionPortNT::Get (RVA 0x32686..0x3270b):
         // - key == 0: dispatch completed MFASYNCRESULT (OVERLAPPED at +0x08)
         //   with dwBytesTransferred and hrStatusResult on the IO work queue.
         // A guest can post arbitrary packets. There is no internal producer
         // transferring a cancellation reference on key 1, so never release
         // someone else's reference based solely on that key.
-        if key == 0 {
-            let hr = if ok != 0 {
+        if pkt.key == 0 && pkt.overlapped != 0 {
+            let hr = if is_io_success_status(pkt.internal_status) {
                 S_OK
             } else {
-                let err = unsafe { GetLastError() };
+                let err = ntstatus_to_win32_local(pkt.internal_status);
                 if err == 0 {
                     E_FAIL
                 } else {
                     hresult_from_win32(err)
                 }
             };
-            if let Some(result) = capture_io_result(overlapped as usize, hr, bytes) {
+            if let Some(result) = capture_io_result(pkt.overlapped, hr, pkt.bytes as u32) {
                 let _ = dispatch_io_result(
                     MFASYNC_CALLBACK_QUEUE_IO,
                     generation,
@@ -566,54 +554,60 @@ fn io_port_worker(port_raw: usize, generation: u64) -> u32 {
         }
     }
 
-    {
-        let mut guard = IO_PORT.lock().unwrap_or_else(|e| e.into_inner());
-        if guard
-            .as_ref()
-            .is_some_and(|active| active.generation == generation && active.handle == port_raw)
-        {
-            *guard = None;
-        }
-    }
-    unsafe { CloseHandle(port) };
+    port.remove_dispatcher_wake(generation);
     0
 }
 
-unsafe fn ensure_io_port(generation: u64) -> Option<HANDLE> {
+fn with_io_port<T>(generation: u64, query: impl FnOnce(&mut ActiveIoPort) -> T) -> Option<T> {
     let mut guard = IO_PORT.lock().unwrap_or_else(|e| e.into_inner());
-    if active_generation() != Some(generation) {
+    if started_generation() != Some(generation) {
         return None;
     }
-    if let Some(active) = guard.as_ref() {
-        if active.generation == generation && crate::handles::get(active.handle as HANDLE).is_some() {
-            return Some(active.handle as HANDLE);
+    if guard.as_ref().is_none_or(|p| p.generation != generation) {
+        let port = Arc::new(IoCompletionPort::named(None));
+        let retired = Arc::new(AtomicBool::new(false));
+        let active = ActiveIoPort {
+            generation,
+            handle: handles::insert(port.clone()) as usize,
+            port: port.clone(),
+            retired: retired.clone(),
+            projected: false,
+        };
+        crate::thread::spawn(
+            Box::new(move || io_port_worker(port, generation, retired)),
+            256 * 1024,
+            false,
+            false,
+        ).ok()?;
+        *guard = Some(active);
+    }
+    let active = guard.as_mut()?;
+    // Preserve existing file associations even if the caller closed the
+    // borrowed handle. Replace only the handle, never the port or worker.
+    let replaced = handles::get_as::<IoCompletionPort>(active.handle as HANDLE)
+        .is_none_or(|port| !Arc::ptr_eq(&port, &active.port));
+    if replaced {
+        active.handle = handles::insert(active.port.clone()) as usize;
+        if active.projected {
+            active.projected = platform_record(generation, active.handle) != 0;
         }
-        let old_port = active.handle as HANDLE;
-        let _ = PostQueuedCompletionStatus(old_port, 0, IO_PORT_SHUTDOWN_KEY, null_mut());
-        *guard = None;
     }
+    (started_generation() == Some(generation)).then(|| query(active))
+}
 
-    let handle = CreateIoCompletionPort(INVALID_HANDLE_VALUE, null_mut(), 0, 0);
-    if handle.is_null() {
-        return None;
-    }
-    let handle_raw = handle as usize;
-    let spawned = crate::thread::spawn(
-        Box::new(move || io_port_worker(handle_raw, generation)),
-        256 * 1024,
-        false,
-        false,
-    )
-    .is_ok();
-    if !spawned {
-        let _ = CloseHandle(handle);
-        return None;
-    }
-    *guard = Some(ActiveIoPort {
-        generation,
-        handle: handle_raw,
-    });
-    Some(handle)
+fn ensure_io_port(generation: u64) -> Option<HANDLE> {
+    with_io_port(generation, |p| p.handle as HANDLE)
+}
+
+/// Win7 MFGetPlatform, RVA d1ec. Only the data fields used by the socket
+/// helpers and IOCP accessor are exposed, not callable C++ work queues.
+pub unsafe extern "win64" fn MFGetPlatform() -> *const c_void {
+    let Some(generation) = started_generation() else { return std::ptr::null() };
+    with_io_port(generation, |active| {
+        let addr = platform_record(generation, active.handle);
+        active.projected = addr != 0;
+        addr as *const c_void
+    }).unwrap_or(std::ptr::null())
 }
 
 /// Retail Win7 SP1 x64 `mfplat.dll` RVA `0x28450..0x28463`
@@ -668,12 +662,12 @@ mod tests {
     };
     use crate::com::{com_call_qi, com_call_release, com_call_slot, ComPtr};
     use crate::kernel32::file::{ConnectNamedPipe, CreateFileW, CreateNamedPipeW, ReadFile, WriteFile};
+    use crate::kernel32::file::{PostQueuedCompletionStatus, INVALID_HANDLE_VALUE, OVERLAPPED};
+    use crate::kernel32::threads::CloseHandle;
     use crate::kernel32::threads::{CreateEventW, SetEvent, WaitForSingleObject};
     use crate::types::{BOOL, FALSE, TRUE};
     use std::ptr::addr_of_mut;
     use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
-    use std::sync::Arc;
-    use std::time::Duration;
 
     use super::super::{
         startup_ref_count, IID_IMFAsyncCallback, MFCreateAsyncResult, MFShutdown, MFStartup, MFSTARTUP_FULL,
@@ -1073,6 +1067,28 @@ mod tests {
             // Duplicate association on the same handle fails (ERROR_INVALID_PARAMETER).
             assert_eq!(MFJoinIoPort(srv), E_INVALIDARG);
 
+            // A borrowed handle can be closed by a caller. Recreate its
+            // name in the table without orphaning the already joined pipe.
+            let platform = MFGetPlatform().cast::<usize>();
+            assert!(!platform.is_null());
+            let queue = platform.read_unaligned() as *const u8;
+            let completion = queue.add(0x78).cast::<usize>().read_unaligned() as *const u8;
+            let borrowed = completion.add(0x80).cast::<HANDLE>();
+            assert_eq!(borrowed.read_unaligned(), port1);
+            let original = handles::get_as::<IoCompletionPort>(port1).unwrap();
+            assert_eq!(CloseHandle(port1), TRUE);
+            let port2 = MFGetIoPortHandle();
+            assert_ne!(port2, port1);
+            assert!(Arc::ptr_eq(&original, &handles::get_as::<IoCompletionPort>(port2).unwrap()));
+            assert_eq!(borrowed.read_unaligned(), port2);
+            assert_eq!(MFGetPlatform().cast::<usize>(), platform);
+            let duplicate = handles::duplicate(port2).unwrap();
+            let protected = handles::HANDLE_FLAG_PROTECT_FROM_CLOSE;
+            assert!(handles::set_flags(port2, protected, protected));
+            assert!(!handles::close(port2));
+            let unrelated = IoCompletionPort::named(None);
+            assert!(!handles::close_owned(port2, &unrelated));
+
             let ev2 = CreateEventW(null_mut(), TRUE, FALSE, std::ptr::null());
             let (cb2, st2) = make_test_callback(ev2);
             let mut ar2: Object = null_mut();
@@ -1101,7 +1117,8 @@ mod tests {
             let _ = CloseHandle(srv);
 
             assert_eq!(MFShutdown(), S_OK);
-            std::thread::sleep(Duration::from_millis(80));
+            assert!(handles::get(port2).is_none());
+            assert!(handles::close(duplicate));
         }
     }
 }

@@ -17,7 +17,7 @@ use crate::types::{now_filetime, LPCSTR};
 use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 const WMI_ENABLE_EVENTS: u32 = 4;
 const WMI_DISABLE_EVENTS: u32 = 5;
@@ -29,9 +29,82 @@ const ERROR_INVALID_FLAGS: u32 = 1004;
 
 pub(super) struct Registration {
     pub(super) id: Guid,
-    pub(super) callback: usize,
-    pub(super) context: usize,
+    host_owned: bool,
+    control: Control,
     pub(super) classes: BTreeMap<u64, Guid>,
+}
+
+enum Control {
+    Callback(usize, usize),
+    Filter(EnablePolicy, Option<Subscription>),
+}
+
+impl Registration {
+    pub(super) fn callback(&self) -> Option<(usize, usize)> {
+        match self.control {
+            Control::Callback(callback, context) => Some((callback, context)),
+            Control::Filter(..) => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum EnablePolicy {
+    FirstUntilDisable,
+    Latest,
+}
+
+/// Private classic providers whose entire control action is to latch the
+/// raw logger, level and flags. Install the initial snapshot and process
+/// changes under the same ETW lock. No callback, guest pointer or dispatcher
+/// wait is needed, including when initialized from another ETW callback.
+pub(crate) struct ClassicLogger(Mutex<Option<u64>>);
+
+impl ClassicLogger {
+    pub(crate) const fn new() -> Self {
+        Self(Mutex::new(None))
+    }
+
+    pub(crate) fn register(&self, id: Guid, class: Guid, policy: EnablePolicy) -> Result<(), u32> {
+        let mut handle = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if handle.is_some() {
+            return Ok(());
+        }
+        let mut t = state();
+        if t.providers.len() + t.classic.len() >= MAX_PROVIDERS {
+            return Err(NO_RESOURCES);
+        }
+        let initial = match policy {
+            EnablePolicy::FirstUntilDisable => t.subscriptions(id).next(),
+            EnablePolicy::Latest => t.subscriptions(id).last(),
+        };
+        let registration = t.handle();
+        let class_handle = t.handle();
+        t.classic.insert(registration, Registration {
+            id,
+            host_owned: true,
+            control: Control::Filter(policy, initial),
+            classes: BTreeMap::from([(class_handle, class)]),
+        });
+        *handle = Some(registration);
+        Ok(())
+    }
+
+    pub(crate) fn current(&self) -> Option<(u64, u8, u32)> {
+        let handle = (*self.0.lock().unwrap_or_else(|e| e.into_inner()))?;
+        match state().classic.get(&handle)?.control {
+            Control::Filter(_, Some(s)) => Some((s.classic_handle, s.level, s.classic_flags)),
+            _ => None,
+        }
+    }
+}
+
+impl Drop for ClassicLogger {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
+            classic_unregister(handle);
+        }
+    }
 }
 
 thread_local! {
@@ -61,15 +134,24 @@ fn copy<const N: usize>(source: *const u8) -> Result<[u8; N], u32> {
 
 impl State {
     pub(super) fn classic_notifications(
-        &self,
+        &mut self,
         id: Guid,
         sub: Subscription,
         enabled: bool,
     ) -> Vec<Notification> {
         self.classic
-            .iter()
+            .iter_mut()
             .filter_map(|(&handle, registration)| {
-                (registration.id == id).then_some(Notification {
+                if registration.id != id {
+                    return None;
+                }
+                if let Control::Filter(policy, current) = &mut registration.control {
+                    if !enabled || current.is_none() || matches!(policy, EnablePolicy::Latest) {
+                        *current = enabled.then_some(sub);
+                    }
+                    return None;
+                }
+                Some(Notification {
                     kind: CallbackKind::Classic,
                     handle,
                     source: id,
@@ -148,11 +230,11 @@ pub(crate) unsafe fn classic_register(
         return ERROR_INVALID_PARAMETER;
     }
     register_inner(
-        callback, context, control, count, classes, image, resource, out,
+        callback, context, control, count, classes, image, resource, out, false,
     )
 }
 
-/// Internal Concurrency Runtime providers supply a statically linked control
+/// Internal providers supply a statically linked control
 /// routine. It must already be installed with register_native_va. Never
 /// construct this typed callback from a guest address.
 #[allow(clippy::too_many_arguments)]
@@ -175,6 +257,7 @@ pub(crate) unsafe fn classic_register_host(
         image,
         resource,
         out,
+        true,
     )
 }
 
@@ -188,6 +271,7 @@ unsafe fn register_inner(
     image: *const u8,
     resource: *const u8,
     out: *mut u64,
+    host_owned: bool,
 ) -> u32 {
     if callback.is_null() || out.is_null() || (count > 0 && classes.is_null()) {
         return ERROR_INVALID_PARAMETER;
@@ -236,8 +320,8 @@ unsafe fn register_inner(
         registration,
         Registration {
             id,
-            callback: callback as usize,
-            context: context as usize,
+            host_owned,
+            control: Control::Callback(callback as usize, context as usize),
             classes: handles,
         },
     );
@@ -256,10 +340,21 @@ unsafe fn register_inner(
 }
 
 pub(crate) fn classic_unregister(registration: u64) -> u32 {
+    unregister_inner(registration, true)
+}
+
+pub(crate) fn classic_unregister_guest(registration: u64) -> u32 {
+    unregister_inner(registration, false)
+}
+
+fn unregister_inner(registration: u64, internal: bool) -> u32 {
     let mut t = state();
-    if t.classic.remove(&registration).is_none() {
+    // Builtins retain their private registration for the DLL lifetime.
+    // A guessed handle must not detach their callbacks from an active session.
+    if t.classic.get(&registration).is_none_or(|r| r.host_owned && !internal) {
         return ERROR_INVALID_PARAMETER;
     }
+    t.classic.remove(&registration);
     while t.in_callback == Some(registration) && !DISPATCHING.get() {
         t = WAKE.wait(t).unwrap_or_else(|e| e.into_inner());
     }
@@ -1047,6 +1142,74 @@ mod tests {
             assert_eq!(StopTraceA(session, null(), props.as_mut_ptr()), 0);
             assert_eq!(classic_unregister(reg), 0);
             assert_eq!(send(WPP_GUID, list), ERROR_INVALID_HANDLE);
+        }
+    }
+
+    #[test]
+    fn private_loggers_retry_capacity_and_latch_each_enable_in_order() {
+        unsafe {
+            let id = [0x64; 16];
+            let class = [0x65; 16];
+            let mut properties = [0u8; 256];
+            let s = session(&mut properties, b"local-private-classic\0");
+            let configure = |code, level, flags| {
+                assert_eq!(EnableTraceEx2(s, id.as_ptr(), code, level, flags, 0, u32::MAX, null()), 0);
+            };
+            configure(1, 160, 0);
+            let first = ClassicLogger::new();
+            let latest = ClassicLogger::new();
+            let mut filled = Vec::new();
+            for _ in 0..MAX_PROVIDERS {
+                let provider = ClassicLogger::new();
+                if provider.register(class, class, EnablePolicy::Latest).is_err() {
+                    break;
+                }
+                filled.push(provider);
+            }
+            assert_eq!(first.register(id, class, EnablePolicy::FirstUntilDisable), Err(NO_RESOURCES));
+            assert!(first.current().is_none());
+            drop(filled);
+
+            std::thread::scope(|scope| {
+                for _ in 0..8 {
+                    scope.spawn(|| first.register(id, class, EnablePolicy::FirstUntilDisable).unwrap());
+                }
+            });
+            let count = || state().classic.values().filter(|p| p.id == id).count();
+            assert_eq!(count(), 1);
+            let (logger, level, flags) = first.current().unwrap();
+            assert_eq!((level, flags), (160, 0));
+            latest.register(id, class, EnablePolicy::Latest).unwrap();
+            configure(1, 4, 8);
+            assert_eq!(first.current(), Some((logger, 160, 0)));
+            assert_eq!(latest.current(), Some((logger, 4, 8)));
+            configure(0, 0, 0);
+            assert!(first.current().is_none() && latest.current().is_none());
+            configure(1, 5, 16);
+            assert_ne!(first.current().unwrap().0, logger);
+            assert_eq!(first.current(), latest.current());
+            drop(first);
+            assert_eq!(count(), 1);
+            assert_eq!(StopTraceA(s, null(), properties.as_mut_ptr()), 0);
+            assert!(latest.current().is_none());
+            drop(latest);
+            assert_eq!(count(), 0);
+        }
+    }
+
+    #[test]
+    fn guest_cannot_detach_a_builtin_classic_provider() {
+        unsafe extern "win64" fn control(_: u32, _: *mut c_void, _: *mut u32, _: *const u8) -> u32 {
+            0
+        }
+        unsafe {
+            let id = [0x73; 16];
+            let mut handle = 0;
+            assert_eq!(classic_register_host(
+                control, null_mut(), id.as_ptr(), 0, null_mut(), null(), null(), &mut handle,
+            ), 0);
+            assert_eq!(crate::ntdll::EtwUnregisterTraceGuids(handle), ERROR_INVALID_PARAMETER);
+            assert_eq!(classic_unregister(handle), 0);
         }
     }
 

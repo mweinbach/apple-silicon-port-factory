@@ -33,6 +33,26 @@ struct KeyedMutex {
 }
 
 impl KeyedMutex {
+    fn new(key: u64, nt_only: bool, private: Vec<u8>) -> Self {
+        Self {
+            opens: 1,
+            nt_only,
+            key,
+            fence: 0,
+            private,
+            owner: None,
+            abandoned: false,
+            change: Arc::new(Condvar::new()),
+        }
+    }
+
+    fn unlock(&mut self, key: u64, fence: u64) {
+        self.key = key;
+        self.fence = fence;
+        self.owner = None;
+        self.change.notify_all();
+    }
+
     fn abandon(&mut self) {
         self.abandoned = true;
         self.owner = None;
@@ -163,19 +183,9 @@ unsafe fn create(ptr: *mut u8, extended: bool) -> Result<(), NTSTATUS> {
     table.global.try_reserve(1).map_err(|_| NO_MEMORY)?;
     let local = table.next_local()?;
     let shared = local | 2;
-    table.global.insert(
-        shared,
-        KeyedMutex {
-            opens: 1,
-            nt_only,
-            key,
-            fence: 0,
-            private,
-            owner: None,
-            abandoned: false,
-            change: Arc::new(Condvar::new()),
-        },
-    );
+    table
+        .global
+        .insert(shared, KeyedMutex::new(key, nt_only, private));
     table.local.insert(local, shared);
     ptr.add(8)
         .cast::<[u32; 2]>()
@@ -214,9 +224,110 @@ unsafe fn open(ptr: *mut u8, extended: bool) -> Result<(), NTSTATUS> {
 
 /// A process-local NT share keeps the mutex alive after the last local
 /// handle closes. Its internal key is never accepted by the legacy opener.
-pub(super) struct NtShare(u32);
+pub(crate) struct NtShare(u32);
+
+/// One COM resource open. Never put its token in `Registry::local`: a
+/// guessed guest D3DKMT handle must not unlock or destroy a DXGI open.
+pub(crate) struct LocalKey {
+    share: NtShare,
+    token: u32,
+    revoked: std::sync::atomic::AtomicBool,
+}
+
+impl LocalKey {
+    /// A removed device can no longer wait on this open or finish its GPU
+    /// writes. Other opens remain usable unless this one owned the mutex.
+    pub(crate) fn revoke(&self) {
+        let mut table = registry();
+        self.revoked.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(mutex) = table.global.get_mut(&self.share.0) {
+            if mutex.owner.is_some_and(|(_, token)| token == self.token) {
+                mutex.abandon();
+            } else {
+                mutex.change.notify_all();
+            }
+        }
+    }
+
+    pub(crate) fn owned_by_caller(&self) -> bool {
+        registry().global.get(&self.share.0).is_some_and(|mutex| {
+            mutex.owner == Some((thread::current().id(), self.token))
+        })
+    }
+
+    pub(crate) fn acquire(&self, key: u64, timeout_ms: u32) -> NTSTATUS {
+        let limit = (timeout_ms != u32::MAX).then(|| Duration::from_millis(timeout_ms.into()));
+        status(acquire_key(
+            self.token,
+            Some(self.share.0),
+            key,
+            limit,
+            |_, _| {
+                if self.revoked.load(std::sync::atomic::Ordering::Relaxed) {
+                    Err(INVALID)
+                } else {
+                    Ok(())
+                }
+            },
+        ))
+    }
+
+    pub(crate) fn release(&self, key: u64) -> NTSTATUS {
+        let mut table = registry();
+        let Some(mutex) = table.global.get_mut(&self.share.0) else {
+            return INVALID;
+        };
+        if mutex.abandoned {
+            return ABANDONED;
+        }
+        if mutex.owner != Some((thread::current().id(), self.token)) {
+            return INVALID;
+        }
+        mutex.unlock(key, 0);
+        STATUS_SUCCESS
+    }
+}
+
+impl Drop for LocalKey {
+    fn drop(&mut self) {
+        if let Some(mutex) = registry().global.get_mut(&self.share.0) {
+            if mutex.owner.is_some_and(|(_, token)| token == self.token) {
+                mutex.abandon();
+            }
+        }
+        // The retained NtShare drops after the registry lock is released.
+    }
+}
 
 impl NtShare {
+    pub(super) fn abandon(&self) {
+        if let Some(mutex) = registry().global.get_mut(&self.0) {
+            mutex.abandon();
+        }
+    }
+
+    pub(crate) fn create() -> Result<Self, NTSTATUS> {
+        let mut table = registry();
+        table.global.try_reserve(1).map_err(|_| NO_MEMORY)?;
+        let shared = table.next_local()? | 2;
+        table
+            .global
+            .insert(shared, KeyedMutex::new(0, true, Vec::new()));
+        Ok(Self(shared))
+    }
+
+    pub(crate) fn open_local(&self) -> Result<LocalKey, NTSTATUS> {
+        let mut table = registry();
+        let token = table.next_local()?;
+        let mutex = table.global.get_mut(&self.0).ok_or(INVALID)?;
+        mutex.opens = mutex.opens.checked_add(1).ok_or(NO_MEMORY)?;
+        Ok(LocalKey {
+            share: Self(self.0),
+            token,
+            revoked: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
     pub(super) fn retain(local: u32) -> Result<Self, NTSTATUS> {
         let mut table = registry();
         let key = *table.local.get(&local).ok_or(INVALID)?;
@@ -306,36 +417,53 @@ unsafe fn acquire(ptr: *mut u8, extended: bool) -> Result<(), NTSTATUS> {
     let local = ptr.cast::<u32>().read_unaligned();
     let key = ptr.add(8).cast::<u64>().read_unaligned();
     let limit = timeout(ptr.add(16).cast::<*const i64>().read_unaligned())?;
-    let start = Instant::now();
     let data = Buffer::read(ptr, 32, extended, true)?;
     let fence = ptr.add(24).cast::<u64>();
-    let owner = OWNER.try_with(|owner| owner.0).map_err(|_| INVALID)?;
-    let mut table = registry();
-    let mut waited = false;
-    loop {
-        let mutex = table.get(local).ok_or(INVALID)?;
-        if !data.matches(mutex) {
+    let result = acquire_key(local, None, key, limit, |mutex, waited| {
+        if !data.matches(mutex)
+            || (waited
+                && (!guest::valid(ptr as usize, len, true)
+                    || (data.len != 0 && !guest::valid(data.ptr as usize, data.len, true))))
+        {
             return Err(INVALID);
         }
-        if waited {
-            // A wait may outlive a guest mapping. Recheck both output spans
-            // before acquiring ownership or modifying the caller's packet.
-            if !guest::valid(ptr as usize, len, true)
-                || (data.len != 0 && !guest::valid(data.ptr as usize, data.len, true))
-            {
-                return Err(INVALID);
-            }
-        }
-        if mutex.abandoned {
-            fence.write_unaligned(0);
-            return Err(ABANDONED);
-        }
-        if mutex.owner.is_none() && mutex.key == key {
-            mutex.owner = Some((owner, local));
+        if !mutex.abandoned && mutex.owner.is_none() && mutex.key == key {
             if data.len != 0 {
                 std::ptr::copy_nonoverlapping(mutex.private.as_ptr(), data.ptr, data.len);
             }
             fence.write_unaligned(mutex.fence);
+        }
+        Ok(())
+    });
+    if matches!(result, Err(ABANDONED | TIMEOUT)) {
+        fence.write_unaligned(0);
+    }
+    result
+}
+
+fn acquire_key(
+    local: u32,
+    private_share: Option<u32>,
+    key: u64,
+    limit: Option<Duration>,
+    mut validate_and_copy: impl FnMut(&KeyedMutex, bool) -> Result<(), NTSTATUS>,
+) -> Result<(), NTSTATUS> {
+    let start = Instant::now();
+    let owner = OWNER.try_with(|owner| owner.0).map_err(|_| INVALID)?;
+    let mut table = registry();
+    let mut waited = false;
+    loop {
+        let mutex = match private_share {
+            Some(id) => table.global.get_mut(&id),
+            None => table.get(local),
+        }
+        .ok_or(INVALID)?;
+        validate_and_copy(mutex, waited)?;
+        if mutex.abandoned {
+            return Err(ABANDONED);
+        }
+        if mutex.owner.is_none() && mutex.key == key {
+            mutex.owner = Some((owner, local));
             return Ok(());
         }
 
@@ -347,7 +475,6 @@ unsafe fn acquire(ptr: *mut u8, extended: bool) -> Result<(), NTSTATUS> {
         table = if let Some(limit) = limit {
             let left = limit.saturating_sub(start.elapsed());
             if left.is_zero() {
-                fence.write_unaligned(0);
                 return Err(TIMEOUT);
             }
             change
@@ -381,10 +508,7 @@ unsafe fn release(ptr: *mut u8, extended: bool) -> Result<(), NTSTATUS> {
     if data.len != 0 {
         std::ptr::copy_nonoverlapping(data.ptr, mutex.private.as_mut_ptr(), data.len);
     }
-    mutex.key = key;
-    mutex.fence = fence;
-    mutex.owner = None;
-    mutex.change.notify_all();
+    mutex.unlock(key, fence);
     Ok(())
 }
 
@@ -425,6 +549,61 @@ mod tests {
     use super::*;
     use std::ptr::{null, null_mut};
     use std::sync::mpsc;
+
+    #[test]
+    fn local_keys_are_private_per_open_and_abandon_only_on_owner_loss() {
+        let share = NtShare::create().unwrap();
+        let a = share.open_local().unwrap();
+        let b = share.open_local().unwrap();
+        assert_eq!(a.acquire(1, 0), TIMEOUT);
+        assert_eq!(a.acquire(0, 0), STATUS_SUCCESS);
+        assert_eq!(b.release(1), INVALID);
+        assert_eq!(b.acquire(0, 1), TIMEOUT);
+        assert!(NtShare::retain(a.token).is_err());
+        assert_eq!(
+            unsafe { destroy((&a.token as *const u32).cast()) },
+            Err(INVALID)
+        );
+        drop(share.open_local().unwrap());
+        assert_eq!(a.release(1), STATUS_SUCCESS);
+        assert_eq!(b.acquire(1, 0), STATUS_SUCCESS);
+        drop(share);
+        drop(b);
+        assert_eq!(a.acquire(1, 0), ABANDONED);
+        let id = a.share.0;
+        drop(a);
+        assert!(!registry().global.contains_key(&id));
+    }
+
+    #[test]
+    fn revoked_waiter_cannot_take_a_later_handoff() {
+        let share = NtShare::create().unwrap();
+        let owner = share.open_local().unwrap();
+        let waiter = Arc::new(share.open_local().unwrap());
+        assert_eq!(owner.acquire(0, 0), STATUS_SUCCESS);
+        let other = waiter.clone();
+        let task = thread::spawn(move || other.acquire(1, 5000));
+        waiter.revoke();
+        assert_eq!(task.join().unwrap(), INVALID);
+        assert_eq!(owner.release(1), STATUS_SUCCESS);
+        assert_eq!(waiter.acquire(1, 0), INVALID);
+        assert_eq!(owner.acquire(1, 0), STATUS_SUCCESS);
+    }
+
+    #[test]
+    fn local_key_exit_abandons_even_when_the_open_survives() {
+        let share = NtShare::create().unwrap();
+        let a = share.open_local().unwrap();
+        let b = share.open_local().unwrap();
+        let a = thread::spawn(move || {
+            assert_eq!(a.acquire(0, u32::MAX), STATUS_SUCCESS);
+            a
+        })
+        .join()
+        .unwrap();
+        assert_eq!(b.acquire(0, 0), ABANDONED);
+        assert_eq!(a.release(1), ABANDONED);
+    }
 
     unsafe fn make(key: u64) -> (u32, u32) {
         let mut storage = [0xadu8; 18];

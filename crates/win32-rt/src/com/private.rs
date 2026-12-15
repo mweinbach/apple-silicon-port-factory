@@ -102,6 +102,16 @@ impl<T: Send + Sync, const N: usize> PrivateComTable<T, N> {
     }
 
     pub(crate) unsafe fn add_ref(&self, this: *mut c_void) -> u32 {
+        self.retain(this, None)
+    }
+
+    /// A previous pin keeps the state alive, but a callback may have released
+    /// the last guest reference and recycled the header for another object.
+    pub(crate) unsafe fn add_ref_pinned(&self, this: *mut c_void, state: &Arc<T>) -> u32 {
+        self.retain(this, Some(state))
+    }
+
+    unsafe fn retain(&self, this: *mut c_void, expected: Option<&Arc<T>>) -> u32 {
         if this.is_null() {
             return 0;
         }
@@ -109,7 +119,10 @@ impl<T: Send + Sync, const N: usize> PrivateComTable<T, N> {
         let Some(entry) = map.get_mut(&(this as usize)) else {
             return 0;
         };
-        if entry.refs == 0 || !Self::header_intact(entry) {
+        if entry.refs == 0
+            || expected.is_some_and(|s| !Arc::ptr_eq(s, &entry.state))
+            || !Self::header_intact(entry)
+        {
             return 0;
         }
         let Some(next) = entry.refs.checked_add(1) else {
@@ -120,6 +133,24 @@ impl<T: Send + Sync, const N: usize> PrivateComTable<T, N> {
     }
 
     pub(crate) unsafe fn release(&self, this: *mut c_void) -> (u32, Option<Arc<T>>) {
+        self.release_inner(this, None)
+    }
+
+    /// Drop a runtime-owned reference after calling guest code. The private
+    /// state, not a potentially recycled or overwritten header, proves identity.
+    pub(crate) unsafe fn release_pinned(&self, this: *mut c_void, state: &Arc<T>) {
+        self.release_pinned_count(this, state);
+    }
+
+    pub(crate) unsafe fn release_pinned_count(&self, this: *mut c_void, state: &Arc<T>) -> u32 {
+        self.release_inner(this, Some(state)).0
+    }
+
+    unsafe fn release_inner(
+        &self,
+        this: *mut c_void,
+        expected: Option<&Arc<T>>,
+    ) -> (u32, Option<Arc<T>>) {
         if this.is_null() {
             return (0, None);
         }
@@ -129,7 +160,11 @@ impl<T: Send + Sync, const N: usize> PrivateComTable<T, N> {
             let Some(entry) = map.get_mut(&addr) else {
                 return (0, None);
             };
-            if entry.refs == 0 || !Self::header_intact(entry) {
+            let matches = match expected {
+                Some(state) => Arc::ptr_eq(state, &entry.state),
+                None => Self::header_intact(entry),
+            };
+            if entry.refs == 0 || !matches {
                 return (0, None);
             }
             if entry.refs > 1 {

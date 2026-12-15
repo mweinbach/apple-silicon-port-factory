@@ -542,6 +542,19 @@ pub unsafe extern "win64" fn _TrackMouseEvent(tme: *mut u8) -> BOOL {
 
 struct AllocEntry {
     buf: Box<[u8]>,
+    identity: std::sync::Arc<()>,
+}
+
+pub(super) fn allocation_identity(addr: usize) -> Option<std::sync::Arc<()>> {
+    let table = alloc_table().lock().unwrap_or_else(|e| e.into_inner());
+    table.get(&addr).map(|entry| entry.identity.clone())
+}
+
+pub(super) fn free_original(addr: usize, identity: &std::sync::Arc<()>) {
+    let mut table = alloc_table().lock().unwrap_or_else(|e| e.into_inner());
+    if table.get(&addr).is_some_and(|entry| std::sync::Arc::ptr_eq(identity, &entry.identity)) {
+        table.remove(&addr);
+    }
 }
 
 fn alloc_table() -> &'static Mutex<HashMap<usize, AllocEntry>> {
@@ -554,6 +567,7 @@ pub unsafe extern "win64" fn Alloc(size: u32) -> *mut c_void {
     let len = sz.max(1);
     let mut entry = AllocEntry {
         buf: vec![0u8; len].into_boxed_slice(),
+        identity: std::sync::Arc::new(()),
     };
     let ptr = entry.buf.as_mut_ptr() as usize;
     alloc_table()
@@ -577,7 +591,7 @@ pub unsafe extern "win64" fn ReAlloc(old: *mut c_void, size: u32) -> *mut c_void
     let copy_len = prev.buf.len().min(sz);
     next[..copy_len].copy_from_slice(&prev.buf[..copy_len]);
     let ptr = next.as_mut_ptr() as usize;
-    tbl.insert(ptr, AllocEntry { buf: next });
+    tbl.insert(ptr, AllocEntry { buf: next, identity: std::sync::Arc::new(()) });
     ptr as *mut c_void
 }
 
@@ -3812,69 +3826,27 @@ pub unsafe extern "win64" fn CreateMappedBitmap(
     cursor::LoadBitmapW(h_instance, id_bitmap as usize as LPCWSTR)
 }
 
-// Property Sheet pages
-struct PropSheetPageData {
-    _raw: Vec<u8>,
-}
-
-fn prop_pages() -> &'static Mutex<HashMap<usize, PropSheetPageData>> {
-    static P: OnceLock<Mutex<HashMap<usize, PropSheetPageData>>> = OnceLock::new();
-    P.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-static NEXT_PROP_PAGE: AtomicUsize = AtomicUsize::new(0x5000_0001);
-
-unsafe fn create_prop_sheet_page(psp: *const u8) -> usize {
-    if psp.is_null() {
-        return 0;
-    }
-    let dw_size = std::ptr::read_unaligned(psp as *const u32) as usize;
-    if dw_size < 40 || dw_size > 4096 {
-        return 0;
-    }
-    let mut raw = vec![0u8; dw_size];
-    std::ptr::copy_nonoverlapping(psp, raw.as_mut_ptr(), dw_size);
-    let h = NEXT_PROP_PAGE.fetch_add(1, Ordering::Relaxed);
-    prop_pages()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(h, PropSheetPageData { _raw: raw });
-    h
-}
+// Property Sheet pages & modal PropertySheetW
+mod propsheet288;
 
 pub unsafe extern "win64" fn CreatePropertySheetPageA(psp: *const u8) -> usize {
-    create_prop_sheet_page(psp)
+    propsheet288::create_page_a(psp)
 }
 
 pub unsafe extern "win64" fn CreatePropertySheetPageW(psp: *const u8) -> usize {
-    create_prop_sheet_page(psp)
+    propsheet288::create_page_w(psp)
 }
 
 pub unsafe extern "win64" fn DestroyPropertySheetPage(hpage: usize) -> BOOL {
-    if hpage == 0 {
-        return FALSE;
-    }
-    let removed = prop_pages()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&hpage)
-        .is_some();
-    if removed { TRUE } else { FALSE }
+    propsheet288::destroy_page(hpage)
 }
 
 pub unsafe extern "win64" fn PropertySheetA(lppsh: *const u8) -> isize {
-    if lppsh.is_null() {
-        return -1;
-    }
-    let dw_size = std::ptr::read_unaligned(lppsh as *const u32);
-    if dw_size < 40 {
-        return -1;
-    }
-    0 // Dismissed / cancelled cleanly in non-interactive mode
+    propsheet288::property_sheet_a(lppsh)
 }
 
 pub unsafe extern "win64" fn PropertySheetW(lppsh: *const u8) -> isize {
-    PropertySheetA(lppsh)
+    propsheet288::property_sheet_w(lppsh)
 }
 
 // ---------------------------------------------------------------------------

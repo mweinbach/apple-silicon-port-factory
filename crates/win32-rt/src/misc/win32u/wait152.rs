@@ -43,7 +43,8 @@
 //! - `win32kfull!NtUserMsgWaitForMultipleObjectsEx` (`qnt2bcs5` `0x6e590`):
 //!   - Accepts `dwFlags` bits `0..=4` (`testl $0xffffffe0, %r12d` at `0x6e5fd`).
 //!   - If `(dwFlags & 0x8) != 0` (`0x6e954`), calls helper `0x25c37c(1)`
-//!     (`0x6eac5..0x6eacf`) to persistently enable bit 10.
+//!     (`0x6eac5..0x6eacf`) to enable bit 10 for this wait. Slow-path
+//!     completion clears the mask and bit 10 (`0x6ea06..0x6ea09`).
 //!   - Queue readiness helper (`0x6eae0`, checks `0x6eb3f..0x6eb63`): if
 //!     `(bit10 || (dwFlags & 0x8)) && bit9`, jumps to `0x6ef1f` calling
 //!     `KeSetEvent(pti->pEventQueueServer, 2, FALSE)` regardless of
@@ -63,13 +64,6 @@
 //!   aliases the same `RaiseFailFastException(0,0,0); return 0` stub; absent
 //!   from `0yn_yhlg/win32u.dll`, all `win32kfull.sys`/`win32kbase.sys`, and
 //!   all retail user-mode DLLs (legacy 16-bit scheduler relic). Retired.
-//! - `NtUserCheckProcessSession`: Win11 `win32kbase.sys` (`pexk4xyk` RVA
-//!   `0x11590..0x115ef`) and Win10 `win32kbase.sys` (`s4f3gs9n` RVA
-//!   `0x77420..0x7752c`), imported by `user32.dll` `#1579` `CheckProcessSession`
-//!   (`ke1f8san` `0x73340`), immediately gates on `UserUnsafeIsCurrentProcessDwm`
-//!   (`0x125a8` -> `0x12620`, `PsGetCurrentProcess() == gpepDwm`) and fails with
-//!   `FALSE` + `ERROR_ACCESS_DENIED (5)` for every non-DWM process. Omitted as
-//!   DWM-only / failure-only in normal guest processes.
 
 use crate::types::{BOOL, FALSE, TRUE};
 use crate::user32::message;
@@ -240,6 +234,7 @@ mod tests {
             );
 
             // 3. Final detach (1 -> 0) from peer wakes blocking MsgWait with WAIT_OBJECT_0 + 1.
+            assert_eq!(NtUserSetWaitForQueueAttach(TRUE), TRUE);
             cmd_tx.send(2).unwrap();
             cmd_tx.send(main_tid).unwrap();
             assert_eq!(
@@ -254,6 +249,7 @@ mod tests {
             );
 
             // 4. New attach (0 -> 1) from peer wakes blocking MsgWait with WAIT_OBJECT_0 + 1.
+            assert_eq!(NtUserSetWaitForQueueAttach(TRUE), TRUE);
             cmd_tx.send(1).unwrap();
             cmd_tx.send(main_tid).unwrap();
             assert_eq!(
@@ -269,7 +265,7 @@ mod tests {
             assert_eq!(AttachThreadInput(peer_tid, main_tid, FALSE), TRUE);
             assert_eq!(IsThreadMessageQueueAttached(0), FALSE);
 
-            // 5. MWMO_WAITFORQUEUEATTACH (0x8) persistently sets bit 10 and wakes.
+            // 5. MWMO_WAITFORQUEUEATTACH (0x8) sets bit 10 for one wait.
             assert_eq!(NtUserSetWaitForQueueAttach(FALSE), TRUE);
             cmd_tx.send(1).unwrap();
             cmd_tx.send(main_tid).unwrap();
@@ -280,7 +276,12 @@ mod tests {
             ack_rx.recv().unwrap();
             assert_eq!(IsThreadMessageQueueAttached(0), TRUE);
             assert_eq!(AttachThreadInput(peer_tid, main_tid, FALSE), TRUE);
-            // Bit 10 remained enabled persistently from 0x8 flag.
+            assert_eq!(
+                message::MsgWaitForMultipleObjectsEx(0, null(), 0, 0, 0),
+                WAIT_TIMEOUT
+            );
+            // The pending transition survives the one-shot enable.
+            assert_eq!(NtUserSetWaitForQueueAttach(TRUE), TRUE);
             assert_eq!(
                 message::MsgWaitForMultipleObjectsEx(0, null(), 0, 0, 0),
                 WAIT_OBJECT_0

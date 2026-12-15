@@ -39,9 +39,8 @@
 //!   value `AllowDeferredPrecreate` (default `FALSE`) via `SHRegGetBoolUSValueW`.
 //!
 //! # Verified omissions (blocked — no usable guest-local backend without inventing state)
-//! - `STORAGE_ClearDestinationsForAllApps` (`#540`, `0x180517588`): requires `CAutoDestListParser`
-//!   (OLE Structured Storage `.automaticDestinations-ms` `DestList`/`PropertyStore` format) and
-//!   `CDestinationList` (`.customDestinations-ms` binary parser/writer), neither implemented.
+//! - `dest411` handles known custom categories. Automatic lists still require
+//!   the structured-storage `DestList` and `PropertyStore` formats.
 //! - `#2000` (`TestHook_COperationStatusBroker_Confirm`, `0x180285550`), `#2006`
 //!   (`TestHook_OverrideFlushDelay`, `0x180324ad0`), `#2007` (`TestHook_CResultArray_AddResult`,
 //!   `0x180317d50`): private C++ object internals (`COperationStatusBroker`, `CResultSetManager`,

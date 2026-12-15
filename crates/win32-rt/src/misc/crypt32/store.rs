@@ -600,6 +600,14 @@ fn release_store_locked(st: &mut StoreState, handle: usize) -> bool {
     true
 }
 
+/// Retain the live backing object rather than following mutable CERT_CONTEXT
+/// pointers. This works for store links as well as standalone certificates.
+pub(in crate::misc) fn registered_subject_cn(handle: usize) -> Result<String, HRESULT> {
+    let original = STORE_STATE.lock().unwrap().certs.get(&handle)
+        .ok_or(CRYPT_E_NOT_FOUND as HRESULT)?.owned.original.clone();
+    original.simple_subject_cn().ok_or(E_NOTIMPL)
+}
+
 pub(super) fn lookup_spki_raw_der(spki_addr: usize) -> Option<Vec<u8>> {
     let st = STORE_STATE.lock().unwrap();
     let c = st.spki_to_cert.get(&spki_addr)?.upgrade()?;

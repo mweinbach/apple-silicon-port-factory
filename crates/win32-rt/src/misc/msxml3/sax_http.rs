@@ -553,8 +553,11 @@ unsafe fn sax_emit_node(
 }
 
 unsafe fn sax_parse_string(this: *mut ComObj<SaxReaderInner>, xml_str: &str) -> HRESULT {
-    let mut doc = XmlDocument::new();
-    let ok = doc.load_xml(xml_str);
+    let Ok(mut doc) = XmlDocument::new() else { return E_OUTOFMEMORY };
+    let ok = match doc.load_xml(xml_str) {
+        Ok(ok) => ok,
+        Err(hr) => return hr,
+    };
     // Clone Arc<OwnedCom> under lock (pure atomic increment, zero guest COM calls),
     // release the lock, and keep the Arcs alive across callback dispatch.
     let (ch, eh) = {
@@ -1310,7 +1313,7 @@ unsafe extern "win64" fn http_get_response_xml(
     };
     let doc = create_dom_document_from_xml(&xml);
     std::ptr::write_unaligned(pp_doc, doc);
-    S_OK
+    if doc.is_null() { E_OUTOFMEMORY } else { S_OK }
 }
 
 unsafe extern "win64" fn http_get_response_text(

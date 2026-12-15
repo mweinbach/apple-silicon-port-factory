@@ -177,6 +177,7 @@ struct DirEnumState {
 }
 
 mod ranges;
+pub(crate) mod response622;
 pub(crate) use ranges::acquire_native;
 mod sharing;
 pub(crate) use sharing::staging;
@@ -733,6 +734,7 @@ pub unsafe extern "win64" fn SetConsoleOutputCP(cp: u32) -> BOOL {
         return FALSE;
     }
     console_session().lock().unwrap().out_cp = crate::kernel32::string::resolve_cp(cp);
+    super::console::invalidate_text();
     TRUE
 }
 
@@ -878,7 +880,7 @@ pub unsafe extern "win64" fn FreeConsole() -> BOOL {
     }
     st.attached = false;
     st.data.detach();
-    st.data = super::console::Console::default();
+    let retired = std::mem::take(&mut st.data);
     *console_ctrl_state().lock().unwrap() = ConsoleCtrlState::default();
     if let Some(old) = st.session_handles.take() {
         let mut hs = std_handles().lock().unwrap();
@@ -903,6 +905,9 @@ pub unsafe extern "win64" fn FreeConsole() -> BOOL {
             let _ = handles::close(h);
         }
     }
+    // DestroyWindow may call a guest subclass that queries the session.
+    drop(st);
+    drop(retired);
     TRUE
 }
 
@@ -926,7 +931,7 @@ pub unsafe extern "win64" fn AttachConsole(pid: u32) -> BOOL {
 }
 
 pub unsafe extern "win64" fn GetConsoleWindow() -> HWND {
-    std::ptr::null_mut()
+    super::console::console_window()
 }
 
 pub unsafe extern "win64" fn GetConsoleScreenBufferInfo(h: HANDLE, info: *mut u16) -> BOOL {
@@ -4850,7 +4855,7 @@ pub(crate) unsafe fn complete_native_file_io(
     );
 }
 
-fn publish_io_completion(
+pub(crate) fn publish_io_completion(
     binding: Option<&IoCompletionBinding>,
     explicit_event: Option<Arc<Event>>,
     context: usize,
@@ -9433,7 +9438,8 @@ pub unsafe extern "win64" fn TransactNamedPipe(
 // ---------------------------------------------------------------------------
 
 mod sections;
-pub(crate) use self::sections::{mapping_handle, mapping_info};
+pub(crate) use self::sections::{mapping_handle, mapping_info, SectionAlias};
+pub(crate) use self::sections::normalized_access as section_access;
 
 pub struct MappingObj {
     file: File,
@@ -9443,6 +9449,9 @@ pub struct MappingObj {
     pagefile: bool,
     /// Exact requested extent for callers that store structured payloads.
     logical_size: u64,
+    /// Set before SHAllocShared publishes the first handle. Duplicates share
+    /// this provenance even when the guest rewrites the section header.
+    shell_shared: AtomicBool,
     /// The VM exposes complete pages for anonymous sections.
     size: u64,
     writable: bool,
@@ -9572,12 +9581,22 @@ pub(super) fn duplicate_mapping_grant(
 #[derive(Clone)]
 struct MappedView {
     len: usize,
+    generation: u64,
     win_path: Option<String>,
     identity: Option<(u64, u64)>,
+    // A private copy, NOACCESS, or partial view cannot receive a session's token list.
+    shared_pagefile: Option<std::sync::Weak<dyn KObject>>,
 }
 
 impl MappedView {
-    fn new(len: usize, mapping: &MappingObj) -> Self {
+    fn new(
+        len: usize,
+        offset: u64,
+        page_protect: u32,
+        mapping: &MappingGrant,
+        copy: bool,
+        generation: u64,
+    ) -> Self {
         // Resolve from the section's pinned file, never from a possibly
         // renamed or replaced guest path. Anonymous mappings use a private
         // host file for storage but must not acquire a file identity.
@@ -9586,13 +9605,23 @@ impl MappedView {
         } else {
             mapping.file.metadata().ok().map(|meta| (meta.dev(), meta.ino()))
         };
-        Self { len, win_path: mapping.win_path.clone(), identity }
+        let shared_pagefile = (mapping.pagefile
+            && !copy
+            && offset == 0
+            && (page_protect & 0xff) != super::memory::PAGE_NOACCESS
+            && len as u64 == mapping.size)
+            .then(|| Arc::downgrade(&mapping.section));
+        Self { len, generation, win_path: mapping.win_path.clone(), identity, shared_pagefile }
+    }
+
+    fn rounded_len(&self) -> Option<usize> {
+        self.len.checked_next_multiple_of(0x1000)
     }
 
     fn contains(&self, base: usize, addr: usize) -> bool {
         // VM queries cover whole 4 KiB guest pages. Keep the original
         // byte count for munmap and the backing file length.
-        self.len.checked_next_multiple_of(0x1000)
+        self.rounded_len()
             .and_then(|len| base.checked_add(len))
             .is_some_and(|end| (base..end).contains(&addr))
     }
@@ -9603,16 +9632,22 @@ fn views() -> &'static Mutex<std::collections::BTreeMap<usize, MappedView>> {
     V.get_or_init(Default::default)
 }
 
+#[inline]
+fn views_lock(
+) -> crate::thread::DeferLockGuard<std::sync::MutexGuard<'static, std::collections::BTreeMap<usize, MappedView>>> {
+    crate::thread::defer_lock(views())
+}
+
 /// If `addr` lies inside a mapped file view, returns `Some(Some(win_path))` for a
 /// file-backed section or `Some(None)` for an anonymous/pagefile-backed section.
 pub fn mapped_file_path_at(addr: usize) -> Option<Option<String>> {
-    let map = views().lock().unwrap();
+    let map = views_lock();
     let (&base, view) = map.range(..=addr).next_back()?;
     view.contains(base, addr).then(|| view.win_path.clone())
 }
 
 pub(crate) fn mapped_file_identity_at(addr: usize) -> Option<(u64, u64)> {
-    let map = views().lock().unwrap();
+    let map = views_lock();
     let (&base, view) = map.range(..=addr).next_back()?;
     view.contains(base, addr).then_some(view.identity).flatten()
 }
@@ -9640,6 +9675,32 @@ pub fn mapping_size(h: HANDLE) -> Option<u64> {
 pub(crate) struct SharedOutput(MappingGrant);
 
 impl SharedOutput {
+    pub(crate) fn mark_shell_shared(&self) {
+        self.0.shell_shared.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn is_shell_shared(&self) -> bool {
+        self.0.shell_shared.load(Ordering::Acquire)
+    }
+
+    /// Read the original section through its pinned grant. The guest can
+    /// overwrite SHAllocShared's length DWORD or unmap any published view.
+    pub(crate) fn shell_snapshot(&self, limit: usize) -> Option<Vec<u8>> {
+        use std::os::unix::fs::FileExt;
+        let size = usize::try_from(self.0.logical_size).ok()?.checked_sub(4)?;
+        if !self.is_shell_shared() || size > limit {
+            return None;
+        }
+        let mut header = [0; 4];
+        self.0.file.read_exact_at(&mut header, 0).ok()?;
+        if u32::from_le_bytes(header) as usize != size {
+            return None;
+        }
+        let mut data = vec![0; size];
+        self.0.file.read_exact_at(&mut data, 4).ok()?;
+        Some(data)
+    }
+
     pub(crate) fn acquire(h: HANDLE) -> Result<Self, crate::types::NTSTATUS> {
         use crate::ntdll::{STATUS_ACCESS_DENIED, STATUS_INVALID_HANDLE, STATUS_OBJECT_TYPE_MISMATCH};
         let obj = handles::get(h).ok_or(STATUS_INVALID_HANDLE)?;
@@ -9660,6 +9721,333 @@ impl SharedOutput {
             return Err(std::io::ErrorKind::InvalidInput.into());
         }
         self.0.file.write_all_at(bytes, 0)
+    }
+}
+
+const SECTION_MAP_READ: u32 = FILE_MAP_READ;
+const TOKEN_SECTION_SIZE: u64 = 4096;
+
+fn create_token_section_backing() -> Result<File, u32> {
+    use std::ffi::CString;
+    use std::fmt::Write as _;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::ffi::OsStrExt;
+
+    fn random_token_name(prefix: &str) -> Result<CString, u32> {
+        let mut bytes = [0u8; 16];
+        unsafe { libc::arc4random_buf(bytes.as_mut_ptr().cast::<c_void>(), bytes.len()) };
+        let mut name = String::with_capacity(prefix.len() + 32);
+        name.push_str(prefix);
+        for b in bytes {
+            let _ = write!(&mut name, "{b:02x}");
+        }
+        CString::new(name).map_err(|_| errno_to_win32(libc::EINVAL))
+    }
+
+    fn retry_fd(mut op: impl FnMut() -> libc::c_int) -> Result<OwnedFd, i32> {
+        loop {
+            let fd = op();
+            if fd >= 0 {
+                return Ok(unsafe { OwnedFd::from_raw_fd(fd) });
+            }
+            let e = last_errno();
+            if e != libc::EINTR {
+                return Err(e);
+            }
+        }
+    }
+
+    fn retry_rc(mut op: impl FnMut() -> libc::c_int) -> Result<(), i32> {
+        loop {
+            if op() == 0 {
+                return Ok(());
+            }
+            let e = last_errno();
+            if e != libc::EINTR {
+                return Err(e);
+            }
+        }
+    }
+
+    fn fstat_fd(fd: libc::c_int) -> Result<libc::stat, i32> {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        retry_rc(|| unsafe { libc::fstat(fd, &mut st) })?;
+        Ok(st)
+    }
+
+    fn fstatat_nofollow(dir_fd: libc::c_int, name: &CString) -> Result<libc::stat, i32> {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        retry_rc(|| unsafe {
+            libc::fstatat(dir_fd, name.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW)
+        })?;
+        Ok(st)
+    }
+
+    struct PrivateBackingGuard<'a> {
+        base_fd: &'a OwnedFd,
+        dir_name: CString,
+        dir_id: Option<(u64, u64)>,
+        dir_fd: Option<OwnedFd>,
+        file_name: Option<CString>,
+        file_id: Option<(u64, u64)>,
+        euid: libc::uid_t,
+    }
+
+    impl Drop for PrivateBackingGuard<'_> {
+        fn drop(&mut self) {
+            if let (Some(dir_fd), Some(file_name)) = (self.dir_fd.as_ref(), self.file_name.as_ref()) {
+                if let Ok(st) = fstatat_nofollow(dir_fd.as_raw_fd(), file_name) {
+                    let kind_ok = (st.st_mode & libc::S_IFMT) == libc::S_IFREG
+                        && st.st_uid == self.euid;
+                    let id_ok = self.file_id.is_none_or(|(dev, ino)| {
+                        st.st_dev as u64 == dev && st.st_ino as u64 == ino
+                    });
+                    if kind_ok && id_ok {
+                        let _ = retry_rc(|| unsafe {
+                            libc::unlinkat(dir_fd.as_raw_fd(), file_name.as_ptr(), 0)
+                        });
+                    }
+                }
+            }
+            let _ = self.dir_fd.take();
+            if let Ok(st) = fstatat_nofollow(self.base_fd.as_raw_fd(), &self.dir_name) {
+                let kind_ok = (st.st_mode & libc::S_IFMT) == libc::S_IFDIR
+                    && st.st_uid == self.euid;
+                let id_ok = self.dir_id.is_none_or(|(dev, ino)| {
+                    st.st_dev as u64 == dev && st.st_ino as u64 == ino
+                });
+                if kind_ok && id_ok {
+                    let _ = retry_rc(|| unsafe {
+                        libc::unlinkat(
+                            self.base_fd.as_raw_fd(),
+                            self.dir_name.as_ptr(),
+                            libc::AT_REMOVEDIR,
+                        )
+                    });
+                }
+            }
+        }
+    }
+
+    let euid = unsafe { libc::geteuid() };
+    let base_dir = std::env::temp_dir();
+    let base_c = CString::new(base_dir.as_os_str().as_bytes())
+        .map_err(|_| errno_to_win32(libc::EINVAL))?;
+    let base_fd = retry_fd(|| unsafe {
+        libc::open(
+            base_c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    })
+    .map_err(errno_to_win32)?;
+
+    let mut dir_name = None;
+    for _ in 0..64u32 {
+        let candidate = random_token_name("port-tok-")?;
+        match retry_rc(|| unsafe {
+            libc::mkdirat(base_fd.as_raw_fd(), candidate.as_ptr(), 0o700 as libc::mode_t)
+        }) {
+            Ok(()) => {
+                dir_name = Some(candidate);
+                break;
+            }
+            Err(libc::EEXIST) => continue,
+            Err(e) => return Err(errno_to_win32(e)),
+        }
+    }
+    let dir_name = dir_name.ok_or_else(|| errno_to_win32(libc::EEXIST))?;
+
+    let mut guard = PrivateBackingGuard {
+        base_fd: &base_fd,
+        dir_name,
+        dir_id: None,
+        dir_fd: None,
+        file_name: None,
+        file_id: None,
+        euid,
+    };
+
+    let created_dir = fstatat_nofollow(base_fd.as_raw_fd(), &guard.dir_name)
+        .map_err(errno_to_win32)?;
+    if (created_dir.st_mode & libc::S_IFMT) != libc::S_IFDIR || created_dir.st_uid != euid {
+        return Err(err::ERROR_ACCESS_DENIED);
+    }
+    let expected_dir_id = (created_dir.st_dev as u64, created_dir.st_ino as u64);
+    guard.dir_id = Some(expected_dir_id);
+
+    let open_dir = || {
+        retry_fd(|| unsafe {
+            libc::openat(
+                base_fd.as_raw_fd(),
+                guard.dir_name.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        })
+    };
+    let dir_fd = match open_dir() {
+        Ok(fd) => fd,
+        Err(libc::EACCES) => {
+            // A restrictive process umask can strip owner-read on mkdirat(..., 0o700).
+            retry_rc(|| unsafe {
+                libc::fchmodat(
+                    base_fd.as_raw_fd(),
+                    guard.dir_name.as_ptr(),
+                    0o700 as libc::mode_t,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            })
+            .map_err(errno_to_win32)?;
+            open_dir().map_err(errno_to_win32)?
+        }
+        Err(e) => return Err(errno_to_win32(e)),
+    };
+
+    let mut dir_st = fstat_fd(dir_fd.as_raw_fd()).map_err(errno_to_win32)?;
+    if (dir_st.st_mode & libc::S_IFMT) != libc::S_IFDIR
+        || dir_st.st_uid != euid
+        || (dir_st.st_dev as u64, dir_st.st_ino as u64) != expected_dir_id
+    {
+        return Err(err::ERROR_ACCESS_DENIED);
+    }
+    if (dir_st.st_mode & (0o7777 as libc::mode_t)) != (0o700 as libc::mode_t) {
+        retry_rc(|| unsafe { libc::fchmod(dir_fd.as_raw_fd(), 0o700 as libc::mode_t) })
+            .map_err(errno_to_win32)?;
+        dir_st = fstat_fd(dir_fd.as_raw_fd()).map_err(errno_to_win32)?;
+        if (dir_st.st_mode & (0o7777 as libc::mode_t)) != (0o700 as libc::mode_t) {
+            return Err(err::ERROR_ACCESS_DENIED);
+        }
+    }
+    guard.dir_fd = Some(dir_fd);
+    let dir_raw = guard.dir_fd.as_ref().unwrap().as_raw_fd();
+
+    let file_name = random_token_name("tok-")?;
+    // Create with mode 0o000 so the path is never writable (or openable) before fchmod(0o400).
+    let rw_fd = retry_fd(|| unsafe {
+        libc::openat(
+            dir_raw,
+            file_name.as_ptr(),
+            libc::O_RDWR
+                | libc::O_CREAT
+                | libc::O_EXCL
+                | libc::O_NOFOLLOW
+                | libc::O_NONBLOCK
+                | libc::O_CLOEXEC,
+            0o000 as libc::c_uint,
+        )
+    })
+    .map_err(errno_to_win32)?;
+    guard.file_name = Some(file_name);
+
+    let rw_st = fstat_fd(rw_fd.as_raw_fd()).map_err(errno_to_win32)?;
+    if (rw_st.st_mode & libc::S_IFMT) != libc::S_IFREG || rw_st.st_uid != euid {
+        return Err(err::ERROR_ACCESS_DENIED);
+    }
+    let expected_file_id = (rw_st.st_dev as u64, rw_st.st_ino as u64);
+    guard.file_id = Some(expected_file_id);
+
+    retry_rc(|| unsafe { libc::ftruncate(rw_fd.as_raw_fd(), TOKEN_SECTION_SIZE as libc::off_t) })
+        .map_err(errno_to_win32)?;
+    // Transition directly from 0o000 to 0o400 (read-only, immune to process umask).
+    retry_rc(|| unsafe { libc::fchmod(rw_fd.as_raw_fd(), 0o400 as libc::mode_t) })
+        .map_err(errno_to_win32)?;
+    drop(rw_fd);
+
+    let file_name_ref = guard.file_name.as_ref().unwrap();
+    let ro_fd = retry_fd(|| unsafe {
+        libc::openat(
+            dir_raw,
+            file_name_ref.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    })
+    .map_err(errno_to_win32)?;
+
+    let entry_st = fstatat_nofollow(dir_raw, file_name_ref).map_err(errno_to_win32)?;
+    if (entry_st.st_mode & libc::S_IFMT) != libc::S_IFREG
+        || entry_st.st_uid != euid
+        || (entry_st.st_dev as u64, entry_st.st_ino as u64) != expected_file_id
+    {
+        return Err(err::ERROR_ACCESS_DENIED);
+    }
+    retry_rc(|| unsafe { libc::unlinkat(dir_raw, file_name_ref.as_ptr(), 0) })
+        .map_err(errno_to_win32)?;
+    guard.file_name = None;
+
+    let ro_st = fstat_fd(ro_fd.as_raw_fd()).map_err(errno_to_win32)?;
+    let accmode = unsafe { libc::fcntl(ro_fd.as_raw_fd(), libc::F_GETFL) };
+    if accmode < 0
+        || (accmode & libc::O_ACCMODE) != libc::O_RDONLY
+        || (ro_st.st_mode & libc::S_IFMT) != libc::S_IFREG
+        || ro_st.st_uid != euid
+        || (ro_st.st_dev as u64, ro_st.st_ino as u64) != expected_file_id
+        || (ro_st.st_mode & (0o7777 as libc::mode_t)) != (0o400 as libc::mode_t)
+        || ro_st.st_nlink != 0
+        || ro_st.st_size != TOKEN_SECTION_SIZE as libc::off_t
+    {
+        return Err(err::ERROR_ACCESS_DENIED);
+    }
+
+    drop(guard);
+    Ok(File::from(ro_fd))
+}
+
+/// Private kernel owner of a single anonymous 4 KiB read-only pagefile-backed
+/// section. Each [`open`](Self::open) inserts a fresh `SECTION_MAP_READ`
+/// [`MappingGrant`] over the same [`MappingObj`] without exposing any writable
+/// backing handle or public name, and retains the backing until dropped.
+pub(crate) struct TokenSection {
+    section: Arc<dyn KObject>,
+}
+
+impl TokenSection {
+    pub(crate) fn new() -> Result<Self, u32> {
+        let file = create_token_section_backing()?;
+        let section: Arc<dyn KObject> = Arc::new(MappingObj {
+            file,
+            initial_access: SECTION_MAP_READ,
+            pagefile: true,
+            logical_size: TOKEN_SECTION_SIZE,
+            shell_shared: AtomicBool::new(false),
+            size: TOKEN_SECTION_SIZE,
+            writable: false,
+            exec: false,
+            open_handles: AtomicUsize::new(0),
+            name: None,
+            win_path: None,
+        });
+        Ok(Self { section })
+    }
+
+    pub(crate) fn is_mapped(&self) -> bool {
+        let owner = Arc::downgrade(&self.section);
+        let candidates: Vec<(usize, usize, u64)> = {
+            let table = views_lock();
+            table
+                .iter()
+                .filter_map(|(&base, view)| {
+                    if !view.shared_pagefile.as_ref().is_some_and(|s| s.ptr_eq(&owner)) {
+                        return None;
+                    }
+                    Some((base, view.rounded_len()?, view.generation))
+                })
+                .collect()
+        };
+        candidates
+            .into_iter()
+            .any(|(base, rounded, generation)| {
+                super::memory::section_view_readable(base, rounded, generation)
+            })
+    }
+
+    /// Insert a fresh `SECTION_MAP_READ` handle to the owned section and
+    /// return `(handle, inserted_grant)` for `handles::close_owned`.
+    pub(crate) fn open(&self) -> (HANDLE, Arc<dyn KObject>) {
+        let grant: Arc<dyn KObject> = Arc::new(MappingGrant {
+            section: Arc::clone(&self.section),
+            access: SECTION_MAP_READ,
+        });
+        let handle = handles::insert(Arc::clone(&grant));
+        (handle, grant)
     }
 }
 
@@ -9768,6 +10156,7 @@ pub(crate) unsafe fn create_mapping_with_access(
         initial_access: sections::normalized_access(access),
         pagefile,
         logical_size: if requested == 0 { size } else { requested },
+        shell_shared: AtomicBool::new(false),
         size,
         writable,
         exec,
@@ -9998,8 +10387,10 @@ pub unsafe extern "win64" fn MapViewOfFile3(
         return std::ptr::null_mut();
     }
     let len = if view_size == 0 { (m.size - offset) as usize } else { view_size };
-    if let Err(e) = super::memory::validate_page_prot(page_protect) {
-        set_err(e);
+    if page_protect & super::memory::PAGE_GUARD != 0
+        || super::memory::validate_page_prot(page_protect).is_err()
+    {
+        set_err(err::ERROR_INVALID_PARAMETER);
         return std::ptr::null_mut();
     }
     let prot_byte = page_protect & 0xFF;
@@ -10013,6 +10404,8 @@ pub unsafe extern "win64" fn MapViewOfFile3(
     #[cfg(not(target_arch = "x86_64"))]
     let host_prot = host_prot & !libc::PROT_EXEC;
     let at = base_address as usize;
+    let mut view = MappedView::new(len, offset, page_protect, &m, copy, 0);
+    let _defer = crate::thread::TerminateDeferGuard::enter();
     let p = match sections::map(&m, offset, len, at, host_prot, copy, limits) {
         Ok(p) => p,
         Err(e) => {
@@ -10021,10 +10414,26 @@ pub unsafe extern "win64" fn MapViewOfFile3(
         }
     };
     let addr = p as usize;
+    let registered = {
+        let mut table = views_lock();
+        if let Some((generation, rounded)) =
+            crate::kernel32::memory::register_section_view(addr, len, page_protect, m.pagefile)
+        {
+            view.generation = generation;
+            table.insert(addr, view);
+            Some(rounded)
+        } else {
+            None
+        }
+    };
+    let Some(rounded) = registered else {
+        libc::munmap(p, len);
+        set_err(err::ERROR_NOT_ENOUGH_MEMORY);
+        return std::ptr::null_mut();
+    };
+    crate::kernel32::memory::notify_section_code_region(addr, rounded, page_protect);
+    drop(_defer);
     log::debug!("MapViewOfFile({:?}, off={offset:#x}, len={len:#x}, protection={page_protect:#x}) -> {p:p}", m.name);
-    crate::kernel32::memory::register_section_view(addr, len, page_protect, m.pagefile);
-    let view = MappedView::new(len, &m);
-    views().lock().unwrap().insert(addr, view);
     p
 }
 pub unsafe extern "win64" fn MapViewOfFile3FromApp(
@@ -10042,23 +10451,49 @@ pub unsafe extern "win64" fn MapViewOfFile3FromApp(
 }
 pub unsafe extern "win64" fn UnmapViewOfFile(p: *const c_void) -> BOOL {
     let addr = p as usize;
-    let view = {
-        let mut table = views().lock().unwrap();
-        let base = table.range(..=addr).next_back()
-            .and_then(|(&base, view)| view.contains(base, addr).then_some(base));
-        base.and_then(|base| table.remove(&base).map(|view| (base, view)))
-    };
-    match view {
-        Some((base, v)) => {
-            crate::kernel32::memory::unregister_mapped_view(base, v.len);
-            if libc::munmap(base as *mut c_void, v.len) != 0 {
-                set_err(errno_to_win32(last_errno()));
-                return FALSE;
+    let mut unmapped_code = None;
+    let _defer = crate::thread::TerminateDeferGuard::enter();
+    let result = {
+        let mut table = views_lock();
+        let found = table
+            .range(..=addr)
+            .next_back()
+            .and_then(|(&base, view)| {
+                view.contains(base, addr)
+                    .then_some((base, view.len, view.generation))
+            });
+        match found {
+            Some((base, len, generation)) => {
+                match crate::kernel32::memory::unmap_section_view(base, len, generation) {
+                    Ok(Some((rounded, was_exec))) => {
+                        table.remove(&base);
+                        if was_exec {
+                            unmapped_code = Some((base, rounded));
+                        }
+                        Ok(())
+                    }
+                    Ok(None) => {
+                        table.remove(&base);
+                        Err(err::ERROR_INVALID_ADDRESS)
+                    }
+                    Err(errno) => Err(errno_to_win32(errno)),
+                }
             }
-            TRUE
+            None => Err(err::ERROR_INVALID_ADDRESS),
         }
-        None => {
-            set_err(err::ERROR_INVALID_ADDRESS);
+    };
+    if let Some((base, rounded)) = unmapped_code {
+        crate::kernel32::memory::notify_section_code_region(
+            base,
+            rounded,
+            crate::kernel32::memory::PAGE_EXECUTE_READ,
+        );
+    }
+    drop(_defer);
+    match result {
+        Ok(()) => TRUE,
+        Err(e) => {
+            set_err(e);
             FALSE
         }
     }
@@ -15602,5 +16037,342 @@ mod tests {
             assert_eq!(std::str::from_utf8(&abuf[..n_fa as usize]).unwrap(), "C:\\Alpha\\Beta\\file.txt");
             assert_eq!(from_ansi(fp_a), "file.txt");
         }
+    }
+
+    #[test]
+    fn token_section_shares_anonymous_backing_and_retains_until_drop() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<TokenSection>();
+
+        let owner = TokenSection::new().unwrap();
+        let weak = Arc::downgrade(&owner.section);
+        assert_eq!(weak.strong_count(), 1);
+        assert!(
+            !handles::named_objects()
+                .lock()
+                .unwrap()
+                .values()
+                .any(|o| Arc::ptr_eq(o, &owner.section))
+        );
+
+        let (h1, obj1) = owner.open();
+        let (h2, obj2) = owner.open();
+        assert!(!h1.is_null() && !h2.is_null() && h1 != h2);
+        assert_eq!(handles::get_flags(h1), Some(0));
+        assert_eq!(handles::get_flags(h2), Some(0));
+        assert!(Arc::ptr_eq(&handles::get(h1).unwrap(), &obj1));
+        assert!(Arc::ptr_eq(&handles::get(h2).unwrap(), &obj2));
+        assert!(!Arc::ptr_eq(&obj1, &obj2));
+        assert!(Arc::ptr_eq(mapping_identity(&obj1), mapping_identity(&obj2)));
+        assert!(Arc::ptr_eq(mapping_identity(&obj1), &owner.section));
+        assert_eq!(mapping_info(h1), Some((4096, SECTION_MAP_READ, 0x0800_0000)));
+        assert_eq!(mapping_size(h1), Some(4096));
+        assert!(SharedOutput::acquire(h1).is_err());
+
+        {
+            let grant = MappingGrant::get(h1).unwrap();
+            assert!(grant.pagefile && !grant.writable && !grant.exec);
+            assert!(grant.name.is_none() && grant.win_path.is_none());
+            assert_eq!((grant.size, grant.logical_size, grant.access), (4096, 4096, SECTION_MAP_READ));
+            assert!(grant.writable_pagefile_alias(4096).is_err());
+            unsafe {
+                assert_eq!(
+                    libc::fcntl(grant.file.as_raw_fd(), libc::F_GETFL) & libc::O_ACCMODE,
+                    libc::O_RDONLY
+                );
+            }
+        }
+
+        unsafe {
+            assert_eq!(crate::misc::kernelbase::CompareObjectHandles(h1, h2), TRUE);
+            assert!(!handles::close_owned(h2, &*obj1));
+            assert!(handles::get(h2).is_some());
+            assert_eq!(
+                super::super::threads::SetHandleInformation(
+                    h1,
+                    handles::HANDLE_FLAG_PROTECT_FROM_CLOSE,
+                    handles::HANDLE_FLAG_PROTECT_FROM_CLOSE,
+                ),
+                TRUE
+            );
+            assert_eq!(super::super::threads::CloseHandle(h1), FALSE);
+        }
+        assert!(handles::close_owned(h1, &*obj1));
+        assert!(handles::get(h1).is_none());
+        assert!(!handles::close_owned(h1, &*obj1));
+        drop(obj1);
+        assert!(handles::close_owned(h2, &*obj2));
+        drop(obj2);
+
+        assert_eq!(weak.strong_count(), 1);
+        let (h3, obj3) = owner.open();
+        assert!(Arc::ptr_eq(mapping_identity(&obj3), &weak.upgrade().unwrap()));
+        assert!(handles::close_owned(h3, &*obj3));
+        drop(obj3);
+        assert_eq!(weak.strong_count(), 1);
+        drop(owner);
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn token_section_blocks_shared_writes_protection_upgrades_and_duplicate_escalation() {
+        use super::super::memory::{
+            self, MEM_MAPPED, PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+            PAGE_EXECUTE_WRITECOPY, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY,
+        };
+        use super::super::threads::{CloseHandle, DuplicateHandle};
+
+        let owner = TokenSection::new().unwrap();
+        let (h1, obj1) = owner.open();
+        let (h2, obj2) = owner.open();
+        let cur = handles::CURRENT_PROCESS;
+
+        unsafe {
+            assert!(!owner.is_mapped());
+            let private = MapViewOfFile(h1, FILE_MAP_COPY, 0, 0, 0);
+            assert!(!private.is_null() && !owner.is_mapped());
+            let ro = MapViewOfFile(h2, FILE_MAP_READ, 0, 0, 0);
+            assert!(!ro.is_null());
+            assert!(owner.is_mapped());
+            let info = memory::query(ro as usize).unwrap();
+            assert_eq!(
+                (info.ty, info.protect, info.allocation_protect, info.region_size),
+                (MEM_MAPPED, PAGE_READONLY, PAGE_READONLY, 4096)
+            );
+            assert_eq!(mapped_file_path_at(ro as usize), Some(None));
+            assert_eq!(mapped_file_identity_at(ro as usize), None);
+            assert_eq!(ro.cast::<u32>().read_unaligned(), 0);
+
+            for access in [
+                FILE_MAP_WRITE,
+                FILE_MAP_READ | FILE_MAP_WRITE,
+                0x000f_001f,
+                FILE_MAP_EXECUTE | FILE_MAP_READ,
+                FILE_MAP_EXECUTE | FILE_MAP_WRITE,
+                FILE_MAP_EXECUTE | FILE_MAP_COPY,
+            ] {
+                assert!(MapViewOfFile(h1, access, 0, 0, 0).is_null(), "access={access:#x}");
+                assert_eq!(teb::last_error(), err::ERROR_ACCESS_DENIED);
+            }
+            for prot in [
+                PAGE_READWRITE,
+                PAGE_EXECUTE_READ,
+                PAGE_EXECUTE_READWRITE,
+                PAGE_EXECUTE_WRITECOPY,
+            ] {
+                assert!(
+                    MapViewOfFile3(h1, cur, std::ptr::null_mut(), 0, 0, 0, prot, std::ptr::null_mut(), 0).is_null(),
+                    "prot={prot:#x}"
+                );
+                assert_eq!(teb::last_error(), err::ERROR_ACCESS_DENIED);
+            }
+
+            // Windows/Wine SECTION_MAP_READ permits private COW views (MAP_PRIVATE);
+            // writes never reach the shared backing and cannot upgrade to PAGE_READWRITE.
+            let cow = MapViewOfFile(h1, FILE_MAP_COPY, 0, 0, 0);
+            assert!(!cow.is_null());
+            assert_eq!(memory::query(cow as usize).unwrap().protect, PAGE_WRITECOPY);
+            cow.cast::<u32>().write_unaligned(0xdead_beef);
+            assert_eq!(ro.cast::<u32>().read_unaligned(), 0);
+            let mut old = 0x5555u32;
+            assert_eq!(memory::VirtualProtect(cow, 4096, PAGE_READWRITE, &mut old), FALSE);
+            assert_eq!(teb::last_error(), err::ERROR_INVALID_PARAMETER);
+            assert_eq!(old, 0x5555);
+            assert_eq!(UnmapViewOfFile(cow), TRUE);
+
+            let cow3 = MapViewOfFile3(
+                h1, cur, std::ptr::null_mut(), 0, 0, 0, PAGE_WRITECOPY, std::ptr::null_mut(), 0,
+            );
+            assert!(!cow3.is_null());
+            cow3.cast::<u32>().write_unaligned(0xcafe_babe);
+            assert_eq!(ro.cast::<u32>().read_unaligned(), 0);
+            assert_eq!(UnmapViewOfFile(cow3), TRUE);
+
+            for prot in [
+                PAGE_READWRITE,
+                PAGE_WRITECOPY,
+                PAGE_EXECUTE,
+                PAGE_EXECUTE_READ,
+                PAGE_EXECUTE_READWRITE,
+                PAGE_EXECUTE_WRITECOPY,
+            ] {
+                let mut prev = 0x7777u32;
+                assert_eq!(memory::VirtualProtect(ro, 4096, prot, &mut prev), FALSE, "prot={prot:#x}");
+                assert_eq!(teb::last_error(), err::ERROR_INVALID_PARAMETER);
+                assert_eq!(prev, 0x7777);
+                assert_eq!(memory::query(ro as usize).unwrap().protect, PAGE_READONLY);
+            }
+            assert_eq!(libc::mprotect(ro, 4096, libc::PROT_READ | libc::PROT_WRITE), -1);
+
+            let mut dup = std::ptr::null_mut();
+            for desired in [
+                FILE_MAP_WRITE,
+                FILE_MAP_READ | FILE_MAP_WRITE,
+                FILE_MAP_COPY,
+                0x000f_001f,
+                FILE_MAP_EXECUTE,
+                SECTION_MAP_EXECUTE,
+                GENERIC_WRITE,
+                GENERIC_ALL,
+                0x0200_0000,
+            ] {
+                assert_eq!(DuplicateHandle(cur, h1, cur, &mut dup, desired, FALSE, 0), FALSE, "desired={desired:#x}");
+                assert_eq!(teb::last_error(), err::ERROR_ACCESS_DENIED);
+            }
+            assert_eq!(DuplicateHandle(cur, h1, cur, &mut dup, 0, FALSE, 2), TRUE);
+            assert_eq!(mapping_info(dup), Some((4096, SECTION_MAP_READ, 0x0800_0000)));
+            assert!(MapViewOfFile(dup, FILE_MAP_WRITE, 0, 0, 0).is_null());
+            assert_eq!(teb::last_error(), err::ERROR_ACCESS_DENIED);
+            assert_eq!(CloseHandle(dup), TRUE);
+
+            assert_eq!(DuplicateHandle(cur, h1, cur, &mut dup, 0, FALSE, 0), TRUE);
+            assert!(MapViewOfFile(dup, FILE_MAP_READ, 0, 0, 0).is_null());
+            assert_eq!(teb::last_error(), err::ERROR_ACCESS_DENIED);
+            assert!(MapViewOfFile(dup, FILE_MAP_COPY, 0, 0, 0).is_null());
+            assert_eq!(teb::last_error(), err::ERROR_ACCESS_DENIED);
+            assert_eq!(CloseHandle(dup), TRUE);
+
+            assert_eq!(UnmapViewOfFile(ro), TRUE);
+            assert!(!owner.is_mapped());
+            assert_eq!(UnmapViewOfFile(private), TRUE);
+        }
+        assert!(handles::close_owned(h1, &*obj1));
+        assert!(handles::close_owned(h2, &*obj2));
+        drop((obj1, obj2, owner));
+    }
+
+    #[test]
+    fn token_section_is_mapped_tracks_full_views_protections_guard_rejection_and_stale_generations() {
+        use super::super::memory::{
+            self, PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY,
+        };
+
+        let owner = TokenSection::new().unwrap();
+        let (h1, obj1) = owner.open();
+        let (h2, obj2) = owner.open();
+        let cur = handles::CURRENT_PROCESS;
+
+        unsafe {
+            // MapViewOfFile3 must reject PAGE_GUARD on both token and ordinary sections.
+            for prot in [
+                PAGE_READONLY | PAGE_GUARD,
+                PAGE_WRITECOPY | PAGE_GUARD,
+                PAGE_NOACCESS | PAGE_GUARD,
+            ] {
+                assert!(
+                    MapViewOfFile3(h1, cur, std::ptr::null_mut(), 0, 0, 0, prot, std::ptr::null_mut(), 0).is_null(),
+                    "prot={prot:#x}"
+                );
+                assert_eq!(teb::last_error(), err::ERROR_INVALID_PARAMETER);
+            }
+            let rw_sec = CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null_mut(),
+                PAGE_READWRITE,
+                0,
+                4096,
+                std::ptr::null(),
+            );
+            assert!(!rw_sec.is_null());
+            assert!(
+                MapViewOfFile3(
+                    rw_sec,
+                    cur,
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    0,
+                    PAGE_READWRITE | PAGE_GUARD,
+                    std::ptr::null_mut(),
+                    0,
+                )
+                .is_null()
+            );
+            assert_eq!(teb::last_error(), err::ERROR_INVALID_PARAMETER);
+            assert!(handles::close(rw_sec));
+
+            // PAGE_NOACCESS views are not tracked for token_section::is_mapped.
+            let noacc = MapViewOfFile(h1, 0, 0, 0, 0);
+            assert!(!noacc.is_null());
+            assert!(views_lock().get(&(noacc as usize)).unwrap().shared_pagefile.is_none());
+            assert!(!owner.is_mapped());
+            assert_eq!(UnmapViewOfFile(noacc), TRUE);
+
+            // Explicit partial requests and COW views must remain rejected for token section.
+            for partial_len in [1usize, 16, 2048, 4095] {
+                let p = MapViewOfFile(h1, FILE_MAP_READ, 0, 0, partial_len);
+                assert!(!p.is_null(), "partial_len={partial_len}");
+                assert_eq!(mapped_file_path_at(p as usize), Some(None));
+                assert!(!owner.is_mapped(), "partial_len={partial_len} must not satisfy is_mapped");
+                assert_eq!(UnmapViewOfFile(p), TRUE);
+            }
+            let cow = MapViewOfFile(h1, FILE_MAP_COPY, 0, 0, 4096);
+            assert!(!cow.is_null());
+            assert!(!owner.is_mapped());
+            assert_eq!(UnmapViewOfFile(cow), TRUE);
+
+            // Full view survives closing its section handle and tracks VirtualProtect changes.
+            let ro = MapViewOfFile(h1, FILE_MAP_READ, 0, 0, 4096);
+            assert!(!ro.is_null());
+            assert!(owner.is_mapped());
+            assert!(handles::close_owned(h1, &*obj1));
+            drop(obj1);
+            assert!(owner.is_mapped());
+
+            let mut old = 0u32;
+            assert_eq!(memory::VirtualProtect(ro, 4096, PAGE_NOACCESS, &mut old), TRUE);
+            assert!(!owner.is_mapped());
+            assert_eq!(memory::VirtualProtect(ro, 4096, PAGE_READONLY | PAGE_GUARD, &mut old), TRUE);
+            assert!(!owner.is_mapped());
+            assert_eq!(memory::VirtualProtect(ro, 4096, PAGE_READONLY, &mut old), TRUE);
+            assert!(owner.is_mapped());
+            assert_eq!(UnmapViewOfFile(ro), TRUE);
+            assert!(!owner.is_mapped());
+            assert_eq!(UnmapViewOfFile(ro), FALSE);
+            assert_eq!(teb::last_error(), err::ERROR_INVALID_ADDRESS);
+
+            // A stale views() generation must neither satisfy is_mapped() nor unmap a replacement.
+            let ro2 = MapViewOfFile(h2, FILE_MAP_READ, 0, 0, 0);
+            assert!(!ro2.is_null());
+            let base = ro2 as usize;
+            let gen_old = memory::allocation_generation(base).unwrap();
+            assert!(owner.is_mapped());
+            memory::unregister_mapped_view(base, 4096);
+            assert!(!owner.is_mapped());
+            let (gen_new, _) = memory::register_section_view(base, 4096, PAGE_READONLY, true).unwrap();
+            assert_ne!(gen_new, gen_old);
+            assert!(!owner.is_mapped());
+            assert_eq!(UnmapViewOfFile(ro2), FALSE);
+            assert_eq!(teb::last_error(), err::ERROR_INVALID_ADDRESS);
+            assert_eq!(memory::allocation_generation(base), Some(gen_new));
+            assert_eq!(memory::unmap_section_view(base, 4096, gen_new), Ok(Some((4096, false))));
+
+            // Concurrent map/protect/unmap and is_mapped queries preserve lock ordering.
+            let h2_raw = h2 as usize;
+            std::thread::scope(|s| {
+                let mapper = s.spawn(move || {
+                    for _ in 0..32 {
+                        let p = MapViewOfFile(h2_raw as HANDLE, FILE_MAP_READ, 0, 0, 0);
+                        assert!(!p.is_null());
+                        assert_eq!(mapped_file_path_at(p as usize), Some(None));
+                        let mut prev = 0u32;
+                        assert_eq!(memory::VirtualProtect(p, 4096, PAGE_NOACCESS, &mut prev), TRUE);
+                        assert_eq!(memory::VirtualProtect(p, 4096, PAGE_READONLY, &mut prev), TRUE);
+                        assert_eq!(UnmapViewOfFile(p), TRUE);
+                    }
+                });
+                let checker = s.spawn(|| {
+                    for _ in 0..64 {
+                        let _ = owner.is_mapped();
+                        let _ = mapped_file_identity_at(0x10000);
+                    }
+                });
+                mapper.join().unwrap();
+                checker.join().unwrap();
+            });
+            assert!(!owner.is_mapped());
+        }
+        assert!(handles::close_owned(h2, &*obj2));
+        drop((obj2, owner));
     }
 }

@@ -1013,15 +1013,20 @@ pub fn coreclr_create_delegate(
 }
 
 pub fn coreclr_shutdown(host_handle: usize, domain_id: u32) -> Result<i32, i32> {
-    let mut st = coreclr_state().lock().unwrap_or_else(|e| e.into_inner());
-    let Some(h) = st.hosts.get(&host_handle) else {
-        return Err(E_INVALIDARG);
+    let (latched, host_domain_id) = {
+        let mut st = coreclr_state().lock().unwrap_or_else(|e| e.into_inner());
+        let Some(h) = st.hosts.get(&host_handle) else {
+            return Err(E_INVALIDARG);
+        };
+        if domain_id != 0 && h.domain_id != domain_id {
+            return Err(E_INVALIDARG);
+        }
+        let latched = h.latched_exit_code;
+        let host_domain_id = h.domain_id;
+        st.hosts.remove(&host_handle);
+        (latched, host_domain_id)
     };
-    if domain_id != 0 && h.domain_id != domain_id {
-        return Err(E_INVALIDARG);
-    }
-    let latched = h.latched_exit_code;
-    st.hosts.remove(&host_handle);
+    lock_vm().unload_domain(host_domain_id);
     Ok(latched)
 }
 
@@ -1102,8 +1107,12 @@ pub fn mscoree_create_domain(name: &str) -> u32 {
 
 pub fn mscoree_unload_domain(domain_id: u32) -> i32 {
     let mut vm = lock_vm();
-    if let Some(ptr) = vm.domains_by_id.remove(&domain_id) {
-        vm.domains.remove(&ptr);
+    // AppDomain.Unload cannot unload the default domain. Its context
+    // lives until VM teardown (COR_E_CANNOTUNLOADAPPDOMAIN, corerror.h).
+    if vm.domains.get(&vm.root_domain) == Some(&domain_id) {
+        return 0x8013_1015u32 as i32;
+    }
+    if vm.unload_domain(domain_id) {
         S_OK
     } else {
         E_INVALIDARG

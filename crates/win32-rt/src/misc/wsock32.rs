@@ -154,13 +154,15 @@ pub unsafe extern "win64" fn WsControl(
     response: *mut u8,
     response_len: *mut u32,
 ) -> u32 {
-    use crate::misc::mswsock::storage::{read, writable};
+    use crate::kernel32::guest::OutputBatch;
+    use crate::misc::mswsock::storage::read;
     use crate::types::err::{ERROR_INVALID_PARAMETER, ERROR_SUCCESS};
     use control::*;
     if protocol != 6 || request.is_null() {
         return ERROR_INVALID_PARAMETER;
     }
-    if read(request_len).unwrap_or(0) < std::mem::size_of::<ObjectId>() as u32 {
+    let request_bytes = read(request_len).unwrap_or(0);
+    if request_bytes < std::mem::size_of::<ObjectId>() as u32 {
         return ERROR_INVALID_ACCESS;
     }
     let Ok(object) = read(request.cast::<ObjectId>()) else {
@@ -175,12 +177,37 @@ pub unsafe extern "win64" fn WsControl(
     if response_len.is_null() {
         return ERROR_BAD_ENVIRONMENT;
     }
-    let Ok(cap) = read(response_len) else {
+    // TCP_REQUEST_QUERY_INFORMATION_EX on AMD64 aligns Context[2] at
+    // +24. The four bytes after TDIObjectID are padding, not a cookie.
+    if object.proxy_entries() && request_bytes > 20 {
+        if request_bytes < 40 {
+            return ERROR_INVALID_PARAMETER;
+        }
+        let Ok(context) = read(request.wrapping_add(24).cast::<[u64; 2]>()) else {
+            return ERROR_INVALID_ACCESS;
+        };
+        if context != [0; 2] {
+            return ERROR_INVALID_PARAMETER;
+        }
+    }
+    let Some(length) = OutputBatch::capture([(response_len as usize, 4)]) else {
         return ERROR_INVALID_ACCESS;
     };
-    if writable(response_len, 1).is_err() {
+    let Some(cap) = length.read_count(0) else {
         return ERROR_INVALID_ACCESS;
-    }
+    };
+    let (length, data) = if cap == 0 {
+        (length, None)
+    } else {
+        let Some(pair) = OutputBatch::capture_after(
+            Some(length),
+            [(response_len as usize, 4), (response as usize, cap as usize)],
+        ) else {
+            return ERROR_INVALID_ACCESS;
+        };
+        let [length, data] = pair.into_parts();
+        (length, Some(data))
+    };
     let bytes = match object.query(cap as usize) {
         Ok(bytes) => bytes,
         Err(error) => return error,
@@ -188,11 +215,17 @@ pub unsafe extern "win64" fn WsControl(
     if bytes.len() > cap as usize {
         return ERROR_LOCK_VIOLATION;
     }
-    if writable(response, bytes.len()).is_err() {
+    let len = (bytes.len() as u32).to_le_bytes();
+    let published = if bytes.is_empty() {
+        length.publish([&len])
+    } else {
+        data.and_then(|data| data.subrange(0, bytes.len()))
+            .and_then(|data| OutputBatch::join([length, data]))
+            .is_some_and(|pair| pair.publish([&len, &bytes]))
+    };
+    if !published {
         return ERROR_INVALID_ACCESS;
     }
-    std::ptr::copy_nonoverlapping(bytes.as_ptr(), response, bytes.len());
-    response_len.write_unaligned(bytes.len() as u32);
     ERROR_SUCCESS
 }
 
@@ -347,6 +380,26 @@ mod tests {
             req_len.write_unaligned(19);
             assert_eq!(WsControl(6, 0, object, req_len, out, len), 12);
             assert_eq!((bytes[0], bytes[9]), (0xa5, 0xa5));
+        }
+    }
+
+    #[test]
+    fn control_checks_capacity_and_aligned_amd64_context_before_query() {
+        unsafe {
+            let mut q = [0x280u32, u32::MAX, 0x300, 0x100, 0x101, 0xcccccccc, 0, 0, 0, 0];
+            let mut buf = [0xaaaau32, 0xbbbb, 12];
+            let out = buf.as_mut_ptr().cast();
+            let n = buf.as_mut_ptr().add(2);
+            let request = q.as_ptr().cast();
+            assert_eq!(WsControl(6, 0, request, &40, out, n), 12);
+            assert_eq!(WsControl(6, 0, request, &40, n.cast(), n), 12);
+            for i in 6..10 {
+                q[i] = 1;
+                assert_eq!(WsControl(6, 0, q.as_ptr().cast(), &40, out, n), 87);
+                q[i] = 0;
+            }
+            assert_eq!(WsControl(6, 0, q.as_ptr().cast(), &36, out, n), 87);
+            assert_eq!(buf, [0xaaaa, 0xbbbb, 12]);
         }
     }
 

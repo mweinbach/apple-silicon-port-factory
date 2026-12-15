@@ -586,15 +586,24 @@ pub(super) mod mail54;
 pub(super) mod legacy65;
 pub(super) mod unk98;
 pub(super) mod mapi132;
+pub(super) mod details270;
 pub static EXTRA_EXPORTS: &[crate::Export] = &[
+    crate::Export { name: "#8", ptr: crate::Ptr(omi196::ordinal8 as *const ()) },
+    crate::Export { name: "LAUNCHWIZARD", ptr: crate::Ptr(omi196::launch_wizard as *const ()) },
+    crate::Export { name: "LaunchWizard@20", ptr: crate::Ptr(omi196::launch_wizard as *const ()) },
+    crate::Export { name: "InstallFilterHook@4", ptr: crate::Ptr(omi196::install_filter_hook as *const ()) },
     crate::Export { name: "PRProviderInit", ptr: crate::Ptr(omi196::PRProviderInit as *const ()) },
     crate::Export { name: "HrGetOmiProvidersFlags", ptr: crate::Ptr(omi196::HrGetOmiProvidersFlags as *const ()) },
     crate::Export { name: "HrGetOmiProvidersFlags@8", ptr: crate::Ptr(omi196::HrGetOmiProvidersFlags as *const ()) },
     crate::Export { name: "HrSetOmiProvidersFlagsInvalid", ptr: crate::Ptr(omi196::HrSetOmiProvidersFlagsInvalid as *const ()) },
     crate::Export { name: "HrSetOmiProvidersFlagsInvalid@4", ptr: crate::Ptr(omi196::HrSetOmiProvidersFlagsInvalid as *const ()) },
+    crate::Export { name: "BMAPISendMail", ptr: crate::Ptr(mapi132::send339::BMAPISendMail as *const ()) },
+    crate::Export { name: "BMAPIAddress", ptr: mapi132::address351::ADDRESS_ENTRY },
+    crate::Export { name: "BMAPIGetAddress", ptr: crate::Ptr(mapi132::address351::BMAPIGetAddress as *const ()) },
     crate::Export { name: "BMAPISaveMail", ptr: crate::Ptr(mapi132::BMAPISaveMail as *const ()) },
     crate::Export { name: "BMAPIReadMail", ptr: crate::Ptr(mapi132::BMAPIReadMail as *const ()) },
     crate::Export { name: "BMAPIGetReadMail", ptr: crate::Ptr(mapi132::BMAPIGetReadMail as *const ()) },
+    crate::Export { name: "BMAPIDetails", ptr: crate::Ptr(details270::BMAPIDetails as *const ()) },
     crate::Export { name: "BMAPIFindNext", ptr: crate::Ptr(mapi132::BMAPIFindNext as *const ()) },
     crate::Export { name: "BMAPIResolveName", ptr: crate::Ptr(mapi132::BMAPIResolveName as *const ()) },
     crate::Export { name: "FtDivFtBogus@20", ptr: crate::Ptr(unk98::FtDivFtBogus as *const ()) },
@@ -781,6 +790,7 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
 ];
 
 pub static ORDINALS: &[(u16, &str)] = &[
+    (8, "#8"),
     (10, "MAPILogonEx"),
     (11, "MAPILogonEx@20"),
     (12, "MAPIAllocateBuffer"),
@@ -796,6 +806,8 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (22, "MAPIUninitialize"),
     (23, "MAPIUninitialize@0"),
     (24, "PRProviderInit"),
+    (25, "LAUNCHWIZARD"),
+    (26, "LaunchWizard@20"),
     (27, "DllGetClassObject"),
     (28, "DllCanUnloadNow"),
     (29, "MAPIOpenFormMgr"),
@@ -816,6 +828,7 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (48, "SwapPword@8"),
     (49, "MAPIInitIdle@4"),
     (50, "MAPIDeinitIdle@0"),
+    (51, "InstallFilterHook@4"),
     (52, "FtgRegisterIdleRoutine@20"),
     (53, "EnableIdleRoutine@8"),
     (54, "DeregisterIdleRoutine@4"),
@@ -935,10 +948,14 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (217, "MAPIAddress"),
     (218, "MAPIDetails"),
     (219, "MAPIResolveName"),
+    (220, "BMAPISendMail"),
     (221, "BMAPISaveMail"),
     (222, "BMAPIReadMail"),
     (223, "BMAPIGetReadMail"),
     (224, "BMAPIFindNext"),
+    (225, "BMAPIAddress"),
+    (226, "BMAPIGetAddress"),
+    (227, "BMAPIDetails"),
     (228, "BMAPIResolveName"),
     (229, "cmc_act_on"),
     (230, "cmc_free"),

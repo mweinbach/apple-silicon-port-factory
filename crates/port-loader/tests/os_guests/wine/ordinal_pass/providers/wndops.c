@@ -237,8 +237,9 @@ int main(void) {
     ULONG qs = NtUserGetQueueStatusReadonly(QS_POSTMESSAGE);
     CHECK(qs == ((QS_POSTMESSAGE << 16) | QS_POSTMESSAGE));
     CHECK(WaitForSingleObject(qev, 0) == WAIT_OBJECT_0);
+    CHECK(WaitForSingleObject(qev, 0) == WAIT_TIMEOUT); /* synchronization event */
     CHECK(NtUserClearWakeMask());
-    CHECK(NtUserGetQueueStatusReadonly(QS_POSTMESSAGE) == (QS_POSTMESSAGE << 16));
+    CHECK(NtUserGetQueueStatusReadonly(QS_POSTMESSAGE) == qs);
     CHECK(WaitForSingleObject(qev, 0) == WAIT_TIMEOUT);
     MSG msg;
     // Remove only our own message. Unvalidated paint regions keep

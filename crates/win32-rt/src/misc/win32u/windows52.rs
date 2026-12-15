@@ -36,15 +36,9 @@
 //!   enforce Winlogon/CSRSS session-privilege gates or reload host user hives.
 //!
 //! # Audited `NtUser*` window/menu/desktop property & placement exceptions skipped
-//! - **Shared Win32k desktop-heap pointer/offset syscalls (no guest desktop
-//!   heap):** `NtUserGetWOWClass` (`PCLS`), `NtUserMapDesktopObject` (desktop
-//!   heap object pointer), `NtUserGetSysMenuOffset`,
-//!   `NtUserDWP_GetEnabledPopupOffset`.
 //! - **Conflicting or uncorroborated Win64 ABI / struct layouts:**
 //!   `NtUserFrostCrashedWindow` (conflicting `BOOL` vs `HWND` return type across
 //!   informal sources and requires a CSRSS `"Ghost"` creation thread),
-//!   `NtUserGetDesktopID` (Dr. Memory marks `UNKNOWN`/`DRSYS_TYPE_UNKNOWN`; 4- vs
-//!   8-byte out-buffer width and `BOOL` vs `NTSTATUS` return unverified),
 //!   `NtUserGetWindowCompositionInfo` (version-dependent `WINDOWCOMPOSITIONINFO`
 //!   byte size and bitfield layout unverified; `NtUserGet/SetWindowCompositionAttribute`
 //!   are already implemented), `NtUserMNDragOver` (`MNDRAGOVERINFO` Win64 struct
@@ -57,16 +51,14 @@
 //!   `NtUserShellMigrateWindow`, `NtUserGetCurrentDpiInfoForWindow`,
 //!   `NtUserUpdateWindowTrackingInfo`, `NtUserGetWindowTrackInfoAsync`,
 //!   `NtUserEnableWindowResizeOptimization`, `NtUserSetWindowArrangement`,
-//!   `NtUserRegisterWindowArrangementCallout`, `NtUserSuppressWindowActions`,
+//!   `NtUserSuppressWindowActions`,
 //!   `NtUserGetSuppressedWindowActions`, `NtUserRequestMoveSizeOperation`,
-//!   `NtUserInternalStartMoveSize`, `NtUserCreateWindowGroup`,
-//!   `NtUserDeleteWindowGroup`, `NtUserSetWindowGroup`,
-//!   `NtUserGetWindowGroupId`, `NtUserEnableWindowGroupPolicy`,
+//!   `NtUserInternalStartMoveSize`, `NtUserEnableWindowGroupPolicy`,
 //!   `NtUserCreateBaseWindow`, `NtUserGetMinuserIdForBaseWindow`,
 //!   `NtUserGetSharedWindowData`, `NtUserSetSharedWindowData`,
 //!   `NtUserHwndQueryRedirectionInfo`, `NtUserHwndSetRedirectionInfo`,
 //!   `NtUserAddVisualIdentifier`, `NtUserRemoveVisualIdentifier`,
-//!   `NtUserMapPointsByVisualIdentifier`, `NtUserSetWindowCompositionTransition`,
+//!   `NtUserMapPointsByVisualIdentifier`,
 //!   `NtUserDwmWindowNotificationsEnabled`, `NtUserDeferredDesktopRotation`,
 //!   `NtUserGetDesktopVisualTransform`, `NtUserSetDesktopColorTransform`,
 //!   `NtUserSetDesktopVisualInputSink`, `NtUserSetWatermarkStrings`,
@@ -74,16 +66,12 @@
 //!   `NtUserSetUserObjectCapability`, `NtUserSetWindowMessageCapability`,
 //!   `NtUserNotifyOverlayWindow`, `NtUserSetCancelRotationDelayHintWindow`,
 //!   `NtUserDisableImmersiveOwner`, `NtUserDisableProcessWindowFiltering`,
-//!   `NtUserSetBridgeWindowChild`, `NtUserSetCoreWindow`,
+//!   `NtUserSetBridgeWindowChild`,
 //!   `NtUserSetCoreWindowPartner`.
 //! - **Privilege-gated / failure-only without shell, IAM, UIAccess, DWM, or
 //!   Winlogon context:** `NtUserSetWindowStationUser` (also explicitly asserted
 //!   as a rejected wine stub in `win32u::tests::verified`),
-//!   `NtUserEnableShellWindowManagementBehavior`,
-//!   `NtUserEnableWindowShellWindowManagementBehavior`,
-//!   `NtUserSetSystemContentRects`, `NtUserSetProcessUIAccessZorder`,
-//!   `NtUserSignalRedirectionStartComplete`,
-//!   `NtUserWaitForRedirectionStartComplete`.
+//!   `NtUserEnableWindowShellWindowManagementBehavior`.
 
 use crate::types::BOOL;
 use crate::user32::named_more;

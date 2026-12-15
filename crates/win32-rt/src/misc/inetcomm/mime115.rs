@@ -65,9 +65,8 @@
 //! # Scope and limitations
 //! - Strictly guest-local: zero outbound network fetches, zero host shell
 //!   execution, zero host credential/keychain access.
-//! - `HrDoAttachmentVerb`, `HrSaveAttachmentAs`, `CreateIMAPTransport2`,
-//!   `CreateNNTPTransport`, `CreateRASTransport`, and `EssSignCertificate*`
-//!   remain intentionally unresolved outside this module.
+//! - `transports326` handles disconnected IMAP, NNTP and RAS objects.
+//!   `EssSignCertificate*` remains unresolved.
 
 use super::{
     CoTaskMemAlloc, CoTaskMemFree, MimeOleCreateMessage, MimeOleGetBodyPropA, BOOL, DWORD,

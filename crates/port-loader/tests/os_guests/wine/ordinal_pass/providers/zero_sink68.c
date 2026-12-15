@@ -83,6 +83,7 @@ typedef NTSTATUS (WINAPI *PFN_NtCreateCompositionInputSink)(const void *, HANDLE
 typedef NTSTATUS (WINAPI *PFN_NtCreateImplicitCompositionInputSink)(const void *, HANDLE *);
 typedef NTSTATUS (WINAPI *PFN_NtCloseCompositionInputSink)(HANDLE);
 typedef NTSTATUS (WINAPI *PFN_NtDuplicateCompositionInputSink)(HANDLE, HANDLE *);
+typedef NTSTATUS (WINAPI *PFN_NtCompositionSetDropTarget)(HANDLE, const void *, void *);
 typedef NTSTATUS (WINAPI *PFN_NtQueryCompositionInputIsImplicit)(HANDLE, uint32_t *);
 typedef NTSTATUS (WINAPI *PFN_NtQueryCompositionInputQueueAndTransform)(
     HANDLE, uint32_t, void *, void *);
@@ -143,6 +144,7 @@ int main(void) {
     BIND(win32u, NtCreateImplicitCompositionInputSink, PFN_NtCreateImplicitCompositionInputSink);
     BIND(win32u, NtCloseCompositionInputSink, PFN_NtCloseCompositionInputSink);
     BIND(win32u, NtDuplicateCompositionInputSink, PFN_NtDuplicateCompositionInputSink);
+    BIND(win32u, NtCompositionSetDropTarget, PFN_NtCompositionSetDropTarget);
     BIND(win32u, NtQueryCompositionInputIsImplicit, PFN_NtQueryCompositionInputIsImplicit);
     BIND(win32u, NtQueryCompositionInputQueueAndTransform, PFN_NtQueryCompositionInputQueueAndTransform);
     BIND(win32u, NtQueryCompositionInputSink, PFN_NtQueryCompositionInputSink);
@@ -346,6 +348,31 @@ int main(void) {
     CHECK(pNtQueryCompositionInputSinkLuid(h_dup_win, &luid_dup) == NT_STATUS_SUCCESS);
     CHECK(luid_dup == luid_imp);
 
+    // The fifth queue belongs to the sink, even on a V1 implicit sink.
+    uint8_t raw_target[sizeof(COMP_INPUT_QUEUE) + 1], id_bytes[10];
+    memset(id_bytes, 0xa5, sizeof(id_bytes));
+    memcpy(raw_target + 1, &v3.queues[3], sizeof(COMP_INPUT_QUEUE));
+    CHECK(pNtCompositionSetDropTarget(h_dup_nt, raw_target + 1, id_bytes + 1) == NT_STATUS_SUCCESS);
+    CHECK(id_bytes[0] == 0xa5 && id_bytes[9] == 0xa5);
+    CHECK(!memcmp(id_bytes + 1, &luid_imp, 8));
+    memset(raw_target, 0, sizeof(raw_target));
+    q2.cb_size = sizeof(q2);
+    CHECK(pNtQueryCompositionInputSink(h_imp, &q2) == NT_STATUS_SUCCESS);
+    CHECK(q2.queue_types[4] == CIQ_COREMESSAGING);
+    CHECK(pNtQueryCompositionInputQueueAndTransform(h_dup_win, 5, &q_out, xform) == NT_STATUS_SUCCESS);
+    CHECK(!memcmp(&q_out, &v3.queues[3], sizeof(q_out)));
+    CHECK(pNtCompositionSetDropTarget(h_dup_nt, NULL, NULL) == NT_STATUS_INVALID_PARAMETER);
+    CHECK(pNtCompositionSetDropTarget(NULL, &q_out, NULL) == NT_STATUS_INVALID_HANDLE);
+    CHECK(pNtCompositionSetDropTarget(h_dup_nt, (void *)1, NULL) == NT_STATUS_ACCESS_VIOLATION);
+    memset(q_out.payload, 0, sizeof(q_out.payload));
+    CHECK(pNtCompositionSetDropTarget(h_dup_nt, &q_out, NULL) == NT_STATUS_INVALID_PARAMETER);
+    CHECK(pNtQueryCompositionInputQueueAndTransform(h_imp, 5, &q_out, xform) == NT_STATUS_SUCCESS);
+    CHECK(!memcmp(&q_out, zero_queue, sizeof(q_out)));
+    q_out.queue_type = CIQ_WINDOW;
+    q_out.hwnd = (uintptr_t)w_dead;
+    CHECK(pNtCompositionSetDropTarget(h_imp, &q_out, NULL) == NT_STATUS_INVALID_PARAMETER);
+    CHECK(pNtCompositionSetDropTarget(h_dup_nt, &v3.queues[2], NULL) == NT_STATUS_SUCCESS);
+
     // Close original -> duplicates remain live.
     CHECK(pNtCloseCompositionInputSink(h_imp) == NT_STATUS_SUCCESS);
     CHECK(pNtCloseCompositionInputSink(h_imp) == NT_STATUS_INVALID_HANDLE);
@@ -419,6 +446,7 @@ int main(void) {
     CHECK(pNtDuplicateCompositionInputSink(ev, &h_sentinel) == NT_STATUS_OBJECT_TYPE_MISMATCH);
     CHECK(pNtQueryCompositionInputIsImplicit(ev, &is_imp) == NT_STATUS_OBJECT_TYPE_MISMATCH);
     CHECK(pNtQueryCompositionInputSinkLuid(ev, &luid_dup) == NT_STATUS_OBJECT_TYPE_MISMATCH);
+    CHECK(pNtCompositionSetDropTarget(ev, &q_out, NULL) == NT_STATUS_OBJECT_TYPE_MISMATCH);
     CHECK(pNtQueryCompositionInputSinkViewId(ev, &view_id) == NT_STATUS_OBJECT_TYPE_MISMATCH);
     CHECK(pNtQueryCompositionInputSink(ev, qbuf) == NT_STATUS_OBJECT_TYPE_MISMATCH);
     CHECK(pNtQueryCompositionInputQueueAndTransform(ev, 1u, &q_out, xform) == NT_STATUS_OBJECT_TYPE_MISMATCH);
@@ -433,6 +461,9 @@ int main(void) {
     CHECK(ro != NULL);
     DWORD old_prot = 0;
     CHECK(VirtualProtect(ro, 0x1000, PAGE_READONLY, &old_prot));
+    CHECK(pNtCompositionSetDropTarget(h_v3, &v3.queues[1], ro) == NT_STATUS_ACCESS_VIOLATION);
+    CHECK(pNtQueryCompositionInputQueueAndTransform(h_v3, 5, &q_out, xform) == NT_STATUS_SUCCESS);
+    CHECK(q_out.queue_type == CIQ_MESSAGE);
     CHECK(pNtCreateCompositionInputSink(&v3, (HANDLE *)ro) == NT_STATUS_ACCESS_VIOLATION);
     CHECK(pNtDuplicateCompositionInputSink(h_v3, (HANDLE *)ro) == NT_STATUS_ACCESS_VIOLATION);
     CHECK(pNtQueryCompositionInputIsImplicit(h_v3, (uint32_t *)ro) == NT_STATUS_ACCESS_VIOLATION);

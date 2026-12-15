@@ -1413,6 +1413,12 @@ pub unsafe extern "win64" fn SHAllocShared(data: LPCVOID, size: u32, pid: u32) -
     if section.is_null() {
         return null_mut();
     }
+    let Ok(grant) = file::SharedOutput::acquire(section) else {
+        threads::CloseHandle(section);
+        crate::teb::set_last_error(err::ERROR_INVALID_HANDLE);
+        return null_mut();
+    };
+    grant.mark_shell_shared();
     let view = file::MapViewOfFile(section, FILE_MAP_READ_WRITE, 0, 0, 0);
     let mut result = null_mut();
     if !view.is_null() {

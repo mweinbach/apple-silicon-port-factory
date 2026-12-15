@@ -7,14 +7,11 @@
 //! (`MultinetGetErrorTextA/W`, `WNetAddConnection2A/W`, `WNetAddConnection3A/W`).
 //!
 //! All other remaining `mpr.dll` entries in `db/wine12_exports.tsv` stay withheld:
-//! - `#1..#9`: undocumented/interactive UI and credential dialog internals
-//!   (`DoBroadcastSystemMessage`, `DoCommandLinePrompt`, `DoPasswordDialog`,
-//!   `DoProfileErrorDialog`, `ShowReconnectDialog*`, `WNetConnectionDialog2`,
-//!   `WNetDisconnectDialog2`).
+//! - `#2..#3`: credential prompts.
 //! - `#19..#21`: conflicting retail x64 ordinal assignments between
 //!   `10.0.10240.18158` (`WNetAddConnectionA/W`, `WNetCancelConnection2A`) and
 //!   `10.0.26100.1882` (`WNetAddConnection4A/W`, `WNetAddConnectionA`).
-//! - `WNetFMXEditPerm`, `WNetPropertyDialogA`: interactive UI dialogs.
+//! - `WNetFMXEditPerm`: interactive permissions editor.
 //! - `WNetFMXGetPermHelp`: failure-only without a permission-editor provider
 //!   (`WNetFMXGetPermCaps == 0`).
 //! - `WNetGetHomeDirectoryA`: absent from retail Windows NT/7/10/11 x64 `mpr.dll`.
@@ -228,7 +225,7 @@ mod tests {
         assert!(!crate::is_wine_stub(target));
         assert_eq!(crate::lookup_ordinal("mpr.dll", 12), Some(target));
 
-        for ord in (1u16..=9).chain(19..=21) {
+        for ord in (2u16..=3).chain(19..=21) {
             let thunk = crate::lookup_ordinal("mpr.dll", ord).expect("withheld ordinal thunk");
             assert!(
                 crate::is_wine_stub(thunk),
@@ -241,7 +238,6 @@ mod tests {
             "WNetGetHomeDirectoryA",
             "WNetLogonNotify",
             "WNetPasswordChangeNotify",
-            "WNetPropertyDialogA",
         ] {
             let thunk = crate::lookup("mpr.dll", name).expect("withheld named thunk");
             assert!(

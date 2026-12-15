@@ -120,16 +120,21 @@ int main(void) {
         CHECK(raw[i] == 0x5A);
     }
 
-    /* WNetGetPropertyTextA positive routes: empty string signals 0 custom buttons. */
+    /* One read-only properties button per selection. */
     CHECK(p_WNetGetPropertyTextA(1, TEST_WNPS_FILE, path_v, btn, 16, TEST_WNTYPE_FILE) == NO_ERROR);
-    CHECK(raw[0] == 0x5A && raw[1] == 0 && raw[2] == 0x5A);
+    CHECK(raw[0] == 0x5A && !strcmp(btn, "Network...") && raw[12] == 0x5A);
+    CHECK(p_WNetGetPropertyTextA(2, TEST_WNPS_FILE, path_v, btn, 16, TEST_WNTYPE_FILE) == NO_ERROR);
+    CHECK(!btn[0]);
 
     raw[1] = 0x5A;
     CHECK(p_WNetGetPropertyTextA(1, TEST_WNPS_DIR, path_unc, btn, 16, TEST_WNTYPE_FILE) == NO_ERROR);
-    CHECK(raw[1] == 0);
+    CHECK(!strcmp(btn, "Network..."));
 
     raw[1] = 0x5A;
     CHECK(p_WNetGetPropertyTextA(11, TEST_WNPS_MULT, path_mult, btn, 16, TEST_WNTYPE_FILE) ==
+          NO_ERROR);
+    CHECK(!strcmp(btn, "Network..."));
+    CHECK(p_WNetGetPropertyTextA(12, TEST_WNPS_MULT, path_mult, btn, 16, TEST_WNTYPE_FILE) ==
           NO_ERROR);
     CHECK(raw[1] == 0);
 

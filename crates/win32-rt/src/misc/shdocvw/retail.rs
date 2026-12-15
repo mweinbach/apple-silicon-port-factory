@@ -22,12 +22,9 @@
 //!   `IDC_ARROW`, `hbrBackground = 2`, `DefWindowProcW`-backed wndproc), and
 //!   returns `TRUE` (idempotent on repeat calls).
 //!
-//! # Reassessed & withheld `shdocvw.dll` Wine 12 stubs
-//! - 46 remaining Wine 12 ordinal stubs (`#115..#120`, `#131`, `#139`, `#140`,
-//!   `#143`, `#152`, `#153`, `#161`, `#172`, `#175`, `#176`, `#183`, `#185`,
-//!   `#187`, `#188`, `#191`, `#192`, `#194..#200`, `#203`, `#204`, `#208..#217`,
-//!   `#223`, `#224`, `#226`, `#227`, `#229`) forward to `SHUNIMPL.#xxx` in
-//!   retail `shdocvw.dll` (retired failure-only stubs) and are rejected.
+//! # Windows 10 export limitations
+//! - Several historical APIs forward to `SHUNIMPL` on Windows 10. Older
+//!   AMD64 implementations, including #176, live in sibling modules.
 //! - `#220` is absent from retail `shdocvw.dll` and is rejected.
 //! - The IEFRAME forward at `#102` resolves to PromptBrowseInNewProcess on
 //!   build 17763, conflicting with Wine's CreateShortcutInDirA.

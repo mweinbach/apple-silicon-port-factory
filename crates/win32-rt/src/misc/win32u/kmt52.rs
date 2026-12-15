@@ -27,8 +27,7 @@
 //!   privilege / unimplemented producers / synthetic clocks / inert state):
 //!   - Present queue / DWM / scanout: `NtGdiDdDDIGetPresentQueueEvent`,
 //!     `NtGdiDdDDIGetPresentHistory`, `NtGdiDdDDIGetDWMVerticalBlankEvent`,
-//!     `NtGdiDdDDISetSyncRefreshCountWaitTarget`, `NtGdiDdDDIGetScanLine`,
-//!     `NtGdiDdDDIPresentRedirected`, `NtGdiDdDDIPresentMultiPlaneOverlay{,2,3}`.
+//!     `NtGdiDdDDISetSyncRefreshCountWaitTarget`, `NtGdiDdDDIPresentMultiPlaneOverlay{,2,3}`.
 //!   - Scheduling / budget / yield / power / hybrid:
 //!     `NtGdiDdDDI{Get,Set}ProcessSchedulingPriorityBand`,
 //!     `NtGdiDdDDI{Get,Set}MemoryBudgetTarget`,

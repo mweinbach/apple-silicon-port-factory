@@ -22,9 +22,14 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use super::input::touch;
+use crate::misc::win32u::delegate316::{self, PumpAction};
+mod filter631;
 mod input_state;
+pub(crate) mod minuser585;
+pub(super) use filter631::{invalidate_ancestry, on_ancestry_changed as on_window_ancestry_changed};
 use input_state::{QueuedInput, SourceScope};
 pub use input_state::GetCurrentInputMessageSource;
+pub(crate) use input_state::in_touchpad_wheel;
 #[cfg(target_os = "macos")]
 pub(crate) use input_state::with_touchpad_wheel;
 // @exports GetCurrentInputMessageSource
@@ -131,6 +136,8 @@ struct Timer {
     id: usize,
     interval: u64,
     due: u64,
+    notified: bool,
+    change_pending: bool,
     proc_: usize,
     message: u32,
 }
@@ -146,6 +153,7 @@ struct QState {
     timers: Vec<Timer>,
     paint: Vec<usize>,
     input_event: Option<(Arc<handles::Event>, usize)>,
+    minuser: bool,
     input_event_mask: u32,
     pump_hook_count: u32,
     qf_flags: u32,
@@ -180,6 +188,15 @@ fn queues() -> &'static Mutex<HashMap<u32, Arc<Queue>>> {
     QUEUES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+// Timers are not in GetGuiResources. Keep queue membership and timer
+// publication stable through the USER handle census. Never wait for the
+// queue registry under the wait lock.
+pub(crate) fn without_timers(action: impl FnOnce() -> bool) -> bool {
+    let guard = handles::wait_lock();
+    let Ok(map) = queues().try_lock() else { return false };
+    map.values().all(|q| q.st.get(&guard).timers.is_empty()) && action()
+}
+
 /// Retire an adopted thread's queue before its TEB is removed. This can be
 /// called from TLS destruction. Avoid creating any TLS, touching the guest,
 /// or dropping captured arguments under the queue registry lock. In-flight
@@ -189,27 +206,52 @@ pub(crate) fn detach_queue(tid: u32) {
         return;
     }
     crate::misc::win32u::retire_magnification_thread(tid);
+    crate::misc::win32u::retire_iam_thread(tid);
+    crate::misc::win32u::retire_dde_thread(tid);
+    crate::misc::win32u::retire_activation_thread(tid);
+    crate::misc::win32u::con294::retire_console_thread(tid);
+    crate::misc::win32u::tsf295::retire_tsf_thread(tid);
+    crate::misc::win32u::palm294::on_thread_exit(tid);
+    crate::misc::win32u::ink323::on_thread_exit(tid);
     let Some(map) = QUEUES.get() else { return };
     let retired = {
-        let mut map = map.lock().unwrap_or_else(|p| p.into_inner());
+        let mut map = crate::thread::defer_lock(map);
         if let Some(q) = map.get(&tid) {
             q.owner_attached.store(false, Ordering::Release);
         }
+        // Registration rechecks the queue's attached flag under the
+        // delegation lock. Retire before a replacement can take this TID.
+        delegate316::on_thread_exit(tid);
+        crate::misc::win32u::edgy376::on_thread_exit(tid);
         map.remove(&tid)
     };
     if let Some(q) = retired {
-        let ev_handle = {
-            let g = handles::wait_lock();
-            q.st.get(&g).input_event.take().map(|(_, h)| h)
-        };
-        if let Some(h) = ev_handle {
-            handles::set_flags(h as HANDLE, handles::HANDLE_FLAG_PROTECT_FROM_CLOSE, 0);
-            let _ = handles::close(h as HANDLE);
-        }
+        filter631::retire(&q);
+        minuser585::retire(&q);
         drop(q);
     }
     input::groups::retire(tid);
     touch::forget_thread(tid);
+}
+
+/// A forced exit skips guest callbacks and TLS cleanup. Retire queue
+/// resources before publishing the exit, without running USER callbacks
+/// on the terminating caller.
+pub(crate) fn retire_terminated_queue(tid: u32) {
+    let Some(map) = QUEUES.get() else { return };
+    let _defer = crate::thread::TerminateDeferGuard::enter();
+    let queue = {
+        let mut map = crate::thread::defer_lock(map);
+        let queue = map.remove(&tid);
+        if let Some(q) = &queue {
+            q.owner_attached.store(false, Ordering::Release);
+        }
+        queue
+    };
+    if let Some(q) = queue {
+        filter631::retire(&q);
+        minuser585::retire(&q);
+    }
 }
 
 thread_local! {
@@ -235,12 +277,11 @@ pub fn current_queue() -> Arc<Queue> {
     let tid = crate::teb::thread_id();
     CURRENT.with(|c| {
         if let Some(q) = &*c.borrow() {
-            if q.tid == tid {
+            if q.tid == tid && q.owner_attached.load(Ordering::Acquire) {
                 return q.clone();
             }
         }
-        let q = queue_for(tid);
-        q.owner_attached.store(true, Ordering::Release);
+        let q = queue_entry(tid, true);
         *c.borrow_mut() = Some(q.clone());
         q
     })
@@ -248,11 +289,11 @@ pub fn current_queue() -> Arc<Queue> {
 
 /// Queue of thread `tid`, if that thread has one.
 pub fn queue_of(tid: u32) -> Option<Arc<Queue>> {
-    queues().lock().unwrap().get(&tid).cloned()
+    crate::thread::defer_lock(queues()).get(&tid).cloned()
 }
 
 pub(crate) fn has_queue(tid: u32) -> bool {
-    tid != 0 && queues().lock().unwrap_or_else(|e| e.into_inner()).contains_key(&tid)
+    tid != 0 && crate::thread::defer_lock(queues()).contains_key(&tid)
 }
 
 pub(crate) fn thread_is_hung(tid: u32, timeout_ms: u32) -> bool {
@@ -337,9 +378,7 @@ pub(crate) fn validate_timer_callback(proc_: usize) -> BOOL {
     }
     // Snapshot queue Arcs before acquiring the global wait lock so we never
     // nest `wait_lock()` inside `queues().lock()`.
-    let snapshot: Vec<Arc<Queue>> = queues()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+    let snapshot: Vec<Arc<Queue>> = crate::thread::defer_lock(queues())
         .values()
         .cloned()
         .collect();
@@ -355,9 +394,12 @@ pub(crate) fn validate_timer_callback(proc_: usize) -> BOOL {
 
 /// Queue of thread `tid`, creating it if that thread has not pumped messages yet.
 pub fn queue_for(tid: u32) -> Arc<Queue> {
-    queues()
-        .lock()
-        .unwrap()
+    queue_entry(tid, false)
+}
+
+fn queue_entry(tid: u32, attach: bool) -> Arc<Queue> {
+    let mut map = crate::thread::defer_lock(queues());
+    let q = map
         .entry(tid)
         .or_insert_with(|| {
             Arc::new(Queue {
@@ -377,8 +419,11 @@ pub fn queue_for(tid: u32) -> Arc<Queue> {
                 obj_id: crate::wait_trace::next_object_id(),
                 last_signal: crate::wait_trace::LastSignalStamp::new(),
             })
-        })
-        .clone()
+        });
+    if attach {
+        q.owner_attached.store(true, Ordering::Release);
+    }
+    q.clone()
 }
 
 /// Coordinate attachment with detach_queue. The callback only edits the
@@ -388,7 +433,7 @@ pub(super) fn with_input_queues(
     to: u32,
     attach: impl FnOnce() -> Result<bool, u32>,
 ) -> Result<(), u32> {
-    let map = queues().lock().unwrap_or_else(|p| p.into_inner());
+    let map = crate::thread::defer_lock(queues());
     if [from, to].iter().all(|tid| {
         map.get(tid).is_some_and(|queue| queue.owner_attached.load(Ordering::Acquire))
     }) {
@@ -399,7 +444,15 @@ pub(super) fn with_input_queues(
             }
             drop(map);
             for q in endpoints {
-                if q.wait_for_attach.load(Ordering::Acquire) {
+                let g = handles::wait_lock();
+                if q.wait_for_attach.load(Ordering::Acquire)
+                    && q.attach_pending.load(Ordering::Acquire)
+                    && q.owner_attached.load(Ordering::Acquire)
+                {
+                    if let Some((ev, _)) = &q.st.get(&g).input_event {
+                        ev.set();
+                    }
+                    drop(g);
                     q.notify_dispatch();
                 }
             }
@@ -479,15 +532,19 @@ impl Queue {
         let g = handles::wait_lock();
         let st = self.st.get(&g);
         let bits = f(st);
-        st.wake |= bits;
-        let signal = (bits & st.input_event_mask != 0)
-            .then(|| st.input_event.as_ref().map(|(ev, _)| ev.clone()))
-            .flatten();
+        self.set_wake_bits(st, bits);
         drop(g);
-        if let Some(ev) = signal {
-            ev.set();
-        }
         self.notify_dispatch();
+    }
+
+    // Serialize delivery with mask resets and unbinding a borrowed event.
+    fn set_wake_bits(&self, st: &mut QState, bits: u32) {
+        st.wake |= bits;
+        if bits & st.input_event_mask != 0 && self.owner_attached.load(Ordering::Acquire) {
+            if let Some((ev, _)) = &st.input_event {
+                ev.set();
+            }
+        }
     }
 
     /// Wake the owner to check its existing dispatch work. Queue waiters
@@ -555,11 +612,39 @@ impl Queue {
         if events.is_empty() || self.input_blocked.load(Ordering::Acquire) {
             return;
         }
+        if delegate316::intercept_pointer_frame(self.tid, &events, &frame, frame.source()) {
+            return;
+        }
+        self.enqueue_pointer_packets(events, frame, false);
+    }
+
+    pub(crate) fn has_owner(&self) -> bool {
+        self.owner_attached.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn wake_delegated_input(&self) {
+        self.push(|_| QS_POINTER);
+    }
+
+    /// Reassignment must not route the same packet back to the delegate.
+    pub(crate) fn post_delegated_pointer(&self, msg: MSG, frame: Arc<touch::Frame>) {
+        if !self.input_blocked.load(Ordering::Acquire) {
+            self.enqueue_pointer_packets([msg], frame, true);
+        }
+    }
+
+    fn enqueue_pointer_packets(
+        &self,
+        events: impl IntoIterator<Item = MSG>,
+        frame: Arc<touch::Frame>,
+        from_delegation: bool,
+    ) {
         let source = frame.source();
         let packets = events.into_iter().map(|msg| {
             let mut queued = QueuedInput::new(InputMsg { msg, ll_checked: true, ..Default::default() }, false);
             queued.source = source;
             queued.frame = Some(frame.clone());
+            queued.from_delegation = from_delegation;
             queued
         }).collect::<Vec<_>>();
         self.push(|st| {
@@ -571,6 +656,59 @@ impl Queue {
             }
             bits
         });
+    }
+
+    /// Retail `DelegateDiscardMessages` (`win32kfull.sys` `0x13ad78`):
+    /// removes queued reassigned (`from_delegation`) `WM_POINTER*` messages
+    /// for `(pointer_id, down_frame_id, hwnd)`, stopping on a different-frame
+    /// `WM_POINTERDOWN`, a hover `WM_POINTERUPDATE` without `IN_CONTACT`, or
+    /// immediately after deleting `WM_POINTERUP`.
+    pub(crate) fn capture_delegated_pointer(
+        &self,
+        pointer_id: u16,
+        down_frame_id: u32,
+        owner: &CaptureCandidate,
+        authorized: impl FnOnce() -> bool,
+    ) {
+        let g = handles::wait_lock();
+        if !self.has_owner() || !authorized() {
+            return;
+        }
+        let Some(notify) = touch::capture::commit_delegate_capture((pointer_id, down_frame_id), owner)
+        else { return };
+        let input = &mut self.st.get(&g).input;
+        let mut started = notify;
+        let mut stopped = false;
+        input.retain(|item| {
+            let m = &item.packet.msg;
+            if stopped || m.hwnd != owner.hwnd
+                || !matches!(m.message, 0x0245..=0x0247 | 0x0249 | 0x024a)
+                || !item.from_delegation
+                || m.wparam as u16 != pointer_id
+            {
+                return true;
+            }
+            let Some(frame) = &item.frame else { return true };
+            let id = u32::from(pointer_id);
+            if started && ((m.message == 0x0246 && frame.frame_id(id) != down_frame_id)
+                || (m.message == 0x0245 && ((m.wparam >> 16) & 0x4) == 0))
+            {
+                stopped = true;
+                return true;
+            }
+            if frame.target() != owner.hwnd || frame.down_frame_id(id) != down_frame_id {
+                return true;
+            }
+            started |= matches!(m.message, 0x0246 | 0x0249) && frame.frame_id(id) == down_frame_id;
+            if started && m.message == 0x0247 {
+                stopped = true;
+            }
+            !started
+        });
+        drop(g);
+        if notify {
+            self.wake_delegated_input();
+        }
     }
 
     pub(super) fn discard_pointer_frame(&self, frame: &Arc<touch::Frame>) {
@@ -623,6 +761,13 @@ impl Queue {
         st.input.retain(|m| m.packet.msg.hwnd != hwnd);
         st.paint.retain(|&h| h != hwnd);
         st.timers.retain(|t| t.hwnd != hwnd);
+        sync_timer_wake(st);
+    }
+}
+
+fn sync_timer_wake(st: &mut QState) {
+    if !st.timers.iter().any(|t| t.change_pending) {
+        st.wake &= !QS_TIMER;
     }
 }
 
@@ -661,7 +806,7 @@ impl Waitable for QueueWaiter {
             return true;
         }
         if self.any_available {
-            return status_bits(st) & self.mask != 0;
+            return status_bits(st, self.q.tid) & self.mask != 0;
         }
         false
     }
@@ -682,8 +827,72 @@ impl Waitable for QueueWaiter {
     }
 }
 
-fn status_bits(st: &QState) -> u32 {
+/// Blocking `GetMessage` waiter: preserves `QS_TIMER` changes belonging to
+/// timers excluded by `filter` without spinning on them.
+struct RetrieveWaiter {
+    q: Arc<Queue>,
+    filter: filter631::PreparedFilter,
+    timers: bool,
+}
+
+impl KObject for RetrieveWaiter {
+    fn type_name(&self) -> &'static str {
+        "MessageQueue"
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn waitable(&self) -> Option<&dyn Waitable> {
+        Some(self)
+    }
+}
+
+impl Waitable for RetrieveWaiter {
+    fn is_signaled(&self, g: &WaitGuard, _tid: u32) -> bool {
+        if !self.filter.is_current() {
+            return true;
+        }
+        let st = self.q.st.get(g);
+        if !st.sent.is_empty() {
+            return true;
+        }
+        if st.wake & (QS_ALLINPUT & !QS_TIMER) != 0 {
+            return true;
+        }
+        if self.timers && st.wake & QS_TIMER != 0 {
+            return st
+                .timers
+                .iter()
+                .any(|t| t.change_pending && self.filter.timer_ok(t));
+        }
+        false
+    }
+    fn acquire(&self, _g: &WaitGuard, _tid: u32) -> bool {
+        false
+    }
+    fn wait_key(&self) -> usize {
+        Arc::as_ptr(&self.q) as usize
+    }
+    fn wait_obj_kind(&self) -> crate::wait_trace::WaitObjKind {
+        crate::wait_trace::WaitObjKind::MsgQueue
+    }
+    fn wait_obj_id(&self) -> u64 {
+        self.q.obj_id
+    }
+    fn signal_stamp(&self) -> Option<&crate::wait_trace::LastSignalStamp> {
+        Some(&self.q.last_signal)
+    }
+}
+
+fn status_bits(st: &QState, tid: u32) -> u32 {
+    status_bits_at(st, tid, now_ms())
+}
+
+fn status_bits_at(st: &QState, tid: u32, now: u64) -> u32 {
     let mut b = 0;
+    if delegate316::has_queued_for_thread(tid) || touch::capture::has_pending_capture_notify(tid) {
+        b |= QS_POINTER;
+    }
     if !st.sent.is_empty() {
         b |= QS_SENDMESSAGE;
     }
@@ -696,7 +905,6 @@ fn status_bits(st: &QState) -> u32 {
     if !st.paint.is_empty() {
         b |= QS_PAINT;
     }
-    let now = now_ms();
     if st.timers.iter().any(|t| t.due <= now) {
         b |= QS_TIMER;
     }
@@ -714,18 +922,8 @@ pub struct Filter {
 }
 
 impl Filter {
-    fn msg_ok(&self, m: u32) -> bool {
+    pub(super) fn msg_ok(&self, m: u32) -> bool {
         (self.min == 0 && self.max == 0) || (m >= self.min && m <= self.max)
-    }
-    fn hwnd_ok(&self, h: usize) -> bool {
-        match self.hwnd {
-            0 => true,
-            usize::MAX => h == 0, // (HWND)-1: thread messages only
-            f => h == f || super::window::is_child_of(h, f),
-        }
-    }
-    fn ok(&self, m: &MSG) -> bool {
-        self.msg_ok(m.message) && self.hwnd_ok(m.hwnd)
     }
 }
 
@@ -813,27 +1011,183 @@ pub fn process_sent(q: &Queue) -> bool {
     }
 }
 
+pub(crate) fn with_delegate_frame<R>(frame: Arc<touch::Frame>, f: impl FnOnce() -> R) -> R {
+    let _source = SourceScope::enter(frame.source());
+    touch::with_frame(frame, f)
+}
+
+pub(crate) use touch::capture::CaptureCandidate;
+
+pub(crate) fn peek_delegate_capture_candidate(
+    pointer_id: u16,
+    down_frame_id: u32,
+    caller_tid: Option<u32>,
+) -> Option<CaptureCandidate> {
+    touch::capture::peek_delegate_capture_candidate(pointer_id, down_frame_id, caller_tid)
+}
+
+const MAX_CAPTURE_NOTIFY_DEPTH: u32 = 16;
+
+thread_local! {
+    static CAPTURE_NOTIFY_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Retail `xxxProcessDelegateCapturedPointers` (`win32kfull.sys` `0x18bcb0`) ->
+/// `xxxNotifyCaptureChangeIfCaptured` (`0x18bd40`).
+///
+/// Runs synchronously on `tid` inside `retrieve()` whenever both `QS_INPUT` and
+/// `QS_SENDMESSAGE` are in the wake mask. Never holds `handles::wait_lock()`,
+/// `CAPTURE`, or `DELEGATION` while invoking guest `WndProc` or hooks.
+fn process_delegate_captured_pointers(tid: u32) {
+    if !touch::capture::has_pending_capture_notify(tid) {
+        return;
+    }
+    let depth = CAPTURE_NOTIFY_DEPTH.with(|d| d.get());
+    if depth >= MAX_CAPTURE_NOTIFY_DEPTH {
+        return;
+    }
+    struct DepthGuard(u32);
+    impl Drop for DepthGuard {
+        fn drop(&mut self) {
+            CAPTURE_NOTIFY_DEPTH.with(|d| d.set(self.0));
+        }
+    }
+    CAPTURE_NOTIFY_DEPTH.with(|d| d.set(depth + 1));
+    let _guard = DepthGuard(depth);
+
+    while let Some(notif) = touch::capture::pop_pending_capture_notify(tid) {
+        let live_ok = || notif.weak.upgrade().is_some_and(|expected| {
+            window::get(notif.hwnd).is_some_and(|live| {
+                Arc::ptr_eq(&live, &expected) && live.tid == tid && !live.data().destroying
+            })
+        });
+        if !live_ok() {
+            continue;
+        }
+        let wp = notif.pointer_id as WPARAM;
+        let lp = notif.hwnd as LPARAM;
+        let source = notif.frame.source();
+        let _source = SourceScope::enter(source);
+        touch::with_frame(notif.frame, || {
+            super::misc::dispatch_callwndproc_hook(
+                notif.hwnd,
+                touch::WM_POINTERCAPTURECHANGED,
+                wp,
+                lp,
+                false,
+            );
+            if !live_ok() {
+                return;
+            }
+            let _ = super::window::call_window_proc(
+                notif.hwnd,
+                touch::WM_POINTERCAPTURECHANGED,
+                wp,
+                lp,
+            );
+        });
+    }
+}
+
 enum Found {
     Posted(PostedMsg),
     Synthetic(MSG),
     Input(QueuedInput, MSG),
 }
 
+fn clear_matching_timer_changes(st: &mut QState, f: &filter631::PreparedFilter) {
+    for t in &mut st.timers {
+        if f.timer_ok(t) {
+            t.change_pending = false;
+        }
+    }
+    sync_timer_wake(st);
+}
+
 /// Core of GetMessage/PeekMessage. Returns `None` if nothing matched and
 /// `wait` is false.
 pub fn retrieve(f: Filter, remove: bool, wait: bool) -> Option<MSG> {
     let q = current_queue();
+    // 26100 win32kfull, 2d617..2d652 and 751bc: a filter excluding a
+    // notified timer by range, hwnd, or WM_TIMER vs WM_SYSTIMER must not
+    // consume its QS_TIMER change or busy-spin a blocking wait.
+    let timers = f.kinds & QS_TIMER != 0 && (f.msg_ok(wm::TIMER) || f.msg_ok(WM_SYSTIMER));
+    let mut compiled = filter631::PreparedFilter::prepare(f);
     loop {
         // Sent messages are always processed by Get/Peek, whatever the filter.
         process_sent(&q);
+        // Retail xxxRealInternalGetMessage (0x751dc..0x751f2): synchronously
+        // deliver deferred WM_POINTERCAPTURECHANGED notifications whenever both
+        // QS_INPUT (0x1c07) and QS_SENDMESSAGE (0x40) are in the wake mask.
+        if (f.kinds & QS_INPUT) != 0 && (f.kinds & QS_SENDMESSAGE) != 0 {
+            process_delegate_captured_pointers(q.tid);
+        }
         // Tracking can post a leave / hover event. Never call it while
         // holding the kernel wait lock or the window registry.
         let tracking = window::poll_window_timers();
-        let found = {
+        // Refresh the off-WAIT_LOCK descendant snapshot if ancestry changed.
+        compiled.refresh_if_stale();
+        let (found, check_delegate) = {
             let g = handles::wait_lock();
+            if !compiled.is_current() {
+                continue;
+            }
             let st = q.st.get(&g);
-            st.wake = 0;
-            scan(st, &f, remove)
+            let mut found = scan(st, &compiled, remove);
+            let check_delegate = found.is_none()
+                && f.kinds & QS_POINTER != 0
+                && delegate316::has_queued_for_thread(q.tid);
+            st.wake &= QS_TIMER;
+            if !check_delegate {
+                clear_matching_timer_changes(st, &compiled);
+                if found.is_none() {
+                    found = scan_synthetic(st, &compiled, remove);
+                }
+            }
+            // Pointer packets bypass mouse/keyboard hooks. Record removal
+            // before the delegate can discard the rest of this generation.
+            if remove {
+                if let Some(Found::Input(queued, m)) = &found {
+                    if let Some(frame) = &queued.frame {
+                        touch::capture::on_owner_retrieved(q.tid, m, frame);
+                    }
+                }
+            }
+            (found, check_delegate)
+        };
+        // Check the delegate before synthetic paint/timer messages. Clear
+        // wake bits only once, above, so an arrival during the pump wakes us.
+        if check_delegate {
+            match unsafe { delegate316::pump_delegated_input(q.tid, f.hwnd, f.min, f.max, remove) } {
+                PumpAction::None => {}
+                PumpAction::Handled => continue,
+                PumpAction::Deliver { msg, frame, source } => {
+                    {
+                        let g = handles::wait_lock();
+                        if compiled.is_current() {
+                            clear_matching_timer_changes(q.st.get(&g), &compiled);
+                        }
+                    }
+                    SourceScope::enter(source).accept();
+                    touch::accept(Some(frame));
+                    MESSAGE_EXTRA.with(|v| v.set(0));
+                    note_retrieved(&msg);
+                    return Some(msg);
+                }
+            }
+        }
+        let found = match found {
+            Some(found) => Some(found),
+            None if check_delegate => {
+                let g = handles::wait_lock();
+                if !compiled.is_current() {
+                    continue;
+                }
+                let st = q.st.get(&g);
+                clear_matching_timer_changes(st, &compiled);
+                scan_synthetic(st, &compiled, remove)
+            }
+            None => None,
         };
         match found {
             Some(Found::Posted(p)) => {
@@ -915,31 +1269,54 @@ pub fn retrieve(f: Filter, remove: bool, wait: bool) -> Option<MSG> {
         }
         let timeout = {
             let g = handles::wait_lock();
+            if !compiled.is_current() {
+                continue;
+            }
             let st = q.st.get(&g);
-            if !st.sent.is_empty() {
+            if !st.sent.is_empty()
+                || ((f.kinds & QS_INPUT) != 0
+                    && (f.kinds & QS_SENDMESSAGE) != 0
+                    && CAPTURE_NOTIFY_DEPTH.with(|d| d.get() < MAX_CAPTURE_NOTIFY_DEPTH)
+                    && touch::capture::has_pending_capture_notify(q.tid))
+            {
                 continue;
             }
             let now = now_ms();
-            st.timers.iter().map(|t| t.due.saturating_sub(now)).min().map(|d| d.min(u32::MAX as u64 - 1) as u32).unwrap_or(INFINITE)
+            // An overdue timer outside this filter cannot satisfy the
+            // wait. Including it would turn a blocking GetMessage into a spin.
+            let next = st.timers.iter()
+                .filter(|t| timers && compiled.timer_ok(t))
+                .map(|t| t.due.saturating_sub(now))
+                .min()
+                .map_or(INFINITE, |d| d.min(u32::MAX as u64 - 1) as u32);
+            if next == 0 {
+                continue;
+            }
+            next
         };
-        let w: Arc<dyn KObject> = Arc::new(QueueWaiter { q: q.clone(), mask: QS_ALLINPUT, any_available: false, wait_for_attach: false });
+        let _filtered_waiter = compiled.register_waiter(&q);
+        let w: Arc<dyn KObject> = Arc::new(RetrieveWaiter {
+            q: q.clone(),
+            filter: compiled.clone(),
+            timers,
+        });
         let _waiting = q.input_wait();
         idle::before_wait(&q, timeout.min(tracking));
         let _ = handles::wait_for(&[w], false, timeout.min(tracking), false);
     }
 }
 
-fn scan(st: &mut QState, f: &Filter, remove: bool) -> Option<Found> {
-    if f.kinds & (QS_POSTMESSAGE | QS_ALLPOSTMESSAGE) != 0 {
+fn scan(st: &mut QState, f: &filter631::PreparedFilter, remove: bool) -> Option<Found> {
+    if f.raw.kinds & (QS_POSTMESSAGE | QS_ALLPOSTMESSAGE) != 0 {
         if let Some(i) = st.posted.iter().position(|m| f.ok(&m.msg)) {
             let m = if remove { st.posted.remove(i).unwrap() } else { st.posted[i] };
             return Some(Found::Posted(m));
         }
     }
-    if f.kinds & QS_INPUT != 0 {
+    if f.raw.kinds & QS_INPUT != 0 {
         if let Some((i, msg)) = st.input.iter().enumerate().find_map(|(i, queued)| {
             let m = queued.logical(st.last_click);
-            (f.ok(&m) && f.kinds & input_bits(m.message) != 0).then_some((i, m))
+            (f.ok(&m) && f.raw.kinds & input_bits(m.message) != 0).then_some((i, m))
         }) {
             let packet = if remove {
                 input_state::update_click(&mut st.last_click, msg);
@@ -950,9 +1327,13 @@ fn scan(st: &mut QState, f: &Filter, remove: bool) -> Option<Found> {
             return Some(Found::Input(packet, msg));
         }
     }
+    None
+}
+
+fn scan_synthetic(st: &mut QState, f: &filter631::PreparedFilter, remove: bool) -> Option<Found> {
     if let Some(code) = st.quit {
         // WM_QUIT is returned regardless of the hwnd/message-range filter.
-        if f.kinds & QS_POSTMESSAGE != 0 {
+        if f.raw.kinds & QS_POSTMESSAGE != 0 {
             if remove {
                 st.quit = None;
             }
@@ -960,26 +1341,41 @@ fn scan(st: &mut QState, f: &Filter, remove: bool) -> Option<Found> {
             return Some(Found::Synthetic(m));
         }
     }
-    if f.kinds & QS_PAINT != 0 && f.msg_ok(wm::PAINT) {
+    if f.raw.kinds & QS_PAINT != 0 && f.raw.msg_ok(wm::PAINT) {
         if let Some(&h) = st.paint.iter().find(|&&h| f.hwnd_ok(h)) {
             // WM_PAINT is never removed; it is generated until validated.
             return Some(Found::Synthetic(MSG { hwnd: h, message: wm::PAINT, time: tick_ms(), ..Default::default() }));
         }
     }
-    if f.kinds & QS_TIMER != 0 {
+    if f.raw.kinds & QS_TIMER != 0 {
         let now = now_ms();
-        if let Some(t) = st.timers.iter_mut().find(|t| t.due <= now && f.hwnd_ok(t.hwnd) && f.msg_ok(t.message)) {
-            let m = MSG {
-                hwnd: t.hwnd,
-                message: t.message,
-                wparam: t.id,
-                lparam: t.proc_ as isize,
-                time: tick_ms(),
-                ..Default::default()
-            };
-            if remove {
-                t.due = now + t.interval;
-            }
+        let found = st
+            .timers
+            .iter_mut()
+            .find(|t| t.due <= now && f.hwnd_ok(t.hwnd) && f.raw.msg_ok(t.message))
+            .map(|t| {
+                let m = MSG {
+                    hwnd: t.hwnd,
+                    message: t.message,
+                    wparam: t.id,
+                    lparam: t.proc_ as isize,
+                    time: tick_ms(),
+                    ..Default::default()
+                };
+                if remove {
+                    t.due = now.saturating_add(t.interval);
+                    t.notified = false;
+                    t.change_pending = false;
+                    timer_wake::changed();
+                } else {
+                    // The pump can observe the deadline before the worker does.
+                    t.notified = true;
+                    t.change_pending = false;
+                }
+                m
+            });
+        if let Some(m) = found {
+            sync_timer_wake(st);
             return Some(Found::Synthetic(m));
         }
     }
@@ -1008,10 +1404,15 @@ unsafe fn get_message(out: *mut MSG, hwnd: usize, min: u32, max: u32) -> BOOL {
         set_error(e::INVALID_WINDOW_HANDLE);
         return -1;
     }
+    crate::misc::win32u::glass297::on_message_pump_entered();
     let mut m = retrieve(Filter { hwnd, min, max, kinds: QS_ALLINPUT }, true, true).unwrap();
     crate::hitch::heartbeat(crate::hitch::HeartbeatKind::MessagePump);
     super::dialog::removed_directory_input(m.hwnd, m.message, m.lparam);
     super::misc::dispatch_getmessage_hook(&mut m, true);
+    if !super::guest::valid(out as usize, std::mem::size_of::<MSG>(), true) {
+        set_error(crate::types::err::ERROR_NOACCESS);
+        return -1;
+    }
     std::ptr::write_unaligned(out, m);
     (m.message != wm::QUIT) as BOOL
 }
@@ -1030,6 +1431,7 @@ unsafe fn peek_message(out: *mut MSG, hwnd: usize, min: u32, max: u32, flags: u3
         set_error(e::INVALID_WINDOW_HANDLE);
         return FALSE;
     }
+    crate::misc::win32u::glass297::on_message_pump_entered();
     let remove = flags & PM_REMOVE != 0;
     let f = Filter { hwnd, min, max, kinds: qs_kinds(flags) };
     match retrieve(f, remove, false) {
@@ -1039,6 +1441,10 @@ unsafe fn peek_message(out: *mut MSG, hwnd: usize, min: u32, max: u32, flags: u3
             }
             super::misc::dispatch_getmessage_hook(&mut m, remove);
             if !out.is_null() {
+                if !super::guest::valid(out as usize, std::mem::size_of::<MSG>(), true) {
+                    set_error(crate::types::err::ERROR_NOACCESS);
+                    return FALSE;
+                }
                 std::ptr::write_unaligned(out, m);
             }
             TRUE
@@ -1124,10 +1530,19 @@ pub(super) unsafe fn queue_status(flags: u32, clear_wake: bool) -> u32 {
     window::poll_window_timers();
     let g = handles::wait_lock();
     let st = q.st.get(&g);
-    let cur = status_bits(st) & flags;
+    let now = now_ms();
+    if flags & QS_TIMER != 0 {
+        timer_wake::expire(&q, st, now);
+    }
+    let cur = status_bits_at(st, q.tid, now) & flags;
     let new = st.wake & flags;
     if clear_wake {
         st.wake &= !flags;
+        if flags & QS_TIMER != 0 {
+            for t in &mut st.timers {
+                t.change_pending = false;
+            }
+        }
     }
     // Wine 12.0-rc2 dlls/win32u/input.c, NtUserGetQueueStatus:
     // LOWORD is what changed since the last call, HIWORD is still present.
@@ -1141,7 +1556,7 @@ pub unsafe extern "win64" fn GetQueueStatus(flags: u32) -> u32 {
 pub unsafe extern "win64" fn GetInputState() -> BOOL {
     let q = current_queue();
     let g = handles::wait_lock();
-    (status_bits(q.st.get(&g)) & (QS_MOUSEBUTTON | QS_KEY) != 0) as BOOL
+    (status_bits(q.st.get(&g), q.tid) & (QS_MOUSEBUTTON | QS_KEY) != 0) as BOOL
 }
 
 pub unsafe extern "win64" fn GetMessageTime() -> i32 {
@@ -1317,6 +1732,15 @@ fn each_broadcast(msg: u32, lp: LPARAM, mut send: impl FnMut(usize, LPARAM)) -> 
     TRUE
 }
 
+/// Device notifications can originate on the host's event thread. If the
+/// recipient or its queue has gone away, do not adopt the sender into Win32
+/// just to report a failed PostMessage.
+pub(super) fn post_device_notification(hwnd: usize, msg: u32, wparam: WPARAM, lparam: LPARAM) {
+    let Some(w) = super::window::get(hwnd) else { return };
+    let Some(q) = queue_of(w.tid) else { return };
+    q.post(MSG { hwnd, message: msg, wparam, lparam, time: tick_ms(), pt: cursor_point(), l_private: 0 });
+}
+
 /// `PostMessage` semantics: `hwnd == 0` posts to the calling thread;
 /// `HWND_BROADCAST` posts to every top-level window.
 pub fn post_message(hwnd: usize, msg: u32, wparam: WPARAM, lparam: LPARAM) -> BOOL {
@@ -1341,6 +1765,11 @@ pub fn post_message(hwnd: usize, msg: u32, wparam: WPARAM, lparam: LPARAM) -> BO
             m.lparam = lp;
             if msg == 0x03e1 { // WM_DDE_TERMINATE
                 super::dde::quality::before_send(hwnd, msg, wparam, lp);
+            }
+            if msg >= wm::USER {
+                if let Some(post) = super::dialog::private_post(hwnd, msg) {
+                    return post(&q, m);
+                }
             }
             super::dialog::retain_directory_input(hwnd, msg, lp);
             q.post(m);
@@ -1540,17 +1969,16 @@ pub(crate) use idle::{get_queue_status_readonly, wait_for_input_idle};
 
 pub(crate) fn clear_wake_mask() -> BOOL {
     let q = current_queue();
-    let reset = {
-        let g = handles::wait_lock();
-        let st = q.st.get(&g);
-        st.wake = 0;
-        st.input_event_mask = 0;
-        st.input_event.as_ref().map(|(ev, _)| ev.clone())
-    };
-    if let Some(ev) = reset {
-        ev.reset();
-    }
+    disarm_input(&q);
     TRUE
+}
+
+fn disarm_input(q: &Queue) {
+    // 26100 xxxClearWakeMask: change bits and the event are independent
+    // of the mask controlling future signals.
+    let g = handles::wait_lock();
+    q.st.get(&g).input_event_mask = 0;
+    q.wait_for_attach.store(false, Ordering::Release);
 }
 
 pub(crate) fn reset_double_click() -> BOOL {
@@ -1572,40 +2000,54 @@ pub(crate) fn get_send_message_receiver(tid: u32) -> HWND {
 }
 
 pub(crate) fn get_input_event(wake_mask: u32) -> HANDLE {
-    if wake_mask & !(QS_VALID_FLAGS | (MWMO_INPUTAVAILABLE << 16)) != 0 {
+    if wake_mask & !(QS_VALID_FLAGS | ((MWMO_INPUTAVAILABLE | MWMO_WAITFORQUEUEATTACH) << 16)) != 0 {
         set_error(e::INVALID_FLAGS);
         return std::ptr::null_mut();
     }
-    let qs_mask = wake_mask & 0xFFFF;
-    let any_avail = ((wake_mask >> 16) & MWMO_INPUTAVAILABLE) != 0;
+    let _defer = crate::thread::TerminateDeferGuard::enter();
     let q = current_queue();
-    let (ev, handle, signaled) = {
-        let g = handles::wait_lock();
-        let st = q.st.get(&g);
-        let (ev, h) = match st.input_event.as_ref() {
-            Some((ev, h)) => (ev.clone(), *h),
-            None => {
-                let ev = Arc::new(handles::Event::new(true, false, None));
-                let h = handles::insert_with_flags(
-                    ev.clone(),
-                    handles::HANDLE_FLAG_PROTECT_FROM_CLOSE,
-                ) as usize;
-                st.input_event = Some((ev.clone(), h));
-                (ev, h)
-            }
-        };
-        st.input_event_mask = qs_mask;
-        let ready = (st.wake & qs_mask) != 0
-            || (any_avail && (status_bits(st) & qs_mask) != 0)
-            || (!st.sent.is_empty() && (qs_mask & QS_SENDMESSAGE) != 0);
-        (ev, h, ready)
-    };
-    if signaled {
+    let g = handles::wait_lock();
+    if !q.owner_attached.load(Ordering::Acquire) {
+        set_error(err::ERROR_INVALID_HANDLE);
+        return std::ptr::null_mut();
+    }
+    let st = q.st.get(&g);
+    let mask = wake_mask & 0xffff;
+    let flags = wake_mask >> 16;
+    let ready = input_ready(&q, st, mask, flags);
+    arm_input(&q, st, mask, flags, ready).1 as HANDLE
+}
+
+fn input_ready(q: &Queue, st: &mut QState, mask: u32, flags: u32) -> bool {
+    let now = now_ms();
+    if mask & QS_TIMER != 0 {
+        timer_wake::expire(q, st, now);
+    }
+    st.wake & mask != 0
+        || (flags & MWMO_INPUTAVAILABLE != 0 && status_bits_at(st, q.tid, now) & mask != 0)
+}
+
+fn arm_input(q: &Queue, st: &mut QState, mask: u32, flags: u32, ready: bool) -> (Arc<handles::Event>, usize) {
+    let (ev, h) = st.input_event.get_or_insert_with(|| {
+        // xxxCreateThreadInfo creates a SynchronizationEvent. Borrowed
+        // Minuser events retain their supplied reset mode.
+        let ev = Arc::new(handles::Event::new(false, false, None));
+        let h = handles::insert_queue_event(ev.clone()) as usize;
+        (ev, h)
+    });
+    // xxxGetInputEvent (6eb3f..6eb63) tests bit 3 for an already pending
+    // transition. Only MsgWait (6eac5) enables future attach notifications.
+    let attach = flags & MWMO_WAITFORQUEUEATTACH != 0 || q.wait_for_attach.load(Ordering::Acquire);
+    if ready || (attach && q.attach_pending.load(Ordering::Acquire))
+        || (mask & QS_SENDMESSAGE != 0 && !st.sent.is_empty())
+    {
         ev.set();
     } else {
+        // 26100 xxxGetInputEvent+0x17d arms only when not already ready.
+        st.input_event_mask = mask | 0x2000;
         ev.reset();
     }
-    handle as HANDLE
+    (ev.clone(), *h)
 }
 
 pub(crate) fn set_thread_input_blocked(tid: u32, blocked: BOOL) -> BOOL {
@@ -1653,6 +2095,18 @@ pub fn send_notify(hwnd: usize, msg: u32, wparam: WPARAM, lparam: LPARAM) -> BOO
         set_error(delivery::ERROR_MESSAGE_SYNC_ONLY);
         return FALSE;
     }
+    send_scalar_notify(hwnd, msg, wparam, lparam)
+}
+
+/// A system broadcast with no string payload can be queued safely even
+/// though the public SendNotifyMessage rejects WM_SETTINGCHANGE.
+pub(crate) fn notify_setting_change(action: u32) {
+    each_broadcast(0x001a, 0, |h, _| {
+        send_scalar_notify(h, 0x001a, action as WPARAM, 0);
+    });
+}
+
+fn send_scalar_notify(hwnd: usize, msg: u32, wparam: WPARAM, lparam: LPARAM) -> BOOL {
     if delivery::broadcast_handle(hwnd) {
         return each_broadcast(msg, lparam, |h, lp| { send_notify(h, msg, wparam, lp); });
     }
@@ -1765,20 +2219,60 @@ fn set_timer(hwnd: HWND, id: usize, elapse: u32, proc_: usize, message: u32) -> 
     };
     // USER_TIMER_MINIMUM = 10 ms, USER_TIMER_MAXIMUM = 0x7FFFFFFF.
     let interval = (elapse.clamp(10, 0x7FFF_FFFF)) as u64;
-    let id = if hwnd == 0 { NEXT_TIMER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) } else { id };
-    let t = Timer { hwnd, id, interval, due: now_ms() + interval, proc_, message };
-    q.push(|st| {
-        st.timers.retain(|x| !(x.hwnd == hwnd && x.id == id && x.message == message));
-        st.timers.push(t);
-        0
-    });
-    if hwnd == 0 {
-        id
-    } else if id == 0 {
-        1
-    } else {
-        id
+    if !timer_wake::start() {
+        set_error(err::ERROR_NOT_ENOUGH_MEMORY);
+        return 0;
     }
+    // 26100 win32kfull!InternalSetTimer (731b7, 735ce) & FindTimer (1e4f0):
+    // match existing timers before allocating a fresh hwnd==0 ID, and clear
+    // QS_TIMER when replacing the last notified timer.
+    let assigned = {
+        let g = handles::wait_lock();
+        let st = q.st.get(&g);
+        let now = now_ms();
+        let replaced = st
+            .timers
+            .iter_mut()
+            .find(|x| x.hwnd == hwnd && x.id == id && x.message == message)
+            .map(|existing| {
+                existing.interval = interval;
+                existing.due = now.saturating_add(interval);
+                existing.notified = false;
+                existing.change_pending = false;
+                existing.proc_ = proc_;
+                existing.id
+            });
+        if let Some(existing_id) = replaced {
+            sync_timer_wake(st);
+            existing_id
+        } else {
+            let id = if hwnd == 0 {
+                loop {
+                    let candidate = NEXT_TIMER_ID.fetch_add(1, Ordering::Relaxed);
+                    if candidate != 0
+                        && !st.timers.iter().any(|x| x.hwnd == 0 && x.id == candidate)
+                    {
+                        break candidate;
+                    }
+                }
+            } else {
+                id
+            };
+            st.timers.push(Timer {
+                hwnd,
+                id,
+                interval,
+                due: now.saturating_add(interval),
+                notified: false,
+                change_pending: false,
+                proc_,
+                message,
+            });
+            id
+        }
+    };
+    timer_wake::changed();
+    if assigned == 0 { 1 } else { assigned }
 }
 
 pub unsafe extern "win64" fn KillTimer(hwnd: HWND, id: usize) -> BOOL {
@@ -1799,6 +2293,7 @@ fn kill_timer(hwnd: HWND, id: usize, message: u32) -> BOOL {
     if st.timers.len() == before {
         return FALSE;
     }
+    sync_timer_wake(st);
     TRUE
 }
 
@@ -1811,40 +2306,64 @@ const MWMO_ALERTABLE: u32 = 2;
 const MWMO_INPUTAVAILABLE: u32 = 4;
 const MWMO_WAITFORQUEUEATTACH: u32 = 8;
 
+mod timer_wake;
+
+struct ArmedWait<'a>(&'a Queue);
+
+impl Drop for ArmedWait<'_> {
+    fn drop(&mut self) {
+        disarm_input(self.0);
+    }
+}
+
 pub unsafe extern "win64" fn MsgWaitForMultipleObjectsEx(n: u32, hs: *const HANDLE, ms: u32, mask: u32, flags: u32) -> u32 {
-    if n > 63 || (n > 0 && hs.is_null()) {
+    if n > 63 || flags & !0x1f != 0 {
         set_error(e::INVALID_PARAMETER);
         return WAIT_FAILED;
     }
-    let mut objs = handles::WaitableList::with_capacity(n as usize + 1);
-    for i in 0..(n as usize) {
-        let h = std::ptr::read_unaligned(hs.add(i));
-        match handles::get(h) {
-            Some(o) if o.waitable().is_some() => objs.push(o),
-            _ => {
-                set_error(err::ERROR_INVALID_HANDLE);
+    let q = current_queue();
+    let wait_all = flags & MWMO_WAITALL != 0;
+    let mask = mask & 0xffff;
+    let event = {
+        let g = handles::wait_lock();
+        if !q.owner_attached.load(Ordering::Acquire) {
+            set_error(err::ERROR_INVALID_HANDLE);
+            return WAIT_FAILED;
+        }
+        let st = q.st.get(&g);
+        let ready = input_ready(&q, st, mask, flags);
+        // win32kfull 26100, 0x6ea2c: this path neither changes the
+        // current mask nor consumes an explicit handle or queue signal.
+        if ready && (!wait_all || n == 0) {
+            return WAIT_OBJECT_0 + n;
+        }
+        if flags & MWMO_WAITFORQUEUEATTACH != 0 {
+            q.wait_for_attach.store(true, Ordering::Release);
+        }
+        arm_input(&q, st, mask, flags, ready).0
+    };
+    let _armed = ArmedWait(&q);
+    let mut objs = if n == 0 {
+        handles::WaitableList::with_capacity(1)
+    } else {
+        match crate::kernel32::threads::resolve_waitables(hs, n as usize, wait_all) {
+            Ok(objs) => objs,
+            Err(code) => {
+                set_error(code);
                 return WAIT_FAILED;
             }
         }
+    };
+    let event: Arc<dyn KObject> = event;
+    if wait_all && objs.as_slice().iter().any(|obj| Arc::ptr_eq(obj, &event)) {
+        set_error(e::INVALID_PARAMETER);
+        return WAIT_FAILED;
     }
-    let q = current_queue();
+    objs.push(event);
     let _waiting = (mask & QS_ALLINPUT != 0).then(|| q.input_wait());
-    let wait_all = flags & MWMO_WAITALL != 0;
-    let any_available = flags & MWMO_INPUTAVAILABLE != 0;
-    if flags & MWMO_WAITFORQUEUEATTACH != 0 {
-        q.wait_for_attach.store(true, Ordering::Release);
-    }
-    let wait_for_attach = q.wait_for_attach.load(Ordering::Acquire);
-    if wait_all {
-        if mask != 0 || n == 0 || wait_for_attach {
-            objs.push(Arc::new(QueueWaiter { q: q.clone(), mask, any_available, wait_for_attach }));
-        }
-    } else {
-        objs.push(Arc::new(QueueWaiter { q: q.clone(), mask: mask | QS_SENDMESSAGE, any_available, wait_for_attach }));
-    }
     let deadline = (ms != INFINITE).then(|| now_ms() + u64::from(ms));
     loop {
-        let tracking = if mask & (QS_POSTMESSAGE | QS_ALLPOSTMESSAGE) != 0 {
+        let tracking = if mask & (QS_POSTMESSAGE | QS_ALLPOSTMESSAGE | QS_INPUT) != 0 {
             window::poll_window_timers()
         } else {
             INFINITE
@@ -1868,6 +2387,16 @@ pub unsafe extern "win64" fn MsgWaitForMultipleObjectsEx(n: u32, hs: *const HAND
 
 pub unsafe extern "win64" fn MsgWaitForMultipleObjects(n: u32, hs: *const HANDLE, wait_all: BOOL, ms: u32, mask: u32) -> u32 {
     MsgWaitForMultipleObjectsEx(n, hs, ms, mask, if wait_all != 0 { MWMO_WAITALL } else { 0 })
+}
+
+#[cfg(test)]
+pub(crate) fn reset_pointer_capture_for_test() {
+    touch::capture::display_changed();
+}
+
+#[cfg(test)]
+pub(crate) fn pointer_capture_stats_for_test() -> (usize, usize) {
+    touch::capture::stats_for_test()
 }
 
 #[cfg(test)]
@@ -1934,6 +2463,402 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    #[test]
+    fn filtered_peek_preserves_due_timer_for_a_later_wait() {
+        unsafe {
+            let hwnd = std::ptr::null_mut();
+            let id = SetTimer(hwnd, 0, 60_000, 0);
+            assert_ne!(id, 0);
+            let q = current_queue();
+            {
+                let g = handles::wait_lock();
+                let st = q.st.get(&g);
+                st.timers.iter_mut().find(|t| t.id == id).unwrap().due = now_ms();
+                assert!(timer_wake::expire(&q, st, now_ms()));
+            }
+            let mut msg = MSG::default();
+            assert_eq!(PeekMessageW(&mut msg, hwnd, wm::USER, wm::USER, PM_REMOVE), FALSE);
+            assert_eq!(MsgWaitForMultipleObjectsEx(0, std::ptr::null(), 0, QS_TIMER, 0), WAIT_OBJECT_0);
+            assert_eq!(PeekMessageW(&mut msg, hwnd, wm::TIMER, wm::TIMER, PM_NOREMOVE), TRUE);
+            assert_eq!(msg.wparam, id);
+            assert_eq!(MsgWaitForMultipleObjectsEx(0, std::ptr::null(), 0, QS_TIMER, 0), WAIT_TIMEOUT);
+            assert_eq!(KillTimer(hwnd, id), TRUE);
+            detach_current_queue();
+        }
+    }
+
+    #[test]
+    fn input_event_consumes_each_timer_deadline_once() {
+        use crate::kernel32::threads::WaitForSingleObject;
+        unsafe {
+            let hwnd = std::ptr::null_mut();
+            let event = get_input_event(QS_TIMER);
+            let id = SetTimer(hwnd, 0, 10, 0);
+            assert_ne!(id, 0);
+            assert_eq!(WaitForSingleObject(event, 2000), WAIT_OBJECT_0);
+            assert_eq!(WaitForSingleObject(event, 0), WAIT_TIMEOUT);
+            assert_eq!(queue_status(QS_TIMER, true), (QS_TIMER << 16) | QS_TIMER);
+            assert_eq!(MsgWaitForMultipleObjectsEx(0, std::ptr::null(), 0, QS_TIMER, 0), WAIT_TIMEOUT);
+            let mut msg = MSG::default();
+            assert_eq!(PeekMessageW(&mut msg, hwnd, wm::TIMER, wm::TIMER, PM_REMOVE), TRUE);
+            assert_eq!(msg.wparam, id);
+            assert_eq!(MsgWaitForMultipleObjectsEx(0, std::ptr::null(), 2000, QS_TIMER, 0), WAIT_OBJECT_0);
+            assert_eq!(KillTimer(hwnd, id), TRUE);
+            detach_current_queue();
+        }
+    }
+
+    fn expire_timer_for_test(q: &Queue, hwnd: usize, id: usize, message: u32) {
+        let g = handles::wait_lock();
+        let st = q.st.get(&g);
+        let now = now_ms();
+        st.timers
+            .iter_mut()
+            .find(|t| t.hwnd == hwnd && t.id == id && t.message == message)
+            .unwrap()
+            .due = now;
+        assert!(timer_wake::expire(q, st, now));
+    }
+
+    #[test]
+    fn filtered_hwnd_and_systimer_peek_preserve_notified_timer_without_resurrecting() {
+        std::thread::spawn(|| unsafe {
+            let hwnd1 = window::create_virtual_dialog_hwnd(
+                "TimerFilterTest",
+                "",
+                0,
+                WNDPROC_HANDLE_DEF_WINDOW_W,
+            );
+            let hwnd2 = window::create_virtual_dialog_hwnd(
+                "TimerFilterTest",
+                "",
+                0,
+                WNDPROC_HANDLE_DEF_WINDOW_W,
+            );
+            assert!(hwnd1 != 0 && hwnd2 != 0 && hwnd1 != hwnd2);
+            let q = current_queue();
+            let mut msg = MSG::default();
+
+            // 1. hwnd filter excluding a notified timer preserves QS_TIMER.
+            assert_eq!(SetTimer(hwnd1 as HWND, 1, 60_000, 0), 1);
+            expire_timer_for_test(&q, hwnd1, 1, wm::TIMER);
+            assert_eq!(PeekMessageW(&mut msg, hwnd2 as HWND, 0, 0, PM_REMOVE), FALSE);
+            assert_eq!(MsgWaitForMultipleObjectsEx(0, std::ptr::null(), 0, QS_TIMER, 0), WAIT_OBJECT_0);
+            assert_eq!(PeekMessageW(&mut msg, usize::MAX as HWND, 0, 0, PM_REMOVE), FALSE);
+            assert_eq!(MsgWaitForMultipleObjectsEx(0, std::ptr::null(), 0, QS_TIMER, 0), WAIT_OBJECT_0);
+            // Observing via a matching filter consumes the change once and does not resurrect on later misses.
+            assert_eq!(PeekMessageW(&mut msg, hwnd1 as HWND, 0, 0, PM_NOREMOVE), TRUE);
+            assert_eq!((msg.hwnd, msg.message, msg.wparam), (hwnd1, wm::TIMER, 1));
+            assert_eq!(MsgWaitForMultipleObjectsEx(0, std::ptr::null(), 0, QS_TIMER, 0), WAIT_TIMEOUT);
+            assert_eq!(
+                MsgWaitForMultipleObjectsEx(0, std::ptr::null(), 0, QS_TIMER, MWMO_INPUTAVAILABLE),
+                WAIT_OBJECT_0
+            );
+            assert_eq!(PeekMessageW(&mut msg, hwnd2 as HWND, 0, 0, PM_REMOVE), FALSE);
+            assert_eq!(MsgWaitForMultipleObjectsEx(0, std::ptr::null(), 0, QS_TIMER, 0), WAIT_TIMEOUT);
+            assert_eq!(PeekMessageW(&mut msg, hwnd1 as HWND, 0, 0, PM_REMOVE), TRUE);
+            assert_eq!(KillTimer(hwnd1 as HWND, 1), TRUE);
+
+            // 2. WM_TIMER vs WM_SYSTIMER filter exclusion preserves the other timer kind.
+            assert_eq!(SetSystemTimer(hwnd1 as HWND, 2, 60_000, 0), 2);
+            expire_timer_for_test(&q, hwnd1, 2, WM_SYSTIMER);
+            assert_eq!(
+                PeekMessageW(&mut msg, std::ptr::null_mut(), wm::TIMER, wm::TIMER, PM_REMOVE),
+                FALSE
+            );
+            assert_eq!(MsgWaitForMultipleObjectsEx(0, std::ptr::null(), 0, QS_TIMER, 0), WAIT_OBJECT_0);
+            assert_eq!(
+                PeekMessageW(&mut msg, std::ptr::null_mut(), WM_SYSTIMER, WM_SYSTIMER, PM_REMOVE),
+                TRUE
+            );
+            assert_eq!((msg.hwnd, msg.message, msg.wparam), (hwnd1, WM_SYSTIMER, 2));
+            assert_eq!(MsgWaitForMultipleObjectsEx(0, std::ptr::null(), 0, QS_TIMER, 0), WAIT_TIMEOUT);
+            assert_eq!(KillSystemTimer(hwnd1 as HWND, 2), TRUE);
+
+            assert_eq!(SetTimer(hwnd1 as HWND, 3, 60_000, 0), 3);
+            expire_timer_for_test(&q, hwnd1, 3, wm::TIMER);
+            assert_eq!(
+                PeekMessageW(&mut msg, std::ptr::null_mut(), WM_SYSTIMER, WM_SYSTIMER, PM_REMOVE),
+                FALSE
+            );
+            assert_eq!(MsgWaitForMultipleObjectsEx(0, std::ptr::null(), 0, QS_TIMER, 0), WAIT_OBJECT_0);
+            assert_eq!(
+                PeekMessageW(&mut msg, std::ptr::null_mut(), wm::TIMER, wm::TIMER, PM_REMOVE),
+                TRUE
+            );
+            assert_eq!((msg.hwnd, msg.message, msg.wparam), (hwnd1, wm::TIMER, 3));
+            assert_eq!(MsgWaitForMultipleObjectsEx(0, std::ptr::null(), 0, QS_TIMER, 0), WAIT_TIMEOUT);
+            assert_eq!(KillTimer(hwnd1 as HWND, 3), TRUE);
+
+            // 3. Consuming a matching timer keeps QS_TIMER for an excluded notified timer.
+            assert_eq!(SetTimer(hwnd1 as HWND, 10, 60_000, 0), 10);
+            assert_eq!(SetTimer(hwnd2 as HWND, 20, 60_000, 0), 20);
+            expire_timer_for_test(&q, hwnd1, 10, wm::TIMER);
+            expire_timer_for_test(&q, hwnd2, 20, wm::TIMER);
+            assert_eq!(PeekMessageW(&mut msg, hwnd2 as HWND, 0, 0, PM_REMOVE), TRUE);
+            assert_eq!((msg.hwnd, msg.message, msg.wparam), (hwnd2, wm::TIMER, 20));
+            assert_eq!(MsgWaitForMultipleObjectsEx(0, std::ptr::null(), 0, QS_TIMER, 0), WAIT_OBJECT_0);
+            assert_eq!(PeekMessageW(&mut msg, hwnd1 as HWND, 0, 0, PM_REMOVE), TRUE);
+            assert_eq!((msg.hwnd, msg.message, msg.wparam), (hwnd1, wm::TIMER, 10));
+            assert_eq!(MsgWaitForMultipleObjectsEx(0, std::ptr::null(), 0, QS_TIMER, 0), WAIT_TIMEOUT);
+            assert_eq!(KillTimer(hwnd1 as HWND, 10), TRUE);
+            assert_eq!(KillTimer(hwnd2 as HWND, 20), TRUE);
+
+            assert_eq!(window::DestroyWindow(hwnd1 as HWND), TRUE);
+            assert_eq!(window::DestroyWindow(hwnd2 as HWND), TRUE);
+            detach_current_queue();
+            crate::teb::uninstall();
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn filtered_get_message_does_not_spin_or_lose_excluded_notified_timer() {
+        std::thread::spawn(|| unsafe {
+            let hwnd1 = window::create_virtual_dialog_hwnd(
+                "TimerBlockingFilterTest",
+                "",
+                0,
+                WNDPROC_HANDLE_DEF_WINDOW_W,
+            );
+            let hwnd2 = window::create_virtual_dialog_hwnd(
+                "TimerBlockingFilterTest",
+                "",
+                0,
+                WNDPROC_HANDLE_DEF_WINDOW_W,
+            );
+            assert!(hwnd1 != 0 && hwnd2 != 0 && hwnd1 != hwnd2);
+            let q = current_queue();
+            let mut msg = MSG::default();
+
+            // 1. Wrong-hwnd notified timer neither signals RetrieveWaiter nor is lost across GetMessageW.
+            assert_eq!(SetTimer(hwnd1 as HWND, 1, 60_000, 0), 1);
+            expire_timer_for_test(&q, hwnd1, 1, wm::TIMER);
+            let hwnd_waiter = RetrieveWaiter {
+                q: q.clone(),
+                filter: filter631::PreparedFilter::prepare(Filter {
+                    hwnd: hwnd2,
+                    min: 0,
+                    max: 0,
+                    kinds: QS_ALLINPUT,
+                }),
+                timers: true,
+            };
+            assert!(!hwnd_waiter.is_signaled(&handles::wait_lock(), q.tid));
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                    while q.waiting_for_input.load(Ordering::Acquire) == 0 {
+                        assert!(std::time::Instant::now() < until);
+                        std::thread::yield_now();
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    q.post(MSG {
+                        hwnd: hwnd2,
+                        message: wm::USER + 7,
+                        wparam: 1,
+                        lparam: 2,
+                        ..MSG::default()
+                    });
+                });
+                assert_eq!(GetMessageW(&mut msg, hwnd2 as HWND, 0, 0), TRUE);
+            });
+            assert_eq!((msg.hwnd, msg.message, msg.wparam, msg.lparam), (hwnd2, wm::USER + 7, 1, 2));
+            assert_eq!(MsgWaitForMultipleObjectsEx(0, std::ptr::null(), 0, QS_TIMER, 0), WAIT_OBJECT_0);
+            assert_eq!(PeekMessageW(&mut msg, hwnd1 as HWND, 0, 0, PM_REMOVE), TRUE);
+            assert_eq!((msg.hwnd, msg.message, msg.wparam), (hwnd1, wm::TIMER, 1));
+            assert_eq!(KillTimer(hwnd1 as HWND, 1), TRUE);
+
+            // 2. Excluded WM_SYSTIMER does not spin a WM_TIMER-only GetMessageW, which wakes on a real WM_TIMER.
+            assert_eq!(SetSystemTimer(hwnd1 as HWND, 2, 60_000, 0), 2);
+            expire_timer_for_test(&q, hwnd1, 2, WM_SYSTIMER);
+            let timer_only_waiter = RetrieveWaiter {
+                q: q.clone(),
+                filter: filter631::PreparedFilter::prepare(Filter {
+                    hwnd: 0,
+                    min: wm::TIMER,
+                    max: wm::TIMER,
+                    kinds: QS_ALLINPUT,
+                }),
+                timers: true,
+            };
+            assert!(!timer_only_waiter.is_signaled(&handles::wait_lock(), q.tid));
+            assert_eq!(SetTimer(hwnd1 as HWND, 3, 20, 0), 3);
+            assert_eq!(GetMessageW(&mut msg, std::ptr::null_mut(), wm::TIMER, wm::TIMER), TRUE);
+            assert_eq!((msg.hwnd, msg.message, msg.wparam), (hwnd1, wm::TIMER, 3));
+            assert_eq!(MsgWaitForMultipleObjectsEx(0, std::ptr::null(), 0, QS_TIMER, 0), WAIT_OBJECT_0);
+            assert_eq!(
+                PeekMessageW(&mut msg, std::ptr::null_mut(), WM_SYSTIMER, WM_SYSTIMER, PM_REMOVE),
+                TRUE
+            );
+            assert_eq!((msg.hwnd, msg.message, msg.wparam), (hwnd1, WM_SYSTIMER, 2));
+            assert_eq!(KillTimer(hwnd1 as HWND, 3), TRUE);
+            assert_eq!(KillSystemTimer(hwnd1 as HWND, 2), TRUE);
+
+            assert_eq!(window::DestroyWindow(hwnd1 as HWND), TRUE);
+            assert_eq!(window::DestroyWindow(hwnd2 as HWND), TRUE);
+            detach_current_queue();
+            crate::teb::uninstall();
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn timer_kill_replace_and_purge_clear_stale_qs_timer() {
+        std::thread::spawn(|| unsafe {
+            let hwnd1 = window::create_virtual_dialog_hwnd(
+                "TimerStaleQsTest",
+                "",
+                0,
+                WNDPROC_HANDLE_DEF_WINDOW_W,
+            );
+            let hwnd2 = window::create_virtual_dialog_hwnd(
+                "TimerStaleQsTest",
+                "",
+                0,
+                WNDPROC_HANDLE_DEF_WINDOW_W,
+            );
+            assert!(hwnd1 != 0 && hwnd2 != 0 && hwnd1 != hwnd2);
+            let q = current_queue();
+            let null = std::ptr::null_mut();
+
+            // 1. Killing the last notified timer clears QS_TIMER.
+            let id = SetTimer(null, 0, 60_000, 0);
+            assert_ne!(id, 0);
+            expire_timer_for_test(&q, 0, id, wm::TIMER);
+            assert_eq!(queue_status(QS_TIMER, false), (QS_TIMER << 16) | QS_TIMER);
+            assert_eq!(KillTimer(null, id), TRUE);
+            assert_eq!(GetQueueStatus(QS_TIMER), 0);
+            assert_eq!(MsgWaitForMultipleObjectsEx(0, std::ptr::null(), 0, QS_TIMER, 0), WAIT_TIMEOUT);
+            assert_eq!(
+                MsgWaitForMultipleObjectsEx(0, std::ptr::null(), 0, QS_TIMER, MWMO_INPUTAVAILABLE),
+                WAIT_TIMEOUT
+            );
+
+            // 2. Replacing the last notified timer (thread and window) clears QS_TIMER.
+            let id = SetTimer(null, 0, 60_000, 0);
+            assert_ne!(id, 0);
+            expire_timer_for_test(&q, 0, id, wm::TIMER);
+            assert_eq!(SetTimer(null, id, 60_000, 0), id);
+            assert_eq!(GetQueueStatus(QS_TIMER), 0);
+            assert_eq!(MsgWaitForMultipleObjectsEx(0, std::ptr::null(), 0, QS_TIMER, 0), WAIT_TIMEOUT);
+            assert_eq!(KillTimer(null, id), TRUE);
+
+            assert_eq!(SetTimer(hwnd1 as HWND, 5, 60_000, 0), 5);
+            expire_timer_for_test(&q, hwnd1, 5, wm::TIMER);
+            assert_eq!(SetTimer(hwnd1 as HWND, 5, 60_000, 0), 5);
+            assert_eq!(GetQueueStatus(QS_TIMER), 0);
+            assert_eq!(MsgWaitForMultipleObjectsEx(0, std::ptr::null(), 0, QS_TIMER, 0), WAIT_TIMEOUT);
+            assert_eq!(KillTimer(hwnd1 as HWND, 5), TRUE);
+
+            // 3. Purging the window owning the last notified timer clears QS_TIMER.
+            assert_eq!(SetTimer(hwnd1 as HWND, 6, 60_000, 0), 6);
+            expire_timer_for_test(&q, hwnd1, 6, wm::TIMER);
+            assert_eq!(window::DestroyWindow(hwnd1 as HWND), TRUE);
+            assert_eq!(GetQueueStatus(QS_TIMER), 0);
+            assert_eq!(MsgWaitForMultipleObjectsEx(0, std::ptr::null(), 0, QS_TIMER, 0), WAIT_TIMEOUT);
+            assert_eq!(
+                MsgWaitForMultipleObjectsEx(0, std::ptr::null(), 0, QS_TIMER, MWMO_INPUTAVAILABLE),
+                WAIT_TIMEOUT
+            );
+
+            // 4. Killing one of two notified timers preserves QS_TIMER until the second is removed.
+            assert_eq!(SetTimer(hwnd2 as HWND, 7, 60_000, 0), 7);
+            let tid_timer = SetTimer(null, 0, 60_000, 0);
+            assert_ne!(tid_timer, 0);
+            expire_timer_for_test(&q, hwnd2, 7, wm::TIMER);
+            expire_timer_for_test(&q, 0, tid_timer, wm::TIMER);
+            assert_eq!(KillTimer(hwnd2 as HWND, 7), TRUE);
+            assert_eq!(queue_status(QS_TIMER, false), (QS_TIMER << 16) | QS_TIMER);
+            assert_eq!(MsgWaitForMultipleObjectsEx(0, std::ptr::null(), 0, QS_TIMER, 0), WAIT_OBJECT_0);
+            assert_eq!(KillTimer(null, tid_timer), TRUE);
+            assert_eq!(GetQueueStatus(QS_TIMER), 0);
+            assert_eq!(MsgWaitForMultipleObjectsEx(0, std::ptr::null(), 0, QS_TIMER, 0), WAIT_TIMEOUT);
+
+            assert_eq!(window::DestroyWindow(hwnd2 as HWND), TRUE);
+            detach_current_queue();
+            crate::teb::uninstall();
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn thread_timer_reuses_matching_existing_id_when_hwnd_is_null() {
+        std::thread::spawn(|| unsafe {
+            let null = std::ptr::null_mut();
+            let q = current_queue();
+            let id = SetTimer(null, 0, 60_000, 0x1111);
+            assert_ne!(id, 0);
+            assert_eq!(SetTimer(null, id, 30_000, 0x2222), id);
+            {
+                let g = handles::wait_lock();
+                let st = q.st.get(&g);
+                assert_eq!(st.timers.len(), 1);
+                assert_eq!((st.timers[0].id, st.timers[0].interval, st.timers[0].proc_), (id, 30_000, 0x2222));
+            }
+            assert_eq!(SetCoalescableTimer(null, id, 45_000, 0x3333, u32::MAX), id);
+            {
+                let g = handles::wait_lock();
+                let st = q.st.get(&g);
+                assert_eq!(st.timers.len(), 1);
+                assert_eq!((st.timers[0].id, st.timers[0].interval, st.timers[0].proc_), (id, 45_000, 0x3333));
+            }
+            let bogus = id.wrapping_add(0x1000);
+            let fresh = SetTimer(null, bogus, 60_000, 0);
+            assert!(fresh != 0 && fresh != id && fresh != bogus);
+            let sys = SetSystemTimer(null, id, 60_000, 0);
+            assert!(sys != 0 && sys != id);
+            assert_eq!(SetSystemTimer(null, sys, 25_000, 0), sys);
+            assert_eq!(KillTimer(null, id), TRUE);
+            let after_kill = SetTimer(null, id, 60_000, 0);
+            assert!(after_kill != 0 && after_kill != id);
+
+            assert_eq!(KillTimer(null, fresh), TRUE);
+            assert_eq!(KillTimer(null, after_kill), TRUE);
+            assert_eq!(KillSystemTimer(null, sys), TRUE);
+            detach_current_queue();
+            crate::teb::uninstall();
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn msg_wait_uses_the_underlying_event_and_checks_wait_all_identity() {
+        use crate::kernel32::threads::WaitForSingleObject;
+        unsafe {
+            let event = get_input_event(QS_POSTMESSAGE);
+            let alias = handles::duplicate(event).unwrap();
+            assert_eq!(MsgWaitForMultipleObjectsEx(1, &alias, 0, QS_POSTMESSAGE, MWMO_WAITALL), WAIT_FAILED);
+            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+            let explicit = handles::insert(Arc::new(handles::Event::new(false, true, None)));
+            assert_eq!(MsgWaitForMultipleObjectsEx(1, &explicit, 0, 0, MWMO_WAITALL), WAIT_TIMEOUT);
+            let q = current_queue();
+            q.post(MSG { message: wm::USER + 1, ..MSG::default() });
+            assert_eq!(MsgWaitForMultipleObjectsEx(1, &explicit, 0, QS_POSTMESSAGE, 0), WAIT_OBJECT_0 + 1);
+            assert_eq!(WaitForSingleObject(explicit, 0), WAIT_OBJECT_0);
+            let proxy = handles::get_as::<handles::Event>(alias).unwrap();
+            std::thread::scope(|s| {
+                s.spawn(|| {
+                    let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                    while q.st.get(&handles::wait_lock()).input_event_mask & QS_KEY == 0 {
+                        assert!(std::time::Instant::now() < until);
+                        std::thread::yield_now();
+                    }
+                    proxy.set();
+                });
+                assert_eq!(MsgWaitForMultipleObjectsEx(0, std::ptr::null(), 2500, QS_KEY, 0), WAIT_OBJECT_0);
+            });
+            assert_eq!(WaitForSingleObject(event, 0), WAIT_TIMEOUT);
+            assert!(handles::close(alias));
+            assert!(handles::close(explicit));
+            detach_current_queue();
+        }
     }
 
     #[test]

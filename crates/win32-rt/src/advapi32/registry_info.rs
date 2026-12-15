@@ -17,6 +17,8 @@ use std::sync::Arc;
 
 #[derive(Default)]
 pub(super) struct Metadata {
+    // Private ownership follows the key's lifetime, never just its name.
+    pub(super) registration: Option<Arc<super::registration::Owner>>,
     pub(super) security: Option<super::object_security::Security>,
     pub(super) class: String,
     pub(super) modified: u64,

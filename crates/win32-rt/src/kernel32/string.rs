@@ -3369,7 +3369,7 @@ const LOCALE_RETURN_NUMBER: u32 = 0x2000_0000;
 const LOCALE_RETURN_GENITIVE_NAMES: u32 = 0x1000_0000;
 const LOCALE_FONTSIGNATURE: u32 = 0x0058;
 
-unsafe fn get_locale_info_resolved(loc: &ResolvedLocale, lctype: u32, out: *mut u16, cap: i32) -> i32 {
+pub(crate) unsafe fn get_locale_info_resolved(loc: &ResolvedLocale, lctype: u32, out: *mut u16, cap: i32) -> i32 {
     if cap < 0 || (cap > 0 && out.is_null()) {
         set_err(err::ERROR_INVALID_PARAMETER);
         return 0;

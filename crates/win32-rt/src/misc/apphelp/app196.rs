@@ -122,7 +122,7 @@ const PCAUI_TEMPLATE: &str = r"%systemroot%\system32\pcaui.exe";
 static LAST_APPHELP_EXIT_CODE: AtomicU32 = AtomicU32::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct ApphelpExeDetails {
+pub(super) struct ApphelpExeDetails {
     guid_db: Guid,
     guid_exe_id: Guid,
     severity: u32,
@@ -376,7 +376,7 @@ unsafe fn read_apphelp_display_resources(
 }
 
 /// Mirrors `SdbpApphelpExeInfo` (`0x47084`).
-unsafe fn read_apphelp_exe_info(
+pub(super) unsafe fn read_apphelp_exe_info(
     exe_name: Option<String>,
     pdb: HANDLE,
     ti_exe: u32,

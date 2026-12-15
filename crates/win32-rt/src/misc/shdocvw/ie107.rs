@@ -84,19 +84,6 @@
 //! - `#102` (`CreateShortcutInDirA`): collides with retail Windows 10
 //!   `shdocvw.#102 -> ieframe.#102` (`PromptBrowseInNewProcess`), explicitly
 //!   guarded in `shortcuts53.rs`.
-//! - `#115` (`CreateFromDesktop`): internal `IETHREADPARAM` 64-bit struct layout
-//!   unverified and requires unimplemented `browseui!SHCreateFromDesktop`.
-//! - `#116`, `#117`, `#119`, `#120`: pure `GetShdoc401ProcAddress` forwards to
-//!   retired `shdoc401.dll` (stubbed forwards).
-//! - `#131` (`SHCreateSplashScreen`), `#140` (`DragDrop`), `#152`
-//!   (`CShellUIHelper_CreateInstance2`), `#175` (`DetectAndFixAssociations`),
-//!   `#176` (`EnsureWebViewRegSettings`), `#188` (`SHIEErrorMsgBox`), `#194`
-//!   (`IECleanUpAutomationObject`), `#195` (`IEOnFirstBrowserCreation`), `#196`
-//!   (`IEDDE_WindowDestroyed`), `#197` (`IEDDE_NewWindow`), `#223`
-//!   (`ResetWebSettings`), `#229` (`SafeOpenPromptForPackager`): require
-//!   interactive modal UI/resources, `ShellDDEInit` DDE server state, or
-//!   unimplemented IE browser shell/automation subsystems without a genuine
-//!   guest-local positive path.
 //! - `#161`: ICF-merged `xor eax, eax; ret 4` no-op (`GetLeakDetectionFunctionTable`).
 //! - `#199`: named `URLQualifyW` in XP/WS2003 (existing route in `shdocvw.rs`;
 //!   conflicted with IE 5.0 `DisplayUrlParseError`).

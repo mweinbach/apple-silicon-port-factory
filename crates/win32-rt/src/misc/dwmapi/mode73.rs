@@ -46,14 +46,8 @@
 //! - Reused historic Vista/Win7 Wine slots (`#115`, `#118..#121`, `#125..#126`,
 //!   `#129..#130`, `#133..#134`) conflict with modern Win11 public exports and
 //!   lack historic reference binaries; Wine ABI slots are preserved unbound.
-//! - Out-of-process DWM ALPC requests (`#107` `0x40000033`, `#135` `0x40000042`,
-//!   `#138`/`#145`/`#148` `0x40000049`, `#140` `0x4000004a`, `#144` `0x4000007d`,
-//!   `#150..#155` `0x40000063..0x40000068`, `#157` `NtDCompositionDuplicateSwapchainHandleToDwm`
-//!   + `0x4000004c`, `#158` `0x4000004e`, `#159` `0x4000007f`, `#161` `0x40000055`)
-//!   and kernel DWM ALPC relays (`#139`/`#141` `NtUserSetWindowCompositionTransition`
-//!   `win32kfull.sys 0x229fd0`, `#142` `NtUserUpdateDefaultDesktopThumbnail`
-//!   `win32kfull.sys 0x2a9410`, both relaying to `ReferenceDwmApiPort`) have no
-//!   local guest consumer and remain unresolved.
+//! - Shell transitions, swapchain render targets and immersive iconic notifications
+//!   still need a DWM service. See `dwm132` for the individual contracts.
 
 use super::{
     composition_enabled, live_window, DwmSetIconicThumbnail, DWM_E_COMPOSITIONDISABLED, E_HANDLE,

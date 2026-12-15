@@ -15,7 +15,7 @@ Related docs: [End Goal](END_GOAL.md) · [What's Needed](WHATS_NEEDED.md) ·
 <!-- opsdb:catalog -->
 
 - x86-64 operations — 58 families (57 JIT_ARM64, 1 TRAP_BOUNDARY), 1049 distinct mnemonics, 5995 cataloged vectors.
-- Win32 — 62826 exports across 625 DLLs (58149 real, 3084 partial, 1456 stub, 137 failing).
+- Win32 — 62832 exports across 625 DLLs (58129 real, 3605 partial, 965 stub, 133 failing).
 - Stub inventory — 0 sites across 0 DLLs.
 - A64 emitter — 1196 test words checked against 4743 encoding forms.
 
@@ -28,15 +28,15 @@ provider limitation. Individual API behavior still needs a guest test.
 ### Windows API bindings
 
 The [Wine 12.0-rc2 audit](WINE_BINDINGS.md#local-wine-12-follow-up) covers 594 x64 DLL
-specifications. Of the original 12,040 gaps, 9,950 named and 619 anonymous keys now
-reach providers or forwards. This includes all 263 priority ordinals. Another 1,248
-names and 208 anonymous slots raise the noncontinuable Wine stub exception. These
+specifications. Of the original 12,040 gaps, 10,333 named and 727 anonymous keys now
+reach providers or forwards. This includes all 263 priority ordinals. Another 865
+names and 100 anonymous slots raise the noncontinuable Wine stub exception. These
 entries may affect feature detection and cannot be counted as working implementations.
 
-The [exception review](WINE_BINDINGS.md#replacing-exception-paths) moved 3,098 of
-4,554 keys to providers. The [local follow-up](WINE_BINDINGS.md#follow-up-to-ad71abfe4)
-includes guest network policy, Storage COM objects, multimedia sources,
-input, graphics and registry operations.
+The [exception review](WINE_BINDINGS.md#replacing-exception-paths) moved 3,589 of
+4,554 keys to providers. The [local follow-up](WINE_BINDINGS.md#follow-up-to-56df7b0b5)
+includes delegated pointer input, shared composition resources, shell desktop
+ownership, local MAPI delivery, DDE error monitoring and synchronous media processing.
 
 The default scan leaves only the 15 opt-in `wine-extensions` names unresolved.
 The feature build resolves all 71,805 public names. The new NTDLL routes cover guest
@@ -45,7 +45,7 @@ direct and indirect DXBC compute on the CPU. All 1,475 anonymous slots are occup
 ordinal conflicts were found. See [provider limits](../crates/win32-rt/src/provider_limits.tsv)
 and [behavioral follow-ups](stub-backlog.d/wine12.md) before interpreting coverage.
 
-The ARM64 synthetic PE check covered 625 modules, 75,170 names and 5,475 fixed slots.
+At `56df7b0b5` the ARM64 synthetic PE check covered 625 modules, 75,170 names and 5,475 fixed slots.
 Its 2,137 data exports refer to 994 objects, including 15 fixed data slots. The
 [placement code](../crates/port-loader/src/builtin_image/placement.rs) uses a bounded
 16 MiB writable, non-executable reserve. Legacy x86-64 retains a lookup-only fallback

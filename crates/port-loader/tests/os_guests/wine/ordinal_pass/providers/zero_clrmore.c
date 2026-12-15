@@ -427,6 +427,13 @@ int main(void) {
     DWORD missing_cb = 16;
     CHECK(((ctx_get_fn)ctx_vt[6])(ctx, L"NO_SUCH_KEY", perf_buf, &missing_cb, 0) == (HRESULT)0x80070490);
 
+    ctx_dyn_fn cache_dir = (ctx_dyn_fn)ctx_vt[8];
+    DWORD count = 0;
+    CHECK(cache_dir(ctx, NULL, NULL) == E_INVALIDARG);
+    CHECK(cache_dir(ctx, NULL, &count) == (HRESULT)0x80070490);
+    const WCHAR cache_base[] = L"C:\\ZeroClrCache\\";
+    CHECK(((ctx_set_fn)ctx_vt[5])(ctx, L"CACHE_BASE", cache_base, sizeof(cache_base), 0) == S_OK);
+    CHECK(cache_dir(ctx, NULL, &count) == (HRESULT)0x80070490);
     const WCHAR *dyn_base = L"C:\\ZeroClrDyn";
     const WCHAR *app_nm = L"DemoSvc";
     CHECK(((ctx_set_fn)ctx_vt[5])(ctx, L"DYNAMIC_BASE", dyn_base, (DWORD)((wcslen(dyn_base) + 1) * 2), 0) == S_OK);
@@ -435,6 +442,22 @@ int main(void) {
     DWORD dyn_cch = 128;
     CHECK(((ctx_dyn_fn)ctx_vt[7])(ctx, dyn_out, &dyn_cch) == S_OK);
     CHECK(wcscmp(dyn_out, L"C:\\ZeroClrDyn\\DemoSvc") == 0);
+
+    const WCHAR expected[] = L"C:\\ZeroClrCache\\DemoSvc";
+    const DWORD need = sizeof(expected) / sizeof(WCHAR);
+    BYTE odd[sizeof(expected) + 2];
+    memset(odd, 0x6d, sizeof(odd));
+    count = 0;
+    CHECK(cache_dir(ctx, NULL, &count) == (HRESULT)0x8007007a && count == need);
+    count--;
+    CHECK(cache_dir(ctx, (LPWSTR)(odd + 1), &count) == (HRESULT)0x8007007a && count == need);
+    CHECK(odd[1] == 0x6d);
+    CHECK(cache_dir(ctx, (LPWSTR)(odd + 1), &count) == S_OK);
+    CHECK(!memcmp(odd + 1, expected, sizeof(expected)));
+    CHECK(odd[0] == 0x6d && odd[sizeof(odd) - 1] == 0x6d);
+    DWORD cache_bytes = sizeof(dyn_out);
+    CHECK(((ctx_get_fn)ctx_vt[6])(ctx, L"__FUSION_APP_CACHE_DIRECTORY__", dyn_out, &cache_bytes, 0) == S_OK);
+    CHECK(cache_bytes == sizeof(expected) && !memcmp(dyn_out, expected, sizeof(expected)));
 
     CHECK(((ctx_set_fn)ctx_vt[5])(ctx, L"IFACE_PROP", asm_name, sizeof(void *), 1) == S_OK);
     void *got_iface = NULL;

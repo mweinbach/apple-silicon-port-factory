@@ -7,7 +7,7 @@
 //! from Aldus placeable headers and enhanced metafiles. Immutable bytes
 //! can be retained throughout a callback, even if it deletes the HMETAFILE.
 
-use super::{objs, Obj, NEXT};
+use super::{client::insert_metafile as create, objs, Obj};
 use crate::kernel32::{
     file::{CreateFileW, ReadFile, WriteFile},
     threads::CloseHandle,
@@ -38,12 +38,6 @@ fn declared_size(header: &[u8]) -> Option<usize> {
     let words = u32::from_le_bytes(header.get(6..10)?.try_into().ok()?);
     let len = (words as usize).checked_mul(2)?;
     (HEADER + 6..=MAX_BYTES).contains(&len).then_some(len)
-}
-
-fn create(bits: Arc<[u8]>) -> usize {
-    let handle = NEXT.fetch_add(4, Ordering::Relaxed);
-    objs().lock().unwrap().insert(handle, Obj::MetaFile(bits));
-    handle
 }
 
 /// Snapshot handle ownership without keeping the GDI object lock while

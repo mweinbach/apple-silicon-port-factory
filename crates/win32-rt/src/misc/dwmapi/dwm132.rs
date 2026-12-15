@@ -1,6 +1,7 @@
 //! Verified guest-local `dwmapi.dll` ordinal and composition exports backed by
-//! live guest HWND, desktop thumbnail, QPC animation-clock, colorization, and
-//! touch-contact state (`#107`, `#142`, `#150`–`#154`, `#156`).
+//! live guest HWND, desktop thumbnail, QPC animation-clock, transition-clock,
+//! colorization, and touch-contact state (`#107`, `#138`–`#142`,
+//! `#145`, `#148`, `#150`–`#155`, `#156`).
 //!
 //! # Primary factual ABI & historical ordinal evidence (static read-only binary inspection)
 //! Corroborated across retail x64 `dwmapi.dll` builds `10.0.10240.16384`,
@@ -34,18 +35,22 @@
 //!   attaches/updates a live Z-ordered guest desktop thumbnail composited during
 //!   `compose_client` (`PrintWindow`).
 //!
-//! - `#150`–`#154` (`DwmpCreateAnimationClock`, `DwmpBeginAnimationClock`,
+//! - `#150`–`#155` (`DwmpCreateAnimationClock`, `DwmpBeginAnimationClock`,
 //!   `DwmpEndAnimationClock`, `DwmpGetAnimationClockTime`,
-//!   `DwmpSetAnimationClockTime`; all ordinal-only, stable across `10240`
-//!   `0xb790..0xbc30`, `19041` `0x16510..0x16ab0`, `26100` `0x116a0..0x11a90`,
-//!   ALPC `0x40000058..0x4000005c` -> `uDWM!CAnimationClockCoordinator` &
-//!   `CAnimationClock` `0x180013bec`, `0x18000f7bc`, `0x18000d174`, `0x1800b9604`,
-//!   `0x180008164`, `0x1800b8fc0`):
+//!   `DwmpSetAnimationClockTime`, `DwmpGetAnimationClockToken`; all ordinal-only,
+//!   stable across `10240` `0xb790..0xbc30`, `19041` `0x16510..0x16ab0`, `26100`
+//!   `0x116a0..0x11a90`, ALPC `0x40000058..0x4000005c` & `0x40000068` ->
+//!   `uDWM!CAnimationClockCoordinator` & `CAnimationClock` `0x180013bec`,
+//!   `0x18000f7bc`, `0x18000d174`, `0x1800b9604`, `0x180008164`, `0x1800b8fc0`):
 //!   Real QPC-backed (`interrupt_time_100ns` / `QPC_FREQUENCY`) animation clock
 //!   coordinator keyed by non-null `GUID` with exact `uDWM` timeout (`0..=10000`
 //!   or `INFINITE`), `Begin`/`End` nesting, `SetTime` `±5000 ms` QPC window,
-//!   `Reset` on cancelled/infinite clocks, and `ERROR_NOT_FOUND` (`0x80070490`) /
-//!   `ERROR_INVALID_STATE` (`0x8007139F`) / `E_INVALIDARG` contracts.
+//!   `Reset` on cancelled/infinite clocks, `ERROR_NOT_FOUND` (`0x80070490`) /
+//!   `ERROR_INVALID_STATE` (`0x8007139F`) / `E_INVALIDARG` contracts, and `#155`
+//!   lazily allocating a shared DirectComposition `CAnimationTrigger`
+//!   (`IID 64217f82-b1ca-430c-8a88-6cedec74c860`, released on `Reset`/drop)
+//!   whose exported kernel handle opens via `IDCompositionDesktopDevicePartner::OpenSharedResource`
+//!   (`+0xe8`) and binds to `IDCompositionAnimationInternal::SetAnimationTrigger` (`+0x48`).
 //!
 //! - `#156` (`DwmTetherTextContact`, named + ordinal 156; `dwmapi.spec` line 51,
 //!   `dwmapi.dll` `10240` `0x9350` and `19041` `0x13990`, ALPC `0x40000071` ->
@@ -55,7 +60,7 @@
 //!   tracks per-contact anchor state tied to the live target `HWND`, and composites
 //!   guest-color tether anchor feedback during `compose_client` (`PrintWindow`).
 //!
-//! # Documented limits & audited exclusions (32 Wine 12 rows left unresolved)
+//! # Documented limits & audited exclusions (31 Wine 12 rows left unresolved)
 //! - Recycled / ambiguous historical ordinals conflicting between Vista/Win7
 //!   (`dwmapi.spec`), Win10 `10240`, and Win10 `19041`/Win11 `26100` are preserved
 //!   unbound: `#115` (`DwmpStartupViaUserInit` vs `DllGetClassObject`),
@@ -76,23 +81,38 @@
 //!   `#108` (`DwmpEnableRedirection`, ICF `E_NOTIMPL`),
 //!   `#109`/`#110`/`#112` (`DwmpOpen/Close/SetGraphicsStream*`, ICF `DWM_E_COMPOSITIONDISABLED`),
 //!   `#143` (`DwmpEnableDDASupport`, ICF `S_OK` in `19041`/`26100`).
+//! - `#138`/`#140`/`#145`/`#148` (`DwmpBeginTransitionRequest`,
+//!   `DwmpEndTransitionRequest`, `DwmpBeginTransitionRequestWithGuid`,
+//!   `DwmpBeginTransitionRequestWithClock`; ordinal-only, `dwmapi.dll` `26100`
+//!   `0xba00`/`0xb8b0`/`0xbed0`/`0xc070`, ALPC `0x40000049`/`0x4000004a` ->
+//!   `uDWM.dll` `26100.1000` `CAnimationScheduler::OnBeginTransitionRequest`
+//!   `0x3fd58` -> `0x3e69c` and `OnEndTransitionRequest` `0x7dba4`):
+//!   Restricted implementation in `dwm132/transition.rs` supporting verified
+//!   always-enabled `id = 93` (`CTabSwitch`, `IsEnabled` `0x742f0` -> `true`)
+//!   directly against `ANIMATION_CLOCKS` (`{b1c55df6-e911-4a5d-8bbf-20dea9fe7dc0}`
+//!   from 13-entry table `0x114b70` entry `[10]`, `timeout = 200 ms`, duplicate
+//!   pending `(id, inGuid)` reuse, cap 11). `#139`/`#141` assign live targets
+//!   for the scheduler. Unknown and disabled window-animation factory IDs
+//!   (`CStoryboard::IsEnabled` `0x21530` requires `CAnimationEngine`/`m_hTheme`)
+//!   honestly return `E_INVALIDARG`.
+//!
 //! - Rows without a live guest consumer or required backend are excluded:
-//!   - `#135` (`DwmpRenderFlick`): one-way desktop-root `CFlickVisual` trigger with
-//!     no `HWND` or query/stop surface.
-//!   - `#138`/`#139`/`#140`/`#141`/`#144`/`#145`/`#148` (DWM shell transitions):
-//!     depend on out-of-process `uDWM!CAnimationScheduler` storyboards and missing
-//!     `NtUserSetWindowCompositionTransition` kernel state.
-//!   - `#155` (`DwmpGetAnimationClockToken`): requires DirectComposition
-//!     `IDCompositionDevice::CreateSharedResource` (`_GUID_64217f82_b1ca_430c_8a88_6cedec74c860`)
-//!     + `OpenSharedResourceHandle` + `NtDCompositionCommitSynchronizationObject`.
-//!   - `#157`/`#158` (`DwmpRegister/UnregisterSwapchainRenderTarget`): depend on
-//!     unimplemented `NtDCompositionDuplicateSwapchainHandleToDwm`.
-//!   - `#159` (`DwmpUpdateAccentBlurRect`): modifies `uDWM!CAccent` clip geometry,
-//!     which has no live producer because `SetWindowCompositionAttribute` rejects
-//!     `WCA_ACCENT_POLICY` (selector 19) as unsupported.
+//!   - `CTabSwitch` does not use
+//!     the bitmap uploaded by `#144` (`DwmpUpdateTransitionBitmap`, 26100.863 RVA `0x13c80`).
+//!   - `#157` needs `NtDCompositionDuplicateSwapchainHandleToDwm` to register
+//!     an indirect swapchain. `#158` can only unregister a live registration.
 //!   - `#161` (`DwmpSetImmersiveIconicNotifyWindow`): stores `m_hwndNotify` solely
 //!     for UWP/Immersive `CImmersiveIconicBitmapRegistry::_RegisterIconicRepresentation`,
 //!     which has no live consumer in the desktop runtime.
+
+mod transition;
+mod tab;
+pub(in crate::misc) use tab::set_tab_target;
+pub(super) use tab::{DwmpSetTransition, DwmpSetTransitionEx};
+pub(super) use transition::{
+    DwmpBeginTransitionRequest, DwmpBeginTransitionRequestWithClock,
+    DwmpBeginTransitionRequestWithGuid, DwmpEndTransitionRequest,
+};
 
 use super::{
     cloaked, colorization, composition_enabled, live_window, record, setting, thumbnail,
@@ -100,14 +120,16 @@ use super::{
 };
 use crate::advapi32 as reg;
 use crate::kernel32::time::{interrupt_time_100ns, QPC_FREQUENCY};
+use crate::misc::dcomp::trigger283::ClockTrigger;
 use crate::strings::to_wide_z;
 use crate::teb;
 use crate::types::{
-    BOOL, DWORD, E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY, FALSE, HANDLE, HRESULT, HWND, S_OK,
+    err, BOOL, DWORD, E_INVALIDARG, E_NOTIMPL, E_OUTOFMEMORY, FALSE, HANDLE, HRESULT, HWND, S_OK,
 };
 use crate::user32::{input, misc, monitor, window, ws, RECT};
 use std::collections::HashMap;
 use std::ptr::null_mut;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 
 const ERROR_NOT_FOUND_HR: HRESULT = 0x8007_0490u32 as HRESULT;
@@ -122,7 +144,7 @@ const DWM_GLOBAL_STATE_SIZE: u32 = 16;
 const DWM_GLOBAL_STATE_TRANSPARENCY: u32 = 0x0000_0001;
 const DWM_GLOBAL_STATE_COLORIZATION_POLICY: u32 = 0x0000_0002;
 
-const DWM_DESKTOP_THUMBNAIL_REMOVE: DWORD = 0x0020_0000;
+pub(crate) const DWM_DESKTOP_THUMBNAIL_REMOVE: DWORD = 0x0020_0000;
 const MONITOR_DEFAULTTONULL: u32 = 0;
 
 const ANIMATION_CLOCK_MAX_TIMEOUT_MS: u32 = 10_000;
@@ -151,23 +173,36 @@ struct DwmGlobalState {
 }
 const _: () = assert!(std::mem::size_of::<DwmGlobalState>() == DWM_GLOBAL_STATE_SIZE as usize);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DesktopThumbError {
+    InvalidWindow,
+    InvalidHandle,
+    NotSupported,
+    OutOfMemory,
+}
+
 #[derive(Clone)]
 struct DesktopThumb {
+    identity: u64,
     owner: Weak<window::Window>,
     destination: RECT,
     source: RECT,
     opacity: u8,
-    flags: DWORD,
+}
+
+fn next_desktop_thumb_identity() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ClockState {
     Initialized = 1,
-    Started = 2,
+    Started = 4,
     Cancelled = 5,
+    Finished = 6,
 }
 
-#[derive(Clone, Copy)]
 struct AnimationClock {
     state: ClockState,
     create_timeout_ms: u32,
@@ -176,6 +211,43 @@ struct AnimationClock {
     start_time: i64,
     cancel_time: i64,
     updated_qpc: i64,
+    trigger: Option<ClockTrigger>,
+    tab: Option<tab::Schedule>,
+}
+
+impl AnimationClock {
+    fn new(create_timeout_ms: u32, updated_qpc: i64) -> Self {
+        Self {
+            state: ClockState::Initialized,
+            create_timeout_ms,
+            max_commit_timeout_ms: 0,
+            begin_count: 0,
+            start_time: 0,
+            cancel_time: 0,
+            updated_qpc,
+            trigger: None,
+            tab: None,
+        }
+    }
+
+    // Both direct #152 calls and storyboard ends consume the same begin count.
+    fn end(&mut self) -> HRESULT {
+        if self.state != ClockState::Initialized || self.begin_count == 0 {
+            return ERROR_INVALID_STATE_HR;
+        }
+        self.begin_count -= 1;
+        let now = now_qpc();
+        self.updated_qpc = now;
+        // CAnimationClock::End (0x18000d276): an infinite clock without a
+        // commit deadline still needs an explicit start.
+        if self.begin_count == 0
+            && (self.create_timeout_ms != ANIMATION_CLOCK_INFINITE || self.max_commit_timeout_ms > 0)
+        {
+            self.start_time = now;
+            self.state = ClockState::Started;
+        }
+        S_OK
+    }
 }
 
 #[derive(Clone)]
@@ -204,14 +276,26 @@ static ANIMATION_CLOCKS: LazyLock<Mutex<HashMap<[u8; 16], AnimationClock>>> =
 static TEXT_TETHERS: LazyLock<Mutex<HashMap<u32, TextTether>>> = LazyLock::new(Default::default);
 
 pub(super) fn forget_window(hwnd: usize) {
-    DESKTOP_THUMBS
+    tab::forget_window(hwnd);
+    let removed_thumb = DESKTOP_THUMBS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&hwnd);
-    TEXT_TETHERS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .retain(|_, tether| tether.target != hwnd);
+    drop(removed_thumb);
+    let mut retired_tethers = Vec::new();
+    {
+        let mut map = TEXT_TETHERS.lock().unwrap_or_else(|e| e.into_inner());
+        let matching: Vec<u32> = map
+            .iter()
+            .filter_map(|(&id, tether)| (tether.target == hwnd).then_some(id))
+            .collect();
+        for id in matching {
+            if let Some(tether) = map.remove(&id) {
+                retired_tethers.push(tether);
+            }
+        }
+    }
+    drop(retired_tethers);
 }
 
 fn hresult_from_win32(error: u32) -> HRESULT {
@@ -294,6 +378,201 @@ fn map_axis(value: i32, src_origin: i32, src_span: i32, dst_origin: i32, dst_spa
     i32::try_from(i64::from(dst_origin).checked_add(scaled)?).ok()
 }
 
+/// Checked unaligned read of a guest `RECT` via the VM-staged I/O path,
+/// preserving `LastError`. Shared by `dwmapi!#142` and
+/// `win32u!NtUserUpdateDefaultDesktopThumbnail`.
+pub(crate) unsafe fn read_guest_rect(ptr: *const RECT) -> Option<RECT> {
+    record::input(ptr).ok()
+}
+
+/// Retail `_IsTopLevelWindow`: direct non-destroying child of the desktop
+/// window (neither `DESKTOP_HWND`, `WS_CHILD`, nor `HWND_MESSAGE`).
+pub(crate) fn is_top_level_window(win: &window::Window) -> bool {
+    let data = win.data();
+    win.hwnd != window::DESKTOP_HWND
+        && !data.destroying
+        && !data.message_only
+        && (data.style & ws::CHILD) == 0
+}
+
+/// Retail `grpdeskIODefault` gate (`PtiCurrent->rpdesk == grpdeskIODefault` and
+/// `pwnd->head.rpdesk == grpdeskIODefault`), enforcing real
+/// `station::desktop_has_windows` semantics on the caller's thread desktop.
+pub(crate) unsafe fn on_default_desktop(win: Option<&window::Window>) -> bool {
+    if !misc::station::on_interactive_station() {
+        return false;
+    }
+    let desk = misc::station::GetThreadDesktop(0);
+    if desk == 0 || !matches!(misc::station::desktop_has_windows(desk), Ok(true)) {
+        return false;
+    }
+    if let Some(w) = win {
+        if !misc::station::same_desktop(teb::thread_id(), w.tid) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Validates that `src` is a bounded non-empty region intersecting a live guest
+/// monitor, preserving `LastError`.
+pub(crate) unsafe fn source_on_live_monitor(src: RECT) -> bool {
+    if !thumbnail::valid_region(src) {
+        return false;
+    }
+    let saved = teb::last_error();
+    let hit = monitor::MonitorFromRect(&src, MONITOR_DEFAULTTONULL) != 0;
+    teb::set_last_error(saved);
+    hit
+}
+
+/// Serializes desktop-thumbnail publication against `window::free_window`
+/// teardown via `window::with_live_window`.
+/// Lock order: `window::table() (read) -> Window::data() (released) -> DESKTOP_THUMBS`.
+/// Retired weak entries are dropped strictly outside all locks.
+pub(crate) fn publish_desktop_thumbnail(
+    win: &Arc<window::Window>,
+    dst: RECT,
+    src: RECT,
+    opacity: u8,
+) -> Result<(), DesktopThumbError> {
+    let mut retired = Vec::new();
+    let res = window::with_live_window(win.hwnd, |live| {
+        if !std::ptr::eq(live, Arc::as_ptr(win)) {
+            return Err(DesktopThumbError::InvalidWindow);
+        }
+        let (destroying, non_top_level, native) = {
+            let data = live.data();
+            (
+                data.destroying,
+                live.hwnd == window::DESKTOP_HWND
+                    || data.message_only
+                    || (data.style & ws::CHILD) != 0,
+                data.native,
+            )
+        };
+        if destroying {
+            return Err(DesktopThumbError::InvalidWindow);
+        }
+        if non_top_level {
+            return Err(DesktopThumbError::InvalidHandle);
+        }
+        if native {
+            return Err(DesktopThumbError::NotSupported);
+        }
+        let mut map = DESKTOP_THUMBS.lock().unwrap_or_else(|e| e.into_inner());
+        let dead: Vec<usize> = map
+            .iter()
+            .filter_map(|(&k, entry)| (entry.owner.strong_count() == 0).then_some(k))
+            .collect();
+        for k in dead {
+            if let Some(old) = map.remove(&k) {
+                retired.push(old);
+            }
+        }
+        if !map.contains_key(&win.hwnd) && map.len() >= MAX_DESKTOP_THUMBS {
+            return Err(DesktopThumbError::OutOfMemory);
+        }
+        if let Some(prev) = map.insert(
+            win.hwnd,
+            DesktopThumb {
+                identity: next_desktop_thumb_identity(),
+                owner: Arc::downgrade(win),
+                destination: dst,
+                source: src,
+                opacity,
+            },
+        ) {
+            retired.push(prev);
+        }
+        Ok(())
+    });
+    drop(retired);
+    match res {
+        Some(inner) => inner,
+        None => Err(DesktopThumbError::InvalidWindow),
+    }
+}
+
+/// Serializes desktop-thumbnail removal against `window::free_window` teardown
+/// via `window::with_live_window`.
+pub(crate) fn remove_desktop_thumbnail(
+    win: &Arc<window::Window>,
+) -> Result<(), DesktopThumbError> {
+    let mut removed = None;
+    let res = window::with_live_window(win.hwnd, |live| {
+        if !std::ptr::eq(live, Arc::as_ptr(win)) {
+            return Err(DesktopThumbError::InvalidWindow);
+        }
+        let (destroying, non_top_level, native) = {
+            let data = live.data();
+            (
+                data.destroying,
+                live.hwnd == window::DESKTOP_HWND
+                    || data.message_only
+                    || (data.style & ws::CHILD) != 0,
+                data.native,
+            )
+        };
+        if destroying {
+            return Err(DesktopThumbError::InvalidWindow);
+        }
+        if non_top_level {
+            return Err(DesktopThumbError::InvalidHandle);
+        }
+        if native {
+            return Err(DesktopThumbError::NotSupported);
+        }
+        let mut map = DESKTOP_THUMBS.lock().unwrap_or_else(|e| e.into_inner());
+        if map
+            .get(&win.hwnd)
+            .is_some_and(|entry| std::ptr::eq(entry.owner.as_ptr(), Arc::as_ptr(win)))
+        {
+            removed = map.remove(&win.hwnd);
+        }
+        Ok(())
+    });
+    drop(removed);
+    match res {
+        Some(inner) => inner,
+        None => Err(DesktopThumbError::InvalidWindow),
+    }
+}
+
+fn snapshot_desktop_thumb(dest: &window::Window) -> Option<DesktopThumb> {
+    window::with_live_window(dest.hwnd, |live| {
+        if !std::ptr::eq(live, dest) {
+            return None;
+        }
+        let destroying = live.data().destroying;
+        if destroying {
+            return None;
+        }
+        let map = DESKTOP_THUMBS.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(&dest.hwnd)
+            .filter(|item| std::ptr::eq(item.owner.as_ptr(), dest))
+            .cloned()
+    })
+    .flatten()
+}
+
+fn dest_thumb_matches(dest: &window::Window, expected_identity: u64) -> bool {
+    window::with_live_window(dest.hwnd, |live| {
+        if !std::ptr::eq(live, dest) {
+            return false;
+        }
+        let destroying = live.data().destroying;
+        if destroying {
+            return false;
+        }
+        let map = DESKTOP_THUMBS.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(&dest.hwnd).is_some_and(|item| {
+            std::ptr::eq(item.owner.as_ptr(), dest) && item.identity == expected_identity
+        })
+    })
+    .unwrap_or(false)
+}
+
 /// Retail `#142` (`DwmpUpdateDesktopThumbnail`, ordinal-only).
 /// Attaches, updates, or removes a live guest desktop thumbnail visual on a
 /// top-level virtual guest window.
@@ -320,14 +599,22 @@ unsafe fn update_desktop_thumbnail(
     if !composition_enabled() {
         return DWM_E_COMPOSITIONDISABLED;
     }
-    let Ok(dst) = record::input(destination) else {
+    let Some(dst) = read_guest_rect(destination) else {
         return E_INVALIDARG;
     };
-    let Ok(src) = record::input(source) else {
+    let Some(src) = read_guest_rect(source) else {
         return E_INVALIDARG;
     };
+    if flags & !DWM_DESKTOP_THUMBNAIL_REMOVE != 0 {
+        log::warn!("dwmapi!#142: DwmpUpdateDesktopThumbnail unsupported flags {flags:#x}");
+        return E_NOTIMPL;
+    }
     if hwnd.is_null() {
-        if !thumbnail::valid_region(src) || monitor::MonitorFromRect(&src, MONITOR_DEFAULTTONULL) == 0
+        if !on_default_desktop(None) {
+            return hresult_from_win32(err::ERROR_ACCESS_DENIED);
+        }
+        if !source_on_live_monitor(src)
+            || (flags & DWM_DESKTOP_THUMBNAIL_REMOVE == 0 && !thumbnail::valid_region(dst))
         {
             return E_INVALIDARG;
         }
@@ -339,59 +626,48 @@ unsafe fn update_desktop_thumbnail(
     let Some(win) = live_window(hwnd) else {
         return E_HANDLE;
     };
-    let (is_child, is_native) = {
-        let data = win.data();
-        (data.style & ws::CHILD != 0, data.native)
-    };
-    if is_child {
+    if !is_top_level_window(&win) {
         return E_HANDLE;
     }
-    if is_native {
+    if !on_default_desktop(Some(&win)) {
+        return hresult_from_win32(err::ERROR_ACCESS_DENIED);
+    }
+    if win.data().native {
         log::warn!("dwmapi!#142: DwmpUpdateDesktopThumbnail requires a guest GDI surface");
         return E_NOTIMPL;
     }
-    if !thumbnail::valid_region(src) || monitor::MonitorFromRect(&src, MONITOR_DEFAULTTONULL) == 0 {
+    if !source_on_live_monitor(src) {
         return E_INVALIDARG;
     }
     if flags & DWM_DESKTOP_THUMBNAIL_REMOVE != 0 {
-        DESKTOP_THUMBS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&win.hwnd);
-        return S_OK;
+        return match remove_desktop_thumbnail(&win) {
+            Ok(()) => S_OK,
+            Err(DesktopThumbError::NotSupported) => {
+                log::warn!("dwmapi!#142: DwmpUpdateDesktopThumbnail requires a guest GDI surface");
+                E_NOTIMPL
+            }
+            Err(DesktopThumbError::InvalidWindow | DesktopThumbError::InvalidHandle) => E_HANDLE,
+            Err(DesktopThumbError::OutOfMemory) => E_OUTOFMEMORY,
+        };
     }
     if !thumbnail::valid_region(dst) {
         return E_INVALIDARG;
     }
-    let mut map = DESKTOP_THUMBS.lock().unwrap_or_else(|e| e.into_inner());
-    map.retain(|_, entry| entry.owner.strong_count() != 0);
-    if !map.contains_key(&win.hwnd) && map.len() >= MAX_DESKTOP_THUMBS {
-        return E_OUTOFMEMORY;
+    match publish_desktop_thumbnail(&win, dst, src, opacity) {
+        Ok(()) => S_OK,
+        Err(DesktopThumbError::NotSupported) => {
+            log::warn!("dwmapi!#142: DwmpUpdateDesktopThumbnail requires a guest GDI surface");
+            E_NOTIMPL
+        }
+        Err(DesktopThumbError::InvalidWindow | DesktopThumbError::InvalidHandle) => E_HANDLE,
+        Err(DesktopThumbError::OutOfMemory) => E_OUTOFMEMORY,
     }
-    map.insert(
-        win.hwnd,
-        DesktopThumb {
-            owner: Arc::downgrade(&win),
-            destination: dst,
-            source: src,
-            opacity,
-            flags,
-        },
-    );
-    S_OK
 }
 
 unsafe fn compose_desktop_thumbnail(dest: &window::Window, dc: usize) -> bool {
-    let entry = {
-        let map = DESKTOP_THUMBS.lock().unwrap_or_else(|e| e.into_inner());
-        map.get(&dest.hwnd)
-            .filter(|item| std::ptr::eq(item.owner.as_ptr(), dest))
-            .cloned()
-    };
-    let Some(thumb) = entry else {
+    let Some(thumb) = snapshot_desktop_thumb(dest) else {
         return true;
     };
-    let _ = thumb.flags;
     if thumb.opacity == 0
         || !thumbnail::valid_region(thumb.source)
         || !thumbnail::valid_region(thumb.destination)
@@ -403,7 +679,14 @@ unsafe fn compose_desktop_thumbnail(dest: &window::Window, dc: usize) -> bool {
     let dst_w = thumb.destination.width();
     let dst_h = thumb.destination.height();
 
-    for hwnd in window::top_level_windows().into_iter().rev() {
+    for hwnd in window::top_level_windows()
+        .into_iter()
+        .rev()
+        .take(MAX_DESKTOP_THUMBS)
+    {
+        if !dest_thumb_matches(dest, thumb.identity) {
+            return true;
+        }
         if hwnd == dest.hwnd
             || window::IsWindowVisible(hwnd as HWND) == FALSE
             || window::IsIconic(hwnd as HWND) != FALSE
@@ -432,12 +715,15 @@ unsafe fn compose_desktop_thumbnail(dest: &window::Window, dc: usize) -> bool {
         if left >= right || top >= bottom {
             continue;
         }
-        let crop = RECT::new(
-            left - bounds.left,
-            top - bounds.top,
-            right - bounds.left,
-            bottom - bounds.top,
-        );
+        let (Some(cl), Some(ct), Some(cr), Some(cb)) = (
+            left.checked_sub(bounds.left),
+            top.checked_sub(bounds.top),
+            right.checked_sub(bounds.left),
+            bottom.checked_sub(bounds.top),
+        ) else {
+            continue;
+        };
+        let crop = RECT::new(cl, ct, cr, cb);
         let (Some(dl), Some(dt), Some(dr), Some(db)) = (
             map_axis(left, thumb.source.left, src_w, thumb.destination.left, dst_w),
             map_axis(top, thumb.source.top, src_h, thumb.destination.top, dst_h),
@@ -447,12 +733,44 @@ unsafe fn compose_desktop_thumbnail(dest: &window::Window, dc: usize) -> bool {
             continue;
         };
         let target = RECT::new(dl, dt, dr, db);
-        if !thumbnail::valid_region(target) {
+        if !thumbnail::valid_region(target) || !thumbnail::valid_region(crop) {
             continue;
         }
+        // Acquire source DC strictly outside all locks; GetWindowDC may invoke
+        // guest frame/caption callbacks (e.g., WM_GETTEXT) on framed windows.
         let input_dc = window::GetWindowDC(hwnd as HWND);
         if input_dc == 0 {
+            let still_live = window::with_live_window(hwnd, |live| {
+                std::ptr::eq(live, Arc::as_ptr(&win)) && !live.data().destroying
+            })
+            .unwrap_or(false);
+            if !still_live {
+                continue;
+            }
             return false;
+        }
+        // Revalidate destination liveness, unchanged desktop thumbnail identity,
+        // and source window state/geometry after callbacks before blending.
+        if !dest_thumb_matches(dest, thumb.identity) {
+            window::ReleaseDC(hwnd as HWND, input_dc);
+            return true;
+        }
+        let src_still_valid = window::with_live_window(hwnd, |live| {
+            if !std::ptr::eq(live, Arc::as_ptr(&win)) {
+                return false;
+            }
+            let d = live.data();
+            !d.destroying && !d.native && d.visible && !d.minimized
+        })
+        .unwrap_or(false)
+            && window::IsWindowVisible(hwnd as HWND) != FALSE
+            && window::IsIconic(hwnd as HWND) == FALSE
+            && cloaked(&win) == 0
+            && !setting(&win, DWMWA_EXCLUDED_FROM_PEEK).is_some_and(|v| v != 0)
+            && window::window_rect_screen(hwnd) == Some(bounds);
+        if !src_still_valid {
+            window::ReleaseDC(hwnd as HWND, input_dc);
+            continue;
         }
         let ok = thumbnail::blend(dc, target, input_dc, crop, thumb.opacity, false);
         window::ReleaseDC(hwnd as HWND, input_dc);
@@ -482,7 +800,7 @@ fn prune_clocks_if_full(map: &mut HashMap<[u8; 16], AnimationClock>, now: i64) {
         return;
     }
     // Reclaim finished/cancelled entries first (matches _ClearExpiredAnimationClocks).
-    map.retain(|_, clock| clock.state != ClockState::Cancelled);
+    map.retain(|_, clock| !matches!(clock.state, ClockState::Cancelled | ClockState::Finished));
     if map.len() >= MAX_ANIMATION_CLOCKS {
         let stale_ticks = QPC_FREQUENCY.saturating_mul(60);
         map.retain(|_, clock| {
@@ -506,22 +824,14 @@ pub(super) unsafe extern "win64" fn DwmpCreateAnimationClock(
         return E_INVALIDARG;
     }
     let now = now_qpc();
-    let mut map = ANIMATION_CLOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    let (_pending, mut map) = transition::coordinator();
     if let Some(existing) = map.get_mut(&guid) {
         // Matches uDWM!CAnimationClock::Reset (0x1800b8fc0):
         // - Cancelled clocks reset cleanly to Initialized.
         // - Initialized INFINITE clocks accept a one-time transition to finite timeout.
         // - All other states reject with ERROR_INVALID_STATE.
-        if existing.state == ClockState::Cancelled {
-            *existing = AnimationClock {
-                state: ClockState::Initialized,
-                create_timeout_ms: timeout_ms,
-                max_commit_timeout_ms: 0,
-                begin_count: 0,
-                start_time: 0,
-                cancel_time: 0,
-                updated_qpc: now,
-            };
+        if matches!(existing.state, ClockState::Cancelled | ClockState::Finished) {
+            *existing = AnimationClock::new(timeout_ms, now);
             return S_OK;
         }
         if existing.state == ClockState::Initialized
@@ -538,18 +848,7 @@ pub(super) unsafe extern "win64" fn DwmpCreateAnimationClock(
     if map.len() >= MAX_ANIMATION_CLOCKS {
         return E_OUTOFMEMORY;
     }
-    map.insert(
-        guid,
-        AnimationClock {
-            state: ClockState::Initialized,
-            create_timeout_ms: timeout_ms,
-            max_commit_timeout_ms: 0,
-            begin_count: 0,
-            start_time: 0,
-            cancel_time: 0,
-            updated_qpc: now,
-        },
-    );
+    map.insert(guid, AnimationClock::new(timeout_ms, now));
     S_OK
 }
 
@@ -564,7 +863,7 @@ pub(super) unsafe extern "win64" fn DwmpBeginAnimationClock(
     let Ok(guid) = record::input(id) else {
         return E_INVALIDARG;
     };
-    let mut map = ANIMATION_CLOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    let (_pending, mut map) = transition::coordinator();
     let Some(clock) = map.get_mut(&guid) else {
         return ERROR_NOT_FOUND_HR;
     };
@@ -591,26 +890,19 @@ pub(super) unsafe extern "win64" fn DwmpEndAnimationClock(id: *const [u8; 16]) -
     let Ok(guid) = record::input(id) else {
         return E_INVALIDARG;
     };
-    let mut map = ANIMATION_CLOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut pending, mut map) = transition::coordinator();
     let Some(clock) = map.get_mut(&guid) else {
         return ERROR_NOT_FOUND_HR;
     };
-    if clock.state != ClockState::Initialized || clock.begin_count == 0 {
-        return ERROR_INVALID_STATE_HR;
+    let hr = clock.end();
+    if hr == S_OK && clock.state == ClockState::Started {
+        transition::retire_clock_locked(&mut pending, &guid);
+        let notices = tab::schedule(clock);
+        drop(map);
+        drop(pending);
+        tab::notify(notices);
     }
-    clock.begin_count -= 1;
-    let now = now_qpc();
-    clock.updated_qpc = now;
-    // Matches uDWM!CAnimationClock::End (0x18000d276..0x18000d28f + cold 0x180056a7b):
-    // When the last Begin closes, trigger StartTime unless created INFINITE with zero Begin timeout.
-    let should_trigger = clock.begin_count == 0
-        && (clock.create_timeout_ms != ANIMATION_CLOCK_INFINITE
-            || clock.max_commit_timeout_ms > 0);
-    if should_trigger {
-        clock.start_time = now;
-        clock.state = ClockState::Started;
-    }
-    S_OK
+    hr
 }
 
 /// Retail `#153` (`DwmpGetAnimationClockTime`, ordinal-only).
@@ -629,7 +921,7 @@ pub(super) unsafe extern "win64" fn DwmpGetAnimationClockTime(
         return E_INVALIDARG;
     };
     let value = {
-        let map = ANIMATION_CLOCKS.lock().unwrap_or_else(|e| e.into_inner());
+        let (_pending, map) = transition::coordinator();
         let Some(clock) = map.get(&guid) else {
             return ERROR_NOT_FOUND_HR;
         };
@@ -675,7 +967,7 @@ pub(super) unsafe extern "win64" fn DwmpSetAnimationClockTime(
         Some(t)
     };
     let now = now_qpc();
-    let mut map = ANIMATION_CLOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut pending, mut map) = transition::coordinator();
     let Some(clock) = map.get_mut(&guid) else {
         return ERROR_NOT_FOUND_HR;
     };
@@ -696,6 +988,11 @@ pub(super) unsafe extern "win64" fn DwmpSetAnimationClockTime(
             clock.start_time = resolved;
             clock.state = ClockState::Started;
             clock.updated_qpc = now;
+            transition::retire_clock_locked(&mut pending, &guid);
+            let notices = tab::schedule(clock);
+            drop(map);
+            drop(pending);
+            tab::notify(notices);
             S_OK
         }
         ANIMATION_CLOCK_TIME_CANCEL => {
@@ -703,12 +1000,76 @@ pub(super) unsafe extern "win64" fn DwmpSetAnimationClockTime(
                 return ERROR_INVALID_STATE_HR;
             }
             clock.cancel_time = resolved;
+            tab::cancel(clock);
             clock.state = ClockState::Cancelled;
             clock.updated_qpc = now;
+            if let Some(trigger) = &clock.trigger {
+                trigger.set_time(Some(resolved));
+            }
+            transition::retire_clock_locked(&mut pending, &guid);
             S_OK
         }
         _ => E_INVALIDARG,
     }
+}
+
+/// Retail `#155` (`DwmpGetAnimationClockToken`, ordinal-only; `dwmapi.dll`
+/// `0x11910`, ALPC `0x40000068` -> `uDWM!CAnimationClock::GetToken`).
+/// Lazily allocates a shared DirectComposition `CAnimationTrigger`
+/// (`64217f82-b1ca-430c-8a88-6cedec74c860`) on the clock and exports a fresh
+/// kernel handle openable via `IDCompositionDesktopDevicePartner::OpenSharedResource`.
+pub(super) unsafe extern "win64" fn DwmpGetAnimationClockToken(
+    id: *const [u8; 16],
+    out_token: *mut HANDLE,
+) -> HRESULT {
+    let saved_err = teb::last_error();
+    let hr = get_animation_clock_token(id, out_token);
+    teb::set_last_error(saved_err);
+    hr
+}
+
+unsafe fn get_animation_clock_token(id: *const [u8; 16], out_token: *mut HANDLE) -> HRESULT {
+    if !record::valid(out_token, true) {
+        return E_INVALIDARG;
+    }
+    if record::output(out_token, null_mut()).is_err() {
+        return E_INVALIDARG;
+    }
+    if !composition_enabled() {
+        return DWM_E_COMPOSITIONDISABLED;
+    }
+    let Ok(guid) = record::input(id) else {
+        return E_INVALIDARG;
+    };
+    if guid == [0u8; 16] {
+        return E_INVALIDARG;
+    }
+    let trigger = {
+        let (_pending, mut map) = transition::coordinator();
+        let Some(clock) = map.get_mut(&guid) else {
+            return ERROR_NOT_FOUND_HR;
+        };
+        clock
+            .trigger
+            .get_or_insert_with(|| {
+                let trig = ClockTrigger::new();
+                match clock.state {
+                    ClockState::Initialized => {}
+                    ClockState::Started | ClockState::Finished => trig.set_time(Some(clock.start_time)),
+                    ClockState::Cancelled => trig.set_time(Some(clock.cancel_time)),
+                }
+                trig
+            })
+            .clone()
+    };
+    let Ok(handle) = trigger.export_handle() else {
+        return E_OUTOFMEMORY;
+    };
+    if let Err(hr) = record::output(out_token, handle) {
+        crate::handles::close(handle);
+        return hr;
+    }
+    S_OK
 }
 
 unsafe fn query_touch_sample(pointer_id: DWORD) -> Result<TouchSample, HRESULT> {
@@ -866,10 +1227,19 @@ unsafe fn compose_text_tethers(dest: &window::Window, dc: usize) -> bool {
     ok
 }
 
-/// Composites live guest desktop thumbnails (`#142`) and active text-contact
-/// tethers (`#156`) into `dest` during `dwmapi::compose_client` (`PrintWindow`).
+/// Composites live guest desktop thumbnails (`#142` / `win32u::desktop298`) and
+/// active text-contact tethers (`#156`) into `dest` during
+/// `dwmapi::compose_client` (`PrintWindow`).
 pub(super) unsafe fn compose(w: &window::Window, dc: usize) -> bool {
     compose_desktop_thumbnail(w, dc) && compose_text_tethers(w, dc)
+}
+
+#[cfg(test)]
+pub(crate) fn desktop_thumb_identity(hwnd: usize) -> Option<u64> {
+    let map = DESKTOP_THUMBS.lock().unwrap_or_else(|e| e.into_inner());
+    map.get(&hwnd)
+        .filter(|entry| entry.owner.strong_count() != 0)
+        .map(|entry| entry.identity)
 }
 
 #[cfg(test)]
@@ -931,6 +1301,44 @@ mod tests {
         }
     }
 
+    #[test]
+    fn tab_uses_live_components_and_publishes_only_the_final_trigger_time() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let now = now_qpc();
+        let mut clock = AnimationClock::new(200, now);
+        let trigger = ClockTrigger::new();
+        let token = trigger.export_handle().unwrap();
+        clock.trigger = Some(trigger);
+        let observed = || crate::misc::dcomp::trigger283::trigger_handle_info(token).unwrap().1;
+        let target = TestWindow::new(RECT::new(0, 0, 64, 64));
+        let pinned = target.object();
+        tab::begin(&mut clock, now, 1000);
+        assert_eq!(set_tab_target(&pinned, 2), Ok(()));
+        tab::collect(&mut clock);
+        drop(target);
+        clock.begin_count = 1;
+        assert_eq!(clock.end(), S_OK);
+        assert_eq!(observed(), None);
+        assert!(tab::schedule(&mut clock).is_empty());
+        assert!(clock.state == ClockState::Cancelled);
+        assert_eq!(observed(), Some(clock.cancel_time));
+        unsafe { crate::kernel32::threads::CloseHandle(token) };
+
+        let target = TestWindow::new(RECT::new(0, 0, 64, 64));
+        let mut clock = AnimationClock::new(200, now_qpc());
+        tab::begin(&mut clock, now_qpc(), 1000);
+        assert_eq!(set_tab_target(&target.object(), 3), Ok(()));
+        tab::collect(&mut clock);
+        clock.begin_count = 1;
+        assert_eq!(clock.end(), S_OK);
+        assert_eq!(tab::schedule(&mut clock).len(), 1);
+        let deadline = clock.start_time + QPC_FREQUENCY;
+        tab::advance(&mut clock, deadline - 1);
+        assert!(clock.state == ClockState::Started);
+        tab::advance(&mut clock, deadline);
+        assert!(clock.state == ClockState::Finished);
+    }
+
     unsafe fn make_dib32(width: i32, height: i32, fill: u32) -> (usize, *mut u32) {
         let mut info = [0u32; 10];
         info[..4].copy_from_slice(&[40, width as u32, (-height) as u32, 0x0020_0001]);
@@ -961,17 +1369,24 @@ mod tests {
             DwmpGetAnimationClockTime;
         let set_clk: unsafe extern "win64" fn(*const [u8; 16], u32, *const i64) -> HRESULT =
             DwmpSetAnimationClockTime;
+        let get_tok: unsafe extern "win64" fn(*const [u8; 16], *mut HANDLE) -> HRESULT =
+            DwmpGetAnimationClockToken;
         let tether: unsafe extern "win64" fn(DWORD, BOOL, u64, DWORD) -> HRESULT =
             DwmTetherTextContact;
 
         for (ord, private_name, ptr) in [
             (107u16, "DwmpGetGlobalState", global_state as *const ()),
+            (138, "DwmpBeginTransitionRequest", DwmpBeginTransitionRequest as *const ()),
+            (140, "DwmpEndTransitionRequest", DwmpEndTransitionRequest as *const ()),
             (142u16, "DwmpUpdateDesktopThumbnail", desktop_thumb as *const ()),
+            (145, "DwmpBeginTransitionRequestWithGuid", DwmpBeginTransitionRequestWithGuid as *const ()),
+            (148, "DwmpBeginTransitionRequestWithClock", DwmpBeginTransitionRequestWithClock as *const ()),
             (150u16, "DwmpCreateAnimationClock", create_clk as *const ()),
             (151u16, "DwmpBeginAnimationClock", begin_clk as *const ()),
             (152u16, "DwmpEndAnimationClock", end_clk as *const ()),
             (153u16, "DwmpGetAnimationClockTime", get_clk as *const ()),
             (154u16, "DwmpSetAnimationClockTime", set_clk as *const ()),
+            (155u16, "DwmpGetAnimationClockToken", get_tok as *const ()),
         ] {
             assert_eq!(crate::lookup_ordinal("dwmapi.dll", ord), Some(ptr), "#{ord}");
             assert_eq!(crate::lookup("dwmapi.dll", private_name), None, "{private_name}");
@@ -1173,6 +1588,44 @@ mod tests {
             );
             dest.object().data().native = false;
 
+            // Unsupported flags and oversized/overflowing rects fail honestly.
+            let huge_rc = RECT::new(0, 0, 40_000, 10);
+            let overflow_rc = RECT::new(i32::MIN, 0, 10, 10);
+            assert_eq!(
+                DwmpUpdateDesktopThumbnail(dest.0, &valid_dst, &valid_src, 255, 1),
+                E_NOTIMPL
+            );
+            assert_eq!(
+                DwmpUpdateDesktopThumbnail(
+                    dest.0,
+                    &valid_dst,
+                    &valid_src,
+                    0,
+                    DWM_DESKTOP_THUMBNAIL_REMOVE | 1
+                ),
+                E_NOTIMPL
+            );
+            assert_eq!(
+                DwmpUpdateDesktopThumbnail(null_mut(), &valid_dst, &valid_src, 255, 1),
+                E_NOTIMPL
+            );
+            assert_eq!(
+                DwmpUpdateDesktopThumbnail(dest.0, &huge_rc, &valid_src, 255, 0),
+                E_INVALIDARG
+            );
+            assert_eq!(
+                DwmpUpdateDesktopThumbnail(dest.0, &overflow_rc, &valid_src, 255, 0),
+                E_INVALIDARG
+            );
+            assert_eq!(
+                DwmpUpdateDesktopThumbnail(dest.0, &valid_dst, &huge_rc, 255, 0),
+                E_INVALIDARG
+            );
+            assert_eq!(
+                DwmpUpdateDesktopThumbnail(null_mut(), &huge_rc, &valid_src, 255, 0),
+                E_INVALIDARG
+            );
+
             // Paint a distinct solid color into src's window surface at (10,10)-(26,26).
             let src_dc = window::GetWindowDC(src.0);
             assert_ne!(src_dc, 0);
@@ -1194,6 +1647,13 @@ mod tests {
             assert_eq!(DwmpUpdateDesktopThumbnail(dest.0, p_dst, p_src, 255, 0), S_OK);
             assert_eq!(teb::last_error(), sentinel_err);
             assert_eq!((raw[0], raw[17], raw[18], raw[35]), (0x3c, 0x3c, 0x3c, 0x3c));
+            let id1 = desktop_thumb_identity(dest.0 as usize).expect("attached identity");
+            // Unsupported flag leaves existing attachment and identity untouched.
+            assert_eq!(
+                DwmpUpdateDesktopThumbnail(dest.0, p_dst, p_src, 255, 0x0000_0001),
+                E_NOTIMPL
+            );
+            assert_eq!(desktop_thumb_identity(dest.0 as usize), Some(id1));
 
             // Source (10..26, 10..26) within (0..40, 0..40) maps to (5..13, 5..13) in (0..20, 0..20).
             let dc = gdi::CreateCompatibleDC(0);
@@ -1333,6 +1793,133 @@ mod tests {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&guid1);
+            assert_eq!(teb::last_error(), sentinel_err);
+        }
+    }
+
+    #[test]
+    fn ord155_animation_clock_token_roundtrips_through_dcomp_shared_trigger() {
+        use crate::com::{com_call_qi, com_call_release, Guid};
+        use crate::misc::dcomp::trigger283::{
+            trigger_handle_info, E_ACCESSDENIED, IID_IDCompositionAnimationInternal,
+            IID_IDCompositionAnimationTrigger, IID_IDCompositionDesktopDevicePartner,
+        };
+        use crate::misc::dcomp::DCompositionCreateDevice2;
+        use std::ffi::c_void;
+
+        unsafe fn vtbl_fn<F: Copy>(obj: *mut c_void, slot: usize) -> F {
+            let vtbl = *(obj as *const *const usize);
+            let addr = *vtbl.add(slot);
+            std::mem::transmute_copy(&addr)
+        }
+
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let sentinel_err = 0x1320_0155u32;
+            teb::set_last_error(sentinel_err);
+
+            let null_guid = [0u8; 16];
+            let mut g_raw = [0x7au8; 20];
+            let g_ptr = g_raw.as_mut_ptr().add(1).cast::<[u8; 16]>();
+            let guid: [u8; 16] = [
+                0x28, 0x30, 0x15, 0x50, 0x41, 0x52, 0x63, 0x74, 0x85, 0x96, 0xa7, 0xb8, 0xc9,
+                0xda, 0xeb, 0xfc,
+            ];
+            g_ptr.write_unaligned(guid);
+
+            let mut tok_raw = [0x5cu8; 12];
+            let tok_ptr = tok_raw.as_mut_ptr().add(1).cast::<HANDLE>();
+            tok_ptr.write_unaligned(0xdead_beefusize as HANDLE);
+
+            // Null/low output rejected; valid output is zeroed even on failure.
+            assert_eq!(DwmpGetAnimationClockToken(g_ptr, null_mut()), E_INVALIDARG);
+            assert_eq!(DwmpGetAnimationClockToken(g_ptr, 0x100usize as *mut HANDLE), E_INVALIDARG);
+            assert_eq!(DwmpGetAnimationClockToken(std::ptr::null(), tok_ptr), E_INVALIDARG);
+            assert!(tok_ptr.read_unaligned().is_null());
+            tok_ptr.write_unaligned(0xdead_beefusize as HANDLE);
+            assert_eq!(DwmpGetAnimationClockToken(&null_guid, tok_ptr), E_INVALIDARG);
+            assert!(tok_ptr.read_unaligned().is_null());
+            tok_ptr.write_unaligned(0xdead_beefusize as HANDLE);
+            assert_eq!(DwmpGetAnimationClockToken(g_ptr, tok_ptr), ERROR_NOT_FOUND_HR);
+            assert!(tok_ptr.read_unaligned().is_null());
+            assert_eq!((tok_raw[0], tok_raw[9]), (0x5c, 0x5c));
+            assert_eq!(teb::last_error(), sentinel_err);
+
+            // Create clock, fetch two token handles in Initialized state -> distinct handles, same trigger ID.
+            assert_eq!(DwmpCreateAnimationClock(g_ptr, 500), S_OK);
+            assert_eq!(DwmpGetAnimationClockToken(g_ptr, tok_ptr), S_OK);
+            let h1 = tok_ptr.read_unaligned();
+            assert!(!h1.is_null());
+            let mut h2: HANDLE = null_mut();
+            assert_eq!(DwmpGetAnimationClockToken(g_ptr, &mut h2), S_OK);
+            assert!(!h2.is_null() && h1 != h2);
+            let (id1, t1) = trigger_handle_info(h1).expect("h1 trigger");
+            let (id2, t2) = trigger_handle_info(h2).expect("h2 trigger");
+            assert_eq!((id1, t1), (id2, None));
+            assert_eq!(t2, None);
+
+            // Open token via IDCompositionDesktopDevicePartner::OpenSharedResource (+0xe8) and bind to animation (+0x48).
+            let mut dev: *mut c_void = null_mut();
+            assert_eq!(
+                DCompositionCreateDevice2(null_mut(), &IID_IDCompositionDesktopDevicePartner, &mut dev),
+                S_OK
+            );
+            type OpenSharedFn = unsafe extern "win64" fn(*mut c_void, HANDLE, *const Guid, *mut *mut c_void) -> HRESULT;
+            type CreateAnimFn = unsafe extern "win64" fn(*mut c_void, *mut *mut c_void) -> HRESULT;
+            type SetAnimTrigFn = unsafe extern "win64" fn(*mut c_void, *mut c_void) -> HRESULT;
+            type SetBeginTimeFn = unsafe extern "win64" fn(*mut c_void, i64) -> HRESULT;
+            let open_shared: OpenSharedFn = vtbl_fn(dev, 29);
+            let create_anim: CreateAnimFn = vtbl_fn(dev, 23);
+
+            let mut trig: *mut c_void = null_mut();
+            assert_eq!(open_shared(dev, h1, &IID_IDCompositionAnimationTrigger, &mut trig), S_OK);
+            assert!(!trig.is_null());
+
+            let mut anim: *mut c_void = null_mut();
+            let mut anim_int: *mut c_void = null_mut();
+            assert_eq!(create_anim(dev, &mut anim), S_OK);
+            assert_eq!(com_call_qi(anim, &IID_IDCompositionAnimationInternal, &mut anim_int), S_OK);
+            let set_trig: SetAnimTrigFn = vtbl_fn(anim_int, 9);
+            let set_begin: SetBeginTimeFn = vtbl_fn(anim, 4);
+            assert_eq!(set_trig(anim_int, trig), S_OK);
+            assert_eq!(set_begin(anim, 1), E_ACCESSDENIED);
+
+            // Clock StartTime propagates to the shared trigger; #155 also works in Started and Cancelled states.
+            let req_start = now_qpc();
+            assert_eq!(DwmpSetAnimationClockTime(g_ptr, 0, &req_start), S_OK);
+            assert_eq!(trigger_handle_info(h1), Some((id1, Some(req_start))));
+            let mut h_started: HANDLE = null_mut();
+            assert_eq!(DwmpGetAnimationClockToken(g_ptr, &mut h_started), S_OK);
+            assert_eq!(trigger_handle_info(h_started), Some((id1, Some(req_start))));
+
+            assert_eq!(DwmpSetAnimationClockTime(g_ptr, 1, std::ptr::null()), S_OK);
+            let mut h_cancelled: HANDLE = null_mut();
+            assert_eq!(DwmpGetAnimationClockToken(g_ptr, &mut h_cancelled), S_OK);
+            assert_eq!(trigger_handle_info(h_cancelled).map(|(id, _)| id), Some(id1));
+
+            // Resetting the Cancelled clock via #150 releases its cached trigger -> next #155 allocates a new trigger.
+            assert_eq!(DwmpCreateAnimationClock(g_ptr, 500), S_OK);
+            let mut h_reset: HANDLE = null_mut();
+            assert_eq!(DwmpGetAnimationClockToken(g_ptr, &mut h_reset), S_OK);
+            let (id_reset, t_reset) = trigger_handle_info(h_reset).expect("reset trigger");
+            assert_ne!(id_reset, id1);
+            assert_eq!(t_reset, None);
+
+            // Previous handles remain valid until explicitly closed.
+            let mut trig_old: *mut c_void = null_mut();
+            assert_eq!(open_shared(dev, h2, &IID_IDCompositionAnimationTrigger, &mut trig_old), S_OK);
+            com_call_release(trig_old);
+            com_call_release(anim_int);
+            com_call_release(anim);
+            com_call_release(trig);
+            com_call_release(dev);
+            for h in [h1, h2, h_started, h_cancelled, h_reset] {
+                assert!(crate::handles::close(h));
+            }
+            ANIMATION_CLOCKS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&guid);
             assert_eq!(teb::last_error(), sentinel_err);
         }
     }

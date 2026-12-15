@@ -14,7 +14,7 @@ use crate::user32::{guest, misc, monitor};
 use std::collections::{HashMap, HashSet};
 use std::mem::{offset_of, size_of};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 const MAX_INJECTION_DEVICES: usize = 64;
 const MAX_INJECTION_USAGES: usize = 256;
@@ -76,11 +76,11 @@ const _: () = {
 // Synthetic Input Device Injection
 // ===========================================================================
 
-#[derive(Clone)]
 struct SyntheticInputDevice {
     page: u16,
     ca_usage: u16,
     usages: Vec<UsageProperties>,
+    live: Arc<()>,
 }
 
 // Disjoint from `0x5a00_0000` (synthetic pointer devices) and `0x3000_0000` (HID).
@@ -149,18 +149,44 @@ pub(crate) unsafe fn initialize_input_device_injection(
     if table.len() >= MAX_INJECTION_DEVICES {
         return fail_bool(err::ERROR_NOT_ENOUGH_MEMORY);
     }
-    let id = NEXT_INPUT_DEVICE.fetch_add(4, Ordering::Relaxed);
+    let id = loop {
+        let cand = NEXT_INPUT_DEVICE.fetch_add(4, Ordering::Relaxed);
+        if cand != 0 && !table.contains_key(&cand) {
+            break cand;
+        }
+    };
+    let live = Arc::new(());
+    let weak_live = Arc::downgrade(&live);
+    crate::misc::win32u::dial319::on_input_device_added(
+        id, page, ca_usage, &parsed, weak_live.clone(),
+    );
+    crate::misc::win32u::ptp298::on_input_device_added(
+        id,
+        page,
+        ca_usage,
+        &parsed,
+        weak_live,
+    );
     table.insert(
         id,
         SyntheticInputDevice {
             page,
             ca_usage,
             usages: parsed,
+            live,
         },
     );
     drop(table);
 
-    out_device.write_unaligned(id as HANDLE);
+    if !crate::kernel32::memory::guest_io_accessible(out_device as usize, size_of::<HANDLE>(), true)
+        || crate::kernel32::memory::write_guest_io_bytes(
+            out_device.cast::<u8>(),
+            &(id as u64).to_le_bytes(),
+        ).is_err()
+    {
+        let _ = remove_input_device(id);
+        return fail_bool(e::NOACCESS);
+    }
     TRUE
 }
 
@@ -172,7 +198,7 @@ pub(crate) unsafe fn inject_device_input(
     values: *const InputInjectionValue,
     count: u32,
 ) -> BOOL {
-    if groups::injection_blocked() {
+    if groups::injection_blocked() || !misc::station::on_interactive_station() {
         return fail_bool(err::ERROR_ACCESS_DENIED);
     }
     let id = device as usize;
@@ -187,24 +213,31 @@ pub(crate) unsafe fn inject_device_input(
         return fail_bool(e::NOACCESS);
     }
 
-    let snapshot = {
+    let (page, ca_usage, usages, live_token) = {
         let table = input_devices().lock().unwrap_or_else(|p| p.into_inner());
         let Some(dev) = table.get(&id) else {
             return fail_bool(err::ERROR_INVALID_HANDLE);
         };
-        dev.clone()
+        (
+            dev.page,
+            dev.ca_usage,
+            dev.usages.clone(),
+            Arc::downgrade(&dev.live),
+        )
     };
 
     let mut payload = Vec::with_capacity(bytes);
+    let mut parsed_values = Vec::with_capacity(count as usize);
     for i in 0..count as usize {
         let v = values.add(i).read_unaligned();
-        let matched = snapshot.usages.iter().find(|u| u.page == v.page && u.usage == v.usage);
+        let matched = usages.iter().find(|u| u.page == v.page && u.usage == v.usage);
         let Some(prop) = matched else {
             return fail_bool(e::INVALID_PARAMETER);
         };
         if v.value < prop.logical_minimum || v.value > prop.logical_maximum {
             return fail_bool(e::INVALID_PARAMETER);
         }
+        parsed_values.push(v);
         payload.extend_from_slice(&v.page.to_le_bytes());
         payload.extend_from_slice(&v.usage.to_le_bytes());
         payload.extend_from_slice(&v.value.to_le_bytes());
@@ -212,7 +245,23 @@ pub(crate) unsafe fn inject_device_input(
         payload.extend_from_slice(&0u16.to_le_bytes());
     }
 
-    super::deliver_synthetic_hid_raw(id, snapshot.page, snapshot.ca_usage, &payload);
+    if live_token.upgrade().is_none() {
+        return fail_bool(err::ERROR_INVALID_HANDLE);
+    }
+
+    crate::misc::win32u::dial319::on_input_device_report(
+        id, &live_token, page, ca_usage, &parsed_values,
+    );
+    if crate::misc::win32u::ptp298::on_input_device_report(
+        id,
+        &live_token,
+        page,
+        ca_usage,
+        &parsed_values,
+    ) && live_token.upgrade().is_some()
+    {
+        super::deliver_synthetic_hid_raw(id, page, ca_usage, &payload);
+    }
     TRUE
 }
 
@@ -220,16 +269,23 @@ pub(crate) unsafe fn inject_device_input(
 /// `initialize_input_device_injection`. Called by `DestroySyntheticPointerDevice`
 /// / `NtUserRemoveInjectionDevice`.
 pub(crate) fn remove_input_device(device: usize) -> bool {
+    if super::generic309::remove_input_device(device) {
+        return true;
+    }
     if device == 0 {
         return false;
     }
     let Some(lock) = INPUT_DEVICES.get() else {
         return false;
     };
-    lock.lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .remove(&device)
-        .is_some()
+    let mut table = lock.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(removed) = table.remove(&device) else {
+        return false;
+    };
+    drop(removed);
+    crate::misc::win32u::dial319::on_input_device_removed(device);
+    crate::misc::win32u::ptp298::on_input_device_removed(device);
+    true
 }
 
 // ===========================================================================

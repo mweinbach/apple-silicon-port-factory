@@ -35,12 +35,8 @@
 //! - `HrGetLastOpenFileDirectoryW` (RVA `0x8d840`, helper `0x8cbe4`)
 //! - `HrSaveAttachToFile` (RVA `0x8d8a0`, including HTML Mark-of-the-Web comment)
 //!
-//! # Reassessed & withheld `inetcomm.dll` Wine 12 stubs (26)
-//! - Network/RAS transports (3): `CreateIMAPTransport2` (`0x28160`, aliases
-//!   `CreateIMAPTransport`), `CreateNNTPTransport` (`0x281b0`),
-//!   `CreateRASTransport` (`0x28250`) — no live IMAP/NNTP/RAS transport backend
-//!   (matching existing `CreateSMTPTransport`/`CreatePOP3Transport`/
-//!   `CreateIMAPTransport` `E_NOTIMPL` stubs).
+//! # Related `inetcomm.dll` providers and limits
+//! - `transports326` provides disconnected IMAP, NNTP and RAS objects.
 //! - S/MIME ESS RFC 2634 ASN.1 codecs (14): `EssContentHint{Decode,Encode}Ex`,
 //!   `EssKeyExchPreference{Decode,Encode}Ex`, `EssMLHistory{Decode,Encode}Ex`,
 //!   `EssReceipt{Decode,Encode}Ex`, `EssReceiptRequest{Decode,Encode}Ex`,
@@ -48,11 +44,8 @@
 //!   (`0x8fb40..0x910e0`) — depend on `msasn1.dll` runtime table dispatch
 //!   (`0x180096910`), outside this pass's MIME S/MIME capability & file
 //!   metadata scope.
-//! - Interactive UI / shell execution attachment helpers (4):
-//!   `HrAthGetFileName` (`0x8cc60`) and `HrAthGetFileNameW` (`0x8cd90`) load
-//!   `comdlg32` `GetOpenFileNameA/W` / `GetSaveFileNameA/W` modal pickers;
-//!   `HrSaveAttachmentAs` (`0x8daa0`) opens a modal Save-As dialog;
-//!   `HrDoAttachmentVerb` (`0x8d230`) calls `ShellExecuteExW` / `HrSaveAttachmentAs`.
+//! - `mime115` provides the attachment picker. `attachments307` handles
+//!   `HrSaveAttachmentAs` and the Save As branch of `HrDoAttachmentVerb`.
 //! - Trident / MSHTML / Attachment Manager `MimeEdit*` helpers (5):
 //!   `MimeEditCreateMimeDocument` (`0x623d0`, QIs `IHTMLDocument2`),
 //!   `MimeEditDocumentFromStream` (`0x624f0`, creates MSHTML document),
@@ -274,15 +267,15 @@ static LAST_OPEN_DIR: OnceLock<Mutex<Vec<u16>>> = OnceLock::new();
 /// `HrFreeAttachData` (`0x8d570`), and cleanup helper `0x8cacc`.
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct AttachData {
+pub(super) struct AttachData {
     sz_temp_file: [u16; MAX_PATH_WCHARS], // +0x000
     sz_display: [u16; MAX_PATH_WCHARS],   // +0x208
-    sz_file_name: [u16; MAX_PATH_WCHARS], // +0x410
+    pub(super) sz_file_name: [u16; MAX_PATH_WCHARS], // +0x410
     h_icon: usize,                        // +0x618
     h_process: HANDLE,                    // +0x620
     pstm: LPVOID,                         // +0x628
-    h_attach: HBODY,                      // +0x630
-    f_safe: BOOL,                         // +0x638
+    pub(super) h_attach: HBODY,           // +0x630
+    pub(super) f_safe: BOOL,              // +0x638
     _pad: u32,                            // +0x63c
 }
 const _: () = assert!(size_of::<AttachData>() == 0x640);

@@ -67,22 +67,10 @@
 //!   unresolved `win32u.dll` `-syscall` rows.
 //!
 //! # Audited cursor/desktop getters intentionally left unresolved
-//! - **Desktop-heap offset/pointer syscalls (no mapped Win32k desktop heap in
-//!   guest `TEB->Win32ClientInfo`):**
-//!   - `NtUserGetSysMenuOffset` (`win32kfull.sys` `0x2a0290`): `(HWND) -> usize`,
-//!     returns `tagMENU+0x30` desktop-heap offset (`0` if invalid or no `WS_SYSMENU`).
-//!   - `NtUserDWP_GetEnabledPopupOffset` (`win32kfull.sys` `0x20c240`):
-//!     `(HWND) -> usize`, returns `tagWND+0x30` desktop-heap offset of enabled
-//!     owned popup.
-//!   - `NtUserMapDesktopObject` (`win32kfull.sys` `0x1ef700`): `(HANDLE) -> *mut c_void`,
-//!     returns `pdeskView->ulClientDelta + phe->phead`.
-//!   - `NtUserGetWOWClass` (`win32kfull.sys` `0x2a0650`): returns `PCLS` desktop-heap
-//!     pointer.
 //! - **DWM / CSRSS privilege-gated or retired in Win11 26100 (would be
 //!   failure-only in a normal guest process):**
-//!   - `NtUserGetDesktopID` (`0x0ba4c0`), `NtUserGetDwmCursorShape` (`0x29f5e0`),
-//!     `NtUserEnableSoftwareCursorForScreenCapture` (`0x25e580`),
-//!     `NtUserCheckProcessSession` (`win32kbase.sys` `0x011590`): require
+//!   - `NtUserGetDwmCursorShape` (`0x29f5e0`) and
+//!     `NtUserEnableSoftwareCursorForScreenCapture` (`0x25e580`): require
 //!     `IsProcessDwm` (`ERROR_ACCESS_DENIED`).
 //!   - `NtUserLoadCursorsAndIcons` (`0x2608d0`), `NtUserGetDeviceChangeInfo`
 //!     (`0x29f4a0`): require `PsGetCurrentProcess() == CsrssProcess`.

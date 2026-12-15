@@ -22,12 +22,14 @@
 //! (Copyright 2017 Alistair Leslie-Hughes), LGPL-2.1-or-later.
 
 pub(super) mod async_work;
+pub(super) mod platform533;
 mod work94;
 mod host115;
 pub use host115::*;
 // @exports MFBeginGetHostByName MFEndGetHostByName MFCreateSocket MFCreateSocketListener MFCreateUdpSockets
 pub use work94::*;
 // @exports MFCreateSystemUnderlyingClock MFGetPrivateWorkqueues MFGetIoPortHandle MFJoinIoPort
+// @exports MFGetPlatform
 // @exports MFIsQueueThread MFBlockThread MFUnblockThread
 pub use async_work::{MFIsQueueThread, MFBlockThread, MFUnblockThread};
 pub(crate) mod attributes;
@@ -221,7 +223,7 @@ pub const IID_IMFPresentationDescriptor: Guid = guid("03cb2711-24d7-4db6-a17f-f3
 pub const IID_IMFActivate: Guid = guid("7fee9e9a-4a89-47a6-899c-b6a53a70fb67");
 pub const IID_IMFGetService: Guid = guid("fa993888-4383-415a-a930-dd472a8cf6f7");
 pub const MR_BUFFER_SERVICE: Guid = guid("a562248c-9ac6-4ffc-9fba-3af8f8ad1a4d");
-pub const IID_IMFShutdown: Guid = guid("97ec2ea4-0dc0-433c-8f1f-b08d4717bc33");
+pub const IID_IMFShutdown: Guid = guid("97ec2ea4-0e42-4937-97ac-9d6d328824e1");
 pub const IID_IMFCollection: Guid = guid("5bc8a76b-869a-46a3-9b03-fa218a66aebe");
 
 // ============================================================================

@@ -173,6 +173,9 @@ pub use offline200::GetStringTableEntry;
 mod nls238;
 // @exports GetUserInfo GetUserInfoWord
 pub use nls238::{GetUserInfo, GetUserInfoWord};
+mod locale387;
+// @exports GetFallbackDisplayName GetLocaleInfoHelper
+pub use locale387::{GetFallbackDisplayName, GetLocaleInfoHelper};
 // @exports GetStringTableEntry
 
 mod bem163;
@@ -248,6 +251,11 @@ pub use crate::kernel32::string::internal::{
 };
 
 mod internal;
+// @exports GetNamedLocaleHashNode
+pub use crate::kernel32::string::internal::named511::GetNamedLocaleHashNode;
+mod calendar507;
+// @exports GetCalendar GetEraNameCountedString GetPtrCalData GetPtrCalDataArray
+pub use calendar507::{GetCalendar, GetEraNameCountedString, GetPtrCalData, GetPtrCalDataArray};
 // @exports GetCPFileNameFromRegistry NlsGetCacheUpdateCount
 pub use crate::kernel32::nls_more::kernelbase::{GetCPFileNameFromRegistry, NlsGetCacheUpdateCount};
 // @exports KernelBaseGetGlobalData GetIntegratedDisplaySize

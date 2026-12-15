@@ -495,7 +495,7 @@ impl ImmediateExec {
         }
         self.rejected = true;
         if let Some(device) = self.device.upgrade() {
-            *device.removed_reason.lock().unwrap() = reason;
+            device.mark_removed(reason);
         }
         log::error!(target: "d3d", "D3D11 rejected recording: {error}");
     }

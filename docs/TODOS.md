@@ -233,9 +233,9 @@ Related docs: [What's Next](WHATS_NEXT.md) Â· [What's Needed](WHATS_NEEDED.md) Â
       CPU WineD3D compute entry points have [documented limits](WINE_BINDINGS.md#newly-routed-operations).
       The 15 Wine-only names stay behind `wine-extensions`.
 - [x] **Review all 4,554 original Wine exceptions.** [The new providers](WINE_BINDINGS.md#replacing-exception-paths)
-      cover 3,098 keys. Check the compiled exception set against the catalog and run the
+      cover 3,589 keys. Check the compiled exception set against the catalog and run the
       Win64 exception sweep when the declaration table changes.
-- [ ] **Replace verified Wine exception paths by API family.** 1,248 named and 208 anonymous
+- [ ] **Replace verified Wine exception paths by API family.** 865 named and 100 anonymous
       entries still raise noncontinuable `EXCEPTION_WINE_STUB`. Use `wine_gaps --include-stubs`
       and the [implementation notes](stub-backlog.d/wine12.md). Require corroborated ABI,
       backing behavior and guest tests before redirecting an entry.

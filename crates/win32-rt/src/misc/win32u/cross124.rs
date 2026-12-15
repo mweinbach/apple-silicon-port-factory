@@ -42,7 +42,7 @@
 //!   - `26100` (`sha256:e3d7c79a...`): ord 57, RVA `0x3a30`, syscall `0x113e`.
 //!   - `17763` (`sha256:179289ab...`): ord 44, RVA `0x1810`, syscall `0x1040`.
 //!
-//! # Intentionally left unresolved (no genuine positive path in current runtime)
+//! # Related channel operations implemented in `batch132`
 //! - `NtDCompositionAddCrossDeviceVisualChild` (`win32u.dll` 26100 ord 14 RVA
 //!   `0x3510`/syscall `0x1115`, 17763 ord 10 RVA `0x13d0`/syscall `0x101e`;
 //!   `win32kbase.sys` 26100 RVA `0x93970` ->
@@ -63,18 +63,10 @@
 //!     `STATUS_ACCESS_DENIED`, non-visual such as `CSharedSectionMarshaler` ->
 //!     `STATUS_INVALID_PARAMETER`) plus matching per-channel `CConnection*`
 //!     (`0x28(ch)` equality at `0x93586`, `0x9359a`, `0x93b20`).
-//!   - Exhaustive call-graph inspection of `??0CVisualMarshaler` (`0x92810`,
-//!     `0x9286c`) in `win32kbase.sys` 26100.863 proves that user mode can only
-//!     populate `CVisualMarshaler` entries in a `CApplicationChannel` resource
-//!     table via `NtDCompositionProcessChannelBatchBuffer` (`0x5f320` ->
-//!     `ProcessCommandBufferIterator` `0x5f560`), which is currently unimplemented
-//!     (`wine_unavailable::raise`) and out of scope here. Meanwhile `dcomp.dll`'s
-//!     in-process `DCompDeviceObj`/`VisualInner` graph does not allocate or expose
-//!     `win32u` channel resource IDs.
-//!   - Implementing either syscall honestly without `NtDCompositionProcessChannelBatchBuffer`
-//!     would be 100% failure-only for every reachable guest input, while
-//!     auto-creating visuals for arbitrary integers would fabricate nonexistent
-//!     channel resources. Both are therefore left unresolved.
+//!   - `NtDCompositionProcessChannelBatchBuffer` (`0x5f320` ->
+//!     `ProcessCommandBufferIterator` `0x5f560`) populates the channel's
+//!     visual entries. The separate `dcomp.dll` graph does not expose
+//!     `win32u` resource IDs.
 //!
 //! # Documented limits
 //! - Process-local guest `CSynchronizationManager` table only; there is no

@@ -70,6 +70,12 @@ fn store() -> &'static Mutex<Store> {
     STORE.get_or_init(Default::default)
 }
 
+// Reserved, not-yet-installed images are not counted by GetGuiResources.
+pub(super) fn without_reserved_images(action: impl FnOnce() -> bool) -> bool {
+    let Ok(table) = store().try_lock() else { return false };
+    table.entries.is_empty() && action()
+}
+
 pub(super) fn reserve(is_icon: bool) -> usize {
     let handle = cursor::reserve_image();
     crate::thread::defer_lock(store())

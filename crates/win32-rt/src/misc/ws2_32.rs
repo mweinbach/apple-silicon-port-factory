@@ -362,6 +362,36 @@ pub(super) fn snapshot_guest_sockets() -> Result<Vec<(OwnedFd, i32, i32, i32)>, 
     Ok(snapshot)
 }
 
+fn release_shared_igmp_if_dead(
+    shared: &Arc<socket_state::Shared>,
+    sockets: &HashMap<usize, SocketMeta>,
+    pending: &HashMap<u32, (OwnedFd, SocketMeta)>,
+) {
+    if !shared.has_igmp_memberships() {
+        return;
+    }
+    let still_live = sockets.values().any(|m| Arc::ptr_eq(&m.shared, shared))
+        || pending.values().any(|(_, m)| Arc::ptr_eq(&m.shared, shared));
+    if !still_live {
+        shared.release_igmp_memberships();
+    }
+}
+
+/// tcpip.sys 3790.5440: IGMPInitNTE (7a730) adds all-hosts to each
+/// active address. IPSetMulticastAddr (62070) leaves LoopNTE alone even
+/// for a successful socket join. Never enumerate other processes' sockets.
+pub(super) fn guest_igmp_groups(target: [u8; 4]) -> Vec<[u8; 4]> {
+    if target[0] == 127 || target == [0; 4] {
+        return vec![[224, 0, 0, 1]];
+    }
+    let sockets = SOCKETS.lock().unwrap();
+    let pending = DUP_SOCKETS.lock().unwrap();
+    let groups = socket_state::collect_igmp_groups(target);
+    drop(pending);
+    drop(sockets);
+    groups
+}
+
 fn ntstatus_to_wsa(status: usize) -> u32 {
     match status as u32 {
         0 | 0x4000_0010 => 0, // STATUS_SUCCESS | STATUS_RECEIVE_EXPEDITED
@@ -695,11 +725,17 @@ pub unsafe extern "win64" fn WSACleanup() -> i32 {
     if prev == 1 {
         // No resolver may write a guest buffer after the final cleanup.
         ASYNC_TASKS.lock().unwrap().clear();
-        let detached = {
+        let (detached, pending) = {
             let mut sockets = SOCKETS.lock().unwrap();
-            DUP_SOCKETS.lock().unwrap().clear();
-            std::mem::take(&mut *sockets)
+            let mut pending_guard = DUP_SOCKETS.lock().unwrap();
+            let pending = std::mem::take(&mut *pending_guard);
+            let detached = std::mem::take(&mut *sockets);
+            for meta in detached.values().chain(pending.values().map(|(_, m)| m)) {
+                meta.shared.release_igmp_memberships();
+            }
+            (detached, pending)
         };
+        drop(pending);
         release_cleanup_sockets(detached);
         addrinfo::cleanup();
         blocking::cleanup();
@@ -1942,8 +1978,14 @@ pub unsafe extern "win64" fn WSADuplicateSocketA(s: usize, pid: u32, info: *mut 
 }
 
 pub unsafe extern "win64" fn closesocket(s: usize) -> i32 {
-    let Some(meta) = SOCKETS.lock().unwrap().remove(&s) else {
-        return err(WSAENOTSOCK, SOCKET_ERROR);
+    let meta = {
+        let mut sockets = SOCKETS.lock().unwrap();
+        let Some(meta) = sockets.remove(&s) else {
+            return err(WSAENOTSOCK, SOCKET_ERROR);
+        };
+        let pending = DUP_SOCKETS.lock().unwrap();
+        release_shared_igmp_if_dead(&meta.shared, &sockets, &pending);
+        meta
     };
     async_io_cancel_socket_and_sync(s);
     release_socket(s, meta).map_or_else(|code| err(code, SOCKET_ERROR), |_| 0)
@@ -1964,6 +2006,11 @@ unsafe fn release_cleanup_sockets(detached: HashMap<usize, SocketMeta>) {
 }
 
 unsafe fn release_socket(s: usize, meta: SocketMeta) -> Result<(), u32> {
+    if meta.shared.has_igmp_memberships() {
+        let sockets = SOCKETS.lock().unwrap();
+        let pending = DUP_SOCKETS.lock().unwrap();
+        release_shared_igmp_if_dead(&meta.shared, &sockets, &pending);
+    }
     clear_socket_ov_result_flags(s);
     event_select_remove_and_sync(s, &meta);
     unregister_external_io_handle(s as HANDLE);
@@ -5832,7 +5879,8 @@ pub unsafe extern "win64" fn WSAJoinLeaf(
     _lp_gqos: *mut c_void,
     dw_flags: u32,
 ) -> usize {
-    let Some(meta) = lookup_meta(s) else {
+    let mut sockets = SOCKETS.lock().unwrap();
+    let Some(meta) = sockets.get_mut(&s) else {
         return err(WSAENOTSOCK, INVALID_SOCKET);
     };
     if name.is_null() {
@@ -5850,7 +5898,9 @@ pub unsafe extern "win64" fn WSAJoinLeaf(
 
     match storage.ss_family as i32 {
         libc::AF_INET => {
-            let sin = &*(&storage as *const libc::sockaddr_storage as *const libc::sockaddr_in);
+            let sin = std::ptr::from_ref(&storage)
+                .cast::<libc::sockaddr_in>()
+                .read_unaligned();
             if join_recv {
                 let mut iface_addr = libc::in_addr { s_addr: 0 };
                 let mut local_sa: libc::sockaddr_storage = std::mem::zeroed();
@@ -5862,7 +5912,9 @@ pub unsafe extern "win64" fn WSAJoinLeaf(
                 ) == 0
                     && local_sa.ss_family as i32 == libc::AF_INET
                 {
-                    let lsin = &*(&local_sa as *const _ as *const libc::sockaddr_in);
+                    let lsin = std::ptr::from_ref(&local_sa)
+                        .cast::<libc::sockaddr_in>()
+                        .read_unaligned();
                     iface_addr = lsin.sin_addr;
                 }
                 let mreq = libc::ip_mreq {
@@ -5879,19 +5931,20 @@ pub unsafe extern "win64" fn WSAJoinLeaf(
                 {
                     return err(last_errno_wsa(), INVALID_SOCKET);
                 }
+                meta.shared.record_igmp_add(mreq);
             }
             if join_send && sin.sin_port != 0 {
                 // Keep the native UDP socket unconnected on Darwin so bidirectional (`JL_BOTH`)
                 // sockets still receive multicast datagrams from unicast source addresses; store
                 // the group destination on `SocketMeta` for default `send` / `WSASend` calls.
-                if let Some(m) = SOCKETS.lock().unwrap().get_mut(&s) {
-                    m.mcast_dest = Some((storage, plen));
-                }
+                meta.mcast_dest = Some((storage, plen));
             }
             s
         }
         libc::AF_INET6 => {
-            let sin6 = &*(&storage as *const libc::sockaddr_storage as *const libc::sockaddr_in6);
+            let sin6 = std::ptr::from_ref(&storage)
+                .cast::<libc::sockaddr_in6>()
+                .read_unaligned();
             if join_recv {
                 let mreq6 = libc::ipv6_mreq {
                     ipv6mr_multiaddr: sin6.sin6_addr,
@@ -5909,9 +5962,7 @@ pub unsafe extern "win64" fn WSAJoinLeaf(
                 }
             }
             if join_send && sin6.sin6_port != 0 {
-                if let Some(m) = SOCKETS.lock().unwrap().get_mut(&s) {
-                    m.mcast_dest = Some((storage, plen));
-                }
+                meta.mcast_dest = Some((storage, plen));
             }
             s
         }
@@ -7188,10 +7239,12 @@ unsafe fn bind_accepted_fd(listener: usize, s_accept: usize, accepted_fd: i32) -
         let _ = libc::close(accepted_fd);
     }
     set_fd_nonblocking(target_fd);
-    m.shared = Arc::new(shared);
+    let old = std::mem::replace(&mut m.shared, Arc::new(shared));
     m.bound = true;
     m.connecting = false;
     m.set_connected(true);
+    let pending = DUP_SOCKETS.lock().unwrap();
+    release_shared_igmp_if_dead(&old, &socks, &pending);
     Ok(target_fd)
 }
 
@@ -7249,7 +7302,11 @@ unsafe fn reuse_socket_fd(s: usize) -> Result<(), u32> {
     let Some(m) = socks.get_mut(&s) else {
         return Err(WSAENOTSOCK);
     };
-    reuse_endpoint(m)
+    let old = m.shared.clone();
+    reuse_endpoint(m)?;
+    let pending = DUP_SOCKETS.lock().unwrap();
+    release_shared_igmp_if_dead(&old, &socks, &pending);
+    Ok(())
 }
 
 unsafe fn reuse_endpoint(m: &mut SocketMeta) -> Result<(), u32> {
@@ -8962,6 +9019,230 @@ mod tests {
             assert_eq!(WSACloseEvent(cli_ev), TRUE);
             assert_eq!(WSACloseEvent(acc_ev), TRUE);
             assert_eq!(WSACloseEvent(srv_ev), TRUE);
+        }
+    }
+
+    static IGMP_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn igmp_mreq(iface: [u8; 4], group: [u8; 4]) -> libc::ip_mreq {
+        libc::ip_mreq {
+            imr_interface: libc::in_addr {
+                s_addr: u32::from_ne_bytes(iface),
+            },
+            imr_multiaddr: libc::in_addr {
+                s_addr: u32::from_ne_bytes(group),
+            },
+        }
+    }
+
+    #[test]
+    fn igmp_snapshot_follows_duplicate_lifetime_and_bucket_order() {
+        let _guard = IGMP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let s = socket(AF_INET as i32, libc::SOCK_DGRAM, libc::IPPROTO_UDP);
+            assert_ne!(s, INVALID_SOCKET);
+            let shared = lookup_meta(s).unwrap().shared;
+            let addr = [192, 0, 2, 45];
+            let req = |n| igmp_mreq(addr, [239, 8, 9, n]);
+            // Exercise the post-join bookkeeping without sending any IGMP traffic.
+            for n in [2, 34, 32, 2] {
+                shared.record_igmp_add(req(n));
+            }
+            let all = [224, 0, 0, 1];
+            assert_eq!(guest_igmp_groups(addr), [[239, 8, 9, 32], all, [239, 8, 9, 34], [239, 8, 9, 2]]);
+            let mut info = [0u8; 628];
+            assert_eq!(WSADuplicateSocketW(s, std::process::id(), info.as_mut_ptr()), 0);
+            assert_eq!(closesocket(s), 0);
+            assert_eq!(guest_igmp_groups(addr).len(), 4);
+            let other = WSASocketW(-1, -1, -1, info.as_ptr().cast(), 0, 0);
+            assert_ne!(other, INVALID_SOCKET);
+            lookup_meta(other).unwrap().shared.record_igmp_drop(req(34));
+            assert_eq!(guest_igmp_groups(addr), [[239, 8, 9, 32], all, [239, 8, 9, 2]]);
+            assert_eq!(closesocket(other), 0);
+            assert_eq!(guest_igmp_groups(addr), [all]);
+        }
+    }
+
+    #[test]
+    fn igmp_first_join_order_persists_through_earliest_owner_closure() {
+        let _guard = IGMP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let addr = [192, 0, 2, 46];
+            let all = [224, 0, 0, 1];
+            let g1 = [239, 8, 9, 2];
+            let g2 = [239, 8, 9, 34]; // same bucket (2) as g1
+            let s1 = socket(AF_INET as i32, libc::SOCK_DGRAM, libc::IPPROTO_UDP);
+            let s2 = socket(AF_INET as i32, libc::SOCK_DGRAM, libc::IPPROTO_UDP);
+            let s3 = socket(AF_INET as i32, libc::SOCK_DGRAM, libc::IPPROTO_UDP);
+            assert_ne!(s1, INVALID_SOCKET);
+            assert_ne!(s2, INVALID_SOCKET);
+            assert_ne!(s3, INVALID_SOCKET);
+
+            lookup_meta(s1).unwrap().shared.record_igmp_add(igmp_mreq(addr, g1));
+            lookup_meta(s2).unwrap().shared.record_igmp_add(igmp_mreq(addr, g2));
+            lookup_meta(s2).unwrap().shared.record_igmp_add(igmp_mreq(addr, g1));
+            assert_eq!(guest_igmp_groups(addr), [all, g2, g1]);
+
+            // Closing the earliest owner must keep g1 behind g2 in bucket 2.
+            assert_eq!(closesocket(s1), 0);
+            assert_eq!(guest_igmp_groups(addr), [all, g2, g1]);
+
+            // Handing off to a third owner and dropping from the second still preserves order.
+            lookup_meta(s3).unwrap().shared.record_igmp_add(igmp_mreq(addr, g1));
+            lookup_meta(s2).unwrap().shared.record_igmp_drop(igmp_mreq(addr, g1));
+            assert_eq!(guest_igmp_groups(addr), [all, g2, g1]);
+
+            // Once the last owner closes, a fresh join inserts g1 at the bucket head.
+            assert_eq!(closesocket(s3), 0);
+            assert_eq!(guest_igmp_groups(addr), [all, g2]);
+            lookup_meta(s2).unwrap().shared.record_igmp_add(igmp_mreq(addr, g1));
+            assert_eq!(guest_igmp_groups(addr), [all, g1, g2]);
+
+            assert_eq!(closesocket(s2), 0);
+            assert_eq!(guest_igmp_groups(addr), [all]);
+        }
+    }
+
+    #[test]
+    fn igmp_wildcard_joins_and_drops_preserve_order_and_exact_priority() {
+        let _guard = IGMP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let any = [0, 0, 0, 0];
+            let addr_a = [192, 0, 2, 47];
+            let addr_b = [192, 0, 2, 48];
+            let lo = [127, 0, 0, 1];
+            let all = [224, 0, 0, 1];
+            let g1 = [239, 8, 9, 2];
+            let g2 = [239, 8, 9, 34]; // same bucket (2) as g1
+
+            let s1 = socket(AF_INET as i32, libc::SOCK_DGRAM, libc::IPPROTO_UDP);
+            let s2 = socket(AF_INET as i32, libc::SOCK_DGRAM, libc::IPPROTO_UDP);
+            let s3 = socket(AF_INET as i32, libc::SOCK_DGRAM, libc::IPPROTO_UDP);
+            assert_ne!(s1, INVALID_SOCKET);
+            assert_ne!(s2, INVALID_SOCKET);
+            assert_ne!(s3, INVALID_SOCKET);
+
+            // Exact wildcard drop must remove (0.0.0.0, g1) before an earlier specific (addr_a, g1).
+            lookup_meta(s1).unwrap().shared.record_igmp_add(igmp_mreq(addr_a, g1));
+            lookup_meta(s1).unwrap().shared.record_igmp_add(igmp_mreq(any, g1));
+            assert_eq!(guest_igmp_groups(addr_a), [all, g1]);
+            assert_eq!(guest_igmp_groups(addr_b), [all, g1]);
+            assert_eq!(guest_igmp_groups(lo), [all]);
+
+            lookup_meta(s1).unwrap().shared.record_igmp_drop(igmp_mreq(any, g1));
+            assert_eq!(guest_igmp_groups(addr_b), [all]);
+            assert_eq!(guest_igmp_groups(addr_a), [all, g1]);
+
+            // A second wildcard drop removes the remaining specific membership on s1,
+            // while keeping g1's first-join order alive through another owner.
+            lookup_meta(s2).unwrap().shared.record_igmp_add(igmp_mreq(addr_a, g2));
+            lookup_meta(s2).unwrap().shared.record_igmp_add(igmp_mreq(addr_a, g1));
+            lookup_meta(s1).unwrap().shared.record_igmp_drop(igmp_mreq(any, g1));
+            assert_eq!(guest_igmp_groups(addr_a), [all, g2, g1]);
+
+            // Specific-to-wildcard handoff keeps addr_a's earlier order without leaking it to addr_b.
+            lookup_meta(s3).unwrap().shared.record_igmp_add(igmp_mreq(addr_b, g2));
+            lookup_meta(s3).unwrap().shared.record_igmp_add(igmp_mreq(any, g1));
+            lookup_meta(s2).unwrap().shared.record_igmp_drop(igmp_mreq(addr_a, g1));
+            assert_eq!(guest_igmp_groups(addr_a), [all, g2, g1]);
+            assert_eq!(guest_igmp_groups(addr_b), [all, g1, g2]);
+
+            // Dropping the wildcard via a specific-interface drop removes the wildcard
+            // and evicts zero-count specific records, resetting addr_a's lifetime.
+            lookup_meta(s3).unwrap().shared.record_igmp_drop(igmp_mreq(addr_b, g1));
+            assert_eq!(guest_igmp_groups(addr_a), [all, g2]);
+            assert_eq!(guest_igmp_groups(addr_b), [all, g2]);
+            lookup_meta(s2).unwrap().shared.record_igmp_add(igmp_mreq(addr_a, g1));
+            assert_eq!(guest_igmp_groups(addr_a), [all, g1, g2]);
+
+            // Wildcard-to-specific handoff inherits the wildcard's earlier first-join order.
+            let g3 = [239, 8, 9, 66]; // same bucket (2) as g1 and g2
+            lookup_meta(s1).unwrap().shared.record_igmp_add(igmp_mreq(any, g1));
+            lookup_meta(s2).unwrap().shared.record_igmp_drop(igmp_mreq(addr_a, g1));
+            lookup_meta(s3).unwrap().shared.record_igmp_add(igmp_mreq(addr_b, g3));
+            lookup_meta(s3).unwrap().shared.record_igmp_add(igmp_mreq(addr_b, g1));
+            assert_eq!(closesocket(s1), 0);
+            assert_eq!(guest_igmp_groups(addr_b), [all, g3, g1, g2]);
+            assert_eq!(guest_igmp_groups(addr_a), [all, g2]);
+
+            assert_eq!(closesocket(s2), 0);
+            assert_eq!(closesocket(s3), 0);
+            assert_eq!(guest_igmp_groups(addr_a), [all]);
+            assert_eq!(guest_igmp_groups(addr_b), [all]);
+        }
+    }
+
+    #[test]
+    fn igmp_duplicate_handles_interface_lifetimes_and_loopback_stay_isolated() {
+        let _guard = IGMP_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let addr_a = [192, 0, 2, 49];
+            let addr_b = [192, 0, 2, 50];
+            let lo = [127, 0, 0, 1];
+            let all = [224, 0, 0, 1];
+            let g1 = [239, 8, 9, 2];
+            let g2 = [239, 8, 9, 34]; // same bucket (2) as g1
+            let b1 = [239, 8, 9, 33]; // same bucket (1) as all-hosts
+
+            let s1 = socket(AF_INET as i32, libc::SOCK_DGRAM, libc::IPPROTO_UDP);
+            let s2 = socket(AF_INET as i32, libc::SOCK_DGRAM, libc::IPPROTO_UDP);
+            assert_ne!(s1, INVALID_SOCKET);
+            assert_ne!(s2, INVALID_SOCKET);
+
+            // Open a live duplicate alias of s1 and verify repeat joins do not double-count.
+            let mut info1 = [0u8; 628];
+            assert_eq!(WSADuplicateSocketW(s1, std::process::id(), info1.as_mut_ptr()), 0);
+            let s1_dup = WSASocketW(-1, -1, -1, info1.as_ptr().cast(), 0, 0);
+            assert_ne!(s1_dup, INVALID_SOCKET);
+
+            lookup_meta(s1).unwrap().shared.record_igmp_add(igmp_mreq(addr_a, g1));
+            lookup_meta(s1_dup).unwrap().shared.record_igmp_add(igmp_mreq(addr_a, g1));
+            lookup_meta(s1).unwrap().shared.record_igmp_add(igmp_mreq(lo, g1));
+            lookup_meta(s2).unwrap().shared.record_igmp_add(igmp_mreq(addr_a, g2));
+
+            // Loopback always reports all-hosts only even after a loopback join.
+            assert_eq!(guest_igmp_groups(lo), [all]);
+            assert_eq!(guest_igmp_groups(addr_a), [all, g2, g1]);
+
+            // Closing s1 while s1_dup is open preserves g1 and its first-join position.
+            assert_eq!(closesocket(s1), 0);
+            assert_eq!(guest_igmp_groups(addr_a), [all, g2, g1]);
+
+            // Interface lifetimes are independent: g1 on addr_b is newer than g2 on addr_b.
+            lookup_meta(s2).unwrap().shared.record_igmp_add(igmp_mreq(addr_b, g2));
+            lookup_meta(s2).unwrap().shared.record_igmp_add(igmp_mreq(addr_b, g1));
+            assert_eq!(guest_igmp_groups(addr_b), [all, g1, g2]);
+
+            // Pending WSADuplicateSocket reservation keeps g1 alive on addr_a across s1_dup close.
+            let mut info2 = [0u8; 628];
+            assert_eq!(WSADuplicateSocketW(s1_dup, std::process::id(), info2.as_mut_ptr()), 0);
+            assert_eq!(closesocket(s1_dup), 0);
+            assert_eq!(guest_igmp_groups(addr_a), [all, g2, g1]);
+
+            // Redeeming and dropping once removes g1 on addr_a (proving no double-count),
+            // without disturbing addr_b.
+            let s1_dup2 = WSASocketW(-1, -1, -1, info2.as_ptr().cast(), 0, 0);
+            assert_ne!(s1_dup2, INVALID_SOCKET);
+            lookup_meta(s1_dup2).unwrap().shared.record_igmp_drop(igmp_mreq(addr_a, g1));
+            assert_eq!(guest_igmp_groups(addr_a), [all, g2]);
+            assert_eq!(guest_igmp_groups(addr_b), [all, g1, g2]);
+
+            // Re-joining g1 on addr_a starts a new lifetime on addr_a despite addr_b staying joined.
+            lookup_meta(s1_dup2).unwrap().shared.record_igmp_add(igmp_mreq(addr_a, g1));
+            assert_eq!(guest_igmp_groups(addr_a), [all, g1, g2]);
+
+            // Explicit join/drop of 224.0.0.1 leaves all-hosts pinned at the tail of bucket 1.
+            lookup_meta(s1_dup2).unwrap().shared.record_igmp_add(igmp_mreq(addr_a, b1));
+            lookup_meta(s1_dup2).unwrap().shared.record_igmp_add(igmp_mreq(addr_a, all));
+            assert_eq!(guest_igmp_groups(addr_a), [b1, all, g1, g2]);
+            lookup_meta(s1_dup2).unwrap().shared.record_igmp_drop(igmp_mreq(addr_a, all));
+            assert_eq!(guest_igmp_groups(addr_a), [b1, all, g1, g2]);
+
+            assert_eq!(closesocket(s1_dup2), 0);
+            assert_eq!(closesocket(s2), 0);
+            assert_eq!(guest_igmp_groups(addr_a), [all]);
+            assert_eq!(guest_igmp_groups(addr_b), [all]);
+            assert_eq!(guest_igmp_groups(lo), [all]);
         }
     }
 

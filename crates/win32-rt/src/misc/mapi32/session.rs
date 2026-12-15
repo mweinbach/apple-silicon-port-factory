@@ -82,7 +82,7 @@ impl Drop for SessionInner {
 
 type This = *mut ComObj<SessionInner>;
 
-fn make_local_entry_id(kind: u32, session_id: LHANDLE) -> [u8; 28] {
+pub(super) fn make_local_entry_id(kind: u32, session_id: LHANDLE) -> [u8; 28] {
     let mut out = [0u8; 28];
     // 4-byte flags (0), 16-byte MAPIUID, 4-byte kind, 4-byte session tag.
     out[4..20].copy_from_slice(&LOCAL_SESSION_MUID);

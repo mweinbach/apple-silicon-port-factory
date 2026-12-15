@@ -9,6 +9,7 @@
 
 use super::*;
 
+mod help291;
 mod timeout;
 pub use timeout::{MessageBoxTimeoutA, MessageBoxTimeoutW};
 
@@ -25,9 +26,14 @@ struct Request {
     caption: Option<String>,
     style: u32,
     language: u16,
+    context_help_id: usize,
+    help_callback: usize,
 }
 
 unsafe fn label(instance: usize, raw: usize, ansi: bool) -> Result<Option<String>, u32> {
+    if raw == 0 {
+        return Ok(None);
+    }
     if raw <= u16::MAX as usize {
         if instance == 0 && crate::try_loader().is_none() {
             return Ok(None);
@@ -66,14 +72,33 @@ impl Request {
         language: u16,
         ansi: bool,
     ) -> Result<Self, u32> {
+        Self::read_ex(owner, instance, text, caption, style, language, 0, 0, ansi, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn read_ex(
+        owner: usize,
+        instance: usize,
+        text: usize,
+        caption: usize,
+        style: u32,
+        language: u16,
+        context_help_id: usize,
+        help_callback: usize,
+        ansi: bool,
+        allow_help: bool,
+    ) -> Result<Self, u32> {
         if style & MB_TYPEMASK > 6 || style & 0x3000 == 0x3000 {
             return Err(e::INVALID_FLAGS);
         }
-        if style & (MB_HELP | MB_DEFAULT_DESKTOP_ONLY | MB_SERVICE_NOTIFICATION) != 0
-            || style & MB_ICONMASK == MB_USERICON
-        {
-            // The platform alert has neither a guest HELPINFO surface nor
-            // an alternate desktop or custom image resource argument.
+        let unsupported_mask = if allow_help {
+            MB_DEFAULT_DESKTOP_ONLY | MB_SERVICE_NOTIFICATION
+        } else {
+            MB_HELP | MB_DEFAULT_DESKTOP_ONLY | MB_SERVICE_NOTIFICATION
+        };
+        if style & unsupported_mask != 0 || style & MB_ICONMASK == MB_USERICON {
+            // Alternate desktops and custom icon resources are not supported;
+            // finite MessageBoxTimeout also rejects MB_HELP.
             log::warn!("MessageBoxEx: unsupported desktop, help or user-icon style {style:#x}");
             return Err(e::NOT_SUPPORTED);
         }
@@ -91,6 +116,8 @@ impl Request {
             caption,
             style,
             language,
+            context_help_id,
+            help_callback,
         })
     }
 
@@ -105,14 +132,17 @@ impl Request {
         }
         let word = |offset| raw.add(offset).cast::<usize>().read_unaligned();
         let dword = |offset| raw.add(offset).cast::<u32>().read_unaligned();
-        Self::read(
+        Self::read_ex(
             word(8),
             word(16),
             word(24),
             word(32),
             dword(40),
             dword(72) as u16,
+            word(56),
+            word(64),
             ansi,
+            true,
         )
     }
 
@@ -166,6 +196,13 @@ impl Request {
 
 unsafe fn show(request: Result<Request, u32>) -> i32 {
     match request {
+        Ok(value)
+            if value.style & MB_HELP != 0
+                || value.help_callback != 0
+                || value.context_help_id != 0 =>
+        {
+            help291::show_modal_help(value)
+        }
         Ok(value) => value.present(message_box),
         Err(err) => {
             set_error(err);
@@ -181,13 +218,16 @@ pub unsafe extern "win64" fn MessageBoxExA(
     style: u32,
     language: u16,
 ) -> i32 {
-    show(Request::read(
+    show(Request::read_ex(
         owner as usize,
         0,
         text as usize,
         caption as usize,
         style,
         language,
+        0,
+        0,
+        true,
         true,
     ))
 }
@@ -199,14 +239,17 @@ pub unsafe extern "win64" fn MessageBoxExW(
     style: u32,
     language: u16,
 ) -> i32 {
-    show(Request::read(
+    show(Request::read_ex(
         owner as usize,
         0,
         text as usize,
         caption as usize,
         style,
         language,
+        0,
+        0,
         false,
+        true,
     ))
 }
 
@@ -243,12 +286,26 @@ mod tests {
                     std::ptr::null_mut(),
                     std::ptr::null(),
                     std::ptr::null(),
-                    MB_HELP,
+                    MB_DEFAULT_DESKTOP_ONLY,
                     0
                 ),
                 0
             );
             assert_eq!(crate::teb::last_error(), e::NOT_SUPPORTED);
+            assert_eq!(
+                MessageBoxExA(
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    MB_HELP,
+                    0
+                ),
+                0
+            );
+            assert_eq!(
+                crate::teb::last_error(),
+                e::REQUIRES_INTERACTIVE_WINDOWSTATION
+            );
             assert_eq!(
                 MessageBoxExW(
                     usize::MAX as HWND,

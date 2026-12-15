@@ -308,29 +308,27 @@ local_cm!(CM_Open_DevNode_Key, CM_Open_DevNode_Key_Ex,
 // class or device co-installer or a class installer. Do not load or execute
 // DLLs named by these registry values, and do not silently skip an installer.
 pub(in super::super) fn has_installer(entry: &DevEntry) -> Result<bool, u32> {
-    fn exists(key: Result<HANDLE, u32>, name: &str) -> Result<bool, u32> {
-        let key = match key {
-            Ok(key) => OwnedKey(key),
-            Err(CR_NO_SUCH_REGISTRY_KEY | CR_NO_SUCH_VALUE) => return Ok(false),
-            Err(cr) => return Err(setup_status(cr)),
-        };
-        key.contains(name).map_err(setup_status)
-    }
-    let class = entry.class_guid();
+    Ok(has_class_installer(entry.class_guid())? || installer_value(
+        open_node(entry, KEY_QUERY_VALUE, 0, OPEN_EXISTING, CM_REGISTRY_SOFTWARE),
+        "CoInstallers32",
+    )?)
+}
+
+fn installer_value(key: Result<HANDLE, u32>, name: &str) -> Result<bool, u32> {
+    let key = match key {
+        Ok(key) => OwnedKey(key),
+        Err(CR_NO_SUCH_REGISTRY_KEY | CR_NO_SUCH_VALUE) => return Ok(false),
+        Err(cr) => return Err(setup_status(cr)),
+    };
+    key.contains(name).map_err(setup_status)
+}
+
+pub(in super::super) fn has_class_installer(class: &[u8; 16]) -> Result<bool, u32> {
     let guid = unsafe { class.as_ptr().cast::<GUID>().read_unaligned() };
-    Ok(exists(
+    Ok(installer_value(
         open(HKLM, CLASS_INSTALLERS, KEY_QUERY_VALUE, OPEN_EXISTING),
         &format_guid(&guid),
-    )? || exists(
-        open_node(
-            entry,
-            KEY_QUERY_VALUE,
-            0,
-            OPEN_EXISTING,
-            CM_REGISTRY_SOFTWARE,
-        ),
-        "CoInstallers32",
-    )? || exists(
+    )? || installer_value(
         open_class(Some(*class), KEY_QUERY_VALUE, OPEN_EXISTING, 0),
         "Installer32",
     )?)

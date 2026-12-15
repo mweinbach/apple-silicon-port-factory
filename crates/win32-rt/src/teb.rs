@@ -42,6 +42,9 @@ pub mod off {
     pub const PEB: usize = 0x60;
     pub const LAST_ERROR: usize = 0x68;
     pub const CURRENT_LOCALE: usize = 0x108;
+    pub const WIN32_DESKTOP_INFO: usize = 0x800 + 0x20;
+    pub const WIN32_DESKTOP_BASE: usize = 0x800 + 0x28;
+    pub const WIN32_CLIENT_FLAGS: usize = 0x800 + 0xe0;
     pub const LAST_STATUS: usize = 0x1250;
     pub const DEALLOCATION_STACK: usize = 0x1478;
     pub const TLS_SLOTS: usize = 0x1480;
@@ -196,6 +199,11 @@ pub unsafe fn init_thread(stack_base: usize, stack_limit: usize, tid: u32) -> *m
     set_field(teb, off::CLIENT_ID_THREAD, tid as usize);
     set_field(teb, off::PEB, peb() as usize);
     set_field(teb, off::CURRENT_LOCALE, 0x409u32);
+    // win32kbase 26100 InitClientInfo, RVA 123de: a new client inherits
+    // PROCESSINFO bit 11. Existing threads keep their own client flags.
+    if crate::user32::window::WINDOW_FILTER_DISABLED.load(Ordering::Acquire) {
+        set_field(teb, off::WIN32_CLIENT_FLAGS, 4u64);
+    }
     install(teb);
     teb
 }
@@ -455,6 +463,8 @@ pub const KUSER_SHARED_DATA: usize = 0x7FFE_0000;
 pub const KUSER_SHARED_DATA_SIZE: usize = 0x1000;
 static KUSER_MAPPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static KUSER_SHADOW: AtomicUsize = AtomicUsize::new(0);
+// Pair the native CIT reader with the periodic, split KSYSTEM_TIME write.
+static KUSER_TICK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Initialize a `KUSER_SHARED_DATA` page (either at `0x7FFE0000` directly or
 /// in a shadow page used by the ARM64 signal trap handler).
@@ -582,6 +592,38 @@ pub fn kuser_shadow_page() -> *const u8 {
     KUSER_SHADOW.load(Ordering::Acquire) as *const u8
 }
 
+/// ntoskrnl 26100.863 RtlSetConsoleSessionForegroundProcessId (0xa46d20).
+/// KUSER_SHARED_DATA is backed by a page-aligned mapping or calloc. The
+/// guest reads this naturally aligned LONGLONG directly at 0x7ffe0338.
+pub(crate) fn publish_console_foreground(pid: u32) {
+    let base = KUSER_SHADOW.load(Ordering::Acquire);
+    if base != 0 {
+        unsafe {
+            let field = (base + 0x338) as *mut u64;
+            std::sync::atomic::AtomicU64::from_ptr(field).store(pid.into(), Ordering::Release);
+        }
+    }
+}
+
+// win32kbase 26100.863 CitpLastInputUpdate (a76c8), ntoskrnl
+// RtlSetSystemGlobalData(13, &tick, 4) (4594cf). The comparison is unsigned
+// even when TickCount wraps. This is independent of GetLastInputInfo.
+fn record_rit_tick(last: &AtomicU32, tick: u32) {
+    if tick.wrapping_sub(last.load(Ordering::Relaxed)) > 1000 {
+        last.store(tick, Ordering::Release);
+    }
+}
+
+/// `page` must point to a live, writable and naturally aligned KUSER page.
+pub(crate) unsafe fn publish_rit_tick(page: *mut u8) {
+    let _guard = KUSER_TICK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let ticks = page.add(0x320).cast::<u64>().read_unaligned();
+    let multiplier = page.add(4).cast::<u32>().read_unaligned();
+    let tick = (ticks.wrapping_mul(u64::from(multiplier)) >> 24) as u32;
+    let last = AtomicU32::from_ptr(page.add(0x2e4).cast::<u32>());
+    record_rit_tick(last, tick);
+}
+
 unsafe fn write_ksystem_time(p: *mut u8, v: u64) {
     // High2Time first, then LowPart, then High1Time (Windows reader protocol).
     // Release fences prevent ARM64 store reordering so readers loading
@@ -603,6 +645,7 @@ fn update_kuser_times(k: *mut u8) {
         write_ksystem_time(k.add(0x008), interrupt);
         write_ksystem_time(k.add(0x014), system);
         std::ptr::write_volatile(k as *mut u32, ticks as u32);
+        let _guard = KUSER_TICK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         write_ksystem_time(k.add(0x320), ticks);
     }
 }
@@ -610,6 +653,15 @@ fn update_kuser_times(k: *mut u8) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rit_tick_coalesces_through_one_second_across_wrap() {
+        let last = AtomicU32::new(u32::MAX - 499);
+        record_rit_tick(&last, 500);
+        assert_eq!(last.load(Ordering::Acquire), u32::MAX - 499);
+        record_rit_tick(&last, 501);
+        assert_eq!(last.load(Ordering::Acquire), 501);
+    }
 
     /// Go/no-go experiment for the hybrid runtime: TSD slots 6/11/12 can be
     /// written via gs and read back, and the host runtime keeps working.

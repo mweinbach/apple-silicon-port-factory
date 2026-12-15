@@ -32,6 +32,10 @@ pub(crate) fn with_touchpad_wheel(trackpad: bool, send: impl FnOnce()) {
     send();
 }
 
+pub(crate) fn in_touchpad_wheel() -> bool {
+    TOUCHPAD_WHEEL.get()
+}
+
 pub unsafe extern "win64" fn GetCurrentInputMessageSource(out: *mut u32) -> BOOL {
     if out.is_null()
         || crate::kernel32::memory::inaccessible(out as usize, 8, true).is_some()
@@ -75,6 +79,9 @@ pub(super) struct QueuedInput {
     pub(super) packet: InputMsg,
     pub(super) source: [u32; 2],
     pub(super) frame: Option<Arc<crate::user32::input::touch::Frame>>,
+    /// `QMSG+0x64 & 0x40`: true iff this `WM_POINTER*` message was reassigned
+    /// to this queue by input delegation (rather than posted directly).
+    pub(super) from_delegation: bool,
     swap: bool,
     double_click: bool,
 }
@@ -84,7 +91,11 @@ impl QueuedInput {
         let code = packet.msg.message;
         let device = match code {
             wm::KEYFIRST..=wm::KEYLAST => IMDT_KEYBOARD,
-            wm::MOUSEWHEEL | wm::MOUSEHWHEEL if packet.injected.is_none() && TOUCHPAD_WHEEL.get() => {
+            wm::MOUSEWHEEL | wm::MOUSEHWHEEL
+                if packet
+                    .injected
+                    .map_or_else(|| TOUCHPAD_WHEEL.get(), |inj| inj.touchpad) =>
+            {
                 IMDT_TOUCHPAD
             }
             wm::MOUSEFIRST..=wm::MOUSELAST => IMDT_MOUSE,
@@ -113,6 +124,7 @@ impl QueuedInput {
             packet,
             source,
             frame: None,
+            from_delegation: false,
             swap: matches!(device, IMDT_MOUSE | IMDT_TOUCHPAD) && misc::swapped_buttons(),
             double_click,
         }
@@ -178,7 +190,11 @@ mod tests {
             ..Default::default()
         }, false).source;
         let mut captured = [0, 0];
-        with_touchpad_wheel(true, || captured = wheel());
+        with_touchpad_wheel(true, || {
+            assert!(in_touchpad_wheel());
+            captured = wheel();
+        });
+        assert!(!in_touchpad_wheel());
         assert_eq!(captured, [IMDT_TOUCHPAD, IMO_HARDWARE]);
         assert_eq!(wheel(), [IMDT_MOUSE, IMO_HARDWARE]);
         let _source = SourceScope::enter(captured);
@@ -244,12 +260,12 @@ mod tests {
             q.input.push_back(packet(u32::MAX - 30, 50));
             q.input.push_back(packet(30, 51));
             q.input.push_back(packet(40, 50));
-            let filter = |msg| Filter {
+            let filter = |msg| super::super::filter631::PreparedFilter::prepare(Filter {
                 hwnd,
                 min: msg,
                 max: msg,
                 kinds: QS_MOUSEBUTTON,
-            };
+            });
             assert!(scan(&mut q, &filter(wm::LBUTTONDOWN), false).is_none());
             let Some(Found::Input(raw, m)) = scan(&mut q, &filter(wm::RBUTTONDOWN), true) else {
                 panic!("logical mouse message missing");

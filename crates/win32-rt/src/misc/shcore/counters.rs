@@ -30,7 +30,7 @@ unsafe fn counter(id: u32) -> Option<&'static AtomicI32> {
     Some(&COUNTERS[id as usize])
 }
 
-pub(super) unsafe extern "win64" fn SHGlobalCounterGetValue(id: u32) -> i32 {
+pub(in crate::misc) unsafe extern "win64" fn SHGlobalCounterGetValue(id: u32) -> i32 {
     counter(id).map_or(0, |c| c.load(Ordering::SeqCst))
 }
 

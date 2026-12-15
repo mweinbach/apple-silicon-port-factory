@@ -9,7 +9,7 @@
 //! See also Microsoft CREDENTIAL, CREDENTIAL_TARGET_INFORMATION and CredFree.
 
 use super::{
-    cred_allocs, guest_io as io, safer, session_cred_store, trustee, StoredCredAttr,
+    guest_io as io, safer, session_cred_store, trustee, StoredCredAttr,
     StoredCredential, CRED_MAX_ATTRIBUTES, CRED_PERSIST_SESSION, CRED_PRESERVE_CREDENTIAL_BLOB,
 };
 use crate::types::{err::*, BOOL, FILETIME, LPCSTR, LPCWSTR};
@@ -78,7 +78,7 @@ impl Pack {
                 .cast::<*mut u8>()
                 .write_unaligned(base.add(offset));
         }
-        cred_allocs().lock().unwrap().insert(base as usize);
+        crate::heap::ResultOwner::CredFree.register(base as usize);
         Ok(base.cast())
     }
 }

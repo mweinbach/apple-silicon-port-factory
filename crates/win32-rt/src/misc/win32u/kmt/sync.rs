@@ -84,6 +84,7 @@ impl Local {
 pub(in crate::misc::win32u) struct Table {
     pub(in crate::misc::win32u) local: HashMap<u32, Local>,
     pending: Vec<Wait>,
+    pub(super) redirected: redirect472::Queue,
 }
 
 impl Table {
@@ -96,6 +97,7 @@ impl Table {
             wait.complete(INVALID);
             false
         });
+        self.redirected.revoke_sync(token);
         Ok(())
     }
 
@@ -108,6 +110,7 @@ impl Table {
             wait.complete(REMOVED);
             false
         });
+        self.redirected.revoke_device(device);
     }
 
     pub(super) fn notify(&mut self) {
@@ -118,6 +121,7 @@ impl Table {
             wait.complete(STATUS_SUCCESS);
             false
         });
+        self.redirected.notify_ready();
     }
 }
 

@@ -21,6 +21,7 @@ const KEYEVENTF_SCANCODE: u32 = 8;
 pub(crate) struct Injected {
     pub extra: usize,
     pub no_coalesce: bool,
+    pub touchpad: bool,
     // The keyboard hook sees a side-specific VK and the entire packet unit.
     vk: u32,
     scan: u32,
@@ -176,6 +177,7 @@ pub(crate) fn keyboard(vk: u16, scan: u16, flags: u32, time: u32, extra: usize) 
     let injected = Injected {
         extra,
         no_coalesce: false,
+        touchpad: false,
         vk: key.vk_lr as u32,
         scan: if unicode {
             scan as u32
@@ -201,10 +203,14 @@ pub(crate) fn keyboard(vk: u16, scan: u16, flags: u32, time: u32, extra: usize) 
     if !unicode {
         on_key_tooltip_dismiss(key.vk, down);
     }
+    if down {
+        crate::misc::win32u::ptp298::on_guest_key_activity(key.vk as u16);
+    }
     crate::misc::gameinput::on_keyboard_changed();
     if !unicode {
         raw_keyboard_extra(&key, down, code, extra as u32);
-        if down && !raw_nohotkeys_active() && !ext::keyboard_intercept_active(msg.hwnd) {
+        if down && !raw_nohotkeys_active() && !ext::keyboard_intercept_active(msg.hwnd)
+            && !crate::misc::win32u::con294::console_key_reserved(msg.hwnd, key.vk, async_down(VK_MENU)) {
             let mods = (async_down(VK_MENU) as u32)
                 | ((async_down(VK_CONTROL) as u32) << 1)
                 | ((async_down(VK_SHIFT) as u32) << 2)
@@ -254,6 +260,24 @@ fn normalize(v: i32, origin: i32, extent: i32) -> i32 {
 }
 
 pub(crate) fn mouse(dx: i32, dy: i32, data: u32, flags: u32, time: u32, extra: usize) -> bool {
+    mouse_inner(dx, dy, data, flags, time, extra, false)
+}
+
+pub(crate) fn touchpad_wheel(data: u32, horizontal: bool) -> bool {
+    const WHEEL: u32 = 0x800;
+    const HWHEEL: u32 = 0x1000;
+    mouse_inner(0, 0, data, if horizontal { HWHEEL } else { WHEEL }, 0, 0, true)
+}
+
+fn mouse_inner(
+    dx: i32,
+    dy: i32,
+    data: u32,
+    flags: u32,
+    time: u32,
+    extra: usize,
+    touchpad: bool,
+) -> bool {
     if groups::injection_blocked() {
         set_error(err::ERROR_ACCESS_DENIED);
         return false;
@@ -273,6 +297,7 @@ pub(crate) fn mouse(dx: i32, dy: i32, data: u32, flags: u32, time: u32, extra: u
     let injected = Injected {
         extra,
         no_coalesce: flags & NOCOALESCE != 0,
+        touchpad,
         vk: 0,
         scan: 0,
     };
@@ -303,6 +328,7 @@ pub(crate) fn mouse(dx: i32, dy: i32, data: u32, flags: u32, time: u32, extra: u
         }
         if code == wm::MOUSEMOVE {
             cursor::set_cached_pos(pt);
+            crate::misc::win32u::suppress293::on_guest_mouse_move();
             // Capture accepted packets before queue coalescing. For an
             // absolute input preserve sub-pixel device data if the original
             // coordinate still maps to the final, possibly clipped pixel.
@@ -333,17 +359,13 @@ pub(crate) fn mouse(dx: i32, dy: i32, data: u32, flags: u32, time: u32, extra: u
             } else {
                 crate::user32::monitor::primary_rect()
             };
-            POINT {
+            cursor::bound_guest_point(POINT {
                 x: normalize(dx, r.left, r.width()),
                 y: normalize(dy, r.top, r.height()),
-            }
+            })
         } else {
-            POINT {
-                x: pt.x.saturating_add(dx),
-                y: pt.y.saturating_add(dy),
-            }
+            cursor::relative_guest_point(pt, dx, dy)
         };
-        let next = cursor::clip_violation(next).unwrap_or(next);
         if deliver(next, wm::MOUSEMOVE, 0, None) {
             raw_mouse_extra(
                 next.x.saturating_sub(pt.x),
@@ -489,6 +511,7 @@ pub(crate) fn post_promoted_pointer_mouse(
     let injected = Injected {
         extra,
         no_coalesce: true,
+        touchpad: false,
         vk: 0,
         scan: 0,
     };

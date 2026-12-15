@@ -1,6 +1,9 @@
-//! Guest-local composition surface handle validation syscall (`win32u::surf74`).
+//! Guest-local composition surface validation and frame rate.
 //!
-//! # Implemented export (1 `win32u.dll` syscall)
+//! # Implemented exports
+//! - `NtQueryCompositionSurfaceFrameRate(HANDLE, PULONG)` counts bindings and
+//!   clears applied by a local FlipManager consumer. This is the Windows 11
+//!   rate query layered on the Windows 10 eight-argument token producer.
 //! - `win32u!NtValidateCompositionSurfaceHandle(surface: HANDLE, luid: *mut u64) -> NTSTATUS`:
 //!   validates a guest `CompositionSurfaceHandle` (created via
 //!   `NtCreateCompositionSurfaceHandle` or `dcomp!DCompositionCreateSurfaceHandle`
@@ -42,7 +45,8 @@
 //!       error.
 //!
 //! # Audited remaining `Nt*CompositionSurface*` syscalls intentionally left untouched
-//! All other 18 `Nt*CompositionSurface*` rows in `db/wine12_exports.tsv` were
+//! `bind309` implements Bind, UnBind and QueryCompositionSurfaceBinding
+//! for guest-local single-resource buffers. The remaining operations were
 //! inspected in Windows 11 `10.0.26100.863` `dxgkrnl.sys` and are intentionally
 //! omitted because they are DWM-only, depend on unsupported DXGI flip-model
 //! composition swapchains (`IDXGIFactory2::CreateSwapChainForComposition`
@@ -52,7 +56,6 @@
 //!   (`UserUnsafeIsCurrentProcessDwm` -> `STATUS_ACCESS_DENIED` `0xC0000022` in
 //!   all non-DWM processes), all also requiring bound `CCompositionBuffer` or
 //!   `TokenManager` state:
-//!   - `NtSetCompositionSurfaceBufferUsage` (`0x1dc80..0x1de15`, gate `0x1dd22..0x1dd35`)
 //!   - `NtQueryCompositionSurfaceHDRMetaData` (`0x1de20..0x1e1cd`, gate `0x1def8..0x1df10`)
 //!   - `NtQueryCompositionSurfaceRenderingRealization` (`0x1fa50..0x1fcd4`, gate `0x1fa9c..0x1fab2`)
 //!   - `NtOpenCompositionSurfaceDirtyRegion` (`0x1f3f0..0x1f7af`, gate `0x1f51d..0x1f530`)
@@ -60,27 +63,9 @@
 //!   - `NtOpenCompositionSurfaceSectionInfo` (`0x97990..0x97bd0`, gate `0x97a6f..0x97a82`;
 //!     also returns `STATUS_NOT_IMPLEMENTED` `0xC0000002` at `0x97b2e`)
 //!   - `NtSetCompositionSurfaceDirectFlipState` (`0x57470..0x575ab`, gate `0x574b9..0x574cc`)
-//!   - `NtSetCompositionSurfaceAnalogExclusive` (`0x97be0..0x97cde`, gate `0x97bf1..0x97c04`)
-//!   - `NtSetCompositionSurfaceStatistics` (`0x97cf0..0x97eca`, gate `0x97dc2..0x97dd5`;
-//!     also requires `analog_exclusive` flag at `0x97e2f`)
 //!   - `NtSetCompositionSurfaceIndependentFlipInfo` (`0x1e1e0..0x1e4ea`, gate `0x1e34c..0x1e35f`)
 //!   - `NtConfirmCompositionSurfaceIndependentFlipEntry` (`0x97810..0x9797e`, gate `0x9789d..0x978b0`)
 //! - Non-DWM swapchain / `TokenManager` / VAIL / removed rows:
-//!   - `NtQueryCompositionSurfaceBinding` (`0x1f030..0x1f269`): queries a bound
-//!     `CCompositionBuffer` into a `0x520`-byte `CSM_BUFFER_INFO`; failure-only
-//!     (`STATUS_NOT_FOUND` `0xC0000225`) without bound composition swapchains.
-//!   - `NtQueryCompositionSurfaceStatistics` (`0x3b420..0x3b702`): requires a
-//!     `FlipManager` (`surf+0x70`) or DWM-populated `buf+0x2a` stats; failure-only
-//!     (`STATUS_UNSUCCESSFUL` `0xC0000001`) without them.
-//!   - `NtQueryCompositionSurfaceFrameRate` (`0x1f7c0..0x1f9ca`): computes FPS
-//!     from two 1-second buckets at `surf+0x38` updated only by swapchain
-//!     presents; constant `0` without composition swapchain presents.
-//!   - `NtBindCompositionSurface` (`0x1eac0..0x1ef9a`) &
-//!     `NtUnBindCompositionSurface` (`0x1e4f0..0x1e6aa`): bind/unbind type-2
-//!     DXGI flip-model swapchain `CSM_BUFFER_INFO` (`0x520` bytes; legacy type-1
-//!     section buffers are rejected at `0x1db01`), win32k windowed swapchain
-//!     callouts (`UserSetWindowedSwapChainApiExt` `+0x230` /
-//!     `UserRemoveWindowedSwapChain` `+0x228`), and `DxgkGetSessionTokenManager`.
 //!   - `NtNotifyPresentToCompositionSurface` (`0x2f690..0x2fccc`): submits a
 //!     `0x430`-byte present token to session `TokenManager` (`vtable+0x68`) on a
 //!     bound type-2 swapchain buffer.
@@ -97,6 +82,77 @@ use crate::ntdll::{
     STATUS_INVALID_PARAMETER, STATUS_OBJECT_TYPE_MISMATCH, STATUS_SUCCESS,
 };
 use crate::types::{HANDLE, NTSTATUS};
+
+// dxgkrnl 26100.863: CPresentRate::NotifyFrame (24500), query (1f7c0).
+// Store the two intervals on the surface object, not its handle or manager.
+// A tick wrapping below an interval's start invalidates that interval.
+#[derive(Default)]
+pub(in crate::misc) struct PresentRate {
+    intervals: [(u32, u32); 2],
+}
+
+impl PresentRate {
+    fn notify(&mut self, now: u32) {
+        let mut free = None;
+        for (idx, (start, count)) in self.intervals.iter_mut().enumerate() {
+            if *start == 0 || now < *start || now - *start > 1000 {
+                (*start, *count) = (0, 0);
+                free.get_or_insert(idx);
+            } else if now - *start <= 500 {
+                *count = count.wrapping_add(1);
+                return;
+            }
+        }
+        if let Some(idx) = free {
+            self.intervals[idx] = (now, 1);
+        }
+    }
+
+    fn fps(&self, now: u32) -> u32 {
+        let mut earliest = now;
+        let mut frames = 0u32;
+        for (start, count) in self.intervals {
+            if start != 0 && now >= start && now - start <= 1000 {
+                earliest = earliest.min(start);
+                frames = frames.wrapping_add(count);
+            }
+        }
+        frames.wrapping_mul(1000).checked_div(now - earliest).unwrap_or(0)
+    }
+}
+
+pub(super) fn notify_frame(surface: &dyn handles::KObject) {
+    if let Some(s) = surface.as_any().downcast_ref::<dcomp::CompositionSurfaceHandle>() {
+        let mut rate = s.rate.lock().unwrap_or_else(|e| e.into_inner());
+        rate.notify(unsafe { crate::kernel32::time::GetTickCount() });
+    }
+}
+
+pub unsafe extern "win64" fn NtQueryCompositionSurfaceFrameRate(
+    surface: HANDLE,
+    fps: *mut u32,
+) -> NTSTATUS {
+    if fps.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let mut value = 0;
+    let status = match super::bind309::resolve_surface(surface, dcomp::COMPOSITIONOBJECT_READ) {
+        Ok((_, obj)) => {
+            let s = obj.as_any().downcast_ref::<dcomp::CompositionSurfaceHandle>().unwrap();
+            let rate = s.rate.lock().unwrap_or_else(|e| e.into_inner());
+            value = rate.fps(crate::kernel32::time::GetTickCount());
+            STATUS_SUCCESS
+        }
+        Err(status) => status,
+    };
+    // Retail copies out even on handle errors; a copy fault takes priority.
+    if !memory::guest_io_accessible(fps as usize, 4, true)
+        || memory::write_guest_io_bytes(fps.cast(), &value.to_le_bytes()).is_err()
+    {
+        return STATUS_ACCESS_VIOLATION;
+    }
+    status
+}
 
 fn resolve_surface_luid(surface: HANDLE) -> (NTSTATUS, u64) {
     if surface.is_null()
@@ -149,6 +205,23 @@ mod tests {
 
     const DUPLICATE_SAME_ACCESS: u32 = 0x0000_0002;
     const SENTINEL_LUID: u64 = 0xfeed_face_cafe_babe;
+
+    #[test]
+    fn present_rate_uses_inclusive_half_and_full_seconds() {
+        let mut rate = PresentRate::default();
+        rate.notify(100);
+        assert_eq!(rate.fps(100), 0);
+        rate.notify(600);
+        rate.notify(601);
+        assert_eq!(rate.fps(1100), 3);
+        assert_eq!(rate.fps(1101), 2);
+        assert_eq!(rate.fps(1602), 0);
+        rate.notify(u32::MAX - 10);
+        assert_eq!(rate.fps(u32::MAX), 100);
+        assert_eq!(rate.fps(1), 0);
+        rate.notify(1);
+        assert_eq!(rate.fps(101), 10);
+    }
 
     #[test]
     fn validate_surface_handle_returns_unique_luids_and_shares_identity_across_aliases() {

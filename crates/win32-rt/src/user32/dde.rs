@@ -14,6 +14,7 @@ mod manager;
 pub(super) mod quality;
 // @exports DdeGetQualityOfService DdeImpersonateClient DdeSetQualityOfService ImpersonateDdeClientWindow
 pub use manager::conversation::DdeImpersonateClient;
+pub(crate) use manager::conversation::monitor_error;
 pub use quality::{DdeGetQualityOfService, DdeSetQualityOfService, ImpersonateDdeClientWindow};
 pub(crate) use manager::initialize_service;
 // @exports DdeClientTransaction DdeAbandonTransaction DdeEnableCallback DdePostAdvise DdeReconnect

@@ -520,7 +520,7 @@ pub(crate) unsafe fn pointer_info_list(
     };
     match (kind, size) {
         (PT_POINTER, POINTER_INFO_SIZE) => info(id, Some(entries), columns, out),
-        (2, 144) | (3, 120) if id != MOUSE_ID => {
+        (2 | 5, 144) | (3, 120) if id != MOUSE_ID => {
             super::touch::info(id, kind, Some(entries), columns, out)
         }
         _ => Err(err::ERROR_INVALID_PARAMETER),

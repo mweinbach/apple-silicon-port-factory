@@ -143,6 +143,7 @@ pub struct DeviceCore {
     pub(crate) core_adapter: OnceLock<super::context::ComRef>,
     pub exception_mode: AtomicU32,
     pub removed_reason: Mutex<HRESULT>,
+    keyed_opens: Mutex<Vec<std::sync::Weak<KeyedMutexOpen>>>,
     pub gfx_rs: Arc<RootSignature>,
     pub compute_rs: Arc<RootSignature>,
     pub gfx_psos: Mutex<HashMap<GraphicsPsoKey, Arc<CachedGfxPso>>>,
@@ -188,6 +189,7 @@ impl DeviceCore {
             core_adapter: OnceLock::new(),
             exception_mode: AtomicU32::new(0),
             removed_reason: Mutex::new(S_OK),
+            keyed_opens: Mutex::new(Vec::new()),
             gfx_rs: build_graphics_root_signature(),
             compute_rs: build_compute_root_signature(),
             gfx_psos: Mutex::new(HashMap::new()),
@@ -256,6 +258,27 @@ impl DeviceCore {
 
     pub(super) fn is_removed(&self) -> bool {
         *self.removed_reason.lock().unwrap() != S_OK
+    }
+
+    pub(super) fn track_keyed_open(&self, open: &Arc<KeyedMutexOpen>) -> Result<(), HRESULT> {
+        let mut opens = self.keyed_opens.lock().unwrap();
+        if self.is_removed() {
+            return Err(DXGI_ERROR_DEVICE_REMOVED);
+        }
+        if opens.len() == opens.capacity() {
+            opens.retain(|weak| weak.strong_count() != 0);
+            opens.try_reserve(1).map_err(|_| E_OUTOFMEMORY)?;
+        }
+        opens.push(Arc::downgrade(open));
+        Ok(())
+    }
+
+    pub(super) fn mark_removed(&self, reason: HRESULT) {
+        *self.removed_reason.lock().unwrap() = reason;
+        let opens = std::mem::take(&mut *self.keyed_opens.lock().unwrap());
+        for open in opens.into_iter().filter_map(|weak| weak.upgrade()) {
+            open.revoke();
+        }
     }
 
     /// Submit all recorded immediate commands to the Metal 4 queue.
@@ -421,10 +444,50 @@ impl DeviceCore {
         }
 
         cl.close()?;
-        self.queue.submit_immediate_list(&mut cl);
+        self.queue.try_submit_immediate_list(&mut cl)?;
         self.queue.defer_release(Box::new((alloc, up, dst.clone())));
         Ok(())
     }
+}
+
+/// The duplication producer owns key 0 for this whole call. Complete the
+/// upload before key 1 can wake a consumer on a different Metal queue.
+pub(crate) fn upload_duplication_bgra(core: &Arc<ResourceCore>, pixels: &[u8]) -> Result<(), NTSTATUS> {
+    const INVALID: NTSTATUS = 0xc000_000d_u32 as i32;
+    const FAILED: NTSTATUS = 0xc000_0001_u32 as i32;
+    let ResourceKind::Texture2D(d) = core.kind else { return Err(INVALID) };
+    let pitch = d.Width.checked_mul(4).ok_or(INVALID)?;
+    let bytes = pitch.checked_mul(d.Height).ok_or(INVALID)?;
+    let backing = core.current_mtl();
+    if bytes == 0 || bytes as usize != pixels.len() || d.Format != 87
+        || d.MipLevels != 1 || d.ArraySize != 1 || d.SampleDesc.Count != 1
+        || backing.desc.Width != u64::from(d.Width) || backing.desc.Height != d.Height
+        || backing.desc.Format != d.Format || backing.desc.subresource_count() != 1
+        || backing.desc.Dimension != dim::TEXTURE2D || backing.desc.SampleCount != 1
+    {
+        return Err(INVALID);
+    }
+    core.sync_other_devices(&core.device);
+    core.device.flush_and_wait_idle();
+    if core.device.is_removed() {
+        return Err(FAILED);
+    }
+    let data = D3D11_SUBRESOURCE_DATA {
+        pSysMem: pixels.as_ptr().cast(),
+        SysMemPitch: pitch,
+        SysMemSlicePitch: bytes,
+    };
+    // The immutable snapshot covers the single complete BGRA subresource.
+    unsafe { core.device.upload_initial_texture(&backing, &data) }.map_err(|error| {
+        log::warn!("D3D11 duplication upload failed: {error}");
+        FAILED
+    })?;
+    core.device.queue.wait_idle();
+    if core.device.is_removed() || !Arc::ptr_eq(&backing, &core.current_mtl()) {
+        return Err(FAILED);
+    }
+    core.last_gpu_state.store(gpu_state::COPY_DEST, Ordering::Release);
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -621,7 +684,11 @@ pub(crate) unsafe extern "win64" fn create_buffer(
     if out.is_null() {
         return S_FALSE;
     }
-    std::ptr::write_unaligned(out, Obj::new(D3d11Buffer { device: core, core: res }) as *mut c_void);
+    let obj = match D3d11Buffer::new_com(core, res) {
+        Ok(obj) => obj,
+        Err(hr) => return hr,
+    };
+    std::ptr::write_unaligned(out, obj.cast());
     S_OK
 }
 
@@ -653,7 +720,11 @@ pub(crate) unsafe extern "win64" fn create_texture1d(
     if out.is_null() {
         return S_FALSE;
     }
-    std::ptr::write_unaligned(out, Obj::new(D3d11Texture1D { device: core, core: res }) as *mut c_void);
+    let obj = match D3d11Texture1D::new_com(core, res) {
+        Ok(obj) => obj,
+        Err(hr) => return hr,
+    };
+    std::ptr::write_unaligned(out, obj.cast());
     S_OK
 }
 
@@ -685,7 +756,11 @@ pub(crate) unsafe extern "win64" fn create_texture2d(
     if out.is_null() {
         return S_FALSE;
     }
-    std::ptr::write_unaligned(out, Obj::new(D3d11Texture2D { device: core, core: res }) as *mut c_void);
+    let obj = match D3d11Texture2D::new_com(core, res) {
+        Ok(obj) => obj,
+        Err(hr) => return hr,
+    };
+    std::ptr::write_unaligned(out, obj.cast());
     S_OK
 }
 
@@ -717,7 +792,11 @@ pub(crate) unsafe extern "win64" fn create_texture3d(
     if out.is_null() {
         return S_FALSE;
     }
-    std::ptr::write_unaligned(out, Obj::new(D3d11Texture3D { device: core, core: res }) as *mut c_void);
+    let obj = match D3d11Texture3D::new_com(core, res) {
+        Ok(obj) => obj,
+        Err(hr) => return hr,
+    };
+    std::ptr::write_unaligned(out, obj.cast());
     S_OK
 }
 
@@ -2327,7 +2406,15 @@ unsafe extern "win64" fn dxgi_dev_create_surface(
                 return hr;
             }
         };
-        let tex = Obj::new(D3d11Texture2D { device: core.clone(), core: res.clone() });
+        let tex = match D3d11Texture2D::new_com(core.clone(), res.clone()) {
+            Ok(tex) => tex,
+            Err(hr) => {
+                for p in created {
+                    com_release(p);
+                }
+                return hr;
+            }
+        };
         // `DxgiSurface` takes ownership of `tex`'s initial refcount (drops via `com_release`).
         let surf = DxgiSurface::new_com(tex as usize, core.clone(), res, 0);
         created.push(surf);

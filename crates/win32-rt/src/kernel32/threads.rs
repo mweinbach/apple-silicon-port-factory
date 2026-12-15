@@ -1724,7 +1724,24 @@ pub(crate) unsafe fn duplicate_object_inner(
     options: u32,
     access: u32,
 ) -> Result<(), DuplicateError> {
-    use super::memory;
+    duplicate_object_with(sp, src, tp, out, handle_flags, options, access, |output, handle| {
+        output.publish([&(handle as usize).to_le_bytes()])
+    })
+}
+
+// A broker can recheck the destination at publication without holding its
+// lock across object open or rollback (both may reenter the broker).
+pub(crate) unsafe fn duplicate_object_with(
+    sp: HANDLE,
+    src: HANDLE,
+    tp: HANDLE,
+    out: *mut HANDLE,
+    handle_flags: u32,
+    options: u32,
+    access: u32,
+    publish: impl FnOnce(&super::guest::OutputBatch<1>, HANDLE) -> bool,
+) -> Result<(), DuplicateError> {
+    use super::guest::OutputBatch;
     const DUPLICATE_CLOSE_SOURCE: u32 = 1;
     const DUPLICATE_SAME_ACCESS: u32 = 2;
     const DUPLICATE_SAME_ATTRIBUTES: u32 = 4;
@@ -1759,19 +1776,28 @@ pub(crate) unsafe fn duplicate_object_inner(
         if close_only || out.is_null() {
             return Ok(());
         }
-        if !memory::guest_io_accessible(out as usize, std::mem::size_of::<HANDLE>(), true) {
-            return Err(DuplicateError::NoAccess);
-        }
+        let output = OutputBatch::capture([(out as usize, std::mem::size_of::<HANDLE>())])
+            .ok_or(DuplicateError::NoAccess)?;
+        let _defer = crate::thread::TerminateDeferGuard::enter();
+        let _opening = crate::ntdll::passive582::reserve_duplicate(&*obj)?;
         let obj = if options & DUPLICATE_SAME_ACCESS == 0 {
             let obj = super::file::duplicate_mapping_grant(obj, access)?;
+            let obj = crate::ntdll::passive582::duplicate_grant(obj, access)?;
+            let obj = crate::ntdll::lpc::duplicate_grant(obj, access)?;
+            let obj = crate::misc::win32u::kmt::dispmgr496::duplicate_grant(obj, access)?;
+            let obj = crate::misc::win32u::kmt::duplicate_resource_grant(obj, access)?;
+            let obj = crate::misc::win32u::sink68::duplicate_sink_grant(obj, access)?;
+            let obj = crate::misc::win32u::share286::duplicate_grant(obj, access)?;
             crate::ntdll::duplicate_keyed_grant(obj, access)?
         } else {
             obj
         };
-        let flags = if (options & DUPLICATE_SAME_ATTRIBUTES) != 0 {
-            handles::get_flags(src).unwrap_or(0)
-        } else {
+        let flags = if (options & DUPLICATE_SAME_ATTRIBUTES) == 0 {
             handle_flags
+        } else if is_pseudo {
+            0
+        } else {
+            handles::get_flags(src).ok_or(DuplicateError::InvalidHandle)?
         };
         let grant = crate::ntdll::user_process::duplicate_grant(
             src, &*obj, access, options & DUPLICATE_SAME_ACCESS != 0,
@@ -1790,15 +1816,12 @@ pub(crate) unsafe fn duplicate_object_inner(
             }
             flags |= denied;
         }
-        let duplicate = handles::insert_with_flags(obj, flags);
+        let duplicate = handles::insert_with_flags(obj.clone(), flags);
         if let Some(mask) = grant {
             crate::ntdll::user_process::record_handle_access(duplicate, mask);
         }
-        if memory::write_guest_io_bytes(out.cast(), &(duplicate as usize).to_le_bytes()).is_err() {
-            // A protected source can propagate its flags to the new slot.
-            // Only the unpublished slot loses protection on rollback.
-            handles::set_flags(duplicate, handles::HANDLE_FLAG_PROTECT_FROM_CLOSE, 0);
-            handles::close(duplicate);
+        if !publish(&output, duplicate) {
+            handles::close_owned(duplicate, &*obj);
             return Err(DuplicateError::NoAccess);
         }
         Ok(())
@@ -1906,7 +1929,7 @@ pub(crate) unsafe fn resolve_waitables(
         if all {
             // Two grants over the same object must not consume its signal
             // twice. Keep the original grant for access and wait checks.
-            let id = Arc::as_ptr(module::object_identity(&obj)) as *const () as usize;
+            let id = module::object_identity(&obj);
             if identities[..index].contains(&id) {
                 return Err(err::ERROR_INVALID_PARAMETER);
             }
@@ -1990,10 +2013,14 @@ pub unsafe extern "win64" fn SignalObjectAndWait(sig: HANDLE, wait: HANDLE, ms: 
     // Validate the wait target BEFORE mutating `sig`, so an invalid wait handle never
     // leaves `sig` signaled or released as a side effect.
     if wait != handles::CURRENT_PROCESS {
-        let Some(target) = handles::get(wait).filter(|o| o.waitable().is_some()) else {
+        let Some(target) = handles::get(wait) else {
             set_err(err::ERROR_INVALID_HANDLE);
             return WAIT_FAILED;
         };
+        if target.waitable().is_none() {
+            set_err(target.wait_error());
+            return WAIT_FAILED;
+        }
         if target.as_any().is::<Event>() {
             if let Err(code) = handles::event_access(wait, handles::EVENT_SYNCHRONIZE) {
                 set_err(code);

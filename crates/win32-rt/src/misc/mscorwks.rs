@@ -34,6 +34,10 @@ pub use super::mscoree::{
 // @exports StrongNameSignatureSize StrongNameSignatureVerification
 // @exports StrongNameSignatureVerificationEx StrongNameSignatureVerificationFromImage
 
+mod axl608;
+// @exports CertCreateAuthenticodeLicense
+pub use axl608::CertCreateAuthenticodeLicense;
+
 pub use super::mscoree::axl::{
     CertFreeAuthenticodeSignerInfo, CertFreeAuthenticodeTimestamperInfo,
     _AxlPublicKeyBlobToPublicKeyToken, _AxlRSAKeyValueToPublicKeyToken,
@@ -71,7 +75,39 @@ pub use super::fusion::{
 // @exports CreateAssemblyNameObject CreateInstallReferenceEnum GetCachePath InitializeFusion
 // @exports NukeDownloadedCache
 
+pub use super::mscoree::contexts369::workstation_get_private_contexts_perf_counters as GetPrivateContextsPerfCounters;
+// @exports GetPrivateContextsPerfCounters
 mod clr53;
+// @exports EEDllRegisterServer EEDllUnregisterServer
+pub use super::mscoree::regasm372::{
+    workstation_ee_dll_register_server as EEDllRegisterServer,
+    workstation_ee_dll_unregister_server as EEDllUnregisterServer,
+};
+mod store372;
+// @exports GetUserStoreInternal
+pub use store372::GetUserStoreInternal;
+mod dfshim381;
+// @exports GetUserStore GetUserStateManager
+pub use dfshim381::{GetUserStateManager, GetUserStore};
+mod state381;
+// @exports GetUserStateManagerInternal
+pub use state381::GetUserStateManagerInternal;
+mod functions343;
+// @exports GetCLRFunction GetAddrOfContractShutoffFlag
+pub use functions343::{GetAddrOfContractShutoffFlag, GetCLRFunction};
+mod engine558;
+pub(crate) use engine558::abandon_mutexes;
+// @exports IEE
+pub use engine558::IEE;
+mod shadow562;
+// @exports DeleteShadowCache
+pub use shadow562::DeleteShadowCache;
+mod zap573;
+// @exports LegacyNGenCreateZapper LegacyNGenFreeZapper LegacyNGenTryEnumerateFusionCache
+pub use zap573::{LegacyNGenCreateZapper, LegacyNGenFreeZapper, LegacyNGenTryEnumerateFusionCache};
+mod worker593;
+// @exports NGenCreateNGenWorker
+pub use worker593::NGenCreateNGenWorker;
 mod perm86;
 // @exports GetPermissionRequests TranslateSecurityAttributes _AxlGetIssuerPublicKeyHash
 pub use perm86::{GetPermissionRequests, TranslateSecurityAttributes, _AxlGetIssuerPublicKeyHash};
@@ -146,6 +182,7 @@ mod tests {
             "GetIdentityAuthority",
             "GetAppIdAuthority",
             "CreateApplicationContext",
+            "IEE",
             "DeleteShadowCache",
         ] {
             assert!(

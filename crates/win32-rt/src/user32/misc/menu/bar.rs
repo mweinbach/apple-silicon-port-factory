@@ -42,6 +42,16 @@ pub unsafe extern "win64" fn SetSystemMenu(hwnd: HWND, menu: usize) -> BOOL {
         set_error(e::INVALID_WINDOW_HANDLE);
         return FALSE;
     }
+    if menu != 0 && !super::cap384::check_menu_access(menu, super::cap384::MENU_ACCESS_QUERY) {
+        return FALSE;
+    }
+    window::with_live_window(h, |_| set_system_menu(h, menu)).unwrap_or_else(|| {
+        set_error(e::INVALID_WINDOW_HANDLE);
+        FALSE
+    })
+}
+
+fn set_system_menu(h: usize, menu: usize) -> BOOL {
     let mut r = registry();
     let old = r.system.get(&h).copied().unwrap_or(0);
     if old == menu {
@@ -49,6 +59,7 @@ pub unsafe extern "win64" fn SetSystemMenu(hwnd: HWND, menu: usize) -> BOOL {
     }
     if menu != 0
         && (!r.menus.contains_key(&menu)
+            || r.bars.values().any(|p| p.bar == menu)
             || r.attached.values().any(|&m| m == menu)
             || r.system.values().any(|&m| m == menu)
             || r.menus
@@ -76,6 +87,9 @@ pub unsafe extern "win64" fn HiliteMenuItem(
 ) -> BOOL {
     if !window::exists(hwnd as usize) {
         set_error(e::INVALID_WINDOW_HANDLE);
+        return FALSE;
+    }
+    if !super::cap384::check_menu_access(menu, super::cap384::MENU_ACCESS_MODIFY) {
         return FALSE;
     }
     let mut r = registry();
@@ -586,6 +600,9 @@ pub unsafe extern "win64" fn GetMenuItemRect(
         set_error(e::INVALID_PARAMETER);
         return FALSE;
     }
+    if !super::cap384::check_menu_access(menu, super::cap384::MENU_ACCESS_QUERY) {
+        return FALSE;
+    }
     if let Some(rows) = super::tracking::active_rows(menu) {
         let Some(row) = rows.get(index as usize) else {
             set_error(MENU_ITEM_NOT_FOUND);
@@ -609,6 +626,9 @@ pub unsafe extern "win64" fn GetMenuItemRect(
 }
 
 pub unsafe extern "win64" fn MenuItemFromPoint(hwnd: HWND, menu: usize, point: u64) -> i32 {
+    if !super::cap384::check_menu_access(menu, super::cap384::MENU_ACCESS_QUERY) {
+        return -1;
+    }
     if let Some(rows) = super::tracking::active_rows(menu) {
         let (x, y) = (point as i32, (point >> 32) as i32);
         return rows
@@ -643,6 +663,9 @@ pub unsafe extern "win64" fn GetMenuBarInfo(hwnd: HWND, id: i32, item: i32, info
     let (menu, rect, focused) = match id {
         OBJID_MENU => {
             let menu = GetMenu(hwnd);
+            if !super::cap384::check_menu_access(menu, super::cap384::MENU_ACCESS_BAR_INFO) {
+                return FALSE;
+            }
             let Some(bar) = Bar::attached(hwnd as usize, menu) else {
                 return FALSE;
             };
@@ -659,8 +682,18 @@ pub unsafe extern "win64" fn GetMenuBarInfo(hwnd: HWND, id: i32, item: i32, info
         }
         OBJID_SYSMENU => {
             let menu = GetSystemMenu(hwnd, FALSE);
+            if menu == 0
+                || !super::cap384::check_menu_access(menu, super::cap384::MENU_ACCESS_BAR_INFO)
+            {
+                return FALSE;
+            }
+            let bar = registry().bars.get(&(hwnd as usize)).map_or(menu, |pair| pair.bar);
+            if bar != menu && !super::cap384::check_menu_access(bar, super::cap384::MENU_ACCESS_BAR_INFO) {
+                return FALSE;
+            }
             let r = registry();
-            let Some(m) = r.menus.get(&menu) else {
+            if r.system.get(&(hwnd as usize)) != Some(&menu) { return FALSE; }
+            let Some(m) = r.menus.get(&bar) else {
                 return FALSE;
             };
             if item as usize > m.items.len() {
@@ -668,7 +701,7 @@ pub unsafe extern "win64" fn GetMenuBarInfo(hwnd: HWND, id: i32, item: i32, info
             }
             let focus = item > 0 && m.items[item as usize - 1].state & HILITE != 0;
             // An untracked system popup has no screen rectangle.
-            (menu, RECT::default(), focus)
+            (bar, RECT::default(), focus)
         }
         _ => {
             set_error(INVALID_MENU_HANDLE);

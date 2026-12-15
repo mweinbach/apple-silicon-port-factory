@@ -82,6 +82,7 @@ typedef LONG (WINAPI *CreateLocalMemFn)(HANDLE, void *, ULONG, ULONG *);
 typedef ULONG (WINAPI *GetDpiProcFn)(void);
 typedef BOOL (WINAPI *GetRotByPidFn)(ULONG, ULONG *, BOOL *);
 typedef BOOL (WINAPI *GetSysContentFn)(ULONG *, RECT *);
+typedef BOOL (WINAPI *SetSysContentFn)(ULONG, const RECT *);
 typedef HDESK (WINAPI *GetInputDeskFn)(void);
 typedef ULONG (WINAPI *GetUnpredPosFn)(void);
 typedef BOOL (WINAPI *GetCimssmFn)(DWORD *);
@@ -231,6 +232,7 @@ int main(void) {
     BIND(nt, NtUserGetDpiForCurrentProcess, GetDpiProcFn);
     BIND(nt, NtUserGetDisplayAutoRotationPreferencesByProcessId, GetRotByPidFn);
     BIND(nt, NtUserGetSystemContentRects, GetSysContentFn);
+    BIND(nt, NtUserSetSystemContentRects, SetSysContentFn);
     BIND(nt, NtUserGetInputDesktop, GetInputDeskFn);
     BIND(nt, NtUserGetUnpredictedMessagePos, GetUnpredPosFn);
     BIND(nt, NtUserGetCIMSSM, GetCimssmFn);
@@ -509,12 +511,16 @@ int main(void) {
         CHECK(!NtUserGetDisplayAutoRotationPreferencesByProcessId(GetCurrentProcessId() + 1u, &pref, &rotated)
               && GetLastError() == ERROR_ACCESS_DENIED);
 
-        ULONG cnt = 0;
-        CHECK(NtUserGetSystemContentRects(&cnt, NULL) && cnt >= 1u && cnt <= 4u);
+        ULONG cnt = 99;
+        CHECK(NtUserGetSystemContentRects(&cnt, NULL) && cnt == 0u);
+        RECT content = {17, 25, 680, 440};
+        CHECK(NtUserSetSystemContentRects(1, &content));
+        CHECK(NtUserGetSystemContentRects(&cnt, NULL) && cnt == 1u);
         RECT sys_rc[4] = {{0}};
         ULONG zero = 0;
         CHECK(!NtUserGetSystemContentRects(&zero, sys_rc) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && zero == cnt);
         CHECK(NtUserGetSystemContentRects(&zero, sys_rc) && zero == cnt);
+        CHECK(!memcmp(sys_rc, &content, sizeof(content)));
 
         CHECK(NtUserGetInputDesktop() != NULL);
         (void)NtUserGetUnpredictedMessagePos();
@@ -582,8 +588,6 @@ int main(void) {
     CHECK(UnregisterClassW(wc.lpszClassName, wc.hInstance));
 
     // 8. Verify blocked & withheld syscalls still raise the original Wine stub exception.
-    CHECK(!probe_blocked_stub(nt, "NtUserAcquireIAMKey"));
-    CHECK(!probe_blocked_stub(nt, "NtUserConsoleControl"));
     CHECK(!probe_blocked_stub(nt, "NtUserDestroyActivationGroup"));
     CHECK(!probe_blocked_stub(nt, "NtUserCreateActivationGroup"));
 

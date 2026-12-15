@@ -81,10 +81,9 @@
 //!   and `locale.nls` pools; incompatible with `NlsValidateLocale`'s Wine layout.
 //! - `GetNamedLocaleHashNode` (Win7 `#264` RVA `0x61c0`; Win11 `#668` RVA
 //!   `0x1b7d0`): returns a raw `PLOC_HASH` with conflicting Win7 (`+0x18` name,
-//!   `+0x20` data) vs Win11 (`+0x20` name, `+0x28` data) layouts that must share
-//!   token identity with `NlsValidateLocale`.
-//! - Calendar variants (`GetCalendar`, `GetEraNameCountedString`,
-//!   `GetPtrCalData`, `GetPtrCalDataArray`) are separately excluded.
+//!   `+0x20` data) vs Win11 (`+0x20` name, `+0x28` data) layouts. The shared
+//!   token lookup accepts `named511` Win11 nodes and Wine records separately.
+//! - See `calendar507` for the Gregorian mapping and non-Japanese array helpers.
 //!
 //! All registry state stays strictly guest-local; zero host registry or system
 //! state is accessed or mutated.

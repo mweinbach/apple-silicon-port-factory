@@ -12,7 +12,6 @@ use crate::types::NTSTATUS;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::OnceLock;
 
-const ALLOW_NEUTRAL: u32 = 0x0800_0000;
 const NO_OVERRIDES: u32 = 0x8000_0000;
 const GENITIVE: u32 = 0x1000_0000;
 const RECORD: usize = 0x148;
@@ -100,6 +99,12 @@ unsafe fn record(
     geoids: &mut BTreeSet<i32>,
 ) -> [u8; RECORD] {
     dword(&mut entry, 0, pool.text(&locale.bcp47));
+    // Numbered locales use their LANGID as the string-resource key.
+    // Win11 KernelBase 49708 supplies these default calendar selectors
+    // when there are no locale-specific Hijri or Persian variants.
+    word(&mut entry, 0x0a, locale.lcid as u16);
+    entry[0x7a] = 6;
+    entry[0x7b] = 22;
     for (offset, ty) in [
         (0x04, 0x7a),
         (0x2c, 0x0c),
@@ -273,12 +278,9 @@ unsafe fn add_locales(data: &mut Vec<u8>, geoids: &mut BTreeSet<i32>) -> Result<
         if names.contains_key(&key) {
             continue;
         }
-        let mut index = id;
-        let ptr = string::internal::NlsValidateLocale(&mut index, ALLOW_NEUTRAL);
-        if ptr.is_null() || index != id {
+        let Some(numeric) = string::internal::numeric_record(id) else {
             continue;
-        }
-        let numeric = ptr.cast::<[u8; RECORD]>().read_unaligned();
+        };
         // Index names first. Both name and LCID indices use WORD offsets.
         let name = u16::try_from(pool.text(&locale.bcp47)).map_err(|_| STATUS_UNSUCCESSFUL)?;
         if let Some(parent) = field(&locale, 0x6d).and_then(|s| string::resolve_locale_tag(&s)) {

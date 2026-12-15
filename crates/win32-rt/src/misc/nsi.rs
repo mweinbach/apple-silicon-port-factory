@@ -17,6 +17,7 @@ pub(super) mod interfaces;
 mod monitor;
 mod neighbours;
 mod notify;
+pub(super) use notify::legacy_route_change;
 pub(super) mod routes;
 mod set;
 mod stats;

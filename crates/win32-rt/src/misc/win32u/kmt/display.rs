@@ -4,6 +4,10 @@
 
 use super::*;
 use crate::macos::display::monitors;
+mod gamma272;
+pub use gamma272::NtGdiDdDDIAdjustFullscreenGamma;
+mod transform275;
+pub use transform275::NtGdiDdDDISetMonitorColorSpaceTransform;
 
 const NO_TARGET: NTSTATUS = 0xc01e_0333u32 as i32;
 const SMALL: NTSTATUS = 0xc000_0023u32 as i32;
@@ -108,6 +112,7 @@ pub unsafe extern "win64" fn NtGdiDdDDIGetMultisampleMethodList(p: *mut u8) -> N
 
 pub(super) struct Ramp {
     pub(super) owner: u32,
+    base: Option<Box<[u16; 768]>>,
     curve: Box<[u16; 768]>,
 }
 
@@ -149,6 +154,7 @@ unsafe fn set_gamma(p: *const u8) -> Result {
                 id,
                 Ramp {
                     owner: device,
+                    base: None,
                     curve,
                 },
             );
@@ -179,6 +185,11 @@ pub(super) struct Layout {
 }
 
 impl Layout {
+    pub(super) fn current_size(self, width: u32, height: u32) -> bool {
+        self.width as u32 == width && self.height as u32 == height
+            && monitors().iter().any(|m| self.matches(m))
+    }
+
     pub(super) fn new(source: u32, len: usize) -> Result<Self> {
         let outputs = monitors();
         let m = outputs.get(source as usize).ok_or(INVALID_SOURCE)?;
@@ -197,7 +208,7 @@ impl Layout {
             height,
         })
     }
-    fn matches(self, m: &crate::macos::display::Monitor) -> bool {
+    pub(super) fn matches(self, m: &crate::macos::display::Monitor) -> bool {
         m.id == self.id && m.rect.width() == self.width && m.rect.height() == self.height
     }
 }
@@ -280,14 +291,18 @@ pub unsafe extern "win64" fn NtGdiDdDDIGetSharedPrimaryHandle(p: *mut u8) -> NTS
 }
 
 unsafe fn present(p: *const u8) -> Result {
+    packet(p, 360, false)?;
+    registry().present_device(read::<u32>(p, 0))?;
+    present_fill(p)
+}
+
+pub(super) unsafe fn present_fill(p: *const u8) -> Result {
     use crate::misc::gdi32;
     use crate::types::HWND;
     use crate::user32::{misc, window, RECT};
     // Check the common fields through PresentLimitSemaphore. This path
     // neither consumes nor produces a private present-history token.
     packet(p, 360, false)?;
-    let context = read::<u32>(p, 0);
-    registry().present_device(context)?;
     let window = read::<HWND>(p, 8);
     let [source, destination, color] = read::<[u32; 3]>(p, 20);
     let n = read::<u32>(p, 64) as usize;

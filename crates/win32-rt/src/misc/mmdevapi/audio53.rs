@@ -61,15 +61,10 @@
 //!     Returns `S_FALSE` while `SERVER_LOCKS`, live `#4` stores, or active `#10`
 //!     registrations exist; returns `S_OK` otherwise.
 //!
-//! - **Withheld (6 exports — remain Wine 12 stubs)**:
-//!   - `#2` (RVA `0x15e0`): internal DLL-cache & notification-manager teardown.
-//!   - `#3` (RVA `0x1cbf0`): inert internal DLL-cache array initializer.
-//!   - `#6` (RVA `0x40ee0`): undocumented internal COM class
-//!     `{06cca63e-9941-441b-b004-39f999ada412}` / `{8079001f-4cbb-4eb9-85df-a7e5eb250e7d}`.
-//!   - `#13` (RVA `0x4de30`): `IsDebuggerPresent`-gated varargs `OutputDebugStringA` logger.
-//!   - `#14` (RVA `0x1cbc0`): undocumented `AUDIOSES.DLL` `CPolicyConfigClient`
-//!     `{870af99c-171d-4f9e-af0d-e63df40c2bc9}` / `{ca286fc3-91fd-42c3-8e9b-caafa66242e3}`.
-//!   - `#15` (RVA `0x1b6f0`): inert internal device-cache purge.
+//!   - `#2` (RVA `0x15e0`) tears down device identities, DLL cache and
+//!     notification registrations. `#15` (RVA `0x1b6f0`) purges identities alone.
+//!   - `#3` (RVA `0x1cbf0`) only allocates the empty DLL-cache header on
+//!     Windows. It has no supported guest-visible operation yet.
 //!
 //! # Scope and limits
 //! - Strictly guest-local: `#4` uses the process-local `advapi32` virtual HKLM
@@ -180,6 +175,21 @@ struct NotifyClient {
 // A dispatch snapshot pins each registration, even if an earlier callback
 // unregisters a later one. Drop the last pin outside the bus lock.
 static NOTIFY_BUS: Mutex<Vec<Arc<NotifyClient>>> = Mutex::new(Vec::new());
+
+pub(super) unsafe extern "win64" fn purge_devices() -> HRESULT {
+    crate::audio::mmdevapi::purge_device_cache();
+    S_OK
+}
+
+pub(super) unsafe extern "win64" fn teardown() -> HRESULT {
+    purge_devices();
+    super::activate402::clear_cache();
+    // Release can synchronously register a fresh client or reenter teardown.
+    // Active dispatch snapshots retain their pins until their callbacks finish.
+    let old = std::mem::take(&mut *NOTIFY_BUS.lock().unwrap_or_else(|e| e.into_inner()));
+    drop(old);
+    S_OK
+}
 
 impl Drop for NotifyClient {
     fn drop(&mut self) {

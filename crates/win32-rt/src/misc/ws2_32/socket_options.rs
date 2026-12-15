@@ -187,17 +187,19 @@ pub(super) unsafe fn set(
             }
         }
         (0, 12 | 13) => {
+            let mreq = load::<libc::ip_mreq>(value, len)?;
             let opt = if name == 12 {
                 libc::IP_ADD_MEMBERSHIP
             } else {
                 libc::IP_DROP_MEMBERSHIP
             };
-            native_set(
-                fd,
-                libc::IPPROTO_IP,
-                opt,
-                &load::<libc::ip_mreq>(value, len)?,
-            )
+            native_set(fd, libc::IPPROTO_IP, opt, &mreq)?;
+            if name == 12 {
+                meta.shared.record_igmp_add(mreq);
+            } else {
+                meta.shared.record_igmp_drop(mreq);
+            }
+            Ok(())
         }
         _ => {
             let mut incoming = meta.shared.incoming.lock().unwrap();
@@ -510,6 +512,38 @@ mod tests {
             assert_eq!(p.cast::<u32>().read_unaligned(), 1);
             assert_eq!(closesocket(s), 0);
             assert_eq!(closesocket(alias), 0);
+        }
+    }
+
+    #[test]
+    fn multicast_membership_rejects_short_or_invalid_inputs_without_recording() {
+        unsafe {
+            let s = socket(AF_INET.into(), libc::SOCK_DGRAM, 0);
+            assert_ne!(s, INVALID_SOCKET);
+            let mut mreq_bytes = [0xa5u8; 10];
+            // Non-multicast group (192.0.2.1) with synthetic interface (192.0.2.55).
+            mreq_bytes[1..5].copy_from_slice(&[192, 0, 2, 1]);
+            mreq_bytes[5..9].copy_from_slice(&[192, 0, 2, 55]);
+            let mreq_ptr = mreq_bytes.as_ptr().add(1);
+            let invalid = 1usize as *const u8;
+            for name in [12, 13] {
+                assert_eq!(setsockopt(s, 0, name, mreq_ptr, 7), SOCKET_ERROR);
+                assert_eq!(WSAGetLastError(), WSAEFAULT as i32);
+                assert_eq!(setsockopt(s, 0, name, invalid, 8), SOCKET_ERROR);
+                assert_eq!(WSAGetLastError(), WSAEFAULT as i32);
+                assert_eq!(setsockopt(s, 0, name, mreq_ptr, 8), SOCKET_ERROR);
+                assert_ne!(WSAGetLastError(), 0);
+                let mut out = [0u8; 8];
+                let mut n = 8;
+                assert_eq!(
+                    getsockopt(s, 0, name, out.as_mut_ptr(), &mut n),
+                    SOCKET_ERROR
+                );
+                assert_eq!(WSAGetLastError(), WSAENOPROTOOPT as i32);
+            }
+            assert!(!lookup_meta(s).unwrap().shared.has_igmp_memberships());
+            assert_eq!((mreq_bytes[0], mreq_bytes[9]), (0xa5, 0xa5));
+            assert_eq!(closesocket(s), 0);
         }
     }
 }

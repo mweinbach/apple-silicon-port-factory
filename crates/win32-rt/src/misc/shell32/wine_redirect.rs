@@ -387,7 +387,7 @@ fn resolve_location(base: &str, sub: &str, flags: DWORD) -> Result<String, HRESU
 /// SHPathPrepareForWrite also accepts explicit mounted UNC shares. The caller
 /// checked for a missing leaf. A regular file at an intermediate component
 /// makes the requested directory unreachable.
-pub(super) fn prepare_directory(path: &str) -> Result<(), HRESULT> {
+pub(in crate::misc) fn prepare_directory(path: &str) -> Result<(), HRESULT> {
     let path = crate::path::absolute(path);
     if path.encode_utf16().count() >= MAX_PATH_CHARS {
         return Err(TOO_LONG);

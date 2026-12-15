@@ -361,7 +361,84 @@ const BSF_POSTMESSAGE: u32 = 0x10;
 const BSF_FORCEIFHUNG: u32 = 0x20;
 const BSF_NOTIMEOUTIFNOTHUNG: u32 = 0x40;
 const BSF_RETURNHDESK: u32 = 0x200;
+const BSF_LUID: u32 = 0x400;
+const DRIVE_FLAGS: u32 = BSF_LUID | BSF_NOHANG | BSF_FORCEIFHUNG | BSF_NOTIMEOUTIFNOTHUNG;
 const BROADCAST_QUERY_DENY: isize = 0x424d5144;
+
+// 26100 win32kfull!xxxSendBSMtoDesktop filters by the recipient's LUID.
+// SfnINDEVICECHANGE marshals a separate volume record for each dispatch.
+// Keep each copy in the sent-message buffer through an early ReplyMessage.
+unsafe fn broadcast_drive(
+    wp: WPARAM,
+    lp: LPARAM,
+    info: *mut u8,
+    targets: impl FnOnce() -> Vec<usize>,
+) -> i32 {
+    use crate::kernel32::guest::read;
+    let Ok(bsm) = read::<32>(info) else {
+        set_error(e::INVALID_PARAMETER);
+        return -1;
+    };
+    if bsm[..4] != 32u32.to_le_bytes() {
+        set_error(e::INVALID_PARAMETER);
+        return -1;
+    }
+    let luid = u64::from_le_bytes(bsm[24..].try_into().unwrap());
+    let Ok(volume) = read::<20>(lp as *const u8) else {
+        set_error(e::NOACCESS);
+        return -1;
+    };
+    let mask = u32::from_le_bytes(volume[12..16].try_into().unwrap());
+    if volume[..4] != 20u32.to_le_bytes()
+        || volume[4..8] != 2u32.to_le_bytes()
+        || volume[16..18] != 2u16.to_le_bytes()
+        || mask >= (1 << 26)
+        || !mask.is_power_of_two()
+    {
+        set_error(e::NOT_SUPPORTED);
+        return -1;
+    }
+    let tid = crate::teb::thread_id();
+    let windows: Vec<_> = targets().into_iter().filter_map(window::get).collect();
+    for w in windows {
+        let h = w.hwnd;
+        if !window::get(h).is_some_and(|live| Arc::ptr_eq(&w, &live))
+            || !misc::same_desktop(tid, w.tid)
+            || crate::advapi32::window_logon_id(w.tid) != luid
+            || (w.class.system && w.class.name.eq_ignore_ascii_case("IME"))
+        {
+            continue;
+        }
+        {
+            let d = w.data();
+            if d.destroying || d.message_only || d.style & (ws::CHILD | ws::POPUP) == ws::CHILD {
+                continue;
+            }
+        }
+        let mut copy = volume
+            .chunks_exact(2)
+            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+            .collect();
+        if send_timeout_impl(
+            h,
+            WM_DEVICECHANGE,
+            wp,
+            0,
+            SMTO_ABORTIFHUNG | SMTO_NOTIMEOUTIFNOTHUNG,
+            5000,
+            Some(&mut copy),
+        )
+        .is_none()
+            && !matches!(
+                crate::teb::last_error(),
+                e::TIMEOUT | e::INVALID_WINDOW_HANDLE
+            )
+        {
+            return -1;
+        }
+    }
+    1
+}
 
 // Only the local guest process and its interactive desktop can be enumerated.
 // Do not claim access to another desktop, a driver's queue or a logon LUID.
@@ -379,16 +456,23 @@ unsafe fn broadcast(
         set_error(e::INVALID_PARAMETER);
         return 0;
     }
-    if !recipients.is_null() && !guest::valid(recipients as usize, 4, false) {
-        set_error(e::NOACCESS);
-        return 0;
-    }
     let mask = if recipients.is_null() {
         0
     } else {
-        recipients.read_unaligned()
+        let Ok(bytes) = crate::kernel32::guest::read::<4>(recipients.cast()) else {
+            set_error(e::NOACCESS);
+            return 0;
+        };
+        u32::from_le_bytes(bytes)
     };
-    if !matches!(mask, 0 | 8) || flags & (0x04 | 0x80 | 0x400) != 0 {
+    if flags == DRIVE_FLAGS
+        && mask == 8
+        && msg == WM_DEVICECHANGE
+        && matches!(wp, misc::DBT_DEVICEARRIVAL | misc::DBT_DEVICEREMOVECOMPLETE)
+    {
+        return broadcast_drive(wp, lp, info, targets);
+    }
+    if !matches!(mask, 0 | 8) || flags & (0x04 | 0x80 | BSF_LUID) != 0 {
         log::warn!("BroadcastSystemMessage: unsupported recipients {mask:#x} or flags {flags:#x}");
         set_error(e::NOT_SUPPORTED);
         return -1;
@@ -706,6 +790,81 @@ mod tests {
         assert_eq!((result, error), (None, e::INVALID_WINDOW_HANDLE));
         assert_eq!(stale, None);
         assert!(empty);
+    }
+
+    #[test]
+    fn volume_copy_survives_early_reply_and_follows_recipient_identity() {
+        let _guard = TEST_SERIAL.lock().unwrap_or_else(|p| p.into_inner());
+        static RETURNED: AtomicBool = AtomicBool::new(false);
+        static OK: AtomicBool = AtomicBool::new(false);
+        unsafe extern "win64" fn receiver(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+            if msg != WM_DEVICECHANGE {
+                return defproc::DefWindowProcW(h, msg, wp, lp);
+            }
+            if ReplyMessage(1) == FALSE {
+                return 0;
+            }
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !RETURNED.load(Ordering::Acquire) && Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+            let data = (lp as *const [u32; 5]).read_unaligned();
+            OK.store(
+                RETURNED.load(Ordering::Acquire)
+                    && wp == misc::DBT_DEVICEARRIVAL
+                    && data == [20, 2, 0, 4, 2],
+                Ordering::Release,
+            );
+            1
+        }
+        RETURNED.store(false, Ordering::Release);
+        OK.store(false, Ordering::Release);
+        let (tx, rx) = mpsc::channel();
+        let owner = std::thread::spawn(move || unsafe {
+            let h = window::create_virtual_dialog_hwnd(
+                "DriveRecipient",
+                "",
+                0,
+                register_typed_host_wndproc(receiver),
+            );
+            assert_eq!(
+                crate::advapi32::ImpersonateAnonymousToken(-2isize as HANDLE),
+                TRUE
+            );
+            let id = crate::advapi32::window_logon_id(crate::teb::thread_id());
+            tx.send((h, id)).unwrap();
+            let q = current_queue();
+            let until = Instant::now() + Duration::from_secs(4);
+            while Instant::now() < until && !process_sent(&q) {
+                std::thread::yield_now();
+            }
+            crate::advapi32::RevertToSelf();
+            window::DestroyWindow(h as HWND);
+        });
+        let (h, recipient) = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        let sender = crate::advapi32::window_logon_id(crate::teb::thread_id());
+        assert_ne!(sender, recipient);
+        let mut volume = [20u32, 2, 0, 4, 2];
+        for (id, event) in [(sender, 0x8004), (recipient, 0x8000)] {
+            let mut info = [32u64, 0, 0, id];
+            let rc = unsafe {
+                broadcast(
+                    DRIVE_FLAGS,
+                    &mut 8,
+                    WM_DEVICECHANGE,
+                    event,
+                    volume.as_ptr() as LPARAM,
+                    info.as_mut_ptr().cast(),
+                    false,
+                    || vec![h],
+                )
+            };
+            assert_eq!(rc, 1);
+        }
+        volume.fill(0);
+        RETURNED.store(true, Ordering::Release);
+        owner.join().unwrap();
+        assert!(OK.load(Ordering::Acquire));
     }
 
     #[test]

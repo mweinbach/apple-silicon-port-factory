@@ -12,7 +12,8 @@ use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, Once, OnceLock, RwLock, R
 
 const TERM_NONE: u8 = 0;
 const TERM_REQUESTED: u8 = 1;
-const TERM_ACKED: u8 = 2;
+const TERM_DELIVERED: u8 = 2;
+const TERM_ACKED: u8 = 3;
 
 pub type ThreadProc = unsafe extern "win64" fn(*mut c_void) -> u32;
 pub type ApcProc = unsafe extern "win64" fn(usize);
@@ -110,7 +111,8 @@ pub struct ThreadObj {
     pub final_user_time: AtomicU64,
     /// Set by `NtSetInformationThread(ThreadHideFromDebugger)`.
     pub hide_from_debugger: AtomicBool,
-    /// Asynchronous termination state (`TERM_NONE`, `TERM_REQUESTED`, `TERM_ACKED`).
+    /// Only the target's signal handler can advance REQUESTED to DELIVERED.
+    /// A blocked signal must not cause a lock guard or wait to exit early.
     terminate_state: AtomicU8,
     /// Per-thread nesting depth of runtime critical sections where `SIGUSR1` must defer
     /// calling `pthread_exit` until all internal locks have been released. Mutated only
@@ -120,6 +122,9 @@ pub struct ThreadObj {
     /// Custom mmap stack allocation `(base_ptr, total_len)` owned by a `spawn`ed thread.
     /// Taken once by whichever exit path reaps it first (`finish_current_thread` or `terminate_thread`).
     stack_alloc: Mutex<Option<(usize, usize)>>,
+    /// The TEB and its private call-context owner travel together when a
+    /// guest switches fibers across host pthreads.
+    pub(crate) sspi_call: Mutex<Option<crate::heap::ProcessView>>,
     /// Current activity kind (`hitch::ActKind as u8`; 0 = idle). Lock-free for watchdog inspection.
     pub act_kind: AtomicU8,
     /// Monotonic timestamp (ns) when current activity began.
@@ -171,6 +176,7 @@ impl ThreadObj {
             terminate_state: AtomicU8::new(TERM_NONE),
             defer_terminate: AtomicU32::new(0),
             stack_alloc: Mutex::new(None),
+            sspi_call: Mutex::new(None),
             act_kind: AtomicU8::new(0),
             act_start_ns: AtomicU64::new(0),
             act_arg: AtomicU64::new(0),
@@ -448,9 +454,15 @@ impl Waitable for ThreadObj {
     }
 }
 
-fn notify_thread_exit(obj: &ThreadObj) {
+fn publish_thread_exit(obj: &ThreadObj, code: u32) {
+    let tid = obj.tid.load(Ordering::Relaxed) as u32;
+    crate::misc::mscorwks::abandon_mutexes(tid);
+    defer_lock(&obj.sspi_call).take();
+    {
+        let g = handles::wait_lock();
+        obj.exit_code.get(&g).get_or_insert(code);
+    }
     let wake = if crate::wait_trace::enabled() {
-        let tid = obj.tid.load(Ordering::Relaxed) as u32;
         Some(crate::wait_trace::record_signal_and_stamp(
             crate::wait_trace::WaitObjKind::Thread,
             obj.obj_id,
@@ -553,21 +565,21 @@ fn enqueue_stack_reap_for(obj: &ThreadObj, pthread: usize) -> bool {
 
 #[inline(always)]
 unsafe fn try_exit_if_terminated(obj: *const ThreadObj) {
-    if (*obj).terminate_state.load(Ordering::Acquire) == TERM_REQUESTED
+    if (*obj).terminate_state.load(Ordering::Acquire) == TERM_DELIVERED
         && (*obj)
             .terminate_state
-            .compare_exchange(TERM_REQUESTED, TERM_ACKED, Ordering::AcqRel, Ordering::Acquire)
+            .compare_exchange(TERM_DELIVERED, TERM_ACKED, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
     {
         libc::pthread_exit(std::ptr::null_mut());
     }
 }
 
-/// Returns `true` if `TerminateThread` has requested termination of the current thread.
+/// A delivered termination signal must interrupt deferred runtime waits.
 #[inline(always)]
 pub(crate) fn is_current_terminate_requested() -> bool {
     let p = ACT_SLOT.with(|c| c.get());
-    !p.is_null() && unsafe { (*p).terminate_state.load(Ordering::Acquire) != TERM_NONE }
+    !p.is_null() && unsafe { (*p).terminate_state.load(Ordering::Acquire) == TERM_DELIVERED }
 }
 
 /// Increment the current thread's termination-deferral nesting depth.
@@ -694,6 +706,9 @@ extern "C" fn sigusr1_terminate_handler(_sig: libc::c_int) {
     let p = ACT_SLOT.with(|c| c.get());
     if !p.is_null() {
         unsafe {
+            let _ = (*p).terminate_state.compare_exchange(
+                TERM_REQUESTED, TERM_DELIVERED, Ordering::AcqRel, Ordering::Acquire,
+            );
             if (*p).defer_terminate.load(Ordering::Relaxed) == 0 {
                 try_exit_if_terminated(p);
             }
@@ -729,14 +744,8 @@ pub fn terminate_thread(obj: &Arc<ThreadObj>, code: u32) -> bool {
         let t = teb::current_raw();
         let pthread = unsafe { libc::pthread_self() as usize };
         obj.pthread.store(0, Ordering::Release);
-        {
-            let g = handles::wait_lock();
-            let slot = obj.exit_code.get(&g);
-            if slot.is_none() {
-                *slot = Some(code);
-            }
-        }
-        notify_thread_exit(obj);
+        crate::user32::message::retire_terminated_queue(obj.tid.load(Ordering::Acquire) as u32);
+        publish_thread_exit(obj, code);
         obj.teb.store(0, Ordering::Relaxed);
         // Push retired CPU sample BEFORE removing `obj` from `THREADS` so a concurrent
         // `all_threads()` followed by `take_retired_thread_samples()` can never miss the thread.
@@ -830,11 +839,9 @@ pub fn terminate_thread(obj: &Arc<ThreadObj>, code: u32) -> bool {
             };
             if !confirmed {
                 // Atomically cancel only if the target did not just commit to exiting.
-                if obj
-                    .terminate_state
-                    .compare_exchange(TERM_REQUESTED, TERM_NONE, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-                {
+                if obj.terminate_state.fetch_update(Ordering::AcqRel, Ordering::Acquire, |s| {
+                    matches!(s, TERM_REQUESTED | TERM_DELIVERED).then_some(TERM_NONE)
+                }) != Err(TERM_ACKED) && obj.exit_code().is_none() {
                     // Do not publish an exit code or signal waiters when the target thread
                     // has not confirmed termination (e.g. SIGUSR1 blocked or signal delivery
                     // failed) — otherwise callers waiting on the handle could free resources
@@ -851,14 +858,10 @@ pub fn terminate_thread(obj: &Arc<ThreadObj>, code: u32) -> bool {
     }
 
     obj.mark_exiting();
-    {
-        let g = handles::wait_lock();
-        let slot = obj.exit_code.get(&g);
-        if slot.is_none() {
-            *slot = Some(code);
-        }
+    if !was_starting && obj.terminate_state.load(Ordering::Acquire) == TERM_ACKED {
+        crate::user32::message::retire_terminated_queue(obj.tid.load(Ordering::Acquire) as u32);
     }
-    notify_thread_exit(obj);
+    publish_thread_exit(obj, code);
     record_retired_thread_sample(obj, false);
     defer_lock(&THREADS).retain(|o| !Arc::ptr_eq(o, obj));
     if !was_starting && obj.terminate_state.load(Ordering::Acquire) == TERM_ACKED {
@@ -1190,7 +1193,12 @@ extern "C" fn thread_main(arg: *mut c_void) -> *mut c_void {
     if !obj.wait_resumed() {
         ACT_SLOT.with(|c| c.set(std::ptr::null()));
         CURRENT.with(|c| *c.borrow_mut() = None);
-        obj.teb.store(0, Ordering::Relaxed);
+        // The terminating caller may not have removed us from THREADS
+        // yet. Finish any in-flight TLS slot initialization before free.
+        {
+            let _threads = defer_lock(&THREADS);
+            obj.teb.store(0, Ordering::Relaxed);
+        }
         unsafe {
             teb::uninstall();
             if !t.is_null() {
@@ -1231,6 +1239,8 @@ pub fn finish_current_thread(code: u32) {
     // Release inherited Shell, OLE and error references while guest TLS,
     // the TEB, and modules containing IUnknown::Release are still live.
     unsafe {
+        crate::misc::shdocvw::clear_thread_desktops();
+        crate::misc::imm32::clear_thread_state();
         crate::misc::shcore::clear_thread_state();
         crate::misc::ole32::clear_thread_state();
     }
@@ -1245,13 +1255,13 @@ pub fn finish_current_thread(code: u32) {
     discard_current_fls();
     // DllMain can still use RPC allocators during DLL_THREAD_DETACH.
     crate::misc::rpcrt4::clear_thread_state();
+    // Unlike adopted threads, CreateThread workers have no AdoptGuard.
+    // Retire USER state before waiters can observe a signaled thread.
+    unsafe { crate::misc::msctf::retire_thread_state(teb::thread_id()) };
+    crate::user32::message::detach_queue(teb::thread_id());
     if let Some(ref obj) = obj {
         obj.pthread.store(0, Ordering::Release);
-        {
-            let g = handles::wait_lock();
-            *obj.exit_code.get(&g) = Some(code);
-        }
-        notify_thread_exit(obj);
+        publish_thread_exit(obj, code);
         obj.teb.store(0, Ordering::Relaxed);
         // Push retired CPU sample BEFORE removing `obj` from `THREADS` so a concurrent
         // `all_threads()` followed by `take_retired_thread_samples()` can never miss the thread.
@@ -1402,19 +1412,57 @@ pub fn queue_io_completion_apc_with_flags(
 // TLS slots (TEB.TlsSlots / TlsExpansionSlots)
 // ---------------------------------------------------------------------------
 
-static TLS_BITMAP: Mutex<[bool; teb::TLS_MINIMUM_AVAILABLE + teb::TLS_EXPANSION_SLOTS]> =
-    Mutex::new([false; teb::TLS_MINIMUM_AVAILABLE + teb::TLS_EXPANSION_SLOTS]);
+#[derive(Clone, Copy, PartialEq)]
+enum TlsSlot {
+    Free,
+    Guest,
+    Runtime,
+}
+const TLS_COUNT: usize = teb::TLS_MINIMUM_AVAILABLE + teb::TLS_EXPANSION_SLOTS;
+static TLS_BITMAP: Mutex<[TlsSlot; TLS_COUNT]> = Mutex::new([TlsSlot::Free; TLS_COUNT]);
 
 pub const TLS_OUT_OF_INDEXES: u32 = 0xFFFF_FFFF;
 
 pub fn tls_alloc() -> u32 {
+    allocate_tls(TlsSlot::Guest, TLS_COUNT)
+}
+
+/// Process-lifetime inline TLS index for a builtin. A guest can read or
+/// overwrite the value, but cannot free the index and reassign its owner.
+pub(crate) struct RuntimeTls(Mutex<Option<u32>>);
+
+impl RuntimeTls {
+    pub(crate) const fn new() -> Self {
+        Self(Mutex::new(None))
+    }
+
+    pub(crate) fn index(&self) -> Option<u32> {
+        // Adopt foreign threads before taking the lock: attachment can
+        // call back into a builtin. Don't cache temporary slot exhaustion.
+        teb::current();
+        let mut slot = defer_lock(&self.0);
+        if slot.is_none() {
+            let i = allocate_tls(TlsSlot::Runtime, teb::TLS_MINIMUM_AVAILABLE);
+            if i != TLS_OUT_OF_INDEXES {
+                *slot = Some(i);
+            }
+        }
+        *slot
+    }
+}
+
+fn allocate_tls(owner: TlsSlot, limit: usize) -> u32 {
+    let current = teb::current();
     let mut b = defer_lock(&TLS_BITMAP);
-    match b.iter().position(|x| !*x) {
+    match b[..limit].iter().position(|x| *x == TlsSlot::Free) {
         Some(i) => {
-            b[i] = true;
-            // New slots must read as NULL in every thread.
-            for t in all_tebs().into_iter().chain(std::iter::once(teb::current())) {
-                unsafe { tls_slot_ptr(t, i as u32, false).map(|p| *p = 0) };
+            b[i] = owner;
+            // Keep the thread list locked until the last slot write. A
+            // snapshot of TEB addresses can outlive a terminating worker.
+            let threads = defer_lock(&THREADS);
+            let live = threads.iter().map(|t| t.teb.load(Ordering::Relaxed) as *mut u8);
+            for t in live.filter(|t| !t.is_null()).chain(std::iter::once(current)) {
+                unsafe { tls_slot_ptr(t, i as u32, false).map(|p| p.write_unaligned(0)) };
             }
             i as u32
         }
@@ -1425,8 +1473,8 @@ pub fn tls_alloc() -> u32 {
 pub fn tls_free(i: u32) -> bool {
     let mut b = defer_lock(&TLS_BITMAP);
     match b.get_mut(i as usize) {
-        Some(x) if *x => {
-            *x = false;
+        Some(x) if *x == TlsSlot::Guest => {
+            *x = TlsSlot::Free;
             true
         }
         _ => false,
@@ -1434,7 +1482,7 @@ pub fn tls_free(i: u32) -> bool {
 }
 
 pub fn tls_valid(i: u32) -> bool {
-    defer_lock(&TLS_BITMAP).get(i as usize).copied().unwrap_or(false)
+    defer_lock(&TLS_BITMAP).get(i as usize).is_some_and(|x| *x != TlsSlot::Free)
 }
 
 /// Pointer to slot `i` in `teb` (allocating the expansion array if `create`).
@@ -1464,17 +1512,30 @@ pub unsafe fn tls_slot_ptr(t: *mut u8, i: u32, create: bool) -> Option<*mut usiz
 
 pub type FlsCallback = unsafe extern "win64" fn(*mut c_void);
 const MAX_FLS_SLOTS: usize = 4096;
-static FLS_ALLOC_LOCK: Mutex<()> = Mutex::new(());
+// Protected by the allocator lock. Builtin indices live for the process;
+// guest FlsFree must not redirect their cleanup to a replacement callback.
+static FLS_RESERVED: Mutex<[bool; MAX_FLS_SLOTS]> = Mutex::new([false; MAX_FLS_SLOTS]);
 static FLS_ALLOCATED: [AtomicBool; MAX_FLS_SLOTS] = [const { AtomicBool::new(false) }; MAX_FLS_SLOTS];
 static FLS_CALLBACKS: [AtomicUsize; MAX_FLS_SLOTS] = [const { AtomicUsize::new(0) }; MAX_FLS_SLOTS];
 pub const FLS_OUT_OF_INDEXES: u32 = 0xFFFF_FFFF;
 
 pub fn fls_alloc(cb: Option<FlsCallback>) -> u32 {
-    let _g = defer_lock(&FLS_ALLOC_LOCK);
+    allocate_fls(cb, false)
+}
+
+pub(crate) fn reserve_runtime_fls(cb: FlsCallback) -> Option<u32> {
+    crate::register_native_va(cb as usize as u64, cb as usize);
+    let index = allocate_fls(Some(cb), true);
+    (index != FLS_OUT_OF_INDEXES).then_some(index)
+}
+
+fn allocate_fls(cb: Option<FlsCallback>, runtime: bool) -> u32 {
+    let mut reserved = defer_lock(&FLS_RESERVED);
     // Wine 12.0-rc2 dlls/ntdll/thread.c, RtlFlsAlloc: index zero is
     // reserved, including when the first callback passed in is NULL.
     for i in 1..MAX_FLS_SLOTS {
         if !FLS_ALLOCATED[i].load(Ordering::Relaxed) {
+            reserved[i] = runtime;
             FLS_CALLBACKS[i].store(cb.map_or(0, |f| f as usize), Ordering::Relaxed);
             FLS_ALLOCATED[i].store(true, Ordering::Release);
             return i as u32;
@@ -1489,8 +1550,8 @@ pub fn fls_free(i: u32) -> bool {
         return false;
     }
     let cb = {
-        let _g = defer_lock(&FLS_ALLOC_LOCK);
-        if !FLS_ALLOCATED[idx].load(Ordering::Relaxed) {
+        let reserved = defer_lock(&FLS_RESERVED);
+        if reserved[idx] || !FLS_ALLOCATED[idx].load(Ordering::Relaxed) {
             return false;
         }
         let cb = FLS_CALLBACKS[idx].swap(0, Ordering::Relaxed);

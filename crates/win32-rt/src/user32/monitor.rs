@@ -14,7 +14,7 @@ use std::sync::Mutex;
 mod config;
 // @exports SetDisplayConfig
 pub use config::SetDisplayConfig;
-pub(crate) use config::{monitors as guest_monitors, set_dpi_steps};
+pub(crate) use config::{headless_raster, monitors as guest_monitors, set_dpi_steps, target_boot_persistence};
 
 const HMONITOR_BASE: usize = 0x1000_0000;
 const MONITOR_DEFAULTTONULL: u32 = 0;
@@ -557,8 +557,12 @@ pub unsafe extern "win64" fn EnumDisplaySettingsExA(device: LPCSTR, mode: u32, d
 
 /// Existing virtual CCD monitor interface, shared with the target-name
 /// packet. This guest identity is independent of physical hardware.
-fn monitor_interface_name(id: usize) -> String {
+pub(crate) fn monitor_interface_name(id: usize) -> String {
     format!("\\\\?\\DISPLAY#APP0001#4&1a2b3c&0&UID{}#{{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}}", id + 1)
+}
+
+pub(crate) fn virtual_resolution_disabled(id: usize) -> bool {
+    config::target_disable_virtual_resolution(id)
 }
 
 fn display_device_info(device: Option<&str>, dev_num: u32, interface: bool) -> Option<(String, String, u32, String, String)> {

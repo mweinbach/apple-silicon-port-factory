@@ -278,11 +278,20 @@ pub use self::io_pipe::{
 
 #[path = "ntdll/user_process.rs"]
 pub(crate) mod user_process;
+#[path = "ntdll/passive582.rs"]
+pub(crate) mod passive582;
+// @exports NtCreateProcessEx
+pub use self::passive582::NtCreateProcessEx;
 // @exports NtCreateUserProcess NtGetNextProcess NtResumeProcess NtSuspendProcess
 // @exports RtlCreateUserProcess
 pub use self::user_process::{
     NtCreateUserProcess, NtGetNextProcess, NtResumeProcess, NtSuspendProcess, RtlCreateUserProcess,
 };
+
+#[path = "ntdll/csr.rs"]
+mod csr;
+// @exports CsrClientCallServer
+pub use self::csr::CsrClientCallServer;
 
 #[path = "ntdll/extra_local.rs"]
 mod extra_local;
@@ -743,6 +752,7 @@ pub(crate) fn kmt_attributes(
 
 #[path = "ntdll/sync_objects.rs"]
 mod sync_objects;
+pub(crate) use sync_objects::find_named as find_named_object;
 // @exports NtCancelTimer NtCreateMutant NtCreateSemaphore NtOpenEvent NtOpenMutant NtOpenSemaphore
 // @exports NtOpenTimer NtPulseEvent NtQueryEvent NtQueryIoCompletion NtQueryMutant NtQuerySemaphore
 // @exports NtQueryTimer NtReleaseMutant NtResetEvent NtSetEventBoostPriority NtSetInformationObject
@@ -1023,7 +1033,7 @@ pub use self::token_access::{
 };
 
 #[path = "ntdll/lpc.rs"]
-mod lpc;
+pub(crate) mod lpc;
 // @exports NtAcceptConnectPort NtAlpcAcceptConnectPort NtAlpcConnectPort NtAlpcCreatePort
 // @exports NtAlpcDisconnectPort NtAlpcImpersonateClientOfPort NtAlpcSendWaitReceivePort
 // @exports NtCompleteConnectPort NtConnectPort NtCreatePort NtImpersonateClientOfPort NtListenPort
@@ -1246,7 +1256,7 @@ pub fn ntstatus_to_win32(s: u32) -> u32 {
         }
         0xC000_001A => err::ERROR_INVALID_PARAMETER, // STATUS_UNABLE_TO_FREE_VM
         0xC000_001F => err::ERROR_ACCESS_DENIED, // STATUS_INVALID_VIEW_SIZE
-        0xC000_0022 | 0xC000_00BA => err::ERROR_ACCESS_DENIED, // STATUS_ACCESS_DENIED | STATUS_FILE_IS_A_DIRECTORY
+        0xC000_0022 | 0xC000_00BA | 0xC000_010A => err::ERROR_ACCESS_DENIED,
         0xC000_0023 => err::ERROR_INSUFFICIENT_BUFFER,
         0xC000_0024 => err::ERROR_INVALID_HANDLE,
         0xC000_002A => 158, // STATUS_NOT_LOCKED
@@ -1272,6 +1282,7 @@ pub fn ntstatus_to_win32(s: u32) -> u32 {
         0xC000_00A6 => 1347, // STATUS_CANT_OPEN_ANONYMOUS
         0xC000_00A8 => 1349, // STATUS_BAD_TOKEN_TYPE
         0xC000_02B3 => 629, // STATUS_CANT_ENABLE_DENY_ONLY
+        0xC000_02EB => 641, // STATUS_SYSTEM_SHUTDOWN -> ERROR_SYSTEM_SHUTDOWN
         0xC000_0353 => 642, // STATUS_PORT_NOT_SET
         0xC000_0354 => 1284, // STATUS_DEBUGGER_INACTIVE
         0xC000_0060 => 1313, // STATUS_NO_SUCH_PRIVILEGE
@@ -1361,6 +1372,9 @@ unsafe fn rusage_process_times_100ns() -> Option<(u64, u64)> {
 }
 
 pub unsafe extern "win64" fn NtQueryInformationProcess(h: HANDLE, class: u32, out: *mut u8, len: u32, ret: *mut u32) -> NTSTATUS {
+    if let Some(status) = passive582::query(h, false, class, out, len as usize, ret.cast()) {
+        return status;
+    }
     let put_ret = |n: u32| {
         if !ret.is_null() {
             std::ptr::write_unaligned(ret, n);
@@ -2618,18 +2632,10 @@ pub unsafe extern "win64" fn NtAllocateVirtualMemoryEx(
     })
 }
 
-pub unsafe extern "win64" fn RtlQueryWnfStateData(
-    change_stamp: *mut u32,
-    _state_name: u64,
-    _cb: *const c_void,
-    _ctx: *mut c_void,
-    _type_id: *const c_void,
-) -> NTSTATUS {
-    if !change_stamp.is_null() {
-        *change_stamp = 0;
-    }
-    0xC000_0034u32 as i32 // STATUS_OBJECT_NAME_NOT_FOUND
-}
+#[path = "ntdll/wnf682.rs"]
+pub(crate) mod wnf682;
+// @exports NtQueryWnfStateData RtlQueryWnfStateData
+pub use wnf682::{NtQueryWnfStateData, RtlQueryWnfStateData};
 
 pub unsafe extern "win64" fn RtlSubscribeWnfStateChangeNotification(
     sub_out: *mut usize,
@@ -2752,7 +2758,7 @@ pub unsafe extern "win64" fn EtwRegisterTraceGuidsW(
 }
 
 pub unsafe extern "win64" fn EtwUnregisterTraceGuids(registration: u64) -> u32 {
-    crate::advapi32::classic_unregister(registration)
+    crate::advapi32::classic_unregister_guest(registration)
 }
 
 pub unsafe extern "win64" fn EtwEventRegister(
@@ -3001,6 +3007,9 @@ pub unsafe extern "win64" fn NtReadVirtualMemory(
     size: usize,
     bytes_read: *mut usize,
 ) -> NTSTATUS {
+    if let Some(status) = passive582::read_snapshot(proc_, base_addr as usize, buffer, size, bytes_read) {
+        return status;
+    }
     if let Err(e) = crate::kernel32::memory::check_vm_process_handle(proc_) {
         return vm_err_to_ntstatus(e);
     }
@@ -3144,17 +3153,23 @@ pub unsafe extern "win64" fn NtOpenProcess(
     if out_handle.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
+    use crate::kernel32::guest;
+    let Some(output) = guest::OutputBatch::capture([(out_handle as usize, 8)]) else {
+        return STATUS_ACCESS_VIOLATION;
+    };
     if client_id.is_null() {
-        std::ptr::write_unaligned(out_handle, std::ptr::null_mut());
+        output.publish([&[0; 8]]);
         return STATUS_INVALID_PARAMETER;
     }
-    let cid = client_id as *const u8;
-    let pid = std::ptr::read_unaligned(cid as *const usize) as u32;
-    let tid = std::ptr::read_unaligned(cid.add(8) as *const usize) as u32;
-    let inherit_flags = if (object_attributes_flags(obj_attr) & OBJ_INHERIT) != 0 {
-        crate::handles::HANDLE_FLAG_INHERIT
-    } else {
-        0
+    let Ok(cid) = guest::read::<16>(client_id.cast()) else { return STATUS_ACCESS_VIOLATION };
+    let pid = u64::from_le_bytes(cid[..8].try_into().unwrap());
+    let tid = u64::from_le_bytes(cid[8..].try_into().unwrap());
+    let (Ok(pid), Ok(tid)) = (u32::try_from(pid), u32::try_from(tid)) else {
+        return STATUS_INVALID_CID;
+    };
+    let inherit_flags = match user_process::unnamed_handle_flags(obj_attr) {
+        Ok(f) => f,
+        Err(status) => return status,
     };
     let grant = if access == 0 { 0 } else {
         match user_process::map_process_access(access) {
@@ -3164,33 +3179,33 @@ pub unsafe extern "win64" fn NtOpenProcess(
     };
     let self_pid = std::process::id();
     let tid_valid = |t: u32| t == teb::thread_id() || crate::thread::find_by_tid(t).is_some();
-    if pid == 0 && tid == 0 {
-        std::ptr::write_unaligned(out_handle, std::ptr::null_mut());
+    let obj: Option<std::sync::Arc<dyn crate::handles::KObject>> =
+        if (pid == self_pid && tid == 0) || ((pid == self_pid || pid == 0) && tid != 0 && tid_valid(tid)) {
+            Some(crate::kernel32::process::current_process_object())
+        } else if pid != 0 && tid == 0 {
+            let _defer = crate::thread::TerminateDeferGuard::enter();
+            if let Some((h, obj)) = passive582::open(pid, grant, inherit_flags) {
+                if !output.publish([&(h as usize).to_le_bytes()]) {
+                    crate::handles::close_owned(h, &*obj);
+                    return STATUS_ACCESS_VIOLATION;
+                }
+                return STATUS_SUCCESS;
+            }
+            crate::kernel32::process::find_child_process(pid).map(|p| p as std::sync::Arc<dyn crate::handles::KObject>)
+        } else {
+            None
+        };
+    let Some(obj) = obj else {
+        output.publish([&[0; 8]]);
         return STATUS_INVALID_CID;
+    };
+    let h = crate::handles::insert_with_flags(obj.clone(), inherit_flags);
+    user_process::record_handle_access(h, grant);
+    if !output.publish([&(h as usize).to_le_bytes()]) {
+        crate::handles::close_owned(h, &*obj);
+        return STATUS_ACCESS_VIOLATION;
     }
-    if pid == self_pid || (pid == 0 && tid_valid(tid)) {
-        if tid != 0 && !tid_valid(tid) {
-            std::ptr::write_unaligned(out_handle, std::ptr::null_mut());
-            return STATUS_INVALID_CID;
-        }
-        let h = crate::handles::insert_with_flags(
-            crate::kernel32::process::current_process_object(),
-            inherit_flags,
-        );
-        user_process::record_handle_access(h, grant);
-        std::ptr::write_unaligned(out_handle, h);
-        return STATUS_SUCCESS;
-    }
-    if tid == 0 {
-        if let Some(child) = crate::kernel32::process::find_child_process(pid) {
-            let h = crate::handles::insert_with_flags(child, inherit_flags);
-            user_process::record_handle_access(h, grant);
-            std::ptr::write_unaligned(out_handle, h);
-            return STATUS_SUCCESS;
-        }
-    }
-    std::ptr::write_unaligned(out_handle, std::ptr::null_mut());
-    STATUS_INVALID_CID
+    STATUS_SUCCESS
 }
 
 pub unsafe extern "win64" fn NtOpenThread(
@@ -3500,6 +3515,23 @@ pub unsafe extern "win64" fn NtCreateSection(
 ) -> NTSTATUS {
     if section_handle.is_null() {
         return STATUS_INVALID_PARAMETER;
+    }
+    if allocation_attributes == passive582::SEC_IMAGE {
+        if section_page_protection != 2 {
+            return STATUS_NOT_SUPPORTED;
+        }
+        if !maximum_size.is_null() {
+            match crate::kernel32::guest::read::<8>(maximum_size.cast()) {
+                Ok(bytes) if i64::from_le_bytes(bytes) == 0 => {}
+                Ok(_) => return STATUS_NOT_SUPPORTED,
+                Err(_) => return STATUS_ACCESS_VIOLATION,
+            }
+        }
+        let flags = match user_process::unnamed_handle_flags(object_attributes) {
+            Ok(f) => f,
+            Err(status) => return status,
+        };
+        return passive582::create_section(section_handle, desired_access, file_handle, flags);
     }
     if crate::kernel32::memory::inaccessible(section_handle as usize, 8, true).is_some()
         || (!object_attributes.is_null() && crate::kernel32::memory::inaccessible(object_attributes as usize, 48, false).is_some())
@@ -4887,7 +4919,9 @@ fn nt_canonical_object_type_name(raw: &'static str) -> &'static str {
 }
 
 fn object_nt_name(obj: &std::sync::Arc<dyn crate::handles::KObject>) -> Option<String> {
-    if let Some(name) = keyed::name(&**obj) {
+    if let Some(name) = keyed::name(&**obj)
+        .or_else(|| crate::misc::win32u::kmt::dispmgr496::name(&**obj))
+    {
         return Some(format!(r"\BaseNamedObjects\{name}"));
     }
     if let Some(f) = obj.as_any().downcast_ref::<crate::kernel32::file::FileObj>() {
@@ -4937,8 +4971,13 @@ pub unsafe extern "win64" fn NtQueryObject(
     const OBJECT_NAME_HEADER_SIZE: usize = 16;
     const OBJECT_TYPE_HEADER_SIZE: usize = 104;
     const OBJECT_HANDLE_FLAG_INFO_SIZE: usize = 2;
+    use crate::misc::win32u::kmt::dispmgr496;
+    let writable = |size| crate::kernel32::memory::inaccessible(object_information as usize, size, true).is_none();
 
     if !return_length.is_null() {
+        if crate::kernel32::memory::inaccessible(return_length as usize, 4, true).is_some() {
+            return STATUS_ACCESS_VIOLATION;
+        }
         std::ptr::write_unaligned(return_length, 0);
     }
     let (type_name, name_opt, flags, granted_access, handle_count, pointer_count): (
@@ -4967,7 +5006,14 @@ pub unsafe extern "win64" fn NtQueryObject(
         } else {
             None
         };
-        let (access, hcnt, pointers) = keyed::basic_info(&*obj).unwrap_or_else(|| {
+        let (access, hcnt, pointers) = keyed::basic_info(&*obj)
+            .or_else(|| lpc::basic_info(&*obj))
+            .or_else(|| passive582::basic_info(&*obj))
+            .or_else(|| dispmgr496::basic_info(&*obj))
+            .or_else(|| crate::misc::win32u::kmt::resource_basic_info(&*obj))
+            .or_else(|| crate::misc::win32u::sink68::sink_basic_info(&*obj))
+            .or_else(|| crate::misc::win32u::share286::basic_info(&*obj))
+            .unwrap_or_else(|| {
             let access = obj
                 .as_any()
                 .downcast_ref::<crate::kernel32::file::FileObj>()
@@ -4980,7 +5026,6 @@ pub unsafe extern "win64" fn NtQueryObject(
                 .or_else(|| user_process::granted_access_for_handle(handle))
                 .unwrap_or(match obj.type_name() {
                     "Job" => 0x001F_003F,
-                    "ALPC Port" => 0x001F_0001,
                     _ => 0x001F_0003,
                 });
             let strong = std::sync::Arc::strong_count(&obj) as u32;
@@ -5005,7 +5050,7 @@ pub unsafe extern "win64" fn NtQueryObject(
             if (object_information_length as usize) < OBJECT_BASIC_INFO_SIZE {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
-            if object_information.is_null() {
+            if !writable(OBJECT_BASIC_INFO_SIZE) {
                 return STATUS_ACCESS_VIOLATION;
             }
             let name_len = match &name_opt {
@@ -5036,7 +5081,7 @@ pub unsafe extern "win64" fn NtQueryObject(
             if (object_information_length as usize) < needed {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
-            if object_information.is_null() {
+            if !writable(needed) {
                 return STATUS_ACCESS_VIOLATION;
             }
             std::ptr::write_bytes(object_information, 0, needed);
@@ -5061,7 +5106,7 @@ pub unsafe extern "win64" fn NtQueryObject(
             if (object_information_length as usize) < needed {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
-            if object_information.is_null() {
+            if !writable(needed) {
                 return STATUS_ACCESS_VIOLATION;
             }
             std::ptr::write_bytes(object_information, 0, needed);
@@ -5071,7 +5116,24 @@ pub unsafe extern "win64" fn NtQueryObject(
             std::ptr::write_unaligned(object_information.add(0) as *mut u16, str_bytes);
             std::ptr::write_unaligned(object_information.add(2) as *mut u16, max_bytes);
             std::ptr::write_unaligned(object_information.add(8) as *mut *mut u16, buf_ptr);
-            std::ptr::write_unaligned(object_information.add(84) as *mut u32, 0x001F_FFFFu32);
+            if type_name == "ALPC Port" {
+                object_information.add(68).cast::<[u32; 4]>().write_unaligned(lpc::MAPPING);
+                object_information.add(84).cast::<u32>().write_unaligned(lpc::PORT_ALL_ACCESS);
+            } else if type_name == dispmgr496::TYPE_NAME {
+                object_information.add(64).cast::<u32>().write_unaligned(0x100);
+                object_information.add(68).cast::<[u32; 4]>().write_unaligned(dispmgr496::MAPPING);
+                object_information.add(84).cast::<u32>().write_unaligned(dispmgr496::VALID_ACCESS);
+            } else if type_name == crate::misc::win32u::kmt::RESOURCE_TYPE_NAME {
+                object_information.add(64).cast::<u32>().write_unaligned(0x100);
+                object_information.add(68).cast::<[u32; 4]>().write_unaligned(crate::misc::win32u::kmt::RESOURCE_MAPPING);
+                object_information.add(84).cast::<u32>().write_unaligned(crate::misc::win32u::kmt::RESOURCE_VALID_ACCESS);
+            } else if type_name == "CompositionInputSink" {
+                let mapping = crate::misc::win32u::sink68::SINK_MAPPING;
+                object_information.add(68).cast::<[u32; 4]>().write_unaligned(mapping);
+                object_information.add(84).cast::<u32>().write_unaligned(mapping[3]);
+            } else {
+                object_information.add(84).cast::<u32>().write_unaligned(0x001F_FFFF);
+            }
             std::ptr::copy_nonoverlapping(wide_z.as_ptr().cast::<u8>(), buf_ptr.cast::<u8>(), wide_z.len() * 2);
             STATUS_SUCCESS
         }
@@ -5083,7 +5145,7 @@ pub unsafe extern "win64" fn NtQueryObject(
             if (object_information_length as usize) != OBJECT_HANDLE_FLAG_INFO_SIZE {
                 return STATUS_INFO_LENGTH_MISMATCH;
             }
-            if object_information.is_null() {
+            if !writable(OBJECT_HANDLE_FLAG_INFO_SIZE) {
                 return STATUS_ACCESS_VIOLATION;
             }
             std::ptr::write_unaligned(
@@ -6163,6 +6225,11 @@ pub unsafe extern "win64" fn NtQuerySection(
     const SECTION_QUERY: u32 = 1;
     const SECTION_BASIC_INFO_SIZE: usize = 24;
     const SECTION_IMAGE_INFO_SIZE: usize = 64;
+
+    if let Some(status) = passive582::query(section_handle, true, section_information_class,
+        section_information, section_information_length, return_length.cast()) {
+        return status;
+    }
 
     if !return_length.is_null() {
         std::ptr::write_unaligned(return_length, 0);

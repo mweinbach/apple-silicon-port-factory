@@ -568,7 +568,7 @@ mod tests {
         }
 
         // Withheld UI/external/absent exports remain Wine exception thunks.
-        for ord in (1u16..=9).chain(19..=21) {
+        for ord in (2u16..=3).chain(19..=21) {
             let thunk = crate::lookup_ordinal("mpr.dll", ord).expect("withheld ordinal thunk");
             assert!(
                 crate::is_wine_stub(thunk),
@@ -579,7 +579,6 @@ mod tests {
             "WNetFMXEditPerm",
             "WNetFMXGetPermHelp",
             "WNetGetHomeDirectoryA",
-            "WNetPropertyDialogA",
         ] {
             let thunk = crate::lookup("mpr.dll", name).expect("withheld named thunk");
             assert!(

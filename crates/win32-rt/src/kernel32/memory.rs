@@ -22,6 +22,9 @@ pub use controls::{
 mod working_set;
 pub(super) use working_set::trim_guest_private_pages;
 
+mod batch_view;
+pub(crate) use batch_view::ReadOnlyBatchView;
+
 pub unsafe extern "win64" fn AddSecureMemoryCacheCallback(callback: usize) -> BOOL {
     let status = crate::ntdll::RtlRegisterSecureMemoryCacheCallback(callback);
     if status != 0 {
@@ -296,8 +299,9 @@ struct Alloc {
     builtin_image: bool,
     write_watch: bool,
     placeholder: Placeholder,
-    /// Zero until tracked. Odd IDs belong to runtime reservations; even
-    /// IDs identify ordinary VirtualAlloc views borrowed by guest heaps.
+    /// Zero until tracked. Odd IDs belong to runtime reservations and
+    /// read-only batch views; even IDs identify borrowed VirtualAlloc
+    /// views or PE image registrations.
     generation: u64,
 }
 
@@ -348,9 +352,10 @@ impl VmState {
     /// non-executable backing on ARM64, including when restoring an RX thunk
     /// after a guest patch or consuming a guard on a sibling subpage.
     fn host_page_protection(&self, page: usize, prot: i32) -> i32 {
-        if cfg!(target_arch = "aarch64")
-            && prot & libc::PROT_EXEC != 0
-            && self.alloc_containing(page).is_some_and(|(_, view)| view.builtin_image)
+        if prot & libc::PROT_EXEC != 0
+            && self.alloc_containing(page).is_some_and(|(_, view)| {
+                view.is_code_heap() || (cfg!(target_arch = "aarch64") && view.builtin_image)
+            })
         {
             prot & !libc::PROT_EXEC
         } else {
@@ -368,6 +373,20 @@ impl VmState {
         let host_end = end.checked_next_multiple_of(HOST_PAGE)?;
         (view.kind == MEM_PRIVATE && (end..host_end).contains(&addr)).then_some(host_end)
     }
+    /// Same host-page tail padding check for both private reservations and
+    /// kernel-owned read-only batch views so guests cannot query or
+    /// `VirtualProtect` the trailing host subpages.
+    fn owned_padding_end(&self, addr: usize) -> Option<usize> {
+        if HOST_PAGE == PAGE {
+            return None;
+        }
+        let (&base, view) = self.allocs.range(..=addr).next_back()?;
+        let end = base.checked_add(view.size)?;
+        let host_end = end.checked_next_multiple_of(HOST_PAGE)?;
+        ((view.kind == MEM_PRIVATE || view.is_readonly_batch_view())
+            && (end..host_end).contains(&addr))
+            .then_some(host_end)
+    }
     /// Scan exact segment boundaries. An image's access flags may change
     /// before the end of a guest page. Host-owned stack and heap spans are
     /// eligible only for direct copies, never for a guest staging alias.
@@ -382,7 +401,7 @@ impl VmState {
                 }
                 at = end.min(seg.end);
             } else {
-                if guest_only || self.alloc_containing(at).is_some() || self.private_padding_end(at).is_some() {
+                if guest_only || self.alloc_containing(at).is_some() || self.owned_padding_end(at).is_some() {
                     return Some(at);
                 }
                 // Resume at the next recorded view, if any.
@@ -1074,7 +1093,28 @@ pub unsafe fn read_guest_io_bytes(src: *const u8, dst: &mut [u8]) -> Result<(), 
         std::ptr::copy_nonoverlapping(src, dst.as_mut_ptr(), dst.len());
         return Ok(());
     }
+    read_io_locked(&vm_lock(), src_addr, src_end, dst)
+}
+
+// A staged buffer cannot use a direct OutputSpan. Pin the original view
+// across both the generation check and the subpage alias copy.
+fn checked_io_end(vm: &VmState, start: usize, len: usize, generation: u64) -> Result<usize, i32> {
+    let (base, view) = vm.alloc_containing(start).ok_or(libc::EFAULT)?;
+    let end = start.checked_add(len).ok_or(libc::EFAULT)?;
+    if generation == 0 || view.generation != generation || end - base > view.size {
+        return Err(libc::EFAULT);
+    }
+    Ok(end)
+}
+
+/// As `read_guest_io_bytes`, but only within one previously captured view.
+pub(crate) unsafe fn read_guest_io_generation(src: *const u8, dst: &mut [u8], generation: u64) -> Result<(), i32> {
     let vm = vm_lock();
+    let end = checked_io_end(&vm, src as usize, dst.len(), generation)?;
+    read_io_locked(&vm, src as usize, end, dst)
+}
+
+unsafe fn read_io_locked(vm: &VmState, src_addr: usize, src_end: usize, dst: &mut [u8]) -> Result<(), i32> {
     if vm.denied_byte(src_addr, src_end, false, false).is_some() {
         return Err(libc::EFAULT);
     }
@@ -1123,7 +1163,88 @@ pub unsafe fn write_guest_io_bytes(dst: *mut u8, src: &[u8]) -> Result<(), i32> 
         std::ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len());
         return Ok(());
     }
+    write_io_locked(&mut vm_lock(), dst_addr, dst_end, src)
+}
+
+/// As `write_guest_io_bytes`, but only within one previously captured view.
+pub(crate) unsafe fn write_guest_io_generation(dst: *mut u8, src: &[u8], generation: u64) -> Result<(), i32> {
     let mut vm = vm_lock();
+    let end = checked_io_end(&vm, dst as usize, src.len(), generation)?;
+    write_io_locked(&mut vm, dst as usize, end, src)
+}
+
+/// Publish watched guest outputs in argument order under one VM lock, including
+/// when one destination is on the stack. Acquire all restricted-page
+/// aliases before exposing any results, e.g. an AddRef'd interface.
+/// The caller holds all heap watches and supplies private source bytes.
+pub(crate) unsafe fn write_guest_io_batch<const N: usize>(
+    outputs: [(usize, Option<u64>, &[u8]); N],
+) -> Option<()> {
+    write_guest_io_records(outputs)
+}
+
+pub(crate) unsafe fn write_guest_io_records<'a>(
+    outputs: impl IntoIterator<Item = (usize, Option<u64>, &'a [u8])>,
+) -> Option<()> {
+    let mut vm = vm_lock();
+    let mut copies = Vec::new();
+    let mut dirty = Vec::new();
+    for (start, generation, bytes) in outputs {
+        let end = start.checked_add(bytes.len())?;
+        let watched = if let Some(id) = generation {
+            checked_io_end(&vm, start, bytes.len(), id).ok()?;
+            vm.alloc_containing(start)?.1.write_watch
+        } else {
+            if vm.alloc_containing(start).is_some() || vm.allocs.range(start..end).next().is_some() {
+                return None;
+            }
+            false
+        };
+        if vm.denied_byte(start, end, true, generation.is_some()).is_some() {
+            return None;
+        }
+        let mut at = start;
+        while at < end {
+            let hp = at & !(HOST_PAGE - 1);
+            let stop = end.min(hp + HOST_PAGE);
+            let restricted = generation.is_some()
+                && (vm.has_protected_subpage(hp, None) || vm.has_non_writable_subpage(hp, None));
+            let clean = watched && !vm.write_watch_dirty.contains(&hp);
+            let alias = if restricted {
+                Some(writable_hpage_alias(hp).ok()?)
+            } else {
+                if !clean && accessible_host_end(at, true)? < stop {
+                    return None;
+                }
+                None
+            };
+            if clean && dirty.last() != Some(&hp) {
+                dirty.push(hp);
+            }
+            copies.push((at, alias, &bytes[at - start..stop - start]));
+            at = stop;
+        }
+    }
+    for (i, &hp) in dirty.iter().enumerate() {
+        vm.write_watch_dirty.insert(hp);
+        if vm.restore_host_page_prot(hp) != 0 {
+            for &page in &dirty[..=i] {
+                vm.write_watch_dirty.remove(&page);
+                vm.restore_host_page_prot(page);
+            }
+            return None;
+        }
+    }
+    std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+    for (addr, alias, bytes) in &copies {
+        let dst = alias.as_ref().map_or(*addr, |p| p.0 as usize + (*addr % HOST_PAGE));
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst as *mut u8, bytes.len());
+    }
+    std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+    Some(())
+}
+
+unsafe fn write_io_locked(vm: &mut VmState, dst_addr: usize, dst_end: usize, src: &[u8]) -> Result<(), i32> {
     if vm.denied_byte(dst_addr, dst_end, true, false).is_some() {
         return Err(libc::EFAULT);
     }
@@ -1284,12 +1405,50 @@ fn register_image_view(base: usize, size: usize, ranges: &[(usize, usize, u32)],
     let mut vm = vm_lock();
     vm.allocs.insert(base, Alloc {
         size, prot: PAGE_EXECUTE_WRITECOPY, kind: MEM_IMAGE, pagefile: false, builtin_image,
-        write_watch: false, placeholder: Placeholder::Ordinary, generation: 0,
+        write_watch: false, placeholder: Placeholder::Ordinary,
+        generation: next_generation().map_or(0, |n| n + 1),
     });
     vm.set_range(base, base + size, MEM_COMMIT, PAGE_READONLY);
     for &(s, e, p) in ranges {
         vm.set_range(s, e, MEM_COMMIT, p);
     }
+}
+
+/// Identity of the PE containing the entire span. Static COM tables can
+/// survive a callback only while the original image is still registered.
+pub(crate) fn image_generation(addr: usize, len: usize) -> Option<u64> {
+    let (base, view) = vm_lock().alloc_containing(addr)?;
+    (view.kind == MEM_IMAGE && !view.builtin_image && view.generation != 0
+        && len != 0 && addr.checked_add(len)? - base <= view.size)
+        .then_some(view.generation)
+}
+
+/// Track registered callback code across unload and same-address replacement.
+/// Executable allocations cannot use the writable heap reservation API.
+pub(crate) fn callback_generation(addr: usize) -> Option<u64> {
+    allocation_generation(addr)
+}
+
+/// A pagefile-backed view has no file identity. Its allocation generation
+/// still distinguishes a guest unmap/remap at exactly the same address.
+pub(crate) fn allocation_generation(addr: usize) -> Option<u64> {
+    let mut vm = vm_lock();
+    let (base, view) = vm.alloc_containing(addr)?;
+    if view.builtin_image || !matches!(view.kind, MEM_IMAGE | MEM_PRIVATE | MEM_MAPPED) {
+        return None;
+    }
+    if view.generation != 0 {
+        return Some(view.generation);
+    }
+    let generation = next_generation().ok()?.checked_add(1)?;
+    vm.allocs.get_mut(&base)?.generation = generation;
+    Some(generation)
+}
+
+// A dirty write-watch page may currently be host-writable. Re-arming the
+// watch changes that without changing the identity of the reservation.
+pub(crate) fn write_watch_allocation(addr: usize) -> bool {
+    vm_lock().alloc_containing(addr).is_some_and(|(_, view)| view.write_watch)
 }
 
 /// Returns `true` if `addr` lies inside a guest-owned allocation tracked in `VM`
@@ -1363,31 +1522,137 @@ pub fn update_protection(start: usize, end: usize, prot: u32) {
 
 /// Record a mapped view at `[base, base + size)` in VM tracking (used by MapViewOfFile / MapViewOfFile3).
 pub fn register_mapped_view(base: usize, size: usize, prot: u32) {
-    register_section_view(base, size, prot, false);
+    if let Some((_, rounded)) = register_section_view(base, size, prot, false) {
+        notify_section_code_region(base, rounded, prot);
+    }
 }
 
-pub(super) fn register_section_view(base: usize, size: usize, prot: u32, pagefile: bool) {
+pub(super) fn notify_section_code_region(base: usize, rounded: usize, prot: u32) {
+    if is_exec(prot) {
+        note_code_region(base, base + rounded);
+    }
+}
+
+/// Register a guest `MEM_MAPPED` view under `VM` with a fresh even non-zero
+/// generation. Callers holding `file::views()` must invoke
+/// [`notify_section_code_region`] only after releasing both `VM` and `views()`.
+pub(super) fn register_section_view(
+    base: usize,
+    size: usize,
+    prot: u32,
+    pagefile: bool,
+) -> Option<(u64, usize)> {
     // Wine kernel32/tests/virtual.c queries a 4090-byte section as 4096
     // bytes. A page walker advancing by RegionSize must leave the last
     // guest page. The file layer keeps the original byte extent for I/O.
-    let Some(size) = size.checked_next_multiple_of(PAGE)
-        .filter(|&len| len != 0 && base.checked_add(len).is_some())
-    else { return };
+    let rounded = size
+        .checked_next_multiple_of(PAGE)
+        .filter(|&len| len != 0 && base.checked_add(len).is_some())?;
+    let generation = next_generation().ok()?.checked_add(1)?;
+    let mut vm = vm_lock();
+    if vm.alloc_containing(base).is_some()
+        || vm.owned_padding_end(base).is_some()
+        || vm.allocs.range(base..base + rounded).next().is_some()
     {
-        let mut vm = vm_lock();
-        vm.allocs.insert(base, Alloc {
-            size, prot, kind: MEM_MAPPED, pagefile, builtin_image: false, write_watch: false,
-            placeholder: Placeholder::Ordinary, generation: 0,
-        });
-        vm.set_range(base, base + size, MEM_COMMIT, prot);
+        return None;
     }
-    if is_exec(prot) {
-        note_code_region(base, base + size);
+    vm.allocs.insert(base, Alloc {
+        size: rounded,
+        prot,
+        kind: MEM_MAPPED,
+        pagefile,
+        builtin_image: false,
+        write_watch: false,
+        placeholder: Placeholder::Ordinary,
+        generation,
+    });
+    vm.set_range(base, base + rounded, MEM_COMMIT, prot);
+    Some((generation, rounded))
+}
+
+/// Unmap a guest `MapViewOfFile*` view atomically under `VM`.
+///
+/// Performs `libc::munmap` while holding `VM` before removing `vm.allocs` and
+/// `vm.segs` so no untracked live host mapping window exists for concurrent
+/// `VirtualProtect`, `OutputBatch`, or same-address `mmap` callers. Verifies
+/// `generation` so a stale view record can never unmap a foreign allocation or
+/// a kernel-owned `ReadOnlyBatchView`.
+pub(super) unsafe fn unmap_section_view(
+    base: usize,
+    raw_len: usize,
+    generation: u64,
+) -> Result<Option<(usize, bool)>, i32> {
+    let mut vm = vm_lock();
+    let Some(&alloc) = vm.allocs.get(&base) else {
+        return Ok(None);
+    };
+    if alloc.kind != MEM_MAPPED
+        || alloc.is_readonly_batch_view()
+        || generation == 0
+        || generation & 1 != 0
+        || alloc.generation != generation
+    {
+        return Ok(None);
     }
+    let end = base + alloc.size;
+    let was_exec = is_exec(alloc.prot)
+        || vm.segs.range(base..end).any(|(_, seg)| seg.state == MEM_COMMIT && is_exec(seg.prot));
+    if libc::munmap(base as *mut c_void, raw_len) != 0 {
+        return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EINVAL));
+    }
+    vm.allocs.remove(&base);
+    vm.remove_range(base, end);
+    vm.clear_tracking_in(base, end);
+    Ok(Some((alloc.size, was_exec)))
+}
+
+/// Verify under `VM` that a previously snapshotted pagefile section view still
+/// belongs to the same mapping generation and that every guest page in
+/// `[base, base + rounded)` is currently committed and readable.
+pub(super) fn section_view_readable(base: usize, rounded: usize, generation: u64) -> bool {
+    if base == 0 || rounded == 0 || generation == 0 || generation & 1 != 0 {
+        return false;
+    }
+    let Some(end) = base.checked_add(rounded).filter(|&e| e <= isize::MAX as usize) else {
+        return false;
+    };
+    let vm = vm_lock();
+    let Some(&alloc) = vm.allocs.get(&base) else {
+        return false;
+    };
+    if alloc.kind != MEM_MAPPED
+        || !alloc.pagefile
+        || alloc.is_readonly_batch_view()
+        || alloc.generation != generation
+        || alloc.size != rounded
+    {
+        return false;
+    }
+    if vm.denied_byte(base, end, false, true).is_some() {
+        return false;
+    }
+    let mut at = base;
+    while at < end {
+        let hp = at & !(HOST_PAGE - 1);
+        let stop = end.min(hp + HOST_PAGE);
+        if !vm.has_protected_subpage(hp, None) {
+            let Some(host_end) = accessible_host_end(at, false) else {
+                return false;
+            };
+            if host_end < stop {
+                return false;
+            }
+        }
+        at = stop;
+    }
+    true
 }
 
 pub fn unregister_mapped_view(base: usize, size: usize) {
     let mut vm = vm_lock();
+    if vm.allocs.get(&base).is_some_and(|view| view.is_readonly_batch_view()) {
+        return;
+    }
     let size = vm.allocs.remove(&base).map_or(size, |view| view.size);
     vm.remove_range(base, base + size);
     vm.clear_reset(base, base + size);
@@ -1643,12 +1908,28 @@ pub(crate) unsafe fn nt_virtual_alloc_extended(
 }
 
 impl Alloc {
+    // Only runtime-owned reservations have odd generations. Guest VirtualAlloc
+    // with identical protection flags must never acquire this heap's privileges.
+    fn is_code_heap(self) -> bool {
+        self.kind == MEM_PRIVATE && self.generation & 1 != 0 && self.prot == PAGE_EXECUTE_READWRITE
+    }
+
+    // Kernel-published read-only DWM batch views carry a private odd generation
+    // on a MEM_MAPPED PAGE_READONLY record (SEC_NO_CHANGE). Guest MapViewOfFile
+    // views always start at generation 0 or receive even tracking IDs.
+    fn is_readonly_batch_view(self) -> bool {
+        self.kind == MEM_MAPPED && self.generation & 1 != 0 && self.prot == PAGE_READONLY
+    }
+
     // Wine 12.0-rc2 dlls/ntdll/unix/virtual.c, set_protection. Check the
     // original grant even when the view has since been made read-only.
     fn permits_protection(self, requested: u32) -> bool {
         match self.kind {
-            MEM_PRIVATE => !is_writecopy_prot(requested),
+            MEM_PRIVATE => !self.is_code_heap() && !is_writecopy_prot(requested),
             MEM_MAPPED => {
+                if self.is_readonly_batch_view() {
+                    return false;
+                }
                 let original = self.prot & 0xff;
                 let access = requested & 0xff;
                 if access == PAGE_NOACCESS {
@@ -1766,7 +2047,8 @@ unsafe fn virtual_alloc_tagged(
         };
         // Wine kernel32/tests/virtual.c exercises resets on pagefile
         // sections and reservations. Never discard a file or PE mapping.
-        if end - base > view.size || view.placeholder == Placeholder::Free
+        if end - base > view.size || view.placeholder == Placeholder::Free || view.is_code_heap()
+            || view.is_readonly_batch_view()
             || (view.kind != MEM_PRIVATE && !(view.kind == MEM_MAPPED && view.pagefile))
         {
             return Err(NtVmError::ConflictingAddresses);
@@ -1929,6 +2211,10 @@ pub(crate) struct GuestReservation {
 }
 
 impl GuestReservation {
+    pub(crate) fn generation(self) -> u64 {
+        self.generation
+    }
+
     pub(crate) fn base(self) -> usize {
         self.base
     }
@@ -2003,6 +2289,31 @@ impl GuestReservation {
             return None;
         }
         with_private_rw_owner(Some(self), &[(self.base + offset, len)], action)
+    }
+
+    /// Publish one private record without making the guest view writable.
+    /// Pin the reservation through the copy and reject changed sibling pages.
+    pub(crate) fn publish_readonly(self, offset: usize, record: &[u8]) -> bool {
+        if record.is_empty() || offset.checked_add(record.len()).is_none_or(|n| n > self.size) {
+            return false;
+        }
+        let address = self.base + offset;
+        let page = address & !(HOST_PAGE - 1);
+        let vm = vm_lock();
+        self.can_protect_heap(&vm, page, HOST_PAGE, PAGE_READONLY)
+            && unsafe { copy_into_restricted_hpage_via_alias(page, address - page, record).is_ok() }
+    }
+
+    pub(crate) fn matches_readonly(self, offset: usize, expected: &[u8]) -> bool {
+        if expected.is_empty() || offset.checked_add(expected.len()).is_none_or(|n| n > self.size) {
+            return false;
+        }
+        let address = self.base + offset;
+        let page = address & !(HOST_PAGE - 1);
+        let vm = vm_lock();
+        expected.len() <= HOST_PAGE - (address - page)
+            && self.can_protect_heap(&vm, page, HOST_PAGE, PAGE_READONLY)
+            && unsafe { libc::memcmp(address as *const _, expected.as_ptr().cast(), expected.len()) == 0 }
     }
 
     fn can_protect_heap(self, vm: &VmState, start: usize, len: usize, from: u32) -> bool {
@@ -2110,13 +2421,31 @@ pub(crate) unsafe fn reserve_guest_owned(size: usize) -> Result<GuestReservation
     Ok(GuestReservation { base, size, generation })
 }
 
+/// Each translated-code heap block owns a complete mapping. The translator
+/// tracks guest x86 bytes, while host_page_protection keeps the backing RW.
+pub(crate) unsafe fn allocate_code_heap_block(size: usize) -> Result<GuestReservation, u32> {
+    let generation = next_generation()?;
+    let requirements = MemAddressRequirements { alignment: GRANULARITY, ..Default::default() };
+    let size = size.checked_next_multiple_of(HOST_PAGE).ok_or(err::ERROR_NOT_ENOUGH_MEMORY)?;
+    let (_, base, size) = virtual_alloc_tagged(
+        0, size, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE, requirements, generation,
+    ).map_err(NtVmError::to_win32)?;
+    note_code_region(base, base + size);
+    Ok(GuestReservation { base, size, generation })
+}
+
 pub(crate) unsafe fn release_guest_owned(token: GuestReservation) -> Result<(), u32> {
     if token.generation & 1 == 0 {
         return Err(err::ERROR_INVALID_PARAMETER);
     }
     let mut vm = vm_lock();
     let allocation = token.allocation(&vm).ok_or(err::ERROR_INVALID_ADDRESS)?;
-    release_private_view(&mut vm, token.base, allocation).map_err(NtVmError::to_win32)
+    release_private_view(&mut vm, token.base, allocation).map_err(NtVmError::to_win32)?;
+    drop(vm);
+    if allocation.is_code_heap() {
+        note_code_region(token.base, token.base + token.size);
+    }
+    Ok(())
 }
 
 /// Called only after validating the full private extent while holding VM.
@@ -2140,6 +2469,9 @@ unsafe fn virtual_free_detailed(addr: usize, size: usize, ty: u32) -> Result<(us
         return Err(NtVmError::InvalidParameter);
     }
     let mut vm = vm_lock();
+    if vm.alloc_containing(addr).is_some_and(|(_, a)| a.is_code_heap()) {
+        return Err(NtVmError::UnableToFreeVm);
+    }
     if ty == (MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) {
         // A free region may be split at host-page boundaries. A private
         // replacement may only be restored in full in this implementation.
@@ -2499,7 +2831,7 @@ pub(crate) unsafe fn nt_flush_virtual_memory(address: *mut LPCVOID, size: *mut u
         return STATUS_INVALID_PARAMETER;
     }
     let cow = is_writecopy_prot(view.prot);
-    let status = if view.kind != MEM_MAPPED || cow {
+    let status = if view.kind != MEM_MAPPED || cow || view.is_readonly_batch_view() {
         STATUS_NOT_MAPPED_DATA
     } else {
         // FlushViewOfFile covers the entire byte range, including a final
@@ -2792,7 +3124,9 @@ unsafe fn virtual_protect_detailed(
     let mprotect_rc = {
         let mut vm = vm_lock();
         let tracked = vm.alloc_containing(start);
-        if tracked.is_none() && vm.private_padding_end(start).is_some() {
+        if tracked.is_none() && (vm.owned_padding_end(start).is_some()
+            || vm.allocs.range(start..end).next().is_some())
+        {
             return Err(NtVmError::NotCommitted);
         }
         let write_watch = tracked.is_some_and(|(_, a)| a.write_watch);
@@ -2965,10 +3299,28 @@ pub(crate) fn with_heap_spans<R>(
 ) -> Option<R> {
     let vm = vm_lock();
     for &(token, start, len, write) in spans {
-        token.allocation(&vm)?;
-        if start.checked_sub(token.base)?.checked_add(len)? > token.size
-            || (write && !heap_siblings_safe(&vm, start & !(PAGE - 1), (start + len).checked_next_multiple_of(PAGE)?))
-        {
+        let allocation = token.allocation(&vm)?;
+        if len == 0 || start.checked_sub(token.base)?.checked_add(len)? > token.size {
+            return None;
+        }
+        // A code-heap reservation is committed in full, never borrowed, and
+        // cannot be changed by guest VM calls. It has no host-page siblings.
+        if allocation.is_code_heap() {
+            let mut at = start;
+            while at < start + len {
+                let (_, segment) = vm.segs.range(..=at).next_back()?;
+                if segment.end <= at || segment.state != MEM_COMMIT || segment.prot != PAGE_EXECUTE_READWRITE {
+                    return None;
+                }
+                let next = segment.end.min(accessible_host_end(at, write)?);
+                if next <= at {
+                    return None;
+                }
+                at = next;
+            }
+            continue;
+        }
+        if write && !heap_siblings_safe(&vm, start & !(PAGE - 1), (start + len).checked_next_multiple_of(PAGE)?) {
             return None;
         }
         check_private_span(&vm, start, len, write)?;
@@ -3178,7 +3530,7 @@ pub fn query(addr: usize) -> Option<MemoryBasicInformation> {
         }
         return Some(info);
     }
-    if let Some(end) = vm.private_padding_end(page) {
+    if let Some(end) = vm.owned_padding_end(page) {
         return Some(MemoryBasicInformation {
             base_address: page,
             region_size: end - page,
@@ -3518,6 +3870,10 @@ pub unsafe extern "win64" fn ReadProcessMemory(
     size: usize,
     bytes_read: *mut usize,
 ) -> BOOL {
+    if let Some(status) = crate::ntdll::passive582::read_snapshot(proc_, base_addr as usize, buf, size, bytes_read) {
+        if status == 0 { return TRUE; }
+        return super::guest::fail(crate::ntdll::RtlNtStatusToDosError(status));
+    }
     if !bytes_read.is_null() {
         std::ptr::write_unaligned(bytes_read, 0);
     }
@@ -4455,6 +4811,20 @@ pub unsafe extern "win64" fn GlobalAlloc(flags: u32, size: usize) -> HANDLE {
 
 pub unsafe extern "win64" fn LocalFree(handle: HANDLE) -> HANDLE {
     heap::with_process_heap_gate(|| local_free(handle))
+}
+
+/// Serialize the ownership check with LocalFree and GlobalReAlloc. A
+/// converted movable block must be released through its new handle.
+pub(crate) unsafe fn free_local_result(handle: HANDLE, owner: heap::ResultOwner) {
+    if handle.is_null() || crate::shadow::heap_on() {
+        return;
+    }
+    heap::with_process_heap_gate(|| {
+        let table = crate::thread::defer_lock(&MOVABLE);
+        if !table.by_data.contains_key(&(handle as usize)) {
+            owner.free_fixed(handle);
+        }
+    });
 }
 
 unsafe fn local_free(handle: HANDLE) -> HANDLE {
@@ -6711,6 +7081,70 @@ mod tests {
     }
 
     #[test]
+    fn rejected_private_heap_writes_preserve_interior_output_watches() {
+        unsafe {
+            let heap = HeapCreate(0, 0, 0);
+            let block = HeapAlloc(heap, 0, HOST_PAGE + 64);
+            assert!(!block.is_null());
+            let byte = block.cast::<u8>().add(11);
+            let watch = heap::OutputSpan::capture(byte as usize, 1, |_, _| true).unwrap();
+            let base = query(block as usize).unwrap().allocation_base as *mut c_void;
+            let mut old = 0;
+            assert_eq!(VirtualProtect(base, HOST_PAGE, PAGE_READONLY, &mut old), TRUE);
+            assert_eq!(HeapFree(heap, 0, block), FALSE);
+            assert!(HeapReAlloc(heap, 0, block, 32).is_null());
+            assert!(HeapReAlloc(heap, 0, block, 4 * HOST_PAGE).is_null());
+            assert_eq!(VirtualProtect(base, HOST_PAGE, PAGE_READWRITE, &mut old), TRUE);
+            assert!(watch.publish(None, || byte.write(37)));
+            let moved = HeapReAlloc(heap, 0, block, 4 * HOST_PAGE);
+            assert!(!moved.is_null());
+            assert_eq!(moved.cast::<u8>().add(11).read(), 37);
+            assert!(!watch.publish(None, || panic!("retired output")));
+            assert_eq!(HeapDestroy(heap), TRUE);
+        }
+    }
+
+    #[test]
+    #[cfg(target_arch = "aarch64")]
+    fn process_code_heap_owns_complete_host_rw_mappings() {
+        unsafe {
+            let heap = heap::process_code_heap();
+            assert!(!heap.is_null());
+            assert_eq!(HeapDestroy(heap), FALSE);
+            let block = HeapAlloc(heap, 0, HOST_PAGE + 64);
+            assert!(!block.is_null());
+            let addr = block as usize;
+            let base = query(addr).unwrap().allocation_base;
+            let old_generation = callback_generation(addr).unwrap();
+            let mut old = 0;
+            assert_eq!(VirtualProtect(block, PAGE, PAGE_EXECUTE_READ, &mut old), FALSE);
+            assert_eq!(VirtualFree(base as *mut _, 0, MEM_RELEASE), FALSE);
+            assert!(virtual_free(base + HOST_PAGE, HOST_PAGE, MEM_RELEASE).is_err());
+            assert!(virtual_free(base, PAGE, MEM_DECOMMIT).is_err());
+            assert!(VirtualAlloc(block, PAGE, MEM_COMMIT, PAGE_NOACCESS).is_null());
+            assert!(VirtualAlloc(block, PAGE, MEM_RESET, PAGE_READWRITE).is_null());
+            for page in [base, base + HOST_PAGE] {
+                assert!(is_guest_exec_vm_addr(page));
+                assert_eq!(host_query(page).unwrap().protect, PAGE_READWRITE);
+                assert_eq!(query(page).unwrap().protect, PAGE_EXECUTE_READWRITE);
+            }
+            let watch = heap::OutputSpan::capture(addr + 1, 3, |_, _| true).unwrap();
+            assert!(watch.publish(None, || block.cast::<u8>().add(1).write_bytes(42, 3)));
+            assert!(HeapReAlloc(heap, 0, block, 256 << 20).is_null());
+            assert_eq!(HeapSize(heap, 0, block), HOST_PAGE + 64);
+            assert_eq!(callback_generation(addr), Some(old_generation));
+            assert!(watch.publish(None, || assert_eq!(block.cast::<u8>().add(1).read(), 42)));
+            assert_eq!(HeapFree(heap, 0, block), TRUE);
+            assert!(!is_guest_exec_vm_addr(addr));
+            let other = HeapAlloc(heap, 0, HOST_PAGE + 64);
+            assert!(!other.is_null());
+            assert_ne!(callback_generation(other as usize), Some(old_generation));
+            assert!(!watch.publish(None, || panic!("stale block")));
+            assert_eq!(HeapFree(heap, 0, other), TRUE);
+        }
+    }
+
+    #[test]
     fn process_heap_array_checks_the_full_output_before_writing() {
         unsafe {
             let before = GetProcessHeaps(0, std::ptr::null_mut());
@@ -7723,6 +8157,91 @@ mod tests {
             assert_eq!(VirtualFreeEx(std::ptr::null_mut(), p, 0, MEM_RELEASE), FALSE);
             assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_HANDLE);
             assert_eq!(VirtualFreeEx(crate::handles::CURRENT_PROCESS, p, 0, MEM_RELEASE), TRUE);
+        }
+    }
+
+    #[test]
+    fn section_view_generation_and_atomic_unmap_reject_stale_and_foreign_views() {
+        unsafe {
+            let raw = libc::mmap(
+                NULL,
+                PAGE,
+                libc::PROT_READ,
+                libc::MAP_PRIVATE | libc::MAP_ANON,
+                -1,
+                0,
+            );
+            assert_ne!(raw, libc::MAP_FAILED);
+            let base = raw as usize;
+
+            let (gen1, rounded1) = register_section_view(base, PAGE, PAGE_READONLY, true).unwrap();
+            assert_eq!(rounded1, PAGE);
+            assert!(gen1 != 0 && gen1 & 1 == 0);
+            assert_eq!(allocation_generation(base), Some(gen1));
+            assert!(register_section_view(base, PAGE, PAGE_READONLY, true).is_none());
+
+            assert!(section_view_readable(base, PAGE, gen1));
+            assert!(!section_view_readable(base, PAGE, 0));
+            assert!(!section_view_readable(base, PAGE, gen1 | 1));
+            assert!(!section_view_readable(base, PAGE, gen1 + 2));
+            assert!(!section_view_readable(base, PAGE * 2, gen1));
+
+            let mut old = 0u32;
+            assert_eq!(VirtualProtect(raw, PAGE, PAGE_NOACCESS, &mut old), TRUE);
+            assert!(!section_view_readable(base, PAGE, gen1));
+            assert_eq!(VirtualProtect(raw, PAGE, PAGE_READONLY | PAGE_GUARD, &mut old), TRUE);
+            assert!(!section_view_readable(base, PAGE, gen1));
+            assert_eq!(VirtualProtect(raw, PAGE, PAGE_READONLY, &mut old), TRUE);
+            assert!(section_view_readable(base, PAGE, gen1));
+
+            // Stale, zero, or odd generations must never unmap a live view.
+            assert_eq!(unmap_section_view(base, PAGE, 0), Ok(None));
+            assert_eq!(unmap_section_view(base, PAGE, gen1 | 1), Ok(None));
+            assert_eq!(unmap_section_view(base, PAGE, gen1 + 2), Ok(None));
+            assert!(section_view_readable(base, PAGE, gen1));
+
+            // Same-address replacement with a new generation invalidates gen1.
+            unregister_mapped_view(base, PAGE);
+            assert!(!section_view_readable(base, PAGE, gen1));
+            let (gen2, rounded2) = register_section_view(base, PAGE, PAGE_READONLY, true).unwrap();
+            assert_eq!(rounded2, PAGE);
+            assert!(gen2 != 0 && gen2 & 1 == 0 && gen2 != gen1);
+            assert!(!section_view_readable(base, PAGE, gen1));
+            assert!(section_view_readable(base, PAGE, gen2));
+            assert_eq!(unmap_section_view(base, PAGE, gen1), Ok(None));
+            assert!(section_view_readable(base, PAGE, gen2));
+
+            // Atomic unmap removes both the host mapping and VM records together.
+            assert_eq!(unmap_section_view(base, PAGE, gen2), Ok(Some((PAGE, false))));
+            assert_eq!(unmap_section_view(base, PAGE, gen2), Ok(None));
+            assert!(!section_view_readable(base, PAGE, gen2));
+            assert!(vm_lock().alloc_containing(base).is_none());
+            assert!(accessible_host_end(base, false).is_none());
+
+            // Non-pagefile mapped views must not match section_view_readable.
+            let file_raw = libc::mmap(
+                NULL,
+                PAGE,
+                libc::PROT_READ,
+                libc::MAP_PRIVATE | libc::MAP_ANON,
+                -1,
+                0,
+            );
+            assert_ne!(file_raw, libc::MAP_FAILED);
+            let file_base = file_raw as usize;
+            let (file_gen, _) = register_section_view(file_base, PAGE, PAGE_READONLY, false).unwrap();
+            assert!(!section_view_readable(file_base, PAGE, file_gen));
+            assert_eq!(unmap_section_view(file_base, PAGE, file_gen), Ok(Some((PAGE, false))));
+
+            // Kernel-owned ReadOnlyBatchView carries an odd generation and is immune.
+            let batch = ReadOnlyBatchView::new(|_| vec![1, 2, 3, 4]).unwrap();
+            let batch_base = batch.base();
+            let batch_gen = allocation_generation(batch_base).unwrap();
+            assert_eq!(batch_gen & 1, 1);
+            assert!(!section_view_readable(batch_base, PAGE, batch_gen));
+            assert_eq!(unmap_section_view(batch_base, PAGE, batch_gen), Ok(None));
+            assert_eq!(allocation_generation(batch_base), Some(batch_gen));
+            drop(batch);
         }
     }
 }

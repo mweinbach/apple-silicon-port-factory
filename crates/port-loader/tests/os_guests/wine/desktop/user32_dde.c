@@ -7,6 +7,29 @@
     __typeof__(&name) p##name = (__typeof__(&name))(void *)GetProcAddress(user, #name); \
     CHECK(p##name != NULL)
 
+struct error_packet {
+    DWORD type;
+    WORD sense, size;
+    MONERRSTRUCT error;
+};
+_Static_assert(sizeof(struct error_packet) == 32, "Win64 DDE error event");
+static __typeof__(&DdeGetData) read_data;
+static MONERRSTRUCT observed;
+static HDDEDATA transient;
+static UINT notifications, bad;
+static struct error_packet *original;
+
+static HDDEDATA CALLBACK monitor_error(UINT type, UINT fmt, HCONV h, HSZ a, HSZ b, HDDEDATA d,
+                                      ULONG_PTR v1, ULONG_PTR v2) {
+    ++notifications;
+    if (original) original->error.dwTime = 0;
+    transient = d;
+    if (type != XTYP_MONITOR || fmt || h || a || b || !d || v1 || v2 != MF_ERRORS ||
+        read_data(d, (BYTE *)&observed, sizeof(observed), 0) != sizeof(observed))
+        ++bad;
+    return NULL;
+}
+
 static HDDEDATA CALLBACK idle(UINT type, UINT fmt, HCONV h, HSZ a, HSZ b, HDDEDATA d, ULONG_PTR v1,
                               ULONG_PTR v2) {
     (void)type;
@@ -91,8 +114,45 @@ int main(void) {
     CHECK(pDdeGetData(data, buf + 1, sizeof(buf) - 1, 3) == 8);
     CHECK(buf[0] == 0x57 && !memcmp(buf + 1, "\1\11\3\4\1\2\3\4", 8) && buf[9] == 0x57);
     CHECK(pDdeFreeDataHandle(data));
+    HMODULE win32u = LoadLibraryW(L"win32u.dll");
+    CHECK(win32u);
+    UINT (WINAPI *event)(const void *) = (void *)GetProcAddress(win32u, "NtUserEvent");
+    CHECK(event);
+    struct error_packet packet = {0};
+    packet.type = MF_ERRORS;
+    packet.sense = 1;
+    packet.size = packet.error.cb = sizeof(packet.error);
+    packet.error.wLastError = DMLERR_BUSY;
+    packet.error.dwTime = 1234;
+    packet.error.hTask = (HANDLE)(LONG_PTR)(LONG)GetCurrentThreadId();
+    CHECK(!event(&packet) && !notifications);
+    DWORD mon = 0, mon2 = 0;
+    read_data = pDdeGetData;
+    CHECK(pDdeInitializeW(&mon, monitor_error, APPCLASS_MONITOR | MF_LINKS, 0) && !mon);
+    CHECK(!pDdeInitializeW(&mon, monitor_error, APPCLASS_MONITOR | MF_ERRORS, 0) && mon);
+    CHECK(!pDdeInitializeA(&mon2, monitor_error, APPCLASS_MONITOR | MF_ERRORS, 0) && mon2);
+    CHECK(!event(NULL) && !event((BYTE *)&packet + 1) && !notifications);
+    packet.size--;
+    CHECK(event(&packet) == DMLERR_INVALIDPARAMETER && !notifications);
+    packet.size++;
+    packet.error.cb--;
+    CHECK(event(&packet) == DMLERR_INVALIDPARAMETER && !notifications);
+    packet.error.cb++;
+    original = &packet;
+    CHECK(!event(&packet) && notifications == 2 && !bad && !packet.error.dwTime);
+    original = NULL;
+    CHECK(observed.cb == sizeof(observed) && observed.wLastError == DMLERR_BUSY &&
+          observed.dwTime == 1234 && observed.hTask == packet.error.hTask);
+    CHECK(!pDdeGetLastError(mon) && !pDdeGetLastError(mon2));
+    CHECK(!pDdeGetData(transient, NULL, 0, 0));
+    CHECK(pDdeGetLastError(id) == DMLERR_INVALIDPARAMETER);
+    CHECK(pDdeUninitialize(mon2));
     CHECK(!pDdeCreateDataHandle(id, NULL, 1, UINT32_MAX, NULL, CF_TEXT, 0));
     CHECK(pDdeGetLastError(id) == DMLERR_INVALIDPARAMETER);
+    CHECK(notifications == 3 && !bad && observed.cb == sizeof(observed) &&
+          observed.wLastError == DMLERR_INVALIDPARAMETER && observed.hTask == packet.error.hTask);
+    CHECK(pDdeUninitialize(mon));
+    CHECK(!event(&packet) && notifications == 3);
     CHECK(pDdeUninitialize(id));
     CHECK(!pDdeUninitialize(id));
     puts("USER32 DDE Win64 packed messages, HSZ and HDDEDATA ok");

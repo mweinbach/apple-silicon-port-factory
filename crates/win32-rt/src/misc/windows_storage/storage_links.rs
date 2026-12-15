@@ -7,14 +7,6 @@
 //! ABI, GUIDs, wire codec, and error semantics were verified statically via
 //! `llvm-objdump -p/-d/-s` against the retail x64 `windows.storage.dll`
 //! reference and public Windows SDK / MS-SHLLINK documentation.
-//!
-//! `CPrivateProfileCache_Save` (Win11 `#127`, RVA `0x334830`) is intentionally
-//! omitted: disassembly shows a zero-arg `void` Explorer-only routine gated on
-//! `Global_WindowsStorage_esServerMode == 3` that serializes an unexported
-//! internal `CPrivateProfileCache` table to a private cross-process shared
-//! memory COM service (`{1f486a52-3cb1-48fd-8f50-b8dc300d9f9d}` /
-//! `{ecf31d61-e474-453c-bee7-de68e441c6d0}`), leaving no guest-local positive
-//! route without guessing private interfaces or shipping an inert no-op.
 
 use crate::com::{
     com_call_qi, com_call_release, com_call_slot, guid, register_vtable_once, write_guid,

@@ -5,12 +5,14 @@
 //! 2000 James Hatheway, 2003 Juan Lang. LGPL-2.1-or-later, see LICENSE-LGPL-2.1.
 
 use crate::misc::iphlpapi::{
-    GetIfEntry, GetIfTable, GetIpAddrTable, GetIpForwardTable, GetIpNetTable, GetIpStatistics,
-    GetTcpStatistics, GetTcpTable, GetUdpStatistics, MIB_IFROW_SIZE, MIB_IPADDRROW_SIZE,
-    MIB_IPFORWARDROW_SIZE, MIB_IPNETROW_SIZE, MIB_IPSTATS_SIZE, MIB_TCPROW_SIZE, MIB_TCPSTATS_SIZE,
-    MIB_UDPSTATS_SIZE,
+    proxy655, FreeMibTable, GetIfEntry, GetIpAddrTable, GetIpForwardTable, GetIpNetTable2,
+    GetIpStatistics, GetTcpStatistics, GetTcpTable, GetUdpStatistics, MIB_IFROW_SIZE,
+    MIB_IPADDRROW_SIZE, MIB_IPFORWARDROW_SIZE, MIB_IPNETROW_SIZE, MIB_IPSTATS_SIZE,
+    MIB_TCPROW_SIZE, MIB_TCPSTATS_SIZE, MIB_UDPSTATS_SIZE,
 };
+use crate::misc::nsi::interfaces::{try_enumerate_host_interfaces, HostInterface};
 use crate::types::{err::*, BOOL, FALSE};
+use std::collections::BTreeSet;
 
 pub(super) const ERROR_BAD_ENVIRONMENT: u32 = 10;
 pub(super) const ERROR_INVALID_ACCESS: u32 = 12;
@@ -23,6 +25,7 @@ const ICMP_ECHO: u32 = 2;
 const TCPIP_TEST: u32 = 3;
 const INFO_CLASS_GENERIC: u32 = 0x100;
 const INFO_CLASS_PROTOCOL: u32 = 0x200;
+const INFO_CLASS_IMPLEMENTATION: u32 = 0x300;
 const ENTITY_LIST_ID: u32 = 0;
 const ENTITY_TYPE_ID: u32 = 1;
 const IP_MIB_TABLE_ENTRY_ID: u32 = 0x101;
@@ -30,12 +33,21 @@ const IP_MIB_ADDRTABLE_ENTRY_ID: u32 = 0x102;
 
 const IF_GENERIC: u32 = 0x200;
 const AT_ENTITY: u32 = 0x280;
+const AT_ARP: u32 = 0x280;
 const CL_NL_ENTITY: u32 = 0x301;
 const CO_TL_ENTITY: u32 = 0x400;
 const CL_TL_ENTITY: u32 = 0x401;
 
 const IF_INDEX_OFFSET: usize = 0x200;
 const IF_DESCR_OFFSET: usize = 0x25c;
+
+const WIN_AF_INET: u16 = 2;
+const MIB_IPNET_ROW2_SIZE: usize = 88;
+const MIB_IPNET_ROW2_ADDR_OFFSET: usize = 4;
+const MIB_IPNET_ROW2_LUID_OFFSET: usize = 32;
+const MIB_IPNET_ROW2_PHYS_OFFSET: usize = 40;
+const MIB_IPNET_ROW2_PHYS_LEN_OFFSET: usize = 72;
+const MIB_IPNET_ROW2_STATE_OFFSET: usize = 76;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -91,12 +103,15 @@ fn table(fetch: MibTable, stride: usize) -> Result<Vec<u8>, u32> {
     Err(ERROR_INSUFFICIENT_BUFFER)
 }
 
-fn entities(rows: &[u8]) -> Vec<u8> {
-    // Three transport/translation entities on the first interface, plus
-    // a network entity and an interface entity per MIB_IFROW.
+fn entities(ifaces: &[HostInterface]) -> Vec<u8> {
+    // Transport entities on the first interface, one AT_ENTITY per eligible
+    // non-loopback IPv4 interface using iface.index as its TDI instance
+    // (consistent with proxy655 snapshots and AllocateAndGetArpEntTableFromStack),
+    // plus a network entity and an interface entity per interface.
     let mut out = Vec::new();
-    for (i, row) in rows.chunks_exact(MIB_IFROW_SIZE).enumerate() {
-        let index = dword(row, IF_INDEX_OFFSET);
+    let mut seen_at_indices = BTreeSet::new();
+    for (i, iface) in ifaces.iter().enumerate() {
+        let index = iface.index;
         let mut push = |kind: u32| {
             out.extend_from_slice(&kind.to_le_bytes());
             out.extend_from_slice(&index.to_le_bytes());
@@ -104,12 +119,32 @@ fn entities(rows: &[u8]) -> Vec<u8> {
         if i == 0 {
             push(CO_TL_ENTITY);
             push(CL_TL_ENTITY);
+        }
+        if proxy655::is_at_interface(iface) && seen_at_indices.insert(index) {
             push(AT_ENTITY);
         }
         push(CL_NL_ENTITY);
         push(IF_GENERIC);
     }
     out
+}
+
+fn at_interface_in(ifaces: &[HostInterface], instance: u32) -> Result<&HostInterface, u32> {
+    if instance == 0 {
+        return Err(ERROR_INVALID_PARAMETER);
+    }
+    ifaces
+        .iter()
+        .find(|iface| iface.index == instance && proxy655::is_at_interface(iface))
+        .ok_or(ERROR_INVALID_PARAMETER)
+}
+
+fn at_interface(instance: u32) -> Result<HostInterface, u32> {
+    if instance == 0 {
+        return Err(ERROR_INVALID_PARAMETER);
+    }
+    let ifaces = try_enumerate_host_interfaces()?;
+    at_interface_in(&ifaces, instance).cloned()
 }
 
 fn interface(index: u32) -> Result<Vec<u8>, u32> {
@@ -141,17 +176,109 @@ fn routes(rows: &[u8]) -> Vec<u8> {
     out
 }
 
-// AT_ENTITY represents the single address-translation table emitted in
-// the entity list. Wine reports its count and the first interface index.
-// Do not index an empty table.
-fn arp_summary(rows: &[u8]) -> Result<Vec<u8>, u32> {
-    let mut records = rows.chunks_exact(MIB_IPNETROW_SIZE);
-    let count = records.len();
-    let first = records.next().ok_or(ERROR_NOT_FOUND)?;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct IpNetRow2 {
+    luid: u64,
+    addr: [u8; 4],
+    physical: [u8; 8],
+    physical_len: u32,
+    kind: u32,
+}
+
+struct MibTableGuard(*mut u8);
+
+impl Drop for MibTableGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { FreeMibTable(self.0.cast()) };
+        }
+    }
+}
+
+fn decode_ip_net_row2(raw: &[u8]) -> IpNetRow2 {
+    let addr: [u8; 4] = raw[MIB_IPNET_ROW2_ADDR_OFFSET..MIB_IPNET_ROW2_ADDR_OFFSET + 4]
+        .try_into()
+        .unwrap();
+    let luid = u64::from_le_bytes(
+        raw[MIB_IPNET_ROW2_LUID_OFFSET..MIB_IPNET_ROW2_LUID_OFFSET + 8]
+            .try_into()
+            .unwrap(),
+    );
+    let raw_len = dword(raw, MIB_IPNET_ROW2_PHYS_LEN_OFFSET);
+    let physical_len = if raw_len <= 8 { raw_len } else { 0 };
+    let mut physical = [0u8; 8];
+    if physical_len > 0 {
+        let n = physical_len as usize;
+        physical[..n].copy_from_slice(
+            &raw[MIB_IPNET_ROW2_PHYS_OFFSET..MIB_IPNET_ROW2_PHYS_OFFSET + n],
+        );
+    }
+    let state = dword(raw, MIB_IPNET_ROW2_STATE_OFFSET);
+    let kind = match state {
+        0 | 1 => 2, // unreachable or incomplete -> invalid
+        2..=5 => 3, // probe, delay, stale or reachable -> dynamic
+        6 => 4,     // permanent -> static
+        _ => 1,     // other
+    };
+    IpNetRow2 {
+        luid,
+        addr,
+        physical,
+        physical_len,
+        kind,
+    }
+}
+
+fn ip_net_rows() -> Result<Vec<IpNetRow2>, u32> {
+    let mut ptr = std::ptr::null_mut();
+    let status = unsafe { GetIpNetTable2(WIN_AF_INET, &mut ptr) };
+    if status != ERROR_SUCCESS {
+        return Err(status);
+    }
+    let _guard = MibTableGuard(ptr);
+    if ptr.is_null() {
+        return Err(ERROR_INVALID_DATA);
+    }
+    let count = unsafe { ptr.cast::<u32>().read_unaligned() } as usize;
+    let byte_len = count
+        .checked_mul(MIB_IPNET_ROW2_SIZE)
+        .ok_or(ERROR_INVALID_DATA)?;
+    let raw = if byte_len == 0 {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(ptr.add(8), byte_len) }
+    };
+    let mut rows = Vec::with_capacity(count);
+    for chunk in raw.chunks_exact(MIB_IPNET_ROW2_SIZE) {
+        rows.push(decode_ip_net_row2(chunk));
+    }
+    Ok(rows)
+}
+
+// Per-interface AddrXlatInfo (tcpip.sys ARPQInfo VA 0x15bb5..0x15c10): report
+// ARP entry count (matched by full 64-bit interface LUID) and dwIndex even
+// when the interface has zero ARP entries.
+fn arp_summary(iface: &HostInterface, rows: &[IpNetRow2]) -> Vec<u8> {
+    let luid = iface.luid();
+    let count = rows.iter().filter(|row| row.luid == luid).count() as u32;
     let mut out = Vec::with_capacity(8);
-    out.extend_from_slice(&(count as u32).to_le_bytes());
-    out.extend_from_slice(&first[..4]);
-    Ok(out)
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&iface.index.to_le_bytes());
+    out
+}
+
+fn arp_entries(iface: &HostInterface, rows: &[IpNetRow2]) -> Vec<u8> {
+    let luid = iface.luid();
+    let mut out = Vec::new();
+    for row in rows.iter().filter(|row| row.luid == luid) {
+        out.reserve(MIB_IPNETROW_SIZE);
+        out.extend_from_slice(&iface.index.to_le_bytes());
+        out.extend_from_slice(&row.physical_len.to_le_bytes());
+        out.extend_from_slice(&row.physical);
+        out.extend_from_slice(&row.addr);
+        out.extend_from_slice(&row.kind.to_le_bytes());
+    }
+    out
 }
 
 fn tcp_rows(rows: &mut [u8]) {
@@ -198,16 +325,47 @@ pub(super) fn check_action(action: u32) -> Result<(), u32> {
 }
 
 impl ObjectId {
+    pub(super) fn proxy_entries(&self) -> bool {
+        self.class == INFO_CLASS_IMPLEMENTATION && self.entity == AT_ENTITY
+            && self.id == IP_MIB_TABLE_ENTRY_ID
+    }
+
     pub(super) fn query(self, capacity: usize) -> Result<Vec<u8>, u32> {
         match (self.class, self.id, self.entity) {
+            // tcpip.sys 3790.5440 ARPQInfo RVAs 27a07 and 27a73. Use
+            // the guest's interface index as the TDI instance, as for IF.
+            (INFO_CLASS_IMPLEMENTATION, ENTITY_TYPE_ID | IP_MIB_TABLE_ENTRY_ID, AT_ENTITY) => {
+                let iface = at_interface(self.instance)?;
+                if self.id == ENTITY_TYPE_ID {
+                    if capacity < 4 {
+                        return Err(ERROR_LOCK_VIOLATION);
+                    }
+                    let count = proxy655::snapshot(&iface).len() as u32;
+                    return Ok(count.to_le_bytes().to_vec());
+                }
+                let rows = proxy655::snapshot(&iface);
+                let mut data = Vec::with_capacity(rows.len() * 12);
+                for (address, mask) in rows {
+                    data.extend_from_slice(&1u32.to_le_bytes());
+                    data.extend_from_slice(&address.to_ne_bytes());
+                    data.extend_from_slice(&mask.to_ne_bytes());
+                }
+                Ok(data)
+            }
             (INFO_CLASS_GENERIC, ENTITY_LIST_ID, _) => {
-                let data = table(GetIfTable, MIB_IFROW_SIZE)?;
-                Ok(entities(&data[4..]))
+                let ifaces = try_enumerate_host_interfaces()?;
+                Ok(entities(&ifaces))
+            }
+            (INFO_CLASS_GENERIC, ENTITY_TYPE_ID, AT_ENTITY) => {
+                let _ = at_interface(self.instance)?;
+                if capacity < 4 {
+                    return Err(ERROR_LOCK_VIOLATION);
+                }
+                Ok(AT_ARP.to_le_bytes().to_vec())
             }
             (INFO_CLASS_GENERIC, ENTITY_TYPE_ID, entity) => {
                 let kind: u32 = match entity {
                     IF_GENERIC => 0x202,   // IF_MIB
-                    AT_ENTITY => 0x280,    // AT_ARP
                     CL_NL_ENTITY => 0x303, // CL_NL_IP
                     CO_TL_ENTITY => 0x404, // CO_TL_TCP
                     CL_TL_ENTITY => 0x403, // CL_TL_UDP
@@ -234,8 +392,9 @@ impl ObjectId {
                 if capacity < 8 {
                     return Err(ERROR_LOCK_VIOLATION);
                 }
-                let data = table(GetIpNetTable, MIB_IPNETROW_SIZE)?;
-                arp_summary(&data[4..])
+                let iface = at_interface(self.instance)?;
+                let rows = ip_net_rows()?;
+                Ok(arp_summary(&iface, &rows))
             }
             (INFO_CLASS_GENERIC | INFO_CLASS_PROTOCOL, IP_MIB_ADDRTABLE_ENTRY_ID, CL_NL_ENTITY) => {
                 if capacity < MIB_IPADDRROW_SIZE {
@@ -254,8 +413,9 @@ impl ObjectId {
                 Ok(data.split_off(4))
             }
             (INFO_CLASS_GENERIC | INFO_CLASS_PROTOCOL, IP_MIB_TABLE_ENTRY_ID, AT_ENTITY) => {
-                let mut data = table(GetIpNetTable, MIB_IPNETROW_SIZE)?;
-                Ok(data.split_off(4))
+                let iface = at_interface(self.instance)?;
+                let rows = ip_net_rows()?;
+                Ok(arp_entries(&iface, &rows))
             }
             (INFO_CLASS_GENERIC | INFO_CLASS_PROTOCOL, IP_MIB_TABLE_ENTRY_ID, CL_NL_ENTITY) => {
                 let data = table(GetIpForwardTable, MIB_IPFORWARDROW_SIZE)?;
@@ -280,16 +440,76 @@ impl ObjectId {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::misc::iphlpapi::{CreateIpNetEntry, DeleteIpNetEntry};
+    use crate::misc::nsi::interfaces::HostIpv4;
+    use crate::misc::nsi::{
+        IF_TYPE_ETHERNET_CSMACD, IF_TYPE_IEEE80211, IF_TYPE_SOFTWARE_LOOPBACK,
+    };
+
+    fn make_iface(index: u32, if_type: u32, ipv4: Vec<([u8; 4], [u8; 4], u8)>) -> HostInterface {
+        HostInterface {
+            index,
+            if_type,
+            flags: if if_type == IF_TYPE_SOFTWARE_LOOPBACK {
+                (libc::IFF_UP | libc::IFF_LOOPBACK) as u32
+            } else {
+                libc::IFF_UP as u32
+            },
+            ipv4: ipv4
+                .into_iter()
+                .map(|(addr, mask, prefix_len)| HostIpv4 {
+                    addr,
+                    mask,
+                    prefix_len,
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    fn make_net_row2(
+        luid: u64,
+        index: u32,
+        addr: [u8; 4],
+        mac: &[u8],
+        state: u32,
+    ) -> [u8; MIB_IPNET_ROW2_SIZE] {
+        let mut raw = [0u8; MIB_IPNET_ROW2_SIZE];
+        raw[0..2].copy_from_slice(&WIN_AF_INET.to_le_bytes());
+        raw[MIB_IPNET_ROW2_ADDR_OFFSET..MIB_IPNET_ROW2_ADDR_OFFSET + 4].copy_from_slice(&addr);
+        raw[28..32].copy_from_slice(&index.to_le_bytes());
+        raw[MIB_IPNET_ROW2_LUID_OFFSET..MIB_IPNET_ROW2_LUID_OFFSET + 8]
+            .copy_from_slice(&luid.to_le_bytes());
+        raw[MIB_IPNET_ROW2_PHYS_OFFSET..MIB_IPNET_ROW2_PHYS_OFFSET + mac.len()]
+            .copy_from_slice(mac);
+        raw[MIB_IPNET_ROW2_PHYS_LEN_OFFSET..MIB_IPNET_ROW2_PHYS_LEN_OFFSET + 4]
+            .copy_from_slice(&(mac.len() as u32).to_le_bytes());
+        raw[MIB_IPNET_ROW2_STATE_OFFSET..MIB_IPNET_ROW2_STATE_OFFSET + 4]
+            .copy_from_slice(&state.to_le_bytes());
+        raw
+    }
 
     #[test]
     fn legacy_entity_list_and_route_layout() {
-        let mut rows = [0u8; 2 * MIB_IFROW_SIZE];
-        for (i, index) in [19u32, 23].into_iter().enumerate() {
-            let start = i * MIB_IFROW_SIZE + IF_INDEX_OFFSET;
-            rows[start..start + 4].copy_from_slice(&index.to_le_bytes());
-        }
-        let list = entities(&rows);
-        assert_eq!(list.len(), 7 * 8);
+        let ifaces = [
+            make_iface(
+                1,
+                IF_TYPE_SOFTWARE_LOOPBACK,
+                vec![([127, 0, 0, 1], [255, 0, 0, 0], 8)],
+            ),
+            make_iface(19, IF_TYPE_ETHERNET_CSMACD, Vec::new()),
+            make_iface(
+                23,
+                IF_TYPE_ETHERNET_CSMACD,
+                vec![([192, 0, 2, 5], [255, 255, 255, 0], 24)],
+            ),
+            make_iface(
+                29,
+                IF_TYPE_IEEE80211,
+                vec![([198, 51, 100, 7], [255, 255, 255, 0], 24)],
+            ),
+        ];
+        let list = entities(&ifaces);
         let pairs: Vec<_> = list
             .chunks_exact(8)
             .map(|row| (dword(row, 0), dword(row, 4)))
@@ -297,16 +517,28 @@ mod tests {
         assert_eq!(
             pairs,
             [
-                (0x400, 19),
-                (0x401, 19),
-                (0x280, 19),
-                (0x301, 19),
-                (0x200, 19),
-                (0x301, 23),
-                (0x200, 23)
+                (CO_TL_ENTITY, 1),
+                (CL_TL_ENTITY, 1),
+                (CL_NL_ENTITY, 1),
+                (IF_GENERIC, 1),
+                (CL_NL_ENTITY, 19),
+                (IF_GENERIC, 19),
+                (AT_ENTITY, 23),
+                (CL_NL_ENTITY, 23),
+                (IF_GENERIC, 23),
+                (AT_ENTITY, 29),
+                (CL_NL_ENTITY, 29),
+                (IF_GENERIC, 29),
             ]
         );
         assert!(entities(&[]).is_empty());
+
+        assert_eq!(at_interface_in(&ifaces, 0).err(), Some(ERROR_INVALID_PARAMETER));
+        assert_eq!(at_interface_in(&ifaces, 1).err(), Some(ERROR_INVALID_PARAMETER));
+        assert_eq!(at_interface_in(&ifaces, 19).err(), Some(ERROR_INVALID_PARAMETER));
+        assert_eq!(at_interface_in(&ifaces, 99).err(), Some(ERROR_INVALID_PARAMETER));
+        assert_eq!(at_interface_in(&ifaces, 23).unwrap().luid(), ifaces[2].luid());
+        assert_eq!(at_interface_in(&ifaces, 29).unwrap().luid(), ifaces[3].luid());
 
         let mut row = [0u8; MIB_IPFORWARDROW_SIZE];
         row[0..4].copy_from_slice(&[192, 0, 2, 0]);
@@ -323,7 +555,7 @@ mod tests {
     }
 
     #[test]
-    fn transport_views_preserve_address_order_and_bound_empty_tables() {
+    fn transport_views_preserve_address_order_and_match_arp_by_full_luid() {
         let mut rows = [0u8; 2 * MIB_TCPROW_SIZE];
         rows[4..8].copy_from_slice(&[192, 0, 2, 9]);
         rows[8..12].copy_from_slice(&[0x1f, 0x90, 0xaa, 0xbb]);
@@ -337,12 +569,255 @@ mod tests {
         assert_eq!(dword(&rows, 16), 443);
         assert_eq!(dword(&rows, 28), 65535);
 
-        let mut neighbors = [0u8; 2 * MIB_IPNETROW_SIZE];
-        neighbors[..4].copy_from_slice(&19u32.to_le_bytes());
-        neighbors[MIB_IPNETROW_SIZE..MIB_IPNETROW_SIZE + 4].copy_from_slice(&23u32.to_le_bytes());
-        let summary = arp_summary(&neighbors).unwrap();
-        assert_eq!((dword(&summary, 0), dword(&summary, 4)), (2, 19));
-        assert_eq!(arp_summary(&[]), Err(ERROR_NOT_FOUND));
+        // Two interfaces sharing index 7 with distinct 64-bit LUIDs, plus an empty AT interface.
+        let eth = make_iface(
+            7,
+            IF_TYPE_ETHERNET_CSMACD,
+            vec![([10, 1, 2, 5], [255, 255, 255, 0], 24)],
+        );
+        let wifi = make_iface(
+            7,
+            IF_TYPE_IEEE80211,
+            vec![([10, 1, 3, 5], [255, 255, 255, 0], 24)],
+        );
+        let empty = make_iface(
+            11,
+            IF_TYPE_ETHERNET_CSMACD,
+            vec![([10, 1, 4, 5], [255, 255, 255, 0], 24)],
+        );
+        assert_ne!(eth.luid(), wifi.luid());
+
+        let decoded = [
+            decode_ip_net_row2(&make_net_row2(
+                eth.luid(),
+                7,
+                [10, 1, 2, 9],
+                &[0x02, 0x11, 0x22, 0x33, 0x44, 0x55],
+                5, // reachable -> dynamic (3)
+            )),
+            decode_ip_net_row2(&make_net_row2(
+                wifi.luid(),
+                7,
+                [10, 1, 3, 9],
+                &[0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee],
+                6, // permanent -> static (4)
+            )),
+            decode_ip_net_row2(&make_net_row2(
+                eth.luid(),
+                7,
+                [10, 1, 2, 10],
+                &[0x02, 0x11, 0x22, 0x33, 0x44, 0x56],
+                6, // permanent -> static (4)
+            )),
+        ];
+
+        let eth_sum = arp_summary(&eth, &decoded);
+        assert_eq!((dword(&eth_sum, 0), dword(&eth_sum, 4)), (2, 7));
+        let wifi_sum = arp_summary(&wifi, &decoded);
+        assert_eq!((dword(&wifi_sum, 0), dword(&wifi_sum, 4)), (1, 7));
+        let empty_sum = arp_summary(&empty, &decoded);
+        assert_eq!((dword(&empty_sum, 0), dword(&empty_sum, 4)), (0, 11));
+        let zero_sum = arp_summary(&eth, &[]);
+        assert_eq!((dword(&zero_sum, 0), dword(&zero_sum, 4)), (0, 7));
+
+        let eth_rows = arp_entries(&eth, &decoded);
+        assert_eq!(eth_rows.len(), 2 * MIB_IPNETROW_SIZE);
+        assert_eq!(dword(&eth_rows, 0), 7);
+        assert_eq!(dword(&eth_rows, 4), 6);
+        assert_eq!(&eth_rows[8..14], &[0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
+        assert_eq!(&eth_rows[16..20], &[10, 1, 2, 9]);
+        assert_eq!(dword(&eth_rows, 20), 3);
+        assert_eq!(&eth_rows[MIB_IPNETROW_SIZE + 16..MIB_IPNETROW_SIZE + 20], &[10, 1, 2, 10]);
+        assert_eq!(dword(&eth_rows, MIB_IPNETROW_SIZE + 20), 4);
+
+        let wifi_rows = arp_entries(&wifi, &decoded);
+        assert_eq!(wifi_rows.len(), MIB_IPNETROW_SIZE);
+        assert_eq!(&wifi_rows[16..20], &[10, 1, 3, 9]);
+        assert_eq!(dword(&wifi_rows, 20), 4);
+
+        assert!(arp_entries(&empty, &decoded).is_empty());
+    }
+
+    #[test]
+    fn at_discovery_type_summary_and_validation_match_live_interfaces() {
+        let ifaces = try_enumerate_host_interfaces().expect("host interfaces");
+        let list_req = ObjectId {
+            entity: 0,
+            instance: 0,
+            class: INFO_CLASS_GENERIC,
+            kind: INFO_TYPE_PROVIDER,
+            id: ENTITY_LIST_ID,
+        };
+        let list_bytes = list_req.query(65536).expect("ENTITY_LIST_ID");
+        assert_eq!(list_bytes.len() % 8, 0);
+        let at_instances: Vec<u32> = list_bytes
+            .chunks_exact(8)
+            .filter_map(|pair| (dword(pair, 0) == AT_ENTITY).then_some(dword(pair, 4)))
+            .collect();
+        let mut expected_seen = BTreeSet::new();
+        let expected_at: Vec<u32> = ifaces
+            .iter()
+            .filter(|i| proxy655::is_at_interface(i) && expected_seen.insert(i.index))
+            .map(|i| i.index)
+            .collect();
+        assert_eq!(at_instances, expected_at);
+
+        // Non-AT ENTITY_TYPE_ID preserves legacy instance-0 behavior.
+        let tcp_type = ObjectId {
+            entity: CO_TL_ENTITY,
+            instance: 0,
+            class: INFO_CLASS_GENERIC,
+            kind: INFO_TYPE_PROVIDER,
+            id: ENTITY_TYPE_ID,
+        };
+        assert_eq!(dword(&tcp_type.query(4).unwrap(), 0), 0x404);
+
+        // Invalid / loopback / IPv4-less instances are rejected across all AT queries.
+        let mut bad_instances = vec![0u32, 0x00ff_fffe];
+        for iface in &ifaces {
+            if !proxy655::is_at_interface(iface) {
+                bad_instances.push(iface.index);
+            }
+        }
+        for bad in bad_instances {
+            for (class, id, cap) in [
+                (INFO_CLASS_GENERIC, ENTITY_TYPE_ID, 4),
+                (INFO_CLASS_PROTOCOL, ENTITY_TYPE_ID, 8),
+                (INFO_CLASS_PROTOCOL, IP_MIB_TABLE_ENTRY_ID, 65536),
+                (INFO_CLASS_IMPLEMENTATION, ENTITY_TYPE_ID, 4),
+                (INFO_CLASS_IMPLEMENTATION, IP_MIB_TABLE_ENTRY_ID, 65536),
+            ] {
+                let req = ObjectId {
+                    entity: AT_ENTITY,
+                    instance: bad,
+                    class,
+                    kind: INFO_TYPE_PROVIDER,
+                    id,
+                };
+                assert_eq!(req.query(cap), Err(ERROR_INVALID_PARAMETER));
+            }
+        }
+
+        for &inst in &at_instances {
+            let type_req = ObjectId {
+                entity: AT_ENTITY,
+                instance: inst,
+                class: INFO_CLASS_GENERIC,
+                kind: INFO_TYPE_PROVIDER,
+                id: ENTITY_TYPE_ID,
+            };
+            assert_eq!(type_req.query(3), Err(ERROR_LOCK_VIOLATION));
+            assert_eq!(dword(&type_req.query(4).unwrap(), 0), AT_ARP);
+
+            let info_req = ObjectId {
+                entity: AT_ENTITY,
+                instance: inst,
+                class: INFO_CLASS_PROTOCOL,
+                kind: INFO_TYPE_PROVIDER,
+                id: ENTITY_TYPE_ID,
+            };
+            let info = info_req.query(8).unwrap();
+            assert_eq!(info.len(), 8);
+            assert_eq!(dword(&info, 4), inst);
+
+            let entries_req = ObjectId {
+                entity: AT_ENTITY,
+                instance: inst,
+                class: INFO_CLASS_PROTOCOL,
+                kind: INFO_TYPE_PROVIDER,
+                id: IP_MIB_TABLE_ENTRY_ID,
+            };
+            let rows = entries_req.query(65536).unwrap();
+            assert_eq!(rows.len() % MIB_IPNETROW_SIZE, 0);
+            for row in rows.chunks_exact(MIB_IPNETROW_SIZE) {
+                assert_eq!(dword(row, 0), inst);
+            }
+
+            let proxy_cnt_req = ObjectId {
+                entity: AT_ENTITY,
+                instance: inst,
+                class: INFO_CLASS_IMPLEMENTATION,
+                kind: INFO_TYPE_PROVIDER,
+                id: ENTITY_TYPE_ID,
+            };
+            assert_eq!(proxy_cnt_req.query(3), Err(ERROR_LOCK_VIOLATION));
+            assert_eq!(proxy_cnt_req.query(4).unwrap().len(), 4);
+        }
+
+        // Verify live per-interface ARP isolation between a non-loopback AT NIC and loopback.
+        if let (Some(&nic_idx), Some(lo)) = (
+            at_instances.first(),
+            ifaces.iter().find(|i| i.is_loopback()),
+        ) {
+            let make_mib_row = |idx: u32, ip: [u8; 4], mac_last: u8| {
+                let mut row = [0u8; MIB_IPNETROW_SIZE];
+                row[0..4].copy_from_slice(&idx.to_le_bytes());
+                row[4..8].copy_from_slice(&6u32.to_le_bytes());
+                row[8..14].copy_from_slice(&[0x02, 0x00, 0x00, 0x00, 0x65, mac_last]);
+                row[16..20].copy_from_slice(&ip);
+                row[20..24].copy_from_slice(&4u32.to_le_bytes());
+                row
+            };
+            let nic_row = make_mib_row(nic_idx, [198, 51, 100, 178], 0xb2);
+            let lo_row = make_mib_row(lo.index, [198, 51, 100, 179], 0xb3);
+
+            struct Cleanup(Vec<[u8; MIB_IPNETROW_SIZE]>);
+            impl Drop for Cleanup {
+                fn drop(&mut self) {
+                    let _admin = crate::advapi32::test_admin_token();
+                    for row in &self.0 {
+                        unsafe {
+                            let _ = DeleteIpNetEntry(row.as_ptr());
+                        }
+                    }
+                }
+            }
+
+            let _admin = crate::advapi32::test_admin_token();
+            let mut cleanup = Cleanup(Vec::new());
+            let info_req = ObjectId {
+                entity: AT_ENTITY,
+                instance: nic_idx,
+                class: INFO_CLASS_PROTOCOL,
+                kind: INFO_TYPE_PROVIDER,
+                id: ENTITY_TYPE_ID,
+            };
+            if unsafe { CreateIpNetEntry(nic_row.as_ptr()) } == ERROR_SUCCESS {
+                cleanup.0.push(nic_row);
+            }
+            if unsafe { CreateIpNetEntry(lo_row.as_ptr()) } == ERROR_SUCCESS {
+                cleanup.0.push(lo_row);
+            }
+            if cleanup.0.len() == 2 {
+                let after = info_req.query(8).unwrap();
+                assert!(dword(&after, 0) >= 1);
+                assert_eq!(dword(&after, 4), nic_idx);
+                let entries_req = ObjectId {
+                    entity: AT_ENTITY,
+                    instance: nic_idx,
+                    class: INFO_CLASS_PROTOCOL,
+                    kind: INFO_TYPE_PROVIDER,
+                    id: IP_MIB_TABLE_ENTRY_ID,
+                };
+                let rows = entries_req.query(65536).unwrap();
+                assert!(rows
+                    .chunks_exact(MIB_IPNETROW_SIZE)
+                    .any(|r| &r[16..20] == &[198, 51, 100, 178]));
+                assert!(!rows
+                    .chunks_exact(MIB_IPNETROW_SIZE)
+                    .any(|r| &r[16..20] == &[198, 51, 100, 179]));
+
+                // Loopback remains rejected for AT queries even with a live guest ARP entry.
+                let lo_req = ObjectId {
+                    entity: AT_ENTITY,
+                    instance: lo.index,
+                    class: INFO_CLASS_PROTOCOL,
+                    kind: INFO_TYPE_PROVIDER,
+                    id: ENTITY_TYPE_ID,
+                };
+                assert_eq!(lo_req.query(8), Err(ERROR_INVALID_PARAMETER));
+            }
+        }
     }
 
     #[test]

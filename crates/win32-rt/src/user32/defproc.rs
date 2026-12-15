@@ -108,6 +108,9 @@ pub unsafe fn def_window_proc(hwnd: usize, msg: u32, wparam: WPARAM, lparam: LPA
     if let Some(result) = window::nonclient_message(hwnd, msg, wparam, lparam) {
         return result;
     }
+    if let Some(result) = super::natural410::dispatch(hwnd, msg, wparam, lparam) {
+        return result;
+    }
     match msg {
         wm::NCCREATE => nonclient_create(hwnd, lparam, false),
         0x000b => { // WM_SETREDRAW
@@ -192,7 +195,7 @@ pub unsafe fn def_window_proc(hwnd: usize, msg: u32, wparam: WPARAM, lparam: LPA
             let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
             window::default_hit_test(hwnd, POINT { x, y })
         }
-        0x0240 | 0x0119 => super::input::touch::def_message(hwnd, msg, lparam), // WM_TOUCH, WM_GESTURE
+        0x0240 => super::input::touch::def_message(hwnd, msg, lparam), // WM_TOUCH
         wm::NCACTIVATE => {
             if let Some(w) = window::get(hwnd) {
                 w.data().nc_activated = wparam != 0;

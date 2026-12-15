@@ -63,18 +63,16 @@
 //! - Wine 12 `db/wine12_exports.tsv`: confirms `NtUserSetCursorIconDataEx` is
 //!   an unresolved `win32u.dll` `-syscall` row.
 //!
-//! # Audited menu / icon / system-menu syscalls intentionally left unresolved
-//! - **Win32k shared desktop-heap offset/pointer syscalls (no mapped desktop
-//!   heap in `win32-rt`):**
+//! # Shared offsets in `projection516` and `shared521`
+//! - For top-level guest HWNDs mapped by `NtUserMapDesktopObject` (`0x1ef700`):
 //!   - `NtUserGetSysMenuOffset` (`win32kfull.sys` `0x2a0290`, helper
 //!     `0x032a50`; `user32.dll` `0x71ee1..0x71f0c`): returns `*(u64*)(tagMENU + 0x30)`
 //!     desktop-heap `pSelf` offset so `user32.dll` computes `pmenu = ret - pwnd->pSelf + pwnd`.
 //!   - `NtUserDWP_GetEnabledPopupOffset` (`win32kfull.sys` `0x20c240`, helper
 //!     `0x20c2d4`; `user32.dll` `0x8374..0x8390`): returns `*(u64*)(tagWND + 0x30)`
 //!     desktop-heap `pSelf` offset of the enabled owned popup.
-//!   - `NtUserMapDesktopObject` (`win32kfull.sys` `0x1ef700`) and
-//!     `NtUserGetWOWClass` (`win32kfull.sys` `0x2a0650`): return raw desktop-heap
-//!     object / `PCLS` pointers.
+//!
+//! # Unresolved syscalls
 //! - **Requires unexposed `MNS_DRAGDROP` menu-state drag session:**
 //!   - `NtUserMNDragOver` (`win32kfull.sys` `0x2a27a0`, `xxxMNDragOver`
 //!     `0x2d5cd4`; `user32.dll` `0x8aad0..0x8ac1c`): `(LPPOINT, LPMNDRAGOVERINFO) -> BOOL`

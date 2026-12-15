@@ -6,6 +6,7 @@
 //! documentation, and verified Windows 10/11 `win32kbase.sys` channel syscalls.
 
 use crate::handles;
+use crate::kernel32::guest::OutputBatch;
 use crate::kernel32::{memory, process, time};
 use crate::misc::dcomp::frames::{
     self, CompositionFrameStats, CompositionTargetId, CompositionTargetStats,
@@ -19,7 +20,7 @@ use crate::ntdll::{
 };
 use crate::teb;
 use crate::types::{BOOL, E_INVALIDARG, E_OUTOFMEMORY, HANDLE, NTSTATUS, S_OK};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
@@ -28,11 +29,29 @@ const STATUS_GRAPHICS_PRESENT_OCCLUDED: NTSTATUS = 0xc01e_0006u32 as i32;
 const STATUS_NOT_FOUND: NTSTATUS = 0xc000_0225u32 as i32;
 const CHANNEL_SECTION_PAGE: usize = 0x1000;
 const MAX_CHANNEL_SECTION_SIZE: usize = 64 * 1024 * 1024;
+const MAX_DEFERRED_COMMITS: usize = 4096;
+
+struct PendingCommit {
+    batch_id: u32,
+    explicit: bool,
+    sync: Option<Arc<super::dconn::DCompSyncObject>>,
+    capture: Option<super::cap171::PendingVisualCapture>,
+}
+
+struct ReadyCommit {
+    channel: u32,
+    event: Option<Arc<handles::Event>>,
+    completions: Arc<ChannelCompletions>,
+    capture: Option<super::cap171::PendingVisualCapture>,
+}
 
 struct LocalChannel {
+    wire_slots: Option<super::batch132::WireSlots>,
     batch_id: u32,
+    ready_batch_id: u32,
     batches: super::frame68::BatchHistory,
     completions: Arc<ChannelCompletions>,
+    deferred: VecDeque<PendingCommit>,
     section: memory::GuestReservation,
     connection_id: u64,
     connection_ids: [u64; 2],
@@ -77,7 +96,9 @@ impl ChannelCompletions {
 }
 
 static CHANNELS: LazyLock<Mutex<HashMap<u32, LocalChannel>>> = LazyLock::new(Default::default);
-static NEXT_CHANNEL_ID: AtomicU32 = AtomicU32::new(1);
+// Channel 1 belongs to the system. Application and DWM handles share
+// a single namespace and must never alias a retired generation.
+static NEXT_CHANNEL_ID: AtomicU32 = AtomicU32::new(2);
 
 // Visuals and shared sections use the same resource IDs. Serialize changes
 // across the two tables through copyout and rollback, including destruction.
@@ -87,19 +108,33 @@ pub(super) fn resource_transaction() -> impl std::ops::Deref<Target = ()> {
 }
 
 pub(super) struct ChannelBatchInfo {
+    pub wire_slots: Option<super::batch132::WireSlots>,
     pub section: memory::GuestReservation,
     pub connection_id: u64,
     pub shared_section_ids: Vec<u32>,
+}
+
+pub(super) fn belongs_to_connection(channel: u32, connection: u64) -> bool {
+    crate::thread::defer_lock(&CHANNELS)
+        .get(&channel)
+        .is_some_and(|state| state.connection_id == connection)
 }
 
 pub(super) fn channel_batch_info(channel: u32) -> Option<ChannelBatchInfo> {
     let channels = CHANNELS.lock().unwrap_or_else(|e| e.into_inner());
     let state = channels.get(&channel)?;
     Some(ChannelBatchInfo {
+        wire_slots: state.wire_slots.clone(),
         section: state.section,
         connection_id: state.connection_id,
         shared_section_ids: state.shared_sections.keys().copied().collect(),
     })
+}
+
+pub(super) fn set_wire_slots(channel: u32, slots: Option<super::batch132::WireSlots>) {
+    if let Some(state) = crate::thread::defer_lock(&CHANNELS).get_mut(&channel) {
+        state.wire_slots = slots;
+    }
 }
 
 // Caller holds resource_transaction across visual lookup and publication.
@@ -122,40 +157,170 @@ pub(super) fn queue_capture(
     STATUS_SUCCESS
 }
 
-pub(super) fn commit_channel(
-    channel: u32,
-    sync: Option<&super::dconn::DCompSyncObject>,
-) -> Result<u32, NTSTATUS> {
-    let (batch, event, completions, capture) = {
-        let mut channels = CHANNELS.lock().unwrap_or_else(|e| e.into_inner());
-        let state = channels.get_mut(&channel).ok_or(STATUS_INVALID_HANDLE)?;
-        if sync.is_some_and(|s| !s.mark_committed()) {
-            return Err(STATUS_INVALID_PARAMETER);
-        }
-        state.batch_id = state.batch_id.wrapping_add(1).max(1);
-        state.batches.enqueue();
-        state.completions.begin();
-        (state.batch_id, state.commit_completion_event.clone(), state.completions.clone(),
-            state.capture.take())
-    };
-    if let Some(capture) = capture {
+fn finish_commit(item: ReadyCommit) {
+    if let Some(capture) = item.capture {
         capture.complete();
     }
-    super::cross124::on_channel_commit(channel);
-    if let Some(sync) = sync {
-        sync.wake_waiters();
-    }
-    if let Some(event) = event {
+    super::cross124::on_channel_commit(item.channel);
+    if let Some(event) = item.event {
         event.set();
     }
-    completions.finish();
+    item.completions.finish();
+}
+
+pub(super) fn commit_channel(
+    channel: u32,
+    sync: Option<Arc<super::dconn::DCompSyncObject>>,
+    publish: impl FnOnce(u32) -> bool,
+) -> Result<u32, NTSTATUS> {
+    let _resources = resource_transaction();
+    let (connection, first, eligible) = {
+        let channels = crate::thread::defer_lock(&CHANNELS);
+        let state = channels.get(&channel).ok_or(STATUS_INVALID_HANDLE)?;
+        (state.connection_id, state.batch_id == 0,
+            state.wire_slots.is_some() && state.shared_sections.is_empty() && state.capture.is_none()
+                && state.connection_ids == [0, 0])
+    };
+    let update = super::batch132::interaction_update(channel, eligible);
+    if update.is_err() && super::batch132::has_pending_captures(channel) {
+        return Err(STATUS_NOT_SUPPORTED);
+    }
+    let sync = sync.filter(|s| !s.committed());
+    let (batch, immediate, delivered) = super::dconn::submit_application(
+        channel, connection, first, update, sync.clone(), |explicit| {
+        let mut channels = crate::thread::defer_lock(&CHANNELS);
+        // Reserve before registering the channel or moving a pending
+        // capture. A permanently uncommitted group must not grow forever.
+        let state = channels.get(&channel).ok_or(STATUS_INVALID_HANDLE)?;
+        if (sync.is_some() || !state.deferred.is_empty())
+            && channels.values().map(|c| c.deferred.len()).sum::<usize>() >= MAX_DEFERRED_COMMITS
+        {
+            return Err(STATUS_NO_MEMORY);
+        }
+        let state = channels.get_mut(&channel).ok_or(STATUS_INVALID_HANDLE)?;
+        if sync.is_some() || !state.deferred.is_empty() {
+            state.deferred.try_reserve(1).map_err(|_| STATUS_NO_MEMORY)?;
+        }
+        let next = state.batch_id.wrapping_add(1).max(1);
+        // Guest output storage may have retired since the initial probe.
+        // Do not register with a group or consume work until copyout succeeds.
+        if !publish(next) {
+            return Err(STATUS_ACCESS_VIOLATION);
+        }
+        state.batch_id = next;
+        state.completions.begin();
+        let capture = state.capture.take();
+        if sync.is_some() || !state.deferred.is_empty() {
+            state.deferred.push_back(PendingCommit {
+                explicit,
+                batch_id: state.batch_id,
+                sync,
+                capture,
+            });
+            Ok((state.batch_id, None, explicit))
+        } else {
+            if !explicit {
+                state.ready_batch_id = state.batch_id;
+                state.batches.enqueue();
+            }
+            Ok((
+                state.batch_id,
+                Some(ReadyCommit {
+                    channel,
+                    event: state.commit_completion_event.clone(),
+                    completions: state.completions.clone(),
+                    capture,
+                }),
+                explicit,
+            ))
+        }
+    })?;
+    if delivered {
+        super::batch132::take_captures(channel);
+    }
+    if let Some(ready) = immediate {
+        finish_commit(ready);
+    }
     Ok(batch)
+}
+
+type Group = *const super::dconn::DCompSyncObject;
+pub(super) type BlockedGroups = std::collections::HashSet<Group>;
+
+// SESSION pins the wire queues, CHANNELS pins the application queues.
+// An edge A -> B means a channel cannot deliver group B before group A.
+// Propagate each blocked group once, including cycles and groups whose
+// other members occur on the device path rather than the wire.
+pub(super) fn blocked_groups<'a>(
+    historical: impl Iterator<Item = (u32, &'a Arc<super::dconn::DCompSyncObject>)>,
+) -> BlockedGroups {
+    let channels = crate::thread::defer_lock(&CHANNELS);
+    let applications = channels.iter().flat_map(|(&id, ch)| {
+        ch.deferred.iter().filter_map(move |p| p.sync.as_ref().map(|s| (id, s)))
+    });
+    let mut tail = HashMap::new();
+    let mut successors = HashMap::<Group, Vec<Group>>::new();
+    let mut blocked = BlockedGroups::new();
+    let mut work = Vec::new();
+    let group = |(id, s): (u32, &Arc<super::dconn::DCompSyncObject>)| {
+        (id, Arc::as_ptr(s), s.committed())
+    };
+    for (id, key, committed) in historical.map(group).chain(applications.map(group)) {
+        if !committed && blocked.insert(key) {
+            work.push(key);
+        }
+        if let Some(prev) = tail.insert(id, key) {
+            successors.entry(prev).or_default().push(key);
+        }
+    }
+    while let Some(key) = work.pop() {
+        if let Some(next) = successors.get(&key) {
+            work.extend(next.iter().copied().filter(|s| blocked.insert(*s)));
+        }
+    }
+    blocked
+}
+
+// Caller holds RESOURCES. Reconsider all channels, since the group which
+// became deliverable need not be the one which just committed.
+pub(super) fn release_deferred_channels() {
+    let blocked = super::dconn::blocked_groups();
+    let ready = {
+        let mut channels = crate::thread::defer_lock(&CHANNELS);
+        let mut ready = Vec::new();
+        for (&channel, state) in channels.iter_mut() {
+            while state
+                .deferred
+                .front()
+                .is_some_and(|pending| pending.sync.as_ref().is_none_or(|s| !blocked.contains(&Arc::as_ptr(s))))
+            {
+                let pending = state.deferred.pop_front().unwrap();
+                if !pending.explicit {
+                    state.ready_batch_id = pending.batch_id;
+                    state.batches.enqueue();
+                }
+                ready.push(ReadyCommit {
+                    channel,
+                    event: state.commit_completion_event.clone(),
+                    completions: state.completions.clone(),
+                    capture: pending.capture,
+                });
+            }
+        }
+        ready
+    };
+    for item in ready {
+        finish_commit(item);
+    }
 }
 
 /// win32kbase 26100.863, RVAs 5e200, 5ded8 and 5e974. EDX selects one
 /// completion or a drain. The 17763 DComp caller passes the same bit in R8D.
 /// An idle channel does not wait for a future batch or consume a user event.
 pub unsafe extern "win64" fn NtDCompositionWaitForChannel(channel: u32, all: BOOL) -> NTSTATUS {
+    if super::dconn::is_dwm_channel(channel) {
+        return STATUS_INVALID_PARAMETER;
+    }
     let completions = {
         let channels = CHANNELS.lock().unwrap_or_else(|e| e.into_inner());
         let Some(state) = channels.get(&channel) else { return STATUS_ACCESS_DENIED };
@@ -179,26 +344,47 @@ pub(super) fn confirmed_batch_frame(channel: u32, batch_id: u32) -> Option<u64> 
     channels.get(&channel)?.batches.confirmed(batch_id)
 }
 
-// The local compositor has one process-wide frame timeline. Drain only
-// previously submitted batches, without re-signalling channel events.
-pub(crate) fn confirm_channel_batches(frame_id: u64) {
-    let mut channels = CHANNELS.lock().unwrap_or_else(|e| e.into_inner());
-    for ch in channels.values_mut() {
-        ch.batches.confirm(ch.batch_id, frame_id);
+pub(super) fn has_pending_batches(connection: u64) -> bool {
+    crate::thread::defer_lock(&CHANNELS)
+        .values()
+        .any(|channel| channel.connection_id == connection && channel.batches.has_pending())
+}
+
+pub(super) fn confirm_explicit(channel: u32, batch_id: u32, frame_id: u64) {
+    if let Some(state) = crate::thread::defer_lock(&CHANNELS).get_mut(&channel) {
+        state.batches.enqueue();
+        state.batches.confirm(batch_id, frame_id);
     }
 }
 
-pub(super) fn release_channel_resources(channel: u32) -> Result<(), NTSTATUS> {
+pub(super) fn has_deferred_work(connection: u64) -> bool {
+    crate::thread::defer_lock(&CHANNELS).values().any(|channel| {
+        channel.connection_id == connection && !channel.deferred.is_empty()
+    })
+}
+
+// The local compositor has one process-wide frame timeline. Drain only
+// previously submitted batches, without re-signalling channel events.
+pub(crate) fn confirm_channel_batches(frame_id: u64) {
+    let mut channels = crate::thread::defer_lock(&CHANNELS);
+    for ch in channels.values_mut() {
+        ch.batches.confirm(ch.ready_batch_id, frame_id);
+    }
+}
+
+pub(super) fn release_channel_resources(channel: u32) -> Result<bool, NTSTATUS> {
     let _resources = resource_transaction();
     let sections = {
         let mut channels = CHANNELS.lock().unwrap_or_else(|e| e.into_inner());
         let state = channels.get_mut(&channel).ok_or(STATUS_INVALID_HANDLE)?;
+        if let Some(table) = &mut state.wire_slots {
+            table.release_all();
+        }
         std::mem::take(&mut state.shared_sections)
     };
     // User section handles retain their own references. Drop only channel ownership.
     drop(sections);
-    super::batch132::retire_channel(channel);
-    Ok(())
+    Ok(super::batch132::release_all_channel_resources(channel))
 }
 
 pub(super) fn check_channel_resource_slot(channel: u32, resource_id: u32) -> Result<(), NTSTATUS> {
@@ -276,17 +462,13 @@ pub(super) fn set_channel_commit_completion_event(
         });
     };
     state.commit_completion_event = Some(Arc::clone(&ev));
-    Ok(Some(ev))
+    Ok(state.deferred.is_empty().then_some(ev))
 }
 
-fn alloc_channel_id(channels: &HashMap<u32, LocalChannel>) -> Option<u32> {
-    for _ in 0..u32::MAX {
-        let candidate = NEXT_CHANNEL_ID.fetch_add(1, Ordering::Relaxed);
-        if candidate != 0 && !channels.contains_key(&candidate) {
-            return Some(candidate);
-        }
-    }
-    None
+pub(super) fn alloc_channel_id() -> Option<u32> {
+    NEXT_CHANNEL_ID
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+        .ok()
 }
 
 unsafe fn read_guest_u64(ptr: *const u64) -> Result<u64, NTSTATUS> {
@@ -311,7 +493,9 @@ fn writable(out: *mut HANDLE) -> bool {
 
 // A handle becomes the caller's responsibility only after successful copyout.
 unsafe fn publish(handle: HANDLE, out: *mut HANDLE) -> NTSTATUS {
-    if memory::write_guest_io_bytes(out.cast(), &(handle as usize).to_le_bytes()).is_err() {
+    if !writable(out)
+        || memory::write_guest_io_bytes(out.cast(), &(handle as usize).to_le_bytes()).is_err()
+    {
         handles::close(handle);
         return STATUS_ACCESS_VIOLATION;
     }
@@ -356,14 +540,13 @@ pub unsafe extern "win64" fn NtDCompositionDuplicateHandleToProcess(
     }
     // Retain and validate the exact object before making another handle.
     // Looking up the caller's number again could race close and reuse.
-    let Some(surface) = handles::get_as::<dcomp::CompositionSurfaceHandle>(resource) else {
-        return if handles::get(resource).is_some() {
-            STATUS_OBJECT_TYPE_MISMATCH
-        } else {
-            STATUS_INVALID_HANDLE
-        };
+    let Some(obj) = handles::get(resource) else {
+        return STATUS_INVALID_HANDLE;
     };
-    publish(handles::insert(surface), target)
+    if !obj.as_any().is::<dcomp::CompositionSurfaceHandle>() && !super::share286::can_duplicate(&*obj) {
+        return STATUS_OBJECT_TYPE_MISMATCH;
+    }
+    publish(handles::insert(obj), target)
 }
 
 // DWM samples the phase in 100 ns interrupt time. Keep that precision all
@@ -425,17 +608,13 @@ pub unsafe extern "win64" fn NtDCompositionCreateChannel(
     section_size: *mut usize,
     section_base_map_in_process: *mut *mut c_void,
 ) -> NTSTATUS {
-    if !memory::guest_io_accessible(channel_handle as usize, std::mem::size_of::<HANDLE>(), true)
-        || !memory::guest_io_accessible(section_size as usize, std::mem::size_of::<usize>(), false)
-        || !memory::guest_io_accessible(section_size as usize, std::mem::size_of::<usize>(), true)
-        || !memory::guest_io_accessible(
-            section_base_map_in_process as usize,
-            std::mem::size_of::<*mut c_void>(),
-            true,
-        )
-    {
+    let Some(outputs) = OutputBatch::capture([
+        (channel_handle as usize, 8),
+        (section_size as usize, 8),
+        (section_base_map_in_process as usize, 8),
+    ]) else {
         return STATUS_ACCESS_VIOLATION;
-    }
+    };
 
     let mut size_buf = [0u8; std::mem::size_of::<usize>()];
     if memory::read_guest_io_bytes(section_size.cast(), &mut size_buf).is_err() {
@@ -460,23 +639,31 @@ pub unsafe extern "win64" fn NtDCompositionCreateChannel(
         return STATUS_NO_MEMORY;
     }
 
-    let connection_id = super::dconn::active_connection_id();
     let _resources = resource_transaction();
-    let channel_id = {
-        let mut channels = CHANNELS.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(id) = alloc_channel_id(&channels) else {
-            drop(channels);
-            let err = teb::last_error();
-            let _ = memory::release_guest_owned(section);
-            teb::set_last_error(err);
-            return STATUS_NO_MEMORY;
-        };
+    let Some(id) = alloc_channel_id() else {
+        let err = teb::last_error();
+        let _ = memory::release_guest_owned(section);
+        teb::set_last_error(err);
+        return STATUS_NO_MEMORY;
+    };
+    let opened = super::dconn::open_application(id, |connection_id| {
+        let mut channels = crate::thread::defer_lock(&CHANNELS);
+        if !outputs.publish([
+            &(id as usize).to_le_bytes(),
+            &aligned.to_le_bytes(),
+            &section.base().to_le_bytes(),
+        ]) {
+            return false;
+        }
         channels.insert(
             id,
             LocalChannel {
+                wire_slots: Some(Default::default()),
                 batch_id: 0,
+                ready_batch_id: 0,
                 batches: Default::default(),
                 completions: Arc::default(),
+                deferred: VecDeque::new(),
                 section,
                 connection_id,
                 connection_ids: [0, 0],
@@ -485,30 +672,13 @@ pub unsafe extern "win64" fn NtDCompositionCreateChannel(
                 commit_completion_event: None,
             },
         );
-        id
-    };
-
-    let write_ok = memory::write_guest_io_bytes(
-        channel_handle.cast(),
-        &(channel_id as usize).to_le_bytes(),
-    )
-    .is_ok()
-        && memory::write_guest_io_bytes(section_size.cast(), &aligned.to_le_bytes()).is_ok()
-        && memory::write_guest_io_bytes(
-            section_base_map_in_process.cast(),
-            &section.base().to_le_bytes(),
-        )
-        .is_ok();
-
-    if !write_ok {
-        CHANNELS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&channel_id);
+        true
+    });
+    if let Err(status) = opened {
         let err = teb::last_error();
         let _ = memory::release_guest_owned(section);
         teb::set_last_error(err);
-        return STATUS_ACCESS_VIOLATION;
+        return status;
     }
 
     STATUS_SUCCESS
@@ -523,16 +693,28 @@ pub unsafe extern "win64" fn NtDCompositionDestroyChannel(channel: HANDLE) -> NT
     }
     let id = raw as u32;
     let _resources = resource_transaction();
-    let removed = CHANNELS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&id);
+    if super::dconn::destroy_dwm_channel(id) {
+        release_deferred_channels();
+        return STATUS_SUCCESS;
+    }
+    super::dconn::close_application(id);
+    let removed = crate::thread::defer_lock(&CHANNELS).remove(&id);
     let Some(state) = removed else {
         return STATUS_INVALID_HANDLE;
     };
     super::tgl110::retire_channel(id);
     super::cross124::retire_channel(id);
     super::batch132::retire_channel(id);
+    super::capture668::shutdown();
+    if !state.deferred.is_empty() {
+        release_deferred_channels();
+    }
+    for pending in state.deferred {
+        if let Some(capture) = pending.capture {
+            capture.cancel();
+        }
+        state.completions.finish();
+    }
     if let Some(capture) = state.capture {
         capture.cancel();
     }
@@ -554,6 +736,9 @@ pub unsafe extern "win64" fn NtDCompositionSetChannelConnectionId(
 ) -> NTSTATUS {
     if channel == 0 {
         return STATUS_INVALID_HANDLE;
+    }
+    if super::dconn::is_dwm_channel(channel) {
+        return STATUS_INVALID_PARAMETER;
     }
     let mut channels = CHANNELS.lock().unwrap_or_else(|e| e.into_inner());
     let Some(state) = channels.get_mut(&channel) else {
@@ -589,35 +774,34 @@ pub unsafe extern "win64" fn NtDCompositionGetFrameId(
     }
 }
 
-/// Queries guest-local 40-byte `DCOMPOSITION_FRAME_STATISTICS`.
-///
-/// `additional_statistics` (optional 20-byte internal structure) is rejected
-/// honestly with `STATUS_NOT_SUPPORTED` when non-null because its internal
-/// field layout is undocumented.
+/// 26100.863 fd630: 40-byte statistics and optional 20-byte
+/// COMPOSITION_CAPABILITY_INFO from the same frame.
 pub unsafe extern "win64" fn NtDCompositionGetFrameStatistics(
     statistics: *mut dcomp::DCOMPOSITION_FRAME_STATISTICS,
     additional_statistics: *mut u8,
 ) -> NTSTATUS {
-    if !memory::guest_io_accessible(
-        statistics as usize,
-        std::mem::size_of::<dcomp::DCOMPOSITION_FRAME_STATISTICS>(),
-        true,
-    ) {
+    if statistics.is_null() {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let Some(stats) = OutputBatch::capture([(statistics as usize, 40)]) else {
         return STATUS_ACCESS_VIOLATION;
-    }
-    if !additional_statistics.is_null() {
-        if !memory::guest_io_accessible(additional_statistics as usize, 20, true) {
+    };
+    let ok = if additional_statistics.is_null() {
+        stats.publish([&frames::kernel_frame_statistics().0])
+    } else {
+        let Some(pair) = OutputBatch::capture_after(
+            Some(stats),
+            [(statistics as usize, 40), (additional_statistics as usize, 20)],
+        ) else {
             return STATUS_ACCESS_VIOLATION;
-        }
-        return STATUS_NOT_SUPPORTED;
-    }
-    if dwmapi::composition_clock().is_none() {
-        return STATUS_GRAPHICS_PRESENT_OCCLUDED;
-    }
-    let bytes = frames::dcomp_frame_stats_to_le_bytes(frames::frame_statistics_snapshot());
-    match write_guest_bytes(statistics.cast(), &bytes) {
-        Ok(()) => STATUS_SUCCESS,
-        Err(status) => status,
+        };
+        let (timing, capabilities) = frames::kernel_frame_statistics();
+        pair.publish([&timing, &capabilities])
+    };
+    if ok {
+        STATUS_SUCCESS
+    } else {
+        STATUS_ACCESS_VIOLATION
     }
 }
 
@@ -908,6 +1092,105 @@ mod tests {
     }
 
     #[test]
+    fn deferred_app_commits_hold_completion_and_batch_confirmation_until_explicit_sync_commit() {
+        use crate::kernel32::threads::{CloseHandle, ResetEvent, WaitForSingleObject};
+        use super::super::dconn::{
+            NtDCompositionCommitSynchronizationObject, NtDCompositionCreateSynchronizationObject,
+            NtDCompositionSetChannelCommitCompletionEvent,
+        };
+        const WAIT_OBJECT_0: u32 = 0;
+        const WAIT_TIMEOUT: u32 = 0x102;
+
+        unsafe {
+            let (mut ch, mut size, mut base) = (null_mut(), 4096, null_mut());
+            assert_eq!(NtDCompositionCreateChannel(&mut ch, &mut size, &mut base), STATUS_SUCCESS);
+            let cid = ch as usize as u32;
+            let ev = CreateEventW(null_mut(), 1, 0, null());
+            assert!(!ev.is_null());
+
+            let (mut sync_a, mut sync_b) = (null_mut(), null_mut());
+            assert_eq!(NtDCompositionCreateSynchronizationObject(&mut sync_a), STATUS_SUCCESS);
+            assert_eq!(NtDCompositionCreateSynchronizationObject(&mut sync_b), STATUS_SUCCESS);
+            let obj_a = handles::get_as::<super::super::dconn::DCompSyncObject>(sync_a).unwrap();
+            let obj_b = handles::get_as::<super::super::dconn::DCompSyncObject>(sync_b).unwrap();
+
+            // Batch 1 commits immediately; batch 2 defers behind sync_a; batch 3 queues behind batch 2.
+            assert_eq!(commit_channel(cid, Some(obj_a.clone()), |_| false), Err(STATUS_ACCESS_VIOLATION));
+            assert_eq!(channel_batch_id(cid), Some(0));
+            assert_eq!(NtDCompositionWaitForChannel(cid, 1), STATUS_SUCCESS);
+            assert_eq!(commit_channel(cid, None, |_| true), Ok(1));
+            assert_eq!(commit_channel(cid, Some(obj_a.clone()), |_| true), Ok(2));
+            assert_eq!(commit_channel(cid, Some(obj_b.clone()), |_| true), Ok(3));
+            assert!(!obj_a.committed());
+            assert!(!obj_b.committed());
+
+            // flags != 0 does not prematurely signal while deferred batches remain pending.
+            assert_eq!(NtDCompositionSetChannelCommitCompletionEvent(cid, ev, 1), STATUS_SUCCESS);
+            assert_eq!(WaitForSingleObject(ev, 0), WAIT_TIMEOUT);
+
+            // Confirming a frame confirms only ready batch 1, not deferred batches 2 or 3.
+            confirm_channel_batches(101);
+            assert_eq!(confirmed_batch_frame(cid, 1), Some(101));
+            assert_eq!(confirmed_batch_frame(cid, 2), None);
+            assert_eq!(confirmed_batch_frame(cid, 3), None);
+
+            // Committing sync_b before sync_a leaves FIFO channel blocked behind batch 2.
+            assert_eq!(NtDCompositionCommitSynchronizationObject(sync_b), STATUS_SUCCESS);
+            assert_eq!(WaitForSingleObject(ev, 0), WAIT_TIMEOUT);
+            assert_eq!(confirmed_batch_frame(cid, 2), None);
+
+            let (tx, rx) = std::sync::mpsc::channel();
+            let waiter = std::thread::spawn(move || {
+                tx.send(NtDCompositionWaitForChannel(cid, 1)).unwrap();
+            });
+            assert!(rx.recv_timeout(std::time::Duration::from_millis(20)).is_err());
+
+            // Explicit commit of sync_a releases batches 2 and 3 in FIFO order.
+            assert_eq!(NtDCompositionCommitSynchronizationObject(sync_a), STATUS_SUCCESS);
+            assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap(), STATUS_SUCCESS);
+            waiter.join().unwrap();
+            assert_eq!(WaitForSingleObject(ev, 0), WAIT_OBJECT_0);
+            assert_ne!(ResetEvent(ev), 0);
+
+            confirm_channel_batches(102);
+            assert_eq!(confirmed_batch_frame(cid, 2), Some(102));
+            assert_eq!(confirmed_batch_frame(cid, 3), Some(102));
+
+            // Destroying a channel with a deferred commit unblocks WaitForChannel without
+            // committing the sync object or signaling the commit-completion event.
+            let mut sync_c = null_mut();
+            assert_eq!(NtDCompositionCreateSynchronizationObject(&mut sync_c), STATUS_SUCCESS);
+            let obj_c = handles::get_as::<super::super::dconn::DCompSyncObject>(sync_c).unwrap();
+            assert_eq!(commit_channel(cid, Some(obj_c.clone()), |_| true), Ok(4));
+            for _ in 1..MAX_DEFERRED_COMMITS {
+                commit_channel(cid, None, |_| true).unwrap();
+            }
+            let latest = channel_batch_id(cid);
+            assert_eq!(commit_channel(cid, None, |_| panic!("published a rejected batch")), Err(STATUS_NO_MEMORY));
+            assert_eq!(channel_batch_id(cid), latest);
+            let completions = CHANNELS.lock().unwrap()[&cid].completions.clone();
+            let (tx2, rx2) = std::sync::mpsc::channel();
+            let waiter2 = std::thread::spawn(move || {
+                completions.wait(true);
+                tx2.send(()).unwrap();
+            });
+            assert!(rx2.recv_timeout(std::time::Duration::from_millis(20)).is_err());
+            assert_eq!(NtDCompositionDestroyChannel(ch), STATUS_SUCCESS);
+            rx2.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+            waiter2.join().unwrap();
+            assert!(!obj_c.committed());
+            assert_eq!(WaitForSingleObject(ev, 0), WAIT_TIMEOUT);
+            assert_eq!(NtDCompositionCommitSynchronizationObject(sync_c), STATUS_SUCCESS);
+            assert_eq!(WaitForSingleObject(ev, 0), WAIT_TIMEOUT);
+
+            assert_ne!(CloseHandle(sync_a), 0);
+            assert_ne!(CloseHandle(sync_b), 0);
+            assert_ne!(CloseHandle(sync_c), 0);
+            assert_ne!(CloseHandle(ev), 0);
+        }
+    }
+
+    #[test]
     fn local_channel_lifecycle_maps_rw_section_and_manages_connection_slots() {
         unsafe {
             let mut h_guard = [0xaau8; 10];
@@ -1092,11 +1375,22 @@ mod tests {
             let mut extra = [0x44u8; 20];
             assert_eq!(
                 NtDCompositionGetFrameStatistics(fstat_out, extra.as_mut_ptr()),
-                STATUS_NOT_SUPPORTED
+                STATUS_SUCCESS
+            );
+            assert_eq!(extra[..4], 0xb000u32.to_le_bytes());
+            assert_eq!(extra[16..], [0; 4]);
+            assert_eq!(
+                fstat.current_composition_rate.numerator as i64,
+                fstat.time_frequency
+            );
+            let period = i64::from(fstat.current_composition_rate.denominator);
+            assert_eq!(
+                (fstat.next_estimated_frame_time - fstat.last_frame_time) % period,
+                0
             );
             assert_eq!(
                 NtDCompositionGetFrameStatistics(null_mut(), null_mut()),
-                STATUS_ACCESS_VIOLATION
+                STATUS_INVALID_PARAMETER
             );
 
             // NtDCompositionGetStatistics (24B frame stats + 28B target IDs).

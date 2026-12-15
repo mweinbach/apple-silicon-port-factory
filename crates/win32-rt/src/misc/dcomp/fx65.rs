@@ -1,6 +1,6 @@
 //! DirectComposition / Windows.UI.Composition effect description runtime
-//! (`dcomp.dll` exports `CreateEffectDescription`, `SerializeEffectDescription`,
-//! and `DeserializeEffectDescription`, forwarded to `wuceffects.dll`).
+//! (historical `dcomp.dll` names, using the `wuceffects.dll` 17763 ABI
+//! and the original `dcomp.dll` 14393 ABI for restricted blur streams).
 //!
 //! # Verified Win64 ABI & Wire Format Evidence (`wuceffects.dll` 17763.9020 + public PDB)
 //!
@@ -10,8 +10,8 @@
 //!   (RVA `0x6f80` -> `FlattenedEffectGraph::Serialize` @ `0x11ecc`).
 //! - `DeserializeEffectDescription(const void*, u32, IEffectDescription**) -> HRESULT`
 //!   (RVA `0x70e0` -> `FlattenedEffectGraph::FlattenedEffectGraph(const void*, u32)` @ `0x11b38`).
-//! - `CompileEffectDescription` (RVA `0x7170`) requires HLSL/DXBC shader-linking compilation
-//!   (`EffectGenerator::Compile` -> `ShaderLinkingBody`) and is intentionally omitted.
+//! - `CompileEffectDescription` (RVA `0x7170`) supports deserialized graphs of external
+//!   blur nodes. `CreateEffectDescription` adds composite wrappers that require FXC.
 //! - `IEffectDescription` (`FlattenedEffectGraph` vtable @ `0x21df0`, 19 slots):
 //!   - 0  (`+0x00`): `AddRef() -> u32`
 //!   - 1  (`+0x08`): `Release() -> u32`
@@ -49,6 +49,11 @@
 //! live strictly inside private Rust maps keyed by stub address, so guest writes to object
 //! memory can never corrupt Rust ownership or trigger UB.
 
+mod compiled;
+mod rs1;
+pub use compiled::CompileEffectDescription;
+
+use crate::com::private::PrivateComTable;
 use crate::com::{guid, register_vtable_once, Guid, IID_IPropertyValue, IID_IUnknown};
 use crate::kernel32::memory::{guest_io_accessible, read_guest_io_bytes, write_guest_io_bytes};
 use crate::misc::combase::{checked_hstring, rust_to_hstring, WindowsDeleteString};
@@ -1013,8 +1018,15 @@ struct AnimatableProperty {
     mapping: u32,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Revision {
+    Dcomp14393,
+    Wuc17763,
+}
+
 #[derive(Clone, Debug)]
 struct FlattenedEffectGraph {
+    revision: Revision,
     named_inputs: Vec<NamedInput>,
     subgraphs: Vec<EffectSubgraph>,
     nodes: Vec<EffectNode>,
@@ -1358,6 +1370,7 @@ impl Traverser {
     fn new() -> Self {
         Self {
             graph: FlattenedEffectGraph {
+                revision: Revision::Wuc17763,
                 named_inputs: Vec::new(),
                 subgraphs: Vec::new(),
                 nodes: Vec::new(),
@@ -2269,7 +2282,9 @@ fn serialize_graph(graph: &FlattenedEffectGraph) -> Result<Arc<[u8]>, HRESULT> {
     for ni in &graph.named_inputs {
         push_utf16_string(&mut out, &ni.name, MAX_NAME_UNITS)?;
         out.extend_from_slice(&ni.transform_node_index.to_le_bytes());
-        out.push(u8::from(ni.has_border));
+        if graph.revision == Revision::Wuc17763 {
+            out.push(u8::from(ni.has_border));
+        }
     }
 
     // Section 2: EffectSubgraphs (`0x126f0`)
@@ -2294,7 +2309,9 @@ fn serialize_graph(graph: &FlattenedEffectGraph) -> Result<Arc<[u8]>, HRESULT> {
     for node in &graph.nodes {
         let spec = &EFFECT_TYPES[node.effect_type_idx];
         out.extend_from_slice(&spec.clsid.to_bytes());
-        push_u32(&mut out, node.subgraph_index);
+        if graph.revision == Revision::Wuc17763 {
+            push_u32(&mut out, node.subgraph_index);
+        }
         push_u32(&mut out, node.inputs.len() as u32);
         for inp in &node.inputs {
             push_u32(&mut out, inp.input_type);
@@ -2382,6 +2399,12 @@ impl<'a> WireReader<'a> {
 }
 
 fn deserialize_graph(bytes: &[u8]) -> Result<FlattenedEffectGraph, HRESULT> {
+    decode_graph(bytes, Revision::Wuc17763).or_else(|hr| {
+        decode_graph(bytes, Revision::Dcomp14393).map_err(|_| hr)
+    })
+}
+
+fn decode_graph(bytes: &[u8], revision: Revision) -> Result<FlattenedEffectGraph, HRESULT> {
     if bytes.is_empty() || bytes.len() > MAX_WIRE_BYTES {
         return Err(E_INVALIDARG);
     }
@@ -2389,7 +2412,8 @@ fn deserialize_graph(bytes: &[u8]) -> Result<FlattenedEffectGraph, HRESULT> {
 
     // Section 1: NamedInputs (`0x11f58`)
     let input_count = r.read_u32()? as usize;
-    if input_count > MAX_NAMED_INPUTS {
+    let rs1 = revision == Revision::Dcomp14393;
+    if input_count > MAX_NAMED_INPUTS || (rs1 && input_count != 1) {
         return Err(E_INVALIDARG);
     }
     let mut named_inputs = Vec::with_capacity(input_count);
@@ -2405,10 +2429,17 @@ fn deserialize_graph(bytes: &[u8]) -> Result<FlattenedEffectGraph, HRESULT> {
             return Err(E_INVALIDARG);
         }
         let transform_node_index = r.read_i32()?;
-        let has_border = match r.read_u8()? {
-            0 => false,
-            1 => true,
-            _ => return Err(E_INVALIDARG),
+        let has_border = if rs1 {
+            if transform_node_index != -1 {
+                return Err(E_INVALIDARG);
+            }
+            false
+        } else {
+            match r.read_u8()? {
+                0 => false,
+                1 => true,
+                _ => return Err(E_INVALIDARG),
+            }
         };
         named_inputs.push(NamedInput {
             name,
@@ -2459,6 +2490,11 @@ fn deserialize_graph(bytes: &[u8]) -> Result<FlattenedEffectGraph, HRESULT> {
             1 => true,
             _ => return Err(E_INVALIDARG),
         };
+        // The 14393 stream does not store a subgraph index in each
+        // node. Only accept the unambiguous one-node-per-stage chain.
+        if rs1 && !rs1::chain_stage(sg_idx, &node_indices, &sg_inputs, has_gaussian_blur) {
+            return Err(E_INVALIDARG);
+        }
         subgraphs.push(EffectSubgraph {
             node_indices,
             inputs: sg_inputs,
@@ -2480,7 +2516,14 @@ fn deserialize_graph(bytes: &[u8]) -> Result<FlattenedEffectGraph, HRESULT> {
         let et_idx = find_effect_type_index(clsid).ok_or(E_INVALIDARG)?;
         let spec = &EFFECT_TYPES[et_idx];
 
-        let subgraph_index = r.read_u32()?;
+        let subgraph_index = if rs1 {
+            if clsid != CLSID_D2D1GaussianBlur {
+                return Err(E_INVALIDARG);
+            }
+            cur_node_idx as u32
+        } else {
+            r.read_u32()?
+        };
         if (subgraph_index as usize) >= sg_count {
             return Err(E_INVALIDARG);
         }
@@ -2530,6 +2573,12 @@ fn deserialize_graph(bytes: &[u8]) -> Result<FlattenedEffectGraph, HRESULT> {
             animatable_masks.push(mask);
         }
         let raw_props = r.read_bytes(spec.props_struct_size)?.to_vec();
+        if rs1
+            && (raw_props.get(8..12) != Some(&1u32.to_le_bytes()[..])
+                || node_inputs.as_slice() != [rs1::source(cur_node_idx)])
+        {
+            return Err(E_INVALIDARG);
+        }
 
         let node = EffectNode {
             effect_type_idx: et_idx,
@@ -2574,7 +2623,7 @@ fn deserialize_graph(bytes: &[u8]) -> Result<FlattenedEffectGraph, HRESULT> {
 
     // Section 4: AnimatableProperties (`0x12380`)
     let anim_count = r.read_u32()? as usize;
-    if anim_count > MAX_ANIMATABLE_PROPS {
+    if anim_count > MAX_ANIMATABLE_PROPS || (rs1 && anim_count != 0) {
         return Err(E_INVALIDARG);
     }
     let mut seen_masks: Vec<Vec<u16>> = nodes
@@ -2635,6 +2684,7 @@ fn deserialize_graph(bytes: &[u8]) -> Result<FlattenedEffectGraph, HRESULT> {
     }
 
     Ok(FlattenedEffectGraph {
+        revision,
         named_inputs,
         subgraphs,
         nodes,
@@ -2652,11 +2702,6 @@ struct GuestComStub {
     vtbl: *const usize,
 }
 
-struct EffectDescEntry {
-    refs: u32,
-    graph: Arc<FlattenedEffectGraph>,
-}
-
 struct SerializedEntry {
     refs: u32,
     bytes: Arc<[u8]>,
@@ -2665,6 +2710,11 @@ struct SerializedEntry {
 struct WrappedStringEntry {
     refs: u32,
     cstr: Arc<[u8]>,
+}
+
+struct EffectDescEntry {
+    refs: u32,
+    graph: Arc<FlattenedEffectGraph>,
 }
 
 static LIVE_EFFECT_DESCRIPTIONS: LazyLock<Mutex<HashMap<usize, EffectDescEntry>>> =
@@ -2826,13 +2876,15 @@ fn new_serialized_buffer(bytes: Arc<[u8]>) -> *mut c_void {
 // --- 3. IEffectDescription (vtable @ 0x21df0, 19 slots) ---
 
 fn lookup_effect_graph(ptr: *const c_void) -> Option<Arc<FlattenedEffectGraph>> {
-    if (ptr as usize) <= u16::MAX as usize {
-        return None;
-    }
     let map = LIVE_EFFECT_DESCRIPTIONS
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    map.get(&(ptr as usize)).map(|e| Arc::clone(&e.graph))
+    let entry = map.get(&(ptr as usize))?;
+    // The map owns the allocation while locked. Only accept intact headers
+    // for graph operations. A cached AddRef/Release must still balance the
+    // private count even if the guest overwrote its vtable pointer.
+    let table = unsafe { ptr.cast::<*const usize>().read_unaligned() };
+    (table == entry.graph.description_table()).then(|| entry.graph.clone())
 }
 
 unsafe extern "win64" fn fx_desc_add_ref(this: *mut c_void) -> u32 {
@@ -2842,28 +2894,28 @@ unsafe extern "win64" fn fx_desc_add_ref(this: *mut c_void) -> u32 {
     let Some(entry) = map.get_mut(&(this as usize)) else {
         return 0;
     };
-    entry.refs = entry.refs.saturating_add(1);
-    entry.refs
+    let Some(next) = entry.refs.checked_add(1) else {
+        return 0;
+    };
+    entry.refs = next;
+    next
 }
 
 unsafe extern "win64" fn fx_desc_release(this: *mut c_void) -> u32 {
     let key = this as usize;
-    let removed = {
-        let mut map = LIVE_EFFECT_DESCRIPTIONS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let Some(entry) = map.get_mut(&key) else {
-            return 0;
-        };
-        if entry.refs > 1 {
-            entry.refs -= 1;
-            return entry.refs;
-        }
-        map.remove(&key)
+    let mut map = LIVE_EFFECT_DESCRIPTIONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let Some(entry) = map.get_mut(&key) else {
+        return 0;
     };
-    if removed.is_some() {
-        free_guest_stub(key);
+    entry.refs -= 1;
+    if entry.refs != 0 {
+        return entry.refs;
     }
+    let _removed = map.remove(&key);
+    drop(map);
+    free_guest_stub(key);
     0
 }
 
@@ -3053,7 +3105,7 @@ unsafe extern "win64" fn fx_desc_is_externally_implemented_subgraph(
         return 0;
     }
     if !out_clsid.is_null() {
-        if write_guest_bytes(out_clsid.cast(), &spec.clsid.to_bytes()).is_err() {
+        if !compiled::publish_field(out_clsid as usize, &spec.clsid.to_bytes()) {
             return 0;
         }
     }
@@ -3066,10 +3118,9 @@ unsafe extern "win64" fn fx_desc_create_effect_instance(
     _this: *const c_void,
     out_instance: *mut *mut c_void,
 ) -> HRESULT {
-    if !guest_writable(out_instance as usize, size_of::<*mut c_void>()) {
+    if compiled::capture_output(out_instance).is_none() {
         return E_POINTER;
     }
-    let _ = write_guest_usize(out_instance.cast(), 0);
     E_NOTIMPL
 }
 
@@ -3150,17 +3201,40 @@ fn effect_desc_vtbl() -> *const usize {
     })
 }
 
-fn new_effect_description(graph: FlattenedEffectGraph) -> *mut c_void {
-    let key = alloc_guest_stub(effect_desc_vtbl());
-    let entry = EffectDescEntry {
-        refs: 1,
-        graph: Arc::new(graph),
-    };
-    LIVE_EFFECT_DESCRIPTIONS
+impl FlattenedEffectGraph {
+    fn description_table(&self) -> *const usize {
+        match self.revision {
+            Revision::Dcomp14393 => rs1::description_table(),
+            Revision::Wuc17763 => effect_desc_vtbl(),
+        }
+    }
+}
+
+unsafe fn publish_description(
+    graph: FlattenedEffectGraph,
+    out: crate::kernel32::guest::OutputBatch<1>,
+) -> HRESULT {
+    let table = graph.description_table();
+    let mut map = LIVE_EFFECT_DESCRIPTIONS
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(key, entry);
-    key as *mut c_void
+        .unwrap_or_else(|e| e.into_inner());
+    if map.len() >= 1024 || map.try_reserve(1).is_err() {
+        return E_OUTOFMEMORY;
+    }
+    let key = alloc_guest_stub(table);
+    map.insert(
+        key,
+        EffectDescEntry {
+            refs: 1,
+            graph: Arc::new(graph),
+        },
+    );
+    if !out.publish([&key.to_ne_bytes()]) {
+        map.remove(&key);
+        free_guest_stub(key);
+        return E_POINTER;
+    }
+    S_OK
 }
 
 // ---------------------------------------------------------------------------
@@ -3176,10 +3250,7 @@ pub unsafe extern "win64" fn CreateEffectDescription(
     animatable_properties: *mut c_void,
     effect_description: *mut *mut c_void,
 ) -> HRESULT {
-    if !guest_writable(effect_description as usize, size_of::<*mut c_void>()) {
-        return E_POINTER;
-    }
-    let _ = write_guest_usize(effect_description.cast(), 0);
+    let Some(out) = compiled::capture_output(effect_description) else { return E_POINTER };
     if (graphics_effect as usize) <= u16::MAX as usize {
         return E_INVALIDARG;
     }
@@ -3189,12 +3260,7 @@ pub unsafe extern "win64" fn CreateEffectDescription(
         return hr;
     }
 
-    let obj = new_effect_description(traverser.graph);
-    if write_guest_usize(effect_description.cast(), obj as usize).is_err() {
-        fx_desc_release(obj);
-        return E_POINTER;
-    }
-    S_OK
+    publish_description(traverser.graph, out)
 }
 
 /// `dcomp.dll!SerializeEffectDescription` (RVA `0x6f80` in `wuceffects.dll` 17763.9020)
@@ -3205,10 +3271,7 @@ pub unsafe extern "win64" fn SerializeEffectDescription(
     effect_description: *const c_void,
     serialized: *mut *mut c_void,
 ) -> HRESULT {
-    if !guest_writable(serialized as usize, size_of::<*mut c_void>()) {
-        return E_POINTER;
-    }
-    let _ = write_guest_usize(serialized.cast(), 0);
+    let Some(out) = compiled::capture_output(serialized) else { return E_POINTER };
     let Some(graph) = lookup_effect_graph(effect_description) else {
         return E_INVALIDARG;
     };
@@ -3217,7 +3280,7 @@ pub unsafe extern "win64" fn SerializeEffectDescription(
         Err(hr) => return hr,
     };
     let obj = new_serialized_buffer(bytes);
-    if write_guest_usize(serialized.cast(), obj as usize).is_err() {
+    if !out.publish([&(obj as usize).to_ne_bytes()]) {
         ser_release(obj);
         return E_POINTER;
     }
@@ -3233,31 +3296,23 @@ pub unsafe extern "win64" fn DeserializeEffectDescription(
     buffer_size: u32,
     effect_description: *mut *mut c_void,
 ) -> HRESULT {
-    if !guest_writable(effect_description as usize, size_of::<*mut c_void>()) {
-        return E_POINTER;
-    }
-    let _ = write_guest_usize(effect_description.cast(), 0);
+    let Some(out) = compiled::capture_output(effect_description) else { return E_POINTER };
     let size = buffer_size as usize;
     if (buffer as usize) <= u16::MAX as usize || size == 0 || size > MAX_WIRE_BYTES {
         return E_INVALIDARG;
     }
-    if !guest_readable(buffer as usize, size) {
+    let Some(input) = crate::kernel32::guest::RecordInput::new(buffer as usize, size) else {
         return E_POINTER;
-    }
+    };
     let mut raw = vec![0u8; size];
-    if read_guest_io_bytes(buffer.cast(), &mut raw).is_err() {
+    if !input.copy(buffer.cast(), &mut raw) {
         return E_POINTER;
     }
     let graph = match deserialize_graph(&raw) {
         Ok(g) => g,
         Err(hr) => return hr,
     };
-    let obj = new_effect_description(graph);
-    if write_guest_usize(effect_description.cast(), obj as usize).is_err() {
-        fx_desc_release(obj);
-        return E_POINTER;
-    }
-    S_OK
+    publish_description(graph, out)
 }
 
 #[cfg(test)]

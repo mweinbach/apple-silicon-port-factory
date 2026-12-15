@@ -530,13 +530,13 @@ enum UndoResourceBackend {
     Disk(PeStringTable),
 }
 
-pub(super) struct GuestStringResourceStore {
+pub(in crate::misc) struct GuestStringResourceStore {
     backends: Vec<UndoResourceBackend>,
     lang_order: Vec<u16>,
 }
 
 impl GuestStringResourceStore {
-    pub(super) unsafe fn open_for_module(dll_name: &str, mui_name: &str) -> Option<Self> {
+    pub(in crate::misc) unsafe fn open_for_module(dll_name: &str, mui_name: &str) -> Option<Self> {
         let lang = preferred_lang_id();
         let mut lang_order = resource_language_order(lang as u32);
         if lang != 0 && !lang_order.contains(&lang) {
@@ -628,7 +628,7 @@ impl GuestStringResourceStore {
         Self::open_for_module("windows.storage.dll", "windows.storage.dll.mui")
     }
 
-    pub(super) fn load_string(&self, res_id: u32, max_cch: usize) -> Option<Vec<u16>> {
+    pub(in crate::misc) fn load_string(&self, res_id: u32, max_cch: usize) -> Option<Vec<u16>> {
         let id = u16::try_from(res_id).ok()?;
         for backend in &self.backends {
             let hit = match backend {
@@ -1229,10 +1229,6 @@ pub(super) mod tests {
             assert_ne!(ord_ptr, ptr, "ordinal #216 must not alias GetFileUndoText");
         }
 
-        // Unsupported export remains a Wine exception thunk.
-        let stub_ptr = crate::lookup("windows.storage.dll", "STORAGE_FillResultWithNullForKeys")
-            .expect("STORAGE_FillResultWithNullForKeys");
-        assert!(crate::is_wine_stub(stub_ptr));
     }
 
     #[test]

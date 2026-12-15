@@ -466,7 +466,7 @@ pub unsafe extern "win64" fn GetSystemMetrics(index: i32) -> i32 {
         79 => v.height(),                                                 // SM_CYVIRTUALSCREEN
         80 => crate::macos::display::monitors().len() as i32,             // SM_CMONITORS
         81 => 1,                                                          // SM_SAMEDISPLAYFORMAT
-        82 => 1,                                                          // SM_IMMENABLED
+        82 => crate::misc::win32u::imm463::is_imm_enabled() as i32,       // SM_IMMENABLED
         83 | 84 => 1,                                                     // SM_CXFOCUSBORDER, SM_CYFOCUSBORDER
         86 => if is_ios { 1 } else { 0 },                                 // SM_TABLETPC
         87 => 0,                                                          // SM_MEDIACENTER
@@ -895,6 +895,12 @@ unsafe fn spi(action: u32, uparam: u32, pv: *mut u8, wide: bool, winini: u32, dp
         TRUE
     };
     match action {
+        crate::misc::win32u::ptp298::SPI_GETTOUCHPADPARAMETERS if dpi_override.is_none() => {
+            crate::misc::win32u::ptp298::spi_get_touchpad_parameters(uparam, pv)
+        }
+        crate::misc::win32u::ptp298::SPI_SETTOUCHPADPARAMETERS if dpi_override.is_none() => {
+            crate::misc::win32u::ptp298::spi_set_touchpad_parameters(uparam, pv, winini)
+        }
         0x009e | 0x009f | 0x00a5..=0x00a7 if dpi_override.is_none() => {
             crate::misc::shcore::scale157::spi_scaling_override(action, uparam, pv, winini)
         }
@@ -1089,7 +1095,14 @@ unsafe fn spi(action: u32, uparam: u32, pv: *mut u8, wide: bool, winini: u32, dp
         SPI_GETWINARRANGING | SPI_GETDOCKMOVING => put_u32(1),
         SPI_GETKEYBOARDCUES => put_u32(0),
         SPI_GETMOUSEVANISH => put_u32(0),
-        SPI_GETFLATMENU | SPI_GETDROPSHADOW | SPI_GETUIEFFECTS | SPI_GETCLIENTAREAANIMATION => put_u32(1),
+        SPI_GETDROPSHADOW => {
+            if !super::guest::valid(pv as usize, 4, true) {
+                set_error(e::INVALID_PARAMETER);
+                return FALSE;
+            }
+            put_u32(u32::from(!crate::misc::win32u::focus301::has_active_overlays()))
+        }
+        SPI_GETFLATMENU | SPI_GETUIEFFECTS | SPI_GETCLIENTAREAANIMATION => put_u32(1),
         SPI_GETFOREGROUNDLOCKTIMEOUT => put_u32(spi_state().lock().unwrap().fg_lock_timeout),
         SPI_SETFOREGROUNDLOCKTIMEOUT => {
             spi_state().lock().unwrap().fg_lock_timeout = pv as usize as u32;
@@ -1414,10 +1427,10 @@ pub fn notify_device_change(arrived: bool) {
     let iface_evt = if arrived { DBT_DEVICEARRIVAL } else { DBT_DEVICEREMOVECOMPLETE };
     let iface_ptr = &HID_BROADCAST_IFACE as *const DevBroadcastDeviceInterfaceW as LPARAM;
     for hwnd in registered_hwnds {
-        super::message::post_message(hwnd, super::wm::DEVICECHANGE, iface_evt, iface_ptr);
+        super::message::post_device_notification(hwnd, super::wm::DEVICECHANGE, iface_evt, iface_ptr);
     }
     for hwnd in top_hwnds {
-        super::message::post_message(hwnd, super::wm::DEVICECHANGE, DBT_DEVNODES_CHANGED, 0);
+        super::message::post_device_notification(hwnd, super::wm::DEVICECHANGE, DBT_DEVNODES_CHANGED, 0);
     }
 }
 
@@ -1761,6 +1774,24 @@ pub(crate) fn has_hooks(id_hook: i32) -> bool {
     hook_slot(id_hook).is_some_and(|slot| HOOK_COUNTS[slot].load(Ordering::Acquire) != 0)
 }
 
+/// A hook on an unrelated thread cannot drive this thread's modal loop.
+pub(crate) fn has_hooks_on_current_thread(id_hook: i32) -> bool {
+    if !has_hooks(id_hook) {
+        return false;
+    }
+    let tid = crate::teb::thread_id();
+    HOOKS.lock().unwrap().iter().any(|e| {
+        e.id_hook == id_hook && (e.tid == 0 || e.tid == tid)
+    })
+}
+
+pub(crate) fn has_modal_driver() -> bool {
+    can_invoke_guest_hooks_on_this_thread()
+        && [WH_CALLWNDPROC, WH_GETMESSAGE, WH_MSGFILTER, WH_SYSMSGFILTER]
+            .into_iter()
+            .any(has_hooks_on_current_thread)
+}
+
 #[inline]
 pub(crate) fn can_invoke_guest_hooks_on_this_thread() -> bool {
     if FORCE_DEFER_GUEST_HOOKS.load(Ordering::Acquire) {
@@ -2081,6 +2112,12 @@ pub(crate) fn dispatch_win_event(event: u32, hwnd: usize, id_object: i32, id_chi
     }
     let time = tick_ms();
     for (handle, proc_) in matched {
+        // An earlier callback can unhook a sibling or revoke its code.
+        if !WIN_EVENT_HOOKS.lock().unwrap().iter().any(|e| e.handle == handle && e.proc_ == proc_)
+            || (crate::has_guest_dispatcher() && !super::is_validated_guest_wndproc_target(proc_))
+        {
+            continue;
+        }
         unsafe {
             crate::call_guest8(
                 proc_,
@@ -2175,13 +2212,18 @@ unsafe fn ui_resource(instance: HINSTANCE, name: *const u8, wide: bool, kind: us
 }
 
 mod menu;
+pub use self::menu::NtUserGetSysMenuOffset;
 pub(crate) use self::menu::existing_system_menu;
 // @exports CalcMenuBar DrawMenuBarTemp GetMenuBarInfo GetMenuItemRect HiliteMenuItem MenuItemFromPoint SetSystemMenu
 pub use self::menu::bar::{
     CalcMenuBar, DrawMenuBarTemp, GetMenuBarInfo, GetMenuItemRect, HiliteMenuItem, MenuItemFromPoint, SetSystemMenu,
 };
 pub(crate) use self::menu::bar::menu_bar_height;
-// @exports CreateMenu CreatePopupMenu IsMenu DestroyMenu GetMenu
+// @exports CreateMenu CreatePopupMenu IsMenu DestroyMenu GetMenu SetUserObjectCapability
+pub use self::menu::{NtUserSetUserObjectCapability, SetUserObjectCapability};
+// @exports SetWindowMessageCapability
+pub use self::menu::{NtUserSetWindowMessageCapability, SetWindowMessageCapability};
+pub(super) use self::menu::MessageCapabilities;
 // @exports SetMenu GetSystemMenu DrawMenuBar GetSubMenu GetMenuItemCount
 // @exports GetMenuItemID GetMenuIndex GetMenuState AppendMenuW AppendMenuA InsertMenuW
 // @exports InsertMenuA ModifyMenuW ModifyMenuA ChangeMenuA ChangeMenuW
@@ -2204,10 +2246,10 @@ pub use self::menu::{
 pub(crate) use self::menu::{
     attach_menu, enable_per_monitor_menu_scaling, forget_window_menus, set_menu_flag_rtl,
 };
-pub(crate) use self::menu::tracking::mn_drag_leave;
+pub(crate) use self::menu::tracking::{mn_drag_hit, mn_drag_leave};
 
 mod accelerator;
-pub(crate) use accelerator::is_valid_accel;
+pub(crate) use accelerator::{is_valid_accel, retire_accelerators_only};
 // @exports CopyAcceleratorTableA CopyAcceleratorTableW CreateAcceleratorTableA
 // @exports CreateAcceleratorTableW DestroyAcceleratorTable LoadAcceleratorsA
 // @exports LoadAcceleratorsW TranslateAccelerator TranslateAcceleratorA
@@ -3099,6 +3141,15 @@ pub unsafe extern "win64" fn SetProcessDpiAwarenessContext(context: isize) -> BO
 }
 
 pub unsafe extern "win64" fn SetThreadDpiAwarenessContext(context: isize) -> isize {
+    // user32 26100.712 ff72/1006e: explicit calls share a process-wide
+    // latch, even when validation fails or no ETW session is listening.
+    static SENT: std::sync::Once = std::sync::Once::new();
+    let previous = set_thread_dpi_context(context);
+    SENT.call_once(crate::advapi32::trace_mixed_dpi);
+    previous
+}
+
+pub(crate) unsafe fn set_thread_dpi_context(context: isize) -> isize {
     let bits = dpi_context_bits(context);
     if !valid_dpi_bits(bits, true) {
         set_error(e::INVALID_PARAMETER);
@@ -3518,10 +3569,38 @@ pub unsafe extern "win64" fn IsCharUpperA(ch: u8) -> BOOL {
     (ch.is_ascii() && IsCharUpperW(ch.into()) != FALSE) as BOOL
 }
 
-unsafe fn transcode_ansi(src: LPCSTR, dst: LPSTR, count: u32, from: u32, to: u32) -> BOOL {
+// win32kfull 26100 RVA 0x2a1a10 -> 0x293e5c copies two 256-byte
+// tables to session offsets 0x564 and 0x664. USER32's A entry points
+// (e.g. RVAs 0x56b00 and 0x59cf0) index them one byte at a time.
+static ANSI_OEM: std::sync::RwLock<Option<[[u8; 256]; 2]>> = std::sync::RwLock::new(None);
+
+pub(crate) unsafe extern "win64" fn init_ansi_oem(to_ansi: LPCSTR, to_oem: LPCSTR) -> BOOL {
+    if !guest::valid(to_ansi as usize, 256, false) || !guest::valid(to_oem as usize, 256, false) {
+        return FALSE;
+    }
+    let pair = [to_ansi.cast::<[u8; 256]>().read_unaligned(), to_oem.cast::<[u8; 256]>().read_unaligned()];
+    *ANSI_OEM.write().unwrap_or_else(|e| e.into_inner()) = Some(pair);
+    TRUE
+}
+
+unsafe fn transcode_ansi(src: LPCSTR, dst: LPSTR, count: u32, to_oem: bool) -> BOOL {
+    use crate::kernel32::string::{GetACP, GetOEMCP};
     if src.is_null() || dst.is_null() {
         return FALSE;
     }
+    if count == 0 { return TRUE; }
+    if !guest::valid(src as usize, count as usize, false) || !guest::valid(dst as usize, count as usize, true) {
+        return FALSE;
+    }
+    let table = ANSI_OEM.read().unwrap_or_else(|e| e.into_inner())
+        .as_ref().map(|pair| pair[to_oem as usize]);
+    if let Some(table) = table {
+        for i in 0..count as usize {
+            dst.add(i).write(table[src.add(i).read() as usize]);
+        }
+        return TRUE;
+    }
+    let (from, to) = if to_oem { (GetACP(), GetOEMCP()) } else { (GetOEMCP(), GetACP()) };
     // The process can use identical ANSI and OEM pages. In that case all
     // bytes, including embedded NUL and incomplete sequences, are preserved.
     if from == to {
@@ -3544,13 +3623,11 @@ unsafe fn transcode_ansi(src: LPCSTR, dst: LPSTR, count: u32, from: u32, to: u32
 }
 
 pub unsafe extern "win64" fn CharToOemBuffA(src: LPCSTR, dst: LPSTR, count: u32) -> BOOL {
-    use crate::kernel32::string::{GetACP, GetOEMCP};
-    transcode_ansi(src, dst, count, GetACP(), GetOEMCP())
+    transcode_ansi(src, dst, count, true)
 }
 
 pub unsafe extern "win64" fn OemToCharBuffA(src: LPCSTR, dst: LPSTR, count: u32) -> BOOL {
-    use crate::kernel32::string::{GetACP, GetOEMCP};
-    transcode_ansi(src, dst, count, GetOEMCP(), GetACP())
+    transcode_ansi(src, dst, count, false)
 }
 
 pub unsafe extern "win64" fn CharToOemBuffW(src: LPCWSTR, dst: LPSTR, count: u32) -> BOOL {
@@ -3592,16 +3669,16 @@ pub unsafe extern "win64" fn CharToOemA(src: LPCSTR, dst: LPSTR) -> BOOL {
     if src.is_null() || dst.is_null() {
         return FALSE;
     }
-    let Ok(count) = u32::try_from(crate::strings::strlen(src) + 1) else { return FALSE };
-    CharToOemBuffA(src, dst, count)
+    let Some(bytes) = guest::ansi_bytes(src, 1 << 20) else { return FALSE };
+    CharToOemBuffA(src, dst, bytes.len() as u32 + 1)
 }
 
 pub unsafe extern "win64" fn OemToCharA(src: LPCSTR, dst: LPSTR) -> BOOL {
     if src.is_null() || dst.is_null() {
         return FALSE;
     }
-    let Ok(count) = u32::try_from(crate::strings::strlen(src) + 1) else { return FALSE };
-    OemToCharBuffA(src, dst, count)
+    let Some(bytes) = guest::ansi_bytes(src, 1 << 20) else { return FALSE };
+    OemToCharBuffA(src, dst, bytes.len() as u32 + 1)
 }
 
 pub unsafe extern "win64" fn CharToOemW(src: LPCWSTR, dst: LPSTR) -> BOOL {
@@ -4215,6 +4292,28 @@ pub(crate) mod tests {
             assert_eq!(IsRectEmpty(rect), TRUE);
             assert_eq!(SubtractRect(std::ptr::null_mut(), rect, rect), FALSE);
             assert_eq!((raw[0], raw[17]), (0xa5, 0xa5));
+        }
+    }
+
+    #[test]
+    fn installed_ansi_oem_tables_are_copied_as_a_pair() {
+        let mut a = std::array::from_fn::<u8, 256, _>(|i| i as u8);
+        let mut b = a;
+        a[250] = b'Q';
+        b[b'Q' as usize] = 250;
+        unsafe {
+            let prior = *ANSI_OEM.read().unwrap();
+            assert_eq!(init_ansi_oem(a.as_ptr(), b.as_ptr()), TRUE);
+            a.fill(0);
+            assert_eq!(init_ansi_oem(a.as_ptr(), std::ptr::null()), FALSE);
+            let mut bytes = [250, 0, 250];
+            let r = OemToCharBuffA(bytes.as_ptr(), bytes.as_mut_ptr(), 3);
+            let decoded = bytes;
+            let r2 = CharToOemA(bytes.as_ptr(), bytes.as_mut_ptr());
+            *ANSI_OEM.write().unwrap() = prior;
+            assert_eq!((r, r2), (TRUE, TRUE));
+            assert_eq!(&decoded, b"Q\0Q");
+            assert_eq!(bytes, [250, 0, b'Q']);
         }
     }
 
@@ -4934,6 +5033,8 @@ pub(crate) mod tests {
 
             // Cleanup all remaining hooks + window.
             assert_eq!(UnhookWindowsHookEx(h_kbd_inner), TRUE);
+            assert!(has_hooks(WH_KEYBOARD));
+            assert!(!has_hooks_on_current_thread(WH_KEYBOARD));
             assert_eq!(UnhookWindowsHookEx(h_kbd_other), TRUE);
             assert_eq!(UnhookWindowsHookEx(h_gm_inner), TRUE);
             assert_eq!(UnhookWindowsHookEx(h_gm_outer), TRUE);

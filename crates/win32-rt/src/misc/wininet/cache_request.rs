@@ -19,7 +19,6 @@ use crate::misc::wininet::fail;
 use crate::thread::defer_lock;
 use crate::types::{err, now_filetime, BOOL, FILETIME, HANDLE, TRUE};
 use std::collections::BTreeMap;
-use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -78,18 +77,35 @@ impl RequestFile {
     // stored status line, headers and body framing. Failed lookups never count
     // as cache hits. The index cannot replace a file with outstanding readers.
     pub(in crate::misc) fn accept(&self) -> Result<(), u32> {
-        self.file.verify_open(self.opened()?)?;
+        self.commit(None, || Ok(()))
+    }
+
+    // Keep the index stable through publication. Implicit reads require the
+    // exact parsed headers and an explicit future expiry. The closure may
+    // only copy out watched results, never call the guest or reenter CACHE.
+    pub(in crate::misc) fn commit<T>(
+        &self,
+        implicit: Option<&Arc<[u8]>>,
+        publish: impl FnOnce() -> Result<T, u32>,
+    ) -> Result<T, u32> {
         let mut cache = defer_lock(&CACHE);
         let entry = cache
             .entries
             .get_mut(self.key.as_str())
             .ok_or(err::ERROR_FILE_NOT_FOUND)?;
+        self.file.verify_open(self.opened()?)?;
         eligible(entry, false)?;
+        if let Some(header) = implicit {
+            if entry.expires.to_u64() == 0 || !Arc::ptr_eq(&entry.header, header) {
+                return Err(err::ERROR_FILE_NOT_FOUND);
+            }
+        }
+        let result = publish()?;
         if !self.accepted.swap(true, Ordering::AcqRel) {
             entry.hits = entry.hits.wrapping_add(1);
             entry.accessed = FILETIME::from_u64(now_filetime());
         }
-        Ok(())
+        Ok(result)
     }
 
     pub(in crate::misc) fn verify(&self) -> Result<(), u32> {
@@ -118,6 +134,44 @@ impl Drop for RequestFile {
 
 // The other three low-bit tags are used by cache enumeration and streams.
 static NEXT_LOCK_ID: AtomicUsize = AtomicUsize::new(0x5743_0004);
+
+// MF playlists and their labels are binary cache entries, without HTTP
+// headers. Never reopen an untrusted path returned by a metadata query.
+// A zero limit requests only the name of the verified backing file.
+pub(in crate::misc) fn cache_snapshot(url: &str, max: usize) -> Result<(String, Vec<u8>), u32> {
+    let key = convert_host(url, true)?;
+    let lease = {
+        let mut cache = defer_lock(&CACHE);
+        let entry = cache
+            .entries
+            .get_mut(key.as_str())
+            .filter(|e| !e.pending_delete && e.kind & NORMAL_CACHE_ENTRY != 0)
+            .ok_or(err::ERROR_FILE_NOT_FOUND)?;
+        let file = entry.file.clone().ok_or(err::ERROR_FILE_NOT_FOUND)?;
+        if max != 0 && file.size() > max.min(MAX_BODY) as u64 {
+            return Err(err::ERROR_INVALID_DATA);
+        }
+        if entry.uses() == u32::MAX {
+            return Err(err::ERROR_TOO_MANY_OPEN_FILES);
+        }
+        let open = file.open(false)?;
+        entry.stream_uses += 1;
+        RequestFile {
+            key,
+            file,
+            open: Some(open),
+            accepted: AtomicBool::new(false),
+            id: 0,
+        }
+    };
+    let bytes = if max == 0 {
+        Vec::new()
+    } else {
+        lease.read_body()?
+    };
+    lease.file.verify_open(lease.opened()?)?;
+    Ok((lease.path().to_owned(), bytes))
+}
 
 pub(in crate::misc) fn cached_response(url: &str) -> Result<CachedResponse, u32> {
     super::super::zones::is_https(url)?;
@@ -160,31 +214,34 @@ pub(in crate::misc) fn cached_response(url: &str) -> Result<CachedResponse, u32>
     // The descriptor retains FILE_SHARE_READ throughout the lease. Read
     // outside the index lock and verify both the descriptor and the name
     // again before exposing any data to the HTTP parser.
-    let len = lease.file.size() as usize;
-    let mut body = Vec::new();
-    body.try_reserve_exact(len)
-        .map_err(|_| err::ERROR_NOT_ENOUGH_MEMORY)?;
-    body.resize(len, 0);
-    let mut offset = 0;
-    while offset < len {
-        let remaining = &mut body[offset..];
-        let mut count = remaining.len() as u32;
-        unsafe {
-            lease
-                .opened()?
-                .read(0, remaining.as_mut_ptr(), &mut count)?
-        };
-        if count == 0 || count as usize > remaining.len() {
-            return Err(err::ERROR_HANDLE_EOF);
-        }
-        offset += count as usize;
-    }
+    let body = lease.read_body()?;
     lease.file.verify_open(lease.opened()?)?;
     Ok(CachedResponse {
         header,
         body,
         lease,
     })
+}
+
+impl RequestFile {
+    fn read_body(&self) -> Result<Vec<u8>, u32> {
+        let len = self.file.size() as usize;
+        let mut body = Vec::new();
+        body.try_reserve_exact(len)
+            .map_err(|_| err::ERROR_NOT_ENOUGH_MEMORY)?;
+        body.resize(len, 0);
+        let mut offset = 0;
+        while offset < len {
+            let remaining = &mut body[offset..];
+            let mut count = remaining.len() as u32;
+            unsafe { self.opened()?.read(0, remaining.as_mut_ptr(), &mut count)? };
+            if count == 0 || count as usize > remaining.len() {
+                return Err(err::ERROR_HANDLE_EOF);
+            }
+            offset += count as usize;
+        }
+        Ok(body)
+    }
 }
 
 struct Lock {
@@ -217,14 +274,20 @@ pub unsafe extern "win64" fn InternetLockRequestFile(request: usize, out: *mut H
     if out.is_null() {
         return fail(err::ERROR_INVALID_PARAMETER);
     }
+    let Some(output) = crate::kernel32::guest::OutputBatch::capture([(out as usize, 8)]) else {
+        return fail(err::ERROR_NOACCESS);
+    };
     match request_cache_file(request).and_then(lock) {
         Ok(handle) => {
-            out.write_unaligned(handle);
+            if !output.publish([&(handle as usize).to_le_bytes()]) {
+                InternetUnlockRequestFile(handle);
+                return fail(err::ERROR_NOACCESS);
+            }
             TRUE
         }
         Err(code) => {
-            if code != err::ERROR_INVALID_HANDLE {
-                out.write_unaligned(null_mut());
+            if code != err::ERROR_INVALID_HANDLE && !output.publish([&[0; 8]]) {
+                return fail(err::ERROR_NOACCESS);
             }
             fail(code)
         }
@@ -257,7 +320,7 @@ mod tests {
     use crate::strings;
     use crate::types::FALSE;
     use std::ffi::CString;
-    use std::ptr::null;
+    use std::ptr::{null, null_mut};
 
     const HEADER: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n";
 
@@ -292,6 +355,40 @@ mod tests {
             TRUE
         );
         path
+    }
+
+    #[test]
+    fn implicit_hit_revalidates_expiry_and_identity_before_counting() {
+        let _guard = INDEX.lock().unwrap();
+        let fixture = FileFixture::new();
+        let url = "https://cache.invalid/implicit";
+        let future = FILETIME::from_u64(now_filetime() + 600_000_000);
+        unsafe { file_entry(&fixture, url, HEADER, future, NORMAL_CACHE_ENTRY) };
+        let r = cached_response(url).unwrap();
+        let commit = || r.lease.commit(Some(&r.header), || Ok(()));
+        for expiry in [FILETIME::default(), FILETIME::from_u64(1)] {
+            defer_lock(&CACHE).entries.get_mut(url).unwrap().expires = expiry;
+            assert_eq!(commit(), Err(err::ERROR_FILE_NOT_FOUND));
+        }
+        {
+            let mut cache = defer_lock(&CACHE);
+            let entry = cache.entries.get_mut(url).unwrap();
+            entry.expires = future;
+            entry.header = Arc::from(HEADER);
+        }
+        assert_eq!(commit(), Err(err::ERROR_FILE_NOT_FOUND));
+        defer_lock(&CACHE).entries.get_mut(url).unwrap().header = r.header.clone();
+        assert_eq!(
+            r.lease
+                .commit(Some(&r.header), || Err::<(), _>(err::ERROR_NOACCESS)),
+            Err(err::ERROR_NOACCESS)
+        );
+        assert_eq!(defer_lock(&CACHE).entries[url].hits, 1);
+        commit().unwrap();
+        assert_eq!(defer_lock(&CACHE).entries[url].hits, 2);
+        drop(r);
+        let key = CString::new(url).unwrap();
+        assert_eq!(unsafe { DeleteUrlCacheEntryA(key.as_ptr().cast()) }, TRUE);
     }
 
     #[test]
@@ -497,11 +594,19 @@ mod tests {
                 NORMAL_CACHE_ENTRY,
             );
             let path = fixture.path(&name);
+            assert_eq!(cache_snapshot(url, 3), Err(err::ERROR_INVALID_DATA));
+            assert_eq!(
+                cache_snapshot(url, 4).unwrap(),
+                (name.clone(), b"A\0BC".to_vec())
+            );
+            assert_eq!(cache_snapshot(url, 0).unwrap(), (name, Vec::new()));
             let response = cached_response(url).unwrap();
             response.lease.accept().unwrap();
             // Mutate only this fixture, outside guest sharing APIs, to
             // exercise verification of a once-valid descriptor.
             std::fs::write(&path, b"external edit").unwrap();
+            assert_eq!(cache_snapshot(url, 0), Err(err::ERROR_INVALID_DATA));
+            assert_eq!(cache_snapshot(url, 64), Err(err::ERROR_INVALID_DATA));
             assert_eq!(response.lease.verify(), Err(err::ERROR_INVALID_DATA));
             assert_eq!(lock(response.lease.clone()), Err(err::ERROR_INVALID_DATA));
             drop(response);

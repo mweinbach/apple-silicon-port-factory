@@ -713,6 +713,9 @@ const MAX_CHUNKS: usize = 4096; // 4,194,304 monotonic handles in lock-free fast
 const MAX_FAST_INDEX: usize = MAX_CHUNKS * CHUNK_SIZE;
 
 const SLOT_LIVE: u32 = 1 << 31;
+// A queue owns the protection, not the guest. This bit is never copied
+// to duplicates or reported through GetHandleInformation.
+const QUEUE_EVENT: u32 = 1 << 30;
 const SLOT_FLAGS_MASK: u32 = HANDLE_FLAG_INHERIT | HANDLE_FLAG_PROTECT_FROM_CLOSE;
 // Store denied event rights beside the public flags so publication, duplication
 // and close need no side table. Ordinary CreateEvent handles have full access.
@@ -965,8 +968,15 @@ pub fn live_count() -> u32 {
 }
 
 pub fn insert_with_flags(obj: Arc<dyn KObject>, flags: u32) -> HANDLE {
+    insert_slot(obj, flags & (SLOT_FLAGS_MASK | EVENT_DENIED_MASK))
+}
+
+pub(crate) fn insert_queue_event(event: Arc<Event>) -> HANDLE {
+    insert_slot(event, QUEUE_EVENT | HANDLE_FLAG_PROTECT_FROM_CLOSE)
+}
+
+fn insert_slot(obj: Arc<dyn KObject>, masked_flags: u32) -> HANDLE {
     obj.on_handle_open();
-    let masked_flags = flags & (SLOT_FLAGS_MASK | EVENT_DENIED_MASK);
     let mut t = crate::thread::defer_write(table_mut());
     let hv = t.next;
     t.next += 4;
@@ -1024,6 +1034,29 @@ pub fn set_flags(h: HANDLE, mask: u32, flags: u32) -> bool {
     if h == CURRENT_PROCESS || h == CURRENT_THREAD {
         return true;
     }
+    update_slot_flags(h, |cur| {
+        let next = (cur & !mask) | (flags & mask);
+        (cur & QUEUE_EVENT == 0 || next & HANDLE_FLAG_PROTECT_FROM_CLOSE != 0).then_some(next)
+    })
+}
+
+/// Handles are monotonic. After resolving the event, test liveness,
+/// rights and prior ownership in the same critical section as protection.
+pub(crate) fn claim_queue_event(h: HANDLE) -> Option<Arc<Event>> {
+    let event = get_as::<Event>(h)?;
+    update_slot_flags(h, |cur| {
+        (cur & (EVENT_DENIED_MASK | HANDLE_FLAG_PROTECT_FROM_CLOSE | QUEUE_EVENT) == 0)
+            .then_some(cur | QUEUE_EVENT | HANDLE_FLAG_PROTECT_FROM_CLOSE)
+    }).then_some(event)
+}
+
+pub(crate) fn release_queue_event(h: HANDLE) {
+    update_slot_flags(h, |cur| {
+        (cur & QUEUE_EVENT != 0).then_some(cur & !(QUEUE_EVENT | HANDLE_FLAG_PROTECT_FROM_CLOSE))
+    });
+}
+
+fn update_slot_flags(h: HANDLE, update: impl FnOnce(u32) -> Option<u32>) -> bool {
     let hv = h as usize;
     let mut t = crate::thread::defer_write(table_mut());
     if let Some(slot) = fast_slot(hv) {
@@ -1031,14 +1064,15 @@ pub fn set_flags(h: HANDLE, mask: u32, flags: u32) -> bool {
         if (cur & SLOT_LIVE) == 0 {
             return false;
         }
-        slot.state.store((cur & !mask) | (flags & mask), Ordering::Release);
+        let Some(next) = update(cur) else { return false };
+        slot.state.store(next, Ordering::Release);
         return true;
     }
     if !t.map.contains_key(&hv) {
         return false;
     }
     let cur = t.flags.get(&hv).copied().unwrap_or(0);
-    let next = (cur & !mask) | (flags & mask);
+    let Some(next) = update(cur) else { return false };
     if next == 0 {
         t.flags.remove(&hv);
     } else {
@@ -1304,21 +1338,40 @@ pub fn get_as<T: KObject>(h: HANDLE) -> Option<Arc<T>> {
 }
 
 pub fn close(h: HANDLE) -> bool {
+    close_impl(h, None, false)
+}
+
+/// Close a guest handle only if it still denotes the validated object.
+pub(crate) fn close_matching(h: HANDLE, expected: &dyn KObject) -> bool {
+    close_impl(h, Some(expected), false)
+}
+
+/// Retire a runtime-owned handle lent to a guest. A guest setting
+/// PROTECT_FROM_CLOSE must not extend the owner's lifetime. Never close
+/// another object, or a duplicate that the guest owns independently.
+pub(crate) fn close_owned(h: HANDLE, expected: &dyn KObject) -> bool {
+    close_impl(h, Some(expected), true)
+}
+
+fn close_impl(h: HANDLE, expected: Option<&dyn KObject>, owned: bool) -> bool {
     if h == CURRENT_PROCESS || h == CURRENT_THREAD {
-        return true;
+        return expected.is_none();
     }
+    let allowed = |obj: &Arc<dyn KObject>| {
+        expected.is_none_or(|owner| std::ptr::addr_eq(owner, Arc::as_ptr(obj))) && obj.can_close(h)
+    };
     let hv = h as usize;
     // Drop the object (arbitrary Drop code) after releasing the table write lock.
     let removed = {
         let mut t = crate::thread::defer_write(table_mut());
         if let Some(slot) = fast_slot(hv) {
             let cur = slot.state.load(Ordering::Relaxed);
-            if (cur & SLOT_LIVE) == 0 || (cur & HANDLE_FLAG_PROTECT_FROM_CLOSE) != 0 {
+            if (cur & SLOT_LIVE) == 0 || (!owned && (cur & HANDLE_FLAG_PROTECT_FROM_CLOSE) != 0) {
                 return false;
             }
             // The table write lock excludes insertions and removals. Fast
             // readers can still hold shared references to the object.
-            if unsafe { (*slot.obj.get()).as_ref() }.is_some_and(|obj| !obj.can_close(h)) {
+            if !unsafe { (*slot.obj.get()).as_ref() }.is_some_and(allowed) {
                 return false;
             }
             slot.state.store(0, Ordering::Release);
@@ -1331,13 +1384,13 @@ pub fn close(h: HANDLE) -> bool {
             }
             r
         } else {
-            if t.flags
+            if !owned && t.flags
                 .get(&hv)
                 .is_some_and(|&f| (f & HANDLE_FLAG_PROTECT_FROM_CLOSE) != 0)
             {
                 return false;
             }
-            if t.map.get(&hv).is_some_and(|obj| !obj.can_close(h)) {
+            if !t.map.get(&hv).is_some_and(allowed) {
                 return false;
             }
             let r = t.map.remove(&hv);
@@ -1361,6 +1414,8 @@ pub fn close(h: HANDLE) -> bool {
 
 pub fn duplicate(h: HANDLE) -> Option<HANDLE> {
     let o = get(h)?;
+    let _defer = crate::thread::TerminateDeferGuard::enter();
+    let _opening = crate::ntdll::passive582::reserve_duplicate(&*o).ok()?;
     Some(insert_with_flags(o, slot_flags(h)? & EVENT_DENIED_MASK))
 }
 

@@ -159,7 +159,7 @@ pub(in crate::user32) fn retire(tid: u32) {
     }
 }
 
-pub(super) fn same(a: u32, b: u32) -> bool {
+pub(in crate::user32) fn same(a: u32, b: u32) -> bool {
     if a == b {
         return true;
     }
@@ -280,6 +280,11 @@ pub(crate) fn set_thread_queue_merge(tid: u32, disable: bool) {
 
 pub(crate) fn register_system_thread_no_merge(tid: u32) {
     groups().no_merge.insert(tid);
+}
+
+// Internal eligibility checks must not consume the caller's attach wakeup.
+pub(crate) fn queue_attached(tid: u32) -> bool {
+    groups().links.keys().any(|&(a, b)| a == tid || b == tid)
 }
 
 // user32.spec #2528, NtUserThreadMessageQueueAttached.

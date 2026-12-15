@@ -98,6 +98,28 @@ pub unsafe extern "win64" fn NtGetNlsSectionPtr(
 
 static CACHED_LOCALE: Mutex<Option<(View, u32)>> = Mutex::new(None);
 
+/// Return the guest address, mapping generation and private source of our locale.nls table.
+/// A guest-supplied file may use a different layout, even at the same size.
+pub(crate) unsafe fn generated_locale_table() -> Option<(usize, u64, &'static [u8])> {
+    let _error = PreserveLastError(crate::teb::last_error());
+    let mut base = std::ptr::null_mut();
+    let mut id = 0;
+    locale_view(&mut base, &mut id, true).ok()?;
+    let (view, _) = (*crate::thread::defer_lock(&CACHED_LOCALE))?;
+    if view.base != base as usize || !view.generated() || !view.live() {
+        return None;
+    }
+    let data = locale::data().ok()?;
+    let start = u32::from_le_bytes(data[16..20].try_into().ok()?) as usize;
+    let end = u32::from_le_bytes(data[20..24].try_into().ok()?) as usize;
+    let table = data.get(start..end)?;
+    let addr = view.base.checked_add(start)?;
+    (end <= view.size
+        && crate::kernel32::memory::inaccessible(addr, table.len(), false).is_none()
+        && view.live())
+    .then_some((addr, view.generation, table))
+}
+
 unsafe fn locale_view(
     out: *mut *mut c_void,
     locale: *mut u32,

@@ -65,16 +65,7 @@
 //!   `STATUS_NOT_SUPPORTED` (`0xC00000BB`) across all desktop `win32kfull.sys`
 //!   images (`qnt2bcs5` RVA `0x20dd00`, `43bds43r` RVA `0x1cc400`, `zp91opoo`
 //!   RVA `0x1f8070`). Omitted as failure-only/DWM-gated without desktop support.
-//! - `NtUserUpdatePerUserImmEnabling` (`win32kfull.sys` `qnt2bcs5` RVA
-//!   `0x252400..0x252489`, `43bds43r` RVA `0x20ee20`, `zp91opoo` RVA
-//!   `0x240d70`; `win32kbase!IsIMMEnabledSystem` `pexk4xyk` RVA
-//!   `0x71c10..0x71c70` + `0x1bf600..0x1bf6b0`; `user32.dll` `0x72858..0x72885`):
-//!   0-arg `() -> BOOL` that only checks `NoInteractiveServices` in the service
-//!   session (always `1` in interactive desktop sessions), toggles bit `0x4`
-//!   (`SRVIF_IME`) in kernel `gpsi->dwSRVIFlags`, and unconditionally returns
-//!   `TRUE` (`1` at `0x252480`). `win32-rt` has no `gpsi` shared-info page and
-//!   `GetSystemMetrics(SM_IMMENABLED)` is constant `1`; omitted to avoid a
-//!   constant/no-op body.
+//! - See `imm463` for the session IMM flag and its USER32 and IMM32 consumers.
 //! - `NtUserWaitForMsgAndEvent` (`win32u.dll` `7l7jm0tw` RVA `0x1010` aliases
 //!   the fail-fast stub `RaiseFailFastException(0, 0, 0); return 0`; Win10
 //!   `win32kfull.sys` `yz0rg4hr` RVA `0x21e310..0x21e32d` reads zero args and

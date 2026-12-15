@@ -431,8 +431,25 @@ impl ClrVm {
         let ptr = (&*boxed as *const MonoDomain) as usize;
         self.owned_domains.push(boxed);
         self.domains.insert(ptr, id);
-        self.domains_by_id.insert(id, ptr);
+        if self.domains_by_id.insert(id, ptr).is_none() {
+            crate::misc::mscoree::contexts369::on_context_created();
+        }
         ptr
+    }
+
+    pub fn unload_domain(&mut self, domain_id: u32) -> bool {
+        let Some(ptr) = self.domains_by_id.remove(&domain_id) else {
+            return false;
+        };
+        self.domains.remove(&ptr);
+        if self.root_domain == ptr {
+            self.root_domain = 0;
+        }
+        if self.current_domain == ptr {
+            self.current_domain = self.root_domain;
+        }
+        crate::misc::mscoree::contexts369::on_context_destroyed();
+        true
     }
 
     pub fn is_valid_domain(&self, dom: usize) -> bool {
@@ -722,6 +739,17 @@ impl ClrVm {
     }
 }
 
+impl Drop for ClrVm {
+    fn drop(&mut self) {
+        let remaining = self.domains_by_id.len();
+        if remaining != 0 {
+            crate::misc::mscoree::contexts369::adjust_live_contexts(
+                (remaining as u32).wrapping_neg() as i32,
+            );
+        }
+    }
+}
+
 fn current_os_tid() -> u64 {
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     unsafe {
@@ -732,5 +760,38 @@ fn current_os_tid() -> u64 {
     #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     {
         0
+    }
+}
+
+#[cfg(test)]
+mod context_lifecycle_tests {
+    use super::*;
+    use crate::misc::mscoree::contexts369::{
+        workstation_get_private_contexts_perf_counters, PerfContexts,
+    };
+    use std::sync::atomic::Ordering;
+
+    #[test]
+    fn initial_domain_create_unload_and_vm_teardown_track_default_contexts() {
+        let block = unsafe {
+            let raw = workstation_get_private_contexts_perf_counters();
+            assert!(!raw.is_null());
+            &*(raw as *const PerfContexts)
+        };
+        let before = block.c_contexts.load(Ordering::Acquire);
+        {
+            let mut vm = ClrVm::new();
+            assert_eq!(block.c_contexts.load(Ordering::Acquire), before.wrapping_add(1));
+
+            let dom_ptr = vm.create_domain("Extra");
+            let extra_id = vm.domains[&dom_ptr];
+            assert_eq!(block.c_contexts.load(Ordering::Acquire), before.wrapping_add(2));
+
+            assert!(vm.unload_domain(extra_id));
+            assert_eq!(block.c_contexts.load(Ordering::Acquire), before.wrapping_add(1));
+            assert!(!vm.unload_domain(extra_id));
+            assert_eq!(block.c_contexts.load(Ordering::Acquire), before.wrapping_add(1));
+        }
+        assert_eq!(block.c_contexts.load(Ordering::Acquire), before);
     }
 }

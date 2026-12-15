@@ -64,12 +64,16 @@
 //! - `NtDesktopCaptureBits` composites live visible, non-iconic, non-native, non-cloaked guest
 //!   top-level windows (`user32::window::top_level_windows` in back-to-front Z-order) over
 //!   `COLOR_DESKTOP` within `virtual_screen()`, bounded to `<= 16384` per axis, `<= 16M` pixels,
-//!   and `<= 64 MiB` per capture.
+//!   and `<= 64 MiB` per capture. When `win32u::dconn::software_cursor_enabled()` is active, it
+//!   also composites the live guest software cursor (`cap171::cursor`) before the desktop color
+//!   transform.
 //! - `NtVisualCaptureBits` operates on live `batch132` visual resources (`TYPE_VISUAL = 0xb5`)
 //!   queued until `NtDCompositionCommitChannel`. Because `batch132` visuals currently carry
 //!   hierarchy only (no attached content surfaces), committing writes a transparent zero-cleared
 //!   bitmap of exact `dwmcore` stride and signals `hEvent`, matching `dwmcore` capture of an
 //!   empty visual subtree.
+
+mod cursor;
 
 use super::{batch132, composition};
 use crate::handles;
@@ -206,7 +210,7 @@ fn validate_section_handle(h: HANDLE) -> Result<file::SharedOutput, NTSTATUS> {
     file::SharedOutput::acquire(h)
 }
 
-unsafe fn check_desktop_capture_rights() -> Result<(), NTSTATUS> {
+pub(super) unsafe fn check_desktop_capture_rights() -> Result<(), NTSTATUS> {
     let mut enabled: BOOL = FALSE;
     if dwmapi::DwmIsCompositionEnabled(&mut enabled) != S_OK || enabled == FALSE {
         return Err(STATUS_ACCESS_DENIED);
@@ -284,10 +288,62 @@ fn u8_norm_to_f16(v: u8) -> u16 {
     (exp16 << 10) | mant16
 }
 
+/// win32kfull 26100.863 0x2a5940 copies 100 bytes, then sends the current
+/// desktop's persistent effect (0x4000007b) to uDWM, separate from MagSet*.
+pub unsafe extern "win64" fn NtUserSetDesktopColorTransform(
+    matrix: *const crate::misc::magnification::MagColorEffect,
+) -> BOOL {
+    let _guard = LastErrorGuard::save();
+    let Some(effect) = crate::misc::magnification::read_color_effect(matrix) else {
+        return FALSE;
+    };
+    if !misc::station::on_input_desktop()
+        || !effect.transform.iter().flatten().all(|v| v.is_finite())
+    {
+        return FALSE;
+    }
+    crate::misc::magnification::set_desktop_color(effect);
+    crate::types::TRUE
+}
+
+/// DWMCore 26100 RenderForCapture (0x39792) draws the desktop tree with
+/// its color layer (0x1298e0). Our source is an 8-bit UNORM desktop.
+/// Transform straight RGBA, then premultiply before quantizing. Transparent
+/// padding outside the captured desktop is not part of the visual.
+fn apply_desktop_color(bgra: &mut [u8], m: &[[f32; 4]; 5]) {
+    for p in bgra.chunks_exact_mut(4) {
+        if p[3] == 0 {
+            continue;
+        }
+        let alpha = f32::from(p[3]);
+        let r = f32::from(p[2]) / alpha;
+        let g = f32::from(p[1]) / alpha;
+        let b = f32::from(p[0]) / alpha;
+        let a = alpha / 255.0;
+        let channel = |i: usize| {
+            r * m[0][i] + g * m[1][i] + b * m[2][i] + a * m[3][i] + m[4][i]
+        };
+        let out_alpha = channel(3) * 255.0;
+        let byte = |v: f32| v.round_ties_even() as u8;
+        p.copy_from_slice(&[
+            byte(channel(2) * out_alpha),
+            byte(channel(1) * out_alpha),
+            byte(channel(0) * out_alpha),
+            byte(out_alpha),
+        ]);
+    }
+}
+
 /// Composites the live guest desktop region `[x, x + width) x [y, y + height)`
 /// into a top-down 32-bpp BGRA buffer (`width * height * 4` bytes) without
 /// mutating host state or invoking guest `WndProc` callbacks.
-unsafe fn composite_guest_desktop_bgra(x: i32, y: i32, width: u32, height: u32) -> Option<Vec<u8>> {
+pub(super) unsafe fn composite_guest_desktop_bgra(
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    include_software_cursor: bool,
+) -> Option<Vec<u8>> {
     let w = width as usize;
     let h = height as usize;
     let bgra_len = w.checked_mul(h)?.checked_mul(4)?;
@@ -405,6 +461,15 @@ unsafe fn composite_guest_desktop_bgra(x: i32, y: i32, width: u32, height: u32) 
         }
     }
 
+    gdi::sprite410::compose_desktop_bgra(x, y, width, height, dib_slice);
+    super::visual297::compose_desktop_bgra(x, y, width, height, dib_slice);
+    crate::misc::dwmapi::flick422::compose_desktop(x, y, width, height, dib_slice);
+    if include_software_cursor {
+        cursor::compose_desktop_bgra(x, y, width, height, dib_slice);
+    }
+    if let Some(matrix) = crate::misc::magnification::desktop_color_matrix() {
+        apply_desktop_color(dib_slice, &matrix);
+    }
     let mut out = Vec::new();
     let ok = out.try_reserve_exact(bgra_len).is_ok();
     if ok {
@@ -616,7 +681,8 @@ pub unsafe extern "win64" fn NtDesktopCaptureBits(
     if desktop_luid_matches(luid) {
         if let Some((stride, total_bytes)) = calc_bitmap_layout(width, height, format) {
             if section.fits(total_bytes) {
-                if let Some(bgra) = composite_guest_desktop_bgra(x, y, width, height) {
+                let software_cursor = super::dconn::software_cursor_enabled();
+                if let Some(bgra) = composite_guest_desktop_bgra(x, y, width, height, software_cursor) {
                     let mut dst = Vec::new();
                     if dst.try_reserve_exact(total_bytes).is_ok() {
                         dst.resize(total_bytes, 0);
@@ -673,7 +739,7 @@ pub unsafe extern "win64" fn NtVisualCaptureBits(
         Ok(section) => section,
         Err(status) => return status,
     };
-    if visual == 0 || !batch132::has_channel_resource(channel, visual) {
+    if visual == 0 || !batch132::has_channel_visual(channel, visual) {
         return STATUS_INVALID_PARAMETER;
     }
 
@@ -951,6 +1017,31 @@ mod tests {
             assert_ne!(CloseHandle(sec_ro), FALSE);
             assert_ne!(CloseHandle(sec_rw), FALSE);
             assert_ne!(CloseHandle(ev), FALSE);
+        }
+    }
+
+    #[test]
+    fn desktop_color_order_alpha_and_transparent_padding() {
+        use crate::misc::magnification::*;
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let mut persistent = MagColorEffect::default();
+        persistent.transform.swap(0, 2);
+        let mut transient = MagColorEffect::default();
+        transient.transform[4][0] = 0.25;
+        transient.transform[3][3] = 0.5;
+        let mut buf = [0u8; 101];
+        unsafe {
+            let unaligned = buf.as_mut_ptr().add(1).cast::<MagColorEffect>();
+            unaligned.write_unaligned(persistent);
+            assert_eq!(NtUserSetDesktopColorTransform(unaligned), TRUE);
+            assert_eq!(NtUserSetDesktopColorTransform(null()), FALSE);
+            assert_eq!(MagSetFullscreenColorEffect(&transient), TRUE);
+            let combined = desktop_color_matrix().unwrap();
+            assert_eq!(MagSetFullscreenColorEffect(null()), TRUE);
+            assert_eq!(NtUserSetDesktopColorTransform(&MagColorEffect::default()), TRUE);
+            let mut pixels = [0, 0, 128, 128, 0, 0, 0, 0];
+            apply_desktop_color(&mut pixels, &combined);
+            assert_eq!(pixels, [64, 0, 16, 64, 0, 0, 0, 0]);
         }
     }
 

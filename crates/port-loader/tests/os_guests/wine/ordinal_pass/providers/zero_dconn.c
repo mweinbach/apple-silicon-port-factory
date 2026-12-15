@@ -73,6 +73,12 @@ int main(void) {
     CommitChannelFn commit_channel = (CommitChannelFn)(void *)GetProcAddress(w32u, "NtDCompositionCommitChannel");
     CHECK(commit_channel);
 
+    // Pre-connection app channel (connection id 0 binding) never signals later peers.
+    HANDLE h_pre_ch = NULL;
+    SIZE_T pre_sz = 0x1000;
+    void *pre_map = NULL;
+    CHECK(create_ch(&h_pre_ch, &pre_sz, &pre_map) == STATUS_SUCCESS && h_pre_ch != NULL && pre_map != NULL);
+
     // 1. DirectComposition connection singleton lifecycle + event wrapper + unaligned copyout.
     HANDLE conn_ev = CreateEventW(NULL, FALSE, FALSE, NULL);
     CHECK(conn_ev != NULL);
@@ -108,16 +114,47 @@ int main(void) {
     CHECK(h_conn2 == sentinel);
     CHECK(GetLastError() == 0x13579BDF);
 
-    // Connection event starts unsignaled and is signaled when a sync object commits.
+    // Connection event starts unsignaled; standalone sync commit wakes local waiters
+    // without ever signaling the connection event.
     CHECK(WaitForSingleObject(conn_ev, 0) == WAIT_TIMEOUT);
     CHECK(WaitForSingleObject(sync_for_type_check, 0) == WAIT_TIMEOUT);
     SetLastError(0x13579BE0);
     CHECK(commit_sync(sync_for_type_check) == STATUS_SUCCESS);
     CHECK(GetLastError() == 0x13579BE0);
     CHECK(WaitForSingleObject(sync_for_type_check, 0) == WAIT_OBJECT_0);
+    CHECK(WaitForSingleObject(conn_ev, 0) == WAIT_TIMEOUT);
+    CHECK(commit_sync(sync_for_type_check) == STATUS_SUCCESS);
+    CHECK(WaitForSingleObject(conn_ev, 0) == WAIT_TIMEOUT);
+
+    // Pre-connection channel (id 0) never signals active peer; channel created
+    // during active peer signals conn_ev on every successful commit (even deferred).
+    ULONG conn_batch = 0;
+    BYTE conn_in_sync = 1;
+    CHECK(commit_channel(h_pre_ch, &conn_batch, &conn_in_sync, 0, NULL) == STATUS_SUCCESS
+          && conn_batch == 1 && conn_in_sync == 0);
+    CHECK(WaitForSingleObject(conn_ev, 0) == WAIT_TIMEOUT);
+
+    HANDLE h_conn_ch = NULL;
+    SIZE_T conn_ch_sz = 0x1000;
+    void *conn_ch_map = NULL;
+    CHECK(create_ch(&h_conn_ch, &conn_ch_sz, &conn_ch_map) == STATUS_SUCCESS
+          && h_conn_ch != NULL && conn_ch_map != NULL);
+    CHECK(commit_channel(h_conn_ch, &conn_batch, &conn_in_sync, 0, NULL) == STATUS_SUCCESS
+          && conn_batch == 1 && conn_in_sync == 0);
     CHECK(WaitForSingleObject(conn_ev, 0) == WAIT_OBJECT_0);
     CHECK(WaitForSingleObject(conn_ev, 0) == WAIT_TIMEOUT);
-    CHECK(commit_sync(sync_for_type_check) == STATUS_INVALID_PARAMETER);
+
+    HANDLE h_conn_sync = NULL;
+    CHECK(create_sync(&h_conn_sync) == STATUS_SUCCESS && h_conn_sync != NULL);
+    CHECK(commit_channel(h_conn_ch, &conn_batch, &conn_in_sync, 1, h_conn_sync) == STATUS_SUCCESS
+          && conn_batch == 2 && conn_in_sync == 0);
+    CHECK(WaitForSingleObject(h_conn_sync, 0) == WAIT_TIMEOUT);
+    CHECK(WaitForSingleObject(conn_ev, 0) == WAIT_OBJECT_0);
+    CHECK(WaitForSingleObject(conn_ev, 0) == WAIT_TIMEOUT);
+    CHECK(commit_sync(h_conn_sync) == STATUS_SUCCESS);
+    CHECK(WaitForSingleObject(h_conn_sync, 0) == WAIT_OBJECT_0);
+    CHECK(WaitForSingleObject(conn_ev, 0) == WAIT_TIMEOUT);
+    CHECK(CloseHandle(h_conn_sync));
 
     // Destroy connection negative and positive checks.
     SetLastError(0x13579BE1);
@@ -133,9 +170,19 @@ int main(void) {
     CHECK(destroy_conn(h_conn2) == STATUS_INVALID_HANDLE);
 
     HANDLE h_conn3 = NULL;
-    CHECK(create_conn(FALSE, NULL, &h_conn3) == STATUS_SUCCESS && h_conn3 != NULL);
+    CHECK(create_conn(TRUE, conn_ev, &h_conn3) == STATUS_SUCCESS && h_conn3 != NULL);
+    CHECK(WaitForSingleObject(conn_ev, 0) == WAIT_TIMEOUT);
+    // Channels created before connection (id 0) or on a retired connection never signal the new peer.
+    CHECK(commit_channel(h_pre_ch, &conn_batch, &conn_in_sync, 0, NULL) == STATUS_SUCCESS
+          && conn_batch == 2);
+    CHECK(WaitForSingleObject(conn_ev, 0) == WAIT_TIMEOUT);
+    CHECK(commit_channel(h_conn_ch, &conn_batch, &conn_in_sync, 0, NULL) == STATUS_SUCCESS
+          && conn_batch == 3);
+    CHECK(WaitForSingleObject(conn_ev, 0) == WAIT_TIMEOUT);
     CHECK(destroy_conn(h_conn3) == STATUS_SUCCESS);
 
+    CHECK(destroy_ch(h_conn_ch) == STATUS_SUCCESS);
+    CHECK(destroy_ch(h_pre_ch) == STATUS_SUCCESS);
     CHECK(CloseHandle(sync_for_type_check));
     CHECK(CloseHandle(conn_ev));
 

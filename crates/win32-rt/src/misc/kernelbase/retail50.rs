@@ -88,14 +88,8 @@
 //!   Clears `*phKey` on failure and preserves LastError.
 //!
 //! # Excluded exports and limitations
-//! - `GetNamedLocaleHashNode`, `GetLocaleInfoHelper`, `NlsIsUserDefaultLocale`,
-//!   `GetFallbackDisplayName`, `GetUserInfo`, `GetUserInfoWord`,
-//!   `GetCPHashNode`, `NlsGetACPFromLocale`, `GetCalendar`, `GetPtrCalData`,
-//!   `GetPtrCalDataArray`, and `GetEraNameCountedString` depend on Windows'
-//!   private `LOCALE_HASH_NODE` / `CP_HASH_NODE` / `locale.nls` /
-//!   `g_JapaneseEraTable` layouts and cannot reconcile token identity with
-//!   existing `kernel32::string::internal::NlsValidateLocale` (`Record`) from
-//!   a standalone submodule.
+//! - `kernel32::string::internal` distinguishes Win11 named nodes from
+//!   Wine records. See `locale387`, `nls86` and `nls238` for consumers.
 //! - `GetStringTableEntry` requires `winnlsres.dll` (absent from builtins).
 //! - `SpecialMBToWC` is a retired 3-byte `xor eax, eax; ret` stub in retail.
 //! - `InvalidateTzSpecificCache` and `NlsWriteEtwEvent` are absent from the

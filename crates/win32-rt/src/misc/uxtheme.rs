@@ -10,6 +10,7 @@ pub use immersive::{GetImmersiveColorFromColorSetEx, GetImmersiveUserColorSetPre
 // @exports GetImmersiveColorFromColorSetEx GetImmersiveUserColorSetPreference
 mod services;
 mod visual;
+pub(crate) use visual::animation_duration;
 mod theme71;
 mod retail;
 pub use visual::{

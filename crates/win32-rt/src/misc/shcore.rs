@@ -19,6 +19,7 @@ use std::sync::atomic::{AtomicI32, AtomicPtr, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 mod counters;
+pub(super) use counters::SHGlobalCounterGetValue;
 mod compatibility;
 mod private;
 pub(super) use private::IsNotifySuspended;
@@ -98,6 +99,7 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (111, "#111"),
     (115, "#115"),
     (116, "#116"),
+    (117, "#117"),
     (120, "#120"),
     (121, "#121"),
     (122, "SHRegGetValueFromHKCUHKLM"),
@@ -186,6 +188,7 @@ pub static ORDINALS: &[(u16, &str)] = &[
 ];
 
 mod streams54;
+mod placeholder415;
 mod scale54;
 pub(crate) mod scale157;
 
@@ -198,6 +201,7 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
     crate::Export { name: "#111", ptr: crate::Ptr(streams54::CreateWritableSharedMemoryStream as *const ()) },
     crate::Export { name: "#115", ptr: crate::Ptr(streams54::CreateRandomAccessStreamOnFileWithOptions as *const ()) },
     crate::Export { name: "#116", ptr: crate::Ptr(streams54::RandomAccessStreamCopyAsync as *const ()) },
+    crate::Export { name: "#117", ptr: crate::Ptr(placeholder415::CreateRandomAccessStreamOnPlaceholderFile as *const ()) },
     crate::Export { name: "#189", ptr: crate::Ptr(factory137::SHCreateOplockProvider as *const ()) },
     crate::Export { name: "#225", ptr: crate::Ptr(scale157::CanOverrideScaleFactor as *const ()) },
     crate::Export { name: "#226", ptr: crate::Ptr(scale157::GetScalingOverride as *const ()) },

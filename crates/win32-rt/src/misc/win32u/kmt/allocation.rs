@@ -19,25 +19,94 @@ const BUSY: NTSTATUS = 0xc01e_0102u32 as i32;
 const CANT_LOCK: NTSTATUS = 0xc01e_0101u32 as i32;
 const NORMAL_PRIORITY: u32 = 0x7800_0000;
 
-struct Backing {
-    address: usize,
+pub(super) struct Backing {
+    pub(super) address: usize,
     len: usize,
     read_only: bool,
-    primary: Option<display::Layout>,
+    pub(super) primary: Option<display::Layout>,
+    // Capture the generation when the guest registers its primary. Waiting
+    // until bitmap import would allow a new occupant of a freed VA to qualify.
+    pub(super) primary_vm: Option<crate::kernel32::memory::GuestReservation>,
     priority: std::sync::atomic::AtomicU32,
 }
 
 impl Backing {
     unsafe fn mapped(&self, write: bool) -> bool {
+        if let Some(vm) = self.primary_vm {
+            return vm.with_writable(self.address - vm.base(), self.len, || ()).is_some();
+        }
         guest::valid(self.address, self.len, write)
+    }
+}
+
+pub(crate) struct DxBacking {
+    backing: Arc<Backing>,
+    width: u32,
+    height: u32,
+}
+
+impl DxBacking {
+    pub(super) fn open(global: u32, width: u32, height: u32) -> Option<Self> {
+        let resource = registry().global(global).ok()?;
+        if resource.nt || !resource.driver.is_empty() || resource.luid != dxgi::adapter_luid()
+            || !resource.backing.primary?.current_size(width, height)
+        {
+            return None;
+        }
+        let dx = Self { backing: resource.backing.clone(), width, height };
+        dx.valid().then_some(dx)
+    }
+
+    pub(crate) fn address(&self) -> usize {
+        self.backing.address
+    }
+
+    // Keep the resource, device and original VM mapping live for the entire
+    // copy. Never call GDI or guest code from within the KMT/VM locks.
+    fn access(&self, action: impl FnOnce()) -> bool {
+        let Some(vm) = self.backing.primary_vm else { return false };
+        let Some(offset) = self.address().checked_sub(vm.base()) else { return false };
+        if !self.backing.primary.is_some_and(|p| p.current_size(self.width, self.height)) {
+            return false;
+        }
+        let table = registry();
+        let mut live = false;
+        for a in table.allocations.values() {
+            if a.locks != 0 && self.address() < a.backing.address.saturating_add(a.backing.len)
+                && a.backing.address < self.address().saturating_add(self.backing.len) {
+                return false;
+            }
+            live |= Arc::ptr_eq(&a.backing, &self.backing)
+                && !a.offered && !a.discarded && table.device(a.device).is_ok();
+        }
+        live && vm.with_writable(offset, self.backing.len, action).is_some()
+    }
+
+    pub(crate) fn valid(&self) -> bool {
+        self.access(|| ())
+    }
+
+    /// The private staging view must own at least `len` bytes and be held
+    /// exclusively by the caller for the duration of the copy.
+    pub(crate) unsafe fn transfer(&self, pixels: &crate::heap::ProcessView, len: usize, publish: bool) -> bool {
+        if len > self.backing.len { return false; }
+        self.access(|| unsafe {
+            let guest = self.address() as *mut u8;
+            let private = pixels.as_ptr().cast::<u8>();
+            if publish {
+                std::ptr::copy_nonoverlapping(private, guest, len);
+            } else {
+                std::ptr::copy_nonoverlapping(guest, private, len);
+            }
+        })
     }
 }
 
 pub(in crate::misc::win32u) struct Allocation {
     pub(in crate::misc::win32u) device: u32,
-    parent: u32,
-    backing: Arc<Backing>,
-    locks: u32,
+    pub(super) parent: u32,
+    pub(super) backing: Arc<Backing>,
+    pub(super) locks: u32,
     pub(super) resident: u32,
     pub(in crate::misc::win32u) offered: bool,
     pub(in crate::misc::win32u) discarded: bool,
@@ -71,7 +140,7 @@ impl Allocation {
 }
 
 pub(super) struct Resource {
-    luid: u64,
+    pub(super) luid: u64,
     owner: u32,
     allow_local_open: AtomicBool,
     backing: Arc<Backing>,
@@ -391,6 +460,7 @@ unsafe fn create(p: *mut u8, v2: bool) -> Result {
         len,
         read_only,
         primary,
+        primary_vm: primary.and_then(|_| crate::kernel32::memory::borrow_heap_range(address, len)),
         priority: std::sync::atomic::AtomicU32::new(priority),
     });
     let global = if shared && !nt { resource | 2 } else { 0 };

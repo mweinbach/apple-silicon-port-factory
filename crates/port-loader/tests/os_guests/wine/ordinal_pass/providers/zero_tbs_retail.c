@@ -199,9 +199,8 @@ int main(void) {
     CHECK((void *)pTbsi_ShaHash != (void *)pTbsi_Create_Attestation_From_Log);
     CHECK((void *)pTbsi_FilterLog != (void *)pTbsi_Create_Attestation_From_Log);
 
-    /* Withheld hardware/driver/identity exports still resolve as distinct thunks (not called). */
+    /* Driver exports still resolve as distinct thunks (not called). */
     const char *withheld_names[] = {
-        "GetDeviceIDWithTimeout",
         "Tbsip_Submit_Command_NonBlocking",
         "Tbsip_TestInterruptInformation",
         "Tbsip_TestMorBit",

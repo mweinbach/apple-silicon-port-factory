@@ -137,7 +137,7 @@ int main(void) {
     CHECK(GetLastError() == ERROR_INVALID_ADDRESS);
 
     /* 2. Withheld ordinals and named exports remain distinct exception thunks. */
-    for (WORD ord = 1u; ord <= 9u; ++ord) {
+    for (WORD ord = 2u; ord <= 3u; ++ord) {
         FARPROC fp = GetProcAddress(mpr, MAKEINTRESOURCEA(ord));
         CHECK(fp != NULL && fp != by_ord12);
     }
@@ -151,7 +151,6 @@ int main(void) {
         "WNetGetHomeDirectoryA",
         "WNetLogonNotify",
         "WNetPasswordChangeNotify",
-        "WNetPropertyDialogA",
     };
     for (size_t i = 0; i < sizeof(kWithheldNames) / sizeof(kWithheldNames[0]); ++i) {
         FARPROC fp = GetProcAddress(mpr, kWithheldNames[i]);

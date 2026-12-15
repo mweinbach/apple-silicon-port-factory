@@ -22,6 +22,26 @@ pub(crate) mod interface;
 pub(crate) mod comwin110;
 mod objref124;
 pub(super) mod ctx171;
+mod verifier457;
+mod catalog469;
+mod agg477;
+pub use agg477::{InternalCreateCAggId, InternalCreateIdentityHandler};
+// @exports InternalCreateCAggId InternalCreateIdentityHandler
+mod ext485;
+pub use ext485::{InternalCMLSendReceive, InternalDoATClassCreate, NdrOleInitializeExtension};
+// @exports InternalCMLSendReceive InternalDoATClassCreate NdrOleInitializeExtension
+pub use ext485::InternalCallerIsAppContainer;
+// @exports InternalCallerIsAppContainer
+mod surrogate500;
+pub use surrogate500::InternalCoRegisterSurrogatedObject;
+// @exports InternalCoRegisterSurrogatedObject
+mod tracing522;
+pub use tracing522::UpdateProcessTracing;
+// @exports UpdateProcessTracing
+pub use catalog469::GetCatalogHelper;
+// @exports GetCatalogHelper
+pub use verifier457::{CoVrfCheckThreadState, CoVrfGetThreadState, CoVrfReleaseThreadState};
+// @exports CoVrfCheckThreadState CoVrfGetThreadState CoVrfReleaseThreadState
 mod light187;
 pub use light187::{CoDeactivateObject, CoReactivateObject};
 // @exports CoDeactivateObject CoReactivateObject
@@ -162,8 +182,10 @@ pub use cancel::{CoCancelCall, CoGetCancelObject, CoSetCancelObject, CoTestCance
 mod wait;
 pub use wait::{
     CoRegisterMessageFilter, CoWaitForMultipleHandles, CoWaitForMultipleObjects,
+    InternalOleModalLoopBlockFn, InternalSTAInvoke, InternalSetAptCallCtrlOnTlsIfRequired,
 };
-// @exports CoRegisterMessageFilter CoWaitForMultipleHandles CoWaitForMultipleObjects
+// @exports CoRegisterMessageFilter CoWaitForMultipleHandles CoWaitForMultipleObjects InternalOleModalLoopBlockFn
+// @exports InternalSTAInvoke InternalSetAptCallCtrlOnTlsIfRequired
 
 pub(in crate::misc) mod instance;
 pub use instance::{
@@ -2664,6 +2686,7 @@ struct ProxyRegistry {
     users: usize,
     mta_users: usize,
     mta_id: u64,
+    mta_context_id: Option<Guid>,
     classes: HashMap<Guid, Guid>,
 }
 
@@ -2689,6 +2712,7 @@ impl ApartmentId {
 struct ProxyApartment {
     id: Option<ApartmentId>,
     model: AptModel,
+    sta_context_id: std::cell::OnceCell<Guid>,
 }
 
 impl ProxyApartment {
@@ -2704,7 +2728,7 @@ impl ProxyApartment {
             }
             AptModel::Sta { is_main }
         };
-        Self { id: Some(retain_proxy_registry(mta)), model }
+        Self { id: Some(retain_proxy_registry(mta)), model, sta_context_id: Default::default() }
     }
 
     fn release(&mut self) -> Option<ApartmentId> {
@@ -2720,7 +2744,9 @@ impl ProxyApartment {
 impl Drop for ProxyApartment {
     fn drop(&mut self) {
         // Unbalanced host thread exit: no guest callbacks in a late TLS destructor.
-        self.release();
+        if let Some(id) = self.release() {
+            ext485::request_host_shutdown(id);
+        }
     }
 }
 
@@ -2733,6 +2759,7 @@ pub(super) fn set_proxy_apartment(mta: Option<bool>) {
     let previous = PROXY_APARTMENT.with(|current| current.replace(mta.map(ProxyApartment::new)));
     let retired = previous.and_then(|mut apartment| apartment.release());
     if mta.is_none() {
+        surrogate500::clear();
         ctx171::uninitialize_thread();
     }
     if let Some(id) = retired {
@@ -2741,6 +2768,7 @@ pub(super) fn set_proxy_apartment(mta: Option<bool>) {
 }
 
 fn retire_apartment(id: ApartmentId) {
+    ext485::stop_last_host(id);
     // Drop guest references only after releasing registry locks and TLS borrows.
     ctx171::uninitialize_apartment(id);
     light187::uninitialize_apartment(id);
@@ -2750,6 +2778,7 @@ fn retire_apartment(id: ApartmentId) {
     if com150::rot_cleanup_enabled() {
         ole32::moniker::uninitialize(id);
     }
+    super::mf::retire_streams(id);
     ole32::builtin::uninitialize(id);
     interface::uninitialize(id);
     cleanup58::uninitialize(id);
@@ -2774,6 +2803,7 @@ fn retain_proxy_registry(mta: bool) -> ApartmentId {
     }
     if registry.mta_users == 0 {
         registry.mta_id = NEXT.fetch_add(1, Ordering::Relaxed);
+        registry.mta_context_id = None;
     }
     registry.mta_users += 1;
     ApartmentId::Mta(registry.mta_id)
@@ -2794,6 +2824,24 @@ pub(super) fn current_apartment_id() -> Option<ApartmentId> {
     explicit.or_else(|| {
         let registry = PROXY_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
         (registry.mta_users != 0).then_some(ApartmentId::Mta(registry.mta_id))
+    })
+}
+
+// Context tokens can outlive CoUninitialize. Bind verifier identity instead
+// to the explicit STA or shared MTA lifetime, including MTA usage cookies.
+fn default_context_id() -> Option<Guid> {
+    let fresh = || Guid::from_bytes(crate::misc::new_guid());
+    PROXY_APARTMENT.with(|current| {
+        let current = current.borrow();
+        let apt = current.as_ref()?;
+        match apt.id? {
+            ApartmentId::Sta(_) => Some(*apt.sta_context_id.get_or_init(fresh)),
+            ApartmentId::Mta(id) => {
+                let mut registry = PROXY_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+                (registry.mta_users != 0 && registry.mta_id == id)
+                    .then(|| *registry.mta_context_id.get_or_insert_with(fresh))
+            }
+        }
     })
 }
 

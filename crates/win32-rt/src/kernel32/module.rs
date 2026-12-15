@@ -849,9 +849,15 @@ pub(super) fn kernel_object(handle: HANDLE) -> Option<std::sync::Arc<dyn crate::
 
 pub(super) fn object_identity(
     obj: &std::sync::Arc<dyn crate::handles::KObject>,
-) -> &std::sync::Arc<dyn crate::handles::KObject> {
+) -> usize {
     let obj = super::console::object_identity(super::file::mapping_identity(obj));
-    crate::ntdll::keyed_identity(obj)
+    let obj = crate::misc::win32u::kmt::dispmgr496::identity(crate::ntdll::keyed_identity(obj));
+    let obj = crate::ntdll::lpc::identity(obj);
+    crate::misc::win32u::share286::identity(&**obj)
+        .or_else(|| crate::misc::win32u::kmt::resource_identity(&**obj))
+        .or_else(|| crate::misc::win32u::sink68::sink_identity(&**obj))
+        .or_else(|| crate::ntdll::passive582::identity(&**obj))
+        .unwrap_or_else(|| std::sync::Arc::as_ptr(obj) as *const () as usize)
 }
 
 pub(crate) fn compare_objects(first: HANDLE, second: HANDLE) -> NTSTATUS {
@@ -861,7 +867,7 @@ pub(crate) fn compare_objects(first: HANDLE, second: HANDLE) -> NTSTATUS {
     let Some(b) = kernel_object(second) else {
         return crate::ntdll::STATUS_INVALID_HANDLE;
     };
-    if std::sync::Arc::ptr_eq(object_identity(&a), object_identity(&b)) {
+    if object_identity(&a) == object_identity(&b) {
         crate::ntdll::STATUS_SUCCESS
     } else {
         0xc000_01acu32 as NTSTATUS // STATUS_NOT_SAME_OBJECT

@@ -12,7 +12,7 @@ use crate::misc::nsi::change137;
 use crate::misc::nsi::interfaces::{HostIpv4, HostIpv6};
 use std::cell::Cell;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{LazyLock, Mutex};
 
 const ERROR_DEV_NOT_EXIST: u32 = 55;
@@ -22,6 +22,15 @@ const ERROR_OBJECT_ALREADY_EXISTS: u32 = 5010;
 
 static DEFAULT_TTL: AtomicU8 = AtomicU8::new(0);
 static DEFAULT_TTL_V6: AtomicU8 = AtomicU8::new(0);
+static GUEST_V4_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn guest_v4_epoch() -> u64 {
+    GUEST_V4_EPOCH.load(Ordering::SeqCst)
+}
+
+fn bump_guest_v4_epoch() -> u64 {
+    GUEST_V4_EPOCH.fetch_add(1, Ordering::SeqCst).wrapping_add(1)
+}
 
 thread_local! {
     static NESTED_PRODUCER_DEPTH: Cell<usize> = const { Cell::new(0) };
@@ -115,7 +124,7 @@ pub(super) fn mask_length(mask: u32) -> Result<u8, u32> {
     Ok(len as u8)
 }
 
-pub(super) fn interface(index: u32) -> Result<HostInterface, u32> {
+pub(in crate::misc) fn interface(index: u32) -> Result<HostInterface, u32> {
     if index == 0 {
         return Err(ERROR_INVALID_PARAMETER);
     }
@@ -218,12 +227,12 @@ pub(in crate::misc) fn set_interface_status_local(luid: u64, up: bool) {
 fn set_adapter_static_ipv4_raw(
     luid: u64,
     ip: Option<HostIpv4>,
-) -> [Option<([u8; 4], u32)>; 2] {
+) -> ([Option<([u8; 4], u32)>; 2], Option<u64>) {
     let mut settings = SETTINGS.lock().unwrap();
     match ip {
         Some(next) => {
             let addr = next.addr;
-            match settings.static_ipv4.insert(luid, next) {
+            let events = match settings.static_ipv4.insert(luid, next) {
                 Some(prev) if prev.addr == addr => [
                     Some((addr, change137::NSI_PARAMETER_NOTIFICATION)),
                     None,
@@ -233,11 +242,15 @@ fn set_adapter_static_ipv4_raw(
                     Some((addr, change137::NSI_ADD_INSTANCE)),
                 ],
                 None => [Some((addr, change137::NSI_ADD_INSTANCE)), None],
-            }
+            };
+            (events, Some(bump_guest_v4_epoch()))
         }
         None => match settings.static_ipv4.remove(&luid) {
-            Some(prev) => [Some((prev.addr, change137::NSI_DELETE_INSTANCE)), None],
-            None => [None, None],
+            Some(prev) => (
+                [Some((prev.addr, change137::NSI_DELETE_INSTANCE)), None],
+                Some(bump_guest_v4_epoch()),
+            ),
+            None => ([None, None], None),
         },
     }
 }
@@ -253,16 +266,19 @@ fn emit_ipv4_unicast_events(luid: u64, events: [Option<([u8; 4], u32)>; 2]) {
 
 pub(super) fn create_guest_unicast_v4(luid: u64, ip: HostIpv4) -> u32 {
     let addr = ip.addr;
-    let status = {
+    let (status, epoch) = {
         let mut settings = SETTINGS.lock().unwrap();
         let key = (luid, addr);
         if settings.unicast_v4.contains_key(&key) {
-            ERROR_OBJECT_ALREADY_EXISTS
+            (ERROR_OBJECT_ALREADY_EXISTS, None)
         } else {
-            settings.unicast_v4.insert(key, ip);
-            ERROR_SUCCESS
+            settings.unicast_v4.insert(key, ip.clone());
+            (ERROR_SUCCESS, Some(bump_guest_v4_epoch()))
         }
     };
+    if let Some(epoch) = epoch {
+        super::proxy655::reconcile_guest_ipv4_added(luid, &ip, epoch);
+    }
     if status == ERROR_SUCCESS && !notifications_suppressed() {
         change137::notify_ipv4_unicast(luid, addr, change137::NSI_ADD_INSTANCE);
     }
@@ -271,30 +287,35 @@ pub(super) fn create_guest_unicast_v4(luid: u64, ip: HostIpv4) -> u32 {
 
 pub(super) fn update_guest_unicast_v4(luid: u64, ip: HostIpv4) {
     let addr = ip.addr;
-    let updated = {
+    let epoch = {
         let mut settings = SETTINGS.lock().unwrap();
         if let Some(existing) = settings.unicast_v4.get_mut(&(luid, addr)) {
-            *existing = ip;
-            true
+            *existing = ip.clone();
+            Some(bump_guest_v4_epoch())
         } else {
-            false
+            None
         }
     };
-    if updated && !notifications_suppressed() {
-        change137::notify_ipv4_unicast(luid, addr, change137::NSI_PARAMETER_NOTIFICATION);
+    if let Some(epoch) = epoch {
+        super::proxy655::reconcile_guest_ipv4_added(luid, &ip, epoch);
+        if !notifications_suppressed() {
+            change137::notify_ipv4_unicast(luid, addr, change137::NSI_PARAMETER_NOTIFICATION);
+        }
     }
 }
 
 pub(super) fn delete_guest_unicast_v4(luid: u64, addr: [u8; 4]) -> u32 {
     let removed = {
-        SETTINGS
-            .lock()
-            .unwrap()
-            .unicast_v4
-            .remove(&(luid, addr))
-            .is_some()
+        let mut settings = SETTINGS.lock().unwrap();
+        if settings.unicast_v4.remove(&(luid, addr)).is_some() {
+            bump_guest_v4_epoch();
+            true
+        } else {
+            false
+        }
     };
     if removed {
+        super::proxy655::reconcile_after_guest_ipv4_remove(luid);
         if !notifications_suppressed() {
             change137::notify_ipv4_unicast(luid, addr, change137::NSI_DELETE_INSTANCE);
         }
@@ -413,13 +434,14 @@ pub unsafe extern "win64" fn AddIPAddress(
         prefix_len,
     };
     let luid = iface.luid();
-    let id = {
+    let (id, epoch) = {
         let mut settings = SETTINGS.lock().unwrap();
-        match settings.add(luid, ip) {
-            Ok(id) => id,
+        match settings.add(luid, ip.clone()) {
+            Ok(id) => (id, bump_guest_v4_epoch()),
             Err(code) => return code,
         }
     };
+    super::proxy655::reconcile_guest_ipv4_added(luid, &ip, epoch);
     context.write_unaligned(id);
     instance.write_unaligned(0); // reserved on modern Windows
     if !notifications_suppressed() {
@@ -435,10 +457,18 @@ pub extern "win64" fn DeleteIPAddress(context: u32) -> u32 {
     if !can_write() {
         return err::ERROR_ACCESS_DENIED;
     }
-    let removed = { SETTINGS.lock().unwrap().addresses.remove(&context) };
+    let removed = {
+        let mut settings = SETTINGS.lock().unwrap();
+        let removed = settings.addresses.remove(&context);
+        if removed.is_some() {
+            bump_guest_v4_epoch();
+        }
+        removed
+    };
     let Some((luid, ip)) = removed else {
         return ERROR_INVALID_PARAMETER;
     };
+    super::proxy655::reconcile_after_guest_ipv4_remove(luid);
     if !notifications_suppressed() {
         change137::notify_ipv4_unicast(luid, ip.addr, change137::NSI_DELETE_INSTANCE);
     }
@@ -608,7 +638,10 @@ pub unsafe extern "win64" fn SetAdapterIpAddress(
             metric: 0,
         });
         let _nested = NestedProducerGuard::enter();
-        let u = set_adapter_static_ipv4_raw(luid, Some(ip));
+        let (u, epoch) = set_adapter_static_ipv4_raw(luid, Some(ip.clone()));
+        if let Some(epoch) = epoch {
+            super::proxy655::reconcile_guest_ipv4_added(luid, &ip, epoch);
+        }
         let r = tables::set_adapter_gateway_route_raw(luid, gw_route);
         (u, r)
     } else {
@@ -616,7 +649,10 @@ pub unsafe extern "win64" fn SetAdapterIpAddress(
             return err::ERROR_ACCESS_DENIED;
         }
         let _nested = NestedProducerGuard::enter();
-        let u = set_adapter_static_ipv4_raw(luid, None);
+        let (u, epoch) = set_adapter_static_ipv4_raw(luid, None);
+        if epoch.is_some() {
+            super::proxy655::reconcile_after_guest_ipv4_remove(luid);
+        }
         let r = tables::set_adapter_gateway_route_raw(luid, None);
         (u, r)
     };
@@ -688,26 +724,33 @@ pub unsafe extern "win64" fn UnenableRouter(overlapped: *mut u8, count: *mut u32
     err::ERROR_NOT_SUPPORTED
 }
 
-fn proxy_arp(address: u32, mask: u32, index: u32) -> u32 {
-    if mask_length(mask).is_err() || address == 0 || address.to_ne_bytes()[0] >= 224 {
-        return ERROR_INVALID_PARAMETER;
+fn validate_proxy_arp_input(address: u32, mask: u32) -> bool {
+    let first = address.to_ne_bytes()[0];
+    if first == 127 || address == 0 || first >= 224 || (address & mask) != address {
+        return false;
     }
-    if let Err(code) = interface(index) {
-        return code;
-    }
-    if !can_write() {
-        return err::ERROR_ACCESS_DENIED;
-    }
-    log::warn!("Proxy ARP requires a link-layer provider unavailable to this guest");
-    err::ERROR_NOT_SUPPORTED
+    let class_mask = if first < 128 {
+        u32::from_ne_bytes([255, 0, 0, 0])
+    } else if first < 192 {
+        u32::from_ne_bytes([255, 255, 0, 0])
+    } else {
+        u32::from_ne_bytes([255, 255, 255, 0])
+    };
+    address != (address | !class_mask)
 }
 
 pub extern "win64" fn CreateProxyArpEntry(address: u32, mask: u32, index: u32) -> u32 {
-    proxy_arp(address, mask, index)
+    if !validate_proxy_arp_input(address, mask) {
+        return ERROR_INVALID_PARAMETER;
+    }
+    super::proxy655::SetProxyArpEntryToStack(address, mask, index, TRUE, FALSE)
 }
 
 pub extern "win64" fn DeleteProxyArpEntry(address: u32, mask: u32, index: u32) -> u32 {
-    proxy_arp(address, mask, index)
+    if !validate_proxy_arp_input(address, mask) {
+        return ERROR_INVALID_PARAMETER;
+    }
+    super::proxy655::SetProxyArpEntryToStack(address, mask, index, FALSE, FALSE)
 }
 
 #[cfg(test)]

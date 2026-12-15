@@ -24,6 +24,7 @@ mod edit;
 mod editing;
 mod labels;
 mod list;
+pub(crate) use list::list_rows_match;
 mod mdi;
 mod owner;
 mod paint;

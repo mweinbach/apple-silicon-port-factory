@@ -46,7 +46,7 @@
 //!   `NtGdiDdDDI{Cache,GetCached}HybridQueryValue`,
 //!   `NtGdiDdDDIOpenBundleObjectNtHandleFromName`) and hardware/DRM/DWM
 //!   syscalls (`SetStablePowerState`, `SetStereoEnabled`,
-//!   `SetSyncRefreshCountWaitTarget`, `GetScanLine`, `QueryClockCalibration`,
+//!   `SetSyncRefreshCountWaitTarget`, physical `GetScanLine`, `QueryClockCalibration`,
 //!   `ProtectedSession*`, overlays, MPO present, output duplication, Miracast,
 //!   DirectDisplay, DWM present channels) remain intentionally unimplemented.
 

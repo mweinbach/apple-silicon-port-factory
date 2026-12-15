@@ -6,14 +6,10 @@
 
 use super::schannel::{SEC_E_INSUFFICIENT_MEMORY, SEC_E_INVALID_TOKEN};
 use super::{SEC_E_INVALID_PARAMETER, SEC_E_OK, SEC_E_UNSUPPORTED_FUNCTION};
+use crate::heap::ResultOwner;
 use crate::kernel32::memory::{inaccessible, LocalAlloc, LocalFree};
-use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
-use std::sync::{LazyLock, Mutex};
-
-static IDENTITIES: LazyLock<Mutex<HashMap<usize, usize>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 const EX: u32 = 0x200;
 const EX2: u32 = 0x201;
@@ -72,11 +68,10 @@ impl Local {
     }
 
     fn into_identity(self) -> Result<*mut c_void, i32> {
-        let mut owned = crate::thread::defer_lock(&IDENTITIES);
-        owned
-            .try_reserve(1)
-            .map_err(|_| SEC_E_INSUFFICIENT_MEMORY)?;
-        owned.insert(self.0 as usize, self.1);
+        if crate::shadow::heap_on() {
+            return Err(SEC_E_UNSUPPORTED_FUNCTION);
+        }
+        ResultOwner::SspiIdentity.register_with_wipe(self.0 as usize, self.1);
         Ok(self.take())
     }
 
@@ -454,18 +449,7 @@ pub unsafe extern "win64" fn SspiZeroAuthIdentity(id: *mut c_void) {
 }
 
 pub unsafe extern "win64" fn SspiFreeAuthIdentity(id: *mut c_void) {
-    if id.is_null() {
-        return;
-    }
-    // Every opaque identity we issue is a single LocalAlloc block.
-    // Do not follow guest-edited interior pointers while freeing it.
-    let size = crate::thread::defer_lock(&IDENTITIES).remove(&(id as usize));
-    if let Some(size) = size {
-        if crate::heap::size(id) == Some(size) && inaccessible(id as usize, size, true).is_none() {
-            clear(id.cast(), size);
-            LocalFree(id);
-        }
-    }
+    crate::kernel32::memory::free_local_result(id, ResultOwner::SspiIdentity);
 }
 
 pub unsafe extern "win64" fn SspiCopyAuthIdentity(id: *const c_void, out: *mut *mut c_void) -> i32 {

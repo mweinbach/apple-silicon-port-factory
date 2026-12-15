@@ -43,7 +43,7 @@
 //!   1. Returns `FALSE` immediately without touching `lpData` if
 //!      `fieldOffset == 0` or `cchData < 2`.
 //!   2. Verifies `pLocaleHash` by pointer identity against the current
-//!      user-default locale token (`kernel32::string::internal::NlsValidateLocale`),
+//!      user-default token (`NlsValidateLocale` or a live named node),
 //!      matching `NlsIsUserDefaultLocale`.
 //!   3. Resolves corroborated `NLS_USER_INFO` string offsets (`0x0ac..=0x4bc`
 //!      under `HKCU\Control Panel\International` and `0x4da` `Currencies` under
@@ -80,7 +80,7 @@ use std::ffi::c_void;
 use std::ptr::null_mut;
 
 use crate::advapi32::{RegCloseKey, RegOpenKeyExW, RegQueryValueExW};
-use crate::kernel32::{guest, string};
+use crate::kernel32::guest;
 use crate::strings::to_wide_z;
 use crate::teb;
 use crate::types::{err, BOOL, FALSE, HANDLE, LPWSTR, TRUE};
@@ -89,7 +89,6 @@ const HKCU: HANDLE = 0x8000_0001usize as HANDLE;
 const KEY_READ: u32 = 0x0002_0019;
 const REG_SZ: u32 = 1;
 
-const LOCALE_USER_DEFAULT: u32 = 0x0400;
 const SENTINEL_UNSET: u16 = 0xFFFF;
 const SENTINEL_BYTES: [u8; 2] = SENTINEL_UNSET.to_le_bytes();
 const MAX_CCH_DATA: usize = 0x7FFF_FFFF;
@@ -185,12 +184,7 @@ impl Drop for LastErrorGuard {
 }
 
 unsafe fn is_user_default_locale_hash(locale_hash: *const c_void) -> bool {
-    if locale_hash.is_null() {
-        return false;
-    }
-    let mut user_lcid = LOCALE_USER_DEFAULT;
-    let user_token = string::internal::NlsValidateLocale(&mut user_lcid, 0);
-    !user_token.is_null() && locale_hash == user_token.cast()
+    super::NlsIsUserDefaultLocale(locale_hash) != FALSE
 }
 
 /// Read a raw `REG_SZ` value from guest-local `HKCU\<subkey>\<value_name>`,
@@ -390,7 +384,7 @@ mod tests {
         VirtualAlloc, VirtualFree, VirtualProtect, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE,
         PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
     };
-    use crate::kernel32::string::{GetUserDefaultLCID, InvalidateNLSCache, SetLocaleInfoW};
+    use crate::kernel32::string::{self, GetUserDefaultLCID, InvalidateNLSCache, SetLocaleInfoW, LOCALE_USER_DEFAULT};
 
     const KEY_ALL_ACCESS: u32 = 0x000F_003F;
     const REG_DWORD: u32 = 4;

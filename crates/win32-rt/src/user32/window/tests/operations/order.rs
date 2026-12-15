@@ -43,7 +43,8 @@ fn popup_visibility_differs_from_last_activation_across_owned_chains() {
         assert_eq!(misc::GetLastActivePopup(first), nested);
         assert_eq!(misc::GetLastActivePopup(root), nested);
         assert_eq!(GetWindow(first, GW_ENABLEDPOPUP), nested);
-        assert_eq!(GetWindow(root, GW_ENABLEDPOPUP), second);
+        // Win11 DWP_GetEnabledPopup follows the full owner chain in Z order.
+        assert_eq!(GetWindow(root, GW_ENABLEDPOPUP), nested);
         input::SetActiveWindow(second);
         assert_eq!(misc::GetLastActivePopup(root), second);
         assert_eq!(misc::GetLastActivePopup(first), nested);

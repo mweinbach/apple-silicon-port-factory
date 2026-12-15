@@ -301,8 +301,8 @@ pub unsafe extern "win64" fn NtUserMinMaximize(
 /// Sets the Z-order window band for a top-level window and updates its Z-order
 /// relative to `insert_after`.
 ///
-/// Partial: unprivileged guest applications may only target `ZBID_DESKTOP` (1);
-/// shell/IAM bands (`2..=18`) return `ERROR_ACCESS_DENIED`.
+/// Switching bands requires IAM even when the process can create a
+/// topmost UIAccess window (win32kfull 26100.863, RVAs f974c and f9785).
 pub unsafe extern "win64" fn NtUserSetWindowBand(
     hwnd: HWND,
     insert_after: HWND,
@@ -315,31 +315,74 @@ pub unsafe extern "win64" fn NtUserSetWindowBand(
     let Some(w) = window::get(h) else {
         return fail_bool(e::INVALID_WINDOW_HANDLE);
     };
-    let is_child = (w.data().style & crate::user32::ws::CHILD) != 0;
-    if is_child {
-        return fail_bool(err::ERROR_ACCESS_DENIED);
-    }
+    let current = {
+        let d = w.data();
+        if d.style & crate::user32::ws::CHILD != 0 || d.message_only || d.destroying {
+            return fail_bool(err::ERROR_ACCESS_DENIED);
+        }
+        d.window_band
+    };
+    let tid = crate::teb::thread_id();
+    let desktop = if current != ZBID_DESKTOP || band == window::ZBID_UIACCESS {
+        let Some(access) = super::super::iam284::iam_access(tid) else {
+            return fail_bool(err::ERROR_ACCESS_DENIED);
+        };
+        Some(access.desktop_gen())
+    } else {
+        None
+    };
     if band == 0 || band > ZBID_MAX {
         return fail_bool(err::ERROR_INVALID_PARAMETER);
     }
-    if band != ZBID_DESKTOP {
+    if band != ZBID_DESKTOP && (band != window::ZBID_UIACCESS
+        || !window::UIACCESS_ZORDER.load(std::sync::atomic::Ordering::Acquire))
+    {
         return fail_bool(err::ERROR_ACCESS_DENIED);
     }
-    let after = insert_after as usize;
-    if !is_zorder_sentinel(after) && !window::exists(after) {
-        return fail_bool(e::INVALID_WINDOW_HANDLE);
-    }
-    w.data().window_band = band;
+    let after = if is_zorder_sentinel(insert_after as usize) {
+        None
+    } else {
+        let Some(other) = window::get(insert_after as usize) else {
+            return fail_bool(e::INVALID_WINDOW_HANDLE);
+        };
+        Some(other)
+    };
     if !insert_after.is_null() {
-        let _ = window::SetWindowPos(
-            hwnd,
-            insert_after,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-        );
+        // A foreign queue only acknowledges enqueue, not successful placement.
+        if current != band && w.tid != tid {
+            return fail_bool(err::ERROR_ACCESS_DENIED);
+        }
+        // WM_WINDOWPOSCHANGING may revoke IAM, destroy either window, or
+        // change the band itself. Never expose a speculative band to it.
+        if window::SetWindowPos(hwnd, insert_after, 0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) == FALSE {
+            return FALSE;
+        }
+    }
+    let changed = window::with_position_targets(&w, after.as_ref(), |live| {
+        let mut d = live.data();
+        if d.window_band != current || d.destroying || d.message_only
+            || d.style & crate::user32::ws::CHILD != 0
+        {
+            return false;
+        }
+        // Serialize publication with both window destruction and IAM revocation.
+        let _grant = if let Some(generation) = desktop {
+            let Some(access) = super::super::iam284::iam_access(tid) else {
+                return false;
+            };
+            if access.desktop_gen() != generation {
+                return false;
+            }
+            Some(access)
+        } else {
+            None
+        };
+        d.window_band = band;
+        true
+    });
+    if changed != Some(true) {
+        return fail_bool(err::ERROR_ACCESS_DENIED);
     }
     TRUE
 }

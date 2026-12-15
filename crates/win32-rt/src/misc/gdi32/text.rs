@@ -780,7 +780,7 @@ pub unsafe extern "win64" fn ExtTextOutW(
     {
         return bad_parameter();
     }
-    let (dc, bm, font, recorder) = {
+    let (dc, bm, epoch, font, recorder) = {
         let m = objs().lock().unwrap();
         let Some(Obj::Dc(dc)) = m.get(&hdc) else {
             crate::teb::set_last_error(ERROR_INVALID_HANDLE);
@@ -800,7 +800,8 @@ pub unsafe extern "win64" fn ExtTextOutW(
             }
             _ => None,
         };
-        (dc.state.clone(), bm, resolve_font(&m, dc.font), dc.meta.clone())
+        let epoch = bm.as_ref().map_or(0, dx_bitmap::epoch);
+        (dc.state.clone(), bm, epoch, resolve_font(&m, dc.font), dc.meta.clone())
     };
     if recorder.is_some() && options & ETO_PDY != 0 && dx.is_null() {
         return bad_parameter();
@@ -820,6 +821,7 @@ pub unsafe extern "win64" fn ExtTextOutW(
         let r = intersect(clip, device_rect(&dc, requested));
         if options & ETO_OPAQUE != 0 {
             if let Some(bm) = bm.as_ref() {
+                let Ok(_guard) = dx_bitmap::text_guard(hdc, bm, epoch) else { return FALSE };
                 background(&dc, bm, r);
             }
         }
@@ -997,6 +999,7 @@ pub unsafe extern "win64" fn ExtTextOutW(
         change_dc_attr(hdc, (), |d| d.current_pos = p);
     }
     let Some(bm) = bm else { return TRUE };
+    let Ok(_guard) = dx_bitmap::text_guard(hdc, &bm, epoch) else { return FALSE };
     if clip.left >= clip.right || clip.top >= clip.bottom {
         return TRUE;
     }

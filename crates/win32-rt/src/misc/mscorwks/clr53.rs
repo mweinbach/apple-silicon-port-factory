@@ -742,6 +742,15 @@ fn find_attr<'a>(attrs: &'a [(String, String)], local: &str) -> Option<&'a str> 
         .map(|(_, v)| v.as_str())
 }
 
+/// Keep original identity attributes for component-store comparisons.
+/// Display text used for activation paths folds Language into Culture.
+pub(super) fn store_manifest(bytes: &[u8]) -> Result<(BTreeMap<String, String>, Vec<String>), HRESULT> {
+    let text = decode_text_bytes(bytes)?;
+    let manifest = parse_manifest_xml(&text, None).map_err(|e| e.hr)?;
+    let identity = manifest.identity.ok_or(E_SXS_MANIFEST_PARSE_ERROR)?;
+    Ok((identity.attrs, manifest.files.into_iter().map(|file| file.name).collect()))
+}
+
 fn parse_manifest_xml(text: &str, local_path: Option<String>) -> Result<ParsedManifest, XmlParseErr> {
     let bytes = text.as_bytes();
     let mut i = 0usize;
@@ -1171,38 +1180,11 @@ unsafe fn invoke_parse_error_cb(
     Ok(())
 }
 
-// Create a real isolation.rs IDefinitionIdentity / IReferenceIdentity via GetIdentityAuthority.
 unsafe fn build_isolation_identity(
     id: &ParsedIdentity,
     is_definition: bool,
 ) -> Result<OwnedCom, HRESULT> {
-    let text = id.display_text().ok_or(E_INVALIDARG)?;
-    let mut auth_raw: *mut c_void = null_mut();
-    let hr = super::GetIdentityAuthority(&mut auth_raw);
-    if hr < 0 || auth_raw.is_null() {
-        return Err(if hr < 0 { hr } else { E_FAIL });
-    }
-    let auth = OwnedCom(auth_raw);
-    // IIdentityAuthority slot 3 = TextToDefinition, slot 4 = TextToReference.
-    let slot = if is_definition { 3 } else { 4 };
-    let fn_ptr = method(auth.as_ptr(), slot)?;
-    let wide = to_wide_z(&text);
-    let mut out_raw: *mut c_void = null_mut();
-    let hr2 = crate::call_guest8(
-        fn_ptr,
-        auth.as_ptr() as u64,
-        0,
-        wide.as_ptr() as u64,
-        &mut out_raw as *mut *mut c_void as u64,
-        0,
-        0,
-        0,
-        0,
-    ) as HRESULT;
-    if hr2 < 0 || out_raw.is_null() {
-        return Err(if hr2 < 0 { hr2 } else { E_FAIL });
-    }
-    Ok(OwnedCom(out_raw))
+    crate::misc::mscoree::isolation::create_manifest_identity(&id.attrs, is_definition).map(OwnedCom)
 }
 
 // Read attributes from any guest/native IDefinitionIdentity or IReferenceIdentity via COM slot 3.

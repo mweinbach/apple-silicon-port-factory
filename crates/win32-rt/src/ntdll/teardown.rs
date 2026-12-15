@@ -208,6 +208,9 @@ pub unsafe extern "win64" fn NtTerminateThread(handle: HANDLE, status: NTSTATUS)
 
 pub unsafe extern "win64" fn NtTerminateProcess(handle: HANDLE, status: NTSTATUS) -> NTSTATUS {
     if !handle.is_null() && !process::is_self(handle) {
+        if let Some(result) = super::passive582::terminate(handle, status as u32) {
+            return result;
+        }
         if handles::get_as::<process::ChildProcessObj>(handle).is_some() {
             return STATUS_ACCESS_DENIED;
         }

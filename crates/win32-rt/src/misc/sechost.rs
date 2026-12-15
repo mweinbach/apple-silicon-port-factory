@@ -42,6 +42,18 @@ pub use self::audit_policy::{
 };
 
 mod retail50;
+mod account543;
+// @exports LsaLookupUserAccountType
+pub use account543::LsaLookupUserAccountType;
+mod parse514;
+// @exports CredParseUserNameWithType
+pub use parse514::CredParseUserNameWithType;
+mod convert515;
+// @exports CredpConvertTargetInfo CredpConvertCredential CredpConvertOneCredentialSize
+pub use convert515::{CredpConvertCredential, CredpConvertOneCredentialSize, CredpConvertTargetInfo};
+mod caps376;
+// @exports CapabilityCheck CapabilityCheckForSingleSessionSku
+pub use caps376::{CapabilityCheck, CapabilityCheckForSingleSessionSku};
 mod sc54;
 mod id71;
 mod svc110;

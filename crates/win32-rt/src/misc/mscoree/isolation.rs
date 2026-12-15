@@ -792,6 +792,25 @@ fn alloc_identity(data: IdentityData, is_definition: bool) -> *mut c_void {
     .cast()
 }
 
+/// Manifest attributes are already parsed. A display string would reparse
+/// punctuation in values and can lose the distinction between language and culture.
+pub(in crate::misc) fn create_manifest_identity(
+    attrs: &BTreeMap<String, String>,
+    is_definition: bool,
+) -> Result<*mut c_void, HRESULT> {
+    if attrs.get("name").is_none_or(String::is_empty) {
+        return Err(E_INVALIDARG);
+    }
+    let mut data = IdentityData::default();
+    for (name, value) in attrs {
+        if name.contains('\0') || value.contains('\0') {
+            return Err(E_INVALIDARG);
+        }
+        data.set(None, name, Some(value))?;
+    }
+    Ok(alloc_identity(data, is_definition))
+}
+
 pub(super) fn create_identity_from_display(
     display: &str,
     is_definition: bool,

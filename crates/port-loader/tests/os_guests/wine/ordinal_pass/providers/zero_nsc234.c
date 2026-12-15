@@ -5,9 +5,7 @@
 //  IMFRateControl + IMFMediaStream with big-endian audio/L16 to little-endian PCM
 //  conversion over strictly local byte streams).
 //
-// MFCreateNSCByteStreamPlugin ({b084785c-dde0-4d30-8ca8-05a373e185be}, mfnetsrc.dll
-// .nsc multicast station announcement handler) is intentionally left unresolved:
-// 0/267 mfnetsrc.dll builds on MSDL and no local NSC/multicast media source exists.
+// zero_nsc440 covers guest COM activation of the separate NSC handler.
 #undef _WIN32_WINNT
 #include "check.h"
 #include <objbase.h>

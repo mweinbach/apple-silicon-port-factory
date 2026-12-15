@@ -16,11 +16,15 @@ use std::ptr::null_mut;
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 
 mod contact;
-mod dwm132;
+pub(super) mod dwm132;
 pub use dwm132::DwmTetherTextContact;
 // @exports DwmTetherTextContact
 mod extra;
+pub(super) mod flick422;
+pub use flick422::DwmpRenderFlick;
+// @exports DwmpRenderFlick
 mod frame;
+pub(crate) use frame::{get_accent, set_accent};
 mod iconic;
 mod mode73;
 mod presentation;
@@ -28,7 +32,7 @@ mod record;
 mod retail;
 pub use retail::{DwmpAllocateSecurityDescriptor, DwmpDxgiIsThreadDesktopComposited, DwmpFreeSecurityDescriptor};
 // @exports DwmpAllocateSecurityDescriptor DwmpDxgiIsThreadDesktopComposited DwmpFreeSecurityDescriptor
-mod thumbnail;
+pub(super) mod thumbnail;
 
 pub use contact::DwmShowContact;
 // @exports DwmShowContact
@@ -59,6 +63,7 @@ pub(crate) fn forget_window(hwnd: usize) {
     extra::forget_window(hwnd);
     frame::forget_window(hwnd);
     thumbnail::forget_window(hwnd);
+    crate::misc::win32u::shared296::forget_window(hwnd);
     iconic::forget_window(hwnd);
 }
 
@@ -76,7 +81,8 @@ pub(crate) unsafe fn compose_client(w: &window::Window, dest: usize) -> bool {
     let _scheduling = presentation::Override::enter();
     let ok = frame::compose(w, dest) && thumbnail::compose(w, dest)
         && iconic::compose(w, dest) && contact::compose(w, dest)
-        && dwm132::compose(w, dest);
+        && dwm132::compose(w, dest)
+        && crate::misc::win32u::visual297::compose_window(w, dest);
     DRAWING.set(false);
     if ok {
         crate::teb::set_last_error(saved);
@@ -87,12 +93,20 @@ pub(crate) unsafe fn compose_client(w: &window::Window, dest: usize) -> bool {
 #[rustfmt::skip]
 pub static EXTRA_EXPORTS: &[crate::Export] = &[
     crate::Export { name: "#107", ptr: crate::Ptr(dwm132::DwmpGetGlobalState as *const ()) },
+    crate::Export { name: "#138", ptr: crate::Ptr(dwm132::DwmpBeginTransitionRequest as *const ()) },
+    crate::Export { name: "#139", ptr: crate::Ptr(dwm132::DwmpSetTransition as *const ()) },
+    crate::Export { name: "#140", ptr: crate::Ptr(dwm132::DwmpEndTransitionRequest as *const ()) },
+    crate::Export { name: "#141", ptr: crate::Ptr(dwm132::DwmpSetTransitionEx as *const ()) },
     crate::Export { name: "#142", ptr: crate::Ptr(dwm132::DwmpUpdateDesktopThumbnail as *const ()) },
+    crate::Export { name: "#145", ptr: crate::Ptr(dwm132::DwmpBeginTransitionRequestWithGuid as *const ()) },
+    crate::Export { name: "#148", ptr: crate::Ptr(dwm132::DwmpBeginTransitionRequestWithClock as *const ()) },
     crate::Export { name: "#150", ptr: crate::Ptr(dwm132::DwmpCreateAnimationClock as *const ()) },
     crate::Export { name: "#151", ptr: crate::Ptr(dwm132::DwmpBeginAnimationClock as *const ()) },
     crate::Export { name: "#152", ptr: crate::Ptr(dwm132::DwmpEndAnimationClock as *const ()) },
     crate::Export { name: "#153", ptr: crate::Ptr(dwm132::DwmpGetAnimationClockTime as *const ()) },
     crate::Export { name: "#154", ptr: crate::Ptr(dwm132::DwmpSetAnimationClockTime as *const ()) },
+    crate::Export { name: "#155", ptr: crate::Ptr(dwm132::DwmpGetAnimationClockToken as *const ()) },
+    crate::Export { name: "#159", ptr: crate::Ptr(frame::DwmpUpdateAccentBlurRect as *const ()) },
     crate::Export { name: "#106", ptr: crate::Ptr(retail::DwmpIsCompositionCapable as *const ()) },
     crate::Export { name: "#124", ptr: crate::Ptr(retail::DwmpRegisterThumbnail as *const ()) },
     crate::Export { name: "#132", ptr: crate::Ptr(retail::DwmpGetCompositionTimingInfoEx as *const ()) },
@@ -120,16 +134,25 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (128, "DwmpDxgiIsThreadDesktopComposited"),
     (131, "#131"),
     (132, "#132"),
+    (135, "DwmpRenderFlick"),
     (136, "DwmpAllocateSecurityDescriptor"),
     (137, "DwmpFreeSecurityDescriptor"),
+    (138, "#138"),
+    (139, "#139"),
+    (140, "#140"),
+    (141, "#141"),
     (142, "#142"),
+    (145, "#145"),
     (146, "#146"),
     (147, "#147"),
+    (148, "#148"),
     (150, "#150"),
     (151, "#151"),
     (152, "#152"),
     (153, "#153"),
     (154, "#154"),
+    (155, "#155"),
+    (159, "#159"),
     (156, "DwmTetherTextContact"),
     (160, "#160"),
     (162, "#162"),
@@ -215,7 +238,22 @@ fn setting(win: &window::Window, attr: u32) -> Option<u32> {
     values.values.get(&attr).copied()
 }
 
-fn composition_enabled() -> bool {
+/// Read the stored scalar attributes for a single window identity under
+/// one lock. A concurrent setter cannot split a composition info snapshot.
+pub(crate) fn composition_settings<const N: usize>(
+    win: &window::Window,
+    keys: [u32; N],
+) -> [u32; N] {
+    let rtl = (win.data().exstyle & WS_EX_LAYOUTRTL != 0) as u32;
+    let attrs = HWND_ATTRS.lock().unwrap_or_else(|e| e.into_inner());
+    let owner = attrs.get(&win.hwnd).filter(|a| std::ptr::eq(a.owner.as_ptr(), win));
+    keys.map(|key| {
+        owner.and_then(|a| a.values.get(&key)).copied()
+            .unwrap_or(if key == DWMWA_NONCLIENT_RTL_LAYOUT { rtl } else { 0 })
+    })
+}
+
+pub(crate) fn composition_enabled() -> bool {
     // Wine queries RtlGetVersion. These are the same guest version fields.
     (crate::teb::OS_MAJOR, crate::teb::OS_MINOR) >= (6, 3)
 }
@@ -388,7 +426,7 @@ fn set_attribute(win: &Arc<window::Window>, attr: u32, value: u32, explicit_dark
     S_OK
 }
 
-fn cloaked(win: &window::Window) -> u32 {
+pub(crate) fn cloaked(win: &window::Window) -> u32 {
     const DWM_CLOAKED_INHERITED: u32 = 4;
     if setting(win, DWMWA_CLOAK).is_some_and(|v| v != 0) {
         return DWM_CLOAKED_APP;

@@ -81,6 +81,12 @@ pub(super) fn lookup_private_block(user_addr: usize) -> Option<(u32, BlockMeta)>
         .copied()
 }
 
+pub(super) fn containing_private_block(addr: usize) -> Option<(usize, u32, BlockMeta)> {
+    let blocks = crate::thread::defer_lock(private_blocks());
+    let (&base, &(id, meta)) = blocks.range(..=addr).next_back()?;
+    (addr - base < meta.slot_len.checked_sub(super::HDR)?).then_some((base, id, meta))
+}
+
 fn ranges_overlap(map: &BTreeMap<usize, usize>, start: usize, end: usize) -> bool {
     if let Some((&_prev_start, &prev_end)) = map.range(..=start).next_back() {
         if prev_end > start {
@@ -145,6 +151,18 @@ pub(super) struct HeapSegment {
 }
 
 impl HeapSegment {
+    pub(super) unsafe fn new_code_block(id: u64, len: usize) -> Result<Self, NTSTATUS> {
+        let reservation = memory::allocate_code_heap_block(len).map_err(|_| STATUS_NO_MEMORY)?;
+        let committed = reservation.size();
+        Ok(Self {
+            id,
+            backing: SegmentBacking::Owned { reservation, committed },
+            free_by_offset: BTreeMap::from([(0, committed)]),
+            live_count: 0,
+            protected_by_us: false,
+        })
+    }
+
     pub(super) unsafe fn new_owned(
         id: u64,
         reserve_hint: usize,
@@ -456,13 +474,14 @@ pub(super) fn choose_owned_reserve(
     Some(base_scale.max(min_reserve))
 }
 
-/// Check if an emptied non-primary owned overflow segment should be dropped.
+/// Code blocks always retire their VM generation, even for the last block.
 pub(super) fn take_releasable_overflow(
     segments: &mut Vec<HeapSegment>,
     seg_id: u64,
+    code_heap: bool,
 ) -> Option<memory::GuestReservation> {
     let owned_count = segments.iter().filter(|s| !s.is_user()).count();
-    if owned_count <= 1 {
+    if !code_heap && owned_count <= 1 {
         return None;
     }
     let pos = segments.iter().position(|s| {
@@ -470,7 +489,7 @@ pub(super) fn take_releasable_overflow(
             && !s.is_user()
             && s.live_count == 0
             && !s.protected_by_us
-            && s.reserved_size() > LARGE_OVERFLOW_RELEASE_THRESHOLD
+            && (code_heap || s.reserved_size() > LARGE_OVERFLOW_RELEASE_THRESHOLD)
     })?;
     let removed = segments.remove(pos);
     match removed.backing {

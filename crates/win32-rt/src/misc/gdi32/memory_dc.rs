@@ -82,7 +82,8 @@ pub unsafe extern "win64" fn D3DKMTCreateDCFromMemory(desc: *mut u8) -> i32 {
         palette::default_table(bpp)
     };
     let mut objects = objs().lock().unwrap();
-    if !matches!(objects.get(&device), Some(Obj::Dc(_))) {
+    if !matches!(objects.get(&device), Some(Obj::Dc(_)))
+        || super::dx_bitmap::overlaps_active(&objects, memory, size as usize) {
         return INVALID_PARAMETER;
     }
     let hdc = NEXT.fetch_add(4, Ordering::Relaxed);

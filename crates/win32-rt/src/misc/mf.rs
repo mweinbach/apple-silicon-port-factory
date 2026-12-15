@@ -18,6 +18,9 @@ mod asf207;
 pub use asf207::MFCreateASFByteStreamPlugin;
 // @exports MFCreateASFByteStreamPlugin
 mod nsc234;
+mod processor347;
+pub use processor347::MFCreateMediaProcessor;
+// @exports MFCreateMediaProcessor
 pub use nsc234::MFCreateLPCMByteStreamPlugin;
 // @exports MFCreateLPCMByteStreamPlugin
 mod asf_activation;
@@ -42,15 +45,35 @@ pub use audio150::MFCreateSAMIByteStreamPlugin;
 pub use plugin124::{MFCreateFileBlockMap, MFCreateFileSchemePlugin};
 // @exports MFCreateFileBlockMap MFCreateFileSchemePlugin
 mod pmp;
+mod pmp530;
+pub use pmp530::MFCreatePMPHost;
+// @exports MFCreatePMPHost
 mod proxy;
 mod quality;
 mod remote_desktop;
 mod sample_copier;
 mod sample_grabber;
 mod sequencer;
+mod seq523;
+pub(super) use seq523::retire_streams;
+pub use seq523::MFCreateSequencerSourceRemoteStream;
+// @exports MFCreateSequencerSourceRemoteStream
 mod session;
 mod mf182;
 mod url196;
+mod http269;
+mod nsc440;
+mod cache_async;
+mod cache440;
+pub use cache440::MFCreateByteCacheFile;
+// @exports MFCreateByteCacheFile
+mod playlist440;
+pub use playlist440::MFCreateCacheManager;
+// @exports MFCreateCacheManager
+pub use nsc440::MFCreateNSCByteStreamPlugin;
+// @exports MFCreateNSCByteStreamPlugin
+pub use http269::{MFCreateHttpSchemePlugin, MFCreateSecureHttpSchemePlugin};
+// @exports MFCreateHttpSchemePlugin MFCreateSecureHttpSchemePlugin
 pub use url196::MFCreateUrlmonSchemePlugin;
 // @exports MFCreateUrlmonSchemePlugin
 pub use mf182::MFGetMultipleServiceProviders;

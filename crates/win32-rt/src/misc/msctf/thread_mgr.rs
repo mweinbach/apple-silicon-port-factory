@@ -12,7 +12,7 @@ use super::context::{
 };
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
 #[repr(C)]
@@ -135,13 +135,44 @@ struct PreservedKeyEntry {
     desc: String,
 }
 
+struct ComRef(usize);
+
+impl ComRef {
+    fn raw(&self) -> usize {
+        self.0
+    }
+
+    fn as_ptr(&self) -> *mut c_void {
+        self.0 as *mut c_void
+    }
+}
+
+impl Drop for ComRef {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            unsafe { com_call_release(self.0 as *mut c_void) };
+        }
+    }
+}
+
+struct ThreadMgrRef(*mut ThreadMgrObj);
+
+impl Drop for ThreadMgrRef {
+    fn drop(&mut self) {
+        unsafe {
+            tm_release_common(self.0);
+        }
+    }
+}
+
 pub(super) struct ThreadMgrState {
     activation_count: u32,
+    activation_id: u64,
     active_flags: u32,
     client_id: TfClientId,
     keystroke_suspend_count: u32,
-    focus_doc_mgr: usize,
-    hwnd_focus: HashMap<usize, usize>,
+    focus_doc_mgr: Option<Arc<ComRef>>,
+    hwnd_focus: HashMap<usize, Arc<ComRef>>,
     /// Non-owning pointers to live `DocumentMgrObj`s created on this thread.
     pub(super) doc_mgrs: Vec<usize>,
     /// Registered `ITfUIElement*` objects keyed by element ID.
@@ -159,11 +190,11 @@ impl ThreadMgrState {
     /// A document may be shared. Prefer the focused association and never
     /// select a window arbitrarily from a hash table of several candidates.
     pub(super) fn associated_window(&self, document: usize, focus: usize) -> Option<usize> {
-        if self.hwnd_focus.get(&focus) == Some(&document) {
+        if self.hwnd_focus.get(&focus).map(|dm| dm.raw()) == Some(document) {
             return Some(focus);
         }
         let mut matches = self.hwnd_focus.iter()
-            .filter_map(|(&hwnd, &dm)| (dm == document).then_some(hwnd));
+            .filter_map(|(&hwnd, dm)| (dm.raw() == document).then_some(hwnd));
         let first = matches.next()?;
         matches.next().is_none().then_some(first)
     }
@@ -173,10 +204,11 @@ impl Default for ThreadMgrState {
     fn default() -> Self {
         Self {
             activation_count: 0,
+            activation_id: 0,
             active_flags: 0,
             client_id: 0,
             keystroke_suspend_count: 0,
-            focus_doc_mgr: 0,
+            focus_doc_mgr: None,
             hwnd_focus: HashMap::new(),
             doc_mgrs: Vec::new(),
             next_ui_elem_id: 1,
@@ -201,6 +233,7 @@ pub(super) struct ThreadMgrObj {
     vtbl_langbar: *const langbar::Vtbl,
     refs: AtomicU32,
     tid: u32,
+    id: u64,
     state: Arc<Mutex<ThreadMgrState>>,
     sinks: Arc<Mutex<SinkTable>>,
     compartments: Mutex<CompartmentMap>,
@@ -208,8 +241,11 @@ pub(super) struct ThreadMgrObj {
 }
 
 static NEXT_CLIENT_ID: AtomicU32 = AtomicU32::new(1);
+static NEXT_MGR_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_ACTIVATION_ID: AtomicU64 = AtomicU64::new(1);
 static THREAD_MGR_REGISTRY: LazyLock<Mutex<HashMap<u32, usize>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+static TSF_AWARENESS_LOCK: Mutex<()> = Mutex::new(());
 
 fn alloc_client_id() -> TfClientId {
     loop {
@@ -217,6 +253,43 @@ fn alloc_client_id() -> TfClientId {
         if id != 0 {
             return id;
         }
+    }
+}
+
+fn alloc_mgr_id() -> u64 {
+    loop {
+        let id = NEXT_MGR_ID.fetch_add(1, Ordering::Relaxed);
+        if id != 0 {
+            return id;
+        }
+    }
+}
+
+fn alloc_activation_id() -> u64 {
+    loop {
+        let id = NEXT_ACTIVATION_ID.fetch_add(1, Ordering::Relaxed);
+        if id != 0 {
+            return id;
+        }
+    }
+}
+
+fn sync_thread_tsf_awareness(tid: u32, add_if_active: bool) {
+    if tid == 0 {
+        return;
+    }
+    let _guard = TSF_AWARENESS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if is_thread_activated(tid) {
+        if add_if_active && crate::teb::current_tid() == tid {
+            crate::misc::win32u::tsf295::make_thread_tsf_event_aware(
+                crate::misc::win32u::tsf295::TSF_THREAD_MGR_ACTIVE_MASK,
+            );
+        }
+    } else {
+        crate::misc::win32u::tsf295::remove_thread_tsf_event_awareness_for(
+            tid,
+            crate::misc::win32u::tsf295::TSF_THREAD_MGR_ACTIVE_MASK,
+        );
     }
 }
 
@@ -287,29 +360,33 @@ pub(super) unsafe fn tm_release_common(base: *mut ThreadMgrObj) -> u32 {
     if prev > 1 {
         return prev - 1;
     }
+    let tid = obj.tid;
+    let mgr_id = obj.id;
     // Refcount hit 0; coordinate with THREAD_MGR_REGISTRY so concurrent
     // TF_GetThreadMgr / TF_CreateThreadMgr cannot race with destruction.
     {
-        let mut reg = THREAD_MGR_REGISTRY.lock().unwrap();
+        let mut reg = THREAD_MGR_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
         let cur = obj.refs.load(Ordering::Acquire);
         if cur != 0 {
             return cur;
         }
-        if reg.get(&obj.tid).copied() == Some(base as usize) {
-            reg.remove(&obj.tid);
+        if reg.get(&tid).copied() == Some(base as usize) {
+            reg.remove(&tid);
         }
     }
     let mut to_release: Vec<*mut c_void> = Vec::new();
-    {
-        let mut st = obj.state.lock().unwrap();
-        if st.focus_doc_mgr != 0 {
-            to_release.push(st.focus_doc_mgr as *mut c_void);
-            st.focus_doc_mgr = 0;
+    let mut com_refs: Vec<Arc<ComRef>> = Vec::new();
+    let old_act_id = {
+        let mut st = obj.state.lock().unwrap_or_else(|e| e.into_inner());
+        let act_id = if st.activation_count > 0 { st.activation_id } else { 0 };
+        st.activation_count = 0;
+        st.activation_id = 0;
+        st.active_flags = 0;
+        if let Some(dm) = st.focus_doc_mgr.take() {
+            com_refs.push(dm);
         }
         for (_, dm) in st.hwnd_focus.drain() {
-            if dm != 0 {
-                to_release.push(dm as *mut c_void);
-            }
+            com_refs.push(dm);
         }
         for (_, elem) in st.ui_elements.drain() {
             if elem != 0 {
@@ -326,9 +403,17 @@ pub(super) unsafe fn tm_release_common(base: *mut ThreadMgrObj) -> u32 {
                 to_release.push(s as *mut c_void);
             }
         }
-    }
-    to_release.extend(obj.sinks.lock().unwrap().drain_all());
+        act_id
+    };
+    to_release.extend(obj.sinks.lock().unwrap_or_else(|e| e.into_inner()).drain_all());
     drop(Box::from_raw(base));
+    if old_act_id != 0 {
+        sync_thread_tsf_awareness(tid, false);
+        super::idle439::teardown_marshal_wnd_for_activation(tid, mgr_id, old_act_id);
+    } else if tid != 0 && crate::teb::current_tid() == tid {
+        super::idle439::drain_retired_marshal_wnds_for_current_thread(tid);
+    }
+    drop(com_refs);
     release_all_ptrs(to_release);
     0
 }
@@ -409,50 +494,88 @@ impl_sub_iunknown!(
     tm_release_common
 );
 
+// Retains both `focus` and `prev` across guest `OnSetFocus` callbacks so
+// reentrant focus/association mutations cannot free either pointer mid-loop.
+unsafe fn notify_focus_sinks(
+    sinks_table: &Mutex<SinkTable>,
+    focus: Option<Arc<ComRef>>,
+    prev: Option<Arc<ComRef>>,
+) {
+    let focus_raw = focus.as_ref().map_or(0, |d| d.raw()) as u64;
+    let prev_raw = prev.as_ref().map_or(0, |d| d.raw()) as u64;
+    let sinks = snapshot_sinks_addref(sinks_table, &IID_ITFTHREADMGREVENTSINK);
+    for sink in sinks {
+        let _ = com_call_slot(sink, 5, focus_raw, prev_raw, 0); // OnSetFocus
+        com_call_release(sink);
+    }
+    drop(focus);
+    drop(prev);
+}
+
 // Core ThreadMgr method implementations shared by ITfThreadMgr / Ex / 2
 unsafe fn tm_activate_impl(base: *mut ThreadMgrObj, ptid: *mut TfClientId, flags: u32) -> HRESULT {
-    if ptid.is_null() {
+    if !crate::user32::guest::valid(ptid as usize, size_of::<TfClientId>(), true) {
         return E_INVALIDARG;
     }
     let obj = &*base;
-    let mut st = obj.state.lock().unwrap();
-    if st.activation_count == 0 {
-        st.active_flags = flags | TF_TMF_ACTIVATED;
-        if st.client_id == 0 {
-            st.client_id = alloc_client_id();
+    let mgr_tid = obj.tid;
+    let mgr_id = obj.id;
+    let (cid, act_id) = {
+        let mut st = obj.state.lock().unwrap_or_else(|e| e.into_inner());
+        let first = st.activation_count == 0;
+        if first {
+            st.active_flags = flags | TF_TMF_ACTIVATED;
+            st.activation_id = alloc_activation_id();
+            if st.client_id == 0 {
+                st.client_id = alloc_client_id();
+            }
+        } else {
+            st.active_flags |= flags | TF_TMF_ACTIVATED;
+            if st.activation_id == 0 {
+                st.activation_id = alloc_activation_id();
+            }
         }
-    } else {
-        st.active_flags |= flags | TF_TMF_ACTIVATED;
-    }
-    st.activation_count = st.activation_count.saturating_add(1);
-    let cid = st.client_id;
-    drop(st);
+        st.activation_count = st.activation_count.saturating_add(1);
+        (st.client_id, st.activation_id)
+    };
+    // Creating the marshal window can run guest hooks that release this
+    // manager or retire the caller's output allocation.
     std::ptr::write_unaligned(ptid, cid);
+    if mgr_tid == current_tid() {
+        sync_thread_tsf_awareness(mgr_tid, true);
+        super::idle439::ensure_marshal_wnd_for_current_thread(mgr_id, act_id);
+    }
     S_OK
 }
 
 unsafe fn tm_deactivate_impl(base: *mut ThreadMgrObj) -> HRESULT {
     let obj = &*base;
-    let old_focus = {
-        let mut st = obj.state.lock().unwrap();
+    let tid = obj.tid;
+    let mgr_id = obj.id;
+    let (deactivated_act_id, old_focus) = {
+        let mut st = obj.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.activation_count == 0 {
             return E_UNEXPECTED;
         }
         st.activation_count -= 1;
         if st.activation_count == 0 {
             st.active_flags = 0;
-            std::mem::replace(&mut st.focus_doc_mgr, 0) as *mut c_void
+            let prev_act = st.activation_id;
+            st.activation_id = 0;
+            (prev_act, st.focus_doc_mgr.take())
         } else {
-            std::ptr::null_mut()
+            (0, None)
         }
     };
-    if !old_focus.is_null() {
-        let sinks = snapshot_sinks_addref(&obj.sinks, &IID_ITFTHREADMGREVENTSINK);
-        for sink in sinks {
-            let _ = com_call_slot(sink, 5, 0, old_focus as u64, 0); // OnSetFocus(NULL, prev)
-            com_call_release(sink);
-        }
-        com_call_release(old_focus);
+    // Clone sinks before tearing down the marshal window: WM_DESTROY callbacks
+    // on the owning thread may release this manager.
+    let sinks = old_focus.as_ref().map(|_| Arc::clone(&obj.sinks));
+    if deactivated_act_id != 0 {
+        sync_thread_tsf_awareness(tid, false);
+        super::idle439::teardown_marshal_wnd_for_activation(tid, mgr_id, deactivated_act_id);
+    }
+    if let Some(sinks) = sinks {
+        notify_focus_sinks(&sinks, None, old_focus);
     }
     S_OK
 }
@@ -498,42 +621,43 @@ unsafe fn tm_get_focus_impl(base: *mut ThreadMgrObj, ppdim_focus: *mut *mut c_vo
     }
     write_null_out(ppdim_focus);
     let obj = &*base;
-    let focused = obj.state.lock().unwrap().focus_doc_mgr as *mut c_void;
-    if !focused.is_null() {
-        com_call_add_ref(focused);
-        std::ptr::write_unaligned(ppdim_focus, focused);
+    let focused = obj
+        .state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .focus_doc_mgr
+        .clone();
+    if let Some(dm) = focused {
+        let ptr = dm.as_ptr();
+        com_call_add_ref(ptr);
+        drop(dm);
+        std::ptr::write_unaligned(ppdim_focus, ptr);
     }
     S_OK
 }
 
 unsafe fn tm_set_focus_impl(base: *mut ThreadMgrObj, pdim_focus: *mut c_void) -> HRESULT {
+    tm_add_ref_common(base);
+    let _guard = ThreadMgrRef(base);
     let obj = &*base;
-    if !pdim_focus.is_null() {
+    let new_ref = if !pdim_focus.is_null() {
         com_call_add_ref(pdim_focus);
-    }
-    let (changed, prev) = {
-        let mut st = obj.state.lock().unwrap();
-        if st.focus_doc_mgr == pdim_focus as usize {
-            (false, std::ptr::null_mut())
-        } else {
-            let old = std::mem::replace(&mut st.focus_doc_mgr, pdim_focus as usize) as *mut c_void;
-            (true, old)
-        }
+        Some(Arc::new(ComRef(pdim_focus as usize)))
+    } else {
+        None
     };
-    if !changed {
-        if !pdim_focus.is_null() {
-            com_call_release(pdim_focus);
+    let prev = {
+        let mut st = obj.state.lock().unwrap_or_else(|e| e.into_inner());
+        let cur_raw = st.focus_doc_mgr.as_ref().map_or(0, |d| d.raw());
+        if cur_raw == pdim_focus as usize {
+            drop(st);
+            drop(new_ref);
+            return S_OK;
         }
-        return S_OK;
-    }
-    let sinks = snapshot_sinks_addref(&obj.sinks, &IID_ITFTHREADMGREVENTSINK);
-    for sink in sinks {
-        let _ = com_call_slot(sink, 5, pdim_focus as u64, prev as u64, 0); // OnSetFocus
-        com_call_release(sink);
-    }
-    if !prev.is_null() {
-        com_call_release(prev);
-    }
+        std::mem::replace(&mut st.focus_doc_mgr, new_ref.clone())
+    };
+    let sinks = Arc::clone(&obj.sinks);
+    notify_focus_sinks(&sinks, new_ref, prev);
     S_OK
 }
 
@@ -548,25 +672,43 @@ unsafe fn tm_associate_focus_impl(
         return E_INVALIDARG;
     }
     let obj = &*base;
-    if !pdim_new.is_null() {
+    let new_entry = if !pdim_new.is_null() {
         com_call_add_ref(pdim_new);
-    }
+        Some(Arc::new(ComRef(pdim_new as usize)))
+    } else {
+        None
+    };
     let prev = {
-        let mut st = obj.state.lock().unwrap();
-        if pdim_new.is_null() {
-            st.hwnd_focus.remove(&(hwnd as usize)).unwrap_or(0) as *mut c_void
-        } else {
-            st.hwnd_focus
-                .insert(hwnd as usize, pdim_new as usize)
-                .unwrap_or(0) as *mut c_void
+        let mut st = obj.state.lock().unwrap_or_else(|e| e.into_inner());
+        match new_entry.clone() {
+            Some(entry) => st.hwnd_focus.insert(hwnd as usize, entry),
+            None => st.hwnd_focus.remove(&(hwnd as usize)),
         }
     };
     // Ownership of `prev`'s reference transfers directly to `*ppdim_prev`.
-    std::ptr::write_unaligned(ppdim_prev, prev);
+    let prev_ptr = match prev {
+        Some(entry) => {
+            let ptr = entry.as_ptr();
+            match Arc::try_unwrap(entry) {
+                Ok(owned) => {
+                    std::mem::forget(owned);
+                    ptr
+                }
+                Err(shared) => {
+                    com_call_add_ref(ptr);
+                    drop(shared);
+                    ptr
+                }
+            }
+        }
+        None => std::ptr::null_mut(),
+    };
+    std::ptr::write_unaligned(ppdim_prev, prev_ptr);
     // Keep thread focus synchronized if this HWND currently holds Win32 keyboard focus.
     if crate::user32::input::GetFocus() == hwnd {
         let _ = tm_set_focus_impl(base, pdim_new);
     }
+    drop(new_entry);
     S_OK
 }
 
@@ -575,8 +717,8 @@ unsafe fn tm_is_thread_focus_impl(base: *mut ThreadMgrObj, pf_thread_focus: *mut
         return E_INVALIDARG;
     }
     let obj = &*base;
-    let st = obj.state.lock().unwrap();
-    let focused = st.activation_count > 0 || st.focus_doc_mgr != 0;
+    let st = obj.state.lock().unwrap_or_else(|e| e.into_inner());
+    let focused = st.activation_count > 0 || st.focus_doc_mgr.is_some();
     std::ptr::write_unaligned(pf_thread_focus, if focused { TRUE } else { FALSE });
     S_OK
 }
@@ -1331,31 +1473,29 @@ pub(crate) fn text_services_started() -> bool {
     }
 }
 
-pub(crate) unsafe fn activate_text_services() -> HRESULT {
-    let manager = get_or_create_thread_mgr();
-    let mut client_id: TfClientId = 0;
-    let hr = tm_activate_impl(manager, &mut client_id, 0);
-    tm_release_common(manager);
-    hr
+// THREAD_MGR_REGISTRY is a weak index. The IMM bridge owns one reference
+// and one activation, independently of callers using ITfThreadMgr directly.
+pub(crate) struct TimLease(*mut ThreadMgrObj);
+
+impl Drop for TimLease {
+    fn drop(&mut self) {
+        unsafe {
+            tm_deactivate_impl(self.0);
+            tm_release_common(self.0);
+        }
+    }
 }
 
-pub(crate) unsafe fn deactivate_text_services() -> HRESULT {
-    let Some(manager) = get_existing_thread_mgr() else {
-        return S_OK;
-    };
-    let active = (*manager)
-        .state
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .activation_count
-        != 0;
-    let hr = if active {
-        tm_deactivate_impl(manager)
+pub(crate) unsafe fn activate_text_services(flags: u32) -> Result<TimLease, HRESULT> {
+    let manager = get_or_create_thread_mgr();
+    let mut client_id: TfClientId = 0;
+    let hr = tm_activate_impl(manager, &mut client_id, flags);
+    if hr < 0 {
+        tm_release_common(manager);
+        Err(hr)
     } else {
-        S_OK
-    };
-    tm_release_common(manager);
-    hr
+        Ok(TimLease(manager))
+    }
 }
 
 pub(super) unsafe fn global_compartment_mgr(pp_comp_mgr: *mut *mut c_void) -> HRESULT {
@@ -1374,7 +1514,8 @@ pub(super) unsafe fn get_or_create_thread_mgr() -> *mut ThreadMgrObj {
     register_thread_mgr_vtables();
     let tid = current_tid();
     super::retail::ensure_current_thread_tls(tid);
-    let mut reg = THREAD_MGR_REGISTRY.lock().unwrap();
+    super::idle439::arm_thread_exit_guard(tid);
+    let mut reg = THREAD_MGR_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(&raw) = reg.get(&tid) {
         let ptr = raw as *mut ThreadMgrObj;
         let obj = &*ptr;
@@ -1397,6 +1538,7 @@ pub(super) unsafe fn get_or_create_thread_mgr() -> *mut ThreadMgrObj {
         vtbl_langbar: &langbar::VTABLE,
         refs: AtomicU32::new(1),
         tid,
+        id: alloc_mgr_id(),
         state: Arc::new(Mutex::new(ThreadMgrState::default())),
         sinks: Arc::new(Mutex::new(SinkTable::default())),
         compartments: Mutex::new(CompartmentMap::default()),
@@ -1406,24 +1548,110 @@ pub(super) unsafe fn get_or_create_thread_mgr() -> *mut ThreadMgrObj {
     ptr
 }
 
+fn is_thread_activated(tid: u32) -> bool {
+    let state = {
+        let reg = THREAD_MGR_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(&raw) = reg.get(&tid) else {
+            return false;
+        };
+        let obj = unsafe { &*(raw as *const ThreadMgrObj) };
+        if obj.refs.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        Arc::clone(&obj.state)
+    };
+    let state = state.lock().unwrap_or_else(|e| e.into_inner());
+    state.activation_count > 0
+}
+
+pub(super) fn is_activation_current(tid: u32, mgr_id: u64, activation_id: u64) -> bool {
+    if tid == 0 || mgr_id == 0 || activation_id == 0 {
+        return false;
+    }
+    let state = {
+        let reg = THREAD_MGR_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(&raw) = reg.get(&tid) else {
+            return false;
+        };
+        let obj = unsafe { &*(raw as *const ThreadMgrObj) };
+        if obj.id != mgr_id || obj.refs.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        Arc::clone(&obj.state)
+    };
+    let state = state.lock().unwrap_or_else(|e| e.into_inner());
+    state.activation_count > 0 && state.activation_id == activation_id
+}
+
+pub(super) fn retire_thread_mgr_on_exit(tid: u32) {
+    if tid == 0 {
+        return;
+    }
+    let removed = {
+        let mut reg = THREAD_MGR_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+        reg.remove(&tid).is_some()
+    };
+    if removed {
+        sync_thread_tsf_awareness(tid, false);
+    }
+}
+
 pub(super) fn active_flags(tid: u32) -> u32 {
     let state = {
-        let reg = THREAD_MGR_REGISTRY.lock().unwrap();
+        let reg = THREAD_MGR_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
         let Some(&raw) = reg.get(&tid) else { return 0 };
         // Final release removes the manager under this lock. Pin only the
         // private state, then drop the registry lock before reading it.
         let obj = unsafe { &*(raw as *const ThreadMgrObj) };
+        if obj.refs.load(Ordering::Acquire) == 0 {
+            return 0;
+        }
         Arc::clone(&obj.state)
     };
-    let flags = state.lock().unwrap().active_flags;
-    flags
+    let state = state.lock().unwrap_or_else(|e| e.into_inner());
+    state.active_flags
+}
+
+/// Applies a current-thread TSF focus WinEvent (`0x80000002` received,
+/// `0x80000003` lost) to this thread's activated `ThreadMgrObj`, if any.
+///
+/// Never creates a `ThreadMgrObj`, never synthesizes Win32 focus, and never
+/// mutates focus on a deactivated manager.
+pub(crate) unsafe fn apply_tsf_focus_event(hwnd: usize, focus_received: bool) {
+    let Some(base) = get_existing_thread_mgr() else {
+        return;
+    };
+    let _tm_guard = ThreadMgrRef(base);
+    let obj = &*base;
+    let (next, prev) = {
+        let mut st = obj.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.activation_count == 0 {
+            return;
+        }
+        let target = if focus_received && hwnd != 0 {
+            st.hwnd_focus.get(&hwnd).cloned()
+        } else {
+            None
+        };
+        let cur_raw = st.focus_doc_mgr.as_ref().map_or(0, |d| d.raw());
+        let target_raw = target.as_ref().map_or(0, |d| d.raw());
+        if cur_raw == target_raw {
+            drop(st);
+            drop(target);
+            return;
+        }
+        let prev = std::mem::replace(&mut st.focus_doc_mgr, target.clone());
+        (target, prev)
+    };
+    let sinks = Arc::clone(&obj.sinks);
+    notify_focus_sinks(&sinks, next, prev);
 }
 
 /// Returns an `AddRef`'d `ThreadMgrObj` for the calling Win32 thread if one
 /// already exists, or `None` if no thread manager is live on this thread.
 pub(super) unsafe fn get_existing_thread_mgr() -> Option<*mut ThreadMgrObj> {
     let tid = current_tid();
-    let reg = THREAD_MGR_REGISTRY.lock().unwrap();
+    let reg = THREAD_MGR_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
     let raw = reg.get(&tid).copied()?;
     let ptr = raw as *mut ThreadMgrObj;
     let obj = &*ptr;

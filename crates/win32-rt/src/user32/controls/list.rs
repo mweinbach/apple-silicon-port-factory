@@ -116,6 +116,16 @@ pub(super) fn accepts_directory(h: usize) -> bool {
     with_list(h, |l| l.has_strings()).unwrap_or(false)
 }
 
+/// Check the actual control contents without sending reentrant LB_GETTEXT
+/// messages or relying on a guest-reported text length.
+pub(crate) fn list_rows_match(h: usize, rows: &[String]) -> bool {
+    with_list(h, |list| {
+        list.has_strings()
+            && list.rows.len() == rows.len()
+            && list.rows.iter().zip(rows).all(|(r, s)| r.text.iter().copied().eq(s.encode_utf16()))
+    }).unwrap_or(false)
+}
+
 /// Combo hover tracking uses full row indices internally. LB_ITEMFROMPOINT
 /// truncates them to the low word of the public message result.
 pub(super) fn combo_hit(h: usize, lp: LPARAM, width: i32, height: i32) -> Option<i32> {

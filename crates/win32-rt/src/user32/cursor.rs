@@ -58,6 +58,11 @@ fn cursors() -> &'static Mutex<HashMap<usize, Cursor>> {
     C.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+pub(crate) fn without_cursor_shapes(action: impl FnOnce() -> bool) -> bool {
+    let Ok(shapes) = cursors().try_lock() else { return false };
+    shapes.is_empty() && action()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum SharedResKeyId {
     Int(u16),
@@ -448,6 +453,8 @@ mod stock;
 mod stock_cursor;
 pub(crate) mod rle;
 mod copy;
+mod dupl387;
+pub(crate) use dupl387::duplication_cursor;
 pub use image_file::{LoadCursorFromFileA, LoadCursorFromFileW};
 // @exports LoadCursorFromFileA LoadCursorFromFileW
 pub use crate::misc::gdi32::{DrawIcon, DrawIconEx};
@@ -2677,12 +2684,73 @@ pub(crate) fn hide_cursor_no_capture() -> usize {
     }
     NO_CAPTURE_HIDDEN.store(true, Ordering::Release);
     update_state();
+    crate::misc::win32u::glass297::on_cursor_state_changed();
     1
 }
 static RELATIVE: AtomicBool = AtomicBool::new(false);
 static POS_X: AtomicI32 = AtomicI32::new(0);
 static POS_Y: AtomicI32 = AtomicI32::new(0);
-static CLIP: Mutex<Option<RECT>> = Mutex::new(None);
+struct Clips {
+    app: Option<RECT>,
+    shell: Vec<RECT>,
+    rotation: u32,
+}
+
+static CLIP: Mutex<Clips> = Mutex::new(Clips { app: None, shell: Vec::new(), rotation: 1 });
+
+impl Clips {
+    // CMouseProcessor::GetMouseCoordinateRelative (26100.863, 1b5934).
+    // Rotate the relative delta only, before applying either clip.
+    fn relative(&self, p: POINT, dx: i32, dy: i32) -> POINT {
+        let (x, y) = match self.rotation {
+            2 => (p.x.saturating_sub(dy), p.y.saturating_add(dx)),
+            3 => (p.x.saturating_sub(dx), p.y.saturating_sub(dy)),
+            4 => (p.x.saturating_add(dy), p.y.saturating_sub(dx)),
+            _ => (p.x.saturating_add(dx), p.y.saturating_add(dy)),
+        };
+        POINT { x, y }
+    }
+
+    // win32kbase 26100.863 CCursorClip::BoundPoint (16270, 165bc):
+    // apply the app clip first, then the nearest shell region by Manhattan
+    // distance. A point already inside any region wins; ties keep input order.
+    fn bound(&self, p: POINT) -> POINT {
+        let p = clip_to_app(p, self.app);
+        let mut best = p;
+        let mut distance = u64::MAX;
+        for r in &self.shell {
+            if r.contains(p.x, p.y) {
+                return p;
+            }
+            let x = p.x.clamp(r.left, r.right - 1);
+            let y = p.y.clamp(r.top, r.bottom - 1);
+            let d = u64::from(x.abs_diff(p.x)) + u64::from(y.abs_diff(p.y));
+            if d < distance {
+                best = POINT { x, y };
+                distance = d;
+            }
+        }
+        best
+    }
+
+    fn move_to(&self, requested: POINT) -> (POINT, bool) {
+        let p = self.bound(requested);
+        let old_x = POS_X.swap(p.x, Ordering::Relaxed);
+        let old_y = POS_Y.swap(p.y, Ordering::Relaxed);
+        (p, old_x != p.x || old_y != p.y)
+    }
+}
+
+// Called under the guest window table lock. Never warp the host cursor or
+// dispatch messages while changing the shell's virtual cursor regions.
+pub(super) fn set_shell_clip(rotation: u32, regions: Vec<RECT>) {
+    let mut clip = CLIP.lock().unwrap();
+    clip.rotation = rotation;
+    clip.shell = regions;
+    if !clip.shell.is_empty() {
+        clip.move_to(cursor_pos());
+    }
+}
 
 pub fn relative_mode() -> bool {
     RELATIVE.load(Ordering::Acquire)
@@ -2702,9 +2770,7 @@ pub fn cursor_pos() -> POINT {
 
 /// Updated by the backend from native mouse events (not in relative mode).
 pub fn set_cached_pos(p: POINT) {
-    let p = clip_point(p);
-    POS_X.store(p.x, Ordering::Relaxed);
-    POS_Y.store(p.y, Ordering::Relaxed);
+    CLIP.lock().unwrap().move_to(p);
 }
 
 /// Advance the virtual cursor position by `(dx, dy)` Win32 pixels while in relative mode
@@ -2712,30 +2778,29 @@ pub fn set_cached_pos(p: POINT) {
 /// Clamps to the active `ClipCursor` rect, or to `fallback_bounds` (the target window's client
 /// rect) when no explicit clip rect is set.
 pub fn advance_virtual_pos(dx: i32, dy: i32, fallback_bounds: Option<RECT>) -> POINT {
-    let cur = cursor_pos();
-    let mut next = POINT {
-        x: cur.x.saturating_add(dx),
-        y: cur.y.saturating_add(dy),
-    };
-    if has_clip_rect() {
-        next = clip_point(next);
-    } else if let Some(r) = fallback_bounds {
-        if r.right > r.left && r.bottom > r.top {
-            next.x = next.x.clamp(r.left, r.right - 1);
-            next.y = next.y.clamp(r.top, r.bottom - 1);
-        }
+    let clip = CLIP.lock().unwrap();
+    let mut next = clip.relative(cursor_pos(), dx, dy);
+    if clip.app.is_none() {
+        next = clip_to_app(next, fallback_bounds.filter(|r| r.right > r.left && r.bottom > r.top));
     }
-    POS_X.store(next.x, Ordering::Relaxed);
-    POS_Y.store(next.y, Ordering::Relaxed);
-    next
+    clip.move_to(next).0
 }
 
 pub fn clip_rect() -> Option<RECT> {
-    *CLIP.lock().unwrap()
+    CLIP.lock().unwrap().app
 }
 
-fn clip_point(p: POINT) -> POINT {
-    match *CLIP.lock().unwrap() {
+pub(super) fn bound_guest_point(p: POINT) -> POINT {
+    CLIP.lock().unwrap().bound(p)
+}
+
+pub(super) fn relative_guest_point(p: POINT, dx: i32, dy: i32) -> POINT {
+    let clip = CLIP.lock().unwrap();
+    clip.bound(clip.relative(p, dx, dy))
+}
+
+fn clip_to_app(p: POINT, app: Option<RECT>) -> POINT {
+    match app {
         Some(r) if r.right >= r.left && r.bottom >= r.top => {
             let max_x = if r.right > r.left { r.right - 1 } else { r.left };
             let max_y = if r.bottom > r.top { r.bottom - 1 } else { r.top };
@@ -2762,9 +2827,7 @@ fn current_shape() -> Option<Shape> {
 }
 
 pub fn has_clip_rect() -> bool {
-    CLIP.lock()
-        .unwrap()
-        .is_some_and(|r| r.right >= r.left && r.bottom >= r.top)
+    clip_rect().is_some_and(|r| r.right >= r.left && r.bottom >= r.top)
 }
 
 /// Inputs to [`should_use_relative_mode`] (kept pure for deterministic unit testing).
@@ -2838,6 +2901,7 @@ pub fn set_cursor(h: usize) -> usize {
     if old != h {
         update_state();
     }
+    crate::misc::win32u::glass297::on_cursor_state_changed();
     old
 }
 
@@ -2897,6 +2961,7 @@ pub unsafe extern "win64" fn ShowCursor(show: BOOL) -> i32 {
     if n == 0 || n == -1 {
         update_state();
     }
+    crate::misc::win32u::glass297::on_cursor_state_changed();
     n
 }
 
@@ -2905,7 +2970,7 @@ pub unsafe extern "win64" fn GetCursorPos(p: *mut POINT) -> BOOL {
         set_error(e::INVALID_PARAMETER);
         return FALSE;
     }
-    *p = cursor_pos();
+    p.write_unaligned(cursor_pos());
     TRUE
 }
 
@@ -2914,13 +2979,14 @@ pub unsafe extern "win64" fn GetPhysicalCursorPos(p: *mut POINT) -> BOOL {
 }
 
 pub unsafe extern "win64" fn SetCursorPos(x: i32, y: i32) -> BOOL {
-    let p = clip_point(POINT { x, y });
-    let old_x = POS_X.swap(p.x, Ordering::Relaxed);
-    let old_y = POS_Y.swap(p.y, Ordering::Relaxed);
+    let (p, moved, warp) = {
+        let clip = CLIP.lock().unwrap();
+        let (p, moved) = clip.move_to(POINT { x, y });
+        (p, moved, clip.shell.is_empty())
+    };
     let time = tick_ms();
     super::input::record_mouse_move(p, time, 0);
-    let moved = old_x != p.x || old_y != p.y;
-    if !relative_mode()
+    if warp && !relative_mode()
         && moved
         && super::input::app_active()
         && !crate::macos::cursor_capture_disallowed()
@@ -3005,27 +3071,27 @@ pub unsafe extern "win64" fn ClipCursor(r: *const RECT) -> BOOL {
         Some(clamped)
     };
     let now_active = v.is_some();
-    let prev_active = {
+    let (prev_active, warp) = {
         let mut guard = CLIP.lock().unwrap();
-        let prev = guard.is_some();
-        *guard = v;
-        prev
+        let prev = guard.app.is_some();
+        guard.app = v;
+        let warp = v.and_then(|_| {
+            let (p, moved) = guard.move_to(cursor_pos());
+            (moved && guard.shell.is_empty()).then_some(p)
+        });
+        (prev, warp)
     };
     log::debug!("ClipCursor({v:?})");
     if prev_active != now_active {
         update_state();
     }
-    if v.is_some() && super::input::app_active() && !relative_mode() {
-        let p = cursor_pos();
-        let c = clip_point(p);
-        if c != p {
-            set_cached_pos(c);
-            if !crate::macos::cursor_capture_disallowed()
-                && !crate::macos::live_resizing()
-                && !crate::macos::mouse_on_nonclient()
-            {
-                crate::macos::cursor_warp(c);
-            }
+    if let Some(c) = warp {
+        if super::input::app_active() && !relative_mode()
+            && !crate::macos::cursor_capture_disallowed()
+            && !crate::macos::live_resizing()
+            && !crate::macos::mouse_on_nonclient()
+        {
+            crate::macos::cursor_warp(c);
         }
     }
     TRUE
@@ -3043,7 +3109,7 @@ pub fn clip_violation(screen: POINT) -> Option<POINT> {
     {
         return None;
     }
-    let c = clip_point(screen);
+    let c = clip_to_app(screen, clip_rect());
     (c != screen).then_some(c)
 }
 
@@ -3052,7 +3118,7 @@ pub unsafe extern "win64" fn GetClipCursor(r: *mut RECT) -> BOOL {
         set_error(e::NOACCESS);
         return FALSE;
     }
-    let rect = CLIP.lock().unwrap().unwrap_or_else(super::misc::virtual_screen);
+    let rect = clip_rect().unwrap_or_else(super::misc::virtual_screen);
     r.write_unaligned(rect);
     TRUE
 }
@@ -3065,19 +3131,29 @@ pub struct CURSORINFO {
     pub pos: POINT,
 }
 
+pub(crate) fn raw_cursor_state() -> (usize, bool) {
+    let cursor = CURRENT.load(Ordering::Acquire);
+    let visible = cursor != 0 && SHOW_COUNT.load(Ordering::Acquire) >= 0
+        && !NO_CAPTURE_HIDDEN.load(Ordering::Acquire);
+    (cursor, visible)
+}
+
 pub unsafe extern "win64" fn GetCursorInfo(ci: *mut CURSORINFO) -> BOOL {
     let size = std::mem::size_of::<CURSORINFO>();
     if !super::guest::valid(ci as usize, size, true) || ci.cast::<u32>().read_unaligned() != size as u32 {
         set_error(e::INVALID_PARAMETER);
         return FALSE;
     }
-    let cursor = GetCursor();
-    let visible = cursor != 0
-        && SHOW_COUNT.load(Ordering::Acquire) >= 0
-        && !NO_CAPTURE_HIDDEN.load(Ordering::Acquire);
+    let (raw, visible) = raw_cursor_state();
+    let cursor = crate::misc::win32u::glass297::effective_cursor_for(raw, visible);
+    stock_cursor::ensure(cursor);
     ci.write_unaligned(CURSORINFO {
         cb_size: size as u32,
-        flags: visible as u32,
+        flags: if crate::misc::win32u::suppress293::is_cursor_suppressed() {
+            2 // CURSOR_SUPPRESSED excludes CURSOR_SHOWING.
+        } else {
+            visible as u32
+        },
         cursor,
         pos: cursor_pos(),
     });
@@ -3166,189 +3242,294 @@ mod tests {
         }
     }
 
+    struct CursorModeGuard {
+        hwnd: HWND,
+        class_name: Vec<u16>,
+        prev_current: usize,
+        prev_no_cap: bool,
+        prev_show: i32,
+        prev_pos: POINT,
+        prev_clip: Option<RECT>,
+        prev_active: bool,
+        prev_win: usize,
+        prev_dxgi: bool,
+        prev_borderless: bool,
+        prev_in_client: bool,
+        prev_on_nc: bool,
+        prev_resizing: bool,
+        unregister_raw_mouse: bool,
+    }
+
+    impl CursorModeGuard {
+        fn new(class: &str, unregister_raw_mouse: bool) -> Self {
+            let mut guard = Self {
+                hwnd: std::ptr::null_mut(),
+                class_name: Vec::new(),
+                prev_current: CURRENT.load(Ordering::Acquire),
+                prev_no_cap: NO_CAPTURE_HIDDEN.load(Ordering::Acquire),
+                prev_show: SHOW_COUNT.load(Ordering::Acquire),
+                prev_pos: cursor_pos(),
+                prev_clip: CLIP.lock().unwrap_or_else(|e| e.into_inner()).app,
+                prev_active: super::super::input::app_active(),
+                prev_win: super::super::input::active_window(),
+                prev_dxgi: crate::macos::dxgi_fullscreen_active(),
+                prev_borderless: crate::macos::borderless_fullscreen_active(),
+                prev_in_client: crate::macos::mouse_in_client(),
+                prev_on_nc: crate::macos::mouse_on_nonclient(),
+                prev_resizing: crate::macos::live_resizing(),
+                unregister_raw_mouse,
+            };
+            let atom = super::super::class::register(super::super::class::ClassDesc {
+                name: class.to_owned(),
+                style: 0,
+                wndproc: super::super::WNDPROC_HANDLE_DEF_WINDOW_W,
+                cls_extra: 0,
+                wnd_extra: 0,
+                instance: 0,
+                icon: 0,
+                icon_sm: 0,
+                cursor: 0,
+                background: 0,
+                menu_name: 0,
+                unicode: true,
+            });
+            assert_ne!(atom, 0);
+            guard.class_name = crate::strings::to_wide_z(class);
+            guard.hwnd = unsafe {
+                super::super::window::CreateWindowExW(
+                    0,
+                    guard.class_name.as_ptr(),
+                    std::ptr::null(),
+                    super::super::ws::POPUP,
+                    0,
+                    0,
+                    1280,
+                    720,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            assert!(!guard.hwnd.is_null());
+            CURRENT.store(SYSTEM_BASE + 32512, Ordering::Release);
+            NO_CAPTURE_HIDDEN.store(false, Ordering::Release);
+            guard
+        }
+
+        fn hwnd(&self) -> usize {
+            self.hwnd as usize
+        }
+    }
+
+    impl Drop for CursorModeGuard {
+        fn drop(&mut self) {
+            unsafe {
+                if !self.hwnd.is_null() {
+                    let h = self.hwnd as usize;
+                    super::super::input::native_deactivated(h);
+                    if super::super::window::exists(h) {
+                        let _ = super::super::window::DestroyWindow(self.hwnd);
+                    }
+                }
+                if !self.class_name.is_empty() {
+                    let _ = super::super::class::UnregisterClassW(
+                        self.class_name.as_ptr(),
+                        std::ptr::null_mut(),
+                    );
+                }
+                if self.unregister_raw_mouse {
+                    let dev_rem = super::super::input::RAWINPUTDEVICE {
+                        usage_page: 1,
+                        usage: 2,
+                        flags: 1, // RIDEV_REMOVE
+                        target: 0,
+                    };
+                    let _ = super::super::input::RegisterRawInputDevices(&dev_rem, 1, 16);
+                }
+                crate::macos::set_dxgi_fullscreen_active(self.prev_dxgi);
+                crate::macos::set_borderless_fullscreen_active(self.prev_borderless);
+                crate::macos::set_mouse_in_client(self.prev_in_client);
+                crate::macos::set_mouse_on_nonclient(self.prev_on_nc);
+                crate::macos::set_live_resizing(self.prev_resizing);
+                CLIP.lock().unwrap_or_else(|e| e.into_inner()).app = self.prev_clip;
+                POS_X.store(self.prev_pos.x, Ordering::Relaxed);
+                POS_Y.store(self.prev_pos.y, Ordering::Relaxed);
+                CURRENT.store(self.prev_current, Ordering::Release);
+                NO_CAPTURE_HIDDEN.store(self.prev_no_cap, Ordering::Release);
+                SHOW_COUNT.store(self.prev_show, Ordering::Release);
+                if self.prev_active
+                    && self.prev_win != 0
+                    && super::super::window::get(self.prev_win)
+                        .is_some_and(|w| w.tid == crate::teb::thread_id())
+                {
+                    super::super::input::set_active_window(self.prev_win, true);
+                }
+                update_state();
+            }
+        }
+    }
+
     #[test]
     fn relative_mode_follows_dxgi_fullscreen_clip_and_override() {
         let _g = super::super::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        crate::macos::with_lock_cursor_override(None, || unsafe {
-            // Save baseline state.
-            let prev_show = SHOW_COUNT.load(Ordering::Acquire);
-            let prev_active = super::super::input::app_active();
-            let prev_win = super::super::input::active_window();
-            let prev_dxgi = crate::macos::dxgi_fullscreen_active();
-            let prev_borderless = crate::macos::borderless_fullscreen_active();
-            let prev_in_client = crate::macos::mouse_in_client();
-            let prev_on_nc = crate::macos::mouse_on_nonclient();
-            let prev_resizing = crate::macos::live_resizing();
+        std::thread::spawn(|| {
+            let guard = CursorModeGuard::new("CursorRelativeModeTestWnd", true);
+            crate::macos::with_lock_cursor_override(None, || unsafe {
+                let hwnd = guard.hwnd();
+                let dev_add = super::super::input::RAWINPUTDEVICE {
+                    usage_page: 1,
+                    usage: 2,
+                    flags: 0,
+                    target: 0,
+                };
+                let dev_rem = super::super::input::RAWINPUTDEVICE {
+                    usage_page: 1,
+                    usage: 2,
+                    flags: 1, // RIDEV_REMOVE
+                    target: 0,
+                };
+                assert_eq!(super::super::input::RegisterRawInputDevices(&dev_add, 1, 16), TRUE);
+                super::super::input::set_active_window(hwnd, true);
+                SHOW_COUNT.store(-1, Ordering::Release);
+                crate::macos::set_dxgi_fullscreen_active(false);
+                crate::macos::set_borderless_fullscreen_active(false);
+                crate::macos::set_mouse_in_client(true);
+                crate::macos::set_mouse_on_nonclient(false);
+                crate::macos::set_live_resizing(false);
+                ClipCursor(std::ptr::null());
+                update_state();
 
-            let dev_add = super::super::input::RAWINPUTDEVICE {
-                usage_page: 1,
-                usage: 2,
-                flags: 0,
-                target: 0,
-            };
-            let dev_rem = super::super::input::RAWINPUTDEVICE {
-                usage_page: 1,
-                usage: 2,
-                flags: 1, // RIDEV_REMOVE
-                target: 0,
-            };
-            assert_eq!(super::super::input::RegisterRawInputDevices(&dev_add, 1, 16), TRUE);
-            super::super::input::set_active_window(0x1000, true);
-            SHOW_COUNT.store(-1, Ordering::Release);
-            crate::macos::set_dxgi_fullscreen_active(false);
-            crate::macos::set_borderless_fullscreen_active(false);
-            crate::macos::set_mouse_in_client(true);
-            crate::macos::set_mouse_on_nonclient(false);
-            crate::macos::set_live_resizing(false);
-            ClipCursor(std::ptr::null());
-            update_state();
+                // 1. Framed windowed mode with hidden cursor + raw mouse (no ClipCursor, e.g. AW2):
+                //    relative mode engages so the cursor cannot escape the window.
+                assert!(relative_mode());
+                assert!(!crate::macos::lock_cursor_allowed());
 
-            // 1. Framed windowed mode with hidden cursor + raw mouse (no ClipCursor, e.g. AW2):
-            //    relative mode engages so the cursor cannot escape the window.
-            assert!(relative_mode());
-            assert!(!crate::macos::lock_cursor_allowed());
+                // 2. Visible cursor in menu disables relative mode even with raw mouse registered.
+                SHOW_COUNT.store(0, Ordering::Release);
+                update_state();
+                assert!(!relative_mode());
 
-            // 2. Visible cursor in menu disables relative mode even with raw mouse registered.
-            SHOW_COUNT.store(0, Ordering::Release);
-            update_state();
-            assert!(!relative_mode());
+                // 3. Re-hiding while hovering the macOS title bar (non-client) defers acquisition
+                //    until the pointer enters the client area.
+                crate::macos::set_mouse_on_nonclient(true);
+                SHOW_COUNT.store(-1, Ordering::Release);
+                update_state();
+                assert!(!relative_mode());
+                crate::macos::set_mouse_on_nonclient(false);
+                update_state();
+                assert!(relative_mode());
 
-            // 3. Re-hiding while hovering the macOS title bar (non-client) defers acquisition
-            //    until the pointer enters the client area.
-            crate::macos::set_mouse_on_nonclient(true);
-            SHOW_COUNT.store(-1, Ordering::Release);
-            update_state();
-            assert!(!relative_mode());
-            crate::macos::set_mouse_on_nonclient(false);
-            update_state();
-            assert!(relative_mode());
+                // 4. Once relative mode is active, stale mouse_in_client=false does NOT drop capture,
+                //    but live resize and focus loss immediately release it.
+                crate::macos::set_mouse_in_client(false);
+                update_state();
+                assert!(relative_mode());
+                crate::macos::set_live_resizing(true);
+                update_state();
+                assert!(!relative_mode());
+                crate::macos::set_live_resizing(false);
+                update_state();
+                assert!(relative_mode());
 
-            // 4. Once relative mode is active, stale mouse_in_client=false does NOT drop capture,
-            //    but live resize and focus loss immediately release it.
-            crate::macos::set_mouse_in_client(false);
-            update_state();
-            assert!(relative_mode());
-            crate::macos::set_live_resizing(true);
-            update_state();
-            assert!(!relative_mode());
-            crate::macos::set_live_resizing(false);
-            update_state();
-            assert!(relative_mode());
+                // 5. Hidden + ClipCursor engages relative mode even WITHOUT raw mouse registration.
+                assert_eq!(super::super::input::RegisterRawInputDevices(&dev_rem, 1, 16), TRUE);
+                update_state();
+                assert!(!relative_mode());
+                let rect = RECT { left: 0, top: 0, right: 1280, bottom: 720 };
+                assert_eq!(ClipCursor(&rect), TRUE);
+                assert!(relative_mode());
+                assert_eq!(ClipCursor(std::ptr::null()), TRUE);
+                assert!(!relative_mode());
 
-            // 5. Hidden + ClipCursor engages relative mode even WITHOUT raw mouse registration.
-            assert_eq!(super::super::input::RegisterRawInputDevices(&dev_rem, 1, 16), TRUE);
-            update_state();
-            assert!(!relative_mode());
-            let rect = RECT { left: 0, top: 0, right: 1280, bottom: 720 };
-            assert_eq!(ClipCursor(&rect), TRUE);
-            assert!(relative_mode());
-            assert_eq!(ClipCursor(std::ptr::null()), TRUE);
-            assert!(!relative_mode());
-
-            // 6. Runtime DXGI or borderless fullscreen enables lock_cursor_allowed + relative mode.
-            crate::macos::set_borderless_fullscreen_active(true);
-            update_state();
-            assert!(crate::macos::lock_cursor_allowed());
-            assert!(relative_mode());
-            crate::macos::set_borderless_fullscreen_active(false);
-            update_state();
-            assert!(!crate::macos::lock_cursor_allowed());
-            assert!(!relative_mode());
-            crate::macos::set_dxgi_fullscreen_active(true);
-            update_state();
-            assert!(crate::macos::lock_cursor_allowed());
-            assert!(relative_mode());
-
-            // 7. Explicit disable override (PORT_LOCK_CURSOR=0 / AW2_LOCK_CURSOR=0) suppresses both.
-            crate::macos::with_lock_cursor_override(Some(false), || {
+                // 6. Runtime DXGI or borderless fullscreen enables lock_cursor_allowed + relative mode.
+                crate::macos::set_borderless_fullscreen_active(true);
+                update_state();
+                assert!(crate::macos::lock_cursor_allowed());
+                assert!(relative_mode());
+                crate::macos::set_borderless_fullscreen_active(false);
                 update_state();
                 assert!(!crate::macos::lock_cursor_allowed());
                 assert!(!relative_mode());
+                crate::macos::set_dxgi_fullscreen_active(true);
+                update_state();
+                assert!(crate::macos::lock_cursor_allowed());
+                assert!(relative_mode());
+
+                // 7. Explicit disable override (PORT_LOCK_CURSOR=0 / AW2_LOCK_CURSOR=0) suppresses both.
+                crate::macos::with_lock_cursor_override(Some(false), || {
+                    update_state();
+                    assert!(!crate::macos::lock_cursor_allowed());
+                    assert!(!relative_mode());
+                });
+
+                // 8. Immediate native focus loss + Win32 deactivation release relative mode,
+                //    and refocusing re-acquires it cleanly.
+                on_native_focus_lost();
+                assert!(!relative_mode());
+                update_state();
+                assert!(relative_mode());
+                super::super::input::native_deactivated(hwnd);
+                assert!(!relative_mode());
+                super::super::input::set_active_window(hwnd, true);
+                assert!(relative_mode());
             });
-
-            // 8. Immediate native focus loss + Win32 deactivation release relative mode,
-            //    and refocusing re-acquires it cleanly.
-            on_native_focus_lost();
-            assert!(!relative_mode());
-            update_state();
-            assert!(relative_mode());
-            super::super::input::native_deactivated(0x1000);
-            assert!(!relative_mode());
-            super::super::input::set_active_window(0x1000, true);
-            assert!(relative_mode());
-
-            // Restore baseline state.
-            super::super::input::native_deactivated(0x1000);
-            crate::macos::set_dxgi_fullscreen_active(prev_dxgi);
-            crate::macos::set_borderless_fullscreen_active(prev_borderless);
-            crate::macos::set_mouse_in_client(prev_in_client);
-            crate::macos::set_mouse_on_nonclient(prev_on_nc);
-            crate::macos::set_live_resizing(prev_resizing);
-            ClipCursor(std::ptr::null());
-            SHOW_COUNT.store(prev_show, Ordering::Release);
-            if prev_active && prev_win != 0 {
-                super::super::input::set_active_window(prev_win, true);
-            }
-            let _ = super::super::input::RegisterRawInputDevices(&dev_rem, 1, 16);
-            update_state();
-        });
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]
     fn clip_cursor_validation_and_windowed_confinement() {
         let _g = super::super::TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-        crate::macos::with_lock_cursor_override(None, || unsafe {
-            let prev_show = SHOW_COUNT.load(Ordering::Acquire);
-            let prev_dxgi = crate::macos::dxgi_fullscreen_active();
-            let prev_nc = crate::macos::mouse_on_nonclient();
-            let prev_resizing = crate::macos::live_resizing();
+        std::thread::spawn(|| {
+            let guard = CursorModeGuard::new("CursorClipConfinementTestWnd", false);
+            crate::macos::with_lock_cursor_override(None, || unsafe {
+                let hwnd = guard.hwnd();
+                super::super::input::set_active_window(hwnd, true);
+                SHOW_COUNT.store(0, Ordering::Release);
+                crate::macos::set_dxgi_fullscreen_active(false);
+                crate::macos::set_borderless_fullscreen_active(false);
+                crate::macos::set_mouse_on_nonclient(false);
+                crate::macos::set_live_resizing(false);
+                ClipCursor(std::ptr::null());
+                update_state();
 
-            super::super::input::set_active_window(0x1001, true);
-            SHOW_COUNT.store(0, Ordering::Release);
-            crate::macos::set_dxgi_fullscreen_active(false);
-            crate::macos::set_mouse_on_nonclient(false);
-            crate::macos::set_live_resizing(false);
-            update_state();
+                // Valid clip rect confines visible cursor even in framed windowed mode.
+                let r = RECT { left: 100, top: 200, right: 900, bottom: 700 };
+                assert_eq!(ClipCursor(&r), TRUE);
+                assert!(has_clip_rect());
+                assert_eq!(clip_violation(POINT { x: 500, y: 400 }), None);
+                assert_eq!(clip_violation(POINT { x: 20, y: 400 }), Some(POINT { x: 100, y: 400 }));
+                assert_eq!(clip_violation(POINT { x: 950, y: 750 }), Some(POINT { x: 899, y: 699 }));
 
-            // Valid clip rect confines visible cursor even in framed windowed mode.
-            let r = RECT { left: 100, top: 200, right: 900, bottom: 700 };
-            assert_eq!(ClipCursor(&r), TRUE);
-            assert!(has_clip_rect());
-            assert_eq!(clip_violation(POINT { x: 500, y: 400 }), None);
-            assert_eq!(clip_violation(POINT { x: 20, y: 400 }), Some(POINT { x: 100, y: 400 }));
-            assert_eq!(clip_violation(POINT { x: 950, y: 750 }), Some(POINT { x: 899, y: 699 }));
+                // Inverted rect fails with ERROR_INVALID_PARAMETER and preserves existing clip rect.
+                let bad = RECT { left: 500, top: 200, right: 400, bottom: 700 };
+                assert_eq!(ClipCursor(&bad), FALSE);
+                assert_eq!(clip_rect(), Some(r));
 
-            // Inverted rect fails with ERROR_INVALID_PARAMETER and preserves existing clip rect.
-            let bad = RECT { left: 500, top: 200, right: 400, bottom: 700 };
-            assert_eq!(ClipCursor(&bad), FALSE);
-            assert_eq!(clip_rect(), Some(r));
+                // Zero-size point clip is valid on Windows and pins to (left, top).
+                let pt_clip = RECT { left: 320, top: 240, right: 320, bottom: 240 };
+                assert_eq!(ClipCursor(&pt_clip), TRUE);
+                assert!(has_clip_rect());
+                assert_eq!(clip_violation(POINT { x: 325, y: 245 }), Some(POINT { x: 320, y: 240 }));
 
-            // Zero-size point clip is valid on Windows and pins to (left, top).
-            let pt_clip = RECT { left: 320, top: 240, right: 320, bottom: 240 };
-            assert_eq!(ClipCursor(&pt_clip), TRUE);
-            assert!(has_clip_rect());
-            assert_eq!(clip_violation(POINT { x: 325, y: 245 }), Some(POINT { x: 320, y: 240 }));
-
-            // Title bar hover, live resize, PORT_LOCK_CURSOR=0, and deactivation suppress warps.
-            crate::macos::set_mouse_on_nonclient(true);
-            assert_eq!(clip_violation(POINT { x: 325, y: 245 }), None);
-            crate::macos::set_mouse_on_nonclient(false);
-            crate::macos::set_live_resizing(true);
-            assert_eq!(clip_violation(POINT { x: 325, y: 245 }), None);
-            crate::macos::set_live_resizing(false);
-            crate::macos::with_lock_cursor_override(Some(false), || {
+                // Title bar hover, live resize, PORT_LOCK_CURSOR=0, and deactivation suppress warps.
+                crate::macos::set_mouse_on_nonclient(true);
+                assert_eq!(clip_violation(POINT { x: 325, y: 245 }), None);
+                crate::macos::set_mouse_on_nonclient(false);
+                crate::macos::set_live_resizing(true);
+                assert_eq!(clip_violation(POINT { x: 325, y: 245 }), None);
+                crate::macos::set_live_resizing(false);
+                crate::macos::with_lock_cursor_override(Some(false), || {
+                    assert_eq!(clip_violation(POINT { x: 325, y: 245 }), None);
+                });
+                super::super::input::native_deactivated(hwnd);
                 assert_eq!(clip_violation(POINT { x: 325, y: 245 }), None);
             });
-            super::super::input::native_deactivated(0x1001);
-            assert_eq!(clip_violation(POINT { x: 325, y: 245 }), None);
-
-            ClipCursor(std::ptr::null());
-            crate::macos::set_dxgi_fullscreen_active(prev_dxgi);
-            crate::macos::set_mouse_on_nonclient(prev_nc);
-            crate::macos::set_live_resizing(prev_resizing);
-            SHOW_COUNT.store(prev_show, Ordering::Release);
-            update_state();
-        });
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]
@@ -4625,7 +4806,7 @@ mod tests {
             // Degenerate zero-width rect (left == right) succeeds without panicking in clip_point.
             let thin = RECT::new(vs.left + 10, vs.top + 10, vs.left + 10, vs.top + 50);
             assert_eq!(ClipCursor(&thin), TRUE);
-            let clamped_pt = clip_point(POINT { x: vs.left + 99, y: vs.top + 99 });
+            let clamped_pt = bound_guest_point(POINT { x: vs.left + 99, y: vs.top + 99 });
             assert_eq!(clamped_pt, POINT { x: vs.left + 10, y: vs.top + 49 });
 
             assert_eq!(ClipCursor(std::ptr::null()), TRUE);

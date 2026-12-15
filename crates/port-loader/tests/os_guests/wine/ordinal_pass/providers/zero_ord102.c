@@ -11,7 +11,7 @@
 //   #414 SHHtmlHelpOnDemandW
 //   #415 SHHtmlHelpOnDemandA
 //   #488 SHConvertGraphicsFile
-// Withheld / unwired (unbacked modal UI): #482 SHMessageBoxHelpA, #483 SHMessageBoxHelpW.
+// zero_help434 covers the modal dialogs at #482 and #483.
 // Strictly guest-local; restores all temporary files and guest registry keys.
 #undef _WIN32_WINNT
 #include "check.h"

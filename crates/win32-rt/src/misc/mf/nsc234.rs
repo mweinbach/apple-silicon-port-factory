@@ -17,7 +17,7 @@
 //!      IPropertyStore is not implemented here.
 //!    - Retail `mf.dll` `10.0.22621.755` (MSDL `3BAD137C7e000`, SHA-256
 //!      `0dedf7a67ed2bfc98f0b757737f5714aea7b9811c4be1d9927750606a43a92c5`),
-//!      ord `#39`, RVA `0x42d00` (`retl $0x8` -> 2 args:
+//!      ord `#40`, RVA `0x42d00` (`retl $0x8` -> 2 args:
 //!      `HRESULT WINAPI MFCreateLPCMByteStreamPlugin(REFIID riid, LPVOID *ppvHandler)`):
 //!      calls `api-ms-win-core-com-l1-1-0.dll!CoCreateInstance` (`0x10069094`)
 //!      with `CLSID_LPCMByteStreamPlugin` (`0x10003fe4` =
@@ -79,17 +79,9 @@
 //!      network access; remote URL schemes and UNC authorities passed as
 //!      optional `pwszURL` hints are rejected with `MF_E_UNSUPPORTED_SCHEME`.
 //!
-//! 2. `MFCreateNSCByteStreamPlugin` (intentionally left unresolved):
-//!    - Retail `mf.dll` `10.0.22621.755` (ord `#46`, RVA `0x43180`, `retl $0x8`)
-//!      calls `CoCreateInstance(&CLSID_NSCByteStreamPlugin, NULL, CLSCTX_INPROC_SERVER, riid, ppvHandler)`
-//!      with `CLSID_NSCByteStreamPlugin = {b084785c-dde0-4d30-8ca8-05a373e185be}`
-//!      (`0x10004014`), the Windows Media Services `.nsc` multicast station
-//!      announcement handler registered in `mfnetsrc.dll` (verified absent
-//!      from `mfnetcore.dll`, `mfsrcsnk.dll`, `mfasfsrcsnk.dll`, `mfcore.dll`,
-//!      and `mfplat.dll`).
-//!    - 0 of 267 `mfnetsrc.dll` builds are hosted on MSDL, `.nsc` is a network
-//!      multicast station announcement format rather than a local media
-//!      container, and no local NSC/multicast media source infrastructure exists.
+//! 2. `MFCreateNSCByteStreamPlugin` activates a registered guest handler
+//!    in `nsc440` (AMD64 `mf.dll` 14393 RVA `0x3cfb0`). This local LPCM
+//!    parser does not implement a multicast station source.
 //!
 //! # Parent wiring
 //! In `crates/win32-rt/src/misc/mf.rs`:

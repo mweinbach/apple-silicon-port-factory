@@ -5,7 +5,7 @@
 //! `TF_CreateCicLoadMutex`, `TF_InitSystem`, `TF_IsCtfmonRunning`).
 //!
 //! All state stays strictly guest-local: no host `ctfmon.exe` process probing,
-//! no WinLogon / host session inspection, and no Control Panel invocation.
+//! no WinLogon / host session inspection. Only a guest can run the input applet.
 
 use super::{input_scope, mlng, thread_mgr};
 use crate::kernel32::threads;
@@ -60,6 +60,72 @@ pub unsafe extern "win64" fn TF_IsCtfmonRunning() -> BOOL {
     TSF_SYSTEM_INITIALIZED.load(Ordering::Acquire) as BOOL
 }
 
+// Keep a read share through process creation. Neither image may come from
+// PATH, a DOS device redirect, a link, or a removable mount.
+fn system_image(name: &str) -> Option<(std::fs::File, std::sync::Arc<crate::kernel32::file::FileShareLease>)> {
+    use crate::kernel32::file::{guest_dos_target, reserve_file_share};
+    use std::os::fd::AsFd;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    let root = crate::path::fixed_mount_root(name)?.canonicalize().ok()?;
+    let host = crate::misc::shell32::checked_host(name, false).ok()?;
+    if guest_dos_target(name.to_owned()) != name
+        || crate::path::to_host(name)? != host
+        || !host.canonicalize().ok()?.starts_with(root)
+    {
+        return None;
+    }
+    let before = host.symlink_metadata().ok()?;
+    if !before.is_file() {
+        return None;
+    }
+    let mut file = std::fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&host).ok()?;
+    let lease = reserve_file_share(file.as_fd(), 0x8000_0000, 1).ok()?;
+    let opened = file.metadata().ok()?;
+    if (opened.dev(), opened.ino()) != (before.dev(), before.ino())
+        || pe_image::probe_pe_arch_open(&mut file).ok()? != pe_image::PeArchProbe::Amd64Pe32Plus
+    {
+        return None;
+    }
+    Some((file, lease))
+}
+
+// msctf x64 0x94c90 / 0xbbc48. The HRESULT describes launching the
+// interactive user's guest process. The applet runs asynchronously.
+pub unsafe extern "win64" fn TF_RunInputCPL() -> HRESULT {
+    const INTERACTIVE: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 5, 4, 0, 0, 0];
+    const APP: &str = r"C:\Windows\System32\Rundll32.exe";
+    const INPUT: &str = r"C:\Windows\System32\input.dll";
+    let mut member = FALSE;
+    if crate::advapi32::CheckTokenMembership(null_mut(), INTERACTIVE.as_ptr().cast(), &mut member)
+        == FALSE || member == FALSE
+    {
+        return E_FAIL;
+    }
+    let (Some(_app), Some(_input)) = (system_image(APP), system_image(INPUT)) else {
+        return E_FAIL;
+    };
+    let app = to_wide_z(APP);
+    let mut cmd = to_wide_z(&format!("RunDll32.exe shell32.dll,Control_RunDLL {INPUT}"));
+    let mut startup = [0u8; 104];
+    startup[..4].copy_from_slice(&104u32.to_le_bytes());
+    startup[60..64].copy_from_slice(&1u32.to_le_bytes()); // STARTF_USESHOWWINDOW
+    startup[64..66].copy_from_slice(&5u16.to_le_bytes()); // SW_SHOW
+    let mut info = [0usize; 3]; // PROCESS_INFORMATION: two handles and two DWORDs
+    if crate::kernel32::process::CreateProcessW(
+        app.as_ptr(), cmd.as_mut_ptr(), null_mut(), null_mut(), FALSE,
+        0x20, null_mut(), std::ptr::null(), startup.as_mut_ptr().cast(), info.as_mut_ptr().cast(),
+    ) == FALSE {
+        return E_FAIL;
+    }
+    threads::CloseHandle(info[1] as HANDLE);
+    threads::CloseHandle(info[0] as HANDLE);
+    S_OK
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -92,6 +158,7 @@ mod tests {
             ("TF_CreateCicLoadMutex", TF_CreateCicLoadMutex as *const ()),
             ("TF_InitSystem", TF_InitSystem as *const ()),
             ("TF_IsCtfmonRunning", TF_IsCtfmonRunning as *const ()),
+            ("TF_RunInputCPL", TF_RunInputCPL as *const ()),
             (
                 "TF_GetMlngIconIndex",
                 mlng::TF_GetMlngIconIndex as *const (),
@@ -104,13 +171,8 @@ mod tests {
         }
 
         for blocked in [
-            "TF_CUASAppFix",
-            "TF_CheckThreadInputIdle",
-            "TF_ClearLangBarAddIns",
             "TF_DllDetachInOther",
-            "TF_GetLangIcon",
             "TF_IsInMarshaling",
-            "TF_RunInputCPL",
         ] {
             let ptr = crate::lookup("msctf.dll", blocked).expect(blocked);
             assert!(crate::is_wine_stub(ptr), "{blocked} must remain wine stub");

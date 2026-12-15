@@ -45,7 +45,7 @@ pub(super) mod containers;
 
 #[path = "cache_request.rs"]
 mod request;
-pub(in crate::misc) use request::{cached_response, CachedResponse, RequestFile};
+pub(in crate::misc) use request::{cache_snapshot, cached_response, CachedResponse, RequestFile};
 pub use request::{InternetLockRequestFile, InternetUnlockRequestFile};
 
 const NORMAL_CACHE_ENTRY: u32 = 0x1;

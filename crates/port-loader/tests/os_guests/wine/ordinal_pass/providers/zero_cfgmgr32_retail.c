@@ -108,18 +108,12 @@ int main(void) {
     GET(cm, fn_CM_Register_Notification, CM_Register_Notification);
     GET(cm, fn_CM_Unregister_Notification, CM_Unregister_Notification);
 
-    /* All 12 withheld exports remain distinct stub thunks in cfgmgr32.dll (never called). */
+    /* Withheld exports remain distinct stub thunks in cfgmgr32.dll (never called). */
     const char *withheld_names[] = {
         "CMP_GetBlockedDriverInfo",
         "CMP_Init_Detection",
         "CMP_RegisterServiceNotification",
         "CMP_Report_LogOn",
-        "CM_Add_Driver_PackageW",
-        "CM_Add_Driver_Package_ExW",
-        "CM_Delete_Driver_PackageW",
-        "CM_Delete_Driver_Package_ExW",
-        "CM_Install_DevNodeW",
-        "CM_Install_DevNode_ExW",
         "CM_Run_Detection",
         "CM_Run_Detection_Ex",
     };

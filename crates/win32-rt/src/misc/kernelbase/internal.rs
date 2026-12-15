@@ -8,8 +8,16 @@ use std::sync::{atomic::AtomicUsize, OnceLock};
 // handles. Return the same slots used by GlobalAlloc and LocalLock. No
 // allocator operation may consume guest edits to these advertised bounds.
 pub unsafe extern "win64" fn KernelBaseGetGlobalData() -> *mut usize {
-    static DATA: OnceLock<[AtomicUsize; 2]> = OnceLock::new();
-    DATA.get_or_init(|| memory::global_handle_bounds().map(AtomicUsize::new))[0].as_ptr()
+    // Preserve Wine's first two words. Win11 calendar callers read the
+    // WCHAR pool from +0x58, outside those slots. Never trust it on input.
+    static DATA: OnceLock<[AtomicUsize; 0xd8 / 8]> = OnceLock::new();
+    let data = DATA.get_or_init(|| {
+        let bounds = memory::global_handle_bounds();
+        std::array::from_fn(|i| AtomicUsize::new(bounds.get(i).copied().unwrap_or(0)))
+    });
+    let pool = super::calendar507::string_pool().unwrap_or(0);
+    data[0x58 / 8].store(pool, std::sync::atomic::Ordering::Release);
+    data[0].as_ptr()
 }
 
 use crate::types::{E_FAIL, E_INVALIDARG, E_POINTER, HRESULT, S_OK};

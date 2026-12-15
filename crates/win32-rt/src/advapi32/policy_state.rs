@@ -163,7 +163,7 @@ pub unsafe extern "win64" fn LsaQueryInformationPolicy(
             3 => named_block(24, &crate::misc::netapi32::workgroup(), None)?,
             5 | 14 => {
                 let computer = crate::config::app_config().computer_name;
-                let sid = super::super::build_sid(5, &[21, 1000, 2000, 3000]);
+                let sid = super::super::build_sid(5, &crate::advapi32::ACCOUNT_DOMAIN_SUBS);
                 let block = named_block(24, &computer, Some(&sid))?;
                 observe_account_domain(&computer);
                 block

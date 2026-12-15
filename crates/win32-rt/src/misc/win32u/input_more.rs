@@ -51,16 +51,10 @@
 //! - `NtUserRegisterPointerInputTarget`: conflicting Win8 3-arg (`drsyscall`)
 //!   vs Win10/11 4-arg (`phnt` with unnamed `LONG_PTR Param2` ahead of
 //!   `PointerType`) ABI; uncorroborated across public headers.
-//! - `NtUserDelegateInput` / `NtUserUndelegateInput`: `phnt` marks `Param2`,
-//!   `Param3`, and `AdditionalParameter` semantics unverified, Wine marks the
-//!   prototype undocumented, and `user32::input::delegation` has no verified
-//!   non-null contract (exposing it here would be failure-only or guessed).
-//! - `NtUserHandleDelegatedInput` / `NtUserDelegateCapturePointers`: opaque
-//!   48-byte buffer / uncorroborated capture-delegation parameter order.
+//! - `NtUserDelegateCapturePointers` requires per-contact capture transfer.
+//!   Message delegation is implemented in `delegate316`.
 //! - `NtUserCreateSyntheticPointerDevice2` / `NtUserInitializePointerDeviceInjection*`:
 //!   kernel `PointerDeviceInfo` / `DeviceData` schema is unconfirmed in `phnt`.
-//! - `NtUserCreatePalmRejectionDelayZone` / `NtUserDestroyPalmRejectionDelayZone`:
-//!   requires unimplemented `NtCreateCompositionInputSink` visual sink handles.
 //! - `NtUserInternalToUnicode` / `NtUserLoadKeyboardLayoutEx` /
 //!   `NtUserPostKeyboardInputMessage`: undocumented private parameters/layouts.
 

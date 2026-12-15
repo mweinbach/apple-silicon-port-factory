@@ -136,6 +136,9 @@ pub(in crate::misc) unsafe fn notify(
     refs: u32,
     mut hr: HRESULT,
 ) -> HRESULT {
+    if slot == 4 && hr == S_FALSE && refs > 1 {
+        super::tracing522::trace_coinitialize_reinit(flags, ole32::thread_snapshot().2, hr);
+    }
     let current = SPIES.with(|list| list.borrow().clone());
     for entry in current {
         if !entry.active.get() {

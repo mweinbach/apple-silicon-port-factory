@@ -142,7 +142,7 @@ struct DynamicParamEntry {
 
 pub(super) struct RetailReportExt {
     event_type: Option<CachedWide>,
-    report_flags: u32,
+    pub(super) report_flags: u32,
     report_time: FILETIME,
     report_info: Box<ReportInfoV5Buf>,
     sig_param_cache: [Option<(CachedWide, CachedWide)>; WER_MAX_PARAM_COUNT as usize],

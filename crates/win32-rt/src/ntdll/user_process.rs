@@ -160,6 +160,10 @@ pub(super) fn granted_access_for_handle(handle: HANDLE) -> Option<u32> {
         .copied()
 }
 
+pub(super) unsafe fn unnamed_handle_flags(attrs: *const c_void) -> Result<u32, NTSTATUS> {
+    parse_object_attributes(attrs).map(|attrs| attrs.handle_flags)
+}
+
 pub(crate) fn map_process_access(desired: u32) -> Result<u32, NTSTATUS> {
     if desired & ACCESS_SYSTEM_SECURITY != 0 {
         return Err(STATUS_PRIVILEGE_NOT_HELD);
@@ -319,6 +323,17 @@ fn resolve_process_handle(
         }
     }
     Ok(resolved)
+}
+
+/// Require an explicit PROCESS_SET_INFORMATION grant on real handles,
+/// including handles opened to the calling process.
+pub(crate) fn can_set_current_process_info(handle: HANDLE) -> Result<bool, NTSTATUS> {
+    let target = resolve_process_handle(handle, 0)?;
+    let grant = granted_access_for_handle(handle).ok_or(STATUS_ACCESS_DENIED)?;
+    if grant & PROCESS_SET_INFORMATION == 0 {
+        return Err(STATUS_ACCESS_DENIED);
+    }
+    Ok(matches!(target, ResolvedProcess::Current))
 }
 
 unsafe fn validate_explicit_token(token: HANDLE) -> Result<(), NTSTATUS> {

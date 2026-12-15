@@ -16,15 +16,17 @@ use crate::types::{err, BOOL, FALSE, HWND, TRUE};
 use crate::user32::{e, guest, make_long, message, misc, tick_ms, window, MSG, POINT, RECT};
 use std::cell::RefCell;
 use std::mem::size_of;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 
+pub(in crate::user32) mod capture;
 mod config;
 mod devices;
 mod injection;
 mod legacy;
-pub(crate) use legacy::inject_gesture_packet;
+pub(crate) use legacy::{inject_gesture_packet, send_gesture, send_touch_frame};
 mod proximity;
+mod touchpad;
 
 pub use config::RegisterTouchHitTestingWindow;
 pub use legacy::GetGestureExtraArgs;
@@ -34,6 +36,9 @@ pub use config::{
     GetGestureConfig, IsTouchWindow, RegisterTouchWindow, SetGestureConfig, UnregisterTouchWindow,
 };
 pub(super) use devices::is_pointer_source;
+pub(crate) fn is_touch_or_pen_source(handle: usize) -> bool {
+    injection::source(handle).is_some()
+}
 pub use devices::{
     GetPointerDeviceProperties, GetPointerDevices, GetRawPointerDeviceData,
     RegisterPointerDeviceNotifications,
@@ -43,16 +48,24 @@ pub use injection::{
     CreateSyntheticPointerDevice, DestroySyntheticPointerDevice, InitializeTouchInjection,
     InjectSyntheticPointerInput, InjectTouchInput,
 };
-pub(in crate::user32) use legacy::{broadcast_touch, def_message, forget_thread, forward_touch, retract_touch};
+pub(in crate::user32) use legacy::{broadcast_touch, def_message, forward_touch, retract_touch};
 pub use legacy::{
     CloseGestureInfoHandle, CloseTouchInputHandle, GetGestureInfo, GetTouchInputInfo,
 };
+
+pub(in crate::user32) fn forget_thread(tid: u32) {
+    capture::forget_thread(tid);
+    legacy::forget_thread(tid);
+    crate::misc::win32u::container453::on_thread_exit(tid);
+    crate::misc::win32u::ptp298::forget_downlevel_thread(tid);
+}
 
 const INVALID: u32 = err::ERROR_INVALID_PARAMETER;
 const NO_DATA: u32 = 232;
 const PT_POINTER: u32 = 1;
 const PT_TOUCH: u32 = 2;
 const PT_PEN: u32 = 3;
+const PT_TOUCHPAD: u32 = 5;
 const NEW: u32 = 1;
 const IN_RANGE: u32 = 2;
 const IN_CONTACT: u32 = 4;
@@ -63,11 +76,15 @@ const CANCELED: u32 = 0x8000;
 const DOWN: u32 = 0x10000;
 const UPDATE: u32 = 0x20000;
 const UP: u32 = 0x40000;
+pub(in crate::user32) const POINTER_FLAG_CAPTURECHANGED: u32 = 0x0020_0000;
 const WM_GESTURE: u32 = 0x0119;
 pub(in crate::user32) const WM_TOUCH: u32 = 0x0240;
 const WM_POINTERUPDATE: u32 = 0x0245;
 const WM_POINTERDOWN: u32 = 0x0246;
 const WM_POINTERUP: u32 = 0x0247;
+const WM_POINTERENTER: u32 = 0x0249;
+const WM_POINTERLEAVE: u32 = 0x024a;
+pub(in crate::user32) const WM_POINTERCAPTURECHANGED: u32 = 0x024C;
 
 fn fail(code: u32) -> BOOL {
     crate::teb::set_last_error(code);
@@ -81,6 +98,7 @@ pub(in crate::user32) fn forget(hwnd: usize) {
     devices::forget(hwnd);
     config::forget(hwnd);
     legacy::forget(hwnd);
+    crate::misc::win32u::ptp298::on_window_destroyed(hwnd);
 }
 
 #[repr(C)]
@@ -130,16 +148,28 @@ impl Contact {
         }
     }
 
-    unsafe fn write(&self, kind: u32, out: *mut u8) {
+    unsafe fn write(&self, kind: u32, extra_flags: u32, out: *mut u8) {
         match (self, kind) {
-            (Self::Touch(v), PT_TOUCH) => out.cast::<Touch>().write_unaligned(*v),
-            (Self::Pen(v), PT_PEN) => out.cast::<Pen>().write_unaligned(*v),
-            _ => out.cast::<PointerInfo>().write_unaligned(*self.pointer()),
+            (Self::Touch(v), PT_TOUCH | PT_TOUCHPAD) => {
+                let mut copy = *v;
+                copy.pointer.flags |= extra_flags;
+                out.cast::<Touch>().write_unaligned(copy);
+            }
+            (Self::Pen(v), PT_PEN) => {
+                let mut copy = *v;
+                copy.pointer.flags |= extra_flags;
+                out.cast::<Pen>().write_unaligned(copy);
+            }
+            _ => {
+                let mut copy = *self.pointer();
+                copy.flags |= extra_flags;
+                out.cast::<PointerInfo>().write_unaligned(copy);
+            }
         }
     }
 }
 
-pub(super) fn qpc_now() -> u64 {
+pub(crate) fn qpc_now() -> u64 {
     let mut qpc = 0i64;
     unsafe {
         crate::kernel32::time::QueryPerformanceCounter(&mut qpc);
@@ -147,9 +177,19 @@ pub(super) fn qpc_now() -> u64 {
     qpc.max(0) as u64
 }
 
-pub(in crate::user32) struct Frame {
+pub(crate) struct Frame {
     target: usize,
     contacts: Vec<Contact>,
+    /// Per-contact dynamic `POINTER_FLAGS` ORed into `PointerInfo.flags` on read
+    /// (e.g., `POINTER_FLAG_CAPTURECHANGED` without breaking `Arc<Frame>` immutability).
+    extra_flags: Vec<AtomicU32>,
+    /// Per-contact `POINTER_INFO.frameId` of the contact's `DOWN` frame
+    /// (`CPointerCaptureData+0x18`), or `0` for hover-only contacts.
+    down_frame_ids: Vec<u32>,
+    /// Optional live identity token for synthetic HID sources (e.g. `PT_TOUCHPAD`),
+    /// so device teardown revokes frame-backed downlevel authority immediately.
+    // A disable/enable cycle must not revive an earlier delivery.
+    touchpad_grant: Option<(Weak<()>, Weak<()>)>,
     /// Real QPC timestamp captured when guest touch/pen frame processing begins
     /// (`TELEMETRY_POINTER_FRAME_TIMES.InputProcessorStartQPC`, `+0x18`).
     input_processor_start_qpc: u64,
@@ -165,11 +205,27 @@ impl Frame {
     fn new(
         target: usize,
         contacts: Vec<Contact>,
+        down_frame_ids: Vec<u32>,
         input_processor_start_qpc: u64,
     ) -> Self {
+        Self::new_with_source_live(target, contacts, down_frame_ids, input_processor_start_qpc, None)
+    }
+
+    fn new_with_source_live(
+        target: usize,
+        contacts: Vec<Contact>,
+        down_frame_ids: Vec<u32>,
+        input_processor_start_qpc: u64,
+        touchpad_grant: Option<(Weak<()>, Weak<()>)>,
+    ) -> Self {
+        debug_assert_eq!(contacts.len(), down_frame_ids.len());
+        let extra_flags = (0..contacts.len()).map(|_| AtomicU32::new(0)).collect();
         Self {
             target,
             contacts,
+            extra_flags,
+            down_frame_ids,
+            touchpad_grant,
             input_processor_start_qpc,
             generate_messages_qpc: AtomicU64::new(0),
             app_input_retrieve_qpc: AtomicU64::new(0),
@@ -185,21 +241,51 @@ impl Frame {
     }
 
     pub(in crate::user32) fn source(&self) -> [u32; 2] {
-        // IMDT_TOUCH / IMDT_PEN and IMO_INJECTED.
-        [
-            if self.contacts[0].pointer().kind == PT_PEN {
-                8
-            } else {
-                4
-            },
-            2,
-        ]
+        // IMDT_TOUCH (4) / IMDT_PEN (8) / IMDT_TOUCHPAD (16) and IMO_INJECTED (2).
+        let device = match self.contacts[0].pointer().kind {
+            PT_PEN => 8,
+            PT_TOUCHPAD => 16,
+            _ => 4,
+        };
+        [device, 2]
+    }
+
+    pub(crate) fn target(&self) -> usize {
+        self.target
+    }
+
+    pub(crate) fn frame_id(&self, id: u32) -> u32 {
+        self.find(id).map_or(0, |c| c.pointer().frame)
+    }
+
+    pub(crate) fn down_frame_id(&self, id: u32) -> u32 {
+        self.find_index(id)
+            .and_then(|idx| self.down_frame_ids.get(idx).copied())
+            .unwrap_or(0)
+    }
+
+    pub(crate) fn contact_flags(&self, id: u32) -> u32 {
+        self.find_index(id).map_or(0, |idx| {
+            self.contacts[idx].pointer().flags | self.extra_flags[idx].load(Ordering::Acquire)
+        })
+    }
+
+    pub(crate) fn set_contact_flag(&self, id: u32, flag: u32) -> bool {
+        let Some(idx) = self.find_index(id) else {
+            return false;
+        };
+        self.extra_flags[idx].fetch_or(flag, Ordering::AcqRel);
+        true
+    }
+
+    fn find_index(&self, id: u32) -> Option<usize> {
+        self.contacts
+            .iter()
+            .position(|sample| sample.pointer().id == id)
     }
 
     fn find(&self, id: u32) -> Option<&Contact> {
-        self.contacts
-            .iter()
-            .find(|sample| sample.pointer().id == id)
+        self.find_index(id).map(|idx| &self.contacts[idx])
     }
 }
 
@@ -214,6 +300,18 @@ pub(in crate::user32) fn accept(frame: Option<Arc<Frame>>) {
     CURRENT.with(|current| *current.borrow_mut() = frame);
 }
 
+pub(in crate::user32) fn with_frame<R>(frame: Arc<Frame>, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<Arc<Frame>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CURRENT.replace(self.0.take());
+        }
+    }
+    frame.note_app_retrieved(qpc_now());
+    let _restore = Restore(CURRENT.replace(Some(frame)));
+    f()
+}
+
 fn current(id: u32) -> Result<Arc<Frame>, u32> {
     let frame = CURRENT
         .with(|current| current.borrow().clone())
@@ -222,7 +320,8 @@ fn current(id: u32) -> Result<Arc<Frame>, u32> {
         return Err(INVALID);
     }
     let w = window::get(frame.target).ok_or(NO_DATA)?;
-    if w.tid != crate::teb::thread_id() {
+    let tid = crate::teb::thread_id();
+    if w.tid != tid && !crate::misc::win32u::delegate316::holds_frame(tid, &w, &frame) {
         return Err(err::ERROR_ACCESS_DENIED);
     }
     Ok(frame)
@@ -245,9 +344,10 @@ pub(crate) fn discard_pointer_frame(id: u32) -> BOOL {
 /// for an exact 32-bit `pointer_id` in the calling thread's current pointer frame.
 pub(crate) fn current_contact_info(id: u32) -> Result<(usize, usize, u32, u32, POINT), u32> {
     let frame = current(id)?;
-    let contact = frame.find(id).ok_or(INVALID)?;
-    let p = contact.pointer();
-    Ok((frame.target, p.source, p.kind, p.flags, p.pixel))
+    let idx = frame.find_index(id).ok_or(INVALID)?;
+    let p = frame.contacts[idx].pointer();
+    let extra = frame.extra_flags[idx].load(Ordering::Acquire);
+    Ok((frame.target, p.source, p.kind, p.flags | extra, p.pixel))
 }
 
 /// Returns `(history_count, input_processor_start_qpc, generate_messages_qpc,
@@ -278,7 +378,10 @@ pub(super) unsafe fn pointer_type(id: u32, out: *mut u32) -> BOOL {
         Ok(frame) => frame,
         Err(e) => return fail(e),
     };
-    out.write_unaligned(frame.contacts[0].pointer().kind);
+    let Some(contact) = frame.find(id) else {
+        return fail(INVALID);
+    };
+    out.write_unaligned(contact.pointer().kind);
     TRUE
 }
 
@@ -304,7 +407,7 @@ pub(super) unsafe fn info(
 ) -> Result<(), u32> {
     let stride = match kind {
         PT_POINTER => size_of::<PointerInfo>(),
-        PT_TOUCH => size_of::<Touch>(),
+        PT_TOUCH | PT_TOUCHPAD => size_of::<Touch>(),
         PT_PEN => size_of::<Pen>(),
         _ => return Err(INVALID),
     };
@@ -326,7 +429,8 @@ pub(super) unsafe fn info(
         return Err(INVALID);
     }
     let frame = current(id)?;
-    let selected = frame.find(id).ok_or(INVALID)?;
+    let selected_idx = frame.find_index(id).ok_or(INVALID)?;
+    let selected = &frame.contacts[selected_idx];
     if kind != PT_POINTER && selected.pointer().kind != kind {
         return Err(NO_DATA);
     }
@@ -334,21 +438,26 @@ pub(super) unsafe fn info(
     // two counts on a single-contact query. Return the requested sample
     // even when it is not the first pointer in this window's frame.
     let single = entries.is_some() && entries == pointers;
-    let contacts = if pointers.is_some() && !single {
-        frame.contacts.as_slice()
+    let total = if pointers.is_some() && !single {
+        frame.contacts.len()
     } else {
-        std::slice::from_ref(selected)
+        1
     };
-    let count = columns.min(contacts.len());
+    let count = columns.min(total);
     if rows != 0 && count != 0 {
-        if !guest::valid(out as usize, count * stride, true) {
+        let Some(bytes) = count.checked_mul(stride) else {
+            return Err(INVALID);
+        };
+        if !guest::valid(out as usize, bytes, true) {
             return Err(err::ERROR_NOACCESS);
         }
         if count == 1 {
-            selected.write(kind, out);
+            let extra = frame.extra_flags[selected_idx].load(Ordering::Acquire);
+            selected.write(kind, extra, out);
         } else {
-            for (i, sample) in contacts[..count].iter().enumerate() {
-                sample.write(kind, out.add(i * stride));
+            for i in 0..count {
+                let extra = frame.extra_flags[i].load(Ordering::Acquire);
+                frame.contacts[i].write(kind, extra, out.add(i * stride));
             }
         }
     }
@@ -356,7 +465,7 @@ pub(super) unsafe fn info(
         p.write_unaligned(1);
     }
     if let Some(p) = pointers {
-        p.write_unaligned(contacts.len() as u32);
+        p.write_unaligned(total as u32);
     }
     Ok(())
 }

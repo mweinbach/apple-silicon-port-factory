@@ -17,7 +17,7 @@
 //! pins, bounded recursion and allocations, checked unaligned reads, output
 //! revalidation, and validated variant handling with rollback.
 //!
-//! `#417` (`PSCreateItemStoresFromDelegate`, RVA `0x2d4f0`) remains unclaimed:
+//! `ord315` forwards the direct branch of `#417` (RVA `0x2d4f0`) to `#400`;
 //! outside its bypass flags it requires `CItemFallbackPropertyStore` (86
 //! `CCalc*` calculated-property helpers) and `CPropertyStoreOverFolder`
 //! (`IShellFolder2::GetDetailsEx`/`GetDetailsOf`/PIDL cloning).
@@ -108,7 +108,7 @@ unsafe fn readable(ptr: *const u8, len: usize) -> bool {
 }
 
 #[inline]
-unsafe fn writable(ptr: *mut u8, len: usize) -> bool {
+pub(super) unsafe fn writable(ptr: *mut u8, len: usize) -> bool {
     len > 0
         && (ptr as usize).checked_add(len).is_some()
         && crate::user32::guest::valid(ptr as usize, len, true)
@@ -285,7 +285,7 @@ unsafe fn call_com_slot(obj: *mut c_void, slot: usize, args: &[u64]) -> Result<u
     ))
 }
 
-unsafe fn safe_release_raw(obj: *mut c_void) {
+pub(super) unsafe fn safe_release_raw(obj: *mut c_void) {
     if let Some(target) = com_method_target(obj, 2) {
         let _ = crate::call_guest8(target, obj as u64, 0, 0, 0, 0, 0, 0, 0);
     }

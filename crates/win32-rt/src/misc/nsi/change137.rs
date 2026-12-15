@@ -242,8 +242,8 @@ thread_local! {
     static DISPATCH_DEPTH: Cell<usize> = const { Cell::new(0) };
 }
 
-fn lock_registry() -> std::sync::MutexGuard<'static, Registry> {
-    REGISTRY.lock().unwrap_or_else(|e| e.into_inner())
+fn lock_registry() -> crate::thread::DeferLockGuard<std::sync::MutexGuard<'static, Registry>> {
+    crate::thread::defer_lock(&REGISTRY)
 }
 
 fn spans_overlap(a: usize, a_len: usize, b: usize, b_len: usize) -> bool {
@@ -524,6 +524,30 @@ pub(in crate::misc) fn notify_ipv6_unicast(luid: u64, addr: [u8; 16], notificati
 /// Notify subscribers of a guest IPv4 forward route mutation (`NSI_IP_FORWARD_TABLE`).
 /// Callers MUST drop internal locks (`TABLES` / `GUEST_NETIO`) before invoking.
 pub(in crate::misc) fn notify_ipv4_route(
+    luid: u64,
+    prefix: [u8; 4],
+    prefix_len: u8,
+    next_hop: [u8; 4],
+    notification: DWORD,
+) {
+    super::notify::route_changed(false);
+    dispatch_ipv4_route(luid, prefix, prefix_len, next_hop, notification);
+}
+
+/// Server 2003 AddRoute/DeleteRoute flag 2 suppresses the second IP
+/// change list, without suppressing the normal route table notification.
+pub(in crate::misc) fn notify_ipv4_route_restricted(
+    luid: u64,
+    prefix: [u8; 4],
+    prefix_len: u8,
+    next_hop: [u8; 4],
+    notification: DWORD,
+) {
+    super::notify::route_changed(true);
+    dispatch_ipv4_route(luid, prefix, prefix_len, next_hop, notification);
+}
+
+fn dispatch_ipv4_route(
     luid: u64,
     prefix: [u8; 4],
     prefix_len: u8,
@@ -859,7 +883,8 @@ pub unsafe extern "win64" fn NsiDeregisterChangeNotificationEx(
 
     let handle = p.notification_handle as usize;
     let me = std::thread::current().id();
-    let mut reg = lock_registry();
+    let _defer = crate::thread::TerminateDeferGuard::enter();
+    let mut reg = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
     let matches = reg
         .active
         .get(&handle)
@@ -878,9 +903,17 @@ pub unsafe extern "win64" fn NsiDeregisterChangeNotificationEx(
             .get(&handle)
             .is_some_and(|s| s.invoking_threads.iter().any(|&t| t != me))
         {
-            reg = DRAIN_CV.wait(reg).unwrap_or_else(|e| e.into_inner());
+            if crate::thread::is_current_terminate_requested() {
+                break;
+            }
+            reg = DRAIN_CV
+                .wait_timeout(reg, std::time::Duration::from_millis(5))
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
         }
     }
+    drop(reg);
+    drop(_defer);
     ERROR_SUCCESS
 }
 
@@ -2156,6 +2189,245 @@ mod tests {
             );
             assert_eq!(DeleteIPAddress(nte2), ERROR_SUCCESS);
             assert!(rec_ucast.take().is_empty());
+        }
+    }
+
+    #[test]
+    fn restricted_and_unrestricted_ipv4_route_mutations_dispatch_callbacks_and_update_generations() {
+        let _serial = serial_guard();
+        let _token = crate::advapi32::test_admin_token();
+        let cb = record_cb as *const () as usize;
+        let rec = Recorder::new();
+
+        unsafe {
+            let mut h_route = null_mut();
+            assert_eq!(
+                NsiRegisterChangeNotification(
+                    &NPI_MS_IPV4_MODULEID,
+                    NSI_IP_FORWARD_TABLE,
+                    cb,
+                    0,
+                    (&rec as *const Recorder).cast_mut().cast(),
+                    &mut h_route,
+                ),
+                ERROR_SUCCESS
+            );
+            let _guard = SubGuard {
+                module: NPI_MS_IPV4_MODULEID,
+                table: NSI_IP_FORWARD_TABLE,
+                handle: h_route,
+            };
+
+            let (all0, sub0) = super::super::notify::route_generations();
+            notify_ipv4_route_restricted(
+                0x42,
+                [198, 51, 100, 0],
+                24,
+                [198, 51, 100, 1],
+                NSI_ADD_INSTANCE,
+            );
+            assert_eq!(super::super::notify::route_generations(), (all0 + 1, sub0));
+
+            notify_ipv4_route(
+                0x42,
+                [198, 51, 100, 0],
+                24,
+                [0; 4],
+                NSI_DELETE_INSTANCE,
+            );
+            assert_eq!(super::super::notify::route_generations(), (all0 + 2, sub0 + 1));
+
+            let events = rec.take();
+            assert_eq!(
+                events.iter().map(|e| e.notification).collect::<Vec<_>>(),
+                vec![NSI_ADD_INSTANCE, NSI_DELETE_INSTANCE]
+            );
+            let k0 = (events[0].key.as_ptr() as *const NsiIpv4ForwardKey).read_unaligned();
+            assert_eq!(
+                (k0.luid, k0.prefix, k0.prefix_len, k0.next_hop),
+                (0x42, [198, 51, 100, 0], 24, [198, 51, 100, 1])
+            );
+            let k1 = (events[1].key.as_ptr() as *const NsiIpv4ForwardKey).read_unaligned();
+            assert_eq!(
+                (k1.luid, k1.prefix, k1.prefix_len, k1.next_hop),
+                (0x42, [198, 51, 100, 0], 24, [0; 4])
+            );
+
+            // Real SetIpMultihopRouteEntryToStack vs Create/DeleteIpForwardEntry on loopback.
+            let ifaces = try_enumerate_host_interfaces().unwrap();
+            let lo = ifaces.iter().find(|i| i.is_loopback()).unwrap();
+            let dest = [198, 51, 100, 128];
+            let mask = [255, 255, 255, 192];
+            let metric = lo.metric().saturating_add(30);
+
+            let build_multihop = |kind: u32, proto: u32, metric1: u32| -> [u8; 76] {
+                let words: [u32; 13] = [
+                    u32::from_ne_bytes(dest),
+                    lo.index,
+                    metric1,
+                    u32::MAX,
+                    u32::MAX,
+                    u32::MAX,
+                    0,
+                    kind,
+                    proto,
+                    0,
+                    u32::from_ne_bytes(mask),
+                    u32::MAX,
+                    0,
+                ];
+                let mut buf = [0u8; 76];
+                buf[0..4].copy_from_slice(&1u32.to_le_bytes());
+                buf[4..8].copy_from_slice(&0u32.to_le_bytes());
+                for (i, w) in words.iter().enumerate() {
+                    let at = 8 + i * 4;
+                    buf[at..at + 4].copy_from_slice(&w.to_le_bytes());
+                }
+                buf
+            };
+
+            let mh_add = build_multihop(3, 3, metric);
+            let mh_del = build_multihop(2, 0, 0);
+            struct CleanupMultihop([u8; 76]);
+            impl Drop for CleanupMultihop {
+                fn drop(&mut self) {
+                    unsafe {
+                        let _ = iphlpapi::SetIpMultihopRouteEntryToStack(self.0.as_ptr());
+                    }
+                }
+            }
+            let _cleanup = CleanupMultihop(mh_del);
+
+            let (all1, sub1) = super::super::notify::route_generations();
+            assert_eq!(
+                iphlpapi::SetIpMultihopRouteEntryToStack(mh_add.as_ptr()),
+                ERROR_SUCCESS
+            );
+            assert_eq!(
+                iphlpapi::SetIpMultihopRouteEntryToStack(mh_del.as_ptr()),
+                ERROR_SUCCESS
+            );
+            assert_eq!(super::super::notify::route_generations(), (all1 + 2, sub1));
+            let mh_events = rec.take();
+            assert_eq!(
+                mh_events.iter().map(|e| e.notification).collect::<Vec<_>>(),
+                vec![NSI_ADD_INSTANCE, NSI_DELETE_INSTANCE]
+            );
+            let mk0 = (mh_events[0].key.as_ptr() as *const NsiIpv4ForwardKey).read_unaligned();
+            assert_eq!((mk0.luid, mk0.prefix, mk0.prefix_len), (lo.luid(), dest, 26));
+
+            let mut fwd = [0u32; 14];
+            fwd[0] = u32::from_ne_bytes(dest);
+            fwd[1] = u32::from_ne_bytes(mask);
+            fwd[4] = lo.index;
+            fwd[5] = 3; // MIB_IPROUTE_TYPE_DIRECT
+            fwd[6] = 3; // MIB_IPROUTE_PROTO_NETMGMT
+            fwd[9] = metric;
+            assert_eq!(CreateIpForwardEntry(fwd.as_ptr().cast()), ERROR_SUCCESS);
+            assert_eq!(DeleteIpForwardEntry(fwd.as_ptr().cast()), ERROR_SUCCESS);
+            assert_eq!(
+                super::super::notify::route_generations(),
+                (all1 + 4, sub1 + 2)
+            );
+            let std_events = rec.take();
+            assert_eq!(
+                std_events.iter().map(|e| e.notification).collect::<Vec<_>>(),
+                vec![NSI_ADD_INSTANCE, NSI_DELETE_INSTANCE]
+            );
+        }
+    }
+
+    #[test]
+    fn deregister_drain_wait_is_cancellation_safe_under_terminate_thread() {
+        let _serial = serial_guard();
+        struct BlockCtx {
+            entered: mpsc::Sender<()>,
+            release: Mutex<mpsc::Receiver<()>>,
+        }
+        unsafe extern "win64" fn block_cb(
+            ctx: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+            _: u64,
+        ) -> u64 {
+            let bc = &*(ctx as *const BlockCtx);
+            let _ = bc.entered.send(());
+            let _ = bc
+                .release
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .recv_timeout(Duration::from_secs(5));
+            0
+        }
+
+        unsafe {
+            let (tx_in, rx_in) = mpsc::channel();
+            let (tx_rel, rx_rel) = mpsc::channel();
+            let bctx = Arc::new(BlockCtx {
+                entered: tx_in,
+                release: Mutex::new(rx_rel),
+            });
+            let mut h = null_mut();
+            assert_eq!(
+                NsiRegisterChangeNotification(
+                    &NPI_MS_IPV4_MODULEID,
+                    NSI_IP_NEIGHBOUR_TABLE,
+                    block_cb as *const () as usize,
+                    0,
+                    Arc::as_ptr(&bctx).cast_mut().cast(),
+                    &mut h
+                ),
+                ERROR_SUCCESS
+            );
+            let h_val = h as usize;
+            let producer = std::thread::spawn(move || {
+                notify_ipv4_neighbour(1, [192, 0, 2, 77], NSI_ADD_INSTANCE);
+            });
+            rx_in.recv_timeout(Duration::from_secs(5)).unwrap();
+
+            let dereg_obj = crate::thread::spawn(
+                Box::new(move || {
+                    NsiDeregisterChangeNotification(
+                        &NPI_MS_IPV4_MODULEID,
+                        NSI_IP_NEIGHBOUR_TABLE,
+                        h_val as HANDLE,
+                    )
+                }),
+                64 * 1024,
+                false,
+                false,
+            )
+            .expect("spawn deregister thread");
+            let h_thread = handles::insert(dereg_obj);
+
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !lock_registry().deregistering.contains_key(&h_val) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "deregister thread did not enter drain wait"
+                );
+                std::thread::yield_now();
+            }
+
+            assert_eq!(
+                crate::kernel32::threads::TerminateThread(h_thread, 0x5151),
+                crate::types::TRUE
+            );
+            assert!(matches!(
+                handles::wait_single_handle(h_thread, Some(Duration::from_secs(5)), false),
+                handles::WaitResult::Object(0)
+            ));
+            assert!(handles::close(h_thread));
+
+            // Registry lock must remain healthy and in-flight callback still tracked until it exits.
+            assert!(lock_registry().deregistering.contains_key(&h_val));
+            tx_rel.send(()).unwrap();
+            producer.join().unwrap();
+            assert!(!lock_registry().deregistering.contains_key(&h_val));
         }
     }
 }

@@ -9,14 +9,22 @@ use crate::types::{HRESULT, LPVOID, S_OK};
 const CLASS_E_CLASSNOTAVAILABLE: HRESULT = 0x8004_0111u32 as i32;
 
 pub static EXTRA_EXPORTS: &[crate::Export] = &[
+    crate::Export { name: "#8", ptr: crate::Ptr(mapi32::omi196::ordinal8 as *const ()) },
+    crate::Export { name: "LAUNCHWIZARD", ptr: crate::Ptr(mapi32::omi196::launch_wizard as *const ()) },
+    crate::Export { name: "LaunchWizard@20", ptr: crate::Ptr(mapi32::omi196::launch_wizard as *const ()) },
+    crate::Export { name: "InstallFilterHook@4", ptr: crate::Ptr(mapi32::omi196::install_filter_hook as *const ()) },
     crate::Export { name: "PRProviderInit", ptr: crate::Ptr(mapi32::omi196::PRProviderInit as *const ()) },
     crate::Export { name: "HrGetOmiProvidersFlags", ptr: crate::Ptr(mapi32::omi196::HrGetOmiProvidersFlags as *const ()) },
     crate::Export { name: "HrGetOmiProvidersFlags@8", ptr: crate::Ptr(mapi32::omi196::HrGetOmiProvidersFlags as *const ()) },
     crate::Export { name: "HrSetOmiProvidersFlagsInvalid", ptr: crate::Ptr(mapi32::omi196::HrSetOmiProvidersFlagsInvalid as *const ()) },
     crate::Export { name: "HrSetOmiProvidersFlagsInvalid@4", ptr: crate::Ptr(mapi32::omi196::HrSetOmiProvidersFlagsInvalid as *const ()) },
+    crate::Export { name: "BMAPISendMail", ptr: crate::Ptr(mapi32::mapi132::send339::BMAPISendMail as *const ()) },
+    crate::Export { name: "BMAPIAddress", ptr: mapi32::mapi132::address351::ADDRESS_ENTRY },
+    crate::Export { name: "BMAPIGetAddress", ptr: crate::Ptr(mapi32::mapi132::address351::BMAPIGetAddress as *const ()) },
     crate::Export { name: "BMAPISaveMail", ptr: crate::Ptr(mapi32::mapi132::BMAPISaveMail as *const ()) },
     crate::Export { name: "BMAPIReadMail", ptr: crate::Ptr(mapi32::mapi132::BMAPIReadMail as *const ()) },
     crate::Export { name: "BMAPIGetReadMail", ptr: crate::Ptr(mapi32::mapi132::BMAPIGetReadMail as *const ()) },
+    crate::Export { name: "BMAPIDetails", ptr: crate::Ptr(mapi32::details270::BMAPIDetails as *const ()) },
     crate::Export { name: "BMAPIFindNext", ptr: crate::Ptr(mapi32::mapi132::BMAPIFindNext as *const ()) },
     crate::Export { name: "BMAPIResolveName", ptr: crate::Ptr(mapi32::mapi132::BMAPIResolveName as *const ()) },
     crate::Export { name: "FtDivFtBogus@20", ptr: crate::Ptr(mapi32::unk98::FtDivFtBogus as *const ()) },

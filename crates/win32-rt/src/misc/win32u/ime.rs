@@ -21,6 +21,9 @@ pub unsafe extern "win64" fn NtUserSetImeHotKey(
 }
 
 pub unsafe extern "win64" fn NtUserCreateInputContext(client: usize) -> usize {
+    if !imm463::require_imm() {
+        return 0;
+    }
     if client == 0 {
         crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
         return 0;
@@ -37,6 +40,9 @@ pub unsafe extern "win64" fn NtUserCreateInputContext(client: usize) -> usize {
 }
 
 pub unsafe extern "win64" fn NtUserDestroyInputContext(handle: usize) -> BOOL {
+    if !imm463::require_imm() {
+        return FALSE;
+    }
     // ImmLockIMC exposes the actual backing buffer, so keep it live while
     // locked. IMM32 also protects the thread default and foreign owners.
     imm32::destroy_input_context(handle, true)
@@ -47,6 +53,9 @@ pub unsafe extern "win64" fn NtUserUpdateInputContext(
     attribute: u32,
     value: usize,
 ) -> BOOL {
+    if !imm463::require_imm() {
+        return FALSE;
+    }
     // Wine's private update selector zero writes a client cookie. Query's
     // native selector zero remains the owning PID, never a guest address.
     if attribute != 0 {
@@ -65,7 +74,9 @@ pub unsafe extern "win64" fn NtUserUpdateInputContext(
 /// Like Wine's winemac.drv/ime.c, discard marked text on close. Do not
 /// change the context's open flag here, as this is a driver notification.
 pub unsafe extern "win64" fn NtUserNotifyIMEStatus(hwnd: HWND, status: u32) {
-    if status != 0 || window::get(hwnd as usize).is_none_or(|w| w.tid != crate::teb::thread_id()) {
+    if window::get(hwnd as usize).is_none_or(|w| w.tid != crate::teb::thread_id())
+        || !imm463::require_imm() || status != 0
+    {
         return;
     }
     let saved = crate::teb::last_error();
@@ -81,6 +92,9 @@ pub unsafe extern "win64" fn NtUserNotifyIMEStatus(hwnd: HWND, status: u32) {
 }
 
 pub unsafe extern "win64" fn NtUserQueryInputContext(handle: usize, attribute: u32) -> usize {
+    if !imm463::require_imm() {
+        return 0;
+    }
     let Some(owner) = imm32::context_owner(handle) else {
         crate::teb::set_last_error(err::ERROR_INVALID_HANDLE);
         return 0;
@@ -130,7 +144,7 @@ pub unsafe extern "win64" fn NtUserBuildHimcList(
 ) -> NTSTATUS {
     const STATUS_UNSUCCESSFUL: NTSTATUS = 0xc000_0001u32 as i32;
     const STATUS_INVALID_PARAMETER: NTSTATUS = 0xc000_000du32 as i32;
-    if out.is_null() {
+    if !imm463::require_imm() || out.is_null() {
         return STATUS_UNSUCCESSFUL;
     }
     if !gdi32::guest_buffer(size, 1, true) {

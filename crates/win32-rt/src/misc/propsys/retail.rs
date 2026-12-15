@@ -21,9 +21,8 @@
 //!
 //! Strictly guest-local: operates only on existing guest property stores,
 //! `IPropertyChange`/`IPropertyChangeArray`, `IStream`, guest `HKLM` registry
-//! (`KindMap`), and bounded unaligned guest memory buffers. Remaining
-//! undocumented internal class factories (`#400`, `#415`, `#416`, `#417`) stay
-//! unclaimed Wine exception thunks.
+//! (`KindMap`), and bounded unaligned guest memory buffers. See `props163`
+//! and `ord315` for the ordinal-only property provider factories.
 //! SPDX-License-Identifier: LGPL-2.1-or-later
 
 use super::*;

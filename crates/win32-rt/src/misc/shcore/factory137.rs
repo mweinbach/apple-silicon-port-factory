@@ -29,11 +29,6 @@
 //!     registers an `IScaleChangeSink` (slot 3: `HRESULT ScaleChanged(UINT)`)
 //!     on `DEVICE_PRIMARY` (0) or `DEVICE_IMMERSIVE` (1), revocable via
 //!     `RevokeScaleChangeNotifications(device, cookie)`.
-//!
-//! Intentionally withheld candidates (no invented interfaces or constant no-ops):
-//! - `#117 CreateRandomAccessStreamOnPlaceholderFile` (10.0.26100 RVA `0x787e0`):
-//!   requires undocumented Cloud Files placeholder hydration COM interfaces
-//!   (`c8b34e60-...`, `3bbe1335-...`, `ae9d26fb-...`) and `cldflt.sys` hydration.
 
 use crate::com::{
     com_call_qi, com_call_release, guid, register_vtable_once, Guid, IID_IAgileObject,

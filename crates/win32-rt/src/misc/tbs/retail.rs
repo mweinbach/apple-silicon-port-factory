@@ -10,10 +10,8 @@
 //!   filters the log with PCR mask `0xF77F`, replays PCRs 0..23 using BCrypt,
 //!   and serializes `PCP_PLATFORM_ATTESTATION_BLOB` / `BLOB2`.
 //!
-//! Hardware/driver/identity exports (`GetDeviceIDWithTimeout`,
-//! `Tbsip_Submit_Command_NonBlocking`, `Tbsip_TestInterruptInformation`,
-//! `Tbsip_TestMorBit`) depend on a TPM device/driver or AIK provisioning
-//! service and remain withheld as stubs.
+//! `Tbsip_Submit_Command_NonBlocking`, `Tbsip_TestInterruptInformation` and
+//! `Tbsip_TestMorBit` depend on a TPM driver. See digest611 for cached reads.
 
 use crate::kernel32::guest::{wide, writable};
 use crate::kernel32::memory::{guest_io_accessible, read_guest_io_bytes, write_guest_io_bytes};
@@ -1167,6 +1165,7 @@ mod tests {
     #[test]
     fn retail_tbs_exports_registered_and_withheld_stay_stubs() {
         for (name, expected) in [
+            ("GetDeviceIDWithTimeout", super::super::GetDeviceIDWithTimeout as *const ()),
             ("Tbsi_ShaHash", Tbsi_ShaHash as *const ()),
             ("Tbsi_FilterLog", Tbsi_FilterLog as *const ()),
             (
@@ -1180,7 +1179,6 @@ mod tests {
         }
 
         for withheld in [
-            "GetDeviceIDWithTimeout",
             "Tbsip_Submit_Command_NonBlocking",
             "Tbsip_TestInterruptInformation",
             "Tbsip_TestMorBit",

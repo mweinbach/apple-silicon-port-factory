@@ -2,37 +2,6 @@
 
 use super::*;
 
-/// The private ABI in Wine dlls/user32/input.c uses six opaque arguments
-/// and a UINT_PTR result. dlls/user32/tests/input.c test_DelegateInput
-/// records the Windows null-call rejection, which Wine itself marks TODO.
-/// No verified contract describes the data behind a non-null argument.
-pub unsafe extern "win64" fn DelegateInput(
-    a: LPVOID,
-    b: LPVOID,
-    c: LPVOID,
-    d: LPVOID,
-    e_arg: LPVOID,
-    f: LPVOID,
-) -> usize {
-    if [a, b, c, d, e_arg, f].iter().all(|p| p.is_null()) {
-        return 0;
-    }
-    log::warn!(
-        "user32!DelegateInput({a:p}, {b:p}, {c:p}, {d:p}, {e_arg:p}, {f:p}): no guest delegated input endpoint"
-    );
-    set_error(e::CALL_NOT_IMPLEMENTED);
-    0
-}
-
-/// There can be no active lease for the null pair. Never dereference
-/// undocumented arguments or impersonate a supported input delegate.
-pub unsafe extern "win64" fn UndelegateInput(a: LPVOID, b: LPVOID) {
-    if !a.is_null() || !b.is_null() {
-        log::warn!("user32!UndelegateInput({a:p}, {b:p}): no guest delegated input endpoint");
-        set_error(e::CALL_NOT_IMPLEMENTED);
-    }
-}
-
 // user32.spec #2704 (NONAME). Chromium ui/views/win/hwnd_message_handler.cc
 // uses an LRESULT (WINAPI *)(HWND, BOOL) in pre-PMv2 top-level window setup.
 // The private opt-in is separate from automatic PMv2 child notifications.
@@ -167,6 +136,10 @@ mod tests {
         for (slot, name) in [
             (2503, "DelegateInput"),
             (2504, "UndelegateInput"),
+            (2505, "HandleDelegatedInput"),
+            (2800, "ShellHandwritingDelegateInput"),
+            (2801, "ShellHandwritingUndelegateInput"),
+            (2802, "ShellHandwritingHandleDelegatedInput"),
             (2665, "SetAdditionalForegroundBoostProcesses"),
             (2689, "RegisterPrecisionTouchpadWindow"),
         ] {
@@ -189,23 +162,15 @@ mod tests {
     }
 
     #[test]
-    fn null_input_delegation_rejected_without_touching_last_error() {
+    fn input_delegation_validates_window_before_flags() {
         unsafe {
             let p = null_mut();
             crate::teb::set_last_error(0x1234);
-            assert_eq!(DelegateInput(p, p, p, p, p, p), 0);
-            UndelegateInput(p, p);
-            assert_eq!(crate::teb::last_error(), 0x1234);
-            let mut guard = [0xacu8; 9];
-            assert_eq!(
-                DelegateInput(p, p, p, p, p, guard.as_mut_ptr().add(1).cast()),
-                0
-            );
-            assert_eq!(crate::teb::last_error(), e::CALL_NOT_IMPLEMENTED);
+            assert_eq!(DelegateInput(0, 0, 0, p, 0), FALSE);
+            assert_eq!(crate::teb::last_error(), e::INVALID_WINDOW_HANDLE);
             crate::teb::set_last_error(0);
-            UndelegateInput(guard.as_mut_ptr().add(1).cast(), p);
-            assert_eq!(crate::teb::last_error(), e::CALL_NOT_IMPLEMENTED);
-            assert_eq!(guard, [0xac; 9]);
+            assert_eq!(UndelegateInput(p, 0), FALSE);
+            assert_eq!(crate::teb::last_error(), e::INVALID_WINDOW_HANDLE);
         }
     }
 

@@ -25,8 +25,11 @@ mod sdb52;
 mod sdb98;
 mod shim182;
 mod app196;
-pub use app196::{SdbShowApphelpDialog, SdbShowApphelpFromQuery};
 // @exports SdbShowApphelpDialog SdbShowApphelpFromQuery
+pub use app196::{SdbShowApphelpDialog, SdbShowApphelpFromQuery};
+mod notify383;
+// @exports SdbApphelpNotify
+pub use notify383::SdbApphelpNotify;
 pub use shim182::{
     SdbDumpSearchPathPartCaches, SdbGetShowDebugInfoOption, SdbGetShowDebugInfoOptionValue,
     SdbSetApphelpDebugParameters,
@@ -56,6 +59,9 @@ pub use apphelp_attrs::ShimDbgPrint;
 mod cache;
 // @exports ShimDumpCache
 pub use cache::ShimDumpCache;
+mod cache383;
+// @exports ApphelpUpdateCacheEntry
+pub use cache383::ApphelpUpdateCacheEntry;
 
 mod file;
 use file::guest_bytes;
@@ -1208,6 +1214,8 @@ pub unsafe extern "win64" fn SetPermLayerState(
     } else {
         st.perm_layers.insert(key, list.join(" "));
     }
+    drop(st);
+    let _ = ApphelpUpdateCacheEntry(path, INVALID_HANDLE_VALUE, TRUE, FALSE);
     TRUE
 }
 
@@ -1233,7 +1241,12 @@ pub unsafe extern "win64" fn SetPermLayers(
     layers: LPCWSTR,
     machine: BOOL,
 ) -> BOOL {
-    SdbSetPermLayerKeys(path, layers, machine)
+    if path.is_null() || layers.is_null() {
+        return FALSE;
+    }
+    let result = SdbSetPermLayerKeys(path, layers, machine);
+    let _ = ApphelpUpdateCacheEntry(path, INVALID_HANDLE_VALUE, TRUE, FALSE);
+    result
 }
 
 pub unsafe extern "win64" fn SdbGetMatchingExe(

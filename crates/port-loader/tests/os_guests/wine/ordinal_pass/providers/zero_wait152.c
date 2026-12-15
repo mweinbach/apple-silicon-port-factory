@@ -147,6 +147,7 @@ int main(void) {
     CHECK(MsgWaitForMultipleObjectsEx(0, NULL, 20, 0, 0) == WAIT_TIMEOUT);
 
     // 4. Final detach (1 -> 0) from peer wakes blocking NtUserMsgWaitForMultipleObjectsEx.
+    CHECK(NtUserSetWaitForQueueAttach(TRUE) == TRUE);
     trigger_peer(&ctx, 2);
     CHECK(NtUserMsgWaitForMultipleObjectsEx(1, &unsig, 3000, 0, 0) == WAIT_OBJECT_0 + 1);
     CHECK(WaitForSingleObject(ctx.done_ev, 5000) == WAIT_OBJECT_0);
@@ -155,6 +156,7 @@ int main(void) {
     CHECK(MsgWaitForMultipleObjectsEx(0, NULL, 0, 0, 0) == WAIT_TIMEOUT);
 
     // 5. New attach (0 -> 1) from peer wakes blocking MsgWaitForMultipleObjectsEx.
+    CHECK(NtUserSetWaitForQueueAttach(TRUE) == TRUE);
     trigger_peer(&ctx, 1);
     CHECK(MsgWaitForMultipleObjectsEx(1, &unsig, 3000, 0, 0) == WAIT_OBJECT_0 + 1);
     CHECK(WaitForSingleObject(ctx.done_ev, 5000) == WAIT_OBJECT_0);
@@ -166,7 +168,7 @@ int main(void) {
     CHECK(NtUserThreadMessageQueueAttached(0) == FALSE);
 
     // 6. MWMO_WAITFORQUEUEATTACH (0x8) wakes even when bit 10 was 0 and
-    //    persistently enables bit 10 for subsequent waits.
+    //    clears the enable on return, leaving future transitions latched.
     CHECK(NtUserSetWaitForQueueAttach(FALSE) == TRUE);
     trigger_peer(&ctx, 1);
     CHECK(NtUserMsgWaitForMultipleObjectsEx(0, NULL, 3000, 0, MWMO_WAITFORQUEUEATTACH) == WAIT_OBJECT_0);
@@ -174,6 +176,8 @@ int main(void) {
     CHECK(ctx.last_ok == TRUE);
     CHECK(NtUserThreadMessageQueueAttached(0) == TRUE);
     CHECK(AttachThreadInput(ctx.peer_tid, ctx.main_tid, FALSE) == TRUE);
+    CHECK(MsgWaitForMultipleObjectsEx(0, NULL, 0, 0, 0) == WAIT_TIMEOUT);
+    CHECK(NtUserSetWaitForQueueAttach(TRUE) == TRUE);
     CHECK(MsgWaitForMultipleObjectsEx(0, NULL, 0, 0, 0) == WAIT_OBJECT_0);
     CHECK(NtUserThreadMessageQueueAttached(0) == FALSE);
     CHECK(NtUserSetWaitForQueueAttach(FALSE) == TRUE);

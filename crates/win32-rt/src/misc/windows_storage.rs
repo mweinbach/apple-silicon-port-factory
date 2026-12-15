@@ -36,6 +36,9 @@ mod storage_properties;
 mod storage_arrays;
 mod storage_files;
 mod storage_cached;
+pub(super) mod profile498;
+pub use profile498::CPrivateProfileCache_Save;
+// @exports CPrivateProfileCache_Save
 pub use storage_cached::*;
 // @exports CCachedShellItem_CreateInstance CCollectionFactory_CreateInstance CDesktopFolder_CreateInstanceWithBindContext
 // @exports CFSFolder_CreateFolder STORAGE_CEnumFiles_CreateInstance
@@ -46,18 +49,38 @@ mod storage_links;
 pub use storage_links::*;
 // @exports CreateLocalizationDesktopIni DeserializeTextToLink SerializeLinkToText
 mod storage_recent;
+mod dest411;
+pub use dest411::STORAGE_ClearDestinationsForAllApps;
+// @exports STORAGE_ClearDestinationsForAllApps
 mod scache110;
+mod scn389;
 mod mru115;
 mod files124;
 mod prop171;
 mod persist171;
 mod status182;
 mod undo200;
+mod keys448;
+// @exports STORAGE_FillResultWithNullForKeys
+pub use keys448::STORAGE_FillResultWithNullForKeys;
+pub(in crate::misc) use undo200::GuestStringResourceStore;
 pub use undo200::GetFileUndoText;
 // @exports GetFileUndoText
 mod confirm213;
+mod confirm273;
+// @exports STORAGE_SHConfirmOperation
+pub use confirm273::STORAGE_SHConfirmOperation;
+pub(super) use confirm213::present_modal_dialog;
 mod icon213;
 mod assoc213;
+mod assoc469;
+pub(in crate::misc) use assoc469::{is_library_file, LIBRARY_FOLDER};
+pub use assoc469::{
+    CheckSmartScreenWithAltFile, PathContainedByManifestedKnownFolder_FullTrustCaller_ForPackage,
+    QueryStorageAccess_FullTrustCaller_ForToken, DataAccessCaches_InvalidateForLibrary,
+};
+// @exports CheckSmartScreenWithAltFile PathContainedByManifestedKnownFolder_FullTrustCaller_ForPackage
+// @exports QueryStorageAccess_FullTrustCaller_ForToken DataAccessCaches_InvalidateForLibrary
 mod links213;
 mod date226;
 mod element226;
@@ -66,6 +89,9 @@ mod views226;
 mod list244;
 mod parser256;
 mod transfer256;
+mod cache269;
+pub use cache269::GetCachedFileUpdateInformation;
+// @exports GetCachedFileUpdateInformation
 pub use confirm213::SHSysErrorMessageBox;
 // @exports SHSysErrorMessageBox
 pub use status182::{CFileOperationRecorder_CreateInstance, STORAGE_CStatusProvider_CreateInstance};
@@ -124,6 +150,7 @@ pub use items63::*;
 // @exports STORAGE_CStorageItem_GetValidatedStorageItem CStorageItem_GetValidatedStorageItemObject STORAGE_CStorageItem_GetValidatedStorageItemObject
 mod storage_path;
 pub use storage_items::{
+    CreateStorageItemFromPath_PartialTrustCaller, STORAGE_CreateStorageItemFromPath_PartialTrustCaller,
     CreateStorageItemFromPath_FullTrustCaller, SHCreateItemWithParentAndChildId,
     SHCreateShellItemArrayWithFolderParent, STORAGE_CreateStorageItemFromPath_FullTrustCaller,
     STORAGE_GetShellItemFromStorageItem, STORAGE_SHGetDesktopFolderWorker,
@@ -133,6 +160,7 @@ pub use storage_path::{
     IsNameListedUnderKey, SetThreadFlags,
 };
 // @exports CreateStorageItemFromPath_FullTrustCaller STORAGE_CreateStorageItemFromPath_FullTrustCaller
+// @exports CreateStorageItemFromPath_PartialTrustCaller STORAGE_CreateStorageItemFromPath_PartialTrustCaller
 // @exports SHCreateItemWithParentAndChildId SHCreateShellItemArrayWithFolderParent
 // @exports STORAGE_GetShellItemFromStorageItem STORAGE_SHGetDesktopFolderWorker
 // @exports GetFindDataForPath GetFindDataFromFileInformationByHandle GetThreadFlags HideExtension IsNameListedUnderKey SetThreadFlags
@@ -162,6 +190,8 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
     crate::Export { name: "#916", ptr: crate::Ptr(assoc213::sh_assoc_enum_handlers_for_protocol_by_application_internal as *const ()) },
     crate::Export { name: "#914", ptr: crate::Ptr(scache110::create_sort_column_array_from_list_desc as *const ()) },
     crate::Export { name: "#928", ptr: crate::Ptr(transfer256::sh_create_transfer_fallback as *const ()) },
+    crate::Export { name: "#1001", ptr: crate::Ptr(scn389::scn_system_initialize as *const ()) },
+    crate::Export { name: "#1002", ptr: crate::Ptr(scn389::scn_initialize_desktop as *const ()) },
     crate::Export { name: "#1003", ptr: crate::Ptr(scache110::sh_change_notify_autoplay_drive as *const ()) },
     crate::Export { name: "#243", ptr: crate::Ptr(storage_properties::sh_get_property_store_from_id_list as *const ()) },
     crate::Export { name: "#264", ptr: crate::Ptr(storage_properties::create_info_tip_from_item2 as *const ()) },
@@ -255,6 +285,7 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
 ];
 
 pub static ORDINALS: &[(u16, &str)] = &[
+    (127, "CPrivateProfileCache_Save"),
     (764, "#764"),
     (765, "#765"),
     (818, "#818"),
@@ -274,6 +305,8 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (916, "#916"),
     (914, "#914"),
     (928, "#928"),
+    (1001, "#1001"),
+    (1002, "#1002"),
     (1003, "#1003"),
     (2, "SHChangeNotifyRegister"),
     (4, "SHChangeNotifyDeregister"),
@@ -281,6 +314,7 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (6, "CreateStorageItemFromPath_FullTrustCaller_ForPackage"),
     (7, "GatherProviderSettings"),
     (8, "GetUserChoiceForUrl"),
+    (9, "PathContainedByManifestedKnownFolder_FullTrustCaller_ForPackage"),
     (10, "RegisterChangeNotifications"),
     (11, "UnregisterChangeNotifications"),
     (27, "ILSaveToStream"),
@@ -330,6 +364,7 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (913, "#913"),
     (923, "#923"),
     (925, "CreateStorageItemFromShellItem_FullTrustCaller_ForPackage"),
+    (938, "GetCachedFileUpdateInformation"),
     (942, "CreateStorageItemFromShellItem"),
     (943, "CreateExtrinsicPropertyStore"),
     (945, "GetInfoForFileInUse"),

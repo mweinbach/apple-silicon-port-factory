@@ -10,7 +10,10 @@
 //! Guest memory I/O is unaligned and bounds-checked, and caller-supplied COM
 //! callbacks are validated before dispatch.
 
-use super::frames::{dcomp_frame_stats_to_le_bytes, frame_statistics_snapshot};
+use super::frames::{
+    dcomp_frame_stats_to_le_bytes, frame_statistics_snapshot, D3D_FEATURE_LEVEL_11_0,
+    D3D_FEATURE_LEVEL_12_0,
+};
 use super::shared::{create_shared_visual, SharedVisual};
 use super::{
     register_iid_names, visual_vtbl, DCompDeviceObj, VisualInner, VisualState,
@@ -33,8 +36,6 @@ use std::ptr::null_mut;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
 
-const D3D_FEATURE_LEVEL_11_0: u32 = 0xB000;
-const D3D_FEATURE_LEVEL_12_0: u32 = 0xC000;
 const DUPLICATE_SAME_ACCESS: u32 = 0x0002;
 const CURRENT_PROCESS_HANDLE: HANDLE = (-1isize) as HANDLE;
 const HRESULT_FROM_NT_ACCESS_VIOLATION: HRESULT = 0xD000_0005u32 as i32;

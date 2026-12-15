@@ -9,7 +9,7 @@ use crate::handles;
 use crate::kernel32::memory;
 use crate::ntdll::{
     STATUS_ACCESS_VIOLATION, STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER,
-    STATUS_OBJECT_TYPE_MISMATCH, STATUS_SUCCESS,
+    STATUS_SUCCESS,
 };
 use crate::types::{HANDLE, NTSTATUS};
 
@@ -19,6 +19,7 @@ pub unsafe extern "win64" fn NtDCompositionGetBatchId(
     out: *mut u32,
 ) -> NTSTATUS {
     if out.is_null() { return STATUS_INVALID_PARAMETER; }
+    if dconn::is_dwm_channel(channel) { return STATUS_INVALID_PARAMETER; }
     let Some(batch) = composition::channel_batch_id(channel) else {
         return STATUS_INVALID_HANDLE;
     };
@@ -35,14 +36,17 @@ pub unsafe extern "win64" fn NtDCompositionReleaseAllResources(
     channel: u32,
     pending: *mut u8,
 ) -> NTSTATUS {
+    if dconn::is_dwm_channel(channel) {
+        return STATUS_INVALID_PARAMETER;
+    }
     if !memory::guest_io_accessible(pending as usize, 1, true) {
         return STATUS_ACCESS_VIOLATION;
     }
-    if let Err(status) = composition::release_channel_resources(channel) {
-        return status;
-    }
-    // No deferred deletions in the guest section table.
-    match memory::write_guest_io_bytes(pending, &[0]) {
+    let has_deleted = match composition::release_channel_resources(channel) {
+        Ok(has_deleted) => has_deleted,
+        Err(status) => return status,
+    };
+    match memory::write_guest_io_bytes(pending, &[u8::from(has_deleted)]) {
         Ok(()) => STATUS_SUCCESS,
         Err(_) => STATUS_ACCESS_VIOLATION,
     }
@@ -51,12 +55,13 @@ pub unsafe extern "win64" fn NtDCompositionReleaseAllResources(
 /// Commits a guest-local DirectComposition channel batch.
 ///
 /// Validates the live channel handle from `NtDCompositionCreateChannel`,
-/// checks the optional batch ID, required sync byte and optional
-/// `DCompSynchronizationObject` handle (`sync_object`) before mutating state,
-/// commits `sync_object` (if supplied) or signals armed channel
-/// commit-completion events directly, advances the per-channel monotonic
-/// non-zero batch ID, and writes optional outputs using checked unaligned guest
-/// I/O without mutating caller `LastError`.
+/// checks the optional batch ID and required sync byte before mutating state.
+/// An uncommitted `sync_object` defers app completion until explicit
+/// `NtDCompositionCommitSynchronizationObject` without marking `sync_object`
+/// committed; an already-committed `sync_object` is ignored and commits
+/// unsynchronized. Advances the per-channel monotonic non-zero batch ID and
+/// writes optional outputs using checked unaligned guest I/O without mutating
+/// caller `LastError`.
 pub unsafe extern "win64" fn NtDCompositionCommitChannel(
     channel: HANDLE,
     out_batch_id: *mut u32,
@@ -71,6 +76,7 @@ pub unsafe extern "win64" fn NtDCompositionCommitChannel(
         return STATUS_INVALID_HANDLE;
     }
     let cid = raw_channel as u32;
+    if dconn::is_dwm_channel(cid) { return STATUS_INVALID_PARAMETER; }
     if composition::channel_batch_id(cid).is_none() {
         return STATUS_INVALID_HANDLE;
     }
@@ -85,39 +91,33 @@ pub unsafe extern "win64" fn NtDCompositionCommitChannel(
         return STATUS_ACCESS_VIOLATION;
     }
 
-    let sync_obj = if sync_object.is_null() {
-        None
-    } else if let Some(obj) = handles::get_as::<dconn::DCompSyncObject>(sync_object) {
-        if obj.committed() {
-            return STATUS_INVALID_PARAMETER;
-        }
-        Some(obj)
-    } else if handles::get(sync_object).is_some() {
-        return STATUS_OBJECT_TYPE_MISMATCH;
-    } else {
-        return STATUS_INVALID_HANDLE;
-    };
+    // CApplicationChannel::CommitChannel (26100 62120, 19041 4eda0)
+    // ignores failed optional sync resolution and already committed groups.
+    let sync_obj = handles::get_as::<dconn::DCompSyncObject>(sync_object)
+        .filter(|obj| !obj.committed());
 
     if !out_batch_id.is_null()
         && (out_in_sync as usize).wrapping_sub(out_batch_id as usize) < 4
     {
         return STATUS_INVALID_PARAMETER;
     }
-    let batch_id = match composition::commit_channel(cid, sync_obj.as_deref()) {
-        Ok(batch) => batch,
-        Err(status) => return status,
+    use crate::kernel32::guest::OutputBatch;
+    let flag = (out_in_sync as usize, 1);
+    let (single, pair) = if out_batch_id.is_null() {
+        (OutputBatch::capture([flag]), None)
+    } else {
+        (None, OutputBatch::capture([(out_batch_id as usize, 4), flag]))
     };
-
-    if !out_batch_id.is_null()
-        && memory::write_guest_io_bytes(out_batch_id.cast(), &batch_id.to_le_bytes()).is_err()
-    {
+    if single.is_none() && pair.is_none() {
         return STATUS_ACCESS_VIOLATION;
     }
-    if memory::write_guest_io_bytes(out_in_sync.cast(), &[0]).is_err()
-    {
-        return STATUS_ACCESS_VIOLATION;
+    match composition::commit_channel(cid, sync_obj, |id| {
+        single.is_some_and(|out| out.publish([&[0]]))
+            || pair.is_some_and(|out| out.publish([&id.to_le_bytes(), &[0]]))
+    }) {
+        Ok(_) => STATUS_SUCCESS,
+        Err(status) => status,
     }
-    STATUS_SUCCESS
 }
 
 #[cfg(test)]
@@ -209,34 +209,16 @@ mod tests {
                 STATUS_ACCESS_VIOLATION
             );
 
-            // Invalid and foreign sync_object handles are rejected before state mutation.
-            assert_eq!(
-                NtDCompositionCommitChannel(
-                    ch,
-                    out_batch,
-                    out_sync,
-                    0,
-                    0x7777_6660usize as HANDLE
-                ),
-                STATUS_INVALID_HANDLE
-            );
-            assert_eq!(
-                NtDCompositionCommitChannel(ch, out_batch, out_sync, 0, ev),
-                STATUS_OBJECT_TYPE_MISMATCH
-            );
+            assert_eq!(NtDCompositionCommitChannel(ch, out_batch, out_batch.cast(), 0, ev),
+                STATUS_INVALID_PARAMETER);
+            assert_eq!(out_batch.read_unaligned(), 0xdead_c0de);
+            assert_eq!(out_sync.read_unaligned(), 0x55);
+            assert_eq!((batch_guard[0], batch_guard[5]), (0xaa, 0xaa));
+            assert_eq!((sync_guard[0], sync_guard[2]), (0xbb, 0xbb));
+            assert_eq!(WaitForSingleObject(ev, 0), WAIT_TIMEOUT);
+            assert_eq!(teb::last_error(), 0x7052_0001);
 
-            let mut conn: HANDLE = null_mut();
-            assert_eq!(
-                dconn::NtDCompositionCreateConnection(FALSE, null_mut(), &mut conn),
-                STATUS_SUCCESS
-            );
-            assert_eq!(
-                NtDCompositionCommitChannel(ch, out_batch, out_sync, 0, conn),
-                STATUS_OBJECT_TYPE_MISMATCH
-            );
-            assert_eq!(dconn::NtDCompositionDestroyConnection(conn), STATUS_SUCCESS);
-
-            // Already-committed sync object is rejected without mutating outputs or armed event.
+            // Already-committed sync object is ignored and commits unsynchronized.
             let mut committed_sync: HANDLE = null_mut();
             assert_eq!(
                 dconn::NtDCompositionCreateSynchronizationObject(&mut committed_sync),
@@ -249,16 +231,22 @@ mod tests {
             assert_ne!(ResetEvent(ev), 0);
             assert_eq!(
                 NtDCompositionCommitChannel(ch, out_batch, out_sync, 1, committed_sync),
-                STATUS_INVALID_PARAMETER
+                STATUS_SUCCESS
             );
-
-            assert_eq!(out_batch.read_unaligned(), 0xdead_c0de);
-            assert_eq!(out_sync.read_unaligned(), 0x55);
+            assert_eq!(out_batch.read_unaligned(), 1);
+            assert_eq!(out_sync.read_unaligned(), 0);
             assert_eq!((batch_guard[0], batch_guard[5]), (0xaa, 0xaa));
             assert_eq!((sync_guard[0], sync_guard[2]), (0xbb, 0xbb));
-            assert_eq!(WaitForSingleObject(ev, 0), WAIT_TIMEOUT);
+            assert_eq!(WaitForSingleObject(ev, 0), WAIT_OBJECT_0);
             assert_eq!(teb::last_error(), 0x7052_0001);
 
+            for (index, invalid) in [0x7777_6660usize as HANDLE, ev].into_iter().enumerate() {
+                assert_ne!(ResetEvent(ev), 0);
+                assert_eq!(NtDCompositionCommitChannel(ch, out_batch, out_sync, 0, invalid), 0);
+                assert_eq!(out_batch.read_unaligned(), index as u32 + 2);
+                assert_eq!(out_sync.read_unaligned(), 0);
+                assert_eq!(WaitForSingleObject(ev, 0), WAIT_OBJECT_0);
+            }
             assert_eq!(composition::NtDCompositionDestroyChannel(ch), STATUS_SUCCESS);
             assert_ne!(CloseHandle(committed_sync), 0);
             assert_ne!(CloseHandle(ev), 0);
@@ -363,7 +351,7 @@ mod tests {
             assert_eq!(WaitForSingleObject(ch_ev, 0), WAIT_TIMEOUT);
             assert_ne!(ResetEvent(ch_ev), 0);
 
-            // Commit with waitable DCompSyncObject wakes cross-thread waiter and signals both events.
+            // Commit with uncommitted DCompSyncObject defers completion until explicit sync commit.
             let mut sync_h: HANDLE = null_mut();
             assert_eq!(
                 dconn::NtDCompositionCreateSynchronizationObject(&mut sync_h),
@@ -382,34 +370,49 @@ mod tests {
             );
             assert_eq!(out_batch.read_unaligned(), 3);
             assert_eq!(out_sync.read_unaligned(), 0);
+            assert_eq!(WaitForSingleObject(sync_h, 0), WAIT_TIMEOUT);
+            assert_eq!(WaitForSingleObject(conn_ev, 0), WAIT_TIMEOUT);
+            assert_eq!(WaitForSingleObject(ch_ev, 0), WAIT_TIMEOUT);
+            assert!(!waiter.is_finished());
+
+            // Explicit sync commit wakes the waiter and releases deferred ch1 completion.
+            assert_eq!(
+                dconn::NtDCompositionCommitSynchronizationObject(sync_h),
+                STATUS_SUCCESS
+            );
             assert_eq!(waiter.join().unwrap(), WAIT_OBJECT_0);
             assert_eq!(WaitForSingleObject(sync_h, 0), WAIT_OBJECT_0);
             assert_eq!(
                 composition::NtDCompositionWaitForCompositorClock(1, &sync_h, 0),
                 0
             );
-            assert_eq!(WaitForSingleObject(conn_ev, 0), WAIT_OBJECT_0);
             assert_eq!(WaitForSingleObject(conn_ev, 0), WAIT_TIMEOUT);
             assert_eq!(WaitForSingleObject(ch_ev, 0), WAIT_OBJECT_0);
 
-            // Re-committing the same sync object is rejected without advancing ch1's batch ID.
-            out_batch.write_unaligned(0x1234_5678);
-            assert_eq!(
-                NtDCompositionCommitChannel(ch1, out_batch, out_sync, 1, sync_h),
-                STATUS_INVALID_PARAMETER
-            );
-            assert_eq!(out_batch.read_unaligned(), 0x1234_5678);
+            // Repeat explicit commit is idempotent without re-signaling conn_ev.
             assert_eq!(
                 dconn::NtDCompositionCommitSynchronizationObject(sync_h),
-                STATUS_INVALID_PARAMETER
+                STATUS_SUCCESS
             );
+            assert_eq!(WaitForSingleObject(conn_ev, 0), WAIT_TIMEOUT);
 
-            // Next valid commit on ch1 sees batch ID 4 (not skipped by failed commit).
+            // Re-submitting an already-committed sync object ignores it and commits unsynchronized.
+            assert_ne!(ResetEvent(ch_ev), 0);
+            assert_eq!(
+                NtDCompositionCommitChannel(ch1, out_batch, out_sync, 1, sync_h),
+                STATUS_SUCCESS
+            );
+            assert_eq!(out_batch.read_unaligned(), 4);
+            assert_eq!(out_sync.read_unaligned(), 0);
+            assert_eq!(WaitForSingleObject(ch_ev, 0), WAIT_OBJECT_0);
+            assert_eq!(WaitForSingleObject(conn_ev, 0), WAIT_TIMEOUT);
+
+            // Next valid commit on ch1 sees batch ID 5.
             assert_eq!(
                 NtDCompositionCommitChannel(ch1, out_batch, out_sync, 0, null_mut()),
                 STATUS_SUCCESS
             );
-            assert_eq!(out_batch.read_unaligned(), 4);
+            assert_eq!(out_batch.read_unaligned(), 5);
 
             // Destroying ch1 invalidates future commits on ch1 while ch2 remains operational.
             assert_eq!(
@@ -431,6 +434,114 @@ mod tests {
                 composition::NtDCompositionDestroyChannel(ch2),
                 STATUS_SUCCESS
             );
+            assert_eq!(dconn::NtDCompositionDestroyConnection(conn), STATUS_SUCCESS);
+            assert_ne!(CloseHandle(sync_h), 0);
+            assert_ne!(CloseHandle(ch_ev), 0);
+            assert_ne!(CloseHandle(conn_ev), 0);
+        }
+    }
+
+    #[test]
+    fn app_commit_does_not_prematurely_release_dwm_sync_group() {
+        unsafe {
+            let conn_ev = CreateEventW(null_mut(), FALSE, FALSE, null());
+            let ch_ev = CreateEventW(null_mut(), TRUE, FALSE, null());
+            assert!(!conn_ev.is_null() && !ch_ev.is_null());
+
+            let mut conn: HANDLE = null_mut();
+            assert_eq!(
+                dconn::NtDCompositionCreateConnection(TRUE, conn_ev, &mut conn),
+                STATUS_SUCCESS
+            );
+            let mut dwm_ch: u32 = 0;
+            assert_eq!(dconn::NtDCompositionCreateDwmChannel(&mut dwm_ch), STATUS_SUCCESS);
+
+            let (mut app_ch, mut sz, mut map) = (null_mut(), 0x1000usize, null_mut());
+            assert_eq!(
+                composition::NtDCompositionCreateChannel(&mut app_ch, &mut sz, &mut map),
+                STATUS_SUCCESS
+            );
+            let app_cid = app_ch as usize as u32;
+            assert_eq!(
+                dconn::NtDCompositionSetChannelCommitCompletionEvent(app_cid, ch_ev, 0),
+                STATUS_SUCCESS
+            );
+
+            let mut sync_h: HANDLE = null_mut();
+            assert_eq!(
+                dconn::NtDCompositionCreateSynchronizationObject(&mut sync_h),
+                STATUS_SUCCESS
+            );
+
+            // Submit DWM batch and app channel commit on the same uncommitted sync object.
+            assert_eq!(dconn::NtDCompositionSubmitDWMBatch(dwm_ch, 0x4242, sync_h), STATUS_SUCCESS);
+            assert_eq!(WaitForSingleObject(conn_ev, 0), WAIT_OBJECT_0);
+            let (mut app_batch, mut out_sync) = (0u32, 1u8);
+            assert_eq!(
+                NtDCompositionCommitChannel(app_ch, &mut app_batch, &mut out_sync, 1, sync_h),
+                STATUS_SUCCESS
+            );
+            assert_eq!((app_batch, out_sync), (1, 0));
+            assert_eq!(WaitForSingleObject(sync_h, 0), WAIT_TIMEOUT);
+            assert_eq!(WaitForSingleObject(ch_ev, 0), WAIT_TIMEOUT);
+            assert_eq!(WaitForSingleObject(conn_ev, 0), WAIT_OBJECT_0);
+            assert_eq!(WaitForSingleObject(conn_ev, 0), WAIT_TIMEOUT);
+
+            // Explicit frame drain sees no DWM batch yet because sync is still uncommitted.
+            let mut clock = [0u8; 0x88];
+            clock[16..24].copy_from_slice(&120_000u64.to_le_bytes());
+            for (dst, value) in clock[0x70..0x84]
+                .chunks_mut(4)
+                .zip(crate::misc::dcomp::frames::INITIAL_CAPS)
+            {
+                dst.copy_from_slice(&value.to_le_bytes());
+            }
+            let mut frame1 = 0u64;
+            assert_eq!(
+                dconn::NtDCompositionBeginFrame(conn, clock.as_ptr(), &mut frame1),
+                STATUS_SUCCESS
+            );
+            assert_eq!(WaitForSingleObject(conn_ev, 0), WAIT_OBJECT_0);
+            let mut head: *const u8 = 1usize as *const u8;
+            assert_eq!(
+                dconn::NtDCompositionGetConnectionBatch(conn, &frame1, &mut head),
+                STATUS_SUCCESS
+            );
+            assert!(head.is_null());
+            let confirm1 = [frame1, 0, 120_000, 120_000, 0, 0];
+            assert_eq!(
+                dconn::NtDCompositionConfirmFrame(conn, confirm1.as_ptr().cast()),
+                STATUS_SUCCESS
+            );
+
+            // Explicit sync commit releases app completion and unblocks the DWM sync group.
+            assert_eq!(
+                dconn::NtDCompositionCommitSynchronizationObject(sync_h),
+                STATUS_SUCCESS
+            );
+            assert_eq!(WaitForSingleObject(sync_h, 0), WAIT_OBJECT_0);
+            assert_eq!(WaitForSingleObject(ch_ev, 0), WAIT_OBJECT_0);
+            assert_eq!(WaitForSingleObject(conn_ev, 0), WAIT_TIMEOUT);
+
+            assert_eq!(composition::NtDCompositionDestroyChannel(app_ch), STATUS_SUCCESS);
+
+            let mut frame2 = 0u64;
+            assert_eq!(
+                dconn::NtDCompositionBeginFrame(conn, clock.as_ptr(), &mut frame2),
+                STATUS_SUCCESS
+            );
+            head = null();
+            assert_eq!(
+                dconn::NtDCompositionGetConnectionBatch(conn, &frame2, &mut head),
+                STATUS_SUCCESS
+            );
+            assert!(!head.is_null());
+            let confirm2 = [frame2, 0, 120_000, 120_000, 0, 0];
+            assert_eq!(
+                dconn::NtDCompositionConfirmFrame(conn, confirm2.as_ptr().cast()),
+                STATUS_SUCCESS
+            );
+
             assert_eq!(dconn::NtDCompositionDestroyConnection(conn), STATUS_SUCCESS);
             assert_ne!(CloseHandle(sync_h), 0);
             assert_ne!(CloseHandle(ch_ev), 0);

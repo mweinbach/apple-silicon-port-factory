@@ -123,21 +123,15 @@
 //!   and `#2652` (`0x73b30` -> `NtUserGetUniformSpaceMapping`), plus named
 //!   tail-jumps `#1743`, `#1913`, `#2047`, `#2080`, `#2353`.
 //!
+//! `prop315` queries extended properties of precision touchpads created via
+//! `NtUserInitializeInputDeviceInjection`, independently of `touch73`.
+//!
 //! # Intentionally omitted related syscalls
-//! - `NtUserGetExtendedPointerDeviceProperty` (`win32kbase.sys` `0x1d37c0`,
-//!   `ValidateProperty` `0x1fc524`): only succeeds for
-//!   `POINTER_DEVICE_TYPE_TOUCH_PAD` (`7`); guest `touch73` rejects
-//!   `PT_TOUCHPAD` creation (`ERROR_NOT_SUPPORTED`), so no live guest positive
-//!   path exists.
-//! - `NtUserSetDesktopColorTransform` (`win32kfull.sys` `0x2a5940`): dispatches
-//!   a 5x5 color matrix asynchronously to external `dwm.exe` via
-//!   `DwmAsyncSetDesktopColorTransform` (`0x314810`) with no getter syscall or
-//!   observable guest consumer.
 //! - `NtMITMinuserSetInputTransformOffset` (`win32u.dll` `0x7a70`) and
 //!   `NtMinGetInputTransform` (`win32u.dll` `0x7cf0`): absent from retail
 //!   `win32kbase.sys` (`17763`, `26100.863`) and `win32kfull.sys` (`26100.863`)
 //!   exports and public PDBs; no corroborated Win64 ABI.
-//! - `NtUpdateInputSinkTransforms`, `NtUserSetDesktopVisualInputSink`,
+//! - `NtUserSetDesktopVisualInputSink`,
 //!   `NtUserUpdateWindowInputSinkHints`, `NtUserGetDesktopVisualTransform`:
 //!   sink/visual domain outside this module (`NtUserGetDesktopVisualTransform`
 //!   also absent from retail `win32kbase.sys`/`win32kfull.sys`).

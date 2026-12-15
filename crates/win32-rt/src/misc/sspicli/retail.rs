@@ -126,22 +126,27 @@ mod tests {
             );
         }
 
-        for withheld in [
+        for implemented in [
             "CredMarshalTargetInfo",
             "CredUnmarshalTargetInfo",
+            "SeciAllocateAndSetCallFlags",
+            "SeciAllocateAndSetIPAddress",
+            "SeciFreeCallContext",
+            "SspiUnmarshalAuthIdentityInternal",
+        ] {
+            let ptr = crate::lookup("sspicli.dll", implemented).expect(implemented);
+            assert!(!crate::is_wine_stub(ptr), "sspicli.dll!{implemented}");
+        }
+        for withheld in [
             "LogonUserExExW",
             "SecCacheSspiPackages",
             "SecDeleteUserModeContext",
             "SecInitUserModeContext",
             "SeciIsProtectedUser",
-            "SeciAllocateAndSetCallFlags",
-            "SeciAllocateAndSetIPAddress",
-            "SeciFreeCallContext",
             "SspiDecryptAuthIdentity",
             "SspiDecryptAuthIdentityEx",
             "SspiEncryptAuthIdentity",
             "SspiEncryptAuthIdentityEx",
-            "SspiUnmarshalAuthIdentityInternal",
         ] {
             let ptr = crate::lookup("sspicli.dll", withheld).expect(withheld);
             assert!(

@@ -64,7 +64,9 @@
 //!   `HKLM\SOFTWARE\Microsoft\Cryptography\UserInterface\WizardExtension`, loads that external DLL,
 //!   resolves `GetFunctionTable`, and dispatches slot `1`, failing with `ERROR_FILE_NOT_FOUND`
 //!   when no extension DLL is installed.
-//! - Absent from retail Windows 10 x64 `cryptui.dll` (12 Wine 12 stubs):
+//! - Absent from retail Windows 10 x64 `cryptui.dll` (Wine declaration
+//!   ordinals below). The COM cache helper and WizardFree use Win7 SP1
+//!   AMD64 contracts, where their retail ordinals were 50 and 54.
 //!   `CryptUIWizCertRequest` (`#31`), `CryptUIWizCreateCertRequestNoDS` (`#32`),
 //!   `CryptUIWizFreeCertRequestNoDS` (`#35`), `CryptUIWizQueryCertRequestNoDS` (`#38`),
 //!   `CryptUIWizSubmitCertRequestNoDS` (`#39`), `EnrollmentCOMObjectFactory_getInstance` (`#42`),

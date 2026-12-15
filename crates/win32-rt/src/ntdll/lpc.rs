@@ -14,19 +14,21 @@
 use super::registry::{counted, read, writable, write};
 use super::sync_objects::{find_named, Attributes, OBJ_CASE_INSENSITIVE};
 use super::{
-    checked_wait_timeout, OBJ_INHERIT, STATUS_ACCESS_VIOLATION, STATUS_BUFFER_TOO_SMALL,
-    STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER, STATUS_NOT_SUPPORTED,
-    STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_INVALID, STATUS_OBJECT_NAME_NOT_FOUND,
-    STATUS_OBJECT_PATH_NOT_FOUND, STATUS_OBJECT_TYPE_MISMATCH, STATUS_SUCCESS, STATUS_TIMEOUT,
+    checked_wait_timeout, OBJ_INHERIT, STATUS_ACCESS_DENIED, STATUS_ACCESS_VIOLATION,
+    STATUS_BUFFER_TOO_SMALL, STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER,
+    STATUS_NOT_SUPPORTED, STATUS_OBJECT_NAME_COLLISION, STATUS_OBJECT_NAME_INVALID,
+    STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND, STATUS_OBJECT_TYPE_MISMATCH,
+    STATUS_SUCCESS, STATUS_TIMEOUT,
 };
 use crate::handles::{self, KObject, WaitGuard, Waitable};
-use crate::kernel32::memory;
-use crate::types::{HANDLE, NTSTATUS};
+use crate::kernel32::{memory, threads::DuplicateError};
+use crate::types::{err, HANDLE, NTSTATUS};
 use crate::{teb, thread};
 use std::any::Any;
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
+use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -65,6 +67,27 @@ const SYNC_REQUEST: u32 = 0x2_0000;
 const WAIT_USER_MODE: u32 = 0x10_0000;
 const CONTEXT_ATTR: u32 = 0x2000_0000;
 const ALL_ATTRS: u32 = 0xfe00_0000;
+const PORT_CONNECT: u32 = 0x0000_0001;
+const SYNCHRONIZE: u32 = 0x0010_0000;
+pub(super) const PORT_ALL_ACCESS: u32 = 0x001f_0000 | PORT_CONNECT;
+const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+// Wine 12.0-rc2 server/alpc.c and dlls/ntdll/tests/om.c (ALPC Port).
+pub(super) const MAPPING: [u32; 4] = [
+    0x0002_0000 | PORT_CONNECT,
+    0x0001_0000 | PORT_CONNECT,
+    0,
+    PORT_ALL_ACCESS,
+];
+
+fn normalize(desired: u32) -> Option<u32> {
+    let mut access = desired & 0x0fff_ffff;
+    for (i, grant) in MAPPING.iter().enumerate() {
+        if desired & (0x8000_0000 >> i) != 0 {
+            access |= grant;
+        }
+    }
+    (access & !PORT_ALL_ACCESS == 0).then_some(access)
+}
 
 fn call(f: impl FnOnce() -> Result<()>) -> NTSTATUS {
     let _defer = thread::TerminateDeferGuard::enter();
@@ -188,6 +211,7 @@ struct Port {
     cfg: Config,
     key: Option<String>,
     open: AtomicUsize,
+    grants: AtomicUsize,
     disconnected: AtomicBool,
 }
 
@@ -198,6 +222,7 @@ impl Port {
             cfg,
             key,
             open: AtomicUsize::new(0),
+            grants: AtomicUsize::new(0),
             disconnected: AtomicBool::new(false),
         })
     }
@@ -216,15 +241,6 @@ impl Port {
     }
 }
 
-pub(super) fn name(obj: &dyn KObject) -> Option<String> {
-    let key = obj.as_any().downcast_ref::<Port>()?.key.as_ref()?;
-    Some(if key.starts_with('\\') {
-        key.clone()
-    } else {
-        format!("\\BaseNamedObjects\\{key}")
-    })
-}
-
 impl KObject for Port {
     fn type_name(&self) -> &'static str {
         "ALPC Port"
@@ -232,25 +248,8 @@ impl KObject for Port {
     fn as_any(&self) -> &dyn Any {
         self
     }
-    fn on_handle_open(&self) {
-        self.open.fetch_add(1, Ordering::AcqRel);
-    }
     fn has_open_handles(&self) -> bool {
         self.open.load(Ordering::Acquire) != 0
-    }
-    fn on_handle_close(&self) {
-        if self.open.fetch_sub(1, Ordering::AcqRel) != 1 {
-            return;
-        }
-        if let Some(key) = &self.key {
-            handles::unregister_named_object(key, self as *const Self as *const (), &self.open);
-        }
-        if !self.has_open_handles() {
-            self.disconnect();
-        }
-    }
-    fn waitable(&self) -> Option<&dyn Waitable> {
-        (self.cfg.flags & WAITABLE != 0).then_some(self)
     }
 }
 
@@ -268,9 +267,147 @@ impl Waitable for Port {
     }
 }
 
-fn port(handle: HANDLE) -> Result<Arc<Port>> {
-    if let Some(p) = handles::get_as::<Port>(handle) {
-        return Ok(p);
+// The namespace owns the underlying port; each handle carries its own grant.
+struct Grant {
+    target: Arc<dyn KObject>,
+    access: u32,
+}
+
+impl Grant {
+    fn new(target: Arc<dyn KObject>, access: u32) -> Arc<Self> {
+        let port = target
+            .as_any()
+            .downcast_ref::<Port>()
+            .expect("port grant target");
+        port.grants.fetch_add(1, Ordering::AcqRel);
+        Arc::new(Self { target, access })
+    }
+    fn port(&self) -> &Port {
+        self.target
+            .as_any()
+            .downcast_ref::<Port>()
+            .expect("port grant target")
+    }
+}
+
+impl Drop for Grant {
+    fn drop(&mut self) {
+        self.port().grants.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl KObject for Grant {
+    fn type_name(&self) -> &'static str {
+        "ALPC Port"
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn on_handle_open(&self) {
+        self.port().open.fetch_add(1, Ordering::AcqRel);
+    }
+    fn has_open_handles(&self) -> bool {
+        self.port().has_open_handles()
+    }
+    fn on_handle_close(&self) {
+        let port = self.port();
+        if port.open.fetch_sub(1, Ordering::AcqRel) != 1 {
+            return;
+        }
+        if let Some(key) = &port.key {
+            handles::unregister_named_object(key, Arc::as_ptr(&self.target).cast(), &port.open);
+        }
+        if !port.has_open_handles() {
+            port.disconnect();
+        }
+    }
+    fn waitable(&self) -> Option<&dyn Waitable> {
+        let port = self.port();
+        (self.access & SYNCHRONIZE != 0 && port.cfg.flags & WAITABLE != 0)
+            .then_some(port as &dyn Waitable)
+    }
+    fn wait_error(&self) -> u32 {
+        if self.access & SYNCHRONIZE == 0 {
+            err::ERROR_ACCESS_DENIED
+        } else {
+            err::ERROR_INVALID_HANDLE
+        }
+    }
+}
+
+fn port_ref(obj: &dyn KObject) -> Option<&Port> {
+    if let Some(grant) = obj.as_any().downcast_ref::<Grant>() {
+        Some(grant.port())
+    } else {
+        obj.as_any().downcast_ref::<Port>()
+    }
+}
+
+pub(super) fn name(obj: &dyn KObject) -> Option<String> {
+    let key = port_ref(obj)?.key.as_ref()?;
+    Some(if key.starts_with('\\') {
+        key.clone()
+    } else {
+        format!("\\BaseNamedObjects\\{key}")
+    })
+}
+
+pub(crate) fn identity(obj: &Arc<dyn KObject>) -> &Arc<dyn KObject> {
+    obj.as_any()
+        .downcast_ref::<Grant>()
+        .map_or(obj, |g| &g.target)
+}
+
+pub(crate) fn duplicate_grant(
+    obj: Arc<dyn KObject>,
+    desired: u32,
+) -> std::result::Result<Arc<dyn KObject>, DuplicateError> {
+    let Some(g) = obj.as_any().downcast_ref::<Grant>() else {
+        return Ok(obj);
+    };
+    let explicit = desired & !MAXIMUM_ALLOWED;
+    let mapped = normalize(explicit)
+        .filter(|mask| mask & !g.access == 0)
+        .ok_or(DuplicateError::AccessDenied)?;
+    let access = if desired & MAXIMUM_ALLOWED != 0 {
+        g.access
+    } else {
+        mapped
+    };
+    if access == g.access {
+        return Ok(obj);
+    }
+    Ok(Grant::new(g.target.clone(), access))
+}
+
+pub(crate) fn basic_info(obj: &dyn KObject) -> Option<(u32, u32, u32)> {
+    let g = obj.as_any().downcast_ref::<Grant>()?;
+    let port = g.port();
+    let handles = port.open.load(Ordering::Acquire) as u32;
+    let refs = (Arc::strong_count(&g.target) as u32)
+        .saturating_sub(port.grants.load(Ordering::Acquire) as u32);
+    Some((
+        g.access,
+        handles,
+        refs.saturating_add(handles).saturating_add(1),
+    ))
+}
+
+struct PortRef(Arc<dyn KObject>);
+
+impl Deref for PortRef {
+    type Target = Port;
+    fn deref(&self) -> &Port {
+        self.0
+            .as_any()
+            .downcast_ref::<Port>()
+            .expect("validated port")
+    }
+}
+
+fn lookup_grant(handle: HANDLE) -> Result<Arc<Grant>> {
+    if let Some(grant) = handles::get_as::<Grant>(handle) {
+        return Ok(grant);
     }
     if handle == handles::CURRENT_THREAD
         || handle == handles::CURRENT_PROCESS
@@ -280,6 +417,20 @@ fn port(handle: HANDLE) -> Result<Arc<Port>> {
     } else {
         Err(STATUS_INVALID_HANDLE)
     }
+}
+
+fn port(handle: HANDLE) -> Result<PortRef> {
+    Ok(PortRef(lookup_grant(handle)?.target.clone()))
+}
+
+pub(crate) fn reference_full_port(
+    handle: HANDLE,
+) -> std::result::Result<Arc<dyn KObject>, NTSTATUS> {
+    let grant = lookup_grant(handle)?;
+    if PORT_ALL_ACCESS & !grant.access != 0 {
+        return Err(STATUS_ACCESS_DENIED);
+    }
+    Ok(grant.target.clone())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -944,7 +1095,7 @@ unsafe fn create(out: *mut HANDLE, attrs: *const c_void, cfg: Config) -> Result<
     let attrs = object_attrs(attrs)?;
     let flags = inherit(&attrs);
     let endpoint = Endpoint::Listener(NEXT.fetch_add(1, Ordering::Relaxed));
-    let obj = Port::new(endpoint, cfg, attrs.name.clone());
+    let obj: Arc<dyn KObject> = Port::new(endpoint, cfg, attrs.name.clone());
     let handle = if let Some(key) = attrs.name {
         let mut names = thread::defer_lock(handles::named_objects());
         if let Some(existing) = find_named(&names, &key, attrs.flags & OBJ_CASE_INSENSITIVE != 0) {
@@ -954,11 +1105,11 @@ unsafe fn create(out: *mut HANDLE, attrs: *const c_void, cfg: Config) -> Result<
                 STATUS_OBJECT_TYPE_MISMATCH
             });
         }
-        let h = handles::insert_with_flags(obj.clone(), flags);
+        let h = handles::insert_with_flags(Grant::new(obj.clone(), PORT_ALL_ACCESS), flags);
         names.insert(key, obj);
         h
     } else {
-        handles::insert_with_flags(obj, flags)
+        handles::insert_with_flags(Grant::new(obj, PORT_ALL_ACCESS), flags)
     };
     publish(handle, out)
 }
@@ -1046,7 +1197,8 @@ unsafe fn connect(
         wake();
         return Err(status);
     }
-    let h = handles::insert_with_flags(Port::new(client, accepted.config, None), flags);
+    let obj: Arc<dyn KObject> = Port::new(client, accepted.config, None);
+    let h = handles::insert_with_flags(Grant::new(obj, PORT_ALL_ACCESS), flags);
     publish(h, out)
 }
 
@@ -1249,8 +1401,8 @@ unsafe fn accept_connection(
         return Err(STATUS_PORT_MESSAGE_TOO_LONG);
     }
     response.mark(CONNECTION_REPLY, request.sender, id, cfg.alpc);
-    let endpoint = Port::new(Endpoint::Server(id), cfg, None);
-    let handle = handles::insert_with_flags(endpoint, inherit);
+    let endpoint: Arc<dyn KObject> = Port::new(Endpoint::Server(id), cfg, None);
+    let handle = handles::insert_with_flags(Grant::new(endpoint, PORT_ALL_ACCESS), inherit);
     if let Err(status) = write(out.cast(), &(handle as usize).to_le_bytes()) {
         drop(state);
         handles::close(handle);
@@ -2306,6 +2458,243 @@ mod tests {
                 alpc_receive(listener.0, &mut buf, null_mut(), &0),
                 (STATUS_TIMEOUT, buf.len())
             );
+        }
+    }
+
+    #[test]
+    fn grants_narrowing_identity_waitable_and_reference_full_port() {
+        unsafe {
+            assert_eq!(
+                reference_full_port(null_mut()).err(),
+                Some(STATUS_INVALID_HANDLE)
+            );
+            assert_eq!(
+                reference_full_port(0xdeadusize as HANDLE).err(),
+                Some(STATUS_INVALID_HANDLE)
+            );
+            assert_eq!(
+                reference_full_port(handles::CURRENT_PROCESS).err(),
+                Some(STATUS_OBJECT_TYPE_MISMATCH)
+            );
+            assert_eq!(
+                reference_full_port(handles::CURRENT_THREAD).err(),
+                Some(STATUS_OBJECT_TYPE_MISMATCH)
+            );
+            let other_obj: Arc<dyn KObject> = Arc::new(handles::Opaque("Other"));
+            assert!(Arc::ptr_eq(identity(&other_obj), &other_obj));
+            assert_eq!(basic_info(&*other_obj), None);
+            let passthrough = duplicate_grant(other_obj.clone(), 0).unwrap();
+            assert!(Arc::ptr_eq(&passthrough, &other_obj));
+            let other = Owned(handles::insert(other_obj));
+            assert_eq!(
+                reference_full_port(other.0).err(),
+                Some(STATUS_OBJECT_TYPE_MISMATCH)
+            );
+
+            let mut port_attrs = [0u8; 72];
+            port_attrs[0..4].copy_from_slice(&WAITABLE.to_le_bytes());
+            let mut h = null_mut();
+            assert_eq!(
+                NtAlpcCreatePort(&mut h, null(), port_attrs.as_ptr()),
+                STATUS_SUCCESS
+            );
+            let waitable_port = Owned(h);
+            let orig = handles::get(waitable_port.0).unwrap();
+            assert_eq!(basic_info(&*orig), Some((PORT_ALL_ACCESS, 1, 2)));
+            assert!(orig.waitable().is_some());
+
+            let pinned = reference_full_port(waitable_port.0).unwrap();
+            assert_eq!(pinned.type_name(), "ALPC Port");
+            assert!(Arc::ptr_eq(&pinned, identity(&orig)));
+            assert_eq!(basic_info(&*orig), Some((PORT_ALL_ACCESS, 1, 3)));
+            drop(pinned);
+            assert_eq!(basic_info(&*orig), Some((PORT_ALL_ACCESS, 1, 2)));
+
+            for bad in [0x0000_0002u32, 0x0100_0000, 0x0400_0000, u32::MAX] {
+                assert_eq!(
+                    duplicate_grant(orig.clone(), bad).err(),
+                    Some(DuplicateError::AccessDenied)
+                );
+            }
+
+            let full_all = duplicate_grant(orig.clone(), 0x1000_0000).unwrap();
+            let full_max = duplicate_grant(orig.clone(), MAXIMUM_ALLOWED).unwrap();
+            let full_dup = Owned(handles::insert(full_all));
+            let full_ref = reference_full_port(full_dup.0).unwrap();
+            assert!(Arc::ptr_eq(&full_ref, identity(&orig)));
+            assert_eq!(basic_info(&*full_max), Some((PORT_ALL_ACCESS, 2, 4)));
+            drop(full_ref);
+            drop(full_dup);
+            assert_eq!(basic_info(&*orig), Some((PORT_ALL_ACCESS, 1, 2)));
+
+            let write_obj = duplicate_grant(orig.clone(), 0x4000_0000).unwrap();
+            let exec_obj = duplicate_grant(orig.clone(), 0x2000_0000).unwrap();
+            assert_eq!(basic_info(&*write_obj).unwrap().0, 0x0001_0001);
+            assert_eq!(basic_info(&*exec_obj).unwrap().0, 0);
+            drop(write_obj);
+            drop(exec_obj);
+
+            let read_obj = duplicate_grant(orig.clone(), 0x8000_0000).unwrap();
+            assert!(!Arc::ptr_eq(&orig, &read_obj));
+            assert!(Arc::ptr_eq(identity(&orig), identity(&read_obj)));
+            let read_dup = Owned(handles::insert(read_obj.clone()));
+            assert_eq!(basic_info(&*orig), Some((PORT_ALL_ACCESS, 2, 3)));
+            assert_eq!(basic_info(&*read_obj), Some((0x0002_0001, 2, 3)));
+            assert!(read_obj.waitable().is_none());
+            assert_eq!(read_obj.wait_error(), err::ERROR_ACCESS_DENIED);
+            assert_eq!(
+                reference_full_port(read_dup.0).err(),
+                Some(STATUS_ACCESS_DENIED)
+            );
+
+            for partial in [0x001f_0000u32, 0x000f_0001, PORT_CONNECT, 0] {
+                let narrowed = Owned(handles::insert(duplicate_grant(orig.clone(), partial).unwrap()));
+                assert_eq!(
+                    reference_full_port(narrowed.0).err(),
+                    Some(STATUS_ACCESS_DENIED)
+                );
+            }
+
+            for elevated in [
+                PORT_ALL_ACCESS,
+                0x1000_0000,
+                0x4000_0000,
+                SYNCHRONIZE,
+                MAXIMUM_ALLOWED | SYNCHRONIZE,
+            ] {
+                assert_eq!(
+                    duplicate_grant(read_obj.clone(), elevated).err(),
+                    Some(DuplicateError::AccessDenied)
+                );
+            }
+            let same_max = duplicate_grant(read_obj.clone(), MAXIMUM_ALLOWED).unwrap();
+            assert_eq!(basic_info(&*same_max).unwrap().0, 0x0002_0001);
+            let connect_only = duplicate_grant(read_obj.clone(), PORT_CONNECT).unwrap();
+            assert_eq!(basic_info(&*connect_only).unwrap().0, PORT_CONNECT);
+            drop(connect_only);
+            drop(read_dup);
+            drop(waitable_port);
+
+            let mut legacy_h = null_mut();
+            assert_eq!(
+                NtCreatePort(&mut legacy_h, null(), 64, 160, 0),
+                STATUS_SUCCESS
+            );
+            let legacy = Owned(legacy_h);
+            let legacy_obj = handles::get(legacy.0).unwrap();
+            assert_eq!(basic_info(&*legacy_obj), Some((PORT_ALL_ACCESS, 1, 2)));
+            assert!(legacy_obj.waitable().is_none());
+            assert_eq!(legacy_obj.wait_error(), err::ERROR_INVALID_HANDLE);
+            assert!(reference_full_port(legacy.0).is_ok());
+
+            const NAMED: &str = "\\BaseNamedObjects\\LpcGrantLifecycle";
+            let named = listener(NAMED, true);
+            let named_obj = handles::get(named.0).unwrap();
+            let named_pin = reference_full_port(named.0).unwrap();
+            let named_narrow = duplicate_grant(named_obj, 0x8000_0000).unwrap();
+            assert_eq!(name(&*named_narrow).as_deref(), Some(NAMED));
+            let named_dup = Owned(handles::insert(named_narrow.clone()));
+            drop(named);
+            assert!(named_narrow.has_open_handles());
+            assert_eq!(basic_info(&*named_narrow), Some((0x0002_0001, 1, 4)));
+            with_name(NAMED, |_, oa| {
+                let mut collide = null_mut();
+                assert_eq!(
+                    NtAlpcCreatePort(&mut collide, oa, null()),
+                    STATUS_OBJECT_NAME_COLLISION
+                );
+            });
+            drop(named_dup);
+            assert!(!named_pin.has_open_handles());
+            let _recreated = listener(NAMED, true);
+            drop(named_pin);
+        }
+    }
+
+    #[test]
+    fn server_and_client_producers_track_grants_identity_and_last_close() {
+        unsafe {
+            const PATH: &str = "\\AlpcGrantProducers";
+            let listener = listener(PATH, true);
+            let worker = std::thread::spawn(|| {
+                let mut out = null_mut();
+                assert_eq!(alpc_connect(PATH, &LIMIT, &mut out), STATUS_SUCCESS);
+                let client = Owned(out);
+                let orig = handles::get(client.0).unwrap();
+                assert_eq!(basic_info(&*orig), Some((PORT_ALL_ACCESS, 1, 2)));
+                let full_ref = reference_full_port(client.0).unwrap();
+                assert!(Arc::ptr_eq(&full_ref, identity(&orig)));
+                drop(full_ref);
+
+                let narrow_obj = duplicate_grant(orig.clone(), 0x8000_0000).unwrap();
+                assert!(Arc::ptr_eq(identity(&orig), identity(&narrow_obj)));
+                let narrow = Owned(handles::insert(narrow_obj.clone()));
+                assert_eq!(
+                    reference_full_port(narrow.0).err(),
+                    Some(STATUS_ACCESS_DENIED)
+                );
+                assert_eq!(basic_info(&*narrow_obj), Some((0x0002_0001, 2, 3)));
+                drop(client);
+                assert_eq!(basic_info(&*narrow_obj), Some((0x0002_0001, 1, 2)));
+
+                let ping = Message::build(b"ok");
+                assert_eq!(alpc_send(narrow.0, &ping.bytes), STATUS_SUCCESS);
+                let closed = narrow.0;
+                drop(narrow);
+                assert_eq!(
+                    reference_full_port(closed).err(),
+                    Some(STATUS_INVALID_HANDLE)
+                );
+            });
+
+            let mut buf = [0u8; 72];
+            assert_eq!(
+                alpc_receive(listener.0, &mut buf, null_mut(), &LIMIT),
+                (STATUS_SUCCESS, HEADER)
+            );
+            let mut srv_h = null_mut();
+            assert_eq!(
+                NtAlpcAcceptConnectPort(
+                    &mut srv_h,
+                    listener.0,
+                    0,
+                    null(),
+                    null(),
+                    0,
+                    buf.as_ptr(),
+                    null(),
+                    1
+                ),
+                STATUS_SUCCESS
+            );
+            let server = Owned(srv_h);
+            let srv_orig = handles::get(server.0).unwrap();
+            assert_eq!(basic_info(&*srv_orig), Some((PORT_ALL_ACCESS, 1, 2)));
+            let srv_ref = reference_full_port(server.0).unwrap();
+            assert!(Arc::ptr_eq(&srv_ref, identity(&srv_orig)));
+            drop(srv_ref);
+
+            let srv_narrow_obj = duplicate_grant(srv_orig.clone(), 0).unwrap();
+            assert!(Arc::ptr_eq(identity(&srv_orig), identity(&srv_narrow_obj)));
+            let srv_narrow = Owned(handles::insert(srv_narrow_obj.clone()));
+            assert_eq!(
+                reference_full_port(srv_narrow.0).err(),
+                Some(STATUS_ACCESS_DENIED)
+            );
+            drop(server);
+            assert_eq!(basic_info(&*srv_narrow_obj), Some((0, 1, 2)));
+
+            worker.join().unwrap();
+            assert_eq!(
+                alpc_receive(srv_narrow.0, &mut buf, null_mut(), &LIMIT),
+                (STATUS_SUCCESS, HEADER + 2)
+            );
+            assert_eq!((u16_at(&buf, 4), &buf[40..42]), (CONTINUATION | DATAGRAM, b"ok".as_slice()));
+            assert_eq!(
+                alpc_receive(srv_narrow.0, &mut buf, null_mut(), &LIMIT),
+                (STATUS_SUCCESS, HEADER)
+            );
+            assert_eq!(u16_at(&buf, 4), CONTINUATION | PORT_CLOSED);
         }
     }
 }

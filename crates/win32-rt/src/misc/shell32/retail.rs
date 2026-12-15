@@ -53,8 +53,7 @@
 //!   `FindExeDlgProc`, `FixupOptionalComponents`, `OCInstall`, `ReceiveAddToRecentDocs`,
 //!   `SHGetFreeDiskSpace`, `SheConvertPathW`, `SheFullPathA/W`, `SheGetCurDrive`, `SheGetDirExW`,
 //!   `SheGetPathOffsetW`, `SheShortenPathA/W`) are omitted.
-//! - Network/elevation/UI-only exports (`#91 SHFindComputer`, `#160 SHNetConnectionDialog`,
-//!   `Control_RunDLLAsUserW`) are omitted.
+//! - `#91 SHFindComputer` dispatches to the guest search extension in `wine_search`.
 
 use super::dropfiles::GlobalView;
 use super::wine_com::CIDLData_CreateFromIDArray;

@@ -496,16 +496,14 @@ int main(void) {
             CHECK(one[0] == 0xC2u && one[4u + sizeof(MIB_IPNETROW) + 1u] == 0xC2u);
             CHECK(read_u32(one + 1) == 1u);
 
-            /* AllocateAndGetArpEntTableFromStack includes lo_index while it has ARP entries. */
+            /* An overlay row does not turn loopback into an ARP provider. */
             DWORD *ents = NULL;
             DWORD ent_cnt = 0;
             CHECK(pAllocArpEnt(&ents, &ent_cnt, priv_heap, 0u, 0u) == ERROR_SUCCESS);
-            CHECK(ents != NULL && ent_cnt >= 1u);
-            BOOL saw_lo_ent = FALSE;
+            CHECK(ents != NULL);
             for (DWORD i = 0; i < ent_cnt; i++) {
-                if (ents[i] == lo_index) saw_lo_ent = TRUE;
+                CHECK(ents[i] != lo_index);
             }
-            CHECK(saw_lo_ent);
             CHECK(HeapFree(priv_heap, 0, ents));
 
             /* FlushIpNetTableFromStack removes dynamic entry and retains permanent entry. */

@@ -57,9 +57,10 @@
 //!   `InvalidateTzSpecificCache()` or registry write cannot be poisoned by an
 //!   in-flight miss recomputation.
 //!
-//! # Excluded historical time/calendar helpers (left unwired)
-//! Verified against the same Win7 SP1 x64 and Win10/11 x64 references:
-//! - `GetCalendar` (Win7 `#193` RVA `0xcfe0`; Win10 `#473` RVA `0x56760`):
+//! # Historical time/calendar limits
+//! `calendar507` shares the generated Gregorian record and counted offsets
+//! with NTDLL. The following differences rule out generalizing that path:
+//! - `GetCalendar` (Win7 `#193` RVA `0xcfe0`; Win11 RVA `0x56760`):
 //!   returns a raw `PCALINFO` pointer into Windows' private `locale.nls` table
 //!   with build-specific stride (`0x48` on Win7 vs dynamic `wCalendarInfoSize`
 //!   on Win10) and incompatible `PLOC_HASH` dereference offsets (`+0x00` vs
@@ -73,9 +74,9 @@
 //!   `0x887d0`): returns Windows' private `g_JapaneseEraTable` (`ERA_DATA**`)
 //!   for `CAL_JAPAN` or a raw `pCalInfo + Offset` word pointer into
 //!   `locale.nls`.
-//! - `GetEraNameCountedString` (Win7 `#220` RVA `0x43500`; Win10 `#582` RVA
+//! - `GetEraNameCountedString` (Win7 `#220` RVA `0x43500`; Win11 RVA
 //!   `0x87070`): takes private `PCALINFO` and changed its 4th parameter ABI
-//!   incompatibly between Win7 (`BOOL bAbbrev`) and Win10 (`CALTYPE`).
+//!   incompatibly between Win10 RTM (`BOOL bAbbrev`) and Win11 (`CALTYPE`).
 //! - `kernel32.dll!SetDaylightFlag`: legacy Win9x/Me helper absent from Win7
 //!   SP1 x64 and Win10/11 x64 retail exports.
 //!

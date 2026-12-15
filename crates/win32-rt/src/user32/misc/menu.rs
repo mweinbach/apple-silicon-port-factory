@@ -13,7 +13,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 pub(super) mod bar;
+pub(super) mod cap384;
+mod shared521;
+pub use shared521::NtUserGetSysMenuOffset;
 pub(super) mod tracking;
+
+pub use self::cap384::{NtUserSetUserObjectCapability, SetUserObjectCapability};
+pub use self::cap384::{NtUserSetWindowMessageCapability, SetWindowMessageCapability};
+pub(in crate::user32) use self::cap384::MessageCapabilities;
 
 static PER_MONITOR_MENU_SCALING: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
@@ -108,6 +115,7 @@ struct Menu {
     help_id: u32,
     data: usize,
     rtl: bool,
+    capability: Option<cap384::MenuSecurity>,
 }
 
 #[derive(Default)]
@@ -115,14 +123,41 @@ struct Registry {
     menus: crate::user32::meter::UserMap<usize, Menu>,
     attached: HashMap<usize, usize>,
     system: HashMap<usize, usize>,
+    bars: HashMap<usize, shared521::Pair>,
 }
 
-fn registry() -> MutexGuard<'static, Registry> {
+struct MenuGuard {
+    registry: MutexGuard<'static, Registry>,
+    changed: bool,
+}
+
+impl std::ops::Deref for MenuGuard {
+    type Target = Registry;
+    fn deref(&self) -> &Registry { &self.registry }
+}
+
+impl std::ops::DerefMut for MenuGuard {
+    fn deref_mut(&mut self) -> &mut Registry {
+        self.changed = true;
+        &mut self.registry
+    }
+}
+
+impl Drop for MenuGuard {
+    fn drop(&mut self) {
+        if self.changed && !self.registry.bars.is_empty() {
+            shared521::sync(&mut self.registry);
+        }
+    }
+}
+
+fn registry() -> MenuGuard {
     static MENUS: OnceLock<Mutex<Registry>> = OnceLock::new();
-    MENUS
+    let registry = MENUS
         .get_or_init(Default::default)
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(|e| e.into_inner());
+    MenuGuard { registry, changed: false }
 }
 
 impl Registry {
@@ -220,7 +255,7 @@ impl Registry {
     // Verify the entire path including existing parents. A caller may build a
     // nested tree either bottom-up or top-down and may reuse a popup.
     fn can_link(&self, parent: usize, sub: usize) -> bool {
-        if !self.menus.contains_key(&sub) {
+        if !self.menus.contains_key(&sub) || self.bars.values().any(|p| p.bar == sub) {
             return false;
         }
         let mut down = HashSet::from([sub]);
@@ -313,6 +348,9 @@ pub unsafe extern "win64" fn IsMenu(h: usize) -> BOOL {
 }
 
 pub unsafe extern "win64" fn DestroyMenu(h: usize) -> BOOL {
+    if !cap384::check_menu_access(h, cap384::MENU_ACCESS_DELETE) {
+        return FALSE;
+    }
     if !registry().destroy(h) {
         set_error(INVALID_MENU_HANDLE);
         return FALSE;
@@ -339,7 +377,7 @@ pub unsafe extern "win64" fn GetMenu(hwnd: HWND) -> usize {
 }
 
 pub unsafe extern "win64" fn SetMenu(hwnd: HWND, h: usize) -> BOOL {
-    if attach_menu(hwnd, h) == FALSE {
+    if attach_menu_with_access(hwnd, h, cap384::MENU_ACCESS_MODIFY) == FALSE {
         return FALSE;
     }
     DrawMenuBar(hwnd)
@@ -348,6 +386,10 @@ pub unsafe extern "win64" fn SetMenu(hwnd: HWND, h: usize) -> BOOL {
 /// Creation attaches the menu before WM_NCCREATE. Recalculate the frame on
 /// subsequent SetMenu calls only, outside the menu registry lock.
 pub(crate) fn attach_menu(hwnd: HWND, h: usize) -> BOOL {
+    attach_menu_with_access(hwnd, h, cap384::MENU_ACCESS_QUERY)
+}
+
+fn attach_menu_with_access(hwnd: HWND, h: usize, desired: u32) -> BOOL {
     let Some(win) = window::get(hwnd as usize) else {
         set_error(e::INVALID_WINDOW_HANDLE);
         return FALSE;
@@ -355,10 +397,13 @@ pub(crate) fn attach_menu(hwnd: HWND, h: usize) -> BOOL {
     if win.data().style & (ws::CHILD | ws::POPUP) == ws::CHILD {
         return FALSE;
     }
+    if h != 0 && !cap384::check_menu_access(h, desired) {
+        return FALSE;
+    }
     let mut r = registry();
     if h == 0 {
         r.attached.remove(&(hwnd as usize));
-    } else if r.menus.contains_key(&h) {
+    } else if r.menus.contains_key(&h) && !r.bars.values().any(|p| p.bar == h) {
         r.attached.insert(hwnd as usize, h);
     } else {
         set_error(INVALID_MENU_HANDLE);
@@ -374,11 +419,16 @@ pub(crate) fn existing_system_menu(hwnd: HWND) -> usize {
 }
 
 pub unsafe extern "win64" fn GetSystemMenu(hwnd: HWND, revert: BOOL) -> usize {
-    let Some(win) = window::get(hwnd as usize) else {
+    window::with_live_window(hwnd as usize, |win| {
+        let style = win.data().style;
+        get_system_menu(hwnd, revert, style)
+    }).unwrap_or_else(|| {
         set_error(e::INVALID_WINDOW_HANDLE);
-        return 0;
-    };
-    let style = win.data().style;
+        0
+    })
+}
+
+fn get_system_menu(hwnd: HWND, revert: BOOL, style: u32) -> usize {
     let mut r = registry();
     if revert != 0 {
         if let Some(old) = r.system.remove(&(hwnd as usize)) {
@@ -393,7 +443,9 @@ pub unsafe extern "win64" fn GetSystemMenu(hwnd: HWND, revert: BOOL) -> usize {
         return 0;
     }
     // The standard system commands from Wine's dlls/user32/user32.rc.
-    let mut menu = Menu::default();
+    // xxxLoadSysMenu (26100.863, e57e2..e5904) applies MNS_CHECKORBMP
+    // to both menus and uses the predefined HBMMENU_POPUP_* bitmaps.
+    let mut menu = Menu { style: 0x0400_0000, ..Menu::default() };
     for (id, label) in [
         (0xf120, "&Restore"),
         (0xf010, "&Move"),
@@ -412,11 +464,20 @@ pub unsafe extern "win64" fn GetSystemMenu(hwnd: HWND, revert: BOOL) -> usize {
                 _ => 0,
             },
             text: (id != 0).then(|| label.encode_utf16().collect()),
+            bitmap: match id {
+                0xf060 => 8,
+                0xf120 => 9,
+                0xf030 => 10,
+                0xf020 => 11,
+                _ => 0,
+            },
             ..Item::default()
         });
     }
     let h = r.create(menu);
     r.system.insert(hwnd as usize, h);
+    let pair = shared521::Pair::create(&mut r, h);
+    r.bars.insert(hwnd as usize, pair);
     h
 }
 
@@ -442,12 +503,21 @@ pub unsafe extern "win64" fn GetSubMenu(h: usize, pos: i32) -> usize {
 // ReactOS win32ss/user/ntuser/menu.c NtUserGetMenuIndex: returns the
 // zero-based position of `submenu` inside `h`, or u32::MAX if absent.
 pub unsafe extern "win64" fn GetMenuIndex(h: usize, submenu: usize) -> u32 {
+    if !cap384::check_menu_access(h, cap384::MENU_ACCESS_QUERY) {
+        return u32::MAX;
+    }
+    if submenu == 0 {
+        return u32::MAX;
+    }
+    if !cap384::check_menu_access(submenu, cap384::MENU_ACCESS_QUERY) {
+        return u32::MAX;
+    }
     let r = registry();
     let Some(menu) = r.menus.get(&h) else {
         set_error(INVALID_MENU_HANDLE);
         return u32::MAX;
     };
-    if submenu == 0 || !r.menus.contains_key(&submenu) {
+    if !r.menus.contains_key(&submenu) {
         return u32::MAX;
     }
     menu.items
@@ -460,6 +530,9 @@ pub unsafe extern "win64" fn GetMenuIndex(h: usize, submenu: usize) -> u32 {
 // right-to-left (MNF_RTOL), consumed by menu bar layout and automatically
 // reclaimed when DestroyMenu removes the menu entry.
 pub(crate) unsafe fn set_menu_flag_rtl(h: usize) -> BOOL {
+    if !cap384::check_menu_access(h, cap384::MENU_ACCESS_MODIFY) {
+        return FALSE;
+    }
     let mut r = registry();
     let Some(menu) = r.menus.get_mut(&h) else {
         set_error(INVALID_MENU_HANDLE);
@@ -559,12 +632,25 @@ unsafe fn legacy(
     }
     item.kind = flags;
     item.state = flags & !DEFAULT;
-    let mut r = registry();
-    if flags & POPUP != 0 && r.menus.contains_key(&id) {
+    if flags & POPUP != 0 && registry().menus.contains_key(&id) {
         mask |= MIIM_SUBMENU;
         item.submenu = id;
     }
-    r.change(h, pos, flags & BY_POSITION != 0, insert, mask, item)
+    let required = if insert {
+        cap384::MENU_ACCESS_INSERT
+    } else {
+        cap384::menu_item_info_access_mask(mask, item.state)
+    };
+    if !cap384::check_menu_access(h, required) {
+        return FALSE;
+    }
+    if mask & MIIM_SUBMENU != 0
+        && item.submenu != 0
+        && !cap384::check_menu_access(item.submenu, cap384::MENU_ACCESS_INSERT)
+    {
+        return FALSE;
+    }
+    registry().change(h, pos, flags & BY_POSITION != 0, insert, mask, item)
 }
 
 pub unsafe extern "win64" fn AppendMenuW(h: usize, flags: u32, id: usize, text: LPCWSTR) -> BOOL {
@@ -661,6 +747,9 @@ pub unsafe extern "win64" fn ChangeMenuW(
 }
 
 fn remove(h: usize, id: u32, flags: u32, destroy: bool) -> BOOL {
+    if !cap384::check_menu_access(h, cap384::MENU_ACCESS_DELETE) {
+        return FALSE;
+    }
     let mut r = registry();
     let Some((owner, pos)) = r.find(h, id, flags & BY_POSITION != 0) else {
         return FALSE;
@@ -679,7 +768,10 @@ pub unsafe extern "win64" fn DeleteMenu(h: usize, id: u32, flags: u32) -> BOOL {
     remove(h, id, flags, true)
 }
 
-fn update_state(h: usize, id: u32, flags: u32, mask: u32) -> u32 {
+fn update_state(h: usize, id: u32, flags: u32, mask: u32, access: u32) -> u32 {
+    if !cap384::check_menu_access(h, access) {
+        return u32::MAX;
+    }
     let mut r = registry();
     let Some(item) = r.item_mut(h, id, flags & BY_POSITION != 0) else {
         return u32::MAX;
@@ -690,10 +782,10 @@ fn update_state(h: usize, id: u32, flags: u32, mask: u32) -> u32 {
 }
 
 pub unsafe extern "win64" fn EnableMenuItem(h: usize, id: u32, flags: u32) -> BOOL {
-    update_state(h, id, flags, DISABLED) as BOOL
+    update_state(h, id, flags, DISABLED, cap384::MENU_ACCESS_ENABLE) as BOOL
 }
 pub unsafe extern "win64" fn CheckMenuItem(h: usize, id: u32, flags: u32) -> u32 {
-    update_state(h, id, flags, CHECKED)
+    update_state(h, id, flags, CHECKED, cap384::MENU_ACCESS_CHECK)
 }
 
 pub unsafe extern "win64" fn CheckMenuRadioItem(
@@ -703,6 +795,9 @@ pub unsafe extern "win64" fn CheckMenuRadioItem(
     check: u32,
     flags: u32,
 ) -> BOOL {
+    if !cap384::check_menu_access(h, cap384::MENU_ACCESS_MODIFY | cap384::MENU_ACCESS_CHECK) {
+        return FALSE;
+    }
     let mut r = registry();
     let by_pos = flags & BY_POSITION != 0;
     // An ID range can span all 2^32 commands. Only visit IDs that are present.
@@ -746,6 +841,9 @@ pub unsafe extern "win64" fn CheckMenuRadioItem(
 }
 
 pub unsafe extern "win64" fn SetMenuDefaultItem(h: usize, id: u32, by_pos: u32) -> BOOL {
+    if !cap384::check_menu_access(h, cap384::MENU_ACCESS_DEFAULT) {
+        return FALSE;
+    }
     let mut r = registry();
     let Some(menu) = r.menus.get_mut(&h) else {
         return FALSE;
@@ -803,6 +901,9 @@ pub unsafe extern "win64" fn SetMenuItemBitmaps(
 ) -> BOOL {
     if !valid_bitmap(unchecked) || !valid_bitmap(checked) {
         set_error(e::INVALID_PARAMETER);
+        return FALSE;
+    }
+    if !cap384::check_menu_access(h, cap384::MENU_ACCESS_MODIFY) {
         return FALSE;
     }
     let mut r = registry();
@@ -911,6 +1012,20 @@ unsafe fn set_item(
             return FALSE;
         };
         item.text = label;
+    }
+    let required = if insert {
+        cap384::MENU_ACCESS_INSERT
+    } else {
+        cap384::menu_item_info_access_mask(mask, item.state)
+    };
+    if !cap384::check_menu_access(h, required) {
+        return FALSE;
+    }
+    if mask & MIIM_SUBMENU != 0
+        && item.submenu != 0
+        && !cap384::check_menu_access(item.submenu, cap384::MENU_ACCESS_INSERT)
+    {
+        return FALSE;
     }
     registry().change(h, id, by_pos != 0, insert, mask, item)
 }
@@ -1140,12 +1255,20 @@ pub unsafe extern "win64" fn SetMenuInfo(h: usize, p: *const u8) -> BOOL {
     if menu_struct_size(p, &[40], false).is_none() {
         return FALSE;
     }
+    let mask = read::<u32>(p, 4);
+    let required = if mask & 8 != 0 {
+        cap384::MENU_ACCESS_DATA
+    } else {
+        cap384::MENU_ACCESS_MODIFY
+    };
+    if !cap384::check_menu_access(h, required) {
+        return FALSE;
+    }
     let mut r = registry();
     if !r.menus.contains_key(&h) {
         set_error(INVALID_MENU_HANDLE);
         return FALSE;
     }
-    let mask = read::<u32>(p, 4);
     let targets = if mask & 0x8000_0000 != 0 {
         r.descendants(h)
     } else {
@@ -1184,6 +1307,9 @@ pub unsafe extern "win64" fn GetMenuContextHelpId(h: usize) -> u32 {
     )
 }
 pub unsafe extern "win64" fn SetMenuContextHelpId(h: usize, help: u32) -> BOOL {
+    if !cap384::check_menu_access(h, cap384::MENU_ACCESS_MODIFY) {
+        return FALSE;
+    }
     let mut r = registry();
     let Some(menu) = r.menus.get_mut(&h) else {
         set_error(INVALID_MENU_HANDLE);

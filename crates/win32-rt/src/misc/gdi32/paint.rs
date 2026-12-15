@@ -442,7 +442,10 @@ pub(super) unsafe fn fill_region(
 }
 
 unsafe fn region_blt(hdc: usize, hrgn: usize, hbrush: Option<usize>, invert: bool) -> BOOL {
-    let m = objs().lock().unwrap();
+    let mut m = objs().lock().unwrap();
+    if !sync_region(m.get_mut(&hrgn)) {
+        return FALSE;
+    }
     let (Some(Obj::Dc(dc)), Some(Obj::Region(r))) = (m.get(&hdc), m.get(&hrgn)) else {
         return FALSE;
     };
@@ -459,7 +462,7 @@ unsafe fn region_blt(hdc: usize, hrgn: usize, hbrush: Option<usize>, invert: boo
         return FALSE;
     }
     let brush = dc.brush(&m, handle);
-    fill_logical_region(dc, bm, r, &brush, invert)
+    fill_logical_region(dc, bm, r.synced_data(), &brush, invert)
 }
 
 pub(super) unsafe fn fill_logical_region(

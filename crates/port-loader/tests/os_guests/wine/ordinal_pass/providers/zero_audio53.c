@@ -11,8 +11,8 @@
 //   #12  Ord12_SendNotification           (validated callback dispatch)
 //   #16  DllCanUnloadNow                  (live locks/stores/clients check)
 //
-// Also confirms the 6 withheld internal/undocumented ordinal stubs
-// (#2, #3, #6, #13, #14, #15) still resolve to distinct non-NULL thunks.
+// Also confirms the six other ordinal slots
+// (#2, #3, #6, #13, #14, #15) resolve to separate entry points.
 #undef _WIN32_WINNT
 #include "check.h"
 #include <stddef.h>
@@ -245,10 +245,9 @@ int main(void) {
         }
     }
 
-    // Withheld internal/undocumented ordinal stubs remain non-NULL & distinct from implemented exports.
-    const WORD withheld[] = {2, 3, 6, 13, 14, 15};
-    for (size_t i = 0; i < sizeof(withheld) / sizeof(withheld[0]); i++) {
-        void *fp = ORD(mmdev, withheld[i]);
+    const WORD others[] = {2, 3, 6, 13, 14, 15};
+    for (size_t i = 0; i < sizeof(others) / sizeof(others[0]); i++) {
+        void *fp = ORD(mmdev, others[i]);
         CHECK(fp != NULL);
         for (size_t j = 0; j < sizeof(impls) / sizeof(impls[0]); j++) {
             CHECK(fp != impls[j]);

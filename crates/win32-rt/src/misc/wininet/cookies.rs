@@ -271,13 +271,15 @@ pub unsafe extern "win64" fn InternetClearAllPerSiteCookieDecisions() -> BOOL {
 }
 
 struct Site {
+    url: String,
     host: String,
     directory: String,
     https: bool,
 }
 
 unsafe fn parse_site(url: *const u8, wide: bool) -> Result<Site, u32> {
-    let text = strings::to_wide_z(&guest_text(url, wide)?);
+    let raw = guest_text(url, wide)?;
+    let text = strings::to_wide_z(&raw);
     let mut parts: URL_COMPONENTSW = std::mem::zeroed();
     parts.dw_struct_size = size_of::<URL_COMPONENTSW>() as u32;
     parts.dw_host_name_length = 1;
@@ -299,6 +301,7 @@ unsafe fn parse_site(url: *const u8, wide: bool) -> Result<Site, u32> {
     let path = strings::read_wide_len(parts.lpsz_url_path, parts.dw_url_path_length as usize);
     let directory = path.rfind('/').map_or("/", |n| &path[..=n]).to_lowercase();
     Ok(Site {
+        url: raw,
         host,
         directory,
         https: parts.n_scheme == INTERNET_SCHEME_HTTPS,
@@ -369,16 +372,16 @@ fn expiry(date: &str) -> Option<u64> {
 }
 
 impl Cookie {
-    fn parse(site: Site, name: Option<&str>, data: &str, flags: u32) -> Result<Self, u32> {
+    fn parse(site: &Site, name: Option<&str>, data: &str, flags: u32) -> Result<Self, u32> {
         let (name, data) = match name {
             Some(name) => (name, data),
             None => data.split_once('=').unwrap_or((data, "")),
         };
         let mut fields = data.split(';');
         let mut cookie = Cookie {
-            domain: site.host,
+            domain: site.host.clone(),
             host_only: true,
-            path: site.directory,
+            path: site.directory.clone(),
             name: name.to_owned(),
             value: fields.next().unwrap_or_default().to_owned(),
             http_only: false,
@@ -423,10 +426,10 @@ impl Cookie {
             + self.value.capacity()
     }
 
-    fn store(mut self, flags: u32, legacy: bool) -> Result<u32, u32> {
+    fn store(mut self, flags: u32, resolved: privacy::ZonePolicy, legacy: bool) -> Result<u32, u32> {
         let mut profile = crate::thread::defer_lock(&PROFILE);
         let state = profile
-            .rule(&self.domain, flags, legacy)
+            .rule(&self.domain, flags, resolved, legacy)
             .state(self.expires.is_none(), self.policy)?;
         if state == COOKIE_STATE_REJECT || (self.third_party && state == COOKIE_STATE_LEASH) {
             return Err(err::ERROR_ACCESS_DENIED);
@@ -480,7 +483,14 @@ impl Cookie {
     }
 }
 
-fn get_cookies(site: &Site, flags: u32) -> Result<String, u32> {
+unsafe fn get_cookies(site: &Site, flags: u32) -> Result<String, u32> {
+    let restricted = flags & INTERNET_FLAG_RESTRICTED_ZONE != 0;
+    let normal_policy = privacy::resolve_zone_policy(&site.url, &site.host, restricted);
+    let untrusted_policy = if restricted || normal_policy.is_untrusted() {
+        normal_policy
+    } else {
+        privacy::resolve_zone_policy(&site.url, &site.host, true)
+    };
     let mut profile = crate::thread::defer_lock(&PROFILE);
     let now = now_filetime();
     profile
@@ -489,10 +499,18 @@ fn get_cookies(site: &Site, flags: u32) -> Result<String, u32> {
     // Check the requested zone for all candidates. A cookie explicitly
     // associated with an untrusted site also remains subject to its stored
     // restriction on subsequent ordinary reads, including after policy edits.
-    let rules = [0, INTERNET_FLAG_RESTRICTED_ZONE].map(|zone| {
-        [0, INTERNET_COOKIE_THIRD_PARTY].map(|kind| profile.rule(&site.host, zone | kind, false))
-    });
-    let restricted = flags & INTERNET_FLAG_RESTRICTED_ZONE != 0;
+    let rules = [
+        [0, INTERNET_COOKIE_THIRD_PARTY]
+            .map(|kind| profile.rule(&site.host, kind, normal_policy, false)),
+        [0, INTERNET_COOKIE_THIRD_PARTY].map(|kind| {
+            profile.rule(
+                &site.host,
+                INTERNET_FLAG_RESTRICTED_ZONE | kind,
+                untrusted_policy,
+                false,
+            )
+        }),
+    ];
     let third_party = flags & INTERNET_COOKIE_THIRD_PARTY != 0;
     let mut found: Vec<_> = profile
         .cookies
@@ -555,12 +573,17 @@ unsafe fn set_cookie(
         let name = (!name.is_null())
             .then(|| guest_text(name, wide))
             .transpose()?;
-        let mut cookie = Cookie::parse(site, name.as_deref(), &guest_text(data, wide)?, flags)?;
+        let mut cookie = Cookie::parse(&site, name.as_deref(), &guest_text(data, wide)?, flags)?;
         if reserved != 0 {
             let policy = guest_text(reserved as *const u8, wide)?;
             cookie.policy = Some(privacy::Compact::parse(&policy)?);
         }
-        cookie.store(flags, legacy)
+        let resolved = privacy::resolve_zone_policy(
+            &site.url,
+            &site.host,
+            flags & INTERNET_FLAG_RESTRICTED_ZONE != 0,
+        );
+        cookie.store(flags, resolved, legacy)
     };
     match set() {
         Ok(state) => state,

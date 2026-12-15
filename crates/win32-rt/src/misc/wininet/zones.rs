@@ -10,6 +10,10 @@
 use super::{cookies::canonical_host, guest_text};
 use crate::types::{err, BOOL, HWND, LPSTR, LPWSTR};
 
+#[path = "zone_cache356.rs"]
+pub(super) mod cache;
+pub use cache::UrlZonesDetach;
+
 const ERROR_CANCELLED: u32 = 1223;
 const ERROR_INTERNET_INVALID_URL: u32 = 12005;
 

@@ -4,8 +4,11 @@
 //! `IWbemObjectAccess`, `IWbemQualifierSet`, `IWbemContext`, `IClientSecurity`)
 //! with a real WQL parser/evaluator backed by live host hardware/OS data.
 
+mod schema575;
 mod tables;
 mod wql;
+
+pub(crate) use schema575::numeric_map;
 
 use crate::com::{
     com_add_ref, com_call_add_ref, com_call_release, com_call_slot, com_release, guid, qi_helper,
@@ -82,8 +85,12 @@ const WBEM_FLAG_SYSTEM_ONLY: i32 = 0x30;
 const WBEM_FLAG_NONSYSTEM_ONLY: i32 = 0x40;
 const WBEM_MASK_CONDITION_ORIGIN: i32 = 0x70;
 
+const WBEM_FLAG_DIRECT_READ: i32 = 0x200;
+const WBEM_FLAG_USE_AMENDED_QUALIFIERS: i32 = 0x0002_0000;
+
 const WBEM_FLAVOR_ORIGIN_LOCAL: i32 = 0x00;
 const WBEM_FLAVOR_ORIGIN_SYSTEM: i32 = 0x40;
+const WBEM_FLAVOR_AMENDED: i32 = 0x80;
 
 const VT_NULL: u16 = 1;
 const VT_I2: u16 = 2;
@@ -680,6 +687,8 @@ struct ClassObjState {
     genus: i32,
     selected_cols: Option<Vec<String>>,
     props: Vec<WmiProperty>,
+    schema: Option<&'static schema575::WmiClassSchema>,
+    use_amended_qualifiers: bool,
     enum_flags: i32,
     enum_pos: Option<usize>,
     method_enum_pos: Option<usize>,
@@ -702,6 +711,9 @@ impl ClassObjState {
     fn relpath(&self) -> Option<String> {
         if self.selected_cols.is_some() {
             return None;
+        }
+        if self.genus == WBEM_GENUS_CLASS {
+            return Some(self.class_name.clone());
         }
         let keys: Vec<String> = self
             .props
@@ -744,13 +756,29 @@ impl ClassObjState {
     fn get_system_prop(&self, name: &str) -> Option<(WmiVal, u32)> {
         match name.to_ascii_uppercase().as_str() {
             "__GENUS" => Some((WmiVal::SInt32(self.genus), CIM_SINT32)),
-            "__CLASS" | "__DYNASTY" => Some((WmiVal::String(self.class_name.clone()), CIM_STRING)),
-            "__SUPERCLASS" => Some((WmiVal::Null, CIM_STRING)),
+            "__CLASS" => Some((WmiVal::String(self.class_name.clone()), CIM_STRING)),
+            "__DYNASTY" => {
+                let dynasty = self
+                    .schema
+                    .and_then(|s| s.superclass)
+                    .unwrap_or(self.class_name.as_str());
+                Some((WmiVal::String(dynasty.to_string()), CIM_STRING))
+            }
+            "__SUPERCLASS" => match self.schema.and_then(|s| s.superclass) {
+                Some(sup) => Some((WmiVal::String(sup.to_string()), CIM_STRING)),
+                None => Some((WmiVal::Null, CIM_STRING)),
+            },
             "__PROPERTY_COUNT" => {
                 let count = self.visible_props().len() as i32;
                 Some((WmiVal::SInt32(count), CIM_SINT32))
             }
-            "__DERIVATION" => Some((WmiVal::StringArray(Vec::new()), CIM_STRING | CIM_FLAG_ARRAY)),
+            "__DERIVATION" => {
+                let deriv = match self.schema.and_then(|s| s.superclass) {
+                    Some(sup) => vec![sup.to_string()],
+                    None => Vec::new(),
+                };
+                Some((WmiVal::StringArray(deriv), CIM_STRING | CIM_FLAG_ARRAY))
+            }
             "__SERVER" => {
                 if self.selected_cols.is_some() {
                     Some((WmiVal::Null, CIM_STRING))
@@ -847,14 +875,23 @@ unsafe extern "win64" fn co_get_qualifier_set(
     this: *mut ComObj<ClassObjInner>,
     pp_qual: *mut *mut c_void,
 ) -> HRESULT {
+    write_null_out(pp_qual);
     if this.is_null() || pp_qual.is_null() {
         return WBEM_E_INVALID_PARAMETER;
     }
-    let entries = vec![QualEntry {
-        name: "dynamic".to_string(),
-        value: WmiVal::Bool(true),
-        flavor: WBEM_FLAVOR_ORIGIN_LOCAL,
-    }];
+    let inner = ComObj::inner(this);
+    let entries = {
+        let st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(schema) = st.schema {
+            schema.class_qualifiers(st.use_amended_qualifiers)
+        } else {
+            vec![QualEntry {
+                name: "dynamic".to_string(),
+                value: WmiVal::Bool(true),
+                flavor: WBEM_FLAVOR_ORIGIN_LOCAL,
+            }]
+        }
+    };
     std::ptr::write_unaligned(pp_qual, create_qualifier_set(entries));
     S_OK
 }
@@ -1049,29 +1086,29 @@ unsafe extern "win64" fn co_get_prop_qualifier_set(
     prop: LPCWSTR,
     pp_qual: *mut *mut c_void,
 ) -> HRESULT {
+    write_null_out(pp_qual);
     if this.is_null() || prop.is_null() || pp_qual.is_null() {
         return WBEM_E_INVALID_PARAMETER;
     }
     let key = from_wide(prop);
     let inner = ComObj::inner(this);
-    let prop_info = {
+    let entries = {
         let st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.props
-            .iter()
-            .find(|p| p.name.eq_ignore_ascii_case(&key))
-            .map(|p| p.is_key)
+        let Some(p) = st.props.iter().find(|p| p.name.eq_ignore_ascii_case(&key)) else {
+            return WBEM_E_NOT_FOUND;
+        };
+        if let Some(ps) = st.schema.and_then(|s| s.find_property(&p.name)) {
+            ps.qualifiers_for_com(st.use_amended_qualifiers)
+        } else if p.is_key {
+            vec![QualEntry {
+                name: "key".to_string(),
+                value: WmiVal::Bool(true),
+                flavor: WBEM_FLAVOR_ORIGIN_LOCAL,
+            }]
+        } else {
+            Vec::new()
+        }
     };
-    let Some(is_key) = prop_info else {
-        return WBEM_E_NOT_FOUND;
-    };
-    let mut entries = Vec::new();
-    if is_key {
-        entries.push(QualEntry {
-            name: "key".to_string(),
-            value: WmiVal::Bool(true),
-            flavor: WBEM_FLAVOR_ORIGIN_LOCAL,
-        });
-    }
     std::ptr::write_unaligned(pp_qual, create_qualifier_set(entries));
     S_OK
 }
@@ -1092,6 +1129,8 @@ unsafe extern "win64" fn co_clone(
             genus: st.genus,
             selected_cols: st.selected_cols.clone(),
             props: st.props.clone(),
+            schema: st.schema,
+            use_amended_qualifiers: st.use_amended_qualifiers,
             enum_flags: 0,
             enum_pos: None,
             method_enum_pos: None,
@@ -1160,6 +1199,8 @@ unsafe extern "win64" fn co_spawn_instance(
                     is_key: p.is_key,
                 })
                 .collect(),
+            schema: st.schema,
+            use_amended_qualifiers: st.use_amended_qualifiers,
             enum_flags: 0,
             enum_pos: None,
             method_enum_pos: None,
@@ -1246,7 +1287,12 @@ unsafe extern "win64" fn co_inherits_from(
     let anc = from_wide(ancestor);
     let inner = ComObj::inner(this);
     let st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
-    if st.class_name.eq_ignore_ascii_case(&anc) {
+    if st.class_name.eq_ignore_ascii_case(&anc)
+        || st
+            .schema
+            .and_then(|s| s.superclass)
+            .is_some_and(|sup| sup.eq_ignore_ascii_case(&anc))
+    {
         WBEM_S_NO_ERROR
     } else {
         WBEM_S_FALSE
@@ -1685,6 +1731,8 @@ fn create_class_obj_from_row(
         genus,
         selected_cols,
         props: row.props,
+        schema: None,
+        use_amended_qualifiers: false,
         enum_flags: 0,
         enum_pos: None,
         method_enum_pos: None,
@@ -2330,14 +2378,432 @@ unsafe extern "win64" fn svc_query_object_sink(
     WBEM_E_NOT_SUPPORTED
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum WmiObjectTarget {
+    Class,
+    Singleton,
+    Keys(Vec<(String, String)>),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ParsedWmiObjectPath {
+    server: Option<String>,
+    namespace: Option<Vec<String>>,
+    class_name: String,
+    target: WmiObjectTarget,
+}
+
+fn is_wmi_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return false;
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn is_local_wmi_server(server: &str) -> bool {
+    !server.is_empty()
+        && !server.chars().any(|c| c.is_whitespace() || c.is_control())
+        && (server == "."
+            || server.eq_ignore_ascii_case("localhost")
+            || server.eq_ignore_ascii_case(&query_hostname()))
+}
+
+fn parse_wmi_key_value(s: &str) -> Option<(String, &str)> {
+    let first = s.chars().next()?;
+    if first == '"' || first == '\'' {
+        let quote = first;
+        let mut out = String::new();
+        let mut escaped = false;
+        let body = &s[quote.len_utf8()..];
+        for (idx, ch) in body.char_indices() {
+            if escaped {
+                match ch {
+                    '\\' | '"' | '\'' => out.push(ch),
+                    _ => {
+                        out.push('\\');
+                        out.push(ch);
+                    }
+                }
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == quote {
+                let after = &body[idx + ch.len_utf8()..];
+                return Some((out, after));
+            } else {
+                out.push(ch);
+            }
+        }
+        return None;
+    }
+
+    let end = s
+        .find(|c: char| c == ',' || c == ' ' || c == '\t')
+        .unwrap_or(s.len());
+    let token = &s[..end];
+    if token.is_empty() {
+        return None;
+    }
+    if token.eq_ignore_ascii_case("TRUE") || token.eq_ignore_ascii_case("FALSE") {
+        return Some((token.to_string(), &s[end..]));
+    }
+    let digits = token
+        .strip_prefix('+')
+        .or_else(|| token.strip_prefix('-'))
+        .unwrap_or(token);
+    let is_num = if let Some(hex) = digits
+        .strip_prefix("0x")
+        .or_else(|| digits.strip_prefix("0X"))
+    {
+        !hex.is_empty() && hex.chars().all(|c| c.is_ascii_hexdigit())
+    } else {
+        !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit())
+    };
+    if is_num {
+        Some((token.to_string(), &s[end..]))
+    } else {
+        None
+    }
+}
+
+fn parse_wmi_key_list(mut s: &str) -> Option<Vec<(String, String)>> {
+    if s.is_empty() {
+        return None;
+    }
+    let mut keys: Vec<(String, String)> = Vec::new();
+    loop {
+        let key_end = s
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .unwrap_or(s.len());
+        let key = &s[..key_end];
+        if !is_wmi_ident(key) {
+            return None;
+        }
+        if keys
+            .iter()
+            .any(|(existing, _)| existing.eq_ignore_ascii_case(key))
+        {
+            return None;
+        }
+        let after_key = s[key_end..].trim_start_matches([' ', '\t']);
+        let after_eq = after_key.strip_prefix('=')?.trim_start_matches([' ', '\t']);
+        let (val, next) = parse_wmi_key_value(after_eq)?;
+        keys.push((key.to_string(), val));
+        if next.is_empty() {
+            break;
+        }
+        let after_ws = next.trim_start_matches([' ', '\t']);
+        let after_comma = after_ws.strip_prefix(',')?;
+        s = after_comma.trim_start_matches([' ', '\t']);
+        if s.is_empty() {
+            return None;
+        }
+    }
+    Some(keys)
+}
+
+fn parse_wmi_object_path(path: &str) -> Option<ParsedWmiObjectPath> {
+    if path.is_empty() {
+        return None;
+    }
+    let (server, after_server) = if let Some(rest) = path
+        .strip_prefix("\\\\")
+        .or_else(|| path.strip_prefix("//"))
+    {
+        let sep = rest.find(['\\', '/'])?;
+        let srv = &rest[..sep];
+        if srv.is_empty()
+            || srv.chars().any(|c| {
+                c.is_whitespace()
+                    || c.is_control()
+                    || matches!(c, ':' | '"' | '\'' | '=' | ',')
+            })
+        {
+            return None;
+        }
+        (Some(srv.to_string()), &rest[sep + 1..])
+    } else {
+        (None, path)
+    };
+
+    let head_end = after_server
+        .find(['.', '=', '"', '\''])
+        .unwrap_or(after_server.len());
+    let head = &after_server[..head_end];
+    let (namespace, rel) = if let Some(colon) = head.find(':') {
+        let ns_raw = &after_server[..colon];
+        let ns_body = if server.is_none() {
+            ns_raw
+                .strip_prefix('\\')
+                .or_else(|| ns_raw.strip_prefix('/'))
+                .unwrap_or(ns_raw)
+        } else {
+            ns_raw
+        };
+        if ns_body.is_empty() {
+            return None;
+        }
+        let segments: Vec<String> = ns_body.split(['\\', '/']).map(str::to_string).collect();
+        if segments.is_empty() || !segments.iter().all(|seg| is_wmi_ident(seg)) {
+            return None;
+        }
+        (Some(segments), &after_server[colon + 1..])
+    } else if server.is_some() || head.contains(['\\', '/']) {
+        return None;
+    } else {
+        (None, after_server)
+    };
+
+    let cls_end = rel.find(['.', '=']).unwrap_or(rel.len());
+    let class_name = &rel[..cls_end];
+    if !is_wmi_ident(class_name) {
+        return None;
+    }
+    let rest = &rel[cls_end..];
+    let target = if rest.is_empty() {
+        WmiObjectTarget::Class
+    } else if let Some(after_dot) = rest.strip_prefix('.') {
+        WmiObjectTarget::Keys(parse_wmi_key_list(after_dot)?)
+    } else if let Some(after_eq) = rest.strip_prefix('=') {
+        if after_eq == "@" {
+            WmiObjectTarget::Singleton
+        } else {
+            let (val, rem) = parse_wmi_key_value(after_eq)?;
+            if !rem.is_empty() {
+                return None;
+            }
+            WmiObjectTarget::Keys(vec![(String::new(), val)])
+        }
+    } else {
+        return None;
+    };
+
+    Some(ParsedWmiObjectPath {
+        server,
+        namespace,
+        class_name: class_name.to_string(),
+        target,
+    })
+}
+
+fn match_table_row_by_keys(rows: Vec<WmiRow>, keys: &[(String, String)]) -> Option<WmiRow> {
+    for row in rows {
+        let matched = keys.iter().all(|(k, v)| {
+            if k.is_empty() {
+                row.props.iter().any(|p| {
+                    p.is_key
+                        && p.value
+                            .as_cmp_string()
+                            .is_some_and(|s| s.eq_ignore_ascii_case(v))
+                })
+            } else {
+                row.props.iter().any(|p| {
+                    p.name.eq_ignore_ascii_case(k)
+                        && p.value
+                            .as_cmp_string()
+                            .is_some_and(|s| s.eq_ignore_ascii_case(v))
+                })
+            }
+        });
+        if matched {
+            return Some(row);
+        }
+    }
+    None
+}
+
+// IWbemServices::GetObject takes a BSTR, not a NUL-delimited LPCWSTR.
+// Keep the length prefix and the complete string in the same generation.
+unsafe fn wmi_object_path(path: *const u16) -> Option<String> {
+    if path.is_null() {
+        return Some(String::new());
+    }
+    let base = (path as usize).checked_sub(4)?;
+    let input = crate::kernel32::guest::RecordInput::new(base, 4)?;
+    let mut prefix = [0; 4];
+    if !input.copy(base as *const u8, &mut prefix) {
+        return None;
+    }
+    let len = u32::from_le_bytes(prefix) as usize;
+    if len > 2 * 8192 || len % 2 != 0 {
+        return None;
+    }
+    let mut bytes = vec![0; len + 6];
+    if !input.copy(base as *const u8, &mut bytes)
+        || bytes[..4] != prefix
+        || bytes[len + 4..] != [0, 0]
+    {
+        return None;
+    }
+    let units: Vec<_> = bytes[4..len + 4]
+        .chunks_exact(2)
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+        .collect();
+    if units.contains(&0) {
+        return None;
+    }
+    String::from_utf16(&units).ok()
+}
+
+unsafe fn svc_get_object_wmi(
+    path_bstr: *const u16,
+    flags: i32,
+    pp_object: *mut *mut c_void,
+) -> HRESULT {
+    if (flags & !(WBEM_FLAG_USE_AMENDED_QUALIFIERS | WBEM_FLAG_DIRECT_READ)) != 0 {
+        return WBEM_E_INVALID_PARAMETER;
+    }
+    let Some(path_str) = wmi_object_path(path_bstr) else {
+        return WBEM_E_INVALID_OBJECT_PATH;
+    };
+    if path_str.is_empty() {
+        let obj = create_class_obj_from_state(ClassObjState {
+            class_name: String::new(),
+            namespace: WmiNamespace::Wmi,
+            genus: WBEM_GENUS_CLASS,
+            selected_cols: None,
+            props: Vec::new(),
+            schema: None,
+            use_amended_qualifiers: (flags & WBEM_FLAG_USE_AMENDED_QUALIFIERS) != 0,
+            enum_flags: 0,
+            enum_pos: None,
+            method_enum_pos: None,
+            locked: false,
+        });
+        std::ptr::write_unaligned(pp_object, obj);
+        return WBEM_S_NO_ERROR;
+    }
+    let Some(parsed) = parse_wmi_object_path(&path_str) else {
+        return WBEM_E_INVALID_OBJECT_PATH;
+    };
+    if let Some(ref srv) = parsed.server {
+        if !is_local_wmi_server(srv) {
+            return WBEM_E_INVALID_OBJECT_PATH;
+        }
+    }
+    if let Some(ref ns_parts) = parsed.namespace {
+        let is_root_wmi = ns_parts.len() == 2
+            && ns_parts[0].eq_ignore_ascii_case("ROOT")
+            && ns_parts[1].eq_ignore_ascii_case("WMI");
+        if !is_root_wmi {
+            return WBEM_E_INVALID_OBJECT_PATH;
+        }
+    }
+    if let Some(schema) = schema575::find_wmi_class(&parsed.class_name) {
+        return match parsed.target {
+            WmiObjectTarget::Class => {
+                let obj = create_class_obj_from_state(ClassObjState {
+                    class_name: schema.name.to_string(),
+                    namespace: WmiNamespace::Wmi,
+                    genus: WBEM_GENUS_CLASS,
+                    selected_cols: None,
+                    props: schema.to_wmi_properties(),
+                    schema: Some(schema),
+                    use_amended_qualifiers: (flags & WBEM_FLAG_USE_AMENDED_QUALIFIERS) != 0,
+                    enum_flags: 0,
+                    enum_pos: None,
+                    method_enum_pos: None,
+                    locked: false,
+                });
+                std::ptr::write_unaligned(pp_object, obj);
+                WBEM_S_NO_ERROR
+            }
+            WmiObjectTarget::Singleton | WmiObjectTarget::Keys(_) => WBEM_E_NOT_FOUND,
+        };
+    }
+    let Some(rows) = query_table_rows(WmiNamespace::Wmi, &parsed.class_name) else {
+        return WBEM_E_NOT_FOUND;
+    };
+    match parsed.target {
+        WmiObjectTarget::Class => {
+            if let Some(first) = rows.into_iter().next() {
+                std::ptr::write_unaligned(
+                    pp_object,
+                    create_class_obj_from_row(first, None, WBEM_GENUS_CLASS),
+                );
+                return WBEM_S_NO_ERROR;
+            }
+            let empty = create_class_obj_from_state(ClassObjState {
+                class_name: parsed.class_name,
+                namespace: WmiNamespace::Wmi,
+                genus: WBEM_GENUS_CLASS,
+                selected_cols: None,
+                props: Vec::new(),
+                schema: None,
+                use_amended_qualifiers: false,
+                enum_flags: 0,
+                enum_pos: None,
+                method_enum_pos: None,
+                locked: false,
+            });
+            std::ptr::write_unaligned(pp_object, empty);
+            WBEM_S_NO_ERROR
+        }
+        WmiObjectTarget::Singleton => {
+            if let Some(row) = rows
+                .into_iter()
+                .find(|r| r.props.iter().all(|p| !p.is_key))
+            {
+                std::ptr::write_unaligned(
+                    pp_object,
+                    create_class_obj_from_row(row, None, WBEM_GENUS_INSTANCE),
+                );
+                WBEM_S_NO_ERROR
+            } else {
+                WBEM_E_NOT_FOUND
+            }
+        }
+        WmiObjectTarget::Keys(ref keys) => {
+            if let Some(row) = match_table_row_by_keys(rows, keys) {
+                std::ptr::write_unaligned(
+                    pp_object,
+                    create_class_obj_from_row(row, None, WBEM_GENUS_INSTANCE),
+                );
+                WBEM_S_NO_ERROR
+            } else {
+                WBEM_E_NOT_FOUND
+            }
+        }
+    }
+}
+
 unsafe extern "win64" fn svc_get_object(
     this: *mut ComObj<ServicesInner>,
     path_bstr: *const u16,
-    _flags: i32,
+    flags: i32,
     _ctx: *mut c_void,
     pp_object: *mut *mut c_void,
     pp_call_result: *mut *mut c_void,
 ) -> HRESULT {
+    if !this.is_null() && ComObj::inner(this).ns == WmiNamespace::Wmi {
+        use crate::kernel32::guest::OutputBatch;
+        let mut object = std::ptr::null_mut();
+        let mut lookup = || svc_get_object_wmi(path_bstr, flags, &mut object);
+        let (hr, published) = if pp_call_result.is_null() {
+            let Some(out) = OutputBatch::capture([(pp_object as usize, 8)]) else {
+                return WBEM_E_INVALID_PARAMETER;
+            };
+            let hr = lookup();
+            (hr, out.publish([&(object as usize).to_le_bytes()]))
+        } else {
+            let Some(out) = OutputBatch::capture([(pp_object as usize, 8), (pp_call_result as usize, 8)]) else {
+                return WBEM_E_INVALID_PARAMETER;
+            };
+            let hr = lookup();
+            (hr, out.publish([&(object as usize).to_le_bytes(), &[0; 8]]))
+        };
+        if !published {
+            if !object.is_null() {
+                com_call_release(object);
+            }
+            return WBEM_E_INVALID_PARAMETER;
+        }
+        return hr;
+    }
     write_null_out(pp_object);
     write_null_out(pp_call_result);
     if this.is_null() || pp_object.is_null() {
@@ -2351,6 +2817,8 @@ unsafe extern "win64" fn svc_get_object(
             genus: WBEM_GENUS_CLASS,
             selected_cols: None,
             props: Vec::new(),
+            schema: None,
+            use_amended_qualifiers: false,
             enum_flags: 0,
             enum_pos: None,
             method_enum_pos: None,
@@ -2381,6 +2849,8 @@ unsafe extern "win64" fn svc_get_object(
             genus: WBEM_GENUS_CLASS,
             selected_cols: None,
             props: Vec::new(),
+            schema: None,
+            use_amended_qualifiers: false,
             enum_flags: 0,
             enum_pos: None,
             method_enum_pos: None,
@@ -2390,31 +2860,12 @@ unsafe extern "win64" fn svc_get_object(
         return WBEM_S_NO_ERROR;
     }
 
-    for row in rows {
-        let matched = keys.iter().all(|(k, v)| {
-            if k.is_empty() {
-                row.props.iter().any(|p| {
-                    p.is_key
-                        && p.value
-                            .as_cmp_string()
-                            .is_some_and(|s| s.eq_ignore_ascii_case(v))
-                })
-            } else {
-                row.props.iter().any(|p| {
-                    p.name.eq_ignore_ascii_case(k)
-                        && p.value
-                            .as_cmp_string()
-                            .is_some_and(|s| s.eq_ignore_ascii_case(v))
-                })
-            }
-        });
-        if matched {
-            std::ptr::write_unaligned(
-                pp_object,
-                create_class_obj_from_row(row, None, WBEM_GENUS_INSTANCE),
-            );
-            return WBEM_S_NO_ERROR;
-        }
+    if let Some(row) = match_table_row_by_keys(rows, &keys) {
+        std::ptr::write_unaligned(
+            pp_object,
+            create_class_obj_from_row(row, None, WBEM_GENUS_INSTANCE),
+        );
+        return WBEM_S_NO_ERROR;
     }
     WBEM_E_NOT_FOUND
 }
@@ -2985,6 +3436,8 @@ unsafe extern "win64" fn cf_create_instance(
                 genus: WBEM_GENUS_CLASS,
                 selected_cols: None,
                 props: Vec::new(),
+                schema: None,
+                use_amended_qualifiers: false,
                 enum_flags: 0,
                 enum_pos: None,
                 method_enum_pos: None,
@@ -3558,6 +4011,713 @@ mod tests {
             com_call_release(disk2);
             com_call_release(disk1);
             com_call_release(svc);
+        }
+    }
+
+    unsafe fn read_var_bstr_array(v: &[u8; 24]) -> Vec<String> {
+        let vt = std::ptr::read_unaligned(v.as_ptr() as *const u16);
+        assert_eq!(vt, VT_BSTR | VT_ARRAY);
+        let psa = std::ptr::read_unaligned(v.as_ptr().add(8) as *const *mut u8);
+        assert!(!psa.is_null());
+        let mut elem_vt: u16 = 0;
+        assert_eq!(SafeArrayGetVartype(psa, &mut elem_vt), S_OK);
+        assert_eq!(elem_vt, VT_BSTR);
+        let mut ubound: i32 = -1;
+        assert_eq!(SafeArrayGetUBound(psa, 1, &mut ubound), S_OK);
+        let count = (ubound + 1).max(0) as usize;
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            let idx = i as i32;
+            let mut elem: *mut u16 = std::ptr::null_mut();
+            assert_eq!(
+                SafeArrayGetElement(psa, &idx, &mut elem as *mut *mut u16 as *mut c_void),
+                S_OK
+            );
+            assert!(!elem.is_null());
+            out.push(from_wide(elem));
+            SysFreeString(elem);
+        }
+        out
+    }
+
+    #[test]
+    fn root_wmi_wmicore_mof_class_definitions_and_qualifiers() {
+        unsafe {
+            let mut loc: *mut c_void = std::ptr::null_mut();
+            assert_eq!(create_wbem_locator(&IID_IWbemLocator, &mut loc), S_OK);
+
+            // Remote ROOT\WMI fails closed.
+            let remote_ns = bstr(r"\\REMOTEHOST\ROOT\WMI");
+            let mut remote_svc: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                loc_connect_server(
+                    loc as *mut ComObj<LocatorInner>,
+                    remote_ns,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    &mut remote_svc
+                ),
+                WBEM_E_TRANSPORT_FAILURE
+            );
+            assert!(remote_svc.is_null());
+            SysFreeString(remote_ns);
+
+            // Connect to local ROOT\WMI and ROOT\CIMV2.
+            let wmi_ns = bstr(r"ROOT\WMI");
+            let mut wmi_svc: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                loc_connect_server(
+                    loc as *mut ComObj<LocatorInner>,
+                    wmi_ns,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    &mut wmi_svc
+                ),
+                S_OK
+            );
+            SysFreeString(wmi_ns);
+
+            let cim_ns = bstr(r"ROOT\CIMV2");
+            let mut cim_svc: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                loc_connect_server(
+                    loc as *mut ComObj<LocatorInner>,
+                    cim_ns,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    &mut cim_svc
+                ),
+                S_OK
+            );
+            SysFreeString(cim_ns);
+            com_call_release(loc);
+
+            let cases: &[(&str, &str, Option<&str>, &str, &[(&str, u32)], &str)] = &[
+                (
+                    "MSStorageDriver_FailurePredictStatus",
+                    "MSStorageDriver_FailurePredictStatus",
+                    Some("MSStorageDriver"),
+                    "{78ebc102-4cf9-11d2-ba4a-00a0c9062910}",
+                    &[
+                        ("InstanceName", CIM_STRING),
+                        ("Active", CIM_BOOLEAN),
+                        ("Reason", CIM_UINT32),
+                        ("PredictFailure", CIM_BOOLEAN),
+                    ],
+                    "Reason",
+                ),
+                (
+                    r"\\.\ROOT\WMI:RegisteredGuids",
+                    "RegisteredGuids",
+                    None,
+                    "{e3dff7bd-3915-11d2-9103-00c04fb998a2}",
+                    &[
+                        ("InstanceName", CIM_STRING),
+                        ("Active", CIM_BOOLEAN),
+                        ("GuidType", CIM_UINT32),
+                        ("LoggerId", CIM_UINT32),
+                        ("EnableLevel", CIM_UINT32),
+                        ("EnableFlags", CIM_UINT32),
+                        ("IsEnabled", CIM_BOOLEAN),
+                    ],
+                    "GuidType",
+                ),
+            ];
+
+            for &(req_path, cls_name, expected_super, expected_guid, expected_props, map_prop) in
+                cases
+            {
+                let expected_map = numeric_map(cls_name, map_prop).expect("shared numeric_map");
+                for &flags in &[0i32, WBEM_FLAG_USE_AMENDED_QUALIFIERS] {
+                    let path_b = bstr(req_path);
+                    let mut cls_obj: *mut c_void = std::ptr::null_mut();
+                    assert_eq!(
+                        svc_get_object(
+                            wmi_svc as *mut ComObj<ServicesInner>,
+                            path_b,
+                            flags,
+                            std::ptr::null_mut(),
+                            &mut cls_obj,
+                            std::ptr::null_mut()
+                        ),
+                        WBEM_S_NO_ERROR,
+                        "GetObject({req_path}, {flags:#x}) failed"
+                    );
+                    SysFreeString(path_b);
+                    assert!(!cls_obj.is_null());
+
+                    // Verify class genus, class name, superclass, and relpath.
+                    let mut v = [0u8; 24];
+                    let w_genus = to_wide_z("__GENUS");
+                    assert_eq!(
+                        co_get(
+                            cls_obj as *mut ComObj<ClassObjInner>,
+                            w_genus.as_ptr(),
+                            0,
+                            v.as_mut_ptr(),
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut()
+                        ),
+                        S_OK
+                    );
+                    assert_eq!(std::ptr::read_unaligned(v.as_ptr() as *const u16), VT_I4);
+                    assert_eq!(
+                        std::ptr::read_unaligned(v.as_ptr().add(8) as *const i32),
+                        WBEM_GENUS_CLASS
+                    );
+                    VariantClear(v.as_mut_ptr());
+
+                    let w_cls = to_wide_z("__CLASS");
+                    assert_eq!(
+                        co_get(
+                            cls_obj as *mut ComObj<ClassObjInner>,
+                            w_cls.as_ptr(),
+                            0,
+                            v.as_mut_ptr(),
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut()
+                        ),
+                        S_OK
+                    );
+                    assert_eq!(read_var_str(&v), cls_name);
+                    VariantClear(v.as_mut_ptr());
+
+                    let w_rel = to_wide_z("__RELPATH");
+                    assert_eq!(
+                        co_get(
+                            cls_obj as *mut ComObj<ClassObjInner>,
+                            w_rel.as_ptr(),
+                            0,
+                            v.as_mut_ptr(),
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut()
+                        ),
+                        S_OK
+                    );
+                    assert_eq!(read_var_str(&v), cls_name);
+                    VariantClear(v.as_mut_ptr());
+
+                    let w_sup = to_wide_z("__SUPERCLASS");
+                    assert_eq!(
+                        co_get(
+                            cls_obj as *mut ComObj<ClassObjInner>,
+                            w_sup.as_ptr(),
+                            0,
+                            v.as_mut_ptr(),
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut()
+                        ),
+                        S_OK
+                    );
+                    match expected_super {
+                        Some(sup) => {
+                            assert_eq!(read_var_str(&v), sup);
+                            let w_anc = to_wide_z(sup);
+                            assert_eq!(
+                                co_inherits_from(
+                                    cls_obj as *mut ComObj<ClassObjInner>,
+                                    w_anc.as_ptr()
+                                ),
+                                WBEM_S_NO_ERROR
+                            );
+                        }
+                        None => {
+                            assert_eq!(
+                                std::ptr::read_unaligned(v.as_ptr() as *const u16),
+                                VT_NULL
+                            );
+                        }
+                    }
+                    VariantClear(v.as_mut_ptr());
+
+                    // Class qualifier set exposes authentic MOF GUID.
+                    let mut cls_qs: *mut c_void = std::ptr::null_mut();
+                    assert_eq!(
+                        co_get_qualifier_set(cls_obj as *mut ComObj<ClassObjInner>, &mut cls_qs),
+                        S_OK
+                    );
+                    let w_guid = to_wide_z("guid");
+                    assert_eq!(
+                        qs_get(
+                            cls_qs as *mut ComObj<QualifierSetInner>,
+                            w_guid.as_ptr(),
+                            0,
+                            v.as_mut_ptr(),
+                            std::ptr::null_mut()
+                        ),
+                        S_OK
+                    );
+                    assert_eq!(read_var_str(&v), expected_guid);
+                    VariantClear(v.as_mut_ptr());
+                    com_call_release(cls_qs);
+
+                    // Every schema property reports its real CIM type and VT_NULL default.
+                    for &(prop_name, expected_cim) in expected_props {
+                        let w_prop = to_wide_z(prop_name);
+                        let mut got_cim: i32 = 0;
+                        assert_eq!(
+                            co_get(
+                                cls_obj as *mut ComObj<ClassObjInner>,
+                                w_prop.as_ptr(),
+                                0,
+                                v.as_mut_ptr(),
+                                &mut got_cim,
+                                std::ptr::null_mut()
+                            ),
+                            S_OK,
+                            "Get({cls_name}.{prop_name}) failed"
+                        );
+                        assert_eq!(got_cim as u32, expected_cim);
+                        assert_eq!(
+                            std::ptr::read_unaligned(v.as_ptr() as *const u16),
+                            VT_NULL
+                        );
+                        VariantClear(v.as_mut_ptr());
+                    }
+
+                    // Property qualifier set returns ValueMap & Values BSTR SAFEARRAYs
+                    // backed by the same schema data as numeric_map.
+                    let w_map_prop = to_wide_z(map_prop);
+                    let mut prop_qs: *mut c_void = std::ptr::null_mut();
+                    assert_eq!(
+                        co_get_prop_qualifier_set(
+                            cls_obj as *mut ComObj<ClassObjInner>,
+                            w_map_prop.as_ptr(),
+                            &mut prop_qs
+                        ),
+                        S_OK
+                    );
+                    assert!(!prop_qs.is_null());
+
+                    let w_vm = to_wide_z("ValueMap");
+                    let mut vm_flavor: i32 = -1;
+                    assert_eq!(
+                        qs_get(
+                            prop_qs as *mut ComObj<QualifierSetInner>,
+                            w_vm.as_ptr(),
+                            0,
+                            v.as_mut_ptr(),
+                            &mut vm_flavor
+                        ),
+                        S_OK
+                    );
+                    assert_eq!(vm_flavor, WBEM_FLAVOR_ORIGIN_LOCAL);
+                    let vm_strs = read_var_bstr_array(&v);
+                    VariantClear(v.as_mut_ptr());
+
+                    let w_vs = to_wide_z("Values");
+                    let mut vs_flavor: i32 = -1;
+                    assert_eq!(
+                        qs_get(
+                            prop_qs as *mut ComObj<QualifierSetInner>,
+                            w_vs.as_ptr(),
+                            0,
+                            v.as_mut_ptr(),
+                            &mut vs_flavor
+                        ),
+                        S_OK
+                    );
+                    let expected_vs_flavor = if flags == WBEM_FLAG_USE_AMENDED_QUALIFIERS {
+                        WBEM_FLAVOR_ORIGIN_LOCAL | WBEM_FLAVOR_AMENDED
+                    } else {
+                        WBEM_FLAVOR_ORIGIN_LOCAL
+                    };
+                    assert_eq!(vs_flavor, expected_vs_flavor);
+                    let vs_strs = read_var_bstr_array(&v);
+                    VariantClear(v.as_mut_ptr());
+
+                    assert_eq!(vm_strs.len(), vs_strs.len());
+                    let com_pairs: Vec<(u32, String)> = vm_strs
+                        .iter()
+                        .zip(vs_strs.iter())
+                        .map(|(k, val)| (k.parse::<u32>().unwrap(), val.clone()))
+                        .collect();
+                    let schema_pairs: Vec<(u32, String)> = expected_map
+                        .iter()
+                        .map(|&(k, val)| (k, val.to_string()))
+                        .collect();
+                    assert_eq!(com_pairs, schema_pairs);
+
+                    com_call_release(prop_qs);
+                    com_call_release(cls_obj);
+                }
+
+                // Never invent instances or expose on ROOT\CIMV2.
+                let inst_path = bstr(&format!(r#"{cls_name}.InstanceName="fake""#));
+                let mut out_obj: *mut c_void = std::ptr::null_mut();
+                assert_eq!(
+                    svc_get_object(
+                        wmi_svc as *mut ComObj<ServicesInner>,
+                        inst_path,
+                        0,
+                        std::ptr::null_mut(),
+                        &mut out_obj,
+                        std::ptr::null_mut()
+                    ),
+                    WBEM_E_NOT_FOUND
+                );
+                assert!(out_obj.is_null());
+                SysFreeString(inst_path);
+
+                let cls_b = bstr(cls_name);
+                let mut enm: *mut c_void = std::ptr::null_mut();
+                assert_eq!(
+                    svc_create_instance_enum(
+                        wmi_svc as *mut ComObj<ServicesInner>,
+                        cls_b,
+                        0,
+                        std::ptr::null_mut(),
+                        &mut enm
+                    ),
+                    WBEM_E_INVALID_CLASS
+                );
+                assert!(enm.is_null());
+
+                let lang = bstr("WQL");
+                let wql = bstr(&format!("SELECT * FROM {cls_name}"));
+                assert_eq!(
+                    svc_exec_query(
+                        wmi_svc as *mut ComObj<ServicesInner>,
+                        lang,
+                        wql,
+                        0,
+                        std::ptr::null_mut(),
+                        &mut enm
+                    ),
+                    WBEM_E_INVALID_CLASS
+                );
+                assert!(enm.is_null());
+                SysFreeString(wql);
+                SysFreeString(lang);
+
+                assert_eq!(
+                    svc_get_object(
+                        cim_svc as *mut ComObj<ServicesInner>,
+                        cls_b,
+                        0,
+                        std::ptr::null_mut(),
+                        &mut out_obj,
+                        std::ptr::null_mut()
+                    ),
+                    WBEM_E_NOT_FOUND
+                );
+                assert!(out_obj.is_null());
+                SysFreeString(cls_b);
+            }
+
+            // Remote or cross-namespace object paths and unsupported flags fail closed.
+            let bad_remote = bstr(r"\\REMOTE\ROOT\WMI:RegisteredGuids");
+            let mut out_obj: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                svc_get_object(
+                    wmi_svc as *mut ComObj<ServicesInner>,
+                    bad_remote,
+                    0,
+                    std::ptr::null_mut(),
+                    &mut out_obj,
+                    std::ptr::null_mut()
+                ),
+                WBEM_E_INVALID_OBJECT_PATH
+            );
+            SysFreeString(bad_remote);
+
+            let bad_ns = bstr(r"\\.\ROOT\CIMV2:RegisteredGuids");
+            assert_eq!(
+                svc_get_object(
+                    wmi_svc as *mut ComObj<ServicesInner>,
+                    bad_ns,
+                    0,
+                    std::ptr::null_mut(),
+                    &mut out_obj,
+                    std::ptr::null_mut()
+                ),
+                WBEM_E_INVALID_OBJECT_PATH
+            );
+            SysFreeString(bad_ns);
+
+            let rg = bstr("RegisteredGuids");
+            assert_eq!(
+                svc_get_object(
+                    wmi_svc as *mut ComObj<ServicesInner>,
+                    rg,
+                    0x1000,
+                    std::ptr::null_mut(),
+                    &mut out_obj,
+                    std::ptr::null_mut()
+                ),
+                WBEM_E_INVALID_PARAMETER
+            );
+            SysFreeString(rg);
+
+            com_call_release(cim_svc);
+            com_call_release(wmi_svc);
+        }
+    }
+
+    #[test]
+    fn root_wmi_get_object_path_syntax_and_guard_regressions() {
+        // Direct parser syntax checks for real WMI object path grammar.
+        assert_eq!(
+            parse_wmi_object_path(r#"\\.\ROOT\WMI:RegisteredGuids.InstanceName="a\\b\"c:d""#),
+            Some(ParsedWmiObjectPath {
+                server: Some(".".to_string()),
+                namespace: Some(vec!["ROOT".to_string(), "WMI".to_string()]),
+                class_name: "RegisteredGuids".to_string(),
+                target: WmiObjectTarget::Keys(vec![(
+                    "InstanceName".to_string(),
+                    r#"a\b"c:d"#.to_string(),
+                )]),
+            })
+        );
+        assert_eq!(
+            parse_wmi_object_path(r"ROOT\WMI:RegisteredGuids=@"),
+            Some(ParsedWmiObjectPath {
+                server: None,
+                namespace: Some(vec!["ROOT".to_string(), "WMI".to_string()]),
+                class_name: "RegisteredGuids".to_string(),
+                target: WmiObjectTarget::Singleton,
+            })
+        );
+        assert_eq!(
+            parse_wmi_object_path(r#"RegisteredGuids.Active=TRUE,EnableFlags=0xFF"#),
+            Some(ParsedWmiObjectPath {
+                server: None,
+                namespace: None,
+                class_name: "RegisteredGuids".to_string(),
+                target: WmiObjectTarget::Keys(vec![
+                    ("Active".to_string(), "TRUE".to_string()),
+                    ("EnableFlags".to_string(), "0xFF".to_string()),
+                ]),
+            })
+        );
+
+        unsafe {
+            let mut loc: *mut c_void = std::ptr::null_mut();
+            assert_eq!(create_wbem_locator(&IID_IWbemLocator, &mut loc), S_OK);
+            let wmi_ns = bstr(r"ROOT\WMI");
+            let mut wmi_svc: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                loc_connect_server(
+                    loc as *mut ComObj<LocatorInner>,
+                    wmi_ns,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    &mut wmi_svc
+                ),
+                S_OK
+            );
+            SysFreeString(wmi_ns);
+            com_call_release(loc);
+
+            let check_hr = |path: &str, flags: i32, expected: HRESULT| {
+                let p = bstr(path);
+                let mut obj: *mut c_void = std::ptr::null_mut();
+                let hr = svc_get_object(
+                    wmi_svc as *mut ComObj<ServicesInner>,
+                    p,
+                    flags,
+                    std::ptr::null_mut(),
+                    &mut obj,
+                    std::ptr::null_mut(),
+                );
+                SysFreeString(p);
+                assert_eq!(
+                    hr, expected,
+                    "GetObject({path:?}, {flags:#x}) returned {hr:#x}, expected {expected:#x}"
+                );
+                if hr == WBEM_S_NO_ERROR {
+                    assert!(!obj.is_null(), "GetObject({path:?}) returned null object");
+                    com_call_release(obj);
+                } else {
+                    assert!(obj.is_null(), "GetObject({path:?}) leaked non-null object");
+                }
+            };
+
+            // 1. Valid local ROOT\WMI class paths (including server/namespace variants and flags).
+            let host_path = format!(r"\\{}\ROOT\WMI:RegisteredGuids", query_hostname());
+            for path in [
+                "RegisteredGuids",
+                r"ROOT\WMI:RegisteredGuids",
+                r"\ROOT\WMI:RegisteredGuids",
+                r"root/wmi:MSStorageDriver_FailurePredictStatus",
+                r"\\.\ROOT\WMI:RegisteredGuids",
+                r"//./ROOT/WMI:RegisteredGuids",
+                r"\\localhost\ROOT\WMI:RegisteredGuids",
+                host_path.as_str(),
+                "MSSmBios_RawSMBiosTables",
+                r"\\.\ROOT\WMI:MSSmBios_RawSMBiosTables",
+                r#"\\.\ROOT\WMI:MSSmBios_RawSMBiosTables.InstanceName="SMBiosData""#,
+            ] {
+                check_hr(path, 0, WBEM_S_NO_ERROR);
+            }
+            check_hr(
+                r"\\.\ROOT\WMI:RegisteredGuids",
+                WBEM_FLAG_DIRECT_READ | WBEM_FLAG_USE_AMENDED_QUALIFIERS,
+                WBEM_S_NO_ERROR,
+            );
+
+            // Empty / NULL object paths still return a blank class object with valid flags,
+            // and reject unsupported flags.
+            check_hr("", 0, WBEM_S_NO_ERROR);
+            check_hr("", 0x1000, WBEM_E_INVALID_PARAMETER);
+            let hidden: Vec<_> = "RegisteredGuids\0.Trailing".encode_utf16().collect();
+            let invalid = crate::misc::oleaut32::SysAllocStringLen(hidden.as_ptr(), hidden.len() as u32);
+            assert!(!invalid.is_null());
+            for path in [invalid as *const u16, 1usize as *const u16] {
+                let mut obj = 1usize as *mut c_void;
+                let mut call = obj;
+                assert_eq!(
+                    svc_get_object(wmi_svc.cast(), path, 0, std::ptr::null_mut(), &mut obj, &mut call),
+                    WBEM_E_INVALID_OBJECT_PATH
+                );
+                assert!(obj.is_null() && call.is_null());
+            }
+            SysFreeString(invalid);
+            let mut shared = 1usize as *mut c_void;
+            let slot = &raw mut shared;
+            assert_eq!(
+                svc_get_object(wmi_svc.cast(), std::ptr::null(), 0, std::ptr::null_mut(), slot, slot),
+                WBEM_E_INVALID_PARAMETER
+            );
+            assert_eq!(shared as usize, 1);
+            let mut blank_obj: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                svc_get_object(
+                    wmi_svc as *mut ComObj<ServicesInner>,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null_mut(),
+                    &mut blank_obj,
+                    std::ptr::null_mut()
+                ),
+                WBEM_S_NO_ERROR
+            );
+            assert!(!blank_obj.is_null());
+            com_call_release(blank_obj);
+            assert_eq!(
+                svc_get_object(
+                    wmi_svc as *mut ComObj<ServicesInner>,
+                    std::ptr::null(),
+                    0x1000,
+                    std::ptr::null_mut(),
+                    &mut blank_obj,
+                    std::ptr::null_mut()
+                ),
+                WBEM_E_INVALID_PARAMETER
+            );
+            assert!(blank_obj.is_null());
+
+            // 2. Malformed dotted class/instance paths must fail with WBEM_E_INVALID_OBJECT_PATH.
+            for bad_dotted in [
+                "RegisteredGuids.",
+                "RegisteredGuids.GuidType",
+                "RegisteredGuids.InstanceName",
+                "MSStorageDriver_FailurePredictStatus.Reason",
+                r"\\.\ROOT\WMI:RegisteredGuids.GuidType",
+                "MSSmBios_RawSMBiosTables.SMBiosData",
+                "RegisteredGuids.InstanceName=",
+                "RegisteredGuids.=1",
+                r#"RegisteredGuids.InstanceName="a",Bogus"#,
+                r#"RegisteredGuids.InstanceName="a","#,
+                r#"RegisteredGuids.InstanceName="unterminated"#,
+                r#"RegisteredGuids.InstanceName="a"trailing"#,
+                r#"RegisteredGuids.InstanceName="a",InstanceName="b""#,
+                "RegisteredGuids.InstanceName=bareword",
+                "RegisteredGuids=",
+                "RegisteredGuids=@extra",
+                "RegisteredGuids.InstanceName=@",
+                r#".InstanceName="a""#,
+            ] {
+                check_hr(bad_dotted, 0, WBEM_E_INVALID_OBJECT_PATH);
+            }
+
+            // 3. Empty namespace before colon, malformed prefixes, and whitespace-padded paths.
+            for bad_prefix in [
+                ":RegisteredGuids",
+                " :RegisteredGuids",
+                r"\:RegisteredGuids",
+                "/:RegisteredGuids",
+                r"\\.\:RegisteredGuids",
+                r"\\.:RegisteredGuids",
+                r"\\\ROOT\WMI:RegisteredGuids",
+                r"\\.\\ROOT\WMI:RegisteredGuids",
+                r"ROOT\WMI\:RegisteredGuids",
+                r"ROOT\\WMI:RegisteredGuids",
+                r"ROOT\WMI::RegisteredGuids",
+                "WMI:RegisteredGuids",
+                r"\\.\WMI:RegisteredGuids",
+                ":MSSmBios_RawSMBiosTables",
+                " RegisteredGuids",
+                "RegisteredGuids ",
+                r"ROOT\WMI: RegisteredGuids",
+                "   ",
+            ] {
+                check_hr(bad_prefix, 0, WBEM_E_INVALID_OBJECT_PATH);
+            }
+
+            // 4. Wrong-namespace / remote server paths cannot bypass validation via instance syntax
+            //    or non-schema575 classes.
+            for bad_target in [
+                r#"\\REMOTE\ROOT\WMI:RegisteredGuids.InstanceName="fake""#,
+                r#"\\.\ROOT\CIMV2:RegisteredGuids.InstanceName="fake""#,
+                r#"ROOT\CIMV2:MSStorageDriver_FailurePredictStatus.InstanceName="fake""#,
+                r#":RegisteredGuids.InstanceName="fake""#,
+                r"\\REMOTE\ROOT\WMI:RegisteredGuids=@",
+                r#"\\.\ROOT\CIMV2:RegisteredGuids="fake""#,
+                r"\\REMOTE\ROOT\WMI:MSSmBios_RawSMBiosTables",
+                r#"\\REMOTE\ROOT\WMI:MSSmBios_RawSMBiosTables.InstanceName="SMBiosData""#,
+                r"\\.\ROOT\CIMV2:MSSmBios_RawSMBiosTables",
+                r"\\.\ROOT\CIMV2:Win32_OperatingSystem",
+                r"\\REMOTE\ROOT\WMI:NoSuchClass",
+            ] {
+                check_hr(bad_target, 0, WBEM_E_INVALID_OBJECT_PATH);
+            }
+
+            // 5. Unsupported flags cannot be bypassed by instance paths, remote/wrong-namespace
+            //    paths, table classes, or unknown classes.
+            for path in [
+                r#"RegisteredGuids.InstanceName="fake""#,
+                r#"\\REMOTE\ROOT\WMI:RegisteredGuids.InstanceName="fake""#,
+                r#"\\.\ROOT\CIMV2:RegisteredGuids.InstanceName="fake""#,
+                "MSSmBios_RawSMBiosTables",
+                "NoSuchClass",
+            ] {
+                check_hr(path, 0x1000, WBEM_E_INVALID_PARAMETER);
+            }
+
+            // 6. Valid local instance/singleton paths on schema575 classes still return NOT_FOUND.
+            for inst_path in [
+                r#"RegisteredGuids.InstanceName="fake""#,
+                r#"\\.\ROOT\WMI:RegisteredGuids.InstanceName="fake""#,
+                r#"RegisteredGuids="fake""#,
+                "RegisteredGuids=@",
+                "MSSmBios_RawSMBiosTables=@",
+            ] {
+                check_hr(inst_path, 0, WBEM_E_NOT_FOUND);
+            }
+            check_hr(
+                r#"RegisteredGuids.InstanceName="fake""#,
+                WBEM_FLAG_DIRECT_READ,
+                WBEM_E_NOT_FOUND,
+            );
+
+            com_call_release(wmi_svc);
         }
     }
 }

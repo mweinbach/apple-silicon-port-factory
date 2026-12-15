@@ -77,17 +77,9 @@
 //!   supports `PT_TOUCH` and `PT_PEN` on the guest virtual screen without
 //!   indirect contact visualization or custom HID physical range overrides.
 //!
-//! # Audited remaining injection syscalls intentionally left untouched
-//! - `NtUserInitializeGenericHidInjection` (`win32kbase.sys` `0x1c0190760`,
-//!   helper `0x1c01bbbd4`) & `NtUserInjectGenericHidInput` (`0x1c00e8de0`):
-//!   requires raw USB HID Report Descriptor parsing
-//!   (`HIDPARSE.SYS!HidP_GetCollectionDescription` / `HidP_GetUsageValue`) and
-//!   teardown integration in `NtUserRemoveInjectionDevice` /
-//!   `DestroySyntheticPointerDevice` outside this module.
-//! - `NtUserInjectGesture` (`win32kfull.sys` `0x1c02a1d80`, helpers
-//!   `0x1c0281098` / `0x1c0279d04`): allocates a kernel `HGESTUREINFO` handle
-//!   and posts `WM_GESTURE (0x0119)`; the `HGESTUREINFO` packet map in
-//!   `user32::input::touch::legacy` is private to `user32::input::touch`.
+//! # Other injection syscalls
+//! - See `user32::input::generic309` for raw generic HID and `gesture86`
+//!   for `NtUserInjectGesture`.
 //! - `NtMITSynthesizeTouchInput` (`win32kbase.sys` `0x1c01d20f0`, helper
 //!   `0x1c022bb7c`): gates on `IsInputThread()` (`0x1c0013b30`, MIT input
 //!   thread ownership), failing with `ERROR_ACCESS_DENIED` (`5`) on all

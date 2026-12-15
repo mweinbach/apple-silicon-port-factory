@@ -6,6 +6,15 @@
 //! power scheme exports backed by `powrprof` plus `cfgmgr32.dll`-only PnP
 //! exports backed by `setupapi::cfgmgr` and the guest registry.
 
+mod install294;
+// @exports CM_Install_DevNodeW CM_Install_DevNode_ExW
+pub use install294::{CM_Install_DevNodeW, CM_Install_DevNode_ExW};
+mod pkg301;
+// @exports CM_Add_Driver_PackageW CM_Add_Driver_Package_ExW CM_Delete_Driver_PackageW CM_Delete_Driver_Package_ExW
+pub use pkg301::{
+    CM_Add_Driver_PackageW, CM_Add_Driver_Package_ExW,
+    CM_Delete_Driver_PackageW, CM_Delete_Driver_Package_ExW,
+};
 mod pnp;
 mod powercfg;
 mod retail;

@@ -1552,6 +1552,33 @@ impl OwnedCertContext {
         &self.der_blob
     }
 
+    /// Restrict reverse X.500 formatting to a single supported, unquoted
+    /// common name. Never silently omit other attributes from a publisher.
+    pub(super) fn simple_subject_cn(&self) -> Option<String> {
+        let (name, rest) = parse_der_elem(&self.subject_blob)?;
+        if name.tag != 0x30 || !rest.is_empty() {
+            return None;
+        }
+        let (set, rest) = parse_der_elem(name.val)?;
+        if set.tag != 0x31 || !rest.is_empty() {
+            return None;
+        }
+        let (attr, rest) = parse_der_elem(set.val)?;
+        if attr.tag != 0x30 || !rest.is_empty() {
+            return None;
+        }
+        let (oid, rest) = parse_der_elem(attr.val)?;
+        let (value, rest) = parse_der_elem(rest)?;
+        if oid.tag != 6 || oid.val != [0x55, 4, 3] || !rest.is_empty()
+            || !matches!(value.tag, 0x0c | 0x13) || !(1..=256).contains(&value.val.len())
+        {
+            return None;
+        }
+        let cn = std::str::from_utf8(value.val).ok()?;
+        (cn.trim() == cn && cn.bytes().all(|b| b.is_ascii_alphanumeric() || b" .-_".contains(&b)))
+            .then(|| format!("CN={cn}"))
+    }
+
     pub fn is_self_signed(&self) -> bool {
         !self.issuer_blob.is_empty() && self.issuer_blob == self.subject_blob
     }

@@ -28,13 +28,38 @@
 //!       rejects `type == 0 || type > 0xbe` (`STATUS_INVALID_PARAMETER`, `0x5f61c`),
 //!       branches on `shared != 0` (`0x5f63c` -> `0x60879`), creates `CVisualMarshaler`
 //!       for `MIL_RESOURCE_TYPE::TYPE_VISUAL = 0xb5` (`0x8fdcd` tag `'DCvi'`,
-//!       `??0CVisualMarshaler` `0x92810` sets `+0x24 = 0xb5`), rejects `handle == 0`
+//!       `??0CVisualMarshaler` `0x92810` sets `+0x24 = 0xb5`) and private
+//!       `CInteractionMarshaler` for `MIL_RESOURCE_TYPE::TYPE_INTERACTION = 0x57`
+//!       (`0x904dc` tag `'DCio'`, `??0CInteractionMarshaler` `0x928c4` sets
+//!       `+0x24 = 0x57`, `Initialize` `0x16aa40`), rejects `handle == 0`
 //!       (`STATUS_INVALID_PARAMETER`, `0x5fc70 -> 0x6101b`) and already-occupied
 //!       resource slots (`STATUS_ACCESS_DENIED`, `0x5fc9b -> 0x61025`).
 //!     - `cmd 4` (`ReleaseResource`, `0x5fe64`, 8 bytes `[cmd, handle]`):
 //!       rejects `handle == 0` or absent slot (`STATUS_ACCESS_DENIED`, `0x5fe8c -> 0x60fb1`),
 //!       detaches cross-channel host/parent links (`0x5fec4..0x60601`) and child
-//!       references (`0xaa860`, `0xa8e90`, `0xa8dd0`), and removes the slot.
+//!       references (`0xaa860`, `0xa8e90`, `0xa8dd0`), removes the slot, and via
+//!       `CApplicationChannel::ReleaseResource` (`0x64b48` / `0x1276f8`) enqueues
+//!       any non-zero deletion-notification tag into `ch+0x210` while decrementing
+//!       the reserved-slot count (`ch+0x240`).
+//!     - `cmd 7` (`CapturePointer`, `0x60bc0 -> 0x18e400`, 24 bytes
+//!       `[cmd, handle, capture_type, pointer_id, timestamp_lo, timestamp_hi]`):
+//!       rejects `< 24` remaining bytes (`STATUS_INVALID_PARAMETER`, `0x60bc3 -> 0x60f8a`),
+//!       checks pointer ownership via `CInputManager::OwnsPointerId` (`0x18e4f0`)
+//!       before handle/type validation (`STATUS_ACCESS_DENIED`, `0x18e428..0x18e437`),
+//!       rejects zero/absent/non-interaction handles (`vtable+0x98`, `0x18e43c..0x18e477`,
+//!       `STATUS_INVALID_PARAMETER`), appends `pointer_id` for `capture_type == 0`
+//!       (`CInteractionMarshaler::CapturePointer` `0x24886c`) or `(pointer_id, 0, timestamp)`
+//!       for `capture_type == 1` (`CStructDynamicArray::Add` `0x1bb0d8`), and rejects
+//!       other `capture_type` values (`STATUS_INVALID_PARAMETER`, `0x18e47d..0x18e4c8`).
+//!     - `cmd 19` (`0x13`, `SetResourceDeletedNotificationTag`, `0x608a4 -> 0x127598`,
+//!       16 bytes `[cmd, handle, tag_lo, tag_hi]`):
+//!       rejects `< 16` remaining bytes (`STATUS_INVALID_PARAMETER`, `0x608ab -> 0x60f52`),
+//!       `handle == 0` or absent slot (`STATUS_ACCESS_DENIED`, `0x1275b5..0x1275d4`),
+//!       already-tagged resource (`[res+0x30] != 0` -> `STATUS_ACCESS_DENIED`,
+//!       `0x1275f1..0x1275f6` checked before `tag == 0`), `tag == 0`
+//!       (`STATUS_INVALID_PARAMETER`, `0x1275f8..0x127640`), reserves a slot in
+//!       `ch+0x210` (`0x127650`, `STATUS_NO_MEMORY` when bounded capacity is full),
+//!       and stores `tag` at `[res+0x30]` (`0x127614`).
 //!     - `cmd 20` (`0x14`, `AddVisualChild`, `0x60038`, 20 bytes
 //!       `[cmd, parent, child, insert_above, ref_visual]`):
 //!       absent/zero `parent` -> `STATUS_ACCESS_DENIED` (`0x60fb1`), non-visual `parent`
@@ -92,39 +117,50 @@
 //! - Process-local guest visual resource tables and cross-channel hierarchy only;
 //!   there is no external `dwm.exe` compositor.
 //! - `NtDCompositionProcessChannelBatchBuffer` implements the verified Windows 11
-//!   `10.0.26100.863` visual lifecycle and child-hierarchy batch commands
-//!   (`cmd 2` `CreateResource` for non-shared `TYPE_VISUAL = 0xb5`, `cmd 4`
-//!   `ReleaseResource`, `cmd 20` `AddVisualChild`, `cmd 23` `RemoveVisualChild`).
-//!   Other valid Win11 command IDs (`0..=0x17` outside `{2, 4, 20, 23}`),
-//!   `shared != 0`, and non-visual MIL resource types (`1..=0xbe` != `0xb5`)
-//!   honestly fail with `STATUS_NOT_SUPPORTED` (`0xC00000BB`).
-//! - `out_has_deleted_resources` is `0` because deletion-notification tags
-//!   (`SetResourceDeletedNotificationTag` / `NtDCompositionGetDeletedResources`)
-//!   are not registered.
+//!   `10.0.26100.863` visual lifecycle, deletion-tag, and child-hierarchy batch
+//!   commands (`cmd 2` `CreateResource`, `cmd 3` open, `cmd 7` `CapturePointer`,
+//!   `cmd 9` export, `cmd 15` legacy trigger timestamps, see `share286` for wire
+//!   evidence, `cmd 4` `ReleaseResource`, `cmd 19` `SetResourceDeletedNotificationTag`,
+//!   `cmd 20` `AddVisualChild`, `cmd 23` `RemoveVisualChild`).
+//!   Other valid Win11 commands and unsupported resource types return `STATUS_NOT_SUPPORTED`.
+//! - `out_has_deleted_resources` reflects whether the channel's bounded FIFO
+//!   deletion-notification queue (`ch+0x210`, drained by
+//!   `NtDCompositionGetDeletedResources`) is non-empty (`[ch+0x23c] != 0`, `0x5f49f`).
 //! - Output copyout faults on an otherwise-succeeding batch roll back all batch
-//!   mutations atomically so a faulting probe never leaves leaked visual state.
+//!   mutations (visuals, hierarchy, deletion tags, reserved slots, and enqueued
+//!   notifications) atomically so a faulting probe never leaves leaked state.
 
-use super::composition;
+use super::{composition, share286::Binding};
 use crate::kernel32::memory;
 use crate::ntdll::{
     STATUS_ACCESS_DENIED, STATUS_ACCESS_VIOLATION, STATUS_INVALID_PARAMETER, STATUS_NOT_SUPPORTED,
     STATUS_NO_MEMORY, STATUS_SUCCESS,
 };
 use crate::types::{BOOL, NTSTATUS};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{LazyLock, Mutex};
 
 const MAX_TRACKED_CHANNELS: usize = 4096;
 const MAX_VISUALS_PER_CHANNEL: usize = 4096;
+const MAX_INTERACTIONS_PER_CHANNEL: usize = 4096;
+const MAX_PENDING_CAPTURES_PER_INTERACTION: usize = 1024;
 const MAX_CHILDREN_PER_VISUAL: usize = 4096;
 const MAX_CROSS_LINKS: usize = 16_384;
+const MAX_DELETED_NOTIFICATIONS_PER_CHANNEL: usize = 4096;
 
 /// Windows 11 `10.0.26100.863` `ProcessCommandBufferIterator` jump table upper bound (`0x00..=0x17`).
 const MAX_BATCH_CMD_ID: u32 = 0x17;
 /// `CreateResource` (`0x5f607`, 16 bytes: `[cmd=2, handle, resource_type, shared]`).
 const CMD_CREATE_RESOURCE: u32 = 2;
+const CMD_OPEN_SHARED: u32 = 3;
+/// `CapturePointer` (`0x60bc0 -> 0x18e400`, 24 bytes: `[cmd=7, handle, capture_type, pointer_id, timestamp_lo, timestamp_hi]`).
+const CMD_CAPTURE_POINTER: u32 = 7;
+const CMD_EXPORT_SHARED: u32 = 9;
+const CMD_SET_BUFFER: u32 = 15;
 /// `ReleaseResource` (`0x5fe64`, 8 bytes: `[cmd=4, handle]`).
 const CMD_RELEASE_RESOURCE: u32 = 4;
+/// `SetResourceDeletedNotificationTag` (`0x608a4 -> 0x127598`, 16 bytes: `[cmd=19, handle, tag_lo, tag_hi]`).
+const CMD_SET_RESOURCE_DELETED_NOTIFICATION_TAG: u32 = 19;
 /// `AddVisualChild` (`0x60038`, 20 bytes: `[cmd=20, parent, child, insert_above, ref_visual]`).
 const CMD_ADD_VISUAL_CHILD: u32 = 20;
 /// `RemoveVisualChild` (`0x601d4`, 12 bytes: `[cmd=23, parent, child]`).
@@ -132,8 +168,13 @@ const CMD_REMOVE_VISUAL_CHILD: u32 = 23;
 
 /// Windows 11 `10.0.26100.863` `MIL_RESOURCE_TYPE` upper bound (`1..=0xbe`, `0x5f61c`).
 const MAX_MIL_RESOURCE_TYPE: u32 = 0xbe;
+/// Windows 11 `10.0.26100.863` `CInteractionMarshaler` type ID (`0x904dc`, `0x928c4`, `0x16aa40`).
+const MIL_RESOURCE_TYPE_INTERACTION: u32 = 0x57;
 /// Windows 11 `10.0.26100.863` `CVisualMarshaler` type ID (`0x92831`).
 const MIL_RESOURCE_TYPE_VISUAL: u32 = 0xb5;
+
+const CAPTURE_POINTER_TYPE_POINTER: u32 = 0;
+const CAPTURE_POINTER_TYPE_MANIPULATION: u32 = 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ChildRef {
@@ -151,6 +192,64 @@ enum ParentLink {
 struct VisualNode {
     parent: Option<ParentLink>,
     children: Vec<ChildRef>,
+    deleted_tag: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct WireResource {
+    pub id: u32,
+    generation: u64,
+}
+
+// CLinearObjectTableBase (26100 5f6cd, 5ff9e, 64c80). Appending does
+// not advance the scan cursor. Releasing a slot never shrinks the table.
+// Track the first 64 slots, including transient non-interaction objects.
+#[derive(Clone, Default)]
+pub(super) struct WireSlots {
+    handles: Vec<u32>,
+    cursor: usize,
+    generation: u64,
+}
+
+impl WireSlots {
+    fn insert(&mut self, handle: u32) -> Option<WireResource> {
+        self.generation = self.generation.checked_add(1)?;
+        let high = self.handles.len();
+        let slot = (0..high).map(|i| (self.cursor + i) % high).find(|&i| self.handles[i] == 0);
+        let slot = match slot {
+            Some(i) => {
+                self.cursor = (i + 1) % high;
+                self.handles[i] = handle;
+                i
+            }
+            None if high < 64 => {
+                self.handles.push(handle);
+                high
+            }
+            None => return None,
+        };
+        Some(WireResource { id: slot as u32 + 1, generation: self.generation })
+    }
+
+    fn release(&mut self, handle: u32) {
+        if let Some(slot) = self.handles.iter_mut().find(|h| **h == handle) {
+            *slot = 0;
+        }
+    }
+
+    pub(super) fn release_all(&mut self) {
+        self.handles.fill(0);
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct InteractionNode {
+    wire: Option<WireResource>,
+    deleted_tag: Option<u64>,
+    pending_pointers: Vec<u32>,
+    pending_manipulations: Vec<(u32, u64)>,
+    staged_pointers: Vec<u32>,
+    staged_manipulations: Vec<(u32, u64)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -165,6 +264,29 @@ struct CrossChannelLink {
 #[derive(Default)]
 struct ChannelResources {
     visuals: HashMap<u32, VisualNode>,
+    interactions: HashMap<u32, InteractionNode>,
+    bindings: HashMap<u32, Binding>,
+    shared_section_tags: HashMap<u32, u64>,
+    deleted_tags: VecDeque<u64>,
+    reserved_deleted_slots: usize,
+}
+
+impl ChannelResources {
+    fn is_empty(&self) -> bool {
+        self.visuals.is_empty()
+            && self.interactions.is_empty()
+            && self.bindings.is_empty()
+            && self.shared_section_tags.is_empty()
+            && self.deleted_tags.is_empty()
+            && self.reserved_deleted_slots == 0
+    }
+
+    fn can_reserve_deleted_slot(&self) -> bool {
+        self.deleted_tags
+            .len()
+            .saturating_add(self.reserved_deleted_slots)
+            < MAX_DELETED_NOTIFICATIONS_PER_CHANNEL
+    }
 }
 
 #[derive(Default)]
@@ -175,6 +297,9 @@ struct BatchState {
 }
 
 enum UndoOp {
+    RemoveBinding(u32, u32),
+    RestoreBinding(u32, u32, Binding),
+    ResetTrigger(u32, u32),
     RemoveVisual {
         channel: u32,
         id: u32,
@@ -183,6 +308,15 @@ enum UndoOp {
         channel: u32,
         id: u32,
         node: VisualNode,
+    },
+    RemoveInteraction {
+        channel: u32,
+        id: u32,
+    },
+    RestoreInteraction {
+        channel: u32,
+        id: u32,
+        node: InteractionNode,
     },
     SetParent {
         channel: u32,
@@ -209,9 +343,45 @@ enum UndoOp {
         sys_id: u32,
         link: CrossChannelLink,
     },
+    ClearVisualTag {
+        channel: u32,
+        id: u32,
+    },
+    ClearInteractionTag {
+        channel: u32,
+        id: u32,
+    },
+    PopStagedPointer {
+        channel: u32,
+        id: u32,
+    },
+    PopStagedManipulation {
+        channel: u32,
+        id: u32,
+    },
+    ClearSharedSectionTag {
+        channel: u32,
+        id: u32,
+    },
+    RestoreSharedSectionTag {
+        channel: u32,
+        id: u32,
+        tag: u64,
+    },
+    PopDeletedTag {
+        channel: u32,
+    },
 }
 
 impl BatchState {
+    fn occupied(&self, channel: u32, id: u32) -> bool {
+        self.channels.get(&channel).is_some_and(|c| {
+            c.visuals.contains_key(&id)
+                || c.interactions.contains_key(&id)
+                || c.bindings.contains_key(&id)
+        })
+    }
+
     fn alloc_system_visual_id(&mut self) -> Option<u32> {
         for _ in 0..u32::MAX {
             self.next_system_visual_id = self.next_system_visual_id.wrapping_add(1);
@@ -235,6 +405,20 @@ impl BatchState {
 
     fn get_visual_mut(&mut self, channel: u32, id: u32) -> Option<&mut VisualNode> {
         self.channels.get_mut(&channel)?.visuals.get_mut(&id)
+    }
+
+    fn has_interaction(&self, channel: u32, id: u32) -> bool {
+        self.channels
+            .get(&channel)
+            .is_some_and(|ch| ch.interactions.contains_key(&id))
+    }
+
+    fn get_interaction(&self, channel: u32, id: u32) -> Option<&InteractionNode> {
+        self.channels.get(&channel)?.interactions.get(&id)
+    }
+
+    fn get_interaction_mut(&mut self, channel: u32, id: u32) -> Option<&mut InteractionNode> {
+        self.channels.get_mut(&channel)?.interactions.get_mut(&id)
     }
 
     /// Walks ancestor links (both same-channel and cross-channel) from `parent`
@@ -431,16 +615,25 @@ impl BatchState {
             let Some(ch) = self.channels.get_mut(&channel) else {
                 return;
             };
-            ch.visuals.remove(&id)
+            let Some(node) = ch.visuals.remove(&id) else {
+                return;
+            };
+            if let Some(tag) = node.deleted_tag {
+                ch.deleted_tags.push_back(tag);
+                ch.reserved_deleted_slots = ch.reserved_deleted_slots.saturating_sub(1);
+            }
+            node
         };
-        let Some(node) = removed else {
-            return;
-        };
+        let node = removed;
+        let had_tag = node.deleted_tag.is_some();
         undo.push(UndoOp::RestoreVisual {
             channel,
             id,
             node: node.clone(),
         });
+        if had_tag {
+            undo.push(UndoOp::PopDeletedTag { channel });
+        }
 
         // Detach from own parent (local or cross-channel host).
         match node.parent {
@@ -518,16 +711,164 @@ impl BatchState {
         }
     }
 
+    fn remove_interaction_with_undo(&mut self, channel: u32, id: u32, undo: &mut Vec<UndoOp>) {
+        let removed = {
+            let Some(ch) = self.channels.get_mut(&channel) else {
+                return;
+            };
+            let Some(node) = ch.interactions.remove(&id) else {
+                return;
+            };
+            if let Some(tag) = node.deleted_tag {
+                ch.deleted_tags.push_back(tag);
+                ch.reserved_deleted_slots = ch.reserved_deleted_slots.saturating_sub(1);
+            }
+            node
+        };
+        let had_tag = removed.deleted_tag.is_some();
+        undo.push(UndoOp::RestoreInteraction {
+            channel,
+            id,
+            node: removed,
+        });
+        if had_tag {
+            undo.push(UndoOp::PopDeletedTag { channel });
+        }
+    }
+
+    fn capture_pointer_with_undo(
+        &mut self,
+        channel: u32,
+        handle: u32,
+        capture_type: u32,
+        pointer_id: u32,
+        timestamp: u64,
+        owns: bool,
+        undo: &mut Vec<UndoOp>,
+    ) -> Result<(), NTSTATUS> {
+        if !owns {
+            return Err(STATUS_ACCESS_DENIED);
+        }
+        if handle == 0 {
+            return Err(STATUS_INVALID_PARAMETER);
+        }
+        let Some(node) = self.get_interaction_mut(channel, handle) else {
+            return Err(STATUS_INVALID_PARAMETER);
+        };
+        match capture_type {
+            CAPTURE_POINTER_TYPE_POINTER => {
+                if node
+                    .pending_pointers
+                    .len()
+                    .saturating_add(node.staged_pointers.len())
+                    >= MAX_PENDING_CAPTURES_PER_INTERACTION
+                {
+                    return Err(STATUS_NO_MEMORY);
+                }
+                node.staged_pointers.push(pointer_id);
+                undo.push(UndoOp::PopStagedPointer {
+                    channel,
+                    id: handle,
+                });
+                Ok(())
+            }
+            CAPTURE_POINTER_TYPE_MANIPULATION => {
+                if node
+                    .pending_manipulations
+                    .len()
+                    .saturating_add(node.staged_manipulations.len())
+                    >= MAX_PENDING_CAPTURES_PER_INTERACTION
+                {
+                    return Err(STATUS_NO_MEMORY);
+                }
+                node.staged_manipulations.push((pointer_id, timestamp));
+                undo.push(UndoOp::PopStagedManipulation {
+                    channel,
+                    id: handle,
+                });
+                Ok(())
+            }
+            _ => Err(STATUS_INVALID_PARAMETER),
+        }
+    }
+
+    fn commit_staged_captures(&mut self, channel: u32) {
+        let Some(ch) = self.channels.get_mut(&channel) else {
+            return;
+        };
+        for node in ch.interactions.values_mut() {
+            if !node.staged_pointers.is_empty() {
+                node.pending_pointers.append(&mut node.staged_pointers);
+            }
+            if !node.staged_manipulations.is_empty() {
+                node.pending_manipulations
+                    .append(&mut node.staged_manipulations);
+            }
+        }
+    }
+
+    fn take_captures(&mut self, channel: u32) -> Vec<(u32, Vec<u32>, Vec<(u32, u64)>)> {
+        let Some(ch) = self.channels.get_mut(&channel) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for (&id, node) in ch.interactions.iter_mut() {
+            if !node.pending_pointers.is_empty() || !node.pending_manipulations.is_empty() {
+                out.push((
+                    id,
+                    std::mem::take(&mut node.pending_pointers),
+                    std::mem::take(&mut node.pending_manipulations),
+                ));
+            }
+        }
+        out.sort_unstable_by_key(|(id, _, _)| *id);
+        out
+    }
+
     fn rollback(&mut self, mut undo: Vec<UndoOp>) {
+        let mut touched_channels: HashSet<u32> = HashSet::new();
         while let Some(op) = undo.pop() {
             match op {
+                UndoOp::RemoveBinding(channel, id) => {
+                    touched_channels.insert(channel);
+                    if let Some(mut b) = self.channels.get_mut(&channel).and_then(|c| c.bindings.remove(&id)) {
+                        b.release(true);
+                    }
+                }
+                UndoOp::RestoreBinding(channel, id, mut b) => {
+                    // The transaction lock excludes competing claims. Later
+                    // opens in this batch have already been unwound.
+                    b.claim().expect("released DComp lease must still be available");
+                    self.channels.entry(channel).or_default().bindings.insert(id, b);
+                }
+                UndoOp::ResetTrigger(channel, id) => {
+                    if let Some(b) = self.channels.get_mut(&channel).and_then(|c| c.bindings.get_mut(&id)) {
+                        b.triggered = false;
+                    }
+                }
                 UndoOp::RemoveVisual { channel, id } => {
+                    touched_channels.insert(channel);
                     if let Some(ch) = self.channels.get_mut(&channel) {
                         ch.visuals.remove(&id);
                     }
                 }
                 UndoOp::RestoreVisual { channel, id, node } => {
+                    touched_channels.insert(channel);
                     self.channels.entry(channel).or_default().visuals.insert(id, node);
+                }
+                UndoOp::RemoveInteraction { channel, id } => {
+                    touched_channels.insert(channel);
+                    if let Some(ch) = self.channels.get_mut(&channel) {
+                        ch.interactions.remove(&id);
+                    }
+                }
+                UndoOp::RestoreInteraction { channel, id, node } => {
+                    touched_channels.insert(channel);
+                    self.channels
+                        .entry(channel)
+                        .or_default()
+                        .interactions
+                        .insert(id, node);
                 }
                 UndoOp::SetParent {
                     channel,
@@ -572,8 +913,158 @@ impl BatchState {
                 UndoOp::InsertCrossLink { sys_id, link } => {
                     self.cross_links.insert(sys_id, link);
                 }
+                UndoOp::ClearVisualTag { channel, id } => {
+                    touched_channels.insert(channel);
+                    if let Some(ch) = self.channels.get_mut(&channel) {
+                        if let Some(v) = ch.visuals.get_mut(&id) {
+                            v.deleted_tag = None;
+                        }
+                        ch.reserved_deleted_slots = ch.reserved_deleted_slots.saturating_sub(1);
+                    }
+                }
+                UndoOp::ClearInteractionTag { channel, id } => {
+                    touched_channels.insert(channel);
+                    if let Some(ch) = self.channels.get_mut(&channel) {
+                        if let Some(node) = ch.interactions.get_mut(&id) {
+                            node.deleted_tag = None;
+                        }
+                        ch.reserved_deleted_slots = ch.reserved_deleted_slots.saturating_sub(1);
+                    }
+                }
+                UndoOp::PopStagedPointer { channel, id } => {
+                    touched_channels.insert(channel);
+                    if let Some(node) = self.get_interaction_mut(channel, id) {
+                        node.staged_pointers.pop();
+                    }
+                }
+                UndoOp::PopStagedManipulation { channel, id } => {
+                    touched_channels.insert(channel);
+                    if let Some(node) = self.get_interaction_mut(channel, id) {
+                        node.staged_manipulations.pop();
+                    }
+                }
+                UndoOp::ClearSharedSectionTag { channel, id } => {
+                    touched_channels.insert(channel);
+                    if let Some(ch) = self.channels.get_mut(&channel) {
+                        ch.shared_section_tags.remove(&id);
+                        ch.reserved_deleted_slots = ch.reserved_deleted_slots.saturating_sub(1);
+                    }
+                }
+                UndoOp::RestoreSharedSectionTag { channel, id, tag } => {
+                    touched_channels.insert(channel);
+                    self.channels
+                        .entry(channel)
+                        .or_default()
+                        .shared_section_tags
+                        .insert(id, tag);
+                }
+                UndoOp::PopDeletedTag { channel } => {
+                    touched_channels.insert(channel);
+                    if let Some(ch) = self.channels.get_mut(&channel) {
+                        if ch.deleted_tags.pop_back().is_some() {
+                            ch.reserved_deleted_slots = ch.reserved_deleted_slots.saturating_add(1);
+                        }
+                    }
+                }
             }
         }
+        for channel in touched_channels {
+            if self
+                .channels
+                .get(&channel)
+                .is_some_and(ChannelResources::is_empty)
+            {
+                self.channels.remove(&channel);
+            }
+        }
+    }
+
+    fn has_deleted_resources(&self, channel: u32) -> bool {
+        self.channels
+            .get(&channel)
+            .is_some_and(|ch| !ch.deleted_tags.is_empty())
+    }
+
+    /// Releases all live visuals, interactions, and shared-section tags in
+    /// ascending handle order (mirroring
+    /// `win32kbase!CApplicationChannel::ReleaseAllResources` `0xab0a0`),
+    /// enqueuing any non-zero deletion-notification tags onto the channel's
+    /// FIFO queue while preserving existing queued notifications.
+    fn release_all_resources(&mut self, channel: u32) -> bool {
+        let (visuals, interactions, shared_tags) = {
+            let Some(ch) = self.channels.get_mut(&channel) else {
+                return false;
+            };
+            ch.bindings.clear();
+            (
+                std::mem::take(&mut ch.visuals),
+                std::mem::take(&mut ch.interactions),
+                std::mem::take(&mut ch.shared_section_tags),
+            )
+        };
+
+        let mut ordered_ids: Vec<u32> = visuals
+            .keys()
+            .copied()
+            .chain(interactions.keys().copied())
+            .chain(shared_tags.keys().copied())
+            .collect();
+        ordered_ids.sort_unstable();
+        ordered_ids.dedup();
+
+        if let Some(ch) = self.channels.get_mut(&channel) {
+            for id in ordered_ids {
+                if let Some(node) = visuals.get(&id) {
+                    if let Some(tag) = node.deleted_tag {
+                        ch.deleted_tags.push_back(tag);
+                        ch.reserved_deleted_slots = ch.reserved_deleted_slots.saturating_sub(1);
+                    }
+                } else if let Some(node) = interactions.get(&id) {
+                    if let Some(tag) = node.deleted_tag {
+                        ch.deleted_tags.push_back(tag);
+                        ch.reserved_deleted_slots = ch.reserved_deleted_slots.saturating_sub(1);
+                    }
+                } else if let Some(&tag) = shared_tags.get(&id) {
+                    ch.deleted_tags.push_back(tag);
+                    ch.reserved_deleted_slots = ch.reserved_deleted_slots.saturating_sub(1);
+                }
+            }
+        }
+
+        for (_vid, node) in visuals {
+            if let Some(ParentLink::CrossHost(sys_id)) = node.parent {
+                if let Some(link) = self.cross_links.remove(&sys_id) {
+                    if let Some(pnode) =
+                        self.get_visual_mut(link.parent_channel, link.parent_visual)
+                    {
+                        pnode.children.retain(|&c| c != ChildRef::Cross(sys_id));
+                    }
+                }
+            }
+            for child_ref in node.children {
+                if let ChildRef::Cross(sys_id) = child_ref {
+                    if let Some(link) = self.cross_links.remove(&sys_id) {
+                        if let Some(cnode) =
+                            self.get_visual_mut(link.child_channel, link.child_visual)
+                        {
+                            if cnode.parent == Some(ParentLink::CrossHost(sys_id)) {
+                                cnode.parent = None;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let has_deleted = self.has_deleted_resources(channel);
+        if self
+            .channels
+            .get(&channel)
+            .is_some_and(ChannelResources::is_empty)
+        {
+            self.channels.remove(&channel);
+        }
+        has_deleted
     }
 
     /// Detaches all visuals and cross-channel links belonging to `channel`.
@@ -611,8 +1102,9 @@ impl BatchState {
 
 static BATCH_STATE: LazyLock<Mutex<BatchState>> = LazyLock::new(Default::default);
 
-/// Eagerly tears down all visual resources and cross-channel links when a
-/// channel is destroyed in `composition::NtDCompositionDestroyChannel`.
+/// Eagerly tears down all visual resources, cross-channel links, and pending
+/// deletion notifications when a channel is destroyed in
+/// `composition::NtDCompositionDestroyChannel`.
 /// Must be called strictly outside `CHANNELS`.
 pub(super) fn retire_channel(channel: u32) {
     if channel == 0 {
@@ -620,6 +1112,77 @@ pub(super) fn retire_channel(channel: u32) {
     }
     let mut state = BATCH_STATE.lock().unwrap_or_else(|e| e.into_inner());
     state.clear_channel(channel);
+}
+
+/// Releases all live visual resources and shared-section deletion tags in
+/// `channel` while preserving the channel's deletion-notification queue for
+/// `NtDCompositionReleaseAllResources` (`win32kbase!0xab0a0`).
+/// Returns `true` if the channel has queued deletion notifications afterward.
+/// Must be called strictly outside `CHANNELS`.
+pub(super) fn release_all_channel_resources(channel: u32) -> bool {
+    if channel == 0 {
+        return false;
+    }
+    let mut state = BATCH_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    state.release_all_resources(channel)
+}
+
+/// Reports whether `channel` has any queued deletion-notification tags
+/// (`CApplicationChannel+0x23c != 0`). Must be called strictly outside `CHANNELS`.
+pub(super) fn has_deleted_resources(channel: u32) -> bool {
+    if channel == 0 {
+        return false;
+    }
+    let state = BATCH_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    state.has_deleted_resources(channel)
+}
+
+/// Dequeues up to `max_count` (`1..=8`) FIFO deletion-notification tags from
+/// `channel`'s queue (`CApplicationChannel+0x210`) into `out_tags`, returning
+/// the number of tags dequeued. Must be called strictly outside `CHANNELS`.
+pub(super) fn dequeue_deleted_resources(
+    channel: u32,
+    max_count: usize,
+    out_tags: &mut [u64; 8],
+) -> usize {
+    if channel == 0 || max_count == 0 {
+        return 0;
+    }
+    let mut state = BATCH_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let count = {
+        let Some(ch) = state.channels.get_mut(&channel) else {
+            return 0;
+        };
+        let n = ch.deleted_tags.len().min(max_count).min(out_tags.len());
+        for slot in out_tags.iter_mut().take(n) {
+            if let Some(tag) = ch.deleted_tags.pop_front() {
+                *slot = tag;
+            }
+        }
+        n
+    };
+    if state
+        .channels
+        .get(&channel)
+        .is_some_and(ChannelResources::is_empty)
+    {
+        state.channels.remove(&channel);
+    }
+    count
+}
+
+/// Restores `tags` to the front of `channel`'s FIFO deletion-notification queue
+/// when guest copyout fails after dequeue, preserving FIFO order.
+/// Must be called strictly outside `CHANNELS`.
+pub(super) fn restore_deleted_resources_front(channel: u32, tags: &[u64]) {
+    if channel == 0 || tags.is_empty() {
+        return;
+    }
+    let mut state = BATCH_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let ch = state.channels.entry(channel).or_default();
+    for &tag in tags.iter().rev() {
+        ch.deleted_tags.push_front(tag);
+    }
 }
 
 /// Reports whether `resource_id` is currently occupied by a live visual
@@ -631,7 +1194,53 @@ pub(super) fn has_channel_resource(channel: u32, resource_id: u32) -> bool {
         return false;
     }
     let state = BATCH_STATE.lock().unwrap_or_else(|e| e.into_inner());
-    state.has_visual(channel, resource_id)
+    state.occupied(channel, resource_id)
+}
+
+pub(super) fn has_channel_visual(channel: u32, resource_id: u32) -> bool {
+    BATCH_STATE.lock().unwrap_or_else(|e| e.into_inner()).has_visual(channel, resource_id)
+}
+
+// RESOURCES serializes the snapshot with both rollback and successful drain.
+// The local transport supports a single private interaction at a time.
+pub(super) struct InteractionUpdate {
+    pub wire: WireResource,
+    pub pointers: Vec<u32>,
+    pub manipulations: Vec<(u32, u64)>,
+}
+
+pub(super) fn interaction_update(channel: u32, eligible: bool) -> Result<Option<InteractionUpdate>, NTSTATUS> {
+    let state = crate::thread::defer_lock(&BATCH_STATE);
+    let ch = state.channels.get(&channel);
+    if !eligible || ch.is_some_and(|ch| ch.interactions.len() > 1 || !ch.visuals.is_empty() || !ch.bindings.is_empty()) {
+        return Err(STATUS_NOT_SUPPORTED);
+    }
+    let Some(node) = ch.and_then(|ch| ch.interactions.values().next()) else { return Ok(None) };
+    Ok(Some(InteractionUpdate {
+        wire: node.wire.ok_or(STATUS_NOT_SUPPORTED)?,
+        pointers: node.pending_pointers.clone(),
+        manipulations: node.pending_manipulations.clone(),
+    }))
+}
+
+pub(super) fn has_pending_captures(channel: u32) -> bool {
+    crate::thread::defer_lock(&BATCH_STATE).channels.get(&channel).is_some_and(|ch| {
+        ch.interactions.values().any(|node| {
+            !node.pending_pointers.is_empty() || !node.pending_manipulations.is_empty()
+        })
+    })
+}
+
+/// Drains pending pointer and manipulation captures for all live `0x57`
+/// interaction resources on `channel`, returning `(resource_id, pointers, manipulations)`
+/// tuples sorted by resource ID for consumption during channel commit.
+/// Only acquires the leaf `BATCH_STATE` lock.
+pub(super) fn take_captures(channel: u32) -> Vec<(u32, Vec<u32>, Vec<(u32, u64)>)> {
+    if channel == 0 {
+        return Vec::new();
+    }
+    let mut state = BATCH_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    state.take_captures(channel)
 }
 
 #[inline]
@@ -649,6 +1258,20 @@ fn read_u32_le(buf: &[u8], offset: usize) -> u32 {
         buf[offset + 1],
         buf[offset + 2],
         buf[offset + 3],
+    ])
+}
+
+#[inline]
+fn read_u64_le(buf: &[u8], offset: usize) -> u64 {
+    u64::from_le_bytes([
+        buf[offset],
+        buf[offset + 1],
+        buf[offset + 2],
+        buf[offset + 3],
+        buf[offset + 4],
+        buf[offset + 5],
+        buf[offset + 6],
+        buf[offset + 7],
     ])
 }
 
@@ -682,14 +1305,16 @@ unsafe fn write_error_outputs(
 /// Processes a guest-local DirectComposition batch command stream from
 /// `channel`'s mapped RW batch section (`win32kbase!NtDCompositionProcessChannelBatchBuffer`).
 ///
-/// Supports the verified Windows 11 `10.0.26100.863` visual resource commands:
-/// - `cmd 2` (`CreateResource`, 16B): non-shared `TYPE_VISUAL` (`0xb5`)
-/// - `cmd 4` (`ReleaseResource`, 8B): visual or bound shared section release
+/// Supports the verified Windows 11 `10.0.26100.863` visual & interaction commands:
+/// - `cmd 2` (`CreateResource`, 16B: visual `0xb5`, private interaction `0x57`, or shared resources), `cmd 3` (open shared, 24B)
+/// - `cmd 7` (`CapturePointer`, 24B): pointer (`0`) or manipulation (`1`) capture on a live `0x57` interaction
+/// - `cmd 9` (export shared handle, 16B), `cmd 15` (trigger, 16B + payload)
+/// - `cmd 4` (`ReleaseResource`, 8B): visual, interaction, or bound shared section release (enqueues deletion tag if set)
+/// - `cmd 19` (`SetResourceDeletedNotificationTag`, 16B): attaches a non-zero `u64` deletion tag
 /// - `cmd 20` (`AddVisualChild`, 20B): same-channel visual child insertion
 /// - `cmd 23` (`RemoveVisualChild`, 12B): single child removal or `child == 0` remove-all
 ///
-/// Unsupported valid Win11 commands (`0..=0x17` outside `{2, 4, 20, 23}`),
-/// `shared != 0`, and non-visual MIL resource types (`1..=0xbe` != `0xb5`)
+/// Unsupported valid Win11 commands and MIL resource types
 /// return `STATUS_NOT_SUPPORTED`. Output copyout faults on a succeeding batch
 /// roll back all batch mutations cleanly before returning `STATUS_ACCESS_VIOLATION`.
 pub unsafe extern "win64" fn NtDCompositionProcessChannelBatchBuffer(
@@ -705,12 +1330,21 @@ pub unsafe extern "win64" fn NtDCompositionProcessChannelBatchBuffer(
     }
     let Some(info) = composition::channel_batch_info(channel) else {
         write_error_outputs(out_commands_processed, out_has_deleted_resources, 0, 0);
+        if super::dconn::is_dwm_channel(channel) {
+            return STATUS_INVALID_PARAMETER;
+        }
         return STATUS_ACCESS_DENIED;
     };
 
     let batch_len = batch_buffer_size as usize;
     if batch_len > info.section.size() {
-        write_error_outputs(out_commands_processed, out_has_deleted_resources, 0, 0);
+        let has_deleted = u8::from(has_deleted_resources(channel));
+        write_error_outputs(
+            out_commands_processed,
+            out_has_deleted_resources,
+            0,
+            has_deleted,
+        );
         return STATUS_INVALID_PARAMETER;
     }
 
@@ -719,16 +1353,23 @@ pub unsafe extern "win64" fn NtDCompositionProcessChannelBatchBuffer(
     {
         return STATUS_INVALID_PARAMETER;
     }
+    let outputs = crate::kernel32::guest::OutputBatch::capture([
+        (out_commands_processed as usize, 4),
+        (out_has_deleted_resources as usize, 1),
+    ]);
     // Snapshot the original reservation before taking the graph lock.
     let mut snapshot = vec![0u8; batch_len];
     if info.section.read_prefix(&mut snapshot).is_none() {
         return STATUS_ACCESS_VIOLATION;
     }
 
-    let outputs_writable = guest_writable(out_commands_processed.cast(), 4)
-        && guest_writable(out_has_deleted_resources, 1);
-
-    let (status, commands_processed, undo, released_shared_sections) = {
+    // Defer visible effects until both output probes and the reservation
+    // generation check succeed. The receiver never sees rolled-back times or captures.
+    let mut exports = Vec::new();
+    let mut times = Vec::new();
+    let mut has_staged_captures = false;
+    let mut slots = info.wire_slots;
+    let (status, commands_processed, has_deleted, undo, released_shared_sections) = {
         let mut state = BATCH_STATE.lock().unwrap_or_else(|e| e.into_inner());
         let mut shared_sections: HashSet<u32> = info.shared_section_ids.into_iter().collect();
         let mut released_shared: Vec<u32> = Vec::new();
@@ -747,21 +1388,30 @@ pub unsafe extern "win64" fn NtDCompositionProcessChannelBatchBuffer(
             let rem = snapshot.len() - offset;
 
             match cmd_id {
-                CMD_CREATE_RESOURCE => {
-                    if rem < 16 {
+                CMD_CREATE_RESOURCE | CMD_OPEN_SHARED => {
+                    let open = cmd_id == CMD_OPEN_SHARED;
+                    let len = if open { 24 } else { 16 };
+                    if rem < len {
                         status = STATUS_INVALID_PARAMETER;
                         break;
                     }
                     let handle = read_u32_le(&snapshot, offset + 4);
-                    let res_type = read_u32_le(&snapshot, offset + 8);
-                    let shared = read_u32_le(&snapshot, offset + 12);
-                    offset += 16;
+                    let res_type = read_u32_le(&snapshot, offset + len - 8);
+                    let flag = read_u32_le(&snapshot, offset + len - 4);
+                    let source = read_u64_le(&snapshot, offset + 8);
+                    offset += len;
 
                     if res_type == 0 || res_type > MAX_MIL_RESOURCE_TYPE {
                         status = STATUS_INVALID_PARAMETER;
                         break;
                     }
-                    if shared != 0 || res_type != MIL_RESOURCE_TYPE_VISUAL {
+                    if !open
+                        && flag == 0
+                        && !matches!(
+                            res_type,
+                            MIL_RESOURCE_TYPE_VISUAL | MIL_RESOURCE_TYPE_INTERACTION
+                        )
+                    {
                         status = STATUS_NOT_SUPPORTED;
                         break;
                     }
@@ -769,7 +1419,7 @@ pub unsafe extern "win64" fn NtDCompositionProcessChannelBatchBuffer(
                         status = STATUS_INVALID_PARAMETER;
                         break;
                     }
-                    if shared_sections.contains(&handle) || state.has_visual(channel, handle) {
+                    if shared_sections.contains(&handle) || state.occupied(channel, handle) {
                         status = STATUS_ACCESS_DENIED;
                         break;
                     }
@@ -779,16 +1429,144 @@ pub unsafe extern "win64" fn NtDCompositionProcessChannelBatchBuffer(
                         status = STATUS_NO_MEMORY;
                         break;
                     }
-                    let ch = state.channels.entry(channel).or_default();
-                    if ch.visuals.len() >= MAX_VISUALS_PER_CHANNEL {
+                    if state.channels.get(&channel).is_some_and(|c| {
+                        ((open || flag != 0) && c.bindings.len() >= MAX_VISUALS_PER_CHANNEL)
+                            || (res_type == MIL_RESOURCE_TYPE_VISUAL
+                                && (!open || flag != 0)
+                                && c.visuals.len() >= MAX_VISUALS_PER_CHANNEL)
+                            || (res_type == MIL_RESOURCE_TYPE_INTERACTION
+                                && !open
+                                && flag == 0
+                                && c.interactions.len() >= MAX_INTERACTIONS_PER_CHANNEL)
+                    }) {
                         status = STATUS_NO_MEMORY;
                         break;
                     }
-                    ch.visuals.insert(handle, VisualNode::default());
-                    undo.push(UndoOp::RemoveVisual {
+                    if open || flag != 0 {
+                        let binding = if open {
+                            Binding::open(source as usize as _, res_type, flag != 0)
+                        } else {
+                            Binding::create(res_type)
+                        };
+                        let binding = match binding {
+                            Ok(b) => b,
+                            Err(code) => { status = code; break; }
+                        };
+                        state.channels.entry(channel).or_default().bindings.insert(handle, binding);
+                        undo.push(UndoOp::RemoveBinding(channel, handle));
+                    }
+                    let wire = slots.as_mut().and_then(|table| table.insert(handle));
+                    if wire.is_none() {
+                        slots = None;
+                    }
+                    if res_type == MIL_RESOURCE_TYPE_VISUAL && (!open || flag != 0) {
+                        state.channels.entry(channel).or_default().visuals.insert(handle, VisualNode::default());
+                        undo.push(UndoOp::RemoveVisual { channel, id: handle });
+                    } else if res_type == MIL_RESOURCE_TYPE_INTERACTION && !open && flag == 0 {
+                        state
+                            .channels
+                            .entry(channel)
+                            .or_default()
+                            .interactions
+                            .insert(handle, InteractionNode { wire, ..Default::default() });
+                        undo.push(UndoOp::RemoveInteraction { channel, id: handle });
+                    }
+                }
+                CMD_CAPTURE_POINTER => {
+                    if rem < 24 {
+                        status = STATUS_INVALID_PARAMETER;
+                        break;
+                    }
+                    let handle = read_u32_le(&snapshot, offset + 4);
+                    let capture_type = read_u32_le(&snapshot, offset + 8);
+                    let pointer_id = read_u32_le(&snapshot, offset + 12);
+                    let timestamp = read_u64_le(&snapshot, offset + 16);
+                    offset += 24;
+
+                    // Keep BATCH_STATE a leaf lock: check pointer ownership outside it.
+                    drop(state);
+                    let owns = super::capture668::owns(channel, pointer_id);
+                    state = BATCH_STATE.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Err(err) = state.capture_pointer_with_undo(
                         channel,
-                        id: handle,
-                    });
+                        handle,
+                        capture_type,
+                        pointer_id,
+                        timestamp,
+                        owns,
+                        &mut undo,
+                    ) {
+                        status = err;
+                        break;
+                    }
+                    has_staged_captures = true;
+                }
+                CMD_EXPORT_SHARED => {
+                    if rem < 16 {
+                        status = STATUS_INVALID_PARAMETER;
+                        break;
+                    }
+                    let id = read_u32_le(&snapshot, offset + 4);
+                    let Some(b) = state.channels.get(&channel).and_then(|c| c.bindings.get(&id)) else {
+                        status = if state.occupied(channel, id) || shared_sections.contains(&id) {
+                            STATUS_NOT_SUPPORTED
+                        } else { STATUS_ACCESS_DENIED };
+                        break;
+                    };
+                    let dest = info.section.base() + offset + 8;
+                    let count = out_commands_processed as usize;
+                    if (count < dest + 8 && count.saturating_add(4) > dest)
+                        || (out_has_deleted_resources as usize).wrapping_sub(dest) < 8 {
+                        status = STATUS_INVALID_PARAMETER;
+                        break;
+                    }
+                    if exports.len() >= MAX_VISUALS_PER_CHANNEL {
+                        status = STATUS_NO_MEMORY;
+                        break;
+                    }
+                    match b.export_handle() {
+                        Ok(h) => exports.push((offset + 8, h)),
+                        Err(code) => { status = code; break; }
+                    }
+                    offset += 16;
+                }
+                CMD_SET_BUFFER => {
+                    if rem < 16 {
+                        status = STATUS_INVALID_PARAMETER;
+                        break;
+                    }
+                    let id = read_u32_le(&snapshot, offset + 4);
+                    let prop = read_u32_le(&snapshot, offset + 8);
+                    let len = read_u32_le(&snapshot, offset + 12) as usize;
+                    if len > rem - 16 {
+                        status = STATUS_INVALID_PARAMETER;
+                        break;
+                    }
+                    let Some(b) = state.channels.get_mut(&channel).and_then(|c| c.bindings.get_mut(&id)) else {
+                        status = STATUS_NOT_SUPPORTED;
+                        break;
+                    };
+                    if !b.writer || prop != 0 {
+                        status = STATUS_INVALID_PARAMETER;
+                        break;
+                    }
+                    let Some(trigger) = b.obj.trigger_state() else {
+                        status = STATUS_NOT_SUPPORTED;
+                        break;
+                    };
+                    if b.triggered {
+                        status = STATUS_ACCESS_DENIED;
+                        break;
+                    }
+                    let time = match len {
+                        0 => None,
+                        8 => Some(read_u64_le(&snapshot, offset + 16) as i64),
+                        _ => { status = STATUS_INVALID_PARAMETER; break; }
+                    };
+                    b.triggered = true;
+                    undo.push(UndoOp::ResetTrigger(channel, id));
+                    times.push((trigger.clone(), time));
+                    offset += 16 + len;
                 }
                 CMD_RELEASE_RESOURCE => {
                     if rem < 8 {
@@ -802,10 +1580,138 @@ pub unsafe extern "win64" fn NtDCompositionProcessChannelBatchBuffer(
                         status = STATUS_ACCESS_DENIED;
                         break;
                     }
+                    let binding = state.channels.get_mut(&channel).and_then(|c| c.bindings.remove(&handle));
+                    let was_bound = binding.is_some();
+                    if let Some(mut b) = binding {
+                        b.release(false);
+                        undo.push(UndoOp::RestoreBinding(channel, handle, b));
+                    }
                     if state.has_visual(channel, handle) {
                         state.remove_visual_with_undo(channel, handle, &mut undo);
-                    } else if shared_sections.remove(&handle) {
-                        released_shared.push(handle);
+                    } else if state.has_interaction(channel, handle) {
+                        state.remove_interaction_with_undo(channel, handle, &mut undo);
+                    } else if was_bound || shared_sections.remove(&handle) {
+                        if !was_bound { released_shared.push(handle); }
+                        if let Some(ch) = state.channels.get_mut(&channel) {
+                            if let Some(tag) = ch.shared_section_tags.remove(&handle) {
+                                ch.deleted_tags.push_back(tag);
+                                ch.reserved_deleted_slots =
+                                    ch.reserved_deleted_slots.saturating_sub(1);
+                                undo.push(UndoOp::RestoreSharedSectionTag {
+                                    channel,
+                                    id: handle,
+                                    tag,
+                                });
+                                undo.push(UndoOp::PopDeletedTag { channel });
+                            }
+                        }
+                    } else {
+                        status = STATUS_ACCESS_DENIED;
+                        break;
+                    }
+                    if let Some(table) = &mut slots {
+                        table.release(handle);
+                    }
+                }
+                CMD_SET_RESOURCE_DELETED_NOTIFICATION_TAG => {
+                    if rem < 16 {
+                        status = STATUS_INVALID_PARAMETER;
+                        break;
+                    }
+                    let handle = read_u32_le(&snapshot, offset + 4);
+                    let tag = read_u64_le(&snapshot, offset + 8);
+                    offset += 16;
+
+                    if handle == 0 {
+                        status = STATUS_ACCESS_DENIED;
+                        break;
+                    }
+                    if state.has_visual(channel, handle) {
+                        let already_tagged = state
+                            .get_visual(channel, handle)
+                            .is_some_and(|v| v.deleted_tag.is_some());
+                        if already_tagged {
+                            status = STATUS_ACCESS_DENIED;
+                            break;
+                        }
+                        if tag == 0 {
+                            status = STATUS_INVALID_PARAMETER;
+                            break;
+                        }
+                        let Some(ch) = state.channels.get_mut(&channel) else {
+                            status = STATUS_ACCESS_DENIED;
+                            break;
+                        };
+                        if !ch.can_reserve_deleted_slot() {
+                            status = STATUS_NO_MEMORY;
+                            break;
+                        }
+                        ch.reserved_deleted_slots += 1;
+                        if let Some(v) = ch.visuals.get_mut(&handle) {
+                            v.deleted_tag = Some(tag);
+                        }
+                        undo.push(UndoOp::ClearVisualTag {
+                            channel,
+                            id: handle,
+                        });
+                    } else if state.has_interaction(channel, handle) {
+                        let already_tagged = state
+                            .get_interaction(channel, handle)
+                            .is_some_and(|n| n.deleted_tag.is_some());
+                        if already_tagged {
+                            status = STATUS_ACCESS_DENIED;
+                            break;
+                        }
+                        if tag == 0 {
+                            status = STATUS_INVALID_PARAMETER;
+                            break;
+                        }
+                        let Some(ch) = state.channels.get_mut(&channel) else {
+                            status = STATUS_ACCESS_DENIED;
+                            break;
+                        };
+                        if !ch.can_reserve_deleted_slot() {
+                            status = STATUS_NO_MEMORY;
+                            break;
+                        }
+                        ch.reserved_deleted_slots += 1;
+                        if let Some(n) = ch.interactions.get_mut(&handle) {
+                            n.deleted_tag = Some(tag);
+                        }
+                        undo.push(UndoOp::ClearInteractionTag {
+                            channel,
+                            id: handle,
+                        });
+                    } else if shared_sections.contains(&handle) || state.occupied(channel, handle) {
+                        let already_tagged = state
+                            .channels
+                            .get(&channel)
+                            .is_some_and(|ch| ch.shared_section_tags.contains_key(&handle));
+                        if already_tagged {
+                            status = STATUS_ACCESS_DENIED;
+                            break;
+                        }
+                        if tag == 0 {
+                            status = STATUS_INVALID_PARAMETER;
+                            break;
+                        }
+                        if !state.channels.contains_key(&channel)
+                            && state.channels.len() >= MAX_TRACKED_CHANNELS
+                        {
+                            status = STATUS_NO_MEMORY;
+                            break;
+                        }
+                        let ch = state.channels.entry(channel).or_default();
+                        if !ch.can_reserve_deleted_slot() {
+                            status = STATUS_NO_MEMORY;
+                            break;
+                        }
+                        ch.reserved_deleted_slots += 1;
+                        ch.shared_section_tags.insert(handle, tag);
+                        undo.push(UndoOp::ClearSharedSectionTag {
+                            channel,
+                            id: handle,
+                        });
                     } else {
                         status = STATUS_ACCESS_DENIED;
                         break;
@@ -827,7 +1733,9 @@ pub unsafe extern "win64" fn NtDCompositionProcessChannelBatchBuffer(
                         break;
                     }
                     if !state.has_visual(channel, parent) {
-                        status = if shared_sections.contains(&parent) {
+                        status = if shared_sections.contains(&parent)
+                            || state.occupied(channel, parent)
+                        {
                             STATUS_INVALID_PARAMETER
                         } else {
                             STATUS_ACCESS_DENIED
@@ -868,7 +1776,9 @@ pub unsafe extern "win64" fn NtDCompositionProcessChannelBatchBuffer(
                         break;
                     }
                     if !state.has_visual(channel, parent) {
-                        status = if shared_sections.contains(&parent) {
+                        status = if shared_sections.contains(&parent)
+                            || state.occupied(channel, parent)
+                        {
                             STATUS_INVALID_PARAMETER
                         } else {
                             STATUS_ACCESS_DENIED
@@ -902,52 +1812,53 @@ pub unsafe extern "win64" fn NtDCompositionProcessChannelBatchBuffer(
             status = STATUS_INVALID_PARAMETER;
         }
 
-        if !outputs_writable {
+        if outputs.is_none() {
             // Roll back mutations so faulting output pointers never leave
-            // dangling or partially-created resources in the channel table.
+            // dangling or partially-created resources or tags in the channel table.
             state.rollback(undo);
+            let has_deleted = u8::from(state.has_deleted_resources(channel));
             drop(state);
+            for (_, h) in exports { crate::handles::close(h); }
             if status < 0 {
-                write_error_outputs(out_commands_processed, out_has_deleted_resources, processed, 0);
+                write_error_outputs(
+                    out_commands_processed,
+                    out_has_deleted_resources,
+                    processed,
+                    has_deleted,
+                );
                 return status;
             }
             return STATUS_ACCESS_VIOLATION;
         }
 
-        (status, processed, undo, released_shared)
+        let has_deleted = u8::from(state.has_deleted_resources(channel));
+        (status, processed, has_deleted, undo, released_shared)
     };
 
-    if status == STATUS_SUCCESS {
-        let copy_ok = guest_writable(out_commands_processed.cast(), 4)
-            && guest_writable(out_has_deleted_resources, 1)
-            && memory::write_guest_io_bytes(
-                out_commands_processed.cast(),
-                &commands_processed.to_le_bytes(),
-            )
-            .is_ok()
-            && memory::write_guest_io_bytes(out_has_deleted_resources, &[0u8]).is_ok();
-
-        if !copy_ok {
-            let mut state = BATCH_STATE.lock().unwrap_or_else(|e| e.into_inner());
-            state.rollback(undo);
-            return STATUS_ACCESS_VIOLATION;
-        }
-
-        for rid in released_shared_sections {
-            composition::unbind_channel_shared_section(channel, rid);
-        }
-        return STATUS_SUCCESS;
+    let export_slots: Vec<_> = exports.iter()
+        .map(|&(offset, handle)| (offset, (handle as usize).to_le_bytes()))
+        .collect();
+    if !outputs.is_some_and(|out| out.publish_with_slots(
+        [&commands_processed.to_le_bytes(), &[has_deleted]], info.section, &export_slots,
+    )) {
+        BATCH_STATE.lock().unwrap_or_else(|e| e.into_inner()).rollback(undo);
+        for (_, h) in exports { crate::handles::close(h); }
+        return STATUS_ACCESS_VIOLATION;
+    }
+    composition::set_wire_slots(channel, slots);
+    if has_staged_captures {
+        BATCH_STATE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .commit_staged_captures(channel);
+    }
+    for (trigger, time) in times {
+        trigger.set_time(time);
     }
 
     for rid in released_shared_sections {
         composition::unbind_channel_shared_section(channel, rid);
     }
-    write_error_outputs(
-        out_commands_processed,
-        out_has_deleted_resources,
-        commands_processed,
-        0,
-    );
     status
 }
 
@@ -1000,7 +1911,9 @@ pub unsafe extern "win64" fn NtDCompositionAddCrossDeviceVisualChild(
                 _ => return STATUS_INVALID_PARAMETER,
             },
             None => {
-                return if info.shared_section_ids.contains(&ref_visual) {
+                return if info.shared_section_ids.contains(&ref_visual)
+                    || state.occupied(ref_channel, ref_visual)
+                {
                     STATUS_INVALID_PARAMETER
                 } else {
                     STATUS_ACCESS_DENIED
@@ -1044,7 +1957,9 @@ pub unsafe extern "win64" fn NtDCompositionAddCrossDeviceVisualChild(
                 }
             }
             None => {
-                return if info.shared_section_ids.contains(&child_visual) {
+                return if info.shared_section_ids.contains(&child_visual)
+                    || state.occupied(child_channel, child_visual)
+                {
                     STATUS_INVALID_PARAMETER
                 } else {
                     STATUS_ACCESS_DENIED
@@ -1104,7 +2019,9 @@ pub unsafe extern "win64" fn NtDCompositionAddCrossDeviceVisualChild(
             return STATUS_ACCESS_DENIED;
         }
         if !state.has_visual(parent_channel, parent_visual) {
-            return if parent_info.shared_section_ids.contains(&parent_visual) {
+            return if parent_info.shared_section_ids.contains(&parent_visual)
+                || state.occupied(parent_channel, parent_visual)
+            {
                 STATUS_INVALID_PARAMETER
             } else {
                 STATUS_ACCESS_DENIED
@@ -1255,7 +2172,9 @@ pub unsafe extern "win64" fn NtDCompositionRemoveCrossDeviceVisualChild(
                 _ => return STATUS_INVALID_PARAMETER,
             },
             None => {
-                return if info.shared_section_ids.contains(&child_visual) {
+                return if info.shared_section_ids.contains(&child_visual)
+                    || state.occupied(child_channel, child_visual)
+                {
                     STATUS_INVALID_PARAMETER
                 } else {
                     STATUS_ACCESS_DENIED
@@ -1286,7 +2205,9 @@ pub unsafe extern "win64" fn NtDCompositionRemoveCrossDeviceVisualChild(
         return STATUS_ACCESS_DENIED;
     }
     if !state.has_visual(parent_channel, parent_visual) {
-        return if parent_info.shared_section_ids.contains(&parent_visual) {
+        return if parent_info.shared_section_ids.contains(&parent_visual)
+            || state.occupied(parent_channel, parent_visual)
+        {
             STATUS_INVALID_PARAMETER
         } else {
             STATUS_ACCESS_DENIED
@@ -1725,7 +2646,7 @@ mod tests {
                 NtDCompositionProcessChannelBatchBuffer(ch.id, len, &mut cnt, &mut del),
                 STATUS_NOT_SUPPORTED
             );
-            let len = ch.write_words(&[CMD_CREATE_RESOURCE, 2, MIL_RESOURCE_TYPE_VISUAL, 1]);
+            let len = ch.write_words(&[CMD_CREATE_RESOURCE, 2, 1, 1]);
             assert_eq!(
                 NtDCompositionProcessChannelBatchBuffer(ch.id, len, &mut cnt, &mut del),
                 STATUS_NOT_SUPPORTED
@@ -2089,6 +3010,603 @@ mod tests {
 
             child_ch.destroy();
             parent_ch.destroy();
+        }
+    }
+
+    #[test]
+    fn interaction_lifecycle_tags_release_all_export_rejection_and_cmd7_wire_checks() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let ch = ChannelFixture::new(PAGE_STRIDE);
+            let mut cnt = 0u32;
+            let mut del = 0u8;
+
+            // Private type 0x57 creation alongside visual 1.
+            let len = ch.write_words(&[
+                CMD_CREATE_RESOURCE,
+                1,
+                MIL_RESOURCE_TYPE_VISUAL,
+                0,
+                CMD_CREATE_RESOURCE,
+                10,
+                MIL_RESOURCE_TYPE_INTERACTION,
+                0,
+                CMD_CREATE_RESOURCE,
+                20,
+                MIL_RESOURCE_TYPE_INTERACTION,
+                0,
+            ]);
+            assert_eq!(
+                NtDCompositionProcessChannelBatchBuffer(ch.id, len, &mut cnt, &mut del),
+                STATUS_SUCCESS
+            );
+            assert_eq!((cnt, del), (3, 0));
+            assert!(has_channel_resource(ch.id, 10));
+            assert!(!has_channel_visual(ch.id, 10));
+
+            // Handle 0, duplicate handle, and shared != 0 on 0x57 are rejected cleanly.
+            let len = ch.write_words(&[CMD_CREATE_RESOURCE, 0, MIL_RESOURCE_TYPE_INTERACTION, 0]);
+            assert_eq!(
+                NtDCompositionProcessChannelBatchBuffer(ch.id, len, &mut cnt, &mut del),
+                STATUS_INVALID_PARAMETER
+            );
+            let len = ch.write_words(&[CMD_CREATE_RESOURCE, 10, MIL_RESOURCE_TYPE_INTERACTION, 0]);
+            assert_eq!(
+                NtDCompositionProcessChannelBatchBuffer(ch.id, len, &mut cnt, &mut del),
+                STATUS_ACCESS_DENIED
+            );
+            let len = ch.write_words(&[CMD_CREATE_RESOURCE, 30, MIL_RESOURCE_TYPE_INTERACTION, 1]);
+            assert_eq!(
+                NtDCompositionProcessChannelBatchBuffer(ch.id, len, &mut cnt, &mut del),
+                STATUS_NOT_SUPPORTED
+            );
+            assert!(!has_channel_resource(ch.id, 30));
+
+            // Private 0x57 cannot be exported as a shared handle (cmd 9 -> STATUS_NOT_SUPPORTED).
+            let len = ch.write_words(&[CMD_EXPORT_SHARED, 10, 0, 0]);
+            assert_eq!(
+                NtDCompositionProcessChannelBatchBuffer(ch.id, len, &mut cnt, &mut del),
+                STATUS_NOT_SUPPORTED
+            );
+
+            // Non-visual 0x57 handle is rejected with STATUS_INVALID_PARAMETER on visual APIs
+            // and shared-section binding.
+            let len = ch.write_words(&[CMD_ADD_VISUAL_CHILD, 10, 1, 1, 0]);
+            assert_eq!(
+                NtDCompositionProcessChannelBatchBuffer(ch.id, len, &mut cnt, &mut del),
+                STATUS_INVALID_PARAMETER
+            );
+            let len = ch.write_words(&[CMD_REMOVE_VISUAL_CHILD, 10, 0]);
+            assert_eq!(
+                NtDCompositionProcessChannelBatchBuffer(ch.id, len, &mut cnt, &mut del),
+                STATUS_INVALID_PARAMETER
+            );
+            assert_eq!(
+                NtDCompositionAddCrossDeviceVisualChild(ch.id, 10, ch.id, 1, TRUE, 0, 0),
+                STATUS_INVALID_PARAMETER
+            );
+            assert_eq!(
+                NtDCompositionRemoveCrossDeviceVisualChild(ch.id, 10, ch.id, 1),
+                STATUS_INVALID_PARAMETER
+            );
+            let mut sec: HANDLE = null_mut();
+            assert_eq!(
+                dconn::NtDCompositionCreateAndBindSharedSection(ch.id, 10, 0x1000, &mut sec),
+                STATUS_INVALID_PARAMETER
+            );
+
+            // Cmd 19 deletion tag validation on 0x57.
+            let len = ch.write_words(&[CMD_SET_RESOURCE_DELETED_NOTIFICATION_TAG, 10, 0, 0]);
+            assert_eq!(
+                NtDCompositionProcessChannelBatchBuffer(ch.id, len, &mut cnt, &mut del),
+                STATUS_INVALID_PARAMETER
+            );
+            let len = ch.write_words(&[
+                CMD_SET_RESOURCE_DELETED_NOTIFICATION_TAG,
+                10,
+                0x3030_4040,
+                0x1010_2020,
+            ]);
+            assert_eq!(
+                NtDCompositionProcessChannelBatchBuffer(ch.id, len, &mut cnt, &mut del),
+                STATUS_SUCCESS
+            );
+            // Already-tagged check runs before tag == 0 check.
+            let len = ch.write_words(&[CMD_SET_RESOURCE_DELETED_NOTIFICATION_TAG, 10, 0, 0]);
+            assert_eq!(
+                NtDCompositionProcessChannelBatchBuffer(ch.id, len, &mut cnt, &mut del),
+                STATUS_ACCESS_DENIED
+            );
+
+            // Output-fault rollback across cmd 2 (0x57), cmd 19, and cmd 4.
+            let len = ch.write_words(&[
+                CMD_CREATE_RESOURCE,
+                30,
+                MIL_RESOURCE_TYPE_INTERACTION,
+                0,
+                CMD_SET_RESOURCE_DELETED_NOTIFICATION_TAG,
+                20,
+                0x55,
+                0,
+                CMD_RELEASE_RESOURCE,
+                10,
+            ]);
+            assert_eq!(
+                NtDCompositionProcessChannelBatchBuffer(ch.id, len, null_mut(), &mut del),
+                STATUS_ACCESS_VIOLATION
+            );
+            assert!(!has_channel_resource(ch.id, 30));
+            assert!(has_channel_resource(ch.id, 10));
+            assert!(!has_deleted_resources(ch.id));
+            // Rolled-back tag on 20 was cleared, so tagging 20 now succeeds.
+            let len = ch.write_words(&[CMD_SET_RESOURCE_DELETED_NOTIFICATION_TAG, 20, 0x55, 0]);
+            assert_eq!(
+                NtDCompositionProcessChannelBatchBuffer(ch.id, len, &mut cnt, &mut del),
+                STATUS_SUCCESS
+            );
+
+            // Cmd 4 releases 10, enqueues its tag, and frees slot 10 for recreation.
+            let len = ch.write_words(&[CMD_RELEASE_RESOURCE, 10]);
+            assert_eq!(
+                NtDCompositionProcessChannelBatchBuffer(ch.id, len, &mut cnt, &mut del),
+                STATUS_SUCCESS
+            );
+            assert_eq!((cnt, del), (1, 1));
+            assert!(!has_channel_resource(ch.id, 10));
+            let mut tags = [0u64; 8];
+            assert_eq!(dequeue_deleted_resources(ch.id, 8, &mut tags), 1);
+            assert_eq!(tags[0], 0x1010_2020_3030_4040);
+
+            let len = ch.write_words(&[
+                CMD_CREATE_RESOURCE,
+                10,
+                MIL_RESOURCE_TYPE_INTERACTION,
+                0,
+                CMD_SET_RESOURCE_DELETED_NOTIFICATION_TAG,
+                1,
+                0x11,
+                0,
+                CMD_SET_RESOURCE_DELETED_NOTIFICATION_TAG,
+                10,
+                0x22,
+                0,
+            ]);
+            assert_eq!(
+                NtDCompositionProcessChannelBatchBuffer(ch.id, len, &mut cnt, &mut del),
+                STATUS_SUCCESS
+            );
+
+            // Cmd 7 wire length check (< 24 bytes) and unowned pointer rejection before handle/type.
+            let len = ch.write_words(&[CMD_CAPTURE_POINTER, 10, 0, 7, 0]);
+            assert_eq!(
+                NtDCompositionProcessChannelBatchBuffer(ch.id, len, &mut cnt, &mut del),
+                STATUS_INVALID_PARAMETER
+            );
+            assert_eq!(cnt, 1);
+            let len = ch.write_words(&[
+                CMD_CAPTURE_POINTER,
+                0,
+                99,
+                0x42,
+                0x1111_2222,
+                0x3333_4444,
+            ]);
+            assert_eq!(
+                NtDCompositionProcessChannelBatchBuffer(ch.id, len, &mut cnt, &mut del),
+                STATUS_ACCESS_DENIED
+            );
+            assert_eq!(cnt, 1);
+
+            // ReleaseAllResources discards pending captures on 0x57 resources and enqueues
+            // all deletion tags (visuals + interactions) in ascending handle order.
+            {
+                let mut state = BATCH_STATE.lock().unwrap_or_else(|e| e.into_inner());
+                let mut undo = Vec::new();
+                assert_eq!(
+                    state.capture_pointer_with_undo(
+                        ch.id,
+                        10,
+                        CAPTURE_POINTER_TYPE_POINTER,
+                        77,
+                        0,
+                        true,
+                        &mut undo,
+                    ),
+                    Ok(())
+                );
+                assert_eq!(
+                    state.capture_pointer_with_undo(
+                        ch.id,
+                        20,
+                        CAPTURE_POINTER_TYPE_MANIPULATION,
+                        88,
+                        999,
+                        true,
+                        &mut undo,
+                    ),
+                    Ok(())
+                );
+                state.commit_staged_captures(ch.id);
+            }
+            let mut pending = 0xffu8;
+            assert_eq!(
+                dcomp52::NtDCompositionReleaseAllResources(ch.id, &mut pending),
+                STATUS_SUCCESS
+            );
+            assert_eq!(pending, 1);
+            assert!(take_captures(ch.id).is_empty());
+            assert!(!has_channel_resource(ch.id, 10));
+            assert!(!has_channel_resource(ch.id, 20));
+            let mut out_tags = [0u64; 8];
+            assert_eq!(dequeue_deleted_resources(ch.id, 8, &mut out_tags), 3);
+            assert_eq!(&out_tags[..3], &[0x11, 0x22, 0x55]);
+
+            ch.destroy();
+        }
+    }
+
+    #[test]
+    fn pointer_capture_lists_bounds_rollback_and_take_captures_consumption() {
+        let _serial = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            let ch = ChannelFixture::new(PAGE_STRIDE);
+            let mut cnt = 0u32;
+            let mut del = 0u8;
+
+            let len = ch.write_words(&[
+                CMD_CREATE_RESOURCE,
+                1,
+                MIL_RESOURCE_TYPE_VISUAL,
+                0,
+                CMD_CREATE_RESOURCE,
+                10,
+                MIL_RESOURCE_TYPE_INTERACTION,
+                0,
+                CMD_CREATE_RESOURCE,
+                5,
+                MIL_RESOURCE_TYPE_INTERACTION,
+                0,
+            ]);
+            assert_eq!(
+                NtDCompositionProcessChannelBatchBuffer(ch.id, len, &mut cnt, &mut del),
+                STATUS_SUCCESS
+            );
+
+            // Validation precedence, exact IDs/timestamps, and staging isolation.
+            {
+                let mut state = BATCH_STATE.lock().unwrap_or_else(|e| e.into_inner());
+                let mut undo = Vec::new();
+                assert_eq!(
+                    state.capture_pointer_with_undo(ch.id, 0, 99, 7, 123, false, &mut undo),
+                    Err(STATUS_ACCESS_DENIED)
+                );
+                assert_eq!(
+                    state.capture_pointer_with_undo(ch.id, 0, 0, 7, 0, true, &mut undo),
+                    Err(STATUS_INVALID_PARAMETER)
+                );
+                assert_eq!(
+                    state.capture_pointer_with_undo(ch.id, 999, 0, 7, 0, true, &mut undo),
+                    Err(STATUS_INVALID_PARAMETER)
+                );
+                assert_eq!(
+                    state.capture_pointer_with_undo(ch.id, 1, 0, 7, 0, true, &mut undo),
+                    Err(STATUS_INVALID_PARAMETER)
+                );
+                assert_eq!(
+                    state.capture_pointer_with_undo(ch.id, 10, 2, 7, 0, true, &mut undo),
+                    Err(STATUS_INVALID_PARAMETER)
+                );
+                assert_eq!(
+                    state.capture_pointer_with_undo(ch.id, 10, u32::MAX, 7, 0, true, &mut undo),
+                    Err(STATUS_INVALID_PARAMETER)
+                );
+                assert!(undo.is_empty());
+
+                assert_eq!(
+                    state.capture_pointer_with_undo(
+                        ch.id,
+                        10,
+                        CAPTURE_POINTER_TYPE_POINTER,
+                        100,
+                        0xdead_beef,
+                        true,
+                        &mut undo,
+                    ),
+                    Ok(())
+                );
+                assert_eq!(
+                    state.capture_pointer_with_undo(
+                        ch.id,
+                        10,
+                        CAPTURE_POINTER_TYPE_POINTER,
+                        100,
+                        0,
+                        true,
+                        &mut undo,
+                    ),
+                    Ok(())
+                );
+                assert_eq!(
+                    state.capture_pointer_with_undo(
+                        ch.id,
+                        10,
+                        CAPTURE_POINTER_TYPE_POINTER,
+                        101,
+                        1,
+                        true,
+                        &mut undo,
+                    ),
+                    Ok(())
+                );
+                assert_eq!(
+                    state.capture_pointer_with_undo(
+                        ch.id,
+                        10,
+                        CAPTURE_POINTER_TYPE_MANIPULATION,
+                        102,
+                        0x1234_5678_9abc_def0,
+                        true,
+                        &mut undo,
+                    ),
+                    Ok(())
+                );
+                assert_eq!(
+                    state.capture_pointer_with_undo(
+                        ch.id,
+                        10,
+                        CAPTURE_POINTER_TYPE_MANIPULATION,
+                        103,
+                        u64::MAX,
+                        true,
+                        &mut undo,
+                    ),
+                    Ok(())
+                );
+                assert_eq!(
+                    state.capture_pointer_with_undo(
+                        ch.id,
+                        5,
+                        CAPTURE_POINTER_TYPE_POINTER,
+                        50,
+                        0,
+                        true,
+                        &mut undo,
+                    ),
+                    Ok(())
+                );
+                assert_eq!(
+                    state.capture_pointer_with_undo(
+                        ch.id,
+                        5,
+                        CAPTURE_POINTER_TYPE_MANIPULATION,
+                        51,
+                        0,
+                        true,
+                        &mut undo,
+                    ),
+                    Ok(())
+                );
+            }
+
+            // Staged captures are invisible until committed.
+            assert!(take_captures(ch.id).is_empty());
+            BATCH_STATE
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .commit_staged_captures(ch.id);
+
+            let drained = take_captures(ch.id);
+            assert_eq!(
+                drained,
+                vec![
+                    (5, vec![50], vec![(51, 0)]),
+                    (
+                        10,
+                        vec![100, 100, 101],
+                        vec![(102, 0x1234_5678_9abc_def0), (103, u64::MAX)],
+                    ),
+                ]
+            );
+            assert!(take_captures(ch.id).is_empty());
+            assert!(take_captures(0).is_empty());
+            assert!(take_captures(ch.id ^ 0x7fff).is_empty());
+            assert!(has_channel_resource(ch.id, 5));
+            assert!(has_channel_resource(ch.id, 10));
+
+            // Rollback across staged capture -> release -> recreate -> capture preserves
+            // prior committed captures and leaves no staged residue.
+            {
+                let mut state = BATCH_STATE.lock().unwrap_or_else(|e| e.into_inner());
+                let mut init_undo = Vec::new();
+                assert_eq!(
+                    state.capture_pointer_with_undo(
+                        ch.id,
+                        10,
+                        CAPTURE_POINTER_TYPE_POINTER,
+                        200,
+                        0,
+                        true,
+                        &mut init_undo,
+                    ),
+                    Ok(())
+                );
+                assert_eq!(
+                    state.capture_pointer_with_undo(
+                        ch.id,
+                        10,
+                        CAPTURE_POINTER_TYPE_MANIPULATION,
+                        201,
+                        555,
+                        true,
+                        &mut init_undo,
+                    ),
+                    Ok(())
+                );
+                state.commit_staged_captures(ch.id);
+
+                let mut undo = Vec::new();
+                assert_eq!(
+                    state.capture_pointer_with_undo(
+                        ch.id,
+                        10,
+                        CAPTURE_POINTER_TYPE_POINTER,
+                        202,
+                        0,
+                        true,
+                        &mut undo,
+                    ),
+                    Ok(())
+                );
+                state.remove_interaction_with_undo(ch.id, 10, &mut undo);
+                state
+                    .channels
+                    .entry(ch.id)
+                    .or_default()
+                    .interactions
+                    .insert(10, InteractionNode::default());
+                undo.push(UndoOp::RemoveInteraction {
+                    channel: ch.id,
+                    id: 10,
+                });
+                assert_eq!(
+                    state.capture_pointer_with_undo(
+                        ch.id,
+                        10,
+                        CAPTURE_POINTER_TYPE_MANIPULATION,
+                        203,
+                        777,
+                        true,
+                        &mut undo,
+                    ),
+                    Ok(())
+                );
+                state.rollback(undo);
+                state.commit_staged_captures(ch.id);
+            }
+            assert_eq!(
+                take_captures(ch.id),
+                vec![(10, vec![200], vec![(201, 555)])]
+            );
+
+            // Output-fault rollback on CMD_RELEASE_RESOURCE restores pending captures intact.
+            {
+                let mut state = BATCH_STATE.lock().unwrap_or_else(|e| e.into_inner());
+                let mut undo = Vec::new();
+                assert_eq!(
+                    state.capture_pointer_with_undo(
+                        ch.id,
+                        10,
+                        CAPTURE_POINTER_TYPE_POINTER,
+                        300,
+                        0,
+                        true,
+                        &mut undo,
+                    ),
+                    Ok(())
+                );
+                assert_eq!(
+                    state.capture_pointer_with_undo(
+                        ch.id,
+                        10,
+                        CAPTURE_POINTER_TYPE_MANIPULATION,
+                        301,
+                        0xfeed_face_cafe_babe,
+                        true,
+                        &mut undo,
+                    ),
+                    Ok(())
+                );
+                state.commit_staged_captures(ch.id);
+            }
+            let len = ch.write_words(&[CMD_RELEASE_RESOURCE, 10]);
+            assert_eq!(
+                NtDCompositionProcessChannelBatchBuffer(ch.id, len, null_mut(), &mut del),
+                STATUS_ACCESS_VIOLATION
+            );
+            assert!(has_channel_resource(ch.id, 10));
+            assert_eq!(
+                take_captures(ch.id),
+                vec![(10, vec![300], vec![(301, 0xfeed_face_cafe_babe)])]
+            );
+
+            // Per-resource bounds on both pending lists independently -> STATUS_NO_MEMORY.
+            {
+                let mut state = BATCH_STATE.lock().unwrap_or_else(|e| e.into_inner());
+                let mut undo = Vec::new();
+                for i in 0..MAX_PENDING_CAPTURES_PER_INTERACTION {
+                    assert_eq!(
+                        state.capture_pointer_with_undo(
+                            ch.id,
+                            10,
+                            CAPTURE_POINTER_TYPE_POINTER,
+                            i as u32,
+                            0,
+                            true,
+                            &mut undo,
+                        ),
+                        Ok(())
+                    );
+                }
+                assert_eq!(
+                    state.capture_pointer_with_undo(
+                        ch.id,
+                        10,
+                        CAPTURE_POINTER_TYPE_POINTER,
+                        0xffff,
+                        0,
+                        true,
+                        &mut undo,
+                    ),
+                    Err(STATUS_NO_MEMORY)
+                );
+                for i in 0..MAX_PENDING_CAPTURES_PER_INTERACTION {
+                    assert_eq!(
+                        state.capture_pointer_with_undo(
+                            ch.id,
+                            10,
+                            CAPTURE_POINTER_TYPE_MANIPULATION,
+                            (i as u32) + 10_000,
+                            (i as u64) * 17,
+                            true,
+                            &mut undo,
+                        ),
+                        Ok(())
+                    );
+                }
+                assert_eq!(
+                    state.capture_pointer_with_undo(
+                        ch.id,
+                        10,
+                        CAPTURE_POINTER_TYPE_MANIPULATION,
+                        0xffff,
+                        1,
+                        true,
+                        &mut undo,
+                    ),
+                    Err(STATUS_NO_MEMORY)
+                );
+                state.commit_staged_captures(ch.id);
+            }
+            let full = take_captures(ch.id);
+            assert_eq!(full.len(), 1);
+            assert_eq!(full[0].0, 10);
+            assert_eq!(full[0].1.len(), MAX_PENDING_CAPTURES_PER_INTERACTION);
+            assert_eq!(full[0].2.len(), MAX_PENDING_CAPTURES_PER_INTERACTION);
+            assert_eq!(full[0].1[0], 0);
+            assert_eq!(
+                full[0].1[MAX_PENDING_CAPTURES_PER_INTERACTION - 1],
+                (MAX_PENDING_CAPTURES_PER_INTERACTION - 1) as u32
+            );
+            assert_eq!(full[0].2[0], (10_000, 0));
+            assert_eq!(
+                full[0].2[MAX_PENDING_CAPTURES_PER_INTERACTION - 1],
+                (
+                    (MAX_PENDING_CAPTURES_PER_INTERACTION - 1) as u32 + 10_000,
+                    ((MAX_PENDING_CAPTURES_PER_INTERACTION - 1) as u64) * 17,
+                )
+            );
+
+            ch.destroy();
         }
     }
 }

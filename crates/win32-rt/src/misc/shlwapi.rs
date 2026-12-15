@@ -270,6 +270,7 @@ mod hot71;
 mod links75;
 mod pool75;
 mod ord102;
+mod ord285;
 pub static ORDINALS: &[(u16, &str)] = &[
     (1, "ParseURLA"),
     (2, "ParseURLW"),
@@ -651,6 +652,7 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (380, "#380"),
     (381, "#381"),
     (382, "#382"),
+    (383, "#383"),
     (384, "#384"),
     (385, "#385"),
     (386, "#386"),
@@ -748,6 +750,8 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (479, "#479"),
     (480, "UrlCrackW"),
     (481, "#481"),
+    (482, "#482"),
+    (483, "#483"),
     (484, "#484"),
     (485, "#485"),
     (486, "#486"),
@@ -1057,6 +1061,7 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
     Export { name: "#380", ptr: Ptr(super::shell32::Shell_GetCachedImageIndexA as *const ()) },
     Export { name: "#381", ptr: Ptr(assoc::verbs::AssocCopyVerbs as *const ()) },
     Export { name: "#382", ptr: Ptr(ui::ZoneComputePaneSize as *const ()) },
+    Export { name: "#383", ptr: Ptr(ord285::ZoneConfigureW as *const ()) },
     Export { name: "#384", ptr: Ptr(wine_msgbox::SHRestrictedMessageBox as *const ()) },
     Export { name: "#385", ptr: Ptr(hot71::SHLoadRawAccelerators as *const ()) },
     Export { name: "#386", ptr: Ptr(hot71::SHQueryRawAccelerator as *const ()) },
@@ -1122,6 +1127,8 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
     Export { name: "#478", ptr: Ptr(wine_com::IUnknown_TranslateAcceleratorIO as *const ()) },
     Export { name: "#479", ptr: Ptr(wine_com::IUnknown_UIActivateIO as *const ()) },
     Export { name: "#481", ptr: Ptr(wine_com::IUnknown_HasFocusIO as *const ()) },
+    Export { name: "#482", ptr: Ptr(ord102::SHMessageBoxHelpA as *const ()) },
+    Export { name: "#483", ptr: Ptr(ord102::SHMessageBoxHelpW as *const ()) },
     Export { name: "#484", ptr: Ptr(wine_com::IUnknown_QueryServiceExec as *const ()) },
     Export { name: "#485", ptr: Ptr(legacy::MapWin32ErrorToSTG as *const ()) },
     Export { name: "#486", ptr: Ptr(super::shcore::ModeToCreateFileFlags as *const ()) },

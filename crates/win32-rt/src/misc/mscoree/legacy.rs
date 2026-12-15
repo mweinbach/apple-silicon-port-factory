@@ -6,8 +6,10 @@
 
 use super::RUNTIME_STARTED;
 use crate::kernel32::{
-    memory::{inaccessible, read_terminated_text},
+    guest::OutputBatch,
+    memory::{callback_generation, inaccessible, read_terminated_text},
     process::{GetCurrentProcessId, GetProcessId},
+    threadpool::valid_callback,
 };
 use crate::misc::clr;
 use crate::strings::to_wide_z;
@@ -26,7 +28,7 @@ const INSUFFICIENT_BUFFER: HRESULT = 0x8007_007au32 as i32;
 #[derive(Clone, Copy, PartialEq)]
 enum Phase {
     Open,
-    Registered(usize),
+    Registered(usize, Option<u64>),
     Calling,
     Setup(ThreadId),
     Completed,
@@ -41,13 +43,19 @@ impl Gate {
         Self(Mutex::new(Phase::Open))
     }
 
-    fn register(&self, callback: usize, publish: impl FnOnce()) -> Result<(), HRESULT> {
+    fn register(&self, callback: usize, publish: impl FnOnce() -> bool) -> Result<(), HRESULT> {
+        let generation = callback_generation(callback);
+        if crate::has_guest_dispatcher() && generation.is_none() {
+            return Err(E_INVALIDARG);
+        }
         let mut phase = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if *phase != Phase::Open {
             return Err(HOST_E_INVALIDOPERATION);
         }
-        publish();
-        *phase = Phase::Registered(callback);
+        if !publish() {
+            return Err(E_INVALIDARG);
+        }
+        *phase = Phase::Registered(callback, generation);
         Ok(())
     }
 
@@ -76,7 +84,7 @@ impl Gate {
     // callbacks, including from a different thread than the notifier.
     // Never hold the gate lock while executing the host's code.
     fn enter(&self, call: impl FnOnce(usize) -> HRESULT) -> Result<(), HRESULT> {
-        let callback = {
+        let (callback, generation) = {
             let mut phase = self.0.lock().unwrap_or_else(|e| e.into_inner());
             match *phase {
                 Phase::Open => {
@@ -86,14 +94,18 @@ impl Gate {
                 Phase::Bound => return Ok(()),
                 Phase::Setup(owner) if owner == current().id() => return Ok(()),
                 Phase::Failed(hr) => return Err(hr),
-                Phase::Registered(callback) => {
+                Phase::Registered(callback, generation) => {
                     *phase = Phase::Calling;
-                    callback
+                    (callback, generation)
                 }
                 _ => return Err(HOST_E_INVALIDOPERATION),
             }
         };
-        let hr = call(callback);
+        let hr = if callback_generation(callback) == generation {
+            call(callback)
+        } else {
+            E_INVALIDARG
+        };
         let mut phase = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if hr < 0 || *phase != Phase::Completed {
             let failure = if hr < 0 { hr } else { HOST_E_INVALIDOPERATION };
@@ -124,13 +136,71 @@ unsafe extern "win64" fn end_setup() -> HRESULT {
 
 pub(super) unsafe fn bind() -> Result<(), HRESULT> {
     HOST.enter(|callback| {
-        if inaccessible(callback, 1, false).is_some()
-            || crate::audit_guest_callable(callback, "mscoree!LockClrVersion").is_err()
-        {
+        if !valid_callback(callback) {
             return E_INVALIDARG;
         }
         crate::call_guest8(callback, 0, 0, 0, 0, 0, 0, 0, 0) as HRESULT
     })
+}
+
+// AMD64 mscoree 14393.0 (PDB EE1AD4AFAC144C7691F55E1B9B8BE0C61):
+// GetRealDll(fLoad=1) at 0x247ec calls
+// RequestRuntimeDll -> FindVersionedRuntime -> LoadVersionedRuntime.
+// The latter invokes the LockClrVersion callback at 0x25032 *before*
+// resolving the optional export. A successful bind is visible through
+// GetVersionFromProcess even when the lookup fails. The checked CLR2 and
+// CLR4 images start at ordinal 22 and neither exports GetCompileInfo.
+unsafe fn optional_runtime_call(proc: crate::ProcName<'_>) -> usize {
+    if bind().is_err() {
+        return 0;
+    }
+    let entry = match proc {
+        crate::ProcName::Ordinal(n) => crate::lookup_ordinal("mscorwks.dll", n),
+        crate::ProcName::Name(name) => crate::lookup("mscorwks.dll", name),
+    };
+    let Some(entry) = entry.filter(|&p| !p.is_null() && !crate::is_wine_stub(p)) else {
+        crate::teb::set_last_error(err::ERROR_PROC_NOT_FOUND);
+        return 0;
+    };
+    let addr = entry as usize;
+    crate::register_native_va(addr as u64, addr);
+    crate::call_guest8(addr, 0, 0, 0, 0, 0, 0, 0, 0) as usize
+}
+
+// ?InitSSAutoEnterThread@@YAPEAJXZ, RVA 0x24ea0; mscoreei 0x28b70.
+pub unsafe extern "win64" fn InitSSAutoEnterThread() -> *mut i32 {
+    optional_runtime_call(crate::ProcName::Ordinal(19)) as *mut i32
+}
+
+// ?UpdateError@@YAXXZ, RVA 0x26b3c; mscoreei 0x28bd0.
+pub unsafe extern "win64" fn UpdateError() {
+    optional_runtime_call(crate::ProcName::Ordinal(20));
+}
+
+// ICorCompileInfo *GetCompileInfo(void), RVA 0x289c8; mscoreei 0x29210.
+pub unsafe extern "win64" fn GetCompileInfo() -> *mut c_void {
+    optional_runtime_call(crate::ProcName::Name("GetCompileInfo")) as *mut c_void
+}
+
+// AMD64 mscoree!ShellShim_GetProcessExecutableHeap (0x37f0) delegates to
+// mscoreei (0x2c30) or the local implementation (0x2c724). Both cache a
+// growable HeapCreate(HEAP_CREATE_ENABLE_EXECUTE, 0, 0) independently of
+// runtime binding. The heap registry serializes first use and allows retry.
+pub unsafe extern "win64" fn GetProcessExecutableHeap() -> HANDLE {
+    crate::heap::process_code_heap()
+}
+
+// Win64 mscoree!InitErrors (#17, local RVA 0x24e40) and mscoreei
+// (0x28a20) set the optional DWORD *before* GetRealDll(fLoad=1).
+// Neither x64 runtime has the old ordinal 17 (exports start at 22).
+pub unsafe extern "win64" fn InitErrors(initialized: *mut u32) {
+    if !initialized.is_null()
+        && crate::kernel32::guest::write(initialized, &u32::MAX.to_le_bytes()).is_err()
+    {
+        return;
+    }
+    // The callback may free the caller's output, even on a failed bind.
+    let _ = bind();
 }
 
 pub unsafe extern "win64" fn LockClrVersion(
@@ -138,24 +208,19 @@ pub unsafe extern "win64" fn LockClrVersion(
     begin: *mut usize,
     end: *mut usize,
 ) -> HRESULT {
-    if callback == 0
-        || begin.is_null()
-        || end.is_null()
-        || (begin as usize).abs_diff(end as usize) < 8
-        || inaccessible(callback, 1, false).is_some()
-        || inaccessible(begin as usize, 8, true).is_some()
-        || inaccessible(end as usize, 8, true).is_some()
-    {
+    if !valid_callback(callback) {
         return E_INVALIDARG;
     }
+    let Some(outputs) = OutputBatch::capture([(begin as usize, 8), (end as usize, 8)]) else {
+        return E_INVALIDARG;
+    };
     let start = begin_setup as *const () as usize;
     let finish = end_setup as *const () as usize;
     crate::register_native_va(start as u64, start);
     crate::register_native_va(finish as u64, finish);
     // Publish both function pointers while the gate still excludes binders.
     HOST.register(callback, || {
-        begin.write_unaligned(start);
-        end.write_unaligned(finish);
+        outputs.publish([&start.to_le_bytes(), &finish.to_le_bytes()])
     })
     .map_or_else(|hr| hr, |_| S_OK)
 }
@@ -500,6 +565,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn init_errors_writes_only_the_optional_dword() {
+        let mut slot = [0x31u8; 6];
+        unsafe {
+            InitErrors(slot.as_mut_ptr().add(1).cast());
+            InitErrors(null_mut());
+            InitErrors(1usize as *mut u32);
+        }
+        assert_eq!(slot, [0x31, 255, 255, 255, 255, 0x31]);
+        assert_eq!(
+            crate::lookup_ordinal("mscoree.dll", 17),
+            crate::lookup("mscoree.dll", "InitErrors")
+        );
+    }
+
+    #[test]
     fn service_revision_and_worker_reference_lifetime() {
         use crate::com::{
             com_add_ref, com_release, qi_helper, register_vtable_once, ComObj, ComPtr, Guid,
@@ -558,7 +638,8 @@ mod tests {
     fn setup_is_reentrant_only_inside_the_host_callbacks() {
         let gate = Gate::new();
         assert_eq!(gate.end(), HOST_E_INVALIDOPERATION);
-        gate.register(42, || {}).unwrap();
+        assert_eq!(gate.register(42, || false), Err(E_INVALIDARG));
+        gate.register(42, || true).unwrap();
         assert_eq!(
             gate.register(43, || unreachable!()),
             Err(HOST_E_INVALIDOPERATION)
@@ -579,7 +660,7 @@ mod tests {
         assert!(gate.bound());
         assert_eq!(gate.enter(|_| unreachable!()), Ok(()));
         let failed = Gate::new();
-        failed.register(7, || {}).unwrap();
+        failed.register(7, || true).unwrap();
         assert_eq!(failed.enter(|_| E_FAIL), Err(E_FAIL));
         assert_eq!(failed.enter(|_| unreachable!()), Err(E_FAIL));
     }

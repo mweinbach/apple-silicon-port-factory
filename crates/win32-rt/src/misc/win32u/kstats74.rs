@@ -50,16 +50,14 @@
 //!     `NtGdiDdDDI{Get,Set}YieldPercentage`: restricted in `dxgkrnl.sys` (helper
 //!     RVA `0x3e08c8`) via `RtlCheckTokenMembership` to service SID
 //!     `S-1-5-80-1988685059-1921232356-378231328-2704142597-890457928`.
-//!   - `NtGdiDdDDISetProcessDeviceRemovalSupport` (RVA `0x3f37a0`): requires
-//!     3-state (`Unset`/`Enabled`/`Disabled`) + `created_device` coordination with
-//!     private fields in `kmt.rs`.
-//!   - `NtGdiDdDDIGetPresentQueueEvent`: absent in Windows 11 26100.863 `dxgkrnl.sys`.
-//!   - `NtGdiDdDDIGetScanLine`, `NtGdiDdDDISetStablePowerState`,
+//!   - `NtGdiDdDDIGetPresentQueueEvent`: Windows 11 26100.863
+//!     `win32kfull.sys` RVA `0x3160f0` checks DWM identity before calling
+//!     `dxgkrnl!DxgkGetPresentHistoryReadyEvent`. A user vblank is unrelated.
+//!   - `NtGdiDdDDISetStablePowerState`,
 //!     `NtGdiDdDDIGetPresentHistory`, `NtGdiDdDDIGetDWMVerticalBlankEvent`,
 //!     `NtGdiDdDDISetSyncRefreshCountWaitTarget`,
-//!     `NtGdiDdDDIGetSwapChainSurfacePhysicalAddress`,
-//!     `NtGdiDdDDISetMonitorColorSpaceTransform` (unconditional `STATUS_NOT_SUPPORTED`):
-//!     hardware scanline/clock/DMA/DWM-only paths without real guest backing.
+//!     `NtGdiDdDDIGetSwapChainSurfacePhysicalAddress`:
+//!     hardware clock/DMA/DWM-only paths. `kmtpresent` handles software scanlines.
 
 use super::kmt::{
     self, read, status, write, Result, ACCESS_DENIED, INVALID, NO_MEMORY,

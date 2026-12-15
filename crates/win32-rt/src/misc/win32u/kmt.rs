@@ -19,7 +19,25 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 pub(super) mod allocation;
 pub(super) mod context;
 mod display;
+pub(crate) mod dupl384;
+pub(crate) mod vblank675;
+mod dx_bitmap344;
+pub use dx_bitmap344::*;
 mod kmt_device;
+mod removal272;
+mod feature272;
+mod properties320;
+pub use properties320::{NtDxgkGetProperties, NtDxgkSetProperties};
+pub use feature272::NtDxgkIsFeatureEnabled;
+mod schedule269;
+mod redirect472;
+pub use redirect472::NtGdiDdDDIPresentRedirected;
+mod children485;
+pub use children485::{NtGdiDdDDIDDisplayEnum, NtGdiDdDDIPollDisplayChildren};
+pub(crate) mod dispmgr496;
+pub use dispmgr496::NtGdiDdDDIDispMgrCreate;
+pub use removal272::NtGdiDdDDISetProcessDeviceRemovalSupport;
+pub use schedule269::{NtDxgkSubmitPresentBltToHwQueue, NtDxgkSubmitPresentToHwQueue};
 pub(super) mod hwqueue;
 mod paging;
 mod share;
@@ -102,7 +120,7 @@ pub(super) struct Registry {
     pub(super) sync: sync::Table,
     paging: HashMap<u32, paging::Queue>,
     pub(super) va: va::Space,
-    removal_declared: bool,
+    removal_support: removal272::DeviceRemovalSupport,
     created_device: bool,
 }
 
@@ -199,7 +217,8 @@ pub unsafe extern "win64" fn NtGdiDdDDIDestroyDevice(p: *const u8) -> NTSTATUS {
 }
 
 unsafe fn set_owners(p: *const u8) -> Result {
-    packet(p, 32, false)?;
+    let bytes = crate::kernel32::guest::read::<32>(p).map_err(|_| INVALID)?;
+    let p = bytes.as_ptr();
     let device = read::<u32>(p, 0);
     let modes = read::<*const u32>(p, 8);
     let sources = read::<*const u32>(p, 16);
@@ -209,21 +228,21 @@ unsafe fn set_owners(p: *const u8) -> Result {
         if !modes.is_null() || !sources.is_null() {
             return Err(INVALID);
         }
-    } else {
-        if count > monitors.len() {
-            return Err(INVALID);
-        }
-        packet(modes.cast(), count * 4, false)?;
-        packet(sources.cast(), count * 4, false)?;
+    } else if count > monitors.len() || modes.is_null() || sources.is_null() {
+        return Err(INVALID);
     }
     let mut updates = Vec::with_capacity(count);
     for i in 0..count {
-        let source = sources.add(i).read_unaligned() as usize;
+        let get = |ptr: *const u32| {
+            crate::kernel32::guest::read(ptr.wrapping_add(i).cast())
+                .map(u32::from_le_bytes).map_err(|_| INVALID)
+        };
+        let source = get(sources)? as usize;
         let id = monitors.get(source).ok_or(INVALID_SOURCE)?.id;
         if updates.iter().any(|&(monitor, _)| monitor == id) {
             return Err(INVALID);
         }
-        updates.push((id, modes.add(i).read_unaligned()));
+        updates.push((id, get(modes)?));
     }
     let mut table = registry();
     let luid = table.device(device)?.luid;
@@ -234,11 +253,24 @@ unsafe fn set_owners(p: *const u8) -> Result {
     table
         .primaries
         .retain(|&id, primary| dxgi::kmt_exclusive_owner(id, primary.owner));
+    drop(table);
+    for (monitor, mode) in updates {
+        if mode == 2 {
+            dupl384::teardown_monitor(monitor);
+        }
+    }
     Ok(())
 }
 
 pub unsafe extern "win64" fn NtGdiDdDDISetVidPnSourceOwner(p: *const u8) -> NTSTATUS {
     status(set_owners(p))
+}
+
+// dxgkrnl 26100.863 RVA 1c47f0: the connected local console writes
+// a normalized DWORD to WNF_DX_STEREO_CONFIG, without a mode switch.
+pub unsafe extern "win64" fn NtGdiDdDDISetStereoEnabled(enable: crate::types::BOOL) -> NTSTATUS {
+    crate::ntdll::wnf682::set_stereo(enable != 0);
+    STATUS_SUCCESS
 }
 
 pub unsafe extern "win64" fn NtGdiDdDDISetQueuedLimit(p: *mut u8) -> NTSTATUS {
@@ -423,15 +455,7 @@ pub unsafe extern "win64" fn NtGdiDdDDIReleaseProcessVidPnSourceOwners(
 // DXGIDeclareAdapterRemovalSupport is a process-wide, one-shot opt-in.
 // The KMT part of the creation boundary can be checked under the same lock.
 pub(crate) fn declare_removal_support() -> crate::types::HRESULT {
-    let mut table = registry();
-    if table.removal_declared {
-        return 0x887a_0036u32 as i32; // DXGI_ERROR_ALREADY_EXISTS
-    }
-    if table.created_device {
-        return 0x887a_0001u32 as i32; // DXGI_ERROR_INVALID_CALL
-    }
-    table.removal_declared = true;
-    crate::types::S_OK
+    removal272::declare_removal_support()
 }
 
 pub unsafe extern "win64" fn NtGdiDdDDIGetProcessDeviceRemovalSupport(p: *mut u8) -> NTSTATUS {
@@ -445,7 +469,7 @@ pub unsafe extern "win64" fn NtGdiDdDDIGetProcessDeviceRemovalSupport(p: *mut u8
     if luid == 0 || luid != dxgi::adapter_luid() {
         return INVALID;
     }
-    write(p, 16, registry().removal_declared as u8);
+    write(p, 16, removal272::supports_device_removal(&registry(), luid) as u8);
     STATUS_SUCCESS
 }
 

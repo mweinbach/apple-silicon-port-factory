@@ -1,5 +1,7 @@
-//! Guest x64 MAPI stub dispatch for Extended MAPI OMI provider flag queries
-//! and profile provider initialization in `mapi32.dll` and `mapistub.dll`:
+//! Guest x64 Extended MAPI dispatch in `mapi32.dll` and `mapistub.dll`:
+//! - ord `8`: anonymous provider entry, resolved by ordinal
+//! - ord `25/26`: `LAUNCHWIZARD` / `LaunchWizard@20`
+//! - ord `51`: `InstallFilterHook@4`
 //! - ord `24`:  `PRProviderInit`
 //! - ord `246`: `HrGetOmiProvidersFlags`
 //! - ord `247`: `HrGetOmiProvidersFlags@8`
@@ -132,7 +134,7 @@ trait ProviderBackend {
     fn load_module(&self, path: &str, system32_fallback: bool, pin: Option<&FileObj>) -> Option<usize>;
     fn release_fn(&self) -> fn(usize);
     fn is_module_live(&self, hmod: usize) -> bool;
-    fn get_proc(&self, hmod: usize, proc_name: &str) -> Option<usize>;
+    fn get_proc(&self, hmod: usize, proc_name: ProcName<'_>) -> Option<usize>;
     fn is_valid_proc(&self, hmod: usize, addr: usize) -> bool;
 }
 
@@ -220,12 +222,12 @@ impl ProviderBackend for RuntimeBackend {
                 .is_some_and(|loader| loader.is_module_live(hmod) && !loader.is_builtin_module(hmod))
     }
 
-    fn get_proc(&self, hmod: usize, proc_name: &str) -> Option<usize> {
+    fn get_proc(&self, hmod: usize, proc_name: ProcName<'_>) -> Option<usize> {
         let loader = crate::try_loader()?;
         if !loader.is_module_live(hmod) || loader.is_builtin_module(hmod) {
             return None;
         }
-        loader.get_proc_address(hmod, ProcName::Name(proc_name))
+        loader.get_proc_address(hmod, proc_name)
     }
 
     fn is_valid_proc(&self, hmod: usize, addr: usize) -> bool {
@@ -630,7 +632,7 @@ fn verify_provider_pe_bytes(bytes: &[u8]) -> bool {
     let Some(n_names) = pe.u32_at(dir.rva + 24).ok() else {
         return false;
     };
-    if !(1..=MAX_PE_EXPORTS).contains(&n_funcs) || !(1..=MAX_PE_EXPORTS).contains(&n_names) {
+    if !(1..=MAX_PE_EXPORTS).contains(&n_funcs) || n_names > MAX_PE_EXPORTS {
         return false;
     }
     let (Ok(functions), Ok(names), Ok(ordinals)) = (
@@ -641,14 +643,24 @@ fn verify_provider_pe_bytes(bytes: &[u8]) -> bool {
         return false;
     };
     if span(functions, n_funcs.saturating_mul(4)).is_none()
-        || span(names, n_names.saturating_mul(4)).is_none()
-        || span(ordinals, n_names.saturating_mul(2)).is_none()
+        || (n_names != 0
+            && (span(names, n_names * 4).is_none() || span(ordinals, n_names * 2).is_none()))
     {
         return false;
     }
     let mut has_fix_mapi = false;
     let mut has_outlook_ver = false;
-    let mut has_exec_export = false;
+    // A DLL exporting only #8 has an address table but no name tables.
+    // Resolve the requested slot independently at dispatch, including module
+    // ownership, so a different executable export cannot authorize a forwarder.
+    let has_exec_export = (0..n_funcs).any(|i| {
+        pe.u32_at(functions + i * 4).is_ok_and(|rva| {
+            rva != 0
+                && !(dir.rva..dir.rva + dir.size).contains(&rva)
+                && span(rva, 1).is_some()
+                && pe.section_for_rva(rva).is_some_and(|sec| sec.is_exec())
+        })
+    });
     for i in 0..n_names {
         let Ok(ord_idx) = pe.u16_at(ordinals + i * 2) else {
             return false;
@@ -657,9 +669,6 @@ fn verify_provider_pe_bytes(bytes: &[u8]) -> bool {
         if ord_idx >= n_funcs {
             return false;
         }
-        let Ok(target_rva) = pe.u32_at(functions + ord_idx * 4) else {
-            return false;
-        };
         let Ok(name_rva) = pe.u32_at(names + i * 4) else {
             return false;
         };
@@ -676,15 +685,6 @@ fn verify_provider_pe_bytes(bytes: &[u8]) -> bool {
             return false;
         };
         let name = &name_bytes[..name_len];
-        let is_forwarder = (dir.rva..dir.rva + dir.size).contains(&target_rva);
-        let is_exec = !is_forwarder
-            && span(target_rva, 1).is_some()
-            && pe
-                .section_for_rva(target_rva)
-                .is_some_and(|sec| sec.is_exec());
-        if is_exec {
-            has_exec_export = true;
-        }
         if name == b"FixMAPI" {
             has_fix_mapi = true;
         } else if name == b"GetOutlookVersion" {
@@ -773,7 +773,7 @@ unsafe fn acquire_provider(
 unsafe fn resolve_and_revalidate(
     cache: &Mutex<Option<Arc<LoadedProvider>>>,
     backend: &dyn ProviderBackend,
-    export_name: &str,
+    export_name: ProcName<'_>,
 ) -> Option<(Arc<LoadedProvider>, usize)> {
     let provider = acquire_provider(cache, backend)?;
     let proc = backend.get_proc(provider.hmod, export_name)?;
@@ -789,7 +789,8 @@ unsafe fn hr_get_omi_providers_flags_impl(
     dw_flags: usize,
     lpdw_flags: *mut u32,
 ) -> HRESULT {
-    let Some((_provider, proc)) = resolve_and_revalidate(cache, backend, "HrGetOmiProvidersFlags")
+    let Some((_provider, proc)) =
+        resolve_and_revalidate(cache, backend, ProcName::Name("HrGetOmiProvidersFlags"))
     else {
         return E_FAIL;
     };
@@ -819,7 +820,7 @@ unsafe fn hr_set_omi_providers_flags_invalid_impl(
     dw_flags: usize,
 ) -> HRESULT {
     let Some((_provider, proc)) =
-        resolve_and_revalidate(cache, backend, "HrSetOmiProvidersFlagsInvalid")
+        resolve_and_revalidate(cache, backend, ProcName::Name("HrSetOmiProvidersFlagsInvalid"))
     else {
         return E_FAIL;
     };
@@ -843,7 +844,9 @@ unsafe fn pr_provider_init_impl(
     lpul_provider_ver: *mut ULONG,
     lpp_provider: *mut LPVOID,
 ) -> HRESULT {
-    let Some((_provider, proc)) = resolve_and_revalidate(cache, backend, "PRProviderInit") else {
+    let Some((_provider, proc)) =
+        resolve_and_revalidate(cache, backend, ProcName::Name("PRProviderInit"))
+    else {
         return E_FAIL;
     };
     if (!lpul_provider_ver.is_null() && !writable(lpul_provider_ver as usize, size_of::<ULONG>()))
@@ -871,6 +874,55 @@ unsafe fn pr_provider_init_impl(
         Some(ret) => ret as HRESULT,
         None => E_FAIL,
     }
+}
+
+// Retail 1.0.2536.0: RVAs 0x55d0, 0x5df0 and 0x6d50 call GetProxyDllEx
+// and retain an Extended MAPI reference until the unlocked call returns.
+// The provider owns all argument buffers, including the opaque #8 arguments.
+unsafe fn forward_extended(
+    cache: &Mutex<Option<Arc<LoadedProvider>>>,
+    backend: &dyn ProviderBackend,
+    export: ProcName<'_>,
+    [a, b, c, d, e]: [u64; 5],
+) -> HRESULT {
+    let Some((_provider, proc)) = resolve_and_revalidate(cache, backend, export) else {
+        return E_FAIL;
+    };
+    crate::call_guest8(proc, a, b, c, d, e, 0, 0, 0) as HRESULT
+}
+
+pub(crate) unsafe extern "win64" fn ordinal8(a: u64, b: u64, c: u32, d: u64) -> HRESULT {
+    forward_extended(
+        &PROVIDER_CACHE,
+        &RuntimeBackend,
+        ProcName::Ordinal(8),
+        [a, b, c.into(), d, 0],
+    )
+}
+
+pub(crate) unsafe extern "win64" fn launch_wizard(
+    owner: crate::types::HWND,
+    flags: u32,
+    services: LPVOID,
+    capacity: u32,
+    profile: LPVOID,
+) -> HRESULT {
+    forward_extended(
+        &PROVIDER_CACHE,
+        &RuntimeBackend,
+        ProcName::Name("LaunchWizard"),
+        [owner as u64, flags.into(), services as u64, capacity.into(), profile as u64],
+    )
+}
+
+pub(crate) unsafe extern "win64" fn install_filter_hook(flags: u32) {
+    // The wrapper discards the provider's return register.
+    forward_extended(
+        &PROVIDER_CACHE,
+        &RuntimeBackend,
+        ProcName::Name("InstallFilterHook"),
+        [flags.into(), 0, 0, 0, 0],
+    );
 }
 
 /// Extended MAPI stub forwarder for `HrGetOmiProvidersFlags` (ord 246 / 247).
@@ -1260,7 +1312,7 @@ mod tests {
             hmod != 0 && !self.dead_hmods.lock().unwrap().contains(&hmod)
         }
 
-        fn get_proc(&self, hmod: usize, proc_name: &str) -> Option<usize> {
+        fn get_proc(&self, hmod: usize, proc_name: ProcName<'_>) -> Option<usize> {
             self.exports
                 .lock()
                 .unwrap()
@@ -1276,7 +1328,11 @@ mod tests {
     #[test]
     fn exports_wired_in_mapi32_and_mapistub() {
         let expected = [
+            (8u16, "#8"),
             (24u16, "PRProviderInit"),
+            (25, "LAUNCHWIZARD"),
+            (26, "LaunchWizard@20"),
+            (51, "InstallFilterHook@4"),
             (246u16, "HrGetOmiProvidersFlags"),
             (247u16, "HrGetOmiProvidersFlags@8"),
             (248u16, "HrSetOmiProvidersFlagsInvalid"),
@@ -1287,16 +1343,12 @@ mod tests {
                 super::super::ORDINALS.contains(&(ord, sym)),
                 "missing ordinal ({ord}, {sym})"
             );
+            let entry = crate::lookup_ordinal("mapi32.dll", ord).expect("missing MAPI ordinal");
+            assert_eq!(crate::lookup_ordinal("mapistub.dll", ord), Some(entry));
             for dll in ["mapi32.dll", "mapistub.dll"] {
-                assert!(
-                    crate::lookup(dll, sym).is_some(),
-                    "missing {dll}!{sym}"
-                );
+                let named = (!sym.starts_with('#')).then_some(entry);
+                assert_eq!(crate::lookup(dll, sym), named, "{dll}!{sym}");
             }
-            assert_eq!(
-                crate::lookup("mapi32.dll", sym),
-                crate::lookup("mapistub.dll", sym)
-            );
         }
     }
 
@@ -1320,6 +1372,16 @@ mod tests {
 
         let no_exports = build_synthetic_pe(true, &[]);
         assert!(!verify_provider_pe_bytes(&no_exports));
+
+        let mut anonymous = build_synthetic_pe(true, &["unused"]);
+        anonymous[0x210..0x214].copy_from_slice(&8u32.to_le_bytes());
+        anonymous[0x218..0x21c].fill(0);
+        anonymous[0x220..0x228].fill(0);
+        assert!(verify_provider_pe_bytes(&anonymous));
+        for invalid in [0u32, 0x1028, u32::MAX] {
+            anonymous[0x300..0x304].copy_from_slice(&invalid.to_le_bytes());
+            assert!(!verify_provider_pe_bytes(&anonymous));
+        }
 
         let mut corrupt = valid_x64.clone();
         corrupt[0x218..0x21C].fill(0xFF);
@@ -1359,6 +1421,7 @@ mod tests {
                 0xA000_1000,
                 &[
                     ("HrGetOmiProvidersFlags", mock_a_get_flags as *const () as usize),
+                    ("#8", mock_a_get_flags as *const () as usize),
                     (
                         "HrSetOmiProvidersFlagsInvalid",
                         mock_a_set_invalid as *const () as usize,
@@ -1381,6 +1444,10 @@ mod tests {
 
             // 1. Unconfigured -> E_FAIL on all three.
             let mut flags_out = 0u32;
+            assert_eq!(
+                forward_extended(&cache, &backend, ProcName::Ordinal(8), [0; 5]),
+                E_FAIL
+            );
             assert_eq!(
                 hr_get_omi_providers_flags_impl(&cache, &backend, 0x05, &mut flags_out),
                 E_FAIL
@@ -1418,6 +1485,13 @@ mod tests {
             // Unaligned output buffer test for HrGetOmiProvidersFlags.
             let mut unaligned_flags = [0xAAu8; 8];
             let unaligned_ptr = unaligned_flags.as_mut_ptr().add(1).cast::<u32>();
+            let args = [0x19, unaligned_ptr as u64, 0, 0, 0];
+            assert_eq!(forward_extended(&cache, &backend, ProcName::Ordinal(8), args), S_OK);
+            assert_eq!(ptr::read_unaligned(unaligned_ptr), 0x0011_2219);
+            assert_eq!(
+                forward_extended(&cache, &backend, ProcName::Name("LaunchWizard"), args),
+                E_FAIL
+            );
             assert_eq!(
                 hr_get_omi_providers_flags_impl(&cache, &backend, 0x5A, unaligned_ptr),
                 S_OK

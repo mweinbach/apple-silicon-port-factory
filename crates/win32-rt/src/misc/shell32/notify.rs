@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr::null_mut;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 const INTERRUPT_LEVEL: u32 = 1;
 const SHELL_LEVEL: u32 = 2;
@@ -51,6 +51,7 @@ struct Recipient {
 }
 
 struct Subscription {
+    owner: Arc<()>,
     recipient: Recipient,
     events: u32,
     watches: Vec<Watch>,
@@ -161,6 +162,44 @@ pub unsafe extern "win64" fn SHChangeNotifyRegister(
     count: i32,
     entries: *const c_void,
 ) -> u32 {
+    register(hwnd, sources, events, msg, count, entries, Arc::new(()))
+}
+
+// The public counter lives in a writable guest cell. An SCN client may
+// outlive deregistration and reuse of its number by a different subscriber.
+pub(in crate::misc) struct WorkerSubscription(u32, Arc<()>);
+
+impl WorkerSubscription {
+    pub(in crate::misc) unsafe fn register(
+        hwnd: HWND, sources: i32, events: i32, msg: u32, entry: *const c_void,
+    ) -> Option<Self> {
+        let owner = Arc::new(());
+        let id = register(hwnd, sources, events, msg, 1, entry, owner.clone());
+        (id != 0).then_some(Self(id, owner))
+    }
+
+    pub(in crate::misc) fn live(&self) -> bool {
+        active().entries.get(&self.0).is_some_and(|sub| self.owns(sub))
+    }
+
+    fn owns(&self, sub: &Subscription) -> bool {
+        Arc::ptr_eq(&sub.owner, &self.1)
+    }
+
+    pub(in crate::misc) fn remove(&self) -> bool {
+        let mut clients = active();
+        if clients.entries.get(&self.0).is_some_and(|sub| self.owns(sub)) {
+            clients.entries.remove(&self.0);
+            return true;
+        }
+        false
+    }
+}
+
+unsafe fn register(
+    hwnd: HWND, sources: i32, events: i32, msg: u32, count: i32, entries: *const c_void,
+    owner: Arc<()>,
+) -> u32 {
     let sources = sources as u32;
     if hwnd.is_null()
         || !window::exists(hwnd as usize)
@@ -214,6 +253,7 @@ pub unsafe extern "win64" fn SHChangeNotifyRegister(
         });
     }
     let sub = Subscription {
+        owner: owner.clone(),
         recipient: Recipient {
             hwnd: hwnd as usize,
             msg,
@@ -233,9 +273,8 @@ pub unsafe extern "win64" fn SHChangeNotifyRegister(
         clients.queue(id, Some(sub));
         id
     };
-    // Destruction can have run between the first lookup and the insertion.
     if !window::exists(hwnd as usize) {
-        SHChangeNotifyDeregister(id);
+        WorkerSubscription(id, owner).remove();
         return fail(err::ERROR_INVALID_PARAMETER);
     }
     id

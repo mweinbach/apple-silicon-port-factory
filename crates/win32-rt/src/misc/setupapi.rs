@@ -472,12 +472,17 @@ pub unsafe extern "win64" fn SetupGetInfDriverStoreLocationW(
     inf::store::location(file_name, alt_platform, locale_name, return_buf, return_buf_size, required)
 }
 
+mod oemdisk269;
+pub use oemdisk269::SetupDiAskForOEMDisk;
+// @exports SetupDiAskForOEMDisk
+
 mod drivers;
 pub use drivers::*;
 // @exports SetupDiBuildDriverInfoList SetupDiDestroyDriverInfoList
 // @exports SetupDiEnumDriverInfoA SetupDiEnumDriverInfoW
 // @exports SetupDiGetDriverInfoDetailA SetupDiGetDriverInfoDetailW
 // @exports SetupDiCancelDriverInfoSearch SetupDiSelectBestCompatDrv SetupDiCallClassInstaller
+// @exports SetupDiSelectDevice SetupDiSelectOEMDrv
 // @exports SetupDiChangeState SetupDiUnremoveDevice
 // @exports SetupDiGetSelectedDriverA SetupDiGetSelectedDriverW
 // @exports SetupDiSetSelectedDriverA SetupDiSetSelectedDriverW

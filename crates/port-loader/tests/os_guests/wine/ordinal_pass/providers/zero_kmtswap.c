@@ -380,6 +380,31 @@ int main(void) {
         HANDLE prod_sc = cdesc.hNtSwapChain;
         CHECK(WaitForSingleObject(prod_ev, 0) == WAIT_OBJECT_0);
 
+        // Transfer a real producer grant to the guest compositor, then run
+        // the remaining metadata and presentation checks through that grant.
+        typedef LONG (WINAPI *ConnectFn)(BOOL, HANDLE, HANDLE *);
+        typedef LONG (WINAPI *DuplicateFn)(HANDLE, HANDLE *);
+        typedef LONG (WINAPI *DisconnectFn)(HANDLE);
+        ConnectFn connect_dwm = (ConnectFn)(void *)GetProcAddress(win32u, "NtDCompositionCreateConnection");
+        DuplicateFn duplicate = (DuplicateFn)(void *)GetProcAddress(win32u, "NtDCompositionDuplicateSwapchainHandleToDwm");
+        DisconnectFn disconnect = (DisconnectFn)(void *)GetProcAddress(win32u, "NtDCompositionDestroyConnection");
+        CHECK(connect_dwm && duplicate && disconnect);
+        HANDLE peer = NULL;
+        BYTE result[sizeof(HANDLE) + 2];
+        memset(result, 0x5a, sizeof(result));
+        HANDLE *odd = (HANDLE *)(void *)(result + 1);
+        CHECK(duplicate(prod_sc, odd) == INVALID_PARAM);
+        CHECK(connect_dwm(TRUE, NULL, &peer) == 0 && peer);
+        CHECK(duplicate(prod_sc, (HANDLE *)(uintptr_t)1) == INVALID_PARAM);
+        CHECK(duplicate(prod_sc, odd) == 0);
+        CHECK(result[0] == 0x5a && result[sizeof(result) - 1] == 0x5a);
+        HANDLE copy = NULL;
+        memcpy(&copy, result + 1, sizeof(copy));
+        CHECK(copy && copy != prod_sc && CloseHandle(prod_sc));
+        prod_sc = copy;
+        CHECK(disconnect(peer) == 0);
+        CHECK(duplicate(prod_sc, odd) == INVALID_PARAM);
+
         // Duplicate named create returns NAME_COLLISION.
         CHECK(create_sc(create_raw + 1) == NAME_COLLISION);
 

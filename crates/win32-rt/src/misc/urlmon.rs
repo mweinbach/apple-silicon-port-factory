@@ -39,6 +39,7 @@ pub use security::{CoInternetCreateSecurityManager, CompareSecurityIds};
 
 mod zones;
 pub use zones::CoInternetCreateZoneManager;
+pub(super) use zones::cookie_policy_absent;
 // @exports CoInternetCreateZoneManager
 
 mod browser;

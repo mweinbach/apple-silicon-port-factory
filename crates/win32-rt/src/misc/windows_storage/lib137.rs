@@ -3,7 +3,7 @@
 //! - `CopyDefaultLibrariesFromGroupPolicy` (Win11 `#150`, RVA `0x4bd8a0`; Wine 12 named)
 //! - `DetermineFolderDestinationParentAppID` (Win11 `#176`, RVA `0x2feea0`; Wine 12 named)
 //!
-//! # Intentionally omitted exports (unbacked modal UI / missing `.mui` resources)
+//! # Related modal paths implemented by `confirm213` and `confirm273`
 //! - `SHSysErrorMessageBox` (Win11 `#527`, RVA `0x568c40`):
 //!   `int WINAPI SHSysErrorMessageBox(HWND hwnd, LPCWSTR pszTitle, UINT idTemplate, DWORD err, LPCWSTR pszParam, UINT fuStyle)`.
 //!   Formats `err` via `FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM, ...)` (fallback

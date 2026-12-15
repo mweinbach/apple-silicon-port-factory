@@ -113,9 +113,44 @@ unsafe fn title_info(hwnd: usize, wp: WPARAM, lp: LPARAM) {
 }
 
 #[derive(Clone, Copy)]
+pub(crate) struct SizingSession {
+    pub drag_id: usize,
+    pub generation: u64,
+    pub start_monitor: usize,
+}
+
+#[derive(Clone)]
+pub(crate) struct CustomDockSession {
+    pub reg_seq: u64,
+    pub custom_target: std::sync::Weak<Window>,
+    pub custom_hwnd: usize,
+    pub registrar_tid: u32,
+    pub desktop_gen: u64,
+    pub callout_gen: u64,
+    pub pending_query: bool,
+    pub called: bool,
+    pub has_hit_region: bool,
+    pub inside_hit_region: bool,
+    pub hit_rect: RECT,
+    pub preview_rect: Option<RECT>,
+}
+
+#[derive(Clone)]
+pub(crate) struct ActiveMoveDrag {
+    pub window: Arc<Window>,
+    pub hwnd: usize,
+    pub tid: u32,
+    pub drag_id: usize,
+    pub is_mouse_move: bool,
+    pub move_with_arrangement: bool,
+    pub custom_dock: Option<CustomDockSession>,
+}
+
+#[derive(Clone)]
 struct Drag {
     // WMSZ_LEFT through WMSZ_BOTTOMRIGHT, or zero for a move.
     edge: usize,
+    keyboard: bool,
     origin: POINT,
     original: RECT,
     normal: RECT,
@@ -123,9 +158,11 @@ struct Drag {
     min: POINT,
     max: POINT,
     entered: bool,
+    sizing: Option<SizingSession>,
+    custom_dock: Option<CustomDockSession>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Action {
     Button { index: usize, hit: LRESULT },
     Drag(Drag),
@@ -133,7 +170,7 @@ enum Action {
     Context,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) struct Gesture {
     id: usize,
     last: POINT,
@@ -146,7 +183,7 @@ pub(in crate::user32) fn move_size_window(tid: u32) -> usize {
         && get(hwnd).is_some_and(|w| {
             w.tid == tid
                 && matches!(
-                    w.data().gesture.map(|g| g.action),
+                    w.data().gesture.as_ref().map(|g| &g.action),
                     Some(Action::Drag(Drag { entered: true, .. }) | Action::ChooseSize)
                 )
         })
@@ -155,6 +192,55 @@ pub(in crate::user32) fn move_size_window(tid: u32) -> usize {
     } else {
         0
     }
+}
+
+pub(crate) fn active_move_drag_for_thread(tid: u32) -> Option<ActiveMoveDrag> {
+    let hwnd = input::capture_window();
+    if hwnd == 0 {
+        return None;
+    }
+    let w = get(hwnd)?;
+    if w.tid != tid {
+        return None;
+    }
+    let d = w.data();
+    if d.destroying {
+        return None;
+    }
+    let g = d.gesture.as_ref()?;
+    let Action::Drag(ref drag) = g.action else {
+        return None;
+    };
+    if !drag.entered {
+        return None;
+    }
+    Some(ActiveMoveDrag {
+        hwnd: w.hwnd,
+        tid: w.tid,
+        drag_id: g.id,
+        is_mouse_move: drag.edge == 0 && !drag.keyboard,
+        move_with_arrangement: can_move_with_arrangement(&d),
+        custom_dock: drag.custom_dock.clone(),
+        window: w.clone(),
+    })
+}
+
+pub(crate) fn is_active_move_drag(hwnd: usize, id: usize) -> bool {
+    if hwnd == 0 || input::capture_window() != hwnd {
+        return false;
+    }
+    let Some(w) = get(hwnd) else {
+        return false;
+    };
+    let d = w.data();
+    !d.destroying
+        && d.gesture.as_ref().is_some_and(|g| {
+            g.id == id
+                && matches!(
+                    g.action,
+                    Action::Drag(ref drag) if drag.entered && drag.edge == 0 && !drag.keyboard
+                )
+        })
 }
 
 pub unsafe extern "win64" fn IsWindowArranged(hwnd: HWND) -> BOOL {
@@ -196,6 +282,17 @@ pub unsafe extern "win64" fn SetWindowCompositionAttribute(hwnd: HWND, data: *co
         let d = w.data();
         !d.native && !d.native_control && !d.message_only && !d.destroying
     };
+    if virtual_frame && request.selector == 19 && request.bytes == 16 {
+        let policy = request.data.cast::<[u32; 4]>();
+        if !guest_buffer(policy, 1, false) {
+            return FALSE;
+        }
+        if !crate::misc::dwmapi::set_accent(&w, policy.read_unaligned()) {
+            set_error(e::NOT_SUPPORTED);
+            return FALSE;
+        }
+        return TRUE;
+    }
     // WCA_NCRENDERING_POLICY, WCA_NONCLIENT_RTL_LAYOUT and
     // WCA_USEDARKMODECOLORS affect the guest frame directly. No native
     // capture exclusion, acrylic blur or host compositor is implied.
@@ -242,7 +339,7 @@ fn packed(p: POINT) -> LPARAM {
 fn current(w: &Window, id: usize) -> bool {
     input::capture_window() == w.hwnd
         && exists(w.hwnd)
-        && w.data().gesture.is_some_and(|g| g.id == id)
+        && w.data().gesture.as_ref().is_some_and(|g| g.id == id)
 }
 
 unsafe fn capture(w: &Window, at: POINT, action: Action) -> Option<usize> {
@@ -265,12 +362,16 @@ unsafe fn capture(w: &Window, at: POINT, action: Action) -> Option<usize> {
         input::ReleaseCapture();
         return None;
     }
+    let button_index = match action {
+        Action::Button { index, .. } => Some(index),
+        _ => None,
+    };
     d.gesture = Some(Gesture {
         id,
         last: at,
         action,
     });
-    if let Action::Button { index, .. } = action {
+    if let Some(index) = button_index {
         d.pressed_caption = index;
         drop(d);
         drawing::default_nc_paint(hwnd, 1);
@@ -304,7 +405,7 @@ fn middle(rect: RECT) -> POINT {
 
 // Bare SC_SIZE waits for an arrow or a pointer at a resize border.
 // Keep capture through edge selection without moving the host cursor.
-unsafe fn choose_edge(w: &Window, id: usize, edge: usize, origin: POINT) {
+unsafe fn choose_edge(w: &Window, id: usize, edge: usize, origin: POINT, keyboard: bool) {
     if !current(w, id) {
         return;
     }
@@ -312,19 +413,20 @@ unsafe fn choose_edge(w: &Window, id: usize, edge: usize, origin: POINT) {
         let mut d = w.data();
         if !d
             .gesture
+            .as_ref()
             .is_some_and(|g| g.id == id && matches!(g.action, Action::ChooseSize))
         {
             return;
         }
         d.gesture = None;
     }
-    begin_drag(w, edge, origin);
+    begin_drag(w, edge, origin, keyboard);
     if input::capture_window() == w.hwnd && w.data().gesture.is_none() {
         input::ReleaseCapture();
     }
 }
 
-unsafe fn begin_drag(w: &Window, edge: usize, origin: POINT) {
+unsafe fn begin_drag(w: &Window, edge: usize, origin: POINT, keyboard: bool) {
     if !can_drag(w, edge != 0) {
         return;
     }
@@ -338,6 +440,7 @@ unsafe fn begin_drag(w: &Window, edge: usize, origin: POINT) {
     let mut limits = default_minmax(style, exstyle);
     let drag = Drag {
         edge,
+        keyboard,
         origin,
         original,
         normal: if arranged.is_some() { normal } else { original },
@@ -345,6 +448,8 @@ unsafe fn begin_drag(w: &Window, edge: usize, origin: POINT) {
         min: limits.min_track,
         max: limits.max_track,
         entered: false,
+        sizing: None,
+        custom_dock: None,
     };
     let Some(id) = capture(w, origin, Action::Drag(drag)) else {
         return;
@@ -377,9 +482,115 @@ unsafe fn begin_drag(w: &Window, edge: usize, origin: POINT) {
         drag.entered = true;
     }
     send_message(w.hwnd, wm::ENTERSIZEMOVE, 0, 0);
+    if edge != 0 && arranged.is_some() && current(w, id) && IsWindowArranged(w.hwnd as HWND) != 0 {
+        crate::misc::win32u::on_begin_size_drag(w.hwnd, id, edge, keyboard);
+    }
 }
 
-fn proposed(drag: Drag, p: POINT) -> Option<RECT> {
+fn with_size_drag<T>(w: &Window, f: impl FnOnce(usize, &mut Drag) -> T) -> Option<T> {
+    if input::capture_window() != w.hwnd {
+        return None;
+    }
+    let mut d = w.data();
+    if d.destroying { return None; }
+    let g = d.gesture.as_mut()?;
+    match &mut g.action {
+        Action::Drag(drag) if drag.entered && drag.edge != 0 => Some(f(g.id, drag)),
+        _ => None,
+    }
+}
+
+pub(crate) fn bind_sizing(w: &Window, session: SizingSession) {
+    with_size_drag(w, |id, drag| {
+        if id == session.drag_id { drag.sizing = Some(session); }
+    });
+}
+
+pub(crate) fn sizing_session(w: &Window) -> Option<SizingSession> {
+    with_size_drag(w, |_, drag| drag.sizing).flatten()
+}
+
+pub(crate) fn update_drag_track_limits(w: &Window, session: SizingSession, max: POINT, min: POINT) -> bool {
+    with_size_drag(w, |id, drag| {
+        if id != session.drag_id || drag.sizing.map(|s| s.generation) != Some(session.generation) {
+            return false;
+        }
+        let lo = POINT { x: drag.min.x.max(min.x), y: drag.min.y.max(min.y) };
+        let hi = POINT { x: drag.max.x.min(max.x), y: drag.max.y.min(max.y) };
+        if lo.x > hi.x || lo.y > hi.y {
+            return false;
+        }
+        drag.min = lo;
+        drag.max = hi;
+        true
+    }).unwrap_or(false)
+}
+
+fn with_mouse_move_drag<T>(
+    w: &Window,
+    drag_id: usize,
+    f: impl FnOnce(&mut Drag) -> T,
+) -> Option<T> {
+    if input::capture_window() != w.hwnd {
+        return None;
+    }
+    let mut d = w.data();
+    if d.destroying {
+        return None;
+    }
+    let g = d.gesture.as_mut().filter(|g| g.id == drag_id)?;
+    match &mut g.action {
+        Action::Drag(drag) if drag.entered && drag.edge == 0 && !drag.keyboard => Some(f(drag)),
+        _ => None,
+    }
+}
+
+pub(crate) fn bind_custom_dock(
+    w: &Window,
+    drag_id: usize,
+    session: CustomDockSession,
+    replaced_dead: Option<&std::sync::Weak<Window>>,
+) -> bool {
+    if input::capture_window() != w.hwnd {
+        return false;
+    }
+    let mut d = w.data();
+    if d.destroying || !can_move_with_arrangement(&d) {
+        return false;
+    }
+    let Some(g) = d.gesture.as_mut().filter(|g| g.id == drag_id) else {
+        return false;
+    };
+    let Action::Drag(ref mut drag) = g.action else {
+        return false;
+    };
+    if !drag.entered || drag.edge != 0 || drag.keyboard {
+        return false;
+    }
+    if let Some(ref cur) = drag.custom_dock {
+        let same_target = cur.custom_target.ptr_eq(&session.custom_target);
+        let replacing_dead = replaced_dead.is_some_and(|dead| cur.custom_target.ptr_eq(dead));
+        if !same_target && !replacing_dead {
+            return false;
+        }
+    }
+    drag.custom_dock = Some(session);
+    true
+}
+
+pub(crate) fn custom_dock_session(w: &Window, drag_id: usize) -> Option<CustomDockSession> {
+    with_mouse_move_drag(w, drag_id, |drag| drag.custom_dock.clone()).flatten()
+}
+
+pub(crate) fn update_custom_dock_session<T>(
+    w: &Window,
+    drag_id: usize,
+    f: impl FnOnce(&mut Option<CustomDockSession>) -> T,
+) -> Option<T> {
+    with_mouse_move_drag(w, drag_id, |drag| f(&mut drag.custom_dock))
+}
+
+fn proposed(drag: &Drag, p: POINT) -> Option<RECT> {
     let mut rect = drag.original;
     let dx = p.x.checked_sub(drag.origin.x)?;
     let dy = p.y.checked_sub(drag.origin.y)?;
@@ -466,25 +677,23 @@ unsafe fn apply(w: &Window, mut rect: RECT) -> bool {
         ) != FALSE
 }
 
-fn snap_target(w: &Window, drag: Drag, p: POINT) -> Option<RECT> {
-    if drag.edge != 0 || p == drag.origin || crate::macos::single_surface_mode() {
+fn can_move_with_arrangement(d: &WinData) -> bool {
+    let required = ws::THICKFRAME | ws::MAXIMIZEBOX;
+    !crate::macos::single_surface_mode()
+        && d.style & required == required
+        && d.style & ws::CHILD == 0
+        && d.exstyle & ws::EX_TOOLWINDOW == 0
+        && d.owner == 0
+        && !d.native
+        && d.visible
+        && !d.maximized
+        && !d.minimized
+        && !d.destroying
+}
+
+fn snap_target(w: &Window, drag: &Drag, p: POINT) -> Option<RECT> {
+    if drag.edge != 0 || p == drag.origin || !can_move_with_arrangement(&w.data()) {
         return None;
-    }
-    {
-        let d = w.data();
-        let required = ws::THICKFRAME | ws::MAXIMIZEBOX;
-        if d.style & required != required
-            || d.style & ws::CHILD != 0
-            || d.exstyle & ws::EX_TOOLWINDOW != 0
-            || d.owner != 0
-            || d.native
-            || !d.visible
-            || d.maximized
-            || d.minimized
-            || d.destroying
-        {
-            return None;
-        }
     }
     let monitors = crate::user32::monitor::guest_monitors(false);
     let monitor = monitors.iter().find(|m| m.rect.contains(p.x, p.y))?;
@@ -503,7 +712,7 @@ fn snap_target(w: &Window, drag: Drag, p: POINT) -> Option<RECT> {
         .then_some(target)
 }
 
-unsafe fn motion(w: &Window, id: usize, p: POINT) {
+unsafe fn motion(w: &Arc<Window>, id: usize, p: POINT) {
     if !current(w, id) {
         return;
     }
@@ -516,21 +725,21 @@ unsafe fn motion(w: &Window, id: usize, p: POINT) {
             return;
         }
         g.last = p;
-        g.action
+        g.action.clone()
     };
     match action {
         Action::Button { index, hit: code } => {
             let inside = hit::default_hit_test(w.hwnd, p) == code;
             let pressed = if inside { index } else { 0 };
             let mut d = w.data();
-            if d.pressed_caption != pressed && d.gesture.is_some_and(|g| g.id == id) {
+            if d.pressed_caption != pressed && d.gesture.as_ref().is_some_and(|g| g.id == id) {
                 d.pressed_caption = pressed;
                 drop(d);
                 drawing::default_nc_paint(w.hwnd, 1);
             }
         }
         Action::Drag(drag) if drag.entered => {
-            let Some(mut rect) = proposed(drag, p) else {
+            let Some(mut rect) = proposed(&drag, p) else {
                 return;
             };
             let msg = if drag.edge == 0 { WM_MOVING } else { WM_SIZING };
@@ -542,14 +751,26 @@ unsafe fn motion(w: &Window, id: usize, p: POINT) {
             );
             // A callback may change the rectangle, dispatch a subsequent
             // event, transfer capture, or destroy the dragged window.
-            if current(w, id) && w.data().gesture.is_some_and(|g| g.last == p) {
+            if current(w, id) && w.data().gesture.as_ref().is_some_and(|g| g.last == p) {
                 apply(w, rect);
+                if drag.edge == 0
+                    && !drag.keyboard
+                    && current(w, id)
+                    && w.data().gesture.as_ref().is_some_and(|g| g.last == p)
+                {
+                    let arrangeable = can_move_with_arrangement(&w.data());
+                    if arrangeable {
+                        crate::misc::win32u::on_move_drag_motion(w, id, p, drag.min, drag.max);
+                    } else {
+                        let _ = update_custom_dock_session(w, id, |slot| *slot = None);
+                    }
+                }
             }
         }
         Action::ChooseSize => {
             let code = send_message(w.hwnd, wm::NCHITTEST, 0, packed(p));
             if (hit::HTLEFT..=hit::HTBOTTOMRIGHT).contains(&code) {
-                choose_edge(w, id, (code - hit::HTLEFT + 1) as usize, p);
+                choose_edge(w, id, (code - hit::HTLEFT + 1) as usize, p, false);
             }
         }
         Action::Drag(_) | Action::Context => {}
@@ -591,21 +812,21 @@ enum Finish {
     LostCapture,
 }
 
-unsafe fn finish(w: &Window, id: usize, why: Finish) {
+unsafe fn finish(w: &Arc<Window>, id: usize, why: Finish) {
     let hwnd = w.hwnd;
     let g = {
         let mut d = w.data();
-        let Some(g) = d.gesture.filter(|g| g.id == id) else {
+        if !d.gesture.as_ref().is_some_and(|g| g.id == id) {
             return;
-        };
-        d.gesture = None;
+        }
+        let g = d.gesture.take().unwrap();
         d.pressed_caption = 0;
         g
     };
     if why != Finish::LostCapture && input::capture_window() == hwnd {
         input::ReleaseCapture();
     }
-    if !exists(hwnd) {
+    if !get(hwnd).is_some_and(|cur| Arc::ptr_eq(&cur, w)) {
         return;
     }
     let interrupted = w.data().gesture.is_some() || input::capture_window() != 0;
@@ -621,12 +842,28 @@ unsafe fn finish(w: &Window, id: usize, why: Finish) {
         }
         Action::Drag(drag) if drag.entered => {
             let target = match why {
-                Finish::Accept if !interrupted => snap_target(w, drag, g.last),
+                Finish::Accept if !interrupted => {
+                    let arrangeable =
+                        drag.edge == 0 && !drag.keyboard && can_move_with_arrangement(&w.data());
+                    let custom = if arrangeable {
+                        drag.custom_dock.as_ref().and_then(|session| {
+                            crate::misc::win32u::validate_custom_dock_drop(
+                                w,
+                                session,
+                                drag.min,
+                                drag.max,
+                            )
+                        })
+                    } else {
+                        None
+                    };
+                    custom.or_else(|| snap_target(w, &drag, g.last))
+                }
                 Finish::Cancel if !interrupted => Some(drag.original),
                 _ => None,
             };
             if let Some(target) = target {
-                if apply(w, target) && exists(hwnd) {
+                if apply(w, target) && get(hwnd).is_some_and(|cur| Arc::ptr_eq(&cur, w)) {
                     let mut d = w.data();
                     if d.rect == target && !d.minimized && !d.maximized && d.gesture.is_none() {
                         d.arranged = if why == Finish::Cancel {
@@ -638,7 +875,7 @@ unsafe fn finish(w: &Window, id: usize, why: Finish) {
                     }
                 }
             }
-            if exists(hwnd) {
+            if get(hwnd).is_some_and(|cur| Arc::ptr_eq(&cur, w)) {
                 send_message(hwnd, wm::EXITSIZEMOVE, 0, 0);
             }
         }
@@ -763,7 +1000,7 @@ pub(in crate::user32) unsafe fn nonclient_message(
                     if let Some(caption) =
                         hit::caption_bounds(rects.outer, rects.client, rects.style, rects.exstyle)
                     {
-                        begin_drag(&w, 0, middle(caption));
+                        begin_drag(&w, 0, middle(caption), true);
                     }
                 }
             } else {
@@ -772,7 +1009,9 @@ pub(in crate::user32) unsafe fn nonclient_message(
                 } else {
                     0
                 };
-                begin_drag(&w, edge, point(lp));
+                if !crate::misc::win32u::delegate_move_size_to_shell(hwnd, edge) {
+                    begin_drag(&w, edge, point(lp), false);
+                }
             }
         } else {
             press(&w, wp as LRESULT, lp, msg == WM_NCLBUTTONDBLCLK);
@@ -787,8 +1026,10 @@ pub(in crate::user32) unsafe fn nonclient_message(
         }
         return Some(0);
     }
-    let gesture = w.data().gesture;
-    if msg == wm::RBUTTONUP && !matches!(gesture.map(|g| g.action), Some(Action::Context)) {
+    let gesture = w.data().gesture.clone();
+    if msg == wm::RBUTTONUP
+        && !matches!(gesture.as_ref().map(|g| &g.action), Some(Action::Context))
+    {
         let mut p = point(lp);
         if ClientToScreen(hwnd as HWND, &mut p) != FALSE {
             send_message(hwnd, WM_CONTEXTMENU, hwnd, packed(p));
@@ -822,7 +1063,7 @@ pub(in crate::user32) unsafe fn nonclient_message(
                         6
                     }
                 };
-                choose_edge(&w, id, edge, p);
+                choose_edge(&w, id, edge, p, true);
                 return Some(0);
             }
             let mut p = gesture.last;

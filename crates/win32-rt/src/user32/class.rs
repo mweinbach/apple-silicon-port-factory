@@ -38,6 +38,9 @@ pub struct Class {
     pub unicode: bool,
     /// Built-in USER32 system global class (cannot be unregistered by applications).
     pub system: bool,
+    // The registration list and desktop do not change on SetClassLong(GCL_STYLE).
+    pub(super) global: bool,
+    pub(super) desktop_id: Option<u64>,
 }
 
 struct Table {
@@ -72,6 +75,8 @@ fn builtin_system_classes(next_atom: &mut ATOM) -> Vec<Arc<Class>> {
             extra: Mutex::new(Vec::new()),
             unicode: true,
             system: true,
+            global: true,
+            desktop_id: None,
         }));
     };
 
@@ -212,6 +217,25 @@ pub fn find(name: &ClassName) -> Option<Arc<Class>> {
         .cloned()
 }
 
+pub(super) fn still_registered(class: &Arc<Class>) -> bool {
+    class.system || table().lock().unwrap().classes.iter().any(|c| Arc::ptr_eq(c, class))
+}
+
+pub(super) fn unload_module(selector: u16, in_use: impl Fn(&Arc<Class>) -> bool) -> bool {
+    let mut t = table().lock().unwrap();
+    super::window::projection516::unload_unused(&mut t.classes, selector, in_use)
+}
+
+/// Keep the registration pinned until its desktop record has been published.
+pub(crate) fn project_registered(name: &str, instance: usize) -> Result<usize, u32> {
+    let desktop = super::misc::station::input_desktop_id().ok_or(e::CLASS_DOES_NOT_EXIST)?;
+    let teb = crate::teb::current();
+    let t = table().lock().unwrap();
+    let c = t.classes.iter().find(|c| c.name.eq_ignore_ascii_case(name))
+        .ok_or(e::CLASS_DOES_NOT_EXIST)?;
+    super::window::projection516::project_class(c, instance, desktop, teb)
+}
+
 pub struct ClassDesc {
     pub name: String,
     pub style: u32,
@@ -257,6 +281,7 @@ pub fn register(d: ClassDesc) -> ATOM {
         set_error(e::INVALID_PARAMETER);
         return 0;
     }
+    let desktop_id = super::misc::station::input_desktop_id();
     let mut t = table().lock().unwrap();
     if t.classes.iter().any(|c| c.name.eq_ignore_ascii_case(&d.name)) {
         set_error(e::CLASS_ALREADY_EXISTS);
@@ -292,6 +317,8 @@ pub fn register(d: ClassDesc) -> ATOM {
         extra: Mutex::new(extra),
         unicode: d.unicode,
         system: false,
+        global: d.style & CS_GLOBALCLASS != 0,
+        desktop_id,
     }));
     atom
 }
@@ -434,12 +461,16 @@ fn unregister(name: ClassName) -> BOOL {
         set_error(e::CLASS_DOES_NOT_EXIST);
         return FALSE;
     }
-    if super::window::any_window_of_class(c.atom) {
-        set_error(e::CLASS_HAS_WINDOWS);
-        return FALSE;
-    }
-    table().lock().unwrap().classes.retain(|x| x.atom != c.atom);
-    TRUE
+    super::window::with_unused_class(&c, || {
+        let mut t = table().lock().unwrap();
+        let Some(index) = t.classes.iter().position(|x| Arc::ptr_eq(x, &c)) else {
+            set_error(e::CLASS_DOES_NOT_EXIST);
+            return FALSE;
+        };
+        super::window::projection516::retire_class(&c);
+        t.classes.remove(index);
+        TRUE
+    })
 }
 
 pub unsafe extern "win64" fn UnregisterClassW(name: LPCWSTR, _inst: HINSTANCE) -> BOOL {

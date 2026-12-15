@@ -299,6 +299,7 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (88, "SHDoDragDrop"),
     (89, "SHCloneSpecialIDList"),
     (90, "SHFindFiles"),
+    (91, "SHFindComputer"),
     (92, "PathGetShortPath"),
     (93, "#93"),
     (94, "#94"),
@@ -361,6 +362,7 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (157, "ILCreateFromPath"),
     (158, "PathGetExtension"),
     (159, "PathIsDirectory"),
+    (160, "SHNetConnectionDialog"),
     (161, "#161"),
     (162, "SHSimpleIDListFromPath"),
     (163, "#163"),
@@ -442,6 +444,7 @@ pub static ORDINALS: &[(u16, &str)] = &[
     (644, "SHChangeNotification_Lock"),
     (645, "SHChangeNotification_Unlock"),
     (646, "SHChangeRegistrationReceive"),
+    (648, "SHWaitOp_Operate"),
     (650, "PathIsSameRoot"),
     (651, "#651"),
     (652, "#652"),
@@ -1031,6 +1034,7 @@ pub(crate) use wine_settings::{SHGetRestriction, SHRestrictionLookup};
 // @exports SHRestricted SHSetUnreadMailCountW
 
 mod wine_redirect;
+pub(in crate::misc) use wine_redirect::prepare_directory;
 pub(in crate::misc) mod wine_storage;
 mod wine_folders;
 pub use wine_folders::{
@@ -1098,8 +1102,8 @@ pub use wine_appbar::SHAppBarMessage;
 
 
 mod wine_search;
-pub use wine_search::{SHFindFiles, SHFind_InitMenuPopup};
-// @exports SHFindFiles SHFind_InitMenuPopup
+pub use wine_search::{SHFindComputer, SHFindFiles, SHFind_InitMenuPopup};
+// @exports SHFindComputer SHFindFiles SHFind_InitMenuPopup
 
 
 mod wine_link;
@@ -1130,6 +1134,10 @@ pub use wine_execution::{RegenerateUserEnvironment, ShellExec_RunDLLW, ShellExec
 
 
 mod wine_windows;
+mod cpl390;
+// @exports Control_RunDLLAsUserW SHNetConnectionDialog
+pub use cpl390::Control_RunDLLAsUserW;
+pub use wine_windows::SHNetConnectionDialog;
 pub use wine_windows::{Printers_RegisterWindowW, Printers_UnregisterWindow, ShellHookProc};
 // @exports Printers_RegisterWindowW Printers_UnregisterWindow ShellHookProc
 
@@ -1153,8 +1161,8 @@ pub use wine_legacy::{
 
 
 mod wine_open;
-pub use wine_open::SignalFileOpen;
-// @exports SignalFileOpen
+pub use wine_open::{SHWaitOp_Operate, SignalFileOpen};
+// @exports SHWaitOp_Operate SignalFileOpen
 
 
 mod wine_properties;
@@ -1731,6 +1739,7 @@ pub unsafe extern "win64" fn SHCreateDirectoryExA(_hwnd: HWND, path: LPCSTR, _se
 }
 
 mod notify;
+pub(in crate::misc) use notify::WorkerSubscription;
 mod shell196;
 pub use shell196::{SHChangeNotifyReceive, SHChangeRegistrationReceive};
 // @exports SHChangeNotifyReceive SHChangeRegistrationReceive
@@ -5939,14 +5948,33 @@ unsafe extern "win64" fn shell_item2_get_clsid(
     key: *const u8,
     pclsid: *mut u8,
 ) -> HRESULT {
-    if pclsid.is_null() {
+    let Some(output) = crate::heap::OutputSpan::capture(pclsid as usize, 16, |addr, size| {
+        addr != 0 && crate::kernel32::memory::guest_io_accessible(addr, size, true)
+    }) else {
+        return E_POINTER;
+    };
+    let mut value = [0u8; 16];
+    let status = if this.is_null() || key.is_null() {
+        E_INVALIDARG
+    } else if !crate::kernel32::memory::guest_io_accessible(key as usize, 20, false) {
+        E_POINTER
+    } else {
+        let property = key.cast::<PropertyKey>().read_unaligned();
+        if property.pid == 6 && property.fmtid == FMTID_PARSING_NAME.to_bytes()
+            && (*this).snapshot_path().is_some_and(|path| {
+                crate::misc::windows_storage::is_library_file(&path)
+            })
+        {
+            value = crate::misc::windows_storage::LIBRARY_FOLDER.to_bytes();
+            S_OK
+        } else {
+            TYPE_E_ELEMENTNOTFOUND
+        }
+    };
+    if !output.publish(None, || pclsid.cast::<[u8; 16]>().write_unaligned(value)) {
         return E_POINTER;
     }
-    std::ptr::write_bytes(pclsid, 0, 16);
-    if this.is_null() || key.is_null() {
-        return E_INVALIDARG;
-    }
-    TYPE_E_ELEMENTNOTFOUND
+    status
 }
 
 unsafe extern "win64" fn shell_item2_get_file_time(

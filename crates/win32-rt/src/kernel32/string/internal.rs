@@ -2,14 +2,14 @@
 //! Copyright 2003 Jon Griffiths, 2005 Dmitry Timoshkov, 2019 Alexandre
 //! Julliard for CodeWeavers. SPDX-License-Identifier: LGPL-2.1-or-later
 //!
-//! Internal enumeration takes the locale token returned by NlsValidateLocale,
-//! not an LCID. Back each token with the available numeric NLS_LOCALE_DATA
-//! fields. No external locale.nls string pool is mapped. Resolve patterns
-//! through the same NLS provider as EnumDateFormats and its siblings.
+//! Internal enumeration accepts Wine's numeric NLS_LOCALE_DATA tokens
+//! and live Win11 named nodes. Neither is an LCID.
 use super::*;
 use crate::kernel32::guest;
 use std::collections::BTreeMap;
 use std::sync::Mutex;
+
+pub(crate) mod named511;
 
 #[repr(C, align(4))]
 struct Record([u8; 0x148]);
@@ -57,11 +57,17 @@ impl Record {
 type Locales = BTreeMap<(u32, String), (Box<Record>, ResolvedLocale)>;
 static LOCALES: Mutex<Locales> = Mutex::new(BTreeMap::new());
 
-fn lookup(token: *const u8) -> Option<ResolvedLocale> {
-    crate::thread::defer_lock(&LOCALES)
+// locale.nls must not inherit guest edits to a previously exposed token.
+pub(crate) fn numeric_record(id: u32) -> Option<[u8; 0x148]> {
+    Some(Record::new(&locale_names::sort_by_id(id)?).0)
+}
+
+pub(crate) fn lookup(token: *const u8) -> Option<ResolvedLocale> {
+    let wine = crate::thread::defer_lock(&LOCALES)
         .values()
         .find(|(data, _)| data.0.as_ptr() == token)
-        .map(|(_, locale)| locale.clone())
+        .map(|(_, locale)| locale.clone());
+    wine.or_else(|| named511::lookup(token).map(|(locale, _)| locale))
 }
 
 pub unsafe extern "win64" fn NlsValidateLocale(id: *mut u32, flags: u32) -> *const u8 {

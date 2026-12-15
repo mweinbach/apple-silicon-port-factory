@@ -21,6 +21,9 @@
 //!   host/upload/policy/UI/admin entries remain withheld.
 //! SPDX-License-Identifier: LGPL-2.1-or-later
 
+mod submit627;
+pub use submit627::WerpSubmitReportFromStore;
+
 use std::collections::HashMap;
 use std::ptr;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -101,6 +104,9 @@ const WIN32_FIND_DATAW_SIZE: usize = 592;
 /// Per-report extension fields owned by `WerReport` (initialized via `Default`).
 #[derive(Default)]
 pub(super) struct StoreReportExt {
+    pub(super) loaded: bool,
+    pub(super) submitted: bool,
+    report_identifier: Option<String>,
     store_location: Option<Box<[u16]>>,
     pub(super) response_url: Option<Box<[u16]>>,
     store_type: u32,
@@ -254,7 +260,17 @@ unsafe fn open_machine_store(
         Ok(p) => p,
         Err(hr) => return hr,
     };
+    register_store(store_type, root_path, ph_store)
+}
 
+pub(super) unsafe fn register_store(
+    store_type: u32,
+    root_path: Vec<u16>,
+    ph_store: *mut HANDLE,
+) -> HRESULT {
+    if !writable(ph_store) {
+        return E_INVALIDARG;
+    }
     let mut st = store58_state().lock().unwrap_or_else(|e| e.into_inner());
     if st.stores.len() >= MAX_STORES {
         return E_OUTOFMEMORY;
@@ -651,7 +667,7 @@ unsafe fn build_report_from_kv(
         let consent = kv
             .get("consent")
             .and_then(|v| parse_u64_dec(v))
-            .map(|v| v as u32)
+            .and_then(|v| u32::try_from(v).ok())
             .filter(|&c| c > 0 && c < WER_CONSENT_MAX)
             .unwrap_or(WER_CONSENT_NOT_ASKED);
         let upload_time = kv
@@ -672,6 +688,10 @@ unsafe fn build_report_from_kv(
         if let Some(bid) = bucket_id {
             report.submission.bucket_id = bid;
         }
+        report.store.loaded = true;
+        report.store.report_identifier = kv.get("reportidentifier")
+            .filter(|id| id.len() == 36)
+            .and_then(|id| String::from_utf16(id).ok());
         report.store.store_location = store_location;
         report.store.response_url = kv.get("response.autolaunch")
             .filter(|v| !v.is_empty())
@@ -918,7 +938,7 @@ pub unsafe extern "win64" fn WerpLoadReport(
         let wer_path_z = units_to_vec_z(&join_path_units(&report_dir, &wer_name));
         // Matches reference wer.dll: MQ_LoadReport (0x6663d) calls SetStoreLocation
         // with the report directory; MA_LoadReport (0x65bfc) leaves store_location empty.
-        let loc = if s_type == E_STORE_MACHINE_QUEUE {
+        let loc = if matches!(s_type, E_STORE_MACHINE_QUEUE | super::archive271::E_STORE_USER_QUEUE) {
             Some(units_to_boxed_z(&report_dir))
         } else {
             None

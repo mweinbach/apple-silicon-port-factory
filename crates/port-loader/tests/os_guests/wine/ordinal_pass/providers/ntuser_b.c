@@ -622,8 +622,6 @@ int main(void) {
     // 6. Verify blocked & withheld stubs preserve Wine noncontinuable exception identity.
     CHECK(!verify_blocked_stub(nt, "NtUserInitialize"));
     CHECK(!verify_blocked_stub(nt, "NtUserRemoteConnect"));
-    CHECK(!verify_blocked_stub(nt, "NtUserEnableShellWindowManagementBehavior"));
-    CHECK(!verify_blocked_stub(nt, "NtUserEnableWindowShellWindowManagementBehavior"));
 
     CHECK(SetMenu(top, NULL) && DestroyMenu(menu));
     CHECK(DestroyWindow(gdi_wnd) && DestroyWindow(unaware) && DestroyWindow(pm1));

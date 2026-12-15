@@ -68,16 +68,11 @@
 //!        (`{045fa593-8799-42b8-bc8d-8968c6453507}`, `0x1000b29c`) with fixed
 //!        size (`SetCurrentLength` returns `E_NOTIMPL`, `0x100ae36f`).
 //!
-//! 3. Intentionally left unresolved (no genuine x64 ABI verification):
-//!    - `MFCreateByteCacheFile`: delay-loaded from `mfnetcore.dll`; only x86
-//!      `mfnetcore.dll` (`10.0.22621.1`) is hosted on MSDL (0 x64 builds, no PDB).
-//!      `NET::CByteCacheSegment::EndRead` (`0x10028876`) emits 16-byte x86 buffer
-//!      descriptors whose Win64 stride (24 vs 32 bytes) and `BeginWrite` array
-//!      packing cannot be verified without x64 retail evidence or SDK headers.
-//!    - `MFCreateCacheManager`: `mf.dll` (`10.0.22621.755`) delay-loads
-//!      `mfnetsrc.dll!MFCreateCacheManager` (IAT `0x1006920c`); 0 of 235
-//!      `mfnetsrc.dll` builds are hosted on MSDL and no SDK/Wine header documents
-//!      its signature or COM interface.
+//! 3. Related cache interfaces, verified against the AMD64 Media Feature Packs
+//!    for 14393 and 10586. `mfnetcore.dll` 14393 uses a 16-byte `BeginWrite`
+//!    input stride (RVA `0xb120`) and 32-byte `EndRead` output stride (`0xa806`).
+//!    `mfnetsrc.dll!MFCreateCacheManager` (`0x1e2b0`) takes a wide URL and
+//!    output pointer. Its playlist manager has a separate property store.
 //!
 //! # Parent wiring
 //! In `crates/win32-rt/src/misc/mf.rs`:
@@ -91,14 +86,16 @@ use std::cell::UnsafeCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::io::ErrorKind;
+use std::mem::size_of;
 use std::os::unix::fs::FileExt;
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock};
 
-use crate::com::{
-    com_call_slot, guid, register_vtable_once, ComPtr, Guid, IID_IUnknown,
-};
+use crate::com::private::PrivateComTable;
+use super::cache_async::{dispatch_completion_callback, retain_targets, GuestComRef};
+use crate::com::{guid, register_vtable_once, Guid, IID_IUnknown};
+use crate::heap::OutputSpan;
 use crate::kernel32::file::{
     flush_regular_file, get_file, guest_dos_target, volume_geometry, CreateFileW, FileKind,
     FileObj, GetFullPathNameW, INVALID_HANDLE_VALUE,
@@ -110,11 +107,11 @@ use crate::misc::mferror::{
     MF_E_INVALIDINDEX, MF_E_INVALIDREQUEST, MF_E_SHUTDOWN, MF_E_UNEXPECTED,
     MF_E_UNSUPPORTED_SCHEME,
 };
-use crate::misc::mfplat::async_work::async_extension;
+use crate::misc::mfplat::async_work::{async_extension, is_live_native_result, pin_native_result};
 use crate::misc::mfplat::{
     E_UNEXPECTED, IID_IMFAsyncCallback, IID_IMFMediaBuffer, MFASYNC_CALLBACK_QUEUE_IO,
-    MFBeginCreateFile, MFCancelCreateFile, MFCreateAsyncResult, MFCreatePathFromURL,
-    MFEndCreateFile, MFInvokeCallback, MFPutWorkItem,
+    MFBeginCreateFile, MFCancelCreateFile, MFCreatePathFromURL,
+    MFEndCreateFile, MFPutWorkItem,
 };
 use crate::misc::ole32::CoTaskMemFree;
 use crate::teb;
@@ -158,6 +155,10 @@ const MAX_MAPPED_BLOCKS: usize = 1024;
 const MAX_TOTAL_MAPPED_BYTES: usize = 64 * 1024 * 1024;
 const MAX_FILE_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_PENDING_ASYNC_OPS: usize = 256;
+const MAX_LIVE_SCHEME_PLUGINS: usize = 256;
+const MAX_LIVE_BLOCK_MAPS: usize = 256;
+const MAX_LIVE_FILE_BUFFERS: usize = 4096;
+const MAX_LIVE_JOBS: usize = 512;
 
 static NEXT_OWNER_ID: AtomicU64 = AtomicU64::new(1);
 static PENDING_ASYNC_OPS: AtomicUsize = AtomicUsize::new(0);
@@ -166,220 +167,85 @@ static PENDING_ASYNC_OPS: AtomicUsize = AtomicUsize::new(0);
 // Private Allocation Identities & Guest-Isolated COM Object Registries
 // ============================================================================
 
-/// Guest-visible COM object header: holds ONLY the vtable pointer.
-/// No Rust ownership, reference counts, or internal state ever live in
-/// guest-writable memory.
-#[repr(C)]
-struct GuestComHeader {
-    vtbl: *const usize,
-}
-
-struct PrivateComEntry<T> {
-    header: Box<GuestComHeader>,
-    expected_vtbl: usize,
-    refs: u32,
-    state: Arc<T>,
-}
-
-// SAFETY: `header` is a uniquely owned heap allocation whose vtable pointer
-// targets an immutable `'static` vtable registered via `OnceLock`.
-unsafe impl<T: Send + Sync> Send for PrivateComEntry<T> {}
-
-struct PrivateComTable<T: Send + Sync> {
-    entries: Mutex<HashMap<usize, PrivateComEntry<T>>>,
-}
-
-impl<T: Send + Sync> PrivateComTable<T> {
-    fn new() -> Self {
-        Self {
-            entries: Mutex::new(HashMap::new()),
-        }
-    }
-
-    #[inline]
-    unsafe fn header_intact(entry: &PrivateComEntry<T>) -> bool {
-        let ptr = (&*entry.header as *const GuestComHeader).cast::<usize>();
-        readable_bytes(ptr.cast::<u8>(), std::mem::size_of::<usize>())
-            && ptr.read_unaligned() == entry.expected_vtbl
-    }
-
-    fn alloc(&self, vtbl: *const usize, state: Arc<T>) -> Result<*mut c_void, HRESULT> {
-        let header = Box::new(GuestComHeader { vtbl });
-        let addr = (&*header as *const GuestComHeader) as usize;
-        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        if map.try_reserve(1).is_err() {
-            return Err(E_OUTOFMEMORY);
-        }
-        map.insert(
-            addr,
-            PrivateComEntry {
-                header,
-                expected_vtbl: vtbl as usize,
-                refs: 1,
-                state,
-            },
-        );
-        Ok(addr as *mut c_void)
-    }
-
-    fn contains(&self, addr: usize) -> bool {
-        self.entries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains_key(&addr)
-    }
-
-    fn overlaps_any(&self, addr: usize, len: usize) -> bool {
-        if len == 0 {
-            return false;
-        }
-        let hdr_len = std::mem::size_of::<GuestComHeader>();
-        self.entries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .keys()
-            .any(|&base| spans_overlap(addr, len, base, hdr_len))
-    }
-
-    /// Acquire an `Arc<T>` operation pin for a live, untampered private COM
-    /// allocation and release the registry mutex before any I/O or reentry.
-    unsafe fn pin(&self, this: *mut c_void) -> Option<Arc<T>> {
-        if this.is_null() {
-            return None;
-        }
-        let map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = map.get(&(this as usize))?;
-        if entry.refs == 0 || !Self::header_intact(entry) {
-            return None;
-        }
-        Some(Arc::clone(&entry.state))
-    }
-
-    unsafe fn add_ref(&self, this: *mut c_void) -> u32 {
-        if this.is_null() {
-            return 0;
-        }
-        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(entry) = map.get_mut(&(this as usize)) else {
-            return 0;
-        };
-        if entry.refs == 0 || !Self::header_intact(entry) {
-            return 0;
-        }
-        entry.refs = entry.refs.saturating_add(1);
-        entry.refs
-    }
-
-    /// Decrement the authoritative private refcount. On final release, removes
-    /// the identity and frees the guest-visible header BEFORE returning `state`
-    /// so any `Drop` finalization runs outside the registry mutex.
-    unsafe fn release(&self, this: *mut c_void) -> (u32, Option<Arc<T>>) {
-        if this.is_null() {
-            return (0, None);
-        }
-        let removed = {
-            let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-            let addr = this as usize;
-            let Some(entry) = map.get_mut(&addr) else {
-                return (0, None);
-            };
-            if entry.refs == 0 || !Self::header_intact(entry) {
-                return (0, None);
-            }
-            if entry.refs > 1 {
-                entry.refs -= 1;
-                return (entry.refs, None);
-            }
-            map.remove(&addr)
-        };
-        match removed {
-            Some(PrivateComEntry { header, state, .. }) => {
-                drop(header);
-                (0, Some(state))
-            }
-            None => (0, None),
-        }
-    }
-
-    /// Internal rollback for a freshly allocated unpublished identity.
-    fn revoke(&self, this: *mut c_void) -> Option<Arc<T>> {
-        if this.is_null() {
-            return None;
-        }
-        let removed = self
-            .entries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&(this as usize));
-        removed.map(|PrivateComEntry { header, state, .. }| {
-            drop(header);
-            state
-        })
-    }
-
-    unsafe fn query_interface(
-        &self,
-        this: *mut c_void,
-        riid: *const Guid,
-        ppv: *mut *mut c_void,
-        supported_iid: Guid,
-        null_ppv_hr: HRESULT,
-    ) -> HRESULT {
-        if ppv.is_null() {
-            return null_ppv_hr;
-        }
-        if !writable_guest(ppv) {
-            return E_POINTER;
-        }
-        // Snapshot `riid` before zeroing `*ppv` in case `riid` and `ppv` alias.
-        let iid = match read_guest_guid(riid) {
-            Ok(g) => g,
-            Err(hr) => {
-                ppv.write_unaligned(null_mut());
-                return hr;
-            }
-        };
-        ppv.write_unaligned(null_mut());
-        if this.is_null() {
-            return E_INVALIDARG;
-        }
-        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(entry) = map.get_mut(&(this as usize)) else {
-            return E_INVALIDARG;
-        };
-        if entry.refs == 0 || !Self::header_intact(entry) {
-            return E_INVALIDARG;
-        }
-        if iid == IID_IUnknown || iid == supported_iid {
-            let Some(next) = entry.refs.checked_add(1) else {
-                return E_OUTOFMEMORY;
-            };
-            // writable_guest already excluded every live COM header before
-            // entry lookup. Repeating that scan here would lock this table
-            // recursively. No guest code runs between validation and copyout.
-            if inaccessible(ppv as usize, std::mem::size_of::<*mut c_void>(), true).is_some() {
-                return E_POINTER;
-            }
-            entry.refs = next;
-            drop(map);
-            ppv.write_unaligned(this);
-            S_OK
-        } else {
-            E_NOINTERFACE
-        }
-    }
-}
-
 static LIVE_SCHEME_PLUGINS: LazyLock<PrivateComTable<FileSchemeState>> =
-    LazyLock::new(PrivateComTable::new);
+    LazyLock::new(|| PrivateComTable::new(MAX_LIVE_SCHEME_PLUGINS));
 static LIVE_BLOCK_MAPS: LazyLock<PrivateComTable<FileBlockMapState>> =
-    LazyLock::new(PrivateComTable::new);
+    LazyLock::new(|| PrivateComTable::new(MAX_LIVE_BLOCK_MAPS));
+
+/// A byte cache can serialize file operations only for our local block maps.
+/// The COM address alone is reusable after the final Release.
+pub(super) unsafe fn local_block_map_id(ptr: *mut c_void) -> Option<u64> {
+    LIVE_BLOCK_MAPS.pin(ptr).map(|map| map.owner_id)
+}
+
+/// Byte-cache workers already run on an MF queue. Use the same disk I/O
+/// as BeginGetBlock and BeginFlush without waiting on a second work item
+/// while holding the cache allocator lock.
+pub(super) struct LocalBlockMap(Arc<FileBlockMapState>);
+
+impl LocalBlockMap {
+    pub(super) unsafe fn pin(ptr: *mut c_void) -> Result<Self, HRESULT> {
+        LIVE_BLOCK_MAPS.pin(ptr).map(Self).ok_or(E_INVALIDARG)
+    }
+
+    pub(super) unsafe fn live(&self, ptr: *mut c_void) -> bool {
+        LIVE_BLOCK_MAPS.pin(ptr).is_some_and(|map| Arc::ptr_eq(&map, &self.0))
+    }
+
+    pub(super) unsafe fn claim_cache(&self, ptr: *mut c_void) -> Result<(), HRESULT> {
+        // A second allocator would reuse the first cache's free pages and
+        // overwrite its continuation tables under an unrelated I/O lock.
+        if self.0.cache_claimed.swap(true, Ordering::AcqRel) {
+            return Err(MF_E_INVALIDREQUEST);
+        }
+        if LIVE_BLOCK_MAPS.add_ref_pinned(ptr, &self.0) == 0 {
+            self.0.cache_claimed.store(false, Ordering::Release);
+            return Err(E_INVALIDARG);
+        }
+        Ok(())
+    }
+
+    pub(super) unsafe fn release_cache(&self, ptr: *mut c_void) {
+        self.0.cache_claimed.store(false, Ordering::Release);
+        self.release_pinned(ptr);
+    }
+
+    pub(super) fn is_open(&self) -> bool {
+        self.0
+            .meta
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .lifecycle
+            == MapLifecycle::Open
+    }
+
+    pub(super) fn can_write(&self) -> bool {
+        self.0.can_write
+    }
+
+    pub(super) unsafe fn load(&self, index: u32) -> Result<*mut c_void, HRESULT> {
+        load_block_for_async(&self.0, index, true).map(OwnedFileBuffer::into_raw)
+    }
+
+    pub(super) unsafe fn flush(&self) -> Result<(), HRESULT> {
+        self.0.flush_dirty_blocks()
+    }
+
+    pub(super) unsafe fn close(&self) {
+        self.0.close_now();
+    }
+
+    pub(super) unsafe fn release_pinned(&self, ptr: *mut c_void) {
+        LIVE_BLOCK_MAPS.release_pinned(ptr, &self.0);
+    }
+}
+
 static LIVE_FILE_BUFFERS: LazyLock<PrivateComTable<FileBufferState>> =
-    LazyLock::new(PrivateComTable::new);
+    LazyLock::new(|| PrivateComTable::new(MAX_LIVE_FILE_BUFFERS));
 static LIVE_GET_BLOCK_JOBS: LazyLock<PrivateComTable<GetBlockJob>> =
-    LazyLock::new(PrivateComTable::new);
+    LazyLock::new(|| PrivateComTable::new(MAX_LIVE_JOBS));
 static LIVE_FLUSH_JOBS: LazyLock<PrivateComTable<FlushJob>> =
-    LazyLock::new(PrivateComTable::new);
+    LazyLock::new(|| PrivateComTable::new(MAX_LIVE_JOBS));
 
 // ============================================================================
 // Checked Guest Memory, Callback Reentry Validation & VFS Path Helpers
@@ -415,7 +281,7 @@ fn spans_overlap(a: usize, a_len: usize, b: usize, b_len: usize) -> bool {
     a < b_end && b < a_end
 }
 
-fn overlaps_own_com_header(addr: usize, len: usize) -> bool {
+pub(super) fn overlaps_own_com_header(addr: usize, len: usize) -> bool {
     LIVE_SCHEME_PLUGINS.overlaps_any(addr, len)
         || LIVE_BLOCK_MAPS.overlaps_any(addr, len)
         || LIVE_FILE_BUFFERS.overlaps_any(addr, len)
@@ -440,13 +306,24 @@ fn readable_bytes(ptr: *const u8, len: usize) -> bool {
 }
 
 #[inline]
-fn writable_guest<T>(ptr: *mut T) -> bool {
-    let addr = ptr as usize;
-    let len = std::mem::size_of::<T>();
-    !ptr.is_null()
+fn writable_guest_span(addr: usize, len: usize) -> bool {
+    addr != 0
         && addr.checked_add(len).is_some()
         && inaccessible(addr, len, true).is_none()
         && !overlaps_own_com_header(addr, len)
+}
+
+#[inline]
+fn writable_guest<T>(ptr: *mut T) -> bool {
+    writable_guest_span(ptr as usize, size_of::<T>())
+}
+
+#[inline]
+unsafe fn capture_out<T>(ptr: *mut T) -> Result<OutputSpan, HRESULT> {
+    if ptr.is_null() {
+        return Err(E_POINTER);
+    }
+    OutputSpan::capture(ptr as usize, size_of::<T>(), writable_guest_span).ok_or(E_POINTER)
 }
 
 #[inline]
@@ -455,15 +332,6 @@ unsafe fn read_guest_guid(ptr: *const Guid) -> Result<Guid, HRESULT> {
         return Err(E_POINTER);
     }
     Ok(ptr.read_unaligned())
-}
-
-#[inline]
-unsafe fn write_checked<T>(ptr: *mut T, value: T) -> Result<(), HRESULT> {
-    if !writable_guest(ptr) {
-        return Err(E_POINTER);
-    }
-    ptr.write_unaligned(value);
-    Ok(())
 }
 
 unsafe fn read_guest_wide(ptr: *const u16, max_units: usize) -> Result<String, HRESULT> {
@@ -477,7 +345,7 @@ unsafe fn read_guest_wide(ptr: *const u16, max_units: usize) -> Result<String, H
     })
 }
 
-unsafe fn is_own_non_callback_object(obj: *mut c_void) -> bool {
+pub(super) unsafe fn is_own_non_callback_object(obj: *mut c_void) -> bool {
     if obj.is_null() {
         return false;
     }
@@ -487,7 +355,7 @@ unsafe fn is_own_non_callback_object(obj: *mut c_void) -> bool {
         || LIVE_FILE_BUFFERS.contains(addr)
         || LIVE_GET_BLOCK_JOBS.contains(addr)
         || LIVE_FLUSH_JOBS.contains(addr)
-        || async_extension(obj).is_some()
+        || is_live_native_result(obj)
     {
         return true;
     }
@@ -506,38 +374,29 @@ unsafe fn is_own_non_callback_object(obj: *mut c_void) -> bool {
 }
 
 /// Validates `IMFAsyncCallback` slots `[1..=4]` (`AddRef`, `Release`,
-/// `GetParameters`, `Invoke`), rejects our own non-callback COM objects, and
-/// returns the validated `AddRef` target address.
+/// `GetParameters`, `Invoke`) and rejects our own non-callback COM objects.
 unsafe fn validate_async_callback(
     callback: *mut c_void,
     null_hr: HRESULT,
-) -> Result<usize, HRESULT> {
+) -> Result<(), HRESULT> {
     if callback.is_null() {
         return Err(null_hr);
     }
-    let add_ref_fn = validated_com_method(callback, 1)?;
-    for slot in [2usize, 3, 4] {
+    for slot in [1usize, 2, 3, 4] {
         validated_com_method(callback, slot)?;
     }
     if is_own_non_callback_object(callback) {
         return Err(E_INVALIDARG);
     }
-    Ok(add_ref_fn)
-}
-
-/// Validates `IUnknown` `AddRef` (1) and `Release` (2) slots for a non-null
-/// interface pointer and returns the validated `AddRef` target address.
-unsafe fn validate_unknown_slots(obj: *mut c_void) -> Result<usize, HRESULT> {
-    let add_ref_fn = validated_com_method(obj, 1)?;
-    validated_com_method(obj, 2)?;
-    Ok(add_ref_fn)
+    Ok(())
 }
 
 unsafe fn validate_optional_unknown(obj: *mut c_void) -> Result<(), HRESULT> {
     if obj.is_null() {
         return Ok(());
     }
-    let _ = validate_unknown_slots(obj)?;
+    validated_com_method(obj, 1)?;
+    validated_com_method(obj, 2)?;
     Ok(())
 }
 
@@ -550,62 +409,6 @@ unsafe fn safe_release_guest_com(ptr: *mut c_void) {
             let _ = crate::call_guest8(release_fn, ptr as u64, 0, 0, 0, 0, 0, 0, 0);
         }
     }
-}
-
-/// Owned reference to a guest-supplied COM object with pre- and post-reentry
-/// vtable validation and guarded `Release` on drop.
-struct GuestComRef(*mut c_void);
-
-unsafe impl Send for GuestComRef {}
-unsafe impl Sync for GuestComRef {}
-
-impl GuestComRef {
-    unsafe fn retain_callback(ptr: *mut c_void, null_hr: HRESULT) -> Result<Self, HRESULT> {
-        let add_ref_fn = validate_async_callback(ptr, null_hr)?;
-        let _ = crate::call_guest8(add_ref_fn, ptr as u64, 0, 0, 0, 0, 0, 0, 0);
-        let guard = Self(ptr);
-        // Revalidate callback targets AFTER guest `AddRef` reentry.
-        let _ = validate_async_callback(ptr, null_hr)?;
-        Ok(guard)
-    }
-
-    unsafe fn retain_unknown(ptr: *mut c_void) -> Result<Self, HRESULT> {
-        if ptr.is_null() {
-            return Err(E_POINTER);
-        }
-        let add_ref_fn = validate_unknown_slots(ptr)?;
-        let _ = crate::call_guest8(add_ref_fn, ptr as u64, 0, 0, 0, 0, 0, 0, 0);
-        let guard = Self(ptr);
-        // Revalidate `IUnknown` targets AFTER guest `AddRef` reentry.
-        let _ = validate_unknown_slots(ptr)?;
-        Ok(guard)
-    }
-
-    #[inline]
-    fn as_ptr(&self) -> *mut c_void {
-        self.0
-    }
-}
-
-impl Drop for GuestComRef {
-    fn drop(&mut self) {
-        unsafe {
-            safe_release_guest_com(self.0);
-        }
-    }
-}
-
-/// Retains a live native `IMFAsyncResult` before borrowing its private
-/// extension so a concurrent `Release` on another thread cannot free it.
-unsafe fn pin_native_async_result(p_result: *mut c_void) -> Option<ComPtr> {
-    if p_result.is_null() || async_extension(p_result).is_none() {
-        return None;
-    }
-    let pinned = ComPtr::retain(p_result)?;
-    if async_extension(pinned.as_ptr()).is_none() {
-        return None;
-    }
-    Some(pinned)
 }
 
 struct PendingAsyncPermit;
@@ -708,11 +511,10 @@ impl FileSchemeState {
     }
 }
 
-/// Convert a guest URL to a strictly local guest-VFS wide path.
+/// Convert a guest URL string to a strictly local guest-VFS wide path.
 /// Mirrors retail `CFileSchemePlugin::BeginCreateObject` calling
 /// `MFCreatePathFromURL` while enforcing zero network / UNC / device access.
-unsafe fn resolve_local_file_url(url_raw: *const u16) -> Result<Vec<u16>, HRESULT> {
-    let url = read_guest_wide(url_raw, MAX_URL_CHARS)?;
+unsafe fn resolve_local_file_url_str(url: &str) -> Result<Vec<u16>, HRESULT> {
     if url.is_empty() {
         return Err(E_INVALIDARG);
     }
@@ -760,7 +562,7 @@ unsafe fn resolve_local_file_url(url_raw: *const u16) -> Result<Vec<u16>, HRESUL
         }
     }
 
-    let url_z = encode_wide_z(&url);
+    let url_z = encode_wide_z(url);
     let mut path_ptr: *mut u16 = null_mut();
     let hr = MFCreatePathFromURL(url_z.as_ptr(), &mut path_ptr);
     if hr < 0 {
@@ -781,7 +583,10 @@ unsafe extern "win64" fn file_scheme_qi(
     riid: *const Guid,
     ppv: *mut *mut c_void,
 ) -> HRESULT {
-    LIVE_SCHEME_PLUGINS.query_interface(this, riid, ppv, IID_IMF_SCHEME_HANDLER, E_INVALIDARG)
+    if ppv.is_null() {
+        return E_INVALIDARG;
+    }
+    LIVE_SCHEME_PLUGINS.query_interface(this, riid, ppv, &[IID_IMF_SCHEME_HANDLER], writable_guest)
 }
 
 unsafe extern "win64" fn file_scheme_add_ref(this: *mut c_void) -> u32 {
@@ -803,13 +608,34 @@ unsafe extern "win64" fn file_scheme_begin_create_object(
     p_callback: *mut c_void,
     punk_state: *mut c_void,
 ) -> HRESULT {
-    if !pp_cancel_cookie.is_null() && write_checked(pp_cancel_cookie, null_mut()).is_err() {
-        return E_POINTER;
-    }
     let Some(_pin) = LIVE_SCHEME_PLUGINS.pin(this) else {
         return E_INVALIDARG;
     };
+    let out_cookie = if pp_cancel_cookie.is_null() {
+        None
+    } else {
+        match capture_out(pp_cancel_cookie) {
+            Ok(s) => Some(s),
+            Err(hr) => return hr,
+        }
+    };
+    if !pp_cancel_cookie.is_null() {
+        let cookie_addr = pp_cancel_cookie as usize;
+        let cookie_len = size_of::<*mut c_void>();
+        if (!p_callback.is_null()
+            && spans_overlap(cookie_addr, cookie_len, p_callback as usize, size_of::<usize>()))
+            || (!punk_state.is_null()
+                && spans_overlap(cookie_addr, cookie_len, punk_state as usize, size_of::<usize>()))
+            || (!p_props.is_null()
+                && spans_overlap(cookie_addr, cookie_len, p_props as usize, size_of::<usize>()))
+        {
+            return E_INVALIDARG;
+        }
+    }
     if pwsz_url.is_null() || p_callback.is_null() {
+        if let Some(ref out) = out_cookie {
+            let _ = out.publish(None, || pp_cancel_cookie.write_unaligned(null_mut()));
+        }
         return E_POINTER;
     }
     if let Err(hr) = validate_async_callback(p_callback, E_POINTER) {
@@ -821,31 +647,52 @@ unsafe extern "win64" fn file_scheme_begin_create_object(
     if let Err(hr) = validate_optional_unknown(p_props) {
         return hr;
     }
-    let path_z = match resolve_local_file_url(pwsz_url) {
+    let url = match read_guest_wide(pwsz_url, MAX_URL_CHARS) {
+        Ok(u) => u,
+        Err(hr) => {
+            if let Some(ref out) = out_cookie {
+                let _ = out.publish(None, || pp_cancel_cookie.write_unaligned(null_mut()));
+            }
+            return hr;
+        }
+    };
+    if !pp_cancel_cookie.is_null() {
+        let url_bytes = url
+            .encode_utf16()
+            .count()
+            .saturating_add(1)
+            .saturating_mul(size_of::<u16>());
+        if spans_overlap(
+            pp_cancel_cookie as usize,
+            size_of::<*mut c_void>(),
+            pwsz_url as usize,
+            url_bytes,
+        ) {
+            return E_INVALIDARG;
+        }
+    }
+    if let Some(ref out) = out_cookie {
+        if !out.publish(None, || pp_cancel_cookie.write_unaligned(null_mut())) {
+            return E_POINTER;
+        }
+    }
+    let path_z = match resolve_local_file_url_str(&url) {
         Ok(p) => p,
         Err(hr) => return hr,
     };
 
-    // Pin guest callback and optional state with post-reentry vtable checks
-    // before handing them to `MFBeginCreateFile`.
-    let cb_ref = match GuestComRef::retain_callback(p_callback, E_POINTER) {
-        Ok(r) => r,
+    // Callback AddRef may release the caller's last handler reference. Keep
+    // its header alive until validation, then use only the captured arguments.
+    if LIVE_SCHEME_PLUGINS.add_ref_pinned(this, &_pin) == 0 {
+        return E_INVALIDARG;
+    }
+    let targets = retain_targets(p_callback, punk_state);
+    let live = LIVE_SCHEME_PLUGINS.pin(this).is_some_and(|current| Arc::ptr_eq(&current, &_pin));
+    LIVE_SCHEME_PLUGINS.release_pinned(this, &_pin);
+    let (cb_ref, state_ref) = match targets {
+        Ok(pair) if live => pair,
+        Ok(_) => return E_INVALIDARG,
         Err(hr) => return hr,
-    };
-    let state_ref = if punk_state.is_null() {
-        None
-    } else {
-        if let Err(hr) = validate_optional_unknown(punk_state) {
-            return hr;
-        }
-        let retained = match GuestComRef::retain_unknown(punk_state) {
-            Ok(r) => r,
-            Err(hr) => return hr,
-        };
-        if let Err(hr) = validate_async_callback(cb_ref.as_ptr(), E_POINTER) {
-            return hr;
-        }
-        Some(retained)
     };
 
     // Retail mfcore.dll 0x18025de83..dead:
@@ -858,12 +705,12 @@ unsafe extern "win64" fn file_scheme_begin_create_object(
     };
 
     let mut cookie_local: *mut c_void = null_mut();
-    let cookie_arg = if pp_cancel_cookie.is_null() {
+    let cookie_arg = if out_cookie.is_none() {
         null_mut()
     } else {
         &mut cookie_local as *mut *mut c_void
     };
-    let state_ptr = state_ref.as_ref().map_or(null_mut(), GuestComRef::as_ptr);
+    let state_ptr = state_ref.as_deref().map_or(null_mut(), GuestComRef::as_ptr);
 
     let hr = MFBeginCreateFile(
         access_mode,
@@ -888,12 +735,14 @@ unsafe extern "win64" fn file_scheme_begin_create_object(
         return hr;
     }
 
-    if !pp_cancel_cookie.is_null() && write_checked(pp_cancel_cookie, cookie_local).is_err() {
-        if !cookie_local.is_null() {
-            let _ = MFCancelCreateFile(cookie_local);
-            safe_release_guest_com(cookie_local);
+    if let Some(ref out) = out_cookie {
+        if !out.publish(None, || pp_cancel_cookie.write_unaligned(cookie_local)) {
+            if !cookie_local.is_null() {
+                let _ = MFCancelCreateFile(cookie_local);
+                safe_release_guest_com(cookie_local);
+            }
+            return E_POINTER;
         }
-        return E_POINTER;
     }
     S_OK
 }
@@ -910,15 +759,37 @@ unsafe extern "win64" fn file_scheme_end_create_object(
     if p_object_type.is_null() || pp_object.is_null() {
         return E_POINTER;
     }
-    if !writable_guest(p_object_type) || !writable_guest(pp_object) {
+    let Ok(out_type) = capture_out(p_object_type) else {
         return E_POINTER;
-    }
-    if spans_overlap(p_object_type as usize, 4, pp_object as usize, 8) {
+    };
+    let Ok(out_obj) = capture_out(pp_object) else {
+        return E_POINTER;
+    };
+    if spans_overlap(
+        p_object_type as usize,
+        size_of::<u32>(),
+        pp_object as usize,
+        size_of::<*mut c_void>(),
+    ) || (!p_result.is_null()
+        && (spans_overlap(
+            p_object_type as usize,
+            size_of::<u32>(),
+            p_result as usize,
+            size_of::<usize>(),
+        ) || spans_overlap(
+            pp_object as usize,
+            size_of::<*mut c_void>(),
+            p_result as usize,
+            size_of::<usize>(),
+        )))
+    {
         return E_INVALIDARG;
     }
-    pp_object.write_unaligned(null_mut());
+    if !out_obj.publish(None, || pp_object.write_unaligned(null_mut())) {
+        return E_POINTER;
+    }
 
-    let Some(pinned_result) = pin_native_async_result(p_result) else {
+    let Some(pinned_result) = pin_native_result(p_result) else {
         return MF_E_UNEXPECTED;
     };
 
@@ -929,13 +800,14 @@ unsafe extern "win64" fn file_scheme_end_create_object(
         return hr;
     }
 
-    // Revalidate both guest outputs before publishing ownership.
-    if !writable_guest(p_object_type) || !writable_guest(pp_object) {
+    // Revalidate both guest outputs atomically before publishing ownership.
+    if !out_type.publish(Some(&out_obj), || {
+        p_object_type.write_unaligned(MF_OBJECT_BYTESTREAM);
+        pp_object.write_unaligned(obj_local);
+    }) {
         safe_release_guest_com(obj_local);
         return E_POINTER;
     }
-    p_object_type.write_unaligned(MF_OBJECT_BYTESTREAM);
-    pp_object.write_unaligned(obj_local);
     S_OK
 }
 
@@ -949,7 +821,7 @@ unsafe extern "win64" fn file_scheme_cancel_object_creation(
     if p_cancel_cookie.is_null() {
         return E_POINTER;
     }
-    let Some(pinned_cookie) = pin_native_async_result(p_cancel_cookie) else {
+    let Some(pinned_cookie) = pin_native_result(p_cancel_cookie) else {
         return MF_E_UNEXPECTED;
     };
     MFCancelCreateFile(pinned_cookie.as_ptr())
@@ -977,17 +849,19 @@ pub unsafe extern "win64" fn MFCreateFileSchemePlugin(
     if ppv_handler.is_null() {
         return E_INVALIDARG;
     }
-    if !writable_guest(ppv_handler) {
+    let Ok(out_handler) = capture_out(ppv_handler) else {
         return E_POINTER;
-    }
+    };
     let iid = match read_guest_guid(riid) {
         Ok(g) => g,
         Err(hr) => {
-            ppv_handler.write_unaligned(null_mut());
+            let _ = out_handler.publish(None, || ppv_handler.write_unaligned(null_mut()));
             return hr;
         }
     };
-    ppv_handler.write_unaligned(null_mut());
+    if !out_handler.publish(None, || ppv_handler.write_unaligned(null_mut())) {
+        return E_POINTER;
+    }
     if iid != IID_IUnknown && iid != IID_IMF_SCHEME_HANDLER {
         return E_NOINTERFACE;
     }
@@ -996,7 +870,7 @@ pub unsafe extern "win64" fn MFCreateFileSchemePlugin(
         Ok(p) => p,
         Err(hr) => return hr,
     };
-    if write_checked(ppv_handler, raw).is_err() {
+    if !out_handler.publish(None, || ppv_handler.write_unaligned(raw)) {
         let _ = LIVE_SCHEME_PLUGINS.revoke(raw);
         return E_POINTER;
     }
@@ -1100,6 +974,7 @@ struct IoHandleState {
 ///   `io_op` -> `meta` -> `io`
 struct FileBlockMapState {
     owner_id: u64,
+    cache_claimed: AtomicBool,
     block_size: u32,
     can_read: bool,
     can_write: bool,
@@ -1449,51 +1324,81 @@ struct FileBufferState {
     map: Arc<FileBlockMapState>,
     index: u32,
     data: Arc<BlockData>,
+    registered: AtomicBool,
 }
 
 impl Drop for FileBufferState {
     fn drop(&mut self) {
-        unsafe {
-            self.map.on_buffer_released(self.index, &self.data);
+        if self.registered.load(Ordering::Acquire) {
+            unsafe {
+                self.map.on_buffer_released(self.index, &self.data);
+            }
         }
     }
 }
 
 /// Internal RAII owner for an unpublished `CFileBuffer` allocation.
-struct OwnedFileBuffer(*mut c_void);
+struct OwnedFileBuffer {
+    ptr: *mut c_void,
+    state: Option<Arc<FileBufferState>>,
+}
 
 unsafe impl Send for OwnedFileBuffer {}
 unsafe impl Sync for OwnedFileBuffer {}
 
 impl OwnedFileBuffer {
     fn as_ptr(&self) -> *mut c_void {
-        self.0
+        self.ptr
     }
 
-    fn into_raw(self) -> *mut c_void {
-        let p = self.0;
-        std::mem::forget(self);
+    fn arm(&self) {
+        if let Some(ref state) = self.state {
+            state.registered.store(true, Ordering::Release);
+        }
+    }
+
+    fn disarm(&self) {
+        if let Some(ref state) = self.state {
+            state.registered.store(false, Ordering::Release);
+        }
+    }
+
+    fn into_raw(mut self) -> *mut c_void {
+        let p = self.ptr;
+        self.ptr = null_mut();
+        let _ = self.state.take();
         p
     }
 }
 
 impl Drop for OwnedFileBuffer {
     fn drop(&mut self) {
-        if !self.0.is_null() {
-            let dropped = LIVE_FILE_BUFFERS.revoke(self.0);
-            drop(dropped);
+        if !self.ptr.is_null() {
+            if let Some(state) = self.state.take() {
+                unsafe {
+                    LIVE_FILE_BUFFERS.release_pinned(self.ptr, &state);
+                }
+            }
         }
     }
 }
 
-fn create_file_buffer(
+fn alloc_file_buffer_unregistered(
     map: Arc<FileBlockMapState>,
     index: u32,
     data: Arc<BlockData>,
 ) -> Result<OwnedFileBuffer, HRESULT> {
-    let state = Arc::new(FileBufferState { map, index, data });
-    let raw = LIVE_FILE_BUFFERS.alloc(file_buffer_vtable(), state)?;
-    Ok(OwnedFileBuffer(raw))
+    let state = Arc::new(FileBufferState {
+        map,
+        index,
+        data,
+        registered: AtomicBool::new(false),
+    });
+    let raw = LIVE_FILE_BUFFERS.alloc(file_buffer_vtable(), Arc::clone(&state))?;
+    Ok(OwnedFileBuffer {
+        ptr: raw,
+        state: Some(state),
+    })
 }
 
 unsafe extern "win64" fn file_buffer_qi(
@@ -1501,7 +1406,7 @@ unsafe extern "win64" fn file_buffer_qi(
     riid: *const Guid,
     ppv: *mut *mut c_void,
 ) -> HRESULT {
-    LIVE_FILE_BUFFERS.query_interface(this, riid, ppv, IID_IMFMediaBuffer, E_POINTER)
+    LIVE_FILE_BUFFERS.query_interface(this, riid, ppv, &[IID_IMFMediaBuffer], writable_guest)
 }
 
 unsafe extern "win64" fn file_buffer_add_ref(this: *mut c_void) -> u32 {
@@ -1523,28 +1428,84 @@ unsafe extern "win64" fn file_buffer_lock(
     let Some(obj) = LIVE_FILE_BUFFERS.pin(this) else {
         return E_INVALIDARG;
     };
-    if ppb_buffer.is_null() || !writable_guest(ppb_buffer) {
+    let Ok(out_buf) = capture_out(ppb_buffer) else {
         return E_POINTER;
-    }
-    if !pcb_max_length.is_null() && !writable_guest(pcb_max_length) {
-        return E_POINTER;
-    }
-    if !pcb_current_length.is_null() && !writable_guest(pcb_current_length) {
-        return E_POINTER;
-    }
+    };
+    let out_max = if pcb_max_length.is_null() {
+        None
+    } else {
+        match capture_out(pcb_max_length) {
+            Ok(s) => Some(s),
+            Err(hr) => return hr,
+        }
+    };
+    let out_cur = if pcb_current_length.is_null() {
+        None
+    } else {
+        match capture_out(pcb_current_length) {
+            Ok(s) => Some(s),
+            Err(hr) => return hr,
+        }
+    };
     let ptr_addr = ppb_buffer as usize;
-    if (!pcb_max_length.is_null() && spans_overlap(ptr_addr, 8, pcb_max_length as usize, 4))
+    if (!pcb_max_length.is_null()
+        && spans_overlap(
+            ptr_addr,
+            size_of::<*mut u8>(),
+            pcb_max_length as usize,
+            size_of::<u32>(),
+        ))
         || (!pcb_current_length.is_null()
-            && spans_overlap(ptr_addr, 8, pcb_current_length as usize, 4))
+            && spans_overlap(
+                ptr_addr,
+                size_of::<*mut u8>(),
+                pcb_current_length as usize,
+                size_of::<u32>(),
+            ))
+        || (!pcb_max_length.is_null()
+            && !pcb_current_length.is_null()
+            && spans_overlap(
+                pcb_max_length as usize,
+                size_of::<u32>(),
+                pcb_current_length as usize,
+                size_of::<u32>(),
+            ))
     {
         return E_INVALIDARG;
     }
-    ppb_buffer.write_unaligned(obj.data.as_mut_ptr());
-    if !pcb_max_length.is_null() {
-        pcb_max_length.write_unaligned(obj.data.len);
-    }
-    if !pcb_current_length.is_null() {
-        pcb_current_length.write_unaligned(obj.data.len);
+    match (out_max.as_ref(), out_cur.as_ref()) {
+        (Some(m), Some(c)) => {
+            if !m.publish(Some(c), || {
+                pcb_max_length.write_unaligned(obj.data.len);
+                pcb_current_length.write_unaligned(obj.data.len);
+            }) {
+                return E_POINTER;
+            }
+            if !out_buf.publish(None, || ppb_buffer.write_unaligned(obj.data.as_mut_ptr())) {
+                return E_POINTER;
+            }
+        }
+        (Some(m), None) => {
+            if !out_buf.publish(Some(m), || {
+                ppb_buffer.write_unaligned(obj.data.as_mut_ptr());
+                pcb_max_length.write_unaligned(obj.data.len);
+            }) {
+                return E_POINTER;
+            }
+        }
+        (None, Some(c)) => {
+            if !out_buf.publish(Some(c), || {
+                ppb_buffer.write_unaligned(obj.data.as_mut_ptr());
+                pcb_current_length.write_unaligned(obj.data.len);
+            }) {
+                return E_POINTER;
+            }
+        }
+        (None, None) => {
+            if !out_buf.publish(None, || ppb_buffer.write_unaligned(obj.data.as_mut_ptr())) {
+                return E_POINTER;
+            }
+        }
     }
     S_OK
 }
@@ -1563,10 +1524,12 @@ unsafe extern "win64" fn file_buffer_get_length(
     let Some(obj) = LIVE_FILE_BUFFERS.pin(this) else {
         return E_INVALIDARG;
     };
-    if pcb_length.is_null() || !writable_guest(pcb_length) {
+    let Ok(out_len) = capture_out(pcb_length) else {
+        return E_POINTER;
+    };
+    if !out_len.publish(None, || pcb_length.write_unaligned(obj.data.len)) {
         return E_POINTER;
     }
-    pcb_length.write_unaligned(obj.data.len);
     S_OK
 }
 
@@ -1616,14 +1579,14 @@ struct GetBlockJob {
     index: u32,
     load_contents: bool,
     callback: GuestComRef,
-    state: Option<GuestComRef>,
+    state: Option<Arc<GuestComRef>>,
     _permit: PendingAsyncPermit,
 }
 
 struct FlushJob {
     map: Arc<FileBlockMapState>,
     callback: GuestComRef,
-    state: Option<GuestComRef>,
+    state: Option<Arc<GuestComRef>>,
     _permit: PendingAsyncPermit,
 }
 
@@ -1632,8 +1595,11 @@ unsafe fn load_block_for_async(
     index: u32,
     load_contents: bool,
 ) -> Result<OwnedFileBuffer, HRESULT> {
-    // Fast path: already resident and loaded.
-    let need_disk_read = {
+    // Fast path: already resident and loaded, or unloaded (`!load_contents`)
+    // where no disk read is requested. Unloaded mapping of an existing disk
+    // block (`offset < physical_size`) must keep `loaded = false` so a later
+    // `GetBlock(idx, 1)` or `BeginGetBlock(idx, 1)` does not observe zeroes.
+    {
         let mut meta = map.meta.lock().unwrap_or_else(|e| e.into_inner());
         while meta.trimming_from.is_some_and(|t| index >= t)
             && meta.lifecycle == MapLifecycle::Open
@@ -1646,18 +1612,72 @@ unsafe fn load_block_for_async(
         if index >= meta.block_count {
             return Err(MF_E_INVALIDINDEX);
         }
-        if let Some(entry) = meta.blocks.get_mut(&index) {
-            if entry.loaded {
-                entry.active_buffers += 1;
+        if let Some(entry) = meta.blocks.get(&index) {
+            if entry.loaded || !load_contents {
                 let data = Arc::clone(&entry.data);
-                drop(meta);
-                return create_file_buffer(Arc::clone(map), index, data);
+                let owned = alloc_file_buffer_unregistered(Arc::clone(map), index, data)?;
+                meta.blocks.get_mut(&index).unwrap().active_buffers += 1;
+                owned.arm();
+                return Ok(owned);
+            }
+        } else if !load_contents {
+            let offset = u64::from(index)
+                .checked_mul(u64::from(map.block_size))
+                .ok_or(E_UNEXPECTED)?;
+            if meta.blocks.len() >= MAX_MAPPED_BLOCKS
+                || meta.mapped_bytes.saturating_add(map.block_size as usize)
+                    > MAX_TOTAL_MAPPED_BYTES
+            {
+                return Err(E_OUTOFMEMORY);
+            }
+            let block_data = Arc::new(BlockData::new_zeroed(map.block_size)?);
+            let owned =
+                alloc_file_buffer_unregistered(Arc::clone(map), index, Arc::clone(&block_data))?;
+            let loaded = offset >= meta.physical_size;
+            meta.mapped_bytes += map.block_size as usize;
+            meta.blocks.insert(
+                index,
+                BlockEntry {
+                    data: block_data,
+                    active_buffers: 1,
+                    loaded,
+                    dirty_gen: 0,
+                    flushed_gen: 0,
+                    writeback_in_flight: 0,
+                },
+            );
+            owned.arm();
+            return Ok(owned);
+        }
+    }
+
+    // Slow path (`load_contents == true`, not yet resident+loaded):
+    // Serialize against dirty writeback, flush, trim, and close via `io_op`
+    // (strict lock hierarchy: `io_op` -> `meta` -> `io`) so a concurrent
+    // writeback or trim cannot race the disk read and install stale bytes.
+    let _io_op = map.io_op.lock().unwrap_or_else(|e| e.into_inner());
+
+    let need_disk_read = {
+        let mut meta = map.meta.lock().unwrap_or_else(|e| e.into_inner());
+        if meta.lifecycle != MapLifecycle::Open {
+            return Err(MF_E_INVALIDREQUEST);
+        }
+        if index >= meta.block_count {
+            return Err(MF_E_INVALIDINDEX);
+        }
+        if let Some(entry) = meta.blocks.get(&index) {
+            if entry.loaded {
+                let data = Arc::clone(&entry.data);
+                let owned = alloc_file_buffer_unregistered(Arc::clone(map), index, data)?;
+                meta.blocks.get_mut(&index).unwrap().active_buffers += 1;
+                owned.arm();
+                return Ok(owned);
             }
         }
         let offset = u64::from(index)
             .checked_mul(u64::from(map.block_size))
             .ok_or(E_UNEXPECTED)?;
-        load_contents && offset < meta.physical_size
+        offset < meta.physical_size
     };
 
     let disk_bytes = if need_disk_read {
@@ -1666,101 +1686,53 @@ unsafe fn load_block_for_async(
         None
     };
 
-    let data = {
-        let mut meta = map.meta.lock().unwrap_or_else(|e| e.into_inner());
-        while meta.trimming_from.is_some_and(|t| index >= t)
-            && meta.lifecycle == MapLifecycle::Open
-        {
-            meta = map.meta_cv.wait(meta).unwrap_or_else(|e| e.into_inner());
-        }
-        if meta.lifecycle != MapLifecycle::Open {
-            return Err(MF_E_INVALIDREQUEST);
-        }
-        if index >= meta.block_count {
-            return Err(MF_E_INVALIDINDEX);
-        }
-        if let Some(entry) = meta.blocks.get_mut(&index) {
-            if !entry.loaded {
-                if let Some(ref bytes) = disk_bytes {
-                    entry.data.load_from(bytes);
-                }
-                entry.loaded = true;
-            }
-            entry.active_buffers += 1;
-            Arc::clone(&entry.data)
-        } else {
-            if meta.blocks.len() >= MAX_MAPPED_BLOCKS
-                || meta.mapped_bytes.saturating_add(map.block_size as usize)
-                    > MAX_TOTAL_MAPPED_BYTES
-            {
-                return Err(E_OUTOFMEMORY);
-            }
-            let block_data = Arc::new(BlockData::new_zeroed(map.block_size)?);
+    let mut meta = map.meta.lock().unwrap_or_else(|e| e.into_inner());
+    if meta.lifecycle != MapLifecycle::Open {
+        return Err(MF_E_INVALIDREQUEST);
+    }
+    if index >= meta.block_count {
+        return Err(MF_E_INVALIDINDEX);
+    }
+    if let Some(entry) = meta.blocks.get(&index) {
+        let data = Arc::clone(&entry.data);
+        let owned = alloc_file_buffer_unregistered(Arc::clone(map), index, data)?;
+        let entry = meta.blocks.get_mut(&index).unwrap();
+        if !entry.loaded {
             if let Some(ref bytes) = disk_bytes {
-                block_data.load_from(bytes);
+                entry.data.load_from(bytes);
             }
-            meta.mapped_bytes += map.block_size as usize;
-            meta.blocks.insert(
-                index,
-                BlockEntry {
-                    data: Arc::clone(&block_data),
-                    active_buffers: 1,
-                    loaded: true,
-                    dirty_gen: 0,
-                    flushed_gen: 0,
-                    writeback_in_flight: 0,
-                },
-            );
-            block_data
+            entry.loaded = true;
         }
-    };
-
-    create_file_buffer(Arc::clone(map), index, data)
-}
-
-unsafe fn dispatch_completion_callback<C: Send + Sync + 'static>(
-    callback: &GuestComRef,
-    state: Option<&GuestComRef>,
-    status: HRESULT,
-    completion: C,
-) -> HRESULT {
-    // Revalidate guest callback and state targets before `MFCreateAsyncResult`
-    // (which invokes guest `AddRef` on both).
-    if let Err(hr) = validate_async_callback(callback.as_ptr(), E_INVALIDARG) {
-        return hr;
+        entry.active_buffers += 1;
+        owned.arm();
+        Ok(owned)
+    } else {
+        if meta.blocks.len() >= MAX_MAPPED_BLOCKS
+            || meta.mapped_bytes.saturating_add(map.block_size as usize) > MAX_TOTAL_MAPPED_BYTES
+        {
+            return Err(E_OUTOFMEMORY);
+        }
+        let block_data = Arc::new(BlockData::new_zeroed(map.block_size)?);
+        if let Some(ref bytes) = disk_bytes {
+            block_data.load_from(bytes);
+        }
+        let owned =
+            alloc_file_buffer_unregistered(Arc::clone(map), index, Arc::clone(&block_data))?;
+        meta.mapped_bytes += map.block_size as usize;
+        meta.blocks.insert(
+            index,
+            BlockEntry {
+                data: block_data,
+                active_buffers: 1,
+                loaded: true,
+                dirty_gen: 0,
+                flushed_gen: 0,
+                writeback_in_flight: 0,
+            },
+        );
+        owned.arm();
+        Ok(owned)
     }
-    let state_ptr = state.map_or(null_mut(), GuestComRef::as_ptr);
-    if let Err(hr) = validate_optional_unknown(state_ptr) {
-        return hr;
-    }
-
-    let mut raw_res: *mut c_void = null_mut();
-    let hr = MFCreateAsyncResult(null_mut(), callback.as_ptr(), state_ptr, &mut raw_res);
-    if hr < 0 {
-        return hr;
-    }
-    let Some(result) = ComPtr::from_raw(raw_res) else {
-        return E_UNEXPECTED;
-    };
-
-    // Revalidate callback targets AFTER `MFCreateAsyncResult` guest `AddRef`
-    // reentry before calling `MFInvokeCallback`.
-    if let Err(hr) = validate_async_callback(callback.as_ptr(), E_INVALIDARG) {
-        return hr;
-    }
-
-    let hr = com_call_slot(result.as_ptr(), 5, status as u32 as u64, 0, 0);
-    if hr < 0 {
-        return hr;
-    }
-    let Some(ext) = async_extension(result.as_ptr()) else {
-        return E_UNEXPECTED;
-    };
-    if ext.set(Box::new(completion)).is_err() {
-        return E_UNEXPECTED;
-    }
-    // Invoke guest callback with zero internal locks held.
-    MFInvokeCallback(result.as_ptr())
 }
 
 unsafe extern "win64" fn get_block_job_qi(
@@ -1768,7 +1740,7 @@ unsafe extern "win64" fn get_block_job_qi(
     riid: *const Guid,
     ppv: *mut *mut c_void,
 ) -> HRESULT {
-    LIVE_GET_BLOCK_JOBS.query_interface(this, riid, ppv, IID_IMFAsyncCallback, E_POINTER)
+    LIVE_GET_BLOCK_JOBS.query_interface(this, riid, ppv, &[IID_IMFAsyncCallback], writable_guest)
 }
 
 unsafe extern "win64" fn get_block_job_add_ref(this: *mut c_void) -> u32 {
@@ -1799,6 +1771,9 @@ unsafe extern "win64" fn get_block_job_invoke(
     let Some(job) = LIVE_GET_BLOCK_JOBS.pin(this) else {
         return E_INVALIDARG;
     };
+    if job.callback.validate().is_err() || job.state.as_ref().is_some_and(|s| s.validate().is_err()) {
+        return E_POINTER;
+    }
     let output = load_block_for_async(&job.map, job.index, job.load_contents);
     let status = output.as_ref().err().copied().unwrap_or(S_OK);
     let completion = GetBlockCompletion {
@@ -1826,7 +1801,7 @@ unsafe extern "win64" fn flush_job_qi(
     riid: *const Guid,
     ppv: *mut *mut c_void,
 ) -> HRESULT {
-    LIVE_FLUSH_JOBS.query_interface(this, riid, ppv, IID_IMFAsyncCallback, E_POINTER)
+    LIVE_FLUSH_JOBS.query_interface(this, riid, ppv, &[IID_IMFAsyncCallback], writable_guest)
 }
 
 unsafe extern "win64" fn flush_job_add_ref(this: *mut c_void) -> u32 {
@@ -1846,6 +1821,9 @@ unsafe extern "win64" fn flush_job_invoke(
     let Some(job) = LIVE_FLUSH_JOBS.pin(this) else {
         return E_INVALIDARG;
     };
+    if job.callback.validate().is_err() || job.state.as_ref().is_some_and(|s| s.validate().is_err()) {
+        return E_POINTER;
+    }
     let status = match job.map.flush_dirty_blocks() {
         Ok(()) => S_OK,
         Err(hr) => hr,
@@ -1879,7 +1857,7 @@ unsafe extern "win64" fn block_map_qi(
     riid: *const Guid,
     ppv: *mut *mut c_void,
 ) -> HRESULT {
-    LIVE_BLOCK_MAPS.query_interface(this, riid, ppv, IID_IMF_BLOCK_MAP, E_POINTER)
+    LIVE_BLOCK_MAPS.query_interface(this, riid, ppv, &[IID_IMF_BLOCK_MAP], writable_guest)
 }
 
 unsafe extern "win64" fn block_map_add_ref(this: *mut c_void) -> u32 {
@@ -1899,15 +1877,15 @@ unsafe extern "win64" fn block_map_get_block_count(
     let Some(state) = LIVE_BLOCK_MAPS.pin(this) else {
         return E_INVALIDARG;
     };
-    if pc_blocks.is_null() || !writable_guest(pc_blocks) {
+    let Ok(out_count) = capture_out(pc_blocks) else {
         return E_POINTER;
-    }
+    };
     let count = state
         .meta
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .block_count;
-    if write_checked(pc_blocks, count).is_err() {
+    if !out_count.publish(None, || pc_blocks.write_unaligned(count)) {
         return E_POINTER;
     }
     S_OK
@@ -1920,10 +1898,10 @@ unsafe extern "win64" fn block_map_get_block_size(
     let Some(state) = LIVE_BLOCK_MAPS.pin(this) else {
         return E_INVALIDARG;
     };
-    if pcb_block_size.is_null() || !writable_guest(pcb_block_size) {
+    let Ok(out_size) = capture_out(pcb_block_size) else {
         return E_POINTER;
-    }
-    if write_checked(pcb_block_size, state.block_size).is_err() {
+    };
+    if !out_size.publish(None, || pcb_block_size.write_unaligned(state.block_size)) {
         return E_POINTER;
     }
     S_OK
@@ -1937,115 +1915,119 @@ unsafe extern "win64" fn block_map_create_block(
     let Some(state) = LIVE_BLOCK_MAPS.pin(this) else {
         return E_INVALIDARG;
     };
-    if !pp_buffer.is_null() && !writable_guest(pp_buffer) {
-        return E_POINTER;
-    }
-    if pdw_block_index.is_null() || !writable_guest(pdw_block_index) {
-        if !pp_buffer.is_null() {
-            pp_buffer.write_unaligned(null_mut());
+    let out_buf = if pp_buffer.is_null() {
+        None
+    } else {
+        match capture_out(pp_buffer) {
+            Ok(s) => Some(s),
+            Err(hr) => return hr,
         }
-        return E_POINTER;
-    }
+    };
+    let out_idx = match capture_out(pdw_block_index) {
+        Ok(s) => s,
+        Err(hr) => {
+            if let Some(ref b) = out_buf {
+                let _ = b.publish(None, || pp_buffer.write_unaligned(null_mut()));
+            }
+            return hr;
+        }
+    };
     if !pp_buffer.is_null()
-        && spans_overlap(pdw_block_index as usize, 4, pp_buffer as usize, 8)
+        && spans_overlap(
+            pdw_block_index as usize,
+            size_of::<u32>(),
+            pp_buffer as usize,
+            size_of::<*mut c_void>(),
+        )
     {
         return E_INVALIDARG;
     }
-    if !pp_buffer.is_null() {
-        pp_buffer.write_unaligned(null_mut());
-    }
-    pdw_block_index.write_unaligned(0);
-
-    let want_buffer = !pp_buffer.is_null();
-
-    let created = {
-        let mut meta = state.meta.lock().unwrap_or_else(|e| e.into_inner());
-        while meta.trimming_from.is_some() && meta.lifecycle == MapLifecycle::Open {
-            meta = state.meta_cv.wait(meta).unwrap_or_else(|e| e.into_inner());
+    if !out_idx.publish(out_buf.as_ref(), || {
+        pdw_block_index.write_unaligned(0);
+        if !pp_buffer.is_null() {
+            pp_buffer.write_unaligned(null_mut());
         }
-        if meta.lifecycle != MapLifecycle::Open {
-            return MF_E_INVALIDREQUEST;
-        }
-        if !state.can_write {
-            return hresult_from_win32(err::ERROR_ACCESS_DENIED);
-        }
-        let next_index = meta.block_count;
-        let new_count = match next_index.checked_add(1) {
-            Some(c) => c,
-            None => return E_OUTOFMEMORY,
-        };
-        let Some(new_bytes) = u64::from(new_count).checked_mul(u64::from(state.block_size)) else {
-            return E_OUTOFMEMORY;
-        };
-        if new_bytes > MAX_FILE_BYTES {
-            return E_OUTOFMEMORY;
-        }
-
-        let mapped_data = if want_buffer {
-            if meta.blocks.len() >= MAX_MAPPED_BLOCKS
-                || meta.mapped_bytes.saturating_add(state.block_size as usize)
-                    > MAX_TOTAL_MAPPED_BYTES
-            {
-                return E_OUTOFMEMORY;
-            }
-            let data = match BlockData::new_zeroed(state.block_size) {
-                Ok(d) => Arc::new(d),
-                Err(hr) => return hr,
-            };
-            meta.mapped_bytes += state.block_size as usize;
-            meta.blocks.insert(
-                next_index,
-                BlockEntry {
-                    data: Arc::clone(&data),
-                    active_buffers: 1,
-                    loaded: true,
-                    dirty_gen: 0,
-                    flushed_gen: 0,
-                    writeback_in_flight: 0,
-                },
-            );
-            Some(data)
-        } else {
-            None
-        };
-        meta.block_count = new_count;
-        (next_index, mapped_data)
-    };
-
-    let (index, mapped_data) = created;
-    let buf_owned = match mapped_data {
-        Some(data) => match create_file_buffer(Arc::clone(&state), index, data) {
-            Ok(owned) => Some(owned),
-            Err(hr) => {
-                let mut meta = state.meta.lock().unwrap_or_else(|e| e.into_inner());
-                if meta.blocks.remove(&index).is_some() {
-                    meta.mapped_bytes = meta
-                        .mapped_bytes
-                        .saturating_sub(state.block_size as usize);
-                }
-                if meta.block_count == index + 1 {
-                    meta.block_count = index;
-                }
-                return hr;
-            }
-        },
-        None => None,
-    };
-
-    if !writable_guest(pdw_block_index) || (want_buffer && !writable_guest(pp_buffer)) {
-        drop(buf_owned);
-        let mut meta = state.meta.lock().unwrap_or_else(|e| e.into_inner());
-        if meta.block_count == index + 1 {
-            meta.block_count = index;
-        }
+    }) {
         return E_POINTER;
     }
 
-    pdw_block_index.write_unaligned(index);
-    if let Some(owned) = buf_owned {
-        pp_buffer.write_unaligned(owned.into_raw());
+    let want_buffer = out_buf.is_some();
+
+    let mut meta = state.meta.lock().unwrap_or_else(|e| e.into_inner());
+    while meta.trimming_from.is_some() && meta.lifecycle == MapLifecycle::Open {
+        meta = state.meta_cv.wait(meta).unwrap_or_else(|e| e.into_inner());
     }
-    S_OK
+    if meta.lifecycle != MapLifecycle::Open {
+        return MF_E_INVALIDREQUEST;
+    }
+    if !state.can_write {
+        return hresult_from_win32(err::ERROR_ACCESS_DENIED);
+    }
+    let next_index = meta.block_count;
+    let Some(new_count) = next_index.checked_add(1) else {
+        return E_OUTOFMEMORY;
+    };
+    let Some(new_bytes) = u64::from(new_count).checked_mul(u64::from(state.block_size)) else {
+        return E_OUTOFMEMORY;
+    };
+    if new_bytes > MAX_FILE_BYTES {
+        return E_OUTOFMEMORY;
+    }
+
+    if want_buffer {
+        if meta.blocks.len() >= MAX_MAPPED_BLOCKS
+            || meta.mapped_bytes.saturating_add(state.block_size as usize) > MAX_TOTAL_MAPPED_BYTES
+        {
+            return E_OUTOFMEMORY;
+        }
+        let data = match BlockData::new_zeroed(state.block_size) {
+            Ok(d) => Arc::new(d),
+            Err(hr) => return hr,
+        };
+        let owned =
+            match alloc_file_buffer_unregistered(Arc::clone(&state), next_index, Arc::clone(&data))
+            {
+                Ok(o) => o,
+                Err(hr) => return hr,
+            };
+        meta.mapped_bytes += state.block_size as usize;
+        meta.blocks.insert(
+            next_index,
+            BlockEntry {
+                data,
+                active_buffers: 1,
+                loaded: true,
+                dirty_gen: 0,
+                flushed_gen: 0,
+                writeback_in_flight: 0,
+            },
+        );
+        meta.block_count = new_count;
+        owned.arm();
+        if !out_idx.publish(out_buf.as_ref(), || {
+            pdw_block_index.write_unaligned(next_index);
+            pp_buffer.write_unaligned(owned.as_ptr());
+        }) {
+            meta.blocks.remove(&next_index);
+            meta.mapped_bytes = meta
+                .mapped_bytes
+                .saturating_sub(state.block_size as usize);
+            meta.block_count = next_index;
+            owned.disarm();
+            drop(meta);
+            drop(owned);
+            return E_POINTER;
+        }
+        drop(meta);
+        let _ = owned.into_raw();
+        S_OK
+    } else {
+        if !out_idx.publish(None, || pdw_block_index.write_unaligned(next_index)) {
+            return E_POINTER;
+        }
+        meta.block_count = new_count;
+        S_OK
+    }
 }
 
 unsafe extern "win64" fn block_map_trim_ending_blocks(
@@ -2181,73 +2163,104 @@ unsafe extern "win64" fn block_map_get_block(
     let Some(state) = LIVE_BLOCK_MAPS.pin(this) else {
         return E_INVALIDARG;
     };
-    if pp_buffer.is_null() || write_checked(pp_buffer, null_mut()).is_err() {
+    let Ok(out_buf) = capture_out(pp_buffer) else {
+        return E_POINTER;
+    };
+    if !out_buf.publish(None, || pp_buffer.write_unaligned(null_mut())) {
         return E_POINTER;
     }
 
     let cache_only = (dw_flags & 1) != 0;
 
-    let data = {
-        let mut meta = state.meta.lock().unwrap_or_else(|e| e.into_inner());
-        while meta.trimming_from.is_some_and(|t| dw_block_index >= t)
-            && meta.lifecycle == MapLifecycle::Open
-        {
-            meta = state.meta_cv.wait(meta).unwrap_or_else(|e| e.into_inner());
-        }
-        if meta.lifecycle != MapLifecycle::Open {
-            // Retail mfnetcore.dll 0x1002b44e: GetBlock returns MF_E_SHUTDOWN when closed.
-            return MF_E_SHUTDOWN;
-        }
-        if dw_block_index >= meta.block_count {
-            return MF_E_INVALIDINDEX;
-        }
-        if let Some(entry) = meta.blocks.get_mut(&dw_block_index) {
-            entry.loaded = true;
-            entry.active_buffers += 1;
-            Arc::clone(&entry.data)
-        } else if cache_only {
-            // Retail mfnetcore.dll 0x1002b485 -> InternalMapBlock(..., create=0) -> MF_E_INVALIDREQUEST.
-            return MF_E_INVALIDREQUEST;
-        } else {
-            if meta.blocks.len() >= MAX_MAPPED_BLOCKS
-                || meta.mapped_bytes.saturating_add(state.block_size as usize)
-                    > MAX_TOTAL_MAPPED_BYTES
-            {
-                return E_OUTOFMEMORY;
-            }
-            let block_data = match BlockData::new_zeroed(state.block_size) {
-                Ok(d) => Arc::new(d),
-                Err(hr) => return hr,
-            };
-            meta.mapped_bytes += state.block_size as usize;
-            meta.blocks.insert(
-                dw_block_index,
-                BlockEntry {
-                    data: Arc::clone(&block_data),
-                    active_buffers: 1,
-                    loaded: true,
-                    dirty_gen: 0,
-                    flushed_gen: 0,
-                    writeback_in_flight: 0,
-                },
-            );
-            block_data
-        }
-    };
-
-    let owned = match create_file_buffer(Arc::clone(&state), dw_block_index, data.clone()) {
-        Ok(o) => o,
-        Err(hr) => {
-            state.on_buffer_released(dw_block_index, &data);
-            return hr;
-        }
-    };
-    if write_checked(pp_buffer, owned.as_ptr()).is_err() {
-        drop(owned);
-        return E_POINTER;
+    let mut meta = state.meta.lock().unwrap_or_else(|e| e.into_inner());
+    while meta.trimming_from.is_some_and(|t| dw_block_index >= t)
+        && meta.lifecycle == MapLifecycle::Open
+    {
+        meta = state.meta_cv.wait(meta).unwrap_or_else(|e| e.into_inner());
     }
-    let _ = owned.into_raw();
-    S_OK
+    if meta.lifecycle != MapLifecycle::Open {
+        // Retail mfnetcore.dll 0x1002b44e: GetBlock returns MF_E_SHUTDOWN when closed.
+        return MF_E_SHUTDOWN;
+    }
+    if dw_block_index >= meta.block_count {
+        return MF_E_INVALIDINDEX;
+    }
+    if let Some(entry) = meta.blocks.get(&dw_block_index) {
+        if cache_only && !entry.loaded {
+            return MF_E_INVALIDREQUEST;
+        }
+        let data = Arc::clone(&entry.data);
+        let owned = match alloc_file_buffer_unregistered(Arc::clone(&state), dw_block_index, data) {
+            Ok(o) => o,
+            Err(hr) => return hr,
+        };
+        meta.blocks.get_mut(&dw_block_index).unwrap().active_buffers += 1;
+        owned.arm();
+        if !out_buf.publish(None, || pp_buffer.write_unaligned(owned.as_ptr())) {
+            if let Some(e) = meta.blocks.get_mut(&dw_block_index) {
+                e.active_buffers = e.active_buffers.saturating_sub(1);
+            }
+            owned.disarm();
+            drop(meta);
+            drop(owned);
+            return E_POINTER;
+        }
+        drop(meta);
+        let _ = owned.into_raw();
+        S_OK
+    } else if cache_only {
+        // Retail mfnetcore.dll 0x1002b485 -> InternalMapBlock(..., create=0) -> MF_E_INVALIDREQUEST.
+        MF_E_INVALIDREQUEST
+    } else {
+        let Some(offset) = u64::from(dw_block_index).checked_mul(u64::from(state.block_size))
+        else {
+            return E_UNEXPECTED;
+        };
+        if meta.blocks.len() >= MAX_MAPPED_BLOCKS
+            || meta.mapped_bytes.saturating_add(state.block_size as usize) > MAX_TOTAL_MAPPED_BYTES
+        {
+            return E_OUTOFMEMORY;
+        }
+        let block_data = match BlockData::new_zeroed(state.block_size) {
+            Ok(d) => Arc::new(d),
+            Err(hr) => return hr,
+        };
+        let owned = match alloc_file_buffer_unregistered(
+            Arc::clone(&state),
+            dw_block_index,
+            Arc::clone(&block_data),
+        ) {
+            Ok(o) => o,
+            Err(hr) => return hr,
+        };
+        let loaded = offset >= meta.physical_size;
+        meta.mapped_bytes += state.block_size as usize;
+        meta.blocks.insert(
+            dw_block_index,
+            BlockEntry {
+                data: block_data,
+                active_buffers: 1,
+                loaded,
+                dirty_gen: 0,
+                flushed_gen: 0,
+                writeback_in_flight: 0,
+            },
+        );
+        owned.arm();
+        if !out_buf.publish(None, || pp_buffer.write_unaligned(owned.as_ptr())) {
+            meta.blocks.remove(&dw_block_index);
+            meta.mapped_bytes = meta
+                .mapped_bytes
+                .saturating_sub(state.block_size as usize);
+            owned.disarm();
+            drop(meta);
+            drop(owned);
+            return E_POINTER;
+        }
+        drop(meta);
+        let _ = owned.into_raw();
+        S_OK
+    }
 }
 
 unsafe extern "win64" fn block_map_begin_get_block(
@@ -2281,25 +2294,13 @@ unsafe extern "win64" fn block_map_begin_get_block(
         Ok(p) => p,
         Err(hr) => return hr,
     };
-    let callback = match GuestComRef::retain_callback(p_callback, E_INVALIDARG) {
-        Ok(c) => c,
+    let (callback, state_ref) = match retain_targets(p_callback, punk_state) {
+        Ok(pair) => pair,
         Err(hr) => return hr,
     };
-    let state_ref = if punk_state.is_null() {
-        None
-    } else {
-        if let Err(hr) = validate_optional_unknown(punk_state) {
-            return hr;
-        }
-        let retained = match GuestComRef::retain_unknown(punk_state) {
-            Ok(s) => s,
-            Err(hr) => return hr,
-        };
-        if let Err(hr) = validate_async_callback(callback.as_ptr(), E_INVALIDARG) {
-            return hr;
-        }
-        Some(retained)
-    };
+    if !LIVE_BLOCK_MAPS.pin(this).is_some_and(|current| Arc::ptr_eq(&current, &state)) {
+        return E_INVALIDARG;
+    }
 
     // Re-check map state after guest `AddRef` reentry.
     {
@@ -2320,13 +2321,12 @@ unsafe extern "win64" fn block_map_begin_get_block(
         state: state_ref,
         _permit: permit,
     });
-    let worker = match LIVE_GET_BLOCK_JOBS.alloc(get_block_job_vtable(), job) {
+    let worker = match LIVE_GET_BLOCK_JOBS.alloc(get_block_job_vtable(), Arc::clone(&job)) {
         Ok(w) => w,
         Err(hr) => return hr,
     };
     let hr = MFPutWorkItem(MFASYNC_CALLBACK_QUEUE_IO, worker, null_mut());
-    let (_, dropped) = LIVE_GET_BLOCK_JOBS.release(worker);
-    drop(dropped);
+    LIVE_GET_BLOCK_JOBS.release_pinned(worker, &job);
     hr
 }
 
@@ -2338,10 +2338,23 @@ unsafe extern "win64" fn block_map_end_get_block(
     let Some(state) = LIVE_BLOCK_MAPS.pin(this) else {
         return E_INVALIDARG;
     };
-    if pp_buffer.is_null() || write_checked(pp_buffer, null_mut()).is_err() {
+    let Ok(out_buf) = capture_out(pp_buffer) else {
+        return E_POINTER;
+    };
+    if !p_result.is_null()
+        && spans_overlap(
+            pp_buffer as usize,
+            size_of::<*mut c_void>(),
+            p_result as usize,
+            size_of::<usize>(),
+        )
+    {
+        return E_INVALIDARG;
+    }
+    if !out_buf.publish(None, || pp_buffer.write_unaligned(null_mut())) {
         return E_POINTER;
     }
-    let Some(pinned_result) = pin_native_async_result(p_result) else {
+    let Some(pinned_result) = pin_native_result(p_result) else {
         return E_INVALIDARG;
     };
     let Some(done) = async_extension(pinned_result.as_ptr())
@@ -2357,12 +2370,12 @@ unsafe extern "win64" fn block_map_end_get_block(
     let entry = slot.take();
     match entry {
         Some(Ok(buf)) => {
-            if !writable_guest(pp_buffer) {
+            if !out_buf.publish(None, || pp_buffer.write_unaligned(buf.as_ptr())) {
                 *slot = Some(Ok(buf));
                 return E_POINTER;
             }
             drop(slot);
-            pp_buffer.write_unaligned(buf.into_raw());
+            let _ = buf.into_raw();
             S_OK
         }
         Some(Err(hr)) => hr,
@@ -2398,25 +2411,13 @@ unsafe extern "win64" fn block_map_begin_flush(
         Ok(p) => p,
         Err(hr) => return hr,
     };
-    let callback = match GuestComRef::retain_callback(p_callback, E_INVALIDARG) {
-        Ok(c) => c,
+    let (callback, state_ref) = match retain_targets(p_callback, punk_state) {
+        Ok(pair) => pair,
         Err(hr) => return hr,
     };
-    let state_ref = if punk_state.is_null() {
-        None
-    } else {
-        if let Err(hr) = validate_optional_unknown(punk_state) {
-            return hr;
-        }
-        let retained = match GuestComRef::retain_unknown(punk_state) {
-            Ok(s) => s,
-            Err(hr) => return hr,
-        };
-        if let Err(hr) = validate_async_callback(callback.as_ptr(), E_INVALIDARG) {
-            return hr;
-        }
-        Some(retained)
-    };
+    if !LIVE_BLOCK_MAPS.pin(this).is_some_and(|current| Arc::ptr_eq(&current, &state)) {
+        return E_INVALIDARG;
+    }
 
     // Re-check map state after guest `AddRef` reentry.
     {
@@ -2432,13 +2433,12 @@ unsafe extern "win64" fn block_map_begin_flush(
         state: state_ref,
         _permit: permit,
     });
-    let worker = match LIVE_FLUSH_JOBS.alloc(flush_job_vtable(), job) {
+    let worker = match LIVE_FLUSH_JOBS.alloc(flush_job_vtable(), Arc::clone(&job)) {
         Ok(w) => w,
         Err(hr) => return hr,
     };
     let hr = MFPutWorkItem(MFASYNC_CALLBACK_QUEUE_IO, worker, null_mut());
-    let (_, dropped) = LIVE_FLUSH_JOBS.release(worker);
-    drop(dropped);
+    LIVE_FLUSH_JOBS.release_pinned(worker, &job);
     hr
 }
 
@@ -2449,7 +2449,7 @@ unsafe extern "win64" fn block_map_end_flush(
     let Some(state) = LIVE_BLOCK_MAPS.pin(this) else {
         return E_INVALIDARG;
     };
-    let Some(pinned_result) = pin_native_async_result(p_result) else {
+    let Some(pinned_result) = pin_native_result(p_result) else {
         return E_INVALIDARG;
     };
     let Some(done) = async_extension(pinned_result.as_ptr())
@@ -2509,26 +2509,57 @@ pub unsafe extern "win64" fn MFCreateFileBlockMap(
     dw_flags_and_attributes: u32,
     pp_block_map: *mut *mut c_void,
 ) -> HRESULT {
-    if pp_block_map.is_null() || write_checked(pp_block_map, null_mut()).is_err() {
+    let Ok(out_map) = capture_out(pp_block_map) else {
         return E_POINTER;
+    };
+    if !lp_security_attributes.is_null()
+        && spans_overlap(
+            pp_block_map as usize,
+            size_of::<*mut c_void>(),
+            lp_security_attributes as usize,
+            SECURITY_ATTRIBUTES_WIN64_SIZE,
+        )
+    {
+        return E_INVALIDARG;
     }
     if cb_block_size == 0
         || cb_block_size > MAX_BLOCK_SIZE
         || lp_file_name.is_null()
         || (dw_share_mode & FILE_SHARE_WRITE) != 0
     {
+        let _ = out_map.publish(None, || pp_block_map.write_unaligned(null_mut()));
         return E_INVALIDARG;
     }
     if !lp_security_attributes.is_null()
         && !readable_bytes(lp_security_attributes.cast(), SECURITY_ATTRIBUTES_WIN64_SIZE)
     {
+        let _ = out_map.publish(None, || pp_block_map.write_unaligned(null_mut()));
         return E_POINTER;
     }
 
     let raw_name = match read_guest_wide(lp_file_name, MAX_PATH_CHARS) {
         Ok(s) => s,
-        Err(hr) => return hr,
+        Err(hr) => {
+            let _ = out_map.publish(None, || pp_block_map.write_unaligned(null_mut()));
+            return hr;
+        }
     };
+    let name_bytes = raw_name
+        .encode_utf16()
+        .count()
+        .saturating_add(1)
+        .saturating_mul(size_of::<u16>());
+    if spans_overlap(
+        pp_block_map as usize,
+        size_of::<*mut c_void>(),
+        lp_file_name as usize,
+        name_bytes,
+    ) {
+        return E_INVALIDARG;
+    }
+    if !out_map.publish(None, || pp_block_map.write_unaligned(null_mut())) {
+        return E_POINTER;
+    }
     if raw_name.is_empty() || is_remote_or_device_path(&raw_name) {
         return E_INVALIDARG;
     }
@@ -2646,6 +2677,7 @@ pub unsafe extern "win64" fn MFCreateFileBlockMap(
 
     let state = Arc::new(FileBlockMapState {
         owner_id: NEXT_OWNER_ID.fetch_add(1, Ordering::Relaxed),
+        cache_claimed: AtomicBool::new(false),
         block_size,
         can_read,
         can_write,
@@ -2670,7 +2702,7 @@ pub unsafe extern "win64" fn MFCreateFileBlockMap(
         Ok(p) => p,
         Err(hr) => return hr,
     };
-    if write_checked(pp_block_map, raw).is_err() {
+    if !out_map.publish(None, || pp_block_map.write_unaligned(raw)) {
         let dropped = LIVE_BLOCK_MAPS.revoke(raw);
         drop(dropped);
         return E_POINTER;
@@ -2686,7 +2718,7 @@ pub unsafe extern "win64" fn MFCreateFileBlockMap(
 mod tests {
     use super::*;
     use crate::com::{
-        com_add_ref, com_call_qi, com_call_release, com_call_slot_raw, com_release, qi_helper,
+        com_add_ref, com_call_qi, com_call_release, com_call_slot, com_call_slot_raw, ComPtr, com_release, qi_helper,
         ComObj,
     };
     use crate::kernel32::memory::{VirtualAlloc, VirtualFree, VirtualProtect};
@@ -2694,9 +2726,8 @@ mod tests {
     use crate::misc::mfplat::IID_IMFAttributes;
     use crate::misc::mfreadwrite::IID_IMFByteStream;
     use std::ptr::null;
-    use std::sync::atomic::AtomicBool;
     use std::sync::mpsc;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     static SERIAL: Mutex<()> = Mutex::new(());
     static FIXTURE_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -2909,6 +2940,7 @@ mod tests {
     /// operation pins.
     enum HostileAction {
         CorruptSelfVtbl(*const usize),
+        ReplaceStateTable(*mut *const usize, *const usize),
         ProtectOutputReadOnly(*mut c_void),
         ReleaseOwner(*mut c_void),
     }
@@ -2945,6 +2977,9 @@ mod tests {
                     HostileAction::CorruptSelfVtbl(bad_vtbl) => {
                         (*this).vtbl = bad_vtbl;
                     }
+                    HostileAction::ReplaceStateTable(state, replacement) => {
+                        state.write_unaligned(replacement);
+                    }
                     HostileAction::ProtectOutputReadOnly(page) => {
                         let mut old = 0u32;
                         let _ = VirtualProtect(page, PAGE_STRIDE, PAGE_READONLY, &mut old);
@@ -2956,6 +2991,29 @@ mod tests {
             }
         }
         r
+    }
+
+    #[test]
+    fn callback_cannot_substitute_state_before_its_first_addref() {
+        unsafe {
+            let make = |action| ComObj::new(hostile_cb_vtable(), HostileCallbackState {
+                action: Mutex::new(action),
+                saved_vtbl: hostile_cb_vtable(),
+                addref_calls: AtomicUsize::new(0),
+                release_calls: AtomicUsize::new(0),
+                done: None,
+            });
+            let state = make(None);
+            // Even an identical copy at a different address is a new table.
+            let replacement = hostile_cb_vtable().cast::<[usize; 5]>().read_unaligned();
+            let cb = make(Some(HostileAction::ReplaceStateTable(state.cast(), replacement.as_ptr())));
+            assert!(matches!(retain_targets(cb.cast(), state.cast()), Err(E_POINTER)));
+            assert_eq!(ComObj::inner(state).addref_calls.load(Ordering::Acquire), 0);
+            assert_eq!(ComObj::inner(cb).release_calls.load(Ordering::Acquire), 1);
+            (*state).vtbl = hostile_cb_vtable();
+            ComObj::release(cb);
+            ComObj::release(state);
+        }
     }
 
     unsafe extern "win64" fn hostile_cb_release(this: *mut ComObj<HostileCallbackState>) -> u32 {
@@ -4320,6 +4378,870 @@ mod tests {
             drop(race_map);
             let final_len = std::fs::metadata(fx.root.join("race.dat")).unwrap().len();
             assert_eq!(final_len % 4096, 0);
+        }
+    }
+
+    #[test]
+    fn unloaded_get_block_does_not_cache_zeroes_and_load_writeback_is_ordered() {
+        let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _platform = crate::misc::mf::tests::TestPlatform::start();
+        let fx = TempDirFixture::new("unloaded_race");
+        let file_win = format!("{}\\unloaded.dat", fx.win_prefix);
+        let file_w = encode_wide_z(&file_win);
+
+        unsafe {
+            let (tx, rx) = mpsc::channel::<ComPtr>();
+            let cb = ComPtr::from_raw(ComObj::new(simple_cb_vtable(), tx).cast()).unwrap();
+
+            // Seed block 0 on disk with persisted non-zero bytes.
+            let map1 = receive_com(|out| {
+                MFCreateFileBlockMap(
+                    4096,
+                    file_w.as_ptr(),
+                    GENERIC_READ | GENERIC_WRITE,
+                    FILE_SHARE_READ,
+                    null_mut(),
+                    CREATE_ALWAYS,
+                    FILE_ATTRIBUTE_NORMAL,
+                    out,
+                )
+            })
+            .unwrap();
+            let mut block_size = 0u32;
+            assert_eq!(
+                com_call_slot(map1.as_ptr(), 4, (&raw mut block_size) as u64, 0, 0),
+                S_OK
+            );
+            let mut idx0 = 0u32;
+            let mut b0_raw: *mut c_void = null_mut();
+            assert_eq!(
+                com_call_slot(
+                    map1.as_ptr(),
+                    5,
+                    (&raw mut idx0) as u64,
+                    (&raw mut b0_raw) as u64,
+                    0,
+                ),
+                S_OK
+            );
+            let b0 = ComPtr::from_raw(b0_raw).unwrap();
+            let mut p0: *mut u8 = null_mut();
+            assert_eq!(com_call_slot(b0.as_ptr(), 3, (&raw mut p0) as u64, 0, 0), S_OK);
+            let persisted = b"PERSISTED-UNLOADED-CHECK!";
+            std::ptr::copy_nonoverlapping(persisted.as_ptr(), p0, persisted.len());
+            assert_eq!(com_call_slot(b0.as_ptr(), 4, 0, 0, 0), S_OK);
+            assert_eq!(com_call_slot(map1.as_ptr(), 7, b0.as_ptr() as u64, 0, 0), S_OK);
+            drop(b0);
+            assert_eq!(com_call_slot(map1.as_ptr(), 13, 0, 0, 0), S_OK);
+            drop(map1);
+
+            // Reopen OPEN_EXISTING and verify GetBlock(0, 0) does not cache zeroes as loaded.
+            let map2 = receive_com(|out| {
+                MFCreateFileBlockMap(
+                    block_size,
+                    file_w.as_ptr(),
+                    GENERIC_READ | GENERIC_WRITE,
+                    FILE_SHARE_READ,
+                    null_mut(),
+                    OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL,
+                    out,
+                )
+            })
+            .unwrap();
+
+            let mut unloaded_raw: *mut c_void = null_mut();
+            assert_eq!(
+                com_call_slot(map2.as_ptr(), 8, 0, 0, (&raw mut unloaded_raw) as u64),
+                S_OK
+            );
+            let unloaded = ComPtr::from_raw(unloaded_raw).unwrap();
+
+            // Cache-only GetBlock(0, 1) must still miss while block 0 is unloaded.
+            let mut miss_raw: *mut c_void = 1usize as *mut c_void;
+            assert_eq!(
+                com_call_slot(map2.as_ptr(), 8, 0, 1, (&raw mut miss_raw) as u64),
+                MF_E_INVALIDREQUEST
+            );
+            assert!(miss_raw.is_null());
+
+            // BeginGetBlock(0, 1) must read persisted disk bytes instead of returning zeroes.
+            assert_eq!(
+                com_call_slot_raw(map2.as_ptr(), 9, &[0, 1, cb.as_ptr() as u64, 0]).unwrap()
+                    as HRESULT,
+                S_OK
+            );
+            let load_res = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let mut loaded_raw: *mut c_void = null_mut();
+            assert_eq!(
+                com_call_slot(
+                    map2.as_ptr(),
+                    10,
+                    load_res.as_ptr() as u64,
+                    (&raw mut loaded_raw) as u64,
+                    0,
+                ),
+                S_OK
+            );
+            let loaded = ComPtr::from_raw(loaded_raw).unwrap();
+            let mut p_loaded: *mut u8 = null_mut();
+            assert_eq!(
+                com_call_slot(loaded.as_ptr(), 3, (&raw mut p_loaded) as u64, 0, 0),
+                S_OK
+            );
+            let mut got = vec![0u8; persisted.len()];
+            std::ptr::copy_nonoverlapping(p_loaded, got.as_mut_ptr(), persisted.len());
+            assert_eq!(&got[..], persisted);
+            assert_eq!(com_call_slot(loaded.as_ptr(), 4, 0, 0, 0), S_OK);
+
+            // Once loaded, cache-only GetBlock(0, 1) succeeds.
+            let mut hit_raw: *mut c_void = null_mut();
+            assert_eq!(
+                com_call_slot(map2.as_ptr(), 8, 0, 1, (&raw mut hit_raw) as u64),
+                S_OK
+            );
+            com_call_release(hit_raw);
+            drop(loaded);
+            drop(unloaded);
+
+            // Verify BeginGetBlock(0, 0) also does not cache zeroes as loaded on existing disk block.
+            assert_eq!(
+                com_call_slot_raw(map2.as_ptr(), 9, &[0, 0, cb.as_ptr() as u64, 0]).unwrap()
+                    as HRESULT,
+                S_OK
+            );
+            let async_unloaded_res = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let mut async_unloaded_raw: *mut c_void = null_mut();
+            assert_eq!(
+                com_call_slot(
+                    map2.as_ptr(),
+                    10,
+                    async_unloaded_res.as_ptr() as u64,
+                    (&raw mut async_unloaded_raw) as u64,
+                    0,
+                ),
+                S_OK
+            );
+            let async_unloaded = ComPtr::from_raw(async_unloaded_raw).unwrap();
+
+            assert_eq!(
+                com_call_slot(map2.as_ptr(), 8, 0, 1, (&raw mut miss_raw) as u64),
+                MF_E_INVALIDREQUEST
+            );
+            assert_eq!(
+                com_call_slot_raw(map2.as_ptr(), 9, &[0, 1, cb.as_ptr() as u64, 0]).unwrap()
+                    as HRESULT,
+                S_OK
+            );
+            let load_res2 = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let mut loaded_raw2: *mut c_void = null_mut();
+            assert_eq!(
+                com_call_slot(
+                    map2.as_ptr(),
+                    10,
+                    load_res2.as_ptr() as u64,
+                    (&raw mut loaded_raw2) as u64,
+                    0,
+                ),
+                S_OK
+            );
+            let loaded2 = ComPtr::from_raw(loaded_raw2).unwrap();
+            let mut p_loaded2: *mut u8 = null_mut();
+            assert_eq!(
+                com_call_slot(loaded2.as_ptr(), 3, (&raw mut p_loaded2) as u64, 0, 0),
+                S_OK
+            );
+            std::ptr::copy_nonoverlapping(p_loaded2, got.as_mut_ptr(), persisted.len());
+            assert_eq!(&got[..], persisted);
+            assert_eq!(com_call_slot(loaded2.as_ptr(), 4, 0, 0, 0), S_OK);
+            drop(loaded2);
+            drop(async_unloaded);
+
+            // Load/writeback ordering: writer commits monotonically increasing byte fills
+            // and drops buffers (triggering writeback); reader loads concurrently via
+            // LocalBlockMap::load and must never observe stale regression or torn contents.
+            let local = LocalBlockMap::pin(map2.as_ptr()).unwrap();
+            assert!(local.is_open());
+            assert!(local.live(map2.as_ptr()));
+
+            // Initialize block 0 to 0 before starting monotonic stress.
+            let mut init_raw: *mut c_void = null_mut();
+            assert_eq!(
+                com_call_slot(map2.as_ptr(), 8, 0, 0, (&raw mut init_raw) as u64),
+                S_OK
+            );
+            let mut p_init: *mut u8 = null_mut();
+            assert_eq!(com_call_slot(init_raw, 3, (&raw mut p_init) as u64, 0, 0), S_OK);
+            std::ptr::write_bytes(p_init, 0, block_size as usize);
+            assert_eq!(com_call_slot(init_raw, 4, 0, 0, 0), S_OK);
+            assert_eq!(com_call_slot(map2.as_ptr(), 7, init_raw as u64, 0, 0), S_OK);
+            com_call_release(init_raw);
+
+            let writer_done = Arc::new(AtomicBool::new(false));
+            let writer_done_t = Arc::clone(&writer_done);
+            let writer_map = map2.clone();
+            let bs_usize = block_size as usize;
+            let writer = std::thread::spawn(move || {
+                let writer_local = LocalBlockMap::pin(writer_map.as_ptr()).unwrap();
+                for seq in 1u8..=32 {
+                    let b_raw = writer_local.load(0).unwrap();
+                    let mut ptr: *mut u8 = null_mut();
+                    assert_eq!(com_call_slot(b_raw, 3, (&raw mut ptr) as u64, 0, 0), S_OK);
+                    std::ptr::write_bytes(ptr, seq, bs_usize);
+                    assert_eq!(com_call_slot(b_raw, 4, 0, 0, 0), S_OK);
+                    assert_eq!(com_call_slot(writer_map.as_ptr(), 7, b_raw as u64, 0, 0), S_OK);
+                    com_call_release(b_raw);
+                }
+                writer_done_t.store(true, Ordering::Release);
+            });
+
+            let mut max_seen = 0u8;
+            while !writer_done.load(Ordering::Acquire) {
+                let raw = local.load(0).unwrap();
+                let mut ptr: *mut u8 = null_mut();
+                assert_eq!(com_call_slot(raw, 3, (&raw mut ptr) as u64, 0, 0), S_OK);
+                let first = ptr.read_unaligned();
+                assert!(first >= max_seen, "observed stale regression {first} < {max_seen}");
+                max_seen = first;
+                assert_eq!(com_call_slot(raw, 4, 0, 0, 0), S_OK);
+                com_call_release(raw);
+            }
+            writer.join().unwrap();
+
+            let final_raw = local.load(0).unwrap();
+            let mut p_final: *mut u8 = null_mut();
+            assert_eq!(com_call_slot(final_raw, 3, (&raw mut p_final) as u64, 0, 0), S_OK);
+            let mut final_bytes = vec![0u8; bs_usize];
+            std::ptr::copy_nonoverlapping(p_final, final_bytes.as_mut_ptr(), bs_usize);
+            assert!(final_bytes.iter().all(|&b| b == 32));
+            assert_eq!(com_call_slot(final_raw, 4, 0, 0, 0), S_OK);
+            com_call_release(final_raw);
+
+            // Verify LocalBlockMap::{close, is_open, release_pinned} (including tampered header).
+            local.close();
+            assert!(!local.is_open());
+            let mut closed_raw: *mut c_void = null_mut();
+            assert_eq!(
+                com_call_slot(map2.as_ptr(), 8, 0, 0, (&raw mut closed_raw) as u64),
+                MF_E_SHUTDOWN
+            );
+
+            let map2_raw = map2.into_raw();
+            map2_raw.cast::<usize>().write_unaligned(0xDEAD_BEEF);
+            local.release_pinned(map2_raw);
+            assert!(!local.live(map2_raw));
+            assert_eq!(block_map_add_ref(map2_raw), 0);
+        }
+    }
+
+    #[test]
+    fn create_file_buffer_failure_does_not_leak_active_buffers_or_block_count() {
+        let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _platform = crate::misc::mf::tests::TestPlatform::start();
+        let fx = TempDirFixture::new("buf_alloc_fail");
+        let target_w = encode_wide_z(&format!("{}\\target.dat", fx.win_prefix));
+
+        struct BufferTableFiller(Vec<*mut c_void>);
+        impl Drop for BufferTableFiller {
+            fn drop(&mut self) {
+                for ptr in self.0.drain(..) {
+                    let dropped = LIVE_FILE_BUFFERS.revoke(ptr);
+                    drop(dropped);
+                }
+            }
+        }
+
+        unsafe {
+            let pages = GuardPages::new();
+            let (tx, rx) = mpsc::channel::<ComPtr>();
+            let cb = ComPtr::from_raw(ComObj::new(simple_cb_vtable(), tx).cast()).unwrap();
+
+            let map = receive_com(|out| {
+                MFCreateFileBlockMap(
+                    4096,
+                    target_w.as_ptr(),
+                    GENERIC_READ | GENERIC_WRITE,
+                    FILE_SHARE_READ,
+                    null_mut(),
+                    CREATE_ALWAYS,
+                    FILE_ATTRIBUTE_NORMAL,
+                    out,
+                )
+            })
+            .unwrap();
+
+            // Create block 0 with ppBuffer = NULL so block_count == 1 and active_buffers == 0.
+            let mut idx0 = 99u32;
+            assert_eq!(com_call_slot(map.as_ptr(), 5, (&raw mut idx0) as u64, 0, 0), S_OK);
+            assert_eq!(idx0, 0);
+
+            // Exhaust LIVE_FILE_BUFFERS cleanly using unregistered dummy entries.
+            let map_state = LIVE_BLOCK_MAPS.pin(map.as_ptr()).unwrap();
+            let dummy_data = Arc::new(BlockData::new_zeroed(4096).unwrap());
+            let mut filler = BufferTableFiller(Vec::new());
+            loop {
+                let st = Arc::new(FileBufferState {
+                    map: Arc::clone(&map_state),
+                    index: 0,
+                    data: Arc::clone(&dummy_data),
+                    registered: AtomicBool::new(false),
+                });
+                match LIVE_FILE_BUFFERS.alloc(file_buffer_vtable(), st) {
+                    Ok(raw) => filler.0.push(raw),
+                    Err(hr) => {
+                        assert_eq!(hr, E_OUTOFMEMORY);
+                        break;
+                    }
+                }
+            }
+            assert!(!filler.0.is_empty());
+
+            // 1. CreateBlock(&idx, &buf) fails with E_OUTOFMEMORY without leaking block_count.
+            let mut idx1 = 99u32;
+            let mut buf_out: *mut c_void = 1usize as *mut c_void;
+            assert_eq!(
+                com_call_slot(
+                    map.as_ptr(),
+                    5,
+                    (&raw mut idx1) as u64,
+                    (&raw mut buf_out) as u64,
+                    0,
+                ),
+                E_OUTOFMEMORY
+            );
+            assert!(buf_out.is_null());
+            let mut cnt = 0u32;
+            assert_eq!(com_call_slot(map.as_ptr(), 3, (&raw mut cnt) as u64, 0, 0), S_OK);
+            assert_eq!(cnt, 1);
+
+            // 2. GetBlock(0, 0) fails with E_OUTOFMEMORY without leaking active_buffers.
+            assert_eq!(
+                com_call_slot(map.as_ptr(), 8, 0, 0, (&raw mut buf_out) as u64),
+                E_OUTOFMEMORY
+            );
+            assert!(buf_out.is_null());
+
+            // 3. BeginGetBlock(0, 1) -> EndGetBlock fails with E_OUTOFMEMORY without leaking.
+            assert_eq!(
+                com_call_slot_raw(map.as_ptr(), 9, &[0, 1, cb.as_ptr() as u64, 0]).unwrap()
+                    as HRESULT,
+                S_OK
+            );
+            let res = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(
+                com_call_slot(
+                    map.as_ptr(),
+                    10,
+                    res.as_ptr() as u64,
+                    (&raw mut buf_out) as u64,
+                    0,
+                ),
+                E_OUTOFMEMORY
+            );
+            assert!(buf_out.is_null());
+
+            drop(filler);
+
+            // TrimEndingBlocks(1) MUST succeed, proving zero active_buffers were leaked.
+            assert_eq!(com_call_slot(map.as_ptr(), 6, 1, 0, 0), S_OK);
+            assert_eq!(com_call_slot(map.as_ptr(), 3, (&raw mut cnt) as u64, 0, 0), S_OK);
+            assert_eq!(cnt, 0);
+
+            // Read-only ppBuffer in CreateBlock fails with E_POINTER and does not bump block_count.
+            assert_eq!(
+                com_call_slot(map.as_ptr(), 5, (&raw mut idx0) as u64, pages.ro as u64, 0),
+                E_POINTER
+            );
+            assert_eq!(com_call_slot(map.as_ptr(), 3, (&raw mut cnt) as u64, 0, 0), S_OK);
+            assert_eq!(cnt, 0);
+
+            assert_eq!(com_call_slot(map.as_ptr(), 13, 0, 0, 0), S_OK);
+        }
+    }
+
+    #[test]
+    fn overlap_validation_for_outputs() {
+        let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _platform = crate::misc::mf::tests::TestPlatform::start();
+        let fx = TempDirFixture::new("overlap");
+        let file_win = format!("{}\\overlap.dat", fx.win_prefix);
+        std::fs::write(fx.root.join("sample.bin"), b"OVERLAP-124").unwrap();
+        let sample_url = format!("file:///{}/sample.bin", fx.win_prefix.replace('\\', "/"));
+
+        unsafe {
+            let (tx, rx) = mpsc::channel::<ComPtr>();
+            let cb = ComPtr::from_raw(ComObj::new(simple_cb_vtable(), tx).cast()).unwrap();
+
+            // 1. MFCreateFileBlockMap output overlapping lpFileName or lpSecurityAttributes.
+            let mut name_w = encode_wide_z(&file_win);
+            assert_eq!(
+                MFCreateFileBlockMap(
+                    4096,
+                    name_w.as_ptr(),
+                    GENERIC_READ | GENERIC_WRITE,
+                    FILE_SHARE_READ,
+                    null_mut(),
+                    CREATE_ALWAYS,
+                    FILE_ATTRIBUTE_NORMAL,
+                    name_w.as_mut_ptr().cast(),
+                ),
+                E_INVALIDARG
+            );
+            let mut sec_attr = [0u8; SECURITY_ATTRIBUTES_WIN64_SIZE];
+            assert_eq!(
+                MFCreateFileBlockMap(
+                    4096,
+                    name_w.as_ptr(),
+                    GENERIC_READ | GENERIC_WRITE,
+                    FILE_SHARE_READ,
+                    sec_attr.as_mut_ptr().cast(),
+                    CREATE_ALWAYS,
+                    FILE_ATTRIBUTE_NORMAL,
+                    sec_attr.as_mut_ptr().add(8).cast(),
+                ),
+                E_INVALIDARG
+            );
+
+            // Create valid map & block 0 for COM method overlap checks.
+            let map = receive_com(|out| {
+                MFCreateFileBlockMap(
+                    4096,
+                    name_w.as_ptr(),
+                    GENERIC_READ | GENERIC_WRITE,
+                    FILE_SHARE_READ,
+                    null_mut(),
+                    CREATE_ALWAYS,
+                    FILE_ATTRIBUTE_NORMAL,
+                    out,
+                )
+            })
+            .unwrap();
+
+            // 2. CreateBlock overlapping pdwBlockIndex and ppBuffer.
+            let mut overlap_storage = [0u8; 16];
+            assert_eq!(
+                com_call_slot(
+                    map.as_ptr(),
+                    5,
+                    overlap_storage.as_mut_ptr() as u64,
+                    overlap_storage.as_mut_ptr().add(2) as u64,
+                    0,
+                ),
+                E_INVALIDARG
+            );
+            let mut cnt = 99u32;
+            assert_eq!(com_call_slot(map.as_ptr(), 3, (&raw mut cnt) as u64, 0, 0), S_OK);
+            assert_eq!(cnt, 0);
+
+            // Create block 0 cleanly and verify IMFMediaBuffer::Lock pairwise overlaps.
+            let mut idx0 = 0u32;
+            let mut buf_raw: *mut c_void = null_mut();
+            assert_eq!(
+                com_call_slot(
+                    map.as_ptr(),
+                    5,
+                    (&raw mut idx0) as u64,
+                    (&raw mut buf_raw) as u64,
+                    0,
+                ),
+                S_OK
+            );
+            let buf = ComPtr::from_raw(buf_raw).unwrap();
+            let mut pb: *mut u8 = null_mut();
+            let mut len_overlap = [0u8; 8];
+            assert_eq!(
+                com_call_slot(
+                    buf.as_ptr(),
+                    3,
+                    (&raw mut pb) as u64,
+                    len_overlap.as_mut_ptr() as u64,
+                    len_overlap.as_mut_ptr() as u64,
+                ),
+                E_INVALIDARG
+            );
+            assert_eq!(
+                com_call_slot(
+                    buf.as_ptr(),
+                    3,
+                    (&raw mut pb) as u64,
+                    len_overlap.as_mut_ptr() as u64,
+                    len_overlap.as_mut_ptr().add(2) as u64,
+                ),
+                E_INVALIDARG
+            );
+            assert_eq!(
+                com_call_slot(
+                    buf.as_ptr(),
+                    3,
+                    overlap_storage.as_mut_ptr() as u64,
+                    overlap_storage.as_mut_ptr().add(4) as u64,
+                    0,
+                ),
+                E_INVALIDARG
+            );
+            drop(buf);
+
+            // 3. EndGetBlock ppBuffer overlapping pResult does not consume async result.
+            assert_eq!(
+                com_call_slot_raw(map.as_ptr(), 9, &[0, 1, cb.as_ptr() as u64, 0]).unwrap()
+                    as HRESULT,
+                S_OK
+            );
+            let res = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(
+                com_call_slot(
+                    map.as_ptr(),
+                    10,
+                    res.as_ptr() as u64,
+                    res.as_ptr() as u64,
+                    0,
+                ),
+                E_INVALIDARG
+            );
+            let mut ok_buf: *mut c_void = null_mut();
+            assert_eq!(
+                com_call_slot(
+                    map.as_ptr(),
+                    10,
+                    res.as_ptr() as u64,
+                    (&raw mut ok_buf) as u64,
+                    0,
+                ),
+                S_OK
+            );
+            com_call_release(ok_buf);
+
+            // 4. FileSchemePlugin::BeginCreateObject ppCancelCookie overlapping callback or URL.
+            let plugin = receive_com(|p| MFCreateFileSchemePlugin(&IID_IMF_SCHEME_HANDLER, p))
+                .unwrap();
+            let mut url_w = encode_wide_z(&sample_url);
+            assert_eq!(
+                com_call_slot_raw(
+                    plugin.as_ptr(),
+                    3,
+                    &[
+                        url_w.as_ptr() as u64,
+                        0,
+                        0,
+                        cb.as_ptr() as u64,
+                        cb.as_ptr() as u64,
+                        0,
+                    ],
+                )
+                .unwrap() as HRESULT,
+                E_INVALIDARG
+            );
+            assert_eq!(
+                com_call_slot_raw(
+                    plugin.as_ptr(),
+                    3,
+                    &[
+                        url_w.as_ptr() as u64,
+                        0,
+                        0,
+                        url_w.as_mut_ptr() as u64,
+                        cb.as_ptr() as u64,
+                        0,
+                    ],
+                )
+                .unwrap() as HRESULT,
+                E_INVALIDARG
+            );
+            assert_eq!(com_call_slot(map.as_ptr(), 13, 0, 0, 0), S_OK);
+        }
+    }
+
+    struct SwapWatchState {
+        swap_on_call: usize,
+        target_obj: AtomicUsize,
+        swap_vtbl: *const usize,
+        saved_vtbl: *const usize,
+        return_zero_addref: bool,
+        addref_calls: AtomicUsize,
+        orig_release_calls: AtomicUsize,
+        orig_invoke_calls: AtomicUsize,
+        swap_release_calls: AtomicUsize,
+        swap_invoke_calls: AtomicUsize,
+        swapped_tx: Option<mpsc::Sender<()>>,
+    }
+
+    unsafe impl Send for SwapWatchState {}
+    unsafe impl Sync for SwapWatchState {}
+
+    unsafe extern "win64" fn watch_cb_qi(
+        this: *mut ComObj<SwapWatchState>,
+        riid: *const Guid,
+        ppv: *mut *mut c_void,
+    ) -> HRESULT {
+        qi_helper(this, riid, ppv, &[IID_IMFAsyncCallback])
+    }
+
+    unsafe extern "win64" fn watch_cb_add_ref(this: *mut ComObj<SwapWatchState>) -> u32 {
+        let st = ComObj::inner(this);
+        let call_idx = st.addref_calls.fetch_add(1, Ordering::AcqRel);
+        if st.return_zero_addref {
+            return 0;
+        }
+        let r = com_add_ref(this);
+        if call_idx == st.swap_on_call {
+            let target = st.target_obj.load(Ordering::Acquire);
+            if target != 0 {
+                (target as *mut *const usize).write_unaligned(st.swap_vtbl);
+            } else {
+                (*this).vtbl = st.swap_vtbl;
+            }
+            if let Some(ref tx) = st.swapped_tx {
+                let _ = tx.send(());
+            }
+        }
+        r
+    }
+
+    unsafe extern "win64" fn watch_cb_orig_release(this: *mut ComObj<SwapWatchState>) -> u32 {
+        ComObj::inner(this)
+            .orig_release_calls
+            .fetch_add(1, Ordering::AcqRel);
+        com_release(this)
+    }
+
+    unsafe extern "win64" fn watch_cb_swap_release(this: *mut ComObj<SwapWatchState>) -> u32 {
+        ComObj::inner(this)
+            .swap_release_calls
+            .fetch_add(1, Ordering::AcqRel);
+        com_release(this)
+    }
+
+    unsafe extern "win64" fn watch_cb_params(
+        _this: *mut ComObj<SwapWatchState>,
+        _flags: *mut u32,
+        _queue: *mut u32,
+    ) -> HRESULT {
+        E_NOTIMPL
+    }
+
+    unsafe extern "win64" fn watch_cb_orig_invoke(
+        this: *mut ComObj<SwapWatchState>,
+        _result: *mut c_void,
+    ) -> HRESULT {
+        ComObj::inner(this)
+            .orig_invoke_calls
+            .fetch_add(1, Ordering::AcqRel);
+        S_OK
+    }
+
+    unsafe extern "win64" fn watch_cb_swap_invoke(
+        this: *mut ComObj<SwapWatchState>,
+        _result: *mut c_void,
+    ) -> HRESULT {
+        ComObj::inner(this)
+            .swap_invoke_calls
+            .fetch_add(1, Ordering::AcqRel);
+        S_OK
+    }
+
+    fn watch_orig_vtable() -> *const usize {
+        static VTBL: OnceLock<[usize; 5]> = OnceLock::new();
+        register_vtable_once(&VTBL, || {
+            [
+                watch_cb_qi as *const () as usize,
+                watch_cb_add_ref as *const () as usize,
+                watch_cb_orig_release as *const () as usize,
+                watch_cb_params as *const () as usize,
+                watch_cb_orig_invoke as *const () as usize,
+            ]
+        })
+    }
+
+    fn watch_swap_vtable() -> *const usize {
+        static VTBL: OnceLock<[usize; 5]> = OnceLock::new();
+        register_vtable_once(&VTBL, || {
+            [
+                watch_cb_qi as *const () as usize,
+                watch_cb_add_ref as *const () as usize,
+                watch_cb_swap_release as *const () as usize,
+                watch_cb_params as *const () as usize,
+                watch_cb_swap_invoke as *const () as usize,
+            ]
+        })
+    }
+
+    #[test]
+    fn method_watch_rejects_vtable_swap_at_submission_and_dispatch() {
+        let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _platform = crate::misc::mf::tests::TestPlatform::start();
+        let fx = TempDirFixture::new("method_watch");
+        let file_w = encode_wide_z(&format!("{}\\watch.dat", fx.win_prefix));
+
+        unsafe {
+            let map = receive_com(|out| {
+                MFCreateFileBlockMap(
+                    4096,
+                    file_w.as_ptr(),
+                    GENERIC_READ | GENERIC_WRITE,
+                    FILE_SHARE_READ,
+                    null_mut(),
+                    CREATE_ALWAYS,
+                    FILE_ATTRIBUTE_NORMAL,
+                    out,
+                )
+            })
+            .unwrap();
+            let mut idx0 = 0u32;
+            assert_eq!(com_call_slot(map.as_ptr(), 5, (&raw mut idx0) as u64, 0, 0), S_OK);
+
+            // A. Callback swaps to ANOTHER valid executable vtable during AddRef at submission.
+            let cb_sub = ComObj::new(
+                watch_orig_vtable(),
+                SwapWatchState {
+                    swap_on_call: 0,
+                    target_obj: AtomicUsize::new(0),
+                    swap_vtbl: watch_swap_vtable(),
+                    saved_vtbl: watch_orig_vtable(),
+                    return_zero_addref: false,
+                    addref_calls: AtomicUsize::new(0),
+                    orig_release_calls: AtomicUsize::new(0),
+                    orig_invoke_calls: AtomicUsize::new(0),
+                    swap_release_calls: AtomicUsize::new(0),
+                    swap_invoke_calls: AtomicUsize::new(0),
+                    swapped_tx: None,
+                },
+            );
+            assert_eq!(
+                com_call_slot_raw(map.as_ptr(), 9, &[0, 1, cb_sub as u64, 0]).unwrap() as HRESULT,
+                E_POINTER
+            );
+            assert_eq!(
+                ComObj::inner(cb_sub).swap_release_calls.load(Ordering::Acquire),
+                0
+            );
+            assert_eq!(
+                ComObj::inner(cb_sub).swap_invoke_calls.load(Ordering::Acquire),
+                0
+            );
+            (*cb_sub).vtbl = ComObj::inner(cb_sub).saved_vtbl;
+            while ComObj::release(cb_sub) > 0 {}
+
+            // B. punkState AddRef swaps pCallback's vtable to another valid vtable at submission.
+            let cb_victim = ComObj::new(
+                watch_orig_vtable(),
+                SwapWatchState {
+                    swap_on_call: usize::MAX,
+                    target_obj: AtomicUsize::new(0),
+                    swap_vtbl: watch_swap_vtable(),
+                    saved_vtbl: watch_orig_vtable(),
+                    return_zero_addref: false,
+                    addref_calls: AtomicUsize::new(0),
+                    orig_release_calls: AtomicUsize::new(0),
+                    orig_invoke_calls: AtomicUsize::new(0),
+                    swap_release_calls: AtomicUsize::new(0),
+                    swap_invoke_calls: AtomicUsize::new(0),
+                    swapped_tx: None,
+                },
+            );
+            let st_attacker = ComObj::new(
+                watch_orig_vtable(),
+                SwapWatchState {
+                    swap_on_call: 0,
+                    target_obj: AtomicUsize::new(cb_victim as usize),
+                    swap_vtbl: watch_swap_vtable(),
+                    saved_vtbl: watch_orig_vtable(),
+                    return_zero_addref: false,
+                    addref_calls: AtomicUsize::new(0),
+                    orig_release_calls: AtomicUsize::new(0),
+                    orig_invoke_calls: AtomicUsize::new(0),
+                    swap_release_calls: AtomicUsize::new(0),
+                    swap_invoke_calls: AtomicUsize::new(0),
+                    swapped_tx: None,
+                },
+            );
+            assert_eq!(
+                com_call_slot_raw(map.as_ptr(), 9, &[0, 1, cb_victim as u64, st_attacker as u64])
+                    .unwrap() as HRESULT,
+                E_POINTER
+            );
+            assert_eq!(
+                ComObj::inner(cb_victim).swap_release_calls.load(Ordering::Acquire),
+                0
+            );
+            assert_eq!(
+                ComObj::inner(cb_victim).swap_invoke_calls.load(Ordering::Acquire),
+                0
+            );
+            (*cb_victim).vtbl = ComObj::inner(cb_victim).saved_vtbl;
+            while ComObj::release(cb_victim) > 0 {}
+            while ComObj::release(st_attacker) > 0 {}
+
+            // C. Callback swaps vtable on 2nd AddRef (inside MFCreateAsyncResult at dispatch).
+            let (swap_tx, swap_rx) = mpsc::channel::<()>();
+            let cb_disp = ComObj::new(
+                watch_orig_vtable(),
+                SwapWatchState {
+                    swap_on_call: 1,
+                    target_obj: AtomicUsize::new(0),
+                    swap_vtbl: watch_swap_vtable(),
+                    saved_vtbl: watch_orig_vtable(),
+                    return_zero_addref: false,
+                    addref_calls: AtomicUsize::new(0),
+                    orig_release_calls: AtomicUsize::new(0),
+                    orig_invoke_calls: AtomicUsize::new(0),
+                    swap_release_calls: AtomicUsize::new(0),
+                    swap_invoke_calls: AtomicUsize::new(0),
+                    swapped_tx: Some(swap_tx),
+                },
+            );
+            assert_eq!(
+                com_call_slot_raw(map.as_ptr(), 9, &[0, 1, cb_disp as u64, 0]).unwrap() as HRESULT,
+                S_OK
+            );
+            swap_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while PENDING_ASYNC_OPS.load(Ordering::Acquire) > 0 {
+                assert!(Instant::now() < deadline, "timed out waiting for async job cleanup");
+                std::thread::yield_now();
+            }
+            assert_eq!(
+                ComObj::inner(cb_disp).swap_invoke_calls.load(Ordering::Acquire),
+                0
+            );
+            assert_eq!(
+                ComObj::inner(cb_disp).orig_invoke_calls.load(Ordering::Acquire),
+                0
+            );
+            assert_eq!(
+                ComObj::inner(cb_disp).swap_release_calls.load(Ordering::Acquire),
+                0
+            );
+            (*cb_disp).vtbl = ComObj::inner(cb_disp).saved_vtbl;
+            while ComObj::release(cb_disp) > 0 {}
+
+            // D. Callback whose AddRef returns 0 is rejected without calling Release.
+            let cb_zero = ComObj::new(
+                watch_orig_vtable(),
+                SwapWatchState {
+                    swap_on_call: usize::MAX,
+                    target_obj: AtomicUsize::new(0),
+                    swap_vtbl: watch_swap_vtable(),
+                    saved_vtbl: watch_orig_vtable(),
+                    return_zero_addref: true,
+                    addref_calls: AtomicUsize::new(0),
+                    orig_release_calls: AtomicUsize::new(0),
+                    orig_invoke_calls: AtomicUsize::new(0),
+                    swap_release_calls: AtomicUsize::new(0),
+                    swap_invoke_calls: AtomicUsize::new(0),
+                    swapped_tx: None,
+                },
+            );
+            assert_eq!(
+                com_call_slot_raw(map.as_ptr(), 9, &[0, 1, cb_zero as u64, 0]).unwrap() as HRESULT,
+                E_POINTER
+            );
+            assert_eq!(
+                ComObj::inner(cb_zero).orig_release_calls.load(Ordering::Acquire),
+                0
+            );
+            while ComObj::release(cb_zero) > 0 {}
+
+            assert_eq!(com_call_slot(map.as_ptr(), 13, 0, 0, 0), S_OK);
         }
     }
 }

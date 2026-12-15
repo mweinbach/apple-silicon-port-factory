@@ -69,11 +69,14 @@ const VK_ESCAPE: usize = 0x1B;
 const MAX_DIALOG_ITEMS: usize = 4096;
 const MAX_TEMPLATE_STR_LEN: usize = 4096;
 
+type PostHandler = fn(&message::Queue, MSG) -> BOOL;
+
 #[derive(Debug)]
 struct DialogState {
     wow: Option<wow::Mirror>,
     proc_ansi: bool,
     cleanup: Option<fn(usize)>,
+    private_post: Option<(u32, PostHandler)>,
     unicode: Option<bool>,
     ended: bool,
     result: isize,
@@ -101,6 +104,22 @@ pub(crate) fn set_dialog_cleanup(hwnd: usize, cleanup: fn(usize)) -> bool {
     if dialog.cleanup.is_some() { return false; }
     dialog.cleanup = Some(cleanup);
     true
+}
+
+/// Native dialogs with a borrowed pointer in a private message must watch
+/// the allocation at PostMessage time, including posts from guest code.
+pub(crate) fn set_private_post(hwnd: usize, msg: u32, handler: PostHandler) -> bool {
+    let mut map = dialogs().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(d) = map.get_mut(&hwnd) else { return false };
+    if msg < wm::USER || d.private_post.is_some() || d.ended { return false; }
+    d.private_post = Some((msg, handler));
+    true
+}
+
+pub(super) fn private_post(hwnd: usize, msg: u32) -> Option<PostHandler> {
+    let map = dialogs().lock().unwrap_or_else(|e| e.into_inner());
+    let (id, handler) = map.get(&hwnd)?.private_post?;
+    (id == msg).then_some(handler)
 }
 
 /// Clean up dialog metadata when an HWND is freed. Removing the record
@@ -762,6 +781,7 @@ unsafe fn create_dialog_indirect_internal(
             wow: None,
             proc_ansi: ansi,
             cleanup: None,
+            private_post: None,
             unicode,
             ended: false,
             result: 0,

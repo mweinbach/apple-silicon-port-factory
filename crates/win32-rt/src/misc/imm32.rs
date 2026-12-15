@@ -33,6 +33,18 @@ pub use legacy::{
 };
 
 mod ctf;
+mod client469;
+pub use client469::CtfImmSetDefaultRemoteKeyboardLayout;
+// @exports CtfImmSetDefaultRemoteKeyboardLayout
+pub(crate) use ctf::clear_thread_state;
+mod flags273;
+mod compat314;
+// @exports CtfImmAppCompatEnableIMEonProtectedCode CtfImmGetCompatibleKeyboardLayout
+pub use compat314::{CtfImmAppCompatEnableIMEonProtectedCode, CtfImmGetCompatibleKeyboardLayout};
+// @exports CtfImmGetTMAEFlags
+pub use flags273::CtfImmGetTMAEFlags;
+// @exports CtfImmNotify
+pub use crate::misc::win32u::tsf295::CtfImmNotify;
 mod retail;
 // @exports CtfImmGetIMEFileName
 pub use retail::CtfImmGetIMEFileName;
@@ -519,6 +531,9 @@ pub unsafe extern "win64" fn ImmEnumInputContext(
 }
 
 pub unsafe extern "win64" fn ImmGetContext(hwnd: HWND) -> usize {
+    if !super::win32u::imm463::is_imm_enabled() {
+        return 0;
+    }
     let Some(window) = window::get(hwnd as usize) else {
         crate::teb::set_last_error(err::ERROR_INVALID_WINDOW_HANDLE);
         return 0;
@@ -567,6 +582,9 @@ pub(super) fn associate_context(hwnd: HWND, himc: usize, flags: u32) -> Option<(
         crate::teb::set_last_error(err::ERROR_INVALID_WINDOW_HANDLE);
         return None;
     };
+    if !super::win32u::imm463::require_imm() {
+        return None;
+    }
     let tid = crate::teb::thread_id();
     let owner = window.tid;
     if (himc != 0 || flags == IACE_DEFAULT) && owner != tid {
@@ -659,6 +677,9 @@ pub(super) fn create_input_context(client_ptr: usize) -> usize {
 }
 
 pub unsafe extern "win64" fn ImmCreateContext() -> usize {
+    if !super::win32u::imm463::is_imm_enabled() {
+        return 0;
+    }
     let himc = create_input_context(0);
     if himc != 0 && crate::user32::input::GetKeyboardLayout(0) != 0x0409_0409
         && !driver::ensure(himc)
@@ -670,6 +691,9 @@ pub unsafe extern "win64" fn ImmCreateContext() -> usize {
 }
 
 pub unsafe extern "win64" fn ImmDestroyContext(himc: usize) -> BOOL {
+    if !super::win32u::imm463::is_imm_enabled() {
+        return FALSE;
+    }
     destroy_input_context(himc, false)
 }
 
@@ -940,15 +964,24 @@ pub unsafe extern "win64" fn ImmGetDescriptionA(hkl: usize, buf: *mut u8, len: u
 }
 
 pub unsafe extern "win64" fn ImmGetIMEFileNameW(hkl: usize, buf: *mut u16, len: u32) -> u32 {
+    if let Some(written) = compat314::protected_code_ime_file_name_w(hkl, buf, len) {
+        return written;
+    }
     layout::query(hkl, "Ime File", buf.cast(), len, true)
 }
 
 pub unsafe extern "win64" fn ImmGetIMEFileNameA(hkl: usize, buf: *mut u8, len: u32) -> u32 {
+    if let Some(written) = compat314::protected_code_ime_file_name_a(hkl, buf, len) {
+        return written;
+    }
     layout::query(hkl, "Ime File", buf, len, false)
 }
 
 pub unsafe extern "win64" fn ImmIsIME(hkl: usize) -> BOOL {
-    layout::value(hkl, "Ime File").is_some_and(|name| !name.is_empty()) as BOOL
+    if layout::value(hkl, "Ime File").is_some_and(|name| !name.is_empty()) {
+        return TRUE;
+    }
+    compat314::protected_code_is_ime(hkl) as BOOL
 }
 
 pub unsafe extern "win64" fn ImmGetProperty(hkl: usize, index: u32) -> u32 {
@@ -1094,6 +1127,9 @@ pub(crate) fn initialize_window_context() {
 }
 
 pub unsafe extern "win64" fn ImmDisableIME(tid: u32) -> BOOL {
+    if !super::win32u::imm463::require_imm() {
+        return FALSE;
+    }
     let current = crate::teb::thread_id();
     let mut st = crate::thread::defer_lock(state());
     if tid == u32::MAX {

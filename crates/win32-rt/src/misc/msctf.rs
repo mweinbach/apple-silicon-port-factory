@@ -32,19 +32,32 @@ pub use mlng::{
     TF_GetMlngHKL, TF_GetMlngIconIndex, TF_InatExtractIcon, TF_InitMlngInfo, TF_MlngInfoCount,
 };
 mod retail;
+mod idle439;
+// @exports TF_CheckThreadInputIdle
+pub use idle439::TF_CheckThreadInputIdle;
+pub(crate) unsafe fn retire_thread_state(tid: u32) {
+    idle439::retire_thread_marshal_state(tid);
+}
+mod lang447;
+// @exports TF_GetLangIcon
+pub use lang447::TF_GetLangIcon;
+mod cuas376;
+// @exports TF_CUASAppFix
+pub use cuas376::TF_CUASAppFix;
 pub use retail::TF_GetThreadFlags;
 // @exports TF_GetThreadFlags
 mod system;
 // @exports TF_GetGlobalCompartment TF_GetInputScope TF_InvalidAssemblyListCache
-// @exports TF_CreateCicLoadMutex TF_InitSystem TF_IsCtfmonRunning
+// @exports TF_CreateCicLoadMutex TF_InitSystem TF_IsCtfmonRunning TF_RunInputCPL
 pub use system::{
     TF_CreateCicLoadMutex, TF_GetGlobalCompartment, TF_GetInputScope,
-    TF_InitSystem, TF_InvalidAssemblyListCache, TF_IsCtfmonRunning,
+    TF_InitSystem, TF_InvalidAssemblyListCache, TF_IsCtfmonRunning, TF_RunInputCPL,
 };
-pub(crate) use profiles::{hide_language_bar, restore_language_bar};
-pub(crate) use thread_mgr::{activate_text_services, deactivate_text_services, text_services_started};
+pub(crate) use profiles::{active_keyboard_tip, hide_language_bar, restore_language_bar};
+pub(crate) use thread_mgr::{activate_text_services, text_services_started, TimLease};
 mod range;
 mod thread_mgr;
+pub(crate) use thread_mgr::apply_tsf_focus_event;
 
 use abi::{
     read_guid_from_bytes, write_null_out, CLASS_E_NOAGGREGATION, CLSID_TF_CATEGORYMGR,

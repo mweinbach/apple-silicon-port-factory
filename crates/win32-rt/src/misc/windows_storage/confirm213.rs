@@ -138,14 +138,6 @@ fn interactive() -> bool {
         && !crate::macos::single_surface_mode()
 }
 
-fn has_active_guest_driver() -> bool {
-    misc::can_invoke_guest_hooks_on_this_thread()
-        && (misc::has_hooks(misc::WH_CALLWNDPROC)
-            || misc::has_hooks(misc::WH_GETMESSAGE)
-            || misc::has_hooks(misc::WH_MSGFILTER)
-            || misc::has_hooks(misc::WH_SYSMSGFILTER))
-}
-
 unsafe fn validate_owner(hwnd: HWND) -> Result<(), u32> {
     if hwnd.is_null() {
         return Ok(());
@@ -735,8 +727,8 @@ unsafe extern "win64" fn error_dialog_proc(
     }
 }
 
-unsafe fn present_error_dialog(owner: HWND, caption: &str, body: &str, style: u32) -> i32 {
-    if !interactive() && !has_active_guest_driver() {
+pub(in crate::misc) unsafe fn present_modal_dialog(owner: HWND, caption: &str, body: &str, style: u32) -> i32 {
+    if !interactive() && !misc::has_modal_driver() {
         set_last_error(ERROR_REQUIRES_INTERACTIVE_WINDOWSTATION);
         return 0;
     }
@@ -933,7 +925,7 @@ pub unsafe extern "win64" fn SHSysErrorMessageBox(
     drop(shell32_store);
 
     // Step 6: Present genuine guest Win32 modal dialog (no headless auto-acceptance).
-    present_error_dialog(hwnd, &caption, &body, fu_style)
+    present_modal_dialog(hwnd, &caption, &body, fu_style)
 }
 
 #[cfg(test)]

@@ -6,6 +6,7 @@
 //! (`aarch64-apple-ios`) with zero platform-specific UI frameworks.
 
 mod cache;
+pub(in crate::misc) use cache::fresh_header;
 mod callbacks;
 mod dates;
 mod http;

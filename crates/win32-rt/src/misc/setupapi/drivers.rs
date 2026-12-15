@@ -17,6 +17,11 @@ pub use apply::*;
 mod records;
 pub use records::*;
 
+mod selection;
+pub use selection::SetupDiSelectDevice;
+mod oem275;
+pub use oem275::SetupDiSelectOEMDrv;
+
 mod state;
 pub use state::{SetupDiChangeState, SetupDiUnremoveDevice};
 
@@ -25,6 +30,7 @@ const COMPAT: u32 = 2; // SPDIT_COMPATDRIVER
 const DI_ENUMSINGLEINF: u32 = 0x10000;
 const DI_COMPAT_FROM_CLASS: u32 = 0x80000;
 const DI_NODI_DEFAULTACTION: u32 = 0x0020_0000;
+const DIF_SELECTDEVICE: u32 = 1;
 const DIF_SELECTBESTCOMPATDRV: u32 = 0x17;
 const ERROR_DI_DO_DEFAULT: u32 = 0xe000_020e;
 const ERROR_CALL_NOT_IMPLEMENTED: u32 = 120;
@@ -531,14 +537,14 @@ pub unsafe extern "win64" fn SetupDiSelectBestCompatDrv(set: HANDLE, data: *mut 
 }
 
 unsafe fn class_request(function: u32, set: HANDLE, data: *mut u8) -> Result<(), u32> {
-    let (device, snapshot, flags) = with_driver_scope(set, data, |state, _, device| {
+    let (device, snapshot, flags, class) = with_driver_scope(set, data, |state, class, device| {
         let snapshot = device.map(|_| data.cast::<[u8; 32]>().read_unaligned());
-        Ok((device.cloned(), snapshot, state.flags))
+        Ok((device.cloned(), snapshot, state.flags, class))
     })?;
     // Only guest-created nodes can be registered or removed. File queue
     // construction and candidate selection are also safe for host devices.
     let local = matches!(&device, Some(DevEntry::Guest(..)));
-    if !matches!(function, DIF_SELECTBESTCOMPATDRV | 0x15)
+    if !matches!(function, DIF_SELECTDEVICE | DIF_SELECTBESTCOMPATDRV | 0x15)
         && !(local && matches!(function, 2 | 5 | 0x12 | 0x16 | 0x19 | 0x20 | 0x22))
     {
         log::warn!(
@@ -546,13 +552,16 @@ unsafe fn class_request(function: u32, set: HANDLE, data: *mut u8) -> Result<(),
         );
         return Err(ERROR_CALL_NOT_IMPLEMENTED);
     }
-    let (Some(device), Some(snapshot)) = (device, snapshot) else {
-        return Err(ERROR_INVALID_PARAMETER);
+    let has_installer = match &device {
+        Some(device) => cfgmgr::has_installer(device)?,
+        None if function == DIF_SELECTDEVICE => {
+            cfgmgr::has_class_installer(&class.ok_or(ERROR_NO_ASSOCIATED_CLASS)?)?
+        }
+        None => return Err(ERROR_INVALID_PARAMETER),
     };
-    if cfgmgr::has_installer(&device)? {
+    if has_installer {
         log::warn!(
-            "SetupDiCallClassInstaller cannot run registered installers for devnode {:#x}, DIF {function:#x}",
-            device.dev_inst()
+            "SetupDiCallClassInstaller cannot run registered installers for DIF {function:#x}"
         );
         return Err(ERROR_CALL_NOT_IMPLEMENTED);
     }
@@ -560,11 +569,12 @@ unsafe fn class_request(function: u32, set: HANDLE, data: *mut u8) -> Result<(),
         return Err(ERROR_DI_DO_DEFAULT);
     }
     if function == DIF_SELECTBESTCOMPATDRV {
-        return select_best(set, snapshot.as_ptr());
+        return select_best(set, snapshot.ok_or(ERROR_INVALID_PARAMETER)?.as_ptr());
     }
     // The registered-installer and DI_NODI_DEFAULTACTION checks above
     // apply before dispatching any of the supported default handlers.
     let ok = match function {
+        DIF_SELECTDEVICE => SetupDiSelectDevice(set, data),
         2 => SetupDiInstallDevice(set, data),
         5 if flags & 0x0010_0000 == 0 => SetupDiRemoveDevice(set, data),
         0x12 => SetupDiChangeState(set, data),

@@ -404,6 +404,12 @@ pub fn build_displays_with_modes(
 
 static CACHE: RwLock<Option<Displays>> = RwLock::new(None);
 
+/// Only the fallback desktop has a software raster. Display ID 1 alone
+/// cannot distinguish it from an attached display or a UIKit surface.
+pub(crate) fn is_headless() -> bool {
+    CACHE.read().unwrap().is_none()
+}
+
 /// Snapshot of the display configuration.
 pub fn get() -> Displays {
     if let Some(d) = CACHE.read().unwrap().as_ref() {
@@ -514,7 +520,14 @@ pub fn update_from_host_surface(width_px: u32, height_px: u32, scale: f64, refre
         name: if cfg!(target_os = "ios") { "iOS Main Screen".into() } else { "Host Surface".into() },
     };
     let d = build_displays(&[desc], 0.0, retina_enabled());
-    *CACHE.write().unwrap() = Some(d);
+    let mut cache = CACHE.write().unwrap();
+    let changed = cache.as_ref().is_none_or(|old| display_topology_changed(&old.monitors, &d.monitors));
+    *cache = Some(d);
+    drop(cache);
+    if changed {
+        crate::misc::win32u::kmt::vblank675::topology_changed();
+        crate::misc::win32u::kmt::dupl384::teardown_all();
+    }
     crate::misc::shcore::display_scales_changed();
 }
 
@@ -802,6 +815,10 @@ pub(super) fn refresh(mtm: objc2_foundation::MainThreadMarker) -> bool {
         log::debug!("displays: work area updated (menu bar / Dock visibility changed)");
     }
     *CACHE.write().unwrap() = Some(d);
+    if topology_changed {
+        crate::misc::win32u::kmt::vblank675::topology_changed();
+        crate::misc::win32u::kmt::dupl384::teardown_all();
+    }
     crate::misc::shcore::display_scales_changed();
     topology_changed
 }

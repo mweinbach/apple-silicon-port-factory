@@ -426,7 +426,7 @@ impl Drop for DpiGuard {
     fn drop(&mut self) {
         if self.0 != 0 {
             unsafe {
-                misc::SetThreadDpiAwarenessContext(self.0);
+                misc::set_thread_dpi_context(self.0);
             }
         }
     }
@@ -435,7 +435,7 @@ impl Drop for DpiGuard {
 impl DpiGuard {
     unsafe fn enter(hwnd: HWND) -> Option<Self> {
         let context = misc::GetWindowDpiAwarenessContext(hwnd);
-        (context != 0).then(|| Self(misc::SetThreadDpiAwarenessContext(context)))
+        (context != 0).then(|| Self(misc::set_thread_dpi_context(context)))
     }
 }
 

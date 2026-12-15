@@ -606,6 +606,11 @@ mod tests {
         for target in [b, a] {
             // The previous poll paused on A while its last observed value was PRIOR.
             let begin = crate::hitch::now_ns();
+            // A synthetic pause ending exactly at the frame's lower boundary
+            // belongs to the previous frame. Wait for one clock tick.
+            while crate::hitch::now_ns() == begin {
+                std::hint::spin_loop();
+            }
             FENCE_POLL_STATE.with(|c| {
                 c.set(PollBackoffState {
                     fence_ptr: a as usize,

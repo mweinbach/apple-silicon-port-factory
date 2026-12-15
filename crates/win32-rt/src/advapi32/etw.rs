@@ -1,4 +1,4 @@
-//! Process-local, real-time ETW. No file logging, kernel events, remote
+//! Process-local, real-time ETW. No file logging, host kernel events, remote
 //! processes or host tracing. Delivery uses the normal Win64 callback bridge.
 //!
 //! ABI references: Wine 12.0-rc2 include/{evntprov,evntrace,wmistr,winternl}.h,
@@ -322,7 +322,7 @@ fn dispatch() -> u32 {
                     CallbackKind::Modern => {
                         t.providers.get(&n.handle).map(|p| (p.callback, p.context))
                     }
-                    _ => t.classic.get(&n.handle).map(|p| (p.callback, p.context)),
+                    _ => t.classic.get(&n.handle).and_then(classic::Registration::callback),
                 };
                 let Some(pair) = pair else { continue };
                 t.in_callback = Some(n.handle);
@@ -641,10 +641,42 @@ impl State {
 enum Payload {
     String(LPCWSTR),
     Descriptors(u32, *const u8),
+    TraceLogging { schema: &'static [u8], data: &'static [u8] },
+}
+
+// Win32k is a session provider, not a guest-owned registration. Its identity
+// cannot be unregistered or retargeted through a guessed REGHANDLE.
+// Win11 26100.863 win32kfull: GUID/traits 35754a/35755a, descriptor + schema
+// 354a94/354a9f, _tlgWriteTransfer 100d14 (traits, schema, then user data).
+static WIN32K: LazyLock<Provider> = LazyLock::new(|| {
+    let traits = b"\x28\0Win32kTraceLogging\0\x13\0\x01\x1a\x73\x50\x4f\xcf\x89\x82\x47\xb3\xe0\xdc\xe8\xc9\x04\x76\xba";
+    Provider {
+        id: crate::com::guid("487d6e37-1b9d-46d3-a8fd-54ce8bdf8a53").to_bytes(),
+        group: provider_group(traits).expect("Win32k provider traits"),
+        callback: 0,
+        context: 0,
+        traits: traits.to_vec(),
+        use_types: true,
+    }
+});
+
+pub(crate) fn trace_mixed_dpi() {
+    const PRIV_TAGS: [u8; 8] = 0x0100_0000u64.to_le_bytes();
+    let mut desc = [0u8; 16];
+    desc[3] = 11;
+    desc[4] = 5;
+    desc[8..].copy_from_slice(&0x2000_0000_0000u64.to_le_bytes());
+    let payload = Payload::TraceLogging {
+        schema: b"\x3d\0\0SetThreadDpiAwarenessContext_ExplicitCall\0PartA_PrivTags\0\x0a",
+        data: &PRIV_TAGS,
+    };
+    // No guest pointers. As on Windows, event loss is charged to the session
+    // and does not change the syscall's return value or last error.
+    unsafe { submit(None, desc, 0, 0, null(), null(), payload) };
 }
 
 unsafe fn submit(
-    handle: u64,
+    handle: Option<u64>,
     desc: [u8; 16],
     exclude: u64,
     flags: u32,
@@ -653,8 +685,12 @@ unsafe fn submit(
     payload: Payload,
 ) -> u32 {
     let mut t = state();
-    let Some(provider) = t.providers.get(&handle) else {
-        return ERROR_INVALID_HANDLE;
+    let provider = match handle {
+        Some(h) => match t.providers.get(&h) {
+            Some(p) => p,
+            None => return ERROR_INVALID_HANDLE,
+        },
+        None => &*WIN32K,
     };
     let keyword = u64::from_le_bytes(desc[8..].try_into().unwrap());
     let selected: Vec<_> = t
@@ -696,6 +732,11 @@ unsafe fn submit(
             .push((1, read::<Guid>(related, 0).to_vec()));
     }
     match payload {
+        Payload::TraceLogging { schema, data } => {
+            record.extensions.push((12, provider.traits.clone()));
+            record.extensions.push((11, schema.to_vec()));
+            record.data.extend_from_slice(data);
+        }
         Payload::String(text) => {
             for n in 0..=MAX_PAYLOAD / 2 {
                 if n == MAX_PAYLOAD / 2 {
@@ -772,7 +813,7 @@ pub unsafe extern "win64" fn EventWriteEx(
         return ERROR_INVALID_PARAMETER;
     }
     submit(
-        handle,
+        Some(handle),
         read(descriptor.cast(), 0),
         filter,
         flags,
@@ -805,7 +846,7 @@ pub unsafe extern "win64" fn EventWriteString(
     let mut desc = [0u8; 16];
     desc[4] = level;
     desc[8..].copy_from_slice(&keyword.to_le_bytes());
-    submit(handle, desc, 0, 0, null(), null(), Payload::String(text))
+    submit(Some(handle), desc, 0, 0, null(), null(), Payload::String(text))
 }
 
 // TRACE_GUID_INFO / TRACE_PROVIDER_INSTANCE_INFO / TRACE_ENABLE_INFO
@@ -1363,7 +1404,10 @@ fn configure_group(
         {
             return NO_RESOURCES;
         }
-        if members
+        if (WIN32K.group == Some(id)
+            && !session.disallowed.contains(&WIN32K.id)
+            && !t.has_room(WIN32K.id, Some(id), Some(handle)))
+            || members
             .iter()
             .any(|(_, provider)| !t.has_room(*provider, Some(id), Some(handle)))
         {
@@ -1417,6 +1461,13 @@ pub unsafe extern "win64" fn TraceSetInformation(
         return NO_RESOURCES;
     }
     let mut changed = Vec::new();
+    if WIN32K.group.is_some_and(|g| session.groups.contains_key(&g))
+        && session.disallowed.contains(&WIN32K.id)
+        && !excluded.contains(&WIN32K.id)
+        && !t.has_room(WIN32K.id, WIN32K.group, Some(handle))
+    {
+        return NO_RESOURCES;
+    }
     for (&registration, provider) in &t.providers {
         let Some(group) = provider.group else {
             continue;
@@ -1581,7 +1632,8 @@ unsafe fn configure(
     }
     let count = t.subscriptions(id).count();
     if control == 1 {
-        if t.providers
+        if (id == WIN32K.id && !t.has_room(id, WIN32K.group, Some(handle)))
+            || t.providers
             .values()
             .filter(|p| p.id == id)
             .any(|p| !t.has_room(id, p.group, Some(handle)))
@@ -2644,6 +2696,31 @@ mod tests {
             ));
         }
         0
+    }
+
+    #[test]
+    fn mixed_dpi_routes_once_per_session_across_independent_enables() {
+        unsafe {
+            let mut buf = [0u8; 258];
+            let props = properties(&mut buf, 64);
+            let mut h = 0;
+            let name = encoded_name("ETW-mixed-dpi", true);
+            assert_eq!(StartTraceW(&mut h, name.as_ptr().cast(), props), 0);
+            let keyword = 0x2000_0000_0000;
+            let provider = WIN32K.id;
+            let group = crate::com::guid("4f50731a-89cf-4782-b3e0-dce8c90476ba").to_bytes();
+            assert_eq!(EnableTraceEx(provider.as_ptr(), null(), h, 1, 4, keyword, 0, 0, null()), 0);
+            assert_eq!(EnableTraceEx(group.as_ptr(), null(), h, 1, 5, 1, 0, PROVIDER_GROUP, null()), 0);
+            trace_mixed_dpi();
+            assert_eq!(state().sessions[&h].written, 0);
+            assert_eq!(EnableTraceEx(group.as_ptr(), null(), h, 1, 5, keyword, 0, PROVIDER_GROUP, null()), 0);
+            trace_mixed_dpi();
+            assert_eq!(state().sessions[&h].written, 1);
+            assert_eq!(EnableTraceEx(provider.as_ptr(), null(), h, 1, 5, keyword, 0, 0, null()), 0);
+            trace_mixed_dpi();
+            assert_eq!(state().sessions[&h].written, 2);
+            assert_eq!(StopTraceW(h, null(), props), 0);
+        }
     }
 
     #[test]

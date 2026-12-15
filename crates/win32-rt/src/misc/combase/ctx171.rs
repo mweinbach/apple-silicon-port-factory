@@ -1760,6 +1760,20 @@ pub(super) fn current_service_context_token() -> Option<usize> {
         .flatten()
 }
 
+/// Snapshot the same identity that IGetContextId exposes, without calling
+/// through the guest-writable interface while the verifier is checking TLS.
+pub(super) fn service_context_identity() -> Option<(usize, Guid)> {
+    current_apartment_id()?;
+    ACTIVE_CONTEXT.try_with(|active| {
+        let active = active.borrow();
+        let OwnedContextInner::Guest(state) = active.as_ref()?.0.as_ref()? else {
+            return None;
+        };
+        let current = OBJECT_CONTEXTS.get(state.base_ptr)?;
+        Arc::ptr_eq(state, &current).then_some((state.base_ptr, state.context_id))
+    }).ok().flatten()
+}
+
 /// Queries the active service-domain context when one is installed on the
 /// current thread, returning `None` to fall back to the apartment default
 /// `ContextObj`.

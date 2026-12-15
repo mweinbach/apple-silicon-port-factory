@@ -186,6 +186,25 @@ fn access_mask(access: u32) -> u8 {
 }
 
 fn acquire(id: Identity, access: u8, share: u8) -> Result<Arc<FileShareLease>, u32> {
+    acquire_for(id, access, share, None)
+}
+
+fn acquire_for(
+    id: Identity,
+    access: u8,
+    share: u8,
+    image_source: Option<&FileShareLease>,
+) -> Result<Arc<FileShareLease>, u32> {
+    // SEC_IMAGE derives read access from the caller's live file object.
+    // Only that object's deny-read may be discounted. Keep the new read
+    // lease independent so its deny-write/delete survives CloseHandle.
+    let own_deny = match image_source {
+        Some(src) if src.id == id && src.access & READ != 0 && access == READ && share == READ => {
+            usize::from(src.deny & READ != 0)
+        }
+        Some(_) => return Err(err::ERROR_ACCESS_DENIED),
+        None => 0,
+    };
     let deny = !share & ALL;
     // An attributes-only handle neither imposes nor consumes data rights.
     let ranges = if access != 0 {
@@ -195,7 +214,7 @@ fn acquire(id: Identity, access: u8, share: u8) -> Result<Arc<FileShareLease>, u
             .unwrap();
         let open = table.entry(id).or_default();
         for i in 0..3 {
-            if (access & (1 << i) != 0 && open.denies[i] != 0)
+            if (access & (1 << i) != 0 && open.denies[i] > if i == 0 { own_deny } else { 0 })
                 || (deny & (1 << i) != 0 && open.uses[i] != 0)
             {
                 return Err(err::ERROR_SHARING_VIOLATION);

@@ -11,7 +11,7 @@ use crate::types::{E_INVALIDARG, E_NOTIMPL, HRESULT};
 use crate::user32::RECT;
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
-use std::sync::{Arc, LazyLock, Mutex, Weak};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
 
 static DEVICES: LazyLock<Mutex<HashMap<usize, Weak<Graph>>>> = LazyLock::new(Default::default);
 type Node = Mutex<VisualState>;
@@ -83,11 +83,9 @@ impl Placement {
         self.map_floats([r.left as f32, r.top as f32, r.right as f32, r.bottom as f32])
     }
 
-    fn child(mut self, state: &VisualState) -> Option<Self> {
+    fn child(mut self, state: &VisualState, graph: &Graph, now: i64, starts: &mut Vec<Arc<OnceLock<i64>>>) -> Option<Self> {
         let m = state.transform_matrix;
-        if state.offset_x.anim.is_some()
-            || state.offset_y.anim.is_some()
-            || state.transform_obj.is_some()
+        if state.transform_obj.is_some()
             || state.transform_parent.is_some()
             || state.clip_obj.is_some()
             || state.effect.is_some()
@@ -98,8 +96,14 @@ impl Placement {
         {
             return None;
         }
-        self.offset[0] += self.scale[0] * (state.offset_x.value + m.dx);
-        self.offset[1] += self.scale[1] * (state.offset_y.value + m.dy);
+        let mut offset = |prop: &super::AnimatableProp| {
+            let Some(anim) = &prop.anim else { return Some(prop.value) };
+            let inner = anim.local()?;
+            if !std::ptr::eq(inner.owner.as_ptr(), graph) { return None; }
+            inner.sample(now, starts)
+        };
+        self.offset[0] += self.scale[0] * (offset(&state.offset_x)? + m.dx);
+        self.offset[1] += self.scale[1] * (offset(&state.offset_y)? + m.dy);
         self.scale[0] *= m.m11;
         self.scale[1] *= m.m22;
         if self
@@ -125,6 +129,11 @@ impl Placement {
 }
 
 impl Graph {
+    pub(super) fn lookup(device: *mut c_void) -> Option<Arc<Self>> {
+        DEVICES.lock().unwrap_or_else(|e| e.into_inner())
+            .get(&(device as usize)).and_then(Weak::upgrade)
+    }
+
     pub(super) unsafe fn register(device: *mut DCompDeviceObj) {
         let mut devices = DEVICES.lock().unwrap_or_else(|e| e.into_inner());
         for ptr in [
@@ -154,11 +163,12 @@ impl Graph {
         visual.cast()
     }
 
-    pub(super) unsafe fn commit(&self, targets: &[ComPtr]) -> Result<(), HRESULT> {
+    pub(super) unsafe fn commit(&self, targets: &[ComPtr], now: i64) -> Result<(), HRESULT> {
         if !self.shared.load(std::sync::atomic::Ordering::Acquire) {
             return Ok(());
         }
         let mut arranged = HashMap::new();
+        let mut starts = Vec::new();
         for target in targets {
             // DeviceState::targets contains only retained results of new_target.
             let target = ComObj::<TargetInner>::inner(target.as_ptr().cast());
@@ -186,7 +196,7 @@ impl Graph {
                     .and_then(Weak::upgrade);
                 let Some(node) = node else { continue };
                 let state = node.lock().unwrap_or_else(|p| p.into_inner());
-                let location = parent.and_then(|p| p.child(&state));
+                let location = parent.and_then(|p| p.child(&state, self, now, &mut starts));
                 if let Some(handle) = state.shared_handle {
                     let Some(mut placement) = location else {
                         log::warn!(
@@ -212,7 +222,11 @@ impl Graph {
         }
         // Publish the complete graph atomically. A failed commit leaves the
         // last successful transforms, clipping and stacking order in force.
-        *self.committed.lock().unwrap_or_else(|p| p.into_inner()) = arranged;
+        let mut committed = self.committed.lock().unwrap_or_else(|p| p.into_inner());
+        for cell in starts {
+            cell.get_or_init(|| now);
+        }
+        *committed = arranged;
         Ok(())
     }
 }
@@ -230,12 +244,7 @@ pub(in crate::misc) unsafe fn create_shared_visual(
     device: *mut c_void,
     handle: usize,
 ) -> Result<(ComPtr, SharedVisual), HRESULT> {
-    let graph = DEVICES
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&(device as usize))
-        .and_then(Weak::upgrade)
-        .ok_or(E_INVALIDARG)?;
+    let graph = Graph::lookup(device).ok_or(E_INVALIDARG)?;
     let visual = graph.create(Some(handle));
     let node = &ComObj::<super::VisualInner>::inner(visual.cast()).state;
     let link = SharedVisual {
@@ -303,6 +312,69 @@ mod tests {
             let region = RECT::new(5, -6, 25, 54);
             assert_eq!(placement.clip, Some(region));
             assert_eq!(placement.map(RECT::new(0, 0, 10, 20)), Some(region));
+            // A pending clock cannot displace the last committed graph.
+            let clock = trigger283::ClockTrigger::new();
+            let token = clock.export_handle().unwrap();
+            let mut trigger = null_mut();
+            assert_eq!(trigger283::dev2_open_shared_resource(
+                second, token, &trigger283::IID_IDCompositionAnimationTrigger, &mut trigger
+            ), S_OK);
+            assert!(crate::handles::close(token));
+            let mut anim = null_mut();
+            assert_eq!(new_animation(second, &mut anim), S_OK);
+            let mut copy = anim_vtbl();
+            assert_eq!(vis_set_offset_x_anim(child, (&raw mut copy).cast()), E_INVALIDARG);
+            assert_eq!(anim_set_begin_time(anim, 0), S_OK);
+            assert_eq!(anim_add_cubic(anim, 0., 4., 0., 0., 0.), S_OK);
+            assert_eq!(anim_add_cubic(anim, 2., 1., 2., 3., 4.), S_OK);
+            assert_eq!(anim_end(anim, 5., 9.), S_OK);
+            assert_eq!(anim_set_begin_time(anim, 123), trigger283::E_ACCESSDENIED);
+            let sample = ANIMATIONS.pin(anim).unwrap();
+            let mut starts = Vec::new();
+            assert_eq!(sample.sample(qpc_freq(), &mut starts), Some(4.));
+            assert_eq!(sample.sample(4 * qpc_freq(), &mut starts), Some(49.));
+            assert_eq!(sample.sample(5 * qpc_freq(), &mut starts), Some(9.));
+            assert!(starts.is_empty());
+            assert_eq!(anim_reset(anim), S_OK);
+            // Failure after the first axis was sampled must not start it.
+            assert_eq!(anim_add_cubic(anim, 0., 0., 2., 0., 0.), S_OK);
+            assert_eq!(vis_set_offset_x_anim(child, anim), S_OK);
+            assert_eq!(vis_set_offset_y_f32(child, f32::MAX), S_OK);
+            assert_eq!(dev_commit_impl(dev), E_NOTIMPL);
+            assert_eq!(sample.start.lock().unwrap().qpc(), None);
+            assert_eq!(vis_set_offset_y_f32(child, -2.), S_OK);
+            assert_eq!(dev_commit_impl(dev), S_OK);
+            let first = (*dev).state.lock().unwrap().last_commit_qpc;
+            assert_eq!(sample.start.lock().unwrap().qpc(), Some(first));
+            assert_eq!(sample.sample(first + qpc_freq(), &mut starts), Some(2.));
+            assert_eq!(dev_commit_impl(dev), S_OK);
+            assert_eq!(sample.start.lock().unwrap().qpc(), Some(first));
+            assert_eq!(anim_reset(anim), S_OK);
+            assert_eq!(anim_set_begin_time(anim, 0), S_OK);
+            assert_eq!(anim_add_cubic(anim, 0., 0., 0., 0., f32::MAX), S_OK);
+            assert_eq!(sample.sample(2 * qpc_freq(), &mut starts), None);
+            assert_eq!(anim_reset(anim), S_OK);
+            assert_eq!(vis_set_offset_x_f32(child, 0.), S_OK);
+            assert_eq!(dev_commit_impl(dev), S_OK);
+            drop(sample);
+            assert_eq!(trigger283::anim_set_animation_trigger(anim, trigger), S_OK);
+            drop(ComPtr::from_raw(trigger));
+            assert_eq!(anim_end(anim, 1., 8.), E_INVALIDARG);
+            assert_eq!(anim_add_cubic(anim, 0., 3., 0., 0., 0.), S_OK);
+            assert_eq!(anim_add_cubic(anim, 0., 0., 0., 0., 0.), E_INVALIDARG);
+            assert_eq!(anim_end(anim, 10., 8.), S_OK);
+            assert_eq!(vis_set_offset_x_anim(child, anim), S_OK);
+            anim_release(anim);
+            assert_eq!(dev_commit_impl(dev), E_NOTIMPL);
+            assert_eq!(link.placement(33).unwrap().clip, Some(region));
+            clock.set_time(Some(qpc_now()));
+            assert_eq!(dev_commit_impl(dev), S_OK);
+            assert_eq!(link.placement(33).unwrap().clip, Some(RECT::new(11, -6, 31, 54)));
+            clock.set_time(Some(qpc_now() - 11 * qpc_freq()));
+            assert_eq!(dev_commit_impl(dev), S_OK);
+            assert_eq!(link.placement(33).unwrap().clip, Some(RECT::new(21, -6, 41, 54)));
+            assert_eq!(vis_set_offset_x_f32(child, 0.), S_OK);
+            assert_eq!(dev_commit_impl(dev), S_OK);
             assert_eq!(
                 vis_set_transform_mat(
                     root.cast(),

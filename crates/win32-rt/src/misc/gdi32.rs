@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 #[rustfmt::skip]
 pub static EXTRA_EXPORTS: &[crate::Export] = &[
     crate::Export { name: "#1004", ptr: crate::Ptr(retail::DrvQueryAdapterPopulationUniqueness as *const ()) },
+    crate::Export { name: "#1005", ptr: crate::Ptr(local296::DwmQueryCompositionId as *const ()) },
     crate::Export { name: "#1015", ptr: crate::Ptr(retail::DrvQueryPrivateDisplayChangeUniqueness as *const ()) },
     crate::Export { name: "#1016", ptr: crate::Ptr(retail::DrvQueryMonitorUniqueness as *const ()) },
     crate::Export { name: "pfnSelectPalette", ptr: crate::Ptr(std::ptr::addr_of!(palette::exports::SELECT).cast()) },
@@ -73,8 +74,20 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[
     crate::Export { name: "ScriptTextOut", ptr: crate::Ptr(super::usp10::ScriptTextOut as *const ()) },
     crate::Export { name: "ScriptXtoCP", ptr: crate::Ptr(super::usp10::ScriptXtoCP as *const ()) },
 ];
-pub static ORDINALS: &[(u16, &str)] = &[(1004, "#1004"), (1015, "#1015"), (1016, "#1016")];
+pub static ORDINALS: &[(u16, &str)] = &[(1004, "#1004"), (1005, "#1005"), (1015, "#1015"), (1016, "#1016")];
+mod local296;
+pub(super) mod sprite410;
+pub(super) mod stats460;
+pub(crate) use local296::on_composed_frame;
 mod retail;
+
+pub(super) unsafe fn display_state_counters() -> [u32; 3] {
+    [
+        GdiEntry13(),
+        retail::DrvQueryMonitorUniqueness(),
+        retail::DrvQueryAdapterPopulationUniqueness(),
+    ]
+}
 
 // USER32 owns the DLL names. The rasterizer needs access to the GDI object lock.
 mod icon_draw;
@@ -109,6 +122,8 @@ crate::win64_bridge!(fn Pie(usize, i32, i32, i32, i32, i32, i32, i32, i32) -> BO
 crate::win64_bridge!(fn AngleArc(usize, i32, i32, u32, f32, f32) -> BOOL);
 
 mod memory_dc;
+mod dx_bitmap;
+pub(crate) use dx_bitmap::{begin_dx_rendering, create_dx_bitmap, end_dx_rendering};
 // @exports D3DKMTCreateDCFromMemory D3DKMTDestroyDCFromMemory
 pub use memory_dc::{D3DKMTCreateDCFromMemory, D3DKMTDestroyDCFromMemory};
 
@@ -250,7 +265,9 @@ pub use emf::*;
 
 mod wmf;
 mod client;
-pub(crate) use client::{create_client_object, delete_client_object};
+pub(crate) use client::{
+    client_entry, create_client_object, delete_client_object, init_cookie, set_dc_transfer, ClientEntry,
+};
 
 // The adapter entry points share handles, source identity and ABI with win32u.
 // @exports D3DKMTCheckOcclusion D3DKMTCheckVidPnExclusiveOwnership
@@ -1253,7 +1270,7 @@ pub(crate) fn with_bitmap_bits<R>(
     let objects = objs().lock().unwrap_or_else(|e| e.into_inner());
     let Obj::Bitmap(bm) = objects.get(&bitmap)? else { return None; };
     let bits = bm.bits_ptr() as *mut u8;
-    if bits.is_null() || bm.byte_len == 0
+    if bits.is_null() || bm.byte_len == 0 || !bm.valid_pixels(true)
         || (bm.backing.external_bits && !guest_buffer(bits, bm.byte_len, true)) {
         return None;
     }
@@ -1275,7 +1292,7 @@ impl BitmapData {
         let Some(end) = (self.height-1).checked_mul(self.stride).and_then(|n| n.checked_add(row))
             else { return false };
         end <= self.byte_len && (!self.backing.external_bits
-            || guest_buffer(self.bits_ptr() as *const u8, end, write))
+            || (dx_bitmap::accessible(self) && guest_buffer(self.bits_ptr() as *const u8, end, write)))
     }
 
     fn valid_pixels(&self, write: bool) -> bool {
@@ -1434,6 +1451,8 @@ impl BitmapData {
 #[derive(Clone, Debug)]
 struct DcData {
     window: usize,
+    // Transfer preparation belongs to this handle, outside SaveDC/RestoreDC.
+    transfer_target: Option<u32>,
     window_peer: Option<dc_ext::WindowPeer>,
     display_source: Option<u32>,
     printer: Option<Arc<printer::Info>>,
@@ -1530,6 +1549,7 @@ impl DcData {
     fn new(window: usize) -> Self {
         Self {
             window,
+            transfer_target: None,
             window_peer: None,
             display_source: None,
             printer: None,
@@ -1842,14 +1862,14 @@ fn gdi_muldiv(a: i32, b: i32, c: i32) -> i32 {
     res.clamp(i32::MIN as i64, i32::MAX as i64) as i32
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 enum Obj {
     Dc(DcData),
     Font(FontData),
     Brush(BrushData),
     Pen(PenData),
     Bitmap(BitmapData),
-    Region(RegionData),
+    Region(client::RegionObj),
     Palette(palette::LogicalPalette),
     MetaFile(Arc<[u8]>),
     EnhMetaFile(Arc<Vec<u8>>),
@@ -2257,9 +2277,7 @@ pub unsafe extern "win64" fn CreateCompatibleDC(hdc: usize) -> usize {
             compatible.icm = source.icm.for_compatible_dc();
         }
     }
-    let h = NEXT.fetch_add(4, Ordering::Relaxed);
-    m.insert(h, Obj::Dc(compatible));
-    h
+    client::insert_compatible_dc(&mut m, compatible)
 }
 
 pub unsafe extern "win64" fn DeleteDC(hdc: usize) -> BOOL {
@@ -2268,10 +2286,14 @@ pub unsafe extern "win64" fn DeleteDC(hdc: usize) -> BOOL {
         // GetDC(NULL) also belongs to USER32 even though it has no HWND.
         // ReleaseDC ends its acquisition without destroying the shared DC.
         Some(Obj::Dc(dc))
-            if dc.window == 0 && hdc != WINDOW_DC_BASE && !memory_dc::owns_bitmap(&m, hdc, dc) =>
+            if dc.window == 0 && hdc != WINDOW_DC_BASE && !memory_dc::owns_bitmap(&m, hdc, dc)
+                && !dx_bitmap::active(m.get(&dc.bitmap)) =>
         {
+            let bitmap = dc.bitmap;
             let removed = m.remove(&hdc);
+            let sprite_bitmap = sprite410::on_dc_deleted(&mut m, hdc, bitmap);
             drop(m);
+            drop(sprite_bitmap);
             drop(removed);
             super::opengl32::forget_dc_pixel_format(hdc);
             TRUE
@@ -2594,6 +2616,7 @@ pub unsafe extern "win64" fn DeleteObject(h: usize) -> BOOL {
     }
     let mut m = objs().lock().unwrap();
     if m.is_system(h) { return TRUE; }
+    if sprite410::owns_bitmap(h) { return FALSE; }
     if matches!(m.get(&h), Some(Obj::ColorSpace(_))) {
         drop(m);
         return DeleteColorSpace(h);
@@ -2611,7 +2634,14 @@ pub unsafe extern "win64" fn DeleteObject(h: usize) -> BOOL {
             drop(font);
             TRUE
         }
-        Some(Obj::Brush(_) | Obj::Pen(_) | Obj::Region(_) | Obj::Palette(_) | Obj::ServerMetaFile(_)) => TRUE,
+        Some(Obj::Brush(_) | Obj::Pen(_) | Obj::Palette(_) | Obj::ServerMetaFile(_)) => TRUE,
+        Some(Obj::Region(rgn)) => {
+            // Drop `rgn` outside the global object-table lock so any guest
+            // RGNATTR ProcessView retires without holding `objs()`.
+            drop(m);
+            drop(rgn);
+            TRUE
+        }
         Some(Obj::Bitmap(bm)) => {
             // Drop `bm` outside the global object-table lock; `BitmapBuffer::drop` frees
             // owned storage once the last shared reference (including any in-flight draw) ends.
@@ -2667,7 +2697,8 @@ pub unsafe extern "win64" fn SelectObject(hdc: usize, obj: usize) -> usize {
     if kind == OBJ_BITMAP {
         // Bitmaps may only be selected into memory DCs (never display/window DCs),
         // and a non-stock bitmap may only be selected into one memory DC at a time.
-        if bitmap_locked {
+        if bitmap_locked || sprite410::owns_bitmap(obj) || matches!(m.get(&hdc), Some(Obj::Dc(dc))
+            if sprite410::owns_bitmap(dc.bitmap) || (dc.bitmap != obj && dx_bitmap::active(m.get(&dc.bitmap)))) {
             return 0;
         }
         if !is_stock(obj)
@@ -2678,23 +2709,30 @@ pub unsafe extern "win64" fn SelectObject(hdc: usize, obj: usize) -> usize {
         }
     }
     let width = if let Some(Obj::Bitmap(bm)) = m.get(&obj) { bm.width as i32 } else { 1 };
-    let copied_rgn = if kind == OBJ_REGION {
-        match m.get(&obj) {
-            Some(Obj::Region(r)) => {
-                let Some(Obj::Dc(dc)) = m.get(&hdc) else { return 0; };
-                let Some(mut region) = r.try_clone_bands() else { return 0; };
-                if dc.rtl() && dc_ext::mirror_region(&mut region, dc.layout_width) == FALSE { return 0; }
-                Some(region)
-            }
+    let (raw_rgn, copied_rgn) = if kind == OBJ_REGION {
+        let Some(raw) = (match m.get_mut(&obj) {
+            Some(Obj::Region(r)) => r.read().and_then(RegionData::try_clone_bands),
             _ => None,
+        }) else {
+            return 0;
+        };
+        let Some(Obj::Dc(dc)) = m.get(&hdc) else { return 0; };
+        if dc.meta.is_some() {
+            let Some(mut copied) = raw.try_clone_bands() else { return 0; };
+            if dc.rtl() && dc_ext::mirror_region(&mut copied, dc.layout_width) == FALSE { return 0; }
+            (Some(raw), Some(copied))
+        } else {
+            let mut copied = raw;
+            if dc.rtl() && dc_ext::mirror_region(&mut copied, dc.layout_width) == FALSE { return 0; }
+            (None, Some(copied))
         }
     } else {
-        None
+        (None, None)
     };
     if let Some(Obj::Dc(dc)) = m.get(&hdc) {
         if let Some(rec) = &dc.meta {
             let recorded = match stock_index(obj) {
-                _ if kind == OBJ_REGION => matches!(m.get(&obj), Some(Obj::Region(r)) if rec.clip(r, RGN_COPY)),
+                _ if kind == OBJ_REGION => raw_rgn.as_ref().is_some_and(|r| rec.clip(r, RGN_COPY)),
                 Some(DC_BRUSH) => rec.select_color(DC_BRUSH, dc.brush_color),
                 Some(DC_PEN) => rec.select_color(DC_PEN, dc.pen_color),
                 _ => rec.select(&m, obj),
@@ -3017,7 +3055,7 @@ pub unsafe extern "win64" fn SaveDC(hdc: usize) -> i32 {
 
 pub unsafe extern "win64" fn RestoreDC(hdc: usize, level: i32) -> BOOL {
     let mut m = objs().lock().unwrap();
-    let Some(Obj::Dc(dc)) = m.get_mut(&hdc) else {
+    let Some(Obj::Dc(dc)) = m.get(&hdc) else {
         crate::teb::set_last_error(ERROR_INVALID_HANDLE);
         return FALSE;
     };
@@ -3027,6 +3065,10 @@ pub unsafe extern "win64" fn RestoreDC(hdc: usize, level: i32) -> BOOL {
         return FALSE;
     }
     let keep = if level > 0 { offset } else { depth - offset + 1 };
+    if dc.saved[keep - 1].bitmap != dc.bitmap && dx_bitmap::active(m.get(&dc.bitmap)) {
+        return FALSE;
+    }
+    let Some(Obj::Dc(dc)) = m.get_mut(&hdc) else { unreachable!() };
     let paint = dc.paint_clip.clone();
     let acquisition = dc.acquisition_clip.clone();
     if !dc.saved[keep - 1].replace_visible_clip(paint, acquisition) { return FALSE; }
@@ -3540,7 +3582,7 @@ pub(crate) unsafe fn draw_text_lines(
     const DT_NOCLIP: u32 = 0x0100;
     const OPAQUE: i32 = 2;
 
-    let (bm, font, text_rgba, bk_rgba, opaque_bg, clip, bounds) = {
+    let (bm, epoch, font, text_rgba, bk_rgba, opaque_bg, clip, bounds) = {
         let m = objs().lock().unwrap();
         let Some(Obj::Dc(dc)) = m.get(&hdc) else {
             return false;
@@ -3550,6 +3592,7 @@ pub(crate) unsafe fn draw_text_lines(
         };
         (
             bm.clone(),
+            dx_bitmap::epoch(bm),
             resolve_font(&m, dc.font),
             colorref_to_rgba(dc.icm_color(dc.text_color)),
             colorref_to_rgba(dc.icm_color(dc.bk_color)),
@@ -3559,6 +3602,7 @@ pub(crate) unsafe fn draw_text_lines(
         )
     };
 
+    let Ok(_guard) = dx_bitmap::text_guard(hdc, &bm, epoch) else { return false };
     if !bm.valid_pixels(true) {
         return false;
     }
@@ -5402,8 +5446,9 @@ pub unsafe extern "win64" fn GetObjectA(h: usize, cb: i32, pv: *mut u8) -> i32 {
 }
 
 pub(crate) fn snapshot_region(handle: usize) -> Option<RegionData> {
-    match objs().lock().unwrap().get(&handle) {
-        Some(Obj::Region(r)) => Some(r.clone()),
+    let mut m = objs().lock().unwrap();
+    match m.get_mut(&handle) {
+        Some(Obj::Region(r)) => r.read().cloned(),
         _ => None,
     }
 }
@@ -5412,24 +5457,22 @@ pub(crate) fn snapshot_region(handle: usize) -> Option<RegionData> {
 pub(crate) fn take_region(handle: usize) -> Option<RegionData> {
     let mut m = objs().lock().unwrap();
     if !matches!(m.get(&handle), Some(Obj::Region(_))) { return None; }
-    match m.remove(&handle) {
-        Some(Obj::Region(region)) => Some(region),
-        _ => None,
-    }
+    let Some(Obj::Region(mut region)) = m.remove(&handle) else { return None; };
+    drop(m);
+    // DC teardown must retire even a corrupted region. Never transfer stale
+    // geometry to a caller when a dirty attribute could not be consumed.
+    region.sync_from_guest().then(|| region.into_data())
 }
 
 /// Copy a USER32 window or update region into an existing caller-owned HRGN.
 pub(crate) fn replace_region(handle: usize, region: RegionData) -> i32 {
     let mut m = objs().lock().unwrap();
     let Some(Obj::Region(dst)) = m.get_mut(&handle) else { return RGN_ERROR };
-    *dst = region;
-    dst.complexity()
+    dst.replace(region).unwrap_or(RGN_ERROR)
 }
 
 pub(crate) fn alloc_region(rgn: RegionData) -> usize {
-    let h = NEXT.fetch_add(4, Ordering::Relaxed);
-    objs().lock().unwrap().insert(h, Obj::Region(rgn));
-    h
+    client::insert_region(rgn)
 }
 
 fn dc_device_bounds(m: &HashMap<usize, Obj>, dc: &DcData) -> GdiRect {
@@ -5468,7 +5511,9 @@ pub unsafe extern "win64" fn SetRectRgn(hrgn: usize, l: i32, t: i32, r: i32, b: 
     let Some(Obj::Region(rgn)) = m.get_mut(&hrgn) else {
         return FALSE;
     };
-    *rgn = RegionData::from_rect(l, t, r, b);
+    if rgn.replace(RegionData::from_rect(l, t, r, b)).is_none() {
+        return FALSE;
+    }
     TRUE
 }
 
@@ -5493,13 +5538,19 @@ pub unsafe extern "win64" fn CombineRgn(dst: usize, s1: usize, s2: usize, mode: 
     if !matches!(m.get(&dst), Some(Obj::Region(_))) {
         return RGN_ERROR;
     }
-    let Some(Obj::Region(r1)) = m.get(&s1).cloned() else {
+    let Some(r1) = (match m.get_mut(&s1) {
+        Some(Obj::Region(r)) => r.read().cloned(),
+        _ => None,
+    }) else {
         return RGN_ERROR;
     };
     let result = match mode {
         RGN_COPY => Some(r1),
         RGN_AND | RGN_OR | RGN_XOR | RGN_DIFF => {
-            let Some(Obj::Region(r2)) = m.get(&s2).cloned() else {
+            let Some(r2) = (match m.get_mut(&s2) {
+                Some(Obj::Region(r)) => r.read().cloned(),
+                _ => None,
+            }) else {
                 return RGN_ERROR;
             };
             match mode {
@@ -5513,23 +5564,25 @@ pub unsafe extern "win64" fn CombineRgn(dst: usize, s1: usize, s2: usize, mode: 
         _ => return RGN_ERROR,
     };
     let Some(result) = result else { return RGN_ERROR };
-    let complexity = result.complexity();
-    if let Some(Obj::Region(out)) = m.get_mut(&dst) {
-        *out = result;
-    }
-    complexity
+    let Some(Obj::Region(out)) = m.get_mut(&dst) else {
+        return RGN_ERROR;
+    };
+    out.replace(result).unwrap_or(RGN_ERROR)
 }
 
 pub unsafe extern "win64" fn GetRgnBox(hrgn: usize, lprc: *mut GdiRect) -> i32 {
     if !guest_buffer(lprc, 1, true) {
         return RGN_ERROR;
     }
-    let m = objs().lock().unwrap();
-    let Some(Obj::Region(rgn)) = m.get(&hrgn) else {
+    let mut m = objs().lock().unwrap();
+    let Some(Obj::Region(rgn)) = m.get_mut(&hrgn) else {
         return RGN_ERROR;
     };
-    lprc.write_unaligned(rgn.extents);
-    rgn.complexity()
+    let Some(data) = rgn.read() else {
+        return RGN_ERROR;
+    };
+    lprc.write_unaligned(data.extents);
+    data.complexity()
 }
 
 pub unsafe extern "win64" fn OffsetRgn(hrgn: usize, dx: i32, dy: i32) -> i32 {
@@ -5537,43 +5590,66 @@ pub unsafe extern "win64" fn OffsetRgn(hrgn: usize, dx: i32, dy: i32) -> i32 {
     let Some(Obj::Region(rgn)) = m.get_mut(&hrgn) else {
         return RGN_ERROR;
     };
-    if !dc_ext::offset_checked(rgn, dx, dy) { return RGN_ERROR; }
-    rgn.complexity()
+    rgn.mutate(|data| dc_ext::offset_checked(data, dx, dy).then(|| data.complexity()))
+        .unwrap_or(RGN_ERROR)
 }
 
 pub unsafe extern "win64" fn PtInRegion(hrgn: usize, x: i32, y: i32) -> BOOL {
-    let m = objs().lock().unwrap();
-    let Some(Obj::Region(rgn)) = m.get(&hrgn) else {
+    let mut m = objs().lock().unwrap();
+    let Some(Obj::Region(rgn)) = m.get_mut(&hrgn) else {
         return FALSE;
     };
-    if rgn.pt_in_region(x, y) { TRUE } else { FALSE }
+    let Some(data) = rgn.read() else {
+        return FALSE;
+    };
+    if data.pt_in_region(x, y) { TRUE } else { FALSE }
 }
 
 pub unsafe extern "win64" fn RectInRegion(hrgn: usize, lprc: *const GdiRect) -> BOOL {
     if !guest_buffer(lprc, 1, false) {
         return FALSE;
     }
-    let m = objs().lock().unwrap();
-    let Some(Obj::Region(rgn)) = m.get(&hrgn) else {
+    let mut m = objs().lock().unwrap();
+    let Some(Obj::Region(rgn)) = m.get_mut(&hrgn) else {
         return FALSE;
     };
-    if rgn.rect_in_region(&lprc.read_unaligned()) { TRUE } else { FALSE }
+    let Some(data) = rgn.read() else {
+        return FALSE;
+    };
+    if data.rect_in_region(&lprc.read_unaligned()) { TRUE } else { FALSE }
+}
+
+fn sync_region(obj: Option<&mut Obj>) -> bool {
+    let Some(Obj::Region(r)) = obj else { return false };
+    r.sync_from_guest()
 }
 
 pub unsafe extern "win64" fn EqualRgn(hrgn1: usize, hrgn2: usize) -> BOOL {
-    let m = objs().lock().unwrap();
+    let mut m = objs().lock().unwrap();
+    if !sync_region(m.get_mut(&hrgn1)) {
+        return FALSE;
+    }
+    if hrgn1 == hrgn2 {
+        return TRUE;
+    }
+    if !sync_region(m.get_mut(&hrgn2)) {
+        return FALSE;
+    }
     let (Some(Obj::Region(r1)), Some(Obj::Region(r2))) = (m.get(&hrgn1), m.get(&hrgn2)) else {
         return FALSE;
     };
-    if r1 == r2 { TRUE } else { FALSE }
+    if r1.synced_data() == r2.synced_data() { TRUE } else { FALSE }
 }
 
 pub unsafe extern "win64" fn GetRegionData(hrgn: usize, count: u32, lp_data: *mut u8) -> u32 {
-    let m = objs().lock().unwrap();
-    let Some(Obj::Region(rgn)) = m.get(&hrgn) else {
+    let mut m = objs().lock().unwrap();
+    let Some(Obj::Region(rgn)) = m.get_mut(&hrgn) else {
         return 0;
     };
-    let n_rects = rgn.rects.len();
+    let Some(data) = rgn.read() else {
+        return 0;
+    };
+    let n_rects = data.rects.len();
     let rgn_size = n_rects * 16;
     let total = 32 + rgn_size;
     if lp_data.is_null() {
@@ -5588,12 +5664,12 @@ pub unsafe extern "win64" fn GetRegionData(hrgn: usize, count: u32, lp_data: *mu
     hdr[4..8].copy_from_slice(&1u32.to_le_bytes());
     hdr[8..12].copy_from_slice(&(n_rects as u32).to_le_bytes());
     hdr[12..16].copy_from_slice(&(rgn_size as u32).to_le_bytes());
-    hdr[16..20].copy_from_slice(&rgn.extents.left.to_le_bytes());
-    hdr[20..24].copy_from_slice(&rgn.extents.top.to_le_bytes());
-    hdr[24..28].copy_from_slice(&rgn.extents.right.to_le_bytes());
-    hdr[28..32].copy_from_slice(&rgn.extents.bottom.to_le_bytes());
+    hdr[16..20].copy_from_slice(&data.extents.left.to_le_bytes());
+    hdr[20..24].copy_from_slice(&data.extents.top.to_le_bytes());
+    hdr[24..28].copy_from_slice(&data.extents.right.to_le_bytes());
+    hdr[28..32].copy_from_slice(&data.extents.bottom.to_le_bytes());
     std::ptr::copy_nonoverlapping(hdr.as_ptr(), lp_data, 32);
-    for (i, rc) in rgn.rects.iter().enumerate() {
+    for (i, rc) in data.rects.iter().enumerate() {
         (lp_data.add(32 + i * 16) as *mut GdiRect).write_unaligned(*rc);
     }
     total as u32
@@ -5605,14 +5681,26 @@ pub unsafe extern "win64" fn ExtSelectClipRgn(hdc: usize, hrgn: usize, mode: i32
 
 fn ext_select_clip_rgn(hdc: usize, hrgn: usize, mode: i32, path: bool) -> i32 {
     let mut m = objs().lock().unwrap();
-    let Some(Obj::Dc(dc)) = m.get(&hdc) else { return RGN_ERROR; };
+    if !matches!(m.get(&hdc), Some(Obj::Dc(_))) { return RGN_ERROR; }
     if hrgn == 0 {
+        let Some(Obj::Dc(dc)) = m.get(&hdc) else { return RGN_ERROR; };
         if mode != RGN_COPY || !dc.emf_attr(75, &[0, mode as u32]) { return RGN_ERROR; }
         let Some(Obj::Dc(dc)) = m.get_mut(&hdc) else { return RGN_ERROR; };
         return dc.replace_clip(None);
     }
-    let Some(Obj::Region(region)) = m.get(&hrgn) else { return RGN_ERROR; };
-    let Some(mut src) = region.try_clone_bands() else { return RGN_ERROR; };
+    let Some(raw) = (match m.get_mut(&hrgn) {
+        Some(Obj::Region(region)) => region.read().and_then(RegionData::try_clone_bands),
+        _ => None,
+    }) else {
+        return RGN_ERROR;
+    };
+    let Some(Obj::Dc(dc)) = m.get(&hdc) else { return RGN_ERROR; };
+    let (rec_src, mut src) = if dc.meta.is_some() && !path {
+        let Some(copy) = raw.try_clone_bands() else { return RGN_ERROR; };
+        (Some(raw), copy)
+    } else {
+        (None, raw)
+    };
     if dc.rtl() && dc_ext::mirror_region(&mut src, dc.layout_width) == FALSE { return RGN_ERROR; }
     let full;
     let cur = if let Some(clip) = dc.clip_rgn.as_ref() { clip } else {
@@ -5630,7 +5718,12 @@ fn ext_select_clip_rgn(hdc: usize, hrgn: usize, mode: i32, path: bool) -> i32 {
     };
     let Some(next) = next else { return RGN_ERROR };
     if let Some(rec) = &dc.meta {
-        if !(if path { rec.attr(67, &[mode as u32]) } else { rec.clip(region, mode) }) {
+        let recorded = if path {
+            rec.attr(67, &[mode as u32])
+        } else {
+            rec_src.as_ref().is_some_and(|r| rec.clip(r, mode))
+        };
+        if !recorded {
             return RGN_ERROR;
         }
     }

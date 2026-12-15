@@ -304,6 +304,7 @@ unsafe fn draw(
     params: *mut u8,
     wide: bool,
     extended: bool,
+    caption: bool,
 ) -> i32 {
     if dc == 0 || rect.is_null() || text.is_null() || count < -1 {
         set_error(e::INVALID_PARAMETER);
@@ -434,8 +435,16 @@ unsafe fn draw(
                 rc.top.saturating_add(total)
             };
             for segment in segments {
-                if format & DT_EXPANDTABS != 0 || x < rc.left || y < rc.top {
+                if caption || format & DT_EXPANDTABS != 0 || x < rc.left || y < rc.top {
                     let clip = if format & DT_NOCLIP != 0 { 0 } else { 4 }; // ETO_CLIPPED
+                    // xxxDrawCaptionTemp (win32kfull 26100, 12305/12353)
+                    // selects xxxClientExtTextOutW or GreExtTextOutW. The
+                    // latter emits logical glyphs without client bidi shaping.
+                    let language = if caption && !crate::misc::win32u::caption_uses_lpk() {
+                        0x1000 // ETO_IGNORELANGUAGE
+                    } else {
+                        0
+                    };
                     let area = gdi32::GdiRect {
                         left: rc.left,
                         top: rc.top,
@@ -446,7 +455,7 @@ unsafe fn draw(
                         dc,
                         x.saturating_add(segment.x),
                         y,
-                        clip,
+                        clip | language,
                         &area,
                         segment.text.as_ptr(),
                         segment.text.len() as u32,
@@ -512,6 +521,12 @@ unsafe fn draw(
     total
 }
 
+pub(super) unsafe fn draw_caption_text(
+    dc: usize, text: LPCWSTR, count: i32, rect: *mut RECT, format: u32,
+) -> i32 {
+    draw(dc, text.cast(), count, rect, format, std::ptr::null_mut(), true, false, true)
+}
+
 pub unsafe extern "win64" fn DrawTextW(
     dc: usize,
     text: LPCWSTR,
@@ -527,6 +542,7 @@ pub unsafe extern "win64" fn DrawTextW(
         format,
         std::ptr::null_mut(),
         true,
+        false,
         false,
     )
 }
@@ -546,6 +562,7 @@ pub unsafe extern "win64" fn DrawTextA(
         std::ptr::null_mut(),
         false,
         false,
+        false,
     )
 }
 pub unsafe extern "win64" fn DrawTextExW(
@@ -556,7 +573,7 @@ pub unsafe extern "win64" fn DrawTextExW(
     format: u32,
     params: *mut u8,
 ) -> i32 {
-    draw(dc, text.cast(), count, rect, format, params, true, true)
+    draw(dc, text.cast(), count, rect, format, params, true, true, false)
 }
 pub unsafe extern "win64" fn DrawTextExA(
     dc: usize,
@@ -566,7 +583,7 @@ pub unsafe extern "win64" fn DrawTextExA(
     format: u32,
     params: *mut u8,
 ) -> i32 {
-    draw(dc, text, count, rect, format, params, false, true)
+    draw(dc, text, count, rect, format, params, false, true, false)
 }
 
 #[cfg(test)]

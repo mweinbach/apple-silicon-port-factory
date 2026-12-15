@@ -27,6 +27,41 @@ mod ndu207;
 pub use ndu207::NtUserGetPointerFrameTimes;
 // @exports NtUserGetPointerFrameTimes
 
+// win32kfull 26100.863: NtUserRegisterLPK (21a490) replaces the process
+// DWORD at +2e8. CALL_LPK (e5c5c) tests its low nibble on ordinary GUI
+// threads. The session server and kernel-only threads have no guest peers.
+static LPK_FLAGS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+pub unsafe extern "win64" fn NtUserRegisterLPK(flags: u32) -> BOOL {
+    LPK_FLAGS.store(flags, std::sync::atomic::Ordering::Release);
+    TRUE
+}
+
+pub(crate) fn caption_uses_lpk() -> bool {
+    LPK_FLAGS.load(std::sync::atomic::Ordering::Acquire) & 15 != 0
+}
+
+/// win32kfull 26100.863 RVA 0x161890. USER32!InitDManipHook passes
+/// two WCHAR[MAX_PATH] buffers, then converts the second to an export name.
+/// Only the privileged _RegisterDManipHook writes the session DLL path
+/// (+0xe9cc). Our guest session has no such registration. The entry point
+/// name (RVA 0x340d38) is returned even in this state.
+pub unsafe extern "win64" fn NtUserGetDManipHookInitFunction(
+    module: *mut u16,
+    entry: *mut u16,
+) -> BOOL {
+    for buf in [module, entry] {
+        if !buf.is_aligned() || !crate::user32::guest::valid(buf as usize, 260 * 2, true) {
+            return FALSE;
+        }
+    }
+    module.write_unaligned(0);
+    for (i, unit) in "InitializeDManipHook\0".encode_utf16().enumerate() {
+        entry.add(i).write_unaligned(unit);
+    }
+    TRUE
+}
+
 // Wine 12.0-rc2 include/ntgdi.h, dlls/win32u/{path,painting}.c, Copyright
 // 1993, 1994, 2011 Alexandre Julliard, 1997 Bertho A. Stultiens, 1997-1998
 // Martin Boehme, 1999 Huw D M Davies, 2005 Dmitry Timoshkov (LGPL-2.1-or-later).
@@ -51,11 +86,16 @@ mod frame68;
 mod min68;
 mod user66;
 mod mag68;
-mod sink68;
+pub(crate) mod sink68;
 mod rim71;
 mod touch73;
 mod gesture86;
 mod kbd86;
+pub(crate) mod ccd346;
+pub use ccd346::NtUserFunctionalizeDisplayConfig;
+// @exports NtUserFunctionalizeDisplayConfig
+// @exports NtUserInitAnsiOem
+pub(crate) use crate::user32::misc::init_ansi_oem as NtUserInitAnsiOem;
 mod target86;
 mod visual86;
 mod space102;
@@ -64,8 +104,14 @@ mod flip152;
 mod wait152;
 mod text166;
 mod cap171;
-pub use cap171::{NtDesktopCaptureBits, NtVisualCaptureBits};
-// @exports NtDesktopCaptureBits NtVisualCaptureBits
+pub use crate::misc::gdi32::stats460::NtGdiGetStats;
+// @exports NtGdiGetStats
+pub use crate::misc::gdi32::sprite410::{
+    NtGdiDdCreateFullscreenSprite, NtGdiDdDestroyFullscreenSprite, NtGdiDdNotifyFullscreenSpriteUpdate,
+};
+// @exports NtGdiDdCreateFullscreenSprite NtGdiDdDestroyFullscreenSprite NtGdiDdNotifyFullscreenSpriteUpdate
+pub use cap171::{NtDesktopCaptureBits, NtUserSetDesktopColorTransform, NtVisualCaptureBits};
+// @exports NtDesktopCaptureBits NtUserSetDesktopColorTransform NtVisualCaptureBits
 // @exports NtGdiWaitForTextReady NtUserLW_LoadFonts
 pub use text166::{NtGdiWaitForTextReady, NtUserLW_LoadFonts};
 pub use wait152::NtUserSetWaitForQueueAttach;
@@ -76,6 +122,12 @@ mod audio110;
 mod tgl110;
 mod cross124;
 mod batch132;
+use dconn::capture668;
+pub use capture668::NtDCompositionUpdatePointerCapture;
+// @exports NtDCompositionUpdatePointerCapture
+mod deleted278;
+// @exports NtDCompositionGetDeletedResources
+pub use deleted278::NtDCompositionGetDeletedResources;
 pub use batch132::{
     NtDCompositionAddCrossDeviceVisualChild, NtDCompositionProcessChannelBatchBuffer,
     NtDCompositionRemoveCrossDeviceVisualChild,
@@ -89,6 +141,10 @@ pub use tgl110::*;
 // @exports NtUserDoSoundConnect NtUserDoSoundDisconnect NtUserPlayEventSound
 pub use audio110::{NtUserDoSoundConnect, NtUserDoSoundDisconnect, NtUserPlayEventSound};
 pub use flip110::*;
+// @exports NtTokenManagerCreateFlipObjectTokenHandle NtTokenManagerCreateFlipObjectReturnTokenHandle
+// @exports NtFlipObjectConsumerBeginProcessPresent NtFlipObjectConsumerAcquirePresent NtFlipObjectConsumerEndProcessPresent
+// @exports NtFlipObjectConsumerQueryBufferInfo NtFlipObjectConsumerAdjustUsageReference
+// @exports NtFlipObjectPresentCancel
 // @exports NtFlipObjectAddContent NtFlipObjectAddPoolBuffer NtFlipObjectConsumerPostMessage
 // @exports NtFlipObjectCreate NtFlipObjectDisconnectEndpoint NtFlipObjectEnablePresentStatisticsType
 // @exports NtFlipObjectOpen NtFlipObjectQueryBufferAvailableEvent NtFlipObjectQueryEndpointConnected
@@ -100,7 +156,7 @@ pub use space102::*;
 // @exports NtUserCreateDCompositionHwndTarget NtUserDestroyDCompositionHwndTarget NtUserGetDCompositionHwndBitmap
 // @exports NtUserHwndQueryRedirectionInfo NtUserHwndSetRedirectionInfo
 pub use target86::*;
-// @exports NtUserAddVisualIdentifier NtUserRemoveVisualIdentifier NtUserMapPointsByVisualIdentifier
+// @exports NtUserAddVisualIdentifier NtUserRemoveVisualIdentifier NtUserMapPointsByVisualIdentifier NtMapVisualRelativePoints
 // @exports NtUserCompositionInputSinkLuidFromPoint NtUserCompositionInputSinkViewInstanceIdFromPoint
 pub use visual86::*;
 // @exports NtUserLoadKeyboardLayoutEx
@@ -108,7 +164,18 @@ pub use kbd86::NtUserLoadKeyboardLayoutEx;
 // @exports NtUserInjectGesture NtUserReportInertia
 pub use gesture86::{NtUserInjectGesture, NtUserReportInertia};
 mod menu73;
-mod surf74;
+pub(super) mod surf74;
+pub(crate) mod bind309;
+// @exports NtBindCompositionSurface NtQueryCompositionSurfaceBinding NtUnBindCompositionSurface
+pub use bind309::{NtBindCompositionSurface, NtQueryCompositionSurfaceBinding, NtUnBindCompositionSurface};
+// @exports NtQueryCompositionSurfaceStatistics NtSetCompositionSurfaceStatistics
+// @exports NtOpenCompositionSurfaceDirtyRegion NtOpenCompositionSurfaceRealizationInfo
+// @exports NtSetCompositionSurfaceAnalogExclusive NtSetCompositionSurfaceBufferUsage
+pub use bind309::{
+    NtOpenCompositionSurfaceDirtyRegion, NtOpenCompositionSurfaceRealizationInfo,
+    NtQueryCompositionSurfaceStatistics, NtSetCompositionSurfaceAnalogExclusive,
+    NtSetCompositionSurfaceBufferUsage, NtSetCompositionSurfaceStatistics,
+};
 mod kstats74;
 mod display74;
 // @exports NtDxgkEnumProcesses NtDxgkGetProcessList NtDxgkCheckSinglePlaneForMultiPlaneOverlaySupport
@@ -121,8 +188,8 @@ pub use kstats74::{
     NtGdiDdDDICacheHybridQueryValue, NtGdiDdDDIGetCachedHybridQueryValue,
     NtGdiDdDDIGetSharedResourceAdapterLuidFlipManager, NtGdiDdDDIOpenBundleObjectNtHandleFromName,
 };
-// @exports NtValidateCompositionSurfaceHandle
-pub use surf74::NtValidateCompositionSurfaceHandle;
+// @exports NtValidateCompositionSurfaceHandle NtQueryCompositionSurfaceFrameRate
+pub use surf74::{NtQueryCompositionSurfaceFrameRate, NtValidateCompositionSurfaceHandle};
 mod font73;
 // @exports NtUserSetCursorIconDataEx
 pub use menu73::NtUserSetCursorIconDataEx;
@@ -140,8 +207,8 @@ pub use user66::NtUserGetInputLocaleInfo;
 // @exports NtUserMagControl NtUserMagGetContextInformation NtUserMagSetContextInformation
 pub use mag68::{NtUserMagControl, NtUserMagGetContextInformation, NtUserMagSetContextInformation};
 pub(crate) use mag68::{retire_magnification_thread, retire_magnification_window};
-// @exports NtCloseCompositionInputSink NtCreateCompositionInputSink NtCreateImplicitCompositionInputSink NtDuplicateCompositionInputSink
-// @exports NtQueryCompositionInputIsImplicit NtQueryCompositionInputQueueAndTransform NtQueryCompositionInputSink NtQueryCompositionInputSinkLuid NtQueryCompositionInputSinkViewId
+// @exports NtCloseCompositionInputSink NtCreateCompositionInputSink NtCreateImplicitCompositionInputSink NtDuplicateCompositionInputSink NtCompositionSetDropTarget
+// @exports NtQueryCompositionInputIsImplicit NtQueryCompositionInputQueueAndTransform NtQueryCompositionInputSink NtQueryCompositionInputSinkLuid NtQueryCompositionInputSinkViewId NtUpdateInputSinkTransforms
 pub use sink68::*;
 // @exports NtDCompositionGetFrameIdFromBatchId
 pub use frame68::NtDCompositionGetFrameIdFromBatchId;
@@ -165,17 +232,175 @@ pub use dcomp52::{NtDCompositionCommitChannel, NtDCompositionGetBatchId, NtDComp
 // @exports NtDCompositionCommitChannel NtDCompositionGetBatchId NtDCompositionReleaseAllResources
 mod kmt52;
 pub use kmt52::NtGdiDdDDIQueryClockCalibration;
+pub use kmt::NtGdiDdDDIPresentRedirected;
+// @exports NtGdiDdDDIPresentRedirected
+pub use kmt::{NtGdiDdDDIDDisplayEnum, NtGdiDdDDIPollDisplayChildren};
+// @exports NtGdiDdDDIDDisplayEnum NtGdiDdDDIPollDisplayChildren
+pub use kmt::NtGdiDdDDIDispMgrCreate;
+// @exports NtDxgkDispMgrOperation
+pub use kmt::dispmgr496::NtDxgkDispMgrOperation;
+// @exports NtGdiDdDDIDispMgrCreate
 // @exports NtGdiDdDDIQueryClockCalibration
 mod windows52;
+mod iam284;
+mod moves294;
+mod arrange294;
+// @exports NtUserSetWindowArrangement NtUserSetWindowShowState
+pub use arrange294::{NtUserSetWindowArrangement, NtUserSetWindowShowState};
+// @exports NtUserUpdateWindowTrackingInfo
+pub use moves294::NtUserUpdateWindowTrackingInfo;
+pub(crate) use moves294::on_begin_size_drag;
+mod position294;
+mod migrate376;
+// @exports NtUserShellMigrateWindow
+pub use migrate376::NtUserShellMigrateWindow;
+// @exports NtUserRaiseLowerShellWindow NtUserShellSetWindowPos
+pub use position294::{NtUserRaiseLowerShellWindow, NtUserShellSetWindowPos};
+pub(crate) mod con294;
+// @exports NtUserConsoleControl
+pub use con294::NtUserConsoleControl;
+pub(crate) mod palm294;
+pub(crate) mod edgy376;
+// @exports NtUserRegisterEdgy
+pub use edgy376::NtUserRegisterEdgy;
+// @exports NtUserSetUserObjectCapability NtUserSetWindowMessageCapability
+pub use crate::user32::misc::{NtUserSetUserObjectCapability, NtUserSetWindowMessageCapability};
+pub(crate) mod delegate316;
+// @exports NtUserDelegateInput NtUserHandleDelegatedInput NtUserUndelegateInput NtUserDelegateCapturePointers
+// @exports NtUserShellHandwritingDelegateInput NtUserShellHandwritingHandleDelegatedInput NtUserShellHandwritingUndelegateInput
+pub use delegate316::{
+    NtUserDelegateInput, NtUserHandleDelegatedInput, NtUserUndelegateInput, NtUserDelegateCapturePointers,
+    NtUserShellHandwritingDelegateInput, NtUserShellHandwritingHandleDelegatedInput,
+    NtUserShellHandwritingUndelegateInput,
+};
+pub(crate) mod visual297;
+pub(crate) mod glass297;
+mod desktop298;
+// @exports NtUserUpdateDefaultDesktopThumbnail
+pub use desktop298::NtUserUpdateDefaultDesktopThumbnail;
+mod transition301;
+// @exports NtUserGetWindowCompositionInfo NtUserSetWindowCompositionTransition
+pub use transition301::{NtUserGetWindowCompositionInfo, NtUserSetWindowCompositionTransition};
+pub(crate) mod ptp298;
+pub(crate) mod container453;
+// @exports NtUserRegisterShellPTPListener
+pub use container453::NtUserRegisterShellPTPListener;
+pub(crate) mod dial319;
+mod interaction333;
+// @exports NtUserSetProcessInteractionFlags
+pub use interaction333::NtUserSetProcessInteractionFlags;
+// @exports NtUserAcquireInteractiveControlBackgroundAccess NtUserGetInteractiveControlInfo NtUserGetInteractiveControlDeviceInfo
+// @exports NtUserSetInteractiveControlFocus NtUserInteractiveControlQueryUsage NtUserSetInteractiveCtrlRotationAngle
+// @exports NtUserGetInteractiveCtrlSupportedWaveforms
+pub use dial319::{
+    NtUserGetInteractiveCtrlSupportedWaveforms,
+    NtUserAcquireInteractiveControlBackgroundAccess, NtUserGetInteractiveControlInfo,
+    NtUserGetInteractiveControlDeviceInfo, NtUserSetInteractiveControlFocus,
+    NtUserInteractiveControlQueryUsage, NtUserSetInteractiveCtrlRotationAngle,
+};
+pub(crate) mod prop315;
+pub(crate) mod ink323;
+// @exports NtUserProcessInkFeedbackCommand
+pub use ink323::NtUserProcessInkFeedbackCommand;
+// @exports NtUserGetExtendedPointerDeviceProperty
+pub use prop315::NtUserGetExtendedPointerDeviceProperty;
+// @exports NtUserDownlevelTouchpad NtUserEnableTouchPad NtUserGetPrecisionTouchPadConfiguration NtUserSetPrecisionTouchPadConfiguration
+// @exports NtUserSetFeatureReportResponse
+pub use ptp298::{
+    NtUserDownlevelTouchpad, NtUserEnableTouchPad, NtUserGetPrecisionTouchPadConfiguration,
+    NtUserSetPrecisionTouchPadConfiguration, NtUserSetFeatureReportResponse,
+};
+mod async298;
+// @exports NtUserGetWindowTrackInfoAsync NtUserRegisterForCustomDockTargets
+pub use async298::{NtUserGetWindowTrackInfoAsync, NtUserRegisterForCustomDockTargets};
+pub(crate) use async298::{on_move_drag_motion, validate_custom_dock_drop};
+pub(crate) mod focus301;
+// @exports NtUserMNDragOver NtUserNotifyOverlayWindow
+pub use focus301::{NtUserMNDragOver, NtUserNotifyOverlayWindow};
+pub(crate) mod target301;
+// @exports NtUserRegisterPointerInputTarget
+pub use target301::NtUserRegisterPointerInputTarget;
+mod act298;
+// @exports NtUserConfigureActivationObject NtUserCreateActivationObject NtUserDestroyActivationObject NtUserQueryActivationObject NtUserSetForegroundRedirectionForActivationObject
+pub use act298::{
+    NtUserConfigureActivationObject, NtUserCreateActivationObject, NtUserDestroyActivationObject,
+    NtUserQueryActivationObject, NtUserSetForegroundRedirectionForActivationObject,
+};
+// @exports NtUserSetCoreWindow
+pub use crate::user32::window::SetCoreWindow as NtUserSetCoreWindow;
+// @exports NtUserDWP_GetEnabledPopupOffset NtUserMapDesktopObject
+pub use crate::user32::window::{NtUserDWP_GetEnabledPopupOffset, NtUserMapDesktopObject};
+// @exports NtUserGetSysMenuOffset
+pub use crate::user32::misc::NtUserGetSysMenuOffset;
+pub(crate) use act298::{retire_activation_thread, retire_activation_window};
+// @exports NtUserShowStartGlass
+pub use glass297::NtUserShowStartGlass;
+// @exports NtUserHidePointerContactVisualization
+pub use visual297::NtUserHidePointerContactVisualization;
+// @exports NtUserCreatePalmRejectionDelayZone NtUserDestroyPalmRejectionDelayZone
+pub use palm294::{NtUserCreatePalmRejectionDelayZone, NtUserDestroyPalmRejectionDelayZone};
+mod policy286;
+mod filter292;
+mod shell286;
+pub(crate) mod suppress293;
+pub(crate) mod tsf295;
+// @exports NtUserSetTSFEventState
+pub use tsf295::NtUserSetTSFEventState;
+// @exports NtUserEnableMouseInputForCursorSuppression
+pub use suppress293::NtUserEnableMouseInputForCursorSuppression;
+// @exports NtUserSetFallbackForeground NtUserShellForegroundBoostProcess NtUserCitSetInfo
+pub use shell286::{NtUserCitSetInfo, NtUserSetFallbackForeground, NtUserShellForegroundBoostProcess};
+// @exports NtSetShellCursorState
+pub use shell286::NtSetShellCursorState;
+pub(crate) use shell286::fallback_foreground;
+pub(crate) use iam284::has_iam_owner;
+// @exports NtUserSetActivationFilter
+pub use filter292::NtUserSetActivationFilter;
+pub(crate) use filter292::{activate_on_minimize, skip_window_on_monitor};
+// @exports NtUserEnableWindowShellWindowManagementBehavior
+pub use policy286::NtUserEnableWindowShellWindowManagementBehavior;
+pub(crate) use policy286::delegate_move_size_to_shell;
+mod groups282;
+pub(crate) use iam284::{on_shell_window_set, retire_iam_thread, retire_iam_window};
+// @exports NtUserAcquireIAMKey NtUserEnableIAMAccess NtUserRegisterWindowArrangementCallout NtUserEnableShellWindowManagementBehavior
+pub use iam284::{
+    NtUserAcquireIAMKey, NtUserEnableIAMAccess, NtUserRegisterWindowArrangementCallout,
+    NtUserEnableShellWindowManagementBehavior,
+};
+// @exports NtUserCreateWindowGroup NtUserDeleteWindowGroup NtUserSetWindowGroup NtUserGetWindowGroupId
+pub use groups282::{
+    NtUserCreateWindowGroup, NtUserDeleteWindowGroup, NtUserSetWindowGroup, NtUserGetWindowGroupId,
+};
 pub use windows52::NtUserUpdatePerUserSystemParameters;
 // @exports NtUserUpdatePerUserSystemParameters
-// @exports NtDCompositionCreateConnection NtDCompositionDestroyConnection
+// @exports NtDCompositionCreateConnection NtDCompositionDestroyConnection NtDCompositionDuplicateSwapchainHandleToDwm
+// @exports NtUserCheckProcessSession NtUserGetDesktopID
+// @exports NtUserDwmKernelStartup NtUserDwmKernelShutdown
+// @exports NtUserEnableSoftwareCursorForScreenCapture
+// @exports NtUserSignalRedirectionStartComplete NtUserWaitForRedirectionStartComplete
+// @exports NtDCompositionCreateDwmChannel NtDCompositionSubmitDWMBatch NtDCompositionReferenceSharedResourceOnDwmChannel
+// @exports NtDCompositionBeginFrame NtDCompositionGetConnectionBatch NtDCompositionConfirmFrame NtDCompositionDiscardFrame
+// @exports NtDCompositionRetireFrame NtTokenManagerOpenSectionAndEvents
+// @exports NtDCompositionGetFrameLegacyTokens NtDCompositionGetFrameSurfaceUpdates
+// @exports NtDCompositionSyncWait NtDCompositionSetBlurredWallpaperSurface NtDCompositionBoostCompositorClock
 // @exports NtDCompositionCreateAndBindSharedSection
 // @exports NtDCompositionCreateSynchronizationObject NtDCompositionCommitSynchronizationObject
-// @exports NtDCompositionSetChannelCommitCompletionEvent
+// @exports NtDCompositionSetChannelCommitCompletionEvent NtDCompositionNotifySuperWetInkWork
 pub use dconn::*;
 
 mod composition;
+pub(crate) mod share286;
+// @exports NtDCompositionCreateSharedResourceHandle
+pub use share286::NtDCompositionCreateSharedResourceHandle;
+mod material544;
+// @exports NtDCompositionGetMaterialProperty NtDCompositionSetMaterialProperty
+pub use material544::{NtDCompositionGetMaterialProperty, NtDCompositionSetMaterialProperty};
+pub(crate) mod shared296;
+// @exports NtDCompositionRegisterThumbnailVisual NtDCompositionRegisterVirtualDesktopVisual NtDCompositionSetChildRootVisual
+pub use shared296::{
+    NtDCompositionRegisterThumbnailVisual, NtDCompositionRegisterVirtualDesktopVisual,
+    NtDCompositionSetChildRootVisual,
+};
 // phnt ntuser.h: the station and cloak syscalls share USER32's Win64 ABI.
 // @exports NtUserLockWindowStation NtUserUnlockWindowStation NtUserRegisterCloakedNotification
 pub use crate::user32::named_more::{
@@ -215,6 +440,14 @@ pub use crate::misc::gdi32::{
 pub use drawing::{NtGdiAngleArc, NtGdiArcInternal, NtGdiExtCreatePen, NtGdiMaskBlt, NtGdiPlgBlt};
 
 mod classes;
+// @exports NtMITInitMinuserThread NtMITUninitMinuserThread NtMITMinuserWindowCreated NtMITMinuserWindowDestroyed
+// @exports NtUserCreateBaseWindow NtUserGetMinuserIdForBaseWindow
+pub use crate::user32::message::minuser585::{
+    NtMITInitMinuserThread, NtMITUninitMinuserThread, NtMITMinuserWindowCreated, NtMITMinuserWindowDestroyed,
+    NtUserCreateBaseWindow, NtUserGetMinuserIdForBaseWindow,
+};
+// @exports NtUserGetWOWClass NtUserWOWModuleUnload NtUserWOWCleanup
+pub use classes::{NtUserGetWOWClass, NtUserWOWModuleUnload, NtUserWOWCleanup};
 // @exports NtUserRegisterClassExWOW NtUserGetClassInfoEx NtUserCreateWindowEx
 // @exports NtUserInitializeClientPfnArrays NtUserSetWindowFNID
 pub use classes::{NtUserInitializeClientPfnArrays, NtUserSetWindowFNID};
@@ -264,6 +497,9 @@ pub use crate::user32::misc::{
 };
 
 mod ime;
+pub(crate) mod imm463;
+// @exports NtUserUpdatePerUserImmEnabling
+pub use imm463::NtUserUpdatePerUserImmEnabling;
 // @exports NtUserAssociateInputContext NtUserBuildHimcList NtUserCreateInputContext
 // @exports NtUserDestroyInputContext NtUserDisableThreadIme NtUserQueryInputContext
 // @exports NtUserNotifyIMEStatus NtUserUpdateInputContext
@@ -381,6 +617,7 @@ mod user_more;
 // @exports NtUserAllowForegroundActivation NtUserAutoPromoteMouseInPointer NtUserBitBltSysBmp
 // @exports NtUserBroadcastImeShowStatusChange NtUserBroadcastThemeChangeEvent NtUserCheckImeShowStatusInThread
 // @exports NtUserCheckWindowThreadDesktop NtUserCsDdeUninitialize NtUserDdeInitialize
+// @exports NtUserEvent NtUserUpdateInstance
 // @exports NtUserDeferWindowDpiChanges NtUserDoInitMessagePumpHook NtUserDoUninitMessagePumpHook
 // @exports NtUserEnablePerMonitorMenuScaling NtUserEnsureDpiDepSysMetCacheForPlateau NtUserForceEnableNumpadTranslation
 // @exports NtUserForceWindowToDpiForTest NtUserGetClipboardAccessToken NtUserGetIMEShowStatus
@@ -440,6 +677,8 @@ mod ntuser_a;
 // @exports NtUserGetMenuIndex NtUserGetPhysicalDeviceRect NtUserGetPointerCursorId
 // @exports NtUserGetPointerDevice NtUserGetPointerDeviceCursors NtUserGetPointerDeviceOrientation
 // @exports NtUserGetPointerInputTransform NtUserGetProp2 NtUserGetSystemContentRects
+// @exports NtUserSetSystemContentRects
+// @exports NtUserSetProcessUIAccessZorder NtUserDisableProcessWindowFiltering
 // @exports NtUserGetTopLevelWindow NtUserGetUnpredictedMessagePos NtUserGetWindowBand
 // @exports NtUserGetWindowCompositionAttribute NtUserGetWindowMinimizeRect NtUserGetWindowProcessHandle
 // @exports NtUserGhostWindowFromHungWindow
@@ -527,14 +766,28 @@ mod rimquery;
 pub use rimquery::{NtRIMAreSiblingDevices, NtRIMGetDevicePreparsedDataLockfree, NtRIMQueryDevicePath};
 
 mod input_more;
+// @exports NtUserInitializeGenericHidInjection NtUserInjectGenericHidInput
+pub use crate::user32::input::generic309::{NtUserInitializeGenericHidInjection, NtUserInjectGenericHidInput};
 // @exports NtUserInitializeInputDeviceInjection NtUserInjectDeviceInput NtUserMarkWindowForRawMouse
 // @exports NtUserShellRegisterHotKey NtUserEnableModernAppWindowKeyboardIntercept
 // @exports NtUserPromotePointer NtUserGetPointerProprietaryId NtUserSetBrokeredForeground
 pub use input_more::*;
 
 pub(crate) mod kmt;
+// @exports NtGdiDdDDISetStereoEnabled
+pub use kmt::NtGdiDdDDISetStereoEnabled;
+// @exports NtGdiDdDDIGetDWMVerticalBlankEvent NtGdiDdDDISetSyncRefreshCountWaitTarget
+pub use kmt::vblank675::{NtGdiDdDDIGetDWMVerticalBlankEvent, NtGdiDdDDISetSyncRefreshCountWaitTarget};
+// @exports NtHWCursorUpdatePointer
+pub use kmt::dupl384::NtHWCursorUpdatePointer;
+// @exports NtGdiDdDDICreateOutputDupl NtGdiDdDDIDestroyOutputDupl NtGdiDdDDIOutputDuplGetFrameInfo
+// @exports NtGdiDdDDIOutputDuplGetMetaData NtGdiDdDDIOutputDuplReleaseFrame NtGdiDdDDIOutputDuplGetPointerShapeData
+pub use kmt::dupl384::{
+    NtGdiDdDDICreateOutputDupl, NtGdiDdDDIDestroyOutputDupl, NtGdiDdDDIOutputDuplGetFrameInfo,
+    NtGdiDdDDIOutputDuplGetMetaData, NtGdiDdDDIOutputDuplReleaseFrame, NtGdiDdDDIOutputDuplGetPointerShapeData,
+};
 mod kmtpresent;
-// @exports NtGdiDdDDICheckMonitorPowerState NtGdiDdDDIGetMultiPlaneOverlayCaps
+// @exports NtGdiDdDDICheckMonitorPowerState NtGdiDdDDIGetMultiPlaneOverlayCaps NtGdiDdDDIGetScanLine
 // @exports NtGdiDdDDIGetPostCompositionCaps NtGdiDdDDICheckMultiPlaneOverlaySupport
 // @exports NtGdiDdDDICheckMultiPlaneOverlaySupport2 NtGdiDdDDICheckMultiPlaneOverlaySupport3
 // @exports NtGdiDdDDIQueryRemoteVidPnSourceFromGdiDisplayName
@@ -586,7 +839,8 @@ pub use kmt_va::*;
 // @exports NtGdiDdDDIReleaseProcessVidPnSourceOwners NtGdiDdDDIRender
 // @exports NtGdiDdDDISetAllocationPriority NtGdiDdDDISetContextInProcessSchedulingPriority
 // @exports NtGdiDdDDISetContextSchedulingPriority NtGdiDdDDISetDisplayMode
-// @exports NtGdiDdDDISetGammaRamp NtGdiDdDDISetProcessSchedulingPriorityClass
+// @exports NtGdiDdDDISetGammaRamp NtGdiDdDDISetMonitorColorSpaceTransform NtGdiDdDDISetProcessSchedulingPriorityClass
+// @exports NtGdiDdDDISetProcessDeviceRemovalSupport NtDxgkSubmitPresentBltToHwQueue NtDxgkSubmitPresentToHwQueue
 // @exports NtGdiDdDDISetQueuedLimit NtGdiDdDDISetVidPnSourceOwner NtGdiDdDDIShareObjects
 // @exports NtGdiDdDDISignalSynchronizationObject NtGdiDdDDISignalSynchronizationObjectFromCpu
 // @exports NtGdiDdDDISignalSynchronizationObjectFromGpu
@@ -597,7 +851,14 @@ pub use kmt_va::*;
 // @exports NtGdiDdDDIWaitForVerticalBlankEvent2
 // @exports NtGdiDdDDICreateBundleObject NtGdiDdDDIExtractBundleObject
 // @exports NtGdiDdDDIGetResourcePresentPrivateDriverData NtGdiDdDDIQueryFSEBlock NtGdiDdDDISetFSEBlock
+// @exports NtDxgkIsFeatureEnabled NtGdiDdDDIAdjustFullscreenGamma
+// @exports NtDxgkGetProperties NtDxgkSetProperties
+// @exports NtGdiBeginGdiRendering NtGdiEndGdiRendering NtGdiCreateBitmapFromDxSurface NtGdiCreateBitmapFromDxSurface2
 pub use kmt::{
+    NtGdiBeginGdiRendering, NtGdiEndGdiRendering, NtGdiCreateBitmapFromDxSurface, NtGdiCreateBitmapFromDxSurface2,
+    NtDxgkGetProperties, NtDxgkSetProperties,
+    NtDxgkIsFeatureEnabled, NtGdiDdDDIAdjustFullscreenGamma,
+    NtGdiDdDDISetProcessDeviceRemovalSupport, NtDxgkSubmitPresentBltToHwQueue, NtDxgkSubmitPresentToHwQueue,
     NtGdiDdDDICreateBundleObject, NtGdiDdDDIExtractBundleObject,
     NtGdiDdDDIGetResourcePresentPrivateDriverData, NtGdiDdDDIQueryFSEBlock, NtGdiDdDDISetFSEBlock,
     NtGdiDdDDICreateHwContext, NtGdiDdDDIDestroyHwContext,
@@ -629,7 +890,8 @@ pub use kmt::{
     NtGdiDdDDIReclaimAllocations, NtGdiDdDDIReclaimAllocations2,
     NtGdiDdDDIReleaseProcessVidPnSourceOwners, NtGdiDdDDIRender, NtGdiDdDDISetAllocationPriority,
     NtGdiDdDDISetContextInProcessSchedulingPriority, NtGdiDdDDISetContextSchedulingPriority,
-    NtGdiDdDDISetDisplayMode, NtGdiDdDDISetGammaRamp, NtGdiDdDDISetProcessSchedulingPriorityClass,
+    NtGdiDdDDISetDisplayMode, NtGdiDdDDISetGammaRamp, NtGdiDdDDISetMonitorColorSpaceTransform,
+    NtGdiDdDDISetProcessSchedulingPriorityClass,
     NtGdiDdDDISetQueuedLimit, NtGdiDdDDISetVidPnSourceOwner, NtGdiDdDDIShareObjects,
     NtGdiDdDDISignalSynchronizationObject, NtGdiDdDDISignalSynchronizationObjectFromCpu,
     NtGdiDdDDISignalSynchronizationObjectFromGpu, NtGdiDdDDISignalSynchronizationObjectFromGpu2,
@@ -639,7 +901,7 @@ pub use kmt::{
     NtGdiDdDDIWaitForVerticalBlankEvent2,
 };
 
-mod keyed_mutex;
+pub(crate) mod keyed_mutex;
 // @exports NtGdiDdDDICreateKeyedMutex NtGdiDdDDICreateKeyedMutex2 NtGdiDdDDIDestroyKeyedMutex
 // @exports NtGdiDdDDIOpenKeyedMutex NtGdiDdDDIOpenKeyedMutex2
 // @exports NtGdiDdDDIAcquireKeyedMutex NtGdiDdDDIAcquireKeyedMutex2
@@ -1376,7 +1638,9 @@ pub unsafe extern "win64" fn NtUserGetWindowThread(hwnd: HWND, pid: *mut u32) ->
 }
 
 pub unsafe extern "win64" fn NtUserGetWindowThreadProcessId(hwnd: HWND, pid: *mut u32) -> u32 {
-    window::GetWindowThreadProcessId(hwnd, pid)
+    // 26100 UserGetWindowThreadProcessId validates type 0x17. Ordinary
+    // HWNDs are handled separately by user32!GetWindowThreadProcessId.
+    crate::user32::message::minuser585::thread_id(hwnd as usize, pid)
 }
 
 // Wine 12.0-rc2 dlls/win32u/class.c and dlls/win32u/tests/win32u.c:
@@ -2167,7 +2431,7 @@ pub unsafe extern "win64" fn NtUserCallOneParam(arg: usize, code: u32) -> usize 
         }
         NTUSER_CALL_ONE_PARAM_GET_VIRTUAL_SCREEN_RECT => store_rect(arg, u32_misc::virtual_screen()),
         NTUSER_CALL_ONE_PARAM_SET_THREAD_DPI_AWARENESS_CONTEXT => {
-            u32_misc::SetThreadDpiAwarenessContext(arg as isize) as usize
+            u32_misc::set_thread_dpi_context(arg as isize) as usize
         }
         NTUSER_CALL_ONE_PARAM_GET_ASYNC_KEYBOARD_STATE => {
             input::get_async_keyboard_state(arg as *mut u8) as usize
@@ -2584,8 +2848,42 @@ pub unsafe extern "win64" fn NtGdiCreateCompatibleDC(hdc: usize) -> usize {
     gdi32::CreateCompatibleDC(hdc)
 }
 
+// win32kfull 26100.863, RVAs 0x119f10 and 0x11a020. Only typed
+// compatible DCs expose transfer preparation in our guest handle table.
+pub unsafe extern "win64" fn NtGdiMakeObjectXferable(handle: usize, target: u32) -> BOOL {
+    gdi32::set_dc_transfer(handle, Some(target))
+}
+
+pub unsafe extern "win64" fn NtGdiMakeObjectUnXferable(handle: usize) -> BOOL {
+    gdi32::set_dc_transfer(handle, None)
+}
+
 pub unsafe extern "win64" fn NtGdiCreateClientObj(kind: u32) -> usize {
     gdi32::create_client_object(kind)
+}
+
+// win32kbase 26100.863, RVA 0x56020. The same process cookie encodes
+// the shared region attributes returned by NtGdiGetEntry.
+pub unsafe extern "win64" fn NtGdiInit2() -> u64 {
+    if NtGdiInit() == FALSE {
+        return 0;
+    }
+    gdi32::init_cookie()
+}
+
+// win32kbase 26100.863, RVAs 0x58dc0 and 0x59a8c: accept the low slot
+// or generation-qualified index, then copy exactly one unaligned _ENTRY.
+pub unsafe extern "win64" fn NtGdiGetEntry(index: u32, out: *mut u8) -> NTSTATUS {
+    const UNSUCCESSFUL: NTSTATUS = 0xc000_0001u32 as NTSTATUS;
+    let dest = out.cast::<gdi32::ClientEntry>();
+    if !gdi32::guest_buffer(dest, 1, true) {
+        return UNSUCCESSFUL;
+    }
+    let Some(entry) = gdi32::client_entry(index) else {
+        return UNSUCCESSFUL;
+    };
+    dest.write_unaligned(entry);
+    STATUS_SUCCESS
 }
 
 pub unsafe extern "win64" fn NtGdiDeleteClientObj(obj: usize) -> BOOL {
@@ -3330,6 +3628,26 @@ pub unsafe extern "win64" fn NtGdiOpenDCW(
     gdi32::CreateDCW(driver.as_ptr(), ptr, port, devmode)
 }
 
+// win32kfull 26100.863 RVAs 24dce0/24dd1c: no arguments. The event is
+// filtered by the session subscriptions, not by the caller's DPI value.
+pub unsafe extern "win64" fn NtUserTraceLoggingSendMixedModeTelemetry() -> BOOL {
+    crate::advapi32::trace_mixed_dpi();
+    TRUE
+}
+
+// win32kfull 26100.863 RVA 2a6630 copies bit 0 to W32PROCESS+328 bit 8.
+// This is guest UI context state only. It grants no token or handle rights.
+static UI_EXEMPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub unsafe extern "win64" fn NtUserSetProcessRestrictionExemption(enable: BOOL) -> BOOL {
+    if !crate::advapi32::guest_developer_mode() {
+        crate::teb::set_last_error(err::ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
+    UI_EXEMPT.store(enable & 1 != 0, std::sync::atomic::Ordering::Release);
+    TRUE
+}
+
 pub unsafe extern "win64" fn NtUserGetProcessUIContextInformation(
     process: HANDLE,
     info: *mut ProcessUiContextInformation,
@@ -3338,22 +3656,28 @@ pub unsafe extern "win64" fn NtUserGetProcessUIContextInformation(
         crate::teb::set_last_error(err::ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    let valid_process = crate::kernel32::process::is_self(process)
+    let current = crate::kernel32::process::is_self(process);
+    let valid_process = current
         || crate::handles::get_as::<crate::kernel32::process::ChildProcessObj>(process).is_some();
     if !valid_process {
         crate::teb::set_last_error(err::ERROR_INVALID_HANDLE);
         return FALSE;
     }
-    if !valid_param::<ProcessUiContextInformation>(info as usize, true) {
+    // bb41f/bb4e0: the exemption belongs to the queried process.
+    let flags = if current && UI_EXEMPT.load(std::sync::atomic::Ordering::Acquire) {
+        PROCESS_UIF_RESTRICTIONS_DISABLED
+    } else {
+        PROCESS_UIF_NONE
+    };
+    let mut bytes = [0u8; 8];
+    bytes[..4].copy_from_slice(&PROCESS_UICONTEXT_DESKTOP.to_le_bytes());
+    bytes[4..].copy_from_slice(&flags.to_le_bytes());
+    if !crate::kernel32::guest::OutputBatch::capture([(info as usize, bytes.len())])
+        .is_some_and(|out| out.publish([&bytes]))
+    {
+        crate::teb::set_last_error(err::ERROR_NOACCESS);
         return FALSE;
     }
-    std::ptr::write_unaligned(
-        info,
-        ProcessUiContextInformation {
-            process_ui_context: PROCESS_UICONTEXT_DESKTOP,
-            flags: PROCESS_UIF_NONE,
-        },
-    );
     TRUE
 }
 
@@ -3374,6 +3698,37 @@ mod tests {
 
     mod syscall;
     mod verified;
+
+    #[test]
+    fn unregistered_manipulation_hook_returns_resolvable_entry_only() {
+        let mut module = [0xccccu16; 260];
+        let mut entry = [0xddddu16; 260];
+        unsafe {
+            assert_eq!(NtUserGetDManipHookInitFunction(module.as_mut_ptr(), std::ptr::null_mut()), FALSE);
+            assert_eq!(module[0], 0xcccc);
+            assert_eq!(NtUserGetDManipHookInitFunction(module.as_mut_ptr(), entry.as_mut_ptr()), TRUE);
+        }
+        assert_eq!(&module[..2], &[0, 0xcccc]);
+        let end = entry.iter().position(|&u| u == 0).unwrap();
+        let name = String::from_utf16(&entry[..end]).unwrap();
+        assert_eq!(entry[end + 1], 0xdddd);
+        assert_eq!(name, "InitializeDManipHook");
+        assert!(crate::lookup("directmanipulation.dll", &name).is_some());
+    }
+
+    // Creating, activating and retiring a window can synchronously send
+    // messages back to the test's owner thread. Keep that queue responsive.
+    pub(super) fn pump_until<T>(mut poll: impl FnMut() -> Option<T>) -> T {
+        use std::time::{Duration, Instant};
+        let q = crate::user32::message::current_queue();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            crate::user32::message::process_sent(&q);
+            if let Some(value) = poll() { return value; }
+            assert!(Instant::now() < deadline, "window worker timed out");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
 
     const SM_CXSCREEN: i32 = 0;
     const SM_CYSCREEN: i32 = 1;

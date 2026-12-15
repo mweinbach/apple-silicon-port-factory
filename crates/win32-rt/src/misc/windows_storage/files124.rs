@@ -5,20 +5,6 @@
 //! - `CViewSettings_CreateInstance` (Win11 `#143`, RVA `0x1D2200`; Wine 12 named)
 //! - `GetInfoForFileInUse` (Win11 `#945`, RVA `0x3EE8D0`; Wine 12 `#945` + named)
 //!
-//! # Intentionally omitted export
-//! `CPrivateProfileCache_Save` (Win11 `#127`, RVA `0x334830`) is left unresolved:
-//! static disassembly of retail x64 `windows.storage.dll` `10.0.26100.863`
-//! (`0x180334830` -> `GetPrivateProfileCache` `0x18025c5b0` ->
-//! `CPrivateProfileCache::_SaveSharedMemCache` `0x1802a1978`) shows a zero-arg
-//! `void` Explorer-only routine gated on `g_esServerMode == 3` that serializes
-//! an unexported internal `CPrivateProfileCache` table (`[cache + 0x10]` count)
-//! into Explorer's private cross-process shared-memory COM service
-//! (`CLSID_MemoryMappedCacheMgr {1f486a52-3cb1-48fd-8f50-b8dc300d9f9d}` /
-//! `{ecf31d61-e474-453c-bee7-de68e441c6d0}` / `GUID_PrivateProfileCache
-//! {afbf9f1a-8ee8-4c77-af34-c647e37ca0d9}`). No exported API populates that
-//! cache table, leaving zero genuine guest-local positive route without shipping
-//! an inert `void` no-op or fabricating private COM services.
-//!
 //! # Static read-only ABI & behavior evidence
 //! Verified against retail x64 `windows.storage.dll` `10.0.26100.863`
 //! (SHA-256 `51a1a9a305a773b1745aa7753c10b1230118bbcc70f14648a34688e1db29446e`,

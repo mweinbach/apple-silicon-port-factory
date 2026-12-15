@@ -589,12 +589,10 @@ mod tests {
         assert!(!crate::is_wine_stub(ord409));
         assert!(!crate::is_wine_stub(ord410));
 
-        for slot in [400u16, 415, 416] {
+        for slot in [400u16, 415, 416, 417] {
             assert!(ORDINALS.iter().any(|&(ord, _)| ord == slot));
             assert!(!crate::is_wine_stub(crate::lookup_ordinal("propsys.dll", slot).unwrap()));
         }
-        // #417 requires a shell-folder-backed fallback store.
-        assert!(crate::is_wine_stub(crate::lookup_ordinal("propsys.dll", 417).unwrap()));
 
         unsafe {
             let get_named: unsafe extern "win64" fn(*const u8, u32, LPCWSTR, *mut u8) -> HRESULT =

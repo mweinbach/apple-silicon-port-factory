@@ -23,8 +23,6 @@
 //! (SHA-256 `706a78772d03ec8e8b28d668c05c977bc86f166a4a91ef193d4fb46c7d770916`).
 //!
 //! # Documented omissions (no guesses, no constant/failure-only providers)
-//! - `STORAGE_FillResultWithNullForKeys` (`#550`, RVA `0x339440`): ICF-folded to
-//!   `mov eax, 0x80004001; ret` (`E_NOTIMPL`) in retail `windows.storage.dll`; omitted.
 //! - `GetFileUndoText` (`#216`, RVA `0x2ce1c0` -> `0x2ce2a8`): formats localized templates loaded via
 //!   `LoadStringW(g_hinst, 0x105f/0x105c/0x1044/0x1043/0x1030+uOp/0x1060+uOp)` from
 //!   `windows.storage.dll.mui`, which is absent from the read-only reference set.

@@ -13,6 +13,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 // Publish both at once so a transient object between queries is counted.
 static USER: AtomicU64 = AtomicU64::new(0);
 
+pub(super) fn live_user_handles() -> u32 {
+    USER.load(Ordering::Acquire) as u32
+}
+
 pub(super) fn acquired(count: u32) {
     let _ = USER.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
         let current = (value as u32).saturating_add(count) as u64;
@@ -102,7 +106,7 @@ pub unsafe extern "win64" fn GetGuiResources(process: crate::types::HANDLE, flag
         return 0;
     }
     let result = match flags {
-        1 => USER.load(Ordering::Relaxed) as u32,
+        1 => live_user_handles(),
         4 => (USER.load(Ordering::Relaxed) >> 32) as u32,
         _ => {
             let (live, peak) = crate::misc::gdi32::gui_resource_counts();

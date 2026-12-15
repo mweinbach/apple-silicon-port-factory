@@ -43,6 +43,10 @@ impl Default for BatchHistory {
 }
 
 impl BatchHistory {
+    pub(super) fn has_pending(&self) -> bool {
+        self.pending != 0
+    }
+
     pub(super) fn enqueue(&mut self) {
         self.pending = (self.pending + 1).min(BATCH_FRAME_RING_LEN);
     }

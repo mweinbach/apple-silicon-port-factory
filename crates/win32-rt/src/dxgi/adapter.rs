@@ -1071,6 +1071,12 @@ pub(crate) mod vblank {
     }
 
     pub fn wait(display_id: u32, fallback_hz: u32) -> bool {
+        // A headless output is not the host's CGMainDisplayID. Wait for
+        // its own mode's next refresh, just as the KMT scanline query does.
+        if let Some((_, phase, period)) = crate::user32::monitor::headless_raster(display_id) {
+            std::thread::sleep(Duration::from_nanos((period - phase) * 100));
+            return false;
+        }
         #[cfg(target_os = "macos")]
         {
             mac::wait(display_id, fallback_hz)
@@ -1111,6 +1117,10 @@ unsafe extern "win64" fn take_ownership(this: PO, dev: *mut c_void, excl: BOOL) 
         *existing = (out.owner_id, dev_key, exclusive);
     } else {
         entries.push((out.owner_id, dev_key, exclusive));
+    }
+    drop(map);
+    if exclusive {
+        crate::misc::win32u::kmt::dupl384::teardown_monitor(out.monitor_id);
     }
     S_OK
 }

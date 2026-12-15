@@ -67,11 +67,12 @@ impl Stamp {
 /// than poll counts. Window work-area changes alone are not mode switches.
 pub unsafe extern "win64" fn GdiEntry13() -> u32 {
     static STAMP: OnceLock<Mutex<Stamp>> = OnceLock::new();
+    let monitors = crate::user32::monitor::guest_monitors(false);
     STAMP
         .get_or_init(Default::default)
         .lock()
         .unwrap()
-        .observe(display::get().monitors)
+        .observe(monitors)
 }
 
 pub unsafe extern "win64" fn EnableEUDC(enable: BOOL) -> BOOL {

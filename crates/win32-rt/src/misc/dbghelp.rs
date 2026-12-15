@@ -119,6 +119,9 @@ pub use supplement::{
 // @exports SymSrvStoreFile SymSrvStoreFileW SymSrvStoreSupplement SymSrvStoreSupplementW
 // @exports SymSrvDeltaName SymSrvDeltaNameW SymSrvGetSupplement SymSrvGetSupplementW
 mod symbols;
+mod addr285;
+// @exports SymSetSymWithAddr64
+pub use addr285::SymSetSymWithAddr64;
 pub use symbols::{
     SymAddSymbol, SymAddSymbolW, SymDeleteSymbol, SymDeleteSymbolW, SymEnumSymbols,
     SymEnumSymbolsForAddr, SymEnumSymbolsForAddrW, SymEnumSymbolsW,
@@ -1458,6 +1461,35 @@ pub unsafe extern "win64" fn MiniDumpWriteDump(
     user_stream_param: *const u8,
     callback_param: *const u8,
 ) -> BOOL {
+    write_minidump(h_process, process_id, h_file, dump_type, exception_param,
+                   user_stream_param, callback_param, None)
+}
+
+/// PCHealth queues a snapshot of one guest fault. Never follow register
+/// addresses, capture host threads, or add caller-registered symbol ranges.
+pub(super) unsafe fn write_fault_snapshot(
+    file: HANDLE,
+    tid: u32,
+    record: Option<ExceptionRecord>,
+    context: Option<Context>,
+) -> BOOL {
+    write_minidump(
+        crate::kernel32::process::GetCurrentProcess(), std::process::id(), file,
+        MINIDUMP_FILTER_MODULE_PATHS, std::ptr::null(), std::ptr::null(),
+        std::ptr::null(), Some((tid, record, context)),
+    )
+}
+
+unsafe fn write_minidump(
+    h_process: HANDLE,
+    process_id: u32,
+    h_file: HANDLE,
+    dump_type: u32,
+    exception_param: *const u8,
+    user_stream_param: *const u8,
+    callback_param: *const u8,
+    fault: Option<(u32, Option<ExceptionRecord>, Option<Context>)>,
+) -> BOOL {
     if h_file.is_null() || h_file == INVALID_HANDLE_VALUE {
         crate::teb::set_last_error(err::ERROR_INVALID_HANDLE);
         return FALSE;
@@ -1491,9 +1523,11 @@ pub unsafe extern "win64" fn MiniDumpWriteDump(
 
     // Read optional MINIDUMP_EXCEPTION_INFORMATION { ThreadId: u32, ExceptionPointers: ptr, ClientPointers: BOOL }
     // Note: minidumpapiset.h uses `#pragma pack(push, 4)` so offsets are +0 ThreadId(4), +4 ExceptionPointers(8), +12 ClientPointers(4).
-    let mut exc_thread_id: Option<u32> = None;
-    let mut exc_record: Option<ExceptionRecord> = None;
-    let mut exc_context: Option<Context> = None;
+    let snapshot_only = fault.is_some();
+    let (mut exc_thread_id, mut exc_record, mut exc_context) = match fault {
+        Some((tid, record, context)) => (Some(tid), record, context),
+        None => (None, None, None),
+    };
     if !exception_param.is_null() {
         let tid = std::ptr::read_unaligned(exception_param as *const u32);
         let ep_ptr = std::ptr::read_unaligned(exception_param.add(4) as *const usize);
@@ -1605,14 +1639,15 @@ pub unsafe extern "win64" fn MiniDumpWriteDump(
 
     // Capture current thread context if no exception context was supplied.
     let current_tid = crate::kernel32::threads::GetCurrentThreadId();
-    let active_ctx = exc_context.unwrap_or_else(|| {
-        if let Some(gc) = crate::crash::capture_guest_context() {
-            gc
-        } else {
+    let active_ctx = exc_context.or_else(|| {
+        if snapshot_only {
+            return None;
+        }
+        Some(crate::crash::capture_guest_context().unwrap_or_else(|| {
             let mut c = Context::zeroed();
             crate::unwind::RtlCaptureContext(&mut c);
             c
-        }
+        }))
     });
 
     // Gather module list (loader modules + manually SymLoadModule64-registered modules).
@@ -1628,7 +1663,7 @@ pub unsafe extern "win64" fn MiniDumpWriteDump(
             });
         }
     }
-    {
+    if !snapshot_only {
         let tbl = sym_table().lock().unwrap();
         if let Some(st) = tbl.get(&proc_key(h_process)) {
             for m in &st.modules {
@@ -1642,10 +1677,12 @@ pub unsafe extern "win64" fn MiniDumpWriteDump(
     // Gather thread entries: primary/crashing thread + any other live tracked Win32 threads.
     // For additional threads, capture real CPU context + stack via SIGUSR2 / Mach thread_get_state;
     // never fabricate a zeroed CONTEXT_FULL if a thread's state cannot be captured.
-    let all_threads = crate::thread::all_threads();
+    let all_threads = if snapshot_only { Vec::new() } else { crate::thread::all_threads() };
     let mut thread_entries: Vec<(u32, u64, Option<(Context, Vec<u8>)>)> = Vec::new();
     let main_tid = exc_thread_id.unwrap_or(current_tid);
-    let main_teb = if main_tid == current_tid {
+    let main_teb = if snapshot_only {
+        0
+    } else if main_tid == current_tid {
         crate::teb::current() as u64
     } else {
         all_threads
@@ -1654,8 +1691,11 @@ pub unsafe extern "win64" fn MiniDumpWriteDump(
             .map(|t| t.teb.load(Ordering::Relaxed) as u64)
             .unwrap_or(0)
     };
-    let main_stack = safe_read_range(active_ctx.gpr[RSP], 64 * 1024);
-    thread_entries.push((main_tid, main_teb, Some((active_ctx, main_stack))));
+    let capture = active_ctx.map(|ctx| {
+        let stack = if snapshot_only { Vec::new() } else { safe_read_range(ctx.gpr[RSP], 64 * 1024) };
+        (ctx, stack)
+    });
+    thread_entries.push((main_tid, main_teb, capture));
     for t in &all_threads {
         let tid = t.tid.load(Ordering::Relaxed) as u32;
         if tid != 0 && tid != main_tid && t.exit_code().is_none() {
@@ -1754,7 +1794,8 @@ pub unsafe extern "win64" fn MiniDumpWriteDump(
             m.image_name.as_str()
         };
         let name_rva = md.push_minidump_string(dumped_name);
-        let (ts, csum, cv) = read_pe_debug_metadata(m.base);
+        // A queued fault must not follow mutable PE debug-directory pointers.
+        let (ts, csum, cv) = if snapshot_only { (0, 0, None) } else { read_pe_debug_metadata(m.base) };
         let cv = cv.map(|bytes| {
             if filter_paths {
                 filter_codeview_pdb_path(bytes)
@@ -1854,8 +1895,8 @@ pub unsafe extern "win64" fn MiniDumpWriteDump(
     write_dir(&mut md, MINIDUMP_THREAD_LIST_STREAM, thr_list_sz, thr_list_rva);
 
     // 5. Optional code window around RIP + MemoryListStream (5)
-    if active_ctx.rip >= 0x1000 {
-        let code_start = active_ctx.rip.saturating_sub(64);
+    if let Some(ctx) = active_ctx.filter(|ctx| !snapshot_only && ctx.rip >= 0x1000) {
+        let code_start = ctx.rip.saturating_sub(64);
         let code_bytes = safe_read_range(code_start, 256);
         if !code_bytes.is_empty()
             && !mem_ranges

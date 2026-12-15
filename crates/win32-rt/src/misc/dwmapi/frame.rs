@@ -26,6 +26,25 @@ struct Frame {
     enabled: bool,
     transition: bool,
     region: Option<Arc<gdi::RegionData>>,
+    accent: Option<Gradient>,
+}
+
+#[derive(Clone, Copy)]
+struct Gradient {
+    policy: [u32; 4],
+    clip: Option<RECT>,
+}
+
+impl Gradient {
+    fn color_at(&self, x: i32, y: i32) -> Option<[u8; 3]> {
+        if let Some(r) = self.clip {
+            if x < r.left || y < r.top || x >= r.right || y >= r.bottom {
+                return None;
+            }
+        }
+        let [r, g, b, _] = self.policy[2].to_le_bytes();
+        Some([b, g, r])
+    }
 }
 
 impl Frame {
@@ -69,9 +88,49 @@ fn update(w: &Arc<window::Window>, changes: impl FnOnce(&mut Frame)) -> HRESULT 
             };
         }
         changes(f);
-        if f.margins == [0; 4] && !f.enabled && f.region.is_none() && !f.transition {
+        if f.margins == [0; 4] && !f.enabled && f.region.is_none() && !f.transition && f.accent.is_none() {
             frames.remove(&w.hwnd);
         }
+    }
+    window::invalidate_frame(w.hwnd);
+    S_OK
+}
+
+// WCA_ACCENT_POLICY (19): state, flags, ABGR gradient color, animation id.
+// The guest GDI compositor supports static opaque gradients only.
+const USE_BLUR_RECT: u32 = 0x200;
+
+pub(crate) fn set_accent(w: &Arc<window::Window>, policy: [u32; 4]) -> bool {
+    if w.data().style & ws::CHILD != 0 || policy[0] > 1
+        || policy[1] & !USE_BLUR_RECT != 0 || policy[3] != 0
+    {
+        return false;
+    }
+    update(w, |f| {
+        let clip = f.accent.and_then(|a| a.clip).filter(|_| policy[1] & USE_BLUR_RECT != 0);
+        f.accent = (policy[0] == 1).then_some(Gradient { policy, clip });
+    });
+    true
+}
+
+pub(crate) fn get_accent(w: &window::Window) -> [u32; 4] {
+    get(w).and_then(|f| f.accent).map_or([0; 4], |a| a.policy)
+}
+
+// Win11 x64 26100.863 dwmapi #159 RVA 0xa7f0 sends ALPC 0x4000007f.
+// uDWM!CAccent::UpdateAccentBlurRect (0x2bddc) clears inverted or empty
+// clips. _UpdateClipRegion (0x2c988) consumes this rect with flag 0x200.
+pub(super) unsafe extern "win64" fn DwmpUpdateAccentBlurRect(hwnd: HWND, rect: *const RECT) -> HRESULT {
+    let Ok(r) = record::input(rect) else { return E_INVALIDARG };
+    let Some(w) = live_window(hwnd) else { return S_OK };
+    {
+        let mut frames = FRAMES.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(accent) = frames.get_mut(&w.hwnd)
+            .filter(|f| f.owner.as_ptr() == Arc::as_ptr(&w))
+            .and_then(|f| f.accent.as_mut())
+            .filter(|a| a.policy[1] & USE_BLUR_RECT != 0)
+        else { return S_OK };
+        accent.clip = (r.left < r.right && r.top < r.bottom).then_some(r);
     }
     window::invalidate_frame(w.hwnd);
     S_OK
@@ -146,7 +205,7 @@ unsafe fn background(w: &window::Window, maximized: bool) -> [u8; 3] {
 
 pub(super) unsafe fn compose(w: &window::Window, dc: usize) -> bool {
     let Some(frame) = get(w) else { return true };
-    if (!frame.enabled && frame.margins == [0; 4]) || !nc_rendering(w) {
+    if (!frame.enabled && frame.margins == [0; 4] && frame.accent.is_none()) || !nc_rendering(w) {
         return true;
     }
     let Some((width, height)) = window::client_size(w.hwnd) else {
@@ -168,7 +227,7 @@ pub(super) unsafe fn compose(w: &window::Window, dc: usize) -> bool {
     }
     let xf = xform.assume_init();
     let maximized = frame.transition && w.data().maximized;
-    let color = background(w, maximized);
+    let glass = background(w, maximized);
     let bytes = width as usize * height as usize * 4;
     let mut pixels = Vec::new();
     if pixels.try_reserve_exact(bytes).is_err() {
@@ -178,9 +237,11 @@ pub(super) unsafe fn compose(w: &window::Window, dc: usize) -> bool {
     let mut changed = false;
     for y in 0..height {
         for x in 0..width {
-            if !frame.covers(x, y, width, height) {
-                continue;
-            }
+            let color = match frame.accent.and_then(|a| a.color_at(x, y)) {
+                Some(color) => color,
+                None if frame.covers(x, y, width, height) => glass,
+                None => continue,
+            };
             let dx = (xf.eM11 * x as f32 + xf.eM21 * y as f32 + xf.eDx).round() as i32;
             let dy = (xf.eM12 * x as f32 + xf.eM22 * y as f32 + xf.eDy).round() as i32;
             if dx < 0 || dy < 0 || dx as u32 >= dw || dy as u32 >= dh {
@@ -208,6 +269,32 @@ pub(super) unsafe fn compose(w: &window::Window, dc: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accent_clip_requires_a_live_opted_in_gradient() {
+        let h = window::create_virtual_dialog_hwnd(
+            "DwmAccentProbe", "", 0, crate::user32::WNDPROC_HANDLE_DEF_WINDOW_W,
+        );
+        let w = window::get(h).unwrap();
+        let hwnd = h as HWND;
+        let rect = RECT::new(1, 2, 5, 6);
+        let color = |x, y| get(&w).and_then(|f| f.accent)?.color_at(x, y);
+        unsafe {
+            assert_eq!(DwmpUpdateAccentBlurRect(hwnd, &rect), S_OK);
+            assert!(get(&w).is_none());
+            assert!(set_accent(&w, [1, 0, 0xff33_6699, 0]));
+            assert_eq!(DwmpUpdateAccentBlurRect(hwnd, &rect), S_OK);
+            assert_eq!(color(0, 0), Some([0x33, 0x66, 0x99]));
+            assert!(set_accent(&w, [1, USE_BLUR_RECT, 0xff33_6699, 0]));
+            assert_eq!(DwmpUpdateAccentBlurRect(hwnd, &rect), S_OK);
+            assert!(color(1, 2).is_some());
+            assert!(color(5, 5).is_none());
+            assert_eq!(DwmpUpdateAccentBlurRect(hwnd, &RECT::new(6, 0, 1, 9)), S_OK);
+            assert!(color(5, 5).is_some());
+            assert_ne!(window::DestroyWindow(hwnd), FALSE);
+            assert!(get(&w).is_none());
+        }
+    }
 
     #[test]
     fn valid_guest_regions_survive_caller_deletion_and_invalid_updates() {

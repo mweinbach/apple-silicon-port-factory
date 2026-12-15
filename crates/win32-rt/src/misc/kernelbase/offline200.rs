@@ -47,7 +47,7 @@
 //!    units into `lpBuffer`, writes a NUL terminator at `lpBuffer[copy_len]`,
 //!    and returns `copy_len`.
 //!
-//! # Excluded export (remains Wine 12 exception thunk)
+//! # Related locale helper
 //! - `GetFallbackDisplayName` (Win10 RTM `#480` RVA `0xa0810`; Win11 24H2 `#590`
 //!   RVA `0xc2600`): dereferences private `PLOC_HASH` pointers at conflicting
 //!   build-specific offsets (`+0x20`/`+0x28` on Win10 RTM vs `+0x28`/`+0x30` on
@@ -55,7 +55,7 @@
 //!   otherwise) into `locale.nls`'s raw string pool. This directly conflicts
 //!   across x64 Windows versions and is incompatible with
 //!   `kernel32::string::internal::NlsValidateLocale`'s flat `0x148`-byte Wine
-//!   `NLS_LOCALE_DATA` record. It remains an unsupported exception thunk.
+//!   `NLS_LOCALE_DATA` record. `locale387` resolves the token by identity instead.
 //!
 //! # Scope and safety invariants
 //! - Strictly guest-local: reads `%SystemRoot%\System32\winnlsres.dll` (and
@@ -902,7 +902,7 @@ mod tests {
     }
 
     #[test]
-    fn export_registered_named_only_and_fallback_remains_stub() {
+    fn string_table_entry_registered_by_name_only() {
         let _: unsafe extern "win64" fn(u32, LPWSTR, i32, i32) -> i32 = GetStringTableEntry;
 
         let p_ste =
@@ -917,10 +917,6 @@ mod tests {
             }
         }
 
-        // GetFallbackDisplayName has conflicting PLOC_HASH layouts and remains a stub.
-        let p_fb = crate::lookup("kernelbase.dll", "GetFallbackDisplayName")
-            .expect("GetFallbackDisplayName");
-        assert!(crate::is_wine_stub(p_fb));
     }
 
     #[test]

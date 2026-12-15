@@ -227,11 +227,12 @@ pub unsafe extern "win64" fn NtGdiDdDDICloseAdapter(desc: *const u8) -> NTSTATUS
         return INVALID_PARAMETER;
     }
     let handle = desc.cast::<u32>().read_unaligned();
-    let mut table = adapters().lock().unwrap_or_else(|e| e.into_inner());
-    if table.open.remove(&handle).is_none() {
-        return INVALID_PARAMETER;
-    }
-    STATUS_SUCCESS
+    super::kmt::dupl384::close_adapter(|| {
+        let mut table = adapters().lock().unwrap_or_else(|e| e.into_inner());
+        let identity = table.open.remove(&handle).ok_or(INVALID_PARAMETER)?;
+        let last = !table.open.values().any(|id| id.luid == identity.luid);
+        Ok(last.then_some(identity.luid))
+    })
 }
 
 fn opened(handle: u32) -> Option<Identity> {

@@ -375,7 +375,7 @@ mod enumerator {
                     ep.id,
                     ep.info.name
                 );
-                std::ptr::write_unaligned(out, new_device(ep));
+                std::ptr::write_unaligned(out, cached_device(ep));
                 S_OK
             }
             None => E_NOTFOUND,
@@ -396,7 +396,7 @@ mod enumerator {
             .find(|e| e.id == s);
         match found {
             Some(ep) => {
-                std::ptr::write_unaligned(out, new_device(ep));
+                std::ptr::write_unaligned(out, cached_device(ep));
                 S_OK
             }
             None => {
@@ -491,7 +491,7 @@ mod collection {
         std::ptr::write_unaligned(out, std::ptr::null_mut());
         match CollObj::inner(this).get(i as usize) {
             Some(ep) => {
-                std::ptr::write_unaligned(out, new_device(ep.clone()));
+                std::ptr::write_unaligned(out, cached_device(ep.clone()));
                 S_OK
             }
             None => E_INVALIDARG,
@@ -538,13 +538,117 @@ pub struct DeviceInner {
 unsafe impl Send for DeviceInner {}
 unsafe impl Sync for DeviceInner {}
 
-pub type DeviceObj = ComObj<IMMDeviceVtbl, DeviceInner>;
+// This interface needs a final Release serialized with weak lookups. A
+// ComObj alias would also expose the generic, unsynchronized final Release.
+#[repr(C)]
+pub struct DeviceObj {
+    vtbl: &'static IMMDeviceVtbl,
+    refs: AtomicU32,
+    inner: DeviceInner,
+}
 
-const ENDPOINT_IFACE_OFFSET: usize = std::mem::offset_of!(DeviceObj, inner) + std::mem::offset_of!(DeviceInner, endpoint_vtbl);
+impl DeviceObj {
+    fn allocate(ep: Arc<Endpoint>) -> *mut Self {
+        Box::into_raw(Box::new(Self {
+            vtbl: &DEVICE_VTBL,
+            refs: AtomicU32::new(1),
+            inner: DeviceInner { endpoint_vtbl: &ENDPOINT_VTBL, ep },
+        }))
+    }
+
+    pub unsafe fn inner<'a>(this: *mut Self) -> &'a DeviceInner {
+        &(*this).inner
+    }
+
+    pub unsafe fn add_ref(this: *mut Self) -> u32 {
+        (*this).refs.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    pub unsafe fn release(this: *mut Self) -> u32 {
+        if this.is_null() {
+            return 0;
+        }
+        let mut cache = DEVICE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let left = (*this).refs.fetch_sub(1, Ordering::AcqRel) - 1;
+        if left == 0 {
+            let key = Arc::as_ptr(&(*this).inner.ep) as usize;
+            if cache.by_key.get(&key).is_some_and(|e| e.ptr == this as usize) {
+                cache.by_key.remove(&key);
+            }
+            drop(cache);
+            drop(Box::from_raw(this));
+        }
+        left
+    }
+}
+
+const DEVICE_INNER_OFFSET: usize = std::mem::offset_of!(DeviceObj, inner);
+const ENDPOINT_IFACE_OFFSET: usize = DEVICE_INNER_OFFSET + std::mem::offset_of!(DeviceInner, endpoint_vtbl);
+
+/// Maximum number of weak-to-live `DeviceObj` identity entries retained in
+/// [`DEVICE_CACHE`]. Evicting an entry only removes the cache mapping; live
+/// caller COM references stay valid and keep their own refcounts.
+const MAX_DEVICE_CACHE_ENTRIES: usize = 256;
+
+#[derive(Clone, Copy)]
+struct DeviceCacheEntry {
+    ptr: usize,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct DeviceIdentityCache {
+    clock: u64,
+    // Each live DeviceObj holds the Arc, so addresses cannot be reused
+    // until Release removes the mapping. Replug creates a new Arc.
+    by_key: std::collections::HashMap<usize, DeviceCacheEntry>,
+}
+
+/// Leaf lock protecting the weak-to-live `DeviceObj` identity cache.
+/// Never hold this lock across callbacks, vtable registration, or `Drop` of
+/// `DeviceObj` / `Endpoint`.
+static DEVICE_CACHE: std::sync::LazyLock<Mutex<DeviceIdentityCache>> =
+    std::sync::LazyLock::new(|| Mutex::new(DeviceIdentityCache::default()));
+
+fn ensure_device_vtbls_registered() {
+    register_vtbl_struct(&DEVICE_VTBL);
+    register_vtbl_struct(&ENDPOINT_VTBL);
+}
+
+fn cached_device(ep: Arc<Endpoint>) -> *mut DeviceObj {
+    let key = Arc::as_ptr(&ep) as usize;
+    ensure_device_vtbls_registered();
+
+    let mut cache = DEVICE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    cache.clock = cache.clock.wrapping_add(1);
+    let last_used = cache.clock;
+    if let Some(entry) = cache.by_key.get_mut(&key) {
+        entry.last_used = last_used;
+        let obj = entry.ptr as *mut DeviceObj;
+        // Release cannot drop the last reference while this lock is held.
+        unsafe { DeviceObj::add_ref(obj) };
+        return obj;
+    }
+    if cache.by_key.len() >= MAX_DEVICE_CACHE_ENTRIES {
+        if let Some((&oldest, _)) = cache.by_key.iter().min_by_key(|(_, e)| e.last_used) {
+            cache.by_key.remove(&oldest);
+        }
+    }
+    let dev = DeviceObj::allocate(ep);
+    cache.by_key.insert(key, DeviceCacheEntry { ptr: dev as usize, last_used });
+    dev
+}
+
+/// Purge all cached weak-to-live `IMMDevice` COM identities without altering
+/// live caller refcounts or underlying endpoint / volume / session state.
+pub(crate) fn purge_device_cache() {
+    let mut cache = DEVICE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    cache.by_key.clear();
+}
 
 pub fn new_device(ep: Arc<Endpoint>) -> *mut DeviceObj {
-    register_vtbl_struct(&ENDPOINT_VTBL);
-    DeviceObj::create(&DEVICE_VTBL, DeviceInner { endpoint_vtbl: &ENDPOINT_VTBL, ep })
+    ensure_device_vtbls_registered();
+    DeviceObj::allocate(ep)
 }
 
 mod device {
@@ -555,6 +659,9 @@ mod device {
             return E_POINTER;
         }
         std::ptr::write_unaligned(out, std::ptr::null_mut());
+        if this.is_null() {
+            return E_POINTER;
+        }
         let Some(iid) = GUID::read(riid) else { return E_POINTER };
         if iid == IID_IUnknown || iid == IID_IMMDevice {
             DeviceObj::add_ref(this);
@@ -570,6 +677,9 @@ mod device {
         }
     }
     pub unsafe extern "win64" fn add_ref(this: *mut DeviceObj) -> u32 {
+        if this.is_null() {
+            return 0;
+        }
         DeviceObj::add_ref(this)
     }
     pub unsafe extern "win64" fn release(this: *mut DeviceObj) -> u32 {
@@ -643,12 +753,24 @@ mod device {
         (this as *mut u8).sub(ENDPOINT_IFACE_OFFSET) as *mut DeviceObj
     }
     pub unsafe extern "win64" fn ep_qi(this: *mut *const IMMEndpointVtbl, riid: *const GUID, out: *mut *mut c_void) -> HRESULT {
+        if this.is_null() {
+            if !out.is_null() {
+                std::ptr::write_unaligned(out, std::ptr::null_mut());
+            }
+            return E_POINTER;
+        }
         qi(outer(this), riid, out)
     }
     pub unsafe extern "win64" fn ep_add_ref(this: *mut *const IMMEndpointVtbl) -> u32 {
+        if this.is_null() {
+            return 0;
+        }
         DeviceObj::add_ref(outer(this))
     }
     pub unsafe extern "win64" fn ep_release(this: *mut *const IMMEndpointVtbl) -> u32 {
+        if this.is_null() {
+            return 0;
+        }
         DeviceObj::release(outer(this))
     }
     pub unsafe extern "win64" fn ep_get_data_flow(this: *mut *const IMMEndpointVtbl, out: *mut u32) -> HRESULT {
@@ -1903,5 +2025,260 @@ mod tests {
             }
             backend::force_backend(None);
         }
+    }
+
+    fn device_cache_len() -> usize {
+        let cache = DEVICE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        cache.by_key.len()
+    }
+
+    #[test]
+    fn device_identity_cache_shares_live_identity_and_preserves_single_caller_release_zero() {
+        let _audio_lock = crate::audio::audio_test_lock();
+        super::super::devnotify::clear_removed_for_test();
+        backend::force_backend(Some(backend::Backend::Null));
+        purge_device_cache();
+        let render_eps = refresh();
+        let capture_eps = refresh_capture();
+        assert_eq!(render_eps.len(), 1);
+        assert_eq!(capture_eps.len(), 1);
+
+        unsafe {
+            let en = EnumObj::create(&ENUM_VTBL, ());
+
+            // Single caller must observe Release() == 0 and immediate cache cleanup.
+            let mut single: *mut DeviceObj = std::ptr::null_mut();
+            assert_eq!(enumerator::get_default_audio_endpoint(en, eRender, 0, &mut single), S_OK);
+            assert!(!single.is_null());
+            assert_eq!(device_cache_len(), 1);
+            assert_eq!(device::release(single), 0);
+            assert_eq!(device_cache_len(), 0);
+
+            // Live identity is shared across GetDefaultAudioEndpoint, GetDevice, and collection Item.
+            let mut d_def: *mut DeviceObj = std::ptr::null_mut();
+            assert_eq!(enumerator::get_default_audio_endpoint(en, eRender, 0, &mut d_def), S_OK);
+            let render_id_w = crate::strings::to_wide_z(&render_eps[0].id);
+            let mut d_by_id: *mut DeviceObj = std::ptr::null_mut();
+            assert_eq!(enumerator::get_device(en, render_id_w.as_ptr(), &mut d_by_id), S_OK);
+            let mut coll: *mut CollObj = std::ptr::null_mut();
+            assert_eq!(
+                enumerator::enum_audio_endpoints(en, eRender, DEVICE_STATEMASK_ALL, &mut coll),
+                S_OK
+            );
+            let mut d_item: *mut DeviceObj = std::ptr::null_mut();
+            assert_eq!(collection::item(coll, 0, &mut d_item), S_OK);
+
+            assert_eq!(d_def, d_by_id);
+            assert_eq!(d_def, d_item);
+            assert_eq!(device_cache_len(), 1);
+
+            // Both IMMDevice::Release and IMMEndpoint::Release share the serialized release path.
+            assert_eq!(device::release(d_item), 2);
+            assert_eq!(device::release(d_by_id), 1);
+            let mut ep_raw: *mut c_void = std::ptr::null_mut();
+            assert_eq!(device::qi(d_def, &IID_IMMEndpoint, &mut ep_raw), S_OK);
+            assert!(!ep_raw.is_null());
+            assert_eq!(device::release(d_def), 1);
+            assert_eq!(device_cache_len(), 1);
+            assert_eq!(device::ep_release(ep_raw as *mut *const IMMEndpointVtbl), 0);
+            assert_eq!(device_cache_len(), 0);
+            assert_eq!(collection::release(coll), 0);
+
+            // Capture endpoints also share identity and drop cleanly to 0.
+            let mut c_def: *mut DeviceObj = std::ptr::null_mut();
+            assert_eq!(enumerator::get_default_audio_endpoint(en, eCapture, 0, &mut c_def), S_OK);
+            let cap_id_w = crate::strings::to_wide_z(&capture_eps[0].id);
+            let mut c_by_id: *mut DeviceObj = std::ptr::null_mut();
+            assert_eq!(enumerator::get_device(en, cap_id_w.as_ptr(), &mut c_by_id), S_OK);
+            assert_eq!(c_def, c_by_id);
+            assert_eq!(device_cache_len(), 1);
+            assert_eq!(device::release(c_by_id), 1);
+            assert_eq!(device::release(c_def), 0);
+            assert_eq!(device_cache_len(), 0);
+
+            assert_eq!(EnumObj::release(en), 0);
+        }
+
+        backend::force_backend(None);
+    }
+
+    #[test]
+    fn purge_device_cache_detaches_live_identities_without_clearing_endpoint_state() {
+        let _audio_lock = crate::audio::audio_test_lock();
+        super::super::devnotify::clear_removed_for_test();
+        reset_endpoint_software_gains_for_test();
+        reset_sessions_for_test();
+        backend::force_backend(Some(backend::Backend::Null));
+        purge_device_cache();
+        let eps = refresh();
+        assert_eq!(eps.len(), 1);
+        let ep_id = eps[0].id.clone();
+
+        update_endpoint_sw_gain(&ep_id, |g| {
+            g.logical_muted = true;
+            g.sw_muted = true;
+        });
+
+        unsafe {
+            let en = EnumObj::create(&ENUM_VTBL, ());
+            let mut d1: *mut DeviceObj = std::ptr::null_mut();
+            assert_eq!(enumerator::get_default_audio_endpoint(en, eRender, 0, &mut d1), S_OK);
+            assert_eq!(device_cache_len(), 1);
+
+            purge_device_cache();
+            assert_eq!(device_cache_len(), 0);
+
+            // Underlying endpoint registry and endpoint volume state remain intact.
+            assert_eq!(endpoints().len(), 1);
+            assert_eq!(endpoints()[0].id, ep_id);
+            assert!(read_endpoint_sw_state(&ep_id, |g| g.logical_muted && g.sw_muted));
+
+            // Subsequent lookups allocate a fresh DeviceObj identity while d1 stays valid.
+            let id_w = crate::strings::to_wide_z(&ep_id);
+            let mut d2: *mut DeviceObj = std::ptr::null_mut();
+            assert_eq!(enumerator::get_device(en, id_w.as_ptr(), &mut d2), S_OK);
+            assert_ne!(d2, d1);
+            assert_eq!(device_cache_len(), 1);
+
+            let mut state = 0u32;
+            assert_eq!(device::get_state(d1, &mut state), S_OK);
+            assert_eq!(state, DEVICE_STATE_ACTIVE);
+
+            // Releasing the pre-purge object returns 0 and must not evict d2.
+            assert_eq!(device::release(d1), 0);
+            assert_eq!(device_cache_len(), 1);
+
+            let mut d3: *mut DeviceObj = std::ptr::null_mut();
+            assert_eq!(enumerator::get_default_audio_endpoint(en, eRender, 0, &mut d3), S_OK);
+            assert_eq!(d3, d2);
+            assert_eq!(device::release(d3), 1);
+            assert_eq!(device::release(d2), 0);
+            assert_eq!(device_cache_len(), 0);
+
+            assert_eq!(EnumObj::release(en), 0);
+        }
+
+        reset_endpoint_software_gains_for_test();
+        reset_sessions_for_test();
+        backend::force_backend(None);
+    }
+
+    #[test]
+    fn device_identity_cache_direct_release_and_bounded_eviction_are_safe() {
+        let _audio_lock = crate::audio::audio_test_lock();
+        super::super::devnotify::clear_removed_for_test();
+        backend::force_backend(Some(backend::Backend::Null));
+        purge_device_cache();
+
+        unsafe {
+            // Direct release must unlink just like the two COM entry points.
+            let ep = Arc::new(Endpoint::new(backend::null_device()));
+            let d1 = cached_device(ep.clone());
+            assert_eq!(device_cache_len(), 1);
+            assert_eq!(DeviceObj::release(d1), 0);
+            assert_eq!(device_cache_len(), 0);
+
+            let d2 = cached_device(ep);
+            assert_eq!(device_cache_len(), 1);
+            let replugged = cached_device(Arc::new(Endpoint::new(backend::null_device())));
+            assert_ne!(d2, replugged);
+            assert_eq!(device::release(replugged), 0);
+            assert_eq!(device::release(d2), 0);
+            assert_eq!(device_cache_len(), 0);
+
+            // Bounded capacity evicts oldest mappings without freeing live callers.
+            let total = MAX_DEVICE_CACHE_ENTRIES + 16;
+            let mut eps = Vec::with_capacity(total);
+            let mut live = Vec::with_capacity(total);
+            for i in 0..total {
+                let info = backend::DeviceInfo {
+                    uid: format!("cache-bound-{i}"),
+                    name: format!("Cache Bound {i}"),
+                    is_default: false,
+                    ..backend::null_device()
+                };
+                let e = Arc::new(Endpoint::new(info));
+                let dev = cached_device(e.clone());
+                eps.push(e);
+                live.push(dev);
+                assert!(device_cache_len() <= MAX_DEVICE_CACHE_ENTRIES);
+            }
+            assert_eq!(device_cache_len(), MAX_DEVICE_CACHE_ENTRIES);
+
+            // Earliest entry was evicted: new lookup creates a distinct object while old stays live.
+            let fresh0 = cached_device(eps[0].clone());
+            assert_ne!(fresh0, live[0]);
+            assert_eq!(device::release(fresh0), 0);
+
+            for (i, dev) in live.into_iter().enumerate() {
+                let rem = if i % 2 == 0 {
+                    device::release(dev)
+                } else {
+                    DeviceObj::release(dev)
+                };
+                assert_eq!(rem, 0);
+            }
+            assert_eq!(device_cache_len(), 0);
+        }
+
+        backend::force_backend(None);
+    }
+
+    #[test]
+    fn device_identity_cache_concurrent_lookup_release_and_purge_no_resurrection() {
+        let _audio_lock = crate::audio::audio_test_lock();
+        super::super::devnotify::clear_removed_for_test();
+        backend::force_backend(Some(backend::Backend::Null));
+        purge_device_cache();
+
+        let ep = Arc::new(Endpoint::new(backend::null_device()));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let stop_purge = stop.clone();
+        let purger = std::thread::spawn(move || {
+            while !stop_purge.load(Ordering::Relaxed) {
+                purge_device_cache();
+                std::thread::yield_now();
+            }
+        });
+
+        let mut workers = Vec::new();
+        for tid in 0..4usize {
+            let ep_w = ep.clone();
+            workers.push(std::thread::spawn(move || {
+                for iter in 0..200usize {
+                    unsafe {
+                        let d = cached_device(ep_w.clone());
+                        assert!(!d.is_null());
+                        let mut state = 0u32;
+                        assert_eq!(device::get_state(d, &mut state), S_OK);
+                        assert_eq!(state, DEVICE_STATE_ACTIVE);
+                        match (tid + iter) % 3 {
+                            0 => {
+                                let _ = device::release(d);
+                            }
+                            1 => {
+                                let mut ep_raw: *mut c_void = std::ptr::null_mut();
+                                assert_eq!(device::qi(d, &IID_IMMEndpoint, &mut ep_raw), S_OK);
+                                assert!(device::release(d) >= 1);
+                                let _ = device::ep_release(ep_raw as *mut *const IMMEndpointVtbl);
+                            }
+                            _ => {
+                                let _ = DeviceObj::release(d);
+                            }
+                        }
+                    }
+                }
+            }));
+        }
+
+        for w in workers {
+            w.join().unwrap();
+        }
+        stop.store(true, Ordering::Relaxed);
+        purger.join().unwrap();
+
+        assert_eq!(device_cache_len(), 0);
+        backend::force_backend(None);
     }
 }

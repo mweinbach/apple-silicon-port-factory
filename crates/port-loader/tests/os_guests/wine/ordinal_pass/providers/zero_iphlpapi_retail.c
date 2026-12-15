@@ -77,12 +77,6 @@ int main(void) {
     /* Wine still exports these names. The separate exception sweep checks
        the behavior of the unresolved entries, not just their addresses. */
     static const char *const kWithheld[] = {
-        "GetIgmpList",
-        "NotifyRouteChangeEx",
-        "SetBlockRoutes",
-        "SetIpMultihopRouteEntryToStack",
-        "SetProxyArpEntryToStack",
-        "SetRouteWithRef",
         "_PfAddFiltersToInterface@24",
         "_PfAddGlobalFilterToInterface@8",
         "_PfDeleteLog@0",

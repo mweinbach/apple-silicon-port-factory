@@ -174,6 +174,85 @@ fn lookup(name: String, instance: usize) -> Option<std::sync::Arc<class::Class>>
     Some(c)
 }
 
+// win32kfull 26100.863, 2a0650 and 296400. The syscall probes a
+// UNICODE_STRING, but the lookup copies the NUL-terminated Buffer into
+// WCHAR[256]. A descriptor fault preserves last error, a failed lookup
+// (including a fault inside the string copy) sets ERROR_CLASS_DOES_NOT_EXIST.
+pub unsafe extern "win64" fn NtUserGetWOWClass(
+    instance: HINSTANCE,
+    name: *const UnicodeString,
+) -> *mut c_void {
+    use crate::kernel32::guest::RecordInput;
+    let saved = crate::teb::last_error();
+    let result = (|| {
+        let mut raw = [0; 16];
+        let header = RecordInput::new(name as usize, raw.len()).ok_or(saved)?;
+        if !header.copy(name.cast(), &mut raw) {
+            return Err(saved);
+        }
+        let length = u16::from_le_bytes([raw[0], raw[1]]);
+        let capacity = u16::from_le_bytes([raw[2], raw[3]]);
+        let buffer = usize::from_le_bytes(raw[8..].try_into().unwrap());
+        if length > capacity
+            || length & 1 != 0
+            || buffer & 1 != 0
+            || buffer
+                .checked_add(length as usize + 2)
+                .is_none_or(|end| end >= 0x7fff_ffff_0000)
+        {
+            return Err(saved);
+        }
+        let bytes = RecordInput::wide_bytes(buffer as *const u16, 256)
+            .map_err(|_| e::CLASS_DOES_NOT_EXIST)?;
+        let units: Vec<_> = bytes
+            .chunks_exact(2)
+            .map(|p| u16::from_le_bytes([p[0], p[1]]))
+            .collect();
+        let text = String::from_utf16(&units).map_err(|_| e::CLASS_DOES_NOT_EXIST)?;
+        if text.is_empty() {
+            return Err(e::CLASS_DOES_NOT_EXIST);
+        }
+        class::project_registered(&text, instance as usize)
+    })();
+    crate::teb::set_last_error(result.as_ref().err().copied().unwrap_or(saved));
+    result.unwrap_or(0) as *mut c_void
+}
+
+// Win11 22000.1042 win32kfull 202c60 / 223cc4. The low WORD is
+// a selector, not a full HMODULE. Later Windows versions retired this
+// syscall. Refuse the entire batch if it would require pseudo-destruction.
+pub unsafe extern "win64" fn NtUserWOWModuleUnload(selector: HANDLE) -> isize {
+    if crate::user32::window::unload_class_module(selector as u16) {
+        1
+    } else {
+        crate::teb::set_last_error(err::ERROR_NOT_SUPPORTED);
+        0
+    }
+}
+
+// win32kfull 22000.1042 202c10 / 223ba0. Non-NULL bypasses the sweep.
+// AMD64 ordinary registrations and process-owned objects have task 0.
+// Module unloading above never creates deferred classes.
+pub unsafe extern "win64" fn NtUserWOWCleanup(handle: HANDLE, task: u32) -> isize {
+    if !handle.is_null() || task != 0 {
+        return 1;
+    }
+    // After acquiring the wait lock, only try-lock other registries.
+    let _defer = crate::thread::TerminateDeferGuard::enter();
+    if crate::user32::message::without_timers(|| {
+        super::icons::without_reserved_images(|| {
+            crate::user32::cursor::without_cursor_shapes(
+                crate::user32::misc::retire_accelerators_only,
+            )
+        })
+    }) {
+        1
+    } else {
+        crate::teb::set_last_error(err::ERROR_NOT_SUPPORTED);
+        0
+    }
+}
+
 pub unsafe extern "win64" fn NtUserRegisterClassExWOW(
     wc: *const WNDCLASSEX,
     name: *const UnicodeString,

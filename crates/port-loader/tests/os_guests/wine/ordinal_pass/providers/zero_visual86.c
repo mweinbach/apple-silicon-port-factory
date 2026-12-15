@@ -73,6 +73,9 @@ typedef NTSTATUS (WINAPI *PFN_NtQueryCompositionInputSinkLuid)(HANDLE, uint64_t 
 
 typedef BOOL (WINAPI *PFN_NtUserAddVisualIdentifier)(HANDLE, const uint64_t *);
 typedef BOOL (WINAPI *PFN_NtUserRemoveVisualIdentifier)(const uint64_t *);
+typedef BOOL (WINAPI *PFN_NtMapVisualRelativePoints)(
+    HANDLE, HANDLE, uint32_t, const VISUAL_POINT_F *, VISUAL_POINT_F *);
+typedef NTSTATUS (WINAPI *PFN_NtCompositionSetDropTarget)(HANDLE, const void *, void *);
 typedef BOOL (WINAPI *PFN_NtUserMapPointsByVisualIdentifier)(
     const uint64_t *, const uint64_t *, uint32_t, const VISUAL_POINT_F *, VISUAL_POINT_F *);
 typedef BOOL (WINAPI *PFN_NtUserCompositionInputSinkLuidFromPoint)(
@@ -135,6 +138,8 @@ int main(void) {
 
     BIND(win32u, NtUserAddVisualIdentifier, PFN_NtUserAddVisualIdentifier);
     BIND(win32u, NtUserRemoveVisualIdentifier, PFN_NtUserRemoveVisualIdentifier);
+    BIND(win32u, NtMapVisualRelativePoints, PFN_NtMapVisualRelativePoints);
+    BIND(win32u, NtCompositionSetDropTarget, PFN_NtCompositionSetDropTarget);
     BIND(win32u, NtUserMapPointsByVisualIdentifier, PFN_NtUserMapPointsByVisualIdentifier);
     BIND(win32u, NtUserCompositionInputSinkLuidFromPoint, PFN_NtUserCompositionInputSinkLuidFromPoint);
     BIND(win32u, NtUserCompositionInputSinkViewInstanceIdFromPoint, PFN_NtUserCompositionInputSinkViewInstanceIdFromPoint);
@@ -218,6 +223,8 @@ int main(void) {
     CHECK(GetLastError() == ERROR_INVALID_PARAMETER);
 
     // Closing the user handle retains the sink reference while the visual ID stays registered.
+    HANDLE copy = NULL;
+    CHECK(DuplicateHandle(GetCurrentProcess(), s1, GetCurrentProcess(), &copy, 0, FALSE, DUPLICATE_SAME_ACCESS));
     CHECK(pNtCloseCompositionInputSink(s1) == NT_STATUS_SUCCESS);
     uint64_t vis_dead = 0x86009999ULL;
     CHECK(!pNtUserAddVisualIdentifier(s1, &vis_dead));
@@ -226,6 +233,23 @@ int main(void) {
     // 4. MapPointsByVisualIdentifier: local -> desktop, desktop -> local (in-place), cross-visual.
     VISUAL_POINT_F src[2] = { { 10.5f, 20.25f }, { 0.0f, 0.0f } };
     VISUAL_POINT_F dst[2] = { { 0.0f, 0.0f }, { 0.0f, 0.0f } };
+    SetLastError(0x867u);
+    CHECK(pNtMapVisualRelativePoints(copy, s2, 2, src, dst));
+    CHECK(GetLastError() == 0x867u);
+    CHECK(f_eq(dst[0].x, -189.5f) && f_eq(dst[0].y, -19.75f));
+    CHECK(f_eq(dst[1].x, -200) && f_eq(dst[1].y, -40));
+    CHECK(pNtMapVisualRelativePoints(s2, INVALID_HANDLE_VALUE, 2, dst, dst));
+    CHECK(f_eq(dst[0].x, 70.5f) && f_eq(dst[0].y, 100.25f));
+    CHECK(pNtMapVisualRelativePoints(NULL, copy, 1, dst, dst));
+    CHECK(!memcmp(dst, src, sizeof(*src)) && f_eq(dst[1].x, 60) && f_eq(dst[1].y, 80));
+    CHECK(!pNtMapVisualRelativePoints(s1, NULL, 1, src, dst) && GetLastError() == ERROR_INVALID_HANDLE);
+    CHECK(pNtMapVisualRelativePoints(s1, s1, 0, NULL, NULL));
+    CHECK(!pNtMapVisualRelativePoints(NULL, NULL, 0x20000000, NULL, NULL));
+    CHECK(GetLastError() == ERROR_NOT_ENOUGH_MEMORY);
+    CHECK(!pNtMapVisualRelativePoints(copy, NULL, 1, (void *)((BYTE *)src + 1), dst));
+    CHECK(GetLastError() == ERROR_NOACCESS);
+    CHECK(!pNtMapVisualRelativePoints(NULL, copy, 1, src, (void *)((BYTE *)dst + 1)));
+    CHECK(GetLastError() == ERROR_NOACCESS);
 
     SetLastError(0x86002222u);
     CHECK(pNtUserMapPointsByVisualIdentifier(&vis1, NULL, 2u, src, dst));
@@ -282,6 +306,8 @@ int main(void) {
 
     // 6. Moving w1 dynamically updates both MapPoints and LuidFromPoint transforms.
     CHECK(g_move_window(w1, 140, 110, 140, 100, FALSE));
+    CHECK(pNtMapVisualRelativePoints(copy, NULL, 1, src, dst));
+    CHECK(f_eq(dst[0].x, 150.5f) && f_eq(dst[0].y, 130.25f));
     POINT pt_moved = { 155, 125 };
     CHECK(pNtUserCompositionInputSinkLuidFromPoint(0u, &pt_moved, &out_luid, &out_hwnd, out_xform));
     CHECK(out_luid == s1_luid);
@@ -369,6 +395,14 @@ int main(void) {
     CHECK(ro != NULL);
     DWORD old_prot = 0;
     CHECK(VirtualProtect(ro, 0x1000, PAGE_READONLY, &old_prot));
+    CHECK(!pNtMapVisualRelativePoints(copy, NULL, 1, src, ro) && GetLastError() == ERROR_NOACCESS);
+    BYTE *pages = VirtualAlloc(NULL, 0x8000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    CHECK(pages && VirtualProtect(pages + 0x4000, 0x4000, PAGE_NOACCESS, &old_prot));
+    CHECK(!pNtMapVisualRelativePoints(copy, NULL, 2, (void *)(pages + 0x3ff8), dst));
+    CHECK(GetLastError() == ERROR_NOACCESS);
+    CHECK(!pNtMapVisualRelativePoints(copy, NULL, 2, src, (void *)(pages + 0x3ff8)));
+    CHECK(GetLastError() == ERROR_NOACCESS);
+    CHECK(VirtualFree(pages, 0, MEM_RELEASE));
 
     CHECK(!pNtUserMapPointsByVisualIdentifier(&vis1, NULL, 1u, src, (VISUAL_POINT_F *)ro));
     CHECK(GetLastError() == ERROR_NOACCESS);
@@ -399,7 +433,25 @@ int main(void) {
     CHECK(GetLastError() == ERROR_NOACCESS);
 
     // 10. Teardown: DestroyWindow retires w1 from hit-testing; RemoveVisualIdentifier cleans up visual table.
+    // The visual was registered before the drop target changed.
+    COMP_INPUT_SINK_V3 drop_desc = {0};
+    drop_desc.cb_size = sizeof(drop_desc);
+    drop_desc.queues[4] = s1_desc.queues[0];
+    HANDLE drop_sink = NULL;
+    uint64_t drop_id = 0x860079;
+    CHECK(!pNtCreateCompositionInputSink(&drop_desc, &drop_sink));
+    CHECK(pNtUserAddVisualIdentifier(drop_sink, &drop_id));
+    CHECK(pNtUserMapPointsByVisualIdentifier(&drop_id, NULL, 1, src, dst));
+    CHECK(f_eq(dst[0].x, 150.5f));
+    CHECK(!pNtCompositionSetDropTarget(drop_sink, &s2_desc.queues[0], NULL));
+    CHECK(pNtUserMapPointsByVisualIdentifier(&drop_id, NULL, 1, src, dst));
+    CHECK(f_eq(dst[0].x, 270.5f));
+    CHECK(pNtUserRemoveVisualIdentifier(&drop_id));
+    CHECK(CloseHandle(drop_sink));
     CHECK(g_destroy_window(w1));
+    CHECK(pNtMapVisualRelativePoints(copy, NULL, 1, src, dst));
+    CHECK(!memcmp(dst, src, sizeof(*src)));
+    CHECK(CloseHandle(copy));
     CHECK(!pNtUserCompositionInputSinkLuidFromPoint(0u, &pt_moved, &out_luid, NULL, NULL));
     CHECK(!pNtUserCompositionInputSinkViewInstanceIdFromPoint(&pt_moved, &view_id));
 

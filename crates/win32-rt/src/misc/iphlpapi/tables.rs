@@ -12,8 +12,17 @@ use std::sync::{LazyLock, Mutex};
 
 const ERROR_BAD_NET_NAME: u32 = 67;
 const ERROR_OBJECT_ALREADY_EXISTS: u32 = 5010;
+const STATUS_SUCCESS: i32 = 0;
+const STATUS_INVALID_PARAMETER: i32 = crate::ntdll::STATUS_INVALID_PARAMETER;
 pub(super) type RouteKey = (u64, [u8; 4], u8, [u8; 4]);
 pub(super) type NeighbourKey = (u64, [u8; 4]);
+
+#[derive(Clone, Copy)]
+struct GuestRouteEntry {
+    row: HostRoute<4>,
+    /// All new rows start at one. Only IOCTL 0x128060 adjusts the count.
+    ref_count: u32,
+}
 
 #[derive(Clone)]
 pub(in crate::misc) struct Neighbour {
@@ -33,7 +42,7 @@ pub(in crate::misc) enum Operation {
 
 #[derive(Default)]
 struct GuestTables {
-    routes: BTreeMap<RouteKey, HostRoute<4>>,
+    routes: BTreeMap<RouteKey, GuestRouteEntry>,
     adapter_gateways: BTreeMap<u64, RouteKey>,
     neighbours: BTreeMap<NeighbourKey, Neighbour>,
 }
@@ -73,11 +82,81 @@ fn mutate_tracked<K: Ord, V>(
     }
 }
 
+fn mutate_route(
+    routes: &mut BTreeMap<RouteKey, GuestRouteEntry>,
+    key: RouteKey,
+    row: HostRoute<4>,
+    op: Operation,
+) -> Result<u32, u32> {
+    let existing = routes.get(&key);
+    if existing.is_none() && routes.len() >= 65_536 && matches!(op, Operation::Create | Operation::CreateOrSet) {
+        return Err(1450);
+    }
+    let ref_count = existing.map_or(1, |entry| entry.ref_count);
+    mutate_tracked(routes, key, GuestRouteEntry { row, ref_count }, op)
+}
+
+fn upsert_guest_route(
+    routes: &mut BTreeMap<RouteKey, GuestRouteEntry>,
+    key: RouteKey,
+    row: HostRoute<4>,
+) -> bool {
+    use std::collections::btree_map::Entry;
+    match routes.entry(key) {
+        Entry::Occupied(mut entry) => {
+            entry.get_mut().row = row;
+            true
+        }
+        Entry::Vacant(entry) => {
+            entry.insert(GuestRouteEntry { row, ref_count: 1 });
+            false
+        }
+    }
+}
+
+// tcpip.sys 3790.5440 VAs 5ca50, 5ca8e, 5d47b. A referenced
+// delete does not notify either change list until the last release.
+pub(super) fn referenced_route(row: HostRoute<4>, op: Operation) -> u32 {
+    let key = route_key(&row);
+    let notification = {
+        let mut tables = crate::thread::defer_lock(&TABLES);
+        if let Some(entry) = tables.routes.get_mut(&key) {
+            if op == Operation::Delete {
+                if entry.ref_count > 1 {
+                    entry.ref_count -= 1;
+                    return ERROR_SUCCESS;
+                }
+            } else {
+                let Some(next) = entry.ref_count.checked_add(1) else {
+                    return 1450;
+                };
+                entry.ref_count = next;
+            }
+        }
+        let notification = match mutate_route(&mut tables.routes, key, row, op) {
+            Ok(n) => n,
+            Err(err::ERROR_NOT_FOUND) => return ERROR_INVALID_PARAMETER,
+            Err(code) => return code,
+        };
+        if op == Operation::Delete && tables.adapter_gateways.get(&row.luid) == Some(&key) {
+            tables.adapter_gateways.remove(&row.luid);
+        }
+        notification
+    };
+    if !admin::notifications_suppressed() {
+        change137::notify_ipv4_route(key.0, key.1, key.2, key.3, notification);
+    }
+    ERROR_SUCCESS
+}
+
 pub(super) fn apply_guest_route_raw(row: HostRoute<4>, op: Operation) -> Result<u32, u32> {
     let mut tables = TABLES.lock().unwrap();
     let key = route_key(&row);
-    let outcome = mutate_tracked(&mut tables.routes, key, row, op);
-    if op == Operation::Delete && outcome.is_ok() && tables.adapter_gateways.get(&row.luid) == Some(&key) {
+    let outcome = mutate_route(&mut tables.routes, key, row, op);
+    if op == Operation::Delete
+        && outcome == Ok(change137::NSI_DELETE_INSTANCE)
+        && tables.adapter_gateways.get(&row.luid) == Some(&key)
+    {
         tables.adapter_gateways.remove(&row.luid);
     }
     outcome
@@ -96,6 +175,112 @@ pub(in crate::misc) fn apply_guest_route(row: HostRoute<4>, op: Operation) -> u3
     }
 }
 
+/// Stages a batch of guest IPv4 route mutations under `TABLES`, invokes
+/// `publish` with the little-endian `NTSTATUS` array while the lock is held,
+/// commits only if `publish` succeeds, and emits normal NSI route
+/// notifications strictly after unlocking.
+pub(super) fn apply_guest_route_batch<F>(
+    items: &[Result<(HostRoute<4>, Operation), i32>],
+    publish: F,
+) -> Result<(), u32>
+where
+    F: FnOnce(&[u8]) -> bool,
+{
+    let events = {
+        let mut tables = crate::thread::defer_lock(&TABLES);
+        let mut staged_routes = tables.routes.clone();
+        let mut staged_gateways = tables.adapter_gateways.clone();
+        let mut status_bytes = Vec::with_capacity(items.len() * 4);
+        let mut events = Vec::new();
+        for item in items {
+            match *item {
+                Ok((row, op)) => {
+                    let key = route_key(&row);
+                    match mutate_route(&mut staged_routes, key, row, op) {
+                        Ok(notification) => {
+                            if op == Operation::Delete
+                                && notification == change137::NSI_DELETE_INSTANCE
+                                && staged_gateways.get(&row.luid) == Some(&key)
+                            {
+                                staged_gateways.remove(&row.luid);
+                            }
+                            events.push((key, notification));
+                            status_bytes.extend_from_slice(&STATUS_SUCCESS.to_le_bytes());
+                        }
+                        Err(1450) => status_bytes.extend_from_slice(&0xc000_009au32.to_le_bytes()),
+                        Err(_) => {
+                            status_bytes
+                                .extend_from_slice(&STATUS_INVALID_PARAMETER.to_le_bytes());
+                        }
+                    }
+                }
+                Err(status) => {
+                    status_bytes.extend_from_slice(&status.to_le_bytes());
+                }
+            }
+        }
+        if !publish(&status_bytes) {
+            return Err(err::ERROR_NOACCESS);
+        }
+        tables.routes = staged_routes;
+        tables.adapter_gateways = staged_gateways;
+        events
+    };
+    if !admin::notifications_suppressed() {
+        for (key, notification) in events {
+            change137::notify_ipv4_route(key.0, key.1, key.2, key.3, notification);
+        }
+    }
+    Ok(())
+}
+
+/// Stages one or more multihop guest IPv4 route mutations under `TABLES`,
+/// commits atomically (rolling back any partial add on error, skipping missing
+/// hops on delete per `tcpip.sys` `0x67180`), and emits restricted NSI route
+/// notifications (`flags = 6`) strictly after unlocking.
+pub(super) fn apply_guest_route_multihop(
+    items: &[(HostRoute<4>, Operation)],
+    is_add: bool,
+) -> u32 {
+    let events = {
+        let mut tables = crate::thread::defer_lock(&TABLES);
+        let mut staged_routes = tables.routes.clone();
+        let mut staged_gateways = tables.adapter_gateways.clone();
+        let mut events = Vec::with_capacity(items.len());
+        for &(row, op) in items {
+            let key = route_key(&row);
+            match mutate_route(&mut staged_routes, key, row, op) {
+                Ok(notification) => {
+                    if op == Operation::Delete
+                        && notification == change137::NSI_DELETE_INSTANCE
+                        && staged_gateways.get(&row.luid) == Some(&key)
+                    {
+                        staged_gateways.remove(&row.luid);
+                    }
+                    events.push((key, notification));
+                }
+                Err(err::ERROR_NOT_FOUND) if !is_add && op == Operation::Delete => {}
+                Err(code) => return code,
+            }
+        }
+        tables.routes = staged_routes;
+        tables.adapter_gateways = staged_gateways;
+        events
+    };
+    if !admin::notifications_suppressed() {
+        for (key, notification) in events {
+            super::super::nsi::change137::notify_ipv4_route_restricted(
+                key.0,
+                key.1,
+                key.2,
+                key.3,
+                notification,
+            );
+        }
+    }
+    ERROR_SUCCESS
+}
+
 pub(super) fn set_adapter_gateway_route_raw(
     luid: u64,
     route: Option<HostRoute<4>>,
@@ -106,7 +291,7 @@ pub(super) fn set_adapter_gateway_route_raw(
         (Some(prev_key), Some(row)) => {
             let key = route_key(&row);
             if prev_key == key {
-                let replaced = tables.routes.insert(key, row).is_some();
+                let replaced = upsert_guest_route(&mut tables.routes, key, row);
                 tables.adapter_gateways.insert(luid, key);
                 let notif = if replaced {
                     change137::NSI_PARAMETER_NOTIFICATION
@@ -116,7 +301,7 @@ pub(super) fn set_adapter_gateway_route_raw(
                 [Some((key, notif)), None]
             } else {
                 let removed_prev = tables.routes.remove(&prev_key).is_some();
-                let replaced_new = tables.routes.insert(key, row).is_some();
+                let replaced_new = upsert_guest_route(&mut tables.routes, key, row);
                 tables.adapter_gateways.insert(luid, key);
                 let new_notif = if replaced_new {
                     change137::NSI_PARAMETER_NOTIFICATION
@@ -131,7 +316,7 @@ pub(super) fn set_adapter_gateway_route_raw(
         }
         (None, Some(row)) => {
             let key = route_key(&row);
-            let replaced = tables.routes.insert(key, row).is_some();
+            let replaced = upsert_guest_route(&mut tables.routes, key, row);
             tables.adapter_gateways.insert(luid, key);
             let notif = if replaced {
                 change137::NSI_PARAMETER_NOTIFICATION
@@ -193,8 +378,8 @@ pub(in crate::misc) fn apply_routes(rows: &mut Vec<HostRoute<4>>, interfaces: &[
         tables
             .routes
             .values()
-            .filter(|r| interfaces.iter().any(|i| i.luid() == r.luid))
-            .copied(),
+            .filter(|e| interfaces.iter().any(|i| i.luid() == e.row.luid))
+            .map(|e| e.row),
     );
 }
 
@@ -628,6 +813,113 @@ mod tests {
         assert_eq!(snap, [gw2]);
 
         set_adapter_gateway_route(luid, None);
+        snap.clear();
+        apply_routes(&mut snap, &[iface]);
+        assert!(snap.is_empty());
+    }
+
+    #[test]
+    fn route_ref_counts_and_staged_batch_rollback_on_output_failure() {
+        let luid = crate::misc::nsi::make_luid(IF_TYPE_ETHERNET_CSMACD, 999_002);
+        let iface = HostInterface {
+            index: 999_002,
+            if_type: IF_TYPE_ETHERNET_CSMACD,
+            flags: libc::IFF_UP as u32,
+            ..Default::default()
+        };
+        let r1 = HostRoute {
+            prefix: [198, 51, 100, 0],
+            prefix_len: 26,
+            next_hop: [0; 4],
+            if_index: iface.index,
+            luid,
+            is_gateway: false,
+            is_loopback: false,
+            metric: 15,
+        };
+        let r1_updated = HostRoute { metric: 25, ..r1 };
+        let key = route_key(&r1);
+
+        // Verify reference-count slot behavior in `mutate_route`.
+        let mut local = BTreeMap::new();
+        assert_eq!(
+            mutate_route(&mut local, key, r1, Operation::Create),
+            Ok(change137::NSI_ADD_INSTANCE)
+        );
+        local.get_mut(&key).unwrap().ref_count = 2;
+        assert_eq!(
+            mutate_route(&mut local, key, r1_updated, Operation::CreateOrSet),
+            Ok(change137::NSI_PARAMETER_NOTIFICATION)
+        );
+        assert_eq!(local[&key].ref_count, 2);
+        assert_eq!(local[&key].row.metric, 25);
+        // Ordinary deletes ignore references.
+        assert_eq!(
+            mutate_route(&mut local, key, r1_updated, Operation::Delete),
+            Ok(change137::NSI_DELETE_INSTANCE)
+        );
+        assert!(local.is_empty());
+
+        // Failed output publish leaves `TABLES` completely untouched.
+        struct Cleanup(HostRoute<4>);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = apply_guest_route_raw(self.0, Operation::Delete);
+            }
+        }
+        let _cleanup = Cleanup(r1);
+        let batch = [
+            Ok((r1, Operation::CreateOrSet)),
+            Err(STATUS_INVALID_PARAMETER),
+        ];
+        assert_eq!(
+            apply_guest_route_batch(&batch, |_| false),
+            Err(err::ERROR_NOACCESS)
+        );
+        let mut snap = Vec::new();
+        apply_routes(&mut snap, &[iface.clone()]);
+        assert!(snap.is_empty());
+
+        // Successful output publish commits staged batch and reports per-entry NTSTATUS.
+        let mut observed = Vec::new();
+        assert_eq!(
+            apply_guest_route_batch(&batch, |bytes| {
+                observed.extend_from_slice(bytes);
+                true
+            }),
+            Ok(())
+        );
+        assert_eq!(observed.len(), 8);
+        assert_eq!(
+            i32::from_le_bytes(observed[0..4].try_into().unwrap()),
+            STATUS_SUCCESS
+        );
+        assert_eq!(
+            i32::from_le_bytes(observed[4..8].try_into().unwrap()),
+            STATUS_INVALID_PARAMETER
+        );
+        snap.clear();
+        apply_routes(&mut snap, &[iface.clone()]);
+        assert_eq!(snap, [r1]);
+
+        // Delete + duplicate delete in one staged batch.
+        let mut del_observed = Vec::new();
+        let del_batch = [Ok((r1, Operation::Delete)), Ok((r1, Operation::Delete))];
+        assert_eq!(
+            apply_guest_route_batch(&del_batch, |bytes| {
+                del_observed.extend_from_slice(bytes);
+                true
+            }),
+            Ok(())
+        );
+        assert_eq!(
+            i32::from_le_bytes(del_observed[0..4].try_into().unwrap()),
+            STATUS_SUCCESS
+        );
+        assert_eq!(
+            i32::from_le_bytes(del_observed[4..8].try_into().unwrap()),
+            STATUS_INVALID_PARAMETER
+        );
         snap.clear();
         apply_routes(&mut snap, &[iface]);
         assert!(snap.is_empty());

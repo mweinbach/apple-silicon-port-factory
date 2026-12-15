@@ -1369,7 +1369,7 @@ mod tests {
             let vtbl = *dev.cast::<*const usize>();
             let commit: unsafe extern "win64" fn(*mut c_void) -> i32 = std::mem::transmute(*vtbl.add(3));
             let release: unsafe extern "win64" fn(*mut c_void) -> u32 = std::mem::transmute(*vtbl.add(2));
-            assert!(composition::commit_channel(cid, None).is_ok());
+            assert!(composition::commit_channel(cid, None, |_| true).is_ok());
             assert_eq!(commit(dev), 0);
             release(dev);
             teb::set_last_error(0x1100_0001);

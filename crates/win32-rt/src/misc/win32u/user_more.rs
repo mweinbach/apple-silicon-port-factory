@@ -33,14 +33,18 @@ mod ime_input;
 mod oem_bitmaps;
 mod window_props;
 
+pub(crate) use clipboard_menu_queue::{
+    dde_error_subscribed, dispatch_dde_error, register_dde_client, retire_dde_thread,
+    retire_dde_window, update_dde_client,
+};
 pub use clipboard_menu_queue::{
     NtUserBroadcastThemeChangeEvent, NtUserCsDdeUninitialize, NtUserDdeInitialize,
     NtUserDoInitMessagePumpHook, NtUserDoUninitMessagePumpHook,
-    NtUserEnablePerMonitorMenuScaling, NtUserGetClipboardAccessToken, NtUserIsQueueAttached,
+    NtUserEnablePerMonitorMenuScaling, NtUserEvent, NtUserGetClipboardAccessToken, NtUserIsQueueAttached,
     NtUserMNDragLeave, NtUserPaintMonitor, NtUserQueryBSDRWindow, NtUserQueryInformationThread,
     NtUserRegisterBSDRWindow, NtUserSendEventMessage, NtUserSetAutoRotation,
     NtUserSetInformationThread, NtUserSetThreadState, NtUserValidateHandleSecure,
-    NtUserValidateTimerCallback,
+    NtUserUpdateInstance, NtUserValidateTimerCallback,
 };
 pub use ime_input::{
     NtUserAllowForegroundActivation, NtUserAutoPromoteMouseInPointer,
@@ -315,6 +319,7 @@ mod tests {
         let _guard = crate::user32::TEST_SERIAL
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        crate::misc::win32u::suppress293::reset_cursor_suppression_for_test();
         unsafe {
             let proc = crate::user32::register_typed_host_wndproc(ime_watch);
             let w1 = make_window("um_ime1", WS_OVERLAPPEDWINDOW, null_mut(), 0, proc);
@@ -464,6 +469,22 @@ mod tests {
             assert_ne!(NtUserDdeInitialize(null_mut(), &mut dde_hwnd, &mut mon_flags, 0, 0), 0);
             assert_eq!(NtUserDdeInitialize(&mut inst, &mut dde_hwnd, &mut mon_flags, 0, 0x42), 0);
             assert!(!inst.is_null() && window::exists(dde_hwnd as usize));
+            let mut out = [0xffu8; 6];
+            let mask = out.as_mut_ptr().add(1).cast::<u32>();
+            assert_eq!(NtUserUpdateInstance(inst, mask, u32::MAX), 0);
+            assert_eq!(mask.read_unaligned(), 0xff18_0000);
+            assert_eq!(NtUserUpdateInstance(inst, mask, 0x1100_0000), 0);
+            assert_eq!(mask.read_unaligned(), 0x1100_0000);
+            assert_eq!((out[0], out[5]), (0xff, 0xff));
+            let mut other = null_mut();
+            let mut second = null_mut();
+            assert_eq!(NtUserDdeInitialize(&mut other, &mut second, &mut mon_flags, 0x4100_0000, 0), 0);
+            assert_eq!(mon_flags, 0x5100_0000);
+            assert_eq!(NtUserUpdateInstance(inst, null_mut(), 0), 0x4006);
+            assert_eq!(window::DestroyWindow(second), TRUE);
+            assert_eq!(NtUserUpdateInstance(other, mask, 0), 0x4006);
+            assert_eq!(NtUserUpdateInstance(inst, mask, 0x0100_0000), 0);
+            assert_eq!(mask.read_unaligned(), 0x0100_0000);
             assert_eq!(NtUserCsDdeUninitialize(inst), TRUE);
             assert!(!window::exists(dde_hwnd as usize));
             assert_eq!(NtUserCsDdeUninitialize(inst), FALSE);

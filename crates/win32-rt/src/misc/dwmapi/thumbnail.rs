@@ -12,6 +12,8 @@ mod shared;
 use super::{composition_enabled, iconic, live_window, record, DWM_E_COMPOSITIONDISABLED};
 use crate::misc::dcomp::shared::Placement;
 use crate::misc::gdi32 as gdi;
+use crate::misc::win32u::shared296::VisualReaderLease;
+use crate::ntdll::{STATUS_INVALID_PARAMETER, STATUS_NOT_SUPPORTED, STATUS_NO_MEMORY};
 use crate::types::*;
 use crate::user32::{misc, window, ws, RECT};
 pub(super) use shared::{
@@ -19,8 +21,10 @@ pub(super) use shared::{
     DwmpUpdateSharedVirtualDesktopVisual,
 };
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
+
+const MAX_THUMBNAILS: usize = 4096;
 
 #[repr(C, packed)]
 #[derive(Clone, Copy, Default)]
@@ -35,12 +39,12 @@ struct ThumbnailProperties {
 const _: () = assert!(size_of::<ThumbnailProperties>() == 45);
 
 #[derive(Clone, Copy)]
-struct Options {
-    destination: Option<RECT>,
-    source: Option<RECT>,
-    opacity: u8,
-    visible: bool,
-    client_only: bool,
+pub(crate) struct Options {
+    pub(crate) destination: Option<RECT>,
+    pub(crate) source: Option<RECT>,
+    pub(crate) opacity: u8,
+    pub(crate) visible: bool,
+    pub(crate) client_only: bool,
 }
 
 impl Default for Options {
@@ -63,9 +67,9 @@ fn dimensions(r: RECT) -> Option<[i32; 2]> {
 
 // Limit the work of a GDI composition to the same dimensions and pixel
 // count accepted by the runtime's 32-bpp bitmap reader.
-pub(super) fn valid_region(rect: RECT) -> bool {
+pub(crate) fn valid_region(rect: RECT) -> bool {
     dimensions(rect).is_some_and(|[w, h]| {
-        w > 0 && h > 0 && w <= 32768 && h <= 32768 && w * h <= 64 * 1024 * 1024
+        w > 0 && h > 0 && w <= 32768 && h <= 32768 && (w as i64) * (h as i64) <= 64 * 1024 * 1024
     })
 }
 
@@ -113,18 +117,46 @@ impl Options {
 // Non-desktop HWNDs carry weak identities, so a destroyed or recycled
 // window can never silently inherit a thumbnail relationship.
 #[derive(Clone)]
-struct Endpoint {
+pub(crate) struct Endpoint {
     hwnd: usize,
     owner: Weak<window::Window>,
 }
 
 impl Endpoint {
+    pub(crate) fn desktop() -> Self {
+        Self {
+            hwnd: window::DESKTOP_HWND,
+            owner: Weak::new(),
+        }
+    }
+
+    pub(crate) fn capture_guest_top_level(hwnd: HWND) -> Result<(Self, Arc<window::Window>), NTSTATUS> {
+        if hwnd as usize == window::DESKTOP_HWND {
+            return Err(STATUS_INVALID_PARAMETER);
+        }
+        let Some(win) = live_window(hwnd) else {
+            return Err(STATUS_INVALID_PARAMETER);
+        };
+        let (is_child, is_native) = {
+            let d = win.data();
+            (d.style & ws::CHILD != 0, d.native)
+        };
+        if is_child {
+            return Err(STATUS_INVALID_PARAMETER);
+        }
+        if is_native {
+            return Err(STATUS_NOT_SUPPORTED);
+        }
+        let ep = Self {
+            hwnd: win.hwnd,
+            owner: Arc::downgrade(&win),
+        };
+        Ok((ep, win))
+    }
+
     fn capture(hwnd: HWND) -> Option<Self> {
         if hwnd as usize == window::DESKTOP_HWND {
-            return Some(Self {
-                hwnd: window::DESKTOP_HWND,
-                owner: Weak::new(),
-            });
+            return Some(Self::desktop());
         }
         let win = live_window(hwnd)?;
         if win.data().style & ws::CHILD != 0 {
@@ -141,8 +173,12 @@ impl Endpoint {
         (self.owner.as_ptr() == Arc::as_ptr(&win)).then_some(win)
     }
 
-    fn valid(&self) -> bool {
+    pub(crate) fn valid(&self) -> bool {
         self.hwnd == window::DESKTOP_HWND || self.window().is_some()
+    }
+
+    fn dead_fast(&self) -> bool {
+        self.hwnd != window::DESKTOP_HWND && self.owner.strong_count() == 0
     }
 
     fn size(&self, client: bool) -> Option<[i32; 2]> {
@@ -157,10 +193,53 @@ impl Endpoint {
 
 #[derive(Clone)]
 struct Thumbnail {
+    identity: u64,
     dest: Endpoint,
     source: Endpoint,
     options: Options,
     link: Option<shared::Link>,
+}
+
+impl Thumbnail {
+    fn new(dest: Endpoint, source: Endpoint, options: Options, link: Option<shared::Link>) -> Self {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+        Self {
+            identity: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+            dest,
+            source,
+            options,
+            link,
+        }
+    }
+
+    fn dead_fast(&self) -> bool {
+        self.dest.dead_fast()
+            || self.source.dead_fast()
+            || self.link.as_ref().is_some_and(|l| !l.live())
+    }
+}
+
+pub(crate) struct RetiredThumbnails(Vec<Thumbnail>);
+
+impl RetiredThumbnails {
+    pub(crate) fn for_each_lease(&self, mut f: impl FnMut(&Arc<VisualReaderLease>)) {
+        for t in &self.0 {
+            if let Some(lease) = t.link.as_ref().and_then(shared::Link::direct_lease) {
+                f(lease);
+            }
+        }
+    }
+}
+
+pub(crate) struct DirectInsertErr {
+    pub(crate) status: NTSTATUS,
+    pub(crate) retired: RetiredThumbnails,
+    _rejected: Thumbnail,
+}
+
+enum InsertError {
+    Collision,
+    Full,
 }
 
 // Registration order is also the draw order for overlapping rectangles.
@@ -171,18 +250,184 @@ fn next_handle() -> usize {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
-fn register(handle: usize, thumb: Thumbnail) {
+fn drain_dead(all: &mut BTreeMap<usize, Thumbnail>) -> Vec<Thumbnail> {
+    let dead: Vec<usize> = all
+        .iter()
+        .filter_map(|(&k, entry)| entry.dead_fast().then_some(k))
+        .collect();
+    let mut retired = Vec::with_capacity(dead.len());
+    for k in dead {
+        if let Some(entry) = all.remove(&k) {
+            retired.push(entry);
+        }
+    }
+    retired
+}
+
+fn release_thumbnails(retired: Vec<Thumbnail>) {
+    for t in &retired {
+        if let Some(link) = &t.link {
+            link.release_lease();
+        }
+    }
+    drop(retired);
+}
+
+fn allocate_candidate_handle() -> Result<usize, HRESULT> {
+    let (result, retired) = {
+        let mut all = THUMBNAILS.lock().unwrap_or_else(|e| e.into_inner());
+        let retired = drain_dead(&mut all);
+        let result = if all.len() >= MAX_THUMBNAILS {
+            Err(E_OUTOFMEMORY)
+        } else {
+            let handle = loop {
+                let candidate = next_handle();
+                if candidate != 0 && !all.contains_key(&candidate) {
+                    break candidate;
+                }
+            };
+            Ok(handle)
+        };
+        (result, retired)
+    };
+    release_thumbnails(retired);
+    result
+}
+
+fn try_insert_at(handle: usize, thumb: Thumbnail) -> Result<(), InsertError> {
+    let (result, rejected, retired) = {
+        let mut all = THUMBNAILS.lock().unwrap_or_else(|e| e.into_inner());
+        let retired = drain_dead(&mut all);
+        if all.contains_key(&handle) {
+            (Err(InsertError::Collision), Some(thumb), retired)
+        } else if all.len() >= MAX_THUMBNAILS {
+            (Err(InsertError::Full), Some(thumb), retired)
+        } else {
+            all.insert(handle, thumb);
+            (Ok(()), None, retired)
+        }
+    };
+    drop(rejected);
+    release_thumbnails(retired);
+    result
+}
+
+fn insert_native_auto(thumb: Thumbnail) -> Result<usize, HRESULT> {
+    let (result, rejected, retired) = {
+        let mut all = THUMBNAILS.lock().unwrap_or_else(|e| e.into_inner());
+        let retired = drain_dead(&mut all);
+        if all.len() >= MAX_THUMBNAILS {
+            (Err(E_OUTOFMEMORY), Some(thumb), retired)
+        } else {
+            let handle = loop {
+                let candidate = next_handle();
+                if candidate != 0 && !all.contains_key(&candidate) {
+                    break candidate;
+                }
+            };
+            all.insert(handle, thumb);
+            (Ok(handle), None, retired)
+        }
+    };
+    drop(rejected);
+    release_thumbnails(retired);
+    result
+}
+
+fn remove_by_identity_raw(handle: usize, identity: u64) -> Option<Thumbnail> {
     let mut all = THUMBNAILS.lock().unwrap_or_else(|e| e.into_inner());
-    all.retain(|_, entry| entry.link.as_ref().is_none_or(shared::Link::live));
-    all.insert(handle, thumb);
+    if all.get(&handle).is_some_and(|t| t.identity == identity) {
+        all.remove(&handle)
+    } else {
+        None
+    }
+}
+
+fn remove_by_identity(handle: usize, identity: u64) {
+    if let Some(removed) = remove_by_identity_raw(handle, identity) {
+        release_thumbnails(vec![removed]);
+    }
+}
+
+pub(crate) fn prune_dead_thumbnails() -> RetiredThumbnails {
+    let retired = {
+        let mut all = THUMBNAILS.lock().unwrap_or_else(|e| e.into_inner());
+        drain_dead(&mut all)
+    };
+    RetiredThumbnails(retired)
+}
+
+pub(crate) fn preflight_direct_id(id: usize) -> Result<(), NTSTATUS> {
+    let all = THUMBNAILS.lock().unwrap_or_else(|e| e.into_inner());
+    if all.contains_key(&id) {
+        Err(STATUS_INVALID_PARAMETER)
+    } else if all.len() >= MAX_THUMBNAILS {
+        Err(STATUS_NO_MEMORY)
+    } else {
+        Ok(())
+    }
+}
+
+pub(crate) fn insert_direct_thumbnail(
+    id: usize,
+    dest: Endpoint,
+    source: Endpoint,
+    options: Options,
+    desktop: bool,
+    lease: Arc<VisualReaderLease>,
+) -> Result<(u64, RetiredThumbnails), DirectInsertErr> {
+    let thumb = Thumbnail::new(dest, source, options, Some(shared::Link::direct(lease, desktop)));
+    let identity = thumb.identity;
+    let mut all = THUMBNAILS.lock().unwrap_or_else(|e| e.into_inner());
+    let retired = drain_dead(&mut all);
+    if all.contains_key(&id) {
+        drop(all);
+        Err(DirectInsertErr {
+            status: STATUS_INVALID_PARAMETER,
+            retired: RetiredThumbnails(retired),
+            _rejected: thumb,
+        })
+    } else if all.len() >= MAX_THUMBNAILS {
+        drop(all);
+        Err(DirectInsertErr {
+            status: STATUS_NO_MEMORY,
+            retired: RetiredThumbnails(retired),
+            _rejected: thumb,
+        })
+    } else {
+        all.insert(id, thumb);
+        drop(all);
+        Ok((identity, RetiredThumbnails(retired)))
+    }
+}
+
+pub(crate) fn rollback_direct_if_identity(
+    handle: usize,
+    identity: u64,
+) -> Option<RetiredThumbnails> {
+    remove_by_identity_raw(handle, identity).map(|t| RetiredThumbnails(vec![t]))
+}
+
+pub(crate) fn request_iconic_for_direct(
+    dest: &window::Window,
+    source: &Arc<window::Window>,
+    options: Options,
+) {
+    if options.visible && options.opacity != 0 {
+        if let Some(rect) = options.bounds(dest) {
+            iconic::request_thumbnail(source, rect);
+        }
+    }
 }
 
 fn lookup(handle: usize) -> Option<Thumbnail> {
-    let thumb = THUMBNAILS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&handle)?
-        .clone();
+    let thumb = {
+        THUMBNAILS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&handle)?
+            .clone()
+    };
     (thumb.dest.valid()
         && thumb.source.valid()
         && thumb.link.as_ref().is_none_or(shared::Link::live))
@@ -190,10 +435,23 @@ fn lookup(handle: usize) -> Option<Thumbnail> {
 }
 
 pub(super) fn forget_window(hwnd: usize) {
-    THUMBNAILS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .retain(|_, thumb| thumb.dest.hwnd != hwnd && thumb.source.hwnd != hwnd);
+    let retired = {
+        let mut all = THUMBNAILS.lock().unwrap_or_else(|e| e.into_inner());
+        let matching: Vec<usize> = all
+            .iter()
+            .filter_map(|(&k, thumb)| {
+                (thumb.dest.hwnd == hwnd || thumb.source.hwnd == hwnd).then_some(k)
+            })
+            .collect();
+        let mut out = Vec::with_capacity(matching.len());
+        for k in matching {
+            if let Some(entry) = all.remove(&k) {
+                out.push(entry);
+            }
+        }
+        out
+    };
+    release_thumbnails(retired);
 }
 
 pub unsafe extern "win64" fn DwmRegisterThumbnail(
@@ -211,30 +469,28 @@ pub unsafe extern "win64" fn DwmRegisterThumbnail(
     else {
         return E_INVALIDARG;
     };
-    let thumb = Thumbnail {
-        dest,
-        source,
-        options: Options::default(),
-        link: None,
+    let thumb = Thumbnail::new(dest.clone(), source.clone(), Options::default(), None);
+    let identity = thumb.identity;
+    let handle = match insert_native_auto(thumb) {
+        Ok(h) => h,
+        Err(hr) => return hr,
     };
-    let handle = next_handle();
-    register(handle, thumb);
-    if record::output(out, handle).is_err() {
-        THUMBNAILS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&handle);
+    if !dest.valid() || !source.valid() || record::output(out, handle).is_err() {
+        remove_by_identity(handle, identity);
         return E_INVALIDARG;
     }
     S_OK
 }
 
 pub unsafe extern "win64" fn DwmUnregisterThumbnail(handle: usize) -> HRESULT {
-    let removed = THUMBNAILS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&handle);
-    if removed.is_some() {
+    let removed = {
+        THUMBNAILS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&handle)
+    };
+    if let Some(thumb) = removed {
+        release_thumbnails(vec![thumb]);
         S_OK
     } else {
         E_INVALIDARG
@@ -299,21 +555,35 @@ pub unsafe extern "win64" fn DwmUpdateThumbnailProperties(
     }
     let guest_surface = dest.as_ref().is_some_and(|w| !w.data().native)
         && (desktop || source.as_ref().is_some_and(|w| !w.data().native));
-    let options = {
+    let updated = {
         let mut map = THUMBNAILS.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(thumb) = map.get_mut(&handle) else {
-            return E_INVALIDARG;
-        };
-        let Some(next) = thumb.options.merge(changes) else {
-            return E_INVALIDARG;
-        };
-        if next.visible && !guest_surface {
-            drop(map);
-            log::warn!("DwmUpdateThumbnailProperties requires two guest GDI surfaces for visible thumbnails");
-            return E_NOTIMPL;
+        if let Some(thumb) = map.get_mut(&handle) {
+            if thumb.identity != snapshot.identity
+                || !thumb.link.as_ref().is_none_or(shared::Link::live)
+            {
+                Err(E_INVALIDARG)
+            } else if let Some(next) = thumb.options.merge(changes) {
+                if next.visible && !guest_surface {
+                    Err(E_NOTIMPL)
+                } else {
+                    thumb.options = next;
+                    Ok(next)
+                }
+            } else {
+                Err(E_INVALIDARG)
+            }
+        } else {
+            Err(E_INVALIDARG)
         }
-        thumb.options = next;
-        next
+    };
+    let options = match updated {
+        Ok(next) => next,
+        Err(hr) => {
+            if hr == E_NOTIMPL {
+                log::warn!("DwmUpdateThumbnailProperties requires two guest GDI surfaces for visible thumbnails");
+            }
+            return hr;
+        }
     };
     if let (Some(dest), Some(source)) = (dest, source) {
         if options.visible && options.opacity != 0 {
@@ -326,17 +596,20 @@ pub unsafe extern "win64" fn DwmUpdateThumbnailProperties(
 }
 
 pub(super) fn refresh_iconic(source: &Arc<window::Window>) {
-    let matches = THUMBNAILS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .values()
-        .filter(|t| {
-            t.source.owner.as_ptr() == Arc::as_ptr(source)
-                && t.options.visible
-                && t.options.opacity != 0
-        })
-        .cloned()
-        .collect::<Vec<_>>();
+    let matches = {
+        THUMBNAILS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|t| {
+                t.source.owner.as_ptr() == Arc::as_ptr(source)
+                    && t.options.visible
+                    && t.options.opacity != 0
+                    && t.link.as_ref().is_none_or(shared::Link::live)
+            })
+            .cloned()
+            .collect::<Vec<_>>()
+    };
     for t in matches {
         if let Some(rect) = t.dest.window().and_then(|w| t.options.bounds(&w)) {
             iconic::request_thumbnail(source, rect);
@@ -470,27 +743,32 @@ impl Thumbnail {
 }
 
 pub(super) unsafe fn compose(dest: &window::Window, dc: usize) -> bool {
-    let mut parts = THUMBNAILS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .filter_map(|(&handle, t)| {
-            if !std::ptr::eq(t.dest.owner.as_ptr(), dest)
-                || !t.options.visible
-                || t.options.opacity == 0
-            {
-                return None;
-            }
+    let candidates = {
+        THUMBNAILS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter_map(|(&handle, t)| {
+                (std::ptr::eq(t.dest.owner.as_ptr(), dest)
+                    && t.options.visible
+                    && t.options.opacity != 0)
+                    .then(|| (handle, t.clone()))
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut parts = candidates
+        .into_iter()
+        .filter_map(|(handle, t)| {
             let placement = match &t.link {
                 None => None,
-                Some(link) => Some(link.placement(handle).filter(|p| p.hwnd == dest.hwnd)?),
+                Some(link) => link.compose_placement(handle, dest.hwnd)?,
             };
-            Some((t.clone(), placement))
+            Some((t, placement))
         })
         .collect::<Vec<_>>();
-    // Stable sorting preserves public thumbnail registration order.
-    parts.sort_by_key(|(_, placement)| {
-        placement.map_or((1, 0), |p| (if p.topmost { 2 } else { 0 }, p.order))
+    // Direct handles are caller-selected, so map order is not draw order.
+    parts.sort_by_key(|(thumb, placement)| {
+        (placement.map_or((1, 0), |p| (if p.topmost { 2 } else { 0 }, p.order)), thumb.identity)
     });
     parts
         .iter()

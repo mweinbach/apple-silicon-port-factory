@@ -24,16 +24,29 @@ struct Entry {
     command: u16,
 }
 
-fn tables() -> MutexGuard<'static, UserMap<usize, Vec<Entry>>> {
+fn registry() -> &'static Mutex<UserMap<usize, Vec<Entry>>> {
     static TABLES: OnceLock<Mutex<UserMap<usize, Vec<Entry>>>> = OnceLock::new();
-    TABLES
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+    TABLES.get_or_init(Default::default)
+}
+
+fn tables() -> MutexGuard<'static, UserMap<usize, Vec<Entry>>> {
+    registry().lock().unwrap_or_else(|e| e.into_inner())
 }
 
 pub(crate) fn is_valid_accel(h: usize) -> bool {
     h != 0 && tables().contains_key(&h)
+}
+
+// Every table is process-owned with hTaskWow == 0. Refuse the whole
+// operation if other USER families are present. Destruction of the old
+// map retires its metered handles; the NEXT sequence is never reset.
+pub(crate) fn retire_accelerators_only() -> bool {
+    let Ok(mut tables) = registry().try_lock() else { return false };
+    if crate::user32::meter::live_user_handles() as usize != tables.len() {
+        return false;
+    }
+    *tables = UserMap::default();
+    true
 }
 
 // The runtime uses UTF-8 as its ACP. Non-virtual ANSI ACCELs carry only a

@@ -263,7 +263,7 @@ int main(void) {
     uint32_t unsup_type[4] = { CMD_CREATE_RESOURCE, 2u, 1u, 0u };
     CHECK(pNtDCompositionProcessChannelBatchBuffer(cid1, write_words(map1, unsup_type, 4u), &cnt, &del)
           == STATUS_NOT_SUPPORTED_VAL);
-    uint32_t unsup_shared[4] = { CMD_CREATE_RESOURCE, 2u, MIL_RESOURCE_TYPE_VISUAL, 1u };
+    uint32_t unsup_shared[4] = { CMD_CREATE_RESOURCE, 2u, 1u, 1u };
     CHECK(pNtDCompositionProcessChannelBatchBuffer(cid1, write_words(map1, unsup_shared, 4u), &cnt, &del)
           == STATUS_NOT_SUPPORTED_VAL);
     uint32_t zero_handle[4] = { CMD_CREATE_RESOURCE, 0u, MIL_RESOURCE_TYPE_VISUAL, 0u };

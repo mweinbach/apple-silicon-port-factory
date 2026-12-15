@@ -45,6 +45,9 @@ pub unsafe extern "win64" fn RtlExtendHeap(
 
     match with_heap(handle, flags, |heap| {
         let heap = heap.ok_or(STATUS_NOT_SUPPORTED)?;
+        if heap.code_heap {
+            return Err(STATUS_NOT_SUPPORTED);
+        }
         segment::check_writable_heap(heap.protected)?;
         segment::check_segment_capacity(heap.segments.len())?;
 
@@ -112,7 +115,7 @@ pub unsafe extern "win64" fn RtlProtectHeap(handle: HANDLE, make_read_only: u8) 
         let Some(heap) = heap else {
             return Ok(());
         };
-        if heap.protected == read_only {
+        if heap.code_heap || heap.protected == read_only {
             return Ok(());
         }
         let spans: Vec<_> = heap

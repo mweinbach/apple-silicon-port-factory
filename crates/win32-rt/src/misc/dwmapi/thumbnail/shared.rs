@@ -11,27 +11,73 @@
 use super::super::{cloaked, setting, DWMWA_EXCLUDED_FROM_PEEK};
 use super::*;
 use crate::misc::dcomp::shared::{create_shared_visual, Placement, SharedVisual};
+use crate::misc::win32u::shared296::VisualReaderLease;
 use std::ffi::c_void;
 
 const _: () = assert!(crate::teb::OS_BUILD < 20000);
 
 #[derive(Clone)]
+enum Backing {
+    DComp(SharedVisual),
+    Direct(Arc<VisualReaderLease>),
+}
+
+#[derive(Clone)]
 pub(super) struct Link {
-    visual: SharedVisual,
+    backing: Backing,
     desktop: Option<Arc<Desktop>>,
 }
 
 impl Link {
+    pub(super) fn dcomp(visual: SharedVisual, desktop: bool) -> Self {
+        Self {
+            backing: Backing::DComp(visual),
+            desktop: desktop.then(|| Arc::new(Desktop::default())),
+        }
+    }
+
+    pub(super) fn direct(lease: Arc<VisualReaderLease>, desktop: bool) -> Self {
+        Self {
+            backing: Backing::Direct(lease),
+            desktop: desktop.then(|| Arc::new(Desktop::default())),
+        }
+    }
+
     pub(super) fn live(&self) -> bool {
-        self.visual.live()
+        match &self.backing {
+            Backing::DComp(visual) => visual.live(),
+            Backing::Direct(lease) => lease.active(),
+        }
     }
 
     pub(super) fn on_desktop(&self) -> bool {
         self.desktop.is_some()
     }
 
-    pub(super) fn placement(&self, handle: usize) -> Option<Placement> {
-        self.visual.placement(handle)
+    pub(super) fn compose_placement(
+        &self,
+        handle: usize,
+        dest_hwnd: usize,
+    ) -> Option<Option<Placement>> {
+        match &self.backing {
+            Backing::DComp(visual) => {
+                Some(Some(visual.placement(handle).filter(|p| p.hwnd == dest_hwnd)?))
+            }
+            Backing::Direct(lease) => lease.active().then_some(None),
+        }
+    }
+
+    pub(super) fn release_lease(&self) {
+        if let Backing::Direct(lease) = &self.backing {
+            lease.release();
+        }
+    }
+
+    pub(super) fn direct_lease(&self) -> Option<&Arc<VisualReaderLease>> {
+        match &self.backing {
+            Backing::Direct(lease) => Some(lease),
+            Backing::DComp(_) => None,
+        }
     }
 
     pub(super) unsafe fn draw_desktop(
@@ -88,26 +134,51 @@ unsafe fn create(
         log::warn!("DWM shared visual needs guest GDI source and destination");
         return E_NOTIMPL;
     }
-    let handle = next_handle();
-    let (visual, link) = match create_shared_visual(device, handle) {
-        Ok(result) => result,
-        Err(hr) => return hr,
+    let mut inserted = None;
+    for _ in 0..64 {
+        let candidate = match allocate_candidate_handle() {
+            Ok(h) => h,
+            Err(hr) => return hr,
+        };
+        let (visual, shared_visual) = match create_shared_visual(device, candidate) {
+            Ok(result) => result,
+            Err(hr) => return hr,
+        };
+        let thumbnail = Thumbnail::new(
+            dest.clone(),
+            source.clone(),
+            options,
+            Some(Link::dcomp(shared_visual, desktop)),
+        );
+        let identity = thumbnail.identity;
+        match try_insert_at(candidate, thumbnail) {
+            Ok(()) => {
+                inserted = Some((candidate, identity, visual));
+                break;
+            }
+            Err(InsertError::Collision) => {
+                drop(visual);
+            }
+            Err(InsertError::Full) => {
+                drop(visual);
+                return E_OUTOFMEMORY;
+            }
+        }
+    }
+    let Some((handle, identity, visual)) = inserted else {
+        return E_OUTOFMEMORY;
     };
-    let thumbnail = Thumbnail {
-        dest,
-        source,
-        options,
-        link: Some(Link {
-            visual: link,
-            desktop: desktop.then(|| Arc::new(Desktop::default())),
-        }),
-    };
-    register(handle, thumbnail);
+    if !dest.valid() || !source.valid() {
+        remove_by_identity(handle, identity);
+        drop(visual);
+        return E_INVALIDARG;
+    }
     if record::output(visual_out, visual.as_ptr()).is_err()
         || record::output(handle_out, handle).is_err()
     {
         let _ = record::output(visual_out, std::ptr::null_mut::<c_void>());
-        DwmUnregisterThumbnail(handle);
+        remove_by_identity(handle, identity);
+        drop(visual);
         return E_INVALIDARG;
     }
     let _ = visual.into_raw(); // caller owns the reference
@@ -178,7 +249,10 @@ unsafe fn window_list(
     }
     let mut result = Vec::new();
     for i in 0..count as usize {
-        let hwnd = record::input(list.wrapping_add(i))?;
+        let Some(addr) = (list as usize).checked_add(i * std::mem::size_of::<HWND>()) else {
+            return Err(E_INVALIDARG);
+        };
+        let hwnd = record::input(addr as *const HWND)?;
         if let Some(w) = Endpoint::capture(hwnd) {
             result.push(w);
         } else if require_live {
@@ -201,9 +275,10 @@ pub(in crate::misc::dwmapi) unsafe extern "win64" fn DwmpUpdateSharedVirtualDesk
     {
         return E_INVALIDARG;
     }
-    if !lookup(handle).is_some_and(|t| t.link.as_ref().is_some_and(Link::on_desktop)) {
+    let Some(snapshot) = lookup(handle).filter(|t| t.link.as_ref().is_some_and(Link::on_desktop))
+    else {
         return E_INVALIDARG;
-    }
+    };
     let (Ok(include), Ok(exclude)) = (
         window_list(include, included, true),
         window_list(exclude, excluded, false),
@@ -215,23 +290,38 @@ pub(in crate::misc::dwmapi) unsafe extern "win64" fn DwmpUpdateSharedVirtualDesk
         return E_INVALIDARG;
     }
     let extent = [screen.width(), screen.height()];
-    let mut all = THUMBNAILS.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(thumb) = all.get_mut(&handle) else {
-        return E_INVALIDARG;
+    let mut replacement = Some(Arc::new(Desktop { include, exclude }));
+    let mut retired = None;
+    let hr = {
+        let mut all = THUMBNAILS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(thumb) = all.get_mut(&handle) {
+            if thumb.identity != snapshot.identity {
+                E_INVALIDARG
+            } else if let Some(link) = &mut thumb.link {
+                if !link.live() || !link.on_desktop() {
+                    E_INVALIDARG
+                } else if record::output(source, screen).is_err()
+                    || record::output(size, extent).is_err()
+                {
+                    E_INVALIDARG
+                } else {
+                    retired = link.desktop.take();
+                    link.desktop = replacement.take();
+                    thumb.options.destination = Some(RECT::new(0, 0, extent[0], extent[1]));
+                    thumb.options.visible = true;
+                    S_OK
+                }
+            } else {
+                E_INVALIDARG
+            }
+        } else {
+            E_INVALIDARG
+        }
     };
-    let Some(link) = &mut thumb.link else {
-        return E_INVALIDARG;
-    };
-    if !link.live() || !link.on_desktop() {
-        return E_INVALIDARG;
-    }
-    if record::output(source, screen).is_err() || record::output(size, extent).is_err() {
-        return E_INVALIDARG;
-    }
-    link.desktop = Some(Arc::new(Desktop { include, exclude }));
-    thumb.options.destination = Some(RECT::new(0, 0, extent[0], extent[1]));
-    thumb.options.visible = true;
-    S_OK
+    drop(replacement);
+    drop(retired);
+    drop(snapshot);
+    hr
 }
 
 impl Desktop {
@@ -244,6 +334,10 @@ impl Desktop {
             list.iter()
                 .any(|item| item.owner.as_ptr() == Arc::as_ptr(w))
         };
+        let screen_w = screen.width() as i64;
+        let screen_h = screen.height() as i64;
+        let area_w = area.width() as i64;
+        let area_h = area.height() as i64;
         // USER32 stores the topmost first. Render the background windows
         // first and skip the destination even if explicitly requested.
         for hwnd in window::top_level_windows().into_iter().rev() {
@@ -283,8 +377,12 @@ impl Desktop {
                 right - bounds.left,
                 bottom - bounds.top,
             );
-            let x = |i| area.left + (i - screen.left) * area.width() / screen.width();
-            let y = |i| area.top + (i - screen.top) * area.height() / screen.height();
+            let x = |i: i32| {
+                (area.left as i64 + (i as i64 - screen.left as i64) * area_w / screen_w) as i32
+            };
+            let y = |i: i32| {
+                (area.top as i64 + (i as i64 - screen.top as i64) * area_h / screen_h) as i32
+            };
             let target = RECT::new(x(left), y(top), x(right), y(bottom));
             if !valid_region(target) {
                 continue;

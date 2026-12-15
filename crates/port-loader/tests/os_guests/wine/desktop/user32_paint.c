@@ -97,6 +97,21 @@ int main(void) {
     CHECK(captionA(hwnd, dc, &rect, NULL, NULL, "Sample", DC_TEXT));
     CHECK(captionW(hwnd, dc, &rect, NULL, NULL, L"Sample", DC_TEXT | DC_ACTIVE));
     CHECK(low(hwnd, dc, &rect, NULL, NULL, NULL, DC_TEXT | DC_ICON));
+    BOOL (WINAPI *register_lpk)(DWORD) = (void *)GetProcAddress(n, "NtUserRegisterLPK");
+    CHECK(register_lpk);
+    DWORD masks[] = {0, 1, 0x80000008, 0xfffffff0};
+    DWORD digest[4];
+    for (int k = 0; k < 4; ++k) {
+        CHECK(register_lpk(masks[k]));
+        CHECK(low(hwnd, dc, &rect, NULL, NULL, L"\u202eWiZ\u202c", DC_TEXT));
+        DWORD hash = 2166136261u;
+        for (int y = 2; y < 30; ++y)
+            for (int x = 2; x < 64; ++x)
+                hash = (hash ^ pGetPixel(dc, x, y)) * 16777619u;
+        digest[k] = hash;
+    }
+    CHECK(register_lpk(0));
+    CHECK(digest[0] != digest[1] && digest[1] == digest[2] && digest[3] == digest[0]);
     DWORD flags[2] = {3, 3};
     CHECK(FAILED(setAttr(hwnd, 1, flags, 7)));
     CHECK(setAttr(hwnd, 1, flags, 8) == S_OK);

@@ -7,14 +7,26 @@
 pub(super) mod groups;
 // @exports AttachThreadInput BlockInput IsThreadMessageQueueAttached
 pub use groups::{AttachThreadInput, BlockInput, IsThreadMessageQueueAttached};
-pub(crate) use groups::{register_system_thread_no_merge, set_thread_queue_merge};
+pub(crate) use groups::{queue_attached, register_system_thread_no_merge, set_thread_queue_merge};
 mod foreground;
+pub(crate) use foreground::foreground_locked;
 // @exports LockSetForegroundWindow SetProcessLaunchForegroundPolicy
 pub use foreground::{LockSetForegroundWindow, SetProcessLaunchForegroundPolicy};
 pub(crate) use foreground::{allow_foreground_activation, allow_set_foreground_window};
 mod delegation;
-// @exports CliImmSetHotKey DelegateInput UndelegateInput
-pub use delegation::{CliImmSetHotKey, DelegateInput, UndelegateInput, is_child_window_dpi_message_enabled};
+// Win11 26100 and 28000 USER32 tail-jump directly to these syscalls.
+// #2503 consumes five x64 arguments; Wine's sixth slot is ignored.
+// @exports DelegateInput UndelegateInput HandleDelegatedInput
+// @exports ShellHandwritingDelegateInput ShellHandwritingUndelegateInput ShellHandwritingHandleDelegatedInput
+pub use crate::misc::win32u::{
+    NtUserDelegateInput as DelegateInput, NtUserUndelegateInput as UndelegateInput,
+    NtUserHandleDelegatedInput as HandleDelegatedInput,
+    NtUserShellHandwritingDelegateInput as ShellHandwritingDelegateInput,
+    NtUserShellHandwritingUndelegateInput as ShellHandwritingUndelegateInput,
+    NtUserShellHandwritingHandleDelegatedInput as ShellHandwritingHandleDelegatedInput,
+};
+// @exports CliImmSetHotKey
+pub use delegation::{CliImmSetHotKey, is_child_window_dpi_message_enabled};
 pub use delegation::enable_child_window_dpi_message;
 pub(crate) use delegation::{
     enable_window_gdi_scaled_dpi_message, is_non_client_dpi_scaling_enabled,
@@ -22,6 +34,7 @@ pub(crate) use delegation::{
 };
 pub(crate) mod inject;
 pub(crate) mod ext;
+pub(crate) mod generic309;
 
 pub(crate) fn soft_key_blocked() -> bool {
     groups::injection_blocked()
@@ -29,7 +42,8 @@ pub(crate) fn soft_key_blocked() -> bool {
 mod layout;
 pub(crate) use layout::{active as layout_in_use, load_checked, set_thread_layout_handles};
 pub(super) mod touch;
-pub(crate) use touch::{current_pointer_frame_times, discard_pointer_frame, inject_gesture_packet};
+pub(crate) use touch::Frame as PointerFrame;
+pub(crate) use touch::{current_pointer_frame_times, discard_pointer_frame, inject_gesture_packet, is_touch_or_pen_source};
 // @exports RegisterTouchWindow UnregisterTouchWindow IsTouchWindow GetGestureConfig SetGestureConfig
 // @exports InitializeTouchInjection InjectTouchInput CreateSyntheticPointerDevice
 // @exports DestroySyntheticPointerDevice InjectSyntheticPointerInput
@@ -212,42 +226,70 @@ pub fn app_active() -> bool {
     APP_ACTIVE.load(Ordering::Acquire)
 }
 
+// WM_ACTIVATE is synchronous only for windows sharing an input queue.
+// A previous foreground thread can be waiting for the new owner to finish.
+fn notify_previous(hwnd: usize, msg: u32, wp: WPARAM, lp: LPARAM) {
+    let Some(w) = window::get(hwnd) else { return };
+    if groups::same(crate::teb::thread_id(), w.tid) {
+        message::send_message(hwnd, msg, wp, lp);
+    } else {
+        message::send_notify(hwnd, msg, wp, lp);
+    }
+}
+
 /// Make `hwnd` the active window (runs on its owner thread). Sends
 /// WM_NCACTIVATE/WM_ACTIVATE to the old window, WM_ACTIVATEAPP when the app
 /// becomes active, WM_NCACTIVATE/WM_ACTIVATE (-> DefWindowProc focus) to
 /// the new one. `from_native`: AppKit already made the window key.
 pub fn set_active_window(hwnd: usize, from_native: bool) {
+    // AppKit activation can arrive after destruction or be superseded
+    // from a synchronous WM_ACTIVATE callback.
+    let Some(target) = window::get(hwnd) else { return };
+    let Some(old) = window::with_live_window(hwnd, |w| {
+        if !std::ptr::eq(w, &*target) || w.data().destroying {
+            return None;
+        }
+        Some(ACTIVE.swap(hwnd, Ordering::AcqRel))
+    }).flatten() else { return };
+    let still_active = || active_window() == hwnd
+        && window::get(hwnd).is_some_and(|w| std::sync::Arc::ptr_eq(&w, &target) && !w.data().destroying);
     if from_native {
         foreground::user_action();
     }
-    let old = ACTIVE.load(Ordering::Acquire);
     if old == hwnd {
         if from_native && !APP_ACTIVE.swap(true, Ordering::AcqRel) {
             message::send_message(hwnd, wm::ACTIVATEAPP, 1, 0);
+            if !still_active() { return; }
             super::misc::dispatch_win_event(0x0003 /* EVENT_SYSTEM_FOREGROUND */, hwnd, 0, 0);
             super::cursor::update_state();
         }
         return;
     }
-    ACTIVE.store(hwnd, Ordering::Release);
     groups::select(hwnd, old, false);
     window::remember_active_popup(hwnd);
     log::debug!("activate {hwnd:#x} (old {old:#x}, native={from_native})");
-    if old != 0 && window::exists(old) {
-        message::send_message(old, wm::NCACTIVATE, 0, 0);
-        message::send_message(old, wm::ACTIVATE, WA_INACTIVE, hwnd as LPARAM);
+    if old != 0 {
+        notify_previous(old, wm::NCACTIVATE, 0, 0);
+        if !still_active() { return; }
+        notify_previous(old, wm::ACTIVATE, WA_INACTIVE, hwnd as LPARAM);
+        if !still_active() { return; }
     }
     if !APP_ACTIVE.swap(true, Ordering::AcqRel) {
         message::send_message(hwnd, wm::ACTIVATEAPP, 1, 0);
+        if !still_active() { return; }
     }
     message::send_message(hwnd, wm::NCACTIVATE, 1, 0);
+    if !still_active() { return; }
     message::send_message(hwnd, wm::ACTIVATE, WA_ACTIVE, old as LPARAM);
+    if !still_active() { return; }
     window::notify_shell_activation(hwnd);
+    if !still_active() { return; }
     super::misc::dispatch_win_event(0x0003 /* EVENT_SYSTEM_FOREGROUND */, hwnd, 0, 0);
+    if !still_active() { return; }
     if FOCUS.load(Ordering::Acquire) == 0 || !belongs_to(FOCUS.load(Ordering::Acquire), hwnd) {
         set_focus(hwnd);
     }
-    if !from_native {
+    if !from_native && still_active() {
         if let Some(w) = window::get(hwnd) {
             if w.data().native {
                 crate::macos::window_activate(hwnd);
@@ -315,15 +357,17 @@ pub fn set_focus(hwnd: usize) -> usize {
     }
     let old_is_native = old != 0 && window::get(old).is_some_and(|w| w.data().native_control);
     let old_root = if old != 0 { top_level_of(old) } else { 0 };
-    if old != 0 && window::exists(old) {
-        message::send_message(old, wm::KILLFOCUS, hwnd, 0);
+    if old != 0 {
+        notify_previous(old, wm::KILLFOCUS, hwnd, 0);
     }
     if FOCUS.load(Ordering::Acquire) == hwnd {
         sync_native_focus(old, old_is_native, old_root, hwnd);
         if hwnd != 0 {
             message::send_message(hwnd, wm::SETFOCUS, old, 0);
+            if focus_window() != hwnd || !window::exists(hwnd) { return old; }
             super::misc::dispatch_win_event(0x8005 /* EVENT_OBJECT_FOCUS */, hwnd, 0, 0);
         }
+        unsafe { crate::misc::win32u::tsf295::on_focus_changed(old, hwnd) };
     }
     old
 }
@@ -367,8 +411,8 @@ pub fn window_going_away(hwnd: usize) {
             crate::macos::control_unfocus(cur_focus);
         }
     }
-    if ACTIVE.load(Ordering::Acquire) == hwnd {
-        ACTIVE.store(0, Ordering::Release);
+    if ACTIVE.compare_exchange(hwnd, 0, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+        replace_hidden_foreground(hwnd);
         super::cursor::update_state();
     }
 }
@@ -398,11 +442,13 @@ pub fn window_hidden(hwnd: usize) {
             message::send_message(cap, wm::CAPTURECHANGED, 0, 0);
         }
     }
-    if ACTIVE.load(Ordering::Acquire) == hwnd {
-        ACTIVE.store(0, Ordering::Release);
+    if ACTIVE.compare_exchange(hwnd, 0, Ordering::AcqRel, Ordering::Acquire).is_ok() {
         message::send_message(hwnd, wm::NCACTIVATE, 0, 0);
         message::send_message(hwnd, wm::ACTIVATE, WA_INACTIVE, 0);
-        set_focus(0);
+        if active_window() == 0 {
+            set_focus(0);
+            replace_hidden_foreground(hwnd);
+        }
         super::cursor::update_state();
     }
 }
@@ -561,6 +607,56 @@ fn on_owner(hwnd: usize, f: impl FnOnce() + Send + 'static) -> bool {
         }
         None => false,
     }
+}
+
+// ComputeWindowToActivate (19041: 0x502b0, 22000: 0xe1d30). For a guest
+// shell, prefer the outgoing window's owner, then the registered fallback,
+// then the next eligible window in Z order. Minimize has its own path.
+fn replace_hidden_foreground(hwnd: usize) {
+    use crate::misc::win32u;
+    if active_window() != 0 || !app_active() || !win32u::has_iam_owner() {
+        return;
+    }
+    let Some(w) = window::get(hwnd) else { return };
+    let owner = {
+        let d = w.data();
+        if (d.visible && !d.destroying) || d.style & ws::CHILD != 0 || matches!(d.window_band, 2 | 16) {
+            return;
+        }
+        d.owner
+    };
+    for candidate in [owner, win32u::fallback_foreground()] {
+        if candidate != 0 && candidate != hwnd && can_activate_replacement(candidate, true) {
+            activate_replacement(candidate, true);
+            return;
+        }
+    }
+    win32u::activate_on_minimize(hwnd);
+}
+
+fn can_activate_replacement(hwnd: usize, fallback: bool) -> bool {
+    let Some(w) = window::get(hwnd) else { return false };
+    {
+        let d = w.data();
+        if d.destroying || d.message_only || !d.visible || !d.enabled
+            || (!fallback && d.minimized) || d.style & (ws::CHILD | ws::DISABLED) != 0
+            || d.exstyle & ws::EX_NOACTIVATE != 0
+        {
+            return false;
+        }
+    }
+    crate::misc::dwmapi::cloaked(&w) == 0
+        && (fallback || !crate::misc::win32u::skip_window_on_monitor(hwnd))
+}
+
+// Automatic activation runs on the chosen window's thread. Another window
+// may already have taken focus during WA_INACTIVE or before queue delivery.
+pub(crate) fn activate_replacement(hwnd: usize, fallback: bool) {
+    on_owner(hwnd, move || {
+        if can_activate_replacement(hwnd, fallback) && active_window() == 0 && app_active() {
+            set_active_window(hwnd, false);
+        }
+    });
 }
 
 pub unsafe extern "win64" fn SetActiveWindow(hwnd: HWND) -> HWND {
@@ -767,7 +863,9 @@ pub unsafe extern "win64" fn GetGUIThreadInfo(tid: u32, gti: *mut GUITHREADINFO)
     } else {
         tid
     };
-    let (caret, rc_caret, showing) = super::controls::caret_info(owner_tid).unwrap_or_default();
+    let (caret, rc_caret, showing) = super::controls::caret_info(owner_tid)
+        .or_else(|| crate::misc::win32u::con294::console_caret_for_gui_thread(tid == 0 && active == 0))
+        .unwrap_or_default();
     let move_size = window::move_size_window(owner_tid);
     gti.write_unaligned(GUITHREADINFO {
         cb_size: std::mem::size_of::<GUITHREADINFO>() as u32,
@@ -1724,6 +1822,9 @@ fn native_key_with_target(k: NativeKey, target_override: Option<usize>) {
     };
     set_async_key(key, k.down);
     on_key_tooltip_dismiss(key.vk, k.down);
+    if k.down {
+        crate::misc::win32u::ptp298::on_guest_key_activity(key.vk as u16);
+    }
     crate::misc::gameinput::on_keyboard_changed();
     let alt = async_down(VK_MENU);
     // Registered hotkeys (RegisterHotKey) intercept keydown before WM_KEYDOWN,
@@ -1733,7 +1834,8 @@ fn native_key_with_target(k: NativeKey, target_override: Option<usize>) {
     // keyboard record before consuming the legacy keydown via WM_HOTKEY.
     let target_hwnd = target_override.filter(|&h| h != 0).unwrap_or_else(|| FOCUS.load(Ordering::Acquire));
     let mut raw_delivered = false;
-    if k.down && !raw_nohotkeys_active() && !ext::keyboard_intercept_active(target_hwnd) {
+    if k.down && !raw_nohotkeys_active() && !ext::keyboard_intercept_active(target_hwnd)
+        && !crate::misc::win32u::con294::console_key_reserved(target_hwnd, key.vk, alt) {
         let mut mods = 0u32;
         if alt {
             mods |= 0x0001; // MOD_ALT
@@ -2190,15 +2292,10 @@ pub fn native_mouse(ev: NativeMouse) {
                 return;
             }
             let cap = capture_window();
-            let (target, pos) = if cap != 0 {
-                if cap == hwnd {
-                    (cap, client.or_else(|| client_of(cap, screen)))
-                } else {
-                    (cap, client_of(cap, screen))
-                }
-            } else {
-                (hwnd, client.or_else(|| (hwnd != 0).then(|| client_of(hwnd, screen)).flatten()))
-            };
+            let target = if cap != 0 { cap } else { hwnd };
+            // Native client coordinates belong to the original point only.
+            let pos = client.filter(|_| target == hwnd && sampled == screen)
+                .or_else(|| (target != 0).then(|| client_of(target, sampled)).flatten());
             if target == 0 {
                 if !ll_checked {
                     defer_mouse_ll_hook(0, wm::MOUSEMOVE, screen, 0, time);
@@ -2300,6 +2397,14 @@ pub fn native_mouse(ev: NativeMouse) {
             }
         }
         NativeMouse::Wheel { screen, delta, horizontal } => {
+            let delta = if message::in_touchpad_wheel() {
+                let Some(filtered) = crate::misc::win32u::ptp298::filter_touchpad_wheel(
+                    delta.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+                ) else { return };
+                i32::from(filtered)
+            } else {
+                delta
+            };
             if delta == 0 {
                 return;
             }
@@ -2611,7 +2716,7 @@ pub fn notify_raw_hid_device_change(inst: u32, usage_page: u16, usage: u16, arri
     }
     let Some(target) = raw_devnotify_target(reg) else { return };
     let wparam = if arrived { GIDC_ARRIVAL } else { GIDC_REMOVAL };
-    message::post_message(target, wm::INPUT_DEVICE_CHANGE, wparam, raw_hid_handle(inst) as LPARAM);
+    message::post_device_notification(target, wm::INPUT_DEVICE_CHANGE, wparam, raw_hid_handle(inst) as LPARAM);
 }
 
 fn header(ty: u32, size: u32, device: usize, wparam: usize) -> Vec<u8> {

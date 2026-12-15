@@ -350,6 +350,11 @@ pub unsafe extern "win64" fn GetProcessId(h: HANDLE) -> u32 {
         std::process::id()
     } else if let Some(c) = handles::get_as::<ChildProcessObj>(h) {
         c.pid
+    } else if let Some(result) = crate::ntdll::passive582::process_info(h) {
+        result.map(|(pid, _)| pid).unwrap_or_else(|_| {
+            set_err(err::ERROR_ACCESS_DENIED);
+            0
+        })
     } else {
         set_err(err::ERROR_INVALID_HANDLE);
         0
@@ -573,6 +578,9 @@ pub unsafe extern "win64" fn OpenProcess(access: u32, inherit: BOOL, pid: u32) -
     if let Some(child) = find_child_process(pid) {
         return open(child);
     }
+    if let Some((h, _)) = crate::ntdll::passive582::open(pid, grant, flags) {
+        return h;
+    }
     log::debug!("OpenProcess({pid}): not our process or known child");
     set_err(err::ERROR_ACCESS_DENIED);
     std::ptr::null_mut()
@@ -588,6 +596,11 @@ pub unsafe extern "win64" fn ExitProcess(code: u32) -> ! {
 }
 
 pub unsafe extern "win64" fn TerminateProcess(h: HANDLE, code: u32) -> BOOL {
+    if let Some(status) = crate::ntdll::passive582::terminate(h, code) {
+        if status == 0 { return TRUE; }
+        set_err(err::ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
     if is_self(h) {
         log::info!("TerminateProcess(self, {code}) called from {}", crate::symbolize(return_address()));
         pr::exit_process(code)
@@ -637,6 +650,13 @@ pub unsafe extern "win64" fn GetExitCodeProcess(h: HANDLE, code: *mut u32) -> BO
     if code.is_null() {
         set_err(err::ERROR_INVALID_PARAMETER);
         return FALSE;
+    }
+    if let Some(result) = crate::ntdll::passive582::process_info(h) {
+        let Ok((_, exit)) = result else { return super::guest::fail(err::ERROR_ACCESS_DENIED) };
+        return match super::guest::write(code, &exit.to_le_bytes()) {
+            Ok(()) => TRUE,
+            Err(e) => super::guest::fail(e),
+        };
     }
     if is_self(h) {
         std::ptr::write_unaligned(code, crate::kernel32::threads::STILL_ACTIVE);
@@ -4183,7 +4203,7 @@ pub unsafe extern "win64" fn OutputDebugStringW(s: LPCWSTR) {
 }
 
 pub unsafe extern "win64" fn IsDebuggerPresent() -> BOOL {
-    FALSE
+    BOOL::from(teb::field::<u8>(teb::peb(), teb::peb_off::BEING_DEBUGGED) != 0)
 }
 pub unsafe extern "win64" fn CheckRemoteDebuggerPresent(_h: HANDLE, out: *mut BOOL) -> BOOL {
     *out = FALSE;
@@ -5238,14 +5258,30 @@ const SHUTDOWN_NORETRY: u32 = 0x0000_0001;
 static SHUTDOWN_PARAMS: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0x0280);
 
-pub unsafe extern "win64" fn SetProcessShutdownParameters(level: u32, flags: u32) -> BOOL {
-    if level > 0x04FF || (flags & !SHUTDOWN_NORETRY) != 0 {
-        set_err(err::ERROR_INVALID_PARAMETER);
-        return FALSE;
+// BaseSrvSetProcessShutdownParam, AMD64 26100.268 RVA 6770. Only the
+// flag word is checked. The documented level ranges are conventions.
+pub(crate) fn shutdown_parameters(level: u32, flags: u32) -> Result<u64, NTSTATUS> {
+    if flags & !SHUTDOWN_NORETRY != 0 {
+        return Err(0xc000_02ebu32 as NTSTATUS); // STATUS_SYSTEM_SHUTDOWN
     }
-    let packed = ((flags as u64) << 32) | (level as u64);
+    Ok((u64::from(flags) << 32) | u64::from(level))
+}
+
+pub(crate) fn store_shutdown_parameters(packed: u64) {
     SHUTDOWN_PARAMS.store(packed, Ordering::Relaxed);
-    TRUE
+}
+
+pub unsafe extern "win64" fn SetProcessShutdownParameters(level: u32, flags: u32) -> BOOL {
+    match shutdown_parameters(level, flags) {
+        Ok(packed) => {
+            store_shutdown_parameters(packed);
+            TRUE
+        }
+        Err(status) => {
+            set_err(crate::ntdll::ntstatus_to_win32(status as u32));
+            FALSE
+        }
+    }
 }
 
 pub unsafe extern "win64" fn GetProcessShutdownParameters(
@@ -7637,13 +7673,13 @@ pub(crate) mod tests {
             let mut orig_lvl = 0u32;
             let mut orig_flg = 0u32;
             assert_eq!(GetProcessShutdownParameters(&mut orig_lvl, &mut orig_flg), TRUE);
-            assert!(orig_lvl <= 0x04FF);
-
-            // Invalid level (> 0x4FF) or unknown flags rejected.
-            assert_eq!(SetProcessShutdownParameters(0x0500, 0), FALSE);
-            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+            assert_eq!(SetProcessShutdownParameters(u32::MAX, 0), TRUE);
             assert_eq!(SetProcessShutdownParameters(0x0100, 0x0002), FALSE);
-            assert_eq!(crate::teb::last_error(), err::ERROR_INVALID_PARAMETER);
+            assert_eq!(crate::teb::last_error(), 641);
+            let mut current = 0;
+            let mut flags = 1;
+            assert_eq!(GetProcessShutdownParameters(&mut current, &mut flags), TRUE);
+            assert_eq!((current, flags), (u32::MAX, 0));
             assert_eq!(GetProcessShutdownParameters(std::ptr::null_mut(), &mut orig_flg), FALSE);
 
             // Valid update + unaligned readback.

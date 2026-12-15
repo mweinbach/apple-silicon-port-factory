@@ -202,6 +202,7 @@ struct Namespace {
     objects: Vec<Weak<Object>>,
     process_station: usize,
     default_desktop: usize,
+    default_desktop_id: u64,
     threads: HashMap<u32, usize>,
     pinned: HashMap<usize, Arc<OpenObject>>,
 }
@@ -225,10 +226,16 @@ impl Namespace {
         let objects = vec![Arc::downgrade(&station), Arc::downgrade(&desktop)];
         let (process_station, station) = initial(station, STATION_ALL);
         let (default_desktop, desktop) = initial(desktop, DESKTOP_ALL);
+        // xxxCreateDesktopEx2 (19041, 115fd2..116031): opaque high word
+        // and desktop creation serial. Default is the first and only input
+        // desktop. Use a keyed guest identity, never a host pointer.
+        use std::hash::BuildHasher;
+        let cookie = std::collections::hash_map::RandomState::new().hash_one(default_desktop);
         Self {
             objects,
             process_station,
             default_desktop,
+            default_desktop_id: (cookie << 32) | 1,
             threads: HashMap::new(),
             pinned: HashMap::from([(process_station, station), (default_desktop, desktop)]),
         }
@@ -432,6 +439,20 @@ pub(crate) fn open(
 
 pub(crate) fn on_interactive_station() -> bool {
     namespace().station(0).is_ok_and(|s| s.object.interactive)
+}
+
+/// Only the interactive desktop has a composited root and a shell.
+pub(crate) fn input_desktop_id() -> Option<u64> {
+    let tid = crate::teb::thread_id();
+    let ns = namespace();
+    let current = ns.threads.get(&tid).copied().unwrap_or(ns.default_desktop);
+    (ns.pinned.get(&current)?.object.interactive
+        && ns.pinned.get(&ns.process_station)?.object.interactive)
+        .then_some(ns.default_desktop_id)
+}
+
+pub(crate) fn on_input_desktop() -> bool {
+    input_desktop_id().is_some()
 }
 
 pub(crate) fn names(station: usize) -> Result<Vec<String>, u32> {
@@ -758,6 +779,18 @@ pub(crate) fn same_desktop(a: u32, b: u32) -> bool {
     let current = crate::teb::thread_id();
     let known_a = a == current || known_thread(a);
     let known_b = b == current || known_thread(b);
+    compare_desktops(a, known_a, b, known_b)
+}
+
+/// Caller holds the window table and has already established that the
+/// recipient owns a live window. Avoid recursively reading the table when
+/// the thread and message queue have already detached.
+pub(in crate::user32) fn on_callers_desktop(owner: u32) -> bool {
+    let current = crate::teb::thread_id();
+    current != 0 && owner != 0 && compare_desktops(current, true, owner, true)
+}
+
+fn compare_desktops(a: u32, known_a: bool, b: u32, known_b: bool) -> bool {
     let ns = namespace();
     let object = |tid, known: bool| {
         let h = ns
