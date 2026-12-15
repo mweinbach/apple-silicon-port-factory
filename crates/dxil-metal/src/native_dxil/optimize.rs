@@ -362,6 +362,8 @@ pub struct Passes {
     pub share_zero_lod: bool,
     /// Specialize linear clamp on a tagged shared zero-level plane.
     pub packed_zero_lod: bool,
+    /// Specialize adjacent fixed point and linear runs after live checks.
+    pub paired_zero: bool,
     /// Permit hardware spatial rounding on tagged linear clamp planes at mip zero.
     pub hardware_zero_lod: bool,
     /// Permit hardware spatial rounding on tagged linear clamp volumes at mip zero.
@@ -559,6 +561,7 @@ impl Passes {
         sample_runs: false,
         share_zero_lod: false,
         packed_zero_lod: false,
+        paired_zero: false,
         hardware_zero_lod: false,
         hardware_volume_zero: false,
         level_calls: false,
@@ -744,6 +747,7 @@ impl Default for Passes {
             sample_runs: cfg!(feature = "experimental-sample-runs"),
             share_zero_lod: cfg!(feature = "experimental-shared-zero-lod"),
             packed_zero_lod: cfg!(feature = "experimental-packed-zero-lod"),
+            paired_zero: cfg!(feature = "experimental-paired-zero"),
             hardware_zero_lod: cfg!(feature = "experimental-hardware-zero-lod"),
             hardware_volume_zero: cfg!(feature = "experimental-hardware-volume-zero"),
             level_calls: cfg!(feature = "experimental-compute-level-calls"),

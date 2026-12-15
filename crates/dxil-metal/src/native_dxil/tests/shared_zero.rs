@@ -1,6 +1,64 @@
 use super::*;
 pub(super) const CODE: &[u8] = include_bytes!("../fixtures/shared_zero.dxil");
 
+pub(super) const PAIRED: &[u8] = include_bytes!("../fixtures/paired_zero.dxil");
+pub(super) fn paired_layout() -> std::sync::Arc<RootSignature> {
+    root(vec![
+        Param::DescriptorTable(vec![range(Class::Srv, 0, 2, 0), range(Class::Uav, 0, 1, 2)]),
+        Param::DescriptorTable(vec![range(Class::Sampler, 0, 2, 0)]),
+    ])
+}
+
+#[test]
+fn paired_zero_requires_both_permissions() {
+    let rs = paired_layout();
+    for (share_zero_lod, hardware_zero_lod, veto) in [
+        (false, true, false),
+        (true, false, false),
+        (true, true, true),
+        (true, true, false),
+    ] {
+        let opts = CompileOptions {
+            compatibility_flags: if veto {
+                crate::compat::DISABLE_NAN_INF_OPTIMIZATION
+            } else {
+                0
+            },
+            ..Default::default()
+        };
+        let req = CompileRequest::new(PAIRED, Some(&rs), &opts);
+        let tr = |paired_zero| {
+            translate_with_passes(
+                &req,
+                Passes {
+                    paired_zero,
+                    share_zero_lod,
+                    hardware_zero_lod,
+                    ..Passes::NONE
+                },
+            )
+            .unwrap()
+        };
+        let before = tr(false);
+        let mut after = tr(true);
+        if !share_zero_lod || !hardware_zero_lod || veto {
+            assert_eq!(after, before);
+            continue;
+        }
+        let count = after.optimizations.len();
+        after.optimizations.retain(|o| o.pass != "paired_zero");
+        assert_eq!(count - after.optimizations.len(), 1);
+        assert_eq!(after.msl.matches("if (pf_pair)").count(), 1);
+        assert_eq!(
+            after.msl.matches("= t.tex.read(pf_snapped_point(").count(),
+            4
+        );
+        assert_eq!(after.msl.matches("if (!is_null_texture(t.tex))").count(), 8);
+        after.msl.clone_from(&before.msl);
+        assert_eq!(after, before);
+    }
+}
+
 #[test]
 fn hardware_zero_requires_permission_to_refactor() {
     let root = sample_run::layout();

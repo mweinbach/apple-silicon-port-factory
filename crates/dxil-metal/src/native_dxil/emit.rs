@@ -16,6 +16,7 @@ mod fixed_level;
 mod flow;
 mod gradients;
 mod null_regions;
+mod paired_zero;
 mod record_reads;
 mod sample_join;
 mod sample_run;
@@ -29,6 +30,7 @@ pub(super) use entry_words::EntryWords;
 pub(super) use fixed_level::Level as FixedLevel;
 pub(super) use flow::{FragmentTail, QuadReadLoops};
 pub(super) use null_regions::NullRegions;
+pub(super) use paired_zero::PairedZero;
 pub(super) use record_reads::RecordReads;
 pub(super) use sample_join::SampleJoins;
 pub(super) use sample_run::SampleRuns;
@@ -712,7 +714,13 @@ pub(super) fn body_with(
                 writeln!(text, "if (v{flag} {test} 0u) {{ // guarded shared store").unwrap();
             }
             let finish = plan.loop_values.open(&mut text, n, index);
+            if matches!(i.op, Op::Dx { opcode: 62, .. }) {
+                plan.paired_zero.open(&mut text, ir, plan, &b.code[index..])?;
+            }
             instruction(&mut text, ir, plan, i).map_err(|e| e.at(i.loc))?;
+            if matches!(i.op, Op::Dx { opcode: 62, .. }) {
+                plan.paired_zero.close(&mut text, i.result);
+            }
             if let Some(id) = finish {
                 writeln!(text, "  pf_ready{id} = true;\n}}").unwrap();
             }

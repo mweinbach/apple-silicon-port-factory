@@ -242,6 +242,14 @@ caller still performs its own sample under its original guard.
   The mip is provably zero, but hardware can round a channel differently
   from the integer filter. `hardware_zero_endpoint` checks those samples
   against direct Metal reads and the fallback against the CPU model.
+* `experimental-paired-zero` shares checks across straight-line runs with
+  at least four calls each to two fixed texture and sampler pairs. It needs
+  `experimental-hardware-zero-lod` permission. A live point-clamp first
+  pair uses an integer texel read after snapping to the 1/256 grid. A live
+  linear-clamp second pair uses hardware sampling. Both need tagged views,
+  ordinary mip limits, zero floor, bias and minimum. Any miss, including a
+  swap of filter roles, executes the original sequence. Neither path moves
+  a sample across dependent arithmetic.
 * `experimental-hardware-volume-zero` independently allows that rounding
   for explicit +0 compute samples on tagged 3D textures. All three axes
   must clamp. Volume runs and shared level helpers keep their own filters.

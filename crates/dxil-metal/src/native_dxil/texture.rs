@@ -29,7 +29,7 @@ mod lod;
 pub(super) use explicit::check_sampling;
 pub(super) use gather::declarations as gather_declarations;
 pub(super) use lod::{
-    shared_filters, shared_gradients, shared_levels, shared_zero_lod, LevelCalls,
+    paired_guard, paired_sample, shared_filters, shared_gradients, shared_levels, shared_zero_lod, LevelCalls,
 };
 
 /// Coordinate arity, offset arity and the array axis are independent. For

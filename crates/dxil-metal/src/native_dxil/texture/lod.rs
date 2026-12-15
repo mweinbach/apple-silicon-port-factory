@@ -4,6 +4,61 @@
 use super::*;
 
 mod level_calls;
+
+pub(in crate::native_dxil) fn paired_guard(s: &mut String, view: &str, state: &str, point: bool) {
+    let filter = if point {
+        "(smp.spatial & 255ul) == 0ul && t.tex.get_width() <= 16384u && t.tex.get_height() <= 16384u"
+    } else {
+        "(smp.spatial & 255ul) == 1ul"
+    };
+    writeln!(
+        s,
+        "  {{
+    constant auto& t = {view};
+    if (is_null_texture(t.tex)) pf_pair = false;
+    else {{
+      constant auto& smp = {state};
+      pf_pair = pf_pair && uint(t.meta >> 32) != 0u && uint(t.meta) == 0u &&
+                {ZERO_BIAS_AND_MIN} && {ORDINARY_MIP} && {filter};
+    }}
+  }}"
+    )
+    .unwrap();
+}
+
+pub(in crate::native_dxil) fn paired_sample(
+    s: &mut String,
+    ir: &Shader,
+    plan: &Plan,
+    i: &Inst,
+    point: bool,
+) -> Result<()> {
+    let id = i.result.unwrap();
+    let r = &plan.access[plan.handles[&i.args[0]]];
+    let uv = shape(r.kind)?.sample_spatial(ir, &i.args[2..6])?;
+    let suffix = plan
+        .sample_components
+        .get(&id)
+        .copied()
+        .unwrap_or_default()
+        .suffix();
+    if point {
+        writeln!(
+            s,
+            "      uint2 size(t.tex.get_width(), t.tex.get_height());
+      v{id} = t.tex.read(pf_snapped_point({uv}, size), 0u){suffix};"
+        )
+        .unwrap();
+    } else {
+        writeln!(
+            s,
+            "      v{id} = t.tex.sample(smp.state, {uv}, level(0.0f)){suffix};"
+        )
+        .unwrap();
+    }
+    Ok(())
+}
+
 pub(in crate::native_dxil) use level_calls::LevelCalls;
 
 impl Shape {
@@ -560,6 +615,9 @@ pub(in crate::native_dxil) fn shared_zero_lod(
 ) -> Result<()> {
     if plan.shared_zero_lod.is_empty() {
         return Ok(());
+    }
+    if plan.paired_zero.active() {
+        s.push_str(include_str!("snapped_point.metal"));
     }
     let mut emitted = [false; 2];
     for i in ir.blocks.iter().flat_map(|b| &b.code) {

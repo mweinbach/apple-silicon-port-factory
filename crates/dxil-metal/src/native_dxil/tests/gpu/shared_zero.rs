@@ -357,6 +357,169 @@ fn packed_zero_endpoint() {
 
 #[test]
 #[ignore = "requires a physical Metal 4 device"]
+fn snapped_zero_boundaries() {
+    let g = Gpu::new();
+    let helper = include_str!("../../texture/snapped_point.metal");
+    let probe = r#"
+struct Probe { device const uint4 *in; device uint2 *out; };
+kernel void probe(constant Probe& root [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    uint4 q = root.in[i];
+    root.out[i] = pf_snapped_point(as_type<float2>(q.xy), q.zw);
+}"#;
+    let k = g.probe(format!(
+        "#include <metal_stdlib>\nusing namespace metal;\n{helper}\n{probe}"
+    ));
+    let mut control = 0;
+    for index in 0..10 {
+        let cases: Vec<_> = (1..=16384u32)
+            .map(|n| {
+                let across = 16385 - n;
+                let pos = |width| {
+                    let t = ((f64::from(width / 2) - 1. / 512.) / f64::from(width)) as f32;
+                    [
+                        t.next_down(),
+                        t,
+                        t.next_up(),
+                        0.,
+                        -0.,
+                        1.,
+                        f32::INFINITY,
+                        f32::NEG_INFINITY,
+                        f32::NAN,
+                        f32::from_bits(1),
+                    ][index]
+                        .to_bits()
+                };
+                [pos(n), pos(across), n, across]
+            })
+            .collect();
+        let input = g.buffer(&bytes(cases.as_flattened()));
+        let out = g.buffer(&vec![0xcd; (cases.len() + 1) * 8]);
+        let root: Vec<_> = [input.gpuAddress(), out.gpuAddress()]
+            .into_iter()
+            .flat_map(u64::to_le_bytes)
+            .collect();
+        g.dispatch(&k, &root, &[&input, &out], &[], [512, 1, 1]);
+        let got = read(&out);
+        assert_eq!(&got[cases.len() * 2..], &[0xcdcd_cdcd; 2]);
+        for (i, q) in cases.iter().enumerate() {
+            for axis in 0..2 {
+                let size = q[axis + 2];
+                let x = f64::from(f32::from_bits(q[axis])) * f64::from(size);
+                let want = (((x * 256.).round_ties_even() as u32) >> 8).min(size - 1);
+                control += usize::from(want != (x as u32).min(size - 1));
+                assert_eq!(got[2 * i + axis], want, "{q:?} axis {axis}");
+            }
+        }
+    }
+    assert!(control > 0);
+}
+
+#[test]
+#[ignore = "requires a physical Metal 4 device"]
+fn paired_zero_endpoint() {
+    use crate::native_dxil::tests::shared_zero::{paired_layout, PAIRED};
+    let g = Gpu::new();
+    let rs = paired_layout();
+    let opts = CompileOptions::default();
+    let req = CompileRequest::new(PAIRED, Some(&rs), &opts);
+    let kernels = [false, true].map(|paired_zero| {
+        let tr = translate_with_passes(
+            &req,
+            Passes {
+                paired_zero,
+                share_zero_lod: true,
+                hardware_zero_lod: true,
+                ..Passes::NONE
+            },
+        )
+        .unwrap();
+        assert_eq!(tr.msl.contains("if (pf_pair)"), paired_zero);
+        g.native(&tr)
+    });
+    let images = [texture(&g, 0, true), texture(&g, 2, false)];
+    let samplers = [false, true].map(|linear| {
+        let d = MTLSamplerDescriptor::new();
+        d.setSupportArgumentBuffers(true);
+        d.setSAddressMode(MTLSamplerAddressMode::ClampToEdge);
+        d.setTAddressMode(MTLSamplerAddressMode::ClampToEdge);
+        if linear {
+            d.setMinFilter(MTLSamplerMinMagFilter::Linear);
+            d.setMagFilter(MTLSamplerMinMagFilter::Linear);
+        }
+        d.setMipFilter(MTLSamplerMipFilter::Linear);
+        g.device.newSamplerStateWithDescriptor(&d).unwrap()
+    });
+    const SIZE: usize = 8 * 32 * 16;
+    let mut control = Vec::new();
+    // Rebind one PSO. Each miss must fall back before any sample in the run.
+    for case in [0, 1, 2, 3, 4, 5, 6, 7, 0] {
+        let states = [0, 1].map(|j| {
+            let linear = match case {
+                1 => 1 - j,
+                2 => 0,
+                3 => 1,
+                _ => j,
+            };
+            let bias = if case == 4 && j == 1 { 1. } else { 0. };
+            let mut state = Slot::sampler(rid(samplers[linear].gpuResourceID()), bias);
+            let (spatial, limits) = sampler::native_words(
+                if linear == 1 { 0x15 } else { 1 },
+                1,
+                0.,
+                f32::MAX,
+                [3; 3],
+                false,
+            );
+            state.texture_view_id = spatial;
+            state.metadata |= u64::from(limits) << 32;
+            state
+        });
+        let samplers = g.table(&states);
+        let results = kernels.each_ref().map(|k| {
+            let report = g.buffer(&[0xcd; SIZE + 16]);
+            let mut slots = [Slot::NULL; 3];
+            for j in 0..2 {
+                if case == 5 + j {
+                    continue;
+                }
+                let floor = if case == 7 && j == 0 { 1. } else { 0. };
+                slots[j] = Slot::texture(
+                    rid(images[j].gpuResourceID()),
+                    floor,
+                    packed_filter::mapped_image(8, 15) as u32,
+                );
+            }
+            slots[2] = Slot::buffer(report.gpuAddress(), SIZE as u64);
+            let views = g.table(&slots);
+            let layout = rs.layout();
+            let mut root = layout.new_argument_buffer();
+            root.set_descriptor_table(layout, 0, views.gpuAddress());
+            root.set_descriptor_table(layout, 1, samplers.gpuAddress());
+            g.dispatch(
+                k,
+                &root.bytes,
+                &[&report, &views, &samplers],
+                &[&images[0], &images[1]],
+                [1, 1, 1],
+            );
+            let words = read(&report);
+            assert_eq!(&words[SIZE / 4..], &[0xcdcd_cdcd; 4]);
+            assert!(!words[..SIZE / 4].contains(&0xcdcd_cdcd));
+            words
+        });
+        assert_eq!(results[0], results[1], "case {case}");
+        if control.is_empty() {
+            control = results[0].clone();
+            // The even tie rounds X to texel one; Y stays at zero.
+            assert_eq!(control[0], (1.0f32 + 1. / 32.).to_bits());
+        }
+        assert_eq!(control == results[1], case == 0);
+    }
+}
+
+#[test]
+#[ignore = "requires a physical Metal 4 device"]
 fn hardware_zero_endpoint() {
     let g = Gpu::new();
     let opts = CompileOptions::default();

@@ -294,6 +294,19 @@ def zero_level():
     hardware = z.And(packed, z.Extract(31, 0, view) == 0, (sampler & mask) == 0,
                      z.Or(tag == 0xA1, tag == 0xA3), (spatial & 255) == 1)
     check("hardware plane escapes the mip-zero proof", z.And(hardware, z.Not(fast)), z.unsat)
+    point = z.And(packed, z.Extract(31, 0, view) == 0, (sampler & mask) == 0,
+                  z.Or(tag == 0xA1, tag == 0xA3), (spatial & 255) == 0)
+    check("snapped point changes address, filter or mip",
+          z.And(point, z.Or(x != 3, y != 3, z.Extract(1, 0, spatial) != 0,
+                            z.fpToIEEEBV(ordinary_lod) != 0)), z.unsat)
+    # Bias by an even 2^23 in the unit-spacing binade. Negative inputs
+    # already clamp to texel 0; a snapped +1 must clamp to the last texel.
+    n, steps = z.Ints("extent steps")
+    clamp = lambda i: z.If(i < 0, 0, z.If(i >= n, n - 1, i))
+    check("snapped point clamp or bias exceeds the exact range",
+          z.And(n >= 1, n <= 16384, steps >= 0,
+                z.Or((1 << 23) + 256 * n >= (1 << 24), clamp(-steps / 256) != 0,
+                     z.And(steps >= 256 * n, clamp(steps / 256) != n - 1))), z.unsat)
     depth_mode = z.Extract(10, 8, spatial) ^ 3
     volume = z.And(packed, z.Extract(31, 0, view) == 0, (sampler & mask) == 0,
                    z.Or(tag == 0xA1, tag == 0xA3), (spatial & 2047) == 1)
