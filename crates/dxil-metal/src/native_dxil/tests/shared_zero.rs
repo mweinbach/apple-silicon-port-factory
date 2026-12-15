@@ -1,5 +1,70 @@
 use super::*;
 pub(super) const CODE: &[u8] = include_bytes!("../fixtures/shared_zero.dxil");
+pub(super) const ARRAY: &[u8] = include_bytes!("../fixtures/array_zero.dxil");
+
+#[test]
+fn array_zero_runs_preserve_layers_offsets_and_fallback() {
+    let root = sample_run::layout();
+    let opts = CompileOptions::default();
+    let req = CompileRequest::new(ARRAY, Some(&root), &opts);
+    let tr = |array_zero_runs| {
+        translate_with_passes(
+            &req,
+            Passes {
+                array_zero_runs,
+                ..Passes::NONE
+            },
+        )
+        .unwrap()
+    };
+    let before = tr(false);
+    let mut after = tr(true);
+    let (prefix, rest) = after.msl.split_once("pf_array_fast = true;").unwrap();
+    let (fast, slow) = rest.split_once("if (!pf_array_fast)").unwrap();
+    assert!(prefix.contains("!is_null_texture(t.tex) && t.meta == 0ul"));
+    assert_eq!(fast.matches("t.tex.sample(").count(), 4);
+    assert_eq!(fast.matches("t.tex.get_array_size()").count(), 4);
+    assert!(fast.contains("level(0.0f), int2(-1, 1)"));
+    assert!(fast.contains("level(0.0f), int2(1, 0)"));
+    assert_eq!(slow.matches(" dx.op 62").count(), 5);
+    assert!(slow.contains("level(as_type<float>(0x3f800000u) + pf_bias)"));
+    after.optimizations.retain(|c| c.pass != "array_zero_runs");
+    after.msl.clone_from(&before.msl);
+    assert_eq!(after, before);
+}
+
+#[test]
+fn array_zero_runs_stop_at_stores_and_nonzero_levels() {
+    let root = sample_run::layout();
+    let mut ir = imported(ARRAY);
+    let mut plan = verify::prepare(&mut ir, Some(&root)).unwrap();
+    link_access(&mut ir, Some(&root), &mut plan, Some(Passes::NONE)).unwrap();
+    compute_guards(&ir, &mut plan);
+    let mut changes = Vec::new();
+    emit::ArrayLevels::derive(&ir, &plan, &mut changes);
+    assert_eq!(changes.len(), 1);
+    changes.clear();
+    let code = &mut ir.blocks[0].code;
+    let samples: Vec<_> = code
+        .iter()
+        .enumerate()
+        .filter_map(|(j, i)| matches!(i.op, ir::Op::Dx { opcode: 62, .. }).then_some(j))
+        .collect();
+    let zero = code[samples[2]].args[9];
+    code[samples[2]].args[9] = code[samples[4]].args[9];
+    emit::ArrayLevels::derive(&ir, &plan, &mut changes);
+    assert!(changes.is_empty());
+    let code = &mut ir.blocks[0].code;
+    code[samples[2]].args[9] = zero;
+    let store = code
+        .iter()
+        .position(|i| matches!(i.op, ir::Op::Dx { opcode: 140, .. }))
+        .unwrap();
+    let effect = code.remove(store);
+    code.insert(samples[2], effect);
+    emit::ArrayLevels::derive(&ir, &plan, &mut changes);
+    assert!(changes.is_empty());
+}
 
 pub(super) const PAIRED: &[u8] = include_bytes!("../fixtures/paired_zero.dxil");
 pub(super) fn paired_layout() -> std::sync::Arc<RootSignature> {

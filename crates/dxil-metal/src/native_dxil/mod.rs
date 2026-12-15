@@ -602,6 +602,9 @@ fn plan_emission(
         if passes.paired_zero && passes.hardware_zero_lod && !passes.loop_values && !passes.sample_join {
             plan.paired_zero = emit::PairedZero::derive(ir, plan, optimizations);
         }
+        if passes.array_zero_runs && !passes.loop_values && !passes.sample_join {
+            plan.array_levels = emit::ArrayLevels::derive(ir, plan, optimizations);
+        }
         if passes.ordered_levels || passes.cube_width {
             texture::LevelCalls::plan_ordinary(ir, plan, passes, optimizations);
         }

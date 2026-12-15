@@ -8,6 +8,7 @@ use super::{
 };
 use std::fmt::Write;
 
+mod array_levels;
 mod checked_cbv;
 mod constant_rows;
 mod constant_srv;
@@ -23,6 +24,7 @@ mod sample_run;
 mod structured_words;
 mod unit_cube;
 mod word_span;
+pub(super) use array_levels::ArrayLevels;
 pub(super) use checked_cbv::CheckedCbv;
 pub(super) use constant_rows::ConstantRows;
 pub(super) use constant_srv::ConstantSrvs;
@@ -715,11 +717,13 @@ pub(super) fn body_with(
             }
             let finish = plan.loop_values.open(&mut text, n, index);
             if matches!(i.op, Op::Dx { opcode: 62, .. }) {
+                plan.array_levels.open(&mut text, ir, plan, &b.code[index..])?;
                 plan.paired_zero.open(&mut text, ir, plan, &b.code[index..])?;
             }
             instruction(&mut text, ir, plan, i).map_err(|e| e.at(i.loc))?;
             if matches!(i.op, Op::Dx { opcode: 62, .. }) {
                 plan.paired_zero.close(&mut text, i.result);
+                plan.array_levels.close(&mut text, i.result);
             }
             if let Some(id) = finish {
                 writeln!(text, "  pf_ready{id} = true;\n}}").unwrap();

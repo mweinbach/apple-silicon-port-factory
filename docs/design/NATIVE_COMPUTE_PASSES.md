@@ -242,6 +242,12 @@ caller still performs its own sample under its original guard.
   The mip is provably zero, but hardware can round a channel differently
   from the integer filter. `hardware_zero_endpoint` checks those samples
   against direct Metal reads and the fallback against the CPU model.
+* `experimental-array-zero-runs` shares a live descriptor check across
+  four to eight explicit +0 compute samples on one fixed 2D array and
+  sampler pair. The direct path needs a non-null, untagged view with no
+  floor and a zero sampler bias and minimum. It computes each array layer
+  and offset at the original sample site. A later coordinate can depend on
+  an earlier result. Other bindings use the original per-sample checks.
 * `experimental-paired-zero` shares checks across straight-line runs with
   at least four calls each to two fixed texture and sampler pairs. It needs
   `experimental-hardware-zero-lod` permission. A live point-clamp first

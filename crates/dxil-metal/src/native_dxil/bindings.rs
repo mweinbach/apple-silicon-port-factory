@@ -609,6 +609,7 @@ pub(super) struct Plan {
     pub paired_zero: super::emit::PairedZero,
     /// Explicit +0 samples allowed to use the device's interpolation precision.
     pub hardware_zero_lod: std::collections::BTreeSet<super::ir::Id>,
+    pub array_levels: super::emit::ArrayLevels,
     pub level_calls: super::texture::LevelCalls,
     pub sample_components: BTreeMap<super::ir::Id, super::texture::GradientColor>,
     /// Use paired 32-bit words on an authenticated unsigned view.
@@ -763,6 +764,7 @@ impl Plan {
             packed_zero_lod: false,
             paired_zero: Default::default(),
             hardware_zero_lod: Default::default(),
+            array_levels: Default::default(),
             level_calls: Default::default(),
             sample_components: Default::default(),
             rgb_words: false,

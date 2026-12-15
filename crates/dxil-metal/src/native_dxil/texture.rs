@@ -106,7 +106,7 @@ impl Shape {
         }
     }
 
-    fn sample_offset(self, offsets: &[i32]) -> String {
+    pub(super) fn sample_offset(self, offsets: &[i32]) -> String {
         let values = offsets
             .iter()
             .map(i32::to_string)

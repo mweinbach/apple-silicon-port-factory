@@ -6,6 +6,150 @@ use super::*;
 const BYTES: usize = 32 * 6 * 16;
 const PACKED: MTLPixelFormat = MTLPixelFormat::RG11B10Float;
 
+#[test]
+#[ignore = "requires a physical Metal 4 device"]
+fn array_zero_endpoint() {
+    let g = Gpu::new();
+    let rs = layout();
+    let opts = CompileOptions::default();
+    let req = CompileRequest::new(super::super::shared_zero::ARRAY, Some(&rs), &opts);
+    let tr = translate_with_passes(
+        &req,
+        Passes {
+            array_zero_runs: true,
+            ..Passes::NONE
+        },
+    )
+    .unwrap();
+    assert!(tr.msl.contains("pf_array_fast = true;"));
+    let k = g.native(&tr);
+    let d = MTLTextureDescriptor::new();
+    d.setTextureType(MTLTextureType::Type2DArray);
+    d.setPixelFormat(MTLPixelFormat::RGBA32Float);
+    d.setStorageMode(MTLStorageMode::Shared);
+    d.setUsage(MTLTextureUsage::ShaderRead);
+    unsafe {
+        d.setWidth(2);
+        d.setHeight(2);
+        d.setArrayLength(4);
+        d.setMipmapLevelCount(2);
+    }
+    let t = g.device.newTextureWithDescriptor(&d).unwrap();
+    d.setPixelFormat(PACKED);
+    let packed = g.device.newTextureWithDescriptor(&d).unwrap();
+    for z in 0..4 {
+        for level in 0..2 {
+            let width = 2 >> level;
+            for (image, stride) in [(&t, 16), (&packed, 4)] {
+                let mut pixels = Vec::new();
+                for j in 0..width * width {
+                    if stride == 16 {
+                        pixels
+                            .extend([j as f32 / 8., z as f32, level as f32, 1.].map(f32::to_bits));
+                    } else {
+                        // Unsigned e5m6, e5m6, e5m5 for the same dyadic values.
+                        let r = [0, 12 << 6, 13 << 6, (13 << 6) + 32][j];
+                        let g = [0, 15 << 6, 16 << 6, (16 << 6) + 32][z];
+                        let b = [0, 15 << 5][level];
+                        pixels.push(r | g << 11 | b << 22);
+                    }
+                }
+                // One complete slice with a unique layer and mip in G and B.
+                unsafe {
+                    image.replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(
+                        region(width, width),
+                        level,
+                        z,
+                        NonNull::new(pixels.as_mut_ptr().cast()).unwrap(),
+                        width * stride,
+                        pixels.len() * 4,
+                    );
+                }
+            }
+        }
+    }
+    for (bias, min, missing, tagged) in [
+        (0., 0., false, false),
+        (1., 0., false, false),
+        (0., 1., false, false),
+        (0., 0., true, false),
+        (0., 0., false, true),
+        (1., 0., false, true),
+    ] {
+        let d = MTLSamplerDescriptor::new();
+        d.setSupportArgumentBuffers(true);
+        d.setSAddressMode(MTLSamplerAddressMode::ClampToEdge);
+        d.setTAddressMode(MTLSamplerAddressMode::ClampToEdge);
+        d.setMipFilter(MTLSamplerMipFilter::Nearest);
+        d.setLodMinClamp(min);
+        let sampler = g.device.newSamplerStateWithDescriptor(&d).unwrap();
+        let mut state = Slot::sampler(rid(sampler.gpuResourceID()), bias);
+        state.metadata |= u64::from(sampler::limits(0, 1, min, f32::MAX).unwrap()) << 32;
+        let samplers = g.table(&[state]);
+        const SIZE: usize = 32 * 5 * 16;
+        let out = g.buffer(&[0xcd; SIZE + 16]);
+        let mut slots = [Slot::NULL; 7];
+        let (image, tag) = if tagged {
+            (&packed, packed_filter::mapped_image(8, 15) as u32)
+        } else {
+            (&t, 0)
+        };
+        if !missing {
+            slots[2] = Slot::texture(rid(image.gpuResourceID()), 0., tag);
+        }
+        slots[6] = Slot::buffer(out.gpuAddress(), SIZE as u64);
+        let heap = g.table(&slots);
+        let layout = rs.layout();
+        let mut root = layout.new_argument_buffer();
+        root.set_descriptor_table(layout, 0, heap.gpuAddress());
+        root.set_descriptor_table(layout, 1, samplers.gpuAddress());
+        g.dispatch(
+            &k,
+            &root.bytes,
+            &[&out, &heap, &samplers],
+            &[image],
+            [1, 1, 1],
+        );
+        let words = read(&out);
+        assert_eq!(&words[SIZE / 4..], &[0xcdcd_cdcd; 4]);
+        for lane in 0..32 {
+            let u = (lane & 7) as f32 * 0.25 - 0.375;
+            let v = (lane >> 3) as f32 * 0.25 - 0.125;
+            let z = (lane & 7) as f32 - 1.5;
+            let color = |x: f32, y: f32, slice: f32, level: f32| {
+                if missing {
+                    return [0.; 4];
+                }
+                // Address the stored texel. In particular, -0.5 selects layer 0,
+                // whose green channel was initialized from an unsigned index.
+                let layer = slice.round_ties_even().clamp(0., 3.) as usize;
+                let mip = (level + bias).clamp(min, 1.) as usize;
+                let width = 2usize >> mip;
+                let axis =
+                    |p: f32| (p * width as f32).floor().clamp(0., (width - 1) as f32) as usize;
+                let index = axis(x) + width * axis(y);
+                [index as f32 / 8., layer as f32, mip as f32, 1.]
+            };
+            let a = color(u, v, z, 0.);
+            let expected = [
+                a,
+                color(v - 0.5, u + 0.5, z, 0.),
+                color(u + 0.5, v, z + 1., 0.),
+                color(u + a[0], v, z, 0.),
+                color(u, v, z, 1.),
+            ];
+            for (j, pixel) in expected.iter().enumerate() {
+                let start = 4 * (lane * 5 + j);
+                assert_eq!(
+                    &words[start..start + 4],
+                    &pixel.map(f32::to_bits),
+                    "lane {lane} sample {j} bias {bias} min {min} null {missing} tagged {tagged}"
+                );
+            }
+        }
+    }
+}
+
 fn texture(g: &Gpu, slot: usize, contrast: bool) -> Texture {
     let packed = slot % 2 == 0;
     let d = MTLTextureDescriptor::new();

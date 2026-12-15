@@ -368,6 +368,8 @@ pub struct Passes {
     pub hardware_zero_lod: bool,
     /// Permit hardware spatial rounding on tagged linear clamp volumes at mip zero.
     pub hardware_volume_zero: bool,
+    /// Share an untagged array descriptor guard across adjacent explicit zero samples.
+    pub array_zero_runs: bool,
     /// Share repeated compute SampleLevel code including each texture null check.
     pub level_calls: bool,
     /// Recognize an ordinary level-zero endpoint inside shared 2D filters.
@@ -564,6 +566,7 @@ impl Passes {
         paired_zero: false,
         hardware_zero_lod: false,
         hardware_volume_zero: false,
+        array_zero_runs: false,
         level_calls: false,
         level_zero_route: false,
         sample_components: false,
@@ -750,6 +753,7 @@ impl Default for Passes {
             paired_zero: cfg!(feature = "experimental-paired-zero"),
             hardware_zero_lod: cfg!(feature = "experimental-hardware-zero-lod"),
             hardware_volume_zero: cfg!(feature = "experimental-hardware-volume-zero"),
+            array_zero_runs: cfg!(feature = "experimental-array-zero-runs"),
             level_calls: cfg!(feature = "experimental-compute-level-calls"),
             level_zero_route: cfg!(feature = "experimental-level-zero-route"),
             sample_components: cfg!(feature = "experimental-sample-components"),
