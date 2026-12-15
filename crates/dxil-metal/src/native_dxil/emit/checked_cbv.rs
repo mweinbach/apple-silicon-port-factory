@@ -16,6 +16,7 @@ pub(in crate::native_dxil) struct CheckedCbv {
     // First word of each load whose entire live mask is covered.
     bases: BTreeMap<Id, u32>,
     spans: BTreeMap<Id, (Id, super::WordSpan)>,
+    standalone: bool,
 }
 
 struct Row {
@@ -199,14 +200,13 @@ impl CheckedCbv {
         out
     }
 
-    fn spans(ir: &Shader, plan: &Plan) -> BTreeMap<Id, (Id, super::WordSpan)> {
-        // Share the existing cold helper. A single CBV must not add a
-        // whole extra function and four more checks to a small kernel.
+    fn spans(ir: &Shader, plan: &Plan, standalone: bool) -> BTreeMap<Id, (Id, super::WordSpan)> {
+        // The original compute pass only shares an existing cold helper.
+        // The independent pass can emit it even without a structured SRV.
         let mut out = BTreeMap::new();
         if ir.disable_optimizations
-            || !wave::is_compute(ir)
             || !plan.inactive_tests.is_empty()
-            || !super::needs_partial_record(plan)
+            || (!standalone && (!wave::is_compute(ir) || !super::needs_partial_record(plan)))
         {
             return out;
         }
@@ -217,7 +217,12 @@ impl CheckedCbv {
             if plan.checked_cbv.base(id).is_some() || plan.constant_rows.base(id).is_some() {
                 continue;
             }
-            if let Some(span) = super::WordSpan::new(site.first, site.mask, ir.values[id].ty) {
+            let span = if standalone {
+                super::WordSpan::masked
+            } else {
+                super::WordSpan::new
+            };
+            if let Some(span) = span(site.first, site.mask, ir.values[id].ty) {
                 out.insert(id, (site.handle, span));
             }
         }
@@ -228,21 +233,35 @@ impl CheckedCbv {
         ir: &Shader,
         plan: &mut Plan,
         changes: &mut Vec<Optimization>,
+        standalone: bool,
     ) {
-        let spans = Self::spans(ir, plan);
+        let spans = Self::spans(ir, plan, standalone);
         if spans.is_empty() {
             return;
         }
         for i in ir.blocks.iter().flat_map(|b| &b.code) {
             if i.result.is_some_and(|id| spans.contains_key(&id)) {
                 changes.push(Optimization::inst(
-                    "cbv_spans",
+                    if standalone {
+                        "table_rows"
+                    } else {
+                        "cbv_spans"
+                    },
                     i,
-                    "test the complete CBV prefix once and retain per-word checks on short rows",
+                    if standalone {
+                        "check through the last live CBV word once and load only requested lanes"
+                    } else {
+                        "test the complete CBV prefix once and retain per-word checks on short rows"
+                    },
                 ));
             }
         }
         plan.checked_cbv.spans = spans;
+        plan.checked_cbv.standalone = standalone;
+    }
+
+    pub(super) fn needs_helper(&self) -> bool {
+        !self.spans.is_empty()
     }
 
     pub(super) fn span(&self, id: Id) -> Option<super::WordSpan> {
@@ -250,7 +269,7 @@ impl CheckedCbv {
     }
 
     pub(super) fn verify(&self, ir: &Shader, plan: &Plan) -> Result<()> {
-        if !self.spans.is_empty() && Self::spans(ir, plan) != self.spans {
+        if !self.spans.is_empty() && Self::spans(ir, plan, self.standalone) != self.spans {
             return Err(invalid("verified CBV word span changed before emission"));
         }
         if !self.bases.is_empty() && !Self::collect(ir, plan).is_some_and(|p| p.bases == self.bases)

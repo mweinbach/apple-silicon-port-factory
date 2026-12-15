@@ -419,6 +419,7 @@ fn dispatch_json_distinguishes_invalid_input_from_invalid_arguments() {
         (&["--native"], "native"),
         (&["--native-unoptimized"], "native-unoptimized"),
         (&["--linear-msc"], "linear-msc"),
+        (&["--root-msc"], "root-msc"),
         (&["--entry", "main", "--metallib", "/dev/null"], "metallib"),
     ] {
         let report = json_report(dispatch().args(args), "error");
@@ -428,10 +429,19 @@ fn dispatch_json_distinguishes_invalid_input_from_invalid_arguments() {
         assert!(report["candidate"].is_null());
         assert!(report["error"].as_str().unwrap().contains("/dev/null"));
     }
+    let out = dispatch().args(["--inspect", "--json"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let inventory: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(inventory["schema"], "dispatch-inspection.v1");
+    assert_eq!(inventory["executed"], false);
+    assert_eq!(inventory["status"], "error");
+    assert!(inventory["capture"].is_null());
     for args in [
-        &["--inspect"][..],
+        &["--inspect", "--root-msc"][..],
+        &["--root-msc", "--repeat", "2"],
         &["--json"],
         &["--native", "--linear-msc"],
+        &["--linear-msc", "--root-msc"],
         &["--native", "--native-unoptimized"],
         &["--native-unoptimized", "--native-unoptimized"],
         &["--entry", "main"],
@@ -860,6 +870,9 @@ fn verify(case: &str, file: &Path) {
     let miss = cli(dir, file).arg("--linear-msc").output().unwrap();
     assert!(!miss.status.success());
     assert!(String::from_utf8_lossy(&miss.stderr).contains("compiling linear control"));
+    let miss = json_report(cli(dir, file).arg("--root-msc"), "error");
+    assert!(miss["error"].as_str().unwrap().contains("compiling root control"));
+    assert!(miss["candidate_artifact"].is_null());
     let miss = cli(dir, file).arg("--native").output().unwrap();
     assert_eq!(miss.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&miss.stderr).contains("compiling strict native candidate"));
@@ -908,6 +921,10 @@ fn verify(case: &str, file: &Path) {
     assert!(row.capture_extent.is_none());
     let linear = r.linear_msc().unwrap();
     assert!(linear.passed(), "{linear}");
+    let rebuilt = r.compile_root_msc().unwrap();
+    let kernel = Kernel::from_compiled(&rebuilt, s.kernel.tbuf_masks).unwrap();
+    let compatible = r.run(&kernel, Layout::Compatible).unwrap();
+    assert_eq!(compatible, reference);
     if views || matches!(case, "volume" | "arrays" | "words" | "compare" | "planes" | "stencil") {
         let native = r.compile_native().unwrap();
         let replay = r.run_native(&native).unwrap();

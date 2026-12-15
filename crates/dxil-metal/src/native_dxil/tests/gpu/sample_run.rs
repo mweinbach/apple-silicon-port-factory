@@ -9,7 +9,7 @@ const THREADS: usize = 32;
 const BYTES: usize = THREADS * 4 * 16;
 const PACKED: MTLPixelFormat = MTLPixelFormat::RG11B10Float;
 
-fn volume(g: &Gpu, index: usize, depth: usize, packed: bool) -> Texture {
+fn volume(g: &Gpu, index: usize, depth: usize, packed: bool, contrast: bool) -> Texture {
     let d = MTLTextureDescriptor::new();
     d.setTextureType(MTLTextureType::Type3D);
     d.setPixelFormat(if packed {
@@ -32,7 +32,12 @@ fn volume(g: &Gpu, index: usize, depth: usize, packed: bool) -> Texture {
             let k = (index * 5 + z * 4 + xy) as u32;
             // Unsigned e5m6, e5m6, e5m5 all in the binade [1,2).
             if packed {
-                let r = (15 << 6) + 2 * k;
+                // A red corner at 2^-12 makes hardware rounding observable.
+                let r = if contrast && k == 0 {
+                    3 << 6
+                } else {
+                    (15 << 6) + 2 * k
+                };
                 let g = (15 << 6) + k;
                 let b = (15 << 5) + k;
                 raw.push(r | g << 11 | b << 22);
@@ -65,22 +70,55 @@ fn volume(g: &Gpu, index: usize, depth: usize, packed: bool) -> Texture {
 }
 
 fn check(g: &Gpu, k: &Kernel, rs: &RootSignature) {
-    let textures: Vec<_> = (0..4).map(|j| volume(g, j, 2, true)).collect();
-    let tall = volume(g, 2, 3, true);
-    let ordinary = volume(g, 1, 2, false);
+    check_address(g, k, rs, false, false);
+}
+
+// Use a direct Metal sample as the hardware oracle. The reference color for
+// the software path below is the exact trilinear sum, including the Z seam.
+fn volume_samples(g: &Gpu, t: &Texture, sampler: u64) -> Vec<u32> {
+    let probe = g.probe(
+        r#"#include <metal_stdlib>
+using namespace metal;
+struct Inputs { texture3d<float> t; sampler s; device float4 *out; };
+kernel void probe(constant Inputs& v [[buffer(2)]], uint i [[thread_index_in_threadgroup]]) {
+    float3 p = float3(i & 7u, i >> 3, (i * 3u) & 7u) - float3(2, 1, 2);
+    v.out[i] = v.t.sample(v.s, p * 0.25f + 0.125f, level(0.0f));
+}"#
+        .into(),
+    );
+    let out = g.buffer(&[0xae; THREADS * 16]);
+    let root: Vec<_> = [rid(t.gpuResourceID()), sampler, out.gpuAddress()]
+        .into_iter()
+        .flat_map(u64::to_le_bytes)
+        .collect();
+    g.dispatch(&probe, &root, &[&out], &[t], [1, 1, 1]);
+    read(&out)
+}
+
+fn check_address(g: &Gpu, k: &Kernel, rs: &RootSignature, contrast: bool, wrap_z: bool) {
+    let textures: Vec<_> = (0..4).map(|j| volume(g, j, 2, true, contrast)).collect();
+    let tall = volume(g, 2, 3, true, false);
+    let ordinary = volume(g, 1, 2, false, false);
     let desc = MTLSamplerDescriptor::new();
     desc.setSupportArgumentBuffers(true);
     desc.setSAddressMode(MTLSamplerAddressMode::ClampToEdge);
     desc.setTAddressMode(MTLSamplerAddressMode::ClampToEdge);
-    desc.setRAddressMode(MTLSamplerAddressMode::ClampToEdge);
+    desc.setRAddressMode(if wrap_z {
+        MTLSamplerAddressMode::Repeat
+    } else {
+        MTLSamplerAddressMode::ClampToEdge
+    });
     desc.setMinFilter(MTLSamplerMinMagFilter::Linear);
     desc.setMagFilter(MTLSamplerMinMagFilter::Linear);
     desc.setMipFilter(MTLSamplerMipFilter::Linear);
     let state = g.device.newSamplerStateWithDescriptor(&desc).unwrap();
+    let hardware = contrast.then(|| volume_samples(g, &textures[0], rid(state.gpuResourceID())));
     let mut sampler_slot = Slot::sampler(rid(state.gpuResourceID()), 0.);
     if !k.reference {
-        sampler_slot.texture_view_id = packed_filter::LINEAR;
-        sampler_slot.metadata = u64::from(sampler::limits(0x15, 1, 0., f32::MAX).unwrap()) << 32;
+        let address = if wrap_z { [3, 3, 1] } else { [3; 3] };
+        let (spatial, limits) = sampler::native_words(0x15, 1, 0., f32::MAX, address, false);
+        sampler_slot.texture_view_id = spatial;
+        sampler_slot.metadata = u64::from(limits) << 32;
     }
     let samplers = g.table(&[sampler_slot]);
     for case in 0..5 {
@@ -133,20 +171,41 @@ fn check(g: &Gpu, k: &Kernel, rs: &RootSignature) {
                 let expected = match view {
                     None => [0; 4],
                     Some(t) => {
-                        // The source is affine, so the trilinear sample is
-                        // its exact value at the separately clamped axes.
-                        let m = 5. * j as f32
-                            + axis(id & 7, 2., 2)
-                            + 2. * axis(id >> 3, 1., 2)
-                            + 4. * axis((id * 3) & 7, 2., t.depth());
+                        // Interpolate the two wrapped planes independently
+                        // when the depth coordinate crosses the seam.
+                        let z = (id * 3) & 7;
+                        let depth = if wrap_z {
+                            let n = t.depth() as f32;
+                            let pos = ((z as f32 - 2.) * 0.25 + 0.125) * n - 0.5;
+                            let lo = pos.floor().rem_euclid(n);
+                            let hi = (lo + 1.).rem_euclid(n);
+                            lo + (pos - pos.floor()) * (hi - lo)
+                        } else {
+                            axis(z, 2., t.depth())
+                        };
+                        let x = axis(id & 7, 2., 2);
+                        let y = axis(id >> 3, 1., 2);
+                        let m = 5. * j as f32 + x + 2. * y + 4. * depth;
+                        let mut red = 1. + m / 32.;
+                        if j == 0 && contrast {
+                            red -= (1. - 1. / 4096.) * (1. - x) * (1. - y) * (1. - depth);
+                        }
                         [
-                            1. + m / 32.,
+                            red,
                             1. + m / 64.,
                             1. + m / 32.,
                             if t.pixelFormat() == PACKED { 1. } else { 2. },
                         ]
                         .map(f32::to_bits)
                     }
+                };
+                let expected = if let Some(raw) = hardware
+                    .as_ref()
+                    .filter(|_| j == 0 && view.is_some() && !wrap_z)
+                {
+                    raw[4 * id..4 * id + 4].try_into().unwrap()
+                } else {
+                    expected
                 };
                 let offset = (id * 4 + j) * 4;
                 assert_eq!(
@@ -157,6 +216,34 @@ fn check(g: &Gpu, k: &Kernel, rs: &RootSignature) {
             }
         }
     }
+}
+
+#[test]
+#[ignore = "requires a physical Metal 4 device"]
+fn hardware_volume_endpoint() {
+    let g = Gpu::new();
+    let opts = CompileOptions::default();
+    let rs = layout();
+    let req = CompileRequest::new(CODE, Some(&rs), &opts);
+    let tr = translate_with_passes(
+        &req,
+        Passes {
+            hardware_volume_zero: true,
+            rgb_words: true,
+            ..Passes::NONE
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        tr.optimizations
+            .iter()
+            .filter(|o| o.pass == "hardware_volume_zero")
+            .count(),
+        4
+    );
+    let k = g.native(&tr);
+    check_address(&g, &k, &rs, true, false);
+    check_address(&g, &k, &rs, true, true);
 }
 
 #[test]

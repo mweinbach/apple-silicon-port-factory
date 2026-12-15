@@ -52,10 +52,8 @@ pub(super) fn verify(
     Ok(())
 }
 
-/// Keep one local helper in each body that uses it. Linked shaders can
-/// have distinct resource plans and share their global MSL preamble.
-pub(in crate::native_dxil) fn declarations(s: &mut String, ir: &Shader, plan: &Plan) {
-    let needed = ir.blocks.iter().flat_map(|b| &b.code).any(|i| {
+fn planar<'a>(ir: &'a Shader, plan: &Plan) -> Option<&'a Inst> {
+    ir.blocks.iter().flat_map(|b| &b.code).find(|i| {
         matches!(i.op, Op::Dx { opcode: 73, .. })
             && i.args
                 .first()
@@ -66,10 +64,51 @@ pub(in crate::native_dxil) fn declarations(s: &mut String, ir: &Shader, plan: &P
                         Kind::Texture2d { .. } | Kind::Texture2dArray { .. }
                     )
                 })
-    });
-    if needed {
-        s.push_str(include_str!("gather.metal"));
+    })
+}
+
+pub(in crate::native_dxil) fn plan_gather_snap(
+    ir: &Shader,
+    plan: &mut Plan,
+    changes: &mut Vec<crate::native_dxil::Optimization>,
+) {
+    if let Some(i) = planar(ir, plan) {
+        plan.gather_snap = true;
+        changes.push(crate::native_dxil::Optimization::inst(
+            "gather_snap",
+            i,
+            "snap the reduced gather coordinate with a biased FMA",
+        ));
     }
+}
+
+/// Keep one local helper in each body that uses it. Linked shaders can
+/// have distinct resource plans and share their global MSL preamble.
+pub(in crate::native_dxil) fn declarations(s: &mut String, ir: &Shader, plan: &Plan) {
+    if plan.gather_snap || planar(ir, plan).is_some() {
+        s.push_str(include_str!("gather.metal"));
+        s.push_str(if plan.gather_snap {
+            include_str!("gather_snap.metal")
+        } else {
+            include_str!("gather_cell.metal")
+        });
+        s.push_str(include_str!("gather_offset.metal"));
+    }
+}
+
+pub(in crate::native_dxil) fn coord(ir: &Shader, i: &Inst) -> Result<String> {
+    let a = &i.args;
+    let v = |j: usize| value(ir, a[j]);
+    let offset = if ir.undef(a[6]) {
+        "uint2(0)".to_owned()
+    } else {
+        format!("uint2({}, {})", v(6)?, v(7)?)
+    };
+    Ok(format!(
+        "pf_gather_coord(float2({}, {}), float2(t.tex.get_width(), t.tex.get_height()), {offset})",
+        v(2)?,
+        v(3)?
+    ))
 }
 
 /// Called inside the null texture guard. The original sampler addresses
@@ -83,20 +122,11 @@ pub(super) fn emit(
     vector: &str,
 ) -> Result<()> {
     let a = &i.args;
-    let v = |j: usize| value(ir, a[j]);
     let smp = sampler(plan, &plan.access[plan.handles[&a[1]]])?;
     let args = if dim.cube {
         dim.sample_coords(ir, &a[2..6])?
     } else {
-        let offset = if ir.undef(a[6]) {
-            "uint2(0)".to_owned()
-        } else {
-            format!("uint2({}, {})", v(6)?, v(7)?)
-        };
-        let mut coords = format!(
-            "pf_gather_coord(float2({}, {}), float2(t.tex.get_width(), t.tex.get_height()), {offset})",
-            v(2)?, v(3)?
-        );
+        let mut coords = coord(ir, i)?;
         dim.append_layer(&mut coords, ir, &a[2..6])?;
         coords.push_str(", int2(0)");
         coords

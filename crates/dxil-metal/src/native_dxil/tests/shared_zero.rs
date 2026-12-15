@@ -1,5 +1,233 @@
 use super::*;
 pub(super) const CODE: &[u8] = include_bytes!("../fixtures/shared_zero.dxil");
+pub(super) const ARRAY: &[u8] = include_bytes!("../fixtures/array_zero.dxil");
+
+#[test]
+fn array_zero_runs_preserve_layers_offsets_and_fallback() {
+    let root = sample_run::layout();
+    let opts = CompileOptions::default();
+    let req = CompileRequest::new(ARRAY, Some(&root), &opts);
+    let tr = |array_zero_runs| {
+        translate_with_passes(
+            &req,
+            Passes {
+                array_zero_runs,
+                ..Passes::NONE
+            },
+        )
+        .unwrap()
+    };
+    let before = tr(false);
+    let mut after = tr(true);
+    let (prefix, rest) = after.msl.split_once("pf_array_fast = true;").unwrap();
+    let (fast, slow) = rest.split_once("if (!pf_array_fast)").unwrap();
+    assert!(prefix.contains("!is_null_texture(t.tex) && t.meta == 0ul"));
+    assert_eq!(fast.matches("t.tex.sample(").count(), 4);
+    assert_eq!(fast.matches("t.tex.get_array_size()").count(), 4);
+    assert!(fast.contains("level(0.0f), int2(-1, 1)"));
+    assert!(fast.contains("level(0.0f), int2(1, 0)"));
+    assert_eq!(slow.matches(" dx.op 62").count(), 5);
+    assert!(slow.contains("level(as_type<float>(0x3f800000u) + pf_bias)"));
+    after.optimizations.retain(|c| c.pass != "array_zero_runs");
+    after.msl.clone_from(&before.msl);
+    assert_eq!(after, before);
+}
+
+#[test]
+fn array_zero_runs_stop_at_stores_and_nonzero_levels() {
+    let root = sample_run::layout();
+    let mut ir = imported(ARRAY);
+    let mut plan = verify::prepare(&mut ir, Some(&root)).unwrap();
+    link_access(&mut ir, Some(&root), &mut plan, Some(Passes::NONE)).unwrap();
+    compute_guards(&ir, &mut plan);
+    let mut changes = Vec::new();
+    emit::ArrayLevels::derive(&ir, &plan, &mut changes);
+    assert_eq!(changes.len(), 1);
+    changes.clear();
+    let code = &mut ir.blocks[0].code;
+    let samples: Vec<_> = code
+        .iter()
+        .enumerate()
+        .filter_map(|(j, i)| matches!(i.op, ir::Op::Dx { opcode: 62, .. }).then_some(j))
+        .collect();
+    let zero = code[samples[2]].args[9];
+    code[samples[2]].args[9] = code[samples[4]].args[9];
+    emit::ArrayLevels::derive(&ir, &plan, &mut changes);
+    assert!(changes.is_empty());
+    let code = &mut ir.blocks[0].code;
+    code[samples[2]].args[9] = zero;
+    let store = code
+        .iter()
+        .position(|i| matches!(i.op, ir::Op::Dx { opcode: 140, .. }))
+        .unwrap();
+    let effect = code.remove(store);
+    code.insert(samples[2], effect);
+    emit::ArrayLevels::derive(&ir, &plan, &mut changes);
+    assert!(changes.is_empty());
+}
+
+pub(super) const PAIRED: &[u8] = include_bytes!("../fixtures/paired_zero.dxil");
+pub(super) fn paired_layout() -> std::sync::Arc<RootSignature> {
+    root(vec![
+        Param::DescriptorTable(vec![range(Class::Srv, 0, 2, 0), range(Class::Uav, 0, 1, 2)]),
+        Param::DescriptorTable(vec![range(Class::Sampler, 0, 2, 0)]),
+    ])
+}
+
+#[test]
+fn paired_zero_requires_both_permissions() {
+    let rs = paired_layout();
+    for (share_zero_lod, hardware_zero_lod, veto) in [
+        (false, true, false),
+        (true, false, false),
+        (true, true, true),
+        (true, true, false),
+    ] {
+        let opts = CompileOptions {
+            compatibility_flags: if veto {
+                crate::compat::DISABLE_NAN_INF_OPTIMIZATION
+            } else {
+                0
+            },
+            ..Default::default()
+        };
+        let req = CompileRequest::new(PAIRED, Some(&rs), &opts);
+        let tr = |paired_zero| {
+            translate_with_passes(
+                &req,
+                Passes {
+                    paired_zero,
+                    share_zero_lod,
+                    hardware_zero_lod,
+                    ..Passes::NONE
+                },
+            )
+            .unwrap()
+        };
+        let before = tr(false);
+        let mut after = tr(true);
+        if !share_zero_lod || !hardware_zero_lod || veto {
+            assert_eq!(after, before);
+            continue;
+        }
+        let count = after.optimizations.len();
+        after.optimizations.retain(|o| o.pass != "paired_zero");
+        assert_eq!(count - after.optimizations.len(), 1);
+        assert_eq!(after.msl.matches("if (pf_pair)").count(), 1);
+        assert_eq!(
+            after.msl.matches("= t.tex.read(pf_snapped_point(").count(),
+            4
+        );
+        assert_eq!(after.msl.matches("if (!is_null_texture(t.tex))").count(), 8);
+        after.msl.clone_from(&before.msl);
+        assert_eq!(after, before);
+    }
+}
+
+#[test]
+fn hardware_zero_requires_permission_to_refactor() {
+    let root = sample_run::layout();
+    let mut ir = imported(CODE);
+    let mut plan = verify::prepare(&mut ir, Some(&root)).unwrap();
+    link_access(&mut ir, Some(&root), &mut plan, Some(Passes::NONE)).unwrap();
+    compute_guards(&ir, &mut plan);
+    for (disabled, allowed) in [(true, true), (false, false), (false, true)] {
+        ir.disable_optimizations = disabled;
+        ir.can_refactor_float = allowed;
+        let mut changes = Vec::new();
+        let passes = Passes {
+            hardware_zero_lod: true,
+            ..Passes::NONE
+        };
+        optimize::hardware_zero_lod(&ir, &mut plan, &passes, &mut changes);
+        let count = if !disabled && allowed { 5 } else { 0 };
+        assert_eq!(changes.len(), count);
+        assert_eq!(plan.hardware_zero_lod.len(), count);
+    }
+}
+
+#[test]
+fn hardware_zero_only_affects_explicit_zero_planes() {
+    let opts = CompileOptions::default();
+    let protected = CompileOptions {
+        compatibility_flags: crate::compat::DISABLE_NAN_INF_OPTIMIZATION,
+        ..Default::default()
+    };
+    let root = sample_run::layout();
+    for share_zero_lod in [false, true] {
+        let translate = |options: &CompileOptions, hardware_zero_lod| {
+            let req = CompileRequest::new(CODE, Some(&root), options);
+            translate_with_passes(
+                &req,
+                Passes {
+                    hardware_zero_lod,
+                    share_zero_lod,
+                    ..Passes::NONE
+                },
+            )
+            .unwrap()
+        };
+        assert_eq!(translate(&protected, false), translate(&protected, true));
+        let original = translate(&opts, false);
+        let mut tr = translate(&opts, true);
+        let before = tr.optimizations.len();
+        tr.optimizations.retain(|o| o.pass != "hardware_zero_lod");
+        assert_eq!(before - tr.optimizations.len(), 5);
+        assert_eq!(
+            tr.msl.matches("(smp.meta >> 56) == 0xa1ul").count(),
+            if share_zero_lod { 2 } else { 5 }
+        );
+        assert_eq!(tr.msl.matches("if (!is_null_texture(t.tex))").count(), 6);
+        assert!(tr.msl.contains("int2(1, -1)"));
+        assert!(tr
+            .msl
+            .contains("level(as_type<float>(0x3f800000u) + pf_bias)"));
+        tr.msl.clone_from(&original.msl);
+        assert_eq!(tr, original);
+    }
+}
+
+#[test]
+fn packed_endpoint_requires_both_shared_calls_and_exact_planes() {
+    let opts = CompileOptions::default();
+    let root = sample_run::layout();
+    let req = CompileRequest::new(CODE, Some(&root), &opts);
+    for (share_zero_lod, plane_fma) in [(false, true), (true, false), (true, true)] {
+        let tr = |packed_zero_lod| {
+            translate_with_passes(
+                &req,
+                Passes {
+                    share_zero_lod,
+                    plane_fma,
+                    rgb_words: true,
+                    packed_zero_lod,
+                    ..Passes::NONE
+                },
+            )
+            .unwrap()
+        };
+        let original = tr(false);
+        let mut after = tr(true);
+        if !share_zero_lod || !plane_fma {
+            assert_eq!(after, original);
+            continue;
+        }
+        let src = &after.msl;
+        assert_eq!(src.matches("(smp.spatial & 255ul) == 1ul").count(), 1);
+        assert!(src.contains("word != 0u && (word >> 24) != 0x4eu"));
+        assert!(src.contains("uint(t.meta >> 32) != 0u && uint(t.meta) == 0u"));
+        assert_eq!(src.matches("if (!is_null_texture(t.tex))").count(), 6);
+        assert_eq!(
+            src.matches("pf_packed_filter(").count(),
+            original.msl.matches("pf_packed_filter(").count()
+        );
+        let before = after.optimizations.len();
+        after.optimizations.retain(|c| c.pass != "packed_zero_lod");
+        assert_eq!(before - after.optimizations.len(), 4);
+        after.msl = original.msl.clone();
+        assert_eq!(after, original);
+    }
+}
 
 #[test]
 fn share_four_lookups_and_preserve_offsets_levels_and_guards() {

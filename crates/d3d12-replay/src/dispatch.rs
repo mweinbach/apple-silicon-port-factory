@@ -13,7 +13,8 @@ pub use d3d12_metal::metal::dispatch_snapshot::{
 };
 pub use d3d12_metal::types::ResourceDesc;
 use dxil_metal::{
-    hash::hash128, BackendKind, CompileOptions, CompiledShader, CompilerPolicy, ShaderPipeline, ShaderStage,
+    hash::hash128, BackendKind, CompileOptions, CompiledShader, CompilerPolicy, RootSignature,
+    RootSignatureDesc, ShaderPipeline, ShaderStage,
 };
 pub use dxil_metal::{DescriptorRangeType as Class, FunctionConstant, ResourceLocation, ResourceType};
 use std::sync::Arc;
@@ -177,6 +178,11 @@ fn compare_bytes(input: &[u8], expected: &[u8], bytes: &[u8]) -> ResourceCompari
         first: None,
         actual_hash: hash128(bytes),
     };
+    // Unmodified inputs can dominate a dispatch by hundreds of MiB. Compare
+    // both pairs directly: a matching postimage alone can still contain writes.
+    if input == expected && bytes == expected {
+        return result;
+    }
     for (offset, ((&before, &expected), &actual)) in
         input.iter().zip(expected).zip(bytes).enumerate()
     {
@@ -355,24 +361,38 @@ impl<'a> Runner<'a> {
         compare(self.snapshot, &self.readback_native(shader)?)
     }
 
-    /// Optional automatic linear-layout control, respecting the configured
-    /// conversion backend (including cache-only misses).
-    pub fn compile_linear_msc(&self) -> Result<Arc<CompiledShader>, String> {
+    fn compile_msc(&self, root: Option<&RootSignature>) -> Result<Arc<CompiledShader>, String> {
         if self.snapshot.requires_guarded_replay() {
             return Err("this snapshot requires guarded native replay".into());
         }
+        let layout = if root.is_some() { "root" } else { "linear" };
         let opts = CompileOptions { ignore_embedded_root_signature: true, ..Default::default() };
-        let pipe = ShaderPipeline::global().map_err(|e| format!("compiling linear control: {e}"))?;
+        let error = |e| format!("compiling {layout} control: {e}");
+        let pipe = ShaderPipeline::global().map_err(error)?;
         if pipe.policy() != CompilerPolicy::Msc {
-            return Err("linear MSC control requires PORT_SHADER_COMPILER=msc".into());
+            return Err(format!("{layout} MSC control requires PORT_SHADER_COMPILER=msc"));
         }
         let shader = pipe
-            .compile_stage(ShaderStage::Compute, &self.snapshot.dxil, None, &opts)
-            .map_err(|e| format!("compiling linear control: {e}"))?;
+            .compile_stage(ShaderStage::Compute, &self.snapshot.dxil, root, &opts)
+            .map_err(error)?;
         if !CompilerPolicy::Msc.accepts(shader.producer) {
-            return Err(format!("unexpected linear control producer {:?}", shader.producer));
+            return Err(format!("unexpected {layout} control producer {:?}", shader.producer));
         }
         Ok(shader)
+    }
+
+    /// Rebuild the captured compute recipe with its original descriptor tables.
+    /// Never use the embedded library to satisfy a cache miss.
+    pub fn compile_root_msc(&self) -> Result<Arc<CompiledShader>, String> {
+        let desc = RootSignatureDesc::from_rts0(&self.snapshot.root_signature)
+            .map_err(|e| format!("decoding captured root signature: {e}"))?;
+        self.compile_msc(Some(&RootSignature::new_deferred(desc)))
+    }
+
+    /// Optional automatic linear-layout control, respecting the configured
+    /// conversion backend (including cache-only misses).
+    pub fn compile_linear_msc(&self) -> Result<Arc<CompiledShader>, String> {
+        self.compile_msc(None)
     }
 
     pub fn run_linear(&self, shader: &CompiledShader) -> Result<Comparison, String> {

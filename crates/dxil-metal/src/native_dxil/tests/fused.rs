@@ -62,6 +62,50 @@ fn preserves_precise_and_shared_products() {
 
 pub(super) const TABLE: &[u8] = include_bytes!("../fixtures/mad_table.dxil");
 pub(super) const TABLE_PRECISE: &[u8] = include_bytes!("../fixtures/mad_table.precise.dxil");
+pub(super) const DOTS: &[u8] = include_bytes!("../fixtures/fused_dot.dxil");
+pub(super) const DOTS_PRECISE: &[u8] = include_bytes!("../fixtures/fused_dot.precise.dxil");
+
+#[test]
+fn dot_contraction_requires_permission_and_preserves_bindings() {
+    let rs = waves::two_buffers(RootDescriptorKind::Srv);
+    let opts = CompileOptions::default();
+    let protected = CompileOptions {
+        compatibility_flags: crate::compat::DISABLE_NAN_INF_OPTIMIZATION,
+        ..Default::default()
+    };
+    for (code, options) in [
+        (DOTS_PRECISE, &opts),
+        (DOTS, &protected),
+        (TABLE, &protected),
+    ] {
+        let req = CompileRequest::new(code, Some(&rs), options);
+        let passes = Passes {
+            fuse_dots: true,
+            fuse_mad: true,
+            ..Passes::NONE
+        };
+        assert_eq!(
+            translate_with_passes(&req, passes).unwrap(),
+            translate_with_passes(&req, Passes::NONE).unwrap()
+        );
+    }
+    let req = CompileRequest::new(DOTS, Some(&rs), &opts);
+    for base in [Passes::NONE, Passes::default()] {
+        let translate =
+            |fuse_dots| translate_with_passes(&req, Passes { fuse_dots, ..base }).unwrap();
+        let plain = translate(false);
+        let mut fused = translate(true);
+        assert_eq!(
+            fused.msl.matches("fma(").count(),
+            plain.msl.matches("fma(").count() + 6
+        );
+        let count = fused.optimizations.len();
+        fused.optimizations.retain(|o| o.pass != "fuse_dots");
+        assert_eq!(count - fused.optimizations.len(), 3);
+        fused.msl = plain.msl.clone();
+        assert_eq!(fused, plain);
+    }
+}
 
 #[test]
 fn contract_only_nonprecise_calls_and_keep_tagged_loads() {

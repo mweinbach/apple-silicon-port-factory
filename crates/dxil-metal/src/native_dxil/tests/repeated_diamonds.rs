@@ -78,6 +78,110 @@ fn share_ordered_values_across_both_outer_orientations() {
 }
 
 #[test]
+fn keep_optional_extract_behind_the_outer_condition() {
+    let mut ir = imported(CODE);
+    let load = ir.blocks[0]
+        .code
+        .iter()
+        .find(|i| matches!(i.op, Op::Dx { opcode: 139, .. }))
+        .unwrap()
+        .result
+        .unwrap();
+    let Exit::Branch { cond, .. } = ir.blocks[0].exit else {
+        panic!()
+    };
+    let id = ir.values.len();
+    for ty in [ir::UINT, ir::FLOAT] {
+        ir.values.push(ir::Value {
+            ty,
+            data: ir::Data::Result,
+        });
+    }
+    ir.blocks[1].code.insert(
+        0,
+        ir::Inst {
+            loc: ir::Location {
+                block: 1,
+                instruction: 0,
+            },
+            result: Some(id),
+            op: Op::Extract(3),
+            args: vec![load],
+        },
+    );
+    // Consume the prefix only after the second optional diamond.
+    let tail = &mut ir.blocks[6].code;
+    tail.insert(
+        tail.len() - 1,
+        ir::Inst {
+            loc: ir::Location {
+                block: 6,
+                instruction: tail.len() - 1,
+            },
+            result: Some(id + 1),
+            op: Op::Cast(11),
+            args: vec![id],
+        },
+    );
+    tail.last_mut().unwrap().args[1] = id + 1;
+    assert_eq!(run(&mut ir, true), 2);
+    let guard = ir
+        .blocks
+        .iter()
+        .find_map(|b| match b.exit {
+            Exit::Branch { cond: c, yes, .. } if c == cond => Some(yes),
+            _ => None,
+        })
+        .unwrap();
+    let code = &ir.blocks[guard].code;
+    assert_eq!(code[0].result, Some(id));
+    assert!(code.iter().any(|i| i.result == Some(id + 1)));
+}
+
+#[test]
+fn lift_only_matching_independent_work_from_the_join() {
+    for different in [false, true] {
+        let mut ir = imported(CODE);
+        let args = ir.blocks[4].code[0].args.clone();
+        let first = ir.values.len();
+        // The mandatory copy scheduled this addition before the divide
+        // guard, while the optional copy scheduled it after the merge.
+        for block in [6, 9] {
+            let id = ir.values.len();
+            ir.values.push(ir::Value {
+                ty: ir::FLOAT,
+                data: ir::Data::Result,
+            });
+            let mut args = args.clone();
+            if different && block == 9 {
+                args.reverse();
+            }
+            ir.blocks[block].code.insert(
+                1,
+                ir::Inst {
+                    loc: ir::Location {
+                        block,
+                        instruction: 1,
+                    },
+                    result: Some(id),
+                    op: Op::Binary { code: 0, flags: 1 },
+                    args,
+                },
+            );
+        }
+        assert_eq!(run(&mut ir, true), if different { 1 } else { 2 });
+        let retained = |id| {
+            ir.blocks
+                .iter()
+                .flat_map(|b| &b.code)
+                .any(|i| i.result == Some(id))
+        };
+        assert_eq!(retained(first), different);
+        assert!(retained(first + 1));
+    }
+}
+
+#[test]
 fn require_identical_paths_inputs_flags_and_merges() {
     for test in 0..8 {
         let mut ir = imported(CODE);

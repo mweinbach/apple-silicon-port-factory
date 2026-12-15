@@ -136,6 +136,19 @@ fn keep_precise_and_contracted_coordinates_separate() {
         };
         assert_eq!(tr(true), tr(false));
     }
+    let req = CompileRequest::new(CODE, Some(&rs), &opts);
+    let folded = Passes {
+        octahedral_coordinates: true,
+        ..Passes::NONE
+    };
+    let ordered = Passes {
+        ordered_products: true,
+        ..folded
+    };
+    assert_eq!(
+        translate_with_passes(&req, folded).unwrap(),
+        translate_with_passes(&req, ordered).unwrap()
+    );
     let mut ir = imported(CODE);
     assert_eq!(run(&mut ir, false), 0);
     assert_eq!(ir.blocks.len(), 3);

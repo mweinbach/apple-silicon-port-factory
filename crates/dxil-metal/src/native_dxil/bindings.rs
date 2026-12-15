@@ -605,6 +605,11 @@ pub(super) struct Plan {
     pub packed_taps: bool,
     /// Result to whether the 2D explicit-zero helper must apply a view floor.
     pub shared_zero_lod: BTreeMap<super::ir::Id, bool>,
+    pub packed_zero_lod: bool,
+    pub paired_zero: super::emit::PairedZero,
+    /// Explicit +0 samples allowed to use the device's interpolation precision.
+    pub hardware_zero_lod: std::collections::BTreeSet<super::ir::Id>,
+    pub array_levels: super::emit::ArrayLevels,
     pub level_calls: super::texture::LevelCalls,
     pub sample_components: BTreeMap<super::ir::Id, super::texture::GradientColor>,
     /// Use paired 32-bit words on an authenticated unsigned view.
@@ -647,6 +652,7 @@ pub(super) struct Plan {
     pub observed_halves: super::optimize::ObservedHalves,
     pub predicated_scalars: Option<super::math::Predicated>,
     pub fuse_mad: bool,
+    pub fuse_dots: bool,
     /// Specialize the unsigned volume accumulator when its eight taps fit.
     pub volume_weights: bool,
     /// Fuse two exact volume planes and round once across depth.
@@ -715,6 +721,8 @@ pub(super) struct Plan {
     /// Only populated while emitting the alternate fragment of a checked draw.
     pub prepared_reads: std::collections::BTreeSet<super::ir::Id>,
     pub page_runs: super::indexed::draw::PageRuns,
+    pub gather_runs: super::emit::GatherRuns,
+    pub gather_snap: bool,
     pub level_runs: super::indexed::draw::LevelRuns,
     pub mip_extents: BTreeMap<super::ir::Id, super::ir::Id>,
     pub capped_mips: std::collections::BTreeSet<super::ir::Id>,
@@ -755,6 +763,10 @@ impl Plan {
             short_gradient_lines: false,
             packed_taps: false,
             shared_zero_lod: Default::default(),
+            packed_zero_lod: false,
+            paired_zero: Default::default(),
+            hardware_zero_lod: Default::default(),
+            array_levels: Default::default(),
             level_calls: Default::default(),
             sample_components: Default::default(),
             rgb_words: false,
@@ -783,6 +795,7 @@ impl Plan {
             observed_halves: Default::default(),
             predicated_scalars: None,
             fuse_mad: false,
+            fuse_dots: false,
             volume_weights: false,
             volume_fma: false,
             volume_terms: false,
@@ -837,6 +850,8 @@ impl Plan {
             prepared_regions: Default::default(),
             prepared_reads: Default::default(),
             page_runs: Default::default(),
+            gather_runs: Default::default(),
+            gather_snap: false,
             level_runs: Default::default(),
             mip_extents: Default::default(),
             capped_mips: Default::default(),

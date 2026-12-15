@@ -17,6 +17,7 @@ mod guarded_floors;
 mod observed_halves;
 mod loop_values;
 mod identities;
+mod ratio_residuals;
 mod reciprocal;
 mod octahedral;
 mod repeated_diamonds;
@@ -40,6 +41,7 @@ mod level_calls;
 mod repeated_texels;
 mod static_fields;
 mod static_run;
+mod terminal_tiles;
 mod texture_updates;
 mod structured_words;
 mod sampler_lod;
@@ -302,6 +304,7 @@ fn malformed_bitstreams_are_errors() {
     assert!(stream::module(&bad).is_err());
 }
 
+const TERMINAL_TILE: &[u8] = include_bytes!("fixtures/terminal_tile.dxil");
 const TERMINAL_STORE: &[u8] = include_bytes!("fixtures/terminal_store.dxil");
 const TEXELS: &[u8] = include_bytes!("fixtures/texels.dxil");
 

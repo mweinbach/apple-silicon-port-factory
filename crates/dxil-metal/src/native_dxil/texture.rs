@@ -27,10 +27,27 @@ pub(super) use sample_guards::SampleGuards;
 mod gather;
 mod lod;
 pub(super) use explicit::check_sampling;
-pub(super) use gather::declarations as gather_declarations;
+pub(super) use gather::{coord as gather_coord, declarations as gather_declarations, plan_gather_snap};
 pub(super) use lod::{
-    shared_filters, shared_gradients, shared_levels, shared_zero_lod, LevelCalls,
+    paired_guard, paired_sample, shared_filters, shared_gradients, shared_levels, shared_zero_lod, LevelCalls,
 };
+
+pub(super) fn fixed_uav_2d(r: &ResourceAccess) -> bool {
+    r.class == Class::Uav
+        && matches!(r.kind, Kind::Texture2d { .. })
+        && matches!(r.binding, Binding::Table { .. })
+        && r.count == Some(1)
+        && r.index_value.is_none()
+        && r.root_index.is_none()
+        && r.mip_guard.is_none()
+        && r.inactive.is_none()
+        && !r.guarded_index()
+        && !r.nonuniform
+        && !r.comparison
+        && !r.atomic
+        && !r.raster_ordered
+        && !r.globally_coherent
+}
 
 /// Coordinate arity, offset arity and the array axis are independent. For
 /// example a 2D array takes three coordinates but only two address offsets.
@@ -106,7 +123,7 @@ impl Shape {
         }
     }
 
-    fn sample_offset(self, offsets: &[i32]) -> String {
+    pub(super) fn sample_offset(self, offsets: &[i32]) -> String {
         let values = offsets
             .iter()
             .map(i32::to_string)

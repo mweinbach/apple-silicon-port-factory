@@ -23,6 +23,7 @@ mod observed;
 mod observed_halves;
 pub(super) use observed_halves::ObservedHalves;
 mod pixel_outputs;
+mod ratio_residuals;
 mod repeated_saturates;
 mod repeated_diamonds;
 pub(super) mod repeated_texels;
@@ -41,6 +42,8 @@ pub struct Passes {
     pub repeated_diamonds: bool,
     /// Reuse identical fixed SRV reads dominated by a checked TextureLoad.
     pub repeated_texels: bool,
+    /// Group two fast ratios before subtracting their sum from one.
+    pub ratio_residuals: bool,
     /// Fold WaveGetLaneCount under the final compute pipeline width check.
     pub checked_wave_width: bool,
     /// Reuse the same compute branch decision on both sides of a phi-only join.
@@ -74,6 +77,8 @@ pub struct Passes {
     pub half_widen: bool,
     /// Repair exponent-31 bits after finite widening when half_widen is enabled.
     pub half_carry: bool,
+    /// Use finite widening with exponent repair on ordinary graphics stages.
+    pub draw_half_carry: bool,
     /// Use native half conversion on compute chains that discard NaN bits.
     pub observed_halves: bool,
     pub prune_control_flow: bool,
@@ -294,6 +299,8 @@ pub struct Passes {
     pub narrow_reads: bool,
     /// Omit a per-thread texture fence when no later operation can observe the write.
     pub terminal_texture_writes: bool,
+    /// Extend terminal_texture_writes to disjoint 2x2 tiles in one fixed UAV.
+    pub terminal_tiles: bool,
     /// Keep both sides of a closed compute texel update under one null check.
     pub texture_updates: bool,
     /// Guard a direct level-zero sample with the actual texture and sampler metadata.
@@ -356,8 +363,22 @@ pub struct Passes {
     pub sample_priority: bool,
     /// Share identical coordinate work in consecutive fixed volume samples.
     pub sample_runs: bool,
+    /// Share snapped coordinates across consecutive fixed 2D gathers.
+    pub gather_runs: bool,
+    /// Snap the reduced compute gather coordinate with one biased FMA.
+    pub gather_snap: bool,
     /// Outline repeated guarded 2D level-zero samples in compute.
     pub share_zero_lod: bool,
+    /// Specialize linear clamp on a tagged shared zero-level plane.
+    pub packed_zero_lod: bool,
+    /// Specialize adjacent fixed point and linear runs after live checks.
+    pub paired_zero: bool,
+    /// Permit hardware spatial rounding on tagged linear clamp planes at mip zero.
+    pub hardware_zero_lod: bool,
+    /// Permit hardware spatial rounding on tagged linear clamp volumes at mip zero.
+    pub hardware_volume_zero: bool,
+    /// Share an untagged array descriptor guard across adjacent explicit zero samples.
+    pub array_zero_runs: bool,
     /// Share repeated compute SampleLevel code including each texture null check.
     pub level_calls: bool,
     /// Recognize an ordinary level-zero endpoint inside shared 2D filters.
@@ -370,12 +391,16 @@ pub struct Passes {
     pub checked_cbv: bool,
     /// Group consecutive words in constant table CBV rows when a short-record helper is present.
     pub cbv_spans: bool,
+    /// Check all live words of a static table CBV row together, including sparse masks.
+    pub table_rows: bool,
     /// Contract a single-use fast multiply and fast add or subtract.
     pub fuse_products: bool,
     /// Contract ordered fast product trees used only as output data.
     pub ordered_products: bool,
     /// Lower non-precise binary32 dx.op.tertiary FMad to one fused operation.
     pub fuse_mad: bool,
+    /// Accumulate non-precise binary32 dot2/3/4 with FMAs in lane order.
+    pub fuse_dots: bool,
     /// Use a scoped reciprocal with a guarded denominator for eligible fast fdiv.
     pub reciprocal: bool,
 }
@@ -385,6 +410,7 @@ impl Passes {
         repeated_saturates: false,
         repeated_diamonds: false,
         repeated_texels: false,
+        ratio_residuals: false,
         checked_wave_width: false,
         threaded_joins: false,
         shared_exit_tails: false,
@@ -402,6 +428,7 @@ impl Passes {
         complement_comparisons: false,
         half_widen: false,
         half_carry: false,
+        draw_half_carry: false,
         observed_halves: false,
         prune_control_flow: false,
         shared_pixel_outputs: false,
@@ -513,6 +540,7 @@ impl Passes {
         dead_values: false,
         narrow_reads: false,
         terminal_texture_writes: false,
+        terminal_tiles: false,
         texture_updates: false,
         direct_zero_lod: false,
         rgb_words: false,
@@ -544,16 +572,25 @@ impl Passes {
         sample_join: false,
         sample_priority: false,
         sample_runs: false,
+        gather_runs: false,
+        gather_snap: false,
         share_zero_lod: false,
+        packed_zero_lod: false,
+        paired_zero: false,
+        hardware_zero_lod: false,
+        hardware_volume_zero: false,
+        array_zero_runs: false,
         level_calls: false,
         level_zero_route: false,
         sample_components: false,
         compute_root_rows: false,
         checked_cbv: false,
         cbv_spans: false,
+        table_rows: false,
         fuse_products: false,
         ordered_products: false,
         fuse_mad: false,
+        fuse_dots: false,
         reciprocal: false,
     };
 }
@@ -563,6 +600,7 @@ impl Default for Passes {
         Self {
             repeated_saturates: cfg!(feature = "experimental-repeated-saturates"),
             repeated_diamonds: cfg!(feature = "experimental-repeated-diamonds"),
+            ratio_residuals: cfg!(feature = "experimental-ratio-residuals"),
             repeated_texels: cfg!(feature = "experimental-repeated-texels"),
             checked_wave_width: cfg!(feature = "experimental-checked-wave-width"),
             threaded_joins: cfg!(feature = "experimental-threaded-joins"),
@@ -581,6 +619,7 @@ impl Default for Passes {
             complement_comparisons: cfg!(feature = "experimental-complement-comparisons"),
             half_widen: cfg!(feature = "experimental-half-widen"),
             half_carry: cfg!(feature = "experimental-half-carry"),
+            draw_half_carry: cfg!(feature = "experimental-draw-half-carry"),
             observed_halves: cfg!(feature = "experimental-observed-halves"),
             prune_control_flow: true,
             shared_pixel_outputs: cfg!(feature = "experimental-shared-pixel-outputs"),
@@ -692,6 +731,7 @@ impl Default for Passes {
             dead_values: true,
             narrow_reads: true,
             terminal_texture_writes: true,
+            terminal_tiles: cfg!(feature = "experimental-terminal-tiles"),
             texture_updates: cfg!(feature = "experimental-texture-updates"),
             direct_zero_lod: cfg!(feature = "experimental-sample-lod"),
             rgb_words: cfg!(feature = "experimental-rgb-words"),
@@ -723,16 +763,25 @@ impl Default for Passes {
             sample_join: cfg!(feature = "experimental-sample-join"),
             sample_priority: cfg!(feature = "experimental-sample-priority"),
             sample_runs: cfg!(feature = "experimental-sample-runs"),
+            gather_runs: cfg!(feature = "experimental-gather-runs"),
+            gather_snap: cfg!(feature = "experimental-gather-snap"),
             share_zero_lod: cfg!(feature = "experimental-shared-zero-lod"),
+            packed_zero_lod: cfg!(feature = "experimental-packed-zero-lod"),
+            paired_zero: cfg!(feature = "experimental-paired-zero"),
+            hardware_zero_lod: cfg!(feature = "experimental-hardware-zero-lod"),
+            hardware_volume_zero: cfg!(feature = "experimental-hardware-volume-zero"),
+            array_zero_runs: cfg!(feature = "experimental-array-zero-runs"),
             level_calls: cfg!(feature = "experimental-compute-level-calls"),
             level_zero_route: cfg!(feature = "experimental-level-zero-route"),
             sample_components: cfg!(feature = "experimental-sample-components"),
             compute_root_rows: cfg!(feature = "experimental-compute-root-rows"),
             checked_cbv: cfg!(feature = "experimental-checked-cbv"),
             cbv_spans: cfg!(feature = "experimental-cbv-spans"),
+            table_rows: cfg!(feature = "experimental-table-rows"),
             fuse_products: cfg!(feature = "experimental-fused-products"),
             ordered_products: cfg!(feature = "experimental-ordered-products"),
             fuse_mad: cfg!(feature = "experimental-fused-mad"),
+            fuse_dots: cfg!(feature = "experimental-fused-dots"),
             reciprocal: cfg!(feature = "experimental-reciprocal"),
         }
     }
@@ -840,6 +889,10 @@ pub(super) fn run_with(
             };
         validate("repeated_texels", ir, &changes, plan)?;
         let start = changes.len();
+        if round == 0 && passes.ratio_residuals {
+            ratio_residuals::fold(ir, &mut changes);
+            validate("ratio_residuals", ir, &changes, plan)?;
+        }
         if round == 0 && passes.checked_wave_width && super::wave::is_compute(ir) {
             specialize_width(ir, &mut changes);
             specialized = changes.len() != start;
@@ -924,7 +977,7 @@ pub(super) fn run_with(
     }
     // Run once on the final typed graph, before emission-only plans. A
     // successful rotation removes only the private arithmetic exit.
-    if passes.rotated_exits && !passes.fuse_products {
+    if passes.rotated_exits && !passes.fuse_products && !passes.ordered_products {
         if let Some(mut rotation) = exit_tails::rotate::fold(ir, plan, &mut changes)? {
             prune(ir, &mut original, &mut changes)?;
             let mut verified =
@@ -963,14 +1016,24 @@ pub(super) fn run_with(
     // DXIL represents precise calls by metadata, not the binary
     // instruction flags. Import proves the entire compute function free
     // of such attachments before enabling this emission-only change.
-    if passes.fuse_mad && ir.can_refactor_float {
+    if (passes.fuse_mad || passes.fuse_dots) && ir.can_refactor_float {
         for i in ir.blocks.iter().flat_map(|b| &b.code) {
-            if matches!(i.op, Op::Dx { opcode: 46, .. }) {
+            let Op::Dx { opcode, .. } = i.op else {
+                continue;
+            };
+            if passes.fuse_mad && opcode == 46 {
                 plan.fuse_mad = true;
                 changes.push(Optimization::inst(
                     "fuse_mad",
                     i,
                     "contract a non-precise binary32 multiply-add",
+                ));
+            } else if passes.fuse_dots && matches!(opcode, 54..=56) {
+                plan.fuse_dots = true;
+                changes.push(Optimization::inst(
+                    "fuse_dots",
+                    i,
+                    "contract a non-precise binary32 dot in lane order",
                 ));
             }
         }
@@ -1096,7 +1159,7 @@ pub(super) fn run_with(
         select_lanes(ir, plan, true, &mut changes)?;
     }
     if passes.terminal_texture_writes && super::wave::is_compute(ir) {
-        terminal_texture_writes(ir, plan, &mut changes)?;
+        terminal_texture_writes(ir, plan, &mut changes, passes.terminal_tiles)?;
     }
     Ok(changes)
 }
@@ -1445,6 +1508,63 @@ pub(super) fn share_zero_lod(ir: &Shader, plan: &mut Plan, changes: &mut Vec<Opt
                 i,
                 "share the guarded zero-level 2D filter across repeated samples",
             ));
+            if plan.packed_zero_lod {
+                changes.push(Optimization::inst(
+                    "packed_zero_lod",
+                    i,
+                    "select mip zero directly on a tagged linear clamp plane",
+                ));
+            }
+        }
+    }
+}
+
+/// This changes spatial precision. A different caller of the same helper
+/// must never inherit a constant level from the first call.
+pub(super) fn hardware_zero_lod(
+    ir: &Shader,
+    plan: &mut Plan,
+    passes: &Passes,
+    changes: &mut Vec<Optimization>,
+) {
+    use super::bindings::ResourceKind;
+    if ir.disable_optimizations || !ir.can_refactor_float {
+        return;
+    }
+    for (b, block) in ir.blocks.iter().enumerate() {
+        if ir.sample_joins.skip_arm(b) {
+            continue;
+        }
+        for i in &block.code {
+            if !matches!(i.op, Op::Dx { opcode: 62, .. }) || bits(&ir.values, i.args[9]) != Some(0)
+            {
+                continue;
+            }
+            let id = i.result.unwrap();
+            let r = &plan.access[plan.handles[&i.args[0]]];
+            if !r.float16_filter
+                || r.comparison
+                || plan.shared_levels.contains(&id)
+                || plan.level_calls.contains(id)
+                || ir.sample_runs.contains(id)
+            {
+                continue;
+            }
+            let pass = match r.kind {
+                ResourceKind::Texture2d { component: 9 } if passes.hardware_zero_lod => {
+                    "hardware_zero_lod"
+                }
+                ResourceKind::Texture3d { component: 9 } if passes.hardware_volume_zero => {
+                    "hardware_volume_zero"
+                }
+                _ => continue,
+            };
+            plan.hardware_zero_lod.insert(id);
+            changes.push(Optimization::inst(
+                pass,
+                i,
+                "use Metal interpolation for a live linear clamp view at mip zero",
+            ));
         }
     }
 }
@@ -1478,6 +1598,7 @@ fn terminal_texture_writes(
     ir: &Shader,
     plan: &mut Plan,
     changes: &mut Vec<Optimization>,
+    tiles: bool,
 ) -> Result<()> {
     if !plan
         .access
@@ -1527,9 +1648,64 @@ fn terminal_texture_writes(
                 i,
                 "no subsequent memory operation on any path, omit the per-thread texture fence",
             ));
+            if tiles && super::texture::fixed_uav_2d(r) {
+                if let Some(earlier) = terminal_tile(ir, &ir.blocks[b].code, &stores) {
+                    for store in earlier {
+                        plan.terminal_texture_writes.insert(store.loc);
+                        changes.push(Optimization::inst(
+                            "terminal_tiles",
+                            store,
+                            "only disjoint stores follow in a terminal 2x2 UAV tile",
+                        ));
+                    }
+                }
+            }
         }
     }
     Ok(())
+}
+
+/// The caller proved that no effect follows the last store on any path.
+/// Only cross pure instructions within this block. Requiring the same SSA
+/// handle keeps descriptor selection and all access qualifiers identical.
+fn terminal_tile<'a>(
+    ir: &Shader,
+    code: &'a [Inst],
+    stores: &BTreeMap<Location, usize>,
+) -> Option<[&'a Inst; 3]> {
+    let mut effects = code.iter().rev().filter(|i| !pure(i));
+    let d = effects.next()?;
+    let c = effects.next()?;
+    let b = effects.next()?;
+    let a = effects.next()?;
+    if ![a, b, c].iter().all(|i| {
+        matches!(i.op, Op::Dx { opcode: 67, .. })
+            && i.args[0] == d.args[0]
+            && stores[&i.loc] == 1
+    }) {
+        return None;
+    }
+
+    // Both base coordinates are even, including when the shift wraps.
+    // Setting bit zero gives the other texel on that axis. Require the
+    // Cartesian product, not just four different SSA coordinate pairs.
+    let operand = |id: Id, op: u32| {
+        let i = code.iter().find(|i| i.result == Some(id))?;
+        let [lhs, rhs] = i.args[..] else { return None };
+        (ir.values[id].ty == UINT
+            && matches!(i.op, Op::Binary { code, flags: 0 } if code == op)
+            && bits(&ir.values, rhs) == Some(1))
+        .then_some(lhs)
+    };
+    let (x, y) = (a.args[1], a.args[2]);
+    let (right, bottom) = (d.args[1], d.args[2]);
+    operand(x, 7)?;
+    operand(y, 7)?;
+    (operand(right, 11)? == x
+        && operand(bottom, 11)? == y
+        && b.args[1..3] == [right, y]
+        && c.args[1..3] == [x, bottom])
+        .then_some([a, b, c])
 }
 
 /// An indexed draw directory and the original table are immutable for a draw.

@@ -50,19 +50,25 @@ struct Reader<'a> {
 }
 
 impl Reader<'_> {
+    #[inline]
     fn read(&mut self, n: u32) -> Result<u64> {
         self.bits
             .read(n)
             .ok_or_else(|| invalid("truncated bitstream"))
     }
 
+    #[inline]
     fn vbr(&mut self, n: u32) -> Result<u64> {
         if !(2..=32).contains(&n) {
             return Err(invalid("bad VBR width"));
         }
         let high = 1 << (n - 1);
-        let mut result = 0;
-        for shift in (0..64).step_by((n - 1) as usize) {
+        let first = self.read(n)?;
+        if first < high {
+            return Ok(first);
+        }
+        let mut result = first & (high - 1);
+        for shift in (n - 1..64).step_by((n - 1) as usize) {
             let part = self.read(n)?;
             let low = part & (high - 1);
             if low > (u64::MAX >> shift) {

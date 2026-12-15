@@ -296,7 +296,7 @@ fn checked_module(
 
 fn compile(
     req: &CompileRequest<'_>,
-    passes: Passes,
+    mut passes: Passes,
     dumps: Option<&mut (String, String)>,
     helper: Option<ShaderStage>,
 ) -> Result<Translation> {
@@ -305,6 +305,17 @@ fn compile(
         request::entry(&module, e)?;
     }
     let opts = req.options;
+    // Contraction can suppress an intermediate overflow; reassociation can
+    // introduce one. Respect the request before choosing a rounding schedule.
+    if opts.compatibility_flags & crate::compat::DISABLE_NAN_INF_OPTIMIZATION != 0 {
+        passes.ratio_residuals = false;
+        passes.fuse_products = false;
+        passes.ordered_products = false;
+        passes.fuse_dots = false;
+        passes.fuse_mad = false;
+        passes.hardware_zero_lod = false;
+        passes.hardware_volume_zero = false;
+    }
     if req.local_root_signature.is_some()
         || opts.ray_tracing.is_some()
         || opts.hit_group_type.is_some()
@@ -542,8 +553,8 @@ fn plan_emission(
                 emit::RecordReads::refine_compute(ir, plan, passes, optimizations);
             }
         }
-        if passes.cbv_spans {
-            emit::CheckedCbv::mark_spans(ir, plan, optimizations);
+        if passes.cbv_spans && !passes.table_rows {
+            emit::CheckedCbv::mark_spans(ir, plan, optimizations, false);
         }
         if passes.shared_vectors {
             plan.memory.plan_vectors(ir, optimizations);
@@ -557,10 +568,16 @@ fn plan_emission(
         if passes.fuse_products {
             plan.fusions = fused::derive(ir, optimizations);
         } else if passes.ordered_products && plan.memory.masked_sync.is_none() {
-            plan.fusions = fused::weighted::derive(ir, optimizations);
+            plan.fusions = fused::weighted::derive(ir, plan, optimizations);
         }
         if passes.loop_values {
             plan.loop_values = optimize::LoopValues::derive(ir, plan, optimizations);
+        }
+        if passes.gather_snap && !ir.disable_optimizations {
+            texture::plan_gather_snap(ir, plan, optimizations);
+        }
+        if passes.gather_runs && !passes.loop_values && !passes.sample_join {
+            plan.gather_runs = emit::GatherRuns::derive(ir, plan, optimizations);
         }
         if passes.sample_runs {
             ir.sample_runs = emit::SampleRuns::derive(ir, plan, optimizations);
@@ -574,6 +591,7 @@ fn plan_emission(
             );
         }
         if passes.share_zero_lod {
+            plan.packed_zero_lod = passes.packed_zero_lod && plan.plane_fma;
             optimize::share_zero_lod(ir, plan, optimizations);
         }
         if passes.level_calls {
@@ -582,8 +600,17 @@ fn plan_emission(
                 plan.level_calls.route_zero(ir, optimizations);
             }
         }
+        if passes.hardware_zero_lod || passes.hardware_volume_zero {
+            optimize::hardware_zero_lod(ir, plan, &passes, optimizations);
+        }
         if passes.sample_components {
             texture::LevelCalls::plan_components(ir, plan, optimizations);
+        }
+        if passes.paired_zero && passes.hardware_zero_lod && !passes.loop_values && !passes.sample_join {
+            plan.paired_zero = emit::PairedZero::derive(ir, plan, optimizations);
+        }
+        if passes.array_zero_runs && !passes.loop_values && !passes.sample_join {
+            plan.array_levels = emit::ArrayLevels::derive(ir, plan, optimizations);
         }
         if passes.ordered_levels || passes.cube_width {
             texture::LevelCalls::plan_ordinary(ir, plan, passes, optimizations);
@@ -661,6 +688,25 @@ fn plan_emission(
         && (passes.coordinate_casts || passes.coordinate_fractions)
     {
         optimize::coordinate_bounds(ir, plan, passes, optimizations);
+    }
+    if passes.table_rows && (stage == ShaderStage::Compute || ordinary_draw) {
+        emit::CheckedCbv::mark_spans(ir, plan, optimizations, true);
+    }
+    if passes.draw_half_carry
+        && ordinary_draw
+        && stage != ShaderStage::Compute
+        && !ir.disable_optimizations
+    {
+        for i in ir.blocks.iter().flat_map(|b| &b.code) {
+            if matches!(i.op, ir::Op::Dx { opcode: 131, .. }) {
+                plan.half_widen = math::HalfWiden::Carry;
+                optimizations.push(Optimization::inst(
+                    "draw_half_carry",
+                    i,
+                    "widen a finite half and restore the original exponent-31 sign and payload",
+                ));
+            }
+        }
     }
     if passes.observed_halves && stage == ShaderStage::Compute {
         plan.observed_halves = optimize::ObservedHalves::derive(ir, plan, optimizations);

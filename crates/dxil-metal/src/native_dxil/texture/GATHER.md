@@ -58,6 +58,15 @@ gives the same value.
    half a texel from either change of footprint. Keep the native compiler's
    safe math and explicit FMA.
 
+`experimental-gather-snap` replaces step 2 in compute shaders. Multiply
+the reduced coordinate by `256*N` and add `3*2^22` in one FMA. The
+result lies in `[2^23, 2^24]`, where every integer is representable.
+The bias and the half-texel shift of 128 are even, so ties round in
+the same direction. In this range the float bits advance by one per
+integer, including the upper endpoint. Add 128, shift right by eight,
+then subtract the shifted bias to obtain the signed right tap. Steps
+1, 3 and 4 are shared with the cell test.
+
 One zero-offset Metal gather now fetches the exact neighborhood using the
 original sampler. This preserves independent per-tap addressing, border
 values, format conversion, component defaults and view swizzles. D3D
@@ -73,6 +82,16 @@ test checks large gradients and alternating null descriptors with a
 trilinear sampler whose minimum LOD is one. See Apple's
 [MSL specification](https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf)
 §§6.13 and 8 and the [view minimum LOD rules](https://developer.apple.com/documentation/metal/mtltextureviewdescriptor/minlod).
+
+## Repeated color gathers
+
+`experimental-gather-runs` shares the live null check and snapped footprints
+for 3 to 16 fixed compute gathers using the same 2D float view and sampler.
+Only identical SSA coordinates and offsets reuse a footprint. The pass keeps
+the original gather order and channels, and stops before an operation other
+than a gather or extract, or a gather that consumes a local extract.
+`dispatch_gather_runs` checks all four channels against the CPU tap oracle,
+including dynamic offsets, boundaries, addressing modes and a null view.
 
 ## Limits and integration
 

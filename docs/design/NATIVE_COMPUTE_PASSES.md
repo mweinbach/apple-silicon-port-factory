@@ -41,6 +41,21 @@ no eligible sites.
   points. It declines a conflicting product contraction, a new side
   exit or an intervening collective. The compiler rechecks the rewritten
   graph and the saved proof before emitting code.
+* `experimental-repeated-diamonds` recognizes a conditional calculation
+  that runs on one path and then again on every path. The
+  [matcher](../../crates/dxil-metal/src/native_dxil/optimize/repeated_diamonds.rs)
+  compares the operands, operations, edges and incoming PHI values.
+  It can reuse the mandatory calculation before the outer decision.
+  A guarded divide stays inside its arm and optional reads stay under
+  their original condition. Check both outcomes, including a zero
+  denominator on the path that skips division.
+* `experimental-octahedral-coordinates` recognizes a bounded pair of
+  masked integers decoded with separate binary32 multiplies and adds.
+  The [coordinate proof](../../crates/dxil-metal/src/native_dxil/optimize/octahedral.rs)
+  derives the exact grid for the two signed coordinates. It can replace
+  the conditional fold with two signed minima. A product outside the
+  proven range, a different rounding sequence or a precise operation
+  can invalidate that identity. Exercise the diagonal and both zero signs.
 
 Specializing a guest shader requires device evidence. An x86 ordering
 setting governs the host code that submits the work. It cannot justify
@@ -70,12 +85,83 @@ overflow keep the original access plan. Run
 [the prefix tests](../../crates/dxil-metal/src/native_dxil/tests/gpu/cbv_spans.rs)
 with null bindings and every byte limit in the fixture.
 
+`experimental-table-rows` applies the same short-buffer fallback to
+compute and ordinary graphics shaders without requiring a structured
+buffer. It takes precedence over `experimental-cbv-spans`. For a static
+row with two or more live words, one check covers the last live word.
+For example, Y and W need 16 bytes, even though the shader reads only
+eight. Neither path reads X or Z. Dynamic rows, root descriptors and
+possible atomic aliases keep their existing checks. The extra helper
+can cost more than it saves on a small shader. Compare both builds on
+the same dispatch or draw.
+
+`experimental-half-carry` for compute and `experimental-draw-half-carry`
+for ordinary graphics stages use the same binary16 widening helper.
+The helper maps exponent 31 to 15 before widening, then restores the
+high exponent bit in the binary32 result. This keeps signaling NaN bits
+out of the numeric conversion and preserves the payload even when a
+shader reinterprets the result as an integer. Neither option changes
+the precision of subsequent arithmetic.
+
 `experimental-observed-halves` allows native half widening only when
 the [use analysis](../../crates/dxil-metal/src/native_dxil/optimize/observed_halves.rs)
 proves the NaN payload unobservable. An escaping bit pattern keeps the
 payload-preserving conversion. Check both zero signs, subnormals,
 infinities and every NaN encoding. This option leaves accumulator
 precision unchanged.
+
+### Output arithmetic
+
+Test `experimental-fused-products`, `experimental-fused-mad` and
+`experimental-reciprocal` separately and together. They change the
+rounding points of fast multiply-add pairs, non-precise FMad calls
+and eligible fast divisions respectively. The reciprocal helper
+keeps direct division outside its denominator range. Even inside that
+range a correctly rounded reciprocal can move a binary16 store from
+`0x3c92` to `0x3c93`. Compare both paths against their own arithmetic
+models before checking the final bytes against the reference.
+
+`experimental-fused-dots` contracts non-precise `dot2`, `dot3` and
+`dot4` calls in compute functions that permit refactoring. It rounds
+the X product first, then accumulates Y, Z and W in order with `fma`.
+For example, a Y product of `(1 + 2⁻²³)(1 − 2⁻²³)` added to −1 leaves
+−2⁻⁴⁶. Swapping X and Y gives +0 instead. `dot_chain_residuals` checks
+each lane on Metal against the same cases as the solver. Precise calls
+and requests with `DISABLE_NAN_INF_OPTIMIZATION` keep separate rounding
+for both dots and FMad.
+
+`experimental-ratio-residuals` groups `(1 - x) - y` as `1 - (x + y)`
+when two fast scalar divisions use the same dynamic divisor in a
+compute block. Both subtractions must allow refactoring, be adjacent
+and have matching fast flags. The first result must have one use.
+`DISABLE_NAN_INF_OPTIMIZATION` vetoes the rewrite.
+
+This changes rounding. For `x = y = 2⁻²⁵`, grouping gives the exact
+answer. For `x = 0.5` and `y = 2⁻²⁵`, the original order is exact.
+If the rounded ratios are nonnegative and sum to at most one, both
+orders have absolute error at most 2⁻²⁴ under round-to-nearest.
+A shared divisor alone does not imply that range. The bound does
+not cover later arithmetic or guarantee identical stored bytes.
+`dispatch_ratio_residuals` compares both orders with a CPU model.
+
+`experimental-ordered-products` tests a different rounding schedule.
+For a compute shader that permits refactoring, the
+[use analysis](../../crates/dxil-metal/src/native_dxil/fused/weighted.rs)
+can combine four to eight fast scalar products into a chain of FMAs.
+It retains the last rounded product. Intermediate products must have
+one consumer, and all paths from the selected sum must lead to output
+data. A use in an address, predicate, mask or wave operation blocks the
+rewrite. Only enabled store components count as output. A UAV read
+can observe an earlier store through another binding, so the pass
+skips shaders with UAV reads, atomics, coherent UAVs or dynamic UAV
+indices. Rotation of loop exits requires the split schedule. A precise
+shader retains its original evaluation. The NaN/Inf compatibility
+flag disables both product contraction passes.
+
+Compare fast-mode results with an independent model of **each** order.
+The two orders can produce different low bits. Test precise and exactly
+representable inputs against the converter as well. Keep strict output
+differences in the record even if the alternate schedule was permitted.
 
 ## Packed texture reads
 
@@ -138,6 +224,15 @@ other texels and that sample, the missing result cannot always be
 recovered. This counterexample concerns the constructed inputs. It
 does not estimate a mismatch rate in a game.
 
+The [expanded plane test](../../tools/shader-promotion/filter-layers/README.md)
+checks a different path. A full-precision texture carries RGB and a
+bound on the significant bits needed for each XY plane. The GPU samples
+two planes and checks the exactness of their difference before a final
+FMA. The test includes a case where both hardware samples are exact
+but rounding the difference changes the color. A live implementation
+also needs fresh data, a matching view and sampler, an exact fallback,
+and a measurement that includes preparation and synchronization.
+
 ### Sharing code for explicit levels
 
 `experimental-compute-level-calls` lets fixed compute sites share a
@@ -145,6 +240,48 @@ does not estimate a mismatch rate in a game.
 `experimental-shared-zero-lod` handles repeated level-zero calls. Each
 caller still performs its own sample under its original guard.
 
+* `experimental-packed-zero-lod` skips mip selection for tagged 2D
+  views with a zero view floor, +0 bias, zero sampler minimum, linear
+  min/mag and clamp-to-edge on both axes. It checks those fields at
+  each call. The original snapped coordinates, active texel reads and
+  exact planar accumulator still determine the color. Extended limits
+  and other address modes use the general filter. Run `packed_zero_endpoint`
+  on a Metal device to exercise rebinding and the fallback in one PSO.
+* `experimental-hardware-zero-lod` opts into Metal's interpolation
+  precision for explicit +0 compute samples on tagged 2D planes. The
+  live guard requires zero view floor, +0 bias, zero minimum, ordinary
+  nearest or linear mip selection, linear min/mag and XY clamp. It runs
+  after null and projection checks and preserves the literal offset.
+  Precise functions and `DISABLE_NAN_INF_OPTIMIZATION` veto the pass.
+  The mip is provably zero, but hardware can round a channel differently
+  from the integer filter. `hardware_zero_endpoint` checks those samples
+  against direct Metal reads and the fallback against the CPU model.
+* `experimental-array-zero-runs` shares a live descriptor check across
+  four to eight explicit +0 compute samples on one fixed 2D array and
+  sampler pair. The direct path needs a non-null, untagged view with no
+  floor and a zero sampler bias and minimum. It computes each array layer
+  and offset at the original sample site. A later coordinate can depend on
+  an earlier result. Other bindings use the original per-sample checks.
+* `experimental-paired-zero` shares checks across straight-line runs with
+  at least four calls each to two fixed texture and sampler pairs. It needs
+  `experimental-hardware-zero-lod` permission. A live point-clamp first
+  pair uses an integer texel read after snapping to the 1/256 grid. A live
+  linear-clamp second pair uses hardware sampling. Both need tagged views,
+  ordinary mip limits, zero floor, bias and minimum. Any miss, including a
+  swap of filter roles, executes the original sequence. Neither path moves
+  a sample across dependent arithmetic.
+* `experimental-hardware-volume-zero` independently allows that rounding
+  for explicit +0 compute samples on tagged 3D textures. All three axes
+  must clamp. Volume runs and shared level helpers keep their own filters.
+  `hardware_volume_endpoint` exercises the same PSO with different depths,
+  untagged views, null descriptors and a wrapped depth axis.
+* `experimental-level-zero-route` reuses the hardware fetch in an
+  outlined, non-cube compute group whose explicit levels are all +0.
+  The extra route checks the live view metadata, sampler bias and
+  minimum after the null check. Even a literal −0 level prevents that
+  specialization. At a fractional sampler minimum, compare the tagged
+  packed path with the exact CPU result and the converter with a direct
+  Metal sample. Record any hardware rounding differences separately.
 * `experimental-sample-components` limits the return value of either
   shared function to the shortest leading vector that covers **all**
   uses at **all** its call sites. Red plus blue requires RGB. Any use of
@@ -172,7 +309,49 @@ of 2D sites with different component masks. Run the device comparisons with the 
 original inputs and fresh caches for each compiler. Compare against
 both the unoptimized native output and the independent reference.
 
+`experimental-terminal-tiles` extends the final texture store check to
+four writes through one fixed 2D UAV handle. Each base coordinate must
+be a left shift by one. Setting the low bit selects the next texel, even
+if the shift wrapped. The four stores must cover the tile in row order,
+with only pure instructions between them and no later effect on any
+successor path. This removes three per-thread fences. It keeps all four
+writes, null checks and any earlier fence protecting a read. The proof
+concerns one thread and makes no claim about other threads' coordinates.
+Run `dispatch_terminal_tiles` and `reference_terminal_tiles` on Metal.
+
 ## Run focused checks
+
+With Python 3.9+ and `z3-solver` installed, run the
+[offline math checks](../../tools/shader-promotion/prove_compute_math.py):
+
+```sh
+python3 tools/shader-promotion/prove_compute_math.py
+```
+
+The solver checks table byte limits and word indices for every multiword
+mask and arbitrary 32-bit row and size inputs. It also compares the
+half-carry result with IEEE widening and explicit exponent-31 bits for
+every packed operand, including unrelated upper bits. Run
+`dispatch_cbv_spans` and `half_widen_preserves_every_encoding` on hardware
+to test the generated Metal as well.
+
+The solver checks every nonnegative binary32 product up to 2 for the
+split decode, then checks both folded output words on the resulting
+grid. The mip check verifies that the extra hardware route excludes
+packed views and selects +0 with or without a view floor. A separate
+check proves that the tagged route selects mip zero with linear clamp
+on both axes. The plane test enumerates all 65,536 XY fraction pairs
+and uses directed rounding
+to check the subtraction guard. `unsat` means no counterexample exists
+under the stated assumptions. Sixteen witnesses must return `sat`,
+including a four-product sum that gives +0 with split operations and
+−2⁻⁴⁶ with FMAs. For each of 10, 6 and 5 fraction bits, two examples
+show a one-step change in a nearest-even store. One contracts a multiply
+and add. The other reverses two FMAs with the same starting value.
+Counting FMAs alone cannot establish parity. A solver timeout fails the check.
+These checks assume
+IEEE arithmetic. Run the device tests to check actual shader lowering
+and texture hardware.
 
 From the repository root on a Metal development Mac, use one build job
 and one test thread. Run the same cases first with the default features
@@ -194,6 +373,13 @@ cargo test --locked -j 1 -p dxil-metal --lib --target aarch64-apple-darwin \
   --features experimental-cbv-spans,experimental-zero-offset-axis,experimental-projected-planes,experimental-unscaled-planes \
   -- dispatch_cbv_spans fixed_axis_matches_independent_addressing \
   exact_unscaled_fractions_with_and_without_projection --ignored --test-threads=1
+cargo test --locked -j 1 -p dxil-metal --lib --target aarch64-apple-darwin \
+  --features experimental-repeated-diamonds,experimental-octahedral-coordinates,experimental-level-zero-route,experimental-ordered-products \
+  -- compare_product_orders repeated_guarded_divisions checked_coordinate_folds \
+  reciprocal_bounds_and_fallback exact_fused_residuals mad_table_residuals_and_precise_veto \
+  dot_chain_residuals \
+  live_zero_route packed_zero_endpoint hardware_zero_endpoint shared_zero::repeated_planes shared_zero::rgb_planes \
+  --ignored --test-threads=1
 ```
 
 Run device cases first in a fresh process with both validation layers

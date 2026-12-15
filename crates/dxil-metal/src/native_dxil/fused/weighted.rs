@@ -4,7 +4,8 @@
 //! the first. Each consumed product has one use. Retain all input loads,
 //! the last rounded product, and the verified SSA for other analyses.
 use super::*;
-use crate::native_dxil::wave;
+use crate::native_dxil::{bindings::Plan, wave};
+use crate::DescriptorRangeType as Class;
 
 #[derive(Clone, Debug)]
 pub(in crate::native_dxil) struct Chain {
@@ -64,7 +65,10 @@ fn usages(ir: &Shader) -> Vec<Usage> {
                     Op::Dx { opcode: 67, .. } => (4..8).contains(&k),
                     Op::Dx {
                         opcode: 69 | 140, ..
-                    } => (3..7).contains(&k),
+                    } => {
+                        (3..7).contains(&k)
+                            && ir.uint(i.args[7]).is_ok_and(|m| m & (1 << (k - 3)) != 0)
+                    }
                     _ => false,
                 };
                 work.push((v, if data { OUTPUT } else { OTHER }));
@@ -181,6 +185,7 @@ fn pair(nodes: &Nodes, uses: &[Usage], sum: &Node) -> Option<(Id, Fused)> {
 
 pub(in crate::native_dxil) fn derive(
     ir: &Shader,
+    plan: &Plan,
     changes: &mut Vec<Optimization>,
 ) -> BTreeMap<Id, Action> {
     let mut actions = BTreeMap::new();
@@ -188,6 +193,13 @@ pub(in crate::native_dxil) fn derive(
         || ir.disable_optimizations
         || !wave::is_compute(ir)
         || !ir.refined.is_empty()
+        // A later load can turn a stored bit into an address or branch
+        // condition. Even distinct UAV selections can name the same data.
+        || plan.access.iter().any(|r| {
+            r.class == Class::Uav
+                && (r.read || r.atomic || r.globally_coherent || r.index_value.is_some()
+                    || r.guarded_index() || r.nonuniform)
+        })
     {
         return actions;
     }

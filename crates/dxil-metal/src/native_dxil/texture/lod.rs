@@ -4,6 +4,61 @@
 use super::*;
 
 mod level_calls;
+
+pub(in crate::native_dxil) fn paired_guard(s: &mut String, view: &str, state: &str, point: bool) {
+    let filter = if point {
+        "(smp.spatial & 255ul) == 0ul && t.tex.get_width() <= 16384u && t.tex.get_height() <= 16384u"
+    } else {
+        "(smp.spatial & 255ul) == 1ul"
+    };
+    writeln!(
+        s,
+        "  {{
+    constant auto& t = {view};
+    if (is_null_texture(t.tex)) pf_pair = false;
+    else {{
+      constant auto& smp = {state};
+      pf_pair = pf_pair && uint(t.meta >> 32) != 0u && uint(t.meta) == 0u &&
+                {ZERO_BIAS_AND_MIN} && {ORDINARY_MIP} && {filter};
+    }}
+  }}"
+    )
+    .unwrap();
+}
+
+pub(in crate::native_dxil) fn paired_sample(
+    s: &mut String,
+    ir: &Shader,
+    plan: &Plan,
+    i: &Inst,
+    point: bool,
+) -> Result<()> {
+    let id = i.result.unwrap();
+    let r = &plan.access[plan.handles[&i.args[0]]];
+    let uv = shape(r.kind)?.sample_spatial(ir, &i.args[2..6])?;
+    let suffix = plan
+        .sample_components
+        .get(&id)
+        .copied()
+        .unwrap_or_default()
+        .suffix();
+    if point {
+        writeln!(
+            s,
+            "      uint2 size(t.tex.get_width(), t.tex.get_height());
+      v{id} = t.tex.read(pf_snapped_point({uv}, size), 0u){suffix};"
+        )
+        .unwrap();
+    } else {
+        writeln!(
+            s,
+            "      v{id} = t.tex.sample(smp.state, {uv}, level(0.0f)){suffix};"
+        )
+        .unwrap();
+    }
+    Ok(())
+}
+
 pub(in crate::native_dxil) use level_calls::LevelCalls;
 
 impl Shape {
@@ -65,6 +120,10 @@ static __attribute__((noinline)) float4 {name}(
 // In an ordinary limits word these bits cover the complete bias and
 // lower endpoint. An extended word has a different layout.
 const ZERO_BIAS_AND_MIN: &str = "(smp.meta & ((1ul << 44) - 1ul)) == 0ul";
+
+// Native sampler tags A1 and A3 encode ordinary linear and nearest mips.
+// Exclude anisotropy and extended limits even if their low bits look ordinary.
+const ORDINARY_MIP: &str = "((smp.meta >> 56) == 0xa1ul || (smp.meta >> 56) == 0xa3ul)";
 
 pub(super) enum Operation {
     Level(String),
@@ -557,6 +616,9 @@ pub(in crate::native_dxil) fn shared_zero_lod(
     if plan.shared_zero_lod.is_empty() {
         return Ok(());
     }
+    if plan.paired_zero.active() {
+        s.push_str(include_str!("snapped_point.metal"));
+    }
     let mut emitted = [false; 2];
     for i in ir.blocks.iter().flat_map(|b| &b.code) {
         let Some(&floor) = i.result.and_then(|id| plan.shared_zero_lod.get(&id)) else {
@@ -588,10 +650,38 @@ static __attribute__((noinline)) {ty} {name}(
     constant PFSampler& smp, float2 pf_pos) {{
   if (t.meta == 0ul && {ZERO_BIAS_AND_MIN}) {{
     return t.tex.sample(smp.state, pf_pos, level(0.0f), int2(0, 0)){channels};
-  }}
-  float4 pf_out;"
+  }}"
         )
         .unwrap();
+        if plan.hardware_zero_lod.contains(&i.result.unwrap()) {
+            writeln!(
+                s,
+                "  if (uint(t.meta >> 32) != 0u && uint(t.meta) == 0u && {ZERO_BIAS_AND_MIN} &&
+      {ORDINARY_MIP} && (smp.spatial & 255ul) == 1ul) {{
+    return t.tex.sample(smp.state, pf_pos, level(0.0f), int2(0, 0)){channels};
+  }}"
+            )
+            .unwrap();
+        }
+        if plan.packed_zero_lod {
+            // An ordinary zero minimum and bias, with no view floor, give
+            // mip zero regardless of the upper limit. The low byte selects
+            // linear min and mag and clamp on X/Y. No tap can hit a border.
+            // Keep the same snapped axes, active reads and exact fallback.
+            writeln!(
+                s,
+                "  uint word = uint(smp.meta >> 32);
+  if (uint(t.meta >> 32) != 0u && uint(t.meta) == 0u && {ZERO_BIAS_AND_MIN} &&
+      word != 0u && (word >> 24) != 0x4eu && (smp.spatial & 255ul) == 1ul) {{
+    int3 extent(t.tex.get_width(0u), t.tex.get_height(0u), 1u);
+    auto tex = t.tex;
+    auto read_texel = [&](uint3 p) {{ return tex.read(p.xy, 0u); }};
+    return pf_plane_spatial(float3(pf_pos, 0.5f), extent, int3(0), 1u, true, float4(0.0f), read_texel, (uint(t.meta >> 32) & 255u) == 26u){channels};
+  }}"
+            )
+            .unwrap();
+        }
+        s.push_str("  float4 pf_out;\n");
         let level = format!("{} + pf_bias", value(ir, i.args[9])?);
         lower(
             s,
@@ -906,6 +996,17 @@ fn lower(
             writeln!(
                 s,
                 "      if ((pf_sampler_limits == 0u) | ((t.meta == 0ul) & ({ZERO_BIAS_AND_MIN}))) {{"
+            )
+            .unwrap();
+        } else if !helper && plan.hardware_zero_lod.contains(&id) {
+            // Reuse the original fetch: it includes the literal offset and
+            // any projected mip. The null and projection checks dominate it.
+            // Two filter bits followed by three address bits per spatial axis.
+            let mask = (1u32 << (2 + 3 * dim.axes)) - 1;
+            writeln!(
+                s,
+                "      if (pf_sampler_limits == 0u || (pf_packed && uint(t.meta) == 0u &&
+          {ZERO_BIAS_AND_MIN} && {ORDINARY_MIP} && (smp.spatial & {mask}ul) == 1ul)) {{"
             )
             .unwrap();
         } else {

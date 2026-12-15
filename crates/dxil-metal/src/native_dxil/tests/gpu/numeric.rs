@@ -226,6 +226,61 @@ fn fractional_parts_and_saturating_casts_preserve_defined_bits() {
     }
 }
 
+fn widened_bits(h: u32) -> u32 {
+    // Keep the sign and all ten fraction bits, including signaling payloads.
+    if h & 0x7fff > 0x7c00 {
+        ((h & 0x8000) << 16) | 0x7f80_0000 | ((h & 0x3ff) << 13)
+    } else {
+        unpack(h).to_bits()
+    }
+}
+
+#[test]
+#[ignore = "requires a physical Metal 4 device"]
+fn draw_half_carry_preserves_every_encoding() {
+    // One point per pixel. Complement the high half so both inputs sweep
+    // every encoding and an untouched, zero-filled pixel can never match.
+    const POINTS: &str = r#"
+struct HalfPoint {
+    float4 position [[position]];
+    float size [[point_size]];
+    uint bits [[user(pf_texcoord_0)]];
+};
+vertex HalfPoint half_point(uint i [[vertex_id]]) {
+    float2 xy = (float2(i & 255u, i >> 8) + 0.5f) / 128.0f - 1.0f;
+    return {float4(xy.x, -xy.y, 0.5f, 1.0f), 1.0f, i | (~i << 16)};
+}
+"#;
+    let g = Gpu::new();
+    let opts = CompileOptions::default();
+    let code = include_bytes!("../../fixtures/draw_half.dxil");
+    let req = CompileRequest::new(code, None, &opts);
+    for draw_half_carry in [false, true] {
+        let passes = Passes {
+            draw_half_carry,
+            ..Passes::NONE
+        };
+        let t = translate_with_passes(&req, passes).unwrap();
+        let [pixels] = draw::pixels(
+            &g,
+            t,
+            (POINTS, "half_point"),
+            (MTLPrimitiveType::Point, 65536),
+            256,
+            MTLPixelFormat::RG32Uint,
+        );
+        assert_eq!(pixels.len(), 65536 * 2);
+        for (i, pair) in pixels.chunks_exact(2).enumerate() {
+            let h = i as u32;
+            assert_eq!(
+                pair,
+                [widened_bits(h), widened_bits(h ^ 0xffff)],
+                "half {h:#06x}"
+            );
+        }
+    }
+}
+
 #[test]
 #[ignore = "requires physical Metal 4 and the Metal compiler"]
 fn half_widen_preserves_every_encoding() {
@@ -257,13 +312,7 @@ fn half_widen_preserves_every_encoding() {
             assert_eq!(original.len(), trial.len());
             for (lane, input) in inputs.iter().enumerate() {
                 let h = input[1] & 0xffff;
-                // For NaNs, retain the sign and all ten fraction bits exactly as
-                // the integer implementation does, including signaling payloads.
-                let expected = if h & 0x7fff > 0x7c00 {
-                    ((h & 0x8000) << 16) | 0x7f80_0000 | ((h & 0x3ff) << 13)
-                } else {
-                    unpack(h).to_bits()
-                };
+                let expected = widened_bits(h);
                 let at = lane * 16;
                 assert_eq!(trial[at + 1], expected, "half input {:#010x}", input[1]);
                 assert_eq!(&trial[at..at + 16], &original[at..at + 16], "lane {lane}");

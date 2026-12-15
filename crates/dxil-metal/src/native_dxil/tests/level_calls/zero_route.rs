@@ -89,6 +89,39 @@ fn reuse_only_the_existing_zero_level_hardware_fetch() {
 }
 
 #[test]
+fn negative_zero_is_not_a_literal_positive_zero_group() {
+    let root = sample_run::layout();
+    let mut ir = imported(shared_zero::CODE);
+    let negative_zero = ir.values.len();
+    ir.values.push(ir::Value {
+        ty: ir::FLOAT,
+        data: ir::Data::Bits(0x8000_0000),
+    });
+    for i in ir.blocks.iter_mut().flat_map(|b| &mut b.code) {
+        if matches!(i.op, Op::Dx { opcode: 62, .. })
+            && optimize::bits(&ir.values, i.args[9]) == Some(0)
+        {
+            i.args[9] = negative_zero;
+        }
+    }
+    let mut plan = verify::prepare(&mut ir, Some(&root)).unwrap();
+    link_access(&mut ir, Some(&root), &mut plan, Some(GATED)).unwrap();
+    let mut changes = Vec::new();
+    plan_emission(
+        &mut ir,
+        &mut plan,
+        ShaderStage::Compute,
+        false,
+        GATED,
+        &mut changes,
+    );
+    let text = emit::source(&ir, &plan, "negative_zero").unwrap();
+    assert!(text.contains(" pf_compute_level") && text.contains("0x80000000u"));
+    assert!(!text.contains(TEST));
+    assert!(!changes.iter().any(|c| c.pass == "level_zero_route"));
+}
+
+#[test]
 fn reject_a_changed_level_in_a_nonleader_call() {
     let root = sample_run::layout();
     let mut ir = imported(shared_zero::CODE);

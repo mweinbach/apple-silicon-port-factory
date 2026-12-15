@@ -1,4 +1,4 @@
-//! Common proof for explicit samples scheduled after binding resolution.
+//! Common proof for explicit samples and gathers scheduled after binding resolution.
 //! The descriptor, its bytecode use and its access row are never replaced.
 use super::{Plan, Shader};
 use crate::native_dxil::{
@@ -37,9 +37,21 @@ pub(in crate::native_dxil) struct Level<'a> {
 
 impl<'a> Level<'a> {
     pub fn fixed(ir: &Shader, plan: &'a Plan, i: &'a Inst) -> Option<Self> {
-        if !matches!(i.op, Op::Dx { opcode: 62, .. })
-            || ir.values[i.result?].ty != Ty::Resource(Scalar::F32)
-        {
+        if !matches!(i.op, Op::Dx { opcode: 62, .. }) {
+            return None;
+        }
+        Self::pair(ir, plan, i)
+    }
+
+    pub(super) fn gather(ir: &Shader, plan: &'a Plan, i: &'a Inst) -> Option<Self> {
+        if !matches!(i.op, Op::Dx { opcode: 73, .. }) {
+            return None;
+        }
+        Self::pair(ir, plan, i)
+    }
+
+    fn pair(ir: &Shader, plan: &'a Plan, i: &'a Inst) -> Option<Self> {
+        if ir.values[i.result?].ty != Ty::Resource(Scalar::F32) {
             return None;
         }
         let image = &plan.access[plan.handles[&i.args[0]]];

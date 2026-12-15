@@ -8,27 +8,33 @@ use super::{
 };
 use std::fmt::Write;
 
+mod array_levels;
 mod checked_cbv;
 mod constant_rows;
 mod constant_srv;
 mod entry_words;
 mod fixed_level;
 mod flow;
+mod gather_runs;
 mod gradients;
 mod null_regions;
+mod paired_zero;
 mod record_reads;
 mod sample_join;
 mod sample_run;
 mod structured_words;
 mod unit_cube;
 mod word_span;
+pub(super) use array_levels::ArrayLevels;
 pub(super) use checked_cbv::CheckedCbv;
 pub(super) use constant_rows::ConstantRows;
 pub(super) use constant_srv::ConstantSrvs;
 pub(super) use entry_words::EntryWords;
 pub(super) use fixed_level::Level as FixedLevel;
 pub(super) use flow::{FragmentTail, QuadReadLoops};
+pub(super) use gather_runs::GatherRuns;
 pub(super) use null_regions::NullRegions;
+pub(super) use paired_zero::PairedZero;
 pub(super) use record_reads::RecordReads;
 pub(super) use sample_join::SampleJoins;
 pub(super) use sample_run::SampleRuns;
@@ -166,7 +172,7 @@ pub(super) fn preamble_for(plan: &Plan) -> String {
     if plan.constant_srvs.active() {
         plan.constant_srvs.declare(&mut s);
     }
-    if needs_partial_record(plan) {
+    if needs_partial_record(plan) || plan.checked_cbv.needs_helper() {
         s.push_str(include_str!("emit/partial_record.metal"));
     }
     if !plan.constant_cbv.is_empty() || plan.constant_srvs.active() {
@@ -529,12 +535,12 @@ pub(super) fn body_with(
     plan.texture_updates.verify(ir, plan)?;
     plan.memory.verify_private_tables(ir)?;
     plan.output_vectors.declare(s, ir)?;
-    let mut blocks = Vec::new();
+    let mut blocks = Vec::with_capacity(ir.blocks.len());
     let mut prefixes = ir.null_regions.splits();
     let mut split = None;
     for (n, b) in ir.blocks.iter().enumerate() {
         let mut collective = String::new();
-        let mut text = String::new();
+        let mut text = String::with_capacity(32 * b.code.len());
         let needs_mask =
             masked && !plan.fragment_tail.blocks.contains(&n) && !plan.quad_read_loops.contains(n);
         let comment = if needs_mask {
@@ -630,6 +636,14 @@ pub(super) fn body_with(
                 {
                     continue;
                 }
+                if matches!(i.op, Op::Dx { opcode: 73, .. })
+                    && plan
+                        .gather_runs
+                        .emit(&mut text, ir, plan, &b.code, id)
+                        .map_err(|e| e.at(i.loc))?
+                {
+                    continue;
+                }
                 if let Some(site) = gradients.get(&id) {
                     sites.push(site.info);
                     if site.info.masked {
@@ -712,7 +726,15 @@ pub(super) fn body_with(
                 writeln!(text, "if (v{flag} {test} 0u) {{ // guarded shared store").unwrap();
             }
             let finish = plan.loop_values.open(&mut text, n, index);
+            if matches!(i.op, Op::Dx { opcode: 62, .. }) {
+                plan.array_levels.open(&mut text, ir, plan, &b.code[index..])?;
+                plan.paired_zero.open(&mut text, ir, plan, &b.code[index..])?;
+            }
             instruction(&mut text, ir, plan, i).map_err(|e| e.at(i.loc))?;
+            if matches!(i.op, Op::Dx { opcode: 62, .. }) {
+                plan.paired_zero.close(&mut text, i.result);
+                plan.array_levels.close(&mut text, i.result);
+            }
             if let Some(id) = finish {
                 writeln!(text, "  pf_ready{id} = true;\n}}").unwrap();
             }
@@ -882,15 +904,37 @@ fn buffer_argument(
     Ok(())
 }
 
-fn binary(ty: Ty, code: u32, x: &str, y: &str) -> Result<String> {
+// Stream ordinary SSA names directly into the instruction. Keep one spelling
+// for constants, addresses and their validation errors.
+fn operand(ir: &Shader, id: Id) -> Result<impl std::fmt::Display> {
+    let text = if matches!(ir.value(id)?.data, Data::Result) {
+        None
+    } else {
+        Some(value(ir, id)?)
+    };
+    Ok(std::fmt::from_fn(move |f| match &text {
+        Some(text) => f.write_str(text),
+        None => write!(f, "v{id}"),
+    }))
+}
+
+fn assign(s: &mut String, i: &Inst, expr: impl std::fmt::Display) -> Result<()> {
+    let id = i.result.ok_or_else(|| invalid("missing result"))?;
+    writeln!(s, "  v{id} = {expr};").unwrap();
+    Ok(())
+}
+
+fn binary(s: &mut String, ir: &Shader, i: &Inst, ty: Ty, code: u32) -> Result<()> {
+    let x = operand(ir, i.args[0])?;
+    let y = operand(ir, i.args[1])?;
     if ty == DOUBLE {
         return match code {
-            2 => Ok(format!("pf_dmul({x}, {y})")),
+            2 => assign(s, i, format_args!("pf_dmul({x}, {y})")),
             _ => Err(invalid("unverified double operation")),
         };
     }
     if ty == FLOAT && code == 6 {
-        return Ok(format!("fmod({x}, {y})"));
+        return assign(s, i, format_args!("fmod({x}, {y})"));
     }
     let sym = match code {
         0 => "+",
@@ -905,54 +949,66 @@ fn binary(ty: Ty, code: u32, x: &str, y: &str) -> Result<String> {
         12 => "^",
         _ => return Err(invalid("unverified binary operation")),
     };
-    Ok(if ty == UINT && matches!(code, 4 | 6 | 9) {
-        format!("as_type<uint>(as_type<int>({x}) {sym} as_type<int>({y}))")
+    if ty == UINT && matches!(code, 4 | 6 | 9) {
+        assign(
+            s,
+            i,
+            format_args!("as_type<uint>(as_type<int>({x}) {sym} as_type<int>({y}))"),
+        )
     } else {
-        format!("({x} {sym} {y})")
-    })
+        assign(s, i, format_args!("({x} {sym} {y})"))
+    }
 }
 
-fn cast(src: Ty, ty: Ty, code: u32, x: &str) -> Result<String> {
-    Ok(match code {
-        0 if ty == UINT => format!("uint({x})"),
-        0 => format!("(({x} & 1u) != 0u)"),
-        1 if ty == ULONG => format!("ulong({x})"),
-        1 => format!("uint({x})"),
-        2 => format!("(0u - uint({x}))"),
-        3 => format!("pf_ftou({x})"),
-        4 => format!("pf_ftoi({x})"),
-        5 => format!("float({x})"),
-        6 => format!("float(as_type<int>({x}))"),
+fn cast(s: &mut String, ir: &Shader, i: &Inst, ty: Ty, code: u32) -> Result<()> {
+    let src = ir.ty(i.args[0])?;
+    let x = operand(ir, i.args[0])?;
+    match code {
+        0 if ty == UINT => assign(s, i, format_args!("uint({x})")),
+        0 => assign(s, i, format_args!("(({x} & 1u) != 0u)")),
+        1 if ty == ULONG => assign(s, i, format_args!("ulong({x})")),
+        1 => assign(s, i, format_args!("uint({x})")),
+        2 => assign(s, i, format_args!("(0u - uint({x}))")),
+        3 => assign(s, i, format_args!("pf_ftou({x})")),
+        4 => assign(s, i, format_args!("pf_ftoi({x})")),
+        5 => assign(s, i, format_args!("float({x})")),
+        6 => assign(s, i, format_args!("float(as_type<int>({x}))")),
         // Legacy minimum precision executes at full float precision, including
         // across private and shared storage. Keep the verified conversion sites.
-        7 if src == FLOAT && ty == MIN_FLOAT => x.into(),
-        8 if src == MIN_FLOAT && ty == FLOAT => x.into(),
-        7 if src == DOUBLE && ty == FLOAT => format!("pf_dtof({x})"),
-        8 if src == FLOAT && ty == DOUBLE => format!("pf_ftod({x})"),
-        11 => format!("as_type<{}>({x})", msl_type(ty)?),
-        _ => return Err(invalid("unverified cast")),
-    })
+        7 if src == FLOAT && ty == MIN_FLOAT => assign(s, i, x),
+        8 if src == MIN_FLOAT && ty == FLOAT => assign(s, i, x),
+        7 if src == DOUBLE && ty == FLOAT => assign(s, i, format_args!("pf_dtof({x})")),
+        8 if src == FLOAT && ty == DOUBLE => assign(s, i, format_args!("pf_ftod({x})")),
+        11 => assign(s, i, format_args!("as_type<{}>({x})", msl_type(ty)?)),
+        _ => Err(invalid("unverified cast")),
+    }
 }
 
-fn compare(pred: u32, x: &str, y: &str) -> String {
+fn compare(s: &mut String, ir: &Shader, i: &Inst, pred: u32) -> Result<()> {
+    let x = operand(ir, i.args[0])?;
+    let y = operand(ir, i.args[1])?;
     // LLVM distinguishes ordered != and unordered ==. MSL comparisons with
     // NaNs are false except for != when compiled without fast math.
-    let unordered = format!("(isnan({x}) || isnan({y}))");
+    let unordered = std::fmt::from_fn(|f| write!(f, "(isnan({x}) || isnan({y}))"));
     match pred {
-        0 => "false".into(),
-        15 => "true".into(),
-        1 | 32 => format!("({x} == {y})"),
-        6 => format!("(!{unordered} && {x} != {y})"),
-        7 => format!("!{unordered}"),
-        8 => unordered,
-        9 => format!("({unordered} || {x} == {y})"),
-        14 | 33 => format!("({x} != {y})"),
+        0 => assign(s, i, "false"),
+        15 => assign(s, i, "true"),
+        1 | 32 => assign(s, i, format_args!("({x} == {y})")),
+        6 => assign(s, i, format_args!("(!{unordered} && {x} != {y})")),
+        7 => assign(s, i, format_args!("!{unordered}")),
+        8 => assign(s, i, unordered),
+        9 => assign(s, i, format_args!("({unordered} || {x} == {y})")),
+        14 | 33 => assign(s, i, format_args!("({x} != {y})")),
         2..=5 | 10..=13 | 34..=41 => {
             let symbol = [">", ">=", "<", "<="][((pred - 2) % 4) as usize];
             match pred {
-                10..=13 => format!("({unordered} || {x} {symbol} {y})"),
-                38..=41 => format!("(as_type<int>({x}) {symbol} as_type<int>({y}))"),
-                _ => format!("({x} {symbol} {y})"),
+                10..=13 => assign(s, i, format_args!("({unordered} || {x} {symbol} {y})")),
+                38..=41 => assign(
+                    s,
+                    i,
+                    format_args!("(as_type<int>({x}) {symbol} as_type<int>({y}))"),
+                ),
+                _ => assign(s, i, format_args!("({x} {symbol} {y})")),
             }
         }
         _ => unreachable!("verified comparison predicate"),
@@ -990,7 +1046,7 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
                 let opposite = ["<=", "<", ">=", ">"][(predicate - 10) as usize];
                 format!("!({} {opposite} {})", v(0)?, v(1)?)
             } else {
-                compare(predicate, &v(0)?, &v(1)?)
+                return compare(s, ir, i, predicate);
             }
         }
         Op::Select if i.result.is_some_and(|id| plan.positive_roots.contains(&id)) => {
@@ -999,7 +1055,12 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
         }
         Op::Select => match plan.output_vectors.select(s, ir, i)? {
             Some(expr) => expr,
-            None => format!("({} ? {} : {})", v(0)?, v(1)?, v(2)?),
+            None => {
+                let cond = operand(ir, a[0])?;
+                let yes = operand(ir, a[1])?;
+                let no = operand(ir, a[2])?;
+                return assign(s, i, format_args!("({cond} ? {yes} : {no})"));
+            }
         },
         Op::Binary { code: 10, .. }
             if i.result.is_some_and(|id| plan.guarded_floors.omit_mask(id)) =>
@@ -1018,16 +1079,16 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
             None if i.result.is_some_and(|id| plan.reciprocals.contains(&id)) => {
                 format!("pf_ratio({}, {})", v(0)?, v(1)?)
             }
-            None => binary(ty, code, &v(0)?, &v(1)?)?,
+            None => return binary(s, ir, i, ty, code),
         },
         Op::Cast(3) => match i.result.and_then(|id| plan.coordinate_casts.get(&id)) {
             Some(super::optimize::CoordinateCast::Direct) => format!("uint({})", v(0)?),
             Some(super::optimize::CoordinateCast::ClampLow) => {
                 format!("uint(max(0.0f, {}))", v(0)?)
             }
-            None => cast(ir.ty(a[0])?, ty, 3, &v(0)?)?,
+            None => return cast(s, ir, i, ty, 3),
         },
-        Op::Cast(code) => cast(ir.ty(a[0])?, ty, code, &v(0)?)?,
+        Op::Cast(code) => return cast(s, ir, i, ty, code),
         Op::Extract(1) if ir.ty(a[0])? == Ty::CompareExchange => format!("({}.y != 0u)", v(0)?),
         Op::Extract(0)
             if plan.sample_components.get(&a[0]) == Some(&super::texture::GradientColor::Red) =>
@@ -1041,7 +1102,9 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
         {
             v(0)?
         }
-        Op::Extract(index) => format!("{}[{index}]", v(0)?),
+        Op::Extract(index) => {
+            return assign(s, i, format_args!("{}[{index}]", operand(ir, a[0])?));
+        }
         Op::Dx { opcode: 101, .. } => format!("(ulong({}) | (ulong({}) << 32))", v(0)?, v(1)?),
         Op::Dx { opcode: 102, .. } => format!("uint2(uint({0}), uint({0} >> 32))", v(0)?),
         Op::Dx {
@@ -1131,6 +1194,18 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
         }
         Op::Dx { opcode: 46, .. } if plan.fuse_mad => {
             format!("fma({}, {}, {})", v(0)?, v(1)?, v(2)?)
+        }
+        Op::Dx {
+            opcode: 54..=56, ..
+        } if plan.fuse_dots => {
+            // DXIL lays out both vectors consecutively. Round the X product
+            // first; fusing it instead of Y gives a different residual.
+            let n = a.len() / 2;
+            let mut sum = format!("({} * {})", v(0)?, v(n)?);
+            for lane in 1..n {
+                sum = format!("fma({}, {}, {sum})", v(lane)?, v(n + lane)?);
+            }
+            sum
         }
         Op::Dx { opcode: 131, .. } if plan.observed_halves.contains(i.result) => {
             format!("pf_observed_half({})", v(0)?)
@@ -1321,11 +1396,5 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
         }
         _ => return Err(unsupported(format!("emission of {:?}", i.op))),
     };
-    writeln!(
-        s,
-        "  v{} = {expr};",
-        i.result.ok_or_else(|| invalid("missing result"))?
-    )
-    .unwrap();
-    Ok(())
+    assign(s, i, expr)
 }

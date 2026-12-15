@@ -147,11 +147,21 @@ pub(crate) struct Bits<'a> {
 }
 
 impl<'a> Bits<'a> {
+    #[inline]
     pub(crate) fn read(&mut self, n: u32) -> Option<u64> {
+        // Abbreviation tags and VBR groups fit in a single unaligned
+        // window. Read only within the slice, including at the final word.
+        let byte = self.pos / 8;
+        if n <= 56 && byte + 8 <= self.data.len() {
+            let word = u64::from_le_bytes(self.data[byte..byte + 8].try_into().unwrap());
+            let shift = self.pos % 8;
+            self.pos += n as usize;
+            return Some((word >> shift) & ((1u64 << n) - 1));
+        }
         if n == 0 {
             return Some(0);
         }
-        if n > 64 || self.pos + n as usize > self.data.len() * 8 {
+        if n > 64 || self.pos.checked_add(n as usize)? > self.data.len() * 8 {
             return None;
         }
         let mut v = 0u64;
@@ -176,7 +186,12 @@ impl<'a> Bits<'a> {
         let mut shift = 0u32;
         loop {
             let piece = self.read(n)?;
-            v |= (piece & (hi - 1)).checked_shl(shift)?;
+            // A valid shift count alone doesn't prevent losing high payload bits.
+            let payload = piece & (hi - 1);
+            if payload > (u64::MAX >> shift) {
+                return None;
+            }
+            v |= payload << shift;
             if piece & hi == 0 {
                 return Some(v);
             }
@@ -2303,6 +2318,38 @@ pub fn lower_dxil_container(dxil_container: &[u8]) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bit_windows_match_individual_bits_and_never_consume_truncated_fields() {
+        let bytes = [0x45, 0x93, 0xf0, 0x24, 0xcd, 0x01, 0x80, 0x7f, 0xaa, 0x56, 0x89, 0xff];
+        for len in 0..=bytes.len() {
+            let data = &bytes[..len];
+            for pos in 0..=len * 8 {
+                for n in 0..=65 {
+                    let expected = (n <= 64 && pos + n <= len * 8).then(|| {
+                        (0..n).fold(0u64, |v, j| {
+                            let bit = pos + j;
+                            v | (u64::from((data[bit / 8] >> (bit % 8)) & 1) << j)
+                        })
+                    });
+                    let mut r = Bits { data, pos };
+                    assert_eq!(r.read(n as u32), expected);
+                    assert_eq!(r.pos, if expected.is_some() { pos + n } else { pos });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn vbr_rejects_payload_bits_above_bit_63() {
+        let mut data = [0xff; 10];
+        data[9] = 1;
+        assert_eq!(Bits { data: &data, pos: 0 }.vbr(8), Some(u64::MAX));
+        for high in 2..=127 {
+            data[9] = high;
+            assert_eq!(Bits { data: &data, pos: 0 }.vbr(8), None);
+        }
+    }
 
     /// A module with: blockinfo (VST char6 abbrev), a declared function, a defined function,
     /// a skipped function body block, and a VST naming both.

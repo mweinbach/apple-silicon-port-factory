@@ -10,20 +10,37 @@ fn check(reference: bool) {
     let kernels = if reference {
         vec![g.reference(&req)]
     } else {
-        [false, true]
-            .into_iter()
-            .map(|enabled| {
-                let t = translate_with_passes(&req, options(enabled)).unwrap();
+        [
+            options(false),
+            options(true),
+            Passes {
+                table_rows: true,
+                narrow_reads: true,
+                ..Passes::NONE
+            },
+        ]
+        .into_iter()
+        .map(|passes| {
+            let t = translate_with_passes(&req, passes).unwrap();
+            assert_eq!(
+                t.optimizations
+                    .iter()
+                    .filter(|o| o.pass == "cbv_spans")
+                    .count(),
+                if passes.cbv_spans { 3 } else { 0 }
+            );
+            if passes.table_rows {
                 assert_eq!(
                     t.optimizations
                         .iter()
-                        .filter(|o| o.pass == "cbv_spans")
+                        .filter(|o| o.pass == "table_rows")
                         .count(),
-                    if enabled { 3 } else { 0 }
+                    4
                 );
-                g.native(&t)
-            })
-            .collect()
+            }
+            g.native(&t)
+        })
+        .collect()
     };
     // Leave nonzero poison past every metadata limit.
     let mut values = [0u32; 64];

@@ -590,12 +590,46 @@ before exporting a package. Keep device archives local to the GPU and OS.
   shader tables, traversal and submission checks. The [reference linker](design/DXR_SHADER_PIPELINE.md)
   uses MSC and its own generated functions.
 
+## Measure native DXIL conversion
+
+Build the [throughput example](../crates/dxil-metal/examples/dxil-throughput.rs)
+in both checkouts. Run each executable against the same manifest directories
+in the same order. Save stdout separately for each build and compare it with
+`cmp` before interpreting timings.
+
+```sh
+cargo build --locked --release -p dxil-metal --example dxil-throughput
+target/release/examples/dxil-throughput 0 128 3 "$MANIFEST_DIR" > "$REPORT"
+```
+
+The arguments are offset, count **per directory**, measured rounds and one or
+more manifest directories. The tool takes the first request per distinct
+Direct3D program across all directories, sorts each directory's new programs
+by input hash, slices that list and skips legacy bytecode. Use a disjoint
+range for a second comparison. Use `standalone-coverage` to check all request
+variants.
+
+An untimed pass checks the original request keys and prints hashes of complete
+translations, including MSL, bindings and diagnostics. Compare these hashes
+only across builds with the same debug format. Each round on stderr measures
+single-threaded translation of the resident inputs through MSL emission,
+without a shader cache, Metal library compilation or GPU execution. Alternate
+the build order across pairs and repeat with the same binary to estimate noise.
+
 ## Optimize a pass
 
 For native DXIL compute, start with the [pass-specific checks](design/NATIVE_COMPUTE_PASSES.md).
 They cover the width contract, exit snapshots, structured reads and
 packed filters. Keep the chosen features and compiler identity with each
 result.
+
+If the validated converter control fails before dispatch with
+`XPC_ERROR_CONNECTION_INTERRUPTED`, check the `MTLCompilerService` crash
+report. On an M3 Ultra the coordinate-fold control reproduced a crash in
+`patchReflection` on both compiler builds. Keeping both validation layers
+on and adding `MTL_SHADER_VALIDATION_COMPILER_INLINING=full` let the test
+run. Record that setting with the result and keep the failed log. An
+interrupted pipeline build provides no output comparison.
 
 1. **Record a baseline.** Exercise a representative scene on the compatibility
    path. Save the standalone request manifest, the portable pipeline manifest
@@ -661,6 +695,12 @@ to retain the [exact comparison](../crates/d3d12-replay/README.md#save-an-exact-
 for each recording. Preserve the exit status. The report distinguishes
 completed mismatches, unavailable reference execution and execution errors.
 Successful compilation or a cache hit alone cannot establish output equality.
+
+For a complete capture, use `PORT_SHADER_COMPILER=msc "$replay" --dispatch
+"$CAPTURE" --root-msc --json` with an empty cache to check a fresh converter
+build under the recorded descriptor layout. Compare the recorded and rebuilt
+resource reports against the saved bytes in each validation mode. Agreement
+between the two reports can still mean both missed the original output.
 
 For several trusted dispatch files, run the [batch check](../scripts/check_dispatches.py)
 with the directory containing `d3d12-replay` and a new private output

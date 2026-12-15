@@ -44,7 +44,7 @@ fn contract_only_refactorable_output_trees() {
 #[test]
 fn reject_address_uses_shared_terms_and_nonfast_edges() {
     let rs = waves::two_buffers(RootDescriptorKind::Srv);
-    for case in 0..7 {
+    for case in 0..9 {
         let mut ir = imported(FAST);
         let code = &mut ir.blocks[0].code;
         let store = code
@@ -70,6 +70,43 @@ fn reject_address_uses_shared_terms_and_nonfast_edges() {
             }
             4 => ir.can_refactor_float = false,
             5 => ir.disable_optimizations = true,
+            7 => {
+                // A reload of the output can expose its rounding to later
+                // control flow. The SSA use chain ends at the store.
+                let load = code
+                    .iter()
+                    .find(|i| matches!(i.op, Op::Dx { opcode: 139, .. }))
+                    .unwrap();
+                let Op::Dx { opcode, callee } = load.op else {
+                    unreachable!()
+                };
+                let mut args = load.args.clone();
+                args[..2].copy_from_slice(&code[store].args[..2]);
+                args[3] = code[store].args[7];
+                let id = ir.values.len();
+                ir.values.push(ir::Value {
+                    ty: ir.values[load.result.unwrap()].ty,
+                    data: ir::Data::Result,
+                });
+                code.push(ir::Inst {
+                    loc: ir::Location {
+                        block: 0,
+                        instruction: code.len(),
+                    },
+                    result: Some(id),
+                    op: Op::Dx { opcode, callee },
+                    args,
+                });
+            }
+            8 => {
+                // Move the sum to a masked-out operand only.
+                assert!(matches!(
+                    ir.values[code[store].args[7]].data,
+                    ir::Data::Bits(1)
+                ));
+                code[store].args[4] = bits;
+                code[store].args[3] = code[store].args[1];
+            }
             _ => {
                 let cond = ir.values.len();
                 ir.values.push(ir::Value {
@@ -99,13 +136,38 @@ fn reject_address_uses_shared_terms_and_nonfast_edges() {
                     .extend([ir::Block::default(), ir::Block::default()]);
             }
         }
-        verify::prepare(&mut ir, Some(&rs)).unwrap();
+        let plan = verify::prepare(&mut ir, Some(&rs)).unwrap();
+        if case == 7 {
+            assert!(plan
+                .access
+                .iter()
+                .any(|r| r.class == Class::Uav && r.read && r.write));
+        }
         let mut changes = vec![];
         assert!(
-            crate::native_dxil::fused::weighted::derive(&ir, &mut changes).is_empty(),
+            crate::native_dxil::fused::weighted::derive(&ir, &plan, &mut changes).is_empty(),
             "case {case}"
         );
         assert!(changes.is_empty());
+    }
+}
+
+#[test]
+fn preserve_intermediate_overflow_when_requested() {
+    let rs = waves::two_buffers(RootDescriptorKind::Srv);
+    let opts = CompileOptions {
+        compatibility_flags: crate::compat::DISABLE_NAN_INF_OPTIMIZATION,
+        ..Default::default()
+    };
+    let req = CompileRequest::new(FAST, Some(&rs), &opts);
+    let split = translate_with_passes(&req, Passes::NONE).unwrap();
+    for (ordered_products, fuse_products) in [(true, false), (false, true), (true, true)] {
+        let passes = Passes {
+            ordered_products,
+            fuse_products,
+            ..Passes::NONE
+        };
+        assert_eq!(translate_with_passes(&req, passes).unwrap(), split);
     }
 }
 
