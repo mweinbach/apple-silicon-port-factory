@@ -71,9 +71,12 @@ fn store() -> &'static Mutex<Store> {
 }
 
 // Reserved, not-yet-installed images are not counted by GetGuiResources.
-pub(super) fn without_reserved_images(action: impl FnOnce() -> bool) -> bool {
-    let Ok(table) = store().try_lock() else { return false };
-    table.entries.is_empty() && action()
+pub(super) fn without_reserved_images(action: impl FnOnce() -> Option<bool>) -> Option<bool> {
+    let table = store().try_lock().ok()?;
+    if !table.entries.is_empty() {
+        return Some(false);
+    }
+    action()
 }
 
 pub(super) fn reserve(is_icon: bool) -> usize {

@@ -40,13 +40,13 @@ pub(crate) fn is_valid_accel(h: usize) -> bool {
 // Every table is process-owned with hTaskWow == 0. Refuse the whole
 // operation if other USER families are present. Destruction of the old
 // map retires its metered handles; the NEXT sequence is never reset.
-pub(crate) fn retire_accelerators_only() -> bool {
-    let Ok(mut tables) = registry().try_lock() else { return false };
+pub(crate) fn retire_accelerators_only() -> Option<bool> {
+    let mut tables = registry().try_lock().ok()?;
     if crate::user32::meter::live_user_handles() as usize != tables.len() {
-        return false;
+        return Some(false);
     }
     *tables = UserMap::default();
-    true
+    Some(true)
 }
 
 // The runtime uses UTF-8 as its ACP. Non-virtual ANSI ACCELs carry only a

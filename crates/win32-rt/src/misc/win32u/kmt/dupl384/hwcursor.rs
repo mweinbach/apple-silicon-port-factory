@@ -211,6 +211,9 @@ mod tests {
 
     impl CursorRestoreGuard {
         unsafe fn new() -> Self {
+            // Previous synthetic touch input can suppress even a shown cursor.
+            crate::misc::win32u::suppress293::reset_cursor_suppression_for_test();
+            crate::misc::win32u::glass297::reset_start_glass_for_test();
             let saved_cursor = GetCursor();
             let saved_pos = cursor_pos();
             let mut show_bumps = 0u32;

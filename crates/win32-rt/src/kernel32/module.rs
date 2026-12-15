@@ -1446,6 +1446,23 @@ mod tests {
     fn load_library_flag_validation_and_ldr_bounded_strings() {
         use std::sync::{Mutex, OnceLock};
 
+        // The process loader is a OnceLock. A plugin-only mock would leave
+        // later tests with neither a main image nor a CLR module path.
+        const CHILD: &str = "PORT_TEST_NATIVE_CHILD";
+        let thread = std::thread::current();
+        let test = thread.name().unwrap();
+        if std::env::var(CHILD).as_deref() != Ok(test) {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .env(CHILD, test)
+                .arg("--exact")
+                .arg(test)
+                .arg("--test-threads=1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+
         struct RecordedCall {
             name: String,
             flags: u32,

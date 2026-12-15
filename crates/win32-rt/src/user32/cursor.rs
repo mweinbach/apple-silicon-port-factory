@@ -58,9 +58,12 @@ fn cursors() -> &'static Mutex<HashMap<usize, Cursor>> {
     C.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-pub(crate) fn without_cursor_shapes(action: impl FnOnce() -> bool) -> bool {
-    let Ok(shapes) = cursors().try_lock() else { return false };
-    shapes.is_empty() && action()
+pub(crate) fn without_cursor_shapes(action: impl FnOnce() -> Option<bool>) -> Option<bool> {
+    let shapes = cursors().try_lock().ok()?;
+    if !shapes.is_empty() {
+        return Some(false);
+    }
+    action()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

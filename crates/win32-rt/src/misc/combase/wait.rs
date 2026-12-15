@@ -697,8 +697,9 @@ pub unsafe extern "win64" fn CoWaitForMultipleHandles(
     // peeked DDE. Include the existing queue in the initial wait-any poll.
     // For wait-all, old input counts only when explicitly requested.
     let mut check_input = all == FALSE || flags & COWAIT_INPUTAVAILABLE != 0;
-    // As in Wine, queued APCs have priority over STA message dispatch.
-    if alertable != FALSE {
+    // USER can report queued input without checking the explicit handles.
+    // Give ready wait-any handles and alertable APCs priority over dispatch.
+    if all == FALSE || alertable != FALSE {
         let result = wait(0);
         if result != WAIT_TIMEOUT {
             return finish_wait(result, &index);

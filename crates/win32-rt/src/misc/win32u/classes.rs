@@ -237,20 +237,24 @@ pub unsafe extern "win64" fn NtUserWOWCleanup(handle: HANDLE, task: u32) -> isiz
     if !handle.is_null() || task != 0 {
         return 1;
     }
-    // After acquiring the wait lock, only try-lock other registries.
+    // A busy registry is not evidence of a live object. Retry the entire
+    // census after releasing all locks, never a partially completed sweep.
     let _defer = crate::thread::TerminateDeferGuard::enter();
-    if crate::user32::message::without_timers(|| {
-        super::icons::without_reserved_images(|| {
-            crate::user32::cursor::without_cursor_shapes(
-                crate::user32::misc::retire_accelerators_only,
-            )
-        })
-    }) {
-        1
-    } else {
-        crate::teb::set_last_error(err::ERROR_NOT_SUPPORTED);
-        0
+    for _ in 0..32 {
+        match crate::user32::message::without_timers(|| {
+            super::icons::without_reserved_images(|| {
+                crate::user32::cursor::without_cursor_shapes(
+                    crate::user32::misc::retire_accelerators_only,
+                )
+            })
+        }) {
+            Some(true) => return 1,
+            Some(false) => break,
+            None => std::thread::yield_now(),
+        }
     }
+    crate::teb::set_last_error(err::ERROR_NOT_SUPPORTED);
+    0
 }
 
 pub unsafe extern "win64" fn NtUserRegisterClassExWOW(

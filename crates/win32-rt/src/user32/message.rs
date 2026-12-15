@@ -191,10 +191,13 @@ fn queues() -> &'static Mutex<HashMap<u32, Arc<Queue>>> {
 // Timers are not in GetGuiResources. Keep queue membership and timer
 // publication stable through the USER handle census. Never wait for the
 // queue registry under the wait lock.
-pub(crate) fn without_timers(action: impl FnOnce() -> bool) -> bool {
+pub(crate) fn without_timers(action: impl FnOnce() -> Option<bool>) -> Option<bool> {
     let guard = handles::wait_lock();
-    let Ok(map) = queues().try_lock() else { return false };
-    map.values().all(|q| q.st.get(&guard).timers.is_empty()) && action()
+    let map = queues().try_lock().ok()?;
+    if map.values().any(|q| !q.st.get(&guard).timers.is_empty()) {
+        return Some(false);
+    }
+    action()
 }
 
 /// Retire an adopted thread's queue before its TEB is removed. This can be

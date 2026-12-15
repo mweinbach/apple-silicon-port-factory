@@ -903,6 +903,8 @@ mod tests {
         named!(NtSetIoCompletion, (HANDLE, usize, usize, NTSTATUS, usize) -> NTSTATUS);
         named!(NtSetIoCompletionEx, (HANDLE, HANDLE, usize, usize, NTSTATUS, usize) -> NTSTATUS);
         named!(NtAssignProcessToJobObject, (HANDLE, HANDLE) -> NTSTATUS);
+        named!(NtCreateProcessEx, (*mut HANDLE, u32, R, HANDLE, u32, HANDLE, HANDLE, HANDLE, u32) -> NTSTATUS);
+        named!(NtQueryWnfStateData, (*const u64, *const u8, *const u8, *mut u32, *mut u8, *mut u32) -> NTSTATUS);
         named!(NtCreateJobObject, (*mut HANDLE, u32, R) -> NTSTATUS);
         named!(NtOpenJobObject, (*mut HANDLE, u32, R) -> NTSTATUS);
         named!(NtSetInformationJobObject, (HANDLE, u32, R, u32) -> NTSTATUS);
