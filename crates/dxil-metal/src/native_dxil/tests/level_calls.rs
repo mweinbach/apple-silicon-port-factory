@@ -29,6 +29,9 @@ fn cube_calls_keep_the_mip_sampler_slot_and_control_edge() {
                     Passes {
                         level_calls,
                         rgb_words,
+                        // The uniform footprint pass only applies to inline samples.
+                        // Compare the same filtering policy on both sides here.
+                        uniform_cube: false,
                         ..base
                     },
                 )

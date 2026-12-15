@@ -313,6 +313,8 @@ pub struct Passes {
     pub rgb_split: bool,
     /// Normalize the two unsigned words together before rounding a packed sum.
     pub rgb_fold: bool,
+    /// Bypass the wide sum for four bit-identical finite RGBA16Float taps.
+    pub uniform_cube: bool,
     /// Transport exact packed cube taps through the point sampler.
     pub cube_centers: bool,
     /// Use a bounded binary32 plane or a single-word corner numerator.
@@ -549,6 +551,7 @@ impl Passes {
         rgb_words: false,
         rgb_split: false,
         rgb_fold: false,
+        uniform_cube: false,
         cube_centers: false,
         cube_weights: false,
         cube_terms: false,
@@ -741,6 +744,7 @@ impl Default for Passes {
             rgb_words: cfg!(feature = "experimental-rgb-words"),
             rgb_split: cfg!(feature = "experimental-rgb-split"),
             rgb_fold: cfg!(feature = "experimental-rgb-fold"),
+            uniform_cube: cfg!(feature = "experimental-uniform-cube"),
             cube_centers: cfg!(feature = "experimental-cube-centers"),
             cube_weights: cfg!(feature = "experimental-cube-weights"),
             cube_terms: cfg!(feature = "experimental-cube-terms"),
@@ -1316,6 +1320,21 @@ pub(super) fn rgb_words(
                     "rgb_words",
                     i,
                     "accumulate R11G11B10 spatial samples in paired uints",
+                ));
+            }
+            if passes.uniform_cube
+                && !passes.cube_centers
+                && !passes.level_calls
+                && matches!(
+                    plan.access[plan.handles[&i.args[0]]].kind,
+                    super::ResourceKind::TextureCube { component: 9 }
+                )
+            {
+                plan.uniform_cube = true;
+                changes.push(Optimization::inst(
+                    "uniform_cube",
+                    i,
+                    "return a common finite half texel for four live taps on one cube face",
                 ));
             }
             if passes.cube_centers

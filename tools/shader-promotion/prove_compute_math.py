@@ -454,6 +454,25 @@ def ratio_residuals():
     print("unit simplex residual bound: unsat")
 
 
+def uniform_cube():
+    # Positions are already snapped to 8 fractional bits. Prove that the
+    # non-integral interior test admits only two live, in-bounds taps per axis.
+    p, side = z.Ints("cube_fixed cube_side")
+    check("uniform cube reads an unused or out-of-bounds neighbor",
+          z.And(side >= 1, side <= 16384, p >= 0, p < 256 * (side - 1),
+                p % 256 != 0, z.Or(p / 256 < 0, p / 256 + 1 >= side,
+                                   p % 256 < 1, p % 256 > 255)), z.unsat)
+    x, y, a = z.Ints("cube_x cube_y cube_units")
+    weights = [(256-x)*(256-y), x*(256-y), (256-x)*y, x*y]
+    check("uniform half numerator differs or exceeds signed accumulation",
+          z.And(x > 0, x < 256, y > 0, y < 256, z.Abs(a) <= 65504 << 24,
+                z.Or(sum(a*w for w in weights) != a*65536,
+                     z.Abs(a*65536) >= 1 << 63)), z.unsat)
+    # The wide accumulator preserves -0 only when every live tap is -0.
+    check("numeric equality ignores mixed zero signs",
+          z.And(z.fpEQ(word(SIGN), ZERO), z.fpToIEEEBV(ZERO) != SIGN), z.sat)
+
+
 if __name__ == "__main__":
     table_rows()
     half_carry()
@@ -465,3 +484,4 @@ if __name__ == "__main__":
     planes()
     terminal_tiles()
     ratio_residuals()
+    uniform_cube()

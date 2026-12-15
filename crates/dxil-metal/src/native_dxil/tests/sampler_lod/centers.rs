@@ -5,6 +5,66 @@ mod terms;
 mod units;
 
 #[test]
+fn uniform_cube_only_specializes_inline_non_array_levels() {
+    assert!(!Passes::NONE.uniform_cube);
+    assert_eq!(
+        Passes::default().uniform_cube,
+        cfg!(feature = "experimental-uniform-cube")
+    );
+    let opts = CompileOptions::default();
+    let rs = image_root(1);
+    let req = CompileRequest::new(CUBES, Some(&rs), &opts);
+    for (rgb_words, level_calls, cube_centers) in [
+        (false, false, false),
+        (true, true, false),
+        (true, false, true),
+        (true, false, false),
+    ] {
+        let translate = |uniform_cube| {
+            translate_with_passes(
+                &req,
+                Passes {
+                    uniform_cube,
+                    rgb_words,
+                    level_calls,
+                    cube_centers,
+                    ..Passes::NONE
+                },
+            )
+            .unwrap()
+        };
+        let before = translate(false);
+        let mut after = translate(true);
+        if !rgb_words || level_calls || cube_centers {
+            assert_eq!(before, after);
+            continue;
+        }
+        // Both a cube and an array sample are present alongside gathers.
+        assert_eq!(after.msl.matches("pf_uniform_cube(pf_cube,").count(), 1);
+        assert!(after
+            .msl
+            .contains("smp.meta == 0xa17c000000000000ul && smp.spatial == 1ul"));
+        assert!(after
+            .msl
+            .contains("(pf_image & 255u) == 10u && uint(t.meta) == 0u"));
+        for token in [
+            "pf_packed_filter(",
+            "return pf_cube_spatial(",
+            "is_null_texture(",
+        ] {
+            assert_eq!(
+                before.msl.matches(token).count(),
+                after.msl.matches(token).count()
+            );
+        }
+        assert_eq!(after.optimizations.len(), before.optimizations.len() + 1);
+        after.optimizations.retain(|o| o.pass != "uniform_cube");
+        after.msl = before.msl.clone();
+        assert_eq!(before, after);
+    }
+}
+
+#[test]
 fn keep_the_checked_filter_and_original_slot_at_every_site() {
     assert!(!Passes::NONE.cube_centers);
     assert_eq!(

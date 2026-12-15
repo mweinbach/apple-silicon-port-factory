@@ -297,6 +297,9 @@ pub(super) fn preamble_for(plan: &Plan) -> String {
             } else {
                 super::packed_filter::CUBE_MSL
             });
+            if plan.uniform_cube {
+                s.push_str(include_str!("texture/uniform_cube.metal"));
+            }
             if plan.cube_centers {
                 s.push('\n');
                 s.push_str(plan.unit_cube.header(plan));

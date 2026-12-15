@@ -896,7 +896,9 @@ fn lower(
             cube_width: plan.cube_width.contains(&id),
             plane_fma: plan.plane_fma && dim.axes == 2 && !dim.cube,
             volume_interior: plan.volume_interior && dim.axes == 3 && !dim.cube && zero_offset,
-            cube: if !dim.cube || dim.array || !plan.cube_centers {
+            cube: if dim.cube && !dim.array && plan.uniform_cube {
+                CubeTaps::Uniform
+            } else if !dim.cube || dim.array || !plan.cube_centers {
                 CubeTaps::Read
             } else if plan.shared_cube_taps {
                 let lanes = plan.unit_cube.lanes();
@@ -1247,6 +1249,7 @@ pub(in crate::native_dxil) struct RgbPlane {
 #[derive(Clone, Copy)]
 enum CubeTaps {
     Read,
+    Uniform,
     Centers,
     Weighted,
     Shared { lanes: bool },
@@ -1297,7 +1300,7 @@ impl Shape {
             writeln!(s, "            auto read_texel = [&](uint2 p, uint f) {{ return pf_tex.read(p, f{extra}, m); }};").unwrap();
             let mut args = "pf_cube.face, pf_cube.uv, int(pf_tex.get_width(m)), linear, read_texel";
             if let Some(RgbPlane { sum, cube, .. }) = rgb_plane {
-                if !matches!(cube, CubeTaps::Read) {
+                if !matches!(cube, CubeTaps::Read | CubeTaps::Uniform) {
                     writeln!(s, "            uint pf_side = {width};").unwrap();
                     args = "pf_cube.face, pf_cube.uv, int(pf_side), linear, read_texel";
                 }
@@ -1310,6 +1313,14 @@ impl Shape {
                         writeln!(s, "            if (pf_center_supported(t.meta, linear, pf_side)) return pf_center_filter<{sum}>(pf_tex, m, pf_cube.face, pf_cube.uv, int(pf_side));").unwrap();
                     }
                     writeln!(s, "            if ((pf_image & 255u) == 26u) return pf_cube_spatial<{sum}>({args});").unwrap();
+                    if matches!(cube, CubeTaps::Uniform) {
+                        // Ordinary linear clamp, no view floor, bias or sampler restriction.
+                        writeln!(s, "            float4 pf_common;
+            if (linear && (pf_image & 255u) == 10u && uint(t.meta) == 0u &&
+                smp.meta == 0xa17c000000000000ul && smp.spatial == 1ul &&
+                pf_uniform_cube(pf_cube, {spatial}, int(pf_tex.get_width(m)), read_texel, pf_common))
+              return pf_common;").unwrap();
+                    }
                 }
             }
             writeln!(s, "            return pf_cube_spatial({args});").unwrap();

@@ -25,6 +25,10 @@ fn check_calls(g: &Gpu, k: &Kernel, rs: &RootSignature, projected: bool) {
         }
         tex
     });
+    check_views(g, k, rs, projected, cubes);
+}
+
+fn check_views(g: &Gpu, k: &Kernel, rs: &RootSignature, projected: bool, cubes: [Texture; 2]) {
     let desc = MTLSamplerDescriptor::new();
     desc.setSupportArgumentBuffers(true);
     desc.setMinFilter(MTLSamplerMinMagFilter::Linear);
@@ -63,7 +67,12 @@ fn check_calls(g: &Gpu, k: &Kernel, rs: &RootSignature, projected: bool) {
         let mut slots = [Slot::NULL; 4];
         for j in 0..2 {
             if missing != Some(j) {
-                slots[j + 1] = Slot::texture(rid(cubes[j].gpuResourceID()), 0., 0);
+                let tag = if !k.reference && cubes[j].pixelFormat() == MTLPixelFormat::RGBA16Float {
+                    packed_filter::half_image(10, [2, 3, 4, 5]).unwrap() as u32
+                } else {
+                    0
+                };
+                slots[j + 1] = Slot::texture(rid(cubes[j].gpuResourceID()), 0., tag);
             }
         }
         slots[3] = Slot::buffer(report.gpuAddress(), BYTES as u64);
@@ -120,6 +129,83 @@ fn check_calls(g: &Gpu, k: &Kernel, rs: &RootSignature, projected: bool) {
                 );
             }
         }
+    }
+}
+
+#[test]
+#[ignore = "requires a physical Metal 4 device"]
+fn dispatch_uniform_cube() {
+    let g = Gpu::new();
+    let opts = CompileOptions::default();
+    let rs = layout();
+    let req = CompileRequest::new(CODE, Some(&rs), &opts);
+    let desc = MTLTextureDescriptor::new();
+    desc.setTextureType(MTLTextureType::TypeCube);
+    desc.setPixelFormat(MTLPixelFormat::RGBA16Float);
+    desc.setUsage(MTLTextureUsage::ShaderRead);
+    desc.setStorageMode(MTLStorageMode::Shared);
+    // Both square mips contain four positive taps at the face center.
+    unsafe {
+        desc.setWidth(4);
+        desc.setHeight(4);
+        desc.setMipmapLevelCount(2);
+    }
+    for uniform_cube in [false, true] {
+        let tr = translate_with_passes(
+            &req,
+            Passes {
+                uniform_cube,
+                rgb_words: true,
+                rgb_split: true,
+                ..Passes::NONE
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            tr.msl.matches("pf_uniform_cube(pf_cube,").count(),
+            if uniform_cube { 3 } else { 0 }
+        );
+        let cubes = [0, 1].map(|j| {
+            let t = g.device.newTextureWithDescriptor(&desc).unwrap();
+            for face in 0..6 {
+                for mip in 0..2 {
+                    let side = 4 >> mip;
+                    let color = color_for(j, face, mip as f32).map(f32::from_bits);
+                    let mut pixels = Vec::new();
+                    for i in 0..side * side {
+                        let mut c = color;
+                        // The second cube has three low taps and one high tap.
+                        // Their average is the CPU oracle, never the first tap.
+                        if j == 1 {
+                            c[face % 3] += if i == (side / 2) * (side + 1) {
+                                3.
+                            } else {
+                                -1.
+                            };
+                        }
+                        pixels.push(c.map(|x| {
+                            // All channels are positive, exactly representable half normals.
+                            assert!((0.5..=64.).contains(&x) && x.to_bits() & 8191 == 0);
+                            ((x.to_bits() - 0x3800_0000) >> 13) as u16
+                        }));
+                    }
+                    let (r, slice) = plane(&t, face, mip);
+                    // One tightly packed RGBA16Float face at the selected level.
+                    unsafe {
+                        t.replaceRegion_mipmapLevel_slice_withBytes_bytesPerRow_bytesPerImage(
+                            r,
+                            mip,
+                            slice,
+                            NonNull::new(pixels.as_mut_ptr().cast()).unwrap(),
+                            side * 8,
+                            side * side * 8,
+                        );
+                    }
+                }
+            }
+            t
+        });
+        check_views(&g, &g.native(&tr), &rs, false, cubes);
     }
 }
 
