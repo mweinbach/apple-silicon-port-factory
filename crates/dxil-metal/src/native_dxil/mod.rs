@@ -622,6 +622,15 @@ fn plan_emission(
             }
             plan.paired_zero = paired;
         }
+        if passes.view_runs
+            && passes.hardware_zero_lod
+            && !passes.loop_values
+            && !passes.sample_join
+            && !passes.sample_runs
+            && !passes.texture_updates
+        {
+            plan.view_runs = emit::ViewRuns::derive(ir, plan, optimizations);
+        }
         if passes.array_zero_runs && !passes.loop_values && !passes.sample_join {
             let active = passes.active_array_zero
                 && passes.hardware_zero_lod

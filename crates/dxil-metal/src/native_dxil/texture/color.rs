@@ -61,7 +61,7 @@ impl GradientColor {
         }
     }
 
-    pub(super) fn suffix(self) -> &'static str {
+    pub(in crate::native_dxil) fn suffix(self) -> &'static str {
         match self {
             Self::Red => ".x",
             Self::Rg => ".xy",

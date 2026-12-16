@@ -19,7 +19,7 @@ pub(in crate::native_dxil) struct PairedZero {
     hot: BTreeMap<Id, hot::Hot>,
 }
 
-fn pair(ir: &Shader, plan: &Plan, i: &Inst) -> Option<Pair> {
+pub(super) fn pair(ir: &Shader, plan: &Plan, i: &Inst) -> Option<Pair> {
     let id = i.result?;
     if !plan.shared_zero_lod.contains_key(&id)
         || !plan.hardware_zero_lod.contains(&id)

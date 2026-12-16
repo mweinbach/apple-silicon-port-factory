@@ -375,6 +375,8 @@ pub struct Passes {
     pub share_zero_lod: bool,
     /// Inline direct sampling checks ahead of the shared view-floor fallback.
     pub inline_zero_view: bool,
+    /// Share live direct checks within one fixed, read-only view run.
+    pub view_runs: bool,
     /// Specialize linear clamp on a tagged shared zero-level plane.
     pub packed_zero_lod: bool,
     /// Specialize adjacent fixed point and linear runs after live checks.
@@ -592,6 +594,7 @@ impl Passes {
         gather_snap: false,
         share_zero_lod: false,
         inline_zero_view: false,
+        view_runs: false,
         packed_zero_lod: false,
         paired_zero: false,
         sample_loop: false,
@@ -790,6 +793,7 @@ impl Default for Passes {
             gather_snap: cfg!(feature = "experimental-gather-snap"),
             share_zero_lod: cfg!(feature = "experimental-shared-zero-lod"),
             inline_zero_view: cfg!(feature = "experimental-inline-zero-view"),
+            view_runs: cfg!(feature = "experimental-view-runs"),
             packed_zero_lod: cfg!(feature = "experimental-packed-zero-lod"),
             paired_zero: cfg!(feature = "experimental-paired-zero"),
             sample_loop: cfg!(feature = "experimental-sample-loop"),

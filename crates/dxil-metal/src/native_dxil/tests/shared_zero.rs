@@ -562,3 +562,56 @@ fn separate_floor_contracts_and_keep_short_groups_inline() {
     plan.access[rows[0]].globally_coherent = true;
     assert!(emit::source(&ir, &plan, "planes").is_err());
 }
+
+#[test]
+fn view_runs_require_fixed_reads_and_separate_filter_permission() {
+    let rs = paired_layout();
+    for (hardware_zero_lod, inline_zero_view, paired_zero, veto) in [
+        (true, true, false, false),
+        (false, true, false, false),
+        (true, false, false, false),
+        (true, true, true, false),
+        (true, true, false, true),
+    ] {
+        let opts = CompileOptions {
+            compatibility_flags: if veto {
+                crate::compat::DISABLE_NAN_INF_OPTIMIZATION
+            } else {
+                0
+            },
+            ..Default::default()
+        };
+        let req = CompileRequest::new(PAIRED, Some(&rs), &opts);
+        let run = |view_runs| {
+            translate_with_passes(
+                &req,
+                Passes {
+                    view_runs,
+                    hardware_zero_lod,
+                    inline_zero_view,
+                    paired_zero,
+                    share_zero_lod: true,
+                    ..Passes::NONE
+                },
+            )
+            .unwrap()
+        };
+        let before = run(false);
+        let mut trial = run(true);
+        if hardware_zero_lod && inline_zero_view && !paired_zero && !veto {
+            assert_eq!(trial.msl.matches("bool direct = false;").count(), 4);
+            assert_eq!(trial.msl.matches("= pf_zero_view(t, smp,").count(), 8);
+            assert_eq!(
+                trial
+                    .msl
+                    .matches("direct = pf_direct_view(t, smp);")
+                    .count(),
+                4
+            );
+            assert!(trial.msl.contains("word & 0xfd000000u"));
+            trial.optimizations.retain(|o| o.pass != "view_runs");
+            trial.msl.clone_from(&before.msl);
+        }
+        assert_eq!(trial, before);
+    }
+}

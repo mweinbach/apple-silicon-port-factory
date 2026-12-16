@@ -254,6 +254,11 @@ caller still performs its own sample under its original guard.
   one out-of-line fallback for other bindings. This does not enable
   hardware interpolation on tagged formats. `hardware_zero_endpoint`
   exercises both layouts with live bindings on a Metal device.
+* `experimental-view-runs` checks one fixed 2D view and sampler for
+  two to four mip-zero reads in the same block. It keeps dependent
+  coordinates in order. A null texture or failed check takes the
+  original path. Tagged views still require `experimental-hardware-zero-lod`.
+  `view_run_endpoint` compares both paths across descriptor changes.
 * `experimental-packed-zero-lod` skips mip selection for tagged 2D
   views with a zero view floor, +0 bias, zero sampler minimum, linear
   min/mag and clamp-to-edge on both axes. It checks those fields at

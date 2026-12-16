@@ -655,6 +655,22 @@ static __attribute__((noinline)) {ty} {fallback}(
         // Keep the original guards and filter permissions together. In the
         // split version the wrapper follows the definition it calls.
         let mut wrapper = String::new();
+        let combined = split && plan.view_runs.active();
+        if combined {
+            // The 0xfd mask accepts the ordinary tags 0xa1 and 0xa3.
+            // Only the tagged path needs linear filtering and X/Y clamp.
+            wrapper.push_str(
+                "static __attribute__((always_inline)) bool pf_direct_view(
+    constant PFTexture<texture2d<float, access::sample>>& t,
+    constant PFSampler& smp) {
+  uint word = uint(smp.meta >> 32);
+  uint limits = uint(t.meta) | uint(smp.meta) | (word & 4095u);
+  bool tagged = ((word & 0xfd000000u) == 0xa1000000u) & ((uint(smp.spatial) & 255u) == 1u);
+  return (limits == 0u) & ((uint(t.meta >> 32) == 0u) | tagged);
+}
+",
+            );
+        }
         if split {
             writeln!(
                 wrapper,
@@ -665,14 +681,18 @@ static __attribute__((noinline)) {ty} {fallback}(
             .unwrap();
         }
         let direct = if split { &mut wrapper } else { &mut *s };
+        if combined {
+            direct.push_str("  if (pf_direct_view(t, smp)) {\n");
+        } else {
+            writeln!(direct, "  if (t.meta == 0ul && {ZERO_BIAS_AND_MIN}) {{").unwrap();
+        }
         writeln!(
             direct,
-            "  if (t.meta == 0ul && {ZERO_BIAS_AND_MIN}) {{
-    return t.tex.sample(smp.state, pf_pos, level(0.0f), int2(0, 0)){channels};
+            "    return t.tex.sample(smp.state, pf_pos, level(0.0f), int2(0, 0)){channels};
   }}"
         )
         .unwrap();
-        if plan.hardware_zero_lod.contains(&i.result.unwrap()) {
+        if !combined && plan.hardware_zero_lod.contains(&i.result.unwrap()) {
             writeln!(
                 direct,
                 "  if (uint(t.meta >> 32) != 0u && uint(t.meta) == 0u && {ZERO_BIAS_AND_MIN} &&

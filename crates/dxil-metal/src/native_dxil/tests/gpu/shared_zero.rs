@@ -748,17 +748,29 @@ fn paired_weights_endpoint() {
 }
 
 fn compare_pairs(code: &[u8], folded: bool, weights: bool, rows: usize) {
+    compare_reads(code, folded, weights, rows, false);
+}
+
+#[test]
+#[ignore = "requires a physical Metal 4 device"]
+fn view_run_endpoint() {
+    compare_reads(super::super::shared_zero::PAIRED, false, false, 8, true);
+}
+
+fn compare_reads(code: &[u8], folded: bool, weights: bool, rows: usize, views: bool) {
     use crate::native_dxil::tests::shared_zero::paired_layout;
     let g = Gpu::new();
     let rs = paired_layout();
     let opts = CompileOptions::default();
     let req = CompileRequest::new(code, Some(&rs), &opts);
     let kernels = [false, true].map(|trial| {
-        let paired_zero = weights || folded || trial;
+        let paired_zero = !views && (weights || folded || trial);
         let tr = translate_with_passes(
             &req,
             Passes {
                 paired_zero,
+                view_runs: views && trial,
+                inline_zero_view: views,
                 reciprocal: weights,
                 unit_ratio: weights,
                 paired_floor: weights && trial,
@@ -770,6 +782,7 @@ fn compare_pairs(code: &[u8], folded: bool, weights: bool, rows: usize) {
         )
         .unwrap();
         assert_eq!(tr.msl.contains("if (pf_pair)"), paired_zero);
+        assert_eq!(tr.msl.contains("if (direct)"), views && trial);
         assert_eq!(tr.msl.contains("for (uint pf_base"), folded && trial);
         assert_eq!(tr.msl.contains("pf_rcp(min("), weights && trial);
         g.native(&tr)

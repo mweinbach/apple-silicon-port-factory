@@ -24,6 +24,7 @@ mod sample_join;
 mod sample_run;
 mod structured_words;
 mod unit_cube;
+mod view_runs;
 mod word_span;
 pub(super) use array_levels::ArrayLevels;
 pub(super) use checked_cbv::CheckedCbv;
@@ -40,6 +41,7 @@ pub(super) use sample_join::SampleJoins;
 pub(super) use sample_run::SampleRuns;
 pub(super) use structured_words::StructuredWords;
 pub(super) use unit_cube::UnitCube;
+pub(super) use view_runs::ViewRuns;
 use word_span::WordSpan;
 
 pub(super) fn plan_fragment_tail(
@@ -741,12 +743,16 @@ pub(super) fn body_with(
             }
             let finish = plan.loop_values.open(&mut text, n, index);
             if matches!(i.op, Op::Dx { opcode: 62, .. }) {
-                plan.array_levels.open(&mut text, ir, plan, &b.code[index..])?;
-                plan.paired_zero.open(&mut text, ir, plan, &b.code[index..])?;
+                plan.array_levels
+                    .open(&mut text, ir, plan, &b.code[index..])?;
+                plan.paired_zero
+                    .open(&mut text, ir, plan, &b.code[index..])?;
+                plan.view_runs.open(&mut text, ir, plan, &b.code[index..])?;
             }
             instruction(&mut text, ir, plan, i).map_err(|e| e.at(i.loc))?;
             if matches!(i.op, Op::Dx { opcode: 62, .. }) {
                 plan.paired_zero.close(&mut text, i.result);
+                plan.view_runs.close(&mut text, i.result);
                 plan.array_levels.close(&mut text, i.result);
             }
             if let Some(id) = finish {
