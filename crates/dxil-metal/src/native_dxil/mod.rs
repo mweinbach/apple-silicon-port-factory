@@ -617,6 +617,9 @@ fn plan_emission(
             {
                 paired.reconstruct(ir, plan, optimizations);
             }
+            if passes.paired_floor {
+                paired.specialize(ir, plan, optimizations);
+            }
             plan.paired_zero = paired;
         }
         if passes.array_zero_runs && !passes.loop_values && !passes.sample_join {

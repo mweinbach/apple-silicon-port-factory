@@ -68,11 +68,77 @@ fn array_zero_runs_stop_at_stores_and_nonzero_levels() {
 
 pub(super) const PAIRED: &[u8] = include_bytes!("../fixtures/paired_zero.dxil");
 pub(super) const LOOP: &[u8] = include_bytes!("../fixtures/sample_loop.dxil");
+pub(super) const WEIGHTS: &[u8] = include_bytes!("../fixtures/paired_weights.dxil");
 pub(super) fn paired_layout() -> std::sync::Arc<RootSignature> {
     root(vec![
         Param::DescriptorTable(vec![range(Class::Srv, 0, 2, 0), range(Class::Uav, 0, 1, 2)]),
         Param::DescriptorTable(vec![range(Class::Sampler, 0, 2, 0)]),
     ])
+}
+
+#[test]
+fn paired_weights_keep_the_checked_branch() {
+    let rs = paired_layout();
+    for (code, veto, unit_ratio) in [
+        (PAIRED, false, true),
+        (WEIGHTS, true, true),
+        (WEIGHTS, false, false),
+        (WEIGHTS, false, true),
+    ] {
+        let opts = CompileOptions {
+            compatibility_flags: if veto {
+                crate::compat::DISABLE_NAN_INF_OPTIMIZATION
+            } else {
+                0
+            },
+            ..Default::default()
+        };
+        let req = CompileRequest::new(code, Some(&rs), &opts);
+        let run = |paired_floor| {
+            translate_with_passes(
+                &req,
+                Passes {
+                    paired_floor,
+                    reciprocal: true,
+                    unit_ratio,
+                    paired_zero: true,
+                    share_zero_lod: true,
+                    hardware_zero_lod: true,
+                    ..Passes::NONE
+                },
+            )
+            .unwrap()
+        };
+        let before = run(false);
+        let mut trial = run(true);
+        if veto || code == PAIRED || !unit_ratio {
+            assert_eq!(trial, before);
+            continue;
+        }
+        let (_, body) = trial.msl.split_once("if (pf_pair) {").unwrap();
+        let (hot, cold) = body.split_once("} else {").unwrap();
+        assert_eq!(
+            cold,
+            before
+                .msl
+                .split_once("if (pf_pair) {")
+                .unwrap()
+                .1
+                .split_once("} else {")
+                .unwrap()
+                .1
+        );
+        assert_eq!(hot.matches(" = t.tex.sample(").count(), 20);
+        assert_eq!(hot.matches(" = t.tex.read(").count(), 20);
+        assert_eq!(hot.matches("pf_rcp(min(").count(), 20);
+        assert_eq!(hot.matches(" = metal::fmax(").count(), 20);
+        assert_eq!(trial.msl.matches("pf_pair && (as_type<uint>(").count(), 1);
+        let count = trial.optimizations.len();
+        trial.optimizations.retain(|o| o.pass != "paired_floor");
+        assert_eq!(count - trial.optimizations.len(), 1);
+        trial.msl.clone_from(&before.msl);
+        assert_eq!(trial, before);
+    }
 }
 
 #[test]

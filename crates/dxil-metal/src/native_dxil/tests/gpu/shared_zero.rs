@@ -562,27 +562,36 @@ kernel void probe(constant Probe& root [[buffer(2)]], uint i [[thread_position_i
 #[test]
 #[ignore = "requires a physical Metal 4 device"]
 fn paired_zero_endpoint() {
-    compare_pairs(super::super::shared_zero::PAIRED, false, 8);
+    compare_pairs(super::super::shared_zero::PAIRED, false, false, 8);
 }
 
 #[test]
 #[ignore = "requires a physical Metal 4 device"]
 fn sample_loop_endpoint() {
-    compare_pairs(super::super::shared_zero::LOOP, true, 1);
+    compare_pairs(super::super::shared_zero::LOOP, true, false, 1);
 }
 
-fn compare_pairs(code: &[u8], folded: bool, rows: usize) {
+#[test]
+#[ignore = "requires a physical Metal 4 device"]
+fn paired_weights_endpoint() {
+    compare_pairs(super::super::shared_zero::WEIGHTS, false, true, 1);
+}
+
+fn compare_pairs(code: &[u8], folded: bool, weights: bool, rows: usize) {
     use crate::native_dxil::tests::shared_zero::paired_layout;
     let g = Gpu::new();
     let rs = paired_layout();
     let opts = CompileOptions::default();
     let req = CompileRequest::new(code, Some(&rs), &opts);
     let kernels = [false, true].map(|trial| {
-        let paired_zero = folded || trial;
+        let paired_zero = weights || folded || trial;
         let tr = translate_with_passes(
             &req,
             Passes {
                 paired_zero,
+                reciprocal: weights,
+                unit_ratio: weights,
+                paired_floor: weights && trial,
                 sample_loop: folded && trial,
                 share_zero_lod: true,
                 hardware_zero_lod: true,
@@ -592,6 +601,7 @@ fn compare_pairs(code: &[u8], folded: bool, rows: usize) {
         .unwrap();
         assert_eq!(tr.msl.contains("if (pf_pair)"), paired_zero);
         assert_eq!(tr.msl.contains("for (uint pf_base"), folded && trial);
+        assert_eq!(tr.msl.contains("pf_rcp(min("), weights && trial);
         g.native(&tr)
     });
     let images = [texture(&g, 0, true), texture(&g, 2, false)];
@@ -668,12 +678,12 @@ fn compare_pairs(code: &[u8], folded: bool, rows: usize) {
         assert_eq!(results[0], results[1], "case {case}");
         if control.is_empty() {
             control = results[0].clone();
-            if !folded {
+            if !folded && !weights {
                 // The even tie rounds X to texel one; Y stays at zero.
                 assert_eq!(control[0], (1.0f32 + 1. / 32.).to_bits());
             }
         }
-        if !folded || case == 0 || case == 5 {
+        if (!folded && !weights) || case == 0 || case == 5 {
             assert_eq!(control == results[1], case == 0);
         }
     }

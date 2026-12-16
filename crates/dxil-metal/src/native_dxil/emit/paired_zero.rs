@@ -8,6 +8,7 @@ use std::{
 };
 
 type Pair = (usize, usize);
+mod hot;
 mod sample_loop;
 
 #[derive(Debug, Default)]
@@ -15,6 +16,7 @@ pub(in crate::native_dxil) struct PairedZero {
     starts: BTreeMap<Id, (usize, [Pair; 2])>,
     ends: BTreeSet<Id>,
     schedule: Option<sample_loop::Schedule>,
+    hot: BTreeMap<Id, hot::Hot>,
 }
 
 fn pair(ir: &Shader, plan: &Plan, i: &Inst) -> Option<Pair> {
@@ -126,14 +128,18 @@ impl PairedZero {
             let state = texture::sampler(plan, &plan.access[sampler])?;
             texture::paired_guard(s, &view, &state, index == 0);
         }
+        let hot = self.hot.get(&tail[0].result.unwrap());
+        if let Some(h) = hot {
+            h.guard(s);
+        }
         s.push_str("  if (pf_pair) {\n");
         for i in &tail[..len] {
             if let (Some(schedule), Some(id)) = (&self.schedule, i.result) {
-                if schedule.emit(s, ir, plan, id, Some(pairs[0]))? {
+                if schedule.emit(s, ir, plan, id, Some((pairs[0], hot)))? {
                     continue;
                 }
             }
-            fast(s, ir, plan, i, pairs[0])?;
+            fast(s, ir, plan, i, pairs[0], hot)?;
         }
         s.push_str("  } else {\n");
         Ok(())
@@ -146,7 +152,19 @@ impl PairedZero {
     }
 }
 
-fn fast(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst, first: Pair) -> Result<()> {
+fn fast(
+    s: &mut String,
+    ir: &Shader,
+    plan: &Plan,
+    i: &Inst,
+    first: Pair,
+    hot: Option<&hot::Hot>,
+) -> Result<()> {
+    if let (Some(h), Some(id)) = (hot, i.result) {
+        if h.replace(s, ir, i, id)? {
+            return Ok(());
+        }
+    }
     if let Some((image, sampler)) = pair(ir, plan, i) {
         let view = texture::descriptor(&plan.access[image])?;
         let point = (image, sampler) == first;

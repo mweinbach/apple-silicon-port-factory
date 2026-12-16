@@ -83,6 +83,10 @@ fn scale(ir: &Shader, i: &Inst) -> Option<(Id, i32)> {
 }
 
 impl Schedule {
+    pub(super) fn carries(&self, id: Id) -> bool {
+        self.carried.contains_key(&id)
+    }
+
     fn prove(
         ir: &Shader,
         plan: &Plan,
@@ -313,7 +317,7 @@ impl Schedule {
         ir: &Shader,
         plan: &Plan,
         id: Id,
-        point: Option<Pair>,
+        point: Option<(Pair, Option<&hot::Hot>)>,
     ) -> Result<bool> {
         let code = &ir.blocks[self.block].code;
         if code[self.row[0]].result != Some(id) {
@@ -345,8 +349,8 @@ impl Schedule {
                 if let Some((base, step)) = self.ramps.get(&dst) {
                     let lhs = super::super::value(ir, i.args[0])?;
                     writeln!(s, "      v{dst} = {lhs} * ({base:?}f + pf_i * {step:?}f);").unwrap();
-                } else if let Some(first) = point {
-                    fast(s, ir, plan, i, first)?;
+                } else if let Some((first, hot)) = point {
+                    fast(s, ir, plan, i, first, hot)?;
                 } else if !matches!(plan.fusions.get(&dst), Some(fused::Action::Product)) {
                     instruction(s, ir, plan, i)?;
                 }

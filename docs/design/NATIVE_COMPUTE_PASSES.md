@@ -291,6 +291,11 @@ caller still performs its own sample under its original guard.
   move a later sum into the loop when its seed is available at entry and
   its terms follow iteration order. `sample_loop_endpoint` compares the
   loop and straight-line code while rebinding descriptors.
+* `experimental-paired-floor` checks a common lower bound once before
+  the direct path. A positive normal bound at most 2^126 lets the shader
+  use a numeric maximum and a protected reciprocal at each site. Other
+  bounds take the original path. `paired_weights_endpoint` checks both
+  paths with mixed bounds and descriptor changes.
 * `experimental-hardware-volume-zero` independently allows that rounding
   for explicit +0 compute samples on tagged 3D textures. All three axes
   must clamp. Volume runs and shared level helpers keep their own filters.
