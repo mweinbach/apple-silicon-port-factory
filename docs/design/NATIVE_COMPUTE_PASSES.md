@@ -284,6 +284,13 @@ caller still performs its own sample under its original guard.
   ordinary mip limits, zero floor, bias and minimum. Any miss, including a
   swap of filter roles, executes the original sequence. Neither path moves
   a sample across dependent arithmetic.
+* `experimental-sample-loop` folds repeated instructions in a paired
+  region into a loop with two iterations per step. Both branches keep
+  their own sample operations. The matcher checks every operand, including
+  exact literal progressions, and rejects escaping intermediates. It can
+  move a later sum into the loop when its seed is available at entry and
+  its terms follow iteration order. `sample_loop_endpoint` compares the
+  loop and straight-line code while rebinding descriptors.
 * `experimental-hardware-volume-zero` independently allows that rounding
   for explicit +0 compute samples on tagged 3D textures. All three axes
   must clamp. Volume runs and shared level helpers keep their own filters.

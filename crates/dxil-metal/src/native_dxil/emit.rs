@@ -589,6 +589,7 @@ pub(super) fn body_with(
             if let Some(id) = i.result {
                 if plan.memory.omitted_value(id)
                     || plan.load_lanes.get(&id) == Some(&0)
+                    || plan.paired_zero.elided(id)
                     || matches!(
                         plan.fusions.get(&id),
                         Some(super::fused::Action::Product | super::fused::Action::Intermediate)
@@ -637,6 +638,9 @@ pub(super) fn body_with(
                     writeln!(s, "  {scalar} v{id}[4];").unwrap();
                 } else if ty != Ty::Handle && !plan.memory.discarded_atomics.contains(&id) {
                     writeln!(s, "  {} v{id};", msl_type(ty)?).unwrap();
+                }
+                if plan.paired_zero.fallback(&mut text, ir, plan, id)? {
+                    continue;
                 }
                 if ir
                     .sample_runs

@@ -379,6 +379,8 @@ pub struct Passes {
     pub packed_zero_lod: bool,
     /// Specialize adjacent fixed point and linear runs after live checks.
     pub paired_zero: bool,
+    /// Reconstruct repeated SSA slices within paired zero-level regions.
+    pub sample_loop: bool,
     /// Permit hardware spatial rounding on tagged linear clamp planes at mip zero.
     pub hardware_zero_lod: bool,
     /// Permit hardware spatial rounding on tagged linear clamp volumes at mip zero.
@@ -588,6 +590,7 @@ impl Passes {
         inline_zero_view: false,
         packed_zero_lod: false,
         paired_zero: false,
+        sample_loop: false,
         hardware_zero_lod: false,
         hardware_volume_zero: false,
         array_zero_runs: false,
@@ -783,6 +786,7 @@ impl Default for Passes {
             inline_zero_view: cfg!(feature = "experimental-inline-zero-view"),
             packed_zero_lod: cfg!(feature = "experimental-packed-zero-lod"),
             paired_zero: cfg!(feature = "experimental-paired-zero"),
+            sample_loop: cfg!(feature = "experimental-sample-loop"),
             hardware_zero_lod: cfg!(feature = "experimental-hardware-zero-lod"),
             hardware_volume_zero: cfg!(feature = "experimental-hardware-volume-zero"),
             array_zero_runs: cfg!(feature = "experimental-array-zero-runs"),

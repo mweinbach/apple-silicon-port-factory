@@ -67,11 +67,45 @@ fn array_zero_runs_stop_at_stores_and_nonzero_levels() {
 }
 
 pub(super) const PAIRED: &[u8] = include_bytes!("../fixtures/paired_zero.dxil");
+pub(super) const LOOP: &[u8] = include_bytes!("../fixtures/sample_loop.dxil");
 pub(super) fn paired_layout() -> std::sync::Arc<RootSignature> {
     root(vec![
         Param::DescriptorTable(vec![range(Class::Srv, 0, 2, 0), range(Class::Uav, 0, 1, 2)]),
         Param::DescriptorTable(vec![range(Class::Sampler, 0, 2, 0)]),
     ])
+}
+
+#[test]
+fn rebuild_only_repeated_paired_samples() {
+    let rs = paired_layout();
+    let opts = CompileOptions::default();
+    for (code, paired_zero) in [(PAIRED, true), (LOOP, false), (LOOP, true)] {
+        let req = CompileRequest::new(code, Some(&rs), &opts);
+        let tr = |sample_loop| {
+            translate_with_passes(
+                &req,
+                Passes {
+                    sample_loop,
+                    paired_zero,
+                    share_zero_lod: true,
+                    hardware_zero_lod: true,
+                    ..Passes::NONE
+                },
+            )
+            .unwrap()
+        };
+        let before = tr(false);
+        let mut after = tr(true);
+        if !paired_zero || code == PAIRED {
+            assert_eq!(after, before);
+            continue;
+        }
+        assert_eq!(after.msl.matches("for (uint pf_base").count(), 2);
+        assert!(after.msl.len() < before.msl.len());
+        after.optimizations.retain(|o| o.pass != "sample_loop");
+        after.msl.clone_from(&before.msl);
+        assert_eq!(before, after);
+    }
 }
 
 #[test]

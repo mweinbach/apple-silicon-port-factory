@@ -562,16 +562,28 @@ kernel void probe(constant Probe& root [[buffer(2)]], uint i [[thread_position_i
 #[test]
 #[ignore = "requires a physical Metal 4 device"]
 fn paired_zero_endpoint() {
-    use crate::native_dxil::tests::shared_zero::{paired_layout, PAIRED};
+    compare_pairs(super::super::shared_zero::PAIRED, false, 8);
+}
+
+#[test]
+#[ignore = "requires a physical Metal 4 device"]
+fn sample_loop_endpoint() {
+    compare_pairs(super::super::shared_zero::LOOP, true, 1);
+}
+
+fn compare_pairs(code: &[u8], folded: bool, rows: usize) {
+    use crate::native_dxil::tests::shared_zero::paired_layout;
     let g = Gpu::new();
     let rs = paired_layout();
     let opts = CompileOptions::default();
-    let req = CompileRequest::new(PAIRED, Some(&rs), &opts);
-    let kernels = [false, true].map(|paired_zero| {
+    let req = CompileRequest::new(code, Some(&rs), &opts);
+    let kernels = [false, true].map(|trial| {
+        let paired_zero = folded || trial;
         let tr = translate_with_passes(
             &req,
             Passes {
                 paired_zero,
+                sample_loop: folded && trial,
                 share_zero_lod: true,
                 hardware_zero_lod: true,
                 ..Passes::NONE
@@ -579,6 +591,7 @@ fn paired_zero_endpoint() {
         )
         .unwrap();
         assert_eq!(tr.msl.contains("if (pf_pair)"), paired_zero);
+        assert_eq!(tr.msl.contains("for (uint pf_base"), folded && trial);
         g.native(&tr)
     });
     let images = [texture(&g, 0, true), texture(&g, 2, false)];
@@ -594,7 +607,7 @@ fn paired_zero_endpoint() {
         d.setMipFilter(MTLSamplerMipFilter::Linear);
         g.device.newSamplerStateWithDescriptor(&d).unwrap()
     });
-    const SIZE: usize = 8 * 32 * 16;
+    let size = rows * 32 * 16;
     let mut control = Vec::new();
     // Rebind one PSO. Each miss must fall back before any sample in the run.
     for case in [0, 1, 2, 3, 4, 5, 6, 7, 0] {
@@ -621,7 +634,7 @@ fn paired_zero_endpoint() {
         });
         let samplers = g.table(&states);
         let results = kernels.each_ref().map(|k| {
-            let report = g.buffer(&[0xcd; SIZE + 16]);
+            let report = g.buffer(&vec![0xcd; size + 16]);
             let mut slots = [Slot::NULL; 3];
             for j in 0..2 {
                 if case == 5 + j {
@@ -634,7 +647,7 @@ fn paired_zero_endpoint() {
                     packed_filter::mapped_image(8, 15) as u32,
                 );
             }
-            slots[2] = Slot::buffer(report.gpuAddress(), SIZE as u64);
+            slots[2] = Slot::buffer(report.gpuAddress(), size as u64);
             let views = g.table(&slots);
             let layout = rs.layout();
             let mut root = layout.new_argument_buffer();
@@ -648,17 +661,21 @@ fn paired_zero_endpoint() {
                 [1, 1, 1],
             );
             let words = read(&report);
-            assert_eq!(&words[SIZE / 4..], &[0xcdcd_cdcd; 4]);
-            assert!(!words[..SIZE / 4].contains(&0xcdcd_cdcd));
+            assert_eq!(&words[size / 4..], &[0xcdcd_cdcd; 4]);
+            assert!(!words[..size / 4].contains(&0xcdcd_cdcd));
             words
         });
         assert_eq!(results[0], results[1], "case {case}");
         if control.is_empty() {
             control = results[0].clone();
-            // The even tie rounds X to texel one; Y stays at zero.
-            assert_eq!(control[0], (1.0f32 + 1. / 32.).to_bits());
+            if !folded {
+                // The even tie rounds X to texel one; Y stays at zero.
+                assert_eq!(control[0], (1.0f32 + 1. / 32.).to_bits());
+            }
         }
-        assert_eq!(control == results[1], case == 0);
+        if !folded || case == 0 || case == 5 {
+            assert_eq!(control == results[1], case == 0);
+        }
     }
 }
 

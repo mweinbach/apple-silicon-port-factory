@@ -20,6 +20,25 @@ pub(super) struct Fused {
 }
 
 impl Fused {
+    /// Check the lowering against both original instructions, including
+    /// which operand of a subtraction supplied the contracted product.
+    pub(super) fn matches(self, sum: &Inst, product: &Inst) -> bool {
+        let Op::Binary { code, .. } = sum.op else {
+            return false;
+        };
+        let Some(id) = product.result else {
+            return false;
+        };
+        matches!(product.op, Op::Binary { code: 2, .. })
+            && product.args == [self.x, self.y]
+            && match (code, self.sign) {
+                (0, Sign::Add) => sum.args == [id, self.z] || sum.args == [self.z, id],
+                (1, Sign::SubtractProduct) => sum.args == [self.z, id],
+                (1, Sign::SubtractAddend) => sum.args == [id, self.z],
+                _ => false,
+            }
+    }
+
     pub(super) fn expression(self, ir: &Shader) -> Result<String> {
         let x = value(ir, self.x)?;
         let y = value(ir, self.y)?;

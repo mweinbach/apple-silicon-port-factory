@@ -609,7 +609,15 @@ fn plan_emission(
             texture::LevelCalls::plan_components(ir, plan, optimizations);
         }
         if passes.paired_zero && passes.hardware_zero_lod && !passes.loop_values && !passes.sample_join {
-            plan.paired_zero = emit::PairedZero::derive(ir, plan, optimizations);
+            let mut paired = emit::PairedZero::derive(ir, plan, optimizations);
+            if passes.sample_loop
+                && !passes.sample_runs
+                && !passes.ordered_products
+                && !passes.texture_updates
+            {
+                paired.reconstruct(ir, plan, optimizations);
+            }
+            plan.paired_zero = paired;
         }
         if passes.array_zero_runs && !passes.loop_values && !passes.sample_join {
             plan.array_levels = emit::ArrayLevels::derive(ir, plan, optimizations);

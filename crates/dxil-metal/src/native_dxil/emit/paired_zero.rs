@@ -8,11 +8,13 @@ use std::{
 };
 
 type Pair = (usize, usize);
+mod sample_loop;
 
 #[derive(Debug, Default)]
 pub(in crate::native_dxil) struct PairedZero {
     starts: BTreeMap<Id, (usize, [Pair; 2])>,
     ends: BTreeSet<Id>,
+    schedule: Option<sample_loop::Schedule>,
 }
 
 fn pair(ir: &Shader, plan: &Plan, i: &Inst) -> Option<Pair> {
@@ -126,30 +128,12 @@ impl PairedZero {
         }
         s.push_str("  if (pf_pair) {\n");
         for i in &tail[..len] {
-            if let Some((image, sampler)) = pair(ir, plan, i) {
-                let view = texture::descriptor(&plan.access[image])?;
-                let point = (image, sampler) == pairs[0];
-                writeln!(s, "    {{\n      constant auto& t = {view};").unwrap();
-                if !point {
-                    let state = texture::sampler(plan, &plan.access[sampler])?;
-                    writeln!(s, "      constant auto& smp = {state};").unwrap();
+            if let (Some(schedule), Some(id)) = (&self.schedule, i.result) {
+                if schedule.emit(s, ir, plan, id, Some(pairs[0]))? {
+                    continue;
                 }
-                texture::paired_sample(s, ir, plan, i, point)?;
-                s.push_str("    }\n");
-            } else if scalar(ir, i) {
-                let id = i.result.unwrap();
-                if !plan.memory.omitted_value(id)
-                    && plan.load_lanes.get(&id) != Some(&0)
-                    && !matches!(
-                        plan.fusions.get(&id),
-                        Some(fused::Action::Product | fused::Action::Intermediate)
-                    )
-                {
-                    instruction(s, ir, plan, i)?;
-                }
-            } else if !fixed_level::symbolic(ir, i) {
-                return Err(invalid("unexpected instruction in paired samples"));
             }
+            fast(s, ir, plan, i, pairs[0])?;
         }
         s.push_str("  } else {\n");
         Ok(())
@@ -160,4 +144,32 @@ impl PairedZero {
             s.push_str("  }\n}\n");
         }
     }
+}
+
+fn fast(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst, first: Pair) -> Result<()> {
+    if let Some((image, sampler)) = pair(ir, plan, i) {
+        let view = texture::descriptor(&plan.access[image])?;
+        let point = (image, sampler) == first;
+        writeln!(s, "    {{\n      constant auto& t = {view};").unwrap();
+        if !point {
+            let state = texture::sampler(plan, &plan.access[sampler])?;
+            writeln!(s, "      constant auto& smp = {state};").unwrap();
+        }
+        texture::paired_sample(s, ir, plan, i, point)?;
+        s.push_str("    }\n");
+    } else if scalar(ir, i) {
+        let id = i.result.unwrap();
+        if !plan.memory.omitted_value(id)
+            && plan.load_lanes.get(&id) != Some(&0)
+            && !matches!(
+                plan.fusions.get(&id),
+                Some(fused::Action::Product | fused::Action::Intermediate)
+            )
+        {
+            instruction(s, ir, plan, i)?;
+        }
+    } else if !fixed_level::symbolic(ir, i) {
+        return Err(invalid("unexpected instruction in paired samples"));
+    }
+    Ok(())
 }
