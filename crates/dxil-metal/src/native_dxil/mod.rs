@@ -591,6 +591,7 @@ fn plan_emission(
             );
         }
         if passes.share_zero_lod {
+            plan.inline_zero_view = passes.inline_zero_view;
             plan.packed_zero_lod = passes.packed_zero_lod && plan.plane_fma;
             optimize::share_zero_lod(ir, plan, optimizations);
         }

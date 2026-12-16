@@ -605,6 +605,7 @@ pub(super) struct Plan {
     pub packed_taps: bool,
     /// Result to whether the 2D explicit-zero helper must apply a view floor.
     pub shared_zero_lod: BTreeMap<super::ir::Id, bool>,
+    pub inline_zero_view: bool,
     pub packed_zero_lod: bool,
     pub paired_zero: super::emit::PairedZero,
     /// Explicit +0 samples allowed to use the device's interpolation precision.
@@ -767,6 +768,7 @@ impl Plan {
             packed_taps: false,
             shared_zero_lod: Default::default(),
             packed_zero_lod: false,
+            inline_zero_view: false,
             paired_zero: Default::default(),
             hardware_zero_lod: Default::default(),
             array_levels: Default::default(),

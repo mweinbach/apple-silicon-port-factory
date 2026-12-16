@@ -673,12 +673,13 @@ fn hardware_zero_endpoint() {
         (crate::native_dxil::tests::level_calls::RGB_PLANES, true),
     ] {
         let req = CompileRequest::new(bytes, Some(&rs), &opts);
-        for share_zero_lod in [false, true] {
+        for (share_zero_lod, inline_zero_view) in [(false, false), (true, false), (true, true)] {
             let tr = translate_with_passes(
                 &req,
                 Passes {
                     hardware_zero_lod: true,
                     share_zero_lod,
+                    inline_zero_view,
                     packed_zero_lod: true,
                     plane_fma: true,
                     rgb_words: true,

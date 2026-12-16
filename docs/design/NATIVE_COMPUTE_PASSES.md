@@ -241,6 +241,11 @@ and a measurement that includes preparation and synchronization.
 `experimental-shared-zero-lod` handles repeated level-zero calls. Each
 caller still performs its own sample under its original guard.
 
+* `experimental-inline-zero-view` inlines the direct mip-zero checks for
+  repeated 2D calls whose views can set a minimum LOD. They still share
+  one out-of-line fallback for other bindings. This does not enable
+  hardware interpolation on tagged formats. `hardware_zero_endpoint`
+  exercises both layouts with live bindings on a Metal device.
 * `experimental-packed-zero-lod` skips mip selection for tagged 2D
   views with a zero view floor, +0 bias, zero sampler minimum, linear
   min/mag and clamp-to-edge on both axes. It checks those fields at

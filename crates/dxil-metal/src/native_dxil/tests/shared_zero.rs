@@ -230,6 +230,58 @@ fn packed_endpoint_requires_both_shared_calls_and_exact_planes() {
 }
 
 #[test]
+fn inline_zero_view_keeps_filter_permissions_and_fallback() {
+    let root = sample_run::layout();
+    for veto in [false, true] {
+        let mut opts = CompileOptions::default();
+        if veto {
+            opts.compatibility_flags = crate::compat::DISABLE_NAN_INF_OPTIMIZATION;
+        }
+        let req = CompileRequest::new(CODE, Some(&root), &opts);
+        for (share_zero_lod, hardware_zero_lod) in [(false, true), (true, false), (true, true)] {
+            let translate = |inline_zero_view| {
+                translate_with_passes(
+                    &req,
+                    Passes {
+                        share_zero_lod,
+                        hardware_zero_lod,
+                        inline_zero_view,
+                        ..Passes::NONE
+                    },
+                )
+                .unwrap()
+            };
+            let before = translate(false);
+            let mut after = translate(true);
+            if !share_zero_lod {
+                assert_eq!(before, after);
+                continue;
+            }
+            let (fallback, rest) = after
+                .msl
+                .split_once("float4 pf_zero_view_fallback(")
+                .unwrap();
+            assert!(fallback.ends_with("static __attribute__((noinline)) "));
+            let (body, wrapper) = rest
+                .split_once("static __attribute__((always_inline)) float4 pf_zero_view(")
+                .unwrap();
+            assert!(body.contains("pf_max(as_type<float>(uint(t.meta))"));
+            let (direct, _) = wrapper.split_once("return pf_zero_view_fallback(").unwrap();
+            assert!(direct.contains("if (t.meta == 0ul &&"));
+            assert_eq!(
+                direct.contains("(smp.meta >> 56) == 0xa1ul"),
+                hardware_zero_lod && !veto
+            );
+            assert_eq!(after.msl.matches("= pf_zero_view(").count(), 4);
+            assert_eq!(after.optimizations.len(), before.optimizations.len() + 4);
+            after.optimizations.retain(|o| o.pass != "inline_zero_view");
+            after.msl.clone_from(&before.msl);
+            assert_eq!(before, after);
+        }
+    }
+}
+
+#[test]
 fn share_four_lookups_and_preserve_offsets_levels_and_guards() {
     let opts = CompileOptions::default();
     let root = sample_run::layout();
@@ -242,6 +294,7 @@ fn share_four_lookups_and_preserve_offsets_levels_and_guards() {
                     Passes {
                         share_zero_lod,
                         level_calls: false,
+                        inline_zero_view: false,
                         rgb_words,
                         ..base
                     },

@@ -373,6 +373,8 @@ pub struct Passes {
     pub gather_snap: bool,
     /// Outline repeated guarded 2D level-zero samples in compute.
     pub share_zero_lod: bool,
+    /// Inline direct sampling checks ahead of the shared view-floor fallback.
+    pub inline_zero_view: bool,
     /// Specialize linear clamp on a tagged shared zero-level plane.
     pub packed_zero_lod: bool,
     /// Specialize adjacent fixed point and linear runs after live checks.
@@ -581,6 +583,7 @@ impl Passes {
         gather_runs: false,
         gather_snap: false,
         share_zero_lod: false,
+        inline_zero_view: false,
         packed_zero_lod: false,
         paired_zero: false,
         hardware_zero_lod: false,
@@ -774,6 +777,7 @@ impl Default for Passes {
             gather_runs: cfg!(feature = "experimental-gather-runs"),
             gather_snap: cfg!(feature = "experimental-gather-snap"),
             share_zero_lod: cfg!(feature = "experimental-shared-zero-lod"),
+            inline_zero_view: cfg!(feature = "experimental-inline-zero-view"),
             packed_zero_lod: cfg!(feature = "experimental-packed-zero-lod"),
             paired_zero: cfg!(feature = "experimental-paired-zero"),
             hardware_zero_lod: cfg!(feature = "experimental-hardware-zero-lod"),
@@ -1541,6 +1545,13 @@ pub(super) fn share_zero_lod(ir: &Shader, plan: &mut Plan, changes: &mut Vec<Opt
                 i,
                 "share the guarded zero-level 2D filter across repeated samples",
             ));
+            if floor != 0 && plan.inline_zero_view {
+                changes.push(Optimization::inst(
+                    "inline_zero_view",
+                    i,
+                    "inline the direct mip-zero checks and share the view-floor fallback",
+                ));
+            }
             if plan.packed_zero_lod {
                 changes.push(Optimization::inst(
                     "packed_zero_lod",

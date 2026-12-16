@@ -642,20 +642,39 @@ pub(in crate::native_dxil) fn shared_zero_lod(
         let ty = color.msl();
         let channels = color.suffix();
         let name = zero_name(floor);
+        let split = floor && plan.inline_zero_view;
+        let fallback = if split { "pf_zero_view_fallback" } else { name };
         writeln!(
             s,
             "
-static __attribute__((noinline)) {ty} {name}(
+static __attribute__((noinline)) {ty} {fallback}(
     constant PFTexture<texture2d<float, access::sample>>& t,
-    constant PFSampler& smp, float2 pf_pos) {{
-  if (t.meta == 0ul && {ZERO_BIAS_AND_MIN}) {{
+    constant PFSampler& smp, float2 pf_pos) {{"
+        )
+        .unwrap();
+        // Keep the original guards and filter permissions together. In the
+        // split version the wrapper follows the definition it calls.
+        let mut wrapper = String::new();
+        if split {
+            writeln!(
+                wrapper,
+                "static __attribute__((always_inline)) {ty} {name}(
+    constant PFTexture<texture2d<float, access::sample>>& t,
+    constant PFSampler& smp, float2 pf_pos) {{"
+            )
+            .unwrap();
+        }
+        let direct = if split { &mut wrapper } else { &mut *s };
+        writeln!(
+            direct,
+            "  if (t.meta == 0ul && {ZERO_BIAS_AND_MIN}) {{
     return t.tex.sample(smp.state, pf_pos, level(0.0f), int2(0, 0)){channels};
   }}"
         )
         .unwrap();
         if plan.hardware_zero_lod.contains(&i.result.unwrap()) {
             writeln!(
-                s,
+                direct,
                 "  if (uint(t.meta >> 32) != 0u && uint(t.meta) == 0u && {ZERO_BIAS_AND_MIN} &&
       {ORDINARY_MIP} && (smp.spatial & 255ul) == 1ul) {{
     return t.tex.sample(smp.state, pf_pos, level(0.0f), int2(0, 0)){channels};
@@ -696,6 +715,10 @@ static __attribute__((noinline)) {ty} {name}(
             true,
         )?;
         writeln!(s, "  return pf_out{channels};\n}}").unwrap();
+        if split {
+            s.push_str(&wrapper);
+            writeln!(s, "  return {fallback}(t, smp, pf_pos);\n}}").unwrap();
+        }
     }
     Ok(())
 }
