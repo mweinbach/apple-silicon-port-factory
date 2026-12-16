@@ -40,17 +40,26 @@ impl<'a> Level<'a> {
         if !matches!(i.op, Op::Dx { opcode: 62, .. }) {
             return None;
         }
-        Self::pair(ir, plan, i)
+        Self::pair(ir, plan, i, false)
+    }
+
+    /// Only for the array emitter, which keeps the original descriptor
+    /// projection and tests the exclusion flag in the original branch.
+    pub(super) fn conditional(ir: &Shader, plan: &'a Plan, i: &'a Inst) -> Option<Self> {
+        if !matches!(i.op, Op::Dx { opcode: 62, .. }) {
+            return None;
+        }
+        Self::pair(ir, plan, i, true)
     }
 
     pub(super) fn gather(ir: &Shader, plan: &'a Plan, i: &'a Inst) -> Option<Self> {
         if !matches!(i.op, Op::Dx { opcode: 73, .. }) {
             return None;
         }
-        Self::pair(ir, plan, i)
+        Self::pair(ir, plan, i, false)
     }
 
-    fn pair(ir: &Shader, plan: &'a Plan, i: &'a Inst) -> Option<Self> {
+    fn pair(ir: &Shader, plan: &'a Plan, i: &'a Inst, conditional: bool) -> Option<Self> {
         if ir.values[i.result?].ty != Ty::Resource(Scalar::F32) {
             return None;
         }
@@ -65,7 +74,7 @@ impl<'a> Level<'a> {
             || image.write
             || image.atomic
             || image.mip_guard.is_some()
-            || image.inactive.is_some()
+            || (image.inactive.is_some() && !conditional)
             || plan.ordered.typed(image)
             || smp.class != Class::Sampler
             || smp.inactive.is_some()

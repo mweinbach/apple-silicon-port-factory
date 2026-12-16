@@ -276,6 +276,15 @@ caller still performs its own sample under its original guard.
   floor and a zero sampler bias and minimum. It computes each array layer
   and offset at the original sample site. A later coordinate can depend on
   an earlier result. Other bindings use the original per-sample checks.
+* `experimental-active-array-zero` extends those runs to conditional SRVs
+  with one shared layer and zero offsets. It requires the separate
+  `experimental-hardware-zero-lod` permission. It keeps the exclusion
+  report and null projection, then rounds and clamps the layer once on
+  the active path. Tagged views require linear XY clamp and ordinary mip
+  selection. A bias, minimum or view floor uses a shared filter function.
+  Each fallback call checks for a null texture before accessing its sampler
+  or computing the layer. The filter uses the same mip and address rules
+  as an individual sample.
 * `experimental-paired-zero` shares checks across straight-line runs with
   at least four calls each to two fixed texture and sampler pairs. It needs
   `experimental-hardware-zero-lod` permission. A live point-clamp first

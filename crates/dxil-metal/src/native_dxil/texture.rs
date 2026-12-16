@@ -27,9 +27,12 @@ pub(super) use sample_guards::SampleGuards;
 mod gather;
 mod lod;
 pub(super) use explicit::check_sampling;
-pub(super) use gather::{coord as gather_coord, declarations as gather_declarations, plan_gather_snap};
+pub(super) use gather::{
+    coord as gather_coord, declarations as gather_declarations, plan_gather_snap,
+};
 pub(super) use lod::{
-    paired_guard, paired_sample, shared_filters, shared_gradients, shared_levels, shared_zero_lod, LevelCalls,
+    array_fallbacks, paired_guard, paired_sample, shared_filters, shared_gradients, shared_levels,
+    shared_zero_lod, LevelCalls,
 };
 
 pub(super) fn fixed_uav_2d(r: &ResourceAccess) -> bool {
@@ -176,7 +179,7 @@ impl Shape {
 
     /// MSL argument list for verified sample coordinates. Array expressions
     /// refer to the non-null descriptor as `t.tex` in the enclosing scope.
-    fn sample_spatial(self, ir: &Shader, ids: &[Id]) -> Result<String> {
+    pub(super) fn sample_spatial(self, ir: &Shader, ids: &[Id]) -> Result<String> {
         let coords = ids[..self.axes]
             .iter()
             .map(|&id| value(ir, id))
@@ -191,16 +194,18 @@ impl Shape {
         Ok(args)
     }
 
+    pub(super) fn sample_layer(self, ir: &Shader, ids: &[Id]) -> Result<String> {
+        let layer = value(ir, ids[self.axes])?;
+        Ok(format!(
+            "uint(min(pf_max(0.0f, rint({layer})), float(t.tex.get_array_size() - 1u)))"
+        ))
+    }
+
     fn append_layer(self, args: &mut String, ir: &Shader, ids: &[Id]) -> Result<()> {
         if self.array {
             // D3D rounds a floating array index to nearest-even and clamps
             // to the view. Texel loads use integer indices without this clamp.
-            let layer = value(ir, ids[self.axes])?;
-            write!(
-                args,
-                ", uint(min(pf_max(0.0f, rint({layer})), float(t.tex.get_array_size() - 1u)))"
-            )
-            .unwrap();
+            write!(args, ", {}", self.sample_layer(ir, ids)?).unwrap();
         }
         Ok(())
     }
@@ -628,7 +633,18 @@ fn emit_slot(
                 )
                 .unwrap();
             }
-            if op == 62 {
+            if let Some((id, leader)) = i
+                .result
+                .and_then(|id| plan.array_levels.fallback(id).map(|leader| (id, leader)))
+            {
+                let pos = dim.sample_spatial(ir, &a[2..6])?;
+                let layer = dim.sample_layer(ir, &a[2..6])?;
+                writeln!(
+                    s,
+                    "      v{id} = pf_array_slow{leader}(t, smp, {pos}, {layer});"
+                )
+                .unwrap();
+            } else if op == 62 {
                 let mut level = format!("{} + pf_bias", v(9)?);
                 if r.mip_guard.is_some() {
                     level = format!("pf_project ? 0.0f : {level}");

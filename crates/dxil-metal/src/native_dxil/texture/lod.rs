@@ -849,6 +849,54 @@ pub(super) fn emit(
     )
 }
 
+/// The array run proof fixes the image and sampler rows, +0 level and
+/// zero offsets. Pass the rounded layer explicitly, after the null test.
+pub(in crate::native_dxil) fn array_fallbacks(
+    s: &mut String,
+    ir: &Shader,
+    plan: &Plan,
+) -> Result<()> {
+    if !plan.array_levels.has_fallbacks() {
+        return Ok(());
+    }
+    for i in ir.blocks.iter().flat_map(|b| &b.code) {
+        let Some(id) = i.result else { continue };
+        let Some(leader) = plan.array_levels.fallback(id) else {
+            continue;
+        };
+        if plan.ordered_levels.contains(&id) || plan.live_samplers.contains(&id) {
+            return Err(invalid("incompatible conditional array filter"));
+        }
+        if id != leader {
+            continue;
+        }
+        let r = &plan.access[plan.handles[&i.args[0]]];
+        let texture = descriptor_type(r, false)?;
+        writeln!(
+            s,
+            "static __attribute__((noinline)) float4 pf_array_slow{leader}(
+    constant {texture}& t, constant PFSampler& smp, float2 pf_pos, uint pf_slice) {{
+  float4 pf_out;"
+        )
+        .unwrap();
+        let level = value(ir, i.args[9])?;
+        lower(
+            s,
+            ir,
+            i,
+            plan,
+            Sample {
+                reference: None,
+                op: Operation::Level(format!("{level} + pf_bias")),
+                minimum: None,
+            },
+            true,
+        )?;
+        s.push_str("  return pf_out;\n}\n");
+    }
+    Ok(())
+}
+
 fn lower(
     output: &mut String,
     ir: &Shader,
@@ -871,7 +919,14 @@ fn lower(
         dim.sample_spatial(ir, &a[2..6])?
     };
     let mut extra = String::new();
-    dim.append_layer(&mut extra, ir, &a[2..6])?;
+    if helper
+        && i.result
+            .is_some_and(|id| plan.array_levels.fallback(id).is_some())
+    {
+        extra.push_str(", pf_slice");
+    } else {
+        dim.append_layer(&mut extra, ir, &a[2..6])?;
+    }
     let method = if let Some(reference) = reference {
         write!(extra, ", {reference}").unwrap();
         "sample_compare"

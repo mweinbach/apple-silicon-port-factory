@@ -623,7 +623,12 @@ fn plan_emission(
             plan.paired_zero = paired;
         }
         if passes.array_zero_runs && !passes.loop_values && !passes.sample_join {
-            plan.array_levels = emit::ArrayLevels::derive(ir, plan, optimizations);
+            let active = passes.active_array_zero
+                && passes.hardware_zero_lod
+                && ir.can_refactor_float
+                && !passes.sample_runs
+                && !passes.texture_updates;
+            plan.array_levels = emit::ArrayLevels::derive(ir, plan, active, optimizations);
         }
         if passes.ordered_levels || passes.cube_width {
             texture::LevelCalls::plan_ordinary(ir, plan, passes, optimizations);

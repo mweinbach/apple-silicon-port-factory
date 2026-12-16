@@ -1,6 +1,93 @@
 use super::*;
 pub(super) const CODE: &[u8] = include_bytes!("../fixtures/shared_zero.dxil");
 pub(super) const ARRAY: &[u8] = include_bytes!("../fixtures/array_zero.dxil");
+pub(super) const ACTIVE: &[u8] = include_bytes!("../fixtures/active_array.dxil");
+
+pub(super) fn active_layout() -> std::sync::Arc<RootSignature> {
+    root(vec![
+        Param::DescriptorTable(vec![
+            range(Class::Srv, 0, 1, 0),
+            range(Class::Uav, 0, 1, 1),
+            range(Class::Cbv, 0, 1, 2),
+        ]),
+        Param::DescriptorTable(vec![range(Class::Sampler, 0, 1, 0)]),
+    ])
+}
+
+#[test]
+fn active_array_preserves_exclusion_and_requires_permission() {
+    let rs = active_layout();
+    for (hardware_zero_lod, veto) in [(true, false), (false, false), (true, true)] {
+        let opts = CompileOptions {
+            compatibility_flags: if veto {
+                crate::compat::DISABLE_NAN_INF_OPTIMIZATION
+            } else {
+                0
+            },
+            ..Default::default()
+        };
+        let req = CompileRequest::new(ACTIVE, Some(&rs), &opts);
+        let run = |active_array_zero| {
+            translate_with_passes(
+                &req,
+                Passes {
+                    array_zero_runs: true,
+                    active_array_zero,
+                    hardware_zero_lod,
+                    ..Passes::NONE
+                },
+            )
+            .unwrap()
+        };
+        let before = run(false);
+        let mut after = run(true);
+        if hardware_zero_lod && !veto {
+            let (prefix, rest) = after.msl.split_once("pf_array_fast = true;").unwrap();
+            assert!(prefix.contains("if (!valid) return;"));
+            assert!(prefix.contains("pf_exclude0 ?"));
+            assert!(prefix.contains("!pf_exclude0 && !is_null_texture(t.tex)"));
+            assert!(prefix.contains("(smp.spatial & 255ul) == 1ul"));
+            let (fast, slow) = rest.split_once("if (!pf_array_fast)").unwrap();
+            assert_eq!(fast.matches("t.tex.get_array_size()").count(), 1);
+            assert_eq!(fast.matches("pf_slice, level(0.0f)").count(), 4);
+            assert_eq!(slow.matches("pf_args[0].unused").count(), 4);
+            assert_eq!(prefix.matches("float4 pf_array_slow").count(), 1);
+            assert_eq!(slow.matches(" = pf_array_slow").count(), 4);
+            assert!(!slow.contains("pf_packed_filter("));
+            after
+                .optimizations
+                .retain(|c| c.pass != "active_array_zero");
+            after.msl.clone_from(&before.msl);
+        }
+        assert_eq!(after, before);
+    }
+}
+
+#[test]
+fn active_array_rejects_a_different_layer() {
+    let rs = active_layout();
+    let mut ir = imported(ACTIVE);
+    let mut plan = verify::prepare(&mut ir, Some(&rs)).unwrap();
+    link_access(&mut ir, Some(&rs), &mut plan, Some(Passes::NONE)).unwrap();
+    compute_guards(&ir, &mut plan);
+    let mut changes = Vec::new();
+    emit::ArrayLevels::derive(&ir, &plan, false, &mut changes);
+    assert!(changes.is_empty());
+    emit::ArrayLevels::derive(&ir, &plan, true, &mut changes);
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0].pass, "active_array_zero");
+    let sample = ir
+        .blocks
+        .iter_mut()
+        .flat_map(|b| &mut b.code)
+        .filter(|i| matches!(i.op, ir::Op::Dx { opcode: 62, .. }))
+        .nth(1)
+        .unwrap();
+    sample.args[4] = sample.args[2];
+    changes.clear();
+    emit::ArrayLevels::derive(&ir, &plan, true, &mut changes);
+    assert!(changes.is_empty());
+}
 
 #[test]
 fn array_zero_runs_preserve_layers_offsets_and_fallback() {
@@ -41,7 +128,7 @@ fn array_zero_runs_stop_at_stores_and_nonzero_levels() {
     link_access(&mut ir, Some(&root), &mut plan, Some(Passes::NONE)).unwrap();
     compute_guards(&ir, &mut plan);
     let mut changes = Vec::new();
-    emit::ArrayLevels::derive(&ir, &plan, &mut changes);
+    emit::ArrayLevels::derive(&ir, &plan, false, &mut changes);
     assert_eq!(changes.len(), 1);
     changes.clear();
     let code = &mut ir.blocks[0].code;
@@ -52,7 +139,7 @@ fn array_zero_runs_stop_at_stores_and_nonzero_levels() {
         .collect();
     let zero = code[samples[2]].args[9];
     code[samples[2]].args[9] = code[samples[4]].args[9];
-    emit::ArrayLevels::derive(&ir, &plan, &mut changes);
+    emit::ArrayLevels::derive(&ir, &plan, false, &mut changes);
     assert!(changes.is_empty());
     let code = &mut ir.blocks[0].code;
     code[samples[2]].args[9] = zero;
@@ -62,7 +149,7 @@ fn array_zero_runs_stop_at_stores_and_nonzero_levels() {
         .unwrap();
     let effect = code.remove(store);
     code.insert(samples[2], effect);
-    emit::ArrayLevels::derive(&ir, &plan, &mut changes);
+    emit::ArrayLevels::derive(&ir, &plan, false, &mut changes);
     assert!(changes.is_empty());
 }
 

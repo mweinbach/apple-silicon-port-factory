@@ -23,6 +23,11 @@ fn array_zero_endpoint() {
     .unwrap();
     assert!(tr.msl.contains("pf_array_fast = true;"));
     let k = g.native(&tr);
+    let (t, packed) = array_textures(&g);
+    check_array_samples(&g, &rs, &k, &t, &packed);
+}
+
+fn array_textures(g: &Gpu) -> (Texture, Texture) {
     let d = MTLTextureDescriptor::new();
     d.setTextureType(MTLTextureType::Type2DArray);
     d.setPixelFormat(MTLPixelFormat::RGBA32Float);
@@ -68,6 +73,10 @@ fn array_zero_endpoint() {
             }
         }
     }
+    (t, packed)
+}
+
+fn check_array_samples(g: &Gpu, rs: &RootSignature, k: &Kernel, t: &Texture, packed: &Texture) {
     for (bias, min, missing, tagged) in [
         (0., 0., false, false),
         (1., 0., false, false),
@@ -90,9 +99,9 @@ fn array_zero_endpoint() {
         let out = g.buffer(&[0xcd; SIZE + 16]);
         let mut slots = [Slot::NULL; 7];
         let (image, tag) = if tagged {
-            (&packed, packed_filter::mapped_image(8, 15) as u32)
+            (packed, packed_filter::mapped_image(8, 15) as u32)
         } else {
-            (&t, 0)
+            (t, 0)
         };
         if !missing {
             slots[2] = Slot::texture(rid(image.gpuResourceID()), 0., tag);
@@ -104,7 +113,7 @@ fn array_zero_endpoint() {
         root.set_descriptor_table(layout, 0, heap.gpuAddress());
         root.set_descriptor_table(layout, 1, samplers.gpuAddress());
         g.dispatch(
-            &k,
+            k,
             &root.bytes,
             &[&out, &heap, &samplers],
             &[image],
@@ -144,6 +153,167 @@ fn array_zero_endpoint() {
                     &words[start..start + 4],
                     &pixel.map(f32::to_bits),
                     "lane {lane} sample {j} bias {bias} min {min} null {missing} tagged {tagged}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires a physical Metal 4 device"]
+fn active_array_endpoint() {
+    use super::super::shared_zero::{active_layout, ACTIVE};
+    let g = Gpu::new();
+    let rs = active_layout();
+    let opts = CompileOptions::default();
+    let req = CompileRequest::new(ACTIVE, Some(&rs), &opts);
+    let tr = translate_with_passes(
+        &req,
+        Passes {
+            array_zero_runs: true,
+            active_array_zero: true,
+            hardware_zero_lod: true,
+            ..Passes::NONE
+        },
+    )
+    .unwrap();
+    assert!(tr.msl.contains("uint pf_slice ="));
+    let guards = inactive::contract(&tr.access).unwrap();
+    assert_eq!(guards.len(), 1);
+    let offset = guards[0].offset as usize;
+    let k = g.native(&tr);
+    let (plain, packed) = array_textures(&g);
+    const SIZE: usize = 32 * 4 * 16;
+    // Rebind one pipeline. Some private calls have an inactive descriptor,
+    // including a stale exclusion where the shader must report failure.
+    for (enabled, private, exclude, tagged, missing, bias, min, linear) in [
+        (1u32, false, false, true, false, 0., 0., true),
+        (1, true, false, false, false, 0., 0., true),
+        (0, true, true, true, true, 0., 0., true),
+        (1, true, true, true, true, 0., 0., true),
+        (0, false, false, false, false, 0., 0., true),
+        (1, false, false, false, true, 0., 0., true),
+        (1, true, false, true, false, 1., 0., true),
+        (1, false, false, true, false, 0., 1., true),
+        (1, false, false, true, false, 0., 0., false),
+    ] {
+        let d = MTLSamplerDescriptor::new();
+        d.setSupportArgumentBuffers(true);
+        d.setSAddressMode(MTLSamplerAddressMode::ClampToEdge);
+        d.setTAddressMode(MTLSamplerAddressMode::ClampToEdge);
+        d.setMipFilter(MTLSamplerMipFilter::Nearest);
+        d.setLodMinClamp(min);
+        if linear {
+            d.setMinFilter(MTLSamplerMinMagFilter::Linear);
+            d.setMagFilter(MTLSamplerMinMagFilter::Linear);
+        }
+        let sampler = g.device.newSamplerStateWithDescriptor(&d).unwrap();
+        let mut state = Slot::sampler(rid(sampler.gpuResourceID()), bias);
+        let (spatial, limits) = sampler::native_words(
+            if linear { 0x14 } else { 0 },
+            1,
+            min,
+            f32::MAX,
+            [3; 3],
+            false,
+        );
+        state.texture_view_id = spatial;
+        state.metadata |= u64::from(limits) << 32;
+        let samplers = g.table(&[state]);
+        let out = g.buffer(&[0xcd; SIZE + 16]);
+        let report = g.buffer(&[0; 16]);
+        let mut data = [0; 256];
+        data[..4].copy_from_slice(&enabled.to_le_bytes());
+        let settings = g.buffer(&data);
+        let (image, tag) = if tagged {
+            (&packed, packed_filter::mapped_image(8, 15) as u32)
+        } else {
+            (&plain, 0)
+        };
+        let heap = g.table(&[
+            if missing {
+                Slot::NULL
+            } else {
+                Slot::texture(rid(image.gpuResourceID()), 0., tag)
+            },
+            Slot::buffer(out.gpuAddress(), SIZE as u64),
+            Slot::buffer(settings.gpuAddress(), 256),
+        ]);
+        let layout = rs.layout();
+        let mut root = layout.new_argument_buffer();
+        root.set_descriptor_table(layout, 0, heap.gpuAddress());
+        root.set_descriptor_table(layout, 1, samplers.gpuAddress());
+        let original = g.buffer(&root.bytes);
+        let mut wrapper = vec![0; offset];
+        for word in [
+            mip::MARKER,
+            original.gpuAddress(),
+            if exclude { report.gpuAddress() } else { 0 },
+            0,
+            0,
+            0,
+        ] {
+            wrapper.extend(word.to_le_bytes());
+        }
+        g.dispatch(
+            &k,
+            if private { &wrapper } else { &root.bytes },
+            &[&original, &heap, &samplers, &settings, &out, &report],
+            &[image],
+            [1, 1, 1],
+        );
+        let status = if !exclude {
+            0
+        } else if enabled == 0 {
+            mip::PASSED
+        } else {
+            mip::FAILED
+        };
+        assert_eq!(
+            read(&report),
+            [status, if exclude { enabled } else { 0 }, 0, 0]
+        );
+        let words = read(&out);
+        assert_eq!(&words[SIZE / 4..], &[0xcdcd_cdcd; 4]);
+        if enabled == 0 || exclude {
+            assert!(words.iter().all(|&w| w == 0xcdcd_cdcd));
+            continue;
+        }
+        for lane in 0..32 {
+            let u = (lane & 7) as f32 * 0.25 - 0.125;
+            let v = (lane >> 3) as f32 * 0.25 - 0.125;
+            let layer = ((lane & 7) as f32 - 1.5).round_ties_even().clamp(0., 3.) as usize;
+            let color = |x: f32, y: f32| {
+                if missing {
+                    return [0.; 4];
+                }
+                if min > 0. || bias > 0. {
+                    return [0., layer as f32, 1., 1.];
+                }
+                let axis = |p: f32| {
+                    if linear {
+                        (2. * p - 0.5).clamp(0., 1.)
+                    } else {
+                        (2. * p).floor().clamp(0., 1.)
+                    }
+                };
+                [(axis(x) + 2. * axis(y)) / 8., layer as f32, 0., 1.]
+            };
+            let a = color(u, v);
+            for (j, pixel) in [
+                a,
+                color(v, u),
+                color(u + 0.25, v + 0.25),
+                color(u + a[0], v),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let start = (lane * 4 + j) * 4;
+                assert_eq!(
+                    &words[start..start + 4],
+                    &pixel.map(f32::to_bits),
+                    "lane {lane} sample {j} tagged {tagged} linear {linear} bias {bias} min {min}"
                 );
             }
         }
