@@ -409,6 +409,8 @@ pub struct Passes {
     pub fuse_dots: bool,
     /// Use a scoped reciprocal with a guarded denominator for eligible fast fdiv.
     pub reciprocal: bool,
+    /// Clamp the fast input and select signed endpoints for a literal +1 numerator.
+    pub unit_ratio: bool,
 }
 
 impl Passes {
@@ -601,6 +603,7 @@ impl Passes {
         fuse_mad: false,
         fuse_dots: false,
         reciprocal: false,
+        unit_ratio: false,
     };
 }
 
@@ -795,6 +798,7 @@ impl Default for Passes {
             fuse_mad: cfg!(feature = "experimental-fused-mad"),
             fuse_dots: cfg!(feature = "experimental-fused-dots"),
             reciprocal: cfg!(feature = "experimental-reciprocal"),
+            unit_ratio: cfg!(feature = "experimental-unit-ratio"),
         }
     }
 }

@@ -181,6 +181,12 @@ pub(super) fn preamble_for(plan: &Plan) -> String {
     }
     if !plan.reciprocals.is_empty() {
         s.push_str(include_str!("reciprocal.metal"));
+        if plan.reciprocals.len() != plan.unit_ratios.len() {
+            s.push_str(include_str!("ratio.metal"));
+        }
+        if !plan.unit_ratios.is_empty() {
+            s.push_str(include_str!("unit_ratio.metal"));
+        }
     }
     if plan
         .access
@@ -1078,6 +1084,9 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
             Some(super::fused::Action::Chain(chain)) => chain.expression(ir)?,
             Some(super::fused::Action::Product | super::fused::Action::Intermediate) => {
                 return Err(invalid("unexpected standalone contracted product"));
+            }
+            None if i.result.is_some_and(|id| plan.unit_ratios.contains(&id)) => {
+                format!("pf_unit_ratio({})", v(1)?)
             }
             None if i.result.is_some_and(|id| plan.reciprocals.contains(&id)) => {
                 format!("pf_ratio({}, {})", v(0)?, v(1)?)

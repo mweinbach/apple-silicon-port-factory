@@ -121,6 +121,14 @@ range a correctly rounded reciprocal can move a binary16 store from
 `0x3c92` to `0x3c93`. Compare both paths against their own arithmetic
 models before checking the final bytes against the reference.
 
+`experimental-unit-ratio` specializes eligible `+1.0f / y` divisions
+under signed flush-to-zero arithmetic. It clamps the fast reciprocal's
+input to `[2^-126, 2^126]`, restores the sign and selects infinity for
+zero or subnormal divisors, zero for larger magnitudes and a quiet NaN
+for NaNs. Explicit denormal modes other than `any` are unsupported.
+`DISABLE_NAN_INF_OPTIMIZATION` disables this specialization. Run
+`unit_ratio_signed_endpoints` to compare against the original helper.
+
 `experimental-fused-dots` contracts non-precise `dot2`, `dot3` and
 `dot4` calls in compute functions that permit refactoring. It rounds
 the X product first, then accumulates Y, Z and W in order with `fma`.

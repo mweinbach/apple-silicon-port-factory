@@ -152,6 +152,7 @@ fn scalar_float_tag(md: &Metadata<'_>, ir: &Shader, id: u64) -> Option<()> {
 pub(super) fn plan_reciprocals(
     ir: &Shader,
     plan: &mut super::bindings::Plan,
+    unit_ratio: bool,
     changes: &mut Vec<super::Optimization>,
 ) {
     if !ir.can_refactor_float || ir.disable_optimizations {
@@ -178,6 +179,14 @@ pub(super) fn plan_reciprocals(
                 i.args[1]
             ),
         });
+        if unit_ratio && matches!(ir.values[i.args[0]].data, Data::Bits(0x3f80_0000)) {
+            plan.unit_ratios.insert(id);
+            changes.push(super::Optimization::inst(
+                "unit_ratio",
+                i,
+                "use a protected reciprocal with signed endpoints for a unit numerator",
+            ));
+        }
     }
 }
 

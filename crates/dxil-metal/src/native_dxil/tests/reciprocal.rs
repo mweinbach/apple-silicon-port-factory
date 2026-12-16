@@ -14,6 +14,7 @@ fn scope_fast_math_to_dynamic_fast_division() {
                     &CompileRequest::new(code, Some(&rs), &opts),
                     Passes {
                         reciprocal,
+                        unit_ratio: false,
                         fuse_products,
                         ..base
                     },
@@ -47,6 +48,45 @@ fn scope_fast_math_to_dynamic_fast_division() {
             scoped.msl.clear();
             direct.msl.clear();
             assert_eq!(scoped, direct);
+        }
+    }
+}
+
+#[test]
+fn unit_ratio_needs_a_fast_unit_numerator_and_permission() {
+    let rs = waves::two_buffers(RootDescriptorKind::Srv);
+    for compatibility_flags in [0, crate::compat::DISABLE_NAN_INF_OPTIMIZATION] {
+        let opts = CompileOptions {
+            compatibility_flags,
+            ..Default::default()
+        };
+        for (code, reciprocal) in [(STRICT, true), (BRANCH, false), (BRANCH, true)] {
+            let req = CompileRequest::new(code, Some(&rs), &opts);
+            let lower = |unit_ratio| {
+                translate_with_passes(
+                    &req,
+                    Passes {
+                        reciprocal,
+                        unit_ratio,
+                        ..Passes::NONE
+                    },
+                )
+                .unwrap()
+            };
+            let mut before = lower(false);
+            let mut after = lower(true);
+            if code == STRICT || !reciprocal || compatibility_flags != 0 {
+                assert_eq!(before, after);
+                continue;
+            }
+            assert_eq!(after.msl.matches(" = pf_ratio(").count(), 1);
+            assert_eq!(after.msl.matches(" = pf_unit_ratio(").count(), 1);
+            assert!(!after.msl.contains("pf_ratio(as_type<float>(0x3f800000u)"));
+            assert_eq!(after.optimizations.len(), before.optimizations.len() + 1);
+            after.optimizations.retain(|o| o.pass != "unit_ratio");
+            after.msl.clear();
+            before.msl.clear();
+            assert_eq!(after, before);
         }
     }
 }

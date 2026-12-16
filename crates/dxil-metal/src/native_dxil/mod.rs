@@ -309,6 +309,7 @@ fn compile(
     // introduce one. Respect the request before choosing a rounding schedule.
     if opts.compatibility_flags & crate::compat::DISABLE_NAN_INF_OPTIMIZATION != 0 {
         passes.ratio_residuals = false;
+        passes.unit_ratio = false;
         passes.fuse_products = false;
         passes.ordered_products = false;
         passes.fuse_dots = false;
@@ -563,7 +564,7 @@ fn plan_emission(
             plan.memory.plan_private_tables(ir, optimizations);
         }
         if passes.reciprocal {
-            refactor::plan_reciprocals(ir, plan, optimizations);
+            refactor::plan_reciprocals(ir, plan, passes.unit_ratio, optimizations);
         }
         if passes.fuse_products {
             plan.fusions = fused::derive(ir, optimizations);

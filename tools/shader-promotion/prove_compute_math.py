@@ -173,6 +173,24 @@ def product_order():
     )
 
 
+def unit_ratio():
+    # The fast function never sees a zero, infinity, NaN or subnormal.
+    m = z.BitVec("unit_y", 32) & 0x7fffffff
+    inside = z.ULE(m - 0x00800000, 0x7e000000)
+    small, large = z.ULT(m, 0x00800000), z.UGT(m, 0x7e800000)
+    u = z.If(small, 0x00800000, z.If(large, 0x7e800000, m))
+    check("unit endpoint selection differs from reciprocal guard",
+          inside != z.Not(z.Or(small, large)), z.unsat)
+    check("unit fast input escapes or changes in range",
+          z.Or(z.ULT(u, 0x00800000), z.UGT(u, 0x7e800000),
+               z.And(inside, u != m)), z.unsat)
+    # The next divisor above 2^126 is (2^23+1)*2^103. In units of
+    # 2^-149 its reciprocal is 2^46/(2^23+1), below the last midpoint.
+    n = z.Int("unit_significand")
+    check("large unit reciprocal rounds to a normal",
+          z.And(n >= 2**23 + 1, 2**47 >= (2**24 - 1)*n), z.unsat)
+
+
 def storage_rounding():
     # Even a correctly rounded reciprocal can change a binary16 store.
     # Direct division lands on the tie above the even half 0x3c92.
@@ -478,6 +496,7 @@ if __name__ == "__main__":
     half_carry()
     coordinates()
     product_order()
+    unit_ratio()
     storage_rounding()
     zero_level()
     gather_snap()

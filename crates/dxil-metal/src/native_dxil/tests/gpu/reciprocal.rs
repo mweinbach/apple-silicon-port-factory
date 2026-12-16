@@ -69,11 +69,12 @@ fn run(reference: bool) {
     for (code, fast) in [(BRANCH, true), (STRICT, false)] {
         let req = CompileRequest::new(code, Some(&rs), &opts);
         let mut control = None::<Vec<u32>>;
-        for reciprocal in [false, true] {
+        for (reciprocal, unit_ratio) in [(false, false), (true, false), (true, true)] {
             let tr = translate_with_passes(
                 &req,
                 Passes {
                     reciprocal,
+                    unit_ratio,
                     fuse_products: reciprocal,
                     ..Passes::default()
                 },
@@ -131,4 +132,58 @@ fn reciprocal_bounds_and_fallback() {
 #[ignore = "requires physical Metal 4 and the reference converter"]
 fn compare_scoped_reciprocal() {
     run(true)
+}
+
+#[test]
+#[ignore = "requires physical Metal 4 and the Metal compiler"]
+fn unit_ratio_signed_endpoints() {
+    let g = Gpu::new();
+    let rs = super::super::waves::two_buffers(RootDescriptorKind::Srv);
+    let opts = CompileOptions::default();
+    let req = CompileRequest::new(BRANCH, Some(&rs), &opts);
+    let mut data = Vec::new();
+    for sign in [0, 0x8000_0000] {
+        for bits in [
+            0, 1, 0x007fffff, 0x00800000, 0x00800001, 0x7e7fffff, 0x7e800000, 0x7e800001,
+            0x7f7fffff, 0x7f800000, 0x7f800001, 0x7fc12345,
+        ] {
+            data.extend([0.5f32.to_bits(), sign | bits, 0, 1f32.to_bits()]);
+        }
+    }
+    let run = |unit_ratio| {
+        let tr = translate_with_passes(
+            &req,
+            Passes {
+                reciprocal: true,
+                unit_ratio,
+                ..Passes::NONE
+            },
+        )
+        .unwrap();
+        assert_eq!(tr.msl.contains(" = pf_unit_ratio("), unit_ratio);
+        super::waves::dispatch(
+            &g,
+            &g.native(&tr),
+            &rs,
+            &data,
+            data.len(),
+            [(data.len() / 4) as u32, 1, 1],
+        )
+    };
+    let control = run(false);
+    let trial = run(true);
+    assert_eq!(trial, control);
+    for (input, output) in data.chunks_exact(4).zip(trial.chunks_exact(4)) {
+        let y = f32::from_bits(input[1]);
+        let r = f32::from_bits(output[1]);
+        if y.is_nan() {
+            assert!(r.is_nan());
+        } else if y == 0.0 || y.is_subnormal() {
+            assert_eq!(r, f32::INFINITY.copysign(y));
+        } else if y.abs().to_bits() > 0x7e800000 {
+            assert_eq!(r.to_bits(), 0.0f32.copysign(y).to_bits());
+        } else {
+            check_reciprocal(r, y);
+        }
+    }
 }
