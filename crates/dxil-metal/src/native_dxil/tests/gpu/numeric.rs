@@ -255,12 +255,14 @@ vertex HalfPoint half_point(uint i [[vertex_id]]) {
     let opts = CompileOptions::default();
     let code = include_bytes!("../../fixtures/draw_half.dxil");
     let req = CompileRequest::new(code, None, &opts);
-    for draw_half_carry in [false, true] {
+    for (draw_half_carry, draw_half_pairs) in [(false, false), (true, false), (true, true)] {
         let passes = Passes {
             draw_half_carry,
+            draw_half_pairs,
             ..Passes::NONE
         };
         let t = translate_with_passes(&req, passes).unwrap();
+        assert_eq!(t.msl.contains(" = pf_unpack_pair("), draw_half_pairs);
         let [pixels] = draw::pixels(
             &g,
             t,

@@ -105,6 +105,22 @@ def half_carry():
           z.Or((safe & 0x7c00) == 0x7c00, widened != expected), z.unsat)
 
 
+def half_pairs():
+    w = z.BitVec("packed_halves", 32)
+    flags = ((w & 0x7c007c00) + 0x04000400) & 0x80008000
+    safe = w ^ z.LShR(flags, 1)
+    for lane, restore in enumerate([flags << 15, z.LShR(flags & SIGN, 1)]):
+        h = z.LShR(w, 16 * lane) & 0xffff
+        isolated = ((h & 0x7c00) + 0x0400) & 0x8000
+        part = z.Extract(16 * lane + 15, 16 * lane, safe)
+        # Compose with half_carry's proof for the same scalar operand.
+        check(f"cross-lane interference in half {lane}",
+              z.Or(part != z.Extract(15, 0, h ^ z.LShR(isolated, 1)),
+                   restore != isolated << 15), z.unsat)
+    check("missing upper carry mask contaminates output",
+          z.LShR(flags, 1) != z.LShR(flags & SIGN, 1), z.sat)
+
+
 def coordinates():
     # The mask and positive scale bound the separately rounded product by
     # 2. Quantify over *all* possible binary32 products in that interval.
@@ -601,6 +617,7 @@ def masked_extrema():
 if __name__ == "__main__":
     table_rows()
     half_carry()
+    half_pairs()
     coordinates()
     product_order()
     unit_ratio()

@@ -79,6 +79,8 @@ pub struct Passes {
     pub half_carry: bool,
     /// Use finite widening with exponent repair on ordinary graphics stages.
     pub draw_half_carry: bool,
+    /// Widen both halves of one draw word using a single packed repair.
+    pub draw_half_pairs: bool,
     /// Export complete lane-local mesh vertices without shared staging.
     pub direct_mesh_export: bool,
     /// Use native half conversion on compute chains that discard NaN bits.
@@ -455,6 +457,7 @@ impl Passes {
         half_widen: false,
         half_carry: false,
         draw_half_carry: false,
+        draw_half_pairs: false,
         direct_mesh_export: false,
         observed_halves: false,
         prune_control_flow: false,
@@ -659,6 +662,7 @@ impl Default for Passes {
             half_widen: cfg!(feature = "experimental-half-widen"),
             half_carry: cfg!(feature = "experimental-half-carry"),
             draw_half_carry: cfg!(feature = "experimental-draw-half-carry"),
+            draw_half_pairs: cfg!(feature = "experimental-draw-half-pairs"),
             direct_mesh_export: cfg!(feature = "experimental-direct-mesh-export"),
             observed_halves: cfg!(feature = "experimental-observed-halves"),
             prune_control_flow: true,

@@ -17,6 +17,7 @@ mod fixed_level;
 mod flow;
 mod gather_runs;
 mod gradients;
+mod half_pairs;
 mod null_regions;
 mod paired_zero;
 mod record_reads;
@@ -34,6 +35,7 @@ pub(super) use entry_words::EntryWords;
 pub(super) use fixed_level::Level as FixedLevel;
 pub(super) use flow::{FragmentTail, QuadReadLoops};
 pub(super) use gather_runs::GatherRuns;
+pub(super) use half_pairs::HalfPairs;
 pub(super) use null_regions::NullRegions;
 pub(super) use paired_zero::PairedZero;
 pub(super) use record_reads::RecordReads;
@@ -166,6 +168,7 @@ fn needs_partial_record(plan: &Plan) -> bool {
 
 pub(super) fn preamble_for(plan: &Plan) -> String {
     let mut s = common_preamble(plan.half_widen, plan.half_narrow, plan.predicated_scalars);
+    plan.half_pairs.declare(&mut s);
     if plan.observed_halves.active() {
         s.push_str(super::math::OBSERVED_HALF);
     }
@@ -573,6 +576,7 @@ fn body_reporting(
     }
     plan.guarded_floors.verify(ir, plan)?;
     plan.observed_halves.verify(ir, plan)?;
+    plan.half_pairs.verify(ir, plan)?;
     plan.loop_values.declare(s, ir, plan, masked)?;
     plan.texture_updates.verify(ir, plan)?;
     plan.memory.verify_private_tables(ir)?;
@@ -1295,6 +1299,7 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
             }
             sum
         }
+        Op::Dx { opcode: 131, .. } if plan.half_pairs.emit(s, i.result) => return Ok(()),
         Op::Dx { opcode: 131, .. } if plan.observed_halves.contains(i.result) => {
             format!("pf_observed_half({})", v(0)?)
         }

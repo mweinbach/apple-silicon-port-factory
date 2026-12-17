@@ -35,6 +35,62 @@ fn draw_half_carry_preserves_escaping_payloads_and_the_stage_contract() {
 }
 
 #[test]
+fn draw_half_pairs_require_the_original_word_and_logical_shift() {
+    let code = include_bytes!("../fixtures/draw_half.dxil");
+    let opts = CompileOptions::default();
+    let req = CompileRequest::new(code, None, &opts);
+    for draw_half_carry in [false, true] {
+        let run = |draw_half_pairs| {
+            inspect(
+                &req,
+                Passes {
+                    draw_half_carry,
+                    draw_half_pairs,
+                    ..Passes::NONE
+                },
+            )
+            .unwrap()
+        };
+        let before = run(false);
+        let mut after = run(true);
+        if draw_half_carry {
+            let t = &mut after.translation;
+            assert_eq!(t.msl.matches(" = pf_unpack_pair(").count(), 1);
+            assert!(!t.msl.contains(" = pf_unpack_half("));
+            t.optimizations.retain(|o| o.pass != "draw_half_pairs");
+            t.msl.clone_from(&before.translation.msl);
+        }
+        assert_eq!(before, after);
+    }
+
+    let mut shader = imported(code);
+    let mut plan = verify::prepare(&mut shader, None).unwrap();
+    plan.half_widen = math::HalfWiden::Carry;
+    let count = |shader: &Shader| {
+        let mut changes = Vec::new();
+        emit::HalfPairs::derive(shader, &plan, &mut changes);
+        changes.len()
+    };
+    assert_eq!(count(&shader), 1);
+    let shift = shader.blocks[0]
+        .code
+        .iter()
+        .position(|i| matches!(i.op, Op::Binary { code: 8, .. }))
+        .unwrap();
+    let [word, bits] = shader.blocks[0].code[shift].args[..] else {
+        unreachable!()
+    };
+    shader.blocks[0].code[shift].args[0] = bits;
+    assert_eq!(count(&shader), 0);
+    shader.blocks[0].code[shift].args[0] = word;
+    shader.values[bits].data = ir::Data::Bits(15);
+    assert_eq!(count(&shader), 0);
+    shader.values[bits].data = ir::Data::Bits(16);
+    shader.blocks[0].code[shift].op = Op::Binary { code: 9, flags: 0 };
+    assert_eq!(count(&shader), 0);
+}
+
+#[test]
 fn only_discard_unobservable_nan_payloads() {
     assert!(!Passes::NONE.observed_halves);
     assert_eq!(

@@ -772,6 +772,9 @@ fn plan_emission(
                 ));
             }
         }
+        if passes.draw_half_pairs && plan.half_widen == math::HalfWiden::Carry {
+            plan.half_pairs = emit::HalfPairs::derive(ir, plan, optimizations);
+        }
     }
     if passes.observed_halves && stage == ShaderStage::Compute {
         plan.observed_halves = optimize::ObservedHalves::derive(ir, plan, optimizations);

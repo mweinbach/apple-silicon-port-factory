@@ -103,6 +103,12 @@ out of the numeric conversion and preserves the payload even when a
 shader reinterprets the result as an integer. Neither option changes
 the precision of subsequent arithmetic.
 
+`experimental-draw-half-pairs` applies that repair to both halves of
+one 32-bit word in a vertex or fragment shader. The second conversion
+must use a logical shift by 16 in the same block. A bitcast of the low
+result can still read its original payload. The scalar helper handles
+unpaired conversions.
+
 `experimental-observed-halves` allows native half widening only when
 the [use analysis](../../crates/dxil-metal/src/native_dxil/optimize/observed_halves.rs)
 proves the NaN payload unobservable. An escaping bit pattern keeps the
