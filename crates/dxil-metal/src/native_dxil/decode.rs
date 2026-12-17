@@ -650,6 +650,15 @@ pub(super) fn import(
     c: &dxbc::Container<'_>,
     profile: dxbc::ProgramInfo,
 ) -> Result<Shader> {
+    import_inner(module, c, profile, false)
+}
+
+pub(super) fn import_inner(
+    module: &stream::Block,
+    c: &dxbc::Container<'_>,
+    profile: dxbc::ProgramInfo,
+    check_bins: bool,
+) -> Result<Shader> {
     let mut reader = if profile.kind == dxbc::ProgramKind::Compute {
         Import::open(module, ModuleKind::Compute)?
     } else {
@@ -664,6 +673,9 @@ pub(super) fn import(
     let mut ir = reader.read_void(module, function)?;
     ir.can_refactor_float = profile.kind == dxbc::ProgramKind::Compute
         && super::refactor::allowed(module, &md, flags, &ir);
+    ir.can_quantize = check_bins
+        && profile.kind == dxbc::ProgramKind::Compute
+        && (ir.can_refactor_float || super::refactor::scopes::allowed(module, &md, flags, &ir));
     check_profile(&ir, module, c, profile, flags)?;
     Ok(ir)
 }

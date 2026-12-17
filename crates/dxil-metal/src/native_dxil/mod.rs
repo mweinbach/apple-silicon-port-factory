@@ -7,7 +7,9 @@ mod convergence;
 mod decode;
 mod dispatch;
 mod emit;
+mod extrema;
 mod fused;
+mod quantized;
 mod refactor;
 pub mod geometry;
 mod graphics;
@@ -310,6 +312,8 @@ fn compile(
     if opts.compatibility_flags & crate::compat::DISABLE_NAN_INF_OPTIMIZATION != 0 {
         passes.ratio_residuals = false;
         passes.unit_ratio = false;
+        passes.quantized_divisions = false;
+        passes.numeric_extrema = false;
         passes.fuse_products = false;
         passes.ordered_products = false;
         passes.fuse_dots = false;
@@ -377,7 +381,12 @@ fn compile(
         }
         return tessellation::translate(req, &module, &c, profile, function_name, passes, dumps);
     }
-    let mut ir = decode::import(&module, &c, profile)?;
+    let mut ir = decode::import_inner(
+        &module,
+        &c,
+        profile,
+        passes.quantized_divisions || passes.numeric_extrema,
+    )?;
     let ordered = stage == ShaderStage::Fragment && raster_order::requested(&ir)?;
     // The original standalone request has no vertex or attachment state.
     // Preserve even an unused declared index. The ordinary Metal system
@@ -480,8 +489,13 @@ fn compile(
         None
     };
     plan.fragment_visibility = visibility.is_some();
-    let (mut msl, fragment_gradients) =
-        emit::source_with_gradients(&ir, &plan, function_name, ordered_routing)?;
+    let (mut msl, fragment_gradients) = emit::source_reporting(
+        &ir,
+        &plan,
+        function_name,
+        ordered_routing,
+        &mut optimizations,
+    )?;
     if let Some(kernel) = visibility {
         msl.push_str(&kernel);
     } else if passes.prepared_gradients
@@ -533,6 +547,18 @@ fn plan_emission(
 ) {
     if stage == ShaderStage::Compute {
         compute_guards(ir, plan);
+        if passes.half_narrow && !ir.disable_optimizations {
+            for i in ir.blocks.iter().flat_map(|b| &b.code) {
+                if matches!(i.op, ir::Op::Dx { opcode: 130, .. }) {
+                    plan.half_narrow = true;
+                    optimizations.push(Optimization::inst(
+                        "half_narrow",
+                        i,
+                        "pack a legacy half using bounded integer shifts",
+                    ));
+                }
+            }
+        }
         if passes.checked_cbv {
             plan.checked_cbv = emit::CheckedCbv::derive(ir, plan, optimizations);
         }
@@ -579,6 +605,7 @@ fn plan_emission(
         }
         if passes.gather_runs && !passes.loop_values && !passes.sample_join {
             plan.gather_runs = emit::GatherRuns::derive(ir, plan, optimizations);
+            plan.gather_switch = passes.gather_switch;
         }
         if passes.sample_runs {
             ir.sample_runs = emit::SampleRuns::derive(ir, plan, optimizations);
@@ -621,6 +648,17 @@ fn plan_emission(
                 paired.specialize(ir, plan, optimizations);
             }
             plan.paired_zero = paired;
+        }
+        if passes.quantized_divisions && !passes.loop_values && !plan.paired_zero.active() {
+            plan.quantized_divisions = quantized::derive(ir, plan, optimizations);
+        }
+        if passes.numeric_extrema
+            && !passes.loop_values
+            && !plan.paired_zero.active()
+            && !passes.sample_join
+            && !passes.sample_runs
+        {
+            plan.extrema = extrema::derive(ir, plan, optimizations).unwrap_or_default();
         }
         if passes.view_runs
             && passes.hardware_zero_lod

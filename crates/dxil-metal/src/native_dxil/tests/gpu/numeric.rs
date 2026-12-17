@@ -497,7 +497,7 @@ fn observed_halves_preserve_all_visible_words() {
     let mut source = String::from(
         "#include <metal_stdlib>\nusing namespace metal;\n#pragma clang fp contract(off)\n",
     );
-    math::append_helpers(&mut source, math::HalfWiden::Carry, None);
+    math::append_helpers(&mut source, math::HalfWiden::Carry, false, None);
     source.push_str(math::OBSERVED_HALF);
     source.push_str(
         r#"
@@ -643,4 +643,170 @@ fn preserve_observed_half_dispatch() {
 #[ignore = "requires physical Metal 4 and the reference converter"]
 fn reference_observed_half_dispatch() {
     half_observation_dispatch(true);
+}
+
+#[test]
+#[ignore = "requires Metal 4 hardware"]
+fn dispatch_quantized_differences() {
+    let g = Gpu::new();
+    let rs = super::super::waves::two_buffers(RootDescriptorKind::Srv);
+    let opts = CompileOptions::default();
+    let req = CompileRequest::new(super::super::reciprocal::QUANTIZED, Some(&rs), &opts);
+    let mut input = Vec::new();
+    let mut expected = Vec::new();
+    let mut push = |words: [u32; 4]| {
+        let i = (input.len() / 4) as u32;
+        input.extend(words.map(|h| unpack(h).to_bits()));
+        let [a, b, c, d] = words.map(|h| h as f32);
+        let q = (a - b) / (c - d);
+        let bin = (q * 14.93333 + 0.53333).max(0.0).min(15.0) as u32;
+        let mut table = [11, 23, 37, 51];
+        table[(i & 3) as usize] = i;
+        expected.extend([bin, table[((i >> 2) & 3) as usize]]);
+    };
+    // A raw reciprocal maps the first ratio to 13 instead of 12.
+    for (x, y) in [(8880, 10637), (1, 0), (0, 0), (0xfbff, 1), (1, 0xfbff)] {
+        for row in [[x, 0, y, 0], [0, x, y, 0], [x, 0, 0, y], [0, x, 0, y]] {
+            push(row);
+        }
+    }
+    for h in 0..=u16::MAX as u32 {
+        if h & 0x7c00 != 0x7c00 {
+            push([h, 1024, (h * 17) & 0x7bff, 33]);
+        }
+    }
+    for quantized_divisions in [false, true] {
+        for half_narrow in [false, true] {
+            let t = translate_with_passes(
+                &req,
+                Passes {
+                    quantized_divisions,
+                    half_narrow,
+                    ..Passes::NONE
+                },
+            )
+            .unwrap();
+            let got = super::waves::dispatch(
+                &g,
+                &g.native(&t),
+                &rs,
+                &input,
+                expected.len(),
+                [(input.len() / 4) as u32, 1, 1],
+            );
+            for (i, (a, b)) in got
+                .chunks_exact(2)
+                .zip(expected.chunks_exact(2))
+                .enumerate()
+            {
+                assert_eq!(
+                    a, b,
+                    "lane {i}, corrected {quantized_divisions}, bounded packing {half_narrow}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires Metal 4 hardware"]
+fn dispatch_masked_extrema() {
+    let g = Gpu::new();
+    let rs = super::super::waves::two_buffers(RootDescriptorKind::Srv);
+    let opts = CompileOptions::default();
+    let code = include_bytes!("../../fixtures/extrema.dxil");
+    let req = CompileRequest::new(code, Some(&rs), &opts);
+    let fixed = [
+        0, 0x80000000, 1, 0x807fffff, 0x00800000, 0x80800000, 0x7f800000, 0xff800000, 0x7fc00001,
+        0xffc00002, 0x7fffffff, 0x3f800000, 0xbf800000, 0x40800000, 0x40400000, 0x7f7fffff,
+    ];
+    let mut input = vec![];
+    let mut state = 12345u32;
+    for lane in 0..32768 {
+        for n in 0..16 {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            let idx = match lane / 8192 {
+                0 => 8 + (lane + n) % 3, // distinct quiet payloads, including the initial seed
+                1 => (state >> 30) as usize,
+                2 => (lane + n) % 16,
+                _ => (state >> 28) as usize,
+            };
+            input.push(fixed[idx]);
+        }
+    }
+    // Fold from the actual inputs. Skipped lanes do no arithmetic here.
+    // Check each denormal policy across the entire dispatch, never per lane.
+    let expected = |lane: usize, flush: bool| {
+        let read = |n: usize| {
+            let x = f32::from_bits(input[lane * 16 + n]);
+            if flush && x.is_subnormal() {
+                0.0
+            } else {
+                x
+            }
+        };
+        let (mut lo, mut hi) = (read(0), read(0));
+        for i in 0..=lane % 8 {
+            let x = read(1 + i);
+            if !x.is_nan() {
+                if lo.is_nan() || x < lo {
+                    lo = x;
+                }
+                if hi.is_nan() || x > hi {
+                    hi = x;
+                }
+            }
+        }
+        let (mut a, mut b) = (hi, lo);
+        for i in 0..=lane % 7 {
+            let y = read(9 + i);
+            if lane & (8 << i) == 0 && !y.is_nan() {
+                if a.is_nan() || y < a {
+                    a = y;
+                }
+                if b.is_nan() || y > b {
+                    b = y;
+                }
+            }
+        }
+        let eq = u32::from(lo == hi) | (u32::from(a == b) << 1);
+        ([lo, hi, a, b].map(|x| x + 1.0), eq)
+    };
+
+    let mut control = None::<Vec<u32>>;
+    for numeric_extrema in [false, true] {
+        let t = translate_with_passes(
+            &req,
+            Passes {
+                numeric_extrema,
+                ..Passes::NONE
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            t.optimizations
+                .iter()
+                .filter(|o| o.pass == "numeric_extrema")
+                .count(),
+            if numeric_extrema { 4 } else { 0 }
+        );
+        let got = super::waves::dispatch(&g, &g.native(&t), &rs, &input, 32768 * 8, [32768, 1, 1]);
+        assert_eq!(got.len(), 32768 * 8);
+        let mut policy = [true, true];
+        for (lane, row) in got.chunks_exact(8).enumerate() {
+            for (valid, flush) in policy.iter_mut().zip([false, true]) {
+                let (values, eq) = expected(lane, flush);
+                *valid &= row[4] == eq
+                    && values.iter().zip(row).all(|(x, &y)| {
+                        x.to_bits() == y || x.is_nan() && f32::from_bits(y).is_nan()
+                    });
+            }
+            assert!(policy.contains(&true), "lane {lane}: {row:x?}");
+            if let Some(old) = &control {
+                assert_eq!(row, &old[8 * lane..8 * lane + 8], "lane {lane}");
+            }
+            assert_eq!(&row[5..], &[0xcdcdcdcd; 3]);
+        }
+        control = Some(got);
+    }
 }

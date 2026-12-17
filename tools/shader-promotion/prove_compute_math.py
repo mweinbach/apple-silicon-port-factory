@@ -491,6 +491,93 @@ def uniform_cube():
           z.And(z.fpEQ(word(SIGN), ZERO), z.fpToIEEEBV(ZERO) != SIGN), z.sat)
 
 
+def half_narrow():
+    # The finite path truncates toward zero and clamps overflow. Z3 leaves
+    # NaN payloads unspecified, so compare those as integer words instead.
+    bits = z.BitVec("float_bits", 32)
+    mag = bits & 0x7fffffff
+    sign = z.LShR(bits, 16) & 0x8000
+    shift = 126 - z.LShR(mag, 23)
+    small = z.LShR((mag & 0x7fffff) | 0x800000, z.If(z.ULT(shift, 24), shift, 24))
+    normal = z.LShR(z.If(z.ULT(mag, 0x477fffff), mag, 0x477fffff), 13) - 0x1c000
+    upper = z.LShR(mag, 13) - 0x38000
+    limit = z.If(z.UGT(mag, 0x7f800000), z.BitVecVal(0x7c01, 32), 0x7c00)
+    special = z.If(z.UGT(upper, limit), upper, limit)
+    packed = sign | z.If(z.ULT(mag, 0x38800000), small,
+                         z.If(z.ULT(mag, 0x7f800000), normal, special))
+    half = z.fpToFP(z.RTZ(), z.fpBVToFP(bits, F32), z.Float16())
+    payload = z.LShR(mag & 0x7fffff, 13)
+    expected = z.If(z.UGT(mag, 0x7f800000),
+                    sign | 0x7c00 | z.If(payload == 0, 1, payload),
+                    z.ZeroExt(16, z.fpToIEEEBV(half)))
+    check("bounded pack differs from legacy RTZ", packed != expected, z.unsat)
+    check("dropping the last NaN bit can produce infinity",
+          z.And(z.UGT(mag, 0x7f800000), payload == 0), z.sat)
+
+
+def bounded_quotients():
+    # For q=x/y, g=RN(x*r) and |r*y-1| <= 2e, |g/q-1| <= E.
+    # The exact value before rounding the last FMA differs from q by
+    # (q-g)*((1+delta)*r*y-1), where delta is the residual rounding error.
+    # Every nonzero residual is a multiple of 2^-39, hence normal.
+    from fractions import Fraction
+    e = Fraction(1, 1 << 24)
+    error = ((1 + 2*e) * (1 + e) - 1)**2
+    # A midpoint has an odd 25-bit significand. After cancelling powers
+    # of two, equality would require it to divide |x|, at most 65535.
+    # In binade k, scaling by 2^(24-k) therefore leaves a distance of
+    # at least 1/|y|. Allow one more bit at the lower binade boundary.
+    margin = Fraction(1, (1 << 26) * 65535)
+    if error >= margin:
+        raise RuntimeError("corrected quotient can reach a rounding midpoint")
+    print(f"relative quotient error {float(error):.4g} < {float(margin):.4g}")
+
+
+def masked_extrema():
+    # Equivalence ignores NaN payload and zero sign only in the loop.
+    # A final +1 restores the seed first if the result is NaN.
+    a, b, seed, other = z.BitVecs("acc input seed other", 32)
+
+    def nan(x):
+        return z.UGT(x & 0x7fffffff, 0x7f800000)
+
+    def canonical(x):
+        return z.If(nan(x), 0x7fc00000, z.If(z.ULE(x & 0x7fffffff, tiny), 0, x))
+
+    def key(x):
+        v = canonical(x)
+        return z.If(v < 0, ~v, v ^ SIGN)
+
+    def fold(x, y):
+        left = z.UGE(key(x), key(y)) if high else z.ULT(key(x), key(y))
+        return z.If(z.Or(nan(y), z.And(z.Not(nan(x)), left)), x, y)
+
+    def absorbed(x):
+        return canonical(fold(x, seed)) == canonical(x)
+
+    for tiny in (0, 0x7fffff):
+        for high in (False, True):
+            label = f"{'max' if high else 'min'} cutoff {tiny:#x}"
+            r = fold(a, b)
+            check(label + " changes equivalence", z.Or(
+                canonical(r) != canonical(fold(b, a)),
+                z.And(canonical(a) == canonical(other),
+                      canonical(r) != canonical(fold(other, b))),
+            ), z.unsat)
+            check(label + " loses the seed", z.Or(
+                z.Not(absorbed(seed)),
+                z.And(absorbed(a), z.Not(absorbed(r))),
+                z.And(absorbed(a), canonical(fold(a, a)) != canonical(fold(a, seed))),
+                z.And(z.Implies(nan(a), a == seed), nan(r), r != seed),
+            ), z.unsat)
+            check(label + " arbitrary substitute changes output",
+                  z.And(absorbed(a), canonical(fold(a, other)) != canonical(a)), z.sat)
+    plus_one = z.fpAdd(RNE, ONE, z.fpBVToFP(a, F32))
+    check("adding one distinguishes a tiny input",
+          z.And(z.ULE(a & 0x7fffffff, 0x7fffff),
+                z.fpToIEEEBV(plus_one) != 0x3f800000), z.unsat)
+
+
 if __name__ == "__main__":
     table_rows()
     half_carry()
@@ -504,3 +591,6 @@ if __name__ == "__main__":
     terminal_tiles()
     ratio_residuals()
     uniform_cube()
+    half_narrow()
+    bounded_quotients()
+    masked_extrema()

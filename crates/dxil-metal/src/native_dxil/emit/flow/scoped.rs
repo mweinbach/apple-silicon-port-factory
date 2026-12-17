@@ -1279,7 +1279,16 @@ mod tests {
                 .map(|i| format!("visit_{i}();"))
                 .collect();
             let mut text = String::new();
-            let kind = super::super::write(&mut text, ir, &blocks, "return;", false, None, &p)?;
+            let kind = super::super::write(
+                &mut text,
+                ir,
+                &blocks,
+                "return;",
+                false,
+                None,
+                &p,
+                &mut vec![],
+            )?;
             Ok::<_, crate::native_dxil::Error>((kind, text))
         };
         let (before, old) = emit(&ir, false).unwrap();

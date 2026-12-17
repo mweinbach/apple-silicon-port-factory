@@ -110,6 +110,10 @@ payload-preserving conversion. Check both zero signs, subnormals,
 infinities and every NaN encoding. This option leaves accumulator
 precision unchanged.
 
+`experimental-half-narrow` packs legacy compute `f32tof16` results
+with bounded integer shifts. It truncates finite overflow to the largest
+finite half, preserves signed zero and retains nonzero NaN payloads.
+
 ### Output arithmetic
 
 Test `experimental-fused-products`, `experimental-fused-mad` and
@@ -128,6 +132,24 @@ zero or subnormal divisors, zero for larger magnitudes and a quiet NaN
 for NaNs. Explicit denormal modes other than `any` are unsupported.
 `DISABLE_NAN_INF_OPTIMIZATION` disables this specialization. Run
 `unit_ratio_signed_endpoints` to compare against the original helper.
+
+`experimental-quantized-divisions` corrects a reciprocal estimate with
+two FMAs when both operands are differences of packed half words.
+The pass follows unsigned casts and selects, then requires a single-use
+scale, bias, numeric clamp and unsigned truncation. The bounds ensure
+that replacing a zero denominator with one preserves the stored bin.
+For example, an uncorrected reciprocal can send `8880 / 10637` to bin
+13 instead of 12. `dispatch_quantized_differences` checks this boundary
+and both signs with each half packer.
+
+`experimental-numeric-extrema` uses Metal's numeric min and max in
+loops whose results feed only further checked reductions, numeric
+equality or addition of one. Those uses cannot distinguish zero signs.
+When all inputs are NaNs the addition receives the original seed, not
+an arbitrary payload. `dispatch_masked_extrema` tests the seed across
+two loops and masked updates. Both arithmetic passes respect precise
+operations and `DISABLE_NAN_INF_OPTIMIZATION`. Memory tags give no
+permission to assume that runtime resources are disjoint.
 
 `experimental-fused-dots` contracts non-precise `dot2`, `dot3` and
 `dot4` calls in compute functions that permit refactoring. It rounds
@@ -259,6 +281,12 @@ caller still performs its own sample under its original guard.
   coordinates in order. A null texture or failed check takes the
   original path. Tagged views still require `experimental-hardware-zero-lod`.
   `view_run_endpoint` compares both paths across descriptor changes.
+* `experimental-gather-switch` combines equivalent fixed 2D gather
+  runs behind a workgroup-uniform switch. The table slots must be
+  consecutive and the coordinates, sampler and per-lane projections
+  must match. The range check precedes descriptor selection and the
+  default edge keeps its own values. `dispatch_gather_switch` rotates
+  two textures and a null descriptor across the three arms.
 * `experimental-packed-zero-lod` skips mip selection for tagged 2D
   views with a zero view floor, +0 bias, zero sampler minimum, linear
   min/mag and clamp-to-edge on both axes. It checks those fields at

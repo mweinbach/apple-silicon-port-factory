@@ -5,6 +5,7 @@ use crate::bitcode::{FUNCTION_BLOCK, METADATA_BLOCK};
 use std::collections::BTreeSet;
 
 const ATTACHMENTS: u64 = 16;
+pub(super) mod scopes;
 
 // DXIL.rst, "Precise qualifier" and "Shader Flags". The DXC bitcode
 // dialect encodes UnsafeAlgebra alone (HLSL) or with the other four fast
@@ -93,7 +94,7 @@ fn independent_tags(
             if target.code != 20 {
                 return None;
             }
-            scalar_float_tag(md, ir, n)?;
+            scalar_tag(md, ir, n, "float")?;
             continue;
         }
         if Some(k) != hint || target.code != 11 || target.data.len() != 3 {
@@ -113,11 +114,11 @@ fn independent_tags(
     Some(())
 }
 
-// Accept the canonical scalar float load tag emitted by DXC. This
+// Accept the requested canonical scalar tag emitted by DXC. This
 // metadata is not used to reorder, remove or speculate a load. It has
 // no authority over floating point precision. Check a fixed node chain
 // without following arbitrary parent links or trusting local kind IDs.
-fn scalar_float_tag(md: &Metadata<'_>, ir: &Shader, id: u64) -> Option<()> {
+fn scalar_tag(md: &Metadata<'_>, ir: &Shader, id: u64, kind: &str) -> Option<()> {
     let [base, access, offset] = *md.node(id).ok()? else {
         return None;
     };
@@ -131,7 +132,7 @@ fn scalar_float_tag(md: &Metadata<'_>, ir: &Shader, id: u64) -> Option<()> {
         return None;
     };
     if base != access
-        || md.string(name).ok()? != "float"
+        || md.string(name).ok()? != kind
         || md.string(parent_name).ok()? != "omnipotent char"
         || md.string(root_name).ok()? != "Simple C/C++ TBAA"
     {

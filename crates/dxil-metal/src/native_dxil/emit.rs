@@ -137,17 +137,18 @@ inline uint pf_const_load(constant uint* p, ulong size, ulong offset) {
 
 fn common_preamble(
     half_widen: super::math::HalfWiden,
+    half_narrow: bool,
     predicated_scalars: Option<super::math::Predicated>,
 ) -> String {
     let mut s = String::from(HEADER);
-    super::math::append_helpers(&mut s, half_widen, predicated_scalars);
+    super::math::append_helpers(&mut s, half_widen, half_narrow, predicated_scalars);
     s.push_str(super::memory::atomic::HELPERS);
     s
 }
 
 /// Includes helpers for linked stages whose plans may differ.
 pub(super) fn preamble() -> String {
-    let mut s = common_preamble(super::math::HalfWiden::Integer, None);
+    let mut s = common_preamble(super::math::HalfWiden::Integer, false, None);
     s.push_str(super::typed_buffer::preamble());
     s.push_str(super::packed_filter::LOD_MSL);
     s.push_str(super::packed_filter::CUBE_MSL);
@@ -164,7 +165,7 @@ fn needs_partial_record(plan: &Plan) -> bool {
 }
 
 pub(super) fn preamble_for(plan: &Plan) -> String {
-    let mut s = common_preamble(plan.half_widen, plan.predicated_scalars);
+    let mut s = common_preamble(plan.half_widen, plan.half_narrow, plan.predicated_scalars);
     if plan.observed_halves.active() {
         s.push_str(super::math::OBSERVED_HALF);
     }
@@ -181,8 +182,11 @@ pub(super) fn preamble_for(plan: &Plan) -> String {
         plan.constant_rows.declare(&mut s);
         s.push_str(CONSTANT_WORD);
     }
-    if !plan.reciprocals.is_empty() {
+    if !plan.reciprocals.is_empty() || !plan.quantized_divisions.is_empty() {
         s.push_str(include_str!("reciprocal.metal"));
+        if !plan.quantized_divisions.is_empty() {
+            s.push_str(include_str!("quantized.metal"));
+        }
         if plan.reciprocals.len() != plan.unit_ratios.len() {
             s.push_str(include_str!("ratio.metal"));
         }
@@ -362,11 +366,22 @@ pub(super) fn scheduled_exit(ir: &Shader, b: usize) -> bool {
         || ir.sample_joins.priorities.contains_key(&b)
 }
 
+#[cfg(test)]
 pub(super) fn source_with_gradients(
     ir: &Shader,
     plan: &Plan,
     entry: &str,
     ordered_routing: bool,
+) -> Result<(String, Vec<FragmentGradient>)> {
+    source_reporting(ir, plan, entry, ordered_routing, &mut Vec::new())
+}
+
+pub(super) fn source_reporting(
+    ir: &Shader,
+    plan: &Plan,
+    entry: &str,
+    ordered_routing: bool,
+    changes: &mut Vec<super::Optimization>,
 ) -> Result<(String, Vec<FragmentGradient>)> {
     super::texture::LevelCalls::verify_ordinary(ir, plan)?;
     super::texture::LevelCalls::verify_components(ir, plan)?;
@@ -441,18 +456,20 @@ pub(super) fn source_with_gradients(
     )
     .unwrap();
     wave::compute_ids(&mut s, ir)?;
-    if let Some((r, _)) = projection {
+    let exit = if let Some((r, _)) = projection {
         super::mip::prologue(&mut s, r);
-        body(&mut s, ir, plan, &super::mip::exit())?;
+        super::mip::exit()
     } else if !inactive.is_empty() {
         super::inactive::prologue(&mut s, &inactive, plan)?;
-        body(&mut s, ir, plan, &super::inactive::exit(&inactive))?;
+        super::inactive::exit(&inactive)
     } else {
         if let Some(r) = indexed {
             super::indexed::prologue(&mut s, ir, r, &plan.access)?;
         }
-        body(&mut s, ir, plan, "return;")?;
-    }
+        "return;".into()
+    };
+    super::memory::declarations(&mut s, ir, &plan.memory);
+    body_reporting(&mut s, ir, plan, &exit, changes, |_, _, _| Ok(false))?;
     s.push_str("}\n");
     Ok((s, Vec::new()))
 }
@@ -511,6 +528,17 @@ pub(super) fn body_with(
     ir: &Shader,
     plan: &Plan,
     exit: &str,
+    stage: impl FnMut(&mut String, &mut String, &Inst) -> Result<bool>,
+) -> Result<(ControlFlow, Vec<FragmentGradient>)> {
+    body_reporting(s, ir, plan, exit, &mut Vec::new(), stage)
+}
+
+fn body_reporting(
+    s: &mut String,
+    ir: &Shader,
+    plan: &Plan,
+    exit: &str,
+    changes: &mut Vec<super::Optimization>,
     mut stage: impl FnMut(&mut String, &mut String, &Inst) -> Result<bool>,
 ) -> Result<(ControlFlow, Vec<FragmentGradient>)> {
     // Linked stages can have their own semantic verifier. Never omit an
@@ -786,7 +814,7 @@ pub(super) fn body_with(
         return Ok((ControlFlow::Scoped, sites));
     }
     let convergent = plan.memory.group_sync || super::graphics::uses_derivatives(ir);
-    let flow = flow::write(s, ir, &blocks, exit, convergent, split, plan)?;
+    let flow = flow::write(s, ir, &blocks, exit, convergent, split, plan, changes)?;
     if flow == ControlFlow::BlockSelector && plan.memory.group_sync {
         return Err(unsupported(
             "group synchronization requires structured control flow",
@@ -1044,6 +1072,35 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
         return Ok(());
     } // Resolved symbolically in Plan.
     super::inactive::comparison(s, plan, i.result);
+    if let Some(id) = i.result {
+        if plan.extrema.folds.contains(&id) {
+            let op = if matches!(i.op, Op::Dx { opcode: 35, .. }) {
+                "fmax"
+            } else {
+                "fmin"
+            };
+            return assign(s, i, format_args!("metal::{op}({}, {})", v(0)?, v(1)?));
+        }
+        if let Some(&seed) = plan.extrema.skip.get(&id) {
+            return assign(
+                s,
+                i,
+                format_args!("({} ? {} : {})", v(0)?, value(ir, seed)?, v(2)?),
+            );
+        }
+        if let Some(&root) = plan.extrema.seeds.get(&id) {
+            return assign(
+                s,
+                i,
+                format_args!(
+                    "(select({0}, {1}, isnan({0})) + {2})",
+                    v(0)?,
+                    value(ir, root)?,
+                    v(1)?
+                ),
+            );
+        }
+    }
     let expr = match i.op {
         Op::Vector(_) => return Err(super::invalid("unexpanded vector instruction")),
         Op::Memory(ref op) => return super::memory::emit(s, ir, &plan.memory, i, op),
@@ -1095,6 +1152,12 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
             Some(super::fused::Action::Chain(chain)) => chain.expression(ir)?,
             Some(super::fused::Action::Product | super::fused::Action::Intermediate) => {
                 return Err(invalid("unexpected standalone contracted product"));
+            }
+            None if i
+                .result
+                .is_some_and(|id| plan.quantized_divisions.contains(&id)) =>
+            {
+                format!("pf_quant_ratio({}, {})", v(0)?, v(1)?)
             }
             None if i.result.is_some_and(|id| plan.unit_ratios.contains(&id)) => {
                 format!("pf_unit_ratio({})", v(1)?)

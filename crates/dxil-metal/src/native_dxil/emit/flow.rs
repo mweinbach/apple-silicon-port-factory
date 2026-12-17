@@ -363,6 +363,8 @@ struct Regions<'a> {
     // A single-step loop may have proved a joint transfer for its latch.
     latch: Option<&'a (usize, String)>,
     emitted: BTreeSet<usize>,
+    folded: Vec<usize>,
+    gathers: Option<(&'a super::Plan, &'a [Vec<usize>])>,
     text: String,
 }
 
@@ -397,6 +399,8 @@ impl<'a> Regions<'a> {
             single_step: false,
             latch: None,
             emitted: BTreeSet::new(),
+            folded: Vec::new(),
+            gathers: None,
             text: String::new(),
         })
     }
@@ -536,6 +540,19 @@ impl<'a> Regions<'a> {
             // the selector there instead of intercepting break in a switch.
             Exit::Switch { .. } if scope.is_none() => {
                 let join = self.joins[b]?;
+                if let Some(text) = self.gathers.and_then(|(plan, pred)| {
+                    super::gather_runs::selected(self.ir, plan, pred, b, join, depth)
+                }) {
+                    let Exit::Switch { cases, .. } = &self.ir.blocks[b].exit else {
+                        unreachable!()
+                    };
+                    if cases.iter().any(|&(_, to)| !self.emitted.insert(to)) {
+                        return None;
+                    }
+                    self.folded.push(b);
+                    self.text.push_str(&text);
+                    return Some(join);
+                }
                 let mut text = String::new();
                 cases(&mut text, self.ir, b, depth, |s, to| {
                     let start = self.text.len();
@@ -562,6 +579,7 @@ pub(super) fn write(
     convergent: bool,
     split: Option<Split>,
     plan: &super::Plan,
+    changes: &mut Vec<super::super::Optimization>,
 ) -> Result<super::ControlFlow> {
     let order = cfg::order(&ir.blocks)?;
     let pred = cfg::predecessors(&ir.blocks)?;
@@ -570,9 +588,23 @@ pub(super) fn write(
         if let Some(mut regions) =
             Regions::new(ir, blocks, exit, &joins, &natural).filter(|_| split.is_none())
         {
+            if plan.gather_switch && !convergent && !plan.memory.group_sync {
+                regions.gathers = Some((plan, &pred));
+            }
             if regions.region(0, blocks.len(), None, 0).is_some()
                 && regions.emitted.len() == order.len()
             {
+                // If a later region fails we discard the entire candidate,
+                // including its gather decisions. Report only committed folds.
+                for block in regions.folded {
+                    changes.push(super::super::Optimization {
+                        pass: "gather_switch",
+                        block,
+                        instruction: None,
+                        value: None,
+                        reason: "select a fixed descriptor for equivalent gather arms".into(),
+                    });
+                }
                 indented(out, &regions.text, 1);
                 return Ok(super::ControlFlow::Structured);
             }

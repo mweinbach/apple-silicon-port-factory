@@ -7,6 +7,9 @@ use std::{
     fmt::Write,
 };
 
+mod switch;
+pub(super) use switch::selected;
+
 #[derive(Default, Debug)]
 pub(in crate::native_dxil) struct GatherRuns {
     first: BTreeMap<Id, Vec<usize>>,
@@ -94,12 +97,27 @@ impl GatherRuns {
         code: &[Inst],
         id: Id,
     ) -> Result<bool> {
+        self.emit_at(s, ir, plan, code, id, None)
+    }
+
+    fn emit_at(
+        &self,
+        s: &mut String,
+        ir: &Shader,
+        plan: &Plan,
+        code: &[Inst],
+        id: Id,
+        selected: Option<String>,
+    ) -> Result<bool> {
         let Some(sites) = self.first.get(&id) else {
             return Ok(self.following.contains(&id));
         };
         let first = &code[sites[0]];
         let slot = |j: usize| &plan.access[plan.handles[&first.args[j]]];
-        let image = texture::descriptor(slot(0))?;
+        let image = match selected {
+            Some(expr) => expr,
+            None => texture::descriptor(slot(0))?,
+        };
         let sampler = texture::sampler(plan, slot(1))?;
         writeln!(s, "{{\n  constant auto& t = {image};").unwrap();
         for &j in sites {

@@ -202,7 +202,8 @@ fn opt_in_requires_nested_compute_without_a_masked_split() {
     let render = |ir: &Shader, p: &Plan| {
         let mut s = String::new();
         let kind =
-            super::super::super::write(&mut s, ir, &blocks, "return;", false, None, p).unwrap();
+            super::super::super::write(&mut s, ir, &blocks, "return;", false, None, p, &mut vec![])
+                .unwrap();
         assert_eq!(kind, ControlFlow::Scoped);
         s
     };

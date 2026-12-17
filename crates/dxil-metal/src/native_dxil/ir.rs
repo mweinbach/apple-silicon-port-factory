@@ -194,6 +194,8 @@ pub(super) struct Shader {
     pub disable_optimizations: bool,
     /// False unless the importer has proved compute refactoring is allowed.
     pub can_refactor_float: bool,
+    /// Permission for bounded quotients and closed reductions, not general fast math.
+    pub can_quantize: bool,
     pub geometry: Option<super::geometry::State>,
     pub tessellation: Option<super::tessellation::Interface>,
     pub threads: [u32; 3],

@@ -315,3 +315,105 @@ fn gather_libraries() {
         }
     }
 }
+
+pub(super) const SWITCH: &[u8] = include_bytes!("../fixtures/gather_switch.dxil");
+
+#[test]
+fn gather_switch_retains_fixed_bindings_and_default() {
+    let rs = signature();
+    let opts = CompileOptions::default();
+    let req = CompileRequest::new(SWITCH, Some(&rs), &opts);
+    for gather_runs in [false, true] {
+        let lower = |gather_switch| {
+            translate_with_passes(
+                &req,
+                Passes {
+                    gather_runs,
+                    gather_switch,
+                    ..Passes::NONE
+                },
+            )
+            .unwrap()
+        };
+        let before = lower(false);
+        let after = lower(true);
+        if !gather_runs {
+            assert_eq!(after, before);
+            continue;
+        }
+        assert_eq!(
+            after
+                .optimizations
+                .iter()
+                .filter(|o| o.pass == "gather_switch")
+                .count(),
+            1
+        );
+        assert_eq!(before.msl.matches(".gather(").count(), 9);
+        assert_eq!(after.msl.matches(".gather(").count(), 3);
+        assert_eq!(after.msl.matches("is_null_texture(t.tex)").count(), 1);
+        assert!(after.msl.contains("->slots[0u + v"));
+        assert!(after.msl.contains(" < 3u) {"));
+        assert_eq!(before.access, after.access);
+        assert_eq!(before.reflection, after.reflection);
+    }
+}
+
+#[test]
+fn gather_switch_requires_equivalent_arms_and_uniform_selection() {
+    for change in 0..6 {
+        let rs = signature();
+        let mut ir = imported(SWITCH);
+        let mut plan = verify::prepare(&mut ir, Some(&rs)).unwrap();
+        link_access(&mut ir, Some(&rs), &mut plan, Some(Passes::NONE)).unwrap();
+        compute_guards(&ir, &mut plan);
+        let ir::Exit::Switch { cases, .. } = &mut ir.blocks[0].exit else {
+            panic!()
+        };
+        let arm = cases[1].1;
+        if change == 1 {
+            cases[2].0 = 4;
+        }
+        if change == 2 {
+            ir.threads[2] = 2;
+        }
+        let code = &mut ir.blocks[arm].code;
+        match change {
+            3 => {
+                let extract = code
+                    .iter_mut()
+                    .find(|i| matches!(i.op, Op::Extract(0)))
+                    .unwrap();
+                extract.op = Op::Extract(1);
+            }
+            4 => {
+                for i in code {
+                    if matches!(i.op, Op::Dx { opcode: 73, .. }) {
+                        i.args.swap(2, 3);
+                    }
+                }
+            }
+            5 => {
+                let image = code
+                    .iter()
+                    .find(|i| matches!(i.op, Op::Dx { opcode: 73, .. }))
+                    .unwrap()
+                    .args[0];
+                let Binding::Table { index, .. } = &mut plan.access[plan.handles[&image]].binding
+                else {
+                    panic!()
+                };
+                *index = 0;
+            }
+            _ => {}
+        }
+        plan.gather_runs = emit::GatherRuns::derive(&ir, &plan, &mut vec![]);
+        plan.gather_switch = true;
+        let text = emit::source(&ir, &plan, "checked").unwrap();
+        assert_eq!(
+            text.matches(".gather(").count(),
+            if change == 0 { 3 } else { 9 },
+            "change {change}"
+        );
+    }
+}

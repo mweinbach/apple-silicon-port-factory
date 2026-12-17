@@ -371,12 +371,20 @@ pub struct Passes {
     pub gather_runs: bool,
     /// Snap the reduced compute gather coordinate with one biased FMA.
     pub gather_snap: bool,
+    /// Use one residual correction for quantized differences of packed words.
+    pub quantized_divisions: bool,
+    /// Use numeric min/max only inside closed reductions with safe observers.
+    pub numeric_extrema: bool,
     /// Outline repeated guarded 2D level-zero samples in compute.
     pub share_zero_lod: bool,
     /// Inline direct sampling checks ahead of the shared view-floor fallback.
     pub inline_zero_view: bool,
     /// Share live direct checks within one fixed, read-only view run.
     pub view_runs: bool,
+    /// Select one descriptor for equivalent, workgroup-uniform gather arms.
+    pub gather_switch: bool,
+    /// Pack legacy binary16 words with bounded shifts and truncation.
+    pub half_narrow: bool,
     /// Specialize linear clamp on a tagged shared zero-level plane.
     pub packed_zero_lod: bool,
     /// Specialize adjacent fixed point and linear runs after live checks.
@@ -592,9 +600,13 @@ impl Passes {
         sample_runs: false,
         gather_runs: false,
         gather_snap: false,
+        quantized_divisions: false,
+        numeric_extrema: false,
         share_zero_lod: false,
         inline_zero_view: false,
         view_runs: false,
+        gather_switch: false,
+        half_narrow: false,
         packed_zero_lod: false,
         paired_zero: false,
         sample_loop: false,
@@ -791,9 +803,13 @@ impl Default for Passes {
             sample_runs: cfg!(feature = "experimental-sample-runs"),
             gather_runs: cfg!(feature = "experimental-gather-runs"),
             gather_snap: cfg!(feature = "experimental-gather-snap"),
+            quantized_divisions: cfg!(feature = "experimental-quantized-divisions"),
+            numeric_extrema: cfg!(feature = "experimental-numeric-extrema"),
             share_zero_lod: cfg!(feature = "experimental-shared-zero-lod"),
             inline_zero_view: cfg!(feature = "experimental-inline-zero-view"),
             view_runs: cfg!(feature = "experimental-view-runs"),
+            gather_switch: cfg!(feature = "experimental-gather-switch"),
+            half_narrow: cfg!(feature = "experimental-half-narrow"),
             packed_zero_lod: cfg!(feature = "experimental-packed-zero-lod"),
             paired_zero: cfg!(feature = "experimental-paired-zero"),
             sample_loop: cfg!(feature = "experimental-sample-loop"),

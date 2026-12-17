@@ -407,3 +407,79 @@ fn dispatch_gathers_from_cache() {
     });
     assert!(cases.next().is_none());
 }
+
+#[test]
+#[ignore = "requires Metal 4 hardware"]
+fn dispatch_gather_switch() {
+    let g = Gpu::new();
+    let rs = signature();
+    let layout = rs.layout();
+    let opts = CompileOptions::default();
+    let req = CompileRequest::new(super::super::gather::SWITCH, Some(&rs), &opts);
+    let sizes = [[7, 5], [13, 9]];
+    let images = sizes.map(|size| Case::Run.image(&g, size, false));
+    let desc = MTLSamplerDescriptor::new();
+    desc.setSupportArgumentBuffers(true);
+    desc.setSAddressMode(Mode::ClampToEdge);
+    desc.setTAddressMode(Mode::ClampToEdge);
+    let sampler = g.device.newSamplerStateWithDescriptor(&desc).unwrap();
+    let samplers = g.table(&[Slot::sampler(rid(sampler.gpuResourceID()), 0.)]);
+    for gather_switch in [false, true] {
+        let t = translate_with_passes(
+            &req,
+            Passes {
+                gather_runs: true,
+                gather_switch,
+                ..Passes::NONE
+            },
+        )
+        .unwrap();
+        let k = g.native(&t);
+        for order in [[0, 1, 2], [2, 0, 1], [1, 2, 0]] {
+            let [a, b, c] = order.map(|i: usize| {
+                if i == 2 {
+                    Slot::NULL
+                } else {
+                    Slot::texture(rid(images[i].1.gpuResourceID()), 0., 0)
+                }
+            });
+            let len = 4 * 8 * 3 * 16;
+            let out = g.buffer(&vec![0xcd; len + 16]);
+            let table = g.table(&[a, b, c, Slot::buffer(out.gpuAddress(), len as u64)]);
+            let mut root = layout.new_argument_buffer();
+            root.set_descriptor_table(layout, 0, table.gpuAddress());
+            root.set_descriptor_table(layout, 1, samplers.gpuAddress());
+            g.dispatch(
+                &k,
+                &root.bytes,
+                &[&out, &samplers, &table],
+                &[&images[0].0, &images[1].0],
+                [1, 1, 4],
+            );
+            let got = read(&out);
+            assert_eq!(&got[len / 4..], &[0xcdcdcdcd; 4]);
+            for (i, row) in got[..len / 4].chunks_exact(4).enumerate() {
+                let channel = i % 3;
+                let lane = i / 3;
+                let p = Probe {
+                    uv: [(lane % 8) as f32 / 8., 0.25],
+                    layer: 0.,
+                    offset: [0, 0],
+                };
+                let offset = if channel == 1 { [-1, 1] } else { [0, 0] };
+                let mut want = match order.get(lane / 8) {
+                    None => [((channel + 1) as f32 * 10.).to_bits(); 4],
+                    Some(2) => [0; 4],
+                    Some(&slot) => p.taps(sizes[slot], [Mode::ClampToEdge; 2], offset, |xy| {
+                        let [x, y] = xy.unwrap();
+                        Case::Run.pixel(false, 0, x, y)[channel]
+                    }),
+                };
+                if channel == 0 {
+                    want.reverse();
+                }
+                assert_eq!(row, want, "lane {lane} channel {channel} order {order:?}");
+            }
+        }
+    }
+}

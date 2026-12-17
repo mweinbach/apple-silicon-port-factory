@@ -38,6 +38,7 @@ pub(super) struct Predicated {
 pub(super) fn append_helpers(
     out: &mut String,
     half_widen: HalfWiden,
+    half_narrow: bool,
     predicated: Option<Predicated>,
 ) {
     out.push_str(MIN_MAX);
@@ -56,7 +57,12 @@ pub(super) fn append_helpers(
     } else {
         out.push_str(CHECKED);
     }
-    out.push_str(BEFORE_HALF);
+    out.push_str(HALF_COMMENT);
+    out.push_str(if half_narrow {
+        BOUNDED_HALF
+    } else {
+        BEFORE_HALF
+    });
     out.push_str(match half_widen {
         HalfWiden::Integer => INTEGER_HALF,
         HalfWiden::Finite => NATIVE_HALF,
@@ -109,9 +115,23 @@ inline float pf_fract(float x) {
 }
 "#;
 
-const BEFORE_HALF: &str = r#"// D3D legacy format conversion rounds towards zero, including finite
+const HALF_COMMENT: &str = r#"// D3D legacy format conversion rounds towards zero, including finite
 // overflow. Operate on bits to preserve half subnormals and signed zero.
-inline uint pf_pack_half(float x) {
+"#;
+
+const BOUNDED_HALF: &str = r#"inline uint pf_pack_half(float x) {
+    uint b = as_type<uint>(x);
+    uint m = b & 0x7fffffffu;
+    uint sign = (b >> 16) & 0x8000u;
+    if (m < 0x38800000u)
+        return sign | (((m & 0x7fffffu) | 0x800000u) >> min(126u - (m >> 23), 24u));
+    if (m < 0x7f800000u)
+        return sign | ((min(m, 0x477fffffu) >> 13) - 0x1c000u);
+    return sign | max((m >> 13) - 0x38000u, 0x7c00u + uint(m > 0x7f800000u));
+}
+"#;
+
+const BEFORE_HALF: &str = r#"inline uint pf_pack_half(float x) {
     uint b = as_type<uint>(x);
     uint sign = (b >> 16) & 0x8000u;
     uint e = (b >> 23) & 255u, m = b & 0x7fffffu;
