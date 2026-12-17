@@ -641,12 +641,8 @@ fn native_kernel(s: &Snapshot, shader: &CompiledShader) -> Result<Kernel, String
     Kernel::from_shader(shader, (0, 0))
 }
 
-pub(crate) fn hw_min_lod_covers_with(supported: bool, mips: (u32, u32), min_lod: f32) -> bool {
-    supported && mips.1 > 0 && min_lod.is_finite()
-}
-
 fn hw_min_lod_covers(mips: (u32, u32), min_lod: f32) -> bool {
-    hw_min_lod_covers_with(
+    crate::metal::resource::hw_min_lod_covers_with(
         device().is_some_and(|d| d.supports_texture_view_min_lod()),
         mips,
         min_lod,

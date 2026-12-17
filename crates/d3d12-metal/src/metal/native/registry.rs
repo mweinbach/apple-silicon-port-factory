@@ -280,6 +280,42 @@ impl BoundHeap {
         let live = registry().read().unwrap();
         Some(live.bound_heap(self, heap_kind::CBV_SRV_UAV).ok()?.count)
     }
+
+    /// Read one 24-byte descriptor entry at `gpu_va` if `self` is a live bound
+    /// heap of `kind` and `gpu_va` is an aligned in-bounds slot. Callers must
+    /// only invoke this for D3D12 non-volatile descriptors (`DESCRIPTORS_VOLATILE == 0`).
+    pub(super) fn read_entry(self, kind: u32, gpu_va: u64) -> Option<Slot> {
+        let lock = LIVE.get()?;
+        let live = lock.read().unwrap();
+        let heap = live.bound_heap(self, kind).ok()?;
+        if heap.owner.released() {
+            return None;
+        }
+        let stride = size_of::<Slot>() as u64;
+        let offset = gpu_va.checked_sub(self.base)?;
+        if offset % stride != 0 {
+            return None;
+        }
+        let index = offset / stride;
+        if index >= u64::from(heap.count) {
+            return None;
+        }
+        let ptr = (heap.cpu + offset as usize) as *const Slot;
+        Some(unsafe { ptr.read_unaligned() })
+    }
+}
+
+/// True when `va` uniquely identifies a live non-aliasing buffer containing at
+/// least `bytes` bytes starting at `va`.
+pub(super) fn buffer_covers_va(va: u64, bytes: u64) -> bool {
+    let Some(lock) = LIVE.get() else {
+        return false;
+    };
+    let live = lock.read().unwrap();
+    let Ok((start, len, owner)) = live.unique_buffer(va) else {
+        return false;
+    };
+    !owner.released() && va >= start && len.saturating_sub(va - start) >= bytes
 }
 
 pub(in crate::metal) fn bound_heaps(bases: [u64; 2]) -> [BoundHeap; 2] {

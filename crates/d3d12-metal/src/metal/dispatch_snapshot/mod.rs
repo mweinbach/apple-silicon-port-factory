@@ -6,6 +6,7 @@ mod array_uav;
 mod axis;
 mod capture;
 mod codec;
+mod compat;
 mod cube;
 mod execute;
 mod inactive;
@@ -23,6 +24,7 @@ pub(crate) use capture::{
     record_heap, record_pipeline, record_resource, record_variant, record_view,
 };
 pub use capture::{slots, wait_for_capture};
+pub use compat::{compare_compat, compare_resource, CompatReport, CompatTolerance, ResourceDiff};
 use dxil_metal::{CompiledShader, FunctionConstant, ShaderStage, StageInfo};
 pub(super) use execute::registering_native_replay;
 pub use execute::{execute, execute_native, GpuInterval, Layout, SampleComparison, TimedReplay};

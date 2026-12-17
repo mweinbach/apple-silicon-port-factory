@@ -1138,8 +1138,32 @@ impl CommandList {
         p: &GraphicsPipeline,
         size: (usize, usize),
     ) {
+        self.apply_dynamic_for(e, p, size, false);
+    }
+
+    fn apply_dynamic_for(
+        &mut self,
+        e: &ProtocolObject<dyn MTL4RenderCommandEncoder>,
+        p: &GraphicsPipeline,
+        size: (usize, usize),
+        allow_native_spec: bool,
+    ) {
         let mut dirty = std::mem::replace(&mut self.gfx.dirty, 0);
-        if p.needs_tbuf_respec()
+        let native_spec = if allow_native_spec && p.has_native_spec() {
+            let vf = crate::metal::native::live_flags(&p.rs, &self.gfx_root, self.heaps, &p.vs);
+            let pf = p.ps.as_deref().map_or(0, |ps| {
+                crate::metal::native::live_flags(&p.rs, &self.gfx_root, self.heaps, ps)
+            });
+            ((vf | pf) != 0).then_some((vf, pf))
+        } else {
+            None
+        };
+        if let Some((vf, pf)) = native_spec {
+            let tag = (1u64 << 63) | (u64::from(vf) << 16) | u64::from(pf);
+            if self.rp_sync.enc_render_cache.pso_tbuf_gen != Some(tag) {
+                dirty |= GFX_DIRTY_PSO;
+            }
+        } else if p.needs_tbuf_respec()
             || self.rp_sync.enc_render_cache.pso_tbuf_gen != Some(p.tbuf_spec_gen())
         {
             dirty |= GFX_DIRTY_PSO;
@@ -1149,13 +1173,18 @@ impl CommandList {
         }
         let fast = self.opts.opt_fast_enc_state;
         if (dirty & GFX_DIRTY_PSO) != 0 {
-            match p.active_pso_with_gen() {
+            let res = if let Some((vf, pf)) = native_spec {
+                p.specialize_flags(vf, pf)
+            } else {
+                p.active_pso_with_gen()
+            };
+            match res {
                 Ok((mtl_pso, gen)) => {
                     self.rp_sync.enc_render_cache.apply_pso(e, &mtl_pso, fast);
                     self.rp_sync.enc_render_cache.pso_tbuf_gen = Some(gen);
                 }
                 Err(err) => {
-                    log::warn!(target: "d3d", "apply_dynamic: tbuf respec failed ({err}); using primary pso");
+                    log::warn!(target: "d3d", "apply_dynamic: tbuf/native spec failed ({err}); using primary pso");
                     self.rp_sync.enc_render_cache.apply_pso(e, &p.pso, fast);
                     self.rp_sync.enc_render_cache.pso_tbuf_gen = None;
                 }
@@ -1571,7 +1600,7 @@ impl CommandList {
         self.record_gfx_draw_uav_writes(writes_uav, p.vs_writes_uav, p.ps_writes_uav, MTLStages::Vertex);
         self.sync_pre_raster(&e, eff_reads, MTLStages::Vertex);
         self.rp_sync.cur_draw_exact_valid = false;
-        self.apply_dynamic(&e, &p, size);
+        self.apply_dynamic_for(&e, &p, size, !indirect);
         let shader_key =
             p.vs.key as u64 ^ p.ps.as_ref().map_or(0, |s| (s.key as u64).rotate_left(1));
         self.pt_record_work(p.active_contrib_id(), shader_key, 1, 0, 0);
@@ -2551,14 +2580,35 @@ impl CommandList {
             self.rp_sync.enc_render_cache.mesh_stages_bound = true;
         }
         let mut dirty = std::mem::replace(&mut self.gfx.dirty, 0);
-        if p.needs_tbuf_respec()
+        let mesh_spec = if !indirect && p.has_native_spec() {
+            let af = p.amplification.as_deref().map_or(0, |s| {
+                crate::metal::native::live_flags(&p.rs, &self.gfx_root, self.heaps, s)
+            });
+            let mf = crate::metal::native::live_flags(&p.rs, &self.gfx_root, self.heaps, &p.mesh);
+            let pf = p.pixel.as_deref().map_or(0, |s| {
+                crate::metal::native::live_flags(&p.rs, &self.gfx_root, self.heaps, s)
+            });
+            ((af | mf | pf) != 0).then_some((af, mf, pf))
+        } else {
+            None
+        };
+        if let Some((af, mf, pf)) = mesh_spec {
+            let tag = (1u64 << 63) | (u64::from(af) << 32) | (u64::from(mf) << 16) | u64::from(pf);
+            if self.rp_sync.enc_render_cache.pso_tbuf_gen != Some(tag) {
+                dirty |= GFX_DIRTY_PSO;
+            }
+        } else if p.needs_tbuf_respec()
             || self.rp_sync.enc_render_cache.pso_tbuf_gen != Some(p.tbuf_spec_gen())
         {
             dirty |= GFX_DIRTY_PSO;
         }
         if dirty != 0 {
             if (dirty & GFX_DIRTY_PSO) != 0 {
-                let (mtl_pso, gen) = p.active_pso_with_gen()?;
+                let (mtl_pso, gen) = if let Some((af, mf, pf)) = mesh_spec {
+                    p.specialize_flags(af, mf, pf)?
+                } else {
+                    p.active_pso_with_gen()?
+                };
                 self.rp_sync.enc_render_cache.apply_pso(&e, &mtl_pso, fast);
                 self.rp_sync.enc_render_cache.pso_tbuf_gen = Some(gen);
                 self.rp_sync.enc_render_cache.apply_raster(&e, &p.raster, fast);

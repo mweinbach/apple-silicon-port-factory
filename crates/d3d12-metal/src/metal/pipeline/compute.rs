@@ -237,6 +237,15 @@ impl ComputePipeline {
         self.tbuf_spec.as_ref().map_or(0, |s| s.spec_gen.load(Ordering::Acquire))
     }
 
+    /// Returns `true` when the compute shader declares the native `pf_spec_flags`
+    /// function constant (and has no `air_tbuf` re-specialization tracker).
+    #[inline(always)]
+    pub fn has_native_spec(&self) -> bool {
+        self.tbuf_spec
+            .as_ref()
+            .is_some_and(|s| s.has_native_spec && !s.has_read && !s.has_write)
+    }
+
     /// Returns `true` if a new software typed-buffer format or swizzle was created after this
     /// pipeline's last specialization, requiring lazy re-specialization before dispatch.
     #[inline(always)]

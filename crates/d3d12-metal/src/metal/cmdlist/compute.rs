@@ -953,7 +953,20 @@ impl CommandList {
             self.pt_record_work(candidate.contributor, candidate.shader_key as u64, 0, 1, 0);
             self.bind_table(address);
         } else {
-            if !self.compute_pso_bound
+            let spec_flags = if indirect.is_none() && native && pso.has_native_spec() {
+                crate::metal::native::live_flags(&pso.rs, &self.compute_root, self.heaps, &pso.shader)
+            } else {
+                0
+            };
+            if spec_flags != 0 {
+                let tag = (1u64 << 63) | u64::from(spec_flags);
+                if !self.compute_pso_bound || self.compute_pso_tbuf_gen != Some(tag) {
+                    let mtl_pso = pso.specialize_flags(spec_flags)?;
+                    e.setComputePipelineState(&mtl_pso);
+                    self.compute_pso_bound = true;
+                    self.compute_pso_tbuf_gen = Some(tag);
+                }
+            } else if !self.compute_pso_bound
                 || pso.needs_tbuf_respec()
                 || self.compute_pso_tbuf_gen != Some(pso.tbuf_spec_gen())
             {

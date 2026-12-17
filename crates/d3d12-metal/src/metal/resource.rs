@@ -2124,6 +2124,14 @@ pub(crate) fn resolve_view_min_lod(mips: (u32, u32), min_lod: f32) -> f32 {
     min_lod.min(max_abs_lod)
 }
 
+/// True when Apple10+ hardware `MTLTextureViewDescriptor.minLOD` covers `min_lod`
+/// on a texture view with mip range `mips` (so software `ResourceMinLODClamp`
+/// can be skipped via `PF_SPEC_ZERO_MIN_LOD`).
+#[inline]
+pub(crate) fn hw_min_lod_covers_with(supported: bool, mips: (u32, u32), min_lod: f32) -> bool {
+    supported && mips.1 > 0 && min_lod.is_finite()
+}
+
 pub(crate) fn texture_buffer_bpe(fmt: MTLPixelFormat) -> u64 {
     if fmt == MTLPixelFormat::Invalid {
         return 0;

@@ -23,6 +23,7 @@ mod read_write;
 mod record;
 mod registry;
 pub(super) mod slice;
+mod spec;
 mod storage;
 mod submission;
 mod tables;
@@ -47,6 +48,7 @@ pub(super) use inputs::Input;
 pub(super) use indexed::draw::record as record_draw;
 pub(super) use r32::render_image as r32_render_image;
 pub(super) use record::record;
+pub(crate) use spec::{live_flags, shader_has_native_spec, PF_SPEC_ALL_MASK};
 pub(super) use view_lod::SamplePair;
 pub(super) use registry::{bound_heaps, BoundHeap};
 pub(super) use registry::{

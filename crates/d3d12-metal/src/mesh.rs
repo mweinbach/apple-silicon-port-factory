@@ -95,6 +95,9 @@ struct MeshTbufSpec {
     as_has_fc: bool,
     ms_has_fc: bool,
     ps_has_fc: bool,
+    has_as_native_spec: bool,
+    has_ms_native_spec: bool,
+    has_ps_native_spec: bool,
     base_primary_key: u128,
     base_icb_key: u128,
     base_contrib: ContributorKey,
@@ -113,6 +116,7 @@ struct MeshTbufSpec {
     override_pso: RwLock<Option<(Retained<MtlRenderPipeline>, u64)>>,
     override_icb_pso: RwLock<Option<Retained<MtlRenderPipeline>>>,
     retired: Mutex<Vec<Retained<MtlRenderPipeline>>>,
+    native_spec: RwLock<HashMap<(u32, u32, u32), Retained<MtlRenderPipeline>>>,
 }
 unsafe impl Send for MeshTbufSpec {}
 unsafe impl Sync for MeshTbufSpec {}
@@ -567,8 +571,17 @@ impl MeshPipeline {
             PipelineBuildReason::Create,
             build_meta,
         );
+        let has_as_native_spec =
+            amplification.as_deref().is_some_and(crate::metal::shader_has_native_spec);
+        let has_ms_native_spec = crate::metal::shader_has_native_spec(&mesh);
+        let has_ps_native_spec =
+            pixel.as_deref().is_some_and(crate::metal::shader_has_native_spec);
         let (icb_desc, tbuf_spec) =
-            if needs_tbuf_spec_tracker(has_tbuf_r, has_tbuf_w, read_vol, write_vol) {
+            if needs_tbuf_spec_tracker(has_tbuf_r, has_tbuf_w, read_vol, write_vol)
+                || has_as_native_spec
+                || has_ms_native_spec
+                || has_ps_native_spec
+            {
                 (
                     None,
                     Some(Arc::new(MeshTbufSpec {
@@ -579,6 +592,9 @@ impl MeshPipeline {
                         as_has_fc: as_r || as_w,
                         ms_has_fc: ms_r || ms_w,
                         ps_has_fc: ps_r || ps_w,
+                        has_as_native_spec,
+                        has_ms_native_spec,
+                        has_ps_native_spec,
                         base_primary_key,
                         base_icb_key: icb_base_key,
                         base_contrib: contrib_key,
@@ -605,6 +621,7 @@ impl MeshPipeline {
                         override_pso: RwLock::new(None),
                         override_icb_pso: RwLock::new(None),
                         retired: Mutex::new(Vec::new()),
+                        native_spec: RwLock::new(HashMap::new()),
                     })),
                 )
             } else {
@@ -771,6 +788,86 @@ impl MeshPipeline {
         self.tbuf_spec.as_ref().map_or(0, |s| s.spec_gen.load(Ordering::Acquire))
     }
 
+    /// Returns `true` when AS, MS, or PS declares the native `pf_spec_flags`
+    /// function constant (and no `air_tbuf` re-specialization tracker is active).
+    #[inline(always)]
+    pub fn has_native_spec(&self) -> bool {
+        self.tbuf_spec.as_ref().is_some_and(|s| {
+            (s.has_as_native_spec || s.has_ms_native_spec || s.has_ps_native_spec)
+                && !s.has_read
+                && !s.has_write
+        })
+    }
+
+    /// Return a cached primary mesh `MTLRenderPipelineState` specialized with
+    /// `pf_spec_flags` for AS/MS/PS, along with a generation tag (bit 63 set).
+    pub fn specialize_flags(
+        &self,
+        as_flags: u32,
+        ms_flags: u32,
+        ps_flags: u32,
+    ) -> Result<(PsoRef<'_, MtlRenderPipeline>, u64), String> {
+        let Some(ref spec) = self.tbuf_spec else {
+            return Ok((PsoRef::Borrowed(&self.pso), 0));
+        };
+        if spec.has_read || spec.has_write {
+            return Ok((PsoRef::Borrowed(&self.pso), 0));
+        }
+        let mask = crate::metal::PF_SPEC_ALL_MASK;
+        let af = if spec.has_as_native_spec { as_flags & mask } else { 0 };
+        let mf = if spec.has_ms_native_spec { ms_flags & mask } else { 0 };
+        let pf = if spec.has_ps_native_spec { ps_flags & mask } else { 0 };
+        if af == 0 && mf == 0 && pf == 0 {
+            return Ok((PsoRef::Borrowed(&self.pso), 0));
+        }
+        let tag = (1u64 << 63) | (u64::from(af) << 32) | (u64::from(mf) << 16) | u64::from(pf);
+        if let Some(cached) = spec.native_spec.read().unwrap().get(&(af, mf, pf)) {
+            return Ok((PsoRef::Owned(cached.clone()), tag));
+        }
+        let desc = spec.primary_mu.lock().unwrap();
+        if let Some(cached) = spec.native_spec.read().unwrap().get(&(af, mf, pf)) {
+            return Ok((PsoRef::Owned(cached.clone()), tag));
+        }
+        let make_fd = |lib: &MtlLibrary, shader: &CompiledShader, flags: u32| {
+            let bytes = flags.to_le_bytes();
+            let ov = [(
+                dxil_metal::native_dxil::PF_SPEC_FLAGS_FC_NAME,
+                MTLDataType::UInt,
+                bytes.as_slice(),
+            )];
+            crate::metal::pipeline::specialize_constants(
+                lib,
+                &shader.function_name,
+                shader.reflection.needs_function_constants,
+                &shader.reflection.function_constants,
+                &ov,
+                (0, 0),
+            )
+        };
+        if spec.has_as_native_spec {
+            if let (Some(a), Some(l)) = (&self.amplification, &spec.alib) {
+                desc.setObjectFunctionDescriptor(Some(&make_fd(l, a, af)));
+            }
+        }
+        if spec.has_ms_native_spec {
+            desc.setMeshFunctionDescriptor(Some(&make_fd(&spec.mlib, &self.mesh, mf)));
+        }
+        if spec.has_ps_native_spec {
+            if let (Some(p), Some(l)) = (&self.pixel, &spec.plib) {
+                desc.setFragmentFunctionDescriptor(Some(&make_fd(l, p, pf)));
+            }
+        }
+        let combined = (u128::from(af) << 64) | (u128::from(mf) << 32) | u128::from(pf);
+        let salt = 0x5046_4d45_5348_5350_u128 ^ combined.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let key = spec.base_primary_key ^ salt;
+        let (new_pso, _) = pso_cache()?
+            .render_pipeline_with_meta(Some(key), &desc)
+            .map_err(|e| format!("mesh render pipeline (native spec {af:#x}/{mf:#x}/{pf:#x}): {e}"))?;
+        self.waves.check(&new_pso)?;
+        spec.native_spec.write().unwrap().insert((af, mf, pf), new_pso.clone());
+        Ok((PsoRef::Owned(new_pso), tag))
+    }
+
     /// Returns `true` if a new software typed-buffer format or swizzle was created after this
     /// mesh pipeline's last primary specialization.
     #[inline(always)]
@@ -778,6 +875,9 @@ impl MeshPipeline {
         let Some(ref spec) = self.tbuf_spec else {
             return false;
         };
+        if !spec.has_read && !spec.has_write {
+            return false;
+        }
         let (cur_r, cur_w) = crate::metal::views::active_sw_typed_masks();
         (spec.has_read && (cur_r & !spec.spec_read.load(Ordering::Acquire)) != 0)
             || (spec.has_write && (cur_w & !spec.spec_write.load(Ordering::Acquire)) != 0)
@@ -797,6 +897,9 @@ impl MeshPipeline {
         let Some(ref spec) = self.tbuf_spec else {
             return Ok((PsoRef::Borrowed(&self.pso), 0));
         };
+        if !spec.has_read && !spec.has_write {
+            return Ok((PsoRef::Borrowed(&self.pso), 0));
+        }
         let (cur_r, cur_w) = crate::metal::views::active_sw_typed_masks();
         let need_r = spec.has_read && (cur_r & !spec.spec_read.load(Ordering::Acquire)) != 0;
         let need_w = spec.has_write && (cur_w & !spec.spec_write.load(Ordering::Acquire)) != 0;

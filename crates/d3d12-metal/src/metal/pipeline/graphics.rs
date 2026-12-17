@@ -342,6 +342,8 @@ pub(crate) struct GraphicsTbufSpec {
     write_volatile: bool,
     vs_has_fc: bool,
     ps_has_fc: bool,
+    has_vs_native_spec: bool,
+    has_ps_native_spec: bool,
     lazy_icb: bool,
     base_primary_key: u128,
     base_icb_key: u128,
@@ -359,6 +361,7 @@ pub(crate) struct GraphicsTbufSpec {
     override_pso: RwLock<Option<(Retained<MtlRenderPipeline>, u64)>>,
     override_icb_pso: RwLock<Option<Retained<MtlRenderPipeline>>>,
     retired: Mutex<Vec<Retained<MtlRenderPipeline>>>,
+    native_spec: RwLock<HashMap<(u32, u32), Retained<MtlRenderPipeline>>>,
 }
 unsafe impl Send for GraphicsTbufSpec {}
 unsafe impl Sync for GraphicsTbufSpec {}
@@ -1532,17 +1535,25 @@ impl GraphicsPipeline {
             PipelineBuildReason::Create,
             build_meta,
         );
-        let (icb_desc, tbuf_spec) =
-            if needs_tbuf_spec_tracker(has_tbuf_r, has_tbuf_w, read_vol, write_vol) {
-                (
-                    None,
-                    Some(Arc::new(GraphicsTbufSpec {
-                        has_read: has_tbuf_r,
-                        has_write: has_tbuf_w,
-                        read_volatile: read_vol,
-                        write_volatile: write_vol,
-                        vs_has_fc,
-                        ps_has_fc,
+        let has_vs_native_spec =
+            ordered_route.is_none() && crate::metal::native::shader_has_native_spec(&vs);
+        let has_ps_native_spec = ordered_route.is_none()
+            && ps.as_deref().is_some_and(crate::metal::native::shader_has_native_spec);
+        let (icb_desc, tbuf_spec) = if needs_tbuf_spec_tracker(has_tbuf_r, has_tbuf_w, read_vol, write_vol)
+            || has_vs_native_spec
+            || has_ps_native_spec
+        {
+            (
+                None,
+                Some(Arc::new(GraphicsTbufSpec {
+                    has_read: has_tbuf_r,
+                    has_write: has_tbuf_w,
+                    read_volatile: read_vol,
+                    write_volatile: write_vol,
+                    vs_has_fc,
+                    ps_has_fc,
+                    has_vs_native_spec,
+                    has_ps_native_spec,
                         lazy_icb,
                         base_primary_key: primary_base_key,
                         base_icb_key: base_key,
@@ -1568,6 +1579,7 @@ impl GraphicsPipeline {
                         override_pso: RwLock::new(None),
                         override_icb_pso: RwLock::new(None),
                         retired: Mutex::new(Vec::new()),
+                        native_spec: RwLock::new(HashMap::new()),
                     })),
                 )
             } else {
@@ -1658,6 +1670,99 @@ impl GraphicsPipeline {
         self.tbuf_spec.as_ref().map_or(0, |s| s.spec_gen.load(Ordering::Acquire))
     }
 
+    /// Returns `true` when VS or PS declares the native `pf_spec_flags`
+    /// function constant (and no `air_tbuf` re-specialization tracker is active).
+    #[inline(always)]
+    pub fn has_native_spec(&self) -> bool {
+        self.gs_emu.is_none()
+            && self.tess_emu.is_none()
+            && self.tbuf_spec.as_ref().is_some_and(|s| {
+                (s.has_vs_native_spec || s.has_ps_native_spec) && !s.has_read && !s.has_write
+            })
+    }
+
+    /// Return a cached `MTLRenderPipelineState` specialized with `pf_spec_flags`
+    /// for VS/PS, along with a generation tag (bit 63 set) for encoder bind caching.
+    pub fn specialize_flags(
+        &self,
+        vs_flags: u32,
+        ps_flags: u32,
+    ) -> Result<(PsoRef<'_, MtlRenderPipeline>, u64), String> {
+        let Some(ref spec) = self.tbuf_spec else {
+            return Ok((PsoRef::Borrowed(&self.pso), 0));
+        };
+        if spec.has_read || spec.has_write {
+            return Ok((PsoRef::Borrowed(&self.pso), 0));
+        }
+        let mask = crate::metal::native::PF_SPEC_ALL_MASK;
+        let vs_f = if spec.has_vs_native_spec { vs_flags & mask } else { 0 };
+        let ps_f = if spec.has_ps_native_spec { ps_flags & mask } else { 0 };
+        if vs_f == 0 && ps_f == 0 {
+            return Ok((PsoRef::Borrowed(&self.pso), 0));
+        }
+        let tag = (1u64 << 63) | (u64::from(vs_f) << 16) | u64::from(ps_f);
+        if let Some(cached) = spec.native_spec.read().unwrap().get(&(vs_f, ps_f)) {
+            return Ok((PsoRef::Owned(cached.clone()), tag));
+        }
+        let desc = spec.compile_mu.lock().unwrap();
+        if let Some(cached) = spec.native_spec.read().unwrap().get(&(vs_f, ps_f)) {
+            return Ok((PsoRef::Owned(cached.clone()), tag));
+        }
+        let set_stages = |vf: u32, pf: u32| {
+            if spec.has_vs_native_spec {
+                let vb = vf.to_le_bytes();
+                let ov = [(
+                    dxil_metal::native_dxil::PF_SPEC_FLAGS_FC_NAME,
+                    MTLDataType::UInt,
+                    vb.as_slice(),
+                )];
+                desc.setVertexFunctionDescriptor(Some(&super::specialized_function_descriptor_with_tbuf(
+                    &spec.vlib,
+                    &self.vs.function_name,
+                    &self.vs,
+                    &ov,
+                    (0, 0),
+                )));
+            }
+            if spec.has_ps_native_spec {
+                if let (Some(ps), Some(plib)) = (&self.ps, &spec.plib) {
+                    let pb = pf.to_le_bytes();
+                    let ov = [(
+                        dxil_metal::native_dxil::PF_SPEC_FLAGS_FC_NAME,
+                        MTLDataType::UInt,
+                        pb.as_slice(),
+                    )];
+                    desc.setFragmentFunctionDescriptor(Some(
+                        &super::specialized_function_descriptor_with_tbuf(
+                            plib,
+                            &ps.function_name,
+                            ps,
+                            &ov,
+                            (0, 0),
+                        ),
+                    ));
+                }
+            }
+        };
+        set_stages(vs_f, ps_f);
+        desc.setSupportIndirectCommandBuffers(if spec.lazy_icb {
+            MTL4IndirectCommandBufferSupportState::Disabled
+        } else {
+            MTL4IndirectCommandBufferSupportState::Enabled
+        });
+        let combined = (u128::from(vs_f) << 32) | u128::from(ps_f);
+        let salt = 0x5046_4746_5853_5043_u128 ^ combined.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let key = spec.base_primary_key ^ salt;
+        let built = pso_cache()?
+            .render_pipeline_with_meta(Some(key), &desc)
+            .map_err(|e| format!("render pipeline (native spec {vs_f:#x}/{ps_f:#x}): {e}"));
+        // Restore conservative `0` defaults so a later lazy ICB compile never inherits them.
+        set_stages(0, 0);
+        let (new_pso, _) = built?;
+        spec.native_spec.write().unwrap().insert((vs_f, ps_f), new_pso.clone());
+        Ok((PsoRef::Owned(new_pso), tag))
+    }
+
     /// Returns `true` if a new software typed-buffer format or swizzle was created after this
     /// pipeline's last primary specialization.
     #[inline(always)]
@@ -1665,6 +1770,9 @@ impl GraphicsPipeline {
         let Some(ref spec) = self.tbuf_spec else {
             return false;
         };
+        if !spec.has_read && !spec.has_write {
+            return false;
+        }
         let (cur_r, cur_w) = crate::metal::views::active_sw_typed_masks();
         (spec.has_read && (cur_r & !spec.spec_read.load(Ordering::Acquire)) != 0)
             || (spec.has_write && (cur_w & !spec.spec_write.load(Ordering::Acquire)) != 0)
@@ -1685,6 +1793,9 @@ impl GraphicsPipeline {
         let Some(ref spec) = self.tbuf_spec else {
             return Ok((PsoRef::Borrowed(&self.pso), 0));
         };
+        if !spec.has_read && !spec.has_write {
+            return Ok((PsoRef::Borrowed(&self.pso), 0));
+        }
         let (cur_r, cur_w) = crate::metal::views::active_sw_typed_masks();
         let need_r = spec.has_read && (cur_r & !spec.spec_read.load(Ordering::Acquire)) != 0;
         let need_w = spec.has_write && (cur_w & !spec.spec_write.load(Ordering::Acquire)) != 0;
@@ -2238,8 +2349,13 @@ impl GraphicsPipeline {
             PipelineBuildReason::Create,
             build_meta,
         );
+        let has_vs_native_spec = crate::metal::native::shader_has_native_spec(&vs);
+        let has_ps_native_spec = crate::metal::native::shader_has_native_spec(&ps);
         let (icb_desc, tbuf_spec) =
-            if needs_tbuf_spec_tracker(has_tbuf_r, has_tbuf_w, read_vol, write_vol) {
+            if needs_tbuf_spec_tracker(has_tbuf_r, has_tbuf_w, read_vol, write_vol)
+                || has_vs_native_spec
+                || has_ps_native_spec
+            {
                 (
                     None,
                     Some(Arc::new(GraphicsTbufSpec {
@@ -2249,6 +2365,8 @@ impl GraphicsPipeline {
                         write_volatile: write_vol,
                         vs_has_fc: vs_r || vs_w,
                         ps_has_fc: ps_r || ps_w,
+                        has_vs_native_spec,
+                        has_ps_native_spec,
                         lazy_icb,
                         base_primary_key: primary_base_key,
                         base_icb_key: base_key,
@@ -2274,6 +2392,7 @@ impl GraphicsPipeline {
                         override_pso: RwLock::new(None),
                         override_icb_pso: RwLock::new(None),
                         retired: Mutex::new(Vec::new()),
+                        native_spec: RwLock::new(HashMap::new()),
                     })),
                 )
             } else {
