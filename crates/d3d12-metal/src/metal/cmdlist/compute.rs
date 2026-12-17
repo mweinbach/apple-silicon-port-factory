@@ -211,19 +211,28 @@ impl CommandList {
             return self.execute_indirect(&layout, 1, args, None, None);
         }
         let native = pso.shader.producer.is_native();
-        if native {
+        let (admit_native, admission_probe) = pso.admission_probe();
+        if admit_native {
             self.record_native_bindings(
                 crate::metal::native::GroupKind::Compute,
                 &pso.rs,
                 [pso.shader.as_ref()],
                 &[],
             )?;
+            if let Some(probe) = admission_probe {
+                if let Some(plan) = self.native_checks.as_mut() {
+                    plan.set_admission_probe(probe);
+                }
+            }
             self.record_dispatch_uses(&pso, Some([x, y, z]))?;
-        } else {
+        } else if !native || self.native_checks.is_some() {
+            // Keep opaque depth tracking for MSC dispatches and for mixed lists
+            // that already carry strict native checks, without allocating a new
+            // admission Plan on pure-compat direct command lists.
             self.opaque_depth_work();
         }
         self.flush_icb_prepass_if_pending();
-        let indirect = if native {
+        let indirect = if admit_native {
             self.prepare_handoff(&pso, [x, y, z]).inspect_err(|e| {
                 self.native_checks.get_or_insert_with(Default::default).error = Some(e.clone());
             })?
@@ -232,7 +241,7 @@ impl CommandList {
         };
         self.pt_split();
         let root = self.flush_root(true)?;
-        let e = if !native && self.ib_tight_active() {
+        let e = if !admit_native && self.ib_tight_active() {
             let mut scratch_uav = std::mem::take(&mut self.ib.ib_scratch_uav);
             let mut scratch_read = std::mem::take(&mut self.ib.ib_scratch_read);
             let mut scratch_op = std::mem::take(&mut self.ib.ib_scratch_op);
@@ -992,7 +1001,7 @@ impl CommandList {
                 self.compute_pso_tbuf_gen = Some(gen);
             }
             self.pt_record_work(pso.active_contrib_id(), pso.shader.key as u64, 0, 1, 0);
-            let bound = if native { self.native_dispatch_root(root, false)? } else { root };
+            let bound = if admit_native { self.native_dispatch_root(root, false)? } else { root };
             self.bind_table(bound);
         }
         let tg = pso.threadgroup;
@@ -1042,7 +1051,7 @@ impl CommandList {
                 threads,
             );
         }
-        if native && linear.is_none() {
+        if admit_native && linear.is_none() {
             self.native_checks.as_mut().unwrap().finish_direct();
         }
         #[cfg(target_os = "macos")]

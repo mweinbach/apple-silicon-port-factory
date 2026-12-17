@@ -133,6 +133,105 @@ pub fn detect_apple_gpu_family(dev: &MtlDevice) -> u32 {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn detect_gpu_core_count(registry_id: u64) -> u32 {
+    use std::ffi::{c_char, c_int, c_void};
+    #[link(name = "IOKit", kind = "framework")]
+    extern "C" {
+        fn IOServiceMatching(name: *const c_char) -> *mut c_void;
+        fn IOServiceGetMatchingServices(
+            main_port: u32,
+            matching: *mut c_void,
+            existing: *mut u32,
+        ) -> c_int;
+        fn IOIteratorNext(iterator: u32) -> u32;
+        fn IORegistryEntryGetRegistryEntryID(entry: u32, entry_id: *mut u64) -> c_int;
+        fn IORegistryEntryCreateCFProperty(
+            entry: u32,
+            key: *const c_void,
+            allocator: *const c_void,
+            options: u32,
+        ) -> *const c_void;
+        fn IOObjectRelease(object: u32) -> c_int;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFStringCreateWithCString(
+            alloc: *const c_void,
+            c_str: *const c_char,
+            encoding: u32,
+        ) -> *const c_void;
+        fn CFGetTypeID(cf: *const c_void) -> usize;
+        fn CFNumberGetTypeID() -> usize;
+        fn CFNumberGetValue(number: *const c_void, the_type: isize, value_ptr: *mut c_void) -> u8;
+        fn CFRelease(cf: *const c_void);
+    }
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
+    const K_CF_NUMBER_SINT32_TYPE: isize = 3;
+    unsafe {
+        let matching = IOServiceMatching(c"AGXAccelerator".as_ptr());
+        if matching.is_null() {
+            return 0;
+        }
+        let mut iter: u32 = 0;
+        // IOServiceGetMatchingServices consumes `matching` on both success and failure.
+        if IOServiceGetMatchingServices(0, matching, &mut iter) != 0 || iter == 0 {
+            return 0;
+        }
+        let key = CFStringCreateWithCString(
+            std::ptr::null(),
+            c"gpu-core-count".as_ptr(),
+            K_CF_STRING_ENCODING_UTF8,
+        );
+        let mut fallback = 0u32;
+        let mut matched = 0u32;
+        if !key.is_null() {
+            loop {
+                let entry = IOIteratorNext(iter);
+                if entry == 0 {
+                    break;
+                }
+                let prop = IORegistryEntryCreateCFProperty(entry, key, std::ptr::null(), 0);
+                if !prop.is_null() {
+                    let mut val: i32 = 0;
+                    if CFGetTypeID(prop) == CFNumberGetTypeID()
+                        && CFNumberGetValue(
+                            prop,
+                            K_CF_NUMBER_SINT32_TYPE,
+                            (&mut val as *mut i32).cast(),
+                        ) != 0
+                        && val > 0
+                    {
+                        let cores = val as u32;
+                        if fallback == 0 {
+                            fallback = cores;
+                        }
+                        let mut eid = 0u64;
+                        if IORegistryEntryGetRegistryEntryID(entry, &mut eid) == 0
+                            && eid == registry_id
+                        {
+                            matched = cores;
+                            CFRelease(prop);
+                            IOObjectRelease(entry);
+                            break;
+                        }
+                    }
+                    CFRelease(prop);
+                }
+                IOObjectRelease(entry);
+            }
+            CFRelease(key);
+        }
+        IOObjectRelease(iter);
+        if matched != 0 { matched } else { fallback }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn detect_gpu_core_count(_registry_id: u64) -> u32 {
+    0
+}
+
 /// Thread-safe wrapper (MTLDevice is documented as thread-safe).
 pub struct Device {
     pub dev: Retained<MtlDevice>,
@@ -156,6 +255,11 @@ pub struct Device {
     /// True when Apple Metal GPU Shader Validation (`MTL_SHADER_VALIDATION` /
     /// `MTLGPUDebugDevice`) is active for this process.
     pub shader_validation: bool,
+    /// Physical GPU core count (`0` when unavailable, e.g. iOS sandbox).
+    pub gpu_core_count: u32,
+    /// Hardware capabilities probed once at device initialization to size
+    /// native `compat` dispatch/coalescing policies.
+    pub native_caps: super::native::NativeHardwareCaps,
     /// Device-wide residency set: everything the GPU may touch through
     /// descriptor heaps or GPU VAs lives here (Metal 4 has no implicit
     /// residency). Commit is batched: see [`Device::commit_residency`].
@@ -230,18 +334,30 @@ pub fn device() -> Option<&'static Device> {
             };
             let shader_validation = dxil_metal::pso_cache::shader_validation_requested(&dev);
             let dev_name = dev.name().to_string();
+            let registry_id = dev.registryID();
+            let recommended_working_set = dev.recommendedMaxWorkingSetSize();
+            let gpu_core_count = detect_gpu_core_count(registry_id);
+            let native_caps = super::native::policy::probe_hardware_caps(
+                &dev,
+                apple_gpu_family,
+                gpu_core_count,
+                recommended_working_set,
+                shader_validation,
+            );
             super::gpunan::probe_f16_overflow_for_device(&dev, &dev_name);
             let m = Device {
                 name: dev_name,
-                registry_id: dev.registryID(),
+                registry_id,
                 unified_memory: dev.hasUnifiedMemory(),
-                recommended_working_set: dev.recommendedMaxWorkingSetSize(),
+                recommended_working_set,
                 metal4,
                 apple_gpu_family,
                 apple10,
                 raster_order_groups,
                 float32_blend,
                 shader_validation,
+                gpu_core_count,
+                native_caps,
                 residency,
                 residency_staging: Mutex::new(StagedResidency::default()),
                 residency_metal: RwLock::new(0),
@@ -254,13 +370,18 @@ pub fn device() -> Option<&'static Device> {
             };
             log::info!(
                 target: "d3d",
-                "Metal device: {} (registry {:#x}, unified {}, family Apple{}, apple10 {}, rog {}, recommended working set {} MiB, reported VRAM {} MiB, translated {})",
+                "Metal device: {} (registry {:#x}, cores {}, unified {}, family Apple{}, apple10 {}, rog {}, m41_rtz {}, view_min_lod {}, min_phys_groups {}, admission {:?}, recommended working set {} MiB, reported VRAM {} MiB, translated {})",
                 m.name,
                 m.registry_id,
+                m.gpu_core_count,
                 m.unified_memory,
                 m.apple_gpu_family,
                 m.apple10,
                 m.raster_order_groups,
+                m.native_caps.metal41_rtz_fp,
+                m.native_caps.view_min_lod,
+                m.native_caps.min_phys_groups,
+                super::native::AdmissionMode::active(),
                 m.recommended_working_set >> 20,
                 m.reported_vram() >> 20,
                 super::is_translated()

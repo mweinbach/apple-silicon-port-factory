@@ -169,6 +169,7 @@ pub(crate) struct ComputeTbufSpec {
     has_native_spec: bool,
     tg_coalesce: dxil_metal::native_dxil::TgCoalesce,
     pin_tg: bool,
+    admission_state: Arc<std::sync::atomic::AtomicU8>,
     native_spec: RwLock<std::collections::HashMap<u32, (Retained<MtlComputePipeline>, usize)>>,
 }
 unsafe impl Send for ComputeTbufSpec {}
@@ -237,6 +238,27 @@ impl ComputePipeline {
     #[inline(always)]
     pub fn tbuf_spec_gen(&self) -> u64 {
         self.tbuf_spec.as_ref().map_or(0, |s| s.spec_gen.load(Ordering::Acquire))
+    }
+
+    /// Returns `(admit_native, probe)` for a direct compute dispatch.
+    /// `probe` is `Some` only on the one-time first-dispatch projection probe
+    /// under `AdmissionMode::Auto` for an unguarded `Profile::Compat` pipeline.
+    #[inline]
+    pub(crate) fn admission_probe(
+        &self,
+    ) -> (bool, Option<Arc<std::sync::atomic::AtomicU8>>) {
+        use crate::metal::native::policy::{DIRECT_ALWAYS, PROBE_FIRST};
+        if !self.shader.producer.is_native() {
+            return (false, None);
+        }
+        let Some(spec) = &self.tbuf_spec else {
+            return (true, None);
+        };
+        match spec.admission_state.load(Ordering::Relaxed) {
+            DIRECT_ALWAYS => (false, None),
+            PROBE_FIRST => (true, Some(spec.admission_state.clone())),
+            _ => (true, None),
+        }
     }
 
     /// Returns `true` when the compute shader declares the native `pf_spec_flags`
@@ -705,9 +727,18 @@ impl ComputePipeline {
         } else {
             dxil_metal::native_dxil::TgCoalesce::None
         };
+        let axis = crate::metal::native::axis::Pipeline::new(dxil, &rs, &shader, &pso)?;
+        let has_axis_guard =
+            axis.as_ref().is_some_and(|a| a.proof.is_some() || a.stores.is_some() || a.tiles.is_some());
+        let init_admission = crate::metal::native::policy::initial_compute_admission(
+            crate::metal::native::AdmissionMode::active(),
+            &shader,
+            has_axis_guard,
+        );
         let tbuf_spec = (needs_tbuf_spec_tracker(has_tbuf_r, has_tbuf_w, read_vol, write_vol)
             || has_native_spec
-            || tg_coalesce != dxil_metal::native_dxil::TgCoalesce::None)
+            || tg_coalesce != dxil_metal::native_dxil::TgCoalesce::None
+            || init_admission != crate::metal::native::policy::ADMIT_ALWAYS)
             .then(|| {
                 Arc::new(ComputeTbufSpec {
                     wave,
@@ -728,12 +759,13 @@ impl ComputePipeline {
                     has_native_spec,
                     tg_coalesce,
                     pin_tg,
+                    admission_state: Arc::new(std::sync::atomic::AtomicU8::new(init_admission)),
                     native_spec: RwLock::new(std::collections::HashMap::new()),
                 })
             });
         let slot_plans = super::StageSlotPlans::from_access(&access);
         Ok(ComputePipeline {
-            axis: crate::metal::native::axis::Pipeline::new(dxil, &rs, &shader, &pso)?,
+            axis,
             uid,
             contrib_id: AtomicU32::new(contrib_id),
             pso,
@@ -934,6 +966,9 @@ impl ComputePipeline {
                     has_native_spec,
                     tg_coalesce: dxil_metal::native_dxil::TgCoalesce::None,
                     pin_tg: false,
+                    admission_state: Arc::new(std::sync::atomic::AtomicU8::new(
+                        crate::metal::native::policy::ADMIT_ALWAYS,
+                    )),
                     native_spec: RwLock::new(std::collections::HashMap::new()),
                 })
             });

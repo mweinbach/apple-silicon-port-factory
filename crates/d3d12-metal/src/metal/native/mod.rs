@@ -18,6 +18,7 @@ mod inputs;
 mod line;
 mod mip;
 mod ordered;
+pub(crate) mod policy;
 mod r32;
 mod read_write;
 mod record;
@@ -46,6 +47,7 @@ pub(super) use views::{sampler_fact, valid_mapping};
 
 pub(super) use inputs::Input;
 pub(super) use indexed::draw::record as record_draw;
+pub use policy::{AdmissionMode, NativeHardwareCaps};
 pub(super) use r32::render_image as r32_render_image;
 pub(super) use record::record;
 pub(crate) use spec::{live_flags, shader_has_native_spec, PF_SPEC_ALL_MASK};
@@ -86,6 +88,9 @@ pub(super) struct Group {
     pub(super) inactive: Option<std::sync::Arc<inactive::Arguments>>,
     pub(super) indexed: Option<std::sync::Arc<indexed::Arguments>>,
     pub(super) draw: Option<std::sync::Arc<indexed::draw::Arguments>>,
+    /// Set only on the one-time first-dispatch probe of a `Profile::Compat`
+    /// compute pipeline when `AdmissionMode::Auto` checks for view projections.
+    pub(super) admission_probe: Option<std::sync::Arc<std::sync::atomic::AtomicU8>>,
 }
 
 pub(super) enum Step {
@@ -133,4 +138,15 @@ pub(super) struct Plan {
     pub(super) inputs: Vec<Input>,
     depth_order: Option<Box<registry::DepthOrder>>,
     depth: registry::DepthPlan,
+}
+
+impl Plan {
+    pub(in crate::metal) fn set_admission_probe(
+        &mut self,
+        probe: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    ) {
+        if let Some(Step::Group(group)) = self.steps.last_mut() {
+            group.admission_probe = Some(probe);
+        }
+    }
 }

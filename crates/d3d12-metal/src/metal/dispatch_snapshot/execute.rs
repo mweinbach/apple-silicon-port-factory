@@ -1190,6 +1190,63 @@ pub(super) fn snapshot_spec_flags(
     })
 }
 
+/// True when a snapshot replay of `shader` must execute `record_native` + `admit`
+/// under the active [`crate::metal::native::AdmissionMode`].
+pub(super) fn snapshot_needs_admission(
+    s: &Snapshot,
+    slots: &[Slot],
+    shader: &CompiledShader,
+    has_axis_guard: bool,
+    spec_flags: u32,
+) -> bool {
+    use crate::metal::native::policy;
+    let mode = policy::AdmissionMode::active();
+    let needs_projection = match &shader.native_bindings {
+        Some(NativeBindings::Dxil(access)) if slots.len() == s.bindings.len() => {
+            slots.iter().zip(&s.bindings).any(|(&slot, b)| {
+                let matches_slot = |a: &dxil_metal::native_dxil::ResourceAccess| {
+                    a.class == slot.class
+                        && a.space == slot.space
+                        && slot.register >= a.register
+                        && a.count.is_none_or(|c| slot.register < a.register.saturating_add(c))
+                };
+                match b {
+                    Binding::Table { descriptor: Descriptor::Texture { view, .. }, .. } => {
+                        access.iter().any(|a| {
+                            matches_slot(a)
+                                && match policy::expected_mtl_texture_type(a.kind) {
+                                    Some(exp) => MTLTextureType(view.ty) != exp,
+                                    None => !matches!(
+                                        a.kind,
+                                        dxil_metal::native_dxil::ResourceKind::TypedBuffer { .. }
+                                    ),
+                                }
+                        })
+                    }
+                    Binding::Table {
+                        descriptor: Descriptor::NullTextureUav(_),
+                        ..
+                    } => access.iter().any(|a| matches_slot(a) && policy::is_array_uav_access(a)),
+                    Binding::Table {
+                        descriptor:
+                            Descriptor::UnwrittenTexture
+                            | Descriptor::UnwrittenRaw
+                            | Descriptor::OmittedTextures(_)
+                            | Descriptor::NullOtherSrv(_),
+                        ..
+                    } => true,
+                    Binding::Table { descriptor: Descriptor::Buffer { .. }, .. } => access
+                        .iter()
+                        .any(|a| matches_slot(a) && policy::expected_mtl_texture_type(a.kind).is_some()),
+                    _ => false,
+                }
+            })
+        }
+        _ => true,
+    };
+    policy::snapshot_needs_admission(mode, shader, has_axis_guard, spec_flags, needs_projection)
+}
+
 fn checked_pipeline(
     s: &Snapshot,
     k: &Kernel,
@@ -1244,9 +1301,13 @@ fn run(
     let mut list = CommandList::new(kind).ok_or("creating replay list")?;
     list.begin(&alloc)?;
     if let Some(shader) = shader {
-        if let Err(err) = args.record_native(&mut list, &rs, shader, &table, spec.map_or(0, |sp| sp.flags)) {
-            list.close()?;
-            return Err(err);
+        let spec_flags = spec.map_or(0, |sp| sp.flags);
+        let has_guard = args.requires_guard || args.requires_indexed || args.axis.is_some();
+        if snapshot_needs_admission(s, &slots, shader, has_guard, spec_flags) {
+            if let Err(err) = args.record_native(&mut list, &rs, shader, &table, spec_flags) {
+                list.close()?;
+                return Err(err);
+            }
         }
     }
     let Some(e) = list.cb.computeCommandEncoder() else {

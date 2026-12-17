@@ -14,7 +14,7 @@ use dxil_metal::{
     DescriptorRangeType as Class, ShaderProducer, ShaderStage,
 };
 
-fn fixed_read(a: &ResourceAccess) -> bool {
+pub(super) fn fixed_read(a: &ResourceAccess) -> bool {
     // A guarded dimension mismatch still needs the existing proof
     // that the read is inactive before any shader effects.
     a.inactive.is_none()

@@ -325,7 +325,9 @@ pub(crate) fn choose_coalesced_tg(
     if !tg_coalesce_enabled() {
         return None;
     }
-    choose_coalesced_tg_with(mode, orig_tg, groups, max_tg, TG_COALESCE_MIN_PHYS_GROUPS)
+    let min_phys_groups = crate::metal::device()
+        .map_or(TG_COALESCE_MIN_PHYS_GROUPS, |d| d.native_caps.min_phys_groups);
+    choose_coalesced_tg_with(mode, orig_tg, groups, max_tg, min_phys_groups)
 }
 
 fn choose_coalesced_tg_with(

@@ -53,6 +53,7 @@ impl Bound {
 struct Variant {
     pso: Retained<pipeline::MtlComputePipeline>,
     native: Option<Arc<CompiledShader>>,
+    admit_native: bool,
     spec_flags: u32,
     coalesce: Option<crate::metal::native::spec::CoalescedDispatch>,
     linear: Option<Bound>,
@@ -95,7 +96,7 @@ impl<'a> TimedReplay<'a> {
             None
         } else {
             let pso = checked_pipeline(snapshot, &snapshot.kernel, false, None)?;
-            Some(Variant { pso, native: None, spec_flags: 0, coalesce: None, linear: None })
+            Some(Variant { pso, native: None, admit_native: false, spec_flags: 0, coalesce: None, linear: None })
         };
         let rs = RootSignature::new_deferred(plan::signature(&snapshot.root_signature)?);
         let images = native::registered(|| {
@@ -127,15 +128,18 @@ impl<'a> TimedReplay<'a> {
         // path. The source of every descriptor is the same snapshot and set
         // of images. Reuse one relocated root, then admit its *actual* contents
         // at each commit.
+        let mut has_guard = self.snapshot.requires_guarded_replay();
         native::registered(|| {
             let s = self.snapshot;
             let args = compatible(s, &self.images, &slots, &self.rs, Some(&shader))?;
+            has_guard |= args.requires_guard || args.requires_indexed || args.axis.is_some();
             if self.compatible.is_none() {
                 self.compatible = Some(Bound::new(args)?);
             }
             Ok::<_, String>(())
         })?;
         let spec_flags = spec.map_or(0, |sp| sp.flags);
+        let admit_native = snapshot_needs_admission(self.snapshot, &slots, &shader, has_guard, spec_flags);
         let coalesce = if (spec_flags & dxil_metal::native_dxil::PF_SPEC_COALESCE_TG) != 0 {
             let mode =
                 dxil_metal::native_dxil::TgCoalesce::from_reflection_json(&shader.reflection.json);
@@ -151,6 +155,7 @@ impl<'a> TimedReplay<'a> {
         self.variants.push(Some(Variant {
             pso,
             native: Some(shader),
+            admit_native,
             spec_flags,
             coalesce,
             linear: None,
@@ -172,7 +177,7 @@ impl<'a> TimedReplay<'a> {
         let kernel = Kernel::from_compiled(shader, s.kernel.tbuf_masks)?;
         let pso = checked_pipeline(s, &kernel, false, None)?;
         let args = linear(s, &self.images, &s.slots()?, &self.rs, &shader.reflection.resources)?;
-        self.variants.push(Some(Variant { pso, native: None, spec_flags: 0, coalesce: None, linear: Some(Bound::new(args)?) }));
+        self.variants.push(Some(Variant { pso, native: None, admit_native: false, spec_flags: 0, coalesce: None, linear: Some(Bound::new(args)?) }));
         Ok(self.variants.len() - 1)
     }
 
@@ -281,10 +286,13 @@ impl<'a> TimedReplay<'a> {
                     bound.args.root.0.gpuAddress(), ARGUMENT_BUFFER_BIND_POINT as usize,
                 );
             }
-            let check = v
-                .native
-                .as_deref()
-                .map(|s| (&mut bound.args, &*self.rs, s, &*bound.table, v.spec_flags));
+            let check = if v.admit_native {
+                v.native
+                    .as_deref()
+                    .map(|s| (&mut bound.args, &*self.rs, s, &*bound.table, v.spec_flags))
+            } else {
+                None
+            };
             let interval = submit(&self.queue, check, |e| {
                 e.setArgumentTable(Some(&bound.table));
                 e.setComputePipelineState(&v.pso);

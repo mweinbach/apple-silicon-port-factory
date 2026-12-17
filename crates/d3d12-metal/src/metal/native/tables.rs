@@ -251,6 +251,10 @@ impl Selection {
 
     // The tile proof needs the original table. Even a replacement at a
     // different index publishes a private copy of this root parameter.
+    pub(super) fn is_empty(&self) -> bool {
+        self.slots.is_empty() && self.legacy_minimum.is_none()
+    }
+
     pub(super) fn projects(&self, binding: Binding) -> bool {
         matches!(binding, Binding::Table { offset, .. } if self.slots.contains_key(&offset))
     }

@@ -386,6 +386,7 @@ impl CommandList {
             inactive: None,
             indexed: None,
             draw: None,
+            admission_probe: None,
         };
         let mut image = None;
         let mut copy = None;
