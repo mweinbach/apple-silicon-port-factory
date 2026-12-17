@@ -300,23 +300,17 @@ impl TgCoalesce {
         }
     }
 
-    pub fn to_reflection_json(self) -> String {
+    fn tag(self) -> Option<String> {
         match self {
-            Self::None => String::new(),
-            Self::Any(cap) => format!("{{\"tg_coalesce\":\"any{cap}\"}}"),
-            Self::Outer(cap) => format!("{{\"tg_coalesce\":\"outer{cap}\"}}"),
-            Self::SimdPacked(k) => format!("{{\"tg_coalesce\":\"simd{k}\"}}"),
-            Self::GroupPacked(k) => format!("{{\"tg_coalesce\":\"group{k}\"}}"),
+            Self::None => None,
+            Self::Any(cap) => Some(format!("any{cap}")),
+            Self::Outer(cap) => Some(format!("outer{cap}")),
+            Self::SimdPacked(k) => Some(format!("simd{k}")),
+            Self::GroupPacked(k) => Some(format!("group{k}")),
         }
     }
 
-    pub fn from_reflection_json(s: &str) -> Self {
-        let Some(tag) = s
-            .strip_prefix("{\"tg_coalesce\":\"")
-            .and_then(|rest| rest.strip_suffix("\"}"))
-        else {
-            return Self::None;
-        };
+    fn parse_tag(tag: &str) -> Self {
         if let Some(n) = tag.strip_prefix("any") {
             return n
                 .parse::<u32>()
@@ -346,6 +340,59 @@ impl TgCoalesce {
                 .map_or(Self::None, Self::GroupPacked);
         }
         Self::None
+    }
+
+    pub fn to_reflection_json(self) -> String {
+        self.tag()
+            .map_or_else(String::new, |tag| format!("{{\"tg_coalesce\":\"{tag}\"}}"))
+    }
+
+    pub fn from_reflection_json(s: &str) -> Self {
+        let rest = s
+            .strip_prefix("{\"compat\":true,\"tg_coalesce\":\"")
+            .or_else(|| s.strip_prefix("{\"tg_coalesce\":\""));
+        rest.and_then(|r| r.strip_suffix("\"}"))
+            .map_or(Self::None, Self::parse_tag)
+    }
+}
+
+/// True when `reflection.json` carries the canonical [`Profile::Compat`] compute
+/// marker (distinct from [`Profile::Strict`] and [`Profile::DebugFaults`], which
+/// keep fault reporting and strict admission enabled).
+pub fn is_compat_reflection_json(s: &str) -> bool {
+    if s == "{\"compat\":true}" {
+        return true;
+    }
+    s.strip_prefix("{\"compat\":true,\"tg_coalesce\":\"")
+        .and_then(|r| r.strip_suffix("\"}"))
+        .is_some_and(|tag| TgCoalesce::parse_tag(tag) != TgCoalesce::None)
+}
+
+/// True when `reflection.json` is an accepted canonical native payload for `stage`.
+/// Strict shaders and all non-compute stages keep an empty string.
+pub fn allows_native_reflection_json(stage: ShaderStage, s: &str) -> bool {
+    if s.is_empty() {
+        return true;
+    }
+    if stage != ShaderStage::Compute {
+        return false;
+    }
+    if is_compat_reflection_json(s) {
+        return true;
+    }
+    s.strip_prefix("{\"tg_coalesce\":\"")
+        .and_then(|r| r.strip_suffix("\"}"))
+        .is_some_and(|tag| TgCoalesce::parse_tag(tag) != TgCoalesce::None)
+}
+
+fn compute_reflection_json(compat_fast: bool, mode: TgCoalesce) -> String {
+    if compat_fast {
+        match mode.tag() {
+            Some(tag) => format!("{{\"compat\":true,\"tg_coalesce\":\"{tag}\"}}"),
+            None => "{\"compat\":true}".to_owned(),
+        }
+    } else {
+        mode.to_reflection_json()
     }
 }
 
@@ -440,15 +487,15 @@ impl Default for Profile {
 
 impl Profile {
     /// Parse a profile name (`""` or `"strict"` -> [`Self::Strict`],
-    /// `"compat"` -> [`Self::Compat`], `"debug-faults"` / `"debug_faults"` ->
-    /// [`Self::DebugFaults`]).
+    /// `"compat"` or `"auto"` -> [`Self::Compat`], `"debug-faults"` /
+    /// `"debug_faults"` -> [`Self::DebugFaults`]).
     pub fn parse(raw: &str) -> Result<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "" | "strict" => Ok(Self::Strict),
-            "compat" => Ok(Self::Compat),
+            "compat" | "auto" => Ok(Self::Compat),
             "debug-faults" | "debug_faults" => Ok(Self::DebugFaults),
             _ => Err(invalid(format!(
-                "unknown PORT_SHADER_PROFILE {raw:?}, expected strict, compat, or debug-faults"
+                "unknown PORT_SHADER_PROFILE {raw:?}, expected strict, compat, auto, or debug-faults"
             ))),
         }
     }
@@ -885,7 +932,7 @@ fn compile(
         }
     }
     let reflection_json = if stage == ShaderStage::Compute {
-        plan.tg_coalesce.to_reflection_json()
+        compute_reflection_json(plan.compat && passes.no_fragment_faults, plan.tg_coalesce)
     } else {
         String::new()
     };

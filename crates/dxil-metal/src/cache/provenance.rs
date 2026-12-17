@@ -77,7 +77,7 @@ fn check_with(
         || shader.function_name.is_empty()
         || shader.function_name != r.function_name
         || !crate::native_dxil::allows_native_function_constants(r)
-        || !r.json.is_empty()
+        || !crate::native_dxil::allows_native_reflection_json(shader.stage, &r.json)
         || !shader.metallib.starts_with(b"MTLB")
     {
         return Err(bad());

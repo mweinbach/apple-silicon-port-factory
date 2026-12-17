@@ -15,6 +15,7 @@ fn profile_parses_strict_default_and_compat_and_rejects_unknown() {
     assert_eq!(Profile::parse(" STRICT ").unwrap(), Profile::Strict);
     assert_eq!(Profile::parse("compat").unwrap(), Profile::Compat);
     assert_eq!(Profile::parse("Compat").unwrap(), Profile::Compat);
+    assert_eq!(Profile::parse("auto").unwrap(), Profile::Compat);
     assert_eq!(Profile::parse("debug-faults").unwrap(), Profile::DebugFaults);
     assert_eq!(Profile::parse("debug_faults").unwrap(), Profile::DebugFaults);
     assert!(Profile::parse("fast").is_err());
@@ -650,8 +651,22 @@ fn tg_coalesce_contract_round_trips_and_checks_cfg() {
     let ft_req = CompileRequest::new(FLOAT_THRESHOLDS, Some(&uav0), &opts);
     let ft_strict = translate(&ft_req).unwrap();
     assert_eq!(ft_strict.reflection.json, "");
+    assert!(!is_compat_reflection_json(&ft_strict.reflection.json));
+    assert!(ft_strict.msl.contains("constant uint* root [[buffer(2)]]"));
     let ft_compat = translate_with_profile(&ft_req, Profile::Compat, false).unwrap();
     assert_eq!(TgCoalesce::from_reflection_json(&ft_compat.reflection.json), TgCoalesce::Any(1024));
+    assert!(is_compat_reflection_json(&ft_compat.reflection.json));
+    assert!(allows_native_reflection_json(ShaderStage::Compute, &ft_compat.reflection.json));
+    assert!(!allows_native_reflection_json(ShaderStage::Fragment, &ft_compat.reflection.json));
+    assert!(ft_compat.msl.contains("constant ulong2* pf_root_raw [[buffer(2)]]"));
+    assert!(ft_compat.msl.contains("constant uint* root = reinterpret_cast<constant uint*>(pf_root_raw);"));
+    let ft_dbg = translate_with_profile(&ft_req, Profile::DebugFaults, false).unwrap();
+    assert!(!is_compat_reflection_json(&ft_dbg.reflection.json));
+    assert_eq!(TgCoalesce::from_reflection_json(&ft_dbg.reflection.json), TgCoalesce::Any(1024));
+    assert!(allows_native_reflection_json(ShaderStage::Compute, "{\"compat\":true}"));
+    assert!(!allows_native_reflection_json(ShaderStage::Compute, "{\"compat\":true,\"tg_coalesce\":\"any300\"}"));
+    assert!(!allows_native_reflection_json(ShaderStage::Compute, "{\"compat\":false}"));
+    assert!(!allows_native_reflection_json(ShaderStage::Compute, "{}"));
     // Pure SV_DispatchThreadID kernel needs no remap prologue.
     assert!(!ft_compat.msl.contains("group = uint3(tid.x"));
 

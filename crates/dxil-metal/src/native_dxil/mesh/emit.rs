@@ -162,7 +162,14 @@ impl Interface {
         for parameter in super::super::arrays::parameters(plan) {
             writeln!(s, "  {parameter},").unwrap();
         }
-        if !ir.resources.is_empty() {
+        let align_root = plan.compat && !ir.resources.is_empty();
+        if align_root {
+            writeln!(
+                s,
+                "  constant ulong2* pf_root_raw [[buffer({ARGUMENT_BUFFER_BIND_POINT})]],"
+            )
+            .unwrap();
+        } else if !ir.resources.is_empty() {
             writeln!(
                 s,
                 "  constant uint* root [[buffer({ARGUMENT_BUFFER_BIND_POINT})]],"
@@ -176,6 +183,9 @@ impl Interface {
             wave::parameters(ir)
         )
         .unwrap();
+        if align_root {
+            s.push_str("  constant uint* root = reinterpret_cast<constant uint*>(pf_root_raw);\n");
+        }
         wave::compute_ids(s, ir)?;
         // Quad remapping can synthesize this local even for stages that
         // read only group-relative IDs.

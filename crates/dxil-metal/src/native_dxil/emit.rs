@@ -465,8 +465,16 @@ pub(super) fn source_reporting(
     super::memory::constant_declarations(&mut s, ir, &lut_scope);
     writeln!(s, "[[host_name(\"{entry}\")]]").unwrap();
     let mut args = super::arrays::parameters(plan);
+    // Every runtime root argument buffer is at least 64-byte aligned (256 B on
+    // `UploadRing` / native `Pages`, 64 B on indirect `tlab_stride`, page-aligned
+    // on dedicated `MTLBuffer`). In `compat`, declare `[[buffer(2)]]` as
+    // `constant ulong2*` (16-byte aligned) so AGX emits aligned 64/128-bit
+    // uniform root-table loads without altering `Profile::Strict` output.
+    let align_root = plan.compat;
+    let root_param = if align_root { "pf_root_raw" } else { root };
+    let root_ty = if align_root { "ulong2" } else { "uint" };
     args.push(format!(
-        "constant uint* {root} [[buffer({})]]",
+        "constant {root_ty}* {root_param} [[buffer({})]]",
         crate::runtime::ARGUMENT_BUFFER_BIND_POINT
     ));
     writeln!(
@@ -477,6 +485,10 @@ pub(super) fn source_reporting(
         plan.unit_cube.parameters(ir)
     )
     .unwrap();
+    if align_root {
+        writeln!(s, "  constant uint* {root} = reinterpret_cast<constant uint*>(pf_root_raw);")
+            .unwrap();
+    }
     // Reports use the grid origin even without a source ThreadId. Cooperative
     // initialization, promoted local scratch, and descriptor votes also need a
     // logical linear index.
