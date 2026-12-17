@@ -910,24 +910,41 @@ fn compile(
     })
 }
 
-/// Coarse target physical threadgroup cap derived from static SSA value count.
-/// Small kernels amortize threadgroup launch rate up to 1024 threads; larger
-/// kernels stay capped so `maxTotalThreadsPerThreadgroup` preserves register
-/// occupancy and avoids widening already compute-/texture-bound dispatches.
+/// Coarse target physical threadgroup cap derived from static SSA value count
+/// and filtered texture pressure. Small kernels amortize threadgroup launch
+/// rate up to 1024 threads; larger or 2D sample/gather-heavy kernels stay
+/// capped so `maxTotalThreadsPerThreadgroup` preserves register occupancy and
+/// texture-unit scheduling headroom.
 fn coalesce_thread_cap(ir: &ir::Shader) -> u32 {
-    let values = ir
-        .blocks
-        .iter()
-        .flat_map(|b| &b.code)
-        .filter(|i| i.result.is_some())
-        .count();
-    match values {
+    let mut values = 0usize;
+    let mut filtered_tex = 0usize;
+    for i in ir.blocks.iter().flat_map(|b| &b.code) {
+        if i.result.is_some() {
+            values += 1;
+        }
+        if matches!(
+            i.op,
+            ir::Op::Dx {
+                opcode: 60..=65 | 73 | 74 | 223 | 224,
+                ..
+            }
+        ) {
+            filtered_tex += 1;
+        }
+    }
+    let mut cap = match values {
         ..256 => 1024,
         256..512 => 512,
+        512..1024 if filtered_tex == 0 => 512,
+        512..1024 if ir.threads[2] == 1 && filtered_tex >= 8 => 0,
         512..1024 => 256,
         1024..1536 => 128,
         _ => 0,
+    };
+    if ir.threads[2] == 1 && filtered_tex >= 8 {
+        cap = cap.min(128);
     }
+    cap
 }
 
 /// True when removing `skip` disconnects block `0` from every `Exit::Return` block.
