@@ -42,10 +42,9 @@ impl ObservedHalves {
         Ok(())
     }
 
-    fn sites(ir: &Shader, plan: &Plan) -> Self {
+    pub(in crate::native_dxil) fn sites(ir: &Shader, plan: &Plan) -> Self {
         let mut sites = Self::default();
         if ir.disable_optimizations
-            || !super::super::wave::is_compute(ir)
             || !ir
                 .blocks
                 .iter()
@@ -81,7 +80,7 @@ impl ObservedHalves {
                 match (&i.op, i.args.as_slice()) {
                     (Op::Dx { opcode: 35, .. }, &[x, z])
                         if uses[x] == 1
-                            && bits(&ir.values, z) == Some(0)
+                            && matches!(ir.values[z].data, Data::Zero | Data::Bits(0))
                             && !plan.numeric_extrema.contains(&id)
                             && !plan.coordinate_clamps.contains_key(&id) =>
                     {

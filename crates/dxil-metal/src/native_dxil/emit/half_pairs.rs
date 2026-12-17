@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 #[derive(Debug, PartialEq, Eq)]
 enum Site {
-    Low { word: Id, high: Id },
+    Low { word: Id, high: Id, quiet: bool },
     High,
 }
 
@@ -21,11 +21,22 @@ impl HalfPairs {
     ) -> Self {
         let pairs = Self::find(ir, plan);
         for i in ir.blocks.iter().flat_map(|b| &b.code) {
-            if let Some(Site::Low { word, high }) = i.result.and_then(|id| pairs.0.get(&id)) {
+            if let Some(Site::Low { word, high, quiet }) = i.result.and_then(|id| pairs.0.get(&id))
+            {
                 changes.push(Optimization::inst(
-                    "draw_half_pairs",
+                    if *quiet {
+                        "quiet_draw_pair"
+                    } else {
+                        "draw_half_pairs"
+                    },
                     i,
-                    format!("share exponent repair of v{word} with high half v{high}"),
+                    if *quiet {
+                        format!(
+                            "quiet both halves of v{word} before arithmetic discards NaN payloads"
+                        )
+                    } else {
+                        format!("share exponent repair of v{word} with high half v{high}")
+                    },
                 ));
             }
         }
@@ -37,6 +48,9 @@ impl HalfPairs {
         if ir.disable_optimizations || plan.half_widen != HalfWiden::Carry {
             return pairs;
         }
+        let safe = plan
+            .quiet_pairs
+            .then(|| crate::native_dxil::optimize::ObservedHalves::sites(ir, plan));
         let available = |id| !plan.memory.omitted_value(id) && plan.load_lanes.get(&id) != Some(&0);
         for b in &ir.blocks {
             let mut masks = BTreeMap::new();
@@ -64,7 +78,17 @@ impl HalfPairs {
                                 && matches!(ir.values[word].data, Data::Result)
                                 && available(word)
                             {
-                                pairs.0.insert(first, Site::Low { word, high: id });
+                                let quiet = safe.as_ref().is_some_and(|s| {
+                                    s.contains(Some(first)) && s.contains(Some(id))
+                                });
+                                pairs.0.insert(
+                                    first,
+                                    Site::Low {
+                                        word,
+                                        high: id,
+                                        quiet,
+                                    },
+                                );
                                 pairs.0.insert(id, Site::High);
                                 low = None;
                                 continue;
@@ -93,14 +117,30 @@ impl HalfPairs {
             // Each isolated exponent plus one fits its own 16-bit lane.
             // Remove the low carry before restoring the high exponent.
             s.push_str(include_str!("half_pairs.metal"));
+            if self
+                .0
+                .values()
+                .any(|site| matches!(site, Site::Low { quiet: true, .. }))
+            {
+                s.push_str(include_str!("quiet_pair.metal"));
+            }
         }
     }
 
     pub(super) fn emit(&self, s: &mut String, id: Option<Id>) -> bool {
         let Some(id) = id else { return false };
         match self.0.get(&id) {
-            Some(Site::Low { word, high }) => {
-                writeln!(s, "{{ float2 pair = pf_unpack_pair(v{word}); v{id} = pair.x; v{high} = pair.y; }}").unwrap();
+            Some(Site::Low { word, high, quiet }) => {
+                let helper = if *quiet {
+                    "pf_quiet_pair"
+                } else {
+                    "pf_unpack_pair"
+                };
+                writeln!(
+                    s,
+                    "{{ float2 pair = {helper}(v{word}); v{id} = pair.x; v{high} = pair.y; }}"
+                )
+                .unwrap();
             }
             Some(Site::High) => {}
             None => return false,

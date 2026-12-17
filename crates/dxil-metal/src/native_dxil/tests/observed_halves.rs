@@ -23,7 +23,9 @@ fn draw_half_carry_preserves_escaping_payloads_and_the_stage_contract() {
     let mut trial = run(true);
     let t = &mut trial.translation;
     assert_eq!(t.reflection.stage, ShaderStage::Fragment);
-    assert!(t.msl.contains("as_type<uint>(finite_value) | (carry << 15)"));
+    assert!(t
+        .msl
+        .contains("as_type<uint>(finite_value) | (carry << 15)"));
     assert!(!t.msl.contains("pf_observed_half("));
     assert_eq!(t.optimizations.len(), 2);
     t.optimizations.retain(|o| o.pass != "draw_half_carry");
@@ -238,4 +240,92 @@ fn quiet_bit_excludes_both_infinities_and_all_finite_halves() {
         changes += usize::from(h != result);
     }
     assert_eq!(changes, 1022);
+}
+
+#[test]
+fn quiet_pairs_need_two_unobservable_payloads() {
+    let code = include_bytes!("../fixtures/quiet_pair.dxil");
+    for (draw_half_pairs, veto) in [(true, false), (false, false), (true, true)] {
+        let opts = CompileOptions {
+            compatibility_flags: if veto {
+                crate::compat::DISABLE_NAN_INF_OPTIMIZATION
+            } else {
+                0
+            },
+            ..Default::default()
+        };
+        let req = CompileRequest::new(code, None, &opts);
+        let run = |quiet_draw_pairs| {
+            inspect(
+                &req,
+                Passes {
+                    draw_half_carry: true,
+                    draw_half_pairs,
+                    quiet_draw_pairs,
+                    ..Passes::NONE
+                },
+            )
+            .unwrap()
+        };
+        let mut control = run(false);
+        let mut trial = run(true);
+        if draw_half_pairs && !veto {
+            let t = &mut trial.translation;
+            assert_eq!(t.msl.matches(" = pf_quiet_pair(").count(), 1);
+            assert_eq!(
+                t.optimizations
+                    .iter()
+                    .filter(|o| o.pass == "quiet_draw_pair")
+                    .count(),
+                1
+            );
+            t.msl = t
+                .msl
+                .replace(include_str!("../emit/quiet_pair.metal"), "")
+                .replace("pf_quiet_pair(", "pf_unpack_pair(");
+            t.optimizations.retain(|o| o.pass != "quiet_draw_pair");
+            control
+                .translation
+                .optimizations
+                .retain(|o| o.pass != "draw_half_pairs");
+        }
+        assert_eq!(control, trial);
+    }
+    let mut ir = imported(code);
+    let mut plan = verify::prepare(&mut ir, None).unwrap();
+    plan.half_widen = math::HalfWiden::Carry;
+    plan.quiet_pairs = true;
+    let count = |shader: &Shader| {
+        let mut log = Vec::new();
+        emit::HalfPairs::derive(shader, &plan, &mut log);
+        assert_eq!(log.len(), 1);
+        log.iter().filter(|o| o.pass == "quiet_draw_pair").count()
+    };
+    assert_eq!(count(&ir), 1);
+    let maxima: Vec<_> = ir.blocks[0]
+        .code
+        .iter()
+        .enumerate()
+        .filter_map(|(j, i)| matches!(i.op, Op::Dx { opcode: 35, .. }).then_some(j))
+        .collect();
+    assert_eq!(maxima.len(), 2);
+    for j in maxima {
+        ir.blocks[0].code[j].args.swap(0, 1);
+        assert_eq!(count(&ir), 0);
+        ir.blocks[0].code[j].args.swap(0, 1);
+    }
+    let lane = ir.blocks[0]
+        .code
+        .iter()
+        .find(|i| matches!(i.op, Op::Dx { opcode: 131, .. }))
+        .unwrap()
+        .result
+        .unwrap();
+    let cast = ir.blocks[0]
+        .code
+        .iter_mut()
+        .find(|i| matches!(i.op, Op::Cast(11)))
+        .unwrap();
+    cast.args[0] = lane;
+    assert_eq!(count(&ir), 0);
 }

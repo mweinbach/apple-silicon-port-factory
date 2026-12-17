@@ -121,6 +121,23 @@ def half_pairs():
           z.LShR(flags, 1) != z.LShR(flags & SIGN, 1), z.sat)
 
 
+def quiet_pairs():
+    w = z.BitVec("quiet_word", 32)
+    flags = ((w & 0x7fff7fff) + 0x03ff03ff) & 0x80008000
+    for offset in (0, 16):
+        lane = z.Extract(offset + 15, offset, w)
+        result = z.Extract(offset + 15, offset, w | z.LShR(flags, 6))
+        nan = z.UGT(lane & 0x7fff, 0x7c00)
+        check(f"quiet mask at bit {offset}",
+              result != z.If(nan, lane | 0x200, lane), z.unsat)
+    a, b = z.FPs("quiet_a quiet_b", F32)
+    for i, term in enumerate([a + b, a - b, b - a, a * b]):
+        check(f"NaN propagation {i}",
+              z.And(z.fpIsNaN(a), z.Not(z.fpIsNaN(term))), z.unsat)
+    check("numeric maximum discards payload",
+          z.And(z.fpIsNaN(a), z.fpToIEEEBV(z.If(z.fpGEQ(a, ZERO), a, ZERO)) != 0), z.unsat)
+
+
 def coordinates():
     # The mask and positive scale bound the separately rounded product by
     # 2. Quantify over *all* possible binary32 products in that interval.
@@ -618,6 +635,7 @@ if __name__ == "__main__":
     table_rows()
     half_carry()
     half_pairs()
+    quiet_pairs()
     coordinates()
     product_order()
     unit_ratio()

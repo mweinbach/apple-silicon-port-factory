@@ -310,6 +310,7 @@ fn compile(
     // Contraction can suppress an intermediate overflow; reassociation can
     // introduce one. Respect the request before choosing a rounding schedule.
     if opts.compatibility_flags & crate::compat::DISABLE_NAN_INF_OPTIMIZATION != 0 {
+        passes.quiet_draw_pairs = false;
         passes.ratio_residuals = false;
         passes.unit_ratio = false;
         passes.quantized_divisions = false;
@@ -773,6 +774,7 @@ fn plan_emission(
             }
         }
         if passes.draw_half_pairs && plan.half_widen == math::HalfWiden::Carry {
+            plan.quiet_pairs = passes.quiet_draw_pairs;
             plan.half_pairs = emit::HalfPairs::derive(ir, plan, optimizations);
         }
     }

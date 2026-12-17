@@ -109,6 +109,11 @@ must use a logical shift by 16 in the same block. A bitcast of the low
 result can still read its original payload. The scalar helper handles
 unpaired conversions.
 
+`experimental-quiet-draw-pairs` can skip payload repair when both halves
+feed single-use arithmetic chains ending at `max(x, +0)` in the same
+block. An extra use, a bitcast of either lane, a reversed maximum or
+`DISABLE_NAN_INF_OPTIMIZATION` keeps the payload-preserving pair.
+
 `experimental-observed-halves` allows native half widening only when
 the [use analysis](../../crates/dxil-metal/src/native_dxil/optimize/observed_halves.rs)
 proves the NaN payload unobservable. An escaping bit pattern keeps the

@@ -253,32 +253,54 @@ vertex HalfPoint half_point(uint i [[vertex_id]]) {
 "#;
     let g = Gpu::new();
     let opts = CompileOptions::default();
-    let code = include_bytes!("../../fixtures/draw_half.dxil");
-    let req = CompileRequest::new(code, None, &opts);
-    for (draw_half_carry, draw_half_pairs) in [(false, false), (true, false), (true, true)] {
-        let passes = Passes {
-            draw_half_carry,
-            draw_half_pairs,
-            ..Passes::NONE
+    for quiet in [false, true] {
+        let code: &[u8] = if quiet {
+            include_bytes!("../../fixtures/quiet_pair.dxil")
+        } else {
+            include_bytes!("../../fixtures/draw_half.dxil")
         };
-        let t = translate_with_passes(&req, passes).unwrap();
-        assert_eq!(t.msl.contains(" = pf_unpack_pair("), draw_half_pairs);
-        let [pixels] = draw::pixels(
-            &g,
-            t,
-            (POINTS, "half_point"),
-            (MTLPrimitiveType::Point, 65536),
-            256,
-            MTLPixelFormat::RG32Uint,
-        );
-        assert_eq!(pixels.len(), 65536 * 2);
-        for (i, pair) in pixels.chunks_exact(2).enumerate() {
-            let h = i as u32;
+        let req = CompileRequest::new(code, None, &opts);
+        for (draw_half_carry, draw_half_pairs) in [(false, false), (true, false), (true, true)] {
+            let passes = Passes {
+                draw_half_carry,
+                draw_half_pairs,
+                quiet_draw_pairs: true,
+                ..Passes::NONE
+            };
+            let t = translate_with_passes(&req, passes).unwrap();
             assert_eq!(
-                pair,
-                [widened_bits(h), widened_bits(h ^ 0xffff)],
-                "half {h:#06x}"
+                t.msl.contains(" = pf_unpack_pair("),
+                draw_half_pairs && !quiet
             );
+            assert_eq!(
+                t.msl.contains(" = pf_quiet_pair("),
+                draw_half_pairs && quiet
+            );
+            let [pixels] = draw::pixels(
+                &g,
+                t,
+                (POINTS, "half_point"),
+                (MTLPrimitiveType::Point, 65536),
+                256,
+                MTLPixelFormat::RG32Uint,
+            );
+            assert_eq!(pixels.len(), 65536 * 2);
+            for (i, pair) in pixels.chunks_exact(2).enumerate() {
+                let h = i as u32;
+                assert_eq!(
+                    pair,
+                    [h, h ^ 0xffff].map(|word| {
+                        if quiet {
+                            let x = f32::from_bits(widened_bits(word));
+                            // Half inputs make the product exact in binary32.
+                            ((x * 1.5 + 0.25).max(0.0)).to_bits()
+                        } else {
+                            widened_bits(word)
+                        }
+                    }),
+                    "half {h:#06x}"
+                );
+            }
         }
     }
 }
