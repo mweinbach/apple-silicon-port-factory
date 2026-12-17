@@ -174,6 +174,65 @@ pub struct Translation {
     pub optimizations: Vec<Optimization>,
 }
 
+/// Native DXIL lowering contract.
+///
+/// - [`Profile::Strict`] (default): preserves the existing D3D11.3 software-reference
+///   filtering, rounding, and fault-reporting semantics.
+/// - [`Profile::Compat`]: opt-in MSC-compatible profile using hardware texture
+///   sampling/gather and fast-math where DXIL allows (honoring `!dx.precise`,
+///   `DisableMathRefactoring`, `DisableOptimizations`, and
+///   `DISABLE_NAN_INF_OPTIMIZATION`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Profile {
+    #[default]
+    Strict,
+    Compat,
+}
+
+impl Profile {
+    /// Parse a profile name (`""` or `"strict"` -> [`Self::Strict`],
+    /// `"compat"` -> [`Self::Compat`]).
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "strict" => Ok(Self::Strict),
+            "compat" => Ok(Self::Compat),
+            _ => Err(invalid(format!(
+                "unknown PORT_SHADER_PROFILE {raw:?}, expected strict or compat"
+            ))),
+        }
+    }
+
+    /// Parse `PORT_SHADER_PROFILE` (`"strict"` or unset -> [`Self::Strict`],
+    /// `"compat"` -> [`Self::Compat`]).
+    pub fn from_env() -> Result<Self> {
+        match std::env::var("PORT_SHADER_PROFILE") {
+            Err(std::env::VarError::NotPresent) => Ok(Self::Strict),
+            Ok(raw) => Self::parse(&raw),
+            Err(_) => Err(invalid("PORT_SHADER_PROFILE must be UTF-8")),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Strict => "strict",
+            Self::Compat => "compat",
+        }
+    }
+}
+
+/// Translate a single original shader under an explicit [`Profile`].
+pub fn translate_with_profile(
+    req: &CompileRequest<'_>,
+    profile: Profile,
+    rtz_half_pack: bool,
+) -> Result<Translation> {
+    let passes = match profile {
+        Profile::Strict => Passes::default(),
+        Profile::Compat => Passes::compat(rtz_half_pack),
+    };
+    translate_with_passes(req, passes)
+}
+
 /// Translate a single original shader. An omitted stage or entry is derived
 /// from the container and its entry metadata. No external compiler is loaded.
 /// Before compute dispatch, check the final pipeline width against
@@ -440,6 +499,12 @@ fn compile(
             .standalone_outputs(opts.int_rt_mask)?;
     }
     let (mut plan, mut optimizations) = lower(&mut ir, req, passes, dumps)?;
+    plan.compat = passes.compat;
+    plan.rtz_half_pack = passes.rtz_half_pack;
+    plan.fast_math = passes.compat
+        && !ir.disable_optimizations
+        && !ir.disable_math_refactoring
+        && opts.compatibility_flags & crate::compat::DISABLE_NAN_INF_OPTIMIZATION == 0;
     if stage == ShaderStage::Fragment && opts.native_fragment.is_none() {
         graphics::Interface::finish_standalone(&mut ir)?;
     }
@@ -546,6 +611,20 @@ fn plan_emission(
     passes: Passes,
     optimizations: &mut Vec<Optimization>,
 ) {
+    if passes.compat {
+        if stage == ShaderStage::Compute {
+            compute_guards(ir, plan);
+        } else {
+            if ordinary_draw {
+                indexed::draw::derive(stage, ir, plan);
+            }
+            heap_lod::derive(ir, plan);
+        }
+        if !passes.rtz_half_pack && !ir.disable_optimizations {
+            plan.half_narrow = true;
+        }
+        return;
+    }
     if stage == ShaderStage::Compute {
         compute_guards(ir, plan);
         if passes.half_narrow && !ir.disable_optimizations {

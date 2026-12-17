@@ -203,9 +203,45 @@ inline uint pf_insert(uint width, uint offset, uint bits, uint base) {
 }
 "#;
 
-pub(super) fn expression(op: u32, args: &[String]) -> Result<String> {
+pub(super) fn expression(op: u32, args: &[String], fast: bool) -> Result<String> {
     let x = &args[0];
     let unary = |name: &str| format!("{name}({x})");
+    if fast {
+        match op {
+            7 => return Ok(unary("saturate")),
+            12..=21 => {
+                return Ok(unary(
+                    [
+                        "fast::cos",
+                        "fast::sin",
+                        "fast::tan",
+                        "fast::acos",
+                        "fast::asin",
+                        "fast::atan",
+                        "fast::cosh",
+                        "fast::sinh",
+                        "fast::tanh",
+                        "fast::exp2",
+                    ][(op - 12) as usize],
+                ));
+            }
+            22 => return Ok(unary("fract")),
+            23 => return Ok(unary("fast::log2")),
+            24 => return Ok(unary("fast::sqrt")),
+            25 => return Ok(unary("fast::rsqrt")),
+            35 => return Ok(format!("fmax({x}, {})", args[1])),
+            36 => return Ok(format!("fmin({x}, {})", args[1])),
+            46 => return Ok(format!("fma({x}, {}, {})", args[1], args[2])),
+            54..=56 => {
+                let n = args.len() / 2;
+                let a = args[..n].join(", ");
+                let b = args[n..].join(", ");
+                return Ok(format!("dot(float{n}({a}), float{n}({b}))"));
+            }
+            131 => return Ok(format!("float(as_type<half>(ushort({x})))")),
+            _ => {}
+        }
+    }
     Ok(match op {
         6 => unary("fabs"),
         7 => format!("pf_min(1.0f, pf_max(0.0f, {x}))"),

@@ -433,6 +433,13 @@ pub struct Passes {
     pub reciprocal: bool,
     /// Clamp the fast input and select signed endpoints for a literal +1 numerator.
     pub unit_ratio: bool,
+    /// Opt-in MSC-compatible profile: hardware texture sampling/gather and fast-math
+    /// honoring DXIL `precise` metadata, `DisableMathRefactoring`, and
+    /// `DISABLE_NAN_INF_OPTIMIZATION`. Leaves `strict` defaults unchanged.
+    pub compat: bool,
+    /// Lower non-precise `legacyF32ToF16` directly to `half(x)` (requires
+    /// `-std=metal4.1 -fmetal-rtz-fp-conversion` at MSL compile time).
+    pub rtz_half_pack: bool,
 }
 
 impl Passes {
@@ -637,7 +644,21 @@ impl Passes {
         fuse_dots: false,
         reciprocal: false,
         unit_ratio: false,
+        compat: false,
+        rtz_half_pack: false,
     };
+
+    /// MSC-compatible game profile (hardware sampling/gather + fast-math where allowed).
+    pub const fn compat(rtz_half_pack: bool) -> Self {
+        Self {
+            dead_values: true,
+            narrow_reads: true,
+            terminal_texture_writes: true,
+            compat: true,
+            rtz_half_pack,
+            ..Self::NONE
+        }
+    }
 }
 
 impl Default for Passes {
@@ -843,6 +864,8 @@ impl Default for Passes {
             fuse_dots: cfg!(feature = "experimental-fused-dots"),
             reciprocal: cfg!(feature = "experimental-reciprocal"),
             unit_ratio: cfg!(feature = "experimental-unit-ratio"),
+            compat: false,
+            rtz_half_pack: false,
         }
     }
 }

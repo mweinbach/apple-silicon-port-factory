@@ -8,6 +8,7 @@ use crate::{
 mod atomics;
 mod checked_cbv;
 mod cbv_spans;
+mod compat;
 mod threaded_joins;
 mod compute_root_rows;
 mod convergence;

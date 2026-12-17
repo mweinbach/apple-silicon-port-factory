@@ -141,16 +141,22 @@ fn common_preamble(
     half_widen: super::math::HalfWiden,
     half_narrow: bool,
     predicated_scalars: Option<super::math::Predicated>,
+    fast_math: bool,
 ) -> String {
     let mut s = String::from(HEADER);
     super::math::append_helpers(&mut s, half_widen, half_narrow, predicated_scalars);
     s.push_str(super::memory::atomic::HELPERS);
+    if fast_math {
+        // Keep the strict fallback helpers above compiled under safe math so
+        // per-instruction `!dx.precise` scopes retain exact semantics.
+        s.push_str("#pragma METAL fp math_mode(fast)\n#pragma clang fp contract(fast)\n");
+    }
     s
 }
 
 /// Includes helpers for linked stages whose plans may differ.
 pub(super) fn preamble() -> String {
-    let mut s = common_preamble(super::math::HalfWiden::Integer, false, None);
+    let mut s = common_preamble(super::math::HalfWiden::Integer, false, None, false);
     s.push_str(super::typed_buffer::preamble());
     s.push_str(super::packed_filter::LOD_MSL);
     s.push_str(super::packed_filter::CUBE_MSL);
@@ -167,7 +173,12 @@ fn needs_partial_record(plan: &Plan) -> bool {
 }
 
 pub(super) fn preamble_for(plan: &Plan) -> String {
-    let mut s = common_preamble(plan.half_widen, plan.half_narrow, plan.predicated_scalars);
+    let mut s = common_preamble(
+        plan.half_widen,
+        plan.half_narrow,
+        plan.predicated_scalars,
+        plan.fast_math,
+    );
     plan.half_pairs.declare(&mut s);
     if plan.observed_halves.active() {
         s.push_str(super::math::OBSERVED_HALF);
@@ -201,7 +212,7 @@ pub(super) fn preamble_for(plan: &Plan) -> String {
     {
         s.push_str(super::typed_buffer::preamble());
     }
-    if plan.access.iter().any(|r| r.kind == Kind::Sampler) {
+    if !plan.compat && plan.access.iter().any(|r| r.kind == Kind::Sampler) {
         if plan.sample_guards.shared_ellipse {
             // Both callers have already normalized the derivatives. Pass
             // them by value, keeping the full filter's exponent, extent and
@@ -1096,6 +1107,35 @@ fn compare(s: &mut String, ir: &Shader, i: &Inst, pred: u32) -> Result<()> {
 }
 
 pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) -> Result<()> {
+    let ty = i.result.map(|id| ir.values[id].ty).unwrap_or(Ty::Void);
+    let is_precise = plan.fast_math
+        && (ir.precise.contains(&i.loc)
+            || matches!((&i.op, ty), (Op::Binary { flags: 0, .. }, FLOAT | MIN_FLOAT))
+            || matches!(
+                i.op,
+                Op::Compare {
+                    predicate: 0..=15,
+                    flags: 0
+                }
+            ));
+    if is_precise {
+        let mut inner = String::new();
+        instruction_inner(&mut inner, ir, plan, i, false)?;
+        s.push_str("  {\n#pragma METAL fp math_mode(safe)\n#pragma clang fp contract(off)\n");
+        s.push_str(&inner);
+        s.push_str("  }\n");
+        return Ok(());
+    }
+    instruction_inner(s, ir, plan, i, plan.fast_math)
+}
+
+fn instruction_inner(
+    s: &mut String,
+    ir: &Shader,
+    plan: &Plan,
+    i: &Inst,
+    fast: bool,
+) -> Result<()> {
     let a = &i.args;
     let v = |j: usize| value(ir, a[j]);
     let resource = |j: usize| &plan.access[plan.handles[&a[j]]];
@@ -1149,7 +1189,11 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
             {
                 // Preserve the SSA use if this was the only consumer.
                 format!("((void){}, {result})", value(ir, fraction)?)
-            } else if plan.complement_comparisons && matches!(predicate, 10..=13) {
+            } else if fast && predicate == 6 {
+                format!("({} != {})", v(0)?, v(1)?)
+            } else if fast && predicate == 9 {
+                format!("({} == {})", v(0)?, v(1)?)
+            } else if (fast || plan.complement_comparisons) && matches!(predicate, 10..=13) {
                 // MSL relations are false on a NaN. Invert the opposite
                 // ordered relation for an unordered inequality.
                 let opposite = ["<=", "<", ">=", ">"][(predicate - 10) as usize];
@@ -1199,6 +1243,8 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
             }
             None => return binary(s, ir, i, ty, code),
         },
+        Op::Cast(3) if fast => format!("uint({})", v(0)?),
+        Op::Cast(4) if fast => format!("as_type<uint>(int({}))", v(0)?),
         Op::Cast(3) => match i.result.and_then(|id| plan.coordinate_casts.get(&id)) {
             Some(super::optimize::CoordinateCast::Direct) => format!("uint({})", v(0)?),
             Some(super::optimize::CoordinateCast::ClampLow) => {
@@ -1329,6 +1375,9 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
         Op::Dx { opcode: 131, .. } if plan.observed_halves.contains(i.result) => {
             format!("pf_observed_half({})", v(0)?)
         }
+        Op::Dx { opcode: 130, .. } if fast && plan.rtz_half_pack => {
+            format!("uint(as_type<ushort>(half({})))", v(0)?)
+        }
         Op::Dx { opcode, .. } if super::math::signature(opcode).is_some() => {
             if let Some(&keep) = i.result.and_then(|id| plan.coordinate_clamps.get(&id)) {
                 v(keep)?
@@ -1340,7 +1389,7 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
                 format!("metal::{op}({}, {})", v(0)?, v(1)?)
             } else {
                 let args = (0..a.len()).map(v).collect::<Result<Vec<_>>>()?;
-                super::math::expression(opcode, &args)?
+                super::math::expression(opcode, &args, fast)?
             }
         }
         Op::Dx {

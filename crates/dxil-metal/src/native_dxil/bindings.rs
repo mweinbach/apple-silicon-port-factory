@@ -740,6 +740,9 @@ pub(super) struct Plan {
     pub mip_extents: BTreeMap<super::ir::Id, super::ir::Id>,
     pub capped_mips: std::collections::BTreeSet<super::ir::Id>,
     pub mip_bases: std::collections::BTreeSet<super::ir::Id>,
+    pub compat: bool,
+    pub fast_math: bool,
+    pub rtz_half_pack: bool,
     locations: BTreeMap<u32, ResourceLocation>,
 }
 
@@ -881,6 +884,9 @@ impl Plan {
             mip_extents: Default::default(),
             capped_mips: Default::default(),
             mip_bases: Default::default(),
+            compat: false,
+            fast_math: false,
+            rtz_half_pack: false,
             locations: BTreeMap::new(),
         };
         if let Some(rs) = rs {

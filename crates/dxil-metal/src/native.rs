@@ -51,7 +51,21 @@ fn import_error(unsupported: bool, e: impl std::fmt::Display) -> Error {
 }
 
 /// Translate without falling back or invoking the Apple toolchain.
+/// Honors `PORT_SHADER_PROFILE` (`strict` default, `compat` opt-in).
 pub fn translate_native(req: &CompileRequest<'_>) -> Result<NativeTranslation, Error> {
+    let profile = crate::native_dxil::Profile::from_env()
+        .map_err(|e| import_error(e.is_unsupported(), e))?;
+    let rtz = profile == crate::native_dxil::Profile::Compat
+        && target_for_profile(profile)?.msl.rtz_fp_conversion;
+    translate_native_with_profile(req, profile, rtz)
+}
+
+/// Translate with an explicit native DXIL [`crate::native_dxil::Profile`].
+pub fn translate_native_with_profile(
+    req: &CompileRequest<'_>,
+    profile: crate::native_dxil::Profile,
+    rtz_half_pack: bool,
+) -> Result<NativeTranslation, Error> {
     if req.entry_point == Some("") {
         return Err(Error::InvalidInput("empty entry point name".into()));
     }
@@ -79,8 +93,8 @@ pub fn translate_native(req: &CompileRequest<'_>) -> Result<NativeTranslation, E
             reflection: out.reflection,
         }
     } else if container.part(crate::dxbc::FOURCC_DXIL).is_some() {
-        let out =
-            crate::native_dxil::translate(req).map_err(|e| import_error(e.is_unsupported(), e))?;
+        let out = crate::native_dxil::translate_with_profile(req, profile, rtz_half_pack)
+            .map_err(|e| import_error(e.is_unsupported(), e))?;
         NativeTranslation {
             producer: ShaderProducer::NativeDxil,
             group_refinements: out.group_refinements,
@@ -133,6 +147,17 @@ fn version(s: &str) -> Result<(u16, u16), Error> {
     Ok((major, minor))
 }
 
+/// Offline cross-compilation target adjusted for a native DXIL profile.
+/// Under [`crate::native_dxil::Profile::Compat`] on macOS/iOS 27+, enables
+/// MSL 4.1 `-fmetal-rtz-fp-conversion` for hardware `f32 -> f16` RTZ packing.
+pub fn target_for_profile(profile: crate::native_dxil::Profile) -> Result<MetalTarget, Error> {
+    let mut target = native_target()?;
+    if profile == crate::native_dxil::Profile::Compat && target.min_os.0 >= 27 {
+        target.msl = crate::spirv_metal::MslCompileOptions::metal41(true);
+    }
+    Ok(target)
+}
+
 /// Offline cross-compilation target. Cache-only consumers use the exact namespace
 /// from the package, without running Xcode tools or consulting the build host.
 pub fn native_target() -> Result<MetalTarget, Error> {
@@ -159,11 +184,19 @@ pub fn compiler_fingerprint(policy: CompilerPolicy) -> Result<String, Error> {
     Ok(DirectCompiler::open(policy)?.fingerprint)
 }
 
-fn build_key(policy: CompilerPolicy, build: &str, tools: u128) -> KeyHasher {
+fn build_key(
+    policy: CompilerPolicy,
+    build: &str,
+    tools: u128,
+    profile: crate::native_dxil::Profile,
+) -> KeyHasher {
     let mut key = KeyHasher::new("port-factory/direct-compiler/v2");
     key.bytes(build.as_bytes())
         .bytes(policy.as_str().as_bytes())
         .u128(tools);
+    if profile != crate::native_dxil::Profile::Strict {
+        key.bytes(b"profile=").bytes(profile.as_str().as_bytes());
+    }
     key
 }
 
@@ -174,7 +207,15 @@ pub fn native_namespace(tools: &MetalToolchain) -> String {
 }
 
 pub(crate) fn recorded_native_namespace(build: &str, tools: u128) -> String {
-    let key = build_key(CompilerPolicy::Native, build, tools);
+    recorded_native_namespace_for(build, tools, crate::native_dxil::Profile::Strict)
+}
+
+pub(crate) fn recorded_native_namespace_for(
+    build: &str,
+    tools: u128,
+    profile: crate::native_dxil::Profile,
+) -> String {
+    let key = build_key(CompilerPolicy::Native, build, tools, profile);
     format!("pf2-native-{:032x}", key.finish())
 }
 
@@ -244,6 +285,7 @@ pub(crate) fn mixed_default(
 /// the returned identity as an opaque exact namespace.
 pub(crate) struct DirectCompiler {
     policy: CompilerPolicy,
+    profile: crate::native_dxil::Profile,
     fingerprint: String,
     pub(crate) selection: Option<Selection>,
     native: Option<(MetalTarget, MetalToolchain)>,
@@ -259,34 +301,47 @@ impl DirectCompiler {
         if policy == CompilerPolicy::Msc {
             return Ok(Self {
                 policy,
+                profile: crate::native_dxil::Profile::Strict,
                 selection: Selection::load(policy, "")?,
                 fingerprint: crate::ffi::api()?.fingerprint.clone(),
                 native: None,
             });
         }
-        let target = if policy == CompilerPolicy::PreferNative {
+        let profile = crate::native_dxil::Profile::from_env()
+            .map_err(|e| import_error(e.is_unsupported(), e))?;
+        let mut target = if policy == CompilerPolicy::PreferNative {
             mixed_target()?
         } else {
             native_target()?
         };
-        Self::with_tools(policy, MetalToolchain::discover(target)?)
+        if profile == crate::native_dxil::Profile::Compat && target.min_os.0 >= 27 {
+            target.msl = crate::spirv_metal::MslCompileOptions::metal41(true);
+        }
+        Self::with_tools_profile(policy, profile, MetalToolchain::discover(target)?)
     }
 
     pub(crate) fn for_native_tools(tools: &MetalToolchain) -> Result<Self, Error> {
         if crate::cache::source_compilation_disabled() {
             return Err(Error::Load("native export requires an enabled build host".into()));
         }
-        Self::with_tools(CompilerPolicy::Native, tools.clone())
+        let profile = crate::native_dxil::Profile::from_env()
+            .map_err(|e| import_error(e.is_unsupported(), e))?;
+        Self::with_tools_profile(CompilerPolicy::Native, profile, tools.clone())
     }
 
-    fn with_tools(policy: CompilerPolicy, tools: MetalToolchain) -> Result<Self, Error> {
+    fn with_tools_profile(
+        policy: CompilerPolicy,
+        profile: crate::native_dxil::Profile,
+        tools: MetalToolchain,
+    ) -> Result<Self, Error> {
         let target = tools.target().ok_or_else(|| {
             Error::InvalidInput("native compilation requires a deployment target".into())
         })?;
         let fingerprint = if policy == CompilerPolicy::Native {
-            native_namespace(&tools)
+            let key = build_key(policy, env!("PORT_SHADER_BUILD"), tools.fingerprint(), profile);
+            format!("pf2-native-{:032x}", key.finish())
         } else {
-            let mut key = build_key(policy, env!("PORT_SHADER_BUILD"), tools.fingerprint());
+            let mut key = build_key(policy, env!("PORT_SHADER_BUILD"), tools.fingerprint(), profile);
             key.bytes(crate::ffi::api()?.fingerprint.as_bytes());
             if let Some(file) = crate::dxilconv::library_path() {
                 if let Some(uuid) = crate::ffi::macho_uuid(file) {
@@ -306,6 +361,7 @@ impl DirectCompiler {
             .unwrap_or(fingerprint);
         Ok(Self {
             policy,
+            profile,
             fingerprint,
             selection,
             native: Some((target, tools)),
@@ -340,7 +396,10 @@ impl DirectCompiler {
         route: Route,
         libraries: Option<&crate::cache::MslReuse>,
     ) -> Result<CompiledShader, Error> {
-        self.compile_with(req, route, libraries, || translate_for_dispatch(req))
+        let rtz = self.target().is_some_and(|t| t.msl.rtz_fp_conversion);
+        self.compile_with(req, route, libraries, || {
+            translate_native_with_profile(req, self.profile, rtz)
+        })
     }
 
     pub(crate) fn compile_with(

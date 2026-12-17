@@ -82,10 +82,44 @@ pub(in crate::native_dxil) fn plan_gather_snap(
     }
 }
 
+fn static_offset(ir: &Shader, i: &Inst) -> Option<(i32, i32)> {
+    let a = &i.args;
+    if ir.undef(a[6]) && ir.undef(a[7]) {
+        return Some((0, 0));
+    }
+    if matches!(ir.value(a[6]).ok()?.data, Data::Result)
+        || matches!(ir.value(a[7]).ok()?.data, Data::Result)
+    {
+        return None;
+    }
+    let ox = ir.uint(a[6]).ok()? as i32;
+    let oy = ir.uint(a[7]).ok()? as i32;
+    ((-8..=7).contains(&ox) && (-8..=7).contains(&oy)).then_some((ox, oy))
+}
+
+fn needs_helper(ir: &Shader, plan: &Plan) -> bool {
+    if !plan.compat {
+        return plan.gather_snap || planar(ir, plan).is_some();
+    }
+    ir.blocks.iter().flat_map(|b| &b.code).any(|i| {
+        matches!(i.op, Op::Dx { opcode: 73, .. })
+            && i.args
+                .first()
+                .and_then(|id| plan.handles.get(id))
+                .is_some_and(|&n| {
+                    matches!(
+                        plan.access[n].kind,
+                        Kind::Texture2d { .. } | Kind::Texture2dArray { .. }
+                    )
+                })
+            && static_offset(ir, i).is_none()
+    })
+}
+
 /// Keep one local helper in each body that uses it. Linked shaders can
 /// have distinct resource plans and share their global MSL preamble.
 pub(in crate::native_dxil) fn declarations(s: &mut String, ir: &Shader, plan: &Plan) {
-    if plan.gather_snap || planar(ir, plan).is_some() {
+    if needs_helper(ir, plan) {
         s.push_str(include_str!("gather.metal"));
         s.push_str(if plan.gather_snap {
             include_str!("gather_snap.metal")
@@ -125,6 +159,17 @@ pub(super) fn emit(
     let smp = sampler(plan, &plan.access[plan.handles[&a[1]]])?;
     let args = if dim.cube {
         dim.sample_coords(ir, &a[2..6])?
+    } else if plan.compat {
+        if let Some((ox, oy)) = static_offset(ir, i) {
+            let mut coords = dim.sample_coords(ir, &a[2..6])?;
+            write!(coords, ", int2({ox}, {oy})").unwrap();
+            coords
+        } else {
+            let mut coords = coord(ir, i)?;
+            dim.append_layer(&mut coords, ir, &a[2..6])?;
+            coords.push_str(", int2(0)");
+            coords
+        }
     } else {
         let mut coords = coord(ir, i)?;
         dim.append_layer(&mut coords, ir, &a[2..6])?;

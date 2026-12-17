@@ -192,6 +192,10 @@ pub(super) struct Shader {
     pub mesh: Option<super::mesh::Interface>,
     /// DXIL's DisableOptimizations flag also gates optional middle-end passes.
     pub disable_optimizations: bool,
+    /// DXIL's DisableMathRefactoring / EnableStrictness flag (bit 1).
+    pub disable_math_refactoring: bool,
+    /// Original instruction locations tagged with `!dx.precise` metadata.
+    pub precise: std::collections::BTreeSet<Location>,
     /// False unless the importer has proved compute refactoring is allowed.
     pub can_refactor_float: bool,
     /// Permission for bounded quotients and closed reductions, not general fast math.

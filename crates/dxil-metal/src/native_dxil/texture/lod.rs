@@ -760,6 +760,19 @@ pub(super) fn emit(
     op: Operation,
     minimum: Option<String>,
 ) -> Result<()> {
+    if plan.compat {
+        return lower_compat(
+            output,
+            ir,
+            i,
+            plan,
+            Sample {
+                reference,
+                op,
+                minimum,
+            },
+        );
+    }
     let prefix = if plan.prepared_gradients {
         "pf_ready"
     } else {
@@ -964,6 +977,99 @@ pub(in crate::native_dxil) fn array_fallbacks(
         )?;
         s.push_str("  return pf_out;\n}\n");
     }
+    Ok(())
+}
+
+fn lower_compat(
+    s: &mut String,
+    ir: &Shader,
+    i: &Inst,
+    plan: &Plan,
+    sample: Sample,
+) -> Result<()> {
+    let Sample {
+        reference,
+        op,
+        minimum,
+    } = sample;
+    let a = &i.args;
+    let r = &plan.access[plan.handles[&a[0]]];
+    let dim = shape(r.kind)?;
+    let spatial = dim.sample_spatial(ir, &a[2..6])?;
+    let mut extra = String::new();
+    dim.append_layer(&mut extra, ir, &a[2..6])?;
+    let compare = reference.is_some();
+    let method = if let Some(reference) = reference {
+        write!(extra, ", {reference}").unwrap();
+        "sample_compare"
+    } else {
+        "sample"
+    };
+    let suffix = if dim.cube {
+        String::new()
+    } else {
+        let offsets = dim.offsets(ir, &a[6..9])?;
+        if offsets.iter().all(|&x| x == 0) {
+            String::new()
+        } else {
+            format!(", {}", dim.sample_offset(&offsets))
+        }
+    };
+    let field = if r.comparison { ".x" } else { "" };
+    let id = i.result.unwrap();
+    let need_bias = match &op {
+        Operation::Level(l) => l.contains("pf_bias"),
+        Operation::Implicit { .. } => true,
+        Operation::Gradient { .. } => false,
+    };
+    if need_bias {
+        writeln!(s, "      float pf_bias = as_type<float>(uint(smp.meta));").unwrap();
+    }
+    let option = match op {
+        Operation::Level(l) => {
+            if compare {
+                writeln!(s, "      float pf_lod = {l};").unwrap();
+                "level(pf_lod)".to_owned()
+            } else {
+                writeln!(
+                    s,
+                    "      float pf_lod = {l};
+      uint pf_min_bits = uint(t.meta);
+      if (pf_min_bits != 0u) pf_lod = fmax(pf_lod, as_type<float>(pf_min_bits));"
+                )
+                .unwrap();
+                "level(pf_lod)".to_owned()
+            }
+        }
+        Operation::Gradient { dx, dy } => {
+            let grad = format!("{}({dx}, {dy})", dim.metal_gradient());
+            let clamp = match minimum {
+                Some(m) => format!("fmax({m}, as_type<float>(uint(t.meta)))"),
+                None => "as_type<float>(uint(t.meta))".to_owned(),
+            };
+            format!("{grad}, min_lod_clamp({clamp})")
+        }
+        Operation::Implicit { bias } => {
+            let b = match bias {
+                Some(b) => format!("pf_bias + {b}"),
+                None => "pf_bias".to_owned(),
+            };
+            if compare {
+                format!("bias({b})")
+            } else {
+                let clamp = match minimum {
+                    Some(m) => format!("fmax({m}, as_type<float>(uint(t.meta)))"),
+                    None => "as_type<float>(uint(t.meta))".to_owned(),
+                };
+                format!("bias({b}), min_lod_clamp({clamp})")
+            }
+        }
+    };
+    writeln!(
+        s,
+        "      v{id}{field} = t.tex.{method}(smp.state, {spatial}{extra}, {option}{suffix});"
+    )
+    .unwrap();
     Ok(())
 }
 

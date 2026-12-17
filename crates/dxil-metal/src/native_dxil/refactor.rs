@@ -30,6 +30,70 @@ pub(super) fn allowed(module: &stream::Block, md: &Metadata<'_>, flags: u64, ir:
     independent_tags(module, body, &a.records, md, ir).is_some()
 }
 
+/// Collect original instruction locations tagged with `!dx.precise` metadata.
+/// Uses the same record numbering as `decode::Import::body` (skipping debug
+/// location records 33 and 35, counting terminators).
+pub(super) fn precise_locations(module: &stream::Block) -> BTreeSet<Location> {
+    let mut out = BTreeSet::new();
+    let Some(precise_kind) = module
+        .children(METADATA_BLOCK)
+        .flat_map(|b| &b.records)
+        .filter(|r| r.code == 6)
+        .find_map(|r| {
+            let (&id, name) = r.data.split_first()?;
+            name.iter()
+                .copied()
+                .eq(b"dx.precise".iter().copied().map(u64::from))
+                .then_some(id)
+        })
+    else {
+        return out;
+    };
+    let Ok(body) = module.one(FUNCTION_BLOCK) else {
+        return out;
+    };
+    let mut ordinals = BTreeSet::new();
+    for block in body.children(ATTACHMENTS) {
+        for r in &block.records {
+            if r.code != 11 || r.data.len() < 3 || r.data.len() % 2 == 0 {
+                continue;
+            }
+            if r.data[1..]
+                .chunks_exact(2)
+                .any(|pair| pair[0] == precise_kind)
+            {
+                ordinals.insert(r.data[0]);
+            }
+        }
+    }
+    if ordinals.is_empty() {
+        return out;
+    }
+    let mut block_idx = 0usize;
+    let mut inst_idx = 0usize;
+    let mut ord = 0u64;
+    for r in body.records.iter().skip(1) {
+        if matches!(r.code, 33 | 35) {
+            continue;
+        }
+        let is_term = matches!(r.code, 10..=12 | 15);
+        if !is_term && ordinals.contains(&ord) {
+            out.insert(Location {
+                block: block_idx,
+                instruction: inst_idx,
+            });
+        }
+        ord += 1;
+        if is_term {
+            block_idx += 1;
+            inst_idx = 0;
+        } else {
+            inst_idx += 1;
+        }
+    }
+    out
+}
+
 // DXC BitcodeWriter::WriteMetadataAttachment numbers instructions from
 // zero, including terminators. Attachment payloads have zero-based node
 // IDs, unlike the one-based references inside a node. Recognize branch

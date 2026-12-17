@@ -671,6 +671,8 @@ pub(super) fn import_inner(
     let flags = md.entry(&mut reader.ir, profile, function)?;
     metadata::check_container(c, &reader.ir)?;
     let mut ir = reader.read_void(module, function)?;
+    ir.disable_math_refactoring = flags & 2 != 0;
+    ir.precise = super::refactor::precise_locations(module);
     ir.can_refactor_float = profile.kind == dxbc::ProgramKind::Compute
         && super::refactor::allowed(module, &md, flags, &ir);
     ir.can_quantize = check_bins
