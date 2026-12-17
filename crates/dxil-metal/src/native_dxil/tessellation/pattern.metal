@@ -14,15 +14,15 @@ struct PFPrimitive { uint2 v[3]; };
 // Represent the first half of a transition by one bit per possible cut.
 // The level k inserts alternate positions between cuts from earlier levels.
 // This is the D3D ruler order. Bit zero belongs only to the outside edge.
-inline uint pf_cuts(uint n) {
-    uint mask = 0;
-    for (uint j = 1; j < n / 2; ++j) {
-        uint k = 31u - clz(j);
-        uint odd = ((j ^ (1u << k)) << 1) + 1;
-        mask |= 1u << (odd << (4u - k));
-    }
-    return mask;
-}
+constant constexpr uint pfCutMask[33] = {
+    0x00000000u, 0x00000000u, 0x00010000u, 0x00010100u, 0x01010100u, 0x01010110u,
+    0x01011110u, 0x01111110u, 0x11111110u, 0x11111114u, 0x11111154u, 0x11111554u,
+    0x11115554u, 0x11155554u, 0x11555554u, 0x15555554u, 0x55555554u, 0x55555556u,
+    0x5555555eu, 0x5555557eu, 0x555555feu, 0x555557feu, 0x55555ffeu, 0x55557ffeu,
+    0x5555fffeu, 0x5557fffeu, 0x555ffffeu, 0x557ffffeu, 0x55fffffeu, 0x57fffffeu,
+    0x5ffffffeu, 0x7ffffffeu, 0xfffffffeu
+};
+inline uint pf_cuts(uint n) { return pfCutMask[n >> 1]; }
 
 inline PFEdge pf_edge(uint fixed, uint mode) {
     uint parity = mode == 3 ? 1u : mode == 4 ? 0u : (fixed >> 16) & 1u;
@@ -140,6 +140,14 @@ inline PFStep pf_transition(PFEdge outer, PFEdge inner, uint k) {
         bool out = k - h == (b & 1);
         return {a / 2, b / 2 + (out ? (b & 1) : 0u), uint(out), uint(out)};
     }
+    // Equal counts imply identical cut masks. Only the outer side has
+    // cut zero. Each subsequent cut takes one inner then one outer step.
+    // Leave the odd centre above and the mirror rule below unchanged.
+    if (a == inner.n) {
+        uint out = 1u - (k & 1u);
+        uint o = (k + 1u) >> 1, i = k >> 1;
+        return {reverse ? a - o - out : o, reverse ? b - i - (1 - out) : i, out, 0};
+    }
     uint x = outer.cuts | uint(a >= 2), y = inner.cuts;
     uint o = 0, i = 0;
     for (uint shift = 16; shift != 0; shift >>= 1) {
@@ -220,22 +228,43 @@ inline uint2 pf_point(P p, uint k) {
     return uint2(0); // unreachable for k < count
 }
 
+// The first strip can have arbitrary edge counts. Its four sides
+// have independent lengths even when the two inside axes are equal.
 template<typename P>
 inline PFPrimitive pf_triangles(P p, uint k) {
-    uint last = min(p->edge[4].n, p->edge[5].n) / 2;
-    for (uint r = 0; r < last; ++r) {
-        for (uint s = 0; s <= p->domain; ++s) {
-            uint n = pf_span(p, r + 1, s);
-            uint count = pf_span(p, r, s) + n;
-            if (k < count) {
-                PFStep step = r ? pf_regular(n, k)
-                    : pf_transition(p->edge[s], p->edge[p->domain == 2 ? 4 : 5 - (s & 1)], k);
-                return pf_strip(p, r, s, step);
-            }
-            k -= count;
-        }
+    bool quad = p->domain == 3;
+    uint a = p->edge[4].n, b = p->edge[5].n;
+    uint last = min(a, b) >> 1;
+    uint len0 = p->edge[0].n + b - 2;
+    uint len1 = p->edge[1].n + a - 2;
+    uint len2 = p->edge[2].n + b - 2;
+    uint ends = len0 + len1 + len2;
+    uint boundary = ends + (quad ? p->edge[3].n + a - 2 : 0u);
+    if (k < boundary) {
+        uint side = uint(k >= len0) + uint(k >= len0 + len1) + uint(k >= ends);
+        uint first = side < 2 ? (side ? len0 : 0u) : (side == 2 ? len0 + len1 : ends);
+        uint edge = quad ? 5 - (side & 1u) : 4u;
+        return pf_strip(p, 0, side, pf_transition(p->edge[side], p->edge[edge], k - first));
     }
-    return pf_centre(p, last, k);
+    k -= boundary;
+    // For r >= 1, quad strip r has 4*(a+b-4*r-2) triangles,
+    // triangle strip r has 6*(a-2*r-1). The sums for strips 1..m
+    // are strictly increasing until the centre at last <= 32.
+    uint m = 0, start = 0;
+    for (uint step = 16; step; step >>= 1) {
+        uint j = min(m + step, last - 1);
+        uint next = quad ? 4*j*(a+b-2*j-4) : 6*j*(a-j-2);
+        if (k >= next) { m = j; start = next; }
+    }
+    k -= start;
+    uint r = m + 1;
+    if (r == last) return pf_centre(p, r, k);
+    uint first = 2*(b-2*r-1), second = 2*(a-2*r-1);
+    uint side = k >= first + second ? 2u : 0u;
+    if (side != 0) k -= first + second;
+    if (k >= first) { ++side; k -= first; }
+    uint n = pf_span(p, r+1, side);
+    return pf_strip(p, r, side, pf_regular(n, k));
 }
 
 template<typename P>

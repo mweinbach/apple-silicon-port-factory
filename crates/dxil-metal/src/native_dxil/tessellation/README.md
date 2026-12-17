@@ -128,6 +128,19 @@ primitives without building a device index buffer. Integer coordinates stay in
 triangle coordinate receives the remainder. Winding changes preserve the
 leading vertex. The two isoline factors control density and detail separately.
 
+For triangles and quads, the first strip uses each outside edge's own
+subdivision count. With equal counts the two cut masks agree, so the steps
+alternate except at the midpoint. For an edge with `n` segments, mask
+`n / 2` contains the first `max(0, n / 2 - 1)` cuts in ruler order:
+16, then 8 and 24, then 4, 12, 20 and 28, down to the odd positions.
+The outside edge adds bit zero separately.
+
+Each later strip loses two segments per side. Summing the triangle counts
+through strip `m` gives `4m(a + b - 2m - 4)` for a quad with interior counts
+`a` and `b`, or `6m(a - m - 2)` for a triangle with interior count `a`.
+Five comparisons locate the last complete strip among at most 31. A
+remaining ordinal beyond the strips uses the original centre rule.
+
 The [Direct3D 11.3 functional specification](https://microsoft.github.io/DirectX-Specs/d3d/archive/D3D11_3_FunctionalSpec.htm)
 describes factor processing in sections 10.13 and 11.7. In particular power
 of two preprocessing belongs in the source shader. The fixed-function step
@@ -204,6 +217,11 @@ cargo test -p d3d12-metal --test gpu_tessellation --target aarch64-apple-darwin 
 PORT_SHADER_BACKEND=cache-only cargo test -p d3d12-metal --test gpu_tessellation \
   --target aarch64-apple-darwin -- --include-ignored --test-threads=1
 ```
+
+In ordinary mode, the archive test reopens all five pipelines from disk
+without compiling. With Metal shader validation, it checks five in-memory
+hits in the same cache and five misses after reopening. Instrumented pipelines
+must never reach the disk archive.
 
 Repeat with fresh directories and `PORT_SHADER_COMPILER=prefer-native` on a
 machine with the reference compiler. The packed input test deliberately needs

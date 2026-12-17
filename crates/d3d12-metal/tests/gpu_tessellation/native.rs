@@ -373,13 +373,39 @@ fn exact_prewarm_and_archive_reopen() {
         .expect("mixed replay reused another layout's stages");
         assert!(error.contains("miss for key"), "{error}");
     }
+    let instrumented = dxil_metal::pso_cache::shader_validation_requested(&device);
+    if instrumented {
+        // Validation pipelines must stay in this cache's memory. Replaying
+        // the same recipes here should reuse every pipeline without a build.
+        assert!(cache.dir().is_none() && report.archive_written.is_none());
+        let warm = prewarm_into_cache(&cache, &dirs, 1).unwrap();
+        assert_eq!(
+            (warm.pso_memory_hits, warm.pso_new_compiles, warm.pso_failed),
+            (count, 0, 0),
+            "{warm:?}"
+        );
+    }
     drop(cache);
     let hits = verify_cache_hits_in_dir(&archive, &dirs, 1).unwrap();
-    assert!(hits.passed(), "{hits:?}");
-    assert_eq!(
-        (hits.pso_hits, hits.archive_hits, hits.compiles),
-        (count, count as u64, 0)
-    );
+    assert_eq!(hits.pso_total, count);
+    assert_eq!(hits.compiles, 0, "{hits:?}");
+    if instrumented {
+        // A fresh cache cannot recover instrumented PSOs from disk.
+        assert!(!archive.exists());
+        assert_eq!(
+            (
+                hits.archives_loaded,
+                hits.indexed_keys,
+                hits.pso_hits,
+                hits.pso_misses
+            ),
+            (0, 0, 0, count),
+            "{hits:?}"
+        );
+    } else {
+        assert!(hits.passed(), "{hits:?}");
+        assert_eq!((hits.pso_hits, hits.archive_hits), (count, count as u64));
+    }
     std::fs::remove_dir_all(tmp).unwrap();
 }
 
