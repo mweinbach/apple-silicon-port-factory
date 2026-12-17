@@ -1,3 +1,8 @@
+#if defined(PF_CUBE_CACHE)
+
+template<class Fetch>
+inline float4 pf_cube_cached(uint face, float2 uv, int side, bool linear, Fetch fetch) {
+#else
 
 // D3D11.3 §§7.18.12–13, 7.18.16.2–3. On Apple9 a hardware linear
 // sample of a narrow float format can round a half-weight sum to half precision.
@@ -32,6 +37,7 @@ template<class Sum = PFPlaneSum, class Fetch>
 template<class Fetch>
 #endif
 inline float4 pf_cube_spatial(uint face, float2 uv, int side, bool linear, Fetch fetch) {
+#endif
     // Snap to 8 fractional texel bits before choosing the four neighbors.
     float2 p = fma(uv, float2(0.5f * side), float2(0.5f * (side - 1)));
     // §3.2.4.1 converts a NaN scaled coordinate to fixed zero. This
@@ -63,12 +69,18 @@ inline float4 pf_cube_spatial(uint face, float2 uv, int side, bool linear, Fetch
     // denominator 3 * 65536 each real tap gets 3*w + w_missing.
     uint scale = corner ? 3u : 1u;
     uint extra = corner ? diagonal_weight : 0u;
+#if defined(PF_CUBE_CACHE)
+    // An absent neighbor contributes no vote and causes no texture access.
+    float4 tap0 = fetch(uint2(home), face);
+    float4 tap1 = tap0, tap2 = tap0, tap3 = tap0;
+#else
 #if defined(PF_RGB_WORDS)
     Sum sum = {};
 #else
     PFPlaneSum sum = {};
 #endif
     pf_packed_add(sum, fetch(uint2(home), face), scale * near.x * near.y + extra);
+#endif
 
     // Crossing an edge rotates the diagonal. Never read a zero-weight
     // neighbor, which might contain an infinity or NaN.
@@ -76,19 +88,46 @@ inline float4 pf_cube_spatial(uint face, float2 uv, int side, bool linear, Fetch
     if (f.x != 0u) {
         int3 b(home + int2(1, 0), face);
         if (x) b = pf_cube_edge(pf_cube_edges[face][left ? 0 : 1], home.y, last, diagonal);
+#if defined(PF_CUBE_CACHE)
+        tap1 = fetch(uint2(b.xy), uint(b.z));
+#else
         pf_packed_add(sum, fetch(uint2(b.xy), uint(b.z)), scale * f.x * near.y + extra);
+#endif
     }
     if (f.y != 0u) {
         int3 c(home + int2(0, 1), face);
         if (y) c = pf_cube_edge(pf_cube_edges[face][top ? 2 : 3], home.x, last, diagonal);
+#if defined(PF_CUBE_CACHE)
+        tap2 = fetch(uint2(c.xy), uint(c.z));
+#else
         pf_packed_add(sum, fetch(uint2(c.xy), uint(c.z)), scale * near.x * f.y + extra);
+#endif
     }
+#if defined(PF_CUBE_CACHE)
+    if (!corner && diagonal_weight != 0u) {
+        tap3 = fetch(uint2(diagonal.xy), uint(diagonal.z));
+    }
+    // Bit comparison preserves mixed zero signs. Exceptional values still
+    // use the accumulator's infinity flags and canonical NaN handling.
+    uint4 bits = as_type<uint4>(tap0);
+    uint4 diff = (bits ^ as_type<uint4>(tap1)) | (bits ^ as_type<uint4>(tap2)) | (bits ^ as_type<uint4>(tap3));
+    if (all(diff == 0u) && all(isfinite(tap0))) return tap0;
+    PFPlaneSum sum = {};
+    pf_packed_add(sum, tap0, scale * near.x * near.y + extra);
+    if (f.x != 0u) pf_packed_add(sum, tap1, scale * f.x * near.y + extra);
+    if (f.y != 0u) pf_packed_add(sum, tap2, scale * near.x * f.y + extra);
+    if (corner) return pf_packed_thirds(sum);
+    if (diagonal_weight != 0u) pf_packed_add(sum, tap3, diagonal_weight);
+#else
     if (corner) return pf_packed_thirds(sum);
     if (diagonal_weight != 0u) {
         pf_packed_add(sum, fetch(uint2(diagonal.xy), uint(diagonal.z)), diagonal_weight);
     }
+#endif
     return pf_packed_result(sum);
 }
+#if defined(PF_CUBE_CACHE)
+#else
 
 struct PFCube { uint face; float2 uv; };
 inline PFCube pf_cube_project(float3 ray) {
@@ -104,3 +143,4 @@ inline PFCube pf_cube_project(float3 ray) {
     float v = axis == 1u ? (negative ? -ray.z : ray.z) : -ray.y;
     return {face, float2(u, v) / abs(major)};
 }
+#endif

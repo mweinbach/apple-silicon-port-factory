@@ -491,6 +491,26 @@ def uniform_cube():
           z.And(z.fpEQ(word(SIGN), ZERO), z.fpToIEEEBV(ZERO) != SIGN), z.sat)
 
 
+def cached_cube():
+    # The home tap always participates. The two edge taps are live only
+    # along non-collapsed axes. At corners the diagonal weight is split
+    # between the three real texels, so no fourth read is needed.
+    x, y, a = z.Ints("cached_x cached_y cached_units")
+    bounds = z.And(x >= 0, x < 256, y >= 0, y < 256, z.Abs(a) <= 65504 << 24)
+    for corner in [False, True]:
+        scale = 3 if corner else 1
+        extra = x*y if corner else 0
+        w = [scale*(256-x)*(256-y) + extra,
+             scale*x*(256-y) + extra, scale*(256-x)*y + extra,
+             z.IntVal(0) if corner else x*y]
+        reads = [True, x != 0, y != 0, z.And(not corner, x*y != 0)]
+        total = scale*65536
+        check(f"cached cube live taps or weight, corner={corner}",
+              z.And(bounds, z.Or(*[(v > 0) != read for v, read in zip(w, reads)],
+                                  sum(w) != total, z.Abs(a*total) >= 1 << 63,
+                                  sum(v*a for v in w) != total*a)), z.unsat)
+
+
 def half_narrow():
     # The finite path truncates toward zero and clamps overflow. Z3 leaves
     # NaN payloads unspecified, so compare those as integer words instead.
@@ -591,6 +611,7 @@ if __name__ == "__main__":
     terminal_tiles()
     ratio_residuals()
     uniform_cube()
+    cached_cube()
     half_narrow()
     bounded_quotients()
     masked_extrema()

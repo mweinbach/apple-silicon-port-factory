@@ -315,6 +315,8 @@ pub struct Passes {
     pub rgb_fold: bool,
     /// Bypass the wide sum for four bit-identical finite RGBA16Float taps.
     pub uniform_cube: bool,
+    /// Reuse positive-weight taps for the equality test and the exact sum.
+    pub cached_cube: bool,
     /// Transport exact packed cube taps through the point sampler.
     pub cube_centers: bool,
     /// Use a bounded binary32 plane or a single-word corner numerator.
@@ -572,6 +574,7 @@ impl Passes {
         rgb_split: false,
         rgb_fold: false,
         uniform_cube: false,
+        cached_cube: false,
         cube_centers: false,
         cube_weights: false,
         cube_terms: false,
@@ -775,6 +778,7 @@ impl Default for Passes {
             rgb_split: cfg!(feature = "experimental-rgb-split"),
             rgb_fold: cfg!(feature = "experimental-rgb-fold"),
             uniform_cube: cfg!(feature = "experimental-uniform-cube"),
+            cached_cube: cfg!(feature = "experimental-cached-cube"),
             cube_centers: cfg!(feature = "experimental-cube-centers"),
             cube_weights: cfg!(feature = "experimental-cube-weights"),
             cube_terms: cfg!(feature = "experimental-cube-terms"),
@@ -1371,10 +1375,15 @@ pub(super) fn rgb_words(
                 )
             {
                 plan.uniform_cube = true;
+                plan.cached_cube = passes.cached_cube;
                 changes.push(Optimization::inst(
-                    "uniform_cube",
+                    if passes.cached_cube { "cached_cube" } else { "uniform_cube" },
                     i,
-                    "return a common finite half texel for four live taps on one cube face",
+                    if passes.cached_cube {
+                        "reuse live cube taps for finite equality and exact filtering"
+                    } else {
+                        "return a common finite half texel for four live taps on one cube face"
+                    },
                 ));
             }
             if passes.cube_centers

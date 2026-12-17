@@ -5,6 +5,67 @@ mod terms;
 mod units;
 
 #[test]
+fn cached_cube_requires_live_half_metadata_and_a_fixed_cube() {
+    assert_eq!(
+        Passes::default().cached_cube,
+        cfg!(feature = "experimental-cached-cube")
+    );
+    let opts = CompileOptions::default();
+    let rs = image_root(1);
+    let req = CompileRequest::new(CUBES, Some(&rs), &opts);
+    for (uniform_cube, rgb_words, level_calls, cube_centers) in [
+        (false, true, false, false),
+        (true, false, false, false),
+        (true, true, true, false),
+        (true, true, false, true),
+        (true, true, false, false),
+    ] {
+        let run = |cached_cube| {
+            translate_with_passes(
+                &req,
+                Passes {
+                    uniform_cube,
+                    cached_cube,
+                    rgb_words,
+                    level_calls,
+                    cube_centers,
+                    ..Passes::NONE
+                },
+            )
+            .unwrap()
+        };
+        let mut before = run(false);
+        let mut after = run(true);
+        if !uniform_cube || !rgb_words || level_calls || cube_centers {
+            assert_eq!(before, after);
+            continue;
+        }
+        assert_eq!(after.msl.matches("return pf_cube_cached(").count(), 1);
+        assert!(!after.msl.contains("pf_uniform_cube("));
+        assert!(after
+            .msl
+            .contains("linear && (pf_image & 255u) == 10u && uint(t.meta) == 0u"));
+        assert!(after
+            .msl
+            .contains("smp.meta == 0xa17c000000000000ul && smp.spatial == 1ul"));
+        for name in [
+            "return pf_cube_spatial(",
+            "pf_packed_filter(",
+            "is_null_texture(",
+        ] {
+            assert_eq!(
+                before.msl.matches(name).count(),
+                after.msl.matches(name).count()
+            );
+        }
+        before.optimizations.retain(|o| o.pass != "uniform_cube");
+        after.optimizations.retain(|o| o.pass != "cached_cube");
+        after.msl.clone_from(&before.msl);
+        assert_eq!(before, after);
+    }
+}
+
+#[test]
 fn uniform_cube_only_specializes_inline_non_array_levels() {
     assert!(!Passes::NONE.uniform_cube);
     assert_eq!(

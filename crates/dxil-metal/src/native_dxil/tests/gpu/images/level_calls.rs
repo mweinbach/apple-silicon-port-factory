@@ -150,11 +150,18 @@ fn dispatch_uniform_cube() {
         desc.setHeight(4);
         desc.setMipmapLevelCount(2);
     }
-    for uniform_cube in [false, true] {
+    for (uniform_cube, cached_cube, plane_words) in [
+        (false, false, false),
+        (true, false, false),
+        (true, true, false),
+        (true, true, true),
+    ] {
         let tr = translate_with_passes(
             &req,
             Passes {
                 uniform_cube,
+                cached_cube,
+                plane_words,
                 rgb_words: true,
                 rgb_split: true,
                 ..Passes::NONE
@@ -163,7 +170,11 @@ fn dispatch_uniform_cube() {
         .unwrap();
         assert_eq!(
             tr.msl.matches("pf_uniform_cube(pf_cube,").count(),
-            if uniform_cube { 3 } else { 0 }
+            if uniform_cube && !cached_cube { 3 } else { 0 }
+        );
+        assert_eq!(
+            tr.msl.matches("return pf_cube_cached(").count(),
+            if cached_cube { 3 } else { 0 }
         );
         let cubes = [0, 1].map(|j| {
             let t = g.device.newTextureWithDescriptor(&desc).unwrap();
