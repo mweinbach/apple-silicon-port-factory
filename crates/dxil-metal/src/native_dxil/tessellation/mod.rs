@@ -35,6 +35,49 @@ const _: () = assert!(PRIMITIVES_PER_GROUP * GROUPS_PER_OBJECT >= MAX_PRIMITIVES
 const CONTROL_ROWS: u32 = 960;
 pub const PAYLOAD_BYTES: u32 = CONTROL_ROWS * 16 + 512 + 160 + 16;
 
+// A compact group handles at most 96 vertices. Restrict it to four
+// output fields per vertex and direct rasterization. GS uses the full ABI.
+const COMPACT_OBJECT: &str = "pf_tess_object_c8x32_v1";
+const COMPACT_DOMAIN: &str = "pf_tess_domain_c8x32_v1";
+const COMPACT_ROWS: u32 = 8;
+const COMPACT_FIELDS: usize = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Layout {
+    Full,
+    Compact,
+}
+
+impl Layout {
+    fn rows(self) -> u32 {
+        match self {
+            Self::Full => CONTROL_ROWS,
+            Self::Compact => COMPACT_ROWS,
+        }
+    }
+    fn width(self) -> u32 {
+        match self {
+            Self::Full => PRIMITIVES_PER_GROUP,
+            Self::Compact => 32,
+        }
+    }
+    fn bytes(self) -> u32 {
+        PAYLOAD_BYTES - (CONTROL_ROWS - self.rows()) * 16
+    }
+    fn object(self) -> &'static str {
+        match self {
+            Self::Full => OBJECT_ENTRY,
+            Self::Compact => COMPACT_OBJECT,
+        }
+    }
+    fn domain(self) -> &'static str {
+        match self {
+            Self::Full => DOMAIN_ENTRY,
+            Self::Compact => COMPACT_DOMAIN,
+        }
+    }
+}
+
 /// Historical reference cache requests. The renderer supplies the pixel
 /// options, which depend on render state, separately.
 pub fn reference_options(stage: ShaderStage) -> crate::CompileOptions {
@@ -137,6 +180,11 @@ pub(super) fn translate(
 ) -> Result<Translation> {
     let hull = profile.kind == dxbc::ProgramKind::Hull;
     let opts = req.options;
+    let layout = match (hull, name) {
+        (true, COMPACT_OBJECT) | (false, COMPACT_DOMAIN) => Layout::Compact,
+        (true, OBJECT_ENTRY) | (false, DOMAIN_ENTRY) => Layout::Full,
+        _ => return Err(unsupported("unknown tessellation linkage")),
+    };
     if opts.stage_in_mode != StageInMode::MetalVertexFetch
         || opts
             .input_topology
@@ -145,7 +193,6 @@ pub(super) fn translate(
         || opts.depth_feedback == Tristate::ForceEnabled
         || opts.sample_mask.is_some()
         || opts.int_rt_mask != 0
-        || name != if hull { OBJECT_ENTRY } else { DOMAIN_ENTRY }
     {
         return Err(unsupported(format!("linked tessellation options {opts:?}")));
     }
@@ -231,11 +278,11 @@ pub(super) fn translate(
                 resources.push(loc);
             }
         }
-        let (msl, info) = t.object(&ir, &plan, &pc, &pc_plan)?;
+        let (msl, info) = t.object(&ir, &plan, &pc, &pc_plan, layout)?;
         (ShaderStage::Hull, msl, info)
     } else {
         access.clone_from(&plan.access);
-        let (msl, info) = t.mesh(&ir, &plan)?;
+        let (msl, info) = t.mesh(&ir, &plan, layout)?;
         (ShaderStage::Domain, msl, info)
     };
     Ok(Translation {

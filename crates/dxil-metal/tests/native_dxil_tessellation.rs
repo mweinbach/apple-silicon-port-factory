@@ -366,6 +366,17 @@ fn original_stage_libraries() {
         tools.compile(&t.msl).unwrap();
     }
     tools.compile(&routed_pixel().msl).unwrap();
+    let root = RootSignature::new_deferred(RootSignatureDesc::from_blob(VS).unwrap());
+    for (h, d) in [(QUAD_HS, QUAD_DS), (HS, DS)] {
+        let (hs, ds) = tess::check_link(VS, h, d, None, None)
+            .unwrap()
+            .native_pair_options();
+        for (bytes, options) in [(h, hs), (d, ds)] {
+            let t =
+                native_dxil::translate(&CompileRequest::new(bytes, Some(&root), &options)).unwrap();
+            tools.compile(&t.msl).unwrap();
+        }
+    }
     for bytes in [HEAP_VS, HEAP_HS, HEAP_DS, HEAP_GS] {
         tools
             .compile(&translate_with_root(bytes, HEAP_HS).unwrap().msl)
@@ -504,4 +515,44 @@ fn captured_tessellation() {
         eprintln!("{n} {reason}");
     }
     assert_eq!(invalid, 0, "investigate rejected original inputs");
+}
+
+#[test]
+fn compact_link_keys_both_stages_and_checks_the_producer_stride() {
+    let full = |stage| tess::stage_options(stage).metal_function_name;
+    let link = tess::check_link(VS, QUAD_HS, QUAD_DS, None, None).unwrap();
+    let (hs, ds) = link.native_pair_options();
+    assert_ne!(hs.metal_function_name, full(ShaderStage::Hull));
+    assert_ne!(ds.metal_function_name, full(ShaderStage::Domain));
+    let root = RootSignature::new_deferred(RootSignatureDesc::from_blob(VS).unwrap());
+    let emit = |bytes, opts| native_dxil::translate(&CompileRequest::new(bytes, Some(&root), opts));
+    let a = emit(QUAD_HS, &hs).unwrap();
+    let b = emit(QUAD_DS, &ds).unwrap();
+    assert!(matches!(
+        a.reflection.info,
+        StageInfo::Hull {
+            payload_size_per_patch: 816,
+            ..
+        }
+    ));
+    assert!(matches!(
+        b.reflection.info,
+        StageInfo::Domain {
+            max_input_prims_per_mesh_threadgroup: 32,
+            ..
+        }
+    ));
+    assert!(emit(QUAD_HS, &ds).is_err() && emit(QUAD_DS, &hs).is_err());
+    assert!(emit(LINE_HS, &hs).is_err() && emit(LINE_DS, &ds).is_err());
+    let wide = RootSignature::new_deferred(RootSignatureDesc::from_blob(CMP_HS).unwrap());
+    assert!(native_dxil::translate(&CompileRequest::new(CMP_HS, Some(&wide), &hs)).is_err());
+    for group in [
+        tess::check_link(VS, HS, DS, Some(GS), None).unwrap(),
+        tess::check_link(CMP_VS, CMP_HS, CMP_DS, None, None).unwrap(),
+        tess::check_link(VS, LINE_HS, LINE_DS, None, None).unwrap(),
+    ] {
+        let (h, d) = group.native_pair_options();
+        assert_eq!(h.metal_function_name, full(ShaderStage::Hull));
+        assert_eq!(d.metal_function_name, full(ShaderStage::Domain));
+    }
 }

@@ -14,6 +14,7 @@ pub struct Link {
     stride: u32,
     patch_bytes: u32,
     geometry: bool,
+    raster_fields: usize,
     attributes: Vec<String>,
 }
 
@@ -220,6 +221,7 @@ pub fn check_link(
         topology,
         stride: size(&points)?,
         patch_bytes: size(&patch)?,
+        raster_fields: raster.len(),
         geometry: gs.is_some(),
         attributes: signature(&vs, Kind::Input)?
             .iter()
@@ -230,6 +232,28 @@ pub fn check_link(
 }
 
 impl Link {
+    fn fits_compact(&self) -> bool {
+        !self.geometry
+            && matches!(self.topology, 3 | 4)
+            && self
+                .stride
+                .checked_mul(self.outputs)
+                .is_some_and(|n| n <= COMPACT_ROWS * 16)
+            && self.raster_fields <= COMPACT_FIELDS
+    }
+
+    /// The producer stride includes unused rows. Select both names at once
+    /// so cache lookup cannot reuse a DS compiled for another payload size.
+    pub fn native_pair_options(&self) -> (crate::CompileOptions, crate::CompileOptions) {
+        let mut hs = stage_options(ShaderStage::Hull);
+        let mut ds = stage_options(ShaderStage::Domain);
+        if self.fits_compact() {
+            hs.metal_function_name = Some(COMPACT_OBJECT.into());
+            ds.metal_function_name = Some(COMPACT_DOMAIN.into());
+        }
+        (hs, ds)
+    }
+
     /// Verify cached artifacts before the renderer trusts loop bounds, payload
     /// sizes, thread counts or the names used by Metal static linking.
     pub fn validate(
@@ -259,8 +283,16 @@ impl Link {
             Ok(())
         };
         check(vs, ShaderStage::Vertex, VERTEX_ENTRY)?;
-        check(hs, ShaderStage::Hull, OBJECT_ENTRY)?;
-        check(ds, ShaderStage::Domain, DOMAIN_ENTRY)?;
+        let layout = if hs.function_name == COMPACT_OBJECT {
+            if !self.fits_compact() {
+                return Err(invalid("incompatible compact tessellation link"));
+            }
+            Layout::Compact
+        } else {
+            Layout::Full
+        };
+        check(hs, ShaderStage::Hull, layout.object())?;
+        check(ds, ShaderStage::Domain, layout.domain())?;
         if gs.is_some() != self.geometry {
             return Err(invalid("missing or unexpected linked geometry stage"));
         }
@@ -291,22 +323,22 @@ impl Link {
             input_control_point_count, output_control_point_count, tessellator_domain, tessellator_output_primitive,
             tessellator_partitioning:1..=4, tessellation_type_half:false, max_tessellation_factor,
             max_patches_per_object_threadgroup:1, max_object_threads_per_patch, static_payload_size:0,
-            payload_size_per_patch:PAYLOAD_BYTES,output_control_point_size,patch_constants_size,..
+            payload_size_per_patch,output_control_point_size,patch_constants_size,..
         } if input_control_point_count==self.inputs && output_control_point_count==self.outputs
             && tessellator_domain==self.domain && tessellator_output_primitive==self.topology
             && max_object_threads_per_patch==self.inputs.max(self.outputs)
             && (1.0..=64.0).contains(&max_tessellation_factor) && output_control_point_size==self.stride
-            && patch_constants_size==self.patch_bytes && self.stride*self.outputs<=CONTROL_ROWS*16)
+            && patch_constants_size==self.patch_bytes && self.stride*self.outputs<=layout.rows()*16 && payload_size_per_patch==layout.bytes())
         {
             return Err(invalid(
                 "linked hull reflection disagrees with tessellation ABI",
             ));
         }
         if !matches!(ds.reflection.info, StageInfo::Domain {
-            input_control_point_count, tessellator_domain, max_input_prims_per_mesh_threadgroup:PRIMITIVES_PER_GROUP,
+            input_control_point_count, tessellator_domain, max_input_prims_per_mesh_threadgroup,
             input_control_point_size,patch_constants_size,tessellation_type_half:false,
         } if input_control_point_count==self.outputs && tessellator_domain==self.domain
-            && input_control_point_size<=self.stride && patch_constants_size<=self.patch_bytes)
+            && max_input_prims_per_mesh_threadgroup==layout.width() && input_control_point_size<=self.stride && patch_constants_size<=self.patch_bytes)
         {
             return Err(invalid(
                 "linked domain reflection disagrees with tessellation ABI",

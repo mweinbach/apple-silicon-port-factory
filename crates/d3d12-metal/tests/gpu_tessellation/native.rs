@@ -1004,3 +1004,70 @@ fn patch_id_across_mesh_groups_and_geometry_instances() {
         }
     }
 }
+
+#[cfg(feature = "experimental-compact-tessellation")]
+#[test]
+#[ignore = "requires native or prefer-native and a physical Metal 4 device"]
+fn compact_quad_rejects_stale_stage_pairs() {
+    use dxil_metal::{native_dxil::tessellation as tess, ShaderStage, StageInfo};
+    native();
+    let (vs, hs, ds, ps) = (
+        signed(VS_QUAD),
+        signed(HS_QUAD),
+        signed(DS_QUAD),
+        signed(PS_COLOR),
+    );
+    let d = graphics_desc(&vs, Some(&ps), vec![DXGI_FORMAT_R8G8B8A8_UNORM], 0);
+    let rs = root_signature();
+    let blend = d3d12_metal::state::blend_state(&d.blend);
+    let reference = TessellationRequests::new(&d, &hs, &ds, None, &rs, &blend, false);
+    let requests = TessellationRequests::new(&d, &hs, &ds, None, &rs, &blend, true);
+    let key = reference.variants(&requests).mixed_key(9, "test").unwrap();
+    for stage in [ShaderStage::Hull, ShaderStage::Domain] {
+        let mut mixed = reference.variants(&requests);
+        let (h, d) = mixed.tessellation.as_mut().unwrap();
+        let options = tess::stage_options(stage);
+        if stage == ShaderStage::Hull {
+            h.native_options = &options;
+        } else {
+            d.native_options = &options;
+        }
+        assert_ne!(mixed.mixed_key(9, "test").unwrap(), key);
+    }
+    let contract = preflight_native_tessellation(&d, &hs, &ds, None).unwrap();
+    let p = GraphicsPipeline::new_with_tessellation(rs.clone(), &d, &hs, &ds, None, "compact quad")
+        .unwrap();
+    let t = p.tess_emu.as_ref().unwrap();
+    let validate = |h: &dxil_metal::CompiledShader, d: &dxil_metal::CompiledShader| {
+        contract.validate(&p.vs, h, d, None, p.ps.as_deref())
+    };
+    validate(&t.hs, &t.ds).unwrap();
+    let mut h = (*t.hs).clone();
+    let mut d = (*t.ds).clone();
+    let StageInfo::Hull {
+        payload_size_per_patch,
+        ..
+    } = &mut h.reflection.info
+    else {
+        unreachable!()
+    };
+    assert_eq!(*payload_size_per_patch, 816);
+    *payload_size_per_patch = tess::PAYLOAD_BYTES;
+    assert!(validate(&h, &t.ds).is_err());
+    let StageInfo::Domain {
+        max_input_prims_per_mesh_threadgroup: n,
+        ..
+    } = &mut d.reflection.info
+    else {
+        unreachable!()
+    };
+    assert_eq!(*n, 32);
+    *n = 8;
+    assert!(validate(&t.hs, &d).is_err());
+    h.function_name = tess::OBJECT_ENTRY.into();
+    h.reflection.function_name = h.function_name.clone();
+    d.function_name = tess::DOMAIN_ENTRY.into();
+    d.reflection.function_name = d.function_name.clone();
+    assert!(validate(&h, &t.ds).is_err());
+    assert!(validate(&t.hs, &d).is_err());
+}

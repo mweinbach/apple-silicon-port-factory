@@ -66,7 +66,7 @@ pub(in crate::native_dxil) fn adapter(
     t.reflection.function_name = name.into();
     if stage == ShaderStage::Geometry {
         let routed = geometry::routed(&t.reflection.info);
-        payload(&mut t.msl);
+        payload(&mut t.msl, Layout::Full, None);
         t.msl.push_str(
             &include_str!("geometry.metal")
                 .replace("PF_HEAPS", &arrays::linked_parameters())
@@ -101,21 +101,30 @@ extern "C" [[visible]] PFRegisters {VERTEX_ENTRY}(constant uint* root,
     Ok(t)
 }
 
-fn payload(s: &mut String) {
+fn payload(s: &mut String, layout: Layout, domain: Option<u32>) {
+    let rows = layout.rows();
+    let bytes = layout.bytes();
+    let width = layout.width();
     s.push_str(geometry::REGISTER_MSL);
+    if let Some(d) = domain {
+        writeln!(s, "#define PF_TESS_DOMAIN {d}u").unwrap();
+    }
     s.push_str(include_str!("pattern.metal"));
+    if domain.is_some() {
+        s.push_str("\n#undef PF_TESS_DOMAIN\n");
+    }
     writeln!(
         s,
         r#"
-[[maybe_unused]] constant constexpr uint pfPerGroup = {PRIMITIVES_PER_GROUP}u;
+[[maybe_unused]] constant constexpr uint pfPerGroup = {width}u;
 [[maybe_unused]] constant constexpr uint pfGroupsPerObject = {GROUPS_PER_OBJECT}u;
 struct PFTessPayload {{
-    uint4 point[{CONTROL_ROWS}];
+    uint4 point[{rows}];
     PFRegisters constants;
     PFPattern pattern;
     uint patchID, stride, first, instances;
 }};
-static_assert(sizeof(PFTessPayload) == {PAYLOAD_BYTES}, "tessellation payload ABI");
+static_assert(sizeof(PFTessPayload) == {bytes}, "tessellation payload ABI");
 "#
     )
     .unwrap();
@@ -135,12 +144,18 @@ impl Interface {
         plan: &Plan,
         pc: &Shader,
         pc_plan: &Plan,
+        layout: Layout,
     ) -> Result<(String, StageInfo)> {
         let Phase::Hull(h) = self.phase else {
             return Err(invalid("expected hull function"));
         };
         let mut s = emit::preamble();
-        payload(&mut s);
+        if signature::rows(&self.output) * h.outputs > layout.rows()
+            || (layout == Layout::Compact && !matches!(h.topology, 3 | 4))
+        {
+            return Err(invalid("hull output exceeds linked tessellation layout"));
+        }
+        payload(&mut s, layout, None);
         s.push_str(geometry::VERTEX_FETCH_MSL);
         s.push_str(include_str!("draw.metal"));
         let stride = signature::rows(&self.output);
@@ -183,7 +198,7 @@ impl Interface {
             &include_str!("object.metal")
                 .replace("PF_HEAPS", &arrays::linked_parameters())
                 .replace("PF_VERTEX_ENTRY", VERTEX_ENTRY)
-                .replace("PF_OBJECT_ENTRY", OBJECT_ENTRY),
+                .replace("PF_OBJECT_ENTRY", layout.object()),
         );
         Ok((
             s,
@@ -193,7 +208,7 @@ impl Interface {
                 patch_constants_size: patch_rows * 16,
                 patch_constant_function: pc.entry.clone(),
                 static_payload_size: 0,
-                payload_size_per_patch: PAYLOAD_BYTES,
+                payload_size_per_patch: layout.bytes(),
                 input_control_point_count: self.inputs,
                 output_control_point_count: h.outputs,
                 output_control_point_size: stride * 16,
@@ -206,9 +221,21 @@ impl Interface {
         ))
     }
 
-    pub(super) fn mesh(&self, ir: &Shader, plan: &Plan) -> Result<(String, StageInfo)> {
+    pub(super) fn mesh(
+        &self,
+        ir: &Shader,
+        plan: &Plan,
+        layout: Layout,
+    ) -> Result<(String, StageInfo)> {
         let mut s = emit::preamble();
-        payload(&mut s);
+        if layout == Layout::Compact
+            && (self.domain == 1
+                || self.output.len() > COMPACT_FIELDS
+                || signature::rows(&self.input) * self.inputs > layout.rows())
+        {
+            return Err(invalid("domain exceeds compact tessellation layout"));
+        }
+        payload(&mut s, layout, Some(self.domain));
         s.push_str(r#"
 inline PFRegisters pf_domain(constant uint* root, constant ulong* pf_resources, constant ulong* pf_samplers, object_data const PFTessPayload& payload, uint2 uv) {
     [[maybe_unused]] uint patchID = payload.patchID;
@@ -219,7 +246,7 @@ inline PFRegisters pf_domain(constant uint* root, constant ulong* pf_resources, 
 extern "C" [[visible]] PFRegisters PF_DOMAIN(constant uint* root, constant ulong* pf_resources, constant ulong* pf_samplers, object_data const PFTessPayload& payload, uint2 uv) {
     return pf_domain(root, pf_resources, pf_samplers, payload, uv);
 }
-"#.replace("PF_DOMAIN", DOMAIN_ENTRY));
+"#.replace("PF_DOMAIN", layout.domain()));
         // A preceding domain function may omit position when GS supplies
         // it. Only create raster entries when the output can be rasterized.
         if self.output.iter().any(|f| f.kind == 3) {
@@ -234,7 +261,7 @@ extern "C" [[visible]] PFRegisters PF_DOMAIN(constant uint* root, constant ulong
             s,
             StageInfo::Domain {
                 tessellator_domain: self.domain,
-                max_input_prims_per_mesh_threadgroup: PRIMITIVES_PER_GROUP,
+                max_input_prims_per_mesh_threadgroup: layout.width(),
                 input_control_point_count: self.inputs,
                 input_control_point_size: signature::rows(&self.input) * 16,
                 patch_constants_size: signature::rows(&self.patch) * 16,

@@ -91,17 +91,28 @@ inline PFPattern pf_pattern(uint domain, uint mode, uint topology, float limit,
     return p;
 }
 
+// Direct raster entries know the domain from the DS. A separately
+// compiled geometry adapter must instead use the validated HS payload.
+template<typename P>
+inline uint pf_pattern_domain(P p) {
+#ifdef PF_TESS_DOMAIN
+    return PF_TESS_DOMAIN;
+#else
+    return p->domain;
+#endif
+}
+
 // Traverse each ring clockwise in domain space. Endpoints use the next
 // side's first point, important for rounding at the triangle's corners.
 template<typename P>
 inline uint pf_span(P p, uint ring, uint side) {
     return ring == 0 ? p->edge[side].n
-        : p->edge[p->domain == 2 ? 4 : 5 - (side & 1)].n - 2 * ring;
+        : p->edge[pf_pattern_domain(p) == 2 ? 4 : 5 - (side & 1)].n - 2 * ring;
 }
 
 template<typename P>
 inline uint2 pf_side(P p, uint r, uint s, uint i) {
-    if (p->domain == 3) {
+    if (pf_pattern_domain(p) == 3) {
         PFEdge x = p->edge[4], y = p->edge[5];
         if (r == 0) {
             uint t = pf_at(p->edge[s], i);
@@ -194,7 +205,7 @@ inline PFPrimitive pf_strip(P p, uint r, uint s, PFStep step) {
 
 template<typename P>
 inline PFPrimitive pf_centre(P p, uint r, uint k) {
-    if (p->domain == 2)
+    if (pf_pattern_domain(p) == 2)
         return {{pf_side(p, r, 0, 0), pf_side(p, r, 1, 0), pf_side(p, r, 2, 0)}};
     // An odd short axis leaves a one-cell-wide central rectangle.
     bool wide = p->edge[4].n > p->edge[5].n;
@@ -214,12 +225,12 @@ template<typename P>
 inline uint2 pf_point(P p, uint k) {
     uint last = min(p->edge[4].n, p->edge[5].n) / 2;
     for (uint r = 0; r <= last; ++r) {
-        if (r && p->domain == 2 && pf_span(p, r, 0) == 0) return uint2(21845);
-        if (r && p->domain == 3) {
+        if (r && pf_pattern_domain(p) == 2 && pf_span(p, r, 0) == 0) return uint2(21845);
+        if (r && pf_pattern_domain(p) == 3) {
             if (pf_span(p, r, 0) == 0) return pf_side(p, r, 1, k);
             if (pf_span(p, r, 1) == 0) return pf_side(p, r, 0, k);
         }
-        for (uint s = 0; s <= p->domain; ++s) {
+        for (uint s = 0; s <= pf_pattern_domain(p); ++s) {
             uint n = pf_span(p, r, s);
             if (k < n) return pf_side(p, r, s, k);
             k -= n;
@@ -232,7 +243,7 @@ inline uint2 pf_point(P p, uint k) {
 // have independent lengths even when the two inside axes are equal.
 template<typename P>
 inline PFPrimitive pf_triangles(P p, uint k) {
-    bool quad = p->domain == 3;
+    bool quad = pf_pattern_domain(p) == 3;
     uint a = p->edge[4].n, b = p->edge[5].n;
     uint last = min(a, b) >> 1;
     uint len0 = p->edge[0].n + b - 2;
@@ -268,23 +279,23 @@ inline PFPrimitive pf_triangles(P p, uint k) {
 }
 
 template<typename P>
-inline PFPrimitive pf_primitive(P p, uint k) {
-    if (p->domain == 1) {
-        uint width = p->edge[1].n + uint(p->topology == 1);
+inline PFPrimitive pf_primitive(P p, uint k, bool points) {
+    if (pf_pattern_domain(p) == 1) {
+        uint width = p->edge[1].n + uint(points);
         uint v = pf_at(p->edge[0], k / width), i = k % width;
         uint2 a(pf_at(p->edge[1], i), v);
-        if (p->topology == 1) return {{a}};
+        if (points) return {{a}};
         return {{a, uint2(pf_at(p->edge[1], i + 1), v)}};
     }
     PFPrimitive result;
-    if (p->minimum && p->domain == 3) {
+    if (p->minimum && pf_pattern_domain(p) == 3) {
         uint2 a(0), b(65536, 0), c(65536), d(0, 65536);
-        if (p->topology == 1) {
+        if (points) {
             uint2 corners[4] = {a, b, c, d};
             return {{corners[k]}};
         }
         result = k ? PFPrimitive{{b, c, d}} : PFPrimitive{{a, b, d}};
-    } else if (p->topology == 1) {
+    } else if (points) {
         return {{pf_point(p, k)}};
     } else {
         result = p->minimum ? pf_centre(p, 0, 0) : pf_triangles(p, k);
@@ -295,4 +306,9 @@ inline PFPrimitive pf_primitive(P p, uint k) {
         result.v[2] = b;
     }
     return result;
+}
+
+template<typename P>
+inline PFPrimitive pf_primitive(P p, uint k) {
+    return pf_primitive(p, k, p->topology == 1);
 }

@@ -24,7 +24,7 @@ the original factors and arbitrary supported patch data alongside them.
   the lanes run one HS invocation per output point. A second barrier makes the
   results available to the single patch invocation. It writes the constants
   and the tessellation pattern into the payload and schedules the mesh grid.
-* Without geometry, each mesh group evaluates at most eight primitives. The
+* Without geometry, the default group handles up to eight primitives. The
   hull topology chooses the domain library's point, line or triangle entry.
   A pixel input of `SV_PrimitiveID` gets the original patch ID through the mesh
   primitive's `[[primitive_id]]`. Ordinary varyings use the shared semantic
@@ -97,7 +97,7 @@ linking a group does not prove that its descriptors or draw arguments are valid.
   source, incompatible packed producer, mismatched patch size or incompatible
   GS primitive is an error. Native draws decline per-command indirect VB or IB
   changes when the renderer cannot validate those views.
-* Control point counts can differ and range from 1 to 32. The object payload
+* Control point counts can differ and range from 1 to 32. The default object payload
   reserves 960 rows for HS output points and 32 rows for patch constants.
   The output register span times the output point count must fit. The original
   packed signatures must link without silently shifting registers or lanes.
@@ -117,6 +117,21 @@ linking a group does not prove that its descriptors or draw arguments are valid.
   helpers keep their existing signatures. A verified index from an immutable
   root word narrows the candidates for that command. Indirect patches to that
   word still require validation of the whole reachable interval.
+
+### Compact native patches
+
+The `d3d12-metal` feature `experimental-compact-tessellation` lets a mesh
+group process up to 32 triangles. It applies only to direct triangle output
+with at most four domain output fields and no geometry shader. The entire
+hull output must fit in eight 16-byte rows. Count gaps and unused registers
+in the producer stride, even when the domain shader reads fewer rows.
+
+`Link::native_pair_options` selects both stage names together. They give
+the 816-byte payload its own shader and pipeline cache keys. Before dispatch,
+the linker checks both names, the reflected payload size and the group width.
+Larger patches and other topologies use the full layout. To test both paths,
+repeat the two `gpu_tessellation` commands below with fresh cache directories
+and `--features experimental-compact-tessellation` before `--`.
 
 ## Fixed-function patterns
 

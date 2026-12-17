@@ -120,6 +120,15 @@ impl<'a> TessellationRequests<'a> {
         } else {
             tess::reference_options
         };
+        let (hs_opts, ds_opts) =
+            if cfg!(feature = "experimental-compact-tessellation") && native && gs.is_none() {
+                tess::check_link(d.vs, hs, ds, None, d.ps)
+                    .ok()
+                    .map(|l| l.native_pair_options())
+            } else {
+                None
+            }
+            .unwrap_or_else(|| (opts(ShaderStage::Hull), opts(ShaderStage::Domain)));
         Self {
             rs,
             vs: d.vs,
@@ -128,8 +137,8 @@ impl<'a> TessellationRequests<'a> {
             gs,
             ps: d.ps,
             vs_opts: opts(ShaderStage::Vertex),
-            hs_opts: opts(ShaderStage::Hull),
-            ds_opts: opts(ShaderStage::Domain),
+            hs_opts,
+            ds_opts,
             gs_opts: opts(ShaderStage::Geometry),
             ps_opts: prepare::emulated_pixel_options(d, blend, native),
         }
@@ -352,7 +361,15 @@ impl Prepared {
                 let function = Retained::into_super(function_descriptor(&ds, name));
                 desc.setMeshFunctionDescriptor(Some(&function));
             }
-            desc.setPayloadMemoryLength(tess::PAYLOAD_BYTES as usize);
+            // Link::validate checked the two stage names and both reflected sizes.
+            let StageInfo::Hull {
+                payload_size_per_patch,
+                ..
+            } = e.hs.reflection.info
+            else {
+                return Err("missing linked HS payload size".into());
+            };
+            desc.setPayloadMemoryLength(payload_size_per_patch as usize);
         } else {
             self.configure_reference(desc)?;
             desc.setPayloadMemoryLength(16384);
