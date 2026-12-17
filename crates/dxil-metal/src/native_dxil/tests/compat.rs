@@ -15,7 +15,13 @@ fn profile_parses_strict_default_and_compat_and_rejects_unknown() {
     assert_eq!(Profile::parse(" STRICT ").unwrap(), Profile::Strict);
     assert_eq!(Profile::parse("compat").unwrap(), Profile::Compat);
     assert_eq!(Profile::parse("Compat").unwrap(), Profile::Compat);
+    assert_eq!(Profile::parse("debug-faults").unwrap(), Profile::DebugFaults);
+    assert_eq!(Profile::parse("debug_faults").unwrap(), Profile::DebugFaults);
     assert!(Profile::parse("fast").is_err());
+    assert!(!Profile::Strict.is_compat());
+    assert!(Profile::Compat.is_compat());
+    assert!(Profile::DebugFaults.is_compat());
+    assert_eq!(Profile::DebugFaults.as_str(), "debug-faults");
     assert!(!Passes::NONE.compat);
     assert!(!Passes::default().compat);
     assert!(!Passes::default().rtz_half_pack);
@@ -211,11 +217,16 @@ fn compat_uses_hardware_sampling_and_direct_gather() {
 fn native_cache_target_and_namespace_separate_compat_from_strict() {
     let strict_t = crate::native::target_for_profile(Profile::Strict).unwrap();
     let compat_t = crate::native::target_for_profile(Profile::Compat).unwrap();
+    let debug_t = crate::native::target_for_profile(Profile::DebugFaults).unwrap();
     assert!(!strict_t.msl.rtz_fp_conversion);
     assert_eq!(compat_t.msl.rtz_fp_conversion, strict_t.min_os.0 >= 27);
+    assert_eq!(debug_t.msl.rtz_fp_conversion, compat_t.msl.rtz_fp_conversion);
     let k_strict = crate::native::recorded_native_namespace("b", 42);
     let k_compat = crate::native::recorded_native_namespace_for("b", 42, Profile::Compat);
+    let k_debug = crate::native::recorded_native_namespace_for("b", 42, Profile::DebugFaults);
     assert_ne!(k_strict, k_compat);
+    assert_ne!(k_strict, k_debug);
+    assert_ne!(k_compat, k_debug);
     assert_eq!(
         k_strict,
         crate::native::recorded_native_namespace_for("b", 42, Profile::Strict)
@@ -270,17 +281,23 @@ fn spec_flags_constant_gates_checks_and_preserves_root_unwrapping() {
     r.function_constants[0].name = "other".into();
     assert!(!allows_native_function_constants(&r));
 
-    // A shader with only a UAV buffer emits no `pf_spec_flags` constant.
+    // A singleton UAV buffer shader declares `pf_spec_flags` in compat for `PF_SPEC_UAV_NON_NULL`
+    // (and stays free of function constants in strict mode).
     let rs_uav = root(vec![storage::uav(0)]);
+    let uav_strict = translate(&CompileRequest::new(FLOAT_THRESHOLDS, Some(&rs_uav), &opts)).unwrap();
+    assert!(!uav_strict.reflection.needs_function_constants);
+    assert!(!uav_strict.msl.contains(PF_SPEC_FLAGS_FC_NAME));
     let uav_only = translate_with_profile(
         &CompileRequest::new(FLOAT_THRESHOLDS, Some(&rs_uav), &opts),
         Profile::Compat,
         false,
     )
     .unwrap();
-    assert!(!uav_only.reflection.needs_function_constants);
-    assert!(uav_only.reflection.function_constants.is_empty());
-    assert!(!uav_only.msl.contains(PF_SPEC_FLAGS_FC_NAME));
+    assert!(uav_only.reflection.needs_function_constants);
+    assert!(allows_native_function_constants(&uav_only.reflection));
+    assert!(uav_only.msl.contains(&format!(
+        "({PF_SPEC_FLAGS_FC_NAME} & {PF_SPEC_UAV_NON_NULL}u) != 0u"
+    )));
 
     // Mip-projected shader gates `pf_project` while still unwrapping `pf_mips->original`.
     let mip_rs = root(vec![
@@ -352,12 +369,105 @@ fn spec_flags_constant_gates_checks_and_preserves_root_unwrapping() {
     )
     .unwrap();
     assert!(inactive_compat.msl.contains("root = pf_args->original;"));
+    let group0_mask = PF_SPEC_NO_INACTIVE | PF_SPEC_NO_INACTIVE_0;
     assert!(inactive_compat.msl.contains(&format!(
-        "({PF_SPEC_FLAGS_FC_NAME} & {PF_SPEC_NO_INACTIVE}u) == 0u"
+        "({PF_SPEC_FLAGS_FC_NAME} & {group0_mask}u) == 0u"
+    )));
+    assert!(inactive_compat.msl.contains(&format!(
+        "({PF_SPEC_FLAGS_FC_NAME} & {PF_SPEC_ALL_NON_NULL}u) != 0u && !pf_exclude0"
     )));
     assert!(inactive_compat.msl.contains(&format!(
         "({PF_SPEC_FLAGS_FC_NAME} & {PF_SPEC_CBV_IN_BOUNDS}u) != 0u"
     )));
+}
+
+#[test]
+fn compat_fences_records_luts_min_float_and_debug_faults() {
+    let opts = CompileOptions::default();
+
+    // Shared (groupshared) atomics keep seq_cst fences in strict, drop them in compat.
+    let uav0 = root(vec![storage::uav(0)]);
+    let shared_strict = translate(&CompileRequest::new(atomics::SHARED, Some(&uav0), &opts)).unwrap();
+    let shared_compat =
+        translate_with_profile(&CompileRequest::new(atomics::SHARED, Some(&uav0), &opts), Profile::Compat, false)
+            .unwrap();
+    assert!(shared_strict.msl.contains("atomic_thread_fence("));
+    assert!(!shared_compat.msl.contains("atomic_thread_fence("));
+
+    // Terminal UAV texture writes drop fences when no later UAV read/barrier follows,
+    // while keeping the fence before a subsequent read.
+    let tile_rs = texel_root();
+    let tile_strict = translate(&CompileRequest::new(TERMINAL_TILE, Some(&tile_rs), &opts)).unwrap();
+    let tile_compat = translate_with_profile(
+        &CompileRequest::new(TERMINAL_TILE, Some(&tile_rs), &opts),
+        Profile::Compat,
+        false,
+    )
+    .unwrap();
+    assert!(tile_strict.msl.matches(".fence()").count() >= 4);
+    assert_eq!(tile_compat.msl.matches(".fence()").count(), 1);
+
+    // Structured record reads use PF_SPEC_WHOLE_RECORDS zero fallback, non-null bits, and vector loads.
+    let rec_rs = guard_root();
+    let rec_compat = translate_with_profile(
+        &CompileRequest::new(structured_words::RECORD, Some(&rec_rs), &opts),
+        Profile::Compat,
+        false,
+    )
+    .unwrap();
+    assert!(rec_compat.msl.contains(&format!(
+        "({PF_SPEC_FLAGS_FC_NAME} & {PF_SPEC_WHOLE_RECORDS}u) != 0u"
+    )));
+    assert!(rec_compat.msl.contains(&format!(
+        "({PF_SPEC_FLAGS_FC_NAME} & {PF_SPEC_SRV_NON_NULL}u) != 0u"
+    )));
+    assert!(rec_compat.msl.contains(&format!(
+        "({PF_SPEC_FLAGS_FC_NAME} & {PF_SPEC_UAV_NON_NULL}u) != 0u"
+    )));
+
+    // Legacy min16float stays native `half` under compat fast-math (while keeping uint storage),
+    // and immutable/private table reads become branchless `select(0u, pf_mem...[min(...)], ...)`.
+    let mf_strict = translate(&CompileRequest::new(precision::MINIMUM, Some(&uav0), &opts)).unwrap();
+    let mf_compat = translate_with_profile(
+        &CompileRequest::new(precision::MINIMUM, Some(&uav0), &opts),
+        Profile::Compat,
+        false,
+    )
+    .unwrap();
+    assert!(!mf_strict.msl.contains("  half v"));
+    assert!(mf_compat.msl.contains("  half v"));
+    assert!(mf_compat.msl.contains("half(as_type<float>("));
+    assert!(mf_compat.msl.contains("as_type<uint>(float("));
+    assert!(mf_compat.msl.contains("select(0u, pf_mem"));
+
+    // DebugFaults keeps fragment fault reporting while retaining compat fast-math & spec constants.
+    let draw_rs = indexed_draw_layout();
+    let coords = include_bytes!("../fixtures/indexed_draw.coordinates.dxil");
+    let dbg = translate_with_profile(
+        &CompileRequest::new(coords, Some(&draw_rs), &opts),
+        Profile::DebugFaults,
+        false,
+    )
+    .unwrap();
+    assert!(dbg.msl.contains("pf_indexed_fault"));
+    assert!(!dbg.msl.contains("[[early_fragment_tests]]"));
+    let dbg_uav = translate_with_profile(
+        &CompileRequest::new(structured_words::RECORD, Some(&rec_rs), &opts),
+        Profile::DebugFaults,
+        false,
+    )
+    .unwrap();
+    assert_eq!(dbg_uav.msl, rec_compat.msl);
+
+    assert_eq!(pf_spec_structured_align(4), 4);
+    assert_eq!(pf_spec_structured_align(8), 8);
+    assert_eq!(pf_spec_structured_align(12), 4);
+    assert_eq!(pf_spec_structured_align(16), 16);
+    assert_eq!(pf_spec_structured_align(24), 8);
+    assert_eq!(pf_spec_structured_align(32), 16);
+    assert_eq!(pf_spec_no_inactive_bit(0), Some(PF_SPEC_NO_INACTIVE_0));
+    assert_eq!(pf_spec_no_inactive_bit(3), Some(PF_SPEC_NO_INACTIVE_3));
+    assert_eq!(pf_spec_no_inactive_bit(4), None);
 }
 
 #[test]
@@ -414,6 +524,13 @@ fn compile_compat_fixtures_with_metal_toolchain() {
     let tools = MetalToolchain::discover(target).unwrap();
     let opts = CompileOptions::default();
     let draw_rs = indexed_draw_layout();
+    let uav0 = root(vec![storage::uav(0)]);
+    let tile_rs = texel_root();
+    let rec_rs = guard_root();
+    let inactive_rs = root(vec![
+        Param::DescriptorTable(vec![range(Class::Srv, 5, 2, 1), range(Class::Uav, 0, 1, 4)]),
+        Param::DescriptorTable(vec![range(Class::Cbv, 2, 1, 3)]),
+    ]);
     for (name, bytes, rs) in [
         ("coordinates", include_bytes!("../fixtures/indexed_draw.coordinates.dxil").as_slice(), &draw_rs),
         ("levels", include_bytes!("../fixtures/indexed_draw.levels.dxil").as_slice(), &draw_rs),
@@ -421,6 +538,11 @@ fn compile_compat_fixtures_with_metal_toolchain() {
         ("ps", include_bytes!("../fixtures/indexed_draw.ps.dxil").as_slice(), &draw_rs),
         ("gather_switch", include_bytes!("../fixtures/gather_switch.dxil").as_slice(), &gather::signature()),
         ("gather_color", gather::COLOR, &gather::signature()),
+        ("min_float", precision::MINIMUM, &uav0),
+        ("shared_atomic", atomics::SHARED, &uav0),
+        ("terminal_tile", TERMINAL_TILE, &tile_rs),
+        ("read_record", structured_words::RECORD, &rec_rs),
+        ("inactive", include_bytes!("../fixtures/inactive.dxil").as_slice(), &inactive_rs),
     ] {
         let out = translate_with_profile(
             &CompileRequest::new(bytes, Some(rs), &opts),

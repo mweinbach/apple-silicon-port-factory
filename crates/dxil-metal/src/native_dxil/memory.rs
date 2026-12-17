@@ -5,7 +5,7 @@
 //! memory. The only chosen initial representation is for a checked append
 //! with an unspecified first ticket (see barrier/publication.rs).
 use super::{
-    emit::{msl_type, value},
+    emit::{msl_type, value, value_for},
     invalid,
     ir::*,
     unsupported, Result,
@@ -457,6 +457,7 @@ pub(super) fn emit(
     i: &Inst,
     op: &Access,
     compat: bool,
+    native_half: bool,
 ) -> Result<()> {
     if let Some(plan) = &l.channels {
         if matches!(op, Access::Store) && plan.omit.contains(&i.args[0]) {
@@ -470,16 +471,16 @@ pub(super) fn emit(
         }
     }
     if let Some(tables) = &l.tables {
-        if tables.emit(s, i)? {
+        if tables.emit(s, ir, i, native_half)? {
             return Ok(());
         }
     }
     if let Some(plan) = &l.vectors {
-        if plan.emit(s, ir, l, i)? {
+        if plan.emit(s, ir, l, i, native_half)? {
             return Ok(());
         }
     }
-    let v = |n: usize| value(ir, i.args[n]);
+    let v = |n: usize| value_for(ir, i.args[n], native_half);
     let expr = match op {
         Access::DescriptorIndex | Access::DescriptorLoad => {
             return Err(invalid("unresolved library descriptor access"));
@@ -517,28 +518,34 @@ pub(super) fn emit(
             };
             match op {
                 Access::Load => {
-                    let ty = msl_type(ir.ty(i.result.unwrap())?)?;
-                    if let (Some(w), false) = (const_word, atomic) {
-                        format!("as_type<{ty}>(pf_mem{base}[{w}u])")
+                    let raw_ty = ir.ty(i.result.unwrap())?;
+                    let word = if let (Some(w), false) = (const_word, atomic) {
+                        format!("pf_mem{base}[{w}u]")
                     } else if compat && !atomic && !shared && words > 0 {
                         // Clamp the index into the non-empty immutable/private
                         // array and select zero when out of bounds to stay
                         // branchless without introducing a shared-memory race.
-                        format!(
-                            "as_type<{ty}>(select(0u, pf_mem{base}[min({index}, {}u)], {valid}))",
-                            words - 1
-                        )
+                        format!("select(0u, pf_mem{base}[min({index}, {}u)], {valid})", words - 1)
                     } else {
                         let load = if atomic {
                             format!("atomic_load_explicit(&{cell}, memory_order_relaxed)")
                         } else {
                             cell
                         };
-                        format!("as_type<{ty}>({valid} ? {load} : 0u)")
+                        format!("({valid} ? {load} : 0u)")
+                    };
+                    if raw_ty == MIN_FLOAT && native_half {
+                        format!("half(as_type<float>({word}))")
+                    } else {
+                        format!("as_type<{}>({word})", msl_type(raw_ty)?)
                     }
                 }
                 Access::Store => {
-                    let bits = format!("as_type<uint>({})", v(1)?);
+                    let bits = if ir.ty(i.args[1])? == MIN_FLOAT && native_half {
+                        format!("as_type<uint>(float({}))", v(1)?)
+                    } else {
+                        format!("as_type<uint>({})", v(1)?)
+                    };
                     if atomic {
                         writeln!(s, "  if ({valid}) atomic_store_explicit(&{cell}, {bits}, memory_order_relaxed);").unwrap();
                     } else if let Some(w) = const_word {

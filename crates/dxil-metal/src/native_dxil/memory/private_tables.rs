@@ -241,7 +241,13 @@ pub(super) fn derive(
 }
 
 impl Plan {
-    pub(super) fn emit(&self, s: &mut String, i: &Inst) -> Result<bool> {
+    pub(super) fn emit(
+        &self,
+        s: &mut String,
+        ir: &Shader,
+        i: &Inst,
+        native_half: bool,
+    ) -> Result<bool> {
         let Some(id) = i.result else { return Ok(false) };
         let Some(&Lookup {
             address,
@@ -254,7 +260,11 @@ impl Plan {
         if !matches!(i.op, Op::Memory(Access::Load)) || i.args != [address] {
             return Err(invalid("stale private table load"));
         }
-        writeln!(s, "  v{id} = as_type<float>(pf_mem{base}[v{index}]);").unwrap();
+        if native_half && ir.ty(id)? == MIN_FLOAT {
+            writeln!(s, "  v{id} = half(as_type<float>(pf_mem{base}[v{index}]));").unwrap();
+        } else {
+            writeln!(s, "  v{id} = as_type<float>(pf_mem{base}[v{index}]);").unwrap();
+        }
         Ok(true)
     }
 }

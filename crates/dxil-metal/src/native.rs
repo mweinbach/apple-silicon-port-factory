@@ -55,7 +55,7 @@ fn import_error(unsupported: bool, e: impl std::fmt::Display) -> Error {
 pub fn translate_native(req: &CompileRequest<'_>) -> Result<NativeTranslation, Error> {
     let profile = crate::native_dxil::Profile::from_env()
         .map_err(|e| import_error(e.is_unsupported(), e))?;
-    let rtz = profile == crate::native_dxil::Profile::Compat
+    let rtz = profile.is_compat()
         && target_for_profile(profile)?.msl.rtz_fp_conversion;
     translate_native_with_profile(req, profile, rtz)
 }
@@ -152,7 +152,7 @@ fn version(s: &str) -> Result<(u16, u16), Error> {
 /// MSL 4.1 `-fmetal-rtz-fp-conversion` for hardware `f32 -> f16` RTZ packing.
 pub fn target_for_profile(profile: crate::native_dxil::Profile) -> Result<MetalTarget, Error> {
     let mut target = native_target()?;
-    if profile == crate::native_dxil::Profile::Compat && target.min_os.0 >= 27 {
+    if profile.is_compat() && target.min_os.0 >= 27 {
         target.msl = crate::spirv_metal::MslCompileOptions::metal41(true);
     }
     Ok(target)
@@ -314,7 +314,7 @@ impl DirectCompiler {
         } else {
             native_target()?
         };
-        if profile == crate::native_dxil::Profile::Compat && target.min_os.0 >= 27 {
+        if profile.is_compat() && target.min_os.0 >= 27 {
             target.msl = crate::spirv_metal::MslCompileOptions::metal41(true);
         }
         Self::with_tools_profile(policy, profile, MetalToolchain::discover(target)?)

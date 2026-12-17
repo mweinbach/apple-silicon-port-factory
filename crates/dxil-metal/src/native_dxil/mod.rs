@@ -256,32 +256,48 @@ pub fn allows_native_function_constants(r: &ShaderReflection) -> bool {
 /// - [`Profile::Compat`]: opt-in MSC-compatible profile using hardware texture
 ///   sampling/gather and fast-math where DXIL allows (honoring `!dx.precise`,
 ///   `DisableMathRefactoring`, `DisableOptimizations`, and
-///   `DISABLE_NAN_INF_OPTIMIZATION`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+///   `DISABLE_NAN_INF_OPTIMIZATION`), with fault-free fragment early-Z.
+/// - [`Profile::DebugFaults`]: [`Profile::Compat`] with fragment sparse/indexed
+///   fault reporting kept enabled (`no_fragment_faults = false`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Profile {
-    #[default]
     Strict,
     Compat,
+    DebugFaults,
+}
+
+impl Default for Profile {
+    fn default() -> Self {
+        if cfg!(feature = "profile-compat") {
+            Self::Compat
+        } else if cfg!(feature = "profile-debug-faults") {
+            Self::DebugFaults
+        } else {
+            Self::Strict
+        }
+    }
 }
 
 impl Profile {
     /// Parse a profile name (`""` or `"strict"` -> [`Self::Strict`],
-    /// `"compat"` -> [`Self::Compat`]).
+    /// `"compat"` -> [`Self::Compat`], `"debug-faults"` / `"debug_faults"` ->
+    /// [`Self::DebugFaults`]).
     pub fn parse(raw: &str) -> Result<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "" | "strict" => Ok(Self::Strict),
             "compat" => Ok(Self::Compat),
+            "debug-faults" | "debug_faults" => Ok(Self::DebugFaults),
             _ => Err(invalid(format!(
-                "unknown PORT_SHADER_PROFILE {raw:?}, expected strict or compat"
+                "unknown PORT_SHADER_PROFILE {raw:?}, expected strict, compat, or debug-faults"
             ))),
         }
     }
 
-    /// Parse `PORT_SHADER_PROFILE` (`"strict"` or unset -> [`Self::Strict`],
-    /// `"compat"` -> [`Self::Compat`]).
+    /// Parse `PORT_SHADER_PROFILE` (unset -> [`Self::default()`], honoring
+    /// compile-time `profile-compat` / `profile-debug-faults` features).
     pub fn from_env() -> Result<Self> {
         match std::env::var("PORT_SHADER_PROFILE") {
-            Err(std::env::VarError::NotPresent) => Ok(Self::Strict),
+            Err(std::env::VarError::NotPresent) => Ok(Self::default()),
             Ok(raw) => Self::parse(&raw),
             Err(_) => Err(invalid("PORT_SHADER_PROFILE must be UTF-8")),
         }
@@ -291,7 +307,13 @@ impl Profile {
         match self {
             Self::Strict => "strict",
             Self::Compat => "compat",
+            Self::DebugFaults => "debug-faults",
         }
+    }
+
+    /// True for [`Self::Compat`] and [`Self::DebugFaults`].
+    pub const fn is_compat(self) -> bool {
+        matches!(self, Self::Compat | Self::DebugFaults)
     }
 }
 
@@ -304,6 +326,10 @@ pub fn translate_with_profile(
     let passes = match profile {
         Profile::Strict => Passes::default(),
         Profile::Compat => Passes::compat(rtz_half_pack),
+        Profile::DebugFaults => Passes {
+            no_fragment_faults: false,
+            ..Passes::compat(rtz_half_pack)
+        },
     };
     translate_with_passes(req, passes)
 }
@@ -580,6 +606,7 @@ fn compile(
         && !ir.disable_optimizations
         && !ir.disable_math_refactoring
         && opts.compatibility_flags & crate::compat::DISABLE_NAN_INF_OPTIMIZATION == 0;
+    plan.native_min_float = plan.fast_math && stage == ShaderStage::Compute;
     if stage == ShaderStage::Fragment && opts.native_fragment.is_none() {
         graphics::Interface::finish_standalone(&mut ir)?;
     }

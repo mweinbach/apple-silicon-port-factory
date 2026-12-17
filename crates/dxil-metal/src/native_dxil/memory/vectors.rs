@@ -307,7 +307,14 @@ fn dead_addresses(
 }
 
 impl Plan {
-    pub(super) fn emit(&self, s: &mut String, ir: &Shader, l: &Layout, i: &Inst) -> Result<bool> {
+    pub(super) fn emit(
+        &self,
+        s: &mut String,
+        ir: &Shader,
+        l: &Layout,
+        i: &Inst,
+        native_half: bool,
+    ) -> Result<bool> {
         let Some(event) = self.events.get(&i.loc) else {
             return Ok(false);
         };
@@ -328,14 +335,27 @@ impl Plan {
                     ).unwrap();
                 }
                 let result = i.result.unwrap();
-                let ty = msl_type(ir.ty(result)?)?;
-                writeln!(s, "  v{result} = as_type<{ty}>(pf_shared{id}[{lane}]);").unwrap();
+                let raw_ty = ir.ty(result)?;
+                if raw_ty == MIN_FLOAT && native_half {
+                    writeln!(s, "  v{result} = half(as_type<float>(pf_shared{id}[{lane}]));")
+                        .unwrap();
+                } else {
+                    let ty = msl_type(raw_ty)?;
+                    writeln!(s, "  v{result} = as_type<{ty}>(pf_shared{id}[{lane}]);").unwrap();
+                }
             }
             Event::Store(base, args) => {
                 let index = group_index(ir, base)?;
                 let data = args
                     .into_iter()
-                    .map(|k| value(ir, k).map(|v| format!("as_type<uint>({v})")))
+                    .map(|k| {
+                        let expr = value_for(ir, k, native_half)?;
+                        if ir.ty(k)? == MIN_FLOAT && native_half {
+                            Ok(format!("as_type<uint>(float({expr}))"))
+                        } else {
+                            Ok(format!("as_type<uint>({expr})"))
+                        }
+                    })
                     .collect::<Result<Vec<_>>>()?;
                 writeln!(
                     s,

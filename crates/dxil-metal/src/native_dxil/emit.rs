@@ -684,14 +684,19 @@ fn body_reporting(
                 } else if guards.leader_only.contains(&id) {
                     // An observable broadcast always has a defining leader.
                     // Metal still passes the other lanes' storage by value.
-                    writeln!(s, "  {} v{id} = {{}}; // leader-only phi", msl_type(ty)?).unwrap();
+                    writeln!(
+                        s,
+                        "  {} v{id} = {{}}; // leader-only phi",
+                        msl_type_for(ty, plan.native_min_float)?
+                    )
+                    .unwrap();
                 } else if guards.carried.contains(&id) {
                     // Parallel copies and total scalar operations still read
                     // this temporary. No observable use can see those bits.
                     writeln!(
                         s,
                         "  {} v{id} = {{}}; // unobserved phi copies",
-                        msl_type(ty)?
+                        msl_type_for(ty, plan.native_min_float)?
                     )
                     .unwrap();
                 } else if plan.structured_words.contains_key(&id)
@@ -707,7 +712,7 @@ fn body_reporting(
                     };
                     writeln!(s, "  {scalar} v{id}[4];").unwrap();
                 } else if ty != Ty::Handle && !plan.memory.discarded_atomics.contains(&id) {
-                    writeln!(s, "  {} v{id};", msl_type(ty)?).unwrap();
+                    writeln!(s, "  {} v{id};", msl_type_for(ty, plan.native_min_float)?).unwrap();
                 }
                 if plan.paired_zero.fallback(&mut text, ir, plan, id)? {
                     continue;
@@ -863,13 +868,19 @@ fn body_reporting(
 }
 
 pub(super) fn msl_type(ty: Ty) -> Result<&'static str> {
+    msl_type_for(ty, false)
+}
+
+pub(super) fn msl_type_for(ty: Ty, native_half: bool) -> Result<&'static str> {
     Ok(match ty {
         BOOL => "bool",
         Ty::Pointer { .. } => "uint",
         Ty::CompareExchange | Ty::SplitDouble => "uint2",
         UINT => "uint",
         ULONG | DOUBLE => "ulong",
-        FLOAT | MIN_FLOAT => "float",
+        FLOAT => "float",
+        MIN_FLOAT if native_half => "half",
+        MIN_FLOAT => "float",
         Ty::Resource(Scalar::F32) | Ty::CBuffer(Scalar::F32) => "float4",
         Ty::Resource(Scalar::U32) | Ty::CBuffer(Scalar::U32) | Ty::Dimensions | Ty::Mask => "uint4",
         _ => return Err(unsupported(format!("MSL value type {ty:?}"))),
@@ -877,6 +888,10 @@ pub(super) fn msl_type(ty: Ty) -> Result<&'static str> {
 }
 
 pub(super) fn value(ir: &Shader, id: Id) -> Result<String> {
+    value_for(ir, id, false)
+}
+
+pub(super) fn value_for(ir: &Shader, id: Id, native_half: bool) -> Result<String> {
     let v = ir.value(id)?;
     if let Data::Address { bytes, .. } = v.data {
         return Ok(format!("{bytes}u"));
@@ -884,10 +899,14 @@ pub(super) fn value(ir: &Shader, id: Id) -> Result<String> {
     if matches!(v.data, Data::Result) {
         return Ok(format!("v{id}"));
     }
-    literal(v.ty, ir.bits(id)?)
+    literal_for(v.ty, ir.bits(id)?, native_half)
 }
 
 fn literal(ty: Ty, bits: u64) -> Result<String> {
+    literal_for(ty, bits, false)
+}
+
+fn literal_for(ty: Ty, bits: u64, native_half: bool) -> Result<String> {
     if matches!(ty, ULONG | DOUBLE) {
         return Ok(format!("0x{bits:016x}ul"));
     }
@@ -895,7 +914,9 @@ fn literal(ty: Ty, bits: u64) -> Result<String> {
     Ok(match ty {
         BOOL => (bits != 0).to_string(),
         UINT => format!("{bits}u"),
-        FLOAT | MIN_FLOAT => format!("as_type<float>(0x{bits:08x}u)"),
+        FLOAT => format!("as_type<float>(0x{bits:08x}u)"),
+        MIN_FLOAT if native_half => format!("half(as_type<float>(0x{bits:08x}u))"),
+        MIN_FLOAT => format!("as_type<float>(0x{bits:08x}u)"),
         _ => return Err(unsupported(format!("literal {ty:?}"))),
     })
 }
@@ -1121,10 +1142,14 @@ fn buffer_argument(
 // Stream ordinary SSA names directly into the instruction. Keep one spelling
 // for constants, addresses and their validation errors.
 fn operand(ir: &Shader, id: Id) -> Result<impl std::fmt::Display> {
+    operand_for(ir, id, false)
+}
+
+fn operand_for(ir: &Shader, id: Id, native_half: bool) -> Result<impl std::fmt::Display> {
     let text = if matches!(ir.value(id)?.data, Data::Result) {
         None
     } else {
-        Some(value(ir, id)?)
+        Some(value_for(ir, id, native_half)?)
     };
     Ok(std::fmt::from_fn(move |f| match &text {
         Some(text) => f.write_str(text),
@@ -1138,9 +1163,16 @@ fn assign(s: &mut String, i: &Inst, expr: impl std::fmt::Display) -> Result<()> 
     Ok(())
 }
 
-fn binary(s: &mut String, ir: &Shader, i: &Inst, ty: Ty, code: u32) -> Result<()> {
-    let x = operand(ir, i.args[0])?;
-    let y = operand(ir, i.args[1])?;
+fn binary(
+    s: &mut String,
+    ir: &Shader,
+    i: &Inst,
+    ty: Ty,
+    code: u32,
+    native_half: bool,
+) -> Result<()> {
+    let x = operand_for(ir, i.args[0], native_half)?;
+    let y = operand_for(ir, i.args[1], native_half)?;
     if ty == DOUBLE {
         return match code {
             2 => assign(s, i, format_args!("pf_dmul({x}, {y})")),
@@ -1174,9 +1206,16 @@ fn binary(s: &mut String, ir: &Shader, i: &Inst, ty: Ty, code: u32) -> Result<()
     }
 }
 
-fn cast(s: &mut String, ir: &Shader, i: &Inst, ty: Ty, code: u32) -> Result<()> {
+fn cast(
+    s: &mut String,
+    ir: &Shader,
+    i: &Inst,
+    ty: Ty,
+    code: u32,
+    native_half: bool,
+) -> Result<()> {
     let src = ir.ty(i.args[0])?;
-    let x = operand(ir, i.args[0])?;
+    let x = operand_for(ir, i.args[0], native_half)?;
     match code {
         0 if ty == UINT => assign(s, i, format_args!("uint({x})")),
         0 => assign(s, i, format_args!("(({x} & 1u) != 0u)")),
@@ -1187,10 +1226,22 @@ fn cast(s: &mut String, ir: &Shader, i: &Inst, ty: Ty, code: u32) -> Result<()> 
         4 => assign(s, i, format_args!("pf_ftoi({x})")),
         5 => assign(s, i, format_args!("float({x})")),
         6 => assign(s, i, format_args!("float(as_type<int>({x}))")),
-        // Legacy minimum precision executes at full float precision, including
-        // across private and shared storage. Keep the verified conversion sites.
-        7 if src == FLOAT && ty == MIN_FLOAT => assign(s, i, x),
-        8 if src == MIN_FLOAT && ty == FLOAT => assign(s, i, x),
+        // Under strict mode legacy minimum precision executes at full float
+        // precision; under compat fast-math it stays native `half` in SSA.
+        7 if src == FLOAT && ty == MIN_FLOAT => {
+            if native_half {
+                assign(s, i, format_args!("half({x})"))
+            } else {
+                assign(s, i, x)
+            }
+        }
+        8 if src == MIN_FLOAT && ty == FLOAT => {
+            if native_half {
+                assign(s, i, format_args!("float({x})"))
+            } else {
+                assign(s, i, x)
+            }
+        }
         7 if src == DOUBLE && ty == FLOAT => assign(s, i, format_args!("pf_dtof({x})")),
         8 if src == FLOAT && ty == DOUBLE => assign(s, i, format_args!("pf_ftod({x})")),
         11 => assign(s, i, format_args!("as_type<{}>({x})", msl_type(ty)?)),
@@ -1198,9 +1249,15 @@ fn cast(s: &mut String, ir: &Shader, i: &Inst, ty: Ty, code: u32) -> Result<()> 
     }
 }
 
-fn compare(s: &mut String, ir: &Shader, i: &Inst, pred: u32) -> Result<()> {
-    let x = operand(ir, i.args[0])?;
-    let y = operand(ir, i.args[1])?;
+fn compare(
+    s: &mut String,
+    ir: &Shader,
+    i: &Inst,
+    pred: u32,
+    native_half: bool,
+) -> Result<()> {
+    let x = operand_for(ir, i.args[0], native_half)?;
+    let y = operand_for(ir, i.args[1], native_half)?;
     // LLVM distinguishes ordered != and unordered ==. MSL comparisons with
     // NaNs are false except for != when compiled without fast math.
     let unordered = std::fmt::from_fn(|f| write!(f, "(isnan({x}) || isnan({y}))"));
@@ -1260,7 +1317,8 @@ fn instruction_inner(
     fast: bool,
 ) -> Result<()> {
     let a = &i.args;
-    let v = |j: usize| value(ir, a[j]);
+    let nh = plan.native_min_float;
+    let v = |j: usize| value_for(ir, a[j], nh);
     let resource = |j: usize| &plan.access[plan.handles[&a[j]]];
     let ty = i.result.map(|id| ir.values[id].ty).unwrap_or(Ty::Void);
     if ty == Ty::Handle {
@@ -1298,7 +1356,9 @@ fn instruction_inner(
     }
     let expr = match i.op {
         Op::Vector(_) => return Err(super::invalid("unexpanded vector instruction")),
-        Op::Memory(ref op) => return super::memory::emit(s, ir, &plan.memory, i, op, plan.compat),
+        Op::Memory(ref op) => {
+            return super::memory::emit(s, ir, &plan.memory, i, op, plan.compat, nh)
+        }
         Op::Phi(_) => return Ok(()),
         // Common subexpression elimination can give icmp the same verified
         // SSA value twice. Only equality and inclusive bounds then hold.
@@ -1322,7 +1382,7 @@ fn instruction_inner(
                 let opposite = ["<=", "<", ">=", ">"][(predicate - 10) as usize];
                 format!("!({} {opposite} {})", v(0)?, v(1)?)
             } else {
-                return compare(s, ir, i, predicate);
+                return compare(s, ir, i, predicate, nh);
             }
         }
         Op::Select if i.result.is_some_and(|id| plan.positive_roots.contains(&id)) => {
@@ -1332,9 +1392,9 @@ fn instruction_inner(
         Op::Select => match plan.output_vectors.select(s, ir, i)? {
             Some(expr) => expr,
             None => {
-                let cond = operand(ir, a[0])?;
-                let yes = operand(ir, a[1])?;
-                let no = operand(ir, a[2])?;
+                let cond = operand_for(ir, a[0], nh)?;
+                let yes = operand_for(ir, a[1], nh)?;
+                let no = operand_for(ir, a[2], nh)?;
                 return assign(s, i, format_args!("({cond} ? {yes} : {no})"));
             }
         },
@@ -1364,7 +1424,7 @@ fn instruction_inner(
             None if i.result.is_some_and(|id| plan.reciprocals.contains(&id)) => {
                 format!("pf_ratio({}, {})", v(0)?, v(1)?)
             }
-            None => return binary(s, ir, i, ty, code),
+            None => return binary(s, ir, i, ty, code, nh),
         },
         Op::Cast(3) if fast => format!("uint({})", v(0)?),
         Op::Cast(4) if fast => format!("as_type<uint>(int({}))", v(0)?),
@@ -1373,9 +1433,9 @@ fn instruction_inner(
             Some(super::optimize::CoordinateCast::ClampLow) => {
                 format!("uint(max(0.0f, {}))", v(0)?)
             }
-            None => return cast(s, ir, i, ty, 3),
+            None => return cast(s, ir, i, ty, 3, nh),
         },
-        Op::Cast(code) => return cast(s, ir, i, ty, code),
+        Op::Cast(code) => return cast(s, ir, i, ty, code, nh),
         Op::Extract(1) if ir.ty(a[0])? == Ty::CompareExchange => format!("({}.y != 0u)", v(0)?),
         Op::Extract(0)
             if plan.sample_components.get(&a[0]) == Some(&super::texture::GradientColor::Red) =>
