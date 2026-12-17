@@ -219,13 +219,27 @@ static_assert(sizeof(PFMips) == {}, \"mip dispatch ABI\");",
     Ok(())
 }
 
-pub(super) fn prologue(s: &mut String, r: &ResourceAccess, guard: Guard) {
+pub(super) fn prologue(
+    s: &mut String,
+    r: &ResourceAccess,
+    guard: Guard,
+    function_constants: bool,
+) {
     let Binding::Table { offset, .. } = r.binding else {
         unreachable!()
     };
     let initial = match guard.level {
         Level::Fixed(n) => n,
         Level::RootCbv { .. } => 0,
+    };
+    let spec = if function_constants {
+        format!(
+            "({} & {}u) == 0u && ",
+            super::PF_SPEC_FLAGS_FC_NAME,
+            super::PF_SPEC_NO_MIP_PROJECT
+        )
+    } else {
+        String::new()
     };
     writeln!(
         s,
@@ -236,7 +250,7 @@ pub(super) fn prologue(s: &mut String, r: &ResourceAccess, guard: Guard) {
     pf_mips = reinterpret_cast<constant PFMips*>(tag);
     root = pf_mips->original;
   }}
-  bool pf_project = pf_mips != nullptr && pf_mips->allowed != 0u;
+  bool pf_project = {spec}pf_mips != nullptr && pf_mips->allowed != 0u;
   bool pf_checked = false;
   uint pf_level = {initial}u;",
         offset / 4

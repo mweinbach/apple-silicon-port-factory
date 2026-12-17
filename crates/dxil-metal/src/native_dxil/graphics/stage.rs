@@ -215,7 +215,19 @@ vertex PFOutput pf_vertex_main({args}) {{
             }
             super::super::indexed::draw::visibility::declare(s);
         }
-        if self.early_depth {
+        let auto_early_depth = !self.vertex
+            && plan.no_fragment_faults
+            && !plan.fragment_visibility
+            && !uses(ir, 82)
+            && !self
+                .outputs
+                .iter()
+                .any(|f| matches!(f.semantic, Semantic::Depth(_) | Semantic::Coverage))
+            && !plan
+                .access
+                .iter()
+                .any(|a| a.write || a.atomic || a.raster_ordered || a.counter);
+        if self.early_depth || auto_early_depth {
             s.push_str("[[early_fragment_tests]]\n");
         }
         let stage = if self.vertex { "vertex" } else { "fragment" };

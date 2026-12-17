@@ -1022,14 +1022,39 @@ fn lower_compat(
         Operation::Implicit { .. } => true,
         Operation::Gradient { .. } => false,
     };
+    let fc = plan.function_constants;
     if need_bias {
-        writeln!(s, "      float pf_bias = as_type<float>(uint(smp.meta));").unwrap();
+        if fc {
+            writeln!(
+                s,
+                "      float pf_bias = ({} & {}u) != 0u ? 0.0f : as_type<float>(uint(smp.meta));",
+                crate::native_dxil::PF_SPEC_FLAGS_FC_NAME,
+                crate::native_dxil::PF_SPEC_ZERO_BIAS,
+            )
+            .unwrap();
+        } else {
+            writeln!(s, "      float pf_bias = as_type<float>(uint(smp.meta));").unwrap();
+        }
     }
-    let option = match op {
+    let zero_min = format!(
+        "({} & {}u) != 0u",
+        crate::native_dxil::PF_SPEC_FLAGS_FC_NAME,
+        crate::native_dxil::PF_SPEC_ZERO_MIN_LOD,
+    );
+    match op {
         Operation::Level(l) => {
             if compare {
                 writeln!(s, "      float pf_lod = {l};").unwrap();
-                "level(pf_lod)".to_owned()
+            } else if fc {
+                writeln!(
+                    s,
+                    "      float pf_lod = {l};
+      if (!({zero_min})) {{
+        uint pf_min_bits = uint(t.meta);
+        if (pf_min_bits != 0u) pf_lod = fmax(pf_lod, as_type<float>(pf_min_bits));
+      }}"
+                )
+                .unwrap();
             } else {
                 writeln!(
                     s,
@@ -1038,16 +1063,42 @@ fn lower_compat(
       if (pf_min_bits != 0u) pf_lod = fmax(pf_lod, as_type<float>(pf_min_bits));"
                 )
                 .unwrap();
-                "level(pf_lod)".to_owned()
             }
+            writeln!(
+                s,
+                "      v{id}{field} = t.tex.{method}(smp.state, {spatial}{extra}, level(pf_lod){suffix});"
+            )
+            .unwrap();
         }
         Operation::Gradient { dx, dy } => {
             let grad = format!("{}({dx}, {dy})", dim.metal_gradient());
-            let clamp = match minimum {
-                Some(m) => format!("fmax({m}, as_type<float>(uint(t.meta)))"),
-                None => "as_type<float>(uint(t.meta))".to_owned(),
-            };
-            format!("{grad}, min_lod_clamp({clamp})")
+            match (minimum, fc) {
+                (None, true) => writeln!(
+                    s,
+                    "      if ({zero_min}) {{
+        v{id}{field} = t.tex.{method}(smp.state, {spatial}{extra}, {grad}{suffix});
+      }} else {{
+        v{id}{field} = t.tex.{method}(smp.state, {spatial}{extra}, {grad}, min_lod_clamp(as_type<float>(uint(t.meta))){suffix});
+      }}"
+                )
+                .unwrap(),
+                (None, false) => writeln!(
+                    s,
+                    "      v{id}{field} = t.tex.{method}(smp.state, {spatial}{extra}, {grad}, min_lod_clamp(as_type<float>(uint(t.meta))){suffix});"
+                )
+                .unwrap(),
+                (Some(m), true) => writeln!(
+                    s,
+                    "      float pf_clamp = ({zero_min}) ? ({m}) : fmax({m}, as_type<float>(uint(t.meta)));
+      v{id}{field} = t.tex.{method}(smp.state, {spatial}{extra}, {grad}, min_lod_clamp(pf_clamp){suffix});"
+                )
+                .unwrap(),
+                (Some(m), false) => writeln!(
+                    s,
+                    "      v{id}{field} = t.tex.{method}(smp.state, {spatial}{extra}, {grad}, min_lod_clamp(fmax({m}, as_type<float>(uint(t.meta)))){suffix});"
+                )
+                .unwrap(),
+            }
         }
         Operation::Implicit { bias } => {
             let b = match bias {
@@ -1055,21 +1106,42 @@ fn lower_compat(
                 None => "pf_bias".to_owned(),
             };
             if compare {
-                format!("bias({b})")
+                writeln!(
+                    s,
+                    "      v{id}{field} = t.tex.{method}(smp.state, {spatial}{extra}, bias({b}){suffix});"
+                )
+                .unwrap();
             } else {
-                let clamp = match minimum {
-                    Some(m) => format!("fmax({m}, as_type<float>(uint(t.meta)))"),
-                    None => "as_type<float>(uint(t.meta))".to_owned(),
-                };
-                format!("bias({b}), min_lod_clamp({clamp})")
+                match (minimum, fc) {
+                    (None, true) => writeln!(
+                        s,
+                        "      if ({zero_min}) {{
+        v{id}{field} = t.tex.{method}(smp.state, {spatial}{extra}, bias({b}){suffix});
+      }} else {{
+        v{id}{field} = t.tex.{method}(smp.state, {spatial}{extra}, bias({b}), min_lod_clamp(as_type<float>(uint(t.meta))){suffix});
+      }}"
+                    )
+                    .unwrap(),
+                    (None, false) => writeln!(
+                        s,
+                        "      v{id}{field} = t.tex.{method}(smp.state, {spatial}{extra}, bias({b}), min_lod_clamp(as_type<float>(uint(t.meta))){suffix});"
+                    )
+                    .unwrap(),
+                    (Some(m), true) => writeln!(
+                        s,
+                        "      float pf_clamp = ({zero_min}) ? ({m}) : fmax({m}, as_type<float>(uint(t.meta)));
+      v{id}{field} = t.tex.{method}(smp.state, {spatial}{extra}, bias({b}), min_lod_clamp(pf_clamp){suffix});"
+                    )
+                    .unwrap(),
+                    (Some(m), false) => writeln!(
+                        s,
+                        "      v{id}{field} = t.tex.{method}(smp.state, {spatial}{extra}, bias({b}), min_lod_clamp(fmax({m}, as_type<float>(uint(t.meta)))){suffix});"
+                    )
+                    .unwrap(),
+                }
             }
         }
-    };
-    writeln!(
-        s,
-        "      v{id}{field} = t.tex.{method}(smp.state, {spatial}{extra}, {option}{suffix});"
-    )
-    .unwrap();
+    }
     Ok(())
 }
 
@@ -1208,7 +1280,17 @@ fn lower(
     };
     let packed = r.float16_filter;
     if packed {
-        writeln!(s, "      uint pf_image = uint(t.meta >> 32);").unwrap();
+        if plan.function_constants {
+            writeln!(
+                s,
+                "      uint pf_image = ({} & {}u) != 0u ? 0u : uint(t.meta >> 32);",
+                crate::native_dxil::PF_SPEC_FLAGS_FC_NAME,
+                crate::native_dxil::PF_SPEC_NO_PACKED_FILTER,
+            )
+            .unwrap();
+        } else {
+            writeln!(s, "      uint pf_image = uint(t.meta >> 32);").unwrap();
+        }
         // A tag is meaningful only on an authenticated private pair.
         // Keep the original point path for packed unsigned cubes.
         let test = if dim.cube {
@@ -1216,7 +1298,17 @@ fn lower(
         } else {
             "pf_image != 0u"
         };
-        writeln!(s, "      bool pf_packed = {test};").unwrap();
+        if plan.function_constants {
+            writeln!(
+                s,
+                "      bool pf_packed = ({} & {}u) == 0u && ({test});",
+                crate::native_dxil::PF_SPEC_FLAGS_FC_NAME,
+                crate::native_dxil::PF_SPEC_NO_PACKED_FILTER,
+            )
+            .unwrap();
+        } else {
+            writeln!(s, "      bool pf_packed = {test};").unwrap();
+        }
     }
     // Extended bounds are useful only for integer reads. All other images
     // retain their original zero-word hardware path and its live checks.
@@ -1246,14 +1338,34 @@ fn lower(
         writeln!(s, "          return pf_level_color(0u, false, pf_mapped_color(pf_image, uint(smp.spatial >> 11) & 31u));").unwrap();
         writeln!(s, "      }}").unwrap();
     }
-    writeln!(
-        s,
-        "      uint pf_sampler_limits = (pf_word >> 24) == 0x4eu ? ({extended}) : pf_word;"
-    )
-    .unwrap();
+    if plan.function_constants {
+        writeln!(
+            s,
+            "      uint pf_sampler_limits = ({} & {}u) != 0u ? 0u : ((pf_word >> 24) == 0x4eu ? ({extended}) : pf_word);",
+            crate::native_dxil::PF_SPEC_FLAGS_FC_NAME,
+            crate::native_dxil::PF_SPEC_ORDINARY_SAMPLER,
+        )
+        .unwrap();
+    } else {
+        writeln!(
+            s,
+            "      uint pf_sampler_limits = (pf_word >> 24) == 0x4eu ? ({extended}) : pf_word;"
+        )
+        .unwrap();
+    }
     let prebiased = helper && plan.level_endpoints && plan.shared_levels.contains(&id);
     if !prebiased {
-        writeln!(s, "      float pf_bias = as_type<float>(uint(smp.meta));").unwrap();
+        if plan.function_constants {
+            writeln!(
+                s,
+                "      float pf_bias = ({} & {}u) != 0u ? 0.0f : as_type<float>(uint(smp.meta));",
+                crate::native_dxil::PF_SPEC_FLAGS_FC_NAME,
+                crate::native_dxil::PF_SPEC_ZERO_BIAS,
+            )
+            .unwrap();
+        } else {
+            writeln!(s, "      float pf_bias = as_type<float>(uint(smp.meta));").unwrap();
+        }
     }
     let bias = match &op {
         Operation::Implicit { bias: Some(b) } => format!("pf_bias + {b}"),

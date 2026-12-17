@@ -174,6 +174,44 @@ pub struct Translation {
     pub optimizations: Vec<Optimization>,
 }
 
+/// Metal function constant name carrying proven binding-invariant bits for
+/// `native_dxil` specialization. Value `0` is always the conservative default
+/// with every runtime check enabled.
+pub const PF_SPEC_FLAGS_FC_NAME: &str = "pf_spec_flags";
+/// `MTLDataTypeUInt` (33).
+pub const PF_SPEC_FLAGS_MTL_TYPE: u32 = 33;
+/// Every bound static/singleton texture descriptor is non-null (and neither an
+/// overlapping mip projection nor an inactive-SRV exclusion is active).
+pub const PF_SPEC_ALL_NON_NULL: u32 = 1 << 0;
+/// Every bound sampler has zero `MipLODBias` bits.
+pub const PF_SPEC_ZERO_BIAS: u32 = 1 << 1;
+/// Every bound texture descriptor has zero `ResourceMinLODClamp` bits.
+pub const PF_SPEC_ZERO_MIN_LOD: u32 = 1 << 2;
+/// No bound texture carries packed/half-float software-filter metadata.
+pub const PF_SPEC_NO_PACKED_FILTER: u32 = 1 << 3;
+/// Mip projection is inactive (`pf_mips->allowed == 0`); the private root
+/// wrapper is still unwrapped when tagged.
+pub const PF_SPEC_NO_MIP_PROJECT: u32 = 1 << 4;
+/// Inactive-SRV exclusion is inactive (`pf_args[n].report == nullptr`); the
+/// private root wrapper is still unwrapped when tagged.
+pub const PF_SPEC_NO_INACTIVE: u32 = 1 << 5;
+/// Every bound sampler has zero extended/border software-filter limit bits.
+pub const PF_SPEC_ORDINARY_SAMPLER: u32 = 1 << 6;
+/// Every singleton CBV is non-null and at least as large as its declared bytes.
+pub const PF_SPEC_CBV_IN_BOUNDS: u32 = 1 << 7;
+/// Every bound singleton buffer SRV descriptor is non-null (bounds checks stay).
+pub const PF_SPEC_SRV_NON_NULL: u32 = 1 << 8;
+
+/// True when `r` either uses no function constants or declares solely the known
+/// native `pf_spec_flags` `uint` constant.
+pub fn allows_native_function_constants(r: &ShaderReflection) -> bool {
+    (!r.needs_function_constants && r.function_constants.is_empty())
+        || (r.needs_function_constants
+            && r.function_constants.len() == 1
+            && r.function_constants[0].name == PF_SPEC_FLAGS_FC_NAME
+            && r.function_constants[0].ty == PF_SPEC_FLAGS_MTL_TYPE)
+}
+
 /// Native DXIL lowering contract.
 ///
 /// - [`Profile::Strict`] (default): preserves the existing D3D11.3 software-reference
@@ -537,6 +575,8 @@ fn compile(
         },
         _ => return Err(invalid("multiple stage interfaces")),
     };
+    plan.function_constants = passes.function_constants;
+    plan.no_fragment_faults = passes.no_fragment_faults && stage == ShaderStage::Fragment;
     plan_emission(
         &mut ir,
         &mut plan,
@@ -579,6 +619,24 @@ fn compile(
             &mut optimizations,
         )?;
     }
+    let uses_spec = plan.function_constants && msl.contains(PF_SPEC_FLAGS_FC_NAME);
+    if uses_spec {
+        const ANCHOR: &str = "using namespace metal;\n";
+        let decl = format!("constant uint {PF_SPEC_FLAGS_FC_NAME} [[function_constant(0)]];\n");
+        if let Some(pos) = msl.find(ANCHOR) {
+            msl.insert_str(pos + ANCHOR.len(), &decl);
+        } else {
+            msl.insert_str(0, &decl);
+        }
+    }
+    let function_constants = if uses_spec {
+        vec![crate::FunctionConstant {
+            name: PF_SPEC_FLAGS_FC_NAME.to_owned(),
+            ty: PF_SPEC_FLAGS_MTL_TYPE,
+        }]
+    } else {
+        Vec::new()
+    };
     Ok(Translation {
         msl,
         group_refinements: plan.memory.refinements(&ir),
@@ -586,8 +644,8 @@ fn compile(
             stage,
             function_name: function_name.to_owned(),
             resources: plan.locations(),
-            needs_function_constants: false,
-            function_constants: Vec::new(),
+            needs_function_constants: uses_spec,
+            function_constants,
             info,
             json: String::new(),
         },
@@ -614,6 +672,15 @@ fn plan_emission(
     if passes.compat {
         if stage == ShaderStage::Compute {
             compute_guards(ir, plan);
+            if passes.structured_words {
+                plan.structured_words = emit::StructuredWords::derive(ir, plan, optimizations);
+                if passes.record_reads && !plan.structured_words.is_empty() {
+                    plan.record_reads = emit::RecordReads::derive(ir, plan, optimizations);
+                }
+            }
+            if passes.shared_vectors {
+                plan.memory.plan_vectors(ir, optimizations);
+            }
         } else {
             if ordinary_draw {
                 indexed::draw::derive(stage, ir, plan);

@@ -92,7 +92,7 @@ impl<'a> TimedReplay<'a> {
         let recorded = if snapshot.requires_guarded_replay() {
             None
         } else {
-            let pso = checked_pipeline(snapshot, &snapshot.kernel, false)?;
+            let pso = checked_pipeline(snapshot, &snapshot.kernel, false, None)?;
             Some(Variant { pso, native: None, linear: None })
         };
         let rs = RootSignature::new_deferred(plan::signature(&snapshot.root_signature)?);
@@ -118,14 +118,16 @@ impl<'a> TimedReplay<'a> {
             return Err("prepare native variants before sampling".into());
         }
         let kernel = native_kernel(self.snapshot, &shader)?;
-        let pso = checked_pipeline(self.snapshot, &kernel, true)?;
+        let slots = self.snapshot.slots()?;
+        let spec_flags = snapshot_spec_flags(self.snapshot, &slots, &self.rs, &shader);
+        let pso = checked_pipeline(self.snapshot, &kernel, true, spec_flags)?;
         // Check every candidate's requirements using the ordinary relocation
         // path. The source of every descriptor is the same snapshot and set
         // of images. Reuse one relocated root, then admit its *actual* contents
         // at each commit.
         native::registered(|| {
             let s = self.snapshot;
-            let args = compatible(s, &self.images, &s.slots()?, &self.rs, Some(&shader))?;
+            let args = compatible(s, &self.images, &slots, &self.rs, Some(&shader))?;
             if self.compatible.is_none() {
                 self.compatible = Some(Bound::new(args)?);
             }
@@ -147,7 +149,7 @@ impl<'a> TimedReplay<'a> {
             return Err("conditional snapshot cannot authorize a different linear kernel".into());
         }
         let kernel = Kernel::from_compiled(shader, s.kernel.tbuf_masks)?;
-        let pso = checked_pipeline(s, &kernel, false)?;
+        let pso = checked_pipeline(s, &kernel, false, None)?;
         let args = linear(s, &self.images, &s.slots()?, &self.rs, &shader.reflection.resources)?;
         self.variants.push(Some(Variant { pso, native: None, linear: Some(Bound::new(args)?) }));
         Ok(self.variants.len() - 1)

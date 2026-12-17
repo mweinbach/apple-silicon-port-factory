@@ -166,6 +166,8 @@ pub(crate) struct ComputeTbufSpec {
     compile_mu: Mutex<Retained<MTL4ComputePipelineDescriptor>>,
     override_pso: RwLock<Option<(Retained<MtlComputePipeline>, u64)>>,
     retired: Mutex<Vec<Retained<MtlComputePipeline>>>,
+    has_native_spec: bool,
+    native_spec: RwLock<std::collections::HashMap<u32, Retained<MtlComputePipeline>>>,
 }
 unsafe impl Send for ComputeTbufSpec {}
 unsafe impl Sync for ComputeTbufSpec {}
@@ -242,6 +244,9 @@ impl ComputePipeline {
         let Some(ref spec) = self.tbuf_spec else {
             return false;
         };
+        if !spec.has_read && !spec.has_write {
+            return false;
+        }
         let (cur_r, cur_w) = crate::metal::views::active_sw_typed_masks();
         (spec.has_read && (cur_r & !spec.spec_read.load(Ordering::Acquire)) != 0)
             || (spec.has_write && (cur_w & !spec.spec_write.load(Ordering::Acquire)) != 0)
@@ -263,6 +268,9 @@ impl ComputePipeline {
         let Some(ref spec) = self.tbuf_spec else {
             return Ok((PsoRef::Borrowed(&self.pso), 0));
         };
+        if !spec.has_read && !spec.has_write {
+            return Ok((PsoRef::Borrowed(&self.pso), 0));
+        }
         let (cur_r, cur_w) = crate::metal::views::active_sw_typed_masks();
         let need_r = spec.has_read && (cur_r & !spec.spec_read.load(Ordering::Acquire)) != 0;
         let need_w = spec.has_write && (cur_w & !spec.spec_write.load(Ordering::Acquire)) != 0;
@@ -276,6 +284,52 @@ impl ComputePipeline {
             return Ok((PsoRef::Borrowed(&self.pso), 0));
         }
         self.respecialize_tbuf(spec)
+    }
+
+    /// Return a cached `MTLComputePipelineState` specialized with `pf_spec_flags = flags`
+    /// when the native DXIL shader declares that function constant. Returns `&self.pso`
+    /// (the conservative `flags = 0` pipeline) when `flags == 0` or the shader does not
+    /// use `pf_spec_flags`. Callers are responsible for proving that every set bit holds
+    /// at GPU execution time (i.e. not violated by volatile descriptor writes).
+    pub fn specialize_flags(&self, flags: u32) -> Result<PsoRef<'_, MtlComputePipeline>, String> {
+        crate::metal::native::axis::check_heap_pipeline(self)?;
+        let Some(ref spec) = self.tbuf_spec else {
+            return Ok(PsoRef::Borrowed(&self.pso));
+        };
+        if flags == 0 || !spec.has_native_spec || spec.has_read || spec.has_write {
+            return Ok(PsoRef::Borrowed(&self.pso));
+        }
+        if let Some(cached) = spec.native_spec.read().unwrap().get(&flags) {
+            return Ok(PsoRef::Owned(cached.clone()));
+        }
+        let desc = spec.compile_mu.lock().unwrap();
+        if let Some(cached) = spec.native_spec.read().unwrap().get(&flags) {
+            return Ok(PsoRef::Owned(cached.clone()));
+        }
+        let bytes = flags.to_le_bytes();
+        let overrides = [(
+            dxil_metal::native_dxil::PF_SPEC_FLAGS_FC_NAME,
+            MTLDataType::UInt,
+            bytes.as_slice(),
+        )];
+        let f = super::specialized_function_descriptor_with_tbuf(
+            &spec.lib,
+            &self.shader.function_name,
+            &self.shader,
+            &overrides,
+            (0, 0),
+        );
+        desc.setComputeFunctionDescriptor(Some(&f));
+        let salt = 0x5046_5350_4543_0000_u128 ^ (u128::from(flags).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        let cache_key = spec.base_cache_key ^ salt;
+        let (new_pso, _) = pso_cache()?
+            .compute_pipeline_with_meta(Some(cache_key), &desc)
+            .map_err(|e| format!("compute pipeline (native spec {flags:#x}): {e}"))?;
+        if let Some(wave) = spec.wave {
+            wave.check(new_pso.threadExecutionWidth()).map_err(|e| e.to_string())?;
+        }
+        spec.native_spec.write().unwrap().insert(flags, new_pso.clone());
+        Ok(PsoRef::Owned(new_pso))
     }
 
     #[cold]
@@ -572,8 +626,13 @@ impl ComputePipeline {
             PipelineBuildReason::Create,
             build_meta,
         );
-        let tbuf_spec =
-            needs_tbuf_spec_tracker(has_tbuf_r, has_tbuf_w, read_vol, write_vol).then(|| {
+        let has_native_spec = shader.reflection.function_constants.iter().any(|c| {
+            c.name == dxil_metal::native_dxil::PF_SPEC_FLAGS_FC_NAME
+                && c.ty == dxil_metal::native_dxil::PF_SPEC_FLAGS_MTL_TYPE
+        });
+        let tbuf_spec = (needs_tbuf_spec_tracker(has_tbuf_r, has_tbuf_w, read_vol, write_vol)
+            || has_native_spec)
+            .then(|| {
                 Arc::new(ComputeTbufSpec {
                     wave,
                     has_read: has_tbuf_r,
@@ -590,6 +649,8 @@ impl ComputePipeline {
                     compile_mu: Mutex::new(desc),
                     override_pso: RwLock::new(None),
                     retired: Mutex::new(Vec::new()),
+                    has_native_spec,
+                    native_spec: RwLock::new(std::collections::HashMap::new()),
                 })
             });
         let slot_plans = super::StageSlotPlans::from_access(&access);
@@ -769,8 +830,13 @@ impl ComputePipeline {
             PipelineBuildReason::Create,
             build_meta,
         );
-        let tbuf_spec =
-            needs_tbuf_spec_tracker(has_tbuf_r, has_tbuf_w, read_vol, write_vol).then(|| {
+        let has_native_spec = shader.reflection.function_constants.iter().any(|c| {
+            c.name == dxil_metal::native_dxil::PF_SPEC_FLAGS_FC_NAME
+                && c.ty == dxil_metal::native_dxil::PF_SPEC_FLAGS_MTL_TYPE
+        });
+        let tbuf_spec = (needs_tbuf_spec_tracker(has_tbuf_r, has_tbuf_w, read_vol, write_vol)
+            || has_native_spec)
+            .then(|| {
                 Arc::new(ComputeTbufSpec {
                     wave: None,
                     has_read: has_tbuf_r,
@@ -787,6 +853,8 @@ impl ComputePipeline {
                     compile_mu: Mutex::new(desc),
                     override_pso: RwLock::new(None),
                     retired: Mutex::new(Vec::new()),
+                    has_native_spec,
+                    native_spec: RwLock::new(std::collections::HashMap::new()),
                 })
             });
         let access = ComputeAccess::opaque();

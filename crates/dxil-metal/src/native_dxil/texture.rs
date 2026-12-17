@@ -619,7 +619,23 @@ fn emit_slot(
             )
             .unwrap();
         }
-        writeln!(s, "    if (!is_null_texture(t.tex)) {{").unwrap();
+        let spec_non_null = plan.function_constants
+            && selected.is_none()
+            && r.count == Some(1)
+            && r.index_value.is_none()
+            && !r.guarded_index()
+            && !r.guarded_heap();
+        if spec_non_null {
+            writeln!(
+                s,
+                "    if (({} & {}u) != 0u || !is_null_texture(t.tex)) {{",
+                super::PF_SPEC_FLAGS_FC_NAME,
+                super::PF_SPEC_ALL_NON_NULL
+            )
+            .unwrap();
+        } else {
+            writeln!(s, "    if (!is_null_texture(t.tex)) {{").unwrap();
+        }
     }
     match op {
         63..=65 => explicit::emit(s, ir, plan, i, op)?,

@@ -19,8 +19,12 @@ fn profile_parses_strict_default_and_compat_and_rejects_unknown() {
     assert!(!Passes::NONE.compat);
     assert!(!Passes::default().compat);
     assert!(!Passes::default().rtz_half_pack);
+    assert!(!Passes::default().function_constants);
+    assert!(!Passes::default().no_fragment_faults);
     assert!(Passes::compat(false).compat);
     assert!(!Passes::compat(false).rtz_half_pack);
+    assert!(Passes::compat(false).function_constants);
+    assert!(Passes::compat(false).no_fragment_faults);
     assert!(Passes::compat(true).rtz_half_pack);
 }
 
@@ -216,4 +220,229 @@ fn native_cache_target_and_namespace_separate_compat_from_strict() {
         k_strict,
         crate::native::recorded_native_namespace_for("b", 42, Profile::Strict)
     );
+}
+
+fn indexed_draw_layout() -> std::sync::Arc<RootSignature> {
+    root(vec![
+        Param::Constants {
+            shader_register: 0,
+            register_space: 0,
+            num_32bit_values: 4,
+        },
+        Param::DescriptorTable(vec![range(Class::Srv, 0, 1, 0)]),
+        Param::DescriptorTable(vec![DescriptorRange {
+            register_space: 2,
+            ..range(Class::Srv, 0, 65, 2)
+        }]),
+        Param::DescriptorTable(vec![DescriptorRange {
+            register_space: 1,
+            ..range(Class::Srv, 0, 65, 1)
+        }]),
+        Param::DescriptorTable(vec![range(Class::Sampler, 0, 1, 0)]),
+    ])
+}
+
+#[test]
+fn spec_flags_constant_gates_checks_and_preserves_root_unwrapping() {
+    let opts = CompileOptions::default();
+
+    // Helper contract for provenance / pipeline validators.
+    let mut r = ShaderReflection {
+        stage: ShaderStage::Compute,
+        function_name: "main".into(),
+        resources: vec![],
+        needs_function_constants: false,
+        function_constants: vec![],
+        info: StageInfo::None,
+        json: String::new(),
+    };
+    assert!(allows_native_function_constants(&r));
+    r.needs_function_constants = true;
+    assert!(!allows_native_function_constants(&r));
+    r.function_constants.push(crate::FunctionConstant {
+        name: PF_SPEC_FLAGS_FC_NAME.into(),
+        ty: PF_SPEC_FLAGS_MTL_TYPE,
+    });
+    assert!(allows_native_function_constants(&r));
+    r.function_constants[0].ty = 29;
+    assert!(!allows_native_function_constants(&r));
+    r.function_constants[0].ty = PF_SPEC_FLAGS_MTL_TYPE;
+    r.function_constants[0].name = "other".into();
+    assert!(!allows_native_function_constants(&r));
+
+    // A shader with only a UAV buffer emits no `pf_spec_flags` constant.
+    let rs_uav = root(vec![storage::uav(0)]);
+    let uav_only = translate_with_profile(
+        &CompileRequest::new(FLOAT_THRESHOLDS, Some(&rs_uav), &opts),
+        Profile::Compat,
+        false,
+    )
+    .unwrap();
+    assert!(!uav_only.reflection.needs_function_constants);
+    assert!(uav_only.reflection.function_constants.is_empty());
+    assert!(!uav_only.msl.contains(PF_SPEC_FLAGS_FC_NAME));
+
+    // Mip-projected shader gates `pf_project` while still unwrapping `pf_mips->original`.
+    let mip_rs = root(vec![
+        Param::Descriptor(
+            RootDescriptorKind::Cbv,
+            RootDescriptor {
+                shader_register: 1,
+                register_space: 0,
+                flags: 2,
+            },
+        ),
+        Param::DescriptorTable(vec![range(Class::Srv, 2, 1, 1), range(Class::Uav, 1, 1, 3)]),
+        Param::DescriptorTable(vec![range(Class::Sampler, 3, 1, 0)]),
+    ]);
+    let mip_dxil = include_bytes!("../fixtures/mip_fixed.dxil");
+    let mip_strict = translate(&CompileRequest::new(mip_dxil, Some(&mip_rs), &opts)).unwrap();
+    assert!(!mip_strict.reflection.needs_function_constants);
+    let mip_compat = translate_with_profile(
+        &CompileRequest::new(mip_dxil, Some(&mip_rs), &opts),
+        Profile::Compat,
+        false,
+    )
+    .unwrap();
+    assert!(mip_compat.reflection.needs_function_constants);
+    assert!(allows_native_function_constants(&mip_compat.reflection));
+    assert!(mip_compat
+        .msl
+        .contains("constant uint pf_spec_flags [[function_constant(0)]];"));
+    assert!(mip_compat.msl.contains("root = pf_mips->original;"));
+    assert!(mip_compat.msl.contains(&format!(
+        "({PF_SPEC_FLAGS_FC_NAME} & {PF_SPEC_NO_MIP_PROJECT}u) == 0u"
+    )));
+    assert!(mip_compat.msl.contains(&format!(
+        "({PF_SPEC_FLAGS_FC_NAME} & {PF_SPEC_ALL_NON_NULL}u) != 0u"
+    )));
+    assert!(mip_compat.msl.contains(&format!(
+        "({PF_SPEC_FLAGS_FC_NAME} & {PF_SPEC_ZERO_BIAS}u) != 0u"
+    )));
+    assert!(mip_compat.msl.contains(&format!(
+        "({PF_SPEC_FLAGS_FC_NAME} & {PF_SPEC_ZERO_MIN_LOD}u) != 0u"
+    )));
+
+    // Strict mode with opt-in `function_constants` gates packed filter & sampler limits too.
+    let mip_strict_fc = translate_with_passes(
+        &CompileRequest::new(mip_dxil, Some(&mip_rs), &opts),
+        Passes {
+            function_constants: true,
+            ..Passes::NONE
+        },
+    )
+    .unwrap();
+    assert!(mip_strict_fc.msl.contains(&format!(
+        "({PF_SPEC_FLAGS_FC_NAME} & {PF_SPEC_NO_PACKED_FILTER}u)"
+    )));
+    assert!(mip_strict_fc.msl.contains(&format!(
+        "({PF_SPEC_FLAGS_FC_NAME} & {PF_SPEC_ORDINARY_SAMPLER}u)"
+    )));
+
+    // Inactive-SRV shader gates `pf_exclude0` while still unwrapping `pf_args->original`.
+    let inactive_rs = root(vec![
+        Param::DescriptorTable(vec![range(Class::Srv, 5, 2, 1), range(Class::Uav, 0, 1, 4)]),
+        Param::DescriptorTable(vec![range(Class::Cbv, 2, 1, 3)]),
+    ]);
+    let inactive_dxil = include_bytes!("../fixtures/inactive.dxil");
+    let inactive_compat = translate_with_profile(
+        &CompileRequest::new(inactive_dxil, Some(&inactive_rs), &opts),
+        Profile::Compat,
+        false,
+    )
+    .unwrap();
+    assert!(inactive_compat.msl.contains("root = pf_args->original;"));
+    assert!(inactive_compat.msl.contains(&format!(
+        "({PF_SPEC_FLAGS_FC_NAME} & {PF_SPEC_NO_INACTIVE}u) == 0u"
+    )));
+    assert!(inactive_compat.msl.contains(&format!(
+        "({PF_SPEC_FLAGS_FC_NAME} & {PF_SPEC_CBV_IN_BOUNDS}u) != 0u"
+    )));
+}
+
+#[test]
+fn compat_fragment_drops_fault_atomics_and_enables_early_z_when_safe() {
+    let rs = indexed_draw_layout();
+    let opts = CompileOptions::default();
+
+    // Indexed-texture fragment shader without discard -> early-Z enabled, no faults/atomics/votes.
+    for (name, bytes) in [
+        ("coordinates", include_bytes!("../fixtures/indexed_draw.coordinates.dxil").as_slice()),
+        ("levels", include_bytes!("../fixtures/indexed_draw.levels.dxil").as_slice()),
+        ("gradients", include_bytes!("../fixtures/indexed_draw.gradients.dxil").as_slice()),
+    ] {
+        let req = CompileRequest::new(bytes, Some(&rs), &opts);
+        let strict = translate(&req).unwrap();
+        assert!(strict.msl.contains("pf_indexed_fault"), "{name} strict");
+        assert!(!strict.msl.contains("[[early_fragment_tests]]"), "{name} strict");
+
+        let compat = translate_with_profile(&req, Profile::Compat, false).unwrap();
+        assert!(compat.msl.contains("[[early_fragment_tests]]"), "{name} compat");
+        assert!(compat.msl.contains("pf_null_slot"), "{name} compat");
+        assert!(!compat.msl.contains("pf_indexed_fault"), "{name} compat");
+        assert!(!compat.msl.contains("atomic_fetch_"), "{name} compat");
+        assert!(!compat.msl.contains("quad_any("), "{name} compat");
+        assert!(!compat.msl.contains("quad_ballot("), "{name} compat");
+        assert!(!compat.msl.contains("discard_fragment()"), "{name} compat");
+        // Guarded/indexed textures must retain their null check even under ALL_NON_NULL.
+        assert!(compat.msl.contains("if (!is_null_texture(t.tex))"), "{name} compat");
+        assert!(compat.fragment_gradients.is_empty(), "{name} compat");
+    }
+
+    // Fragment shader with `discard` keeps no `[[early_fragment_tests]]`, still drops fault atomics.
+    let ps = include_bytes!("../fixtures/indexed_draw.ps.dxil");
+    let ps_compat = translate_with_profile(
+        &CompileRequest::new(ps, Some(&rs), &opts),
+        Profile::Compat,
+        false,
+    )
+    .unwrap();
+    assert!(!ps_compat.msl.contains("[[early_fragment_tests]]"));
+    assert!(!ps_compat.msl.contains("pf_indexed_fault"));
+    assert!(!ps_compat.msl.contains("atomic_fetch_"));
+    assert!(!ps_compat.msl.contains("quad_any("));
+    assert!(!ps_compat.msl.contains("quad_ballot("));
+    assert!(ps_compat.msl.contains("pf_null_slot"));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "requires the Xcode macOS Metal 4 toolchain"]
+fn compile_compat_fixtures_with_metal_toolchain() {
+    use crate::spirv_metal::MetalToolchain;
+    let target = crate::native::target_for_profile(Profile::Compat).unwrap();
+    let tools = MetalToolchain::discover(target).unwrap();
+    let opts = CompileOptions::default();
+    let draw_rs = indexed_draw_layout();
+    for (name, bytes, rs) in [
+        ("coordinates", include_bytes!("../fixtures/indexed_draw.coordinates.dxil").as_slice(), &draw_rs),
+        ("levels", include_bytes!("../fixtures/indexed_draw.levels.dxil").as_slice(), &draw_rs),
+        ("gradients", include_bytes!("../fixtures/indexed_draw.gradients.dxil").as_slice(), &draw_rs),
+        ("ps", include_bytes!("../fixtures/indexed_draw.ps.dxil").as_slice(), &draw_rs),
+        ("gather_switch", include_bytes!("../fixtures/gather_switch.dxil").as_slice(), &gather::signature()),
+        ("gather_color", gather::COLOR, &gather::signature()),
+    ] {
+        let out = translate_with_profile(
+            &CompileRequest::new(bytes, Some(rs), &opts),
+            Profile::Compat,
+            target.msl.rtz_fp_conversion,
+        )
+        .unwrap();
+        let lib = tools
+            .compile(&out.msl)
+            .unwrap_or_else(|e| panic!("{name} failed to compile: {e}"));
+        assert!(lib.starts_with(b"MTLB"), "{name}");
+    }
+    let shapes_rs = root(vec![
+        Param::DescriptorTable(vec![range(Class::Srv, 0, 8, 0)]),
+        Param::DescriptorTable(vec![range(Class::Sampler, 0, 2, 0)]),
+    ]);
+    let shapes = translate_with_profile(
+        &CompileRequest::new(SAMPLER_SHAPES, Some(&shapes_rs), &opts),
+        Profile::Compat,
+        target.msl.rtz_fp_conversion,
+    )
+    .unwrap();
+    let lib = tools.compile(&shapes.msl).unwrap();
+    assert!(lib.starts_with(b"MTLB"));
 }

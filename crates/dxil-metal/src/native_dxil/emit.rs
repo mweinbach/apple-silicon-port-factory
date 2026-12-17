@@ -418,6 +418,7 @@ pub(super) fn source_reporting(
             ir,
             plan.access.iter().any(|a| a.guarded_raw),
             plan.page_runs.grouped(),
+            plan.no_fragment_faults,
         );
         if plan.directory_owner {
             s.push_str(super::indexed::draw::DENSE_DIRECTORY);
@@ -445,7 +446,7 @@ pub(super) fn source_reporting(
         super::mip::declaration(&mut s, r)?;
         "pf_arguments"
     } else if let Some(first) = indexed {
-        super::indexed::declaration(&mut s, ir, first.guarded_raw, false);
+        super::indexed::declaration(&mut s, ir, first.guarded_raw, false, false);
         "pf_arguments"
     } else if !inactive.is_empty() {
         super::inactive::declaration(&mut s);
@@ -473,7 +474,7 @@ pub(super) fn source_reporting(
     .unwrap();
     wave::compute_ids(&mut s, ir)?;
     let exit = if let Some((r, guard)) = projection {
-        super::mip::prologue(&mut s, r, guard);
+        super::mip::prologue(&mut s, r, guard, plan.function_constants);
         super::mip::exit()
     } else if !inactive.is_empty() {
         super::inactive::prologue(&mut s, &inactive, plan)?;
@@ -543,7 +544,10 @@ pub(super) fn indexed_helpers(
     ir: &Shader,
     plan: &Plan,
 ) -> Result<Option<std::collections::BTreeSet<Id>>> {
-    if plan.indexed_draw().is_some() && super::graphics::uses_derivatives(ir) {
+    if !plan.no_fragment_faults
+        && plan.indexed_draw().is_some()
+        && super::graphics::uses_derivatives(ir)
+    {
         Ok(Some(flow::masked_schedule(ir)?.before_last_gradient(ir)))
     } else {
         Ok(None)
@@ -573,13 +577,19 @@ fn body_reporting(
     // undefined edge copy without the same proof on the final graph.
     let guards = super::guards::verify(ir)?;
     let helpers = indexed_helpers(ir, plan)?;
-    let gradients = gradients::lower(ir, plan, helpers.as_ref())?;
+    let gradients = if plan.no_fragment_faults {
+        std::collections::BTreeMap::new()
+    } else {
+        gradients::lower(ir, plan, helpers.as_ref())?
+    };
     let track_output = gradients.values().any(|site| site.final_selection);
     if track_output {
         s.push_str("  bool pf_output_lane = !quad_is_helper_thread();\n");
     }
     let indexed = plan.access.iter().any(|a| a.guarded_index());
-    let vote = if plan.indexed_draw().is_some() {
+    let vote = if plan.no_fragment_faults {
+        None
+    } else if plan.indexed_draw().is_some() {
         helpers.as_ref().map(|_| super::indexed::Vote::Quad)
     } else if indexed {
         super::indexed::Vote::for_shader(ir)
@@ -1515,27 +1525,135 @@ fn instruction_inner(
                     .get(&id)
                     .ok_or_else(|| invalid("missing verified load lanes"))?;
                 let mask = plan.entry_words.mask(id, mask);
-                for j in 0..4 {
-                    if mask & (1 << j) != 0 {
-                        let component =
-                            if matches!(ty, Ty::CBuffer(Scalar::F32) | Ty::Resource(Scalar::F32)) {
-                                "float"
-                            } else {
-                                "uint"
-                            };
-                        let load = if let Some(start) = row {
-                            format!("words[{}]", start + j)
-                        } else if prepared {
-                            format!("p[(base >> 2) + {j}ul]")
-                        } else if let Some(bounds) = bounds {
-                            bounds.load(j)?
-                        } else if let Some(words) = words {
-                            words.load(j)
+                let component =
+                    if matches!(ty, Ty::CBuffer(Scalar::F32) | Ty::Resource(Scalar::F32)) {
+                        "float"
+                    } else {
+                        "uint"
+                    };
+                let plain_pf = prefix == "pf"
+                    && row.is_none()
+                    && !prepared
+                    && bounds.is_none()
+                    && words.is_none();
+                let singleton = r.count == Some(1)
+                    && r.index_value.is_none()
+                    && !r.guarded_index()
+                    && !r.guarded_heap();
+                let last_lane = (0..4u32).rev().find(|&j| mask & (1 << j) != 0);
+                let (inline_cbv, spec_cbv) = if plain_pf && singleton && r.class == Class::Cbv {
+                    if let (Kind::ConstantBuffer { bytes }, Ok(cb_row), Some(last)) =
+                        (r.kind, ir.uint(i.args[1]), last_lane)
+                    {
+                        let end = u64::from(cb_row) * 16 + u64::from(last + 1) * 4;
+                        if (plan.compat || plan.function_constants)
+                            && matches!(r.binding, Binding::Constants { words: cw, .. } if end <= u64::from(cw) * 4)
+                        {
+                            (Some(cb_row * 4), None)
+                        } else if plan.function_constants
+                            && matches!(r.binding, Binding::Table { .. } | Binding::Root { .. })
+                            && end <= u64::from(bytes)
+                        {
+                            (None, Some(cb_row * 4))
                         } else {
-                            format!("{prefix}_load(p, size, base + {}ul)", j * 4)
-                        };
-                        let word = super::inactive::loaded(s, plan, id, j, load);
-                        writeln!(s, "    v{id}[{j}] = as_type<{component}>({word});").unwrap();
+                            (None, None)
+                        }
+                    } else {
+                        (None, None)
+                    }
+                } else {
+                    (None, None)
+                };
+                let non_null_bit = if plan.function_constants && plain_pf && singleton {
+                    match (r.class, r.binding) {
+                        (Class::Srv, Binding::Table { .. } | Binding::Root { .. }) => {
+                            Some(super::PF_SPEC_SRV_NON_NULL)
+                        }
+                        (Class::Cbv, Binding::Table { .. } | Binding::Root { .. }) => {
+                            Some(super::PF_SPEC_CBV_IN_BOUNDS)
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                let safe_stride = !matches!(r.kind, Kind::Structured { stride } if stride > 65536);
+                let coalesce_multi = plan.compat
+                    && plain_pf
+                    && safe_stride
+                    && mask.count_ones() >= 2
+                    && inline_cbv.is_none()
+                    && spec_cbv.is_none()
+                    && plan.inactive_tests.is_empty();
+                if coalesce_multi {
+                    let last_end = u64::from(last_lane.unwrap() + 1) * 4;
+                    let non_null = match non_null_bit {
+                        Some(bit) => format!(
+                            "(({} & {bit}u) != 0u || p != nullptr)",
+                            super::PF_SPEC_FLAGS_FC_NAME
+                        ),
+                        None => "p != nullptr".to_owned(),
+                    };
+                    writeln!(
+                        s,
+                        "    if ({non_null} && base + {last_end}ul <= size) {{"
+                    )
+                    .unwrap();
+                    for j in 0..4u32 {
+                        if mask & (1 << j) != 0 {
+                            writeln!(
+                                s,
+                                "      v{id}[{j}] = as_type<{component}>(p[(base >> 2) + {j}ul]);"
+                            )
+                            .unwrap();
+                        }
+                    }
+                    s.push_str("    } else {\n");
+                    for j in 0..4u32 {
+                        if mask & (1 << j) != 0 {
+                            writeln!(
+                                s,
+                                "      v{id}[{j}] = as_type<{component}>(pf_load(p, size, base + {}ul));",
+                                j * 4
+                            )
+                            .unwrap();
+                        }
+                    }
+                    s.push_str("    }\n");
+                } else {
+                    for j in 0..4u32 {
+                        if mask & (1 << j) != 0 {
+                            let load = if let Some(start) = row {
+                                format!("words[{}]", start + j)
+                            } else if prepared {
+                                format!("p[(base >> 2) + {j}ul]")
+                            } else if let Some(bounds) = bounds {
+                                bounds.load(j)?
+                            } else if let Some(words) = words {
+                                words.load(j)
+                            } else if let Some(start) = inline_cbv {
+                                format!("p[{}ul]", start + j)
+                            } else if let Some(start) = spec_cbv {
+                                format!(
+                                    "(({} & {}u) != 0u ? p[{}ul] : pf_load(p, size, base + {}ul))",
+                                    super::PF_SPEC_FLAGS_FC_NAME,
+                                    super::PF_SPEC_CBV_IN_BOUNDS,
+                                    start + j,
+                                    j * 4
+                                )
+                            } else if let Some(bit) = non_null_bit.filter(|_| safe_stride) {
+                                format!(
+                                    "(({} & {bit}u) != 0u ? (base + {}ul <= size ? p[(base >> 2) + {j}ul] : 0u) : pf_load(p, size, base + {}ul))",
+                                    super::PF_SPEC_FLAGS_FC_NAME,
+                                    j * 4 + 4,
+                                    j * 4
+                                )
+                            } else {
+                                format!("{prefix}_load(p, size, base + {}ul)", j * 4)
+                            };
+                            let word = super::inactive::loaded(s, plan, id, j, load);
+                            writeln!(s, "    v{id}[{j}] = as_type<{component}>({word});").unwrap();
+                        }
                     }
                 }
             } else {

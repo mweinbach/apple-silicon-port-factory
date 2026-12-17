@@ -302,14 +302,20 @@ fn mark(ir: &Shader, plan: &mut Plan, fragment: bool) {
     }
 }
 
-pub(super) fn declaration(s: &mut String, ir: &Shader, raw: bool, grouped: bool) {
+pub(super) fn declaration(
+    s: &mut String,
+    ir: &Shader,
+    raw: bool,
+    grouped: bool,
+    no_faults: bool,
+) {
     // Keep the first-fault atomic arbitration out of the hot paths.
     let qualifier = if grouped {
         "static __attribute__((noinline))"
     } else {
         "inline"
     };
-    if Vote::for_shader(ir) == Some(Vote::Group) {
+    if !no_faults && Vote::for_shader(ir) == Some(Vote::Group) {
         s.push_str(vote::GROUP_ANY);
     }
     writeln!(s, "struct PFIndexedPage {{ uint mask; uint first; uint nulls; }};
@@ -320,20 +326,26 @@ struct PFIndexedDispatch {{
     constant ulong* views;
     device atomic_uint* report;
 }};
-static_assert(sizeof(PFIndexedPage) == {} && sizeof(PFIndexedDispatch) == {}, \"indexed ABI\");
-{qualifier} void pf_indexed_fault(constant PFIndexedDispatch* d, uint reg) {{
+static_assert(sizeof(PFIndexedPage) == {} && sizeof(PFIndexedDispatch) == {}, \"indexed ABI\");",
+        size_of::<Page>(), size_of::<Dispatch>()
+    ).unwrap();
+    if no_faults {
+        s.push_str("constant ulong pf_null_slot[3] = {0ul, 0ul, 0ul};\n");
+    } else {
+        writeln!(s, "{qualifier} void pf_indexed_fault(constant PFIndexedDispatch* d, uint reg) {{
     if (d == nullptr) return;
     uint old = atomic_fetch_or_explicit(d->report, {FAILED}u, memory_order_relaxed);
     if ((old & {FAILED}u) == 0u)
         atomic_store_explicit(d->report + 1, reg, memory_order_relaxed);
-}}
-inline bool pf_indexed_slot(constant PFIndexedDispatch* d, uint i, thread uint& slot, thread bool& empty) {{
+}}").unwrap();
+    }
+    writeln!(s, "inline bool pf_indexed_slot(constant PFIndexedDispatch* d, uint i, thread uint& slot, thread bool& empty) {{
     PFIndexedPage page = d->pages[i >> 5];
     uint bit = 1u << (i & 31u);
     empty = (page.nulls & bit) != 0u;
     slot = page.first + popcount(page.mask & (bit - 1u));
     return empty || (page.mask & bit) != 0u;
-}}", size_of::<Page>(), size_of::<Dispatch>()).unwrap();
+}}").unwrap();
     if raw {
         indexed_raw::declaration(s);
     }

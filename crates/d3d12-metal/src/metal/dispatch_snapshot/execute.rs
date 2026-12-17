@@ -48,7 +48,11 @@ fn size([x, y, z]: [u32; 3]) -> MTLSize {
     MTLSize { width: x as usize, height: y as usize, depth: z as usize }
 }
 
-fn pipeline_state(s: &Snapshot, k: &Kernel) -> Result<Retained<pipeline::MtlComputePipeline>, String> {
+fn pipeline_state(
+    s: &Snapshot,
+    k: &Kernel,
+    spec_flags: Option<u32>,
+) -> Result<Retained<pipeline::MtlComputePipeline>, String> {
     let d = device().ok_or("no Metal 4 device")?;
     let data = dispatch2::DispatchData::from_bytes(&k.metallib);
     let lib = d.dev.newLibraryWithData_error(&data).map_err(|e| format!("loading replay metallib: {e}"))?;
@@ -77,8 +81,23 @@ fn pipeline_state(s: &Snapshot, k: &Kernel) -> Result<Retained<pipeline::MtlComp
     if let Some(name) = constants.keys().next() {
         return Err(format!("unknown function constant {name} for {}", k.entry));
     }
-    let f =
-        pipeline::specialize_constants(&lib, &k.entry, k.needs_constants, &k.constants, &[], k.tbuf_masks);
+    let spec_bytes = spec_flags.map(u32::to_le_bytes);
+    let overrides: &[(&str, MTLDataType, &[u8])] = match &spec_bytes {
+        Some(bytes) => &[(
+            dxil_metal::native_dxil::PF_SPEC_FLAGS_FC_NAME,
+            MTLDataType::UInt,
+            bytes.as_slice(),
+        )],
+        None => &[],
+    };
+    let f = pipeline::specialize_constants(
+        &lib,
+        &k.entry,
+        k.needs_constants,
+        &k.constants,
+        overrides,
+        k.tbuf_masks,
+    );
     let desc = MTL4ComputePipelineDescriptor::new();
     desc.setComputeFunctionDescriptor(Some(&f));
     let total = k.threads.iter().product::<u32>() as usize;
@@ -616,16 +635,222 @@ fn native_kernel(s: &Snapshot, shader: &CompiledShader) -> Result<Kernel, String
     Kernel::from_shader(shader, (0, 0))
 }
 
+/// Derive the conservative `pf_spec_flags` specialization bitmask for a fixed
+/// snapshot and native DXIL shader. Returns `None` when the shader does not
+/// declare `pf_spec_flags`, and clears any bit that cannot be proven from the
+/// captured descriptors and placements.
+pub(super) fn snapshot_spec_flags(
+    s: &Snapshot,
+    slots: &[Slot],
+    rs: &RootSignature,
+    shader: &CompiledShader,
+) -> Option<u32> {
+    use dxil_metal::native_dxil as nd;
+    let uses_fc = shader
+        .reflection
+        .function_constants
+        .iter()
+        .any(|c| c.name == nd::PF_SPEC_FLAGS_FC_NAME && c.ty == nd::PF_SPEC_FLAGS_MTL_TYPE);
+    if !uses_fc {
+        return None;
+    }
+    let Some(NativeBindings::Dxil(access)) = &shader.native_bindings else {
+        return Some(0);
+    };
+    if s.requires_guarded_replay() || slots.len() != s.bindings.len() {
+        return Some(0);
+    }
+    let mut flags = nd::PF_SPEC_ALL_NON_NULL
+        | nd::PF_SPEC_ZERO_BIAS
+        | nd::PF_SPEC_ZERO_MIN_LOD
+        | nd::PF_SPEC_NO_PACKED_FILTER
+        | nd::PF_SPEC_NO_MIP_PROJECT
+        | nd::PF_SPEC_NO_INACTIVE
+        | nd::PF_SPEC_ORDINARY_SAMPLER
+        | nd::PF_SPEC_CBV_IN_BOUNDS
+        | nd::PF_SPEC_SRV_NON_NULL;
+    let mut uav_resources = HashSet::new();
+    let mut uav_placements = Vec::new();
+    for (&slot, b) in slots.iter().zip(&s.bindings) {
+        if slot.class == Class::Uav {
+            let rid = match b {
+                Binding::Root { resource, .. } => Some(*resource),
+                Binding::Table {
+                    descriptor: Descriptor::Texture { resource, .. } | Descriptor::Buffer { resource, .. },
+                    ..
+                } => Some(*resource),
+                _ => None,
+            };
+            if let Some(rid) = rid {
+                uav_resources.insert(rid);
+                if let Some(p) = s.resources.get(rid as usize).and_then(|r| r.placement) {
+                    uav_placements.push(p);
+                }
+            }
+        }
+    }
+    let overlaps_uav = |rid: u32| -> bool {
+        if uav_resources.contains(&rid) {
+            return true;
+        }
+        if let Some(p) = s.resources.get(rid as usize).and_then(|r| r.placement) {
+            return uav_placements
+                .iter()
+                .any(|u| u.heap == p.heap && p.start < u.end && u.start < p.end);
+        }
+        false
+    };
+    let mut cbv_required: HashMap<(u32, u32), u32> = HashMap::new();
+    let mut has_inactive = false;
+    let mut mip_guarded = HashSet::new();
+    for a in access {
+        if a.inactive.is_some() {
+            has_inactive = true;
+        }
+        if a.mip_guard.is_some() {
+            mip_guarded.insert((a.space, a.register));
+        }
+        if a.class == Class::Cbv
+            && a.count == Some(1)
+            && matches!(a.binding, nd::Binding::Table { .. } | nd::Binding::Root { .. })
+        {
+            if let nd::ResourceKind::ConstantBuffer { bytes } = a.kind {
+                cbv_required
+                    .entry((a.space, a.register))
+                    .and_modify(|e| *e = (*e).max(bytes))
+                    .or_insert(bytes);
+            } else {
+                flags &= !nd::PF_SPEC_CBV_IN_BOUNDS;
+            }
+        }
+    }
+    if has_inactive && s.validated_exclusion().unwrap_or(true) {
+        flags &= !(nd::PF_SPEC_NO_INACTIVE | nd::PF_SPEC_ALL_NON_NULL | nd::PF_SPEC_SRV_NON_NULL);
+    }
+    let check_sampler = |d: &views::SamplerDesc, flags: &mut u32| {
+        if d.mip_lod_bias.to_bits() != 0 {
+            *flags &= !nd::PF_SPEC_ZERO_BIAS;
+        }
+        let (_, limits) = nd::sampler::native_border_words(
+            d.filter,
+            d.max_anisotropy,
+            d.min_lod,
+            d.max_lod,
+            d.address,
+            d.border,
+        );
+        if limits != 0 {
+            *flags &= !nd::PF_SPEC_ORDINARY_SAMPLER;
+        }
+    };
+    let mut cbv_seen = HashSet::new();
+    let mut mip_seen = HashSet::new();
+    for (&slot, b) in slots.iter().zip(&s.bindings) {
+        match (slot.source, b) {
+            (Source::StaticSampler(i), Binding::Embedded) => {
+                if let Some(ss) = rs.desc().static_samplers.get(i) {
+                    check_sampler(&binding::static_sampler_desc(ss), &mut flags);
+                } else {
+                    flags &= !(nd::PF_SPEC_ZERO_BIAS | nd::PF_SPEC_ORDINARY_SAMPLER);
+                }
+            }
+            (Source::Root(_), Binding::Root { resource, offset }) => {
+                let width = s.resources.get(*resource as usize).map_or(0, |r| r.desc.Width);
+                if width == 0 {
+                    flags &= !(nd::PF_SPEC_SRV_NON_NULL | nd::PF_SPEC_CBV_IN_BOUNDS);
+                }
+                if slot.class == Class::Cbv {
+                    cbv_seen.insert((slot.space, slot.register));
+                    if let Some(&req) = cbv_required.get(&(slot.space, slot.register)) {
+                        if width.saturating_sub(*offset) < u64::from(req) {
+                            flags &= !nd::PF_SPEC_CBV_IN_BOUNDS;
+                        }
+                    }
+                }
+            }
+            (Source::Table { .. }, Binding::Table { descriptor, .. }) => match descriptor {
+                Descriptor::Texture { resource, view, metadata, .. } => {
+                    if (*metadata as u32) != 0 {
+                        flags &= !nd::PF_SPEC_ZERO_MIN_LOD;
+                    }
+                    if (*metadata >> 32) != 0
+                        || views::packed_metadata(
+                            MTLPixelFormat(view.format),
+                            MTLTextureType(view.ty),
+                            view.swizzle,
+                            slot.class == Class::Srv,
+                        ) != 0
+                    {
+                        flags &= !nd::PF_SPEC_NO_PACKED_FILTER;
+                    }
+                    if slot.class == Class::Srv {
+                        if mip_guarded.contains(&(slot.space, slot.register)) {
+                            mip_seen.insert((slot.space, slot.register));
+                            if overlaps_uav(*resource) {
+                                flags &= !(nd::PF_SPEC_NO_MIP_PROJECT | nd::PF_SPEC_ALL_NON_NULL);
+                            }
+                        }
+                        if has_inactive && overlaps_uav(*resource) {
+                            flags &= !(nd::PF_SPEC_NO_INACTIVE | nd::PF_SPEC_ALL_NON_NULL);
+                        }
+                    }
+                }
+                Descriptor::Buffer { resource, offset, metadata, .. } => {
+                    let width = s.resources.get(*resource as usize).map_or(0, |r| r.desc.Width);
+                    if width == 0 {
+                        flags &= !(nd::PF_SPEC_SRV_NON_NULL | nd::PF_SPEC_CBV_IN_BOUNDS);
+                    }
+                    if slot.class == Class::Cbv {
+                        cbv_seen.insert((slot.space, slot.register));
+                        if let Some(&req) = cbv_required.get(&(slot.space, slot.register)) {
+                            let view_bytes = u64::from(*metadata as u32);
+                            if view_bytes < u64::from(req)
+                                || width.saturating_sub(*offset) < u64::from(req)
+                            {
+                                flags &= !nd::PF_SPEC_CBV_IN_BOUNDS;
+                            }
+                        }
+                    } else if slot.class == Class::Srv && has_inactive && overlaps_uav(*resource) {
+                        flags &= !(nd::PF_SPEC_NO_INACTIVE | nd::PF_SPEC_SRV_NON_NULL);
+                    }
+                }
+                Descriptor::Sampler(words) => check_sampler(&sampler_desc(*words), &mut flags),
+                _ => match slot.class {
+                    Class::Cbv => flags &= !nd::PF_SPEC_CBV_IN_BOUNDS,
+                    Class::Srv => {
+                        flags &= !(nd::PF_SPEC_ALL_NON_NULL
+                            | nd::PF_SPEC_SRV_NON_NULL
+                            | nd::PF_SPEC_NO_INACTIVE
+                            | nd::PF_SPEC_NO_MIP_PROJECT);
+                    }
+                    Class::Uav => flags &= !nd::PF_SPEC_ALL_NON_NULL,
+                    Class::Sampler => flags &= !(nd::PF_SPEC_ZERO_BIAS | nd::PF_SPEC_ORDINARY_SAMPLER),
+                },
+            },
+            (Source::Constants(_), Binding::Embedded) => {}
+            _ => flags = 0,
+        }
+    }
+    if cbv_required.keys().any(|k| !cbv_seen.contains(k)) {
+        flags &= !nd::PF_SPEC_CBV_IN_BOUNDS;
+    }
+    if mip_guarded.iter().any(|k| !mip_seen.contains(k)) {
+        flags &= !(nd::PF_SPEC_NO_MIP_PROJECT | nd::PF_SPEC_ALL_NON_NULL);
+    }
+    Some(flags)
+}
+
 fn checked_pipeline(
     s: &Snapshot,
     k: &Kernel,
     native: bool,
+    spec_flags: Option<u32>,
 ) -> Result<Retained<pipeline::MtlComputePipeline>, String> {
     k.validate()?;
     if k.threads != s.kernel.threads {
         return Err("candidate threadgroup differs from capture".into());
     }
-    let pso = pipeline_state(s, k)?;
+    let pso = pipeline_state(s, k, spec_flags)?;
     if native {
         ComputeWaveRequirement::from_dxil(&s.dxil)
             .and_then(|req| req.check(pso.threadExecutionWidth()))
@@ -640,10 +865,11 @@ fn run(
     layout: Layout<'_>,
     shader: Option<&CompiledShader>,
 ) -> Result<Vec<Vec<u8>>, String> {
-    let pso = checked_pipeline(s, k, shader.is_some())?;
-    let images = s.resources.iter().map(Image::restore).collect::<Result<Vec<_>, _>>()?;
     let rs = RootSignature::new_deferred(plan::signature(&s.root_signature)?);
     let slots = s.slots()?;
+    let spec_flags = shader.and_then(|sh| snapshot_spec_flags(s, &slots, &rs, sh));
+    let pso = checked_pipeline(s, k, shader.is_some(), spec_flags)?;
+    let images = s.resources.iter().map(Image::restore).collect::<Result<Vec<_>, _>>()?;
     let mut args = match layout {
         Layout::Compatible => compatible(s, &images, &slots, &rs, shader)?,
         Layout::Linear(locations) => linear(s, &images, &slots, &rs, locations)?,

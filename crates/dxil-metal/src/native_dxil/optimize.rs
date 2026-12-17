@@ -440,6 +440,16 @@ pub struct Passes {
     /// Lower non-precise `legacyF32ToF16` directly to `half(x)` (requires
     /// `-std=metal4.1 -fmetal-rtz-fp-conversion` at MSL compile time).
     pub rtz_half_pack: bool,
+    /// Guard static descriptor/sampler/guard checks with a single
+    /// `[[function_constant(0)]]` bitmask (`pf_spec_flags`, default `0` = all
+    /// checks enabled) so the Metal compiler dead-strips proven-unneeded checks
+    /// at PSO specialization time.
+    pub function_constants: bool,
+    /// In fragment shaders, redirect denied sparse indexed descriptor lookups to
+    /// an all-zero null slot instead of writing atomic fault reports, skip
+    /// software gradient widening, and emit `[[early_fragment_tests]]` when the
+    /// shader has no discard, depth/coverage output, or UAV writes/atomics.
+    pub no_fragment_faults: bool,
 }
 
 impl Passes {
@@ -646,16 +656,31 @@ impl Passes {
         unit_ratio: false,
         compat: false,
         rtz_half_pack: false,
+        function_constants: false,
+        no_fragment_faults: false,
     };
 
-    /// MSC-compatible game profile (hardware sampling/gather + fast-math where allowed).
+    /// MSC-compatible game profile (hardware sampling/gather, fast-math where
+    /// allowed, `pf_spec_flags` specialization, structured compute CFG/record
+    /// reads, and fault-free fragment early-Z).
     pub const fn compat(rtz_half_pack: bool) -> Self {
         Self {
             dead_values: true,
             narrow_reads: true,
             terminal_texture_writes: true,
+            direct_phi_edges: true,
+            group_guards: true,
+            branch_regions: true,
+            nested_branches: true,
+            direct_loop_exits: true,
+            carried_exits: true,
+            record_reads: true,
+            structured_words: true,
+            shared_vectors: true,
             compat: true,
             rtz_half_pack,
+            function_constants: true,
+            no_fragment_faults: true,
             ..Self::NONE
         }
     }
@@ -866,6 +891,8 @@ impl Default for Passes {
             unit_ratio: cfg!(feature = "experimental-unit-ratio"),
             compat: false,
             rtz_half_pack: false,
+            function_constants: false,
+            no_fragment_faults: false,
         }
     }
 }

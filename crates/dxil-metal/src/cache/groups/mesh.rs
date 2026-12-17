@@ -138,8 +138,7 @@ impl ShaderPipeline {
                     Some(crate::native::NativeBindings::Dxil(_))
                 ) || shader.reflection.stage != shader.stage
                     || shader.reflection.function_name != shader.function_name
-                    || shader.reflection.needs_function_constants
-                    || !shader.reflection.function_constants.is_empty()
+                    || !crate::native_dxil::allows_native_function_constants(&shader.reflection)
                     || !shader.reflection.json.is_empty())
             {
                 return Err(Error::Io(format!(

@@ -480,6 +480,17 @@ pub(in crate::native_dxil) fn select(
         s.push_str("  if (denied) return pf_rejected_vertex();\n}\n");
         return Ok(());
     }
+    if plan.no_fragment_faults && ir.graphics.as_ref().is_some_and(|g| !g.vertex) {
+        if quad {
+            s.push_str("  }\n");
+        }
+        if a.guarded_raw {
+            s.push_str("  if (denied) pf_selected = PFRawView{nullptr, 0ul};\n}\n");
+        } else {
+            s.push_str("  if (denied) pf_texture_slot = pf_null_slot;\n}\n");
+        }
+        return Ok(());
+    }
     if quad {
         // A helper cannot publish a diagnostic itself. Keep bypassed and
         // already discarded lanes at this vote, before any dependent gradient.

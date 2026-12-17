@@ -108,8 +108,10 @@ impl Kernel {
                 c.name.as_str(),
                 dxil_metal::air_tbuf::TBUF_READ_MASK_FC_NAME | dxil_metal::air_tbuf::TBUF_WRITE_MASK_FC_NAME
             );
+            let spec_flags = c.name == dxil_metal::native_dxil::PF_SPEC_FLAGS_FC_NAME;
             if !matches!(c.ty, 3..=56 | 81..=88 | 121..=124)
                 || (mask && c.ty != 85)
+                || (spec_flags && c.ty != dxil_metal::native_dxil::PF_SPEC_FLAGS_MTL_TYPE)
                 || c.name.is_empty()
                 || c.name.contains('\0')
                 || !names.insert(&c.name)

@@ -425,11 +425,20 @@ pub(super) fn prologue(s: &mut String, guards: &[Guard], plan: &Plan) -> Result<
     .unwrap();
     // In an ordinary indirect dispatch only the original table pointer
     // exists. Do not touch any private record unless the marker is present.
+    let spec = if plan.function_constants {
+        format!(
+            "({} & {}u) == 0u && ",
+            super::PF_SPEC_FLAGS_FC_NAME,
+            super::PF_SPEC_NO_INACTIVE
+        )
+    } else {
+        String::new()
+    };
     for g in guards {
         let n = g.group;
         writeln!(
             s,
-            "  bool pf_exclude{n} = pf_private && pf_args[{n}].report != nullptr;
+            "  bool pf_exclude{n} = {spec}pf_private && pf_args[{n}].report != nullptr;
   bool pf_checked{n} = false;"
         )
         .unwrap();

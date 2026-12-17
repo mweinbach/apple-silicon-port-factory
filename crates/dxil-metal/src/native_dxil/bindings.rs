@@ -743,6 +743,8 @@ pub(super) struct Plan {
     pub compat: bool,
     pub fast_math: bool,
     pub rtz_half_pack: bool,
+    pub function_constants: bool,
+    pub no_fragment_faults: bool,
     locations: BTreeMap<u32, ResourceLocation>,
 }
 
@@ -887,6 +889,8 @@ impl Plan {
             compat: false,
             fast_math: false,
             rtz_half_pack: false,
+            function_constants: false,
+            no_fragment_faults: false,
             locations: BTreeMap::new(),
         };
         if let Some(rs) = rs {
