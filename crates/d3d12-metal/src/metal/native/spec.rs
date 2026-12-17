@@ -283,6 +283,174 @@ pub(crate) fn live_flags(
     flags
 }
 
+/// True unless `PORT_TG_COALESCE=0` explicitly disables compiler-proven threadgroup coalescing.
+#[inline]
+pub(crate) fn tg_coalesce_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("PORT_TG_COALESCE")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map_or(true, |v| crate::metal::parse_bool_knob(&v))
+    })
+}
+
+/// Minimum remaining physical threadgroups after coalescing so the GPU stays saturated.
+const TG_COALESCE_MIN_PHYS_GROUPS: u64 = 128;
+
+/// Result of [`choose_coalesced_tg`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CoalescedDispatch {
+    /// Total grid threads for `dispatchThreads` when `!exact_groups`, or
+    /// physical threadgroup counts for `dispatchThreadgroups` when `exact_groups`.
+    pub(crate) grid: [u32; 3],
+    /// Physical `threadsPerThreadgroup`.
+    pub(crate) phys_tg: [u32; 3],
+    /// When `true`, `grid` divides the logical dispatch exactly and the caller
+    /// must dispatch via `dispatchThreadgroups` (no partial edge groups).
+    pub(crate) exact_groups: bool,
+}
+
+/// Compute a coalesced dispatch given a compiler-proven [`nd::TgCoalesce`] mode,
+/// declared DXIL `[numthreads]`, logical `Dispatch(x, y, z)` groups, and the
+/// compiled PSO's `maxTotalThreadsPerThreadgroup`. Returns `None` when
+/// coalescing would not widen the threadgroup (caller dispatches original
+/// `groups × orig_tg`).
+pub(crate) fn choose_coalesced_tg(
+    mode: nd::TgCoalesce,
+    orig_tg: [u32; 3],
+    groups: [u32; 3],
+    max_tg: usize,
+) -> Option<CoalescedDispatch> {
+    if !tg_coalesce_enabled() {
+        return None;
+    }
+    choose_coalesced_tg_with(mode, orig_tg, groups, max_tg, TG_COALESCE_MIN_PHYS_GROUPS)
+}
+
+fn choose_coalesced_tg_with(
+    mode: nd::TgCoalesce,
+    orig_tg: [u32; 3],
+    groups: [u32; 3],
+    max_tg: usize,
+    min_phys_groups: u64,
+) -> Option<CoalescedDispatch> {
+    if mode == nd::TgCoalesce::None {
+        return None;
+    }
+    let orig_total = orig_tg.into_iter().try_fold(1u32, u32::checked_mul)?;
+    let mode_cap = mode.max_threads(orig_total) as usize;
+    let total_groups = groups.into_iter().try_fold(1u64, |a, g| a.checked_mul(u64::from(g)))?;
+    let limit = u32::try_from(max_tg.min(mode_cap).min(1024)).ok()?;
+    if orig_total == 0 || orig_total >= limit || total_groups < min_phys_groups.saturating_mul(2) {
+        return None;
+    }
+    let grid = [
+        groups[0].checked_mul(orig_tg[0])?,
+        groups[1].checked_mul(orig_tg[1])?,
+        groups[2].checked_mul(orig_tg[2])?,
+    ];
+    match mode {
+        nd::TgCoalesce::None => None,
+        nd::TgCoalesce::Any(_) => {
+            let mut ptg = orig_tg;
+            let mut factor = 1u32;
+            let prefer_1d = orig_tg[1] == 1 && orig_tg[2] == 1;
+            while orig_total.saturating_mul(factor).saturating_mul(2) <= limit
+                && total_groups / u64::from(factor * 2) >= min_phys_groups
+            {
+                let mut best: Option<usize> = None;
+                for d in 0..3 {
+                    let dim_max = if d == 2 { 64 } else { 1024 };
+                    if ptg[d] * 2 > dim_max || ptg[d] >= grid[d] {
+                        continue;
+                    }
+                    best = match best {
+                        None => Some(d),
+                        Some(b) => {
+                            if prefer_1d && b == 0 {
+                                Some(0)
+                            } else if ptg[d] < ptg[b] {
+                                Some(d)
+                            } else {
+                                Some(b)
+                            }
+                        }
+                    };
+                }
+                let Some(d) = best else { break };
+                ptg[d] *= 2;
+                factor *= 2;
+            }
+            (factor > 1).then_some(CoalescedDispatch { grid, phys_tg: ptg, exact_groups: false })
+        }
+        nd::TgCoalesce::Outer(_) | nd::TgCoalesce::SimdPacked(_) => {
+            let outer = if orig_tg[2] > 1 {
+                2
+            } else if orig_tg[1] > 1 {
+                1
+            } else {
+                0
+            };
+            let dim_max = if outer == 2 { 64 } else { 1024 };
+            let k_cap = match mode {
+                nd::TgCoalesce::SimdPacked(m) => m,
+                _ => u32::MAX,
+            };
+            let mut k = 1u32;
+            while k * 2 <= k_cap
+                && orig_total.saturating_mul(k * 2) <= limit
+                && orig_tg[outer].saturating_mul(k * 2) <= dim_max
+                && orig_tg[outer].saturating_mul(k) < grid[outer]
+                && total_groups / u64::from(k * 2) >= min_phys_groups
+            {
+                k *= 2;
+            }
+            if k > 1 {
+                let mut ptg = orig_tg;
+                ptg[outer] *= k;
+                Some(CoalescedDispatch { grid, phys_tg: ptg, exact_groups: false })
+            } else {
+                None
+            }
+        }
+        nd::TgCoalesce::GroupPacked(max_k) => {
+            // Widen only the outermost non-1 dimension by an exact divisor so every
+            // 32-lane SIMDgroup preserves its original thread membership and lane
+            // order (required for shaders that assume intra-SIMD lockstep between
+            // shared-memory reads and writes) and `local_index / orig_total` maps
+            // cleanly to each replicated shared-memory slice.
+            let outer = if orig_tg[2] > 1 {
+                2
+            } else if orig_tg[1] > 1 {
+                1
+            } else {
+                0
+            };
+            let dim_max = if outer == 2 { 64 } else { 1024 };
+            let mut best_k = 0u32;
+            for k in 2..=max_k {
+                if groups[outer].is_multiple_of(k)
+                    && orig_tg[outer].saturating_mul(k) <= dim_max
+                    && orig_total.saturating_mul(k) <= limit
+                    && total_groups / u64::from(k) >= min_phys_groups
+                {
+                    best_k = k;
+                }
+            }
+            if best_k >= 2 {
+                let mut g = groups;
+                let mut ptg = orig_tg;
+                g[outer] /= best_k;
+                ptg[outer] *= best_k;
+                Some(CoalescedDispatch { grid: g, phys_tg: ptg, exact_groups: true })
+            } else {
+                None
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -305,5 +473,28 @@ mod tests {
     fn spec_all_mask_fits_in_live_bits() {
         assert_eq!(PF_SPEC_ALL_MASK & !0x1_ffff, 0);
         assert_eq!(PF_SPEC_ALL_MASK, (1u32 << 17) - 1);
+    }
+
+    #[test]
+    fn choose_coalesced_tg_respects_mode_cap_and_divisors() {
+        assert_eq!(choose_coalesced_tg_with(nd::TgCoalesce::None, [8, 8, 1], [100, 100, 1], 1024, 128), None);
+        // Any respects its compiler cap and stays 2D-balanced.
+        let any_256 = choose_coalesced_tg_with(nd::TgCoalesce::Any(256), [8, 8, 1], [100, 100, 1], 1024, 128).unwrap();
+        assert_eq!(any_256, CoalescedDispatch { grid: [800, 800, 1], phys_tg: [16, 16, 1], exact_groups: false });
+        // Any skips tiny dispatches below 2 * min_phys_groups.
+        assert_eq!(choose_coalesced_tg_with(nd::TgCoalesce::Any(1024), [8, 8, 1], [16, 15, 1], 1024, 128), None);
+        // SimdPacked widens only the outermost non-1 dimension up to k.
+        let simd = choose_coalesced_tg_with(nd::TgCoalesce::SimdPacked(4), [8, 4, 1], [120, 120, 1], 1024, 128).unwrap();
+        assert_eq!(simd, CoalescedDispatch { grid: [960, 480, 1], phys_tg: [8, 16, 1], exact_groups: false });
+        // GroupPacked widens only the outermost non-1 dimension by an exact divisor.
+        let gp = choose_coalesced_tg_with(nd::TgCoalesce::GroupPacked(8), [8, 8, 1], [160, 90, 1], 512, 128).unwrap();
+        assert_eq!(gp, CoalescedDispatch { grid: [160, 15, 1], phys_tg: [8, 48, 1], exact_groups: true });
+        let gp_odd = choose_coalesced_tg_with(nd::TgCoalesce::GroupPacked(8), [8, 8, 1], [115, 65, 1], 512, 128).unwrap();
+        assert_eq!(gp_odd, CoalescedDispatch { grid: [115, 13, 1], phys_tg: [8, 40, 1], exact_groups: true });
+        // Prime outer dimension above max_k cannot pack without partial edge groups.
+        assert_eq!(choose_coalesced_tg_with(nd::TgCoalesce::GroupPacked(8), [8, 8, 1], [160, 103, 1], 512, 128), None);
+        // min_phys_groups bounds GroupPacked factor (1980 / 11 = 180 >= 128).
+        let gp_lum = choose_coalesced_tg_with(nd::TgCoalesce::GroupPacked(16), [8, 8, 1], [60, 33, 1], 1024, 128).unwrap();
+        assert_eq!(gp_lum, CoalescedDispatch { grid: [60, 3, 1], phys_tg: [8, 88, 1], exact_groups: true });
     }
 }

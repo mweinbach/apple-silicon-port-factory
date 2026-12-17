@@ -23,7 +23,7 @@ mod read_write;
 mod record;
 mod registry;
 pub(super) mod slice;
-mod spec;
+pub(crate) mod spec;
 mod storage;
 mod submission;
 mod tables;

@@ -54,6 +54,7 @@ struct Variant {
     pso: Retained<pipeline::MtlComputePipeline>,
     native: Option<Arc<CompiledShader>>,
     spec_flags: u32,
+    coalesce: Option<crate::metal::native::spec::CoalescedDispatch>,
     linear: Option<Bound>,
 }
 
@@ -94,7 +95,7 @@ impl<'a> TimedReplay<'a> {
             None
         } else {
             let pso = checked_pipeline(snapshot, &snapshot.kernel, false, None)?;
-            Some(Variant { pso, native: None, spec_flags: 0, linear: None })
+            Some(Variant { pso, native: None, spec_flags: 0, coalesce: None, linear: None })
         };
         let rs = RootSignature::new_deferred(plan::signature(&snapshot.root_signature)?);
         let images = native::registered(|| {
@@ -134,10 +135,24 @@ impl<'a> TimedReplay<'a> {
             }
             Ok::<_, String>(())
         })?;
+        let spec_flags = spec.map_or(0, |sp| sp.flags);
+        let coalesce = if (spec_flags & dxil_metal::native_dxil::PF_SPEC_COALESCE_TG) != 0 {
+            let mode =
+                dxil_metal::native_dxil::TgCoalesce::from_reflection_json(&shader.reflection.json);
+            crate::metal::native::spec::choose_coalesced_tg(
+                mode,
+                kernel.threads,
+                self.snapshot.groups,
+                pso.maxTotalThreadsPerThreadgroup(),
+            )
+        } else {
+            None
+        };
         self.variants.push(Some(Variant {
             pso,
             native: Some(shader),
-            spec_flags: spec.map_or(0, |sp| sp.flags),
+            spec_flags,
+            coalesce,
             linear: None,
         }));
         Ok(self.variants.len() - 1)
@@ -157,7 +172,7 @@ impl<'a> TimedReplay<'a> {
         let kernel = Kernel::from_compiled(shader, s.kernel.tbuf_masks)?;
         let pso = checked_pipeline(s, &kernel, false, None)?;
         let args = linear(s, &self.images, &s.slots()?, &self.rs, &shader.reflection.resources)?;
-        self.variants.push(Some(Variant { pso, native: None, spec_flags: 0, linear: Some(Bound::new(args)?) }));
+        self.variants.push(Some(Variant { pso, native: None, spec_flags: 0, coalesce: None, linear: Some(Bound::new(args)?) }));
         Ok(self.variants.len() - 1)
     }
 
@@ -273,10 +288,18 @@ impl<'a> TimedReplay<'a> {
             let interval = submit(&self.queue, check, |e| {
                 e.setArgumentTable(Some(&bound.table));
                 e.setComputePipelineState(&v.pso);
-                e.dispatchThreadgroups_threadsPerThreadgroup(
-                    size(self.snapshot.groups),
-                    size(self.snapshot.kernel.threads),
-                );
+                if let Some(c) = v.coalesce {
+                    if c.exact_groups {
+                        e.dispatchThreadgroups_threadsPerThreadgroup(size(c.grid), size(c.phys_tg));
+                    } else {
+                        e.dispatchThreads_threadsPerThreadgroup(size(c.grid), size(c.phys_tg));
+                    }
+                } else {
+                    e.dispatchThreadgroups_threadsPerThreadgroup(
+                        size(self.snapshot.groups),
+                        size(self.snapshot.kernel.threads),
+                    );
+                }
             })?
             .checked()?;
             submit(&self.queue, None, |e| {

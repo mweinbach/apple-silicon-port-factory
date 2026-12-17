@@ -946,6 +946,7 @@ impl CommandList {
         let linear = pso.linear_trial().and_then(|trial| {
             trial.direct(self.ring.as_deref()?, &self.compute_root, self.heaps)
         });
+        let mut active_spec_flags = 0u32;
         if let Some((candidate, address)) = linear {
             e.setComputePipelineState(&candidate.pso);
             self.compute_pso_bound = false;
@@ -953,11 +954,26 @@ impl CommandList {
             self.pt_record_work(candidate.contributor, candidate.shader_key as u64, 0, 1, 0);
             self.bind_table(address);
         } else {
-            let spec_flags = if indirect.is_none() && native && pso.has_native_spec() {
+            let mut spec_flags = if indirect.is_none() && native && pso.has_native_spec() {
                 crate::metal::native::live_flags(&pso.rs, &self.compute_root, self.heaps, &pso.shader)
             } else {
                 0
             };
+            if indirect.is_none()
+                && native
+                && pso.tg_coalesce() != dxil_metal::native_dxil::TgCoalesce::None
+                && crate::metal::native::spec::tg_coalesce_enabled()
+                && crate::metal::native::spec::choose_coalesced_tg(
+                    pso.tg_coalesce(),
+                    pso.threadgroup,
+                    [x, y, z],
+                    1024,
+                )
+                .is_some()
+            {
+                spec_flags |= dxil_metal::native_dxil::PF_SPEC_COALESCE_TG;
+            }
+            active_spec_flags = spec_flags;
             if spec_flags != 0 {
                 let tag = (1u64 << 63) | u64::from(spec_flags);
                 if !self.compute_pso_bound || self.compute_pso_tbuf_gen != Some(tag) {
@@ -999,6 +1015,27 @@ impl CommandList {
         let threads = MTLSize { width: tg[0] as usize, height: tg[1] as usize, depth: tg[2] as usize };
         if let Some(address) = indirect {
             unsafe { e.dispatchThreadgroupsWithIndirectBuffer_threadsPerThreadgroup(address, threads) };
+        } else if (active_spec_flags & dxil_metal::native_dxil::PF_SPEC_COALESCE_TG) != 0 {
+            let max_tg = pso.specialized_max_tg(active_spec_flags);
+            if let Some(c) = crate::metal::native::spec::choose_coalesced_tg(
+                pso.tg_coalesce(),
+                tg,
+                [x, y, z],
+                max_tg,
+            ) {
+                let g = MTLSize { width: c.grid[0] as usize, height: c.grid[1] as usize, depth: c.grid[2] as usize };
+                let p = MTLSize { width: c.phys_tg[0] as usize, height: c.phys_tg[1] as usize, depth: c.phys_tg[2] as usize };
+                if c.exact_groups {
+                    e.dispatchThreadgroups_threadsPerThreadgroup(g, p);
+                } else {
+                    e.dispatchThreads_threadsPerThreadgroup(g, p);
+                }
+            } else {
+                e.dispatchThreadgroups_threadsPerThreadgroup(
+                    MTLSize { width: x as usize, height: y as usize, depth: z as usize },
+                    threads,
+                );
+            }
         } else {
             e.dispatchThreadgroups_threadsPerThreadgroup(
                 MTLSize { width: x as usize, height: y as usize, depth: z as usize },

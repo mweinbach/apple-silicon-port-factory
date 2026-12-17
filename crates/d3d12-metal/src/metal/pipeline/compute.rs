@@ -167,7 +167,9 @@ pub(crate) struct ComputeTbufSpec {
     override_pso: RwLock<Option<(Retained<MtlComputePipeline>, u64)>>,
     retired: Mutex<Vec<Retained<MtlComputePipeline>>>,
     has_native_spec: bool,
-    native_spec: RwLock<std::collections::HashMap<u32, Retained<MtlComputePipeline>>>,
+    tg_coalesce: dxil_metal::native_dxil::TgCoalesce,
+    pin_tg: bool,
+    native_spec: RwLock<std::collections::HashMap<u32, (Retained<MtlComputePipeline>, usize)>>,
 }
 unsafe impl Send for ComputeTbufSpec {}
 unsafe impl Sync for ComputeTbufSpec {}
@@ -246,6 +248,34 @@ impl ComputePipeline {
             .is_some_and(|s| s.has_native_spec && !s.has_read && !s.has_write)
     }
 
+    /// Returns the compiler-proven threadgroup coalescing mode for this pipeline
+    /// (`TgCoalesce::None` for strict or non-native shaders, or when `air_tbuf`
+    /// re-specialization is active).
+    #[inline(always)]
+    pub fn tg_coalesce(&self) -> dxil_metal::native_dxil::TgCoalesce {
+        self.tbuf_spec.as_ref().map_or(dxil_metal::native_dxil::TgCoalesce::None, |s| {
+            if s.has_read || s.has_write {
+                dxil_metal::native_dxil::TgCoalesce::None
+            } else {
+                s.tg_coalesce
+            }
+        })
+    }
+
+    /// Cached `maxTotalThreadsPerThreadgroup` for a previously specialized `flags`
+    /// variant (falling back to the base PSO's limit).
+    #[inline]
+    pub fn specialized_max_tg(&self, flags: u32) -> usize {
+        if flags != 0 {
+            if let Some(ref spec) = self.tbuf_spec {
+                if let Some(&(_, max_tg)) = spec.native_spec.read().unwrap().get(&flags) {
+                    return max_tg;
+                }
+            }
+        }
+        self.pso.maxTotalThreadsPerThreadgroup()
+    }
+
     /// Returns `true` if a new software typed-buffer format or swizzle was created after this
     /// pipeline's last specialization, requiring lazy re-specialization before dispatch.
     #[inline(always)]
@@ -305,39 +335,70 @@ impl ComputePipeline {
         let Some(ref spec) = self.tbuf_spec else {
             return Ok(PsoRef::Borrowed(&self.pso));
         };
-        if flags == 0 || !spec.has_native_spec || spec.has_read || spec.has_write {
+        let coalesce_bit = dxil_metal::native_dxil::PF_SPEC_COALESCE_TG;
+        let want_coalesce =
+            (flags & coalesce_bit) != 0 && spec.tg_coalesce != dxil_metal::native_dxil::TgCoalesce::None;
+        let orig_total = self.threadgroup.iter().copied().try_fold(1u32, u32::checked_mul).unwrap_or(0);
+        let cap = spec.tg_coalesce.max_threads(orig_total) as usize;
+        let pin_cap = (want_coalesce && cap >= orig_total as usize && cap < 1024).then_some(cap);
+        let alter_tg = want_coalesce && (spec.pin_tg || pin_cap.is_some());
+        let fc_flags = if spec.has_native_spec { flags } else { 0 };
+        if (fc_flags == 0 && !alter_tg) || spec.has_read || spec.has_write {
             return Ok(PsoRef::Borrowed(&self.pso));
         }
-        if let Some(cached) = spec.native_spec.read().unwrap().get(&flags) {
+        if let Some((cached, _)) = spec.native_spec.read().unwrap().get(&flags) {
             return Ok(PsoRef::Owned(cached.clone()));
         }
         let desc = spec.compile_mu.lock().unwrap();
-        if let Some(cached) = spec.native_spec.read().unwrap().get(&flags) {
+        if let Some((cached, _)) = spec.native_spec.read().unwrap().get(&flags) {
             return Ok(PsoRef::Owned(cached.clone()));
         }
-        let bytes = flags.to_le_bytes();
-        let overrides = [(
+        let bytes = fc_flags.to_le_bytes();
+        let fc_override = [(
             dxil_metal::native_dxil::PF_SPEC_FLAGS_FC_NAME,
             MTLDataType::UInt,
             bytes.as_slice(),
         )];
+        let overrides: &[(&str, MTLDataType, &[u8])] =
+            if spec.has_native_spec { &fc_override } else { &[] };
         let f = super::specialized_function_descriptor_with_tbuf(
             &spec.lib,
             &self.shader.function_name,
             &self.shader,
-            &overrides,
+            overrides,
             (0, 0),
         );
         desc.setComputeFunctionDescriptor(Some(&f));
+        if alter_tg {
+            desc.setMaxTotalThreadsPerThreadgroup(pin_cap.unwrap_or(0));
+            desc.setRequiredThreadsPerThreadgroup(MTLSize { width: 0, height: 0, depth: 0 });
+            desc.setThreadGroupSizeIsMultipleOfThreadExecutionWidth(false);
+        }
         let salt = 0x5046_5350_4543_0000_u128 ^ (u128::from(flags).wrapping_mul(0x9e37_79b9_7f4a_7c15));
         let cache_key = spec.base_cache_key ^ salt;
-        let (new_pso, _) = pso_cache()?
+        let built = pso_cache()?
             .compute_pipeline_with_meta(Some(cache_key), &desc)
-            .map_err(|e| format!("compute pipeline (native spec {flags:#x}): {e}"))?;
+            .map_err(|e| format!("compute pipeline (native spec {flags:#x}): {e}"));
+        if alter_tg {
+            if spec.pin_tg && orig_total > 0 && orig_total <= 1024 {
+                let total = orig_total as usize;
+                desc.setMaxTotalThreadsPerThreadgroup(total);
+                desc.setRequiredThreadsPerThreadgroup(MTLSize {
+                    width: self.threadgroup[0] as usize,
+                    height: self.threadgroup[1] as usize,
+                    depth: self.threadgroup[2] as usize,
+                });
+                desc.setThreadGroupSizeIsMultipleOfThreadExecutionWidth(total.is_multiple_of(32));
+            } else {
+                desc.setMaxTotalThreadsPerThreadgroup(0);
+            }
+        }
+        let (new_pso, _) = built?;
         if let Some(wave) = spec.wave {
             wave.check(new_pso.threadExecutionWidth()).map_err(|e| e.to_string())?;
         }
-        spec.native_spec.write().unwrap().insert(flags, new_pso.clone());
+        let max_tg = new_pso.maxTotalThreadsPerThreadgroup();
+        spec.native_spec.write().unwrap().insert(flags, (new_pso.clone(), max_tg));
         Ok(PsoRef::Owned(new_pso))
     }
 
@@ -639,8 +700,14 @@ impl ComputePipeline {
             c.name == dxil_metal::native_dxil::PF_SPEC_FLAGS_FC_NAME
                 && c.ty == dxil_metal::native_dxil::PF_SPEC_FLAGS_MTL_TYPE
         });
+        let tg_coalesce = if shader.producer == dxil_metal::ShaderProducer::NativeDxil {
+            dxil_metal::native_dxil::TgCoalesce::from_reflection_json(&shader.reflection.json)
+        } else {
+            dxil_metal::native_dxil::TgCoalesce::None
+        };
         let tbuf_spec = (needs_tbuf_spec_tracker(has_tbuf_r, has_tbuf_w, read_vol, write_vol)
-            || has_native_spec)
+            || has_native_spec
+            || tg_coalesce != dxil_metal::native_dxil::TgCoalesce::None)
             .then(|| {
                 Arc::new(ComputeTbufSpec {
                     wave,
@@ -659,6 +726,8 @@ impl ComputePipeline {
                     override_pso: RwLock::new(None),
                     retired: Mutex::new(Vec::new()),
                     has_native_spec,
+                    tg_coalesce,
+                    pin_tg,
                     native_spec: RwLock::new(std::collections::HashMap::new()),
                 })
             });
@@ -863,6 +932,8 @@ impl ComputePipeline {
                     override_pso: RwLock::new(None),
                     retired: Mutex::new(Vec::new()),
                     has_native_spec,
+                    tg_coalesce: dxil_metal::native_dxil::TgCoalesce::None,
+                    pin_tg: false,
                     native_spec: RwLock::new(std::collections::HashMap::new()),
                 })
             });

@@ -53,6 +53,7 @@ pub(super) struct SnapshotSpec {
     pub(super) flags: u32,
     pub(super) non_null: u64,
     pub(super) null: u64,
+    pub(super) max_tg_hint: u32,
 }
 
 fn pipeline_state(
@@ -127,10 +128,18 @@ fn pipeline_state(
     let desc = MTL4ComputePipelineDescriptor::new();
     desc.setComputeFunctionDescriptor(Some(&f));
     let total = k.threads.iter().product::<u32>() as usize;
-    if s.identity.pin_tg {
+    let coalesced = spec.is_some_and(|sp| {
+        (sp.flags & dxil_metal::native_dxil::PF_SPEC_COALESCE_TG) != 0
+    });
+    if s.identity.pin_tg && !coalesced {
         desc.setMaxTotalThreadsPerThreadgroup(total);
         desc.setRequiredThreadsPerThreadgroup(size(k.threads));
         desc.setThreadGroupSizeIsMultipleOfThreadExecutionWidth(total.is_multiple_of(32));
+    } else if coalesced {
+        let cap = spec.map_or(0, |sp| sp.max_tg_hint as usize);
+        if cap >= total && cap < 1024 {
+            desc.setMaxTotalThreadsPerThreadgroup(cap);
+        }
     }
     if s.identity.immutable {
         pipeline::apply_immutable_pipeline_options(&desc);
@@ -701,7 +710,13 @@ pub(super) fn snapshot_spec_flags(
                 || (c.name == nd::PF_SPEC_NON_NULL_FC_NAME && c.ty == nd::PF_SPEC_MASK_MTL_TYPE)
                 || (c.name == nd::PF_SPEC_NULL_FC_NAME && c.ty == nd::PF_SPEC_MASK_MTL_TYPE)
         });
-    if !uses_fc {
+    let tg_mode = nd::TgCoalesce::from_reflection_json(&shader.reflection.json);
+    let want_coalesce = tg_mode != nd::TgCoalesce::None
+        && !s.requires_guarded_replay()
+        && crate::metal::native::spec::tg_coalesce_enabled()
+        && crate::metal::native::spec::choose_coalesced_tg(tg_mode, s.kernel.threads, s.groups, 1024)
+            .is_some();
+    if !uses_fc && !want_coalesce {
         return None;
     }
     let Some(NativeBindings::Dxil(access)) = &shader.native_bindings else {
@@ -1160,10 +1175,18 @@ pub(super) fn snapshot_spec_flags(
         flags |= nd::PF_SPEC_MIP_PROJECTED;
     }
     non_null_mask &= !null_mask;
+    let max_tg_hint = if want_coalesce {
+        flags |= nd::PF_SPEC_COALESCE_TG;
+        let orig_total = s.kernel.threads.iter().copied().try_fold(1u32, u32::checked_mul).unwrap_or(0);
+        tg_mode.max_threads(orig_total)
+    } else {
+        0
+    };
     Some(SnapshotSpec {
         flags,
         non_null: non_null_mask,
         null: null_mask,
+        max_tg_hint,
     })
 }
 
@@ -1196,6 +1219,19 @@ fn run(
     let slots = s.slots()?;
     let spec = shader.and_then(|sh| snapshot_spec_flags(s, &slots, &rs, sh));
     let pso = checked_pipeline(s, k, shader.is_some(), spec)?;
+    let coalesce = shader.and_then(|sh| {
+        let flags = spec.map_or(0, |sp| sp.flags);
+        if (flags & dxil_metal::native_dxil::PF_SPEC_COALESCE_TG) == 0 {
+            return None;
+        }
+        let mode = dxil_metal::native_dxil::TgCoalesce::from_reflection_json(&sh.reflection.json);
+        crate::metal::native::spec::choose_coalesced_tg(
+            mode,
+            k.threads,
+            s.groups,
+            pso.maxTotalThreadsPerThreadgroup(),
+        )
+    });
     let images = s.resources.iter().map(Image::restore).collect::<Result<Vec<_>, _>>()?;
     let mut args = match layout {
         Layout::Compatible => compatible(s, &images, &slots, &rs, shader)?,
@@ -1223,7 +1259,15 @@ fn run(
     barrier(&e, MTLStages::Blit, MTLStages::Dispatch);
     e.setArgumentTable(Some(&table));
     e.setComputePipelineState(&pso);
-    e.dispatchThreadgroups_threadsPerThreadgroup(size(s.groups), size(k.threads));
+    if let Some(c) = coalesce {
+        if c.exact_groups {
+            e.dispatchThreadgroups_threadsPerThreadgroup(size(c.grid), size(c.phys_tg));
+        } else {
+            e.dispatchThreads_threadsPerThreadgroup(size(c.grid), size(c.phys_tg));
+        }
+    } else {
+        e.dispatchThreadgroups_threadsPerThreadgroup(size(s.groups), size(k.threads));
+    }
     barrier(&e, MTLStages::Dispatch, MTLStages::Blit);
     for i in &images {
         i.footprint.copy(&e, &i.resource.backing, &i.readback, false);
