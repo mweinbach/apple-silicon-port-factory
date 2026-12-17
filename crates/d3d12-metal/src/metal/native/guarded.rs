@@ -71,6 +71,21 @@ impl Plan {
         image: Option<&[u8]>,
         require_indexed: bool,
     ) -> Result<u64, String> {
+        self.direct_root_with_spec(root, image, require_indexed, 0)
+    }
+
+    /// Like [`Self::direct_root`], skipping the private `PFMips` / `PFInactive`
+    /// wrapper allocation when `spec_flags` proves both `PF_SPEC_DIRECT_ROOT`
+    /// and the corresponding guard-inactive bit. Submission-time admission
+    /// still validates every ordinary descriptor and fails closed otherwise.
+    pub(in crate::metal) fn direct_root_with_spec(
+        &mut self,
+        root: u64,
+        image: Option<&[u8]>,
+        require_indexed: bool,
+        spec_flags: u32,
+    ) -> Result<u64, String> {
+        use dxil_metal::native_dxil as nd;
         let (group, checks, roots) = self.current_dispatch()?;
         // A projected table changes an ordinary root pointer. Any execution
         // guards must refer to that same root for their ordinary accesses.
@@ -82,10 +97,13 @@ impl Plan {
         if require_indexed {
             return Err("missing checked native dispatch arguments".into());
         }
-        if checks.iter().any(|c| c.access.mip_guard.is_some()) {
+        let direct = (spec_flags & nd::PF_SPEC_DIRECT_ROOT) != 0;
+        let skip_mip = direct && (spec_flags & nd::PF_SPEC_NO_MIP_PROJECT) != 0;
+        let skip_inactive = direct && (spec_flags & nd::PF_SPEC_NO_INACTIVE) != 0;
+        if !skip_mip && checks.iter().any(|c| c.access.mip_guard.is_some()) {
             return mip::record(group, checks, root);
         }
-        if checks.iter().any(|c| c.access.inactive.is_some()) {
+        if !skip_inactive && checks.iter().any(|c| c.access.inactive.is_some()) {
             return super::inactive::record(group, checks, root);
         }
         Ok(root)

@@ -516,4 +516,15 @@ impl CommandList {
         self.native_checks.as_mut().ok_or("missing native dispatch checks")?
             .direct_root(root, self.compute_root.argument_image(), require_indexed)
     }
+
+    #[cfg(target_os = "macos")]
+    pub(in crate::metal) fn native_dispatch_root_with_spec(
+        &mut self,
+        root: u64,
+        require_indexed: bool,
+        spec_flags: u32,
+    ) -> Result<u64, String> {
+        self.native_checks.as_mut().ok_or("missing native dispatch checks")?
+            .direct_root_with_spec(root, self.compute_root.argument_image(), require_indexed, spec_flags)
+    }
 }

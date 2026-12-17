@@ -53,6 +53,7 @@ impl Bound {
 struct Variant {
     pso: Retained<pipeline::MtlComputePipeline>,
     native: Option<Arc<CompiledShader>>,
+    spec_flags: u32,
     linear: Option<Bound>,
 }
 
@@ -93,7 +94,7 @@ impl<'a> TimedReplay<'a> {
             None
         } else {
             let pso = checked_pipeline(snapshot, &snapshot.kernel, false, None)?;
-            Some(Variant { pso, native: None, linear: None })
+            Some(Variant { pso, native: None, spec_flags: 0, linear: None })
         };
         let rs = RootSignature::new_deferred(plan::signature(&snapshot.root_signature)?);
         let images = native::registered(|| {
@@ -119,8 +120,8 @@ impl<'a> TimedReplay<'a> {
         }
         let kernel = native_kernel(self.snapshot, &shader)?;
         let slots = self.snapshot.slots()?;
-        let spec_flags = snapshot_spec_flags(self.snapshot, &slots, &self.rs, &shader);
-        let pso = checked_pipeline(self.snapshot, &kernel, true, spec_flags)?;
+        let spec = snapshot_spec_flags(self.snapshot, &slots, &self.rs, &shader);
+        let pso = checked_pipeline(self.snapshot, &kernel, true, spec)?;
         // Check every candidate's requirements using the ordinary relocation
         // path. The source of every descriptor is the same snapshot and set
         // of images. Reuse one relocated root, then admit its *actual* contents
@@ -133,7 +134,12 @@ impl<'a> TimedReplay<'a> {
             }
             Ok::<_, String>(())
         })?;
-        self.variants.push(Some(Variant { pso, native: Some(shader), linear: None }));
+        self.variants.push(Some(Variant {
+            pso,
+            native: Some(shader),
+            spec_flags: spec.map_or(0, |sp| sp.flags),
+            linear: None,
+        }));
         Ok(self.variants.len() - 1)
     }
 
@@ -151,7 +157,7 @@ impl<'a> TimedReplay<'a> {
         let kernel = Kernel::from_compiled(shader, s.kernel.tbuf_masks)?;
         let pso = checked_pipeline(s, &kernel, false, None)?;
         let args = linear(s, &self.images, &s.slots()?, &self.rs, &shader.reflection.resources)?;
-        self.variants.push(Some(Variant { pso, native: None, linear: Some(Bound::new(args)?) }));
+        self.variants.push(Some(Variant { pso, native: None, spec_flags: 0, linear: Some(Bound::new(args)?) }));
         Ok(self.variants.len() - 1)
     }
 
@@ -260,7 +266,10 @@ impl<'a> TimedReplay<'a> {
                     bound.args.root.0.gpuAddress(), ARGUMENT_BUFFER_BIND_POINT as usize,
                 );
             }
-            let check = v.native.as_deref().map(|s| (&mut bound.args, &*self.rs, s, &*bound.table));
+            let check = v
+                .native
+                .as_deref()
+                .map(|s| (&mut bound.args, &*self.rs, s, &*bound.table, v.spec_flags));
             let interval = submit(&self.queue, check, |e| {
                 e.setArgumentTable(Some(&bound.table));
                 e.setComputePipelineState(&v.pso);
@@ -301,7 +310,7 @@ impl<'a> TimedReplay<'a> {
 // batching, presentation or other queue users can widen the measured interval.
 fn submit(
     queue: &MtlQueue,
-    check: Option<(&mut Arguments, &RootSignature, &CompiledShader, &binding::MtlArgumentTable)>,
+    check: Option<(&mut Arguments, &RootSignature, &CompiledShader, &binding::MtlArgumentTable, u32)>,
     encode: impl FnOnce(&Encoder),
 ) -> Result<GpuInterval, String> {
     let d = device().ok_or("no Metal 4 device")?;
@@ -309,8 +318,8 @@ fn submit(
     let mut list = CommandList::new(ListType::Compute).ok_or("creating replay list")?;
     list.begin(&alloc)?;
     let guarded = check.as_ref().is_some_and(|(args, ..)| args.requires_guard);
-    if let Some((args, rs, shader, table)) = check {
-        if let Err(e) = args.record_native(&mut list, rs, shader, table) {
+    if let Some((args, rs, shader, table, spec_flags)) = check {
+        if let Err(e) = args.record_native(&mut list, rs, shader, table, spec_flags) {
             list.close()?;
             return Err(e);
         }

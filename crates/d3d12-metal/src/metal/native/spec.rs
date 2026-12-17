@@ -27,7 +27,9 @@ const ALL_NO_INACTIVE: u32 = nd::PF_SPEC_NO_INACTIVE
     | nd::PF_SPEC_NO_INACTIVE_2
     | nd::PF_SPEC_NO_INACTIVE_3;
 
-/// Bitmask covering every currently defined `PF_SPEC_*` flag (bits `0..15`).
+/// Bitmask covering every `PF_SPEC_*` flag derivable for live direct
+/// draws/dispatches (`PF_SPEC_DIRECT_ROOT` and `PF_SPEC_EXCLUDED_*` remain
+/// snapshot-only unless the live root wrapper is also specialized).
 pub(crate) const PF_SPEC_ALL_MASK: u32 = nd::PF_SPEC_ALL_NON_NULL
     | nd::PF_SPEC_ZERO_BIAS
     | nd::PF_SPEC_ZERO_MIN_LOD
@@ -38,7 +40,9 @@ pub(crate) const PF_SPEC_ALL_MASK: u32 = nd::PF_SPEC_ALL_NON_NULL
     | nd::PF_SPEC_CBV_IN_BOUNDS
     | nd::PF_SPEC_SRV_NON_NULL
     | nd::PF_SPEC_WHOLE_RECORDS
-    | nd::PF_SPEC_UAV_NON_NULL;
+    | nd::PF_SPEC_UAV_NON_NULL
+    | nd::PF_SPEC_UNCHECKED_BUFFERS
+    | nd::PF_SPEC_NATIVE_TYPED_BUFFERS;
 
 /// True when `shader` declares the native `pf_spec_flags` `uint` constant.
 #[inline]
@@ -69,6 +73,10 @@ fn clear_for_access(a: &nd::ResourceAccess, flags: &mut u32) {
     let guarded = a.guarded_index() || a.guarded_heap();
     let is_tex = a.kind.texture_component().is_some();
     let is_structured = matches!(a.kind, nd::ResourceKind::Structured { .. });
+    let is_typed_buf = matches!(a.kind, nd::ResourceKind::TypedBuffer { .. });
+    if is_typed_buf {
+        *flags &= !nd::PF_SPEC_NATIVE_TYPED_BUFFERS;
+    }
     match a.class {
         Class::Sampler => {
             *flags &= !(nd::PF_SPEC_ZERO_BIAS | nd::PF_SPEC_ORDINARY_SAMPLER);
@@ -131,7 +139,7 @@ pub(crate) fn live_flags(
         // Mip projection and inactive-SRV exclusions are decided at submission
         // time, so keep those guards live whenever the shader references them.
         if a.mip_guard.is_some() {
-            flags &= !(nd::PF_SPEC_NO_MIP_PROJECT | nd::PF_SPEC_ALL_NON_NULL);
+            flags &= !nd::PF_SPEC_NO_MIP_PROJECT;
         }
         if let Some(g) = a.inactive {
             flags &= !nd::PF_SPEC_NO_INACTIVE;
@@ -238,6 +246,14 @@ pub(crate) fn live_flags(
                         }
                     }
                     Class::Srv | Class::Uav => {
+                        if matches!(a.kind, nd::ResourceKind::TypedBuffer { .. }) {
+                            use dxil_metal::runtime as rt;
+                            let is_typed = (entry.metadata >> rt::TYPED_BUFFER_OFFSET) != 0;
+                            let fmt_tag = (entry.metadata >> rt::SW_FORMAT_OFFSET) & rt::SW_FORMAT_MASK;
+                            if !is_typed || fmt_tag != 0 || entry.texture_view_id == 0 {
+                                flags &= !nd::PF_SPEC_NATIVE_TYPED_BUFFERS;
+                            }
+                        }
                         if entry.gpu_va == 0 {
                             if a.class == Class::Srv {
                                 flags &= !nd::PF_SPEC_SRV_NON_NULL;
@@ -286,8 +302,8 @@ mod tests {
     }
 
     #[test]
-    fn spec_all_mask_fits_in_16_bits() {
-        assert_eq!(PF_SPEC_ALL_MASK & !0x7fff, 0);
-        assert_eq!(PF_SPEC_ALL_MASK, (1u32 << 15) - 1);
+    fn spec_all_mask_fits_in_live_bits() {
+        assert_eq!(PF_SPEC_ALL_MASK & !0x1_ffff, 0);
+        assert_eq!(PF_SPEC_ALL_MASK, (1u32 << 17) - 1);
     }
 }
