@@ -158,7 +158,7 @@ impl Interface {
         Ok(())
     }
 
-    fn parameters(&self, s: &mut String, ir: &Shader, plan: &Plan) -> Result<()> {
+    fn parameters(&self, s: &mut String, ir: &Shader, plan: &Plan, lut_scope: &str) -> Result<()> {
         for parameter in super::super::arrays::parameters(plan) {
             writeln!(s, "  {parameter},").unwrap();
         }
@@ -180,7 +180,7 @@ impl Interface {
         // Quad remapping can synthesize this local even for stages that
         // read only group-relative IDs.
         s.push_str("  (void)tid;\n");
-        memory::declarations(s, ir, &plan.memory);
+        memory::declarations_in(s, ir, &plan.memory, Some(lut_scope));
         Ok(())
     }
 
@@ -198,8 +198,10 @@ impl Interface {
         let (_, dispatch) = self.dispatch(ir)?;
         let base = dispatch.args[3];
         let stride = ir.threads.iter().product::<u32>();
+        let lut_scope = format!("o_{entry}");
+        memory::constant_declarations(s, ir, &lut_scope);
         writeln!(s, "[[object]] void {entry}(object_data PFPayload& pf_payload [[payload]], metal::mesh_grid_properties pf_grid,").unwrap();
-        self.parameters(s, ir, plan)?;
+        self.parameters(s, ir, plan, &lut_scope)?;
         // The transfer copies whole records. Initialize padding and unused
         // elements so even a partially populated payload can be copied safely.
         let (clear, load) = if plan.memory.atomics.contains(&base) {
@@ -272,11 +274,13 @@ impl Interface {
         } else {
             "triangle"
         };
+        let lut_scope = format!("m_{entry}");
+        memory::constant_declarations(s, ir, &lut_scope);
         writeln!(s, "[[mesh]] void {entry}(metal::mesh<PFVertex, {primitive}, {vertices}, {primitives}, metal::topology::{topology}> pf_out,").unwrap();
         if words != 0 {
             s.push_str("  const object_data PFPayload& pf_payload [[payload]],\n");
         }
-        self.parameters(s, ir, plan)?;
+        self.parameters(s, ir, plan, &lut_scope)?;
         super::super::indexed::draw::prologue(s, plan)?;
         if plan.direct_mesh_export {
             s.push_str("  PFVertex vertex_out;\n  [&]() {\n");

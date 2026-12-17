@@ -234,6 +234,8 @@ fn check_binding(s: &mut String, stage: &Checked, n: usize, i: &Inst, done: &str
 pub(super) fn stage(s: &mut String, slot: u64, kind: ProgramKind, stage: &Checked) -> Result<()> {
     let ir = &stage.ir;
     let done = exit(kind);
+    let lut_scope = format!("r_{}_{slot}", router(kind));
+    super::super::memory::constant_declarations(s, ir, &lut_scope);
     writeln!(
         s,
         "template<uint D> inline {} pf_{}_{slot}({ARGS}) {{",
@@ -253,7 +255,7 @@ pub(super) fn stage(s: &mut String, slot: u64, kind: ProgramKind, stage: &Checke
     for (&id, base) in stage.params.iter().zip(["payload.data", "hit.attr"]) {
         writeln!(s, "  thread uint* pf_mem{id} = {base};").unwrap();
     }
-    super::super::memory::declarations(s, ir, &stage.plan.memory);
+    super::super::memory::declarations_in(s, ir, &stage.plan.memory, Some(&lut_scope));
     common::body_with(s, ir, &stage.plan, done, |decl, text, i| {
         if i.result
             .is_some_and(|id| stage.plan.load_lanes.get(&id) == Some(&0))

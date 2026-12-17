@@ -109,7 +109,7 @@ impl StructuredWords {
             "    uint pf_record = min({index}, {}u) * {}u;
     uint pf_words = uint(size) >> 2;
     if ((p != nullptr) & (pf_record + {end}u <= pf_words)) {{
-      device const uint* pf_start = p + pf_record;",
+      constant uint* pf_start = p + pf_record;",
             self.cap(),
             self.stride,
         )
@@ -182,7 +182,7 @@ impl StructuredWords {
             s,
             "    uint pf_words = uint(size) >> 2;
     if ((p != nullptr) & ({index} < {limit})) {{
-      device const uint* pf_start = p + ({index} << {shift});"
+      constant uint* pf_start = p + ({index} << {shift});"
         )
         .unwrap();
         writeln!(

@@ -357,12 +357,15 @@ fn direct_zero_lod_is_local_to_explicit_compute_samples() {
     assert_eq!(t.optimizations[0].pass, "direct_zero_lod");
     assert_eq!(t.msl.matches("level(0.0f)").count(), 1);
     let id = t.optimizations[0].value.unwrap();
-    let call = format!("v{id} = [=]() __attribute__((noinline)) -> float4");
-    let (_, full) = t.msl.split_once(&call).unwrap();
+    let call = format!("v{id} = pf_direct_slow{id}(");
+    assert!(t.msl.contains(&call));
+    let def = format!("static __attribute__((noinline)) float4 pf_direct_slow{id}(");
+    let (_, full) = t.msl.split_once(&def).unwrap();
     assert!(full.contains("pf_word != 0u && (pf_word >> 24) != 0x4eu"));
     assert!(full.contains("return pf_level_color(0u, false, pf_mapped_color("));
     assert!(full.contains("= pf_packed_filter("));
     assert!(t.msl.contains("= pf_filter_lod("));
+    assert!(!t.msl.contains("[=]()"));
     assert!(!base.msl.contains(&call));
     assert_eq!(
         translate(&req)

@@ -381,14 +381,37 @@ pub(super) fn layout_with_inputs(ir: &Shader, inputs: &[(Id, u32)]) -> Result<La
     Ok(l)
 }
 
-pub(super) fn declarations(s: &mut String, ir: &Shader, l: &Layout) {
+pub(super) fn constant_declarations(s: &mut String, ir: &Shader, scope: &str) {
+    let mut opened = false;
     for (&id, g) in &ir.globals {
         if let Some(data) = &g.initial {
-            write!(s, "  const uint pf_mem{id}[] = {{").unwrap();
+            if !std::mem::replace(&mut opened, true) {
+                writeln!(s, "namespace pf_lut_{scope} {{").unwrap();
+            }
+            write!(s, "constant uint pf_mem{id}[] = {{").unwrap();
             for word in data {
                 write!(s, "0x{word:08x}u,").unwrap();
             }
             s.push_str("};\n");
+        }
+    }
+    if opened {
+        s.push_str("}\n");
+    }
+}
+
+pub(super) fn declarations_in(s: &mut String, ir: &Shader, l: &Layout, const_scope: Option<&str>) {
+    for (&id, g) in &ir.globals {
+        if let Some(data) = &g.initial {
+            if let Some(scope) = const_scope {
+                writeln!(s, "  using pf_lut_{scope}::pf_mem{id};").unwrap();
+            } else {
+                write!(s, "  const uint pf_mem{id}[] = {{").unwrap();
+                for word in data {
+                    write!(s, "0x{word:08x}u,").unwrap();
+                }
+                s.push_str("};\n");
+            }
         } else if l.vectors.as_ref().is_some_and(|p| p.arrays.contains(&id)) {
             writeln!(s, "  threadgroup uint4 pf_mem{id}[{}];", g.words / 4).unwrap();
         } else {

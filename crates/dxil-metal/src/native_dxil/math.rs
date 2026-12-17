@@ -190,18 +190,16 @@ const INTEGER_HALF: &str = r#"inline float pf_unpack_half(uint h) {
 
 const AFTER_HALF: &str = r#"inline uint pf_first_hi(uint x) { return x == 0u ? ~0u : clz(x); }
 inline uint pf_extract(uint width, uint offset, uint bits, bool sign) {
-    width &= 31u;
-    offset &= 31u;
-    if (width == 0u) return 0u;
-    width = min(width, 32u - offset);
-    uint shift = 32u - width;
-    uint aligned = (bits >> offset) << shift;
-    return sign ? as_type<uint>(as_type<int>(aligned) >> shift) : (aligned >> shift);
+    uint w = width & 31u;
+    uint o = offset & 31u;
+    uint n = min(w, 32u - o);
+    return sign ? as_type<uint>(extract_bits(as_type<int>(bits), o, n))
+                : extract_bits(bits, o, n);
 }
 inline uint pf_insert(uint width, uint offset, uint bits, uint base) {
-    offset &= 31u;
-    uint mask = ((1u << (width & 31u)) - 1u) << offset;
-    return (base & ~mask) | ((bits << offset) & mask);
+    uint w = width & 31u;
+    uint o = offset & 31u;
+    return insert_bits(base, bits, o, min(w, 32u - o));
 }
 "#;
 

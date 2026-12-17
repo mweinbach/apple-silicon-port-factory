@@ -53,7 +53,7 @@ fn retain_the_guard_and_all_four_dominated_loads() {
         let (original_words, guarded_words) = if base.narrow_reads { (8, 4) } else { (24, 16) };
         assert_eq!(original.matches("pf_load(p, size,").count(), original_words);
         assert_eq!(lowered.matches("pf_load(p, size,").count(), guarded_words);
-        assert_eq!(lowered.matches("device uint* words = ").count(), 2);
+        assert_eq!(lowered.matches("constant uint* words = ").count(), 2);
         for word in 0..4 {
             for ty in ["uint", "float"] {
                 let used = !base.narrow_reads || (ty == "uint") == (word == 3);

@@ -101,11 +101,6 @@ impl ConstantSrvs {
     }
 
     pub(super) fn declare(&self, s: &mut String) {
-        s.push_str(
-            "struct PFReadBuffer { constant uint* data; ulong view; ulong meta; };
-static_assert(sizeof(PFReadBuffer) == sizeof(PFBuffer), \"read buffer ABI\");
-",
-        );
         if self.max_words != 0 {
             writeln!(
                 s,

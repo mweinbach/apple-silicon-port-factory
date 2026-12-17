@@ -869,6 +869,56 @@ pub(super) fn emit(
     )
 }
 
+/// Emit a standalone `noinline` fallback for the single `direct_zero_lod`
+/// compute sample so the fast path avoids a capture-by-value lambda `alloca`.
+pub(in crate::native_dxil) fn direct_fallback(
+    s: &mut String,
+    ir: &Shader,
+    plan: &Plan,
+) -> Result<()> {
+    let Some(id) = plan.direct_zero_lod else {
+        return Ok(());
+    };
+    let Some(i) = ir.blocks.iter().flat_map(|b| &b.code).find(|i| i.result == Some(id)) else {
+        return Err(invalid("missing direct zero-level sample"));
+    };
+    let r = &plan.access[plan.handles[&i.args[0]]];
+    let dim = shape(r.kind)?;
+    let texture = descriptor_type(r, false)?;
+    let pos_dim = if dim.axes == 1 { 2 } else { dim.axes };
+    let mut params = format!("constant {texture}& t, constant PFSampler& smp, float{pos_dim} pf_pos");
+    if dim.array {
+        params.push_str(", uint pf_slice");
+    }
+    if r.mip_guard.is_some() {
+        params.push_str(", bool pf_project");
+    }
+    writeln!(
+        s,
+        "static __attribute__((noinline)) float4 pf_direct_slow{id}({params}) {{"
+    )
+    .unwrap();
+    let mut level = format!("{} + pf_bias", value(ir, i.args[9])?);
+    if r.mip_guard.is_some() {
+        level = format!("pf_project ? 0.0f : {level}");
+    }
+    s.push_str("  float4 pf_out;\n");
+    lower(
+        s,
+        ir,
+        i,
+        plan,
+        Sample {
+            reference: None,
+            op: Operation::Level(level),
+            minimum: None,
+        },
+        true,
+    )?;
+    s.push_str("  return pf_out;\n}\n");
+    Ok(())
+}
+
 /// The array run proof fixes the image and sampler rows, +0 level and
 /// zero offsets. Pass the rounded layer explicitly, after the null test.
 pub(in crate::native_dxil) fn array_fallbacks(
@@ -939,12 +989,18 @@ fn lower(
         dim.sample_spatial(ir, &a[2..6])?
     };
     let mut extra = String::new();
+    let direct = plan.direct_zero_lod == i.result;
+    let direct_call = direct && !helper;
+    let direct_body = direct && helper;
     if helper
-        && i.result
-            .is_some_and(|id| plan.array_levels.fallback(id).is_some())
+        && (direct
+            || i.result
+                .is_some_and(|id| plan.array_levels.fallback(id).is_some()))
     {
-        extra.push_str(", pf_slice");
-    } else {
+        if dim.array {
+            extra.push_str(", pf_slice");
+        }
+    } else if !direct_call {
         dim.append_layer(&mut extra, ir, &a[2..6])?;
     }
     let method = if let Some(reference) = reference {
@@ -966,16 +1022,35 @@ fn lower(
     };
     let field = if r.comparison { ".x" } else { "" };
     let id = i.result.unwrap();
-    let direct = plan.direct_zero_lod == Some(id);
+    if direct_call {
+        let pos_dim = if dim.axes == 1 { 2 } else { dim.axes };
+        writeln!(output, "      float{pos_dim} pf_pos = {spatial};").unwrap();
+        let mut call_args = String::from("t, smp, pf_pos");
+        if dim.array {
+            writeln!(output, "      uint pf_slice = {};", dim.sample_layer(ir, &a[2..6])?).unwrap();
+            call_args.push_str(", pf_slice");
+        }
+        if r.mip_guard.is_some() {
+            call_args.push_str(", pf_project");
+        }
+        let slice_extra = if dim.array { ", pf_slice" } else { "" };
+        writeln!(output, "      if (t.meta == 0ul && {ZERO_BIAS_AND_MIN}) {{").unwrap();
+        writeln!(
+            output,
+            "        v{id} = t.tex.{method}(smp.state, pf_pos{slice_extra}{extra}, level(0.0f){suffix});"
+        )
+        .unwrap();
+        writeln!(output, "      }} else {{").unwrap();
+        writeln!(output, "        v{id} = pf_direct_slow{id}({call_args});").unwrap();
+        writeln!(output, "      }}").unwrap();
+        return Ok(());
+    }
     let dest = if helper {
         "pf_out".into()
-    } else if direct {
-        "pf_result".into()
     } else {
         format!("v{id}{field}")
     };
-    let mut fallback = String::new();
-    let s = if direct { &mut fallback } else { &mut *output };
+    let s = &mut *output;
     // Only a 2D image (including an array layer) needs a line of taps.
     // Explicit levels have no footprint. A logical line has no derivative
     // in its synthetic Metal row. A volume includes its depth derivative.
@@ -1045,7 +1120,7 @@ fn lower(
         "0u"
     };
     writeln!(s, "      uint pf_word = uint(smp.meta >> 32);").unwrap();
-    if direct && !dim.cube {
+    if direct_body && !dim.cube {
         // Avoid paying for the full filter on a tagged point sample.
         // With ordinary nonzero limits, no view floor, +0 bias and
         // minimum zero, pf_packed_filter calls this same reader once
@@ -1303,36 +1378,6 @@ fn lower(
     }
     if minimum.is_none() {
         writeln!(s, "      }}").unwrap();
-    }
-    if direct {
-        // Zero texture metadata excludes both software spatial filtering and
-        // a view minimum. Require +0 bias and a zero low 12-bit minimum in
-        // the ordinary limits word. Nearest, linear and clamped mips then
-        // all fetch exactly level zero. With an extended (0x4e) sampler,
-        // these bits belong to another field, but an untagged texture already
-        // takes the zero-limits hardware path in the original code.
-        writeln!(output, "      if (t.meta == 0ul && {ZERO_BIAS_AND_MIN}) {{").unwrap();
-        writeln!(
-            output,
-            "        v{id} = {};",
-            fetch(&spatial, "level(0.0f)")
-        )
-        .unwrap();
-        // Keep the full filter out of the common path. Capture the operands
-        // by value so the call needs no pointers to private SSA temporaries.
-        writeln!(output, "      }} else {{").unwrap();
-        writeln!(
-            output,
-            "        v{id} = [=]() __attribute__((noinline)) -> float4 {{"
-        )
-        .unwrap();
-        writeln!(output, "          float4 pf_result;").unwrap();
-        for line in fallback.lines() {
-            writeln!(output, "    {line}").unwrap();
-        }
-        writeln!(output, "          return pf_result;").unwrap();
-        writeln!(output, "        }}();").unwrap();
-        writeln!(output, "      }}").unwrap();
     }
     Ok(())
 }

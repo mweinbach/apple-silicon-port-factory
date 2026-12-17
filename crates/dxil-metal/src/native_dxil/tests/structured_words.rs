@@ -165,7 +165,7 @@ fn compute_records_require_both_the_layout_and_the_group() {
             let (before_guard, body) = after.msl.split_once("pf_record + 10u <= pf_words").unwrap();
             assert!(!before_guard.contains("p + pf_record;"));
             assert_eq!(
-                body.matches("device const uint* pf_start = p + pf_record;")
+                body.matches("constant uint* pf_start = p + pf_record;")
                     .count(),
                 1
             );

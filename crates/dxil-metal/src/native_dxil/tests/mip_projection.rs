@@ -84,6 +84,10 @@ fn final_operand_controls_the_optional_entry() {
                 assert!(
                     t.msl.find("if (!valid) return;").unwrap() < t.msl.find(".sample(").unwrap()
                 );
+                assert_eq!(
+                    t.msl.contains("while (pf_level <"),
+                    matches!(level, Some(Level::RootCbv { .. }))
+                );
             }
         }
     }

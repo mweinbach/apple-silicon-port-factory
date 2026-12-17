@@ -6,6 +6,7 @@ use super::{
     ir::*,
     unsupported, wave, FragmentGradient, Result,
 };
+use crate::DescriptorRangeType as Class;
 use std::fmt::Write;
 
 mod array_levels;
@@ -107,11 +108,15 @@ const HEADER: &str = r#"#include <metal_stdlib>
 using namespace metal;
 #pragma clang fp contract(off)
 struct PFAddress { device uint* data; };
+struct PFConstantAddress { constant uint* data; };
 struct PFBuffer { device uint* data; ulong view; ulong meta; };
+struct PFReadBuffer { constant uint* data; ulong view; ulong meta; };
 struct PFSampler { sampler state; ulong spatial; ulong meta; };
 template<typename T> struct PFTexture { ulong unused; T tex; ulong meta; };
 template<typename T> struct PFTable { constant T* slots; };
 static_assert(sizeof(PFBuffer) == 24 && sizeof(PFSampler) == 24 && sizeof(PFTexture<texture2d<float>>) == 24, "descriptor ABI");
+static_assert(sizeof(PFConstantAddress) == sizeof(PFAddress), "CBV ABI");
+static_assert(sizeof(PFReadBuffer) == sizeof(PFBuffer), "read buffer ABI");
 
 template<typename P> inline uint pf_load(P p, ulong size, ulong offset) {
     return p != nullptr && offset + 4ul <= size ? p[offset >> 2] : 0u;
@@ -119,11 +124,6 @@ template<typename P> inline uint pf_load(P p, ulong size, ulong offset) {
 inline void pf_store(device uint* p, ulong size, ulong offset, uint bits) {
     if (p != nullptr && offset + 4ul <= size) p[offset >> 2] = bits;
 }
-"#;
-
-const CONSTANT_CBV: &str = r#"
-struct PFConstantAddress { constant uint* data; };
-static_assert(sizeof(PFConstantAddress) == sizeof(PFAddress), "CBV ABI");
 "#;
 
 // Widen the 32-bit index before multiplying by the checked stride
@@ -171,9 +171,6 @@ pub(super) fn preamble_for(plan: &Plan) -> String {
     plan.half_pairs.declare(&mut s);
     if plan.observed_halves.active() {
         s.push_str(super::math::OBSERVED_HALF);
-    }
-    if !plan.constant_cbv.is_empty() {
-        s.push_str(CONSTANT_CBV);
     }
     if plan.constant_srvs.active() {
         plan.constant_srvs.declare(&mut s);
@@ -399,6 +396,7 @@ pub(super) fn source_reporting(
     super::texture::shared_zero_lod(&mut s, ir, plan)?;
     plan.level_calls.definitions(&mut s, ir, plan)?;
     super::texture::array_fallbacks(&mut s, ir, plan)?;
+    super::texture::direct_fallback(&mut s, ir, plan)?;
     if ir.values.iter().any(|v| v.ty == DOUBLE) {
         s.push_str(include_str!("binary64.metal"));
     }
@@ -446,6 +444,8 @@ pub(super) fn source_reporting(
     };
     // A valid external name can still be an MSL keyword or collide with a
     // helper declaration. Only the checked host name enters the string.
+    let lut_scope = format!("c_{entry}");
+    super::memory::constant_declarations(&mut s, ir, &lut_scope);
     writeln!(s, "[[host_name(\"{entry}\")]]").unwrap();
     let mut args = super::arrays::parameters(plan);
     args.push(format!(
@@ -461,8 +461,8 @@ pub(super) fn source_reporting(
     )
     .unwrap();
     wave::compute_ids(&mut s, ir)?;
-    let exit = if let Some((r, _)) = projection {
-        super::mip::prologue(&mut s, r);
+    let exit = if let Some((r, guard)) = projection {
+        super::mip::prologue(&mut s, r, guard);
         super::mip::exit()
     } else if !inactive.is_empty() {
         super::inactive::prologue(&mut s, &inactive, plan)?;
@@ -473,7 +473,7 @@ pub(super) fn source_reporting(
         }
         "return;".into()
     };
-    super::memory::declarations(&mut s, ir, &plan.memory);
+    super::memory::declarations_in(&mut s, ir, &plan.memory, Some(&lut_scope));
     body_reporting(&mut s, ir, plan, &exit, changes, |_, _, _| Ok(false))?;
     s.push_str("}\n");
     Ok((s, Vec::new()))
@@ -489,17 +489,29 @@ pub(super) enum ControlFlow {
 
 /// Common stage body. Stage wrappers supply the exit (for example a return
 /// of an output struct). Reject BlockSelector for convergence-sensitive ops.
+#[cfg(test)]
 pub(super) fn body(s: &mut String, ir: &Shader, plan: &Plan, exit: &str) -> Result<ControlFlow> {
-    Ok(body_with_gradients(s, ir, plan, exit)?.0)
+    Ok(body_with_gradients_in(s, ir, plan, exit, None)?.0)
 }
 
-pub(super) fn body_with_gradients(
+pub(super) fn body_in(
     s: &mut String,
     ir: &Shader,
     plan: &Plan,
     exit: &str,
+    const_scope: &str,
+) -> Result<ControlFlow> {
+    Ok(body_with_gradients_in(s, ir, plan, exit, Some(const_scope))?.0)
+}
+
+pub(super) fn body_with_gradients_in(
+    s: &mut String,
+    ir: &Shader,
+    plan: &Plan,
+    exit: &str,
+    const_scope: Option<&str>,
 ) -> Result<(ControlFlow, Vec<FragmentGradient>)> {
-    super::memory::declarations(s, ir, &plan.memory);
+    super::memory::declarations_in(s, ir, &plan.memory, const_scope);
     body_in_scope(s, ir, plan, exit)
 }
 
@@ -883,19 +895,30 @@ pub(super) fn buffer_offset(ir: &Shader, i: &Inst, kind: Kind) -> Result<String>
     })
 }
 
+fn read_only_constant(plan: &Plan, r: &ResourceAccess) -> bool {
+    matches!(r.class, Class::Cbv | Class::Srv)
+        && !r.write
+        && !r.atomic
+        && !r.globally_coherent
+        && !r.raster_ordered
+        && !r.counter
+        && !super::memory::atomic::may_alias(&plan.access, r)
+}
+
 pub(super) fn bound_buffer(s: &mut String, plan: &Plan, r: &ResourceAccess) -> Result<()> {
     let words = if plan.indexed_draw().is_some() {
         "pf_draw_words"
     } else {
         "root"
     };
-    buffer_argument(s, r, plan.ordered.typed(r).then_some(&plan.ordered), words)
+    let layout = plan.ordered.typed(r).then_some(&plan.ordered);
+    buffer_argument(s, r, layout, words, layout.is_none() && read_only_constant(plan, r))
 }
 
 // Atomic paths only use ordinary arguments. Layout construction rejects
 // interlocked accesses to an ordered member or one of its typed siblings.
 pub(super) fn buffer(s: &mut String, r: &ResourceAccess) -> Result<()> {
-    buffer_argument(s, r, None, "root")
+    buffer_argument(s, r, None, "root", false)
 }
 
 fn buffer_argument(
@@ -903,16 +926,19 @@ fn buffer_argument(
     r: &ResourceAccess,
     layout: Option<&super::raster_order::Layout>,
     constants: &str,
+    read_only_const: bool,
 ) -> Result<()> {
     if r.raster_ordered && layout.is_none() {
         return Err(invalid(
             "ordered buffer requires the typed fragment argument",
         ));
     }
-    let (address, buffer_type, qualifier) = if r.globally_coherent {
-        ("PFCoherentAddress", "PFCoherentBuffer", "coherent(device) ")
+    let (address, buffer_type, space, qualifier) = if r.globally_coherent {
+        ("PFCoherentAddress", "PFCoherentBuffer", "device", "coherent(device) ")
+    } else if read_only_const {
+        ("PFConstantAddress", "PFReadBuffer", "constant", "")
     } else {
-        ("PFAddress", "PFBuffer", "")
+        ("PFAddress", "PFBuffer", "device", "")
     };
     match r.binding {
         Binding::Constants { offset, words } => {
@@ -943,7 +969,7 @@ fn buffer_argument(
             };
             writeln!(
                 s,
-                "    {qualifier}device uint* p = {ptr};\n    ulong size = {size};"
+                "    {qualifier}{space} uint* p = {ptr};\n    ulong size = {size};"
             )
             .unwrap();
         }
@@ -952,7 +978,7 @@ fn buffer_argument(
                 Some(layout) => ("auto", layout.slot(r)?),
                 None => (buffer_type, table(r, buffer_type)?),
             };
-            writeln!(s, "    constant {ty}& slot = {slot};\n    {qualifier}device uint* p = slot.data;\n    ulong size = uint(slot.meta);").unwrap();
+            writeln!(s, "    constant {ty}& slot = {slot};\n    {qualifier}{space} uint* p = slot.data;\n    ulong size = uint(slot.meta);").unwrap();
         }
     }
     Ok(())
@@ -1364,8 +1390,8 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
                 return Err(invalid("prepared load escaped its checked fragment"));
             }
             if proven.is_some() {
-                let slot = table(r, "PFBuffer")?;
-                writeln!(s, "    device uint* words = {slot}.data;").unwrap();
+                let slot = table(r, "PFReadBuffer")?;
+                writeln!(s, "    constant uint* words = {slot}.data;").unwrap();
             } else if constant_cbv {
                 let (Binding::Root { offset }, Kind::ConstantBuffer { bytes }) =
                     (r.binding, r.kind)

@@ -31,8 +31,8 @@ pub(super) use gather::{
     coord as gather_coord, declarations as gather_declarations, plan_gather_snap,
 };
 pub(super) use lod::{
-    array_fallbacks, paired_guard, paired_sample, shared_filters, shared_gradients, shared_levels,
-    shared_zero_lod, LevelCalls,
+    array_fallbacks, direct_fallback, paired_guard, paired_sample, shared_filters,
+    shared_gradients, shared_levels, shared_zero_lod, LevelCalls,
 };
 
 pub(super) fn fixed_uav_2d(r: &ResourceAccess) -> bool {
@@ -582,11 +582,11 @@ fn emit_slot(
     } else {
         table(r, &descriptor_type(r, read_write)?)?
     };
-    if r.mip_guard.is_some() {
+    if let Some(guard) = r.mip_guard {
         if op != 62 {
             return Err(invalid("mip projection requires SampleLevel"));
         }
-        super::mip::check_sample(s, &v(9)?);
+        super::mip::check_sample(s, &v(9)?, guard.level);
         writeln!(
             s,
             "    constant auto& t = pf_project ? pf_mips->views[pf_level] : {slot};"

@@ -130,9 +130,9 @@ static_assert(sizeof(PFTessPayload) == {bytes}, "tessellation payload ABI");
     .unwrap();
 }
 
-fn body(s: &mut String, ir: &Shader, plan: &Plan) -> Result<()> {
+fn body(s: &mut String, ir: &Shader, plan: &Plan, scope: &str) -> Result<()> {
     s.push_str("PFRegisters result = {};\n");
-    emit::body(s, ir, plan, "return result;")?;
+    emit::body_in(s, ir, plan, "return result;", scope)?;
     s.push_str("}\n");
     Ok(())
 }
@@ -170,10 +170,12 @@ impl Interface {
         ] {
             writeln!(s, "constant constexpr uint pf{name} = {n}u;").unwrap();
         }
+        super::super::memory::constant_declarations(&mut s, ir, "t_hull");
         s.push_str("inline PFRegisters pf_hull(constant uint* root, constant ulong* pf_resources, constant ulong* pf_samplers, threadgroup const PFRegisters* input, uint pointID, uint patchID) {\n");
-        body(&mut s, ir, plan)?;
+        body(&mut s, ir, plan, "t_hull")?;
+        super::super::memory::constant_declarations(&mut s, pc, "t_patch");
         s.push_str("inline PFRegisters pf_patch(constant uint* root, constant ulong* pf_resources, constant ulong* pf_samplers, threadgroup const PFRegisters* input, threadgroup const uint4* output, uint patchID) {\n");
-        body(&mut s, pc, pc_plan)?;
+        body(&mut s, pc, pc_plan, "t_patch")?;
         s.push_str("inline PFPattern pf_factors(thread const PFRegisters& c) {\n  float factors[6] = {};\n");
         for f in &self.patch {
             if let Some(n) = signature::factor(f) {
@@ -236,12 +238,13 @@ impl Interface {
             return Err(invalid("domain exceeds compact tessellation layout"));
         }
         payload(&mut s, layout, Some(self.domain));
+        super::super::memory::constant_declarations(&mut s, ir, "t_domain");
         s.push_str(r#"
 inline PFRegisters pf_domain(constant uint* root, constant ulong* pf_resources, constant ulong* pf_samplers, object_data const PFTessPayload& payload, uint2 uv) {
     [[maybe_unused]] uint patchID = payload.patchID;
     [[maybe_unused]] float3 location = float3(uv.x, uv.y, 65536u - uv.x - uv.y) * (1.0f / 65536.0f);
 "#);
-        body(&mut s, ir, plan)?;
+        body(&mut s, ir, plan, "t_domain")?;
         s.push_str(&r#"
 extern "C" [[visible]] PFRegisters PF_DOMAIN(constant uint* root, constant ulong* pf_resources, constant ulong* pf_samplers, object_data const PFTessPayload& payload, uint2 uv) {
     return pf_domain(root, pf_resources, pf_samplers, payload, uv);

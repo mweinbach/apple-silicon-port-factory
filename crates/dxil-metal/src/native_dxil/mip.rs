@@ -219,9 +219,13 @@ static_assert(sizeof(PFMips) == {}, \"mip dispatch ABI\");",
     Ok(())
 }
 
-pub(super) fn prologue(s: &mut String, r: &ResourceAccess) {
+pub(super) fn prologue(s: &mut String, r: &ResourceAccess, guard: Guard) {
     let Binding::Table { offset, .. } = r.binding else {
         unreachable!()
+    };
+    let initial = match guard.level {
+        Level::Fixed(n) => n,
+        Level::RootCbv { .. } => 0,
     };
     writeln!(
         s,
@@ -234,7 +238,7 @@ pub(super) fn prologue(s: &mut String, r: &ResourceAccess) {
   }}
   bool pf_project = pf_mips != nullptr && pf_mips->allowed != 0u;
   bool pf_checked = false;
-  uint pf_level = 0u;",
+  uint pf_level = {initial}u;",
         offset / 4
     )
     .unwrap();
@@ -243,9 +247,26 @@ pub(super) fn prologue(s: &mut String, r: &ResourceAccess) {
 /// Use the actual SSA operand at its original site. All possible visits
 /// use the same uniform level. Thread zero witnesses execution, but it can
 /// skip every sample. Any invocation can set FAILED, even in that case.
-pub(super) fn check_sample(s: &mut String, operand: &str) {
-    writeln!(s,
-        "    if (pf_project && !pf_checked) {{
+pub(super) fn check_sample(s: &mut String, operand: &str, level: Level) {
+    match level {
+        Level::Fixed(n) => writeln!(
+            s,
+            "    if (pf_project && !pf_checked) {{
+      uint bits = as_type<uint>({operand});
+      pf_level = {n}u;
+      bool valid = (pf_mips->allowed & (1u << {n}u)) != 0u;
+      if (!valid || all(tid == uint3(0))) {{
+        atomic_store_explicit(pf_mips->report + 1, bits, memory_order_relaxed);
+        atomic_fetch_or_explicit(pf_mips->report, valid ? {PASSED}u : {FAILED}u, memory_order_relaxed);
+      }}
+      if (!valid) return;
+      pf_checked = true;
+    }}"
+        )
+        .unwrap(),
+        Level::RootCbv { .. } => writeln!(
+            s,
+            "    if (pf_project && !pf_checked) {{
       uint bits = as_type<uint>({operand});
       uint canonical = bits == 0x80000000u ? 0u : bits;
       while (pf_level < {LEVELS}u && as_type<uint>(float(pf_level)) != canonical) ++pf_level;
@@ -256,7 +277,10 @@ pub(super) fn check_sample(s: &mut String, operand: &str) {
       }}
       if (!valid) return;
       pf_checked = true;
-    }}").unwrap();
+    }}"
+        )
+        .unwrap(),
+    }
 }
 
 pub(super) fn exit() -> String {

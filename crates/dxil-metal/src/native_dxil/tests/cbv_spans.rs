@@ -122,7 +122,7 @@ fn do_not_introduce_a_cold_helper_or_replace_a_dominating_bound() {
         proof
             .translation
             .msl
-            .matches("device uint* words = ")
+            .matches("constant uint* words = ")
             .count(),
         2
     );

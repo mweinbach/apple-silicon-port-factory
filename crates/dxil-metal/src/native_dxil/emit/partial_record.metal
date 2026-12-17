@@ -2,8 +2,9 @@
 // these checks out of the complete-record path, including when only a
 // sparse subset of a field is live. The caller caps the element index
 // before multiplying and each field starts within that element.
+template<typename P>
 static __attribute__((noinline)) uint4 pf_partial_record(
-    device const uint* p, uint words, uint first, uint mask) {
+    P p, uint words, uint first, uint mask) {
     uint4 result = uint4(0u);
     if (p == nullptr || first >= words) return result;
     if ((mask & 1u) != 0u) result.x = p[first];

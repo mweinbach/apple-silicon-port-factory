@@ -110,14 +110,15 @@ pub(super) fn vertex(
         .unwrap();
     }
     pack.push_str("return result;");
-    writeln!(s, r#"}};
-inline PFRegisters pf_run_vertex(constant uint* root{}, constant PFVertexInputs& ia,
+    s.push_str("};\n");
+    super::super::memory::constant_declarations(s, ir, "g_vertex");
+    writeln!(s, r#"inline PFRegisters pf_run_vertex(constant uint* root{}, constant PFVertexInputs& ia,
                                  uint vertexID, uint instanceID, uint pf_base_vertex, uint pf_base_instance) {{
   uint pf_vertex = vertexID + pf_base_vertex, pf_instance = instanceID + pf_base_instance;
   PFVertexIn pf_in;
   PFVertexOut pf_out;"#, heaps.helper).unwrap();
     s.push_str(&init);
-    emit::body(s, ir, plan, &pack)?;
+    emit::body_in(s, ir, plan, &pack, "g_vertex")?;
     s.push_str("}\n");
     Ok(StageInfo::Vertex {
         instance_id_index: -1,
@@ -142,8 +143,9 @@ pub(super) fn geometry(
         .as_ref()
         .ok_or_else(|| invalid("missing geometry signature"))?;
     let info = stream::declare(s, gs, &g.outputs)?;
+    super::super::memory::constant_declarations(s, ir, "g_geometry");
     stream::begin(s, &heaps.helper, &info);
-    emit::body(s, ir, plan, stream::FINISH)?;
+    emit::body_in(s, ir, plan, stream::FINISH, "g_geometry")?;
     s.push_str("}\n");
     Ok(info)
 }

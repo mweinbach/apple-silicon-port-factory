@@ -99,7 +99,10 @@ impl Interface {
         let mut prologue = String::new();
         draw::prologue(&mut prologue, plan)?;
         let mut body = String::from("  PFOutput pf_out;\n");
-        let (_, sites) = emit::body_with_gradients(&mut body, ir, plan, "return pf_out;")?;
+        let lut_scope = format!("cv_{entry}");
+        let (_, sites) =
+            emit::body_with_gradients_in(&mut body, ir, plan, "return pf_out;", Some(&lut_scope))?;
+        super::super::memory::constant_declarations(s, ir, &lut_scope);
         writeln!(s, r#"inline PFOutput pf_rejected_vertex() {{
   PFOutput out = {{}};
   out.{pos} = float4(2.0f, 2.0f, 0.0f, 1.0f);
@@ -216,6 +219,17 @@ vertex PFOutput pf_vertex_main({args}) {{
             s.push_str("[[early_fragment_tests]]\n");
         }
         let stage = if self.vertex { "vertex" } else { "fragment" };
+        let lut_scope = format!(
+            "{}_{entry}",
+            if self.vertex {
+                "v"
+            } else if plan.prepared_gradients {
+                "fp"
+            } else {
+                "f"
+            }
+        );
+        super::super::memory::constant_declarations(s, ir, &lut_scope);
         // Keep a caller-selected library name (including MSL keywords) separate
         // from internal identifiers. translate validates the spelling first.
         writeln!(
@@ -281,7 +295,8 @@ vertex PFOutput pf_vertex_main({args}) {{
             }
             "return pf_out;"
         };
-        let (flow, sites) = emit::body_with_gradients(s, ir, plan, exit)?;
+        let (flow, sites) =
+            emit::body_with_gradients_in(s, ir, plan, exit, Some(&lut_scope))?;
         if flow == emit::ControlFlow::BlockSelector && super::uses_derivatives(ir) {
             return Err(unsupported(
                 "fragment derivatives require structured control flow",
