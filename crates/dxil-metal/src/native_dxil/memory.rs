@@ -141,6 +141,16 @@ pub(super) struct Layout {
     pub atomics: BTreeSet<Id>,
     /// Result IDs whose updates and memory ordering must still be emitted.
     pub discarded_atomics: BTreeSet<Id>,
+    /// Dynamically indexed private arrays promoted to bank-conflict-free
+    /// `threadgroup uint pf_mem<id>[words][tg_threads]` SRAM in `compat`.
+    /// Each thread accesses only its own `local_index` column (no barriers needed).
+    pub tg_locals: BTreeMap<Id, u32>,
+    /// Replication count for shared (`threadgroup`) globals when `compat`
+    /// packs multiple logical threadgroups into one physical threadgroup.
+    pub group_pack: u32,
+    /// True when each packed logical group is a single 32-lane SIMDgroup, so
+    /// entry-word initialization synchronizes via `simdgroup_barrier`.
+    pub single_simd_pack: bool,
 }
 
 impl Layout {
@@ -154,6 +164,135 @@ impl Layout {
 
     pub(super) fn plan_private_tables(&mut self, ir: &Shader, changes: &mut Vec<super::Optimization>) {
         self.tables = private_tables::derive(ir, self, changes);
+    }
+
+    pub(super) fn has_vectors(&self) -> bool {
+        self.vectors.as_ref().is_some_and(|p| !p.arrays.is_empty())
+    }
+
+    /// Promote dynamically indexed private `thread` arrays into interleaved
+    /// `threadgroup uint pf_mem<id>[words][tg_threads]` SRAM in `compat` when
+    /// total threadgroup storage stays within 16 KiB (preserving >=2 concurrent
+    /// threadgroups per 32 KiB Apple Silicon SRAM bank and eliminating private
+    /// stack spill traffic). Prioritizes arrays referenced inside deeper loops.
+    pub(super) fn plan_tg_locals(&mut self, ir: &Shader, changes: &mut Vec<super::Optimization>) {
+        const MAX_TG_BYTES: u64 = 16_384;
+        if self.locals.is_empty() || ir.disable_optimizations {
+            return;
+        }
+        let tg_threads = ir
+            .threads
+            .into_iter()
+            .try_fold(1u32, u32::checked_mul)
+            .unwrap_or(0);
+        if !(1..=256).contains(&tg_threads) {
+            return;
+        }
+        let mut used_bytes: u64 = ir
+            .globals
+            .values()
+            .filter(|g| g.initial.is_none())
+            .map(|g| u64::from(g.words).saturating_mul(4))
+            .sum();
+        if used_bytes >= MAX_TG_BYTES {
+            return;
+        }
+        let Ok(order) = super::cfg::order(&ir.blocks) else {
+            return;
+        };
+        let Ok(pred) = super::cfg::predecessors(&ir.blocks) else {
+            return;
+        };
+        let Some(loops) = super::cfg::natural_loops(&ir.blocks, &order, &pred) else {
+            return;
+        };
+        let mut depth = vec![0u32; ir.blocks.len()];
+        for body in loops.values() {
+            for &b in body {
+                depth[b] = depth[b].saturating_add(1);
+            }
+        }
+        #[derive(Default)]
+        struct Stats {
+            has_dyn: bool,
+            max_depth: u32,
+            weighted: u64,
+            dyn_writes: u64,
+        }
+        let mut stats: BTreeMap<Id, Stats> = BTreeMap::new();
+        for (b, block) in ir.blocks.iter().enumerate() {
+            let d = depth[b];
+            let w = 1u64 << (d.min(6) * 3);
+            for i in &block.code {
+                let is_store = match i.op {
+                    Op::Memory(Access::Load) => false,
+                    Op::Memory(Access::Store) => true,
+                    _ => continue,
+                };
+                let ptr = i.args[0];
+                let Some(&base) = self.origins.get(&ptr) else {
+                    continue;
+                };
+                if !self.locals.contains_key(&base) {
+                    continue;
+                }
+                let is_const = ptr == base
+                    || ir
+                        .value(ptr)
+                        .is_ok_and(|v| matches!(v.data, Data::Address { base: o, .. } if o == base));
+                if !is_const {
+                    let st = stats.entry(base).or_default();
+                    st.has_dyn = true;
+                    st.max_depth = st.max_depth.max(d);
+                    st.weighted = st.weighted.saturating_add(w);
+                    if is_store {
+                        st.dyn_writes = st.dyn_writes.saturating_add(w);
+                    }
+                }
+            }
+        }
+        let mut candidates: Vec<(Id, u32, u32, u64, u64)> = self
+            .locals
+            .iter()
+            .filter_map(|(&id, &words)| {
+                if words < 4
+                    || self.omitted_value(id)
+                    || self.atomics.contains(&id)
+                    || self.payload.is_some_and(|(b, _)| b == id)
+                    || self.tables.as_ref().is_some_and(|t| t.uses_base(id))
+                {
+                    return None;
+                }
+                let st = stats.get(&id)?;
+                if !st.has_dyn {
+                    return None;
+                }
+                Some((id, words, st.max_depth, st.weighted, st.dyn_writes))
+            })
+            .collect();
+        candidates.sort_by(|a, b| {
+            b.2.cmp(&a.2)
+                .then_with(|| b.3.cmp(&a.3))
+                .then_with(|| b.4.cmp(&a.4))
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        for (id, words, _, _, _) in candidates {
+            let need = u64::from(words)
+                .saturating_mul(u64::from(tg_threads))
+                .saturating_mul(4);
+            if used_bytes.saturating_add(need) <= MAX_TG_BYTES {
+                used_bytes += need;
+                self.tg_locals.insert(id, tg_threads);
+                if let Some(inst) = ir.blocks.first().and_then(|b| b.code.iter().find(|i| i.result == Some(id))) {
+                    changes.push(super::Optimization::inst(
+                        "tg_local_scratch",
+                        inst,
+                        "promote dynamically indexed private array to bank-conflict-free threadgroup SRAM",
+                    ));
+                }
+            }
+        }
     }
 
     pub(super) fn verify_private_tables(&self, ir: &Shader) -> Result<()> {
@@ -420,20 +559,37 @@ pub(super) fn declarations_in(s: &mut String, ir: &Shader, l: &Layout, const_sco
             } else {
                 "uint"
             };
-            writeln!(s, "  threadgroup {word} pf_mem{id}[{}];", g.words).unwrap();
+            if l.group_pack > 1 {
+                writeln!(
+                    s,
+                    "  threadgroup {word} pf_mem{id}[{}][{}];",
+                    l.group_pack, g.words
+                )
+                .unwrap();
+            } else {
+                writeln!(s, "  threadgroup {word} pf_mem{id}[{}];", g.words).unwrap();
+            }
         }
     }
     for (&id, words) in &l.locals {
         if l.omitted_value(id) {
             continue;
         }
-        writeln!(s, "  uint pf_mem{id}[{words}];").unwrap();
+        if let Some(&stride) = l.tg_locals.get(&id) {
+            writeln!(s, "  threadgroup uint pf_mem{id}[{words}][{stride}];").unwrap();
+        } else {
+            writeln!(s, "  uint pf_mem{id}[{words}];").unwrap();
+        }
     }
     if !l.entry_words.is_empty() {
         s.push_str("  // Chosen representation for unspecified initial append storage.\n");
         s.push_str("  if (local_index == 0u) {\n");
         for &(base, word) in &l.entry_words {
-            let cell = format!("pf_mem{base}[{word}]");
+            let cell = if l.group_pack > 1 {
+                format!("pf_mem{base}[pf_sub][{word}]")
+            } else {
+                format!("pf_mem{base}[{word}]")
+            };
             if l.atomics.contains(&base) {
                 writeln!(
                     s,
@@ -444,9 +600,13 @@ pub(super) fn declarations_in(s: &mut String, ir: &Shader, l: &Layout, const_sco
                 writeln!(s, "    {cell} = 0u;").unwrap();
             }
         }
-        s.push_str(
-            "  }\n  threadgroup_barrier(mem_flags::mem_threadgroup, thread_scope_threadgroup);\n",
-        );
+        if l.single_simd_pack {
+            s.push_str("  }\n  simdgroup_barrier(mem_flags::mem_threadgroup);\n");
+        } else {
+            s.push_str(
+                "  }\n  threadgroup_barrier(mem_flags::mem_threadgroup, thread_scope_threadgroup);\n",
+            );
+        }
     }
 }
 
@@ -500,10 +660,21 @@ pub(super) fn emit(
             let words = l.words(ir, base)?;
             let index = format!("(({}) >> 2)", v(0)?);
             let valid = format!("{index} < {words}u");
-            let cell = format!("pf_mem{base}[{index}]");
             let atomic = l.atomics.contains(&base);
             let payload = l.payload.is_some_and(|(b, _)| b == base);
             let shared = ir.globals.get(&base).is_some_and(|g| g.initial.is_none());
+            let tg_local = l.tg_locals.contains_key(&base);
+            let packed_shared = shared && l.group_pack > 1;
+            let slot = |idx: &str| -> String {
+                if tg_local {
+                    format!("pf_mem{base}[{idx}][local_index]")
+                } else if packed_shared {
+                    format!("pf_mem{base}[pf_sub][{idx}]")
+                } else {
+                    format!("pf_mem{base}[{idx}]")
+                }
+            };
+            let cell = slot(&index);
             let unchecked_scratch = compat && !atomic && !payload && words > 0;
             let const_word = if compat {
                 match ir.value(i.args[0])?.data {
@@ -522,7 +693,7 @@ pub(super) fn emit(
                 Access::Load => {
                     let raw_ty = ir.ty(i.result.unwrap())?;
                     let word = if let (Some(w), false) = (const_word, atomic) {
-                        format!("pf_mem{base}[{w}u]")
+                        slot(&format!("{w}u"))
                     } else if unchecked_scratch {
                         // In HLSL/DXIL, out-of-bounds indexing into groupshared
                         // and local private arrays is undefined (matching MSC).
@@ -532,7 +703,8 @@ pub(super) fn emit(
                     } else if compat && !atomic && !shared && words > 0 {
                         // Clamp the index into the non-empty immutable/payload
                         // array and select zero when out of bounds to stay branchless.
-                        format!("select(0u, pf_mem{base}[min({index}, {}u)], {valid})", words - 1)
+                        let clamped = slot(&format!("min({index}, {}u)", words - 1));
+                        format!("select(0u, {clamped}, {valid})")
                     } else {
                         let load = if atomic {
                             format!("atomic_load_explicit(&{cell}, memory_order_relaxed)")
@@ -556,7 +728,7 @@ pub(super) fn emit(
                     if atomic {
                         writeln!(s, "  if ({valid}) atomic_store_explicit(&{cell}, {bits}, memory_order_relaxed);").unwrap();
                     } else if let Some(w) = const_word {
-                        writeln!(s, "  pf_mem{base}[{w}u] = {bits};").unwrap();
+                        writeln!(s, "  {} = {bits};", slot(&format!("{w}u"))).unwrap();
                     } else if unchecked_scratch {
                         writeln!(s, "  {cell} = {bits};").unwrap();
                     } else {

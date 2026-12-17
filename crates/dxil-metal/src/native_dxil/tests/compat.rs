@@ -613,3 +613,77 @@ fn compile_compat_fixtures_with_metal_toolchain() {
     let lib = tools.compile(&shapes.msl).unwrap();
     assert!(lib.starts_with(b"MTLB"));
 }
+
+#[test]
+fn tg_coalesce_contract_round_trips_and_checks_cfg() {
+    assert_eq!(PF_SPEC_COALESCE_TG, 1 << 23);
+    for (mode, json, orig, max_t) in [
+        (TgCoalesce::None, "", 64, 0),
+        (TgCoalesce::Any(1024), "{\"tg_coalesce\":\"any1024\"}", 64, 1024),
+        (TgCoalesce::Any(256), "{\"tg_coalesce\":\"any256\"}", 64, 256),
+        (TgCoalesce::Outer(512), "{\"tg_coalesce\":\"outer512\"}", 64, 512),
+        (TgCoalesce::SimdPacked(4), "{\"tg_coalesce\":\"simd4\"}", 32, 128),
+        (TgCoalesce::GroupPacked(8), "{\"tg_coalesce\":\"group8\"}", 64, 512),
+        (TgCoalesce::GroupPacked(16), "{\"tg_coalesce\":\"group16\"}", 64, 1024),
+    ] {
+        assert_eq!(mode.to_reflection_json(), json);
+        assert_eq!(TgCoalesce::from_reflection_json(json), mode);
+        assert_eq!(mode.max_threads(orig), max_t);
+    }
+    for bad in [
+        "{\"tg_coalesce\":\"any\"}",
+        "{\"tg_coalesce\":\"any300\"}",
+        "{\"tg_coalesce\":\"simd3\"}",
+        "{\"tg_coalesce\":\"simd32\"}",
+        "{\"tg_coalesce\":\"group1\"}",
+        "{\"tg_coalesce\":\"group17\"}",
+        "{}",
+    ] {
+        assert_eq!(TgCoalesce::from_reflection_json(bad), TgCoalesce::None, "{bad}");
+    }
+
+    let uav0 = root(vec![Param::Descriptor(
+        RootDescriptorKind::Uav,
+        RootDescriptor { shader_register: 0, register_space: 0, flags: 0 },
+    )]);
+    let opts = CompileOptions::default();
+    let ft_req = CompileRequest::new(FLOAT_THRESHOLDS, Some(&uav0), &opts);
+    let ft_strict = translate(&ft_req).unwrap();
+    assert_eq!(ft_strict.reflection.json, "");
+    let ft_compat = translate_with_profile(&ft_req, Profile::Compat, false).unwrap();
+    assert_eq!(TgCoalesce::from_reflection_json(&ft_compat.reflection.json), TgCoalesce::Any(1024));
+    // Pure SV_DispatchThreadID kernel needs no remap prologue.
+    assert!(!ft_compat.msl.contains("group = uint3(tid.x"));
+
+    // Shaders with device/UAV barriers or loop barriers must not pack groups.
+    for bytes in [
+        include_bytes!("../fixtures/reduce.dxil").as_slice(),
+        include_bytes!("../fixtures/barrier68.dxil").as_slice(),
+    ] {
+        let out = translate_with_profile(&CompileRequest::new(bytes, Some(&uav0), &opts), Profile::Compat, false).unwrap();
+        assert_eq!(TgCoalesce::from_reflection_json(&out.reflection.json), TgCoalesce::None);
+    }
+
+    // Cut-vertex check separating block 0 from every Exit::Return.
+    let blk = |exit| ir::Block { code: Vec::new(), exit };
+    // 0 -> {1, 2} -> 3 (return): 0 and 3 separate entry from return; 1 and 2 do not.
+    let diamond = vec![
+        blk(ir::Exit::Branch { cond: 0, yes: 1, no: 2 }),
+        blk(ir::Exit::Jump(3)),
+        blk(ir::Exit::Jump(3)),
+        blk(ir::Exit::Return),
+    ];
+    assert!(separates_entry_from_returns(&diamond, 0));
+    assert!(!separates_entry_from_returns(&diamond, 1));
+    assert!(!separates_entry_from_returns(&diamond, 2));
+    assert!(separates_entry_from_returns(&diamond, 3));
+    // 0 -> {1 (return), 2 -> 3 (return)}: 2 does not separate 0 from block 1.
+    let early = vec![
+        blk(ir::Exit::Branch { cond: 0, yes: 1, no: 2 }),
+        blk(ir::Exit::Return),
+        blk(ir::Exit::Jump(3)),
+        blk(ir::Exit::Return),
+    ];
+    assert!(!separates_entry_from_returns(&early, 2));
+    assert!(!separates_entry_from_returns(&early, 3));
+}

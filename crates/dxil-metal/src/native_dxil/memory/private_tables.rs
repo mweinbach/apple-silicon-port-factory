@@ -9,6 +9,12 @@ pub(super) struct Plan {
     loads: BTreeMap<Id, Lookup>,
 }
 
+impl Plan {
+    pub(super) fn uses_base(&self, base: Id) -> bool {
+        self.loads.values().any(|l| l.base == base)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Lookup {
     address: Id,

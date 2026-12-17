@@ -478,6 +478,77 @@ pub(super) fn source_reporting(
     )
     .unwrap();
     wave::compute_ids(&mut s, ir)?;
+    match plan.tg_coalesce {
+        super::TgCoalesce::None => {}
+        super::TgCoalesce::Any(_) | super::TgCoalesce::Outer(_) => {
+            let mut uses_group = false;
+            let mut uses_lid = false;
+            let mut uses_lidx = false;
+            for i in ir.blocks.iter().flat_map(|b| &b.code) {
+                if let Op::Dx { opcode, .. } = i.op {
+                    match opcode {
+                        94 => uses_group = true,
+                        95 => uses_lid = true,
+                        96 => uses_lidx = true,
+                        _ => {}
+                    }
+                }
+            }
+            if uses_group || uses_lid || uses_lidx {
+                let [tx, ty, tz] = ir.threads;
+                writeln!(
+                    s,
+                    "  if (({} & {}u) != 0u) {{",
+                    super::PF_SPEC_FLAGS_FC_NAME,
+                    super::PF_SPEC_COALESCE_TG
+                )
+                .unwrap();
+                if uses_group {
+                    writeln!(
+                        s,
+                        "    group = uint3(tid.x / {tx}u, tid.y / {ty}u, tid.z / {tz}u);"
+                    )
+                    .unwrap();
+                }
+                if uses_lid || uses_lidx {
+                    writeln!(
+                        s,
+                        "    local_id = uint3(tid.x % {tx}u, tid.y % {ty}u, tid.z % {tz}u);"
+                    )
+                    .unwrap();
+                }
+                if uses_lidx {
+                    writeln!(
+                        s,
+                        "    local_index = local_id.x + {tx}u * (local_id.y + {ty}u * local_id.z);"
+                    )
+                    .unwrap();
+                }
+                s.push_str("  }\n");
+            }
+        }
+        super::TgCoalesce::SimdPacked(_) => {
+            let [tx, ty, tz] = ir.threads;
+            writeln!(
+                s,
+                "  uint pf_sub = 0u;\n  if (({} & {}u) != 0u) {{\n    pf_sub = local_index >> 5;\n    group = uint3(tid.x / {tx}u, tid.y / {ty}u, tid.z / {tz}u);\n    local_id = uint3(tid.x % {tx}u, tid.y % {ty}u, tid.z % {tz}u);\n    local_index = local_index & 31u;\n  }}",
+                super::PF_SPEC_FLAGS_FC_NAME,
+                super::PF_SPEC_COALESCE_TG
+            )
+            .unwrap();
+        }
+        super::TgCoalesce::GroupPacked(_) => {
+            let [tx, ty, tz] = ir.threads;
+            let orig_total = tx * ty * tz;
+            writeln!(
+                s,
+                "  uint pf_sub = 0u;\n  if (({} & {}u) != 0u) {{\n    pf_sub = local_index / {orig_total}u;\n    group = uint3(tid.x / {tx}u, tid.y / {ty}u, tid.z / {tz}u);\n    local_id = uint3(tid.x % {tx}u, tid.y % {ty}u, tid.z % {tz}u);\n    local_index = local_index % {orig_total}u;\n  }}",
+                super::PF_SPEC_FLAGS_FC_NAME,
+                super::PF_SPEC_COALESCE_TG
+            )
+            .unwrap();
+        }
+    }
     let exit = if let Some((r, guard)) = projection {
         super::mip::prologue(&mut s, r, guard, plan.function_constants);
         super::mip::exit()

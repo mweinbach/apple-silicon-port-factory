@@ -746,6 +746,7 @@ pub(super) struct Plan {
     pub rtz_half_pack: bool,
     pub function_constants: bool,
     pub no_fragment_faults: bool,
+    pub tg_coalesce: super::TgCoalesce,
     locations: BTreeMap<u32, ResourceLocation>,
 }
 
@@ -893,6 +894,7 @@ impl Plan {
             rtz_half_pack: false,
             function_constants: false,
             no_fragment_faults: false,
+            tg_coalesce: super::TgCoalesce::None,
             locations: BTreeMap::new(),
         };
         if let Some(rs) = rs {

@@ -242,6 +242,112 @@ pub const PF_SPEC_EXCLUDED_3: u32 = 1 << 21;
 /// Mip projection is proven active (`*tag == MARKER` and `pf_mips->allowed != 0u`);
 /// the kernel still validates the runtime `SampleLevel` operand and writes the report.
 pub const PF_SPEC_MIP_PROJECTED: u32 = 1 << 22;
+/// Host may dispatch a wider physical threadgroup and the kernel virtualizes
+/// `group`, `local_id`, `local_index` (and `pf_sub` for packed modes) back to
+/// the declared DXIL `[numthreads]`.
+pub const PF_SPEC_COALESCE_TG: u32 = 1 << 23;
+
+/// Compiler-proven threadgroup coalescing contract emitted in `ShaderReflection::json`
+/// for opt-in `compat` compute kernels (`Profile::Strict` and non-eligible kernels
+/// keep `TgCoalesce::None` and leave `json` empty).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TgCoalesce {
+    #[default]
+    None,
+    /// Barrier-free, shared-memory-free, wave/quad-free: any integer multiple
+    /// `[tx * fx, ty * fy, tz * fz]` up to `cap` total threads is sound.
+    Any(u32),
+    /// Barrier-free, shared-memory-free, quad-free, with `orig_total % 32 == 0`
+    /// and wave intrinsics: widen only the outermost non-1 dimension up to `cap`
+    /// total threads so every 32-lane SIMDgroup stays identical to the original layout.
+    Outer(u32),
+    /// Single-SIMDgroup (`orig_total == 32`) kernel with shared memory replicated
+    /// `k` times and `simdgroup_barrier` synchronization: widen only the outermost
+    /// non-1 dimension by up to `k` (`k` in `2..=16`, power of two).
+    SimdPacked(u32),
+    /// Multi-SIMDgroup (`orig_total` in `64..=256`, `% 32 == 0`) kernel without wave
+    /// intrinsics whose shared-only barriers (at most 2, so multi-stage reductions
+    /// are not serialized across packed groups) and any `mip_guard` sample checks are
+    /// all unconditional (outside loops, separating entry from every return): widen
+    /// only the outermost non-1 dimension by an exact divisor `k` (`2..=16`) via
+    /// `dispatchThreadgroups` with shared memory replicated `k` times, preserving
+    /// every 32-lane SIMDgroup's exact membership and lane order.
+    GroupPacked(u32),
+}
+
+impl TgCoalesce {
+    /// Maximum physical threads per threadgroup targeted by this contract
+    /// (`0` for [`Self::None`]).
+    #[inline]
+    pub const fn max_threads(self, orig_total: u32) -> u32 {
+        match self {
+            Self::None => 0,
+            Self::Any(cap) | Self::Outer(cap) => {
+                if cap > 1024 {
+                    1024
+                } else {
+                    cap
+                }
+            }
+            Self::SimdPacked(k) => {
+                let n = k.saturating_mul(32);
+                if n > 1024 { 1024 } else { n }
+            }
+            Self::GroupPacked(k) => {
+                let n = k.saturating_mul(orig_total);
+                if n > 1024 { 1024 } else { n }
+            }
+        }
+    }
+
+    pub fn to_reflection_json(self) -> String {
+        match self {
+            Self::None => String::new(),
+            Self::Any(cap) => format!("{{\"tg_coalesce\":\"any{cap}\"}}"),
+            Self::Outer(cap) => format!("{{\"tg_coalesce\":\"outer{cap}\"}}"),
+            Self::SimdPacked(k) => format!("{{\"tg_coalesce\":\"simd{k}\"}}"),
+            Self::GroupPacked(k) => format!("{{\"tg_coalesce\":\"group{k}\"}}"),
+        }
+    }
+
+    pub fn from_reflection_json(s: &str) -> Self {
+        let Some(tag) = s
+            .strip_prefix("{\"tg_coalesce\":\"")
+            .and_then(|rest| rest.strip_suffix("\"}"))
+        else {
+            return Self::None;
+        };
+        if let Some(n) = tag.strip_prefix("any") {
+            return n
+                .parse::<u32>()
+                .ok()
+                .filter(|&c| c.is_power_of_two() && (64..=1024).contains(&c))
+                .map_or(Self::None, Self::Any);
+        }
+        if let Some(n) = tag.strip_prefix("outer") {
+            return n
+                .parse::<u32>()
+                .ok()
+                .filter(|&c| c.is_power_of_two() && (64..=1024).contains(&c))
+                .map_or(Self::None, Self::Outer);
+        }
+        if let Some(n) = tag.strip_prefix("simd") {
+            return n
+                .parse::<u32>()
+                .ok()
+                .filter(|&k| k.is_power_of_two() && (2..=16).contains(&k))
+                .map_or(Self::None, Self::SimdPacked);
+        }
+        if let Some(n) = tag.strip_prefix("group") {
+            return n
+                .parse::<u32>()
+                .ok()
+                .filter(|&k| (2..=16).contains(&k))
+                .map_or(Self::None, Self::GroupPacked);
+        }
+        Self::None
+    }
+}
 
 /// Return the per-group inactive-SRV exclusion bit for `group` (`0..4`).
 pub const fn pf_spec_no_inactive_bit(group: u32) -> Option<u32> {
@@ -778,6 +884,11 @@ fn compile(
             msl.insert_str(0, &decl);
         }
     }
+    let reflection_json = if stage == ShaderStage::Compute {
+        plan.tg_coalesce.to_reflection_json()
+    } else {
+        String::new()
+    };
     Ok(Translation {
         msl,
         group_refinements: plan.memory.refinements(&ir),
@@ -788,7 +899,7 @@ fn compile(
             needs_function_constants: uses_spec,
             function_constants,
             info,
-            json: String::new(),
+            json: reflection_json,
         },
         uav_ordering: memory::uav::source_ordering(&ir, &plan)?,
         access: plan.access,
@@ -797,6 +908,169 @@ fn compile(
         fragment_gradients,
         optimizations,
     })
+}
+
+/// Coarse target physical threadgroup cap derived from static SSA value count.
+/// Small kernels amortize threadgroup launch rate up to 1024 threads; larger
+/// kernels stay capped so `maxTotalThreadsPerThreadgroup` preserves register
+/// occupancy and avoids widening already compute-/texture-bound dispatches.
+fn coalesce_thread_cap(ir: &ir::Shader) -> u32 {
+    let values = ir
+        .blocks
+        .iter()
+        .flat_map(|b| &b.code)
+        .filter(|i| i.result.is_some())
+        .count();
+    match values {
+        ..256 => 1024,
+        256..512 => 512,
+        512..1024 => 256,
+        1024..1536 => 128,
+        _ => 0,
+    }
+}
+
+/// True when removing `skip` disconnects block `0` from every `Exit::Return` block.
+fn separates_entry_from_returns(blocks: &[ir::Block], skip: usize) -> bool {
+    if skip == 0 {
+        return true;
+    }
+    let mut seen = vec![false; blocks.len()];
+    let mut stack = vec![0usize];
+    while let Some(b) = stack.pop() {
+        if b == skip || std::mem::replace(&mut seen[b], true) {
+            continue;
+        }
+        if matches!(blocks[b].exit, ir::Exit::Return) {
+            return false;
+        }
+        stack.extend(blocks[b].exit.targets());
+    }
+    true
+}
+
+fn derive_tg_coalesce(ir: &ir::Shader, plan: &bindings::Plan) -> TgCoalesce {
+    const MAX_PACKED_TG_BYTES: u64 = 16_384;
+    if !plan.compat
+        || !plan.function_constants
+        || ir.disable_optimizations
+        || !wave::is_compute(ir)
+        || wave::uses_quad_remap(ir)
+        || !plan.memory.tg_locals.is_empty()
+        || plan.memory.masked_sync.is_some()
+        || plan.memory.payload.is_some()
+        || plan.access.iter().any(|a| a.guarded_index())
+    {
+        return TgCoalesce::None;
+    }
+    let orig_total = ir
+        .threads
+        .into_iter()
+        .try_fold(1u32, u32::checked_mul)
+        .unwrap_or(0);
+    let cap = coalesce_thread_cap(ir);
+    if orig_total == 0 || orig_total > 512 || orig_total % 32 != 0 || cap <= orig_total {
+        return TgCoalesce::None;
+    }
+    let mut uses_quad = false;
+    let mut uses_wave = false;
+    let mut has_barrier = false;
+    let mut barrier_count = 0usize;
+    let mut has_non_local_barrier = false;
+    let has_mip_guard = plan.access.iter().any(|a| a.mip_guard.is_some());
+    let mut sync_blocks = std::collections::BTreeSet::new();
+    for (bi, block) in ir.blocks.iter().enumerate() {
+        for i in &block.code {
+            if let ir::Op::Dx { opcode, .. } = i.op {
+                if matches!(opcode, 121..=123 | 222) {
+                    uses_quad = true;
+                } else if wave::is_opcode(opcode) {
+                    uses_wave = true;
+                } else if matches!(opcode, 80 | 244..=246) {
+                    has_barrier = true;
+                    barrier_count += 1;
+                    sync_blocks.insert(bi);
+                    if !memory::barrier::is_shared_only_or_noop(ir, i, opcode) {
+                        has_non_local_barrier = true;
+                    }
+                } else if matches!(opcode, 157 | 159) {
+                    return TgCoalesce::None;
+                } else if has_mip_guard && opcode == 62 {
+                    sync_blocks.insert(bi);
+                }
+            }
+        }
+    }
+    if uses_quad {
+        return TgCoalesce::None;
+    }
+    let tg_bytes: u64 = ir
+        .globals
+        .values()
+        .filter(|g| g.initial.is_none())
+        .map(|g| u64::from(g.words).saturating_mul(4))
+        .sum();
+    let has_tg_globals = ir.globals.values().any(|g| g.initial.is_none());
+    if !has_tg_globals && !has_barrier {
+        return if uses_wave {
+            TgCoalesce::Outer(cap)
+        } else {
+            TgCoalesce::Any(cap)
+        };
+    }
+    let has_coherent_atomic = plan
+        .access
+        .iter()
+        .any(|r| r.globally_coherent && r.atomic);
+    if has_non_local_barrier || has_coherent_atomic || plan.memory.has_vectors() {
+        return TgCoalesce::None;
+    }
+    if orig_total == 32 {
+        let max_k = (cap / 32).min(16);
+        for k in [16u32, 8, 4, 2] {
+            if k <= max_k && u64::from(k).saturating_mul(tg_bytes) <= MAX_PACKED_TG_BYTES {
+                return TgCoalesce::SimdPacked(k);
+            }
+        }
+        return TgCoalesce::None;
+    }
+    let has_inactive = plan.access.iter().any(|a| a.inactive.is_some())
+        || !plan.inactive_tests.is_empty();
+    let has_return = ir.blocks.iter().any(|b| matches!(b.exit, ir::Exit::Return));
+    if !uses_wave
+        && (64..=256).contains(&orig_total)
+        && barrier_count <= 2
+        && !has_inactive
+        && has_return
+        && indexed::contract(&plan.access).is_ok_and(|v| v.is_none())
+    {
+        let Ok(order) = cfg::order(&ir.blocks) else {
+            return TgCoalesce::None;
+        };
+        let Ok(pred) = cfg::predecessors(&ir.blocks) else {
+            return TgCoalesce::None;
+        };
+        let Some(loops) = cfg::natural_loops(&ir.blocks, &order, &pred) else {
+            return TgCoalesce::None;
+        };
+        let in_loop = |b: usize| loops.values().any(|body| body.contains(&b));
+        let all_unconditional = sync_blocks
+            .iter()
+            .all(|&b| !in_loop(b) && separates_entry_from_returns(&ir.blocks, b));
+        if all_unconditional {
+            let max_k = (cap / orig_total).min(16);
+            let mut best_k = 0u32;
+            for k in 2..=max_k {
+                if u64::from(k).saturating_mul(tg_bytes) <= MAX_PACKED_TG_BYTES {
+                    best_k = k;
+                }
+            }
+            if best_k >= 2 {
+                return TgCoalesce::GroupPacked(best_k);
+            }
+        }
+    }
+    TgCoalesce::None
 }
 
 /// Complete the stage-specific proofs and scheduling after lowering.
@@ -824,6 +1098,19 @@ fn plan_emission(
             }
             if passes.private_loop_bounds {
                 plan.memory.plan_private_tables(ir, optimizations);
+            }
+            plan.memory.plan_tg_locals(ir, optimizations);
+            plan.tg_coalesce = derive_tg_coalesce(ir, plan);
+            match plan.tg_coalesce {
+                TgCoalesce::SimdPacked(k) => {
+                    plan.memory.group_pack = k;
+                    plan.memory.single_simd_pack = true;
+                }
+                TgCoalesce::GroupPacked(k) => {
+                    plan.memory.group_pack = k;
+                    plan.memory.single_simd_pack = false;
+                }
+                TgCoalesce::None | TgCoalesce::Any(_) | TgCoalesce::Outer(_) => {}
             }
         } else {
             if ordinary_draw {

@@ -1770,64 +1770,126 @@ fn terminal_texture_writes(
     }
 
     if compat {
-        // Under compat mode, only a subsequent UAV texture read/atomic or a
-        // synchronization/call barrier can observe a non-coherent texture store.
-        let observes = |i: &Inst| -> bool {
-            match i.op {
-                Op::Dx {
-                    opcode: 60..=66 | 68 | 73 | 74 | 78 | 79 | 223 | 224,
-                    ..
-                } => i
-                    .args
-                    .first()
-                    .and_then(|h| plan.handles.get(h))
-                    .is_some_and(|&k| {
-                        let r = &plan.access[k];
-                        r.class == crate::DescriptorRangeType::Uav
-                            && r.kind.texture_component().is_some()
-                    }),
-                Op::Dx {
-                    opcode: 80 | 157 | 159 | 244..=246,
-                    ..
-                } => true,
-                _ => false,
+        // Under compat mode, only a subsequent read/atomic on a potentially
+        // aliasing UAV texture or a synchronization/call barrier can observe a
+        // non-coherent texture store. Track singleton non-coherent `(space,
+        // register)` keys independently so writing u0 then reading u1 omits
+        // the per-thread flush on u0 (barriers and dynamic/indexed/coherent
+        // UAV reads still conservatively observe every UAV texture).
+        #[derive(Clone, Default)]
+        struct Obs {
+            all: bool,
+            regs: std::collections::BTreeSet<(u32, u32)>,
+        }
+        impl Obs {
+            fn merge(&mut self, other: &Self) -> bool {
+                if self.all {
+                    return false;
+                }
+                if other.all {
+                    self.all = true;
+                    self.regs.clear();
+                    return true;
+                }
+                let mut changed = false;
+                for &k in &other.regs {
+                    changed |= self.regs.insert(k);
+                }
+                changed
             }
-        };
-        let mut work: Vec<_> = (0..ir.blocks.len())
-            .filter(|&b| ir.blocks[b].code.iter().any(observes))
-            .collect();
-        let mut later = vec![false; ir.blocks.len()];
+            fn record_inst(&mut self, i: &Inst, plan: &Plan) {
+                if self.all {
+                    return;
+                }
+                match i.op {
+                    Op::Dx {
+                        opcode: 60..=66 | 68 | 73 | 74 | 78 | 79 | 223 | 224,
+                        ..
+                    } => {
+                        if let Some(&k) = i.args.first().and_then(|h| plan.handles.get(h)) {
+                            let r = &plan.access[k];
+                            if r.class == crate::DescriptorRangeType::Uav
+                                && r.kind.texture_component().is_some()
+                            {
+                                if r.count == Some(1)
+                                    && !r.guarded_index()
+                                    && !r.guarded_heap()
+                                    && !r.globally_coherent
+                                    && !r.raster_ordered
+                                {
+                                    self.regs.insert((r.space, r.register));
+                                } else {
+                                    self.all = true;
+                                    self.regs.clear();
+                                }
+                            }
+                        }
+                    }
+                    Op::Dx {
+                        opcode: 80 | 157 | 159 | 244..=246,
+                        ..
+                    } => {
+                        self.all = true;
+                        self.regs.clear();
+                    }
+                    _ => {}
+                }
+            }
+            fn observes(&self, r: &crate::native_dxil::ResourceAccess) -> bool {
+                if self.all {
+                    return true;
+                }
+                if r.count == Some(1) && !r.guarded_index() && !r.guarded_heap() {
+                    self.regs.contains(&(r.space, r.register))
+                } else {
+                    !self.regs.is_empty()
+                }
+            }
+        }
+        let mut live_in = vec![Obs::default(); ir.blocks.len()];
+        let mut live_out = vec![Obs::default(); ir.blocks.len()];
+        let mut work: Vec<usize> = (0..ir.blocks.len()).collect();
+        let mut in_work = vec![true; ir.blocks.len()];
+        for (b, block) in ir.blocks.iter().enumerate() {
+            for i in &block.code {
+                live_in[b].record_inst(i, plan);
+            }
+        }
         while let Some(b) = work.pop() {
+            in_work[b] = false;
+            if !live_in[b].all && live_in[b].regs.is_empty() {
+                continue;
+            }
+            let cur = live_in[b].clone();
             for &p in &pred[b] {
-                if !std::mem::replace(&mut later[p], true) {
+                let changed = live_out[p].merge(&cur) | live_in[p].merge(&cur);
+                if changed && !std::mem::replace(&mut in_work[p], true) {
                     work.push(p);
                 }
             }
         }
         for (b, block) in ir.blocks.iter().enumerate() {
-            let mut seen_obs = later[b];
+            let mut seen = std::mem::take(&mut live_out[b]);
             for i in block.code.iter().rev() {
-                if observes(i) {
-                    seen_obs = true;
+                if matches!(i.op, Op::Dx { opcode: 67, .. }) && stores[&i.loc] == 1 {
+                    let r = &plan.access[plan.handles[&i.args[0]]];
+                    if !seen.observes(r)
+                        && !r.atomic
+                        && !r.globally_coherent
+                        && !r.raster_ordered
+                        && r.kind.texture_component().is_some()
+                        && r.needs_texture_read_write(&plan.access)
+                        && plan.terminal_texture_writes.insert(i.loc)
+                    {
+                        changes.push(Optimization::inst(
+                            "terminal_texture_writes",
+                            i,
+                            "no subsequent aliasing UAV texture read or barrier on any path, omit the per-thread texture fence",
+                        ));
+                    }
                     continue;
                 }
-                if seen_obs || !matches!(i.op, Op::Dx { opcode: 67, .. }) || stores[&i.loc] != 1 {
-                    continue;
-                }
-                let r = &plan.access[plan.handles[&i.args[0]]];
-                if !r.atomic
-                    && !r.globally_coherent
-                    && !r.raster_ordered
-                    && r.kind.texture_component().is_some()
-                    && r.needs_texture_read_write(&plan.access)
-                    && plan.terminal_texture_writes.insert(i.loc)
-                {
-                    changes.push(Optimization::inst(
-                        "terminal_texture_writes",
-                        i,
-                        "no subsequent UAV texture read or barrier on any path, omit the per-thread texture fence",
-                    ));
-                }
+                seen.record_inst(i, plan);
             }
         }
         return Ok(());

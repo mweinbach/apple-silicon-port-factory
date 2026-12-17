@@ -103,6 +103,12 @@ pub(super) fn covers_device_uavs(ir: &Shader, i: &Inst, op: u32) -> Result<bool>
     Ok(op != 245 && b.device && b.uav)
 }
 
+/// True when `i` is a barrier that does not synchronize or fence UAV/device memory,
+/// so a single-SIMDgroup logical threadgroup can use `simdgroup_barrier` safely.
+pub(in super::super) fn is_shared_only_or_noop(ir: &Shader, i: &Inst, op: u32) -> bool {
+    decode(ir, i, op).is_ok_and(|b| !b.uav && !b.device)
+}
+
 pub(super) const DEVICE_FENCE: &str = "  atomic_thread_fence(mem_flags::mem_device | mem_flags::mem_texture, memory_order_seq_cst, thread_scope_device);\n";
 
 pub(in super::super) fn emit(
@@ -144,7 +150,21 @@ pub(in super::super) fn emit(
         if explicit_device {
             s.push_str(DEVICE_FENCE);
         }
-        writeln!(s, "  threadgroup_barrier({flags}, {scope});").unwrap();
+        let single_simd = plan.compat
+            && !b.uav
+            && !explicit_device
+            && scope == "thread_scope_threadgroup"
+            && super::super::wave::is_compute(ir)
+            && ir
+                .threads
+                .into_iter()
+                .try_fold(1u32, u32::checked_mul)
+                .is_some_and(|n| (1..=32).contains(&n));
+        if single_simd {
+            writeln!(s, "  simdgroup_barrier({flags});").unwrap();
+        } else {
+            writeln!(s, "  threadgroup_barrier({flags}, {scope});").unwrap();
+        }
         if explicit_device {
             s.push_str(DEVICE_FENCE);
         }

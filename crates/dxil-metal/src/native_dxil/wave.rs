@@ -17,6 +17,10 @@ pub(super) fn is_opcode(op: u32) -> bool {
     matches!(op, 110..=123 | 135..=136 | 165..=167 | 221..=222)
 }
 
+pub(super) fn uses_quad_remap(ir: &Shader) -> bool {
+    quad::remap(ir)
+}
+
 pub(super) fn is_compute(ir: &Shader) -> bool {
     ir.wave
         .profile
