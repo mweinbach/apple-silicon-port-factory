@@ -586,7 +586,7 @@ fn emit_slot(
         if op != 62 {
             return Err(invalid("mip projection requires SampleLevel"));
         }
-        super::mip::check_sample(s, &v(9)?, guard.level);
+        super::mip::check_sample(s, &v(9)?, guard.level, plan.compat);
         writeln!(
             s,
             "    constant auto& t = pf_project ? pf_mips->views[pf_level] : {slot};"

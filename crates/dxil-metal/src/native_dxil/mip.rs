@@ -261,7 +261,7 @@ pub(super) fn prologue(
 /// Use the actual SSA operand at its original site. All possible visits
 /// use the same uniform level. Thread zero witnesses execution, but it can
 /// skip every sample. Any invocation can set FAILED, even in that case.
-pub(super) fn check_sample(s: &mut String, operand: &str, level: Level) {
+pub(super) fn check_sample(s: &mut String, operand: &str, level: Level, compat: bool) {
     match level {
         Level::Fixed(n) => writeln!(
             s,
@@ -278,6 +278,26 @@ pub(super) fn check_sample(s: &mut String, operand: &str, level: Level) {
     }}"
         )
         .unwrap(),
+        Level::RootCbv { .. } if compat => {
+            let limit_bits = (LEVELS as f32).to_bits();
+            writeln!(
+                s,
+                "    if (pf_project && !pf_checked) {{
+      uint bits = as_type<uint>({operand});
+      uint canonical = bits == 0x80000000u ? 0u : bits;
+      uint pf_cand = canonical < {limit_bits:#010x}u ? uint(as_type<float>(canonical)) : {LEVELS}u;
+      pf_level = (pf_cand < {LEVELS}u && as_type<uint>(float(pf_cand)) == canonical) ? pf_cand : {LEVELS}u;
+      bool valid = pf_level < {LEVELS}u && (pf_mips->allowed & (1u << pf_level)) != 0u;
+      if (!valid || all(tid == uint3(0))) {{
+        atomic_store_explicit(pf_mips->report + 1, bits, memory_order_relaxed);
+        atomic_fetch_or_explicit(pf_mips->report, valid ? {PASSED}u : {FAILED}u, memory_order_relaxed);
+      }}
+      if (!valid) return;
+      pf_checked = true;
+    }}"
+            )
+            .unwrap();
+        }
         Level::RootCbv { .. } => writeln!(
             s,
             "    if (pf_project && !pf_checked) {{

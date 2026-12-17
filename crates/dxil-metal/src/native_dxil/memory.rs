@@ -502,7 +502,10 @@ pub(super) fn emit(
             let valid = format!("{index} < {words}u");
             let cell = format!("pf_mem{base}[{index}]");
             let atomic = l.atomics.contains(&base);
+            let immutable = ir.globals.get(&base).is_some_and(|g| g.initial.is_some());
+            let payload = l.payload.is_some_and(|(b, _)| b == base);
             let shared = ir.globals.get(&base).is_some_and(|g| g.initial.is_none());
+            let unchecked_scratch = compat && !atomic && !immutable && !payload && words > 0;
             let const_word = if compat {
                 match ir.value(i.args[0])?.data {
                     Data::Address { base: origin, bytes }
@@ -521,10 +524,15 @@ pub(super) fn emit(
                     let raw_ty = ir.ty(i.result.unwrap())?;
                     let word = if let (Some(w), false) = (const_word, atomic) {
                         format!("pf_mem{base}[{w}u]")
+                    } else if unchecked_scratch {
+                        // In HLSL/DXIL, out-of-bounds indexing into groupshared
+                        // and local private arrays is undefined (matching MSC).
+                        // Omitting the guard eliminates branches and lets Metal
+                        // coalesce adjacent shared loads and SROA private arrays.
+                        cell
                     } else if compat && !atomic && !shared && words > 0 {
-                        // Clamp the index into the non-empty immutable/private
-                        // array and select zero when out of bounds to stay
-                        // branchless without introducing a shared-memory race.
+                        // Clamp the index into the non-empty immutable/payload
+                        // array and select zero when out of bounds to stay branchless.
                         format!("select(0u, pf_mem{base}[min({index}, {}u)], {valid})", words - 1)
                     } else {
                         let load = if atomic {
@@ -550,6 +558,8 @@ pub(super) fn emit(
                         writeln!(s, "  if ({valid}) atomic_store_explicit(&{cell}, {bits}, memory_order_relaxed);").unwrap();
                     } else if let Some(w) = const_word {
                         writeln!(s, "  pf_mem{base}[{w}u] = {bits};").unwrap();
+                    } else if unchecked_scratch {
+                        writeln!(s, "  {cell} = {bits};").unwrap();
                     } else {
                         writeln!(s, "  if ({valid}) {cell} = {bits};").unwrap();
                     }

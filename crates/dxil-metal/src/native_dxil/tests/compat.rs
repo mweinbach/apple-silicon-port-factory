@@ -340,6 +340,19 @@ fn spec_flags_constant_gates_checks_and_preserves_root_unwrapping() {
         "({PF_SPEC_FLAGS_FC_NAME} & {PF_SPEC_ZERO_MIN_LOD}u) != 0u"
     )));
 
+    // Dynamic CBV mip projection uses O(1) float->uint round-trip in compat instead of a scan loop.
+    let mip_dyn = include_bytes!("../fixtures/mip.dxil");
+    let mip_dyn_strict = translate(&CompileRequest::new(mip_dyn, Some(&mip_rs), &opts)).unwrap();
+    let mip_dyn_compat = translate_with_profile(
+        &CompileRequest::new(mip_dyn, Some(&mip_rs), &opts),
+        Profile::Compat,
+        false,
+    )
+    .unwrap();
+    assert!(mip_dyn_strict.msl.contains("while (pf_level <"));
+    assert!(!mip_dyn_compat.msl.contains("while (pf_level <"));
+    assert!(mip_dyn_compat.msl.contains("as_type<uint>(float(pf_cand)) == canonical"));
+
     // Strict mode with opt-in `function_constants` gates packed filter & sampler limits too.
     let mip_strict_fc = translate_with_passes(
         &CompileRequest::new(mip_dxil, Some(&mip_rs), &opts),
@@ -543,6 +556,11 @@ fn compile_compat_fixtures_with_metal_toolchain() {
         ("terminal_tile", TERMINAL_TILE, &tile_rs),
         ("read_record", structured_words::RECORD, &rec_rs),
         ("inactive", include_bytes!("../fixtures/inactive.dxil").as_slice(), &inactive_rs),
+        ("mip_dyn", include_bytes!("../fixtures/mip.dxil").as_slice(), &root(vec![
+            Param::Descriptor(RootDescriptorKind::Cbv, RootDescriptor { shader_register: 1, register_space: 0, flags: 2 }),
+            Param::DescriptorTable(vec![range(Class::Srv, 2, 1, 1), range(Class::Uav, 1, 1, 3)]),
+            Param::DescriptorTable(vec![range(Class::Sampler, 3, 1, 0)]),
+        ])),
     ] {
         let out = translate_with_profile(
             &CompileRequest::new(bytes, Some(rs), &opts),
