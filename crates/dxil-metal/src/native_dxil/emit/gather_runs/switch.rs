@@ -3,6 +3,60 @@
 use super::*;
 use crate::native_dxil::{arrays, bindings::Binding, emit::flow};
 
+// Declarations precede control flow. Keep their byte ranges until we know
+// whether the entire structured candidate succeeded. In a folded switch
+// only the first arm's vectors survive: PHIs read their lanes directly.
+#[derive(Default)]
+pub(in crate::native_dxil::emit) struct Declarations {
+    spans: Vec<(usize, bool, std::ops::Range<usize>)>,
+}
+
+impl Declarations {
+    pub(in crate::native_dxil::emit) fn record(
+        &mut self,
+        block: usize,
+        op: &Op,
+        span: std::ops::Range<usize>,
+    ) {
+        match op {
+            Op::Extract(_) => self.spans.push((block, false, span)),
+            Op::Dx { opcode: 73, .. } => self.spans.push((block, true, span)),
+            _ => {}
+        }
+    }
+
+    pub(in crate::native_dxil::emit) fn commit(
+        self,
+        out: &mut String,
+        ir: &Shader,
+        folded: &[usize],
+    ) {
+        if folded.is_empty() {
+            return;
+        }
+        let mut arms = BTreeMap::new();
+        for &block in folded {
+            let Exit::Switch { cases, .. } = &ir.blocks[block].exit else {
+                unreachable!()
+            };
+            for (index, &(_, arm)) in cases.iter().enumerate() {
+                arms.insert(arm, index == 0);
+            }
+        }
+        // Compact once in emission order, without parsing generated MSL.
+        let mut keep = String::new();
+        let mut start = 0;
+        for (block, vector, span) in self.spans {
+            if arms.get(&block).is_some_and(|&first| !(first && vector)) {
+                keep.push_str(&out[start..span.start]);
+                start = span.end;
+            }
+        }
+        keep.push_str(&out[start..]);
+        *out = keep;
+    }
+}
+
 struct Arm<'a> {
     samples: Vec<fixed_level::Level<'a>>,
     projections: Vec<(Id, usize, u32)>,

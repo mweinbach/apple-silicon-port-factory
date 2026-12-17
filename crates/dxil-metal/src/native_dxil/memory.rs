@@ -154,6 +154,10 @@ pub(super) struct Layout {
 }
 
 impl Layout {
+    pub(super) fn initializes_group_words(&self) -> bool {
+        !self.entry_words.is_empty()
+    }
+
     pub(super) fn plan_vectors(&mut self, ir: &Shader, changes: &mut Vec<super::Optimization>) {
         self.vectors = vectors::derive(ir, self, changes);
     }
@@ -581,7 +585,7 @@ pub(super) fn declarations_in(s: &mut String, ir: &Shader, l: &Layout, const_sco
             writeln!(s, "  uint pf_mem{id}[{words}];").unwrap();
         }
     }
-    if !l.entry_words.is_empty() {
+    if l.initializes_group_words() {
         s.push_str("  // Chosen representation for unspecified initial append storage.\n");
         s.push_str("  if (local_index == 0u) {\n");
         for &(base, word) in &l.entry_words {

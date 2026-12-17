@@ -8,7 +8,7 @@ use std::{
 };
 
 mod switch;
-pub(super) use switch::selected;
+pub(super) use switch::{selected, Declarations};
 
 #[derive(Default, Debug)]
 pub(in crate::native_dxil) struct GatherRuns {

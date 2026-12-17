@@ -410,6 +410,25 @@ fn gather_switch_requires_equivalent_arms_and_uniform_selection() {
         plan.gather_runs = emit::GatherRuns::derive(&ir, &plan, &mut vec![]);
         plan.gather_switch = true;
         let text = emit::source(&ir, &plan, "checked").unwrap();
+        let ir::Exit::Switch { cases, .. } = &ir.blocks[0].exit else {
+            unreachable!()
+        };
+        for (index, &(_, block)) in cases.iter().enumerate() {
+            for i in &ir.blocks[block].code {
+                let (ty, retained) = match i.op {
+                    Op::Dx { opcode: 73, .. } => ("float4", index == 0),
+                    Op::Extract(_) => ("float", false),
+                    _ => continue,
+                };
+                let id = i.result.unwrap();
+                let declaration = format!("  {ty} v{id};");
+                assert_eq!(
+                    text.lines().any(|line| line == declaration),
+                    change != 0 || retained,
+                    "declaration {declaration}, change {change}"
+                );
+            }
+        }
         assert_eq!(
             text.matches(".gather(").count(),
             if change == 0 { 3 } else { 9 },

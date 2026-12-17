@@ -579,6 +579,7 @@ pub(super) fn write(
     convergent: bool,
     split: Option<Split>,
     plan: &super::Plan,
+    declarations: super::gather_runs::Declarations,
     changes: &mut Vec<super::super::Optimization>,
 ) -> Result<super::ControlFlow> {
     let order = cfg::order(&ir.blocks)?;
@@ -596,6 +597,7 @@ pub(super) fn write(
             {
                 // If a later region fails we discard the entire candidate,
                 // including its gather decisions. Report only committed folds.
+                declarations.commit(out, ir, &regions.folded);
                 for block in regions.folded {
                     changes.push(super::super::Optimization {
                         pass: "gather_switch",

@@ -477,7 +477,18 @@ pub(super) fn source_reporting(
         plan.unit_cube.parameters(ir)
     )
     .unwrap();
-    wave::compute_ids(&mut s, ir)?;
+    // Reports use the grid origin even without a source ThreadId. Cooperative
+    // initialization, promoted local scratch, and descriptor votes also need a
+    // logical linear index.
+    wave::compute_entry_ids(
+        &mut s,
+        ir,
+        projection.is_some() || indexed.is_some() || !inactive.is_empty(),
+        plan.memory.initializes_group_words()
+            || !plan.memory.tg_locals.is_empty()
+            || (indexed.is_some()
+                && super::indexed::Vote::for_shader(ir) == Some(super::indexed::Vote::Group)),
+    )?;
     match plan.tg_coalesce {
         super::TgCoalesce::None => {}
         super::TgCoalesce::Any(_) | super::TgCoalesce::Outer(_) => {
@@ -691,6 +702,7 @@ fn body_reporting(
     plan.memory.verify_private_tables(ir)?;
     plan.output_vectors.declare(s, ir)?;
     let mut blocks = Vec::with_capacity(ir.blocks.len());
+    let mut declarations = gather_runs::Declarations::default();
     let mut prefixes = ir.null_regions.splits();
     let mut split = None;
     for (n, b) in ir.blocks.iter().enumerate() {
@@ -788,7 +800,11 @@ fn body_reporting(
                     };
                     writeln!(s, "  {scalar} v{id}[4];").unwrap();
                 } else if ty != Ty::Handle && !plan.memory.discarded_atomics.contains(&id) {
+                    let start = s.len();
                     writeln!(s, "  {} v{id};", msl_type_for(ty, plan.native_min_float)?).unwrap();
+                    if plan.gather_switch {
+                        declarations.record(n, &i.op, start..s.len());
+                    }
                 }
                 if plan.paired_zero.fallback(&mut text, ir, plan, id)? {
                     continue;
@@ -934,7 +950,17 @@ fn body_reporting(
         return Ok((ControlFlow::Scoped, sites));
     }
     let convergent = plan.memory.group_sync || super::graphics::uses_derivatives(ir);
-    let flow = flow::write(s, ir, &blocks, exit, convergent, split, plan, changes)?;
+    let flow = flow::write(
+        s,
+        ir,
+        &blocks,
+        exit,
+        convergent,
+        split,
+        plan,
+        declarations,
+        changes,
+    )?;
     if flow == ControlFlow::BlockSelector && plan.memory.group_sync {
         return Err(unsupported(
             "group synchronization requires structured control flow",

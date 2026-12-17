@@ -1308,6 +1308,7 @@ mod tests {
                 false,
                 None,
                 &p,
+                Default::default(),
                 &mut vec![],
             )?;
             Ok::<_, crate::native_dxil::Error>((kind, text))

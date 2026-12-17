@@ -104,36 +104,78 @@ pub(in super::super) fn compute_parameters(ir: &Shader) -> &'static str {
 }
 
 pub(in super::super) fn compute_ids(s: &mut String, ir: &Shader) -> Result<()> {
+    // Mesh and amplification wrappers have their own implicit uses.
     if !remap(ir) {
         return Ok(());
     }
+    emit_ids(s, ir, true, true, true)
+}
 
+pub(in super::super) fn compute_entry_ids(
+    s: &mut String,
+    ir: &Shader,
+    mut grid: bool,
+    mut index: bool,
+) -> Result<()> {
+    if !remap(ir) {
+        return Ok(());
+    }
+    let mut local = false;
+    for i in ir.blocks.iter().flat_map(|b| &b.code) {
+        match i.op {
+            Op::Dx { opcode: 93, .. } => grid = true,
+            Op::Dx { opcode: 95, .. } => local = true,
+            Op::Dx { opcode: 96, .. } => index = true,
+            _ => {}
+        }
+    }
+    emit_ids(s, ir, grid, local, index)
+}
+
+fn emit_ids(s: &mut String, ir: &Shader, grid: bool, local: bool, index: bool) -> Result<()> {
+    // Spatial quads derive the index from XYZ; linear quads do the reverse.
+    let xyz = local || grid || (index && spatial(ir));
+    let linear = index || (xyz && !spatial(ir));
     let [x, y, z] = ir.threads;
     if !uses_native(ir) {
         // Every SIMD group is full. This is a bijection even if Metal changes
         // the assignment of thread_position_in_threadgroup to physical lanes.
-        s.push_str("  uint pf_quad = (pf_simd * pf_width + pf_lane) >> 2;\n  uint pf_q_lane = pf_lane & 3u;\n");
+        if xyz || linear {
+            s.push_str("  uint pf_quad = (pf_simd * pf_width + pf_lane) >> 2;\n");
+        }
+        if xyz || linear || calls(ir).any(|(_, op)| matches!(op, 122 | 123)) {
+            s.push_str("  uint pf_q_lane = pf_lane & 3u;\n");
+        }
+    }
+    if !xyz && !linear {
+        return Ok(());
     }
     if spatial(ir) {
         let row = x / 2;
         let plane = row * (y / 2);
         writeln!(s,"  uint3 local_id = uint3((pf_quad % {row}u) * 2u + (pf_q_lane & 1u), (pf_quad % {plane}u / {row}u) * 2u + (pf_q_lane >> 1), pf_quad / {plane}u);").unwrap();
-        writeln!(
-            s,
-            "  uint local_index = local_id.x + {x}u * (local_id.y + {y}u * local_id.z);"
-        )
-        .unwrap();
+        if linear {
+            writeln!(
+                s,
+                "  uint local_index = local_id.x + {x}u * (local_id.y + {y}u * local_id.z);"
+            )
+            .unwrap();
+        }
     } else {
         // SM 6.0-6.5 does not prescribe spatial adjacency. A linear order
         // is valid there, as well as for SM 6.6 one-dimensional quads.
         s.push_str("  uint local_index = pf_quad * 4u + pf_q_lane;\n");
-        writeln!(s,"  uint3 local_id = uint3(local_index % {x}u, local_index / {x}u % {y}u, local_index / {}u);", x*y).unwrap();
+        if xyz {
+            writeln!(s,"  uint3 local_id = uint3(local_index % {x}u, local_index / {x}u % {y}u, local_index / {}u);", x*y).unwrap();
+        }
     }
-    writeln!(
-        s,
-        "  uint3 tid = group * uint3({x}u, {y}u, {z}u) + local_id;"
-    )
-    .unwrap();
+    if grid {
+        writeln!(
+            s,
+            "  uint3 tid = group * uint3({x}u, {y}u, {z}u) + local_id;"
+        )
+        .unwrap();
+    }
     Ok(())
 }
 
@@ -172,4 +214,61 @@ pub(super) fn expression(s: &mut String, ir: &Shader, i: &Inst, op: u32) -> Resu
         format!("simd_shuffle({bits}, ushort((pf_lane & ~3u) | src))")
     };
     Ok(from_bits(t, shuffled))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remapped_ids_follow_source_and_injected_consumers() {
+        for spatial in [false, true] {
+            for mask in 0..32 {
+                let mut ir = Shader::default();
+                ir.wave.profile = Some(ProgramInfo {
+                    kind: ProgramKind::Compute,
+                    major: 6,
+                    minor: 6,
+                    dxil_version: 0x106,
+                });
+                ir.threads = if spatial { [8, 4, 1] } else { [32, 1, 1] };
+                let mut block = Block::default();
+                for (bit, opcode) in [(0, 123), (1, 93), (2, 95), (4, 96)] {
+                    if bit != 0 && mask & bit == 0 {
+                        continue;
+                    }
+                    block.code.push(Inst {
+                        loc: Location {
+                            block: 0,
+                            instruction: block.code.len(),
+                        },
+                        result: None,
+                        op: Op::Dx { opcode, callee: 1 },
+                        args: vec![],
+                    });
+                }
+                ir.blocks.push(block);
+                let mut s = String::new();
+                compute_entry_ids(&mut s, &ir, mask & 8 != 0, mask & 16 != 0).unwrap();
+                let grid = mask & 9 != 0;
+                let local = grid || mask & 2 != 0;
+                let index = mask & 20 != 0;
+                assert_eq!(s.contains("uint3 tid ="), grid);
+                assert_eq!(s.contains("uint3 local_id ="), local || (index && spatial));
+                assert_eq!(
+                    s.contains("uint local_index ="),
+                    index || (local && !spatial)
+                );
+                assert_eq!(s.contains("uint pf_quad ="), index || local);
+                assert!(s.contains("uint pf_q_lane ="));
+                ir.blocks[0].code[0].op = Op::Dx {
+                    opcode: 111,
+                    callee: 1,
+                };
+                s.clear();
+                compute_entry_ids(&mut s, &ir, mask & 8 != 0, mask & 16 != 0).unwrap();
+                assert_eq!(s.contains("uint pf_q_lane ="), index || local);
+            }
+        }
+    }
 }
