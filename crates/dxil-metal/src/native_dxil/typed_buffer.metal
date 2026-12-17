@@ -6,14 +6,14 @@ template<typename T, access A> struct Slot {
 };
 static_assert(sizeof(Slot<uint, access::read>) == 24, "typed buffer descriptor ABI");
 
-template<typename T, access A> inline uint width(constant Slot<T, A>& v) {
-    if (!typed(v.meta)) return 0u;
-    uint f = format(v.meta);
+template<typename T, access A> __attribute__((always_inline)) inline uint width(constant Slot<T, A>& v, bool native_only = false) {
+    if (!native_only && !typed(v.meta)) return 0u;
+    uint f = native_only ? 0u : format(v.meta);
     if (f != 0u) {
         uint bytes = stride(f);
         return v.data != nullptr && bytes != 0u ? uint(v.meta) / bytes : 0u;
     }
-    if (is_null_texture(v.tex)) return 0u;
+    if (!native_only && is_null_texture(v.tex)) return 0u;
     uint n = v.tex.get_width(), offset = prefix(v.meta);
     return n > offset ? n - offset : 0u;
 }
@@ -104,11 +104,11 @@ template<typename T> inline vec<T, 4> swizzle(vec<T, 4> v, uint map) {
 }
 
 template<typename T, access A>
-inline vec<T, 4> load(constant Slot<T, A>& v, uint index) {
-    if (!typed(v.meta)) return vec<T, 4>(0);
-    uint f = format(v.meta);
+__attribute__((always_inline)) inline vec<T, 4> load(constant Slot<T, A>& v, uint index, bool native_only = false) {
+    if (!native_only && !typed(v.meta)) return vec<T, 4>(0);
+    uint f = native_only ? 0u : format(v.meta);
     if (f == 0u) {
-        if (is_null_texture(v.tex)) return vec<T, 4>(0);
+        if (!native_only && is_null_texture(v.tex)) return vec<T, 4>(0);
         uint n = v.tex.get_width(), offset = prefix(v.meta);
         if (offset < n && index < n - offset) return v.tex.read(index + offset);
         // D3D supplies format defaults on a miss, even with an SRV mapping.
@@ -208,11 +208,11 @@ template<typename T> inline void after_store(constant Slot<T, access::read_write
 }
 
 template<typename T, access A>
-inline void store(constant Slot<T, A>& v, uint index, vec<T, 4> value) {
-    if (!typed(v.meta)) return;
-    uint f = format(v.meta);
+__attribute__((always_inline)) inline void store(constant Slot<T, A>& v, uint index, vec<T, 4> value, bool native_only = false) {
+    if (!native_only && !typed(v.meta)) return;
+    uint f = native_only ? 0u : format(v.meta);
     if (f == 0u) {
-        if (is_null_texture(v.tex)) return;
+        if (!native_only && is_null_texture(v.tex)) return;
         uint n = v.tex.get_width(), offset = prefix(v.meta);
         if (offset < n && index < n - offset) {
             v.tex.write(value, index + offset);

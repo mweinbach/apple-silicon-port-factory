@@ -79,6 +79,7 @@ impl MetalTarget {
                 naga_lang_version: (4, 0),
                 std_version: "metal4.0",
                 rtz_fp_conversion: false,
+                fast_math: false,
             },
         }
     }
@@ -289,8 +290,16 @@ fn compile_flags(target: Option<MetalTarget>, msl: MslCompileOptions) -> Vec<Str
     if let Some(t) = target {
         flags.extend([
             format!("-mtargetos={}", t.os("")),
-            "-fno-fast-math".into(),
-            "-ffp-contract=off".into(),
+            if msl.fast_math {
+                "-ffast-math".into()
+            } else {
+                "-fno-fast-math".into()
+            },
+            if msl.fast_math {
+                "-ffp-contract=fast".into()
+            } else {
+                "-ffp-contract=off".into()
+            },
             "-Werror=date-time".into(),
         ]);
     }
@@ -441,12 +450,34 @@ impl MetalToolchain {
         fs::write(dir.0.join("shader.metal"), source)
             .map_err(|e| Error::Io(format!("write shader.metal: {e}")))?;
         // Stable relative filenames keep temporary paths out of the input and diagnostics.
+        // If a fast-math / RTZ toolchain compiles a TU whose DXIL forbade fast-math (no
+        // kernel fast-math pragma, e.g. DISABLE_NAN_INF_OPTIMIZATION or DXBC) or emits
+        // no RTZ hardware `f32 -> f16` pack, drop the unused TU-wide flag so unrelated
+        // shaders keep IEEE math or native non-RTZ float conversions.
+        let need_fast = !self.msl.fast_math
+            || source.contains("#pragma METAL fp math_mode(fast)\n#pragma clang fp contract(fast)\n");
+        let need_rtz = !self.msl.rtz_fp_conversion
+            || source.contains("uint(as_type<ushort>(half(");
+        let adjusted_flags;
+        let flags: &[String] = if self.target.is_some() && (!need_fast || !need_rtz) {
+            adjusted_flags = compile_flags(
+                self.target,
+                MslCompileOptions {
+                    fast_math: self.msl.fast_math && need_fast,
+                    rtz_fp_conversion: self.msl.rtz_fp_conversion && need_rtz,
+                    ..self.msl
+                },
+            );
+            &adjusted_flags
+        } else {
+            &self.flags
+        };
         run(
             self.command(&self.metal)
                 .current_dir(&dir.0)
-                .args(&self.flags)
+                .args(flags)
                 .args(["-c", "shader.metal", "-o", "shader.air"]),
-            &format!("metal {:?}", self.flags),
+            &format!("metal {flags:?}"),
             ErrorCode::CompilationError,
         )?;
         run(

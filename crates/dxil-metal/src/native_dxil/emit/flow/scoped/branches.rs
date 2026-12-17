@@ -116,6 +116,8 @@ struct Schedule<'a> {
     blocks: &'a [String],
     exit: &'a str,
     order: &'a [usize],
+    pos: &'a [usize],
+    compat: bool,
     defaults: Option<&'a BTreeMap<usize, usize>>,
     nested: BTreeMap<usize, usize>,
     direct: direct::Transfers,
@@ -133,6 +135,7 @@ pub(super) enum Entry<'a> {
         exit: &'a str,
         nested: bool,
         direct: bool,
+        compat: bool,
         carry: Option<&'a crate::native_dxil::bindings::Plan>,
     },
     /// The first active block may be anywhere in the suffix. A lane
@@ -154,12 +157,13 @@ pub(super) fn write(
     pos: &[usize],
 ) -> Result<()> {
     let n = order.len();
-    let (start, exit, frontier, defaults, nested, direct, carry) = match entry {
+    let (start, exit, frontier, defaults, nested, direct, compat, carry) = match entry {
         Entry::Start {
             start,
             exit,
             nested,
             direct,
+            compat,
             carry,
         } => {
             // A prefix can transfer to any of these forward entries.
@@ -176,7 +180,8 @@ pub(super) fn write(
                 frontier,
                 None,
                 nested && start == 0,
-                direct && nested && start == 0,
+                direct && (compat || (nested && start == 0)),
+                compat,
                 carry.filter(|_| start == 0),
             )
         }
@@ -193,6 +198,7 @@ pub(super) fn write(
                 "block_id = ~0u;",
                 frontier,
                 Some(defaults),
+                false,
                 false,
                 false,
                 None,
@@ -235,6 +241,8 @@ pub(super) fn write(
         blocks,
         exit,
         order,
+        pos,
+        compat,
         defaults,
         nested: if nested {
             nested_bypasses(ir, order, loops, pos)?
@@ -252,7 +260,7 @@ pub(super) fn write(
         schedule.include_private_exits(loops, pos);
     }
     if direct {
-        schedule.direct = direct::Transfers::derive(&schedule, loops, pos)?;
+        schedule.direct = direct::Transfers::derive(&schedule, loops, pos, compat, start)?;
     }
     if let Some(plan) = carry {
         schedule.carried = carried::Carries::derive(&schedule, plan, loops, pos)?;
@@ -372,15 +380,40 @@ impl Schedule<'_> {
                 skip = skip.max(self.region(out, i, upper, depth + 1, false, 0)?);
                 next = upper;
             } else if header.is_some() {
-                let direct =
-                    self.direct.headers.contains(&b) || self.carried.exits.contains_key(&b);
-                indented(out, if direct { "for (;;) {" } else { "do {" }, depth + 1);
-                skip = skip.max(self.region(out, i, next, depth + 2, true, 0)?);
-                if direct {
-                    indented(out, "}", depth + 1);
-                    self.carried.finish(out, self.ir, b, depth + 1)?;
+                if let Some((cond, continue_on_true, exit_b)) =
+                    self.single_block_do_while(b, i, next)
+                {
+                    let cond_expr = crate::native_dxil::emit::value(self.ir, cond)?;
+                    let mut phi_copy = String::new();
+                    super::super::copy_values(&mut phi_copy, self.ir, b, b)?;
+                    indented(out, "bool pf_cont;", depth + 1);
+                    indented(out, "do {", depth + 1);
+                    indented(out, &self.blocks[b], depth + 2);
+                    indented(
+                        out,
+                        &format!(
+                            "pf_cont = {}{cond_expr};",
+                            if continue_on_true { "" } else { "!" }
+                        ),
+                        depth + 2,
+                    );
+                    if !phi_copy.is_empty() {
+                        indented(out, &phi_copy, depth + 2);
+                    }
+                    indented(out, "} while (pf_cont);", depth + 1);
+                    indented(out, &format!("block_id = {exit_b}u;"), depth + 1);
+                    skip = skip.max(self.skip[i]);
                 } else {
-                    indented(out, &format!("}} while (block_id == {b}u);"), depth + 1);
+                    let direct =
+                        self.direct.headers.contains(&b) || self.carried.exits.contains_key(&b);
+                    indented(out, if direct { "for (;;) {" } else { "do {" }, depth + 1);
+                    skip = skip.max(self.region(out, i, next, depth + 2, true, 0)?);
+                    if direct {
+                        indented(out, "}", depth + 1);
+                        self.carried.finish(out, self.ir, b, depth + 1)?;
+                    } else {
+                        indented(out, &format!("}} while (block_id == {b}u);"), depth + 1);
+                    }
                 }
             } else {
                 // Keep the outer guard, including on a bypass. The entire
@@ -441,5 +474,72 @@ impl Schedule<'_> {
             i = next;
         }
         Ok(skip)
+    }
+
+    /// Detect a single-block natural self-loop eligible for a flat `do { ... } while (pf_cont);`
+    /// so Metal/AGX sees a single-latch loop (preserving SCEV and avoiding a multi-path phi join).
+    /// Only fires in `compat` when `exit_b` has no PHIs and none of `b`'s PHI results are live
+    /// outside `b` (so updating them unconditionally before checking `pf_cont` cannot clobber a
+    /// post-loop reader).
+    fn single_block_do_while(
+        &self,
+        b: usize,
+        i: usize,
+        next: usize,
+    ) -> Option<(crate::native_dxil::ir::Id, bool, usize)> {
+        use crate::native_dxil::ir::Op;
+        if !self.compat
+            || next != i + 1
+            || !self.direct.headers.contains(&b)
+            || self.carried.exits.contains_key(&b)
+            || self.ir.null_regions.get(b).is_some()
+            || self.ir.sample_joins.skip_arm(b)
+            || self.ir.sample_joins.priorities.contains_key(&b)
+        {
+            return None;
+        }
+        let Exit::Branch { cond, yes, no } = self.ir.blocks[b].exit else {
+            return None;
+        };
+        let (continue_on_true, exit_b) = if yes == b && self.pos[no] >= next {
+            (true, no)
+        } else if no == b && self.pos[yes] >= next {
+            (false, yes)
+        } else {
+            return None;
+        };
+        if self.ir.blocks[exit_b]
+            .code
+            .iter()
+            .any(|inst| matches!(inst.op, Op::Phi(_)))
+        {
+            return None;
+        }
+        let phi_ids: Vec<_> = self.ir.blocks[b]
+            .code
+            .iter()
+            .take_while(|inst| matches!(inst.op, Op::Phi(_)))
+            .filter_map(|inst| inst.result)
+            .collect();
+        if !phi_ids.is_empty() {
+            for (other, block) in self.ir.blocks.iter().enumerate() {
+                if other == b {
+                    continue;
+                }
+                if block
+                    .code
+                    .iter()
+                    .any(|inst| inst.args.iter().any(|a| phi_ids.contains(a)))
+                {
+                    return None;
+                }
+                match &block.exit {
+                    Exit::Branch { cond, .. } if phi_ids.contains(cond) => return None,
+                    Exit::Switch { selector, .. } if phi_ids.contains(selector) => return None,
+                    _ => {}
+                }
+            }
+        }
+        Some((cond, continue_on_true, exit_b))
     }
 }

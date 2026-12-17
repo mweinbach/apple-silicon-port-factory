@@ -24,7 +24,7 @@ mod paired_zero;
 mod record_reads;
 mod sample_join;
 mod sample_run;
-mod structured_words;
+pub(super) mod structured_words;
 mod unit_cube;
 mod view_runs;
 mod word_span;
@@ -144,6 +144,11 @@ fn common_preamble(
     fast_math: bool,
 ) -> String {
     let mut s = String::from(HEADER);
+    if fast_math {
+        // Keep the strict fallback helpers compiled under safe math and no FP
+        // contraction even when the Metal compiler receives `-ffast-math -ffp-contract=fast`.
+        s.push_str("#pragma METAL fp math_mode(safe)\n#pragma METAL fp contract(off)\n");
+    }
     super::math::append_helpers(&mut s, half_widen, half_narrow, predicated_scalars);
     s.push_str(super::memory::atomic::HELPERS);
     if fast_math {
@@ -1301,7 +1306,7 @@ pub(super) fn instruction(s: &mut String, ir: &Shader, plan: &Plan, i: &Inst) ->
     if is_precise {
         let mut inner = String::new();
         instruction_inner(&mut inner, ir, plan, i, false)?;
-        s.push_str("  {\n#pragma METAL fp math_mode(safe)\n#pragma clang fp contract(off)\n");
+        s.push_str("  {\n#pragma METAL fp math_mode(safe)\n#pragma clang fp contract(off)\n#pragma METAL fp contract(off)\n");
         s.push_str(&inner);
         s.push_str("  }\n");
         return Ok(());
@@ -1685,7 +1690,14 @@ fn instruction_inner(
                     s.push_str("  }\n");
                     return Ok(());
                 }
-                words.base(s, &v(1)?, ir, plan, i)?;
+                words.base(
+                    s,
+                    &v(1)?,
+                    ir,
+                    plan,
+                    i,
+                    structured_words::allow_unchecked_bounds(plan, r),
+                )?;
             } else if let Some(bounds) = bounds {
                 bounds.base(s, &v(1)?)?;
             } else if row.is_none() {
@@ -1773,6 +1785,16 @@ fn instruction_inner(
                     && inline_cbv.is_none()
                     && spec_cbv.is_none()
                     && (plan.inactive_tests.is_empty() || r.class != Class::Cbv);
+                let unchecked = structured_words::allow_unchecked_bounds(plan, r);
+                let unck_prefix = if unchecked {
+                    format!(
+                        "(({} & {}u) != 0u) || ",
+                        super::PF_SPEC_FLAGS_FC_NAME,
+                        super::PF_SPEC_UNCHECKED_BUFFERS
+                    )
+                } else {
+                    String::new()
+                };
                 if coalesce_multi {
                     let last_end = u64::from(last_lane.unwrap() + 1) * 4;
                     let cond = if non_null_spec {
@@ -1782,7 +1804,7 @@ fn instruction_inner(
                     };
                     writeln!(
                         s,
-                        "    if ({cond} && base + {last_end}ul <= size) {{"
+                        "    if ({cond} && ({unck_prefix}base + {last_end}ul <= size)) {{"
                     )
                     .unwrap();
                     let mut vectorized = false;
@@ -1886,7 +1908,7 @@ fn instruction_inner(
                             } else if let Some(bounds) = bounds {
                                 bounds.load(j)?
                             } else if let Some(words) = words {
-                                words.load(j, words_nn.as_deref().unwrap())
+                                words.load(j, words_nn.as_deref().unwrap(), unchecked)
                             } else if let Some(start) = inline_cbv {
                                 format!("p[{}ul]", start + j)
                             } else if let Some(start) = spec_cbv {
@@ -1899,7 +1921,7 @@ fn instruction_inner(
                                 )
                             } else if non_null_spec && safe_stride {
                                 format!(
-                                    "(({non_null}) && base + {}ul <= size ? p[(base >> 2) + {j}ul] : 0u)",
+                                    "(({non_null}) && ({unck_prefix}base + {}ul <= size) ? p[(base >> 2) + {j}ul] : 0u)",
                                     j * 4 + 4
                                 )
                             } else {
@@ -1915,6 +1937,15 @@ fn instruction_inner(
                 let safe_stride = !matches!(r.kind, Kind::Structured { stride } if stride > 65536);
                 let non_null = structured_words::non_null_expr(plan, r);
                 let non_null_spec = non_null != "p != nullptr";
+                let unck_prefix = if structured_words::allow_unchecked_bounds(plan, r) {
+                    format!(
+                        "(({} & {}u) != 0u) || ",
+                        super::PF_SPEC_FLAGS_FC_NAME,
+                        super::PF_SPEC_UNCHECKED_BUFFERS
+                    )
+                } else {
+                    String::new()
+                };
                 let last_lane = (0..4usize).rev().find(|&j| mask & (1 << j) != 0);
                 if plan.compat
                     && prefix == "pf"
@@ -1946,7 +1977,7 @@ fn instruction_inner(
                     } else {
                         None
                     };
-                    writeln!(s, "    if ({cond} && base + {last_end}ul <= size) {{").unwrap();
+                    writeln!(s, "    if ({cond} && ({unck_prefix}base + {last_end}ul <= size)) {{").unwrap();
                     let mut vectorized = false;
                     if let Some(align) = vec_align {
                         let mut vec_buf = String::new();
@@ -2010,7 +2041,7 @@ fn instruction_inner(
                         if mask & (1 << j) != 0 {
                             writeln!(
                                 s,
-                                "    if (({non_null}) && base + {}ul <= size) p[(base >> 2) + {j}ul] = as_type<uint>({});",
+                                "    if (({non_null}) && ({unck_prefix}base + {}ul <= size)) p[(base >> 2) + {j}ul] = as_type<uint>({});",
                                 j * 4 + 4,
                                 v(3 + j)?
                             )

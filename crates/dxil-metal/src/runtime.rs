@@ -53,7 +53,8 @@ pub const SWIZZLE_OFFSET: u64 = 48;
 pub const SWIZZLE_MASK: u64 = 0xfff;
 /// 12-bit identity `Shader4ComponentMapping` (`R=0, G=1, B=2, A=3`, i.e., `0x1688 & 0xfff`).
 pub const DEFAULT_SWIZZLE: u32 = 0x0688;
-pub(crate) const TYPED_BUFFER_OFFSET: u64 = 63;
+/// Bit `63` of `IRDescriptorTableEntry.metadata` marks a typed buffer view.
+pub const TYPED_BUFFER_OFFSET: u64 = 63;
 
 /// Software typed-buffer format tag packed in bits `40..46` of
 /// `IRDescriptorTableEntry.metadata`. `Native` (`0`) selects the unmodified Metal

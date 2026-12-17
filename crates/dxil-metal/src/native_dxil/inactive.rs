@@ -413,11 +413,37 @@ static_assert(sizeof(PFInactive) == {}, \"inactive dispatch ABI\");",
 
 pub(super) fn prologue(s: &mut String, guards: &[Guard], plan: &Plan) -> Result<()> {
     let g = guards[0];
+    let probe_guard = if plan.function_constants {
+        format!(
+            "({} & {}u) == 0u && ",
+            super::PF_SPEC_FLAGS_FC_NAME,
+            super::PF_SPEC_DIRECT_ROOT
+        )
+    } else {
+        String::new()
+    };
+    let excl_all: u32 = if plan.function_constants {
+        guards
+            .iter()
+            .filter_map(|g| super::pf_spec_excluded_bit(g.group))
+            .fold(0u32, |a, b| a | b)
+    } else {
+        0
+    };
+    let known_priv = if excl_all != 0 {
+        format!(
+            "({} & {excl_all}u) != 0u || (",
+            super::PF_SPEC_FLAGS_FC_NAME
+        )
+    } else {
+        String::new()
+    };
+    let known_priv_end = if excl_all != 0 { ")" } else { "" };
     writeln!(
         s,
         "  constant uint* root = pf_arguments;
   constant PFInactive* pf_args = reinterpret_cast<constant PFInactive*>(pf_arguments + {});
-  bool pf_private = *reinterpret_cast<constant ulong*>(pf_arguments + {}) == {MARKER}ul;
+  bool pf_private = {known_priv}{probe_guard}*reinterpret_cast<constant ulong*>(pf_arguments + {}) == {MARKER}ul{known_priv_end};
   if (pf_private) root = pf_args->original;",
         g.offset / 4,
         g.offset / 4
@@ -427,16 +453,26 @@ pub(super) fn prologue(s: &mut String, guards: &[Guard], plan: &Plan) -> Result<
     // exists. Do not touch any private record unless the marker is present.
     for g in guards {
         let n = g.group;
-        let spec = if plan.function_constants {
+        let (spec, known_excl) = if plan.function_constants {
             let mask = super::PF_SPEC_NO_INACTIVE
                 | super::pf_spec_no_inactive_bit(n).unwrap_or(0);
-            format!("({} & {mask}u) == 0u && ", super::PF_SPEC_FLAGS_FC_NAME)
+            let spec = format!("({} & {mask}u) == 0u && ", super::PF_SPEC_FLAGS_FC_NAME);
+            let known = match super::pf_spec_excluded_bit(n) {
+                Some(bit) => format!("({} & {bit}u) != 0u || ", super::PF_SPEC_FLAGS_FC_NAME),
+                None => String::new(),
+            };
+            (spec, known)
         } else {
-            String::new()
+            (String::new(), String::new())
+        };
+        let excl_expr = if known_excl.is_empty() {
+            format!("{spec}pf_private && pf_args[{n}].report != nullptr")
+        } else {
+            format!("{spec}({known_excl}(pf_private && pf_args[{n}].report != nullptr))")
         };
         writeln!(
             s,
-            "  bool pf_exclude{n} = {spec}pf_private && pf_args[{n}].report != nullptr;
+            "  bool pf_exclude{n} = {excl_expr};
   bool pf_checked{n} = false;"
         )
         .unwrap();

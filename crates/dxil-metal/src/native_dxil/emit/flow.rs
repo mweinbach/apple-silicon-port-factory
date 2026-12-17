@@ -639,13 +639,25 @@ pub(super) fn write(
             scoped::check_loop_masks(ir, &natural, &joins)?;
             let mode = match (split, after_wave) {
                 (Some(site), _) => scoped::GuardMode::Split(site),
+                (_, Some(start))
+                    if plan.compat
+                        && plan.direct_loop_exits
+                        && plan.memory.masked_sync.is_none()
+                        && plan.access.iter().all(|a| !a.guarded_index()) =>
+                {
+                    scoped::GuardMode::CompatAfterWave(start)
+                }
                 (_, Some(start)) => scoped::GuardMode::AfterWave(start),
                 _ if independent
                     && plan.direct_loop_exits
                     && plan.memory.masked_sync.is_none()
                     && plan.access.iter().all(|a| !a.guarded_index()) =>
                 {
-                    scoped::GuardMode::DirectExits
+                    if plan.compat {
+                        scoped::GuardMode::CompatDirectExits
+                    } else {
+                        scoped::GuardMode::DirectExits
+                    }
                 }
                 _ if plan.nested_branches => scoped::GuardMode::NestedBranches,
                 _ if plan.branch_regions => scoped::GuardMode::Branches,

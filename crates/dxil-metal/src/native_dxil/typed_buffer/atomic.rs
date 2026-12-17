@@ -137,7 +137,7 @@ pub(super) fn ordinary(
         // Another UAV in the same program may legitimately use a different
         // format. The submitter must exclude overlapping non-word views.
         let view = emit::table(r, &descriptor_type(component, access)?)?;
-        emit_view(s, ir, i, op, &view, component)?;
+        emit_view(s, ir, i, op, &view, component, "")?;
     }
     s.push_str("    }\n  }\n");
     Ok(())

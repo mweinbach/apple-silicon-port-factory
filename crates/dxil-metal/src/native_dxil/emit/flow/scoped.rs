@@ -415,7 +415,9 @@ pub(super) enum GuardMode {
     Branches,
     NestedBranches,
     DirectExits,
+    CompatDirectExits,
     AfterWave(usize),
+    CompatAfterWave(usize),
     Split(super::Split),
 }
 
@@ -447,20 +449,35 @@ pub(super) fn write(
     let (limits, split) = match mode {
         GuardMode::Separate => (None, None),
         GuardMode::AfterWave(_)
+        | GuardMode::CompatAfterWave(_)
         | GuardMode::Branches
         | GuardMode::NestedBranches
         | GuardMode::DirectExits
+        | GuardMode::CompatDirectExits
             if branches::bounded(loops, blocks.len()) =>
         {
-            let nested = matches!(mode, GuardMode::NestedBranches | GuardMode::DirectExits);
-            let direct = matches!(mode, GuardMode::DirectExits);
-            let start = if let GuardMode::AfterWave(n) = mode {
-                for &b in &order[..n] {
-                    super::selector_block(out, ir, blocks, b, exit, 1)?;
+            let nested = matches!(
+                mode,
+                GuardMode::NestedBranches | GuardMode::DirectExits | GuardMode::CompatDirectExits
+            );
+            let direct = matches!(
+                mode,
+                GuardMode::DirectExits
+                    | GuardMode::CompatDirectExits
+                    | GuardMode::CompatAfterWave(_)
+            );
+            let compat = matches!(
+                mode,
+                GuardMode::CompatDirectExits | GuardMode::CompatAfterWave(_)
+            );
+            let start = match mode {
+                GuardMode::AfterWave(n) | GuardMode::CompatAfterWave(n) => {
+                    for &b in &order[..n] {
+                        super::selector_block(out, ir, blocks, b, exit, 1)?;
+                    }
+                    n
                 }
-                n
-            } else {
-                0
+                _ => 0,
             };
             branches::write(
                 out,
@@ -471,6 +488,7 @@ pub(super) fn write(
                     exit,
                     nested,
                     direct,
+                    compat,
                     carry,
                 },
                 &order,
@@ -480,11 +498,14 @@ pub(super) fn write(
             indented(out, "__builtin_unreachable();", 1);
             return Ok(());
         }
-        GuardMode::AfterWave(_) => return Err(super::invalid("unbounded wave tail")),
+        GuardMode::AfterWave(_) | GuardMode::CompatAfterWave(_) => {
+            return Err(super::invalid("unbounded wave tail"))
+        }
         GuardMode::Group
         | GuardMode::Branches
         | GuardMode::NestedBranches
-        | GuardMode::DirectExits => (Some(entry_limits(ir, &order, &pos)), None),
+        | GuardMode::DirectExits
+        | GuardMode::CompatDirectExits => (Some(entry_limits(ir, &order, &pos)), None),
         GuardMode::Split(site) => (None, Some(site)),
     };
     let mut guards = Vec::<Guard>::new();

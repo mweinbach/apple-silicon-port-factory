@@ -163,7 +163,7 @@ impl ArrayLevels {
             // Never move the descriptor access above the source branch.
             // Inactive dispatches retain the original null projection. Only
             // an active array with a live sampler can use this fast path.
-            let slice = dim.sample_layer(ir, &first.args[2..6])?;
+            let slice = dim.sample_layer_for(ir, &first.args[2..6], plan.compat)?;
             writeln!(
                 s,
                 "{{
@@ -203,7 +203,7 @@ impl ArrayLevels {
                     }
                     format!("{}, pf_slice", dim.sample_spatial(ir, &i.args[2..6])?)
                 } else {
-                    dim.sample_coords(ir, &i.args[2..6])?
+                    dim.sample_coords_for(ir, &i.args[2..6], plan.compat)?
                 };
                 let offset = dim.sample_offset(&dim.offsets(ir, &i.args[6..9])?);
                 writeln!(

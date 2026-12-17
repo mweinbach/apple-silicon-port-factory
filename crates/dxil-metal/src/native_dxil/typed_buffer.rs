@@ -293,7 +293,32 @@ pub(super) fn emit(
     } else {
         emit::table(r, &descriptor_type(component, access)?)?
     };
-    emit_view(s, ir, i, op, &slot, component)
+    let native_only = if plan.compat
+        && plan.function_constants
+        && !plan.ordered.typed(r)
+        && r.count == Some(1)
+        && r.index_value.is_none()
+        && !r.guarded_index()
+        && !r.guarded_heap()
+    {
+        if let Some(g) = r.inactive {
+            format!(
+                ", (({} & {}u) != 0u && !pf_exclude{})",
+                super::PF_SPEC_FLAGS_FC_NAME,
+                super::PF_SPEC_NATIVE_TYPED_BUFFERS,
+                g.group
+            )
+        } else {
+            format!(
+                ", ({} & {}u) != 0u",
+                super::PF_SPEC_FLAGS_FC_NAME,
+                super::PF_SPEC_NATIVE_TYPED_BUFFERS
+            )
+        }
+    } else {
+        String::new()
+    };
+    emit_view(s, ir, i, op, &slot, component, &native_only)
 }
 
 fn emit_view(
@@ -303,6 +328,7 @@ fn emit_view(
     op: u32,
     slot: &str,
     component: u32,
+    native_only: &str,
 ) -> Result<()> {
     let t = Channels::from_dxil(component)?.msl();
     let vector = if t == "float" { "float4" } else { "uint4" };
@@ -310,7 +336,7 @@ fn emit_view(
     match op {
         68 => writeln!(
             s,
-            "  v{} = as_type<{vector}>(pf_tb::load({slot}, {}));",
+            "  v{} = as_type<{vector}>(pf_tb::load({slot}, {}{native_only}));",
             i.result.unwrap(),
             v(1)?
         )
@@ -319,12 +345,17 @@ fn emit_view(
             let lanes = (3..7).map(v).collect::<Result<Vec<_>>>()?.join(", ");
             writeln!(
                 s,
-                "  pf_tb::store({slot}, {}, as_type<{t}4>({vector}({lanes})));",
+                "  pf_tb::store({slot}, {}, as_type<{t}4>({vector}({lanes})){native_only});",
                 v(1)?
             )
             .unwrap();
         }
-        72 => writeln!(s, "  v{}.x = pf_tb::width({slot});", i.result.unwrap()).unwrap(),
+        72 => writeln!(
+            s,
+            "  v{}.x = pf_tb::width({slot}{native_only});",
+            i.result.unwrap()
+        )
+        .unwrap(),
         _ => return Err(invalid(format!("unverified typed buffer opcode {op}"))),
     }
     Ok(())

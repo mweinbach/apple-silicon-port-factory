@@ -997,7 +997,7 @@ fn lower_compat(
     let dim = shape(r.kind)?;
     let spatial = dim.sample_spatial(ir, &a[2..6])?;
     let mut extra = String::new();
-    dim.append_layer(&mut extra, ir, &a[2..6])?;
+    dim.append_layer_for(&mut extra, ir, &a[2..6], plan.compat)?;
     let compare = reference.is_some();
     let method = if let Some(reference) = reference {
         write!(extra, ", {reference}").unwrap();
@@ -1179,7 +1179,7 @@ fn lower(
             extra.push_str(", pf_slice");
         }
     } else if !direct_call {
-        dim.append_layer(&mut extra, ir, &a[2..6])?;
+        dim.append_layer_for(&mut extra, ir, &a[2..6], plan.compat)?;
     }
     let method = if let Some(reference) = reference {
         write!(extra, ", {reference}").unwrap();
@@ -1205,7 +1205,7 @@ fn lower(
         writeln!(output, "      float{pos_dim} pf_pos = {spatial};").unwrap();
         let mut call_args = String::from("t, smp, pf_pos");
         if dim.array {
-            writeln!(output, "      uint pf_slice = {};", dim.sample_layer(ir, &a[2..6])?).unwrap();
+            writeln!(output, "      uint pf_slice = {};", dim.sample_layer_for(ir, &a[2..6], plan.compat)?).unwrap();
             call_args.push_str(", pf_slice");
         }
         if r.mip_guard.is_some() {

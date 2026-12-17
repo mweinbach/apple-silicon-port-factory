@@ -502,10 +502,9 @@ pub(super) fn emit(
             let valid = format!("{index} < {words}u");
             let cell = format!("pf_mem{base}[{index}]");
             let atomic = l.atomics.contains(&base);
-            let immutable = ir.globals.get(&base).is_some_and(|g| g.initial.is_some());
             let payload = l.payload.is_some_and(|(b, _)| b == base);
             let shared = ir.globals.get(&base).is_some_and(|g| g.initial.is_none());
-            let unchecked_scratch = compat && !atomic && !immutable && !payload && words > 0;
+            let unchecked_scratch = compat && !atomic && !payload && words > 0;
             let const_word = if compat {
                 match ir.value(i.args[0])?.data {
                     Data::Address { base: origin, bytes }

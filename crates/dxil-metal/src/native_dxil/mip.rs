@@ -232,25 +232,27 @@ pub(super) fn prologue(
         Level::Fixed(n) => n,
         Level::RootCbv { .. } => 0,
     };
-    let spec = if function_constants {
-        format!(
-            "({} & {}u) == 0u && ",
-            super::PF_SPEC_FLAGS_FC_NAME,
-            super::PF_SPEC_NO_MIP_PROJECT
+    let (spec, probe_guard, known_proj, known_proj_end) = if function_constants {
+        let fc = super::PF_SPEC_FLAGS_FC_NAME;
+        (
+            format!("({fc} & {}u) == 0u && ", super::PF_SPEC_NO_MIP_PROJECT),
+            format!("({fc} & {}u) == 0u && ", super::PF_SPEC_DIRECT_ROOT),
+            format!("(({fc} & {}u) != 0u || ", super::PF_SPEC_MIP_PROJECTED),
+            ")",
         )
     } else {
-        String::new()
+        (String::new(), String::new(), String::new(), "")
     };
     writeln!(
         s,
         "  constant uint* root = pf_arguments;
   constant uint* tag = pf_arguments + {};
   constant PFMips* pf_mips = nullptr;
-  if (*reinterpret_cast<constant ulong*>(tag) == {MARKER}ul) {{
+  if ({probe_guard}{known_proj}*reinterpret_cast<constant ulong*>(tag) == {MARKER}ul{known_proj_end}) {{
     pf_mips = reinterpret_cast<constant PFMips*>(tag);
     root = pf_mips->original;
   }}
-  bool pf_project = {spec}pf_mips != nullptr && pf_mips->allowed != 0u;
+  bool pf_project = {spec}{known_proj}(pf_mips != nullptr && pf_mips->allowed != 0u){known_proj_end};
   bool pf_checked = false;
   uint pf_level = {initial}u;",
         offset / 4

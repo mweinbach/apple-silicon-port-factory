@@ -275,6 +275,19 @@ fn spec_flags_constant_gates_checks_and_preserves_root_unwrapping() {
         ty: PF_SPEC_FLAGS_MTL_TYPE,
     });
     assert!(allows_native_function_constants(&r));
+    r.function_constants.push(crate::FunctionConstant {
+        name: PF_SPEC_NON_NULL_FC_NAME.into(),
+        ty: PF_SPEC_MASK_MTL_TYPE,
+    });
+    r.function_constants.push(crate::FunctionConstant {
+        name: PF_SPEC_NULL_FC_NAME.into(),
+        ty: PF_SPEC_MASK_MTL_TYPE,
+    });
+    assert!(allows_native_function_constants(&r));
+    // Duplicate constant names and mismatched types are rejected.
+    r.function_constants[2].name = PF_SPEC_NON_NULL_FC_NAME.into();
+    assert!(!allows_native_function_constants(&r));
+    r.function_constants.truncate(1);
     r.function_constants[0].ty = 29;
     assert!(!allows_native_function_constants(&r));
     r.function_constants[0].ty = PF_SPEC_FLAGS_MTL_TYPE;
@@ -439,7 +452,7 @@ fn compat_fences_records_luts_min_float_and_debug_faults() {
     )));
 
     // Legacy min16float stays native `half` under compat fast-math (while keeping uint storage),
-    // and immutable/private table reads become branchless `select(0u, pf_mem...[min(...)], ...)`.
+    // and immutable LUT reads are unchecked `pf_mem...[idx]` (matching MSC).
     let mf_strict = translate(&CompileRequest::new(precision::MINIMUM, Some(&uav0), &opts)).unwrap();
     let mf_compat = translate_with_profile(
         &CompileRequest::new(precision::MINIMUM, Some(&uav0), &opts),
@@ -451,7 +464,8 @@ fn compat_fences_records_luts_min_float_and_debug_faults() {
     assert!(mf_compat.msl.contains("  half v"));
     assert!(mf_compat.msl.contains("half(as_type<float>("));
     assert!(mf_compat.msl.contains("as_type<uint>(float("));
-    assert!(mf_compat.msl.contains("select(0u, pf_mem"));
+    assert!(!mf_compat.msl.contains("select(0u, pf_mem"));
+    assert!(mf_compat.msl.contains("pf_mem"));
 
     // DebugFaults keeps fragment fault reporting while retaining compat fast-math & spec constants.
     let draw_rs = indexed_draw_layout();
@@ -481,6 +495,19 @@ fn compat_fences_records_luts_min_float_and_debug_faults() {
     assert_eq!(pf_spec_no_inactive_bit(0), Some(PF_SPEC_NO_INACTIVE_0));
     assert_eq!(pf_spec_no_inactive_bit(3), Some(PF_SPEC_NO_INACTIVE_3));
     assert_eq!(pf_spec_no_inactive_bit(4), None);
+    assert_eq!(pf_spec_excluded_bit(0), Some(PF_SPEC_EXCLUDED_0));
+    assert_eq!(pf_spec_excluded_bit(3), Some(PF_SPEC_EXCLUDED_3));
+    assert_eq!(pf_spec_excluded_bit(4), None);
+    assert_ne!(PF_SPEC_MIP_PROJECTED, 0);
+    assert_ne!(PF_SPEC_NATIVE_TYPED_BUFFERS, 0);
+    assert_ne!(PF_SPEC_DIRECT_ROOT, 0);
+    assert!(rec_compat.msl.contains(&format!(
+        "({PF_SPEC_FLAGS_FC_NAME} & {PF_SPEC_UNCHECKED_BUFFERS}u) != 0u"
+    )));
+    assert!(rec_compat.msl.contains(PF_SPEC_NON_NULL_FC_NAME));
+    assert!(rec_compat.msl.contains(PF_SPEC_NULL_FC_NAME));
+    assert!(!crate::native::target_for_profile(Profile::Strict).unwrap().msl.fast_math);
+    assert!(crate::native::target_for_profile(Profile::Compat).unwrap().msl.fast_math);
 }
 
 #[test]

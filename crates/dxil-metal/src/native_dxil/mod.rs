@@ -180,8 +180,16 @@ pub struct Translation {
 pub const PF_SPEC_FLAGS_FC_NAME: &str = "pf_spec_flags";
 /// `MTLDataTypeUInt` (33).
 pub const PF_SPEC_FLAGS_MTL_TYPE: u32 = 33;
+/// Per-access bitmask (`uint64_t`, bit `i` = `access[i]` proven non-null).
+/// Default `0` falls back to `pf_spec_flags` and runtime null checks.
+pub const PF_SPEC_NON_NULL_FC_NAME: &str = "pf_spec_non_null";
+/// Per-access bitmask (`uint64_t`, bit `i` = `access[i]` proven null or in an
+/// excluded inactive-SRV group whose unused slot is zeroed). Default `0`.
+pub const PF_SPEC_NULL_FC_NAME: &str = "pf_spec_null";
+/// `MTLDataTypeULong` (85).
+pub const PF_SPEC_MASK_MTL_TYPE: u32 = 85;
 /// Every non-excluded bound static/singleton texture descriptor is non-null
-/// (and no overlapping mip projection is active).
+/// (including any projected sibling mip views when `PFMips` validates `allowed`).
 pub const PF_SPEC_ALL_NON_NULL: u32 = 1 << 0;
 /// Every bound sampler has zero `MipLODBias` bits.
 pub const PF_SPEC_ZERO_BIAS: u32 = 1 << 1;
@@ -215,6 +223,25 @@ pub const PF_SPEC_NO_INACTIVE_0: u32 = 1 << 11;
 pub const PF_SPEC_NO_INACTIVE_1: u32 = 1 << 12;
 pub const PF_SPEC_NO_INACTIVE_2: u32 = 1 << 13;
 pub const PF_SPEC_NO_INACTIVE_3: u32 = 1 << 14;
+/// Omit byte/record bounds checks on non-guarded, non-atomic, non-counter SRV/UAV
+/// buffers once non-null is established (matching MSC `irc.compat.bounds_checking = 0`).
+pub const PF_SPEC_UNCHECKED_BUFFERS: u32 = 1 << 15;
+/// Every bound singleton typed buffer descriptor is a non-null native
+/// `texture_buffer` view (`typed(meta) && format(meta) == 0`).
+pub const PF_SPEC_NATIVE_TYPED_BUFFERS: u32 = 1 << 16;
+/// Caller bound the original root argument buffer directly at `[[buffer(2)]]`
+/// (no `PFInactive` or `PFMips` private-root wrapper is active).
+pub const PF_SPEC_DIRECT_ROOT: u32 = 1 << 17;
+/// Per-group proven-active inactive-SRV exclusion flags (groups 0..4). Bit `18 + g`
+/// proves `pf_private` is set and `pf_args[g].report != nullptr` (the kernel still
+/// executes and reports the predicate check).
+pub const PF_SPEC_EXCLUDED_0: u32 = 1 << 18;
+pub const PF_SPEC_EXCLUDED_1: u32 = 1 << 19;
+pub const PF_SPEC_EXCLUDED_2: u32 = 1 << 20;
+pub const PF_SPEC_EXCLUDED_3: u32 = 1 << 21;
+/// Mip projection is proven active (`*tag == MARKER` and `pf_mips->allowed != 0u`);
+/// the kernel still validates the runtime `SampleLevel` operand and writes the report.
+pub const PF_SPEC_MIP_PROJECTED: u32 = 1 << 22;
 
 /// Return the per-group inactive-SRV exclusion bit for `group` (`0..4`).
 pub const fn pf_spec_no_inactive_bit(group: u32) -> Option<u32> {
@@ -223,6 +250,17 @@ pub const fn pf_spec_no_inactive_bit(group: u32) -> Option<u32> {
         1 => Some(PF_SPEC_NO_INACTIVE_1),
         2 => Some(PF_SPEC_NO_INACTIVE_2),
         3 => Some(PF_SPEC_NO_INACTIVE_3),
+        _ => None,
+    }
+}
+
+/// Return the per-group proven-excluded inactive-SRV bit for `group` (`0..4`).
+pub const fn pf_spec_excluded_bit(group: u32) -> Option<u32> {
+    match group {
+        0 => Some(PF_SPEC_EXCLUDED_0),
+        1 => Some(PF_SPEC_EXCLUDED_1),
+        2 => Some(PF_SPEC_EXCLUDED_2),
+        3 => Some(PF_SPEC_EXCLUDED_3),
         _ => None,
     }
 }
@@ -239,14 +277,30 @@ pub const fn pf_spec_structured_align(stride: u32) -> u32 {
     }
 }
 
-/// True when `r` either uses no function constants or declares solely the known
-/// native `pf_spec_flags` `uint` constant.
+/// True when `r` either uses no function constants or declares solely a subset
+/// of the known native specialization constants (`pf_spec_flags`,
+/// `pf_spec_non_null`, `pf_spec_null`) with unique names and matching types.
 pub fn allows_native_function_constants(r: &ShaderReflection) -> bool {
-    (!r.needs_function_constants && r.function_constants.is_empty())
-        || (r.needs_function_constants
-            && r.function_constants.len() == 1
-            && r.function_constants[0].name == PF_SPEC_FLAGS_FC_NAME
-            && r.function_constants[0].ty == PF_SPEC_FLAGS_MTL_TYPE)
+    if !r.needs_function_constants {
+        return r.function_constants.is_empty();
+    }
+    if r.function_constants.is_empty() || r.function_constants.len() > 3 {
+        return false;
+    }
+    let mut seen = [false; 3];
+    for c in &r.function_constants {
+        let slot = match (c.name.as_str(), c.ty) {
+            (PF_SPEC_FLAGS_FC_NAME, PF_SPEC_FLAGS_MTL_TYPE) => 0,
+            (PF_SPEC_NON_NULL_FC_NAME, PF_SPEC_MASK_MTL_TYPE) => 1,
+            (PF_SPEC_NULL_FC_NAME, PF_SPEC_MASK_MTL_TYPE) => 2,
+            _ => return false,
+        };
+        if seen[slot] {
+            return false;
+        }
+        seen[slot] = true;
+    }
+    true
 }
 
 /// Native DXIL lowering contract.
@@ -683,24 +737,47 @@ fn compile(
             &mut optimizations,
         )?;
     }
-    let uses_spec = plan.function_constants && msl.contains(PF_SPEC_FLAGS_FC_NAME);
+    let uses_flags = plan.function_constants && msl.contains(PF_SPEC_FLAGS_FC_NAME);
+    let uses_non_null = plan.function_constants && msl.contains(PF_SPEC_NON_NULL_FC_NAME);
+    let uses_null = plan.function_constants && msl.contains(PF_SPEC_NULL_FC_NAME);
+    let mut decl = String::new();
+    let mut function_constants = Vec::new();
+    if uses_flags {
+        decl.push_str(&format!(
+            "constant uint {PF_SPEC_FLAGS_FC_NAME} [[function_constant(0)]];\n"
+        ));
+        function_constants.push(crate::FunctionConstant {
+            name: PF_SPEC_FLAGS_FC_NAME.to_owned(),
+            ty: PF_SPEC_FLAGS_MTL_TYPE,
+        });
+    }
+    if uses_non_null {
+        decl.push_str(&format!(
+            "constant ulong {PF_SPEC_NON_NULL_FC_NAME} [[function_constant(1)]];\n"
+        ));
+        function_constants.push(crate::FunctionConstant {
+            name: PF_SPEC_NON_NULL_FC_NAME.to_owned(),
+            ty: PF_SPEC_MASK_MTL_TYPE,
+        });
+    }
+    if uses_null {
+        decl.push_str(&format!(
+            "constant ulong {PF_SPEC_NULL_FC_NAME} [[function_constant(2)]];\n"
+        ));
+        function_constants.push(crate::FunctionConstant {
+            name: PF_SPEC_NULL_FC_NAME.to_owned(),
+            ty: PF_SPEC_MASK_MTL_TYPE,
+        });
+    }
+    let uses_spec = !function_constants.is_empty();
     if uses_spec {
         const ANCHOR: &str = "using namespace metal;\n";
-        let decl = format!("constant uint {PF_SPEC_FLAGS_FC_NAME} [[function_constant(0)]];\n");
         if let Some(pos) = msl.find(ANCHOR) {
             msl.insert_str(pos + ANCHOR.len(), &decl);
         } else {
             msl.insert_str(0, &decl);
         }
     }
-    let function_constants = if uses_spec {
-        vec![crate::FunctionConstant {
-            name: PF_SPEC_FLAGS_FC_NAME.to_owned(),
-            ty: PF_SPEC_FLAGS_MTL_TYPE,
-        }]
-    } else {
-        Vec::new()
-    };
     Ok(Translation {
         msl,
         group_refinements: plan.memory.refinements(&ir),

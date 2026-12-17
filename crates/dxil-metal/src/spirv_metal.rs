@@ -306,6 +306,10 @@ pub struct MslCompileOptions {
     /// Pass MSL 4.1 `-fmetal-rtz-fp-conversion` (Spec §1.6.3) to use round-toward-zero narrowing
     /// float conversions for non-Metal API compatibility when compiling under `metal4.1`.
     pub rtz_fp_conversion: bool,
+    /// Pass `-ffast-math -ffp-contract=fast` for opt-in `compat` translation units that emit
+    /// the kernel-level fast-math pragma (honoring per-op `#pragma METAL fp math_mode(safe)`
+    /// and falling back to `-fno-fast-math -ffp-contract=off` when the TU omits it).
+    pub fast_math: bool,
 }
 
 impl Default for MslCompileOptions {
@@ -333,6 +337,7 @@ impl MslCompileOptions {
             naga_lang_version: (3, 1),
             std_version: "metal3.1",
             rtz_fp_conversion: false,
+            fast_math: false,
         }
     }
 
@@ -342,6 +347,7 @@ impl MslCompileOptions {
             naga_lang_version: (4, 0),
             std_version: "metal4.1",
             rtz_fp_conversion,
+            fast_math: false,
         }
     }
 

@@ -152,8 +152,11 @@ fn version(s: &str) -> Result<(u16, u16), Error> {
 /// MSL 4.1 `-fmetal-rtz-fp-conversion` for hardware `f32 -> f16` RTZ packing.
 pub fn target_for_profile(profile: crate::native_dxil::Profile) -> Result<MetalTarget, Error> {
     let mut target = native_target()?;
-    if profile.is_compat() && target.min_os.0 >= 27 {
-        target.msl = crate::spirv_metal::MslCompileOptions::metal41(true);
+    if profile.is_compat() {
+        if target.min_os.0 >= 27 {
+            target.msl = crate::spirv_metal::MslCompileOptions::metal41(true);
+        }
+        target.msl.fast_math = true;
     }
     Ok(target)
 }
@@ -314,8 +317,11 @@ impl DirectCompiler {
         } else {
             native_target()?
         };
-        if profile.is_compat() && target.min_os.0 >= 27 {
-            target.msl = crate::spirv_metal::MslCompileOptions::metal41(true);
+        if profile.is_compat() {
+            if target.min_os.0 >= 27 {
+                target.msl = crate::spirv_metal::MslCompileOptions::metal41(true);
+            }
+            target.msl.fast_math = true;
         }
         Self::with_tools_profile(policy, profile, MetalToolchain::discover(target)?)
     }

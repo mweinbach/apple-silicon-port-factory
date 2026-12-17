@@ -125,7 +125,7 @@ impl ViewRuns {
         for i in &tail[..len] {
             if pair(ir, plan, i) == Some((image, sampler)) {
                 let id = i.result.unwrap();
-                let uv = dim.sample_coords(ir, &i.args[2..6])?;
+                let uv = dim.sample_coords_for(ir, &i.args[2..6], plan.compat)?;
                 let suffix = plan
                     .sample_components
                     .get(&id)

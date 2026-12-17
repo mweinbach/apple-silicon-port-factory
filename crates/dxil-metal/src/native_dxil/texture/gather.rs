@@ -158,21 +158,21 @@ pub(super) fn emit(
     let a = &i.args;
     let smp = sampler(plan, &plan.access[plan.handles[&a[1]]])?;
     let args = if dim.cube {
-        dim.sample_coords(ir, &a[2..6])?
+        dim.sample_coords_for(ir, &a[2..6], plan.compat)?
     } else if plan.compat {
         if let Some((ox, oy)) = static_offset(ir, i) {
-            let mut coords = dim.sample_coords(ir, &a[2..6])?;
+            let mut coords = dim.sample_coords_for(ir, &a[2..6], true)?;
             write!(coords, ", int2({ox}, {oy})").unwrap();
             coords
         } else {
             let mut coords = coord(ir, i)?;
-            dim.append_layer(&mut coords, ir, &a[2..6])?;
+            dim.append_layer_for(&mut coords, ir, &a[2..6], true)?;
             coords.push_str(", int2(0)");
             coords
         }
     } else {
         let mut coords = coord(ir, i)?;
-        dim.append_layer(&mut coords, ir, &a[2..6])?;
+        dim.append_layer_for(&mut coords, ir, &a[2..6], false)?;
         coords.push_str(", int2(0)");
         coords
     };

@@ -15,9 +15,44 @@ pub(in crate::native_dxil) struct StructuredWords {
     direct_index: bool,
 }
 
+/// Return the singleton access index `< 64` for per-access `pf_spec_non_null` /
+/// `pf_spec_null` specialization masks, or `None` when the access is indexed,
+/// guarded, or exceeds the 64-bit mask width.
+pub(in crate::native_dxil) fn spec_access_bit(plan: &Plan, r: &ResourceAccess) -> Option<u32> {
+    if !plan.function_constants
+        || r.count != Some(1)
+        || r.index_value.is_some()
+        || r.guarded_index()
+        || r.guarded_heap()
+        || !matches!(r.binding, Binding::Table { .. } | Binding::Root { .. })
+    {
+        return None;
+    }
+    plan.access
+        .iter()
+        .position(|a| std::ptr::eq(a, r))
+        .and_then(|idx| (idx < 64).then_some(idx as u32))
+}
+
+/// True when `r` may drop its byte/record bounds checks under
+/// `PF_SPEC_UNCHECKED_BUFFERS` once non-null is established (matching MSC's
+/// `irc.compat.bounds_checking = 0`).
+pub(in crate::native_dxil) fn allow_unchecked_bounds(plan: &Plan, r: &ResourceAccess) -> bool {
+    plan.compat
+        && plan.function_constants
+        && matches!(r.class, DescriptorRangeType::Srv | DescriptorRangeType::Uav)
+        && !r.guarded_raw
+        && !r.guarded_index()
+        && !r.guarded_heap()
+        && !r.atomic
+        && !r.counter
+        && !r.raster_ordered
+}
+
 /// Return the MSL predicate proving `p` is non-null for `r`, using the
-/// matching `pf_spec_flags` specialization bit (and `!pf_exclude{g}` for
-/// inactive-guarded SRVs) when `r` is a singleton table/root binding.
+/// matching `pf_spec_flags` specialization bit, per-access `pf_spec_non_null` /
+/// `pf_spec_null` bitmasks (and `!pf_exclude{g}` for inactive-guarded SRVs)
+/// when `r` is a singleton table/root binding.
 pub(in crate::native_dxil) fn non_null_expr(plan: &Plan, r: &ResourceAccess) -> String {
     if plan.function_constants
         && r.count == Some(1)
@@ -34,12 +69,22 @@ pub(in crate::native_dxil) fn non_null_expr(plan: &Plan, r: &ResourceAccess) -> 
         };
         if let Some(bit) = bit {
             let fc = crate::native_dxil::PF_SPEC_FLAGS_FC_NAME;
-            if r.class == DescriptorRangeType::Srv {
-                if let Some(g) = r.inactive {
-                    return format!("(({fc} & {bit}u) != 0u && !pf_exclude{}) || p != nullptr", g.group);
-                }
-            }
-            return format!("({fc} & {bit}u) != 0u || p != nullptr");
+            let nn = crate::native_dxil::PF_SPEC_NON_NULL_FC_NAME;
+            let kn = crate::native_dxil::PF_SPEC_NULL_FC_NAME;
+            let idx = spec_access_bit(plan, r);
+            let known_non_null = match (r.class == DescriptorRangeType::Srv, r.inactive, idx) {
+                (true, Some(g), Some(i)) => format!(
+                    "(({fc} & {bit}u) != 0u && !pf_exclude{}) || (({nn} & (1ul << {i})) != 0ul && !pf_exclude{})",
+                    g.group, g.group
+                ),
+                (true, Some(g), None) => format!("(({fc} & {bit}u) != 0u && !pf_exclude{})", g.group),
+                (_, _, Some(i)) => format!("({fc} & {bit}u) != 0u || ({nn} & (1ul << {i})) != 0ul"),
+                (_, _, None) => format!("({fc} & {bit}u) != 0u"),
+            };
+            return match idx {
+                Some(i) => format!("({kn} & (1ul << {i})) == 0ul && ({known_non_null} || p != nullptr)"),
+                None => format!("{known_non_null} || p != nullptr"),
+            };
         }
     }
     "p != nullptr".to_owned()
@@ -132,18 +177,40 @@ impl StructuredWords {
     /// Begin a fast path for a group of fields from the same record.
     /// The furthest requested word is inside the proven stride. Only
     /// form the record pointer after validating the entire requested span.
-    pub(super) fn begin_record(self, s: &mut String, index: &str, end: u32, non_null: &str) {
+    pub(super) fn begin_record(
+        self,
+        s: &mut String,
+        index: &str,
+        end: u32,
+        non_null: &str,
+        unchecked: bool,
+    ) {
         debug_assert!((1..=self.stride).contains(&end));
-        writeln!(
-            s,
-            "    uint pf_record = min({index}, {}u) * {}u;
+        if unchecked {
+            let fc = crate::native_dxil::PF_SPEC_FLAGS_FC_NAME;
+            let bit = crate::native_dxil::PF_SPEC_UNCHECKED_BUFFERS;
+            writeln!(
+                s,
+                "    uint pf_record = ((({fc} & {bit}u) != 0u) ? ({index}) : min({index}, {}u)) * {}u;
+    uint pf_words = uint(size) >> 2;
+    if (({non_null}) & ((({fc} & {bit}u) != 0u) || pf_record + {end}u <= pf_words)) {{
+      constant uint* pf_start = p + pf_record;",
+                self.cap(),
+                self.stride,
+            )
+            .unwrap();
+        } else {
+            writeln!(
+                s,
+                "    uint pf_record = min({index}, {}u) * {}u;
     uint pf_words = uint(size) >> 2;
     if (({non_null}) & (pf_record + {end}u <= pf_words)) {{
       constant uint* pf_start = p + pf_record;",
-            self.cap(),
-            self.stride,
-        )
-        .unwrap();
+                self.cap(),
+                self.stride,
+            )
+            .unwrap();
+        }
     }
 
     pub(super) fn checked(self, ir: &Shader, plan: &Plan, i: &Inst) -> bool {
@@ -199,6 +266,7 @@ impl StructuredWords {
         index: &str,
         end: u32,
         non_null: &str,
+        unchecked: bool,
     ) -> super::Result<()> {
         if self.stride <= 1 || !self.stride.is_power_of_two() || !(1..=self.stride).contains(&end) {
             return Err(super::invalid("invalid structured SRV index limit"));
@@ -209,10 +277,19 @@ impl StructuredWords {
         } else {
             format!("((pf_words + {}u) >> {shift})", self.stride - end)
         };
+        let in_bounds = if unchecked {
+            format!(
+                "(({} & {}u) != 0u) || {index} < {limit}",
+                crate::native_dxil::PF_SPEC_FLAGS_FC_NAME,
+                crate::native_dxil::PF_SPEC_UNCHECKED_BUFFERS
+            )
+        } else {
+            format!("{index} < {limit}")
+        };
         writeln!(
             s,
             "    uint pf_words = uint(size) >> 2;
-    if (({non_null}) & ({index} < {limit})) {{
+    if (({non_null}) & ({in_bounds})) {{
       constant uint* pf_start = p + ({index} << {shift});"
         )
         .unwrap();
@@ -233,6 +310,7 @@ impl StructuredWords {
         ir: &Shader,
         plan: &Plan,
         i: &Inst,
+        unchecked: bool,
     ) -> super::Result<()> {
         if self.direct_index {
             if self.stride != 1 || self.field != 0 || !self.checked(ir, plan, i) {
@@ -243,22 +321,43 @@ impl StructuredWords {
             writeln!(s, "    uint pf_base = {index};").unwrap();
             return Ok(());
         }
-        writeln!(
-            s,
-            "    uint pf_base = min({index}, {}u) * {}u + {}u;",
-            self.cap(),
-            self.stride,
-            self.field
-        )
-        .unwrap();
+        if unchecked {
+            let fc = crate::native_dxil::PF_SPEC_FLAGS_FC_NAME;
+            let bit = crate::native_dxil::PF_SPEC_UNCHECKED_BUFFERS;
+            writeln!(
+                s,
+                "    uint pf_base = ((({fc} & {bit}u) != 0u) ? ({index}) : min({index}, {}u)) * {}u + {}u;",
+                self.cap(),
+                self.stride,
+                self.field
+            )
+            .unwrap();
+        } else {
+            writeln!(
+                s,
+                "    uint pf_base = min({index}, {}u) * {}u + {}u;",
+                self.cap(),
+                self.stride,
+                self.field
+            )
+            .unwrap();
+        }
         Ok(())
     }
 
-    pub(super) fn load(self, lane: u32, non_null: &str) -> String {
+    pub(super) fn load(self, lane: u32, non_null: &str, unchecked: bool) -> String {
         // Count full words only. Form the actual pointer only in the
         // successful arm of the conditional, just like pf_load.
         let word = format!("(pf_base + {lane}u)");
-        format!("((({non_null}) & ({word} < (uint(size) >> 2))) ? p[{word}] : 0u)")
+        if unchecked {
+            let fc = crate::native_dxil::PF_SPEC_FLAGS_FC_NAME;
+            let bit = crate::native_dxil::PF_SPEC_UNCHECKED_BUFFERS;
+            format!(
+                "((({non_null}) & ((({fc} & {bit}u) != 0u) || ({word} < (uint(size) >> 2)))) ? p[{word}] : 0u)"
+            )
+        } else {
+            format!("((({non_null}) & ({word} < (uint(size) >> 2))) ? p[{word}] : 0u)")
+        }
     }
 }
 
@@ -334,7 +433,7 @@ mod tests {
             for end in 1..=stride {
                 let (mut fast, mut slow) = (String::new(), String::new());
                 proof
-                    .begin_indexed(&mut fast, &mut slow, "i", end, "p != nullptr")
+                    .begin_indexed(&mut fast, &mut slow, "i", end, "p != nullptr", false)
                     .unwrap();
                 let condition = if end == stride {
                     format!("i < (uint(size) >> {})", k + 2)
@@ -357,7 +456,7 @@ mod tests {
         for (stride, end) in [(1, 1), (3, 2), (4, 0), (4, 5)] {
             let proof = StructuredWords::layout(4 * stride, 0, 1).unwrap();
             assert!(proof
-                .begin_indexed(&mut String::new(), &mut String::new(), "i", end, "p != nullptr")
+                .begin_indexed(&mut String::new(), &mut String::new(), "i", end, "p != nullptr", false)
                 .is_err());
         }
     }

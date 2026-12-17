@@ -188,24 +188,52 @@ impl Shape {
         Ok(self.spatial("float", &coords, "0.5f"))
     }
 
-    pub(super) fn sample_coords(self, ir: &Shader, ids: &[Id]) -> Result<String> {
+    pub(super) fn sample_coords_for(self, ir: &Shader, ids: &[Id], compat: bool) -> Result<String> {
         let mut args = self.sample_spatial(ir, ids)?;
-        self.append_layer(&mut args, ir, ids)?;
+        self.append_layer_for(&mut args, ir, ids, compat)?;
         Ok(args)
     }
 
-    pub(super) fn sample_layer(self, ir: &Shader, ids: &[Id]) -> Result<String> {
-        let layer = value(ir, ids[self.axes])?;
+    pub(super) fn sample_layer_for(self, ir: &Shader, ids: &[Id], compat: bool) -> Result<String> {
+        let id = ids[self.axes];
+        if compat {
+            if let Ok(v) = ir.value(id) {
+                let f = match (v.ty, &v.data) {
+                    (FLOAT, Data::Bits(bits)) => Some(f32::from_bits(*bits as u32)),
+                    (FLOAT, Data::Zero) => Some(0.0),
+                    _ => None,
+                };
+                if let Some(f) = f {
+                    if f.is_nan() || f <= 0.0 {
+                        return Ok("0u".to_owned());
+                    }
+                    if f.is_finite() && f <= u32::MAX as f32 {
+                        return Ok(format!("{}u", f.round_ties_even() as u32));
+                    }
+                }
+            }
+            let layer = value(ir, id)?;
+            // Metal clamps hardware `sample`/`gather` array slices to
+            // `[0, array_length - 1]`, matching MSC without querying `get_array_size()`.
+            return Ok(format!("uint(fmax(0.0f, rint({layer})))"));
+        }
+        let layer = value(ir, id)?;
         Ok(format!(
             "uint(min(pf_max(0.0f, rint({layer})), float(t.tex.get_array_size() - 1u)))"
         ))
     }
 
-    fn append_layer(self, args: &mut String, ir: &Shader, ids: &[Id]) -> Result<()> {
+    fn append_layer_for(
+        self,
+        args: &mut String,
+        ir: &Shader,
+        ids: &[Id],
+        compat: bool,
+    ) -> Result<()> {
         if self.array {
             // D3D rounds a floating array index to nearest-even and clamps
             // to the view. Texel loads use integer indices without this clamp.
-            write!(args, ", {}", self.sample_layer(ir, ids)?).unwrap();
+            write!(args, ", {}", self.sample_layer_for(ir, ids, compat)?).unwrap();
         }
         Ok(())
     }
@@ -626,23 +654,28 @@ fn emit_slot(
             && !r.guarded_index()
             && !r.guarded_heap();
         if spec_non_null {
-            if let Some(g) = r.inactive {
+            let fc = super::PF_SPEC_FLAGS_FC_NAME;
+            let bit = super::PF_SPEC_ALL_NON_NULL;
+            let nn = super::PF_SPEC_NON_NULL_FC_NAME;
+            let kn = super::PF_SPEC_NULL_FC_NAME;
+            let idx = super::emit::structured_words::spec_access_bit(plan, r);
+            let known_non_null = match (r.inactive, idx) {
+                (Some(g), Some(i)) => format!(
+                    "(({fc} & {bit}u) != 0u && !pf_exclude{}) || (({nn} & (1ul << {i})) != 0ul && !pf_exclude{})",
+                    g.group, g.group
+                ),
+                (Some(g), None) => format!("(({fc} & {bit}u) != 0u && !pf_exclude{})", g.group),
+                (None, Some(i)) => format!("({fc} & {bit}u) != 0u || ({nn} & (1ul << {i})) != 0ul"),
+                (None, None) => format!("({fc} & {bit}u) != 0u"),
+            };
+            if let Some(i) = idx {
                 writeln!(
                     s,
-                    "    if ((({} & {}u) != 0u && !pf_exclude{}) || !is_null_texture(t.tex)) {{",
-                    super::PF_SPEC_FLAGS_FC_NAME,
-                    super::PF_SPEC_ALL_NON_NULL,
-                    g.group,
+                    "    if (({kn} & (1ul << {i})) == 0ul && ({known_non_null} || !is_null_texture(t.tex))) {{"
                 )
                 .unwrap();
             } else {
-                writeln!(
-                    s,
-                    "    if (({} & {}u) != 0u || !is_null_texture(t.tex)) {{",
-                    super::PF_SPEC_FLAGS_FC_NAME,
-                    super::PF_SPEC_ALL_NON_NULL
-                )
-                .unwrap();
+                writeln!(s, "    if ({known_non_null} || !is_null_texture(t.tex)) {{").unwrap();
             }
         } else {
             writeln!(s, "    if (!is_null_texture(t.tex)) {{").unwrap();
@@ -665,7 +698,7 @@ fn emit_slot(
                 .and_then(|id| plan.array_levels.fallback(id).map(|leader| (id, leader)))
             {
                 let pos = dim.sample_spatial(ir, &a[2..6])?;
-                let layer = dim.sample_layer(ir, &a[2..6])?;
+                let layer = dim.sample_layer_for(ir, &a[2..6], plan.compat)?;
                 writeln!(
                     s,
                     "      v{id} = pf_array_slow{leader}(t, smp, {pos}, {layer});"

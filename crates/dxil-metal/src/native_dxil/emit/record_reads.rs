@@ -239,6 +239,7 @@ impl RecordReads {
             return Err(invalid("lost checked compute record"));
         }
         let non_null = super::structured_words::non_null_expr(plan, r);
+        let unchecked = super::structured_words::allow_unchecked_bounds(plan, r);
         let mut fallback = String::new();
         let mut zero_fallback = String::new();
         if let Some(layout) = words {
@@ -246,9 +247,9 @@ impl RecordReads {
                 return Err(invalid("conflicting structured record plans"));
             }
             if index_limit {
-                layout.begin_indexed(s, &mut fallback, &value(ir, index)?, end, &non_null)?;
+                layout.begin_indexed(s, &mut fallback, &value(ir, index)?, end, &non_null, unchecked)?;
             } else {
-                layout.begin_record(s, &value(ir, index)?, end, &non_null);
+                layout.begin_record(s, &value(ir, index)?, end, &non_null, unchecked);
             }
         } else if prepared {
             writeln!(
@@ -280,7 +281,17 @@ impl RecordReads {
                 } else {
                     format!("({non_null})")
                 };
-                writeln!(s, "    if ({cond} && base + {stride}ul <= size) {{").unwrap();
+                if unchecked {
+                    writeln!(
+                        s,
+                        "    if ({cond} && ((({} & {}u) != 0u) || base + {stride}ul <= size)) {{",
+                        crate::native_dxil::PF_SPEC_FLAGS_FC_NAME,
+                        crate::native_dxil::PF_SPEC_UNCHECKED_BUFFERS
+                    )
+                    .unwrap();
+                } else {
+                    writeln!(s, "    if ({cond} && base + {stride}ul <= size) {{").unwrap();
+                }
             }
         }
         let mut windows = if pack_tails {
