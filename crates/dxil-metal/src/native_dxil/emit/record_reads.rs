@@ -74,7 +74,7 @@ fn field(ir: &Shader, plan: &Plan, i: &Inst) -> Option<(Element, u32)> {
         || r.raster_ordered
         || r.globally_coherent
         || r.guarded_index()
-        || r.inactive.is_some()
+        || (r.inactive.is_some() && !plan.compat)
         || r.counter
         || memory::atomic::may_alias(&plan.access, r)
         || !(4..=2048).contains(&stride)
@@ -238,15 +238,17 @@ impl RecordReads {
         if (index_limit || pack_tails) && (words.is_none() || !plan.inactive_tests.is_empty()) {
             return Err(invalid("lost checked compute record"));
         }
+        let non_null = super::structured_words::non_null_expr(plan, r);
         let mut fallback = String::new();
+        let mut zero_fallback = String::new();
         if let Some(layout) = words {
             if constant || prepared {
                 return Err(invalid("conflicting structured record plans"));
             }
             if index_limit {
-                layout.begin_indexed(s, &mut fallback, &value(ir, index)?, end)?;
+                layout.begin_indexed(s, &mut fallback, &value(ir, index)?, end, &non_null)?;
             } else {
-                layout.begin_record(s, &value(ir, index)?, end);
+                layout.begin_record(s, &value(ir, index)?, end, &non_null);
             }
         } else if prepared {
             writeln!(
@@ -273,7 +275,12 @@ impl RecordReads {
                 )
                 .unwrap();
             } else {
-                writeln!(s, "    if (p != nullptr && base + {stride}ul <= size) {{").unwrap();
+                let cond = if non_null == "p != nullptr" {
+                    non_null.clone()
+                } else {
+                    format!("({non_null})")
+                };
+                writeln!(s, "    if ({cond} && base + {stride}ul <= size) {{").unwrap();
             }
         }
         let mut windows = if pack_tails {
@@ -329,6 +336,41 @@ impl RecordReads {
                     ).unwrap();
                 }
             }
+            let mut vectorized = false;
+            if !constant && words.is_some() && plan.compat && plan.function_constants {
+                let align = super::field_align(stride, offset * 4);
+                let mut vec_buf = String::new();
+                if super::emit_vec_load(
+                    &mut vec_buf,
+                    "        ",
+                    v,
+                    component,
+                    "constant",
+                    &format!("pf_start + {offset}u"),
+                    mask,
+                    align,
+                ) {
+                    writeln!(
+                        s,
+                        "      if (({} & {}u) != 0u) {{\n{vec_buf}      }} else {{",
+                        crate::native_dxil::PF_SPEC_FLAGS_FC_NAME,
+                        crate::native_dxil::PF_SPEC_WHOLE_RECORDS,
+                    )
+                    .unwrap();
+                    for lane in 0..4 {
+                        if mask & (1 << lane) != 0 {
+                            writeln!(
+                                s,
+                                "        v{v}[{lane}] = as_type<{component}>(pf_start[{}u]);",
+                                offset + lane
+                            )
+                            .unwrap();
+                        }
+                    }
+                    s.push_str("      }\n");
+                    vectorized = true;
+                }
+            }
             for lane in 0..4 {
                 if mask & (1 << lane) == 0 {
                     continue;
@@ -341,17 +383,20 @@ impl RecordReads {
                     )
                     .unwrap();
                 } else if words.is_some() {
-                    writeln!(
-                        s,
-                        "      v{v}[{lane}] = as_type<{component}>(pf_start[{word}u]);"
-                    )
-                    .unwrap();
+                    if !vectorized {
+                        writeln!(
+                            s,
+                            "      v{v}[{lane}] = as_type<{component}>(pf_start[{word}u]);"
+                        )
+                        .unwrap();
+                    }
                     writeln!(
                         fallback,
                         "      v{v}[{lane}] = as_type<{component}>(pf_field{owner}[{}]);",
                         shift + lane
                     )
                     .unwrap();
+                    writeln!(zero_fallback, "      v{v}[{lane}] = {component}(0);").unwrap();
                 } else {
                     writeln!(
                         s,
@@ -363,9 +408,23 @@ impl RecordReads {
             }
         }
         if !constant {
-            s.push_str("    } else {\n");
-            s.push_str(&fallback);
-            s.push_str("    }\n");
+            if plan.function_constants && words.is_some() {
+                writeln!(
+                    s,
+                    "    }} else if (({} & {}u) != 0u) {{",
+                    crate::native_dxil::PF_SPEC_FLAGS_FC_NAME,
+                    crate::native_dxil::PF_SPEC_WHOLE_RECORDS,
+                )
+                .unwrap();
+                s.push_str(&zero_fallback);
+                s.push_str("    } else {\n");
+                s.push_str(&fallback);
+                s.push_str("    }\n");
+            } else {
+                s.push_str("    } else {\n");
+                s.push_str(&fallback);
+                s.push_str("    }\n");
+            }
         }
         s.push_str("  }\n");
         Ok(true)

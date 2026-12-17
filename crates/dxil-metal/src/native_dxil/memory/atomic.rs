@@ -195,13 +195,12 @@ impl Shared {
         dest: Option<Id>,
         cell: &str,
         valid: &str,
+        compat: bool,
     ) -> Result<()> {
-        // MSL 4.0 only permits relaxed RMW. Sandwich ordered updates between
-        // SC fences. Release precedes the update and acquire follows the
-        // observation (including a failed comparison). The fences participate
-        // in the SC order and cover other address spaces the threads can use.
-        // All possible observers of an AS3 location are in this group.
-        // There is no execution rendezvous, so this also works in a branch.
+        // MSL 4.0 only permits relaxed RMW. Under strict mode, sandwich ordered
+        // updates between SC fences covering all address spaces the group can
+        // touch. Under compat mode, honor HLSL Interlocked* semantics (atomicity
+        // without an implicit memory fence; explicit barriers remain intact).
         const FENCE: &str = "    atomic_thread_fence(mem_flags::mem_threadgroup | mem_flags::mem_device | mem_flags::mem_texture, memory_order_seq_cst, thread_scope_threadgroup);\n";
         let compare = if self.op == Operation::CompareExchange {
             Some(value(ir, i.args[1])?)
@@ -218,12 +217,12 @@ impl Shared {
             "  if ({valid}) {{\n    threadgroup atomic_uint* cell = &{cell};"
         )
         .unwrap();
-        if matches!(self.order, Order::Release | Order::AcqRel | Order::SeqCst) {
+        if !compat && matches!(self.order, Order::Release | Order::AcqRel | Order::SeqCst) {
             s.push_str(FENCE);
         }
         self.op
             .word(s, dest, &new, compare.as_deref(), compare.is_some());
-        if matches!(self.order, Order::Acquire | Order::AcqRel | Order::SeqCst) {
+        if !compat && matches!(self.order, Order::Acquire | Order::AcqRel | Order::SeqCst) {
             s.push_str(FENCE);
         }
         s.push_str("  }\n");

@@ -180,8 +180,8 @@ pub struct Translation {
 pub const PF_SPEC_FLAGS_FC_NAME: &str = "pf_spec_flags";
 /// `MTLDataTypeUInt` (33).
 pub const PF_SPEC_FLAGS_MTL_TYPE: u32 = 33;
-/// Every bound static/singleton texture descriptor is non-null (and neither an
-/// overlapping mip projection nor an inactive-SRV exclusion is active).
+/// Every non-excluded bound static/singleton texture descriptor is non-null
+/// (and no overlapping mip projection is active).
 pub const PF_SPEC_ALL_NON_NULL: u32 = 1 << 0;
 /// Every bound sampler has zero `MipLODBias` bits.
 pub const PF_SPEC_ZERO_BIAS: u32 = 1 << 1;
@@ -197,10 +197,47 @@ pub const PF_SPEC_NO_MIP_PROJECT: u32 = 1 << 4;
 pub const PF_SPEC_NO_INACTIVE: u32 = 1 << 5;
 /// Every bound sampler has zero extended/border software-filter limit bits.
 pub const PF_SPEC_ORDINARY_SAMPLER: u32 = 1 << 6;
-/// Every singleton CBV is non-null and at least as large as its declared bytes.
+/// Every singleton CBV is non-null, 16-byte aligned, and at least as large as
+/// its declared bytes.
 pub const PF_SPEC_CBV_IN_BOUNDS: u32 = 1 << 7;
-/// Every bound singleton buffer SRV descriptor is non-null (bounds checks stay).
+/// Every non-excluded bound singleton buffer SRV descriptor is non-null
+/// (bounds checks stay).
 pub const PF_SPEC_SRV_NON_NULL: u32 = 1 << 8;
+/// Every bound singleton `StructuredBuffer` view has `size % stride == 0` and
+/// `offset % pf_spec_structured_align(stride) == 0` (no partial tail records;
+/// aligned wide loads).
+pub const PF_SPEC_WHOLE_RECORDS: u32 = 1 << 9;
+/// Every bound singleton buffer UAV descriptor is non-null (bounds checks stay).
+pub const PF_SPEC_UAV_NON_NULL: u32 = 1 << 10;
+/// Per-group inactive-SRV exclusion flags (groups 0..4). Bit `11 + g` proves
+/// `pf_args[g].report == nullptr` while still unwrapping `pf_args->original`.
+pub const PF_SPEC_NO_INACTIVE_0: u32 = 1 << 11;
+pub const PF_SPEC_NO_INACTIVE_1: u32 = 1 << 12;
+pub const PF_SPEC_NO_INACTIVE_2: u32 = 1 << 13;
+pub const PF_SPEC_NO_INACTIVE_3: u32 = 1 << 14;
+
+/// Return the per-group inactive-SRV exclusion bit for `group` (`0..4`).
+pub const fn pf_spec_no_inactive_bit(group: u32) -> Option<u32> {
+    match group {
+        0 => Some(PF_SPEC_NO_INACTIVE_0),
+        1 => Some(PF_SPEC_NO_INACTIVE_1),
+        2 => Some(PF_SPEC_NO_INACTIVE_2),
+        3 => Some(PF_SPEC_NO_INACTIVE_3),
+        _ => None,
+    }
+}
+
+/// Required byte alignment for `PF_SPEC_WHOLE_RECORDS` on a structured buffer
+/// with element `stride` (16 for 16-byte multiples, 8 for 8-byte, else 4).
+pub const fn pf_spec_structured_align(stride: u32) -> u32 {
+    if stride % 16 == 0 {
+        16
+    } else if stride % 8 == 0 {
+        8
+    } else {
+        4
+    }
+}
 
 /// True when `r` either uses no function constants or declares solely the known
 /// native `pf_spec_flags` `uint` constant.
@@ -680,6 +717,9 @@ fn plan_emission(
             }
             if passes.shared_vectors {
                 plan.memory.plan_vectors(ir, optimizations);
+            }
+            if passes.private_loop_bounds {
+                plan.memory.plan_private_tables(ir, optimizations);
             }
         } else {
             if ordinary_draw {

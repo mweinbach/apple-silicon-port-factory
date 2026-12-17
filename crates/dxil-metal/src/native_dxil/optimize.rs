@@ -668,15 +668,18 @@ impl Passes {
             dead_values: true,
             narrow_reads: true,
             terminal_texture_writes: true,
+            terminal_tiles: true,
             direct_phi_edges: true,
             group_guards: true,
             branch_regions: true,
             nested_branches: true,
             direct_loop_exits: true,
             carried_exits: true,
+            rotated_exits: true,
             record_reads: true,
             structured_words: true,
             shared_vectors: true,
+            private_loop_bounds: true,
             compat: true,
             rtz_half_pack,
             function_constants: true,
@@ -1269,7 +1272,7 @@ pub(super) fn run_with(
         select_lanes(ir, plan, true, &mut changes)?;
     }
     if passes.terminal_texture_writes && super::wave::is_compute(ir) {
-        terminal_texture_writes(ir, plan, &mut changes, passes.terminal_tiles)?;
+        terminal_texture_writes(ir, plan, &mut changes, passes.terminal_tiles, passes.compat)?;
     }
     if passes.direct_mesh_export && plan.indexed_draw().is_none() {
         if let Some(counts) = super::mesh::direct::eligible(ir) {
@@ -1746,6 +1749,7 @@ fn terminal_texture_writes(
     plan: &mut Plan,
     changes: &mut Vec<Optimization>,
     tiles: bool,
+    compat: bool,
 ) -> Result<()> {
     if !plan
         .access
@@ -1755,6 +1759,80 @@ fn terminal_texture_writes(
         return Ok(());
     }
     let pred = cfg::predecessors(&ir.blocks)?;
+
+    // A scalarized instruction may share a source location. Only annotate
+    // locations that identify a single texture store in the verified body.
+    let mut stores = BTreeMap::new();
+    for i in ir.blocks.iter().flat_map(|b| &b.code) {
+        if matches!(i.op, Op::Dx { opcode: 67, .. }) {
+            *stores.entry(i.loc).or_insert(0usize) += 1;
+        }
+    }
+
+    if compat {
+        // Under compat mode, only a subsequent UAV texture read/atomic or a
+        // synchronization/call barrier can observe a non-coherent texture store.
+        let observes = |i: &Inst| -> bool {
+            match i.op {
+                Op::Dx {
+                    opcode: 60..=66 | 68 | 73 | 74 | 78 | 79 | 223 | 224,
+                    ..
+                } => i
+                    .args
+                    .first()
+                    .and_then(|h| plan.handles.get(h))
+                    .is_some_and(|&k| {
+                        let r = &plan.access[k];
+                        r.class == crate::DescriptorRangeType::Uav
+                            && r.kind.texture_component().is_some()
+                    }),
+                Op::Dx {
+                    opcode: 80 | 157 | 159 | 244..=246,
+                    ..
+                } => true,
+                _ => false,
+            }
+        };
+        let mut work: Vec<_> = (0..ir.blocks.len())
+            .filter(|&b| ir.blocks[b].code.iter().any(observes))
+            .collect();
+        let mut later = vec![false; ir.blocks.len()];
+        while let Some(b) = work.pop() {
+            for &p in &pred[b] {
+                if !std::mem::replace(&mut later[p], true) {
+                    work.push(p);
+                }
+            }
+        }
+        for (b, block) in ir.blocks.iter().enumerate() {
+            let mut seen_obs = later[b];
+            for i in block.code.iter().rev() {
+                if observes(i) {
+                    seen_obs = true;
+                    continue;
+                }
+                if seen_obs || !matches!(i.op, Op::Dx { opcode: 67, .. }) || stores[&i.loc] != 1 {
+                    continue;
+                }
+                let r = &plan.access[plan.handles[&i.args[0]]];
+                if !r.atomic
+                    && !r.globally_coherent
+                    && !r.raster_ordered
+                    && r.kind.texture_component().is_some()
+                    && r.needs_texture_read_write(&plan.access)
+                    && plan.terminal_texture_writes.insert(i.loc)
+                {
+                    changes.push(Optimization::inst(
+                        "terminal_texture_writes",
+                        i,
+                        "no subsequent UAV texture read or barrier on any path, omit the per-thread texture fence",
+                    ));
+                }
+            }
+        }
+        return Ok(());
+    }
+
     let last: Vec<_> = ir
         .blocks
         .iter()
@@ -1767,15 +1845,6 @@ fn terminal_texture_writes(
             if !std::mem::replace(&mut later[p], true) {
                 work.push(p);
             }
-        }
-    }
-
-    // A scalarized instruction may share a source location. Only annotate
-    // locations that identify a single texture store in the verified body.
-    let mut stores = BTreeMap::new();
-    for i in ir.blocks.iter().flat_map(|b| &b.code) {
-        if matches!(i.op, Op::Dx { opcode: 67, .. }) {
-            *stores.entry(i.loc).or_insert(0usize) += 1;
         }
     }
     for (b, site) in last.into_iter().enumerate() {

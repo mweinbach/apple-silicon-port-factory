@@ -193,13 +193,19 @@ fn entry(
             metadata,
             ..
         } => {
+            let min_lod = if native_slot.is_some_and(|s| s.class == Class::Srv) {
+                f32::from_bits(*metadata as u32)
+            } else {
+                0.0
+            };
             let id = get(*resource)
-                .texture_view_id_swizzled(
+                .texture_view_id_swizzled_min_lod(
                     MTLPixelFormat(v.format),
                     MTLTextureType(v.ty),
                     v.mips,
                     v.slices,
                     v.swizzle,
+                    min_lod,
                 )
                 .ok_or_else(|| format!("cannot recreate texture view {v:?}"))?;
             DescriptorTableEntry { gpu_va: 0, texture_view_id: id, metadata: *metadata }
@@ -635,6 +641,18 @@ fn native_kernel(s: &Snapshot, shader: &CompiledShader) -> Result<Kernel, String
     Kernel::from_shader(shader, (0, 0))
 }
 
+pub(crate) fn hw_min_lod_covers_with(supported: bool, mips: (u32, u32), min_lod: f32) -> bool {
+    supported && mips.1 > 0 && min_lod.is_finite()
+}
+
+fn hw_min_lod_covers(mips: (u32, u32), min_lod: f32) -> bool {
+    hw_min_lod_covers_with(
+        device().is_some_and(|d| d.supports_texture_view_min_lod()),
+        mips,
+        min_lod,
+    )
+}
+
 /// Derive the conservative `pf_spec_flags` specialization bitmask for a fixed
 /// snapshot and native DXIL shader. Returns `None` when the shader does not
 /// declare `pf_spec_flags`, and clears any bit that cannot be proven from the
@@ -646,6 +664,11 @@ pub(super) fn snapshot_spec_flags(
     shader: &CompiledShader,
 ) -> Option<u32> {
     use dxil_metal::native_dxil as nd;
+    const ALL_NO_INACTIVE: u32 = nd::PF_SPEC_NO_INACTIVE
+        | nd::PF_SPEC_NO_INACTIVE_0
+        | nd::PF_SPEC_NO_INACTIVE_1
+        | nd::PF_SPEC_NO_INACTIVE_2
+        | nd::PF_SPEC_NO_INACTIVE_3;
     let uses_fc = shader
         .reflection
         .function_constants
@@ -665,10 +688,12 @@ pub(super) fn snapshot_spec_flags(
         | nd::PF_SPEC_ZERO_MIN_LOD
         | nd::PF_SPEC_NO_PACKED_FILTER
         | nd::PF_SPEC_NO_MIP_PROJECT
-        | nd::PF_SPEC_NO_INACTIVE
+        | ALL_NO_INACTIVE
         | nd::PF_SPEC_ORDINARY_SAMPLER
         | nd::PF_SPEC_CBV_IN_BOUNDS
-        | nd::PF_SPEC_SRV_NON_NULL;
+        | nd::PF_SPEC_SRV_NON_NULL
+        | nd::PF_SPEC_WHOLE_RECORDS
+        | nd::PF_SPEC_UAV_NON_NULL;
     let mut uav_resources = HashSet::new();
     let mut uav_placements = Vec::new();
     for (&slot, b) in slots.iter().zip(&s.bindings) {
@@ -701,14 +726,33 @@ pub(super) fn snapshot_spec_flags(
         false
     };
     let mut cbv_required: HashMap<(u32, u32), u32> = HashMap::new();
+    let mut srv_inactive_group: HashMap<(u32, u32), u32> = HashMap::new();
+    let mut structured_strides: HashMap<(Class, u32, u32), Vec<u32>> = HashMap::new();
     let mut has_inactive = false;
     let mut mip_guarded = HashSet::new();
     for a in access {
-        if a.inactive.is_some() {
+        if let Some(g) = a.inactive {
             has_inactive = true;
+            if a.class == Class::Srv && a.count == Some(1) {
+                srv_inactive_group.insert((a.space, a.register), g.group);
+            }
         }
         if a.mip_guard.is_some() {
             mip_guarded.insert((a.space, a.register));
+        }
+        if a.count == Some(1)
+            && matches!(a.binding, nd::Binding::Table { .. } | nd::Binding::Root { .. })
+        {
+            if let nd::ResourceKind::Structured { stride } = a.kind {
+                if stride == 0 {
+                    flags &= !nd::PF_SPEC_WHOLE_RECORDS;
+                } else {
+                    structured_strides
+                        .entry((a.class, a.space, a.register))
+                        .or_default()
+                        .push(stride);
+                }
+            }
         }
         if a.class == Class::Cbv
             && a.count == Some(1)
@@ -724,9 +768,33 @@ pub(super) fn snapshot_spec_flags(
             }
         }
     }
-    if has_inactive && s.validated_exclusion().unwrap_or(true) {
-        flags &= !(nd::PF_SPEC_NO_INACTIVE | nd::PF_SPEC_ALL_NON_NULL | nd::PF_SPEC_SRV_NON_NULL);
+    let mut excluded_groups = 0u32;
+    if has_inactive {
+        match s.validate_metadata() {
+            Ok((pending, _)) => {
+                excluded_groups = pending.as_ref().map_or(0, inactive::Pending::excluded_groups);
+                if excluded_groups != 0 {
+                    flags &= !nd::PF_SPEC_NO_INACTIVE;
+                    for g in 0..4 {
+                        if excluded_groups & (1u32 << g) != 0 {
+                            if let Some(bit) = nd::pf_spec_no_inactive_bit(g) {
+                                flags &= !bit;
+                            }
+                        }
+                    }
+                }
+            }
+            Err(_) => {
+                flags &= !(ALL_NO_INACTIVE | nd::PF_SPEC_ALL_NON_NULL | nd::PF_SPEC_SRV_NON_NULL);
+            }
+        }
     }
+    let is_excluded_srv = |slot: Slot| -> bool {
+        slot.class == Class::Srv
+            && srv_inactive_group
+                .get(&(slot.space, slot.register))
+                .is_some_and(|&g| g < 32 && excluded_groups & (1u32 << g) != 0)
+    };
     let check_sampler = |d: &views::SamplerDesc, flags: &mut u32| {
         if d.mip_lod_bias.to_bits() != 0 {
             *flags &= !nd::PF_SPEC_ZERO_BIAS;
@@ -745,6 +813,7 @@ pub(super) fn snapshot_spec_flags(
     };
     let mut cbv_seen = HashSet::new();
     let mut mip_seen = HashSet::new();
+    let mut structured_seen = HashSet::new();
     for (&slot, b) in slots.iter().zip(&s.bindings) {
         match (slot.source, b) {
             (Source::StaticSampler(i), Binding::Embedded) => {
@@ -757,20 +826,41 @@ pub(super) fn snapshot_spec_flags(
             (Source::Root(_), Binding::Root { resource, offset }) => {
                 let width = s.resources.get(*resource as usize).map_or(0, |r| r.desc.Width);
                 if width == 0 {
-                    flags &= !(nd::PF_SPEC_SRV_NON_NULL | nd::PF_SPEC_CBV_IN_BOUNDS);
+                    match slot.class {
+                        Class::Cbv => flags &= !nd::PF_SPEC_CBV_IN_BOUNDS,
+                        Class::Srv => flags &= !(nd::PF_SPEC_SRV_NON_NULL | nd::PF_SPEC_WHOLE_RECORDS),
+                        Class::Uav => flags &= !(nd::PF_SPEC_UAV_NON_NULL | nd::PF_SPEC_WHOLE_RECORDS),
+                        Class::Sampler => {}
+                    }
                 }
                 if slot.class == Class::Cbv {
                     cbv_seen.insert((slot.space, slot.register));
+                    if *offset % 16 != 0 {
+                        flags &= !nd::PF_SPEC_CBV_IN_BOUNDS;
+                    }
                     if let Some(&req) = cbv_required.get(&(slot.space, slot.register)) {
                         if width.saturating_sub(*offset) < u64::from(req) {
                             flags &= !nd::PF_SPEC_CBV_IN_BOUNDS;
                         }
                     }
                 }
+                if let Some(strides) = structured_strides.get(&(slot.class, slot.space, slot.register)) {
+                    structured_seen.insert((slot.class, slot.space, slot.register));
+                    for &stride in strides {
+                        let align = u64::from(nd::pf_spec_structured_align(stride));
+                        if *offset % align != 0 {
+                            flags &= !nd::PF_SPEC_WHOLE_RECORDS;
+                        }
+                    }
+                }
             }
             (Source::Table { .. }, Binding::Table { descriptor, .. }) => match descriptor {
                 Descriptor::Texture { resource, view, metadata, .. } => {
-                    if (*metadata as u32) != 0 {
+                    let min_bits = *metadata as u32;
+                    if min_bits != 0
+                        && !(slot.class == Class::Srv
+                            && hw_min_lod_covers(view.mips, f32::from_bits(min_bits)))
+                    {
                         flags &= !nd::PF_SPEC_ZERO_MIN_LOD;
                     }
                     if (*metadata >> 32) != 0
@@ -791,17 +881,33 @@ pub(super) fn snapshot_spec_flags(
                             }
                         }
                         if has_inactive && overlaps_uav(*resource) {
-                            flags &= !(nd::PF_SPEC_NO_INACTIVE | nd::PF_SPEC_ALL_NON_NULL);
+                            if let Some(&g) = srv_inactive_group.get(&(slot.space, slot.register)) {
+                                flags &= !nd::PF_SPEC_NO_INACTIVE;
+                                if let Some(bit) = nd::pf_spec_no_inactive_bit(g) {
+                                    flags &= !bit;
+                                }
+                            } else {
+                                flags &= !(ALL_NO_INACTIVE | nd::PF_SPEC_ALL_NON_NULL);
+                            }
                         }
                     }
                 }
                 Descriptor::Buffer { resource, offset, metadata, .. } => {
+                    let excluded = is_excluded_srv(slot);
                     let width = s.resources.get(*resource as usize).map_or(0, |r| r.desc.Width);
-                    if width == 0 {
-                        flags &= !(nd::PF_SPEC_SRV_NON_NULL | nd::PF_SPEC_CBV_IN_BOUNDS);
+                    if width == 0 && !excluded {
+                        match slot.class {
+                            Class::Cbv => flags &= !nd::PF_SPEC_CBV_IN_BOUNDS,
+                            Class::Srv => flags &= !(nd::PF_SPEC_SRV_NON_NULL | nd::PF_SPEC_WHOLE_RECORDS),
+                            Class::Uav => flags &= !(nd::PF_SPEC_UAV_NON_NULL | nd::PF_SPEC_WHOLE_RECORDS),
+                            Class::Sampler => {}
+                        }
                     }
                     if slot.class == Class::Cbv {
                         cbv_seen.insert((slot.space, slot.register));
+                        if *offset % 16 != 0 {
+                            flags &= !nd::PF_SPEC_CBV_IN_BOUNDS;
+                        }
                         if let Some(&req) = cbv_required.get(&(slot.space, slot.register)) {
                             let view_bytes = u64::from(*metadata as u32);
                             if view_bytes < u64::from(req)
@@ -811,19 +917,55 @@ pub(super) fn snapshot_spec_flags(
                             }
                         }
                     } else if slot.class == Class::Srv && has_inactive && overlaps_uav(*resource) {
-                        flags &= !(nd::PF_SPEC_NO_INACTIVE | nd::PF_SPEC_SRV_NON_NULL);
+                        if let Some(&g) = srv_inactive_group.get(&(slot.space, slot.register)) {
+                            flags &= !nd::PF_SPEC_NO_INACTIVE;
+                            if let Some(bit) = nd::pf_spec_no_inactive_bit(g) {
+                                flags &= !bit;
+                            }
+                        } else {
+                            flags &= !(ALL_NO_INACTIVE | nd::PF_SPEC_SRV_NON_NULL);
+                        }
+                    }
+                    if let Some(strides) = structured_strides.get(&(slot.class, slot.space, slot.register)) {
+                        structured_seen.insert((slot.class, slot.space, slot.register));
+                        if !excluded {
+                            let view_bytes = u64::from(*metadata as u32);
+                            for &stride in strides {
+                                let align = u64::from(nd::pf_spec_structured_align(stride));
+                                if *offset % align != 0 || view_bytes % u64::from(stride) != 0 {
+                                    flags &= !nd::PF_SPEC_WHOLE_RECORDS;
+                                }
+                            }
+                        }
                     }
                 }
                 Descriptor::Sampler(words) => check_sampler(&sampler_desc(*words), &mut flags),
                 _ => match slot.class {
                     Class::Cbv => flags &= !nd::PF_SPEC_CBV_IN_BOUNDS,
                     Class::Srv => {
-                        flags &= !(nd::PF_SPEC_ALL_NON_NULL
-                            | nd::PF_SPEC_SRV_NON_NULL
-                            | nd::PF_SPEC_NO_INACTIVE
-                            | nd::PF_SPEC_NO_MIP_PROJECT);
+                        if is_excluded_srv(slot) {
+                            // Excluded SRVs are redirected to zeroed PFInactive::unused
+                            // when pf_exclude{g} is active, and guarded by !pf_exclude{g}.
+                            if let Some(&g) = srv_inactive_group.get(&(slot.space, slot.register)) {
+                                flags &= !nd::PF_SPEC_NO_INACTIVE;
+                                if let Some(bit) = nd::pf_spec_no_inactive_bit(g) {
+                                    flags &= !bit;
+                                }
+                            }
+                            structured_seen.insert((slot.class, slot.space, slot.register));
+                        } else {
+                            flags &= !(nd::PF_SPEC_ALL_NON_NULL
+                                | nd::PF_SPEC_SRV_NON_NULL
+                                | nd::PF_SPEC_WHOLE_RECORDS
+                                | ALL_NO_INACTIVE
+                                | nd::PF_SPEC_NO_MIP_PROJECT);
+                        }
                     }
-                    Class::Uav => flags &= !nd::PF_SPEC_ALL_NON_NULL,
+                    Class::Uav => {
+                        flags &= !(nd::PF_SPEC_ALL_NON_NULL
+                            | nd::PF_SPEC_UAV_NON_NULL
+                            | nd::PF_SPEC_WHOLE_RECORDS);
+                    }
                     Class::Sampler => flags &= !(nd::PF_SPEC_ZERO_BIAS | nd::PF_SPEC_ORDINARY_SAMPLER),
                 },
             },
@@ -836,6 +978,9 @@ pub(super) fn snapshot_spec_flags(
     }
     if mip_guarded.iter().any(|k| !mip_seen.contains(k)) {
         flags &= !(nd::PF_SPEC_NO_MIP_PROJECT | nd::PF_SPEC_ALL_NON_NULL);
+    }
+    if structured_strides.keys().any(|k| !structured_seen.contains(k)) {
+        flags &= !nd::PF_SPEC_WHOLE_RECORDS;
     }
     Some(flags)
 }

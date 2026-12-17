@@ -15,6 +15,36 @@ pub(in crate::native_dxil) struct StructuredWords {
     direct_index: bool,
 }
 
+/// Return the MSL predicate proving `p` is non-null for `r`, using the
+/// matching `pf_spec_flags` specialization bit (and `!pf_exclude{g}` for
+/// inactive-guarded SRVs) when `r` is a singleton table/root binding.
+pub(in crate::native_dxil) fn non_null_expr(plan: &Plan, r: &ResourceAccess) -> String {
+    if plan.function_constants
+        && r.count == Some(1)
+        && r.index_value.is_none()
+        && !r.guarded_index()
+        && !r.guarded_heap()
+        && matches!(r.binding, Binding::Table { .. } | Binding::Root { .. })
+    {
+        let bit = match r.class {
+            DescriptorRangeType::Srv => Some(crate::native_dxil::PF_SPEC_SRV_NON_NULL),
+            DescriptorRangeType::Cbv => Some(crate::native_dxil::PF_SPEC_CBV_IN_BOUNDS),
+            DescriptorRangeType::Uav => Some(crate::native_dxil::PF_SPEC_UAV_NON_NULL),
+            DescriptorRangeType::Sampler => None,
+        };
+        if let Some(bit) = bit {
+            let fc = crate::native_dxil::PF_SPEC_FLAGS_FC_NAME;
+            if r.class == DescriptorRangeType::Srv {
+                if let Some(g) = r.inactive {
+                    return format!("(({fc} & {bit}u) != 0u && !pf_exclude{}) || p != nullptr", g.group);
+                }
+            }
+            return format!("({fc} & {bit}u) != 0u || p != nullptr");
+        }
+    }
+    "p != nullptr".to_owned()
+}
+
 fn eligible(plan: &Plan, r: &ResourceAccess) -> bool {
     r.class == DescriptorRangeType::Srv
         && matches!(r.binding, Binding::Table { offset, .. } if offset % 4 == 0)
@@ -27,7 +57,7 @@ fn eligible(plan: &Plan, r: &ResourceAccess) -> bool {
         && !r.globally_coherent
         && !r.raster_ordered
         && !r.guarded_index()
-        && r.inactive.is_none()
+        && (r.inactive.is_none() || plan.compat)
         && !memory::atomic::may_alias(&plan.access, r)
 }
 
@@ -102,13 +132,13 @@ impl StructuredWords {
     /// Begin a fast path for a group of fields from the same record.
     /// The furthest requested word is inside the proven stride. Only
     /// form the record pointer after validating the entire requested span.
-    pub(super) fn begin_record(self, s: &mut String, index: &str, end: u32) {
+    pub(super) fn begin_record(self, s: &mut String, index: &str, end: u32, non_null: &str) {
         debug_assert!((1..=self.stride).contains(&end));
         writeln!(
             s,
             "    uint pf_record = min({index}, {}u) * {}u;
     uint pf_words = uint(size) >> 2;
-    if ((p != nullptr) & (pf_record + {end}u <= pf_words)) {{
+    if (({non_null}) & (pf_record + {end}u <= pf_words)) {{
       constant uint* pf_start = p + pf_record;",
             self.cap(),
             self.stride,
@@ -168,6 +198,7 @@ impl StructuredWords {
         fallback: &mut String,
         index: &str,
         end: u32,
+        non_null: &str,
     ) -> super::Result<()> {
         if self.stride <= 1 || !self.stride.is_power_of_two() || !(1..=self.stride).contains(&end) {
             return Err(super::invalid("invalid structured SRV index limit"));
@@ -181,7 +212,7 @@ impl StructuredWords {
         writeln!(
             s,
             "    uint pf_words = uint(size) >> 2;
-    if ((p != nullptr) & ({index} < {limit})) {{
+    if (({non_null}) & ({index} < {limit})) {{
       constant uint* pf_start = p + ({index} << {shift});"
         )
         .unwrap();
@@ -223,11 +254,11 @@ impl StructuredWords {
         Ok(())
     }
 
-    pub(super) fn load(self, lane: u32) -> String {
+    pub(super) fn load(self, lane: u32, non_null: &str) -> String {
         // Count full words only. Form the actual pointer only in the
         // successful arm of the conditional, just like pf_load.
         let word = format!("(pf_base + {lane}u)");
-        format!("(((p != nullptr) & ({word} < (uint(size) >> 2))) ? p[{word}] : 0u)")
+        format!("((({non_null}) & ({word} < (uint(size) >> 2))) ? p[{word}] : 0u)")
     }
 }
 
@@ -302,7 +333,9 @@ mod tests {
             let proof = StructuredWords::layout(4 * stride, 0, 1).unwrap();
             for end in 1..=stride {
                 let (mut fast, mut slow) = (String::new(), String::new());
-                proof.begin_indexed(&mut fast, &mut slow, "i", end).unwrap();
+                proof
+                    .begin_indexed(&mut fast, &mut slow, "i", end, "p != nullptr")
+                    .unwrap();
                 let condition = if end == stride {
                     format!("i < (uint(size) >> {})", k + 2)
                 } else {
@@ -324,7 +357,7 @@ mod tests {
         for (stride, end) in [(1, 1), (3, 2), (4, 0), (4, 5)] {
             let proof = StructuredWords::layout(4 * stride, 0, 1).unwrap();
             assert!(proof
-                .begin_indexed(&mut String::new(), &mut String::new(), "i", end)
+                .begin_indexed(&mut String::new(), &mut String::new(), "i", end, "p != nullptr")
                 .is_err());
         }
     }

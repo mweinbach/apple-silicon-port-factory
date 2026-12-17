@@ -926,6 +926,119 @@ fn read_only_constant(plan: &Plan, r: &ResourceAccess) -> bool {
         && !super::memory::atomic::may_alias(&plan.access, r)
 }
 
+pub(super) fn field_align(stride: u32, field_bytes: u32) -> u32 {
+    let sa = super::pf_spec_structured_align(stride);
+    let fa = if field_bytes % 16 == 0 {
+        16
+    } else if field_bytes % 8 == 0 {
+        8
+    } else {
+        4
+    };
+    sa.min(fa)
+}
+
+/// Emit a vectorized 32-bit-lane load from `base_ptr` when `mask` and byte
+/// alignment `align` allow a `uint4` or `uint2` transfer.
+pub(super) fn emit_vec_load(
+    s: &mut String,
+    indent: &str,
+    id: Id,
+    component: &str,
+    space: &str,
+    base_ptr: &str,
+    mask: u32,
+    align: u32,
+) -> bool {
+    // Assign lane-by-lane from a typed vector temporary so both `float4` and
+    // scalarized `float[4]` SSA declarations accept the vectorized load.
+    if mask == 0b1111 && align >= 16 {
+        writeln!(
+            s,
+            "{indent}{component}4 pf_v = as_type<{component}4>(*reinterpret_cast<{space} uint4*>({base_ptr}));\n\
+             {indent}v{id}[0] = pf_v[0]; v{id}[1] = pf_v[1]; v{id}[2] = pf_v[2]; v{id}[3] = pf_v[3];"
+        )
+        .unwrap();
+        return true;
+    }
+    if align >= 8 && matches!(mask, 0b0011 | 0b0111 | 0b1100) {
+        if mask & 0b0011 == 0b0011 {
+            writeln!(
+                s,
+                "{indent}{component}2 pf_v = as_type<{component}2>(*reinterpret_cast<{space} uint2*>({base_ptr}));\n\
+                 {indent}v{id}[0] = pf_v[0]; v{id}[1] = pf_v[1];"
+            )
+            .unwrap();
+            if mask == 0b0111 {
+                writeln!(
+                    s,
+                    "{indent}v{id}[2] = as_type<{component}>(({base_ptr})[2]);"
+                )
+                .unwrap();
+            }
+        } else {
+            writeln!(
+                s,
+                "{indent}{component}2 pf_v = as_type<{component}2>(*reinterpret_cast<{space} uint2*>(({base_ptr}) + 2));\n\
+                 {indent}v{id}[2] = pf_v[0]; v{id}[3] = pf_v[1];"
+            )
+            .unwrap();
+        }
+        return true;
+    }
+    false
+}
+
+fn emit_vec_store(
+    s: &mut String,
+    indent: &str,
+    base_ptr: &str,
+    vals: &[Option<String>; 4],
+    mask: u32,
+    align: u32,
+) -> bool {
+    if mask == 0b1111 && align >= 16 {
+        let [Some(x), Some(y), Some(z), Some(w)] = vals else {
+            return false;
+        };
+        writeln!(
+            s,
+            "{indent}*reinterpret_cast<device uint4*>({base_ptr}) = uint4(as_type<uint>({x}), as_type<uint>({y}), as_type<uint>({z}), as_type<uint>({w}));"
+        )
+        .unwrap();
+        return true;
+    }
+    if align >= 8 && matches!(mask, 0b0011 | 0b0111 | 0b1100) {
+        if mask & 0b0011 == 0b0011 {
+            let (Some(x), Some(y)) = (&vals[0], &vals[1]) else {
+                return false;
+            };
+            writeln!(
+                s,
+                "{indent}*reinterpret_cast<device uint2*>({base_ptr}) = uint2(as_type<uint>({x}), as_type<uint>({y}));"
+            )
+            .unwrap();
+            if mask == 0b0111 {
+                let Some(z) = &vals[2] else {
+                    return false;
+                };
+                writeln!(s, "{indent}({base_ptr})[2] = as_type<uint>({z});").unwrap();
+            }
+        } else {
+            let (Some(z), Some(w)) = (&vals[2], &vals[3]) else {
+                return false;
+            };
+            writeln!(
+                s,
+                "{indent}*reinterpret_cast<device uint2*>(({base_ptr}) + 2) = uint2(as_type<uint>({z}), as_type<uint>({w}));"
+            )
+            .unwrap();
+        }
+        return true;
+    }
+    false
+}
+
 pub(super) fn bound_buffer(s: &mut String, plan: &Plan, r: &ResourceAccess) -> Result<()> {
     let words = if plan.indexed_draw().is_some() {
         "pf_draw_words"
@@ -1185,7 +1298,7 @@ fn instruction_inner(
     }
     let expr = match i.op {
         Op::Vector(_) => return Err(super::invalid("unexpanded vector instruction")),
-        Op::Memory(ref op) => return super::memory::emit(s, ir, &plan.memory, i, op),
+        Op::Memory(ref op) => return super::memory::emit(s, ir, &plan.memory, i, op, plan.compat),
         Op::Phi(_) => return Ok(()),
         // Common subexpression elimination can give icmp the same verified
         // SSA value twice. Only equality and inclusive bounds then hold.
@@ -1564,48 +1677,95 @@ fn instruction_inner(
                 } else {
                     (None, None)
                 };
-                let non_null_bit = if plan.function_constants && plain_pf && singleton {
-                    match (r.class, r.binding) {
-                        (Class::Srv, Binding::Table { .. } | Binding::Root { .. }) => {
-                            Some(super::PF_SPEC_SRV_NON_NULL)
-                        }
-                        (Class::Cbv, Binding::Table { .. } | Binding::Root { .. }) => {
-                            Some(super::PF_SPEC_CBV_IN_BOUNDS)
-                        }
+                let non_null = if plain_pf {
+                    structured_words::non_null_expr(plan, r)
+                } else {
+                    "p != nullptr".to_owned()
+                };
+                let non_null_spec = non_null != "p != nullptr";
+                let ptr_space = if !r.guarded_raw
+                    && !plan.ordered.typed(r)
+                    && read_only_constant(plan, r)
+                {
+                    "constant"
+                } else {
+                    "device"
+                };
+                let safe_stride = !matches!(r.kind, Kind::Structured { stride } if stride > 65536);
+                let vec_gate = if plan.compat && plan.function_constants && safe_stride {
+                    match r.kind {
+                        Kind::ConstantBuffer { .. } => Some((super::PF_SPEC_CBV_IN_BOUNDS, 16u32)),
+                        Kind::Structured { stride } => i
+                            .args
+                            .get(2)
+                            .and_then(|&arg| ir.uint(arg).ok())
+                            .map(|f| (super::PF_SPEC_WHOLE_RECORDS, field_align(stride, f))),
                         _ => None,
                     }
+                    .filter(|&(_, align)| align >= 8)
                 } else {
                     None
                 };
-                let safe_stride = !matches!(r.kind, Kind::Structured { stride } if stride > 65536);
                 let coalesce_multi = plan.compat
                     && plain_pf
                     && safe_stride
                     && mask.count_ones() >= 2
                     && inline_cbv.is_none()
                     && spec_cbv.is_none()
-                    && plan.inactive_tests.is_empty();
+                    && (plan.inactive_tests.is_empty() || r.class != Class::Cbv);
                 if coalesce_multi {
                     let last_end = u64::from(last_lane.unwrap() + 1) * 4;
-                    let non_null = match non_null_bit {
-                        Some(bit) => format!(
-                            "(({} & {bit}u) != 0u || p != nullptr)",
-                            super::PF_SPEC_FLAGS_FC_NAME
-                        ),
-                        None => "p != nullptr".to_owned(),
+                    let cond = if non_null_spec {
+                        format!("({non_null})")
+                    } else {
+                        non_null.clone()
                     };
                     writeln!(
                         s,
-                        "    if ({non_null} && base + {last_end}ul <= size) {{"
+                        "    if ({cond} && base + {last_end}ul <= size) {{"
                     )
                     .unwrap();
-                    for j in 0..4u32 {
-                        if mask & (1 << j) != 0 {
+                    let mut vectorized = false;
+                    if let Some((gate_bit, align)) = vec_gate {
+                        let mut vec_buf = String::new();
+                        if emit_vec_load(
+                            &mut vec_buf,
+                            "        ",
+                            id,
+                            component,
+                            ptr_space,
+                            "p + (base >> 2)",
+                            mask,
+                            align,
+                        ) {
                             writeln!(
                                 s,
-                                "      v{id}[{j}] = as_type<{component}>(p[(base >> 2) + {j}ul]);"
+                                "      if (({} & {gate_bit}u) != 0u) {{\n{vec_buf}      }} else {{",
+                                super::PF_SPEC_FLAGS_FC_NAME,
                             )
                             .unwrap();
+                            for j in 0..4u32 {
+                                if mask & (1 << j) != 0 {
+                                    writeln!(
+                                        s,
+                                        "        v{id}[{j}] = as_type<{component}>(p[(base >> 2) + {j}ul]);"
+                                    )
+                                    .unwrap();
+                                }
+                            }
+                            s.push_str("      }\n");
+                            vectorized = true;
+                        }
+                    }
+                    if !vectorized {
+                        for j in 0..4u32 {
+                            if mask & (1 << j) != 0 {
+                                writeln!(
+                                    s,
+                                    "      v{id}[{j}] = as_type<{component}>(p[(base >> 2) + {j}ul]);"
+                                )
+                                .unwrap();
+                            }
                         }
                     }
                     s.push_str("    } else {\n");
@@ -1620,7 +1780,43 @@ fn instruction_inner(
                         }
                     }
                     s.push_str("    }\n");
+                } else if let Some(start) = spec_cbv.filter(|_| {
+                    plan.compat
+                        && plan.inactive_tests.is_empty()
+                        && matches!(mask, 0b1111 | 0b0011 | 0b0111 | 0b1100)
+                }) {
+                    let mut vec_buf = String::new();
+                    let ok = emit_vec_load(
+                        &mut vec_buf,
+                        "      ",
+                        id,
+                        component,
+                        ptr_space,
+                        &format!("p + {start}ul"),
+                        mask,
+                        16,
+                    );
+                    debug_assert!(ok);
+                    writeln!(
+                        s,
+                        "    if (({} & {}u) != 0u) {{\n{vec_buf}    }} else {{",
+                        super::PF_SPEC_FLAGS_FC_NAME,
+                        super::PF_SPEC_CBV_IN_BOUNDS,
+                    )
+                    .unwrap();
+                    for j in 0..4u32 {
+                        if mask & (1 << j) != 0 {
+                            writeln!(
+                                s,
+                                "      v{id}[{j}] = as_type<{component}>(pf_load(p, size, base + {}ul));",
+                                j * 4
+                            )
+                            .unwrap();
+                        }
+                    }
+                    s.push_str("    }\n");
                 } else {
+                    let words_nn = words.map(|_| structured_words::non_null_expr(plan, r));
                     for j in 0..4u32 {
                         if mask & (1 << j) != 0 {
                             let load = if let Some(start) = row {
@@ -1630,7 +1826,7 @@ fn instruction_inner(
                             } else if let Some(bounds) = bounds {
                                 bounds.load(j)?
                             } else if let Some(words) = words {
-                                words.load(j)
+                                words.load(j, words_nn.as_deref().unwrap())
                             } else if let Some(start) = inline_cbv {
                                 format!("p[{}ul]", start + j)
                             } else if let Some(start) = spec_cbv {
@@ -1641,12 +1837,10 @@ fn instruction_inner(
                                     start + j,
                                     j * 4
                                 )
-                            } else if let Some(bit) = non_null_bit.filter(|_| safe_stride) {
+                            } else if non_null_spec && safe_stride {
                                 format!(
-                                    "(({} & {bit}u) != 0u ? (base + {}ul <= size ? p[(base >> 2) + {j}ul] : 0u) : pf_load(p, size, base + {}ul))",
-                                    super::PF_SPEC_FLAGS_FC_NAME,
-                                    j * 4 + 4,
-                                    j * 4
+                                    "(({non_null}) && base + {}ul <= size ? p[(base >> 2) + {j}ul] : 0u)",
+                                    j * 4 + 4
                                 )
                             } else {
                                 format!("{prefix}_load(p, size, base + {}ul)", j * 4)
@@ -1658,15 +1852,122 @@ fn instruction_inner(
                 }
             } else {
                 let mask = ir.uint(a[7])?;
-                for j in 0..4 {
-                    if mask & (1 << j) != 0 {
-                        writeln!(
-                            s,
-                            "    {prefix}_store(p, size, base + {}ul, as_type<uint>({}));",
-                            j * 4,
-                            v(3 + j)?
-                        )
-                        .unwrap();
+                let safe_stride = !matches!(r.kind, Kind::Structured { stride } if stride > 65536);
+                let non_null = structured_words::non_null_expr(plan, r);
+                let non_null_spec = non_null != "p != nullptr";
+                let last_lane = (0..4usize).rev().find(|&j| mask & (1 << j) != 0);
+                if plan.compat
+                    && prefix == "pf"
+                    && !r.raster_ordered
+                    && safe_stride
+                    && mask.count_ones() >= 2
+                {
+                    let mut vals: [Option<String>; 4] = [None, None, None, None];
+                    for (j, slot) in vals.iter_mut().enumerate() {
+                        if mask & (1 << j) != 0 {
+                            *slot = Some(v(3 + j)?);
+                        }
+                    }
+                    let last_end = (last_lane.unwrap() as u64 + 1) * 4;
+                    let cond = if non_null_spec {
+                        format!("({non_null})")
+                    } else {
+                        non_null
+                    };
+                    let vec_align = if plan.function_constants {
+                        match r.kind {
+                            Kind::Structured { stride } => a
+                                .get(2)
+                                .and_then(|&arg| ir.uint(arg).ok())
+                                .map(|f| field_align(stride, f)),
+                            _ => None,
+                        }
+                        .filter(|&align| align >= 8)
+                    } else {
+                        None
+                    };
+                    writeln!(s, "    if ({cond} && base + {last_end}ul <= size) {{").unwrap();
+                    let mut vectorized = false;
+                    if let Some(align) = vec_align {
+                        let mut vec_buf = String::new();
+                        if emit_vec_store(
+                            &mut vec_buf,
+                            "        ",
+                            "p + (base >> 2)",
+                            &vals,
+                            mask,
+                            align,
+                        ) {
+                            writeln!(
+                                s,
+                                "      if (({} & {}u) != 0u) {{\n{vec_buf}      }} else {{",
+                                super::PF_SPEC_FLAGS_FC_NAME,
+                                super::PF_SPEC_WHOLE_RECORDS,
+                            )
+                            .unwrap();
+                            for (j, val) in vals.iter().enumerate() {
+                                if let Some(val) = val {
+                                    writeln!(
+                                        s,
+                                        "        p[(base >> 2) + {j}ul] = as_type<uint>({val});"
+                                    )
+                                    .unwrap();
+                                }
+                            }
+                            s.push_str("      }\n");
+                            vectorized = true;
+                        }
+                    }
+                    if !vectorized {
+                        for (j, val) in vals.iter().enumerate() {
+                            if let Some(val) = val {
+                                writeln!(
+                                    s,
+                                    "      p[(base >> 2) + {j}ul] = as_type<uint>({val});"
+                                )
+                                .unwrap();
+                            }
+                        }
+                    }
+                    s.push_str("    } else {\n");
+                    for (j, val) in vals.iter().enumerate() {
+                        if let Some(val) = val {
+                            writeln!(
+                                s,
+                                "      pf_store(p, size, base + {}ul, as_type<uint>({val}));",
+                                j * 4
+                            )
+                            .unwrap();
+                        }
+                    }
+                    s.push_str("    }\n");
+                } else if prefix == "pf"
+                    && !r.raster_ordered
+                    && non_null_spec
+                    && safe_stride
+                {
+                    for j in 0..4 {
+                        if mask & (1 << j) != 0 {
+                            writeln!(
+                                s,
+                                "    if (({non_null}) && base + {}ul <= size) p[(base >> 2) + {j}ul] = as_type<uint>({});",
+                                j * 4 + 4,
+                                v(3 + j)?
+                            )
+                            .unwrap();
+                        }
+                    }
+                } else {
+                    for j in 0..4 {
+                        if mask & (1 << j) != 0 {
+                            writeln!(
+                                s,
+                                "    {prefix}_store(p, size, base + {}ul, as_type<uint>({}));",
+                                j * 4,
+                                v(3 + j)?
+                            )
+                            .unwrap();
+                        }
                     }
                 }
             }

@@ -450,7 +450,14 @@ pub(super) fn declarations_in(s: &mut String, ir: &Shader, l: &Layout, const_sco
     }
 }
 
-pub(super) fn emit(s: &mut String, ir: &Shader, l: &Layout, i: &Inst, op: &Access) -> Result<()> {
+pub(super) fn emit(
+    s: &mut String,
+    ir: &Shader,
+    l: &Layout,
+    i: &Inst,
+    op: &Access,
+    compat: bool,
+) -> Result<()> {
     if let Some(plan) = &l.channels {
         if matches!(op, Access::Store) && plan.omit.contains(&i.args[0]) {
             return Ok(());
@@ -494,20 +501,48 @@ pub(super) fn emit(s: &mut String, ir: &Shader, l: &Layout, i: &Inst, op: &Acces
             let valid = format!("{index} < {words}u");
             let cell = format!("pf_mem{base}[{index}]");
             let atomic = l.atomics.contains(&base);
+            let shared = ir.globals.get(&base).is_some_and(|g| g.initial.is_none());
+            let const_word = if compat {
+                match ir.value(i.args[0])?.data {
+                    Data::Address { base: origin, bytes }
+                        if origin == base && (bytes >> 2) < words =>
+                    {
+                        Some(bytes >> 2)
+                    }
+                    _ if i.args[0] == base && words > 0 => Some(0),
+                    _ => None,
+                }
+            } else {
+                None
+            };
             match op {
                 Access::Load => {
                     let ty = msl_type(ir.ty(i.result.unwrap())?)?;
-                    let load = if atomic {
-                        format!("atomic_load_explicit(&{cell}, memory_order_relaxed)")
+                    if let (Some(w), false) = (const_word, atomic) {
+                        format!("as_type<{ty}>(pf_mem{base}[{w}u])")
+                    } else if compat && !atomic && !shared && words > 0 {
+                        // Clamp the index into the non-empty immutable/private
+                        // array and select zero when out of bounds to stay
+                        // branchless without introducing a shared-memory race.
+                        format!(
+                            "as_type<{ty}>(select(0u, pf_mem{base}[min({index}, {}u)], {valid}))",
+                            words - 1
+                        )
                     } else {
-                        cell
-                    };
-                    format!("as_type<{ty}>({valid} ? {load} : 0u)")
+                        let load = if atomic {
+                            format!("atomic_load_explicit(&{cell}, memory_order_relaxed)")
+                        } else {
+                            cell
+                        };
+                        format!("as_type<{ty}>({valid} ? {load} : 0u)")
+                    }
                 }
                 Access::Store => {
                     let bits = format!("as_type<uint>({})", v(1)?);
                     if atomic {
                         writeln!(s, "  if ({valid}) atomic_store_explicit(&{cell}, {bits}, memory_order_relaxed);").unwrap();
+                    } else if let Some(w) = const_word {
+                        writeln!(s, "  pf_mem{base}[{w}u] = {bits};").unwrap();
                     } else {
                         writeln!(s, "  if ({valid}) {cell} = {bits};").unwrap();
                     }
@@ -515,7 +550,7 @@ pub(super) fn emit(s: &mut String, ir: &Shader, l: &Layout, i: &Inst, op: &Acces
                 }
                 Access::Atomic(a) => {
                     let dest = l.atomic_destination(i)?;
-                    return a.emit(s, ir, i, dest, &cell, &valid);
+                    return a.emit(s, ir, i, dest, &cell, &valid, compat);
                 }
                 _ => unreachable!(),
             }

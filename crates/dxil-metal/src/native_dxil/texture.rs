@@ -626,13 +626,24 @@ fn emit_slot(
             && !r.guarded_index()
             && !r.guarded_heap();
         if spec_non_null {
-            writeln!(
-                s,
-                "    if (({} & {}u) != 0u || !is_null_texture(t.tex)) {{",
-                super::PF_SPEC_FLAGS_FC_NAME,
-                super::PF_SPEC_ALL_NON_NULL
-            )
-            .unwrap();
+            if let Some(g) = r.inactive {
+                writeln!(
+                    s,
+                    "    if ((({} & {}u) != 0u && !pf_exclude{}) || !is_null_texture(t.tex)) {{",
+                    super::PF_SPEC_FLAGS_FC_NAME,
+                    super::PF_SPEC_ALL_NON_NULL,
+                    g.group,
+                )
+                .unwrap();
+            } else {
+                writeln!(
+                    s,
+                    "    if (({} & {}u) != 0u || !is_null_texture(t.tex)) {{",
+                    super::PF_SPEC_FLAGS_FC_NAME,
+                    super::PF_SPEC_ALL_NON_NULL
+                )
+                .unwrap();
+            }
         } else {
             writeln!(s, "    if (!is_null_texture(t.tex)) {{").unwrap();
         }

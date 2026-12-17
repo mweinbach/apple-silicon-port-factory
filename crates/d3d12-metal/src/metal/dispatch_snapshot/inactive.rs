@@ -34,6 +34,14 @@ impl Pending {
     pub fn verify(&self, s: &Snapshot) -> Result<(), String> {
         self.predicates.iter().try_for_each(|p| p.verify(s))
     }
+
+    /// Bitmask of inactive-SRV exclusion groups (`1 << group`, `group < 32`).
+    pub(super) fn excluded_groups(&self) -> u32 {
+        self.predicates
+            .iter()
+            .filter(|p| p.guard.group < 32)
+            .fold(0u32, |mask, p| mask | (1u32 << p.guard.group))
+    }
 }
 
 impl PredicateWord {
