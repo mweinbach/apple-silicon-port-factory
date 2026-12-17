@@ -761,10 +761,16 @@ impl CommandList {
         }
         // Different ExecuteCommandLists calls are alias boundaries even
         // when their logical command buffers share one physical commit.
-        // The final volatile descriptors are not known at Close.
-        if self.native_checks.as_ref().is_some_and(|plan| {
-            matches!(plan.steps.last(), Some(super::native::Step::Group(_) | super::native::Step::Access(_)))
-        }) {
+        // The final volatile descriptors are not known at Close, so keep
+        // the trailing producer barrier whenever placed heap aliasing exists.
+        if super::resource::any_placed_alias()
+            && self.native_checks.as_ref().is_some_and(|plan| {
+                matches!(
+                    plan.steps.last(),
+                    Some(super::native::Step::Group(_) | super::native::Step::Access(_))
+                )
+            })
+        {
             self.order_placements();
         }
         self.end_encoder();

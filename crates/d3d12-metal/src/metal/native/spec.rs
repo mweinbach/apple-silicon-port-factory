@@ -342,7 +342,15 @@ fn choose_coalesced_tg_with(
     let mode_cap = mode.max_threads(orig_total) as usize;
     let total_groups = groups.into_iter().try_fold(1u64, |a, g| a.checked_mul(u64::from(g)))?;
     let limit = u32::try_from(max_tg.min(mode_cap).min(1024)).ok()?;
-    if orig_total == 0 || orig_total >= limit || total_groups < min_phys_groups.saturating_mul(2) {
+    let total_threads = total_groups.checked_mul(u64::from(orig_total))?;
+    // Skip tiny dispatches with fewer than `256 * min_phys_groups` threads
+    // (32,768 = 1,024 SIMD32 groups at the default floor) so widening does not
+    // under-fill wide GPUs.
+    if orig_total == 0
+        || orig_total >= limit
+        || total_groups < min_phys_groups.saturating_mul(2)
+        || total_threads < min_phys_groups.saturating_mul(256)
+    {
         return None;
     }
     let grid = [
@@ -356,13 +364,19 @@ fn choose_coalesced_tg_with(
             let mut ptg = orig_tg;
             let mut factor = 1u32;
             let prefer_1d = orig_tg[1] == 1 && orig_tg[2] == 1;
+            let keep_2d_slice = orig_tg[2] == 1;
             while orig_total.saturating_mul(factor).saturating_mul(2) <= limit
                 && total_groups / u64::from(factor * 2) >= min_phys_groups
             {
                 let mut best: Option<usize> = None;
+                let has_xy_room = (ptg[0] * 2 <= 1024 && ptg[0] < grid[0])
+                    || (ptg[1] * 2 <= 1024 && ptg[1] < grid[1]);
                 for d in 0..3 {
                     let dim_max = if d == 2 { 64 } else { 1024 };
                     if ptg[d] * 2 > dim_max || ptg[d] >= grid[d] {
+                        continue;
+                    }
+                    if d == 2 && keep_2d_slice && has_xy_room {
                         continue;
                     }
                     best = match best {
@@ -370,7 +384,9 @@ fn choose_coalesced_tg_with(
                         Some(b) => {
                             if prefer_1d && b == 0 {
                                 Some(0)
-                            } else if ptg[d] < ptg[b] {
+                            } else if ptg[d] < ptg[b]
+                                || (ptg[d] == ptg[b] && d == 1 && b == 0 && !prefer_1d)
+                            {
                                 Some(d)
                             } else {
                                 Some(b)
@@ -481,8 +497,15 @@ mod tests {
         // Any respects its compiler cap and stays 2D-balanced.
         let any_256 = choose_coalesced_tg_with(nd::TgCoalesce::Any(256), [8, 8, 1], [100, 100, 1], 1024, 128).unwrap();
         assert_eq!(any_256, CoalescedDispatch { grid: [800, 800, 1], phys_tg: [16, 16, 1], exact_groups: false });
-        // Any skips tiny dispatches below 2 * min_phys_groups.
+        // Any skips tiny dispatches below 2 * min_phys_groups or 256 * min_phys_groups threads.
         assert_eq!(choose_coalesced_tg_with(nd::TgCoalesce::Any(1024), [8, 8, 1], [16, 15, 1], 1024, 128), None);
+        assert_eq!(choose_coalesced_tg_with(nd::TgCoalesce::Any(1024), [8, 8, 1], [30, 17, 1], 1024, 128), None);
+        // Any keeps 2D slices flat when x/y can grow and breaks x/y ties toward y.
+        let any_slice = choose_coalesced_tg_with(nd::TgCoalesce::Any(128), [8, 8, 1], [4, 4, 32], 1024, 128).unwrap();
+        assert_eq!(any_slice, CoalescedDispatch { grid: [32, 32, 32], phys_tg: [8, 16, 1], exact_groups: false });
+        // Any still widens z when x/y are already full.
+        let any_z = choose_coalesced_tg_with(nd::TgCoalesce::Any(128), [8, 8, 1], [1, 1, 512], 1024, 128).unwrap();
+        assert_eq!(any_z, CoalescedDispatch { grid: [8, 8, 512], phys_tg: [8, 8, 2], exact_groups: false });
         // SimdPacked widens only the outermost non-1 dimension up to k.
         let simd = choose_coalesced_tg_with(nd::TgCoalesce::SimdPacked(4), [8, 4, 1], [120, 120, 1], 1024, 128).unwrap();
         assert_eq!(simd, CoalescedDispatch { grid: [960, 480, 1], phys_tg: [8, 16, 1], exact_groups: false });

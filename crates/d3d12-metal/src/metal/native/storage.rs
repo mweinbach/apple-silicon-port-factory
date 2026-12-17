@@ -5,10 +5,31 @@
 //! not own the lifetime of the CPU-visible reports.
 use super::guarded::Shared;
 use objc2_metal::MTLBuffer;
-use std::{ptr::NonNull, sync::Arc};
+use std::{
+    ptr::NonNull,
+    sync::{Arc, Mutex},
+};
 
 const PAGE: usize = 64 * 1024;
 const ALIGN: usize = 256;
+const MAX_POOLED_PAGES: usize = 32;
+
+// Reuse already-resident 64 KiB shared pages after the last `Arc<Page>` (and
+// its queue completion hold) drops, avoiding per-dispatch `MTLBuffer` creation
+// and `MTLResidencySet` churn. `Weak<Page>` still expires on `Page::drop`.
+struct Pooled(Shared);
+// SAFETY: A page enters the pool only from `Page::drop` after every `Region`
+// and queue completion hold has dropped; no GPU or CPU reference remains.
+unsafe impl Send for Pooled {}
+
+static PAGE_POOL: Mutex<Vec<Pooled>> = Mutex::new(Vec::new());
+
+fn acquire_page() -> Result<(Shared, bool), String> {
+    if let Some(Pooled(buf)) = PAGE_POOL.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+        return Ok((buf, true));
+    }
+    Ok((Shared::new(PAGE)?, false))
+}
 
 #[derive(Default)]
 pub(super) struct Pages {
@@ -18,9 +39,23 @@ pub(super) struct Pages {
 // Cache both immutable bases once per Metal allocation. The Shared owner
 // keeps the mapping and residency valid until the last range or pin drops.
 pub(super) struct Page {
-    owner: Shared,
+    owner: Option<Shared>,
     gpu: u64,
     cpu: NonNull<u8>,
+    reused: bool,
+}
+
+impl Drop for Page {
+    fn drop(&mut self) {
+        if let Some(owner) = self.owner.take() {
+            if owner.0.length() == PAGE {
+                let mut pool = PAGE_POOL.lock().unwrap_or_else(|e| e.into_inner());
+                if pool.len() < MAX_POOLED_PAGES {
+                    pool.push(Pooled(owner));
+                }
+            }
+        }
+    }
 }
 
 // SAFETY: The mapping never moves. The recording owns disjoint ranges,
@@ -53,6 +88,12 @@ impl Pages {
             start: tail.start,
             len: bytes,
         };
+        if tail.buffer.reused {
+            // Preserve Metal's zero-initialized buffer contract for callers
+            // that leave sparse gaps (e.g., excluded slots, view_lod, draw).
+            // SAFETY: `tail.len >= bytes` and this slice is exclusively owned.
+            unsafe { std::ptr::write_bytes(tail.buffer.cpu.as_ptr().add(tail.start), 0, bytes) };
+        }
         let used = bytes.next_multiple_of(ALIGN);
         tail.start += used;
         tail.len -= used;
@@ -62,12 +103,14 @@ impl Pages {
 
 impl Region {
     fn new(bytes: usize) -> Result<Self, String> {
-        let owner = Shared::new(bytes)?;
+        let (owner, reused) =
+            if bytes == PAGE { acquire_page()? } else { (Shared::new(bytes)?, false) };
         Ok(Self {
             buffer: Arc::new(Page {
                 gpu: owner.0.gpuAddress(),
                 cpu: owner.0.contents().cast(),
-                owner,
+                owner: Some(owner),
+                reused,
             }),
             start: 0,
             len: bytes,
@@ -84,7 +127,7 @@ impl Region {
         if offset.checked_add(bytes).is_none_or(|end| end > self.len) {
             return Err("private arguments outside reserved range".into());
         }
-        Ok((&self.buffer.owner, self.start + offset))
+        Ok((self.buffer.owner.as_ref().unwrap(), self.start + offset))
     }
 
     pub(super) fn ptr(&self, offset: usize, bytes: usize) -> Result<*mut u8, String> {
@@ -125,8 +168,13 @@ fn private_ranges_are_disjoint_bounded_and_pinned() {
     a.pin(&mut pins);
     b.pin(&mut pins);
     assert_eq!(pins.len(), 1);
+    unsafe { std::ptr::write_bytes(a.ptr(0, 1).unwrap(), 0xa5, 1) };
     drop((a, b, pages));
     assert!(weak.upgrade().is_some());
     drop(pins);
     assert!(weak.upgrade().is_none());
+    let mut reused = Pages::default();
+    let fresh = reused.reserve(16).unwrap();
+    let bytes = unsafe { std::slice::from_raw_parts(fresh.ptr(0, 16).unwrap(), 16) };
+    assert!(bytes.iter().all(|&b| b == 0));
 }
