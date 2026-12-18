@@ -213,7 +213,7 @@ const CODE_LIMIT: usize = CODE_SIZE - JIT_LSE2_SLAB;
 
 /// Lock-free, async-signal-safe registry of `MAP_JIT` code regions and their paired LSE2
 /// exact-TSO unaligned-access patch slabs (used by both `JitCache` and `aot`).
-pub(super) const MAX_LSE2_REGIONS: usize = 128;
+pub(super) const MAX_LSE2_REGIONS: usize = 256;
 
 struct Lse2Region {
     /// Lock-free seqlock state (mod 4):
@@ -2455,6 +2455,7 @@ pub(super) fn new_tr<'a>(
         } else {
             None
         },
+        block_lse2_unaligned: lse2_trap_enabled() && crate::emu::aot::block_has_lse2_unaligned(ops),
         ras_miss: st.ras_miss,
         wr: p.wr,
         has_wr: p.has_wr,

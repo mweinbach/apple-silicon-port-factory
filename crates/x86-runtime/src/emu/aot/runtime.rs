@@ -2927,6 +2927,7 @@ pub fn module_mapped(name: &str, base: usize, size: usize) {
     let norm = name.to_ascii_lowercase();
     unsafe { super::volatile::register_mapped_module(&norm, base, size) };
     let fingerprint = unsafe { super::callbacks::image_fingerprint(base, size) };
+    super::lse2::register_mapped_module(&norm, base, size, fingerprint);
     let exec = unsafe { super::format::exec_sections(base, size) };
     if let Ok(mut v) = MAPPED.lock() {
         if let Some(existing) = v
@@ -2956,6 +2957,7 @@ pub fn module_mapped(name: &str, base: usize, size: usize) {
 /// missing / outgrown caches are rebuilt in the background) for every image mapped since
 /// the last call.
 pub fn activate() {
+    super::lse2::init_runtime_recording();
     crate::pc_sample::set_detail_resolver(resolve_host_pc_detail);
     crate::pc_sample::start(resolve_host_pc, resolve_guest_va);
     crate::diag::install_boundary_hook();
@@ -3130,7 +3132,7 @@ pub(crate) fn resolve_guest_va(va: usize) -> Option<(String, usize)> {
 /// Diagnostics ([`crate::pc_sample`]): the module, image base and guest block IP whose live
 /// AOT translation contains host address `pc` (`ip` 0: the region's shared stubs or padding).
 /// Never blocks (sampled PCs may belong to a thread that holds [`DIR`]).
-fn resolve_host_pc(pc: usize) -> Option<(String, usize, u64)> {
+pub(super) fn resolve_host_pc(pc: usize) -> Option<(String, usize, u64)> {
     resolve_host_pc_detail(pc).map(|(m, b, ip, _)| (m, b, ip))
 }
 

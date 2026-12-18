@@ -17,6 +17,7 @@ mod cfg_discover;
 mod format;
 mod jumptable;
 mod layout;
+mod lse2;
 pub(crate) mod pc_map;
 mod runtime;
 mod volatile;
@@ -41,13 +42,20 @@ pub(super) use cfg_discover::discover_blocks_for_verify;
 pub use format::aot_cached_preferred_base;
 pub(super) use format::region_text;
 #[cfg_attr(not(test), allow(unused_imports))]
-pub(super) use format::{codegen_hash, decode, AotKey};
+pub(super) use format::{codegen_hash, decode, AotKey, AOT_STATIC_LSE2_SLAB};
 #[cfg(test)]
 pub(super) use format::encode_for_test;
 pub use runtime::{activate, live_module_identities, module_mapped, resolve_live_pc_site};
 pub(crate) use runtime::resolve_guest_va;
 pub(super) use runtime::{
     active, counts, epoch, find, note_code_region, probe_table, revalidate, was_killed_at, StaticRouteChecks,
+};
+pub use lse2::{flush_runtime_lse2, record_unaligned_pc as record_lse2_unaligned_pc};
+pub(super) use lse2::block_has_unaligned as block_has_lse2_unaligned;
+#[cfg(test)]
+pub(super) use lse2::{
+    test_register_unaligned_rvas as test_register_lse2_unaligned,
+    test_unregister_unaligned_rvas as test_unregister_lse2_unaligned,
 };
 pub(super) use volatile::{lookup_module_for_ip, ModuleVolatileMeta};
 #[cfg(test)]

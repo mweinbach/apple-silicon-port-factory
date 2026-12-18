@@ -537,12 +537,16 @@ pub(super) unsafe fn module_key(base: usize, size: usize) -> AotKey {
 
 /// [`module_key`] with the image hash already computed (`h`, e.g. at activation).
 pub(super) unsafe fn module_key_hashed(base: usize, size: usize, h: Option<[u64; 2]>) -> AotKey {
+    let mut knobs = jit::aot_knob_bits();
+    if let Some(d) = super::lse2::digest_for_base(base as u64) {
+        knobs ^= (d & ((1u64 << 25) - 1)) << 39;
+    }
     AotKey {
         image_hash: h.unwrap_or_else(|| image_hash(base, size)),
         image_base: base as u64,
         image_size: size as u64,
         codegen_hash: codegen_hash(),
-        knobs: jit::aot_knob_bits(),
+        knobs,
     }
 }
 
@@ -687,6 +691,10 @@ pub(super) const AOT_BANK_SPAN: usize = 112 << 20;
 pub(super) const MAX_CODE: usize = 2048 << 20;
 /// Per-bank LSE2 exact-TSO unaligned-trap patch slab in dynamic `MAP_JIT` regions.
 pub(super) const AOT_LSE2_SLAB: usize = 256 << 10;
+/// Inline NOP patch slab reserved right after `AOT_STUBS_BYTES` in secondary banks
+/// (`banks[1..]`) of static-GOT LSE2-trap AOT images so macOS `MAP_JIT` cloning keeps
+/// all banks contiguous (preserving cross-bank `B`/`BL` links) within ±128 MiB reach.
+pub(in crate::emu) const AOT_STATIC_LSE2_SLAB: usize = 512 << 10;
 /// Per-bank far-branch island slab (16 bytes per deduplicated far target: `ldr x16, .+8;
 /// br x16; .quad target`) appended after each bank's LSE2 slab so cross-bank and
 /// cross-module `b`/`bl` links beyond ±128 MiB direct reach stay chained without falling
@@ -743,8 +751,10 @@ impl Image {
     }
 
     /// Open a new 16-byte-aligned stub bank at the current end of `self.code`, reserving
-    /// `AOT_STUBS_BYTES` placeholder NOP words for the bank's shared stubs.
-    pub(super) fn start_new_bank(&mut self) -> usize {
+    /// `AOT_STUBS_BYTES` placeholder NOP words for the bank's shared stubs plus `slab_bytes`
+    /// of optional inline NOP slack for macOS static-AOT LSE2 patch islands.
+    pub(super) fn start_new_bank(&mut self, slab_bytes: usize) -> usize {
+        debug_assert!(slab_bytes % 16 == 0);
         while self.code.len() % 4 != 0 {
             self.code.push(0xD503_201F);
         }
@@ -754,7 +764,8 @@ impl Image {
             self.stub_banks.push(0);
         }
         self.stub_banks.push(bank_off as u32);
-        self.code.resize(self.code.len() + AOT_STUBS_BYTES / 4, 0xD503_201F);
+        self.code
+            .resize(self.code.len() + (AOT_STUBS_BYTES + slab_bytes) / 4, 0xD503_201F);
         bank_off
     }
 

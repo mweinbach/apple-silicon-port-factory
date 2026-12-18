@@ -39,8 +39,9 @@ use std::path::{Path, PathBuf};
 use super::aot;
 use super::exec_mem::{
     StaticAotEntry, StaticAotGotEntry, StaticAotModuleDesc, STATIC_AOT_DESC_MAGIC,
-    STATIC_AOT_DESC_VERSION, STATIC_AOT_FLAG_HOST_CALLABLE, STATIC_AOT_MOD_HAS_AOT_PROBE,
-    STATIC_AOT_MOD_HAS_RAS, STATIC_AOT_MOD_HAS_ROUTE_CHECKS, STATIC_AOT_MOD_HAS_XMM_PIN,
+    STATIC_AOT_DESC_VERSION, STATIC_AOT_FLAG_HOST_CALLABLE, STATIC_AOT_LSE2_TAIL_MAGIC,
+    STATIC_AOT_MOD_HAS_AOT_PROBE, STATIC_AOT_MOD_HAS_LSE2_RELOCS, STATIC_AOT_MOD_HAS_RAS,
+    STATIC_AOT_MOD_HAS_ROUTE_CHECKS, STATIC_AOT_MOD_HAS_XMM_PIN,
 };
 use super::jit::{self, AOT_STUBS_BYTES, RELOC_GOT_FLAG, RELOC_QPC_STATE, RELOC_XINPUT_STATE};
 
@@ -473,10 +474,10 @@ pub fn emit_macho_object_from_aot_bytes(
     let name_off_in_sec3 = sec3_const.len() as u64;
     sec3_const.extend_from_slice(module_name.as_bytes());
     sec3_const.push(0);
+    let aligned_after_name = align_up(sec3_const.len(), 8);
     let has_got = !got_entries.is_empty();
     let got_entries_off_in_sec3 = if has_got {
-        let aligned = align_up(sec3_const.len(), 8);
-        sec3_const.resize(aligned, 0);
+        sec3_const.resize(aligned_after_name, 0);
         let off = sec3_const.len() as u64;
         for g in &got_entries {
             sec3_const.push(g.kind);
@@ -489,8 +490,46 @@ pub fn emit_macho_object_from_aot_bytes(
     } else {
         0
     };
+    let lse2_clone = platform == MachoPlatform::MacOs && ((key.knobs >> 33) & 1) != 0;
+    let lse2_tail_off: u32 = if lse2_clone {
+        if !has_got {
+            sec3_const.resize(aligned_after_name, 0);
+        }
+        let inline_slab = if banks.len() > 1 {
+            let slab = super::aot::AOT_STATIC_LSE2_SLAB;
+            let all_nop = banks[1..].iter().all(|&bo| {
+                let s = (bo as usize + AOT_STUBS_BYTES) / 4;
+                let e = s.saturating_add(slab / 4);
+                e <= code_buf_words.len()
+                    && code_buf_words[s..e].iter().all(|&w| w == ARM64_NOP)
+            });
+            if all_nop { slab as u32 } else { 0 }
+        } else {
+            0
+        };
+        let mut adrp_offs: Vec<u32> =
+            Vec::with_capacity(host_xfer_veneers.len() + got_reloc_sites.len());
+        adrp_offs.extend_from_slice(&host_xfer_veneers);
+        adrp_offs.extend(got_reloc_sites.iter().map(|&(off, _)| off));
+        adrp_offs.sort_unstable();
+        adrp_offs.dedup();
+        let off = u32::try_from(sec3_const.len()).map_err(|_| "LSE2 reloc tail offset overflow")?;
+        push_u32(&mut sec3_const, banks.len() as u32);
+        push_u32(&mut sec3_const, adrp_offs.len() as u32);
+        push_u32(&mut sec3_const, inline_slab);
+        push_u32(&mut sec3_const, STATIC_AOT_LSE2_TAIL_MAGIC);
+        for &bo in banks {
+            push_u32(&mut sec3_const, bo);
+        }
+        for site in adrp_offs {
+            push_u32(&mut sec3_const, site);
+        }
+        off
+    } else {
+        0
+    };
 
-    // 6. Build Section 4: `(__DATA, __const)` = 96-byte StaticAotModuleDesc.
+    // 6. Build Section 4: `(__DATA, __const)` = 120-byte StaticAotModuleDesc.
     let enter_off = img.stubs[0].saturating_mul(4);
     let lookup_rip_off = img.stubs[2].saturating_mul(4);
     let mut mod_flags = STATIC_AOT_MOD_HAS_ROUTE_CHECKS;
@@ -502,6 +541,9 @@ pub fn emit_macho_object_from_aot_bytes(
     }
     if ((key.knobs >> 27) & 1) != 0 {
         mod_flags |= STATIC_AOT_MOD_HAS_AOT_PROBE;
+    }
+    if lse2_clone {
+        mod_flags |= STATIC_AOT_MOD_HAS_LSE2_RELOCS;
     }
 
     let mut sec4_desc = Vec::with_capacity(120);
@@ -524,7 +566,7 @@ pub fn emit_macho_object_from_aot_bytes(
     push_u64(&mut sec4_desc, 0); // 96: got_slots (ARM64_RELOC_UNSIGNED -> got base sym if has_got)
     push_u64(&mut sec4_desc, 0); // 104: got_entries (ARM64_RELOC_UNSIGNED -> got entries sym if has_got)
     push_u32(&mut sec4_desc, got_entries.len() as u32); // 112: got_count
-    push_u32(&mut sec4_desc, 0); // 116: _got_pad
+    push_u32(&mut sec4_desc, lse2_tail_off); // 116: _got_pad (LSE2 reloc tail offset in sec3 when HAS_LSE2_RELOCS)
     debug_assert_eq!(sec4_desc.len(), 120);
 
     // 7. Build Section 5: `(__DATA, __mod_init_func)` = 8-byte slot relocated to init thunk.

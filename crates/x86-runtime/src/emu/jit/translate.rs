@@ -400,6 +400,9 @@ pub(super) struct Tr<'a> {
     /// (`PORT_JIT_VOLATILE_META=1`), enabling safe TSO elision for non-volatile accesses
     /// inside compiler-certified covered ranges.
     pub(super) vol_meta: Option<std::sync::Arc<crate::emu::aot::ModuleVolatileMeta>>,
+    /// True when this block contains an IP recorded as crossing a 16-byte granule under `FEAT_LSE2`,
+    /// forcing inline alignment checks even when `PORT_JIT_LSE2_TRAP=1`.
+    pub(super) block_lse2_unaligned: bool,
     /// `JitCache::ras_miss`: non-zero = shadow return-address stack on (`AW2_JIT_RAS`).
     pub(super) ras_miss: usize,
     /// Guest GPRs each op may write (`gpr_writes`; all zero unless `has_wr` is set).
@@ -3129,7 +3132,7 @@ impl Tr<'_> {
             let d = op.disp;
             let mut chk = self.chk_of_op(op);
             let tso = self.scalar_tso(k, chk, ld);
-            let lse2 = lse2_trap_enabled();
+            let lse2 = self.lse2_enabled();
             let bytes = (bits / 8) as u64;
             let use_plain_ui = !tso && d >= 0 && ((d as u64) & (bytes - 1)) == 0 && ((d as u64) / bytes) < 4096;
             let use_plain_ur = !tso && !use_plain_ui && (-256..=255).contains(&d);
@@ -3237,7 +3240,7 @@ impl Tr<'_> {
                 self.a.ldst_reg(ld, bits, reg, g(op.base), g(op.index), scale != 0);
                 return;
             }
-            let lse2 = lse2_trap_enabled();
+            let lse2 = self.lse2_enabled();
             if !tso || (host().has(HostFeatures::LRCPC2) && (lse2 || bits == 8)) {
                 let cached_lo = match self.xa_key {
                     Some((kb, ki, ks, prev_hi)) if kb == op.base && ki == op.index && ks == scale => {
@@ -3275,6 +3278,11 @@ impl Tr<'_> {
         }
         let a = self.addr_into(op, XA);
         self.mem_access(k, ld, reg, a, bits, self.chk_of_op(op));
+    }
+
+    #[inline(always)]
+    pub(super) fn lse2_enabled(&self) -> bool {
+        lse2_trap_enabled() && !self.block_lse2_unaligned
     }
 
     pub(super) fn mem_access(&mut self, k: usize, ld: bool, reg: u32, a: u32, bits: u32, chk: Chk) {
@@ -3316,7 +3324,7 @@ impl Tr<'_> {
                 _ => {}
             }
         }
-        let lse2 = lse2_trap_enabled();
+        let lse2 = self.lse2_enabled();
         let mut fix = None;
         let mut exit = None;
         let mut slow_lo = 0;

@@ -63,7 +63,11 @@ pub fn exec_mode() -> ExecMode {
     })
 }
 
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+const PROT_RW: i32 = 1 | 2;
 const PROT_RWX: i32 = 1 | 2 | 4;
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+const MAP_PRIVATE_ANON: i32 = 0x0002 | 0x1000;
 const MAP_PRIVATE_ANON_JIT: i32 = 0x0002 | 0x1000 | 0x0800;
 
 extern "C" {
@@ -75,6 +79,7 @@ extern "C" {
 #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
 extern "C" {
     fn pthread_jit_write_protect_np(enabled: i32);
+    fn madvise(addr: *mut u8, len: usize, advice: i32) -> i32;
 }
 
 /// Probe once whether this process can allocate writable+executable `MAP_JIT` pages.
@@ -220,6 +225,11 @@ pub const STATIC_AOT_MOD_HAS_AOT_PROBE: u32 = 1 << 2;
 /// Entries imply their own route expectations. Additional (VA, host)
 /// checks follow the entries in the same immutable section.
 pub const STATIC_AOT_MOD_HAS_ROUTE_CHECKS: u32 = 1 << 3;
+/// Immutable constant section appends bank and `ADRP` relocation tables so
+/// macOS can clone `FEAT_LSE2`-trap static code into self-patching `MAP_JIT`.
+pub const STATIC_AOT_MOD_HAS_LSE2_RELOCS: u32 = 1 << 4;
+/// Sanity marker (`"LSE2"`) stored in the 4-word LSE2 relocation tail header.
+pub const STATIC_AOT_LSE2_TAIL_MAGIC: u32 = 0x4C53_4532;
 
 /// One block entry inside a statically linked, signed ARM64 AOT module.
 #[repr(C)]
@@ -337,6 +347,37 @@ struct RegisteredStaticModule {
     got_slots: usize,
     #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
     got_entries: &'static [StaticAotGotEntry],
+    #[cfg_attr(not(all(target_arch = "aarch64", target_os = "macos")), allow(dead_code))]
+    lse2_slab_bytes: u32,
+    #[cfg_attr(not(all(target_arch = "aarch64", target_os = "macos")), allow(dead_code))]
+    lse2_banks: &'static [u32],
+    #[cfg_attr(not(all(target_arch = "aarch64", target_os = "macos")), allow(dead_code))]
+    lse2_adrps: &'static [u32],
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[derive(Debug)]
+struct StaticJitClone {
+    region: usize,
+    len: usize,
+    got_region: usize,
+    got_len: usize,
+    lse2_slots: Vec<usize>,
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+impl Drop for StaticJitClone {
+    fn drop(&mut self) {
+        for &slot in &self.lse2_slots {
+            super::jit::unregister_lse2_region(slot);
+        }
+        unsafe {
+            free_jit(self.region as *mut u8, self.len);
+            if self.got_region != 0 && self.got_len != 0 {
+                let _ = munmap(self.got_region as *mut u8, self.got_len);
+            }
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -345,6 +386,8 @@ struct BoundStaticModule {
     guest_base: u64,
     guest_end: u64,
     code_base: usize,
+    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+    code_len: u32,
     enter_addr: usize,
     lookup_rip_addr: usize,
     has_ras: bool,
@@ -355,6 +398,8 @@ struct BoundStaticModule {
     got_slots: usize,
     #[cfg(target_arch = "aarch64")]
     got_entries: &'static [StaticAotGotEntry],
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    jit_clone: Option<Arc<StaticJitClone>>,
 }
 
 /// Immutable snapshot published on every static AOT bind/unbind.
@@ -408,6 +453,8 @@ static STATIC_BOUND: RwLock<StaticBindings> = RwLock::new(StaticBindings {
 });
 static STATIC_PUBLISHED: Mutex<Option<PublishedStatic>> = Mutex::new(None);
 static RETIRED_STATIC: Mutex<Vec<PublishedStatic>> = Mutex::new(Vec::new());
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+static RETIRED_STATIC_JIT: Mutex<Vec<Arc<StaticJitClone>>> = Mutex::new(Vec::new());
 /// Flipped to `true` the first time any thread reads `STATIC_PROBE`, `STATIC_SNAP`, or
 /// `STATIC_ENTER` (starts lock-free retirement instead of freeing superseded boot tables).
 static STATIC_READERS_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -559,6 +606,41 @@ pub unsafe fn register_static_aot_desc(desc: &StaticAotModuleDesc) -> bool {
     if got_entries.iter().any(|g| g.kind > 3 || g.bail > 1 || (g.kind == 1 && g.src == 0)) {
         return false;
     }
+    let (lse2_slab_bytes, lse2_banks, lse2_adrps): (u32, &'static [u32], &'static [u32]) =
+        if desc.flags & STATIC_AOT_MOD_HAS_LSE2_RELOCS != 0 {
+            if !checked || (desc.entries as usize) & 7 != 0 {
+                return false;
+            }
+            let name_off = (desc.module_name as usize).wrapping_sub(desc.entries as usize);
+            let after_name = (name_off + name.len() + 1 + 7) & !7;
+            let expected_tail = after_name + got_count * core::mem::size_of::<StaticAotGotEntry>();
+            if desc._got_pad as usize != expected_tail
+                || (got_count != 0
+                    && (desc.got_entries as usize) != (desc.entries as usize).wrapping_add(after_name))
+            {
+                return false;
+            }
+            let hdr = core::slice::from_raw_parts(
+                (desc.entries as *const u8).add(expected_tail) as *const u32,
+                4,
+            );
+            let bank_count = hdr[0] as usize;
+            let adrp_count = hdr[1] as usize;
+            let slab_bytes = hdr[2];
+            if hdr[3] != STATIC_AOT_LSE2_TAIL_MAGIC
+                || bank_count == 0
+                || bank_count > 64
+                || adrp_count > (1 << 22)
+                || slab_bytes % 16 != 0
+            {
+                return false;
+            }
+            let banks = core::slice::from_raw_parts(hdr.as_ptr().add(4), bank_count);
+            let adrps = core::slice::from_raw_parts(hdr.as_ptr().add(4 + bank_count), adrp_count);
+            (slab_bytes, banks, adrps)
+        } else {
+            (0, &[], &[])
+        };
     register_static_aot_internal(
         name,
         desc.image_base,
@@ -574,6 +656,9 @@ pub unsafe fn register_static_aot_desc(desc: &StaticAotModuleDesc) -> bool {
         extra_routes.into(),
         if got_count == 0 { 0 } else { desc.got_slots as usize },
         got_entries,
+        lse2_slab_bytes,
+        lse2_banks,
+        lse2_adrps,
     );
     true
 }
@@ -590,7 +675,25 @@ pub fn register_static_aot_module(name: &str, code_base: usize, entries: &[Stati
     let mut sorted = entries.to_vec();
     sorted.sort_unstable_by_key(|e| e.rva);
     sorted.dedup_by_key(|e| e.rva);
-    register_static_aot_internal(name, 0, 0, None, 0, code_base, 0, 0, 0, 0, StaticEntries::Owned(Arc::from(sorted)), Arc::from([]), 0, &[]);
+    register_static_aot_internal(
+        name,
+        0,
+        0,
+        None,
+        0,
+        code_base,
+        0,
+        0,
+        0,
+        0,
+        StaticEntries::Owned(Arc::from(sorted)),
+        Arc::from([]),
+        0,
+        &[],
+        0,
+        &[],
+        &[],
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -609,6 +712,9 @@ fn register_static_aot_internal(
     extra_routes: Arc<[(u64, bool)]>,
     got_slots: usize,
     got_entries: &'static [StaticAotGotEntry],
+    lse2_slab_bytes: u32,
+    lse2_banks: &'static [u32],
+    lse2_adrps: &'static [u32],
 ) {
     let name_lower = norm_module_name(name);
     let count = entries.len();
@@ -630,6 +736,9 @@ fn register_static_aot_internal(
         extra_routes,
         got_slots,
         got_entries,
+        lse2_slab_bytes,
+        lse2_banks,
+        lse2_adrps,
     });
     log::info!(
         "exec_mem: registered static AOT module {name_lower} ({count} blocks, code_base={code_base:#x}, compiled_base={compiled_image_base:#x})"
@@ -1044,11 +1153,310 @@ pub fn bind_static_aot_module(name: &str, guest_base: usize, guest_size: usize) 
 
 /// A remap can replace an earlier image at the same address. Retire its
 /// published entries even when the replacement has no usable static object.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+fn retain_or_retire_static_jit(b: &BoundStaticModule) {
+    if STATIC_READERS_ACTIVE.load(Ordering::Acquire) {
+        if let Some(clone) = &b.jit_clone {
+            RETIRED_STATIC_JIT
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(Arc::clone(clone));
+        }
+    }
+}
+
+/// True if any registered static AOT module carries `STATIC_AOT_MOD_HAS_LSE2_RELOCS`
+/// so macOS should keep `MAP_JIT` enabled when `PORT_EXEC_MODE=auto` and clone it
+/// with per-bank LSE2 patch slabs instead of falling back to repeated `SIGBUS` traps.
+pub fn has_registered_static_lse2() -> bool {
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    {
+        STATIC_REGISTERED
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|m| (m.flags & STATIC_AOT_MOD_HAS_LSE2_RELOCS) != 0 && ((m.knobs >> 33) & 1) != 0)
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+    {
+        false
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+unsafe fn alloc_rw_near(region_lo: usize, region_hi: usize, len: usize) -> Option<*mut u8> {
+    if len == 0 {
+        return None;
+    }
+    const MAX_DIST: usize = 0xF800_0000;
+    let ok = |p: *mut u8| -> bool {
+        if p.is_null() || p as isize == -1 {
+            return false;
+        }
+        let lo = p as usize;
+        let hi = lo.saturating_add(len);
+        lo.abs_diff(region_lo) <= MAX_DIST
+            && hi.abs_diff(region_lo) <= MAX_DIST
+            && lo.abs_diff(region_hi) <= MAX_DIST
+            && hi.abs_diff(region_hi) <= MAX_DIST
+    };
+    let mut hints = Vec::with_capacity(64);
+    hints.push((region_hi + 0x3FFF) & !0x3FFF);
+    if let Some(below) = region_lo.checked_sub((len + 0x3FFF) & !0x3FFF) {
+        if below >= 0x1_0000_0000 {
+            hints.push(below & !0x3FFF);
+        }
+    }
+    for step in 1..=30usize {
+        let delta = step << 26; // 64 MiB steps up to ~1.9 GiB
+        hints.push(region_hi.saturating_add(delta) & !0x3FFF);
+        if let Some(below) = region_lo.checked_sub(delta) {
+            if below >= 0x1_0000_0000 {
+                hints.push(below & !0x3FFF);
+            }
+        }
+    }
+    for hint in hints {
+        let p = mmap(hint as *mut u8, len, PROT_RW, MAP_PRIVATE_ANON, -1, 0);
+        if ok(p) {
+            return Some(p);
+        }
+        if !p.is_null() && p as isize != -1 {
+            let _ = munmap(p, len);
+        }
+    }
+    None
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[inline]
+fn sign_extend_21(v: u32) -> i64 {
+    ((v as i32) << 11 >> 11) as i64
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+#[inline]
+fn encode_adrp(rd: u32, delta_pages: i64) -> Option<u32> {
+    if !(-(1i64 << 20)..(1i64 << 20)).contains(&delta_pages) {
+        return None;
+    }
+    let imm = delta_pages as u32;
+    Some(0x9000_0000 | ((imm & 3) << 29) | (((imm >> 2) & 0x7_FFFF) << 5) | (rd & 31))
+}
+
+/// Rewrite one relocated `ADRP` site copied from `old_pc` to `new_pc`:
+/// - `__saot_got` `adrp + ldr` pairs are redirected to the sibling RW copy `new_got_base`
+///   (preserving the low 12-bit page offset so `ldr` stays untouched).
+/// - Per-bank 4-word `host_xfer` GOT veneers (`adrp; ldr/add; br x16; nop` or
+///   `ld64`-relaxed `nop; adr; br x16; nop`) are rewritten to a 64-bit literal veneer
+///   (`ldr x16, .+8; br x16; .quad fn_ptr`) so the `MAP_JIT` clone works at any 64-bit VA
+///   regardless of ASLR distance from the main Mach-O image.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+unsafe fn relocate_static_site(
+    dst: *mut u32,
+    can_4words: bool,
+    old_pc: usize,
+    new_pc: usize,
+    old_got_lo: usize,
+    old_got_hi: usize,
+    new_got_base: usize,
+) -> bool {
+    const BR_X16: u32 = 0xD61F_0200;
+    const NOP: u32 = 0xD503_201F;
+    let w0 = *dst;
+    let w1 = *dst.add(1);
+    let write_veneer = |fn_ptr: u64| {
+        *dst = 0x5800_0050; // ldr x16, .+8
+        *dst.add(1) = BR_X16;
+        *dst.add(2) = fn_ptr as u32;
+        *dst.add(3) = (fn_ptr >> 32) as u32;
+    };
+    if (w0 & 0x9F00_0000) == 0x9000_0000 {
+        let imm21 = sign_extend_21((((w0 >> 5) & 0x7_FFFF) << 2) | ((w0 >> 29) & 3));
+        let target_page = ((old_pc & !0xFFF) as i64).wrapping_add(imm21 << 12) as usize;
+        if (w1 & 0xFFC0_0000) == 0xF940_0000 {
+            let off12 = (((w1 >> 10) & 0xFFF) as usize) * 8;
+            let target = target_page.wrapping_add(off12);
+            if old_got_lo != 0 && target >= old_got_lo && target < old_got_hi {
+                let new_target = new_got_base.wrapping_add(target - old_got_lo);
+                let delta_pages =
+                    ((new_target & !0xFFF) as i64).wrapping_sub((new_pc & !0xFFF) as i64) >> 12;
+                let Some(nw0) = encode_adrp(w0 & 31, delta_pages) else {
+                    return false;
+                };
+                *dst = nw0;
+                return true;
+            }
+            if can_4words && *dst.add(2) == BR_X16 && *dst.add(3) == NOP {
+                let fn_ptr = *(target as *const u64);
+                write_veneer(fn_ptr);
+                return true;
+            }
+        } else if (w1 & 0xFFC0_0000) == 0x9100_0000
+            && can_4words
+            && *dst.add(2) == BR_X16
+            && *dst.add(3) == NOP
+        {
+            let off12 = ((w1 >> 10) & 0xFFF) as usize;
+            write_veneer(target_page.wrapping_add(off12) as u64);
+            return true;
+        }
+        let delta_pages = (target_page as i64).wrapping_sub((new_pc & !0xFFF) as i64) >> 12;
+        if let Some(nw0) = encode_adrp(w0 & 31, delta_pages) {
+            *dst = nw0;
+            return true;
+        }
+        return false;
+    }
+    if w0 == NOP && (w1 & 0x9F00_0000) == 0x1000_0000 {
+        let imm21 = sign_extend_21((((w1 >> 5) & 0x7_FFFF) << 2) | ((w1 >> 29) & 3));
+        let target = ((old_pc + 4) as i64).wrapping_add(imm21) as usize;
+        if can_4words && *dst.add(2) == BR_X16 && *dst.add(3) == NOP {
+            write_veneer(target as u64);
+            return true;
+        }
+        let delta_pages = ((target & !0xFFF) as i64).wrapping_sub((new_pc & !0xFFF) as i64) >> 12;
+        let rd = w1 & 31;
+        if let Some(nw0) = encode_adrp(rd, delta_pages) {
+            *dst = nw0;
+            *dst.add(1) = 0x9100_0000 | (((target as u32) & 0xFFF) << 10) | (rd << 5) | rd;
+            return true;
+        }
+    }
+    false
+}
+
+/// Clone a macOS `FEAT_LSE2`-trap static AOT code blob into `MAP_JIT` with per-bank
+/// patch slabs and a sibling RW `__saot_got` copy so `patch_lse2_unaligned` patches
+/// cross-16-byte-granule accesses on first fault across all code (including unseen
+/// chapters) at any 64-bit ASLR address while keeping strict W^X.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+fn clone_static_to_jit(m: &RegisteredStaticModule) -> Option<(usize, usize, Arc<StaticJitClone>)> {
+    if !jit_writable() || ((m.knobs >> 33) & 1) == 0 || m.lse2_banks.is_empty() || m.code_len == 0 {
+        return None;
+    }
+    let code_len = m.code_len as usize;
+    let slab0 = if code_len > (16 << 20) { 512 << 10 } else { 128 << 10 };
+    let total = (slab0 + code_len + 0x3FFF) & !0x3FFF;
+    let Some(region_ptr) = (unsafe { alloc_jit(total) }) else {
+        log::warn!("exec_mem: {}: alloc_jit({total:#x}) failed; running __TEXT in place", m.name_lower);
+        return None;
+    };
+    let region = region_ptr as usize;
+    let new_code_base = region + slab0;
+
+    let got_bytes = m.got_entries.len().saturating_mul(8);
+    let (got_region, got_len, new_got_base) = if m.got_slots != 0 && got_bytes != 0 {
+        let page_off = m.got_slots & 0xFFF;
+        let alloc_len = (page_off + got_bytes + 0x3FFF) & !0x3FFF;
+        let Some(gp) = (unsafe { alloc_rw_near(region, region + total, alloc_len) }) else {
+            unsafe { free_jit(region_ptr, total) };
+            log::warn!(
+                "exec_mem: {}: alloc_rw_near({alloc_len:#x}) near {region:#x} failed; running __TEXT in place",
+                m.name_lower
+            );
+            return None;
+        };
+        let gr = gp as usize;
+        (gr, alloc_len, gr + page_off)
+    } else {
+        (0, 0, 0)
+    };
+    let old_got_lo = m.got_slots;
+    let old_got_hi = old_got_lo.saturating_add(got_bytes);
+
+    struct WriteProtectGuard;
+    impl Drop for WriteProtectGuard {
+        fn drop(&mut self) {
+            unsafe { jit_write_protect(true) };
+        }
+    }
+    unsafe { jit_write_protect(false) };
+    let guard = WriteProtectGuard;
+    unsafe {
+        core::ptr::copy_nonoverlapping(m.code_base as *const u8, new_code_base as *mut u8, code_len);
+        for &off in m.lse2_adrps {
+            let off_u = off as usize;
+            if (off_u & 3) != 0
+                || off_u + 8 > code_len
+                || !relocate_static_site(
+                    (new_code_base + off_u) as *mut u32,
+                    off_u + 16 <= code_len,
+                    m.code_base + off_u,
+                    new_code_base + off_u,
+                    old_got_lo,
+                    old_got_hi,
+                    new_got_base,
+                )
+            {
+                drop(guard);
+                free_jit(region_ptr, total);
+                if got_region != 0 {
+                    let _ = munmap(got_region as *mut u8, got_len);
+                }
+                log::warn!(
+                    "exec_mem: {}: cannot relocate LSE2 site at {off:#x} (new_base={new_code_base:#x}); running __TEXT in place",
+                    m.name_lower
+                );
+                return None;
+            }
+        }
+        icache_invalidate(region_ptr, total);
+    }
+    drop(guard);
+
+    let stubs = super::jit::AOT_STUBS_BYTES;
+    let reach = |a: usize, b: usize| a.abs_diff(b) < (128usize << 20);
+    let mut lse2_slots = Vec::with_capacity(m.lse2_banks.len());
+    for (bi, &bo_u32) in m.lse2_banks.iter().enumerate() {
+        let bo = bo_u32 as usize;
+        let b_end = m.lse2_banks.get(bi + 1).map_or(code_len, |&next| next as usize).min(code_len);
+        let (code_lo, code_hi, slab_lo, slab_hi) = if bi == 0 {
+            (new_code_base + stubs, new_code_base + b_end, region, region + slab0)
+        } else if m.lse2_slab_bytes != 0 {
+            let sl = new_code_base + bo + stubs;
+            let sh = sl + m.lse2_slab_bytes as usize;
+            (sh, new_code_base + b_end, sl, sh)
+        } else {
+            continue;
+        };
+        if code_lo < code_hi && slab_lo < slab_hi && reach(code_lo, slab_hi) && reach(slab_hi, code_lo) {
+            if let Some(slot) = super::jit::register_lse2_region(code_lo, code_hi, slab_lo, slab_hi) {
+                lse2_slots.push(slot);
+            }
+        }
+    }
+    if m.lse2_banks.len() > 1 && m.lse2_slab_bytes == 0 {
+        log::warn!("exec_mem: {}: multi-bank static LSE2 module lacks inline secondary slabs; only bank 0 self-patches", m.name_lower);
+    }
+    // Release clean file-backed __TEXT,__saot_code interior pages from RSS after cloning.
+    let adv_lo = (m.code_base + 0x3FFF) & !0x3FFF;
+    let adv_hi = (m.code_base + code_len) & !0x3FFF;
+    if adv_hi > adv_lo {
+        const MADV_DONTNEED: i32 = 4;
+        unsafe {
+            let _ = madvise(adv_lo as *mut u8, adv_hi - adv_lo, MADV_DONTNEED);
+        }
+    }
+    Some((
+        new_code_base,
+        new_got_base,
+        Arc::new(StaticJitClone { region, len: total, got_region, got_len, lse2_slots }),
+    ))
+}
+
 fn retire_static_range(base: u64, end: u64) {
     // Include queued bindings even when the published block count is zero.
     let mut state = STATIC_BOUND.write().unwrap_or_else(|e| e.into_inner());
     let old = state.modules.len();
-    state.modules.retain(|b| b.guest_end <= base || b.guest_base >= end);
+    state.modules.retain(|b| {
+        let keep = b.guest_end <= base || b.guest_base >= end;
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        if !keep {
+            retain_or_retire_static_jit(b);
+        }
+        keep
+    });
     if old != state.modules.len() {
         state.changed();
     }
@@ -1107,13 +1515,20 @@ fn try_bind_static_aot(
         }
     }
     let count = m.entries.len();
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    let (exec_code_base, exec_got_slots, jit_clone) = match clone_static_to_jit(m) {
+        Some((base, got, clone)) => (base, got, Some(clone)),
+        None => (m.code_base, m.got_slots, None),
+    };
+    #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+    let (exec_code_base, exec_got_slots) = (m.code_base, m.got_slots);
     let enter_addr = if m.code_len > 0 && m.enter_off < m.code_len {
-        m.code_base.wrapping_add(m.enter_off as usize)
+        exec_code_base.wrapping_add(m.enter_off as usize)
     } else {
         0
     };
     let lookup_rip_addr = if m.code_len > 0 && m.lookup_rip_off < m.code_len {
-        m.code_base.wrapping_add(m.lookup_rip_off as usize)
+        exec_code_base.wrapping_add(m.lookup_rip_off as usize)
     } else {
         0
     };
@@ -1126,18 +1541,23 @@ fn try_bind_static_aot(
     // (late `LoadLibrary`), populate GOT slots before publishing into the probe.
     #[cfg(target_arch = "aarch64")]
     if !m.got_entries.is_empty() && STATIC_READERS_ACTIVE.load(Ordering::Acquire) {
-        if let Err(va) = populate_static_got(guest_base as u64, end as u64, m.got_slots, m.got_entries) {
+        if let Err(va) = populate_static_got(guest_base as u64, end as u64, exec_got_slots, m.got_entries) {
             log::warn!(
                 "exec_mem: static AOT module {name_lower} direct GOT plain-call target {va:#x} unavailable; skipping static AOT"
             );
             return reject();
         }
     }
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    let cloned = jit_clone.is_some();
+    #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
+    let cloned = false;
     let bound = BoundStaticModule {
         name_lower: m.name_lower.clone(),
         guest_base: guest_base as u64,
         guest_end: end as u64,
-        code_base: m.code_base,
+        code_base: exec_code_base,
+        code_len: m.code_len,
         enter_addr,
         lookup_rip_addr,
         has_ras,
@@ -1147,22 +1567,29 @@ fn try_bind_static_aot(
         #[cfg(target_arch = "aarch64")]
         routes: m.image_hash.map(|_| super::aot::StaticRouteChecks::new(m.extra_routes.clone())),
         #[cfg(target_arch = "aarch64")]
-        got_slots: m.got_slots,
+        got_slots: exec_got_slots,
         #[cfg(target_arch = "aarch64")]
         got_entries: m.got_entries,
+        #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+        jit_clone,
     };
     {
         let mut state = STATIC_BOUND.write().unwrap_or_else(|e| e.into_inner());
         state.modules.retain(|b| {
-            b.name_lower != bound.name_lower
-                && (b.guest_end <= bound.guest_base || b.guest_base >= bound.guest_end)
+            let keep = b.name_lower != bound.name_lower
+                && (b.guest_end <= bound.guest_base || b.guest_base >= bound.guest_end);
+            #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+            if !keep {
+                retain_or_retire_static_jit(b);
+            }
+            keep
         });
         state.modules.push(bound);
         state.changed();
     }
     let [hash_a, hash_b] = m.image_hash.unwrap_or_default();
     log::info!(
-        "exec_mem: bound static AOT module {name_lower} at {guest_base:#x}..{:#x} ({count} blocks, enter={enter_addr:#x}, ras={has_ras}, knobs={:#x}, hash={:016x}{:016x})",
+        "exec_mem: bound static AOT module {name_lower} at {guest_base:#x}..{:#x} ({count} blocks, enter={enter_addr:#x}, ras={has_ras}, jit_clone={cloned}, knobs={:#x}, hash={:016x}{:016x})",
         end,
         m.knobs,
         hash_a,
@@ -1204,6 +1631,54 @@ pub fn static_probe_table() -> usize {
 #[inline]
 pub fn has_bound_static_aot() -> bool {
     STATIC_BOUND_BLOCKS.load(Ordering::Acquire) != 0
+}
+
+/// Resolve host PCs inside bound static AOT modules to `(module_name_lower, guest_base, block_rva)`.
+/// Uses `try_read()` so it is safe to call from exit/watchdog hooks without risking deadlock.
+#[cfg(target_arch = "aarch64")]
+pub(in crate::emu) fn resolve_static_aot_pcs(pcs: &[usize]) -> Vec<(String, u64, u32)> {
+    let Ok(state) = STATIC_BOUND.try_read() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for m in &state.modules {
+        let lo = m.code_base;
+        let hi = lo.saturating_add(m.code_len as usize);
+        let hits: Vec<u32> = pcs
+            .iter()
+            .copied()
+            .filter(|&pc| pc >= lo && pc < hi)
+            .map(|pc| (pc - lo) as u32)
+            .collect();
+        if hits.is_empty() {
+            continue;
+        }
+        let slice = m.entries.as_slice();
+        if hits.len() <= 4 {
+            for rel in hits {
+                let mut best: Option<(u32, u32)> = None;
+                for e in slice {
+                    if e.code_offset <= rel && best.is_none_or(|(bo, _)| e.code_offset > bo) {
+                        best = Some((e.code_offset, e.rva));
+                    }
+                }
+                if let Some((_, rva)) = best {
+                    out.push((m.name_lower.clone(), m.guest_base, rva));
+                }
+            }
+        } else {
+            let mut by_off: Vec<(u32, u32)> =
+                slice.iter().map(|e| (e.code_offset, e.rva)).collect();
+            by_off.sort_unstable_by_key(|&(off, _)| off);
+            for rel in hits {
+                let i = by_off.partition_point(|&(off, _)| off <= rel);
+                if let Some(j) = i.checked_sub(1) {
+                    out.push((m.name_lower.clone(), m.guest_base, by_off[j].1));
+                }
+            }
+        }
+    }
+    out
 }
 
 #[inline]
@@ -1612,5 +2087,36 @@ mod tests {
             populate_static_got(0x1_0000_0000, 0x1_0001_0000, direct_slot.as_mut_ptr() as usize, &direct_entry),
             Err(0xDEAD_BEEF_1234_9999)
         );
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    #[test]
+    fn relocate_static_site_handles_got_copy_and_far_veneer() {
+        let old_pc = 0x1_0000_4100usize;
+        let new_pc = 0x70_0000_4100usize; // >400 GiB away
+        let old_got = 0x1_2000_8230usize;
+        let new_got = 0x70_1000_8230usize; // preserves page_off 0x230
+        let slot_off = 0x10usize;
+        let delta_old = ((old_got & !0xFFF) as i64 - (old_pc & !0xFFF) as i64) >> 12;
+        let ldr = 0xF940_0000 | ((((old_got + slot_off) & 0xFFF) as u32 / 8) << 10) | (16 << 5) | 16;
+        let mut pair = [encode_adrp(16, delta_old).unwrap(), ldr, 0, 0];
+        assert!(unsafe {
+            relocate_static_site(pair.as_mut_ptr(), true, old_pc, new_pc, old_got, old_got + 0x100, new_got)
+        });
+        assert_eq!(pair[1], ldr);
+        let imm21 = sign_extend_21((((pair[0] >> 5) & 0x7_FFFF) << 2) | ((pair[0] >> 29) & 3));
+        assert_eq!(((new_pc & !0xFFF) as i64 + (imm21 << 12)) as usize, new_got & !0xFFF);
+
+        // Relaxed `nop; adr x16, target; br x16; nop` -> 64-bit literal veneer.
+        let near = old_pc + 4 + 0x12345;
+        let imm_adr = (near as i64 - (old_pc + 4) as i64) as u32;
+        let adr = 0x1000_0010 | ((imm_adr & 3) << 29) | (((imm_adr >> 2) & 0x7_FFFF) << 5);
+        let mut veneer = [0xD503_201F, adr, 0xD61F_0200, 0xD503_201F];
+        assert!(unsafe {
+            relocate_static_site(veneer.as_mut_ptr(), true, old_pc, new_pc, 0, 0, 0)
+        });
+        assert_eq!(veneer[0], 0x5800_0050);
+        assert_eq!(veneer[1], 0xD61F_0200);
+        assert_eq!((veneer[2] as u64) | ((veneer[3] as u64) << 32), near as u64);
     }
 }

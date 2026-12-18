@@ -3318,6 +3318,15 @@ pub const KNOBS: &[KnobSpec] = &[
         crates: &["x86-runtime"],
     },
     KnobSpec {
+        name: "PORT_JIT_LSE2_RECORD",
+        aliases: &[],
+        kind: KnobType::Bool,
+        default: "0",
+        description: "Record self-patched FEAT_LSE2 unaligned block RVAs to <cache>/lse2/ for subsequent static AOT builds.",
+        affects_aot_key: false,
+        crates: &["x86-runtime"],
+    },
+    KnobSpec {
         name: "PORT_JIT_LSE2_TRAP",
         aliases: &[],
         kind: KnobType::Bool,
@@ -3442,6 +3451,15 @@ pub const KNOBS: &[KnobSpec] = &[
         description: "Emit adrp+ldr GOT relocations for inline plain calls so static Mach-O .aot.o objects keep __TEXT read-only.",
         affects_aot_key: true,
         crates: &["port-loader", "x86-runtime"],
+    },
+    KnobSpec {
+        name: "PORT_JIT_STATIC_LSE2",
+        aliases: &[],
+        kind: KnobType::Bool,
+        default: "0",
+        description: "Opt into FEAT_LSE2 unaligned-trap codegen during --emit-static-o, keeping inline checks only for recorded <cache>/lse2/ blocks.",
+        affects_aot_key: false,
+        crates: &["port-loader"],
     },
     KnobSpec {
         name: "PORT_JIT_STATS",

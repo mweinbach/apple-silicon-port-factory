@@ -323,3 +323,149 @@ fn paired_rep_preserves_order_progress_and_comparison_flags() {
 }
 
 mod runs;
+
+#[test]
+fn returning_lse_amos_and_cmpxchg_fence_only_cold_paths() {
+    const DMB_ISH: u32 = 0xd503_3bbf;
+    let _reset = signed_policy();
+    let mut cache = JitCache::new();
+    let mut blocks = Box::new(BlockCache::new());
+
+    // Returning LSE AMOs (LOCK XADD/ADD/SUB/AND/OR/XOR/INC/DEC/NOT/BTS/BTR/BTC).
+    let amo_builders: Vec<(&str, fn(&mut CodeAssembler))> = vec![
+        ("xadd", |a| a.lock().xadd(dword_ptr(rcx), edx).unwrap()),
+        ("add", |a| a.lock().add(dword_ptr(rcx), edx).unwrap()),
+        ("sub", |a| a.lock().sub(dword_ptr(rcx), edx).unwrap()),
+        ("and", |a| a.lock().and(dword_ptr(rcx), edx).unwrap()),
+        ("or", |a| a.lock().or(dword_ptr(rcx), edx).unwrap()),
+        ("xor", |a| a.lock().xor(dword_ptr(rcx), edx).unwrap()),
+        ("inc", |a| a.lock().inc(dword_ptr(rcx)).unwrap()),
+        ("dec", |a| a.lock().dec(dword_ptr(rcx)).unwrap()),
+        ("not", |a| a.lock().not(dword_ptr(rcx)).unwrap()),
+        ("bts", |a| a.lock().bts(dword_ptr(rcx), edx).unwrap()),
+        ("btr", |a| a.lock().btr(dword_ptr(rcx), edx).unwrap()),
+        ("btc", |a| a.lock().btc(dword_ptr(rcx), edx).unwrap()),
+    ];
+    for (name, build) in amo_builders {
+        let mut a = CodeAssembler::new(64).unwrap();
+        build(&mut a);
+        let ip = program(a);
+        // SAFETY: The guest code and its exit remain in the test arena.
+        let batch = unsafe { aot::VerifyAotBatch::build(&[ip], 1) }.unwrap();
+        let hot = batch.hot_words(ip);
+        let cold = batch.cold_words(ip);
+        assert!(!hot.contains(&DMB_ISH), "{name}: hot path kept redundant DMB ISH");
+        assert!(cold.contains(&DMB_ISH), "{name}: split-lock cold path missing DMB ISH");
+        let lse = hot
+            .iter()
+            .copied()
+            .find(|&w| w & 0x3fe0_8c00 == 0x38e0_0000)
+            .unwrap_or_else(|| panic!("{name}: missing acquire-release LSE AMO"));
+        assert_ne!(lse & 31, 31, "{name}: writing ZR suppresses acquire");
+    }
+
+    // LOCK CMPXCHG (32/64-bit, live and dead flags): with `last_bits=false`
+    // (production default), hot path has 0 DMB ISH and cold path carries fences
+    // for both split-lock and failed CASAL.
+    test_set_knobs(TestKnobs {
+        aot_opt: Some(true),
+        hw_range: Some(true),
+        lse2_trap: Some(false),
+        backend: Some(OPT_ATOMIC),
+        last_bits: Some(false),
+        ..TestKnobs::NONE
+    });
+    let mut data = [0u8; 64];
+    let base = data.as_mut_ptr() as u64;
+    for wide in [false, true] {
+        for live_flags in [false, true] {
+            let mut a = CodeAssembler::new(64).unwrap();
+            if wide {
+                a.lock().cmpxchg(qword_ptr(rcx), rdx).unwrap();
+            } else {
+                a.lock().cmpxchg(dword_ptr(rcx), edx).unwrap();
+            }
+            if live_flags {
+                a.sete(r8b).unwrap();
+            }
+            let ip = program(a);
+            // SAFETY: The guest code and memory remain live through all runs.
+            let jit = unsafe { cache.compile_single_for_verify(ip, &mut *blocks) }.unwrap();
+            let batch = unsafe { aot::VerifyAotBatch::build(&[ip], 1) }.unwrap();
+            let (enter, aot) = batch.block_entry(ip).unwrap();
+            assert!(!batch.hot_words(ip).contains(&DMB_ISH));
+            assert_eq!(
+                batch.cold_words(ip).iter().filter(|&&w| w == DMB_ISH).count(),
+                2,
+                "expected split-lock and failed-CASAL cold fences (wide={wide}, live_flags={live_flags})"
+            );
+            let width = if wide { 8 } else { 4 };
+            for offset in [0usize, 14] {
+                for matched in [true, false] {
+                    let start = (base.next_multiple_of(16) - base) as usize + offset;
+                    let init_rax = 0x1122_3344_aabb_ccdd_u64;
+                    let mem_val = if matched { init_rax } else { 0x5566_7788_1234_5678_u64 };
+                    let desired = 0x9988_7766_fedc_ba98_u64;
+                    for (stub, code) in [(None, jit), (Some(enter), aot)] {
+                        data.fill(0x2a);
+                        data[start..start + width].copy_from_slice(&mem_val.to_le_bytes()[..width]);
+                        let mut cpu = Cpu::new_zeroed();
+                        cpu.rip = ip;
+                        cpu.gpr[0] = init_rax;
+                        cpu.gpr[1] = base + start as u64;
+                        cpu.gpr[2] = desired;
+                        // SAFETY: Operand lies strictly inside `data`.
+                        unsafe { cache.run_code_for_verify(&mut cpu, &mut *blocks, stub, code, 16) };
+                        let want_mem = if matched { desired } else { mem_val };
+                        assert_eq!(&data[start..start + width], &want_mem.to_le_bytes()[..width]);
+                        let want_rax = if matched {
+                            init_rax
+                        } else if wide {
+                            mem_val
+                        } else {
+                            mem_val & 0xffff_ffff
+                        };
+                        assert_eq!(cpu.gpr[0], want_rax);
+                        if live_flags {
+                            assert_eq!(cpu.gpr[8] & 1, u64::from(matched));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn lse2_unaligned_rva_guards_only_recorded_block() {
+    use crate::emu::features::{host, HostFeatures};
+    if !host().has(HostFeatures::LSE2) || !host().has(HostFeatures::LRCPC2) {
+        return;
+    }
+    test_set_knobs(TestKnobs {
+        hw_range: Some(true),
+        lse2_trap: Some(true),
+        ..TestKnobs::NONE
+    });
+    let _reset = Reset;
+    let build_load = || {
+        let mut a = CodeAssembler::new(64).unwrap();
+        a.mov(eax, dword_ptr(rcx + 8)).unwrap();
+        program(a)
+    };
+    let ip_guard = build_load();
+    let ip_fast = build_load();
+    let lo = ip_guard.min(ip_fast) & !0xfff;
+    let hi = (ip_guard.max(ip_fast) + 0x1000) & !0xfff;
+    aot::test_register_lse2_unaligned(lo, hi - lo, &[(ip_guard - lo) as u32]);
+    let mut blocks = Box::new(BlockCache::new());
+    // SAFETY: Both blocks live in the test arena.
+    let w_guard = unsafe { test_translate_live_words(ip_guard, &mut *blocks) }.unwrap();
+    let w_fast = unsafe { test_translate_live_words(ip_fast, &mut *blocks) }.unwrap();
+    aot::test_unregister_lse2_unaligned(lo);
+    let is_cbnz = |w: u32| (w & 0x7f00_0000) == 0x3500_0000;
+    let is_ldapur32 = |w: u32| (w & 0xffe0_0c00) == 0x9940_0000;
+    assert!(w_guard.iter().copied().any(is_cbnz), "recorded block must emit alignment check");
+    assert!(!w_fast.iter().copied().any(is_cbnz), "unrecorded block must omit alignment check");
+    assert!(w_fast.iter().copied().any(is_ldapur32), "unrecorded block must emit ldapur");
+}

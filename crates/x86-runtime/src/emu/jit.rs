@@ -74,7 +74,7 @@ pub(super) use cache::{
 #[cfg(test)]
 #[allow(unused_imports)]
 pub(super) use lazy::{flaglazy_enabled, Edges};
-pub(super) use stubs::plaincall_enabled;
+pub(super) use stubs::{plaincall_enabled, static_got_enabled};
 #[cfg(test)]
 pub(in crate::emu) use translate::TEST_STACK_TSO;
 pub use translate::{NativeInsnSpan, NativeSpanKind, NativeSpanSection};

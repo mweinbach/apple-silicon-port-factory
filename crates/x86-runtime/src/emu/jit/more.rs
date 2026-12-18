@@ -1598,7 +1598,7 @@ impl Tr<'_> {
             || !aot_opt_enabled()
             || !host().has(HostFeatures::LSE2)
             || !hw_range_enabled()
-            || lse2_trap_enabled()
+            || self.lse2_enabled()
             || self.is_explicit_volatile(k)
             || !self.memcpy_tso(k)
         {
@@ -1706,7 +1706,7 @@ impl Tr<'_> {
             None
         };
         let aligned_rep = rep_mode != 0 && op_k <= 1 && wb > 8
-            && hw_range_enabled() && !lse2_trap_enabled() && self.memcpy_tso(k);
+            && hw_range_enabled() && !self.lse2_enabled() && self.memcpy_tso(k);
         // Spend at most 16 elements of code space on a short constant REP
         // in optimized AOT. The live compiler keeps its compact loop.
         let fixed = if aligned_rep && self.aot && aot_opt_enabled() {
@@ -2080,12 +2080,16 @@ impl Tr<'_> {
         self.a.bind(got);
     }
 
-    /// SWPAL always writes and returns the old value in a real register.
+    const ATOMIC_COLD_CAS_FAIL: u8 = 0x8F;
+
+    /// Returning acquire-release LSE AMOs (`LD{ADD,CLR,SET,EOR}AL`, `SWPAL`)
+    /// always write and return the old value in a real non-ZR register (`T0`).
     /// Arm's barrier-ordered-before relation orders earlier accesses before
     /// the release write and that acquire-release AMO write before later
     /// accesses. This does not extend to a failed CAS or a split-lock STR.
     fn ordered_swap(&self, sub: u8) -> bool {
-        sub == 13 && self.opt & OPT_ATOMIC != 0
+        debug_assert_ne!(T0, 31, "writing ZR suppresses acquire semantics");
+        matches!(sub, 0..=7 | 10..=14) && self.opt & OPT_ATOMIC != 0
     }
 
     pub(super) fn emit_atomic_op(&mut self, k: usize, op: &FastOp) {
@@ -2313,7 +2317,9 @@ impl Tr<'_> {
                             src: T1,
                         });
                     }
-                    self.a.dmb_ish();
+                    if !self.ordered_swap(sub) {
+                        self.a.dmb_ish();
+                    }
                     self.a.shiftv(true, 9, T3, T0, T1);
                     self.a.ubfx(T3, T3, 0, 1);
                     self.a.str(8, T3, XCPU, OFF_CF);
@@ -2342,11 +2348,15 @@ impl Tr<'_> {
                         src,
                     });
                 }
-                self.a.dmb_ish();
+                if !compact {
+                    self.a.dmb_ish();
+                }
                 let sh = 64 - wb;
                 if compact && !self.lb_on && wb == 64 && la == 0 {
-                    // No observation of the comparison. The returned old value
-                    // equals the input accumulator on success.
+                    // Compare against the input accumulator so a failed CASAL
+                    // (which performs no write) still emits a full fence off
+                    // the hot path.
+                    self.a.addsub_rr(true, true, true, ZR, g(0), T0, 0);
                 } else if wb == 64 {
                     self.a.addsub_rr(true, true, true, T2, g(0), T0, 0);
                 } else if wb == 32 {
@@ -2358,14 +2368,22 @@ impl Tr<'_> {
                     self.a.lsr_i(true, T2, T5, sh);
                 }
                 if compact && !self.lb_on && wb >= 32 {
-                    if wb == 64 {
-                        self.a.mov_rr(true, g(0), T0);
-                    } else {
-                        // Preserve high RAX on success. A failing CAS writes EAX.
-                        self.a.csel(true, g(0), g(0), T0, EQ);
-                    }
+                    // Succeeding CASAL writes with acquire-release ordering and
+                    // leaves RAX unchanged (preserving high 32 bits for 32-bit
+                    // CMPXCHG). Fence and write back T0 only on failure.
+                    let fail = self.a.bcond(NE);
+                    self.atomic_colds.push(super::translate::AtomicCold {
+                        fix: fail,
+                        back: self.a.pos,
+                        sub: Self::ATOMIC_COLD_CAS_FAIL,
+                        wb,
+                        src: 0,
+                    });
                 } else {
                     let matched = self.a.bcond(EQ);
+                    if compact {
+                        self.a.dmb_ish();
+                    }
                     self.wr_gpr(0, op.w, T0);
                     self.a.bind(matched);
                 }
@@ -2470,6 +2488,16 @@ impl Tr<'_> {
             let start = self.a.pos;
             self.a.bind(c.fix);
             let x = c.wb == 64;
+            if c.sub == Self::ATOMIC_COLD_CAS_FAIL {
+                // Failed CASAL performs no write; keep a full fence and copy the
+                // observed value into RAX/EAX without disturbing NZCV or T2.
+                self.a.dmb_ish();
+                self.a.mov_rr(x, g(0), T0);
+                let back = self.a.b();
+                self.a.patch(back, c.back);
+                self.record_fallback_span(main, start, Some(c.fix));
+                continue;
+            }
             self.emit_shard_lock_acquire(XS, T5, T6);
             self.a.ldr(c.wb, T0, XA, 0);
             if c.sub == 15 {
@@ -2503,9 +2531,9 @@ impl Tr<'_> {
                 self.a.str(c.wb, T2, XA, 0);
             }
             self.a.stlr(32, ZR, XS);
-            // The lock has protected a plain store. Keep a full fence
-            // before rejoining an XCHG whose hot path uses SWPAL alone.
-            if self.ordered_swap(c.sub) {
+            // The lock has protected a plain store. Keep a full fence before
+            // rejoining an atomic whose hot path relies on acquire-release LSE.
+            if self.ordered_swap(c.sub) || (c.sub == 15 && self.opt & OPT_ATOMIC != 0) {
                 self.a.dmb_ish();
             }
             let back = self.a.b();

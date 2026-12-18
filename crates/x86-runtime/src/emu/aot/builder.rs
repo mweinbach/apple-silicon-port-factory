@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use super::bg::{delete_other_keys, read_tsv};
 use super::cfg_discover::{discover_pe_roots, discover_with_threads};
 use super::format::{
-    cache_file, encode, module_key, profile_file, write_atomic, Image, AOT_BANK_SPAN, BUILD_VBASE,
-    MAX_CODE,
+    cache_file, encode, module_key, profile_file, write_atomic, Image, AOT_BANK_SPAN,
+    AOT_STATIC_LSE2_SLAB, BUILD_VBASE, MAX_CODE,
 };
 use super::runtime::{reach, store_b, try_patch_cond_branch, JitWrite, MAPPED};
 use super::{
@@ -204,14 +204,22 @@ impl ChunkAssembler {
             let block_bytes = (main + cold + 3) * 4;
             // Only open a new bank if the current bank actually contains code (prevents empty banks).
             if after_flush > self.cur_bank_off + AOT_STUBS_BYTES {
-                if after_flush + AOT_STUBS_BYTES + block_bytes > self.max_code {
+                let slab_bytes = if jit::static_got_enabled()
+                    && jit::lse2_trap_enabled()
+                    && self.bank_span >= 4 * (1 << 20)
+                {
+                    AOT_STATIC_LSE2_SLAB
+                } else {
+                    0
+                };
+                if after_flush + AOT_STUBS_BYTES + slab_bytes + block_bytes > self.max_code {
                     log::warn!(
                         "emu aot: code limit ({} MiB) reached at {ip:#x}; remaining blocks left to the JIT",
                         self.max_code >> 20
                     );
                     return false;
                 }
-                self.cur_bank_off = img.start_new_bank();
+                self.cur_bank_off = img.start_new_bank(slab_bytes);
             }
         }
         let est_after =

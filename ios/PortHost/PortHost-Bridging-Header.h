@@ -72,6 +72,7 @@ enum {
     STATIC_AOT_MOD_HAS_XMM_PIN = 1u << 1,
     STATIC_AOT_MOD_HAS_AOT_PROBE = 1u << 2,
     STATIC_AOT_MOD_HAS_ROUTE_CHECKS = 1u << 3,
+    STATIC_AOT_MOD_HAS_LSE2_RELOCS = 1u << 4,
 };
 
 /// Touch phases matching `win32_rt::platform::uikit::TOUCH_*`.

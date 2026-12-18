@@ -662,7 +662,11 @@ fn compact_cas_keeps_ordering_accumulator_aliases_and_boundary_semantics() {
             for backend in [0, OPT_ATOMIC] {
                 test_set_knobs(TestKnobs { backend: Some(backend), last_bits: Some(false), ..TestKnobs::NONE });
                 let words = unsafe { test_translate_live_words(ip as u64, &mut *blocks) }.unwrap();
-                assert_eq!(words.iter().filter(|&&w| w == 0xd503_3bbf).count(), 1, "DMB ISH");
+                assert_eq!(
+                    words.iter().filter(|&&w| w == 0xd503_3bbf).count(),
+                    usize::from(backend == 0),
+                    "DMB ISH"
+                );
                 if backend == 0 {
                     before = words.len();
                 } else {
