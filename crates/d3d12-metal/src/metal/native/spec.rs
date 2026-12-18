@@ -6,7 +6,7 @@
 //! Volatile tables, indirect draws/dispatches, and any unproven slot clear the
 //! matching specialization bit so the fallback stays 100% sound.
 
-use super::registry::{bound_heaps, buffer_covers_va};
+use super::registry::{live_read, BoundHeap};
 use crate::metal::{
     binding::{self, RootState},
     device,
@@ -131,7 +131,9 @@ pub(crate) fn live_flags(
     let Some(NativeBindings::Dxil(access)) = &shader.native_bindings else {
         return 0;
     };
-    let heaps = bound_heaps(heap_bases);
+    let live_cell = std::cell::OnceCell::new();
+    let get_live = || live_cell.get_or_init(live_read).as_deref();
+    let mut heaps: Option<[BoundHeap; 2]> = None;
     let hw_min_lod = device().is_some_and(|d| d.supports_texture_view_min_lod());
     let mut flags = PF_SPEC_ALL_MASK;
 
@@ -163,7 +165,9 @@ pub(crate) fn live_flags(
                 };
                 match (a.class, a.kind) {
                     (Class::Cbv, nd::ResourceKind::ConstantBuffer { bytes }) => {
-                        if va % 16 != 0 || !buffer_covers_va(va, u64::from(bytes)) {
+                        if va % 16 != 0
+                            || !get_live().is_some_and(|r| r.buffer_covers_va(va, u64::from(bytes)))
+                        {
                             flags &= !nd::PF_SPEC_CBV_IN_BOUNDS;
                         }
                     }
@@ -201,7 +205,13 @@ pub(crate) fn live_flags(
                     clear_for_access(a, &mut flags);
                     continue;
                 };
-                let Some(entry) = heaps[is_sampler as usize].read_entry(kind, slot_va) else {
+                let Some(live) = get_live() else {
+                    clear_for_access(a, &mut flags);
+                    continue;
+                };
+                let bound = heaps.get_or_insert_with(|| live.bound_heaps(heap_bases));
+                let Some(entry) = bound[is_sampler as usize].read_entry_in(live, kind, slot_va)
+                else {
                     clear_for_access(a, &mut flags);
                     continue;
                 };
@@ -283,7 +293,24 @@ pub(crate) fn live_flags(
     flags
 }
 
-/// True unless `PORT_TG_COALESCE=0` explicitly disables compiler-proven threadgroup coalescing.
+/// True when `PORT_GFX_NATIVE_SPEC=1` enables lazy per-draw `pf_spec_flags`
+/// specialization for direct vertex/pixel `GraphicsPipeline`s (default `false`
+/// so graphics draws stay on the precompiled `pf_spec_flags = 0` PSOs without
+/// mid-frame Tier-2 compiles).
+#[inline]
+pub(crate) fn gfx_native_spec_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("PORT_GFX_NATIVE_SPEC")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map_or(false, |v| crate::metal::parse_bool_knob(&v))
+    })
+}
+
+/// True when `PORT_TG_COALESCE=1` enables compiler-proven threadgroup coalescing
+/// (default `false`; opt-in because coalescing regresses some real compute
+/// dispatches and currently requires per-shader validation).
 #[inline]
 pub(crate) fn tg_coalesce_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -291,7 +318,7 @@ pub(crate) fn tg_coalesce_enabled() -> bool {
         std::env::var("PORT_TG_COALESCE")
             .ok()
             .filter(|v| !v.trim().is_empty())
-            .map_or(true, |v| crate::metal::parse_bool_knob(&v))
+            .map_or(false, |v| crate::metal::parse_bool_knob(&v))
     })
 }
 

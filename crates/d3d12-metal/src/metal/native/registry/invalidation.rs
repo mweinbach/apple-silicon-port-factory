@@ -357,6 +357,7 @@ impl History {
             || heap.desc.Flags & !allowed != 0
             || heap.heap.storageMode() != MTLStorageMode::Private
             || !super::native_sampler_layout()
+            || super::compat_relaxed_placements()
         {
             return None;
         }

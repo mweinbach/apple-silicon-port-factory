@@ -51,6 +51,7 @@ pub(super) fn checked(
     };
     // Mixed producers can touch resources outside native admission.
     if !super::native_sampler_layout()
+        || super::registry::compat_relaxed_placements()
         || !rows
             .iter()
             .any(|a| a.class == Class::Uav && a.write && !a.read)

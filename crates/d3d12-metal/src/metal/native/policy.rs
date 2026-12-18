@@ -20,9 +20,40 @@ use objc2_metal::{MTLCompileOptions, MTLDevice};
 #[cfg(target_os = "macos")]
 use objc2_metal::MTLTextureType;
 use std::sync::{
-    atomic::{AtomicU8, Ordering},
-    OnceLock,
+    atomic::{AtomicBool, AtomicU8, Ordering},
+    Once, OnceLock,
 };
+
+/// Monotonic latch set once any admitted compute group performs a descriptor
+/// table or line-heap view projection. Lets `AdmissionMode::Auto` promote
+/// projection-candidate compute pipelines after one probe on games with
+/// matching view dimensions while immediately re-enabling admission on games
+/// that bind mismatched views (e.g. cube↔cube-array, 2D↔array, slice→2D) on
+/// later dispatches.
+static SAW_COMPUTE_PROJECTION: AtomicBool = AtomicBool::new(false);
+
+#[inline(always)]
+pub(crate) fn saw_compute_projection() -> bool {
+    SAW_COMPUTE_PROJECTION.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub(super) fn note_compute_projection() {
+    if !SAW_COMPUTE_PROJECTION.swap(true, Ordering::Relaxed) {
+        static ONCE: Once = Once::new();
+        ONCE.call_once(|| {
+            log::info!(
+                target: "d3d",
+                "native admission: observed compute view projection; keeping projection-candidate compute pipelines admitted under Auto"
+            );
+        });
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn reset_compute_projection_for_test() {
+    SAW_COMPUTE_PROJECTION.store(false, Ordering::SeqCst);
+}
 
 /// Always run full native descriptor admission and root-wrapper handling.
 pub(crate) const ADMIT_ALWAYS: u8 = 0;
@@ -33,18 +64,22 @@ pub(crate) const DIRECT_ALWAYS: u8 = 1;
 /// or lock to [`ADMIT_ALWAYS`] otherwise.
 pub(crate) const PROBE_FIRST: u8 = 2;
 
-/// Controls whether native DXIL compute dispatches run submission-time admission.
-/// Configured via `PORT_NATIVE_ADMISSION` (`auto` default, `1`/`on`/`strict`, or
-/// `0`/`off`/`none`).
+/// Controls whether native DXIL pipelines run submission-time admission.
+/// Configured via `PORT_NATIVE_ADMISSION` (`auto` default, `1`/`on`/`strict`,
+/// `compute`/`cs`, or `0`/`off`/`none`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AdmissionMode {
     /// Strict/debug-faults/DXBC always admit; `Profile::Compat` pipelines
     /// without hard guards or active wrappers/projections bypass admission
-    /// automatically (after a one-time first-dispatch projection probe on live
-    /// pipelines).
+    /// automatically after a one-time first-submission probe (and re-enable
+    /// admission for compute projection candidates if any compute table
+    /// projection is later observed).
     Auto,
     /// Always run full native admission for every native shader.
     Strict,
+    /// Always run full native admission for compute shaders while bypassing
+    /// unguarded `Profile::Compat` graphics and mesh pipelines.
+    Compute,
     /// Bypass native admission for every native shader that has no hard guard
     /// requirements or unspecialized `PFMips`/`PFInactive` wrappers.
     Off,
@@ -57,6 +92,7 @@ impl AdmissionMode {
         match raw.trim().to_ascii_lowercase().as_str() {
             "" | "auto" => Some(Self::Auto),
             "1" | "on" | "true" | "yes" | "strict" => Some(Self::Strict),
+            "compute" | "cs" => Some(Self::Compute),
             "0" | "off" | "false" | "no" | "none" => Some(Self::Off),
             _ => None,
         }
@@ -211,12 +247,19 @@ pub(crate) fn is_compat_compute_shader(shader: &CompiledShader) -> bool {
 
 #[inline]
 fn has_hard_guards(access: &[ResourceAccess], has_axis_guard: bool) -> bool {
+    // Descriptor-table `guarded_index()` and ordinary `indexed_draw` entries
+    // check `MARKER`/`TAG` and fall straight through to raw `PFTable` slots
+    // (or `pf_dense_page`) when given an untagged root buffer. Raster-ordered
+    // (`PFOrderedRoot`) bindings share the raw root buffer and wire
+    // `ordered_native_va()` / `sync_fragment_rov_table()` independently of
+    // admission. Direct-heap (`guarded_heap()`) entries and
+    // `experimental-prepared-gradients` sparse fragments dereference
+    // `PFIndexedDispatch*` unconditionally and remain hard-guarded.
     has_axis_guard
         || access.iter().any(|a| {
-            a.guarded_index()
-                || a.guarded_heap()
-                || a.indexed_draw.is_some()
-                || a.raster_ordered
+            a.guarded_heap()
+                || (cfg!(feature = "experimental-prepared-gradients")
+                    && a.indexed_draw.is_some())
                 || a.kind == ResourceKind::AccelerationStructure
         })
 }
@@ -253,6 +296,13 @@ fn has_projection_candidate(access: &[ResourceAccess]) -> bool {
     })
 }
 
+pub(crate) fn has_projection_candidate_shader(shader: &CompiledShader) -> bool {
+    matches!(
+        &shader.native_bindings,
+        Some(NativeBindings::Dxil(access)) if has_projection_candidate(access)
+    )
+}
+
 /// Specialization bits required to compile out `PFMips` / `PFInactive` wrapper
 /// prologues when binding the raw root buffer directly on a bypassed compute
 /// dispatch (`0` when the shader declares neither wrapper).
@@ -283,7 +333,9 @@ pub(crate) fn initial_compute_admission(
     has_axis_guard: bool,
     can_specialize_flags: bool,
 ) -> u8 {
-    if !shader.producer.is_native() || mode == AdmissionMode::Strict {
+    if !shader.producer.is_native()
+        || matches!(mode, AdmissionMode::Strict | AdmissionMode::Compute)
+    {
         return ADMIT_ALWAYS;
     }
     if mode == AdmissionMode::Auto && !is_compat_compute_shader(shader) {
@@ -296,16 +348,26 @@ pub(crate) fn initial_compute_admission(
         return ADMIT_ALWAYS;
     }
     let (has_mip, has_inactive) = wrapper_guards(access);
+    // Under `Auto`, probe projection-candidate compute pipelines once while no
+    // compute table projection has been observed; once any compute group uses a
+    // projection, pin projection candidates to `ADMIT_ALWAYS` so later
+    // dispatches that bind mismatched views still receive projection.
+    let proj = has_projection_candidate(access);
+    let pin_proj = mode == AdmissionMode::Auto && proj && saw_compute_projection();
     if has_mip || has_inactive {
-        if !can_specialize_flags {
+        if !can_specialize_flags || pin_proj {
             return ADMIT_ALWAYS;
         }
         return if mode == AdmissionMode::Off { DIRECT_ALWAYS } else { PROBE_FIRST };
     }
-    if mode == AdmissionMode::Off || !has_projection_candidate(access) {
+    if mode == AdmissionMode::Off {
         DIRECT_ALWAYS
-    } else {
+    } else if pin_proj {
+        ADMIT_ALWAYS
+    } else if proj || access.iter().any(|a| a.guarded_index()) {
         PROBE_FIRST
+    } else {
+        DIRECT_ALWAYS
     }
 }
 
@@ -313,8 +375,9 @@ pub(crate) fn initial_compute_admission(
 /// `MeshPipeline` at compile time.
 ///
 /// Mixed native/MSC pipelines, strict/debug-faults stages, hard-guarded stages,
-/// and pipelines with pipeline-level guards (ROV, ordered routing, vertex check,
-/// `view_lod`, GS/tess emulation, fragment visibility/filters) stay `ADMIT_ALWAYS`.
+/// and pipelines with pipeline-level guards (`view_lod`, GS/tess emulation,
+/// fragment visibility/filters) stay `ADMIT_ALWAYS`. ROV/ordered-route draws
+/// wire `ordered_native_va()` and `sync_fragment_rov_table()` unconditionally.
 /// Under `AdmissionMode::Auto`, pipelines touching candidate projections or
 /// texture descriptor tables start in `PROBE_FIRST` so any view projection or
 /// RTV-feedback `draw_copy` is observed on the first draw before promoting.
@@ -333,7 +396,9 @@ pub(crate) fn initial_graphics_admission<'a>(
             return ADMIT_ALWAYS;
         }
         any_native = true;
-        if mode == AdmissionMode::Auto && !is_compat_native_shader(stage) {
+        if matches!(mode, AdmissionMode::Auto | AdmissionMode::Compute)
+            && !is_compat_native_shader(stage)
+        {
             return ADMIT_ALWAYS;
         }
         let Some(NativeBindings::Dxil(access)) = &stage.native_bindings else {
@@ -348,14 +413,16 @@ pub(crate) fn initial_graphics_admission<'a>(
         }
         needs_probe |= has_projection_candidate(access)
             || access.iter().any(|a| {
-                matches!(a.binding, nd::Binding::Table { .. })
-                    && a.kind.texture_component().is_some()
+                a.guarded_index()
+                    || a.indexed_draw.is_some()
+                    || (matches!(a.binding, nd::Binding::Table { .. })
+                        && a.kind.texture_component().is_some())
             });
     }
     if !any_native {
         return ADMIT_ALWAYS;
     }
-    if mode == AdmissionMode::Off || !needs_probe {
+    if matches!(mode, AdmissionMode::Off | AdmissionMode::Compute) || !needs_probe {
         DIRECT_ALWAYS
     } else {
         PROBE_FIRST
@@ -393,7 +460,9 @@ pub(crate) fn snapshot_needs_admission(
     spec_flags: u32,
     needs_projection: bool,
 ) -> bool {
-    if !shader.producer.is_native() || mode == AdmissionMode::Strict {
+    if !shader.producer.is_native()
+        || matches!(mode, AdmissionMode::Strict | AdmissionMode::Compute)
+    {
         return true;
     }
     if mode == AdmissionMode::Auto && !is_compat_compute_shader(shader) {
@@ -458,6 +527,8 @@ mod tests {
         assert_eq!(AdmissionMode::parse("1"), Some(AdmissionMode::Strict));
         assert_eq!(AdmissionMode::parse("on"), Some(AdmissionMode::Strict));
         assert_eq!(AdmissionMode::parse("strict"), Some(AdmissionMode::Strict));
+        assert_eq!(AdmissionMode::parse("compute"), Some(AdmissionMode::Compute));
+        assert_eq!(AdmissionMode::parse("cs"), Some(AdmissionMode::Compute));
         assert_eq!(AdmissionMode::parse("0"), Some(AdmissionMode::Off));
         assert_eq!(AdmissionMode::parse("off"), Some(AdmissionMode::Off));
         assert_eq!(AdmissionMode::parse("none"), Some(AdmissionMode::Off));
@@ -563,8 +634,9 @@ mod tests {
         assert_eq!(initial_compute_admission(AdmissionMode::Auto, &dbg, false, true), ADMIT_ALWAYS);
         // Compat with no guards/projections goes straight to DirectAlways under Auto.
         assert_eq!(initial_compute_admission(AdmissionMode::Auto, &compat, false, true), DIRECT_ALWAYS);
-        // Explicit Strict overrides Compat.
+        // Explicit Strict and Compute keep compute admitted.
         assert_eq!(initial_compute_admission(AdmissionMode::Strict, &compat, false, true), ADMIT_ALWAYS);
+        assert_eq!(initial_compute_admission(AdmissionMode::Compute, &compat, false, true), ADMIT_ALWAYS);
         // Axis guard or Off still preserves hard-guard admission.
         assert_eq!(initial_compute_admission(AdmissionMode::Off, &compat, true, true), ADMIT_ALWAYS);
         assert_eq!(initial_compute_admission(AdmissionMode::Off, &strict, false, true), DIRECT_ALWAYS);
@@ -653,10 +725,42 @@ mod tests {
             initial_compute_admission(AdmissionMode::Auto, &mip_shader, false, false),
             ADMIT_ALWAYS
         );
+        reset_compute_projection_for_test();
+        // Fixed 2D texture SRVs probe once under Auto until a compute table
+        // projection is observed, after which Auto pins projection candidates.
         assert_eq!(
             initial_compute_admission(AdmissionMode::Auto, &mip_shader, false, true),
             PROBE_FIRST
         );
+        let mut mip_3d = tex_table(
+            Some(nd::mip::Guard {
+                sampler: nd::Binding::Table { offset: 8, index: 0 },
+                level: nd::mip::Level::Fixed(0),
+            }),
+            None,
+        );
+        mip_3d.kind = ResourceKind::Texture3d { component: 9 };
+        let mip_3d_shader = make_shader(ShaderProducer::NativeDxil, "{\"compat\":true}", vec![mip_3d]);
+        assert_eq!(
+            initial_compute_admission(AdmissionMode::Auto, &mip_3d_shader, false, true),
+            PROBE_FIRST
+        );
+        assert!(has_projection_candidate_shader(&mip_shader));
+        assert!(!has_projection_candidate_shader(&mip_3d_shader));
+        note_compute_projection();
+        assert_eq!(
+            initial_compute_admission(AdmissionMode::Auto, &mip_shader, false, true),
+            ADMIT_ALWAYS
+        );
+        assert_eq!(
+            initial_compute_admission(AdmissionMode::Auto, &mip_3d_shader, false, true),
+            PROBE_FIRST
+        );
+        assert_eq!(
+            initial_compute_admission(AdmissionMode::Off, &mip_shader, false, true),
+            DIRECT_ALWAYS
+        );
+        reset_compute_projection_for_test();
         assert_eq!(
             initial_compute_admission(AdmissionMode::Off, &mip_shader, false, true),
             DIRECT_ALWAYS
@@ -698,8 +802,76 @@ mod tests {
             PROBE_FIRST
         );
         assert_eq!(
+            initial_graphics_admission(AdmissionMode::Compute, [&vs_compat, &ps_tex], false),
+            DIRECT_ALWAYS
+        );
+        assert_eq!(
+            initial_graphics_admission(AdmissionMode::Compute, [&vs_compat, &ps_strict], false),
+            ADMIT_ALWAYS
+        );
+        assert_eq!(
             initial_graphics_admission(AdmissionMode::Off, [&vs_compat, &ps_tex], false),
             DIRECT_ALWAYS
+        );
+
+        // Table-bound indexed SRV/raw accesses support untagged raw-root fallback:
+        // probe once under Auto, bypass under Off, keep Admitted for Strict/heap.
+        let mut idx_tbl = tex_table(None, None);
+        idx_tbl.guarded_texture = true;
+        idx_tbl.count = Some(64);
+        let cs_idx = make_shader(ShaderProducer::NativeDxil, "{\"compat\":true}", vec![idx_tbl.clone()]);
+        assert_eq!(initial_compute_admission(AdmissionMode::Auto, &cs_idx, false, true), PROBE_FIRST);
+        assert_eq!(initial_compute_admission(AdmissionMode::Off, &cs_idx, false, true), DIRECT_ALWAYS);
+        assert_eq!(initial_compute_admission(AdmissionMode::Strict, &cs_idx, false, true), ADMIT_ALWAYS);
+        let cs_idx_strict = make_shader(ShaderProducer::NativeDxil, "", vec![idx_tbl.clone()]);
+        assert_eq!(initial_compute_admission(AdmissionMode::Auto, &cs_idx_strict, false, true), ADMIT_ALWAYS);
+
+        let mut idx_heap = idx_tbl.clone();
+        idx_heap.binding = nd::Binding::Heap { index: 0 };
+        idx_heap.count = None;
+        let cs_heap = make_shader(ShaderProducer::NativeDxil, "{\"compat\":true}", vec![idx_heap]);
+        assert_eq!(initial_compute_admission(AdmissionMode::Auto, &cs_heap, false, true), ADMIT_ALWAYS);
+        assert_eq!(initial_compute_admission(AdmissionMode::Off, &cs_heap, false, true), ADMIT_ALWAYS);
+
+        let mut idx_draw = idx_tbl;
+        idx_draw.indexed_draw = Some(ShaderStage::Fragment);
+        let mut ps_idx = ps_compat.clone();
+        ps_idx.native_bindings = Some(NativeBindings::Dxil(vec![idx_draw]));
+        let want_draw_auto = if cfg!(feature = "experimental-prepared-gradients") {
+            ADMIT_ALWAYS
+        } else {
+            PROBE_FIRST
+        };
+        assert_eq!(
+            initial_graphics_admission(AdmissionMode::Auto, [&vs_compat, &ps_idx], false),
+            want_draw_auto
+        );
+
+        let mut rov = tex_table(None, None);
+        rov.class = dxil_metal::DescriptorRangeType::Uav;
+        rov.read = true;
+        rov.write = true;
+        rov.sampled = false;
+        rov.raster_ordered = true;
+        let mut ps_rov = ps_compat.clone();
+        ps_rov.native_bindings = Some(NativeBindings::Dxil(vec![rov.clone()]));
+        assert_eq!(
+            initial_graphics_admission(AdmissionMode::Auto, [&vs_compat, &ps_rov], false),
+            PROBE_FIRST
+        );
+        assert_eq!(
+            initial_graphics_admission(AdmissionMode::Off, [&vs_compat, &ps_rov], false),
+            DIRECT_ALWAYS
+        );
+        assert_eq!(
+            initial_graphics_admission(AdmissionMode::Strict, [&vs_compat, &ps_rov], false),
+            ADMIT_ALWAYS
+        );
+        let mut ps_rov_strict = ps_strict.clone();
+        ps_rov_strict.native_bindings = Some(NativeBindings::Dxil(vec![rov]));
+        assert_eq!(
+            initial_graphics_admission(AdmissionMode::Auto, [&vs_compat, &ps_rov_strict], false),
+            ADMIT_ALWAYS
         );
     }
 }

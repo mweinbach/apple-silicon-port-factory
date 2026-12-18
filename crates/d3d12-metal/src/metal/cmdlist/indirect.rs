@@ -1498,7 +1498,7 @@ impl CommandList {
             && !gfx_rov
             // The checked vertex pair needs a device barrier between
             // entries for every GPU-expanded command.
-            && !self.gfx.pso.as_ref().is_some_and(|p| p.vertex_check.is_some())
+            && !self.gfx.pso.as_ref().is_some_and(|p| p.admits_native() && p.vertex_check.is_some())
             && (l.needs_expansion(count.is_some()) || pred.is_some())
             && l.vb_offsets.len() <= indirect_icb::MAX_VBO
             && indirect_icb::use_for_expansion(l)?

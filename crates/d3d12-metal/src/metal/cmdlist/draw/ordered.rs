@@ -118,7 +118,14 @@ impl CommandList {
         })?;
         // Keep the original IA inputs in admission even though the emitted
         // Metal draws use pulled vertices and non-indexed triples.
-        self.record_native_graphics(index.is_some(), &[])?;
+        if self.admits_native_graphics() || self.pending_depth() {
+            self.record_native_graphics(index.is_some(), &[])?;
+        } else {
+            if self.native_checks.is_some() {
+                self.opaque_depth_work();
+            }
+            self.finish_native_reads();
+        }
         if triangles == 0 {
             return Ok(());
         }

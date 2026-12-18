@@ -79,6 +79,16 @@ impl Registration {
         fact: Fact,
         counter: Option<&Registration>,
     ) -> Generation {
+        if let Some(live) = super::live_read() {
+            if let Some(p) = live.views.get(&key).and_then(|records| {
+                records
+                    .live
+                    .iter()
+                    .find(|p| Arc::ptr_eq(&p.owner, &self.owner) && p.fact == fact)
+            }) {
+                return p.generation;
+            }
+        }
         let mut live = super::registry().write().unwrap();
         let records = live.views.entry(key).or_default();
         if let Some(p) = records

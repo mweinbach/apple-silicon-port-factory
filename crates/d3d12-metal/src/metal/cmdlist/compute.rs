@@ -13,7 +13,10 @@ use crate::metal::pipeline::{
     resolve_pso_hk_profile, ComputeBind, ComputePipeline, HandleKindProfile, READS_TEX,
 };
 use crate::metal::resource;
-use objc2_metal::{MTL4ArgumentTable, MTL4ComputeCommandEncoder, MTLSize, MTLStages};
+use objc2_metal::{
+    MTL4ArgumentTable, MTL4CommandEncoder, MTL4ComputeCommandEncoder, MTL4VisibilityOptions,
+    MTLSize, MTLStages,
+};
 use std::sync::Arc;
 
 /// The heaps selected by SetDescriptorHeaps. Capture identity on the
@@ -211,7 +214,11 @@ impl CommandList {
             return self.execute_indirect(&layout, 1, args, None, None);
         }
         let native = pso.shader.producer.is_native();
-        let (admit_native, admission_probe) = pso.admission_probe();
+        let (admit_native, admission_probe) = if native && self.pending_depth() {
+            (true, None)
+        } else {
+            pso.admission_probe()
+        };
         if admit_native {
             self.record_native_bindings(
                 crate::metal::native::GroupKind::Compute,
@@ -230,6 +237,33 @@ impl CommandList {
             // that already carry strict native checks, without allocating a new
             // admission Plan on pure-compat direct command lists.
             self.opaque_depth_work();
+        }
+        if !admit_native
+            && native
+            && crate::metal::native::compat_relaxed_placements()
+            && !self.bar.needs_barrier
+            && !self.is_copy_queue_light()
+        {
+            // Prevent concurrent overlap between consecutive dispatches inside
+            // an already-open untracked Metal 4 compute encoder without
+            // splitting the encoder or forcing a full queue-stage sync against
+            // earlier render passes (`needs_barrier`).
+            let emitted = if let super::Encoder::Compute(ref e) = self.enc {
+                e.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(
+                    super::state::COMPUTE_STAGES,
+                    super::state::COMPUTE_STAGES,
+                    MTL4VisibilityOptions::Device,
+                );
+                stats::inc(&stats::c::enc_barrier);
+                true
+            } else {
+                false
+            };
+            if emitted {
+                self.ib.ib_obl.clear();
+                self.ib.ib_obl_all = false;
+                self.ib_reset_tight();
+            }
         }
         self.flush_icb_prepass_if_pending();
         let indirect = if admit_native {

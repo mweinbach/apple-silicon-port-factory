@@ -34,7 +34,7 @@ mod validate;
 mod view_lod;
 mod views;
 
-pub(super) use registry::{native_sampler_layout, BufferAddress, ColorClear, FragmentPipeline, RecordedResource};
+pub(super) use registry::{compat_relaxed_placements, native_sampler_layout, BufferAddress, ColorClear, FragmentPipeline, RecordedResource};
 pub(super) use registry::draw_copy;
 pub(super) use registry::render_load;
 #[cfg(target_os = "macos")]

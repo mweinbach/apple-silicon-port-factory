@@ -1537,9 +1537,12 @@ impl GraphicsPipeline {
             PipelineBuildReason::Create,
             build_meta,
         );
-        let has_vs_native_spec =
-            ordered_route.is_none() && crate::metal::native::shader_has_native_spec(&vs);
-        let has_ps_native_spec = ordered_route.is_none()
+        let gfx_spec = crate::metal::native::spec::gfx_native_spec_enabled();
+        let has_vs_native_spec = gfx_spec
+            && ordered_route.is_none()
+            && crate::metal::native::shader_has_native_spec(&vs);
+        let has_ps_native_spec = gfx_spec
+            && ordered_route.is_none()
             && ps.as_deref().is_some_and(crate::metal::native::shader_has_native_spec);
         // Derive this from the original fragment on every creation path,
         // even when the stage library and device pipeline came from disk.
@@ -1549,13 +1552,13 @@ impl GraphicsPipeline {
             .filter(|_| {
                 ordered_route.is_none() && d.ps.is_some_and(super::dxil_hk::only_ordinary_samples)
             });
+        // ROV and `ordered_route` wire `ordered_native_va()` and
+        // `sync_fragment_rov_table()` unconditionally on the draw path, so they
+        // do not require submission-time admission in `Profile::Compat`.
         let init_admission = crate::metal::native::policy::initial_graphics_admission(
             crate::metal::native::AdmissionMode::active(),
             std::iter::once(vs.as_ref()).chain(ps.as_deref()),
-            ordered_route.is_some()
-                || vertex_check.is_some()
-                || view_lod.is_some()
-                || ps.as_deref().is_some_and(super::reflection::cached_metallib_uses_rov_uniform),
+            view_lod.is_some(),
         );
         let (icb_desc, tbuf_spec) = if needs_tbuf_spec_tracker(has_tbuf_r, has_tbuf_w, read_vol, write_vol)
             || has_vs_native_spec
@@ -2412,8 +2415,9 @@ impl GraphicsPipeline {
             PipelineBuildReason::Create,
             build_meta,
         );
-        let has_vs_native_spec = crate::metal::native::shader_has_native_spec(&vs);
-        let has_ps_native_spec = crate::metal::native::shader_has_native_spec(&ps);
+        let gfx_spec = crate::metal::native::spec::gfx_native_spec_enabled();
+        let has_vs_native_spec = gfx_spec && crate::metal::native::shader_has_native_spec(&vs);
+        let has_ps_native_spec = gfx_spec && crate::metal::native::shader_has_native_spec(&ps);
         let (icb_desc, tbuf_spec) =
             if needs_tbuf_spec_tracker(has_tbuf_r, has_tbuf_w, read_vol, write_vol)
                 || has_vs_native_spec

@@ -2152,7 +2152,7 @@ impl CommandList {
             && self.batch_targets_compatible()
             && !self.check_batched_draw_uav_hazard(false)
             && !self.gfx.pso.as_ref().is_some_and(|p| {
-                p.ps_uses_rov || p.ordered_route.is_some() || p.vertex_check.is_some()
+                p.ps_uses_rov || p.ordered_route.is_some() || (p.admits_native() && p.vertex_check.is_some())
             })
         {
             let (pso, prim, dyn_idx, mut bind, deferred_meta) =
@@ -2314,7 +2314,7 @@ impl CommandList {
             && self.batch_targets_compatible()
             && !self.check_batched_draw_uav_hazard(true)
             && !self.gfx.pso.as_ref().is_some_and(|p| {
-                p.ps_uses_rov || p.ordered_route.is_some() || p.vertex_check.is_some()
+                p.ps_uses_rov || p.ordered_route.is_some() || (p.admits_native() && p.vertex_check.is_some())
             })
         {
             let (pso, prim, dyn_idx, mut bind, deferred_meta) =
@@ -2414,7 +2414,7 @@ impl CommandList {
             self.note_pipeline_stats_mesh(x, y, z);
             return Ok(());
         }
-        self.record_native_mesh(&[])?;
+        self.record_native_mesh(&[], true)?;
         let (e, p) = self.begin_mesh(false)?;
         crate::mesh::encode_dispatch(&e, &p, x, y, z)?;
         self.note_pipeline_stats_mesh(x, y, z);
@@ -2426,10 +2426,11 @@ impl CommandList {
     pub(super) fn record_native_mesh(
         &mut self,
         patches: &[crate::metal::indirect::RootPatch],
+        direct: bool,
     ) -> Result<(), String> {
         let p = self.gfx.mesh.as_ref().ok_or("DispatchMesh without a mesh PSO")?;
         let native = p.mesh.producer.is_native();
-        let (admit_native, admission_probe) = if patches.is_empty() {
+        let (admit_native, admission_probe) = if direct && patches.is_empty() && !self.pending_depth() {
             p.admission_probe()
         } else {
             (native, None)

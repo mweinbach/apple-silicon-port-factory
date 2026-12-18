@@ -114,6 +114,9 @@ impl Activity {
         if lo >= hi {
             return Err("empty placed allocation span".into());
         }
+        if super::compat_relaxed_placements() {
+            return Ok(());
+        }
         if let Some(((_, start), last)) =
             self.overlaps(heap, lo, hi).find(|(_, v)| !v.permits(owner))
         {
@@ -135,6 +138,12 @@ impl Activity {
     }
 
     pub(super) fn access(&mut self, r: Range) -> Result<(), String> {
+        if r.lo >= r.hi {
+            return Err("empty placed allocation span".into());
+        }
+        if super::compat_relaxed_placements() {
+            return Ok(());
+        }
         let Range {
             heap,
             lo,

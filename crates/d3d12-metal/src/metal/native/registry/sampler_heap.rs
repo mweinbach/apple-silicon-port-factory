@@ -19,7 +19,7 @@ impl Registry {
     pub(in crate::metal::native) fn sampler(&self, slot: Slot, addr: Option<usize>) -> Fact {
         if let Some(addr) = addr {
             if let Some(fact) = self.sampler_heaps.get(addr, slot.to_bytes())? {
-                return Ok(*fact);
+                return Ok(fact);
             }
         }
         *self
@@ -47,13 +47,13 @@ pub fn new(count: u32, visible: bool, label: &str) -> Result<DescriptorHeap, Str
 unsafe fn store(dst: usize, entry: Option<(Entry, &SamplerDesc)>) {
     let bytes = entry.map_or([0; size_of::<Entry>()], |(b, _)| b);
     if let Some(live) = LIVE.get() {
-        let mut live = live.write().unwrap();
-        unsafe { (dst as *mut Entry).write_unaligned(bytes) };
-        if live.sampler_heaps.contains(dst) {
-            let fact = entry
-                .ok_or("sampler creation failed")
-                .and_then(|(_, d)| sampler_fact(d));
-            live.sampler_heaps.put(dst, bytes, fact);
+        let live = live.read().unwrap();
+        unsafe {
+            live.sampler_heaps.write_and_put(dst, bytes, || {
+                entry
+                    .ok_or("sampler creation failed")
+                    .and_then(|(_, d)| sampler_fact(d))
+            });
         }
     } else {
         unsafe { (dst as *mut Entry).write_unaligned(bytes) };
@@ -95,7 +95,7 @@ pub unsafe fn copy(dst: usize, src: usize, count: usize) {
         return;
     }
     if let Some(live) = LIVE.get() {
-        unsafe { live.write().unwrap().sampler_heaps.copy(dst, src, count) };
+        unsafe { live.read().unwrap().sampler_heaps.copy(dst, src, count) };
     } else {
         unsafe { std::ptr::copy(src as *const Entry, dst as *mut Entry, count) };
     }

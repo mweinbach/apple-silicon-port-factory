@@ -67,7 +67,7 @@ pub(in crate::metal) struct Pipeline {
     pub(in crate::metal) proof: Option<DispatchUses>,
     pub(in crate::metal) stores: Option<Arc<dxil_metal::native_dxil::ImageStores>>,
     pub(in crate::metal) tiles: Option<Arc<dxil_metal::native_dxil::TiledStores>>,
-    heap_directory: bool,
+    pub(in crate::metal) heap_directory: bool,
     shader: Arc<CompiledShader>,
     pso: Retained<MtlComputePipeline>,
     root: u128,

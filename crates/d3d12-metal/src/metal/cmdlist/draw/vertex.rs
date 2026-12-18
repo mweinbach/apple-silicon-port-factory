@@ -61,7 +61,7 @@ impl CommandList {
         index: Option<(u64, u32, IndexFormat)>,
         issue: impl Fn(),
     ) -> Result<(), String> {
-        if let Some(check) = &p.vertex_check {
+        if let Some(check) = p.admits_native().then_some(p.vertex_check.as_ref()).flatten() {
             let raster = p.active_pso()?;
             let order = |after, before| {
                 e.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(

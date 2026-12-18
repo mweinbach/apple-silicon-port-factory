@@ -180,6 +180,7 @@ impl ColorClear {
         let size = image.clear_size(format)?;
         if !r.may_alias_placed()
             || !super::native_sampler_layout()
+            || super::compat_relaxed_placements()
             || placement(owner).is_none()
             || d.Dimension != dim::TEXTURE2D
             || d.Layout != 0

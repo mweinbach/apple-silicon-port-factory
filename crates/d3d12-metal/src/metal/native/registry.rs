@@ -50,8 +50,8 @@ use objc2_metal::{MTLAllocation, MTLBuffer, MTLTextureUsage};
 use std::{
     collections::{BTreeMap, HashMap},
     sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex, OnceLock, RwLock, Weak,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, Weak,
     },
 };
 
@@ -84,10 +84,10 @@ pub(in crate::metal) fn native_sampler_layout() -> bool {
     if crate::metal::dispatch_snapshot::registering_native_replay() {
         return true;
     }
-    strict_native()
+    native_policy()
 }
 
-pub(super) fn strict_native() -> bool {
+fn native_policy() -> bool {
     if let Some(bundle) = dxil_metal::precompiled::active() {
         return bundle.policy() == CompilerPolicy::Native;
     }
@@ -106,6 +106,34 @@ pub(super) fn strict_native() -> bool {
         crate::metal::env_canonical_or_alias("PORT_SHADER_FINGERPRINT", "AW2_SHADER_FINGERPRINT")
             .and_then(|s| CompilerPolicy::from_namespace(s.trim())) == Some(CompilerPolicy::Native)
     })
+}
+
+#[inline]
+const fn relaxed_placements_for(
+    mode: super::policy::AdmissionMode,
+    profile: dxil_metal::native_dxil::Profile,
+) -> bool {
+    !matches!(mode, super::policy::AdmissionMode::Strict)
+        && matches!(profile, dxil_metal::native_dxil::Profile::Compat)
+}
+
+/// True when `Profile::Compat` runs with dynamic/off admission so placed-
+/// resource aliasing follows the MSC Metal 4 barrier path instead of strict
+/// per-submission D3D12 aliasing-barrier and depth-history tracking.
+/// `Profile::Strict` (the default), `Profile::DebugFaults`, and
+/// `PORT_NATIVE_ADMISSION=strict` always return `false`.
+#[inline]
+pub(in crate::metal) fn compat_relaxed_placements() -> bool {
+    static RELAXED: OnceLock<bool> = OnceLock::new();
+    *RELAXED.get_or_init(|| {
+        let profile = dxil_metal::native_dxil::Profile::from_env()
+            .unwrap_or(dxil_metal::native_dxil::Profile::Strict);
+        relaxed_placements_for(super::policy::AdmissionMode::active(), profile)
+    })
+}
+
+pub(super) fn strict_native() -> bool {
+    native_policy() && !compat_relaxed_placements()
 }
 
 /// One lease for the backing allocation and all its views. The original
@@ -281,12 +309,11 @@ impl BoundHeap {
         Some(live.bound_heap(self, heap_kind::CBV_SRV_UAV).ok()?.count)
     }
 
-    /// Read one 24-byte descriptor entry at `gpu_va` if `self` is a live bound
-    /// heap of `kind` and `gpu_va` is an aligned in-bounds slot. Callers must
-    /// only invoke this for D3D12 non-volatile descriptors (`DESCRIPTORS_VOLATILE == 0`).
-    pub(super) fn read_entry(self, kind: u32, gpu_va: u64) -> Option<Slot> {
-        let lock = LIVE.get()?;
-        let live = lock.read().unwrap();
+    /// Read one 24-byte descriptor entry at `gpu_va` using an already-held
+    /// shared registry guard. Callers must only invoke this for D3D12
+    /// non-volatile descriptors (`DESCRIPTORS_VOLATILE == 0`).
+    #[inline]
+    pub(super) fn read_entry_in(self, live: &Registry, kind: u32, gpu_va: u64) -> Option<Slot> {
         let heap = live.bound_heap(self, kind).ok()?;
         if heap.owner.released() {
             return None;
@@ -305,25 +332,18 @@ impl BoundHeap {
     }
 }
 
-/// True when `va` uniquely identifies a live non-aliasing buffer containing at
-/// least `bytes` bytes starting at `va`.
-pub(super) fn buffer_covers_va(va: u64, bytes: u64) -> bool {
-    let Some(lock) = LIVE.get() else {
-        return false;
-    };
-    let live = lock.read().unwrap();
-    let Ok((start, len, owner)) = live.unique_buffer(va) else {
-        return false;
-    };
-    !owner.released() && va >= start && len.saturating_sub(va - start) >= bytes
+/// Acquire a shared read guard on the live registry if initialized.
+#[inline]
+pub(super) fn live_read() -> Option<RwLockReadGuard<'static, Registry>> {
+    LIVE.get().map(|l| l.read().unwrap())
 }
 
 pub(in crate::metal) fn bound_heaps(bases: [u64; 2]) -> [BoundHeap; 2] {
-    let live = LIVE.get().map(|r| r.read().unwrap());
-    bases.map(|base| BoundHeap {
-        base,
-        generation: live.as_ref().and_then(|r| r.heaps.get(&base)).map(|h| h.owner.generation),
-    })
+    let live = live_read();
+    match live.as_deref() {
+        Some(r) => r.bound_heaps(bases),
+        None => bases.map(|base| BoundHeap { base, generation: None }),
+    }
 }
 
 #[derive(Default)]
@@ -347,6 +367,34 @@ pub(super) struct Registry {
 }
 
 impl Registry {
+    #[inline]
+    pub(super) fn bound_heaps(&self, bases: [u64; 2]) -> [BoundHeap; 2] {
+        bases.map(|base| BoundHeap {
+            base,
+            generation: self.heaps.get(&base).map(|h| h.owner.generation),
+        })
+    }
+
+    /// True when `va` uniquely identifies a live non-aliasing buffer containing
+    /// at least `bytes` bytes starting at `va`.
+    #[inline]
+    pub(super) fn buffer_covers_va(&self, va: u64, bytes: u64) -> bool {
+        let Ok((start, len, owner)) = self.unique_buffer(va) else {
+            return false;
+        };
+        !owner.released() && va >= start && len.saturating_sub(va - start) >= bytes
+    }
+
+    #[inline]
+    pub(super) fn has_sampler_id(&self, id: u64) -> bool {
+        self.sampler_ids.contains_key(&id)
+    }
+
+    #[inline]
+    pub(super) fn sampler_id_count(&self) -> usize {
+        self.sampler_ids.len()
+    }
+
     pub(super) fn publish_sampler_id(&mut self, id: u64) {
         let next = self.sampler_ids.len();
         self.sampler_ids.entry(id).or_insert(next);
@@ -364,11 +412,33 @@ impl Registry {
     }
 }
 
+static PUBLISHED_SAMPLER_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+pub(super) fn note_sampler_published(count: usize) {
+    PUBLISHED_SAMPLER_COUNT.store(count, Ordering::Release);
+}
+
 // Snapshot before encoding each operation. An indirect sampler ID first
 // created later can silently select a different filter on already encoded
 // work. MTLSamplerState is not an allocation we can add to a residency set.
+#[inline]
 pub(super) fn published_sampler_count() -> usize {
-    registry().read().unwrap().sampler_ids.len()
+    PUBLISHED_SAMPLER_COUNT.load(Ordering::Acquire)
+}
+
+#[test]
+fn relaxed_placements_only_for_compat_without_strict_admission() {
+    use super::policy::AdmissionMode as Mode;
+    use dxil_metal::native_dxil::Profile;
+    assert!(!relaxed_placements_for(Mode::Auto, Profile::Strict));
+    assert!(!relaxed_placements_for(Mode::Off, Profile::Strict));
+    assert!(!relaxed_placements_for(Mode::Auto, Profile::DebugFaults));
+    assert!(!relaxed_placements_for(Mode::Strict, Profile::Compat));
+    assert!(relaxed_placements_for(Mode::Auto, Profile::Compat));
+    assert!(relaxed_placements_for(Mode::Compute, Profile::Compat));
+    assert!(!relaxed_placements_for(Mode::Compute, Profile::Strict));
+    assert!(relaxed_placements_for(Mode::Off, Profile::Compat));
 }
 
 #[test]
@@ -491,8 +561,10 @@ impl RecordedResource {
 
     pub(super) fn access(&self, keep: &mut Pins) -> Result<(), String> {
         if let Some(r) = self.retain(keep)? {
-            keep.activity.access(r)?;
-            keep.depth.touch(r);
+            if !compat_relaxed_placements() {
+                keep.activity.access(r)?;
+                keep.depth.touch(r);
+            }
         }
         Ok(())
     }
@@ -511,7 +583,7 @@ impl AliasingBarrier {
     /// A bridge that replays commands asynchronously needs to observe
     /// admission for a barrier-only list, even if no shader is selected.
     pub fn admission_enabled() -> bool {
-        enabled()
+        enabled() && !compat_relaxed_placements()
     }
 
     pub fn new(before: Option<&Resource>, after: Option<&Resource>) -> Self {

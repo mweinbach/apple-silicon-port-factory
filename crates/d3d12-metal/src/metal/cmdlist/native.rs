@@ -106,12 +106,20 @@ impl CommandList {
     /// second placement can be created after Close and used in another list.
     #[inline]
     pub(in crate::metal) fn placed_access(&mut self, r: &Resource) {
-        if r.placed_in.is_some() && r.native.is_some() {
+        if r.placed_in.is_some()
+            && r.native.is_some()
+            && !native::compat_relaxed_placements()
+        {
             self.native_checks
                 .get_or_insert_with(Default::default)
                 .steps
                 .push(Step::Access(RecordedResource::capture(r)));
         }
+    }
+
+    #[inline]
+    pub(super) fn pending_depth(&self) -> bool {
+        self.native_checks.as_ref().is_some_and(|p| p.pending_depth())
     }
 
     #[inline]
@@ -184,7 +192,13 @@ impl CommandList {
         indexed: bool,
     ) -> Result<(Option<u64>, Range<usize>, Option<usize>), String> {
         let native = self.native_graphics();
-        let (admit_native, admission_probe) = self.graphics_admission_probe();
+        // While a placed depth clear is deferred, keep native draws tracked so
+        // they do not trigger `opaque_depth_work()` before the deferred clear.
+        let (admit_native, admission_probe) = if native && self.pending_depth() {
+            (true, None)
+        } else {
+            self.graphics_admission_probe()
+        };
         if !admit_native {
             if !native || self.native_checks.is_some() {
                 self.opaque_depth_work();
@@ -258,28 +272,73 @@ impl CommandList {
         args: BufferAddress,
         count: Option<BufferAddress>,
     ) -> Result<bool, String> {
-        let compute = match l.work {
-            Work::Dispatch
-                if self
+        let (compute, admission_probe) = match l.work {
+            Work::Dispatch => {
+                let Some(p) = self
                     .compute_pso
                     .as_ref()
-                    .is_some_and(|p| p.shader.producer.is_native()) =>
-            {
-                true
+                    .filter(|p| p.shader.producer.is_native())
+                else {
+                    self.opaque_depth_work();
+                    return Ok(false);
+                };
+                // Keep compute pipelines with `PFMips`/`PFInactive` wrappers on
+                // indirect admission because indirect encoding does not re-bind
+                // the direct-root specialized variant.
+                let (admit, probe) = if p.direct_wrapper_flags() == 0 && !self.pending_depth() {
+                    p.admission_probe()
+                } else {
+                    (true, None)
+                };
+                if !admit {
+                    if self.native_checks.is_some() {
+                        self.opaque_depth_work();
+                    }
+                    return Ok(false);
+                }
+                (true, if l.patches.is_empty() { probe } else { None })
             }
-            Work::Draw | Work::DrawIndexed if self.native_graphics() => false,
-            Work::DispatchMesh
-                if self
+            Work::Draw | Work::DrawIndexed => {
+                if !self.native_graphics() {
+                    self.opaque_depth_work();
+                    return Ok(false);
+                }
+                let (admit, probe) = if self.pending_depth() {
+                    (true, None)
+                } else {
+                    self.graphics_admission_probe()
+                };
+                if !admit {
+                    if self.native_checks.is_some() {
+                        self.opaque_depth_work();
+                    }
+                    self.finish_native_reads();
+                    return Ok(false);
+                }
+                (false, if l.patches.is_empty() { probe } else { None })
+            }
+            Work::DispatchMesh => {
+                let Some(p) = self
                     .gfx
                     .mesh
                     .as_ref()
-                    .is_some_and(|p| p.mesh.producer.is_native()) =>
-            {
-                false
-            }
-            _ => {
-                self.opaque_depth_work();
-                return Ok(false);
+                    .filter(|p| p.mesh.producer.is_native())
+                else {
+                    self.opaque_depth_work();
+                    return Ok(false);
+                };
+                let (admit, probe) = if self.pending_depth() {
+                    (true, None)
+                } else {
+                    p.admission_probe()
+                };
+                if !admit {
+                    if self.native_checks.is_some() {
+                        self.opaque_depth_work();
+                    }
+                    return Ok(false);
+                }
+                (false, if l.patches.is_empty() { probe } else { None })
             }
         };
         let end = l
@@ -322,7 +381,7 @@ impl CommandList {
             )?;
             self.record_dispatch_uses(&p, None)?;
         } else if l.work == Work::DispatchMesh {
-            self.record_native_mesh(&l.patches)?;
+            self.record_native_mesh(&l.patches, false)?;
         } else {
             self.record_native_graphics(l.work == Work::DrawIndexed, &l.patches)?;
         }
@@ -345,6 +404,9 @@ impl CommandList {
             return Err("missing native indirect operation".into());
         };
         group.input_end = plan.inputs.len();
+        if let Some(probe) = admission_probe {
+            plan.set_admission_probe(probe);
+        }
         Ok(compute)
     }
 
@@ -490,8 +552,21 @@ impl CommandList {
             // callers changed public graphics fields without a setter.
             self.rp_sync.enc_render_cache.reset();
             self.gfx.dirty = GFX_DIRTY_ALL;
-        } else if checked {
+        } else if checked && !native::compat_relaxed_placements() {
             self.internal_barrier();
+        } else if checked
+            && matches!(
+                kind,
+                native::GroupKind::Compute | native::GroupKind::IndirectCompute
+            )
+            && matches!(self.enc, super::Encoder::Compute(_))
+        {
+            // Keep an intra-encoder compute barrier between consecutive
+            // dispatches on an untracked Metal 4 compute encoder when strict
+            // placement tracking is relaxed, preventing concurrent overlap
+            // across unbarriered guest UAV/aliasing handoffs without splitting
+            // the encoder or issuing a full queue barrier.
+            self.bar.needs_barrier = true;
         } else if direct {
             self.finish_native_reads();
         }

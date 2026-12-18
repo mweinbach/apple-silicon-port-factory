@@ -940,7 +940,11 @@ impl CommandList {
         // Strict/admitted native table entries are resolved at submission. A
         // recording-time value cannot justify removing a graphics dependency.
         // Bypassed `compat` pipelines share the MSC exact-bind path.
-        let heap0 = if p.admits_native() { None } else { self.heap0_cpu };
+        let heap0 = if ((indirect || self.pending_depth()) && p.is_native()) || p.admits_native() {
+            None
+        } else {
+            self.heap0_cpu
+        };
         let pso_uid = p.uid;
 
         let mut scratch = std::mem::take(&mut self.ib.ib_scratch_op);

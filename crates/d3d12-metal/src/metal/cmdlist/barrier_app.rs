@@ -2056,9 +2056,10 @@ impl CommandList {
 
     fn apply_barriers(&mut self, items: &[Barrier], aliases: Option<Vec<AliasingBarrier>>) {
         let count = items.iter().filter(|b| matches!(b, Barrier::Full)).count();
-        let track = (count != 0 || aliases.as_ref().is_some_and(|a| !a.is_empty()))
+        let has_alias = (count != 0 || aliases.as_ref().is_some_and(|a| !a.is_empty()))
             && self.open
             && (self.native_checks.is_some() || native::enabled());
+        let track = has_alias && !native::compat_relaxed_placements();
         if track {
             let plan = self.native_checks.get_or_insert_with(Default::default);
             // Even an explicit alias with the wrong endpoints closes the
@@ -2073,7 +2074,7 @@ impl CommandList {
             }
         }
         self.barrier_list_with(items, barrier_r2r_elide(), barrier_uav0_keep());
-        if track {
+        if has_alias {
             self.order_placements();
             self.end_encoder();
         }

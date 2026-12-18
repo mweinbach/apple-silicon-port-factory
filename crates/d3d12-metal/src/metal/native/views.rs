@@ -569,8 +569,14 @@ pub(in crate::metal) fn note_sampler(d: &SamplerDesc, state: &ProtocolObject<dyn
     let fact = sampler_fact(d);
     // Metal may intern distinct D3D descriptions to the same sampler ID.
     // An approximated description must never be admitted via that collision.
+    if let Some(live) = registry::live_read() {
+        if live.has_sampler_id(id) && live.samplers.get(&slot) == Some(&fact) {
+            return;
+        }
+    }
     let mut live = registry::registry().write().unwrap();
     live.publish_sampler_id(id);
+    registry::note_sampler_published(live.sampler_id_count());
     let old = live.samplers.entry(slot).or_insert(fact);
     if *old != fact {
         *old = match (*old, fact) {

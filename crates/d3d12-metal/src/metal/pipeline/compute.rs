@@ -170,6 +170,7 @@ pub(crate) struct ComputeTbufSpec {
     tg_coalesce: dxil_metal::native_dxil::TgCoalesce,
     pin_tg: bool,
     admission_state: Arc<std::sync::atomic::AtomicU8>,
+    recheck_on_compute_proj: bool,
     direct_wrapper_flags: u32,
     native_spec: RwLock<std::collections::HashMap<u32, (Retained<MtlComputePipeline>, usize)>>,
 }
@@ -248,7 +249,9 @@ impl ComputePipeline {
     pub(crate) fn admission_probe(
         &self,
     ) -> (bool, Option<Arc<std::sync::atomic::AtomicU8>>) {
-        use crate::metal::native::policy::{DIRECT_ALWAYS, PROBE_FIRST};
+        use crate::metal::native::policy::{
+            saw_compute_projection, ADMIT_ALWAYS, DIRECT_ALWAYS, PROBE_FIRST,
+        };
         if !self.shader.producer.is_native() {
             return (false, None);
         }
@@ -256,7 +259,14 @@ impl ComputePipeline {
             return (true, None);
         };
         match spec.admission_state.load(Ordering::Relaxed) {
-            DIRECT_ALWAYS => (false, None),
+            DIRECT_ALWAYS => {
+                if spec.recheck_on_compute_proj && saw_compute_projection() {
+                    spec.admission_state.store(ADMIT_ALWAYS, Ordering::Relaxed);
+                    (true, None)
+                } else {
+                    (false, None)
+                }
+            }
             PROBE_FIRST => (true, Some(spec.admission_state.clone())),
             _ => (true, None),
         }
@@ -726,30 +736,38 @@ impl ComputePipeline {
             PipelineBuildReason::Create,
             build_meta,
         );
-        let has_native_spec = shader.reflection.function_constants.iter().any(|c| {
-            c.name == dxil_metal::native_dxil::PF_SPEC_FLAGS_FC_NAME
-                && c.ty == dxil_metal::native_dxil::PF_SPEC_FLAGS_MTL_TYPE
-        });
-        let tg_coalesce = if shader.producer == dxil_metal::ShaderProducer::NativeDxil {
+        let axis = crate::metal::native::axis::Pipeline::new(dxil, &rs, &shader, &pso)?;
+        let has_axis_guard =
+            axis.as_ref().is_some_and(|a| a.proof.is_some() || a.stores.is_some() || a.tiles.is_some());
+        // `axis::Pipeline::identifies` and `check_heap_pipeline` require the
+        // original unspecialized PSO / threadgroup size (`tbuf_spec.is_none()`).
+        let axis_locked = has_axis_guard || axis.as_ref().is_some_and(|a| a.heap_directory);
+        let has_native_spec = !axis_locked
+            && shader.reflection.function_constants.iter().any(|c| {
+                c.name == dxil_metal::native_dxil::PF_SPEC_FLAGS_FC_NAME
+                    && c.ty == dxil_metal::native_dxil::PF_SPEC_FLAGS_MTL_TYPE
+            });
+        let tg_coalesce = if !axis_locked && shader.producer == dxil_metal::ShaderProducer::NativeDxil {
             dxil_metal::native_dxil::TgCoalesce::from_reflection_json(&shader.reflection.json)
         } else {
             dxil_metal::native_dxil::TgCoalesce::None
         };
-        let axis = crate::metal::native::axis::Pipeline::new(dxil, &rs, &shader, &pso)?;
-        let has_axis_guard =
-            axis.as_ref().is_some_and(|a| a.proof.is_some() || a.stores.is_some() || a.tiles.is_some());
         let can_specialize_flags = has_native_spec && !has_tbuf_r && !has_tbuf_w;
         let direct_wrapper_flags = if can_specialize_flags {
             crate::metal::native::policy::direct_wrapper_spec_flags(&shader)
         } else {
             0
         };
+        let admission_mode = crate::metal::native::AdmissionMode::active();
         let init_admission = crate::metal::native::policy::initial_compute_admission(
-            crate::metal::native::AdmissionMode::active(),
+            admission_mode,
             &shader,
             has_axis_guard,
             can_specialize_flags,
         );
+        let recheck_on_compute_proj =
+            admission_mode == crate::metal::native::AdmissionMode::Auto
+                && crate::metal::native::policy::has_projection_candidate_shader(&shader);
         let tbuf_spec = (needs_tbuf_spec_tracker(has_tbuf_r, has_tbuf_w, read_vol, write_vol)
             || has_native_spec
             || tg_coalesce != dxil_metal::native_dxil::TgCoalesce::None
@@ -775,6 +793,7 @@ impl ComputePipeline {
                     tg_coalesce,
                     pin_tg,
                     admission_state: Arc::new(std::sync::atomic::AtomicU8::new(init_admission)),
+                    recheck_on_compute_proj,
                     direct_wrapper_flags,
                     native_spec: RwLock::new(std::collections::HashMap::new()),
                 })
@@ -985,6 +1004,7 @@ impl ComputePipeline {
                     admission_state: Arc::new(std::sync::atomic::AtomicU8::new(
                         crate::metal::native::policy::ADMIT_ALWAYS,
                     )),
+                    recheck_on_compute_proj: false,
                     direct_wrapper_flags: 0,
                     native_spec: RwLock::new(std::collections::HashMap::new()),
                 })

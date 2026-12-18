@@ -45,6 +45,7 @@ enum Origin {
     Address(Generation),
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct Write {
     class: Class,
     origin: Origin,
@@ -123,7 +124,7 @@ impl Registry {
         };
         self.publication(
             (Class::Srv, super::super::views::slot(bytes)),
-            Some(*g),
+            Some(g),
             "missing copy source",
         )
         .is_ok_and(|p| Arc::ptr_eq(&p.owner, target))
@@ -317,21 +318,16 @@ impl Registry {
     #[inline]
     fn indexed_write(
         access: &ResourceAccess,
-        addr: usize,
-        write: Result<(&Write, &Entry), &'static str>,
+        write: Result<(Write, Entry), &'static str>,
         last_texture_null: &mut Option<Null>,
     ) -> IndexedWrite {
         let (w, bytes) = write?;
         if w.class != Class::Srv {
             return Err("not an SRV");
         }
-        // Only managed writers populate this range. They take the exclusive
-        // registry lock for both the slot and its provenance. Never read holes.
-        let actual = unsafe { (addr as *const Entry).read_unaligned() };
-        if &actual != bytes {
-            return Err("live descriptor bytes disagree with the recorded write");
-        }
-        let slot = super::super::views::slot(actual);
+        // `written_checked` already verified `bytes` against live descriptor
+        // memory atomically under each page lock. Never read holes.
+        let slot = super::super::views::slot(bytes);
         match w.origin {
             // Reuse only the format decision for this access. The origin
             // proves the description and the destination bytes matched above.
@@ -434,7 +430,7 @@ impl Registry {
     // class. Filter the sparse write log using only immutable facts under
     // the registry lock. Read destination bytes only for volume candidates.
     // Missing, failed, retired and unrelated publications stay holes.
-    fn volume_candidate(&self, write: Result<(&Write, &Entry), &'static str>) -> bool {
+    fn volume_candidate(&self, write: Result<(Write, Entry), &'static str>) -> bool {
         let Ok((
             Write {
                 class: Class::Srv,
@@ -446,10 +442,10 @@ impl Registry {
         else {
             return false;
         };
-        match *origin {
+        match origin {
             Origin::Null(Null::Texture3d(_)) => true,
             Origin::View(generation) => {
-                let key = (Class::Srv, super::super::views::slot(*bytes));
+                let key = (Class::Srv, super::super::views::slot(bytes));
                 self.publication(key, Some(generation), "missing volume")
                     .is_ok_and(|p| {
                         matches!(
@@ -472,15 +468,14 @@ impl Registry {
     ) -> impl Iterator<Item = (u32, IndexedWrite)> + 'a {
         let start = range.0.start;
         let mut last_texture_null = None;
-        self.resource_heaps
-            .written(start, range.0.end)
+        // Safety: `IndexedRange` is validated against a pinned live heap held
+        // under `LIVE.read()`.
+        unsafe { self.resource_heaps.written_checked(start, range.0.end) }
+            .into_iter()
             .filter(move |&(_, w)| !access.guarded_heap() || self.volume_candidate(w))
             .map(move |(addr, w)| {
                 let index = ((addr - start) / STRIDE) as u32;
-                (
-                    index,
-                    Self::indexed_write(access, addr, w, &mut last_texture_null),
-                )
+                (index, Self::indexed_write(access, w, &mut last_texture_null))
             })
     }
 
@@ -540,7 +535,7 @@ pub fn new(count: u32, visible: bool, label: &str) -> Result<DescriptorHeap, Str
 pub(in crate::metal) fn invalidate(addr: usize, bytes: usize) {
     if bytes != 0 {
         if let Some(live) = LIVE.get() {
-            let mut live = live.write().unwrap();
+            let live = live.read().unwrap();
             live.resource_heaps.invalidate(addr, bytes);
             live.sampler_heaps.invalidate(addr, bytes);
         }
@@ -690,37 +685,35 @@ unsafe fn store(
 ) -> bool {
     let bytes = encoded.map_or([0; STRIDE], |e| e.bytes);
     let tracked = if let Some(live) = LIVE.get() {
-        let mut live = live.write().unwrap();
-        unsafe { (dst as *mut Entry).write_unaligned(bytes) };
-        let tracked = live.resource_heaps.contains(dst);
-        if tracked {
-            let origin = match encoded {
-                None => Err("descriptor creation failed"),
-                Some(_) if address_or_null && bytes == [0; STRIDE] => {
-                    Ok(Origin::Null(Null::from_desc(class, desc)))
-                }
-                Some(e) if address_or_null => live
-                    .address_generation(e.gpu_va())
-                    .map(Origin::Address)
-                    .ok_or("no unique live backing at descriptor creation"),
-                Some(_) if bytes == [0; STRIDE] => Err("non-null resource encoded an empty view"),
-                Some(e) => e
-                    .view
-                    .map(Origin::View)
-                    .ok_or("missing native view registration at descriptor creation"),
-            };
-            let write = origin.map(|origin| Write {
-                class,
-                origin,
-                uav: if class == Class::Uav {
-                    desc.copied()
-                } else {
-                    None
-                },
-            });
-            live.resource_heaps.put(dst, bytes, write);
+        let live = live.read().unwrap();
+        unsafe {
+            live.resource_heaps.write_and_put(dst, bytes, || {
+                let origin = match encoded {
+                    None => Err("descriptor creation failed"),
+                    Some(_) if address_or_null && bytes == [0; STRIDE] => {
+                        Ok(Origin::Null(Null::from_desc(class, desc)))
+                    }
+                    Some(e) if address_or_null => live
+                        .address_generation(e.gpu_va())
+                        .map(Origin::Address)
+                        .ok_or("no unique live backing at descriptor creation"),
+                    Some(_) if bytes == [0; STRIDE] => Err("non-null resource encoded an empty view"),
+                    Some(e) => e
+                        .view
+                        .map(Origin::View)
+                        .ok_or("missing native view registration at descriptor creation"),
+                };
+                origin.map(|origin| Write {
+                    class,
+                    origin,
+                    uav: if class == Class::Uav {
+                        desc.copied()
+                    } else {
+                        None
+                    },
+                })
+            })
         }
-        tracked
     } else {
         unsafe { (dst as *mut Entry).write_unaligned(bytes) };
         false
@@ -835,7 +828,7 @@ pub unsafe fn copy(dst: usize, src: usize, count: usize) {
         return;
     }
     if let Some(live) = LIVE.get() {
-        unsafe { live.write().unwrap().resource_heaps.copy(dst, src, count) };
+        unsafe { live.read().unwrap().resource_heaps.copy(dst, src, count) };
     } else if count == 1 {
         // Keep all loads before stores, including for write-combined heaps.
         let words = unsafe { (src as *const [u64; 3]).read_unaligned() };

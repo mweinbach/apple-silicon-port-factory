@@ -216,16 +216,20 @@ impl Plan {
                 aliases
                     .view_lod
                     .check(group, aliases.tables.as_ref(), live, keep)?;
-                let mut used_projection = indexed.is_some()
-                    || draw.is_some()
-                    || line_heap.is_some()
-                    || handoff.is_some();
+                // Only actual projections/rewrites pin a probed compat pipeline
+                // back to `ADMIT_ALWAYS`. Optional descriptor-table `indexed` /
+                // `draw` directories are populated whenever admission runs on
+                // the probe itself and are safely bypassed on untagged roots.
+                let mut used_table_projection = line_heap.is_some();
+                let mut used_projection = used_table_projection || handoff.is_some();
                 if let Some(args) = tables {
                     let mut selected = aliases.tables.take().ok_or("missing private table selection")?;
                     if let Some(copy) = &args.copy {
                         copy.select(&mut selected, &mut aliases, group, keep)?;
                     }
-                    used_projection |= !selected.is_empty();
+                    let table_projected = !selected.is_empty();
+                    used_table_projection |= table_projected;
+                    used_projection |= table_projected;
                     if trace_fragment {
                         keep.check_fragment_tables(&selected);
                     }
@@ -270,6 +274,11 @@ impl Plan {
                 keep.finish_images(ordinal, handoff.as_ref(), tiles.as_ref(), group, original_sample)?;
                 if trace_colors || trace_color_reader || trace_fragment {
                     keep.finish_color_reads();
+                }
+                if used_table_projection
+                    && matches!(kind, GroupKind::Compute | GroupKind::IndirectCompute)
+                {
+                    super::policy::note_compute_projection();
                 }
                 if let Some(probe) = admission_probe {
                     super::policy::resolve_probe(probe, used_projection);
