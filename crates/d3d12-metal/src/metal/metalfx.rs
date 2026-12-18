@@ -563,22 +563,20 @@ struct MetalFxRuntime {
     temporal_desc_cls: Option<&'static AnyClass>,
     temporal_min_scale: f32,
     temporal_max_scale: f32,
-    /// Fallback compiler used only when [`crate::metal::pipeline::pso_cache`] is unavailable.
-    fallback_compiler: Option<Retained<ProtocolObject<dyn MTL4Compiler>>>,
+    /// Dedicated `MTL4Compiler` without `MTL4PipelineDataSetSerializer`.
+    /// Sharing `PipelineCache`'s serializer-backed compiler with MetalFX
+    /// scaler creation triggers a NULL `dispatch_data_create_map` crash inside
+    /// `-[_MTLBinaryArchive newArchiverIdWithBinaryKey:entry:srcArchiverId:functionType:]`
+    /// after compiling lazy PSO variants in the same session.
+    compiler: Retained<ProtocolObject<dyn MTL4Compiler>>,
     scalers: Mutex<HashMap<ScalerKey, Option<Arc<Mutex<SpatialScaler>>>>>,
     temporal_scalers: Mutex<HashMap<(TemporalScalerKey, bool), Option<Arc<Mutex<TemporalScaler>>>>>,
     scratch: Mutex<HashMap<(u32, u32, usize, usize, u8), SendTex>>,
 }
 
 impl MetalFxRuntime {
-    /// Prefer the shared `PipelineCache` `MTL4Compiler` (which carries
-    /// `MTL4PipelineDataSetSerializer` binary capture and tracks compiler resets)
-    /// so MetalFX internal pipelines are captured into the shared `.mtl4a` archive.
     fn compiler(&self) -> Option<Retained<ProtocolObject<dyn MTL4Compiler>>> {
-        if let Ok(cache) = crate::metal::pipeline::pso_cache() {
-            return Some(cache.compiler());
-        }
-        self.fallback_compiler.clone()
+        Some(self.compiler.clone())
     }
 }
 
@@ -626,16 +624,12 @@ fn runtime() -> Option<&'static MetalFxRuntime> {
         if spatial_desc_cls.is_none() && temporal_desc_cls.is_none() {
             return None;
         }
-        let fallback_compiler = if crate::metal::pipeline::pso_cache().is_ok() {
-            None
-        } else {
-            let cdesc = MTL4CompilerDescriptor::new();
-            match d.dev.newCompilerWithDescriptor_error(&cdesc) {
-                Ok(c) => Some(c),
-                Err(e) => {
-                    log::warn!(target: "d3d", "metalfx: newCompilerWithDescriptor failed: {e}");
-                    return None;
-                }
+        let cdesc = MTL4CompilerDescriptor::new();
+        let compiler = match d.dev.newCompilerWithDescriptor_error(&cdesc) {
+            Ok(c) => c,
+            Err(e) => {
+                log::warn!(target: "d3d", "metalfx: newCompilerWithDescriptor failed: {e}");
+                return None;
             }
         };
         let (temporal_min_scale, temporal_max_scale) = if let Some(tcls) = temporal_desc_cls {
@@ -673,7 +667,7 @@ fn runtime() -> Option<&'static MetalFxRuntime> {
             temporal_desc_cls,
             temporal_min_scale,
             temporal_max_scale,
-            fallback_compiler,
+            compiler,
             scalers: Mutex::new(HashMap::new()),
             temporal_scalers: Mutex::new(HashMap::new()),
             scratch: Mutex::new(HashMap::new()),
