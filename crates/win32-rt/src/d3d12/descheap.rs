@@ -264,7 +264,7 @@ pub unsafe extern "win64" fn copy_descriptors_simple(_dev: *mut c_void, n: u32, 
     copy_range(dst, src, n as usize, ty);
 }
 
-#[inline]
+#[inline(always)]
 unsafe fn copy_range(dst: usize, src: usize, count: usize, ty: u32) {
     match ty {
         heap_kind::CBV_SRV_UAV => resource_heap::copy(dst, src, count),

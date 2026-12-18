@@ -1160,9 +1160,45 @@ pub fn symbolize(addr: usize) -> String {
     }
 }
 
+/// Append canonical export-table pointers from `tables()` for each named
+/// `(dlls, names)` group. Even inside `win32-rt`, multi-CGU + ThinLTO builds
+/// can emit distinct local copies of a `pub` function in the defining DLL's
+/// `EXPORTS` CGU versus `lib.rs`, so relying solely on `fn_path as *const ()`
+/// can miss the exact pointer stored in `EXPORTS` (disabling `DF_PLAIN` or
+/// rejecting static AOT direct GOT plain-calls after a rebuild reshuffles CGUs).
+/// Reads `tables()` directly (bypassing overrides and cross-DLL fallbacks) so
+/// only explicitly listed exports on the listed builtin DLLs are included.
+fn append_builtin_export_ptrs(
+    out: &mut Vec<usize>,
+    groups: &[(&[&str], &[&str])],
+    include_ucrt_o_aliases: bool,
+) {
+    let t = tables();
+    for &(dlls, names) in groups {
+        for &dll in dlls {
+            let Some(m) = t.get(dll) else {
+                continue;
+            };
+            let check_o = include_ucrt_o_aliases && dll == "ucrtbase.dll";
+            for &name in names {
+                if let Some(p) = m.get(name) {
+                    out.push(p.0 as usize);
+                }
+                if check_o && !name.starts_with("_o_") {
+                    let alias = format!("_o_{name}");
+                    if let Some(p) = m.get(alias.as_str()) {
+                        out.push(p.0 as usize);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Pure-integer leaf Win32/CRT builtins (<= 8 integer args, no XMM args/ret, never call
-/// back into guest code) eligible for `DF_PLAIN` direct calls. Built inside `win32-rt` so
-/// every function pointer is guaranteed identical to the export-table pointer.
+/// back into guest code) eligible for `DF_PLAIN` direct calls. Combines direct item
+/// addresses with canonical `tables()` export pointers so CGU cloning under ThinLTO
+/// cannot split an export from its `DF_PLAIN` registration.
 pub fn plain_builtin_fns() -> &'static [usize] {
     static FNS: OnceLock<Box<[usize]>> = OnceLock::new();
     FNS.get_or_init(|| {
@@ -1410,9 +1446,101 @@ pub fn plain_builtin_fns() -> &'static [usize] {
             ucrt::math::_ldtest as *const () as usize,
             ucrt::math::_fdtest as *const () as usize,
         ];
+        append_builtin_export_ptrs(
+            &mut v,
+            &[
+                (
+                    &["vcruntime140.dll", "vcruntime140_1.dll", "msvcrt.dll", "ucrtbase.dll"],
+                    &[
+                        "memcmp", "memcpy", "memmove", "memset", "memchr", "strchr", "strrchr",
+                        "strstr", "wcschr", "wcsrchr", "wcsstr", "__std_type_info_compare",
+                        "__std_type_info_hash", "__std_type_info_name", "__AdjustPointer",
+                    ],
+                ),
+                (
+                    &["kernel32.dll", "kernelbase.dll"],
+                    &[
+                        "GetCurrentThread", "GetCurrentThreadId", "GetCurrentProcessorNumber",
+                        "TlsGetValue", "TlsSetValue", "FlsGetValue", "FlsGetValue2",
+                        "FlsSetValue", "SetEvent", "ResetEvent", "ReleaseSemaphore",
+                        "GetProcessHeap", "HeapAlloc", "HeapFree", "HeapReAlloc", "HeapSize",
+                        "GetCurrentProcess", "GetCurrentProcessId", "GetLastError",
+                        "SetLastError", "SwitchToThread", "InitializeSListHead",
+                        "InterlockedPushEntrySList", "InterlockedPushListSListEx",
+                        "InterlockedPopEntrySList", "InterlockedFlushSList", "QueryDepthSList",
+                        "QueryPerformanceCounter", "QueryPerformanceFrequency", "GetTickCount",
+                        "GetTickCount64", "QueryInterruptTime", "QueryUnbiasedInterruptTime",
+                        "AcquireSRWLockExclusive", "ReleaseSRWLockExclusive",
+                        "TryAcquireSRWLockExclusive", "AcquireSRWLockShared",
+                        "ReleaseSRWLockShared", "TryAcquireSRWLockShared", "InitializeSRWLock",
+                        "EnterCriticalSection", "TryEnterCriticalSection",
+                        "LeaveCriticalSection", "DeleteCriticalSection",
+                        "WakeConditionVariable", "WakeAllConditionVariable",
+                        "SleepConditionVariableCS", "SleepConditionVariableSRW",
+                        "WaitOnAddress", "WakeByAddressSingle", "WakeByAddressAll",
+                    ],
+                ),
+                (
+                    &["ntdll.dll", "kernel32.dll", "kernelbase.dll"],
+                    &[
+                        "RtlAllocateHeap", "RtlFreeHeap", "RtlReAllocateHeap", "RtlSizeHeap",
+                        "RtlZeroMemory", "RtlFillMemory", "RtlMoveMemory", "RtlCopyMemory",
+                        "RtlCompareMemory", "RtlInitializeCriticalSection",
+                        "RtlInitializeCriticalSectionAndSpinCount", "RtlEnterCriticalSection",
+                        "RtlTryEnterCriticalSection", "RtlLeaveCriticalSection",
+                        "RtlDeleteCriticalSection", "RtlIsCriticalSectionLockedByThread",
+                        "RtlAcquireSRWLockExclusive", "RtlReleaseSRWLockExclusive",
+                        "RtlAcquireSRWLockShared", "RtlReleaseSRWLockShared",
+                        "RtlInitializeSRWLock", "RtlQueryPerformanceCounter",
+                        "RtlQueryPerformanceFrequency",
+                    ],
+                ),
+                (
+                    &["msvcp140.dll", "msvcp140_1.dll"],
+                    &["_Thrd_yield", "_Mtx_lock", "_Mtx_trylock", "_Mtx_unlock", "_Mtx_current_owns"],
+                ),
+                (&["winmm.dll"], &["timeGetTime"]),
+                (
+                    &["xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll"],
+                    &["XInputGetState", "XInputGetStateEx"],
+                ),
+                (
+                    &["ucrtbase.dll", "msvcrt.dll"],
+                    &[
+                        "free", "_free_base", "_lock_locales", "_unlock_locales",
+                        "__pctype_func", "__pwctype_func", "tolower", "toupper", "_tolower",
+                        "_toupper", "_tolower_l", "_toupper_l", "towlower", "towupper",
+                        "_towlower_l", "_towupper_l", "isalpha", "_isalpha_l", "isupper",
+                        "_isupper_l", "islower", "_islower_l", "isdigit", "_isdigit_l",
+                        "isxdigit", "_isxdigit_l", "isspace", "_isspace_l", "ispunct",
+                        "_ispunct_l", "isalnum", "_isalnum_l", "isprint", "_isprint_l",
+                        "isgraph", "_isgraph_l", "iscntrl", "_iscntrl_l", "isblank",
+                        "__isascii", "__toascii", "__iscsym", "__iscsymf", "_isctype",
+                        "_isctype_l", "iswalpha", "iswupper", "iswlower", "iswdigit",
+                        "iswxdigit", "iswspace", "iswpunct", "iswalnum", "iswprint",
+                        "iswgraph", "iswcntrl", "iswblank", "iswctype", "iswascii",
+                        "_iswctype_l", "strlen", "strnlen", "strcmp", "strncmp", "strcpy",
+                        "strncpy", "strcat", "strncat", "_strdup", "strspn", "strcspn",
+                        "strpbrk", "__strncnt", "_strrev", "_strset", "_strnset", "memcpy",
+                        "memmove", "memset", "memcmp", "memchr", "strchr", "strrchr", "strstr",
+                        "_memccpy", "wcslen", "wcsnlen", "wcscmp", "wcsncmp", "wcschr",
+                        "wcsrchr", "wcsstr", "wcscpy", "wcsncpy", "wcscat", "wcsncat",
+                        "_wcsdup", "wcsspn", "wcscspn", "wcspbrk", "_wcsrev", "_wcsset",
+                        "_wcsnset", "wmemset", "mbstowcs", "wcstombs", "mbtowc", "mbrtowc",
+                        "mblen", "mbrlen", "wctomb", "wcrtomb", "btowc", "wctob", "mbsinit",
+                        "rand", "srand", "abs", "labs", "llabs", "_abs64", "imaxabs", "_rotl",
+                        "_rotr", "_rotl64", "_rotr64", "_lrotl", "_lrotr", "_byteswap_ushort",
+                        "_byteswap_ulong", "_byteswap_uint64", "_dtest", "_ldtest", "_fdtest",
+                    ],
+                ),
+            ],
+            true,
+        );
         v.extend_from_slice(d3d12::plain_com_fns());
         v.extend_from_slice(dxgi::plain_com_fns());
         v.extend_from_slice(d3d11::plain_com_fns());
+        v.sort_unstable();
+        v.dedup();
         v.into_boxed_slice()
     })
 }
@@ -1430,7 +1558,14 @@ pub fn plain_stack_builtin_fns() -> &'static [usize] {
             advapi32::RegCreateKeyExA as *const () as usize,
             advapi32::RegCreateKeyExW as *const () as usize,
         ];
+        append_builtin_export_ptrs(
+            &mut v,
+            &[(&["advapi32.dll", "kernelbase.dll"], &["RegCreateKeyExA", "RegCreateKeyExW"])],
+            false,
+        );
         v.extend_from_slice(d3d12::plain_com_stack_fns());
+        v.sort_unstable();
+        v.dedup();
         v.into_boxed_slice()
     })
 }
@@ -1455,7 +1590,7 @@ pub fn pure_float_math_fns() -> &'static [usize] {
     static FNS: OnceLock<Box<[usize]>> = OnceLock::new();
     FNS.get_or_init(|| {
         use ucrt::math;
-        vec![
+        let mut v = vec![
             math::acos as *const () as usize,
             math::asin as *const () as usize,
             math::atan as *const () as usize,
@@ -1570,8 +1705,44 @@ pub fn pure_float_math_fns() -> &'static [usize] {
             math::_finitef as *const () as usize,
             math::_isnanf as *const () as usize,
             math::_fpclassf as *const () as usize,
-        ]
-        .into_boxed_slice()
+        ];
+        append_builtin_export_ptrs(
+            &mut v,
+            &[
+                (
+                    &["ucrtbase.dll", "msvcrt.dll"],
+                    &[
+                        "acos", "asin", "atan", "cos", "sin", "tan", "cosh", "sinh", "tanh",
+                        "acosh", "asinh", "atanh", "exp", "exp2", "expm1", "log", "log10",
+                        "log2", "log1p", "sqrt", "cbrt", "ceil", "floor", "round", "trunc",
+                        "fabs", "atan2", "pow", "fmod", "copysign", "hypot", "fmax", "fmin",
+                        "fdim", "_hypot", "_copysign", "fma", "frexp", "ldexp", "scalbn",
+                        "_scalb", "modf", "lround", "llround", "ilogb", "logb", "_logb",
+                        "remainder", "nextafter", "erf", "erfc", "tgamma", "lgamma", "nan",
+                        "_dclass", "_ldclass", "_dsign", "_ldsign", "_dpcomp", "_ldpcomp",
+                        "_finite", "_isnan", "isnan", "_fpclass", "_chgsign", "acosf", "asinf",
+                        "atanf", "cosf", "sinf", "tanf", "coshf", "sinhf", "tanhf", "expf",
+                        "exp2f", "expm1f", "logf", "log10f", "log2f", "log1pf", "sqrtf",
+                        "cbrtf", "ceilf", "floorf", "roundf", "truncf", "fabsf", "atan2f",
+                        "powf", "fmodf", "copysignf", "hypotf", "fmaxf", "fminf", "_hypotf",
+                        "_copysignf", "fmaf", "frexpf", "ldexpf", "scalbnf", "modff", "lroundf",
+                        "llroundf", "ilogbf", "remainderf", "nextafterf", "nanf", "_fdclass",
+                        "_fdsign", "_fdpcomp", "_finitef", "_isnanf", "_fpclassf",
+                    ],
+                ),
+                (
+                    &["ntdll.dll"],
+                    &[
+                        "atan", "atan2", "ceil", "cos", "fabs", "floor", "log", "pow", "sin",
+                        "sqrt", "tan",
+                    ],
+                ),
+            ],
+            true,
+        );
+        v.sort_unstable();
+        v.dedup();
+        v.into_boxed_slice()
     })
 }
 
@@ -1887,6 +2058,19 @@ mod tests {
             ("ucrtbase.dll", "wcstombs"),
             ("ucrtbase.dll", "mbrtowc"),
             ("ucrtbase.dll", "wcrtomb"),
+            ("ucrtbase.dll", "wcsnlen"),
+            ("ucrtbase.dll", "strnlen"),
+            ("vcruntime140.dll", "wcsstr"),
+            ("vcruntime140.dll", "wcschr"),
+            ("vcruntime140.dll", "wcsrchr"),
+            ("vcruntime140.dll", "__std_type_info_hash"),
+            ("msvcrt.dll", "wcsstr"),
+            ("kernel32.dll", "GetProcessHeap"),
+            ("kernel32.dll", "GetCurrentProcess"),
+            ("ntdll.dll", "RtlCopyMemory"),
+            ("ntdll.dll", "RtlFillMemory"),
+            ("ntdll.dll", "RtlZeroMemory"),
+            ("ntdll.dll", "RtlMoveMemory"),
         ] {
             let p = lookup(dll, sym).unwrap_or_else(|| panic!("missing {dll}!{sym}")) as usize;
             assert!(plain.contains(&p), "{dll}!{sym} missing from plain_builtin_fns");
