@@ -654,12 +654,22 @@ impl Worker {
         // work. Confirm the actual worker target, even if launched via a wrapper.
         let mixed_target = (policy == CompilerPolicy::PreferNative)
             .then(crate::native::mixed_target).transpose()?;
-        let mut child = Command::new(exe)
-            .stdin(Stdio::piped())
+        let mut cmd = Command::new(exe);
+        cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .env("PORT_SHADER_COMPILER", policy.as_str())
-            .env_remove("DYLD_INSERT_LIBRARIES")
+            .env_remove("DYLD_INSERT_LIBRARIES");
+        // The helper runs out-of-process without probing a Metal device; if the host
+        // explicitly probed RTZ conversion unsupported and no env override is set,
+        // propagate the negative probe so helper and host stay on the same profile.
+        if policy != CompilerPolicy::Msc
+            && crate::native::env_rtz_fp_conversion().is_none()
+            && crate::native::probed_rtz_fp_conversion() == Some(false)
+        {
+            cmd.env("PORT_METAL41_RTZ_FP", "0");
+        }
+        let mut child = cmd
             .spawn()
             .map_err(|e| Error::Helper(format!("spawn {}: {e}", exe.display())))?;
         let pid = child.id();

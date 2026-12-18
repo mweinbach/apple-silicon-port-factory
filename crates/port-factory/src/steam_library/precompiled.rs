@@ -11,7 +11,7 @@ use crate::bundle_common::TempDirGuard;
 use crate::pso_prewarm::{
     check_package_target, default_pso_cache_root, discover_per_game_pso_manifest,
     checked_runner_prewarm_json, discover_per_game_shader_manifest, package_policy,
-    run_pso_prewarm_with_build, ConverterTools, IsolatedBuild, PsoPrewarmOptions,
+    package_profile, run_pso_prewarm_with_build, ConverterTools, IsolatedBuild, PsoPrewarmOptions,
     RunnerPrewarmStats,
 };
 use crate::vfs::WinFs;
@@ -32,6 +32,7 @@ use std::{
 
 pub(super) struct Baked {
     pub bundle: Bundle,
+    pub profile: dxil_metal::native_dxil::Profile,
     pub shaders: usize,
     pub pipelines: usize,
 }
@@ -377,6 +378,7 @@ pub(super) fn bake(
     let manifest =
         port_manifest::GameManifest::parse(&fs::read_to_string(resources.join("game.toml"))?);
     let policy = package_policy(&manifest)?;
+    let profile = package_profile(&manifest)?;
     check_package_target(
         &manifest,
         &format!("macos-{}", dxil_metal::compiler::DEFAULT_MIN_MACOS),
@@ -556,6 +558,7 @@ pub(super) fn bake(
         bundle.recipes, sealed.producers, bundle.namespace);
     Ok(Baked {
         bundle,
+        profile,
         shaders,
         pipelines: stats.pso_compiled,
     })

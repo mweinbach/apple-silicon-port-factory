@@ -69,6 +69,13 @@ pub(crate) fn prepare_bundled_utilities(archive_only: bool) -> anyhow::Result<us
                 .map(std::path::PathBuf::from)
         });
         if let Some(dir) = export {
+            let is_macos_target = dxil_metal::native::configured_target()
+                .ok()
+                .flatten()
+                .is_none_or(|t| t.platform == dxil_metal::spirv_metal::ApplePlatform::MacOS);
+            if is_macos_target {
+                let _ = d3d12_metal::metal::device();
+            }
             port_factory::steam_library::compile_utility_library(
                 &dir,
                 &clear::bundled_source(),

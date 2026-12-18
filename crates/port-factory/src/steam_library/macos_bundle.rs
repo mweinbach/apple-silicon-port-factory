@@ -818,12 +818,13 @@ fn sanitize_launcher_cache_key(app_id: &str) -> String {
 /// via single-pass placeholder expansion so untrusted manifest fields can never inject code
 /// or trigger secondary placeholder substitution.
 pub fn generate_bundle_launcher_source(cfg: &BundleLauncherConfig<'_>) -> String {
-    launcher_source(cfg, "", "", 0)
+    launcher_source(cfg, "", "", "", 0)
 }
 
 fn launcher_source(
     cfg: &BundleLauncherConfig<'_>,
     namespace: &str,
+    profile: &str,
     vulkan: &str,
     static_aot_modules: usize,
 ) -> String {
@@ -853,6 +854,7 @@ fn launcher_source(
         ("__VULKAN_PACKAGE_DEBUG__", format!("{vulkan:?}")),
         ("__SHADER_NAMESPACE_DEBUG__", format!("{namespace:?}")),
         ("__SHADER_COMPILER_DEBUG__", format!("{policy:?}")),
+        ("__SHADER_PROFILE_DEBUG__", format!("{profile:?}")),
         ("__CLEAN_TITLE_DEBUG__", format!("{:?}", cfg.clean_title)),
         ("__STORE_DEBUG__", format!("{:?}", store_display)),
         ("__APP_ID_DEBUG__", format!("{:?}", cfg.app_id)),
@@ -2067,6 +2069,9 @@ fn package_macos_game_bundle(
             .env("PORT_SHADER_COMPILER", baked.bundle.policy().as_str())
             .env_remove("PORT_SHADER_SELECTION")
             .env_remove("PORT_SHADER_TARGET");
+        if baked.profile != dxil_metal::native_dxil::Profile::Strict {
+            prewarm_cmd.env("PORT_SHADER_PROFILE", baked.profile.as_str());
+        }
     }
     prewarm_cmd
         .arg("--manifest")
@@ -2309,6 +2314,10 @@ fn package_macos_game_bundle(
     let standalone_src = launcher_source(
         &launcher_cfg,
         baked.as_ref().map_or("", |b| b.bundle.namespace.as_str()),
+        baked
+            .as_ref()
+            .filter(|b| b.profile != dxil_metal::native_dxil::Profile::Strict)
+            .map_or("", |b| b.profile.as_str()),
         package.as_ref().map_or("", |p| p.id.as_str()),
         static_aot_modules,
     );

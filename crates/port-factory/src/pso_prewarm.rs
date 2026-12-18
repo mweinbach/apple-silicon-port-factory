@@ -747,6 +747,16 @@ pub(crate) fn package_policy(manifest: &GameManifest) -> Result<CompilerPolicy> 
     Ok(CompilerPolicy::from_env()?)
 }
 
+pub(crate) fn package_profile(manifest: &GameManifest) -> Result<dxil_metal::native_dxil::Profile> {
+    use dxil_metal::native_dxil::Profile;
+    if std::env::var_os("PORT_SHADER_PROFILE").is_none() {
+        if let Some(value) = manifest.knobs.get("PORT_SHADER_PROFILE") {
+            return Profile::parse(value).map_err(anyhow::Error::msg);
+        }
+    }
+    Profile::from_env().map_err(anyhow::Error::msg)
+}
+
 pub(crate) fn check_package_target(manifest: &GameManifest, required: &str) -> Result<()> {
     let expected = dxil_metal::native::parse_target(required)?;
     let supplied = if std::env::var_os("PORT_SHADER_TARGET").is_some() {
@@ -786,12 +796,14 @@ impl IsolatedBuild {
             .env("PORT_SHADER_COMPILER", self.policy.as_str())
             .env("PORT_SHADER_MANIFEST_FALLBACK", "0")
             .env("PORT_PSO_MANIFEST_FALLBACK", "0");
-        // Xcode selection matters to native compilation even without utility export.
+        // Xcode selection and native shader profile matter across compile, descriptor
+        // export, and pre-seal verification.
         for name in [
             "DEVELOPER_DIR",
             "MTL_DEBUG_LAYER",
             "PORT_SHADERD_WORKERS",
             "PORT_PREWARM_SHADER_THREADS",
+            "PORT_SHADER_PROFILE",
         ] {
             if let Some(value) = std::env::var_os(name) {
                 cmd.env(name, value);
@@ -1811,6 +1823,53 @@ mod tests {
             assert!(!native.contains_key(key));
             assert!(!verify.contains_key(key));
         }
+    }
+
+    #[test]
+    fn isolated_build_forwards_shader_profile_and_precedence() {
+        let tmp = TempDirGuard::create_unique("profile-build").unwrap();
+        let build = IsolatedBuild {
+            home: tmp.path().to_owned(),
+            policy: CompilerPolicy::Native,
+            msc: None,
+            utility_export: None,
+        };
+        let env_map = |ns: Option<&str>| {
+            build
+                .runner(Path::new("runner"), ns)
+                .get_envs()
+                .filter_map(|(k, v)| Some((k.to_str()?.to_owned(), v?.to_str()?.to_owned())))
+                .collect::<std::collections::HashMap<_, _>>()
+        };
+        let _unset = EnvGuard::set(&[("PORT_SHADER_PROFILE", None)]);
+        assert!(!env_map(None).contains_key("PORT_SHADER_PROFILE"));
+        let mut manifest = GameManifest::default();
+        assert_eq!(
+            package_profile(&manifest).unwrap(),
+            dxil_metal::native_dxil::Profile::Strict
+        );
+        manifest
+            .knobs
+            .insert("PORT_SHADER_PROFILE".into(), "compat".into());
+        assert_eq!(
+            package_profile(&manifest).unwrap(),
+            dxil_metal::native_dxil::Profile::Compat
+        );
+        drop(_unset);
+
+        let _set = EnvGuard::set(&[("PORT_SHADER_PROFILE", Some(Path::new("auto")))]);
+        assert_eq!(env_map(None)["PORT_SHADER_PROFILE"], "auto");
+        assert_eq!(
+            env_map(Some("pf2-native-0123456789abcdef0123456789abcdef"))["PORT_SHADER_PROFILE"],
+            "auto"
+        );
+        manifest
+            .knobs
+            .insert("PORT_SHADER_PROFILE".into(), "strict".into());
+        assert_eq!(
+            package_profile(&manifest).unwrap(),
+            dxil_metal::native_dxil::Profile::Compat
+        );
     }
 
     #[cfg(unix)]
