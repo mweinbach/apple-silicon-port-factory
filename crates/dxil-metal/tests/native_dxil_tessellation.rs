@@ -557,14 +557,16 @@ fn compact_link_keys_both_stages_and_checks_the_producer_stride() {
         assert_eq!(d.metal_function_name, full(ShaderStage::Domain));
     }
     let (chs, cds) = link.native_compat_pair_options();
-    assert_eq!(chs.metal_function_name.as_deref(), Some("pf_tess_object_c8x64_v1"));
-    assert_eq!(cds.metal_function_name.as_deref(), Some("pf_tess_domain_c8x64_v1"));
+    assert_eq!(chs.metal_function_name.as_deref(), Some("pf_tess_object_c8x64p8_v1"));
+    assert_eq!(cds.metal_function_name.as_deref(), Some("pf_tess_domain_c8x64p8_v1"));
     let ca = emit(QUAD_HS, &chs).unwrap();
     let cb = emit(QUAD_DS, &cds).unwrap();
     assert!(matches!(
         ca.reflection.info,
         StageInfo::Hull {
-            payload_size_per_patch: 816,
+            max_patches_per_object_threadgroup: 8,
+            static_payload_size: 48,
+            payload_size_per_patch: 432,
             ..
         }
     ));
@@ -576,7 +578,21 @@ fn compact_link_keys_both_stages_and_checks_the_producer_stride() {
         }
     ));
     assert!(cb.msl.contains("pf_tess_triangles") && !cb.msl.contains("pf_tess_points"));
-    assert!(cb.msl.contains("pf_ht[256u]"));
+    assert!(cb.msl.contains("pf_ht[256u]") && cb.msl.contains("threadgroup PFPattern pf_pat;"));
+    // Single-patch compact compat layout remains directly requestable as a fallback.
+    let (mut shs, mut sds) = (chs.clone(), cds.clone());
+    shs.metal_function_name = Some("pf_tess_object_c8x64_v1".into());
+    sds.metal_function_name = Some("pf_tess_domain_c8x64_v1".into());
+    assert!(matches!(
+        emit(QUAD_HS, &shs).unwrap().reflection.info,
+        StageInfo::Hull {
+            max_patches_per_object_threadgroup: 1,
+            static_payload_size: 0,
+            payload_size_per_patch: 816,
+            ..
+        }
+    ));
+    let _ = emit(QUAD_DS, &sds).unwrap();
     // Routed raster, GS, and isolines stay on the full ABI in compat mode.
     for group in [
         tess::check_link(LAYER_VS, LAYER_HS, LAYER_DS, None, Some(LAYER_PS)).unwrap(),
@@ -587,15 +603,13 @@ fn compact_link_keys_both_stages_and_checks_the_producer_stride() {
         assert_eq!(h.metal_function_name, full(ShaderStage::Hull));
         assert_eq!(d.metal_function_name, full(ShaderStage::Domain));
     }
-    // Larger comparison patch still fits the 64x32 compact compat layout (or full if >64 rows).
+    // Larger comparison patch still fits a 64x32 compact compat layout (or full if >64 rows).
     let cmp = tess::check_link(CMP_VS, CMP_HS, CMP_DS, None, None).unwrap();
     let (mh, md) = cmp.native_compat_pair_options();
     assert!(matches!(
-        mh.metal_function_name.as_deref(),
-        Some("pf_tess_object_c64x32_v1") | Some(tess::OBJECT_ENTRY)
+        (mh.metal_function_name.as_deref(), md.metal_function_name.as_deref()),
+        (Some("pf_tess_object_c64x32p4_v1"), Some("pf_tess_domain_c64x32p4_v1"))
+            | (Some("pf_tess_object_c64x32_v1"), Some("pf_tess_domain_c64x32_v1"))
+            | (Some(tess::OBJECT_ENTRY), Some(tess::DOMAIN_ENTRY))
     ));
-    assert_eq!(
-        mh.metal_function_name.as_deref() == Some("pf_tess_object_c64x32_v1"),
-        md.metal_function_name.as_deref() == Some("pf_tess_domain_c64x32_v1")
-    );
 }

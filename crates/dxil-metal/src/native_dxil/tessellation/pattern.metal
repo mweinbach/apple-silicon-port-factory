@@ -111,7 +111,7 @@ inline uint pf_span(P p, uint ring, uint side) {
 }
 
 template<typename P>
-inline uint2 pf_side(P p, uint r, uint s, uint i) {
+inline __attribute__((always_inline)) uint2 pf_side(P p, uint r, uint s, uint i) {
     if (pf_pattern_domain(p) == 3) {
         PFEdge x = p->edge[4], y = p->edge[5];
         if (r == 0) {

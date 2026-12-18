@@ -51,6 +51,14 @@ const COMPACT_8X64_OBJECT: &str = "pf_tess_object_c8x64_v1";
 const COMPACT_8X64_DOMAIN: &str = "pf_tess_domain_c8x64_v1";
 const COMPACT_64X32_OBJECT: &str = "pf_tess_object_c64x32_v1";
 const COMPACT_64X32_DOMAIN: &str = "pf_tess_domain_c64x32_v1";
+// Multi-patch compact compat layouts pack 8 or 4 patches per 32-thread object
+// threadgroup (1 SIMD group) with trimmed `PFConstRegs` and an exclusive
+// mesh-group prefix header while keeping max child groups <= GROUPS_PER_OBJECT
+// (8 * 128 = 1024, 4 * 256 = 1024) and total payload well under 16 KiB.
+const COMPACT_8X64P8_OBJECT: &str = "pf_tess_object_c8x64p8_v1";
+const COMPACT_8X64P8_DOMAIN: &str = "pf_tess_domain_c8x64p8_v1";
+const COMPACT_64X32P4_OBJECT: &str = "pf_tess_object_c64x32p4_v1";
+const COMPACT_64X32P4_DOMAIN: &str = "pf_tess_domain_c64x32p4_v1";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Layout {
@@ -58,6 +66,8 @@ enum Layout {
     Compact,
     Compact8x64,
     Compact64x32,
+    Compact8x64P8,
+    Compact64x32P4,
 }
 
 impl Layout {
@@ -67,6 +77,8 @@ impl Layout {
             COMPACT_OBJECT => Some(Self::Compact),
             COMPACT_8X64_OBJECT => Some(Self::Compact8x64),
             COMPACT_64X32_OBJECT => Some(Self::Compact64x32),
+            COMPACT_8X64P8_OBJECT => Some(Self::Compact8x64P8),
+            COMPACT_64X32P4_OBJECT => Some(Self::Compact64x32P4),
             _ => None,
         }
     }
@@ -79,42 +91,65 @@ impl Layout {
                 COMPACT_DOMAIN => Some(Self::Compact),
                 COMPACT_8X64_DOMAIN => Some(Self::Compact8x64),
                 COMPACT_64X32_DOMAIN => Some(Self::Compact64x32),
+                COMPACT_8X64P8_DOMAIN => Some(Self::Compact8x64P8),
+                COMPACT_64X32P4_DOMAIN => Some(Self::Compact64x32P4),
                 _ => None,
             }
+        }
+    }
+    fn patches(self) -> u32 {
+        match self {
+            Self::Compact8x64P8 => 8,
+            Self::Compact64x32P4 => 4,
+            _ => 1,
+        }
+    }
+    fn max_tpp(self) -> u32 {
+        match self {
+            Self::Compact8x64P8 => 4,
+            Self::Compact64x32P4 => 8,
+            _ => 32,
         }
     }
     fn rows(self) -> u32 {
         match self {
             Self::Full => CONTROL_ROWS,
-            Self::Compact | Self::Compact8x64 => COMPACT_ROWS,
-            Self::Compact64x32 => 64,
+            Self::Compact | Self::Compact8x64 | Self::Compact8x64P8 => COMPACT_ROWS,
+            Self::Compact64x32 | Self::Compact64x32P4 => 64,
+        }
+    }
+    fn const_rows(self) -> u32 {
+        match self {
+            Self::Compact8x64P8 => 8,
+            Self::Compact64x32P4 => 16,
+            _ => 32,
         }
     }
     fn width(self) -> u32 {
         match self {
             Self::Full => PRIMITIVES_PER_GROUP,
-            Self::Compact | Self::Compact64x32 => 32,
-            Self::Compact8x64 => 64,
+            Self::Compact | Self::Compact64x32 | Self::Compact64x32P4 => 32,
+            Self::Compact8x64 | Self::Compact8x64P8 => 64,
         }
     }
     fn max_fields(self) -> usize {
         match self {
             Self::Full => usize::MAX,
             Self::Compact => COMPACT_FIELDS,
-            Self::Compact8x64 => 8,
-            Self::Compact64x32 => 12,
+            Self::Compact8x64 | Self::Compact8x64P8 => 8,
+            Self::Compact64x32 | Self::Compact64x32P4 => 12,
         }
     }
     fn max_verts(self) -> u32 {
         match self {
             Self::Full | Self::Compact => self.width() * 3,
-            Self::Compact8x64 => 96,
-            Self::Compact64x32 => 64,
+            Self::Compact8x64 | Self::Compact8x64P8 => 96,
+            Self::Compact64x32 | Self::Compact64x32P4 => 64,
         }
     }
     fn ht_size(self) -> u32 {
         match self {
-            Self::Compact8x64 => 256,
+            Self::Compact8x64 | Self::Compact8x64P8 => 256,
             _ => 128,
         }
     }
@@ -122,10 +157,22 @@ impl Layout {
         self != Self::Full
     }
     fn dedup(self) -> bool {
-        matches!(self, Self::Compact8x64 | Self::Compact64x32)
+        matches!(
+            self,
+            Self::Compact8x64 | Self::Compact64x32 | Self::Compact8x64P8 | Self::Compact64x32P4
+        )
+    }
+    fn static_bytes(self) -> u32 {
+        let p = self.patches();
+        if p > 1 {
+            // `prefix[p + 1]` padded to 16-byte alignment before `PFTessPatch patch[p]`.
+            ((p + 1) * 4).div_ceil(16) * 16
+        } else {
+            0
+        }
     }
     fn bytes(self) -> u32 {
-        PAYLOAD_BYTES - (CONTROL_ROWS - self.rows()) * 16
+        self.rows() * 16 + self.const_rows() * 16 + 160 + 16
     }
     fn object(self) -> &'static str {
         match self {
@@ -133,6 +180,8 @@ impl Layout {
             Self::Compact => COMPACT_OBJECT,
             Self::Compact8x64 => COMPACT_8X64_OBJECT,
             Self::Compact64x32 => COMPACT_64X32_OBJECT,
+            Self::Compact8x64P8 => COMPACT_8X64P8_OBJECT,
+            Self::Compact64x32P4 => COMPACT_64X32P4_OBJECT,
         }
     }
     fn domain(self) -> &'static str {
@@ -141,6 +190,8 @@ impl Layout {
             Self::Compact => COMPACT_DOMAIN,
             Self::Compact8x64 => COMPACT_8X64_DOMAIN,
             Self::Compact64x32 => COMPACT_64X32_DOMAIN,
+            Self::Compact8x64P8 => COMPACT_8X64P8_DOMAIN,
+            Self::Compact64x32P4 => COMPACT_64X32P4_DOMAIN,
         }
     }
 }

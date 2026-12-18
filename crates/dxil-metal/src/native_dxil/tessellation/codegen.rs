@@ -113,9 +113,40 @@ fn payload(s: &mut String, layout: Layout, domain: Option<u32>) {
     if domain.is_some() {
         s.push_str("\n#undef PF_TESS_DOMAIN\n");
     }
-    writeln!(
-        s,
-        r#"
+    if layout.patches() > 1 {
+        let patches = layout.patches();
+        let const_rows = layout.const_rows();
+        let static_bytes = layout.static_bytes();
+        let pad_u32 = static_bytes / 4 - (patches + 1);
+        let total_bytes = static_bytes + patches * bytes;
+        writeln!(
+            s,
+            r#"
+[[maybe_unused]] constant constexpr uint pfPerGroup = {width}u;
+[[maybe_unused]] constant constexpr uint pfGroupsPerObject = {GROUPS_PER_OBJECT}u;
+[[maybe_unused]] constant constexpr uint pfPatches = {patches}u;
+struct PFConstRegs {{ uint4 row[{const_rows}]; }};
+struct alignas(16) PFTessPatch {{
+    uint4 point[{rows}];
+    PFConstRegs constants;
+    PFPattern pattern;
+    uint patchID, stride, first, instances;
+}};
+static_assert(sizeof(PFTessPatch) == {bytes}, "tessellation patch ABI");
+struct PFTessPayload {{
+    uint prefix[{prefix_len}];
+    uint _pad[{pad_u32}];
+    PFTessPatch patch[{patches}];
+}};
+static_assert(sizeof(PFTessPayload) == {total_bytes}, "tessellation payload ABI");
+"#,
+            prefix_len = patches + 1
+        )
+        .unwrap();
+    } else {
+        writeln!(
+            s,
+            r#"
 [[maybe_unused]] constant constexpr uint pfPerGroup = {width}u;
 [[maybe_unused]] constant constexpr uint pfGroupsPerObject = {GROUPS_PER_OBJECT}u;
 struct PFTessPayload {{
@@ -126,8 +157,9 @@ struct PFTessPayload {{
 }};
 static_assert(sizeof(PFTessPayload) == {bytes}, "tessellation payload ABI");
 "#
-    )
-    .unwrap();
+        )
+        .unwrap();
+    }
 }
 
 fn body(s: &mut String, ir: &Shader, plan: &Plan, scope: &str) -> Result<()> {
@@ -150,7 +182,11 @@ impl Interface {
             return Err(invalid("expected hull function"));
         };
         let mut s = emit::preamble_with_fast_math(plan.fast_math && pc_plan.fast_math);
+        let patch_rows = signature::rows(&self.patch);
+        let tpp = self.inputs.max(h.outputs);
         if signature::rows(&self.output) * h.outputs > layout.rows()
+            || patch_rows > layout.const_rows()
+            || tpp > layout.max_tpp()
             || (layout.triangles_only() && !matches!(h.topology, 3 | 4))
         {
             return Err(invalid("hull output exceeds linked tessellation layout"));
@@ -159,22 +195,43 @@ impl Interface {
         s.push_str(geometry::VERTEX_FETCH_MSL);
         s.push_str(include_str!("draw.metal"));
         let stride = signature::rows(&self.output);
-        let patch_rows = signature::rows(&self.patch);
+        let input_rows = signature::rows(&self.input);
+        let multi = layout.patches() > 1;
         for (name, n) in [
             ("Inputs", self.inputs),
             ("Outputs", h.outputs),
             ("Stride", stride),
-            ("InputRows", signature::rows(&self.input)),
+            ("InputRows", input_rows),
             ("OutputRows", (stride * h.outputs).max(1)),
             ("PatchRows", patch_rows),
         ] {
             writeln!(s, "constant constexpr uint pf{name} = {n}u;").unwrap();
         }
+        let in_ty = if multi {
+            writeln!(s, "constant constexpr uint pfTpp = {tpp}u;").unwrap();
+            writeln!(
+                s,
+                "struct PFInRegs {{ uint4 row[{}u]; }};",
+                input_rows.max(1)
+            )
+            .unwrap();
+            "PFInRegs"
+        } else {
+            "PFRegisters"
+        };
         super::super::memory::constant_declarations(&mut s, ir, "t_hull");
-        s.push_str("inline PFRegisters pf_hull(constant uint* root, constant ulong* pf_resources, constant ulong* pf_samplers, threadgroup const PFRegisters* input, uint pointID, uint patchID) {\n");
+        writeln!(
+            s,
+            "inline PFRegisters pf_hull(constant uint* root, constant ulong* pf_resources, constant ulong* pf_samplers, threadgroup const {in_ty}* input, uint pointID, uint patchID) {{"
+        )
+        .unwrap();
         body(&mut s, ir, plan, "t_hull")?;
         super::super::memory::constant_declarations(&mut s, pc, "t_patch");
-        s.push_str("inline PFRegisters pf_patch(constant uint* root, constant ulong* pf_resources, constant ulong* pf_samplers, threadgroup const PFRegisters* input, threadgroup const uint4* output, uint patchID) {\n");
+        writeln!(
+            s,
+            "inline PFRegisters pf_patch(constant uint* root, constant ulong* pf_resources, constant ulong* pf_samplers, threadgroup const {in_ty}* input, threadgroup const uint4* output, uint patchID) {{"
+        )
+        .unwrap();
         body(&mut s, pc, pc_plan, "t_patch")?;
         s.push_str("inline PFPattern pf_factors(thread const PFRegisters& c) {\n  float factors[6] = {};\n");
         for f in &self.patch {
@@ -196,8 +253,13 @@ impl Interface {
             h.limit.to_bits()
         )
         .unwrap();
+        let template = if multi {
+            include_str!("object_multi.metal")
+        } else {
+            include_str!("object.metal")
+        };
         s.push_str(
-            &include_str!("object.metal")
+            &template
                 .replace("PF_HEAPS", &arrays::linked_parameters())
                 .replace("PF_VERTEX_ENTRY", VERTEX_ENTRY)
                 .replace("PF_OBJECT_ENTRY", layout.object()),
@@ -205,11 +267,11 @@ impl Interface {
         Ok((
             s,
             StageInfo::Hull {
-                max_patches_per_object_threadgroup: 1,
-                max_object_threads_per_patch: self.inputs.max(h.outputs),
+                max_patches_per_object_threadgroup: layout.patches(),
+                max_object_threads_per_patch: tpp,
                 patch_constants_size: patch_rows * 16,
                 patch_constant_function: pc.entry.clone(),
-                static_payload_size: 0,
+                static_payload_size: layout.static_bytes(),
                 payload_size_per_patch: layout.bytes(),
                 input_control_point_count: self.inputs,
                 output_control_point_count: h.outputs,
@@ -234,23 +296,37 @@ impl Interface {
             && (self.domain == 1
                 || self.output.len() > layout.max_fields()
                 || signature::rows(&self.input) * self.inputs > layout.rows()
+                || signature::rows(&self.patch) > layout.const_rows()
+                || self.inputs > layout.max_tpp()
                 || (layout.dedup() && self.output.iter().any(|f| matches!(f.kind, 4 | 5))))
         {
             return Err(invalid("domain exceeds compact tessellation layout"));
         }
         payload(&mut s, layout, Some(self.domain));
         super::super::memory::constant_declarations(&mut s, ir, "t_domain");
-        s.push_str(r#"
-inline PFRegisters pf_domain(constant uint* root, constant ulong* pf_resources, constant ulong* pf_samplers, object_data const PFTessPayload& payload, uint2 uv) {
+        let patch_ty = if layout.patches() > 1 {
+            "PFTessPatch"
+        } else {
+            "PFTessPayload"
+        };
+        writeln!(
+            s,
+            r#"
+inline PFRegisters pf_domain(constant uint* root, constant ulong* pf_resources, constant ulong* pf_samplers, object_data const {patch_ty}& payload, uint2 uv) {{
     [[maybe_unused]] uint patchID = payload.patchID;
-    [[maybe_unused]] float3 location = float3(uv.x, uv.y, 65536u - uv.x - uv.y) * (1.0f / 65536.0f);
-"#);
+    [[maybe_unused]] float3 location = float3(uv.x, uv.y, 65536u - uv.x - uv.y) * (1.0f / 65536.0f);"#
+        )
+        .unwrap();
         body(&mut s, ir, plan, "t_domain")?;
-        s.push_str(&r#"
-extern "C" [[visible]] PFRegisters PF_DOMAIN(constant uint* root, constant ulong* pf_resources, constant ulong* pf_samplers, object_data const PFTessPayload& payload, uint2 uv) {
+        writeln!(
+            s,
+            r#"
+extern "C" [[visible]] PFRegisters {domain_entry}(constant uint* root, constant ulong* pf_resources, constant ulong* pf_samplers, object_data const {patch_ty}& payload, uint2 uv) {{
     return pf_domain(root, pf_resources, pf_samplers, payload, uv);
-}
-"#.replace("PF_DOMAIN", layout.domain()));
+}}"#,
+            domain_entry = layout.domain()
+        )
+        .unwrap();
         // A preceding domain function may omit position when GS supplies
         // it. Only create raster entries when the output can be rasterized.
         if self.output.iter().any(|f| f.kind == 3) {
@@ -366,8 +442,13 @@ extern "C" [[visible]] PFRegisters PF_DOMAIN(constant uint* root, constant ulong
         let route = format!("PFTessRoute{width}");
         writeln!(s, "struct {route} {{\n{primitive}}};").unwrap();
         if layout.dedup() && width == 3 && draw.is_empty() {
+            let template = if layout.patches() > 1 {
+                include_str!("mesh_dedup_multi.metal")
+            } else {
+                include_str!("mesh_dedup.metal")
+            };
             s.push_str(
-                &include_str!("mesh_dedup.metal")
+                &template
                     .replace("PF_ENTRY", mesh_entry(width)?)
                     .replace("PF_HEAPS", &arrays::linked_parameters())
                     .replace("PF_DRAW", draw)

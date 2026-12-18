@@ -385,13 +385,17 @@ impl Prepared {
             }
             // Link::validate checked the two stage names and both reflected sizes.
             let StageInfo::Hull {
+                max_patches_per_object_threadgroup,
+                static_payload_size,
                 payload_size_per_patch,
                 ..
             } = e.hs.reflection.info
             else {
                 return Err("missing linked HS payload size".into());
             };
-            desc.setPayloadMemoryLength(payload_size_per_patch as usize);
+            let total_payload = static_payload_size
+                + payload_size_per_patch * max_patches_per_object_threadgroup.max(1);
+            desc.setPayloadMemoryLength(total_payload as usize);
         } else {
             self.configure_reference(desc)?;
             desc.setPayloadMemoryLength(16384);

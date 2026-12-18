@@ -243,6 +243,8 @@ impl Link {
         !self.geometry
             && matches!(self.topology, 3 | 4)
             && (!layout.dedup() || !self.routed)
+            && self.inputs.max(self.outputs) <= layout.max_tpp()
+            && self.patch_bytes <= layout.const_rows() * 16
             && self
                 .stride
                 .checked_mul(self.outputs)
@@ -275,10 +277,15 @@ impl Link {
     /// link under `Profile::Compat`, keeping `Full` for GS, routed raster, and
     /// wider patches.
     pub fn native_compat_pair_options(&self) -> (crate::CompileOptions, crate::CompileOptions) {
-        let layout = [Layout::Compact8x64, Layout::Compact64x32]
-            .into_iter()
-            .find(|&l| self.fits_layout(l))
-            .unwrap_or(Layout::Full);
+        let layout = [
+            Layout::Compact8x64P8,
+            Layout::Compact64x32P4,
+            Layout::Compact8x64,
+            Layout::Compact64x32,
+        ]
+        .into_iter()
+        .find(|&l| self.fits_layout(l))
+        .unwrap_or(Layout::Full);
         Self::pair_options(layout)
     }
 
@@ -351,11 +358,13 @@ impl Link {
         if !matches!(hs.reflection.info, StageInfo::Hull {
             input_control_point_count, output_control_point_count, tessellator_domain, tessellator_output_primitive,
             tessellator_partitioning:1..=4, tessellation_type_half:false, max_tessellation_factor,
-            max_patches_per_object_threadgroup:1, max_object_threads_per_patch, static_payload_size:0,
+            max_patches_per_object_threadgroup, max_object_threads_per_patch, static_payload_size,
             payload_size_per_patch,output_control_point_size,patch_constants_size,..
         } if input_control_point_count==self.inputs && output_control_point_count==self.outputs
             && tessellator_domain==self.domain && tessellator_output_primitive==self.topology
+            && max_patches_per_object_threadgroup==layout.patches()
             && max_object_threads_per_patch==self.inputs.max(self.outputs)
+            && static_payload_size==layout.static_bytes()
             && (1.0..=64.0).contains(&max_tessellation_factor) && output_control_point_size==self.stride
             && patch_constants_size==self.patch_bytes && self.stride*self.outputs<=layout.rows()*16 && payload_size_per_patch==layout.bytes())
         {
