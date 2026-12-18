@@ -34,8 +34,28 @@ pub fn master_enabled() -> bool {
 }
 
 #[inline]
+fn sub_knob_opt(name: &str) -> Option<bool> {
+    env_bool_opt(name).or_else(|| env_bool_opt("PORT_METAL41"))
+}
+
+#[inline]
 fn sub_knob(name: &str) -> bool {
-    env_bool_opt(name).unwrap_or_else(master_enabled)
+    sub_knob_opt(name).unwrap_or(false)
+}
+
+/// True when `PORT_SHADER_PROFILE` (or compile-time profile feature) selects a
+/// `compat` profile (`compat`, `auto`, or `debug-faults`).
+#[inline]
+fn auto_compat_enabled() -> bool {
+    dxil_metal::native_dxil::Profile::from_env().is_ok_and(|p| p.is_compat())
+}
+
+/// Resolve a Metal 4.1 sub-knob: explicit `name` or master `PORT_METAL41` wins;
+/// otherwise enables automatically when `probed` is true and a `compat` shader
+/// profile is active (keeping `Profile::Strict` and baseline cache keys untouched).
+#[inline]
+pub(crate) fn resolve_with_probe(name: &str, probed: bool) -> bool {
+    sub_knob_opt(name).unwrap_or_else(|| probed && auto_compat_enabled())
 }
 
 /// Hardware `MTLTextureViewDescriptor.minLOD` for D3D12 `ResourceMinLODClamp` and
@@ -215,6 +235,40 @@ mod tests {
         assert_eq!(s2.contention_relief, Some(ContentionRelief::None));
         assert!(s2.optimize_for_persistent_kernel);
         assert_ne!(s2.cache_key_salt(), s.cache_key_salt());
+
+        for (k, v) in saved {
+            match v {
+                Some(val) => std::env::set_var(k, val),
+                None => std::env::remove_var(k),
+            }
+        }
+    }
+
+    #[test]
+    fn resolve_with_probe_enables_in_compat_and_respects_overrides() {
+        let _lock = crate::metal::env_test_lock();
+        let keys = ["PORT_METAL41", "PORT_METAL41_VIEW_MIN_LOD", "PORT_SHADER_PROFILE"];
+        let saved: Vec<_> = keys.iter().map(|&k| (k, std::env::var_os(k))).collect();
+        for &k in &keys {
+            std::env::remove_var(k);
+        }
+        std::env::set_var("PORT_SHADER_PROFILE", "strict");
+        assert!(!resolve_with_probe("PORT_METAL41_VIEW_MIN_LOD", true));
+        assert!(!resolve_with_probe("PORT_METAL41_VIEW_MIN_LOD", false));
+        std::env::set_var("PORT_METAL41_VIEW_MIN_LOD", "1");
+        assert!(resolve_with_probe("PORT_METAL41_VIEW_MIN_LOD", false));
+        std::env::remove_var("PORT_METAL41_VIEW_MIN_LOD");
+
+        std::env::set_var("PORT_SHADER_PROFILE", "auto");
+        assert!(resolve_with_probe("PORT_METAL41_VIEW_MIN_LOD", true));
+        assert!(!resolve_with_probe("PORT_METAL41_VIEW_MIN_LOD", false));
+        std::env::set_var("PORT_METAL41", "0");
+        assert!(!resolve_with_probe("PORT_METAL41_VIEW_MIN_LOD", true));
+        std::env::set_var("PORT_METAL41_VIEW_MIN_LOD", "1");
+        assert!(resolve_with_probe("PORT_METAL41_VIEW_MIN_LOD", true));
+        std::env::remove_var("PORT_METAL41");
+        std::env::set_var("PORT_METAL41_VIEW_MIN_LOD", "0");
+        assert!(!resolve_with_probe("PORT_METAL41_VIEW_MIN_LOD", true));
 
         for (k, v) in saved {
             match v {

@@ -344,6 +344,9 @@ pub fn device() -> Option<&'static Device> {
                 recommended_working_set,
                 shader_validation,
             );
+            if !dxil_metal::cache::source_compilation_disabled() {
+                dxil_metal::native::set_probed_rtz_fp_conversion(native_caps.metal41_rtz_fp);
+            }
             super::gpunan::probe_f16_overflow_for_device(&dev, &dev_name);
             let m = Device {
                 name: dev_name,
@@ -370,7 +373,7 @@ pub fn device() -> Option<&'static Device> {
             };
             log::info!(
                 target: "d3d",
-                "Metal device: {} (registry {:#x}, cores {}, unified {}, family Apple{}, apple10 {}, rog {}, m41_rtz {}, view_min_lod {}, min_phys_groups {}, admission {:?}, recommended working set {} MiB, reported VRAM {} MiB, translated {})",
+                "Metal device: {} (registry {:#x}, cores {}, unified {}, family Apple{}, apple10 {}, rog {}, m41_rtz {}/{}, view_min_lod {}/{}, rgb32_tbuf {}/{}, min_phys_groups {}, admission {:?}, recommended working set {} MiB, reported VRAM {} MiB, translated {})",
                 m.name,
                 m.registry_id,
                 m.gpu_core_count,
@@ -379,7 +382,11 @@ pub fn device() -> Option<&'static Device> {
                 m.apple10,
                 m.raster_order_groups,
                 m.native_caps.metal41_rtz_fp,
+                dxil_metal::pso_cache::rtz_fp_conversion_enabled(),
                 m.native_caps.view_min_lod,
+                m.supports_texture_view_min_lod(),
+                m.native_caps.rgb32_tbuf,
+                m.supports_rgb32_texture_buffer(),
                 m.native_caps.min_phys_groups,
                 super::native::AdmissionMode::active(),
                 m.recommended_working_set >> 20,
@@ -394,11 +401,13 @@ pub fn device() -> Option<&'static Device> {
 
 impl Device {
     /// True when the active GPU supports macOS 27 read-only `MTLPixelFormatRGB32{Float,Uint,Sint}`
-    /// texture buffers (`Apple10`+) AND the Metal 4.1 option (`PORT_METAL41_RGB32_TBUF` /
-    /// `PORT_METAL41`) is enabled.
+    /// texture buffers (`Apple10`+) AND either `PORT_METAL41_RGB32_TBUF` / `PORT_METAL41` is
+    /// enabled or a `compat` shader profile is active with a positive `native_caps.rgb32_tbuf`
+    /// probe (and neither env knob explicitly disabled it).
     #[inline]
     pub fn supports_rgb32_texture_buffer(&self) -> bool {
-        self.apple10 && super::m41::rgb32_texture_buffer_enabled()
+        self.apple10
+            && super::m41::resolve_with_probe("PORT_METAL41_RGB32_TBUF", self.native_caps.rgb32_tbuf)
     }
 
     /// True when the active Metal device supports `samples` MSAA samples for render targets
@@ -424,10 +433,16 @@ impl Device {
 
     /// True when the active GPU supports macOS 27 hardware `MTLTextureViewDescriptor.minLOD`
     /// (`Apple10`+; `Apple9` asserts `device does not support TextureViewMinLOD` under Metal
-    /// validation) AND `PORT_METAL41_VIEW_MIN_LOD` / `PORT_METAL41` is enabled.
+    /// validation) AND either `PORT_METAL41_VIEW_MIN_LOD` / `PORT_METAL41` is enabled or a
+    /// `compat` shader profile is active with a positive `native_caps.view_min_lod` probe
+    /// (and neither env knob explicitly disabled it).
     #[inline]
     pub fn supports_texture_view_min_lod(&self) -> bool {
-        self.apple10 && super::m41::view_min_lod_enabled()
+        self.apple10
+            && super::m41::resolve_with_probe(
+                "PORT_METAL41_VIEW_MIN_LOD",
+                self.native_caps.view_min_lod,
+            )
     }
 
     /// What DXGI reports as `DedicatedVideoMemory` in `IDXGIAdapter::GetDesc*`:
