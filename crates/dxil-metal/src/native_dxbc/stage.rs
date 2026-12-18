@@ -38,7 +38,7 @@ fn width(s: &SignatureElement) -> u32 {
 }
 
 impl Stage {
-    pub fn build(p: &Program, entry: &str, opts: &CompileOptions, root: bool) -> Result<Self, Error> {
+    pub fn build(p: &Program, entry: &str, opts: &CompileOptions, root: bool, auto_early_depth: bool) -> Result<Self, Error> {
         let mut args = vec![];
         if root {
             args.push(format!("constant uint *root [[buffer({})]]", crate::runtime::ARGUMENT_BUFFER_BIND_POINT));
@@ -277,7 +277,18 @@ impl Stage {
             writeln!(header, "struct PFOut {{\n{fields}}};").unwrap();
             ("PFOut", format!("return PFOut{{ {} }};", values.join(", ")))
         };
-        if p.early_depth {
+        let stage_early_depth = auto_early_depth
+            && !vs
+            && match &info {
+                StageInfo::LinkedFragment { outputs, discards } => {
+                    !discards && matches!(outputs.depth, FragmentDepth::None) && !outputs.coverage
+                }
+                StageInfo::Fragment { discards, .. } => {
+                    !discards && matches!(outputs.depth, FragmentDepth::None) && !outputs.coverage
+                }
+                _ => false,
+            };
+        if p.early_depth || stage_early_depth {
             header.push_str("[[early_fragment_tests]]\n");
         }
         let kind = if vs { "vertex" } else { "fragment" };

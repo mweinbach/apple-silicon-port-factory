@@ -665,6 +665,11 @@ impl Passes {
     /// reads, and fault-free fragment early-Z).
     pub const fn compat(rtz_half_pack: bool) -> Self {
         Self {
+            checked_wave_width: true,
+            simplify: true,
+            wave_predicates: true,
+            scalar_identities: true,
+            prune_control_flow: true,
             dead_values: true,
             narrow_reads: true,
             terminal_texture_writes: true,
@@ -680,6 +685,7 @@ impl Passes {
             structured_words: true,
             shared_vectors: true,
             private_loop_bounds: true,
+            direct_mesh_export: true,
             compat: true,
             rtz_half_pack,
             function_constants: true,
@@ -1006,7 +1012,11 @@ pub(super) fn run_with(
             ratio_residuals::fold(ir, &mut changes);
             validate("ratio_residuals", ir, &changes, plan)?;
         }
-        if round == 0 && passes.checked_wave_width && super::wave::is_compute(ir) {
+        let compat_fast = passes.compat && passes.no_fragment_faults;
+        if round == 0
+            && passes.checked_wave_width
+            && (super::wave::is_compute(ir) || (compat_fast && super::wave::group_width(ir).is_some()))
+        {
             specialize_width(ir, &mut changes);
             specialized = changes.len() != start;
             validate("checked_wave_width", ir, &changes, plan)?;
@@ -1257,8 +1267,9 @@ pub(super) fn run_with(
             }
         }
     }
-    plan.group_guards = passes.group_guards && super::wave::is_compute(ir);
-    plan.branch_regions = passes.branch_regions && super::wave::is_compute(ir);
+    let compat_fast = passes.compat && passes.no_fragment_faults;
+    plan.group_guards = passes.group_guards && (super::wave::is_compute(ir) || compat_fast);
+    plan.branch_regions = passes.branch_regions && (super::wave::is_compute(ir) || compat_fast);
     plan.nested_branches = plan.branch_regions && passes.nested_branches;
     plan.carried_exits = plan.branch_regions && passes.carried_exits;
     plan.direct_loop_exits = plan.nested_branches
@@ -1267,7 +1278,7 @@ pub(super) fn run_with(
         && plan
             .access
             .iter()
-            .all(|a| a.index_value.is_none() && !a.guarded_index());
+            .all(|a| !a.guarded_index() && (compat_fast || a.index_value.is_none()));
     if passes.narrow_reads {
         select_lanes(ir, plan, true, &mut changes)?;
     }
@@ -1275,7 +1286,12 @@ pub(super) fn run_with(
         terminal_texture_writes(ir, plan, &mut changes, passes.terminal_tiles, passes.compat)?;
     }
     if passes.direct_mesh_export && plan.indexed_draw().is_none() {
-        if let Some(counts) = super::mesh::direct::eligible(ir) {
+        let counts = if passes.compat && passes.no_fragment_faults {
+            super::mesh::direct::eligible_compat(ir)
+        } else {
+            super::mesh::direct::eligible(ir)
+        };
+        if let Some(counts) = counts {
             plan.direct_mesh_export = true;
             changes.push(Optimization::inst(
                 "direct_mesh_export",
@@ -2259,7 +2275,7 @@ pub(super) fn constant_root(plan: &Plan, r: &super::bindings::ResourceAccess) ->
         && !r.atomic
         && !r.write
         && !plan.ordered.typed(r)
-        && !super::memory::atomic::may_alias(&plan.access, r)
+        && !super::memory::atomic::may_alias_for(&plan.access, r, plan.compat)
 }
 
 /// Ordinary legacy CBV loads in an untyped fragment root.

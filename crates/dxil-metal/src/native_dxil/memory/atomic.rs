@@ -245,6 +245,14 @@ inline void pf_atomic_store(device uint* p, ulong size, ulong offset, uint bits)
 "#;
 
 pub(in super::super) fn may_alias(stage: &[ResourceAccess], r: &ResourceAccess) -> bool {
+    may_alias_for(stage, r, false)
+}
+
+pub(in super::super) fn may_alias_for(
+    stage: &[ResourceAccess],
+    r: &ResourceAccess,
+    compat: bool,
+) -> bool {
     let buffer = |k| {
         matches!(
             k,
@@ -254,11 +262,15 @@ pub(in super::super) fn may_alias(stage: &[ResourceAccess], r: &ResourceAccess) 
     // Device-coherent pointers always use words. Submission excludes
     // overlap with the ordinary path, so a coherent handle alone need
     // not force every unrelated access through relaxed atomics.
+    // Under compat mode (matching MSC), non-coherent buffer accesses follow
+    // normal HLSL/D3D12 data-race freedom instead of routing every buffer
+    // load/store in the shader through scalar device atomics.
     buffer(r.kind)
         && (r.globally_coherent
-            || stage
-                .iter()
-                .any(|a| a.atomic && !a.globally_coherent && buffer(a.kind)))
+            || (!compat
+                && stage
+                    .iter()
+                    .any(|a| a.atomic && !a.globally_coherent && buffer(a.kind))))
 }
 
 pub(in crate::native_dxil) struct Interlocked {

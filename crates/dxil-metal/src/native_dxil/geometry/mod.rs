@@ -332,7 +332,7 @@ pub(super) fn translate(
     }
     let mut msl = format!(
         "#ifndef PF_DXIL_STAGE_COMMON\n#define PF_DXIL_STAGE_COMMON\n{}\n#endif\n{REGISTER_MSL}",
-        emit::preamble()
+        emit::preamble_with_fast_math(plan.fast_math)
     );
     let (info, inline_name) = match stage {
         ShaderStage::Vertex => (
@@ -352,6 +352,7 @@ pub(super) fn translate(
             "geometry array routing needs draw-time layer and viewport limits",
         ));
     }
+    super::inject_spec_constants(&mut msl, &plan, opts.compatibility_flags, false);
     Ok(Translation {
         msl,
         group_refinements: vec![],
@@ -364,7 +365,11 @@ pub(super) fn translate(
             needs_function_constants: false,
             function_constants: Vec::new(),
             info,
-            json: String::new(),
+            json: if plan.compat_fast {
+                "{\"compat\":true}".into()
+            } else {
+                String::new()
+            },
         },
         optimizations,
         access: plan.access,

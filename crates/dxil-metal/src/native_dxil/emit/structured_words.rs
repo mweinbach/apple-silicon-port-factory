@@ -40,7 +40,13 @@ pub(in crate::native_dxil) fn spec_access_bit(plan: &Plan, r: &ResourceAccess) -
 pub(in crate::native_dxil) fn allow_unchecked_bounds(plan: &Plan, r: &ResourceAccess) -> bool {
     plan.compat
         && plan.function_constants
-        && matches!(r.class, DescriptorRangeType::Srv | DescriptorRangeType::Uav)
+        && (matches!(r.class, DescriptorRangeType::Srv | DescriptorRangeType::Uav)
+            || (plan.compat_fast
+                && r.class == DescriptorRangeType::Cbv
+                && matches!(
+                    r.binding,
+                    Binding::Table { .. } | Binding::Root { .. } | Binding::Heap { .. }
+                )))
         && !r.guarded_raw
         && !r.guarded_index()
         && !r.guarded_heap()
@@ -52,15 +58,24 @@ pub(in crate::native_dxil) fn allow_unchecked_bounds(plan: &Plan, r: &ResourceAc
 /// Return the MSL predicate proving `p` is non-null for `r`, using the
 /// matching `pf_spec_flags` specialization bit, per-access `pf_spec_non_null` /
 /// `pf_spec_null` bitmasks (and `!pf_exclude{g}` for inactive-guarded SRVs)
-/// when `r` is a singleton table/root binding.
+/// when `r` is a singleton table/root binding (or any non-guarded table/root/heap
+/// binding under `Profile::Compat`).
 pub(in crate::native_dxil) fn non_null_expr(plan: &Plan, r: &ResourceAccess) -> String {
-    if plan.function_constants
-        && r.count == Some(1)
-        && r.index_value.is_none()
-        && !r.guarded_index()
-        && !r.guarded_heap()
-        && matches!(r.binding, Binding::Table { .. } | Binding::Root { .. })
-    {
+    let eligible_binding = if plan.compat_fast {
+        !r.guarded_index()
+            && !r.guarded_heap()
+            && matches!(
+                r.binding,
+                Binding::Table { .. } | Binding::Root { .. } | Binding::Heap { .. }
+            )
+    } else {
+        r.count == Some(1)
+            && r.index_value.is_none()
+            && !r.guarded_index()
+            && !r.guarded_heap()
+            && matches!(r.binding, Binding::Table { .. } | Binding::Root { .. })
+    };
+    if plan.function_constants && eligible_binding {
         let bit = match r.class {
             DescriptorRangeType::Srv => Some(crate::native_dxil::PF_SPEC_SRV_NON_NULL),
             DescriptorRangeType::Cbv => Some(crate::native_dxil::PF_SPEC_CBV_IN_BOUNDS),
@@ -103,7 +118,7 @@ fn eligible(plan: &Plan, r: &ResourceAccess) -> bool {
         && !r.raster_ordered
         && !r.guarded_index()
         && (r.inactive.is_none() || plan.compat)
-        && !memory::atomic::may_alias(&plan.access, r)
+        && !memory::atomic::may_alias_for(&plan.access, r, plan.compat)
 }
 
 impl StructuredWords {
@@ -184,6 +199,7 @@ impl StructuredWords {
         end: u32,
         non_null: &str,
         unchecked: bool,
+        ptr_space: &str,
     ) {
         debug_assert!((1..=self.stride).contains(&end));
         if unchecked {
@@ -194,7 +210,7 @@ impl StructuredWords {
                 "    uint pf_record = ((({fc} & {bit}u) != 0u) ? ({index}) : min({index}, {}u)) * {}u;
     uint pf_words = uint(size) >> 2;
     if (({non_null}) & ((({fc} & {bit}u) != 0u) || pf_record + {end}u <= pf_words)) {{
-      constant uint* pf_start = p + pf_record;",
+      {ptr_space} uint* pf_start = p + pf_record;",
                 self.cap(),
                 self.stride,
             )
@@ -205,7 +221,7 @@ impl StructuredWords {
                 "    uint pf_record = min({index}, {}u) * {}u;
     uint pf_words = uint(size) >> 2;
     if (({non_null}) & (pf_record + {end}u <= pf_words)) {{
-      constant uint* pf_start = p + pf_record;",
+      {ptr_space} uint* pf_start = p + pf_record;",
                 self.cap(),
                 self.stride,
             )
@@ -267,6 +283,7 @@ impl StructuredWords {
         end: u32,
         non_null: &str,
         unchecked: bool,
+        ptr_space: &str,
     ) -> super::Result<()> {
         if self.stride <= 1 || !self.stride.is_power_of_two() || !(1..=self.stride).contains(&end) {
             return Err(super::invalid("invalid structured SRV index limit"));
@@ -290,7 +307,7 @@ impl StructuredWords {
             s,
             "    uint pf_words = uint(size) >> 2;
     if (({non_null}) & ({in_bounds})) {{
-      constant uint* pf_start = p + ({index} << {shift});"
+      {ptr_space} uint* pf_start = p + ({index} << {shift});"
         )
         .unwrap();
         writeln!(
@@ -433,7 +450,7 @@ mod tests {
             for end in 1..=stride {
                 let (mut fast, mut slow) = (String::new(), String::new());
                 proof
-                    .begin_indexed(&mut fast, &mut slow, "i", end, "p != nullptr", false)
+                    .begin_indexed(&mut fast, &mut slow, "i", end, "p != nullptr", false, "constant")
                     .unwrap();
                 let condition = if end == stride {
                     format!("i < (uint(size) >> {})", k + 2)
@@ -456,7 +473,7 @@ mod tests {
         for (stride, end) in [(1, 1), (3, 2), (4, 0), (4, 5)] {
             let proof = StructuredWords::layout(4 * stride, 0, 1).unwrap();
             assert!(proof
-                .begin_indexed(&mut String::new(), &mut String::new(), "i", end, "p != nullptr", false)
+                .begin_indexed(&mut String::new(), &mut String::new(), "i", end, "p != nullptr", false, "constant")
                 .is_err());
         }
     }

@@ -42,24 +42,87 @@ const COMPACT_DOMAIN: &str = "pf_tess_domain_c8x32_v1";
 const COMPACT_ROWS: u32 = 8;
 const COMPACT_FIELDS: usize = 4;
 
+// Compact compat layouts pair smaller payloads with full-SIMDgroup (32 or 64)
+// triangle batches and threadgroup vertex deduplication. `pf_triangles` yields
+// at most `width + 3` unique coordinates per contiguous group, so the vertex
+// caps below keep generous headroom while staying under the 16 KiB Apple Silicon
+// mesh output budget (including worst-case 16 B/field + 16 B/prim + 3 B/prim).
+const COMPACT_8X64_OBJECT: &str = "pf_tess_object_c8x64_v1";
+const COMPACT_8X64_DOMAIN: &str = "pf_tess_domain_c8x64_v1";
+const COMPACT_64X32_OBJECT: &str = "pf_tess_object_c64x32_v1";
+const COMPACT_64X32_DOMAIN: &str = "pf_tess_domain_c64x32_v1";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Layout {
     Full,
     Compact,
+    Compact8x64,
+    Compact64x32,
 }
 
 impl Layout {
+    fn from_object(name: &str) -> Option<Self> {
+        match name {
+            OBJECT_ENTRY => Some(Self::Full),
+            COMPACT_OBJECT => Some(Self::Compact),
+            COMPACT_8X64_OBJECT => Some(Self::Compact8x64),
+            COMPACT_64X32_OBJECT => Some(Self::Compact64x32),
+            _ => None,
+        }
+    }
+    fn from_stage(hull: bool, name: &str) -> Option<Self> {
+        if hull {
+            Self::from_object(name)
+        } else {
+            match name {
+                DOMAIN_ENTRY => Some(Self::Full),
+                COMPACT_DOMAIN => Some(Self::Compact),
+                COMPACT_8X64_DOMAIN => Some(Self::Compact8x64),
+                COMPACT_64X32_DOMAIN => Some(Self::Compact64x32),
+                _ => None,
+            }
+        }
+    }
     fn rows(self) -> u32 {
         match self {
             Self::Full => CONTROL_ROWS,
-            Self::Compact => COMPACT_ROWS,
+            Self::Compact | Self::Compact8x64 => COMPACT_ROWS,
+            Self::Compact64x32 => 64,
         }
     }
     fn width(self) -> u32 {
         match self {
             Self::Full => PRIMITIVES_PER_GROUP,
-            Self::Compact => 32,
+            Self::Compact | Self::Compact64x32 => 32,
+            Self::Compact8x64 => 64,
         }
+    }
+    fn max_fields(self) -> usize {
+        match self {
+            Self::Full => usize::MAX,
+            Self::Compact => COMPACT_FIELDS,
+            Self::Compact8x64 => 8,
+            Self::Compact64x32 => 12,
+        }
+    }
+    fn max_verts(self) -> u32 {
+        match self {
+            Self::Full | Self::Compact => self.width() * 3,
+            Self::Compact8x64 => 96,
+            Self::Compact64x32 => 64,
+        }
+    }
+    fn ht_size(self) -> u32 {
+        match self {
+            Self::Compact8x64 => 256,
+            _ => 128,
+        }
+    }
+    fn triangles_only(self) -> bool {
+        self != Self::Full
+    }
+    fn dedup(self) -> bool {
+        matches!(self, Self::Compact8x64 | Self::Compact64x32)
     }
     fn bytes(self) -> u32 {
         PAYLOAD_BYTES - (CONTROL_ROWS - self.rows()) * 16
@@ -68,12 +131,16 @@ impl Layout {
         match self {
             Self::Full => OBJECT_ENTRY,
             Self::Compact => COMPACT_OBJECT,
+            Self::Compact8x64 => COMPACT_8X64_OBJECT,
+            Self::Compact64x32 => COMPACT_64X32_OBJECT,
         }
     }
     fn domain(self) -> &'static str {
         match self {
             Self::Full => DOMAIN_ENTRY,
             Self::Compact => COMPACT_DOMAIN,
+            Self::Compact8x64 => COMPACT_8X64_DOMAIN,
+            Self::Compact64x32 => COMPACT_64X32_DOMAIN,
         }
     }
 }
@@ -180,11 +247,8 @@ pub(super) fn translate(
 ) -> Result<Translation> {
     let hull = profile.kind == dxbc::ProgramKind::Hull;
     let opts = req.options;
-    let layout = match (hull, name) {
-        (true, COMPACT_OBJECT) | (false, COMPACT_DOMAIN) => Layout::Compact,
-        (true, OBJECT_ENTRY) | (false, DOMAIN_ENTRY) => Layout::Full,
-        _ => return Err(unsupported("unknown tessellation linkage")),
-    };
+    let layout =
+        Layout::from_stage(hull, name).ok_or_else(|| unsupported("unknown tessellation linkage"))?;
     if opts.stage_in_mode != StageInMode::MetalVertexFetch
         || opts
             .input_topology
@@ -246,17 +310,31 @@ pub(super) fn translate(
     let mut ir = reader.read_void(module, entry)?;
     decode::check_profile(&ir, module, c, profile, flags)?;
     let (mut plan, mut optimizations) = super::lower(&mut ir, req, passes, dumps.as_deref_mut())?;
+    let configure_compat = |ir: &Shader, p: &mut super::bindings::Plan| {
+        p.compat = passes.compat;
+        p.compat_fast = passes.compat && passes.no_fragment_faults;
+        p.rtz_half_pack = passes.rtz_half_pack;
+        p.fast_math = passes.compat
+            && !ir.disable_optimizations
+            && !ir.disable_math_refactoring
+            && opts.compatibility_flags & crate::compat::DISABLE_NAN_INF_OPTIMIZATION == 0;
+        if p.compat_fast {
+            p.function_constants = passes.function_constants;
+        }
+    };
+    configure_compat(&ir, &mut plan);
     super::heap_lod::derive(&ir, &mut plan);
     let t = ir.tessellation.as_ref().unwrap();
     let mut access = Vec::new();
     let mut phi_refinements: Vec<_> = ir.refined.values().cloned().collect();
     let mut resources = plan.locations();
-    let (stage, msl, info) = if let Some(mut pc) = patch {
+    let (stage, mut msl, info) = if let Some(mut pc) = patch {
         decode::check_profile(&pc, module, c, profile, flags)
             .map_err(|e| e.at("patch constant"))?;
         pc.refined_control_points = !ir.refined.is_empty();
         let (mut pc_plan, changes) =
             super::lower(&mut pc, req, passes, dumps).map_err(|e| e.at("patch constant"))?;
+        configure_compat(&pc, &mut pc_plan);
         super::heap_lod::derive(&pc, &mut pc_plan);
         phi_refinements.extend(pc.refined.values().cloned());
         optimizations.extend(changes.into_iter().map(|mut change| {
@@ -285,6 +363,7 @@ pub(super) fn translate(
         let (msl, info) = t.mesh(&ir, &plan, layout)?;
         (ShaderStage::Domain, msl, info)
     };
+    super::inject_spec_constants(&mut msl, &plan, opts.compatibility_flags, false);
     Ok(Translation {
         msl,
         group_refinements: vec![],
@@ -301,7 +380,11 @@ pub(super) fn translate(
             info,
             needs_function_constants: false,
             function_constants: vec![],
-            json: String::new(),
+            json: if plan.compat_fast {
+                "{\"compat\":true}".into()
+            } else {
+                String::new()
+            },
         },
     })
 }

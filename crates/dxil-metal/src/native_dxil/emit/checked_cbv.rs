@@ -47,7 +47,7 @@ fn row(ir: &Shader, plan: &Plan, i: &Inst) -> Option<Row> {
         || r.guarded_texture
         || r.inactive.is_some()
         || r.indexed_draw.is_some()
-        || memory::atomic::may_alias(&plan.access, r)
+        || memory::atomic::may_alias_for(&plan.access, r, plan.compat)
         || plan.ordered.typed(r)
         || plan.memory.omitted_value(id)
         || plan.prepared_reads.contains(&id)

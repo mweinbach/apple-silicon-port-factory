@@ -236,8 +236,17 @@ fn supported_use(raw: bool, i: &Inst, fragment: bool) -> bool {
 }
 
 pub(super) fn derive(ir: &Shader, plan: &mut Plan) {
+    derive_inner(ir, plan, false);
+}
+
+pub(super) fn derive_heap_only(ir: &Shader, plan: &mut Plan) {
+    derive_inner(ir, plan, true);
+}
+
+fn derive_inner(ir: &Shader, plan: &mut Plan, heap_only: bool) {
     let heap = plan.access.iter().any(heap::candidate);
-    if (!heap && (!plan.access.iter().any(candidate) || !plan.access.iter().all(ordinary)))
+    if (!heap
+        && (heap_only || !plan.access.iter().any(candidate) || !plan.access.iter().all(ordinary)))
         || !vote::supported(ir, plan)
         || ir.blocks.iter().flat_map(|b| &b.code).any(|i| {
             matches!(

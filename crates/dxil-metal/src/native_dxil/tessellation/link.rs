@@ -14,6 +14,7 @@ pub struct Link {
     stride: u32,
     patch_bytes: u32,
     geometry: bool,
+    routed: bool,
     raster_fields: usize,
     attributes: Vec<String>,
 }
@@ -223,6 +224,9 @@ pub fn check_link(
         patch_bytes: size(&patch)?,
         raster_fields: raster.len(),
         geometry: gs.is_some(),
+        routed: raster
+            .iter()
+            .any(|p| matches!(p.system_value_type, 4 | 5)),
         attributes: signature(&vs, Kind::Input)?
             .iter()
             .filter(|p| p.system_value_type == 0)
@@ -232,26 +236,50 @@ pub fn check_link(
 }
 
 impl Link {
-    fn fits_compact(&self) -> bool {
+    fn fits_layout(&self, layout: Layout) -> bool {
+        if layout == Layout::Full {
+            return true;
+        }
         !self.geometry
             && matches!(self.topology, 3 | 4)
+            && (!layout.dedup() || !self.routed)
             && self
                 .stride
                 .checked_mul(self.outputs)
-                .is_some_and(|n| n <= COMPACT_ROWS * 16)
-            && self.raster_fields <= COMPACT_FIELDS
+                .is_some_and(|n| n <= layout.rows() * 16)
+            && self.raster_fields <= layout.max_fields()
+    }
+
+    fn pair_options(layout: Layout) -> (crate::CompileOptions, crate::CompileOptions) {
+        let mut hs = stage_options(ShaderStage::Hull);
+        let mut ds = stage_options(ShaderStage::Domain);
+        if layout != Layout::Full {
+            hs.metal_function_name = Some(layout.object().into());
+            ds.metal_function_name = Some(layout.domain().into());
+        }
+        (hs, ds)
     }
 
     /// The producer stride includes unused rows. Select both names at once
     /// so cache lookup cannot reuse a DS compiled for another payload size.
     pub fn native_pair_options(&self) -> (crate::CompileOptions, crate::CompileOptions) {
-        let mut hs = stage_options(ShaderStage::Hull);
-        let mut ds = stage_options(ShaderStage::Domain);
-        if self.fits_compact() {
-            hs.metal_function_name = Some(COMPACT_OBJECT.into());
-            ds.metal_function_name = Some(COMPACT_DOMAIN.into());
-        }
-        (hs, ds)
+        let layout = if self.fits_layout(Layout::Compact) {
+            Layout::Compact
+        } else {
+            Layout::Full
+        };
+        Self::pair_options(layout)
+    }
+
+    /// Select the tightest compact deduplicated triangle layout that fits this
+    /// link under `Profile::Compat`, keeping `Full` for GS, routed raster, and
+    /// wider patches.
+    pub fn native_compat_pair_options(&self) -> (crate::CompileOptions, crate::CompileOptions) {
+        let layout = [Layout::Compact8x64, Layout::Compact64x32]
+            .into_iter()
+            .find(|&l| self.fits_layout(l))
+            .unwrap_or(Layout::Full);
+        Self::pair_options(layout)
     }
 
     /// Verify cached artifacts before the renderer trusts loop bounds, payload
@@ -283,13 +311,14 @@ impl Link {
             Ok(())
         };
         check(vs, ShaderStage::Vertex, VERTEX_ENTRY)?;
-        let layout = if hs.function_name == COMPACT_OBJECT {
-            if !self.fits_compact() {
-                return Err(invalid("incompatible compact tessellation link"));
+        let layout = match Layout::from_object(&hs.function_name) {
+            Some(l) if l != Layout::Full => {
+                if !self.fits_layout(l) {
+                    return Err(invalid("incompatible compact tessellation link"));
+                }
+                l
             }
-            Layout::Compact
-        } else {
-            Layout::Full
+            _ => Layout::Full,
         };
         check(hs, ShaderStage::Hull, layout.object())?;
         check(ds, ShaderStage::Domain, layout.domain())?;

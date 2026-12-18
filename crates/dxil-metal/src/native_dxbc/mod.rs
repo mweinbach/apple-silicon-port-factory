@@ -196,6 +196,16 @@ fn entry_name(stage: crate::ShaderStage, opts: &crate::CompileOptions) -> &str {
 /// Translate a single legacy entry, deriving the stage from the program token.
 /// The root signature can be created with RootSignature::new_deferred.
 pub fn translate(req: &CompileRequest<'_>) -> Result<Translation, Error> {
+    translate_with_profile(req, false, false, false)
+}
+
+/// Translate a legacy SM4/SM5 entry with optional MSC-compatible lowering.
+pub fn translate_with_profile(
+    req: &CompileRequest<'_>,
+    compat: bool,
+    compat_fast: bool,
+    rtz_half_pack: bool,
+) -> Result<Translation, Error> {
     let (p, bindings) = decode(req, false)?;
     let opts = req.options;
     let entry = entry_name(p.stage, opts);
@@ -208,9 +218,9 @@ pub fn translate(req: &CompileRequest<'_>) -> Result<Translation, Error> {
         if opts.sample_mask.is_some() {
             return Err(Error::Unsupported("sample mask on linked pre-raster stage".into()));
         }
-        return registers::translate(p, bindings, entry);
+        return registers::translate_with_profile(p, bindings, entry, compat, compat_fast, rtz_half_pack, opts.compatibility_flags);
     }
-    emit::generate(p, bindings, entry, opts)
+    emit::generate(p, bindings, entry, opts, compat, compat_fast, rtz_half_pack)
 }
 
 fn decode(req: &CompileRequest<'_>, register_body: bool) -> Result<(ir::Program, Vec<Binding>), Error> {

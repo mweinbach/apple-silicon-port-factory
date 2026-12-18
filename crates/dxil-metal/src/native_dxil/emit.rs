@@ -109,14 +109,16 @@ using namespace metal;
 #pragma clang fp contract(off)
 struct PFAddress { device uint* data; };
 struct PFConstantAddress { constant uint* data; };
+struct PFReadDeviceAddress { const device uint* data; };
 struct PFBuffer { device uint* data; ulong view; ulong meta; };
 struct PFReadBuffer { constant uint* data; ulong view; ulong meta; };
+struct PFReadDeviceBuffer { const device uint* data; ulong view; ulong meta; };
 struct PFSampler { sampler state; ulong spatial; ulong meta; };
 template<typename T> struct PFTexture { ulong unused; T tex; ulong meta; };
 template<typename T> struct PFTable { constant T* slots; };
 static_assert(sizeof(PFBuffer) == 24 && sizeof(PFSampler) == 24 && sizeof(PFTexture<texture2d<float>>) == 24, "descriptor ABI");
-static_assert(sizeof(PFConstantAddress) == sizeof(PFAddress), "CBV ABI");
-static_assert(sizeof(PFReadBuffer) == sizeof(PFBuffer), "read buffer ABI");
+static_assert(sizeof(PFConstantAddress) == sizeof(PFAddress) && sizeof(PFReadDeviceAddress) == sizeof(PFAddress), "CBV ABI");
+static_assert(sizeof(PFReadBuffer) == sizeof(PFBuffer) && sizeof(PFReadDeviceBuffer) == sizeof(PFBuffer), "read buffer ABI");
 
 template<typename P> inline uint pf_load(P p, ulong size, ulong offset) {
     return p != nullptr && offset + 4ul <= size ? p[offset >> 2] : 0u;
@@ -161,7 +163,11 @@ fn common_preamble(
 
 /// Includes helpers for linked stages whose plans may differ.
 pub(super) fn preamble() -> String {
-    let mut s = common_preamble(super::math::HalfWiden::Integer, false, None, false);
+    preamble_with_fast_math(false)
+}
+
+pub(super) fn preamble_with_fast_math(fast_math: bool) -> String {
+    let mut s = common_preamble(super::math::HalfWiden::Integer, false, None, fast_math);
     s.push_str(super::typed_buffer::preamble());
     s.push_str(super::packed_filter::LOD_MSL);
     s.push_str(super::packed_filter::CUBE_MSL);
@@ -1052,13 +1058,39 @@ pub(super) fn buffer_offset(ir: &Shader, i: &Inst, kind: Kind) -> Result<String>
 }
 
 fn read_only_constant(plan: &Plan, r: &ResourceAccess) -> bool {
-    matches!(r.class, Class::Cbv | Class::Srv)
+    // D3D12 CBVs are bounded to 64 KiB and fit the AGX constant cache. Under
+    // `compat_fast`, route Raw/Structured SRV buffers (which can exceed 64 KiB
+    // or use divergent per-thread indices such as froxel grids and geometry
+    // pools) through `const device` (`addrspace(1)`), matching Apple MSC.
+    (r.class == Class::Cbv || (r.class == Class::Srv && !plan.compat_fast))
         && !r.write
         && !r.atomic
         && !r.globally_coherent
         && !r.raster_ordered
         && !r.counter
-        && !super::memory::atomic::may_alias(&plan.access, r)
+        && !super::memory::atomic::may_alias_for(&plan.access, r, plan.compat)
+}
+
+fn read_only_device(plan: &Plan, r: &ResourceAccess) -> bool {
+    plan.compat_fast
+        && r.class == Class::Srv
+        && !r.write
+        && !r.atomic
+        && !r.globally_coherent
+        && !r.raster_ordered
+        && !r.counter
+}
+
+pub(super) fn buffer_ptr_space(plan: &Plan, r: &ResourceAccess) -> &'static str {
+    if r.guarded_raw || plan.ordered.typed(r) || r.globally_coherent {
+        "device"
+    } else if read_only_constant(plan, r) {
+        "constant"
+    } else if read_only_device(plan, r) {
+        "const device"
+    } else {
+        "device"
+    }
 }
 
 pub(super) fn field_align(stride: u32, field_bytes: u32) -> u32 {
@@ -1181,13 +1213,20 @@ pub(super) fn bound_buffer(s: &mut String, plan: &Plan, r: &ResourceAccess) -> R
         "root"
     };
     let layout = plan.ordered.typed(r).then_some(&plan.ordered);
-    buffer_argument(s, r, layout, words, layout.is_none() && read_only_constant(plan, r))
+    buffer_argument(
+        s,
+        r,
+        layout,
+        words,
+        layout.is_none() && read_only_constant(plan, r),
+        layout.is_none() && read_only_device(plan, r),
+    )
 }
 
 // Atomic paths only use ordinary arguments. Layout construction rejects
 // interlocked accesses to an ordered member or one of its typed siblings.
 pub(super) fn buffer(s: &mut String, r: &ResourceAccess) -> Result<()> {
-    buffer_argument(s, r, None, "root", false)
+    buffer_argument(s, r, None, "root", false, false)
 }
 
 fn buffer_argument(
@@ -1196,6 +1235,7 @@ fn buffer_argument(
     layout: Option<&super::raster_order::Layout>,
     constants: &str,
     read_only_const: bool,
+    read_only_dev: bool,
 ) -> Result<()> {
     if r.raster_ordered && layout.is_none() {
         return Err(invalid(
@@ -1206,6 +1246,8 @@ fn buffer_argument(
         ("PFCoherentAddress", "PFCoherentBuffer", "device", "coherent(device) ")
     } else if read_only_const {
         ("PFConstantAddress", "PFReadBuffer", "constant", "")
+    } else if read_only_dev {
+        ("PFReadDeviceAddress", "PFReadDeviceBuffer", "device", "const ")
     } else {
         ("PFAddress", "PFBuffer", "device", "")
     };
@@ -1591,7 +1633,7 @@ fn instruction_inner(
                 .mesh
                 .as_ref()
                 .ok_or_else(|| invalid("missing mesh stage"))?
-                .instruction(s, ir, i, op, plan.direct_mesh_export);
+                .instruction(s, ir, i, op, plan.direct_mesh_export, plan.compat_fast);
         }
         Op::Dx { opcode, .. } if wave::is_opcode(opcode) => return wave::emit(s, ir, i, opcode),
         Op::Dx { opcode, .. } if super::graphics::handles(opcode) && ir.graphics.is_some() => {
@@ -1765,7 +1807,7 @@ fn instruction_inner(
                 "pf_const"
             } else if r.globally_coherent {
                 "pf_coherent"
-            } else if super::memory::atomic::may_alias(&plan.access, r) {
+            } else if super::memory::atomic::may_alias_for(&plan.access, r, plan.compat) {
                 "pf_atomic"
             } else {
                 "pf"
@@ -1864,14 +1906,7 @@ fn instruction_inner(
                     "p != nullptr".to_owned()
                 };
                 let non_null_spec = non_null != "p != nullptr";
-                let ptr_space = if !r.guarded_raw
-                    && !plan.ordered.typed(r)
-                    && read_only_constant(plan, r)
-                {
-                    "constant"
-                } else {
-                    "device"
-                };
+                let ptr_space = buffer_ptr_space(plan, r);
                 let safe_stride = !matches!(r.kind, Kind::Structured { stride } if stride > 65536);
                 let vec_gate = if plan.compat && plan.function_constants && safe_stride {
                     match r.kind {

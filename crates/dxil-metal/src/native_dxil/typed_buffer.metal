@@ -6,14 +6,15 @@ template<typename T, access A> struct Slot {
 };
 static_assert(sizeof(Slot<uint, access::read>) == 24, "typed buffer descriptor ABI");
 
-template<typename T, access A> __attribute__((always_inline)) inline uint width(constant Slot<T, A>& v, bool native_only = false) {
-    if (!native_only && !typed(v.meta)) return 0u;
+static __attribute__((noinline)) uint width_sw(ulong meta, const device uchar* data, uint f) {
+    uint bytes = stride(f);
+    return data != nullptr && bytes != 0u ? uint(meta) / bytes : 0u;
+}
+template<typename T, access A> __attribute__((always_inline)) inline uint width(constant Slot<T, A>& v, bool native_only = false, bool compat = false) {
+    if (!native_only && !compat && !typed(v.meta)) return 0u;
     uint f = native_only ? 0u : format(v.meta);
-    if (f != 0u) {
-        uint bytes = stride(f);
-        return v.data != nullptr && bytes != 0u ? uint(v.meta) / bytes : 0u;
-    }
-    if (!native_only && is_null_texture(v.tex)) return 0u;
+    if (__builtin_expect(f != 0u, 0)) return width_sw(v.meta, v.data, f);
+    if (!native_only && !compat && is_null_texture(v.tex)) return 0u;
     uint n = v.tex.get_width(), offset = prefix(v.meta);
     return n > offset ? n - offset : 0u;
 }
@@ -103,24 +104,33 @@ template<typename T> inline vec<T, 4> swizzle(vec<T, 4> v, uint map) {
     return result;
 }
 
+template<typename T>
+static __attribute__((noinline)) vec<T, 4> load_sw(const device uchar* data, ulong meta, uint index, uint f) {
+    uint bytes = stride(f);
+    if (!data || !bytes) return vec<T, 4>(0);
+    if (index >= uint(meta) / bytes) return decode(f, nullptr, bytes, T(0));
+    return swizzle(decode(f, data + ulong(index) * bytes, bytes, T(0)), mapping(meta));
+}
+template<typename T>
+static __attribute__((noinline)) vec<T, 4> load_oob(uint storage) {
+    return decode(storage, nullptr, stride(storage), T(0));
+}
 template<typename T, access A>
-__attribute__((always_inline)) inline vec<T, 4> load(constant Slot<T, A>& v, uint index, bool native_only = false) {
-    if (!native_only && !typed(v.meta)) return vec<T, 4>(0);
+__attribute__((always_inline)) inline vec<T, 4> load(constant Slot<T, A>& v, uint index, bool native_only = false, bool compat = false) {
+    if (!native_only && !compat && !typed(v.meta)) return vec<T, 4>(0);
     uint f = native_only ? 0u : format(v.meta);
-    if (f == 0u) {
+    if (__builtin_expect(f == 0u, 1)) {
+        if (compat) return v.tex.read(index + prefix(v.meta));
         if (!native_only && is_null_texture(v.tex)) return vec<T, 4>(0);
         uint n = v.tex.get_width(), offset = prefix(v.meta);
         if (offset < n && index < n - offset) return v.tex.read(index + offset);
         // D3D supplies format defaults on a miss, even with an SRV mapping.
         // A mapped Metal texture would apply its mapping to the defaults too.
         uint storage = mapping(v.meta) & 63u;
-        if (storage != 0u) return decode(storage, nullptr, stride(storage), T(0));
+        if (storage != 0u) return load_oob<T>(storage);
         return v.tex.read(n);
     }
-    uint bytes = stride(f);
-    if (!v.data || !bytes) return vec<T, 4>(0);
-    if (index >= uint(v.meta) / bytes) return decode(f, nullptr, bytes, T(0));
-    return swizzle(decode(f, v.data + ulong(index) * bytes, bytes, T(0)), mapping(v.meta));
+    return load_sw<T>(v.data, v.meta, index, f);
 }
 
 // D3D float format conversion truncates toward zero. Map finite overflow
@@ -207,11 +217,22 @@ template<typename T> inline void after_store(constant Slot<T, access::read_write
     v.tex.fence();
 }
 
+template<typename T>
+static __attribute__((noinline)) void store_sw(device uchar* data, ulong meta, uint index, uint f, vec<T, 4> value) {
+    uint bytes = stride(f);
+    if (data && bytes && index < uint(meta) / bytes)
+        encode(f, data + ulong(index) * bytes, bytes, value);
+}
 template<typename T, access A>
-__attribute__((always_inline)) inline void store(constant Slot<T, A>& v, uint index, vec<T, 4> value, bool native_only = false) {
-    if (!native_only && !typed(v.meta)) return;
+__attribute__((always_inline)) inline void store(constant Slot<T, A>& v, uint index, vec<T, 4> value, bool native_only = false, bool compat = false) {
+    if (!native_only && !compat && !typed(v.meta)) return;
     uint f = native_only ? 0u : format(v.meta);
-    if (f == 0u) {
+    if (__builtin_expect(f == 0u, 1)) {
+        if (compat) {
+            v.tex.write(value, index + prefix(v.meta));
+            after_store(v);
+            return;
+        }
         if (!native_only && is_null_texture(v.tex)) return;
         uint n = v.tex.get_width(), offset = prefix(v.meta);
         if (offset < n && index < n - offset) {
@@ -219,8 +240,6 @@ __attribute__((always_inline)) inline void store(constant Slot<T, A>& v, uint in
             after_store(v);
         }
     } else {
-        uint bytes = stride(f);
-        if (v.data && bytes && index < uint(v.meta) / bytes)
-            encode(f, v.data + ulong(index) * bytes, bytes, value);
+        store_sw<T>(v.data, v.meta, index, f, value);
     }
 }

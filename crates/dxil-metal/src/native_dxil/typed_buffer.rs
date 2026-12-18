@@ -285,13 +285,20 @@ pub(super) fn emit(
     } else {
         "read"
     };
-    if r.class == Class::Uav && super::memory::atomic::may_alias(stage, r) {
+    if r.class == Class::Uav
+        && (r.atomic || super::memory::atomic::may_alias_for(stage, r, plan.compat))
+    {
         return atomic::ordinary(s, ir, i, op, r, component, access);
     }
     let slot = if plan.ordered.typed(r) {
         plan.ordered.slot(r)?
     } else {
         emit::table(r, &descriptor_type(component, access)?)?
+    };
+    let compat_flag = if plan.compat_fast && !plan.ordered.typed(r) && !r.guarded_heap() {
+        ", true"
+    } else {
+        ""
     };
     let native_only = if plan.compat
         && plan.function_constants
@@ -303,18 +310,20 @@ pub(super) fn emit(
     {
         if let Some(g) = r.inactive {
             format!(
-                ", (({} & {}u) != 0u && !pf_exclude{})",
+                ", (({} & {}u) != 0u && !pf_exclude{}){compat_flag}",
                 super::PF_SPEC_FLAGS_FC_NAME,
                 super::PF_SPEC_NATIVE_TYPED_BUFFERS,
                 g.group
             )
         } else {
             format!(
-                ", ({} & {}u) != 0u",
+                ", ({} & {}u) != 0u{compat_flag}",
                 super::PF_SPEC_FLAGS_FC_NAME,
                 super::PF_SPEC_NATIVE_TYPED_BUFFERS
             )
         }
+    } else if !compat_flag.is_empty() {
+        ", false, true".to_owned()
     } else {
         String::new()
     };

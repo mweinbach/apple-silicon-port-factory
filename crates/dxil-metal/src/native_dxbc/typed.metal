@@ -57,7 +57,7 @@ inline uint pf_width(PFLayout l, uint i) {
     if (l.bits == 10 && i == 3) return 2u;
     return l.bits;
 }
-inline uint4 pf_sw_read(device const uchar *data, ulong meta, uint index) {
+static __attribute__((noinline)) uint4 pf_sw_read(device const uchar *data, ulong meta, uint index) {
     PFLayout l = pf_layout(pf_format(meta));
     if (!l.bytes) return uint4(0);
     // Out-of-bounds reads zero present components. Still supply defaults for
@@ -85,7 +85,7 @@ inline uint4 pf_sw_read(device const uchar *data, ulong meta, uint index) {
     }
     return result;
 }
-inline void pf_sw_write(device uchar *data, ulong meta, uint index, uint4 v) {
+static __attribute__((noinline)) void pf_sw_write(device uchar *data, ulong meta, uint index, uint4 v) {
     PFLayout l = pf_layout(pf_format(meta));
     // D3D does not permit sRGB UAVs.
     if (!l.bytes || l.kind == PF_SRGB || index >= uint(meta) / l.bytes) return;

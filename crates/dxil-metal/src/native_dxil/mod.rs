@@ -247,6 +247,25 @@ pub const PF_SPEC_MIP_PROJECTED: u32 = 1 << 22;
 /// the declared DXIL `[numthreads]`.
 pub const PF_SPEC_COALESCE_TG: u32 = 1 << 23;
 
+/// MSC-equivalent static specialization bits baked directly into `pf_spec_flags`
+/// under `Profile::Compat` (when `no_fragment_faults` is enabled) so graphics,
+/// mesh, and unguarded compute shaders require zero function constants or
+/// runtime PSO re-specialization.
+///
+/// `PF_SPEC_NATIVE_TYPED_BUFFERS` is intentionally omitted here because Apple9
+/// still routes unsupported formats such as `RGB32` through outlined software
+/// typed-buffer helpers (`pf_tb::load_sw`). `PF_SPEC_ZERO_BIAS` and
+/// `PF_SPEC_ZERO_MIN_LOD` are added when `SAMPLER_LOD_BIAS` is clear (matching
+/// MSC).
+pub const PF_SPEC_COMPAT_BAKED: u32 = PF_SPEC_ALL_NON_NULL
+    | PF_SPEC_NO_PACKED_FILTER
+    | PF_SPEC_ORDINARY_SAMPLER
+    | PF_SPEC_CBV_IN_BOUNDS
+    | PF_SPEC_SRV_NON_NULL
+    | PF_SPEC_WHOLE_RECORDS
+    | PF_SPEC_UAV_NON_NULL
+    | PF_SPEC_UNCHECKED_BUFFERS;
+
 /// Compiler-proven threadgroup coalescing contract emitted in `ShaderReflection::json`
 /// for opt-in `compat` compute kernels (`Profile::Strict` and non-eligible kernels
 /// keep `TgCoalesce::None` and leave `json` empty).
@@ -809,12 +828,16 @@ fn compile(
     }
     let (mut plan, mut optimizations) = lower(&mut ir, req, passes, dumps)?;
     plan.compat = passes.compat;
+    plan.compat_fast = passes.compat && passes.no_fragment_faults;
     plan.rtz_half_pack = passes.rtz_half_pack;
     plan.fast_math = passes.compat
         && !ir.disable_optimizations
         && !ir.disable_math_refactoring
         && opts.compatibility_flags & crate::compat::DISABLE_NAN_INF_OPTIMIZATION == 0;
     plan.native_min_float = plan.fast_math && stage == ShaderStage::Compute;
+    if plan.compat_fast {
+        plan.function_constants = passes.function_constants;
+    }
     if stage == ShaderStage::Fragment && opts.native_fragment.is_none() {
         graphics::Interface::finish_standalone(&mut ir)?;
     }
@@ -891,48 +914,10 @@ fn compile(
             &mut optimizations,
         )?;
     }
-    let uses_flags = plan.function_constants && msl.contains(PF_SPEC_FLAGS_FC_NAME);
-    let uses_non_null = plan.function_constants && msl.contains(PF_SPEC_NON_NULL_FC_NAME);
-    let uses_null = plan.function_constants && msl.contains(PF_SPEC_NULL_FC_NAME);
-    let mut decl = String::new();
-    let mut function_constants = Vec::new();
-    if uses_flags {
-        decl.push_str(&format!(
-            "constant uint {PF_SPEC_FLAGS_FC_NAME} [[function_constant(0)]];\n"
-        ));
-        function_constants.push(crate::FunctionConstant {
-            name: PF_SPEC_FLAGS_FC_NAME.to_owned(),
-            ty: PF_SPEC_FLAGS_MTL_TYPE,
-        });
-    }
-    if uses_non_null {
-        decl.push_str(&format!(
-            "constant ulong {PF_SPEC_NON_NULL_FC_NAME} [[function_constant(1)]];\n"
-        ));
-        function_constants.push(crate::FunctionConstant {
-            name: PF_SPEC_NON_NULL_FC_NAME.to_owned(),
-            ty: PF_SPEC_MASK_MTL_TYPE,
-        });
-    }
-    if uses_null {
-        decl.push_str(&format!(
-            "constant ulong {PF_SPEC_NULL_FC_NAME} [[function_constant(2)]];\n"
-        ));
-        function_constants.push(crate::FunctionConstant {
-            name: PF_SPEC_NULL_FC_NAME.to_owned(),
-            ty: PF_SPEC_MASK_MTL_TYPE,
-        });
-    }
+    let function_constants =
+        inject_spec_constants(&mut msl, &plan, opts.compatibility_flags, true);
     let uses_spec = !function_constants.is_empty();
-    if uses_spec {
-        const ANCHOR: &str = "using namespace metal;\n";
-        if let Some(pos) = msl.find(ANCHOR) {
-            msl.insert_str(pos + ANCHOR.len(), &decl);
-        } else {
-            msl.insert_str(0, &decl);
-        }
-    }
-    let compat_fast = plan.compat && passes.no_fragment_faults;
+    let compat_fast = plan.compat_fast;
     let reflection_json = if stage == ShaderStage::Compute {
         compute_reflection_json(compat_fast, plan.tg_coalesce)
     } else if compat_fast {
@@ -1154,7 +1139,11 @@ fn plan_emission(
 ) {
     if passes.compat {
         if stage == ShaderStage::Compute {
-            compute_guards(ir, plan);
+            if passes.no_fragment_faults {
+                compute_guards_compat(ir, plan);
+            } else {
+                compute_guards(ir, plan);
+            }
             if passes.structured_words {
                 plan.structured_words = emit::StructuredWords::derive(ir, plan, optimizations);
                 if passes.record_reads && !plan.structured_words.is_empty() {
@@ -1181,7 +1170,7 @@ fn plan_emission(
                 TgCoalesce::None | TgCoalesce::Any(_) | TgCoalesce::Outer(_) => {}
             }
         } else {
-            if ordinary_draw {
+            if ordinary_draw && !passes.no_fragment_faults {
                 indexed::draw::derive(stage, ir, plan);
             }
             heap_lod::derive(ir, plan);
@@ -1511,6 +1500,107 @@ fn compute_guards(ir: &ir::Shader, plan: &mut bindings::Plan) {
     // Run after projections and guarded selections, including when
     // reconstructing the complete plan from the original request.
     heap_lod::derive(ir, plan);
+}
+
+fn compute_guards_compat(ir: &ir::Shader, plan: &mut bindings::Plan) {
+    mip::derive(ir, plan);
+    inactive::derive(ir, plan);
+    // In compat fast mode, descriptor-table dynamic indexing reads directly
+    // from the bound table without a `PFIndexedDispatch` directory or fault
+    // atomics; direct-heap guards still require `heap::derive`.
+    indexed::derive_heap_only(ir, plan);
+    heap_lod::derive(ir, plan);
+}
+
+pub(in crate::native_dxil) fn inject_spec_constants(
+    msl: &mut String,
+    plan: &bindings::Plan,
+    compat_flags: u32,
+    allow_dynamic: bool,
+) -> Vec<crate::FunctionConstant> {
+    if !plan.function_constants {
+        return Vec::new();
+    }
+    let uses_flags = msl.contains(PF_SPEC_FLAGS_FC_NAME);
+    let uses_non_null = msl.contains(PF_SPEC_NON_NULL_FC_NAME);
+    let uses_null = msl.contains(PF_SPEC_NULL_FC_NAME);
+    if !uses_flags && !uses_non_null && !uses_null {
+        return Vec::new();
+    }
+    let mut decl = String::new();
+    let mut function_constants = Vec::new();
+    if plan.compat_fast {
+        let mut baked = PF_SPEC_COMPAT_BAKED;
+        if compat_flags & crate::compat::SAMPLER_LOD_BIAS == 0 {
+            baked |= PF_SPEC_ZERO_BIAS | PF_SPEC_ZERO_MIN_LOD;
+        }
+        let has_dynamic = allow_dynamic
+            && (plan
+                .access
+                .iter()
+                .any(|a| a.mip_guard.is_some() || a.inactive.is_some())
+                || plan.tg_coalesce != TgCoalesce::None);
+        if uses_flags {
+            if has_dynamic {
+                decl.push_str(&format!(
+                    "constant uint {PF_SPEC_FLAGS_FC_NAME} [[function_constant(0)]];\n#define {PF_SPEC_FLAGS_FC_NAME} ({PF_SPEC_FLAGS_FC_NAME} | {baked:#x}u)\n"
+                ));
+                function_constants.push(crate::FunctionConstant {
+                    name: PF_SPEC_FLAGS_FC_NAME.to_owned(),
+                    ty: PF_SPEC_FLAGS_MTL_TYPE,
+                });
+            } else {
+                decl.push_str(&format!(
+                    "#ifndef PF_SPEC_FLAGS_BAKED\n#define PF_SPEC_FLAGS_BAKED\nconstant uint {PF_SPEC_FLAGS_FC_NAME} = {baked:#x}u;\n#endif\n"
+                ));
+            }
+        }
+        if uses_non_null {
+            decl.push_str(&format!(
+                "#ifndef PF_SPEC_NON_NULL_BAKED\n#define PF_SPEC_NON_NULL_BAKED\nconstant ulong {PF_SPEC_NON_NULL_FC_NAME} = 0ul;\n#endif\n"
+            ));
+        }
+        if uses_null {
+            decl.push_str(&format!(
+                "#ifndef PF_SPEC_NULL_BAKED\n#define PF_SPEC_NULL_BAKED\nconstant ulong {PF_SPEC_NULL_FC_NAME} = 0ul;\n#endif\n"
+            ));
+        }
+    } else {
+        if uses_flags {
+            decl.push_str(&format!(
+                "constant uint {PF_SPEC_FLAGS_FC_NAME} [[function_constant(0)]];\n"
+            ));
+            function_constants.push(crate::FunctionConstant {
+                name: PF_SPEC_FLAGS_FC_NAME.to_owned(),
+                ty: PF_SPEC_FLAGS_MTL_TYPE,
+            });
+        }
+        if uses_non_null {
+            decl.push_str(&format!(
+                "constant ulong {PF_SPEC_NON_NULL_FC_NAME} [[function_constant(1)]];\n"
+            ));
+            function_constants.push(crate::FunctionConstant {
+                name: PF_SPEC_NON_NULL_FC_NAME.to_owned(),
+                ty: PF_SPEC_MASK_MTL_TYPE,
+            });
+        }
+        if uses_null {
+            decl.push_str(&format!(
+                "constant ulong {PF_SPEC_NULL_FC_NAME} [[function_constant(2)]];\n"
+            ));
+            function_constants.push(crate::FunctionConstant {
+                name: PF_SPEC_NULL_FC_NAME.to_owned(),
+                ty: PF_SPEC_MASK_MTL_TYPE,
+            });
+        }
+    }
+    const ANCHOR: &str = "using namespace metal;\n";
+    if let Some(pos) = msl.find(ANCHOR) {
+        msl.insert_str(pos + ANCHOR.len(), &decl);
+    } else {
+        msl.insert_str(0, &decl);
+    }
+    function_constants
 }
 
 // Translation (including early-return adapters) and compute proof

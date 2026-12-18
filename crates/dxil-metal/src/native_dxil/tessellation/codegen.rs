@@ -149,9 +149,9 @@ impl Interface {
         let Phase::Hull(h) = self.phase else {
             return Err(invalid("expected hull function"));
         };
-        let mut s = emit::preamble();
+        let mut s = emit::preamble_with_fast_math(plan.fast_math && pc_plan.fast_math);
         if signature::rows(&self.output) * h.outputs > layout.rows()
-            || (layout == Layout::Compact && !matches!(h.topology, 3 | 4))
+            || (layout.triangles_only() && !matches!(h.topology, 3 | 4))
         {
             return Err(invalid("hull output exceeds linked tessellation layout"));
         }
@@ -229,11 +229,12 @@ impl Interface {
         plan: &Plan,
         layout: Layout,
     ) -> Result<(String, StageInfo)> {
-        let mut s = emit::preamble();
-        if layout == Layout::Compact
+        let mut s = emit::preamble_with_fast_math(plan.fast_math);
+        if layout.triangles_only()
             && (self.domain == 1
-                || self.output.len() > COMPACT_FIELDS
-                || signature::rows(&self.input) * self.inputs > layout.rows())
+                || self.output.len() > layout.max_fields()
+                || signature::rows(&self.input) * self.inputs > layout.rows()
+                || (layout.dedup() && self.output.iter().any(|f| matches!(f.kind, 4 | 5))))
         {
             return Err(invalid("domain exceeds compact tessellation layout"));
         }
@@ -253,11 +254,13 @@ extern "C" [[visible]] PFRegisters PF_DOMAIN(constant uint* root, constant ulong
         // A preceding domain function may omit position when GS supplies
         // it. Only create raster entries when the output can be rasterized.
         if self.output.iter().any(|f| f.kind == 3) {
-            self.raster(&mut s, 1, "point")?;
+            if !layout.dedup() {
+                self.raster(&mut s, 1, "point", layout)?;
+            }
             if self.domain == 1 {
-                self.raster(&mut s, 2, "line")?;
+                self.raster(&mut s, 2, "line", layout)?;
             } else {
-                self.raster(&mut s, 3, "triangle")?;
+                self.raster(&mut s, 3, "triangle", layout)?;
             }
         }
         Ok((
@@ -273,7 +276,7 @@ extern "C" [[visible]] PFRegisters PF_DOMAIN(constant uint* root, constant ulong
         ))
     }
 
-    fn raster(&self, s: &mut String, width: u32, topology: &str) -> Result<()> {
+    fn raster(&self, s: &mut String, width: u32, topology: &str, layout: Layout) -> Result<()> {
         let vertex = format!("PFTessVertex{width}");
         writeln!(s, "struct {vertex} {{").unwrap();
         // All generated primitives inherit the input patch ID. Use the same
@@ -362,6 +365,22 @@ extern "C" [[visible]] PFRegisters PF_DOMAIN(constant uint* root, constant ulong
         // tessellator preserves it when changing triangle winding.
         let route = format!("PFTessRoute{width}");
         writeln!(s, "struct {route} {{\n{primitive}}};").unwrap();
+        if layout.dedup() && width == 3 && draw.is_empty() {
+            s.push_str(
+                &include_str!("mesh_dedup.metal")
+                    .replace("PF_ENTRY", mesh_entry(width)?)
+                    .replace("PF_HEAPS", &arrays::linked_parameters())
+                    .replace("PF_DRAW", draw)
+                    .replace("PF_VERTEX", &vertex)
+                    .replace("PF_ROUTE", &route)
+                    .replace("PF_MAX_VERTS", &format!("{}u", layout.max_verts()))
+                    .replace("PF_HT_SIZE", &format!("{}u", layout.ht_size()))
+                    .replace("PF_TOPOLOGY", topology)
+                    .replace("PF_LEADING", &leading)
+                    .replace("PF_UNPACK", &unpack),
+            );
+            return Ok(());
+        }
         writeln!(
             unpack,
             "if (i == 0) {{ {route} route;\n{leading}output.set_primitive(lane, route); }}"

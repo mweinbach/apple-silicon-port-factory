@@ -25,7 +25,6 @@ impl Transfers {
         let order = cfg::order(&ir.blocks)?;
         let eligible = if compat && min_pos > 0 {
             if ir.disable_optimizations
-                || !crate::native_dxil::wave::is_compute(ir)
                 || !ir.refined.is_empty()
                 || order.len() != ir.blocks.len()
             {
@@ -38,7 +37,6 @@ impl Transfers {
                 None => {
                     if !compat
                         || ir.disable_optimizations
-                        || !crate::native_dxil::wave::is_compute(ir)
                         || !ir.refined.is_empty()
                         || order.len() != ir.blocks.len()
                     {

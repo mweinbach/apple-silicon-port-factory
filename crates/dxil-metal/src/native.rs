@@ -79,8 +79,13 @@ pub fn translate_native_with_profile(
         ));
     }
     let translated = if container.is_sm4_bytecode() {
-        let out =
-            crate::native_dxbc::translate(req).map_err(|e| import_error(e.is_unsupported(), e))?;
+        let out = crate::native_dxbc::translate_with_profile(
+            req,
+            profile.is_compat(),
+            profile == crate::native_dxil::Profile::Compat,
+            rtz_half_pack,
+        )
+        .map_err(|e| import_error(e.is_unsupported(), e))?;
         NativeTranslation {
             producer: ShaderProducer::NativeDxbc,
             group_refinements: vec![],

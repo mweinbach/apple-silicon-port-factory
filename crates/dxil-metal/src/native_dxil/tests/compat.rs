@@ -485,7 +485,10 @@ fn compat_fences_records_luts_min_float_and_debug_faults() {
         false,
     )
     .unwrap();
-    assert_eq!(dbg_uav.msl, rec_compat.msl);
+    assert_ne!(dbg_uav.msl, rec_compat.msl);
+    assert!(rec_compat.msl.contains("PF_SPEC_FLAGS_BAKED") || rec_compat.msl.contains("#define pf_spec_flags"));
+    assert!(dbg_uav.msl.contains("constant uint pf_spec_flags [[function_constant(0)]];"));
+    assert!(!dbg_uav.msl.contains("PF_SPEC_FLAGS_BAKED"));
 
     assert_eq!(pf_spec_structured_align(4), 4);
     assert_eq!(pf_spec_structured_align(8), 8);
@@ -529,14 +532,13 @@ fn compat_fragment_drops_fault_atomics_and_enables_early_z_when_safe() {
 
         let compat = translate_with_profile(&req, Profile::Compat, false).unwrap();
         assert!(compat.msl.contains("[[early_fragment_tests]]"), "{name} compat");
-        assert!(compat.msl.contains("pf_null_slot"), "{name} compat");
         assert!(!compat.msl.contains("pf_indexed_fault"), "{name} compat");
+        assert!(!compat.msl.contains("PFIndexedDispatch"), "{name} compat");
         assert!(!compat.msl.contains("atomic_fetch_"), "{name} compat");
         assert!(!compat.msl.contains("quad_any("), "{name} compat");
         assert!(!compat.msl.contains("quad_ballot("), "{name} compat");
         assert!(!compat.msl.contains("discard_fragment()"), "{name} compat");
-        // Guarded/indexed textures must retain their null check even under ALL_NON_NULL.
-        assert!(compat.msl.contains("if (!is_null_texture(t.tex))"), "{name} compat");
+        assert!(!compat.reflection.needs_function_constants, "{name} compat");
         assert!(compat.fragment_gradients.is_empty(), "{name} compat");
     }
 
@@ -553,7 +555,8 @@ fn compat_fragment_drops_fault_atomics_and_enables_early_z_when_safe() {
     assert!(!ps_compat.msl.contains("atomic_fetch_"));
     assert!(!ps_compat.msl.contains("quad_any("));
     assert!(!ps_compat.msl.contains("quad_ballot("));
-    assert!(ps_compat.msl.contains("pf_null_slot"));
+    assert!(!ps_compat.msl.contains("PFIndexedDispatch"));
+    assert!(!ps_compat.reflection.needs_function_constants);
     assert!(ps_compat.msl.contains("constant ulong2* pf_root_raw [[buffer(2)]]"));
     assert!(ps_compat.msl.contains("constant uint* root = reinterpret_cast<constant uint*>(pf_root_raw);"));
     assert_eq!(ps_compat.reflection.json, "{\"compat\":true}");

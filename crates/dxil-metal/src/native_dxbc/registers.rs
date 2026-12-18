@@ -27,6 +27,10 @@ pub struct Geometry {
 pub struct Program {
     p: ir::Program,
     bindings: Vec<Binding>,
+    compat: bool,
+    compat_fast: bool,
+    rtz_half_pack: bool,
+    compat_flags: u32,
 }
 
 /// Supply the Metal standard library include once. Put each prelude and
@@ -41,11 +45,33 @@ pub struct Source {
 /// so separate-stage-in and geometry-emulation options do not select an entry.
 pub fn decode(req: &CompileRequest<'_>) -> Result<Program, Error> {
     let (p, bindings) = super::decode(req, true)?;
-    Ok(Program { p, bindings })
+    Ok(Program {
+        p,
+        bindings,
+        compat: false,
+        compat_fast: false,
+        rtz_half_pack: false,
+        compat_flags: req.options.compatibility_flags,
+    })
 }
 
-pub(super) fn translate(p: ir::Program, bindings: Vec<Binding>, entry: &str) -> Result<super::Translation, Error> {
-    let program = Program { p, bindings };
+pub(super) fn translate_with_profile(
+    p: ir::Program,
+    bindings: Vec<Binding>,
+    entry: &str,
+    compat: bool,
+    compat_fast: bool,
+    rtz_half_pack: bool,
+    compat_flags: u32,
+) -> Result<super::Translation, Error> {
+    let program = Program {
+        p,
+        bindings,
+        compat,
+        compat_fast,
+        rtz_half_pack,
+        compat_flags,
+    };
     writes::check(&program.p, None)?;
     let (msl, info) = crate::native_dxil::geometry::legacy(&program, entry)?;
     Ok(super::Translation {
@@ -102,7 +128,18 @@ impl Program {
     /// braces, including conditional returns. Hooks are trusted MSL supplied
     /// by the backend, never strings taken from guest bytecode.
     pub fn emit(&self, init: &str, on_return: &str, on_emit: &str, on_cut: &str) -> Result<Source, Error> {
-        emit::body(&self.p, &self.bindings, init, on_return, on_emit, on_cut)
+        emit::body(
+            &self.p,
+            &self.bindings,
+            init,
+            on_return,
+            on_emit,
+            on_cut,
+            self.compat,
+            self.compat_fast,
+            self.rtz_half_pack,
+            self.compat_flags,
+        )
     }
 }
 

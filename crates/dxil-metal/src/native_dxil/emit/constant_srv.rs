@@ -27,7 +27,7 @@ fn eligible(plan: &Plan, r: &ResourceAccess) -> bool {
         && r.inactive.is_none()
         && !r.counter
         && !plan.ordered.typed(r)
-        && !memory::atomic::may_alias(&plan.access, r)
+        && !memory::atomic::may_alias_for(&plan.access, r, plan.compat)
         && match r.kind {
             Kind::Raw => true,
             Kind::Structured { stride } => (4..=2048).contains(&stride) && stride % 4 == 0,

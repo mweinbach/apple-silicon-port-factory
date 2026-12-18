@@ -633,7 +633,7 @@ pub(super) fn write(
             && split.is_none()
             && natural.len() <= MAX_INTERVALS
         {
-            scoped::wave_prefix(ir, &order, &natural)
+            scoped::wave_prefix(ir, &order, &natural, plan.compat_fast)
         } else {
             None
         };

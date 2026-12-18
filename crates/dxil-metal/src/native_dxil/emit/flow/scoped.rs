@@ -391,8 +391,16 @@ fn entry_limits(ir: &Shader, order: &[usize], pos: &[usize]) -> Vec<usize> {
 /// its original selector order. Only a later, entirely lane-independent
 /// suffix can use the branch writer. No path from a loop (including a
 /// break, continue or side exit) may return to an earlier voter.
-pub(super) fn wave_prefix(ir: &Shader, order: &[usize], loops: &cfg::Loops) -> Option<usize> {
-    if !wave::is_compute(ir) || loops.is_empty() || !branches::bounded(loops, ir.blocks.len()) {
+pub(super) fn wave_prefix(
+    ir: &Shader,
+    order: &[usize],
+    loops: &cfg::Loops,
+    compat_fast: bool,
+) -> Option<usize> {
+    if (!wave::is_compute(ir) && !compat_fast)
+        || loops.is_empty()
+        || !branches::bounded(loops, ir.blocks.len())
+    {
         return None;
     }
     let start = order

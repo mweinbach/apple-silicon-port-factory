@@ -32,8 +32,10 @@ fn nested_bypasses(
     order: &[usize],
     loops: &cfg::Loops,
     pos: &[usize],
+    compat: bool,
 ) -> Result<BTreeMap<usize, usize>> {
     use crate::native_dxil::{
+        graphics,
         ir::{Op, FLOAT, UINT},
         wave,
     };
@@ -43,7 +45,7 @@ fn nested_bypasses(
     // even a private read of such a value, including via another phi.
     if loops.len() < 2
         || ir.disable_optimizations
-        || !wave::is_compute(ir)
+        || (!wave::is_compute(ir) && (!compat || graphics::uses_derivatives(ir)))
         || !ir.refined.is_empty()
         || ir.blocks.iter().any(|block| {
             wave::call_site(block).is_some()
@@ -245,7 +247,7 @@ pub(super) fn write(
         compat,
         defaults,
         nested: if nested {
-            nested_bypasses(ir, order, loops, pos)?
+            nested_bypasses(ir, order, loops, pos, compat)?
         } else {
             BTreeMap::new()
         },
@@ -275,6 +277,7 @@ impl Schedule<'_> {
     /// it from another position, and it only jumps forward in this parent.
     fn include_private_exits(&mut self, loops: &cfg::Loops, pos: &[usize]) {
         use crate::native_dxil::{
+            graphics,
             ir::{Op, FLOAT, UINT},
             wave,
         };
@@ -282,7 +285,7 @@ impl Schedule<'_> {
         let ir = self.ir;
         if loops.len() < 2
             || ir.disable_optimizations
-            || !wave::is_compute(ir)
+            || (!wave::is_compute(ir) && (!self.compat || graphics::uses_derivatives(ir)))
             || ir.blocks.iter().any(|b| wave::call_site(b).is_some())
         {
             return;

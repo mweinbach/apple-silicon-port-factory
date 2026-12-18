@@ -649,10 +649,9 @@ fn emit_slot(
         }
         let spec_non_null = plan.function_constants
             && selected.is_none()
-            && r.count == Some(1)
-            && r.index_value.is_none()
             && !r.guarded_index()
-            && !r.guarded_heap();
+            && !r.guarded_heap()
+            && (plan.compat_fast || (r.count == Some(1) && r.index_value.is_none()));
         if spec_non_null {
             let fc = super::PF_SPEC_FLAGS_FC_NAME;
             let bit = super::PF_SPEC_ALL_NON_NULL;

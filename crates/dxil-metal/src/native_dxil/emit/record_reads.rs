@@ -76,7 +76,7 @@ fn field(ir: &Shader, plan: &Plan, i: &Inst) -> Option<(Element, u32)> {
         || r.guarded_index()
         || (r.inactive.is_some() && !plan.compat)
         || r.counter
-        || memory::atomic::may_alias(&plan.access, r)
+        || memory::atomic::may_alias_for(&plan.access, r, plan.compat)
         || !(4..=2048).contains(&stride)
         || stride % 4 != 0
         || mask == 0
@@ -240,6 +240,7 @@ impl RecordReads {
         }
         let non_null = super::structured_words::non_null_expr(plan, r);
         let unchecked = super::structured_words::allow_unchecked_bounds(plan, r);
+        let ptr_space = super::buffer_ptr_space(plan, r);
         let mut fallback = String::new();
         let mut zero_fallback = String::new();
         if let Some(layout) = words {
@@ -247,9 +248,9 @@ impl RecordReads {
                 return Err(invalid("conflicting structured record plans"));
             }
             if index_limit {
-                layout.begin_indexed(s, &mut fallback, &value(ir, index)?, end, &non_null, unchecked)?;
+                layout.begin_indexed(s, &mut fallback, &value(ir, index)?, end, &non_null, unchecked, ptr_space)?;
             } else {
-                layout.begin_record(s, &value(ir, index)?, end, &non_null, unchecked);
+                layout.begin_record(s, &value(ir, index)?, end, &non_null, unchecked, ptr_space);
             }
         } else if prepared {
             writeln!(
@@ -356,7 +357,7 @@ impl RecordReads {
                     "        ",
                     v,
                     component,
-                    "constant",
+                    ptr_space,
                     &format!("pf_start + {offset}u"),
                     mask,
                     align,

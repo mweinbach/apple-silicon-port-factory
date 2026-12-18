@@ -82,6 +82,7 @@ impl Interface {
         i: &Inst,
         op: u32,
         direct: bool,
+        track_vertex_write: bool,
     ) -> Result<()> {
         let a = &i.args;
         let v = |n: usize| emit::value(ir, a[n]);
@@ -101,6 +102,9 @@ impl Interface {
             return Err(invalid("unverified amplification operation"));
         };
         match op {
+            168 if direct && track_vertex_write => {
+                writeln!(s, "  pf_prim_count = {};", v(1)?).unwrap()
+            }
             168 if direct => writeln!(
                 s,
                 "  if (local_index == 0u) pf_out.set_primitive_count({});",
@@ -132,7 +136,15 @@ impl Interface {
                 if field.row.width > 1 {
                     write!(s, "[{}]", ir.uint(a[2])?).unwrap();
                 }
-                writeln!(s, " = {};", v(3)?).unwrap();
+                let val = v(3)?;
+                let rhs = match field.scalar() {
+                    "float" | "uint" => val,
+                    t => format!("as_type<{t}>({val})"),
+                };
+                writeln!(s, " = {rhs};").unwrap();
+                if track_vertex_write {
+                    s.push_str("  pf_wrote_vertex = true;\n");
+                }
             }
             171 | 172 => {
                 let (outputs, data) = if op == 171 {
@@ -195,9 +207,22 @@ impl Interface {
     }
 
     fn cooperative_body(&self, s: &mut String, ir: &Shader, plan: &Plan) -> Result<()> {
+        self.cooperative_body_with(s, ir, plan, true)
+    }
+
+    fn cooperative_body_with(
+        &self,
+        s: &mut String,
+        ir: &Shader,
+        plan: &Plan,
+        opening_barrier: bool,
+    ) -> Result<()> {
         // Even when the DXIL CFG has multiple returns, both barriers sit in
         // uniform entry scope. Only the source operations run in the lambda.
-        s.push_str("  threadgroup_barrier(mem_flags::mem_threadgroup);\n  [&]() {\n");
+        if opening_barrier {
+            s.push_str("  threadgroup_barrier(mem_flags::mem_threadgroup);\n");
+        }
+        s.push_str("  [&]() __attribute__((always_inline)) {\n");
         emit::body_in_scope(s, ir, plan, "return;")?;
         s.push_str("  }();\n  threadgroup_barrier(mem_flags::mem_threadgroup);\n");
         Ok(())
@@ -267,7 +292,8 @@ impl Interface {
             .map(|g| g.words)
             .sum::<u32>();
         let guard = plan.indexed_draw().is_some();
-        if (shared + vertex_words + primitive_words) * 4 + 8 + 4 * u32::from(guard) > 32768 {
+        let staged_vertex_words = if plan.direct_mesh_export { 0 } else { vertex_words };
+        if (shared + staged_vertex_words + primitive_words) * 4 + 8 + 4 * u32::from(guard) > 32768 {
             return Err(unsupported(
                 "mesh output staging exceeds Metal threadgroup memory",
             ));
@@ -293,9 +319,26 @@ impl Interface {
         self.parameters(s, ir, plan, &lut_scope)?;
         super::super::indexed::draw::prologue(s, plan)?;
         if plan.direct_mesh_export {
-            s.push_str("  PFVertex vertex_out;\n  [&]() {\n");
-            emit::body_in_scope(s, ir, plan, "return;")?;
-            s.push_str("  }();\n  pf_out.set_vertex(local_index, vertex_out);\n}\n");
+            if let Some((id, _)) = plan.memory.payload {
+                writeln!(
+                    s,
+                    "  const object_data uint* pf_mem{id} = pf_payload.words;"
+                )
+                .unwrap();
+            }
+            if plan.compat_fast {
+                s.push_str("  PFVertex vertex_out = {};\n  bool pf_wrote_vertex = false;\n  uint pf_prim_count = 0u;\n  [&]() __attribute__((always_inline)) {\n");
+                emit::body_in_scope(s, ir, plan, "return;")?;
+                if vertices == stride {
+                    s.push_str("  }();\n  if (pf_wrote_vertex) pf_out.set_vertex(local_index, vertex_out);\n  if (local_index == 0u) pf_out.set_primitive_count(pf_prim_count);\n}\n");
+                } else {
+                    writeln!(s, "  }}();\n  if (pf_wrote_vertex && local_index < {vertices}u) pf_out.set_vertex(local_index, vertex_out);\n  if (local_index == 0u) pf_out.set_primitive_count(pf_prim_count);\n}}").unwrap();
+                }
+            } else {
+                s.push_str("  PFVertex vertex_out;\n  [&]() __attribute__((always_inline)) {\n");
+                emit::body_in_scope(s, ir, plan, "return;")?;
+                s.push_str("  }();\n  pf_out.set_vertex(local_index, vertex_out);\n}\n");
+            }
             return Ok(());
         }
         if guard {
@@ -311,14 +354,20 @@ impl Interface {
         s.push_str(
             "  threadgroup uint2 pf_counts;\n  if (local_index == 0u) pf_counts = uint2(0u);\n",
         );
+        let skip_zero = plan.compat_fast && !guard;
         for (name, words) in [("pf_v", vertex_words), ("pf_p", primitive_words)] {
             if words != 0 {
-                // Unreferenced vertices and unused fields need not have been
-                // written by the source. Avoid reading indeterminate storage.
-                writeln!(s, "  threadgroup uint {name}[{words}];\n  for (uint j = local_index; j < {words}u; j += {stride}u) {name}[j] = 0u;").unwrap();
+                if skip_zero {
+                    writeln!(s, "  threadgroup uint {name}[{words}];").unwrap();
+                } else {
+                    // Unreferenced vertices and unused fields need not have been
+                    // written by the source. Avoid reading indeterminate storage.
+                    writeln!(s, "  threadgroup uint {name}[{words}];\n  for (uint j = local_index; j < {words}u; j += {stride}u) {name}[j] = 0u;").unwrap();
+                }
             }
         }
-        self.cooperative_body(s, ir, plan)?;
+        let opening_barrier = !(skip_zero && shared == 0);
+        self.cooperative_body_with(s, ir, plan, opening_barrier)?;
         if guard {
             s.push_str("  if (atomic_load_explicit(&pf_bad_mesh, memory_order_relaxed) != 0u) {\n    if (local_index == 0u) pf_out.set_primitive_count(0u);\n    return;\n  }\n");
         }

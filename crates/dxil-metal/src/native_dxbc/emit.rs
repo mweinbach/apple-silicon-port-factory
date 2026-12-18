@@ -94,9 +94,24 @@ pub(super) fn generate(
     bindings: Vec<Binding>,
     entry: &str,
     opts: &CompileOptions,
+    compat: bool,
+    compat_fast: bool,
+    rtz_half_pack: bool,
 ) -> Result<Translation, Error> {
-    let stage = Stage::build(&p, entry, opts, !bindings.is_empty())?;
-    let code = body(&p, &bindings, &stage.init, &stage.finish, "", "")?;
+    let has_uav_write = bindings.iter().any(|b| b.write);
+    let stage = Stage::build(&p, entry, opts, !bindings.is_empty(), compat_fast && !has_uav_write)?;
+    let code = body(
+        &p,
+        &bindings,
+        &stage.init,
+        &stage.finish,
+        "",
+        "",
+        compat,
+        compat_fast,
+        rtz_half_pack,
+        opts.compatibility_flags,
+    )?;
     let mut msl = String::from("#include <metal_stdlib>\n");
     msl.push_str(&code.prelude);
     msl.push_str(&stage.header);
@@ -112,7 +127,7 @@ pub(super) fn generate(
             resources: bindings.iter().map(Binding::reflect).collect(),
             needs_function_constants: false,
             function_constants: vec![],
-            json: String::new(),
+            json: if compat_fast { "{\"compat\":true}".into() } else { String::new() },
         },
         bindings,
         inputs: p.inputs,
@@ -120,6 +135,7 @@ pub(super) fn generate(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn body(
     p: &Program,
     bindings: &[Binding],
@@ -127,11 +143,22 @@ pub(super) fn body(
     on_return: &str,
     on_emit: &str,
     on_cut: &str,
+    compat: bool,
+    compat_fast: bool,
+    rtz_half_pack: bool,
+    compat_flags: u32,
 ) -> Result<Source, Error> {
     if on_return.trim().is_empty() {
         return Err(Error::Invalid("missing return hook".into()));
     }
+    let fast_math = compat && (compat_flags & crate::compat::DISABLE_NAN_INF_OPTIMIZATION == 0);
     let mut msl = String::from("using namespace metal;\n");
+    if fast_math {
+        msl.push_str("#define PF_DXBC_COMPAT 1\n");
+        if rtz_half_pack {
+            msl.push_str("#define PF_DXBC_RTZ_HALF 1\n");
+        }
+    }
     msl.push_str(include_str!("math.metal"));
     if !p.immediate.is_empty() {
         msl.push_str("constant uint4 pf_icb[] = {\n");
@@ -146,7 +173,12 @@ pub(super) fn body(
         .unwrap();
     }
     let mut init = String::new();
-    resource_msl::declarations(bindings, &mut msl, &mut init);
+    let cfg = resource_msl::Config {
+        compat,
+        compat_fast,
+        zero_bias_min_lod: compat_fast && (compat_flags & crate::compat::SAMPLER_LOD_BIAS == 0),
+    };
+    resource_msl::declarations(bindings, &mut msl, &mut init, cfg);
     let prelude = msl;
     let mut msl = init;
     for (&id, g) in &p.shared {
@@ -198,7 +230,7 @@ pub(super) fn body(
             }
             Op::Memory(m) => {
                 s.push_str("{\n");
-                resource_msl::emit(p, bindings, m, &mut s).map_err(|e| e.at(step.word, step.opcode))?;
+                resource_msl::emit(p, bindings, m, &mut s, cfg).map_err(|e| e.at(step.word, step.opcode))?;
                 s.push('}');
             }
             Op::If(c) => write!(s, "if ({}) {{", test(c)).unwrap(),
