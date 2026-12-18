@@ -2540,6 +2540,26 @@ fn run_with_args(mut args: Args, embedded_host: bool, linked_static: bool) -> an
             h.image_base
         );
     }
+    if !args.diff_test {
+        if let Some(p) = plugin {
+            let mut install_fn = |at: usize, end: Option<usize>, target: usize| {
+                hooks::install(at, end, target, libc::PROT_READ | libc::PROT_EXEC)
+                    .map(|patch| patch.trampoline)
+                    .map_err(|e| e.to_string())
+            };
+            let mut ctx = x86_runtime::game_plugin::GamePostMapContext {
+                exe_base: exe.base,
+                exe_file: &pe_data,
+                preferred_exe_base: h.image_base,
+                audio_harness: !args.prewarm_aot && args.emit_static_o.is_none() && args.audio_harness,
+                install_hook: &mut install_fn,
+            };
+            // Run plugin post-map hooks before validating or emitting static/disk
+            // AOT so registered native VA overrides match between offline object
+            // emission and runtime static-route checks.
+            p.on_post_map(&mut ctx).map_err(anyhow::Error::msg)?;
+        }
+    }
     #[cfg(target_arch = "aarch64")]
     x86_runtime::emu::exec_mem::validate_static_aot_routes();
     let prewarm_mode = args.prewarm_aot || args.emit_static_o.is_some();
@@ -2640,21 +2660,6 @@ fn run_with_args(mut args: Args, embedded_host: bool, linked_static: bool) -> an
     }
     hooks::apply_probes(exe.base)?;
     hooks::start_reporter();
-    if let Some(p) = plugin {
-        let mut install_fn = |at: usize, end: Option<usize>, target: usize| {
-            hooks::install(at, end, target, libc::PROT_READ | libc::PROT_EXEC)
-                .map(|patch| patch.trampoline)
-                .map_err(|e| e.to_string())
-        };
-        let mut ctx = x86_runtime::game_plugin::GamePostMapContext {
-            exe_base: exe.base,
-            exe_file: &pe_data,
-            preferred_exe_base: h.image_base,
-            audio_harness: args.audio_harness,
-            install_hook: &mut install_fn,
-        };
-        p.on_post_map(&mut ctx).map_err(anyhow::Error::msg)?;
-    }
 
     aw2_debug_image_mapped(exe.base, exe.size);
 

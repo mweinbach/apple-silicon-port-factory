@@ -949,10 +949,15 @@ fn link_static_runner(
     runner: &Path,
 ) -> Result<usize> {
     let stage = TempDirGuard::create_unique("port-macos-static-aot")?;
-    let emitted = compiler
+    compiler
         .arg("--emit-static-o")
         .arg(stage.path())
-        .args(["--static-platform", "macos"])
+        .args(["--static-platform", "macos"]);
+    if let Some(base) = crate::static_aot::preferred_macos_exe_base(primary) {
+        println!("static AOT: using high macOS EXE base {base} for {}", primary.display());
+        compiler.args(["--static-exe-base", base]);
+    }
+    let emitted = compiler
         .output()
         .context("running port-runner --emit-static-o")?;
     print!("{}", String::from_utf8_lossy(&emitted.stdout));

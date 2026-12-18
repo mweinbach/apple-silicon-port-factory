@@ -12,6 +12,46 @@ pub(crate) mod builtin_link;
 
 pub(crate) const PLIST_KEY: &str = "PortStaticAOTModules";
 
+/// High 64 KiB-aligned guest EXE base used when linking large relocatable
+/// macOS static-AOT runners whose Mach-O image (plus PIE ASLR slide) can
+/// overlap the default `0x140000000` Windows x64 base.
+pub(crate) const HIGH_MACOS_EXE_BASE: &str = "0x8140000000";
+
+const HIGH_MACOS_EXE_MIN_IMAGE_BYTES: u32 = 32 * 1024 * 1024;
+const LOW_WINDOWS_EXE_BASE_LIMIT: u64 = 0x1_8000_0000;
+
+/// Return [`HIGH_MACOS_EXE_BASE`] when `primary` is a large, low-based,
+/// fully DIR64-relocatable PE32+ executable matching `port-loader`'s
+/// `validate_static_exe` contract. Fails open (`None`) on read/parse errors so
+/// `port-loader` falls back to its default preferred base.
+pub(crate) fn preferred_macos_exe_base(primary: &Path) -> Option<&'static str> {
+    let data = fs::read(primary).ok()?;
+    let pe = pe_image::Pe::parse(&data).ok()?;
+    preferred_macos_exe_base_for_pe(&pe)
+}
+
+fn preferred_macos_exe_base_for_pe(pe: &pe_image::Pe<'_>) -> Option<&'static str> {
+    use pe_image::consts::{IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE, IMAGE_REL_BASED_DIR64};
+    const LARGE_ADDRESS_AWARE: u16 = 0x0020;
+
+    let h = &pe.headers;
+    if h.is_dll()
+        || h.size_of_image < HIGH_MACOS_EXE_MIN_IMAGE_BYTES
+        || h.image_base >= LOW_WINDOWS_EXE_BASE_LIMIT
+        || h.relocs_stripped()
+        || h.characteristics & LARGE_ADDRESS_AWARE == 0
+        || h.dll_characteristics & IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE == 0
+    {
+        return None;
+    }
+    let relocs = pe.relocations().ok()?;
+    if !relocs.is_empty() && relocs.iter().all(|r| r.kind == IMAGE_REL_BASED_DIR64) {
+        Some(HIGH_MACOS_EXE_BASE)
+    } else {
+        None
+    }
+}
+
 /// Use a fresh staging directory for every emission. A dependency alone cannot
 /// stand in for a missing primary executable, even if the compiler exited 0.
 pub(crate) fn emitted_objects(dir: &Path, primary: &Path) -> Result<Vec<PathBuf>> {
@@ -139,5 +179,60 @@ mod tests {
             crate::bundle_common::extract_plist_string(&plist, PLIST_KEY).as_deref(),
             Some("2")
         );
+    }
+
+    #[test]
+    fn high_macos_exe_base_selects_only_large_dir64_relocatable_exes() {
+        let make = |base: u64, size: u32, chars: u16, dll_chars: u16, reloc_entry: Option<u16>| {
+            const PE_OFF: usize = 0x80;
+            const OPT_OFF: usize = PE_OFF + 24;
+            const OPT_SZ: usize = 112 + 16 * 8;
+            const SEC_OFF: usize = OPT_OFF + OPT_SZ;
+            const RAW_OFF: usize = 0x200;
+            let mut img = vec![0u8; 0x400];
+            img[0..2].copy_from_slice(b"MZ");
+            img[0x3c..0x40].copy_from_slice(&(PE_OFF as u32).to_le_bytes());
+            img[PE_OFF..PE_OFF + 4].copy_from_slice(b"PE\0\0");
+            img[PE_OFF + 4..PE_OFF + 6].copy_from_slice(&0x8664u16.to_le_bytes());
+            img[PE_OFF + 6..PE_OFF + 8].copy_from_slice(&1u16.to_le_bytes());
+            img[PE_OFF + 20..PE_OFF + 22].copy_from_slice(&(OPT_SZ as u16).to_le_bytes());
+            img[PE_OFF + 22..PE_OFF + 24].copy_from_slice(&chars.to_le_bytes());
+            img[OPT_OFF..OPT_OFF + 2].copy_from_slice(&0x020bu16.to_le_bytes());
+            img[OPT_OFF + 24..OPT_OFF + 32].copy_from_slice(&base.to_le_bytes());
+            img[OPT_OFF + 32..OPT_OFF + 36].copy_from_slice(&0x1000u32.to_le_bytes());
+            img[OPT_OFF + 36..OPT_OFF + 40].copy_from_slice(&0x200u32.to_le_bytes());
+            img[OPT_OFF + 56..OPT_OFF + 60].copy_from_slice(&size.to_le_bytes());
+            img[OPT_OFF + 60..OPT_OFF + 64].copy_from_slice(&(RAW_OFF as u32).to_le_bytes());
+            img[OPT_OFF + 70..OPT_OFF + 72].copy_from_slice(&dll_chars.to_le_bytes());
+            img[OPT_OFF + 108..OPT_OFF + 112].copy_from_slice(&16u32.to_le_bytes());
+            img[SEC_OFF..SEC_OFF + 6].copy_from_slice(b".reloc");
+            img[SEC_OFF + 8..SEC_OFF + 12].copy_from_slice(&0x200u32.to_le_bytes());
+            img[SEC_OFF + 12..SEC_OFF + 16].copy_from_slice(&0x1000u32.to_le_bytes());
+            img[SEC_OFF + 16..SEC_OFF + 20].copy_from_slice(&0x200u32.to_le_bytes());
+            img[SEC_OFF + 20..SEC_OFF + 24].copy_from_slice(&(RAW_OFF as u32).to_le_bytes());
+            if let Some(entry) = reloc_entry {
+                let dir = OPT_OFF + 112 + 5 * 8;
+                img[dir..dir + 4].copy_from_slice(&0x1000u32.to_le_bytes());
+                img[dir + 4..dir + 8].copy_from_slice(&12u32.to_le_bytes());
+                img[RAW_OFF..RAW_OFF + 4].copy_from_slice(&0x1000u32.to_le_bytes());
+                img[RAW_OFF + 4..RAW_OFF + 8].copy_from_slice(&12u32.to_le_bytes());
+                img[RAW_OFF + 8..RAW_OFF + 10].copy_from_slice(&entry.to_le_bytes());
+            }
+            img
+        };
+        let check = |bytes: Vec<u8>| {
+            let pe = pe_image::Pe::parse(&bytes).unwrap();
+            preferred_macos_exe_base_for_pe(&pe)
+        };
+        let big = 64 * 1024 * 1024;
+        assert_eq!(check(make(0x1_4000_0000, big, 0x0022, 0x0040, Some(0xa010))), Some(HIGH_MACOS_EXE_BASE));
+        assert_eq!(check(make(0x1_4000_0000, 16 * 1024 * 1024, 0x0022, 0x0040, Some(0xa010))), None);
+        assert_eq!(check(make(0x81_4000_0000, big, 0x0022, 0x0040, Some(0xa010))), None);
+        assert_eq!(check(make(0x1_4000_0000, big, 0x2022, 0x0040, Some(0xa010))), None); // DLL
+        assert_eq!(check(make(0x1_4000_0000, big, 0x0023, 0x0040, Some(0xa010))), None); // relocs stripped
+        assert_eq!(check(make(0x1_4000_0000, big, 0x0002, 0x0040, Some(0xa010))), None); // not LAA
+        assert_eq!(check(make(0x1_4000_0000, big, 0x0022, 0x0000, Some(0xa010))), None); // no DYNAMIC_BASE
+        assert_eq!(check(make(0x1_4000_0000, big, 0x0022, 0x0040, None)), None); // no relocs
+        assert_eq!(check(make(0x1_4000_0000, big, 0x0022, 0x0040, Some(0x3010))), None); // HIGHLOW
     }
 }
