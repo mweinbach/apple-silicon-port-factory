@@ -465,6 +465,7 @@ unsafe fn try_emulate_unaligned_lse2(fault_addr: u64, esr: u32, ss: *mut u64) ->
     }
     *ss.add(32) = (*ss.add(32) & !0x0000_FFFF_FFFF_FFFF) | pc.wrapping_add(4);
     let patched = x86_runtime::emu::patch_lse2_unaligned(pc as usize, insn);
+    x86_runtime::emu::record_lse2_unaligned_pc(pc as usize, patched);
     if patched {
         LSE2_UNALIGNED_PATCHED.fetch_add(1, Ordering::Relaxed);
     }

@@ -1493,9 +1493,17 @@ fn apply_cli_upscaler_env(mode: port_manifest::UpscalerMode) {
 fn force_emit_static_o_env() {
     // Static signed __TEXT cannot self-patch runtime literal slots or LSE2 traps:
     // route inline plain-call pointers through writable `(__DATA, __saot_got)` via
-    // `adrp; ldr` and keep inline unaligned TSO checks enabled.
+    // `adrp; ldr` and keep inline unaligned TSO checks enabled unless the caller
+    // opts into profile-guided static LSE2 (`PORT_JIT_STATIC_LSE2=1`).
     std::env::set_var("PORT_JIT_STATIC_GOT", "1");
-    std::env::set_var("PORT_JIT_LSE2_TRAP", "0");
+    let static_lse2 = std::env::var("PORT_JIT_STATIC_LSE2")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "on"));
+    std::env::set_var("PORT_JIT_LSE2_TRAP", if static_lse2 { "1" } else { "0" });
+    #[cfg(target_arch = "aarch64")]
+    if static_lse2 {
+        x86_runtime::emu::enable_lse2_trap();
+    }
     std::env::set_var("PORT_HEADLESS", "1");
     std::env::set_var("AW2_HEADLESS", "1");
 }
@@ -1797,6 +1805,7 @@ fn run_with_args(mut args: Args, embedded_host: bool, linked_static: bool) -> an
     // MAP_JIT probe. Offline actions still need the writable compiler.
     if linked_static && is_live_run(&args) && !child_process_mode
         && port_manifest::knobs::get_str("PORT_EXEC_MODE") == "auto"
+        && !x86_runtime::emu::exec_mem::has_registered_static_lse2()
     {
         std::env::set_var("PORT_EXEC_MODE", "static-aot");
     }
