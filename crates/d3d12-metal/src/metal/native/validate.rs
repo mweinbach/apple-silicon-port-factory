@@ -267,13 +267,15 @@ impl Plan {
                         .map_err(|e| format!("native descriptor admission: {e}"))?;
                     used_projection |= !original;
                 }
-                aliases.finish_group(group, keep).map_err(|e| match group.first() {
-                    Some(check) => format!(
-                        "native descriptor admission for group containing {:?} {:032x}: {e}",
-                        check.stage, check.key
-                    ),
-                    None => format!("native descriptor admission: {e}"),
-                })?;
+                if !compat_group {
+                    aliases.finish_group(group, keep).map_err(|e| match group.first() {
+                        Some(check) => format!(
+                            "native descriptor admission for group containing {:?} {:032x}: {e}",
+                            check.stage, check.key
+                        ),
+                        None => format!("native descriptor admission: {e}"),
+                    })?;
+                }
                 keep.finish_images(ordinal, handoff.as_ref(), tiles.as_ref(), group, original_sample)?;
                 if trace_colors || trace_color_reader || trace_fragment {
                     keep.finish_color_reads();

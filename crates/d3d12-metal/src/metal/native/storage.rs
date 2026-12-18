@@ -12,7 +12,9 @@ use std::{
 
 const PAGE: usize = 64 * 1024;
 const ALIGN: usize = 256;
-const MAX_POOLED_PAGES: usize = 32;
+// Cover concurrent per-command-list `Roots` and per-submission `Published`
+// tails across multiple frames in flight (at most 32 MiB, allocated on demand).
+const MAX_POOLED_PAGES: usize = 512;
 
 // Reuse already-resident 64 KiB shared pages after the last `Arc<Page>` (and
 // its queue completion hold) drops, avoiding per-dispatch `MTLBuffer` creation

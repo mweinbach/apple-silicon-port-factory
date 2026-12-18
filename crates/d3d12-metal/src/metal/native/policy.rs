@@ -357,12 +357,8 @@ pub(crate) fn initial_compute_admission(
     }
     let (has_mip, has_inactive) = wrapper_guards(access);
     let proj = has_projection_candidate(access);
-    if mode == AdmissionMode::Compute {
-        return if has_mip || has_inactive || proj || access.iter().any(|a| a.guarded_index()) {
-            ADMIT_ALWAYS
-        } else {
-            DIRECT_ALWAYS
-        };
+    if mode == AdmissionMode::Compute && proj {
+        return ADMIT_ALWAYS;
     }
     // Under `Auto`, probe projection-candidate compute pipelines once while no
     // compute table projection has been observed; once any compute group uses a
@@ -798,16 +794,20 @@ mod tests {
             initial_compute_admission(AdmissionMode::Off, &mip_shader, false, true),
             DIRECT_ALWAYS
         );
-        // Compute pins projection candidates, wrapper guards, and guarded_index
-        // tables even before any projection is observed, while bypassing pure
-        // non-projectable compat shaders.
+        // Compute pins projection candidates even before any projection is
+        // observed, probes non-projectable specializable wrappers and
+        // guarded_index tables once, and bypasses pure non-projectable compat shaders.
         assert_eq!(
             initial_compute_admission(AdmissionMode::Compute, &mip_shader, false, true),
             ADMIT_ALWAYS
         );
         assert_eq!(
-            initial_compute_admission(AdmissionMode::Compute, &mip_3d_shader, false, true),
+            initial_compute_admission(AdmissionMode::Compute, &mip_3d_shader, false, false),
             ADMIT_ALWAYS
+        );
+        assert_eq!(
+            initial_compute_admission(AdmissionMode::Compute, &mip_3d_shader, false, true),
+            PROBE_FIRST
         );
         let proj_only = make_shader(ShaderProducer::NativeDxil, "{\"compat\":true}", vec![tex_table(None, None)]);
         assert_eq!(
@@ -826,7 +826,7 @@ mod tests {
         let guarded_3d_shader = make_shader(ShaderProducer::NativeDxil, "{\"compat\":true}", vec![guarded_3d]);
         assert_eq!(
             initial_compute_admission(AdmissionMode::Compute, &guarded_3d_shader, false, true),
-            ADMIT_ALWAYS
+            PROBE_FIRST
         );
         assert_eq!(
             direct_wrapper_spec_flags(&mip_shader),

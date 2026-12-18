@@ -6,6 +6,7 @@ use super::{
     guarded::{self, Shared},
     record::Check,
     registry::Pins,
+    storage::{Pages, Region},
     Group, GroupKind,
 };
 use dxil_metal::native_dxil::{
@@ -20,10 +21,15 @@ pub(in crate::metal) struct Arguments {
     key: u128,
     guards: Vec<Guard>,
     root: u64,
-    buffer: Shared,
+    buffer: Region,
 }
 
-pub(super) fn record(group: &mut Group, checks: &[Check], root: u64) -> Result<u64, String> {
+pub(super) fn record(
+    pages: &mut Pages,
+    group: &mut Group,
+    checks: &[Check],
+    root: u64,
+) -> Result<u64, String> {
     let guards =
         groups(checks.iter().filter_map(|c| c.access.inactive)).map_err(|e| e.to_string())?;
     let first = guards.first().ok_or("missing inactive SRV predicate")?;
@@ -37,8 +43,11 @@ pub(super) fn record(group: &mut Group, checks: &[Check], root: u64) -> Result<u
     }
     // The first record occupies the original tag 9 position. Its marker
     // overlays a table pointer in the ordinary indirect root layout.
-    let buffer = Shared::new(first.offset as usize + guards.len() * size_of::<Dispatch>())?;
-    let address = buffer.0.gpuAddress();
+    let bytes = (first.offset as usize)
+        .checked_add(guards.len() * size_of::<Dispatch>())
+        .ok_or("inactive dispatch argument size overflow")?;
+    let buffer = pages.reserve(bytes)?;
+    let address = buffer.address();
     group.inactive = Some(Arc::new(Arguments {
         key: checks[0].key,
         guards,
@@ -156,6 +165,9 @@ impl Selection {
         // Rewrite even disabled records so a repaired retry restores ordinary
         // execution independently for each set of compatible descriptors.
         let start = args.guards[0].offset as usize;
+        let base = args
+            .buffer
+            .ptr(start, args.guards.len() * size_of::<Dispatch>())?;
         for r in self.0 {
             let n = r.guard.group as usize;
             let data = Dispatch {
@@ -169,15 +181,7 @@ impl Selection {
                 ..Default::default()
             };
             unsafe {
-                args.buffer
-                    .0
-                    .contents()
-                    .as_ptr()
-                    .cast::<u8>()
-                    .add(start)
-                    .cast::<Dispatch>()
-                    .add(n)
-                    .write(data);
+                base.cast::<Dispatch>().add(n).write_unaligned(data);
             }
         }
         keep.inactive.push(args.clone());

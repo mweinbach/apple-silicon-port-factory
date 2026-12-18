@@ -101,10 +101,10 @@ impl Plan {
         let skip_mip = direct && (spec_flags & nd::PF_SPEC_NO_MIP_PROJECT) != 0;
         let skip_inactive = direct && (spec_flags & nd::PF_SPEC_NO_INACTIVE) != 0;
         if !skip_mip && checks.iter().any(|c| c.access.mip_guard.is_some()) {
-            return mip::record(group, checks, root);
+            return mip::record(&mut roots.pages, group, checks, root);
         }
         if !skip_inactive && checks.iter().any(|c| c.access.inactive.is_some()) {
-            return super::inactive::record(group, checks, root);
+            return super::inactive::record(&mut roots.pages, group, checks, root);
         }
         Ok(root)
     }

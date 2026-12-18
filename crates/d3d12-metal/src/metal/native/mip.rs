@@ -6,6 +6,7 @@ use super::{
     guarded::{self, Shared},
     record::Check,
     registry::Pins,
+    storage::{Pages, Region},
     Group, GroupKind,
 };
 use dxil_metal::native_dxil::{
@@ -20,10 +21,15 @@ pub(in crate::metal) struct Arguments {
     guard: Guard,
     root: u64,
     offset: usize,
-    buffer: Shared,
+    buffer: Region,
 }
 
-pub(super) fn record(group: &mut Group, checks: &[Check], root: u64) -> Result<u64, String> {
+pub(super) fn record(
+    pages: &mut Pages,
+    group: &mut Group,
+    checks: &[Check],
+    root: u64,
+) -> Result<u64, String> {
     let mut guards = checks
         .iter()
         .filter_map(|c| c.access.mip_guard.map(|g| (c, g)));
@@ -43,8 +49,11 @@ pub(super) fn record(group: &mut Group, checks: &[Check], root: u64) -> Result<u
         return Err("invalid native mip dispatch arguments".into());
     }
     let offset = offset as usize;
-    let buffer = Shared::new(offset + size_of::<Dispatch>())?;
-    let address = buffer.0.gpuAddress();
+    let bytes = offset
+        .checked_add(size_of::<Dispatch>())
+        .ok_or("mip dispatch argument size overflow")?;
+    let buffer = pages.reserve(bytes)?;
+    let address = buffer.address();
     group.projection = Some(Arc::new(Arguments {
         key: check.key,
         guard,
@@ -209,16 +218,10 @@ impl Selection {
         // SRV. The exclusive queue claim prevents concurrent writes or reuse
         // after the GPU has been given this address.
         let original = data.allowed == 0;
+        let dst = args.buffer.ptr(args.offset, size_of::<Dispatch>())?;
         unsafe {
-            args.buffer
-                .0
-                .contents()
-                .as_ptr()
-                .cast::<u8>()
-                .add(args.offset)
-                .cast::<Dispatch>()
-                .write(data)
-        };
+            dst.cast::<Dispatch>().write_unaligned(data);
+        }
         keep.roots.push(args.clone());
         Ok(original)
     }
