@@ -188,7 +188,10 @@ fn check_producers(p: &MeshPipeline) {
     for stage in p.amplification.iter().chain([&p.mesh]).chain(p.pixel.iter()) {
         assert_eq!(stage.producer.is_native(), native, "unexpected producer {:?}", stage.producer);
         if native {
-            assert!(stage.reflection.json.is_empty());
+            assert!(dxil_metal::native_dxil::allows_native_reflection_json(
+                stage.stage,
+                &stage.reflection.json
+            ));
             assert!(!stage.reflection.needs_function_constants);
             assert!(stage.reflection.function_constants.is_empty());
         }
