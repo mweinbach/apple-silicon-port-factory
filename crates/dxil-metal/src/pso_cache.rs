@@ -77,21 +77,16 @@ pub struct SourceCompileOptions {
     pub rtz_fp_conversion: bool,
 }
 
-fn parse_env_bool(name: &str) -> Option<bool> {
-    let v = std::env::var(name).ok()?;
-    let t = v.trim();
-    if t.is_empty() {
-        return None;
-    }
-    Some(!matches!(t.to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"))
-}
-
 /// True when `PORT_METAL41_RTZ_FP` (or master `PORT_METAL41`) opts into MSL 4.1 RTZ float
-/// conversion rounding mode. Default `false`.
+/// conversion rounding mode, or when a `compat` shader profile is active and the runtime
+/// device probe confirmed RTZ support (and neither env knob explicitly disabled it).
+/// Default `false` under `Profile::Strict`.
 pub fn rtz_fp_conversion_enabled() -> bool {
-    parse_env_bool("PORT_METAL41_RTZ_FP")
-        .or_else(|| parse_env_bool("PORT_METAL41"))
-        .unwrap_or(false)
+    if let Some(v) = crate::native::env_rtz_fp_conversion() {
+        return v;
+    }
+    crate::native_dxil::Profile::from_env().is_ok_and(|p| p.is_compat())
+        && crate::native::probed_rtz_fp_conversion() == Some(true)
 }
 
 pub type ComputePipeline = Retained<ProtocolObject<dyn MTLComputePipelineState>>;

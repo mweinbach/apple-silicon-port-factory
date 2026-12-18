@@ -274,7 +274,7 @@ impl Link {
                 || r.stage != stage
                 || s.function_name != name
                 || r.function_name != name
-                || !r.json.is_empty()
+                || !crate::native_dxil::allows_native_reflection_json(stage, &r.json)
                 || r.needs_function_constants
                 || !r.function_constants.is_empty()
             {

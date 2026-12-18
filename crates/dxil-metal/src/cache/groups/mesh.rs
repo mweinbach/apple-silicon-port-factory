@@ -139,7 +139,10 @@ impl ShaderPipeline {
                 ) || shader.reflection.stage != shader.stage
                     || shader.reflection.function_name != shader.function_name
                     || !crate::native_dxil::allows_native_function_constants(&shader.reflection)
-                    || !shader.reflection.json.is_empty())
+                    || !crate::native_dxil::allows_native_reflection_json(
+                        shader.stage,
+                        &shader.reflection.json,
+                    ))
             {
                 return Err(Error::Io(format!(
                     "incompatible native mesh reflection for {:?}",

@@ -87,6 +87,7 @@ impl Interface {
         plan: &Plan,
         entry: &str,
         args: &str,
+        align_root: bool,
     ) -> Result<Vec<FragmentGradient>> {
         use super::super::indexed::draw;
         let pos = self
@@ -97,6 +98,9 @@ impl Interface {
             .member();
         draw::emit_vertex_check(s, ir, plan, entry)?;
         let mut prologue = String::new();
+        if align_root {
+            prologue.push_str("  constant uint* root = reinterpret_cast<constant uint*>(pf_root_raw);\n");
+        }
         draw::prologue(&mut prologue, plan)?;
         let mut body = String::from("  PFOutput pf_out;\n");
         let lut_scope = format!("cv_{entry}");
@@ -153,7 +157,8 @@ vertex PFOutput pf_vertex_main({args}) {{
             writeln!(s, "struct PFInput {{\n{input}}};").unwrap();
             args.push("PFInput pf_in [[stage_in]]".to_string());
         }
-        plan.ordered
+        let align_root = plan
+            .ordered
             .parameters(s, &mut args, plan, !ir.resources.is_empty());
         for (needed, declaration) in [
             (has(VertexId), "uint pf_vertex [[vertex_id]]"),
@@ -207,7 +212,7 @@ vertex PFOutput pf_vertex_main({args}) {{
             "PFOutput"
         };
         if self.vertex && plan.indexed_draw().is_some() {
-            return self.checked_vertex(s, ir, plan, entry, &args.join(", "));
+            return self.checked_vertex(s, ir, plan, entry, &args.join(", "), align_root);
         }
         if plan.fragment_visibility {
             if !has_outputs || !self.can_cull_quads() {
@@ -250,6 +255,9 @@ vertex PFOutput pf_vertex_main({args}) {{
             args.join(", ")
         )
         .unwrap();
+        if align_root {
+            s.push_str("  constant uint* root = reinterpret_cast<constant uint*>(pf_root_raw);\n");
+        }
         if primitive_base {
             s.push_str("  uint pf_primitive = pf_local_primitive + pf_in.primitive_base;\n");
         }

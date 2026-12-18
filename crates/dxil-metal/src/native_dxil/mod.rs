@@ -356,7 +356,7 @@ impl TgCoalesce {
     }
 }
 
-/// True when `reflection.json` carries the canonical [`Profile::Compat`] compute
+/// True when `reflection.json` carries the canonical [`Profile::Compat`]
 /// marker (distinct from [`Profile::Strict`] and [`Profile::DebugFaults`], which
 /// keep fault reporting and strict admission enabled).
 pub fn is_compat_reflection_json(s: &str) -> bool {
@@ -369,9 +369,10 @@ pub fn is_compat_reflection_json(s: &str) -> bool {
 }
 
 /// True when `reflection.json` is an accepted canonical native payload for `stage`.
-/// Strict shaders and all non-compute stages keep an empty string.
+/// Strict shaders keep an empty string; `Profile::Compat` stages may carry
+/// `{"compat":true}`, and compute may additionally carry a valid `tg_coalesce` tag.
 pub fn allows_native_reflection_json(stage: ShaderStage, s: &str) -> bool {
-    if s.is_empty() {
+    if s.is_empty() || s == "{\"compat\":true}" {
         return true;
     }
     if stage != ShaderStage::Compute {
@@ -931,8 +932,11 @@ fn compile(
             msl.insert_str(0, &decl);
         }
     }
+    let compat_fast = plan.compat && passes.no_fragment_faults;
     let reflection_json = if stage == ShaderStage::Compute {
-        compute_reflection_json(plan.compat && passes.no_fragment_faults, plan.tg_coalesce)
+        compute_reflection_json(compat_fast, plan.tg_coalesce)
+    } else if compat_fast {
+        "{\"compat\":true}".to_owned()
     } else {
         String::new()
     };

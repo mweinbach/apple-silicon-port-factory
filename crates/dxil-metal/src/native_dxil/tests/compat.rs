@@ -554,6 +554,21 @@ fn compat_fragment_drops_fault_atomics_and_enables_early_z_when_safe() {
     assert!(!ps_compat.msl.contains("quad_any("));
     assert!(!ps_compat.msl.contains("quad_ballot("));
     assert!(ps_compat.msl.contains("pf_null_slot"));
+    assert!(ps_compat.msl.contains("constant ulong2* pf_root_raw [[buffer(2)]]"));
+    assert!(ps_compat.msl.contains("constant uint* root = reinterpret_cast<constant uint*>(pf_root_raw);"));
+    assert_eq!(ps_compat.reflection.json, "{\"compat\":true}");
+    assert!(is_compat_reflection_json(&ps_compat.reflection.json));
+    assert!(allows_native_reflection_json(ShaderStage::Fragment, &ps_compat.reflection.json));
+    let ps_strict = translate(&CompileRequest::new(ps, Some(&rs), &opts)).unwrap();
+    assert!(ps_strict.msl.contains("constant uint* root [[buffer(2)]]"));
+    assert_eq!(ps_strict.reflection.json, "");
+    let ps_dbg = translate_with_profile(
+        &CompileRequest::new(ps, Some(&rs), &opts),
+        Profile::DebugFaults,
+        false,
+    )
+    .unwrap();
+    assert_eq!(ps_dbg.reflection.json, "");
 }
 
 #[cfg(target_os = "macos")]
@@ -664,6 +679,9 @@ fn tg_coalesce_contract_round_trips_and_checks_cfg() {
     assert!(!is_compat_reflection_json(&ft_dbg.reflection.json));
     assert_eq!(TgCoalesce::from_reflection_json(&ft_dbg.reflection.json), TgCoalesce::Any(1024));
     assert!(allows_native_reflection_json(ShaderStage::Compute, "{\"compat\":true}"));
+    assert!(allows_native_reflection_json(ShaderStage::Vertex, "{\"compat\":true}"));
+    assert!(allows_native_reflection_json(ShaderStage::Mesh, "{\"compat\":true}"));
+    assert!(!allows_native_reflection_json(ShaderStage::Fragment, "{\"tg_coalesce\":\"any1024\"}"));
     assert!(!allows_native_reflection_json(ShaderStage::Compute, "{\"compat\":true,\"tg_coalesce\":\"any300\"}"));
     assert!(!allows_native_reflection_json(ShaderStage::Compute, "{\"compat\":false}"));
     assert!(!allows_native_reflection_json(ShaderStage::Compute, "{}"));

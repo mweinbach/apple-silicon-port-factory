@@ -147,17 +147,75 @@ fn version(s: &str) -> Result<(u16, u16), Error> {
     Ok((major, minor))
 }
 
-/// Offline cross-compilation target adjusted for a native DXIL profile.
-/// Under [`crate::native_dxil::Profile::Compat`] on macOS/iOS 27+, enables
-/// MSL 4.1 `-fmetal-rtz-fp-conversion` for hardware `f32 -> f16` RTZ packing.
-pub fn target_for_profile(profile: crate::native_dxil::Profile) -> Result<MetalTarget, Error> {
-    let mut target = native_target()?;
+use std::sync::atomic::{AtomicU8, Ordering};
+
+const RTZ_PROBE_UNKNOWN: u8 = 0;
+const RTZ_PROBE_UNSUPPORTED: u8 = 1;
+const RTZ_PROBE_SUPPORTED: u8 = 2;
+
+static PROBED_RTZ_FP: AtomicU8 = AtomicU8::new(RTZ_PROBE_UNKNOWN);
+
+/// Record the one-time Metal 4.1 RTZ float-conversion compile probe from
+/// `Device` initialization. Callers skip this when source compilation is
+/// disabled (e.g. sealed cache-only bundles) so the probe stays unknown.
+pub fn set_probed_rtz_fp_conversion(supported: bool) {
+    let val = if supported {
+        RTZ_PROBE_SUPPORTED
+    } else {
+        RTZ_PROBE_UNSUPPORTED
+    };
+    PROBED_RTZ_FP.store(val, Ordering::Relaxed);
+}
+
+/// Result of [`set_probed_rtz_fp_conversion`], or `None` when not probed.
+#[inline]
+pub fn probed_rtz_fp_conversion() -> Option<bool> {
+    match PROBED_RTZ_FP.load(Ordering::Relaxed) {
+        RTZ_PROBE_SUPPORTED => Some(true),
+        RTZ_PROBE_UNSUPPORTED => Some(false),
+        _ => None,
+    }
+}
+
+pub(crate) fn env_rtz_fp_conversion() -> Option<bool> {
+    let parse = |name: &str| {
+        let v = std::env::var(name).ok()?;
+        let t = v.trim();
+        if t.is_empty() {
+            return None;
+        }
+        Some(!matches!(
+            t.to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        ))
+    };
+    parse("PORT_METAL41_RTZ_FP").or_else(|| parse("PORT_METAL41"))
+}
+
+#[inline]
+fn resolve_rtz_fp_with(env: Option<bool>, probed: Option<bool>, default: bool) -> bool {
+    env.or(probed).unwrap_or(default)
+}
+
+fn apply_profile_target(target: &mut MetalTarget, profile: crate::native_dxil::Profile) {
     if profile.is_compat() {
         if target.min_os.0 >= 27 {
-            target.msl = crate::spirv_metal::MslCompileOptions::metal41(true);
+            let rtz =
+                resolve_rtz_fp_with(env_rtz_fp_conversion(), probed_rtz_fp_conversion(), true);
+            target.msl = crate::spirv_metal::MslCompileOptions::metal41(rtz);
         }
         target.msl.fast_math = true;
     }
+}
+
+/// Offline cross-compilation target adjusted for a native DXIL profile.
+/// Under [`crate::native_dxil::Profile::Compat`] on macOS/iOS 27+, enables
+/// MSL 4.1 `-fmetal-rtz-fp-conversion` for hardware `f32 -> f16` RTZ packing
+/// unless overridden via `PORT_METAL41_RTZ_FP` / `PORT_METAL41` or reported
+/// unsupported by [`set_probed_rtz_fp_conversion`].
+pub fn target_for_profile(profile: crate::native_dxil::Profile) -> Result<MetalTarget, Error> {
+    let mut target = native_target()?;
+    apply_profile_target(&mut target, profile);
     Ok(target)
 }
 
@@ -317,12 +375,7 @@ impl DirectCompiler {
         } else {
             native_target()?
         };
-        if profile.is_compat() {
-            if target.min_os.0 >= 27 {
-                target.msl = crate::spirv_metal::MslCompileOptions::metal41(true);
-            }
-            target.msl.fast_math = true;
-        }
+        apply_profile_target(&mut target, profile);
         Self::with_tools_profile(policy, profile, MetalToolchain::discover(target)?)
     }
 
@@ -504,5 +557,15 @@ mod tests {
         for bad in ["ios", "other-26", "ios-0", "macos-27.0.1", "macos-27.0.0.0"] {
             assert!(parse_target(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn rtz_resolution_prefers_env_then_probe_then_default() {
+        assert!(!resolve_rtz_fp_with(Some(false), Some(true), true));
+        assert!(resolve_rtz_fp_with(Some(true), Some(false), false));
+        assert!(!resolve_rtz_fp_with(None, Some(false), true));
+        assert!(resolve_rtz_fp_with(None, Some(true), false));
+        assert!(resolve_rtz_fp_with(None, None, true));
+        assert!(!resolve_rtz_fp_with(None, None, false));
     }
 }

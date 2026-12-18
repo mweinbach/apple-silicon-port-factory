@@ -295,7 +295,7 @@ impl Layout {
         }
     }
 
-    pub fn parameters(&self, s: &mut String, args: &mut Vec<String>, plan: &Plan, root: bool) {
+    pub fn parameters(&self, s: &mut String, args: &mut Vec<String>, plan: &Plan, root: bool) -> bool {
         let heap = !self.heap.0.is_empty();
         if heap || !self.root.is_empty() {
             s.push_str(r#"struct PFOrderedBuffer { device uint* data [[raster_order_group(0)]]; ulong view; ulong meta; };
@@ -352,8 +352,16 @@ static_assert(sizeof(PFOrderedBuffer) == 24 && sizeof(PFOrderedTexture<uint>) ==
             args.push(format!(
                 "constant PFOrderedRoot* pf_ordered_root [[buffer({slot})]]"
             ));
+        } else if root && plan.compat {
+            // Every runtime graphics root argument buffer is >= 64-byte aligned
+            // (256 B on UploadRing / native Pages, >= 64 B on indirect tlab_stride,
+            // page-aligned on dedicated MTLBuffer). Declare `constant ulong2*`
+            // (16-byte aligned) in `compat` without altering `Profile::Strict`.
+            args.push(format!("constant ulong2* pf_root_raw [[buffer({slot})]]"));
+            return true;
         } else if root {
             args.push(format!("constant uint* root [[buffer({slot})]]"));
         }
+        false
     }
 }

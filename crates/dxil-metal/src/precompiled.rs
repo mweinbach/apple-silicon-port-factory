@@ -833,15 +833,15 @@ fn activate(verified: VerifiedBundle, cache_base: Option<&Path>) -> io::Result<(
         )));
     }
     #[cfg(feature = "metal")]
-    if bundle.utility_path().is_some()
-        && !bundle
-            .root
-            .join(utility_library(
-                crate::pso_cache::rtz_fp_conversion_enabled(),
-            ))
-            .is_file()
-    {
-        return Err(invalid("the requested Metal rounding mode differs from the precompiled utility library. Restore the packaged settings or rebuild"));
+    if bundle.utility_path().is_some() {
+        let required_rtz = crate::native::env_rtz_fp_conversion().or_else(|| {
+            (!crate::native_dxil::Profile::from_env().is_ok_and(|p| p.is_compat())).then_some(false)
+        });
+        if let Some(rtz) = required_rtz {
+            if !bundle.root.join(utility_library(rtz)).is_file() {
+                return Err(invalid("the requested Metal rounding mode differs from the precompiled utility library. Restore the packaged settings or rebuild"));
+            }
+        }
     }
     let home = std::env::var_os("HOME")
         .filter(|v| !v.is_empty())
