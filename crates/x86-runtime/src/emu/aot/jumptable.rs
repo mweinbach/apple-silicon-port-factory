@@ -724,6 +724,7 @@ unsafe fn resolve_jt_targets(
     let mut targets = Vec::new();
     let mut raw_count = 0usize;
     let mut max_jt_idx = 0usize;
+    let mut zero_run = 0usize;
 
     for i in 0..limit {
         let jt_idx: usize = if let Some((idx_tbl, elem_bytes)) = indir {
@@ -760,6 +761,21 @@ unsafe fn resolve_jt_targets(
             }
         } else if stride == 4 {
             let raw = core::ptr::read_unaligned(entry_addr as usize as *const u32);
+            if raw == 0
+                && !signed
+                && !sub_from_base
+                && base_va == base as u64
+                && !fmap.is_empty()
+                && raw_count >= 2
+                && zero_run < 16
+            {
+                // Unreachable (`__assume(0)`) switch cases can leave `0` RVA32
+                // holes inside an intra-function jump table terminated by
+                // `0xcccccccc` or an out-of-function entry. Skip short runs
+                // without expanding `max_jt_idx` for trailing zeros.
+                zero_run += 1;
+                continue;
+            }
             let disp = if signed { raw as i32 as i64 as u64 } else { raw as u64 };
             if sub_from_base {
                 base_va.wrapping_sub(disp)
@@ -786,6 +802,7 @@ unsafe fn resolve_jt_targets(
         if !valid_code_target(target, text) {
             break;
         }
+        zero_run = 0;
         raw_count += 1;
         if !targets.contains(&target) {
             targets.push(target);

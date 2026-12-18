@@ -3445,6 +3445,82 @@ fn closure_discovers_byte_loaded_switch_jump_table() {
 }
 
 #[test]
+fn closure_discovers_rva32_jump_table_across_zero_holes() {
+    let mut img = vec![0u8; 0x3000];
+    let base = img.as_ptr() as usize;
+    let w16 = |b: &mut [u8], o: usize, v: u16| b[o..o + 2].copy_from_slice(&v.to_le_bytes());
+    let w32 = |b: &mut [u8], o: usize, v: u32| b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+    let w64 = |b: &mut [u8], o: usize, v: u64| b[o..o + 8].copy_from_slice(&v.to_le_bytes());
+
+    w16(&mut img, 0, 0x5A4D);
+    w32(&mut img, 0x3C, 0x40);
+    w32(&mut img, 0x40, 0x0000_4550);
+    w16(&mut img, 0x44, 0x8664);
+    w16(&mut img, 0x46, 2);
+    w16(&mut img, 0x54, 240);
+    let opt = 0x58;
+    w16(&mut img, opt, 0x20B);
+    w32(&mut img, opt + 16, 0x1000);
+    w64(&mut img, opt + 24, base as u64);
+    w32(&mut img, opt + 56, 0x3000);
+    w32(&mut img, opt + 108, 16);
+    w32(&mut img, opt + 112 + 3 * 8, 0x2000);
+    w32(&mut img, opt + 112 + 3 * 8 + 4, 12);
+    let sec0 = opt + 240;
+    img[sec0..sec0 + 5].copy_from_slice(b".text");
+    w32(&mut img, sec0 + 8, 0x1000);
+    w32(&mut img, sec0 + 12, 0x1000);
+    w32(&mut img, sec0 + 16, 0x1000);
+    w32(&mut img, sec0 + 20, 0x1000);
+    w32(&mut img, sec0 + 36, 0x6000_0020);
+    let sec1 = sec0 + 40;
+    img[sec1..sec1 + 6].copy_from_slice(b".rdata");
+    w32(&mut img, sec1 + 8, 0x1000);
+    w32(&mut img, sec1 + 12, 0x2000);
+    w32(&mut img, sec1 + 16, 0x1000);
+    w32(&mut img, sec1 + 20, 0x2000);
+    w32(&mut img, sec1 + 36, 0x4000_0040);
+
+    // RVA32 jump table with 0x0 (`__assume(0)`) holes (1 and 3 consecutive),
+    // terminated by 0xcccccccc before an unrelated trailing entry.
+    let entries = [0x1100u32, 0x1110, 0, 0x1120, 0, 0, 0, 0x1130, 0xcccc_cccc, 0x1140];
+    for (i, &e) in entries.iter().enumerate() {
+        w32(&mut img, 0x2200 + i * 4, e);
+        if (0x1100..=0x1140).contains(&e) {
+            img[e as usize..e as usize + 6].copy_from_slice(&[0xB8, i as u8, 0, 0, 0, 0xC3]);
+        }
+    }
+
+    let mut code = Vec::new();
+    code.extend_from_slice(&[0x4C, 0x8D, 0x0D]);
+    code.extend_from_slice(&(-0x1007i32).to_le_bytes());
+    code.extend_from_slice(&[0x0F, 0xB6, 0x06]);
+    code.extend_from_slice(&[0x41, 0x8B, 0x84, 0x81, 0x00, 0x22, 0x00, 0x00]);
+    code.extend_from_slice(&[0x4C, 0x01, 0xC8]);
+    code.extend_from_slice(&[0xFF, 0xE0]);
+    img[0x1000..0x1000 + code.len()].copy_from_slice(&code);
+
+    w32(&mut img, 0x2000, 0x1000);
+    w32(&mut img, 0x2004, 0x1200);
+    w32(&mut img, 0x2008, 0x2100);
+    img[0x2100] = 0x01;
+
+    let mut bc = Box::new(BlockCache::new());
+    let (ips, cl) = unsafe { discover(&mut *bc, base, img.len(), &[0x1000], DEFAULT_AOT_CLOSURE) };
+    assert_eq!(cl.jt_tables, 1);
+    for c in [0x1100u32, 0x1110, 0x1120, 0x1130] {
+        assert!(
+            ips.contains(&(base as u64 + c as u64)),
+            "missing RVA32 case +{c:#x} after zero hole in {ips:#x?}"
+        );
+    }
+    assert!(
+        !ips.contains(&(base as u64 + 0x1140)),
+        "expected 0xcccccccc sentinel to stop RVA32 scan"
+    );
+}
+
+#[test]
 fn runtime_callback_replay_triggers_bg_rebuild() {
     use super::callbacks::clear_runtime_callbacks_for_test;
     let dir = std::env::temp_dir().join(format!("port_aot_cb_bg_{}", std::process::id()));
