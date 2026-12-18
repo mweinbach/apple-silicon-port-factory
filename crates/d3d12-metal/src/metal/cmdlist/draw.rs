@@ -2105,7 +2105,9 @@ impl CommandList {
         if vertices == 0 || instances == 0 {
             return Ok(());
         }
-        self.validate_native_draw(false, false)?;
+        if self.admits_native_graphics() {
+            self.validate_native_draw(false, false)?;
+        }
         // The non-indexed arguments occupy four words of the five-word
         // union. Initialize its padding before copying the same bytes to
         // the raster and reporting entries.
@@ -2175,7 +2177,11 @@ impl CommandList {
             return Ok(());
         }
         let mut slot = None;
-        let observe = (vertices == 3 && instances == 1 && first_vertex == 0 && first_instance == 0)
+        let observe = (vertices == 3
+            && instances == 1
+            && first_vertex == 0
+            && first_instance == 0
+            && self.admits_native_graphics())
             .then_some(&mut slot);
         let (e, p, prim) = self.begin_draw_observed(None, &params, false, observe)?;
         if let Some(address) = heap {
@@ -2239,7 +2245,9 @@ impl CommandList {
         if indices == 0 || instances == 0 {
             return Ok(());
         }
-        self.validate_native_draw(true, false)?;
+        if self.admits_native_graphics() {
+            self.validate_native_draw(true, false)?;
+        }
         let (addr, size, fmt) = self.gfx.ib.ok_or("indexed draw without an index buffer")?;
         let f = crate::topology::index_format(fmt)
             .ok_or_else(|| format!("index format {fmt}"))?;
@@ -2420,15 +2428,29 @@ impl CommandList {
         patches: &[crate::metal::indirect::RootPatch],
     ) -> Result<(), String> {
         let p = self.gfx.mesh.as_ref().ok_or("DispatchMesh without a mesh PSO")?;
-        if !p.mesh.producer.is_native() {
-            self.opaque_depth_work();
+        let native = p.mesh.producer.is_native();
+        let (admit_native, admission_probe) = if patches.is_empty() {
+            p.admission_probe()
+        } else {
+            (native, None)
+        };
+        if !admit_native {
+            if !native || self.native_checks.is_some() {
+                self.opaque_depth_work();
+            }
             return Ok(());
         }
         let p = p.clone();
         let stages = p.amplification.as_deref().into_iter()
             .chain([p.mesh.as_ref()])
             .chain(p.pixel.as_deref());
-        self.record_native_bindings(crate::metal::native::GroupKind::Graphics { indexed: false, view_lod: None }, &p.rs, stages, patches)
+        self.record_native_bindings(crate::metal::native::GroupKind::Graphics { indexed: false, view_lod: None }, &p.rs, stages, patches)?;
+        if let Some(probe) = admission_probe {
+            if let Some(plan) = self.native_checks.as_mut() {
+                plan.set_admission_probe(probe);
+            }
+        }
+        Ok(())
     }
 
     /// Mesh draw setup: render pass, table at the mesh stages, pipeline and

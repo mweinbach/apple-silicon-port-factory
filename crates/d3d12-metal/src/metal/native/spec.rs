@@ -21,7 +21,7 @@ use dxil_metal::{
     CompiledShader, DescriptorRangeType as Class, RootSignature,
 };
 
-const ALL_NO_INACTIVE: u32 = nd::PF_SPEC_NO_INACTIVE
+pub(super) const ALL_NO_INACTIVE: u32 = nd::PF_SPEC_NO_INACTIVE
     | nd::PF_SPEC_NO_INACTIVE_0
     | nd::PF_SPEC_NO_INACTIVE_1
     | nd::PF_SPEC_NO_INACTIVE_2

@@ -964,7 +964,16 @@ impl CommandList {
             self.bind_table(address);
         } else {
             let mut spec_flags = if indirect.is_none() && native && pso.has_native_spec() {
-                crate::metal::native::live_flags(&pso.rs, &self.compute_root, self.heaps, &pso.shader)
+                let mut f = crate::metal::native::live_flags(
+                    &pso.rs,
+                    &self.compute_root,
+                    self.heaps,
+                    &pso.shader,
+                );
+                if !admit_native {
+                    f |= pso.direct_wrapper_flags();
+                }
+                f
             } else {
                 0
             };

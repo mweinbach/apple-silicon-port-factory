@@ -111,7 +111,9 @@ impl Selection {
         true
     }
 
-    pub(super) fn publish(self, args: &Arc<Arguments>, keep: &mut Pins) -> Result<(), String> {
+    /// Returns `Ok(true)` when no inactive-SRV exclusion was needed on this
+    /// submission (matching `mip::Selection::publish`'s `original` convention).
+    pub(super) fn publish(self, args: &Arc<Arguments>, keep: &mut Pins) -> Result<bool, String> {
         let required = self.0.iter().filter(|r| r.needed);
         if required.clone().any(|r| !r.source) {
             return Err(
@@ -169,7 +171,7 @@ impl Selection {
             }
         }
         keep.inactive.push(args.clone());
-        Ok(())
+        Ok(reports == 0)
     }
 }
 

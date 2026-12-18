@@ -361,6 +361,7 @@ pub(crate) struct GraphicsTbufSpec {
     override_pso: RwLock<Option<(Retained<MtlRenderPipeline>, u64)>>,
     override_icb_pso: RwLock<Option<Retained<MtlRenderPipeline>>>,
     retired: Mutex<Vec<Retained<MtlRenderPipeline>>>,
+    admission_state: Arc<std::sync::atomic::AtomicU8>,
     native_spec: RwLock<HashMap<(u32, u32), Retained<MtlRenderPipeline>>>,
 }
 unsafe impl Send for GraphicsTbufSpec {}
@@ -534,12 +535,13 @@ impl GraphicsAccess {
         ps: Option<&CompiledShader>,
         vertex_slots: u32,
         pso_opt_v2: bool,
+        track_native: bool,
     ) -> Self {
         let vs_sum = ShaderStageSummary::new(d.vs, vs, rs);
         let ps_sum = ps.zip(d.ps).map(|(p, b)| (p, b, ShaderStageSummary::new(b, p, rs)));
         let tracked_dxbc = vs_sum.tracked_native_dxbc(vs)
             && (ps.is_none() || ps_sum.as_ref().is_some_and(|(p, _, s)| s.tracked_native_dxbc(p)));
-        if vs.producer.is_native() && !tracked_dxbc {
+        if vs.producer.is_native() && !tracked_dxbc && !track_native {
             let both = READS_BUF | READS_TEX;
             let fragment = if ps.is_some() { both } else { 0 };
             if ps.is_some() {
@@ -1539,9 +1541,26 @@ impl GraphicsPipeline {
             ordered_route.is_none() && crate::metal::native::shader_has_native_spec(&vs);
         let has_ps_native_spec = ordered_route.is_none()
             && ps.as_deref().is_some_and(crate::metal::native::shader_has_native_spec);
+        // Derive this from the original fragment on every creation path,
+        // even when the stage library and device pipeline came from disk.
+        let view_lod = ps
+            .as_deref()
+            .and_then(crate::metal::native::SamplePair::from_fragment)
+            .filter(|_| {
+                ordered_route.is_none() && d.ps.is_some_and(super::dxil_hk::only_ordinary_samples)
+            });
+        let init_admission = crate::metal::native::policy::initial_graphics_admission(
+            crate::metal::native::AdmissionMode::active(),
+            std::iter::once(vs.as_ref()).chain(ps.as_deref()),
+            ordered_route.is_some()
+                || vertex_check.is_some()
+                || view_lod.is_some()
+                || ps.as_deref().is_some_and(super::reflection::cached_metallib_uses_rov_uniform),
+        );
         let (icb_desc, tbuf_spec) = if needs_tbuf_spec_tracker(has_tbuf_r, has_tbuf_w, read_vol, write_vol)
             || has_vs_native_spec
             || has_ps_native_spec
+            || init_admission != crate::metal::native::policy::ADMIT_ALWAYS
         {
             (
                 None,
@@ -1579,6 +1598,7 @@ impl GraphicsPipeline {
                         override_pso: RwLock::new(None),
                         override_icb_pso: RwLock::new(None),
                         retired: Mutex::new(Vec::new()),
+                        admission_state: Arc::new(std::sync::atomic::AtomicU8::new(init_admission)),
                         native_spec: RwLock::new(HashMap::new()),
                     })),
                 )
@@ -1600,7 +1620,15 @@ impl GraphicsPipeline {
                 "graphics PSO enables the depth bounds test, which is reported unsupported; ignored"
             );
         }
-        let access = GraphicsAccess::new(d, &rs, &vs, ps.as_deref(), vertex_slots, pso_opt_v2);
+        let access = GraphicsAccess::new(
+            d,
+            &rs,
+            &vs,
+            ps.as_deref(),
+            vertex_slots,
+            pso_opt_v2,
+            init_admission != crate::metal::native::policy::ADMIT_ALWAYS,
+        );
         let vs_plans = super::StageSlotPlans::from_access(&access.vs_access);
         let ps_plans = access.ps_access.as_ref().map(super::StageSlotPlans::from_access);
         Ok(GraphicsPipeline {
@@ -1616,13 +1644,7 @@ impl GraphicsPipeline {
             blend,
             depth_stencil: depth_stencil_state(&ds)?,
             native_depth: NativeDepth::new(vs.producer.is_native(), d.dsv_format, &ds),
-            // Derive this from the original fragment on every creation path,
-            // even when the stage library and device pipeline came from disk.
-            view_lod: ps.as_deref()
-                .and_then(crate::metal::native::SamplePair::from_fragment)
-                .filter(|_| {
-                    ordered_route.is_none() && d.ps.is_some_and(super::dxil_hk::only_ordinary_samples)
-                }),
+            view_lod,
             depth_bounds: ds.depth_bounds,
             needs_draw_params,
             topology_type: d.topology_type,
@@ -1659,6 +1681,47 @@ impl GraphicsPipeline {
             icb_desc,
             icb_pso: OnceLock::new(),
             tbuf_spec,
+        })
+    }
+
+    /// True when any stage in this graphics pipeline uses a native producer.
+    #[inline]
+    pub(crate) fn is_native(&self) -> bool {
+        self.vs.producer.is_native()
+            || self.ps.as_ref().is_some_and(|s| s.producer.is_native())
+            || self.gs_emu.as_ref().is_some_and(|g| g.gs.producer.is_native())
+    }
+
+    /// Returns `(admit_native, probe)` for an ordinary direct draw.
+    /// `probe` is `Some` only on the first-draw projection probe under
+    /// `AdmissionMode::Auto` for an unguarded `Profile::Compat` pipeline.
+    #[inline]
+    pub(crate) fn admission_probe(
+        &self,
+    ) -> (bool, Option<Arc<std::sync::atomic::AtomicU8>>) {
+        use crate::metal::native::policy::{DIRECT_ALWAYS, PROBE_FIRST};
+        if !self.is_native() {
+            return (false, None);
+        }
+        let Some(spec) = &self.tbuf_spec else {
+            return (true, None);
+        };
+        match spec.admission_state.load(Ordering::Relaxed) {
+            DIRECT_ALWAYS => (false, None),
+            PROBE_FIRST => (true, Some(spec.admission_state.clone())),
+            _ => (true, None),
+        }
+    }
+
+    /// True when ordinary direct draws of this pipeline require native admission
+    /// (zero `Arc` refcount traffic on the hot path).
+    #[inline]
+    pub(crate) fn admits_native(&self) -> bool {
+        if !self.is_native() {
+            return false;
+        }
+        self.tbuf_spec.as_ref().is_none_or(|s| {
+            s.admission_state.load(Ordering::Relaxed) != crate::metal::native::policy::DIRECT_ALWAYS
         })
     }
 
@@ -2392,6 +2455,9 @@ impl GraphicsPipeline {
                         override_pso: RwLock::new(None),
                         override_icb_pso: RwLock::new(None),
                         retired: Mutex::new(Vec::new()),
+                        admission_state: Arc::new(std::sync::atomic::AtomicU8::new(
+                            crate::metal::native::policy::ADMIT_ALWAYS,
+                        )),
                         native_spec: RwLock::new(HashMap::new()),
                     })),
                 )

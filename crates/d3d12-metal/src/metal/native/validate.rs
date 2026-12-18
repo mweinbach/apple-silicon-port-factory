@@ -216,8 +216,7 @@ impl Plan {
                 aliases
                     .view_lod
                     .check(group, aliases.tables.as_ref(), live, keep)?;
-                let mut used_projection = inactive.is_some()
-                    || indexed.is_some()
+                let mut used_projection = indexed.is_some()
                     || draw.is_some()
                     || line_heap.is_some()
                     || handoff.is_some();
@@ -256,9 +255,10 @@ impl Plan {
                     used_projection |= !original;
                 }
                 if let Some(args) = inactive {
-                    aliases.inactive.take().ok_or("missing inactive SRV selection")?
+                    let original = aliases.inactive.take().ok_or("missing inactive SRV selection")?
                         .publish(args, keep)
                         .map_err(|e| format!("native descriptor admission: {e}"))?;
+                    used_projection |= !original;
                 }
                 aliases.finish_group(group, keep).map_err(|e| match group.first() {
                     Some(check) => format!(

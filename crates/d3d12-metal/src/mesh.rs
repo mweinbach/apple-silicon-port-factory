@@ -20,7 +20,7 @@
 //! * The payload is capped at 16 KB on both APIs.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use dxil_metal::root_signature::RootSignature;
@@ -116,6 +116,7 @@ struct MeshTbufSpec {
     override_pso: RwLock<Option<(Retained<MtlRenderPipeline>, u64)>>,
     override_icb_pso: RwLock<Option<Retained<MtlRenderPipeline>>>,
     retired: Mutex<Vec<Retained<MtlRenderPipeline>>>,
+    admission_state: Arc<AtomicU8>,
     native_spec: RwLock<HashMap<(u32, u32, u32), Retained<MtlRenderPipeline>>>,
 }
 unsafe impl Send for MeshTbufSpec {}
@@ -576,11 +577,24 @@ impl MeshPipeline {
         let has_ms_native_spec = crate::metal::shader_has_native_spec(&mesh);
         let has_ps_native_spec =
             pixel.as_deref().is_some_and(crate::metal::shader_has_native_spec);
+        let ps_uses_rov = pixel
+            .as_ref()
+            .is_some_and(|p| crate::metal::pipeline::cached_metallib_uses_rov_uniform(p));
+        let init_admission = crate::metal::native_policy::initial_graphics_admission(
+            crate::metal::native_policy::AdmissionMode::active(),
+            amplification
+                .as_deref()
+                .into_iter()
+                .chain(std::iter::once(mesh.as_ref()))
+                .chain(pixel.as_deref()),
+            ps_uses_rov || fragment_visibility.is_some() || fragment_filters.is_some(),
+        );
         let (icb_desc, tbuf_spec) =
             if needs_tbuf_spec_tracker(has_tbuf_r, has_tbuf_w, read_vol, write_vol)
                 || has_as_native_spec
                 || has_ms_native_spec
                 || has_ps_native_spec
+                || init_admission != crate::metal::native_policy::ADMIT_ALWAYS
             {
                 (
                     None,
@@ -621,6 +635,7 @@ impl MeshPipeline {
                         override_pso: RwLock::new(None),
                         override_icb_pso: RwLock::new(None),
                         retired: Mutex::new(Vec::new()),
+                        admission_state: Arc::new(AtomicU8::new(init_admission)),
                         native_spec: RwLock::new(HashMap::new()),
                     })),
                 )
@@ -720,9 +735,6 @@ impl MeshPipeline {
             }
             None => (None, None),
         };
-        let ps_uses_rov = pixel
-            .as_ref()
-            .is_some_and(|p| crate::metal::pipeline::cached_metallib_uses_rov_uniform(p));
         let ps_writes_uav = ps_writes_uav || ps_uses_rov;
         let writes_uav = writes_uav || ps_uses_rov;
         let sm66_writes_uav = sm66_writes_uav || ps_uses_rov;
@@ -786,6 +798,25 @@ impl MeshPipeline {
     #[inline(always)]
     pub fn tbuf_spec_gen(&self) -> u64 {
         self.tbuf_spec.as_ref().map_or(0, |s| s.spec_gen.load(Ordering::Acquire))
+    }
+
+    /// Returns `(admit_native, probe)` for a direct `DispatchMesh`.
+    /// `probe` is `Some` only on the first-draw projection probe under
+    /// `AdmissionMode::Auto` for an unguarded `Profile::Compat` mesh pipeline.
+    #[inline]
+    pub(crate) fn admission_probe(&self) -> (bool, Option<Arc<AtomicU8>>) {
+        use crate::metal::native_policy::{DIRECT_ALWAYS, PROBE_FIRST};
+        if !self.mesh.producer.is_native() {
+            return (false, None);
+        }
+        let Some(spec) = &self.tbuf_spec else {
+            return (true, None);
+        };
+        match spec.admission_state.load(Ordering::Acquire) {
+            DIRECT_ALWAYS => (false, None),
+            PROBE_FIRST => (true, Some(spec.admission_state.clone())),
+            _ => (true, None),
+        }
     }
 
     /// Returns `true` when AS, MS, or PS declares the native `pf_spec_flags`

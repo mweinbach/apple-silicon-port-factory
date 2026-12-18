@@ -72,6 +72,7 @@ pub(super) fn run(expected: ShaderProducer) {
         list.clear_dsv(&TargetView::dsv(&depth, None).unwrap(), true, 1., false, 0, &[]).unwrap();
     }
     list.gfx_root.set_root_signature(p.rs.clone()).unwrap();
+    let strict_native = admits_strict_native(&p);
     list.set_graphics_pipeline(p);
     list.gfx.topology = d3d::TRIANGLELIST;
     list.gfx.vbs[2] = (vb.gpu_va, 24, 8);
@@ -89,7 +90,7 @@ pub(super) fn run(expected: ShaderProducer) {
     );
     let full = Rect { left: 0, top: 0, right: N as i32, bottom: N as i32 };
     list.set_scissors(vec![full; 2]);
-    if expected.is_native() {
+    if strict_native {
         list.set_render_targets(vec![rtv], Some(TargetView::dsv(&depth, None).unwrap()));
         assert!(list.draw(3, 2, 0, 1).unwrap_err().contains("layered"));
         list.set_render_targets(vec![rtv], Some(dsv));

@@ -69,6 +69,22 @@ pub(super) fn target(format: u32, flags: u32, samples: u32, slices: u16) -> Reso
     .unwrap()
 }
 
+pub(super) fn admits_strict_native(pso: &GraphicsPipeline) -> bool {
+    if !pso.vs.producer.is_native() {
+        return false;
+    }
+    if pso.vs.producer != ShaderProducer::NativeDxil {
+        return true;
+    }
+    let strict_admission = std::env::var("PORT_NATIVE_ADMISSION").is_ok_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "on" | "true" | "yes" | "strict"
+        )
+    });
+    strict_admission || !dxil_metal::native_dxil::is_compat_reflection_json(&pso.vs.reflection.json)
+}
+
 pub(super) fn render(pso: Arc<GraphicsPipeline>, draw: Draw, vertices: Vertices) {
     let format = pso.rtv_formats[0];
     let samples = pso.sample_count;
@@ -126,7 +142,9 @@ pub(super) fn render(pso: Arc<GraphicsPipeline>, draw: Draw, vertices: Vertices)
     list.gfx.topology = d3d::TRIANGLELIST;
     list.gfx_root.set_constants(0, 0, &TINT.map(f32::to_bits)).unwrap();
     if pso.vs.producer.is_native() {
-        assert!(list.draw(3, 1, 1, 1).unwrap_err().contains("slot 2"));
+        if admits_strict_native(&pso) {
+            assert!(list.draw(3, 1, 1, 1).unwrap_err().contains("slot 2"));
+        }
         let views =
             IndirectLayout::new(32, &[(arg::VERTEX_BUFFER_VIEW, [2, 0, 0]), (arg::DRAW, [0; 3])])
                 .unwrap();
@@ -140,12 +158,16 @@ pub(super) fn render(pso: Arc<GraphicsPipeline>, draw: Draw, vertices: Vertices)
     list.gfx.ib = Some((ib.gpu_va, 16, 42)); // R32_UINT
     if pso.vs.producer.is_native() {
         if let Some(dst) = &resolved {
-            list.set_render_targets(vec![TargetView::rtv(dst, None).unwrap()], dsv);
-            assert!(list.draw(3, 1, 1, 1).unwrap_err().contains("sample count"));
-            list.set_render_targets(vec![rtv], dsv);
+            if admits_strict_native(&pso) {
+                list.set_render_targets(vec![TargetView::rtv(dst, None).unwrap()], dsv);
+                assert!(list.draw(3, 1, 1, 1).unwrap_err().contains("sample count"));
+                list.set_render_targets(vec![rtv], dsv);
+            }
         }
         list.gfx.topology = d3d::TRIANGLESTRIP;
-        assert!(list.draw_indexed(3, 1, 1, 1, 1).unwrap_err().contains("strip cut"));
+        if admits_strict_native(&pso) {
+            assert!(list.draw_indexed(3, 1, 1, 1, 1).unwrap_err().contains("strip cut"));
+        }
         let layout = IndirectLayout::new(20, &[(arg::DRAW_INDEXED, [0; 3])]).unwrap();
         assert!(list
             .execute_indirect(&layout, 1, indexed.gpu_va, None, None)
@@ -279,8 +301,9 @@ pub(super) fn exercise(d: &GraphicsDesc<'_>, expected: ShaderProducer, vertices:
             assert!(shader.native_bindings.is_some());
         }
         // The SM4/5 control has only IA reads and b0. Its complete register
-        // declarations allow precise tracking. DXIL uses conservative access.
-        let opaque = expected == ShaderProducer::NativeDxil;
+        // declarations allow precise tracking. Strict/admitted DXIL uses
+        // conservative access; bypassed `compat` DXIL uses precise PSV0 tracking.
+        let opaque = expected == ShaderProducer::NativeDxil && admits_strict_native(&pso);
         assert_eq!(pso.vs_access.heap_indexed_or_unknown, opaque);
         assert_eq!(pso.ps_access.as_ref().unwrap().heap_indexed_or_unknown, opaque);
         assert_eq!(pso.writes_uav, opaque);

@@ -545,7 +545,9 @@ fn check_stage(
     ) {
         return Err(format!("inconsistent native binding producer for {stage:?}"));
     }
-    if !r.json.is_empty() || !dxil_metal::native_dxil::allows_native_function_constants(r) {
+    if !dxil_metal::native_dxil::allows_native_reflection_json(stage, &r.json)
+        || !dxil_metal::native_dxil::allows_native_function_constants(r)
+    {
         return Err(format!(
             "unexpected MSC reflection or function constants for native {stage:?}"
         ));

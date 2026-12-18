@@ -170,6 +170,7 @@ pub(crate) struct ComputeTbufSpec {
     tg_coalesce: dxil_metal::native_dxil::TgCoalesce,
     pin_tg: bool,
     admission_state: Arc<std::sync::atomic::AtomicU8>,
+    direct_wrapper_flags: u32,
     native_spec: RwLock<std::collections::HashMap<u32, (Retained<MtlComputePipeline>, usize)>>,
 }
 unsafe impl Send for ComputeTbufSpec {}
@@ -259,6 +260,13 @@ impl ComputePipeline {
             PROBE_FIRST => (true, Some(spec.admission_state.clone())),
             _ => (true, None),
         }
+    }
+
+    /// Specialization bits (`PF_SPEC_DIRECT_ROOT` + wrapper-inactive bits) needed
+    /// to suppress `PFMips` / `PFInactive` prologues on bypassed direct dispatches.
+    #[inline(always)]
+    pub(crate) fn direct_wrapper_flags(&self) -> u32 {
+        self.tbuf_spec.as_ref().map_or(0, |s| s.direct_wrapper_flags)
     }
 
     /// Returns `true` when the compute shader declares the native `pf_spec_flags`
@@ -730,10 +738,17 @@ impl ComputePipeline {
         let axis = crate::metal::native::axis::Pipeline::new(dxil, &rs, &shader, &pso)?;
         let has_axis_guard =
             axis.as_ref().is_some_and(|a| a.proof.is_some() || a.stores.is_some() || a.tiles.is_some());
+        let can_specialize_flags = has_native_spec && !has_tbuf_r && !has_tbuf_w;
+        let direct_wrapper_flags = if can_specialize_flags {
+            crate::metal::native::policy::direct_wrapper_spec_flags(&shader)
+        } else {
+            0
+        };
         let init_admission = crate::metal::native::policy::initial_compute_admission(
             crate::metal::native::AdmissionMode::active(),
             &shader,
             has_axis_guard,
+            can_specialize_flags,
         );
         let tbuf_spec = (needs_tbuf_spec_tracker(has_tbuf_r, has_tbuf_w, read_vol, write_vol)
             || has_native_spec
@@ -760,6 +775,7 @@ impl ComputePipeline {
                     tg_coalesce,
                     pin_tg,
                     admission_state: Arc::new(std::sync::atomic::AtomicU8::new(init_admission)),
+                    direct_wrapper_flags,
                     native_spec: RwLock::new(std::collections::HashMap::new()),
                 })
             });
@@ -969,6 +985,7 @@ impl ComputePipeline {
                     admission_state: Arc::new(std::sync::atomic::AtomicU8::new(
                         crate::metal::native::policy::ADMIT_ALWAYS,
                     )),
+                    direct_wrapper_flags: 0,
                     native_spec: RwLock::new(std::collections::HashMap::new()),
                 })
             });

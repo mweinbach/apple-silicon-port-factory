@@ -937,9 +937,10 @@ impl CommandList {
         let buf_gen = res_buf_gen();
         let tex_gen = res_tex_gen();
         let heap0_base = self.heaps[0];
-        // Native table entries are resolved at submission. A recording-time
-        // value cannot justify removing a graphics dependency.
-        let heap0 = if p.vs.producer.is_native() { None } else { self.heap0_cpu };
+        // Strict/admitted native table entries are resolved at submission. A
+        // recording-time value cannot justify removing a graphics dependency.
+        // Bypassed `compat` pipelines share the MSC exact-bind path.
+        let heap0 = if p.admits_native() { None } else { self.heap0_cpu };
         let pso_uid = p.uid;
 
         let mut scratch = std::mem::take(&mut self.ib.ib_scratch_op);

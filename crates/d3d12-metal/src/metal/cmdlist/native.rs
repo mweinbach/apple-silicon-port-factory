@@ -116,11 +116,22 @@ impl CommandList {
 
     #[inline]
     fn native_graphics(&self) -> bool {
-        self.gfx.pso.as_ref().is_some_and(|p| {
-            p.vs.producer.is_native()
-                || p.ps.as_ref().is_some_and(|s| s.producer.is_native())
-                || p.gs_emu.as_ref().is_some_and(|g| g.gs.producer.is_native())
-        })
+        self.gfx.pso.as_ref().is_some_and(|p| p.is_native())
+    }
+
+    #[inline]
+    fn graphics_admission_probe(
+        &self,
+    ) -> (bool, Option<std::sync::Arc<std::sync::atomic::AtomicU8>>) {
+        self.gfx
+            .pso
+            .as_ref()
+            .map_or((false, None), |p| p.admission_probe())
+    }
+
+    #[inline]
+    pub(super) fn admits_native_graphics(&self) -> bool {
+        self.gfx.pso.as_ref().is_some_and(|p| p.admits_native())
     }
 
     /// The IA validators are specific to ordinary draws. Descriptor admission
@@ -172,13 +183,22 @@ impl CommandList {
         &mut self,
         indexed: bool,
     ) -> Result<(Option<u64>, Range<usize>, Option<usize>), String> {
-        if !self.native_graphics() {
-            self.opaque_depth_work();
+        let native = self.native_graphics();
+        let (admit_native, admission_probe) = self.graphics_admission_probe();
+        if !admit_native {
+            if !native || self.native_checks.is_some() {
+                self.opaque_depth_work();
+            }
             self.finish_native_reads();
             return Ok((None, 0..0, None));
         }
         let start = self.native_checks.as_ref().map_or(0, |p| p.checks.len());
         let attachments = self.record_graphics_group(indexed, &[], true)?;
+        if let Some(probe) = admission_probe {
+            if let Some(plan) = self.native_checks.as_mut() {
+                plan.set_admission_probe(probe);
+            }
+        }
         if self.gfx.pso.as_ref().is_some_and(|p| p.ps_uses_rov) {
             return Ok((None, attachments, None));
         }
