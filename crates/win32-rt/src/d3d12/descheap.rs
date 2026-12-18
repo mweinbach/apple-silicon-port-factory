@@ -44,8 +44,12 @@ impl ComClass for DescriptorHeap {
         if self.desc.Type == heap_kind::DSV && dsv_trace::enabled() {
             dsv_trace::forget(self.h.cpu_base, self.desc.NumDescriptors as usize);
         }
-        self.h.retire_native_access();
-        super::cs::defer_gpu_drop(self.h.clone());
+        if d3d12_metal::metal::compat_async_replay() {
+            super::cs::defer_gpu_drop_with(self.h.clone(), |h| h.retire_native_access());
+        } else {
+            self.h.retire_native_access();
+            super::cs::defer_gpu_drop(self.h.clone());
+        }
     }
 }
 
@@ -338,6 +342,7 @@ pub unsafe extern "win64" fn copy_descriptors(
     let mut doff = 0usize;
     let mut dlen = range(dst_sizes, 0);
     let mut dst_base = std::ptr::read_unaligned(dst_starts);
+    let batch = (ty == heap_kind::CBV_SRV_UAV).then(resource_heap::begin_copy);
     'sources: for si in 0..n_src as usize {
         let mut src_rem = range(src_sizes, si);
         if src_rem == 0 {
@@ -361,7 +366,11 @@ pub unsafe extern "win64" fn copy_descriptors(
             let chunk = src_rem.min(dlen - doff);
             let s_addr = src_base + soff * sz;
             let d_addr = dst_base + doff * sz;
-            copy_range(d_addr, s_addr, chunk, ty);
+            if let Some(b) = &batch {
+                b.copy(d_addr, s_addr, chunk);
+            } else {
+                copy_range(d_addr, s_addr, chunk, ty);
+            }
             soff += chunk;
             doff += chunk;
             src_rem -= chunk;

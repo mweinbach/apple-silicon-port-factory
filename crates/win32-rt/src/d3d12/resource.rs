@@ -42,8 +42,12 @@ impl ComClass for Resource {
     }
 
     fn final_release(&self) {
-        self.r.retire_native_access();
-        super::cs::defer_gpu_drop(self.r.clone());
+        if d3d12_metal::metal::compat_async_replay() {
+            super::cs::defer_gpu_drop_with(self.r.clone(), |r| r.retire_native_access());
+        } else {
+            self.r.retire_native_access();
+            super::cs::defer_gpu_drop(self.r.clone());
+        }
     }
 }
 

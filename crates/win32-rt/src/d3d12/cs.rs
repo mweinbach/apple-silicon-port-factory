@@ -314,6 +314,21 @@ pub fn defer_gpu_drop<T: Send + 'static>(obj: T) {
     }
 }
 
+/// Like [`defer_gpu_drop`], running `before_drop` in FIFO order on the CS thread
+/// right before handing `obj` to the GPU release queue (so native retirement
+/// stays ordered strictly after earlier async `ExecuteCommandLists` jobs).
+pub fn defer_gpu_drop_with<T: Send + 'static>(obj: T, before_drop: impl FnOnce(&T) + Send + 'static) {
+    if enabled() && !ON_CS.with(|c| c.get()) {
+        submit(move || {
+            before_drop(&obj);
+            d3d12_metal::metal::queue::defer_release_all(obj);
+        });
+    } else {
+        before_drop(&obj);
+        d3d12_metal::metal::queue::defer_release_all(obj);
+    }
+}
+
 /// Block until every job submitted so far has run (no-op on the CS thread
 /// itself; when the CS thread is disabled, still flushes any buffered GPU work).
 pub fn flush() {

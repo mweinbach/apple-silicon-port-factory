@@ -182,7 +182,7 @@ unsafe extern "win64" fn execute_command_lists(this: PQ, n: u32, lists: *const *
             Obj::release(l.get().cast_mut());
         }
     }, true);
-    if native {
+    if native && !d3d12_metal::metal::compat_async_replay() {
         // A following Signal or GetDeviceRemovedReason must observe rejection.
         // Admission also consumes volatile descriptors at the Execute boundary.
         cs::wait_for_replay(target);

@@ -93,6 +93,7 @@ pub struct CommandList {
     health: Arc<Health>,
     // Guard the hot recording path without taking a second mutex per command.
     open: AtomicBool,
+    has_native: AtomicBool,
     /// Calling-thread state. Reset may precede CS replay of a previous list.
     recording: Mutex<Recording>,
     /// Metal-side state, touched only by replayed commands (CS thread).
@@ -102,6 +103,14 @@ pub struct CommandList {
 }
 
 impl CommandList {
+    #[inline]
+    fn mark_native(&self) {
+        if !self.has_native.load(Ordering::Relaxed) {
+            self.has_native.store(true, Ordering::Relaxed);
+            self.recording.lock().unwrap().native = true;
+        }
+    }
+
     /// None drops the whole call. An unclosed list is a dropped call under
     /// D3D12, whereas stale allocator storage requires device removal.
     pub(super) fn can_submit(
@@ -275,6 +284,7 @@ unsafe fn new_list(ty: u32, alloc: Option<*mut c_void>, pso: *mut c_void, riid: 
         kind,
         health: current_health(),
         open: AtomicBool::new(false),
+        has_native: AtomicBool::new(false),
         recording: Mutex::default(),
         state: Mutex::new(ListState { l, gfx: GfxState::default(), error: None, close_hr: S_OK }),
         pending: Mutex::default(),
@@ -418,7 +428,7 @@ type Res = d3d12_metal::metal::resource::Resource;
 // cannot retire an operand while the command stream is still checking it.
 unsafe fn note_placement(this: PL, r: &Res) {
     if r.placed_in.is_some() && AliasingBarrier::admission_enabled() {
-        Obj::get(this).recording.lock().unwrap().native = true;
+        Obj::get(this).mark_native();
     }
 }
 
@@ -467,15 +477,17 @@ unsafe extern "win64" fn close(this: PL) -> HRESULT {
             r.failed = failed!(E_FAIL, "Close: command list is not open");
             return r.failed;
         }
+        r.native |= list.has_native.load(Ordering::Relaxed);
         r.native
     };
+    let sync_native = native && !d3d12_metal::metal::compat_async_replay();
     if cs::enabled() {
         let target = {
             let mut pending = list.pending.lock().unwrap();
             pending.push(move |s| s.finish(native));
             send(this, &mut pending)
         };
-        if native {
+        if sync_native {
             cs::wait_for_replay(target);
         }
     } else {
@@ -483,7 +495,7 @@ unsafe extern "win64" fn close(this: PL) -> HRESULT {
     }
     let mut r = list.recording.lock().unwrap();
     r.allocator.as_mut().unwrap().close();
-    if native || !cs::enabled() {
+    if sync_native || !cs::enabled() {
         r.failed = st(this).close_hr;
     }
     if r.failed == S_OK && list.health.removed() {
@@ -516,7 +528,9 @@ unsafe fn begin_list(this: PL, alloc: *mut c_void, pso: *mut c_void) -> HRESULT 
         Ok(usage) => Some(usage),
         Err(hr) => return hr,
     };
-    r.native = p.as_ref().is_some_and(PsoCmd::native);
+    let is_native = p.as_ref().is_some_and(PsoCmd::native);
+    r.native = is_native;
+    list.has_native.store(is_native, Ordering::Relaxed);
     r.submitted = false;
     list.open.store(true, Ordering::Relaxed);
     drop(r);
@@ -539,7 +553,7 @@ unsafe extern "win64" fn clear_state(this: PL, pso: *mut c_void) {
     tr!(Call::ClearState { list: this as u64, pso: pso as u64 });
     let p = pso_cmd(pso);
     if p.as_ref().is_some_and(PsoCmd::native) {
-        Obj::get(this).recording.lock().unwrap().native = true;
+        Obj::get(this).mark_native();
     } else if !pso.is_null() && p.is_none() {
         invalid(this, "ClearState: foreign pipeline");
     }
@@ -598,7 +612,7 @@ unsafe extern "win64" fn resource_barrier(this: PL, n: u32, b: *const ResourceBa
                 // A barrier-only list can reject a whole Execute call. Make
                 // Close and Execute observe its errors on the command stream.
                 if aliases.is_empty() && AliasingBarrier::admission_enabled() {
-                    Obj::get(this).recording.lock().unwrap().native = true;
+                    Obj::get(this).mark_native();
                 }
                 if rb.Flags != 0 {
                     return Err("ResourceBarrier: invalid alias flags");
@@ -945,7 +959,7 @@ unsafe extern "win64" fn set_pipeline_state(this: PL, pso: *mut c_void) {
     tr!(Call::SetPipelineState { list: this as u64, pso: pso as u64 });
     let p = pso_cmd(pso);
     if p.as_ref().is_some_and(PsoCmd::native) {
-        Obj::get(this).recording.lock().unwrap().native = true;
+        Obj::get(this).mark_native();
     } else if p.is_none() {
         invalid(this, "SetPipelineState: missing or foreign pipeline");
     }
@@ -2121,7 +2135,7 @@ unsafe extern "win64" fn set_pipeline_state1(this: PL, state_object: *mut c_void
     };
     let so = so.clone();
     if so.pipeline.as_ref().is_some_and(|p| p.native_shader().is_some()) {
-        Obj::get(this).recording.lock().unwrap().native = true;
+        Obj::get(this).mark_native();
     }
     rec(this, move |s| s.l.set_raytracing_pipeline(so));
 }
