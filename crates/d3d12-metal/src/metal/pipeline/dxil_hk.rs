@@ -423,7 +423,9 @@ fn build_handle_kind_profile_raw_from_summary(
     let source = &summary.source;
     let bindings = source.bindings.as_deref();
     let detail_opt = if summary.native || source.legacy {
-        if source.heap_indexed_or_unknown || bindings.is_none_or(|r| r.iter().any(|b| b.res_type == 9)) {
+        if (source.heap_indexed_or_unknown && !summary.res_desc_heap_unused)
+            || bindings.is_none_or(|r| r.iter().any(|b| b.res_type == 9))
+        {
             return HandleKindProfile::OPAQUE;
         }
         bindings.map(declared_handle_kinds)

@@ -35,6 +35,14 @@ mod view_lod;
 mod views;
 
 pub(super) use registry::{compat_relaxed_placements, native_sampler_layout, BufferAddress, ColorClear, FragmentPipeline, RecordedResource};
+
+/// True when `Profile::Compat` runs with non-strict admission so `Close` and
+/// `ExecuteCommandLists` may replay asynchronously on the command-stream thread
+/// (matching the MSC path) while deferring `retire_native_access` in FIFO order.
+#[inline]
+pub fn compat_async_replay() -> bool {
+    compat_relaxed_placements()
+}
 pub(super) use registry::draw_copy;
 pub(super) use registry::render_load;
 #[cfg(target_os = "macos")]

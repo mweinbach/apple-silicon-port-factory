@@ -554,19 +554,6 @@ impl CommandList {
             self.gfx.dirty = GFX_DIRTY_ALL;
         } else if checked && !native::compat_relaxed_placements() {
             self.internal_barrier();
-        } else if checked
-            && matches!(
-                kind,
-                native::GroupKind::Compute | native::GroupKind::IndirectCompute
-            )
-            && matches!(self.enc, super::Encoder::Compute(_))
-        {
-            // Keep an intra-encoder compute barrier between consecutive
-            // dispatches on an untracked Metal 4 compute encoder when strict
-            // placement tracking is relaxed, preventing concurrent overlap
-            // across unbarriered guest UAV/aliasing handoffs without splitting
-            // the encoder or issuing a full queue barrier.
-            self.bar.needs_barrier = true;
         } else if direct {
             self.finish_native_reads();
         }

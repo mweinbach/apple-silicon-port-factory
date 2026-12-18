@@ -113,34 +113,44 @@ impl Selection {
 
     /// Returns `Ok(true)` when no inactive-SRV exclusion was needed on this
     /// submission (matching `mip::Selection::publish`'s `original` convention).
-    pub(super) fn publish(self, args: &Arc<Arguments>, keep: &mut Pins) -> Result<bool, String> {
-        let required = self.0.iter().filter(|r| r.needed);
-        if required.clone().any(|r| !r.source) {
-            return Err(
-                "inactive SRV requires a live, exact table CBV covering the predicate word".into(),
-            );
-        }
-        let guards: Vec<_> = required.map(|r| r.guard).collect();
-        let reports = if guards.is_empty() {
+    pub(super) fn publish(
+        self,
+        args: &Arc<Arguments>,
+        keep: &mut Pins,
+        compat: bool,
+    ) -> Result<bool, String> {
+        let reports = if compat {
             0
         } else {
-            let bytes = args.guards.len() * size_of::<Status>();
-            let buffer = Shared::new(bytes)?;
-            unsafe {
-                buffer
-                    .0
-                    .contents()
-                    .as_ptr()
-                    .cast::<u8>()
-                    .write_bytes(0, bytes)
-            };
-            let address = buffer.0.gpuAddress();
-            keep.reports.push(Box::new(Report {
-                key: args.key,
-                guards,
-                buffer,
-            }));
-            address
+            let required = self.0.iter().filter(|r| r.needed);
+            if required.clone().any(|r| !r.source) {
+                return Err(
+                    "inactive SRV requires a live, exact table CBV covering the predicate word"
+                        .into(),
+                );
+            }
+            let guards: Vec<_> = required.map(|r| r.guard).collect();
+            if guards.is_empty() {
+                0
+            } else {
+                let bytes = args.guards.len() * size_of::<Status>();
+                let buffer = Shared::new(bytes)?;
+                unsafe {
+                    buffer
+                        .0
+                        .contents()
+                        .as_ptr()
+                        .cast::<u8>()
+                        .write_bytes(0, bytes)
+                };
+                let address = buffer.0.gpuAddress();
+                keep.reports.push(Box::new(Report {
+                    key: args.key,
+                    guards,
+                    buffer,
+                }));
+                address
+            }
         };
         // Private recording storage, exclusively claimed by this submission.
         // Rewrite even disabled records so a repaired retry restores ordinary
@@ -151,7 +161,7 @@ impl Selection {
             let data = Dispatch {
                 marker: MARKER,
                 root: args.root,
-                report: if r.needed {
+                report: if r.needed && reports != 0 {
                     reports + (n * size_of::<Status>()) as u64
                 } else {
                     0

@@ -147,13 +147,14 @@ impl Selection {
         args: &Arc<Arguments>,
         aliases: &mut Aliases,
         keep: &mut Pins,
+        compat: bool,
     ) -> Result<bool, String> {
         let mut data = Dispatch {
             marker: MARKER,
             root: args.root,
             ..Default::default()
         };
-        if let Some(v) = &self.view {
+        if let Some(v) = (!compat).then_some(self.view.as_ref()).flatten() {
             let full = (1u32 << v.mips.1) - 1;
             let disjoint = aliases.disjoint_reads(v.owner, v.mips, v.slices);
             if disjoint == full {

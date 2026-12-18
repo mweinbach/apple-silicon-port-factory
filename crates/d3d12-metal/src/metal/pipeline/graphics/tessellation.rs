@@ -120,15 +120,22 @@ impl<'a> TessellationRequests<'a> {
         } else {
             tess::reference_options
         };
-        let (hs_opts, ds_opts) =
-            if cfg!(feature = "experimental-compact-tessellation") && native && gs.is_none() {
+        let (hs_opts, ds_opts) = if native && gs.is_none() {
+            if crate::metal::native::compat_relaxed_placements() {
+                tess::check_link(d.vs, hs, ds, None, d.ps)
+                    .ok()
+                    .map(|l| l.native_compat_pair_options())
+            } else if cfg!(feature = "experimental-compact-tessellation") {
                 tess::check_link(d.vs, hs, ds, None, d.ps)
                     .ok()
                     .map(|l| l.native_pair_options())
             } else {
                 None
             }
-            .unwrap_or_else(|| (opts(ShaderStage::Hull), opts(ShaderStage::Domain)));
+        } else {
+            None
+        }
+        .unwrap_or_else(|| (opts(ShaderStage::Hull), opts(ShaderStage::Domain)));
         Self {
             rs,
             vs: d.vs,
@@ -280,12 +287,27 @@ impl Prepared {
             Some(_) => return Err("tessellation PSO lacks geometry reflection".into()),
             None => (ds_prims.max(1), if native_fetch.is_some() { 0 } else { 1 }),
         };
+        let native_direct = native_fetch.is_some()
+            && crate::metal::native::policy::initial_graphics_admission(
+                crate::metal::native::policy::AdmissionMode::active(),
+                [
+                    Some(vs.as_ref()),
+                    Some(hs.as_ref()),
+                    Some(ds.as_ref()),
+                    gs.as_deref(),
+                    ps.as_deref(),
+                ]
+                .into_iter()
+                .flatten(),
+                false,
+            ) == crate::metal::native::policy::DIRECT_ALWAYS;
         let emulation = TessellationEmulation {
             hs,
             ds,
             gs,
             stage_in,
             native_fetch,
+            native_direct,
             output_primitive: tessellator_output_primitive,
             vs_output_size_in_bytes: vertex_output_size_in_bytes,
             gs_max_input_primitives_per_mesh_threadgroup: prims,

@@ -28,6 +28,7 @@ pub(in crate::metal) struct Check {
     pub(super) row: usize,
     pub(super) axis: super::axis::Use,
     pub(super) producer: ShaderProducer,
+    pub(super) compat: bool,
     pub(super) stage: ShaderStage,
     pub(super) access: ResourceAccess,
     // A singleton span alone need not identify the runtime index. Record
@@ -519,6 +520,20 @@ pub(in crate::metal) fn record<'a>(
                     "native shader requires its pipeline root signature to be bound".into(),
                 );
             }
+            let compat = super::policy::is_compat_native_shader(shader);
+            if compat
+                && super::compat_relaxed_placements()
+                && original.index_value.is_some()
+                && !original.guarded_index()
+                && !original.guarded_heap()
+                && matches!(original.binding, Binding::Table { .. })
+                && matches!(original.kind, Kind::Raw | Kind::Texture2d { .. })
+            {
+                // `Profile::Compat` reads dynamically indexed descriptor tables
+                // directly without a `PFIndexedDispatch` directory; do not
+                // enumerate sparse holes across the whole table on submission.
+                return Ok(());
+            }
             let access = args
                 .select(shader.stage, original, list, changes)
                 .map_err(|e| {
@@ -549,6 +564,7 @@ pub(in crate::metal) fn record<'a>(
                         0
                     },
                     producer: shader.producer,
+                    compat,
                     stage: shader.stage,
                     known_index: original.index_value.is_none()
                         || original.root_index.is_some() && access.root_index.is_none(),

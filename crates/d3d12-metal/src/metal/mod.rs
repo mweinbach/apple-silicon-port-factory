@@ -20,6 +20,7 @@ pub mod linear;
 pub mod m41;
 pub mod metalfx;
 mod native;
+pub use native::compat_async_replay;
 pub(crate) use native::{policy as native_policy, shader_has_native_spec, PF_SPEC_ALL_MASK};
 pub mod opengl;
 mod temporal_queue;

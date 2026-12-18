@@ -248,9 +248,12 @@ impl Plan {
                         .publish(args, &self.roots, group, live, keep)
                         .map_err(|e| format!("native descriptor admission: {e}"))?;
                 }
+                let compat_group = super::compat_relaxed_placements()
+                    && !group.is_empty()
+                    && group.iter().all(|c| c.compat);
                 if let Some(args) = projection {
                     let original = aliases.projection.take().ok_or("missing mip selection")?
-                        .publish(args, &mut aliases, keep)
+                        .publish(args, &mut aliases, keep, compat_group)
                         .map_err(|e| match group.iter().find(|c| c.access.mip_guard.is_some()) {
                             Some(check) => check.diagnostic(e),
                             None => format!("native descriptor admission: {e}"),
@@ -260,7 +263,7 @@ impl Plan {
                 }
                 if let Some(args) = inactive {
                     let original = aliases.inactive.take().ok_or("missing inactive SRV selection")?
-                        .publish(args, keep)
+                        .publish(args, keep, compat_group)
                         .map_err(|e| format!("native descriptor admission: {e}"))?;
                     used_projection |= !original;
                 }
@@ -574,11 +577,13 @@ impl Check {
             keep.color_view(self, resource, view);
         }
         let owner = std::sync::Arc::as_ptr(resource) as usize;
-        if let View::Texture { dxgi, mips, half_metadata, .. } = *view {
-            aliases
-                .packed_filter
-                .policy(self)?
-                .check_view(dxgi, filter_slot, mips.1, half_metadata)?;
+        if !self.compat {
+            if let View::Texture { dxgi, mips, half_metadata, .. } = *view {
+                aliases
+                    .packed_filter
+                    .policy(self)?
+                    .check_view(dxgi, filter_slot, mips.1, half_metadata)?;
+            }
         }
         if aliases.line_heap.is_some()
             && exact.is_some()

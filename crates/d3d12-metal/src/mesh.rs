@@ -819,6 +819,18 @@ impl MeshPipeline {
         }
     }
 
+    /// True when ordinary direct `DispatchMesh` calls require native admission
+    /// (zero `Arc` refcount traffic on the hot path).
+    #[inline]
+    pub(crate) fn admits_native(&self) -> bool {
+        if !self.mesh.producer.is_native() {
+            return false;
+        }
+        self.tbuf_spec.as_ref().is_none_or(|s| {
+            s.admission_state.load(Ordering::Relaxed) != crate::metal::native_policy::DIRECT_ALWAYS
+        })
+    }
+
     /// Returns `true` when AS, MS, or PS declares the native `pf_spec_flags`
     /// function constant (and no `air_tbuf` re-specialization tracker is active).
     #[inline(always)]

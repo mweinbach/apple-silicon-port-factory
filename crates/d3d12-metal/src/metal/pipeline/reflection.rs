@@ -1146,12 +1146,209 @@ impl ShaderStageSummary {
             && self.source.register_bindings().is_some()
     }
 
+/// Derives MSC-equivalent `(ResourceUsages, res_desc_heap_unused, UsedResources)`
+/// directly from the compiler-verified `NativeBindings` of a `Profile::Compat`
+/// native shader (never from JSON, and never for `Strict` / `DebugFaults`).
+pub(crate) fn native_compat_resource_usages(sh: &CompiledShader, rs: &RootSignature) -> Option<u32> {
+    Self::native_compat_reflection(sh, rs).map(|(ru, _, _)| ru)
+}
+
+fn native_compat_reflection(
+    sh: &CompiledShader,
+    rs: &RootSignature,
+) -> Option<(u32, bool, Option<Vec<MscUsedResource>>)> {
+    use dxil_metal::native::NativeBindings;
+    if !crate::metal::native::policy::is_compat_native_shader(sh) {
+        return None;
+    }
+    let layout = rs.layout();
+    let find_root_param = |offset: u32, want_table: bool| -> Option<u32> {
+        layout.parameters.iter().enumerate().find_map(|(i, p)| {
+            let ok = if want_table {
+                matches!(
+                    p.kind,
+                    RootParameterLayoutKind::DescriptorTable { sampler: false, .. }
+                )
+            } else {
+                matches!(p.kind, RootParameterLayoutKind::Descriptor { .. })
+            };
+            (ok && p.offset == offset).then_some(i as u32)
+        })
+    };
+    let mut ru = 0u32;
+    let mut heap_unused = true;
+    let mut used = Vec::new();
+    let mut used_ok = true;
+    match &sh.native_bindings {
+        Some(NativeBindings::Dxil(access)) => {
+            use dxil_metal::native_dxil::{Binding, ResourceKind};
+            for a in access {
+                if a.counter {
+                    ru |= 4;
+                    heap_unused = false;
+                    used_ok = false;
+                }
+                match a.kind {
+                    ResourceKind::Sampler => continue,
+                    ResourceKind::AccelerationStructure => ru |= 32,
+                    ResourceKind::ConstantBuffer { .. } => {
+                        if a.read && !matches!(a.binding, Binding::Constants { .. }) {
+                            ru |= 2;
+                        }
+                    }
+                    ResourceKind::Raw
+                    | ResourceKind::Structured { .. }
+                    | ResourceKind::TypedBuffer { .. } => {
+                        if a.read || a.atomic {
+                            ru |= 2;
+                        }
+                        if a.write || a.atomic {
+                            ru |= 4;
+                        }
+                    }
+                    _ => {
+                        if a.read || a.atomic {
+                            ru |= 8;
+                        }
+                        if a.write || a.atomic {
+                            ru |= 16;
+                        }
+                    }
+                }
+                match a.binding {
+                    Binding::Constants { .. } | Binding::StaticSampler { .. } => {}
+                    Binding::Root { offset } => {
+                        if let Some(binding_index) = find_root_param(offset, false) {
+                            let entry = MscUsedResource {
+                                binding_index,
+                                is_in_grs: true,
+                                table_start_index: 0,
+                                table_length: 1,
+                            };
+                            if !used.contains(&entry) {
+                                used.push(entry);
+                            }
+                        } else {
+                            used_ok = false;
+                        }
+                    }
+                    Binding::Table { offset, index } => {
+                        if let Some(binding_index) = find_root_param(offset, true) {
+                            let (table_start_index, table_length) = match a.count {
+                                Some(n) => (index, n),
+                                None => (u32::MAX, u32::MAX),
+                            };
+                            let entry = MscUsedResource {
+                                binding_index,
+                                is_in_grs: true,
+                                table_start_index,
+                                table_length,
+                            };
+                            if !used.contains(&entry) {
+                                used.push(entry);
+                            }
+                        } else {
+                            used_ok = false;
+                        }
+                    }
+                    Binding::Heap { .. } => {
+                        heap_unused = false;
+                        used_ok = false;
+                    }
+                }
+            }
+        }
+        Some(NativeBindings::Dxbc(bindings)) => {
+            use dxil_metal::native_dxbc::{Location, Resource};
+            for b in bindings {
+                match b.resource {
+                    Resource::Sampler => continue,
+                    Resource::ConstantBuffer { .. } => {
+                        if b.read && !matches!(b.location, Location::Constants { .. }) {
+                            ru |= 2;
+                        }
+                    }
+                    Resource::RawBuffer
+                    | Resource::StructuredBuffer { .. }
+                    | Resource::TypedBuffer(_) => {
+                        if b.read {
+                            ru |= 2;
+                        }
+                        if b.write {
+                            ru |= 4;
+                        }
+                    }
+                    Resource::Texture2D(_)
+                    | Resource::Texture2DArray(_)
+                    | Resource::TextureCube(_) => {
+                        if b.read {
+                            ru |= 8;
+                        }
+                        if b.write {
+                            ru |= 16;
+                        }
+                    }
+                }
+                match b.location {
+                    Location::Constants { .. } | Location::StaticSampler { .. } => {}
+                    Location::RootDescriptor { offset } => {
+                        if let Some(binding_index) = find_root_param(offset, false) {
+                            let entry = MscUsedResource {
+                                binding_index,
+                                is_in_grs: true,
+                                table_start_index: 0,
+                                table_length: 1,
+                            };
+                            if !used.contains(&entry) {
+                                used.push(entry);
+                            }
+                        } else {
+                            used_ok = false;
+                        }
+                    }
+                    Location::Table { offset, index } => {
+                        if let Some(binding_index) = find_root_param(offset, true) {
+                            let entry = MscUsedResource {
+                                binding_index,
+                                is_in_grs: true,
+                                table_start_index: index,
+                                table_length: 1,
+                            };
+                            if !used.contains(&entry) {
+                                used.push(entry);
+                            }
+                        } else {
+                            used_ok = false;
+                        }
+                    }
+                    Location::Linear { .. } => {
+                        used_ok = false;
+                    }
+                }
+            }
+        }
+        _ => return None,
+    }
+    Some((ru, heap_unused, used_ok.then_some(used)))
+}
+
     pub(crate) fn new(bytecode: &[u8], sh: &CompiledShader, rs: &RootSignature) -> Self {
         let source = StageDeclarations::parse(bytecode, Some(sh));
         let native = sh.producer.is_native();
-        let ru_opt = msc_resource_usages(sh);
-        let used_resources = if native { None } else { msc_used_resources(&sh.reflection.json) };
-        let res_desc_heap_unused = cached_metallib_res_desc_heap_unused(sh);
+        let (ru_opt, res_desc_heap_unused, used_resources) =
+            if let Some(refl) = Self::native_compat_reflection(sh, rs) {
+                (Some(refl.0), refl.1, refl.2)
+            } else {
+                (
+                    msc_resource_usages(sh),
+                    cached_metallib_res_desc_heap_unused(sh),
+                    if native {
+                        None
+                    } else {
+                        msc_used_resources(&sh.reflection.json)
+                    },
+                )
+            };
         let msc_cbv_opt = msc_stage_may_read_cbv_from_parts(
             res_desc_heap_unused,
             used_resources.as_deref(),
@@ -1262,7 +1459,7 @@ impl ShaderStageSummary {
         enable_used_resources: bool,
         ignore_heap_flag: bool,
     ) -> ComputeAccess {
-        if self.native {
+        if self.native && !self.msc_proven() {
             return acc;
         }
         refine_compute_access_from_parts(

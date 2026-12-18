@@ -211,7 +211,7 @@ pub(crate) fn can_elide_null_fragment(
     rtv_count: usize,
     sample_mask_active: bool,
 ) -> bool {
-    if ps.producer.is_native()
+    if (ps.producer.is_native() && !crate::metal::native::policy::is_compat_native_shader(ps))
         || blend.alpha_to_coverage
         || blend.dual_source
         || !blend.unsupported_logic_ops.is_empty()
@@ -224,10 +224,17 @@ pub(crate) fn can_elide_null_fragment(
             return false;
         }
     }
-    if !matches!(ps.reflection.info, StageInfo::Fragment { discards: false, .. }) {
+    if !matches!(
+        ps.reflection.info,
+        StageInfo::Fragment { discards: false, .. }
+            | StageInfo::LinkedFragment { discards: false, .. }
+            | StageInfo::StandaloneFragment { discards: false, .. }
+    ) {
         return false;
     }
-    let Some(ru) = super::reflection::msc_resource_usages(ps) else {
+    let Some(ru) = super::reflection::msc_resource_usages(ps)
+        .or_else(|| ShaderStageSummary::native_compat_resource_usages(ps, rs))
+    else {
         return false;
     };
     if (ru & (4 | 16)) != 0 {
@@ -318,6 +325,9 @@ pub struct GeometryEmulation {
 pub struct TessellationEmulation {
     /// Native object input table. Reference pipelines synthesize stage-in instead.
     pub native_fetch: Option<Box<dxil_metal::native_dxil::geometry::VertexFetch>>,
+    /// True when every linked stage is an unguarded `Profile::Compat` native
+    /// shader eligible to bypass per-draw descriptor admission.
+    pub native_direct: bool,
     pub hs: Arc<CompiledShader>,
     pub ds: Arc<CompiledShader>,
     pub gs: Option<Arc<CompiledShader>>,
@@ -1721,6 +1731,9 @@ impl GraphicsPipeline {
     #[inline]
     pub(crate) fn admits_native(&self) -> bool {
         if !self.is_native() {
+            return false;
+        }
+        if self.tess_emu.as_ref().is_some_and(|t| t.native_direct) {
             return false;
         }
         self.tbuf_spec.as_ref().is_none_or(|s| {

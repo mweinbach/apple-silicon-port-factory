@@ -66,6 +66,24 @@ fn sanitize_metal_sample_position(x: f32, y: f32) -> MTLSamplePosition {
     MTLSamplePosition { x: clamp(x), y: clamp(y) }
 }
 
+#[inline]
+fn effective_gfx_depth(p: &GraphicsPipeline) -> NativeDepth {
+    if p.admits_native() || !crate::metal::native::compat_relaxed_placements() {
+        p.native_depth
+    } else {
+        NativeDepth::Other
+    }
+}
+
+#[inline]
+fn effective_mesh_depth(p: &crate::mesh::MeshPipeline) -> NativeDepth {
+    if p.admits_native() || !crate::metal::native::compat_relaxed_placements() {
+        p.native_depth
+    } else {
+        NativeDepth::Other
+    }
+}
+
 impl super::GfxState {
     fn native_depth(&self) -> NativeDepth {
         self.depth_binding(None).map_or(NativeDepth::Other, |(state, _, _)| state)
@@ -76,9 +94,9 @@ impl super::GfxState {
         captured: Option<&GraphicsPipeline>,
     ) -> Option<(NativeDepth, u32, u32)> {
         if let Some(p) = captured.or(self.pso.as_deref()) {
-            Some((p.native_depth, p.dsv_format, p.sample_count))
+            Some((effective_gfx_depth(p), p.dsv_format, p.sample_count))
         } else {
-            self.mesh.as_ref().map(|p| (p.native_depth, p.dsv_format, p.sample_count))
+            self.mesh.as_ref().map(|p| (effective_mesh_depth(p), p.dsv_format, p.sample_count))
         }
     }
 
@@ -303,7 +321,7 @@ impl CommandList {
             return;
         }
         if self.gfx.pso.as_ref().is_none_or(|c| {
-            c.rtv_formats != p.rtv_formats || c.native_depth != p.native_depth
+            c.rtv_formats != p.rtv_formats || effective_gfx_depth(c) != effective_gfx_depth(&p)
         }) {
             self.gfx.targets_clean = false;
         }
@@ -323,7 +341,7 @@ impl CommandList {
             return;
         }
         if self.gfx.mesh.as_ref().is_none_or(|c| {
-            c.rtv_formats != p.rtv_formats || c.native_depth != p.native_depth
+            c.rtv_formats != p.rtv_formats || effective_mesh_depth(c) != effective_mesh_depth(&p)
         }) {
             self.gfx.targets_clean = false;
         }
@@ -722,7 +740,7 @@ impl CommandList {
             if let Some(first) = self.icb.icb_segs.first() {
                 let (first_buf, first_len) =
                     Self::mask_rtvs_for_formats(&self.gfx.rtvs, &first.pso.rtv_formats);
-                return first.pso.native_depth == self.gfx.native_depth()
+                return effective_gfx_depth(&first.pso) == self.gfx.native_depth()
                     && Self::same_targets(&first_buf[..first_len], self.gfx.dsv, eff, self.gfx.dsv);
             }
         }
@@ -778,7 +796,7 @@ impl CommandList {
         let dsv = self.gfx.dsv.filter(|v| v.resource != 0);
         // A descriptor-free writer can follow a sampled depth draw. Keep
         // it out of that pass even if the target views are identical.
-        let depth = captured.map_or_else(|| self.gfx.native_depth(), |p| p.native_depth);
+        let depth = captured.map_or_else(|| self.gfx.native_depth(), effective_gfx_depth);
         if let (Encoder::Render(e), true) = (&self.enc, self.gfx.draw_pass) {
             let same_open = self.gfx.open_native_depth == depth && Self::same_targets(
                 &self.gfx.open_rtvs,
@@ -1877,6 +1895,9 @@ impl CommandList {
             ran |= MTLStages::Fragment;
         }
         self.note_stage_ran(ran);
+        let shader_key =
+            p.vs.key as u64 ^ p.ps.as_ref().map_or(0, |s| (s.key as u64).rotate_left(1));
+        self.pt_record_work(p.active_contrib_id(), shader_key, 1, 0, 0);
         let object = MTLSize { width: grid.object_threads as usize, height: 1, depth: 1 };
         let mesh = MTLSize { width: grid.mesh_threads as usize, height: 1, depth: 1 };
         match dispatch {
@@ -1962,7 +1983,14 @@ impl CommandList {
         if obj_tg_count_x == 0 {
             return Ok(());
         }
-        self.record_native_graphics(indexed.is_some(), &[])?;
+        if !emu.native_direct || self.pending_depth() {
+            self.record_native_graphics(indexed.is_some(), &[])?;
+        } else {
+            if self.native_checks.is_some() {
+                self.opaque_depth_work();
+            }
+            self.finish_native_reads();
+        }
         let obj_tg_size = patches_per_obj_tg.saturating_mul(threads_per_patch).max(1);
         let mesh_tg_size = max_input_prims;
 
@@ -2063,6 +2091,9 @@ impl CommandList {
             ran |= MTLStages::Fragment;
         }
         self.note_stage_ran(ran);
+        let shader_key =
+            p.vs.key as u64 ^ p.ps.as_ref().map_or(0, |s| (s.key as u64).rotate_left(1));
+        self.pt_record_work(p.active_contrib_id(), shader_key, 1, 0, 0);
         if emu.native_fetch.is_none() {
             unsafe { e.setObjectThreadgroupMemoryLength_atIndex(15360, 0) };
         }

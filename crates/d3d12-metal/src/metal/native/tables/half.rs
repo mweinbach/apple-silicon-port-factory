@@ -8,7 +8,8 @@ use crate::metal::native::registry;
 use std::collections::BTreeSet;
 
 pub(in crate::metal::native) fn shared_filter(c: &Check) -> bool {
-    c.access.float16_filter
+    !c.compat
+        && c.access.float16_filter
         && matches!(c.access.binding, Binding::Table { .. })
         && !registry::native_sampler_layout()
 }

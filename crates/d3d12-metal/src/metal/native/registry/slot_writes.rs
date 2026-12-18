@@ -7,7 +7,7 @@
 use crate::metal::views::Entry;
 use std::sync::{
     atomic::{AtomicU16, Ordering},
-    Arc, Mutex, MutexGuard,
+    Mutex, MutexGuard,
 };
 
 const STRIDE: usize = size_of::<Entry>();
@@ -17,12 +17,13 @@ const RELEASED_OWNER_ERR: &str = "D3D owner was released before submission";
 const COPY_MISMATCH_ERR: &str = "copied descriptor bytes disagree with the recorded write";
 const LIVE_MISMATCH_ERR: &str = "live descriptor bytes disagree with the recorded write";
 
+#[derive(Clone, Copy)]
 struct Write<T> {
     bytes: Entry,
     fact: Result<T, &'static str>,
 }
 
-type SlotArray<T> = [Option<Arc<Write<T>>>; PAGE_SLOTS];
+type SlotArray<T> = [Option<Write<T>>; PAGE_SLOTS];
 
 struct Page<T> {
     count: AtomicU16,
@@ -71,44 +72,71 @@ fn lock_pair<'a, T>(dst: &'a Page<T>, src: &'a Page<T>) -> LockedPair<'a, T> {
 }
 
 #[inline]
-fn set_slot<T>(
-    count: &AtomicU16,
+fn alloc_slots<T: Copy>() -> Box<SlotArray<T>> {
+    vec![None; PAGE_SLOTS]
+        .into_boxed_slice()
+        .try_into()
+        .ok()
+        .unwrap()
+}
+
+#[inline]
+fn commit_count(count: &AtomicU16, delta: i32) {
+    if delta != 0 {
+        let c = count.load(Ordering::Relaxed);
+        count.store((c as i32 + delta) as u16, Ordering::Release);
+    }
+}
+
+#[inline]
+fn replace_slot<T: Copy>(slot: &mut Option<Write<T>>, val: Option<Write<T>>) -> i32 {
+    let was = slot.is_some() as i32;
+    let now = val.is_some() as i32;
+    *slot = val;
+    now - was
+}
+
+#[inline]
+fn set_slot_delta<T: Copy>(
     guard: &mut Option<Box<SlotArray<T>>>,
     off: usize,
-    val: Option<Arc<Write<T>>>,
-) {
+    val: Option<Write<T>>,
+) -> i32 {
     match val {
         Some(entry) => {
-            let arr = guard.get_or_insert_with(|| Box::new(std::array::from_fn(|_| None)));
-            if arr[off].replace(entry).is_none() {
-                let c = count.load(Ordering::Relaxed);
-                count.store(c + 1, Ordering::Release);
-            }
+            let arr = guard.get_or_insert_with(alloc_slots);
+            replace_slot(&mut arr[off], Some(entry))
         }
         None => {
             if let Some(arr) = guard.as_mut() {
-                if arr[off].take().is_some() {
-                    let c = count.load(Ordering::Relaxed);
-                    count.store(c - 1, Ordering::Release);
-                }
+                replace_slot(&mut arr[off], None)
+            } else {
+                0
             }
         }
     }
 }
 
 #[inline]
-fn copy_entry_bytes<T>(
-    dst_bytes: Entry,
-    src_slot: Option<&Arc<Write<T>>>,
-) -> Option<Arc<Write<T>>> {
+fn set_slot<T: Copy>(
+    count: &AtomicU16,
+    guard: &mut Option<Box<SlotArray<T>>>,
+    off: usize,
+    val: Option<Write<T>>,
+) {
+    commit_count(count, set_slot_delta(guard, off, val));
+}
+
+#[inline]
+fn copy_entry_bytes<T: Copy>(dst_bytes: Entry, src_slot: Option<Write<T>>) -> Option<Write<T>> {
     let w = src_slot?;
     if w.bytes != dst_bytes {
-        Some(Arc::new(Write {
+        Some(Write {
             bytes: dst_bytes,
             fact: Err(COPY_MISMATCH_ERR),
-        }))
+        })
     } else {
-        Some(w.clone())
+        Some(w)
     }
 }
 
@@ -256,13 +284,28 @@ impl<T> Heaps<T> {
                 let s_lo = first_idx.saturating_sub(p_base);
                 let s_hi = (last_excl - p_base).min(PAGE_SLOTS);
                 let mut guard = page.slots.lock().unwrap();
-                for off in s_lo..s_hi {
-                    set_slot(&page.count, &mut guard, off, None);
+                if let Some(arr) = guard.as_mut() {
+                    let mut removed = 0i32;
+                    for slot in &mut arr[s_lo..s_hi] {
+                        if slot.take().is_some() {
+                            removed -= 1;
+                        }
+                    }
+                    commit_count(&page.count, removed);
                 }
             }
         }
     }
 
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
+        self.ranges
+            .iter()
+            .all(|r| r.pages.iter().all(|p| p.count.load(Ordering::Acquire) == 0))
+    }
+}
+
+impl<T: Copy> Heaps<T> {
     // Caller has checked contains() before constructing the fact.
     #[cfg(test)]
     pub(super) fn put(&self, dst: usize, bytes: Entry, fact: Result<T, &'static str>) {
@@ -273,7 +316,7 @@ impl<T> Heaps<T> {
             &page.count,
             &mut guard,
             idx % PAGE_SLOTS,
-            Some(Arc::new(Write { bytes, fact })),
+            Some(Write { bytes, fact }),
         );
     }
 
@@ -298,13 +341,32 @@ impl<T> Heaps<T> {
                 &page.count,
                 &mut guard,
                 idx % PAGE_SLOTS,
-                Some(Arc::new(Write { bytes, fact })),
+                Some(Write { bytes, fact }),
             );
             true
         } else {
             unsafe { (dst as *mut Entry).write_unaligned(bytes) };
             false
         }
+    }
+
+    /// Write `bytes` to `dst` and clear any existing provenance entry when `dst`
+    /// falls in a registered, non-empty page. Skips the page lock when empty.
+    ///
+    /// # Safety
+    /// `dst` must be valid for an exclusive unaligned `Entry` write.
+    #[inline]
+    pub(super) unsafe fn write_and_clear(&self, dst: usize, bytes: Entry) {
+        if let Some((r, idx)) = self.find_range(dst) {
+            let page = &r.pages[idx / PAGE_SLOTS];
+            if page.count.load(Ordering::Acquire) != 0 {
+                let mut guard = page.slots.lock().unwrap();
+                unsafe { (dst as *mut Entry).write_unaligned(bytes) };
+                set_slot(&page.count, &mut guard, idx % PAGE_SLOTS, None);
+                return;
+            }
+        }
+        unsafe { (dst as *mut Entry).write_unaligned(bytes) };
     }
 
     // Move in memmove order. Check the actual source while it is still
@@ -345,9 +407,17 @@ impl<T> Heaps<T> {
                     let soff = (s0 + start) % PAGE_SLOTS;
                     let d_page = &dr.pages[dp];
                     let s_page = &sr.pages[sp];
+                    if d_page.count.load(Ordering::Acquire) == 0
+                        && s_page.count.load(Ordering::Acquire) == 0
+                    {
+                        unsafe {
+                            copy_raw_entries(dst + start * STRIDE, src + start * STRIDE, chunk);
+                        }
+                        continue;
+                    }
                     match lock_pair(d_page, s_page) {
                         LockedPair::Same(mut g) => {
-                            if g.is_none() {
+                            let Some(arr) = g.as_mut().filter(|_| d_page.count.load(Ordering::Relaxed) != 0) else {
                                 unsafe {
                                     copy_raw_entries(
                                         dst + start * STRIDE,
@@ -355,24 +425,25 @@ impl<T> Heaps<T> {
                                         chunk,
                                     )
                                 };
-                            } else {
-                                for step in 0..chunk {
-                                    let k = if forward { step } else { chunk - 1 - step };
-                                    let i = start + k;
-                                    let from = src + i * STRIDE;
-                                    let to = dst + i * STRIDE;
-                                    let bytes = unsafe { (from as *const Entry).read_unaligned() };
-                                    unsafe { (to as *mut Entry).write_unaligned(bytes) };
-                                    let val = copy_entry_bytes(
-                                        bytes,
-                                        g.as_ref().and_then(|a| a[soff + k].as_ref()),
-                                    );
-                                    set_slot(&d_page.count, &mut g, doff + k, val);
-                                }
+                                continue;
+                            };
+                            let mut delta = 0i32;
+                            for step in 0..chunk {
+                                let k = if forward { step } else { chunk - 1 - step };
+                                let i = start + k;
+                                let from = src + i * STRIDE;
+                                let to = dst + i * STRIDE;
+                                let bytes = unsafe { (from as *const Entry).read_unaligned() };
+                                unsafe { (to as *mut Entry).write_unaligned(bytes) };
+                                let val = copy_entry_bytes(bytes, arr[soff + k]);
+                                delta += replace_slot(&mut arr[doff + k], val);
                             }
+                            commit_count(&d_page.count, delta);
                         }
                         LockedPair::Diff(mut gd, gs) => {
-                            if gd.is_none() && gs.is_none() {
+                            let s_non_empty = s_page.count.load(Ordering::Relaxed) != 0;
+                            let d_non_empty = d_page.count.load(Ordering::Relaxed) != 0;
+                            if !s_non_empty && !d_non_empty {
                                 unsafe {
                                     copy_raw_entries(
                                         dst + start * STRIDE,
@@ -380,21 +451,47 @@ impl<T> Heaps<T> {
                                         chunk,
                                     )
                                 };
-                            } else {
-                                for step in 0..chunk {
-                                    let k = if forward { step } else { chunk - 1 - step };
+                                continue;
+                            }
+                            if !s_non_empty {
+                                unsafe {
+                                    copy_raw_entries(
+                                        dst + start * STRIDE,
+                                        src + start * STRIDE,
+                                        chunk,
+                                    )
+                                };
+                                if let Some(d_arr) = gd.as_mut() {
+                                    let mut delta = 0i32;
+                                    for slot in &mut d_arr[doff..doff + chunk] {
+                                        delta += replace_slot(slot, None);
+                                    }
+                                    commit_count(&d_page.count, delta);
+                                }
+                                continue;
+                            }
+                            let s_arr = gs.as_deref().unwrap();
+                            let mut delta = 0i32;
+                            if let Some(d_arr) = gd.as_mut() {
+                                for k in 0..chunk {
                                     let i = start + k;
-                                    let from = src + i * STRIDE;
-                                    let to = dst + i * STRIDE;
-                                    let bytes = unsafe { (from as *const Entry).read_unaligned() };
-                                    unsafe { (to as *mut Entry).write_unaligned(bytes) };
-                                    let val = copy_entry_bytes(
-                                        bytes,
-                                        gs.as_ref().and_then(|a| a[soff + k].as_ref()),
-                                    );
-                                    set_slot(&d_page.count, &mut gd, doff + k, val);
+                                    let bytes = unsafe { ((src + i * STRIDE) as *const Entry).read_unaligned() };
+                                    unsafe { ((dst + i * STRIDE) as *mut Entry).write_unaligned(bytes) };
+                                    let val = copy_entry_bytes(bytes, s_arr[soff + k]);
+                                    delta += replace_slot(&mut d_arr[doff + k], val);
+                                }
+                            } else {
+                                for k in 0..chunk {
+                                    let i = start + k;
+                                    let bytes = unsafe { ((src + i * STRIDE) as *const Entry).read_unaligned() };
+                                    unsafe { ((dst + i * STRIDE) as *mut Entry).write_unaligned(bytes) };
+                                    let val = copy_entry_bytes(bytes, s_arr[soff + k]);
+                                    if val.is_some() {
+                                        delta += set_slot_delta(&mut gd, doff + k, val);
+                                    }
                                 }
                             }
+                            commit_count(&d_page.count, delta);
                         }
                     }
                 }
@@ -409,6 +506,8 @@ impl<T> Heaps<T> {
                     let doff = (d0 + start) % PAGE_SLOTS;
                     let d_page = &dr.pages[dp];
                     let mut gd = d_page.slots.lock().unwrap();
+                    let d_arr = gd.get_or_insert_with(alloc_slots);
+                    let mut delta = 0i32;
                     for step in 0..chunk {
                         let k = if forward { step } else { chunk - 1 - step };
                         let i = start + k;
@@ -416,16 +515,15 @@ impl<T> Heaps<T> {
                         let to = dst + i * STRIDE;
                         let bytes = unsafe { (from as *const Entry).read_unaligned() };
                         unsafe { (to as *mut Entry).write_unaligned(bytes) };
-                        set_slot(
-                            &d_page.count,
-                            &mut gd,
-                            doff + k,
-                            Some(Arc::new(Write {
+                        delta += replace_slot(
+                            &mut d_arr[doff + k],
+                            Some(Write {
                                 bytes,
                                 fact: Err(RELEASED_SRC_ERR),
-                            })),
+                            }),
                         );
                     }
+                    commit_count(&d_page.count, delta);
                 }
             }
             None if !self.overlaps_any(src, src_end) => {
@@ -440,9 +538,13 @@ impl<T> Heaps<T> {
                     unsafe {
                         copy_raw_entries(dst + start * STRIDE, src + start * STRIDE, chunk);
                     }
-                    if gd.is_some() {
-                        for k in 0..chunk {
-                            set_slot(&d_page.count, &mut gd, doff + k, None);
+                    if d_page.count.load(Ordering::Relaxed) != 0 {
+                        if let Some(d_arr) = gd.as_mut() {
+                            let mut delta = 0i32;
+                            for slot in &mut d_arr[doff..doff + chunk] {
+                                delta += replace_slot(slot, None);
+                            }
+                            commit_count(&d_page.count, delta);
                         }
                     }
                 }
@@ -471,14 +573,14 @@ impl<T> Heaps<T> {
                             let bytes = unsafe { (from as *const Entry).read_unaligned() };
                             unsafe { (to as *mut Entry).write_unaligned(bytes) };
                             let val =
-                                copy_entry_bytes(bytes, g.as_ref().and_then(|a| a[soff].as_ref()));
+                                copy_entry_bytes(bytes, g.as_ref().and_then(|a| a[soff]));
                             set_slot(&d_page.count, &mut g, doff, val);
                         }
                         LockedPair::Diff(mut gd, gs) => {
                             let bytes = unsafe { (from as *const Entry).read_unaligned() };
                             unsafe { (to as *mut Entry).write_unaligned(bytes) };
                             let val =
-                                copy_entry_bytes(bytes, gs.as_ref().and_then(|a| a[soff].as_ref()));
+                                copy_entry_bytes(bytes, gs.as_ref().and_then(|a| a[soff]));
                             set_slot(&d_page.count, &mut gd, doff, val);
                         }
                     }
@@ -491,10 +593,10 @@ impl<T> Heaps<T> {
                         &d_page.count,
                         &mut gd,
                         doff,
-                        Some(Arc::new(Write {
+                        Some(Write {
                             bytes,
                             fact: Err(RELEASED_SRC_ERR),
-                        })),
+                        }),
                     );
                 }
                 None => {
@@ -505,20 +607,6 @@ impl<T> Heaps<T> {
                 }
             }
         }
-    }
-
-    #[cfg(test)]
-    fn slot_arc(&self, addr: usize) -> Option<Arc<Write<T>>> {
-        let (r, idx) = self.find_range(addr)?;
-        let guard = r.pages[idx / PAGE_SLOTS].slots.lock().unwrap();
-        guard.as_ref().and_then(|a| a[idx % PAGE_SLOTS].clone())
-    }
-
-    #[cfg(test)]
-    fn is_empty(&self) -> bool {
-        self.ranges
-            .iter()
-            .all(|r| r.pages.iter().all(|p| p.count.load(Ordering::Acquire) == 0))
     }
 }
 
@@ -625,22 +713,14 @@ mod tests {
         for i in [0, 1, 3, 4] {
             h.put(base + i * STRIDE, memory[i], Ok(i));
         }
-        let original: [Option<Arc<Write<usize>>>; 5] =
-            std::array::from_fn(|i| h.slot_arc(base + i * STRIDE));
         unsafe { h.copy(base + STRIDE, base, 4) };
         for i in [0, 1, 3] {
-            assert!(Arc::ptr_eq(
-                h.slot_arc(base + (i + 1) * STRIDE).as_ref().unwrap(),
-                original[i].as_ref().unwrap(),
-            ));
+            assert_eq!(h.get(base + (i + 1) * STRIDE, memory[i + 1]), Ok(Some(i)));
         }
-        assert!(h.slot_arc(base + 3 * STRIDE).is_none());
+        assert_eq!(h.get(base + 3 * STRIDE, memory[3]), Ok(None));
         unsafe { h.copy(base, base + STRIDE, 4) };
-        assert!(h.slot_arc(base + 2 * STRIDE).is_none());
-        assert!(Arc::ptr_eq(
-            h.slot_arc(base).as_ref().unwrap(),
-            original[0].as_ref().unwrap(),
-        ));
+        assert_eq!(h.get(base + 2 * STRIDE, memory[2]), Ok(None));
+        assert_eq!(h.get(base, memory[0]), Ok(Some(0)));
         h.forget(base);
         assert!(!h.contains(base));
         h.register(base, memory.len());

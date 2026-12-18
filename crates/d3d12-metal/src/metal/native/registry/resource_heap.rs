@@ -19,7 +19,11 @@ use crate::metal::{
     views::{self, Encoded, Entry},
 };
 use dxil_metal::native_dxil::{ResourceAccess, ResourceKind};
-use std::{ops::Range, sync::Arc};
+use std::{
+    collections::HashMap,
+    ops::Range,
+    sync::{Arc, Mutex, OnceLock, RwLockReadGuard},
+};
 
 mod texture;
 use texture::Null;
@@ -45,14 +49,48 @@ enum Origin {
     Address(Generation),
 }
 
+struct UavDescPool {
+    entries: Vec<[u8; 40]>,
+    index: HashMap<[u8; 40], u32>,
+}
+
+fn uav_pool() -> &'static Mutex<UavDescPool> {
+    static POOL: OnceLock<Mutex<UavDescPool>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        Mutex::new(UavDescPool {
+            entries: Vec::new(),
+            index: HashMap::new(),
+        })
+    })
+}
+
+fn intern_uav_desc(desc: Option<&[u8; 40]>) -> u32 {
+    let Some(d) = desc else {
+        return 0;
+    };
+    let mut pool = uav_pool().lock().unwrap();
+    if let Some(&id) = pool.index.get(d) {
+        return id;
+    }
+    let id = (pool.entries.len() + 1) as u32;
+    pool.entries.push(*d);
+    pool.index.insert(*d, id);
+    id
+}
+
+fn resolve_uav_desc(id: u32) -> Option<[u8; 40]> {
+    let idx = id.checked_sub(1)? as usize;
+    uav_pool().lock().unwrap().entries.get(idx).copied()
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Write {
     class: Class,
+    // Interned index into `uav_pool()` (`0` = `None`). Keeps `Write` compact
+    // (24 B instead of 64 B) since 99%+ of descriptors are non-UAVs while
+    // preserving the original 40-byte range for `ClearUnorderedAccessView`.
+    uav: u32,
     origin: Origin,
-    // ClearUnorderedAccessView needs the original range, including on a
-    // copied CPU handle. Copies share this immutable record, never a heap,
-    // allocation, registration or Metal view.
-    uav: Option<[u8; 40]>,
 }
 
 pub(super) type Heaps = super::slot_writes::Heaps<Write>;
@@ -188,9 +226,12 @@ impl Registry {
         let Some(Write {
             class: Class::Uav,
             origin: Origin::Null(_),
-            uav: Some(d),
+            uav,
         }) = self.resource_heaps.get(addr, Slot::NULL.to_bytes())?
         else {
+            return Err("missing explicit array UAV null write".into());
+        };
+        let Some(d) = resolve_uav_desc(uav) else {
             return Err("missing explicit array UAV null write".into());
         };
         let w =
@@ -261,10 +302,11 @@ impl Registry {
             // An ordinary reader has no conditional GPU check. A hole
             // cannot become a null just because this reader uses full
             // admission. A raw heap can prove only non-null live views.
-            if covered && self.resource_heaps.contains(addr) {
+            let compat_cbv = super::compat_relaxed_placements() && access.class == Class::Cbv;
+            if covered && !compat_cbv && self.resource_heaps.contains(addr) {
                 return Err("missing write in checked SRV range");
             }
-            if covered && slot == Slot::NULL {
+            if covered && !compat_cbv && slot == Slot::NULL {
                 return Err("unproven null in checked SRV range");
             }
             return Ok(None);
@@ -568,7 +610,7 @@ impl Registry {
         }
         Some(ClearSlot {
             owner: &p.owner,
-            desc: w.uav,
+            desc: resolve_uav_desc(w.uav),
             whole_image: matches!(
                 &p.fact,
                 Fact::View(Ok(View::Texture {
@@ -684,6 +726,11 @@ unsafe fn store(
     desc: Option<&[u8; 40]>,
 ) -> bool {
     let bytes = encoded.map_or([0; STRIDE], |e| e.bytes);
+    let uav_id = if class == Class::Uav && encoded.is_some() {
+        intern_uav_desc(desc)
+    } else {
+        0
+    };
     let tracked = if let Some(live) = LIVE.get() {
         let live = live.read().unwrap();
         unsafe {
@@ -705,12 +752,8 @@ unsafe fn store(
                 };
                 origin.map(|origin| Write {
                     class,
+                    uav: uav_id,
                     origin,
-                    uav: if class == Class::Uav {
-                        desc.copied()
-                    } else {
-                        None
-                    },
                 })
             })
         }
@@ -744,7 +787,16 @@ pub(in crate::metal) unsafe fn write_recreated(
 /// The destination must be a live, exclusively writable resource slot.
 pub unsafe fn write_cbv(dst: usize, desc: Option<(u64, u32)>) {
     let bytes = desc.map_or([0; STRIDE], |(va, size)| views::cbv_entry(va, size));
-    unsafe { store(dst, Class::Cbv, Some(Encoded::plain(bytes)), true, None) };
+    if super::compat_relaxed_placements() {
+        if let Some(live) = LIVE.get() {
+            unsafe { live.read().unwrap().resource_heaps.write_and_clear(dst, bytes) };
+        } else {
+            unsafe { (dst as *mut Entry).write_unaligned(bytes) };
+        }
+        descriptor::publish_desc_heap_range(dst, STRIDE);
+    } else {
+        unsafe { store(dst, Class::Cbv, Some(Encoded::plain(bytes)), true, None) };
+    }
     #[cfg(target_os = "macos")]
     crate::metal::dispatch_snapshot::slots::cbv(dst, &bytes);
 }
@@ -817,6 +869,37 @@ pub unsafe fn failed_view(dst: usize, uav: bool) {
     let _ = unsafe { write_view(dst, None, uav, None, Err("foreign resource".into())) };
 }
 
+/// Holds the native registry read lock once across a scatter/gather
+/// `CopyDescriptors` batch instead of re-acquiring it per range.
+pub struct CopyBatch<'a>(Option<RwLockReadGuard<'a, Registry>>);
+
+#[inline]
+pub fn begin_copy() -> CopyBatch<'static> {
+    CopyBatch(LIVE.get().map(|live| live.read().unwrap()))
+}
+
+impl CopyBatch<'_> {
+    /// # Safety
+    /// Same contract as [`copy`].
+    #[inline(always)]
+    pub unsafe fn copy(&self, dst: usize, src: usize, count: usize) {
+        if count == 0 || dst == src {
+            return;
+        }
+        if let Some(live) = &self.0 {
+            unsafe { live.resource_heaps.copy(dst, src, count) };
+        } else if count == 1 {
+            let words = unsafe { (src as *const [u64; 3]).read_unaligned() };
+            unsafe { (dst as *mut [u64; 3]).write_unaligned(words) };
+        } else {
+            unsafe { std::ptr::copy(src as *const Entry, dst as *mut Entry, count) };
+        }
+        #[cfg(target_os = "macos")]
+        crate::metal::dispatch_snapshot::slots::copy(dst, src, count);
+        descriptor::publish_desc_heap_range(dst, count * STRIDE);
+    }
+}
+
 /// Copy resource descriptors, including their original success or failure.
 ///
 /// # Safety
@@ -827,18 +910,7 @@ pub unsafe fn copy(dst: usize, src: usize, count: usize) {
     if count == 0 || dst == src {
         return;
     }
-    if let Some(live) = LIVE.get() {
-        unsafe { live.read().unwrap().resource_heaps.copy(dst, src, count) };
-    } else if count == 1 {
-        // Keep all loads before stores, including for write-combined heaps.
-        let words = unsafe { (src as *const [u64; 3]).read_unaligned() };
-        unsafe { (dst as *mut [u64; 3]).write_unaligned(words) };
-    } else {
-        unsafe { std::ptr::copy(src as *const Entry, dst as *mut Entry, count) };
-    }
-    #[cfg(target_os = "macos")]
-    crate::metal::dispatch_snapshot::slots::copy(dst, src, count);
-    descriptor::publish_desc_heap_range(dst, count * STRIDE);
+    unsafe { begin_copy().copy(dst, src, count) };
 }
 
 #[cfg(feature = "experimental-indexed-suffixes")]

@@ -13,10 +13,7 @@ use crate::metal::pipeline::{
     resolve_pso_hk_profile, ComputeBind, ComputePipeline, HandleKindProfile, READS_TEX,
 };
 use crate::metal::resource;
-use objc2_metal::{
-    MTL4ArgumentTable, MTL4CommandEncoder, MTL4ComputeCommandEncoder, MTL4VisibilityOptions,
-    MTLSize, MTLStages,
-};
+use objc2_metal::{MTL4ArgumentTable, MTL4ComputeCommandEncoder, MTLSize, MTLStages};
 use std::sync::Arc;
 
 /// The heaps selected by SetDescriptorHeaps. Capture identity on the
@@ -238,33 +235,6 @@ impl CommandList {
             // admission Plan on pure-compat direct command lists.
             self.opaque_depth_work();
         }
-        if !admit_native
-            && native
-            && crate::metal::native::compat_relaxed_placements()
-            && !self.bar.needs_barrier
-            && !self.is_copy_queue_light()
-        {
-            // Prevent concurrent overlap between consecutive dispatches inside
-            // an already-open untracked Metal 4 compute encoder without
-            // splitting the encoder or forcing a full queue-stage sync against
-            // earlier render passes (`needs_barrier`).
-            let emitted = if let super::Encoder::Compute(ref e) = self.enc {
-                e.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(
-                    super::state::COMPUTE_STAGES,
-                    super::state::COMPUTE_STAGES,
-                    MTL4VisibilityOptions::Device,
-                );
-                stats::inc(&stats::c::enc_barrier);
-                true
-            } else {
-                false
-            };
-            if emitted {
-                self.ib.ib_obl.clear();
-                self.ib.ib_obl_all = false;
-                self.ib_reset_tight();
-            }
-        }
         self.flush_icb_prepass_if_pending();
         let indirect = if admit_native {
             self.prepare_handoff(&pso, [x, y, z]).inspect_err(|e| {
@@ -275,7 +245,13 @@ impl CommandList {
         };
         self.pt_split();
         let root = self.flush_root(true)?;
-        let e = if !admit_native && self.ib_tight_active() {
+        let compat_tight = admit_native
+            && crate::metal::native::compat_relaxed_placements()
+            && crate::metal::native::policy::is_compat_compute_shader(&pso.shader)
+            && pso.axis.is_none()
+            && indirect.is_none()
+            && !self.pending_depth();
+        let e = if (!admit_native || compat_tight) && self.ib_tight_active() {
             let mut scratch_uav = std::mem::take(&mut self.ib.ib_scratch_uav);
             let mut scratch_read = std::mem::take(&mut self.ib.ib_scratch_read);
             let mut scratch_op = std::mem::take(&mut self.ib.ib_scratch_op);
@@ -998,16 +974,22 @@ impl CommandList {
             self.bind_table(address);
         } else {
             let mut spec_flags = if indirect.is_none() && native && pso.has_native_spec() {
-                let mut f = crate::metal::native::live_flags(
-                    &pso.rs,
-                    &self.compute_root,
-                    self.heaps,
-                    &pso.shader,
-                );
-                if !admit_native {
-                    f |= pso.direct_wrapper_flags();
+                if crate::metal::native::policy::is_compat_compute_shader(&pso.shader) {
+                    // Static `PF_SPEC_COMPAT_BAKED` bits are baked into the MSL at
+                    // Tier-1 compile time; skip the per-dispatch `LIVE` lock read.
+                    if admit_native { 0 } else { pso.direct_wrapper_flags() }
+                } else {
+                    let mut f = crate::metal::native::live_flags(
+                        &pso.rs,
+                        &self.compute_root,
+                        self.heaps,
+                        &pso.shader,
+                    );
+                    if !admit_native {
+                        f |= pso.direct_wrapper_flags();
+                    }
+                    f
                 }
-                f
             } else {
                 0
             };

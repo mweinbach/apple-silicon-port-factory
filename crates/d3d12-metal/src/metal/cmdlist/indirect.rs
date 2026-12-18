@@ -2581,6 +2581,9 @@ impl CommandList {
         }
         self.note_stage_ran(ran);
         stats::add(&stats::c::ei_draws, max_count as u64);
+        let shader_key =
+            p.vs.key as u64 ^ p.ps.as_ref().map_or(0, |s| (s.key as u64).rotate_left(1));
+        self.pt_record_work(p.active_contrib_id(), shader_key, max_count, 0, 0);
         if emu.native_fetch.is_none() {
             unsafe { e.setObjectThreadgroupMemoryLength_atIndex(15360, 0) };
         }

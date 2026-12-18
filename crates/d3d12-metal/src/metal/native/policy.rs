@@ -77,8 +77,10 @@ pub enum AdmissionMode {
     Auto,
     /// Always run full native admission for every native shader.
     Strict,
-    /// Always run full native admission for compute shaders while bypassing
-    /// unguarded `Profile::Compat` graphics and mesh pipelines.
+    /// Keep native admission on compute shaders that may require cross-dimension
+    /// view projection, wrapper/index guards, or non-compat/DXBC admission,
+    /// while bypassing unguarded `Profile::Compat` compute, graphics, and mesh
+    /// pipelines.
     Compute,
     /// Bypass native admission for every native shader that has no hard guard
     /// requirements or unspecialized `PFMips`/`PFInactive` wrappers.
@@ -230,12 +232,14 @@ fn probe_view_min_lod_selector() -> bool {
     })
 }
 
-/// True when `shader` is a `NativeDxil` shader built with `Profile::Compat`
-/// (not `Profile::Strict`, `Profile::DebugFaults`, or `NativeDxbc`).
+/// True when `shader` is a `NativeDxil` or `NativeDxbc` shader built with
+/// `Profile::Compat` (not `Profile::Strict` or `Profile::DebugFaults`).
 #[inline]
 pub(crate) fn is_compat_native_shader(shader: &CompiledShader) -> bool {
-    shader.producer == ShaderProducer::NativeDxil
-        && nd::is_compat_reflection_json(&shader.reflection.json)
+    matches!(
+        shader.producer,
+        ShaderProducer::NativeDxil | ShaderProducer::NativeDxbc
+    ) && nd::is_compat_reflection_json(&shader.reflection.json)
 }
 
 /// True when `shader` is a `NativeDxil` compute shader built with `Profile::Compat`
@@ -333,26 +337,37 @@ pub(crate) fn initial_compute_admission(
     has_axis_guard: bool,
     can_specialize_flags: bool,
 ) -> u8 {
-    if !shader.producer.is_native()
-        || matches!(mode, AdmissionMode::Strict | AdmissionMode::Compute)
+    if !shader.producer.is_native() || mode == AdmissionMode::Strict {
+        return ADMIT_ALWAYS;
+    }
+    if matches!(mode, AdmissionMode::Auto | AdmissionMode::Compute)
+        && !is_compat_compute_shader(shader)
     {
         return ADMIT_ALWAYS;
     }
-    if mode == AdmissionMode::Auto && !is_compat_compute_shader(shader) {
-        return ADMIT_ALWAYS;
-    }
-    let Some(NativeBindings::Dxil(access)) = &shader.native_bindings else {
-        return ADMIT_ALWAYS;
+    let access = match &shader.native_bindings {
+        Some(NativeBindings::Dxil(access)) => access,
+        Some(NativeBindings::Dxbc(_)) if !has_axis_guard && mode != AdmissionMode::Compute => {
+            return DIRECT_ALWAYS;
+        }
+        _ => return ADMIT_ALWAYS,
     };
     if has_hard_guards(access, has_axis_guard) {
         return ADMIT_ALWAYS;
     }
     let (has_mip, has_inactive) = wrapper_guards(access);
+    let proj = has_projection_candidate(access);
+    if mode == AdmissionMode::Compute {
+        return if has_mip || has_inactive || proj || access.iter().any(|a| a.guarded_index()) {
+            ADMIT_ALWAYS
+        } else {
+            DIRECT_ALWAYS
+        };
+    }
     // Under `Auto`, probe projection-candidate compute pipelines once while no
     // compute table projection has been observed; once any compute group uses a
     // projection, pin projection candidates to `ADMIT_ALWAYS` so later
     // dispatches that bind mismatched views still receive projection.
-    let proj = has_projection_candidate(access);
     let pin_proj = mode == AdmissionMode::Auto && proj && saw_compute_projection();
     if has_mip || has_inactive {
         if !can_specialize_flags || pin_proj {
@@ -401,23 +416,38 @@ pub(crate) fn initial_graphics_admission<'a>(
         {
             return ADMIT_ALWAYS;
         }
-        let Some(NativeBindings::Dxil(access)) = &stage.native_bindings else {
-            return ADMIT_ALWAYS;
-        };
-        if has_hard_guards(access, false) {
-            return ADMIT_ALWAYS;
+        match &stage.native_bindings {
+            Some(NativeBindings::Dxil(access)) => {
+                if has_hard_guards(access, false) {
+                    return ADMIT_ALWAYS;
+                }
+                let (has_mip, has_inactive) = wrapper_guards(access);
+                if has_mip || has_inactive {
+                    return ADMIT_ALWAYS;
+                }
+                needs_probe |= has_projection_candidate(access)
+                    || access.iter().any(|a| {
+                        a.guarded_index()
+                            || a.indexed_draw.is_some()
+                            || (a.index_value.is_none()
+                                && matches!(a.binding, nd::Binding::Table { .. })
+                                && a.kind.texture_component().is_some())
+                    });
+            }
+            Some(NativeBindings::Dxbc(bindings)) => {
+                use dxil_metal::native_dxbc::{Location, Resource};
+                needs_probe |= bindings.iter().any(|b| {
+                    matches!(b.location, Location::Table { .. })
+                        && matches!(
+                            b.resource,
+                            Resource::Texture2D(_)
+                                | Resource::Texture2DArray(_)
+                                | Resource::TextureCube(_)
+                        )
+                });
+            }
+            _ => return ADMIT_ALWAYS,
         }
-        let (has_mip, has_inactive) = wrapper_guards(access);
-        if has_mip || has_inactive {
-            return ADMIT_ALWAYS;
-        }
-        needs_probe |= has_projection_candidate(access)
-            || access.iter().any(|a| {
-                a.guarded_index()
-                    || a.indexed_draw.is_some()
-                    || (matches!(a.binding, nd::Binding::Table { .. })
-                        && a.kind.texture_component().is_some())
-            });
     }
     if !any_native {
         return ADMIT_ALWAYS;
@@ -634,9 +664,12 @@ mod tests {
         assert_eq!(initial_compute_admission(AdmissionMode::Auto, &dbg, false, true), ADMIT_ALWAYS);
         // Compat with no guards/projections goes straight to DirectAlways under Auto.
         assert_eq!(initial_compute_admission(AdmissionMode::Auto, &compat, false, true), DIRECT_ALWAYS);
-        // Explicit Strict and Compute keep compute admitted.
+        // Explicit Strict keeps compute admitted; Compute bypasses unguarded
+        // projection-free compat DXIL compute while keeping guarded/projection
+        // candidates (checked below) and non-compat compute pinned.
         assert_eq!(initial_compute_admission(AdmissionMode::Strict, &compat, false, true), ADMIT_ALWAYS);
-        assert_eq!(initial_compute_admission(AdmissionMode::Compute, &compat, false, true), ADMIT_ALWAYS);
+        assert_eq!(initial_compute_admission(AdmissionMode::Compute, &compat, false, true), DIRECT_ALWAYS);
+        assert_eq!(initial_compute_admission(AdmissionMode::Compute, &strict, false, true), ADMIT_ALWAYS);
         // Axis guard or Off still preserves hard-guard admission.
         assert_eq!(initial_compute_admission(AdmissionMode::Off, &compat, true, true), ADMIT_ALWAYS);
         assert_eq!(initial_compute_admission(AdmissionMode::Off, &strict, false, true), DIRECT_ALWAYS);
@@ -764,6 +797,36 @@ mod tests {
         assert_eq!(
             initial_compute_admission(AdmissionMode::Off, &mip_shader, false, true),
             DIRECT_ALWAYS
+        );
+        // Compute pins projection candidates, wrapper guards, and guarded_index
+        // tables even before any projection is observed, while bypassing pure
+        // non-projectable compat shaders.
+        assert_eq!(
+            initial_compute_admission(AdmissionMode::Compute, &mip_shader, false, true),
+            ADMIT_ALWAYS
+        );
+        assert_eq!(
+            initial_compute_admission(AdmissionMode::Compute, &mip_3d_shader, false, true),
+            ADMIT_ALWAYS
+        );
+        let proj_only = make_shader(ShaderProducer::NativeDxil, "{\"compat\":true}", vec![tex_table(None, None)]);
+        assert_eq!(
+            initial_compute_admission(AdmissionMode::Compute, &proj_only, false, true),
+            ADMIT_ALWAYS
+        );
+        let mut tex_3d = tex_table(None, None);
+        tex_3d.kind = ResourceKind::Texture3d { component: 9 };
+        let tex_3d_shader = make_shader(ShaderProducer::NativeDxil, "{\"compat\":true}", vec![tex_3d.clone()]);
+        assert_eq!(
+            initial_compute_admission(AdmissionMode::Compute, &tex_3d_shader, false, true),
+            DIRECT_ALWAYS
+        );
+        let mut guarded_3d = tex_3d;
+        guarded_3d.guarded_texture = true;
+        let guarded_3d_shader = make_shader(ShaderProducer::NativeDxil, "{\"compat\":true}", vec![guarded_3d]);
+        assert_eq!(
+            initial_compute_admission(AdmissionMode::Compute, &guarded_3d_shader, false, true),
+            ADMIT_ALWAYS
         );
         assert_eq!(
             direct_wrapper_spec_flags(&mip_shader),
