@@ -1,7 +1,9 @@
 //! Guest XMM register cache (`AW2_JIT_XMMREG` / `PORT_JIT_XMM_PIN`) and main-path
 //! 64-bit / 128-bit constant literal pools (`AW2_JIT_RETLIT`).
 
-use super::aot::{AotReloc, RELOC_HOST_FN, RELOC_QPC_STATE, RELOC_SLOT_VAL, RELOC_XINPUT_STATE};
+use super::aot::{
+    AotReloc, RELOC_GOT_FLAG, RELOC_HOST_FN, RELOC_QPC_STATE, RELOC_SLOT_VAL, RELOC_XINPUT_STATE,
+};
 use super::emit::Asm;
 use super::lazy::PF_NONE;
 use super::translate::{Chk, FlagState, Grp, Src, Tr};
@@ -1642,13 +1644,36 @@ impl Tr<'_> {
         }
     }
 
+    #[inline]
+    fn emit_got_lit(&mut self, reg: u32, kind: u8, bail: bool, va: u64, src: u64) {
+        let r = reg & 31;
+        debug_assert_ne!(r, 31, "static GOT load target cannot be xzr/sp");
+        let at = self.a.pos;
+        self.a.emit(0x9000_0000 | r); // adrp x<r>, #0
+        self.a.emit(0xF940_0000 | (r << 5) | r); // ldr x<r>, [x<r>, #0]
+        if !self.a.overflow {
+            self.relocs.push(AotReloc {
+                word: at as u32,
+                kind: kind | RELOC_GOT_FLAG,
+                bail,
+                va,
+                src,
+            });
+        }
+    }
+
     /// `reg = h`, host function pointer resolved for guest VA `va` (`bail`: see
-    /// `inline_host_fn`). JIT: [`Self::mov_lit`]. AOT: always a private pool slot,
-    /// recorded as a relocation (the pointer differs between builds; the VA doesn't).
+    /// `inline_host_fn`). JIT: [`Self::mov_lit`]. AOT: always a private pool slot
+    /// (or `adrp; ldr` GOT pair when `static_got` is set), recorded as a relocation
+    /// (the pointer differs between builds; the VA doesn't).
     /// `src` != 0: `va` was read from guest import slot `src`.
     pub(super) fn mov_host_lit(&mut self, reg: u32, h: usize, va: u64, bail: bool, src: u64) {
         if !self.aot {
             self.mov_lit(reg, h as u64);
+            return;
+        }
+        if self.static_got {
+            self.emit_got_lit(reg, RELOC_HOST_FN, bail, va, src);
             return;
         }
         let at = self.a.ldr_lit(reg);
@@ -1656,11 +1681,16 @@ impl Tr<'_> {
     }
 
     /// `reg = v`, the value of guest import slot `src` at translation time
-    /// (`const_slot_plain`). JIT: [`Self::mov_lit`]. AOT: a private pool slot recorded as a
+    /// (`const_slot_plain`). JIT: [`Self::mov_lit`]. AOT: a private pool slot
+    /// (or `adrp; ldr` GOT pair when `static_got` is set) recorded as a
     /// relocation: the slot may hold a different (equivalent) value in the loading process.
-    pub(super) fn mov_slot_val(&mut self, reg: u32, v: u64, src: u64) {
+    pub(super) fn mov_slot_val(&mut self, reg: u32, v: u64, src: u64, bail: bool) {
         if !self.aot {
             self.mov_lit(reg, v);
+            return;
+        }
+        if self.static_got {
+            self.emit_got_lit(reg, RELOC_SLOT_VAL, bail, v, src);
             return;
         }
         let at = self.a.ldr_lit(reg);
@@ -1674,6 +1704,10 @@ impl Tr<'_> {
             self.mov_lit(reg, p);
             return;
         }
+        if self.static_got {
+            self.emit_got_lit(reg, RELOC_QPC_STATE, false, 0, 0);
+            return;
+        }
         let at = self.a.ldr_lit(reg);
         self.rlits.push((at, p, AotReloc { word: 0, kind: RELOC_QPC_STATE, bail: false, va: 0, src: 0 }));
     }
@@ -1683,6 +1717,10 @@ impl Tr<'_> {
         let p = win32_rt::misc::xinput1_4::xinput_fast_table_ptr() as u64;
         if !self.aot {
             self.mov_lit(reg, p);
+            return;
+        }
+        if self.static_got {
+            self.emit_got_lit(reg, RELOC_XINPUT_STATE, false, 0, 0);
             return;
         }
         let at = self.a.ldr_lit(reg);

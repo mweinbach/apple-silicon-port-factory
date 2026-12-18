@@ -2510,6 +2510,7 @@ pub(super) fn new_tr<'a>(
         edge: p.edge,
         pf: PF_NONE,
         aot,
+        static_got: aot && super::stubs::static_got_enabled(),
         rlits,
         relocs,
         pc_map: None,

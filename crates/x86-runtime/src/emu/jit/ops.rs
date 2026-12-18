@@ -1855,7 +1855,7 @@ impl Tr<'_> {
                     } else if let Some((slot, v, h, bail, needs_xmm)) = iat_slot_plain(t) {
                         self.mov_lit(XA, slot);
                         self.a.ldr(64, T0, XA, 0);
-                        self.mov_slot_val(XS, v, slot);
+                        self.mov_slot_val(XS, v, slot, bail);
                         self.a.addsub_rr(true, true, true, ZR, T0, XS, 0); // cmp x0, x17
                         let slow = self.a.bcond(NE);
                         self.plain_call(h, v, lbk, false, bail.then_some((v, fall)), slot, needs_xmm);
@@ -1934,7 +1934,7 @@ impl Tr<'_> {
                 if let Some((slot, v, h, bail, needs_xmm)) = const_slot_plain(&op) {
                     self.mov_lit(XA, slot);
                     self.a.ldr(64, T0, XA, 0);
-                    self.mov_slot_val(XS, v, slot);
+                    self.mov_slot_val(XS, v, slot, bail);
                     self.a.addsub_rr(true, true, true, ZR, T0, XS, 0); // cmp x0, x17
                     generic = Some(self.a.bcond(NE));
                     self.plain_call(h, v, lbk, !is_call, bail.then_some((v, fall)), slot, needs_xmm);

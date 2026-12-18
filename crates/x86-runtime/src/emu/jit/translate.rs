@@ -515,6 +515,8 @@ pub(super) struct Tr<'a> {
     /// AOT emission mode (`new_tr`): host function pointers always come from the literal
     /// pool (one private slot each) and are recorded in `relocs`.
     pub(super) aot: bool,
+    /// Emit `adrp; ldr` GOT relocations (`RELOC_GOT_FLAG`) for static signed Mach-O `.aot.o`.
+    pub(super) static_got: bool,
     /// AOT mode: relocated `ldr` literal sites `(site, value, relocation)` (host function
     /// pointers and import-slot values; `AotReloc::word` is set by `emit_lits`).
     pub(super) rlits: Vec<(usize, u64, AotReloc)>,
@@ -1450,7 +1452,7 @@ impl Tr<'_> {
         } else if let Some((slot, v, h, bail, needs_xmm)) = super::cache::iat_slot_plain(t) {
             self.mov_lit(XA, slot);
             self.a.ldr(64, T0, XA, 0);
-            self.mov_slot_val(XS, v, slot);
+            self.mov_slot_val(XS, v, slot, bail);
             self.a.addsub_rr(true, true, true, ZR, T0, XS, 0); // cmp x0, x17
             let slow = self.a.bcond(NE);
             self.plain_call(h, v, lbk, true, bail.then_some((v, fall)), slot, needs_xmm);
@@ -1496,7 +1498,7 @@ impl Tr<'_> {
         self.mov_lit(T0, fall);
         self.a.str(64, T0, XCPU, OFF_RIP);
         if src != 0 {
-            self.mov_slot_val(T0, target, src);
+            self.mov_slot_val(T0, target, src, true);
         } else {
             self.mov_lit(T0, target);
         }

@@ -34,10 +34,12 @@ interpretation. On iOS, `--no-static-aot` packages an interpreter build. The mac
 `--max-fns` option controls the independent Rust source translator and defaults to zero
 for signed static apps. The standalone `port-runner --pe` keeps its existing execution policy.
 
-For `--emit-static-o`, the default code generation settings are `PORT_JIT_OPT=13`,
-`PORT_AOT_OPT=1`, `PORT_JIT_FAST_NAN=0` and `PORT_JIT_BUDGET_LIGHT=0`. Explicit settings
-take precedence. Static emission also disables writable call patches and alignment fault
-patching. Ordered REP copies and fills check natural alignment once per run, skipping even
+For `--emit-static-o`, the default code generation settings match production JIT/AOT:
+`PORT_JIT_OPT=15`, `PORT_AOT_OPT=1`, `PORT_JIT_FAST_NAN=1`, `PORT_JIT_BUDGET_LIGHT=1`,
+and `PORT_JIT_STATIC_GOT=1` (routing inline plain-call pointers through a writable
+`(__DATA, __saot_got)` table populated at module bind time while keeping `__TEXT` strictly
+read-only). Explicit settings take precedence (audit harnesses pass `PORT_JIT_FAST_NAN=0`
+and `PORT_JIT_BUDGET_LIGHT=0`). Static emission disables alignment fault patching. Ordered REP copies and fills check natural alignment once per run, skipping even
 that check for proven addresses. Skewed addresses keep the checked path.
 
 On December 11, 2026, the signed macOS apps took 0.26% less time than warm JIT across

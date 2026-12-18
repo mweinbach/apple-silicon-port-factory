@@ -26,6 +26,16 @@ typedef struct StaticAotEntry {
     uint32_t flags;
 } StaticAotEntry;
 
+/// One runtime-resolved slot descriptor inside `StaticAotModuleDesc::got_entries`
+/// backing read-only `adrp; ldr` plain-call loads into writable `(__DATA, __saot_got)`.
+typedef struct StaticAotGotEntry {
+    uint8_t kind;
+    uint8_t bail;
+    uint8_t _pad[6];
+    uint64_t va;
+    uint64_t src;
+} StaticAotGotEntry;
+
 /// Descriptor embedded in `__DATA,__const` of every offline-compiled `<module>.aot.o`
 /// object emitted by `port-runner --emit-static-o` / `port-factory aot-static-obj`.
 /// Registered automatically before `main()` via `__DATA,__mod_init_func`.
@@ -47,11 +57,17 @@ typedef struct StaticAotModuleDesc {
     uint32_t _pad;
     const StaticAotEntry *entries;
     const char *module_name;
+    /// Writable `(__DATA, __saot_got)` pointer table populated at module bind time (NULL if `got_count == 0`).
+    uint64_t *got_slots;
+    /// Immutable `got_count` descriptors in `(__TEXT, __const)` matching `got_slots`.
+    const StaticAotGotEntry *got_entries;
+    uint32_t got_count;
+    uint32_t _got_pad;
 } StaticAotModuleDesc;
 
 enum {
     STATIC_AOT_DESC_MAGIC = 0x53414F54u,
-    STATIC_AOT_DESC_VERSION = 5u,
+    STATIC_AOT_DESC_VERSION = 6u,
     STATIC_AOT_MOD_HAS_RAS = 1u << 0,
     STATIC_AOT_MOD_HAS_XMM_PIN = 1u << 1,
     STATIC_AOT_MOD_HAS_AOT_PROBE = 1u << 2,

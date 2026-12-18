@@ -16,7 +16,9 @@ use super::cache::{
 };
 use super::emit::Asm;
 use super::lazy::flaglazy_enabled;
-use super::stubs::{emit_stubs, emit_stubs_cfg, hostcall_enabled, plaincall_enabled, StubCfg};
+use super::stubs::{
+    emit_stubs, emit_stubs_cfg, hostcall_enabled, plaincall_enabled, static_got_enabled, StubCfg,
+};
 use super::translate::stack_tso;
 use super::xmm::{fast_nan_enabled, retlit_enabled, xmm_pin_enabled, xmmreg_enabled};
 use super::*;
@@ -42,6 +44,10 @@ pub(in crate::emu) const RELOC_SLOT_VAL: u8 = 1;
 pub(in crate::emu) const RELOC_QPC_STATE: u8 = 2;
 /// [`AotReloc::kind`]: the slot holds `win32_rt::misc::xinput1_4::xinput_fast_table_ptr()`.
 pub(in crate::emu) const RELOC_XINPUT_STATE: u8 = 3;
+/// Flag OR'd into [`AotReloc::kind`] when `word` points to a 4-byte-aligned `adrp; ldr`
+/// pair loading from a static Mach-O `(__DATA, __saot_got)` slot instead of a per-block
+/// 8-byte literal-pool word inside executable code.
+pub(in crate::emu) const RELOC_GOT_FLAG: u8 = 4;
 
 /// A relocated 8-byte literal-pool slot of an AOT block.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -434,7 +440,8 @@ pub(in crate::emu) fn aot_knob_bits() -> u64 {
     let eff_tso = (mem::tso() as u64)
         | ((mem::tso_vec() as u64) << 1)
         | ((mem::tso_memcpy() as u64) << 2)
-        | ((mem::volatile_meta_enabled() as u64) << 3);
+        | ((mem::volatile_meta_enabled() as u64) << 3)
+        | ((static_got_enabled() as u64) << 4);
     let digest = (port_manifest::knobs::aot_key_hash() ^ eff_tso).wrapping_mul(0x0000_0100_0000_01b3);
     let high = (digest & ((1u64 << 25) - 1)) << 39;
     low | high

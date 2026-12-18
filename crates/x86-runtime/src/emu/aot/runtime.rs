@@ -34,7 +34,8 @@ use crate::emu::exec_mem::{
     jit_writable, jit_write_protect, lookup_static_aot, static_probe_table,
 };
 use crate::emu::jit::{
-    self, AOT_STUBS_BYTES, RELOC_HOST_FN, RELOC_QPC_STATE, RELOC_SLOT_VAL, RELOC_XINPUT_STATE,
+    self, AOT_STUBS_BYTES, RELOC_GOT_FLAG, RELOC_HOST_FN, RELOC_QPC_STATE, RELOC_SLOT_VAL,
+    RELOC_XINPUT_STATE,
 };
 use crate::emu::BlockCache;
 
@@ -977,6 +978,9 @@ unsafe fn check_block(
         }
     }
     for r in m.img.relocs_of(b) {
+        if r.kind & RELOC_GOT_FLAG != 0 {
+            return (Err("static GOT relocation in dynamic AOT"), false);
+        }
         if r.va == SLOT_DISABLED {
             // Held import slot whose guard never matches (rebase_block): nothing to check.
             continue;
@@ -1931,6 +1935,9 @@ unsafe fn rebase_block(
     let mut keep: Vec<(u64, bool)> = Vec::new();
     for i in lo..hi {
         let r = img.relocs[i];
+        if r.kind & RELOC_GOT_FLAG != 0 {
+            return None;
+        }
         if r.src == 0 {
             continue;
         }

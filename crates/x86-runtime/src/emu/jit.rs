@@ -54,7 +54,8 @@ mod tests;
 pub(super) use aot::{
     aot_emit_stubs, aot_knob_bits, aot_translate, aot_translate_with_spans,
     emit_static_stubs_with_veneer, AotBlock, AotReloc, AotStubOffs, AOT_MAX_BLOCK_BYTES,
-    AOT_STUBS_BYTES, RELOC_HOST_FN, RELOC_QPC_STATE, RELOC_SLOT_VAL, RELOC_XINPUT_STATE,
+    AOT_STUBS_BYTES, RELOC_GOT_FLAG, RELOC_HOST_FN, RELOC_QPC_STATE, RELOC_SLOT_VAL,
+    RELOC_XINPUT_STATE,
 };
 #[cfg(test)]
 #[allow(unused_imports)]
@@ -503,6 +504,8 @@ pub(super) struct TestKnobs {
     pub hw_range: Option<bool>,
     /// `PORT_JIT_IC` ([`ic_enabled`]).
     pub ic: Option<bool>,
+    /// `PORT_JIT_STATIC_GOT` ([`stubs::static_got_enabled`]).
+    pub static_got: Option<bool>,
 }
 
 #[cfg(test)]
@@ -529,6 +532,7 @@ impl TestKnobs {
         lse2_trap: None,
         hw_range: None,
         ic: None,
+        static_got: None,
     };
 }
 

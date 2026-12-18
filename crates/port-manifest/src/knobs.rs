@@ -3435,6 +3435,15 @@ pub const KNOBS: &[KnobSpec] = &[
         crates: &["x86-runtime"],
     },
     KnobSpec {
+        name: "PORT_JIT_STATIC_GOT",
+        aliases: &[],
+        kind: KnobType::Bool,
+        default: "0",
+        description: "Emit adrp+ldr GOT relocations for inline plain calls so static Mach-O .aot.o objects keep __TEXT read-only.",
+        affects_aot_key: true,
+        crates: &["port-loader", "x86-runtime"],
+    },
+    KnobSpec {
         name: "PORT_JIT_STATS",
         aliases: &["AW2_JIT_STATS"],
         kind: KnobType::U64,

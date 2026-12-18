@@ -38,18 +38,21 @@ use std::path::{Path, PathBuf};
 
 use super::aot;
 use super::exec_mem::{
-    StaticAotEntry, StaticAotModuleDesc, STATIC_AOT_DESC_MAGIC, STATIC_AOT_DESC_VERSION,
-    STATIC_AOT_FLAG_HOST_CALLABLE, STATIC_AOT_MOD_HAS_AOT_PROBE, STATIC_AOT_MOD_HAS_RAS,
-    STATIC_AOT_MOD_HAS_ROUTE_CHECKS, STATIC_AOT_MOD_HAS_XMM_PIN,
+    StaticAotEntry, StaticAotGotEntry, StaticAotModuleDesc, STATIC_AOT_DESC_MAGIC,
+    STATIC_AOT_DESC_VERSION, STATIC_AOT_FLAG_HOST_CALLABLE, STATIC_AOT_MOD_HAS_AOT_PROBE,
+    STATIC_AOT_MOD_HAS_RAS, STATIC_AOT_MOD_HAS_ROUTE_CHECKS, STATIC_AOT_MOD_HAS_XMM_PIN,
 };
-use super::jit::{self, AOT_STUBS_BYTES};
+use super::jit::{self, AOT_STUBS_BYTES, RELOC_GOT_FLAG, RELOC_QPC_STATE, RELOC_XINPUT_STATE};
 
 // Compile-time ABI verification against `exec_mem::StaticAotModuleDesc` & `StaticAotEntry`.
 const _: () = assert!(core::mem::size_of::<StaticAotEntry>() == 12);
-const _: () = assert!(core::mem::size_of::<StaticAotModuleDesc>() == 96);
+const _: () = assert!(core::mem::size_of::<StaticAotGotEntry>() == 24);
+const _: () = assert!(core::mem::size_of::<StaticAotModuleDesc>() == 120);
 const _: () = assert!(core::mem::offset_of!(StaticAotModuleDesc, code_base) == 48);
 const _: () = assert!(core::mem::offset_of!(StaticAotModuleDesc, entries) == 80);
 const _: () = assert!(core::mem::offset_of!(StaticAotModuleDesc, module_name) == 88);
+const _: () = assert!(core::mem::offset_of!(StaticAotModuleDesc, got_slots) == 96);
+const _: () = assert!(core::mem::offset_of!(StaticAotModuleDesc, got_entries) == 104);
 
 // Mach-O 64-bit constants (<mach-o/loader.h>, <mach-o/nlist.h>, <mach-o/arm64/reloc.h>).
 const MH_MAGIC_64: u32 = 0xFEED_FACF;
@@ -289,16 +292,22 @@ pub fn emit_macho_object_from_aot_bytes(
         }
     }
 
-    // 2. Filter blocks eligible for signed read-only __TEXT (zero runtime literal relocations).
-    //    Blocks with `reloc_n > 0` (from `AW2_JIT_PLAINCALL=1`) require runtime pointer patching
-    //    into code pages, so we honestly skip them rather than baking stale host addresses.
+    // 2. Filter blocks eligible for signed read-only __TEXT.
+    //    Blocks with legacy PC-relative literal-pool relocations (`reloc.kind & RELOC_GOT_FLAG == 0`)
+    //    require runtime patching into code pages, so we honestly skip them rather than baking
+    //    stale host addresses. Blocks emitted with `PORT_JIT_STATIC_GOT=1` (`RELOC_GOT_FLAG`)
+    //    load via read-only `adrp; ldr` pairs backed by writable `(__DATA, __saot_got)`.
     let total_blocks = img.blocks.len();
     let mut skipped_reloc_blocks = 0usize;
     let mut live_link_targets: HashMap<u64, u32> = HashMap::with_capacity(total_blocks);
     let mut entries: Vec<StaticAotEntry> = Vec::with_capacity(total_blocks);
+    let mut got_map: HashMap<(u8, u8, u64, u64), usize> = HashMap::new();
+    let mut got_entries: Vec<StaticAotGotEntry> = Vec::new();
+    let mut got_reloc_sites: Vec<(u32, usize)> = Vec::new();
 
     for b in &img.blocks {
-        if b.reloc_n != 0 {
+        let relocs = img.relocs_of(b);
+        if relocs.iter().any(|r| r.kind & RELOC_GOT_FLAG == 0) {
             skipped_reloc_blocks += 1;
             continue;
         }
@@ -306,6 +315,36 @@ pub fn emit_macho_object_from_aot_bytes(
         if rva_u64 > u32::MAX as u64 {
             skipped_reloc_blocks += 1;
             continue;
+        }
+        for r in relocs {
+            let off = r.slot_off as usize;
+            if (off & 3) != 0 || off + 8 > code_len {
+                return Err(format!("{module_name}: out-of-bounds static GOT reloc at {off:#x}"));
+            }
+            let w0 = code_buf_words[off / 4];
+            let w1 = code_buf_words[off / 4 + 1];
+            if (w0 & 0x9F00_0000) != 0x9000_0000 || (w1 & 0xFFC0_0000) != 0xF940_0000 {
+                return Err(format!(
+                    "{module_name}: static GOT reloc at {off:#x} does not point to adrp+ldr ({w0:#010x}, {w1:#010x})"
+                ));
+            }
+            let base_kind = r.kind & !RELOC_GOT_FLAG;
+            let bail = u8::from(r.bail);
+            let is_global = base_kind == RELOC_QPC_STATE || base_kind == RELOC_XINPUT_STATE;
+            let key_va = if is_global || r.src != 0 { 0 } else { r.va };
+            let key_src = if is_global { 0 } else { r.src };
+            let gi = *got_map.entry((base_kind, bail, key_va, key_src)).or_insert_with(|| {
+                let idx = got_entries.len();
+                got_entries.push(StaticAotGotEntry {
+                    kind: base_kind,
+                    bail,
+                    _pad: [0; 6],
+                    va: key_va,
+                    src: key_src,
+                });
+                idx
+            });
+            got_reloc_sites.push((r.slot_off, gi));
         }
         let entry_flags = if b.host_entry { STATIC_AOT_FLAG_HOST_CALLABLE } else { 0 };
         entries.push(StaticAotEntry {
@@ -338,7 +377,9 @@ pub fn emit_macho_object_from_aot_bytes(
     let mut linked_direct = 0usize;
     let mut linked_cond = 0usize;
     for b in &img.blocks {
-        if b.reloc_n != 0 || b.ip.wrapping_sub(key.image_base) > u32::MAX as u64 {
+        if img.relocs_of(b).iter().any(|r| r.kind & RELOC_GOT_FLAG == 0)
+            || b.ip.wrapping_sub(key.image_base) > u32::MAX as u64
+        {
             continue;
         }
         for &(ip, host) in img.assume_of(b) {
@@ -432,6 +473,22 @@ pub fn emit_macho_object_from_aot_bytes(
     let name_off_in_sec3 = sec3_const.len() as u64;
     sec3_const.extend_from_slice(module_name.as_bytes());
     sec3_const.push(0);
+    let has_got = !got_entries.is_empty();
+    let got_entries_off_in_sec3 = if has_got {
+        let aligned = align_up(sec3_const.len(), 8);
+        sec3_const.resize(aligned, 0);
+        let off = sec3_const.len() as u64;
+        for g in &got_entries {
+            sec3_const.push(g.kind);
+            sec3_const.push(g.bail);
+            sec3_const.extend_from_slice(&g._pad);
+            push_u64(&mut sec3_const, g.va);
+            push_u64(&mut sec3_const, g.src);
+        }
+        off
+    } else {
+        0
+    };
 
     // 6. Build Section 4: `(__DATA, __const)` = 96-byte StaticAotModuleDesc.
     let enter_off = img.stubs[0].saturating_mul(4);
@@ -447,7 +504,7 @@ pub fn emit_macho_object_from_aot_bytes(
         mod_flags |= STATIC_AOT_MOD_HAS_AOT_PROBE;
     }
 
-    let mut sec4_desc = Vec::with_capacity(96);
+    let mut sec4_desc = Vec::with_capacity(120);
     push_u32(&mut sec4_desc, STATIC_AOT_DESC_MAGIC); // 0
     push_u32(&mut sec4_desc, STATIC_AOT_DESC_VERSION); // 4
     push_u64(&mut sec4_desc, key.knobs); // 8
@@ -464,21 +521,25 @@ pub fn emit_macho_object_from_aot_bytes(
     push_u32(&mut sec4_desc, route_count); // 76: count of non-entry route assumptions
     push_u64(&mut sec4_desc, 0); // 80: entries (ARM64_RELOC_UNSIGNED -> entries sym)
     push_u64(&mut sec4_desc, 0); // 88: module_name (ARM64_RELOC_UNSIGNED -> name sym)
-    debug_assert_eq!(sec4_desc.len(), 96);
+    push_u64(&mut sec4_desc, 0); // 96: got_slots (ARM64_RELOC_UNSIGNED -> got base sym if has_got)
+    push_u64(&mut sec4_desc, 0); // 104: got_entries (ARM64_RELOC_UNSIGNED -> got entries sym if has_got)
+    push_u32(&mut sec4_desc, got_entries.len() as u32); // 112: got_count
+    push_u32(&mut sec4_desc, 0); // 116: _got_pad
+    debug_assert_eq!(sec4_desc.len(), 120);
 
     // 7. Build Section 5: `(__DATA, __mod_init_func)` = 8-byte slot relocated to init thunk.
     let sec5_init = [0u8; 8];
+    let sec6_got_size = got_entries.len() * 8;
 
     // 8. Compute segment virtual layout & file offsets.
-    //    Header (32) + LC_SEGMENT_64 (72 + 5*80 = 472) + LC_BUILD_VERSION (24)
-    //    + LC_SYMTAB (24) + LC_DYSYMTAB (80) = 632 -> align up to 128 => 640.
     const HDR_SIZE: usize = 32;
-    const SEG_CMD_SIZE: usize = 72 + 5 * 80;
+    let nsects: usize = if has_got { 6 } else { 5 };
+    let seg_cmd_size: usize = 72 + nsects * 80;
     const BUILD_CMD_SIZE: usize = 24;
     const SYMTAB_CMD_SIZE: usize = 24;
     const DYSYMTAB_CMD_SIZE: usize = 80;
-    const SIZEOFCMDS: usize = SEG_CMD_SIZE + BUILD_CMD_SIZE + SYMTAB_CMD_SIZE + DYSYMTAB_CMD_SIZE;
-    let seg_fileoff = align_up(HDR_SIZE + SIZEOFCMDS, CODE_ALIGN);
+    let sizeofcmds: usize = seg_cmd_size + BUILD_CMD_SIZE + SYMTAB_CMD_SIZE + DYSYMTAB_CMD_SIZE;
+    let seg_fileoff = align_up(HDR_SIZE + sizeofcmds, CODE_ALIGN);
 
     let s1_addr = 0usize;
     let s1_size = sec1_init_text.len();
@@ -490,7 +551,8 @@ pub fn emit_macho_object_from_aot_bytes(
     let s4_size = sec4_desc.len();
     let s5_addr = align_up(s4_addr + s4_size, 8);
     let s5_size = sec5_init.len();
-    let seg_vmsize = s5_addr + s5_size;
+    let s6_addr = align_up(s5_addr + s5_size, 8);
+    let seg_vmsize = if has_got { s6_addr + sec6_got_size } else { s5_addr + s5_size };
 
     // 9. Build symbol table (ordered: local, extdef, undef for LC_DYSYMTAB).
     let sym_id = sanitize_symbol_id(&module_name, key.image_hash);
@@ -521,6 +583,42 @@ pub fn emit_macho_object_from_aot_bytes(
         n_desc: 0,
         n_value: (s3_addr as u64) + name_off_in_sec3,
     });
+    let (sym_got_entries, sym_got_base, sym_got_slots) = if has_got {
+        let ge = syms.len() as u32;
+        syms.push(Sym {
+            name: format!("_saot_gote_{sym_id}"),
+            n_type: N_SECT_LOCAL,
+            n_sect: 3,
+            n_desc: 0,
+            n_value: (s3_addr as u64) + got_entries_off_in_sec3,
+        });
+        let gb = syms.len() as u32;
+        syms.push(Sym {
+            name: format!("_saot_got_{sym_id}"),
+            n_type: N_SECT_LOCAL,
+            n_sect: 6,
+            n_desc: 0,
+            n_value: s6_addr as u64,
+        });
+        let mut slot_syms = Vec::with_capacity(got_entries.len());
+        for gi in 0..got_entries.len() {
+            let si = syms.len() as u32;
+            syms.push(Sym {
+                name: format!("_sg_{gi}"),
+                n_type: N_SECT_LOCAL,
+                n_sect: 6,
+                n_desc: 0,
+                n_value: (s6_addr + gi * 8) as u64,
+            });
+            slot_syms.push(si);
+        }
+        if syms.len() >= (1 << 24) {
+            return Err(format!("{module_name}: GOT symbol count exceeds 24-bit Mach-O reloc index"));
+        }
+        (Some(ge), Some(gb), slot_syms)
+    } else {
+        (None, None, Vec::new())
+    };
     let nlocalsym = syms.len() as u32;
 
     // Externally defined symbols (n_type = N_SECT_EXT = 0x0F)
@@ -604,7 +702,8 @@ pub fn emit_macho_object_from_aot_bytes(
         },
     ];
 
-    let mut s2_relocs: Vec<Reloc> = Vec::with_capacity(host_xfer_veneers.len() * 2);
+    let mut s2_relocs: Vec<Reloc> =
+        Vec::with_capacity(host_xfer_veneers.len() * 2 + got_reloc_sites.len() * 2);
     if let Some(hx_sym) = sym_host_xfer {
         for &veneer_addr in &host_xfer_veneers {
             s2_relocs.push(Reloc {
@@ -625,8 +724,27 @@ pub fn emit_macho_object_from_aot_bytes(
             });
         }
     }
+    for &(site_off, gi) in &got_reloc_sites {
+        let gsym = sym_got_slots[gi];
+        s2_relocs.push(Reloc {
+            address: site_off,
+            sym_idx: gsym,
+            pcrel: true,
+            length: 2,
+            extern_: true,
+            rtype: ARM64_RELOC_PAGE21,
+        });
+        s2_relocs.push(Reloc {
+            address: site_off + 4,
+            sym_idx: gsym,
+            pcrel: false,
+            length: 2,
+            extern_: true,
+            rtype: ARM64_RELOC_PAGEOFF12,
+        });
+    }
 
-    let s4_relocs = [
+    let mut s4_relocs = vec![
         Reloc {
             address: 48, // offset_of!(StaticAotModuleDesc, code_base)
             sym_idx: sym_code,
@@ -652,6 +770,24 @@ pub fn emit_macho_object_from_aot_bytes(
             rtype: ARM64_RELOC_UNSIGNED,
         },
     ];
+    if let (Some(gb), Some(ge)) = (sym_got_base, sym_got_entries) {
+        s4_relocs.push(Reloc {
+            address: 96, // offset_of!(StaticAotModuleDesc, got_slots)
+            sym_idx: gb,
+            pcrel: false,
+            length: 3,
+            extern_: true,
+            rtype: ARM64_RELOC_UNSIGNED,
+        });
+        s4_relocs.push(Reloc {
+            address: 104, // offset_of!(StaticAotModuleDesc, got_entries)
+            sym_idx: ge,
+            pcrel: false,
+            length: 3,
+            extern_: true,
+            rtype: ARM64_RELOC_UNSIGNED,
+        });
+    }
 
     let s5_relocs = [Reloc {
         address: 0,
@@ -697,14 +833,14 @@ pub fn emit_macho_object_from_aot_bytes(
     push_u32(&mut out, CPU_SUBTYPE_ARM64_ALL);
     push_u32(&mut out, MH_OBJECT);
     push_u32(&mut out, 4); // ncmds: LC_SEGMENT_64, LC_BUILD_VERSION, LC_SYMTAB, LC_DYSYMTAB
-    push_u32(&mut out, SIZEOFCMDS as u32);
+    push_u32(&mut out, sizeofcmds as u32);
     push_u32(&mut out, 0); // flags: intentionally NO MH_SUBSECTIONS_VIA_SYMBOLS
     push_u32(&mut out, 0); // reserved
     debug_assert_eq!(out.len(), HDR_SIZE);
 
-    // Load command 0: LC_SEGMENT_64 (72 + 5 * 80 bytes)
+    // Load command 0: LC_SEGMENT_64 (72 + nsects * 80 bytes)
     push_u32(&mut out, LC_SEGMENT_64);
-    push_u32(&mut out, SEG_CMD_SIZE as u32);
+    push_u32(&mut out, seg_cmd_size as u32);
     out.extend_from_slice(&[0u8; 16]); // segname = ""
     push_u64(&mut out, 0); // vmaddr
     push_u64(&mut out, seg_vmsize as u64);
@@ -712,7 +848,7 @@ pub fn emit_macho_object_from_aot_bytes(
     push_u64(&mut out, seg_vmsize as u64);
     push_u32(&mut out, VM_PROT_RWX);
     push_u32(&mut out, VM_PROT_RWX);
-    push_u32(&mut out, 5); // nsects
+    push_u32(&mut out, nsects as u32); // nsects
     push_u32(&mut out, 0); // flags
 
     let emit_section = |out: &mut Vec<u8>,
@@ -783,6 +919,19 @@ pub fn emit_macho_object_from_aot_bytes(
         s5_relocs.len(),
         S_MOD_INIT_FUNC_POINTERS,
     );
+    if has_got {
+        emit_section(
+            &mut out,
+            "__saot_got",
+            "__DATA",
+            s6_addr,
+            sec6_got_size,
+            3,
+            0,
+            0,
+            S_REGULAR,
+        );
+    }
 
     // Load command 1: LC_BUILD_VERSION (24 bytes)
     push_u32(&mut out, LC_BUILD_VERSION);
@@ -812,7 +961,7 @@ pub fn emit_macho_object_from_aot_bytes(
     for _ in 0..12 {
         push_u32(&mut out, 0); // toc, modtab, extrefsym, indirectsym, extrel, locrel
     }
-    debug_assert_eq!(out.len(), HDR_SIZE + SIZEOFCMDS);
+    debug_assert_eq!(out.len(), HDR_SIZE + sizeofcmds);
 
     // Pad to `seg_fileoff` and write section payloads.
     out.resize(seg_fileoff, 0);
@@ -825,6 +974,9 @@ pub fn emit_macho_object_from_aot_bytes(
     out.extend_from_slice(&sec4_desc);
     out.resize(seg_fileoff + s5_addr, 0);
     out.extend_from_slice(&sec5_init);
+    if has_got {
+        out.resize(seg_fileoff + s6_addr + sec6_got_size, 0);
+    }
     debug_assert_eq!(out.len(), seg_fileoff + seg_vmsize);
 
     // Pad to `reloc_base` and write relocation tables.
@@ -1253,10 +1405,14 @@ struct StaticAotModuleDesc {
     uint32_t _pad;
     const void *entries;
     const char *module_name;
+    uint64_t *got_slots;
+    const void *got_entries;
+    uint32_t got_count;
+    uint32_t _got_pad;
 };
 static int g_ok = 0;
 void port_static_aot_register_desc(const struct StaticAotModuleDesc *d) {
-    if (d && d->magic == 0x53414F54u && d->version == 5 && d->code_base != 0 &&
+    if (d && d->magic == 0x53414F54u && d->version == 6 && d->code_base != 0 &&
         (d->code_base & 127u) == 0 &&
         d->entries != 0 && d->entry_count > 0 && d->module_name &&
         strcmp(d->module_name, "big_game.exe") == 0) {

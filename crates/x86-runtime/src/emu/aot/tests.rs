@@ -1289,6 +1289,10 @@ fn static_aot_loader_retires_stale_code_on_same_address_remap() {
         _pad: 0,
         entries: ENTRIES.as_ptr(),
         module_name: c_name.as_ptr(),
+        got_slots: core::ptr::null_mut(),
+        got_entries: core::ptr::null(),
+        got_count: 0,
+        _got_pad: 0,
     };
     jit::test_set_knobs(jit::TestKnobs { aot_opt: Some(false), ..jit::TestKnobs::NONE });
     let hit = Some((desc.code_base + 0x200, false));

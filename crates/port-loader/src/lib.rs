@@ -1492,9 +1492,9 @@ fn apply_cli_upscaler_env(mode: port_manifest::UpscalerMode) {
 
 fn force_emit_static_o_env() {
     // Static signed __TEXT cannot self-patch runtime literal slots or LSE2 traps:
-    // emit position-independent blocks with zero literal relocations and inline unaligned TSO.
-    std::env::set_var("PORT_JIT_PLAINCALL", "0");
-    std::env::set_var("AW2_JIT_PLAINCALL", "0");
+    // route inline plain-call pointers through writable `(__DATA, __saot_got)` via
+    // `adrp; ldr` and keep inline unaligned TSO checks enabled.
+    std::env::set_var("PORT_JIT_STATIC_GOT", "1");
     std::env::set_var("PORT_JIT_LSE2_TRAP", "0");
     std::env::set_var("PORT_HEADLESS", "1");
     std::env::set_var("AW2_HEADLESS", "1");
@@ -1609,14 +1609,12 @@ fn apply_startup_manifest_knobs(
     if args.emit_static_o.is_some() {
         force_emit_static_o_env();
         // Defaults for offline native code only. Explicit tuning from the
-        // manifest or environment wins. Leave ordinary JIT and disk AOT alone.
+        // manifest or environment wins (audit builds pass 0 explicitly).
         for (name, value) in [
-            ("PORT_JIT_OPT", "13"),
+            ("PORT_JIT_OPT", "15"),
             ("PORT_AOT_OPT", "1"),
-            // Retain x86 NaN selection and count forward blocks too. A signed
-            // build cannot add missing counter instructions at audit time.
-            ("PORT_JIT_FAST_NAN", "0"),
-            ("PORT_JIT_BUDGET_LIGHT", "0"),
+            ("PORT_JIT_FAST_NAN", "1"),
+            ("PORT_JIT_BUDGET_LIGHT", "1"),
         ] {
             if std::env::var_os(name).is_none() {
                 std::env::set_var(name, value);
@@ -3268,7 +3266,7 @@ mod tests {
     }
 
     #[test]
-    fn emit_static_o_forces_plaincall_off_over_manifest_knobs() {
+    fn emit_static_o_enables_static_got_and_production_knobs() {
         let _guard = EnvRestore::capture(&[
             "PORT_JIT_FAST_NAN",
             "PORT_JIT_BUDGET_LIGHT",
@@ -3276,6 +3274,7 @@ mod tests {
             "PORT_AOT_OPT",
             "PORT_JIT_PLAINCALL",
             "AW2_JIT_PLAINCALL",
+            "PORT_JIT_STATIC_GOT",
             "PORT_JIT_LSE2_TRAP",
             "PORT_HEADLESS",
             "AW2_HEADLESS",
@@ -3289,6 +3288,7 @@ mod tests {
             "PORT_AOT_OPT",
             "PORT_JIT_PLAINCALL",
             "AW2_JIT_PLAINCALL",
+            "PORT_JIT_STATIC_GOT",
             "PORT_JIT_LSE2_TRAP",
             "PORT_HEADLESS",
             "AW2_HEADLESS",
@@ -3314,10 +3314,14 @@ mod tests {
             .insert("AW2_JIT_PLAINCALL".to_string(), "1".to_string());
         manifest
             .knobs
+            .insert("PORT_JIT_STATIC_GOT".to_string(), "0".to_string());
+        manifest
+            .knobs
             .insert("PORT_JIT_LSE2_TRAP".to_string(), "1".to_string());
 
-        // Also verify inherited PORT_JIT_PLAINCALL=1 in env cannot defeat --emit-static-o.
-        std::env::set_var("PORT_JIT_PLAINCALL", "1");
+        // Also verify inherited env cannot disable PORT_JIT_STATIC_GOT or enable PORT_JIT_LSE2_TRAP.
+        std::env::set_var("PORT_JIT_STATIC_GOT", "0");
+        std::env::set_var("PORT_JIT_LSE2_TRAP", "1");
 
         let mut args = parse_args_from(
             ["--emit-static-o", out_dir.to_str().unwrap()]
@@ -3327,22 +3331,29 @@ mod tests {
         let stage = apply_startup_manifest_knobs(&mut args, Some(&manifest), None, false)
             .expect("apply_startup_manifest_knobs --emit-static-o");
         assert!(stage.is_some());
-        assert_eq!(std::env::var("PORT_JIT_FAST_NAN").as_deref(), Ok("0"));
-        assert_eq!(std::env::var("PORT_JIT_BUDGET_LIGHT").as_deref(), Ok("0"));
-        assert_eq!(std::env::var("PORT_JIT_OPT").as_deref(), Ok("13"));
+        assert_eq!(std::env::var("PORT_JIT_FAST_NAN").as_deref(), Ok("1"));
+        assert_eq!(std::env::var("PORT_JIT_BUDGET_LIGHT").as_deref(), Ok("1"));
+        assert_eq!(std::env::var("PORT_JIT_OPT").as_deref(), Ok("15"));
         assert_eq!(std::env::var("PORT_AOT_OPT").as_deref(), Ok("1"));
-        assert_eq!(std::env::var("PORT_JIT_PLAINCALL").as_deref(), Ok("0"));
-        assert_eq!(std::env::var("AW2_JIT_PLAINCALL").as_deref(), Ok("0"));
+        assert_eq!(std::env::var("PORT_JIT_PLAINCALL").as_deref(), Ok("1"));
+        assert_eq!(std::env::var("AW2_JIT_PLAINCALL").as_deref(), Ok("1"));
+        assert_eq!(std::env::var("PORT_JIT_STATIC_GOT").as_deref(), Ok("1"));
         assert_eq!(std::env::var("PORT_JIT_LSE2_TRAP").as_deref(), Ok("0"));
         assert_eq!(std::env::var("PORT_HEADLESS").as_deref(), Ok("1"));
         assert_eq!(std::env::var("AW2_HEADLESS").as_deref(), Ok("1"));
 
         std::env::set_var("PORT_JIT_OPT", "4");
+        std::env::set_var("PORT_JIT_FAST_NAN", "0");
+        std::env::set_var("PORT_JIT_BUDGET_LIGHT", "0");
         std::env::remove_var("PORT_AOT_OPT");
         manifest.knobs.insert("PORT_AOT_OPT".into(), "0".into());
         apply_startup_manifest_knobs(&mut args, Some(&manifest), None, false).unwrap();
         assert_eq!(std::env::var("PORT_JIT_OPT").as_deref(), Ok("4"));
+        assert_eq!(std::env::var("PORT_JIT_FAST_NAN").as_deref(), Ok("0"));
+        assert_eq!(std::env::var("PORT_JIT_BUDGET_LIGHT").as_deref(), Ok("0"));
         assert_eq!(std::env::var("PORT_AOT_OPT").as_deref(), Ok("0"));
+        assert_eq!(std::env::var("PORT_JIT_STATIC_GOT").as_deref(), Ok("1"));
+        assert_eq!(std::env::var("PORT_JIT_LSE2_TRAP").as_deref(), Ok("0"));
 
         let _ = std::fs::remove_dir_all(&out_dir);
     }

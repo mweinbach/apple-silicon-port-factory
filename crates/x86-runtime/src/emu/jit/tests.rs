@@ -186,6 +186,10 @@ fn no_jit_transitions_to_static_only_on_late_bind_and_skips_meta() {
         _pad: 0,
         entries: entries.as_ptr(),
         module_name: name.as_ptr(),
+        got_slots: core::ptr::null_mut(),
+        got_entries: core::ptr::null(),
+        got_count: 0,
+        _got_pad: 0,
     };
     assert!(unsafe { register_static_aot_desc(&desc) });
     assert_eq!(crate::emu::exec_mem::bind_static_aot_if("late_bind.dll", 0x3_8000_0000, 0x1_0000, |h| h == [1, 2]), 1);

@@ -209,8 +209,9 @@ pub unsafe fn icache_invalidate(start: *mut u8, len: usize) {
 
 /// Magic constant (`"SAOT"`) for [`StaticAotModuleDesc`].
 pub const STATIC_AOT_DESC_MAGIC: u32 = 0x5341_4F54;
-/// Version 5 adds the embedding FPCR slot used by native call stubs.
-pub const STATIC_AOT_DESC_VERSION: u32 = 5;
+/// Version 6 adds `got_slots` / `got_entries` / `got_count` for read-only `adrp; ldr`
+/// inline plain-call loads backed by writable `(__DATA, __saot_got)`.
+pub const STATIC_AOT_DESC_VERSION: u32 = 6;
 
 /// Module descriptor flags (`StaticAotModuleDesc::flags`).
 pub const STATIC_AOT_MOD_HAS_RAS: u32 = 1 << 0;
@@ -235,6 +236,20 @@ const _: () = assert!(core::mem::size_of::<StaticAotEntry>() == 12);
 
 /// Entry flag indicating the block targets a host-callable function.
 pub const STATIC_AOT_FLAG_HOST_CALLABLE: u32 = 1 << 0;
+
+/// One runtime-resolved slot descriptor inside [`StaticAotModuleDesc::got_entries`].
+/// `kind` matches `RELOC_HOST_FN` (0), `RELOC_SLOT_VAL` (1), `RELOC_QPC_STATE` (2),
+/// or `RELOC_XINPUT_STATE` (3).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StaticAotGotEntry {
+    pub kind: u8,
+    pub bail: u8,
+    pub _pad: [u8; 6],
+    pub va: u64,
+    pub src: u64,
+}
+const _: () = assert!(core::mem::size_of::<StaticAotGotEntry>() == 24);
 
 /// Descriptor embedded in `__DATA_CONST,__const` of every static Mach-O `.o` emitted
 /// by [`super::static_macho`]. Auto-registered before `main()` via `__DATA,__mod_init_func`
@@ -263,8 +278,14 @@ pub struct StaticAotModuleDesc {
     pub _pad: u32,
     pub entries: *const StaticAotEntry,
     pub module_name: *const c_char,
+    /// Writable `(__DATA, __saot_got)` table populated on bind/recheck (`null` if `got_count == 0`).
+    pub got_slots: *mut u64,
+    /// Immutable `got_count` descriptors in `(__TEXT, __const)` matching `got_slots`.
+    pub got_entries: *const StaticAotGotEntry,
+    pub got_count: u32,
+    pub _got_pad: u32,
 }
-const _: () = assert!(core::mem::size_of::<StaticAotModuleDesc>() == 96);
+const _: () = assert!(core::mem::size_of::<StaticAotModuleDesc>() == 120);
 
 /// Backing storage for a static AOT module's sorted entry table.
 /// Statically linked `__TEXT,__const` descriptors borrow directly with zero heap copy;
@@ -312,6 +333,10 @@ struct RegisteredStaticModule {
     entries: StaticEntries,
     #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
     extra_routes: Arc<[(u64, bool)]>,
+    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+    got_slots: usize,
+    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+    got_entries: &'static [StaticAotGotEntry],
 }
 
 #[derive(Clone, Debug)]
@@ -326,6 +351,10 @@ struct BoundStaticModule {
     entries: StaticEntries,
     #[cfg(target_arch = "aarch64")]
     routes: Option<super::aot::StaticRouteChecks>,
+    #[cfg(target_arch = "aarch64")]
+    got_slots: usize,
+    #[cfg(target_arch = "aarch64")]
+    got_entries: &'static [StaticAotGotEntry],
 }
 
 /// Immutable snapshot published on every static AOT bind/unbind.
@@ -516,6 +545,20 @@ pub unsafe fn register_static_aot_desc(desc: &StaticAotModuleDesc) -> bool {
         sorted.dedup_by_key(|e| e.rva);
         StaticEntries::Owned(Arc::from(sorted))
     };
+    let got_count = desc.got_count as usize;
+    if got_count > (1 << 20)
+        || (got_count != 0 && (desc.got_slots.is_null() || desc.got_entries.is_null() || (desc.got_slots as usize) & 7 != 0))
+    {
+        return false;
+    }
+    let got_entries: &'static [StaticAotGotEntry] = if got_count == 0 {
+        &[]
+    } else {
+        core::slice::from_raw_parts(desc.got_entries, got_count)
+    };
+    if got_entries.iter().any(|g| g.kind > 3 || g.bail > 1 || (g.kind == 1 && g.src == 0)) {
+        return false;
+    }
     register_static_aot_internal(
         name,
         desc.image_base,
@@ -529,6 +572,8 @@ pub unsafe fn register_static_aot_desc(desc: &StaticAotModuleDesc) -> bool {
         desc.flags,
         entries,
         extra_routes.into(),
+        if got_count == 0 { 0 } else { desc.got_slots as usize },
+        got_entries,
     );
     true
 }
@@ -545,7 +590,7 @@ pub fn register_static_aot_module(name: &str, code_base: usize, entries: &[Stati
     let mut sorted = entries.to_vec();
     sorted.sort_unstable_by_key(|e| e.rva);
     sorted.dedup_by_key(|e| e.rva);
-    register_static_aot_internal(name, 0, 0, None, 0, code_base, 0, 0, 0, 0, StaticEntries::Owned(Arc::from(sorted)), Arc::from([]));
+    register_static_aot_internal(name, 0, 0, None, 0, code_base, 0, 0, 0, 0, StaticEntries::Owned(Arc::from(sorted)), Arc::from([]), 0, &[]);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -562,6 +607,8 @@ fn register_static_aot_internal(
     flags: u32,
     entries: StaticEntries,
     extra_routes: Arc<[(u64, bool)]>,
+    got_slots: usize,
+    got_entries: &'static [StaticAotGotEntry],
 ) {
     let name_lower = norm_module_name(name);
     let count = entries.len();
@@ -581,6 +628,8 @@ fn register_static_aot_internal(
         flags,
         entries,
         extra_routes,
+        got_slots,
+        got_entries,
     });
     log::info!(
         "exec_mem: registered static AOT module {name_lower} ({count} blocks, code_base={code_base:#x}, compiled_base={compiled_image_base:#x})"
@@ -823,7 +872,11 @@ fn publish_static_aot_locked(list: &[BoundStaticModule]) {
     STATIC_BOUND_BLOCKS.store(total, Ordering::Release);
     #[cfg(target_arch = "aarch64")]
     STATIC_ROUTES_GEN.store(
-        if list.iter().any(|m| m.routes.is_some()) { usize::MAX } else { 0 },
+        if list.iter().any(|m| m.routes.is_some() || !m.got_entries.is_empty()) {
+            usize::MAX
+        } else {
+            0
+        },
         Ordering::Release,
     );
     // Generation bump MUST be published last so Acquire readers see the complete snapshot.
@@ -845,6 +898,96 @@ pub(super) fn static_routes_current(vg: u32) -> bool {
 }
 
 #[cfg(target_arch = "aarch64")]
+fn static_got_src_ok(src: u64, guest_base: u64, guest_end: u64) -> bool {
+    if src & 7 != 0 || !(0x1_0000..1u64 << 47).contains(&src) {
+        return false;
+    }
+    #[cfg(test)]
+    {
+        let _ = (guest_base, guest_end);
+        true
+    }
+    #[cfg(not(test))]
+    {
+        if src < 0x1_0000_0000 {
+            return false;
+        }
+        let in_self = src >= guest_base && src.checked_add(8).is_some_and(|e| e <= guest_end);
+        let eb = crate::exe::base() as u64;
+        let in_exe = src >= eb && src.checked_add(8).is_some_and(|e| e <= eb.wrapping_add(crate::exe::image_size()));
+        in_self || in_exe || crate::dll_native::in_mapped_image(src)
+    }
+}
+
+/// Populate a bound static AOT module's writable `(__DATA, __saot_got)` pointer table.
+/// Disables all guarded `RELOC_SLOT_VAL` entries first (`u64::MAX`), writes target
+/// pointers with `Release` ordering, then enables each guarded `RELOC_SLOT_VAL` whose
+/// live IAT entry matches the expected inline-host `bail` contract.
+/// Returns `Err(va)` if an unguarded direct `RELOC_HOST_FN` (`src == 0`) cannot resolve.
+#[cfg(target_arch = "aarch64")]
+fn populate_static_got(
+    guest_base: u64,
+    guest_end: u64,
+    got_slots: usize,
+    got_entries: &[StaticAotGotEntry],
+) -> Result<(), u64> {
+    use core::sync::atomic::AtomicU64;
+    use super::jit::{inline_host_fn, RELOC_HOST_FN, RELOC_QPC_STATE, RELOC_SLOT_VAL, RELOC_XINPUT_STATE};
+    if got_entries.is_empty() {
+        return Ok(());
+    }
+    let slots = unsafe { core::slice::from_raw_parts(got_slots as *const AtomicU64, got_entries.len()) };
+    // Pass 1: disable guarded IAT comparisons before updating any HOST_FN pointer.
+    for (slot, e) in slots.iter().zip(got_entries) {
+        if e.kind == RELOC_SLOT_VAL {
+            slot.store(u64::MAX, Ordering::Release);
+        }
+    }
+    // Pass 2: populate direct/indirect host function pointers and fast-state pointers.
+    for (slot, e) in slots.iter().zip(got_entries) {
+        match e.kind {
+            RELOC_QPC_STATE => {
+                slot.store(win32_rt::kernel32::time::qpc_fast_state_ptr() as u64, Ordering::Release);
+            }
+            RELOC_XINPUT_STATE => {
+                slot.store(win32_rt::misc::xinput1_4::xinput_fast_table_ptr() as u64, Ordering::Release);
+            }
+            RELOC_HOST_FN if e.src != 0 => {
+                let resolved = if static_got_src_ok(e.src, guest_base, guest_end) {
+                    let cur = unsafe { core::ptr::read_volatile(e.src as *const u64) };
+                    inline_host_fn(cur)
+                        .filter(|&(_, b)| b == (e.bail != 0))
+                        .map_or(0, |(h, _)| h as u64)
+                } else {
+                    0
+                };
+                slot.store(resolved, Ordering::Release);
+            }
+            RELOC_HOST_FN => {
+                let Some((h, b)) = inline_host_fn(e.va) else {
+                    return Err(e.va);
+                };
+                if b != (e.bail != 0) {
+                    return Err(e.va);
+                }
+                slot.store(h as u64, Ordering::Release);
+            }
+            _ => {}
+        }
+    }
+    // Pass 3: publish matching live IAT values so inline guards succeed only when HOST_FN is valid.
+    for (slot, e) in slots.iter().zip(got_entries) {
+        if e.kind == RELOC_SLOT_VAL && static_got_src_ok(e.src, guest_base, guest_end) {
+            let cur = unsafe { core::ptr::read_volatile(e.src as *const u64) };
+            if inline_host_fn(cur).is_some_and(|(_, b)| b == (e.bail != 0)) {
+                slot.store(cur, Ordering::Release);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_arch = "aarch64")]
 #[cold]
 #[inline(never)]
 fn recheck_static_routes(vg: u32) -> bool {
@@ -858,18 +1001,24 @@ fn recheck_static_routes(vg: u32) -> bool {
     }
     let before = state.modules.len();
     state.modules.retain_mut(|m| {
-        let Some(routes) = &mut m.routes else { return true };
-        let size = (m.guest_end - m.guest_base) as usize;
-        match routes.validate(m.guest_base as usize, size, m.entries.as_slice()) {
-            Ok(()) => true,
-            Err(ip) => {
+        if let Some(routes) = &mut m.routes {
+            let size = (m.guest_end - m.guest_base) as usize;
+            if let Err(ip) = routes.validate(m.guest_base as usize, size, m.entries.as_slice()) {
                 log::warn!(
                     "exec_mem: dispatch mismatch at {ip:#x} in {}, skipping static AOT for this module",
                     m.name_lower
                 );
-                false
+                return false;
             }
         }
+        if let Err(va) = populate_static_got(m.guest_base, m.guest_end, m.got_slots, m.got_entries) {
+            log::warn!(
+                "exec_mem: direct GOT plain-call mismatch at {va:#x} in {}, skipping static AOT for this module",
+                m.name_lower
+            );
+            return false;
+        }
+        true
     });
     let changed = state.modules.len() != before;
     if changed {
@@ -880,7 +1029,7 @@ fn recheck_static_routes(vg: u32) -> bool {
     if crate::exe::va_gen() != vg {
         return false;
     }
-    if state.modules.iter().any(|m| m.routes.is_some()) {
+    if state.modules.iter().any(|m| m.routes.is_some() || !m.got_entries.is_empty()) {
         STATIC_ROUTES_GEN.store(vg as usize, Ordering::Release);
     }
     !changed
@@ -969,6 +1118,21 @@ fn try_bind_static_aot(
         0
     };
     let has_ras = (m.flags & STATIC_AOT_MOD_HAS_RAS) != 0;
+    // Before any static AOT reader is active (initial PE/DLL load, before
+    // `exe::set_base`, `register_image`, and hooks finish), `jmp [IAT]` thunks
+    // cannot yet resolve; defer `populate_static_got` to
+    // `validate_static_aot_routes()` / `static_routes_current()` (`state.changed()`
+    // below arms `STATIC_ROUTES_GEN = usize::MAX`). Once readers are active
+    // (late `LoadLibrary`), populate GOT slots before publishing into the probe.
+    #[cfg(target_arch = "aarch64")]
+    if !m.got_entries.is_empty() && STATIC_READERS_ACTIVE.load(Ordering::Acquire) {
+        if let Err(va) = populate_static_got(guest_base as u64, end as u64, m.got_slots, m.got_entries) {
+            log::warn!(
+                "exec_mem: static AOT module {name_lower} direct GOT plain-call target {va:#x} unavailable; skipping static AOT"
+            );
+            return reject();
+        }
+    }
     let bound = BoundStaticModule {
         name_lower: m.name_lower.clone(),
         guest_base: guest_base as u64,
@@ -982,6 +1146,10 @@ fn try_bind_static_aot(
         // Hand-registered tables have no PE identity or guest mapping proof.
         #[cfg(target_arch = "aarch64")]
         routes: m.image_hash.map(|_| super::aot::StaticRouteChecks::new(m.extra_routes.clone())),
+        #[cfg(target_arch = "aarch64")]
+        got_slots: m.got_slots,
+        #[cfg(target_arch = "aarch64")]
+        got_entries: m.got_entries,
     };
     {
         let mut state = STATIC_BOUND.write().unwrap_or_else(|e| e.into_inner());
@@ -1185,8 +1353,12 @@ mod tests {
             _pad: 0,
             entries: entries.as_ptr(),
             module_name: name.as_ptr(),
+            got_slots: core::ptr::null_mut(),
+            got_entries: core::ptr::null(),
+            got_count: 0,
+            _got_pad: 0,
         };
-        for version in [1, 2, 3, 4] {
+        for version in [1, 2, 3, 4, 5] {
             let legacy_clock = StaticAotModuleDesc { version, ..desc };
             assert!(!unsafe { register_static_aot_desc(&legacy_clock) });
         }
@@ -1252,6 +1424,10 @@ mod tests {
             _pad: 1,
             entries: TABLE.rows.as_ptr(),
             module_name: TABLE.name.as_ptr().cast(),
+            got_slots: core::ptr::null_mut(),
+            got_entries: core::ptr::null(),
+            got_count: 0,
+            _got_pad: 0,
         };
         for bad in [
             StaticAotModuleDesc { _pad: 2, ..desc },
@@ -1402,5 +1578,39 @@ mod tests {
         assert_ne!(g4, g3);
         assert_eq!(lookup_static_aot(0x2_4000_3000), None);
         assert_eq!(static_probe_table(), 0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn populate_static_got_tracks_qpc_xinput_and_disables_unmatched_iat() {
+        use crate::emu::jit::{RELOC_HOST_FN, RELOC_QPC_STATE, RELOC_SLOT_VAL, RELOC_XINPUT_STATE};
+        let iat_val: u64 = 0xDEAD_BEEF_1234_5678;
+        let iat_ptr = (&iat_val as *const u64) as u64;
+        let mut slots = [0x1111u64, 0x2222, 0x3333, 0x4444];
+        let entries = [
+            StaticAotGotEntry { kind: RELOC_QPC_STATE, bail: 0, _pad: [0; 6], va: 0, src: 0 },
+            StaticAotGotEntry { kind: RELOC_XINPUT_STATE, bail: 0, _pad: [0; 6], va: 0, src: 0 },
+            StaticAotGotEntry { kind: RELOC_SLOT_VAL, bail: 0, _pad: [0; 6], va: 0, src: iat_ptr },
+            StaticAotGotEntry { kind: RELOC_HOST_FN, bail: 0, _pad: [0; 6], va: 0, src: iat_ptr },
+        ];
+        populate_static_got(0x1_0000_0000, 0x1_0001_0000, slots.as_mut_ptr() as usize, &entries)
+            .expect("indirect unmatched IAT should succeed and disable slot");
+        assert_eq!(slots[0], win32_rt::kernel32::time::qpc_fast_state_ptr() as u64);
+        assert_eq!(slots[1], win32_rt::misc::xinput1_4::xinput_fast_table_ptr() as u64);
+        assert_eq!(slots[2], u64::MAX, "unmatched SLOT_VAL must stay disabled");
+        assert_eq!(slots[3], 0, "unmatched indirect HOST_FN must be cleared");
+        // Direct (src == 0) unresolved HOST_FN fails closed with its VA.
+        let mut direct_slot = [0u64; 1];
+        let direct_entry = [StaticAotGotEntry {
+            kind: RELOC_HOST_FN,
+            bail: 0,
+            _pad: [0; 6],
+            va: 0xDEAD_BEEF_1234_9999,
+            src: 0,
+        }];
+        assert_eq!(
+            populate_static_got(0x1_0000_0000, 0x1_0001_0000, direct_slot.as_mut_ptr() as usize, &direct_entry),
+            Err(0xDEAD_BEEF_1234_9999)
+        );
     }
 }

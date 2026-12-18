@@ -1394,9 +1394,34 @@ pub(super) fn hostcall_enabled() -> bool {
 pub(in crate::emu) fn plaincall_enabled() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| {
+        let env_on = std::env::var("PORT_JIT_PLAINCALL")
+            .or_else(|_| std::env::var("AW2_JIT_PLAINCALL"))
+            .map_or(true, |s| s.trim() != "0");
         hostcall_enabled()
-            && std::env::var("AW2_JIT_PLAINCALL").map_or(true, |s| s.trim() != "0")
+            && env_on
             && crate::emu_prof::level() == 0
             && !crate::diag::nan_trace_installed()
     })
+}
+
+/// Emit `adrp; ldr` pairs referencing a writable `(__DATA, __saot_got)` table instead of
+/// PC-relative literal-pool slots inside `__TEXT`, so static signed Mach-O `.aot.o`
+/// objects can keep `PORT_JIT_PLAINCALL=1` with zero writable code pages.
+pub(in crate::emu) fn static_got_enabled() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_KNOBS.with(|c| c.get().static_got) {
+        return v;
+    }
+    #[cfg(test)]
+    {
+        return std::env::var("PORT_JIT_STATIC_GOT")
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .is_some_and(|v| v != 0);
+    }
+    #[cfg(not(test))]
+    {
+        static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *V.get_or_init(|| env_knob("PORT_JIT_STATIC_GOT", 0) != 0)
+    }
 }

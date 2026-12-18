@@ -2,7 +2,7 @@
 //! multi-bank hot/cold `Image` layout.
 
 use crate::emu::jit::{
-    self, AotReloc, AotStubOffs, AOT_STUBS_BYTES, RELOC_HOST_FN, RELOC_QPC_STATE,
+    self, AotReloc, AotStubOffs, AOT_STUBS_BYTES, RELOC_GOT_FLAG, RELOC_SLOT_VAL,
     RELOC_XINPUT_STATE,
 };
 use std::path::{Path, PathBuf};
@@ -611,6 +611,12 @@ pub(super) fn word_to_off(w: u32, main: u32, hot_off: u32, cold_off: u32) -> u32
 
 impl RelocEnt {
     pub(super) fn of_split(hot_off: u32, cold_off: u32, main: u32, r: &AotReloc) -> Self {
+        if r.kind & RELOC_GOT_FLAG != 0 {
+            debug_assert!(
+                r.word + 1 <= main || r.word >= main,
+                "GOT adrp+ldr pair cannot straddle hot/cold split"
+            );
+        }
         RelocEnt {
             slot_off: word_to_off(r.word, main, hot_off, cold_off),
             kind: r.kind,
@@ -984,12 +990,12 @@ impl Image {
                 && in_code(l.fallback_off, 4, 4)
                 && (l.cond_off == u32::MAX || in_code(l.cond_off, 4, 4))
         }) && self.relocs.iter().all(|r| {
-            in_code(r.slot_off, 8, 8)
-                && r.kind <= RELOC_XINPUT_STATE
-                && (r.kind == RELOC_HOST_FN
-                    || r.kind == RELOC_QPC_STATE
-                    || r.kind == RELOC_XINPUT_STATE
-                    || r.src != 0)
+            let is_got = r.kind & RELOC_GOT_FLAG != 0;
+            let base_kind = r.kind & !RELOC_GOT_FLAG;
+            let align = if is_got { 4 } else { 8 };
+            in_code(r.slot_off, 8, align)
+                && base_kind <= RELOC_XINPUT_STATE
+                && (base_kind != RELOC_SLOT_VAL || r.src != 0)
         })
     }
 }
@@ -1326,13 +1332,13 @@ fn decode_relocs_chunk(
         let src = le64(c, 16);
         let kind = (fl >> 8) as u8;
         let r = RelocEnt { slot_off, kind, bail: fl & 1 != 0, va, src };
-        if (fl & !0x3FF != 0)
-            || !(bc.in_code(r.slot_off, 8, 8)
-                && r.kind <= RELOC_XINPUT_STATE
-                && (r.kind == RELOC_HOST_FN
-                    || r.kind == RELOC_QPC_STATE
-                    || r.kind == RELOC_XINPUT_STATE
-                    || r.src != 0))
+        let is_got = r.kind & RELOC_GOT_FLAG != 0;
+        let base_kind = r.kind & !RELOC_GOT_FLAG;
+        let align = if is_got { 4 } else { 8 };
+        if (fl & !0x7FF != 0)
+            || !(bc.in_code(r.slot_off, 8, align)
+                && base_kind <= RELOC_XINPUT_STATE
+                && (base_kind != RELOC_SLOT_VAL || r.src != 0))
         {
             ok = false;
         }
