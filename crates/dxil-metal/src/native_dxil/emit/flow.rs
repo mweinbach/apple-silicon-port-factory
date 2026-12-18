@@ -640,6 +640,11 @@ pub(super) fn write(
         if convergent || loop_wave || independent || after_wave.is_some() {
             scoped::check_loop_masks(ir, &natural, &joins)?;
             let mode = match (split, after_wave) {
+                (Some(site), _)
+                    if plan.compat && plan.access.iter().all(|a| !a.guarded_index()) =>
+                {
+                    scoped::GuardMode::CompatSplit(site)
+                }
                 (Some(site), _) => scoped::GuardMode::Split(site),
                 (_, Some(start))
                     if plan.compat
@@ -668,7 +673,7 @@ pub(super) fn write(
             };
             let carry = (independent && plan.carried_exits && plan.memory.masked_sync.is_none())
                 .then_some(plan);
-            scoped::write(out, ir, blocks, exit, &order, &natural, mode, carry)?;
+            scoped::write(out, ir, blocks, exit, &order, &natural, &joins, mode, carry)?;
             return Ok(super::ControlFlow::Scoped);
         }
     }

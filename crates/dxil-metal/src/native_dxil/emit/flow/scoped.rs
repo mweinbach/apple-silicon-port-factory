@@ -427,6 +427,7 @@ pub(super) enum GuardMode {
     AfterWave(usize),
     CompatAfterWave(usize),
     Split(super::Split),
+    CompatSplit(super::Split),
 }
 
 struct Guard {
@@ -442,6 +443,7 @@ pub(super) fn write(
     exit: &str,
     order: &[usize],
     loops: &cfg::Loops,
+    joins: &[Option<usize>],
     mode: GuardMode,
     carry: Option<&crate::native_dxil::bindings::Plan>,
 ) -> Result<()> {
@@ -454,8 +456,8 @@ pub(super) fn write(
     let mut active = Vec::<(usize, usize)>::new();
     // A split rendezvous has two guards around a common barrier. Keep
     // those guards and all helper-lane schedules exactly as planned.
-    let (limits, split) = match mode {
-        GuardMode::Separate => (None, None),
+    let (limits, split, compat_split) = match mode {
+        GuardMode::Separate => (None, None, false),
         GuardMode::AfterWave(_)
         | GuardMode::CompatAfterWave(_)
         | GuardMode::Branches
@@ -513,14 +515,16 @@ pub(super) fn write(
         | GuardMode::Branches
         | GuardMode::NestedBranches
         | GuardMode::DirectExits
-        | GuardMode::CompatDirectExits => (Some(entry_limits(ir, &order, &pos)), None),
-        GuardMode::Split(site) => (None, Some(site)),
+        | GuardMode::CompatDirectExits => (Some(entry_limits(ir, &order, &pos)), None, false),
+        GuardMode::Split(site) => (None, Some(site), false),
+        GuardMode::CompatSplit(site) => (None, Some(site), true),
     };
     let mut guards = Vec::<Guard>::new();
     // At a mandatory join every lane still in the function is transferring
     // here. Emit the block unconditionally, including any synchronization.
     let mut skip_until = 0;
-    for (i, &b) in order.iter().enumerate() {
+    let mut i = 0;
+    while let Some(&b) = order.get(i) {
         let mut depth = 1 + 2 * active.len() + guards.len();
         if let Some(site) = split.as_ref().filter(|site| site.block == b) {
             // Bypassing lanes carry the common return's block ID. They do
@@ -537,6 +541,42 @@ pub(super) fn write(
             indented(out, site.barrier.trim_start(), depth);
         }
         let header = loops.get(&b);
+        if compat_split && active.is_empty() && guards.is_empty() {
+            if let Some(members) = header {
+                let has_split = split
+                    .as_ref()
+                    .is_some_and(|site| members.contains(&site.block));
+                let safe = !has_split
+                    && members.iter().all(|&m| {
+                        let blk = &ir.blocks[m];
+                        !matches!(blk.exit, crate::native_dxil::ir::Exit::Return)
+                            && !blk.code.iter().any(|inst| {
+                                matches!(
+                                    inst.op,
+                                    crate::native_dxil::ir::Op::Dx {
+                                        opcode: 80 | 244 | 245 | 246,
+                                        ..
+                                    }
+                                )
+                            })
+                    });
+                if safe {
+                    if let Some((body, to)) = lane_loop(ir, blocks, joins, loops, b) {
+                        if i < skip_until {
+                            indented(out, &format!("if (block_id == {b}u) {{"), depth);
+                        } else {
+                            indented(out, "{", depth);
+                        }
+                        indented(out, &body, depth + 1);
+                        indented(out, &format!("block_id = {to}u;"), depth + 1);
+                        indented(out, "}", depth);
+                        skip_until = skip_until.max(pos[to]);
+                        i += members.len();
+                        continue;
+                    }
+                }
+            }
+        }
         if let Some(limits) = limits.as_ref().filter(|_| i < skip_until && depth < 32) {
             // Do not cross any enclosing lexical scope. The natural-loop
             // proof guarantees that an earlier edge cannot enter the middle
@@ -609,6 +649,7 @@ pub(super) fn write(
                 break;
             }
         }
+        i += 1;
     }
     indented(out, "__builtin_unreachable();", 1);
     Ok(())
@@ -913,14 +954,15 @@ mod tests {
 
     fn render_mode(ir: &Shader, mode: GuardMode) -> String {
         let order = cfg::order(&ir.blocks).unwrap();
-        let loops = cfg::natural_loops(&ir.blocks, &order, &cfg::predecessors(&ir.blocks).unwrap())
-            .unwrap();
+        let pred = cfg::predecessors(&ir.blocks).unwrap();
+        let loops = cfg::natural_loops(&ir.blocks, &order, &pred).unwrap();
+        let joins = cfg::joins(&ir.blocks, &pred);
         let blocks: Vec<_> = (0..ir.blocks.len())
             .map(|i| format!("visit_{i}();"))
             .collect();
         let mut text = String::new();
         write(
-            &mut text, ir, &blocks, "return;", &order, &loops, mode, None,
+            &mut text, ir, &blocks, "return;", &order, &loops, &joins, mode, None,
         )
         .unwrap();
         assert_eq!(

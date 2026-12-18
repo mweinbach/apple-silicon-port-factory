@@ -27,8 +27,9 @@ fn accumulators(body: Vec<Exit>) -> Shader {
 
 fn render(ir: &Shader, plan: Option<&Plan>) -> String {
     let order = cfg::verify(ir).unwrap();
-    let loops =
-        cfg::natural_loops(&ir.blocks, &order, &cfg::predecessors(&ir.blocks).unwrap()).unwrap();
+    let pred = cfg::predecessors(&ir.blocks).unwrap();
+    let loops = cfg::natural_loops(&ir.blocks, &order, &pred).unwrap();
+    let joins = cfg::joins(&ir.blocks, &pred);
     let blocks: Vec<_> = (0..ir.blocks.len())
         .map(|i| format!("visit_{i}();"))
         .collect();
@@ -40,6 +41,7 @@ fn render(ir: &Shader, plan: Option<&Plan>) -> String {
         "return;",
         &order,
         &loops,
+        &joins,
         GuardMode::NestedBranches,
         plan,
     )
