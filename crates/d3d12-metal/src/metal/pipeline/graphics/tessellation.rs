@@ -358,7 +358,7 @@ impl Prepared {
                 desc.setMeshStaticLinkingDescriptor(Some(&linking));
             } else {
                 let name = tess::mesh_entry(e.output_primitive).map_err(|e| e.to_string())?;
-                let function = Retained::into_super(function_descriptor(&ds, name));
+                let function = specialized_function_descriptor(&ds, name, &e.ds, &[]);
                 desc.setMeshFunctionDescriptor(Some(&function));
             }
             // Link::validate checked the two stage names and both reflected sizes.

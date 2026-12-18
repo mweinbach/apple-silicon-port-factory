@@ -48,7 +48,7 @@ pub(super) fn build(
     let old = draw::vertex_check_name(&vs.function_name);
     let result = if names.containsObject(&NSString::from_str(&mesh)) {
         let desc = MTL4MeshRenderPipelineDescriptor::new();
-        desc.setMeshFunctionDescriptor(Some(&function_descriptor(lib, &mesh)));
+        desc.setMeshFunctionDescriptor(Some(&specialized_function_descriptor(lib, &mesh, vs, &[])));
         // Required for a fragmentless companion in a pass with color
         // attachments. The mesh also explicitly emits zero primitives.
         desc.setRasterizationEnabled(false);
@@ -65,7 +65,7 @@ pub(super) fn build(
         // Preserve the original contract for existing offline libraries.
         // A strict archive miss here must still propagate to the caller.
         let desc = MTL4RenderPipelineDescriptor::new();
-        desc.setVertexFunctionDescriptor(Some(&function_descriptor(lib, &old)));
+        desc.setVertexFunctionDescriptor(Some(&specialized_function_descriptor(lib, &old, vs, &[])));
         desc.setRasterizationEnabled(false);
         desc.setVertexDescriptor(raster.vertexDescriptor().as_deref());
         desc.setInputPrimitiveTopology(raster.inputPrimitiveTopology());

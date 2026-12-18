@@ -232,9 +232,6 @@ vertex PFOutput pf_vertex_main({args}) {{
                 .access
                 .iter()
                 .any(|a| a.write || a.atomic || a.raster_ordered || a.counter);
-        if self.early_depth || auto_early_depth {
-            s.push_str("[[early_fragment_tests]]\n");
-        }
         let stage = if self.vertex { "vertex" } else { "fragment" };
         let lut_scope = format!(
             "{}_{entry}",
@@ -247,6 +244,9 @@ vertex PFOutput pf_vertex_main({args}) {{
             }
         );
         super::super::memory::constant_declarations(s, ir, &lut_scope);
+        if self.early_depth || auto_early_depth {
+            s.push_str("[[early_fragment_tests]]\n");
+        }
         // Keep a caller-selected library name (including MSL keywords) separate
         // from internal identifiers. translate validates the spelling first.
         writeln!(
