@@ -94,11 +94,13 @@ impl IndexedPlacements {
         keep: &mut Pins,
     ) -> Result<(), String> {
         owner.pin(keep)?;
-        if let Some(p) = &owner.placement {
-            let r = p.range(Arc::as_ptr(owner) as usize);
-            Arc::make_mut(&mut self.slots).push((slot, r));
-            self.barriers = keep.activity.barriers();
-            self.depth_epoch = keep.depth.epoch;
+        if !super::compat_relaxed_placements() {
+            if let Some(p) = &owner.placement {
+                let r = p.range(Arc::as_ptr(owner) as usize);
+                Arc::make_mut(&mut self.slots).push((slot, r));
+                self.barriers = keep.activity.barriers();
+                self.depth_epoch = keep.depth.epoch;
+            }
         }
         Ok(())
     }
@@ -108,7 +110,7 @@ impl IndexedPlacements {
         index: u32,
         keep: &mut Pins,
     ) -> Result<(), String> {
-        if self.slots.is_empty() {
+        if self.slots.is_empty() || super::compat_relaxed_placements() {
             return Ok(());
         }
         let spans = keep

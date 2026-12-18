@@ -355,9 +355,10 @@ impl CommandList {
                 let desc_ok = !tracked.has_table_ops
                     || (stage.desc_layout_gen == cur_layout_gen
                         && stage.run_snaps.iter().all(|s| {
-                            s.stripe_mask == 0
-                                || crate::metal::descriptor::desc_stripe_sum(s.stripe_mask)
-                                    == s.stripe_sum
+                            (s.stripe_mask == 0 && s.base_gpu == 0)
+                                || (s.stripe_mask != 0
+                                    && crate::metal::descriptor::desc_stripe_sum(s.stripe_mask)
+                                        == s.stripe_sum)
                         }));
                 if desc_ok {
                     stage.root_bind_gen = root.bind_gen;
@@ -380,11 +381,12 @@ impl CommandList {
             && stage.uav_tok_end == uav_len
             && stage.tokens.len() == total_len
             && stage.slot_keys.len() == total_len;
-        let can_skip_runs = can_reuse_keys
+        let snaps_ok = header_ok
             && stage.run_snaps_valid
             && stage.uav_run_end == uav_runs
             && stage.run_snaps.len() == total_runs
             && (!tracked.has_table_ops || stage.desc_layout_gen == cur_layout_gen);
+        let can_skip_runs = can_reuse_keys && snaps_ok;
         if !can_reuse_keys {
             if stage.tokens.len() != total_len {
                 stage.tokens.resize(total_len, 0);
@@ -393,10 +395,13 @@ impl CommandList {
                 stage.slot_keys.resize(total_len, 0);
             }
         }
-        if !can_skip_runs && stage.run_snaps.len() != total_runs {
-            stage
-                .run_snaps
-                .resize(total_runs, crate::metal::pipeline::TableRunSnap::ZERO);
+        if !snaps_ok {
+            stage.run_snaps.fill(crate::metal::pipeline::TableRunSnap::ZERO);
+            if stage.run_snaps.len() != total_runs {
+                stage
+                    .run_snaps
+                    .resize(total_runs, crate::metal::pipeline::TableRunSnap::ZERO);
+            }
         }
         let u_out = if need_uav {
             plans.uav.extract_and_resolve_compact_incremental(
@@ -2567,7 +2572,8 @@ mod tests {
         let bg = res_buf_gen();
         let tg = res_tex_gen();
 
-        // 1) Cold populate PS stage -> caches `buf_a` and arms `fast_gen_valid`.
+        // 1) Cold populate PS stage -> caches `buf_a` without touching `DESC_STRIPES` yet
+        //    (2-hit hysteresis avoids polling stripes on single-use per-draw tables).
         CommandList::resolve_gfx_stage_cached(
             &mut cache.ps, &mut cache.prev_exact, &mut cache.prev_uav,
             &mut va_cache, &mut tex_cache, &mut scratch,
@@ -2577,6 +2583,14 @@ mod tests {
         assert!(cache.ps.fast_gen_valid);
         assert!(cache.ps.run_snaps_valid);
         assert_eq!(cache.ps.run_snaps.len(), 1);
+        assert_eq!(cache.ps.run_snaps[0].stripe_mask, 0);
+        assert_eq!(cache.ps.run_snaps[0].base_gpu, sv.gpu_base);
+        // Second draw on the same `base_gpu` arms the stripe snapshot.
+        CommandList::resolve_gfx_stage_cached(
+            &mut cache.ps, &mut cache.prev_exact, &mut cache.prev_uav,
+            &mut va_cache, &mut tex_cache, &mut scratch,
+            7, &ps_acc, &ps_plans, false, &root, heap0, sv.gpu_base, bg, tg, true, false, false,
+        );
         assert_ne!(cache.ps.run_snaps[0].stripe_mask, 0);
         let g1 = cache.ps.exact_gen;
 

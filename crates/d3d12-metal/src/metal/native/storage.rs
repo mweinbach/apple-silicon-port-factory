@@ -6,17 +6,28 @@
 use super::guarded::Shared;
 use objc2_metal::MTLBuffer;
 use std::{
+    cell::RefCell,
     ptr::NonNull,
     sync::{Arc, Mutex},
 };
 
-const PAGE: usize = 64 * 1024;
+const PAGE: usize = 256 * 1024;
 const ALIGN: usize = 256;
-// Cover concurrent per-command-list `Roots` and per-submission `Published`
-// tails across multiple frames in flight (at most 32 MiB, allocated on demand).
-const MAX_POOLED_PAGES: usize = 512;
+// Cover concurrent thread-local tails and in-flight GPU completion holds across
+// frames (at most 64 MiB, allocated on demand) while pooling large tables too.
+const MAX_POOLED_PAGES: usize = 256;
 
-// Reuse already-resident 64 KiB shared pages after the last `Arc<Page>` (and
+thread_local! {
+    // Share one bump-allocated 256 KiB tail per recording/submission thread so
+    // dozens of small command lists do not each pin a mostly-empty page.
+    static SHARED_PAGES: RefCell<Pages> = const { RefCell::new(Pages { tail: None }) };
+}
+
+pub(super) fn reserve_shared(bytes: usize) -> Result<Region, String> {
+    SHARED_PAGES.with(|pages| pages.borrow_mut().reserve(bytes))
+}
+
+// Reuse already-resident 256 KiB shared pages after the last `Arc<Page>` (and
 // its queue completion hold) drops, avoiding per-dispatch `MTLBuffer` creation
 // and `MTLResidencySet` churn. `Weak<Page>` still expires on `Page::drop`.
 struct Pooled(Shared);

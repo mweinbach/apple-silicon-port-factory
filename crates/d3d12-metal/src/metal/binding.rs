@@ -984,18 +984,36 @@ impl RootState {
         if let Some(written) = &mut self.written {
             written.mark(idx, dest, values.len() as u32);
         }
-        if dedup {
+        #[cfg(target_endian = "little")]
+        {
             let base = p.offset as usize + (dest as usize) * 4;
-            let unchanged = values.iter().enumerate().all(|(k, v)| {
-                let o = base + k * 4;
-                args.bytes.get(o..o + 4) == Some(&v.to_le_bytes())
-            });
-            if unchanged {
+            let byte_len = values.len() * 4;
+            let src = unsafe { core::slice::from_raw_parts(values.as_ptr() as *const u8, byte_len) };
+            if dedup && args.bytes.get(base..base + byte_len) == Some(src) {
                 super::encstats::inc(&super::encstats::c::enc_state_skip);
                 return Ok(());
             }
+            if let Some(dst) = args.bytes.get_mut(base..base + byte_len) {
+                dst.copy_from_slice(src);
+            } else {
+                args.set_constants(rs.layout(), idx, dest, values);
+            }
         }
-        args.set_constants(rs.layout(), idx, dest, values);
+        #[cfg(not(target_endian = "little"))]
+        {
+            if dedup {
+                let base = p.offset as usize + (dest as usize) * 4;
+                let unchanged = values.iter().enumerate().all(|(k, v)| {
+                    let o = base + k * 4;
+                    args.bytes.get(o..o + 4) == Some(&v.to_le_bytes())
+                });
+                if unchanged {
+                    super::encstats::inc(&super::encstats::c::enc_state_skip);
+                    return Ok(());
+                }
+            }
+            args.set_constants(rs.layout(), idx, dest, values);
+        }
         if idx < 64 && (self.param_u64_mask & (1u64 << idx)) != 0 {
             let off = p.offset as usize;
             if let Some(slice) = args.bytes.get(off..off + 8) {

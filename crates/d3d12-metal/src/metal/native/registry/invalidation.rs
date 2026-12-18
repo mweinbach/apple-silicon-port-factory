@@ -413,6 +413,16 @@ pub(super) struct Pending {
     gap: Option<Arc<()>>,
 }
 
+impl Pending {
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.demands.is_empty()
+            && self.batch.is_none()
+            && self.writes.is_empty()
+            && self.gap.is_none()
+    }
+}
+
 // This list is local to the admission attempt, never the reusable recording.
 pub(in crate::metal::native) struct Writes(Vec<Write>);
 

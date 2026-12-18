@@ -283,6 +283,13 @@ pub(super) struct Pending {
     staged: Vec<Staged>,
 }
 
+impl Pending {
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.counters.is_empty() && self.staged.is_empty()
+    }
+}
+
 struct Staged {
     point: Arc<Point>,
     cut: usize,

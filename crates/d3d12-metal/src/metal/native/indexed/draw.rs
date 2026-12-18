@@ -58,9 +58,9 @@ pub(in crate::metal) fn record(
     }
     let image = image.ok_or("missing indexed draw root")?;
     let stride = image.len().next_multiple_of(256);
-    let buffer = roots
-        .pages
-        .reserve(2 * stride + SLOTS * (size_of::<Dispatch>() + size_of::<Status>()))?;
+    let buffer = crate::metal::native::storage::reserve_shared(
+        2 * stride + SLOTS * (size_of::<Dispatch>() + size_of::<Status>()),
+    )?;
     let gpu = buffer.address();
     let tag = (gpu + 2 * stride as u64) | TAG;
     // The bound and original images do not overlap. Only the former

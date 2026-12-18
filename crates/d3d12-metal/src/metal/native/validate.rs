@@ -147,7 +147,21 @@ impl Plan {
                 if trace_fragment {
                     keep.begin_fragment_reads(ordinal);
                 }
-                let mut aliases = Aliases::for_group(group);
+                let compat_group = super::compat_relaxed_placements()
+                    && !group.is_empty()
+                    && group.iter().all(|c| c.compat);
+                let skip_alias_spans = compat_group
+                    && projection.is_none()
+                    && indexed.is_none()
+                    && draw.is_none()
+                    && tables.as_ref().is_none_or(|t| t.copy.is_none());
+                let mut aliases = if skip_alias_spans {
+                    let mut a = Aliases::default();
+                    a.disable_spans();
+                    a
+                } else {
+                    Aliases::for_group(group)
+                };
                 // Both dispatch paths record the final tables. The indirect
                 // path also contributes the argument and count buffer spans.
                 aliases.compute_dispatch = matches!(kind, GroupKind::Compute | GroupKind::IndirectCompute);
@@ -189,20 +203,66 @@ impl Plan {
                 if let Some(args) = empty {
                     keep.stage_shader_accesses(args);
                 }
-                // Resolve the actual, narrowed sampler rows under this same
-                // lock before any image (including a private projection).
-                let checks = group.iter().enumerate();
-                let samplers = checks.clone().filter(|(_, c)| c.access.kind == Kind::Sampler);
-                for (row, check) in samplers.chain(checks.filter(|(_, c)| c.access.kind != Kind::Sampler)) {
-                    if draw.is_some() && check.access.indexed_draw.is_some() {
-                        continue;
+                // When an unguarded `Profile::Compat` compute group runs solely
+                // for sibling-view dimension projections, admit only candidate
+                // rows here while keeping the full `group` intact so
+                // `tables::Selection::publish` still copies every sibling slot
+                // if a projection activates.
+                let proj_only = compat_group
+                    && kind == GroupKind::Compute
+                    && handoff.is_none()
+                    && tiles.is_none()
+                    && empty.is_none()
+                    && line_heap.is_none()
+                    && projection.is_none()
+                    && inactive.is_none()
+                    && indexed.is_none()
+                    && draw.is_none()
+                    && !trace_images
+                    && !trace_colors
+                    && !trace_fragment
+                    && !trace_color_reader
+                    && group.iter().all(|c| {
+                        !c.access.guarded_index()
+                            && !c.access.guarded_heap()
+                            && c.access.mip_guard.is_none()
+                            && c.access.inactive.is_none()
+                            && c.access.kind != Kind::AccelerationStructure
+                            && !c.access.raster_ordered
+                            && c.access.heap_lod_samplers.is_empty()
+                            && !c.heap_dimensions
+                            && c.axis == super::axis::Use::Ordinary
+                    });
+                if proj_only {
+                    for (row, check) in group.iter().enumerate() {
+                        let a = &check.access;
+                        if super::array_uav::fixed(a)
+                            || super::cube::sampled(a)
+                            || super::cube::array_sampled(a)
+                            || super::slice::fixed_read(a)
+                            || check.r32.is_some()
+                        {
+                            check
+                                .admit_inner(row, live, keep, &mut aliases, true)
+                                .map_err(|e| check.diagnostic(e))?;
+                        }
                     }
-                    if indexed.is_some() && check.access.guarded_index() {
-                        continue;
+                } else {
+                    // Resolve the actual, narrowed sampler rows under this same
+                    // lock before any image (including a private projection).
+                    let checks = group.iter().enumerate();
+                    let samplers = checks.clone().filter(|(_, c)| c.access.kind == Kind::Sampler);
+                    for (row, check) in samplers.chain(checks.filter(|(_, c)| c.access.kind != Kind::Sampler)) {
+                        if draw.is_some() && check.access.indexed_draw.is_some() {
+                            continue;
+                        }
+                        if indexed.is_some() && check.access.guarded_index() {
+                            continue;
+                        }
+                        check
+                            .admit(row, live, keep, &mut aliases)
+                            .map_err(|e| check.diagnostic(e))?;
                     }
-                    check
-                        .admit(row, live, keep, &mut aliases)
-                        .map_err(|e| check.diagnostic(e))?;
                 }
                 // Resolve directories against the complete ordinary write
                 // set. A dense directory adds checked root consumers of its
@@ -248,9 +308,6 @@ impl Plan {
                         .publish(args, &self.roots, group, live, keep)
                         .map_err(|e| format!("native descriptor admission: {e}"))?;
                 }
-                let compat_group = super::compat_relaxed_placements()
-                    && !group.is_empty()
-                    && group.iter().all(|c| c.compat);
                 if let Some(args) = projection {
                     let original = aliases.projection.take().ok_or("missing mip selection")?
                         .publish(args, &mut aliases, keep, compat_group)
@@ -308,10 +365,21 @@ impl Check {
         keep: &mut Pins,
         aliases: &mut Aliases,
     ) -> Result<(), String> {
+        self.admit_inner(row, live, keep, aliases, false)
+    }
+
+    fn admit_inner(
+        &self,
+        row: usize,
+        live: &Registry,
+        keep: &mut Pins,
+        aliases: &mut Aliases,
+        proj_only: bool,
+    ) -> Result<(), String> {
         match self.source {
             Source::Root(address) => self.root(address, live, keep, aliases),
             Source::Static(ref saved) => {
-                self.descriptor(row, saved.entry, self.access.binding, None, live, keep, aliases)
+                self.descriptor(row, saved.entry, self.access.binding, None, live, keep, aliases, proj_only)
             }
             Source::Table { heap, table } => {
                 for (index, address, slot) in
@@ -339,7 +407,7 @@ impl Check {
                             Binding::Heap { .. } => Binding::Heap { index },
                             _ => return Err("invalid table binding".into()),
                         };
-                        self.descriptor(row, slot, binding, Some(address), live, keep, aliases)
+                        self.descriptor(row, slot, binding, Some(address), live, keep, aliases, proj_only)
                     };
                     result.map_err(|e| {
                         let heap = heap.base;
@@ -454,6 +522,7 @@ impl Check {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn descriptor(
         &self,
         row: usize,
@@ -463,6 +532,7 @@ impl Check {
         live: &Registry,
         keep: &mut Pins,
         aliases: &mut Aliases,
+        proj_only: bool,
     ) -> Result<(), String> {
         let a = &self.access;
         let origin = Origin::descriptor(row, binding);
@@ -542,15 +612,83 @@ impl Check {
             && super::typed_buffer::raw_reader(self.producer, self.stage, a, self.raw_read_mode());
         // Non-null texture atomics require the stronger check_atomic_texture
         // below. It includes the compiler's normal slot checks.
-        if !typed_raw && !check_stride
+        if !proj_only
+            && !typed_raw
+            && !check_stride
             && (slot == Slot::NULL || !a.atomic || a.kind.texture_component().is_none())
         {
             a.check_descriptor(&filter_slot)
                 .map_err(|e| e.to_string())?;
         }
         if slot == Slot::NULL {
-            if aliases.tables.as_ref().is_some_and(|t| t.array_uav(self)) {
+            if !proj_only && aliases.tables.as_ref().is_some_and(|t| t.array_uav(self)) {
                 live.check_array_null(address, self)?;
+            }
+            return Ok(());
+        }
+        if proj_only {
+            let Some(generation) = exact else {
+                return Ok(());
+            };
+            if slot.texture_view_id == 0 || aliases.tables.is_none() {
+                return Ok(());
+            }
+            let (resource, view) = live.view_for_projection(a.class, slot, generation)?;
+            let owner = std::sync::Arc::as_ptr(resource) as usize;
+            if let (
+                Some(tables),
+                View::Texture {
+                    ty,
+                    dxgi,
+                    depth: false,
+                    plane_source: None,
+                    readable: true,
+                    projection_swizzle: Some(swizzle),
+                    whole_2d,
+                    mips,
+                    slices,
+                    ..
+                },
+            ) = (&mut aliases.tables, view)
+            {
+                if self.r32 == Some(r32::Access::Load) {
+                    tables.uint_loads.push(generation);
+                }
+                let projection = match *ty {
+                    Texture::TypeCubeArray => super::cube::projection(self).filter(|p| *p == Projection::Cube),
+                    Texture::TypeCube => super::cube::projection(self).filter(|p| *p == Projection::CubeArray),
+                    Texture::Type2DArray if slices.1 == 1
+                        && super::slice::compatible(self, *dxgi) == Some(Projection::Image) => Some(Projection::Image),
+                    Texture::Type2D if super::slice::compatible(self, *dxgi) == Some(Projection::Array) => Some(Projection::Array),
+                    Texture::Type2D if tables.array_uav(self) => Some(Projection::ArrayUav),
+                    Texture::Type2D if *dxgi == 42 && *whole_2d && *swizzle == SWIZZLE_IDENTITY
+                        && self.r32 == Some(r32::Access::Sample) => Some(Projection::Float(generation)),
+                    _ => None,
+                };
+                if let Some(projection) = projection {
+                    resource.pin(keep)?;
+                    if projection != Projection::ArrayUav {
+                        let effective = if matches!(projection, Projection::Float(_)) { 41 } else { *dxgi };
+                        format(self, a.kind.texture_component().unwrap(), effective, false, false)?;
+                    }
+                    let id = keep.retype(
+                        owner,
+                        slot.texture_view_id,
+                        ViewKey {
+                            format: format::info(*dxgi).mtl.0,
+                            ty: ty.0,
+                            mips: *mips,
+                            slices: *slices,
+                            swizzle: *swizzle,
+                            min_lod_bits: slot.metadata as u32,
+                        },
+                        projection,
+                    )?;
+                    tables.insert(binding, projection, id)?;
+                    if projection != Projection::ArrayUav {
+                        aliases.texture_from(owner, *mips, *slices, Mode::Read, origin);
+                    }
+                }
             }
             return Ok(());
         }

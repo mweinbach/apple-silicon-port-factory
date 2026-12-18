@@ -144,7 +144,7 @@ impl Plan {
         if image.0.width() != src.width() || image.0.height() != src.height() {
             return None;
         }
-        let record = self.roots.pages.reserve(size_of::<Snapshot>()).ok()?;
+        let record = crate::metal::native::storage::reserve_shared(size_of::<Snapshot>()).ok()?;
         let address = record.address();
         if address == 0 || address & 7 != 0 {
             return None;

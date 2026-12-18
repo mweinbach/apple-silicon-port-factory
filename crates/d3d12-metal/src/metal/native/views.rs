@@ -181,6 +181,22 @@ pub(in crate::metal) fn note_texture(
     swizzle: u32,
 ) -> Option<registry::Generation> {
     let reg = r.native.as_ref()?;
+    let marked = !writable && registry::native_sampler_layout();
+    let memo_key = registry::TexViewKey {
+        writable,
+        marked,
+        has_desc: desc.is_some(),
+        desc: desc.copied().unwrap_or([0u8; 40]),
+        bytes,
+        ty: ty.0,
+        fmt: fmt.0,
+        mips,
+        slices,
+        swizzle,
+    };
+    if let Some(gen_id) = reg.cached_tex_view(&memo_key) {
+        return Some(gen_id);
+    }
     let fact = (|| {
         let t = r.texture().ok_or("missing texture backing")?;
         // A D3D 1D view and a one-row D3D 2D view have identical Metal
@@ -190,7 +206,6 @@ pub(in crate::metal) fn note_texture(
         // The publication key includes the full slot. Authenticate the
         // mapped border colors here as well, including logical lines and
         // indexed reads that can later reuse this exact publication.
-        let marked = !writable && registry::native_sampler_layout();
         let expected = crate::metal::views::packed_metadata(fmt, metal_type, swizzle, marked);
         if slot(bytes).metadata >> 32 != expected >> 32 {
             return Err("texture metadata disagrees with the live format or mapping");
@@ -422,7 +437,9 @@ pub(in crate::metal) fn note_texture(
             atomic,
         })
     })();
-    Some(reg.view(class(writable), slot(bytes), fact))
+    let gen_id = reg.view(class(writable), slot(bytes), fact);
+    reg.cache_tex_view(memo_key, gen_id);
+    Some(gen_id)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

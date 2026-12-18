@@ -7,7 +7,7 @@ use super::{
     record::{Check, Source},
     registry::{Generation, Pins, Registry},
     slice,
-    storage::{Page, Pages, Region},
+    storage::{self, Page, Region},
     Group, GroupKind,
 };
 use dxil_metal::{native_dxil::Binding, runtime::DescriptorTableEntry as Slot};
@@ -24,7 +24,6 @@ pub(super) use half::shared_filter;
 // list-local vector so each draw needs neither a box nor a Metal allocation.
 #[derive(Default)]
 pub(in crate::metal) struct Roots {
-    pub(super) pages: Pages,
     originals: Vec<u8>,
 }
 
@@ -40,7 +39,7 @@ pub(in crate::metal) struct Arguments {
 
 impl Roots {
     pub(super) fn record(&mut self, group: &mut Group, image: &[u8]) -> Result<u64, String> {
-        let buffer = self.pages.reserve(image.len())?;
+        let buffer = storage::reserve_shared(image.len())?;
         let address = buffer.address();
         group.tables = Some(self.capture(buffer, image, None));
         Ok(address)
@@ -105,7 +104,6 @@ pub(super) fn record_dispatch(
 pub(super) struct Published {
     roots: Vec<Arc<Page>>,
     copies: Vec<Arc<Page>>,
-    pages: Pages,
     patches: Vec<(usize, u64)>,
 }
 
@@ -114,7 +112,7 @@ impl Published {
         let bytes = count
             .checked_mul(size_of::<Slot>())
             .ok_or("private table size overflow")?;
-        let copy = self.pages.reserve(bytes)?;
+        let copy = storage::reserve_shared(bytes)?;
         copy.pin(&mut self.copies);
         Ok(copy)
     }

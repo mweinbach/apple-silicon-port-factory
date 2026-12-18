@@ -20,6 +20,16 @@ impl Generation {
             .expect("native registration generation exhausted");
         Self(NonZeroU64::new(id).unwrap())
     }
+
+    #[inline(always)]
+    pub(super) fn get(self) -> u64 {
+        self.0.get()
+    }
+
+    #[inline(always)]
+    pub(super) fn from_raw(raw: u64) -> Option<Self> {
+        NonZeroU64::new(raw).map(Self)
+    }
 }
 
 #[derive(PartialEq)]
@@ -29,7 +39,7 @@ pub(super) enum Fact {
 }
 
 pub(super) struct Publication {
-    generation: Generation,
+    pub(super) generation: Generation,
     pub(super) owner: Arc<Resident>,
     pub(super) fact: Fact,
 }

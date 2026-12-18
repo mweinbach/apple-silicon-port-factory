@@ -217,12 +217,8 @@ impl CommandList {
             pso.admission_probe()
         };
         if admit_native {
-            self.record_native_bindings(
-                crate::metal::native::GroupKind::Compute,
-                &pso.rs,
-                [pso.shader.as_ref()],
-                &[],
-            )?;
+            let compat_proj_only = pso.is_compat_compute() && pso.axis.is_none();
+            self.record_native_compute_bindings(&pso.rs, pso.shader.as_ref(), compat_proj_only)?;
             if let Some(probe) = admission_probe {
                 if let Some(plan) = self.native_checks.as_mut() {
                     plan.set_admission_probe(probe);
@@ -247,7 +243,7 @@ impl CommandList {
         let root = self.flush_root(true)?;
         let compat_tight = admit_native
             && crate::metal::native::compat_relaxed_placements()
-            && crate::metal::native::policy::is_compat_compute_shader(&pso.shader)
+            && pso.is_compat_compute()
             && pso.axis.is_none()
             && indirect.is_none()
             && !self.pending_depth();
@@ -974,7 +970,7 @@ impl CommandList {
             self.bind_table(address);
         } else {
             let mut spec_flags = if indirect.is_none() && native && pso.has_native_spec() {
-                if crate::metal::native::policy::is_compat_compute_shader(&pso.shader) {
+                if pso.is_compat_compute() {
                     // Static `PF_SPEC_COMPAT_BAKED` bits are baked into the MSL at
                     // Tier-1 compile time; skip the per-dispatch `LIVE` lock read.
                     if admit_native { 0 } else { pso.direct_wrapper_flags() }

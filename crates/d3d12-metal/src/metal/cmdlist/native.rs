@@ -181,12 +181,14 @@ impl CommandList {
             stages,
             patches,
             direct,
+            false,
         )
     }
 
     // Only ordinary direct draws bind the optional private resource heap.
     // ROV fragments have a separate argument table. Indirect work can patch
     // arguments and has its own validation and binding path.
+    #[inline]
     pub(super) fn record_native_direct(
         &mut self,
         indexed: bool,
@@ -203,7 +205,9 @@ impl CommandList {
             if !native || self.native_checks.is_some() {
                 self.opaque_depth_work();
             }
-            self.finish_native_reads();
+            if !self.rp_sync.native_attachments.is_empty() || self.rp_sync.native_shared {
+                self.finish_native_reads();
+            }
             return Ok((None, 0..0, None));
         }
         let start = self.native_checks.as_ref().map_or(0, |p| p.checks.len());
@@ -420,7 +424,24 @@ impl CommandList {
         shaders: impl IntoIterator<Item = &'a CompiledShader>,
         patches: &[RootPatch],
     ) -> Result<(), String> {
-        self.record_group(kind, rs, shaders, patches, false)?;
+        self.record_group(kind, rs, shaders, patches, false, false)?;
+        Ok(())
+    }
+
+    pub(super) fn record_native_compute_bindings<'a>(
+        &mut self,
+        rs: &RootSignature,
+        shader: &'a CompiledShader,
+        compat_projection_only: bool,
+    ) -> Result<(), String> {
+        self.record_group(
+            native::GroupKind::Compute,
+            rs,
+            [shader],
+            &[],
+            false,
+            compat_projection_only,
+        )?;
         Ok(())
     }
 
@@ -431,6 +452,7 @@ impl CommandList {
         shaders: impl IntoIterator<Item = &'a CompiledShader>,
         patches: &[RootPatch],
         direct: bool,
+        compat_projection_only: bool,
     ) -> Result<Range<usize>, String> {
         if !self.open {
             return Err("native work requires an open command list".into());
@@ -445,10 +467,23 @@ impl CommandList {
         };
         let target = targets.as_ref().filter(|_| direct)
             .and_then(|(_, (rtvs, count))| self.copy_target(&rtvs[..*count]));
-        let plan = self.native_checks.get_or_insert_with(Default::default);
+        let plan = self.native_checks.get_or_insert_with(|| {
+            let mut p = native::Plan::default();
+            p.checks.reserve(64);
+            p.steps.reserve(16);
+            Box::new(p)
+        });
         let checks = &mut plan.checks;
         let start = checks.len();
-        if let Err(e) = native::record(checks, root, self.native_heaps.0, rs, shaders, patches) {
+        if let Err(e) = native::record_with(
+            checks,
+            root,
+            self.native_heaps.0,
+            rs,
+            shaders,
+            patches,
+            compat_projection_only,
+        ) {
             checks.truncate(start);
             return Err(e);
         }

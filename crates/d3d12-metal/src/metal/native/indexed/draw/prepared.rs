@@ -104,7 +104,7 @@ impl Plan {
         {
             return None;
         }
-        let record = self.roots.pages.reserve(size_of::<Route>()).ok()?;
+        let record = crate::metal::native::storage::reserve_shared(size_of::<Route>()).ok()?;
         let address = record.address();
         if address == 0 || address & 15 != 0 {
             return None;

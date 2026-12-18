@@ -38,7 +38,7 @@ use activity::{Activity, Range};
 use crate::metal::{
     descriptor::{heap_kind, DescriptorHeap},
     device,
-    resource::{MtlBuffer, MtlTexture, Resource},
+    resource::{MtlBuffer, MtlTexture, Resource, U64MixHasher},
     view_pool::{self, PoolSlot},
 };
 use crate::types::resource_flags;
@@ -49,8 +49,9 @@ use objc2::{rc::Retained, runtime::ProtocolObject, Message};
 use objc2_metal::{MTLAllocation, MTLBuffer, MTLTextureUsage};
 use std::{
     collections::{BTreeMap, HashMap},
+    hash::BuildHasherDefault,
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
         Arc, Mutex, OnceLock, RwLock, RwLockReadGuard, Weak,
     },
 };
@@ -117,23 +118,50 @@ const fn relaxed_placements_for(
         && matches!(profile, dxil_metal::native_dxil::Profile::Compat)
 }
 
+#[repr(align(128))]
+struct AlignedAtomicU8(AtomicU8);
+
+// Cache-line isolated from `LIVE` so registry locking on other threads never
+// invalidates the hot `write_cbv` / `copy` compat-mode check.
+static RELAXED_PLACEMENTS: AlignedAtomicU8 = AlignedAtomicU8(AtomicU8::new(0));
+
+#[cold]
+#[inline(never)]
+fn init_compat_relaxed_placements() -> bool {
+    let profile = dxil_metal::native_dxil::Profile::from_env()
+        .unwrap_or(dxil_metal::native_dxil::Profile::Strict);
+    let on = relaxed_placements_for(super::policy::AdmissionMode::active(), profile);
+    RELAXED_PLACEMENTS
+        .0
+        .store(if on { 2 } else { 1 }, Ordering::Relaxed);
+    on
+}
+
 /// True when `Profile::Compat` runs with dynamic/off admission so placed-
 /// resource aliasing follows the MSC Metal 4 barrier path instead of strict
 /// per-submission D3D12 aliasing-barrier and depth-history tracking.
 /// `Profile::Strict` (the default), `Profile::DebugFaults`, and
 /// `PORT_NATIVE_ADMISSION=strict` always return `false`.
-#[inline]
+#[inline(always)]
 pub(in crate::metal) fn compat_relaxed_placements() -> bool {
-    static RELAXED: OnceLock<bool> = OnceLock::new();
-    *RELAXED.get_or_init(|| {
-        let profile = dxil_metal::native_dxil::Profile::from_env()
-            .unwrap_or(dxil_metal::native_dxil::Profile::Strict);
-        relaxed_placements_for(super::policy::AdmissionMode::active(), profile)
-    })
+    match RELAXED_PLACEMENTS.0.load(Ordering::Relaxed) {
+        2 => true,
+        1 => false,
+        _ => init_compat_relaxed_placements(),
+    }
 }
 
 pub(super) fn strict_native() -> bool {
     native_policy() && !compat_relaxed_placements()
+}
+
+#[inline]
+pub(super) fn trust_managed_bytes() -> bool {
+    #[cfg(target_os = "macos")]
+    if crate::metal::dispatch_snapshot::registering_native_replay() {
+        return false;
+    }
+    compat_relaxed_placements()
 }
 
 /// One lease for the backing allocation and all its views. The original
@@ -158,7 +186,7 @@ pub(in crate::metal) struct Resident {
     // Typed parent for a checked, submission-time whole depth copy. Its
     // lifetime is the registration's. History itself owns only weak IDs.
     depth_parent: Option<Retained<MtlTexture>>,
-    published: Mutex<HashMap<u64, PublishedView>>,
+    published: Mutex<FastMap<u64, PublishedView>>,
     retired: OnceLock<(Vec<Retained<MtlTexture>>, Vec<PoolSlot>)>,
 }
 
@@ -211,10 +239,12 @@ impl Resident {
         }
         let id = Arc::as_ptr(self) as usize;
         // A lease alone says nothing about simultaneous or ordered accesses.
-        if let Some(placement) = &self.placement {
-            placement.check(id, keep, accesses_storage)?;
-            if accesses_storage {
-                keep.depth.touch(placement.range(id));
+        if !compat_relaxed_placements() {
+            if let Some(placement) = &self.placement {
+                placement.check(id, keep, accesses_storage)?;
+                if accesses_storage {
+                    keep.depth.touch(placement.range(id));
+                }
             }
         }
         keep.allocations
@@ -264,7 +294,7 @@ pub(super) struct Pins {
     copy_warning: Option<Box<draw_copy::Warning>>,
     dispatch: Option<placement::Spans>,
     activity: Activity,
-    allocations: HashMap<usize, Arc<Resident>>,
+    allocations: FastMap<usize, Arc<Resident>>,
     pub(super) visible_chunks: usize,
     pub(super) tables: super::tables::Published,
     pub(super) line_heaps: Vec<Arc<super::line::Heap>>,
@@ -335,7 +365,7 @@ impl BoundHeap {
 /// Acquire a shared read guard on the live registry if initialized.
 #[inline]
 pub(super) fn live_read() -> Option<RwLockReadGuard<'static, Registry>> {
-    LIVE.get().map(|l| l.read().unwrap())
+    live_cell().get().map(|l| l.read().unwrap())
 }
 
 pub(in crate::metal) fn bound_heaps(bases: [u64; 2]) -> [BoundHeap; 2] {
@@ -346,24 +376,24 @@ pub(in crate::metal) fn bound_heaps(bases: [u64; 2]) -> [BoundHeap; 2] {
     }
 }
 
+type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<U64MixHasher>>;
+
 #[derive(Default)]
 pub(super) struct Registry {
-    heaps: HashMap<u64, HeapRecord>,
+    heaps: FastMap<u64, HeapRecord>,
     // One weak generation per eligible placed image, even before any
     // view is published. The heap tracker owns the matching alias flag.
-    placed_images: HashMap<usize, RecordedResource>,
+    placed_images: FastMap<usize, RecordedResource>,
     buffers: BTreeMap<u64, Vec<(u64, Arc<Resident>)>>,
     // Bounds the backwards search for a larger enclosing placed buffer.
     // A high-water mark also works after its original owner retires.
     longest_placed_buffer: u64,
-    views: HashMap<Key, Publications>,
-    resource_heaps: resource_heap::Heaps,
-    pub(super) samplers: HashMap<Slot, Result<super::views::SamplerFact, &'static str>>,
+    views: FastMap<Key, Publications>,
+    pub(super) samplers: FastMap<Slot, Result<super::views::SamplerFact, &'static str>>,
     // views::sampler_state retains every state for the life of the process.
     // This append-only map assigns each opaque Metal ID its first publication
     // ordinal, independent of guest slot writes and descriptor descriptions.
-    sampler_ids: HashMap<u64, usize>,
-    sampler_heaps: sampler_heap::Heaps,
+    sampler_ids: FastMap<u64, usize>,
 }
 
 impl Registry {
@@ -454,16 +484,28 @@ fn sampler_visibility_follows_first_publication_of_the_opaque_id() {
     assert!(r.check_sampler_id(4, usize::MAX).is_err());
 }
 
-static LIVE: OnceLock<RwLock<Registry>> = OnceLock::new();
+#[repr(align(128))]
+struct AlignedLive(OnceLock<RwLock<Registry>>);
+
+static LIVE_CELL: AlignedLive = AlignedLive(OnceLock::new());
+static LIVE_RESOURCE_HEAPS: slot_writes::SharedHeaps<resource_heap::Write> =
+    slot_writes::SharedHeaps::new();
+static LIVE_SAMPLER_HEAPS: slot_writes::SharedHeaps<super::views::SamplerFact> =
+    slot_writes::SharedHeaps::new();
+
+#[inline(always)]
+pub(super) fn live_cell() -> &'static OnceLock<RwLock<Registry>> {
+    &LIVE_CELL.0
+}
 
 pub(super) fn recording_views() -> bool {
     // An isolated replay can register its images and heaps in a temporary
     // scope, then record the timed command after leaving that scope.
-    LIVE.get().is_some() || enabled()
+    live_cell().get().is_some() || enabled()
 }
 
 pub(super) fn registry() -> &'static RwLock<Registry> {
-    LIVE.get_or_init(Default::default)
+    live_cell().get_or_init(Default::default)
 }
 
 pub(in crate::metal) fn register_heap(b: &MtlBuffer, kind: u32, count: u32) {
@@ -500,20 +542,37 @@ pub(in crate::metal) fn register_heap(b: &MtlBuffer, kind: u32, count: u32) {
 pub(in crate::metal) fn unregister_heap(base: u64, cpu: usize) -> bool {
     // A registered heap may be released outside the scope that enabled
     // tracking. Its actual registration determines who owns residency.
-    let Some(live) = LIVE.get() else { return false };
+    let Some(live) = live_cell().get() else { return false };
     let mut live = live.write().unwrap();
     // Retire CPU staging ranges too. Admission must never see a visible
     // heap after its slot history has been discarded.
-    live.resource_heaps.forget(cpu);
-    live.sampler_heaps.forget(cpu);
+    LIVE_RESOURCE_HEAPS.forget(cpu);
+    LIVE_SAMPLER_HEAPS.forget(cpu);
     let heap = live.heaps.remove(&base);
     drop(live);
     heap.is_some()
 }
 
+const MAX_TEX_VIEW_MEMO: usize = 8;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::metal::native) struct TexViewKey {
+    pub writable: bool,
+    pub marked: bool,
+    pub has_desc: bool,
+    pub desc: [u8; 40],
+    pub bytes: crate::metal::views::Entry,
+    pub ty: usize,
+    pub fmt: usize,
+    pub mips: (u32, u32),
+    pub slices: (u32, u32),
+    pub swizzle: u32,
+}
+
 pub(in crate::metal) struct Registration {
     owner: Arc<Resident>,
     keys: Mutex<Vec<Key>>,
+    tex_views: Mutex<Vec<(TexViewKey, Generation)>>,
     pub(super) creation_usage: MTLTextureUsage,
 }
 
@@ -634,11 +693,11 @@ impl DescriptorHeap {
     pub fn retire_native_access(&self) {
         #[cfg(target_os = "macos")]
         self.forget_capture();
-        if let Some(live) = LIVE.get() {
+        if let Some(live) = live_cell().get() {
             let (gpu, cpu) = self.storage_bases();
-            let mut live = live.write().unwrap();
-            live.resource_heaps.release(cpu);
-            live.sampler_heaps.release(cpu);
+            let live = live.write().unwrap();
+            LIVE_RESOURCE_HEAPS.release(cpu);
+            LIVE_SAMPLER_HEAPS.release(cpu);
             if let Some(h) = live.heaps.get(&gpu) {
                 h.owner.api_released.store(true, Ordering::Relaxed);
             }
@@ -700,8 +759,35 @@ impl Registration {
         Some(Box::new(Self {
             owner,
             keys: Mutex::new(Vec::new()),
+            tex_views: Mutex::new(Vec::new()),
             creation_usage,
         }))
+    }
+
+    #[inline]
+    pub(in crate::metal::native) fn cached_tex_view(&self, key: &TexViewKey) -> Option<Generation> {
+        let mut cache = self.tex_views.lock().unwrap();
+        let pos = cache.iter().position(|(k, _)| k == key)?;
+        let entry = cache[pos];
+        if pos != 0 {
+            cache[..=pos].rotate_right(1);
+        }
+        Some(entry.1)
+    }
+
+    pub(in crate::metal::native) fn cache_tex_view(&self, key: TexViewKey, gen_id: Generation) {
+        let mut cache = self.tex_views.lock().unwrap();
+        if let Some(pos) = cache.iter().position(|(k, _)| k == &key) {
+            cache[pos].1 = gen_id;
+            if pos != 0 {
+                cache[..=pos].rotate_right(1);
+            }
+            return;
+        }
+        if cache.len() == MAX_TEX_VIEW_MEMO {
+            cache.pop();
+        }
+        cache.insert(0, (key, gen_id));
     }
 
     pub(in crate::metal) fn atomic_texture(&self) -> bool {
@@ -1070,5 +1156,27 @@ impl Registry {
             return Err("view address no longer identifies its backing allocation".into());
         }
         Ok((owner, view, owner.source(slot, keep)?))
+    }
+
+    /// Look up a live texture view for sibling-view dimension projection checks
+    /// without pinning into `keep.allocations` or locking `owner.published`.
+    /// Callers must call `owner.pin(keep)?` if a projection actually activates.
+    #[inline]
+    pub(super) fn view_for_projection(
+        &self,
+        class: Class,
+        slot: Slot,
+        exact: Generation,
+    ) -> Result<(&Arc<Resident>, &View), String> {
+        let missing = "no matching live view for the final descriptor bytes";
+        let p = self.publication((class, slot), Some(exact), missing)?;
+        let Fact::View(fact) = &p.fact else {
+            return Err(missing.into());
+        };
+        if p.owner.released() {
+            return Err("D3D owner was released before submission".into());
+        }
+        let view = fact.as_ref().map_err(|e| e.to_string())?;
+        Ok((&p.owner, view))
     }
 }

@@ -167,12 +167,20 @@ pub(crate) struct ComputeTbufSpec {
     override_pso: RwLock<Option<(Retained<MtlComputePipeline>, u64)>>,
     retired: Mutex<Vec<Retained<MtlComputePipeline>>>,
     has_native_spec: bool,
+    is_compat: bool,
+    has_heap_rows: bool,
     tg_coalesce: dxil_metal::native_dxil::TgCoalesce,
     pin_tg: bool,
     admission_state: Arc<std::sync::atomic::AtomicU8>,
     recheck_on_compute_proj: bool,
     direct_wrapper_flags: u32,
-    native_spec: RwLock<std::collections::HashMap<u32, (Retained<MtlComputePipeline>, usize)>>,
+    native_spec: RwLock<
+        std::collections::HashMap<
+            u32,
+            (Retained<MtlComputePipeline>, usize),
+            std::hash::BuildHasherDefault<crate::metal::resource::U64MixHasher>,
+        >,
+    >,
 }
 unsafe impl Send for ComputeTbufSpec {}
 unsafe impl Sync for ComputeTbufSpec {}
@@ -220,6 +228,13 @@ impl ComputePipeline {
     /// Optional MSC linear control, including readiness and actual dispatch counts.
     pub fn linear_trial(&self) -> Option<&LinearTrial> {
         self.linear.as_deref()
+    }
+
+    /// Cached `Profile::Compat` flag for native compute shaders (avoids
+    /// re-parsing `shader.reflection.json` on every `CommandList::dispatch`).
+    #[inline(always)]
+    pub(crate) fn is_compat_compute(&self) -> bool {
+        self.tbuf_spec.as_ref().is_some_and(|s| s.is_compat)
     }
 
     /// Active interned GPU pass-timing / lifecycle contributor ID for this pipeline's current
@@ -371,10 +386,13 @@ impl ComputePipeline {
     /// use `pf_spec_flags`. Callers are responsible for proving that every set bit holds
     /// at GPU execution time (i.e. not violated by volatile descriptor writes).
     pub fn specialize_flags(&self, flags: u32) -> Result<PsoRef<'_, MtlComputePipeline>, String> {
-        crate::metal::native::axis::check_heap_pipeline(self)?;
         let Some(ref spec) = self.tbuf_spec else {
+            crate::metal::native::axis::check_heap_pipeline(self)?;
             return Ok(PsoRef::Borrowed(&self.pso));
         };
+        if self.axis.is_some() || spec.has_heap_rows {
+            crate::metal::native::axis::check_heap_pipeline(self)?;
+        }
         let coalesce_bit = dxil_metal::native_dxil::PF_SPEC_COALESCE_TG;
         let want_coalesce =
             (flags & coalesce_bit) != 0 && spec.tg_coalesce != dxil_metal::native_dxil::TgCoalesce::None;
@@ -768,8 +786,11 @@ impl ComputePipeline {
         let recheck_on_compute_proj =
             admission_mode == crate::metal::native::AdmissionMode::Auto
                 && crate::metal::native::policy::has_projection_candidate_shader(&shader);
+        let is_compat = crate::metal::native::policy::is_compat_compute_shader(&shader);
+        let has_heap_rows = crate::metal::native::axis::has_heap_rows(&shader);
         let tbuf_spec = (needs_tbuf_spec_tracker(has_tbuf_r, has_tbuf_w, read_vol, write_vol)
             || has_native_spec
+            || (is_compat && !axis_locked && axis.is_none())
             || tg_coalesce != dxil_metal::native_dxil::TgCoalesce::None
             || init_admission != crate::metal::native::policy::ADMIT_ALWAYS)
             .then(|| {
@@ -790,12 +811,14 @@ impl ComputePipeline {
                     override_pso: RwLock::new(None),
                     retired: Mutex::new(Vec::new()),
                     has_native_spec,
+                    is_compat,
+                    has_heap_rows,
                     tg_coalesce,
                     pin_tg,
                     admission_state: Arc::new(std::sync::atomic::AtomicU8::new(init_admission)),
                     recheck_on_compute_proj,
                     direct_wrapper_flags,
-                    native_spec: RwLock::new(std::collections::HashMap::new()),
+                    native_spec: RwLock::new(std::collections::HashMap::default()),
                 })
             });
         let slot_plans = super::StageSlotPlans::from_access(&access);
@@ -999,6 +1022,8 @@ impl ComputePipeline {
                     override_pso: RwLock::new(None),
                     retired: Mutex::new(Vec::new()),
                     has_native_spec,
+                    is_compat: false,
+                    has_heap_rows: false,
                     tg_coalesce: dxil_metal::native_dxil::TgCoalesce::None,
                     pin_tg: false,
                     admission_state: Arc::new(std::sync::atomic::AtomicU8::new(
@@ -1006,7 +1031,7 @@ impl ComputePipeline {
                     )),
                     recheck_on_compute_proj: false,
                     direct_wrapper_flags: 0,
-                    native_spec: RwLock::new(std::collections::HashMap::new()),
+                    native_spec: RwLock::new(std::collections::HashMap::default()),
                 })
             });
         let access = ComputeAccess::opaque();

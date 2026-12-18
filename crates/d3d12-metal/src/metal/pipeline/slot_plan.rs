@@ -444,23 +444,68 @@ impl SlotPlan {
                         return None;
                     }
                     let base_lo_cpu = hcpu + (lo_gpu - hbase) as usize;
-                    // Acquire-load stripe generations BEFORE reading `heap0` descriptors.
-                    let run_mask = crate::metal::descriptor::cpu_range_stripe_mask(
-                        base_lo_cpu,
-                        (hi_gpu - lo_gpu) as usize,
-                    );
-                    let run_sum = crate::metal::descriptor::desc_stripe_sum(run_mask);
+                    let offs = &self.offsets[off_start as usize..off_start as usize + n];
+                    // 2-hit hysteresis: only acquire-load `DESC_STRIPES` (which
+                    // may sit Modified on `Render Thread`'s core for per-draw
+                    // ring tables) once the same `base_gpu` repeats for this
+                    // stage header (callers zero `run_snaps` when invalid).
+                    // `stripe_mask == 0` with `base_gpu != 0` keeps the run
+                    // unarmed so the next matching draw reads live `heap0`
+                    // bytes before arming fast-skip.
+                    let (run_mask, run_sum) = if run_slot.base_gpu == base_gpu {
+                        let span = (hi_gpu - lo_gpu) as usize;
+                        let m = if n <= 8 && span > 65_536 {
+                            let mut m = 0u64;
+                            for &byte_offset in offs {
+                                m |= crate::metal::descriptor::cpu_range_stripe_mask(
+                                    base_lo_cpu + (byte_offset - min_off) as usize,
+                                    24,
+                                );
+                            }
+                            m
+                        } else {
+                            crate::metal::descriptor::cpu_range_stripe_mask(base_lo_cpu, span)
+                        };
+                        (m, crate::metal::descriptor::desc_stripe_sum(m))
+                    } else {
+                        (0, 0)
+                    };
                     let mut run_buf_or = 0u64;
                     let mut run_tex_or = 0u64;
-                    let offs = &self.offsets[off_start as usize..off_start as usize + n];
+                    #[cfg(target_arch = "aarch64")]
+                    #[inline(always)]
+                    unsafe fn prefetch_read(ptr: *const u8) {
+                        unsafe {
+                            core::arch::asm!(
+                                "prfm pldl1keep, [{p}]",
+                                p = in(reg) ptr,
+                                options(nostack, readonly, preserves_flags),
+                            );
+                        }
+                    }
+                    #[cfg(not(target_arch = "aarch64"))]
+                    #[inline(always)]
+                    unsafe fn prefetch_read(_ptr: *const u8) {}
                     // SAFETY: `tokens.len() == slot_keys.len() == self.total_tokens_compact`
                     // guarantees `pos + words <= len`, and `lo_gpu >= hbase && hi_gpu <= h_end`
                     // guarantees every `[base_gpu + byte_offset, +24)` lies inside `heap0`.
                     unsafe {
+                        let pref_init = n.min(4);
+                        for k in 0..pref_init {
+                            let pf = (base_lo_cpu + (*offs.get_unchecked(k) - min_off) as usize)
+                                as *const u8;
+                            prefetch_read(pf);
+                        }
                         let mut tok_ptr = tokens.as_mut_ptr().add(pos);
                         let mut key_ptr = slot_keys.as_mut_ptr().add(pos);
                         if can_reuse_keys {
-                            for &byte_offset in offs {
+                            for (idx, &byte_offset) in offs.iter().enumerate() {
+                                if idx + 4 < n {
+                                    let pf = (base_lo_cpu
+                                        + (*offs.get_unchecked(idx + 4) - min_off) as usize)
+                                        as *const u8;
+                                    prefetch_read(pf);
+                                }
                                 let p = (base_lo_cpu + (byte_offset - min_off) as usize) as *const u64;
                                 let gpu_va = p.read_unaligned();
                                 let mut tex_id = p.add(1).read_unaligned();
@@ -515,7 +560,13 @@ impl SlotPlan {
                                 key_ptr = key_ptr.add(2);
                             }
                         } else {
-                            for &byte_offset in offs {
+                            for (idx, &byte_offset) in offs.iter().enumerate() {
+                                if idx + 4 < n {
+                                    let pf = (base_lo_cpu
+                                        + (*offs.get_unchecked(idx + 4) - min_off) as usize)
+                                        as *const u8;
+                                    prefetch_read(pf);
+                                }
                                 let p = (base_lo_cpu + (byte_offset - min_off) as usize) as *const u64;
                                 let gpu_va = p.read_unaligned();
                                 let mut tex_id = p.add(1).read_unaligned();

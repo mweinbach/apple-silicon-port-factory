@@ -73,19 +73,17 @@ unsafe impl Sync for DescriptorHeap {}
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{OnceLock, RwLock};
 
-static DESC_HEAP_GEN: AtomicU64 = AtomicU64::new(1);
-
-/// 64 KiB stripe granularity (~2,730 descriptors/stripe) for lock-free per-region
-/// shader-visible CBV/SRV/UAV descriptor-heap generation tracking.
-const DESC_STRIPE_SHIFT: u32 = 16;
-const DESC_NUM_STRIPES: usize = 64;
-const FAST_SHADERVIS_SLOTS: usize = 4;
-
-/// 128-byte aligned atomic generation counter (one per Apple Silicon cache line)
-/// so concurrent worker writes to distinct 64 KiB slices of a shader-visible heap
-/// never false-share or invalidate unrelated draws on `d3d12-metal-cs`.
 #[repr(align(128))]
 struct AlignedAtomicU64(AtomicU64);
+
+static DESC_HEAP_GEN: AlignedAtomicU64 = AlignedAtomicU64(AtomicU64::new(1));
+
+/// 64 KiB stripe granularity (~2,730 descriptors/stripe) across 64 stripes
+/// (4 MiB cycle) for lock-free per-region shader-visible CBV/SRV/UAV
+/// descriptor-heap generation tracking using a single `u64` bitmask register.
+const DESC_STRIPE_SHIFT: u32 = 16;
+const DESC_NUM_STRIPES: usize = 64;
+const FAST_SHADERVIS_SLOTS: usize = 32;
 
 static DESC_STRIPES: [AlignedAtomicU64; DESC_NUM_STRIPES] =
     [const { AlignedAtomicU64(AtomicU64::new(1)) }; DESC_NUM_STRIPES];
@@ -155,7 +153,7 @@ fn overlaps_shader_visible_cbv_srv_uav(cpu_addr: usize, byte_len: usize) -> bool
 
 #[inline]
 pub(crate) fn desc_heap_gen() -> u64 {
-    DESC_HEAP_GEN.load(Ordering::Acquire)
+    DESC_HEAP_GEN.0.load(Ordering::Acquire)
 }
 
 #[inline(always)]
@@ -174,14 +172,12 @@ pub(crate) fn cpu_range_stripe_mask(cpu_addr: usize, byte_len: usize) -> u64 {
     if s0 == s1 {
         return 1u64 << (s0 & (DESC_NUM_STRIPES - 1));
     }
-    if s1.saturating_sub(s0) >= DESC_NUM_STRIPES {
+    let span = s1.saturating_sub(s0) + 1;
+    if span >= DESC_NUM_STRIPES {
         return u64::MAX;
     }
-    let mut mask = 0u64;
-    for s in s0..=s1 {
-        mask |= 1u64 << (s & (DESC_NUM_STRIPES - 1));
-    }
-    mask
+    let start = (s0 & (DESC_NUM_STRIPES - 1)) as u32;
+    ((1u64 << span) - 1).rotate_left(start)
 }
 
 /// Sum of monotonic stripe generation counters for every bit set in `mask` (`Acquire`).
@@ -189,12 +185,21 @@ pub(crate) fn cpu_range_stripe_mask(cpu_addr: usize, byte_len: usize) -> u64 {
 /// iff every stripe in `mask` is unchanged.
 #[inline(always)]
 pub(crate) fn desc_stripe_sum(mut mask: u64) -> u64 {
+    if mask == 0 {
+        return 0;
+    }
+    if (mask & mask.wrapping_sub(1)) == 0 {
+        return DESC_STRIPES[mask.trailing_zeros() as usize]
+            .0
+            .load(Ordering::Acquire);
+    }
     let mut sum = 0u64;
     while mask != 0 {
         let bit = mask.trailing_zeros() as usize;
         mask &= mask - 1;
-        sum = sum.wrapping_add(DESC_STRIPES[bit].0.load(Ordering::Acquire));
+        sum = sum.wrapping_add(DESC_STRIPES[bit].0.load(Ordering::Relaxed));
     }
+    std::sync::atomic::fence(Ordering::Acquire);
     sum
 }
 
@@ -204,7 +209,7 @@ pub(crate) fn desc_stripe_sum(mut mask: u64) -> u64 {
 pub fn bump_desc_heap_gen() {
     DESC_LAYOUT_GEN.0.fetch_add(1, Ordering::Release);
     if cfg!(test) || super::cmdlist::opt_cs_bind_intra_safe_env() {
-        DESC_HEAP_GEN.fetch_add(1, Ordering::Release);
+        DESC_HEAP_GEN.0.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -223,14 +228,26 @@ pub fn bump_desc_heap_range(cpu_addr: usize, byte_len: usize) {
     publish_desc_heap_range(cpu_addr, byte_len);
 }
 
-#[inline]
-pub(super) fn publish_desc_heap_range(cpu_addr: usize, byte_len: usize) {
+#[inline(always)]
+pub(super) fn publish_global_if_intra_safe() {
     if cfg!(test) || super::cmdlist::opt_cs_bind_intra_safe_env() {
-        DESC_HEAP_GEN.fetch_add(1, Ordering::Release);
+        DESC_HEAP_GEN.0.fetch_add(1, Ordering::Release);
     }
-    if cpu_addr == 0 || byte_len == 0 || !overlaps_shader_visible_cbv_srv_uav(cpu_addr, byte_len) {
+}
+
+/// Publish completed descriptor writes for a range already proven to lie inside
+/// a live shader-visible `CBV_SRV_UAV` heap (skipping the `SHADERVIS_RANGES` seqlock).
+#[inline(always)]
+pub(super) fn publish_shader_visible_range(cpu_addr: usize, byte_len: usize) {
+    publish_global_if_intra_safe();
+    if cpu_addr == 0 || byte_len == 0 {
         return;
     }
+    bump_stripe_range(cpu_addr, byte_len);
+}
+
+#[inline(always)]
+fn bump_stripe_range(cpu_addr: usize, byte_len: usize) {
     let s0 = cpu_addr >> DESC_STRIPE_SHIFT;
     let s1 = cpu_addr.saturating_add(byte_len - 1) >> DESC_STRIPE_SHIFT;
     if s0 == s1 {
@@ -248,6 +265,55 @@ pub(super) fn publish_desc_heap_range(cpu_addr: usize, byte_len: usize) {
             .0
             .fetch_add(1, Ordering::Release);
     }
+}
+
+/// Flush accumulated stripe generations once at the end of a `CopyDescriptors` batch.
+#[inline]
+pub(super) fn flush_desc_stripes(mut mask: u64, all: bool, any_copy: bool) {
+    if any_copy {
+        publish_global_if_intra_safe();
+    }
+    if all {
+        DESC_LAYOUT_GEN.0.fetch_add(1, Ordering::Release);
+        return;
+    }
+    while mask != 0 {
+        let bit = mask.trailing_zeros() as usize;
+        mask &= mask - 1;
+        DESC_STRIPES[bit].0.fetch_add(1, Ordering::Release);
+    }
+}
+
+#[inline]
+pub(super) fn accum_desc_heap_range(
+    cpu_addr: usize,
+    byte_len: usize,
+    known_visible: Option<bool>,
+    mask: &mut u64,
+    all: &mut bool,
+) {
+    if *all || cpu_addr == 0 || byte_len == 0 {
+        return;
+    }
+    let visible = known_visible.unwrap_or_else(|| overlaps_shader_visible_cbv_srv_uav(cpu_addr, byte_len));
+    if !visible {
+        return;
+    }
+    let m = cpu_range_stripe_mask(cpu_addr, byte_len);
+    if m == u64::MAX {
+        *all = true;
+    } else {
+        *mask |= m;
+    }
+}
+
+#[inline]
+pub(super) fn publish_desc_heap_range(cpu_addr: usize, byte_len: usize) {
+    publish_global_if_intra_safe();
+    if cpu_addr == 0 || byte_len == 0 || !overlaps_shader_visible_cbv_srv_uav(cpu_addr, byte_len) {
+        return;
+    }
+    bump_stripe_range(cpu_addr, byte_len);
 }
 
 #[derive(Clone, Copy)]

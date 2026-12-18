@@ -60,6 +60,7 @@ pub(super) struct Aliases {
     pub(super) compute_dispatch: bool,
     buffers: bool,
     textures: bool,
+    skip_spans: bool,
     unorm_store: bool,
     pub(super) raw_vertex: Option<(u128, u32, u32)>,
     spans: Vec<(Region, Mode)>,
@@ -118,6 +119,12 @@ impl Aliases {
         Mode::UnormStore(binding)
     }
 
+    pub(super) fn disable_spans(&mut self) {
+        self.buffers = false;
+        self.textures = false;
+        self.skip_spans = true;
+    }
+
     pub fn for_group(group: &[Check]) -> Self {
         // Only collect spans where incompatible paths could meet. For example,
         // sampling a large texture array and writing a raw output needs neither
@@ -165,13 +172,17 @@ impl Aliases {
     // Record fixed inputs first. A single shader access can still collide
     // with one of these, including a writable attachment of the same mip.
     pub fn input_buffer(&mut self, start: u64, end: u64) {
-        self.buffers = true;
-        self.buffer(start, end, Mode::Read);
+        if !self.skip_spans {
+            self.buffers = true;
+            self.buffer(start, end, Mode::Read);
+        }
     }
 
     pub fn attachment(&mut self, owner: usize, mip: u32, slices: (u32, u32), mode: Mode) {
-        self.textures = true;
-        self.texture_from(owner, (mip, 1), slices, mode, Origin::Attachment);
+        if !self.skip_spans {
+            self.textures = true;
+            self.texture_from(owner, (mip, 1), slices, mode, Origin::Attachment);
+        }
     }
 
     pub fn texture(&mut self, owner: usize, mips: (u32, u32), slices: (u32, u32), mode: Mode) {

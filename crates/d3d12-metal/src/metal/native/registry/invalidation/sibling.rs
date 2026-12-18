@@ -135,7 +135,7 @@ fn find_clear(
     demand: &Demand,
     queue: &QueueId,
     live: &Registry,
-    contacts: &HashMap<usize, Arc<Resident>>,
+    contacts: &HashMap<usize, Arc<Resident>, impl std::hash::BuildHasher>,
     reserved: impl Fn(usize) -> bool,
 ) -> Option<Proof> {
     let q = Arc::downgrade(queue);

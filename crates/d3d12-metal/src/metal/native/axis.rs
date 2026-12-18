@@ -143,6 +143,10 @@ impl Pipeline {
     }
 }
 
+pub(in crate::metal) fn has_heap_rows(shader: &CompiledShader) -> bool {
+    heap_rows(shader).is_some()
+}
+
 fn heap_rows(shader: &CompiledShader) -> Option<&[ResourceAccess]> {
     match &shader.native_bindings {
         Some(NativeBindings::Dxil(rows)) if rows.iter().any(ResourceAccess::guarded_heap) => {

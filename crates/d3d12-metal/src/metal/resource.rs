@@ -154,9 +154,9 @@ pub fn push_subrange(spans: &mut Vec<SubRange>, mut s: SubRange) {
     spans.push(s);
 }
 
-/// Fast Fibonacci-multiply hasher for 64-bit integer `MTLResourceID` keys.
+/// Fast Fibonacci-multiply hasher for integer and compact binary keys.
 #[derive(Default)]
-struct U64MixHasher(u64);
+pub(crate) struct U64MixHasher(u64);
 
 impl Hasher for U64MixHasher {
     #[inline]
@@ -169,6 +169,21 @@ impl Hasher for U64MixHasher {
         for &b in bytes {
             self.0 = self.0.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(b as u64);
         }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.write_u64(i as u64);
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.write_u64(i as u64);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.write_u64(i as u64);
     }
 
     #[inline]

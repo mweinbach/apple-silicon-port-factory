@@ -1,15 +1,18 @@
 //! Sparse CPU provenance shared by managed resource and sampler heaps.
 //!
 //! `LIVE` protects heap registration and retirement (`&mut self`), while each
-//! fixed-size page carries its own mutex so concurrent `Create*View` and
-//! `CopyDescriptorsSimple` calls proceed in parallel under `LIVE.read()`.
+//! fixed-size 64-slot page carries an inline atomic spinlock so concurrent
+//! `Create*View` and `CopyDescriptorsSimple` calls proceed in parallel under
+//! `LIVE.read()` without `pthread_mutex` calls.
 //! Copies own the immutable record, never the heap or a resource lifetime.
 use crate::metal::views::Entry;
 use std::{
-    cell::Cell,
+    cell::{Cell, UnsafeCell},
+    marker::PhantomData,
+    ops::{Deref, DerefMut},
     sync::{
-        atomic::{AtomicU64, AtomicUsize, Ordering},
-        Mutex, MutexGuard,
+        atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering},
+        Arc, Mutex, MutexGuard, OnceLock,
     },
 };
 
@@ -20,68 +23,225 @@ const RELEASED_OWNER_ERR: &str = "D3D owner was released before submission";
 const COPY_MISMATCH_ERR: &str = "copied descriptor bytes disagree with the recorded write";
 const LIVE_MISMATCH_ERR: &str = "live descriptor bytes disagree with the recorded write";
 
+const ERR_RELEASED_SRC: u16 = 0;
+const ERR_COPY_MISMATCH: u16 = 1;
+
+static EXTRA_ERRS: OnceLock<Mutex<Vec<&'static str>>> = OnceLock::new();
+
+#[cold]
+#[inline(never)]
+fn intern_err(msg: &'static str) -> u16 {
+    if msg == RELEASED_SRC_ERR {
+        return ERR_RELEASED_SRC;
+    }
+    if msg == COPY_MISMATCH_ERR {
+        return ERR_COPY_MISMATCH;
+    }
+    let mut table = EXTRA_ERRS
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .unwrap();
+    if let Some(pos) = table.iter().position(|&s| s == msg) {
+        return (pos + 2) as u16;
+    }
+    let idx = table.len() + 2;
+    assert!(idx <= u16::MAX as usize, "slot_writes error table exhausted");
+    table.push(msg);
+    idx as u16
+}
+
+#[cold]
+#[inline(never)]
+fn resolve_err(id: u16) -> &'static str {
+    match id {
+        ERR_RELEASED_SRC => RELEASED_SRC_ERR,
+        ERR_COPY_MISMATCH => COPY_MISMATCH_ERR,
+        _ => EXTRA_ERRS
+            .get()
+            .expect("slot_writes error table initialized")
+            .lock()
+            .unwrap()[(id - 2) as usize],
+    }
+}
+
+type Fact<T> = Result<T, &'static str>;
+
 #[derive(Clone, Copy)]
-struct Write<T> {
-    bytes: Entry,
-    fact: Result<T, &'static str>,
+enum StoredFact<T> {
+    Ok(T),
+    Err(u16),
 }
 
-type SlotArray<T> = [Option<Write<T>>; PAGE_SLOTS];
+impl<T> StoredFact<T> {
+    #[inline(always)]
+    fn from_fact(fact: Fact<T>) -> Self {
+        match fact {
+            Ok(v) => Self::Ok(v),
+            Err(e) => Self::Err(intern_err(e)),
+        }
+    }
 
-struct Page<T> {
-    mask: AtomicU64,
-    slots: Mutex<Option<Box<SlotArray<T>>>>,
-}
-
-impl<T> Page<T> {
-    fn new() -> Self {
-        Self {
-            mask: AtomicU64::new(0),
-            slots: Mutex::new(None),
+    #[inline(always)]
+    fn to_fact(&self) -> Fact<T>
+    where
+        T: Clone,
+    {
+        match self {
+            Self::Ok(v) => Ok(v.clone()),
+            Self::Err(id) => Err(resolve_err(*id)),
         }
     }
 }
 
+type FactArray<T> = [Option<StoredFact<T>>; PAGE_SLOTS];
+
+struct SlotPage<T> {
+    facts: FactArray<T>,
+    // Shadow descriptor bytes are kept only when `!trust_bytes` (`Profile::Strict`,
+    // `Profile::DebugFaults`, native replay, and unit tests). Under `Profile::Compat`
+    // (`trust_bytes == true`), all writes go through managed D3D bridge APIs, so
+    // omitting shadow bytes halves per-slot copy traffic (24 B vs 48 B).
+    bytes: Option<Box<[Entry; PAGE_SLOTS]>>,
+}
+
+#[repr(align(128))]
+struct AlignedAtomicUsize(AtomicUsize);
+
+struct Page<T> {
+    mask: AtomicU64,
+    lock: AtomicU32,
+    slots: UnsafeCell<Option<Box<SlotPage<T>>>>,
+}
+
+// SAFETY: `slots` is mutated or read exclusively while holding `lock` (or via `&mut Page`).
+unsafe impl<T: Send> Sync for Page<T> {}
+
+impl<T> Page<T> {
+    #[inline(always)]
+    fn new() -> Self {
+        Self {
+            mask: AtomicU64::new(0),
+            lock: AtomicU32::new(0),
+            slots: UnsafeCell::new(None),
+        }
+    }
+
+    #[inline(always)]
+    fn lock(&self) -> PageGuard<'_, T> {
+        if self
+            .lock
+            .compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            self.lock_slow();
+        }
+        PageGuard { page: self }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn lock_slow(&self) {
+        let mut spins = 0u32;
+        loop {
+            while self.lock.load(Ordering::Relaxed) != 0 {
+                if spins < 32 {
+                    core::hint::spin_loop();
+                    spins += 1;
+                } else {
+                    std::thread::yield_now();
+                }
+            }
+            if self
+                .lock
+                .compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed)
+                .is_ok()
+            {
+                return;
+            }
+        }
+    }
+}
+
+struct PageGuard<'a, T> {
+    page: &'a Page<T>,
+}
+
+impl<T> Deref for PageGuard<'_, T> {
+    type Target = Option<Box<SlotPage<T>>>;
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        // SAFETY: This guard holds exclusive ownership of `page.lock`.
+        unsafe { &*self.page.slots.get() }
+    }
+}
+
+impl<T> DerefMut for PageGuard<'_, T> {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        // SAFETY: This guard holds exclusive ownership of `page.lock`.
+        unsafe { &mut *self.page.slots.get() }
+    }
+}
+
+impl<T> Drop for PageGuard<'_, T> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        self.page.lock.store(0, Ordering::Release);
+    }
+}
+
+#[repr(C)]
 struct Range<T> {
     base: usize,
     count: usize,
     end: usize,
-    released: bool,
-    total: AtomicUsize,
-    pages: Vec<Page<T>>,
+    pages: Box<[Page<T>]>,
+    released: AtomicBool,
+    // Transitions `false -> true` at most once per heap when the first slot is
+    // tracked, letting `copy_cached` / `get` / `recorded` skip touching `pages`
+    // for untracked (e.g. compat SRV/CBV-only) staging heaps without sharing the
+    // mutable `non_empty` cache line.
+    ever_non_empty: AtomicBool,
+    shader_visible: bool,
+    trust_bytes: bool,
+    // Counts pages with `mask != 0` so steady-state updates within populated
+    // pages avoid shared atomic RMWs across threads.
+    non_empty: AlignedAtomicUsize,
 }
 
 enum LockedPair<'a, T> {
-    Same(MutexGuard<'a, Option<Box<SlotArray<T>>>>),
-    Diff(
-        MutexGuard<'a, Option<Box<SlotArray<T>>>>,
-        MutexGuard<'a, Option<Box<SlotArray<T>>>>,
-    ),
+    Same(PageGuard<'a, T>),
+    Diff(PageGuard<'a, T>, PageGuard<'a, T>),
 }
 
-#[inline]
+#[inline(always)]
 fn lock_pair<'a, T>(dst: &'a Page<T>, src: &'a Page<T>) -> LockedPair<'a, T> {
     if std::ptr::eq(dst, src) {
-        return LockedPair::Same(dst.slots.lock().unwrap());
+        return LockedPair::Same(dst.lock());
     }
     if (dst as *const Page<T> as usize) < (src as *const Page<T> as usize) {
-        let gd = dst.slots.lock().unwrap();
-        let gs = src.slots.lock().unwrap();
+        let gd = dst.lock();
+        let gs = src.lock();
         LockedPair::Diff(gd, gs)
     } else {
-        let gs = src.slots.lock().unwrap();
-        let gd = dst.slots.lock().unwrap();
+        let gs = src.lock();
+        let gd = dst.lock();
         LockedPair::Diff(gd, gs)
     }
 }
 
-#[inline]
-fn alloc_slots<T: Copy>() -> Box<SlotArray<T>> {
-    vec![None; PAGE_SLOTS]
-        .into_boxed_slice()
-        .try_into()
-        .ok()
-        .unwrap()
+#[cold]
+#[inline(never)]
+fn alloc_slots<T: Copy>(keep_bytes: bool) -> Box<SlotPage<T>> {
+    let facts: FactArray<T> = vec![None; PAGE_SLOTS].try_into().ok().unwrap();
+    let bytes = keep_bytes.then(|| {
+        vec![[0u8; STRIDE]; PAGE_SLOTS]
+            .into_boxed_slice()
+            .try_into()
+            .ok()
+            .unwrap()
+    });
+    Box::new(SlotPage { facts, bytes })
 }
 
 #[inline(always)]
@@ -96,120 +256,155 @@ fn range_mask(off: usize, len: usize) -> u64 {
 }
 
 #[inline(always)]
-fn commit_mask(mask: &AtomicU64, total: &AtomicUsize, old: u64, new: u64) {
+fn commit_mask(
+    mask: &AtomicU64,
+    non_empty: &AtomicUsize,
+    ever: &AtomicBool,
+    old: u64,
+    new: u64,
+) {
     if old != new {
-        let added = (new & !old).count_ones() as usize;
-        let removed = (old & !new).count_ones() as usize;
-        if added > removed {
-            total.fetch_add(added - removed, Ordering::Release);
+        if old == 0 {
+            non_empty.fetch_add(1, Ordering::Release);
+            if !ever.load(Ordering::Relaxed) {
+                ever.store(true, Ordering::Release);
+            }
             mask.store(new, Ordering::Release);
+        } else if new == 0 {
+            mask.store(0, Ordering::Release);
+            non_empty.fetch_sub(1, Ordering::Release);
         } else {
             mask.store(new, Ordering::Release);
-            if removed > added {
-                total.fetch_sub(removed - added, Ordering::Release);
-            }
         }
     }
 }
 
-#[inline]
-fn set_slot_bit<T: Copy>(
-    guard: &mut Option<Box<SlotArray<T>>>,
+#[inline(always)]
+fn write_slot_entry<T: Copy>(
+    guard: &mut Option<Box<SlotPage<T>>>,
     off: usize,
-    val: Option<Write<T>>,
+    val: Option<(Fact<T>, Entry)>,
+    keep_bytes: bool,
     mask: &mut u64,
 ) {
     let bit = 1u64 << off;
     match val {
-        Some(entry) => {
-            let arr = guard.get_or_insert_with(alloc_slots);
-            arr[off] = Some(entry);
+        Some((fact, entry)) => {
+            let page = match guard.as_deref_mut() {
+                Some(p) => p,
+                None => guard.insert(alloc_slots(keep_bytes)).as_mut(),
+            };
+            page.facts[off] = Some(StoredFact::from_fact(fact));
+            if let Some(b) = page.bytes.as_deref_mut() {
+                b[off] = entry;
+            }
             *mask |= bit;
         }
         None => {
-            if let Some(arr) = guard.as_mut() {
-                arr[off] = None;
+            if let Some(page) = guard.as_deref_mut() {
+                page.facts[off] = None;
             }
             *mask &= !bit;
         }
     }
 }
 
-#[inline]
+#[inline(always)]
 fn set_slot<T: Copy>(
-    page: &Page<T>,
-    total: &AtomicUsize,
-    guard: &mut Option<Box<SlotArray<T>>>,
+    mask: &AtomicU64,
+    non_empty: &AtomicUsize,
+    ever: &AtomicBool,
+    guard: &mut Option<Box<SlotPage<T>>>,
     off: usize,
-    val: Option<Write<T>>,
+    val: Option<(Fact<T>, Entry)>,
+    keep_bytes: bool,
 ) {
-    let old = page.mask.load(Ordering::Relaxed);
+    let old = mask.load(Ordering::Relaxed);
     let mut new = old;
-    set_slot_bit(guard, off, val, &mut new);
-    commit_mask(&page.mask, total, old, new);
+    write_slot_entry(guard, off, val, keep_bytes, &mut new);
+    commit_mask(mask, non_empty, ever, old, new);
 }
 
 #[inline]
 fn clear_mask<T: Copy>(
-    page: &Page<T>,
-    total: &AtomicUsize,
-    guard: &mut Option<Box<SlotArray<T>>>,
+    mask: &AtomicU64,
+    non_empty: &AtomicUsize,
+    ever: &AtomicBool,
+    guard: &mut Option<Box<SlotPage<T>>>,
     bits: u64,
 ) {
-    let old = page.mask.load(Ordering::Relaxed);
+    let old = mask.load(Ordering::Relaxed);
     let mut rem = old & bits;
     if rem == 0 {
         return;
     }
-    if let Some(arr) = guard.as_mut() {
+    if let Some(page) = guard.as_deref_mut() {
         while rem != 0 {
             let k = rem.trailing_zeros() as usize;
             rem &= rem - 1;
-            arr[k] = None;
+            page.facts[k] = None;
         }
     }
-    commit_mask(&page.mask, total, old, old & !bits);
+    commit_mask(mask, non_empty, ever, old, old & !bits);
+}
+
+#[inline(always)]
+fn entries_eq(a: &Entry, b: &Entry) -> bool {
+    let ap = a.as_ptr() as *const u64;
+    let bp = b.as_ptr() as *const u64;
+    unsafe {
+        ap.read_unaligned() == bp.read_unaligned()
+            && ap.add(1).read_unaligned() == bp.add(1).read_unaligned()
+            && ap.add(2).read_unaligned() == bp.add(2).read_unaligned()
+    }
+}
+
+#[inline(always)]
+unsafe fn entry_ptr_eq(a: *const Entry, b: *const Entry) -> bool {
+    let ap = a as *const u64;
+    let bp = b as *const u64;
+    unsafe {
+        ap.read_unaligned() == bp.read_unaligned()
+            && ap.add(1).read_unaligned() == bp.add(1).read_unaligned()
+            && ap.add(2).read_unaligned() == bp.add(2).read_unaligned()
+    }
 }
 
 #[cold]
 #[inline(never)]
-fn write_mismatch<T: Copy>(dst: &mut Option<Write<T>>, bytes: Entry) {
-    *dst = Some(Write {
-        bytes,
-        fact: Err(COPY_MISMATCH_ERR),
-    });
-}
-
-#[inline(always)]
-fn copy_present_slot<T: Copy>(dst: &mut Option<Write<T>>, src: &Option<Write<T>>, dst_bytes: Entry) {
-    debug_assert!(!std::ptr::eq(dst, src));
-    if let Some(w) = src {
-        if w.bytes == dst_bytes {
-            // SAFETY: `dst` and `src` are distinct slots of `Option<Write<T>>` (`T: Copy`).
-            // Copying the enum verbatim avoids spilling 48-byte values through stack temporaries.
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    src as *const Option<Write<T>>,
-                    dst as *mut Option<Write<T>>,
-                    1,
-                );
-            }
-        } else {
-            write_mismatch(dst, dst_bytes);
-        }
+fn write_mismatch_ptr<T: Copy>(d_page: &mut SlotPage<T>, di: usize, dst_ptr: *const Entry) {
+    d_page.facts[di] = Some(StoredFact::Err(ERR_COPY_MISMATCH));
+    if let Some(db) = d_page.bytes.as_deref_mut() {
+        db[di] = unsafe { dst_ptr.read_unaligned() };
     }
 }
 
-#[inline]
-fn copy_entry_bytes<T: Copy>(dst_bytes: Entry, src_slot: Option<Write<T>>) -> Option<Write<T>> {
-    let w = src_slot?;
-    if w.bytes != dst_bytes {
-        Some(Write {
-            bytes: dst_bytes,
-            fact: Err(COPY_MISMATCH_ERR),
-        })
+#[inline(always)]
+unsafe fn copy_present_verified<T: Copy>(
+    d_page: &mut SlotPage<T>,
+    di: usize,
+    s_page: &SlotPage<T>,
+    si: usize,
+    dst_ptr: *const Entry,
+) {
+    let src_fact = unsafe { s_page.facts.as_ptr().add(si) };
+    let dst_fact = unsafe { d_page.facts.as_mut_ptr().add(di) };
+    if unsafe { (*src_fact).is_none() } {
+        return;
+    }
+    let matched = match s_page.bytes.as_deref() {
+        Some(sb) => unsafe { entry_ptr_eq(sb.as_ptr().add(si), dst_ptr) },
+        None => true,
+    };
+    if matched {
+        unsafe {
+            std::ptr::copy_nonoverlapping(src_fact, dst_fact, 1);
+            if let Some(db) = d_page.bytes.as_deref_mut() {
+                std::ptr::copy_nonoverlapping(dst_ptr, db.as_mut_ptr().add(di), 1);
+            }
+        }
     } else {
-        Some(w)
+        write_mismatch_ptr(d_page, di, dst_ptr);
     }
 }
 
@@ -249,13 +444,17 @@ fn next_dst_run(cursor: usize, count: usize, d0: usize, forward: bool) -> (usize
     }
 }
 
-#[inline]
+#[inline(always)]
 unsafe fn copy_disjoint_entries(dst: usize, src: usize, count: usize) {
-    if count == 1 {
-        let bytes = unsafe { (src as *const Entry).read_unaligned() };
-        unsafe { (dst as *mut Entry).write_unaligned(bytes) };
+    let s = src as *const Entry;
+    let d = dst as *mut Entry;
+    if count <= 4 {
+        for i in 0..count {
+            let bytes = unsafe { s.add(i).read_unaligned() };
+            unsafe { d.add(i).write_unaligned(bytes) };
+        }
     } else {
-        unsafe { std::ptr::copy_nonoverlapping(src as *const Entry, dst as *mut Entry, count) };
+        unsafe { std::ptr::copy_nonoverlapping(s, d, count) };
     }
 }
 
@@ -269,78 +468,683 @@ unsafe fn copy_raw_entries(dst: usize, src: usize, count: usize) {
     }
 }
 
+#[inline(always)]
+unsafe fn flush_pending_raw(
+    dst: usize,
+    src: usize,
+    raw_start: usize,
+    raw_len: &mut usize,
+    disjoint: bool,
+) {
+    let len = *raw_len;
+    if len != 0 {
+        *raw_len = 0;
+        let d = dst + raw_start * STRIDE;
+        let s = src + raw_start * STRIDE;
+        if disjoint {
+            unsafe { copy_disjoint_entries(d, s, len) };
+        } else {
+            unsafe { copy_raw_entries(d, s, len) };
+        }
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn copy_disjoint_single_page<T: Copy>(
+    dst: usize,
+    src: usize,
+    count: usize,
+    dr: &Range<T>,
+    d0: usize,
+    sr: &Range<T>,
+    s0: usize,
+    s_hit: bool,
+) -> bool {
+    let doff = d0 % PAGE_SLOTS;
+    let soff = s0 % PAGE_SLOTS;
+    let d_bits = range_mask(doff, count);
+    let s_bits = range_mask(soff, count);
+    let d_page = &dr.pages[d0 / PAGE_SLOTS];
+    if !s_hit {
+        let mut gd = d_page.lock();
+        unsafe { copy_disjoint_entries(dst, src, count) };
+        clear_mask(&d_page.mask, &dr.non_empty.0, &dr.ever_non_empty, &mut gd, d_bits);
+        return true;
+    }
+    let s_page = &sr.pages[s0 / PAGE_SLOTS];
+    let (mut gd, gs) = if (d_page as *const Page<T> as usize) < (s_page as *const Page<T> as usize) {
+        (d_page.lock(), s_page.lock())
+    } else {
+        let gs = s_page.lock();
+        (d_page.lock(), gs)
+    };
+    let s_old = s_page.mask.load(Ordering::Relaxed);
+    let d_old = d_page.mask.load(Ordering::Relaxed);
+    let s_rem = s_old & s_bits;
+    let d_rem = d_old & d_bits;
+    if s_rem == 0 {
+        unsafe { copy_disjoint_entries(dst, src, count) };
+        if d_rem != 0 {
+            clear_mask(&d_page.mask, &dr.non_empty.0, &dr.ever_non_empty, &mut gd, d_bits);
+        }
+        return true;
+    }
+    let sp = gs.as_deref().unwrap();
+    if sp.bytes.is_some() || gd.as_deref().is_some_and(|dp| dp.bytes.is_some()) {
+        return false;
+    }
+    unsafe { copy_disjoint_entries(dst, src, count) };
+    let dp = match gd.as_deref_mut() {
+        Some(p) => p,
+        None => gd.insert(alloc_slots(false)).as_mut(),
+    };
+    let s_shifted = (s_rem >> soff) << doff;
+    if (s_rem.count_ones() as usize) * 4 >= count {
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                sp.facts.as_ptr().add(soff),
+                dp.facts.as_mut_ptr().add(doff),
+                count,
+            );
+        }
+    } else {
+        let mut d_clear = d_rem & !s_shifted;
+        while d_clear != 0 {
+            let di = d_clear.trailing_zeros() as usize;
+            d_clear &= d_clear - 1;
+            unsafe { *dp.facts.get_unchecked_mut(di) = None };
+        }
+        let mut s_iter = s_rem;
+        while s_iter != 0 {
+            let si = s_iter.trailing_zeros() as usize;
+            s_iter &= s_iter - 1;
+            let di = doff + (si - soff);
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    sp.facts.as_ptr().add(si),
+                    dp.facts.as_mut_ptr().add(di),
+                    1,
+                );
+            }
+        }
+    }
+    let d_new = (d_old & !d_bits) | s_shifted;
+    commit_mask(&d_page.mask, &dr.non_empty.0, &dr.ever_non_empty, d_old, d_new);
+    true
+}
+
+#[derive(Clone, Copy)]
+struct Span {
+    base: usize,
+    end: usize,
+}
+
 pub(super) struct Heaps<T> {
-    ranges: Vec<Range<T>>,
+    // Packed 16-byte `[base, end)` index (8 spans per 128B cache line) kept in
+    // 1:1 sorted order with `ranges` so lookups never chase `Arc<Range<T>>`
+    // pointers during binary search or MRU probes.
+    spans: Vec<Span>,
+    ranges: Vec<Arc<Range<T>>>,
+}
+
+impl<T> Clone for Heaps<T> {
+    fn clone(&self) -> Self {
+        Self {
+            spans: self.spans.clone(),
+            ranges: self.ranges.clone(),
+        }
+    }
 }
 
 impl<T> Default for Heaps<T> {
     fn default() -> Self {
-        Self { ranges: Vec::new() }
+        Self {
+            spans: Vec::new(),
+            ranges: Vec::new(),
+        }
+    }
+}
+
+// Per-thread cache-line-isolated RCU reader slots shared across `SharedHeaps`
+// instances (`0` = free, `2` = owned-idle, `3` = owned-active). Readers only
+// touch their own cache line; `register_with` / `forget` run under `write_lock`
+// and wait for active readers before freeing the replaced snapshot `Box`.
+const MAX_READER_SLOTS: usize = 128;
+
+#[repr(align(128))]
+struct ReaderSlot(AtomicU64);
+
+static READER_SLOTS: [ReaderSlot; MAX_READER_SLOTS] =
+    [const { ReaderSlot(AtomicU64::new(0)) }; MAX_READER_SLOTS];
+
+#[derive(Clone, Copy)]
+pub(super) struct CopyHints {
+    dst: u32,
+    src: [u32; 4],
+}
+
+impl CopyHints {
+    pub(super) const fn new() -> Self {
+        Self {
+            dst: u32::MAX,
+            src: [u32::MAX; 4],
+        }
+    }
+}
+
+pub(super) struct ReaderHints {
+    pub(super) res_copy: Cell<CopyHints>,
+    pub(super) res_write: Cell<Option<usize>>,
+    pub(super) smp_copy: Cell<CopyHints>,
+}
+
+impl ReaderHints {
+    const fn new() -> Self {
+        Self {
+            res_copy: Cell::new(CopyHints::new()),
+            res_write: Cell::new(None),
+            smp_copy: Cell::new(CopyHints::new()),
+        }
+    }
+}
+
+struct ReaderTls {
+    slot: Option<usize>,
+    depth: Cell<u32>,
+    hints: ReaderHints,
+}
+
+impl ReaderTls {
+    fn new() -> Self {
+        let mut slot = None;
+        for (i, s) in READER_SLOTS.iter().enumerate() {
+            if s.0
+                .compare_exchange(0, 2, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                slot = Some(i);
+                break;
+            }
+        }
+        Self {
+            slot,
+            depth: Cell::new(0),
+            hints: ReaderHints::new(),
+        }
+    }
+
+    #[inline(always)]
+    fn enter(&self, idx: usize) {
+        let d = self.depth.get();
+        if d == 0 {
+            // Paired with `snapshot.load(SeqCst)` and the writer's
+            // `snapshot.swap(_, SeqCst)` + `slot.load(SeqCst)` (Dekker RCsc:
+            // emits `stlr; ldar` on ARM64 without a full `dmb ish` fence).
+            READER_SLOTS[idx].0.store(3, Ordering::SeqCst);
+        }
+        self.depth.set(d + 1);
+    }
+
+    #[inline(always)]
+    fn exit(&self, idx: usize) {
+        let d = self.depth.get() - 1;
+        self.depth.set(d);
+        if d == 0 {
+            READER_SLOTS[idx].0.store(2, Ordering::Release);
+        }
+    }
+}
+
+impl Drop for ReaderTls {
+    fn drop(&mut self) {
+        if let Some(i) = self.slot {
+            READER_SLOTS[i].0.store(0, Ordering::Release);
+        }
+    }
+}
+
+thread_local! {
+    static READER_TLS: ReaderTls = ReaderTls::new();
+}
+
+struct SlotExit<'a> {
+    tls: &'a ReaderTls,
+    idx: usize,
+}
+
+impl Drop for SlotExit<'_> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        self.tls.exit(self.idx);
+    }
+}
+
+fn synchronize_readers() {
+    for slot in &READER_SLOTS {
+        let mut spins = 0u32;
+        while slot.0.load(Ordering::SeqCst) == 3 {
+            if spins < 64 {
+                core::hint::spin_loop();
+                spins += 1;
+            } else {
+                std::thread::yield_now();
+            }
+        }
+    }
+}
+
+#[repr(align(128))]
+struct AlignedAtomicPtr<T>(AtomicPtr<T>);
+
+/// Wait-free read-side snapshot wrapper around [`Heaps<T>`], keeping high-rate
+/// `CopyDescriptors*` and `Create*View` calls completely off the global `LIVE`
+/// registry lock and avoiding cross-core reader-count cache-line bouncing.
+#[repr(align(128))]
+pub(super) struct SharedHeaps<T> {
+    snapshot: AlignedAtomicPtr<Heaps<T>>,
+    write_lock: Mutex<()>,
+}
+
+// SAFETY: Readers observe immutable `Heaps<T>` snapshots whose `Range<T>` entries
+// synchronize internal page mutations with per-page spinlocks; snapshot writers
+// serialize on `write_lock` and wait via `synchronize_readers()` before freeing.
+unsafe impl<T: Send> Sync for SharedHeaps<T> {}
+unsafe impl<T: Send> Send for SharedHeaps<T> {}
+
+pub(super) struct ReadGuard<'a, T> {
+    ptr: *const Heaps<T>,
+    slot: Option<usize>,
+    _fallback: Option<MutexGuard<'a, ()>>,
+    _marker: PhantomData<&'a Heaps<T>>,
+}
+
+impl<T> Deref for ReadGuard<'_, T> {
+    type Target = Heaps<T>;
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        // SAFETY: `self.ptr` is kept alive until `Drop` releases the reader slot
+        // (or `_fallback` releases `write_lock`).
+        unsafe { &*self.ptr }
+    }
+}
+
+impl<T> Drop for ReadGuard<'_, T> {
+    #[inline(always)]
+    fn drop(&mut self) {
+        if let Some(idx) = self.slot {
+            let _ = READER_TLS.try_with(|tls| tls.exit(idx));
+        }
+    }
+}
+
+impl<T> SharedHeaps<T> {
+    pub(super) const fn new() -> Self {
+        Self {
+            snapshot: AlignedAtomicPtr(AtomicPtr::new(std::ptr::null_mut())),
+            write_lock: Mutex::new(()),
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn with_read_hints<R>(
+        &self,
+        f: impl FnOnce(&Heaps<T>, &ReaderHints) -> R,
+    ) -> Option<R> {
+        if self.snapshot.0.load(Ordering::Relaxed).is_null() {
+            return None;
+        }
+        let mut f = Some(f);
+        let fast = READER_TLS.try_with(|tls| {
+            let idx = tls.slot?;
+            tls.enter(idx);
+            let _exit = SlotExit { tls, idx };
+            let ptr = self.snapshot.0.load(Ordering::SeqCst);
+            if ptr.is_null() {
+                return Some(None);
+            }
+            // SAFETY: Reader slot `idx` pins the snapshot across `f`.
+            let res = (f.take().unwrap())(unsafe { &*ptr }, &tls.hints);
+            Some(Some(res))
+        });
+        match fast {
+            Ok(Some(res)) => res,
+            _ => self.with_read_hints_slow(f.unwrap()),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn with_read_hints_slow<R>(&self, f: impl FnOnce(&Heaps<T>, &ReaderHints) -> R) -> Option<R> {
+        let _guard = self.write_lock.lock().unwrap();
+        let ptr = self.snapshot.0.load(Ordering::Acquire);
+        if ptr.is_null() {
+            return None;
+        }
+        let hints = ReaderHints::new();
+        // SAFETY: `write_lock` prevents freeing or replacing `ptr`.
+        Some(f(unsafe { &*ptr }, &hints))
+    }
+
+    #[inline(always)]
+    pub(super) fn with_read<R>(&self, f: impl FnOnce(&Heaps<T>) -> R) -> Option<R> {
+        self.with_read_hints(|h, _| f(h))
+    }
+
+    /// Direct non-closure copy entry for `CopyDescriptorsSimple`, avoiding
+    /// `Option<FnOnce>` wrapping and stack-spilled capture structs inside
+    /// `READER_TLS.try_with`.
+    #[inline(always)]
+    pub(super) unsafe fn copy_direct<const IS_RESOURCE: bool>(
+        &self,
+        dst: usize,
+        src: usize,
+        count: usize,
+    ) -> Option<Option<bool>>
+    where
+        T: Copy,
+    {
+        if self.snapshot.0.load(Ordering::Relaxed).is_null() {
+            return None;
+        }
+        let fast = READER_TLS.try_with(|tls| {
+            let idx = tls.slot?;
+            tls.enter(idx);
+            let _exit = SlotExit { tls, idx };
+            let ptr = self.snapshot.0.load(Ordering::SeqCst);
+            if ptr.is_null() {
+                return Some(None);
+            }
+            let hints = if IS_RESOURCE {
+                &tls.hints.res_copy
+            } else {
+                &tls.hints.smp_copy
+            };
+            // SAFETY: Reader slot `idx` pins the snapshot across `copy_cached`.
+            Some(Some(unsafe { (*ptr).copy_cached(dst, src, count, hints) }))
+        });
+        match fast {
+            Ok(Some(res)) => res,
+            _ => unsafe { self.copy_direct_slow(dst, src, count) },
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    unsafe fn copy_direct_slow(&self, dst: usize, src: usize, count: usize) -> Option<Option<bool>>
+    where
+        T: Copy,
+    {
+        let _guard = self.write_lock.lock().unwrap();
+        let ptr = self.snapshot.0.load(Ordering::Acquire);
+        if ptr.is_null() {
+            return None;
+        }
+        let hints = Cell::new(CopyHints::new());
+        // SAFETY: `write_lock` prevents freeing or replacing `ptr`.
+        Some(unsafe { (*ptr).copy_cached(dst, src, count, &hints) })
+    }
+
+    #[inline]
+    pub(super) fn read(&self) -> Option<ReadGuard<'_, T>> {
+        if self.snapshot.0.load(Ordering::Relaxed).is_null() {
+            return None;
+        }
+        if let Ok(Some(idx)) = READER_TLS.try_with(|tls| {
+            let idx = tls.slot?;
+            tls.enter(idx);
+            Some(idx)
+        }) {
+            let ptr = self.snapshot.0.load(Ordering::SeqCst);
+            if !ptr.is_null() {
+                return Some(ReadGuard {
+                    ptr,
+                    slot: Some(idx),
+                    _fallback: None,
+                    _marker: PhantomData,
+                });
+            }
+            let _ = READER_TLS.try_with(|tls| tls.exit(idx));
+            return None;
+        }
+        let guard = self.write_lock.lock().unwrap();
+        let ptr = self.snapshot.0.load(Ordering::Acquire);
+        if ptr.is_null() {
+            return None;
+        }
+        Some(ReadGuard {
+            ptr,
+            slot: None,
+            _fallback: Some(guard),
+            _marker: PhantomData,
+        })
+    }
+
+    pub(super) fn register_with(
+        &self,
+        base: usize,
+        count: usize,
+        shader_visible: bool,
+        trust_bytes: bool,
+    ) {
+        let _guard = self.write_lock.lock().unwrap();
+        let cur = self.snapshot.0.load(Ordering::Acquire);
+        // SAFETY: `write_lock` prevents concurrent frees of `cur`.
+        let mut next = if cur.is_null() {
+            Heaps::default()
+        } else {
+            unsafe { (*cur).clone() }
+        };
+        next.register_with(base, count, shader_visible, trust_bytes);
+        let new_ptr = Box::into_raw(Box::new(next));
+        let old = self.snapshot.0.swap(new_ptr, Ordering::SeqCst);
+        if !old.is_null() {
+            synchronize_readers();
+            // SAFETY: No reader can still hold a pointer to `old`.
+            unsafe { drop(Box::from_raw(old)) };
+        }
+    }
+
+    pub(super) fn release(&self, base: usize) {
+        let _guard = self.write_lock.lock().unwrap();
+        let cur = self.snapshot.0.load(Ordering::Acquire);
+        if !cur.is_null() {
+            // SAFETY: `write_lock` prevents concurrent frees of `cur`.
+            unsafe { &*cur }.release(base);
+        }
+    }
+
+    pub(super) fn forget(&self, base: usize) {
+        let _guard = self.write_lock.lock().unwrap();
+        let cur = self.snapshot.0.load(Ordering::Acquire);
+        if cur.is_null() {
+            return;
+        }
+        // SAFETY: `write_lock` prevents concurrent frees of `cur`.
+        let cur_ref = unsafe { &*cur };
+        if cur_ref.spans.binary_search_by_key(&base, |s| s.base).is_err() {
+            return;
+        }
+        let mut next = cur_ref.clone();
+        next.forget(base);
+        let new_ptr = if next.ranges.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            Box::into_raw(Box::new(next))
+        };
+        let old = self.snapshot.0.swap(new_ptr, Ordering::SeqCst);
+        synchronize_readers();
+        // SAFETY: No reader can still hold a pointer to `old`.
+        unsafe { drop(Box::from_raw(old)) };
     }
 }
 
 impl<T> Heaps<T> {
+    #[cfg(test)]
     pub(super) fn register(&mut self, base: usize, count: usize) {
+        self.register_with(base, count, false, false);
+    }
+
+    pub(super) fn register_with(
+        &mut self,
+        base: usize,
+        count: usize,
+        shader_visible: bool,
+        trust_bytes: bool,
+    ) {
         let end = base + count * STRIDE;
         let num_pages = count.div_ceil(PAGE_SLOTS);
-        let mut pages = Vec::with_capacity(num_pages);
-        pages.resize_with(num_pages, Page::new);
-        let range = Range {
+        let pages: Box<[Page<T>]> = (0..num_pages).map(|_| Page::new()).collect();
+        let range = Arc::new(Range {
             base,
             count,
             end,
-            released: false,
-            total: AtomicUsize::new(0),
             pages,
-        };
-        match self.ranges.binary_search_by_key(&base, |r| r.base) {
-            Ok(i) => self.ranges[i] = range,
-            Err(i) => self.ranges.insert(i, range),
+            released: AtomicBool::new(false),
+            ever_non_empty: AtomicBool::new(false),
+            shader_visible,
+            trust_bytes,
+            non_empty: AlignedAtomicUsize(AtomicUsize::new(0)),
+        });
+        let span = Span { base, end };
+        match self.spans.binary_search_by_key(&base, |s| s.base) {
+            Ok(i) => {
+                self.spans[i] = span;
+                self.ranges[i] = range;
+            }
+            Err(i) => {
+                self.spans.insert(i, span);
+                self.ranges.insert(i, range);
+            }
         }
     }
 
     #[inline(always)]
     fn find_range(&self, addr: usize) -> Option<(&Range<T>, usize)> {
-        let i = self.ranges.partition_point(|r| r.base <= addr);
-        let range = self.ranges.get(i.checked_sub(1)?)?;
-        let delta = addr - range.base;
-        (addr < range.end && delta.is_multiple_of(STRIDE)).then_some((range, delta / STRIDE))
+        debug_assert_eq!(self.spans.len(), self.ranges.len());
+        let i = self.spans.partition_point(|s| s.base <= addr);
+        let idx = i.checked_sub(1)?;
+        let s = unsafe { *self.spans.get_unchecked(idx) };
+        let delta = addr - s.base;
+        (addr < s.end && delta.is_multiple_of(STRIDE)).then(|| {
+            (
+                unsafe { self.ranges.get_unchecked(idx).as_ref() },
+                delta / STRIDE,
+            )
+        })
     }
 
     #[inline(always)]
-    fn find_range_cached(
-        &self,
-        addr: usize,
-        hint: &Cell<Option<usize>>,
-    ) -> Option<(&Range<T>, usize)> {
-        if let Some(i) = hint.get() {
-            if let Some(range) = self.ranges.get(i) {
-                if addr >= range.base && addr < range.end {
-                    let delta = addr - range.base;
-                    return delta
-                        .is_multiple_of(STRIDE)
-                        .then_some((range, delta / STRIDE));
+    fn find_range_hint(&self, addr: usize, hint: &mut Option<usize>) -> Option<(&Range<T>, usize)> {
+        debug_assert_eq!(self.spans.len(), self.ranges.len());
+        if let Some(i) = *hint {
+            if let Some(&s) = self.spans.get(i) {
+                if addr >= s.base && addr < s.end {
+                    let delta = addr - s.base;
+                    return delta.is_multiple_of(STRIDE).then(|| {
+                        (
+                            unsafe { self.ranges.get_unchecked(i).as_ref() },
+                            delta / STRIDE,
+                        )
+                    });
                 }
             }
         }
-        let i = self.ranges.partition_point(|r| r.base <= addr);
+        let i = self.spans.partition_point(|s| s.base <= addr);
         let idx = i.checked_sub(1)?;
-        let range = self.ranges.get(idx)?;
-        if addr < range.end {
-            hint.set(Some(idx));
-            let delta = addr - range.base;
-            delta
-                .is_multiple_of(STRIDE)
-                .then_some((range, delta / STRIDE))
+        let s = unsafe { *self.spans.get_unchecked(idx) };
+        if addr < s.end {
+            *hint = Some(idx);
+            let delta = addr - s.base;
+            delta.is_multiple_of(STRIDE).then(|| {
+                (
+                    unsafe { self.ranges.get_unchecked(idx).as_ref() },
+                    delta / STRIDE,
+                )
+            })
         } else {
             None
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    fn find_range_miss(&self, addr: usize) -> Option<(usize, &Range<T>, usize)> {
+        let i = self.spans.partition_point(|s| s.base <= addr);
+        let idx = i.checked_sub(1)?;
+        let s = unsafe { *self.spans.get_unchecked(idx) };
+        if addr < s.end {
+            let delta = addr - s.base;
+            delta.is_multiple_of(STRIDE).then(|| {
+                (
+                    idx,
+                    unsafe { self.ranges.get_unchecked(idx).as_ref() },
+                    delta / STRIDE,
+                )
+            })
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    fn find_range_u32(&self, addr: usize, hint: &mut u32) -> Option<(&Range<T>, usize)> {
+        debug_assert_eq!(self.spans.len(), self.ranges.len());
+        let hi = *hint as usize;
+        if let Some(&s) = self.spans.get(hi) {
+            if addr >= s.base && addr < s.end {
+                let delta = addr - s.base;
+                return delta.is_multiple_of(STRIDE).then(|| {
+                    (
+                        unsafe { self.ranges.get_unchecked(hi).as_ref() },
+                        delta / STRIDE,
+                    )
+                });
+            }
+        }
+        let (idx, r, slot) = self.find_range_miss(addr)?;
+        if idx < u32::MAX as usize {
+            *hint = idx as u32;
+        }
+        Some((r, slot))
+    }
+
+    #[inline(always)]
+    fn find_range_mru(&self, addr: usize, mru: &mut [u32; 4]) -> Option<(&Range<T>, usize)> {
+        debug_assert_eq!(self.spans.len(), self.ranges.len());
+        for k in 0..4 {
+            let idx = mru[k] as usize;
+            if let Some(&s) = self.spans.get(idx) {
+                if addr >= s.base && addr < s.end {
+                    if k != 0 {
+                        mru[..=k].rotate_right(1);
+                    }
+                    let delta = addr - s.base;
+                    return delta.is_multiple_of(STRIDE).then(|| {
+                        (
+                            unsafe { self.ranges.get_unchecked(idx).as_ref() },
+                            delta / STRIDE,
+                        )
+                    });
+                }
+            } else if mru[k] == u32::MAX {
+                break;
+            }
+        }
+        let (idx, r, slot) = self.find_range_miss(addr)?;
+        if idx < u32::MAX as usize {
+            mru[3] = mru[2];
+            mru[2] = mru[1];
+            mru[1] = mru[0];
+            mru[0] = idx as u32;
+        }
+        Some((r, slot))
+    }
+
     #[inline]
     fn overlaps_any(&self, start: usize, end: usize) -> bool {
-        let i = self.ranges.partition_point(|r| r.end <= start);
-        self.ranges.get(i).is_some_and(|r| r.base < end)
+        let i = self.spans.partition_point(|s| s.end <= start);
+        self.spans.get(i).is_some_and(|s| s.base < end)
     }
 
     #[inline]
@@ -351,21 +1155,27 @@ impl<T> Heaps<T> {
     // Deferred destruction can keep even a CPU staging allocation mapped.
     // Copies made earlier own their records. A later copy from this storage
     // cannot use either the old record or the raw encoding fallback.
-    pub(super) fn release(&mut self, base: usize) {
-        if let Ok(i) = self.ranges.binary_search_by_key(&base, |r| r.base) {
-            let range = &mut self.ranges[i];
-            range.released = true;
-            *range.total.get_mut() = 0;
-            for page in &mut range.pages {
-                if page.mask.swap(0, Ordering::Release) != 0 {
-                    *page.slots.get_mut().unwrap() = None;
+    pub(super) fn release(&self, base: usize) {
+        if let Ok(i) = self.spans.binary_search_by_key(&base, |s| s.base) {
+            let range = &self.ranges[i];
+            range.released.store(true, Ordering::Release);
+            for page in range.pages.iter() {
+                if page.mask.load(Ordering::Acquire) == 0 {
+                    continue;
+                }
+                let mut guard = page.lock();
+                let old = page.mask.load(Ordering::Relaxed);
+                if old != 0 {
+                    *guard = None;
+                    commit_mask(&page.mask, &range.non_empty.0, &range.ever_non_empty, old, 0);
                 }
             }
         }
     }
 
     pub(super) fn forget(&mut self, base: usize) {
-        if let Ok(i) = self.ranges.binary_search_by_key(&base, |r| r.base) {
+        if let Ok(i) = self.spans.binary_search_by_key(&base, |s| s.base) {
+            self.spans.remove(i);
             self.ranges.remove(i);
         }
     }
@@ -376,12 +1186,14 @@ impl<T> Heaps<T> {
         }
         let start = addr.saturating_sub(STRIDE - 1);
         let end = addr.saturating_add(bytes);
-        let first_range = self.ranges.partition_point(|r| r.end <= start);
-        for r in &self.ranges[first_range..] {
-            if r.base >= end {
+        let first_range = self.spans.partition_point(|s| s.end <= start);
+        for (s, r) in self.spans[first_range..].iter().zip(&self.ranges[first_range..]) {
+            if s.base >= end {
                 break;
             }
-            if r.total.load(Ordering::Acquire) == 0 {
+            if !r.ever_non_empty.load(Ordering::Acquire)
+                || r.non_empty.0.load(Ordering::Acquire) == 0
+            {
                 continue;
             }
             let lo = start.max(r.base);
@@ -402,18 +1214,18 @@ impl<T> Heaps<T> {
                 if (page.mask.load(Ordering::Acquire) & bits) == 0 {
                     continue;
                 }
-                let mut guard = page.slots.lock().unwrap();
+                let mut guard = page.lock();
                 let old = page.mask.load(Ordering::Relaxed);
                 let mut rem = old & bits;
                 if rem != 0 {
-                    if let Some(arr) = guard.as_mut() {
+                    if let Some(sp) = guard.as_deref_mut() {
                         while rem != 0 {
                             let k = rem.trailing_zeros() as usize;
                             rem &= rem - 1;
-                            arr[k] = None;
+                            sp.facts[k] = None;
                         }
                     }
-                    commit_mask(&page.mask, &r.total, old, old & !bits);
+                    commit_mask(&page.mask, &r.non_empty.0, &r.ever_non_empty, old, old & !bits);
                 }
             }
         }
@@ -422,7 +1234,7 @@ impl<T> Heaps<T> {
     #[cfg(test)]
     fn is_empty(&self) -> bool {
         self.ranges.iter().all(|r| {
-            r.total.load(Ordering::Acquire) == 0
+            r.non_empty.0.load(Ordering::Acquire) == 0
                 && r.pages.iter().all(|p| p.mask.load(Ordering::Acquire) == 0)
         })
     }
@@ -431,21 +1243,25 @@ impl<T> Heaps<T> {
 impl<T: Copy> Heaps<T> {
     // Caller has checked contains() before constructing the fact.
     #[cfg(test)]
-    pub(super) fn put(&self, dst: usize, bytes: Entry, fact: Result<T, &'static str>) {
+    pub(super) fn put(&self, dst: usize, bytes: Entry, fact: Fact<T>) {
         let (r, idx) = self.find_range(dst).expect("slot outside registered heap");
         let page = &r.pages[idx / PAGE_SLOTS];
-        let mut guard = page.slots.lock().unwrap();
+        let mut guard = page.lock();
         set_slot(
-            page,
-            &r.total,
+            &page.mask,
+            &r.non_empty.0,
+            &r.ever_non_empty,
             &mut guard,
             idx % PAGE_SLOTS,
-            Some(Write { bytes, fact }),
+            Some((fact, bytes)),
+            !r.trust_bytes,
         );
     }
 
     /// Write `bytes` to `dst` and record its provenance atomically under the
     /// destination page lock when `dst` falls in a registered heap.
+    /// Returns `Some(shader_visible)` when `dst` lies in a registered heap, or
+    /// `None` when `dst` is outside all tracked heaps.
     ///
     /// # Safety
     /// `dst` must be valid for an exclusive unaligned `Entry` write.
@@ -454,24 +1270,26 @@ impl<T: Copy> Heaps<T> {
         &self,
         dst: usize,
         bytes: Entry,
-        make: impl FnOnce() -> Result<T, &'static str>,
-    ) -> bool {
+        make: impl FnOnce() -> Fact<T>,
+    ) -> Option<bool> {
         if let Some((r, idx)) = self.find_range(dst) {
             let page = &r.pages[idx / PAGE_SLOTS];
-            let mut guard = page.slots.lock().unwrap();
+            let mut guard = page.lock();
             unsafe { (dst as *mut Entry).write_unaligned(bytes) };
             let fact = make();
             set_slot(
-                page,
-                &r.total,
+                &page.mask,
+                &r.non_empty.0,
+                &r.ever_non_empty,
                 &mut guard,
                 idx % PAGE_SLOTS,
-                Some(Write { bytes, fact }),
+                Some((fact, bytes)),
+                !r.trust_bytes,
             );
-            true
+            Some(r.shader_visible)
         } else {
             unsafe { (dst as *mut Entry).write_unaligned(bytes) };
-            false
+            None
         }
     }
 
@@ -487,62 +1305,147 @@ impl<T: Copy> Heaps<T> {
         dst: usize,
         bytes: Entry,
         hint: &Cell<Option<usize>>,
-    ) {
-        if let Some((r, idx)) = self.find_range_cached(dst, hint) {
-            let page = &r.pages[idx / PAGE_SLOTS];
-            let bit = 1u64 << (idx % PAGE_SLOTS);
-            if (page.mask.load(Ordering::Acquire) & bit) != 0 {
-                let mut guard = page.slots.lock().unwrap();
-                unsafe { (dst as *mut Entry).write_unaligned(bytes) };
-                clear_mask(page, &r.total, &mut guard, bit);
-                return;
+    ) -> Option<bool> {
+        let mut h = hint.get();
+        let hit = self.find_range_hint(dst, &mut h);
+        hint.set(h);
+        if let Some((r, idx)) = hit {
+            if r.ever_non_empty.load(Ordering::Acquire) {
+                let page = &r.pages[idx / PAGE_SLOTS];
+                let bit = 1u64 << (idx % PAGE_SLOTS);
+                if (page.mask.load(Ordering::Acquire) & bit) != 0 {
+                    let mut guard = page.lock();
+                    unsafe { (dst as *mut Entry).write_unaligned(bytes) };
+                    clear_mask(&page.mask, &r.non_empty.0, &r.ever_non_empty, &mut guard, bit);
+                    return Some(r.shader_visible);
+                }
             }
+            unsafe { (dst as *mut Entry).write_unaligned(bytes) };
+            Some(r.shader_visible)
+        } else {
+            unsafe { (dst as *mut Entry).write_unaligned(bytes) };
+            None
         }
-        unsafe { (dst as *mut Entry).write_unaligned(bytes) };
     }
 
     // Move in memmove order. Check the actual source while it is still
     // readable, so a damaged copy can never recover its old provenance.
-    pub(super) unsafe fn copy(&self, dst: usize, src: usize, count: usize) {
-        let (dh, sh) = (Cell::new(None), Cell::new(None));
-        unsafe { self.copy_cached(dst, src, count, &dh, &sh) };
+    #[cfg(test)]
+    pub(super) unsafe fn copy(&self, dst: usize, src: usize, count: usize) -> Option<bool> {
+        let hints = Cell::new(CopyHints::new());
+        unsafe { self.copy_cached(dst, src, count, &hints) }
     }
 
-    /// Same contract as [`copy`], reusing caller-owned range index hints across
-    /// a batch held under a single `LIVE.read()` guard.
+    /// Same contract as [`copy`], reusing caller-owned `(dst, src)` range index
+    /// hints across a batch held under a single snapshot guard.
+    /// Returns `Some(shader_visible)` when `dst..dst+count` lies inside a single
+    /// registered range, or `None` otherwise.
+    #[inline(always)]
     pub(super) unsafe fn copy_cached(
         &self,
         dst: usize,
         src: usize,
         count: usize,
-        dst_hint: &Cell<Option<usize>>,
-        src_hint: &Cell<Option<usize>>,
-    ) {
+        hints: &Cell<CopyHints>,
+    ) -> Option<bool> {
         if count == 0 || dst == src {
-            return;
+            return Some(false);
         }
         let Some(span) = count.checked_mul(STRIDE) else {
-            return;
+            return None;
         };
-        let dst_end = dst.saturating_add(span);
-        let src_end = src.saturating_add(span);
+        let mut h = hints.get();
         let dst_hit = self
-            .find_range_cached(dst, dst_hint)
+            .find_range_u32(dst, &mut h.dst)
             .filter(|(r, _)| dst.checked_add(span).is_some_and(|e| e <= r.end));
         let Some((dr, d0)) = dst_hit else {
-            if !self.overlaps_any(dst, dst_end) {
-                unsafe { copy_raw_entries(dst, src, count) };
-            } else {
-                unsafe { self.copy_per_slot(dst, src, count) };
-            }
-            return;
+            hints.set(h);
+            return unsafe { self.copy_unmanaged_dst(dst, src, count, span) };
         };
-        let forward = dst <= src;
+        let visible = Some(dr.shader_visible);
         let src_hit = self
-            .find_range_cached(src, src_hint)
+            .find_range_mru(src, &mut h.src)
             .filter(|(r, _)| src.checked_add(span).is_some_and(|e| e <= r.end));
+        hints.set(h);
+        if let Some((sr, s0)) = src_hit {
+            if !sr.released.load(Ordering::Acquire) {
+                let d_ever = dr.ever_non_empty.load(Ordering::Acquire);
+                let s_ever = sr.ever_non_empty.load(Ordering::Acquire);
+                let disjoint = !std::ptr::eq(dr, sr);
+                if !d_ever && !s_ever {
+                    if disjoint {
+                        unsafe { copy_disjoint_entries(dst, src, count) };
+                    } else {
+                        unsafe { copy_raw_entries(dst, src, count) };
+                    }
+                    return visible;
+                }
+                let doff = d0 % PAGE_SLOTS;
+                let soff = s0 % PAGE_SLOTS;
+                if doff + count <= PAGE_SLOTS && soff + count <= PAGE_SLOTS {
+                    let d_bits = range_mask(doff, count);
+                    let s_bits = range_mask(soff, count);
+                    let d_hit = d_ever
+                        && (dr.pages[d0 / PAGE_SLOTS].mask.load(Ordering::Acquire) & d_bits) != 0;
+                    let s_hit = s_ever
+                        && (sr.pages[s0 / PAGE_SLOTS].mask.load(Ordering::Acquire) & s_bits) != 0;
+                    if !d_hit && !s_hit {
+                        if disjoint {
+                            unsafe { copy_disjoint_entries(dst, src, count) };
+                        } else {
+                            unsafe { copy_raw_entries(dst, src, count) };
+                        }
+                        return visible;
+                    }
+                    if disjoint
+                        && dr.trust_bytes
+                        && unsafe {
+                            copy_disjoint_single_page(dst, src, count, dr, d0, sr, s0, s_hit)
+                        }
+                    {
+                        return visible;
+                    }
+                }
+            }
+        }
+        unsafe { self.copy_cached_slow(dst, src, count, span, dr, d0, src_hit) };
+        visible
+    }
+
+    #[inline(never)]
+    unsafe fn copy_unmanaged_dst(
+        &self,
+        dst: usize,
+        src: usize,
+        count: usize,
+        span: usize,
+    ) -> Option<bool> {
+        let dst_end = dst.saturating_add(span);
+        if !self.overlaps_any(dst, dst_end) {
+            unsafe { copy_raw_entries(dst, src, count) };
+        } else {
+            unsafe { self.copy_per_slot(dst, src, count) };
+        }
+        None
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn copy_cached_slow(
+        &self,
+        dst: usize,
+        src: usize,
+        count: usize,
+        span: usize,
+        dr: &Range<T>,
+        d0: usize,
+        src_hit: Option<(&Range<T>, usize)>,
+    ) {
+        let src_end = src.saturating_add(span);
+        let forward = dst <= src;
+        let keep_bytes = !dr.trust_bytes;
         match src_hit {
-            Some((sr, s0)) if !sr.released => {
+            Some((sr, s0)) if !sr.released.load(Ordering::Acquire) => {
                 if count == 1 {
                     let doff = d0 % PAGE_SLOTS;
                     let soff = s0 % PAGE_SLOTS;
@@ -558,19 +1461,41 @@ impl<T: Copy> Heaps<T> {
                         return;
                     }
                     if !s_hit && !std::ptr::eq(d_page, s_page) {
-                        let mut gd = d_page.slots.lock().unwrap();
+                        let mut gd = d_page.lock();
                         let bytes = unsafe { (src as *const Entry).read_unaligned() };
                         unsafe { (dst as *mut Entry).write_unaligned(bytes) };
-                        clear_mask(d_page, &dr.total, &mut gd, d_bit);
+                        clear_mask(&d_page.mask, &dr.non_empty.0, &dr.ever_non_empty, &mut gd, d_bit);
                         return;
                     }
                     match lock_pair(d_page, s_page) {
                         LockedPair::Same(mut g) => {
                             let bytes = unsafe { (src as *const Entry).read_unaligned() };
                             unsafe { (dst as *mut Entry).write_unaligned(bytes) };
-                            let val =
-                                copy_entry_bytes(bytes, g.as_ref().and_then(|a| a[soff]));
-                            set_slot(d_page, &dr.total, &mut g, doff, val);
+                            let old = d_page.mask.load(Ordering::Relaxed);
+                            let mut new = old;
+                            if let Some(sp) = g.as_deref_mut() {
+                                if let Some(fact) = sp.facts[soff] {
+                                    let ok = sp
+                                        .bytes
+                                        .as_deref()
+                                        .is_none_or(|b| entries_eq(&b[soff], &bytes));
+                                    sp.facts[doff] = Some(if ok {
+                                        fact
+                                    } else {
+                                        StoredFact::Err(ERR_COPY_MISMATCH)
+                                    });
+                                    if let Some(b) = sp.bytes.as_deref_mut() {
+                                        b[doff] = bytes;
+                                    }
+                                    new |= d_bit;
+                                } else {
+                                    sp.facts[doff] = None;
+                                    new &= !d_bit;
+                                }
+                            } else {
+                                new &= !d_bit;
+                            }
+                            commit_mask(&d_page.mask, &dr.non_empty.0, &dr.ever_non_empty, old, new);
                         }
                         LockedPair::Diff(mut gd, gs) => {
                             let bytes = unsafe { (src as *const Entry).read_unaligned() };
@@ -578,56 +1503,82 @@ impl<T: Copy> Heaps<T> {
                             let s_old = s_page.mask.load(Ordering::Relaxed);
                             let d_old = d_page.mask.load(Ordering::Relaxed);
                             if (s_old & s_bit) != 0 {
-                                let s_arr = gs.as_deref().unwrap();
-                                let d_arr = gd.get_or_insert_with(alloc_slots);
-                                copy_present_slot(&mut d_arr[doff], &s_arr[soff], bytes);
-                                commit_mask(&d_page.mask, &dr.total, d_old, d_old | d_bit);
-                            } else if (d_old & d_bit) != 0 {
-                                if let Some(d_arr) = gd.as_mut() {
-                                    d_arr[doff] = None;
+                                let sp = gs.as_deref().unwrap();
+                                let dp = match gd.as_deref_mut() {
+                                    Some(p) => p,
+                                    None => gd.insert(alloc_slots(keep_bytes)).as_mut(),
+                                };
+                                if dr.trust_bytes && sp.bytes.is_none() && dp.bytes.is_none() {
+                                    unsafe {
+                                        std::ptr::copy_nonoverlapping(
+                                            sp.facts.as_ptr().add(soff),
+                                            dp.facts.as_mut_ptr().add(doff),
+                                            1,
+                                        );
+                                    }
+                                } else {
+                                    unsafe {
+                                        copy_present_verified(dp, doff, sp, soff, &bytes);
+                                    }
                                 }
-                                commit_mask(&d_page.mask, &dr.total, d_old, d_old & !d_bit);
+                                commit_mask(&d_page.mask, &dr.non_empty.0, &dr.ever_non_empty, d_old, d_old | d_bit);
+                            } else if (d_old & d_bit) != 0 {
+                                if let Some(dp) = gd.as_deref_mut() {
+                                    dp.facts[doff] = None;
+                                }
+                                commit_mask(&d_page.mask, &dr.non_empty.0, &dr.ever_non_empty, d_old, d_old & !d_bit);
                             }
                         }
                     }
                     return;
                 }
-                if dr.total.load(Ordering::Acquire) == 0 && sr.total.load(Ordering::Acquire) == 0 {
+                if (!dr.ever_non_empty.load(Ordering::Acquire)
+                    || dr.non_empty.0.load(Ordering::Acquire) == 0)
+                    && (!sr.ever_non_empty.load(Ordering::Acquire)
+                        || sr.non_empty.0.load(Ordering::Acquire) == 0)
+                {
                     unsafe { copy_raw_entries(dst, src, count) };
                     return;
                 }
+                let disjoint_ranges = !std::ptr::eq(dr, sr);
+                let mut raw_start = 0usize;
+                let mut raw_len = 0usize;
                 let mut cursor = if forward { 0 } else { count };
                 while if forward { cursor < count } else { cursor > 0 } {
                     let (start, chunk, next) = next_run(cursor, count, d0, s0, forward);
                     cursor = next;
-                    let dp = (d0 + start) / PAGE_SLOTS;
+                    let dp_idx = (d0 + start) / PAGE_SLOTS;
                     let doff = (d0 + start) % PAGE_SLOTS;
-                    let sp = (s0 + start) / PAGE_SLOTS;
+                    let sp_idx = (s0 + start) / PAGE_SLOTS;
                     let soff = (s0 + start) % PAGE_SLOTS;
-                    let d_page = &dr.pages[dp];
-                    let s_page = &sr.pages[sp];
+                    let d_page = &dr.pages[dp_idx];
+                    let s_page = &sr.pages[sp_idx];
                     let d_bits = range_mask(doff, chunk);
                     let s_bits = range_mask(soff, chunk);
                     let d_hit = (d_page.mask.load(Ordering::Acquire) & d_bits) != 0;
                     let s_hit = (s_page.mask.load(Ordering::Acquire) & s_bits) != 0;
                     if !d_hit && !s_hit {
-                        unsafe {
-                            copy_raw_entries(dst + start * STRIDE, src + start * STRIDE, chunk);
+                        if raw_len == 0 || !forward {
+                            raw_start = start;
                         }
+                        raw_len += chunk;
                         continue;
                     }
+                    unsafe {
+                        flush_pending_raw(dst, src, raw_start, &mut raw_len, disjoint_ranges);
+                    }
                     if !s_hit && !std::ptr::eq(d_page, s_page) {
-                        let mut gd = d_page.slots.lock().unwrap();
+                        let mut gd = d_page.lock();
                         unsafe {
                             copy_raw_entries(dst + start * STRIDE, src + start * STRIDE, chunk);
                         }
-                        clear_mask(d_page, &dr.total, &mut gd, d_bits);
+                        clear_mask(&d_page.mask, &dr.non_empty.0, &dr.ever_non_empty, &mut gd, d_bits);
                         continue;
                     }
                     match lock_pair(d_page, s_page) {
                         LockedPair::Same(mut g) => {
                             let old = d_page.mask.load(Ordering::Relaxed);
-                            let Some(arr) = g.as_mut().filter(|_| (old & (d_bits | s_bits)) != 0)
+                            let Some(sp) = g.as_deref_mut().filter(|_| (old & (d_bits | s_bits)) != 0)
                             else {
                                 unsafe {
                                     copy_raw_entries(
@@ -646,16 +1597,27 @@ impl<T: Copy> Heaps<T> {
                                 let to = dst + i * STRIDE;
                                 let bytes = unsafe { (from as *const Entry).read_unaligned() };
                                 unsafe { (to as *mut Entry).write_unaligned(bytes) };
-                                let val = copy_entry_bytes(bytes, arr[soff + k]);
-                                arr[doff + k] = val;
                                 let bit = 1u64 << (doff + k);
-                                if val.is_some() {
+                                if let Some(fact) = sp.facts[soff + k] {
+                                    let ok = sp
+                                        .bytes
+                                        .as_deref()
+                                        .is_none_or(|b| entries_eq(&b[soff + k], &bytes));
+                                    sp.facts[doff + k] = Some(if ok {
+                                        fact
+                                    } else {
+                                        StoredFact::Err(ERR_COPY_MISMATCH)
+                                    });
+                                    if let Some(b) = sp.bytes.as_deref_mut() {
+                                        b[doff + k] = bytes;
+                                    }
                                     new |= bit;
                                 } else {
+                                    sp.facts[doff + k] = None;
                                     new &= !bit;
                                 }
                             }
-                            commit_mask(&d_page.mask, &dr.total, old, new);
+                            commit_mask(&d_page.mask, &dr.non_empty.0, &dr.ever_non_empty, old, new);
                         }
                         LockedPair::Diff(mut gd, gs) => {
                             let s_old = s_page.mask.load(Ordering::Relaxed);
@@ -680,48 +1642,81 @@ impl<T: Copy> Heaps<T> {
                                         chunk,
                                     )
                                 };
-                                clear_mask(d_page, &dr.total, &mut gd, d_bits);
+                                clear_mask(&d_page.mask, &dr.non_empty.0, &dr.ever_non_empty, &mut gd, d_bits);
                                 continue;
                             }
                             let d_base = dst + start * STRIDE;
                             let s_base = src + start * STRIDE;
-                            // Distinct registered pages never overlap, so copy the raw
-                            // 24-byte descriptors once, then update only tracked slots
-                            // while verifying against the bytes that landed in `dst`.
                             unsafe { copy_disjoint_entries(d_base, s_base, chunk) };
                             let s_shifted = (s_rem >> soff) << doff;
-                            let d_arr = gd.get_or_insert_with(alloc_slots);
-                            let mut d_clear = d_rem & !s_shifted;
-                            while d_clear != 0 {
-                                let di = d_clear.trailing_zeros() as usize;
-                                d_clear &= d_clear - 1;
-                                // SAFETY: `d_clear` is a subset of `range_mask(doff, chunk)`.
-                                unsafe { *d_arr.get_unchecked_mut(di) = None };
-                            }
-                            let s_arr = gs.as_deref().unwrap();
-                            let mut s_iter = s_rem;
-                            while s_iter != 0 {
-                                let si = s_iter.trailing_zeros() as usize;
-                                s_iter &= s_iter - 1;
-                                let k = si - soff;
-                                let di = doff + k;
-                                let bytes = unsafe {
-                                    ((d_base + k * STRIDE) as *const Entry).read_unaligned()
-                                };
-                                // SAFETY: `si` lies in `soff..soff + chunk <= PAGE_SLOTS`
-                                // and `di` lies in `doff..doff + chunk <= PAGE_SLOTS`.
-                                unsafe {
-                                    copy_present_slot(
-                                        d_arr.get_unchecked_mut(di),
-                                        s_arr.get_unchecked(si),
-                                        bytes,
-                                    );
+                            let dp = match gd.as_deref_mut() {
+                                Some(p) => p,
+                                None => gd.insert(alloc_slots(keep_bytes)).as_mut(),
+                            };
+                            let sp = gs.as_deref().unwrap();
+                            if dr.trust_bytes && sp.bytes.is_none() && dp.bytes.is_none() {
+                                // Both `Some` and `None` slots are copied verbatim; use a single
+                                // vectorized memcpy for dense runs and a bit-scan for sparse runs.
+                                if (s_rem.count_ones() as usize) * 4 >= chunk {
+                                    unsafe {
+                                        std::ptr::copy_nonoverlapping(
+                                            sp.facts.as_ptr().add(soff),
+                                            dp.facts.as_mut_ptr().add(doff),
+                                            chunk,
+                                        );
+                                    }
+                                } else {
+                                    let mut d_clear = d_rem & !s_shifted;
+                                    while d_clear != 0 {
+                                        let di = d_clear.trailing_zeros() as usize;
+                                        d_clear &= d_clear - 1;
+                                        unsafe { *dp.facts.get_unchecked_mut(di) = None };
+                                    }
+                                    let mut s_iter = s_rem;
+                                    while s_iter != 0 {
+                                        let si = s_iter.trailing_zeros() as usize;
+                                        s_iter &= s_iter - 1;
+                                        let di = doff + (si - soff);
+                                        unsafe {
+                                            std::ptr::copy_nonoverlapping(
+                                                sp.facts.as_ptr().add(si),
+                                                dp.facts.as_mut_ptr().add(di),
+                                                1,
+                                            );
+                                        }
+                                    }
+                                }
+                            } else {
+                                let mut d_clear = d_rem & !s_shifted;
+                                while d_clear != 0 {
+                                    let di = d_clear.trailing_zeros() as usize;
+                                    d_clear &= d_clear - 1;
+                                    unsafe { *dp.facts.get_unchecked_mut(di) = None };
+                                }
+                                let mut s_iter = s_rem;
+                                while s_iter != 0 {
+                                    let si = s_iter.trailing_zeros() as usize;
+                                    s_iter &= s_iter - 1;
+                                    let k = si - soff;
+                                    let di = doff + k;
+                                    unsafe {
+                                        copy_present_verified(
+                                            dp,
+                                            di,
+                                            sp,
+                                            si,
+                                            (d_base + k * STRIDE) as *const Entry,
+                                        );
+                                    }
                                 }
                             }
                             let d_new = (d_old & !d_bits) | s_shifted;
-                            commit_mask(&d_page.mask, &dr.total, d_old, d_new);
+                            commit_mask(&d_page.mask, &dr.non_empty.0, &dr.ever_non_empty, d_old, d_new);
                         }
                     }
+                }
+                unsafe {
+                    flush_pending_raw(dst, src, raw_start, &mut raw_len, disjoint_ranges);
                 }
             }
             Some(_) => {
@@ -730,11 +1725,14 @@ impl<T: Copy> Heaps<T> {
                 while if forward { cursor < count } else { cursor > 0 } {
                     let (start, chunk, next) = next_dst_run(cursor, count, d0, forward);
                     cursor = next;
-                    let dp = (d0 + start) / PAGE_SLOTS;
+                    let dp_idx = (d0 + start) / PAGE_SLOTS;
                     let doff = (d0 + start) % PAGE_SLOTS;
-                    let d_page = &dr.pages[dp];
-                    let mut gd = d_page.slots.lock().unwrap();
-                    let d_arr = gd.get_or_insert_with(alloc_slots);
+                    let d_page = &dr.pages[dp_idx];
+                    let mut gd = d_page.lock();
+                    let dp = match gd.as_deref_mut() {
+                        Some(p) => p,
+                        None => gd.insert(alloc_slots(keep_bytes)).as_mut(),
+                    };
                     let d_old = d_page.mask.load(Ordering::Relaxed);
                     for step in 0..chunk {
                         let k = if forward { step } else { chunk - 1 - step };
@@ -743,39 +1741,52 @@ impl<T: Copy> Heaps<T> {
                         let to = dst + i * STRIDE;
                         let bytes = unsafe { (from as *const Entry).read_unaligned() };
                         unsafe { (to as *mut Entry).write_unaligned(bytes) };
-                        d_arr[doff + k] = Some(Write {
-                            bytes,
-                            fact: Err(RELEASED_SRC_ERR),
-                        });
+                        dp.facts[doff + k] = Some(StoredFact::Err(ERR_RELEASED_SRC));
+                        if let Some(db) = dp.bytes.as_deref_mut() {
+                            db[doff + k] = bytes;
+                        }
                     }
-                    commit_mask(&d_page.mask, &dr.total, d_old, d_old | range_mask(doff, chunk));
+                    commit_mask(
+                        &d_page.mask,
+                        &dr.non_empty.0,
+                        &dr.ever_non_empty,
+                        d_old,
+                        d_old | range_mask(doff, chunk),
+                    );
                 }
             }
             None if !self.overlaps_any(src, src_end) => {
-                if dr.total.load(Ordering::Acquire) == 0 {
+                if !dr.ever_non_empty.load(Ordering::Acquire)
+                    || dr.non_empty.0.load(Ordering::Acquire) == 0
+                {
                     unsafe { copy_raw_entries(dst, src, count) };
                     return;
                 }
+                let mut raw_start = 0usize;
+                let mut raw_len = 0usize;
                 let mut cursor = if forward { 0 } else { count };
                 while if forward { cursor < count } else { cursor > 0 } {
                     let (start, chunk, next) = next_dst_run(cursor, count, d0, forward);
                     cursor = next;
-                    let dp = (d0 + start) / PAGE_SLOTS;
+                    let dp_idx = (d0 + start) / PAGE_SLOTS;
                     let doff = (d0 + start) % PAGE_SLOTS;
-                    let d_page = &dr.pages[dp];
+                    let d_page = &dr.pages[dp_idx];
                     let d_bits = range_mask(doff, chunk);
                     if (d_page.mask.load(Ordering::Acquire) & d_bits) == 0 {
-                        unsafe {
-                            copy_raw_entries(dst + start * STRIDE, src + start * STRIDE, chunk);
+                        if raw_len == 0 || !forward {
+                            raw_start = start;
                         }
+                        raw_len += chunk;
                         continue;
                     }
-                    let mut gd = d_page.slots.lock().unwrap();
+                    unsafe { flush_pending_raw(dst, src, raw_start, &mut raw_len, false) };
+                    let mut gd = d_page.lock();
                     unsafe {
                         copy_raw_entries(dst + start * STRIDE, src + start * STRIDE, chunk);
                     }
-                    clear_mask(d_page, &dr.total, &mut gd, d_bits);
+                    clear_mask(&d_page.mask, &dr.non_empty.0, &dr.ever_non_empty, &mut gd, d_bits);
                 }
+                unsafe { flush_pending_raw(dst, src, raw_start, &mut raw_len, false) };
             }
             None => unsafe { self.copy_per_slot(dst, src, count) },
         }
@@ -792,47 +1803,97 @@ impl<T: Copy> Heaps<T> {
             };
             let d_page = &dr.pages[di / PAGE_SLOTS];
             let doff = di % PAGE_SLOTS;
+            let keep_bytes = !dr.trust_bytes;
             match self.find_range(from) {
-                Some((sr, si)) if !sr.released => {
+                Some((sr, si)) if !sr.released.load(Ordering::Acquire) => {
                     let s_page = &sr.pages[si / PAGE_SLOTS];
                     let soff = si % PAGE_SLOTS;
                     match lock_pair(d_page, s_page) {
                         LockedPair::Same(mut g) => {
                             let bytes = unsafe { (from as *const Entry).read_unaligned() };
                             unsafe { (to as *mut Entry).write_unaligned(bytes) };
-                            let val =
-                                copy_entry_bytes(bytes, g.as_ref().and_then(|a| a[soff]));
-                            set_slot(d_page, &dr.total, &mut g, doff, val);
+                            let old = d_page.mask.load(Ordering::Relaxed);
+                            let mut new = old;
+                            if let Some(sp) = g.as_deref_mut() {
+                                let bit = 1u64 << doff;
+                                if let Some(fact) = sp.facts[soff] {
+                                    let ok = sp
+                                        .bytes
+                                        .as_deref()
+                                        .is_none_or(|b| entries_eq(&b[soff], &bytes));
+                                    sp.facts[doff] = Some(if ok {
+                                        fact
+                                    } else {
+                                        StoredFact::Err(ERR_COPY_MISMATCH)
+                                    });
+                                    if let Some(b) = sp.bytes.as_deref_mut() {
+                                        b[doff] = bytes;
+                                    }
+                                    new |= bit;
+                                } else {
+                                    sp.facts[doff] = None;
+                                    new &= !bit;
+                                }
+                            }
+                            commit_mask(&d_page.mask, &dr.non_empty.0, &dr.ever_non_empty, old, new);
                         }
                         LockedPair::Diff(mut gd, gs) => {
                             let bytes = unsafe { (from as *const Entry).read_unaligned() };
                             unsafe { (to as *mut Entry).write_unaligned(bytes) };
-                            let val =
-                                copy_entry_bytes(bytes, gs.as_ref().and_then(|a| a[soff]));
-                            set_slot(d_page, &dr.total, &mut gd, doff, val);
+                            let val = gs.as_deref().and_then(|sp| {
+                                let fact = sp.facts[soff]?;
+                                let ok = sp
+                                    .bytes
+                                    .as_deref()
+                                    .is_none_or(|b| entries_eq(&b[soff], &bytes));
+                                Some((
+                                    if ok {
+                                        fact.to_fact()
+                                    } else {
+                                        Err(COPY_MISMATCH_ERR)
+                                    },
+                                    bytes,
+                                ))
+                            });
+                            set_slot(
+                                &d_page.mask,
+                                &dr.non_empty.0,
+                                &dr.ever_non_empty,
+                                &mut gd,
+                                doff,
+                                val,
+                                keep_bytes,
+                            );
                         }
                     }
                 }
                 Some(_) => {
-                    let mut gd = d_page.slots.lock().unwrap();
+                    let mut gd = d_page.lock();
                     let bytes = unsafe { (from as *const Entry).read_unaligned() };
                     unsafe { (to as *mut Entry).write_unaligned(bytes) };
                     set_slot(
-                        d_page,
-                        &dr.total,
+                        &d_page.mask,
+                        &dr.non_empty.0,
+                        &dr.ever_non_empty,
                         &mut gd,
                         doff,
-                        Some(Write {
-                            bytes,
-                            fact: Err(RELEASED_SRC_ERR),
-                        }),
+                        Some((Err(RELEASED_SRC_ERR), bytes)),
+                        keep_bytes,
                     );
                 }
                 None => {
-                    let mut gd = d_page.slots.lock().unwrap();
+                    let mut gd = d_page.lock();
                     let bytes = unsafe { (from as *const Entry).read_unaligned() };
                     unsafe { (to as *mut Entry).write_unaligned(bytes) };
-                    set_slot(d_page, &dr.total, &mut gd, doff, None);
+                    set_slot(
+                        &d_page.mask,
+                        &dr.non_empty.0,
+                        &dr.ever_non_empty,
+                        &mut gd,
+                        doff,
+                        None,
+                        keep_bytes,
+                    );
                 }
             }
         }
@@ -844,27 +1905,61 @@ impl<T: Clone> Heaps<T> {
         let Some((r, idx)) = self.find_range(addr) else {
             return Ok(None);
         };
-        let page = &r.pages[idx / PAGE_SLOTS];
-        if (page.mask.load(Ordering::Acquire) & (1u64 << (idx % PAGE_SLOTS))) == 0 {
+        if !r.ever_non_empty.load(Ordering::Acquire) {
             return Ok(None);
         }
-        let guard = page.slots.lock().unwrap();
-        let Some(w) = guard.as_ref().and_then(|a| a[idx % PAGE_SLOTS].as_ref()) else {
+        let page = &r.pages[idx / PAGE_SLOTS];
+        let off = idx % PAGE_SLOTS;
+        if (page.mask.load(Ordering::Acquire) & (1u64 << off)) == 0 {
+            return Ok(None);
+        }
+        let guard = page.lock();
+        let Some(sp) = guard.as_deref() else {
             return Ok(None);
         };
-        if r.released {
+        let Some(fact) = sp.facts[off].as_ref() else {
+            return Ok(None);
+        };
+        if r.released.load(Ordering::Acquire) {
             return Err(RELEASED_OWNER_ERR);
         }
-        let fact = w.fact.as_ref().map_err(|&e| e)?.clone();
-        Ok(Some((fact, w.bytes)))
+        let fact = fact.to_fact()?;
+        let bytes = match sp.bytes.as_deref() {
+            Some(b) => b[off],
+            // SAFETY: `addr` lies inside a live, non-released registered heap held
+            // under `LIVE.read()`, and `page.lock()` serializes managed writes.
+            None => unsafe { (addr as *const Entry).read_unaligned() },
+        };
+        Ok(Some((fact, bytes)))
     }
 
     pub(super) fn get(&self, addr: usize, bytes: Entry) -> Result<Option<T>, &'static str> {
-        let Some((fact, original)) = self.recorded(addr)? else {
+        let Some((r, idx)) = self.find_range(addr) else {
             return Ok(None);
         };
-        if original != bytes {
-            return Err(LIVE_MISMATCH_ERR);
+        if !r.ever_non_empty.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let page = &r.pages[idx / PAGE_SLOTS];
+        let off = idx % PAGE_SLOTS;
+        if (page.mask.load(Ordering::Acquire) & (1u64 << off)) == 0 {
+            return Ok(None);
+        }
+        let guard = page.lock();
+        let Some(sp) = guard.as_deref() else {
+            return Ok(None);
+        };
+        let Some(fact) = sp.facts[off].as_ref() else {
+            return Ok(None);
+        };
+        if r.released.load(Ordering::Acquire) {
+            return Err(RELEASED_OWNER_ERR);
+        }
+        let fact = fact.to_fact()?;
+        if let Some(b) = sp.bytes.as_deref() {
+            if !entries_eq(&b[off], &bytes) {
+                return Err(LIVE_MISMATCH_ERR);
+            }
         }
         Ok(Some(fact))
     }
@@ -882,12 +1977,14 @@ impl<T: Clone> Heaps<T> {
         end: usize,
     ) -> Vec<(usize, Result<(T, Entry), &'static str>)> {
         let mut out = Vec::new();
-        let first_range = self.ranges.partition_point(|r| r.end <= start);
-        for r in &self.ranges[first_range..] {
-            if r.base >= end {
+        let first_range = self.spans.partition_point(|s| s.end <= start);
+        for (s, r) in self.spans[first_range..].iter().zip(&self.ranges[first_range..]) {
+            if s.base >= end {
                 break;
             }
-            if r.total.load(Ordering::Acquire) == 0 {
+            if !r.ever_non_empty.load(Ordering::Acquire)
+                || r.non_empty.0.load(Ordering::Acquire) == 0
+            {
                 continue;
             }
             let lo = start.max(r.base);
@@ -908,23 +2005,27 @@ impl<T: Clone> Heaps<T> {
                 if (page.mask.load(Ordering::Acquire) & bits) == 0 {
                     continue;
                 }
-                let guard = page.slots.lock().unwrap();
+                let guard = page.lock();
                 let mut rem = page.mask.load(Ordering::Relaxed) & bits;
-                let Some(arr) = guard.as_ref().filter(|_| rem != 0) else {
+                let Some(sp) = guard.as_deref().filter(|_| rem != 0) else {
                     continue;
                 };
                 while rem != 0 {
                     let off = rem.trailing_zeros() as usize;
                     rem &= rem - 1;
-                    let Some(w) = arr[off].as_ref() else {
+                    let Some(fact) = sp.facts[off].as_ref() else {
                         continue;
                     };
                     let addr = r.base + (p_base + off) * STRIDE;
                     let actual = unsafe { (addr as *const Entry).read_unaligned() };
-                    let entry = if actual != w.bytes {
+                    let mismatch = sp
+                        .bytes
+                        .as_deref()
+                        .is_some_and(|b| !entries_eq(&b[off], &actual));
+                    let entry = if mismatch {
                         Err(LIVE_MISMATCH_ERR)
                     } else {
-                        w.fact.clone().map(|f| (f, w.bytes))
+                        fact.to_fact().map(|f| (f, actual))
                     };
                     out.push((addr, entry));
                 }
@@ -937,6 +2038,15 @@ impl<T: Clone> Heaps<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compact_write_fact_size() {
+        assert_eq!(size_of::<super::super::resource_heap::Write>(), 16);
+        assert_eq!(
+            size_of::<Option<StoredFact<super::super::resource_heap::Write>>>(),
+            16
+        );
+    }
 
     #[test]
     fn overlapping_copies_move_holes_and_retirement_erases_reused_addresses() {
@@ -1032,14 +2142,16 @@ mod tests {
         h.register(base, PAGE_SLOTS);
         h.put(at(0), memory[0], Ok(42usize));
         h.put(at(PAGE_SLOTS - 1), memory[PAGE_SLOTS - 1], Ok(99usize));
-        assert_eq!(h.ranges[0].total.load(Ordering::Acquire), 2);
+        assert_eq!(h.ranges[0].non_empty.0.load(Ordering::Acquire), 1);
+        assert_eq!(h.ranges[0].pages[0].mask.load(Ordering::Acquire).count_ones(), 2);
         // Copy untracked slots 1..3 -> 4..6 inside the same partially-occupied page.
         unsafe { h.copy(at(4), at(1), 2) };
         assert_eq!(memory[4][0], 11);
         assert_eq!(memory[5][0], 12);
         assert_eq!(h.get(at(4), memory[4]), Ok(None));
         assert_eq!(h.get(at(0), memory[0]), Ok(Some(42)));
-        assert_eq!(h.ranges[0].total.load(Ordering::Acquire), 2);
+        assert_eq!(h.ranges[0].non_empty.0.load(Ordering::Acquire), 1);
+        assert_eq!(h.ranges[0].pages[0].mask.load(Ordering::Acquire).count_ones(), 2);
         // Overwrite tracked slot 0 with an untracked slot from the same page, and 63 from outside.
         unsafe { h.copy(at(0), at(2), 1) };
         unsafe { h.copy(at(PAGE_SLOTS - 1), obase, 1) };
@@ -1091,13 +2203,13 @@ mod tests {
         assert_eq!(h.get(dat(20), dst_mem[20]), Ok(None));
         assert_eq!(h.get(dat(26), dst_mem[26]), Ok(Some(115)));
         assert_eq!(h.get(dat(30), dst_mem[30]), Ok(Some(230)));
-        assert_eq!(h.ranges.iter().find(|r| r.base == dbase).unwrap().total.load(Ordering::Acquire), 6);
+        assert_eq!(h.ranges.iter().find(|r| r.base == dbase).unwrap().pages[0].mask.load(Ordering::Acquire).count_ones(), 6);
         // Copy a single tracked slot (count == 1) and a single untracked overwrite across heaps.
         unsafe { h.copy(dat(0), sat(2), 1) };
         assert_eq!(h.get(dat(0), dst_mem[0]), Ok(Some(102)));
         unsafe { h.copy(dat(0), sat(3), 1) };
         assert_eq!(h.get(dat(0), dst_mem[0]), Ok(None));
-        assert_eq!(h.ranges.iter().find(|r| r.base == dbase).unwrap().total.load(Ordering::Acquire), 6);
+        assert_eq!(h.ranges.iter().find(|r| r.base == dbase).unwrap().pages[0].mask.load(Ordering::Acquire).count_ones(), 6);
         // `write_and_clear_cached` clears a tracked slot and leaves an untracked slot untouched.
         let hint = Cell::new(None);
         let fresh = [0x33u8; STRIDE];
@@ -1105,6 +2217,136 @@ mod tests {
         assert_eq!(h.get(dat(13), fresh), Ok(None));
         unsafe { h.write_and_clear_cached(dat(14), fresh, &hint) };
         assert_eq!(h.get(dat(14), fresh), Ok(None));
-        assert_eq!(h.ranges.iter().find(|r| r.base == dbase).unwrap().total.load(Ordering::Acquire), 5);
+        assert_eq!(h.ranges.iter().find(|r| r.base == dbase).unwrap().pages[0].mask.load(Ordering::Acquire).count_ones(), 5);
+    }
+
+    #[test]
+    fn coalesced_empty_runs_preserve_forward_backward_overlap_and_tracked_slots() {
+        let n = PAGE_SLOTS * 6;
+        let mut mem = vec![[0u8; STRIDE]; n];
+        for (i, slot) in mem.iter_mut().enumerate() {
+            slot[0] = (i & 0xff) as u8;
+            slot[1] = (i >> 8) as u8;
+        }
+        let base = mem.as_mut_ptr() as usize;
+        let at = |i: usize| base + i * STRIDE;
+        let mut h = Heaps::default();
+        h.register(base, n);
+        // Track one slot in page 2 (leaving pages 0, 1, 3, 4 empty across the copy).
+        let tracked = PAGE_SLOTS * 2 + 5;
+        h.put(at(tracked), mem[tracked], Ok(tracked));
+        // Backward overlapping copy across 4 pages: [3 .. 3 + 260) -> [19 .. 19 + 260).
+        let len = PAGE_SLOTS * 4 + 4;
+        unsafe { h.copy(at(19), at(3), len) };
+        for k in 0..len {
+            let orig = 3 + k;
+            assert_eq!(mem[19 + k][0], (orig & 0xff) as u8);
+            assert_eq!(mem[19 + k][1], (orig >> 8) as u8);
+        }
+        assert_eq!(h.get(at(tracked + 16), mem[tracked + 16]), Ok(Some(tracked)));
+        // Forward overlapping copy back across 4 pages: [19 ..) -> [3 ..).
+        unsafe { h.copy(at(3), at(19), len) };
+        for k in 0..len {
+            let orig = 3 + k;
+            assert_eq!(mem[orig][0], (orig & 0xff) as u8);
+            assert_eq!(mem[orig][1], (orig >> 8) as u8);
+        }
+        assert_eq!(h.get(at(tracked), mem[tracked]), Ok(Some(tracked)));
+        assert_eq!(h.get(at(tracked + 16), mem[tracked + 16]), Ok(None));
+    }
+
+    #[test]
+    fn trust_bytes_compat_copy_preserves_facts_and_holes_without_shadow_bytes() {
+        let n = PAGE_SLOTS * 2;
+        let mut src_mem = vec![[0u8; STRIDE]; n];
+        let mut dst_mem = vec![[0u8; STRIDE]; n];
+        for (i, slot) in src_mem.iter_mut().enumerate() {
+            slot[0] = (i & 0xff) as u8;
+            slot[1] = 0x5a;
+        }
+        let sbase = src_mem.as_mut_ptr() as usize;
+        let dbase = dst_mem.as_mut_ptr() as usize;
+        let sat = |i: usize| sbase + i * STRIDE;
+        let dat = |i: usize| dbase + i * STRIDE;
+        let mut h = Heaps::default();
+        h.register_with(sbase, n, false, true);
+        h.register_with(dbase, n, true, true);
+        // Page 0: dense (40/64 populated, triggering bulk copy_nonoverlapping).
+        for i in 0..40 {
+            h.put(sat(i), src_mem[i], Ok(i + 100));
+        }
+        // Page 1: sparse (2/64 populated, triggering bit-scan path).
+        h.put(sat(PAGE_SLOTS + 3), src_mem[PAGE_SLOTS + 3], Ok(903));
+        h.put(sat(PAGE_SLOTS + 17), src_mem[PAGE_SLOTS + 17], Ok(917));
+        // Pre-populate a hole position in dst so we verify dense & sparse both clear it.
+        h.put(dat(50), dst_mem[50], Ok(777));
+        h.put(dat(PAGE_SLOTS + 5), dst_mem[PAGE_SLOTS + 5], Ok(778));
+
+        let vis = unsafe { h.copy(dbase, sbase, n) };
+        assert_eq!(vis, Some(true));
+        for i in 0..n {
+            assert_eq!(dst_mem[i], src_mem[i]);
+        }
+        for i in 0..40 {
+            assert_eq!(h.get(dat(i), dst_mem[i]), Ok(Some(i + 100)));
+        }
+        assert_eq!(h.get(dat(50), dst_mem[50]), Ok(None));
+        assert_eq!(h.get(dat(PAGE_SLOTS + 3), dst_mem[PAGE_SLOTS + 3]), Ok(Some(903)));
+        assert_eq!(h.get(dat(PAGE_SLOTS + 5), dst_mem[PAGE_SLOTS + 5]), Ok(None));
+        assert_eq!(h.get(dat(PAGE_SLOTS + 17), dst_mem[PAGE_SLOTS + 17]), Ok(Some(917)));
+        // Confirm shadow bytes were never allocated under trust_bytes == true.
+        let r = &h.ranges[h.ranges.iter().position(|r| r.base == dbase).unwrap()];
+        for p in r.pages.iter() {
+            let g = p.lock();
+            assert!(g.as_deref().unwrap().bytes.is_none());
+        }
+        // Single-slot overwrite of a tracked slot with an untracked hole clears it.
+        let vis1 = unsafe { h.copy(dat(10), sat(60), 1) };
+        assert_eq!(vis1, Some(true));
+        assert_eq!(h.get(dat(10), dst_mem[10]), Ok(None));
+        // written_checked returns live bytes without shadow buffer.
+        let checked = unsafe { h.written_checked(dat(PAGE_SLOTS), dat(PAGE_SLOTS + 20)) };
+        assert_eq!(checked.len(), 2);
+        assert_eq!(checked[0].0, dat(PAGE_SLOTS + 3));
+        assert_eq!(checked[0].1, Ok((903, dst_mem[PAGE_SLOTS + 3])));
+    }
+
+    #[test]
+    fn shared_heaps_concurrent_reads_and_snapshot_updates() {
+        let shared: &'static SharedHeaps<usize> = Box::leak(Box::new(SharedHeaps::new()));
+        assert!(shared.read().is_none());
+        let mut backing = vec![vec![[0u8; STRIDE]; 8]; 4];
+        let bases: Vec<usize> = backing.iter_mut().map(|v| v.as_mut_ptr() as usize).collect();
+        shared.register_with(bases[0], 8, true, true);
+        let done = Arc::new(AtomicBool::new(false));
+        let mut threads = Vec::new();
+        for tid in 0..4usize {
+            let b0 = bases[0];
+            let done = done.clone();
+            threads.push(std::thread::spawn(move || {
+                while !done.load(Ordering::Relaxed) {
+                    let vis = shared.with_read_hints(|h, hints| unsafe {
+                        h.copy_cached(b0 + (tid + 1) * STRIDE, b0, 1, &hints.res_copy)
+                    });
+                    assert_eq!(vis, Some(Some(true)));
+                    // Verify nested re-entrant read guard restores slot cleanly.
+                    let g1 = shared.read().unwrap();
+                    let g2 = shared.read().unwrap();
+                    assert!(g1.contains(b0) && g2.contains(b0));
+                }
+            }));
+        }
+        for round in 0..30 {
+            let idx = 1 + (round % 3);
+            shared.register_with(bases[idx], 8, false, true);
+            shared.release(bases[idx]);
+            shared.forget(bases[idx]);
+        }
+        done.store(true, Ordering::Relaxed);
+        for t in threads {
+            t.join().unwrap();
+        }
+        shared.forget(bases[0]);
+        assert!(shared.read().is_none());
     }
 }

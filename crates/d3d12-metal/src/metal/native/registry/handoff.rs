@@ -14,7 +14,7 @@ use dxil_metal::{
 use std::{
     collections::{BTreeMap, HashMap},
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex, Weak,
     },
 };
@@ -613,6 +613,17 @@ impl Pins {
         live: Option<&super::Registry>,
     ) -> Result<impl FnOnce(bool) + Send + 'static + use<>, String> {
         static RESERVED: Mutex<BTreeMap<usize, Weak<Reservation>>> = Mutex::new(BTreeMap::new());
+        static RESERVED_COUNT: AtomicUsize = AtomicUsize::new(0);
+        let fast_empty = super::compat_relaxed_placements()
+            && !self.has_handoffs()
+            && self.loads.is_empty()
+            && self.depth.is_empty()
+            && self.invalidations.is_empty()
+            && self.pair_notices.is_empty()
+            && RESERVED_COUNT.load(Ordering::Acquire) == 0;
+        let (reservation, outcome, notices) = if fast_empty {
+            (None, None, Vec::new())
+        } else {
         let mut active = RESERVED.lock().unwrap();
         // Resolve ordered depth contacts and pin any additional parents
         // before checking every reservation. Publish only after all checks.
@@ -644,6 +655,7 @@ impl Pins {
             weak.upgrade()
                 .is_some_and(|r| !r.complete.load(Ordering::Acquire))
         });
+        RESERVED_COUNT.store(active.len(), Ordering::Release);
         self.check_resizes(queue, live, |id| active.contains_key(&id))?;
         for (&id, weak) in active.iter() {
             if !self.allocations.contains_key(&id) {
@@ -710,6 +722,7 @@ impl Pins {
             {
                 active.insert(id, Arc::downgrade(&lease));
             }
+            RESERVED_COUNT.store(active.len(), Ordering::Release);
             self.handoffs.reservation = Some(lease);
         }
         if let Some(depth) = depth {
@@ -722,11 +735,16 @@ impl Pins {
         }
         // Observed queues release only after all diagnostics are delivered.
         // Synchronous private timing instead drops its Hold on completion.
-        let reservation = self.handoffs.reservation.clone();
-        let outcome = self.invalidations.outcome();
-        let notices = self.pair_notices.clone();
+        (
+            self.handoffs.reservation.clone(),
+            Some(self.invalidations.outcome()),
+            self.pair_notices.clone(),
+        )
+        };
         Ok(move |success| {
-            outcome(success);
+            if let Some(outcome) = outcome {
+                outcome(success);
+            }
             if success {
                 for msg in notices.iter().filter_map(|n| n.get()) {
                     log::warn!(target: "d3d", "{msg}");

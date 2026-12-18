@@ -82,11 +82,30 @@ pub(in crate::metal) use feedback::{split_feedback, write_feedback, WriteFeedbac
 /// A prepared batch may still hold the old logical buffer after list locks
 /// have been released. Keep its checks, bytes and one-commit identity intact.
 pub(in crate::metal) fn begin(cb: &mut Retained<MtlCommandBuffer>) -> Result<usize, String> {
-    if RECORDINGS.load(Ordering::Acquire) != 0 && recording(cb).is_some() {
-        use objc2_metal::MTLDevice;
-        *cb = crate::metal::device()
-            .and_then(|d| d.dev.newCommandBuffer())
-            .ok_or("cannot allocate a fresh native command buffer")?;
+    if RECORDINGS.load(Ordering::Acquire) != 0 {
+        if let Some(r) = recording(cb) {
+            let iv = r.ivars();
+            // `CommandList::begin` has already verified `cb` is no longer in
+            // any pending queue batch or commit worker. When a `Profile::Compat`
+            // recording is already claimed and has no pending completion
+            // feedback or temporal segments, detach it and reuse the
+            // `MTL4CommandBuffer` instead of allocating a fresh one per reset.
+            let reusable = super::registry::compat_relaxed_placements()
+                && iv.claimed.load(Ordering::Acquire)
+                && iv.plan.temporal_passes == 0
+                && iv.writes.get().is_none()
+                && iv.depth.get().is_none()
+                && iv.trace.get().is_none();
+            drop(r);
+            if reusable {
+                associate(cb, std::ptr::null_mut());
+            } else {
+                use objc2_metal::MTLDevice;
+                *cb = crate::metal::device()
+                    .and_then(|d| d.dev.newCommandBuffer())
+                    .ok_or("cannot allocate a fresh native command buffer")?;
+            }
+        }
     }
     Ok(if super::registry::recording_views() {
         crate::metal::view_pool::reserve_native()
@@ -228,6 +247,9 @@ pub(in crate::metal) fn admit_observed<'a>(
         writes.push(hold.pins.take_writes(live, &recorded.plan));
     }
     drop(pages);
+    if claims.recordings.is_empty() && !super::registry::strict_native() {
+        return Ok((None, None));
+    }
     hold.pins.finish_batch();
     // Finish every fallible step before taking ownership of any completion.
     // A rejected batch can still be repaired and retried by Rust callers.

@@ -27,6 +27,7 @@ fn env_flag_default_off(primary: &str, legacy: &str) -> bool {
 macro_rules! opt_default_on {
     ($vis:vis $name:ident, $env:literal $(, $doc:literal)?) => {
         $(#[doc = $doc])?
+        #[inline]
         $vis fn $name() -> bool {
             static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             *ON.get_or_init(|| std::env::var_os($env).is_none_or(|v| v != "0"))
@@ -38,6 +39,7 @@ macro_rules! opt_default_on {
 macro_rules! opt_default_off {
     ($vis:vis $name:ident, $env:literal $(, $doc:literal)?) => {
         $(#[doc = $doc])?
+        #[inline]
         $vis fn $name() -> bool {
             static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             *ON.get_or_init(|| std::env::var_os($env).is_some_and(|v| v == "1"))
@@ -49,6 +51,7 @@ macro_rules! opt_default_off {
 macro_rules! opt_default_off_nonzero {
     ($vis:vis $name:ident, $env:literal $(, $doc:literal)?) => {
         $(#[doc = $doc])?
+        #[inline]
         $vis fn $name() -> bool {
             static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             *ON.get_or_init(|| std::env::var_os($env).is_some_and(|v| v != "0"))
@@ -60,6 +63,7 @@ macro_rules! opt_default_off_nonzero {
 macro_rules! opt_dual_default_on {
     ($vis:vis $name:ident, $primary:literal, $legacy:literal $(, $doc:literal)?) => {
         $(#[doc = $doc])?
+        #[inline]
         $vis fn $name() -> bool {
             static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             *ON.get_or_init(|| env_flag_default_on($primary, $legacy))
@@ -71,6 +75,7 @@ macro_rules! opt_dual_default_on {
 macro_rules! opt_dual_default_off {
     ($vis:vis $name:ident, $primary:literal, $legacy:literal $(, $doc:literal)?) => {
         $(#[doc = $doc])?
+        #[inline]
         $vis fn $name() -> bool {
             static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             *ON.get_or_init(|| env_flag_default_off($primary, $legacy))

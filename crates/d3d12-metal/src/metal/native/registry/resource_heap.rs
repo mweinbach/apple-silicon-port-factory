@@ -10,8 +10,8 @@
 //! and https://learn.microsoft.com/windows/win32/direct3d12/root-signature-version-1-1.
 
 use super::{
-    enabled, registry, BoundHeap, Class, Fact, Generation, Pins, Registry, Resident, Resource,
-    Slot, View, LIVE,
+    enabled, live_cell, registry, slot_writes::CopyHints, BoundHeap, Class, Fact, Generation, Pins,
+    Registry, Resident, Resource, Slot, View, LIVE_RESOURCE_HEAPS, LIVE_SAMPLER_HEAPS,
 };
 use crate::metal::native::record::{Check, Source};
 use crate::metal::{
@@ -23,7 +23,7 @@ use std::{
     cell::Cell,
     collections::HashMap,
     ops::Range,
-    sync::{Arc, Mutex, OnceLock, RwLockReadGuard},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 mod texture;
@@ -85,16 +85,56 @@ fn resolve_uav_desc(id: u32) -> Option<[u8; 40]> {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct Write {
-    class: Class,
-    // Interned index into `uav_pool()` (`0` = `None`). Keeps `Write` compact
-    // (24 B instead of 64 B) since 99%+ of descriptors are non-UAVs while
-    // preserving the original 40-byte range for `ClearUnorderedAccessView`.
-    uav: u32,
-    origin: Origin,
+#[repr(u8)]
+enum WriteTag {
+    NullOther = 1,
+    NullRaw = 2,
+    NullTex2d = 3,
+    NullTex3d = 4,
+    View = 5,
+    Address = 6,
 }
 
-pub(super) type Heaps = super::slot_writes::Heaps<Write>;
+// Packed 16-byte provenance record (down from 24 B) with a `#[repr(u8)]` tag
+// carrying 249 niches so `Option<StoredFact<Write>>` stays 16 B (1 KiB/page).
+#[derive(Clone, Copy)]
+pub(super) struct Write {
+    tag: WriteTag,
+    class: Class,
+    // Interned index into `uav_pool()` (`0` = `None`), preserving the original
+    // 40-byte range for `ClearUnorderedAccessView`.
+    uav: u32,
+    payload: u64,
+}
+
+impl Write {
+    #[inline(always)]
+    fn new(class: Class, uav: u32, origin: Origin) -> Self {
+        let (tag, payload) = match origin {
+            Origin::Null(Null::Other) => (WriteTag::NullOther, 0),
+            Origin::Null(Null::Raw) => (WriteTag::NullRaw, 0),
+            Origin::Null(Null::Texture2d(dxgi)) => (WriteTag::NullTex2d, dxgi as u64),
+            Origin::Null(Null::Texture3d(dxgi)) => (WriteTag::NullTex3d, dxgi as u64),
+            Origin::View(g) => (WriteTag::View, g.get()),
+            Origin::Address(g) => (WriteTag::Address, g.get()),
+        };
+        Self { tag, class, uav, payload }
+    }
+
+    #[inline(always)]
+    fn origin(self) -> Origin {
+        match self.tag {
+            WriteTag::NullOther => Origin::Null(Null::Other),
+            WriteTag::NullRaw => Origin::Null(Null::Raw),
+            WriteTag::NullTex2d => Origin::Null(Null::Texture2d(self.payload as u32)),
+            WriteTag::NullTex3d => Origin::Null(Null::Texture3d(self.payload as u32)),
+            WriteTag::View => Origin::View(Generation::from_raw(self.payload).unwrap()),
+            WriteTag::Address => Origin::Address(Generation::from_raw(self.payload).unwrap()),
+        }
+    }
+}
+
+pub(super) type ReadGuard<'a> = super::slot_writes::ReadGuard<'a, Write>;
 
 #[derive(Clone, Copy)]
 pub(in crate::metal::native) enum Read<'a> {
@@ -150,23 +190,30 @@ impl Registry {
         if slot % STRIDE as u64 != 0 || slot >= u64::from(h.count) * STRIDE as u64 {
             return false;
         }
-        let Ok(Some((
-            Write {
-                class: Class::Srv,
-                origin: Origin::View(g),
-                ..
-            },
-            bytes,
-        ))) = self.resource_heaps.recorded(h.cpu + slot as usize)
-        else {
+        let addr = h.cpu + slot as usize;
+        if let Some(Ok(Some((w, bytes)))) =
+            LIVE_RESOURCE_HEAPS.with_read(|heaps| heaps.recorded(addr))
+        {
+            if w.class == Class::Srv {
+                if let Origin::View(g) = w.origin() {
+                    return self
+                        .publication(
+                            (Class::Srv, super::super::views::slot(bytes)),
+                            Some(g),
+                            "missing copy source",
+                        )
+                        .is_ok_and(|p| Arc::ptr_eq(&p.owner, target));
+                }
+            }
             return false;
-        };
-        self.publication(
-            (Class::Srv, super::super::views::slot(bytes)),
-            Some(g),
-            "missing copy source",
-        )
-        .is_ok_and(|p| Arc::ptr_eq(&p.owner, target))
+        }
+        if super::compat_relaxed_placements() {
+            let live_slot = unsafe { (addr as *const Slot).read_unaligned() };
+            return self
+                .publication((Class::Srv, live_slot), None, "missing copy source")
+                .is_ok_and(|p| Arc::ptr_eq(&p.owner, target));
+        }
+        false
     }
 
     pub(in crate::metal::native) fn managed_texture_null(
@@ -175,13 +222,18 @@ impl Registry {
         access: &ResourceAccess,
     ) -> Result<bool, String> {
         let addr = address.ok_or("missing texture slot")?;
-        if !self.resource_heaps.contains(addr) {
+        let Some(res) = LIVE_RESOURCE_HEAPS.with_read(|heaps| {
+            if !heaps.contains(addr) {
+                return Err("dispatch image needs a managed SRV slot for zero bytes".to_string());
+            }
+            Ok(matches!(
+                heaps.get(addr, Slot::NULL.to_bytes())?,
+                Some(w) if w.class == Class::Srv && matches!(w.origin(), Origin::Null(null) if null.texture(access))
+            ))
+        }) else {
             return Err("dispatch image needs a managed SRV slot for zero bytes".into());
-        }
-        Ok(
-            matches!(self.resource_heaps.get(addr, Slot::NULL.to_bytes())?,
-            Some(Write { class: Class::Srv, origin: Origin::Null(null), .. }) if null.texture(access)),
-        )
+        };
+        res
     }
 
     // An untyped zero is never evidence of a null for a second consumer,
@@ -220,18 +272,23 @@ impl Registry {
     ) -> Result<(), String> {
         let access = &check.access;
         let addr = address.ok_or("missing array UAV slot")?;
-        if !self.resource_heaps.contains(addr) {
+        let Some(entry) = LIVE_RESOURCE_HEAPS.with_read(|heaps| {
+            if !heaps.contains(addr) {
+                return Ok::<_, &'static str>(None);
+            }
+            Ok(Some(heaps.get(addr, Slot::NULL.to_bytes())?))
+        }) else {
+            return Ok(());
+        };
+        let Some(found) = entry? else {
             // Raw heaps cannot request a projection or share coherent IDs.
             return Ok(());
-        }
-        let Some(Write {
-            class: Class::Uav,
-            origin: Origin::Null(_),
-            uav,
-        }) = self.resource_heaps.get(addr, Slot::NULL.to_bytes())?
+        };
+        let Some(w) = found.filter(|w| w.class == Class::Uav && matches!(w.origin(), Origin::Null(_)))
         else {
             return Err("missing explicit array UAV null write".into());
         };
+        let uav = w.uav;
         let Some(d) = resolve_uav_desc(uav) else {
             return Err("missing explicit array UAV null write".into());
         };
@@ -284,10 +341,11 @@ impl Registry {
         let Some(addr) = address else {
             return Ok(false);
         };
-        Ok(self
-            .resource_heaps
-            .get(addr, slot.to_bytes())?
-            .is_some_and(|w| w.class == Class::Cbv && matches!(w.origin, Origin::Address(_))))
+        Ok(LIVE_RESOURCE_HEAPS
+            .with_read(|heaps| heaps.get(addr, slot.to_bytes()))
+            .transpose()?
+            .flatten()
+            .is_some_and(|w| w.class == Class::Cbv && matches!(w.origin(), Origin::Address(_))))
     }
 
     pub(in crate::metal::native) fn written_view(
@@ -299,20 +357,49 @@ impl Registry {
     ) -> Result<Option<Generation>, &'static str> {
         let Some(addr) = address else { return Ok(None) };
         let covered = access.guarded_index() || indexed.iter().any(|r| r.contains(&addr));
-        let Some(w) = self.resource_heaps.get(addr, slot.to_bytes())? else {
+        let (recorded, is_managed) = match LIVE_RESOURCE_HEAPS.with_read(|heaps| {
+            let rec = heaps.get(addr, slot.to_bytes())?;
+            let managed = rec.is_some() || (covered && heaps.contains(addr));
+            Ok((rec, managed))
+        }) {
+            Some(Ok(v)) => v,
+            Some(Err(e)) => return Err(e),
+            None => (None, false),
+        };
+        let Some(w) = recorded else {
+            // `Profile::Compat` omits per-slot provenance for non-3D texture
+            // SRVs because it never builds table-indexed SRV directories and
+            // live texture views carry unique deduplicated publications.
+            // Recover that exact publication generation here so inactive-SRV,
+            // view-LOD, exclusion, copy, and projection checks stay identical.
+            let compat_srv = super::compat_relaxed_placements()
+                && !access.guarded_index()
+                && !access.guarded_heap()
+                && access.class == Class::Srv;
+            if compat_srv && slot != Slot::NULL && slot.gpu_va == 0 && slot.texture_view_id != 0 {
+                if let Ok(p) = self.publication((Class::Srv, slot), None, "") {
+                    if matches!(
+                        p.fact,
+                        Fact::View(Ok(View::Texture { ty, .. }))
+                            if ty != objc2_metal::MTLTextureType::Type3D
+                    ) {
+                        return Ok(Some(p.generation));
+                    }
+                }
+            }
             // An ordinary reader has no conditional GPU check. A hole
             // cannot become a null just because this reader uses full
             // admission. A raw heap can prove only non-null live views.
             let compat_untracked = super::compat_relaxed_placements()
+                && !access.guarded_index()
+                && !access.guarded_heap()
                 && (access.class == Class::Cbv
                     || (access.class == Class::Srv
-                        && !access.guarded_index()
-                        && !access.guarded_heap()
                         && matches!(
                             access.kind,
                             ResourceKind::Structured { stride } if stride != 0 && stride != 4
                         )));
-            if covered && !compat_untracked && self.resource_heaps.contains(addr) {
+            if covered && !compat_untracked && is_managed {
                 return Err("missing write in checked SRV range");
             }
             if covered && !compat_untracked && slot == Slot::NULL {
@@ -323,7 +410,7 @@ impl Registry {
         if w.class != access.class {
             return Err("descriptor class disagrees with the recorded write");
         }
-        match w.origin {
+        match w.origin() {
             Origin::Null(null) => {
                 if covered && access.class == Class::Srv {
                     match access.kind {
@@ -379,7 +466,7 @@ impl Registry {
         // `written_checked` already verified `bytes` against live descriptor
         // memory atomically under each page lock. Never read holes.
         let slot = super::super::views::slot(bytes);
-        match w.origin {
+        match w.origin() {
             // Reuse only the format decision for this access. The origin
             // proves the description and the destination bytes matched above.
             Origin::Null(null)
@@ -448,7 +535,10 @@ impl Registry {
                 return Err("invalid direct directory extent".into());
             }
             heap.owner.pin(keep)?;
-            if !self.resource_heaps.contains(heap.cpu) {
+            if !LIVE_RESOURCE_HEAPS
+                .with_read(|heaps| heaps.contains(heap.cpu))
+                .unwrap_or(false)
+            {
                 return Err("direct directory requires a managed heap".into());
             }
             let end = (heap.count as usize)
@@ -471,9 +561,9 @@ impl Registry {
         keep: &mut Pins,
     ) -> Result<Option<IndexedRange>, String> {
         let range = self.indexed_bounds(bound, table, access, 0, keep)?;
-        Ok(self
-            .resource_heaps
-            .contains(range.start)
+        Ok(LIVE_RESOURCE_HEAPS
+            .with_read(|heaps| heaps.contains(range.start))
+            .unwrap_or(false)
             .then_some(IndexedRange(range)))
     }
 
@@ -482,17 +572,13 @@ impl Registry {
     // the registry lock. Read destination bytes only for volume candidates.
     // Missing, failed, retired and unrelated publications stay holes.
     fn volume_candidate(&self, write: Result<(Write, Entry), &'static str>) -> bool {
-        let Ok((
-            Write {
-                class: Class::Srv,
-                origin,
-                ..
-            },
-            bytes,
-        )) = write
-        else {
+        let Ok((w, bytes)) = write else {
             return false;
         };
+        if w.class != Class::Srv {
+            return false;
+        }
+        let origin = w.origin();
         match origin {
             Origin::Null(Null::Texture3d(_)) => true,
             Origin::View(generation) => {
@@ -521,7 +607,9 @@ impl Registry {
         let mut last_texture_null = None;
         // Safety: `IndexedRange` is validated against a pinned live heap held
         // under `LIVE.read()`.
-        unsafe { self.resource_heaps.written_checked(start, range.0.end) }
+        LIVE_RESOURCE_HEAPS
+            .with_read(|heaps| unsafe { heaps.written_checked(start, range.0.end) })
+            .unwrap_or_default()
             .into_iter()
             .filter(move |&(_, w)| !access.guarded_heap() || self.volume_candidate(w))
             .map(move |(addr, w)| {
@@ -572,11 +660,13 @@ pub fn new(count: u32, visible: bool, label: &str) -> Result<DescriptorHeap, Str
         crate::metal::dispatch_snapshot::slots::fresh_heap(h.cpu_base, count as usize);
     }
     if enabled() {
-        registry()
-            .write()
-            .unwrap()
-            .resource_heaps
-            .register(h.cpu_base, count as usize);
+        let _ = registry();
+        LIVE_RESOURCE_HEAPS.register_with(
+            h.cpu_base,
+            count as usize,
+            visible,
+            super::trust_managed_bytes(),
+        );
     }
     Ok(h)
 }
@@ -585,11 +675,8 @@ pub fn new(count: u32, visible: bool, label: &str) -> Result<DescriptorHeap, Str
 // Normal tracked writes publish the barrier stripes without erasing the tag.
 pub(in crate::metal) fn invalidate(addr: usize, bytes: usize) {
     if bytes != 0 {
-        if let Some(live) = LIVE.get() {
-            let live = live.read().unwrap();
-            live.resource_heaps.invalidate(addr, bytes);
-            live.sampler_heaps.invalidate(addr, bytes);
-        }
+        let _ = LIVE_RESOURCE_HEAPS.with_read(|heaps| heaps.invalidate(addr, bytes));
+        let _ = LIVE_SAMPLER_HEAPS.with_read(|heaps| heaps.invalidate(addr, bytes));
     }
 }
 
@@ -601,8 +688,10 @@ struct ClearSlot<'a> {
 
 impl Registry {
     fn clear_slot(&self, addr: usize) -> Option<ClearSlot<'_>> {
-        let (w, bytes) = self.resource_heaps.recorded(addr).ok()??;
-        let Origin::View(id) = w.origin else {
+        let (w, bytes) = LIVE_RESOURCE_HEAPS
+            .with_read(|heaps| heaps.recorded(addr))?
+            .ok()??;
+        let Origin::View(id) = w.origin() else {
             return None;
         };
         // The registered heap cannot retire while this lock is held.
@@ -633,8 +722,11 @@ impl Registry {
 }
 
 pub(in crate::metal) fn clear(addr: usize, r: &Resource) -> Option<UavClearLookup> {
-    let live = LIVE.get()?.read().unwrap();
-    if !live.resource_heaps.contains(addr) {
+    let live = live_cell().get()?.read().unwrap();
+    if !LIVE_RESOURCE_HEAPS
+        .with_read(|heaps| heaps.contains(addr))
+        .unwrap_or(false)
+    {
         return None;
     }
     let lookup = || {
@@ -662,9 +754,12 @@ impl ResolvedClear {
     }
 
     pub fn capture(cpu: usize, gpu: u64, r: &Resource, what: &str) -> Option<Self> {
-        if let Some(live) = LIVE.get() {
+        if let Some(live) = live_cell().get() {
             let live = live.read().unwrap();
-            if live.resource_heaps.contains(cpu) {
+            if LIVE_RESOURCE_HEAPS
+                .with_read(|heaps| heaps.contains(cpu))
+                .unwrap_or(false)
+            {
                 let slot = live.clear_slot(cpu)?;
                 if !Arc::ptr_eq(slot.owner, &r.native.as_ref()?.owner) {
                     return None;
@@ -727,6 +822,15 @@ fn raw_null(d: &[u8; 40]) -> bool {
         && matches!((format, stride, flags), (39, 0, 1) | (0, 4, 0))
 }
 
+#[inline(always)]
+fn publish_known(dst: usize, byte_len: usize, known_visible: Option<bool>) {
+    match known_visible {
+        Some(true) => descriptor::publish_shader_visible_range(dst, byte_len),
+        Some(false) => descriptor::publish_global_if_intra_safe(),
+        None => descriptor::publish_desc_heap_range(dst, byte_len),
+    }
+}
+
 unsafe fn store(
     dst: usize,
     class: Class,
@@ -740,38 +844,42 @@ unsafe fn store(
     } else {
         0
     };
-    let tracked = if let Some(live) = LIVE.get() {
-        let live = live.read().unwrap();
-        unsafe {
-            live.resource_heaps.write_and_put(dst, bytes, || {
-                let origin = match encoded {
-                    None => Err("descriptor creation failed"),
-                    Some(_) if address_or_null && bytes == [0; STRIDE] => {
-                        Ok(Origin::Null(Null::from_desc(class, desc)))
-                    }
-                    Some(e) if address_or_null => live
-                        .address_generation(e.gpu_va())
-                        .map(Origin::Address)
-                        .ok_or("no unique live backing at descriptor creation"),
-                    Some(_) if bytes == [0; STRIDE] => Err("non-null resource encoded an empty view"),
-                    Some(e) => e
-                        .view
-                        .map(Origin::View)
-                        .ok_or("missing native view registration at descriptor creation"),
-                };
-                origin.map(|origin| Write {
-                    class,
-                    uav: uav_id,
-                    origin,
-                })
-            })
-        }
+    // Resolve any `LIVE` address generation before entering `LIVE_RESOURCE_HEAPS`
+    // so lock order strictly matches `unregister_heap` (`LIVE` -> `LIVE_RESOURCE_HEAPS`).
+    let addr_gen = encoded
+        .filter(|_| address_or_null && bytes != [0; STRIDE])
+        .map(|e| {
+            live_cell()
+                .get()
+                .and_then(|l| l.read().unwrap().address_generation(e.gpu_va()))
+        });
+    let visible = if let Some(v) = LIVE_RESOURCE_HEAPS.with_read(|heaps| unsafe {
+        heaps.write_and_put(dst, bytes, || {
+            let origin = match encoded {
+                None => Err("descriptor creation failed"),
+                Some(_) if address_or_null && bytes == [0; STRIDE] => {
+                    Ok(Origin::Null(Null::from_desc(class, desc)))
+                }
+                Some(_) if address_or_null => addr_gen
+                    .flatten()
+                    .map(Origin::Address)
+                    .ok_or("no unique live backing at descriptor creation"),
+                Some(_) if bytes == [0; STRIDE] => Err("non-null resource encoded an empty view"),
+                Some(e) => e
+                    .view
+                    .map(Origin::View)
+                    .ok_or("missing native view registration at descriptor creation"),
+            };
+            origin.map(|origin| Write::new(class, uav_id, origin))
+        })
+    }) {
+        v
     } else {
         unsafe { (dst as *mut Entry).write_unaligned(bytes) };
-        false
+        None
     };
-    descriptor::publish_desc_heap_range(dst, STRIDE);
-    tracked
+    publish_known(dst, STRIDE, visible);
+    visible.is_some()
 }
 
 // The isolated dispatch replayer has already re-encoded the captured D3D
@@ -790,28 +898,24 @@ pub(in crate::metal) unsafe fn write_recreated(
     Ok(())
 }
 
-thread_local! {
-    static WRITE_DST_HINT: Cell<Option<usize>> = const { Cell::new(None) };
-    static COPY_DST_HINT: Cell<Option<usize>> = const { Cell::new(None) };
-    static COPY_SRC_HINT: Cell<Option<usize>> = const { Cell::new(None) };
-}
-
 /// Write a CBV. None writes a null descriptor.
 ///
 /// # Safety
 /// The destination must be a live, exclusively writable resource slot.
+#[inline]
 pub unsafe fn write_cbv(dst: usize, desc: Option<(u64, u32)>) {
     let bytes = desc.map_or([0; STRIDE], |(va, size)| views::cbv_entry(va, size));
     if super::compat_relaxed_placements() {
-        if let Some(live) = LIVE.get() {
-            let live = live.read().unwrap();
-            WRITE_DST_HINT.with(|dh| unsafe {
-                live.resource_heaps.write_and_clear_cached(dst, bytes, dh);
-            });
-        } else {
-            unsafe { (dst as *mut Entry).write_unaligned(bytes) };
-        }
-        descriptor::publish_desc_heap_range(dst, STRIDE);
+        let visible = match LIVE_RESOURCE_HEAPS.with_read_hints(|heaps, hints| unsafe {
+            heaps.write_and_clear_cached(dst, bytes, &hints.res_write)
+        }) {
+            Some(v) => v,
+            None => {
+                unsafe { (dst as *mut Entry).write_unaligned(bytes) };
+                None
+            }
+        };
+        publish_known(dst, STRIDE, visible);
     } else {
         unsafe { store(dst, Class::Cbv, Some(Encoded::plain(bytes)), true, None) };
     }
@@ -821,23 +925,29 @@ pub unsafe fn write_cbv(dst: usize, desc: Option<(u64, u32)>) {
 
 #[inline]
 fn compat_needs_srv_tracking(r: Option<&Resource>, desc: Option<&[u8; 40]>) -> bool {
-    if r.is_none() {
+    let Some(res) = r else {
         return true;
-    }
+    };
     let Some(d) = desc else {
-        return true;
+        return res.desc.Dimension == crate::types::dim::TEXTURE3D
+            || res.desc.Dimension == crate::types::dim::BUFFER;
     };
     let word = |i: usize| u32::from_le_bytes(d[i * 4..i * 4 + 4].try_into().unwrap());
     match word(1) {
         // D3D12_SRV_DIMENSION_BUFFER: keep raw, typed (stride == 0), and
-        // 4-byte structured buffers tracked (eligible for indexed raw loads).
+        // 4-byte structured buffers tracked to disambiguate overlapping raw
+        // and structured publications and cover indexed raw paths.
         1 => {
             let stride = word(7);
             let flags = word(8);
             (flags & 1) != 0 || stride == 0 || stride == 4
         }
-        // Multisampled SRVs never participate in indexed directories or projections.
-        6 | 7 => false,
+        // D3D12_SRV_DIMENSION_TEXTURE1D..=2DMSARRAY, CUBE, CUBEARRAY:
+        // `Profile::Compat` never emits table-indexed SRV directories, and
+        // non-null texture views carry unique deduplicated publications.
+        2..=7 | 9 | 10 => false,
+        // Keep Texture3D (8, direct-heap guarded volume directories) and
+        // unknown/RTAS (11) tracked.
         _ => true,
     }
 }
@@ -856,15 +966,16 @@ unsafe fn write_view(
         && !compat_needs_srv_tracking(r, desc);
     let tracked = if skip_compat {
         if let Some(e) = entry.filter(|e| e.bytes != [0; STRIDE] && e.view.is_some()) {
-            if let Some(live) = LIVE.get() {
-                let live = live.read().unwrap();
-                WRITE_DST_HINT.with(|dh| unsafe {
-                    live.resource_heaps.write_and_clear_cached(dst, e.bytes, dh);
-                });
-            } else {
-                unsafe { (dst as *mut Entry).write_unaligned(e.bytes) };
-            }
-            descriptor::publish_desc_heap_range(dst, STRIDE);
+            let visible = match LIVE_RESOURCE_HEAPS.with_read_hints(|heaps, hints| unsafe {
+                heaps.write_and_clear_cached(dst, e.bytes, &hints.res_write)
+            }) {
+                Some(v) => v,
+                None => {
+                    unsafe { (dst as *mut Entry).write_unaligned(e.bytes) };
+                    None
+                }
+            };
+            publish_known(dst, STRIDE, visible);
             true
         } else {
             unsafe { store(dst, class, entry, r.is_none(), desc) }
@@ -931,19 +1042,36 @@ pub unsafe fn failed_view(dst: usize, uav: bool) {
 }
 
 /// Holds the native registry read lock once across a scatter/gather
-/// `CopyDescriptors` batch instead of re-acquiring it per range.
+/// `CopyDescriptors` batch instead of re-acquiring it per range, and flushes
+/// touched shader-visible descriptor stripes once on drop.
 pub struct CopyBatch<'a> {
-    live: Option<RwLockReadGuard<'a, Registry>>,
-    dst_hint: Cell<Option<usize>>,
-    src_hint: Cell<Option<usize>>,
+    heaps: Option<ReadGuard<'a>>,
+    hints: Cell<CopyHints>,
+    stripe_mask: Cell<u64>,
+    layout_dirty: Cell<bool>,
+    any_copy: Cell<bool>,
 }
 
 #[inline]
 pub fn begin_copy() -> CopyBatch<'static> {
     CopyBatch {
-        live: LIVE.get().map(|live| live.read().unwrap()),
-        dst_hint: Cell::new(None),
-        src_hint: Cell::new(None),
+        heaps: LIVE_RESOURCE_HEAPS.read(),
+        hints: Cell::new(CopyHints::new()),
+        stripe_mask: Cell::new(0),
+        layout_dirty: Cell::new(false),
+        any_copy: Cell::new(false),
+    }
+}
+
+impl Drop for CopyBatch<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.heaps = None;
+        descriptor::flush_desc_stripes(
+            self.stripe_mask.get(),
+            self.layout_dirty.get(),
+            self.any_copy.get(),
+        );
     }
 }
 
@@ -955,20 +1083,25 @@ impl CopyBatch<'_> {
         if count == 0 || dst == src {
             return;
         }
-        if let Some(live) = &self.live {
-            unsafe {
-                live.resource_heaps
-                    .copy_cached(dst, src, count, &self.dst_hint, &self.src_hint)
-            };
-        } else if count == 1 {
-            let words = unsafe { (src as *const [u64; 3]).read_unaligned() };
-            unsafe { (dst as *mut [u64; 3]).write_unaligned(words) };
+        let visible = if let Some(heaps) = &self.heaps {
+            unsafe { heaps.copy_cached(dst, src, count, &self.hints) }
         } else {
-            unsafe { std::ptr::copy(src as *const Entry, dst as *mut Entry, count) };
-        }
+            if count == 1 {
+                let words = unsafe { (src as *const [u64; 3]).read_unaligned() };
+                unsafe { (dst as *mut [u64; 3]).write_unaligned(words) };
+            } else {
+                unsafe { std::ptr::copy(src as *const Entry, dst as *mut Entry, count) };
+            }
+            None
+        };
         #[cfg(target_os = "macos")]
         crate::metal::dispatch_snapshot::slots::copy(dst, src, count);
-        descriptor::publish_desc_heap_range(dst, count * STRIDE);
+        self.any_copy.set(true);
+        let mut mask = self.stripe_mask.get();
+        let mut all = self.layout_dirty.get();
+        descriptor::accum_desc_heap_range(dst, count * STRIDE, visible, &mut mask, &mut all);
+        self.stripe_mask.set(mask);
+        self.layout_dirty.set(all);
     }
 }
 
@@ -982,22 +1115,21 @@ pub unsafe fn copy(dst: usize, src: usize, count: usize) {
     if count == 0 || dst == src {
         return;
     }
-    if let Some(live) = LIVE.get() {
-        let live = live.read().unwrap();
-        COPY_DST_HINT.with(|dh| {
-            COPY_SRC_HINT.with(|sh| unsafe {
-                live.resource_heaps.copy_cached(dst, src, count, dh, sh);
-            });
-        });
-    } else if count == 1 {
-        let words = unsafe { (src as *const [u64; 3]).read_unaligned() };
-        unsafe { (dst as *mut [u64; 3]).write_unaligned(words) };
-    } else {
-        unsafe { std::ptr::copy(src as *const Entry, dst as *mut Entry, count) };
-    }
+    let visible = match unsafe { LIVE_RESOURCE_HEAPS.copy_direct::<true>(dst, src, count) } {
+        Some(v) => v,
+        None => {
+            if count == 1 {
+                let words = unsafe { (src as *const [u64; 3]).read_unaligned() };
+                unsafe { (dst as *mut [u64; 3]).write_unaligned(words) };
+            } else {
+                unsafe { std::ptr::copy(src as *const Entry, dst as *mut Entry, count) };
+            }
+            None
+        }
+    };
     #[cfg(target_os = "macos")]
     crate::metal::dispatch_snapshot::slots::copy(dst, src, count);
-    descriptor::publish_desc_heap_range(dst, count * STRIDE);
+    publish_known(dst, count * STRIDE, visible);
 }
 
 #[cfg(feature = "experimental-indexed-suffixes")]

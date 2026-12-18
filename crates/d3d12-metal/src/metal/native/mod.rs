@@ -57,7 +57,7 @@ pub(super) use inputs::Input;
 pub(super) use indexed::draw::record as record_draw;
 pub use policy::{AdmissionMode, NativeHardwareCaps};
 pub(super) use r32::render_image as r32_render_image;
-pub(super) use record::record;
+pub(super) use record::record_with;
 pub(crate) use spec::{live_flags, shader_has_native_spec, PF_SPEC_ALL_MASK};
 pub(super) use view_lod::SamplePair;
 pub(super) use registry::{bound_heaps, BoundHeap};

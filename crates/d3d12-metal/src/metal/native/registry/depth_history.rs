@@ -179,6 +179,24 @@ pub(super) struct Contacts {
     failed: Option<Arc<AtomicBool>>,
 }
 
+impl Contacts {
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        !self.tracking
+            && !self.direct
+            && !self.opaque
+            && self.events.is_empty()
+            && self.replacements.is_empty()
+            && self.passes.is_empty()
+            && self.boundary.is_none()
+            && self.lease.is_none()
+            && self.envelope.is_none()
+            && self.dependencies.is_empty()
+            && self.notice.is_none()
+            && self.failed.is_none()
+    }
+}
+
 struct Pass {
     test_only: bool,
     admitted: bool,

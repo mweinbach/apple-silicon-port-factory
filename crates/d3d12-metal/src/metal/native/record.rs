@@ -13,7 +13,52 @@ use dxil_metal::{
     root_signature::flags,
     runtime::DescriptorTableEntry as Slot,
 };
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, OnceLock, RwLock};
+
+fn check_dxil_contracts(shader: &CompiledShader, list: &[ResourceAccess]) -> Result<(), String> {
+    static VERIFIED: OnceLock<RwLock<HashSet<(u128, u8)>>> = OnceLock::new();
+    let cache_key = (shader.key != 0 && super::compat_relaxed_placements())
+        .then_some((shader.key, shader.stage as u8));
+    if let Some(k) = cache_key {
+        if let Some(set) = VERIFIED.get() {
+            if set.read().unwrap().contains(&k) {
+                return Ok(());
+            }
+        }
+    }
+    if list.iter().any(ResourceAccess::guarded_index) && shader.stage != shader.reflection.stage {
+        return Err("indexed SRV stage mismatch".into());
+    }
+    dxil_metal::native_dxil::indexed::check_entry(shader.stage, &shader.reflection.info, list)
+        .map_err(|e| e.to_string())?;
+    dxil_metal::native_dxil::packed_filter::check_entry(shader.stage, &shader.reflection, list)
+        .map_err(|e| e.to_string())?;
+    dxil_metal::native_dxil::heap_lod::check_entry(shader.stage, &shader.reflection, list)
+        .map_err(|e| e.to_string())?;
+    if dxil_metal::native_dxil::mip::contract(list)
+        .map_err(|e| e.to_string())?
+        .is_some()
+        && shader.stage != ShaderStage::Compute
+    {
+        return Err("mip projection requires a native compute entry".into());
+    }
+    if !dxil_metal::native_dxil::inactive::contract(list)
+        .map_err(|e| e.to_string())?
+        .is_empty()
+        && shader.stage != ShaderStage::Compute
+    {
+        return Err("inactive SRVs require a native compute entry".into());
+    }
+    if let Some(k) = cache_key {
+        VERIFIED
+            .get_or_init(|| RwLock::new(HashSet::new()))
+            .write()
+            .unwrap()
+            .insert(k);
+    }
+    Ok(())
+}
 
 pub(super) enum Source {
     Root(BufferAddress),
@@ -486,13 +531,24 @@ fn patches(rs: &RootSignature, patches: &[RootPatch]) -> Result<(), String> {
     Ok(())
 }
 
-pub(in crate::metal) fn record<'a>(
+#[inline]
+fn needs_compat_projection_check(shader: &CompiledShader, a: &ResourceAccess) -> bool {
+    super::array_uav::fixed(a)
+        || super::cube::sampled(a)
+        || super::cube::array_sampled(a)
+        || super::slice::fixed_read(a)
+        || !a.heap_lod_samplers.is_empty()
+        || super::r32::access(shader, a).is_some()
+}
+
+pub(in crate::metal) fn record_with<'a>(
     out: &mut Vec<Check>,
     root: &RootState,
     heaps: [BoundHeap; 2],
     rs: &RootSignature,
     shaders: impl IntoIterator<Item = &'a CompiledShader>,
     changes: &[RootPatch],
+    compat_projection_only: bool,
 ) -> Result<(), String> {
     patches(rs, changes)?;
     let args = Arguments { rs, root, heaps };
@@ -509,6 +565,11 @@ pub(in crate::metal) fn record<'a>(
         let mut limits = matches!(&shader.native_bindings, Some(NativeBindings::Dxil(rows))
             if shader.stage == ShaderStage::Fragment && rows.iter().any(|a| a.raster_ordered))
         .then(super::ordered::Limits::default);
+        let compat = compat_projection_only || super::policy::is_compat_native_shader(shader);
+        let has_limits = limits.is_some();
+        if let Some(NativeBindings::Dxil(list)) = &shader.native_bindings {
+            out.reserve(list.len());
+        }
         let mut add = |row: usize,
                        original: &ResourceAccess,
                        list: &[ResourceAccess],
@@ -520,7 +581,6 @@ pub(in crate::metal) fn record<'a>(
                     "native shader requires its pipeline root signature to be bound".into(),
                 );
             }
-            let compat = super::policy::is_compat_native_shader(shader);
             if compat
                 && super::compat_relaxed_placements()
                 && original.index_value.is_some()
@@ -582,33 +642,50 @@ pub(in crate::metal) fn record<'a>(
         };
         match (shader.producer, &shader.native_bindings) {
             (ShaderProducer::NativeDxil, Some(NativeBindings::Dxil(list))) => {
-                if list.iter().any(ResourceAccess::guarded_index) && shader.stage != shader.reflection.stage {
-                    return Err("indexed SRV stage mismatch".into());
-                }
-                dxil_metal::native_dxil::indexed::check_entry(shader.stage, &shader.reflection.info, list)
-                    .map_err(|e| e.to_string())?;
-                dxil_metal::native_dxil::packed_filter::check_entry(shader.stage, &shader.reflection, list)
-                    .map_err(|e| e.to_string())?;
-                dxil_metal::native_dxil::heap_lod::check_entry(shader.stage, &shader.reflection, list)
-                    .map_err(|e| e.to_string())?;
-                if dxil_metal::native_dxil::mip::contract(list).map_err(|e| e.to_string())?.is_some()
-                    && shader.stage != ShaderStage::Compute
-                {
-                    return Err("mip projection requires a native compute entry".into());
-                }
-                if !dxil_metal::native_dxil::inactive::contract(list)
-                    .map_err(|e| e.to_string())?
-                    .is_empty()
-                    && shader.stage != ShaderStage::Compute
-                {
-                    return Err("inactive SRVs require a native compute entry".into());
-                }
-                let atomic = list
-                    .iter()
-                    .any(|a| a.atomic || a.globally_coherent)
-                    .then(|| Arc::from(list.as_slice()));
-                for (row, a) in list.iter().enumerate() {
-                    add(row, a, list, a.needs_texture_read_write(list), atomic.clone())?;
+                let pure_proj = compat_projection_only
+                    && compat
+                    && super::compat_relaxed_placements()
+                    && shader.stage == ShaderStage::Compute
+                    && changes.is_empty()
+                    && !has_limits
+                    && !list.iter().any(|a| {
+                        a.guarded_index()
+                            || a.guarded_heap()
+                            || a.mip_guard.is_some()
+                            || a.inactive.is_some()
+                            || a.kind == Kind::AccelerationStructure
+                            || a.raster_ordered
+                            || !a.heap_lod_samplers.is_empty()
+                            || super::view_lod::heap_dimensions(shader, a)
+                    });
+                if pure_proj {
+                    // Keep every row recorded so `tables::Selection::publish`
+                    // still copies all sibling slots when a projection activates;
+                    // `Plan::admit_groups` only admits projection-candidate rows.
+                    let mut atomic: Option<Arc<[ResourceAccess]>> = None;
+                    for (row, a) in list.iter().enumerate() {
+                        let need_atomic = (a.atomic || a.globally_coherent)
+                            && needs_compat_projection_check(shader, a);
+                        if need_atomic && atomic.is_none() {
+                            atomic = Some(Arc::from(list.as_slice()));
+                        }
+                        add(
+                            row,
+                            a,
+                            list,
+                            a.needs_texture_read_write(list),
+                            if need_atomic { atomic.clone() } else { None },
+                        )?;
+                    }
+                } else {
+                    check_dxil_contracts(shader, list)?;
+                    let atomic = list
+                        .iter()
+                        .any(|a| a.atomic || a.globally_coherent)
+                        .then(|| Arc::from(list.as_slice()));
+                    for (row, a) in list.iter().enumerate() {
+                        add(row, a, list, a.needs_texture_read_write(list), atomic.clone())?;
+                    }
                 }
             }
             (ShaderProducer::NativeDxbc, Some(NativeBindings::Dxbc(list))) => {

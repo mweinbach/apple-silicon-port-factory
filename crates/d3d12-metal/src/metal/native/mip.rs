@@ -6,7 +6,7 @@ use super::{
     guarded::{self, Shared},
     record::Check,
     registry::Pins,
-    storage::{Pages, Region},
+    storage::{self, Region},
     Group, GroupKind,
 };
 use dxil_metal::native_dxil::{
@@ -25,7 +25,6 @@ pub(in crate::metal) struct Arguments {
 }
 
 pub(super) fn record(
-    pages: &mut Pages,
     group: &mut Group,
     checks: &[Check],
     root: u64,
@@ -52,7 +51,7 @@ pub(super) fn record(
     let bytes = offset
         .checked_add(size_of::<Dispatch>())
         .ok_or("mip dispatch argument size overflow")?;
-    let buffer = pages.reserve(bytes)?;
+    let buffer = storage::reserve_shared(bytes)?;
     let address = buffer.address();
     group.projection = Some(Arc::new(Arguments {
         key: check.key,

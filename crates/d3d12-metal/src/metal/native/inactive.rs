@@ -6,7 +6,7 @@ use super::{
     guarded::{self, Shared},
     record::Check,
     registry::Pins,
-    storage::{Pages, Region},
+    storage::{self, Region},
     Group, GroupKind,
 };
 use dxil_metal::native_dxil::{
@@ -25,7 +25,6 @@ pub(in crate::metal) struct Arguments {
 }
 
 pub(super) fn record(
-    pages: &mut Pages,
     group: &mut Group,
     checks: &[Check],
     root: u64,
@@ -46,7 +45,7 @@ pub(super) fn record(
     let bytes = (first.offset as usize)
         .checked_add(guards.len() * size_of::<Dispatch>())
         .ok_or("inactive dispatch argument size overflow")?;
-    let buffer = pages.reserve(bytes)?;
+    let buffer = storage::reserve_shared(bytes)?;
     let address = buffer.address();
     group.inactive = Some(Arc::new(Arguments {
         key: checks[0].key,
