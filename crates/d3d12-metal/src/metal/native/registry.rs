@@ -1037,8 +1037,26 @@ impl Registry {
         exact: Option<Generation>,
         keep: &mut Pins,
     ) -> Result<(&Arc<Resident>, &View, Slot), String> {
+        self.view_with_stride(class, slot, exact, None, keep)
+    }
+
+    pub(super) fn view_with_stride(
+        &self,
+        class: Class,
+        slot: Slot,
+        exact: Option<Generation>,
+        structured_stride: Option<u32>,
+        keep: &mut Pins,
+    ) -> Result<(&Arc<Resident>, &View, Slot), String> {
         let missing = "no matching live view for the final descriptor bytes";
-        let p = self.publication((class, slot), exact, missing)?;
+        let p = match self.publication((class, slot), exact, missing) {
+            Ok(p) => p,
+            Err(_) if exact.is_none() => match structured_stride {
+                Some(stride) => self.structured_publication((class, slot), stride, missing)?,
+                None => return Err(self.publication((class, slot), exact, missing).err().unwrap().into()),
+            },
+            Err(e) => return Err(e.into()),
+        };
         let Fact::View(fact) = &p.fact else {
             return Err(missing.into());
         };

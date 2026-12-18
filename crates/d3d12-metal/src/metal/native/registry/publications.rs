@@ -137,4 +137,23 @@ impl Registry {
             .unique()
             .ok_or("ambiguous descriptor encoding (different views share these bytes)")
     }
+
+    pub(super) fn structured_publication(
+        &self,
+        key: Key,
+        stride: u32,
+        missing: &'static str,
+    ) -> Result<&Publication, &'static str> {
+        let records = self.views.get(&key).ok_or(missing)?;
+        let mut found = None;
+        for p in &records.live {
+            if matches!(p.fact, Fact::View(Ok(View::Structured(s))) if s == stride) {
+                if found.is_some() {
+                    return Err("ambiguous descriptor encoding (different views share these bytes)");
+                }
+                found = Some(p);
+            }
+        }
+        found.ok_or("ambiguous descriptor encoding (different views share these bytes)")
+    }
 }

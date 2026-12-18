@@ -20,6 +20,7 @@ use crate::metal::{
 };
 use dxil_metal::native_dxil::{ResourceAccess, ResourceKind};
 use std::{
+    cell::Cell,
     collections::HashMap,
     ops::Range,
     sync::{Arc, Mutex, OnceLock, RwLockReadGuard},
@@ -302,11 +303,19 @@ impl Registry {
             // An ordinary reader has no conditional GPU check. A hole
             // cannot become a null just because this reader uses full
             // admission. A raw heap can prove only non-null live views.
-            let compat_cbv = super::compat_relaxed_placements() && access.class == Class::Cbv;
-            if covered && !compat_cbv && self.resource_heaps.contains(addr) {
+            let compat_untracked = super::compat_relaxed_placements()
+                && (access.class == Class::Cbv
+                    || (access.class == Class::Srv
+                        && !access.guarded_index()
+                        && !access.guarded_heap()
+                        && matches!(
+                            access.kind,
+                            ResourceKind::Structured { stride } if stride != 0 && stride != 4
+                        )));
+            if covered && !compat_untracked && self.resource_heaps.contains(addr) {
                 return Err("missing write in checked SRV range");
             }
-            if covered && !compat_cbv && slot == Slot::NULL {
+            if covered && !compat_untracked && slot == Slot::NULL {
                 return Err("unproven null in checked SRV range");
             }
             return Ok(None);
@@ -781,6 +790,12 @@ pub(in crate::metal) unsafe fn write_recreated(
     Ok(())
 }
 
+thread_local! {
+    static WRITE_DST_HINT: Cell<Option<usize>> = const { Cell::new(None) };
+    static COPY_DST_HINT: Cell<Option<usize>> = const { Cell::new(None) };
+    static COPY_SRC_HINT: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
 /// Write a CBV. None writes a null descriptor.
 ///
 /// # Safety
@@ -789,7 +804,10 @@ pub unsafe fn write_cbv(dst: usize, desc: Option<(u64, u32)>) {
     let bytes = desc.map_or([0; STRIDE], |(va, size)| views::cbv_entry(va, size));
     if super::compat_relaxed_placements() {
         if let Some(live) = LIVE.get() {
-            unsafe { live.read().unwrap().resource_heaps.write_and_clear(dst, bytes) };
+            let live = live.read().unwrap();
+            WRITE_DST_HINT.with(|dh| unsafe {
+                live.resource_heaps.write_and_clear_cached(dst, bytes, dh);
+            });
         } else {
             unsafe { (dst as *mut Entry).write_unaligned(bytes) };
         }
@@ -801,6 +819,29 @@ pub unsafe fn write_cbv(dst: usize, desc: Option<(u64, u32)>) {
     crate::metal::dispatch_snapshot::slots::cbv(dst, &bytes);
 }
 
+#[inline]
+fn compat_needs_srv_tracking(r: Option<&Resource>, desc: Option<&[u8; 40]>) -> bool {
+    if r.is_none() {
+        return true;
+    }
+    let Some(d) = desc else {
+        return true;
+    };
+    let word = |i: usize| u32::from_le_bytes(d[i * 4..i * 4 + 4].try_into().unwrap());
+    match word(1) {
+        // D3D12_SRV_DIMENSION_BUFFER: keep raw, typed (stride == 0), and
+        // 4-byte structured buffers tracked (eligible for indexed raw loads).
+        1 => {
+            let stride = word(7);
+            let flags = word(8);
+            (flags & 1) != 0 || stride == 0 || stride == 4
+        }
+        // Multisampled SRVs never participate in indexed directories or projections.
+        6 | 7 => false,
+        _ => true,
+    }
+}
+
 unsafe fn write_view(
     dst: usize,
     r: Option<&Resource>,
@@ -810,7 +851,27 @@ unsafe fn write_view(
 ) -> Result<(), String> {
     let class = if uav { Class::Uav } else { Class::Srv };
     let entry = encoded.as_ref().ok().copied();
-    let tracked = unsafe { store(dst, class, entry, r.is_none(), desc) };
+    let skip_compat = !uav
+        && super::compat_relaxed_placements()
+        && !compat_needs_srv_tracking(r, desc);
+    let tracked = if skip_compat {
+        if let Some(e) = entry.filter(|e| e.bytes != [0; STRIDE] && e.view.is_some()) {
+            if let Some(live) = LIVE.get() {
+                let live = live.read().unwrap();
+                WRITE_DST_HINT.with(|dh| unsafe {
+                    live.resource_heaps.write_and_clear_cached(dst, e.bytes, dh);
+                });
+            } else {
+                unsafe { (dst as *mut Entry).write_unaligned(e.bytes) };
+            }
+            descriptor::publish_desc_heap_range(dst, STRIDE);
+            true
+        } else {
+            unsafe { store(dst, class, entry, r.is_none(), desc) }
+        }
+    } else {
+        unsafe { store(dst, class, entry, r.is_none(), desc) }
+    };
     // Only legacy heaps need the old pointer-based clear fallback. Never
     // leave a managed heap's pointer in that map after its storage is freed.
     if uav && !tracked {
@@ -871,11 +932,19 @@ pub unsafe fn failed_view(dst: usize, uav: bool) {
 
 /// Holds the native registry read lock once across a scatter/gather
 /// `CopyDescriptors` batch instead of re-acquiring it per range.
-pub struct CopyBatch<'a>(Option<RwLockReadGuard<'a, Registry>>);
+pub struct CopyBatch<'a> {
+    live: Option<RwLockReadGuard<'a, Registry>>,
+    dst_hint: Cell<Option<usize>>,
+    src_hint: Cell<Option<usize>>,
+}
 
 #[inline]
 pub fn begin_copy() -> CopyBatch<'static> {
-    CopyBatch(LIVE.get().map(|live| live.read().unwrap()))
+    CopyBatch {
+        live: LIVE.get().map(|live| live.read().unwrap()),
+        dst_hint: Cell::new(None),
+        src_hint: Cell::new(None),
+    }
 }
 
 impl CopyBatch<'_> {
@@ -886,8 +955,11 @@ impl CopyBatch<'_> {
         if count == 0 || dst == src {
             return;
         }
-        if let Some(live) = &self.0 {
-            unsafe { live.resource_heaps.copy(dst, src, count) };
+        if let Some(live) = &self.live {
+            unsafe {
+                live.resource_heaps
+                    .copy_cached(dst, src, count, &self.dst_hint, &self.src_hint)
+            };
         } else if count == 1 {
             let words = unsafe { (src as *const [u64; 3]).read_unaligned() };
             unsafe { (dst as *mut [u64; 3]).write_unaligned(words) };
@@ -910,7 +982,22 @@ pub unsafe fn copy(dst: usize, src: usize, count: usize) {
     if count == 0 || dst == src {
         return;
     }
-    unsafe { begin_copy().copy(dst, src, count) };
+    if let Some(live) = LIVE.get() {
+        let live = live.read().unwrap();
+        COPY_DST_HINT.with(|dh| {
+            COPY_SRC_HINT.with(|sh| unsafe {
+                live.resource_heaps.copy_cached(dst, src, count, dh, sh);
+            });
+        });
+    } else if count == 1 {
+        let words = unsafe { (src as *const [u64; 3]).read_unaligned() };
+        unsafe { (dst as *mut [u64; 3]).write_unaligned(words) };
+    } else {
+        unsafe { std::ptr::copy(src as *const Entry, dst as *mut Entry, count) };
+    }
+    #[cfg(target_os = "macos")]
+    crate::metal::dispatch_snapshot::slots::copy(dst, src, count);
+    descriptor::publish_desc_heap_range(dst, count * STRIDE);
 }
 
 #[cfg(feature = "experimental-indexed-suffixes")]

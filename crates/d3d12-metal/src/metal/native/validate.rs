@@ -570,7 +570,11 @@ impl Check {
             }
             _ => {}
         }
-        let (resource, view, source) = live.view(a.class, slot, exact, keep)?;
+        let stride_hint = match (self.compat && exact.is_none() && a.class == Class::Srv, a.kind) {
+            (true, Kind::Structured { stride }) if stride != 0 && stride != 4 => Some(stride),
+            _ => None,
+        };
+        let (resource, view, source) = live.view_with_stride(a.class, slot, exact, stride_hint, keep)?;
         if exact.is_some() {
             keep.depth_view(self, resource, view, source);
             keep.image_view(self, resource, view, source);
