@@ -4,8 +4,8 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2::Message;
 use objc2_metal::*;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock, RwLock};
 
 static LIVE_HEAP_BYTES: AtomicU64 = AtomicU64::new(0);
 static LIVE_COMMITTED_BUF_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -289,6 +289,12 @@ pub struct Device {
     /// is held by an in-flight queue commit, so the exiting commit reader drains
     /// staged removals immediately once uncontended.
     residency_removal_cap_hit: AtomicBool,
+    /// Number of in-flight long-running ML commits (e.g. MetalFX `preCommit`) currently
+    /// holding `residency_metal.read()`. Mirrored under `residency_ml_wait.0` so
+    /// offloaded Copy/Compute queues wait on the condvar instead of queuing a
+    /// writer-preferring lock on `residency_metal`.
+    residency_ml_active: AtomicUsize,
+    residency_ml_wait: (Mutex<usize>, Condvar),
 }
 unsafe impl Send for Device {}
 unsafe impl Sync for Device {}
@@ -369,6 +375,8 @@ pub fn device() -> Option<&'static Device> {
                 residency_staged_op_seq: AtomicU64::new(0),
                 residency_committed_op_seq: AtomicU64::new(0),
                 residency_removal_cap_hit: AtomicBool::new(false),
+                residency_ml_active: AtomicUsize::new(0),
+                residency_ml_wait: (Mutex::new(0), Condvar::new()),
                 dev,
             };
             log::info!(
@@ -645,14 +653,35 @@ impl Device {
         self.drain_deferred_removal_cap();
     }
 
+    /// True when at least one staged residency addition has not yet been committed.
+    #[inline]
+    pub(crate) fn has_pending_residency_add(&self) -> bool {
+        self.residency_staged_add_seq.load(Ordering::Acquire)
+            > self.residency_committed_add_seq.load(Ordering::Acquire)
+    }
+
+    /// True while a long-running ML commit (e.g. MetalFX `preCommit`) currently
+    /// holds `residency_metal.read()`.
+    #[inline]
+    pub(crate) fn residency_ml_commit_active(&self) -> bool {
+        self.residency_ml_active.load(Ordering::Acquire) > 0
+    }
+
     /// Commit pending residency additions (also piggybacking any queued removals)
     /// without forcing a full residency commit when only removals are pending.
     #[inline]
     fn commit_residency_adds(&self) {
-        if self.residency_staged_add_seq.load(Ordering::Acquire)
-            <= self.residency_committed_add_seq.load(Ordering::Acquire)
-        {
+        if !self.has_pending_residency_add() {
             return;
+        }
+        if self.residency_ml_active.load(Ordering::Acquire) > 0 {
+            let mut cnt = self.residency_ml_wait.0.lock().unwrap();
+            while *cnt > 0 && self.has_pending_residency_add() {
+                cnt = self.residency_ml_wait.1.wait(cnt).unwrap();
+            }
+            if !self.has_pending_residency_add() {
+                return;
+            }
         }
         let drained = {
             let mut committed_seq = self.residency_metal.write().unwrap();
@@ -678,6 +707,28 @@ impl Device {
     /// add-driven commit, uncontended removal-cap drain, or explicit [`Self::commit_residency`].
     #[inline]
     pub fn with_committed_residency<R>(&self, f: impl FnOnce() -> R) -> R {
+        self.with_committed_residency_mode(false, f)
+    }
+
+    /// Like [`Self::with_committed_residency`], marking the read hold as a
+    /// long-running ML commit when `is_ml` is true so concurrent Copy/Compute
+    /// queues with staged additions offload to their own commit worker instead of
+    /// stalling the caller thread.
+    #[inline]
+    pub(crate) fn with_committed_residency_mode<R>(&self, is_ml: bool, f: impl FnOnce() -> R) -> R {
+        struct MlGuard<'a>(&'a Device);
+        impl Drop for MlGuard<'_> {
+            #[inline]
+            fn drop(&mut self) {
+                let mut cnt = self.0.residency_ml_wait.0.lock().unwrap();
+                *cnt -= 1;
+                let rem = *cnt;
+                self.0.residency_ml_active.store(rem, Ordering::Release);
+                if rem == 0 {
+                    self.0.residency_ml_wait.1.notify_all();
+                }
+            }
+        }
         let need = self.residency_staged_add_seq.load(Ordering::Acquire);
         let out = loop {
             if self.residency_committed_add_seq.load(Ordering::Acquire) < need {
@@ -685,8 +736,20 @@ impl Device {
             }
             let committed_seq = self.residency_metal.read().unwrap();
             if *committed_seq >= need {
+                let _ml_guard = if is_ml {
+                    let mut cnt = self.residency_ml_wait.0.lock().unwrap();
+                    *cnt += 1;
+                    self.residency_ml_active.store(*cnt, Ordering::Release);
+                    drop(cnt);
+                    Some(MlGuard(self))
+                } else {
+                    None
+                };
                 let out = f();
+                // Release `residency_metal.read()` before notifying waiters so an
+                // awakened `commit_residency_adds` acquires the write lock cleanly.
                 drop(committed_seq);
+                drop(_ml_guard);
                 break out;
             }
             drop(committed_seq);
@@ -1202,5 +1265,76 @@ mod tests {
         assert_eq!(dev.supports_raster_order_groups(), dev.dev.areRasterOrderGroupsSupported());
         assert!(dev.supports_raster_order_groups(), "Apple Silicon Metal 4 GPUs support ROGs");
         assert_ne!(dev.pci_device_id(), 0, "PCI device ID must be non-zero");
+    }
+
+    #[test]
+    fn residency_ml_guard_defers_add_commit_without_blocking_concurrent_readers() {
+        let Some(dev) = device() else {
+            return;
+        };
+        dev.commit_residency();
+        let buf = dev
+            .dev
+            .newBufferWithLength_options(256, MTLResourceOptions::StorageModeShared)
+            .expect("buffer");
+        let alloc = ProtocolObject::from_ref(&*buf);
+
+        let entered = std::sync::Arc::new((Mutex::new(false), Condvar::new()));
+        let release = std::sync::Arc::new((Mutex::new(false), Condvar::new()));
+        let e1 = std::sync::Arc::clone(&entered);
+        let r1 = std::sync::Arc::clone(&release);
+
+        let ml_thread = std::thread::spawn(move || {
+            let d = device().unwrap();
+            d.with_committed_residency_mode(true, || {
+                {
+                    let mut g = e1.0.lock().unwrap();
+                    *g = true;
+                    e1.1.notify_all();
+                }
+                let mut g = r1.0.lock().unwrap();
+                while !*g {
+                    g = r1.1.wait(g).unwrap();
+                }
+            });
+        });
+
+        {
+            let mut g = entered.0.lock().unwrap();
+            while !*g {
+                g = entered.1.wait(g).unwrap();
+            }
+        }
+        assert!(dev.residency_ml_commit_active());
+        dev.add_resident(alloc);
+        assert!(dev.has_pending_residency_add());
+
+        let adder_done = std::sync::Arc::new(AtomicBool::new(false));
+        let ad = std::sync::Arc::clone(&adder_done);
+        let adder_thread = std::thread::spawn(move || {
+            device().unwrap().commit_residency_adds();
+            ad.store(true, Ordering::Release);
+        });
+
+        // Wait briefly for `adder_thread` to enter `commit_residency_adds()` and park
+        // on `residency_ml_wait` instead of queuing a writer on `residency_metal`.
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        assert!(!adder_done.load(Ordering::Acquire));
+        assert!(
+            dev.residency_metal.try_read().is_ok(),
+            "deferred add commit must not queue a writer-preferring lock on residency_metal"
+        );
+
+        {
+            let mut g = release.0.lock().unwrap();
+            *g = true;
+            release.1.notify_all();
+        }
+        ml_thread.join().unwrap();
+        adder_thread.join().unwrap();
+        assert!(!dev.residency_ml_commit_active());
+        assert!(!dev.has_pending_residency_add());
+        dev.remove_resident(alloc);
+        dev.commit_residency();
     }
 }

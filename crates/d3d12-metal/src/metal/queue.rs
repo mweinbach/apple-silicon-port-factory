@@ -161,8 +161,9 @@ pub struct Queue {
     /// through `commit_worker`; when false, only route ML batches (and follow-up ops
     /// queued while an offloaded op is still in flight).
     async_commit_all: bool,
-    /// Optional dedicated in-order commit worker for non-swapchain Direct queues so
-    /// slow MetalFX `preCommit` calls never stall `d3d12-metal-cs`.
+    /// Optional dedicated in-order commit worker for non-swapchain queues so slow
+    /// MetalFX `preCommit` calls (or residency updates deferred behind them) never
+    /// stall `d3d12-metal-cs`.
     commit_worker: Option<Arc<CommitWorker>>,
 }
 unsafe impl Send for Queue {}
@@ -178,6 +179,10 @@ static GLOBAL_PENDING_CBS: AtomicUsize = AtomicUsize::new(0);
 static GLOBAL_INFLIGHT_COMMIT_CBS: AtomicUsize = AtomicUsize::new(0);
 /// Total ops (commits, signals, waits) currently queued or executing on async [`CommitWorker`] threads.
 static GLOBAL_INFLIGHT_COMMIT_OPS: AtomicUsize = AtomicUsize::new(0);
+/// Total ML-flagged commit ops currently queued or executing on async [`CommitWorker`] threads.
+/// Checked alongside [`Device::residency_ml_commit_active`] so concurrent queues with pending
+/// residency additions still offload during the window between enqueue and worker pop.
+static GLOBAL_INFLIGHT_ML_OPS: AtomicUsize = AtomicUsize::new(0);
 /// Total live queues currently holding deferred fence signals.
 static GLOBAL_PENDING_SIGS: AtomicUsize = AtomicUsize::new(0);
 
@@ -221,11 +226,21 @@ struct SendMtl<T>(T);
 unsafe impl<T> Send for SendMtl<T> {}
 unsafe impl<T> Sync for SendMtl<T> {}
 
+/// Non-zero sentinel allocator key for one-shot private internal command buffers
+/// (e.g. native depth-order `Envelope` / `Boundary`) whose `MTL4CommandAllocator`
+/// is owned exclusively by the deferred submission hold and never reset by any
+/// guest `CommandAllocator`. Odd so it cannot alias any aligned pointer.
+const PRIVATE_ALLOC_KEY: usize = 1;
+
 enum CommitOp {
-    Commit(Vec<(Retained<MtlCommandBuffer>, usize)>),
+    Commit {
+        cbs: Vec<(Retained<MtlCommandBuffer>, usize)>,
+        has_ml: bool,
+    },
     CommitAndSignals {
         cbs: Vec<(Retained<MtlCommandBuffer>, usize)>,
         signals: Vec<(Retained<MtlEvent>, u64)>,
+        has_ml: bool,
     },
     Signal(Retained<MtlEvent>, u64),
     Wait(Retained<MtlEvent>, u64),
@@ -342,9 +357,8 @@ impl CommitWorker {
                     if let Some(op) = g.queue.pop_front() {
                         g.active_op = true;
                         let op_cbs = match &op {
-                            CommitOp::Commit(cbs) | CommitOp::CommitAndSignals { cbs, .. } => {
-                                Some(cbs.as_slice())
-                            }
+                            CommitOp::Commit { cbs, .. }
+                            | CommitOp::CommitAndSignals { cbs, .. } => Some(cbs.as_slice()),
                             _ => None,
                         };
                         if let Some(cbs) = op_cbs {
@@ -363,9 +377,14 @@ impl CommitWorker {
                 }
             };
             let committed_cbs = match &op {
-                CommitOp::Commit(cbs) | CommitOp::CommitAndSignals { cbs, .. } => cbs.len(),
+                CommitOp::Commit { cbs, .. } | CommitOp::CommitAndSignals { cbs, .. } => cbs.len(),
                 _ => 0,
             };
+            let op_has_ml = matches!(
+                &op,
+                CommitOp::Commit { has_ml: true, .. }
+                    | CommitOp::CommitAndSignals { has_ml: true, .. }
+            );
             #[cfg(test)]
             {
                 let mut hg = self.test_hold.0.lock().unwrap();
@@ -379,13 +398,27 @@ impl CommitWorker {
                 }
             }
             objc2::rc::autoreleasepool(|_| match op {
-                CommitOp::Commit(cbs) => {
-                    commit_retained_cbs(&self.temporal, &self.q.0, &cbs, self.kind, self.is_swapchain_internal);
+                CommitOp::Commit { cbs, has_ml } => {
+                    commit_retained_cbs(
+                        &self.temporal,
+                        &self.q.0,
+                        &cbs,
+                        self.kind,
+                        self.is_swapchain_internal,
+                        has_ml,
+                    );
                     drop(cbs);
                 }
-                CommitOp::CommitAndSignals { cbs, signals } => {
+                CommitOp::CommitAndSignals { cbs, signals, has_ml } => {
                     if !cbs.is_empty() {
-                        commit_retained_cbs(&self.temporal, &self.q.0, &cbs, self.kind, self.is_swapchain_internal);
+                        commit_retained_cbs(
+                            &self.temporal,
+                            &self.q.0,
+                            &cbs,
+                            self.kind,
+                            self.is_swapchain_internal,
+                            has_ml,
+                        );
                         drop(cbs);
                     }
                     for (ev, val) in signals {
@@ -406,6 +439,9 @@ impl CommitWorker {
                 self.in_flight_cbs.fetch_sub(committed_cbs, Ordering::AcqRel);
                 GLOBAL_INFLIGHT_COMMIT_CBS.fetch_sub(committed_cbs, Ordering::AcqRel);
             }
+            if op_has_ml {
+                GLOBAL_INFLIGHT_ML_OPS.fetch_sub(1, Ordering::AcqRel);
+            }
             self.in_flight_ops.fetch_sub(1, Ordering::AcqRel);
             GLOBAL_INFLIGHT_COMMIT_OPS.fetch_sub(1, Ordering::AcqRel);
             if g.waiters > 0 {
@@ -420,15 +456,22 @@ impl CommitWorker {
         self.started.load(Ordering::Acquire)
     }
 
-    fn enqueue_commit(self: &Arc<Self>, cbs: Vec<(Retained<MtlCommandBuffer>, usize)>) {
+    fn enqueue_commit(
+        self: &Arc<Self>,
+        cbs: Vec<(Retained<MtlCommandBuffer>, usize)>,
+        has_ml: bool,
+    ) {
         if cbs.is_empty() {
             return;
         }
         self.ensure_started();
         let n = cbs.len();
         let mut g = self.inner.lock().unwrap();
-        g.queue.push_back(CommitOp::Commit(cbs));
+        g.queue.push_back(CommitOp::Commit { cbs, has_ml });
         GLOBAL_INFLIGHT_COMMIT_OPS.fetch_add(1, Ordering::SeqCst);
+        if has_ml {
+            GLOBAL_INFLIGHT_ML_OPS.fetch_add(1, Ordering::SeqCst);
+        }
         self.in_flight_ops.fetch_add(1, Ordering::SeqCst);
         self.in_flight_cbs.fetch_add(n, Ordering::SeqCst);
         GLOBAL_INFLIGHT_COMMIT_CBS.fetch_add(n, Ordering::SeqCst);
@@ -439,12 +482,13 @@ impl CommitWorker {
         self: &Arc<Self>,
         cbs: Vec<(Retained<MtlCommandBuffer>, usize)>,
         mut signals: Vec<(Retained<MtlEvent>, u64)>,
+        has_ml: bool,
     ) {
         if cbs.is_empty() && signals.is_empty() {
             return;
         }
         if signals.is_empty() {
-            self.enqueue_commit(cbs);
+            self.enqueue_commit(cbs, has_ml);
             return;
         }
         if cbs.is_empty() && signals.len() == 1 {
@@ -454,9 +498,13 @@ impl CommitWorker {
         }
         self.ensure_started();
         let n = cbs.len();
+        let op_has_ml = has_ml && n > 0;
         let mut g = self.inner.lock().unwrap();
-        g.queue.push_back(CommitOp::CommitAndSignals { cbs, signals });
+        g.queue.push_back(CommitOp::CommitAndSignals { cbs, signals, has_ml: op_has_ml });
         GLOBAL_INFLIGHT_COMMIT_OPS.fetch_add(1, Ordering::SeqCst);
+        if op_has_ml {
+            GLOBAL_INFLIGHT_ML_OPS.fetch_add(1, Ordering::SeqCst);
+        }
         self.in_flight_ops.fetch_add(1, Ordering::SeqCst);
         if n > 0 {
             self.in_flight_cbs.fetch_add(n, Ordering::SeqCst);
@@ -495,7 +543,7 @@ impl CommitWorker {
                 .iter()
                 .any(|&(p, ak)| (cb_ptr != 0 && p == cb_ptr) || matches_alloc(ak))
                 || g.queue.iter().any(|op| match op {
-                    CommitOp::Commit(cbs) | CommitOp::CommitAndSignals { cbs, .. } => {
+                    CommitOp::Commit { cbs, .. } | CommitOp::CommitAndSignals { cbs, .. } => {
                         cbs.iter().any(|(c, ak)| {
                             (cb_ptr != 0 && Retained::as_ptr(c) as usize == cb_ptr)
                                 || matches_alloc(*ak)
@@ -871,13 +919,14 @@ fn commit_cbs(
     cbs: &[&MtlCommandBuffer],
     kind: ListType,
     is_swapchain_internal: bool,
+    has_ml: bool,
 ) {
     let hook = FEEDBACK_HOOK.load(Ordering::Relaxed);
     let feedback = should_install_feedback(hook, is_swapchain_internal).then(|| unsafe {
         std::mem::transmute::<usize, GpuFeedbackHook>(hook)
     });
     temporal.submit(q, cbs, kind, feedback, |group, writes| {
-        commit_native(q, group, kind, feedback, writes);
+        commit_native(q, group, kind, feedback, writes, has_ml);
     });
 }
 
@@ -888,6 +937,7 @@ fn commit_native(
     kind: ListType,
     feedback: Option<GpuFeedbackHook>,
     writes: Vec<super::native::WriteFeedback>,
+    is_ml: bool,
 ) {
     let run = || {
         for write in &writes {
@@ -923,7 +973,7 @@ fn commit_native(
         }
     };
     if let Some(d) = super::device() {
-        d.with_committed_residency(run);
+        d.with_committed_residency_mode(is_ml, run);
     } else {
         run();
     }
@@ -936,6 +986,7 @@ fn commit_retained_cbs(
     cbs: &[(Retained<MtlCommandBuffer>, usize)],
     kind: ListType,
     is_swapchain_internal: bool,
+    has_ml: bool,
 ) {
     if cbs.is_empty() {
         return;
@@ -953,10 +1004,10 @@ fn commit_retained_cbs(
         let slice = unsafe {
             std::slice::from_raw_parts(stack.as_ptr() as *const &MtlCommandBuffer, n)
         };
-        commit_cbs(temporal, q, slice, kind, is_swapchain_internal);
+        commit_cbs(temporal, q, slice, kind, is_swapchain_internal, has_ml);
     } else {
         let refs: Vec<&MtlCommandBuffer> = cbs.iter().map(|(cb, _)| &**cb).collect();
-        commit_cbs(temporal, q, &refs, kind, is_swapchain_internal);
+        commit_cbs(temporal, q, &refs, kind, is_swapchain_internal, has_ml);
     }
 }
 
@@ -1035,11 +1086,11 @@ impl Drop for TakenPendingCbs<'_> {
     }
 }
 
-/// Small inline pointer set avoiding heap allocations on the common `<= 8`
+/// Small inline pointer set avoiding heap allocations on the common `<= 32`
 /// in-flight/buffered command-buffer path.
 #[derive(Default)]
 pub(crate) struct SmallKeySet {
-    inline: [usize; 8],
+    inline: [usize; 32],
     inline_len: usize,
     overflow: Vec<usize>,
 }
@@ -1128,7 +1179,7 @@ impl Queue {
         let allow_direct_coalesce = kind == ListType::Direct && !is_swapchain_internal;
         let async_commit_all = allow_direct_coalesce && use_async_commit;
         let temporal = Arc::default();
-        let commit_worker = if allow_direct_coalesce && (use_async_commit || use_async_ml_commit) {
+        let commit_worker = if !is_swapchain_internal && (use_async_commit || use_async_ml_commit) {
             Some(CommitWorker::new(q.clone(), Arc::clone(&temporal), kind, is_swapchain_internal))
         } else {
             None
@@ -1242,15 +1293,23 @@ impl Queue {
     /// Return the queue's [`CommitWorker`] when this operation (holding `self.submit`)
     /// must be offloaded:
     /// - always when `PORT_ASYNC_COMMIT=1` (`self.async_commit_all`),
-    /// - when this batch contains MetalFX / ML work (`batch_has_ml`), or
+    /// - when this batch contains MetalFX / ML work (`batch_has_ml`),
     /// - while `CommitWorker` still has any in-flight op (`in_flight_ops > 0`), so
-    ///   subsequent commits, signals, and waits serialize in strict FIFO queue order.
+    ///   subsequent commits, signals, and waits serialize in strict FIFO queue order, or
+    /// - when submitting command buffers while a staged residency addition would wait
+    ///   behind an active or queued ML commit on another queue.
     #[inline]
-    fn use_commit_worker_locked(&self, batch_has_ml: bool) -> Option<&Arc<CommitWorker>> {
+    fn use_commit_worker_locked(&self, batch_has_ml: bool, has_cbs: bool) -> Option<&Arc<CommitWorker>> {
         let cw = self.commit_worker.as_ref()?;
         if self.async_commit_all
             || batch_has_ml
             || cw.in_flight_ops.load(Ordering::Acquire) > 0
+            || (has_cbs
+                && super::device().is_some_and(|d| {
+                    d.has_pending_residency_add()
+                        && (d.residency_ml_commit_active()
+                            || GLOBAL_INFLIGHT_ML_OPS.load(Ordering::Acquire) > 0)
+                }))
         {
             Some(cw)
         } else {
@@ -1266,14 +1325,15 @@ impl Queue {
         self.stamp_pending_pass_logs_locked();
         let n = taken.cbs.len();
         record_test_commit(n);
-        if let Some(cw) = self.use_commit_worker_locked(taken.has_ml) {
+        let has_ml = taken.has_ml;
+        if let Some(cw) = self.use_commit_worker_locked(has_ml, true) {
             let cbs = std::mem::take(&mut taken.cbs);
-            cw.enqueue_commit(cbs);
+            cw.enqueue_commit(cbs, has_ml);
             taken.release_pending_accounting();
         } else {
             let _sync_guard = SyncCommitGuard::enter(self, n);
             let cbs = taken.into_vec();
-            commit_retained_cbs(&self.temporal, &self.q, &cbs, self.kind, self.is_swapchain_internal);
+            commit_retained_cbs(&self.temporal, &self.q, &cbs, self.kind, self.is_swapchain_internal, has_ml);
         }
     }
 
@@ -1294,15 +1354,16 @@ impl Queue {
             self.stamp_pending_pass_logs_locked();
             record_test_commit(n);
         }
-        if let Some(cw) = self.use_commit_worker_locked(taken.has_ml) {
+        let has_ml = taken.has_ml;
+        if let Some(cw) = self.use_commit_worker_locked(has_ml, n > 0) {
             let cbs = std::mem::take(&mut taken.cbs);
-            cw.enqueue_commit_and_signals(cbs, signals);
+            cw.enqueue_commit_and_signals(cbs, signals, has_ml);
             taken.release_pending_accounting();
         } else {
             if n > 0 {
                 let _sync_guard = SyncCommitGuard::enter(self, n);
                 let cbs = taken.into_vec();
-                commit_retained_cbs(&self.temporal, &self.q, &cbs, self.kind, self.is_swapchain_internal);
+                commit_retained_cbs(&self.temporal, &self.q, &cbs, self.kind, self.is_swapchain_internal, has_ml);
             }
             for (ev, val) in signals {
                 self.q.signalEvent_value(ProtocolObject::from_ref(&*ev), val);
@@ -1312,7 +1373,7 @@ impl Queue {
 
     #[inline]
     fn dispatch_wait_locked(&self, ev: &MtlEvent, val: u64) {
-        if let Some(cw) = self.use_commit_worker_locked(false) {
+        if let Some(cw) = self.use_commit_worker_locked(false, false) {
             cw.enqueue_wait(ev.retain(), val);
         } else {
             self.q.waitForEvent_value(ProtocolObject::from_ref(ev), val);
@@ -1426,7 +1487,9 @@ impl Queue {
                         }
                     }
                     for op in &g.queue {
-                        if let CommitOp::Commit(cbs) | CommitOp::CommitAndSignals { cbs, .. } = op {
+                        if let CommitOp::Commit { cbs, .. }
+                        | CommitOp::CommitAndSignals { cbs, .. } = op
+                        {
                             for (c, ak) in cbs {
                                 out.cbs.push(Retained::as_ptr(c) as usize);
                                 if *ak == 0 {
@@ -1784,11 +1847,22 @@ impl Queue {
         self.submit_with_logs(cbs, Vec::new())
     }
 
-    /// Only for a single internally encoded present whose entire resource
-    /// set is known to be independent of placed heaps. Never tag the
-    /// reusable command buffer itself. Keep normal admission and callbacks.
-    pub(super) fn submit_unplaced_present(&self, cb: &MtlCommandBuffer) -> u64 {
-        self.try_submit_raw(&[cb], Vec::new, RawSubmit::UnplacedPresent)
+    /// Submit a single internally encoded present whose entire resource set is
+    /// known to be independent of placed heaps, preserving its allocator key so
+    /// concurrent `CommandList::begin` calls never observe an unknown allocator.
+    pub(super) fn submit_unplaced_present_with_alloc(
+        &self,
+        cb: &MtlCommandBuffer,
+        alloc_key: usize,
+    ) -> u64 {
+        let keys = [alloc_key];
+        self.try_submit_raw_with_allocs(&[cb], Some(&keys), Vec::new, RawSubmit::UnplacedPresent)
+            .unwrap_or_else(|e| self.reject_submission(e))
+    }
+
+    pub(super) fn submit_with_alloc(&self, cb: &MtlCommandBuffer, alloc_key: usize) -> u64 {
+        let keys = [alloc_key];
+        self.try_submit_raw_with_allocs(&[cb], Some(&keys), Vec::new, RawSubmit::Immediate)
             .unwrap_or_else(|e| self.reject_submission(e))
     }
 
@@ -1800,12 +1874,15 @@ impl Queue {
     /// Like [`Self::try_submit`] for an immediate list. Only consume its pass
     /// log and trace first uses once the entire recording passes admission.
     pub fn try_submit_immediate_list(&self, list: &mut super::cmdlist::CommandList) -> Result<u64, String> {
+        let keys = [list.alloc_key()];
+        let alloc_keys = (keys[0] != 0).then_some(keys.as_slice());
         if !list.has_pass_log() && !super::pipeline::lifecycle::track_submissions() {
-            return self.try_submit(&[&list.cb]);
+            return self.try_submit_raw_with_allocs(&[&list.cb], alloc_keys, Vec::new, RawSubmit::Immediate);
         }
         let cb = list.cb.clone();
-        self.try_submit_raw(
+        self.try_submit_raw_with_allocs(
             &[&cb],
+            alloc_keys,
             || {
                 let mut log = list.take_pass_log();
                 if let Some(p) = &mut log {
@@ -1881,6 +1958,16 @@ impl Queue {
         logs: impl FnOnce() -> Vec<super::passtiming::PassLog>,
         kind: RawSubmit,
     ) -> Result<u64, String> {
+        self.try_submit_raw_with_allocs(cbs, None, logs, kind)
+    }
+
+    fn try_submit_raw_with_allocs(
+        &self,
+        cbs: &[&MtlCommandBuffer],
+        alloc_keys: Option<&[usize]>,
+        logs: impl FnOnce() -> Vec<super::passtiming::PassLog>,
+        kind: RawSubmit,
+    ) -> Result<u64, String> {
         let (hold, gate) = super::native::admit_observed(
             cbs.iter().copied(), None::<fn(String)>, Some(&self.admission_error),
             matches!(kind, RawSubmit::UnplacedPresent) && cbs.len() == 1,
@@ -1893,14 +1980,24 @@ impl Queue {
                 ordered.push(before);
                 ordered.extend_from_slice(cbs);
                 ordered.push(after);
-                self.submit_eager(&ordered, None, logs, false, Some(gate))
+                if let Some(ak) = alloc_keys {
+                    let mut keys = Vec::with_capacity(cbs.len() + 2);
+                    keys.push(PRIVATE_ALLOC_KEY);
+                    for i in 0..cbs.len() {
+                        keys.push(ak.get(i).copied().unwrap_or(0));
+                    }
+                    keys.push(PRIVATE_ALLOC_KEY);
+                    self.submit_eager(&ordered, Some(&keys), logs, false, Some(gate))
+                } else {
+                    self.submit_eager(&ordered, None, logs, false, Some(gate))
+                }
             } else {
-                self.submit_eager(cbs, None, logs, false, Some(gate))
+                self.submit_eager(cbs, alloc_keys, logs, false, Some(gate))
             }
         } else if matches!(kind, RawSubmit::D3dLists) {
-            self.submit_d3d_lists_inner(cbs, None, logs, false)
+            self.submit_d3d_lists_inner(cbs, alloc_keys, logs, false)
         } else {
-            self.submit_with_logs_inner(cbs, None, logs, false)
+            self.submit_with_logs_inner(cbs, alloc_keys, logs, false)
         };
         if let Some(hold) = hold {
             hold.enqueued();
@@ -1959,7 +2056,8 @@ impl Queue {
             let (v, _) = Self::unpack_timeline_state(self.timeline_state.load(Ordering::Acquire));
             let (event, value) = native_gate.map_or((&self.timeline.ev, v), |(g, _)| (&g.ev, 1));
             let batch_has_ml = pending.has_ml || cbs_has_ml;
-            if self.use_commit_worker_locked(batch_has_ml).is_some() {
+            let has_cbs = !pending.is_empty() || !cbs.is_empty();
+            if self.use_commit_worker_locked(batch_has_ml, has_cbs).is_some() {
                 if !cbs.is_empty() {
                     pending.cbs.reserve(cbs.len());
                     for (idx, &cb) in cbs.iter().enumerate() {
@@ -1979,19 +2077,19 @@ impl Queue {
                     let pending_vec = pending.into_vec();
                     if pending_vec.is_empty() {
                         record_test_commit(cbs.len());
-                        commit_cbs(&self.temporal, &self.q, cbs, self.kind, self.is_swapchain_internal);
+                        commit_cbs(&self.temporal, &self.q, cbs, self.kind, self.is_swapchain_internal, batch_has_ml);
                         SUBMIT_EPOCH.fetch_add(1, Ordering::AcqRel);
                     } else if cbs.is_empty() {
                         let refs: Vec<&MtlCommandBuffer> = pending_vec.iter().map(|(c, _)| &**c).collect();
                         record_test_commit(refs.len());
-                        commit_cbs(&self.temporal, &self.q, &refs, self.kind, self.is_swapchain_internal);
+                        commit_cbs(&self.temporal, &self.q, &refs, self.kind, self.is_swapchain_internal, batch_has_ml);
                     } else {
                         let mut combined: Vec<&MtlCommandBuffer> =
                             Vec::with_capacity(pending_vec.len() + cbs.len());
                         combined.extend(pending_vec.iter().map(|(c, _)| &**c));
                         combined.extend_from_slice(cbs);
                         record_test_commit(combined.len());
-                        commit_cbs(&self.temporal, &self.q, &combined, self.kind, self.is_swapchain_internal);
+                        commit_cbs(&self.temporal, &self.q, &combined, self.kind, self.is_swapchain_internal, batch_has_ml);
                         SUBMIT_EPOCH.fetch_add(1, Ordering::AcqRel);
                     }
                 }
@@ -2006,17 +2104,17 @@ impl Queue {
                     // A distinct commit isolates earlier physical feedback
                     // from the wait that acknowledges it. Preserve FIFO when
                     // the commit worker owns any preceding signals.
-                    if let Some(cw) = self.use_commit_worker_locked(false) {
-                        cw.enqueue_commit(vec![(cb.retain(), 0)]);
+                    if let Some(cw) = self.use_commit_worker_locked(false, true) {
+                        cw.enqueue_commit(vec![(cb.retain(), PRIVATE_ALLOC_KEY)], false);
                     } else {
-                        commit_cbs(&self.temporal, &self.q, &[cb], self.kind, self.is_swapchain_internal);
+                        commit_cbs(&self.temporal, &self.q, &[cb], self.kind, self.is_swapchain_internal, false);
                     }
                 }
                 // Keep this pair under the same submit lock, including when
                 // the worker switches back to inline submission. Only the GPU
                 // waits. A later guest fence cannot race ahead of diagnosis.
                 self.dispatch_wait_locked(&gate.ev, 2);
-                if let Some(cw) = self.use_commit_worker_locked(false) {
+                if let Some(cw) = self.use_commit_worker_locked(false, false) {
                     cw.enqueue_signal(self.timeline.ev.clone(), v);
                 } else {
                     self.q.signalEvent_value(ProtocolObject::from_ref(&*self.timeline.ev), v);
@@ -2058,7 +2156,7 @@ impl Queue {
             && !self.is_swapchain_internal
             && self.opt_submit_coalesce.load(Ordering::Relaxed);
         if !coalesce {
-            return self.submit_with_logs_inner(cbs, None, logs, false);
+            return self.submit_with_logs_inner(cbs, alloc_keys, logs, false);
         }
         self.ensure_registered_active();
         let cb_ptrs: Vec<usize> = if crate::mesh::has_active_mesh_icbs() {
@@ -2271,13 +2369,13 @@ impl Queue {
             let mut refs = Vec::with_capacity(submitted_cbs + 2);
             let mut keys = Vec::with_capacity(submitted_cbs + 2);
             refs.push(before);
-            keys.push(0);
+            keys.push(PRIVATE_ALLOC_KEY);
             for (cb, ak) in batch.inline[..batch.inline_len].iter().flatten().chain(&batch.overflow) {
                 refs.push(&**cb);
                 keys.push(*ak);
             }
             refs.push(after);
-            keys.push(0);
+            keys.push(PRIVATE_ALLOC_KEY);
             let timeline_value = self.submit_eager(&refs, Some(&keys), batch.pass_logs, batch.any_ml_work, gate);
             ExecuteResult { submitted_cbs, timeline_value }
         } else {
@@ -2354,7 +2452,9 @@ impl Queue {
                 if submitted_cbs > 0 {
                     self.flush_fence_signals_locked();
                     if self.has_pending_cbs.load(Ordering::Acquire) {
-                        let need_flush = {
+                        let need_flush = (batch.any_ml_work
+                            && !self.pending_has_ml.load(Ordering::Acquire))
+                            || {
                             let pc = self.pending_cbs.lock().unwrap();
                             pc.len() + submitted_cbs > MAX_COALESCED_CBS
                                 || if !batch.overflow.is_empty() {
@@ -3403,8 +3503,9 @@ mod tests {
         assert_eq!(TEST_COMMIT_CALLS.load(Ordering::Relaxed) - calls_alloc0, 1);
         q.wait_idle();
 
-        // 7) A command list flagged with `has_ml_work` coalesces with prior buffered CBs
-        //    and flushes eagerly inside `execute_command_lists` instead of staying buffered.
+        // 7) A command list flagged with `has_ml_work` flushes eagerly inside
+        //    `execute_command_lists` instead of staying buffered (when prior non-ML
+        //    CBs are buffered, they flush separately first so GPU work starts immediately).
         l6.begin(&a8).unwrap();
         l6.copy_buffer(&rb_sig, 0, &up0, 0, 16).unwrap();
         l6.has_ml_work = true;
@@ -3727,7 +3828,10 @@ mod tests {
         let copy = Queue::new_with_async_commit(ListType::Copy, "async commit copy", true).unwrap();
         assert!(direct.commit_worker.is_some(), "opt-in Direct queue must use CommitWorker");
         assert!(present.commit_worker.is_none(), "swapchain-internal queue must not spawn CommitWorker");
-        assert!(copy.commit_worker.is_none(), "Copy queue must not spawn CommitWorker");
+        assert!(
+            copy.commit_worker.as_ref().is_none_or(|cw| !cw.is_started()),
+            "Copy queue must not spawn CommitWorker unless residency would block"
+        );
 
         let make_buf = |ty: u32| -> Resource {
             let d = ResourceDesc {
@@ -3838,7 +3942,10 @@ mod tests {
         assert!(!direct.async_commit_all);
         let cw = direct.commit_worker.as_ref().expect("selective ML Direct queue has lazy worker");
         assert!(!cw.is_started(), "worker must start lazily only on ML work");
-        assert!(copy.commit_worker.is_none(), "Copy queue must never allocate CommitWorker");
+        assert!(
+            copy.commit_worker.as_ref().is_none_or(|cw| !cw.is_started()),
+            "Copy queue must keep CommitWorker unstarted until residency would block"
+        );
         assert!(
             present.commit_worker.is_none(),
             "swapchain-internal queue must never allocate CommitWorker"
@@ -4411,6 +4518,301 @@ mod tests {
         assert_eq!(
             unsafe { std::ptr::read_unaligned(rb.cpu_ptr().unwrap() as *const u32) },
             0x4444_4444
+        );
+    }
+
+    #[test]
+    fn copy_queue_offloads_when_residency_add_would_block_behind_ml_commit() {
+        use super::super::cmdlist::{CommandAllocator, CommandList};
+        use super::super::resource::Resource;
+        use crate::types::{dim, heap_type, HeapProperties, ResourceDesc};
+
+        let Some(dev) = super::super::device() else {
+            return;
+        };
+        dev.commit_residency();
+
+        let direct = Queue::new_with_async_modes(
+            ListType::Direct,
+            "copy offload ml direct",
+            false,
+            true,
+        )
+        .unwrap();
+        let copy =
+            Queue::new_with_async_modes(ListType::Copy, "copy offload ml copy", false, true)
+                .unwrap();
+        direct.set_submit_coalesce(true);
+        let cw = direct.commit_worker.as_ref().expect("selective ML worker").clone();
+        let copy_cw = copy.commit_worker.as_ref().expect("lazy copy worker").clone();
+        assert!(!copy_cw.is_started());
+
+        let make_buf = |ty: u32, fill: u32| {
+            let d = ResourceDesc {
+                Dimension: dim::BUFFER,
+                Width: 64,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleCount: 1,
+                Layout: 1,
+                ..Default::default()
+            };
+            let r = Resource::new_committed_default(
+                &d,
+                &HeapProperties { Type: ty, ..Default::default() },
+                "copy offload ml buf",
+            )
+            .unwrap();
+            if let Some(p) = r.cpu_ptr() {
+                unsafe { std::ptr::write_unaligned(p as *mut u32, fill) };
+            }
+            r
+        };
+        let up = make_buf(heap_type::UPLOAD, 0xCAFE_BABE);
+        let rb = make_buf(heap_type::READBACK, 0);
+        let d_up = make_buf(heap_type::UPLOAD, 0xDEAD_BEEF);
+        let d_rb = make_buf(heap_type::READBACK, 0);
+
+        let d_alloc = CommandAllocator::new(ListType::Direct).unwrap();
+        let mut d_cl = CommandList::new(ListType::Direct).unwrap();
+        let c_alloc = CommandAllocator::new(ListType::Copy).unwrap();
+        let mut c_cl = CommandList::new(ListType::Copy).unwrap();
+
+        // Pause the Direct CommitWorker before it enters `with_committed_residency_mode`
+        // so `GLOBAL_INFLIGHT_ML_OPS > 0` while `residency_ml_commit_active()` is still false.
+        cw.test_arm_hold();
+        d_cl.begin(&d_alloc).unwrap();
+        d_cl.copy_buffer(&d_rb, 0, &d_up, 0, 16).unwrap();
+        d_cl.has_ml_work = true;
+        d_cl.close().unwrap();
+        let _ = direct.execute_command_lists(&mut [&mut d_cl]);
+        cw.test_wait_held();
+        assert!(GLOBAL_INFLIGHT_ML_OPS.load(Ordering::Acquire) > 0);
+        assert!(!dev.residency_ml_commit_active());
+
+        let probe_buf = dev
+            .dev
+            .newBufferWithLength_options(256, MTLResourceOptions::StorageModeShared)
+            .expect("probe buffer");
+        let probe_alloc = ProtocolObject::from_ref(&*probe_buf);
+        dev.add_resident(probe_alloc);
+        assert!(dev.has_pending_residency_add());
+
+        c_cl.begin(&c_alloc).unwrap();
+        c_cl.copy_buffer(&rb, 0, &up, 0, 16).unwrap();
+        c_cl.close().unwrap();
+        let _ = copy.submit_immediate_list(&mut c_cl);
+        assert!(
+            copy_cw.is_started(),
+            "Copy queue must offload to its lazy CommitWorker when a residency add overlaps an ML commit"
+        );
+
+        cw.test_release_hold();
+        copy.wait_idle();
+        direct.wait_idle();
+        assert_eq!(
+            unsafe { std::ptr::read_unaligned(rb.cpu_ptr().unwrap() as *const u32) },
+            0xCAFE_BABE
+        );
+        dev.remove_resident(probe_alloc);
+        dev.commit_residency();
+        assert_eq!(GLOBAL_INFLIGHT_ML_OPS.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn present_alloc_key_and_many_extra_allocs_avoid_blocking_on_commit_worker() {
+        use super::super::cmdlist::{Barrier, CommandAllocator, CommandList};
+        use super::super::resource::Resource;
+        use crate::types::{dim, heap_type, HeapProperties, ResourceDesc};
+
+        if super::super::device().is_none() {
+            return;
+        }
+        if async_ml_commit() {
+            assert!(
+                !super::super::temporal_queue::preferred(),
+                "inline MTL4FXTemporalScaler should stay preferred when async ML commit offload is enabled"
+            );
+        }
+
+        // Avoid "present"/"swapchain" in the label so the queue acts as a main Direct queue.
+        let q = Queue::new_with_async_modes(
+            ListType::Direct,
+            "alloc key and overflow rotate test",
+            false,
+            true,
+        )
+        .unwrap();
+        q.set_submit_coalesce(true);
+        let cw = q.commit_worker.as_ref().expect("selective ML worker").clone();
+
+        let make_buf = |ty: u32, fill: u32| {
+            let d = ResourceDesc {
+                Dimension: dim::BUFFER,
+                Width: 64,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleCount: 1,
+                Layout: 1,
+                ..Default::default()
+            };
+            let r = Resource::new_committed_default(
+                &d,
+                &HeapProperties { Type: ty, ..Default::default() },
+                "overflow rotate buf",
+            )
+            .unwrap();
+            if let Some(p) = r.cpu_ptr() {
+                unsafe { std::ptr::write_unaligned(p as *mut u32, fill) };
+            }
+            r
+        };
+        let uploads: Vec<Resource> =
+            (1u32..=8).map(|i| make_buf(heap_type::UPLOAD, 0x1000_0000 + i)).collect();
+        let mid = make_buf(heap_type::DEFAULT, 0);
+        let rb = make_buf(heap_type::READBACK, 0);
+
+        let ml_alloc = CommandAllocator::new(ListType::Direct).unwrap();
+        let mut ml_cl = CommandList::new(ListType::Direct).unwrap();
+        let tracked_alloc = CommandAllocator::new(ListType::Direct).unwrap();
+        let mut tracked_cl = CommandList::new(ListType::Direct).unwrap();
+        let probe_cl = CommandList::new(ListType::Direct).unwrap();
+
+        cw.test_arm_hold();
+        ml_cl.begin(&ml_alloc).unwrap();
+        ml_cl.copy_buffer(&mid, 0, &uploads[0], 0, 16).unwrap();
+        ml_cl.has_ml_work = true;
+        ml_cl.close().unwrap();
+        let _ = q.execute_command_lists(&mut [&mut ml_cl]);
+        cw.test_wait_held();
+
+        tracked_cl.begin(&tracked_alloc).unwrap();
+        tracked_cl.close().unwrap();
+        let tracked_key = Retained::as_ptr(&tracked_alloc.a) as usize;
+        let _ = q.submit_unplaced_present_with_alloc(&tracked_cl.cb, tracked_key);
+
+        let busy = Queue::prepare_begin_busy_keys(&probe_cl.cb, 0);
+        assert!(
+            !busy.any_unknown_alloc,
+            "tracked unplaced submit must not poison busy-key snapshot with unknown alloc"
+        );
+        assert!(
+            busy.allocs.contains(tracked_key),
+            "tracked unplaced submit must record its allocator key"
+        );
+
+        let alloc = CommandAllocator::new(ListType::Direct).unwrap();
+        let mut l_rot = CommandList::new(ListType::Direct).unwrap();
+        for up in &uploads {
+            l_rot.begin(&alloc).unwrap();
+            l_rot.barrier_list(&[Barrier::Transition(&mid as *const Resource as usize, 0x400, 0x400)]);
+            l_rot.copy_buffer(&mid, 0, up, 0, 16).unwrap();
+            if std::ptr::eq(up, uploads.last().unwrap()) {
+                l_rot.barrier_list(&[Barrier::Transition(&mid as *const Resource as usize, 0x400, 0x800)]);
+                l_rot.copy_buffer(&rb, 0, &mid, 0, 16).unwrap();
+            }
+            l_rot.close().unwrap();
+            let _ = q.execute_command_lists(&mut [&mut l_rot]);
+        }
+        assert!(
+            alloc.extra_alloc_count() >= 5,
+            "allocator must rotate past legacy MAX_EXTRA_ALLOCS=4 cap (got {})",
+            alloc.extra_alloc_count()
+        );
+
+        cw.test_release_hold();
+        q.wait_idle();
+        assert_eq!(
+            unsafe { std::ptr::read_unaligned(rb.cpu_ptr().unwrap() as *const u32) },
+            0x1000_0008,
+            "8-way rotated overflow CBs must preserve strict FIFO GPU order"
+        );
+    }
+
+    #[test]
+    fn ml_batch_flushes_prior_pending_non_ml_cbs_separately() {
+        use super::super::cmdlist::{Barrier, CommandAllocator, CommandList};
+        use super::super::resource::Resource;
+        use crate::types::{dim, heap_type, HeapProperties, ResourceDesc};
+
+        if super::super::device().is_none() {
+            return;
+        }
+        let q = Queue::new_with_async_modes(
+            ListType::Direct,
+            "ml flush prior test",
+            false,
+            true,
+        )
+        .unwrap();
+        q.set_submit_coalesce(true);
+        let cw = q.commit_worker.as_ref().expect("selective ML worker").clone();
+
+        let make_buf = |ty: u32, fill: u32| {
+            let d = ResourceDesc {
+                Dimension: dim::BUFFER,
+                Width: 64,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleCount: 1,
+                Layout: 1,
+                ..Default::default()
+            };
+            let r = Resource::new_committed_default(
+                &d,
+                &HeapProperties { Type: ty, ..Default::default() },
+                "ml flush prior buf",
+            )
+            .unwrap();
+            if let Some(p) = r.cpu_ptr() {
+                unsafe { std::ptr::write_unaligned(p as *mut u32, fill) };
+            }
+            r
+        };
+        let up0 = make_buf(heap_type::UPLOAD, 0xAAAA_5555);
+        let up1 = make_buf(heap_type::UPLOAD, 0xBBBB_6666);
+        let mid = make_buf(heap_type::DEFAULT, 0);
+        let rb = make_buf(heap_type::READBACK, 0);
+
+        let a0 = CommandAllocator::new(ListType::Direct).unwrap();
+        let a1 = CommandAllocator::new(ListType::Direct).unwrap();
+        let mut l0 = CommandList::new(ListType::Direct).unwrap();
+        let mut l1 = CommandList::new(ListType::Direct).unwrap();
+
+        l0.begin(&a0).unwrap();
+        l0.copy_buffer(&mid, 0, &up0, 0, 16).unwrap();
+        l0.close().unwrap();
+
+        let calls0 = TEST_COMMIT_CALLS.load(Ordering::Relaxed);
+        let _ = q.execute_command_lists(&mut [&mut l0]);
+        assert!(q.has_pending_cbs.load(Ordering::Acquire));
+        assert_eq!(TEST_COMMIT_CALLS.load(Ordering::Relaxed) - calls0, 0);
+        assert!(!cw.is_started());
+
+        l1.begin(&a1).unwrap();
+        l1.barrier_list(&[Barrier::Transition(&mid as *const Resource as usize, 0x400, 0x400)]);
+        l1.copy_buffer(&mid, 0, &up1, 0, 16).unwrap();
+        l1.barrier_list(&[Barrier::Transition(&mid as *const Resource as usize, 0x400, 0x800)]);
+        l1.copy_buffer(&rb, 0, &mid, 0, 16).unwrap();
+        l1.has_ml_work = true;
+        l1.close().unwrap();
+
+        let _ = q.execute_command_lists(&mut [&mut l1]);
+        assert!(!q.has_pending_cbs.load(Ordering::Acquire));
+        assert_eq!(
+            TEST_COMMIT_CALLS.load(Ordering::Relaxed) - calls0,
+            2,
+            "prior buffered non-ML CBs must flush separately before the ML batch"
+        );
+        assert!(cw.is_started());
+
+        q.wait_idle();
+        assert_eq!(
+            unsafe { std::ptr::read_unaligned(rb.cpu_ptr().unwrap() as *const u32) },
+            0xBBBB_6666
         );
     }
 }

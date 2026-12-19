@@ -124,11 +124,11 @@ impl MfxFencePool {
 /// Maximum lazily-created overflow `MTL4CommandAllocator`s per [`CommandAllocator`]
 /// used to avoid blocking `CommandList::begin` behind an in-flight async `CommitWorker`
 /// (e.g. MetalFX `preCommit` ANE evaluation).
-const MAX_EXTRA_ALLOCS: usize = 4;
+const MAX_EXTRA_ALLOCS: usize = 32;
 
 /// Maximum lazily-created spare `MTL4CommandBuffer`s per [`CommandList`] rotated in
 /// when `self.cb` is still in flight inside an async `CommitWorker`.
-const MAX_SPARE_CBS: usize = 4;
+const MAX_SPARE_CBS: usize = 32;
 
 pub struct CommandAllocator {
     pub a: Retained<MtlAllocator>,

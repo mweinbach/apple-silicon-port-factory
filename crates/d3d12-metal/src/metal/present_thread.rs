@@ -349,7 +349,7 @@ fn present_one(
     sh.pq.q.waitForDrawable(md);
     // Only our device-allocated staging texture (or its own view) and
     // the drawable participate in this private render pass.
-    let pv = sh.pq.submit_unplaced_present(&cb);
+    let pv = sh.pq.submit_unplaced_present_with_alloc(&cb, Retained::as_ptr(&ring.allocs[i].a) as usize);
     if !keep_views.is_empty() {
         sh.pq.defer_release(Box::new(keep_views));
     }

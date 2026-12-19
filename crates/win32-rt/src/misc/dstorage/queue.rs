@@ -459,7 +459,7 @@ impl CopyUploader {
             self.slots[idx].overflow_bytes = 0;
             return Err(E_FAIL);
         }
-        let v = self.queue.submit(&[&self.slots[idx].cl.cb]);
+        let v = self.queue.submit_immediate_list(&mut self.slots[idx].cl);
         self.slots[idx].pending_v = v;
         self.last_submitted_v = v;
         self.cur_slot = (idx + 1) % RING_SLOTS;

@@ -1,6 +1,10 @@
 //! On Apple family 9, Metal 4 submits temporal MetalFX's Neural Engine request
-//! synchronously in preCommit. The MTLCommandBuffer version submits it asynchronously.
-//! GPU events order the same temporal reconstruction between the two Metal 4 segments.
+//! synchronously in preCommit. When async commit offload (`PORT_ASYNC_ML_COMMIT`
+//! or `PORT_ASYNC_COMMIT`) is enabled, keeping `MTL4FXTemporalScaler` inline on
+//! the queue's `CommitWorker` avoids cross-queue `MTLEvent` round-trips and
+//! classic `MTLCommandQueue` contention with Metal 4 passes. Only when async
+//! commit offload is disabled do we split onto a classic `MTLCommandQueue` so
+//! the caller thread does not block in preCommit.
 
 use super::metalfx::{RetainedTemporalInputs, TemporalScaler};
 use super::native::{self, WriteFeedback};
@@ -18,6 +22,8 @@ pub(super) fn preferred() -> bool {
     static USE_CLASSIC: OnceLock<bool> = OnceLock::new();
     *USE_CLASSIC.get_or_init(|| {
         cfg!(target_os = "macos")
+            && !super::queue::async_ml_commit()
+            && !super::queue::async_commit()
             && super::device().is_some_and(|d| {
                 d.dev.supportsFamily(MTLGPUFamily::Apple9)
                     && !d.dev.supportsFamily(MTLGPUFamily::Apple10)
