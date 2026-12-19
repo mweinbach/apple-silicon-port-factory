@@ -2313,6 +2313,7 @@ pub(in crate::emu) struct TrScratch {
     pub(super) cond_links: Vec<(usize, u64)>,
     pub(super) link_conds: Vec<(usize, usize)>,
     pub(super) ymm_colds: Vec<(usize, usize, u32)>,
+    pub(super) vec_st_colds: Vec<(usize, usize, u32, i32, u32, Option<u32>)>,
     pub(super) tsc_colds: Vec<(usize, usize, bool)>,
     pub(super) sys_colds: Vec<SysCold>,
     pub(super) atomic_colds: Vec<AtomicCold>,
@@ -2342,6 +2343,7 @@ impl TrScratch {
             cond_links: Vec::new(),
             link_conds: Vec::new(),
             ymm_colds: Vec::new(),
+            vec_st_colds: Vec::new(),
             tsc_colds: Vec::new(),
             sys_colds: Vec::new(),
             atomic_colds: Vec::new(),
@@ -2378,6 +2380,7 @@ pub(super) fn new_tr<'a>(
     let mut cond_links = core::mem::take(&mut sc.cond_links);
     let mut link_conds = core::mem::take(&mut sc.link_conds);
     let mut ymm_colds = core::mem::take(&mut sc.ymm_colds);
+    let mut vec_st_colds = core::mem::take(&mut sc.vec_st_colds);
     let tsc_colds = core::mem::take(&mut sc.tsc_colds);
     let mut sys_colds = core::mem::take(&mut sc.sys_colds);
     let mut atomic_colds = core::mem::take(&mut sc.atomic_colds);
@@ -2398,6 +2401,7 @@ pub(super) fn new_tr<'a>(
     cond_links.clear();
     link_conds.clear();
     ymm_colds.clear();
+    vec_st_colds.clear();
     sys_colds.clear();
     atomic_colds.clear();
     ic_colds.clear();
@@ -2471,9 +2475,12 @@ pub(super) fn new_tr<'a>(
         ymm_clean: 0,
         zmm_clean: 0,
         ymm_dirty_pending: 0,
+        ymm_dirty_written: false,
+        plain_call_emitted: false,
         xmm_reload_cold: None,
         plain_spill_cold: None,
         ymm_colds,
+        vec_st_colds,
         tsc_colds,
         sys_colds,
         atomic_colds,

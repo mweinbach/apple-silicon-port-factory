@@ -669,6 +669,47 @@ impl Tr<'_> {
         }
     }
 
+    /// True when [`Self::emit_vint_regs`] handles `sub` directly without falling back to `vop`.
+    #[inline]
+    pub(super) fn vint_regs_supported(sub: u8) -> bool {
+        use fast::*;
+        matches!(
+            sub,
+            VI_PADDB..=VI_PSUBQ
+                | VI_PADDSB..=VI_PSUBUSW
+                | VI_PMULLW
+                | VI_PMULLD
+                | VI_PMADDWD
+                | VI_PMADDUBSW
+                | VI_PMINUB
+                | VI_PMAXUB
+                | VI_PMINSW
+                | VI_PMAXSW
+                | VI_PMINSB
+                | VI_PMAXSB
+                | VI_PMINUW
+                | VI_PMAXUW
+                | VI_PMINUD
+                | VI_PMAXUD
+                | VI_PMINSD
+                | VI_PMAXSD
+                | VI_PAVGB
+                | VI_PAVGW
+                | VI_PCMPEQB
+                | VI_PCMPEQW
+                | VI_PCMPEQD
+                | VI_PCMPEQQ
+                | VI_PCMPGTB
+                | VI_PCMPGTW
+                | VI_PCMPGTD
+                | VI_PCMPGTQ
+                | VI_PABSB
+                | VI_PABSW
+                | VI_PABSD
+                | VI_PSADBW
+        )
+    }
+
     /// Same arithmetic for cached XMMs and the general vector path. The
     /// sources may alias the result. Temporaries v2..v5 are private here.
     pub(super) fn emit_vint_regs(&mut self, sub: u8, vd: u32, va: u32, vb: u32) -> bool {

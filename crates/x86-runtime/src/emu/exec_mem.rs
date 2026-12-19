@@ -392,6 +392,9 @@ struct BoundStaticModule {
     lookup_rip_addr: usize,
     has_ras: bool,
     entries: StaticEntries,
+    /// Lazily sorted `(code_offset, rva)` index populated only when a sampler resolves static PCs.
+    #[cfg(target_arch = "aarch64")]
+    entries_by_off: std::sync::OnceLock<Box<[(u32, u32)]>>,
     #[cfg(target_arch = "aarch64")]
     routes: Option<super::aot::StaticRouteChecks>,
     #[cfg(target_arch = "aarch64")]
@@ -1562,6 +1565,8 @@ fn try_bind_static_aot(
         lookup_rip_addr,
         has_ras,
         entries: m.entries.clone(),
+        #[cfg(target_arch = "aarch64")]
+        entries_by_off: std::sync::OnceLock::new(),
         // Older signed objects still carry the entry classifications.
         // Hand-registered tables have no PE identity or guest mapping proof.
         #[cfg(target_arch = "aarch64")]
@@ -1631,6 +1636,43 @@ pub fn static_probe_table() -> usize {
 #[inline]
 pub fn has_bound_static_aot() -> bool {
     STATIC_BOUND_BLOCKS.load(Ordering::Acquire) != 0
+}
+
+/// Resolve a single host PC inside bound static AOT modules to
+/// `(module_name_lower, guest_base, guest_ip, sub_off)` (`guest_ip == 0` when `pc` lies in
+/// the bank-0 shared stub area before the first block entry). Never blocks on `STATIC_BOUND`.
+#[cfg(target_arch = "aarch64")]
+pub(in crate::emu) fn resolve_static_host_pc(pc: usize) -> Option<(String, usize, u64, u32)> {
+    let state = STATIC_BOUND.try_read().ok()?;
+    for m in &state.modules {
+        let lo = m.code_base;
+        let hi = lo.saturating_add(m.code_len as usize);
+        if pc < lo || pc >= hi {
+            continue;
+        }
+        let rel = (pc - lo) as u32;
+        if rel < super::jit::AOT_STUBS_BYTES as u32 {
+            return Some((m.name_lower.clone(), m.guest_base as usize, 0, rel));
+        }
+        let by_off = m.entries_by_off.get_or_init(|| {
+            let mut v: Vec<(u32, u32)> =
+                m.entries.as_slice().iter().map(|e| (e.code_offset, e.rva)).collect();
+            v.sort_unstable_by_key(|&(off, _)| off);
+            v.into_boxed_slice()
+        });
+        let i = by_off.partition_point(|&(off, _)| off <= rel);
+        if let Some(j) = i.checked_sub(1) {
+            let (boff, rva) = by_off[j];
+            return Some((
+                m.name_lower.clone(),
+                m.guest_base as usize,
+                m.guest_base.wrapping_add(u64::from(rva)),
+                rel - boff,
+            ));
+        }
+        return Some((m.name_lower.clone(), m.guest_base as usize, 0, 0x2000_0000 | (rel & 0x1FFF_FFFF)));
+    }
+    None
 }
 
 /// Resolve host PCs inside bound static AOT modules to `(module_name_lower, guest_base, block_rva)`.
@@ -1862,6 +1904,55 @@ mod tests {
         assert_eq!(bind_static_aot_if("basecheck.dll", 0x1_8000_0000, 0x2_0000, |h| h == [0x11, 0x22]), 1);
         assert_eq!(static_aot_enter_stub(), Some((0x3_0000_0000, 0x3_0000_0200, true)));
         unregister_static_aot_for_test("basecheck.dll");
+    }
+
+    #[test]
+    #[cfg(target_arch = "aarch64")]
+    fn resolve_static_host_pc_resolves_stub_and_blocks() {
+        let name = std::ffi::CString::new("resolvepc.dll").unwrap();
+        let stubs = super::super::jit::AOT_STUBS_BYTES as u32;
+        let entries = [
+            StaticAotEntry { rva: 0x2000, code_offset: stubs + 0x100, flags: 0 },
+            StaticAotEntry { rva: 0x1000, code_offset: stubs + 0x300, flags: 0 },
+        ];
+        let desc = StaticAotModuleDesc {
+            magic: STATIC_AOT_DESC_MAGIC,
+            version: STATIC_AOT_DESC_VERSION,
+            knobs: 0,
+            image_base: 0x1_a000_0000,
+            image_size: 0x2_0000,
+            image_hash: [0x33, 0x44],
+            code_base: 0x5_0000_0000,
+            code_len: stubs + 0x800,
+            enter_off: 0,
+            lookup_rip_off: 0x200,
+            flags: STATIC_AOT_MOD_HAS_RAS,
+            entry_count: entries.len() as u32,
+            _pad: 0,
+            entries: entries.as_ptr(),
+            module_name: name.as_ptr(),
+            got_slots: core::ptr::null_mut(),
+            got_entries: core::ptr::null(),
+            got_count: 0,
+            _got_pad: 0,
+        };
+        assert!(unsafe { register_static_aot_desc(&desc) });
+        assert_eq!(bind_static_aot_if("resolvepc.dll", 0x1_a000_0000, 0x2_0000, |h| h == [0x33, 0x44]), 2);
+        assert_eq!(resolve_static_host_pc(0x4_ffff_fffc), None);
+        assert_eq!(
+            resolve_static_host_pc(0x5_0000_0040),
+            Some(("resolvepc.dll".into(), 0x1_a000_0000, 0, 0x40))
+        );
+        assert_eq!(
+            resolve_static_host_pc(0x5_0000_0000 + stubs as usize + 0x124),
+            Some(("resolvepc.dll".into(), 0x1_a000_0000, 0x1_a000_2000, 0x24))
+        );
+        assert_eq!(
+            resolve_static_host_pc(0x5_0000_0000 + stubs as usize + 0x310),
+            Some(("resolvepc.dll".into(), 0x1_a000_0000, 0x1_a000_1000, 0x10))
+        );
+        assert_eq!(resolve_static_host_pc(0x5_0000_0000 + stubs as usize + 0x800), None);
+        unregister_static_aot_for_test("resolvepc.dll");
     }
 
     #[test]

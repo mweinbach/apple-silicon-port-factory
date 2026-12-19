@@ -285,19 +285,19 @@ pub(super) fn emit_stubs_cfg(a: &mut Asm, cfg: StubCfg) -> (Stubs, Option<usize>
     let clr_zmm = enc_logic_imm(!2u64, true).unwrap();
     a.ldr(32, XS, XCPU, OFF_YMM_DIRTY);
     a.logic_rr(false, 0, XA, XA, XS, 0, 0); // w16 = (zmm_todo << 16) | ymm_todo (preserves NZCV)
+    let ym_done = a.cbz(false, XA);
     a.bic_rr(false, XS, XS, XA); // w17 = remaining (zmm_rem << 16) | ymm_rem
-    let ym_skip_str = a.cbz(false, XA);
     a.str(32, XS, XCPU, OFF_YMM_DIRTY);
-    a.bind(ym_skip_str);
     // Sync XBUD[1:0] from remaining `w17` without touching NZCV.
     let ym_not_both_zero = a.cbnz(false, XS);
     a.logic_ri(true, 0, XBUD, XBUD, clr_both);
+    let ym_synced = a.b();
     a.bind(ym_not_both_zero);
     a.lsr_i(false, XS, XS, 16);
     let ym_keep_zmm_bit = a.cbnz(false, XS);
     a.logic_ri(true, 0, XBUD, XBUD, clr_zmm);
     a.bind(ym_keep_zmm_bit);
-    let ym_done = a.cbz(false, XA);
+    a.bind(ym_synced);
     // Clear `Avx512State::zmm_hi[r]` for any set bits in `w16[31:16]`.
     a.lsr_i(false, XS, XA, 16);
     let ym_skip_zmm = a.cbz(false, XS);

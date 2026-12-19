@@ -4488,16 +4488,18 @@ fn tso_vec_and_tso_memcpy_independent_codegen_switches() {
         img.code[start..end].to_vec()
     };
 
-    // Default (all on): scalar, vec, and rep movsq all ordered.
+    // Default (all on): scalar, vec, and rep movsq all ordered (vector stores use `stlur`
+    // lanes when `FEAT_LRCPC2` is available, or `dmb ishst` otherwise).
+    let has_vec_tso_st = |w: &[u32]| w.contains(&DMB_ISHST) || w.iter().any(|&x| is_tso_st(x));
     let w_vec_on = words_of(base + 0x200);
-    assert!(w_vec_on.contains(&DMB_ISHLD) && w_vec_on.contains(&DMB_ISHST));
+    assert!(w_vec_on.contains(&DMB_ISHLD) && has_vec_tso_st(&w_vec_on));
     let w_rep_on = words_of(base + 0x300);
     assert!(w_rep_on.iter().any(|&w| is_tso_ld(w)) && w_rep_on.iter().any(|&w| is_tso_st(w)));
 
     // PORT_JIT_TSO_VEC=0: vector drops DMB barriers, scalar and rep movsq keep TSO.
     crate::emu::mem::TEST_TSO_VEC.with(|c| c.set(Some(false)));
     let w_vec_off = words_of(base + 0x200);
-    assert!(!w_vec_off.contains(&DMB_ISHLD) && !w_vec_off.contains(&DMB_ISHST));
+    assert!(!w_vec_off.contains(&DMB_ISHLD) && !has_vec_tso_st(&w_vec_off));
     let w_sc_still = words_of(base + 0x100);
     assert!(w_sc_still.iter().any(|&w| is_tso_ld(w)) && w_sc_still.iter().any(|&w| is_tso_st(w)));
     let w_rep_still = words_of(base + 0x300);
@@ -4509,7 +4511,7 @@ fn tso_vec_and_tso_memcpy_independent_codegen_switches() {
     let w_rep_off = words_of(base + 0x300);
     assert!(!w_rep_off.iter().any(|&w| is_tso_ld(w)) && !w_rep_off.iter().any(|&w| is_tso_st(w)));
     let w_vec_still = words_of(base + 0x200);
-    assert!(w_vec_still.contains(&DMB_ISHLD) && w_vec_still.contains(&DMB_ISHST));
+    assert!(w_vec_still.contains(&DMB_ISHLD) && has_vec_tso_st(&w_vec_still));
     let w_sc_still2 = words_of(base + 0x100);
     assert!(w_sc_still2.iter().any(|&w| is_tso_ld(w)) && w_sc_still2.iter().any(|&w| is_tso_st(w)));
 

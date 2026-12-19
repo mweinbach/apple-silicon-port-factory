@@ -435,6 +435,10 @@ pub(super) struct Tr<'a> {
     /// Bitmask of `ymm_hi[0..16]` written by 256-bit ops in this block whose `Cpu::jx.ymm_dirty`
     /// and `XBUD` bit-0 update is coalesced until block exit / `vzeroupper` / side exit.
     pub(super) ymm_dirty_pending: u16,
+    /// True once any op in this block writes a 256-bit YMM register (setting `XBUD` bit 0).
+    pub(super) ymm_dirty_written: bool,
+    /// True once an inline `plain_call` is emitted (may leave `XBUD` bit 2 set).
+    pub(super) plain_call_emitted: bool,
     /// Deferred cold call to `reload_xmm` when `xpin` is active and this block executes vector/XMM
     /// instructions while `XBUD` bit 2 (`xmm_spilled`) may be 1: `Some((tbnz_site, resume_pos))`.
     pub(super) xmm_reload_cold: Option<(usize, usize)>,
@@ -442,6 +446,9 @@ pub(super) struct Tr<'a> {
     pub(super) plain_spill_cold: Option<(usize, usize)>,
     /// Deferred cold calls to `clear_ymm_hi`: `(tbnz_site, resume_pos, (zmm_mask << 16) | ymm_mask)`.
     pub(super) ymm_colds: Vec<(usize, usize, u32)>,
+    /// Deferred cold unaligned-fallback paths for 128/256-bit `stlur` vector stores:
+    /// `(cbnz_site, resume_pos, base_reg, off, v_lo, v_hi)`.
+    pub(super) vec_st_colds: Vec<(usize, usize, u32, i32, u32, Option<u32>)>,
     /// (branch to fallback, resume after counter sample, ordered read).
     pub(super) tsc_colds: Vec<(usize, usize, bool)>,
     /// Deferred cold paths for system/state ops (`#GP(0)`, non-AFP `ldmxcsr`, XSTATE abnormal exit).
@@ -752,21 +759,12 @@ impl Tr<'_> {
             }
             self.live[k] = (self.live[k + 1] & !kl) | r | guards.map_or(0, |g| g.flags[k]);
         }
-        // Entry: budget check (`XBUD = (budget << 3) | (xmm_spilled << 2) | (zmm_dirty << 1) | any_upper_dirty`, so subtract `8 * n`).
-        let bud_be = budget_backedge_enabled();
-        let bud_dec = !bud_be || !budget_light_enabled() || self.term_tests_budget(&term);
-        self.bud_dec = bud_dec;
-        self.term_zero_jcc = matches!(term, Term::Jcc { cc: 5 | 6, .. })
-            && live_out == 0
-            && !(bud_be && self.term_tests_budget(&term));
-        self.zero_branch = None;
-        if bud_dec {
-            self.a.addsub_ri(true, true, false, XBUD, XBUD, (8 * self.budget_len) as u32, false);
-        }
-        let bfix = (!bud_be).then(|| self.a.tbnz(XBUD, 63));
-
+        let entry_start = self.a.pos;
         let body = if matches!(term, Term::Fall(_)) { n } else { n - 1 };
         self.body = body;
+        // Pre-debit entry guards (`XBUD = (budget << 3) | (xmm_spilled << 2) | (zmm_dirty << 1) | any_upper_dirty`).
+        // Placed before `sub x8` so (a) any ZMM-dirty side exit needs no budget refund and
+        // (b) self-loop backedges that preserve `XBUD[2:0]` can jump straight to `loop_entry`.
         // Lazy XMM reload (`XBUD` bit 2 = `xmm_spilled`): integer-only blocks pay zero instructions;
         // vector/XMM/system-state blocks check bit 2 once at entry (before any `clear_ymm_hi` or
         // vector op) and lazily reload `v16..v31` + `v8..v15` out of line, preserving all GPRs/NZCV.
@@ -778,20 +776,60 @@ impl Tr<'_> {
         // Lazy `Cpu::ymm_hi` and `Avx512State::zmm_hi` zeroing for VEX ops:
         // - Bit 0 of `XBUD` (`x8`) mirrors `(ymm_dirty | zmm_hi_dirty) != 0` (VEX-128 / `vzeroupper`).
         // - Bit 1 of `XBUD` (`x8`) mirrors `zmm_hi_dirty != 0` (pure VEX-256; never taken in AVX2 loops).
+        let has_zmm_writer = self.block_has_zmm_writer(body);
         let v128_mask = self.block_v128_mask(body);
         let vex_zmm_mask = self.block_vex_zmm_mask(body);
+        let all_vex_zmm_mask = if !has_zmm_writer {
+            self.block_all_vex_zmm_mask(body)
+        } else {
+            0
+        };
+        let mut zmm_entry_cold_guard = false;
+        let mut zmm_entry_exit_fix: Option<usize> = None;
+        let use_zmm_entry_guard = !has_zmm_writer
+            && hw_range_enabled()
+            && vex_zmm_mask != all_vex_zmm_mask;
         if v128_mask != 0 {
-            self.emit_ymm_zmm_clear_check(v128_mask, vex_zmm_mask);
+            if use_zmm_entry_guard {
+                // Bit 1 == 1 implies bit 0 == 1; guarding bit 1 inside the cold `v128` thunk
+                // proves all 16 `zmm_hi` slots clean on entry with zero extra hot instructions
+                // and removes every per-op `tbnz w8, #1` in blocks that start with memory loads.
+                self.emit_ymm_zmm_clear_check(v128_mask, 0);
+                zmm_entry_cold_guard = true;
+                self.zmm_clean = 0xFFFF;
+            } else {
+                self.emit_ymm_zmm_clear_check(v128_mask, vex_zmm_mask);
+                self.zmm_clean = vex_zmm_mask;
+            }
             self.ymm_clean = v128_mask;
-            self.zmm_clean = vex_zmm_mask;
+        } else if use_zmm_entry_guard && all_vex_zmm_mask != 0 {
+            // Pure VEX-256 or mixed block with VEX writes after a memory op: guard `XBUD` bit 1
+            // once at entry (side-exiting cleanly if AVX-512 dirtied `zmm_hi`) instead of emitting
+            // a `tbnz w8, #1` after every distinct written vector register.
+            zmm_entry_exit_fix = Some(self.a.tbnz(XBUD, 1));
+            self.zmm_clean = 0xFFFF;
         } else if vex_zmm_mask != 0 {
             self.emit_ymm_zmm_clear_check(0, vex_zmm_mask);
             self.zmm_clean = vex_zmm_mask;
         }
+        let loop_entry = self.a.pos;
+        // Entry budget debit (subtract `8 * n`).
+        let bud_be = budget_backedge_enabled();
+        let bud_dec = !bud_be || !budget_light_enabled() || self.term_tests_budget(&term);
+        self.bud_dec = bud_dec;
+        self.term_zero_jcc = matches!(term, Term::Jcc { cc: 5 | 6, .. })
+            && live_out == 0
+            && !(bud_be && self.term_tests_budget(&term));
+        self.zero_branch = None;
+        if bud_dec {
+            self.a.addsub_ri(true, true, false, XBUD, XBUD, (8 * self.budget_len) as u32, false);
+        }
+        let bfix = (!bud_be).then(|| self.a.tbnz(XBUD, 63));
         if self.xon {
             self.compute_xmm_hi_live(body);
         }
         self.plan_groups(starts);
+        let before_rec = self.a.pos;
         let recurrence = if guards.is_none() && bud_dec && self.budget_len == n && !self.target_host {
             let plan = self.plan_recurrence(term);
             if plan.is_none() {
@@ -801,6 +839,7 @@ impl Tr<'_> {
         } else {
             None
         };
+        let used_rec = recurrence.is_some() || self.a.pos != before_rec;
         let record_pc = self.pc_map.is_some();
         if let Some(m) = self.pc_map.as_mut() {
             if self.a.pos > 0 {
@@ -1016,10 +1055,14 @@ impl Tr<'_> {
         }
         slow.clear();
         self.slow = slow;
+        let mut zmm_cold_exit_fix: Option<usize> = None;
         let mut ymm_colds = core::mem::take(&mut self.ymm_colds);
-        for &(fix, back, mask) in &ymm_colds {
+        for (idx, &(fix, back, mask)) in ymm_colds.iter().enumerate() {
             let c0 = self.a.pos;
             self.a.bind(fix);
+            if idx == 0 && zmm_entry_cold_guard {
+                zmm_cold_exit_fix = Some(self.a.tbnz(XBUD, 1));
+            }
             self.a.mov_imm(false, XA, mask as u64);
             self.a.bl_to(self.clear_ymm_hi);
             let here = self.a.pos;
@@ -1029,6 +1072,37 @@ impl Tr<'_> {
         }
         ymm_colds.clear();
         self.ymm_colds = ymm_colds;
+        let mut vec_st_colds = core::mem::take(&mut self.vec_st_colds);
+        for &(fix, back, base, off, v_lo, v_hi) in &vec_st_colds {
+            let c0 = self.a.pos;
+            self.a.bind(fix);
+            self.a.dmb_ishst();
+            self.a.stur_q(v_lo, base, off);
+            if let Some(vh) = v_hi {
+                self.a.stur_q(vh, base, off + 16);
+            }
+            let here = self.a.pos;
+            self.a.b();
+            self.a.patch(here, back);
+            self.record_fallback_span(main, c0, Some(fix));
+        }
+        vec_st_colds.clear();
+        self.vec_st_colds = vec_st_colds;
+        if zmm_entry_exit_fix.is_some() || zmm_cold_exit_fix.is_some() {
+            let c0 = self.a.pos;
+            if let Some(f) = zmm_entry_exit_fix {
+                self.a.bind(f);
+            }
+            if let Some(f) = zmm_cold_exit_fix {
+                self.a.bind(f);
+            }
+            // Executed before the entry budget debit and before any op runs, so exit
+            // directly without refunding `XBUD` or flushing block-local flag/XMM state.
+            self.exit_side(self.ops[0].ip);
+            if record_pc {
+                push_cold_span(&mut self.pc_map, self.ops, NativeSpanKind::Prologue, c0, self.a.pos, 0, 1);
+            }
+        }
         self.emit_timestamp_fallbacks(main);
         self.emit_cold_nan(main);
         self.emit_x87_colds(main);
@@ -1077,8 +1151,27 @@ impl Tr<'_> {
         ses.clear();
         self.side_exits = ses;
         let c0 = self.a.pos;
+        let ip0 = self.ops[0].ip;
+        // Redirect self-loop backedges past the loop-invariant entry `XBUD[2:0]` guards
+        // straight to `loop_entry` (the budget debit) whenever no op in the block can set
+        // a guarded bit back to 1.
+        let can_self_loop = entry_start == 0
+            && loop_entry > 0
+            && guards.is_none()
+            && bud_dec
+            && (!bud_be || self.term_tests_budget(&term))
+            && !used_rec
+            && !has_zmm_writer
+            && !self.target_host
+            && !self.plain_call_emitted
+            && (v128_mask == 0 || !self.ymm_dirty_written)
+            && self.a.pos.saturating_sub(loop_entry) < (1 << 12);
         let mut cond_links = core::mem::take(&mut self.cond_links);
         for &(cond_site, target) in &cond_links {
+            if can_self_loop && target == ip0 {
+                self.a.patch(cond_site, loop_entry);
+                continue;
+            }
             self.a.bind(cond_site);
             let site = self.a.b();
             self.links.push((site, target));
@@ -1086,12 +1179,21 @@ impl Tr<'_> {
         }
         cond_links.clear();
         self.cond_links = cond_links;
-        let links = core::mem::take(&mut self.links);
-        for &(site, target) in &links {
+        let mut links = core::mem::take(&mut self.links);
+        let mut kept_links = 0usize;
+        for i in 0..links.len() {
+            let (site, target) = links[i];
+            if can_self_loop && target == ip0 && (self.a.read(site) & 0xFC00_0000) == 0x1400_0000 {
+                self.a.patch(site, loop_entry);
+                continue;
+            }
             self.a.bind(site);
             self.a.mov_imm(true, T0, target);
             self.a.b_to(self.lookup_rip);
+            links[kept_links] = (site, target);
+            kept_links += 1;
         }
+        links.truncate(kept_links);
         self.links = links;
         if record_pc {
             push_cold_span(&mut self.pc_map, self.ops, NativeSpanKind::Terminator, c0, self.a.pos, n - 1, 1);
@@ -1113,6 +1215,7 @@ impl Tr<'_> {
         self.cond_links.clear();
         self.link_conds.clear();
         self.ymm_colds.clear();
+        self.vec_st_colds.clear();
         self.tsc_colds.clear();
         self.sys_colds.clear();
         self.atomic_colds.clear();
@@ -1133,6 +1236,7 @@ impl Tr<'_> {
         sc.cond_links = self.cond_links;
         sc.link_conds = self.link_conds;
         sc.ymm_colds = self.ymm_colds;
+        sc.vec_st_colds = self.vec_st_colds;
         sc.tsc_colds = self.tsc_colds;
         sc.sys_colds = self.sys_colds;
         sc.atomic_colds = self.atomic_colds;
@@ -1833,6 +1937,46 @@ impl Tr<'_> {
         }
     }
 
+    /// True if any op in `ops[..body]` may set `XBUD` bit 1 (`zmm_hi_dirty`) or leave via an
+    /// unmodelled generic/system-state path (`K_AVX512`, `K_INSN`, `K_SYS_MISC`).
+    fn block_has_zmm_writer(&self, body: usize) -> bool {
+        use fast::*;
+        self.ops[..body]
+            .iter()
+            .any(|op| matches!(op.kind, K_AVX512 | K_INSN | K_SYS_MISC))
+    }
+
+    /// Bitmask of guest ZMM0..15 registers whose upper 256-bit half (`[511:256]`) is cleared by
+    /// any VEX-128 / VEX-256 / `vzeroupper` / `vzeroall` / `vcvtph` op anywhere in `ops[..body]`.
+    fn block_all_vex_zmm_mask(&self, body: usize) -> u16 {
+        use fast::*;
+        let mut mask = 0u16;
+        for op in &self.ops[..body] {
+            let mode = op.w & 3;
+            match op.kind {
+                K_VZU => mask = 0xFFFF,
+                K_YMM_LANE => match op.x & 0x1F {
+                    0..=4 => mask |= 1u16 << (op.r0 & 15),
+                    _ => mask = 0xFFFF,
+                },
+                K_VSHUF_RR | K_VSHUF_RM | K_VINT_RR | K_VINT_RM | K_VFP_RR | K_VFP_RM
+                | K_VEXT_RR | K_VEXT_RM | K_MOVD_XG | K_CVTSI_R | K_CVTSI_M | K_PINSR
+                | K_VBROADCAST | K_PMOVX | K_VCVT_PD | K_VFMA_RR | K_VFMA_RM | K_VBLENDV_RR
+                | K_VBLENDV_RM | K_VAES_RR | K_VAES_RM | K_VGFNI_RR | K_VGFNI_RM | K_VVNNI_RR
+                | K_VVNNI_RM
+                    if mode != VM_LEG =>
+                {
+                    mask |= 1u16 << (op.r0 & 15);
+                }
+                K_VCVT_PH | K_VMASKMOV | K_VGATHER => {
+                    mask |= 1u16 << (op.r0 & 15);
+                }
+                _ => {}
+            }
+        }
+        mask
+    }
+
     /// Bitmask of guest ZMM0..15 registers whose upper 256-bit half (`[511:256]`) is cleared by
     /// non-faulting prefix VEX-128 / VEX-256 / `vzeroupper` / `vzeroall` ops in `ops[..body]`,
     /// stopping before the first op that can read `zmm_hi`, touch memory, fault, or side-exit.
@@ -1909,6 +2053,7 @@ impl Tr<'_> {
             self.a.movz(false, XA, m as u32, 0);
             self.a.logic_rr(false, 1, XS, XS, XA, 0, 0);
         }
+        self.ymm_dirty_written = true;
         self.a.str(16, XS, XCPU, OFF_YMM_DIRTY);
         self.a.logic_ri(true, 1, XBUD, XBUD, enc_logic_imm(1, true).unwrap());
     }
@@ -1929,6 +2074,7 @@ impl Tr<'_> {
         let bit = 1u16 << r;
         self.ymm_clean &= !bit;
         self.ymm_dirty_pending |= bit;
+        self.ymm_dirty_written = true;
         self.clear_zmm_hi(r);
     }
 
@@ -1975,6 +2121,7 @@ impl Tr<'_> {
         src: u64,
         needs_xmm: bool,
     ) {
+        self.plain_call_emitted = true;
         if tail {
             self.a.ldr(64, T0, g(4), 0);
             self.a.str(64, T0, XCPU, OFF_RIP);
@@ -3242,8 +3389,13 @@ impl Tr<'_> {
             }
             let lse2 = self.lse2_enabled();
             if !tso || (host().has(HostFeatures::LRCPC2) && (lse2 || bits == 8)) {
+                let (ck_b, ck_i) = if scale == 0 && op.index < op.base {
+                    (op.index, op.base)
+                } else {
+                    (op.base, op.index)
+                };
                 let cached_lo = match self.xa_key {
-                    Some((kb, ki, ks, prev_hi)) if kb == op.base && ki == op.index && ks == scale => {
+                    Some((kb, ki, ks, prev_hi)) if kb == ck_b && ki == ck_i && ks == scale => {
                         d.checked_sub(prev_hi).filter(|lo| (-256..=255).contains(lo))
                     }
                     _ => None,
@@ -3258,7 +3410,7 @@ impl Tr<'_> {
                         if hi != 0 {
                             self.a.add_imm(true, XA, XA, hi);
                         }
-                        self.xa_key = Some((op.base, op.index, scale, hi));
+                        self.xa_key = Some((ck_b, ck_i, scale, hi));
                         Some(lo)
                     } else {
                         None

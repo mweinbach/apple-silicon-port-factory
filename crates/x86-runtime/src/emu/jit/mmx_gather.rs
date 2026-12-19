@@ -249,6 +249,7 @@ impl Tr<'_> {
         self.ymm_clean &= !(1u16 << m);
         if dst_ymm {
             let bit = 1u16 << d;
+            self.ymm_dirty_written = true;
             self.a.ldr(16, XS, XCPU, OFF_YMM_DIRTY);
             self.a.logic_ri(false, 1, XS, XS, enc_logic_imm(bit as u64, false).unwrap());
             self.a.str(16, XS, XCPU, OFF_YMM_DIRTY);

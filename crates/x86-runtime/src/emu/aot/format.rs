@@ -791,6 +791,60 @@ impl Image {
         } else {
             None
         };
+        // In optimized static-GOT images, omit a trailing unconditional intra-chunk
+        // fallthrough `b next_block` instead of later patching it into a dead `nop`.
+        // `orig_main` is kept for rebasing and cold-pool 16B alignment so any branch or
+        // `adr` targeting `orig_main - 1` naturally lands on `next_block`'s entry.
+        let mut trimmed: Vec<Option<usize>> = vec![None; chunk.len()];
+        if jit::static_got_enabled() && jit::aot_opt_enabled() && chunk.len() >= 2 {
+            let all_got = |b: &jit::AotBlock| b.relocs.iter().all(|r| r.kind & RELOC_GOT_FLAG != 0);
+            let mut check_pair = |prev_i: usize, next_i: usize| {
+                let (_, _, ref prev) = chunk[prev_i];
+                let (next_ip, _, ref next) = chunk[next_i];
+                let orig_main = prev.main as usize;
+                if orig_main < 2
+                    || next.main == 0
+                    || next.host_entry
+                    || !all_got(prev)
+                    || !all_got(next)
+                {
+                    return;
+                }
+                let site = (orig_main - 1) as u32;
+                if (prev.words[orig_main - 1] & 0xFC00_0000) != 0x1400_0000 {
+                    return;
+                }
+                let Some(li) = prev
+                    .links
+                    .iter()
+                    .position(|&(s, _, c, t)| s == site && c == u32::MAX && t == next_ip)
+                else {
+                    return;
+                };
+                if prev.links.iter().enumerate().any(|(j, &(s, f, c, _))| {
+                    j != li && (s == site || f == site || c == site)
+                }) {
+                    return;
+                }
+                if prev
+                    .relocs
+                    .iter()
+                    .any(|r| r.word < prev.main && r.word.saturating_add(1) >= site)
+                {
+                    return;
+                }
+                trimmed[prev_i] = Some(li);
+            };
+            if let Some((order, _)) = &schedule {
+                for w in order.windows(2) {
+                    check_pair(w[0], w[1]);
+                }
+            } else {
+                for i in 0..chunk.len() - 1 {
+                    check_pair(i, i + 1);
+                }
+            }
+        }
         let mut hot_words = Vec::with_capacity(chunk.len());
         let mut cur_w = base_word;
         if let Some((order, extra)) = &schedule {
@@ -798,12 +852,12 @@ impl Image {
             hot_words.resize(chunk.len(), 0);
             for &i in order {
                 hot_words[i] = cur_w;
-                cur_w += chunk[i].2.main as usize;
+                cur_w += chunk[i].2.main as usize - usize::from(trimmed[i].is_some());
             }
         } else {
-            for &(_, _, ref b) in &chunk {
+            for (i, &(_, _, ref b)) in chunk.iter().enumerate() {
                 hot_words.push(cur_w);
-                cur_w += b.main as usize;
+                cur_w += b.main as usize - usize::from(trimmed[i].is_some());
             }
         }
         // 2. Lay out cold tails immediately after the chunk's hot section, matching each
@@ -839,7 +893,11 @@ impl Image {
                 bank_off,
                 offs,
             );
-            let main = b.main;
+            let orig_main = b.main;
+            let trim_li = trimmed[i];
+            let emit_main = orig_main - u32::from(trim_li.is_some());
+            let emit_words = emit_main + (b.words.len() as u32 - orig_main);
+            let kept_links = b.links.len() - usize::from(trim_li.is_some());
             if self.blocks.last().is_some_and(|prev| prev.ip > ip) {
                 self.blocks_sorted = false;
             }
@@ -850,46 +908,49 @@ impl Image {
                 ip,
                 code_off: hot_off,
                 cold_off,
-                words: b.words.len() as u32,
-                main,
+                words: emit_words,
+                main: emit_main,
                 guest: b.guest,
                 host_entry: b.host_entry,
                 link_lo: self.links.len() as u32,
-                link_n: b.links.len() as u32,
+                link_n: kept_links as u32,
                 reloc_lo: self.relocs.len() as u32,
                 reloc_n: b.relocs.len() as u32,
                 assume_lo: self.assume.len() as u32,
                 assume_n: b.assume.len() as u32,
             });
-            self.links.extend(b.links.iter().map(|&(s, f, c, t)| LinkEnt {
-                site_off: word_to_off(s, main, hot_off, cold_off),
-                fallback_off: word_to_off(f, main, hot_off, cold_off),
-                cond_off: if c == u32::MAX {
-                    u32::MAX
-                } else {
-                    word_to_off(c, main, hot_off, cold_off)
-                },
-                target: t,
-            }));
-            self.relocs.extend(b.relocs.iter().map(|r| RelocEnt::of_split(hot_off, cold_off, main, r)));
+            self.links
+                .extend(b.links.iter().enumerate().filter(|&(li, _)| Some(li) != trim_li).map(
+                    |(_, &(s, f, c, t))| LinkEnt {
+                        site_off: word_to_off(s, orig_main, hot_off, cold_off),
+                        fallback_off: word_to_off(f, orig_main, hot_off, cold_off),
+                        cond_off: if c == u32::MAX {
+                            u32::MAX
+                        } else {
+                            word_to_off(c, orig_main, hot_off, cold_off)
+                        },
+                        target: t,
+                    },
+                ));
+            self.relocs.extend(b.relocs.iter().map(|r| RelocEnt::of_split(hot_off, cold_off, orig_main, r)));
             self.assume.extend_from_slice(&b.assume);
             if schedule.is_none() {
-                self.code.extend_from_slice(&b.words[..main as usize]);
+                self.code.extend_from_slice(&b.words[..emit_main as usize]);
             }
-            cold_tail.push((cold_pads[i], b));
+            cold_tail.push((cold_pads[i], emit_main as usize, orig_main as usize, b));
         }
         if let Some((order, _)) = schedule {
             for i in order {
-                let b = &cold_tail[i].1;
+                let (_, emit_main, _, ref b) = cold_tail[i];
                 debug_assert_eq!(AOT_STUBS_BYTES / 4 + self.code.len(), hot_words[i]);
-                self.code.extend_from_slice(&b.words[..b.main as usize]);
+                self.code.extend_from_slice(&b.words[..emit_main]);
             }
         }
-        for (pad, b) in cold_tail {
+        for (pad, _, orig_main, b) in cold_tail {
             for _ in 0..pad {
                 self.code.push(0xD503_201F);
             }
-            self.code.extend_from_slice(&b.words[b.main as usize..]);
+            self.code.extend_from_slice(&b.words[orig_main..]);
         }
         // Keep the next chunk 16-byte aligned.
         while self.code.len() % 4 != 0 {

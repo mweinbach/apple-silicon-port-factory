@@ -4,11 +4,12 @@
 use super::aot::{
     AotReloc, RELOC_GOT_FLAG, RELOC_HOST_FN, RELOC_QPC_STATE, RELOC_SLOT_VAL, RELOC_XINPUT_STATE,
 };
-use super::emit::Asm;
+use super::emit::{enc_logic_imm, Asm};
 use super::lazy::PF_NONE;
 use super::translate::{Chk, FlagState, Grp, Src, Tr};
 use super::*;
 use crate::emu::fast::{self, FastOp, RNONE};
+use crate::emu::features::{host, HostFeatures};
 
 /// `AW2_JIT_XMMREG` (default 1): keep guest XMM registers in host `v16..v31` within a
 /// block, NaN fixups out of line. `0`: jit5 code.
@@ -424,7 +425,9 @@ impl Tr<'_> {
                 self.x_move_256(op, sub)
             }
             K_VSHUF_RR | K_VSHUF_RM if self.x_shuffle(k, op, sub) => {}
+            K_VSHUF_RR if self.x_vshift_imm(op, sub) => {}
             K_VINT_RR if self.x_vint_rr(op, sub) => {}
+            K_VINT_RM if self.x_vint_rm(k, op, sub) => {}
             K_VFMA_RR | K_VFMA_RM => self.emit_vfma_op(k, op),
             // Everything else: the generic NEON path (operands via `xsrc`, result written
             // through to `Cpu::xmm` by `vstore_dst`, which drops the cached copy).
@@ -705,6 +708,34 @@ impl Tr<'_> {
     /// 256-bit vector load (`ld = true`) or store (`ld = false`) for `op`'s memory operand
     /// into/from `(v_lo, v_hi)`, participating in `plan_groups` and emitting a single
     /// `ldp q`/`stp q` when possible.
+    /// Emit an exact x86-TSO 128- or 256-bit vector store via naturally-aligned 64-bit `stlur`
+    /// lanes (`FEAT_LRCPC2`) with a cold `dmb ishst; stur q` fallback for non-8-byte-aligned
+    /// addresses. Avoids the Apple Silicon LSU barrier stall on streaming `dmb` + 16-byte stores
+    /// (`str q` / `stp q`) without generating alignment traps or clobbering NZCV.
+    #[inline]
+    fn try_emit_vec_store_tso(&mut self, base: u32, off: i64, v_lo: u32, v_hi: Option<u32>) -> bool {
+        let max_off = if v_hi.is_some() { 231 } else { 247 };
+        if !host().has(HostFeatures::LRCPC2) || (off & 7) != 0 || !(-256..=max_off).contains(&off) {
+            return false;
+        }
+        debug_assert!(base < 31 && base != T0 && base != T1 && base != XS);
+        let off = off as i32;
+        self.a.logic_ri(false, 0, XS, base, enc_logic_imm(7, false).unwrap());
+        let fix = self.a.cbnz(false, XS);
+        self.a.fmov_fg(true, T0, v_lo);
+        self.a.v_umov_d(T1, v_lo, 1);
+        self.a.ldapur_stlur(false, 64, T0, base, off);
+        self.a.ldapur_stlur(false, 64, T1, base, off + 8);
+        if let Some(vh) = v_hi {
+            self.a.fmov_fg(true, T0, vh);
+            self.a.v_umov_d(T1, vh, 1);
+            self.a.ldapur_stlur(false, 64, T0, base, off + 16);
+            self.a.ldapur_stlur(false, 64, T1, base, off + 24);
+        }
+        self.vec_st_colds.push((fix, self.a.pos, base, off, v_lo, v_hi));
+        true
+    }
+
     pub(super) fn vec256_mem_op(&mut self, k: usize, op: &FastOp, ld: bool, v_lo: u32, v_hi: u32) {
         if ld {
             debug_assert_ne!(v_lo, v_hi, "ldp q requires distinct destination registers");
@@ -755,6 +786,9 @@ impl Tr<'_> {
                         self.grp_ok |= 1u64 << id;
                     }
                 }
+                if !ld && tso && self.try_emit_vec_store_tso(b, d, v_lo, Some(v_hi)) {
+                    return;
+                }
                 if !ld && tso {
                     self.a.dmb_ishst();
                 }
@@ -799,6 +833,9 @@ impl Tr<'_> {
                     None
                 };
                 if let Some(lo) = lo {
+                    if !ld && tso && self.try_emit_vec_store_tso(XA, lo, v_lo, Some(v_hi)) {
+                        return;
+                    }
                     if !ld && tso {
                         self.a.dmb_ishst();
                     }
@@ -814,10 +851,65 @@ impl Tr<'_> {
                 }
             }
         }
+        // Indexed `[base + idx*scale + disp]` with 16B-aligned displacement under
+        // `hw_range_enabled()`: share the `XA` window cache (canonicalizing `scale == 0`).
+        if hw_range_enabled() && op.base < RNONE && op.index < RNONE {
+            let scale = op.x >> 6;
+            let d = op.disp;
+            let (ck_b, ck_i) = if scale == 0 && op.index < op.base {
+                (op.index, op.base)
+            } else {
+                (op.base, op.index)
+            };
+            let cached_lo = match self.xa_key {
+                Some((kb, ki, ks, prev_hi)) if kb == ck_b && ki == ck_i && ks == scale => d
+                    .checked_sub(prev_hi)
+                    .filter(|lo| lo % 16 == 0 && (-1024..=1008).contains(lo)),
+                _ => None,
+            };
+            let lo = if let Some(lo) = cached_lo {
+                Some(lo)
+            } else if d % 16 == 0 {
+                d.checked_add(256).and_then(|sum| {
+                    let hi = sum & !0x1FF;
+                    let lo = d.wrapping_sub(hi);
+                    (lo % 16 == 0 && (-1024..=1008).contains(&lo)).then(|| {
+                        self.a.addsub_rr(true, false, false, XA, g(op.base), g(op.index), scale as u32);
+                        if hi != 0 {
+                            self.a.add_imm(true, XA, XA, hi);
+                        }
+                        self.xa_key = Some((ck_b, ck_i, scale, hi));
+                        lo
+                    })
+                })
+            } else {
+                None
+            };
+            if let Some(lo) = lo {
+                if !ld && tso && self.try_emit_vec_store_tso(XA, lo, v_lo, Some(v_hi)) {
+                    return;
+                }
+                if !ld && tso {
+                    self.a.dmb_ishst();
+                }
+                if ld {
+                    self.a.ldp_q(v_lo, v_hi, XA, lo as i32);
+                } else {
+                    self.a.stp_q(v_lo, v_hi, XA, lo as i32);
+                }
+                if ld && tso {
+                    self.a.dmb_ishld();
+                }
+                return;
+            }
+        }
         let a = self.addr_into(op, XA);
         if chk == Chk::Full && !hw_range_enabled() {
             let se = self.side_exit_here(k);
             self.range_check_op(k, a, se);
+        }
+        if !ld && tso && self.try_emit_vec_store_tso(a, 0, v_lo, Some(v_hi)) {
+            return;
         }
         if !ld && tso {
             self.a.dmb_ishst();
@@ -1005,17 +1097,31 @@ impl Tr<'_> {
             return;
         }
         let tso = self.vec_tso(k, chk, ld);
-        // A64 Q-register offsets support an unscaled byte index. Preserve
-        // both barriers and fall back for software-checked, GS, addr32,
-        // scaled or displaced operands. The folded address never touches XA.
+        // A64 Q-register offsets support an unscaled byte index. Reuse an already-cached
+        // `XA = base + index + 0` when present; otherwise emit `ldr/str q, [base, index]`
+        // without disturbing `XA`.
         if self.opt & OPT_SHUFFLE != 0
             && op.base < RNONE && op.index < RNONE && op.x >> 6 == 0 && op.disp == 0
             && (chk != Chk::Full || hw_range_enabled())
         {
+            let (ck_b, ck_i) = if op.index < op.base { (op.index, op.base) } else { (op.base, op.index) };
+            let reuse_xa = self.xa_key == Some((ck_b, ck_i, 0, 0));
+            if !ld && tso && host().has(HostFeatures::LRCPC2) {
+                if !reuse_xa {
+                    self.a.addsub_rr(true, false, false, XA, g(op.base), g(op.index), 0);
+                    self.xa_key = Some((ck_b, ck_i, 0, 0));
+                }
+                self.try_emit_vec_store_tso(XA, 0, v, None);
+                return;
+            }
             if !ld && tso {
                 self.a.dmb_ishst();
             }
-            self.a.ldst_q_reg(ld, v, g(op.base), g(op.index));
+            if reuse_xa {
+                self.a.ldst_ui(ld, 128, v, XA, 0);
+            } else {
+                self.a.ldst_q_reg(ld, v, g(op.base), g(op.index));
+            }
             if ld && tso {
                 self.a.dmb_ishld();
             }
@@ -1059,6 +1165,9 @@ impl Tr<'_> {
                         self.grp_ok |= 1u64 << id;
                     }
                 }
+                if !ld && tso && self.try_emit_vec_store_tso(b, d, v, None) {
+                    return;
+                }
                 if !ld && tso {
                     self.a.dmb_ishst();
                 }
@@ -1100,6 +1209,9 @@ impl Tr<'_> {
                     None
                 };
                 if let Some(lo) = lo {
+                    if !ld && tso && self.try_emit_vec_store_tso(XA, lo, v, None) {
+                        return;
+                    }
                     if !ld && tso {
                         self.a.dmb_ishst();
                     }
@@ -1115,10 +1227,68 @@ impl Tr<'_> {
                 }
             }
         }
+        // Indexed `[base + idx*scale + disp]` under `hw_range_enabled()`: reuse `XA` across
+        // nearby 128-bit vector loads/stores (e.g. unrolled `vmovups [rcx+rax+disp]` loops),
+        // canonicalizing `(base, idx)` when `scale == 0`.
+        if hw_range_enabled() && op.base < RNONE && op.index < RNONE {
+            let scale = op.x >> 6;
+            let d = op.disp;
+            let (ck_b, ck_i) = if scale == 0 && op.index < op.base {
+                (op.index, op.base)
+            } else {
+                (op.base, op.index)
+            };
+            let cached_lo = match self.xa_key {
+                Some((kb, ki, ks, prev_hi)) if kb == ck_b && ki == ck_i && ks == scale => {
+                    d.checked_sub(prev_hi).filter(|lo| (-256..=255).contains(lo))
+                }
+                _ => None,
+            };
+            let lo = if let Some(lo) = cached_lo {
+                Some(lo)
+            } else if let Some(sum) = d.checked_add(256) {
+                let hi = sum & !0x1FF;
+                let lo = d.wrapping_sub(hi);
+                if (-256..=255).contains(&lo) {
+                    self.a.addsub_rr(true, false, false, XA, g(op.base), g(op.index), scale as u32);
+                    if hi != 0 {
+                        self.a.add_imm(true, XA, XA, hi);
+                    }
+                    self.xa_key = Some((ck_b, ck_i, scale, hi));
+                    Some(lo)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(lo) = lo {
+                if !ld && tso && self.try_emit_vec_store_tso(XA, lo, v, None) {
+                    return;
+                }
+                if !ld && tso {
+                    self.a.dmb_ishst();
+                }
+                if lo >= 0 && (lo as u64) % 16 == 0 {
+                    self.a.ldst_ui(ld, 128, v, XA, lo as u32);
+                } else if ld {
+                    self.a.ldur_q(v, XA, lo as i32);
+                } else {
+                    self.a.stur_q(v, XA, lo as i32);
+                }
+                if ld && tso {
+                    self.a.dmb_ishld();
+                }
+                return;
+            }
+        }
         let a = self.addr_into(op, XA);
         if chk == Chk::Full && !hw_range_enabled() {
             let se = self.side_exit_here(k);
             self.range_check_op(k, a, se);
+        }
+        if !ld && tso && self.try_emit_vec_store_tso(a, 0, v, None) {
+            return;
         }
         if !ld && tso {
             self.a.dmb_ishst();
@@ -1293,7 +1463,154 @@ impl Tr<'_> {
         true
     }
 
-    /// Shuffle directly into the cached destination. The memory path must
+    /// Keep destination and register operand pinned through memory-operand integer SIMD
+    /// (`vpcmpeq*`, `vpadd*`, `vpsub*`, `vpmul*`, `vpmin*`, `vpmax*`, etc.), loading the
+    /// full 128- or 256-bit source into `v1` (and `v7`) without routing through `v0`/`v6`.
+    fn x_vint_rm(&mut self, k: usize, op: &FastOp, sub: u8) -> bool {
+        use fast::*;
+        let v256 = op.w & 3 == VM_V256;
+        if op.w >> 4 != if v256 { 5 } else { 4 } || !Self::vint_regs_supported(sub) {
+            return false;
+        }
+        let d = op.r0 & 15;
+        let a = (op.imm >> 8) as u8 & 15;
+        let unary = matches!(sub, VI_PABSB | VI_PABSW | VI_PABSD);
+        if v256 {
+            self.vec256_mem_op(k, op, true, 1, 7);
+            let va_lo = if unary { 0 } else { self.xget(a) };
+            let va_hi = if unary { 0 } else { self.yget(a, 0) };
+            let high = self.yh_reg(d);
+            let vd_hi = high.unwrap_or(0);
+            let ok_lo = self.emit_vint_regs(sub, xh(d), va_lo, 1);
+            let ok_hi = self.emit_vint_regs(sub, vd_hi, va_hi, 7);
+            debug_assert!(ok_lo && ok_hi);
+            self.xdef(d);
+            if high.is_some() {
+                self.mark_ymm_hi_written(d);
+            } else {
+                self.write_ymm_hi(d, vd_hi);
+            }
+        } else {
+            self.vec128_mem_op(k, op, true, 1);
+            let va = if unary { 0 } else { self.xget(a) };
+            let ok = self.emit_vint_regs(sub, xh(d), va, 1);
+            debug_assert!(ok);
+            self.xdef(d);
+            if op.w & 3 == VM_V128 {
+                self.clear_ymm_hi(d);
+            }
+        }
+        true
+    }
+
+    /// Immediate vector shifts (`psrl*`/`psra*`/`psll*`/`psrldq`/`pslldq`) directly between
+    /// pinned XMM/YMM registers, avoiding `vop`'s `v0`/`v1`/`v6`/`v7` scratch shuffles.
+    fn x_vshift_imm(&mut self, op: &FastOp, sub: u8) -> bool {
+        use fast::*;
+        if !matches!(
+            sub,
+            VS_PSRLW_I
+                | VS_PSRLD_I
+                | VS_PSRLQ_I
+                | VS_PSRAW_I
+                | VS_PSRAD_I
+                | VS_PSLLW_I
+                | VS_PSLLD_I
+                | VS_PSLLQ_I
+                | VS_PSRLDQ_I
+                | VS_PSLLDQ_I
+        ) {
+            return false;
+        }
+        let d = op.r0 & 15;
+        let b = op.r1 & 15;
+        let ic = (op.imm as u8) as u32;
+        let emit_lane = |tr: &mut Self, vd: u32, vb: u32| match sub {
+            VS_PSRLW_I | VS_PSRLD_I | VS_PSRLQ_I => {
+                let ebits = match sub {
+                    VS_PSRLW_I => 16,
+                    VS_PSRLD_I => 32,
+                    _ => 64,
+                };
+                if ic == 0 {
+                    if vd != vb {
+                        tr.a.v_mov(vd, vb);
+                    }
+                } else if ic >= ebits {
+                    tr.a.v_zero(vd);
+                } else {
+                    tr.a.v_shr_i(true, ebits, vd, vb, ic);
+                }
+            }
+            VS_PSRAW_I | VS_PSRAD_I => {
+                let ebits = if sub == VS_PSRAW_I { 16 } else { 32 };
+                if ic == 0 {
+                    if vd != vb {
+                        tr.a.v_mov(vd, vb);
+                    }
+                } else {
+                    tr.a.v_shr_i(false, ebits, vd, vb, ic.min(ebits - 1));
+                }
+            }
+            VS_PSLLW_I | VS_PSLLD_I | VS_PSLLQ_I => {
+                let ebits = match sub {
+                    VS_PSLLW_I => 16,
+                    VS_PSLLD_I => 32,
+                    _ => 64,
+                };
+                if ic == 0 {
+                    if vd != vb {
+                        tr.a.v_mov(vd, vb);
+                    }
+                } else if ic >= ebits {
+                    tr.a.v_zero(vd);
+                } else {
+                    tr.a.v_shl_i(ebits, vd, vb, ic);
+                }
+            }
+            VS_PSRLDQ_I => {
+                if ic == 0 {
+                    if vd != vb {
+                        tr.a.v_mov(vd, vb);
+                    }
+                } else if ic >= 16 {
+                    tr.a.v_zero(vd);
+                } else {
+                    tr.a.v_zero(2);
+                    tr.a.v_ext(vd, vb, 2, ic);
+                }
+            }
+            _ => {
+                if ic == 0 {
+                    if vd != vb {
+                        tr.a.v_mov(vd, vb);
+                    }
+                } else if ic >= 16 {
+                    tr.a.v_zero(vd);
+                } else {
+                    tr.a.v_zero(2);
+                    tr.a.v_ext(vd, 2, vb, 16 - ic);
+                }
+            }
+        };
+        let vb = self.xget(b);
+        emit_lane(self, xh(d), vb);
+        self.xdef(d);
+        if op.w & 3 == VM_V256 {
+            let high = self.yh_reg(d);
+            let bh = self.yget(b, 0);
+            let vd_hi = high.unwrap_or(0);
+            emit_lane(self, vd_hi, bh);
+            if high.is_some() {
+                self.mark_ymm_hi_written(d);
+            } else {
+                self.write_ymm_hi(d, vd_hi);
+            }
+        } else if op.w & 3 == VM_V128 {
+            self.clear_ymm_hi(d);
+        }
+        true
+    }
     /// read the entire source before any write, even for a constant lane.
     pub(super) fn x_shuffle(&mut self, k: usize, op: &FastOp, sub: u8) -> bool {
         use fast::*;

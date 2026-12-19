@@ -3138,30 +3138,36 @@ pub(super) fn resolve_host_pc(pc: usize) -> Option<(String, usize, u64)> {
 
 /// Detailed host-PC resolver for `PORT_PC_SAMPLE_DETAIL=1`: returns `(module, base, ip, sub_off)`.
 fn resolve_host_pc_detail(pc: usize) -> Option<(String, usize, u64, u32)> {
-    let g = DIR.try_read().ok()?;
-    let d = g.as_ref()?;
-    for m in &d.modules {
-        if m.gone || pc < m.region || pc >= m.region + m.region_len {
-            continue;
-        }
-        let Some(off) = m.img_off_of_pc(pc) else {
-            for slab in &m.far_slabs {
-                if pc >= slab.lo && pc < slab.lo + slab.len {
-                    return Some((m.name.clone(), m.base, 0, 0x4000_0000 | (pc - slab.lo) as u32));
+    if let Ok(g) = DIR.try_read() {
+        if let Some(d) = g.as_ref() {
+            for m in &d.modules {
+                if m.gone || pc < m.region || pc >= m.region + m.region_len {
+                    continue;
                 }
-            }
-            return Some((m.name.clone(), m.base, 0, 0x2000_0000 | ((pc - m.region) & 0x1FFF_FFFF) as u32));
-        };
-        for &bo in m.img.stub_banks() {
-            let bo64 = bo as u64;
-            if off >= bo64 && off < bo64 + AOT_STUBS_BYTES as u64 {
-                return Some((m.name.clone(), m.base, 0, (off - bo64) as u32));
+                let Some(off) = m.img_off_of_pc(pc) else {
+                    for slab in &m.far_slabs {
+                        if pc >= slab.lo && pc < slab.lo + slab.len {
+                            return Some((m.name.clone(), m.base, 0, 0x4000_0000 | (pc - slab.lo) as u32));
+                        }
+                    }
+                    return Some((m.name.clone(), m.base, 0, 0x2000_0000 | ((pc - m.region) & 0x1FFF_FFFF) as u32));
+                };
+                for &bo in m.img.stub_banks() {
+                    let bo64 = bo as u64;
+                    if off >= bo64 && off < bo64 + AOT_STUBS_BYTES as u64 {
+                        return Some((m.name.clone(), m.base, 0, (off - bo64) as u32));
+                    }
+                }
+                if let Some((ip, sub_off)) = m.img.block_at_offset(off) {
+                    return Some((m.name.clone(), m.base, ip, sub_off));
+                }
+                return Some((m.name.clone(), m.base, 0, 0x2000_0000 | (off as u32 & 0x1FFF_FFFF)));
             }
         }
-        if let Some((ip, sub_off)) = m.img.block_at_offset(off) {
-            return Some((m.name.clone(), m.base, ip, sub_off));
-        }
-        return Some((m.name.clone(), m.base, 0, 0x2000_0000 | (off as u32 & 0x1FFF_FFFF)));
+    }
+    #[cfg(target_arch = "aarch64")]
+    if let Some(hit) = crate::emu::exec_mem::resolve_static_host_pc(pc) {
+        return Some(hit);
     }
     None
 }
