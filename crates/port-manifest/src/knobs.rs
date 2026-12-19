@@ -4866,6 +4866,15 @@ pub const KNOBS: &[KnobSpec] = &[
         crates: &["win32-rt"],
     },
     KnobSpec {
+        name: "PORT_TEMPORAL_BACKEND",
+        aliases: &[],
+        kind: KnobType::Enum(&["", "auto", "compute", "taau", "gpu", "metalfx", "mfx", "ane"]),
+        default: "auto",
+        description: "Temporal upscaling backend (auto uses GPU-compute port_taau on macOS Apple9 under compat shader profiles to avoid the synchronous ANE preCommit stall and MetalFX Temporal elsewhere; compute forces port_taau; metalfx forces MetalFX Temporal).",
+        affects_aot_key: false,
+        crates: &["d3d12-metal"],
+    },
+    KnobSpec {
         name: "PORT_TEST_GAMEPAD",
         aliases: &["AW2_TEST_GAMEPAD"],
         kind: KnobType::Bool,

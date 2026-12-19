@@ -46,7 +46,7 @@ fn sub_knob(name: &str) -> bool {
 /// True when `PORT_SHADER_PROFILE` (or compile-time profile feature) selects a
 /// `compat` profile (`compat`, `auto`, or `debug-faults`).
 #[inline]
-fn auto_compat_enabled() -> bool {
+pub(crate) fn auto_compat_enabled() -> bool {
     dxil_metal::native_dxil::Profile::from_env().is_ok_and(|p| p.is_compat())
 }
 

@@ -29,6 +29,8 @@ const MAX_SCRATCH_CACHE: usize = 16;
 pub enum UpscaleBackend {
     /// Native Metal 4 `MTL4FXTemporalScaler`.
     TemporalMetalFx,
+    /// Native Metal 4 GPU-compute temporal anti-aliasing & upscaling (`port_taau_*`).
+    TemporalCompute,
     /// Native Metal 4 `MTL4FXSpatialScaler`.
     SpatialMetalFx,
     /// Built-in compute bilinear upscale kernel (`port_upscale_2d_f`).
@@ -822,6 +824,7 @@ pub fn has_cached_temporal_scaler(key: TemporalScalerKey) -> bool {
 /// Remove all cached `MTL4FXTemporalScaler` instances belonging to `context_id`
 /// (e.g. when a Streamline viewport or upscaler context is freed).
 pub fn evict_temporal_scaler_context(context_id: u64) {
+    super::taau::evict_context(context_id);
     let Some(rt) = runtime() else {
         return;
     };

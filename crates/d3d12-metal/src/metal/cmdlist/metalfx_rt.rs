@@ -347,7 +347,23 @@ impl CommandList {
             }
             self.need_full(FullWhy::ClearUav);
         }
-        if self.try_upscale_temporal_metalfx(
+        let temporal_backend = if metalfx_temporal_allowed()
+            && crate::metal::taau::preferred_for(params)
+            && self.try_upscale_temporal_compute(
+                params,
+                &sv,
+                &dv,
+                x0,
+                y0,
+                w,
+                h,
+                d_fmt,
+                &touch,
+                tight_stages,
+            )?
+        {
+            Some(UpscaleBackend::TemporalCompute)
+        } else if self.try_upscale_temporal_metalfx(
             params,
             &sv,
             &dv,
@@ -360,13 +376,22 @@ impl CommandList {
             &touch,
             tight_stages,
         )? {
+            Some(UpscaleBackend::TemporalMetalFx)
+        } else {
+            None
+        };
+        if let Some(backend) = temporal_backend {
             if crate::metal::gpunan::is_capturing() && self.open {
                 self.flush_pending_mfx_wait_fence();
                 self.end_encoder();
                 let _ = crate::metal::gpunan::encode_scan_resource(
                     &self.cb,
                     params.output,
-                    "upscale_out_tmfx",
+                    if backend == UpscaleBackend::TemporalCompute {
+                        "upscale_out_taau"
+                    } else {
+                        "upscale_out_tmfx"
+                    },
                     "upscale",
                     0,
                     0,
@@ -375,7 +400,7 @@ impl CommandList {
                 );
                 self.need_full(FullWhy::ClearUav);
             }
-            return Ok(UpscaleBackend::TemporalMetalFx);
+            return Ok(backend);
         }
 
         if metalfx_temporal_allowed() {
@@ -671,6 +696,365 @@ impl CommandList {
         e.setArgumentTable(Some(&self.table));
         self.compute_pso_bound = false;
         Ok(())
+    }
+
+    /// Direct GPU-compute TAAU test entry point bypassing `PORT_TEMPORAL_BACKEND`
+    /// so unit tests can exercise `port_taau_*` without perturbing `Profile::Strict`
+    /// `MTL4FXTemporalScaler` tests in the same process.
+    #[cfg(test)]
+    pub(crate) fn upscale_temporal_compute_for_test(
+        &mut self,
+        params: &crate::metal::metalfx::TemporalUpscaleParams<'_>,
+    ) -> Result<bool, String> {
+        let s_fmt = crate::format::view_format(params.color.desc.Format, params.color.mtl_format);
+        let d_fmt = crate::format::view_format(params.output.desc.Format, params.output.mtl_format);
+        let sv = params
+            .color
+            .texture_view(s_fmt, MTLTextureType::Type2D, (0, 1), (0, 1))
+            .ok_or("taau test: color view")?;
+        let dv = params
+            .output
+            .texture_view(d_fmt, MTLTextureType::Type2D, (0, 1), (0, 1))
+            .ok_or("taau test: output view")?;
+        let mut touch = vec![
+            params.output as *const Resource as usize,
+            params.color as *const Resource as usize,
+            params.depth as *const Resource as usize,
+            params.motion as *const Resource as usize,
+        ];
+        if let Some(exp) = params.exposure {
+            touch.push(exp as *const Resource as usize);
+        }
+        if let Some(rm) = params.reactive_mask {
+            touch.push(rm as *const Resource as usize);
+        }
+        self.flush_icb_prepass_if_pending();
+        self.flush_depth_handoff()?;
+        self.disc_unmark(touch[0]);
+        self.flush_clears_for(&touch)?;
+        self.try_upscale_temporal_compute(
+            params,
+            &sv,
+            &dv,
+            params.render_size[0],
+            params.render_size[1],
+            params.upscale_size[0],
+            params.upscale_size[1],
+            d_fmt,
+            &touch,
+            barrier_tight_stages(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_upscale_temporal_compute(
+        &mut self,
+        params: &crate::metal::metalfx::TemporalUpscaleParams<'_>,
+        sv: &MtlTexture,
+        dv: &MtlTexture,
+        x0: u32,
+        y0: u32,
+        w: u32,
+        h: u32,
+        d_fmt: MTLPixelFormat,
+        touch: &[usize],
+        tight_stages: bool,
+    ) -> Result<bool, String> {
+        use crate::metal::{clear, metalfx, taau};
+
+        if !self.open
+            || x0 == 0
+            || y0 == 0
+            || x0 > w
+            || y0 > h
+            || sv.textureType() != MTLTextureType::Type2D
+            || dv.textureType() != MTLTextureType::Type2D
+            || !sv.usage().contains(MTLTextureUsage::ShaderRead)
+            || !taau::is_writable_color_format(d_fmt)
+        {
+            return Ok(false);
+        }
+        let scale_x = w as f32 / x0 as f32;
+        let scale_y = h as f32 / y0 as f32;
+        if scale_x > 3.0 + 1e-4 || scale_y > 3.0 + 1e-4 {
+            return Ok(false);
+        }
+        if params.depth.texture().is_none() || params.motion.texture().is_none() {
+            return Ok(false);
+        }
+        let s_fmt = sv.pixelFormat();
+        let depth_fmt = crate::format::view_format(params.depth.desc.Format, params.depth.mtl_format);
+        let motion_fmt =
+            crate::format::view_format(params.motion.desc.Format, params.motion.mtl_format);
+        if metalfx::color_processing_mode(s_fmt).is_none()
+            || !metalfx::temporal_depth_format_supported(depth_fmt)
+            || !metalfx::temporal_motion_format_supported(motion_fmt)
+        {
+            return Ok(false);
+        }
+        let Some(depth_v) = params
+            .depth
+            .texture_view(depth_fmt, MTLTextureType::Type2D, (0, 1), (0, 1))
+        else {
+            return Ok(false);
+        };
+        let Some(motion_v) = params
+            .motion
+            .texture_view(motion_fmt, MTLTextureType::Type2D, (0, 1), (0, 1))
+        else {
+            return Ok(false);
+        };
+        if !depth_v.usage().contains(MTLTextureUsage::ShaderRead)
+            || !motion_v.usage().contains(MTLTextureUsage::ShaderRead)
+        {
+            return Ok(false);
+        }
+        let (mv_w, mv_h) = if params.output_resolution_motion_vectors { (w, h) } else { (x0, y0) };
+        if params.color_origin[0].saturating_add(x0) > sv.width() as u32
+            || params.color_origin[1].saturating_add(y0) > sv.height() as u32
+            || params.depth_origin[0].saturating_add(x0) > depth_v.width() as u32
+            || params.depth_origin[1].saturating_add(y0) > depth_v.height() as u32
+            || params.motion_origin[0].saturating_add(mv_w) > motion_v.width() as u32
+            || params.motion_origin[1].saturating_add(mv_h) > motion_v.height() as u32
+            || params.output_origin[0].saturating_add(w) > dv.width() as u32
+            || params.output_origin[1].saturating_add(h) > dv.height() as u32
+        {
+            return Ok(false);
+        }
+        let reactive_v = params.reactive_mask.and_then(|rm| {
+            let rf = crate::format::view_format(rm.desc.Format, rm.mtl_format);
+            if !metalfx::temporal_reactive_format_supported(rf) {
+                return None;
+            }
+            let v = rm.texture_view(rf, MTLTextureType::Type2D, (0, 1), (0, 1))?;
+            if v.usage().contains(MTLTextureUsage::ShaderRead)
+                && params.reactive_origin[0].saturating_add(x0) <= v.width() as u32
+                && params.reactive_origin[1].saturating_add(y0) <= v.height() as u32
+            {
+                Some(v)
+            } else {
+                None
+            }
+        });
+        let exp_v = if !params.auto_exposure {
+            params.exposure.and_then(|exp| {
+                let ef = crate::format::view_format(exp.desc.Format, exp.mtl_format);
+                if matches!(
+                    ef,
+                    MTLPixelFormat::R16Float
+                        | MTLPixelFormat::R32Float
+                        | MTLPixelFormat::RG16Float
+                        | MTLPixelFormat::RG32Float
+                        | MTLPixelFormat::RGBA16Float
+                        | MTLPixelFormat::RGBA32Float
+                        | MTLPixelFormat::RG11B10Float
+                ) {
+                    let v = exp.texture_view(ef, MTLTextureType::Type2D, (0, 1), (0, 1))?;
+                    v.usage().contains(MTLTextureUsage::ShaderRead).then_some(v)
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+
+        let ks = match taau::kernels() {
+            Ok(Some(k)) => k,
+            Ok(None) => return Ok(false),
+            Err(e) => {
+                log::warn!(target: "d3d", "taau: kernel load failed ({e}); falling back to MetalFX");
+                return Ok(false);
+            }
+        };
+        let Some(dummies) = taau::dummy_textures() else {
+            return Ok(false);
+        };
+        let direct_write = dv.usage().contains(MTLTextureUsage::ShaderWrite);
+        let scratch = if direct_write {
+            None
+        } else {
+            let Some(st) = metalfx::scratch_output_texture_with_usage(
+                w,
+                h,
+                d_fmt,
+                MTLTextureUsage::ShaderWrite,
+            ) else {
+                return Ok(false);
+            };
+            Some(st)
+        };
+        let out_origin = if direct_write { params.output_origin } else { [0, 0] };
+        let Some(step) = taau::step_context(
+            params.context_id,
+            [x0, y0],
+            [w, h],
+            params.color_origin,
+            params.depth_origin,
+            params.motion_origin,
+            params.reactive_origin,
+            out_origin,
+            [mv_w.saturating_sub(1), mv_h.saturating_sub(1)],
+            params.jitter_offset,
+            params.motion_vector_scale,
+            params.pre_exposure,
+            params.reset,
+            params.depth_reversed,
+            reactive_v.is_some(),
+            exp_v.is_some(),
+            params.output_resolution_motion_vectors,
+            params.jittered_motion_vectors,
+        ) else {
+            return Ok(false);
+        };
+        taau::note_active_once(x0, y0, w, h);
+
+        self.flush_clear_tex_cs_touch(touch);
+        if !self.icb.icb_segs.is_empty() {
+            self.flush_draw_batch(false);
+        }
+        let ring = self.ring.clone().ok_or("command list is not open")?;
+        let pa = ring.lock().unwrap().upload(clear::bytes_of(&step.params), 256)?;
+        self.ensure_util_table()?;
+
+        // Include private history buffer identities in intra-encoder / tight barrier
+        // tracking so back-to-back dispatches in the same command list stay ordered.
+        let mut all_touch = [0usize; 8];
+        let base_n = touch.len().min(6);
+        all_touch[..base_n].copy_from_slice(&touch[..base_n]);
+        let h_prev_key = Retained::as_ptr(&step.hist_prev) as usize;
+        let h_next_key = Retained::as_ptr(&step.hist_next) as usize;
+        all_touch[base_n] = h_next_key;
+        all_touch[base_n + 1] = h_prev_key;
+        let touch_ext = &all_touch[..base_n + 2];
+
+        let masked = tight_stages && !legacy_barriers() && barrier_masks();
+        let ib_tight = self.ib_tight_active();
+        if masked {
+            self.add_pend(UTIL_STAGES, MTLStages::Dispatch);
+            if ib_tight {
+                for &r in touch_ext {
+                    self.ib_note_touch_before_tight(r, MTLStages::Dispatch);
+                }
+            } else {
+                for &r in touch_ext {
+                    self.ib_note(r);
+                }
+            }
+            stats::inc(&stats::c::qb_upscale_masked);
+        } else {
+            self.need_full(FullWhy::ClearUav);
+        }
+        let e = if ib_tight && masked {
+            let mut uavs = [0usize; 2];
+            uavs[0] = touch[0];
+            uavs[1] = h_next_key;
+            let mut reads = [0usize; 6];
+            let rn = base_n.saturating_sub(1);
+            reads[..rn].copy_from_slice(&touch[1..1 + rn]);
+            reads[rn] = h_prev_key;
+            self.compute_op_tight(
+                MTLStages::Dispatch,
+                Some(&uavs),
+                Some(&reads[..rn + 1]),
+                Some(touch_ext),
+            )
+        } else {
+            self.compute_touch(if masked { Some(touch_ext) } else { None })
+        }
+        .ok_or("taau compute encoder")?;
+        self.pt_note_util(pt::synth::UPSCALE, 2);
+
+        let reactive_tex: &MtlTexture =
+            reactive_v.as_deref().unwrap_or(&dummies.reactive_zero.0);
+        let exp_tex: &MtlTexture = exp_v.as_deref().unwrap_or(&dummies.exposure_one.0);
+        let dst_tex: &MtlTexture = scratch.as_deref().unwrap_or(dv);
+        let resolve_pso = if taau::is_depth_pixel_format(depth_fmt) {
+            &ks.resolve_d
+        } else {
+            &ks.resolve_f
+        };
+        let grid = MTLSize {
+            width: (w as usize).div_ceil(taau::TG_SIZE[0] as usize),
+            height: (h as usize).div_ceil(taau::TG_SIZE[1] as usize),
+            depth: 1,
+        };
+        let tg = MTLSize {
+            width: taau::TG_SIZE[0] as usize,
+            height: taau::TG_SIZE[1] as usize,
+            depth: 1,
+        };
+        let t = self.util_table.as_ref().unwrap();
+        unsafe {
+            t.setAddress_atIndex(pa, 0);
+            t.setTexture_atIndex(sv.gpuResourceID(), 0);
+            t.setTexture_atIndex(depth_v.gpuResourceID(), 1);
+            t.setTexture_atIndex(motion_v.gpuResourceID(), 2);
+            t.setTexture_atIndex(step.hist_prev.gpuResourceID(), 3);
+            t.setTexture_atIndex(step.hist_next.gpuResourceID(), 4);
+            t.setTexture_atIndex(reactive_tex.gpuResourceID(), 5);
+            t.setTexture_atIndex(exp_tex.gpuResourceID(), 6);
+        }
+        e.setArgumentTable(Some(t));
+        e.setComputePipelineState(resolve_pso);
+        e.dispatchThreadgroups_threadsPerThreadgroup(grid, tg);
+        e.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(
+            MTLStages::Dispatch,
+            MTLStages::Dispatch,
+            MTL4VisibilityOptions::Device,
+        );
+        unsafe {
+            t.setTexture_atIndex(step.hist_next.gpuResourceID(), 0);
+            t.setTexture_atIndex(dst_tex.gpuResourceID(), 1);
+            t.setTexture_atIndex(exp_tex.gpuResourceID(), 2);
+        }
+        e.setArgumentTable(Some(t));
+        e.setComputePipelineState(&ks.rcas);
+        e.dispatchThreadgroups_threadsPerThreadgroup(grid, tg);
+        if scratch.is_some() {
+            e.barrierAfterEncoderStages_beforeEncoderStages_visibilityOptions(
+                MTLStages::Dispatch,
+                MTLStages::Blit,
+                MTL4VisibilityOptions::Device,
+            );
+        }
+        self.note_stage_ran(MTLStages::Dispatch);
+        e.setArgumentTable(Some(&self.table));
+        self.compute_pso_bound = false;
+        self.bar.has_gpu_work = true;
+        self.bar.uav_passthrough.clear();
+        self.bar.cs_disp_passthrough.clear();
+        if touch[0] != 0 && !self.bar.written.contains(&touch[0]) {
+            self.bar.written.push(touch[0]);
+        }
+        if masked {
+            self.add_pend(MTLStages::Dispatch, UTIL_STAGES);
+            if ib_tight {
+                for &r in touch_ext {
+                    self.ib_add_obl_tight(r, MTLStages::Dispatch, COMPUTE_STAGES);
+                }
+            } else {
+                for &r in touch_ext {
+                    self.ib_note(r);
+                }
+            }
+            stats::inc(&stats::c::qb_upscale_masked);
+        } else {
+            self.need_full(FullWhy::ClearUav);
+        }
+        if scratch.is_some() {
+            self.finish_metalfx_output_blit(
+                scratch,
+                dv,
+                params.output_origin,
+                w,
+                h,
+                touch,
+                tight_stages,
+                "taau scratch blit encoder",
+            )?;
+        }
+        Ok(true)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2259,7 +2643,7 @@ impl CommandList {
             let d = crate::metal::device().ok_or("no device")?;
             let desc = MTL4ArgumentTableDescriptor::new();
             desc.setMaxBufferBindCount(1);
-            desc.setMaxTextureBindCount(3);
+            desc.setMaxTextureBindCount(8);
             desc.setInitializeBindings(true);
             desc.setLabel(Some(&objc2_foundation::NSString::from_str(
                 "aw2 utility kernels",
