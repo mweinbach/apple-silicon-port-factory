@@ -1767,20 +1767,31 @@ fn terminal_texture_writes(
     tiles: bool,
     compat: bool,
 ) -> Result<()> {
-    if !plan
-        .access
-        .iter()
-        .any(|r| r.write && r.kind.texture_component().is_some())
-    {
+    let is_tex_or_tb = |k: super::ResourceKind| {
+        k.texture_component().is_some()
+            || (compat && matches!(k, super::ResourceKind::TypedBuffer { .. }))
+    };
+    if !plan.access.iter().any(|r| r.write && is_tex_or_tb(r.kind)) {
         return Ok(());
     }
     let pred = cfg::predecessors(&ir.blocks)?;
 
     // A scalarized instruction may share a source location. Only annotate
-    // locations that identify a single texture store in the verified body.
+    // locations that identify a single texture or typed-buffer store in the verified body.
     let mut stores = BTreeMap::new();
     for i in ir.blocks.iter().flat_map(|b| &b.code) {
-        if matches!(i.op, Op::Dx { opcode: 67, .. }) {
+        let is_store = match i.op {
+            Op::Dx { opcode: 67, .. } => true,
+            Op::Dx { opcode: 69, .. } if compat => i
+                .args
+                .first()
+                .and_then(|h| plan.handles.get(h))
+                .is_some_and(|&k| {
+                    matches!(plan.access[k].kind, super::ResourceKind::TypedBuffer { .. })
+                }),
+            _ => false,
+        };
+        if is_store {
             *stores.entry(i.loc).or_insert(0usize) += 1;
         }
     }
@@ -1825,7 +1836,8 @@ fn terminal_texture_writes(
                         if let Some(&k) = i.args.first().and_then(|h| plan.handles.get(h)) {
                             let r = &plan.access[k];
                             if r.class == crate::DescriptorRangeType::Uav
-                                && r.kind.texture_component().is_some()
+                                && (r.kind.texture_component().is_some()
+                                    || matches!(r.kind, crate::native_dxil::ResourceKind::TypedBuffer { .. }))
                             {
                                 if r.count == Some(1)
                                     && !r.guarded_index()
@@ -1887,23 +1899,34 @@ fn terminal_texture_writes(
         for (b, block) in ir.blocks.iter().enumerate() {
             let mut seen = std::mem::take(&mut live_out[b]);
             for i in block.code.iter().rev() {
-                if matches!(i.op, Op::Dx { opcode: 67, .. }) && stores[&i.loc] == 1 {
+                let is_tracked_store = match i.op {
+                    Op::Dx { opcode: 67, .. } => true,
+                    Op::Dx { opcode: 69, .. } => true,
+                    _ => false,
+                };
+                if is_tracked_store && stores.get(&i.loc).copied() == Some(1) {
                     let r = &plan.access[plan.handles[&i.args[0]]];
-                    if !seen.observes(r)
-                        && !r.atomic
-                        && !r.globally_coherent
-                        && !r.raster_ordered
-                        && r.kind.texture_component().is_some()
-                        && r.needs_texture_read_write(&plan.access)
-                        && plan.terminal_texture_writes.insert(i.loc)
-                    {
-                        changes.push(Optimization::inst(
-                            "terminal_texture_writes",
-                            i,
-                            "no subsequent aliasing UAV texture read or barrier on any path, omit the per-thread texture fence",
-                        ));
+                    let kind_ok = if matches!(i.op, Op::Dx { opcode: 67, .. }) {
+                        r.kind.texture_component().is_some()
+                    } else {
+                        matches!(r.kind, super::ResourceKind::TypedBuffer { .. })
+                    };
+                    if kind_ok {
+                        if !seen.observes(r)
+                            && !r.atomic
+                            && !r.globally_coherent
+                            && !r.raster_ordered
+                            && r.needs_texture_read_write_for(&plan.access, !plan.ordered.typed(r))
+                            && plan.terminal_texture_writes.insert(i.loc)
+                        {
+                            changes.push(Optimization::inst(
+                                "terminal_texture_writes",
+                                i,
+                                "no subsequent aliasing UAV texture/typed-buffer read or barrier on any path, omit the per-thread fence",
+                            ));
+                        }
+                        continue;
                     }
-                    continue;
                 }
                 seen.record_inst(i, plan);
             }

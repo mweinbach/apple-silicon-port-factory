@@ -308,9 +308,9 @@ pub(crate) fn gfx_native_spec_enabled() -> bool {
     })
 }
 
-/// True when `PORT_TG_COALESCE=1` enables compiler-proven threadgroup coalescing
-/// (default `false`; opt-in because coalescing regresses some real compute
-/// dispatches and currently requires per-shader validation).
+/// True when `PORT_TG_COALESCE` enables compiler-proven threadgroup coalescing
+/// for `compat` native compute shaders (default `true`; set `PORT_TG_COALESCE=0`
+/// to disable). `Profile::Strict` shaders always report `TgCoalesce::None`.
 #[inline]
 pub(crate) fn tg_coalesce_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -318,7 +318,7 @@ pub(crate) fn tg_coalesce_enabled() -> bool {
         std::env::var("PORT_TG_COALESCE")
             .ok()
             .filter(|v| !v.trim().is_empty())
-            .map_or(false, |v| crate::metal::parse_bool_knob(&v))
+            .map_or(true, |v| crate::metal::parse_bool_knob(&v))
     })
 }
 

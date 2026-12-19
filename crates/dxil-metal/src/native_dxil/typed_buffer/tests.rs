@@ -282,7 +282,92 @@ fn store_only_needs_no_typed_load_even_with_dimensions() {
     assert!(alias.needs_texture_read_write(&stage));
     alias.atomic = true;
     alias.write = true;
-    assert!(!writer.needs_texture_read_write(&[writer.clone(), alias]));
+    assert!(!writer.needs_texture_read_write(&[writer.clone(), alias.clone()]));
+
+    // Under compat, distinct singleton non-coherent UAV registers do not force
+    // a write-only typed buffer into access::read_write; strict, same-register,
+    // unbounded arrays, and globally coherent handles still require it.
+    alias.atomic = false;
+    alias.write = false;
+    alias.texel_load = true;
+    alias.register = writer.register + 1;
+    let distinct = [writer.clone(), alias.clone()];
+    assert!(writer.needs_texture_read_write_for(&distinct, false));
+    assert!(!writer.needs_texture_read_write_for(&distinct, true));
+    let mut same_reg = alias.clone();
+    same_reg.register = writer.register;
+    assert!(writer.needs_texture_read_write_for(&[writer.clone(), same_reg], true));
+    let mut arr = alias.clone();
+    arr.count = None;
+    assert!(writer.needs_texture_read_write_for(&[writer.clone(), arr], true));
+    let mut coh = alias;
+    coh.globally_coherent = true;
+    assert!(writer.needs_texture_read_write_for(&[writer.clone(), coh], true));
+}
+
+#[test]
+fn compat_typed_buffer_drops_terminal_fence_and_marks_slow_helpers_cold() {
+    let opts = CompileOptions::default();
+    // TRANSFERS write dst[i] and then read dst[i] back, so compat must keep the
+    // texture-buffer fence while still marking cold fallback helpers and inlining stride.
+    for &(bytes, _) in TRANSFERS {
+        let root = RootSignature::new_deferred(RootSignatureDesc::covering_dxil(bytes).unwrap());
+        let t = native_dxil::translate_with_profile(
+            &CompileRequest::new(bytes, Some(&root), &opts),
+            native_dxil::Profile::Compat,
+            false,
+        )
+        .unwrap();
+        assert!(t.msl.contains("noinline, cold"));
+        assert!(t.msl.contains("__attribute__((always_inline)) inline uint stride("));
+        assert!(
+            t.msl.lines().any(|l| l.contains("pf_tb::store(") && !l.trim_end().ends_with(", false);")),
+            "expected non-terminal read-after-write typed-buffer store to keep fence:\n{}",
+            t.msl
+        );
+    }
+    // STORE_ONLY fixtures emit access::write without a read_write fence.
+    for bytes in [
+        include_bytes!("../fixtures/typed_store_uint.dxil").as_slice(),
+        include_bytes!("../fixtures/typed_store_float.dxil").as_slice(),
+    ] {
+        let root = RootSignature::new_deferred(RootSignatureDesc::covering_dxil(bytes).unwrap());
+        let t = native_dxil::translate_with_profile(
+            &CompileRequest::new(bytes, Some(&root), &opts),
+            native_dxil::Profile::Compat,
+            false,
+        )
+        .unwrap();
+        assert!(t.msl.lines().any(|l| l.contains("pf_tb::Slot<") && l.contains("access::write")));
+        assert!(!t.msl.lines().any(|l| l.contains("pf_tb::Slot<") && l.contains("access::read_write")));
+    }
+    // When a read_write typed buffer's UAV load precedes its store (so the store
+    // is terminal), terminal_texture_writes omits the per-thread fence in compat.
+    let bytes = TRANSFERS[0].0;
+    let root = RootSignature::new_deferred(RootSignatureDesc::covering_dxil(bytes).unwrap());
+    let mut ir = import(bytes);
+    let block = &mut ir.blocks[2].code;
+    let store_pos = block
+        .iter()
+        .position(|i| matches!(i.op, Op::Dx { opcode: 69, .. }))
+        .unwrap();
+    let uav_handle = block[store_pos].args[0];
+    let load_pos = block
+        .iter()
+        .position(|i| matches!(i.op, Op::Dx { opcode: 68, .. }) && i.args[0] == uav_handle)
+        .unwrap();
+    let uav_load = block.remove(load_pos);
+    let store_loc = block[store_pos].loc;
+    block.insert(store_pos, uav_load);
+    let mut plan = native_dxil::verify::check(&ir, Some(&root)).unwrap();
+    plan.compat = true;
+    plan.function_constants = true;
+    let passes = native_dxil::optimize::Passes::compat(false);
+    native_dxil::optimize::run(&mut ir, Some(&root), &mut plan, passes).unwrap();
+    assert!(
+        plan.terminal_texture_writes.contains(&store_loc),
+        "expected terminal typed-buffer store at {store_loc} to be recorded"
+    );
 }
 
 #[test]

@@ -1156,6 +1156,7 @@ fn plan_emission(
             if passes.private_loop_bounds {
                 plan.memory.plan_private_tables(ir, optimizations);
             }
+            plan.memory.plan_scalar_locals(ir, optimizations);
             plan.memory.plan_tg_locals(ir, optimizations);
             plan.tg_coalesce = derive_tg_coalesce(ir, plan);
             match plan.tg_coalesce {
@@ -1174,6 +1175,15 @@ fn plan_emission(
                 indexed::draw::derive(stage, ir, plan);
             }
             heap_lod::derive(ir, plan);
+            if matches!(stage, ShaderStage::Mesh | ShaderStage::Amplification)
+                && passes.shared_vectors
+            {
+                plan.memory.plan_vectors(ir, optimizations);
+            }
+            if passes.private_loop_bounds {
+                plan.memory.plan_private_tables(ir, optimizations);
+            }
+            plan.memory.plan_scalar_locals(ir, optimizations);
         }
         if !passes.rtz_half_pack && !ir.disable_optimizations {
             plan.half_narrow = true;

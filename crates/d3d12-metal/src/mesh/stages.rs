@@ -232,6 +232,88 @@ mod tests {
             std::fs::remove_dir_all(&dir).unwrap();
         }
     }
+
+    #[test]
+    fn mesh_depth_only_elides_null_pixel_and_color_rtv_keeps_fragment() {
+        let policy = CompilerPolicy::from_env().unwrap();
+        let Some(dev) = metal::device() else {
+            return;
+        };
+        if policy == CompilerPolicy::Msc && !dxil_metal::converter_available() {
+            return;
+        }
+        let signed = |src: &[u8]| {
+            let mut bytes = src.to_vec();
+            dxil_metal::dxbc::sign_container(&mut bytes).unwrap();
+            bytes
+        };
+        let m = signed(include_bytes!("../../tests/fixtures/mesh_direct.ms.dxil"));
+        let p = signed(include_bytes!("../../tests/fixtures/mesh.ps.dxil"));
+        let rs = RootSignature::new_deferred(RootSignatureDesc::from_blob(&m).unwrap());
+        let dir = std::env::temp_dir().join(format!("mesh-null-ps-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = PipelineCache::open(
+            &dev.dev,
+            &PipelineCacheConfig {
+                dir: Some(dir.clone()),
+                max_archives: 8,
+                flush_on_drop: false,
+            },
+        )
+        .unwrap();
+        // Depth-only mesh PSO: no valid color attachments, so side-effect-free PS elides
+        // whenever the active compiler/profile allows elision (MSC or native Compat).
+        let depth_desc = MeshDesc {
+            amplification: None,
+            mesh: &m,
+            pixel: Some(&p),
+            blend: BlendDesc::default(),
+            sample_mask: u32::MAX,
+            raster: RasterState::default(),
+            depth_stencil: DepthStencilState::default(),
+            rtv_formats: vec![],
+            dsv_format: 40,
+            sample_count: 1,
+        };
+        let depth_pso =
+            MeshPipeline::new_in_cache(&cache, rs.clone(), &depth_desc, "mesh_depth", true, false)
+                .unwrap();
+        let compat_or_msc = !depth_pso.mesh.producer.is_native()
+            || dxil_metal::native_dxil::Profile::from_env().unwrap_or_default()
+                == dxil_metal::native_dxil::Profile::Compat;
+        assert_eq!(depth_pso.pixel.is_none(), compat_or_msc);
+        let expected =
+            MeshPipeline::expected_cache_keys(&rs, &depth_desc, false, true, false).unwrap();
+
+        // Non-Invalid color attachment with write_mask == None must keep fragmentFunction
+        // because MTL4MeshRenderPipelineDescriptor forbids a nil fragment with any RTV.
+        let rtv_desc = MeshDesc {
+            rtv_formats: vec![28],
+            dsv_format: 0,
+            ..depth_desc
+        };
+        let rtv_pso =
+            MeshPipeline::new_in_cache(&cache, rs, &rtv_desc, "mesh_rtv_nomask", true, false)
+                .unwrap();
+        assert!(rtv_pso.pixel.is_some());
+        cache.flush().unwrap();
+        drop(cache);
+        let warm = PipelineCache::open(
+            &dev.dev,
+            &PipelineCacheConfig {
+                dir: Some(dir.clone()),
+                max_archives: 8,
+                flush_on_drop: false,
+            },
+        )
+        .unwrap();
+        assert!(expected.iter().all(|k| matches!(
+            k,
+            pso_manifest::ExpectedCacheKey::Render(key) if warm.has_indexed_render_key(*key)
+        )));
+        drop(warm);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(all(test, target_os = "macos"))]

@@ -250,7 +250,7 @@ pub(super) fn preamble() -> &'static str {
             writeln!(s, "{fmt:?} = {}u,", fmt as u32).unwrap();
         }
         s.push_str("};\n");
-        s.push_str("inline uint stride(uint f) { switch (f) {\n");
+        s.push_str("__attribute__((always_inline)) inline uint stride(uint f) { switch (f) {\n");
         for (fmt, _) in formats() {
             writeln!(s, "case {fmt:?}: return {}u;", fmt.bpe()).unwrap();
         }
@@ -278,7 +278,7 @@ pub(super) fn emit(
     let ResourceKind::TypedBuffer { component } = r.kind else {
         return Err(invalid("expected typed buffer"));
     };
-    let access = if r.needs_texture_read_write(stage) {
+    let access = if r.needs_texture_read_write_for(stage, plan.compat && !plan.ordered.typed(r)) {
         "read_write"
     } else if r.write {
         "write"
@@ -300,7 +300,7 @@ pub(super) fn emit(
     } else {
         ""
     };
-    let native_only = if plan.compat
+    let native_expr = if plan.compat
         && plan.function_constants
         && !plan.ordered.typed(r)
         && r.count == Some(1)
@@ -309,19 +309,29 @@ pub(super) fn emit(
         && !r.guarded_heap()
     {
         if let Some(g) = r.inactive {
-            format!(
-                ", (({} & {}u) != 0u && !pf_exclude{}){compat_flag}",
+            Some(format!(
+                "(({} & {}u) != 0u && !pf_exclude{})",
                 super::PF_SPEC_FLAGS_FC_NAME,
                 super::PF_SPEC_NATIVE_TYPED_BUFFERS,
                 g.group
-            )
+            ))
         } else {
-            format!(
-                ", ({} & {}u) != 0u{compat_flag}",
+            Some(format!(
+                "({} & {}u) != 0u",
                 super::PF_SPEC_FLAGS_FC_NAME,
                 super::PF_SPEC_NATIVE_TYPED_BUFFERS
-            )
+            ))
         }
+    } else {
+        None
+    };
+    let omit_fence = op == 69 && plan.terminal_texture_writes.contains(&i.loc);
+    let native_only = if omit_fence {
+        let native_arg = native_expr.as_deref().unwrap_or("false");
+        let compat_arg = if compat_flag.is_empty() { "false" } else { "true" };
+        format!(", {native_arg}, {compat_arg}, false")
+    } else if let Some(native_arg) = native_expr {
+        format!(", {native_arg}{compat_flag}")
     } else if !compat_flag.is_empty() {
         ", false, true".to_owned()
     } else {

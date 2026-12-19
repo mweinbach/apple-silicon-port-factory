@@ -29,7 +29,7 @@ fn closed(ir: &Shader, plan: &Plan, code: &[Inst], uses: &[usize]) -> Option<usi
     let id = load.result?;
     let handle = load.args[0];
     let r = &plan.access[*plan.handles.get(&handle)?];
-    if !eligible(r) || !r.needs_texture_read_write(&plan.access) {
+    if !eligible(r) || !r.needs_texture_read_write_for(&plan.access, plan.compat) {
         return None;
     }
     let mut remaining = BTreeMap::from([(id, uses[id])]);

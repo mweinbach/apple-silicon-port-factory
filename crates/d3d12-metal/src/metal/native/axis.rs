@@ -73,6 +73,33 @@ pub(in crate::metal) struct Pipeline {
     root: u128,
 }
 impl Pipeline {
+    /// True when the compute pipeline has axis proofs, stores, tiles, or a direct
+    /// heap directory that lock it to its unspecialized PSO and threadgroup size.
+    /// Does not require a compiled Metal PSO (safe during archive coverage checks).
+    pub(in crate::metal) fn is_locked(
+        dxil: &[u8],
+        rs: &RootSignature,
+        shader: &CompiledShader,
+    ) -> Result<bool, String> {
+        if checked(dxil, rs, shader)?.is_some()
+            || super::handoff::checked(dxil, rs, shader)?.is_some()
+            || super::tiles::checked(dxil, rs, shader)?.is_some()
+        {
+            return Ok(true);
+        }
+        if let Some(rows) = heap_rows(shader) {
+            use dxil_metal::native_dxil::indexed;
+            if shader.producer != ShaderProducer::NativeDxil
+                || shader.stage != ShaderStage::Compute
+                || !indexed::matches_optimized_access(dxil, rs, rows).map_err(|e| e.to_string())?
+            {
+                return Err("direct heap directory disagrees with the compute recipe".into());
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     pub(in crate::metal) fn new(
         dxil: &[u8],
         rs: &RootSignature,

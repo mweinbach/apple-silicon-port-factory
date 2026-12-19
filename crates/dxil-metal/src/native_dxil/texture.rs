@@ -592,7 +592,7 @@ fn emit_slot(
     }
     let dim = shape(r.kind)?;
     let vector = texel_vector(r.kind)?;
-    let read_write = r.needs_texture_read_write(&plan.access);
+    let read_write = r.needs_texture_read_write_for(&plan.access, plan.compat && !plan.ordered.typed(r));
     let slot = if r.guarded_texture {
         // Only the checked site may select a typed slot. This also covers
         // size queries and repeated uses of the same handle in a loop.

@@ -380,12 +380,65 @@ impl ComputePipeline {
         self.respecialize_tbuf(spec)
     }
 
+    #[inline]
+    pub(crate) const fn native_spec_cache_salt(flags: u32) -> u128 {
+        0x5046_5350_4543_0000_u128 ^ ((flags as u128).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+    }
+
+    #[inline]
+    fn coalesce_needs_variant(
+        tg_coalesce: dxil_metal::native_dxil::TgCoalesce,
+        threadgroup: [u32; 3],
+        has_native_spec: bool,
+        pin_tg: bool,
+        has_tbuf_r: bool,
+        has_tbuf_w: bool,
+    ) -> bool {
+        if has_tbuf_r
+            || has_tbuf_w
+            || tg_coalesce == dxil_metal::native_dxil::TgCoalesce::None
+            || !crate::metal::native::spec::tg_coalesce_enabled()
+        {
+            return false;
+        }
+        let orig_total = threadgroup.iter().copied().try_fold(1u32, u32::checked_mul).unwrap_or(0);
+        let cap = tg_coalesce.max_threads(orig_total) as usize;
+        let pin_cap = cap >= orig_total as usize && cap < 1024;
+        has_native_spec || pin_tg || pin_cap
+    }
+
     /// Return a cached `MTLComputePipelineState` specialized with `pf_spec_flags = flags`
     /// when the native DXIL shader declares that function constant. Returns `&self.pso`
     /// (the conservative `flags = 0` pipeline) when `flags == 0` or the shader does not
     /// use `pf_spec_flags`. Callers are responsible for proving that every set bit holds
     /// at GPU execution time (i.e. not violated by volatile descriptor writes).
     pub fn specialize_flags(&self, flags: u32) -> Result<PsoRef<'_, MtlComputePipeline>, String> {
+        self.specialize_flags_in_cache(pso_cache()?, flags)
+    }
+
+    pub(crate) fn prewarm_coalesce_in_cache(&self, cache: &PipelineCache) -> Result<(), String> {
+        let Some(ref spec) = self.tbuf_spec else {
+            return Ok(());
+        };
+        if !Self::coalesce_needs_variant(
+            spec.tg_coalesce,
+            self.threadgroup,
+            spec.has_native_spec,
+            spec.pin_tg,
+            spec.has_read,
+            spec.has_write,
+        ) {
+            return Ok(());
+        }
+        self.specialize_flags_in_cache(cache, dxil_metal::native_dxil::PF_SPEC_COALESCE_TG)
+            .map(|_| ())
+    }
+
+    fn specialize_flags_in_cache(
+        &self,
+        cache: &PipelineCache,
+        flags: u32,
+    ) -> Result<PsoRef<'_, MtlComputePipeline>, String> {
         let Some(ref spec) = self.tbuf_spec else {
             crate::metal::native::axis::check_heap_pipeline(self)?;
             return Ok(PsoRef::Borrowed(&self.pso));
@@ -432,9 +485,8 @@ impl ComputePipeline {
             desc.setRequiredThreadsPerThreadgroup(MTLSize { width: 0, height: 0, depth: 0 });
             desc.setThreadGroupSizeIsMultipleOfThreadExecutionWidth(false);
         }
-        let salt = 0x5046_5350_4543_0000_u128 ^ (u128::from(flags).wrapping_mul(0x9e37_79b9_7f4a_7c15));
-        let cache_key = spec.base_cache_key ^ salt;
-        let built = pso_cache()?
+        let cache_key = spec.base_cache_key ^ Self::native_spec_cache_salt(flags);
+        let built = cache
             .compute_pipeline_with_meta(Some(cache_key), &desc)
             .map_err(|e| format!("compute pipeline (native spec {flags:#x}): {e}"));
         if alter_tg {
@@ -638,15 +690,15 @@ impl ComputePipeline {
         }.map_err(|e| format!("compute shader: {e}"))
     }
 
-    /// Computes the exact `PipelineCache` compute key for a portable compute recipe without
+    /// Computes the exact `PipelineCache` compute key(s) for a portable compute recipe without
     /// creating any `MTLLibrary` or `MTLComputePipelineState`. Call inside `run_cache_only` to
     /// inspect coverage without invoking the shader converter.
-    pub(crate) fn expected_cache_key(
+    pub(crate) fn expected_cache_keys(
         rs: &RootSignature,
         dxil: &[u8],
         pin_tg: bool,
         immut_opt: bool,
-    ) -> Result<u128, String> {
+    ) -> Result<Vec<u128>, String> {
         let shader = Self::compile_recipe(rs, dxil, pin_tg, immut_opt)?;
         let threadgroup = compute_threadgroup(&shader, dxil)?;
         let (has_tbuf_r, has_tbuf_w) = dxil_metal::air_tbuf::shader_tbuf_fc_flags(&shader.reflection);
@@ -654,7 +706,34 @@ impl ComputePipeline {
         let sched = ComputeSchedulingOpts::from_env();
         let base_cache_key =
             Self::compute_base_cache_key(shader.key, threadgroup, pin_tg, immut_opt, &sched);
-        Ok(mix_tbuf_cache_key(base_cache_key, has_tbuf_r, has_tbuf_w, init_r, init_w))
+        let mut keys = vec![mix_tbuf_cache_key(base_cache_key, has_tbuf_r, has_tbuf_w, init_r, init_w)];
+        if shader.producer == dxil_metal::ShaderProducer::NativeDxil
+            && crate::metal::native::spec::tg_coalesce_enabled()
+        {
+            let axis_locked = crate::metal::native::axis::Pipeline::is_locked(dxil, rs, &shader)?;
+            if !axis_locked {
+                let has_native_spec = shader.reflection.function_constants.iter().any(|c| {
+                    c.name == dxil_metal::native_dxil::PF_SPEC_FLAGS_FC_NAME
+                        && c.ty == dxil_metal::native_dxil::PF_SPEC_FLAGS_MTL_TYPE
+                });
+                let tg_coalesce =
+                    dxil_metal::native_dxil::TgCoalesce::from_reflection_json(&shader.reflection.json);
+                if Self::coalesce_needs_variant(
+                    tg_coalesce,
+                    threadgroup,
+                    has_native_spec,
+                    pin_tg,
+                    has_tbuf_r,
+                    has_tbuf_w,
+                ) {
+                    keys.push(
+                        base_cache_key
+                            ^ Self::native_spec_cache_salt(dxil_metal::native_dxil::PF_SPEC_COALESCE_TG),
+                    );
+                }
+            }
+        }
+        Ok(keys)
     }
 
     pub(crate) fn new_in_cache(

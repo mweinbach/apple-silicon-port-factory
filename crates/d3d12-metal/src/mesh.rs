@@ -255,6 +255,44 @@ impl MeshPipeline {
         Ok(out)
     }
 
+    fn can_elide_pixel(
+        d: &MeshDesc<'_>,
+        pixel: Option<&CompiledShader>,
+        rs: &RootSignature,
+        blend: &BlendState,
+        mtl_rtvs: &[MTLPixelFormat; 8],
+        rtv_count: usize,
+    ) -> bool {
+        // Unlike `MTL4RenderPipelineDescriptor`, `MTL4MeshRenderPipelineDescriptor`
+        // requires a non-nil `fragmentFunctionDescriptor` whenever any color
+        // attachment has a non-`Invalid` pixel format (even with an empty write
+        // mask). Only elide a side-effect-free pixel shader on depth/stencil-only
+        // mesh pipelines where every color attachment is `Invalid`.
+        if mtl_rtvs
+            .iter()
+            .take(rtv_count)
+            .any(|&pf| pf != MTLPixelFormat::Invalid)
+        {
+            return false;
+        }
+        let full_mask = if d.sample_count >= 32 {
+            u32::MAX
+        } else {
+            (1u32 << d.sample_count.max(1)) - 1
+        };
+        d.pixel.zip(pixel).is_some_and(|(b, p)| {
+            crate::metal::pipeline::can_elide_null_fragment(
+                b,
+                p,
+                rs,
+                blend,
+                mtl_rtvs,
+                rtv_count,
+                d.sample_mask & full_mask != full_mask,
+            )
+        })
+    }
+
     fn mesh_pso_base_cache_key(
         amp_key: Option<u128>,
         mesh_key: u128,
@@ -295,10 +333,13 @@ impl MeshPipeline {
         pso_opt_v2: bool,
     ) -> Result<Vec<crate::metal::pso_manifest::ExpectedCacheKey>, String> {
         use crate::metal::pso_manifest::ExpectedCacheKey::{Compute, Render};
-        let (blend, _mtl_rtvs, _rtv_count) =
+        let (blend, mtl_rtvs, rtv_count) =
             crate::metal::pipeline::resolve_render_targets_and_blend(&d.blend, &d.rtv_formats, d.sample_count)?;
-        let MeshStages { amplification, mesh, pixel } =
+        let MeshStages { amplification, mesh, mut pixel } =
             stages::compile(rs, d, &blend, immut_opt, pso_opt_v2)?;
+        if Self::can_elide_pixel(d, pixel.as_deref(), rs, &blend, &mtl_rtvs, rtv_count) {
+            pixel = None;
+        }
         let (mesh_threads, mesh_payload) = match mesh.reflection.info {
             StageInfo::Mesh { threadgroup_size, max_payload_size_in_bytes, .. } => {
                 (threadgroup_size, max_payload_size_in_bytes)
@@ -366,13 +407,18 @@ impl MeshPipeline {
         immut_opt: bool,
         pso_opt_v2: bool,
     ) -> Result<MeshPipeline, String> {
-        let (blend, mtl_rtvs, _) =
+        let (blend, mtl_rtvs, rtv_count) =
             crate::metal::pipeline::resolve_render_targets_and_blend(&d.blend, &d.rtv_formats, d.sample_count)?;
         if !blend.unsupported_logic_ops.is_empty() {
             log::warn!(target: "d3d", "mesh PSO: unsupported logic ops {:?} (blending off)", blend.unsupported_logic_ops.as_slice());
         }
-        let MeshStages { amplification, mesh, pixel } =
+        let MeshStages { amplification, mesh, mut pixel } =
             stages::compile(&rs, d, &blend, immut_opt, pso_opt_v2)?;
+        let elided_null_ps =
+            Self::can_elide_pixel(d, pixel.as_deref(), &rs, &blend, &mtl_rtvs, rtv_count);
+        if elided_null_ps {
+            pixel = None;
+        }
         let (mesh_threads, mesh_payload) = match mesh.reflection.info {
             StageInfo::Mesh { threadgroup_size, max_payload_size_in_bytes, .. } => (threadgroup_size, max_payload_size_in_bytes),
             ref other => return Err(format!("mesh shader without mesh reflection: {other:?}")),
@@ -559,7 +605,7 @@ impl MeshPipeline {
                 threadgroup: mesh_threads,
                 immut_opt,
                 pso_opt_v2,
-                null_ps_elided: false,
+                null_ps_elided: elided_null_ps,
                 sched_salt: 0,
             },
         };

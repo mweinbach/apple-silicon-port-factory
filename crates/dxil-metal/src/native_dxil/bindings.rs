@@ -315,6 +315,14 @@ impl ResourceAccess {
     /// effects exact while requiring a read/write-capable view and fencing
     /// stores if any UAV texel read in this stage could observe them.
     pub fn needs_texture_read_write(&self, stage: &[Self]) -> bool {
+        self.needs_texture_read_write_for(stage, false)
+    }
+
+    /// Like [`Self::needs_texture_read_write`], but under `compat` (matching
+    /// MSC and [`super::memory::atomic::may_alias_for`]) distinct singleton
+    /// non-coherent, non-ROV UAV registers are assumed disjoint instead of
+    /// forcing a write-only UAV into `access::read_write`.
+    pub fn needs_texture_read_write_for(&self, stage: &[Self], compat: bool) -> bool {
         if self.class != Class::Uav {
             return false;
         }
@@ -328,6 +336,21 @@ impl ResourceAccess {
         if self.globally_coherent && self.kind.texture_component().is_some() {
             return true;
         }
+        let may_alias = |other: &Self| {
+            if !compat {
+                return true;
+            }
+            let singleton = |a: &Self| {
+                a.count == Some(1)
+                    && !a.guarded_index()
+                    && !a.guarded_heap()
+                    && !a.globally_coherent
+                    && !a.raster_ordered
+            };
+            !(singleton(self)
+                && singleton(other)
+                && (self.space, self.register) != (other.space, other.register))
+        };
         if matches!(self.kind, ResourceKind::TypedBuffer { .. }) {
             // An interlocked handle always uses device words. Every other
             // typed UAV could still select a hardware texture at submission.
@@ -336,6 +359,7 @@ impl ResourceAccess {
                     other.class == Class::Uav
                         && !other.atomic
                         && matches!(other.kind, ResourceKind::TypedBuffer { .. })
+                        && may_alias(other)
                         && (self.write && other.texel_load || self.texel_load && other.write)
                 });
         }
@@ -346,6 +370,7 @@ impl ResourceAccess {
                 || stage.iter().any(|other| {
                     other.class == Class::Uav
                         && other.kind.texture_component().is_some()
+                        && may_alias(other)
                         && (self.write && (other.texel_load || other.atomic)
                             || self.texel_load && other.write)
                 }))

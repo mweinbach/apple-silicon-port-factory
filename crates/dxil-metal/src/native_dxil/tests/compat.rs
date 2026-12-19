@@ -723,3 +723,73 @@ fn tg_coalesce_contract_round_trips_and_checks_cfg() {
     assert!(!separates_entry_from_returns(&early, 2));
     assert!(!separates_entry_from_returns(&early, 3));
 }
+
+#[test]
+fn compat_scalar_local_select_promotes_const_written_small_alloca() {
+    use crate::native_dxil::{ir::*, memory};
+
+    let make_ir = |words: u32, dyn_store: bool| {
+        let ptr_ty = Ty::Pointer { space: memory::PRIVATE, scalar: Some(Scalar::U32) };
+        let values = vec![
+            Value { ty: UINT, data: Data::Result },         // 0: dynamic index
+            Value { ty: UINT, data: Data::Bits(0x11) },     // 1: const val 0
+            Value { ty: UINT, data: Data::Bits(0x22) },     // 2: const val 1
+            Value { ty: ptr_ty, data: Data::Result },       // 3: alloca
+            Value { ty: ptr_ty, data: Data::Result },       // 4: off 0
+            Value { ty: ptr_ty, data: Data::Result },       // 5: off 4
+            Value { ty: ptr_ty, data: Data::Result },       // 6: dyn off
+            Value { ty: UINT, data: Data::Result },         // 7: load result
+        ];
+        let loc = |n| Location { block: 0, instruction: n };
+        let mut code = vec![
+            Inst { loc: loc(0), op: Op::Memory(memory::Access::Alloca { words }), args: vec![], result: Some(3) },
+            Inst { loc: loc(1), op: Op::Memory(memory::Access::Offset { bytes: 0, strides: vec![] }), args: vec![3], result: Some(4) },
+            Inst { loc: loc(2), op: Op::Memory(memory::Access::Offset { bytes: 4, strides: vec![] }), args: vec![3], result: Some(5) },
+            Inst { loc: loc(3), op: Op::Memory(memory::Access::Store), args: vec![4, 1], result: None },
+            Inst { loc: loc(4), op: Op::Memory(memory::Access::Offset { bytes: 0, strides: vec![4] }), args: vec![3, 0], result: Some(6) },
+        ];
+        if dyn_store {
+            code.push(Inst { loc: loc(5), op: Op::Memory(memory::Access::Store), args: vec![6, 2], result: None });
+        } else {
+            code.push(Inst { loc: loc(5), op: Op::Memory(memory::Access::Store), args: vec![5, 2], result: None });
+        }
+        code.push(Inst { loc: loc(6), op: Op::Memory(memory::Access::Load), args: vec![6], result: Some(7) });
+        Shader {
+            entry: "main".into(),
+            values,
+            blocks: vec![Block { code, exit: Exit::Return }],
+            ..Shader::default()
+        }
+    };
+
+    let ir3 = make_ir(3, false);
+    let mut l3 = memory::layout(&ir3).unwrap();
+    let mut changes = Vec::new();
+    l3.plan_scalar_locals(&ir3, &mut changes);
+    assert_eq!(l3.scalar_locals.get(&3), Some(&3));
+    assert!(changes.iter().any(|c| c.pass == "scalar_local_select"));
+    let mut decls = String::new();
+    memory::declarations_in(&mut decls, &ir3, &l3, None);
+    assert!(decls.contains("uint pf_mem3_0 = 0u;") && decls.contains("uint pf_mem3_2 = 0u;"));
+    assert!(!decls.contains("pf_mem3["));
+    let mut body = String::new();
+    for inst in &ir3.blocks[0].code {
+        if let Op::Memory(ref acc) = inst.op {
+            memory::emit(&mut body, &ir3, &l3, inst, acc, true, false).unwrap();
+        }
+    }
+    assert!(body.contains("pf_mem3_0 ="));
+    assert!(body.contains("pf_mem3_1 ="));
+    assert!(body.contains("select(select(pf_mem3_0, pf_mem3_1,"));
+
+    // Dynamic stores and arrays > 4 words stay untouched.
+    let ir_ds = make_ir(3, true);
+    let mut l_ds = memory::layout(&ir_ds).unwrap();
+    l_ds.plan_scalar_locals(&ir_ds, &mut Vec::new());
+    assert!(l_ds.scalar_locals.is_empty());
+
+    let ir_big = make_ir(8, false);
+    let mut l_big = memory::layout(&ir_big).unwrap();
+    l_big.plan_scalar_locals(&ir_big, &mut Vec::new());
+    assert!(l_big.scalar_locals.is_empty());
+}

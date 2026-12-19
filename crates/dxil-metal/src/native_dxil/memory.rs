@@ -145,6 +145,11 @@ pub(super) struct Layout {
     /// `threadgroup uint pf_mem<id>[words][tg_threads]` SRAM in `compat`.
     /// Each thread accesses only its own `local_index` column (no barriers needed).
     pub tg_locals: BTreeMap<Id, u32>,
+    /// Small (`2..=4`-word) private arrays written only at constant word offsets
+    /// and read with at least one dynamic index, promoted in `compat` to scalar
+    /// `uint pf_mem<id>_<w>` registers with branchless `select` loads (all stages).
+    pub scalar_locals: BTreeMap<Id, u32>,
+    scalar_const_offsets: BTreeMap<Id, u32>,
     /// Replication count for shared (`threadgroup`) globals when `compat`
     /// packs multiple logical threadgroups into one physical threadgroup.
     pub group_pack: u32,
@@ -172,6 +177,152 @@ impl Layout {
 
     pub(super) fn has_vectors(&self) -> bool {
         self.vectors.as_ref().is_some_and(|p| !p.arrays.is_empty())
+    }
+
+    /// Promote small (`2..=4`-word) dynamically read private arrays whose stores
+    /// all target statically known constant word offsets into scalar `uint`
+    /// registers with branchless `select` loads (safe across all shader stages).
+    pub(super) fn plan_scalar_locals(&mut self, ir: &Shader, changes: &mut Vec<super::Optimization>) {
+        if self.locals.is_empty() || ir.disable_optimizations {
+            return;
+        }
+        let mut eligible: BTreeMap<Id, (u32, bool)> = self
+            .locals
+            .iter()
+            .filter_map(|(&id, &words)| {
+                ((2..=4).contains(&words)
+                    && !self.omitted_value(id)
+                    && !self.atomics.contains(&id)
+                    && !self.tg_locals.contains_key(&id)
+                    && self.payload.is_none_or(|(b, _)| b != id)
+                    && self.tables.as_ref().is_none_or(|t| !t.uses_base(id)))
+                .then_some((id, (words, false)))
+            })
+            .collect();
+        if eligible.is_empty() {
+            return;
+        }
+        let mut defs: Vec<Option<&Inst>> = vec![None; ir.values.len()];
+        for block in &ir.blocks {
+            for i in &block.code {
+                if let Some(id) = i.result {
+                    defs[id] = Some(i);
+                }
+            }
+        }
+        fn const_byte_offset(ir: &Shader, defs: &[Option<&Inst>], ptr: Id, base: Id, depth: u8) -> Option<u32> {
+            if ptr == base {
+                return Some(0);
+            }
+            if depth == 0 {
+                return None;
+            }
+            let inst = (*defs.get(ptr)?)?;
+            match &inst.op {
+                Op::Memory(Access::Bitcast) => const_byte_offset(ir, defs, inst.args[0], base, depth - 1),
+                Op::Memory(Access::Offset { bytes, strides }) => {
+                    let mut off = const_byte_offset(ir, defs, inst.args[0], base, depth - 1)?
+                        .checked_add(*bytes)?;
+                    for (n, &stride) in strides.iter().enumerate() {
+                        let idx = ir.uint(inst.args[n + 1]).ok()?;
+                        off = off.checked_add(idx.checked_mul(stride)?)?;
+                    }
+                    Some(off)
+                }
+                _ => None,
+            }
+        }
+        let mut offsets: BTreeMap<Id, (Id, u32)> = BTreeMap::new();
+        for block in &ir.blocks {
+            for i in &block.code {
+                for &arg in &i.args {
+                    let Some(&base) = self.origins.get(&arg) else {
+                        continue;
+                    };
+                    if !eligible.contains_key(&base) {
+                        continue;
+                    }
+                    let allowed = matches!(
+                        i.op,
+                        Op::Memory(
+                            Access::Alloca { .. }
+                                | Access::Offset { .. }
+                                | Access::Bitcast
+                                | Access::Lifetime
+                                | Access::Load
+                                | Access::Store
+                        ) | Op::Phi(_)
+                            | Op::Select
+                    );
+                    if !allowed {
+                        eligible.remove(&base);
+                        continue;
+                    }
+                }
+                match i.op {
+                    Op::Memory(Access::Load) => {
+                        let ptr = i.args[0];
+                        let Some(&base) = self.origins.get(&ptr) else {
+                            continue;
+                        };
+                        let Some(&(words, _)) = eligible.get(&base) else {
+                            continue;
+                        };
+                        if let Some(bytes) = const_byte_offset(ir, &defs, ptr, base, 16) {
+                            if bytes % 4 == 0 && (bytes >> 2) < words {
+                                offsets.insert(ptr, (base, bytes >> 2));
+                            } else {
+                                eligible.get_mut(&base).unwrap().1 = true;
+                            }
+                        } else {
+                            eligible.get_mut(&base).unwrap().1 = true;
+                        }
+                    }
+                    Op::Memory(Access::Store) => {
+                        let ptr = i.args[0];
+                        let Some(&base) = self.origins.get(&ptr) else {
+                            continue;
+                        };
+                        let Some(&(words, _)) = eligible.get(&base) else {
+                            continue;
+                        };
+                        match const_byte_offset(ir, &defs, ptr, base, 16) {
+                            Some(bytes) if bytes % 4 == 0 && (bytes >> 2) < words => {
+                                offsets.insert(ptr, (base, bytes >> 2));
+                            }
+                            _ => {
+                                eligible.remove(&base);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for (id, (words, has_dyn_load)) in eligible {
+            if !has_dyn_load {
+                continue;
+            }
+            self.scalar_locals.insert(id, words);
+            if let Some(inst) = ir
+                .blocks
+                .first()
+                .and_then(|b| b.code.iter().find(|i| i.result == Some(id)))
+            {
+                changes.push(super::Optimization::inst(
+                    "scalar_local_select",
+                    inst,
+                    "promote constant-written small private array to scalar registers with select loads",
+                ));
+            }
+        }
+        if !self.scalar_locals.is_empty() {
+            for (ptr, (base, word)) in offsets {
+                if self.scalar_locals.contains_key(&base) {
+                    self.scalar_const_offsets.insert(ptr, word);
+                }
+            }
+        }
     }
 
     /// Promote dynamically indexed private `thread` arrays into interleaved
@@ -262,6 +413,7 @@ impl Layout {
                 if words < 4
                     || self.omitted_value(id)
                     || self.atomics.contains(&id)
+                    || self.scalar_locals.contains_key(&id)
                     || self.payload.is_some_and(|(b, _)| b == id)
                     || self.tables.as_ref().is_some_and(|t| t.uses_base(id))
                 {
@@ -581,6 +733,10 @@ pub(super) fn declarations_in(s: &mut String, ir: &Shader, l: &Layout, const_sco
         }
         if let Some(&stride) = l.tg_locals.get(&id) {
             writeln!(s, "  threadgroup uint pf_mem{id}[{words}][{stride}];").unwrap();
+        } else if l.scalar_locals.contains_key(&id) {
+            for w in 0..*words {
+                writeln!(s, "  uint pf_mem{id}_{w} = 0u;").unwrap();
+            }
         } else {
             writeln!(s, "  uint pf_mem{id}[{words}];").unwrap();
         }
@@ -693,10 +849,30 @@ pub(super) fn emit(
             } else {
                 None
             };
+            let scalar_local = l.scalar_locals.get(&base).copied();
             match op {
                 Access::Load => {
-                    let raw_ty = ir.ty(i.result.unwrap())?;
-                    let word = if let (Some(w), false) = (const_word, atomic) {
+                    let res = i.result.unwrap();
+                    let raw_ty = ir.ty(res)?;
+                    let word = if let Some(sw) = scalar_local {
+                        if let Some(&w) = l.scalar_const_offsets.get(&i.args[0]) {
+                            format!("pf_mem{base}_{w}")
+                        } else if i.args[0] == base {
+                            format!("pf_mem{base}_0")
+                        } else {
+                            let idx = format!("pf_sidx{res}");
+                            writeln!(s, "  uint {idx} = {index};").unwrap();
+                            match sw {
+                                2 => format!("select(pf_mem{base}_0, pf_mem{base}_1, {idx} == 1u)"),
+                                3 => format!(
+                                    "select(select(pf_mem{base}_0, pf_mem{base}_1, {idx} == 1u), pf_mem{base}_2, {idx} >= 2u)"
+                                ),
+                                _ => format!(
+                                    "select(select(pf_mem{base}_0, pf_mem{base}_1, {idx} == 1u), select(pf_mem{base}_2, pf_mem{base}_3, {idx} == 3u), {idx} >= 2u)"
+                                ),
+                            }
+                        }
+                    } else if let (Some(w), false) = (const_word, atomic) {
                         slot(&format!("{w}u"))
                     } else if unchecked_scratch {
                         // In HLSL/DXIL, out-of-bounds indexing into groupshared
@@ -729,7 +905,10 @@ pub(super) fn emit(
                     } else {
                         format!("as_type<uint>({})", v(1)?)
                     };
-                    if atomic {
+                    if scalar_local.is_some() {
+                        let w = l.scalar_const_offsets.get(&i.args[0]).copied().unwrap_or(0);
+                        writeln!(s, "  pf_mem{base}_{w} = {bits};").unwrap();
+                    } else if atomic {
                         writeln!(s, "  if ({valid}) atomic_store_explicit(&{cell}, {bits}, memory_order_relaxed);").unwrap();
                     } else if let Some(w) = const_word {
                         writeln!(s, "  {} = {bits};", slot(&format!("{w}u"))).unwrap();

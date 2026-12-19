@@ -1319,8 +1319,8 @@ fn expected_keys_for_recipe(
         PsoRecipe::Compute { rs_hash, cs_hash, pin_tg, immut_opt } => {
             let rs = load_rs(m, *rs_hash)?;
             let dxil = m.read_blob(*cs_hash)?;
-            let key = ComputePipeline::expected_cache_key(&rs, &dxil, *pin_tg, *immut_opt)?;
-            Ok(vec![ExpectedCacheKey::Compute(key)])
+            let keys = ComputePipeline::expected_cache_keys(&rs, &dxil, *pin_tg, *immut_opt)?;
+            Ok(keys.into_iter().map(ExpectedCacheKey::Compute).collect())
         }
         PsoRecipe::Graphics {
             rs_hash,
@@ -1807,7 +1807,7 @@ fn replay_one_recipe(
                         *pin_tg,
                         *immut_opt,
                     )
-                    .map(|_| ())
+                    .and_then(|pso| pso.prewarm_coalesce_in_cache(cache))
                 })
         }
         PsoRecipe::Graphics {

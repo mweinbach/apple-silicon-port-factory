@@ -6,7 +6,7 @@ template<typename T, access A> struct Slot {
 };
 static_assert(sizeof(Slot<uint, access::read>) == 24, "typed buffer descriptor ABI");
 
-static __attribute__((noinline)) uint width_sw(ulong meta, const device uchar* data, uint f) {
+static __attribute__((noinline, cold)) uint width_sw(ulong meta, const device uchar* data, uint f) {
     uint bytes = stride(f);
     return data != nullptr && bytes != 0u ? uint(meta) / bytes : 0u;
 }
@@ -105,14 +105,14 @@ template<typename T> inline vec<T, 4> swizzle(vec<T, 4> v, uint map) {
 }
 
 template<typename T>
-static __attribute__((noinline)) vec<T, 4> load_sw(const device uchar* data, ulong meta, uint index, uint f) {
+static __attribute__((noinline, cold)) vec<T, 4> load_sw(const device uchar* data, ulong meta, uint index, uint f) {
     uint bytes = stride(f);
     if (!data || !bytes) return vec<T, 4>(0);
     if (index >= uint(meta) / bytes) return decode(f, nullptr, bytes, T(0));
     return swizzle(decode(f, data + ulong(index) * bytes, bytes, T(0)), mapping(meta));
 }
 template<typename T>
-static __attribute__((noinline)) vec<T, 4> load_oob(uint storage) {
+static __attribute__((noinline, cold)) vec<T, 4> load_oob(uint storage) {
     return decode(storage, nullptr, stride(storage), T(0));
 }
 template<typename T, access A>
@@ -218,26 +218,26 @@ template<typename T> inline void after_store(constant Slot<T, access::read_write
 }
 
 template<typename T>
-static __attribute__((noinline)) void store_sw(device uchar* data, ulong meta, uint index, uint f, vec<T, 4> value) {
+static __attribute__((noinline, cold)) void store_sw(device uchar* data, ulong meta, uint index, uint f, vec<T, 4> value) {
     uint bytes = stride(f);
     if (data && bytes && index < uint(meta) / bytes)
         encode(f, data + ulong(index) * bytes, bytes, value);
 }
 template<typename T, access A>
-__attribute__((always_inline)) inline void store(constant Slot<T, A>& v, uint index, vec<T, 4> value, bool native_only = false, bool compat = false) {
+__attribute__((always_inline)) inline void store(constant Slot<T, A>& v, uint index, vec<T, 4> value, bool native_only = false, bool compat = false, bool fence = true) {
     if (!native_only && !compat && !typed(v.meta)) return;
     uint f = native_only ? 0u : format(v.meta);
     if (__builtin_expect(f == 0u, 1)) {
         if (compat) {
             v.tex.write(value, index + prefix(v.meta));
-            after_store(v);
+            if (fence) after_store(v);
             return;
         }
         if (!native_only && is_null_texture(v.tex)) return;
         uint n = v.tex.get_width(), offset = prefix(v.meta);
         if (offset < n && index < n - offset) {
             v.tex.write(value, index + offset);
-            after_store(v);
+            if (fence) after_store(v);
         }
     } else {
         store_sw<T>(v.data, v.meta, index, f, value);

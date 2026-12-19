@@ -677,5 +677,57 @@ mod tests {
 
         evict_context(ctx_id);
         assert!(contexts().lock().unwrap().keys().all(|k| k.context_id != ctx_id));
+
+        // Non-multiple-of-16 1:1 native-AA dimensions exercise both iterations of
+        // the 19x19 resolve and 18x18 RCAS shared-memory tile loads plus inactive
+        // edge lanes reaching the threadgroup barrier.
+        let (ow2, oh2) = (37u32, 29u32);
+        let c2 = make_tex(ow2, oh2, 10, rtv_uav, "taau-c-odd");
+        let d2 = make_tex(ow2, oh2, 41, rtv_uav, "taau-d-odd");
+        let m2 = make_tex(ow2, oh2, 34, rtv_uav, "taau-m-odd");
+        let o2 = make_tex(ow2, oh2, 10, rtv_uav, "taau-o-odd");
+        let pitch2 = (ow2 * 8).next_multiple_of(256);
+        let rb2 = make_readback((pitch2 * oh2) as u64);
+        let fp2 = PlacedFootprint {
+            offset: 0,
+            format: 10,
+            width: ow2,
+            height: oh2,
+            depth: 1,
+            row_pitch: pitch2,
+            _pad: 0,
+        };
+        let ctx2 = 0x7A41_0002u64;
+        list.begin(&alloc).unwrap();
+        unsafe {
+            list.clear_rtv(&TargetView::rtv(&c2, None).unwrap(), [0.75, 1.25, 0.25, 1.0], &[]).unwrap();
+            list.clear_rtv(&TargetView::rtv(&d2, None).unwrap(), [0.5; 4], &[]).unwrap();
+            list.clear_rtv(&TargetView::rtv(&m2, None).unwrap(), [0.0; 4], &[]).unwrap();
+        }
+        let mut p2 = TemporalUpscaleParams::new(&o2, &c2, &d2, &m2, [ow2, oh2], [ow2, oh2]);
+        p2.context_id = ctx2;
+        p2.reset = true;
+        p2.jitter_offset = [0.35, -0.35];
+        assert!(list.upscale_temporal_compute_for_test(&p2).unwrap());
+        list.copy_texture_region(
+            CopyLoc::Footprint(&rb2, fp2),
+            [0, 0, 0],
+            CopyLoc::Subresource(&o2, 0),
+            None,
+        )
+        .unwrap();
+        list.close().unwrap();
+        q.execute_command_lists(&mut [&mut list]);
+        q.wait_idle();
+        alloc.reset();
+        let ptr2 = rb2.cpu_ptr().unwrap() as *const u8;
+        let last = ((oh2 - 1) * pitch2 + (ow2 - 1) * 8) as usize;
+        let corner = [0, 1, 2].map(|k| {
+            f16_to_f32(unsafe { std::ptr::read_unaligned(ptr2.add(last + k * 2) as *const u16) })
+        });
+        assert!((corner[0] - 0.75).abs() < 0.05, "corner r={}", corner[0]);
+        assert!((corner[1] - 1.25).abs() < 0.05, "corner g={}", corner[1]);
+        assert!((corner[2] - 0.25).abs() < 0.05, "corner b={}", corner[2]);
+        evict_context(ctx2);
     }
 }

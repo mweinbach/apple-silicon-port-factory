@@ -43,10 +43,9 @@ pub use graphics::{
     TessellationEmulation, MAX_VERTEX_SLOTS,
 };
 pub(crate) use graphics::{
-    apply_color_attachments, pixel_options, resolve_render_targets_and_blend, NativeDepth, VertexCheck,
+    apply_color_attachments, can_elide_null_fragment, pixel_options,
+    resolve_render_targets_and_blend, NativeDepth, VertexCheck,
 };
-#[cfg(test)]
-pub(crate) use graphics::can_elide_null_fragment;
 #[cfg(test)]
 pub(crate) use graphics::resolve_render_targets_and_blend_with;
 pub(crate) use opts::RenderPsoStateKey;
