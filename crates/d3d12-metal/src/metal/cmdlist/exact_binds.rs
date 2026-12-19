@@ -202,7 +202,12 @@ impl CommandList {
     /// Resolve one graphics stage (`VS` or `PS`) into its independent [`StageBindCache`]
     /// using precompiled [`StageSlotPlans`], zero-copy `tokens_match`, and lock-free
     /// `BufVaCache` / `TexIdCache` resolution before falling back to `ResRegistry::read()`.
+    ///
+    /// Keeps the O(1) header/root/stripe hit check inline to avoid spilling the 18-argument
+    /// slow-path frame on unchanged stages (including across PSO switches sharing an interned
+    /// `StageSlotPlans::access_uid`).
     #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
     fn resolve_gfx_stage_cached(
         stage: &mut StageBindCache,
         prev_exact: &mut Vec<usize>,
@@ -224,8 +229,84 @@ impl CommandList {
         patch_root_invalid: bool,
     ) {
         let want_uav = do_uav_eff && stage_writes_uav;
-        let mode_flags: u8 =
-            (do_gfx as u8) | ((want_uav as u8) << 1) | ((patch_root_invalid as u8) << 2);
+        let mode_flags: u8 = (do_gfx as u8)
+            | ((want_uav as u8) << 1)
+            | ((patch_root_invalid as u8) << 2)
+            | ((heap0.is_none() as u8) << 3);
+        let stage_uid = if plans.access_uid != 0 { plans.access_uid } else { pso_uid };
+        if stage.matches_header(stage_uid, mode_flags, buf_gen, tex_gen, heap0_base) {
+            if stage.fast_gen_valid {
+                let need_uav = acc.uav_slots.as_ref().is_some_and(|s| !s.is_empty());
+                let need_read = do_gfx && !acc.bounded_read_slots.is_empty();
+                let tracked = plans.gfx_tracked_params(need_uav, need_read);
+                let root_ok = stage.root_bind_gen == root.bind_gen
+                    || (stage.params_tracked && tracked.matches_u64s(root, &stage.param_vals));
+                if root_ok
+                    && (!tracked.has_table_ops
+                        || (stage.desc_layout_gen == crate::metal::descriptor::desc_layout_gen()
+                            && stage.run_snaps.iter().all(|s| {
+                                (s.stripe_mask == 0 && s.base_gpu == 0)
+                                    || (s.stripe_mask != 0
+                                        && crate::metal::descriptor::desc_stripe_sum(s.stripe_mask)
+                                            == s.stripe_sum)
+                            })))
+                {
+                    stage.root_bind_gen = root.bind_gen;
+                    return;
+                }
+            } else if (!do_gfx && !want_uav)
+                || patch_root_invalid
+                || acc.heap_indexed_or_unknown
+                || (acc.uav_slots.as_ref().is_none_or(|s| s.is_empty())
+                    && (!do_gfx || acc.bounded_read_slots.is_empty()))
+            {
+                return;
+            }
+        }
+        Self::resolve_gfx_stage_slow(
+            stage,
+            prev_exact,
+            prev_uav,
+            va_cache,
+            tex_cache,
+            scratch,
+            stage_uid,
+            mode_flags,
+            want_uav,
+            acc,
+            plans,
+            root,
+            heap0,
+            heap0_base,
+            buf_gen,
+            tex_gen,
+            do_gfx,
+            patch_root_invalid,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn resolve_gfx_stage_slow(
+        stage: &mut StageBindCache,
+        prev_exact: &mut Vec<usize>,
+        prev_uav: &mut Vec<usize>,
+        va_cache: &mut BufVaCache,
+        tex_cache: &mut TexIdCache,
+        scratch: &mut Vec<usize>,
+        pso_uid: u64,
+        mode_flags: u8,
+        want_uav: bool,
+        acc: &ComputeAccess,
+        plans: &StageSlotPlans,
+        root: &RootState,
+        heap0: Option<(u64, u64, usize)>,
+        heap0_base: u64,
+        buf_gen: u64,
+        tex_gen: u64,
+        do_gfx: bool,
+        patch_root_invalid: bool,
+    ) {
 
         if !do_gfx && !want_uav {
             if stage.matches_header(pso_uid, mode_flags, buf_gen, tex_gen, heap0_base) {
@@ -1028,8 +1109,10 @@ impl CommandList {
             }
             _ => {
                 let want_ps_uav = do_uav_eff && p.ps_writes_uav;
-                let mode_flags: u8 =
-                    (do_gfx as u8) | ((want_ps_uav as u8) << 1) | ((patch_root_invalid as u8) << 2);
+                let mode_flags: u8 = (do_gfx as u8)
+                    | ((want_ps_uav as u8) << 1)
+                    | ((patch_root_invalid as u8) << 2)
+                    | ((heap0.is_none() as u8) << 3);
                 if !cache
                     .ps
                     .matches_header(pso_uid, mode_flags, buf_gen, tex_gen, heap0_base)
@@ -2596,14 +2679,16 @@ mod tests {
 
         // 2) Unrelated VS param change + CPU-only heap write + distant (+128 KiB) shader-visible
         //    stripe write must ALL hit the O(1) fast path WITHOUT reading `heap0` (proven by
-        //    passing `heap0 = None`, which would fail extraction if the slow path ran).
+        //    passing a zero-length `Some((gpu_base, 0, 0))`, which keeps `heap0.is_some()` bit 3
+        //    matching while failing extraction if the slow path ran).
+        let poison_heap0 = Some((sv.gpu_base, 0, 0));
         root.set_descriptor(0, vs_cbv.gpu_va + 256).unwrap();
         bump_desc_heap_range(cpu_only.cpu_base, RESOURCE_DESCRIPTOR_SIZE as usize);
         bump_desc_heap_range(sv.cpu_base + 128 * 1024, RESOURCE_DESCRIPTOR_SIZE as usize);
         CommandList::resolve_gfx_stage_cached(
             &mut cache.ps, &mut cache.prev_exact, &mut cache.prev_uav,
             &mut va_cache, &mut tex_cache, &mut scratch,
-            7, &ps_acc, &ps_plans, false, &root, None, sv.gpu_base, bg, tg, true, false, false,
+            7, &ps_acc, &ps_plans, false, &root, poison_heap0, sv.gpu_base, bg, tg, true, false, false,
         );
         assert_eq!(cache.ps.exact, vec![key_a]);
         assert_eq!(cache.ps.exact_gen, g1);
@@ -2691,15 +2776,39 @@ mod tests {
         assert!(cache.vs.slot_keys_valid && cache.vs.run_snaps_valid);
         assert_eq!(cache.vs.exact, vec![vs_cbv_key, key_a]);
 
-        // Now switch RootVa param 0 to `buf_b` (already warm in `va_cache`) with `heap0 = None`:
+        // Now switch RootVa param 0 to `buf_b` (already warm in `va_cache`) with `poison_heap0`:
         // RootVa resolves `key_b`, while unchanged TableRun param 1 skips `heap0` in O(1)!
         root.set_descriptor(0, buf_b.gpu_va).unwrap();
         CommandList::resolve_gfx_stage_cached(
             &mut cache.vs, &mut cache.prev_exact, &mut cache.prev_uav,
             &mut va_cache, &mut tex_cache, &mut scratch,
-            9, &mixed_acc, &mixed_plans, false, &root, None, sv.gpu_base, bg, tg, true, false, false,
+            9, &mixed_acc, &mixed_plans, false, &root, poison_heap0, sv.gpu_base, bg, tg, true, false, false,
         );
         assert_eq!(cache.vs.exact, vec![key_b, key_a]);
         assert!(!cache.vs.slot_failed);
+
+        // 7) Switching to a different `pso_uid` with an equal interned `StageSlotPlans::access_uid`
+        //    must stay on the O(1) fast path without re-reading `heap0`.
+        let mixed_plans_dup = StageSlotPlans::from_access(&mixed_acc);
+        assert_eq!(mixed_plans_dup.access_uid, mixed_plans.access_uid);
+        let g4 = cache.vs.exact_gen;
+        CommandList::resolve_gfx_stage_cached(
+            &mut cache.vs, &mut cache.prev_exact, &mut cache.prev_uav,
+            &mut va_cache, &mut tex_cache, &mut scratch,
+            42, &mixed_acc, &mixed_plans_dup, false, &root, poison_heap0, sv.gpu_base, bg, tg, true, false, false,
+        );
+        assert_eq!(cache.vs.exact, vec![key_b, key_a]);
+        assert_eq!(cache.vs.exact_gen, g4);
+        assert!(!cache.vs.slot_failed);
+
+        // 8) Transitioning `heap0` from `Some` to `None` with the same `heap0_base` and `pso_uid`
+        //    (e.g. an admitted or indirect native draw) must invalidate bit 3 of `mode_flags`
+        //    instead of reusing recording-time cached table entries.
+        CommandList::resolve_gfx_stage_cached(
+            &mut cache.vs, &mut cache.prev_exact, &mut cache.prev_uav,
+            &mut va_cache, &mut tex_cache, &mut scratch,
+            9, &mixed_acc, &mixed_plans, false, &root, None, sv.gpu_base, bg, tg, true, false, false,
+        );
+        assert!(cache.vs.slot_failed);
     }
 }

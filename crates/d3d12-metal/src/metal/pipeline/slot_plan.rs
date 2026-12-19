@@ -16,7 +16,9 @@ use crate::metal::pipeline::{ComputeAccess, ComputeBind};
 use crate::metal::resource::{
     push_subrange, BufVaCache, ResRegistry, SubRange, TexIdCache,
 };
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 static NEXT_PSO_UID: AtomicU64 = AtomicU64::new(1);
 
@@ -470,8 +472,6 @@ impl SlotPlan {
                     } else {
                         (0, 0)
                     };
-                    let mut run_buf_or = 0u64;
-                    let mut run_tex_or = 0u64;
                     #[cfg(target_arch = "aarch64")]
                     #[inline(always)]
                     unsafe fn prefetch_read(ptr: *const u8) {
@@ -486,34 +486,48 @@ impl SlotPlan {
                     #[cfg(not(target_arch = "aarch64"))]
                     #[inline(always)]
                     unsafe fn prefetch_read(_ptr: *const u8) {}
-                    // SAFETY: `tokens.len() == slot_keys.len() == self.total_tokens_compact`
-                    // guarantees `pos + words <= len`, and `lo_gpu >= hbase && hi_gpu <= h_end`
-                    // guarantees every `[base_gpu + byte_offset, +24)` lies inside `heap0`.
-                    unsafe {
-                        let pref_init = n.min(4);
-                        for k in 0..pref_init {
-                            let pf = (base_lo_cpu + (*offs.get_unchecked(k) - min_off) as usize)
-                                as *const u8;
-                            prefetch_read(pf);
+                    #[allow(clippy::too_many_arguments)]
+                    #[inline(always)]
+                    unsafe fn scan_table_run<const REUSE: bool, const PREF: bool>(
+                        base_lo_cpu: usize,
+                        min_off: u64,
+                        offs: &[u64],
+                        buf_gen: u64,
+                        tex_gen: u64,
+                        va_cache: &mut BufVaCache,
+                        tex_cache: &mut TexIdCache,
+                        mut tok_ptr: *mut u64,
+                        mut key_ptr: *mut usize,
+                        all_lockfree: &mut bool,
+                        keys_changed: &mut bool,
+                    ) -> (u64, u64) {
+                        let n = offs.len();
+                        let mut run_buf_or = 0u64;
+                        let mut run_tex_or = 0u64;
+                        if PREF {
+                            for k in 0..4 {
+                                let pf = (base_lo_cpu + (*offs.get_unchecked(k) - min_off) as usize)
+                                    as *const u8;
+                                prefetch_read(pf);
+                            }
                         }
-                        let mut tok_ptr = tokens.as_mut_ptr().add(pos);
-                        let mut key_ptr = slot_keys.as_mut_ptr().add(pos);
-                        if can_reuse_keys {
-                            for (idx, &byte_offset) in offs.iter().enumerate() {
-                                if idx + 4 < n {
-                                    let pf = (base_lo_cpu
-                                        + (*offs.get_unchecked(idx + 4) - min_off) as usize)
-                                        as *const u8;
-                                    prefetch_read(pf);
-                                }
-                                let p = (base_lo_cpu + (byte_offset - min_off) as usize) as *const u64;
-                                let gpu_va = p.read_unaligned();
-                                let mut tex_id = p.add(1).read_unaligned();
-                                if gpu_va != 0 && tex_id != 0 && (p.add(2).read_unaligned() >> 63) != 0 {
-                                    tex_id = 0;
-                                }
-                                run_buf_or |= gpu_va;
-                                run_tex_or |= tex_id;
+                        for (idx, &byte_offset) in offs.iter().enumerate() {
+                            if PREF && idx + 4 < n {
+                                let pf = (base_lo_cpu
+                                    + (*offs.get_unchecked(idx + 4) - min_off) as usize)
+                                    as *const u8;
+                                prefetch_read(pf);
+                            }
+                            let p = (base_lo_cpu + (byte_offset - min_off) as usize) as *const u64;
+                            let gpu_va = p.read_unaligned();
+                            let mut tex_id = p.add(1).read_unaligned();
+                            if gpu_va != 0 && tex_id != 0 && (p.add(2).read_unaligned() >> 63) != 0
+                            {
+                                tex_id = 0;
+                            }
+                            run_buf_or |= gpu_va;
+                            run_tex_or |= tex_id;
+                            if REUSE {
                                 // Fast single-branch skip for unchanged descriptor slots (zero
                                 // cache lookups, zero writes).
                                 let old_va = *tok_ptr;
@@ -524,16 +538,18 @@ impl SlotPlan {
                                         if gpu_va == 0 {
                                             if *key_ptr != 0 {
                                                 *key_ptr = 0;
-                                                keys_changed = true;
+                                                *keys_changed = true;
                                             }
-                                        } else if all_lockfree {
-                                            if let Some((_, _, key)) = va_cache.lookup(buf_gen, gpu_va) {
+                                        } else if *all_lockfree {
+                                            if let Some((_, _, key)) =
+                                                va_cache.lookup(buf_gen, gpu_va)
+                                            {
                                                 if *key_ptr != key {
                                                     *key_ptr = key;
-                                                    keys_changed = true;
+                                                    *keys_changed = true;
                                                 }
                                             } else {
-                                                all_lockfree = false;
+                                                *all_lockfree = false;
                                             }
                                         }
                                     }
@@ -542,66 +558,114 @@ impl SlotPlan {
                                         if tex_id == 0 {
                                             if *key_ptr.add(1) != 0 {
                                                 *key_ptr.add(1) = 0;
-                                                keys_changed = true;
+                                                *keys_changed = true;
                                             }
-                                        } else if all_lockfree {
+                                        } else if *all_lockfree {
                                             if let Some(rk) = tex_cache.lookup(tex_gen, tex_id) {
                                                 if *key_ptr.add(1) != rk {
                                                     *key_ptr.add(1) = rk;
-                                                    keys_changed = true;
+                                                    *keys_changed = true;
                                                 }
                                             } else {
-                                                all_lockfree = false;
+                                                *all_lockfree = false;
                                             }
                                         }
                                     }
                                 }
-                                tok_ptr = tok_ptr.add(2);
-                                key_ptr = key_ptr.add(2);
-                            }
-                        } else {
-                            for (idx, &byte_offset) in offs.iter().enumerate() {
-                                if idx + 4 < n {
-                                    let pf = (base_lo_cpu
-                                        + (*offs.get_unchecked(idx + 4) - min_off) as usize)
-                                        as *const u8;
-                                    prefetch_read(pf);
-                                }
-                                let p = (base_lo_cpu + (byte_offset - min_off) as usize) as *const u64;
-                                let gpu_va = p.read_unaligned();
-                                let mut tex_id = p.add(1).read_unaligned();
-                                if gpu_va != 0 && tex_id != 0 && (p.add(2).read_unaligned() >> 63) != 0 {
-                                    tex_id = 0;
-                                }
-                                run_buf_or |= gpu_va;
-                                run_tex_or |= tex_id;
+                            } else {
                                 *tok_ptr = gpu_va;
                                 *tok_ptr.add(1) = tex_id;
-                                if all_lockfree {
+                                if *all_lockfree {
                                     let bk = if gpu_va == 0 {
                                         0
-                                    } else if let Some((_, _, key)) = va_cache.lookup(buf_gen, gpu_va) {
+                                    } else if let Some((_, _, key)) =
+                                        va_cache.lookup(buf_gen, gpu_va)
+                                    {
                                         key
                                     } else {
-                                        all_lockfree = false;
+                                        *all_lockfree = false;
                                         0
                                     };
-                                    let tk = if tex_id == 0 || !all_lockfree {
+                                    let tk = if tex_id == 0 || !*all_lockfree {
                                         0
                                     } else if let Some(rk) = tex_cache.lookup(tex_gen, tex_id) {
                                         rk
                                     } else {
-                                        all_lockfree = false;
+                                        *all_lockfree = false;
                                         0
                                     };
                                     *key_ptr = bk;
                                     *key_ptr.add(1) = tk;
                                 }
-                                tok_ptr = tok_ptr.add(2);
-                                key_ptr = key_ptr.add(2);
                             }
+                            tok_ptr = tok_ptr.add(2);
+                            key_ptr = key_ptr.add(2);
                         }
+                        (run_buf_or, run_tex_or)
                     }
+                    // SAFETY: `tokens.len() == slot_keys.len() == self.total_tokens_compact`
+                    // guarantees `pos + words <= len`, and `lo_gpu >= hbase && hi_gpu <= h_end`
+                    // guarantees every `[base_gpu + byte_offset, +24)` lies inside `heap0`.
+                    // Gate manual `prfm` to runs longer than 8 entries (Apple Silicon's 128 B
+                    // cache lines and hardware prefetcher already cover short tables).
+                    let (run_buf_or, run_tex_or) = unsafe {
+                        let tok_ptr = tokens.as_mut_ptr().add(pos);
+                        let key_ptr = slot_keys.as_mut_ptr().add(pos);
+                        match (can_reuse_keys, n > 8) {
+                            (true, false) => scan_table_run::<true, false>(
+                                base_lo_cpu,
+                                min_off,
+                                offs,
+                                buf_gen,
+                                tex_gen,
+                                va_cache,
+                                tex_cache,
+                                tok_ptr,
+                                key_ptr,
+                                &mut all_lockfree,
+                                &mut keys_changed,
+                            ),
+                            (true, true) => scan_table_run::<true, true>(
+                                base_lo_cpu,
+                                min_off,
+                                offs,
+                                buf_gen,
+                                tex_gen,
+                                va_cache,
+                                tex_cache,
+                                tok_ptr,
+                                key_ptr,
+                                &mut all_lockfree,
+                                &mut keys_changed,
+                            ),
+                            (false, false) => scan_table_run::<false, false>(
+                                base_lo_cpu,
+                                min_off,
+                                offs,
+                                buf_gen,
+                                tex_gen,
+                                va_cache,
+                                tex_cache,
+                                tok_ptr,
+                                key_ptr,
+                                &mut all_lockfree,
+                                &mut keys_changed,
+                            ),
+                            (false, true) => scan_table_run::<false, true>(
+                                base_lo_cpu,
+                                min_off,
+                                offs,
+                                buf_gen,
+                                tex_gen,
+                                va_cache,
+                                tex_cache,
+                                tok_ptr,
+                                key_ptr,
+                                &mut all_lockfree,
+                                &mut keys_changed,
+                            ),
+                        }
+                    };
                     any_buf_or |= run_buf_or;
                     any_tex_or |= run_tex_or;
                     *run_slot = TableRunSnap {
@@ -1284,9 +1348,40 @@ impl SlotPlan {
     }
 }
 
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct StageAccessKey {
+    heap_indexed_or_unknown: bool,
+    unbounded_srv_classes: u8,
+    uav_classes: u8,
+    read_classes: u8,
+    read_slots_none: bool,
+    uav_slots: Option<Box<[ComputeBind]>>,
+    bounded_read_slots: Box<[ComputeBind]>,
+}
+
+/// Intern the exact binding-resolution signature of a stage's [`ComputeAccess`] into
+/// a unique ID from [`next_pso_uid`], letting `StageBindCache` stay warm across PSO
+/// switches that share identical VS or PS slot-access layouts (and never colliding
+/// with per-PSO IDs used for `None` pixel stages).
+fn intern_stage_access_uid(acc: &ComputeAccess) -> u64 {
+    static INTERNED: OnceLock<Mutex<HashMap<StageAccessKey, u64>>> = OnceLock::new();
+    let key = StageAccessKey {
+        heap_indexed_or_unknown: acc.heap_indexed_or_unknown,
+        unbounded_srv_classes: acc.unbounded_srv_classes,
+        uav_classes: acc.uav_classes,
+        read_classes: acc.read_classes,
+        read_slots_none: acc.read_slots.is_none(),
+        uav_slots: acc.uav_slots.as_deref().map(Box::from),
+        bounded_read_slots: acc.bounded_read_slots.as_slice().into(),
+    };
+    let mut map = INTERNED.get_or_init(Default::default).lock().unwrap();
+    *map.entry(key).or_insert_with(next_pso_uid)
+}
+
 /// Precompiled [`SlotPlan`] bundle for a single shader stage's [`ComputeAccess`].
 #[derive(Clone, Default)]
 pub(crate) struct StageSlotPlans {
+    pub(crate) access_uid: u64,
     pub(crate) uav: SlotPlan,
     pub(crate) read: SlotPlan,
     pub(crate) bounded_read: SlotPlan,
@@ -1299,10 +1394,13 @@ pub(crate) struct StageSlotPlans {
     src_read: Option<Vec<ComputeBind>>,
     #[cfg(test)]
     src_bounded: Vec<ComputeBind>,
+    #[cfg(test)]
+    src_flags: (bool, u8, u8, u8),
 }
 
 impl StageSlotPlans {
     pub(crate) fn from_access(acc: &ComputeAccess) -> Self {
+        let access_uid = intern_stage_access_uid(acc);
         let uav = acc
             .uav_slots
             .as_deref()
@@ -1324,6 +1422,7 @@ impl StageSlotPlans {
         let gfx_read_params = TrackedRootParams::from_plans(Some(&bounded_read), None);
         let gfx_both_params = TrackedRootParams::from_plans(Some(&uav), Some(&bounded_read));
         Self {
+            access_uid,
             uav,
             read,
             bounded_read,
@@ -1336,6 +1435,13 @@ impl StageSlotPlans {
             src_read: acc.read_slots.clone(),
             #[cfg(test)]
             src_bounded: acc.bounded_read_slots.clone(),
+            #[cfg(test)]
+            src_flags: (
+                acc.heap_indexed_or_unknown,
+                acc.unbounded_srv_classes,
+                acc.uav_classes,
+                acc.read_classes,
+            ),
         }
     }
 
@@ -1357,6 +1463,13 @@ impl StageSlotPlans {
         self.src_uav == acc.uav_slots
             && self.src_read == acc.read_slots
             && self.src_bounded == acc.bounded_read_slots
+            && self.src_flags
+                == (
+                    acc.heap_indexed_or_unknown,
+                    acc.unbounded_srv_classes,
+                    acc.uav_classes,
+                    acc.read_classes,
+                )
     }
 }
 
@@ -1414,5 +1527,53 @@ impl std::ops::Deref for PlansRef<'_> {
     #[inline(always)]
     fn deref(&self) -> &StageSlotPlans {
         &self.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::metal::pipeline::{READS_BUF, READS_TEX};
+
+    #[test]
+    fn stage_slot_plans_intern_identical_access_and_separate_variants() {
+        let base = ComputeAccess {
+            uav_slots: Some(vec![ComputeBind::RootVa { param: 1 }]),
+            read_slots: Some(vec![ComputeBind::TableEntry { param: 2, byte_offset: 24 }]),
+            bounded_read_slots: vec![ComputeBind::TableEntry { param: 2, byte_offset: 24 }],
+            unbounded_srv_classes: 0,
+            heap_indexed_or_unknown: false,
+            touches_textures: true,
+            uav_classes: READS_BUF,
+            read_classes: READS_TEX,
+            uav_srv_classes: READS_BUF | READS_TEX,
+            msc_refined: false,
+            msc_exact_classes: 0,
+        };
+        let p1 = StageSlotPlans::from_access(&base);
+        let mut same = base.clone();
+        same.touches_textures = false;
+        same.msc_refined = true;
+        let p2 = StageSlotPlans::from_access(&same);
+        assert_ne!(p1.access_uid, 0);
+        assert_eq!(p1.access_uid, p2.access_uid);
+
+        let mut diff_unb = base.clone();
+        diff_unb.unbounded_srv_classes = READS_BUF;
+        assert_ne!(p1.access_uid, StageSlotPlans::from_access(&diff_unb).access_uid);
+
+        let mut diff_read_none = base.clone();
+        diff_read_none.read_slots = None;
+        assert_ne!(p1.access_uid, StageSlotPlans::from_access(&diff_read_none).access_uid);
+
+        let mut diff_slot = base.clone();
+        diff_slot.bounded_read_slots[0] = ComputeBind::TableEntry { param: 2, byte_offset: 48 };
+        assert_ne!(p1.access_uid, StageSlotPlans::from_access(&diff_slot).access_uid);
+
+        let mut diff_heap = base.clone();
+        diff_heap.heap_indexed_or_unknown = true;
+        assert_ne!(p1.access_uid, StageSlotPlans::from_access(&diff_heap).access_uid);
+
+        assert_ne!(p1.access_uid, next_pso_uid());
     }
 }

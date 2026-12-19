@@ -1572,7 +1572,7 @@ fn native_compat_reflection(
 
 /// A statically known compute root binding slot (resolved at `dispatch()` time
 /// from `RootState` + the bound `CBV_SRV_UAV` descriptor heap).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ComputeBind {
     /// Root CBV / SRV / UAV descriptor (`D3D12_GPU_VIRTUAL_ADDRESS` in root param `param`).
     RootVa { param: u16 },

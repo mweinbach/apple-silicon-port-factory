@@ -213,6 +213,7 @@ impl BufVaEntry {
     const EMPTY: Self = Self { start: 0, end: 0, key: 0, gen: 0 };
 }
 
+#[repr(C)]
 pub(crate) struct BufVaCache {
     last: BufVaEntry,
     mru_cursor: usize,
@@ -340,6 +341,7 @@ impl TexIdEntry {
     const EMPTY: Self = Self { id: 0, key: 0, gen: 0 };
 }
 
+#[repr(C)]
 pub(crate) struct TexIdCache {
     last: TexIdEntry,
     slots: [TexIdEntry; 512],
@@ -1008,7 +1010,16 @@ pub(crate) fn storage_options(heap: &HeapProperties) -> MTLResourceOptions {
     let base = MTLResourceOptions::HazardTrackingModeUntracked;
     match heap.cpu_access() {
         CpuAccess::None => base | MTLResourceOptions::StorageModePrivate,
-        CpuAccess::WriteCombine => base | MTLResourceOptions::StorageModeShared | MTLResourceOptions::CPUCacheModeWriteCombined,
+        // Shared storage is hardware CPU/GPU coherent on Apple silicon unified memory
+        // (matching `descriptor.rs`). Keeping `UPLOAD` heaps cached prevents uncached
+        // write-combining drains on guest `stlur` / `dmb ishst` TSO stores and CPU reads.
+        CpuAccess::WriteCombine => {
+            if super::device().is_some_and(|d| d.unified_memory) {
+                base | MTLResourceOptions::StorageModeShared
+            } else {
+                base | MTLResourceOptions::StorageModeShared | MTLResourceOptions::CPUCacheModeWriteCombined
+            }
+        }
         CpuAccess::WriteBack => base | MTLResourceOptions::StorageModeShared,
     }
 }
@@ -3225,5 +3236,25 @@ kernel void copy_placed_srv_to_uav(
         let b = f16_to_f32(px[base + 2]);
         assert!(r.is_finite() && g.is_finite() && b.is_finite(), "non-finite MetalFX output ({r},{g},{b})");
         assert!((g - 1.0).abs() < 0.25 && (r - 0.5).abs() < 0.25, "unexpected MetalFX output ({r},{g},{b})");
+    }
+
+    #[test]
+    fn storage_options_uses_cached_shared_upload_on_unified_memory() {
+        let _ = super::super::device();
+        let make = |ty| HeapProperties { Type: ty, ..HeapProperties::default() };
+        let upload = make(crate::types::heap_type::UPLOAD);
+        let readback = make(crate::types::heap_type::READBACK);
+        let default = make(crate::types::heap_type::DEFAULT);
+        let base = MTLResourceOptions::HazardTrackingModeUntracked;
+        assert_eq!(storage_options(&default), base | MTLResourceOptions::StorageModePrivate);
+        assert_eq!(storage_options(&readback), base | MTLResourceOptions::StorageModeShared);
+        let expected_upload = if super::super::device().is_some_and(|d| d.unified_memory) {
+            base | MTLResourceOptions::StorageModeShared
+        } else {
+            base | MTLResourceOptions::StorageModeShared | MTLResourceOptions::CPUCacheModeWriteCombined
+        };
+        assert_eq!(storage_options(&upload), expected_upload);
+        assert_eq!(std::mem::offset_of!(BufVaCache, last), 0);
+        assert_eq!(std::mem::offset_of!(TexIdCache, last), 0);
     }
 }
