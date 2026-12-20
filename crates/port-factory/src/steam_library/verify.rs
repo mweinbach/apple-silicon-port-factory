@@ -41,6 +41,7 @@ pub struct BundleCheck {
 /// Full portability and self-containment verification report for a macOS `.app` bundle.
 #[derive(Debug, Clone)]
 pub struct BundleVerifyReport {
+    pub steam_ipc: &'static str,
     pub gpu_family: Option<dxil_metal::GpuFamily>,
     pub app_path: PathBuf,
     pub checks: Vec<BundleCheck>,
@@ -134,6 +135,7 @@ pub fn verify_app_bundle_with_options(
 ) -> Result<BundleVerifyReport> {
     #[cfg(not(target_os = "macos"))]
     let _ = opts;
+    let steam_ipc = "not_applicable";
     let mut checks = Vec::new();
     let push = |checks: &mut Vec<BundleCheck>,
                 name: &str,
@@ -154,6 +156,7 @@ pub fn verify_app_bundle_with_options(
             format!("not a directory: {}", app_path.display()),
         );
         return Ok(BundleVerifyReport {
+            steam_ipc,
             app_path: app_path.to_path_buf(),
             gpu_family: None,
             checks,
@@ -847,7 +850,7 @@ pub fn verify_app_bundle_with_options(
     // 7. Code signature verification (Mach-O `--deep --strict --ignore-resources` +
     //    `CodeDirectory` slot -3 binding + parallel SHA-256 / CDHash receipt verification)
     #[cfg(target_os = "macos")]
-    {
+    let steam_ipc = {
         match verify_bundle_codesign_fast(app_path, opts.full_rehash) {
             Ok(res) if res.passed => push(
                 &mut checks,
@@ -878,23 +881,20 @@ pub fn verify_app_bundle_with_options(
         } else {
             None
         };
-        let (ent_status, ent_detail) = audit_bundle_entitlements_macos(
+        let steam = manifest.steam_app_id.as_deref().is_some_and(super::is_numeric_steam_app_id)
+            && manifest.store.as_deref().is_none_or(|s| s.eq_ignore_ascii_case("steam"));
+        let (ent_status, ent_detail, ipc) = audit_bundle_entitlements_macos(
             app_path,
             runtime_bin,
             shaderd_path.is_file().then_some(&shaderd_path),
             &frameworks_dir,
+            steam,
+            sealed,
         );
         push(&mut checks, "entitlements", ent_status, ent_detail);
-        if let Ok((meta, keys)) = inspect_target_codesign(&runner_path) {
-            if manifest.steam_app_id.is_some()
-                && meta.hardened_runtime
-                && !keys
-                    .iter()
-                    .any(|k| k == "com.apple.security.cs.disable-library-validation")
-            {
-                push(&mut checks, "steam_library_validation", BundleCheckStatus::Warn,
-                    "Hardened Runtime library validation may reject Valve's steamclient.dylib. Steam IPC is unverified".into());
-            }
+        if ipc == "blocked_by_library_validation" {
+            push(&mut checks, "steam_library_validation", BundleCheckStatus::Warn,
+                "Library validation may reject Valve's steamclient.dylib. Only unsealed Steam apps support --allow-steam-ipc.".into());
         }
         push(
             &mut checks,
@@ -915,7 +915,8 @@ pub fn verify_app_bundle_with_options(
                 }),
             ),
         );
-    }
+        ipc
+    };
 
     // 7c. Zero quarantine-stripping code or scripts shipped inside the `.app` bundle.
     let quarantine_hits = scan_bundle_for_quarantine_stripping(app_path);
@@ -990,6 +991,7 @@ pub fn verify_app_bundle_with_options(
         }
         if checks.iter().any(|c| c.status == BundleCheckStatus::Fail) {
             return Ok(BundleVerifyReport {
+                steam_ipc,
                 app_path: app_path.to_owned(),
                 gpu_family,
                 checks,
@@ -1013,6 +1015,7 @@ pub fn verify_app_bundle_with_options(
                     format!("{e:#}"),
                 );
                 return Ok(BundleVerifyReport {
+                    steam_ipc,
                     app_path: app_path.to_owned(),
                     gpu_family,
                     checks,
@@ -1113,6 +1116,7 @@ pub fn verify_app_bundle_with_options(
     }
 
     Ok(BundleVerifyReport {
+        steam_ipc,
         app_path: app_path.to_path_buf(),
         gpu_family,
         checks,
@@ -1126,6 +1130,7 @@ pub fn format_bundle_verify_report(report: &BundleVerifyReport) -> String {
         "=== Portable .app Bundle Verification: {} ===\n",
         report.app_path.display()
     ));
+    out.push_str(&format!("  Steam IPC: {}\n", report.steam_ipc));
     for c in &report.checks {
         let tag = match c.status {
             BundleCheckStatus::Pass => "PASS",
@@ -1452,12 +1457,24 @@ fn inspect_target_codesign(path: &Path) -> Result<(CodesignMetadata, Vec<String>
 }
 
 #[cfg(target_os = "macos")]
+fn ipc_status(steam: bool, adhoc: bool, exception: bool) -> &'static str {
+    if !steam { "not_applicable" }
+    else if adhoc { "adhoc" }
+    else if exception { "allowed" }
+    else { "blocked_by_library_validation" }
+}
+
+#[cfg(target_os = "macos")]
 fn audit_bundle_entitlements_macos(
     app_path: &Path,
     runtime_bin: Option<(&PathBuf, &str)>,
     shaderd_path: Option<&PathBuf>,
     frameworks_dir: &Path,
-) -> (BundleCheckStatus, String) {
+    steam: bool,
+    sealed: bool,
+) -> (BundleCheckStatus, String, &'static str) {
+    let mut ipc = "not_applicable";
+    let mut exception = false;
     let mut issues = Vec::new();
     let mut app_meta: Option<CodesignMetadata> = None;
 
@@ -1479,7 +1496,12 @@ fn audit_bundle_entitlements_macos(
     if let Some((bin, label)) = runtime_bin {
         if is_macho_file(bin) {
             match inspect_target_codesign(bin) {
-                Ok((meta, granted)) => {
+                Ok((meta, mut granted)) => {
+                    if steam && !sealed && label == "Contents/MacOS/port-runner" {
+                        exception = granted.iter().any(|k| k == crate::bundle_common::LIBRARY_VALIDATION_EXCEPTION);
+                        granted.retain(|k| k != crate::bundle_common::LIBRARY_VALIDATION_EXCEPTION);
+                    }
+                    ipc = ipc_status(steam, meta.is_ad_hoc, exception);
                     issues.extend(validate_target_entitlements(
                         label,
                         true,
@@ -1594,7 +1616,7 @@ fn audit_bundle_entitlements_macos(
     }
 
     if !issues.is_empty() {
-        return (BundleCheckStatus::Fail, issues.join("; "));
+        return (BundleCheckStatus::Fail, issues.join("; "), ipc);
     }
 
     let mode_desc = match app_meta {
@@ -1609,9 +1631,8 @@ fn audit_bundle_entitlements_macos(
     };
     (
         BundleCheckStatus::Pass,
-        format!(
-            "minimal allow-jit entitlement only, zero broad entitlements, zero helper/dylib entitlements; {mode_desc}"
-        ),
+        format!("allow-jit, Steam runner library validation exception={exception}, zero helper/dylib entitlements; {mode_desc}"),
+        ipc,
     )
 }
 
@@ -1725,6 +1746,7 @@ mod tests {
     #[test]
     fn local_success_does_not_claim_cross_gpu_or_distribution_readiness() {
         let report = BundleVerifyReport {
+            steam_ipc: "not_applicable",
             app_path: "Local.app".into(),
             gpu_family: Some(dxil_metal::GpuFamily::Apple9),
             checks: vec![
@@ -1751,4 +1773,20 @@ mod tests {
         }
         assert!(!text.contains("READY FOR SSD"));
     }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn steam_ipc_signing_policy() {
+    use crate::bundle_common::{runner_entitlements, LIBRARY_VALIDATION_EXCEPTION};
+    use super::macos_bundle::validate_steam_ipc;
+    assert!(!runner_entitlements(false).contains(LIBRARY_VALIDATION_EXCEPTION));
+    assert!(parse_entitlement_keys(&runner_entitlements(true)).iter().any(|k| k == LIBRARY_VALIDATION_EXCEPTION));
+    assert!(validate_steam_ipc(false, false).is_err());
+    assert!(validate_steam_ipc(true, true).is_err());
+    assert!(validate_steam_ipc(true, false).is_ok());
+    assert_eq!(ipc_status(true, false, true), "allowed");
+    assert_eq!(ipc_status(true, false, false), "blocked_by_library_validation");
+    assert_eq!(ipc_status(true, true, false), "adhoc");
+    assert_eq!(ipc_status(false, false, false), "not_applicable");
 }

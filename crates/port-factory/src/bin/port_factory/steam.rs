@@ -214,7 +214,7 @@ pub fn cmd_steam_download(args: &[String]) -> Result<i32> {
 pub fn cmd_steam_port(args: &[String]) -> Result<i32> {
     if args.is_empty() {
         return Err(usage_err(
-            "steam-port requires <APPID_OR_NAME> [--qr | --user ACCOUNT] [--validate] [--skip-download] [--manifest FILE] [--no-static-aot] [--dir DIR] [--out PATH.app] [--copy-to /Volumes/SSD] [--dry-run]",
+            "steam-port requires <APPID_OR_NAME> [--qr | --user ACCOUNT] [--validate] [--allow-steam-ipc] [--skip-download] [--manifest FILE] [--no-static-aot] [--dir DIR] [--out PATH.app] [--copy-to /Volumes/SSD] [--dry-run]",
         ));
     }
     let mut target: Option<String> = None;
@@ -227,6 +227,7 @@ pub fn cmd_steam_port(args: &[String]) -> Result<i32> {
     let mut validate = false;
     let mut skip_download = false;
     let mut precompile_shaders = true;
+    let mut allow_steam_ipc = false;
     let mut bundle_msc = false;
     let mut emit_static_aot = true;
     let mut shader_limit: Option<usize> = None;
@@ -257,6 +258,7 @@ pub fn cmd_steam_port(args: &[String]) -> Result<i32> {
             "--manifest" => manifest = Some(cur.next_path_or_err("--manifest requires FILE")?),
             "--skip-download" => skip_download = true,
             "--no-shaders" => precompile_shaders = false,
+            "--allow-steam-ipc" => allow_steam_ipc = true,
             "--bundle-msc" => bundle_msc = true,
             "--no-static-aot" => emit_static_aot = false,
             "--shader-limit" | "--limit" => {
@@ -281,6 +283,7 @@ pub fn cmd_steam_port(args: &[String]) -> Result<i32> {
     let res = port_steam_game(
         &root,
         &SteamPortOptions {
+            allow_steam_ipc,
             bundle_msc,
             manifest,
             target,
@@ -422,6 +425,7 @@ To package without a checkout or Cargo, use a trusted scripts/build_shader_kit.s
   settings for a PE or directory.
   An input .app supplies its own game.toml and can supply Direct3D captures.
   Keep tools and captures outside the copied game. Package only material you may use.
+  --allow-steam-ipc disables library validation for the runner only (unsealed Steam apps).
   Signing defaults to ad hoc unless PORT_CODESIGN_IDENTITY is set. Use --sign-identity - to force it.";
 
 pub fn cmd_steam_convert(args: &[String]) -> Result<i32> {
@@ -436,6 +440,7 @@ pub fn cmd_steam_convert(args: &[String]) -> Result<i32> {
     let mut format = ConversionFormat::MacOsApp;
     let mut output_path: Option<PathBuf> = None;
     let mut precompile_shaders = true;
+    let mut allow_steam_ipc = false;
     let mut bundle_msc = false;
     let mut emit_static_aot = true;
     let mut shader_limit: Option<usize> = None;
@@ -470,6 +475,7 @@ pub fn cmd_steam_convert(args: &[String]) -> Result<i32> {
                 // Self-contained copy into `Contents/Resources/Game` is always enabled.
             }
             "--no-shaders" => precompile_shaders = false,
+            "--allow-steam-ipc" => allow_steam_ipc = true,
             "--bundle-msc" => bundle_msc = true,
             "--no-static-aot" => emit_static_aot = false,
             "--gpu-family" => {
@@ -589,6 +595,7 @@ pub fn cmd_steam_convert(args: &[String]) -> Result<i32> {
         None
     };
     let opts = SteamConvertOptions {
+        allow_steam_ipc,
         bundle_msc,
         vulkan,
         precompiled: precompiled.then_some(release),

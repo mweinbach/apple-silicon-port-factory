@@ -87,6 +87,7 @@ impl ConversionFormat {
 /// Options for one-click converting an installed Steam game or Windows `.exe` directory.
 #[derive(Debug, Clone)]
 pub struct SteamConvertOptions {
+    pub allow_steam_ipc: bool,
     pub bundle_msc: bool,
     pub precompiled: Option<PrecompiledOptions>,
     pub vulkan: Option<super::VulkanOptions>,
@@ -815,6 +816,11 @@ pub fn convert_steam_game_with_kit(
     convert_game(&BuildTools::Kit(&kit), manifest, opts, None)
 }
 
+pub(super) fn validate_steam_ipc(steam: bool, sealed: bool) -> Result<()> {
+    anyhow::ensure!(!sealed && steam, "--allow-steam-ipc requires an unsealed macOS Steam app with a numeric AppID");
+    Ok(())
+}
+
 pub(super) fn convert_game(
     tools: &BuildTools<'_>,
     explicit_manifest: Option<&Path>,
@@ -823,6 +829,9 @@ pub(super) fn convert_game(
 ) -> Result<SteamConvertResult> {
     let workspace_root = tools.root();
     let sealed = opts.precompiled.is_some() || opts.vulkan.is_some();
+    if opts.allow_steam_ipc {
+        validate_steam_ipc(opts.format == ConversionFormat::MacOsApp, sealed)?;
+    }
     anyhow::ensure!(
         !sealed || !opts.bundle_msc,
         "sealed apps cannot include --bundle-msc"
@@ -1048,6 +1057,9 @@ pub(super) fn convert_game(
         .name
         .clone()
         .unwrap_or_else(|| plan.clean_title.clone());
+    if opts.allow_steam_ipc {
+        validate_steam_ipc(plan.manifest.steam_app_id.is_some(), sealed)?;
+    }
     let store_label = plan.manifest.store.clone();
     let resolved_steam_app_id = plan.manifest.steam_app_id.as_deref();
     let primary_exe = resolved_entry.install_dir.join(&plan.exe_rel);
@@ -1216,6 +1228,7 @@ pub(super) fn convert_game(
                 opts.precompile_shaders,
                 shader_limit,
                 opts.emit_static_aot,
+                opts.allow_steam_ipc,
                 opts.bundle_msc,
                 opts.bundle_shader_cache_from.as_deref(),
                 pso_manifest_from.as_deref(),
@@ -1305,6 +1318,7 @@ fn package_macos_game_bundle(
     precompile_shaders: bool,
     shader_limit: usize,
     emit_static_aot: bool,
+    allow_steam_ipc: bool,
     bundle_msc: bool,
     bundle_shader_cache_from: Option<&Path>,
     pso_manifest_from: Option<&Path>,
@@ -1741,7 +1755,9 @@ fn package_macos_game_bundle(
     let runner_bin_dst = macos_dir.join("port-runner");
     if runner_bin_dst.is_file() {
         set_executable_mode(&runner_bin_dst)?;
-        codesign_macos_target(&runner_bin_dst, &sign_opts, Some(&runtime_ent_path), true)?;
+        let runner_ent_path = ent_tmp.path().join("runner.entitlements");
+        fs::write(&runner_ent_path, crate::bundle_common::runner_entitlements(allow_steam_ipc))?;
+        codesign_macos_target(&runner_bin_dst, &sign_opts, Some(&runner_ent_path), true)?;
     }
     let nested_sign_secs = t_sign.elapsed().as_secs_f64();
     let package = staged_vulkan

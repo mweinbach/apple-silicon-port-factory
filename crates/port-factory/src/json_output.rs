@@ -1398,6 +1398,7 @@ pub fn bundle_verify_item_json(rep: &BundleVerifyReport) -> JsonValue {
         .count();
     JsonObj::new()
         .str("app_path", rep.app_path.display().to_string())
+        .str("steam_ipc", rep.steam_ipc)
         .opt_str("gpu_family", rep.gpu_family.map(|v| format!("{v:?}")))
         .bool("passed", rep.passed())
         .usize("pass_count", pass_count)

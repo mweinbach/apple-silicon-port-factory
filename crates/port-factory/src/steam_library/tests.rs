@@ -66,6 +66,7 @@ fn make_temp_dir(tag: &str) -> TempDirGuard {
 fn precompiled_rejects_partial_or_mixed_exports_before_staging() {
     let tmp = make_temp_dir("precompiled_options");
     let base = SteamConvertOptions {
+        allow_steam_ipc: false,
         bundle_msc: false,
         target: "unused".into(),
         format: ConversionFormat::MacOsApp,
@@ -1823,6 +1824,7 @@ args = "-epicuserid=Default-Epic-User -lang=en"
     fs::create_dir_all(stale.parent().unwrap()).unwrap();
     fs::write(&stale, "old").unwrap();
     let mut options = SteamConvertOptions {
+        allow_steam_ipc: false,
         bundle_msc: true,
         vulkan: None,
         precompiled: None,
@@ -1986,6 +1988,7 @@ fn steam_convert_sanitizes_bundled_acquire_manifests_and_gates_non_steam_numeric
     let res = convert_steam_game(
         &fake_ws,
         &SteamConvertOptions {
+            allow_steam_ipc: false,
             bundle_msc: false,
             vulkan: None,
             precompiled: None,

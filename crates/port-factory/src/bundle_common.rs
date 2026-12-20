@@ -1413,6 +1413,17 @@ pub fn generate_macos_runtime_entitlements_plist() -> &'static str {
 "#
 }
 
+pub(crate) const LIBRARY_VALIDATION_EXCEPTION: &str = "com.apple.security.cs.disable-library-validation";
+
+pub(crate) fn runner_entitlements(allow_steam_ipc: bool) -> String {
+    let base = generate_macos_runtime_entitlements_plist();
+    if allow_steam_ipc {
+        base.replace("</dict>", &format!("    <key>{LIBRARY_VALIDATION_EXCEPTION}</key><true/>\n</dict>"))
+    } else {
+        base.to_owned()
+    }
+}
+
 /// Code-signing configuration for macOS `.app` bundles.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MacOsSignOptions {
