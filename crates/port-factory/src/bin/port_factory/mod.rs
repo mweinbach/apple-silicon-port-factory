@@ -93,10 +93,13 @@ pub fn usage() -> ! {
                                                 Inspect, export, offline-prewarm portable PsoManifest recipes into MTL4Archive, and verify 100% archive hits\n\
            aot-static-obj [PE_OR_AOT] --out <DIR_OR_O> [--platform ios|ios-sim|macos] [--manifest FILE] [--game-dir DIR] [--max-funcs N]\n\
                                                 Compile PE or v5 .aot into Apple-signed ARM64 Mach-O .aot.o object(s) (zero MAP_JIT)\n\
-           ios-bundle <PE_OR_DIR_OR_TOML> --out <PATH.app|PATH.ipa> [--target device|sim] [--title NAME] [--bundle-id ID] [--exe NAME] [--manifest FILE] [--release] [--deployment-target 17.0] [--no-static-aot] [--aot-max-funcs N] [--extra-aot-obj FILE.o] [--no-precompile-shaders] [--shader-manifest DIR] [--pso-manifest DIR] [--bundle-shader-cache [DIR]] [--optimize-storage none|lossless|high|compact] [--hevc-videos] [--no-hevc-videos] [--video-max-height N] [--video-bitrate KBPS] [--max-tex-dim N] [--strip-unused-dlls] [--keep-lang CODE] [--strip-dlc] [--opt-jobs N] [--opt-dry-run] [--sign ID] [--provisioning-profile FILE] [--xcode-project]\n\
+           ios-bundle <PE_OR_DIR_OR_TOML> --out <PATH.app|PATH.ipa> [--target device|sim] [--title NAME] [--bundle-id ID] [--exe NAME] [--manifest FILE] [--debug|--release] [--deployment-target 26.0] [--team ID] [--device ID] [--install] [--launch] [--memory-entitlements] [--allow-adhoc] [--no-static-aot] [--aot-max-funcs N] [--extra-aot-obj FILE.o] [--no-precompile-shaders] [--shader-manifest DIR] [--pso-manifest DIR] [--bundle-shader-cache [DIR]] [--optimize-storage none|lossless|high|compact] [--hevc-videos] [--no-hevc-videos] [--video-max-height N] [--video-bitrate KBPS] [--max-tex-dim N] [--strip-unused-dlls] [--keep-lang CODE] [--strip-dlc] [--opt-jobs N] [--opt-dry-run] [--sign ID] [--provisioning-profile FILE] [--xcode-project]\n\
                                                 One-command iOS / iOS Simulator .app or .ipa packager with signed static .aot.o, Tier-1 shaders & optional storage optimization\n\
                                                 For native cache-only shaders set PORT_SHADER_COMPILER=native and pass --deployment-target 26.0 and --shader-manifest DIR and/or --pso-manifest DIR (SM1-3 and OpenGL recipes)\n\
-           ios-verify <PATH.app|PATH.ipa> [--json]\n\
+           ios-devices [--json]\n\
+           ios-identities [--json]\n\
+           ios-install <PATH.app> --device ID [--launch] [--bundle-id ID] [--json]\n\
+           ios-verify <PATH.app|PATH.ipa> [--allow-adhoc] [--json]\n\
                                                 Verify an iOS .app bundle or .ipa archive (exit 4 on failure)\n\
            optimize-assets <SRC_DIR> --out <DST_DIR> [--profile lossless|high|compact] [--manifest FILE] [--hevc-videos] [--no-hevc-videos] [--video-max-height N] [--video-bitrate KBPS] [--max-tex-dim N] [--strip-unused-dlls] [--keep-lang CODE] [--strip-dlc] [--jobs N] [--dry-run]\n\
                                                 Optimize any Windows game directory for Apple Silicon / iOS storage (HEVC Bink2, DDS mip cap, DLL strip, game repacker)\n\
@@ -119,7 +122,7 @@ pub fn usage() -> ! {
                                                 For direct Vulkan app playback pass --vulkan-store DIR or --vulkan-capture DIR, plus --moltenvk FILE and --moltenvk-notices FILE. Both directories together check an imported store against the capture. PORT_SHADER_TARGET selects the exact deployment. Combine with --precompiled-shaders for Direct3D\n\
            steam-port <APPID_OR_NAME> [--qr | --user ACCOUNT] [--validate] [--skip-download] [--shader-limit N] [--no-shaders] [--no-static-aot] [--out PATH.app] [--copy-to /Volumes/SSD] [--dry-run]\n\
                                                 Full end-to-end pipeline: Steam download -> .app bundle -> verify -> optional SSD copy\n\
-           bundles [--json]                     List packaged .app bundles and mounted external SSDs\n\
+           bundles [--json]                     List macOS and iOS .app/.ipa bundles and mounted external SSDs\n\
            bundle-verify <PATH.app...> [--full] [--json]\n\
                                                 Verify an .app bundle is self-contained and portable (--full forces parallel re-hash; exit 4 on failure)\n\
            bundle-export <PATH.app> <DEST> [--force]\n\

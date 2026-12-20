@@ -10,7 +10,7 @@ iPhone or iPad (zero `MAP_JIT` pages):
 cargo runner-build
 
 # 2. Build release aarch64-apple-ios static library (target-cpu=apple-a14 in .cargo/config.toml)
-IPHONEOS_DEPLOYMENT_TARGET=17.0 cargo ios-lib
+IPHONEOS_DEPLOYMENT_TARGET=26.0 cargo ios-lib
 # Output: target/aarch64-apple-ios/release/libport_loader.a
 
 # 3. Regenerate signed static ARM64 .aot.o objects for the game PE + mapped DLLs
@@ -67,8 +67,7 @@ lockstep whenever changing signatures:
 | `port_static_aot_register_desc` / `port_ios_register_static_aot` | Registers signed static ARM64 `.aot.o` descriptors before `main()` |
 
 Required iOS frameworks: `Metal`, `QuartzCore`, `UIKit`, `Foundation`, `CoreFoundation`,
-`AudioToolbox`, `AVFAudio`, `GameController`, `CoreHaptics`, `Security`, `-lz` (`MetalFX` is loaded
-via `dlopen` at runtime so iOS Simulator builds never fail linking it).
+`AudioToolbox`, `AVFAudio`, `GameController`, `CoreHaptics`, `Security`, `-lz` (`MetalFX` is weak-linked on device and omitted on Simulator).
 
 ## 3. Storage Optimizer & `KB2v` Hardware-HEVC Container (`storage_opt.rs`, `bink2-codec`)
 

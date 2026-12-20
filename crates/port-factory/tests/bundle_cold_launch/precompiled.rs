@@ -464,7 +464,7 @@ fn package_ios_for_device_and_simulator() {
     let unsupported = dir.join("unsupported.app");
     fails(
         factory(dir, "native")
-            .arg("ios-bundle")
+            .args(["ios-bundle", "--allow-adhoc"])
             .arg(dir.join("Game/ColdTest.exe"))
             .args(["--deployment-target", "26.0", "--pso-manifest"])
             .arg(dir.join("recipes"))
@@ -476,7 +476,7 @@ fn package_ios_for_device_and_simulator() {
     for (target, platform) in [("device", Platform::Ios), ("sim", Platform::IosSimulator)] {
         let only = dir.join(format!("pair-{target}.app"));
         run(factory(dir, "native")
-            .arg("ios-bundle")
+            .args(["ios-bundle", "--allow-adhoc"])
             .arg(dir.join("Game/ColdTest.exe"))
             .args([
                 "--target",
@@ -500,7 +500,7 @@ fn package_ios_for_device_and_simulator() {
         assert_eq!(pair.producers["naga"], 3);
         let app = dir.join(format!("{target}.app"));
         run(factory(dir, "native")
-            .arg("ios-bundle")
+            .args(["ios-bundle", "--allow-adhoc"])
             .arg(dir.join("Game/ColdTest.exe"))
             .args([
                 "--target",
@@ -514,7 +514,7 @@ fn package_ios_for_device_and_simulator() {
             .arg(&pairs)
             .arg("--out")
             .arg(&app));
-        run(factory(dir, "native").arg("ios-verify").arg(&app));
+        run(factory(dir, "native").args(["ios-verify", "--allow-adhoc"]).arg(&app));
         let report = Bundle::verify_for(&app.join("ShaderCache"), platform).unwrap();
         assert_eq!(report.producers["native-dxbc"], 1);
         assert_eq!(report.producers["native-sm1-3"], 2);
@@ -524,7 +524,7 @@ fn package_ios_for_device_and_simulator() {
         assert_ne!(report.bundle.gpu_family, 0);
         let imported = dir.join(format!("imported-{target}.ipa"));
         run(factory(dir, "native")
-            .arg("ios-bundle")
+            .args(["ios-bundle", "--allow-adhoc"])
             .arg(dir.join("Game/ColdTest.exe"))
             .args([
                 "--target",
@@ -536,11 +536,11 @@ fn package_ios_for_device_and_simulator() {
             .arg(app.join("ShaderCache"))
             .arg("--out")
             .arg(&imported));
-        run(factory(dir, "native").arg("ios-verify").arg(&imported));
+        run(factory(dir, "native").args(["ios-verify", "--allow-adhoc"]).arg(&imported));
         let wrong = dir.join("wrong.app");
         fails(
             factory(dir, "native")
-                .arg("ios-bundle")
+                .args(["ios-bundle", "--allow-adhoc"])
                 .arg(dir.join("Game/ColdTest.exe"))
                 .args([
                     "--target",

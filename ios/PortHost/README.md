@@ -50,10 +50,10 @@ Reference UIKit / `CAMetalLayer` wrapper that embeds the universal Apple runtime
 
 ```sh
 # iOS device (ARM64)
-IPHONEOS_DEPLOYMENT_TARGET=17.0 cargo ios-lib
+IPHONEOS_DEPLOYMENT_TARGET=26.0 cargo ios-lib
 
 # iOS Simulator (Apple Silicon Mac)
-IPHONEOS_DEPLOYMENT_TARGET=17.0 cargo ios-sim-lib
+IPHONEOS_DEPLOYMENT_TARGET=26.0 cargo ios-sim-lib
 ```
 
 Static library output:
@@ -63,12 +63,12 @@ Static library output:
 Link against these system libraries & frameworks in Xcode:
 - Frameworks: `Metal`, `QuartzCore`, `UIKit`, `Foundation`, `CoreFoundation`,
   `AudioToolbox`, `AVFAudio`, `GameController`, `CoreHaptics`, `Security`
-  (`MetalFX` is loaded dynamically via `dlopen` at runtime when present on device; not required for iOS Simulator)
+  (`MetalFX` is weak-linked on device and omitted on Simulator)
 - Libraries: `libz` (`-lz`)
 
 Configure Xcode build settings:
 - Objective-C Bridging Header: `ios/PortHost/PortHost-Bridging-Header.h`
-- Code Signing Entitlements: `ios/PortHost/PortHost.entitlements`
+- Optional large-memory entitlements for provisioned devices only: `ios/PortHost/PortHost.entitlements`
 - Library Search Paths: `target/aarch64-apple-ios/release` (or simulator path)
 - Set `ENABLE_DEBUG_DYLIB = NO` to link the runtime into the main executable.
 - For a manual ARM64 link, add each line below to **Other Linker Flags**.
@@ -114,33 +114,49 @@ and pass `-Wl,-force_load,$(SRCROOT)/libgame_aot.a` in Xcode *Other Linker Flags
 loader maps each PE image at runtime, it prefers the module's compiled base address and binds
 its signed `__TEXT` code automatically with zero `MAP_JIT` pages.
 
-## One-Command iOS `.app` / `.ipa` Bundler (Milestone #3)
+## Build, verify and install
 
-Package any Windows x86-64 `.exe` or game directory into a self-contained iOS device `.ipa`
-or iOS Simulator `.app` (with `libport_loader.a`, statically linked signed `.aot.o` code,
-portable Tier-1 `ShaderCache/`, `game.toml`, `Info.plist`, and code signature) in one command:
+The default output is a Release `.app` for iOS 26.0 or later. Use `--debug` for development
+or specify an `.ipa` output for export. Building an archive verifies the staged app before
+zipping it. Only standalone verification of an archive extracts the payload.
 
 ```sh
-# Build a signed iOS device .ipa archive (+ optional XcodeGen project.yml)
-cargo opsdb -- ios-bundle /path/to/Game.exe \
-  --target device \
-  --out out/ios/MyGame.ipa \
-  --bundle-shader-cache \
-  --release \
-  --xcode-project
-
-# Build an Apple Silicon iOS Simulator .app bundle
-cargo opsdb -- ios-bundle /path/to/Game.exe \
-  --target sim \
-  --out out/ios/MyGame.app
-
-# Verify any .app or .ipa bundle (ARM64 iOS Mach-O, static AOT count, zero macOS leaks / .mtl4a bloat)
-cargo opsdb -- ios-verify out/ios/MyGame.ipa
+cargo opsdb -- ios-devices --json
+cargo opsdb -- ios-identities --json
+cargo opsdb -- ios-bundle /path/to/Game --team "$TEAM_ID" --device "$UDID" \
+  --out out/ios/Game.app --install --launch
+cargo opsdb -- ios-verify out/ios/Game.app
+cargo opsdb -- ios-install out/ios/Game.app --device "$UDID" --launch --json
 ```
 
-For real iOS device sideloading or TestFlight, pass `--sign "Apple Development: ..."` and
-`--provisioning-profile /path/to/profile.mobileprovision` (or open the generated `.project.yml`
-with XcodeGen / Xcode).
+Select the full Xcode installation and sign in under Xcode Accounts. Unlock the paired phone
+and enable Developer Mode. Use either the CoreDevice identifier or UDID. The JSON envelope
+contains `data.devices` or `data.identities`. Transport and state use CoreDevice values,
+including `wired`, `localNetwork` and `unavailable`. Unknown free space is null. Team IDs are
+inferred from installed provisioning profiles whose developer certificates match the identity.
+
+* `--team` uses the checked-in PortHost Xcode project to stage the prelinked executable
+  and resources and let Xcode manage provisioning and signing. It enables provisioning
+  updates and device registration. Omit `--device` for a generic iOS build.
+* For manual signing pass `--sign "$IDENTITY"` and `--provisioning-profile "$PROFILE"`.
+  Use the full certificate name or SHA-1 from `ios-identities`. The profile must authorize
+  the certificate, app ID, requested capabilities and selected device.
+* Personal Teams should use the default minimal entitlements. They cannot provision the
+  extended memory capabilities. Use `--memory-entitlements` only with a team and profile
+  authorized for both increased memory and extended virtual addressing.
+* `--target sim` is ad-hoc signed and omits device-only entitlements. For offline device
+  checks only, pass `--allow-adhoc` to both `ios-bundle` and `ios-verify`. This still
+  requires a valid code signature. Ad-hoc device apps cannot be installed.
+* `--xcode-project` additionally exports a separate XcodeGen spec, persistent AOT objects
+  and references to the final app. For an IPA it keeps a sibling resources app. The normal
+  build and install commands have no XcodeGen dependency.
+
+PortHost shows startup progress until first presentation, and displays boot errors with a
+copyable path to `Documents/Logs/port-runner.log`. Saves use the container's Translator
+directory. Mutable caches live in `Library/Caches`. The bundled shader cache is read-only.
+Scene deactivation gates Metal commits and presentation. Background entry waits up to
+500 ms for pending Metal 4 feedback and logs a timeout. Test suspension, route changes,
+interruptions and resumption on the target device before relying on them.
 
 ## Current Execution Status (Milestones #1–#3)
 

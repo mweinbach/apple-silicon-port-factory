@@ -506,7 +506,7 @@ fn find_or_build_repacker(workspace_root: Option<&Path>, bin_name: &str) -> Resu
     Ok(PathBuf::from(bin_name))
 }
 
-fn dir_size_bytes(dir: &Path) -> u64 {
+pub(crate) fn dir_size_bytes(dir: &Path) -> u64 {
     let mut sum = 0u64;
     let Ok(rd) = fs::read_dir(dir) else {
         return 0;
@@ -731,7 +731,7 @@ pub fn optimize_game_assets(
 
                 // Default: copy file unchanged
                 if !opts.dry_run {
-                    if let Err(e) = fs::copy(sp, &dp) {
+                    if let Err(e) = crate::bundle_common::clone_or_copy(sp, &dp) {
                         *first_err.lock().unwrap() = Some(e.into());
                         return;
                     }

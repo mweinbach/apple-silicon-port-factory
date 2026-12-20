@@ -583,6 +583,9 @@ pub fn port_steam_game(workspace_root: &Path, opts: &SteamPortOptions) -> Result
 /// Summary of a packaged macOS `.app` bundle managed by Port Factory.
 #[derive(Debug, Clone)]
 pub struct PackagedBundleInfo {
+    pub platform: String,
+    pub signing: String,
+    pub bundle_id: String,
     pub name: String,
     pub path: PathBuf,
     pub runtime: String,
@@ -595,9 +598,38 @@ pub struct PackagedBundleInfo {
     pub size_bytes: u64,
 }
 
+// Listing an IPA must not inflate its game payload. Signature presence is
+// advisory here. Only ios-verify verifies the complete signed resource seal.
+fn bundle_metadata(app: &Path) -> (String, String, String, usize) {
+    let ipa = app.is_file();
+    let mac = app.join("Contents").is_dir();
+    let info = if ipa {
+        Command::new("/usr/bin/unzip").arg("-p").arg(app).arg("Payload/*.app/Info.plist")
+            .output().ok().and_then(|out| plist::Value::from_reader(std::io::Cursor::new(out.stdout)).ok())
+    } else {
+        plist::Value::from_file(app.join(if mac { "Contents/Info.plist" } else { "Info.plist" })).ok()
+    };
+    let key = |name: &str| info.as_ref()?.as_dictionary()?.get(name)?.as_string();
+    let platform = if mac { "macOS" } else if key("DTPlatformName") == Some("iphonesimulator") {
+        "iOS Simulator"
+    } else { "iOS" };
+    let signing = if ipa {
+        if Command::new("/usr/bin/unzip").arg("-Z1").arg(app)
+            .arg("Payload/*.app/_CodeSignature/CodeResources").output().is_ok_and(|o| o.status.success()) {
+            "signature present (unchecked)"
+        } else { "signature missing" }
+    } else if crate::ios_bundle::is_adhoc(app) {
+        "ad-hoc"
+    } else if Command::new("codesign").arg("-dv").arg(app).output().is_ok_and(|o|o.status.success()) {
+        "signed (unchecked)"
+    } else { "unsigned" };
+    (platform.into(), signing.into(), key("CFBundleIdentifier").unwrap_or_default().into(),
+        key(crate::static_aot::PLIST_KEY).and_then(|s|s.parse().ok()).unwrap_or(0))
+}
+
 /// Enumerate packaged `.app` bundles in `<workspace>/out/apps/` and `~/Games/PortFactory/Apps/`.
 pub fn list_packaged_bundles(workspace_root: &Path) -> Vec<PackagedBundleInfo> {
-    let mut dirs = vec![default_apps_dir(workspace_root)];
+    let mut dirs = vec![default_apps_dir(workspace_root), workspace_root.join("out/ios")];
     if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
         let user_apps = home.join("Games/PortFactory/Apps");
         if user_apps.is_dir() && !dirs.contains(&user_apps) {
@@ -615,7 +647,7 @@ pub fn list_packaged_bundles(workspace_root: &Path) -> Vec<PackagedBundleInfo> {
             .flatten()
             .map(|e| e.path())
             .filter(|p| {
-                p.is_dir()
+                p.is_file() && p.extension().is_some_and(|e|e=="ipa") || p.is_dir()
                     && p.extension()
                         .and_then(|s| s.to_str())
                         .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
@@ -633,7 +665,10 @@ pub fn list_packaged_bundles(workspace_root: &Path) -> Vec<PackagedBundleInfo> {
             let fw = contents.join("Frameworks");
             let res = contents.join("Resources");
 
-            let runtime = if macos.join("port-runner").is_file() {
+            let (platform, signing, bundle_id, static_modules) = bundle_metadata(&app);
+            let runtime = if platform != "macOS" {
+                "PortHost".to_string()
+            } else if macos.join("port-runner").is_file() {
                 "port-runner".to_string()
             } else if macos.join("aw2-loader").is_file() {
                 "aw2-loader".to_string()
@@ -644,6 +679,7 @@ pub fn list_packaged_bundles(workspace_root: &Path) -> Vec<PackagedBundleInfo> {
                 "unknown".to_string()
             };
 
+            let res = if platform == "macOS" { res } else { app.clone() };
             let game_exe = fs::read_to_string(res.join("game.toml"))
                 .ok()
                 .and_then(|s| GameManifest::parse(&s).exe)
@@ -677,11 +713,14 @@ pub fn list_packaged_bundles(workspace_root: &Path) -> Vec<PackagedBundleInfo> {
 
             out.push(PackagedBundleInfo {
                 name,
-                size_bytes: dir_size_bytes_shallow_fast(&app),
+                size_bytes: if app.is_file() { app.metadata().map_or(0, |m|m.len()) } else { dir_size_bytes_shallow_fast(&app) },
+                aot_modules: if platform == "macOS" { aot_modules } else { static_modules },
+                platform,
+                signing,
+                bundle_id,
                 path: app,
                 runtime,
                 game_exe,
-                aot_modules,
                 has_metal_irconverter: fw.join("libmetalirconverter.dylib").is_file(),
                 has_dxilconv: fw.join("libdxilconv.dylib").is_file(),
                 has_moltenvk: fw.join("libMoltenVK.dylib").is_file(),

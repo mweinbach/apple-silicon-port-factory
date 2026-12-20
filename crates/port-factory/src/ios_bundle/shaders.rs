@@ -3,7 +3,7 @@
 
 use super::{IosBundleOptions, IosTarget};
 use crate::{
-    bundle_common::{build_host_port_runner, copy_portable_shader_cache, TempDirGuard},
+    bundle_common::{copy_portable_shader_cache, TempDirGuard},
     pso_prewarm::{check_package_target, checked_runner_prewarm_json, package_policy, IsolatedBuild},
 };
 use anyhow::{bail, ensure, Context, Result};
@@ -91,9 +91,10 @@ impl Input {
         opts: &IosBundleOptions,
         game: &Path,
         root: &Path,
+        runner: Option<&Path>,
     ) -> Result<VerifiedBundle> {
         let (profile, source_index) = match self {
-            Self::Capture => (cross_compile(opts, game, root)?, None),
+            Self::Capture => (cross_compile(opts, game, root, runner.context("missing host runner")?)?, None),
             Self::Import(sealed) => {
                 // Rebind the copied libraries to the destination game.toml.
                 let index = fs::read_to_string(sealed.bundle.root.join(precompiled::INDEX))?;
@@ -247,7 +248,7 @@ fn capture(opts: &IosBundleOptions, root: &Path, work: &Path) -> Result<Capture>
     }
 }
 
-fn cross_compile(opts: &IosBundleOptions, game: &Path, root: &Path) -> Result<Bundle> {
+fn cross_compile(opts: &IosBundleOptions, game: &Path, root: &Path, runner: &Path) -> Result<Bundle> {
     let platform = opts.target.shader_platform();
     let [major, minor, _] = os_version(&opts.deployment_target)?;
     let target = format!("{}-{major}.{minor}", platform.as_str());
@@ -260,7 +261,6 @@ fn cross_compile(opts: &IosBundleOptions, game: &Path, root: &Path) -> Result<Bu
         family,
     } = capture(opts, root, work.path())?;
 
-    let runner = build_host_port_runner(&opts.workspace_root)?;
     let build = IsolatedBuild {
         home: work.path().to_owned(),
         policy: CompilerPolicy::Native,
@@ -268,7 +268,7 @@ fn cross_compile(opts: &IosBundleOptions, game: &Path, root: &Path) -> Result<Bu
         utility_export: Some(work.path().join("utilities")),
     };
     let run = |namespace: Option<&str>| {
-        let mut cmd = build.runner(&runner, namespace);
+        let mut cmd = build.runner(runner, namespace);
         build.request_input(&mut cmd, &manifest, namespace.is_some());
         // Both passes check the same destination libraries. The Mac cannot
         // open an iPhoneOS or simulator library on its own Metal device.

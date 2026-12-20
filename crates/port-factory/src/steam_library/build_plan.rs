@@ -188,7 +188,7 @@ pub(super) fn merge_launch(manifest: &mut GameManifest, acq: Option<&AcquireMani
     manifest.args = format_game_toml_args(&args);
 }
 
-pub(super) fn valid_exe(root: &Path, rel: &str) -> Option<PathBuf> {
+pub(crate) fn valid_exe(root: &Path, rel: &str) -> Option<PathBuf> {
     let rel = rel.replace('\\', "/");
     if !is_safe_relative_path(&rel) {
         return None;

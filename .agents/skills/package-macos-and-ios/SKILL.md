@@ -58,7 +58,7 @@ linked directly into signed `__TEXT`:
 ```sh
 # 1. Build universal runner + release iOS static library
 cargo runner-build
-IPHONEOS_DEPLOYMENT_TARGET=17.0 cargo ios-lib       # target/aarch64-apple-ios/release/libport_loader.a
+IPHONEOS_DEPLOYMENT_TARGET=26.0 cargo ios-lib       # target/aarch64-apple-ios/release/libport_loader.a
 # (Or `cargo ios-sim-lib` for Apple Silicon iOS Simulator)
 
 # 2. Emit signed static ARM64 .aot.o objects (multi-bank GOT veneers, zero BRANCH26)
@@ -105,6 +105,6 @@ cargo opsdb -- bundle-verify out/apps/MyGame.app
 cargo opsdb -- ios-verify out/ios/MyGame.ipa
 cargo test -p port-factory --test bundle_cold_launch --target aarch64-apple-darwin -- --test-threads=1
 cargo test -p bink2-codec --target aarch64-apple-darwin
-IPHONEOS_DEPLOYMENT_TARGET=17.0 cargo ios-sim-lib
+IPHONEOS_DEPLOYMENT_TARGET=26.0 cargo ios-sim-lib
 cargo factory-test -- --test-threads=1
 ```

@@ -5,7 +5,7 @@ use super::{emit_json, usage_err, workspace_root, ArgCursor};
 use anyhow::{bail, Context, Result};
 use port_factory::bundle_common::find_or_build_host_port_runner;
 use port_factory::ios_bundle::{
-    build_ios_bundle, format_ios_bundle_verify_report, verify_ios_bundle, IosBundleOptions,
+    build_ios_bundle, format_ios_bundle_verify_report, device, signing, verify_with_options, IosBundleOptions,
     IosTarget,
 };
 use port_factory::json_output::{
@@ -412,6 +412,62 @@ pub fn cmd_aot_static_obj(args: &[String]) -> Result<i32> {
     Ok(exit_codes::OK)
 }
 
+pub fn cmd_ios_device(command: &str, args: &[String]) -> Result<i32> {
+    let mut json = false;
+    let mut launch = false;
+    let mut bundle_id = None;
+    let mut id = None;
+    let mut app = None;
+    let mut cur = ArgCursor::new(args);
+    while let Some(arg) = cur.next() {
+        match arg {
+            "--json" => json = true,
+            _ if command != "ios-install" => return Err(usage_err(format!("unexpected argument {arg}"))),
+            "--device" => id = Some(cur.next_or_err("--device requires ID")?),
+            "--launch" => launch = true,
+            "--bundle-id" => bundle_id = Some(cur.next_or_err("--bundle-id requires ID")?),
+            p if !p.starts_with('-') && app.is_none() => app = Some(PathBuf::from(p)),
+            _ => return Err(usage_err(format!("unexpected argument {arg}"))),
+        }
+    }
+    let data = match command {
+        "ios-devices" => {
+            let devices = device::list()?;
+            if !json {
+                for d in &devices {
+                    println!("{} ({}, {}, {} {}) {} / {} | {} {} tunnel={} {} Developer Mode={} free={:?}",
+                        d.name,d.model,d.fidelity,d.platform,d.os_version,d.identifier,d.udid,d.state,
+                        d.transport,d.tunnel,d.pairing,d.developer_mode,d.free_bytes);
+                }
+            }
+            serde_json::json!({"devices":devices})
+        }
+        "ios-identities" => {
+            let identities = signing::identities()?;
+            if !json {
+                for i in &identities {
+                    println!("{}  {}  teams={}", i.sha1, i.name, i.team_ids.join(","));
+                }
+            }
+            serde_json::json!({"identities":identities})
+        }
+        _ => {
+            let app = app.context("ios-install requires PATH.app")?;
+            let id = id.context("ios-install requires --device ID")?;
+            let bundle = device::install(&app, id, launch, bundle_id)?;
+            if !json {
+                println!("Installed {bundle} on {id} (launch requested: {launch})");
+            }
+            serde_json::json!({"bundle_id":bundle,"device":id,"installed":true,"launched":launch})
+        }
+    };
+    if json {
+        let value = port_factory::json_output::parse_json(&data.to_string()).map_err(anyhow::Error::msg)?;
+        return Ok(emit_json(&JsonEnvelope::ok(command, value)));
+    }
+    Ok(exit_codes::OK)
+}
+
 pub fn cmd_ios_bundle(args: &[String]) -> Result<i32> {
     let mut source: Option<PathBuf> = None;
     let mut out_path: Option<PathBuf> = None;
@@ -420,8 +476,14 @@ pub fn cmd_ios_bundle(args: &[String]) -> Result<i32> {
     let mut bundle_id: Option<String> = None;
     let mut exe_override: Option<String> = None;
     let mut manifest_override: Option<PathBuf> = None;
-    let mut release = false;
-    let mut deployment_target = "17.0".to_string();
+    let mut release = true;
+    let mut deployment_target = "26.0".to_string();
+    let mut team = None;
+    let mut device_id = None;
+    let mut install = false;
+    let mut launch = false;
+    let mut memory = false;
+    let mut allow_adhoc = false;
     let mut emit_static_aot = true;
     let mut aot_max_funcs = 0usize;
     let mut extra_aot_objs: Vec<PathBuf> = Vec::new();
@@ -452,6 +514,14 @@ pub fn cmd_ios_bundle(args: &[String]) -> Result<i32> {
                 manifest_override = Some(cur.next_path_or_err("--manifest requires FILE")?)
             }
             "--release" => release = true,
+            "--debug" => release = false,
+            "--team" => team = Some(cur.next_or_err("--team requires ID")?.to_owned()),
+            "--device" => device_id = Some(cur.next_or_err("--device requires ID")?.to_owned()),
+            "--install" => install = true,
+            "--launch" => { install = true; launch = true; }
+            "--memory-entitlements" => memory = true,
+            "--no-memory-entitlements" => memory = false,
+            "--allow-adhoc" => allow_adhoc = true,
             "--deployment-target" => {
                 deployment_target = cur
                     .next_or_err("--deployment-target requires VER")?
@@ -557,15 +627,18 @@ pub fn cmd_ios_bundle(args: &[String]) -> Result<i32> {
             .and_then(|s| s.to_str())
             .filter(|s| !s.is_empty())
             .unwrap_or("PortHost");
-        let ext = if target == IosTarget::Device {
-            "ipa"
-        } else {
-            "app"
-        };
-        PathBuf::from(format!("out/ios/{stem}.{ext}"))
+        PathBuf::from(format!("out/ios/{stem}.app"))
     });
+    if install && (device_id.is_none() || target != IosTarget::Device ||
+        out_path.extension().is_none_or(|e| e != "app") || allow_adhoc) {
+        bail!("--install/--launch requires --device ID and a signed device .app");
+    }
 
     let mut opts = IosBundleOptions::new(workspace_root(), source, out_path);
+    opts.team = team;
+    opts.device = device_id;
+    opts.memory_entitlements = memory;
+    opts.allow_adhoc = allow_adhoc;
     opts.target = target;
     opts.title_override = title_override;
     opts.bundle_id = bundle_id;
@@ -588,6 +661,9 @@ pub fn cmd_ios_bundle(args: &[String]) -> Result<i32> {
     }
 
     let rep = build_ios_bundle(&opts)?;
+    if install {
+        device::install(&rep.output_path, opts.device.as_deref().unwrap(), launch, Some(&rep.bundle_id))?;
+    }
     println!("=== iOS Bundle Built ===");
     println!("  Title              : {}", rep.title);
     println!("  Bundle ID          : {}", rep.bundle_id);
@@ -620,9 +696,11 @@ pub fn cmd_ios_bundle(args: &[String]) -> Result<i32> {
 pub fn cmd_ios_verify(args: &[String]) -> Result<i32> {
     let mut path: Option<PathBuf> = None;
     let mut json = false;
+    let mut allow_adhoc = false;
     for a in args {
         match a.as_str() {
             "--json" => json = true,
+            "--allow-adhoc" => allow_adhoc = true,
             s if s.starts_with('-') => return Err(usage_err(format!("unknown flag {s:?}"))),
             p if path.is_none() => path = Some(PathBuf::from(p)),
             other => return Err(usage_err(format!("unexpected argument {other:?}"))),
@@ -633,7 +711,7 @@ pub fn cmd_ios_verify(args: &[String]) -> Result<i32> {
             "usage: port-factory ios-verify <PATH.app|PATH.ipa> [--json]",
         ));
     };
-    let rep = verify_ios_bundle(&path)?;
+    let rep = verify_with_options(&path, allow_adhoc)?;
     let code = if rep.ok() {
         exit_codes::OK
     } else {
@@ -775,7 +853,7 @@ pub fn cmd_bundles(args: &[String]) -> Result<i32> {
         let data = bundles_list_data_json(&bundles, &vols);
         return Ok(emit_json(&JsonEnvelope::ok("bundles", data)));
     }
-    println!("=== Packaged macOS .app Bundles ({}) ===", bundles.len());
+    println!("=== Packaged macOS and iOS Bundles ({}) ===", bundles.len());
     for b in &bundles {
         let gb = (b.size_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
         let mut fws = Vec::new();
@@ -790,7 +868,7 @@ pub fn cmd_bundles(args: &[String]) -> Result<i32> {
         }
         println!(
             "  - {:24} {:>6.2} GiB | runtime={:20} | aot={} | fw=[{}] | {}",
-            format!("{}.app", b.name),
+            format!("{} {} {} {}", b.name, b.platform, b.bundle_id, b.signing),
             gb,
             b.runtime,
             b.aot_modules,

@@ -89,7 +89,7 @@ pub(crate) fn emitted_objects(dir: &Path, primary: &Path) -> Result<Vec<PathBuf>
     Ok(objects)
 }
 
-fn count_symbols(text: &str) -> Result<usize> {
+fn module_ids(text: &str) -> Result<BTreeSet<String>> {
     let mut descriptors = BTreeSet::new();
     let mut initializers = BTreeSet::new();
     for line in text.lines() {
@@ -112,10 +112,14 @@ fn count_symbols(text: &str) -> Result<usize> {
         descriptors == initializers,
         "unpaired static AOT descriptors and initializers"
     );
-    Ok(descriptors.len())
+    Ok(descriptors.into_iter().map(str::to_owned).collect())
 }
 
 pub(crate) fn linked_modules(exe: &Path) -> Result<usize> {
+    Ok(linked_module_ids(exe)?.len())
+}
+
+pub(crate) fn linked_module_ids(exe: &Path) -> Result<BTreeSet<String>> {
     let out = Command::new("xcrun")
         .args(["nm", "-gU", "-arch", "arm64"])
         .arg(exe)
@@ -127,7 +131,7 @@ pub(crate) fn linked_modules(exe: &Path) -> Result<usize> {
         exe.display(),
         String::from_utf8_lossy(&out.stderr)
     );
-    count_symbols(&String::from_utf8_lossy(&out.stdout))
+    module_ids(&String::from_utf8_lossy(&out.stdout))
 }
 
 pub(crate) fn check_count(actual: usize, expected: usize) -> Result<()> {
@@ -169,9 +173,9 @@ mod tests {
     #[test]
     fn signed_inventory_requires_matching_descriptor_and_initializer() {
         let pair = "123 S _port_static_aot_desc_a\n456 T _port_static_aot_init_a\n";
-        assert_eq!(count_symbols(pair).unwrap(), 1);
-        assert!(count_symbols(&pair.replace("init_a", "init_b")).is_err());
-        assert!(count_symbols(&pair.repeat(2)).is_err());
+        assert_eq!(module_ids(pair).unwrap().len(), 1);
+        assert!(module_ids(&pair.replace("init_a", "init_b")).is_err());
+        assert!(module_ids(&pair.repeat(2)).is_err());
         assert!(check_count(0, 0).is_err());
         assert!(check_count(1, 2).is_err());
         let plist = mark_plist("<plist><dict><dict></dict></dict></plist>", 2);

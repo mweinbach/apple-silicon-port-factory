@@ -10,8 +10,10 @@
 //! - Run `bundle-verify` inline, launch `.app` bundles, reveal in Finder, and export to
 //!   any mounted external SSD under `/Volumes/`
 
+use crate::bundle_common::set_executable_mode;
+#[cfg(target_os = "macos")]
 use crate::bundle_common::{
-    codesign_macos_target, resolve_macos_codesign_identity, set_executable_mode, MacOsSignOptions,
+    codesign_macos_target, resolve_macos_codesign_identity, MacOsSignOptions,
 };
 use crate::steam_library::{
     default_apps_dir, find_depot_downloader, generate_info_plist, list_external_volumes,
@@ -997,7 +999,8 @@ fn launch_in_macos_terminal(
 fn build_state_json(state: &SharedState) -> String {
     let report = scan_all_steam_libraries(&state.workspace_root).ok();
     let dd_path = find_depot_downloader();
-    let bundles = list_packaged_bundles(&state.workspace_root);
+    let bundles: Vec<_> = list_packaged_bundles(&state.workspace_root).into_iter()
+        .filter(|b| b.platform == "macOS").collect();
     let volumes = list_external_volumes();
 
     let users_json: Vec<String> = report

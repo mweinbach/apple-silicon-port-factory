@@ -17,12 +17,14 @@
 //!    platform tags, embedded static AOT modules, zero macOS framework leaks, zero host-specific
 //!    `*.mtl4a` shader cache bloat, valid `game.toml`, and valid code signature.
 
+pub mod device;
 mod shaders;
+pub mod signing;
 
 use crate::bundle_common::{
-    cargo_target_dir, codesign_verify_deep_strict, codesign_with_identity, copy_dir_recursive, copy_ios_shader_cache,
-    extract_plist_string, build_release_binary, otool_linked_libs, scan_shader_cache,
-    TempDirGuard,
+    build_release_binary, cargo_target_dir, clone_or_copy, codesign_verify_deep_strict,
+    copy_dir_recursive, copy_ios_shader_cache, extract_plist_string, otool_linked_libs,
+    publish_app, scan_shader_cache, TempDirGuard,
 };
 use crate::gpu_shaders::precompile_shaders_for_paths;
 use crate::steam_library::build_plan::{BuildInput, BuildPlan};
@@ -122,9 +124,13 @@ pub struct IosBundleOptions {
     pub target: IosTarget,
     /// Output `.app` directory or `.ipa` archive path.
     pub out_path: PathBuf,
-    /// Use `--release` when building `libport_loader.a` (default: `false` for fast iteration).
+    /// Build the release profile unless --debug was requested.
     pub release: bool,
-    /// Minimum iOS deployment target (default: `"17.0"`).
+    pub team: Option<String>,
+    pub device: Option<String>,
+    pub memory_entitlements: bool,
+    pub allow_adhoc: bool,
+    /// Minimum iOS deployment target (default: `"26.0"`).
     pub deployment_target: String,
     /// Offline-compile mapped PEs into signed static ARM64 `.aot.o` objects and link them (default: `true`).
     pub emit_static_aot: bool,
@@ -165,8 +171,12 @@ impl IosBundleOptions {
             bundle_id: None,
             target: IosTarget::Device,
             out_path,
-            release: false,
-            deployment_target: "17.0".to_string(),
+            release: true,
+            team: None,
+            device: None,
+            memory_entitlements: false,
+            allow_adhoc: false,
+            deployment_target: "26.0".to_string(),
             emit_static_aot: true,
             aot_max_funcs: 0,
             extra_aot_objs: Vec::new(),
@@ -223,6 +233,7 @@ pub struct IosBundleVerifyReport {
     pub host_mtl4a_files: usize,
     pub macos_framework_leaks: Vec<String>,
     pub codesign_ok: bool,
+    pub adhoc: bool,
     pub issues: Vec<String>,
 }
 
@@ -272,6 +283,11 @@ fn ios_info_plist(
     let bid = xml_escape(bundle_id);
     let min_os = xml_escape(deployment_target);
     let dt_plat = target.dt_platform_name();
+    let platform = if target == IosTarget::Device {
+        "iPhoneOS"
+    } else {
+        "iPhoneSimulator"
+    };
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -295,6 +311,8 @@ fn ios_info_plist(
     <string>1.0</string>
     <key>CFBundleVersion</key>
     <string>{version}</string>
+    <key>CFBundleSupportedPlatforms</key>
+    <array><string>{platform}</string></array>
     <key>DTPlatformName</key>
     <string>{dt_plat}</string>
     <key>LSRequiresIPhoneOS</key>
@@ -328,8 +346,6 @@ fn ios_info_plist(
             </array>
         </dict>
     </dict>
-    <key>UIRequiresFullScreen</key>
-    <true/>
     <key>UIStatusBarHidden</key>
     <true/>
     <key>UIViewControllerBasedStatusBarAppearance</key>
@@ -351,6 +367,8 @@ fn ios_info_plist(
     </array>
     <key>UISupportedInterfaceOrientations~ipad</key>
     <array>
+        <string>UIInterfaceOrientationPortrait</string>
+        <string>UIInterfaceOrientationPortraitUpsideDown</string>
         <string>UIInterfaceOrientationLandscapeLeft</string>
         <string>UIInterfaceOrientationLandscapeRight</string>
     </array>
@@ -371,23 +389,41 @@ pub fn render_xcodegen_spec(
     game_toml: &Path,
     game_dir: Option<&Path>,
     shader_cache_dir: Option<&Path>,
-    release: bool,
+    opts: &IosBundleOptions,
 ) -> String {
-    let profile = if release { "release" } else { "debug" };
+    let profile = if opts.release { "release" } else { "debug" };
     let port_host_dir = workspace_root.join("ios/PortHost");
     let target_dir = cargo_target_dir(workspace_root);
     let lib_dir_device = target_dir.join(format!("aarch64-apple-ios/{profile}"));
     let lib_dir_sim = target_dir.join(format!("aarch64-apple-ios-sim/{profile}"));
-    // Preserve the launcher pin in Xcode builds of a sealed flat app.
-    let plist = shader_cache_dir
-        .filter(|root| root.join(precompiled::INDEX).is_file())
-        .and_then(Path::parent)
-        .map_or_else(
-            || port_host_dir.join("Info.plist"),
-            |dir| dir.join("Info.plist"),
-        );
+    let plist = game_toml.with_file_name("Info.plist");
+    let mut signing = String::new();
+    if signing::memory(opts) {
+        signing.push_str(&format!(
+            "        \"CODE_SIGN_ENTITLEMENTS[sdk=iphoneos*]\": \"{}/PortHost.entitlements\"\n",
+            port_host_dir.display()
+        ));
+    }
+    if let Some(team) = &opts.team {
+        signing.push_str(&format!(
+            "        CODE_SIGN_STYLE: Automatic\n        DEVELOPMENT_TEAM: \"{team}\"\n"
+        ));
+    } else if let Some(profile) = &opts.provisioning_profile {
+        signing.push_str("        CODE_SIGN_STYLE: Manual\n");
+        if let Ok(p) = signing::decode(profile) {
+            if let Some(team) = signing::team_id(&p) {
+                signing.push_str(&format!("        DEVELOPMENT_TEAM: \"{team}\"\n"));
+            }
+            if let Some(uuid) = p.get("UUID").and_then(plist::Value::as_string) {
+                signing.push_str(&format!("        PROVISIONING_PROFILE: \"{uuid}\"\n"));
+            }
+        }
+    }
     let mut ld_flags = vec!["\"-lport_loader\"".to_string(), "\"-lz\"".to_string()];
-    ld_flags.push(format!("\"-Wl,{}\"", crate::static_aot::builtin_link::FLAGS.join(",")));
+    ld_flags.push(format!(
+        "\"-Wl,{}\"",
+        crate::static_aot::builtin_link::FLAGS.join(",")
+    ));
     for obj in aot_objects {
         ld_flags.push(format!("\"{}\"", obj.display()));
     }
@@ -454,8 +490,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: "{bundle_id}"
         SWIFT_OBJC_BRIDGING_HEADER: "{host_dir}/PortHost-Bridging-Header.h"
-        CODE_SIGN_ENTITLEMENTS: "{host_dir}/PortHost.entitlements"
-        INFOPLIST_FILE: "{plist}"
+{signing}        INFOPLIST_FILE: "{plist}"
         DEAD_CODE_STRIPPING: YES
         # The static runtime references __mh_execute_header in the main executable.
         ENABLE_DEBUG_DYLIB: NO
@@ -527,7 +562,12 @@ fn resolve_input(opts: &IosBundleOptions) -> Result<(PathBuf, BuildPlan)> {
     Ok((root.to_owned(), plan))
 }
 
-fn ensure_ios_staticlib(workspace_root: &Path, target: IosTarget, release: bool, deployment_target: &str) -> Result<PathBuf> {
+fn ensure_ios_staticlib(
+    workspace_root: &Path,
+    target: IosTarget,
+    release: bool,
+    deployment_target: &str,
+) -> Result<PathBuf> {
     let profile = if release { "release" } else { "debug" };
     let lib_path = cargo_target_dir(workspace_root)
         .join(target.rust_target())
@@ -553,10 +593,16 @@ fn ensure_ios_staticlib(workspace_root: &Path, target: IosTarget, release: bool,
         .status()
         .with_context(|| format!("running cargo build for {}", target.rust_target()))?;
     if !status.success() {
-        bail!("cargo build for {} failed with status {status}", target.rust_target());
+        bail!(
+            "cargo build for {} failed with status {status}",
+            target.rust_target()
+        );
     }
     if !lib_path.is_file() {
-        bail!("expected static library not found at {}", lib_path.display());
+        bail!(
+            "expected static library not found at {}",
+            lib_path.display()
+        );
     }
     Ok(lib_path)
 }
@@ -565,6 +611,39 @@ fn ensure_ios_staticlib(workspace_root: &Path, target: IosTarget, release: bool,
 /// bundle with statically linked signed ARM64 `.aot.o` code and precompiled Tier-1 shaders.
 pub fn build_ios_bundle(opts: &IosBundleOptions) -> Result<IosBundleReport> {
     let (game_dir, plan) = resolve_input(opts)?;
+    let [major, minor, patch] = precompiled::os_version(&opts.deployment_target)?;
+    ensure!(
+        major >= 26 && minor <= 255 && patch <= 255,
+        "Metal 4 requires iOS 26.0 or newer"
+    );
+    let manual = opts
+        .codesign_identity
+        .as_deref()
+        .is_some_and(|id| id != "-");
+    ensure!(
+        manual == opts.provisioning_profile.is_some(),
+        "manual signing needs --sign ID and --provisioning-profile FILE"
+    );
+    ensure!(
+        opts.team.is_none() || opts.codesign_identity.is_none(),
+        "choose --team or manual --sign"
+    );
+    let device = if opts.target == IosTarget::Device {
+        device::tools()?;
+        let device = opts
+            .device
+            .as_deref()
+            .map(|id| device::select(id, &opts.deployment_target, &game_dir))
+            .transpose()?;
+        ensure!(opts.team.is_some() || manual || opts.allow_adhoc, "device signing requires --team ID or --sign and --provisioning-profile. Use --allow-adhoc only for offline checks");
+        device
+    } else {
+        ensure!(
+            opts.device.is_none() && opts.team.is_none() && !manual,
+            "Simulator builds use ad-hoc signing only"
+        );
+        None
+    };
     let primary_exe = game_dir.join(&plan.exe_rel);
     let parsed_manifest = &plan.manifest;
     // Check before replacing an existing output. Never remove or stage into
@@ -583,7 +662,11 @@ pub fn build_ios_bundle(opts: &IosBundleOptions) -> Result<IosBundleReport> {
             "choose a destination that does not contain the source game"
         );
     }
-    precompiled::ensure_unsealed_destination(&opts.out_path)?;
+    precompiled::ensure_unsealed_destination(
+        std::path::absolute(&opts.out_path)?
+            .parent()
+            .context("missing output parent")?,
+    )?;
     let input = shaders::resolve(opts, parsed_manifest)?;
     let title = plan.clean_title.clone();
     let exec_name = plan.exec_ident.clone();
@@ -595,42 +678,21 @@ pub fn build_ios_bundle(opts: &IosBundleOptions) -> Result<IosBundleReport> {
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case("ipa"));
 
-    let stage_guard = TempDirGuard::create_unique("port-ios-bundle")?;
+    ensure!(
+        is_ipa || opts.out_path.extension().is_some_and(|e| e == "app"),
+        "output must be .app or .ipa"
+    );
+    precompiled::ensure_outside_bundle(&game_dir, &opts.out_path)?;
+    let stage_guard = TempDirGuard::beside(&opts.out_path)?;
     let stage_root = stage_guard.path().to_path_buf();
-    let publish = if input.is_some() {
-        precompiled::ensure_outside_bundle(&game_dir, &opts.out_path)?;
-        ensure!(
-            !opts.out_path.try_exists()?,
-            "choose a new output for a precompiled iOS bundle: {}",
-            opts.out_path.display()
-        );
-        ensure!(
-            !is_ipa || !opts.emit_xcodegen_spec,
-            "use an .app output for --xcode-project so the signed shader resources remain available"
-        );
-        Some(TempDirGuard::beside(&opts.out_path)?)
-    } else {
-        None
-    };
-    let output = match &publish {
-        Some(stage) => stage.path().join(
-            opts.out_path
-                .file_name()
-                .context("missing iOS output name")?,
-        ),
-        None => opts.out_path.clone(),
-    };
-
+    let output = stage_root.join(
+        opts.out_path
+            .file_name()
+            .context("missing iOS output name")?,
+    );
     let app_dir = if is_ipa {
         stage_root.join("Payload").join(format!("{title}.app"))
     } else {
-        if output.exists() {
-            fs::remove_dir_all(&output)
-                .with_context(|| format!("replacing existing {}", output.display()))?;
-        }
-        if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(parent)?;
-        }
         output.clone()
     };
     fs::create_dir_all(&app_dir)?;
@@ -641,15 +703,20 @@ pub fn build_ios_bundle(opts: &IosBundleOptions) -> Result<IosBundleReport> {
     if let Some(ref src_m) = plan.manifest_path {
         if let Some(src_dir) = src_m.parent() {
             for (src_rel, _) in &parsed_manifest.ios_seed_files {
+                ensure!(
+                    Path::new(src_rel)
+                        .components()
+                        .all(|c| matches!(c, std::path::Component::Normal(_))),
+                    "invalid iOS seed path"
+                );
                 let src_file = src_dir.join(src_rel);
                 if src_file.is_file() {
                     let dst_file = app_dir.join(src_rel);
                     if let Some(parent) = dst_file.parent() {
                         let _ = fs::create_dir_all(parent);
                     }
-                    fs::copy(&src_file, &dst_file).with_context(|| {
-                        format!("copying iOS seed file {}", src_file.display())
-                    })?;
+                    clone_or_copy(&src_file, &dst_file)
+                        .with_context(|| format!("copying iOS seed file {}", src_file.display()))?;
                 }
             }
         }
@@ -657,8 +724,27 @@ pub fn build_ios_bundle(opts: &IosBundleOptions) -> Result<IosBundleReport> {
 
     let shader_cache_dir = app_dir.join("ShaderCache");
     fs::create_dir_all(&shader_cache_dir)?;
+    let runner = if opts.emit_static_aot || matches!(input, Some(shaders::Input::Capture)) {
+        Some(
+            match std::env::var_os("PORT_RUNNER").filter(|s| !s.is_empty()) {
+                Some(file) => PathBuf::from(file)
+                    .canonicalize()
+                    .context("invalid PORT_RUNNER")?,
+                None => build_release_binary(&opts.workspace_root, "port-runner")?,
+            },
+        )
+    } else {
+        None
+    };
     let sealed = input
-        .map(|src| src.prepare(opts, &bundled_manifest, &shader_cache_dir))
+        .map(|src| {
+            src.prepare(
+                opts,
+                &bundled_manifest,
+                &shader_cache_dir,
+                runner.as_deref(),
+            )
+        })
         .transpose()?;
 
     // 2. Build (or reuse) `libport_loader.a` for the requested iOS target.
@@ -676,11 +762,10 @@ pub fn build_ios_bundle(opts: &IosBundleOptions) -> Result<IosBundleReport> {
     let mut aot_objects: Vec<PathBuf> = opts.extra_aot_objs.clone();
     let aot_stage_dir = stage_root.join("aot_objs");
     if opts.emit_static_aot {
-        // Match the emitter to the target runtime even when another checkout
-        // left a newer debug runner or a user has set PORT_RUNNER.
-        let runner = build_release_binary(&opts.workspace_root, "port-runner")?;
+        let runner = runner.as_ref().context("missing AOT runner")?;
         fs::create_dir_all(&aot_stage_dir)?;
-        let mut cmd = Command::new(&runner);
+        let mut cmd = Command::new(runner);
+        cmd.env("IPHONEOS_DEPLOYMENT_TARGET", &opts.deployment_target);
         if let Some(profile) = &sealed {
             cmd.env("HOME", &stage_root)
                 .env("TMPDIR", &stage_root)
@@ -709,7 +794,8 @@ pub fn build_ios_bundle(opts: &IosBundleOptions) -> Result<IosBundleReport> {
             .arg("--static-platform")
             .arg(opts.target.static_macho_platform());
         if opts.aot_max_funcs > 0 {
-            cmd.arg("--aot-max-funcs").arg(opts.aot_max_funcs.to_string());
+            cmd.arg("--aot-max-funcs")
+                .arg(opts.aot_max_funcs.to_string());
         }
         let out = cmd
             .output()
@@ -724,7 +810,10 @@ pub fn build_ios_bundle(opts: &IosBundleOptions) -> Result<IosBundleReport> {
                 String::from_utf8_lossy(&out.stderr).trim()
             );
         }
-        aot_objects.extend(crate::static_aot::emitted_objects(&aot_stage_dir, &primary_exe)?);
+        aot_objects.extend(crate::static_aot::emitted_objects(
+            &aot_stage_dir,
+            &primary_exe,
+        )?);
     }
 
     // 4. Compile & link the native ARM64 iOS host binary (`ios/PortHost/*.swift` + `.aot.o` + `libport_loader.a`).
@@ -750,9 +839,11 @@ pub fn build_ios_bundle(opts: &IosBundleOptions) -> Result<IosBundleReport> {
         host_dir.join("PhoneHaptics.swift"),
         host_dir.join("TouchOverlayView.swift"),
     ];
-    let entitlements = host_dir.join("PortHost.entitlements");
     if !bridging_header.is_file() {
-        bail!("required iOS host file missing: {}", bridging_header.display());
+        bail!(
+            "required iOS host file missing: {}",
+            bridging_header.display()
+        );
     }
     for req in &swift_sources {
         if !req.is_file() {
@@ -788,7 +879,7 @@ pub fn build_ios_bundle(opts: &IosBundleOptions) -> Result<IosBundleReport> {
     for arg in crate::static_aot::builtin_link::FLAGS {
         swift.args(["-Xlinker", *arg]);
     }
-    let mut frameworks = vec![
+    let frameworks = [
         "Metal",
         "QuartzCore",
         "UIKit",
@@ -804,14 +895,16 @@ pub fn build_ios_bundle(opts: &IosBundleOptions) -> Result<IosBundleReport> {
         "Security",
     ];
     if opts.target == IosTarget::Device {
-        frameworks.push("MetalFX");
+        swift.args(["-Xlinker", "-weak_framework", "-Xlinker", "MetalFX"]);
     }
     for fw in frameworks {
         swift.arg("-framework").arg(fw);
     }
     swift.arg("-o").arg(&exec_path);
 
-    let link_out = swift.output().context("invoking xcrun swiftc to link iOS binary")?;
+    let link_out = swift
+        .output()
+        .context("invoking xcrun swiftc to link iOS binary")?;
     if !link_out.status.success() {
         bail!(
             "iOS swiftc link failed (status {}):\n{}\n{}",
@@ -843,36 +936,59 @@ pub fn build_ios_bundle(opts: &IosBundleOptions) -> Result<IosBundleReport> {
         );
         plist = plist.replacen("<dict>", &pin, 1);
     }
-    fs::write(app_dir.join("Info.plist"), plist)?;
-    fs::write(app_dir.join("PkgInfo"), b"APPL????")?;
-    if let Some(ref prof) = opts.provisioning_profile {
-        fs::copy(prof, app_dir.join("embedded.mobileprovision"))
-            .with_context(|| format!("copying provisioning profile {}", prof.display()))?;
+    let mut info = plist::Value::from_reader_xml(plist.as_bytes())?;
+    let dict = info
+        .as_dictionary_mut()
+        .context("invalid generated plist")?;
+    if let Ok(raw) = device::checked(Command::new("xcrun").args([
+        "--sdk",
+        opts.target.sdk_name(),
+        "--show-sdk-version",
+    ])) {
+        let version = String::from_utf8(raw)?.trim().to_owned();
+        dict.insert(
+            "DTSDKName".into(),
+            format!("{}{version}", opts.target.sdk_name()).into(),
+        );
+        dict.insert("DTPlatformVersion".into(), version.into());
     }
+    if opts.team.is_some() {
+        // Xcode inserts TARGETED_DEVICE_FAMILY while processing Info.plist.
+        dict.remove("UIDeviceFamily");
+    }
+    if app_dir.join("AppIcon.png").is_file() {
+        dict.insert("CFBundleIconName".into(), "AppIcon".into());
+    }
+    info.to_file_xml(app_dir.join("Info.plist"))?;
+    fs::write(app_dir.join("PkgInfo"), b"APPL????")?;
 
     // 6. Always copy or optimize all game files (EXEs, DLLs, assets) directly inside `<App>.app/Game/`.
     let bundle_game_dir = app_dir.join("Game");
     let mut storage_opt_report: Option<StorageOptReport> = None;
-    let active_sopt = opts.storage_opt.as_ref().filter(|o| o.is_enabled()).map(|base| {
-        let mut sopt = base.clone();
-        sopt.workspace_root = Some(opts.workspace_root.clone());
-        if let Ok(text) = fs::read_to_string(&bundled_manifest) {
-            let mcfg = parse_manifest_storage_config(&text);
-            sopt.apply_manifest_config(&mcfg);
-        }
-        // Always keep any DLL whose static AOT object is linked into the executable.
-        for obj in &aot_objects {
-            if let Some(fname) = obj.file_name().and_then(|s| s.to_str()) {
-                let lower = fname.to_ascii_lowercase();
-                if let Some(mod_name) = lower.strip_suffix(".aot.o") {
-                    if mod_name.ends_with(".dll") {
-                        sopt.keep_dlls.insert(mod_name.to_string());
+    let active_sopt = opts
+        .storage_opt
+        .as_ref()
+        .filter(|o| o.is_enabled())
+        .map(|base| {
+            let mut sopt = base.clone();
+            sopt.workspace_root = Some(opts.workspace_root.clone());
+            if let Ok(text) = fs::read_to_string(&bundled_manifest) {
+                let mcfg = parse_manifest_storage_config(&text);
+                sopt.apply_manifest_config(&mcfg);
+            }
+            // Always keep any DLL whose static AOT object is linked into the executable.
+            for obj in &aot_objects {
+                if let Some(fname) = obj.file_name().and_then(|s| s.to_str()) {
+                    let lower = fname.to_ascii_lowercase();
+                    if let Some(mod_name) = lower.strip_suffix(".aot.o") {
+                        if mod_name.ends_with(".dll") {
+                            sopt.keep_dlls.insert(mod_name.to_string());
+                        }
                     }
                 }
             }
-        }
-        sopt
-    });
+            sopt
+        });
 
     let skip_self = fs::canonicalize(&app_dir).ok();
     if let Some(ref sopt) = active_sopt {
@@ -907,31 +1023,32 @@ pub fn build_ios_bundle(opts: &IosBundleOptions) -> Result<IosBundleReport> {
         }
     }
 
-    // 8. Code-sign the `<App>.app` bundle.
-    let identity = opts.codesign_identity.as_deref().unwrap_or("-");
-    // Device builds attach the extended-virtual-addressing + increased-memory-limit entitlements.
-    // iOS Simulator rejects restricted `com.apple.developer.kernel.*` entitlements on ad-hoc signed
-    // bundles, so Simulator bundles use plain ad-hoc signing.
-    let sign_entitlements = (opts.target == IosTarget::Device).then_some(entitlements.as_path());
-    let cs_out = codesign_with_identity(&app_dir, identity, sign_entitlements)?;
-    let signed = cs_out.status.success();
-    if !signed {
-        bail!(
-            "codesign failed on {} (status {}): {}",
-            app_dir.display(),
-            cs_out.status,
-            String::from_utf8_lossy(&cs_out.stderr).trim()
-        );
+    signing::sign(
+        opts,
+        &app_dir,
+        &stage_root,
+        &exec_name,
+        &bundle_id,
+        device.as_ref().map(|d| d.udid.as_str()),
+    )?;
+    let mut verify =
+        verify_with_options(&app_dir, opts.allow_adhoc && opts.team.is_none() && !manual)?;
+    if let Some(device) = device.as_ref().filter(|_| !verify.adhoc) {
+        signing::check_device(
+            &signing::decode(&app_dir.join("embedded.mobileprovision"))?,
+            &device.udid,
+        )?;
     }
-
-    // 9. Package `.ipa` archive (`Payload/<App>.app`) when requested.
+    ensure!(
+        verify.ok()
+            && verify.macho_platform_id == opts.target.expected_macho_platform_id()
+            && verify.shader_namespace.as_ref() == sealed.as_ref().map(|s| &s.bundle.namespace),
+        "iOS verification failed: {:?}",
+        verify.issues
+    );
+    verify.bundle_path = opts.out_path.clone();
+    verify.is_ipa = is_ipa;
     if is_ipa {
-        if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(parent)?;
-        }
-        if output.exists() {
-            fs::remove_file(&output)?;
-        }
         let abs_ipa = std::path::absolute(&output)?;
         let zip_out = Command::new("/usr/bin/zip")
             .current_dir(&stage_root)
@@ -950,18 +1067,10 @@ pub fn build_ios_bundle(opts: &IosBundleOptions) -> Result<IosBundleReport> {
         }
     }
 
-    // Publish the signed, checked app only after all cross-compilation and
-    // verification succeeds. Keep the original loose build's advisory report.
-    let mut verify = verify_ios_bundle(&output)?;
-    if let Some(profile) = &sealed {
-        ensure!(
-            verify.issues.is_empty()
-                && verify.shader_namespace.as_ref() == Some(&profile.bundle.namespace),
-            "precompiled iOS verification failed: {:?}",
-            verify.issues
-        );
+    if is_ipa {
         fs::rename(&output, &opts.out_path)?;
-        verify.bundle_path = opts.out_path.clone();
+    } else {
+        publish_app(&output, &opts.out_path)?;
     }
 
     // 10. Optional XcodeGen `project.yml` emission next to `out_path`.
@@ -978,16 +1087,18 @@ pub fn build_ios_bundle(opts: &IosBundleOptions) -> Result<IosBundleReport> {
             for obj in &aot_objects {
                 if let Some(fname) = obj.file_name() {
                     let dst = aot_persist_dir.canonicalize()?.join(fname);
-                    fs::copy(obj, &dst)?;
+                    clone_or_copy(obj, &dst)?;
                     persisted_objs.push(dst);
                 }
             }
         }
         let spec_path = parent.join(format!("{exec_name}.project.yml"));
-        let resources = if sealed.is_some() {
-            opts.out_path.canonicalize()?
+        let resources = if is_ipa {
+            let persistent = parent.join(format!("{exec_name}_Resources.app"));
+            publish_app(&app_dir, &persistent)?;
+            persistent.canonicalize()?
         } else {
-            app_dir.clone()
+            opts.out_path.canonicalize()?
         };
         let yaml = render_xcodegen_spec(
             &exec_name,
@@ -998,7 +1109,7 @@ pub fn build_ios_bundle(opts: &IosBundleOptions) -> Result<IosBundleReport> {
             &resources.join("game.toml"),
             Some(&resources.join("Game")),
             Some(&resources.join("ShaderCache")),
-            opts.release,
+            opts,
         );
         fs::write(&spec_path, yaml)?;
         Some(spec_path)
@@ -1016,7 +1127,7 @@ pub fn build_ios_bundle(opts: &IosBundleOptions) -> Result<IosBundleReport> {
         primary_exe_rel: plan.exe_rel,
         static_aot_objects: aot_objects,
         shaders_bundled,
-        signed,
+        signed: true,
         xcodegen_spec_path,
         storage_opt_report,
         verify,
@@ -1026,7 +1137,10 @@ pub fn build_ios_bundle(opts: &IosBundleOptions) -> Result<IosBundleReport> {
 /// Inspect a Mach-O 64-bit binary header and extract `(arch_name, platform_id, platform_name)`.
 fn parse_macho_header_platform(bytes: &[u8]) -> Result<(String, u32, String)> {
     if bytes.len() < 32 {
-        bail!("binary too short ({} bytes) to be a Mach-O executable", bytes.len());
+        bail!(
+            "binary too short ({} bytes) to be a Mach-O executable",
+            bytes.len()
+        );
     }
     let rd32 = |off: usize| -> u32 { u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()) };
     let magic = rd32(0);
@@ -1091,7 +1205,50 @@ fn read_plist_as_xml(path: &Path) -> Result<String, String> {
     String::from_utf8(raw).map_err(|e| e.to_string())
 }
 
+// Symbols carry the normalized module filename and a hash of the mapped image.
+// The runtime checks that hash after mapping. Here check the packaged filenames.
+#[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+fn check_module_payloads(app: &Path, ids: &std::collections::BTreeSet<String>) -> Result<()> {
+    use x86_runtime::emu::static_macho::sanitize_symbol_id;
+    let game = app.join("Game");
+    ensure!(
+        game.is_dir() && !game.is_symlink(),
+        "missing Game directory"
+    );
+    let primary = GameManifest::parse(&fs::read_to_string(app.join("game.toml"))?)
+        .exe
+        .context("missing primary exe")?;
+    let stem = |name: &str| {
+        let id = sanitize_symbol_id(name, [0, 0]);
+        id.trim_end_matches("_00000000").to_owned()
+    };
+    let modules: std::collections::BTreeSet<_> = ids
+        .iter()
+        .filter_map(|id| id.rsplit_once('_').map(|(stem, _)| stem))
+        .collect();
+    ensure!(
+        modules.len() == ids.len() && modules.contains(stem(&primary).as_str()),
+        "missing primary descriptor or duplicate modules"
+    );
+    let bundled: std::collections::BTreeSet<_> = crate::scanner::collect_pe_files(&game)?
+        .iter()
+        .filter_map(|p| p.file_name()?.to_str())
+        .map(stem)
+        .collect();
+    for module in modules {
+        ensure!(
+            bundled.contains(module),
+            "missing PE for linked module {module}"
+        );
+    }
+    Ok(())
+}
+
 pub fn verify_ios_bundle(path: &Path) -> Result<IosBundleVerifyReport> {
+    verify_with_options(path, false)
+}
+
+pub fn verify_with_options(path: &Path, allow_adhoc: bool) -> Result<IosBundleVerifyReport> {
     if !path.exists() {
         bail!("bundle not found: {}", path.display());
     }
@@ -1146,7 +1303,8 @@ pub fn verify_ios_bundle(path: &Path) -> Result<IosBundleVerifyReport> {
         }
     };
     let bundle_id = extract_plist_string(&plist_xml, "CFBundleIdentifier").unwrap_or_default();
-    let executable_name = extract_plist_string(&plist_xml, "CFBundleExecutable").unwrap_or_default();
+    let executable_name =
+        extract_plist_string(&plist_xml, "CFBundleExecutable").unwrap_or_default();
     if bundle_id.is_empty() {
         issues.push("Info.plist missing CFBundleIdentifier".into());
     }
@@ -1162,9 +1320,19 @@ pub fn verify_ios_bundle(path: &Path) -> Result<IosBundleVerifyReport> {
     if plist_xml.contains("<key>UIFileSharingEnabled</key>")
         || plist_xml.contains("<key>LSSupportsOpeningDocumentsInPlace</key>")
     {
-        issues.push("Info.plist exposes Documents file sharing; game payloads must be bundled inside Game/".into());
+        issues.push(
+            "Info.plist exposes Documents file sharing; game payloads must be bundled inside Game/"
+                .into(),
+        );
     }
 
+    if !extract_plist_string(&plist_xml, "MinimumOSVersion")
+        .and_then(|s| precompiled::os_version(&s).ok())
+        .is_some_and(|v| v >= [26, 0, 0])
+    {
+        issues.push("MinimumOSVersion must be at least 26.0".into());
+    }
+    ensure!(!executable_name.contains('/'), "invalid CFBundleExecutable");
     let exec_path = app_dir.join(&executable_name);
     let mut macho_arch = String::from("missing");
     let mut macho_platform_id = 0u32;
@@ -1194,17 +1362,27 @@ pub fn verify_ios_bundle(path: &Path) -> Result<IosBundleVerifyReport> {
         }
 
         let expected = extract_plist_string(&plist_xml, crate::static_aot::PLIST_KEY);
-        match crate::static_aot::linked_modules(&exec_path) {
-            Ok(n) => {
+        match crate::static_aot::linked_module_ids(&exec_path) {
+            Ok(ids) => {
+                let n = ids.len();
+                #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+                if n != 0 {
+                    if let Err(e) = check_module_payloads(&app_dir, &ids) {
+                        issues.push(format!("static AOT inventory: {e}"));
+                    }
+                }
                 static_aot_modules = n;
+                if expected.is_none() && n != 0 {
+                    issues.push("missing PortStaticAOTModules".into());
+                }
                 if let Some(expected) = expected {
-                    if let Err(e) = crate::static_aot::check_count(n, expected.parse().unwrap_or(0)) {
+                    if let Err(e) = crate::static_aot::check_count(n, expected.parse().unwrap_or(0))
+                    {
                         issues.push(e.to_string());
                     }
                 }
             }
-            Err(e) if expected.is_some() => issues.push(format!("static AOT verification failed: {e}")),
-            Err(_) => {}
+            Err(e) => issues.push(format!("static AOT verification failed: {e}")),
         }
         if let Ok(Some(deps)) = otool_linked_libs(&exec_path, None) {
             for forbidden in ["AppKit.framework", "IOKit.framework", "CoreAudio.framework"] {
@@ -1248,15 +1426,45 @@ pub fn verify_ios_bundle(path: &Path) -> Result<IosBundleVerifyReport> {
     if has_game_dir && !game_dir_has_files {
         issues.push("Game/ directory is empty (all game EXEs, DLLs, and assets must be bundled inside the .app)".into());
     }
-    if has_game_toml {
-        if let Ok(text) = fs::read_to_string(&game_toml_path) {
-            let m = GameManifest::parse(&text);
-            if let Some(exe_rel) = m.exe {
-                bundled_exe_present = game_dir.join(&exe_rel).is_file();
+    for root in [&app_dir, &game_dir] {
+        let manifest = root.join("game.toml");
+        if manifest.is_file() {
+            let m = GameManifest::parse(&fs::read_to_string(&manifest)?);
+            if m.launch_env
+                .iter()
+                .any(|(k, v)| !port_manifest::launch_env::safe_env_entry(k, v))
+                || !crate::steam_library::redact_launch_args(&m.split_args())
+                    .1
+                    .is_empty()
+            {
+                issues.push("unsafe launch_env or arguments in game.toml".into());
+            }
+            if root == &app_dir {
+                bundled_exe_present = has_game_dir
+                    && m.exe
+                        .as_deref()
+                        .and_then(|rel| crate::steam_library::build_plan::valid_exe(&game_dir, rel))
+                        .and_then(|p| fs::read(p).ok())
+                        .is_some_and(|b| pe_image::Pe::parse(&b).is_ok());
                 if !bundled_exe_present {
-                    issues.push(format!("Game/{exe_rel} referenced by game.toml is missing"));
+                    issues.push(
+                        "game.toml must select an AMD64 PE32+ executable inside Game/".into(),
+                    );
+                }
+                if let Some(cwd) = m.working_dir {
+                    let dir = game_dir.join(cwd.replace('\\', "/"));
+                    if !dir.is_dir() || !dir.canonicalize()?.starts_with(game_dir.canonicalize()?) {
+                        issues.push("invalid game.toml working_dir".into());
+                    }
                 }
             }
+        }
+        let acq = root.join(crate::steam_library::ACQUIRE_MANIFEST_FILENAME);
+        if acq.is_file()
+            && !crate::steam_library::load_acquire_manifest(&acq)
+                .is_ok_and(|a| !a.had_unredacted_secrets)
+        {
+            issues.push("invalid or unsafe port-acquire-manifest.json".into());
         }
     }
 
@@ -1270,6 +1478,22 @@ pub fn verify_ios_bundle(path: &Path) -> Result<IosBundleVerifyReport> {
     }
 
     let codesign_ok = codesign_verify_deep_strict(&app_dir).is_ok_and(|o| o.status.success());
+    if !codesign_ok {
+        issues.push("missing or invalid code signature".into());
+    }
+    let adhoc = is_adhoc(&app_dir);
+    if macho_platform_id == 2 && !(allow_adhoc && adhoc) {
+        if adhoc {
+            issues.push("ad-hoc signing cannot install on a physical device".into());
+        }
+        if !app_dir.join("embedded.mobileprovision").is_file() {
+            issues.push("missing embedded.mobileprovision".into());
+        } else if codesign_ok {
+            if let Err(e) = signing::verify_profile(&app_dir, &bundle_id) {
+                issues.push(format!("invalid provisioning profile: {e:#}"));
+            }
+        }
+    }
     let pin = extract_plist_string(&plist_xml, shaders::PLIST_KEY);
     let mut shader_namespace = None;
     let mut shader_producers = Default::default();
@@ -1283,7 +1507,9 @@ pub fn verify_ios_bundle(path: &Path) -> Result<IosBundleVerifyReport> {
     if let Some(platform) = platform {
         match precompiled::verify_ios_if_present(&app_dir.join("ShaderCache"), platform) {
             Ok(Some(profile)) => {
-                if let Err(e) = crate::bundle_common::check_sealed_extras(&app_dir, &profile.bundle.root) {
+                if let Err(e) =
+                    crate::bundle_common::check_sealed_extras(&app_dir, &profile.bundle.root)
+                {
                     issues.push(e.to_string());
                 }
                 if pin.as_ref() != Some(&profile.bundle.namespace) {
@@ -1296,9 +1522,6 @@ pub fn verify_ios_bundle(path: &Path) -> Result<IosBundleVerifyReport> {
                 {
                     issues
                         .push("Info.plist MinimumOSVersion differs from the shader target".into());
-                }
-                if !codesign_ok {
-                    issues.push("invalid code signature on precompiled iOS bundle".into());
                 }
                 verified_shader_requests = profile.bundle.requests;
                 verified_pipeline_recipes = profile.bundle.recipes;
@@ -1333,8 +1556,19 @@ pub fn verify_ios_bundle(path: &Path) -> Result<IosBundleVerifyReport> {
         host_mtl4a_files,
         macos_framework_leaks,
         codesign_ok,
+        adhoc,
         issues,
     })
+}
+
+pub(crate) fn is_adhoc(app: &Path) -> bool {
+    Command::new("codesign")
+        .args(["-dv", "--verbose=2"])
+        .arg(app)
+        .output()
+        .is_ok_and(|o| {
+            o.status.success() && String::from_utf8_lossy(&o.stderr).contains("Signature=adhoc")
+        })
 }
 
 pub fn format_ios_bundle_verify_report(r: &IosBundleVerifyReport) -> String {
@@ -1345,7 +1579,11 @@ pub fn format_ios_bundle_verify_report(r: &IosBundleVerifyReport) -> String {
     ));
     s.push_str(&format!(
         "  Format              : {}\n",
-        if r.is_ipa { ".ipa archive" } else { ".app bundle" }
+        if r.is_ipa {
+            ".ipa archive"
+        } else {
+            ".app bundle"
+        }
     ));
     s.push_str(&format!("  Bundle ID           : {}\n", r.bundle_id));
     s.push_str(&format!("  Executable          : {}\n", r.executable_name));
@@ -1375,7 +1613,13 @@ pub fn format_ios_bundle_verify_report(r: &IosBundleVerifyReport) -> String {
     }
     s.push_str(&format!(
         "  Code Signature      : {}\n",
-        if r.codesign_ok { "valid" } else { "unsigned / invalid" }
+        if r.adhoc && r.codesign_ok {
+            "ad-hoc (not installable on a physical device)"
+        } else if r.codesign_ok {
+            "valid"
+        } else {
+            "unsigned / invalid"
+        }
     ));
     if r.issues.is_empty() {
         s.push_str("  Verdict             : [OK] Bundle checks passed. Device execution remains unverified\n");
@@ -1477,10 +1721,13 @@ args = "-lang=en -epicuserid=Default-Epic-User --secret=private-secret"
 
         assert_eq!(IosTarget::Device.rust_target(), "aarch64-apple-ios");
         assert_eq!(IosTarget::Simulator.rust_target(), "aarch64-apple-ios-sim");
-        assert_eq!(IosTarget::Device.swift_triple("17.0"), "arm64-apple-ios17.0");
         assert_eq!(
-            IosTarget::Simulator.swift_triple("17.0"),
-            "arm64-apple-ios17.0-simulator"
+            IosTarget::Device.swift_triple("26.0"),
+            "arm64-apple-ios26.0"
+        );
+        assert_eq!(
+            IosTarget::Simulator.swift_triple("26.0"),
+            "arm64-apple-ios26.0-simulator"
         );
         assert_eq!(IosTarget::Device.expected_macho_platform_id(), 2);
         assert_eq!(IosTarget::Simulator.expected_macho_platform_id(), 7);
@@ -1492,7 +1739,7 @@ args = "-lang=en -epicuserid=Default-Epic-User --secret=private-secret"
             "Test & Game",
             "TestGame",
             "com.portfactory.test-game",
-            "17.0",
+            "26.0",
             IosTarget::Device,
         );
         assert!(plist.contains("<string>Test &amp; Game</string>"));
@@ -1506,20 +1753,168 @@ args = "-lang=en -epicuserid=Default-Epic-User --secret=private-secret"
         let yaml = render_xcodegen_spec(
             "TestGame",
             "com.portfactory.test-game",
-            "17.0",
+            "26.0",
             Path::new("/workspace"),
             &[PathBuf::from("/workspace/out/foo.dll.aot.o")],
             Path::new("/workspace/out/game.toml"),
             Some(Path::new("/workspace/out/Game")),
             Some(Path::new("/workspace/out/ShaderCache")),
-            true,
+            &IosBundleOptions::new(PathBuf::new(), PathBuf::new(), PathBuf::new()),
         );
         assert!(yaml.contains("PRODUCT_BUNDLE_IDENTIFIER: \"com.portfactory.test-game\""));
         assert!(yaml.contains("DEAD_CODE_STRIPPING: YES"));
         assert!(yaml.contains("ENABLE_DEBUG_DYLIB: NO"));
-        assert!(yaml.contains(&format!("\"-Wl,{}\"", crate::static_aot::builtin_link::FLAGS.join(","))));
+        assert!(yaml.contains(&format!(
+            "\"-Wl,{}\"",
+            crate::static_aot::builtin_link::FLAGS.join(",")
+        )));
         assert!(yaml.contains("foo.dll.aot.o"));
         assert!(yaml.contains("aarch64-apple-ios/release"));
+        assert!(yaml.contains("INFOPLIST_FILE: \"/workspace/out/Info.plist\""));
+        assert!(!yaml.contains("CODE_SIGN_ENTITLEMENTS"));
+    }
+
+    #[test]
+    fn entitlement_tiers_and_template() {
+        let mut opts = IosBundleOptions::new(PathBuf::new(), PathBuf::new(), PathBuf::new());
+        assert!(opts.release && !signing::memory(&opts));
+        opts.memory_entitlements = true;
+        opts.team = Some("TEST".into());
+        let spec = |o: &IosBundleOptions| {
+            render_xcodegen_spec(
+                "Game",
+                "org.test.game",
+                "26.0",
+                Path::new("/workspace"),
+                &[],
+                Path::new("/out/Game.app/game.toml"),
+                Some(Path::new("/out/Game.app/Game")),
+                Some(Path::new("/out/Game.app/ShaderCache")),
+                o,
+            )
+        };
+        let device = spec(&opts);
+        assert!(device.contains("CODE_SIGN_ENTITLEMENTS[sdk=iphoneos*]"));
+        assert!(device.contains("DEVELOPMENT_TEAM: \"TEST\""));
+        assert!(device.contains("CODE_SIGN_STYLE: Automatic"));
+        assert!(device.contains("/out/Game.app/Info.plist"));
+        opts.target = IosTarget::Simulator;
+        assert!(!spec(&opts).contains("CODE_SIGN_ENTITLEMENTS"));
+        #[cfg(target_os = "macos")]
+        device::checked(
+            Command::new("plutil").arg("-lint").arg(
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../ios/PortHost/PortHost.xcodeproj/project.pbxproj"),
+            ),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn clone_fallback_and_failed_publication_preserve_destination() {
+        let tmp = TempDirGuard::create_unique("ios-swap").unwrap();
+        let app = tmp.path().join("Known.app");
+        fs::create_dir(&app).unwrap();
+        let file = app.join("payload");
+        fs::write(&file, b"original").unwrap();
+        let copy = tmp.path().join("copy");
+        clone_or_copy(&file, &copy).unwrap();
+        fs::write(&copy, b"changed").unwrap();
+        clone_or_copy(&file, &copy).unwrap(); // EEXIST forces copy fallback
+        assert_eq!(fs::read(&copy).unwrap(), b"original");
+        assert!(publish_app(&tmp.path().join("absent"), &app).is_err());
+        assert_eq!(fs::read(&file).unwrap(), b"original");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn verify_loose_device_app_in_place() {
+        use crate::win32_db::test_pe_fixture::build_synthetic_pe;
+        let tmp = TempDirGuard::create_unique("ios-verify").unwrap();
+        let app = tmp.path().join("Fixture.app");
+        fs::create_dir_all(app.join("Game")).unwrap();
+        let src = tmp.path().join("fixture.c");
+        fs::write(&src, "int main(void) {return 0;}").unwrap();
+        device::checked(
+            Command::new("xcrun")
+                .args([
+                    "--sdk",
+                    "iphoneos",
+                    "clang",
+                    "-arch",
+                    "arm64",
+                    "-miphoneos-version-min=26.0",
+                ])
+                .arg(&src)
+                .arg("-o")
+                .arg(app.join("Fixture")),
+        )
+        .unwrap();
+        let info = render_ios_info_plist(
+            "Fixture",
+            "Fixture",
+            "org.test.fixture",
+            "26.0",
+            IosTarget::Device,
+        );
+        fs::write(app.join("Info.plist"), &info).unwrap();
+        fs::write(app.join("game.toml"), "[app]\nexe = \"Client.exe\"\n").unwrap();
+        fs::write(
+            app.join("Game/Client.exe"),
+            build_synthetic_pe(false, &[0xc3], &[], false),
+        )
+        .unwrap();
+        device::checked(Command::new("codesign").args(["-fs", "-"]).arg(&app)).unwrap();
+        let strict = verify_ios_bundle(&app).unwrap();
+        assert!(
+            strict.codesign_ok && strict.adhoc && !strict.is_ipa,
+            "{:?}",
+            strict.issues
+        );
+        assert!(strict.issues.iter().any(|s| s.contains("ad-hoc")));
+        assert!(strict.issues.iter().any(|s| s.contains("mobileprovision")));
+        #[cfg(target_arch = "aarch64")]
+        {
+            check_module_payloads(&app, &["client_exe_00001234".into()].into()).unwrap();
+            assert!(check_module_payloads(
+                &app,
+                &["client_exe_00001234".into(), "absent_dll_00005678".into()].into()
+            )
+            .is_err());
+        }
+        let offline = verify_with_options(&app, true).unwrap();
+        assert!(offline.ok(), "{:?}", offline.issues);
+        fs::write(app.join("Game/Client.exe"), b"MZ").unwrap();
+        fs::write(
+            app.join("Info.plist"),
+            crate::static_aot::mark_plist(&info.replace("26.0", "18.0"), 1),
+        )
+        .unwrap();
+        fs::write(
+            app.join("game.toml"),
+            "[app]\nexe = \"Client.exe\"\n[launch_env]\nTOKEN = \"bad\"",
+        )
+        .unwrap();
+        fs::write(
+            app.join(crate::steam_library::ACQUIRE_MANIFEST_FILENAME),
+            r#"{"schema_version":1,"store":"steam","app_id":"101","launch_env":{"TOKEN":"bad"}}"#,
+        )
+        .unwrap();
+        let bad = verify_with_options(&app, true).unwrap();
+        for word in [
+            "signature",
+            "PE32+",
+            "MinimumOSVersion",
+            "launch_env",
+            "static AOT",
+            "port-acquire-manifest.json",
+        ] {
+            assert!(
+                bad.issues.iter().any(|s| s.contains(word)),
+                "{word}: {:?}",
+                bad.issues
+            );
+        }
     }
 
     #[test]
@@ -1531,7 +1926,13 @@ args = "-lang=en -epicuserid=Default-Epic-User --secret=private-secret"
         fs::create_dir_all(app.join("ShaderCache/pso")).unwrap();
         fs::write(
             app.join("Info.plist"),
-            render_ios_info_plist("Bad", "BadBin", "com.portfactory.bad", "17.0", IosTarget::Device),
+            render_ios_info_plist(
+                "Bad",
+                "BadBin",
+                "com.portfactory.bad",
+                "26.0",
+                IosTarget::Device,
+            ),
         )
         .unwrap();
         // Synthesize a minimal ARM64 Mach-O header tagged as macOS (platform 1), NOT iOS!
@@ -1550,13 +1951,31 @@ args = "-lang=en -epicuserid=Default-Epic-User --secret=private-secret"
         assert_eq!(rep.macho_platform_id, 1);
         assert_eq!(rep.host_mtl4a_files, 1);
         assert!(rep.issues.iter().any(|i| i.contains("platform is macOS")));
-        assert!(rep.issues.iter().any(|i| i.contains("missing flat bundle game.toml")));
-        assert!(rep.issues.iter().any(|i| i.contains("Game/ directory is empty")));
-        assert!(rep.issues.iter().any(|i| i.contains("host-specific *.mtl4a")));
+        assert!(rep
+            .issues
+            .iter()
+            .any(|i| i.contains("missing flat bundle game.toml")));
+        assert!(rep
+            .issues
+            .iter()
+            .any(|i| i.contains("Game/ directory is empty")));
+        assert!(rep
+            .issues
+            .iter()
+            .any(|i| i.contains("host-specific *.mtl4a")));
 
         // Also ensure Documents file sharing keys and symlinked Game/ fail verification.
-        let bad_plist = render_ios_info_plist("Bad", "BadBin", "com.portfactory.bad", "17.0", IosTarget::Device)
-            .replace("</dict>", "    <key>UIFileSharingEnabled</key>\n    <true/>\n</dict>");
+        let bad_plist = render_ios_info_plist(
+            "Bad",
+            "BadBin",
+            "com.portfactory.bad",
+            "26.0",
+            IosTarget::Device,
+        )
+        .replace(
+            "</dict>",
+            "    <key>UIFileSharingEnabled</key>\n    <true/>\n</dict>",
+        );
         fs::write(app.join("Info.plist"), bad_plist).unwrap();
         let ext_dir = tmp.join("ExternalGame");
         fs::create_dir_all(&ext_dir).unwrap();
@@ -1564,7 +1983,10 @@ args = "-lang=en -epicuserid=Default-Epic-User --secret=private-secret"
         std::os::unix::fs::symlink(&ext_dir, app.join("Game")).unwrap();
         let rep2 = verify_ios_bundle(&app).unwrap();
         assert!(!rep2.ok());
-        assert!(rep2.issues.iter().any(|i| i.contains("Documents file sharing")));
+        assert!(rep2
+            .issues
+            .iter()
+            .any(|i| i.contains("Documents file sharing")));
         assert!(rep2.issues.iter().any(|i| i.contains("not a symlink")));
         let _ = fs::remove_dir_all(&tmp);
     }

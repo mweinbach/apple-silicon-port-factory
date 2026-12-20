@@ -11,6 +11,24 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// Clone regular payload files on APFS. Existing destinations retain copy semantics.
+pub(crate) fn clone_or_copy(src: &Path, dst: &Path) -> std::io::Result<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::CString;
+        let from = CString::new(src.as_os_str().as_encoded_bytes())?;
+        let to = CString::new(dst.as_os_str().as_encoded_bytes())?;
+        if unsafe { libc::clonefile(from.as_ptr(), to.as_ptr(), 0) } == 0 {
+            return Ok(fs::metadata(dst)?.len());
+        }
+        let err = std::io::Error::last_os_error();
+        if !matches!(err.raw_os_error(), Some(libc::EXDEV | libc::ENOTSUP | libc::EEXIST | libc::ENOSYS)) {
+            return Err(err);
+        }
+    }
+    fs::copy(src, dst)
+}
+
 /// RAII guard that recursively removes a temporary directory when dropped.
 #[derive(Debug)]
 pub struct TempDirGuard(PathBuf);
@@ -789,7 +807,7 @@ fn walk_copy_dir(
             if dp.is_symlink() {
                 let _ = fs::remove_file(&dp);
             }
-            fs::copy(&sp, &dp)
+            clone_or_copy(&sp, &dp)
                 .with_context(|| format!("copying {} -> {}", sp.display(), dp.display()))?;
             report.files_copied += 1;
         }
@@ -1030,7 +1048,7 @@ fn copy_dir_skip_mtl4a(src: &Path, dst: &Path, src_has_native_xattrs: bool) -> R
             {
                 continue;
             }
-            fs::copy(&src_p, &dst_p)?;
+            clone_or_copy(&src_p, &dst_p)?;
             count += 1;
         }
     }

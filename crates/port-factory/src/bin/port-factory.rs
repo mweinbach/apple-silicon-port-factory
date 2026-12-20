@@ -83,6 +83,7 @@ fn main() {
         "aot-static-obj" | "static-aot-obj" => bundle::cmd_aot_static_obj(rest),
         "ios-bundle" | "ios-package" | "ios-ipa" => bundle::cmd_ios_bundle(rest),
         "ios-verify" => bundle::cmd_ios_verify(rest),
+        "ios-devices" | "ios-identities" | "ios-install" => bundle::cmd_ios_device(cmd, rest),
         "optimize-assets" | "storage-opt" | "opt-assets" => bundle::cmd_optimize_assets(rest),
         "launcher" | "ui" | "gui" => steam::cmd_launcher(rest),
         "launcher-app" => steam::cmd_launcher_app(rest),

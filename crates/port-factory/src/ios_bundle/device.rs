@@ -1,0 +1,259 @@
+//! CoreDevice inventory and deployment. Keep devicectl's progress off JSON stdout.
+use super::{signing, verify_ios_bundle};
+use crate::bundle_common::TempDirGuard;
+use anyhow::{ensure, Context, Result};
+use dxil_metal::precompiled::os_version;
+use serde::Serialize;
+use serde_json::Value;
+use std::{fs, path::Path, process::Command};
+
+#[derive(Debug, Serialize)]
+pub struct Device {
+    pub identifier: String,
+    pub udid: String,
+    pub name: String,
+    pub model: String,
+    pub product_type: String,
+    pub platform: String,
+    pub fidelity: String,
+    pub state: String,
+    pub tunnel: String,
+    pub transport: String,
+    pub pairing: String,
+    pub developer_mode: String,
+    pub os_version: String,
+    pub free_bytes: Option<u64>,
+}
+
+fn parse(root: &Value) -> Result<Vec<Device>> {
+    let devices = root["result"]["devices"]
+        .as_array()
+        .context("missing devicectl result.devices")?;
+    Ok(devices
+        .iter()
+        .map(|v| {
+            let p = &v["properties"];
+            let h = &p["hardware"];
+            let c = &p["connection"];
+            let s = &p["state"];
+            let old = &v["deviceProperties"];
+            let hw = &v["hardwareProperties"];
+            let conn = &v["connectionProperties"];
+            let field = |a: &Value, b: &Value| {
+                a.as_str()
+                    .or_else(|| b.as_str())
+                    .unwrap_or("unknown")
+                    .to_string()
+            };
+            let mode = &s["developerModeStatus"];
+            Device {
+                identifier: field(&v["identifier"], &Value::Null),
+                udid: field(&h["udid"], &hw["udid"]),
+                name: field(&s["name"], &old["name"]),
+                model: field(&h["marketingName"], &hw["marketingName"]),
+                product_type: field(&h["productType"], &hw["productType"]),
+                platform: field(
+                    h.get("osPlatform").unwrap_or(&h["platform"]),
+                    &hw["platform"],
+                ),
+                fidelity: field(&h["fidelity"], &hw["reality"]),
+                state: field(&c["state"], &conn["tunnelState"]),
+                tunnel: field(&conn["tunnelState"], &c["state"]),
+                transport: field(&c["transportType"], &conn["transportType"]),
+                pairing: field(&c["pairingState"], &conn["pairingState"]),
+                developer_mode: if mode.get("enabled").is_some() {
+                    "enabled".into()
+                } else if mode.get("disabled").is_some() {
+                    "disabled".into()
+                } else {
+                    field(mode, &old["developerModeStatus"])
+                },
+                os_version: field(
+                    &p["software"]["osVersionNumber"]["stringValue"],
+                    &old["osVersionNumber"],
+                ),
+                // internalStorageCapacity is total capacity, never free space.
+                free_bytes: [s, old, h, hw].iter().find_map(|d| {
+                    [
+                        "availableStorageCapacity",
+                        "availableStorage",
+                        "freeDiskSpace",
+                    ]
+                    .iter()
+                    .find_map(|key| d[key].as_u64())
+                }),
+            }
+        })
+        .collect())
+}
+pub(super) fn checked(cmd: &mut Command) -> Result<Vec<u8>> {
+    let out = cmd.output().with_context(|| format!("running {cmd:?}"))?;
+    ensure!(
+        out.status.success(),
+        "{cmd:?} failed: {} {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(out.stdout)
+}
+pub fn list() -> Result<Vec<Device>> {
+    let tmp = TempDirGuard::create_unique("port-devices")?;
+    let file = tmp.path().join("devices.json");
+    checked(
+        Command::new("xcrun")
+            .args(["devicectl", "list", "devices", "--json-output"])
+            .arg(&file)
+            .args(["--timeout", "5"]),
+    )?;
+    parse(&serde_json::from_slice(&fs::read(file)?)?)
+}
+pub(super) fn tools() -> Result<()> {
+    checked(Command::new("xcode-select").arg("-p"))
+        .context("select the full Xcode developer directory")?;
+    checked(Command::new("xcodebuild").arg("-version")).context("install and initialize Xcode")?;
+    checked(Command::new("xcrun").args(["--sdk", "iphoneos", "--show-sdk-path"]))
+        .context("install Xcode's iOS SDK")?;
+    checked(Command::new("xcrun").args(["--find", "devicectl"]))
+        .context("install Xcode with devicectl")?;
+    Ok(())
+}
+impl Device {
+    fn validate(&self, min: &str, bytes: u64) -> Result<()> {
+        ensure!(
+            self.fidelity == "physical" && self.platform == "iOS" && self.udid != "unknown",
+            "select a physical iPhone or iPad with a UDID"
+        );
+        ensure!(
+            self.pairing == "paired",
+            "unlock and pair the device in Xcode"
+        );
+        ensure!(
+            matches!(self.state.as_str(), "available" | "connected"),
+            "connect and unlock the device over USB (state: {})",
+            self.state
+        );
+        ensure!(
+            self.developer_mode == "enabled",
+            "enable Developer Mode in Settings > Privacy & Security"
+        );
+        ensure!(
+            os_version(&self.os_version)? >= os_version(min)?.max([26, 0, 0]),
+            "device runs {}, requires iOS {min} or newer",
+            self.os_version
+        );
+        if let Some(free) = self.free_bytes {
+            ensure!(
+                free >= bytes,
+                "free storage insufficient: {free} bytes available, {bytes} required"
+            );
+        }
+        Ok(())
+    }
+}
+pub(super) fn select(id: &str, min: &str, app: &Path) -> Result<Device> {
+    let dev = list()?
+        .into_iter()
+        .find(|d| {
+            id != "unknown"
+                && (d.identifier.eq_ignore_ascii_case(id) || d.udid.eq_ignore_ascii_case(id))
+        })
+        .context("unknown device identifier or UDID, run ios-devices")?;
+    dev.validate(min, 0)?;
+    if dev.free_bytes.is_some() {
+        dev.validate(min, crate::storage_opt::dir_size_bytes(app))?;
+    }
+    Ok(dev)
+}
+pub fn install(app: &Path, id: &str, launch: bool, bundle: Option<&str>) -> Result<String> {
+    ensure!(
+        app.is_dir() && app.extension().is_some_and(|e| e == "app"),
+        "ios-install requires an .app directory"
+    );
+    tools()?;
+    let info = plist::Value::from_file(app.join("Info.plist"))?;
+    let min = info
+        .as_dictionary()
+        .and_then(|d| d.get("MinimumOSVersion"))
+        .and_then(plist::Value::as_string)
+        .context("missing MinimumOSVersion")?;
+    let dev = select(id, min, app)?;
+    let rep = verify_ios_bundle(app)?;
+    ensure!(
+        rep.ok() && rep.macho_platform_id == 2,
+        "expected a verified iOS device app: {:?}",
+        rep.issues
+    );
+    ensure!(
+        bundle.is_none_or(|b| b == rep.bundle_id),
+        "--bundle-id differs from Info.plist"
+    );
+    signing::check_device(
+        &signing::decode(&app.join("embedded.mobileprovision"))?,
+        &dev.udid,
+    )?;
+    checked(
+        Command::new("xcrun")
+            .args([
+                "devicectl",
+                "device",
+                "install",
+                "app",
+                "--device",
+                &dev.identifier,
+            ])
+            .arg(app.canonicalize()?),
+    )?;
+    if launch {
+        checked(Command::new("xcrun").args([
+            "devicectl",
+            "device",
+            "process",
+            "launch",
+            "--device",
+            &dev.identifier,
+            &rep.bundle_id,
+        ]))?;
+    }
+    Ok(rep.bundle_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn coredevice_schemas_and_preflight() {
+        let mut json = serde_json::json!({"result":{"devices":[
+        {"identifier":"ID","properties":{"hardware":{"fidelity":"physical","osPlatform":"iOS","productType":"iPhone17,1","udid":"UDID","internalStorageCapacity":5000},"connection":{"pairingState":"paired","state":"connected","transportType":"wired"},"software":{"osVersionNumber":{"stringValue":"27.4"}},"state":{"name":"Test","developerModeStatus":{"enabled":{"mode":1}}}}},
+        {"connectionProperties":{"pairingState":"paired","tunnelState":"unavailable"},"hardwareProperties":{"reality":"physical","platform":"iOS","udid":"ABC"},"deviceProperties":{"osVersionNumber":"27.4","developerModeStatus":"disabled"}},
+        {"connectionProperties":{"tunnelState":"disconnected","transportType":"sameMachine"},"hardwareProperties":{"reality":"simulated"}}
+        ]}});
+        let mut d = parse(&json).unwrap();
+        assert_eq!(d[0].transport, "wired");
+        assert_eq!(d[0].free_bytes, None);
+        d[0].validate("26.0", 6000).unwrap();
+        assert!(d[1]
+            .validate("26.0", 0)
+            .unwrap_err()
+            .to_string()
+            .contains("USB"));
+        assert!(d[2].validate("26.0", 0).is_err());
+        d[1].state = "available".into();
+        assert!(d[1]
+            .validate("26.0", 0)
+            .unwrap_err()
+            .to_string()
+            .contains("Developer Mode"));
+        let properties = &mut json["result"]["devices"][0]["properties"];
+        properties["state"]["availableStorageCapacity"] = Value::from(20);
+        properties["connection"]["transportType"] = Value::from("localNetwork");
+        let mut d = parse(&json).unwrap();
+        assert_eq!(d[0].transport, "localNetwork");
+        assert!(d[0].validate("26.0", 21).is_err());
+        d[0].pairing = "unpaired".into();
+        assert!(d[0].validate("26.0", 0).is_err());
+        json["result"]["devices"][0]["properties"]["software"]["osVersionNumber"]["stringValue"] =
+            Value::from("18.5");
+        let d = parse(&json).unwrap();
+        assert!(d[0].validate("26.0", 0).is_err());
+    }
+}
