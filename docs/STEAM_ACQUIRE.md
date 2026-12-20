@@ -1,5 +1,10 @@
 # Steam Game Acquisition (`tools/port-acquire --store steam`)
 
+> **Deprecated Python workflow.** Use [the Rust store CLI](STOREFRONTS.md) for new integrations,
+> checkout-free operation, profile switching and authenticated library discovery.
+> The remainder describes the legacy developer tool. Its isolated credentials are separate.
+
+
 This guide covers the agent-facing and user-facing workflow for acquiring **legally owned**
 Windows x86-64 games from Steam on Apple Silicon macOS (`arm64`) and handing them off to
 the Apple Silicon Port Factory pipeline (`audit-game`, `port-runner`, and `.app` packaging).
@@ -34,7 +39,7 @@ The `steam` backend (`tools/port_acquire/backends/steam.py`) uses **SteamRE/Depo
 | `list-owned` | **1)** Steam Web API `IPlayerService/GetOwnedGames/v1` (when an optional Web API key is stored in macOS Keychain or `PORT_STEAM_API_KEY` and SteamID64 is known); **2)** account-scoped local Steam library caches (`userdata/<account_id32>/config/{localconfig.vdf,librarycache}` + account-owned `steamapps/appmanifest_*.acf` + managed installs) | **Gap:** `DepotDownloader` has no `licenses_print` command. Without a Steam Web API key or a local macOS Steam client cache for the active account, unplayed/uninstalled owned games are not enumerated automatically — pass the numeric AppID directly to `info`/`download`, and `DepotDownloader` still enforces Valve's server-side ownership check. |
 | `search <name>` | Fuzzy match over owned library (+ Steam public Store Search intersected strictly with owned AppIDs to resolve unnamed local cache IDs) | Never returns unowned titles. |
 | `info <app>` | `DepotDownloader -app <id> -os windows -osarch 64 -manifest-only` + cached Steam Store `appdetails` | Gives exact depot IDs, manifest GIDs, compressed/disk sizes, and **complete file lists before downloading** (detecting `.exe`, Steamworks `steam_api64.dll`, anti-cheat binaries, and `_CommonRedist`), plus cached Store `drm_notice` and DLC IDs checked against account-scoped owned entitlements. **Gap:** `DepotDownloader` does not dump raw `appinfo.vdf` branch catalogs or Steam Deck compatibility blocks; pass explicit `--branch <name>` if targeting a beta branch. |
-| `download` | `DepotDownloader -app <id> -os windows -osarch 64 -branch <branch> [-branchpassword <pw>] -dir <dest> -username <user> -remember-password [-validate]` | Also downloads owned DLCs (`--with-dlcs` / `--dlc <id>`) and App `228980` Steamworks Common Redistributables (`--with-redists`), and writes `<dest>/port-acquire-manifest.json`. |
+| `download` | `DepotDownloader -app <id> -os windows -osarch 64 -branch <branch> -dir <dest> -username <user> -remember-password [-validate]` | Also downloads owned DLCs (`--with-dlcs` / `--dlc <id>`) and App `228980` Steamworks Common Redistributables (`--with-redists`), and writes `<dest>/port-acquire-manifest.json`. |
 | `verify` | Read-only `DepotDownloader -manifest-only` + local file size/SHA-1 check; `verify --repair` runs `DepotDownloader ... -validate` | Default `verify` never modifies or downloads files on disk; `--repair` re-downloads missing or corrupted files via `DepotDownloader -validate`. |
 | `update` | Fresh `DepotDownloader -manifest-only` comparison against stored manifest GIDs, then in-place `download` if changed | `--check-only` fails honestly if remote manifests cannot be retrieved instead of falsely claiming up-to-date. |
 | `uninstall` | Removes managed install directory (with exact-title/numeric-AppID safety check) and registry entry | Refuses ambiguous/non-exact titles on destructive uninstall. |
@@ -65,9 +70,9 @@ The `steam` backend (`tools/port_acquire/backends/steam.py`) uses **SteamRE/Depo
    # Preferred: macOS Keychain (prompts securely without placing the key in shell history)
    security add-generic-password -a "$USER" -s port-acquire-steam-web-api-key -w
    ```
-5. **Private beta branch passwords:** Never pass branch passwords on the CLI. Use
-   `--branch-password-env MY_BETA_PW` so the value is read from the environment and redacted
-   from error logs and manifests.
+5. **Private beta branch passwords:** Stock DepotDownloader only accepts a password in argv.
+   Private branches are disabled with the stock binary. Legacy script adapters can read
+   `PORT_STEAM_BRANCH_PASSWORD` when invoked with `--branch-password-env MY_BETA_PW`.
 
 ### Registered `PORT_*` Environment Knobs (`crates/port-manifest/src/knobs.rs`)
 

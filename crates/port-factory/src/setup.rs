@@ -7,7 +7,7 @@ use crate::{
 use anyhow::{ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{
-    env, fs,
+    fs,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -76,12 +76,6 @@ fn probe(
         "path": path, "status": status, "version": version, "detail": detail,
         "remediation": if status=="ok" {""} else {remedy}
     })
-}
-
-fn executable(name: &str) -> Option<PathBuf> {
-    env::split_paths(&env::var_os("PATH")?)
-        .map(|p| p.join(name))
-        .find(|p| p.is_file())
 }
 
 pub fn check(root: Result<PathBuf>) -> Value {
@@ -232,7 +226,7 @@ pub fn check(root: Result<PathBuf>) -> Value {
             "legendary",
             "Legendary",
             "epic",
-            env_path("PORT_LEGENDARY").or_else(|| executable("legendary")),
+            crate::store::tools::legendary(),
         ),
     ] {
         let result = file

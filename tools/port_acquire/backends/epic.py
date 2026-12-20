@@ -487,10 +487,13 @@ class EpicBackend(StoreBackend):
             proc = subprocess.run(
                 cmd,
                 env=self._env(),
+                timeout=15 if args[0] in {"status", "--version"} else None,
                 capture_output=True,
                 text=True,
                 check=False,
             )
+        except subprocess.TimeoutExpired as exc:
+            raise BackendUnavailableError("legendary probe timed out") from exc
         except OSError as exc:
             raise BackendUnavailableError(
                 f"failed to execute legendary ({binary}): {exc}"
@@ -574,15 +577,16 @@ class EpicBackend(StoreBackend):
             cmd.append("--disable-webview")
         if import_existing:
             cmd.append("--import")
-        if auth_code:
-            cmd.extend(["--code", auth_code])
+        if auth_code and not no_webview:
+            cmd.append("--disable-webview")
 
         # Inherit stdio for interactive browser/code flow; never capture or log auth_code.
         try:
             if auth_code:
                 proc = subprocess.run(
                     cmd,
-                    env=self._env(),
+                    env={**self._env(), "BROWSER": "/usr/bin/true"},
+                    input=auth_code + "\n",
                     capture_output=True,
                     text=True,
                     check=False,
@@ -614,11 +618,14 @@ class EpicBackend(StoreBackend):
                 backend_version=None,
             )
 
-        version = self._version()
         args = ["status", "--json"]
         if offline:
             args.insert(1, "--offline")
-        data = self._run_json(args)
+        try:
+            version = self._version()
+            data = self._run_json(args)
+        except (BackendUnavailableError, AuthRequiredError):
+            return AuthStatus(store=self.name, logged_in=False)
         if not isinstance(data, dict):
             raise CommandFailedError("unexpected non-object JSON from `legendary status --json`")
 

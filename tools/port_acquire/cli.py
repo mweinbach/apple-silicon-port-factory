@@ -119,9 +119,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="Use system browser + authorization code prompt instead of embedded webview",
     )
     p_login.add_argument(
-        "--code",
-        default=None,
-        help="Pass an official authorization code non-interactively (never logged)",
+        "--code-stdin",
+        action="store_true",
+        help="Read an official Epic authorization code from stdin",
     )
     p_login.add_argument(
         "--import-existing",
@@ -475,7 +475,7 @@ def _dispatch(args: argparse.Namespace) -> int:
     if cmd == "login":
         login_kwargs: dict[str, Any] = {
             "no_webview": bool(args.no_webview),
-            "auth_code": args.code,
+            "auth_code": sys.stdin.readline().strip() if args.code_stdin else None,
             "import_existing": bool(args.import_existing),
             "logout": bool(args.logout),
         }
@@ -880,6 +880,9 @@ def _dispatch(args: argparse.Namespace) -> int:
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
+    if any(a == "--code" or a.startswith("--code=") for a in (sys.argv[1:] if argv is None else argv)):
+        print("Use --code-stdin instead", file=sys.stderr)
+        return 2
     args = parser.parse_args(argv)
     as_json = bool(getattr(args, "json", False))
     try:

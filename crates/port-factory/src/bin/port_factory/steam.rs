@@ -125,7 +125,7 @@ pub fn cmd_steam_setup(args: &[String]) -> Result<i32> {
     if !force {
         if let Some(existing) = find_depot_downloader() {
             println!("DepotDownloader is already installed: {}", existing.display());
-            println!("(Pass --force to reinstall the latest native macOS release.)");
+            println!("(Pass --force to reinstall the pinned native macOS release.)");
             return Ok(exit_codes::OK);
         }
     }
@@ -137,6 +137,16 @@ pub fn cmd_steam_setup(args: &[String]) -> Result<i32> {
     Ok(exit_codes::OK)
 }
 
+pub fn cmd_steam_update(args: &[String]) -> Result<i32> {
+    let mut request = vec!["update".to_string(), "--store".into(), "steam".into()];
+    request.extend_from_slice(args);
+    if let Some(target) = request.get_mut(3).filter(|s| !s.starts_with('-') && s.parse::<u32>().is_err()) {
+        let scan = scan_all_steam_libraries(&workspace_root()?)?;
+        *target = resolve_steam_target_app_id(&scan, target)?.0.to_string();
+    }
+    Ok(::port_factory::store::cli(&request))
+}
+
 pub fn cmd_steam_download(args: &[String]) -> Result<i32> {
     if args.is_empty() {
         return Err(usage_err(
@@ -145,7 +155,7 @@ pub fn cmd_steam_download(args: &[String]) -> Result<i32> {
     }
     let mut target: Option<String> = None;
     let mut output_dir: Option<PathBuf> = None;
-    let mut username = std::env::var("STEAM_USER").ok();
+    let mut username = ::port_factory::store::steam_user();
     let mut branch = "public".to_string();
     let mut use_qr = false;
     let mut validate = false;
@@ -211,7 +221,7 @@ pub fn cmd_steam_port(args: &[String]) -> Result<i32> {
     let mut manifest = None;
     let mut download_dir: Option<PathBuf> = None;
     let mut output_app: Option<PathBuf> = None;
-    let mut username = std::env::var("STEAM_USER").ok();
+    let mut username = ::port_factory::store::steam_user();
     let mut branch = "public".to_string();
     let mut use_qr = false;
     let mut validate = false;

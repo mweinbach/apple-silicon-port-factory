@@ -1209,7 +1209,7 @@ class SteamBackendTests(unittest.TestCase):
                 dest.mkdir(parents=True, exist_ok=True)
                 if "-manifest-only" in argv:
                     if branch == "beta":
-                        if "-branchpassword" not in argv or argv[argv.index("-branchpassword") + 1] != "SECRET_BETA":
+                        if __import__("os").environ.get("PORT_STEAM_BRANCH_PASSWORD") != "SECRET_BETA":
                             print("Invalid branch password")
                             sys.exit(1)
                         exe_rel = "beta\\\\Game.exe"
@@ -1266,7 +1266,8 @@ class SteamBackendTests(unittest.TestCase):
         self.assertEqual(len(manifest_calls), 1)
         self.assertIn("-branch", manifest_calls[0])
         self.assertEqual(manifest_calls[0][manifest_calls[0].index("-branch") + 1], "beta")
-        self.assertIn("-branchpassword", manifest_calls[0])
+        self.assertNotIn("-branchpassword", manifest_calls[0])
+        self.assertNotIn("SECRET_BETA", str(logged))
 
     def test_discovers_installed_games_in_additional_libraryfolders_vdf(self) -> None:
         ext_lib = self.root / "ExternalSSD" / "SteamLibrary"
@@ -1673,7 +1674,7 @@ class SteamBackendTests(unittest.TestCase):
                 dest = pathlib.Path(argv[argv.index("-dir") + 1])
                 dest.mkdir(parents=True, exist_ok=True)
                 branch = argv[argv.index("-branch") + 1] if "-branch" in argv else "public"
-                pw = argv[argv.index("-branchpassword") + 1] if "-branchpassword" in argv else None
+                pw = os.environ.get("PORT_STEAM_BRANCH_PASSWORD")
                 # Mirror DepotDownloader 3.4.0: missing/wrong private branch password falls back to 'public'
                 effective_branch = branch if (branch == "public" or pw == "SECRET_BETA_42") else "public"
                 gid = os.environ.get("MOCK_PRIV_GID", "5001") if effective_branch == "beta" else "1001"

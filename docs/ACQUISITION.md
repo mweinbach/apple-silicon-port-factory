@@ -1,5 +1,10 @@
 # Command-Line Game Acquisition (`tools/port-acquire`)
 
+> **Deprecated Python workflow.** Use [the Rust store CLI](STOREFRONTS.md) for new integrations,
+> checkout-free operation, profile switching and authenticated library discovery.
+> The remainder describes the legacy developer tool. Its isolated credentials are separate.
+
+
 `tools/port-acquire` is a game-agnostic, pluggable CLI under `tools/` for acquiring **legally owned**
 Windows x86-64 PC game builds from supported storefronts and handing them directly to the Apple
 Silicon Port Factory audit, bring-up, and `.app` packaging pipeline.
@@ -187,7 +192,7 @@ All commands accept `--store <name>` and `--json` either before or after the sub
 | Command | Description |
 |---|---|
 | `stores` | List discovered/registered store backends (`epic`, and future plugins like `steam`). |
-| `login [--no-webview] [--code CODE] [--import-existing] [--logout]` | Run official interactive authentication (or log out). Never logs codes or tokens. |
+| `login [--no-webview] [--code-stdin] [--import-existing] [--logout]` | Run official interactive authentication (or log out). Never logs codes or tokens. |
 | `status [--offline]` | Report `logged_in`, `display_name`, and backend binary availability only. |
 | `list-owned [--platform windows\|macos\|all] [--refresh]` | List owned base titles with attached owned DLCs and local install state. |
 | `search <query> [--platform ...] [--limit N] [--min-score F]` | Fuzzy-match a human title (including Roman/Arabic numerals) to a store `app_id`. |

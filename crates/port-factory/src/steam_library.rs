@@ -13,8 +13,8 @@
 
 mod acquire_manifest;
 pub(crate) mod build_plan;
-mod discovery;
-mod download;
+pub(crate) mod discovery;
+pub(crate) mod download;
 mod html;
 mod icon;
 mod macos_bundle;

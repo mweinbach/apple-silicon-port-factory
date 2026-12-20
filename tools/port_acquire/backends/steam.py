@@ -231,9 +231,9 @@ def _redact_cmd(cmd: list[str]) -> list[str]:
 
 def _atomic_write_json(path: Path, data: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, indent=2, sort_keys=False) + "\n", encoding="utf-8")
-    tmp.replace(path)
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, encoding="utf-8", delete=False) as tmp:
+        json.dump(data, tmp, indent=2)
+    Path(tmp.name).replace(path)
 
 
 def _read_json(path: Path, default: Any) -> Any:
@@ -394,7 +394,7 @@ class SteamBackend(StoreBackend):
 
         Never returns or logs the key in user-facing output or manifests.
         """
-        env_key = os.environ.get("PORT_STEAM_API_KEY", "").strip()
+        env_key = (os.environ.get("PORT_STEAM_WEB_API_KEY") or os.environ.get("PORT_STEAM_API_KEY", "")).strip()
         if env_key:
             return env_key
         if sys.platform != "darwin":
@@ -435,6 +435,9 @@ class SteamBackend(StoreBackend):
         _atomic_write_json(self._session_file(), payload)
 
     def _clear_session(self) -> None:
+        cache = self.state_dir() / "depot-home"
+        if cache.is_dir():
+            shutil.rmtree(cache)
         # Persist an explicit logged-out sentinel so subsequent `status`, `list-owned`,
         # and `download` calls do not silently rediscover an account from `loginusers.vdf`.
         payload: dict[str, Any] = {
@@ -595,18 +598,38 @@ class SteamBackend(StoreBackend):
         args: list[str],
         *,
         interactive: bool = False,
+        branch_password: str | None = None,
         timeout: float | None = 1800.0,
         check: bool = True,
     ) -> subprocess.CompletedProcess[str]:
         dd = self._require_depot_downloader()
+        if any(a.lower() in {"-password", "-pass", "-branchpassword", "-betapassword"} for a in args):
+            raise AcquireError("Credentials are not accepted in DepotDownloader arguments")
         cmd = [str(dd), *args]
         env = os.environ.copy()
+        cache = (self.state_dir() / "depot-home").resolve()
+        cache.mkdir(mode=0o700, parents=True, exist_ok=True)
+        (cache / "Library/Application Support").mkdir(parents=True, exist_ok=True)
+        env["CFFIXED_USER_HOME"] = str(cache)
+        env["HOME"] = str(cache)
+        if branch_password:
+            # Only custom adapters support this. Stock 3.4.0 only accepts argv.
+            with dd.open("rb") as tool:
+                adapter = tool.read(2) == b"#!"
+            if not adapter:
+                raise AcquireError("Stock DepotDownloader cannot read a private beta password securely")
+            env["PORT_STEAM_BRANCH_PASSWORD"] = branch_password
         if self._explicit_steam_home is not None:
             env["PORT_STEAM_HOME"] = str(self._explicit_steam_home)
 
         if interactive:
             try:
-                proc = subprocess.run(cmd, env=env, check=False)
+                proc = subprocess.run(
+                    cmd, env=env, check=False, timeout=180,
+                    stdin=None if sys.stdin.isatty() else subprocess.DEVNULL,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise CommandFailedError("DepotDownloader login timed out") from exc
             except OSError as exc:
                 raise BackendUnavailableError(f"failed to execute DepotDownloader: {exc}") from exc
             completed = subprocess.CompletedProcess(cmd, proc.returncode, "", "")
@@ -630,6 +653,9 @@ class SteamBackend(StoreBackend):
             except OSError as exc:
                 raise BackendUnavailableError(f"failed to execute DepotDownloader: {exc}") from exc
 
+        if branch_password:
+            completed.stdout = completed.stdout.replace(branch_password, "<redacted>")
+            completed.stderr = completed.stderr.replace(branch_password, "<redacted>")
         if check and completed.returncode != 0:
             combined = (completed.stdout + "\n" + completed.stderr).strip()
             tail = "\n".join(combined.splitlines()[-12:])
@@ -683,13 +709,13 @@ class SteamBackend(StoreBackend):
                     tmp_dir,
                 ]
             )
-            if branch_password:
-                dd_args.extend(["-branchpassword", branch_password])
+
             if account_name:
                 dd_args.extend(["-username", account_name, "-remember-password"])
 
             proc = self._run_depot_downloader(
                 dd_args,
+                branch_password=branch_password,
                 interactive=False,
                 timeout=120.0,
                 check=False,
@@ -896,14 +922,7 @@ class SteamBackend(StoreBackend):
         if offline or dd is None:
             sess = self._load_session()
             sess_active = bool(sess.get("account_name")) and not bool(sess.get("logged_out"))
-            has_cache = self._has_depot_downloader_config()
-            loginusers = parse_loginusers_vdf(self.steam_home() / "config" / "loginusers.vdf")
-            remembered = any(
-                u["account_name"].lower() == account_name.lower()
-                and (u["remember_password"] or u["allow_auto_login"])
-                for u in loginusers
-            )
-            logged_in = bool(sess_active or has_cache or remembered)
+            logged_in = sess_active and available
             return AuthStatus(
                 store=self.name,
                 logged_in=logged_in,
@@ -913,26 +932,29 @@ class SteamBackend(StoreBackend):
             )
 
         # Non-interactive cached-token probe via `DepotDownloader -manifest-only` on free App 228980.
-        with tempfile.TemporaryDirectory(prefix="port-acquire-dd-status-") as tmp_dir:
-            proc = self._run_depot_downloader(
-                [
-                    "-app",
-                    COMMON_REDIST_APP_ID,
-                    "-os",
-                    "windows",
-                    "-osarch",
-                    "64",
-                    "-manifest-only",
-                    "-dir",
-                    tmp_dir,
-                    "-username",
-                    account_name,
-                    "-remember-password",
-                ],
-                interactive=False,
-                timeout=30.0,
-                check=False,
-            )
+        try:
+            with tempfile.TemporaryDirectory(prefix="port-acquire-dd-status-") as tmp_dir:
+                proc = self._run_depot_downloader(
+                    [
+                        "-app",
+                        COMMON_REDIST_APP_ID,
+                        "-os",
+                        "windows",
+                        "-osarch",
+                        "64",
+                        "-manifest-only",
+                        "-dir",
+                        tmp_dir,
+                        "-username",
+                        account_name,
+                        "-remember-password",
+                    ],
+                    interactive=False,
+                    timeout=30.0,
+                    check=False,
+                )
+        except (CommandFailedError, subprocess.TimeoutExpired):
+            return AuthStatus(store=self.name, logged_in=False, backend_available=available, backend_version=version)
         combined = proc.stdout + "\n" + proc.stderr
         logged_in = proc.returncode == 0 and not _LOGIN_FAIL_PATTERNS.search(combined)
         return AuthStatus(
@@ -985,7 +1007,7 @@ class SteamBackend(StoreBackend):
                     store=self.name,
                     app_id=aid,
                     title=title,
-                    platforms=["windows"],
+                    platforms=[],
                 )
             )
         return owned
@@ -1137,7 +1159,7 @@ class SteamBackend(StoreBackend):
                     store=self.name,
                     app_id=aid,
                     title=inst_title or f"Steam App {aid}",
-                    platforms=["windows"],
+                    platforms=[],
                 )
 
         # Merge installed state onto games owned by this account.
@@ -1985,8 +2007,7 @@ class SteamBackend(StoreBackend):
                     "-remember-password",
                 ]
             )
-            if options.branch_password:
-                args.extend(["-branchpassword", options.branch_password])
+
             if options.validate:
                 args.append("-validate")
             if options.max_workers:
@@ -2040,6 +2061,7 @@ class SteamBackend(StoreBackend):
 
         proc = self._run_depot_downloader(
             _build_dd_args(depot_ids=selected_depot_ids),
+            branch_password=options.branch_password,
             interactive=False,
             timeout=None,
             check=True,
@@ -2677,9 +2699,7 @@ class SteamBackend(StoreBackend):
                 "-validate",
             ]
         )
-        if branch_password:
-            dd_args.extend(["-branchpassword", branch_password])
-        proc = self._run_depot_downloader(dd_args, interactive=False, timeout=None, check=False)
+        proc = self._run_depot_downloader(dd_args, branch_password=branch_password, interactive=False, timeout=None, check=False)
         combined = proc.stdout + "\n" + proc.stderr
         parsed_out = parse_depot_downloader_stdout(combined)
         _check_branch_fallback(

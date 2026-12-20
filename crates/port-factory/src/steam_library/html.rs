@@ -14,9 +14,15 @@ pub fn write_steam_browser_html(report: &SteamLibraryScanReport, out_path: &Path
         fs::create_dir_all(parent)?;
     }
 
+    let selected = crate::store::selected_steam_account();
     let user_banner = report
         .users
-        .first()
+        .iter()
+        .find(|user| {
+            selected.as_ref().is_none_or(|name| {
+                user.steam_id64 == *name || user.account_name.eq_ignore_ascii_case(name)
+            })
+        })
         .map(|u| {
             format!(
                 "{} ({}) — SteamID64: {}",
@@ -42,13 +48,11 @@ pub fn write_steam_browser_html(report: &SteamLibraryScanReport, out_path: &Path
             .and_then(|p| p.file_name())
             .and_then(|s| s.to_str())
             .unwrap_or("macOS Bundle");
-        let cmd_app = format!(
-            "port-factory steam-convert {} --format app",
-            g.app_id
-        );
+        let quoted_id = format!("'{}'", g.app_id.replace('\'', "'\\''"));
+        let cmd_app = format!("port-factory steam-convert {} --format app", quoted_id);
         let cmd_aot = format!(
             "port-factory steam-convert {} --format aot-crate",
-            g.app_id
+            quoted_id
         );
         installed_rows.push_str(&format!(
             r#"<div class="card installed-card" data-name="{}" data-id="{}">
@@ -69,8 +73,8 @@ pub fn write_steam_browser_html(report: &SteamLibraryScanReport, out_path: &Path
                     <div><strong>Install Path:</strong> <code>{}</code></div>
                 </div>
                 <div class="action-bar">
-                    <button class="btn-primary" onclick="copyCmd('{}', this)">One-Click Convert (.app)</button>
-                    <button class="btn-secondary" onclick="copyCmd('{}', this)">Convert to Rust AOT Crate</button>
+                    <button class="btn-primary" data-command="{}">One-Click Convert (.app)</button>
+                    <button class="btn-secondary" data-command="{}">Convert to Rust AOT Crate</button>
                 </div>
             </div>"#,
             html_escape(&g.name.to_ascii_lowercase()),
@@ -100,7 +104,7 @@ pub fn write_steam_browser_html(report: &SteamLibraryScanReport, out_path: &Path
                 html_escape(o.install_source.as_deref().unwrap_or("Local"))
             )
         } else {
-            r#"<span class="status-cloud">Owned in Steam Cloud</span>"#.to_string()
+            r#"<span class="status-cloud">Local Steam cache</span>"#.to_string()
         };
         let hours = (o.playtime_minutes as f64) / 60.0;
         let dl_cmd = format!(
@@ -115,7 +119,7 @@ pub fn write_steam_browser_html(report: &SteamLibraryScanReport, out_path: &Path
                 <td>{}</td>
                 <td>{:.1} hrs ({} cached achievements)</td>
                 <td>
-                    <button class="btn-small" onclick="copyCmd('{}', this)">Download Win64 &amp; Convert</button>
+                    <button class="btn-small" data-command="{}">Download Win64 &amp; Convert</button>
                 </td>
             </tr>"#,
             html_escape(&o.title.to_ascii_lowercase()),
@@ -132,7 +136,10 @@ pub fn write_steam_browser_html(report: &SteamLibraryScanReport, out_path: &Path
 
     let html = STEAM_BROWSER_HTML_TEMPLATE
         .replace("__USER_BANNER__", &html_escape(&user_banner))
-        .replace("__INSTALLED_COUNT__", &report.installed_games.len().to_string())
+        .replace(
+            "__INSTALLED_COUNT__",
+            &report.installed_games.len().to_string(),
+        )
         .replace("__OWNED_COUNT__", &report.owned_games.len().to_string())
         .replace("__INSTALLED_ROWS__", &installed_rows)
         .replace("__OWNED_ROWS__", &owned_rows);
@@ -214,8 +221,8 @@ pub fn format_steam_scan_report(report: &SteamLibraryScanReport) -> String {
         "APPID", "TITLE", "STATUS", "PLAYTIME", "ENGINE / PIPELINE"
     ));
     out.push_str(&format!("  {}\n", "-".repeat(115)));
-    for o in report.owned_games.iter().take(35) {
-        let status = if o.installed { "INSTALLED" } else { "CLOUD" };
+    for o in &report.owned_games {
+        let status = if o.installed { "INSTALLED" } else { "CACHED" };
         let hrs = (o.playtime_minutes as f64) / 60.0;
         out.push_str(&format!(
             "  {:>10} {:34} {:16} {:>7.1} hr {}\n",
@@ -224,12 +231,6 @@ pub fn format_steam_scan_report(report: &SteamLibraryScanReport) -> String {
             status,
             hrs,
             o.engine_hint
-        ));
-    }
-    if report.owned_games.len() > 35 {
-        out.push_str(&format!(
-            "  ... and {} more owned Steam games (see out/steam_library_browser.html)\n",
-            report.owned_games.len() - 35
         ));
     }
     out
@@ -244,4 +245,12 @@ fn truncate_str(s: &str, max_chars: usize) -> String {
         t.push('…');
         t
     }
+}
+
+#[test]
+fn copy_commands_are_data_not_event_handlers() {
+    let attack = "'\"\\\n</script><script>alert(1)</script>";
+    assert!(!html_escape(attack).contains(['\'', '"', '<', '>']));
+    assert!(STEAM_BROWSER_HTML_TEMPLATE.contains("button.dataset.command"));
+    assert!(!STEAM_BROWSER_HTML_TEMPLATE.contains("onclick=\"copyCmd"));
 }

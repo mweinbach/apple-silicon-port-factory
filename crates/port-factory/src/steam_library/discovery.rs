@@ -111,23 +111,44 @@ pub fn known_steam_app_metadata(app_id: u32) -> Option<(&'static str, &'static s
     Some(match app_id {
         730 => ("Counter-Strike 2", "VALVE_SOURCE_2 (Vulkan/DX11 -> Metal)"),
         570 => ("Dota 2", "VALVE_SOURCE_2 (Vulkan -> Metal)"),
-        440 => ("Team Fortress 2", "Valve Source Engine (DX9/Vulkan -> Metal)"),
+        440 => (
+            "Team Fortress 2",
+            "Valve Source Engine (DX9/Vulkan -> Metal)",
+        ),
         220 => ("Half-Life 2", "Valve Source Engine"),
         400 => ("Portal", "Valve Source Engine"),
         620 => ("Portal 2", "Valve Source Engine"),
-        1086940 => ("Baldur's Gate 3", "LARIAN_DIVINITY_4 (DX11/Vulkan -> Metal)"),
-        2357570 => ("Overwatch 2", "BLIZZARD_TANK_DX12 (DX12 -> Metal, 100% Win32 Ready)"),
+        1086940 => (
+            "Baldur's Gate 3",
+            "LARIAN_DIVINITY_4 (DX11/Vulkan -> Metal)",
+        ),
+        2357570 => (
+            "Overwatch 2",
+            "BLIZZARD_TANK_DX12 (DX12 -> Metal, 100% Win32 Ready)",
+        ),
         2767030 => ("Marvel Rivals", "UNREAL_ENGINE_5 (DX12 Ultimate -> Metal)"),
-        1151640 => ("Horizon Zero Dawn Complete Edition", "SONY_DECIMA_NIXXES (DX12 -> Metal)"),
+        1151640 => (
+            "Horizon Zero Dawn Complete Edition",
+            "SONY_DECIMA_NIXXES (DX12 -> Metal)",
+        ),
         1172470 => ("Apex Legends", "EA_FROSTBITE_DX12 (DX12 -> Metal)"),
         275850 => ("No Man's Sky", "Hello Games Custom Engine (Vulkan/Metal)"),
         346010 => ("Besiege", "UNITY_ENGINE (Mono/IL2CPP -> Metal)"),
-        105600 => ("Terraria", "FNA / XNA .NET Framework (-> Native CLR Bridge)"),
+        105600 => (
+            "Terraria",
+            "FNA / XNA .NET Framework (-> Native CLR Bridge)",
+        ),
         367520 => ("Hollow Knight", "UNITY_ENGINE (Unity -> Metal)"),
         1030300 => ("Hollow Knight: Silksong", "UNITY_ENGINE (Unity -> Metal)"),
         255710 => ("Cities: Skylines", "UNITY_ENGINE (Unity Mono -> Metal)"),
-        289070 => ("Sid Meier's Civilization VI", "Firaxis LORE Engine (DX12 -> Metal)"),
-        750920 => ("Shadow of the Tomb Raider", "Crystal Foundation Engine (DX12 -> Metal)"),
+        289070 => (
+            "Sid Meier's Civilization VI",
+            "Firaxis LORE Engine (DX12 -> Metal)",
+        ),
+        750920 => (
+            "Shadow of the Tomb Raider",
+            "Crystal Foundation Engine (DX12 -> Metal)",
+        ),
         203160 => ("Tomb Raider", "Crystal Engine (DX11 -> Metal)"),
         391540 => ("Undertale", "GameMaker Studio"),
         960090 => ("Bloons TD 6", "UNITY_ENGINE (Unity IL2CPP -> Metal)"),
@@ -157,11 +178,23 @@ pub fn known_steam_app_metadata(app_id: u32) -> Option<(&'static str, &'static s
         417860 => ("Emily is Away", "Ren'Py / Unity"),
         444640 => ("Bloons TD Battles", "Ninja Kiwi Engine"),
         445980 => ("Wizard of Legend", "UNITY_ENGINE"),
-        474960 => ("Quantum Break", "NORTHLIGHT_DX12 (Remedy Northlight DX12 -> Metal)"),
-        870780 => ("Control Ultimate Edition", "NORTHLIGHT_DX12 (Remedy Northlight DX12 -> Metal)"),
+        474960 => (
+            "Quantum Break",
+            "NORTHLIGHT_DX12 (Remedy Northlight DX12 -> Metal)",
+        ),
+        870780 => (
+            "Control Ultimate Edition",
+            "NORTHLIGHT_DX12 (Remedy Northlight DX12 -> Metal)",
+        ),
         1245620 => ("ELDEN RING", "FROMSOFTWARE_DX12 (DX12 -> Metal)"),
-        1091500 => ("Cyberpunk 2077", "REDENGINE_4_DX12 (DX12 Ultimate -> Metal)"),
-        2358720 => ("Black Myth: Wukong", "UNREAL_ENGINE_5 (DX12 Ultimate -> Metal)"),
+        1091500 => (
+            "Cyberpunk 2077",
+            "REDENGINE_4_DX12 (DX12 Ultimate -> Metal)",
+        ),
+        2358720 => (
+            "Black Myth: Wukong",
+            "UNREAL_ENGINE_5 (DX12 Ultimate -> Metal)",
+        ),
         553850 => ("HELLDIVERS 2", "ARROWHEAD_STINGRAY_DX12 (DX12 -> Metal)"),
         2246340 => ("Monster Hunter Wilds", "CAPCOM_RE_ENGINE (DX12 -> Metal)"),
         2050650 => ("Resident Evil 4", "CAPCOM_RE_ENGINE (DX12 -> Metal)"),
@@ -172,7 +205,10 @@ pub fn known_steam_app_metadata(app_id: u32) -> Option<(&'static str, &'static s
         2371090 => ("Steam App 2371090", "Windows x64 Game"),
         1111940 => ("Steam App 1111940", "Windows x64 Game"),
         1276390 => ("Steam App 1276390", "Windows x64 Game"),
-        508440 => ("Totally Accurate Battle Simulator", "UNITY_ENGINE (Unity -> Metal)"),
+        508440 => (
+            "Totally Accurate Battle Simulator",
+            "UNITY_ENGINE (Unity -> Metal)",
+        ),
         531510 => ("Just Shapes & Beats", "UNITY_ENGINE"),
         578720 => ("The Jackbox Party Pack 4", "Jackbox Engine"),
         624820 => ("Clustertruck", "UNITY_ENGINE"),
@@ -191,7 +227,7 @@ pub fn default_steam_downloads_dir() -> PathBuf {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
-    home.join("Games/PortFactory/Steam")
+    home.join("Games/PortFactory/steam")
 }
 
 /// Default directory where packaged `.app` bundles live inside the workspace (`<ws>/out/apps`).
@@ -252,12 +288,11 @@ pub fn scan_all_steam_libraries(workspace_root: &Path) -> Result<SteamLibrarySca
         .unwrap_or_else(|_| PathBuf::from("/Users/Shared"));
 
     let mut report = SteamLibraryScanReport::default();
-    let mut seen_users = BTreeSet::new();
     let mut seen_library_dirs = BTreeSet::new();
 
     // 1. Discover Steam roots: macOS Steam + CrossOver Bottles + External Volumes
     let mut steam_roots: Vec<(PathBuf, GameLibrarySource)> = Vec::new();
-    let macos_steam = home.join("Library/Application Support/Steam");
+    let macos_steam = steam_root();
     if macos_steam.is_dir() {
         steam_roots.push((macos_steam, GameLibrarySource::MacOsSteam));
     }
@@ -312,56 +347,27 @@ pub fn scan_all_steam_libraries(workspace_root: &Path) -> Result<SteamLibrarySca
     // 2. Parse users, libraryfolders.vdf, and appmanifest_*.acf from each Steam root
     let mut owned_map: BTreeMap<u32, OwnedSteamGame> = BTreeMap::new();
 
+    let mut accounts: Vec<_> = steam_roots
+        .iter()
+        .flat_map(|(root, _)| users(root))
+        .collect();
+    accounts.sort_by_key(|(u, t, _)| std::cmp::Reverse((u.most_recent, *t)));
+    let mut seen = BTreeSet::new();
+    report.users = accounts
+        .into_iter()
+        .map(|(u, _, _)| u)
+        .filter(|u| seen.insert(u.steam_id64.clone()))
+        .collect();
+    let selected = crate::store::selected_steam_account();
+    let user = match selected {
+        Some(ref name) => report
+            .users
+            .iter()
+            .find(|u| u.steam_id64 == *name || u.account_name.eq_ignore_ascii_case(name)),
+        None => report.users.first(),
+    };
     for (steam_root, source) in &steam_roots {
-        // Parse loginusers.vdf
-        let login_vdf_path = steam_root.join("config/loginusers.vdf");
-        if let Ok(raw) = fs::read_to_string(&login_vdf_path) {
-            let vdf = parse_vdf(&raw);
-            if let Some(users_node) = vdf.get("users").and_then(|v| v.as_map()) {
-                for (steam_id64, user_val) in users_node {
-                    if !seen_users.insert(steam_id64.clone()) {
-                        continue;
-                    }
-                    let id64_num = steam_id64.parse::<u64>().unwrap_or(0);
-                    let account_id32 = if id64_num > 76561197960265728 {
-                        (id64_num - 76561197960265728).to_string()
-                    } else {
-                        String::new()
-                    };
-                    report.users.push(SteamUserAccount {
-                        steam_id64: steam_id64.clone(),
-                        account_id32,
-                        account_name: user_val
-                            .get_str("AccountName")
-                            .unwrap_or_default()
-                            .to_string(),
-                        persona_name: user_val
-                            .get_str("PersonaName")
-                            .unwrap_or_default()
-                            .to_string(),
-                        most_recent: user_val.get_str("MostRecent") == Some("1"),
-                    });
-                }
-            }
-        }
-
-        // Collect steamapps directories (from root + libraryfolders.vdf)
-        let mut steamapps_dirs = vec![steam_root.join("steamapps")];
-        let lib_vdf_path = steam_root.join("steamapps/libraryfolders.vdf");
-        if let Ok(raw) = fs::read_to_string(&lib_vdf_path) {
-            let vdf = parse_vdf(&raw);
-            if let Some(folders) = vdf.get("libraryfolders").and_then(|v| v.as_map()) {
-                for (_, folder_val) in folders {
-                    if let Some(p) = folder_val.get_str("path") {
-                        let resolved = resolve_library_folder_path(steam_root, p);
-                        if resolved.join("steamapps").is_dir() {
-                            steamapps_dirs.push(resolved.join("steamapps"));
-                        }
-                    }
-                }
-            }
-        }
-
+        let steamapps_dirs = libraries(steam_root);
         for sa_dir in steamapps_dirs {
             if !sa_dir.is_dir() || !seen_library_dirs.insert(sa_dir.clone()) {
                 continue;
@@ -376,129 +382,25 @@ pub fn scan_all_steam_libraries(workspace_root: &Path) -> Result<SteamLibrarySca
                 let fname = entry.file_name().to_string_lossy().into_owned();
                 if fname.starts_with("appmanifest_") && fname.ends_with(".acf") {
                     if let Ok(game) = inspect_acf_manifest(&path, &sa_dir, source.clone(), &db) {
-                        if let Ok(id_num) = game.app_id.parse::<u32>() {
-                            let entry = owned_map.entry(id_num).or_insert_with(|| OwnedSteamGame {
-                                app_id: id_num,
-                                title: game.name.clone(),
-                                engine_hint: game.engine_profile.clone(),
-                                installed: true,
-                                install_source: Some(source.label()),
-                                playtime_minutes: 0,
-                                last_played_unix: 0,
-                                achievements_cached: 0,
-                            });
-                            entry.installed = true;
-                            entry.title = game.name.clone();
-                            entry.engine_hint = game.engine_profile.clone();
-                            entry.install_source = Some(source.label());
-                        }
                         report.installed_games.push(game);
                     }
                 }
             }
         }
 
-        // 3. Scan userdata/*/config/librarycache/*.json and localconfig.vdf for Owned Games
-        let userdata_root = steam_root.join("userdata");
-        if let Ok(user_dirs) = fs::read_dir(&userdata_root) {
-            for udir in user_dirs.flatten() {
-                let cfg_dir = udir.path().join("config");
-                if !cfg_dir.is_dir() {
-                    continue;
-                }
-                // Scan librarycache/*.json
-                let cache_dir = cfg_dir.join("librarycache");
-                if let Ok(cache_files) = fs::read_dir(&cache_dir) {
-                    for cf in cache_files.flatten() {
-                        let cpath = cf.path();
-                        let Some(stem) = cpath.file_stem().and_then(|s| s.to_str()) else {
-                            continue;
-                        };
-                        let Ok(app_id) = stem.parse::<u32>() else {
-                            continue;
-                        };
-                        let ach_count = fs::read_to_string(&cpath)
-                            .ok()
-                            .map(|s| s.matches("\"strID\"").count())
-                            .unwrap_or(0);
-                        let (title, engine_hint) = known_steam_app_metadata(app_id)
-                            .map(|(t, e)| (t.to_string(), e.to_string()))
-                            .unwrap_or_else(|| {
-                                (
-                                    format!("Steam App {app_id}"),
-                                    "Windows x64 PC Game (Auto-Detect on Download)".to_string(),
-                                )
-                            });
-                        let entry = owned_map.entry(app_id).or_insert_with(|| OwnedSteamGame {
-                            app_id,
-                            title,
-                            engine_hint,
-                            installed: false,
-                            install_source: None,
-                            playtime_minutes: 0,
-                            last_played_unix: 0,
-                            achievements_cached: ach_count,
-                        });
-                        if ach_count > entry.achievements_cached {
-                            entry.achievements_cached = ach_count;
-                        }
-                    }
-                }
-
-                // Scan localconfig.vdf for Playtime and LastPlayed
-                let localconfig_path = cfg_dir.join("localconfig.vdf");
-                if let Ok(raw) = fs::read_to_string(&localconfig_path) {
-                    let vdf = parse_vdf(&raw);
-                    if let Some(apps) = vdf
-                        .get_path(&["UserLocalConfigStore", "Software", "Valve", "Steam", "apps"])
-                        .and_then(|v| v.as_map())
-                    {
-                        for (app_id_str, app_val) in apps {
-                            let Ok(app_id) = app_id_str.parse::<u32>() else {
-                                continue;
-                            };
-                            let playtime = app_val
-                                .get_str("Playtime")
-                                .and_then(|s| s.parse::<u64>().ok())
-                                .unwrap_or(0);
-                            let last_played = app_val
-                                .get_str("LastPlayed")
-                                .and_then(|s| s.parse::<u64>().ok())
-                                .unwrap_or(0);
-                            // Include apps that either have known metadata, librarycache presence, or non-zero playtime
-                            if known_steam_app_metadata(app_id).is_some()
-                                || owned_map.contains_key(&app_id)
-                                || playtime > 0
-                            {
-                                let (title, engine_hint) = known_steam_app_metadata(app_id)
-                                    .map(|(t, e)| (t.to_string(), e.to_string()))
-                                    .unwrap_or_else(|| {
-                                        (
-                                            format!("Steam App {app_id}"),
-                                            "Windows x64 PC Game".to_string(),
-                                        )
-                                    });
-                                let entry =
-                                    owned_map.entry(app_id).or_insert_with(|| OwnedSteamGame {
-                                        app_id,
-                                        title,
-                                        engine_hint,
-                                        installed: false,
-                                        install_source: None,
-                                        playtime_minutes: playtime,
-                                        last_played_unix: last_played,
-                                        achievements_cached: 0,
-                                    });
-                                entry.playtime_minutes = entry.playtime_minutes.max(playtime);
-                                entry.last_played_unix = entry.last_played_unix.max(last_played);
-                            }
-                        }
-                    }
-                }
-            }
+        if let Some(u) = user {
+            cached_apps(steam_root, &u.account_id32, &mut owned_map);
         }
     }
 
+    let ids = owned_map.keys().copied().collect();
+    if let Some(common) = crate::store::appinfo::read_apps(&steam_root(), &ids, true) {
+        for (id, info) in common {
+            if let (Some(game), Some(name)) = (owned_map.get_mut(&id), info["name"].as_str()) {
+                game.title = name.to_owned();
+            }
+        }
+    }
     // 4. Scan Heroic / Epic Games (`installed.json`)
     let heroic_installed =
         home.join("Library/Application Support/heroic/legendaryConfig/legendary/installed.json");
@@ -508,26 +410,30 @@ pub fn scan_all_steam_libraries(workspace_root: &Path) -> Result<SteamLibrarySca
         }
     }
 
-    // 5. Scan Port Factory's own downloaded Windows Steam library (`~/Games/PortFactory/Steam`)
-    let pf_steam_dir = default_steam_downloads_dir();
-    if pf_steam_dir.is_dir() {
-        report.library_folders.push(pf_steam_dir.clone());
-        for game in scan_port_factory_downloads_dir(&pf_steam_dir, &db) {
-            if let Ok(app_id_num) = game.app_id.parse::<u32>() {
-                let entry = owned_map.entry(app_id_num).or_insert_with(|| OwnedSteamGame {
-                    app_id: app_id_num,
-                    title: game.name.clone(),
-                    engine_hint: game.engine_profile.clone(),
-                    installed: true,
-                    install_source: Some(game.source.label()),
-                    playtime_minutes: 0,
-                    last_played_unix: 0,
-                    achievements_cached: 0,
-                });
-                entry.installed = true;
-                entry.install_source = Some(game.source.label());
-            }
-            report.installed_games.push(game);
+    // 5. Scan Port Factory's own downloaded Windows Steam library (`~/Games/PortFactory/steam`)
+    for dir in crate::store::steam_dirs()
+        .into_iter()
+        .filter(|d| d.is_dir())
+    {
+        report.library_folders.push(dir.clone());
+        report
+            .installed_games
+            .extend(scan_port_factory_downloads_dir(&dir, &db));
+    }
+    for game in &report.installed_games {
+        if matches!(game.source, GameLibrarySource::HeroicEpic) {
+            continue;
+        }
+        if let Some(entry) = game
+            .app_id
+            .parse()
+            .ok()
+            .and_then(|id| owned_map.get_mut(&id))
+        {
+            entry.installed = true;
+            entry.title = game.name.clone();
+            entry.engine_hint = game.engine_profile.clone();
+            entry.install_source = Some(game.source.label());
         }
     }
 
@@ -549,7 +455,7 @@ pub fn scan_all_steam_libraries(workspace_root: &Path) -> Result<SteamLibrarySca
     Ok(report)
 }
 
-/// Scan Port Factory's managed Windows Steam download directory (`~/Games/PortFactory/Steam`)
+/// Scan Port Factory's managed Windows Steam download directory (`~/Games/PortFactory/steam`)
 /// so games downloaded via `steam-download` / `steam-port` appear immediately in library scans.
 pub fn scan_port_factory_downloads_dir(
     root_dir: &Path,
@@ -569,8 +475,9 @@ pub fn scan_port_factory_downloads_dir(
     subdirs.sort();
 
     for dir in subdirs {
-        let mut app_id = String::new();
-        let mut title = String::new();
+        let acq = super::load_acquire_manifest_in_dir(&dir).ok().flatten();
+        let mut app_id = acq.as_ref().map(|m| m.app_id.clone()).unwrap_or_default();
+        let mut title = acq.and_then(|m| m.title).unwrap_or_default();
 
         if let Ok(meta) = fs::read_to_string(dir.join(".port-factory-game.tsv")) {
             for line in meta.lines() {
@@ -706,8 +613,8 @@ fn inspect_acf_manifest(
     source: GameLibrarySource,
     db: &Win32Database,
 ) -> Result<InstalledGameEntry> {
-    let raw = fs::read_to_string(acf_path)
-        .with_context(|| format!("reading {}", acf_path.display()))?;
+    let raw =
+        fs::read_to_string(acf_path).with_context(|| format!("reading {}", acf_path.display()))?;
     let vdf = parse_vdf(&raw);
     let app_state = vdf
         .get("AppState")
@@ -918,55 +825,168 @@ fn audit_pe_set(files: &[PathBuf], db: &Win32Database) -> (usize, usize) {
 
 fn parse_heroic_installed_json(raw: &str, db: &Win32Database) -> Vec<InstalledGameEntry> {
     let mut out = Vec::new();
-    // Lightweight extraction of `"app_name"`, `"title"`, `"install_path"`, `"install_size"`, `"version"`, `"executable"`
-    for chunk in raw.split("\"app_name\"").skip(1) {
-        let app_id = extract_json_str_after_colon(chunk).unwrap_or_default();
-        let title = extract_json_field(chunk, "title").unwrap_or_else(|| app_id.clone());
-        let install_path = extract_json_field(chunk, "install_path").unwrap_or_default();
-        let version = extract_json_field(chunk, "version").unwrap_or_default();
-        let size_bytes = extract_json_u64(chunk, "install_size").unwrap_or(0);
-        if install_path.is_empty() {
+    let Ok(serde_json::Value::Object(games)) = serde_json::from_str(raw) else {
+        return out;
+    };
+    for (key, g) in games {
+        let Some(path) = g["install_path"].as_str() else {
+            continue;
+        };
+        if path.is_empty() {
             continue;
         }
-        let dir = PathBuf::from(&install_path);
-        if let Ok(entry) = inspect_game_directory(
-            &app_id,
-            &title,
+        let app_id = g["app_name"].as_str().unwrap_or(&key);
+        let dir = Path::new(path);
+        if let Ok(mut entry) = inspect_game_directory(
+            app_id,
+            g["title"].as_str().unwrap_or(app_id),
             GameLibrarySource::HeroicEpic,
-            &dir,
-            size_bytes,
-            &version,
+            dir,
+            g["install_size"].as_u64().unwrap_or_default(),
+            g["version"].as_str().unwrap_or_default(),
             "Windows",
             db,
         ) {
+            if let Some(exe) = g["executable"]
+                .as_str()
+                .and_then(|e| super::build_plan::valid_exe(dir, &e.replace('\\', "/")))
+            {
+                entry.primary_exe = Some(exe);
+            }
             out.push(entry);
         }
     }
     out
 }
 
-pub(super) fn extract_json_str_after_colon(s: &str) -> Option<String> {
-    let (_, after_colon) = s.split_once(':')?;
-    let trimmed = after_colon.trim_start();
-    let rest = trimmed.strip_prefix('"')?;
-    let (val, _) = rest.split_once('"')?;
-    Some(val.to_string())
+pub(crate) fn steam_root() -> PathBuf {
+    std::env::var_os("PORT_STEAM_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+                .join("Library/Application Support/Steam")
+        })
 }
 
-pub(super) fn extract_json_field(s: &str, field: &str) -> Option<String> {
-    let needle = format!("\"{field}\"");
-    let (_, after) = s.split_once(&needle)?;
-    extract_json_str_after_colon(after)
+pub(crate) fn users(root: &Path) -> Vec<(SteamUserAccount, u64, bool)> {
+    let data =
+        parse_vdf(&fs::read_to_string(root.join("config/loginusers.vdf")).unwrap_or_default());
+    let mut out = Vec::new();
+    for (id, u) in data
+        .get("users")
+        .and_then(|v| v.as_map())
+        .unwrap_or_default()
+    {
+        let Some(num) = id
+            .parse::<u64>()
+            .ok()
+            .and_then(|v| v.checked_sub(76561197960265728))
+        else {
+            continue;
+        };
+        out.push((
+            SteamUserAccount {
+                steam_id64: id.to_string(),
+                account_id32: num.to_string(),
+                account_name: u.get_str("AccountName").unwrap_or_default().into(),
+                persona_name: u.get_str("PersonaName").unwrap_or_default().into(),
+                most_recent: u.get_str("MostRecent") == Some("1"),
+            },
+            u.get_str("Timestamp")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0),
+            u.get_str("RememberPassword") == Some("1") || u.get_str("AllowAutoLogin") == Some("1"),
+        ));
+    }
+    out.sort_by_key(|(u, t, _)| std::cmp::Reverse((u.most_recent, *t)));
+    out
 }
 
-fn extract_json_u64(s: &str, field: &str) -> Option<u64> {
-    let needle = format!("\"{field}\"");
-    let (_, after) = s.split_once(&needle)?;
-    let (_, after_colon) = after.split_once(':')?;
-    let digits: String = after_colon
-        .trim_start()
-        .chars()
-        .take_while(|c| c.is_ascii_digit())
-        .collect();
-    digits.parse::<u64>().ok()
+pub(crate) fn libraries(root: &Path) -> BTreeSet<PathBuf> {
+    let mut dirs = BTreeSet::from([root.join("steamapps")]);
+    for file in ["config/libraryfolders.vdf", "steamapps/libraryfolders.vdf"] {
+        if let Ok(raw) = fs::read_to_string(root.join(file)) {
+            let vdf = parse_vdf(&raw);
+            for (key, val) in vdf
+                .get("libraryfolders")
+                .and_then(|v| v.as_map())
+                .unwrap_or_default()
+            {
+                if key.parse::<u32>().is_err() {
+                    continue;
+                }
+                if let Some(p) = val.get_str("path").or_else(|| val.as_str()) {
+                    dirs.insert(resolve_library_folder_path(root, p).join("steamapps"));
+                }
+            }
+        }
+    }
+    dirs
+}
+pub(crate) fn cached_apps(root: &Path, account: &str, apps: &mut BTreeMap<u32, OwnedSteamGame>) {
+    if account.parse::<u32>().is_err() {
+        return;
+    }
+    let cfg = root.join("userdata").join(account).join("config");
+    let mut add = |id: u32, title: Option<&str>, play: u64, last: u64, ach: usize| {
+        let (name, hint) = known_steam_app_metadata(id).unwrap_or(("", ""));
+        let g = apps.entry(id).or_insert_with(|| OwnedSteamGame {
+            app_id: id,
+            title: if name.is_empty() {
+                format!("Steam App {id}")
+            } else {
+                name.into()
+            },
+            engine_hint: hint.into(),
+            installed: false,
+            install_source: None,
+            playtime_minutes: 0,
+            last_played_unix: 0,
+            achievements_cached: 0,
+        });
+        if let Some(t) = title.filter(|s| !s.is_empty()) {
+            g.title = t.into();
+        }
+        g.playtime_minutes = g.playtime_minutes.max(play);
+        g.last_played_unix = g.last_played_unix.max(last);
+        g.achievements_cached = g.achievements_cached.max(ach);
+    };
+    let vdf = parse_vdf(&fs::read_to_string(cfg.join("localconfig.vdf")).unwrap_or_default());
+    for (key, v) in vdf
+        .get_path(&["UserLocalConfigStore", "Software", "Valve", "Steam", "apps"])
+        .and_then(|v| v.as_map())
+        .unwrap_or_default()
+    {
+        if let Ok(id) = key.parse() {
+            let number = |key| v.get_str(key).and_then(|s| s.parse().ok()).unwrap_or(0);
+            add(
+                id,
+                v.get_str("name"),
+                number("Playtime"),
+                number("LastPlayed"),
+                0,
+            )
+        }
+    }
+    for file in fs::read_dir(cfg.join("librarycache"))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        if let Some(id) = file
+            .path()
+            .file_stem()
+            .and_then(|s| s.to_str()?.parse().ok())
+        {
+            let raw = fs::read_to_string(file.path()).unwrap_or_default();
+            let info: serde_json::Value = serde_json::from_str(&raw).unwrap_or_default();
+            add(
+                id,
+                info["name"].as_str(),
+                0,
+                0,
+                raw.matches("\"strID\"").count(),
+            )
+        }
+    }
 }

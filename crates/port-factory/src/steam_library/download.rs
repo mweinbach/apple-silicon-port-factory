@@ -2,15 +2,14 @@
 //! packaged `.app` inventory, external SSD discovery, and verified bundle export.
 
 use super::discovery::{
-    default_apps_dir, default_steam_downloads_dir, dir_size_bytes_shallow_fast, extract_json_field,
-    extract_json_str_after_colon, known_steam_app_metadata, resolve_steam_target_app_id,
+    default_apps_dir, default_steam_downloads_dir, dir_size_bytes_shallow_fast,
+    resolve_steam_target_app_id,
     sanitize_game_title, scan_all_steam_libraries,
 };
 use super::macos_bundle::{convert_game, ConversionFormat, SteamConvertOptions};
-use super::vdf::apply_post_install;
 use super::verify::{format_bundle_verify_report, verify_app_bundle, BundleVerifyReport};
 use crate::bundle_common::{
-    is_appledouble_sidecar, set_executable_mode, volume_supports_native_xattrs,
+    is_appledouble_sidecar, volume_supports_native_xattrs,
 };
 #[cfg(target_os = "macos")]
 use crate::bundle_codesign::verify_bundle_codesign_fast;
@@ -18,11 +17,8 @@ use anyhow::{bail, Context, Result};
 use port_manifest::GameManifest;
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-
-const DEPOT_DOWNLOADER_FALLBACK_TAG: &str = "DepotDownloader_3.4.0";
 
 /// Locate an installed `DepotDownloader` binary across env override, sibling `.app` directory,
 /// `~/.local/opt/depotdownloader`, `~/.local/bin`, `$PATH`, and standard prefixes.
@@ -66,131 +62,25 @@ pub fn parse_depot_downloader_release_asset(
     release_json: &str,
     arch: &str,
 ) -> Option<(String, String)> {
-    let tag = extract_json_field(release_json, "tag_name")
-        .unwrap_or_else(|| DEPOT_DOWNLOADER_FALLBACK_TAG.to_string());
-    let target_name = format!("DepotDownloader-macos-{arch}.zip");
-    for chunk in release_json.split("\"browser_download_url\"").skip(1) {
-        if let Some(url) = extract_json_str_after_colon(chunk) {
-            if url.ends_with(&target_name) {
-                return Some((tag, url));
-            }
-        }
-    }
-    None
+    let release: serde_json::Value = serde_json::from_str(release_json).ok()?;
+    let tag = release["tag_name"].as_str()?;
+    let target = format!("DepotDownloader-macos-{arch}.zip");
+    let asset = release["assets"].as_array()?.iter().find(|a| a["name"] == target)?;
+    Some((tag.into(), asset["browser_download_url"].as_str()?.into()))
 }
 
 /// Download and install the standalone native macOS `SteamRE/DepotDownloader` release
 /// (zero `.NET` runtime dependency; native Apple Silicon `arm64` binary) into
 /// `~/.local/opt/depotdownloader/DepotDownloader` (or `install_dir`) and symlink `~/.local/bin/DepotDownloader`.
 pub fn install_depot_downloader(install_dir: Option<&Path>) -> Result<PathBuf> {
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .context("HOME environment variable is not set")?;
-    let target_dir = install_dir
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| home.join(".local/opt/depotdownloader"));
-    fs::create_dir_all(&target_dir)
-        .with_context(|| format!("creating {}", target_dir.display()))?;
-
-    let arch = if cfg!(target_arch = "aarch64") {
-        "arm64"
-    } else {
-        "x64"
-    };
-    let fallback_url = format!(
-        "https://github.com/SteamRE/DepotDownloader/releases/download/{DEPOT_DOWNLOADER_FALLBACK_TAG}/DepotDownloader-macos-{arch}.zip"
-    );
-
-    let (tag, zip_url) = Command::new("/usr/bin/curl")
-        .args([
-            "-fsSL",
-            "-H",
-            "Accept: application/vnd.github+json",
-            "-H",
-            "User-Agent: port-factory",
-            "https://api.github.com/repos/SteamRE/DepotDownloader/releases/latest",
-        ])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| {
-            let body = String::from_utf8_lossy(&o.stdout);
-            parse_depot_downloader_release_asset(&body, arch)
-        })
-        .unwrap_or_else(|| (DEPOT_DOWNLOADER_FALLBACK_TAG.to_string(), fallback_url));
-
-    println!("=== Installing Native macOS ({arch}) SteamRE/DepotDownloader ({tag}) ===");
-    println!("  Download URL : {zip_url}");
-    let tmp_zip = std::env::temp_dir().join(format!(
-        "depotdownloader_{}_{}.zip",
-        std::process::id(),
-        arch
-    ));
-    let dl = Command::new("/usr/bin/curl")
-        .args(["-fSL", "-o", &tmp_zip.to_string_lossy(), &zip_url])
-        .status()
-        .context("invoking /usr/bin/curl to download DepotDownloader")?;
-    if !dl.success() {
-        let _ = fs::remove_file(&tmp_zip);
-        bail!("failed to download DepotDownloader from {zip_url} (exit {dl})");
-    }
-
-    let extract = Command::new("/usr/bin/unzip")
-        .args([
-            "-qo",
-            &tmp_zip.to_string_lossy(),
-            "-d",
-            &target_dir.to_string_lossy(),
-        ])
-        .status()
-        .context("invoking /usr/bin/unzip for DepotDownloader")?;
-    let _ = fs::remove_file(&tmp_zip);
-    if !extract.success() {
-        bail!(
-            "failed to extract DepotDownloader archive into {}",
-            target_dir.display()
-        );
-    }
-
-    let bin_path = target_dir.join("DepotDownloader");
-    if !bin_path.is_file() {
-        bail!(
-            "extracted archive did not contain expected binary {}",
-            bin_path.display()
-        );
-    }
-
-    set_executable_mode(&bin_path)?;
-
-    // Best-effort symlink into ~/.local/bin/DepotDownloader when using default install dir.
-    if install_dir.is_none() {
-        let local_bin = home.join(".local/bin");
-        if fs::create_dir_all(&local_bin).is_ok() {
-            let link_path = local_bin.join("DepotDownloader");
-            let _ = fs::remove_file(&link_path);
-            let _ = std::os::unix::fs::symlink(&bin_path, &link_path);
-        }
-    }
-
-    let probe = Command::new(&bin_path)
-        .arg("--version")
-        .output()
-        .with_context(|| format!("verifying installed {}", bin_path.display()))?;
-    let ver_line = String::from_utf8_lossy(&probe.stdout).trim().to_string();
-    if !probe.status.success() {
-        bail!(
-            "installed {} failed --version verification (status {}): {}",
-            bin_path.display(),
-            probe.status,
-            String::from_utf8_lossy(&probe.stderr).trim()
-        );
-    }
-
-    println!("  Installed    : {} ({ver_line})", bin_path.display());
-    Ok(bin_path)
+    let data = crate::store::tools::install(&crate::store::Request {
+        id: "depot-downloader".into(),
+        out: install_dir.map(Path::to_owned),
+        ..Default::default()
+    })?;
+    Ok(PathBuf::from(data["path"].as_str().context("missing installed path")?))
 }
 
-/// Options for downloading or updating a Windows 64-bit Steam game depot on macOS.
 #[derive(Debug, Clone)]
 pub struct SteamDownloadOptions {
     pub app_id: u32,
@@ -202,38 +92,12 @@ pub struct SteamDownloadOptions {
     pub dry_run: bool,
 }
 
-pub(super) fn parse_qr_cached_username(stdout: &str) -> Option<String> {
+pub(crate) fn parse_qr_cached_username(stdout: &str) -> Option<String> {
     const MARKER: &str = "login with -username ";
     let idx = stdout.find(MARKER)?;
     let rest = &stdout[idx + MARKER.len()..];
     let user = rest.split_whitespace().next()?.trim();
     (!user.is_empty()).then(|| user.to_string())
-}
-
-fn build_depot_downloader_args(opts: &SteamDownloadOptions, default_user: &str) -> Vec<String> {
-    let mut args = vec![
-        "-app".to_string(),
-        opts.app_id.to_string(),
-        "-os".to_string(),
-        "windows".to_string(),
-        "-osarch".to_string(),
-        "64".to_string(),
-        "-branch".to_string(),
-        opts.branch.clone(),
-        "-dir".to_string(),
-        opts.output_dir.to_string_lossy().into_owned(),
-    ];
-    if opts.validate {
-        args.push("-validate".to_string());
-    }
-    if opts.use_qr {
-        args.push("-qr".to_string());
-    } else if !default_user.eq_ignore_ascii_case("anonymous") {
-        args.push("-username".to_string());
-        args.push(default_user.to_string());
-        args.push("-remember-password".to_string());
-    }
-    args
 }
 
 /// Download or verify/repair a Windows 64-bit (`-os windows -osarch 64`) Steam game by AppID
@@ -246,175 +110,11 @@ pub fn download_steam_game(
 }
 
 fn download_depot(
-    workspace_root: &Path,
+    _workspace_root: &Path,
     opts: &SteamDownloadOptions,
     prepare: bool,
 ) -> Result<PathBuf> {
-    let scan = scan_all_steam_libraries(workspace_root)?;
-    let default_user = opts
-        .username
-        .clone()
-        .or_else(|| {
-            scan.users
-                .iter()
-                .find(|u| u.most_recent)
-                .map(|u| u.account_name.clone())
-        })
-        .or_else(|| scan.users.first().map(|u| u.account_name.clone()))
-        .unwrap_or_else(|| "anonymous".to_string());
-
-    let owned_title = scan
-        .owned_games
-        .iter()
-        .find(|o| o.app_id == opts.app_id)
-        .map(|o| o.title.clone());
-    let (known_title, engine) = known_steam_app_metadata(opts.app_id)
-        .unwrap_or(("Steam Game", "Windows x86-64 Engine"));
-    let title = owned_title.unwrap_or_else(|| known_title.to_string());
-
-    let dd_args = build_depot_downloader_args(opts, &default_user);
-
-    println!("=== Port Factory Steam Windows-x64 Depot Downloader ===");
-    println!("  AppID         : {} ({})", opts.app_id, title);
-    println!("  Engine Profile: {}", engine);
-    println!(
-        "  Auth Mode     : {}",
-        if opts.use_qr {
-            "Steam Mobile App QR Code (-qr)".to_string()
-        } else {
-            format!("Steam Account ({default_user}, -remember-password)")
-        }
-    );
-    println!("  Target OS/Arch: windows / x86_64 (64-bit)");
-    println!("  Validate Files: {}", opts.validate);
-    println!("  Destination   : {}", opts.output_dir.display());
-
-    if opts.dry_run {
-        println!("\n[Dry-Run] Planned download & post-install commands:");
-        println!("  1. DepotDownloader {}", dd_args.join(" "));
-        println!(
-            "  2. port-factory steam-postinstall \"{}\" --appid {}",
-            opts.output_dir.display(),
-            opts.app_id
-        );
-        return Ok(opts.output_dir.clone());
-    }
-
-    fs::create_dir_all(&opts.output_dir)?;
-
-    let depot_downloader = match find_depot_downloader() {
-        Some(bin) => Some(bin),
-        None => {
-            if which_binary("steamcmd").is_some() {
-                None
-            } else {
-                println!(
-                    "  [Info] DepotDownloader not found; downloading official native macOS release..."
-                );
-                Some(install_depot_downloader(None)?)
-            }
-        }
-    };
-
-    if let Some(dd_bin) = depot_downloader {
-        println!("  Backend       : DepotDownloader ({})", dd_bin.display());
-        if opts.use_qr {
-            // Stream stdout live while watching for DepotDownloader's known `-qr` race where QR
-            // approval succeeds ("Success! Next time you can login with -username <acct> ...")
-            // and a lingering QR poll disconnects Steam3 before manifests finish downloading.
-            use std::io::Read as _;
-            use std::process::Stdio;
-            let mut child = Command::new(&dd_bin)
-                .args(&dd_args)
-                .stdout(Stdio::piped())
-                .spawn()
-                .with_context(|| format!("running {}", dd_bin.display()))?;
-            let mut captured = String::new();
-            if let Some(mut out) = child.stdout.take() {
-                let mut buf = [0u8; 2048];
-                let mut stdout_handle = std::io::stdout();
-                loop {
-                    match out.read(&mut buf) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            let _ = stdout_handle.write_all(&buf[..n]);
-                            let _ = stdout_handle.flush();
-                            captured.push_str(&String::from_utf8_lossy(&buf[..n]));
-                        }
-                        Err(_) => break,
-                    }
-                }
-            }
-            let status = child
-                .wait()
-                .with_context(|| format!("waiting for {}", dd_bin.display()))?;
-            if !status.success() {
-                if let Some(authed_user) = parse_qr_cached_username(&captured) {
-                    println!(
-                        "  [Info] QR login succeeded for '{authed_user}' before transient disconnect; resuming automatically with cached token..."
-                    );
-                    let mut retry_opts = opts.clone();
-                    retry_opts.use_qr = false;
-                    retry_opts.username = Some(authed_user.clone());
-                    let retry_args = build_depot_downloader_args(&retry_opts, &authed_user);
-                    let retry_status = Command::new(&dd_bin)
-                        .args(&retry_args)
-                        .status()
-                        .with_context(|| format!("retrying {}", dd_bin.display()))?;
-                    if !retry_status.success() {
-                        bail!("DepotDownloader exited with status {retry_status}");
-                    }
-                } else {
-                    bail!("DepotDownloader exited with status {status}");
-                }
-            }
-        } else {
-            let status = Command::new(&dd_bin)
-                .args(&dd_args)
-                .status()
-                .with_context(|| format!("running {}", dd_bin.display()))?;
-            if !status.success() {
-                bail!("DepotDownloader exited with status {status}");
-            }
-        }
-    } else if let Some(scmd_bin) = which_binary("steamcmd") {
-        println!("  Backend       : SteamCMD ({})", scmd_bin.display());
-        let status = Command::new(&scmd_bin)
-            .args([
-                "+@sSteamCmdForcePlatformType",
-                "windows",
-                "+force_install_dir",
-                &opts.output_dir.to_string_lossy(),
-                "+login",
-                &default_user,
-                "+app_update",
-                &opts.app_id.to_string(),
-                "validate",
-                "+quit",
-            ])
-            .status()
-            .with_context(|| format!("running {}", scmd_bin.display()))?;
-        if !status.success() {
-            bail!("steamcmd exited with status {status}");
-        }
-    } else {
-        bail!("neither DepotDownloader nor steamcmd is available");
-    }
-
-    if !prepare {
-        return Ok(opts.output_dir.clone());
-    }
-    let _ = fs::write(
-        opts.output_dir.join(".port-factory-game.tsv"),
-        format!("app_id\t{}\ntitle\t{}\n", opts.app_id, title),
-    );
-    let post = apply_post_install(&opts.output_dir, &opts.app_id.to_string(), &opts.output_dir)?;
-    println!(
-        "  Post-Install  : {} registry keys extracted, {} redistributables satisfied natively",
-        post.registry_entries.len(),
-        post.bypassable_redistributables.len()
-    );
-    Ok(opts.output_dir.clone())
+    crate::store::legacy(opts, prepare)
 }
 
 /// Options for the one-command end-to-end Steam -> SSD-portable `.app` workflow (`steam-port`).

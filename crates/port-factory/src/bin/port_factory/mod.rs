@@ -118,6 +118,8 @@ pub fn usage() -> ! {
            steam-setup [--dir DIR]              Install/verify native Apple Silicon SteamRE/DepotDownloader\n\
            steam-scan [--html PATH] [--open] [--json]\n\
                                                 Scan macOS Steam, CrossOver Steam, Heroic & owned library\n\
+           store <operation> [APPID] --store steam|epic|all [--json] [--progress-json]\n\
+           steam-update <APPID_OR_NAME> [--check-only] [--dir DIR] [--json]\n\
            steam-download <APPID_OR_NAME> [--dir DIR] [--qr | --user ACCOUNT] [--validate] [--branch BRANCH] [--dry-run]\n\
                                                 Download or repair a Windows x64 Steam depot & run post-install setup\n\
            steam-postinstall <GAME_DIR> [--appid ID] [--out DIR]\n\

@@ -211,7 +211,8 @@ if cmd == "auth":
         state["account"] = None
         save_state(state)
         sys.exit(0)
-    code = get_flag("--code")
+    assert "--code" not in rest
+    code = sys.stdin.readline().strip() if "--disable-webview" in rest else None
     if code == "BAD_CODE_SECRET_999":
         print(f"ERROR: invalid authorization_code={code}", file=sys.stderr)
         sys.exit(1)
