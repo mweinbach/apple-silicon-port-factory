@@ -387,6 +387,10 @@ fn draw_inner(
     let mut ptr = NonNull::from(&*cb);
     unsafe {
         opts.addFeedbackHandler(&*block as *const _ as *mut _);
+        #[cfg(target_os = "ios")]
+        let _submission = crate::lifecycle::enter();
+        #[cfg(target_os = "ios")]
+        crate::lifecycle::track(&opts);
         queue.commit_count_options(NonNull::from(&mut ptr), 1, &opts);
     }
     // Do not drop residency, tables, library objects or uploads on an

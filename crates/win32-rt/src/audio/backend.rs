@@ -3010,6 +3010,11 @@ mod ca {
 }
 
 #[cfg(target_os = "ios")]
+pub fn set_session_active(active: bool) {
+    ca_sync(move || ca::session_active(active));
+}
+
+#[cfg(target_os = "ios")]
 mod ca {
     use super::*;
     use std::ffi::c_void;
@@ -3277,18 +3282,48 @@ mod ca {
         }
     }
 
+    // All Unit operations, including Drop, run on the CoreAudio control thread.
+    // Track requested playback separately from transient session availability.
+    thread_local! {
+        static PLAYING: std::cell::RefCell<Vec<AudioUnit>> = const { std::cell::RefCell::new(Vec::new()) };
+        static PAUSED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub fn session_active(active: bool) {
+        PAUSED.set(!active);
+        PLAYING.with_borrow(|units| {
+            for &unit in units {
+                let status = unsafe {
+                    if active { AudioOutputUnitStart(unit) } else { AudioOutputUnitStop(unit) }
+                };
+                if status != 0 {
+                    log::warn!("RemoteIO session change failed: {status}");
+                }
+            }
+        });
+    }
+
     pub fn start(h: Handle) -> Result<(), String> {
-        check(unsafe { AudioOutputUnitStart(h.0) }, "AudioOutputUnitStart")
+        if !PAUSED.get() {
+            check(unsafe { AudioOutputUnitStart(h.0) }, "AudioOutputUnitStart")?;
+        }
+        PLAYING.with_borrow_mut(|units| {
+            if !units.contains(&h.0) {
+                units.push(h.0);
+            }
+        });
+        Ok(())
     }
 
     pub fn stop(h: Handle) {
+        PLAYING.with_borrow_mut(|units| units.retain(|&u| u != h.0));
         unsafe { AudioOutputUnitStop(h.0) };
     }
 
     impl Drop for Unit {
         fn drop(&mut self) {
+            stop(self.handle());
             unsafe {
-                AudioOutputUnitStop(self.au);
                 AudioUnitUninitialize(self.au);
                 AudioComponentInstanceDispose(self.au);
             }

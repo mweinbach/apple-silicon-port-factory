@@ -433,7 +433,18 @@ fn build_null_blas() -> Result<Retained<MtlAccel>, String> {
     cb.endCommandBuffer();
     let ev = dev.newSharedEvent().ok_or("event")?;
     let mut cbs = [std::ptr::NonNull::from(&*cb)];
-    unsafe { q.commit_count(std::ptr::NonNull::new(cbs.as_mut_ptr()).unwrap(), 1) };
+    {
+        #[cfg(target_os = "ios")]
+        let _submission = crate::lifecycle::enter();
+        #[cfg(target_os = "ios")]
+        {
+            let opts = objc2_metal::MTL4CommitOptions::new();
+            crate::lifecycle::track(&opts);
+            unsafe { q.commit_count_options(std::ptr::NonNull::new(cbs.as_mut_ptr()).unwrap(), 1, &opts) };
+        }
+        #[cfg(not(target_os = "ios"))]
+        unsafe { q.commit_count(std::ptr::NonNull::new(cbs.as_mut_ptr()).unwrap(), 1) };
+    }
     q.signalEvent_value(ProtocolObject::from_ref(&*ev), 1);
     if !ev.waitUntilSignaledValue_timeoutMS(1, 10_000) {
         return Err("null BLAS build timed out".into());

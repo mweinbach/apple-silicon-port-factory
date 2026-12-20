@@ -387,8 +387,15 @@ fn present_one(
         if !keep_views.is_empty() {
             sh.pq.defer_release(Box::new(keep_views));
         }
+        #[cfg(target_os = "ios")]
+        let submission = crate::lifecycle::enter();
         sh.pq.q.signalDrawable(md);
         md.present();
+        #[cfg(target_os = "ios")]
+        {
+            crate::lifecycle::presented();
+            drop(submission);
+        }
         ring.values[ring_idx] = pv;
         super::encstats::inc(&super::encstats::c::present_pq);
         Ok(pv)

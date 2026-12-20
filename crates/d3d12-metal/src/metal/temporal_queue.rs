@@ -182,7 +182,13 @@ impl Companion {
         // for the native Metal 4 segments on either side of this pass.
         super::device()
             .unwrap()
-            .with_committed_residency(|| cb.commit());
+            .with_committed_residency(|| {
+                #[cfg(target_os = "ios")]
+                let _submission = crate::lifecycle::enter();
+                cb.commit();
+                #[cfg(target_os = "ios")]
+                cb.waitUntilScheduled();
+            });
         q.waitForEvent_value(&self.event, output_ready);
     }
 }

@@ -263,7 +263,14 @@ kernel void probe_rd(texture2d<float, access::read> t [[texture(0)]], device flo
                     ce.dispatchThreadgroups_threadsPerThreadgroup(one, one);
                     ce.endEncoding();
                 }
+                #[cfg(target_os = "ios")]
+                let _submission = crate::lifecycle::enter();
                 cb.commit();
+                #[cfg(target_os = "ios")]
+                {
+                    cb.waitUntilScheduled();
+                    drop(_submission);
+                }
                 cb.waitUntilCompleted();
                 unsafe { *(buf.contents().as_ptr() as *const [f32; 4]) }
             };

@@ -256,6 +256,10 @@ impl<'a> Upload<'a> {
         let mut ptr = NonNull::from(&*cb);
         unsafe {
             opts.addFeedbackHandler(&*callback as *const _ as *mut _);
+            #[cfg(target_os = "ios")]
+            let _submission = crate::lifecycle::enter();
+            #[cfg(target_os = "ios")]
+            crate::lifecycle::track(&opts);
             queue.commit_count_options(NonNull::from(&mut ptr), 1, &opts);
         }
         // Tables contain raw addresses. Keep all allocations, the allocator and

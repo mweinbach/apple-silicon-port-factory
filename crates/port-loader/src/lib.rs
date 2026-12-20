@@ -1477,6 +1477,7 @@ fn anchor_static_aot_symbols() {
     }
 }
 
+#[cfg(not(target_os = "ios"))]
 fn init_embedded_log() {
     let log_dir = log_dir_path();
     let _ = std::fs::create_dir_all(&log_dir);
@@ -1494,6 +1495,9 @@ fn init_embedded_log() {
 
 pub(crate) fn run_embedded(args: Args) -> anyhow::Result<()> {
     register_builtin_plugins();
+    #[cfg(target_os = "ios")]
+    ios_host::configure_launch(&args)?;
+    #[cfg(not(target_os = "ios"))]
     init_embedded_log();
     run_with_args(args, true, false)
 }

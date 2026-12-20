@@ -37,6 +37,124 @@ pub struct PortIosConfig {
     pub drive_c_dir: *const c_char,
 }
 
+#[cfg(any(target_os = "ios", test))]
+fn launch_paths(home: &std::path::Path, bundle: &std::path::Path) -> Vec<(&'static str, PathBuf)> {
+    let cache = home.join("Library/Caches");
+    let drive = home.join("Library/Application Support/Translator");
+    let mut paths = vec![
+        ("TRANSLATOR_HOME", drive.clone()),
+        ("AW2_DRIVE_C", drive),
+        ("PORT_LOG_DIR", home.join("Documents/Logs")),
+        ("PORT_AOT_DIR", cache.join("AotCache")),
+        ("AW2_DLL_AOT_DIR", cache.join("AotCache")),
+        ("PORT_SHADER_CACHE", cache.join("ShaderCache")),
+        ("AW2_SHADER_CACHE", cache.join("ShaderCache")),
+        ("PORT_SHADER_MANIFEST", cache.join("ShaderCache/manifest")),
+        ("PORT_PSO_MANIFEST", cache.join("ShaderCache/pso/pso_manifest")),
+        ("PORT_PSO_CACHE", cache.join("ShaderCache/pso")),
+        ("PORT_SHADER_CACHE_FALLBACK", bundle.join("ShaderCache")),
+        ("PORT_SHADER_MANIFEST_FALLBACK", bundle.join("ShaderCache/manifest")),
+        ("PORT_PSO_MANIFEST_FALLBACK", bundle.join("ShaderCache/pso/pso_manifest")),
+    ];
+    let registry = bundle.join("steam_registry.tsv");
+    if registry.is_file() {
+        paths.push(("PORT_REGISTRY_TSV", registry));
+    }
+    if let Some(id) = std::fs::read_to_string(bundle.join("steam_appid.txt")).ok()
+        .and_then(|text| text.trim().parse::<std::num::NonZeroU32>().ok()) {
+        paths.push(("STEAM_APPID", id.to_string().into()));
+        paths.push(("SteamAppId", id.to_string().into()));
+        paths.push(("SteamGameId", id.to_string().into()));
+    }
+    paths
+}
+
+#[cfg(target_os = "ios")]
+static ERROR: std::sync::OnceLock<std::ffi::CString> = std::sync::OnceLock::new();
+
+#[cfg(target_os = "ios")]
+fn report_failure(reason: String) {
+    eprintln!("PortHost: {reason}");
+    let _ = ERROR.set(std::ffi::CString::new(reason.replace('\0', " ")).unwrap());
+}
+
+#[cfg(target_os = "ios")]
+pub(super) fn configure_launch(args: &crate::Args) -> anyhow::Result<()> {
+    use std::os::fd::AsRawFd;
+    use anyhow::Context;
+    let home = PathBuf::from(std::env::var_os("HOME").context("missing iOS container")?);
+    let exe = std::env::current_exe()?;
+    let bundle = exe.parent().context("missing PortHost bundle")?;
+    win32_rt::path::protect_native_subtree(bundle);
+    for (key, value) in launch_paths(&home, bundle) {
+        std::env::set_var(key, value);
+    }
+    let logs = crate::log_dir_path();
+    std::fs::create_dir_all(&logs)?;
+    let path = logs.join("port-runner.log");
+    let _ = std::fs::rename(&path, logs.join("port-runner.prev.log"));
+    let file = std::fs::OpenOptions::new().create(true).append(true).open(&path)?;
+    let _ = crate::BOOT_LOG_PATH.set(path);
+    for fd in [libc::STDOUT_FILENO, libc::STDERR_FILENO] {
+        if unsafe { libc::dup2(file.as_raw_fd(), fd) } < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+    }
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        report_failure(format!("PANIC: {info}"));
+        eprintln!("{}", std::backtrace::Backtrace::force_capture());
+        previous(info);
+    }));
+    crate::boot_log_line("PortHost starting embedded iOS runtime");
+    if let Some(drive) = &args.drive_c_dir {
+        anyhow::ensure!(drive.starts_with(&home) && !drive.components().any(|c| c == std::path::Component::ParentDir),
+            "drive-c must be inside the iOS container");
+    }
+    seed_ios_default_files(args.manifest_path.as_deref(), args.drive_c_dir.as_deref());
+    Ok(())
+}
+
+#[cfg(target_os = "ios")]
+#[no_mangle]
+pub extern "C" fn port_ios_log_path() -> *const c_char {
+    static PATH: std::sync::OnceLock<std::ffi::CString> = std::sync::OnceLock::new();
+    let Some(path) = crate::BOOT_LOG_PATH.get() else { return std::ptr::null() };
+    PATH.get_or_init(|| std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap()).as_ptr()
+}
+
+#[cfg(target_os = "ios")]
+#[no_mangle]
+pub extern "C" fn port_ios_error() -> *const c_char {
+    ERROR.get().map_or(std::ptr::null(), |s| s.as_ptr())
+}
+
+#[cfg(target_os = "ios")]
+#[no_mangle]
+pub extern "C" fn port_ios_has_frame() -> bool {
+    d3d12_metal::lifecycle::has_frame()
+}
+
+#[cfg(target_os = "ios")]
+#[no_mangle]
+pub extern "C" fn port_ios_set_active(active: bool) {
+    d3d12_metal::lifecycle::set_active(active);
+}
+
+#[cfg(target_os = "ios")]
+#[no_mangle]
+pub extern "C" fn port_ios_drain_gpu() {
+    if !d3d12_metal::lifecycle::drain() {
+        eprintln!("PortHost: GPU work still pending after background deadline");
+    }
+}
+
+#[cfg(target_os = "ios")]
+#[no_mangle]
+pub extern "C" fn port_ios_set_audio_active(active: bool) {
+    win32_rt::audio::backend::set_session_active(active);
+}
+
 static STARTED: AtomicBool = AtomicBool::new(false);
 
 unsafe fn opt_cstr(ptr: *const c_char) -> Option<String> {
@@ -214,6 +332,12 @@ fn seed_ios_default_files(manifest_override: Option<&std::path::Path>, drive_c_o
         win32_rt::path::migrate_legacy_ios_translator_root(&drive_c);
     }
     for (src_rel, dst_rel) in &manifest.ios_seed_files {
+        if [src_rel, dst_rel].iter().any(|name| {
+            !std::path::Path::new(name).components().all(|c| matches!(c, std::path::Component::Normal(_)))
+        }) {
+            log::warn!("port-ios: ignoring invalid seed path");
+            continue;
+        }
         let src = bundle_dir.join(src_rel);
         let dst = drive_c.join(dst_rel);
         if dst.exists() || !src.is_file() {
@@ -254,6 +378,7 @@ pub unsafe extern "C" fn port_ios_start_background(cfg: *const PortIosConfig) ->
     let spawn_res = std::thread::Builder::new()
         .name("port-ios-boot".into())
         .spawn(move || {
+            #[cfg(not(target_os = "ios"))]
             seed_ios_default_files(manifest_path.as_deref(), drive_c_dir.as_deref());
             let mut argv: Vec<String> = Vec::new();
             if let Some(m) = manifest_path {
@@ -272,8 +397,9 @@ pub unsafe extern "C" fn port_ios_start_background(cfg: *const PortIosConfig) ->
                 argv.push("--drive-c".into());
                 argv.push(dc.to_string_lossy().into_owned());
             }
-            let args = crate::parse_args_from(argv);
-            if let Err(e) = crate::run_embedded(args) {
+            if let Err(e) = crate::try_parse_args_from(argv).and_then(crate::run_embedded) {
+                #[cfg(target_os = "ios")]
+                report_failure(format!("{e:#}"));
                 log::error!("port-ios fatal startup error: {e:#}");
                 STARTED.store(false, Ordering::Release);
             }
@@ -299,6 +425,23 @@ pub extern "C" fn port_ios_request_exit(_code: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn embedded_paths_separate_writable_data_and_staged_metadata() {
+        let home = std::env::temp_dir().join(format!("ios-launch-{}", std::process::id()));
+        let app = home.join("Fixture.app");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(app.join("steam_appid.txt"), "1234\n").unwrap();
+        std::fs::write(app.join("steam_registry.tsv"), "").unwrap();
+        let paths: std::collections::HashMap<_, _> = launch_paths(&home, &app).into_iter().collect();
+        for key in ["TRANSLATOR_HOME", "PORT_AOT_DIR", "PORT_SHADER_CACHE", "PORT_LOG_DIR"] {
+            assert!(paths[key].starts_with(&home) && !paths[key].starts_with(&app));
+        }
+        assert_eq!(paths["SteamAppId"], PathBuf::from("1234"));
+        assert_eq!(paths["PORT_REGISTRY_TSV"], app.join("steam_registry.tsv"));
+        assert_eq!(paths["PORT_SHADER_CACHE_FALLBACK"], app.join("ShaderCache"));
+        std::fs::remove_dir_all(home).unwrap();
+    }
 
     #[test]
     fn static_aot_c_abi_registers_cleanly() {

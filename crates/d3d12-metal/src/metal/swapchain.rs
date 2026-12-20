@@ -1263,11 +1263,18 @@ impl Swapchain {
                     if !kv.is_empty() {
                         pq_ref.defer_release(Box::new(kv));
                     }
+                    #[cfg(target_os = "ios")]
+                    let submission = crate::lifecycle::enter();
                     pq_ref.q.signalDrawable(md);
                     if let Some(dur) = sub_dur {
                         md.presentAfterMinimumDuration(dur);
                     } else {
                         md.present();
+                    }
+                    #[cfg(target_os = "ios")]
+                    {
+                        crate::lifecycle::presented();
+                        drop(submission);
                     }
                     st.ring_values[pi] = pv;
                     st.ring_owner[pi] = RingOwner::Present;
@@ -1415,6 +1422,8 @@ impl Swapchain {
                 if !keep_fg_caps.is_empty() {
                     pq.defer_release(Box::new(keep_fg_caps));
                 }
+                #[cfg(target_os = "ios")]
+                let submission = crate::lifecycle::enter();
                 pq.q.signalDrawable(md);
                 if want_sync {
                     if let Some(min_dur) = present_min_duration(sync_interval, self.refresh_hz) {
@@ -1424,6 +1433,11 @@ impl Swapchain {
                     }
                 } else {
                     md.present();
+                }
+                #[cfg(target_os = "ios")]
+                {
+                    crate::lifecycle::presented();
+                    drop(submission);
                 }
                 self.buf_pv[self.current] = pv;
                 self.last_pv = pv;
@@ -1701,8 +1715,15 @@ pub unsafe fn present_rgba_to_layer(
         if !keep_views.is_empty() {
             p.queue.defer_release(Box::new(keep_views));
         }
+        #[cfg(target_os = "ios")]
+        let submission = crate::lifecycle::enter();
         p.queue.q.signalDrawable(md);
         md.present();
+        #[cfg(target_os = "ios")]
+        {
+            crate::lifecycle::presented();
+            drop(submission);
+        }
         p.queue.timeline.wait_cpu(v, u64::MAX);
         Ok(())
     })

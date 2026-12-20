@@ -144,6 +144,13 @@ void port_ios_register_static_aot(
     size_t entry_count
 );
 int32_t port_ios_start_background(const PortIosConfig *cfg);
+/// Strings are borrowed for the lifetime of the process. NULL until available.
+const char *port_ios_log_path(void);
+const char *port_ios_error(void);
+bool port_ios_has_frame(void);
+void port_ios_set_active(bool active);
+void port_ios_drain_gpu(void);
+void port_ios_set_audio_active(bool active);
 void port_ios_request_exit(uint32_t code);
 
 #ifdef __cplusplus

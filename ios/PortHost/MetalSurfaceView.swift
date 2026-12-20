@@ -108,8 +108,15 @@ final class MetalSurfaceView: UIView {
         displayLink = nil
     }
 
+    var onFrameTick: (() -> Void)?
+
+    func setActive(_ active: Bool) {
+        displayLink?.isPaused = !active
+    }
+
     @objc private func onTick() {
         port_ios_tick()
+        onFrameTick?()
     }
 
     private func centroid(of touches: Set<UITouch>) -> CGPoint {

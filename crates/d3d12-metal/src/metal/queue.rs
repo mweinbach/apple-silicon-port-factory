@@ -886,6 +886,8 @@ fn commit_with_feedback(
     });
     let opts = MTL4CommitOptions::new();
     unsafe {
+        #[cfg(target_os = "ios")]
+        crate::lifecycle::track(&opts);
         opts.addFeedbackHandler(&*block as *const _ as *mut _);
         q.commit_count_options(NonNull::new(ptrs.as_mut_ptr()).unwrap(), ptrs.len(), &opts);
     }
@@ -947,6 +949,8 @@ fn commit_native(
     is_ml: bool,
 ) {
     let run = || {
+        #[cfg(target_os = "ios")]
+        let _submission = crate::lifecycle::enter();
         for write in &writes {
             write.committing(cbs.len());
         }
@@ -965,14 +969,14 @@ fn commit_native(
             let slice = unsafe {
                 std::slice::from_raw_parts_mut(stack.as_mut_ptr() as *mut NonNull<MtlCommandBuffer>, cbs.len())
             };
-            if feedback.is_some() || !writes.is_empty() {
+            if cfg!(target_os = "ios") || feedback.is_some() || !writes.is_empty() {
                 commit_with_feedback(q, slice, kind, feedback, writes);
             } else {
                 unsafe { q.commit_count(NonNull::new(slice.as_mut_ptr()).unwrap(), slice.len()) };
             }
         } else {
             let mut ptrs: Vec<NonNull<MtlCommandBuffer>> = cbs.iter().map(|c| NonNull::from(*c)).collect();
-            if feedback.is_some() || !writes.is_empty() {
+            if cfg!(target_os = "ios") || feedback.is_some() || !writes.is_empty() {
                 commit_with_feedback(q, &mut ptrs, kind, feedback, writes);
             } else {
                 unsafe { q.commit_count(NonNull::new(ptrs.as_mut_ptr()).unwrap(), ptrs.len()) };
