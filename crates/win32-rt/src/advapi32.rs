@@ -913,19 +913,18 @@ impl Registry {
             );
         });
 
-        // Automatically load any Steam post-install registry manifest (`steam_registry.tsv`
-        // or `AW2_REGISTRY_TSV`) generated from `installscript.vdf`.
+        // Load the registry manifest generated from installscript.vdf.
         reg.load_external_tsv();
         reg
     }
 
     fn load_external_tsv(&mut self) {
-        let mut candidates = Vec::new();
-        if let Ok(p) = std::env::var("AW2_REGISTRY_TSV") {
-            candidates.push(std::path::PathBuf::from(p));
-        }
-        candidates.push(std::path::PathBuf::from("steam_registry.tsv"));
-        for path in candidates {
+        let candidates = [
+            std::env::var_os("PORT_REGISTRY_TSV"),
+            std::env::var_os("AW2_REGISTRY_TSV"),
+            Some("steam_registry.tsv".into()),
+        ];
+        for path in candidates.into_iter().flatten() {
             let Ok(text) = std::fs::read_to_string(&path) else {
                 continue;
             };
@@ -8252,6 +8251,38 @@ pub(crate) fn test_admin_token() -> impl Drop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn registry_tsv_prefers_port_then_legacy() {
+        let dir = std::env::temp_dir().join(format!("pf-reg-tsv-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let primary = dir.join("primary.tsv");
+        let legacy = dir.join("legacy.tsv");
+        for (file, value) in [(&primary, 1), (&legacy, 2)] {
+            std::fs::write(file, format!("hkcu/test\tSource\tREG_DWORD\t{value}\n")).unwrap();
+        }
+        let read = || Registry::new().keys[r"hkcu\test"]["source"].data.clone();
+        let keys = ["PORT_REGISTRY_TSV", "AW2_REGISTRY_TSV"];
+        let previous = keys.map(std::env::var_os);
+        // Registry tests run serially. Restore the environment before asserting.
+        let (both, fallback) = unsafe {
+            std::env::set_var(keys[0], &primary);
+            std::env::set_var(keys[1], &legacy);
+            let both = read();
+            std::env::remove_var(keys[0]);
+            let fallback = read();
+            for (key, value) in keys.into_iter().zip(previous) {
+                match value {
+                    Some(v) => std::env::set_var(key, v),
+                    None => std::env::remove_var(key),
+                }
+            }
+            (both, fallback)
+        };
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(both, 1u32.to_le_bytes());
+        assert_eq!(fallback, 2u32.to_le_bytes());
+    }
 
     #[test]
     fn developer_mode_policy_partial_information_limits() {
