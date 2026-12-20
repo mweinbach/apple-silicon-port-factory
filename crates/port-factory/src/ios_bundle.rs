@@ -25,7 +25,7 @@ use crate::bundle_common::{
     TempDirGuard,
 };
 use crate::gpu_shaders::precompile_shaders_for_paths;
-use crate::steam_library::sanitize_game_title;
+use crate::steam_library::build_plan::{BuildInput, BuildPlan};
 use crate::storage_opt::{
     optimize_game_assets, parse_manifest_storage_config, StorageOptOptions, StorageOptReport,
 };
@@ -240,37 +240,6 @@ fn xml_escape(s: &str) -> String {
         .replace('\'', "&apos;")
 }
 
-fn sanitize_identifier(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_lowercase());
-        } else if (ch == '-' || ch == '_' || ch == ' ') && !out.ends_with('-') {
-            out.push('-');
-        }
-    }
-    let trimmed = out.trim_matches('-');
-    if trimmed.is_empty() {
-        "app".to_string()
-    } else {
-        trimmed.to_string()
-    }
-}
-
-fn sanitize_exec_name(title: &str) -> String {
-    let mut out = String::with_capacity(title.len());
-    for ch in title.chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch);
-        }
-    }
-    if out.is_empty() {
-        "PortHost".to_string()
-    } else {
-        out
-    }
-}
-
 /// Render a complete, fullscreen-ready iOS/iPadOS `Info.plist`.
 pub fn render_ios_info_plist(
     display_name: &str,
@@ -279,6 +248,25 @@ pub fn render_ios_info_plist(
     deployment_target: &str,
     target: IosTarget,
 ) -> String {
+    ios_info_plist(
+        display_name,
+        exec_name,
+        bundle_id,
+        deployment_target,
+        target,
+        "1",
+    )
+}
+
+fn ios_info_plist(
+    display_name: &str,
+    exec_name: &str,
+    bundle_id: &str,
+    deployment_target: &str,
+    target: IosTarget,
+    build: &str,
+) -> String {
+    let version = crate::steam_library::build_plan::bundle_version(build);
     let disp = xml_escape(display_name);
     let exec = xml_escape(exec_name);
     let bid = xml_escape(bundle_id);
@@ -306,7 +294,7 @@ pub fn render_ios_info_plist(
     <key>CFBundleShortVersionString</key>
     <string>1.0</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>{version}</string>
     <key>DTPlatformName</key>
     <string>{dt_plat}</string>
     <key>LSRequiresIPhoneOS</key>
@@ -409,6 +397,19 @@ pub fn render_xcodegen_spec(
     )];
     if let (Some(dir), Ok(text)) = (game_toml.parent(), fs::read_to_string(game_toml)) {
         let manifest = GameManifest::parse(&text);
+        for name in [
+            crate::steam_library::ACQUIRE_MANIFEST_FILENAME,
+            "steam_appid.txt",
+            "steam_registry.tsv",
+        ] {
+            let file = dir.join(name);
+            if file.is_file() {
+                resources.push(format!(
+                    "      - path: \"{}\"\n        buildPhase: resources",
+                    file.display()
+                ));
+            }
+        }
         for (src_rel, _) in &manifest.ios_seed_files {
             let seed = dir.join(src_rel);
             if seed.is_file() {
@@ -488,105 +489,42 @@ targets:
     )
 }
 
-fn resolve_input(opts: &IosBundleOptions) -> Result<(PathBuf, PathBuf, String, Option<PathBuf>, GameManifest)> {
+fn resolve_input(opts: &IosBundleOptions) -> Result<(PathBuf, BuildPlan)> {
     let src = fs::canonicalize(&opts.source)
         .with_context(|| format!("resolving source {}", opts.source.display()))?;
-    let mut manifest_path = opts.manifest_override.clone();
-    let mut manifest = GameManifest::default();
-    let mut loaded_manifest = false;
-
-    let (game_dir, primary_exe) = if src.is_file() {
-        let ext = src.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-        if ext == "toml" {
-            let text = fs::read_to_string(&src)?;
-            manifest = GameManifest::parse(&text);
-            loaded_manifest = true;
-            manifest_path = Some(src.clone());
-            let dir = src.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
-            let exe_name = opts
-                .exe_override
-                .clone()
-                .or_else(|| manifest.exe.clone())
-                .ok_or_else(|| anyhow::anyhow!("{} does not specify `exe` (pass --exe NAME)", src.display()))?;
-            let pe = dir.join(&exe_name);
-            if !pe.is_file() {
-                bail!("executable {} referenced by {} not found", pe.display(), src.display());
-            }
-            (dir, pe)
-        } else {
-            let dir = src.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
-            if manifest_path.is_none() {
-                let sibling = dir.join("game.toml");
-                if sibling.is_file() {
-                    manifest_path = Some(sibling);
-                }
-            }
-            (dir, src)
-        }
-    } else if src.is_dir() {
-        if manifest_path.is_none() {
-            let candidate = src.join("game.toml");
-            if candidate.is_file() {
-                manifest_path = Some(candidate);
-            }
-        }
-        if let Some(ref mp) = manifest_path {
-            if let Ok(text) = fs::read_to_string(mp) {
-                manifest = GameManifest::parse(&text);
-                loaded_manifest = true;
-            }
-        }
-        let exe_name = opts.exe_override.clone().or_else(|| manifest.exe.clone());
-        let pe = if let Some(ref rel) = exe_name {
-            let p = src.join(rel);
-            if !p.is_file() {
-                bail!("specified executable {} not found inside {}", rel, src.display());
-            }
-            p
-        } else {
-            // Find the largest top-level `.exe` inside the directory.
-            let mut exes: Vec<(PathBuf, u64)> = fs::read_dir(&src)?
-                .flatten()
-                .filter_map(|e| {
-                    let p = e.path();
-                    let is_exe = p
-                        .extension()
-                        .and_then(|x| x.to_str())
-                        .is_some_and(|x| x.eq_ignore_ascii_case("exe"));
-                    if is_exe && p.is_file() {
-                        let len = e.metadata().map(|m| m.len()).unwrap_or(0);
-                        Some((p, len))
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            exes.sort_by_key(|(_, len)| std::cmp::Reverse(*len));
-            exes.into_iter()
-                .next()
-                .map(|(p, _)| p)
-                .ok_or_else(|| anyhow::anyhow!("no .exe found in {} (pass --exe NAME)", src.display()))?
-        };
-        (src, pe)
+    let root = if src.is_dir() {
+        src.as_path()
     } else {
-        bail!("source path does not exist: {}", src.display());
+        src.parent().context("missing game directory")?
     };
-
-    if !loaded_manifest {
-        if let Some(ref mp) = manifest_path {
-            if let Ok(text) = fs::read_to_string(mp) {
-                manifest = GameManifest::parse(&text);
-            }
+    let mut manifest = opts.manifest_override.as_deref();
+    let mut exe = opts.exe_override.as_deref();
+    if src.is_file() {
+        if src
+            .extension()
+            .is_some_and(|s| s.eq_ignore_ascii_case("toml"))
+        {
+            manifest = Some(&src);
+        } else {
+            exe = Some(
+                src.file_name()
+                    .and_then(|s| s.to_str())
+                    .context("expected UTF-8 PE filename")?,
+            );
         }
     }
-
-    let exe_rel = primary_exe
-        .strip_prefix(&game_dir)
-        .unwrap_or(&primary_exe)
-        .to_string_lossy()
-        .replace('\\', "/");
-
-    Ok((game_dir, primary_exe, exe_rel, manifest_path, manifest))
+    let plan = BuildPlan::resolve(
+        root,
+        BuildInput {
+            workspace: Some(&opts.workspace_root),
+            manifest,
+            exe,
+            title: opts.title_override.as_deref(),
+            bundle_id: opts.bundle_id.as_deref(),
+            ..Default::default()
+        },
+    )?;
+    Ok((root.to_owned(), plan))
 }
 
 fn ensure_ios_staticlib(workspace_root: &Path, target: IosTarget, release: bool, deployment_target: &str) -> Result<PathBuf> {
@@ -626,7 +564,9 @@ fn ensure_ios_staticlib(workspace_root: &Path, target: IosTarget, release: bool,
 /// Package a Windows x86-64 executable/game directory into a complete iOS `.app` or `.ipa`
 /// bundle with statically linked signed ARM64 `.aot.o` code and precompiled Tier-1 shaders.
 pub fn build_ios_bundle(opts: &IosBundleOptions) -> Result<IosBundleReport> {
-    let (game_dir, primary_exe, exe_rel, manifest_src, parsed_manifest) = resolve_input(opts)?;
+    let (game_dir, plan) = resolve_input(opts)?;
+    let primary_exe = game_dir.join(&plan.exe_rel);
+    let parsed_manifest = &plan.manifest;
     // Check before replacing an existing output. Never remove or stage into
     // the signed source app when importing its cache.
     for src in opts
@@ -637,31 +577,17 @@ pub fn build_ios_bundle(opts: &IosBundleOptions) -> Result<IosBundleReport> {
     {
         precompiled::ensure_outside_bundle(src, &opts.out_path)?;
     }
+    if opts.out_path.exists() {
+        ensure!(
+            !game_dir.starts_with(opts.out_path.canonicalize()?),
+            "choose a destination that does not contain the source game"
+        );
+    }
     precompiled::ensure_unsealed_destination(&opts.out_path)?;
-    let input = shaders::resolve(opts, &parsed_manifest)?;
-
-    let raw_title = opts
-        .title_override
-        .clone()
-        .or(parsed_manifest.name.clone())
-        .or_else(|| {
-            primary_exe
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .map(|s| s.to_string())
-        })
-        .unwrap_or_else(|| "PortHost".to_string());
-    let title = sanitize_game_title(&raw_title);
-    let exec_name = sanitize_exec_name(&title);
-    let slug = parsed_manifest
-        .id
-        .clone()
-        .map(|s| sanitize_identifier(&s))
-        .unwrap_or_else(|| sanitize_identifier(&title));
-    let bundle_id = opts
-        .bundle_id
-        .clone()
-        .unwrap_or_else(|| format!("com.portfactory.{slug}"));
+    let input = shaders::resolve(opts, parsed_manifest)?;
+    let title = plan.clean_title.clone();
+    let exec_name = plan.exec_ident.clone();
+    let bundle_id = plan.bundle_id.clone();
 
     let is_ipa = opts
         .out_path
@@ -711,9 +637,8 @@ pub fn build_ios_bundle(opts: &IosBundleOptions) -> Result<IosBundleReport> {
 
     // 1. Write or copy `game.toml` (and any `[ios] seed_file` assets) into `<App>.app/`.
     let bundled_manifest = app_dir.join("game.toml");
-    if let Some(ref src_m) = manifest_src {
-        fs::copy(src_m, &bundled_manifest)
-            .with_context(|| format!("copying manifest {}", src_m.display()))?;
+    fs::write(&bundled_manifest, parsed_manifest.to_toml())?;
+    if let Some(ref src_m) = plan.manifest_path {
         if let Some(src_dir) = src_m.parent() {
             for (src_rel, _) in &parsed_manifest.ios_seed_files {
                 let src_file = src_dir.join(src_rel);
@@ -728,16 +653,6 @@ pub fn build_ios_bundle(opts: &IosBundleOptions) -> Result<IosBundleReport> {
                 }
             }
         }
-    } else {
-        let fallback_manifest = GameManifest {
-            id: Some(slug.clone()),
-            name: Some(title.clone()),
-            exe: Some(exe_rel.clone()),
-            win_dir: Some(format!("C:\\Games\\{exec_name}")),
-            preferred_base_retry: Some(false),
-            ..GameManifest::default()
-        };
-        fs::write(&bundled_manifest, fallback_manifest.to_toml())?;
     }
 
     let shader_cache_dir = app_dir.join("ShaderCache");
@@ -907,12 +822,13 @@ pub fn build_ios_bundle(opts: &IosBundleOptions) -> Result<IosBundleReport> {
     }
 
     // 5. Write `Info.plist`, `PkgInfo`, and optional `embedded.mobileprovision`.
-    let mut plist = render_ios_info_plist(
+    let mut plist = ios_info_plist(
         &title,
         &exec_name,
         &bundle_id,
         &opts.deployment_target,
         opts.target,
+        &plan.build_id,
     );
     if !aot_objects.is_empty() {
         let linked = crate::static_aot::linked_modules(&exec_path)?;
@@ -967,6 +883,8 @@ pub fn build_ios_bundle(opts: &IosBundleOptions) -> Result<IosBundleReport> {
         copy_dir_recursive(&game_dir, &bundle_game_dir, skip_self.as_deref())
             .with_context(|| format!("copying game files from {}", game_dir.display()))?;
     }
+
+    plan.stage_metadata(&app_dir)?;
 
     // 7. Precompile embedded PE shaders & copy optional portable Tier-1 ShaderCache (no `*.mtl4a`).
     let mut shaders_bundled = sealed.as_ref().map_or(0, |s| s.producers.values().sum());
@@ -1095,7 +1013,7 @@ pub fn build_ios_bundle(opts: &IosBundleOptions) -> Result<IosBundleReport> {
         target: opts.target,
         output_path: opts.out_path.clone(),
         is_ipa,
-        primary_exe_rel: exe_rel,
+        primary_exe_rel: plan.exe_rel,
         static_aot_objects: aot_objects,
         shaders_bundled,
         signed,
@@ -1476,6 +1394,78 @@ pub fn format_ios_bundle_verify_report(r: &IosBundleVerifyReport) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ios_plan_resolves_nested_pe_and_stages_only_sanitized_launch_metadata() {
+        use crate::steam_library::ACQUIRE_MANIFEST_FILENAME;
+        use crate::win32_db::test_pe_fixture::build_synthetic_pe;
+
+        let tmp = TempDirGuard::create_unique("ios-plan").unwrap();
+        let game = tmp.path().join("Install");
+        let app = tmp.path().join("Sample.app");
+        let nested = "Binaries/Win64/Client-Shipping.exe";
+        fs::create_dir_all(game.join("Binaries/Win64")).unwrap();
+        let pe = build_synthetic_pe(false, &[0x31, 0xc0, 0xc3], &[], false);
+        fs::write(game.join(nested), &pe).unwrap();
+        fs::write(game.join("Launcher.exe"), &pe).unwrap();
+        let raw = r#"{
+          "schema_version":1,"store":"steam","app_id":"101","working_dir":"Binaries",
+          "launch_args":["-epicusername","private-name","--token","private-token","-lang","fr","-epicapp=public"],
+          "launch_env":{"LOCALE":"en","PASSWORD":"private-password","FLAGS":"-auth_password=private-value"}
+        }"#;
+        fs::write(game.join(ACQUIRE_MANIFEST_FILENAME), raw).unwrap();
+        fs::write(
+            game.join("game.toml"),
+            r#"[runtime]
+args = "-lang=en -epicuserid=Default-Epic-User --secret=private-secret"
+"#,
+        )
+        .unwrap();
+        let mut opts = IosBundleOptions::new(tmp.path().to_owned(), game.clone(), app.clone());
+        let (_, plan) = resolve_input(&opts).unwrap();
+        assert_eq!(plan.exe_rel, nested);
+        assert_eq!(plan.bundle_id, "com.portfactory.steam.101");
+        fs::create_dir_all(&app).unwrap();
+        fs::write(app.join("game.toml"), plan.manifest.to_toml()).unwrap();
+        copy_dir_recursive(&game, &app.join("Game"), None).unwrap();
+        plan.stage_metadata(&app).unwrap();
+        for dir in [&app, &app.join("Game")] {
+            let text = fs::read_to_string(dir.join("game.toml")).unwrap();
+            let manifest = GameManifest::parse(&text);
+            assert_eq!(
+                manifest.split_args(),
+                [
+                    "-lang=en",
+                    "-epicuserid=Default-Epic-User",
+                    "-epicapp=public"
+                ]
+            );
+            assert_eq!(manifest.working_dir.as_deref(), Some("Binaries"));
+            assert_eq!(manifest.launch_env["LOCALE"], "en");
+            assert!(!text.contains("private-"));
+            assert!(!fs::read_to_string(dir.join(ACQUIRE_MANIFEST_FILENAME))
+                .unwrap()
+                .contains("private-"));
+            assert_eq!(
+                fs::read_to_string(dir.join("steam_appid.txt")).unwrap(),
+                "101\n"
+            );
+            assert!(fs::read_to_string(dir.join("steam_registry.tsv"))
+                .unwrap()
+                .contains(r"apps\101"));
+        }
+        assert!(!game.join("steam_appid.txt").exists());
+        assert!(!game.join("steam_registry.tsv").exists());
+        assert_eq!(
+            fs::read_to_string(game.join(ACQUIRE_MANIFEST_FILENAME)).unwrap(),
+            raw
+        );
+        opts.bundle_id = Some("org.example.custom".into());
+        opts.exe_override = Some("Launcher.exe".into());
+        let (_, pinned) = resolve_input(&opts).unwrap();
+        assert_eq!(pinned.exe_rel, "Launcher.exe");
+        assert_eq!(pinned.bundle_id, "org.example.custom");
+    }
 
     #[test]
     fn ios_target_metadata_matches_apple_sdks() {

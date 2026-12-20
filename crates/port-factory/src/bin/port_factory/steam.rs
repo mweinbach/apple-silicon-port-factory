@@ -355,6 +355,9 @@ pub fn cmd_steam_postinstall(args: &[String]) -> Result<i32> {
         "  Redistributables handled: {}",
         summary.bypassable_redistributables.len()
     );
+    for r in &summary.redistributables_to_audit {
+        println!("    - Requires review: {r}");
+    }
     for r in &summary.bypassable_redistributables {
         println!("    - {}", r);
     }

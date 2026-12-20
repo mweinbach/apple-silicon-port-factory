@@ -384,6 +384,8 @@ pub struct GameManifest {
     pub log_name: Option<String>,
     pub log_dir: Option<String>,
     pub computer_name: Option<String>,
+    pub store: Option<String>,
+    pub app_id: Option<String>,
     pub steam_app_id: Option<String>,
 
     // [runtime]
@@ -395,6 +397,9 @@ pub struct GameManifest {
     pub legacy_remedy_migration: Option<bool>,
     pub upscaler: Option<UpscalerMode>,
     pub args: Option<String>,
+    /// Guest launch metadata. Paths are relative to the installed game root.
+    pub working_dir: Option<String>,
+    pub launch_env: BTreeMap<String, String>,
     /// Optional relative paths (within the package/game dir) to bundled plugin PEs
     /// (`.dll`, `.pyd`, `.node`, `.ocx`) to include during offline AOT prewarming.
     pub bundled_plugins: Vec<String>,
@@ -598,6 +603,11 @@ impl GameManifest {
     }
 
     fn apply_entry(&mut self, section: &str, raw_key: &str, raw_val: &str) {
+        if section == "launch_env" {
+            self.launch_env.insert(raw_key.to_string(), unquote(raw_val));
+            return;
+        }
+
         if section == "knobs" {
             let key = raw_key.trim();
             if !key.is_empty() {
@@ -751,6 +761,9 @@ impl GameManifest {
             "log_name" | "app.log_name" => self.log_name = Some(val),
             "log_dir" | "app.log_dir" => self.log_dir = Some(val),
             "computer_name" | "app.computer_name" => self.computer_name = Some(val),
+            "store" | "app.store" => self.store = Some(val),
+            "app_id" | "app.app_id" => self.app_id = Some(val),
+            "working_dir" | "runtime.working_dir" => self.working_dir = Some(val),
             "steam_app_id" | "app.steam_app_id" => self.steam_app_id = Some(val),
             "builtin_overrides" | "runtime.builtin_overrides" => self.builtin_overrides = Some(val),
             "aot_dylibs" | "runtime.aot_dylibs" => self.aot_dylibs = Some(val),
@@ -817,6 +830,8 @@ impl GameManifest {
             || self.log_name.is_some()
             || self.log_dir.is_some()
             || self.computer_name.is_some()
+            || self.store.is_some()
+            || self.app_id.is_some()
             || self.steam_app_id.is_some();
         if has_app {
             start_section(&mut out, "app");
@@ -827,6 +842,8 @@ impl GameManifest {
             push_opt_str(&mut out, "log_name", self.log_name.as_deref());
             push_opt_str(&mut out, "log_dir", self.log_dir.as_deref());
             push_opt_str(&mut out, "computer_name", self.computer_name.as_deref());
+            push_opt_str(&mut out, "store", self.store.as_deref());
+            push_opt_str(&mut out, "app_id", self.app_id.as_deref());
             push_opt_str(&mut out, "steam_app_id", self.steam_app_id.as_deref());
         }
 
@@ -837,6 +854,7 @@ impl GameManifest {
             || self.builtin_overrides.is_some()
             || self.aot_dylibs.is_some()
             || self.aot_dir.is_some()
+            || self.working_dir.is_some()
             || self.args.is_some()
             || !self.bundled_plugins.is_empty()
             || !self.plugin_dirs.is_empty();
@@ -857,6 +875,7 @@ impl GameManifest {
             );
             push_opt_str(&mut out, "aot_dylibs", self.aot_dylibs.as_deref());
             push_opt_str(&mut out, "aot_dir", self.aot_dir.as_deref());
+            push_opt_str(&mut out, "working_dir", self.working_dir.as_deref());
             push_opt_str(&mut out, "args", self.args.as_deref());
             push_string_array(&mut out, "bundled_plugins", &self.bundled_plugins);
             push_string_array(&mut out, "plugin_dirs", &self.plugin_dirs);
@@ -967,9 +986,12 @@ impl GameManifest {
             }
         }
 
-        if !self.knobs.is_empty() {
-            start_section(&mut out, "knobs");
-            for (k, v) in &self.knobs {
+        for (section, values) in [("launch_env", &self.launch_env), ("knobs", &self.knobs)] {
+            if values.is_empty() {
+                continue;
+            }
+            start_section(&mut out, section);
+            for (k, v) in values {
                 let bare_ok = !k.is_empty()
                     && k.bytes()
                         .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
@@ -1406,7 +1428,11 @@ keep_dlls = [
             log_name: Some("Game.log".into()),
             log_dir: Some("Logs/Game".into()),
             computer_name: Some("WIN64PORT".into()),
+            store: Some("steam".into()),
+            app_id: Some("999999".into()),
             steam_app_id: Some("999999".into()),
+            working_dir: Some("Binaries/Win64".into()),
+            launch_env: BTreeMap::from([("GameLocale".into(), "en-US".into())]),
             builtin_overrides: Some("-bink2w64.dll,steam_api64.dll".into()),
             aot_dylibs: Some("foo.dylib".into()),
             aot_dir: Some("aot-cache".into()),

@@ -200,8 +200,31 @@ pub struct PostInstallSummary {
     pub installscript_files: Vec<PathBuf>,
     pub common_redist_dirs: Vec<PathBuf>,
     pub bypassable_redistributables: Vec<String>,
+    pub redistributables_to_audit: Vec<String>,
     pub registry_entries: Vec<SteamRegistryEntry>,
     pub run_processes: Vec<String>,
+}
+
+fn requires_audit(lower: &str) -> bool {
+    ["dotnet", ".net", "ndp4", "physx"]
+        .iter()
+        .any(|word| lower.contains(word))
+}
+
+impl PostInstallSummary {
+    fn record_redist(&mut self, name: &str, native: bool) {
+        let (list, label) = if native {
+            (
+                &mut self.bypassable_redistributables,
+                format!("{name} (Natively provided by win32-rt runtime)"),
+            )
+        } else {
+            (&mut self.redistributables_to_audit, name.to_owned())
+        };
+        if !list.contains(&label) {
+            list.push(label);
+        }
+    }
 }
 
 /// Scan a game directory for `installscript.vdf` / `*install*.vdf` and `_CommonRedist`
@@ -245,6 +268,9 @@ pub fn scan_post_install(game_dir: &Path) -> PostInstallSummary {
                     summary.installscript_files.push(path);
                     summary.registry_entries.extend(parsed.registry_entries);
                     summary.run_processes.extend(parsed.run_processes);
+                    for item in parsed.redistributables_to_audit {
+                        summary.record_redist(&item, false);
+                    }
                     for b in parsed.bypassable_redistributables {
                         if !summary.bypassable_redistributables.contains(&b) {
                             summary.bypassable_redistributables.push(b);
@@ -254,16 +280,11 @@ pub fn scan_post_install(game_dir: &Path) -> PostInstallSummary {
             } else if (lower.contains("vc_redist")
                 || lower.contains("vcredist")
                 || lower.contains("dxsetup")
-                || lower.contains("dotnet")
-                || lower.contains("ndp4")
                 || lower.contains("oalinst")
-                || lower.contains("physx"))
+                || requires_audit(&lower))
                 && lower.ends_with(".exe")
             {
-                let label = format!("{fname} (Natively provided by win32-rt runtime)");
-                if !summary.bypassable_redistributables.contains(&label) {
-                    summary.bypassable_redistributables.push(label);
-                }
+                summary.record_redist(&fname, !requires_audit(&lower));
             }
         }
     }
@@ -272,12 +293,8 @@ pub fn scan_post_install(game_dir: &Path) -> PostInstallSummary {
     // (any storefront: Epic, Steam, GOG, etc.).
     if let Ok(Some(acq)) = super::acquire_manifest::load_acquire_manifest_in_dir(game_dir) {
         for r in &acq.redistributables {
-            if r.native_in_win32_rt {
-                let label = format!("{} (Natively provided by win32-rt runtime)", r.name);
-                if !summary.bypassable_redistributables.contains(&label) {
-                    summary.bypassable_redistributables.push(label);
-                }
-            }
+            let kind = format!("{} {} {}", r.id, r.category, r.name).to_ascii_lowercase();
+            summary.record_redist(&r.name, r.native_in_win32_rt && !requires_audit(&kind));
         }
     }
 
@@ -326,15 +343,14 @@ pub fn parse_installscript_vdf(raw: &str) -> PostInstallSummary {
                         summary.run_processes.push(desc);
 
                         let lower = process.to_ascii_lowercase();
-                        if lower.contains("vcredist")
+                        if requires_audit(&lower) {
+                            summary.record_redist(process, false);
+                        } else if lower.contains("vcredist")
                             || lower.contains("vc_redist")
                             || lower.contains("dxsetup")
-                            || lower.contains("dotnet")
-                            || lower.contains("physx")
+                            || lower.contains("oalinst")
                         {
-                            summary.bypassable_redistributables.push(format!(
-                                "{proc_name} ({process} -> bypassed, native in win32-rt)"
-                            ));
+                            summary.record_redist(process, true);
                         }
                     }
                 }
@@ -414,12 +430,9 @@ pub fn apply_post_install(
     let mut summary = scan_post_install(game_dir);
 
     // 1. Write steam_appid.txt if numeric AppID
-    if app_id.chars().all(|c| c.is_ascii_digit()) && !app_id.is_empty() && app_id != "0" {
+    if super::is_numeric_steam_app_id(app_id) {
         let appid_file = out_dir.join("steam_appid.txt");
-        let _ = fs::write(&appid_file, format!("{app_id}\n"));
-        if game_dir.is_dir() {
-            let _ = fs::write(game_dir.join("steam_appid.txt"), format!("{app_id}\n"));
-        }
+        fs::write(&appid_file, format!("{app_id}\n"))?;
         // Also seed Steam's HasRunKey in registry so Steam never re-runs _CommonRedist installers
         summary.registry_entries.push(SteamRegistryEntry {
             key_path: format!("hkcu\\software\\valve\\steam\\apps\\{app_id}"),

@@ -193,7 +193,7 @@ fn info_plist_and_manifest_are_valid_for_finder_cold_launch() {
     assert!(plist_xml.contains("<key>CFBundleExecutable</key>"));
     assert!(plist_xml.contains("<string>ColdTest</string>"));
     assert!(plist_xml.contains("<key>CFBundleIdentifier</key>"));
-    assert!(plist_xml.contains("<string>com.portfactory.steam.coldtest</string>"));
+    assert!(plist_xml.contains("<string>com.portfactory.standalone.coldtest</string>"));
     assert!(plist_xml.contains("<key>CFBundleName</key>"));
     assert!(plist_xml.contains("<string>Cold &amp; Test</string>"));
     assert!(plist_xml.contains("<key>NSHighResolutionCapable</key>"));

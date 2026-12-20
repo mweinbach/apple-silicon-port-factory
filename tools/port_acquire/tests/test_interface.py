@@ -143,19 +143,28 @@ class TestInterfaceAndManifest(unittest.TestCase):
             "-AUTH_PASSWORD=super_secret_exchange_token",
             "-AUTH_TYPE=exchangecode",
             "-epicuserid=abcdef0123456789",
+            "-epicusername",
+            "private-name",
             "--token",
             "tok_value_should_vanish",
             "-windowed",
         ]
         safe, redacted = redact_launch_args(raw_args)
         self.assertTrue(redacted)
-        self.assertEqual(safe, ["-epicapp=ArachnidTwo", "-epicenv=Prod", "-windowed"])
+        self.assertEqual(
+            safe, ["-epicapp=ArachnidTwo", "-epicenv=Prod", "-epicuserid=Default-Epic-User", "-windowed"]
+        )
+
+        offline = ["-epicuserid=Default-Epic-User"]
+        self.assertEqual(redact_launch_args(offline), (offline, False))
 
         safe_env, env_redacted = redact_env(
             {
                 "PORT_METALFX": "1",
                 "EPIC_AUTH_TOKEN": "should_not_appear",
                 "USER_PASSWORD": "hidden",
+                "OPTIONS": "-AUTH_PASSWORD=hidden",
+                "EPIC_USER_ID": "private",
                 "SDL_VIDEODRIVER": "windows",
             }
         )

@@ -1018,6 +1018,170 @@ fn copy_game_payload_produces_bundle_passing_external_symlinks_check() {
 }
 
 #[test]
+fn build_plan_and_discovery_prioritize_shipping_then_explicit_overrides() {
+    use super::build_plan::{BuildInput, BuildPlan};
+    use crate::win32_db::test_pe_fixture::build_synthetic_pe;
+
+    let tmp = make_temp_dir("shared_plan");
+    let root = tmp.path();
+    let nested = "Binaries/Win64/Client-Shipping.exe";
+    fs::create_dir_all(root.join("Binaries/Win64")).unwrap();
+    let pe = build_synthetic_pe(false, &[0x31, 0xc0, 0xc3], &[], false);
+    for exe in [
+        nested,
+        "Launcher.exe",
+        "UnityCrashHandler64.exe",
+        "CrashReportClient.exe",
+        "vcredist_x64.exe",
+    ] {
+        fs::write(root.join(exe), &pe).unwrap();
+    }
+    fs::write(root.join("Bogus.exe"), vec![0; pe.len() * 2]).unwrap();
+    let plan = BuildPlan::resolve(root, BuildInput::default()).unwrap();
+    assert_eq!(plan.exe_rel, nested);
+    assert_eq!(plan.manifest.working_dir.as_deref(), Some("Binaries/Win64"));
+    assert_eq!(plan.bundle_id, "com.portfactory.standalone.client-shipping");
+    let db = Win32Database::from_tsv(include_str!("../../../../db/win32_apis.tsv")).unwrap();
+    let discover = || {
+        super::discovery::inspect_game_directory(
+            "custom",
+            "Launcher",
+            GameLibrarySource::MacOsSteam,
+            root,
+            0,
+            "1",
+            "Windows",
+            &db,
+        )
+        .unwrap()
+        .primary_exe
+        .unwrap()
+    };
+    assert_eq!(discover(), root.join(nested));
+
+    fs::write(
+        root.join(ACQUIRE_MANIFEST_FILENAME),
+        r#"{
+        "schema_version":1,"store":"epic","app_id":"A_B:C.42","title":"One",
+        "version":"build-9","executable":"Launcher.exe","working_dir":"."
+    }"#,
+    )
+    .unwrap();
+    let plan = BuildPlan::resolve(root, BuildInput::default()).unwrap();
+    assert_eq!(discover(), root.join("Launcher.exe"));
+    assert_eq!(plan.exe_rel, "Launcher.exe");
+    assert_eq!(plan.build_id, "build-9");
+    assert_eq!(plan.bundle_id, "com.portfactory.epic.a-b-c-42");
+    assert_eq!(plan.manifest.working_dir.as_deref(), Some("."));
+    fs::write(
+        root.join("game.toml"),
+        format!("[app]\nexe = \"{nested}\"\n"),
+    )
+    .unwrap();
+    assert_eq!(discover(), root.join(nested));
+    let curated = BuildPlan::resolve(
+        root,
+        BuildInput {
+            title: Some("Renamed"),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(curated.exe_rel, nested);
+    assert_eq!(curated.bundle_id, plan.bundle_id);
+    let pinned = BuildPlan::resolve(
+        root,
+        BuildInput {
+            exe: Some("Launcher.exe"),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(pinned.exe_rel, "Launcher.exe");
+    assert!(BuildPlan::resolve(
+        root,
+        BuildInput {
+            exe: Some("Bogus.exe"),
+            ..Default::default()
+        }
+    )
+    .is_err());
+}
+
+#[test]
+fn replay_preserves_clean_explicit_settings_but_never_raw_credentials() {
+    use super::build_plan::{BuildInput, BuildPlan};
+    use crate::win32_db::test_pe_fixture::build_synthetic_pe;
+    let tmp = make_temp_dir("replay");
+    let root = tmp.path().join("Game");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("Demo.exe"), build_synthetic_pe(false, &[0xc3], &[], false)).unwrap();
+    let file = tmp.path().join("game.toml");
+    let resolve = || BuildPlan::resolve(&root, BuildInput {manifest: Some(&file), ..Default::default()}).unwrap();
+    let text = "# retain capture settings\n[app]\nid = \"local\"\nexe = \"Demo.exe\"\n\n[runtime]\naot_dir = \"AotCache\"\n";
+    fs::write(&file, text).unwrap();
+    assert_eq!(resolve().replay_toml.as_deref(), Some(text));
+    fs::write(&file, format!("{text}args = \"--token private\"\n")).unwrap();
+    let plan = resolve();
+    assert!(plan.replay_toml.is_none());
+    assert!(!plan.manifest.to_toml().contains("private"));
+}
+
+#[test]
+fn acquisition_strips_credentials_and_preserves_only_the_offline_identity() {
+    let raw = r#"{
+        "schema_version":1,"store":"epic","install_dir":"/install","working_dir":"/install/Bin",
+        "launch_args":["-EPICUSERNAME","private-name","-epicuserid=private-id",
+            "-AUTH_EXCHANGECODE","private-code","--password=private-pw","-epicapp=public"],
+        "launch_env":{"EPIC_USER_ID":"private-id","api_key":"private-key","GAME_LOCALE":"fr",
+            "OPTIONS":"-AUTH_PASSWORD=private-pw","EXTRA":"Bearer private-token","EXCHANGE_CODE":"private-code"}
+    }"#;
+    let (m, json) = sanitize_acquire_manifest_json(raw).unwrap();
+    assert!(m.had_unredacted_secrets);
+    assert_eq!(m.working_dir.as_deref(), Some("Bin"));
+    assert_eq!(m.launch_env.len(), 1);
+    assert_eq!(m.launch_env["GAME_LOCALE"], "fr");
+    assert_eq!(
+        m.launch_args,
+        ["-epicuserid=Default-Epic-User", "-epicapp=public"]
+    );
+    assert!(!json.contains("private-"));
+    assert!(
+        !parse_acquire_manifest(&json)
+            .unwrap()
+            .had_unredacted_secrets
+    );
+    for invalid in [
+        r#"{"schema_version":1,"working_dir":"..\\Outside"}"#,
+        r#"{"schema_version":1,"launch_env":{"TOKEN":42}}"#,
+        r#"{"schema_version":1,"launch_env":{},"launch_env":{"TOKEN":"bad"}}"#,
+    ] {
+        assert!(parse_acquire_manifest(invalid).is_err());
+    }
+}
+
+#[test]
+fn post_install_reports_dotnet_and_physx_for_audit() {
+    let tmp = make_temp_dir("redist_audit");
+    let names = ["dotnet.exe", "ndp48.exe", "PhysX.exe", "vc_redist.x64.exe"];
+    let mut script = String::from(r#""InstallScript" { "Run Process" { "#);
+    for name in names {
+        fs::write(tmp.path().join(name), []).unwrap();
+        script.push_str(&format!(r#""{name}" {{ "process 1" "{name}" }} "#));
+    }
+    script.push_str("} }");
+    let check = |summary: PostInstallSummary| {
+        assert_eq!(summary.bypassable_redistributables.len(), 1);
+        assert!(summary.bypassable_redistributables[0].contains("vc_redist"));
+        for name in &names[..3] {
+            assert!(summary.redistributables_to_audit.iter().any(|s| s == name));
+        }
+    };
+    check(parse_installscript_vdf(&script));
+    check(scan_post_install(tmp.path()));
+}
+
+#[test]
 fn parses_port_acquire_manifest_for_any_store_and_generates_game_toml() {
     use port_manifest::GameManifest;
 
@@ -1176,8 +1340,12 @@ steam_app_id = "2357570"
 [runtime]
 builtin_overrides = "dstorage=guest"
 "#;
-    let merged_epic =
-        super::macos_bundle::merge_acquire_and_v8_into_curated_manifest(curated, true, Some(&epic));
+    let merge_curated = |acq: &AcquireManifest| {
+        let mut manifest = GameManifest::parse(curated);
+        super::build_plan::merge_launch(&mut manifest, Some(acq));
+        manifest.to_toml()
+    };
+    let merged_epic = merge_curated(&epic);
     let parsed_merged_epic = GameManifest::parse(&merged_epic);
     assert_eq!(parsed_merged_epic.steam_app_id, None, "{merged_epic}");
     assert!(!merged_epic.contains("steam_app_id"), "{merged_epic}");
@@ -1190,19 +1358,13 @@ builtin_overrides = "dstorage=guest"
         parsed_merged_epic.builtin_overrides.as_deref(),
         Some("dstorage=guest")
     );
-    assert_eq!(parsed_merged_epic.v8_jitless, Some(true));
 
-    let merged_gog =
-        super::macos_bundle::merge_acquire_and_v8_into_curated_manifest(curated, false, Some(&gog));
+    let merged_gog = merge_curated(&gog);
     assert_eq!(GameManifest::parse(&merged_gog).steam_app_id, None);
     assert!(!merged_gog.contains("steam_app_id"), "{merged_gog}");
     assert!(merged_gog.contains("store = \"gog\""), "{merged_gog}");
 
-    let merged_steam = super::macos_bundle::merge_acquire_and_v8_into_curated_manifest(
-        curated,
-        false,
-        Some(&steam),
-    );
+    let merged_steam = merge_curated(&steam);
     assert_eq!(
         GameManifest::parse(&merged_steam).steam_app_id.as_deref(),
         Some("2357570")
@@ -1401,6 +1563,18 @@ fn bundle_verify_checks_acquire_manifest_and_flags_custom_steam_app_id() {
         Some(BundleCheckStatus::Pass)
     );
 
+    fs::write(
+        resources.join("Game").join(ACQUIRE_MANIFEST_FILENAME),
+        r#"{"schema_version":1,"launch_env":{"LOCALE":"Bearer private"}}"#,
+    )
+    .unwrap();
+    let rep = verify_app_bundle(&app).unwrap();
+    assert_eq!(
+        find(&rep, "acquire_manifest").unwrap().0,
+        BundleCheckStatus::Fail
+    );
+    fs::remove_file(resources.join("Game").join(ACQUIRE_MANIFEST_FILENAME)).unwrap();
+
     // Unredacted secret in bundled `port-acquire-manifest.json` must FAIL `acquire_manifest`.
     fs::write(
         resources.join(ACQUIRE_MANIFEST_FILENAME),
@@ -1514,11 +1688,22 @@ fn steam_convert_surfaces_prewarm_aot_failure_clearly() {
           "title": "Synth Hero",
           "version": "Build_1.0",
           "executable": "SynthHero.exe",
-          "launch_args": ["-epicapp=deadbeef1234", "-EpicPortal"]
+          "working_dir": ".",
+          "launch_env": {"GAME_LOCALE":"en", "EPIC_TOKEN":"private-token"},
+          "launch_args": ["-epicapp=deadbeef1234", "-EpicPortal", "-epicusername", "private-name", "-epicuserid=private-id", "-lang=fr"]
         }"#,
     )
     .unwrap();
 
+    fs::write(
+        game_dir.join("game.toml"),
+        r#"[app]
+exe = "SynthHero.exe"
+[runtime]
+args = "-epicuserid=Default-Epic-User -lang=en"
+"#,
+    )
+    .unwrap();
     let out_app = tmp.path().join("Synth Hero.app");
     let res = convert_steam_game(
         &fake_ws,
@@ -1573,10 +1758,28 @@ fn steam_convert_surfaces_prewarm_aot_failure_clearly() {
     assert!(generated_toml.contains("app_id = \"deadbeef1234\""), "{generated_toml}");
     assert!(!generated_toml.contains("steam_app_id"), "{generated_toml}");
     assert!(generated_toml.contains("v8_jitless = true"), "{generated_toml}");
-    assert!(
-        generated_toml.contains("args = \"-epicapp=deadbeef1234 -EpicPortal\""),
-        "{generated_toml}"
+    let launch = port_manifest::GameManifest::parse(&generated_toml);
+    assert_eq!(
+        launch.split_args(),
+        [
+            "-epicuserid=Default-Epic-User",
+            "-lang=en",
+            "-epicapp=deadbeef1234",
+            "-EpicPortal"
+        ]
     );
+    assert_eq!(launch.launch_env["GAME_LOCALE"], "en");
+    assert_eq!(launch.working_dir.as_deref(), Some("."));
+    assert!(fs::read_to_string(out_app.join("Contents/Info.plist"))
+        .unwrap()
+        .contains("com.portfactory.epic.deadbeef1234"));
+    for dir in ["Contents/Resources", "Contents/Resources/Game"] {
+        for name in ["game.toml", ACQUIRE_MANIFEST_FILENAME] {
+            assert!(!fs::read_to_string(out_app.join(dir).join(name))
+                .unwrap()
+                .contains("private-"));
+        }
+    }
     assert!(out_app
         .join("Contents/Resources")
         .join(ACQUIRE_MANIFEST_FILENAME)

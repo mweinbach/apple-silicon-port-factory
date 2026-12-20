@@ -3,8 +3,10 @@
 //! generation, and native bundle launcher codegen.
 
 use super::acquire_manifest::{
-    is_numeric_steam_app_id, load_acquire_manifest_in_dir, sanitize_acquire_manifest_json,
-    AcquireManifest, ACQUIRE_MANIFEST_FILENAME,
+    is_numeric_steam_app_id, AcquireManifest, ACQUIRE_MANIFEST_FILENAME,
+};
+use super::build_plan::{
+    bundle_identifier, bundle_version, merge_launch, repo_manifest, BuildInput, BuildPlan,
 };
 use super::discovery::{
     inspect_game_directory, scan_all_steam_libraries, GameLibrarySource, InstalledGameEntry,
@@ -14,10 +16,13 @@ use super::shader_kit::{BuildTools, ShaderKit};
 use super::vdf::apply_post_install;
 use crate::aot::{compile_pe_file_to_rust, AotOptions};
 use crate::audit_game::detect_v8_or_cohtml_in_game_dir;
+#[cfg(target_os = "macos")]
 use crate::bundle_codesign::record_bundle_signing_receipt;
+#[cfg(target_os = "macos")]
+use crate::bundle_common::otool_install_names;
 use crate::bundle_common::{
     codesign_macos_target, copy_game_payload, copy_portable_shader_cache,
-    find_or_build_release_binary, generate_macos_runtime_entitlements_plist, otool_install_names,
+    find_or_build_release_binary, generate_macos_runtime_entitlements_plist,
     resolve_macos_codesign_identity, set_executable_mode, MacOsSignOptions, TempDirGuard,
 };
 use crate::gpu_shaders::precompile_shaders_for_paths;
@@ -344,6 +349,7 @@ pub fn parse_vtool_macos_versions(stdout: &str) -> Vec<(String, String)> {
     out
 }
 
+#[cfg(target_os = "macos")]
 pub(super) fn version_major(ver: &str) -> Option<u32> {
     ver.trim().split('.').next()?.parse::<u32>().ok()
 }
@@ -500,22 +506,26 @@ const RUNNER_MIN_MACOS: &str = "14.0";
 
 /// Generate a valid macOS `Contents/Info.plist` for a self-contained `.app` bundle.
 pub fn generate_info_plist(clean_title: &str, exec_ident: &str, build_id: &str) -> String {
-    info_plist_for_target(clean_title, exec_ident, build_id, RUNNER_MIN_MACOS)
+    let bundle_id = bundle_identifier(None, None, exec_ident);
+    info_plist_for_target(
+        clean_title,
+        exec_ident,
+        &bundle_id,
+        build_id,
+        RUNNER_MIN_MACOS,
+    )
 }
 
-fn info_plist_for_target(clean_title: &str, exec_ident: &str, build_id: &str, min_os: &str) -> String {
+fn info_plist_for_target(
+    clean_title: &str,
+    exec_ident: &str,
+    bundle_id: &str,
+    build_id: &str,
+    min_os: &str,
+) -> String {
     let title_xml = html_escape(clean_title);
     let exec_xml = html_escape(exec_ident);
-    let bundle_id = format!(
-        "com.portfactory.steam.{}",
-        exec_ident.to_ascii_lowercase()
-    );
-    let version = if build_id.trim().is_empty() {
-        "1"
-    } else {
-        build_id.trim()
-    };
-    let version_xml = html_escape(version);
+    let version_xml = bundle_version(build_id);
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -566,85 +576,12 @@ pub struct BundleManifestInput<'a> {
     pub acquire_manifest: Option<&'a AcquireManifest>,
 }
 
-fn escape_toml_basic_str(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for ch in s.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c => out.push(c),
-        }
-    }
-    out
-}
-
-/// Insert optional store-agnostic `[app]` metadata (`store`, `app_id`) into serialized
-/// `game.toml` output without duplicating existing keys or perturbing `GameManifest::parse`.
-fn inject_app_store_metadata(
-    toml: String,
-    store: Option<&str>,
-    store_app_id: Option<&str>,
-) -> String {
-    let mut extra = String::new();
-    if let Some(s) = store.map(str::trim).filter(|s| !s.is_empty()) {
-        if !toml.lines().any(|l| l.trim_start().starts_with("store =")) {
-            extra.push_str(&format!("store = \"{}\"\n", escape_toml_basic_str(s)));
-        }
-    }
-    if let Some(id) = store_app_id
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("custom"))
-    {
-        if !toml.lines().any(|l| l.trim_start().starts_with("app_id =")) {
-            extra.push_str(&format!("app_id = \"{}\"\n", escape_toml_basic_str(id)));
-        }
-    }
-    if extra.is_empty() {
-        return toml;
-    }
-
-    if let Some(app_pos) = toml.find("[app]\n") {
-        let after_app = app_pos + "[app]\n".len();
-        if let Some(blank_rel) = toml[after_app..].find("\n\n") {
-            let insert_at = after_app + blank_rel + 1;
-            let mut out = String::with_capacity(toml.len() + extra.len());
-            out.push_str(&toml[..insert_at]);
-            out.push_str(&extra);
-            out.push_str(&toml[insert_at..]);
-            return out;
-        }
-        let mut out = toml;
-        if !out.ends_with('\n') {
-            out.push('\n');
-        }
-        out.push_str(&extra);
-        return out;
-    }
-
-    toml
-}
-
 /// Generate a declarative `Contents/Resources/game.toml` manifest from bundle metadata,
 /// optional `port-acquire-manifest.json` (any storefront), and V8/Cohtml detection.
 pub fn generate_bundle_game_manifest_toml(input: &BundleManifestInput<'_>) -> String {
-    let (store, store_app_id, steam_app_id, args) = if let Some(acq) = input.acquire_manifest {
-        let store = (!acq.store.trim().is_empty()).then_some(acq.store.trim());
-        let app_id = (!acq.app_id.trim().is_empty()
-            && !acq.app_id.trim().eq_ignore_ascii_case("custom"))
-        .then_some(acq.app_id.trim());
-        let steam_id = acq.steam_app_id().map(str::to_string);
-        let args = acq.formatted_runtime_args();
-        (store, app_id, steam_id, args)
-    } else {
-        let steam_id = is_numeric_steam_app_id(input.app_id)
-            .then(|| input.app_id.trim().to_string());
-        (None, None, steam_id, None)
-    };
-
-    let base_toml = GameManifest {
+    let steam_app_id =
+        is_numeric_steam_app_id(input.app_id).then(|| input.app_id.trim().to_owned());
+    let mut manifest = GameManifest {
         id: Some(input.exec_ident.to_ascii_lowercase()),
         name: Some(input.display_name.to_string()),
         exe: Some(input.exe_rel.to_string()),
@@ -654,12 +591,10 @@ pub fn generate_bundle_game_manifest_toml(input: &BundleManifestInput<'_>) -> St
         aot_dir: Some("AotCache".to_string()),
         preferred_base_retry: Some(false),
         v8_jitless: Some(input.v8_jitless),
-        args,
         ..GameManifest::default()
-    }
-    .to_toml();
-
-    inject_app_store_metadata(base_toml, store, store_app_id)
+    };
+    merge_launch(&mut manifest, input.acquire_manifest);
+    manifest.to_toml()
 }
 
 /// Generate the declarative `Contents/Resources/game.toml` manifest for an `.app` bundle.
@@ -679,36 +614,6 @@ pub fn generate_game_manifest_toml(
     })
 }
 
-pub(crate) fn merge_acquire_and_v8_into_curated_manifest(
-    curated_toml: &str,
-    v8_jitless: bool,
-    acquire_manifest: Option<&AcquireManifest>,
-) -> String {
-    let mut manifest = GameManifest::parse(curated_toml);
-    if manifest.v8_jitless.is_none() && v8_jitless {
-        manifest.v8_jitless = Some(true);
-    }
-    let mut store: Option<&str> = None;
-    let mut store_app_id: Option<&str> = None;
-    if let Some(acq) = acquire_manifest {
-        store = (!acq.store.trim().is_empty()).then_some(acq.store.trim());
-        store_app_id = (!acq.app_id.trim().is_empty()
-            && !acq.app_id.trim().eq_ignore_ascii_case("custom"))
-        .then_some(acq.app_id.trim());
-        if manifest.args.is_none() {
-            manifest.args = acq.formatted_runtime_args();
-        }
-        if store.is_some() && !acq.is_steam_store() {
-            // Explicitly non-Steam acquisition: clear any inherited curated `steam_app_id` so
-            // `port-loader` never exports `STEAM_APPID`/`SteamAppId`/`SteamGameId` from `game.toml`.
-            manifest.steam_app_id = None;
-        } else if let Some(steam_id) = acq.steam_app_id() {
-            manifest.steam_app_id = Some(steam_id.to_string());
-        }
-    }
-    inject_app_store_metadata(manifest.to_toml(), store, store_app_id)
-}
-
 /// Look up a curated declarative manifest under `<workspace_root>/games/*/game.toml` matching
 /// `app_id` (when non-empty and not `"custom"`) or `exe_rel` / executable filename.
 ///
@@ -720,67 +625,11 @@ pub fn find_repo_game_manifest(
     app_id: &str,
     exe_rel: &str,
 ) -> Option<String> {
-    let games_dir = workspace_root.join("games");
-    let mut entries: Vec<PathBuf> = fs::read_dir(&games_dir)
-        .ok()?
-        .flatten()
-        .filter_map(|e| {
-            let ft = e.file_type().ok()?;
-            if ft.is_dir() && !ft.is_symlink() {
-                let m = e.path().join("game.toml");
-                if m.is_file() {
-                    return Some(m);
-                }
-            }
-            None
-        })
-        .collect();
-    entries.sort();
-
-    let want_app_id = (!app_id.trim().is_empty() && !app_id.eq_ignore_ascii_case("custom"))
-        .then_some(app_id.trim());
-    let want_exe_rel = exe_rel.replace('\\', "/");
-    let want_exe_name = Path::new(&want_exe_rel)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(&want_exe_rel);
-
-    let mut matched: Option<GameManifest> = None;
-    for manifest_path in entries {
-        let Ok(content) = fs::read_to_string(&manifest_path) else {
-            continue;
-        };
-        let parsed = GameManifest::parse(&content);
-
-        let by_id = want_app_id.is_some_and(|want| {
-            parsed
-                .steam_app_id
-                .as_deref()
-                .is_some_and(|got| got.eq_ignore_ascii_case(want))
-        });
-        let by_exe = parsed.exe.as_deref().is_some_and(|got| {
-            let got_norm = got.replace('\\', "/");
-            let got_name = Path::new(&got_norm)
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or(&got_norm);
-            got_norm.eq_ignore_ascii_case(&want_exe_rel)
-                || got_name.eq_ignore_ascii_case(want_exe_name)
-        });
-
-        if by_id || by_exe {
-            matched = Some(parsed);
-            if by_id {
-                break;
-            }
-        }
-    }
-
-    let mut manifest = matched?;
-    manifest.exe = Some(want_exe_rel);
-    if manifest.aot_dir.is_none() {
-        manifest.aot_dir = Some("AotCache".to_string());
-    }
+    let (_, mut manifest) = repo_manifest(workspace_root, app_id, exe_rel)?;
+    manifest.exe = Some(exe_rel.replace('\\', "/"));
+    manifest
+        .aot_dir
+        .get_or_insert_with(|| "AotCache".to_string());
     Some(manifest.to_toml())
 }
 
@@ -1131,7 +980,6 @@ fn convert_game(
     }
     let mut pso_manifest_from = opts.pso_manifest_from.clone();
     let mut source_game = None;
-    let mut source_name = None;
     let mut source_manifest = None;
     let mut target = opts.target.trim().to_owned();
     if matches!(tools, BuildTools::Kit(_)) {
@@ -1170,8 +1018,7 @@ fn convert_game(
             );
             target = exe.to_string_lossy().into_owned();
             source_game = Some(game);
-            source_name = manifest.name;
-            source_manifest = Some(text);
+            source_manifest = Some(resources.join("game.toml"));
             if let Some(profile) = precompiled.as_mut() {
                 let capture = resources.join("ShaderCache");
                 if dxil_metal::precompiled::macos_inventory_required(&capture)? {
@@ -1206,8 +1053,7 @@ fn convert_game(
                 .context("expected UTF-8 executable path")?
                 .to_owned();
             source_game = Some(game);
-            source_name = manifest.name;
-            source_manifest = Some(text);
+            source_manifest = Some(file.to_owned());
         } else if matches!(tools, BuildTools::Kit(_)) {
             eprintln!("generating game.toml without checkout defaults. Pass --manifest FILE for game-specific settings");
         }
@@ -1221,182 +1067,77 @@ fn convert_game(
     let q = target.as_str();
     let q_lower = q.to_ascii_lowercase();
     let mut warnings: Vec<String> = Vec::new();
-    let mut acquire_manifest: Option<AcquireManifest> = None;
-
-    let mut resolved_entry = if let Some(found) = report.installed_games.iter().find(|g| {
-        g.app_id.eq_ignore_ascii_case(q)
-            || g.name.to_ascii_lowercase().contains(&q_lower)
-            || (q_lower == "steam" && g.app_id == "steam-client-win64")
-    }) {
-        found.clone()
-    } else {
-        let p = PathBuf::from(q);
-        if !p.exists() {
-            bail!(
-                "target {q:?} not found in installed Steam/CrossOver/Heroic libraries and path does not exist.\nRun `port-factory steam-scan` to list installed & owned games, or `port-factory steam-download <appid>` first."
-            );
-        }
-        let dir = if let Some(game) = source_game {
-            game
-        } else if p.is_file() {
-            p.parent().unwrap_or(Path::new(".")).to_path_buf()
-        } else {
-            p.clone()
-        };
-        match load_acquire_manifest_in_dir(&dir) {
-            Ok(Some(acq)) => {
-                acquire_manifest = Some(acq);
-            }
-            Ok(None) => {}
-            Err(e) => {
-                let msg = format!(
-                    "failed to parse {}/{ACQUIRE_MANIFEST_FILENAME}: {e:#}",
-                    dir.display()
-                );
-                eprintln!("warning: {msg}");
-                warnings.push(msg);
-            }
-        }
-        let default_name = source_name.unwrap_or_else(|| dir
+    let p = Path::new(q);
+    let explicit_pe = p.is_file().then(|| p.canonicalize()).transpose()?;
+    let mut resolved_entry = if p.exists() {
+        let dir = source_game
+            .as_deref()
+            .or_else(|| explicit_pe.as_deref()?.parent())
+            .unwrap_or(p)
+            .canonicalize()?;
+        let name = dir
             .file_name()
             .and_then(|s| s.to_str())
-            .unwrap_or("ConvertedGame")
-            .to_string());
-        let (init_app_id, init_name, init_build_id, init_source) =
-            if let Some(ref acq) = acquire_manifest {
-                let id = if acq.app_id.is_empty() {
-                    "custom".to_string()
-                } else {
-                    acq.app_id.clone()
-                };
-                let title = acq.title.clone().unwrap_or(default_name);
-                let ver = acq
-                    .version
-                    .clone()
-                    .unwrap_or_else(|| "local".to_string());
-                let src = match acq.store.as_str() {
-                    "epic" => GameLibrarySource::HeroicEpic,
-                    "steam" => GameLibrarySource::PortFactoryLibrary,
-                    _ => GameLibrarySource::MacOsSteam,
-                };
-                (id, title, ver, src)
-            } else {
-                (
-                    "custom".to_string(),
-                    default_name,
-                    "local".to_string(),
-                    GameLibrarySource::MacOsSteam,
-                )
-            };
-        let mut entry = inspect_game_directory(
-            &init_app_id,
-            &init_name,
-            init_source,
+            .unwrap_or("ConvertedGame");
+        inspect_game_directory(
+            "custom",
+            name,
+            GameLibrarySource::MacOsSteam,
             &dir,
             0,
-            &init_build_id,
+            "1",
             "Windows",
             &db,
-        )?;
-        if p.is_file() {
-            entry.primary_exe = Some(p);
-        } else if let Some(ref acq) = acquire_manifest {
-            if let Some(ref rel_exe) = acq.executable {
-                let cand = dir.join(rel_exe);
-                if cand.is_file() {
-                    entry.primary_exe = Some(cand);
-                }
-            }
-        }
-        entry
-    };
-
-    // Also pick up `port-acquire-manifest.json` when the install was matched via library scan.
-    if acquire_manifest.is_none() {
-        match load_acquire_manifest_in_dir(&resolved_entry.install_dir) {
-            Ok(Some(acq)) => {
-                if (resolved_entry.app_id.is_empty()
-                    || resolved_entry.app_id.eq_ignore_ascii_case("custom"))
-                    && !acq.app_id.is_empty()
-                {
-                    resolved_entry.app_id = acq.app_id.clone();
-                }
-                if (resolved_entry.build_id.is_empty()
-                    || resolved_entry.build_id == "local"
-                    || resolved_entry.build_id == "0")
-                    && acq.version.is_some()
-                {
-                    resolved_entry.build_id = acq.version.clone().unwrap_or_default();
-                }
-                if let Some(ref rel_exe) = acq.executable {
-                    let cand = resolved_entry.install_dir.join(rel_exe);
-                    if cand.is_file() {
-                        resolved_entry.primary_exe = Some(cand);
-                    }
-                }
-                acquire_manifest = Some(acq);
-            }
-            Ok(None) => {}
-            Err(e) => {
-                let msg = format!(
-                    "failed to parse {}/{ACQUIRE_MANIFEST_FILENAME}: {e:#}",
-                    resolved_entry.install_dir.display()
-                );
-                eprintln!("warning: {msg}");
-                warnings.push(msg);
-            }
-        }
-    }
-
-    if let Some(ref acq) = acquire_manifest {
-        if acq.had_unredacted_secrets {
-            let msg = format!(
-                "{ACQUIRE_MANIFEST_FILENAME} contained unredacted auth/secret launch flags (stripped from generated game.toml and bundled manifest copies)"
-            );
-            eprintln!("warning: {msg}");
-            warnings.push(msg);
-        }
-    }
-
-    // An explicit or rebaked kit manifest is kept verbatim. Make the launcher
-    // and post-install use the same Steam identity, including for a local PE.
-    if matches!(tools, BuildTools::Kit(_)) {
-        if let Some(id) = source_manifest
-            .as_deref()
-            .and_then(|s| GameManifest::parse(s).steam_app_id)
-            .filter(|id| is_numeric_steam_app_id(id))
-        {
-            anyhow::ensure!(
-                acquire_manifest
-                    .as_ref()
-                    .is_none_or(|a| a.steam_app_id() == Some(id.as_str())),
-                "game.toml Steam AppID conflicts with {ACQUIRE_MANIFEST_FILENAME}"
-            );
-            resolved_entry.app_id = id;
-        }
-    }
-
-    let store_label = acquire_manifest
-        .as_ref()
-        .map(|a| a.store.trim())
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .or_else(|| {
-            is_numeric_steam_app_id(&resolved_entry.app_id).then(|| "steam".to_string())
-        });
-    let resolved_steam_app_id: Option<&str> = if let Some(ref acq) = acquire_manifest {
-        acq.steam_app_id()
+        )?
     } else {
-        is_numeric_steam_app_id(&resolved_entry.app_id).then_some(resolved_entry.app_id.trim())
+        report.installed_games.iter().find(|g| {
+            g.app_id.eq_ignore_ascii_case(q)
+                || g.name.to_ascii_lowercase().contains(&q_lower)
+                || (q_lower == "steam" && g.app_id == "steam-client-win64")
+        }).cloned().with_context(|| format!(
+            "target {q:?} not found in installed Steam/CrossOver/Heroic libraries and path does not exist. Run steam-scan or steam-download first."
+        ))?
     };
-
-    let primary_exe = resolved_entry.primary_exe.clone().ok_or_else(|| {
-        anyhow::anyhow!(
-            "no Windows .exe found in {} (game may be a macOS-only install; use `steam-download {}` to fetch the Windows x64 depot)",
-            resolved_entry.install_dir.display(),
-            resolved_entry.app_id
-        )
-    })?;
+    let exe = explicit_pe
+        .as_deref()
+        .map(|file| {
+            file.strip_prefix(&resolved_entry.install_dir)?
+                .to_str()
+                .context("expected UTF-8 PE path")
+        })
+        .transpose()?;
+    let plan = BuildPlan::resolve(
+        &resolved_entry.install_dir,
+        BuildInput {
+            workspace: matches!(tools, BuildTools::Workspace(_)).then_some(workspace_root),
+            library: Some(&resolved_entry),
+            exe,
+            manifest: source_manifest.as_deref(),
+            ..Default::default()
+        },
+    )?;
+    if plan
+        .acquisition
+        .as_ref()
+        .is_some_and(|a| a.had_unredacted_secrets)
+    {
+        let msg = format!("{ACQUIRE_MANIFEST_FILENAME} contained credentials stripped from bundled launch settings");
+        eprintln!("warning: {msg}");
+        warnings.push(msg);
+    }
+    resolved_entry.app_id = plan
+        .manifest
+        .app_id
+        .clone()
+        .unwrap_or_else(|| "custom".into());
+    resolved_entry.name = plan
+        .manifest
+        .name
+        .clone()
+        .unwrap_or_else(|| plan.clean_title.clone());
+    let store_label = plan.manifest.store.clone();
+    let resolved_steam_app_id = plan.manifest.steam_app_id.as_deref();
+    let primary_exe = resolved_entry.install_dir.join(&plan.exe_rel);
     if let BuildTools::Kit(kit) = tools {
         let game = resolved_entry.install_dir.canonicalize()?;
         anyhow::ensure!(
@@ -1421,24 +1162,8 @@ fn convert_game(
         }
     }
 
-    let mut clean_title: String = resolved_entry
-        .name
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == ' ' || *c == '-' || *c == '_')
-        .collect::<String>()
-        .trim()
-        .to_string();
-    if clean_title.is_empty() {
-        clean_title = "ConvertedGame".to_string();
-    }
-    let mut exec_ident: String = clean_title
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .collect();
-    if exec_ident.is_empty() {
-        exec_ident = "ConvertedGame".to_string();
-    }
-
+    let clean_title = &plan.clean_title;
+    let exec_ident = &plan.exec_ident;
     let shader_limit = opts.shader_limit.unwrap_or(usize::MAX);
 
     match opts.format {
@@ -1541,6 +1266,15 @@ fn convert_game(
                     .join("target/converted")
                     .join(format!("{clean_title}.app"))
             });
+            if out_app.exists() {
+                anyhow::ensure!(
+                    !resolved_entry
+                        .install_dir
+                        .canonicalize()?
+                        .starts_with(out_app.canonicalize()?),
+                    "choose a destination that does not contain the source game"
+                );
+            }
             dxil_metal::precompiled::ensure_unsealed_destination(&out_app)?;
             let stage = if sealed {
                 // The staging directory is a sibling of the output. Keep it
@@ -1583,12 +1317,11 @@ fn convert_game(
                 tools,
                 &resolved_entry,
                 &primary_exe,
-                &clean_title,
-                &exec_ident,
+                &plan,
                 &destination,
                 precompiled.as_ref(),
                 opts.vulkan.as_ref(),
-                source_manifest,
+                source_manifest.is_some(),
                 opts.precompile_shaders,
                 shader_limit,
                 opts.emit_static_aot,
@@ -1597,8 +1330,6 @@ fn convert_game(
                 pso_manifest_from.as_deref(),
                 opts.prewarm_host_pso_cache,
                 opts.codesign_identity.as_deref(),
-                acquire_manifest.as_ref(),
-                store_label,
                 warnings,
                 &db,
             )?;
@@ -1644,12 +1375,11 @@ fn package_macos_game_bundle(
     tools: &BuildTools<'_>,
     entry: &InstalledGameEntry,
     primary_exe: &Path,
-    clean_title: &str,
-    exec_ident: &str,
+    plan: &BuildPlan,
     out_app: &Path,
     precompiled: Option<&PrecompiledOptions>,
     vulkan: Option<&super::VulkanOptions>,
-    source_manifest: Option<String>,
+    rebaking: bool,
     precompile_shaders: bool,
     shader_limit: usize,
     emit_static_aot: bool,
@@ -1658,8 +1388,6 @@ fn package_macos_game_bundle(
     pso_manifest_from: Option<&Path>,
     prewarm_host_pso_cache: bool,
     codesign_identity: Option<&str>,
-    acquire_manifest: Option<&AcquireManifest>,
-    store_label: Option<String>,
     mut warnings: Vec<String>,
     db: &Win32Database,
 ) -> Result<SteamConvertResult> {
@@ -1704,11 +1432,11 @@ fn package_macos_game_bundle(
     fs::create_dir_all(&aot_dir)?;
     fs::create_dir_all(&symbols_dir)?;
 
-    let exe_rel = primary_exe
-        .strip_prefix(&entry.install_dir)
-        .unwrap_or_else(|_| Path::new(primary_exe.file_name().unwrap_or_default()))
-        .to_string_lossy()
-        .replace('\\', "/");
+    let exe_rel = &plan.exe_rel;
+    let clean_title = plan.clean_title.as_str();
+    let exec_ident = plan.exec_ident.as_str();
+    let store_label = plan.manifest.store.clone();
+    let resolved_steam_app_id = plan.manifest.steam_app_id.as_deref();
 
     // 1. Extract AppIcon.icns from the PE .rsrc section if available
     let icon_icns = resources_dir.join("AppIcon.icns");
@@ -1727,7 +1455,13 @@ fn package_macos_game_bundle(
     } else {
         RUNNER_MIN_MACOS
     };
-    let info_plist = info_plist_for_target(clean_title, exec_ident, &entry.build_id, min_os);
+    let info_plist = info_plist_for_target(
+        clean_title,
+        exec_ident,
+        &plan.bundle_id,
+        &plan.build_id,
+        min_os,
+    );
     fs::write(contents_dir.join("Info.plist"), &info_plist)?;
 
     // 3. Copy or build lightweight universal `port-runner` (zero game-specific shards) and `dxil-metald`
@@ -1747,72 +1481,21 @@ fn package_macos_game_bundle(
     }
 
     // Detect V8 / Cohtml / CEF using the exact same rules as `audit-game`.
-    let v8_jitless = detect_v8_or_cohtml_in_game_dir(&entry.install_dir);
-
-    // Resolve whether this bundle actually belongs to Steam (never treat non-Steam numeric IDs
-    // such as GOG product IDs as Steam AppIDs for `steam_appid.txt` or launcher env vars).
-    let resolved_steam_app_id: Option<&str> = if let Some(acq) = acquire_manifest {
-        acq.steam_app_id()
-    } else {
-        is_numeric_steam_app_id(&entry.app_id).then_some(entry.app_id.trim())
-    };
-
-    // Sanitize and mirror `port-acquire-manifest.json` into `Contents/Resources/` when present
-    // and valid so no unredacted auth/secret launch flags are ever packaged into the `.app`.
-    let src_acquire_manifest = entry.install_dir.join(ACQUIRE_MANIFEST_FILENAME);
-    let dst_acquire_manifest = resources_dir.join(ACQUIRE_MANIFEST_FILENAME);
-    let mut sanitized_acquire_manifest_json: Option<String> = None;
-    if acquire_manifest.is_some() && src_acquire_manifest.is_file() {
-        let raw = fs::read_to_string(&src_acquire_manifest)
-            .with_context(|| format!("reading {}", src_acquire_manifest.display()))?;
-        let (_, sanitized) = sanitize_acquire_manifest_json(&raw)
-            .with_context(|| format!("sanitizing {}", src_acquire_manifest.display()))?;
-        fs::write(&dst_acquire_manifest, &sanitized).with_context(|| {
-            format!("writing sanitized {}", dst_acquire_manifest.display())
-        })?;
-        sanitized_acquire_manifest_json = Some(sanitized);
-    } else if dst_acquire_manifest.exists() {
-        let _ = fs::remove_file(&dst_acquire_manifest);
+    let mut manifest = plan.manifest.clone();
+    let v8_jitless = manifest
+        .v8_jitless
+        .unwrap_or_else(|| detect_v8_or_cohtml_in_game_dir(&entry.install_dir));
+    if !rebaking {
+        manifest.v8_jitless = Some(v8_jitless);
+        manifest.aot_dir.get_or_insert_with(|| "AotCache".into());
     }
-
-    // Write declarative per-game manifest (`Contents/Resources/game.toml`), adopting any curated
-    // repo manifest under `games/<id>/game.toml` (e.g. `builtin_overrides`) when available,
-    // while honoring `port-acquire-manifest.json` metadata and `audit-game`'s `v8_jitless` check.
     let manifest_path = resources_dir.join("game.toml");
-    let display_name = acquire_manifest
-        .and_then(|a| a.title.as_deref())
-        .unwrap_or(clean_title);
-    // When rebaking an app, replay the exact settings that produced its capture.
-    // In particular, repository defaults can change the utility rounding mode.
-    let rebaking = source_manifest.is_some();
-    let manifest_toml = source_manifest
-        .or_else(|| {
-            let BuildTools::Workspace(workspace_root) = tools else {
-                return None;
-            };
-            find_repo_game_manifest(
-                workspace_root,
-                resolved_steam_app_id.unwrap_or("custom"),
-                &exe_rel,
-            )
-            .map(|curated| {
-                merge_acquire_and_v8_into_curated_manifest(&curated, v8_jitless, acquire_manifest)
-            })
-    })
-    .unwrap_or_else(|| {
-        generate_bundle_game_manifest_toml(&BundleManifestInput {
-            display_name,
-            exec_ident,
-            exe_rel: &exe_rel,
-            app_id: &entry.app_id,
-            v8_jitless,
-            acquire_manifest,
-        })
-    });
-    let manifest_app_id = GameManifest::parse(&manifest_toml)
-        .id
-        .filter(|s| !s.trim().is_empty());
-    fs::write(&manifest_path, manifest_toml)?;
+    let manifest_app_id = manifest.id.clone().filter(|s| !s.trim().is_empty());
+    if let Some(text) = &plan.replay_toml {
+        fs::write(&manifest_path, text)?;
+    } else {
+        fs::write(&manifest_path, manifest.to_toml())?;
+    }
 
     // Copy runtime frameworks (`libmetalirconverter.dylib`, optional `libdxilconv.dylib`,
     // optional `libMoltenVK.dylib`) into `Contents/Frameworks/` so cold launch from Finder
@@ -1866,11 +1549,7 @@ fn package_macos_game_bundle(
     // 4. Copy/clone all game files (EXEs, DLLs, assets) into `Contents/Resources/Game`
     let t_copy = Instant::now();
     let bundle_game_dir = resources_dir.join("Game");
-    let same_dir = fs::canonicalize(&entry.install_dir)
-        .ok()
-        .zip(fs::canonicalize(&bundle_game_dir).ok())
-        .is_some_and(|(a, b)| a == b);
-    if !same_dir {
+    {
         let skip_self = fs::canonicalize(out_app).ok();
         let copy_report =
             copy_game_payload(&entry.install_dir, &bundle_game_dir, skip_self.as_deref())?;
@@ -1883,29 +1562,8 @@ fn package_macos_game_bundle(
                 copy_report.symlinks_skipped_cycle,
             );
         }
-        // Replace the cloned `Contents/Resources/Game/port-acquire-manifest.json` with the
-        // sanitized copy (removing first so copy-on-write/read-only metadata never blocks or
-        // mutates the source install directory).
-        if let Some(ref sanitized) = sanitized_acquire_manifest_json {
-            let game_manifest_copy = bundle_game_dir.join(ACQUIRE_MANIFEST_FILENAME);
-            if game_manifest_copy.exists() || game_manifest_copy.is_symlink() {
-                let _ = fs::remove_file(&game_manifest_copy);
-            }
-            fs::write(&game_manifest_copy, sanitized).with_context(|| {
-                format!("writing sanitized {}", game_manifest_copy.display())
-            })?;
-        }
     }
-    // 5. Post-install can write steam_appid.txt in the directory it scans.
-    // A precompiled source can itself be a signed, read-only app.
-    let post_steam_id = resolved_steam_app_id.unwrap_or("0");
-    let post_dir = if sealed {
-        &bundle_game_dir
-    } else {
-        &entry.install_dir
-    };
-    let post = apply_post_install(post_dir, post_steam_id, &resources_dir)?;
-    let _ = apply_post_install(post_dir, post_steam_id, &bundle_game_dir);
+    let post = plan.stage_metadata(&resources_dir)?;
     stage_timings.payload_copy_secs = t_copy.elapsed().as_secs_f64();
 
     // 6. Shader Pre-Compilation (parallel across cores, defaulting to all shaders unless capped
@@ -2039,7 +1697,7 @@ fn package_macos_game_bundle(
 
     // 6b. Use the same game files, routing and shader inventory at compile and launch.
     let t_aot = Instant::now();
-    let prewarm_target_pe = bundle_game_dir.join(&exe_rel);
+    let prewarm_target_pe = bundle_game_dir.join(exe_rel);
     let prewarm_pe = if prewarm_target_pe.is_file() {
         prewarm_target_pe.as_path()
     } else {
@@ -2298,7 +1956,7 @@ fn package_macos_game_bundle(
     }
     let nested_sign_secs = t_sign.elapsed().as_secs_f64();
     let package = staged_vulkan
-        .map(|stage| stage.install(&contents_dir, Path::new(&exe_rel)))
+        .map(|stage| stage.install(&contents_dir, Path::new(exe_rel)))
         .transpose()?;
 
     // 9. Build lightweight native ARM64 launcher executable (`Contents/MacOS/<exec_ident>`).
@@ -2309,7 +1967,7 @@ fn package_macos_game_bundle(
         store: store_label.as_deref(),
         app_id: &entry.app_id,
         steam_app_id: resolved_steam_app_id,
-        exe_rel: &exe_rel,
+        exe_rel,
         image_base,
         size_of_image,
         aot_fn_count: aot_functions_compiled,

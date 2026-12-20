@@ -250,27 +250,21 @@ schema-v1 JSON file named `port-acquire-manifest.json` in the downloaded game di
 }
 ```
 
-### How `.app` Packaging Consumes This Manifest (Future Hook Point)
+### How macOS and iOS packaging consume the manifest
 
-`crates/port-factory/src/bundle_common.rs` (`copy_game_payload`) already preserves
-`port-acquire-manifest.json` inside `Contents/Resources/Game/` when converting a downloaded folder.
-To wire first-class store-agnostic packaging metadata without adding game-specific Rust code:
+Both bundlers use the [shared build plan](../crates/port-factory/src/steam_library/build_plan.rs).
+An explicit PE or curated executable takes priority over a valid acquisition executable.
+Otherwise the scanner prefers a PE32+ shipping binary over launchers and installers.
 
-1. **`crates/port-factory/src/steam_library/vdf.rs` (`scan_post_install` / `apply_post_install`)**:
-   If `<game-dir>/port-acquire-manifest.json` exists (`schema_version == 1`), read its
-   `redistributables` array alongside `installscript.vdf` / `_CommonRedist`:
-   - Entries with `native_in_win32_rt: true` (`vcredist`, `directx`) are recorded as natively
-     satisfied by `crates/win32-rt` (no Windows installer run needed).
-   - Entries with `category == "eos_sdk"` record shipped EOS DLLs / overlay paths for middleware
-     diagnostics.
-2. **`crates/port-factory/src/steam_library/macos_bundle.rs` (`convert_steam_game` / `package_macos_game_bundle`)**:
-   - Read `title` and `executable` from `port-acquire-manifest.json` to select the primary Windows
-     PE deterministically when no curated `games/<id>/game.toml` exists.
-   - Copy `port-acquire-manifest.json` into `Contents/Resources/port-acquire-manifest.json`.
-   - Seed non-secret `launch_args` into generated `Contents/Resources/game.toml` `[runtime].args`.
-3. **`crates/port-factory/src/steam_library/verify.rs` (`verify_app_bundle`)**:
-   - Optionally validate that `Contents/Resources/port-acquire-manifest.json` (when present) has
-     `schema_version == 1` and zero unredacted auth flags.
+The bundlers write game-relative `[runtime].working_dir`, merged `[runtime].args` and
+`[launch_env]` to `game.toml`. Curated options win conflicts. Packaging strips credential
+arguments and environment entries and uses only `Default-Epic-User` for an Epic user ID.
+These fields describe the launch settings for the host. Staging alone does not apply them.
+
+Sanitized acquisition JSON and registry data are staged in both the resource root
+(`Contents/Resources/` on macOS, the app root on iOS) and `Game/`. Steam bundles also get
+`steam_appid.txt`. The source install is left untouched. On macOS, `bundle-verify` checks
+both JSON copies for unredacted launch credentials.
 
 ---
 

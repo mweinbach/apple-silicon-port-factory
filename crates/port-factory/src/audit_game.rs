@@ -1167,11 +1167,12 @@ fn is_helper_exe(name_lower: &str) -> bool {
         "ue4prereq",
         "ueprereq",
         "easyanticheat",
+        "launcher",
     ];
     SKIP.iter().any(|k| name_lower.contains(k))
 }
 
-/// Select the primary `.exe` from discovered PE32+ files in `game_dir`, preferring top-level
+/// Prefer a shipping binary over a root bootstrapper, then top-level
 /// non-helper executables (excluding crash reporters, installers, and redistributables), then
 /// nested non-helper executables, breaking ties by largest file size (then path order).
 pub fn select_primary_exe(
@@ -1208,6 +1209,7 @@ pub fn select_primary_exe(
         let is_top_level = p.parent() == Some(game_dir);
         let helper = is_helper_exe(&name);
         let tier = match (is_top_level, helper) {
+            (_, false) if name.ends_with("-shipping.exe") => 4,
             (true, false) => 3,
             (false, false) => 2,
             (true, true) => 1,
@@ -1228,7 +1230,7 @@ fn resolve_main_exe(
     select_primary_exe(game_dir, pe_files, explicit)
 }
 
-fn read_steam_appid(dir: &Path) -> Option<String> {
+pub(crate) fn read_steam_appid(dir: &Path) -> Option<String> {
     let cand = if dir.is_file() {
         dir.parent()?.join("steam_appid.txt")
     } else {
@@ -1766,14 +1768,17 @@ mod tests {
             "nested non-helper game exe must beat top-level crash reporters"
         );
 
-        // Once a top-level non-helper game exe exists, it wins over nested exes and helpers.
+        // A shipping build wins even over a bootstrapper named after the game.
         let top_game = dir.join("ZetaGame.exe");
         fs::write(&top_game, vec![0u8; 2048]).unwrap();
-        let files2 = vec![crash, crs_h, crs_v, nested_game, top_game.clone()];
+        let files2 = vec![crash, crs_h, crs_v, nested_game.clone(), top_game.clone()];
         assert_eq!(
             select_primary_exe(dir, &files2, None).as_deref(),
-            Some(top_game.as_path()),
-            "top-level non-helper game exe must beat alphabetically earlier helpers"
+            Some(nested_game.as_path()),
+        );
+        assert_eq!(
+            select_primary_exe(dir, &files2, Some(&top_game)),
+            Some(top_game.clone())
         );
     }
 }

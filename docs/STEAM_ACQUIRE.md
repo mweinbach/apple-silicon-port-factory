@@ -206,8 +206,7 @@ Every `download` (including `--no-register`) and `launch-args --export-manifest`
 game-agnostic schema-v1 JSON file at `<dest>/port-acquire-manifest.json`. There is **zero
 game-specific logic** in the manifest or hook.
 
-Key fields recorded for downstream `.app` packaging
-(`crates/port-factory/src/steam_library/macos_bundle.rs` and `vdf.rs`):
+Key fields recorded for macOS and iOS packaging include
 
 - `store`, `app_id`, `title`, `platform`, `version` (manifest GID fingerprint), `branch`
 - `executable`, `working_dir`, `launch_args`, `launch_env` (sanitized; auth tokens redacted)
@@ -229,10 +228,7 @@ Key fields recorded for downstream `.app` packaging
   }
   ```
 
-Future `.app` packaging work in `crates/port-factory/src/steam_library/macos_bundle.rs` can
-read `<game_dir>/port-acquire-manifest.json` (when present) to:
-1. Select `executable` and seed `steam_app_id` + sanitized `launch_args` into
-   `Contents/Resources/game.toml` without heuristic PE guessing.
-2. Copy `port-acquire-manifest.json` into `Contents/Resources/port-acquire-manifest.json`.
-3. Skip staging redundant `native_in_win32_rt: true` redistributables while preserving DLC
-   records and Steamworks/Proton-adjacent redist metadata for `bundle-verify`.
+Both bundlers consume this file through the [shared build plan](ACQUISITION.md#how-macos-and-ios-packaging-consume-the-manifest).
+They stage sanitized launch metadata, `steam_appid.txt` for a numeric Steam ID, and
+`steam_registry.tsv` in the bundle. DLC and redistributable records remain in the JSON.
+The post-install audit lists .NET and PhysX as requiring review.

@@ -12,6 +12,7 @@
 //! - `html`: interactive HTML library browser & CLI report formatting
 
 mod acquire_manifest;
+pub(crate) mod build_plan;
 mod discovery;
 mod download;
 mod html;

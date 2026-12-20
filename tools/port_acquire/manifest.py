@@ -59,6 +59,7 @@ _SECRET_ARG_FLAGS_WITH_VALUE = {
     "-auth_type",
     "-auth_exchangecode",
     "-epicuserid",
+    "-epicusername",
     "-betapassword",
     "-branchpassword",
     "-password",
@@ -72,7 +73,8 @@ _SECRET_ARG_FLAGS_WITH_VALUE = {
 }
 
 _SECRET_ENV_PATTERNS = re.compile(
-    r"(TOKEN|PASSWORD|SECRET|COOKIE|AUTH|CREDENTIAL|EXCHANGE_CODE|SESSION|SID|API_KEY)",
+    r"(TOKEN|PASSWORD|SECRET|COOKIE|AUTH|CREDENTIAL|EXCHANGE[_-]?CODE|SESSION|SID|API[_-]?KEY|"
+    r"EPIC[_-]?(?:USER[_-]?(?:ID|NAME)|ACCOUNT[_-]?ID)|\bBEARER\b)",
     re.IGNORECASE,
 )
 
@@ -91,6 +93,10 @@ def redact_launch_args(args: list[str]) -> tuple[list[str], bool]:
             redacted = True
             continue
         low = arg.lower()
+        if low == "-epicuserid" or low.startswith("-epicuserid="):
+            sanitized.append("-epicuserid=Default-Epic-User")
+            if low == "-epicuserid=default-epic-user":
+                continue
         if any(low.startswith(prefix) for prefix in _SECRET_ARG_PREFIXES):
             redacted = True
             continue
@@ -103,11 +109,11 @@ def redact_launch_args(args: list[str]) -> tuple[list[str], bool]:
 
 
 def redact_env(env: dict[str, str]) -> tuple[dict[str, str], bool]:
-    """Remove environment entries whose keys look like credentials or tokens."""
+    """Remove launch environment entries containing credential names or token markers."""
     sanitized: dict[str, str] = {}
     redacted = False
     for key, val in env.items():
-        if _SECRET_ENV_PATTERNS.search(key):
+        if _SECRET_ENV_PATTERNS.search(key) or _SECRET_ENV_PATTERNS.search(val):
             redacted = True
             continue
         sanitized[key] = val

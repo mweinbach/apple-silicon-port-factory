@@ -1,13 +1,14 @@
 //! Store-agnostic `port-acquire-manifest.json` (schema v1) reader, secret redactor,
 //! and `game.toml` argument formatter.
 //!
-//! Consumed by `steam-convert` / `macos_bundle` (and validated by `bundle-verify` when
+//! Consumed by the macOS and iOS bundlers (and validated by `bundle-verify` when
 //! bundled in `Contents/Resources/port-acquire-manifest.json`) so installs acquired from
 //! any storefront (`epic`, `steam`, `gog`, etc.) preserve their store, app ID, deterministic
 //! primary executable, build version, non-secret launch arguments, and redistributable metadata.
 
 use crate::json_output::{parse_json, JsonValue};
 use anyhow::{anyhow, bail, Context, Result};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
@@ -18,46 +19,44 @@ pub const ACQUIRE_MANIFEST_FILENAME: &str = "port-acquire-manifest.json";
 /// Supported schema version for `port-acquire-manifest.json`.
 pub const ACQUIRE_MANIFEST_SCHEMA_VERSION: u64 = 1;
 
-/// Exact/prefix CLI flags that can carry store authentication secrets or tokens.
-/// Matches `tools/port_acquire/manifest.py::_SECRET_ARG_PREFIXES`.
-const SECRET_ARG_PREFIXES: &[&str] = &[
-    "-auth_password=",
-    "-auth_login=",
-    "-auth_type=",
-    "-auth_exchangecode=",
-    "-epicuserid=",
-    "-epicusername=",
-    "-betapassword=",
-    "-branchpassword=",
-    "-password=",
-    "--token=",
-    "--password=",
-    "--secret=",
-    "--sid=",
-    "--auth-code=",
-    "--api-key=",
-    "--branch-password=",
-];
+const OFFLINE_USER: &str = "-epicuserid=Default-Epic-User";
 
-/// Two-token secret flags (`<flag> <value>`) whose flag and following argument must be stripped.
-/// Matches `tools/port_acquire/manifest.py::_SECRET_ARG_FLAGS_WITH_VALUE`.
-const SECRET_ARG_FLAGS_WITH_VALUE: &[&str] = &[
-    "-auth_password",
-    "-auth_login",
-    "-auth_type",
-    "-auth_exchangecode",
-    "-epicuserid",
-    "-betapassword",
-    "-branchpassword",
-    "-password",
-    "--token",
-    "--password",
-    "--secret",
-    "--sid",
-    "--auth-code",
-    "--api-key",
-    "--branch-password",
-];
+// Match both -flag=value and -flag value with the same credential vocabulary.
+fn secret_name(name: &str) -> bool {
+    let compact = name.to_ascii_lowercase().replace(['-', '_'], "");
+    [
+        "auth",
+        "token",
+        "password",
+        "secret",
+        "cookie",
+        "credential",
+        "exchangecode",
+        "session",
+        "apikey",
+        "epicuserid",
+        "epicusername",
+        "epicaccountid",
+        "epicdisplayname",
+    ]
+    .iter()
+    .any(|word| compact.contains(word))
+        || compact.ends_with("sid")
+        || name.to_ascii_lowercase().starts_with("sid_")
+}
+
+pub(super) fn safe_env_entry(key: &str, value: &str) -> bool {
+    !key.is_empty()
+        && key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+        && !secret_name(key)
+        && !value.contains(char::is_control)
+        && !value.split_whitespace().any(|part| {
+            let lower = part.to_ascii_lowercase();
+            lower == "bearer"
+                || lower.starts_with("eyj") && part.matches('.').count() == 2
+                || secret_name(part)
+        })
+}
 
 /// One redistributable entry recorded in `port-acquire-manifest.json`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -79,9 +78,11 @@ pub struct AcquireManifest {
     pub title: Option<String>,
     pub version: Option<String>,
     pub executable: Option<String>,
+    pub working_dir: Option<String>,
+    pub launch_env: BTreeMap<String, String>,
     /// Launch arguments after defense-in-depth secret redaction.
     pub launch_args: Vec<String>,
-    /// `true` if `launch_args` in the file contained any unredacted secret flags that were stripped.
+    /// `true` if either launch field contained unredacted credentials.
     pub had_unredacted_secrets: bool,
     pub requires_eos: bool,
     pub requires_steamworks: bool,
@@ -140,7 +141,7 @@ pub fn is_valid_store_name(raw: &str) -> bool {
 
 /// Returns `true` when `rel` is a safe relative executable path inside the game install directory
 /// (no absolute paths, drive prefixes, control characters, or `..` components).
-fn is_safe_relative_exe_path(rel: &str) -> bool {
+pub(super) fn is_safe_relative_path(rel: &str) -> bool {
     let t = rel.trim();
     if t.is_empty() || t.starts_with('/') || t.starts_with('\\') {
         return false;
@@ -161,24 +162,30 @@ fn is_safe_relative_exe_path(rel: &str) -> bool {
 pub fn redact_launch_args(args: &[String]) -> (Vec<String>, Vec<String>) {
     let mut sanitized = Vec::with_capacity(args.len());
     let mut redacted = Vec::new();
-    let mut skip_next = false;
-
-    for arg in args {
-        if skip_next {
-            skip_next = false;
-            continue;
-        }
-        let low = arg.trim().to_ascii_lowercase();
-        if let Some(prefix) = SECRET_ARG_PREFIXES
-            .iter()
-            .find(|p| low.starts_with(**p))
-        {
-            redacted.push((*prefix).trim_end_matches('=').to_string());
-            continue;
-        }
-        if let Some(flag) = SECRET_ARG_FLAGS_WITH_VALUE.iter().find(|f| low == **f) {
-            skip_next = true;
-            redacted.push((*flag).to_string());
+    let mut args = args.iter().peekable();
+    while let Some(arg) = args.next() {
+        let normalized = arg.trim().trim_matches(['"', '\'']);
+        let flag = normalized
+            .split(['=', ' ', '\t'])
+            .next()
+            .unwrap_or_default();
+        if flag.starts_with('-') && secret_name(flag) {
+            let separate = normalized == flag;
+            let value = if separate
+                && args.peek().is_some_and(|v| {
+                    !(v.starts_with('-') && secret_name(v.split('=').next().unwrap_or_default()))
+                }) {
+                args.next().map(String::as_str)
+            } else {
+                normalized.split_once('=').map(|(_, v)| v)
+            };
+            if flag.eq_ignore_ascii_case("-epicuserid") {
+                sanitized.push(OFFLINE_USER.to_string());
+                if value == Some("Default-Epic-User") {
+                    continue;
+                }
+            }
+            redacted.push(flag.to_ascii_lowercase());
             continue;
         }
         sanitized.push(arg.clone());
@@ -243,9 +250,9 @@ fn non_empty_str(val: Option<&JsonValue>) -> Option<String> {
 }
 
 fn parse_acquire_manifest_value(root: &JsonValue) -> Result<AcquireManifest> {
-    if !matches!(root, JsonValue::Object(_)) {
-        bail!("port-acquire manifest root must be a JSON object");
-    }
+    let entries = root
+        .as_object()
+        .context("port-acquire manifest root must be a JSON object")?;
 
     let schema_version = root
         .get("schema_version")
@@ -277,24 +284,59 @@ fn parse_acquire_manifest_value(root: &JsonValue) -> Result<AcquireManifest> {
     let version = non_empty_str(root.get("version"));
     let executable = non_empty_str(root.get("executable")).map(|s| s.replace('\\', "/"));
     if let Some(ref exe) = executable {
-        if !is_safe_relative_exe_path(exe) {
+        if !is_safe_relative_path(exe) {
             bail!("unsafe relative `executable` path in port-acquire manifest: {exe:?}");
         }
     }
 
-    let raw_args: Vec<String> = root
-        .get("launch_args")
-        .and_then(|v| match v {
-            JsonValue::Array(items) => Some(
-                items
-                    .iter()
-                    .filter_map(|item| item.as_str().map(str::to_string))
-                    .collect(),
-            ),
-            _ => None,
+    // Legendary can export an absolute cwd. Rebase only against the declared install.
+    let working_dir = non_empty_str(root.get("working_dir"))
+        .map(|v| v.replace('\\', "/"))
+        .map(|dir| -> Result<String> {
+            let install = non_empty_str(root.get("install_dir")).map(|v| v.replace('\\', "/"));
+            let rel = install
+                .as_deref()
+                .and_then(|base| Path::new(&dir).strip_prefix(base).ok())
+                .and_then(Path::to_str)
+                .unwrap_or(&dir);
+            let rel = if rel.is_empty() { "." } else { rel };
+            if !is_safe_relative_path(rel) {
+                bail!("unsafe working_dir in port-acquire manifest");
+            }
+            Ok(rel.to_string())
         })
-        .unwrap_or_default();
+        .transpose()?;
+
+    for key in ["launch_args", "launch_env"] {
+        if entries.iter().filter(|(k, _)| k == key).count() > 1 {
+            bail!("duplicate {key} in port-acquire manifest");
+        }
+    }
+    let mut raw_args = Vec::new();
+    if let Some(value) = root.get("launch_args") {
+        for arg in value.as_array().context("launch_args must be an array")? {
+            raw_args.push(
+                arg.as_str()
+                    .context("launch_args must contain strings")?
+                    .to_owned(),
+            );
+        }
+    }
     let (launch_args, redacted_flags) = redact_launch_args(&raw_args);
+    let mut had_unredacted_secrets = !redacted_flags.is_empty();
+    let mut launch_env = BTreeMap::new();
+    if let Some(value) = root.get("launch_env") {
+        for (key, value) in value.as_object().context("launch_env must be an object")? {
+            let value = value
+                .as_str()
+                .context("launch_env values must be strings")?;
+            if safe_env_entry(key, value) {
+                launch_env.insert(key.clone(), value.to_owned());
+            } else {
+                had_unredacted_secrets = true;
+            }
+        }
+    }
 
     let compat = root.get("compatibility_signals");
     let requires_eos = compat
@@ -339,7 +381,9 @@ fn parse_acquire_manifest_value(root: &JsonValue) -> Result<AcquireManifest> {
         version,
         executable,
         launch_args,
-        had_unredacted_secrets: !redacted_flags.is_empty(),
+        working_dir,
+        launch_env,
+        had_unredacted_secrets,
         requires_eos,
         requires_steamworks,
         redistributables,
@@ -352,26 +396,35 @@ pub fn parse_acquire_manifest(raw: &str) -> Result<AcquireManifest> {
     parse_acquire_manifest_value(&root)
 }
 
-/// Parse a schema-v1 `port-acquire-manifest.json` string and return both the parsed
-/// [`AcquireManifest`] and a sanitized JSON representation with any secret/auth
-/// `launch_args` stripped while preserving all other fields.
+/// Preserve store metadata while replacing launch data with portable, sanitized values.
 pub fn sanitize_acquire_manifest_json(raw: &str) -> Result<(AcquireManifest, String)> {
     let mut root = parse_json(raw).map_err(|e| anyhow!("invalid JSON: {e}"))?;
     let manifest = parse_acquire_manifest_value(&root)?;
-    if !manifest.had_unredacted_secrets {
-        return Ok((manifest, raw.to_string()));
-    }
-    if let JsonValue::Object(ref mut entries) = root {
-        let sanitized_array = JsonValue::Array(
-            manifest
-                .launch_args
-                .iter()
-                .cloned()
-                .map(JsonValue::Str)
-                .collect(),
-        );
-        if let Some((_, val)) = entries.iter_mut().find(|(k, _)| k == "launch_args") {
-            *val = sanitized_array;
+    if let JsonValue::Object(entries) = &mut root {
+        for (key, value) in entries {
+            *value = match key.as_str() {
+                "launch_args" => JsonValue::Array(
+                    manifest
+                        .launch_args
+                        .iter()
+                        .cloned()
+                        .map(JsonValue::Str)
+                        .collect(),
+                ),
+                "launch_env" => JsonValue::Object(
+                    manifest
+                        .launch_env
+                        .iter()
+                        .map(|(k, v)| (k.clone(), JsonValue::Str(v.clone())))
+                        .collect(),
+                ),
+                "redacted_auth_args" if manifest.had_unredacted_secrets => JsonValue::Bool(true),
+                "install_dir" => JsonValue::Str(".".into()),
+                "working_dir" => {
+                    JsonValue::Str(manifest.working_dir.clone().unwrap_or_else(|| ".".into()))
+                }
+                _ => continue,
+            };
         }
     }
     let mut rendered = root.to_json_pretty();
@@ -381,10 +434,8 @@ pub fn sanitize_acquire_manifest_json(raw: &str) -> Result<(AcquireManifest, Str
 
 /// Read and parse a `port-acquire-manifest.json` file from `path`.
 pub fn load_acquire_manifest(path: &Path) -> Result<AcquireManifest> {
-    let raw = fs::read_to_string(path)
-        .with_context(|| format!("reading {}", path.display()))?;
-    parse_acquire_manifest(&raw)
-        .with_context(|| format!("parsing {}", path.display()))
+    let raw = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    parse_acquire_manifest(&raw).with_context(|| format!("parsing {}", path.display()))
 }
 
 /// Load `<game_dir>/port-acquire-manifest.json` if present.

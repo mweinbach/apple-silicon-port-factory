@@ -1,10 +1,15 @@
 //! Portable macOS `.app` bundle verifier (`bundle-verify`).
 
 use super::acquire_manifest::{load_acquire_manifest, ACQUIRE_MANIFEST_FILENAME};
-use super::macos_bundle::{is_macho_file, parse_vtool_macos_versions, version_major};
+use super::macos_bundle::is_macho_file;
+#[cfg(target_os = "macos")]
+use super::macos_bundle::{parse_vtool_macos_versions, version_major};
+#[cfg(target_os = "macos")]
+use crate::bundle_common::{otool_install_names, otool_linked_libs};
+#[cfg(target_os = "macos")]
 use crate::bundle_codesign::verify_bundle_codesign_fast;
 use crate::bundle_common::{
-    extract_plist_string, is_appledouble_sidecar, otool_install_names, otool_linked_libs,
+    extract_plist_string, is_appledouble_sidecar,
     scan_shader_cache, volume_supports_native_xattrs,
 };
 use anyhow::Result;
@@ -368,7 +373,19 @@ pub fn verify_app_bundle_with_options(
             .steam_app_id
             .as_deref()
             .is_some_and(|s| s.trim().eq_ignore_ascii_case("custom"));
-        if has_custom_steam_id {
+        if parsed
+            .launch_env
+            .iter()
+            .any(|(k, v)| !super::acquire_manifest::safe_env_entry(k, v))
+            || !super::redact_launch_args(&parsed.split_args()).1.is_empty()
+        {
+            push(
+                &mut checks,
+                "game_manifest",
+                BundleCheckStatus::Fail,
+                "unsafe args or launch_env in Contents/Resources/game.toml".to_string(),
+            );
+        } else if has_custom_steam_id {
             push(
                 &mut checks,
                 "game_manifest",
@@ -419,7 +436,7 @@ pub fn verify_app_bundle_with_options(
             match load_acquire_manifest(path) {
                 Ok(acq) if acq.had_unredacted_secrets => {
                     manifest_errors.push(format!(
-                        "{rel} contains unredacted auth/secret launch flags"
+                        "{rel} contains unredacted credentials in launch_args or launch_env"
                     ));
                 }
                 Ok(acq) => {
@@ -1196,6 +1213,7 @@ pub(crate) fn audit_info_plist_privacy_keys(plist_xml: &str) -> Vec<String> {
     issues
 }
 
+#[cfg(any(target_os = "macos", test))]
 /// Parsed signature metadata from `codesign -dvv <target>` stderr.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct CodesignMetadata {
@@ -1206,6 +1224,7 @@ pub(crate) struct CodesignMetadata {
     pub has_timestamp: bool,
 }
 
+#[cfg(any(target_os = "macos", test))]
 /// Parse signature mode, authority, Hardened Runtime flag, and timestamp from `codesign -dvv` stderr.
 pub(crate) fn parse_codesign_metadata(stderr: &str) -> CodesignMetadata {
     let mut meta = CodesignMetadata::default();
@@ -1255,6 +1274,7 @@ pub(crate) fn parse_codesign_metadata(stderr: &str) -> CodesignMetadata {
     meta
 }
 
+#[cfg(any(target_os = "macos", test))]
 /// Extract granted entitlement keys from XML emitted by `codesign -d --entitlements :-`.
 /// Keys explicitly set to `<false/>` are ignored.
 pub(crate) fn parse_entitlement_keys(xml: &str) -> Vec<String> {
@@ -1276,6 +1296,7 @@ pub(crate) fn parse_entitlement_keys(xml: &str) -> Vec<String> {
     granted
 }
 
+#[cfg(any(target_os = "macos", test))]
 const FORBIDDEN_ENTITLEMENTS_EXACT: &[&str] = &[
     "com.apple.security.cs.disable-library-validation",
     "com.apple.security.cs.allow-dyld-environment-variables",
@@ -1290,6 +1311,7 @@ const FORBIDDEN_ENTITLEMENTS_EXACT: &[&str] = &[
     "com.apple.security.private.app-sandbox.unquarantine",
 ];
 
+#[cfg(any(target_os = "macos", test))]
 const FORBIDDEN_ENTITLEMENT_PREFIXES: &[&str] = &[
     "com.apple.security.personal-information.",
     "com.apple.security.temporary-exception.",
@@ -1297,8 +1319,10 @@ const FORBIDDEN_ENTITLEMENT_PREFIXES: &[&str] = &[
     "com.apple.security.private.tcc.",
 ];
 
+#[cfg(any(target_os = "macos", test))]
 const ALLOW_JIT_ENTITLEMENT: &str = "com.apple.security.cs.allow-jit";
 
+#[cfg(any(target_os = "macos", test))]
 fn is_forbidden_entitlement(key: &str) -> bool {
     FORBIDDEN_ENTITLEMENTS_EXACT.contains(&key)
         || FORBIDDEN_ENTITLEMENT_PREFIXES
@@ -1306,6 +1330,7 @@ fn is_forbidden_entitlement(key: &str) -> bool {
             .any(|pfx| key.starts_with(pfx))
 }
 
+#[cfg(any(target_os = "macos", test))]
 /// Validate a single signed target's entitlements and Hardened Runtime consistency.
 pub(crate) fn validate_target_entitlements(
     label: &str,

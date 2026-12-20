@@ -805,7 +805,14 @@ pub(super) fn inspect_game_directory(
         .cloned()
         .collect();
 
-    let primary_exe = choose_primary_exe(&runtime_pe_files, name);
+    let curated = fs::read_to_string(install_dir.join("game.toml"))
+        .map(|s| port_manifest::GameManifest::parse(&s))
+        .unwrap_or_default();
+    let acq = super::load_acquire_manifest_in_dir(install_dir)
+        .ok()
+        .flatten();
+    let primary_exe = super::build_plan::preferred_exe(install_dir, &curated, acq.as_ref())
+        .or_else(|| crate::audit_game::select_primary_exe(install_dir, &runtime_pe_files, None));
     let (total_imports, resolved_imports) = audit_pe_set(&runtime_pe_files, db);
 
     let mut engine_profile = String::from("Native macOS Universal / ARM64 Bundle");
@@ -862,45 +869,6 @@ pub(super) fn inspect_game_directory(
         engine_profile,
         post_install,
     })
-}
-
-fn choose_primary_exe(pe_files: &[PathBuf], game_name: &str) -> Option<PathBuf> {
-    let mut exes: Vec<&PathBuf> = pe_files
-        .iter()
-        .filter(|p| {
-            p.extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
-        })
-        .collect();
-    if exes.is_empty() {
-        return None;
-    }
-    let clean_game: String = game_name
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .collect::<String>()
-        .to_ascii_lowercase();
-    exes.sort_by(|a, b| {
-        let a_name = a
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let b_name = b
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let a_match = !clean_game.is_empty() && a_name.contains(&clean_game);
-        let b_match = !clean_game.is_empty() && b_name.contains(&clean_game);
-        b_match.cmp(&a_match).then_with(|| {
-            let a_sz = fs::metadata(a).map(|m| m.len()).unwrap_or(0);
-            let b_sz = fs::metadata(b).map(|m| m.len()).unwrap_or(0);
-            b_sz.cmp(&a_sz)
-        })
-    });
-    exes.first().map(|p| (*p).clone())
 }
 
 fn audit_pe_set(files: &[PathBuf], db: &Win32Database) -> (usize, usize) {
