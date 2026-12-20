@@ -3,10 +3,6 @@
 use super::acquire_manifest::{load_acquire_manifest, ACQUIRE_MANIFEST_FILENAME};
 use super::macos_bundle::is_macho_file;
 #[cfg(target_os = "macos")]
-use super::macos_bundle::{parse_vtool_macos_versions, version_major};
-#[cfg(target_os = "macos")]
-use crate::bundle_common::{otool_install_names, otool_linked_libs};
-#[cfg(target_os = "macos")]
 use crate::bundle_codesign::verify_bundle_codesign_fast;
 use crate::bundle_common::{
     extract_plist_string, is_appledouble_sidecar,
@@ -71,17 +67,60 @@ impl BundleVerifyReport {
     }
 }
 
-#[cfg(target_os = "macos")]
-fn is_portable_dylib_dep(dep: &str) -> bool {
-    dep.starts_with("/System/Library/")
-        || dep.starts_with("/usr/lib/")
-        || dep.starts_with("@rpath/")
-        || dep.starts_with("@loader_path/")
-        || dep.starts_with("@executable_path/")
+pub(super) fn probe_shader_helper(helper: &Path) -> Result<String> {
+    let out = Command::new(helper).arg("--version").env_clear().output()?;
+    anyhow::ensure!(
+        out.status.success(),
+        "bundled dxil-metald failed ({}): {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    let version = String::from_utf8(out.stdout)?.trim().to_owned();
+    anyhow::ensure!(
+        version.starts_with("dxil-metald protocol v"),
+        "unexpected helper version {version:?}"
+    );
+    Ok(version)
 }
 
-/// Verify that a macOS `.app` bundle is genuinely self-contained and ready to copy to an
-/// external SSD and launch on another Apple Silicon Mac without developer environment setup.
+fn probe_runner(runner: &Path, manifest: &Path) -> Result<()> {
+    let out = Command::new(runner)
+        .env_clear()
+        .args(["--knobs", "--json"])
+        .output()?;
+    anyhow::ensure!(
+        out.status.success(),
+        "port-runner --knobs failed ({}): {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    let data = crate::json_output::parse_json(std::str::from_utf8(&out.stdout)?)
+        .map_err(anyhow::Error::msg)?;
+    let loaded = data
+        .get("manifest")
+        .and_then(|p| p.as_str())
+        .and_then(|s| Path::new(s).canonicalize().ok());
+    anyhow::ensure!(
+        loaded.as_deref() == Some(&manifest.canonicalize()?)
+            && data
+                .get("knobs")
+                .and_then(|k| k.as_array())
+                .is_some_and(|knobs| !knobs.is_empty()),
+        "port-runner did not report bundled manifest and knobs"
+    );
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn portability(required: &str, family: Option<String>) -> String {
+    let gpu = family.map_or_else(
+        || "GPU family compatibility unverified".to_owned(),
+        |id| format!("precompiled for GPU family {id}, other families unverified"),
+    );
+    format!("Notarization not verified. Requires macOS {required}+ and Metal 4. {gpu}")
+}
+
+/// Verify the local package, including its runtime and deployment requirements.
 pub fn verify_app_bundle(app_path: &Path) -> Result<BundleVerifyReport> {
     verify_app_bundle_with_options(app_path, &VerifyBundleOptions::default())
 }
@@ -202,10 +241,26 @@ pub fn verify_app_bundle_with_options(
         }
     }
 
+    let minimum = extract_plist_string(
+        &fs::read_to_string(&plist_path).unwrap_or_default(),
+        "LSMinimumSystemVersion",
+    );
+    let required = dxil_metal::compiler::DEFAULT_MIN_MACOS;
+    push(
+        &mut checks,
+        "deployment_target",
+        if minimum.as_deref() == Some(required) {
+            BundleCheckStatus::Pass
+        } else {
+            BundleCheckStatus::Fail
+        },
+        format!("requires macOS {required} or later and Metal 4 (plist {minimum:?})"),
+    );
+
     // 2. Core executables
     let launcher_path = bundle_executable.as_ref().map(|e| macos_dir.join(e));
     match launcher_path {
-        Some(ref p) if p.is_file() => push(
+        Some(ref p) if p.parent() == Some(&macos_dir) && is_macho_file(p) => push(
             &mut checks,
             "launcher_executable",
             BundleCheckStatus::Pass,
@@ -224,8 +279,8 @@ pub fn verify_app_bundle_with_options(
 
     let runner_path = macos_dir.join("port-runner");
     let aw2_runner_path = macos_dir.join("aw2-loader");
-    let has_port_runner = runner_path.is_file();
-    if has_port_runner || aw2_runner_path.is_file() {
+    let has_port_runner = is_macho_file(&runner_path);
+    if has_port_runner || (!runner_path.exists() && is_macho_file(&aw2_runner_path)) {
         let which = if has_port_runner {
             "port-runner"
         } else {
@@ -343,7 +398,7 @@ pub fn verify_app_bundle_with_options(
             (BundleCheckStatus::Pass, "precompiled app excludes dxil-metald")
         };
         push(&mut checks, "shader_helper", status, detail.to_owned());
-    } else if shaderd_path.is_file() {
+    } else if is_macho_file(&shaderd_path) {
         push(
             &mut checks,
             "shader_helper",
@@ -361,8 +416,24 @@ pub fn verify_app_bundle_with_options(
 
     // 3. Manifest & Game payload + symlink audit across Contents/
     if manifest_path.is_file() {
-        let parsed = manifest;
+        let parsed = &manifest;
         let exe_field = parsed.exe.clone().unwrap_or_default();
+        let game = resources_dir.join("Game");
+        let pe = super::build_plan::valid_exe(&game, &exe_field)
+            .and_then(|p| fs::read(p).ok())
+            .is_some_and(|data| pe_image::Pe::parse(&data).is_ok());
+        let cwd = parsed
+            .working_dir
+            .as_deref()
+            .unwrap_or(".")
+            .replace('\\', "/");
+        let dir = game.join(&cwd);
+        let valid_dir = super::acquire_manifest::is_safe_relative_path(&cwd)
+            && dir.is_dir()
+            && dir.canonicalize()?.starts_with(game.canonicalize()?);
+        push(&mut checks, "game_executable",
+            if pe && valid_dir { BundleCheckStatus::Pass } else { BundleCheckStatus::Fail },
+            format!("Game/{exe_field} (AMD64 PE32+ executable: {pe}, working_dir {cwd:?} valid: {valid_dir})"));
         let overrides = parsed
             .builtin_overrides
             .clone()
@@ -598,119 +669,28 @@ pub fn verify_app_bundle_with_options(
         );
     }
 
-    // 5. Mach-O dylib link & minos/arch portability audit (`otool -L`, `vtool`, `lipo`)
     #[cfg(target_os = "macos")]
-    {
-        let mut macho_files = Vec::new();
-        for dir in [&macos_dir, &frameworks_dir] {
-            if let Ok(rd) = fs::read_dir(dir) {
-                for entry in rd.flatten() {
-                    let p = entry.path();
-                    if p.is_file() && is_macho_file(&p) {
-                        macho_files.push(p);
-                    }
-                }
-            }
-        }
-        macho_files.sort();
-
-        let mut bad_links = Vec::new();
-        let mut bad_arch_or_minos = Vec::new();
-
-        for macho in &macho_files {
-            let rel = macho
-                .strip_prefix(app_path)
-                .unwrap_or(macho)
-                .display()
-                .to_string();
-            let macho_s = macho.to_string_lossy().into_owned();
-
-            // Architecture check (`arm64` required for Apple Silicon).
-            if let Ok(out) = Command::new("lipo").args(["-archs", &macho_s]).output() {
-                if out.status.success() {
-                    let archs = String::from_utf8_lossy(&out.stdout);
-                    if !archs.split_whitespace().any(|a| a == "arm64") {
-                        bad_arch_or_minos.push(format!(
-                            "{rel}: missing arm64 (archs={})",
-                            archs.trim()
-                        ));
-                    }
-                }
-            }
-
-            // `minos` check (`<= 15.x` so newer-beta-built binaries don't fail on macOS 15/26 Macs).
-            let vtool_out = Command::new("vtool")
-                .args(["-arch", "arm64", "-show-build", &macho_s])
-                .output()
-                .or_else(|_| Command::new("vtool").args(["-show-build", &macho_s]).output());
-            if let Ok(out) = vtool_out {
-                if out.status.success() {
-                    for (minos, _sdk) in
-                        parse_vtool_macos_versions(&String::from_utf8_lossy(&out.stdout))
-                    {
-                        // A direct package preserves its driver's actual minimum.
-                        // check_driver compares it to the declared app deployment.
-                        if !(has_vulkan && macho == &moltenvk)
-                            && version_major(&minos).is_some_and(|m| m > 15)
-                        {
-                            bad_arch_or_minos.push(format!("{rel}: minos={minos} (> 15.x)"));
-                        }
-                    }
-                }
-            }
-
-            // Own install name (`otool -D`), so we ignore a dylib's self-ID line in `otool -L`.
-            let own_ids = otool_install_names(macho, Some("arm64"));
-            if let Ok(Some(deps)) = otool_linked_libs(macho, Some("arm64")) {
-                for dep in deps {
-                    if own_ids.contains(&dep) {
-                        continue;
-                    }
-                    if !is_portable_dylib_dep(&dep) {
-                        bad_links.push(format!("{rel} -> {dep}"));
-                    }
-                }
-            }
-        }
-
-        if bad_links.is_empty() {
-            push(
-                &mut checks,
-                "macho_dylib_links",
-                BundleCheckStatus::Pass,
-                format!(
-                    "{} Mach-O file(s) link only macOS system or bundle-relative libraries",
-                    macho_files.len()
-                ),
-            );
-        } else {
-            push(
-                &mut checks,
-                "macho_dylib_links",
-                BundleCheckStatus::Fail,
-                format!("non-portable dylib references: {}", bad_links.join("; ")),
-            );
-        }
-
-        if bad_arch_or_minos.is_empty() {
-            push(
-                &mut checks,
-                "macho_arch_minos",
-                BundleCheckStatus::Pass,
-                format!(
-                    "all {} Mach-O file(s) include arm64 with compatible deployment",
-                    macho_files.len()
-                ),
-            );
-        } else {
-            push(
-                &mut checks,
-                "macho_arch_minos",
-                BundleCheckStatus::Fail,
-                bad_arch_or_minos.join("; "),
-            );
-        }
+    match super::macho::verify(&contents) {
+        Ok(count) => push(
+            &mut checks,
+            "macho_dylib_links",
+            BundleCheckStatus::Pass,
+            format!("{count} arm64 images with compatible deployment and resolved dependencies"),
+        ),
+        Err(e) => push(
+            &mut checks,
+            "macho_dylib_links",
+            BundleCheckStatus::Fail,
+            format!("{e:#}"),
+        ),
     }
+    #[cfg(not(target_os = "macos"))]
+    push(
+        &mut checks,
+        "macho_dylib_links",
+        BundleCheckStatus::Fail,
+        "requires macOS inspection tools".into(),
+    );
 
     // 6. Prewarmed AotCache & portable ShaderCache (zero host-specific `*.mtl4a` bloat)
     let aot_cache_dir = resources_dir.join("AotCache");
@@ -888,6 +868,23 @@ pub fn verify_app_bundle_with_options(
             &frameworks_dir,
         );
         push(&mut checks, "entitlements", ent_status, ent_detail);
+        if let Ok((meta, keys)) = inspect_target_codesign(&runner_path) {
+            if manifest.steam_app_id.is_some()
+                && meta.hardened_runtime
+                && !keys
+                    .iter()
+                    .any(|k| k == "com.apple.security.cs.disable-library-validation")
+            {
+                push(&mut checks, "steam_library_validation", BundleCheckStatus::Warn,
+                    "Hardened Runtime library validation may reject Valve's steamclient.dylib. Steam IPC is unverified".into());
+            }
+        }
+        push(
+            &mut checks,
+            "portability",
+            BundleCheckStatus::Warn,
+            portability(required, profile.as_ref().map(|b| b.gpu_family.to_string())),
+        );
     }
 
     // 7c. Zero quarantine-stripping code or scripts shipped inside the `.app` bundle.
@@ -912,54 +909,45 @@ pub fn verify_app_bundle_with_options(
     }
 
     // 8. Live `env_clear()` cold-launch checks
-    if !sealed && shaderd_path.is_file() && is_macho_file(&shaderd_path) {
-        match Command::new(&shaderd_path)
-            .arg("--version")
-            .env_clear()
-            .output()
-        {
-            Ok(out) if out.status.success() => {
-                let ver = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                if ver.starts_with("dxil-metald protocol v") {
-                    push(
-                        &mut checks,
-                        "cold_dxil_metald",
-                        BundleCheckStatus::Pass,
-                        format!("env_clear() OK ({ver})"),
-                    );
-                } else {
-                    push(
-                        &mut checks,
-                        "cold_dxil_metald",
-                        BundleCheckStatus::Fail,
-                        format!("unexpected dxil-metald --version output: {ver:?}"),
-                    );
-                }
+    let signed = checks
+        .iter()
+        .any(|c| c.name == "codesign" && c.status == BundleCheckStatus::Pass);
+    let runnable = signed && !checks.iter().any(|c| c.status == BundleCheckStatus::Fail);
+    if !sealed && runnable {
+        if has_port_runner {
+            match probe_runner(&runner_path, &manifest_path) {
+                Ok(()) => push(
+                    &mut checks,
+                    "cold_runner",
+                    BundleCheckStatus::Pass,
+                    "port-runner --knobs --json loaded the bundled manifest".into(),
+                ),
+                Err(e) => push(
+                    &mut checks,
+                    "cold_runner",
+                    BundleCheckStatus::Fail,
+                    format!("{e:#}"),
+                ),
             }
-            Ok(out) => push(
+        }
+        match probe_shader_helper(&shaderd_path) {
+            Ok(version) => push(
                 &mut checks,
                 "cold_dxil_metald",
-                BundleCheckStatus::Fail,
-                format!(
-                    "env_clear() failed (status {}): {}",
-                    out.status,
-                    String::from_utf8_lossy(&out.stderr).trim()
-                ),
+                BundleCheckStatus::Pass,
+                version,
             ),
             Err(e) => push(
                 &mut checks,
                 "cold_dxil_metald",
                 BundleCheckStatus::Fail,
-                format!("failed to exec dxil-metald: {e}"),
+                format!("{e:#}"),
             ),
         }
     }
 
     if has_vulkan {
         // Do not execute a damaged app to learn whether its contents match.
-        let signed = checks
-            .iter()
-            .any(|c| c.name == "codesign" && c.status == BundleCheckStatus::Pass);
         if !signed {
             push(
                 &mut checks,
@@ -999,7 +987,7 @@ pub fn verify_app_bundle_with_options(
         }
     }
     if let Some(ref launcher) = launcher_path {
-        if launcher.is_file() && is_macho_file(launcher) {
+        if runnable && launcher.parent() == Some(&macos_dir) && is_macho_file(launcher) {
             match Command::new(launcher)
                 .arg("--aot-info")
                 .env_clear()
@@ -1110,7 +1098,7 @@ pub fn format_bundle_verify_report(report: &BundleVerifyReport) -> String {
     }
     let verdict = if report.passed() {
         format!(
-            "READY FOR SSD / ANOTHER APPLE SILICON MAC ({} checks, {} warning(s))",
+            "LOCAL BUNDLE CHECKS PASSED ({} checks, {} warning(s))",
             report.checks.len(),
             report.warn_count()
         )
@@ -1690,4 +1678,38 @@ pub(crate) fn scan_bundle_for_quarantine_stripping(app_path: &Path) -> Vec<Strin
         }
     }
     hits
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_success_does_not_claim_cross_gpu_or_distribution_readiness() {
+        let report = BundleVerifyReport {
+            app_path: "Local.app".into(),
+            checks: vec![
+                BundleCheck {
+                    name: "signing".into(),
+                    status: BundleCheckStatus::Pass,
+                    detail: "ad-hoc".into(),
+                },
+                BundleCheck {
+                    name: "portability".into(),
+                    status: BundleCheckStatus::Warn,
+                    detail: portability("27.0.0", Some("Apple9".into())),
+                },
+            ],
+        };
+        let text = format_bundle_verify_report(&report);
+        for message in [
+            "ad-hoc",
+            "Notarization not verified",
+            "macOS 27.0.0",
+            "family Apple9",
+        ] {
+            assert!(text.contains(message));
+        }
+        assert!(!text.contains("READY FOR SSD"));
+    }
 }

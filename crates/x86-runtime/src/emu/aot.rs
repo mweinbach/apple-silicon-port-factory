@@ -146,10 +146,14 @@ fn aot_closure_depth() -> u32 {
     env_u32_any(&["PORT_AOT_CLOSURE", "AW2_DLL_AOT_CLOSURE"], DEFAULT_AOT_CLOSURE)
 }
 
-/// Permanently set when running as a guest-spawned child runner (`PORT_CHILD_PROCESS=1`) so
-/// disk-sourced native `.aot` caches, fallback roots, sidecars, and background builds are
-/// bypassed completely and execution stays on the in-memory translator.
+/// Loose child processes must never execute disk-sourced native code. Only
+/// the loader can opt in a packaged PE after protecting its app and caches.
 static DISK_AOT_DISABLED: AtomicBool = AtomicBool::new(false);
+static BUNDLED_CHILD_AOT: AtomicBool = AtomicBool::new(false);
+
+pub fn enable_bundled_child_aot() {
+    BUNDLED_CHILD_AOT.store(true, Ordering::Release);
+}
 
 /// Permanently disable all disk-sourced native AOT caches, fallback roots, callback sidecars,
 /// profiles, and background cache builds for this process.
@@ -163,7 +167,8 @@ pub fn set_disk_aot_disabled(disabled: bool) {
 /// (either latched via [`set_disk_aot_disabled`] or signalled by `PORT_CHILD_PROCESS=1`).
 pub fn disk_aot_disabled() -> bool {
     DISK_AOT_DISABLED.load(Ordering::Acquire)
-        || std::env::var_os("PORT_CHILD_PROCESS").is_some_and(|v| v == "1")
+        || (!BUNDLED_CHILD_AOT.load(Ordering::Acquire)
+            && std::env::var_os("PORT_CHILD_PROCESS").is_some_and(|v| v == "1"))
 }
 
 #[cfg(test)]

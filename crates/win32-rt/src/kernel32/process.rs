@@ -1663,13 +1663,20 @@ fn build_child_runner_command(
     for (k, v) in pr::trusted_child_host_env() {
         command.env(k, v);
     }
+    let bundled_game = crate::path::detect_app_bundle_contents(runner)
+        .map(|contents| contents.join("Resources/Game"))
+        .filter(|game| exe_host.starts_with(game));
+    if let Some(game) = bundled_game {
+        command.arg("--game-dir").arg(game);
+    } else {
+        command.env("PORT_AOT", "0");
+        command.env("AW2_DLL_AOT", "0");
+    }
     command.arg("--pe").arg(exe_host);
     for (win_prefix, host_dir) in crate::path::list_mounts() {
         command.arg("--mount").arg(format!("{win_prefix}={}", host_dir.display()));
     }
     command.env("PORT_CHILD_PROCESS", "1");
-    command.env("PORT_AOT", "0");
-    command.env("AW2_DLL_AOT", "0");
     command.env("PORT_CHILD_STDIO", "1");
     command.env("PORT_CHILD_EXE_WIN", exe_win);
     command.env("PORT_CHILD_CMDLINE", effective_cmdline);

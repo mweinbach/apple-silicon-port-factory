@@ -870,6 +870,33 @@ pub fn format_storage_opt_report(r: &StorageOptReport, opts: &StorageOptOptions)
     s
 }
 
+/// Strip only redistributable installers. Do not apply the broader optional
+/// DLL or media optimizers to a macOS game's shipping payload.
+pub(crate) fn macos_installer(relative: &Path) -> bool {
+    let Some(file) = relative.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let file = file.to_ascii_lowercase();
+    if matches!(
+        file.as_str(),
+        "vc_redist.x64.exe"
+            | "vc_redist.x86.exe"
+            | "vcredist_x64.exe"
+            | "vcredist_x86.exe"
+            | "dxsetup.exe"
+    ) {
+        return true;
+    }
+    relative
+        .iter()
+        .any(|p| p.eq_ignore_ascii_case("_CommonRedist"))
+        && ["exe", "msi", "msu", "cab", "msp"].iter().any(|ext| {
+            relative
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case(ext))
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

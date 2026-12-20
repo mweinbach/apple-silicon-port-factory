@@ -1432,7 +1432,10 @@ keep_dlls = [
             app_id: Some("999999".into()),
             steam_app_id: Some("999999".into()),
             working_dir: Some("Binaries/Win64".into()),
-            launch_env: BTreeMap::from([("GameLocale".into(), "en-US".into())]),
+            launch_env: BTreeMap::from([
+                ("GameLocale".into(), "en-US".into()),
+                ("Game.Locale".into(), "quoted".into()),
+            ]),
             builtin_overrides: Some("-bink2w64.dll,steam_api64.dll".into()),
             aot_dylibs: Some("foo.dylib".into()),
             aot_dir: Some("aot-cache".into()),

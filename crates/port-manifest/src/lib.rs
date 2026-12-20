@@ -7,11 +7,14 @@
 //! `aarch64-apple-ios`, `aarch64-apple-ios-sim`, and `x86_64-apple-darwin`.
 
 pub mod api_sets;
+#[cfg(target_os = "macos")]
+pub mod bundle_paths;
 pub mod crt_forwards;
 pub mod d3dx_forwards;
 pub mod dll_map;
 pub mod wine;
 pub mod knobs;
+pub mod launch_env;
 pub mod manifest;
 pub mod middleware;
 pub mod plugins;

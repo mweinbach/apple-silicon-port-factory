@@ -684,6 +684,56 @@ fn translated() -> bool {
     unsafe { libc::sysctlbyname(name.as_ptr(), &mut v as *mut _ as *mut libc::c_void, &mut sz, std::ptr::null_mut(), 0) == 0 && v == 1 }
 }
 
+fn guest_launch_paths(
+    root: &std::path::Path,
+    exe: &std::path::Path,
+    win_root: &str,
+    working_dir: Option<&str>,
+) -> anyhow::Result<(String, String)> {
+    let relative = exe
+        .strip_prefix(root)
+        .unwrap_or_else(|_| std::path::Path::new(exe.file_name().unwrap_or_default()));
+    let cwd = working_dir
+        .map(|s| s.replace('\\', "/"))
+        .unwrap_or_else(|| {
+            relative
+                .parent()
+                .unwrap_or(std::path::Path::new(""))
+                .to_string_lossy()
+                .into_owned()
+        });
+    anyhow::ensure!(
+        !cwd.contains(':') && !cwd.starts_with('/') && !cwd.split('/').any(|s| s == ".."),
+        "working_dir must be relative to the game directory"
+    );
+    let dir = root.join(&cwd);
+    anyhow::ensure!(
+        dir.is_dir() && dir.canonicalize()?.starts_with(root.canonicalize()?),
+        "working_dir must exist inside the game directory: {cwd}"
+    );
+    let win_path = |path: &std::path::Path| {
+        let mut out = win_root.trim_end_matches('\\').to_owned();
+        for name in path
+            .components()
+            .filter(|c| matches!(c, std::path::Component::Normal(_)))
+        {
+            out.push('\\');
+            out.push_str(&name.as_os_str().to_string_lossy());
+        }
+        out
+    };
+    Ok((win_path(relative), win_path(cwd.as_ref())))
+}
+
+fn guest_launch_env(manifest: &port_manifest::GameManifest) -> Vec<(String, String)> {
+    manifest
+        .launch_env
+        .iter()
+        .filter(|(k, v)| port_manifest::launch_env::safe_env_entry(k, v))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
+}
+
 fn setup_filesystem(game_dir: &std::path::Path, game_win_dir: &str, args: &Args) -> anyhow::Result<std::path::PathBuf> {
     use win32_rt::path;
     let translator_root = path::init_translator_mounts(args.drive_c_dir.as_deref())?;
@@ -1508,6 +1558,63 @@ fn force_emit_static_o_env() {
     std::env::set_var("AW2_HEADLESS", "1");
 }
 
+#[cfg(target_os = "macos")]
+fn configure_bundle_paths(args: &mut Args) -> anyhow::Result<()> {
+    use std::path::Path;
+    let exe = std::env::current_exe()?.canonicalize()?;
+    let Some(contents) = win32_rt::path::detect_app_bundle_contents(&exe) else {
+        return Ok(());
+    };
+    let game = contents.join("Resources/Game");
+    if !args.explicit_game_dir
+        && args
+            .pe_path
+            .as_ref()
+            .and_then(|p| p.canonicalize().ok())
+            .is_some_and(|p| p.starts_with(&game))
+    {
+        args.game_dir = game;
+        args.explicit_game_dir = true;
+    }
+    for (key, value) in
+        port_manifest::bundle_paths::runtime_paths(&contents, "com.portfactory.standalone")
+    {
+        if !key.contains("FALLBACK") && value != Path::new("0") && value != Path::new("off") {
+            dxil_metal::precompiled::ensure_outside_bundle(&contents, &value)?;
+        }
+        std::env::set_var(key, value);
+    }
+    for path in args.aot_dir.iter().chain(&args.drive_c_dir) {
+        dxil_metal::precompiled::ensure_outside_bundle(&contents, path)?;
+    }
+    win32_rt::path::protect_native_subtree(&contents);
+    #[cfg(target_arch = "aarch64")]
+    if std::env::var_os("PORT_CHILD_PROCESS").is_some_and(|v| v == "1")
+        && args
+            .pe_path
+            .as_ref()
+            .and_then(|p| p.canonicalize().ok())
+            .is_some_and(|p| p.starts_with(contents.join("Resources/Game")))
+    {
+        // Use only the parent's protected cache and the signed seed directory.
+        // Never enable offline compilation or an arbitrary native library here.
+        let cache = std::path::PathBuf::from(std::env::var_os("PORT_AOT_DIR").unwrap());
+        win32_rt::path::protect_native_subtree(&cache);
+        std::env::set_var("PORT_AOT_FALLBACK_DIR", contents.join("Resources/AotCache"));
+        let mode = if std::env::var_os("PORT_AOT").is_some_and(|v| v == "0") {
+            "0"
+        } else {
+            "1"
+        };
+        std::env::set_var("PORT_AOT", mode);
+        std::env::set_var("AW2_DLL_AOT", mode);
+        std::env::remove_var("PORT_AOT_BUILD");
+        std::env::remove_var("AW2_DLL_AOT_BUILD");
+        x86_runtime::emu::enable_bundled_child_aot();
+    }
+    Ok(())
+}
+
 /// Apply CLI overrides, `game.toml [knobs]`, and canonical/legacy env aliases before any
 /// runtime subsystem or knob-backed CLI default (`PORT_GAME_DIR`, `PORT_AUDIO_HARNESS`) is
 /// consumed. Returns the temporary AOT stage directory created for `--emit-static-o`, if any.
@@ -1517,7 +1624,7 @@ fn apply_startup_manifest_knobs(
     manifest_dir: Option<&std::path::Path>,
     child_process_mode: bool,
 ) -> anyhow::Result<Option<std::path::PathBuf>> {
-    if child_process_mode {
+    if child_process_mode && x86_runtime::emu::disk_aot_disabled() {
         x86_runtime::emu::set_disk_aot_disabled(true);
         strip_child_process_aot_env();
     }
@@ -1539,7 +1646,7 @@ fn apply_startup_manifest_knobs(
     if let Some(m) = manifest {
         if !args.explicit_exe {
             if let Some(exe) = &m.exe {
-                args.exe = exe.clone();
+                args.exe = exe.replace('\\', "/");
             }
         }
         if let Some(app_id) = &m.steam_app_id {
@@ -1611,8 +1718,24 @@ fn apply_startup_manifest_knobs(
 
     // Re-enforce mandatory process invariants so neither inherited env vars nor
     // `game.toml [knobs]` can disable child-process AOT isolation or static-PIC codegen.
-    if child_process_mode {
+    if child_process_mode && x86_runtime::emu::disk_aot_disabled() {
         strip_child_process_aot_env();
+    }
+    if child_process_mode && !x86_runtime::emu::disk_aot_disabled() {
+        for key in ["PORT_AOT_DYLIB", "AW2_AOT_DYLIB"] {
+            let Some(value) = std::env::var_os(key) else {
+                continue;
+            };
+            let exe = std::env::current_exe()?.canonicalize()?;
+            let contents = win32_rt::path::detect_app_bundle_contents(&exe)
+                .ok_or_else(|| anyhow::anyhow!("missing child bundle"))?;
+            if !std::env::split_paths(&value).all(|p| {
+                p.canonicalize()
+                    .is_ok_and(|p| p.starts_with(contents.join("Frameworks")) && p.is_file())
+            }) {
+                std::env::remove_var(key);
+            }
+        }
     }
     if args.emit_static_o.is_some() {
         force_emit_static_o_env();
@@ -1794,7 +1917,10 @@ fn run_with_args(mut args: Args, embedded_host: bool, linked_static: bool) -> an
         // Protect explicit `--manifest` / `PORT_MANIFEST` files before guest execution so
         // neither the parent guest nor any guest-spawned child can tamper with them.
         w::path::protect_native_file(mp);
+        std::env::set_var("PORT_MANIFEST", mp);
     }
+    #[cfg(target_os = "macos")]
+    configure_bundle_paths(&mut args)?;
     let temp_static_aot_stage = apply_startup_manifest_knobs(
         &mut args,
         manifest.as_ref(),
@@ -2193,7 +2319,7 @@ fn run_with_args(mut args: Args, embedded_host: bool, linked_static: bool) -> an
             args.manifest_path.as_ref().map(|p| p.display().to_string()),
         );
     }
-    if child_process_mode {
+    if child_process_mode && x86_runtime::emu::disk_aot_disabled() {
         log::info!(
             "port-runner: child-process mode — disk-sourced native AOT caches and dylibs disabled (using in-memory translator)"
         );
@@ -2364,8 +2490,19 @@ fn run_with_args(mut args: Args, embedded_host: bool, linked_static: bool) -> an
             pspc::configure(m, &routing, &game_dir, &_translator_root);
         }
     }
+    let (default_exe, default_cwd) = guest_launch_paths(
+        &game_dir,
+        &exe_host,
+        &game_win_dir,
+        manifest
+            .as_ref()
+            .filter(|_| !child_process_mode)
+            .and_then(|m| m.working_dir.as_deref()),
+    )?;
     if let Some(child_cwd) = std::env::var("PORT_CHILD_CWD").ok().filter(|s| !s.is_empty()) {
         w::path::set_cwd(&child_cwd);
+    } else {
+        w::path::set_cwd(&default_cwd);
     }
     std::env::remove_var("PORT_CHILD_CWD");
 
@@ -2373,7 +2510,7 @@ fn run_with_args(mut args: Args, embedded_host: bool, linked_static: bool) -> an
     let exe_win = std::env::var("PORT_CHILD_EXE_WIN")
         .ok()
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| format!("{game_win_dir}\\{}", args.exe));
+        .unwrap_or(default_exe);
     std::env::remove_var("PORT_CHILD_EXE_WIN");
     let cmdline = if let Some(c) = std::env::var("PORT_CHILD_CMDLINE").ok().filter(|s| !s.is_empty()) {
         c
@@ -2399,7 +2536,8 @@ fn run_with_args(mut args: Args, embedded_host: bool, linked_static: bool) -> an
             w::process::init_env(&[]);
         }
     } else {
-        w::process::init_env(&[]);
+        let vars = manifest.as_ref().map(guest_launch_env).unwrap_or_default();
+        w::process::init_env(&vars);
     }
     let cwd_for_peb = format!("{}\\", w::path::cwd().trim_end_matches('\\'));
     let environment = w::process::peb_environment()
@@ -2908,6 +3046,41 @@ fn try_preview_cstr(addr: usize) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_guest_launch_paths_and_environment() {
+        let root = std::env::temp_dir().join(format!("guest-launch-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("Bin/Win64")).unwrap();
+        let exe = root.join("Bin/Win64/Game.exe");
+        let paths = |cwd| guest_launch_paths(&root, &exe, r"C:\Games\Test", cwd);
+        assert_eq!(
+            paths(None).unwrap(),
+            (
+                r"C:\Games\Test\Bin\Win64\Game.exe".into(),
+                r"C:\Games\Test\Bin\Win64".into()
+            )
+        );
+        assert_eq!(paths(Some(".")).unwrap().1, r"C:\Games\Test");
+        assert_eq!(paths(Some("Bin")).unwrap().1, r"C:\Games\Test\Bin");
+        assert!(paths(Some("..")).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+        let m = port_manifest::GameManifest::parse(
+            r#"[launch_env]
+            "GameLocale"   = "en-US"
+            PORT_MANIFEST = "wrong"
+            GAME_TOKEN = "wrong"
+            Dyld_Insert_Libraries = "wrong"
+            PORT_AOT_DIR = "wrong"
+            PORT_SHADER_CACHE = "wrong"
+            TRANSLATOR_HOME = "wrong"
+            METAL_IRCONVERTER_DYLIB = "wrong"
+        "#,
+        );
+        assert_eq!(
+            guest_launch_env(&m),
+            [("GameLocale".into(), "en-US".into())]
+        );
+    }
 
     #[test]
     fn parse_prewarm_aot_flags() {

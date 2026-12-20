@@ -11,7 +11,7 @@
 //!    `Contents/Frameworks/libmetalirconverter.dylib`.
 //! 4. When real `port-runner` is built in workspace `target/`, cold-launching
 //!    `Contents/MacOS/<Launcher>` under `env_clear()` loads `Contents/Resources/game.toml`,
-//!    prewarms a real `.aot` block cache into `Contents/Resources/AotCache`, and executes an
+//!    prewarms a real `.aot` block cache outside the signed bundle, and executes an
 //!    exported x86-64 function from the bundled PE via ARM64 translation.
 
 use std::collections::HashMap;
@@ -366,10 +366,11 @@ fn self_contained_app_bundle_cold_launch_with_empty_env() {
     let manifest_path = resources_dir.join("game.toml");
     fs::write(
         &manifest_path,
-        generate_game_manifest_toml("ColdTest", "ColdTest", "ColdTest.exe", "999999"),
+        generate_game_manifest_toml("ColdTest", "ColdTest", "Bin/ColdTest.exe", "999999"),
     )
     .unwrap();
-    let pe_path = game_dir.join("ColdTest.exe");
+    fs::create_dir(game_dir.join("Bin")).unwrap();
+    let pe_path = game_dir.join("Bin/ColdTest.exe");
     fs::write(&pe_path, build_synthetic_pe32plus()).unwrap();
 
     // 2. Stage real host frameworks into Contents/Frameworks/ (using temporary mock markers only
@@ -413,7 +414,7 @@ fn self_contained_app_bundle_cold_launch_with_empty_env() {
         store: Some("steam"),
         app_id: "999999",
         steam_app_id: Some("999999"),
-        exe_rel: "ColdTest.exe",
+        exe_rel: "Bin/ColdTest.exe",
         image_base: 0x1_4000_0000,
         size_of_image: 0x3000,
         aot_fn_count: 2,
@@ -517,18 +518,20 @@ fn self_contained_app_bundle_cold_launch_with_empty_env() {
         fs::canonicalize(env_map.get("PORT_MANIFEST").unwrap()).unwrap(),
         canon_res.join("game.toml")
     );
-    assert_eq!(
-        fs::canonicalize(env_map.get("PORT_AOT_DIR").unwrap()).unwrap(),
-        canon_res.join("AotCache")
-    );
-    assert_eq!(
-        fs::canonicalize(env_map.get("AW2_DLL_AOT_DIR").unwrap()).unwrap(),
-        canon_res.join("AotCache")
-    );
-    assert_eq!(
-        fs::canonicalize(env_map.get("PORT_SHADER_CACHE").unwrap()).unwrap(),
-        canon_res.join("ShaderCache")
-    );
+    assert_eq!(env_map["PORT_AOT_DIR"], env_map["AW2_DLL_AOT_DIR"]);
+    for key in ["PORT_AOT_DIR", "PORT_SHADER_CACHE"] {
+        let path = Path::new(&env_map[key]);
+        assert!(
+            path.is_absolute() && !path.starts_with(&canon_res),
+            "{path:?}"
+        );
+        assert!(
+            path.parent()
+                .unwrap()
+                .ends_with("PortFactory/Containers/com.portfactory.standalone.coldtest"),
+            "{path:?}"
+        );
+    }
     assert_eq!(
         fs::canonicalize(env_map.get("PORT_AOT_FALLBACK_DIR").unwrap()).unwrap(),
         canon_res.join("AotCache")
@@ -563,7 +566,10 @@ fn self_contained_app_bundle_cold_launch_with_empty_env() {
         canon_fw
     );
     let argv = env_map.get("ARGV").unwrap();
-    assert!(argv.contains("--game-dir|") && argv.contains("--pe|"), "argv={argv}");
+    assert!(
+        argv.contains("--game-dir|") && argv.contains("--exe|Bin/ColdTest.exe"),
+        "argv={argv}"
+    );
 
     // Remove temporary non-Mach-O mock markers before real Mach-O codesigning and execution.
     for mock in &mock_frameworks {
@@ -619,7 +625,7 @@ fn self_contained_app_bundle_cold_launch_with_empty_env() {
     }
 
     // 7. Phase C: Real `port-runner` end-to-end cold launch under `env_clear()`:
-    //    - `--prewarm-aot` writes a real `.aot` block cache into `Contents/Resources/AotCache`
+    //    - `--prewarm-aot` writes a real `.aot` block cache outside the signed bundle
     //    - `--call-export add_and_tag` loads `Contents/Resources/game.toml` + prewarmed `AotCache`
     //      and executes the x86-64 function natively on ARM64!
     let Some(real_runner) = find_workspace_binary(&ws_root, "port-runner") else {
@@ -677,6 +683,7 @@ fn self_contained_app_bundle_cold_launch_with_empty_env() {
         .args(["--prewarm-aot", "--drive-c"])
         .arg(&drive_c_dir)
         .env_clear()
+        .env("TMPDIR", &tmp.0)
         .output()
         .expect("cold-launch --prewarm-aot");
     assert!(
@@ -686,7 +693,11 @@ fn self_contained_app_bundle_cold_launch_with_empty_env() {
         String::from_utf8_lossy(&prewarm.stdout),
         String::from_utf8_lossy(&prewarm.stderr)
     );
-    let aot_files: Vec<PathBuf> = fs::read_dir(&aot_cache_dir)
+    assert_eq!(fs::read_dir(&aot_cache_dir).unwrap().count(), 0);
+    let writable = tmp
+        .0
+        .join("PortFactory/Containers/com.portfactory.standalone.coldtest/AotCache");
+    let aot_files: Vec<PathBuf> = fs::read_dir(&writable)
         .unwrap()
         .filter_map(|e| e.ok())
         .map(|e| e.path())
@@ -705,11 +716,12 @@ fn self_contained_app_bundle_cold_launch_with_empty_env() {
     );
 
     // Step C2: Cold-launch `--call-export add_and_tag` with completely empty environment.
-    let call = Command::new(&launcher_bin)
+    let call = Command::new(&bundled_runner)
         .args(["--call-export", "add_and_tag", "--drive-c"])
         .arg(&drive_c_dir)
         .args(["--", "100", "23"])
         .env_clear()
+        .env("TMPDIR", &tmp.0)
         .output()
         .expect("cold-launch --call-export add_and_tag");
     let call_stdout = String::from_utf8_lossy(&call.stdout);
@@ -778,7 +790,17 @@ fn self_contained_app_bundle_cold_launch_with_empty_env() {
             }
         }
 
-        // Re-sign the bundle after Step C1 populated `Contents/Resources/AotCache/*.aot`.
+        // Simulate packaging prewarmed seeds only after proving runtime immutability.
+        assert_eq!(fs::read_dir(&aot_cache_dir).unwrap().count(), 0);
+        assert!(Command::new("codesign")
+            .args(["--verify", "--deep", "--strict"])
+            .arg(&app_dir)
+            .status()
+            .unwrap()
+            .success());
+        for file in &aot_files {
+            fs::copy(file, aot_cache_dir.join(file.file_name().unwrap())).unwrap();
+        }
         #[cfg(target_os = "macos")]
         {
             let sign_opts = MacOsSignOptions::for_identity("-");
@@ -820,6 +842,19 @@ fn self_contained_app_bundle_cold_launch_with_empty_env() {
                 && ro_stderr.contains("Contents/Resources/AotCache"),
             "expected port-runner to load bundled .aot from read-only fallback, stderr:\n{ro_stderr}"
         );
+        // A native child targeting a PE in the protected Game tree can read
+        // the same signed seeds. Loose children still bypass native disk AOT.
+        let child = Command::new(&bundled_runner)
+            .arg("--pe").arg(&pe_path)
+            .args(["--call-export", "add_and_tag", "--", "100", "23"])
+            .env_clear()
+            .env("HOME", tmp.0.join("child_home"))
+            .env("PORT_CHILD_PROCESS", "1")
+            .env("PORT_HEADLESS", "1")
+            .output().unwrap();
+        let log = String::from_utf8_lossy(&child.stderr);
+        assert!(child.status.success() && String::from_utf8_lossy(&child.stdout).contains("returned 0x82"), "{log}");
+        assert!(log.contains("loading cache from read-only fallback"), "{log}");
         let aot_entries_after: Vec<PathBuf> = fs::read_dir(&aot_cache_dir)
             .unwrap()
             .filter_map(|e| e.ok().map(|e| e.path()))

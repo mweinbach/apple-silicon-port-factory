@@ -5,7 +5,7 @@ use anyhow::Result;
 use port_factory::json_output::{exit_codes, steam_scan_data_json, JsonEnvelope};
 use port_factory::launcher::{build_launcher_app_bundle, run_launcher, LauncherOptions};
 use port_factory::steam_library::{
-    apply_post_install, convert_steam_game, convert_steam_game_with_kit, default_apps_dir,
+    apply_post_install, convert_steam_game_with_manifest, convert_steam_game_with_kit, default_apps_dir,
     default_steam_downloads_dir, download_steam_game, find_depot_downloader,
     format_steam_scan_report, install_depot_downloader, port_steam_game,
     resolve_steam_target_app_id, sanitize_game_title, scan_all_steam_libraries,
@@ -198,10 +198,11 @@ pub fn cmd_steam_download(args: &[String]) -> Result<i32> {
 pub fn cmd_steam_port(args: &[String]) -> Result<i32> {
     if args.is_empty() {
         return Err(usage_err(
-            "steam-port requires <APPID_OR_NAME> [--qr | --user ACCOUNT] [--validate] [--skip-download] [--no-static-aot] [--dir DIR] [--out PATH.app] [--copy-to /Volumes/SSD] [--dry-run]",
+            "steam-port requires <APPID_OR_NAME> [--qr | --user ACCOUNT] [--validate] [--skip-download] [--manifest FILE] [--no-static-aot] [--dir DIR] [--out PATH.app] [--copy-to /Volumes/SSD] [--dry-run]",
         ));
     }
     let mut target: Option<String> = None;
+    let mut manifest = None;
     let mut download_dir: Option<PathBuf> = None;
     let mut output_app: Option<PathBuf> = None;
     let mut username = std::env::var("STEAM_USER").ok();
@@ -236,6 +237,7 @@ pub fn cmd_steam_port(args: &[String]) -> Result<i32> {
             }
             "--qr" => use_qr = true,
             "--validate" | "--repair" => validate = true,
+            "--manifest" => manifest = Some(cur.next_path_or_err("--manifest requires FILE")?),
             "--skip-download" => skip_download = true,
             "--no-shaders" => precompile_shaders = false,
             "--no-static-aot" => emit_static_aot = false,
@@ -261,6 +263,7 @@ pub fn cmd_steam_port(args: &[String]) -> Result<i32> {
     let res = port_steam_game(
         &root,
         &SteamPortOptions {
+            manifest,
             target,
             download_dir,
             output_app,
@@ -369,7 +372,8 @@ steam-convert TARGET [--format app|aot-crate|shaders] [--out PATH] [--sign-ident
   By default build from the workspace. TARGET can be a store ID, name or local path.
   Apps link signed ARM64 blocks into port-runner by default. --no-static-aot
   selects the older disk cache and writable JIT. --max-fns N controls the separate
-  prototype Rust translation (off for static apps, otherwise 2000 for workspace builds).
+  prototype Rust translation (off for all apps unless explicitly requested).
+  Use --manifest FILE to supply game settings with or without --shader-kit.
   Development options include --no-shaders, --shader-limit N, --bundle-shader-cache [DIR]
   and --no-host-pso-prewarm. Sealed apps require full replay.
 
@@ -564,7 +568,7 @@ pub fn cmd_steam_convert(args: &[String]) -> Result<i32> {
         shader_limit,
         emit_static_aot,
         max_aot_functions: max_aot_functions.unwrap_or(
-            if shader_kit.is_some() || (format == ConversionFormat::MacOsApp && emit_static_aot) {
+            if format == ConversionFormat::MacOsApp {
                 0
             } else {
                 2000
@@ -579,10 +583,7 @@ pub fn cmd_steam_convert(args: &[String]) -> Result<i32> {
     let res = if let Some(kit) = shader_kit {
         convert_steam_game_with_kit(&kit, manifest.as_deref(), &opts)?
     } else {
-        if manifest.is_some() {
-            return Err(usage_err("--manifest requires --shader-kit"));
-        }
-        convert_steam_game(&workspace_root(), &opts)?
+        convert_steam_game_with_manifest(&workspace_root(), manifest.as_deref(), &opts)?
     };
     let store_tag = match res.store.as_deref() {
         Some(s) => format!("{s}:{}", res.app_id),

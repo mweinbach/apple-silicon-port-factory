@@ -137,6 +137,7 @@ cargo opsdb -- shader-formats
 cargo opsdb -- shader-inspect path/to/shader.spv
 cargo opsdb -- shader-convert path/to/shader.spv --msl-out out.metal --out out.metallib
 cargo opsdb -- precompile-shaders /path/to/Game/
+```
 
 ### Interactive Launcher, Steam Management & `.app` Packaging
 ```sh
@@ -170,7 +171,28 @@ cargo opsdb -- ios-bundle /path/to/Game --out out/ios/Game.ipa --target device -
 cargo opsdb -- optimize-assets /path/to/Game --out /path/to/Game_Optimized \
   --manifest games/alan-wake-2/game.toml --profile compact --dry-run
 ```
-```
+
+### macOS app requirements and runtime state
+
+Both development and sealed apps target Apple Silicon, Metal 4 and macOS 27.0 or later.
+Development builds need a local Apple Metal Shader Converter library. Set
+`METAL_IRCONVERTER_DYLIB` if discovery fails. Legacy DXBC conversion needs
+`libdxilconv.dylib` and Vulkan needs `libMoltenVK.dylib`. Sealed builds omit compiler libraries.
+
+Both `steam-port` and `steam-convert` accept `--manifest FILE`. Use game-relative paths for
+`exe` and `working_dir`. The guest starts in the executable's directory when `working_dir`
+is absent. The `[launch_env]` table supplies guest variables only. Use `--no-static-aot`
+to select disk caching and JIT. Prototype Rust translation requires an explicit positive
+`--max-fns` for app builds.
+
+The packager filters redistributable installers and writes Steam metadata into the
+staged payload. Rebuilding an existing development app requires a volume supporting
+atomic directory exchange. Sealed builds require a new output. Runtime caches and
+the virtual C drive live under
+`~/Library/Application Support/PortFactory/Containers/<bundle-id>/`, or the temporary
+directory without `HOME`. Existing `TRANSLATOR_HOME` and `AW2_DRIVE_C` overrides still apply.
+The bundled caches are read-only seeds. A successful local verification does not
+establish notarization, Steam IPC access or compatibility with a different GPU family.
 
 ### Prototype Static Rust AOT (small C-leaf DLLs only)
 For large games, `x86-runtime`'s ARM64 block JIT + `.aot` machine-code cache is the primary engine.

@@ -59,6 +59,35 @@ impl TempDirGuard {
     }
 }
 
+/// On replacement the old product lands in the staging guard's directory.
+/// Never unlink the last good product, even on volumes without swap support.
+pub(crate) fn publish_app(staged: &Path, output: &Path) -> Result<()> {
+    if !output.try_exists()? {
+        return Ok(fs::rename(staged, output)?);
+    }
+    anyhow::ensure!(
+        output.is_dir() && !output.is_symlink() && output.extension().is_some_and(|s| s == "app"),
+        "expected a regular .app destination"
+    );
+    #[cfg(target_os = "macos")]
+    {
+        use std::ffi::{c_char, CString};
+        unsafe extern "C" {
+            fn renamex_np(from: *const c_char, to: *const c_char, flags: u32) -> i32;
+        }
+        const RENAME_SWAP: u32 = 2;
+        let from = CString::new(staged.as_os_str().as_encoded_bytes())?;
+        let to = CString::new(output.as_os_str().as_encoded_bytes())?;
+        if unsafe { renamex_np(from.as_ptr(), to.as_ptr(), RENAME_SWAP) } != 0 {
+            return Err(std::io::Error::last_os_error())
+                .context("atomically replacing existing app");
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "macos"))]
+    bail!("atomic app replacement requires macOS")
+}
+
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
@@ -680,6 +709,7 @@ fn walk_copy_dir(
     dst_root_canon: &Path,
     skip_canon: Option<&Path>,
     src_has_native_xattrs: bool,
+    skip_installers: bool,
     active_dirs: &mut HashSet<PathBuf>,
     pending_symlinks: &mut Vec<PendingSymlink>,
     report: &mut CopyDirReport,
@@ -737,6 +767,7 @@ fn walk_copy_dir(
                 dst_root_canon,
                 skip_canon,
                 src_has_native_xattrs,
+                skip_installers,
                 active_dirs,
                 pending_symlinks,
                 report,
@@ -744,6 +775,9 @@ fn walk_copy_dir(
             active_dirs.remove(&sp_canon);
             res?;
         } else if ft.is_file() {
+            if skip_installers && crate::storage_opt::macos_installer(&rel_parent.join(&name)) {
+                continue;
+            }
             if is_appledouble_sidecar(&sp, src_has_native_xattrs) {
                 continue;
             }
@@ -777,6 +811,19 @@ pub fn copy_dir_recursive_with_report(
     dst: &Path,
     skip_canon: Option<&Path>,
 ) -> Result<CopyDirReport> {
+    copy_tree(src, dst, skip_canon, false)
+}
+
+pub(crate) fn copy_macos_payload(src: &Path, dst: &Path) -> Result<CopyDirReport> {
+    copy_tree(src, dst, None, true)
+}
+
+fn copy_tree(
+    src: &Path,
+    dst: &Path,
+    skip_canon: Option<&Path>,
+    skip_installers: bool,
+) -> Result<CopyDirReport> {
     let src_root_canon = fs::canonicalize(src)
         .with_context(|| format!("canonicalizing source directory {}", src.display()))?;
     fs::create_dir_all(dst)
@@ -797,6 +844,7 @@ pub fn copy_dir_recursive_with_report(
         &dst_root_canon,
         skip_canon,
         src_has_native_xattrs,
+        skip_installers,
         &mut active_dirs,
         &mut pending_symlinks,
         &mut report,
@@ -1261,24 +1309,9 @@ pub(crate) fn build_host_port_runner(workspace_root: &Path) -> Result<PathBuf> {
     Ok(binary)
 }
 
-/// Build a release `aarch64-apple-darwin` workspace binary (`port-runner`, `dxil-metald`, etc.),
-/// falling back to any pre-existing release/debug artifact if the release build cannot run.
+/// A failed release build must never silently ship an older artifact.
 pub fn find_or_build_release_binary(workspace_root: &Path, bin_name: &str) -> Result<PathBuf> {
-    if let Ok(binary) = build_release_binary(workspace_root, bin_name) {
-        return Ok(binary);
-    }
-    for rel in [
-        format!("target/aarch64-apple-darwin/release/{bin_name}"),
-        format!("target/release/{bin_name}"),
-        format!("target/aarch64-apple-darwin/debug/{bin_name}"),
-        format!("target/debug/{bin_name}"),
-    ] {
-        let p = workspace_root.join(rel);
-        if p.is_file() {
-            return Ok(p);
-        }
-    }
-    bail!("failed to build {bin_name}")
+    build_release_binary(workspace_root, bin_name)
 }
 
 /// A precompiled release must run exactly the current cache reader and helper.

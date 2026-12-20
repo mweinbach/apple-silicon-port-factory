@@ -69,10 +69,8 @@ static TRUSTED_RUNNER: Mutex<TrustedRunnerState> = Mutex::new(TrustedRunnerState
 #[cfg(target_os = "ios")]
 static RUNNER_EXE_IOS: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
 
-/// Minimal platform-necessary host environment keys allowed to propagate from the
-/// immutable startup host environment into child processes spawned by `CreateProcessW`
-/// or host helper tools. Strictly excludes loader/dylib/JIT/AOT/debug override knobs
-/// (e.g. `DYLD_*`, `LD_*`, `PORT_*`, `AW2_*`, `METAL_*`, arbitrary host secrets or markers).
+/// Platform and bundle settings captured before guest execution. Guest
+/// environment blocks are serialized separately and never enter this list.
 const TRUSTED_CHILD_HOST_ENV_KEYS: &[&str] = &[
     "HOME",
     "USER",
@@ -85,7 +83,13 @@ const TRUSTED_CHILD_HOST_ENV_KEYS: &[&str] = &[
     "TZ",
     "TERM",
     "__CF_USER_TEXT_ENCODING",
-    "TRANSLATOR_HOME",
+    "TRANSLATOR_HOME", "AW2_DRIVE_C",
+    "STEAM_APPID", "SteamAppId", "SteamGameId",
+    "PORT_MANIFEST", "PORT_GAME_DIR", "PORT_REGISTRY_TSV", "AW2_REGISTRY_TSV",
+    "PORT_SHADERD", "AW2_SHADERD", "AW2_SHADER_CACHE", "AW2_DXILCONV",
+    "METAL_IRCONVERTER_DYLIB", "PORT_VULKAN_DYLIB", "PORT_VULKAN_SHADER_MODE",
+    "PORT_REQUIRED_SHADER_NAMESPACE", "PORT_LOG_DIR", "AW2_DLL_AOT_DIR",
+    "PORT_AOT", "AW2_DLL_AOT",
 ];
 
 struct TrustedHostEnv {
@@ -113,7 +117,29 @@ where
     let mut port_env_overrides = Vec::new();
 
     for (k, v) in iter {
-        if TRUSTED_CHILD_HOST_ENV_KEYS.contains(&k.as_str()) {
+        if matches!(k.as_str(), "PORT_AOT_DIR" | "AW2_DLL_AOT_DIR" | "PORT_AOT_FALLBACK_DIR")
+            && !v.trim().is_empty()
+        {
+            aot_cache_dirs.push(std::path::PathBuf::from(&v));
+        }
+        if matches!(k.as_str(), "PORT_AOT_DYLIB" | "AW2_AOT_DYLIB") {
+            // Only pass native code from the protected bundle, never loose overrides.
+            if let Some(contents) = std::env::current_exe().ok()
+                .and_then(|p| crate::path::detect_app_bundle_contents(&p))
+            {
+                let frameworks = contents.join("Frameworks");
+                if v.split(':').all(|p| std::path::Path::new(p).canonicalize()
+                    .is_ok_and(|p| p.starts_with(&frameworks) && p.is_file()))
+                {
+                    child_env.push((k, v));
+                }
+            }
+            continue;
+        }
+        if TRUSTED_CHILD_HOST_ENV_KEYS.contains(&k.as_str())
+            || k.starts_with("PORT_SHADER_") || k.starts_with("PORT_PSO_")
+            || k.starts_with("PORT_AOT_")
+        {
             if k == "USER" && !v.is_empty() {
                 user = Some(v.clone());
             }
@@ -131,13 +157,6 @@ where
             let trimmed = v.trim();
             if !trimmed.is_empty() {
                 runner_exe_override = Some(std::path::PathBuf::from(trimmed));
-            }
-            continue;
-        }
-        if matches!(k.as_str(), "PORT_AOT_DIR" | "AW2_DLL_AOT_DIR" | "PORT_AOT_FALLBACK_DIR") {
-            let trimmed = v.trim();
-            if !trimmed.is_empty() {
-                aot_cache_dirs.push(std::path::PathBuf::from(trimmed));
             }
             continue;
         }
@@ -1474,7 +1493,15 @@ mod tests {
             ("HOST_ONLY_MARKER".to_string(), "host-secret-marker".to_string()),
             ("PORT_HEADLESS".to_string(), "1".to_string()),
         ];
-        let snap = capture_trusted_host_env_from(synthetic);
+        let runtime = ["STEAM_APPID", "PORT_REGISTRY_TSV", "AW2_REGISTRY_TSV",
+            "METAL_IRCONVERTER_DYLIB", "PORT_SHADERD", "PORT_AOT_DIR", "PORT_AOT_FALLBACK_DIR",
+            "PORT_SHADER_CACHE", "PORT_PSO_MANIFEST_FALLBACK", "PORT_MANIFEST", "AW2_DRIVE_C"];
+        let snap = capture_trusted_host_env_from(synthetic.into_iter()
+            .chain(runtime.map(|key| (key.to_owned(), "trusted".to_owned()))));
+        for key in runtime {
+            assert!(snap.child_env.contains(&(key.to_owned(), "trusted".to_owned())));
+        }
+        assert!(snap.aot_cache_dirs.contains(&std::path::PathBuf::from("trusted")));
         let keys: Vec<&str> = snap.child_env.iter().map(|(k, _)| k.as_str()).collect();
         assert!(keys.contains(&"HOME"));
         assert!(keys.contains(&"PATH"));

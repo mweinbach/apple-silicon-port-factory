@@ -4,7 +4,7 @@ use crate::bundle_common::TempDirGuard;
 use crate::win32_db::Win32Database;
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn make_temp_dir(tag: &str) -> TempDirGuard {
@@ -361,6 +361,7 @@ fn generates_and_executes_self_contained_launcher_with_empty_env() {
         "PORT_MANIFEST",
         "PORT_SHADERD",
         "AW2_SHADERD",
+        "TRANSLATOR_HOME",
         "PORT_AOT_DIR",
         "AW2_DLL_AOT_DIR",
         "PORT_AOT_FALLBACK_DIR",
@@ -430,14 +431,20 @@ fn generates_and_executes_self_contained_launcher_with_empty_env() {
         fs::canonicalize(env_cold.get("PORT_MANIFEST").unwrap()).unwrap(),
         canon_res.join("game.toml")
     );
-    assert_eq!(
-        fs::canonicalize(env_cold.get("PORT_AOT_DIR").unwrap()).unwrap(),
-        canon_res.join("AotCache")
-    );
-    assert_eq!(
-        fs::canonicalize(env_cold.get("AW2_DLL_AOT_DIR").unwrap()).unwrap(),
-        canon_res.join("AotCache")
-    );
+    assert_eq!(env_cold["PORT_AOT_DIR"], env_cold["AW2_DLL_AOT_DIR"]);
+    for key in ["PORT_AOT_DIR", "PORT_SHADER_CACHE", "TRANSLATOR_HOME"] {
+        let path = Path::new(&env_cold[key]);
+        assert!(
+            path.is_absolute() && !path.starts_with(&canon_res),
+            "{path:?}"
+        );
+        assert!(
+            path.parent()
+                .unwrap()
+                .ends_with("PortFactory/Containers/com.portfactory.steam.12345"),
+            "{path:?}"
+        );
+    }
     assert_eq!(
         fs::canonicalize(env_cold.get("PORT_AOT_FALLBACK_DIR").unwrap()).unwrap(),
         canon_res.join("AotCache")
@@ -468,11 +475,11 @@ fn generates_and_executes_self_contained_launcher_with_empty_env() {
     let env_home = parse_env_dump(&String::from_utf8_lossy(&run_home.stdout));
     assert_eq!(
         PathBuf::from(env_home.get("PORT_AOT_DIR").unwrap()),
-        fake_home.join("Library/Caches/port-factory/aot")
+        fake_home.join("Library/Application Support/PortFactory/Containers/com.portfactory.steam.12345/AotCache")
     );
     assert_eq!(
         PathBuf::from(env_home.get("PORT_SHADER_CACHE").unwrap()),
-        fake_home.join("Translator/ShaderCache")
+        fake_home.join("Library/Application Support/PortFactory/Containers/com.portfactory.steam.12345/ShaderCache")
     );
     assert_eq!(
         fs::canonicalize(env_home.get("PORT_AOT_FALLBACK_DIR").unwrap()).unwrap(),
@@ -505,6 +512,7 @@ fn generates_and_executes_self_contained_launcher_with_empty_env() {
         .env_clear()
         .env("PORT_VULKAN_DYLIB", "/custom/override/libMoltenVK.dylib")
         .env("PORT_MANIFEST", "/custom/override/game.toml")
+        .env("AW2_DRIVE_C", "/custom/drive")
         .env("PORT_AOT_DIR", "/custom/override/aot")
         .output()
         .expect("run compiled launcher with explicit override");
@@ -518,6 +526,7 @@ fn generates_and_executes_self_contained_launcher_with_empty_env() {
         env_override.get("PORT_MANIFEST").map(String::as_str),
         Some("/custom/override/game.toml")
     );
+    assert_eq!(env_override["TRANSLATOR_HOME"], "/custom/drive");
     assert_eq!(
         env_override.get("PORT_AOT_DIR").map(String::as_str),
         Some("/custom/override/aot")
@@ -536,6 +545,23 @@ fn generates_and_executes_self_contained_launcher_with_empty_env() {
         fs::canonicalize(env_no_vk.get("METAL_IRCONVERTER_DYLIB").unwrap()).unwrap(),
         canon_fw.join("libmetalirconverter.dylib")
     );
+
+    let drive = |id: &str| {
+        fs::write(
+            contents_dir.join("Info.plist"),
+            generate_info_plist(id, id, "1"),
+        )
+        .unwrap();
+        let run = Command::new(&launcher_bin)
+            .env_clear()
+            .env("HOME", &fake_home)
+            .output()
+            .unwrap();
+        parse_env_dump(&String::from_utf8_lossy(&run.stdout))["TRANSLATOR_HOME"].clone()
+    };
+    let first = drive("First");
+    assert_ne!(first, drive("Second"));
+    assert_eq!(first, drive("First"));
 
     // 4. Explicit `--aot-info` prints bundled framework, manifest, AotCache, and helper presence cleanly.
     let info = Command::new(&launcher_bin)
@@ -1548,6 +1574,15 @@ fn bundle_verify_checks_acquire_manifest_and_flags_custom_steam_app_id() {
     .unwrap();
 
     let rep1 = verify_app_bundle(&app).unwrap();
+    let bad_exe = |report: &BundleVerifyReport| {
+        report
+            .checks
+            .iter()
+            .any(|c| c.name == "game_executable" && c.status == BundleCheckStatus::Fail)
+    };
+    assert!(bad_exe(&rep1));
+    fs::write(resources.join("Game/MC.exe"), b"not a PE").unwrap();
+    assert!(bad_exe(&verify_app_bundle(&app).unwrap()));
     let find = |r: &BundleVerifyReport, name: &str| {
         r.checks
             .iter()
@@ -1616,6 +1651,69 @@ fn conversion_probes_are_isolated_from_parent_cargo_workspaces() {
     );
 }
 
+// Isolate fixture build outputs and converter discovery from the developer's
+// environment without mutating process-global variables in the test harness.
+fn in_conversion_fixture() -> bool {
+    if std::env::var_os("PORT_TEST_CONVERSION_CHILD").is_some() {
+        return true;
+    }
+    let tmp = make_temp_dir("conversion_fixture");
+    let source = tmp.path().join("fixture.rs");
+    fs::write(&source, "#[no_mangle] pub extern \"C\" fn fixture() {}").unwrap();
+    let lib = tmp.path().join("libmetalirconverter.dylib");
+    assert!(Command::new("rustc")
+        .arg("--crate-type=cdylib")
+        .arg(source)
+        .arg("-o")
+        .arg(&lib)
+        .status()
+        .unwrap()
+        .success());
+    let status = Command::new(std::env::current_exe().unwrap())
+        .arg("--exact")
+        .arg(std::thread::current().name().unwrap())
+        .env("PORT_TEST_CONVERSION_CHILD", "1")
+        .env("CARGO_TARGET_DIR", tmp.path().join("alternate-target"))
+        .env("METAL_IRCONVERTER_DYLIB", lib)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    false
+}
+
+fn probe_workspace(root: &Path, runner: &str) {
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers=['port-loader','dxil-metal']\nresolver='2'\n",
+    )
+    .unwrap();
+    for (pkg, bin, source) in [
+        ("port-loader", "port-runner", runner),
+        (
+            "dxil-metal",
+            "dxil-metald",
+            r#"fn main() {println!("dxil-metald protocol v1");}"#,
+        ),
+    ] {
+        let dir = root.join(pkg);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("Cargo.toml"), format!(
+            "[package]\nname='{pkg}'\nversion='0.1.0'\nedition='2021'\n[[bin]]\nname='{bin}'\npath='main.rs'\n"
+        )).unwrap();
+        fs::write(dir.join("main.rs"), source).unwrap();
+    }
+}
+
+#[test]
+fn failed_release_cannot_fall_back_to_debug() {
+    let tmp = make_temp_dir("release_only");
+    let root = conversion_workspace(&tmp);
+    let debug = root.join("target/aarch64-apple-darwin/debug");
+    fs::create_dir_all(&debug).unwrap();
+    fs::write(debug.join("port-runner"), "stale").unwrap();
+    assert!(crate::bundle_common::find_or_build_release_binary(&root, "port-runner").is_err());
+}
+
 #[test]
 fn steam_convert_surfaces_prewarm_aot_failure_clearly() {
     use crate::win32_db::test_pe_fixture::build_synthetic_pe;
@@ -1623,50 +1721,16 @@ fn steam_convert_surfaces_prewarm_aot_failure_clearly() {
     let tmp = make_temp_dir("prewarm_fail_surface");
     let fake_ws = conversion_workspace(&tmp);
 
-    // Stage tiny fake `port-runner` (exits 1 with a diagnostic stderr error) and `dxil-metald`
-    // in `<fake_ws>/target/aarch64-apple-darwin/release/` so `convert_steam_game` exercises the
-    // real packaging + `--prewarm-aot` failure path without building the enclosing project.
-    let rel_dir = fake_ws.join("target/aarch64-apple-darwin/release");
-    fs::create_dir_all(&rel_dir).unwrap();
-    let fake_runner_rs = tmp.path().join("fake_failing_runner.rs");
-    fs::write(
-        &fake_runner_rs,
+    if !in_conversion_fixture() {
+        return;
+    }
+    probe_workspace(
+        &fake_ws,
         r#"fn main() {
-    eprintln!("port-runner fatal startup error: parsing dbghelp.dll: not a PE32+ image (magic 0x10b)");
-    std::process::exit(1);
-}
-"#,
-    )
-    .unwrap();
-    let fake_runner = rel_dir.join("port-runner");
-    let st1 = Command::new("rustc")
-        .args([
-            "--edition=2021",
-            &fake_runner_rs.to_string_lossy(),
-            "-o",
-            &fake_runner.to_string_lossy(),
-        ])
-        .output()
-        .unwrap();
-    assert!(st1.status.success());
-
-    let fake_shaderd_rs = tmp.path().join("fake_shaderd.rs");
-    fs::write(
-        &fake_shaderd_rs,
-        "fn main() { println!(\"dxil-metald protocol v1\"); }\n",
-    )
-    .unwrap();
-    let fake_shaderd = rel_dir.join("dxil-metald");
-    let st2 = Command::new("rustc")
-        .args([
-            "--edition=2021",
-            &fake_shaderd_rs.to_string_lossy(),
-            "-o",
-            &fake_shaderd.to_string_lossy(),
-        ])
-        .output()
-        .unwrap();
-    assert!(st2.status.success());
+        eprintln!("port-runner fatal startup error: parsing dbghelp.dll: not a PE32+ image (magic 0x10b)");
+        std::process::exit(1);
+    }"#,
+    );
 
     // Synthetic Epic game directory with `port-acquire-manifest.json`, PE32+ EXE importing `v8.dll`,
     // and an isolated `PORT_VERIFY_CACHE_DIR`.
@@ -1705,25 +1769,47 @@ args = "-epicuserid=Default-Epic-User -lang=en"
     )
     .unwrap();
     let out_app = tmp.path().join("Synth Hero.app");
-    let res = convert_steam_game(
-        &fake_ws,
-        &SteamConvertOptions {
-            vulkan: None,
-            precompiled: None,
-            target: game_dir.to_string_lossy().into_owned(),
-            format: ConversionFormat::MacOsApp,
-            output_path: Some(out_app.clone()),
-            precompile_shaders: false,
-            shader_limit: None,
-            emit_static_aot: false,
-            max_aot_functions: 0,
-            bundle_shader_cache_from: None,
-            pso_manifest_from: None,
-            prewarm_host_pso_cache: false,
-            codesign_identity: None,
-        },
-    )
-    .unwrap();
+    let redist = game_dir.join("_CommonRedist");
+    fs::create_dir(&redist).unwrap();
+    for file in [
+        "setup.exe",
+        "oo2core_x64.dll",
+        "zstd.dll",
+        "lz4.dll",
+        "textures.pak",
+    ] {
+        fs::write(redist.join(file), file).unwrap();
+    }
+    let stale = out_app.join("Contents/Resources/ShaderCache/stale.aw2s");
+    fs::create_dir_all(stale.parent().unwrap()).unwrap();
+    fs::write(&stale, "old").unwrap();
+    let mut options = SteamConvertOptions {
+        vulkan: None,
+        precompiled: None,
+        target: game_dir.to_string_lossy().into_owned(),
+        format: ConversionFormat::MacOsApp,
+        output_path: Some(out_app.clone()),
+        precompile_shaders: false,
+        shader_limit: None,
+        emit_static_aot: false,
+        max_aot_functions: 0,
+        bundle_shader_cache_from: None,
+        pso_manifest_from: None,
+        prewarm_host_pso_cache: false,
+        codesign_identity: None,
+    };
+    let res = convert_steam_game(&fake_ws, &options).unwrap();
+    let old_plist = fs::read(out_app.join("Contents/Info.plist")).unwrap();
+    options.codesign_identity = Some("invalid-test-signing-identity".into());
+    assert!(convert_steam_game(&fake_ws, &options).is_err());
+    assert_eq!(
+        fs::read(out_app.join("Contents/Info.plist")).unwrap(),
+        old_plist
+    );
+    assert!(!fs::read_dir(tmp.path())
+        .unwrap()
+        .flatten()
+        .any(|e| e.file_name().to_string_lossy().starts_with(".port-stage-")));
 
     // Clean up any external signing receipt written for this temporary synthetic bundle.
     if let (Some(cache_dir), Some(ref launcher)) = (
@@ -1735,6 +1821,25 @@ args = "-epicuserid=Default-Epic-User -lang=en"
         }
     }
 
+    assert!(!stale.exists());
+    let copied = out_app.join("Contents/Resources/Game/_CommonRedist");
+    assert!(!copied.join("setup.exe").exists());
+    assert!(redist.join("setup.exe").exists());
+    for file in ["oo2core_x64.dll", "zstd.dll", "lz4.dll", "textures.pak"] {
+        assert_eq!(fs::read_to_string(copied.join(file)).unwrap(), file);
+    }
+    assert_eq!(
+        fs::read_dir(out_app.join("Contents/Resources/AOT"))
+            .unwrap()
+            .count(),
+        0
+    );
+    assert!(res
+        .staged_frameworks
+        .metal_irconverter
+        .as_ref()
+        .unwrap()
+        .is_file());
     assert_eq!(res.store.as_deref(), Some("epic"));
     assert_eq!(res.app_id, "deadbeef1234");
     assert!(res.v8_jitless);
@@ -1793,50 +1898,19 @@ fn steam_convert_sanitizes_bundled_acquire_manifests_and_gates_non_steam_numeric
     let tmp = make_temp_dir("sanitize_and_gog_gate");
     let fake_ws = conversion_workspace(&tmp);
 
-    // Stage tiny fake `port-runner` (prints Steam env vars during launch, exits 0 on --prewarm-aot)
-    // and fake `dxil-metald` so `convert_steam_game` runs end-to-end quickly.
-    let rel_dir = fake_ws.join("target/aarch64-apple-darwin/release");
-    fs::create_dir_all(&rel_dir).unwrap();
-    let probe_runner_rs = tmp.path().join("probe_runner.rs");
-    fs::write(
-        &probe_runner_rs,
-        r#"fn main() {
-    for k in ["STEAM_APPID", "SteamAppId", "SteamGameId"] {
-        println!("{k}={}", std::env::var(k).unwrap_or_default());
+    if !in_conversion_fixture() {
+        return;
     }
-}
-"#,
-    )
-    .unwrap();
-    let probe_runner = rel_dir.join("port-runner");
-    let st1 = Command::new("rustc")
-        .args([
-            "--edition=2021",
-            &probe_runner_rs.to_string_lossy(),
-            "-o",
-            &probe_runner.to_string_lossy(),
-        ])
-        .output()
-        .unwrap();
-    assert!(st1.status.success());
-
-    let fake_shaderd_rs = tmp.path().join("fake_shaderd.rs");
-    fs::write(
-        &fake_shaderd_rs,
-        "fn main() { println!(\"dxil-metald protocol v1\"); }\n",
-    )
-    .unwrap();
-    let fake_shaderd = rel_dir.join("dxil-metald");
-    let st2 = Command::new("rustc")
-        .args([
-            "--edition=2021",
-            &fake_shaderd_rs.to_string_lossy(),
-            "-o",
-            &fake_shaderd.to_string_lossy(),
-        ])
-        .output()
-        .unwrap();
-    assert!(st2.status.success());
+    probe_workspace(
+        &fake_ws,
+        r#"fn main() {
+        for k in ["STEAM_APPID", "SteamAppId", "SteamGameId"] {
+            println!("{k}={}", std::env::var(k).unwrap_or_default());
+        }
+    }"#,
+    );
+    let probe_runner = crate::bundle_common::cargo_target_dir(&fake_ws)
+        .join("aarch64-apple-darwin/release/port-runner");
 
     // Synthetic GOG game directory with a NUMERIC non-Steam app_id (`1207658924`) AND
     // unredacted secret flags in `port-acquire-manifest.json`.
@@ -1989,6 +2063,15 @@ fn steam_convert_sanitizes_bundled_acquire_manifests_and_gates_non_steam_numeric
         "{}",
         tampered_check.detail
     );
+
+    // Even --force only bypasses the source report. An invalid copy must
+    // never replace a working export.
+    let export = tmp.path().join("Export.app");
+    fs::create_dir(&export).unwrap();
+    fs::write(export.join("old"), "working").unwrap();
+    let err = export_app_bundle(&out_app, &export, true).unwrap_err();
+    assert!(format!("{err:#}").contains("signature"), "{err:#}");
+    assert_eq!(fs::read_to_string(export.join("old")).unwrap(), "working");
 
     // 4. Positive control: a Steam launcher with `store: Some("steam")` and numeric
     //    `steam_app_id: Some("2357570")` MUST still export all three Steam env vars.
@@ -2396,4 +2479,46 @@ fn entitlements_policy_and_sign_options_enforce_narrow_macos_model() {
     let mismatch_cert =
         validate_target_entitlements("port-runner", true, true, false, &cert_no_hr_meta, &allow_jit);
     assert!(mismatch_cert.iter().any(|s| s.contains("without Hardened Runtime")), "{mismatch_cert:?}");
+}
+
+#[test]
+fn sealed_prewarm_has_no_host_fallback() {
+    let (mut cmd, home) =
+        super::macos_bundle::prewarm_command(Path::new("/usr/bin/env"), true).unwrap();
+    let env = String::from_utf8(cmd.output().unwrap().stdout).unwrap();
+    assert!(env.contains(&format!("HOME={}", home.unwrap().path().display())));
+    assert!(!env.contains("PORT_AOT_FALLBACK_DIR="));
+}
+
+#[test]
+fn steam_metadata_is_only_written_to_the_staged_payload() {
+    let root = make_temp_dir("steam_metadata");
+    let game = root.path().join("Game");
+    let resources = root.path().join("New.app/Contents/Resources");
+    fs::create_dir_all(game.join("Bin")).unwrap();
+    let image = crate::win32_db::test_pe_fixture::build_synthetic_pe(false, &[0xc3], &[], false);
+    fs::write(game.join("Bin/App.exe"), &image).unwrap();
+    let manifest = root.path().join("game.toml");
+    fs::write(
+        &manifest,
+        "[app]\nexe = \"Bin/App.exe\"\nsteam_app_id = \"12345\"\n",
+    )
+    .unwrap();
+    let plan = build_plan::BuildPlan::resolve(
+        &game,
+        build_plan::BuildInput {
+            manifest: Some(&manifest),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    crate::bundle_common::copy_macos_payload(&game, &resources.join("Game")).unwrap();
+    plan.stage_metadata(&resources).unwrap();
+    assert_eq!(
+        fs::read_to_string(resources.join("Game/steam_appid.txt")).unwrap(),
+        "12345\n"
+    );
+    assert_eq!(plan.manifest.working_dir.as_deref(), Some("Bin"));
+    assert_eq!(fs::read_dir(&game).unwrap().count(), 1);
+    assert_eq!(fs::read(game.join("Bin/App.exe")).unwrap(), image);
 }

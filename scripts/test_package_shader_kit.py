@@ -19,7 +19,7 @@ def ar_member(name, payload):
     return header + payload + (b"\n" if len(payload) % 2 else b"")
 
 
-def host_object(*, platform=1, target=14 << 16, repeats=1):
+def host_object(*, platform=1, target=27 << 16, repeats=1):
     command = struct.pack("<6I", 0x32, 24, platform, target, 0x001B0300, 0)
     return (struct.pack("<8I", 0xFEEDFACF, 0x0100000C, 0, 1, repeats, len(command) * repeats, 0, 0)
             + command * repeats)
@@ -80,7 +80,7 @@ class ShaderKitPackage(unittest.TestCase):
         with tempfile.TemporaryDirectory() as scratch:
             host = Path(scratch) / "libport_loader.a"
             prefix = b"!<arch>\n" + ar_member("host.o", host_object(target=11 << 16))
-            for obj in (host_object(platform=2), host_object(target=(14 << 16) + 1),
+            for obj in (host_object(platform=2), host_object(target=(27 << 16) + 1),
                         host_object(target=0), host_object(repeats=0), host_object(repeats=2),
                         host_object()[:32] + struct.pack("<I", 0x24) + host_object()[36:],
                         host_object()[:-4], host_object()[:-4] + struct.pack("<I", 1),

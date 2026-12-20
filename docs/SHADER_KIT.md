@@ -47,9 +47,9 @@ and a new output directory to retry.
 A shader identity alone cannot establish that an older archive will link.
 The build and full distribution checks read every object in
 `libport_loader.a`. Each must target arm64 macOS at or below the static
-runner's 14.0 link target. The kit build sets `MACOSX_DEPLOYMENT_TARGET`
+runner's 27.0 link target. The kit build sets `MACOSX_DEPLOYMENT_TARGET`
 to 11.0 by default to keep native dependencies aligned with Rust even on
-newer SDKs. A sealed app can require a newer OS for its Metal libraries.
+newer SDKs. Both development and sealed apps require macOS 27 for Metal 4 and the default AIR target.
 
 The archive must define `_port_static_runner_main` exactly once in native
 text. The checker reads the Mach-O symbols directly and rejects standalone

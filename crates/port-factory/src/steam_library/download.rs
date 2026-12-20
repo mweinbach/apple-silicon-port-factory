@@ -6,7 +6,7 @@ use super::discovery::{
     extract_json_str_after_colon, known_steam_app_metadata, resolve_steam_target_app_id,
     sanitize_game_title, scan_all_steam_libraries,
 };
-use super::macos_bundle::{convert_steam_game, ConversionFormat, SteamConvertOptions};
+use super::macos_bundle::{convert_game, ConversionFormat, SteamConvertOptions};
 use super::vdf::apply_post_install;
 use super::verify::{format_bundle_verify_report, verify_app_bundle, BundleVerifyReport};
 use crate::bundle_common::{
@@ -242,6 +242,14 @@ pub fn download_steam_game(
     workspace_root: &Path,
     opts: &SteamDownloadOptions,
 ) -> Result<PathBuf> {
+    download_depot(workspace_root, opts, true)
+}
+
+fn download_depot(
+    workspace_root: &Path,
+    opts: &SteamDownloadOptions,
+    prepare: bool,
+) -> Result<PathBuf> {
     let scan = scan_all_steam_libraries(workspace_root)?;
     let default_user = opts
         .username
@@ -393,6 +401,9 @@ pub fn download_steam_game(
         bail!("neither DepotDownloader nor steamcmd is available");
     }
 
+    if !prepare {
+        return Ok(opts.output_dir.clone());
+    }
     let _ = fs::write(
         opts.output_dir.join(".port-factory-game.tsv"),
         format!("app_id\t{}\ntitle\t{}\n", opts.app_id, title),
@@ -409,6 +420,7 @@ pub fn download_steam_game(
 /// Options for the one-command end-to-end Steam -> SSD-portable `.app` workflow (`steam-port`).
 #[derive(Debug, Clone)]
 pub struct SteamPortOptions {
+    pub manifest: Option<PathBuf>,
     pub target: String,
     pub download_dir: Option<PathBuf>,
     pub output_app: Option<PathBuf>,
@@ -477,11 +489,9 @@ pub fn port_steam_game(workspace_root: &Path, opts: &SteamPortOptions) -> Result
                 game_dir.display()
             );
         }
-        println!(
-            "  Step 2        : steam-convert \"{}\" --format app --copy-game --max-fns 0 --out \"{}\"",
-            game_dir.display(),
-            app_bundle.display()
-        );
+        let manifest = opts.manifest.as_ref().map_or(String::new(), |p| format!(" --manifest {p:?}"));
+        let aot = if opts.emit_static_aot { "" } else { " --no-static-aot" };
+        println!("  Step 2        : steam-convert {game_dir:?} --format app{manifest}{aot} --out {app_bundle:?}");
         println!("  Step 3        : bundle-verify \"{}\"", app_bundle.display());
         if let Some(ref dest) = opts.copy_to {
             println!(
@@ -510,7 +520,7 @@ pub fn port_steam_game(workspace_root: &Path, opts: &SteamPortOptions) -> Result
             validate: opts.validate || existing_win_dir.is_some(),
             dry_run: false,
         };
-        download_steam_game(workspace_root, &dl_opts)?;
+        download_depot(workspace_root, &dl_opts, false)?;
     }
 
     let convert_target = if existing_win_dir
@@ -537,7 +547,12 @@ pub fn port_steam_game(workspace_root: &Path, opts: &SteamPortOptions) -> Result
         prewarm_host_pso_cache: opts.precompile_shaders,
         codesign_identity: None,
     };
-    convert_steam_game(workspace_root, &convert_opts)?;
+    convert_game(
+        &super::shader_kit::BuildTools::Workspace(workspace_root),
+        opts.manifest.as_deref(),
+        &convert_opts,
+        Some(app_id),
+    )?;
 
     let verify = verify_app_bundle(&app_bundle)?;
     print!("{}", format_bundle_verify_report(&verify));
@@ -784,6 +799,12 @@ pub fn export_app_bundle(app_path: &Path, dest: &Path, force: bool) -> Result<Pa
         fs::create_dir_all(parent)?;
     }
 
+    dxil_metal::precompiled::ensure_outside_bundle(app_path, &dest_app)?;
+    let output = dest_app;
+    let stage = crate::bundle_common::TempDirGuard::beside(&output)?;
+    let dest_app = stage
+        .path()
+        .join(output.file_name().context("missing export name")?);
     println!(
         "Exporting {} -> {} ...",
         app_path.display(),
@@ -825,26 +846,16 @@ pub fn export_app_bundle(app_path: &Path, dest: &Path, force: bool) -> Result<Pa
 
     #[cfg(target_os = "macos")]
     {
-        match verify_bundle_codesign_fast(&dest_app, true) {
-            Ok(res) if !res.passed => {
-                eprintln!(
-                    "warning: codesign verify on exported bundle {}: {}",
-                    dest_app.display(),
-                    res.detail
-                );
-            }
-            Err(e) => {
-                eprintln!(
-                    "warning: codesign verify on exported bundle {}: {e:#}",
-                    dest_app.display()
-                );
-            }
-            Ok(_) => {}
-        }
+        let result = verify_bundle_codesign_fast(&dest_app, true)?;
+        anyhow::ensure!(
+            result.passed,
+            "exported signature verification failed: {}",
+            result.detail
+        );
     }
-
-    println!("Exported verified bundle to {}", dest_app.display());
-    Ok(dest_app)
+    crate::bundle_common::publish_app(&dest_app, &output)?;
+    println!("Exported bundle to {}", output.display());
+    Ok(output)
 }
 
 fn which_binary(name: &str) -> Option<PathBuf> {

@@ -55,7 +55,7 @@ fi
 host=aarch64-apple-darwin
 # Match rustc's arm64 deployment floor for cc-rs as well. Without an
 # explicit target native dependencies can inherit the build SDK version,
-# even though the app links its static runner for macOS 14.
+# even though the app links its static runner for macOS 27.
 export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-11.0}"
 target=${CARGO_TARGET_DIR:-"$PWD/target"}
 programs="port-factory port-runner dxil-metald d3d12-replay vulkan-program vulkan-store"

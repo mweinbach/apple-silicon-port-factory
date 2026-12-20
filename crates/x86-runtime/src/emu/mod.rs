@@ -295,7 +295,7 @@ pub fn aot_profile_dump() {
 #[cfg(target_arch = "aarch64")]
 pub use aot::{
     aot_cached_preferred_base, aot_prewarm_all_mapped, discover_all_callback_roots,
-    disk_aot_disabled, flush_runtime_callbacks, flush_runtime_lse2, image_fingerprint,
+    disk_aot_disabled, enable_bundled_child_aot, flush_runtime_callbacks, flush_runtime_lse2, image_fingerprint,
     record_lse2_unaligned_pc, record_runtime_callback, set_disk_aot_disabled, AotPrewarmReport,
     CallbackKind, CallbackRoot, ImageFingerprint,
 };

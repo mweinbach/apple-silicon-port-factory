@@ -176,7 +176,7 @@ def check_host_object(stream, end):
         stream.seek(start + length)
     require(stream.tell() == limit and target, "missing macOS deployment target")
     # Match RUNNER_MIN_MACOS in port-factory's macos_bundle.rs.
-    require(target <= (14 << 16), "static host object requires newer than macOS 14.0")
+    require(target <= (27 << 16), "static host object requires newer than macOS 27.0")
 
 
 def check_host_objects(stream):

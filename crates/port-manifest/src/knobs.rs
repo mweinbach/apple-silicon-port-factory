@@ -1092,7 +1092,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "",
         description: "Writable directory for relocatable ARM64 .aot block caches.",
         affects_aot_key: false,
-        crates: &["port-factory", "port-loader", "win32-rt", "x86-runtime"],
+        crates: &["port-factory", "port-loader", "port-manifest", "win32-rt", "x86-runtime"],
     },
     KnobSpec {
         name: "PORT_AOT_DYLIB",
@@ -1110,7 +1110,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "",
         description: "Read-only fallback directory for bundled .aot caches (never written).",
         affects_aot_key: false,
-        crates: &["port-factory", "port-loader", "win32-rt", "x86-runtime"],
+        crates: &["port-factory", "port-loader", "port-manifest", "win32-rt", "x86-runtime"],
     },
     KnobSpec {
         name: "PORT_AOT_GUARD",
@@ -1758,7 +1758,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "0",
         description: "Internal marker indicating a guest-spawned child runner process (disables disk AOT).",
         affects_aot_key: false,
-        crates: &["port-loader", "win32-rt", "x86-runtime"],
+        crates: &["port-factory", "port-loader", "win32-rt", "x86-runtime"],
     },
     KnobSpec {
         name: "PORT_CHILD_PROTECTED_NATIVE",
@@ -2397,7 +2397,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "",
         description: "Override path to libdxilconv.dylib for FXC SM 4/5 -> DXIL conversion.",
         affects_aot_key: false,
-        crates: &["d3d12-metal", "dxil-metal", "port-factory", "port-loader"],
+        crates: &["d3d12-metal", "dxil-metal", "port-factory", "port-loader", "win32-rt"],
     },
     KnobSpec {
         name: "PORT_EH_CHILD",
@@ -2748,7 +2748,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "",
         description: "Host directory containing the target Windows game executable and DLLs.",
         affects_aot_key: false,
-        crates: &["d3d12-metal", "dxil-metal", "pe-image", "port-factory", "port-loader", "wwise-audio"],
+        crates: &["d3d12-metal", "dxil-metal", "pe-image", "port-factory", "port-loader", "win32-rt", "wwise-audio"],
     },
     KnobSpec {
         name: "PORT_GFX_DESC_TABLE_EXACT",
@@ -3738,7 +3738,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "",
         description: "Override directory for boot and runtime log files.",
         affects_aot_key: false,
-        crates: &["port-factory", "port-loader", "x86-runtime"],
+        crates: &["port-factory", "port-loader", "win32-rt", "x86-runtime"],
     },
     KnobSpec {
         name: "PORT_LSTACK_ARENA",
@@ -3765,7 +3765,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "",
         description: "Path to declarative game.toml manifest.",
         affects_aot_key: false,
-        crates: &["port-factory", "port-loader", "port-manifest"],
+        crates: &["port-factory", "port-loader", "port-manifest", "win32-rt"],
     },
     KnobSpec {
         name: "PORT_MAX_DISPLAY_WIDTH",
@@ -4296,7 +4296,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "",
         description: "Additional read-only pipeline recipe directory. Unset it to exclude this input even when automatic cache discovery is disabled.",
         affects_aot_key: false,
-        crates: &["d3d12-metal", "d3d12-replay", "dxil-metal", "port-factory", "port-loader"],
+        crates: &["d3d12-metal", "d3d12-replay", "dxil-metal", "port-factory", "port-loader", "port-manifest", "win32-rt"],
     },
     KnobSpec {
         name: "PORT_PSO_MAX_ARCHIVES",
@@ -4431,7 +4431,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "",
         description: "Internal launcher check. Require a verified shader inventory with this exact namespace.",
         affects_aot_key: false,
-        crates: &["d3d12-metal", "dxil-metal", "port-factory", "port-loader"],
+        crates: &["d3d12-metal", "dxil-metal", "port-factory", "port-loader", "win32-rt"],
     },
     KnobSpec {
         name: "PORT_RETINA",
@@ -4548,7 +4548,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "",
         description: "Override path to out-of-process dxil-metald shader compiler worker.",
         affects_aot_key: false,
-        crates: &["d3d12-metal", "dxil-metal", "port-factory", "port-loader"],
+        crates: &["d3d12-metal", "dxil-metal", "port-factory", "port-loader", "win32-rt"],
     },
     KnobSpec {
         name: "PORT_SHADERD_TIMEOUT_SECS",
@@ -4584,7 +4584,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "",
         description: "Writable Tier-1 shader cache root for .aw2s libraries and metadata. Set 0 or off to disable disk caching.",
         affects_aot_key: false,
-        crates: &["d3d12-metal", "d3d12-replay", "dxil-metal", "port-factory", "port-loader", "win32-rt"],
+        crates: &["d3d12-metal", "d3d12-replay", "dxil-metal", "port-factory", "port-loader", "port-manifest", "win32-rt"],
     },
     KnobSpec {
         name: "PORT_SHADER_CACHE_FALLBACK",
@@ -4593,7 +4593,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "",
         description: "Read-only Tier-1 shader cache root. Set 0, off or none to disable discovery outside sealed bundles. Explicit manifest paths remain separate.",
         affects_aot_key: false,
-        crates: &["d3d12-metal", "d3d12-replay", "dxil-metal", "port-factory", "port-loader", "win32-rt"],
+        crates: &["d3d12-metal", "d3d12-replay", "dxil-metal", "port-factory", "port-loader", "port-manifest", "win32-rt"],
     },
     KnobSpec {
         name: "PORT_SHADER_CACHE_MEM_MB",
@@ -4656,7 +4656,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "",
         description: "Additional read-only Tier-1 request directory containing records.aw2m. Unset it to exclude this explicit input.",
         affects_aot_key: false,
-        crates: &["d3d12-metal", "d3d12-replay", "dxil-metal", "port-factory", "port-loader"],
+        crates: &["d3d12-metal", "d3d12-replay", "dxil-metal", "port-factory", "port-loader", "port-manifest"],
     },
     KnobSpec {
         name: "PORT_SHADER_PROFILE",
@@ -5160,7 +5160,7 @@ pub const KNOBS: &[KnobSpec] = &[
         default: "~/Translator",
         description: "Virtual Windows C:\\ root directory (alias: AW2_DRIVE_C).",
         affects_aot_key: false,
-        crates: &["d3d12-metal", "dxil-metal", "port-factory", "port-loader", "win32-rt"],
+        crates: &["d3d12-metal", "dxil-metal", "port-factory", "port-loader", "port-manifest", "win32-rt"],
     },
 
 ];
@@ -5207,6 +5207,9 @@ mod tests {
     /// Non-knob `PORT_*` string literals used as prefixes or unit-test sentinels.
     const ALLOWED_NON_KNOB_PORT_LITERALS: &[&str] = &[
         "PORT_ENV_",
+        "PORT_AOT_",
+        "PORT_PSO_",
+        "PORT_SHADER_",
         "PORT_LATE_MARKER_TEST",
         "PORT_VK_SHADER", // Vulkan log prefix.
     ];
@@ -5229,7 +5232,7 @@ mod tests {
         // dxil-metal/build.rs supplies this identity to env! at compile time.
         ("PORT_SHADER_BUILD", Build, &["dxil-metal"]),
         // Apple tool settings used by the target probe, timing reports and tests.
-        ("MACOSX_DEPLOYMENT_TARGET", Host, &["dxil-metal"]),
+        ("MACOSX_DEPLOYMENT_TARGET", Host, &["dxil-metal", "port-factory"]),
         ("MTL_DEBUG_LAYER", Host, &["d3d12-metal", "d3d12-replay", "dxil-metal", "port-factory", "port-loader"]),
         ("MTL_SHADER_COMPILER_CACHE_DIR", Host, &["port-loader"]),
         ("MTL_SHADER_VALIDATION", Host, &["d3d12-metal", "d3d12-replay", "dxil-metal", "port-factory", "port-loader"]),
@@ -5342,6 +5345,7 @@ mod tests {
         ("PORT_SM13_TEST_PHASE", TestChild, &["d3d12-metal"]),
         ("PORT_TEST_ACTIVATE_INVENTORY", TestChild, &["dxil-metal"]),
         ("PORT_TEST_GL_CONTEXT_CHILD", TestChild, &["win32-rt"]),
+        ("PORT_TEST_CONVERSION_CHILD", TestChild, &["port-factory"]),
         ("PORT_TEST_GRAPHICS_CHILD", TestChild, &["dxil-metal"]),
         ("PORT_TEST_MESH_CACHE_CHILD", TestChild, &["d3d12-metal"]),
         ("PORT_TEST_NATIVE_CHILD", TestChild, &["d3d12-metal", "d3d12-replay", "dxil-metal", "win32-rt"]),

@@ -21,42 +21,7 @@ pub const ACQUIRE_MANIFEST_SCHEMA_VERSION: u64 = 1;
 
 const OFFLINE_USER: &str = "-epicuserid=Default-Epic-User";
 
-// Match both -flag=value and -flag value with the same credential vocabulary.
-fn secret_name(name: &str) -> bool {
-    let compact = name.to_ascii_lowercase().replace(['-', '_'], "");
-    [
-        "auth",
-        "token",
-        "password",
-        "secret",
-        "cookie",
-        "credential",
-        "exchangecode",
-        "session",
-        "apikey",
-        "epicuserid",
-        "epicusername",
-        "epicaccountid",
-        "epicdisplayname",
-    ]
-    .iter()
-    .any(|word| compact.contains(word))
-        || compact.ends_with("sid")
-        || name.to_ascii_lowercase().starts_with("sid_")
-}
-
-pub(super) fn safe_env_entry(key: &str, value: &str) -> bool {
-    !key.is_empty()
-        && key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
-        && !secret_name(key)
-        && !value.contains(char::is_control)
-        && !value.split_whitespace().any(|part| {
-            let lower = part.to_ascii_lowercase();
-            lower == "bearer"
-                || lower.starts_with("eyj") && part.matches('.').count() == 2
-                || secret_name(part)
-        })
-}
+pub(super) use port_manifest::launch_env::{safe_env_entry, secret_name};
 
 /// One redistributable entry recorded in `port-acquire-manifest.json`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

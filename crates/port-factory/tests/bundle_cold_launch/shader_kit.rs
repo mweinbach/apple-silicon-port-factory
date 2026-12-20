@@ -75,7 +75,7 @@ fn rejects_inconsistent_options_tools_and_manifests_without_publishing() {
         }
     };
     run("--shader-kit kit", "requires a sealed app");
-    run("--manifest x", "--manifest requires --shader-kit");
+    run("--manifest x", "reading x");
     run("--shader-kit --out", "--shader-kit requires a path");
     run(
         "--pso-manifest --shader-kit kit",
