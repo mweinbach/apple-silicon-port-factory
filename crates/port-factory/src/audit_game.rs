@@ -833,12 +833,12 @@ pub fn audit_game_dir(
     let resolved_total =
         resolved_real + resolved_sibling + resolved_partial + resolved_stub + resolved_failing;
     let resolved_pct = if total_imports == 0 {
-        100.0
+        0.0
     } else {
         (resolved_total as f64 * 100.0) / (total_imports as f64)
     };
     let real_pct = if total_imports == 0 {
-        100.0
+        0.0
     } else {
         ((resolved_real + resolved_sibling) as f64 * 100.0) / (total_imports as f64)
     };
@@ -1131,6 +1131,9 @@ fn record_graphics_and_v8_dll(
     }
     if norm_dll.contains("opengl32") {
         detected_apis.insert("OpenGL".to_string());
+    }
+    if norm_dll.contains("d3d8") {
+        detected_apis.insert("D3D8".to_string());
     }
     if norm_dll.contains("d3d9") {
         detected_apis.insert("D3D9".to_string());

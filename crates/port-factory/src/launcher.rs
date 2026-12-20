@@ -1007,7 +1007,7 @@ fn build_state_json(state: &SharedState) -> String {
                         .and_then(|s| s.to_str())
                         .unwrap_or("");
                     format!(
-                        "{{\"app_id\":{},\"name\":{},\"source\":{},\"install_dir\":{},\"size_bytes\":{},\"platform\":{},\"primary_exe\":{},\"is_windows\":{},\"readiness_pct\":{:.1},\"resolved_imports\":{},\"total_imports\":{},\"engine_profile\":{}}}",
+                        "{{\"app_id\":{},\"name\":{},\"source\":{},\"install_dir\":{},\"size_bytes\":{},\"platform\":{},\"primary_exe\":{},\"is_windows\":{},\"compatibility\":{},\"resolved_imports\":{},\"total_imports\":{},\"engine_profile\":{}}}",
                         json_str(&g.app_id),
                         json_str(&g.name),
                         json_str(&g.source.label()),
@@ -1016,7 +1016,7 @@ fn build_state_json(state: &SharedState) -> String {
                         json_str(&g.platform),
                         json_str(exe_name),
                         g.primary_exe.is_some(),
-                        g.readiness_pct(),
+                        serde_json::to_string(&g.compatibility()).unwrap(),
                         g.resolved_imports,
                         g.total_imports,
                         json_str(&g.engine_profile),

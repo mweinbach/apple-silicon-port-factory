@@ -960,12 +960,12 @@ pub fn win32_audit_data_json(audits: &[Win32ImportAudit]) -> JsonValue {
         .sum();
     let total_unresolved: usize = audits.iter().map(|a| a.unresolved.len()).sum();
     let aggregate_pct = if total_imports == 0 {
-        100.0
+        0.0
     } else {
         (total_resolved as f64 * 100.0) / (total_imports as f64)
     };
     let aggregate_real_pct = if total_imports == 0 {
-        100.0
+        0.0
     } else {
         ((total_real + total_sibling) as f64 * 100.0) / (total_imports as f64)
     };
@@ -1694,6 +1694,10 @@ pub fn win32_stats_data_json(entries: &[Win32ApiEntry], search: Option<&str>) ->
         .build()
 }
 
+fn compatibility_json(ratings: &crate::compatibility::Platforms) -> JsonValue {
+    parse_json(&serde_json::to_string(ratings).unwrap()).expect("serialized platform ratings")
+}
+
 /// Structured JSON payload for `port-factory audit-game --json`.
 pub fn audit_game_data_json(
     report: &GameAuditReport,
@@ -1709,6 +1713,7 @@ pub fn audit_game_data_json(
     let m = &report.suggested_manifest;
 
     JsonObj::new()
+        .val("compatibility", compatibility_json(&crate::compatibility::audited(report)))
         .str("game_dir", report.game_dir.display().to_string())
         .opt_str("main_exe", report.main_exe.clone())
         .usize("binaries_scanned", report.binaries_scanned)
@@ -2133,7 +2138,7 @@ pub fn steam_scan_data_json(report: &SteamLibraryScanReport, html_path: Option<&
                             .usize("pe_count", g.pe_count)
                             .usize("total_imports", g.total_imports)
                             .usize("resolved_imports", g.resolved_imports)
-                            .f64("readiness_pct", g.readiness_pct())
+                            .val("compatibility", compatibility_json(&g.compatibility()))
                             .str("engine_profile", g.engine_profile.clone())
                             .build()
                     })

@@ -639,7 +639,7 @@ impl Win32ImportAudit {
     /// Percentage of imports that have any symbol binding (including stubs, failing stubs, and sibling PEs).
     pub fn coverage_pct(&self) -> f64 {
         if self.total_imports == 0 {
-            100.0
+            0.0
         } else {
             (self.resolved_win32 as f64 * 100.0) / (self.total_imports as f64)
         }
@@ -658,7 +658,7 @@ impl Win32ImportAudit {
     /// Percentage of imports backed by real code (`real` builtins + sibling PEs).
     pub fn real_coverage_pct(&self) -> f64 {
         if self.total_imports == 0 {
-            100.0
+            0.0
         } else {
             (self.real_resolved() as f64 * 100.0) / (self.total_imports as f64)
         }

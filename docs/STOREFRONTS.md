@@ -113,3 +113,49 @@ Epic overlay installation records Legendary's overlay path. There is no overlay 
 `launch-args` defaults to sanitized offline output. Only `--fresh-auth` on Epic
 returns a transient exchange code to stdout. Never save that response or pass it to packaging.
 Games requiring Legendary to write an ownership token are rejected in this mode.
+
+## Compatibility and runtime access
+
+```sh
+port-factory compatibility APPID --store steam --json
+port-factory compatibility /path/to/Game --capture /path/to/ShaderCache --boot-report /path/to/Game.boot.json --json
+port-factory compatibility /path/to/Game.exe --runtime-sdk /path/to/Runtime --json
+```
+
+The schema-v1 response carries `data.macos` and `data.ios`. In both library lists and
+`audit-game`, read the same objects under `compatibility`. Each platform has a lowercase
+`tier`, user-facing `reasons`, typed `blockers`, detected `graphics_apis`, optional
+`import_coverage` counts and optional `evidence`. A successful command can report a
+blocked game. Library listings use catalog data and at most a header probe per known
+executable. Run the detail command for CPU, dependency, protection and shader inspection.
+
+| Tier | Meaning |
+| --- | --- |
+| `untested` | No matching observation or static inspection yet |
+| `blocked` | A known obstacle prevents launch or packaging |
+| `experimental` | Static candidate or a run with skipped instructions |
+| `boots` | A recorded run reached startup or a menu |
+| `playable` | Gameplay was observed within the listed limits |
+| `verified` | Explicit verification evidence with zero skipped instructions and no known blockers |
+
+The curated records in `db/compatibility.tsv` describe historical tests on Apple Silicon.
+For the initial records, `aspf_version` identifies the repository snapshot documenting
+the observation. The exact runtime binary and chip model were not recorded. Epic rows
+use the repository profile ID and can also match an Epic catalog title. Blank counts
+mean unknown. The macOS results do not establish iOS support.
+
+A packaged runner writes a sibling `*.boot.json` beside its log on exit. An explicit
+`--report-json` path takes precedence and enables full translated instruction accounting.
+When the interpreter continues after an unsupported instruction, `unimplemented_instructions`
+counts all hits and retains up to 64 distinct samples. `unique_count` counts retained
+samples and `truncated` indicates additional sites. Reports with no platform field
+are treated as macOS. A clean report alone cannot promote a game.
+
+Offline Steam calls return no verified user, license or DLC. Configure a real AppID
+and start Steam for native IPC. For certificate-signed development apps, `steam-port`
+and `steam-convert` accept `--allow-steam-ipc`. This disables library validation for
+the runner process, allowing other third-party libraries too. The launcher, helpers
+and libraries keep their usual signing rules. Sealed and non-Steam builds reject the
+flag. In `bundle-verify --json`, each report's `steam_ipc` describes signing policy
+(`allowed`, `blocked_by_library_validation`, `adhoc` or `not_applicable`). A live
+client connection and ownership still require runtime checks.

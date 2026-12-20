@@ -34,13 +34,10 @@ pub fn write_steam_browser_html(report: &SteamLibraryScanReport, out_path: &Path
     let mut installed_rows = String::new();
     for g in &report.installed_games {
         let size_gb = (g.size_on_disk_bytes as f64) / 1_000_000_000.0;
-        let readiness = g.readiness_pct();
-        let badge_color = if readiness >= 99.0 {
-            "#10b981"
-        } else if readiness >= 85.0 {
-            "#3b82f6"
-        } else {
-            "#f59e0b"
+        let c = g.compatibility();
+        let badge_color = match c.macos.tier {
+            crate::compatibility::CompatibilityTier::Verified | crate::compatibility::CompatibilityTier::Playable => "#10b981",
+            _ => "#f59e0b",
         };
         let exe_name = g
             .primary_exe
@@ -61,11 +58,12 @@ pub fn write_steam_browser_html(report: &SteamLibraryScanReport, out_path: &Path
                         <span class="source-pill">{}</span>
                         <span class="appid-pill">AppID: {}</span>
                     </div>
-                    <span class="readiness-pill" style="background:{badge_color}22;color:{badge_color};border:1px solid {badge_color}55">
-                        {:.1}% Win32 Ready ({}/{})
+                    <span class="compatibility-pill" style="background:{badge_color}22;color:{badge_color};border:1px solid {badge_color}55">
+                        macOS · {:?} / iOS · {:?}
                     </span>
                 </div>
                 <h3>{}</h3>
+                <div>macOS · {}</div><div>iOS · {}</div>
                 <div class="meta-grid">
                     <div><strong>Executable:</strong> <code>{}</code> ({} PE modules)</div>
                     <div><strong>Engine Profile:</strong> {}</div>
@@ -81,10 +79,11 @@ pub fn write_steam_browser_html(report: &SteamLibraryScanReport, out_path: &Path
             html_escape(&g.app_id),
             html_escape(&g.source.label()),
             html_escape(&g.app_id),
-            readiness,
-            g.resolved_imports,
-            g.total_imports,
+            c.macos.tier,
+            c.ios.tier,
             html_escape(&g.name),
+            html_escape(&c.macos.reasons.join(" ")),
+            html_escape(&c.ios.reasons.join(" ")),
             html_escape(exe_name),
             g.pe_count,
             html_escape(&g.engine_profile),
@@ -187,7 +186,7 @@ pub fn format_steam_scan_report(report: &SteamLibraryScanReport) -> String {
     ));
     out.push_str(&format!(
         "  {:18} {:28} {:28} {:>9} {:>12} {}\n",
-        "APPID", "TITLE", "SOURCE", "SIZE", "WIN32 READY", "ENGINE / EXECUTABLE"
+        "APPID", "TITLE", "SOURCE", "SIZE", "macOS", "ENGINE / EXECUTABLE"
     ));
     out.push_str(&format!("  {}\n", "-".repeat(130)));
     for g in &report.installed_games {
@@ -199,12 +198,12 @@ pub fn format_steam_scan_report(report: &SteamLibraryScanReport) -> String {
             .and_then(|s| s.to_str())
             .unwrap_or("macOS.app");
         out.push_str(&format!(
-            "  {:18} {:28} {:28} {:>6.1} GB {:>6.1}% ({}/{}) {} [{}]\n",
+            "  {:18} {:28} {:28} {:>6.1} GB {:>12?} ({}/{}) {} [{}]\n",
             g.app_id,
             truncate_str(&g.name, 27),
             truncate_str(&g.source.label(), 27),
             size_gb,
-            g.readiness_pct(),
+            g.compatibility().macos.tier,
             g.resolved_imports,
             g.total_imports,
             exe_label,

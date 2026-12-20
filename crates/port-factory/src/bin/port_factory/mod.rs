@@ -76,6 +76,7 @@ pub fn usage() -> ! {
            stub-backlog [--write] [--out PATH]  Generate `docs/stub-backlog.md` collecting `docs/stub-backlog.d/*.md`\n\
            stub-diff <BEFORE.json> <AFTER.json> Diff two runtime stub snapshots (or boot report JSONs)\n\
            report-diff <BEFORE.json> <AFTER.json> Diff two `port-runner --report-json` boot reports\n\
+           compatibility <PATH_OR_APP_ID> [--store steam|epic] [--capture DIR] [--boot-report FILE] [--runtime-sdk DIR] [--json]\n\
            audit-game <GAME_DIR_OR_PE> [--exe EXE] [--init-manifest [PATH]] [--force] [--record] [--id ID] [--name NAME] [--json]\n\
                                                 Single-pass game readiness audit (imports by impl_kind, graphics API, anti-tamper, AOT coverage) & pre-filled game.toml\n\
          \n\

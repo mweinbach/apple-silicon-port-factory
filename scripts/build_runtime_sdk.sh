@@ -50,7 +50,7 @@ def copy(name, dest=None):
     shutil.copyfile(regular(Path("."), name), out)
 
 for name in ("win32_apis", "wine12_exports", "ops_x86_to_arm64", "isa_coverage",
-             "shader_formats", "game_profiles", "stub_inventory"):
+             "shader_formats", "game_profiles", "compatibility", "stub_inventory"):
     copy(f"db/{name}.tsv")
 for name in subprocess.check_output(["git", "ls-files", "games/*/game.toml"], text=True).splitlines():
     path = Path(name)

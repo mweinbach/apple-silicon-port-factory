@@ -59,6 +59,15 @@ passed 1,401 guest groups, 25 compiler-generated fixtures and the full exception
 sweep. The [earlier verification](WINE_BINDINGS.md#local-verification-on-13-december-2026)
 also covered the feature-only LDAP probe, Swift host links and simulator smoke test.
 
+### Store compatibility
+
+The [compatibility command](STOREFRONTS.md#compatibility-and-runtime-access)
+reports macOS and iOS independently. The initial [catalog](../db/compatibility.tsv)
+records historical macOS results only. Automatic boot reports include the count
+and up to 64 examples of x86 instructions skipped as no-ops. The Steam bridge
+records five previously silent fallback paths in the stub inventory. A missing
+AppID or unavailable IPC session now fails initialization.
+
 ### Diagnostics delivered in #11 and #12
 
 - The manifest knob registry feeds `[knobs]`, `--knobs` and the AOT cache key. Presentation

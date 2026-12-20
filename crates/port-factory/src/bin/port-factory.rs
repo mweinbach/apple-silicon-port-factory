@@ -104,6 +104,7 @@ fn main() {
         "launcher-app" => steam::cmd_launcher_app(rest),
         "steam-setup" => steam::cmd_steam_setup(rest),
         "steam-scan" | "steam-library" | "steam-browser" => steam::cmd_steam_scan(rest),
+        "compatibility" => scan::cmd_compatibility(rest),
         "store" => Ok(::port_factory::store::cli(rest)),
         "steam-update" => steam::cmd_steam_update(rest),
         "steam-download" => steam::cmd_steam_download(rest),

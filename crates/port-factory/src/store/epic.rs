@@ -94,6 +94,8 @@ impl Epic<'_> {
                 let mut g = game(v, platform)?;
                 let i = &installed[g["app_id"].as_str().unwrap()];
                 g["install_path"] = i["install_path"].clone();
+                g["executable"] = json!(i["executable"].as_str().map(|s|s.replace('\\',"/")));
+                g["installed_version"] = i["version"].clone();
                 g["installed"] = json!(i["install_path"]
                     .as_str()
                     .is_some_and(|s| Path::new(s).is_dir()));

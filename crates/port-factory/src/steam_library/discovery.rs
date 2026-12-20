@@ -71,9 +71,13 @@ pub struct InstalledGameEntry {
 }
 
 impl InstalledGameEntry {
-    pub fn readiness_pct(&self) -> f64 {
+    pub fn compatibility(&self) -> crate::compatibility::Platforms {
+        crate::compatibility::discovered(self)
+    }
+
+    pub fn import_coverage_pct(&self) -> f64 {
         if self.total_imports == 0 {
-            100.0
+            0.0
         } else {
             (self.resolved_imports as f64) * 100.0 / (self.total_imports as f64)
         }
@@ -124,7 +128,7 @@ pub fn known_steam_app_metadata(app_id: u32) -> Option<(&'static str, &'static s
         ),
         2357570 => (
             "Overwatch 2",
-            "BLIZZARD_TANK_DX12 (DX12 -> Metal, 100% Win32 Ready)",
+            "BLIZZARD_TANK_DX12 (DX12 -> Metal)",
         ),
         2767030 => ("Marvel Rivals", "UNREAL_ENGINE_5 (DX12 Ultimate -> Metal)"),
         1151640 => (
@@ -764,6 +768,13 @@ pub(super) fn inspect_game_directory(
         }
     }
 
+    if primary_exe.is_none() && install_dir.is_dir() {
+        let candidates = crate::scanner::collect_windows_exes(install_dir)?;
+        if candidates.iter().any(|p| crate::scanner::is_x86_pe32_exe(p)) {
+            platform = "Windows x86 (PE32)".into();
+            engine_profile = "Unsupported 32-bit executable".into();
+        }
+    }
     Ok(InstalledGameEntry {
         app_id: app_id.to_string(),
         name: name.to_string(),

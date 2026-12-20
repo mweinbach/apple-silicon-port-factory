@@ -181,6 +181,11 @@ impl Request {
             .into_iter()
             .skip(self.offset)
             .take(self.limit.unwrap_or(usize::MAX))
+            .map(|mut game| {
+                let platforms = crate::compatibility::listing(&self.store, &game);
+                game["compatibility"] = json!(platforms);
+                game
+            })
             .collect();
         json!({"store":self.store,"source":source,"is_complete":complete,"warnings":warnings,"total":total,"offset":self.offset,"games":games})
     }

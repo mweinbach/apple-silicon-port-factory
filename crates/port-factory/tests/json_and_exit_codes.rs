@@ -393,6 +393,7 @@ fn audit_and_verify_commands_emit_valid_json_and_canonical_exit_codes() {
         "wine12_exports.tsv",
         "shader_formats.tsv",
         "game_profiles.tsv",
+        "compatibility.tsv",
         "stub_inventory.tsv",
         "isa_coverage.tsv",
         "a64_emitter_matches.tsv",

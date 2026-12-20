@@ -563,6 +563,8 @@ impl StoreBackend for Steam<'_> {
             g["installed"] = json!(install.is_some());
             if let Some(i) = install {
                 g["install_path"] = i["install_path"].clone();
+                g["executable"] = i["executable"].clone();
+                g["version"] = i["version"].clone();
                 if !complete
                     || g["title"]
                         .as_str()

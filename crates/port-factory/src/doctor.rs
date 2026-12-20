@@ -450,6 +450,9 @@ fn check_catalogs(
             .chain(stubs.iter().map(|e| e.file.as_str())),
         win_db.entries.iter().map(|e| e.rust_path.as_str()),
     );
+    if status_doc.is_some() {
+        crate::compatibility::validate_catalog(&fs::read_to_string(db_dir.join("compatibility.tsv"))?)?;
+    }
     if fix && !catalog_errors.is_empty() {
         return Ok(DoctorDbReport {
             items: Vec::new(),

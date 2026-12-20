@@ -29,6 +29,12 @@ pub fn steam_user() -> Option<String> {
         .iter()
         .find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()))
 }
+pub(crate) fn installed_game(store: &str, id: &str) -> Result<Option<Value>> {
+    let request = Request { store: store.into(), op: "list-installed".into(), offline: true, ..Default::default() };
+    let games = execute(&request)?;
+    Ok(games["games"].as_array().and_then(|list| list.iter().find(|g| g["app_id"] == id)).cloned())
+}
+
 fn execute(r: &Request) -> Result<Value> {
     ensure!(home().is_absolute(), "HOME is required");
     if r.op == "install-tool" {

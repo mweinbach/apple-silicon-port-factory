@@ -196,6 +196,21 @@ struct Hits {
 
 pub fn analyze(input: &Path, db: &Path) -> Result<ReadinessReport> {
     let input = input.canonicalize().context("open readiness input")?;
+    if crate::scanner::is_x86_pe32_exe(&input) {
+        let reason = crate::compatibility::PE32_REASON;
+        return Ok(ReadinessReport {
+            text: reason.into(),
+            exit_code: exit_codes::INCOMPATIBLE,
+            data: JsonObj::new()
+                .str("assessment", "blocked")
+                .val("binaries", JsonValue::Array(vec![]))
+                .val("unscanned", JsonValue::Array(vec![]))
+                .val("ranked_findings", JsonValue::Array(vec![
+                    JsonObj::new().str("kind","pe32").str("item",reason).build(),
+                ]))
+                .build(),
+        });
+    }
     let (root, single) = if input.is_file() {
         (input.parent().unwrap(), input.file_name().map(Path::new))
     } else {

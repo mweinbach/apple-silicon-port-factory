@@ -24,6 +24,35 @@ use port_factory::win32_db::{audit_pe_imports, format_audit_report, ImplKind, Wi
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+pub fn cmd_compatibility(args: &[String]) -> Result<i32> {
+    let mut cur = ArgCursor::new(args);
+    let (mut target, mut store, mut capture, mut boot) = (None,None,None,None);
+    let mut json = false;
+    while let Some(arg) = cur.next() {
+        match arg {
+            "--store" => store = Some(cur.next_or_err("expected store")?),
+            "--capture" => capture = Some(cur.next_path_or_err("expected capture directory")?),
+            "--boot-report" => boot = Some(cur.next_path_or_err("expected report JSON")?),
+            "--json" => json = true,
+            val if !val.starts_with('-') && target.is_none() => target = Some(val),
+            _ => return Err(usage_err("invalid compatibility argument")),
+        }
+    }
+    let target = target.ok_or_else(|| usage_err("compatibility requires a path or app ID"))?;
+    let report = port_factory::compatibility::inspect(&workspace_root()?, target, store, capture.as_deref(), boot.as_deref())?;
+    if json {
+        let data = port_factory::json_output::parse_json(&serde_json::to_string(&report)?)
+            .map_err(anyhow::Error::msg)?;
+        return Ok(emit_json(&JsonEnvelope::ok("compatibility", data)));
+    }
+    println!("{}", report.title);
+    for (platform, rating) in [("macOS", report.compatibility.macos), ("iOS", report.compatibility.ios)] {
+        println!("{platform}  {:?}", rating.tier);
+        for reason in rating.reasons { println!("  {reason}"); }
+    }
+    Ok(0)
+}
+
 fn collect_pe_targets_or_err(paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     for p in paths {
@@ -279,6 +308,21 @@ pub fn cmd_audit_game(args: &[String]) -> Result<i32> {
         game_id,
         game_name,
     };
+    let candidates = port_factory::scanner::collect_windows_exes(&game_dir)?;
+    if let Some(exe) = port_factory::audit_game::select_primary_exe(&game_dir, &candidates, opts.main_exe.as_deref())
+        .filter(|exe| port_factory::scanner::is_x86_pe32_exe(exe)) {
+        let reason = port_factory::compatibility::PE32_REASON;
+        if json {
+            let report = port_factory::compatibility::inspect(&root, exe.to_str().context("invalid executable path")?, None, None, None)?;
+            let platforms = port_factory::json_output::parse_json(&serde_json::to_string(&report.compatibility)?)
+                .map_err(anyhow::Error::msg)?;
+            let data = JsonObj::new().str("readiness","BLOCKED").str("main_exe",exe.to_string_lossy())
+                .val("compatibility",platforms).str_array("blockers",[reason]).build();
+            return Ok(emit_json(&JsonEnvelope::with_status("audit-game", exit_codes::INCOMPATIBLE, data, Some(reason.into()))));
+        }
+        println!("{reason}");
+        return Ok(exit_codes::INCOMPATIBLE);
+    }
     let report = audit_game_dir(&game_dir, &db, &opts)?;
 
     let mut manifest_written: Option<PathBuf> = None;

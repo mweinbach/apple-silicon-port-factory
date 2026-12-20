@@ -26,6 +26,7 @@ pub mod anticheat;
 pub mod aot;
 pub mod aot_coverage;
 pub mod audit_game;
+pub mod compatibility;
 pub mod bench;
 pub mod boot_triage;
 pub mod bundle_codesign;

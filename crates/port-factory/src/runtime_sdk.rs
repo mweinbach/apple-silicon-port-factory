@@ -196,6 +196,7 @@ pub fn verify(root: &Path) -> Result<Manifest> {
         "db/wine12_exports.tsv",
         "db/shader_formats.tsv",
         "db/game_profiles.tsv",
+        "db/compatibility.tsv",
         "db/stub_inventory.tsv",
         "ios/PortHost/PortHost.xcodeproj/project.pbxproj",
         "ios/PortHost/Info.plist",
@@ -213,6 +214,7 @@ pub fn verify(root: &Path) -> Result<Manifest> {
             "missing required SDK entry {name}"
         );
     }
+    crate::compatibility::validate_catalog(&fs::read_to_string(root.join("db/compatibility.tsv"))?)?;
     ensure!(
         m.files
             .keys()

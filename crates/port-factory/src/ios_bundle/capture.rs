@@ -315,6 +315,13 @@ impl Summary {
             self.issue("missing blob", h);
         }
     }
+    pub(crate) fn compatibility_issue(&self) -> Option<String> {
+        if !self.issues.is_empty() {
+            return Some(self.issues.keys().take(3).cloned().collect::<Vec<_>>().join(", "));
+        }
+        (self.ios_supported == 0).then(|| "empty shader capture".into())
+    }
+
     pub(super) fn require_supported(&self) -> Result<()> {
         ensure!(
             self.issues.is_empty(),

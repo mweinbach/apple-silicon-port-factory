@@ -103,6 +103,11 @@ fn steam_scopes_clients_and_caches_without_truncation() {
     );
     assert_eq!(first["total"], 2);
     assert_eq!(first["games"][0]["app_id"], "777");
+    for platform in ["macos", "ios"] {
+        let rating = &first["games"][0]["compatibility"][platform];
+        assert_eq!(rating["tier"], "untested");
+        assert_eq!(rating["reasons"][0], "Not installed; static inspection pending");
+    }
     let mut cmd = command(h, "status --store steam --offline");
     cmd.env("STEAM_USER", "first")
         .env("PORT_STEAM_USER", "second");
@@ -122,7 +127,12 @@ fn steam_scopes_clients_and_caches_without_truncation() {
     fs::create_dir_all(lib.join("steamapps/common/Folder")).unwrap();
     put(h.join("Games/PortFactory/Steam/Old/steam_appid.txt"), "88");
     put(h.join("Games/PortFactory/steam/New/steam_appid.txt"), "89");
-    assert_eq!(call(h, "list-installed --store steam")["total"], 3);
+    let installed = call(h, "list-installed --store steam");
+    assert_eq!(installed["total"], 3);
+    for game in installed["games"].as_array().unwrap() {
+        assert_eq!(game["compatibility"]["macos"]["tier"], "untested");
+        assert!(game["compatibility"]["ios"]["import_coverage"].is_null());
+    }
 }
 
 #[test]
@@ -174,6 +184,7 @@ esac"#,
     );
     let v = call(h, "list-owned --store epic");
     assert_eq!(v["games"][0]["version"], "2");
+    assert_eq!(v["games"][0]["compatibility"]["ios"]["tier"], "untested");
     assert_eq!(v["games"][0]["dlcs"][0]["app_id"], "addon");
     let events = self::rows(
         command(h, "download game --store epic --progress-json"),

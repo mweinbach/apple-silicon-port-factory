@@ -35,7 +35,7 @@ pub use middleware::{
     MiddlewareVersionSpec, MIDDLEWARE_CATALOG,
 };
 pub use plugins::{
-    collect_x64_pe_files, discover_bundled_plugins, has_pe_extension, has_plugin_extension,
+    collect_windows_exes, is_x86_pe32_exe, collect_x64_pe_files, discover_bundled_plugins, has_pe_extension, has_plugin_extension,
     is_valid_x64_pe_file, probe_x64_pe_file, PeDiscoveryOptions, PeHeaderProbe,
     PE_BINARY_EXTENSIONS, PLUGIN_LIBRARY_EXTENSIONS,
 };

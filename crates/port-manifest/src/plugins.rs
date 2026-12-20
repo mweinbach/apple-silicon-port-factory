@@ -110,6 +110,14 @@ fn is_skipped_dir_name(name: &str) -> bool {
 /// so huge non-PE asset blobs or wrong-architecture binaries are rejected without ever
 /// reading the full file into memory.
 pub fn probe_x64_pe_file(path: &Path) -> Option<PeHeaderProbe> {
+    let (hdr, file_len, e_lfanew) = pe_header(path)?;
+    if u16::from_le_bytes([hdr[4], hdr[5]]) != IMAGE_FILE_MACHINE_AMD64 {
+        return None;
+    }
+    parse_x64_header(hdr, file_len, e_lfanew)
+}
+
+fn pe_header(path: &Path) -> Option<([u8; 136], u64, u64)> {
     let mut f = File::open(path).ok()?;
     let meta = f.metadata().ok()?;
     if !meta.is_file() {
@@ -144,10 +152,19 @@ pub fn probe_x64_pe_file(path: &Path) -> Option<PeHeaderProbe> {
         return None;
     }
 
-    let machine = u16::from_le_bytes([hdr[4], hdr[5]]);
-    if machine != IMAGE_FILE_MACHINE_AMD64 {
-        return None;
-    }
+    Some((hdr, file_len, e_lfanew))
+}
+
+pub fn is_x86_pe32_exe(path: &Path) -> bool {
+    pe_header(path).is_some_and(|(hdr, _, _)| {
+        hdr[4..6] == 0x014cu16.to_le_bytes()
+            && hdr[24..26] == 0x010bu16.to_le_bytes()
+            && u16::from_le_bytes([hdr[22], hdr[23]]) & IMAGE_FILE_DLL == 0
+    })
+}
+
+fn parse_x64_header(hdr: [u8; 136], file_len: u64, e_lfanew: u64) -> Option<PeHeaderProbe> {
+    let machine = IMAGE_FILE_MACHINE_AMD64;
     let num_sections = u16::from_le_bytes([hdr[6], hdr[7]]);
     let size_of_opt = u16::from_le_bytes([hdr[20], hdr[21]]) as u64;
     let characteristics = u16::from_le_bytes([hdr[22], hdr[23]]);
@@ -210,12 +227,24 @@ pub fn is_valid_x64_pe_file(path: &Path) -> bool {
 /// `.dll`, `.pyd`, `.node`, `.ocx`) are opened, and each candidate is validated using
 /// [`probe_x64_pe_file`] (reading at most 200 bytes).
 pub fn collect_x64_pe_files(target: &Path, opts: &PeDiscoveryOptions) -> std::io::Result<Vec<PathBuf>> {
+    collect_matching(target, opts, is_valid_x64_pe_file)
+}
+
+/// Include PE32 launch candidates for diagnosis only. Never pass these to the loader.
+pub fn collect_windows_exes(target: &Path) -> std::io::Result<Vec<PathBuf>> {
+    collect_matching(target, &PeDiscoveryOptions::default(), |p| {
+        p.extension().is_some_and(|s| s.eq_ignore_ascii_case("exe"))
+            && (is_valid_x64_pe_file(p) || is_x86_pe32_exe(p))
+    })
+}
+
+fn collect_matching(target: &Path, opts: &PeDiscoveryOptions, matches: fn(&Path) -> bool) -> std::io::Result<Vec<PathBuf>> {
     let mut out = Vec::new();
     if !target.exists() {
         return Ok(out);
     }
     if target.is_file() {
-        if is_valid_x64_pe_file(target) {
+        if matches(target) {
             out.push(target.to_path_buf());
         }
         return Ok(out);
@@ -237,6 +266,7 @@ pub fn collect_x64_pe_files(target: &Path, opts: &PeDiscoveryOptions) -> std::io
         &mut visited_dirs,
         &mut seen_files,
         &mut out,
+        matches,
     );
     out.sort();
     Ok(out)
@@ -250,6 +280,7 @@ fn walk_pe_dir(
     visited_dirs: &mut HashSet<PathBuf>,
     seen_files: &mut HashSet<PathBuf>,
     out: &mut Vec<PathBuf>,
+    matches: fn(&Path) -> bool,
 ) {
     if out.len() >= opts.max_files {
         return;
@@ -282,7 +313,7 @@ fn walk_pe_dir(
             } else {
                 has_plugin_extension(&p)
             };
-            if ext_ok && seen_files.insert(canon) && is_valid_x64_pe_file(&p) {
+            if ext_ok && seen_files.insert(canon) && matches(&p) {
                 out.push(p);
             }
             continue;
@@ -308,6 +339,7 @@ fn walk_pe_dir(
                     visited_dirs,
                     seen_files,
                     out,
+                    matches,
                 );
             }
             continue;
@@ -321,7 +353,7 @@ fn walk_pe_dir(
             if !ext_ok {
                 continue;
             }
-            if !is_valid_x64_pe_file(&p) {
+            if !matches(&p) {
                 continue;
             }
             let dedup_key = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
