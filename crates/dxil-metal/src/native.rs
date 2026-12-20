@@ -272,7 +272,11 @@ pub fn native_namespace(tools: &MetalToolchain) -> String {
     recorded_native_namespace(env!("PORT_SHADER_BUILD"), tools.fingerprint())
 }
 
-pub(crate) fn recorded_native_namespace(build: &str, tools: u128) -> String {
+/// Producer identity independent of deployment target and installed Metal tools.
+pub const COMPILER_ID: &str = env!("PORT_SHADER_BUILD");
+pub const SDK_SHADER_ABI: &str = concat!("aspf-shader-v1:", env!("PORT_SHADER_BUILD"));
+
+pub fn recorded_native_namespace(build: &str, tools: u128) -> String {
     recorded_native_namespace_for(build, tools, crate::native_dxil::Profile::Strict)
 }
 

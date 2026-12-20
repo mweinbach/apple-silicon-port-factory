@@ -148,7 +148,7 @@ fn default_dir() -> PathBuf {
             }
         }
     }
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../out/symbols")
+    port_manifest::bundle_paths::development_output().unwrap_or_default().join("symbols")
 }
 
 fn load_all() -> Symbols {

@@ -1246,9 +1246,8 @@ fn crash_dir() -> std::path::PathBuf {
     if let Some(p) = std::env::var_os("PORT_CRASH_DIR").or_else(|| std::env::var_os("AW2_CRASH_DIR")) {
         return p.into();
     }
-    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    if repo_root.join("Cargo.toml").is_file() {
-        return repo_root.join("out/crash");
+    if let Some(out) = port_manifest::bundle_paths::development_output() {
+        return out.join("crash");
     }
     let log_dir_name = crate::config::app_config().log_dir_name;
     if let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) {

@@ -213,10 +213,9 @@ fn cfg() -> &'static Config {
         } else if cfg!(test) {
             None
         } else {
-            let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
             let log_dir_name = crate::config::app_config().log_dir_name;
-            let dir = if repo_root.join("Cargo.toml").is_file() {
-                repo_root.join("out/hitch")
+            let dir = if let Some(out) = port_manifest::bundle_paths::development_output() {
+                out.join("hitch")
             } else if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
                 home.join("Library/Logs").join(&log_dir_name).join("hitch")
             } else {

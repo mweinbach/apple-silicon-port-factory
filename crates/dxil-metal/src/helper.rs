@@ -1079,15 +1079,19 @@ pub fn find_helper() -> Option<PathBuf> {
             }
         }
     }
-    let ws_target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
-    let mut ws_cands = Vec::new();
-    for profile in ["release", "debug"] {
-        ws_cands.push(ws_target.join(profile).join(HELPER_NAME));
-        ws_cands.push(ws_target.join("aarch64-apple-darwin").join(profile).join(HELPER_NAME));
+    // Only development binaries under Cargo's target tree can use other profiles.
+    if let Some(target) = std::env::current_exe().ok().and_then(|p| {
+        p.ancestors().find(|dir| dir.ends_with("target")).map(Path::to_owned)
+    }) {
+        let mut built = Vec::new();
+        for profile in ["release", "debug"] {
+            built.push(target.join(profile).join(HELPER_NAME));
+            built.push(target.join("aarch64-apple-darwin").join(profile).join(HELPER_NAME));
+        }
+        built.retain(|p| p.is_file());
+        built.sort_by_key(|p| std::cmp::Reverse(p.metadata().and_then(|m| m.modified()).ok()));
+        cands.extend(built);
     }
-    ws_cands.retain(|p| p.is_file());
-    ws_cands.sort_by_key(|p| std::cmp::Reverse(p.metadata().and_then(|m| m.modified()).ok()));
-    cands.extend(ws_cands);
     cands.into_iter().find(|p| p.is_file())
 }
 

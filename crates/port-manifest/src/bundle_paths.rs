@@ -1,9 +1,16 @@
-// Shared by the standalone launcher template and direct port-runner launches.
+// Shared by the standalone launcher and direct port-runner launches.
 // Only the read-only fallbacks may point into Resources.
 use std::{
     env,
     path::{Path, PathBuf},
 };
+
+/// Local diagnostics are a checkout convenience only for Cargo-built binaries.
+pub fn development_output() -> Option<PathBuf> {
+    let exe = env::current_exe().ok()?;
+    let root = exe.ancestors().find(|p| p.ends_with("target"))?.parent()?;
+    root.join("Cargo.toml").is_file().then(|| root.join("out"))
+}
 
 pub fn runtime_paths(contents: &Path, fallback_id: &str) -> Vec<(&'static str, PathBuf)> {
     let plist = std::fs::read_to_string(contents.join("Info.plist")).unwrap_or_default();

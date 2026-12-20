@@ -8,6 +8,20 @@
 //! `x86-runtime`'s ARM64/NEON block JIT and persistent `.aot` cache.
 #![cfg_attr(test, allow(linker_messages))]
 
+// Inspectable without executing a foreign target or loading an archive.
+#[used]
+static SDK_SHADER_ABI: &str = dxil_metal::native::SDK_SHADER_ABI;
+// A descriptor change requires updating both ends of the SDK contract.
+const _: () = assert!(x86_runtime::emu::exec_mem::STATIC_AOT_DESC_VERSION == 6);
+#[used]
+static SDK_LOADER_ABI: &str = if cfg!(target_os = "macos") {
+    "aspf-loader-aot6:macos"
+} else if cfg!(target_env = "sim") {
+    "aspf-loader-aot6:ios-sim"
+} else {
+    "aspf-loader-aot6:ios-device"
+};
+
 win64_abi::win64_mods! {
     mod builtin_image;
     mod hooks;
