@@ -215,11 +215,65 @@ fn report_unimplemented(ip: u64, mn: Mnemonic, ins: &Instruction, cpu: &Cpu) {
         }
         win32_rt::process::exit_process(EXIT_UNIMPL_OP);
     }
-    static SEEN: std::sync::Mutex<Option<std::collections::HashSet<u64>>> = std::sync::Mutex::new(None);
-    let mut g = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    if g.get_or_insert_with(Default::default).insert(ip) {
+    let fresh = UNIMPLEMENTED.lock().unwrap_or_else(|e| e.into_inner()).record(ip, *ins);
+    if fresh {
         log::error!("emu: UNIMPLEMENTED mnemonic {mn:?} at {ip:#x} `{ins}`");
     }
+}
+
+#[derive(Default)]
+struct NoOpHits {
+    total: u64,
+    truncated: bool,
+    sites: Vec<(u64, Instruction)>,
+}
+
+impl NoOpHits {
+    fn record(&mut self, ip: u64, ins: Instruction) -> bool {
+        self.total += 1;
+        if self.sites.contains(&(ip, ins)) {
+            return false;
+        }
+        if self.sites.len() == 64 {
+            self.truncated = true;
+            return false;
+        }
+        self.sites.push((ip, ins));
+        true
+    }
+}
+
+static UNIMPLEMENTED: std::sync::LazyLock<std::sync::Mutex<NoOpHits>> =
+    std::sync::LazyLock::new(Default::default);
+
+#[derive(Default)]
+pub struct UnimplementedInstructions {
+    pub total_hits: u64,
+    pub truncated: bool,
+    pub samples: Vec<(u64, String, String)>,
+}
+
+pub fn unimplemented_instructions() -> UnimplementedInstructions {
+    let hits = UNIMPLEMENTED.lock().unwrap_or_else(|e| e.into_inner());
+    UnimplementedInstructions {
+        total_hits: hits.total,
+        truncated: hits.truncated,
+        samples: hits.sites.iter().map(|(ip, ins)| {
+            (*ip, format!("{:?}", ins.mnemonic()), ins.to_string())
+        }).collect(),
+    }
+}
+
+#[test]
+fn bounded_no_op_hits() {
+    let mut hits = NoOpHits::default();
+    for ip in 0..65 {
+        assert_eq!(hits.record(ip, Instruction::default()), ip < 64);
+        assert!(!hits.record(ip, Instruction::default()));
+    }
+    assert_eq!(hits.total, 130);
+    assert_eq!(hits.sites.len(), 64);
+    assert!(hits.truncated);
 }
 
 /// Compare a shadow CPU (fast path) against the real CPU (generic path).

@@ -2304,9 +2304,21 @@ fn run_with_args(mut args: Args, embedded_host: bool, linked_static: bool) -> an
     w::process::init_trusted_host_env();
     w::process::lock_trusted_runner();
     w::process::init_exit_code_channel();
-    if let Some(ref rpath) = args.report_json {
+    // Exact translated counts disable cross-tier chaining. Reserve that cost
+    // for explicit diagnostics, even when we automatically write a boot report.
+    if args.report_json.is_some() {
+        x86_runtime::emu::enable_translated_accounting();
+    }
+    let packaged_report = || {
+        let exe = std::env::current_exe().ok()?;
+        if !embedded_host && !exe.parent()?.ends_with("Contents/MacOS") {
+            return None;
+        }
+        Some(BOOT_LOG_PATH.get()?.with_extension("boot.json"))
+    };
+    if let Some(rpath) = args.report_json.clone().or_else(packaged_report) {
         boot_report::configure(
-            rpath.clone(),
+            rpath,
             args.exe.clone(),
             args.game_dir.display().to_string(),
             args.manifest_path.as_ref().map(|p| p.display().to_string()),

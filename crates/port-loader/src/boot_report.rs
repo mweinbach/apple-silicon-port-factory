@@ -42,7 +42,6 @@ pub fn configure(path: PathBuf, exe: String, game_dir: String, manifest: Option<
         started_at,
     });
     drop(g);
-    x86_runtime::emu::enable_translated_accounting();
     win32_rt::process::register_exit_hook(write_exit_report);
 }
 
@@ -179,6 +178,7 @@ pub fn write_report_with_override(
     let mut out = String::new();
     let _ = writeln!(out, "{{");
     let _ = writeln!(out, "  \"schema_version\": 1,");
+    let _ = writeln!(out, "  \"platform\": \"{}\",", std::env::consts::OS);
     let _ = writeln!(out, "  \"target\": {{");
     let _ = writeln!(out, "    \"exe\": {},", json_quote(&exe));
     let _ = writeln!(out, "    \"game_dir\": {},", json_quote(&game_dir));
@@ -242,6 +242,13 @@ pub fn write_report_with_override(
     let _ = writeln!(out, "    \"static_aot_bytes\": {}", tiers.static_aot_bytes);
     let _ = writeln!(out, "  }},");
 
+    let hits = x86_runtime::emu::unimplemented_instructions();
+    if hits.total_hits > 0 {
+        log::warn!("{} unimplemented x86 instructions continued as no-ops", hits.total_hits);
+    }
+    let _ = writeln!(out, "  \"unimplemented_instructions\": {},", instruction_json(&hits));
+
+    let _ = writeln!(out, "  \"translated_accounting\": {},", x86_runtime::emu::translated_accounting_enabled());
     // Strict AOT fallback accounting (`PORT_AOT_STRICT=report|fail`)
     let _ = writeln!(out, "  \"aot_fallbacks\": {{");
     let _ = writeln!(
@@ -370,6 +377,25 @@ pub fn write_report_with_override(
     } else {
         log::info!("boot_report: wrote {}", path.display());
     }
+}
+
+fn instruction_json(hits: &x86_runtime::emu::UnimplementedInstructions) -> String {
+    let samples = hits.samples.iter().map(|(ip, mnemonic, text)| {
+        format!(r#"{{"ip":{ip},"mnemonic":{},"text":{}}}"#, json_quote(mnemonic), json_quote(text))
+    }).collect::<Vec<_>>();
+    format!(r#"{{"total_hits":{},"unique_count":{},"truncated":{},"samples":[{}]}}"#,
+        hits.total_hits, samples.len(), hits.truncated, samples.join(","))
+}
+
+#[cfg(all(test, feature = "cli"))]
+#[test]
+fn instruction_report_json() {
+    let raw = instruction_json(&x86_runtime::emu::UnimplementedInstructions {
+        total_hits: 2, truncated: false, samples: vec![(123, "Test".into(), "a\"b".into())],
+    });
+    let v = port_factory::json_output::parse_json(&raw).unwrap();
+    assert_eq!(v.get("total_hits").unwrap().as_u64(), Some(2));
+    assert_eq!(v.get("unique_count").unwrap().as_u64(), Some(1));
 }
 
 fn json_quote(s: &str) -> String {

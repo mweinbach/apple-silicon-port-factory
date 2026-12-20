@@ -309,7 +309,9 @@ fn guest_unimpl_op_fails_loudly_and_supports_opt_out() {
     );
 
     // 3. Explicit --no-fail-on-unimpl-op continues as no-op -> exit 0.
-    let res_cli_off = run_in_port_runner(tmp.path(), &exe, &["--no-fail-on-unimpl-op"], &[]);
+    let boot = tmp.path().join("boot.json");
+    let res_cli_off = run_in_port_runner(tmp.path(), &exe,
+        &["--no-fail-on-unimpl-op", "--report-json", boot.to_str().unwrap()], &[]);
     assert_eq!(
         res_cli_off.exit_code,
         Some(0),
@@ -321,6 +323,13 @@ fn guest_unimpl_op_fails_loudly_and_supports_opt_out() {
         "guest did not continue past unimpl op with --no-fail-on-unimpl-op:\n{}",
         res_cli_off.log
     );
+
+    let raw = std::fs::read_to_string(boot).unwrap();
+    let report = port_factory::json_output::parse_json(&raw).unwrap();
+    let hits = report.get("unimplemented_instructions").unwrap();
+    assert_eq!(hits.get("total_hits").unwrap().as_u64(), Some(1));
+    let samples = hits.get("samples").unwrap().as_array().unwrap();
+    assert_eq!(samples[0].get("mnemonic").unwrap().as_str(), Some("Rdpkru"));
 
     // 4. PORT_FAIL_ON_UNIMPL_OP=0 (without CLI flag) continues as no-op -> exit 0.
     let res_env_off = run_in_port_runner(
