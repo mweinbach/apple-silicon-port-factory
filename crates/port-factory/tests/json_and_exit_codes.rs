@@ -390,6 +390,7 @@ fn audit_and_verify_commands_emit_valid_json_and_canonical_exit_codes() {
     for tsv in [
         "ops_x86_to_arm64.tsv",
         "win32_apis.tsv",
+        "wine12_exports.tsv",
         "shader_formats.tsv",
         "game_profiles.tsv",
         "stub_inventory.tsv",
