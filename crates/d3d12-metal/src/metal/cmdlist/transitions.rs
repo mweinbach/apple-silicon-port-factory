@@ -3,7 +3,9 @@
 //! need not wait on the original writer or reader (MTL4CommandEncoder.h,
 //! barrierAfterEncoderStages:beforeEncoderStages:visibilityOptions:).
 use super::state::{Barrier, D3D12_READ_ONLY_MASK};
+use crate::metal::resource::U64MixHasher;
 use std::collections::HashMap;
+use std::hash::BuildHasherDefault;
 
 struct Source {
     state: u32,
@@ -40,7 +42,7 @@ impl Source {
 /// space across list resets and avoid allocating a vector per resource.
 #[derive(Default)]
 pub(super) struct TransitionHistory {
-    latest: HashMap<usize, usize>,
+    latest: HashMap<usize, usize, BuildHasherDefault<U64MixHasher>>,
     // Avoid a second hash lookup for every named resource.
     wildcard: Option<usize>,
     sources: Vec<Source>,

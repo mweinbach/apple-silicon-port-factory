@@ -376,6 +376,9 @@ struct SlConsts {
     camera_motion_included: Option<bool>,
     reset: bool,
     motion_vectors_jittered: bool,
+    camera_near: Option<f32>,
+    camera_far: Option<f32>,
+    camera_fov_deg: Option<f32>,
 }
 
 #[derive(Default)]
@@ -558,6 +561,10 @@ unsafe fn read_sl_constants(ptr: *const c_void) -> SlConsts {
         camera_motion_included,
         reset: raw.reset == SL_BOOL_TRUE,
         motion_vectors_jittered: raw.motion_vectors_jittered == SL_BOOL_TRUE,
+        camera_near: is_valid_sl_float(raw.camera_near).then_some(raw.camera_near),
+        camera_far: is_valid_sl_float(raw.camera_far).then_some(raw.camera_far),
+        camera_fov_deg: (is_valid_sl_float(raw.camera_fov) && raw.camera_fov > 0.05)
+            .then(|| if raw.camera_fov <= std::f32::consts::PI { raw.camera_fov.to_degrees() } else { raw.camera_fov }),
     }
 }
 
@@ -1352,6 +1359,9 @@ where
         motion_origin: mvec.map_or([0, 0], |b| [b.extent.left, b.extent.top]),
         reactive_origin: reactive.map_or([0, 0], |b| [b.extent.left, b.extent.top]),
         output_origin: [color_out.extent.left, color_out.extent.top],
+        camera_near: consts.camera_near,
+        camera_far: consts.camera_far,
+        camera_fov_deg: consts.camera_fov_deg,
     }
 }
 
@@ -1710,6 +1720,7 @@ mod tests {
             camera_motion_included: Some(true),
             reset: false,
             motion_vectors_jittered: true,
+            ..Default::default()
         };
         let desc = build_dlss_temporal_desc(
             1,

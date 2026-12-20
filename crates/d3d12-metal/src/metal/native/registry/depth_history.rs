@@ -12,6 +12,7 @@ use super::{
     View,
 };
 use crate::metal::heap::Heap;
+use crate::metal::resource::U64MixHasher;
 use crate::metal::native::{
     record::{Check, Source},
     Input, Plan, Step,
@@ -20,6 +21,7 @@ use dxil_metal::{native_dxil::ResourceKind, ShaderProducer, ShaderStage};
 use objc2_metal::{MTL4RenderPassDescriptor, MTLLoadAction, MTLStoreAction, MTLTextureType};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
+    hash::BuildHasherDefault,
     ptr,
     sync::{
         atomic::{AtomicBool, AtomicU8, Ordering},
@@ -43,7 +45,7 @@ enum Use {
 pub(in crate::metal::native) struct DepthPlan {
     pub(super) opaque: bool,
     fixed: BTreeMap<usize, Use>,
-    tests: HashSet<usize>,
+    tests: HashSet<usize, BuildHasherDefault<U64MixHasher>>,
     passes: Vec<(RecordedResource, bool)>,
 }
 
@@ -166,7 +168,7 @@ pub(super) struct Contacts {
     events: Vec<(Range, Use)>,
     replacements: Vec<(Proof, bool)>,
     pub(super) epoch: usize,
-    passes: HashMap<usize, Pass>,
+    passes: HashMap<usize, Pass, BuildHasherDefault<U64MixHasher>>,
     tracking: bool,
     direct: bool,
     // Also excludes fixed-level image observations and transfers in this batch.
@@ -582,7 +584,7 @@ impl Flight {
 }
 
 type QueueFault = (Weak<Mutex<Option<String>>>, Arc<AtomicBool>);
-type Markers = HashMap<usize, Invalid>;
+type Markers = HashMap<usize, Invalid, BuildHasherDefault<U64MixHasher>>;
 #[derive(Default)]
 struct History {
     invalid: Markers,

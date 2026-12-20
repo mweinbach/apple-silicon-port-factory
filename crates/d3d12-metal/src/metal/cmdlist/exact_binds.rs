@@ -419,9 +419,9 @@ impl CommandList {
             return;
         }
 
-        // O(1) stage-level generation fast path: skip reading `heap0` entirely when the
-        // pipeline header, this stage's referenced root parameters, and every touched
-        // 64 KiB shader-visible descriptor-heap stripe are unchanged.
+        // `resolve_gfx_stage_cached` (the sole caller) already checked the
+        // `stage.fast_gen_valid` + root + stripe fast path before entering here;
+        // reuse the header/layout flags directly for incremental key/run reuse.
         let header_ok = stage.matches_header(pso_uid, mode_flags, buf_gen, tex_gen, heap0_base);
         let tracked = plans.gfx_tracked_params(need_uav, need_read);
         let cur_layout_gen = if tracked.has_table_ops {
@@ -429,24 +429,6 @@ impl CommandList {
         } else {
             0
         };
-        if header_ok && stage.fast_gen_valid {
-            let root_ok = stage.root_bind_gen == root.bind_gen
-                || (stage.params_tracked && tracked.matches_u64s(root, &stage.param_vals));
-            if root_ok {
-                let desc_ok = !tracked.has_table_ops
-                    || (stage.desc_layout_gen == cur_layout_gen
-                        && stage.run_snaps.iter().all(|s| {
-                            (s.stripe_mask == 0 && s.base_gpu == 0)
-                                || (s.stripe_mask != 0
-                                    && crate::metal::descriptor::desc_stripe_sum(s.stripe_mask)
-                                        == s.stripe_sum)
-                        }));
-                if desc_ok {
-                    stage.root_bind_gen = root.bind_gen;
-                    return;
-                }
-            }
-        }
 
         // Single-pass fused compact match + incremental lock-free resolution with
         // per-`TableRun` O(1) skipping for unchanged descriptor tables when only a
@@ -652,22 +634,31 @@ impl CommandList {
             let mut uav_unb = want_uav && acc.uav_slots.is_none();
             let mut reg_used_buf = false;
             let mut reg_used_tex = false;
+            let mut reg_keys_valid = uav_tok_ok && read_tok_ok && stage.slot_keys.len() == total_len;
             let mut exact_bloom = 0u64;
             let (r_bg, r_tg) = with_resource_registry(|reg| {
                 if need_uav {
                     if uav_tok_ok {
+                        let uav_keys = if reg_keys_valid {
+                            Some(&mut stage.slot_keys[..uav_tok_end])
+                        } else {
+                            None
+                        };
                         if want_uav {
                             let mut uav_bloom = 0u64;
-                            if let Some((ub, ut)) = plans.uav.resolve_compact_append(
+                            if let Some((ub, ut, single)) = plans.uav.resolve_compact_append_with_keys(
                                 reg,
                                 va_cache,
                                 tex_cache,
                                 &stage.tokens[..uav_tok_end],
+                                uav_keys,
+                                scratch,
                                 &mut stage.uav_exact,
                                 &mut uav_bloom,
                             ) {
                                 reg_used_buf |= ub;
                                 reg_used_tex |= ut;
+                                reg_keys_valid &= single;
                                 if do_gfx {
                                     stage.exact.extend_from_slice(&stage.uav_exact);
                                     exact_bloom = uav_bloom;
@@ -681,18 +672,22 @@ impl CommandList {
                                 uav_unb = true;
                                 reg_used_buf = true;
                                 reg_used_tex = true;
+                                reg_keys_valid = false;
                             }
                         } else if do_gfx {
-                            if let Some((ub, ut)) = plans.uav.resolve_compact_append(
+                            if let Some((ub, ut, single)) = plans.uav.resolve_compact_append_with_keys(
                                 reg,
                                 va_cache,
                                 tex_cache,
                                 &stage.tokens[..uav_tok_end],
+                                uav_keys,
+                                scratch,
                                 &mut stage.exact,
                                 &mut exact_bloom,
                             ) {
                                 reg_used_buf |= ub;
                                 reg_used_tex |= ut;
+                                reg_keys_valid &= single;
                             } else {
                                 stage.exact.clear();
                                 exact_bloom = 0;
@@ -700,7 +695,10 @@ impl CommandList {
                                 slot_failed = true;
                                 reg_used_buf = true;
                                 reg_used_tex = true;
+                                reg_keys_valid = false;
                             }
+                        } else {
+                            reg_keys_valid = false;
                         }
                     } else if let Some(slots) = acc.uav_slots.as_deref() {
                         if Self::resolve_slots_with_reg(
@@ -737,16 +735,24 @@ impl CommandList {
                     if read_tok_ok {
                         let start_len = stage.exact.len();
                         let saved_bloom = exact_bloom;
-                        if let Some((ub, ut)) = plans.bounded_read.resolve_compact_append(
+                        let read_keys = if reg_keys_valid {
+                            Some(&mut stage.slot_keys[uav_tok_end..])
+                        } else {
+                            None
+                        };
+                        if let Some((ub, ut, single)) = plans.bounded_read.resolve_compact_append_with_keys(
                             reg,
                             va_cache,
                             tex_cache,
                             &stage.tokens[uav_tok_end..],
+                            read_keys,
+                            scratch,
                             &mut stage.exact,
                             &mut exact_bloom,
                         ) {
                             reg_used_buf |= ub;
                             reg_used_tex |= ut;
+                            reg_keys_valid &= single;
                         } else {
                             stage.exact.truncate(start_len);
                             exact_bloom = saved_bloom;
@@ -754,6 +760,7 @@ impl CommandList {
                             slot_failed = true;
                             reg_used_buf = true;
                             reg_used_tex = true;
+                            reg_keys_valid = false;
                         }
                     } else if Self::resolve_slots_with_reg(
                         reg,
@@ -785,7 +792,7 @@ impl CommandList {
             stage.slot_failed = slot_failed;
             stage.uav_unb = uav_unb;
             stage.valid = uav_tok_ok && read_tok_ok;
-            stage.slot_keys_valid = false;
+            stage.slot_keys_valid = stage.valid && reg_keys_valid;
             stage.pso_uid = pso_uid;
             stage.mode_flags = mode_flags;
             stage.heap0_base = heap0_base;

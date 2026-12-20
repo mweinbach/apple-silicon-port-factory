@@ -525,9 +525,17 @@ enum NarrowTrailKey {
 
 struct NarrowTrailSyncState {
     /// Producer stages whose close-time trailing barrier was elided for a resource or heap.
-    elided_trail: std::collections::HashMap<NarrowTrailKey, MTLStages>,
+    elided_trail: std::collections::HashMap<
+        NarrowTrailKey,
+        MTLStages,
+        std::hash::BuildHasherDefault<super::super::resource::U64MixHasher>,
+    >,
     /// Producer stages omitted by a narrowed `ListStart` Blit barrier for a resource or heap.
-    narrowed_blit_omitted: std::collections::HashMap<NarrowTrailKey, MTLStages>,
+    narrowed_blit_omitted: std::collections::HashMap<
+        NarrowTrailKey,
+        MTLStages,
+        std::hash::BuildHasherDefault<super::super::resource::U64MixHasher>,
+    >,
 }
 
 static NARROW_TRAIL_SYNC: std::sync::OnceLock<Mutex<NarrowTrailSyncState>> =
@@ -537,8 +545,8 @@ static NARROW_TRAIL_SYNC: std::sync::OnceLock<Mutex<NarrowTrailSyncState>> =
 fn narrow_trail_sync() -> &'static Mutex<NarrowTrailSyncState> {
     NARROW_TRAIL_SYNC.get_or_init(|| {
         Mutex::new(NarrowTrailSyncState {
-            elided_trail: std::collections::HashMap::new(),
-            narrowed_blit_omitted: std::collections::HashMap::new(),
+            elided_trail: std::collections::HashMap::default(),
+            narrowed_blit_omitted: std::collections::HashMap::default(),
         })
     })
 }

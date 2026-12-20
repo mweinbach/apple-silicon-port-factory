@@ -838,6 +838,7 @@ pub fn source() -> String {
     s.push_str(include_str!("image_handoff.metal"));
     s.push_str(include_str!("image_store.metal"));
     s.push_str(include_str!("taau.metal"));
+    s.push_str(include_str!("framegen.metal"));
     for (cls, t, val) in [("f", "float", "p.f"), ("u", "uint", "p.u"), ("i", "int", "as_type<int4>(p.u)")] {
         for (name, tex, coord) in [
             ("1d", "texture1d", "x"),
@@ -1068,7 +1069,8 @@ pub fn prewarm_compute_variants() -> Result<usize, String> {
         + usize::from(pair_kernel()?.is_some())
         + crate::rt::kernels::prewarm_bundled()?
         + super::indirect::utility::prewarm_compute()?
-        + super::taau::prewarm_kernels()?)
+        + super::taau::prewarm_kernels()?
+        + super::framegen::prewarm_kernels()?)
 }
 
 /// A clear kernel by name (`port_fill`, `port_clear_<2d|2da|1d|1da|3d>_<f|u|i>`).

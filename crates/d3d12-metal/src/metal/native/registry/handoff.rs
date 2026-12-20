@@ -5,6 +5,7 @@
 use super::super::tiles::{Arguments as TileArguments, Notice};
 use super::super::{handoff::Arguments, record::Check};
 use super::{invalidation::Scope, Activity, Pins, Range, Resident, View};
+use crate::metal::resource::U64MixHasher;
 use crate::types::{dim, heap_type, resource_flags as flags, ResourceDesc};
 use dxil_metal::{
     native_dxil::{Binding, ResourceKind as Kind},
@@ -13,6 +14,7 @@ use dxil_metal::{
 };
 use std::{
     collections::{BTreeMap, HashMap},
+    hash::BuildHasherDefault,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex, Weak,
@@ -122,10 +124,10 @@ pub(super) struct Operation {
     indirect: bool,
     sampled: bool,
     list: Option<(usize, Slot)>,
-    pub(super) first: HashMap<usize, bool>,
+    pub(super) first: HashMap<usize, bool, BuildHasherDefault<U64MixHasher>>,
     images: Vec<Bound>,
     cbvs: Vec<(usize, Slot)>,
-    writers: HashMap<usize, Earlier>,
+    writers: HashMap<usize, Earlier, BuildHasherDefault<U64MixHasher>>,
     pending: Vec<Conflict>,
     staged: Option<empty::Staged>,
 }

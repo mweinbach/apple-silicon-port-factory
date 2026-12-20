@@ -101,6 +101,9 @@ pub(crate) enum SlotOp {
     /// parameter reads happen ONCE per table run instead of once per descriptor.
     TableRun {
         param: u16,
+        /// `true` iff `offsets[off_start..off_start + off_len]` are strictly
+        /// ascending 24-byte-contiguous starting at `min_off`.
+        contig: bool,
         min_off: u64,
         max_end_off: u64,
         off_start: u32,
@@ -288,6 +291,7 @@ impl SlotPlan {
                     };
                     if let Some(SlotOp::TableRun {
                         param: prev_p,
+                        contig,
                         min_off,
                         max_end_off,
                         off_len,
@@ -295,6 +299,8 @@ impl SlotPlan {
                     }) = self.ops.last_mut()
                     {
                         if *prev_p == param {
+                            let expected_next = (*min_off).wrapping_add((*off_len as u64) * 24);
+                            *contig &= byte_offset == expected_next;
                             *min_off = (*min_off).min(byte_offset);
                             *max_end_off = (*max_end_off).max(end_off);
                             *off_len += 1;
@@ -308,6 +314,7 @@ impl SlotPlan {
                     self.offsets.push(byte_offset);
                     self.ops.push(SlotOp::TableRun {
                         param,
+                        contig: true,
                         min_off: byte_offset,
                         max_end_off: end_off,
                         off_start,
@@ -397,6 +404,7 @@ impl SlotPlan {
                 }
                 SlotOp::TableRun {
                     param,
+                    contig,
                     min_off,
                     max_end_off,
                     off_start,
@@ -488,7 +496,7 @@ impl SlotPlan {
                     unsafe fn prefetch_read(_ptr: *const u8) {}
                     #[allow(clippy::too_many_arguments)]
                     #[inline(always)]
-                    unsafe fn scan_table_run<const REUSE: bool, const PREF: bool>(
+                    unsafe fn scan_table_run<const REUSE: bool, const PREF: bool, const CONTIG: bool>(
                         base_lo_cpu: usize,
                         min_off: u64,
                         offs: &[u64],
@@ -504,21 +512,39 @@ impl SlotPlan {
                         let n = offs.len();
                         let mut run_buf_or = 0u64;
                         let mut run_tex_or = 0u64;
+                        let mut p_cur = base_lo_cpu as *const u64;
                         if PREF {
-                            for k in 0..4 {
-                                let pf = (base_lo_cpu + (*offs.get_unchecked(k) - min_off) as usize)
-                                    as *const u8;
-                                prefetch_read(pf);
+                            if CONTIG {
+                                for k in 0..4 {
+                                    prefetch_read((p_cur.add(k * 3)) as *const u8);
+                                }
+                            } else {
+                                for k in 0..4 {
+                                    let pf = (base_lo_cpu
+                                        + (*offs.get_unchecked(k) - min_off) as usize)
+                                        as *const u8;
+                                    prefetch_read(pf);
+                                }
                             }
                         }
-                        for (idx, &byte_offset) in offs.iter().enumerate() {
-                            if PREF && idx + 4 < n {
-                                let pf = (base_lo_cpu
-                                    + (*offs.get_unchecked(idx + 4) - min_off) as usize)
-                                    as *const u8;
-                                prefetch_read(pf);
-                            }
-                            let p = (base_lo_cpu + (byte_offset - min_off) as usize) as *const u64;
+                        for idx in 0..n {
+                            let p = if CONTIG {
+                                if PREF && idx + 4 < n {
+                                    prefetch_read((p_cur.add(12)) as *const u8);
+                                }
+                                let cur = p_cur;
+                                p_cur = p_cur.add(3);
+                                cur
+                            } else {
+                                if PREF && idx + 4 < n {
+                                    let pf = (base_lo_cpu
+                                        + (*offs.get_unchecked(idx + 4) - min_off) as usize)
+                                        as *const u8;
+                                    prefetch_read(pf);
+                                }
+                                let byte_offset = *offs.get_unchecked(idx);
+                                (base_lo_cpu + (byte_offset - min_off) as usize) as *const u64
+                            };
                             let gpu_va = p.read_unaligned();
                             let mut tex_id = p.add(1).read_unaligned();
                             if gpu_va != 0 && tex_id != 0 && (p.add(2).read_unaligned() >> 63) != 0
@@ -611,58 +637,38 @@ impl SlotPlan {
                     let (run_buf_or, run_tex_or) = unsafe {
                         let tok_ptr = tokens.as_mut_ptr().add(pos);
                         let key_ptr = slot_keys.as_mut_ptr().add(pos);
-                        match (can_reuse_keys, n > 8) {
-                            (true, false) => scan_table_run::<true, false>(
-                                base_lo_cpu,
-                                min_off,
-                                offs,
-                                buf_gen,
-                                tex_gen,
-                                va_cache,
-                                tex_cache,
-                                tok_ptr,
-                                key_ptr,
-                                &mut all_lockfree,
-                                &mut keys_changed,
+                        match (can_reuse_keys, n > 8, contig) {
+                            (true, false, true) => scan_table_run::<true, false, true>(
+                                base_lo_cpu, min_off, offs, buf_gen, tex_gen, va_cache, tex_cache,
+                                tok_ptr, key_ptr, &mut all_lockfree, &mut keys_changed,
                             ),
-                            (true, true) => scan_table_run::<true, true>(
-                                base_lo_cpu,
-                                min_off,
-                                offs,
-                                buf_gen,
-                                tex_gen,
-                                va_cache,
-                                tex_cache,
-                                tok_ptr,
-                                key_ptr,
-                                &mut all_lockfree,
-                                &mut keys_changed,
+                            (true, false, false) => scan_table_run::<true, false, false>(
+                                base_lo_cpu, min_off, offs, buf_gen, tex_gen, va_cache, tex_cache,
+                                tok_ptr, key_ptr, &mut all_lockfree, &mut keys_changed,
                             ),
-                            (false, false) => scan_table_run::<false, false>(
-                                base_lo_cpu,
-                                min_off,
-                                offs,
-                                buf_gen,
-                                tex_gen,
-                                va_cache,
-                                tex_cache,
-                                tok_ptr,
-                                key_ptr,
-                                &mut all_lockfree,
-                                &mut keys_changed,
+                            (true, true, true) => scan_table_run::<true, true, true>(
+                                base_lo_cpu, min_off, offs, buf_gen, tex_gen, va_cache, tex_cache,
+                                tok_ptr, key_ptr, &mut all_lockfree, &mut keys_changed,
                             ),
-                            (false, true) => scan_table_run::<false, true>(
-                                base_lo_cpu,
-                                min_off,
-                                offs,
-                                buf_gen,
-                                tex_gen,
-                                va_cache,
-                                tex_cache,
-                                tok_ptr,
-                                key_ptr,
-                                &mut all_lockfree,
-                                &mut keys_changed,
+                            (true, true, false) => scan_table_run::<true, true, false>(
+                                base_lo_cpu, min_off, offs, buf_gen, tex_gen, va_cache, tex_cache,
+                                tok_ptr, key_ptr, &mut all_lockfree, &mut keys_changed,
+                            ),
+                            (false, false, true) => scan_table_run::<false, false, true>(
+                                base_lo_cpu, min_off, offs, buf_gen, tex_gen, va_cache, tex_cache,
+                                tok_ptr, key_ptr, &mut all_lockfree, &mut keys_changed,
+                            ),
+                            (false, false, false) => scan_table_run::<false, false, false>(
+                                base_lo_cpu, min_off, offs, buf_gen, tex_gen, va_cache, tex_cache,
+                                tok_ptr, key_ptr, &mut all_lockfree, &mut keys_changed,
+                            ),
+                            (false, true, true) => scan_table_run::<false, true, true>(
+                                base_lo_cpu, min_off, offs, buf_gen, tex_gen, va_cache, tex_cache,
+                                tok_ptr, key_ptr, &mut all_lockfree, &mut keys_changed,
+                            ),
+                            (false, true, false) => scan_table_run::<false, true, false>(
+                                base_lo_cpu, min_off, offs, buf_gen, tex_gen, va_cache, tex_cache,
+                                tok_ptr, key_ptr, &mut all_lockfree, &mut keys_changed,
                             ),
                         }
                     };
@@ -713,6 +719,7 @@ impl SlotPlan {
                 }
                 SlotOp::TableRun {
                     param,
+                    contig: _,
                     min_off,
                     max_end_off,
                     off_start,
@@ -790,6 +797,7 @@ impl SlotPlan {
                 }
                 SlotOp::TableRun {
                     param,
+                    contig: _,
                     min_off,
                     max_end_off,
                     off_start,
@@ -866,6 +874,7 @@ impl SlotPlan {
                 }
                 SlotOp::TableRun {
                     param,
+                    contig: _,
                     min_off,
                     max_end_off,
                     off_start,
@@ -956,6 +965,7 @@ impl SlotPlan {
                 }
                 SlotOp::TableRun {
                     param,
+                    contig: _,
                     min_off,
                     max_end_off,
                     off_start,
@@ -1076,6 +1086,7 @@ impl SlotPlan {
     /// with register-local `bloom` dedup, populating `va_cache` and `tex_cache`.
     #[allow(clippy::too_many_arguments)]
     #[inline]
+    #[cfg(test)]
     pub(crate) fn resolve_compact_append(
         &self,
         reg: &ResRegistry,
@@ -1085,55 +1096,96 @@ impl SlotPlan {
         out: &mut Vec<usize>,
         bloom: &mut u64,
     ) -> Option<(bool, bool)> {
+        let mut tmp = Vec::new();
+        self.resolve_compact_append_with_keys(reg, va_cache, tex_cache, toks, None, &mut tmp, out, bloom)
+            .map(|(ub, ut, _)| (ub, ut))
+    }
+
+    /// Resolve compact tokens against `reg`, reusing `tmp` (zero per-call heap
+    /// allocation) and optionally filling `slot_keys` when every non-zero buffer
+    /// VA maps to at most one non-aliasing resource key (returned as `all_single`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn resolve_compact_append_with_keys(
+        &self,
+        reg: &ResRegistry,
+        va_cache: &mut BufVaCache,
+        tex_cache: &mut TexIdCache,
+        toks: &[u64],
+        mut slot_keys: Option<&mut [usize]>,
+        tmp: &mut Vec<usize>,
+        out: &mut Vec<usize>,
+        bloom: &mut u64,
+    ) -> Option<(bool, bool, bool)> {
         if !self.valid || toks.len() != self.total_tokens_compact {
             return None;
         }
+        if slot_keys.as_ref().is_some_and(|k| k.len() != toks.len()) {
+            slot_keys = None;
+        }
         let mut used_buf = false;
         let mut used_tex = false;
+        let mut all_single = slot_keys.is_some();
         let mut pos = 0usize;
-        let mut tmp = Vec::new();
+        let bg = reg.buf_gen();
         for &op in &self.ops {
             match op {
                 SlotOp::RootVa { .. } => {
                     let va = toks[pos];
-                    pos += 1;
+                    let mut resolved_key = 0usize;
                     if va != 0 {
                         used_buf = true;
-                        if let Some((_, _, key)) = va_cache.lookup(reg.buf_gen(), va) {
+                        if let Some((_, _, key)) = va_cache.lookup(bg, va) {
+                            resolved_key = key;
                             if key != 0 {
                                 push_unique_bloom(out, bloom, key);
                             }
                         } else {
                             tmp.clear();
-                            if !reg.push_buffer_va_cached(va_cache, va, &mut tmp) {
+                            if !reg.push_buffer_va_cached(va_cache, va, tmp) {
                                 return None;
                             }
-                            for &k in &tmp {
+                            if tmp.len() == 1 {
+                                resolved_key = tmp[0];
+                            } else {
+                                all_single = false;
+                            }
+                            for &k in tmp.iter() {
                                 if k != 0 {
                                     push_unique_bloom(out, bloom, k);
                                 }
                             }
                         }
                     }
+                    if let Some(keys) = slot_keys.as_deref_mut() {
+                        keys[pos] = resolved_key;
+                    }
+                    pos += 1;
                 }
                 SlotOp::TableRun { off_len, .. } => {
                     let end_pos = pos + (off_len as usize) * 2;
                     while pos < end_pos {
                         let gpu_va = toks[pos];
                         let tex_id = toks[pos + 1];
-                        pos += 2;
+                        let mut bk = 0usize;
+                        let mut tk = 0usize;
                         if gpu_va != 0 {
                             used_buf = true;
-                            if let Some((_, _, key)) = va_cache.lookup(reg.buf_gen(), gpu_va) {
+                            if let Some((_, _, key)) = va_cache.lookup(bg, gpu_va) {
+                                bk = key;
                                 if key != 0 {
                                     push_unique_bloom(out, bloom, key);
                                 }
                             } else {
                                 tmp.clear();
-                                if !reg.push_buffer_va_cached(va_cache, gpu_va, &mut tmp) {
+                                if !reg.push_buffer_va_cached(va_cache, gpu_va, tmp) {
                                     return None;
                                 }
-                                for &k in &tmp {
+                                if tmp.len() == 1 {
+                                    bk = tmp[0];
+                                } else {
+                                    all_single = false;
+                                }
+                                for &k in tmp.iter() {
                                     if k != 0 {
                                         push_unique_bloom(out, bloom, k);
                                     }
@@ -1142,6 +1194,7 @@ impl SlotPlan {
                             if tex_id != 0 {
                                 used_tex = true;
                                 let rk = reg.lookup_texture_id_cached(tex_cache, tex_id)?;
+                                tk = rk;
                                 if rk != 0 {
                                     push_unique_bloom(out, bloom, rk);
                                 }
@@ -1149,15 +1202,21 @@ impl SlotPlan {
                         } else if tex_id != 0 {
                             used_tex = true;
                             let rk = reg.lookup_texture_id_cached(tex_cache, tex_id)?;
+                            tk = rk;
                             if rk != 0 {
                                 push_unique_bloom(out, bloom, rk);
                             }
                         }
+                        if let Some(keys) = slot_keys.as_deref_mut() {
+                            keys[pos] = bk;
+                            keys[pos + 1] = tk;
+                        }
+                        pos += 2;
                     }
                 }
             }
         }
-        Some((used_buf, used_tex))
+        Some((used_buf, used_tex, all_single))
     }
 
     /// Lock-free resolution of full 3-word tokens using per-`CommandList` `BufVaCache`

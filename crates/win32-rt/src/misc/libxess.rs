@@ -421,6 +421,9 @@ fn build_temporal_desc(
         motion_origin: [p.inputMotionVectorBase.x, p.inputMotionVectorBase.y],
         reactive_origin: [p.inputResponsiveMaskBase.x, p.inputResponsiveMaskBase.y],
         output_origin: [p.outputColorBase.x, p.outputColorBase.y],
+        camera_near: None,
+        camera_far: None,
+        camera_fov_deg: None,
     }
 }
 

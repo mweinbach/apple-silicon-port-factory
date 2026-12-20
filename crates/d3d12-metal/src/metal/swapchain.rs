@@ -44,7 +44,7 @@ pub struct LayerRef(pub Retained<CAMetalLayer>);
 unsafe impl Send for LayerRef {}
 unsafe impl Sync for LayerRef {}
 
-const RING: usize = 4;
+const RING: usize = 8;
 
 /// Read `PORT_VSYNC` (legacy alias `AW2_VSYNC`; default on). Returns `true` when
 /// VSync is explicitly disabled (`0`, `false`, `no`, `off`).
@@ -112,6 +112,9 @@ pub struct PresentResult {
     pub timeline_value: u64,
     /// True when this present accepted and encoded a backbuffer capture copy.
     pub captured: bool,
+    /// Number of synthesized intermediate frames encoded/presented before this
+    /// real rendered frame (`0` when `PORT_FRAME_GEN` is off or on skipped frames).
+    pub generated_frames: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -175,6 +178,8 @@ pub struct Swapchain {
     pub(crate) opt_present_blit_narrow: bool,
     /// Optional isolated capture manager override for deterministic tests (`None` = process-wide).
     capture_mgr: Option<Arc<super::capture::CaptureManager>>,
+    /// Optional opt-in motion-assisted frame generator (`PORT_FRAME_GEN=2x|3x|4x`).
+    framegen: Option<super::framegen::SwapchainFrameGen>,
 }
 unsafe impl Send for Swapchain {}
 unsafe impl Sync for Swapchain {}
@@ -471,7 +476,7 @@ fn make_buffers(w: u32, h: u32, dxgi: u32, n: u32) -> Result<Vec<Arc<Resource>>,
 struct PreparedCapture {
     reservation: super::capture::CaptureReservation,
     buf: super::capture::ResidentBufGuard,
-    src_keep: Arc<Resource>,
+    src_keep: Option<Arc<Resource>>,
     w: usize,
     h: usize,
     bytes_per_row: usize,
@@ -513,7 +518,7 @@ impl PreparedCapture {
             queue,
             signal_value,
             self.buf,
-            Some(self.src_keep),
+            self.src_keep,
             self.bytes_per_row,
             self.pf,
         );
@@ -532,6 +537,16 @@ fn prepare_capture(
         req.fail(Some(n), "back buffer is not a texture");
         return None;
     };
+    prepare_capture_tex(mgr, req, src, Some(Arc::clone(src_res)), n)
+}
+
+fn prepare_capture_tex(
+    mgr: &Arc<super::capture::CaptureManager>,
+    req: super::capture::PendingCaptureRequest,
+    src: &ProtocolObject<dyn MTLTexture>,
+    src_keep: Option<Arc<Resource>>,
+    n: u64,
+) -> Option<PreparedCapture> {
     let pf = src.pixelFormat();
     let Some(bpp) = super::capture::bytes_per_pixel(pf) else {
         req.fail(Some(n), format!("capture of {pf:?} not supported"));
@@ -571,7 +586,7 @@ fn prepare_capture(
     Some(PreparedCapture {
         reservation,
         buf: super::capture::ResidentBufGuard::new(buf),
-        src_keep: Arc::clone(src_res),
+        src_keep,
         w,
         h,
         bytes_per_row,
@@ -665,6 +680,8 @@ impl Swapchain {
             }
             _ => None,
         };
+        let fg_slots = if pthread.is_some() { super::present_thread::SLOTS } else { 1 };
+        let framegen = super::framegen::SwapchainFrameGen::new(w, h, staging_format(&buffers)?, fg_slots)?;
         let cs_name = dxgi_color_space_spec(init_cs).map(|s| s.name).unwrap_or("unknown");
         log::info!(target: "d3d", "swapchain: {w}x{h} {} ({mtl_format:?}, {cs_name}), {count} buffers{}", crate::format::name(dxgi), if layer.is_none() { ", offscreen" } else { "" });
         Ok(Swapchain {
@@ -701,6 +718,7 @@ impl Swapchain {
             opt_present_off_main: present_off_main(),
             opt_present_blit_narrow: present_blit_narrow(),
             capture_mgr: None,
+            framegen,
         })
     }
 
@@ -811,11 +829,15 @@ impl Swapchain {
                 let _ = unsafe { apply_layer_colorspace(&l.0, cs) };
             }));
         }
+        self.framegen = None;
         self.buffers = make_buffers(w, h, dxgi, count)?;
         self.buf_linear_views = make_linear_views(&self.buffers);
+        let stage_fmt = staging_format(&self.buffers)?;
         if let Some(pt) = &self.pthread {
-            pt.set_staging(w, h, staging_format(&self.buffers)?)?;
+            pt.set_staging(w, h, stage_fmt)?;
         }
+        let fg_slots = if self.pthread.is_some() { super::present_thread::SLOTS } else { 1 };
+        self.framegen = super::framegen::SwapchainFrameGen::new(w, h, stage_fmt, fg_slots)?;
         self.buf_pv = vec![0; count as usize];
         self.last_pv = 0;
         self.buf_sv = vec![0; count as usize];
@@ -888,6 +910,9 @@ impl Swapchain {
             Some(s) => s,
             None => {
                 super::encstats::inc(&super::encstats::c::present_drop);
+                if self.framegen.is_some() {
+                    super::framegen::note_skipped_no_slot();
+                }
                 // Even when all display staging slots are occupied by the present
                 // thread, satisfy a due capture directly on `self.queue` without
                 // stalling `Present` on `sq.wait_idle()` / `pq.wait_idle()`.
@@ -895,6 +920,7 @@ impl Swapchain {
                     return Ok(PresentResult {
                         timeline_value: self.queue.flush_timeline(),
                         captured: false,
+                        generated_frames: 0,
                     });
                 }
                 let capture = self.take_capture_request(n).and_then(|req| {
@@ -904,6 +930,7 @@ impl Swapchain {
                     return Ok(PresentResult {
                         timeline_value: self.queue.flush_timeline(),
                         captured: false,
+                        generated_frames: 0,
                     });
                 };
                 let src = self.buffers[self.current]
@@ -953,11 +980,13 @@ impl Swapchain {
                 return Ok(PresentResult {
                     timeline_value: v,
                     captured: true,
+                    generated_frames: 0,
                 });
             }
         };
         let dst = pt.staging(slot).ok_or("no staging texture")?;
         let src = self.buffers[self.current].texture().ok_or("back buffer is not a texture")?;
+        let src_linear = self.buf_linear_views[self.current].as_ref().map(|v| &*v.0);
         let mut st = self.state.lock().unwrap();
         let i = st.ring;
         st.ring = (i + 1) % RING;
@@ -975,8 +1004,8 @@ impl Swapchain {
         }
         let cb = st.cbs[i].clone();
         cb.beginCommandBufferWithAllocator(&st.allocs[i].a);
-        let e = cb.computeCommandEncoder().ok_or("compute encoder")?;
-        let use_sq = self.opt_present_off_main && self.sq.is_some();
+        let fg_active = self.framegen.is_some();
+        let use_sq = self.opt_present_off_main && self.sq.is_some() && !fg_active;
         let after_stages = if self.opt_present_blit_narrow {
             super::encstats::inc(&super::encstats::c::present_blit_narrow);
             if use_sq {
@@ -987,17 +1016,55 @@ impl Swapchain {
         } else {
             MTLStages::All
         };
-        e.barrierAfterQueueStages_beforeStages_visibilityOptions(after_stages, MTLStages::Blit, MTL4VisibilityOptions::Device);
+        let mut fg_gen = 0u32;
+        let mut fg_outputs: [Option<super::present_thread::SendTex>; super::framegen::MAX_GENERATED_PER_PRESENT] = [None, None, None];
+        let mut fg_prev: Option<super::present_thread::SendTex> = None;
+        if let Some(fg) = self.framegen.as_mut() {
+            let enc = fg.encode_present(&cb, i, slot, src, src_linear, after_stages)?;
+            fg_gen = enc.generated;
+            fg_outputs = enc.outputs;
+            fg_prev = enc.prev_tex;
+        }
+        let e = cb.computeCommandEncoder().ok_or("compute encoder")?;
+        let blit_after = if fg_active {
+            MTLStages::Dispatch | MTLStages::Fragment | MTLStages::Blit
+        } else {
+            after_stages
+        };
+        e.barrierAfterQueueStages_beforeStages_visibilityOptions(blit_after, MTLStages::Blit, MTL4VisibilityOptions::Device);
         let keep_views = super::present_thread::blit(&e, src, &dst);
+        let mut extra_caps: Vec<PreparedCapture> = Vec::new();
+        let mut keep_fg_caps: Vec<super::present_thread::SendTex> = Vec::new();
         let capture = if self.is_capture_due(n) {
+            let mgr = self.active_capture_manager().clone();
             self.take_capture_request(n).and_then(|req| {
-                let cap = prepare_capture(
-                    self.active_capture_manager(),
-                    req,
-                    &self.buffers[self.current],
-                    n,
-                )?;
+                let base_path = req.path().to_string();
+                let cap = prepare_capture(&mgr, req, &self.buffers[self.current], n)?;
                 cap.encode(&e, src);
+                if fg_gen > 0 && super::framegen::capture_triplets_enabled() {
+                    if let Some(prev) = fg_prev.take() {
+                        let preq = mgr.create_scheduled_request(
+                            super::framegen::sibling_capture_path(&base_path, "_prev"),
+                        );
+                        if let Some(pc) = prepare_capture_tex(&mgr, preq, &prev.0, None, n) {
+                            pc.encode(&e, &prev.0);
+                            extra_caps.push(pc);
+                            keep_fg_caps.push(prev);
+                        }
+                    }
+                    for (k, out_opt) in fg_outputs.iter().take(fg_gen as usize).enumerate() {
+                        if let Some(out) = out_opt {
+                            let oreq = mgr.create_scheduled_request(
+                                super::framegen::sibling_capture_path(&base_path, &format!("_fg{k}")),
+                            );
+                            if let Some(oc) = prepare_capture_tex(&mgr, oreq, &out.0, None, n) {
+                                oc.encode(&e, &out.0);
+                                extra_caps.push(oc);
+                                keep_fg_caps.push(super::present_thread::SendTex(out.0.clone()));
+                            }
+                        }
+                    }
+                }
                 Some(cap)
             })
         } else {
@@ -1005,7 +1072,7 @@ impl Swapchain {
         };
         e.endEncoding();
         cb.endCommandBuffer();
-        if self.opt_present_off_main {
+        if use_sq {
             if let Some(sq) = self.sq.clone() {
                 super::encstats::inc(&super::encstats::c::present_sq);
                 let vm = self.queue.flush_timeline();
@@ -1037,12 +1104,16 @@ impl Swapchain {
                 return Ok(PresentResult {
                     timeline_value: vm,
                     captured,
+                    generated_frames: 0,
                 });
             }
         }
         let v = self.submit_present(&self.queue, &cb, Retained::as_ptr(&st.allocs[i].a) as usize);
         if !keep_views.is_empty() {
             self.queue.defer_release(Box::new(keep_views));
+        }
+        if !keep_fg_caps.is_empty() {
+            self.queue.defer_release(Box::new(keep_fg_caps));
         }
         st.ring_values[i] = v;
         st.ring_owner[i] = RingOwner::Main;
@@ -1055,9 +1126,12 @@ impl Swapchain {
         }
         drop(st);
         pt.claim(slot);
-        pt.submit(slot, v, false);
+        pt.submit_with_fg(slot, v, false, fg_gen as u8, fg_outputs);
         let captured = if let Some(c) = capture {
             c.submit(self.queue.clone(), v);
+            for ec in extra_caps {
+                ec.submit(self.queue.clone(), v);
+            }
             true
         } else {
             false
@@ -1065,6 +1139,7 @@ impl Swapchain {
         Ok(PresentResult {
             timeline_value: v,
             captured,
+            generated_frames: fg_gen,
         })
     }
 
@@ -1107,6 +1182,102 @@ impl Swapchain {
         let pq = self.pq.clone();
         let mut st = self.state.lock().unwrap();
         let pres_q: &Queue = pq.as_deref().unwrap_or(&self.queue);
+        // On-screen sync present with frame generation: synthesize intermediate
+        // frame(s) on `self.queue` and present each to its own drawable on `pq`
+        // before acquiring the drawable for the real rendered frame.
+        let mut fg_gen = 0u32;
+        let mut fg_outputs_keep: [Option<super::present_thread::SendTex>; super::framegen::MAX_GENERATED_PER_PRESENT] = [None, None, None];
+        let mut fg_prev_keep: Option<super::present_thread::SendTex> = None;
+        let mut fg_vm: Option<u64> = None;
+        let mut fg_pq_waited = false;
+        let mut fg_onscreen_mult = 1u32;
+        if self.layer.is_some() {
+            if let (Some(fg), Some(l), Some(pq_ref)) =
+                (self.framegen.as_mut(), self.layer.as_ref(), pq.as_deref())
+            {
+                let fi = st.ring;
+                let fq: &Queue = match st.ring_owner[fi] {
+                    RingOwner::Main => &self.queue,
+                    RingOwner::Stage => self.sq.as_deref().unwrap_or(&self.queue),
+                    RingOwner::Present => pres_q,
+                };
+                fq.timeline.wait_cpu(st.ring_values[fi], u64::MAX);
+                st.allocs[fi].reset();
+                st.ring = (fi + 1) % RING;
+                if super::device::shader_validation_enabled() {
+                    if let Some(fresh) = super::device().and_then(|d| d.dev.newCommandBuffer()) {
+                        st.cbs[fi] = fresh;
+                    }
+                }
+                let fcb = st.cbs[fi].clone();
+                fcb.beginCommandBufferWithAllocator(&st.allocs[fi].a);
+                let enc = fg.encode_present(&fcb, fi, 0, src, src_linear, MTLStages::All)?;
+                fcb.endCommandBuffer();
+                let vm = self.submit_present(&self.queue, &fcb, Retained::as_ptr(&st.allocs[fi].a) as usize);
+                st.ring_values[fi] = vm;
+                st.ring_owner[fi] = RingOwner::Main;
+                fg_vm = Some(vm);
+                fg_gen = enc.generated;
+                fg_onscreen_mult = fg_gen + 1;
+                let sub_dur = if want_sync && fg_gen > 0 {
+                    present_min_duration(sync_interval, self.refresh_hz).map(|d| d / fg_onscreen_mult as f64)
+                } else {
+                    None
+                };
+                for (k, out_opt) in enc.outputs.into_iter().take(fg_gen as usize).enumerate() {
+                    let Some(out_tex) = out_opt else { continue };
+                    let pi = st.ring;
+                    let pq_wait: &Queue = match st.ring_owner[pi] {
+                        RingOwner::Main => &self.queue,
+                        RingOwner::Stage => self.sq.as_deref().unwrap_or(&self.queue),
+                        RingOwner::Present => pres_q,
+                    };
+                    pq_wait.timeline.wait_cpu(st.ring_values[pi], u64::MAX);
+                    st.allocs[pi].reset();
+                    st.ring = (pi + 1) % RING;
+                    let Some(fd) = l.0.nextDrawable() else { break };
+                    if super::device::shader_validation_enabled() {
+                        if let Some(fresh) = super::device().and_then(|d| d.dev.newCommandBuffer()) {
+                            st.cbs[pi] = fresh;
+                        }
+                    }
+                    let pcb = st.cbs[pi].clone();
+                    pcb.beginCommandBufferWithAllocator(&st.allocs[pi].a);
+                    let fdst = fd.texture();
+                    let kv = super::present_thread::render_present_pass(
+                        &pcb,
+                        &out_tex.0,
+                        None,
+                        &fdst,
+                        MTLStages::All,
+                        None,
+                    )?;
+                    pcb.endCommandBuffer();
+                    let md: &ProtocolObject<dyn MTLDrawable> = ProtocolObject::from_ref(&*fd);
+                    if k == 0 {
+                        pq_ref.wait(&self.queue.timeline, vm);
+                        fg_pq_waited = true;
+                    }
+                    pq_ref.q.waitForDrawable(md);
+                    let pv = pq_ref.submit_unplaced_present_with_alloc(&pcb, Retained::as_ptr(&st.allocs[pi].a) as usize);
+                    if !kv.is_empty() {
+                        pq_ref.defer_release(Box::new(kv));
+                    }
+                    pq_ref.q.signalDrawable(md);
+                    if let Some(dur) = sub_dur {
+                        md.presentAfterMinimumDuration(dur);
+                    } else {
+                        md.present();
+                    }
+                    st.ring_values[pi] = pv;
+                    st.ring_owner[pi] = RingOwner::Present;
+                    self.last_pv = pv;
+                    super::encstats::inc(&super::encstats::c::present_pq);
+                    fg_outputs_keep[k] = Some(out_tex);
+                }
+                fg_prev_keep = enc.prev_tex;
+            }
+        }
         let i = st.ring;
         // Wait for the ring slot's previous submission BEFORE acquiring `nextDrawable()`
         // so a CAMetalDrawable is never held across a CPU timeline wait.
@@ -1157,6 +1328,14 @@ impl Swapchain {
             }
         }
         let n = self.presents + 1;
+        if drawable.is_none() {
+            if let Some(fg) = self.framegen.as_mut() {
+                let enc = fg.encode_present(&cb, i, 0, src, src_linear, MTLStages::All)?;
+                fg_gen = enc.generated;
+                fg_outputs_keep = enc.outputs;
+                fg_prev_keep = enc.prev_tex;
+            }
+        }
         let keep_views = if let Some(dst) = &dst_tex {
             super::present_thread::render_present_pass(
                 &cb,
@@ -1169,14 +1348,13 @@ impl Swapchain {
         } else {
             Vec::new()
         };
+        let mut extra_caps: Vec<PreparedCapture> = Vec::new();
+        let mut keep_fg_caps: Vec<super::present_thread::SendTex> = Vec::new();
         let capture = if self.is_capture_due(n) {
+            let mgr = self.active_capture_manager().clone();
             if let Some(req) = self.take_capture_request(n) {
-                if let Some(cap) = prepare_capture(
-                    self.active_capture_manager(),
-                    req,
-                    &self.buffers[self.current],
-                    n,
-                ) {
+                let base_path = req.path().to_string();
+                if let Some(cap) = prepare_capture(&mgr, req, &self.buffers[self.current], n) {
                     let e = cb.computeCommandEncoder().ok_or("compute encoder")?;
                     e.barrierAfterQueueStages_beforeStages_visibilityOptions(
                         MTLStages::All,
@@ -1184,6 +1362,30 @@ impl Swapchain {
                         MTL4VisibilityOptions::Device,
                     );
                     cap.encode(&e, src);
+                    if fg_gen > 0 && super::framegen::capture_triplets_enabled() {
+                        if let Some(prev) = fg_prev_keep.take() {
+                            let preq = mgr.create_scheduled_request(
+                                super::framegen::sibling_capture_path(&base_path, "_prev"),
+                            );
+                            if let Some(pc) = prepare_capture_tex(&mgr, preq, &prev.0, None, n) {
+                                pc.encode(&e, &prev.0);
+                                extra_caps.push(pc);
+                                keep_fg_caps.push(prev);
+                            }
+                        }
+                        for (k, out_opt) in fg_outputs_keep.iter_mut().take(fg_gen as usize).enumerate() {
+                            if let Some(out) = out_opt.take() {
+                                let oreq = mgr.create_scheduled_request(
+                                    super::framegen::sibling_capture_path(&base_path, &format!("_fg{k}")),
+                                );
+                                if let Some(oc) = prepare_capture_tex(&mgr, oreq, &out.0, None, n) {
+                                    oc.encode(&e, &out.0);
+                                    extra_caps.push(oc);
+                                    keep_fg_caps.push(out);
+                                }
+                            }
+                        }
+                    }
                     e.endEncoding();
                     Some(cap)
                 } else {
@@ -1201,17 +1403,22 @@ impl Swapchain {
                 let md: &ProtocolObject<dyn MTLDrawable> = ProtocolObject::from_ref(&**drawable);
                 let pq = pq.as_ref().ok_or("no present queue")?;
                 super::encstats::inc(&super::encstats::c::present_pq);
-                let vm = self.queue.flush_timeline();
-                pq.wait(&self.queue.timeline, vm);
+                let vm = fg_vm.unwrap_or_else(|| self.queue.flush_timeline());
+                if !fg_pq_waited {
+                    pq.wait(&self.queue.timeline, vm);
+                }
                 pq.q.waitForDrawable(md);
                 let pv = self.submit_present(&pq, &cb, Retained::as_ptr(&st.allocs[i].a) as usize);
                 if !keep_views.is_empty() {
                     pq.defer_release(Box::new(keep_views));
                 }
+                if !keep_fg_caps.is_empty() {
+                    pq.defer_release(Box::new(keep_fg_caps));
+                }
                 pq.q.signalDrawable(md);
                 if want_sync {
                     if let Some(min_dur) = present_min_duration(sync_interval, self.refresh_hz) {
-                        md.presentAfterMinimumDuration(min_dur);
+                        md.presentAfterMinimumDuration(min_dur / fg_onscreen_mult as f64);
                     } else {
                         md.present();
                     }
@@ -1232,6 +1439,9 @@ impl Swapchain {
             }
             None => {
                 let v = self.submit_present(&self.queue, &cb, Retained::as_ptr(&st.allocs[i].a) as usize);
+                if !keep_fg_caps.is_empty() {
+                    self.queue.defer_release(Box::new(keep_fg_caps));
+                }
                 if capture.is_some() {
                     self.buf_cap_v[self.current] = v;
                 }
@@ -1248,6 +1458,9 @@ impl Swapchain {
         let captured = if let Some(c) = capture {
             // Hand off BEFORE offscreen pacing so GPU completion + PNG encoding overlap
             // with any VSync sleep instead of delaying the next frame's phase anchor.
+            for ec in extra_caps {
+                ec.submit(Arc::clone(&cap_queue), pv);
+            }
             c.submit(cap_queue, pv);
             true
         } else {
@@ -1265,6 +1478,7 @@ impl Swapchain {
         Ok(PresentResult {
             timeline_value: v,
             captured,
+            generated_frames: fg_gen,
         })
     }
 }
@@ -1272,7 +1486,7 @@ impl Swapchain {
 impl Drop for Swapchain {
     fn drop(&mut self) {
         // Stop the present thread and wait for all queues to go idle before
-        // Rust drops `self.buffers` and `self.state` (command allocators).
+        // Rust drops `self.buffers`, `self.framegen`, and `self.state` (command allocators).
         drop(self.pthread.take());
         self.queue.wait_idle();
         if let Some(sq) = &self.sq {
@@ -1281,6 +1495,7 @@ impl Drop for Swapchain {
         if let Some(pq) = &self.pq {
             pq.wait_idle();
         }
+        self.framegen = None;
     }
 }
 

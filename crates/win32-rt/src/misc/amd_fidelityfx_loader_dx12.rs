@@ -476,6 +476,9 @@ pub unsafe extern "win64" fn ffxDispatch(context: *mut usize, header: *const Ffx
             //   +0x180: upscaleSize (2 x u32)
             //   +0x194: preExposure (f32)
             //   +0x198: reset (bool/u8)
+            //   +0x19C: cameraNear (f32)
+            //   +0x1A0: cameraFar (f32)
+            //   +0x1A4: cameraFovAngleVertical (f32, radians)
             let cmd_list = std::ptr::read_unaligned((base + 0x10) as *const *mut c_void);
             let color_in = std::ptr::read_unaligned((base + 0x18) as *const *mut c_void);
             let depth_in = std::ptr::read_unaligned((base + 0x48) as *const *mut c_void);
@@ -498,6 +501,14 @@ pub unsafe extern "win64" fn ffxDispatch(context: *mut usize, header: *const Ffx
                 1.0
             };
             let desc_reset = std::ptr::read_unaligned((base + 0x198) as *const u8) != 0;
+            let raw_cam_near = std::ptr::read_unaligned((base + 0x19C) as *const f32);
+            let raw_cam_far = std::ptr::read_unaligned((base + 0x1A0) as *const f32);
+            let raw_cam_fov_rad = std::ptr::read_unaligned((base + 0x1A4) as *const f32);
+            let camera_fov_deg = if raw_cam_fov_rad.is_finite() && raw_cam_fov_rad > 0.05 && raw_cam_fov_rad < std::f32::consts::PI {
+                Some(raw_cam_fov_rad.to_degrees())
+            } else {
+                None
+            };
             if !motion_vector_scale[0].is_finite() || !motion_vector_scale[1].is_finite() {
                 motion_vector_scale = [1.0, 1.0];
             }
@@ -572,6 +583,9 @@ pub unsafe extern "win64" fn ffxDispatch(context: *mut usize, header: *const Ffx
                             motion_origin: [0, 0],
                             reactive_origin: [0, 0],
                             output_origin: [0, 0],
+                            camera_near: Some(raw_cam_near),
+                            camera_far: Some(raw_cam_far),
+                            camera_fov_deg,
                         },
                     );
                 } else {

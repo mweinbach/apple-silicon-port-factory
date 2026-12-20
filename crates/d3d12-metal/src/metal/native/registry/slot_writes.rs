@@ -448,7 +448,7 @@ fn next_dst_run(cursor: usize, count: usize, d0: usize, forward: bool) -> (usize
 unsafe fn copy_disjoint_entries(dst: usize, src: usize, count: usize) {
     let s = src as *const Entry;
     let d = dst as *mut Entry;
-    if count <= 4 {
+    if count <= 8 {
         for i in 0..count {
             let bytes = unsafe { s.add(i).read_unaligned() };
             unsafe { d.add(i).write_unaligned(bytes) };
@@ -618,17 +618,19 @@ struct ReaderSlot(AtomicU64);
 static READER_SLOTS: [ReaderSlot; MAX_READER_SLOTS] =
     [const { ReaderSlot(AtomicU64::new(0)) }; MAX_READER_SLOTS];
 
+const SRC_MRU_LEN: usize = 8;
+
 #[derive(Clone, Copy)]
 pub(super) struct CopyHints {
     dst: u32,
-    src: [u32; 4],
+    src: [u32; SRC_MRU_LEN],
 }
 
 impl CopyHints {
     pub(super) const fn new() -> Self {
         Self {
             dst: u32::MAX,
-            src: [u32::MAX; 4],
+            src: [u32::MAX; SRC_MRU_LEN],
         }
     }
 }
@@ -649,29 +651,63 @@ impl ReaderHints {
     }
 }
 
+const SLOT_UNINIT: u32 = u32::MAX;
+const SLOT_EXITED: u32 = u32::MAX - 1;
+
 struct ReaderTls {
-    slot: Option<usize>,
+    slot: Cell<u32>,
     depth: Cell<u32>,
     hints: ReaderHints,
 }
 
 impl ReaderTls {
-    fn new() -> Self {
-        let mut slot = None;
+    const fn new_const() -> Self {
+        Self {
+            slot: Cell::new(SLOT_UNINIT),
+            depth: Cell::new(0),
+            hints: ReaderHints::new(),
+        }
+    }
+
+    #[inline(always)]
+    fn slot_idx(&self) -> Option<usize> {
+        let s = self.slot.get();
+        if (s as usize) < MAX_READER_SLOTS {
+            Some(s as usize)
+        } else if s == SLOT_UNINIT {
+            self.init_slot()
+        } else {
+            None
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn init_slot(&self) -> Option<usize> {
+        let mut acquired = None;
         for (i, s) in READER_SLOTS.iter().enumerate() {
             if s.0
                 .compare_exchange(0, 2, Ordering::AcqRel, Ordering::Relaxed)
                 .is_ok()
             {
-                slot = Some(i);
+                acquired = Some(i);
                 break;
             }
         }
-        Self {
-            slot,
-            depth: Cell::new(0),
-            hints: ReaderHints::new(),
+        let Some(idx) = acquired else {
+            self.slot.set(SLOT_EXITED);
+            return None;
+        };
+        let registered = READER_EXIT_GUARD
+            .try_with(|g| g.0.set(idx as u32))
+            .is_ok();
+        if !registered {
+            READER_SLOTS[idx].0.store(0, Ordering::Release);
+            self.slot.set(SLOT_EXITED);
+            return None;
         }
+        self.slot.set(idx as u32);
+        Some(idx)
     }
 
     #[inline(always)]
@@ -681,7 +717,9 @@ impl ReaderTls {
             // Paired with `snapshot.load(SeqCst)` and the writer's
             // `snapshot.swap(_, SeqCst)` + `slot.load(SeqCst)` (Dekker RCsc:
             // emits `stlr; ldar` on ARM64 without a full `dmb ish` fence).
-            READER_SLOTS[idx].0.store(3, Ordering::SeqCst);
+            unsafe { READER_SLOTS.get_unchecked(idx) }
+                .0
+                .store(3, Ordering::SeqCst);
         }
         self.depth.set(d + 1);
     }
@@ -691,21 +729,31 @@ impl ReaderTls {
         let d = self.depth.get() - 1;
         self.depth.set(d);
         if d == 0 {
-            READER_SLOTS[idx].0.store(2, Ordering::Release);
+            unsafe { READER_SLOTS.get_unchecked(idx) }
+                .0
+                .store(2, Ordering::Release);
         }
     }
 }
 
-impl Drop for ReaderTls {
+struct ReaderExitGuard(Cell<u32>);
+
+impl Drop for ReaderExitGuard {
     fn drop(&mut self) {
-        if let Some(i) = self.slot {
-            READER_SLOTS[i].0.store(0, Ordering::Release);
+        READER_TLS.with(|tls| tls.slot.set(SLOT_EXITED));
+        let idx = self.0.get() as usize;
+        if idx < MAX_READER_SLOTS {
+            READER_SLOTS[idx].0.store(0, Ordering::Release);
         }
     }
 }
 
 thread_local! {
-    static READER_TLS: ReaderTls = ReaderTls::new();
+    // `const`-initialized with no `Drop` impl so hot `CopyDescriptorsSimple` calls
+    // avoid lazy-init flag checks, `try_with` result wrapping, and TLS destructor
+    // ordering checks on macOS ARM64.
+    static READER_TLS: ReaderTls = const { ReaderTls::new_const() };
+    static READER_EXIT_GUARD: ReaderExitGuard = ReaderExitGuard(Cell::new(SLOT_UNINIT));
 }
 
 struct SlotExit<'a> {
@@ -773,7 +821,7 @@ impl<T> Drop for ReadGuard<'_, T> {
     #[inline(always)]
     fn drop(&mut self) {
         if let Some(idx) = self.slot {
-            let _ = READER_TLS.try_with(|tls| tls.exit(idx));
+            READER_TLS.with(|tls| tls.exit(idx));
         }
     }
 }
@@ -795,8 +843,8 @@ impl<T> SharedHeaps<T> {
             return None;
         }
         let mut f = Some(f);
-        let fast = READER_TLS.try_with(|tls| {
-            let idx = tls.slot?;
+        let fast = READER_TLS.with(|tls| {
+            let idx = tls.slot_idx()?;
             tls.enter(idx);
             let _exit = SlotExit { tls, idx };
             let ptr = self.snapshot.0.load(Ordering::SeqCst);
@@ -808,8 +856,8 @@ impl<T> SharedHeaps<T> {
             Some(Some(res))
         });
         match fast {
-            Ok(Some(res)) => res,
-            _ => self.with_read_hints_slow(f.unwrap()),
+            Some(res) => res,
+            None => self.with_read_hints_slow(f.unwrap()),
         }
     }
 
@@ -847,8 +895,8 @@ impl<T> SharedHeaps<T> {
         if self.snapshot.0.load(Ordering::Relaxed).is_null() {
             return None;
         }
-        let fast = READER_TLS.try_with(|tls| {
-            let idx = tls.slot?;
+        let fast = READER_TLS.with(|tls| {
+            let idx = tls.slot_idx()?;
             tls.enter(idx);
             let _exit = SlotExit { tls, idx };
             let ptr = self.snapshot.0.load(Ordering::SeqCst);
@@ -864,8 +912,8 @@ impl<T> SharedHeaps<T> {
             Some(Some(unsafe { (*ptr).copy_cached(dst, src, count, hints) }))
         });
         match fast {
-            Ok(Some(res)) => res,
-            _ => unsafe { self.copy_direct_slow(dst, src, count) },
+            Some(res) => res,
+            None => unsafe { self.copy_direct_slow(dst, src, count) },
         }
     }
 
@@ -890,8 +938,8 @@ impl<T> SharedHeaps<T> {
         if self.snapshot.0.load(Ordering::Relaxed).is_null() {
             return None;
         }
-        if let Ok(Some(idx)) = READER_TLS.try_with(|tls| {
-            let idx = tls.slot?;
+        if let Some(idx) = READER_TLS.with(|tls| {
+            let idx = tls.slot_idx()?;
             tls.enter(idx);
             Some(idx)
         }) {
@@ -904,7 +952,7 @@ impl<T> SharedHeaps<T> {
                     _marker: PhantomData,
                 });
             }
-            let _ = READER_TLS.try_with(|tls| tls.exit(idx));
+            READER_TLS.with(|tls| tls.exit(idx));
             return None;
         }
         let guard = self.write_lock.lock().unwrap();
@@ -1088,7 +1136,7 @@ impl<T> Heaps<T> {
     }
 
     #[inline(always)]
-    fn find_range_u32(&self, addr: usize, hint: &mut u32) -> Option<(&Range<T>, usize)> {
+    fn find_range_u32(&self, addr: usize, hint: &mut u32, dirty: &mut bool) -> Option<(&Range<T>, usize)> {
         debug_assert_eq!(self.spans.len(), self.ranges.len());
         let hi = *hint as usize;
         if let Some(&s) = self.spans.get(hi) {
@@ -1105,19 +1153,26 @@ impl<T> Heaps<T> {
         let (idx, r, slot) = self.find_range_miss(addr)?;
         if idx < u32::MAX as usize {
             *hint = idx as u32;
+            *dirty = true;
         }
         Some((r, slot))
     }
 
     #[inline(always)]
-    fn find_range_mru(&self, addr: usize, mru: &mut [u32; 4]) -> Option<(&Range<T>, usize)> {
+    fn find_range_mru(
+        &self,
+        addr: usize,
+        mru: &mut [u32; SRC_MRU_LEN],
+        dirty: &mut bool,
+    ) -> Option<(&Range<T>, usize)> {
         debug_assert_eq!(self.spans.len(), self.ranges.len());
-        for k in 0..4 {
+        for k in 0..SRC_MRU_LEN {
             let idx = mru[k] as usize;
             if let Some(&s) = self.spans.get(idx) {
                 if addr >= s.base && addr < s.end {
                     if k != 0 {
                         mru[..=k].rotate_right(1);
+                        *dirty = true;
                     }
                     let delta = addr - s.base;
                     return delta.is_multiple_of(STRIDE).then(|| {
@@ -1133,10 +1188,9 @@ impl<T> Heaps<T> {
         }
         let (idx, r, slot) = self.find_range_miss(addr)?;
         if idx < u32::MAX as usize {
-            mru[3] = mru[2];
-            mru[2] = mru[1];
-            mru[1] = mru[0];
+            mru.rotate_right(1);
             mru[0] = idx as u32;
+            *dirty = true;
         }
         Some((r, slot))
     }
@@ -1355,18 +1409,23 @@ impl<T: Copy> Heaps<T> {
             return None;
         };
         let mut h = hints.get();
+        let mut dirty = false;
         let dst_hit = self
-            .find_range_u32(dst, &mut h.dst)
+            .find_range_u32(dst, &mut h.dst, &mut dirty)
             .filter(|(r, _)| dst.checked_add(span).is_some_and(|e| e <= r.end));
         let Some((dr, d0)) = dst_hit else {
-            hints.set(h);
+            if dirty {
+                hints.set(h);
+            }
             return unsafe { self.copy_unmanaged_dst(dst, src, count, span) };
         };
         let visible = Some(dr.shader_visible);
         let src_hit = self
-            .find_range_mru(src, &mut h.src)
+            .find_range_mru(src, &mut h.src, &mut dirty)
             .filter(|(r, _)| src.checked_add(span).is_some_and(|e| e <= r.end));
-        hints.set(h);
+        if dirty {
+            hints.set(h);
+        }
         if let Some((sr, s0)) = src_hit {
             if !sr.released.load(Ordering::Acquire) {
                 let d_ever = dr.ever_non_empty.load(Ordering::Acquire);
@@ -1383,21 +1442,24 @@ impl<T: Copy> Heaps<T> {
                 let doff = d0 % PAGE_SLOTS;
                 let soff = s0 % PAGE_SLOTS;
                 if doff + count <= PAGE_SLOTS && soff + count <= PAGE_SLOTS {
+                    let dp_idx = d0 / PAGE_SLOTS;
+                    let sp_idx = s0 / PAGE_SLOTS;
                     let d_bits = range_mask(doff, count);
                     let s_bits = range_mask(soff, count);
                     let d_hit = d_ever
-                        && (dr.pages[d0 / PAGE_SLOTS].mask.load(Ordering::Acquire) & d_bits) != 0;
+                        && (dr.pages[dp_idx].mask.load(Ordering::Acquire) & d_bits) != 0;
                     let s_hit = s_ever
-                        && (sr.pages[s0 / PAGE_SLOTS].mask.load(Ordering::Acquire) & s_bits) != 0;
+                        && (sr.pages[sp_idx].mask.load(Ordering::Acquire) & s_bits) != 0;
+                    let disjoint_pages = disjoint || dp_idx != sp_idx;
                     if !d_hit && !s_hit {
-                        if disjoint {
+                        if disjoint_pages {
                             unsafe { copy_disjoint_entries(dst, src, count) };
                         } else {
                             unsafe { copy_raw_entries(dst, src, count) };
                         }
                         return visible;
                     }
-                    if disjoint
+                    if disjoint_pages
                         && dr.trust_bytes
                         && unsafe {
                             copy_disjoint_single_page(dst, src, count, dr, d0, sr, s0, s_hit)
@@ -1570,7 +1632,11 @@ impl<T: Copy> Heaps<T> {
                     if !s_hit && !std::ptr::eq(d_page, s_page) {
                         let mut gd = d_page.lock();
                         unsafe {
-                            copy_raw_entries(dst + start * STRIDE, src + start * STRIDE, chunk);
+                            if disjoint_ranges {
+                                copy_disjoint_entries(dst + start * STRIDE, src + start * STRIDE, chunk);
+                            } else {
+                                copy_raw_entries(dst + start * STRIDE, src + start * STRIDE, chunk);
+                            }
                         }
                         clear_mask(&d_page.mask, &dr.non_empty.0, &dr.ever_non_empty, &mut gd, d_bits);
                         continue;
@@ -1626,22 +1692,38 @@ impl<T: Copy> Heaps<T> {
                             let d_rem = d_old & d_bits;
                             if s_rem == 0 && d_rem == 0 {
                                 unsafe {
-                                    copy_raw_entries(
-                                        dst + start * STRIDE,
-                                        src + start * STRIDE,
-                                        chunk,
-                                    )
-                                };
+                                    if disjoint_ranges {
+                                        copy_disjoint_entries(
+                                            dst + start * STRIDE,
+                                            src + start * STRIDE,
+                                            chunk,
+                                        );
+                                    } else {
+                                        copy_raw_entries(
+                                            dst + start * STRIDE,
+                                            src + start * STRIDE,
+                                            chunk,
+                                        );
+                                    }
+                                }
                                 continue;
                             }
                             if s_rem == 0 {
                                 unsafe {
-                                    copy_raw_entries(
-                                        dst + start * STRIDE,
-                                        src + start * STRIDE,
-                                        chunk,
-                                    )
-                                };
+                                    if disjoint_ranges {
+                                        copy_disjoint_entries(
+                                            dst + start * STRIDE,
+                                            src + start * STRIDE,
+                                            chunk,
+                                        );
+                                    } else {
+                                        copy_raw_entries(
+                                            dst + start * STRIDE,
+                                            src + start * STRIDE,
+                                            chunk,
+                                        );
+                                    }
+                                }
                                 clear_mask(&d_page.mask, &dr.non_empty.0, &dr.ever_non_empty, &mut gd, d_bits);
                                 continue;
                             }

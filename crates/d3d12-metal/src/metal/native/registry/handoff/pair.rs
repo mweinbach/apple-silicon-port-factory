@@ -32,7 +32,11 @@ struct Candidate {
 #[derive(Default)]
 pub(super) struct Pending {
     tracking: bool,
-    inputs: HashMap<usize, Vec<Range>>,
+    inputs: HashMap<
+        usize,
+        Vec<Range>,
+        std::hash::BuildHasherDefault<crate::metal::resource::U64MixHasher>,
+    >,
     first: Option<Writer>,
     candidate: Option<Candidate>,
 }

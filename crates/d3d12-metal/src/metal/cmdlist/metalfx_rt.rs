@@ -381,6 +381,12 @@ impl CommandList {
             None
         };
         if let Some(backend) = temporal_backend {
+            if crate::metal::framegen::enabled()
+                && self.open
+                && self.kind == crate::metal::queue::ListType::Direct
+            {
+                let _ = self.record_framegen_guide(params, x0, y0, w, h, &touch, tight_stages);
+            }
             if crate::metal::gpunan::is_capturing() && self.open {
                 self.flush_pending_mfx_wait_fence();
                 self.end_encoder();
@@ -1055,6 +1061,168 @@ impl CommandList {
             )?;
         }
         Ok(true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_framegen_guide(
+        &mut self,
+        params: &crate::metal::metalfx::TemporalUpscaleParams<'_>,
+        x0: u32,
+        y0: u32,
+        w: u32,
+        h: u32,
+        touch: &[usize],
+        tight_stages: bool,
+    ) -> Result<(), String> {
+        use crate::metal::{clear, framegen, metalfx, taau};
+
+        let ks = match framegen::kernels()? {
+            Some(k) => k,
+            None => return Ok(()),
+        };
+        let depth_fmt = crate::format::view_format(params.depth.desc.Format, params.depth.mtl_format);
+        let motion_fmt =
+            crate::format::view_format(params.motion.desc.Format, params.motion.mtl_format);
+        if !metalfx::temporal_depth_format_supported(depth_fmt)
+            || !metalfx::temporal_motion_format_supported(motion_fmt)
+        {
+            return Ok(());
+        }
+        let Some(depth_v) = params
+            .depth
+            .texture_view(depth_fmt, MTLTextureType::Type2D, (0, 1), (0, 1))
+        else {
+            return Ok(());
+        };
+        let Some(motion_v) = params
+            .motion
+            .texture_view(motion_fmt, MTLTextureType::Type2D, (0, 1), (0, 1))
+        else {
+            return Ok(());
+        };
+        if !depth_v.usage().contains(MTLTextureUsage::ShaderRead)
+            || !motion_v.usage().contains(MTLTextureUsage::ShaderRead)
+        {
+            return Ok(());
+        }
+        let (mv_w, mv_h) = if params.output_resolution_motion_vectors { (w, h) } else { (x0, y0) };
+        if params.depth_origin[0].saturating_add(x0) > depth_v.width() as u32
+            || params.depth_origin[1].saturating_add(y0) > depth_v.height() as u32
+            || params.motion_origin[0].saturating_add(mv_w) > motion_v.width() as u32
+            || params.motion_origin[1].saturating_add(mv_h) > motion_v.height() as u32
+        {
+            return Ok(());
+        }
+        let reactive_v = params.reactive_mask.and_then(|rm| {
+            let rf = crate::format::view_format(rm.desc.Format, rm.mtl_format);
+            if !metalfx::temporal_reactive_format_supported(rf) {
+                return None;
+            }
+            let v = rm.texture_view(rf, MTLTextureType::Type2D, (0, 1), (0, 1))?;
+            if v.usage().contains(MTLTextureUsage::ShaderRead)
+                && params.reactive_origin[0].saturating_add(x0) <= v.width() as u32
+                && params.reactive_origin[1].saturating_add(y0) <= v.height() as u32
+            {
+                Some(v)
+            } else {
+                None
+            }
+        });
+        let Some(dummies) = taau::dummy_textures() else {
+            return Ok(());
+        };
+        let Some(step) = framegen::prepare_guide_capture(
+            params.context_id,
+            [x0, y0],
+            [w, h],
+            params.depth_origin,
+            params.motion_origin,
+            params.reactive_origin,
+            [mv_w.saturating_sub(1), mv_h.saturating_sub(1)],
+            params.jitter_offset,
+            params.motion_vector_scale,
+            params.reset,
+            params.depth_reversed,
+            reactive_v.is_some(),
+            params.output_resolution_motion_vectors,
+            params.jittered_motion_vectors,
+            params.camera_near,
+            params.camera_far,
+            params.camera_fov_deg,
+        ) else {
+            return Ok(());
+        };
+        let ring = self.ring.clone().ok_or("command list is not open")?;
+        let pa = ring.lock().unwrap().upload(clear::bytes_of(&step.params), 256)?;
+        self.ensure_util_table()?;
+        let masked = tight_stages && !legacy_barriers() && barrier_masks();
+        if masked {
+            self.add_pend(UTIL_STAGES, MTLStages::Dispatch);
+        } else {
+            self.need_full(FullWhy::ClearUav);
+        }
+        let e = self
+            .compute_touch(if masked { Some(touch) } else { None })
+            .ok_or("framegen guide compute encoder")?;
+        self.pt_note_util(pt::synth::UPSCALE, 1 + u32::from(step.mfx.is_some()));
+        let is_depth = taau::is_depth_pixel_format(depth_fmt);
+        let pso = if is_depth {
+            &ks.capture_guide_d
+        } else {
+            &ks.capture_guide_f
+        };
+        let reactive_tex: &MtlTexture =
+            reactive_v.as_deref().unwrap_or(&dummies.reactive_zero.0);
+        let tg = MTLSize {
+            width: framegen::TG_SIZE[0] as usize,
+            height: framegen::TG_SIZE[1] as usize,
+            depth: 1,
+        };
+        let ggrid = MTLSize {
+            width: (step.params.guide_size[0] as usize).div_ceil(framegen::TG_SIZE[0] as usize),
+            height: (step.params.guide_size[1] as usize).div_ceil(framegen::TG_SIZE[1] as usize),
+            depth: 1,
+        };
+        let t = self.util_table.as_ref().unwrap();
+        unsafe {
+            t.setAddress_atIndex(pa, 0);
+            t.setTexture_atIndex(depth_v.gpuResourceID(), 0);
+            t.setTexture_atIndex(motion_v.gpuResourceID(), 1);
+            t.setTexture_atIndex(reactive_tex.gpuResourceID(), 2);
+            t.setTexture_atIndex(step.guide.gpuResourceID(), 3);
+        }
+        e.setArgumentTable(Some(t));
+        e.setComputePipelineState(pso);
+        e.dispatchThreadgroups_threadsPerThreadgroup(ggrid, tg);
+        if let Some((ref mfx_mv, ref mfx_depth)) = step.mfx {
+            let mfx_pso = if is_depth {
+                &ks.capture_mfx_d
+            } else {
+                &ks.capture_mfx_f
+            };
+            let ogrid = MTLSize {
+                width: (w as usize).div_ceil(framegen::TG_SIZE[0] as usize),
+                height: (h as usize).div_ceil(framegen::TG_SIZE[1] as usize),
+                depth: 1,
+            };
+            unsafe {
+                t.setTexture_atIndex(mfx_mv.gpuResourceID(), 2);
+                t.setTexture_atIndex(mfx_depth.gpuResourceID(), 3);
+            }
+            e.setArgumentTable(Some(t));
+            e.setComputePipelineState(mfx_pso);
+            e.dispatchThreadgroups_threadsPerThreadgroup(ogrid, tg);
+        }
+        self.note_stage_ran(MTLStages::Dispatch);
+        e.setArgumentTable(Some(&self.table));
+        self.compute_pso_bound = false;
+        self.bar.has_gpu_work = true;
+        if masked {
+            self.add_pend(MTLStages::Dispatch, UTIL_STAGES);
+        } else {
+            self.need_full(FullWhy::ClearUav);
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -28,8 +28,8 @@ pub type Tex = Retained<ProtocolObject<dyn MTLTexture>>;
 
 /// Staging textures: one being written, one in the mailbox, one presenting.
 pub const SLOTS: usize = 3;
-/// Present command buffers in flight.
-const RING: usize = 4;
+/// Present command buffers in flight (sized for up to 4x frame generation bursts).
+const RING: usize = 8;
 /// Slot state while in the mailbox or being encoded (otherwise the present
 /// queue value of the slot's last blit).
 const QUEUED: u64 = u64::MAX;
@@ -39,6 +39,9 @@ struct Job {
     /// Producer queue timeline value after the staging copy (`main` or `sq`).
     src_value: u64,
     from_sq: bool,
+    /// Optional synthesized intermediate frames to present before `slot`.
+    fg_count: u8,
+    fg_tex: [Option<SendTex>; super::framegen::MAX_GENERATED_PER_PRESENT],
 }
 
 pub struct SendTex(pub Tex);
@@ -165,8 +168,27 @@ impl PresentThread {
     /// Present `slot` once its producer queue (`main` or `sq`) reaches
     /// `src_value`. Replaces a frame the thread has not started.
     pub fn submit(&self, slot: usize, src_value: u64, from_sq: bool) {
+        self.submit_with_fg(slot, src_value, from_sq, 0, [None, None, None]);
+    }
+
+    /// Like [`Self::submit`], presenting `fg_count` interpolated intermediate
+    /// frames in `fg_tex` before the real frame in `slot`.
+    pub fn submit_with_fg(
+        &self,
+        slot: usize,
+        src_value: u64,
+        from_sq: bool,
+        fg_count: u8,
+        fg_tex: [Option<SendTex>; super::framegen::MAX_GENERATED_PER_PRESENT],
+    ) {
         let mut m = self.sh.mailbox.lock().unwrap();
-        if let Some(old) = m.job.replace(Job { slot, src_value, from_sq }) {
+        if let Some(old) = m.job.replace(Job {
+            slot,
+            src_value,
+            from_sq,
+            fg_count,
+            fg_tex,
+        }) {
             // Never encoded: its slot's previous blit had completed.
             self.sh.slot_pv[old.slot].store(0, Ordering::Release);
             super::encstats::inc(&super::encstats::c::present_mbox);
@@ -317,47 +339,93 @@ fn present_one(
         let slot = st.get(job.slot).ok_or("no staging texture")?;
         (slot.tex.0.clone(), slot.linear_view.as_ref().map(|v| v.0.clone()))
     };
-    if super::device::shader_validation_enabled() {
-        if let Some(fresh) = super::device().and_then(|d| d.dev.newCommandBuffer()) {
-            ring.cbs[i] = fresh;
-        }
-    }
-    let cb = ring.cbs[i].clone();
-    cb.beginCommandBufferWithAllocator(&ring.allocs[i].a);
     let after_stages = if sh.opt_present_blit_narrow.load(Ordering::Relaxed) {
         super::encstats::inc(&super::encstats::c::present_blit_narrow);
         MTLStages::Fragment
     } else {
         MTLStages::All
     };
-    let dst_tex = drawable.texture();
-    let keep_views = render_present_pass(
-        &cb,
-        &src,
-        src_linear.as_deref(),
-        &dst_tex,
-        after_stages,
-        arg_table,
-    )?;
-    cb.endCommandBuffer();
-    let md: &ProtocolObject<dyn MTLDrawable> = ProtocolObject::from_ref(&*drawable);
     let src_tl = match (job.from_sq, sh.sq.as_deref()) {
         (true, Some(sq)) => &sq.timeline,
         _ => &sh.main.timeline,
     };
-    sh.pq.wait(src_tl, job.src_value);
-    sh.pq.q.waitForDrawable(md);
-    // Only our device-allocated staging texture (or its own view) and
-    // the drawable participate in this private render pass.
-    let pv = sh.pq.submit_unplaced_present_with_alloc(&cb, Retained::as_ptr(&ring.allocs[i].a) as usize);
-    if !keep_views.is_empty() {
-        sh.pq.defer_release(Box::new(keep_views));
+
+    let encode_and_present = |ring: &mut Ring,
+                              ring_idx: usize,
+                              drawable: &Retained<ProtocolObject<dyn CAMetalDrawable>>,
+                              tex: &ProtocolObject<dyn MTLTexture>,
+                              tex_linear: Option<&ProtocolObject<dyn MTLTexture>>,
+                              wait_src: bool|
+     -> Result<u64, String> {
+        if super::device::shader_validation_enabled() {
+            if let Some(fresh) = super::device().and_then(|d| d.dev.newCommandBuffer()) {
+                ring.cbs[ring_idx] = fresh;
+            }
+        }
+        let cb = ring.cbs[ring_idx].clone();
+        cb.beginCommandBufferWithAllocator(&ring.allocs[ring_idx].a);
+        let dst_tex = drawable.texture();
+        let keep_views = render_present_pass(
+            &cb,
+            tex,
+            tex_linear,
+            &dst_tex,
+            after_stages,
+            arg_table,
+        )?;
+        cb.endCommandBuffer();
+        let md: &ProtocolObject<dyn MTLDrawable> = ProtocolObject::from_ref(&**drawable);
+        if wait_src {
+            sh.pq.wait(src_tl, job.src_value);
+        }
+        sh.pq.q.waitForDrawable(md);
+        // Only our device-allocated staging/framegen texture (or its own view)
+        // and the drawable participate in this private render pass.
+        let pv = sh
+            .pq
+            .submit_unplaced_present_with_alloc(&cb, Retained::as_ptr(&ring.allocs[ring_idx].a) as usize);
+        if !keep_views.is_empty() {
+            sh.pq.defer_release(Box::new(keep_views));
+        }
+        sh.pq.q.signalDrawable(md);
+        md.present();
+        ring.values[ring_idx] = pv;
+        super::encstats::inc(&super::encstats::c::present_pq);
+        Ok(pv)
+    };
+
+    let fg_n = (job.fg_count as usize).min(job.fg_tex.len());
+    let mut cur_idx = i;
+    let mut cur_drawable = drawable;
+    let mut first = true;
+    for k in 0..fg_n {
+        if let Some(fg) = job.fg_tex[k].take() {
+            let fg_pv = encode_and_present(ring, cur_idx, &cur_drawable, &fg.0, None, first)?;
+            first = false;
+            let next_i = ring.next;
+            sh.pq.timeline.wait_cpu(ring.values[next_i], u64::MAX);
+            ring.allocs[next_i].reset();
+            let t_fg = super::encstats::active().then(std::time::Instant::now);
+            let next_d = match sh.layer.0.nextDrawable() {
+                Some(d) => d,
+                None => {
+                    sh.slot_pv[job.slot].store(fg_pv, Ordering::Release);
+                    return Err("nextDrawable returned nil (framegen real frame)".into());
+                }
+            };
+            if let Some(t_fg) = t_fg {
+                super::encstats::add(
+                    &super::encstats::c::present_acq_us,
+                    t_fg.elapsed().as_micros() as u64,
+                );
+            }
+            ring.next = (next_i + 1) % RING;
+            cur_idx = next_i;
+            cur_drawable = next_d;
+        }
     }
-    sh.pq.q.signalDrawable(md);
-    md.present();
-    ring.values[i] = pv;
-    sh.slot_pv[job.slot].store(pv, Ordering::Release);
-    super::encstats::inc(&super::encstats::c::present_pq);
+    let last_pv = encode_and_present(ring, cur_idx, &cur_drawable, &src, src_linear.as_deref(), first)?;
+    sh.slot_pv[job.slot].store(last_pv, Ordering::Release);
     Ok(())
 }
 

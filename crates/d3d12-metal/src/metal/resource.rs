@@ -217,8 +217,8 @@ impl BufVaEntry {
 pub(crate) struct BufVaCache {
     last: BufVaEntry,
     mru_cursor: usize,
-    mru: [BufVaEntry; 4],
-    page: [BufVaEntry; 512],
+    mru: [BufVaEntry; 8],
+    page: [BufVaEntry; 1024],
 }
 
 impl BufVaCache {
@@ -226,8 +226,8 @@ impl BufVaCache {
         Self {
             last: BufVaEntry::EMPTY,
             mru_cursor: 0,
-            mru: [BufVaEntry::EMPTY; 4],
-            page: [BufVaEntry::EMPTY; 512],
+            mru: [BufVaEntry::EMPTY; 8],
+            page: [BufVaEntry::EMPTY; 1024],
         }
     }
 
@@ -239,7 +239,7 @@ impl BufVaCache {
     fn page_slot(va: u64) -> usize {
         // 16 KiB Apple Silicon page granularity (4x wider coverage per slot than 4 KiB
         // while keeping O(1) direct-mapped lookup before any victim scan).
-        (((va >> 14) ^ (va >> 23)) as usize) & 511
+        (((va >> 14) ^ (va >> 24)) as usize) & 1023
     }
 
     #[inline(always)]
@@ -249,7 +249,7 @@ impl BufVaCache {
                 return;
             }
         }
-        self.mru[self.mru_cursor & 3] = entry;
+        self.mru[self.mru_cursor & 7] = entry;
         self.mru_cursor = self.mru_cursor.wrapping_add(1);
     }
 
@@ -344,12 +344,12 @@ impl TexIdEntry {
 #[repr(C)]
 pub(crate) struct TexIdCache {
     last: TexIdEntry,
-    slots: [TexIdEntry; 512],
+    slots: [TexIdEntry; 2048],
 }
 
 impl TexIdCache {
     pub(crate) const fn new() -> Self {
-        Self { last: TexIdEntry::EMPTY, slots: [TexIdEntry::EMPTY; 512] }
+        Self { last: TexIdEntry::EMPTY, slots: [TexIdEntry::EMPTY; 2048] }
     }
 
     pub(crate) fn new_boxed() -> Box<Self> {
@@ -358,7 +358,7 @@ impl TexIdCache {
 
     #[inline(always)]
     fn slot(id: u64) -> usize {
-        (id.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 55) as usize
+        (id.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 53) as usize
     }
 
     #[inline(always)]
@@ -396,7 +396,7 @@ pub struct ResRegistry {
     buffers: Vec<BufRange>,
     tex_ids: HashMap<u64, usize, BuildHasherDefault<U64MixHasher>>,
     // Only populated for the linear experiment. Never dereference a registry identity.
-    linear: HashMap<usize, LinearBacking>,
+    linear: HashMap<usize, LinearBacking, BuildHasherDefault<U64MixHasher>>,
     /// Globally unique generation stamped on every `buffers` mutation (0 = empty/unmodified).
     buf_gen: u64,
     /// Globally unique generation stamped on every `tex_ids` mutation (0 = empty/unmodified).

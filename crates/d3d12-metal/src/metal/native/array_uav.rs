@@ -91,7 +91,11 @@ impl Agreement {
 // third access behind an equal or longer span.
 #[derive(Default)]
 pub(super) struct Shared {
-    images: HashMap<u64, Option<(Generation, Agreement)>>,
+    images: HashMap<
+        u64,
+        Option<(Generation, Agreement)>,
+        std::hash::BuildHasherDefault<crate::metal::resource::U64MixHasher>,
+    >,
 }
 
 impl Shared {

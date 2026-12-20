@@ -450,8 +450,8 @@ impl Drop for DescriptorHeap {
 
 #[derive(Default)]
 struct UavTrack {
-    by_handle: std::collections::HashMap<usize, (usize, Option<[u8; 40]>)>,
-    by_res: std::collections::HashMap<usize, Option<[u8; 40]>>,
+    by_handle: std::collections::HashMap<usize, (usize, Option<[u8; 40]>), std::hash::BuildHasherDefault<super::resource::U64MixHasher>>,
+    by_res: std::collections::HashMap<usize, Option<[u8; 40]>, std::hash::BuildHasherDefault<super::resource::U64MixHasher>>,
 }
 
 /// CPU descriptor handle -> (resource key, UAV desc) of `CreateUnorderedAccessView`

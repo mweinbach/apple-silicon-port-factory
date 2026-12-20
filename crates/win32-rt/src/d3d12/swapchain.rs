@@ -519,6 +519,23 @@ unsafe fn present_inner(this: PS, sync: u32, flags: u32) -> HRESULT {
             if n <= 10 || n % 60 == 0 {
                 log::info!(target: "d3d", "Present #{n} (sync {sync}, flags {flags:#x})");
             }
+            if n % 120 == 0 && d3d12_metal::metal::framegen::enabled() {
+                let fg = d3d12_metal::metal::framegen::stats();
+                log::info!(
+                    target: "d3d",
+                    "framegen[frame#{n}]: backend={} mult={}x rendered={} generated={} displayed={} skip(first={},reset={},noguide={},size={},slot={})",
+                    fg.backend,
+                    fg.target_multiplier,
+                    fg.rendered_presents,
+                    fg.generated_frames,
+                    fg.rendered_presents.saturating_add(fg.generated_frames),
+                    fg.skipped_first,
+                    fg.skipped_reset,
+                    fg.skipped_no_guide,
+                    fg.skipped_size_mismatch,
+                    fg.skipped_no_slot,
+                );
+            }
             if n == 10 || n == 60 || (cfg!(target_os = "ios") && n % 300 == 0) {
                 super::mtl::log_memory_snapshot_full(&format!("frame#{n}"));
             }

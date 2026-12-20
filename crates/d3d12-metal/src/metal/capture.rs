@@ -51,7 +51,7 @@ use std::time::{Duration, Instant};
 /// Default maximum pre-present on-demand requests queued ahead of upcoming frames.
 pub const DEFAULT_MAX_PENDING_REQUESTS: usize = 8;
 /// Default maximum accepted captures simultaneously in flight (GPU copy + encode + I/O).
-pub const DEFAULT_MAX_IN_FLIGHT_JOBS: usize = 4;
+pub const DEFAULT_MAX_IN_FLIGHT_JOBS: usize = 8;
 /// Default maximum total readback bytes held by accepted in-flight captures (128 MiB).
 pub const DEFAULT_MAX_IN_FLIGHT_BYTES: usize = 128 << 20;
 /// Default per-job timeout waiting for GPU timeline completion on the worker thread.

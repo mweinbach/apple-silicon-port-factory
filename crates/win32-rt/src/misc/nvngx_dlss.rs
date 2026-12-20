@@ -521,6 +521,9 @@ fn build_temporal_desc(
         motion_origin: [0, 0],
         reactive_origin: [0, 0],
         output_origin: [0, 0],
+        camera_near: None,
+        camera_far: None,
+        camera_fov_deg: None,
     };
     let has_temporal_inputs = depth != 0 && motion != 0;
     Some((desc, has_temporal_inputs))

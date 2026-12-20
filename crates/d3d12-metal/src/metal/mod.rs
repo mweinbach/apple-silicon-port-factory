@@ -11,6 +11,7 @@ pub mod dispatch_snapshot;
 pub mod dml_gpu;
 pub mod encstats;
 pub mod fence;
+pub mod framegen;
 pub mod gpucapture;
 pub mod gpunan;
 pub mod heap;

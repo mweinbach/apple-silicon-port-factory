@@ -304,6 +304,9 @@ pub struct TemporalUpscaleParams<'a> {
     pub motion_origin: [u32; 2],
     pub reactive_origin: [u32; 2],
     pub output_origin: [u32; 2],
+    pub camera_near: Option<f32>,
+    pub camera_far: Option<f32>,
+    pub camera_fov_deg: Option<f32>,
     pub fence: Option<&'a ProtocolObject<dyn MTLFence>>,
 }
 
@@ -340,6 +343,9 @@ impl<'a> TemporalUpscaleParams<'a> {
             motion_origin: [0, 0],
             reactive_origin: [0, 0],
             output_origin: [0, 0],
+            camera_near: None,
+            camera_far: None,
+            camera_fov_deg: None,
             fence: None,
         }
     }
@@ -560,9 +566,31 @@ struct SendTex(Retained<MtlTexture>);
 unsafe impl Send for SendTex {}
 unsafe impl Sync for SendTex {}
 
+struct FrameInterpolatorEntry {
+    obj: Retained<AnyObject>,
+    has_depth_rev: bool,
+    has_camera_planes: bool,
+    has_fov: bool,
+    has_aspect: bool,
+    has_content_size: bool,
+}
+unsafe impl Send for FrameInterpolatorEntry {}
+unsafe impl Sync for FrameInterpolatorEntry {}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct FrameInterpKey {
+    context_id: u64,
+    w: u32,
+    h: u32,
+    color_fmt: usize,
+    depth_fmt: usize,
+    motion_fmt: usize,
+}
+
 struct MetalFxRuntime {
     spatial_desc_cls: Option<&'static AnyClass>,
     temporal_desc_cls: Option<&'static AnyClass>,
+    frame_interp_desc_cls: Option<&'static AnyClass>,
     temporal_min_scale: f32,
     temporal_max_scale: f32,
     /// Dedicated `MTL4Compiler` without `MTL4PipelineDataSetSerializer`.
@@ -573,6 +601,7 @@ struct MetalFxRuntime {
     compiler: Retained<ProtocolObject<dyn MTL4Compiler>>,
     scalers: Mutex<HashMap<ScalerKey, Option<Arc<Mutex<SpatialScaler>>>>>,
     temporal_scalers: Mutex<HashMap<(TemporalScalerKey, bool), Option<Arc<Mutex<TemporalScaler>>>>>,
+    frame_interpolators: Mutex<HashMap<FrameInterpKey, Option<Arc<Mutex<FrameInterpolatorEntry>>>>>,
     scratch: Mutex<HashMap<(u32, u32, usize, usize, u8), SendTex>>,
 }
 
@@ -623,7 +652,9 @@ fn runtime() -> Option<&'static MetalFxRuntime> {
             probe_m4_descriptor_class(c"MTLFXSpatialScalerDescriptor", &*d.dev, "spatial", &d.name);
         let temporal_desc_cls =
             probe_m4_descriptor_class(c"MTLFXTemporalScalerDescriptor", &*d.dev, "temporal", &d.name);
-        if spatial_desc_cls.is_none() && temporal_desc_cls.is_none() {
+        let frame_interp_desc_cls =
+            probe_m4_descriptor_class(c"MTLFXFrameInterpolatorDescriptor", &*d.dev, "frame-interp", &d.name);
+        if spatial_desc_cls.is_none() && temporal_desc_cls.is_none() && frame_interp_desc_cls.is_none() {
             return None;
         }
         let cdesc = MTL4CompilerDescriptor::new();
@@ -667,11 +698,13 @@ fn runtime() -> Option<&'static MetalFxRuntime> {
         Some(MetalFxRuntime {
             spatial_desc_cls,
             temporal_desc_cls,
+            frame_interp_desc_cls,
             temporal_min_scale,
             temporal_max_scale,
             compiler,
             scalers: Mutex::new(HashMap::new()),
             temporal_scalers: Mutex::new(HashMap::new()),
+            frame_interpolators: Mutex::new(HashMap::new()),
             scratch: Mutex::new(HashMap::new()),
         })
     })
@@ -704,6 +737,194 @@ pub fn is_available() -> bool {
 /// True when `MetalFX.framework` loaded and this GPU supports Metal 4 temporal scaling.
 pub fn is_temporal_available() -> bool {
     runtime().is_some_and(|rt| rt.temporal_desc_cls.is_some())
+}
+
+/// True when `MetalFX.framework` loaded and this GPU supports `MTL4FXFrameInterpolator`.
+pub fn frame_interpolator_supported() -> bool {
+    runtime().is_some_and(|rt| rt.frame_interp_desc_cls.is_some())
+}
+
+/// Evict any cached `MTL4FXFrameInterpolator` owned by `context_id`.
+pub(super) fn evict_frame_interpolator(context_id: u64) {
+    if let Some(rt) = runtime() {
+        rt.frame_interpolators
+            .lock()
+            .unwrap()
+            .retain(|k, _| k.context_id != context_id);
+    }
+}
+
+/// Sanitize optional game camera parameters into valid `MTL4FXFrameInterpolator`
+/// `(near_plane, far_plane, fov_deg, aspect_ratio)` values (`near < far`,
+/// finite positive planes, vertical FOV in degrees). Handles reversed-Z and
+/// infinite far planes (where FSR passes `FLT_MAX` in `cameraNear`).
+pub(super) fn sanitize_frame_interp_camera(
+    w: u32,
+    h: u32,
+    camera_near: Option<f32>,
+    camera_far: Option<f32>,
+    camera_fov_deg: Option<f32>,
+) -> (f32, f32, f32, f32) {
+    let mut near = 0.1f32;
+    let mut far = 10_000.0f32;
+    let is_inf_plane = |v: f32| !v.is_finite() || v <= 0.0 || v > 1e10;
+    if let (Some(a), Some(b)) = (camera_near, camera_far) {
+        if is_inf_plane(a) && !is_inf_plane(b) {
+            near = b.clamp(1e-4, 1e4);
+            far = (near * 100_000.0).clamp(near + 1.0, 1e6);
+        } else if is_inf_plane(b) && !is_inf_plane(a) {
+            near = a.clamp(1e-4, 1e4);
+            far = (near * 100_000.0).clamp(near + 1.0, 1e6);
+        } else if !is_inf_plane(a) && !is_inf_plane(b) && (a - b).abs() > 1e-4 {
+            let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+            near = lo.clamp(1e-4, 1e4);
+            far = hi.clamp(near + 1e-2, 1e6);
+        }
+    }
+    let fov_deg = camera_fov_deg
+        .filter(|f| f.is_finite() && (5.0..=170.0).contains(f))
+        .unwrap_or(60.0);
+    let aspect = (w.max(1) as f32) / (h.max(1) as f32);
+    (near, far, fov_deg, aspect)
+}
+
+/// Encode a single `MTL4FXFrameInterpolator` midpoint pass (2x) directly into an
+/// open `MTL4CommandBuffer` (no active command encoder). Returns `false` if this
+/// device/OS or format combination is unsupported.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn encode_frame_interpolator(
+    cb: &MtlCommandBuffer,
+    context_id: u64,
+    w: u32,
+    h: u32,
+    color_fmt: MTLPixelFormat,
+    color: &MtlTexture,
+    prev_color: &MtlTexture,
+    depth: &MtlTexture,
+    motion: &MtlTexture,
+    output: &MtlTexture,
+    depth_reversed: bool,
+    reset_history: bool,
+    delta_time: f32,
+    camera_near: Option<f32>,
+    camera_far: Option<f32>,
+    camera_fov_deg: Option<f32>,
+) -> bool {
+    let Some(rt) = runtime() else {
+        return false;
+    };
+    let Some(desc_cls) = rt.frame_interp_desc_cls else {
+        return false;
+    };
+    let depth_fmt = depth.pixelFormat();
+    let motion_fmt = motion.pixelFormat();
+    let key = FrameInterpKey {
+        context_id,
+        w,
+        h,
+        color_fmt: color_fmt.0,
+        depth_fmt: depth_fmt.0,
+        motion_fmt: motion_fmt.0,
+    };
+    let entry_opt = {
+        let mut map = rt.frame_interpolators.lock().unwrap();
+        if let Some(existing) = map.get(&key) {
+            existing.clone()
+        } else {
+            let Some(d) = super::device() else {
+                return false;
+            };
+            let created = objc2::rc::autoreleasepool(|_| {
+                let desc: Retained<AnyObject> = unsafe { msg_send![desc_cls, new] };
+                let has_ctor: Bool = unsafe {
+                    msg_send![&*desc, respondsToSelector: objc2::sel!(newFrameInterpolatorWithDevice:compiler:)]
+                };
+                if !has_ctor.as_bool() {
+                    return None;
+                }
+                unsafe {
+                    let _: () = msg_send![&*desc, setInputWidth: w as usize];
+                    let _: () = msg_send![&*desc, setInputHeight: h as usize];
+                    let _: () = msg_send![&*desc, setOutputWidth: w as usize];
+                    let _: () = msg_send![&*desc, setOutputHeight: h as usize];
+                    let _: () = msg_send![&*desc, setColorTextureFormat: color_fmt];
+                    let _: () = msg_send![&*desc, setOutputTextureFormat: output.pixelFormat()];
+                    let _: () = msg_send![&*desc, setDepthTextureFormat: depth_fmt];
+                    let _: () = msg_send![&*desc, setMotionTextureFormat: motion_fmt];
+                    let has_prev: Bool = msg_send![&*desc, respondsToSelector: objc2::sel!(setRequiresPrevColorTexture:)];
+                    if has_prev.as_bool() {
+                        let _: () = msg_send![&*desc, setRequiresPrevColorTexture: Bool::YES];
+                    }
+                }
+                let compiler = rt.compiler()?;
+                let obj: Option<Retained<AnyObject>> = unsafe {
+                    msg_send![&*desc, newFrameInterpolatorWithDevice: &*d.dev, compiler: &*compiler]
+                };
+                let obj = obj?;
+                let has_depth_rev: Bool =
+                    unsafe { msg_send![&*obj, respondsToSelector: objc2::sel!(setDepthReversed:)] };
+                let has_camera_planes: Bool =
+                    unsafe { msg_send![&*obj, respondsToSelector: objc2::sel!(setNearPlane:)] };
+                let has_fov: Bool =
+                    unsafe { msg_send![&*obj, respondsToSelector: objc2::sel!(setFieldOfView:)] };
+                let has_aspect: Bool =
+                    unsafe { msg_send![&*obj, respondsToSelector: objc2::sel!(setAspectRatio:)] };
+                let has_content_size: Bool =
+                    unsafe { msg_send![&*obj, respondsToSelector: objc2::sel!(setContentWidth:)] };
+                Some(Arc::new(Mutex::new(FrameInterpolatorEntry {
+                    obj,
+                    has_depth_rev: has_depth_rev.as_bool(),
+                    has_camera_planes: has_camera_planes.as_bool(),
+                    has_fov: has_fov.as_bool(),
+                    has_aspect: has_aspect.as_bool(),
+                    has_content_size: has_content_size.as_bool(),
+                })))
+            });
+            map.insert(key, created.clone());
+            created
+        }
+    };
+    let Some(entry) = entry_opt else {
+        return false;
+    };
+    let (near_plane, far_plane, fov_deg, aspect_ratio) =
+        sanitize_frame_interp_camera(w, h, camera_near, camera_far, camera_fov_deg);
+    let guard = entry.lock().unwrap();
+    unsafe {
+        if guard.has_content_size {
+            let _: () = msg_send![&*guard.obj, setContentWidth: w as usize];
+            let _: () = msg_send![&*guard.obj, setContentHeight: h as usize];
+        }
+        let _: () = msg_send![&*guard.obj, setColorTexture: color];
+        let _: () = msg_send![&*guard.obj, setPrevColorTexture: prev_color];
+        let _: () = msg_send![&*guard.obj, setDepthTexture: depth];
+        let _: () = msg_send![&*guard.obj, setMotionTexture: motion];
+        let _: () = msg_send![&*guard.obj, setOutputTexture: output];
+        let _: () = msg_send![&*guard.obj, setMotionVectorScaleX: 1.0f32];
+        let _: () = msg_send![&*guard.obj, setMotionVectorScaleY: 1.0f32];
+        let _: () = msg_send![&*guard.obj, setDeltaTime: delta_time];
+        if guard.has_camera_planes {
+            let _: () = msg_send![&*guard.obj, setNearPlane: near_plane];
+            let _: () = msg_send![&*guard.obj, setFarPlane: far_plane];
+        }
+        if guard.has_fov {
+            let _: () = msg_send![&*guard.obj, setFieldOfView: fov_deg];
+        }
+        if guard.has_aspect {
+            let _: () = msg_send![&*guard.obj, setAspectRatio: aspect_ratio];
+        }
+        let _: () = msg_send![&*guard.obj, setShouldResetHistory: Bool::new(reset_history)];
+        if guard.has_depth_rev {
+            let _: () = msg_send![&*guard.obj, setDepthReversed: Bool::new(depth_reversed)];
+        }
+        let _: () = msg_send![&*guard.obj, encodeToCommandBuffer: cb];
+        let _: () = msg_send![&*guard.obj, setColorTexture: None::<&MtlTexture>];
+        let _: () = msg_send![&*guard.obj, setPrevColorTexture: None::<&MtlTexture>];
+        let _: () = msg_send![&*guard.obj, setDepthTexture: None::<&MtlTexture>];
+        let _: () = msg_send![&*guard.obj, setMotionTexture: None::<&MtlTexture>];
+        let _: () = msg_send![&*guard.obj, setOutputTexture: None::<&MtlTexture>];
+    }
+    true
 }
 
 /// Supported `(min_scale, max_scale)` dynamic-resolution bounds for `MTL4FXTemporalScaler`.

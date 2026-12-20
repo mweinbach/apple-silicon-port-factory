@@ -288,6 +288,24 @@ struct FrameRecord {
     lse2_traps: u64,
     lse2_patched: u64,
     lse2_repeat: u64,
+    fg_generated: u64,
+    fg_skipped_reset: u64,
+    fg_skipped_no_guide: u64,
+    fg_skipped_size: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+struct FrameGenSummary {
+    enabled: bool,
+    backend: &'static str,
+    target_multiplier: u32,
+    generated_frames: u64,
+    displayed_frames: u64,
+    displayed_fps: f64,
+    effective_multiplier: f64,
+    skipped_reset: u64,
+    skipped_no_guide: u64,
+    skipped_size_mismatch: u64,
 }
 
 struct PrevSnapshot {
@@ -299,6 +317,10 @@ struct PrevSnapshot {
     submit_cbs: u64,
     lse2_total: u64,
     lse2_patched: u64,
+    fg_generated: u64,
+    fg_skipped_reset: u64,
+    fg_skipped_no_guide: u64,
+    fg_skipped_size: u64,
     jit: x86_runtime::emu::FrameJitSnapshot,
     aot_kills: u64,
     bridge: x86_runtime::emu::BridgeCallCounters,
@@ -555,9 +577,20 @@ fn take_baseline(
     u32,
 ) {
     #[cfg(any(target_os = "macos", target_os = "ios"))]
-    let gpu_busy_ns = d3d12_metal::metal::queue::perf_meter_total_busy_ns();
+    let (gpu_busy_ns, fg_snap) = (
+        d3d12_metal::metal::queue::perf_meter_total_busy_ns(),
+        d3d12_metal::metal::framegen::stats(),
+    );
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    let (fg_generated, fg_skipped_reset, fg_skipped_no_guide, fg_skipped_size) = (
+        fg_snap.generated_frames,
+        fg_snap.skipped_reset,
+        fg_snap.skipped_no_guide,
+        fg_snap.skipped_size_mismatch,
+    );
     #[cfg(not(any(target_os = "macos", target_os = "ios")))]
-    let gpu_busy_ns = None;
+    let (gpu_busy_ns, fg_generated, fg_skipped_reset, fg_skipped_no_guide, fg_skipped_size) =
+        (None, 0u64, 0u64, 0u64, 0u64);
 
     let (cs_encode_ns, cs_flush_ns, _cs_jobs, cs_mach_port) =
         win32_rt::d3d12::cs::cumulative_stats();
@@ -579,6 +612,10 @@ fn take_baseline(
             submit_cbs,
             lse2_total,
             lse2_patched,
+            fg_generated,
+            fg_skipped_reset,
+            fg_skipped_no_guide,
+            fg_skipped_size,
             jit,
             aot_kills,
             bridge,
@@ -753,6 +790,10 @@ fn on_present_hook(_hwnd: usize, frame: u32) {
                 lse2_traps,
                 lse2_patched,
                 lse2_repeat,
+                fg_generated: cur.fg_generated.saturating_sub(prev.fg_generated),
+                fg_skipped_reset: cur.fg_skipped_reset.saturating_sub(prev.fg_skipped_reset),
+                fg_skipped_no_guide: cur.fg_skipped_no_guide.saturating_sub(prev.fg_skipped_no_guide),
+                fg_skipped_size: cur.fg_skipped_size.saturating_sub(prev.fg_skipped_size),
             });
         }
 
@@ -1353,6 +1394,7 @@ struct BreakdownReport {
     lse2_traps_total: u64,
     lse2_patched_total: u64,
     lse2_repeat_total: u64,
+    frame_gen: FrameGenSummary,
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     gpu_passes: Option<PassTimingSnapshot>,
     #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -1583,6 +1625,41 @@ fn build_report(
     let lse2_traps_total: u64 = st.frames.iter().map(|f| f.lse2_traps).sum();
     let lse2_patched_total: u64 = st.frames.iter().map(|f| f.lse2_patched).sum();
     let lse2_repeat_total: u64 = st.frames.iter().map(|f| f.lse2_repeat).sum();
+    let fg_gen_total: u64 = st.frames.iter().map(|f| f.fg_generated).sum();
+    let fg_skip_reset: u64 = st.frames.iter().map(|f| f.fg_skipped_reset).sum();
+    let fg_skip_no_guide: u64 = st.frames.iter().map(|f| f.fg_skipped_no_guide).sum();
+    let fg_skip_size: u64 = st.frames.iter().map(|f| f.fg_skipped_size).sum();
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    let (fg_enabled, fg_backend, fg_target_mult) = {
+        let s = d3d12_metal::metal::framegen::stats();
+        (s.enabled || fg_gen_total > 0, s.backend, s.target_multiplier)
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    let (fg_enabled, fg_backend, fg_target_mult) = (false, "off", 1u32);
+    let fg_rendered = st.frames.len() as u64;
+    let fg_displayed = fg_rendered.saturating_add(fg_gen_total);
+    let fg_displayed_fps = if wall_ms_total > 0.0 {
+        (fg_displayed as f64) * 1000.0 / wall_ms_total
+    } else {
+        0.0
+    };
+    let fg_eff_mult = if fg_rendered > 0 {
+        fg_displayed as f64 / fg_rendered as f64
+    } else {
+        1.0
+    };
+    let frame_gen = FrameGenSummary {
+        enabled: fg_enabled,
+        backend: fg_backend,
+        target_multiplier: fg_target_mult,
+        generated_frames: fg_gen_total,
+        displayed_frames: fg_displayed,
+        displayed_fps: fg_displayed_fps,
+        effective_multiplier: fg_eff_mult,
+        skipped_reset: fg_skip_reset,
+        skipped_no_guide: fg_skip_no_guide,
+        skipped_size_mismatch: fg_skip_size,
+    };
 
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     let top_gpu_label: Option<String> = st.gpu_passes.as_ref().and_then(|gp| {
@@ -1747,6 +1824,7 @@ fn build_report(
         lse2_traps_total,
         lse2_patched_total,
         lse2_repeat_total,
+        frame_gen,
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         gpu_passes: st.gpu_passes.clone(),
         #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -1798,6 +1876,23 @@ fn render_summary(r: &BreakdownReport) -> String {
         "  cs_encode_ms       : mean={:6.2}  p95={:6.2}  | cs_flush_wait_ms: mean={:6.2}  p95={:6.2}",
         r.cs_encode_ms.mean, r.cs_encode_ms.p95, r.cs_flush_wait_ms.mean, r.cs_flush_wait_ms.p95
     );
+    if r.frame_gen.enabled {
+        let _ = writeln!(
+            s,
+            "  frame_generation   : backend={} target={}x rendered={} ({:.2} FPS) generated={} displayed={} ({:.2} FPS, {:.3}x) skip(reset={},noguide={},size={})",
+            r.frame_gen.backend,
+            r.frame_gen.target_multiplier,
+            r.frame_count,
+            r.fps,
+            r.frame_gen.generated_frames,
+            r.frame_gen.displayed_frames,
+            r.frame_gen.displayed_fps,
+            r.frame_gen.effective_multiplier,
+            r.frame_gen.skipped_reset,
+            r.frame_gen.skipped_no_guide,
+            r.frame_gen.skipped_size_mismatch,
+        );
+    }
 
     let _ = writeln!(s, "\n[CPU Time by Thread Role (Mach user+kernel)]");
     for role in &r.roles {
@@ -2324,6 +2419,20 @@ fn render_json(r: &BreakdownReport) -> String {
     let _ = writeln!(out, "    \"sync_vsync_frames\": {},", r.sync_vsync_frames);
     let _ = writeln!(out, "    \"sync_immediate_frames\": {},", r.sync_immediate_frames);
     let _ = writeln!(out, "    \"captured_frames\": {}", r.captured_frames);
+    let _ = writeln!(out, "  }},");
+    let _ = writeln!(out, "  \"frame_generation\": {{");
+    let _ = writeln!(out, "    \"enabled\": {},", r.frame_gen.enabled);
+    let _ = writeln!(out, "    \"backend\": {},", json_quote(r.frame_gen.backend));
+    let _ = writeln!(out, "    \"target_multiplier\": {},", r.frame_gen.target_multiplier);
+    let _ = writeln!(out, "    \"rendered_frames\": {},", r.frame_count);
+    let _ = writeln!(out, "    \"generated_frames\": {},", r.frame_gen.generated_frames);
+    let _ = writeln!(out, "    \"displayed_frames\": {},", r.frame_gen.displayed_frames);
+    let _ = writeln!(out, "    \"rendered_fps\": {},", fmt_f(r.fps));
+    let _ = writeln!(out, "    \"displayed_fps\": {},", fmt_f(r.frame_gen.displayed_fps));
+    let _ = writeln!(out, "    \"effective_multiplier\": {},", fmt_f(r.frame_gen.effective_multiplier));
+    let _ = writeln!(out, "    \"skipped_reset\": {},", r.frame_gen.skipped_reset);
+    let _ = writeln!(out, "    \"skipped_no_guide\": {},", r.frame_gen.skipped_no_guide);
+    let _ = writeln!(out, "    \"skipped_size_mismatch\": {}", r.frame_gen.skipped_size_mismatch);
     let _ = writeln!(out, "  }},");
 
     let _ = writeln!(out, "  \"cpu_by_role\": [");
@@ -2965,6 +3074,10 @@ mod tests {
                     lse2_traps: 0,
                     lse2_patched: 0,
                     lse2_repeat: 0,
+                    fg_generated: 0,
+                    fg_skipped_reset: 0,
+                    fg_skipped_no_guide: 0,
+                    fg_skipped_size: 0,
                 },
                 FrameRecord {
                     frame: 11,
@@ -2996,6 +3109,10 @@ mod tests {
                     lse2_traps: 0,
                     lse2_patched: 0,
                     lse2_repeat: 0,
+                    fg_generated: 0,
+                    fg_skipped_reset: 0,
+                    fg_skipped_no_guide: 0,
+                    fg_skipped_size: 0,
                 },
             ],
             thread_accums: HashMap::from([(
@@ -3541,6 +3658,10 @@ mod tests {
                 lse2_traps: 3,
                 lse2_patched: 2,
                 lse2_repeat: 1,
+                fg_generated: 0,
+                fg_skipped_reset: 0,
+                fg_skipped_no_guide: 0,
+                fg_skipped_size: 0,
                 ..Default::default()
             }],
             thread_accums: HashMap::new(),

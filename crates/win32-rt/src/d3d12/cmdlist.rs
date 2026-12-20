@@ -1280,6 +1280,9 @@ pub struct TemporalUpscaleDesc {
     pub motion_origin: [u32; 2],
     pub reactive_origin: [u32; 2],
     pub output_origin: [u32; 2],
+    pub camera_near: Option<f32>,
+    pub camera_far: Option<f32>,
+    pub camera_fov_deg: Option<f32>,
 }
 
 pub unsafe fn upscale_temporal(list: *mut c_void, desc: TemporalUpscaleDesc) -> bool {
@@ -1326,6 +1329,9 @@ pub unsafe fn upscale_temporal(list: *mut c_void, desc: TemporalUpscaleDesc) -> 
     let motion_origin = desc.motion_origin;
     let reactive_origin = desc.reactive_origin;
     let output_origin = desc.output_origin;
+    let camera_near = desc.camera_near;
+    let camera_far = desc.camera_far;
+    let camera_fov_deg = desc.camera_fov_deg;
     rec(this, move |l| {
         let mut params = d3d12_metal::metal::metalfx::TemporalUpscaleParams::new(
             &d,
@@ -1352,6 +1358,9 @@ pub unsafe fn upscale_temporal(list: *mut c_void, desc: TemporalUpscaleDesc) -> 
         params.motion_origin = motion_origin;
         params.reactive_origin = reactive_origin;
         params.output_origin = output_origin;
+        params.camera_near = camera_near;
+        params.camera_far = camera_far;
+        params.camera_fov_deg = camera_fov_deg;
         if let Err(e) = l.l.upscale_temporal(&params) {
             log::warn!(target: "d3d", "upscale_temporal: {e}");
         }
