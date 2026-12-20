@@ -1,9 +1,6 @@
 //! steam_api64.dll (`steam_api64.dll`, `steam_api.dll`):
 //! Valve Steamworks SDK Bridge for PC Games.
 //!
-//! Used by ~85% of top PC games (Elden Ring, Baldur's Gate 3, Counter-Strike 2,
-//! Cyberpunk 2077, Black Myth: Wukong, Helldivers 2, Palworld, Monster Hunter, etc.).
-//!
 //! Two operating modes:
 //! 1. **Native Apple Silicon Steamworks IPC bridge (preferred when macOS Steam is running):**
 //!    Dynamically `dlopen`s Valve's official arm64 `steamclient.dylib` (from
@@ -16,9 +13,7 @@
 //!    genuine Steam callbacks and `SteamAPICall_t` results via `Steam_BGetCallback` /
 //!    `Steam_GetAPICallResult`.
 //! 2. **Offline local fallback (when macOS Steam is not running or `PORT_STEAM_NATIVE=0`):**
-//!    Provides clean 80-slot COM-like vtables with accurate Steamworks SDK slot indices
-//!    (`IsSubscribed=1`, `BLoggedOn=1`, `GetSteamID`, `GetPersonaName="Player"`,
-//!    `GetCurrentGameLanguage="english"`, `GetConnectedUniverse=1`, etc.).
+//!    No Steam user, license, ticket or ownership is asserted offline.
 //!
 //! Key guarantees in both modes:
 //! * `SteamAPI_RestartAppIfNecessary(app_id)` ALWAYS returns `false` (`0`) so the
@@ -38,13 +33,13 @@ pub static EXTRA_EXPORTS: &[crate::Export] = &[];
 pub static ORDINALS: &[(u16, &str)] = &[];
 
 /// Standard offline/local 64-bit SteamID (Individual user in Public universe).
-const LOCAL_STEAM_ID: u64 = 0x0110_0001_0000_001A;
+const LOCAL_STEAM_ID: u64 = 0;
 /// `SteamAPICallCompleted_t::k_iCallback`.
 const K_I_CALLBACK_STEAM_API_CALL_COMPLETED: i32 = 703;
 /// `CCallbackBase::k_ECallbackFlagsRegistered`.
 const K_E_CALLBACK_FLAGS_REGISTERED: u8 = 0x01;
 
-static ACTIVE_APP_ID: AtomicU32 = AtomicU32::new(480);
+static ACTIVE_APP_ID: AtomicU32 = AtomicU32::new(0);
 static CTX_INIT_COUNTER: AtomicUsize = AtomicUsize::new(1);
 
 static NATIVE_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -91,9 +86,14 @@ struct NativeSteamLib {
     connect_global_user: FnConnectToGlobalUser,
     release_user: FnReleaseUser,
     b_logged_on: Option<FnBLoggedOn>,
+    manual_next: FnBGetCallback,
+    manual_free: FnFreeLastCallback,
+    manual_result: FnGetAPICallResult,
     b_get_callback: FnBGetCallback,
     free_last_callback: FnFreeLastCallback,
     get_api_call_result: FnGetAPICallResult,
+    manual_init: Option<unsafe extern "C" fn()>,
+    manual_frame: Option<unsafe extern "C" fn(i32)>,
     release_thread_memory: Option<FnReleaseThreadLocalMemory>,
 }
 
@@ -149,6 +149,14 @@ unsafe fn dlsym_opt<T>(handle: *mut c_void, name: &[u8]) -> Option<T> {
     }
 }
 
+unsafe fn last_loader_error() -> String {
+    let err = libc::dlerror();
+    if err.is_null() {
+        return "unknown dlopen error".into();
+    }
+    std::ffi::CStr::from_ptr(err).to_string_lossy().into_owned()
+}
+
 fn load_native_steam_lib() -> Option<&'static NativeSteamLib> {
     if std::env::var("PORT_STEAM_NATIVE").ok().as_deref() == Some("0") {
         return None;
@@ -164,13 +172,8 @@ fn load_native_steam_lib() -> Option<&'static NativeSteamLib> {
                 };
                 let handle = libc::dlopen(cpath.as_ptr(), libc::RTLD_LAZY | libc::RTLD_LOCAL);
                 if handle.is_null() {
-                    let err_p = libc::dlerror();
-                    let err_s = if err_p.is_null() {
-                        String::from("unknown dlopen error")
-                    } else {
-                        std::ffi::CStr::from_ptr(err_p).to_string_lossy().into_owned()
-                    };
-                    log::debug!(
+                    let err_s = last_loader_error();
+                    log::warn!(
                         "steam_api64: dlopen({}) failed: {err_s}",
                         path.display()
                     );
@@ -196,13 +199,25 @@ fn load_native_steam_lib() -> Option<&'static NativeSteamLib> {
                     dlsym_opt::<FnGetAPICallResult>(handle, b"Steam_GetAPICallResult\0"),
                 )
                 else {
-                    log::debug!(
+                    log::warn!(
                         "steam_api64: {} missing required Steam_* symbols",
                         path.display()
                     );
                     libc::dlclose(handle);
                     continue;
                 };
+                // Only switch callback ownership as a pair. Some steamclient
+                // builds expose just the lower-level Steam_* callback API.
+                let (manual_next, manual_free) = match (
+                    dlsym_opt::<FnBGetCallback>(handle, b"SteamAPI_ManualDispatch_GetNextCallback\0"),
+                    dlsym_opt::<FnFreeLastCallback>(handle, b"SteamAPI_ManualDispatch_FreeLastCallback\0"),
+                ) {
+                    (Some(next), Some(free)) => (next, free),
+                    _ => (b_get_callback, free_last_callback),
+                };
+                let manual_result = dlsym_opt::<FnGetAPICallResult>(
+                    handle, b"SteamAPI_ManualDispatch_GetAPICallResult\0"
+                ).unwrap_or(get_api_call_result);
                 let b_logged_on = dlsym_opt::<FnBLoggedOn>(handle, b"Steam_BLoggedOn\0");
                 let release_thread_memory = dlsym_opt::<FnReleaseThreadLocalMemory>(
                     handle,
@@ -224,9 +239,15 @@ fn load_native_steam_lib() -> Option<&'static NativeSteamLib> {
                     b_get_callback,
                     free_last_callback,
                     get_api_call_result,
+                    manual_next,
+                    manual_free,
+                    manual_result,
+                    manual_init: dlsym_opt(handle, b"SteamAPI_ManualDispatch_Init\0"),
+                    manual_frame: dlsym_opt(handle, b"SteamAPI_ManualDispatch_RunFrame\0"),
                     release_thread_memory,
                 });
             }
+            log::warn!("steam_api64: no usable native steamclient.dylib found");
             None
         })
         .as_ref()
@@ -245,34 +266,34 @@ enum SteamKind {
     Apps = 3,
     Friends = 4,
     Utils = 5,
+    User023,
+    UserStats,
+    RemoteStorage,
+    Networking,
+    Http,
+    Screenshots,
+    Input,
+    Matchmaking,
 }
 
 impl SteamKind {
-    const fn from_u8(v: u8) -> Self {
-        match v {
-            1 => Self::Client,
-            2 => Self::User,
-            3 => Self::Apps,
-            4 => Self::Friends,
-            5 => Self::Utils,
-            _ => Self::Generic,
-        }
-    }
-
+    // Different interface versions can put an unrelated method in an sret slot.
     fn from_version(ver: &str) -> Self {
-        let lower = ver.to_ascii_lowercase();
-        if lower.starts_with("steamclient") {
-            Self::Client
-        } else if lower.starts_with("steamapps") {
-            Self::Apps
-        } else if lower.starts_with("steamfriends") {
-            Self::Friends
-        } else if lower.starts_with("steamutils") {
-            Self::Utils
-        } else if lower.starts_with("steamuser") && !lower.starts_with("steamuserstats") {
-            Self::User
-        } else {
-            Self::Generic
+        match ver.to_ascii_lowercase().as_str() {
+            "steamclient021" | "steamclient020" | "steamclient019" | "steamclient017" => Self::Client,
+            "steamuser021" => Self::User,
+            "steamuser023" => Self::User023,
+            "steamapps_interface_version008" => Self::Apps,
+            "steamfriends017" => Self::Friends,
+            "steamutils010" => Self::Utils,
+            "steamuserstats_interface_version012" => Self::UserStats,
+            "steamremotestorage_interface_version016" => Self::RemoteStorage,
+            "steamnetworking006" => Self::Networking,
+            "steamhttp_interface_version003" => Self::Http,
+            "steamscreenshots_interface_version003" => Self::Screenshots,
+            "steaminput006" => Self::Input,
+            "steammatchmaking009" => Self::Matchmaking,
+            _ => Self::Generic,
         }
     }
 }
@@ -280,6 +301,16 @@ impl SteamKind {
 #[repr(C)]
 struct GenericSteamVtbl {
     slots: [usize; 80],
+    // Trap larger SDK interfaces before indexing past the supported adapters.
+    overflow: [usize; 176],
+}
+
+impl GenericSteamVtbl {
+    fn new(slots: [usize; 80]) -> Self {
+        let unsupported = unsupported_slot as *const () as usize;
+        crate::register_native_va(unsupported as u64, unsupported);
+        Self { slots, overflow: [unsupported; 176] }
+    }
 }
 
 #[repr(C)]
@@ -306,11 +337,21 @@ static BRIDGED_CACHE: LazyLock<Mutex<BridgedCache>> = LazyLock::new(|| {
     })
 });
 
-unsafe fn is_bridged_ptr(p: *mut c_void) -> bool {
+fn is_bridged_ptr(p: *mut c_void) -> bool {
     if p.is_null() {
         return false;
     }
     BRIDGED_CACHE.lock().unwrap().all_ptrs.contains(&(p as usize))
+}
+
+// Only dereference host-created objects registered for the current IPC session.
+fn bridge_object(this: *mut c_void) -> Option<&'static BridgedSteamObject> {
+    if !is_bridged_ptr(this) {
+        stub!("invalid or disconnected Steamworks interface");
+        return None;
+    }
+    // Objects are immutable and retained for the lifetime of the process.
+    Some(unsafe { &*this.cast::<BridgedSteamObject>() })
 }
 
 unsafe extern "win64" fn bridge_slot<const K: usize>(
@@ -323,9 +364,35 @@ unsafe extern "win64" fn bridge_slot<const K: usize>(
     a6: u64,
     a7: u64,
 ) -> u64 {
-    let obj = &*(this as *const BridgedSteamObject);
+    let Some(obj) = bridge_object(this) else {
+        return Default::default();
+    };
     let native = obj.native;
     let nvtbl = *(native as *const *const usize);
+    // Only known integer/pointer layouts fit this adapter. GetVoice needs
+    // eight arguments after this, and generic interfaces have no fixed ABI.
+    let supported = match obj.kind {
+        SteamKind::User => K < 32 && K != 10,
+        SteamKind::User023 => K < 33 && K != 10,
+        SteamKind::Apps => K < 30,
+        SteamKind::Friends => K < 80,
+        SteamKind::Utils => K < 38,
+        SteamKind::Client => K <= 4 || matches!(K, 20 | 21 | 23),
+        // Steamworks 1.58a. Exclude overloaded/float arguments, native
+        // callbacks, large aggregate returns and calls with stack arguments.
+        SteamKind::UserStats => matches!(K, 0 | 6..=16 | 19..=38),
+        SteamKind::RemoteStorage => K < 29,
+        SteamKind::Networking => K < 22,
+        SteamKind::Http => K < 25,
+        SteamKind::Screenshots => K < 9,
+        SteamKind::Input => K < 47 && !matches!(K, 8 | 17 | 21 | 29),
+        SteamKind::Matchmaking => K < 38,
+        SteamKind::Generic => false,
+    };
+    if !supported {
+        stub!("Steamworks {:?} slot {K} unsupported or exceeds 7 arguments", obj.kind);
+        return 0;
+    }
     let target: unsafe extern "C" fn(*mut c_void, u64, u64, u64, u64, u64, u64, u64) -> u64 =
         std::mem::transmute(*nvtbl.add(K));
     target(native, a1, a2, a3, a4, a5, a6, a7)
@@ -336,7 +403,9 @@ unsafe extern "win64" fn bridge_csteamid_0<const K: usize>(
     this: *mut c_void,
     out_id: *mut u64,
 ) -> *mut u64 {
-    let obj = &*(this as *const BridgedSteamObject);
+    let Some(obj) = bridge_object(this) else {
+        return Default::default();
+    };
     let native = obj.native;
     let nvtbl = *(native as *const *const usize);
     let target: unsafe extern "C" fn(*mut c_void) -> u64 = std::mem::transmute(*nvtbl.add(K));
@@ -345,7 +414,7 @@ unsafe extern "win64" fn bridge_csteamid_0<const K: usize>(
         std::ptr::write_unaligned(out_id, id);
         return out_id;
     }
-    id as *mut u64
+    std::ptr::null_mut()
 }
 
 unsafe extern "win64" fn bridge_csteamid_1<const K: usize>(
@@ -353,7 +422,9 @@ unsafe extern "win64" fn bridge_csteamid_1<const K: usize>(
     out_id: *mut u64,
     a1: u64,
 ) -> *mut u64 {
-    let obj = &*(this as *const BridgedSteamObject);
+    let Some(obj) = bridge_object(this) else {
+        return Default::default();
+    };
     let native = obj.native;
     let nvtbl = *(native as *const *const usize);
     let target: unsafe extern "C" fn(*mut c_void, u64) -> u64 = std::mem::transmute(*nvtbl.add(K));
@@ -362,7 +433,7 @@ unsafe extern "win64" fn bridge_csteamid_1<const K: usize>(
         std::ptr::write_unaligned(out_id, id);
         return out_id;
     }
-    id as *mut u64
+    std::ptr::null_mut()
 }
 
 unsafe extern "win64" fn bridge_csteamid_2<const K: usize>(
@@ -371,7 +442,9 @@ unsafe extern "win64" fn bridge_csteamid_2<const K: usize>(
     a1: u64,
     a2: u64,
 ) -> *mut u64 {
-    let obj = &*(this as *const BridgedSteamObject);
+    let Some(obj) = bridge_object(this) else {
+        return Default::default();
+    };
     let native = obj.native;
     let nvtbl = *(native as *const *const usize);
     let target: unsafe extern "C" fn(*mut c_void, u64, u64) -> u64 =
@@ -381,7 +454,7 @@ unsafe extern "win64" fn bridge_csteamid_2<const K: usize>(
         std::ptr::write_unaligned(out_id, id);
         return out_id;
     }
-    id as *mut u64
+    std::ptr::null_mut()
 }
 
 unsafe extern "C" fn native_warning_hook_trampoline(severity: c_int, text: *const c_char) {
@@ -398,7 +471,9 @@ unsafe extern "win64" fn bridge_set_warning_hook<const K: usize>(
     this: *mut c_void,
     guest_fn: usize,
 ) {
-    let obj = &*(this as *const BridgedSteamObject);
+    let Some(obj) = bridge_object(this) else {
+        return Default::default();
+    };
     let native = obj.native;
     let nvtbl = *(native as *const *const usize);
     let target: unsafe extern "C" fn(*mut c_void, usize) = std::mem::transmute(*nvtbl.add(K));
@@ -411,13 +486,15 @@ unsafe extern "win64" fn bridge_set_warning_hook<const K: usize>(
 }
 
 /// Wrap `ISteamClient::GetISteam*` return values in matching `BridgedSteamObject` adapters.
-unsafe extern "win64" fn bridge_client_child<const K: usize, const KIND: u8>(
+unsafe extern "win64" fn bridge_client_child<const K: usize>(
     this: *mut c_void,
     a1: u64,
     a2: u64,
     a3: u64,
 ) -> *mut c_void {
-    let obj = &*(this as *const BridgedSteamObject);
+    let Some(obj) = bridge_object(this) else {
+        return Default::default();
+    };
     let native = obj.native;
     let nvtbl = *(native as *const *const usize);
     let target: unsafe extern "C" fn(*mut c_void, u64, u64, u64) -> *mut c_void =
@@ -426,13 +503,9 @@ unsafe extern "win64" fn bridge_client_child<const K: usize, const KIND: u8>(
     if raw.is_null() {
         return std::ptr::null_mut();
     }
-    let kind = if K == 12 {
-        // GetISteamGenericInterface(hUser, hPipe, pchVersion)
-        let ver = crate::strings::from_ansi_opt(a3 as LPCSTR).unwrap_or_default();
-        SteamKind::from_version(&ver)
-    } else {
-        SteamKind::from_u8(KIND)
-    };
+    let version = if K == 9 { a2 } else { a3 };
+    let ver = crate::strings::from_ansi_opt(version as LPCSTR).unwrap_or_default();
+    let kind = SteamKind::from_version(&ver);
     wrap_native_interface(raw, kind)
 }
 
@@ -527,12 +600,23 @@ unsafe fn register_static_vtbl(slots: [usize; 80]) -> &'static GenericSteamVtbl 
     for f in slots {
         crate::register_native_va(f as u64, f);
     }
-    Box::leak(Box::new(GenericSteamVtbl { slots }))
+    Box::leak(Box::new(GenericSteamVtbl::new(slots)))
 }
 
 unsafe fn bridged_vtbl_for(kind: SteamKind) -> &'static GenericSteamVtbl {
     match kind {
-        SteamKind::Generic => {
+        SteamKind::Matchmaking => {
+            static VTBL: OnceLock<&'static GenericSteamVtbl> = OnceLock::new();
+            VTBL.get_or_init(|| {
+                let mut slots = bridge_slots_80!();
+                slots[12] = bridge_csteamid_1::<12> as *const () as usize;
+                slots[18] = bridge_csteamid_2::<18> as *const () as usize;
+                slots[35] = bridge_csteamid_1::<35> as *const () as usize;
+                register_static_vtbl(slots)
+            })
+        }
+        SteamKind::Generic | SteamKind::UserStats | SteamKind::Networking | SteamKind::Input
+        | SteamKind::Screenshots | SteamKind::Http | SteamKind::RemoteStorage => {
             static VTBL: OnceLock<&'static GenericSteamVtbl> = OnceLock::new();
             VTBL.get_or_init(|| register_static_vtbl(bridge_slots_80!()))
         }
@@ -540,38 +624,26 @@ unsafe fn bridged_vtbl_for(kind: SteamKind) -> &'static GenericSteamVtbl {
             static VTBL: OnceLock<&'static GenericSteamVtbl> = OnceLock::new();
             VTBL.get_or_init(|| {
                 let mut slots = bridge_slots_80!();
-                slots[5] = bridge_client_child::<5, { SteamKind::User as u8 }> as *const () as usize;
-                slots[6] = bridge_client_child::<6, { SteamKind::Generic as u8 }> as *const () as usize;
-                slots[8] = bridge_client_child::<8, { SteamKind::Friends as u8 }> as *const () as usize;
-                slots[9] = bridge_client_child::<9, { SteamKind::Utils as u8 }> as *const () as usize;
-                slots[10] = bridge_client_child::<10, { SteamKind::Generic as u8 }> as *const () as usize;
-                slots[11] = bridge_client_child::<11, { SteamKind::Generic as u8 }> as *const () as usize;
-                slots[12] = bridge_client_child::<12, { SteamKind::Generic as u8 }> as *const () as usize;
-                slots[13] = bridge_client_child::<13, { SteamKind::Generic as u8 }> as *const () as usize;
-                slots[14] = bridge_client_child::<14, { SteamKind::Generic as u8 }> as *const () as usize;
-                slots[15] = bridge_client_child::<15, { SteamKind::Apps as u8 }> as *const () as usize;
-                slots[16] = bridge_client_child::<16, { SteamKind::Generic as u8 }> as *const () as usize;
-                slots[17] = bridge_client_child::<17, { SteamKind::Generic as u8 }> as *const () as usize;
-                slots[18] = bridge_client_child::<18, { SteamKind::Generic as u8 }> as *const () as usize;
-                slots[19] = bridge_client_child::<19, { SteamKind::Generic as u8 }> as *const () as usize;
+                slots[5] = bridge_client_child::<5> as *const () as usize;
+                slots[6] = bridge_client_child::<6> as *const () as usize;
+                slots[8] = bridge_client_child::<8> as *const () as usize;
+                slots[9] = bridge_client_child::<9> as *const () as usize;
+                slots[10] = bridge_client_child::<10> as *const () as usize;
+                slots[11] = bridge_client_child::<11> as *const () as usize;
+                slots[12] = bridge_client_child::<12> as *const () as usize;
+                slots[13] = bridge_client_child::<13> as *const () as usize;
+                slots[14] = bridge_client_child::<14> as *const () as usize;
+                slots[15] = bridge_client_child::<15> as *const () as usize;
+                slots[16] = bridge_client_child::<16> as *const () as usize;
+                slots[17] = bridge_client_child::<17> as *const () as usize;
+                slots[18] = bridge_client_child::<18> as *const () as usize;
+                slots[19] = bridge_client_child::<19> as *const () as usize;
                 slots[22] = bridge_set_warning_hook::<22> as *const () as usize;
-                slots[24] = bridge_client_child::<24, { SteamKind::Generic as u8 }> as *const () as usize;
-                slots[26] = bridge_client_child::<26, { SteamKind::Generic as u8 }> as *const () as usize;
-                slots[27] = bridge_client_child::<27, { SteamKind::Generic as u8 }> as *const () as usize;
-                slots[28] = bridge_client_child::<28, { SteamKind::Generic as u8 }> as *const () as usize;
-                slots[29] = bridge_client_child::<29, { SteamKind::Generic as u8 }> as *const () as usize;
-                slots[30] = bridge_client_child::<30, { SteamKind::Generic as u8 }> as *const () as usize;
-                slots[31] = bridge_client_child::<31, { SteamKind::Generic as u8 }> as *const () as usize;
-                slots[35] = bridge_client_child::<35, { SteamKind::Generic as u8 }> as *const () as usize;
-                slots[36] = bridge_client_child::<36, { SteamKind::Generic as u8 }> as *const () as usize;
-                slots[37] = bridge_client_child::<37, { SteamKind::Generic as u8 }> as *const () as usize;
-                slots[38] = bridge_client_child::<38, { SteamKind::Generic as u8 }> as *const () as usize;
-                slots[39] = bridge_client_child::<39, { SteamKind::Generic as u8 }> as *const () as usize;
-                slots[40] = bridge_client_child::<40, { SteamKind::Generic as u8 }> as *const () as usize;
+                slots[24] = bridge_client_child::<24> as *const () as usize;
                 register_static_vtbl(slots)
             })
         }
-        SteamKind::User => {
+        SteamKind::User | SteamKind::User023 => {
             static VTBL: OnceLock<&'static GenericSteamVtbl> = OnceLock::new();
             VTBL.get_or_init(|| {
                 let mut slots = bridge_slots_80!();
@@ -713,7 +785,7 @@ unsafe fn query_native_interface(ver: &str) -> Option<*mut c_void> {
     };
     let nvtbl = *(native_client as *const *const usize);
     let raw = match kind {
-        SteamKind::User => {
+        SteamKind::User | SteamKind::User023 => {
             let f: unsafe extern "C" fn(*mut c_void, i32, i32, *const c_char) -> *mut c_void =
                 std::mem::transmute(*nvtbl.add(5));
             f(native_client, user, pipe, cver.as_ptr())
@@ -733,12 +805,12 @@ unsafe fn query_native_interface(ver: &str) -> Option<*mut c_void> {
                 std::mem::transmute(*nvtbl.add(15));
             f(native_client, user, pipe, cver.as_ptr())
         }
-        SteamKind::Generic => {
+        SteamKind::Client => unreachable!(),
+        _ => {
             let f: unsafe extern "C" fn(*mut c_void, i32, i32, *const c_char) -> *mut c_void =
                 std::mem::transmute(*nvtbl.add(12));
             f(native_client, user, pipe, cver.as_ptr())
         }
-        SteamKind::Client => unreachable!(),
     };
     if raw.is_null() {
         None
@@ -794,13 +866,13 @@ static CALLBACK_MGR: LazyLock<Mutex<CallbackMgr>> = LazyLock::new(|| Mutex::new(
 // Offline fallback vtables (used when macOS Steam is not running or disabled)
 // ---------------------------------------------------------------------------
 
-unsafe extern "win64" fn steam_vtbl_ret_one(
-    _this: *mut c_void,
-    _a1: u64,
-    _a2: u64,
-    _a3: u64,
-) -> u64 {
-    1
+unsafe extern "win64" fn unsupported_slot(_this: *mut c_void) -> u64 {
+    stub!("unsupported Steamworks interface, slot or argument signature");
+    0
+}
+
+unsafe extern "win64" fn offline_auth_failure(_this: *mut c_void) -> u32 {
+    2 // InvalidTicket for BeginAuthSession, NoAuth for UserHasLicenseForApp.
 }
 
 unsafe extern "win64" fn steam_vtbl_ret_zero(
@@ -822,7 +894,7 @@ unsafe extern "win64" fn steam_vtbl_get_steam_id(
         std::ptr::write_unaligned(out_id, LOCAL_STEAM_ID);
         return out_id;
     }
-    LOCAL_STEAM_ID as *mut u64
+    std::ptr::null_mut()
 }
 
 unsafe extern "win64" fn steam_vtbl_get_persona_name(_this: *mut c_void) -> *const c_char {
@@ -872,7 +944,7 @@ unsafe extern "win64" fn steam_client_get_user(
     ver: LPCSTR,
 ) -> *mut c_void {
     let v = crate::strings::from_ansi_opt(ver).unwrap_or_else(|| String::from("SteamUser021"));
-    query_native_interface(&v).unwrap_or_else(|| offline_user_singleton())
+    query_native_interface(&v).unwrap_or_else(|| offline_user_singleton(v == "SteamUser023"))
 }
 
 unsafe extern "win64" fn steam_client_get_friends(
@@ -905,63 +977,46 @@ unsafe extern "win64" fn steam_client_get_apps(
     query_native_interface(&v).unwrap_or_else(|| offline_apps_singleton())
 }
 
-unsafe extern "win64" fn steam_client_get_any(
-    _this: *mut c_void,
-    _a1: u64,
-    _a2: u64,
-    _a3: u64,
-) -> *mut c_void {
-    offline_interface_singleton()
-}
-
 unsafe fn register_vtbl_fns(slots: &[usize; 80]) -> *mut c_void {
     for &f in slots {
         crate::register_native_va(f as u64, f);
     }
-    let vtbl = Box::into_raw(Box::new(GenericSteamVtbl { slots: *slots }));
+    let vtbl = Box::into_raw(Box::new(GenericSteamVtbl::new(*slots)));
     Box::into_raw(Box::new(GenericSteamInterface { vtbl })) as *mut c_void
 }
 
 unsafe fn offline_interface_singleton() -> *mut c_void {
     static INSTANCE: OnceLock<usize> = OnceLock::new();
-    let addr = *INSTANCE.get_or_init(|| {
-        let zero_fn = steam_vtbl_ret_zero as *const () as usize;
-        let one_fn = steam_vtbl_ret_one as *const () as usize;
-        let id_fn = steam_vtbl_get_steam_id as *const () as usize;
-        let mut slots = [zero_fn; 80];
-        slots[0] = one_fn;
-        slots[1] = one_fn;
-        slots[2] = id_fn;
-        register_vtbl_fns(&slots) as usize
-    });
-    addr as *mut c_void
+    *INSTANCE.get_or_init(|| register_vtbl_fns(&[unsupported_slot as *const () as usize; 80]) as usize) as *mut c_void
 }
 
-unsafe fn offline_user_singleton() -> *mut c_void {
-    offline_interface_singleton()
+unsafe fn offline_user_singleton(modern: bool) -> *mut c_void {
+    static USERS: [OnceLock<usize>; 2] = [OnceLock::new(), OnceLock::new()];
+    *USERS[modern as usize].get_or_init(|| {
+        let mut slots = [steam_vtbl_ret_zero as *const () as usize; 80];
+        slots[2] = steam_vtbl_get_steam_id as *const () as usize;
+        slots[10] = unsupported_slot as *const () as usize;
+        slots[14 + modern as usize] = offline_auth_failure as *const () as usize;
+        slots[17 + modern as usize] = offline_auth_failure as *const () as usize;
+        slots[32 + modern as usize..].fill(unsupported_slot as *const () as usize);
+        register_vtbl_fns(&slots) as usize
+    }) as *mut c_void
 }
 
 unsafe fn offline_apps_singleton() -> *mut c_void {
     static INSTANCE: OnceLock<usize> = OnceLock::new();
     let addr = *INSTANCE.get_or_init(|| {
         let zero_fn = steam_vtbl_ret_zero as *const () as usize;
-        let one_fn = steam_vtbl_ret_one as *const () as usize;
         let id_fn = steam_vtbl_get_steam_id as *const () as usize;
         let lang_fn = steam_vtbl_get_language as *const () as usize;
         let langs_fn = steam_vtbl_get_available_languages as *const () as usize;
         let empty_fn = steam_vtbl_get_empty_str as *const () as usize;
         let mut slots = [zero_fn; 80];
-        slots[0] = one_fn;    // BIsSubscribed
+        slots[30..].fill(unsupported_slot as *const () as usize);
         slots[4] = lang_fn;   // GetCurrentGameLanguage
         slots[5] = langs_fn;  // GetAvailableGameLanguages
-        slots[6] = one_fn;    // BIsSubscribedApp
-        slots[7] = one_fn;    // BIsDlcInstalled
-        slots[16] = one_fn;   // MarkContentCorrupt
-        slots[19] = one_fn;   // BIsAppInstalled
         slots[20] = id_fn;    // GetAppOwner
         slots[21] = empty_fn; // GetLaunchQueryParam
-        slots[23] = one_fn;   // GetAppBuildId
-        slots[29] = one_fn;   // SetDlcContext
         register_vtbl_fns(&slots) as usize
     });
     addr as *mut c_void
@@ -971,13 +1026,11 @@ unsafe fn offline_friends_singleton() -> *mut c_void {
     static INSTANCE: OnceLock<usize> = OnceLock::new();
     let addr = *INSTANCE.get_or_init(|| {
         let zero_fn = steam_vtbl_ret_zero as *const () as usize;
-        let one_fn = steam_vtbl_ret_one as *const () as usize;
         let id_fn = steam_vtbl_get_steam_id as *const () as usize;
         let name_fn = steam_vtbl_get_persona_name as *const () as usize;
         let empty_fn = steam_vtbl_get_empty_str as *const () as usize;
         let mut slots = [zero_fn; 80];
         slots[0] = name_fn;   // GetPersonaName
-        slots[2] = one_fn;    // GetPersonaState (k_EPersonaStateOnline)
         slots[4] = id_fn;     // GetFriendByIndex
         slots[7] = name_fn;   // GetFriendPersonaName
         slots[9] = name_fn;   // GetFriendPersonaNameHistory
@@ -998,14 +1051,12 @@ unsafe fn offline_utils_singleton() -> *mut c_void {
     static INSTANCE: OnceLock<usize> = OnceLock::new();
     let addr = *INSTANCE.get_or_init(|| {
         let zero_fn = steam_vtbl_ret_zero as *const () as usize;
-        let one_fn = steam_vtbl_ret_one as *const () as usize;
         let time_fn = steam_vtbl_get_server_time as *const () as usize;
         let country_fn = steam_vtbl_get_country as *const () as usize;
         let appid_fn = steam_vtbl_get_app_id as *const () as usize;
         let lang_fn = steam_vtbl_get_language as *const () as usize;
         let mut slots = [zero_fn; 80];
-        slots[0] = one_fn;     // GetSecondsSinceAppActive
-        slots[2] = one_fn;     // GetConnectedUniverse (k_EUniversePublic = 1)
+        slots[38..].fill(unsupported_slot as *const () as usize);
         slots[3] = time_fn;    // GetServerRealTime
         slots[4] = country_fn; // GetIPCountry
         slots[9] = appid_fn;   // GetAppID
@@ -1018,14 +1069,8 @@ unsafe fn offline_utils_singleton() -> *mut c_void {
 unsafe fn offline_client_singleton() -> *mut c_void {
     static INSTANCE: OnceLock<usize> = OnceLock::new();
     let addr = *INSTANCE.get_or_init(|| {
-        let one_fn = steam_vtbl_ret_one as *const () as usize;
-        let any_fn = steam_client_get_any as *const () as usize;
-        let mut slots = [any_fn; 80];
-        slots[0] = one_fn; // CreateSteamPipe
-        slots[1] = one_fn; // BReleaseSteamPipe
-        slots[2] = one_fn; // ConnectToGlobalUser
-        slots[3] = one_fn; // CreateLocalUser
-        slots[4] = one_fn; // ReleaseUser
+        let mut slots = [unsupported_slot as *const () as usize; 80];
+        slots[..5].fill(steam_vtbl_ret_zero as *const () as usize);
         slots[5] = steam_client_get_user as *const () as usize;
         slots[8] = steam_client_get_friends as *const () as usize;
         slots[9] = steam_client_get_utils as *const () as usize;
@@ -1045,13 +1090,13 @@ unsafe fn steam_interface_for_version(ver: &str) -> *mut c_void {
         SteamKind::Friends => offline_friends_singleton(),
         SteamKind::Utils => offline_utils_singleton(),
         SteamKind::Client => offline_client_singleton(),
-        SteamKind::User => offline_user_singleton(),
-        SteamKind::Generic => offline_interface_singleton(),
+        SteamKind::User | SteamKind::User023 => offline_user_singleton(ver.eq_ignore_ascii_case("SteamUser023")),
+        _ => offline_interface_singleton(),
     }
 }
 
 fn read_steam_appid() -> u32 {
-    if let Ok(s) = std::env::var("SteamAppId") {
+    for s in ["STEAM_APPID", "SteamAppId"].iter().filter_map(|key| std::env::var(key).ok()) {
         if let Ok(id) = s.trim().parse::<u32>() {
             if id != 0 {
                 return id;
@@ -1065,7 +1110,12 @@ fn read_steam_appid() -> u32 {
             }
         }
     }
-    ACTIVE_APP_ID.load(Ordering::Relaxed)
+    let id = ACTIVE_APP_ID.load(Ordering::Relaxed);
+    if id == 0 {
+        static WARN: std::sync::Once = std::sync::Once::new();
+        WARN.call_once(|| log::warn!("Steam AppID unconfigured (0). Set steam_app_id, STEAM_APPID or steam_appid.txt. IPC unavailable"));
+    }
+    id
 }
 
 // ---------------------------------------------------------------------------
@@ -1086,12 +1136,11 @@ pub unsafe extern "win64" fn SteamAPI_RestartAppIfNecessary(un_own_app_id: u32) 
 
 pub unsafe extern "win64" fn SteamAPI_Init() -> u8 {
     let app_id = read_steam_appid();
-    let live = try_connect_native_steam(app_id);
-    log::info!(
-        "steam_api64!SteamAPI_Init(app_id={app_id}) -> true (mode={})",
-        if live { "native-ipc" } else { "offline-shim" }
-    );
-    1
+    let live = app_id != 0 && try_connect_native_steam(app_id);
+    if !live {
+        log::warn!("SteamAPI_Init({app_id}) failed: no live Steam IPC. Ownership unverified");
+    }
+    live as u8
 }
 
 pub unsafe extern "win64" fn SteamAPI_InitSafe() -> u8 {
@@ -1103,8 +1152,10 @@ pub unsafe extern "win64" fn SteamAPI_InitFlat(err_msg: *mut u8) -> c_int {
     if !err_msg.is_null() {
         std::ptr::write_unaligned(err_msg, 0);
     }
-    let _ = SteamAPI_Init();
-    0 // k_ESteamAPIInitResult_OK
+    if SteamAPI_Init() != 0 {
+        return 0;
+    }
+    if read_steam_appid() == 0 { 1 } else { 2 }
 }
 
 pub unsafe extern "win64" fn SteamAPI_InitEx(err_msg: *mut u8) -> c_int {
@@ -1117,6 +1168,11 @@ pub unsafe extern "win64" fn SteamAPI_Shutdown() {
     NATIVE_PIPE.store(0, Ordering::Release);
     NATIVE_USER.store(0, Ordering::Release);
     let sess = NATIVE_SESSION.lock().unwrap().take();
+    {
+        let mut cache = BRIDGED_CACHE.lock().unwrap();
+        cache.all_ptrs.clear();
+        cache.by_key.clear();
+    }
     if let Some(s) = sess {
         (s.lib.release_user)(s.pipe, s.user);
         let _ = (s.lib.release_pipe)(s.pipe);
@@ -1130,10 +1186,7 @@ pub unsafe extern "win64" fn SteamAPI_Shutdown() {
 }
 
 pub unsafe extern "win64" fn SteamAPI_IsSteamRunning() -> u8 {
-    if NATIVE_ACTIVE.load(Ordering::Acquire) {
-        return 1;
-    }
-    1
+    NATIVE_ACTIVE.load(Ordering::Acquire) as u8
 }
 
 pub unsafe extern "win64" fn SteamAPI_RunCallbacks() {
@@ -1249,7 +1302,7 @@ pub unsafe extern "win64" fn SteamAPI_GetHSteamUser() -> i32 {
     if NATIVE_ACTIVE.load(Ordering::Acquire) {
         NATIVE_USER.load(Ordering::Acquire)
     } else {
-        1
+        0
     }
 }
 
@@ -1257,7 +1310,7 @@ pub unsafe extern "win64" fn SteamAPI_GetHSteamPipe() -> i32 {
     if NATIVE_ACTIVE.load(Ordering::Acquire) {
         NATIVE_PIPE.load(Ordering::Acquire)
     } else {
-        1
+        0
     }
 }
 
@@ -1335,7 +1388,7 @@ pub unsafe extern "win64" fn SteamAPI_WriteMiniDump(
 /// the inline `CSteamAPIContext` storage (`&p[2]`).
 pub unsafe extern "win64" fn SteamInternal_ContextInit(p_context_init_data: *mut usize) -> *mut c_void {
     if p_context_init_data.is_null() {
-        return offline_interface_singleton();
+        return std::ptr::null_mut();
     }
     let cb = std::ptr::read_unaligned(p_context_init_data);
     let flag = std::ptr::read_unaligned(p_context_init_data.add(1));
@@ -1374,9 +1427,25 @@ pub unsafe extern "win64" fn SteamInternal_FindOrCreateGameServerInterface(
     steam_interface_for_version(&v)
 }
 
-pub unsafe extern "win64" fn SteamAPI_ManualDispatch_Init() {}
+pub unsafe extern "win64" fn SteamAPI_ManualDispatch_Init() {
+    let init = NATIVE_SESSION.lock().unwrap().as_ref().and_then(|s| s.lib.manual_init);
+    if let Some(f) = init {
+        f();
+    } else {
+        stub!("native SteamAPI_ManualDispatch_Init unavailable");
+    }
+}
 
-pub unsafe extern "win64" fn SteamAPI_ManualDispatch_RunFrame(_h_steam_pipe: i32) {}
+pub unsafe extern "win64" fn SteamAPI_ManualDispatch_RunFrame(h_steam_pipe: i32) {
+    let frame = NATIVE_SESSION.lock().unwrap().as_ref().and_then(|s| {
+        s.lib.manual_frame.map(|f| (f, if h_steam_pipe > 0 { h_steam_pipe } else { s.pipe }))
+    });
+    if let Some((f, pipe)) = frame {
+        f(pipe);
+    } else {
+        stub!("native SteamAPI_ManualDispatch_RunFrame unavailable");
+    }
+}
 
 pub unsafe extern "win64" fn SteamAPI_ManualDispatch_GetNextCallback(
     h_steam_pipe: i32,
@@ -1393,7 +1462,7 @@ pub unsafe extern "win64" fn SteamAPI_ManualDispatch_GetNextCallback(
         (s.lib, if h_steam_pipe > 0 { h_steam_pipe } else { s.pipe })
     };
     let mut msg = NativeCallbackMsg::default();
-    let ok = (lib.b_get_callback)(pipe, &mut msg);
+    let ok = (lib.manual_next)(pipe, &mut msg);
     if ok != 0 {
         std::ptr::write_unaligned(p_callback_msg as *mut NativeCallbackMsg, msg);
     }
@@ -1408,7 +1477,7 @@ pub unsafe extern "win64" fn SteamAPI_ManualDispatch_FreeLastCallback(h_steam_pi
         };
         (s.lib, if h_steam_pipe > 0 { h_steam_pipe } else { s.pipe })
     };
-    (lib.free_last_callback)(pipe);
+    (lib.manual_free)(pipe);
 }
 
 pub unsafe extern "win64" fn SteamAPI_ManualDispatch_GetAPICallResult(
@@ -1431,7 +1500,7 @@ pub unsafe extern "win64" fn SteamAPI_ManualDispatch_GetAPICallResult(
             }
         }
     };
-    (lib.get_api_call_result)(
+    (lib.manual_result)(
         pipe,
         h_steam_api_call,
         p_callback,
@@ -1550,14 +1619,22 @@ pub unsafe extern "win64" fn SteamAPI_SteamInput_v006() -> *mut c_void {
     steam_interface_for_version("SteamInput006")
 }
 
+fn has_interface(ptr: *mut c_void, kind: SteamKind) -> bool {
+    if !is_bridged_ptr(ptr) {
+        return false;
+    }
+    let actual = unsafe { (*ptr.cast::<BridgedSteamObject>()).kind };
+    actual == kind || (kind == SteamKind::User && actual == SteamKind::User023)
+}
+
 pub unsafe extern "win64" fn SteamAPI_ISteamUser_GetSteamID(self_ptr: *mut c_void) -> u64 {
-    if is_bridged_ptr(self_ptr) {
+    if has_interface(self_ptr, SteamKind::User) {
         return native_call_0(self_ptr, 2);
     }
     LOCAL_STEAM_ID
 }
 pub unsafe extern "win64" fn SteamAPI_ISteamUser_BLoggedOn(self_ptr: *mut c_void) -> u8 {
-    if is_bridged_ptr(self_ptr) {
+    if has_interface(self_ptr, SteamKind::User) {
         return native_call_0(self_ptr, 1) as u8;
     }
     if let Some((f, pipe, user)) = {
@@ -1566,7 +1643,7 @@ pub unsafe extern "win64" fn SteamAPI_ISteamUser_BLoggedOn(self_ptr: *mut c_void
     } {
         return f(pipe, user);
     }
-    1
+    0
 }
 pub unsafe extern "win64" fn SteamAPI_ISteamUser_GetAuthSessionTicket(
     self_ptr: *mut c_void,
@@ -1575,7 +1652,7 @@ pub unsafe extern "win64" fn SteamAPI_ISteamUser_GetAuthSessionTicket(
     pcb_ticket: *mut u32,
     p_identity: *const c_void,
 ) -> u32 {
-    if is_bridged_ptr(self_ptr) {
+    if has_interface(self_ptr, SteamKind::User) {
         return native_call_4(
             self_ptr,
             13,
@@ -1594,38 +1671,45 @@ pub unsafe extern "win64" fn SteamAPI_ISteamUser_CancelAuthTicket(
     self_ptr: *mut c_void,
     h_auth_ticket: u32,
 ) {
-    if is_bridged_ptr(self_ptr) {
-        let _ = native_call_1(self_ptr, 16, h_auth_ticket as u64);
+    if has_interface(self_ptr, SteamKind::User) {
+        let slot = if has_interface(self_ptr, SteamKind::User023) { 17 } else { 16 };
+        let _ = native_call_1(self_ptr, slot, h_auth_ticket as u64);
     }
 }
 pub unsafe extern "win64" fn SteamAPI_ISteamUser_GetAuthTicketForWebApi(
     self_ptr: *mut c_void,
     pch_identity: LPCSTR,
 ) -> u32 {
-    if is_bridged_ptr(self_ptr) {
-        return native_call_1(self_ptr, 32, pch_identity as u64) as u32;
+    if has_interface(self_ptr, SteamKind::User023) {
+        return native_call_1(self_ptr, 14, pch_identity as u64) as u32;
     }
     0
 }
 pub unsafe extern "win64" fn SteamAPI_ISteamApps_BIsSubscribed(self_ptr: *mut c_void) -> u8 {
-    if is_bridged_ptr(self_ptr) {
+    if has_interface(self_ptr, SteamKind::Apps) {
         return native_call_0(self_ptr, 0) as u8;
     }
-    1
+    0
+}
+pub unsafe extern "win64" fn SteamAPI_ISteamApps_BIsSubscribedApp(self_ptr: *mut c_void, app_id: u32) -> u8 {
+    if has_interface(self_ptr, SteamKind::Apps) {
+        return native_call_1(self_ptr, 6, app_id as u64) as u8;
+    }
+    0
 }
 pub unsafe extern "win64" fn SteamAPI_ISteamApps_BIsDlcInstalled(
     self_ptr: *mut c_void,
     app_id: u32,
 ) -> u8 {
-    if is_bridged_ptr(self_ptr) {
+    if has_interface(self_ptr, SteamKind::Apps) {
         return native_call_1(self_ptr, 7, app_id as u64) as u8;
     }
-    1
+    0
 }
 pub unsafe extern "win64" fn SteamAPI_ISteamApps_GetCurrentGameLanguage(
     self_ptr: *mut c_void,
 ) -> *const c_char {
-    if is_bridged_ptr(self_ptr) {
+    if has_interface(self_ptr, SteamKind::Apps) {
         return native_call_0(self_ptr, 4) as *const c_char;
     }
     GAME_LANGUAGE.as_ptr() as *const c_char
@@ -1633,7 +1717,7 @@ pub unsafe extern "win64" fn SteamAPI_ISteamApps_GetCurrentGameLanguage(
 pub unsafe extern "win64" fn SteamAPI_ISteamApps_GetAvailableGameLanguages(
     self_ptr: *mut c_void,
 ) -> *const c_char {
-    if is_bridged_ptr(self_ptr) {
+    if has_interface(self_ptr, SteamKind::Apps) {
         return native_call_0(self_ptr, 5) as *const c_char;
     }
     AVAILABLE_LANGUAGES.as_ptr() as *const c_char
@@ -1641,13 +1725,13 @@ pub unsafe extern "win64" fn SteamAPI_ISteamApps_GetAvailableGameLanguages(
 pub unsafe extern "win64" fn SteamAPI_ISteamFriends_GetPersonaName(
     self_ptr: *mut c_void,
 ) -> *const c_char {
-    if is_bridged_ptr(self_ptr) {
+    if has_interface(self_ptr, SteamKind::Friends) {
         return native_call_0(self_ptr, 0) as *const c_char;
     }
     PERSONA_NAME.as_ptr() as *const c_char
 }
 pub unsafe extern "win64" fn SteamAPI_ISteamUtils_GetAppID(self_ptr: *mut c_void) -> u32 {
-    if is_bridged_ptr(self_ptr) {
+    if has_interface(self_ptr, SteamKind::Utils) {
         return native_call_0(self_ptr, 9) as u32;
     }
     read_steam_appid()
@@ -1655,7 +1739,7 @@ pub unsafe extern "win64" fn SteamAPI_ISteamUtils_GetAppID(self_ptr: *mut c_void
 pub unsafe extern "win64" fn SteamAPI_ISteamUtils_GetIPCountry(
     self_ptr: *mut c_void,
 ) -> *const c_char {
-    if is_bridged_ptr(self_ptr) {
+    if has_interface(self_ptr, SteamKind::Utils) {
         return native_call_0(self_ptr, 4) as *const c_char;
     }
     COUNTRY_CODE.as_ptr() as *const c_char
@@ -1663,13 +1747,13 @@ pub unsafe extern "win64" fn SteamAPI_ISteamUtils_GetIPCountry(
 pub unsafe extern "win64" fn SteamAPI_ISteamUtils_IsSteamRunningOnSteamDeck(
     self_ptr: *mut c_void,
 ) -> u8 {
-    if is_bridged_ptr(self_ptr) {
+    if has_interface(self_ptr, SteamKind::Utils) {
         return native_call_0(self_ptr, 34) as u8;
     }
     0
 }
 pub unsafe extern "win64" fn SteamAPI_ISteamUtils_IsOverlayEnabled(self_ptr: *mut c_void) -> u8 {
-    if is_bridged_ptr(self_ptr) {
+    if has_interface(self_ptr, SteamKind::Utils) {
         return native_call_0(self_ptr, 17) as u8;
     }
     0
@@ -1722,7 +1806,7 @@ mod tests {
                 std::mem::transmute(uvtbl.slots[4]);
             let get_ui_lang: unsafe extern "win64" fn(*mut c_void) -> *const c_char =
                 std::mem::transmute(uvtbl.slots[23]);
-            assert_eq!(get_univ(utils as *mut c_void), 1);
+            assert_eq!(get_univ(utils as *mut c_void), 0);
             assert!(get_time(utils as *mut c_void) > 1_700_000_000);
             assert_eq!(
                 crate::strings::from_ansi(get_country(utils as *mut c_void) as *const u8),
@@ -1757,6 +1841,8 @@ mod tests {
         unsafe {
             let bridged = wrap_native_interface(&mut fake as *mut FakeNativeUser as *mut c_void, SteamKind::User);
             assert!(is_bridged_ptr(bridged));
+            assert_eq!(bridge_slot::<10>(bridged,0,0,0,0,0,0,0),0);
+            assert_eq!(bridge_slot::<80>(bridged,0,0,0,0,0,0,0),0);
             let iface = &*(bridged as *const GenericSteamInterface);
             let vtbl = &*iface.vtbl;
             let get_id: unsafe extern "win64" fn(*mut c_void, *mut u64) -> *mut u64 =
@@ -1767,6 +1853,8 @@ mod tests {
             assert_eq!(out, 0x0110_0001_1234_5678);
             assert_eq!(SteamAPI_ISteamUser_GetSteamID(bridged), 0x0110_0001_1234_5678);
             assert_eq!(SteamAPI_ISteamUser_BLoggedOn(bridged), 1);
+            SteamAPI_Shutdown();
+            assert_eq!(SteamAPI_ISteamUser_BLoggedOn(bridged), 0);
         }
     }
 
@@ -1800,18 +1888,36 @@ mod tests {
     }
 
     #[test]
-    fn native_steam_init_handles_absent_or_running_client_cleanly() {
+    fn native_loader_reports_the_failed_path() {
         unsafe {
-            assert_eq!(SteamAPI_RestartAppIfNecessary(480), 0);
-            assert_eq!(SteamAPI_Init(), 1);
-            let apps = SteamInternal_FindOrCreateUserInterface(
-                SteamAPI_GetHSteamUser(),
-                b"STEAMAPPS_INTERFACE_VERSION008\0".as_ptr(),
-            );
-            assert!(!apps.is_null());
-            SteamAPI_RunCallbacks();
-            SteamAPI_ReleaseCurrentThreadMemory();
-            SteamAPI_Shutdown();
+            let handle = libc::dlopen(c"/nonexistent/aspf-steamclient.dylib".as_ptr(), libc::RTLD_LAZY);
+            assert!(handle.is_null());
+            assert!(last_loader_error().contains("aspf-steamclient.dylib"));
+        }
+    }
+
+    #[test]
+    fn offline_has_no_identity_or_ownership() {
+        unsafe {
+            assert_eq!(ACTIVE_APP_ID.load(Ordering::Relaxed), 0);
+            let apps = offline_apps_singleton();
+            let user = offline_user_singleton(false);
+            for (ptr, slot) in [(apps, 0), (apps, 6), (apps, 7), (apps, 19), (user, 1), (user, 80)] {
+                let table = *ptr.cast::<*const usize>();
+                let f: unsafe extern "win64" fn(*mut c_void, u64, u64, u64) -> u64 =
+                    std::mem::transmute(*table.add(slot));
+                assert_eq!(f(ptr, 123, 0, 0), 0);
+            }
+            assert_eq!(SteamAPI_ISteamApps_BIsSubscribed(apps), 0);
+            assert_eq!(SteamAPI_ISteamApps_BIsSubscribedApp(apps, 123), 0);
+            assert_eq!(SteamAPI_ISteamApps_BIsDlcInstalled(apps, 123), 0);
+            assert_eq!(SteamAPI_ISteamUser_BLoggedOn(user), 0);
+            assert_eq!(SteamAPI_ISteamUser_GetSteamID(user), 0);
+            assert_eq!(SteamAPI_GetHSteamUser(), 0);
+            assert_eq!(SteamAPI_IsSteamRunning(), 0);
+            SteamAPI_ManualDispatch_Init();
+            SteamAPI_ManualDispatch_RunFrame(0);
+            assert_eq!(SteamAPI_ManualDispatch_GetNextCallback(0, std::ptr::null_mut()), 0);
         }
     }
 }

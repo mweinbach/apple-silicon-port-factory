@@ -14,7 +14,7 @@
 //!   `EOS_Achievements_QueryDefinitions`, `EOS_Achievements_QueryPlayerAchievements`,
 //!   `EOS_Achievements_UnlockAchievements`, `EOS_Stats_IngestStat`) queue their
 //!   `(completion_delegate, client_data)` pair and fire it from
-//!   `EOS_Platform_Tick` with `EOS_NoConnection` (`6`), matching the real EOS
+//!   `EOS_Platform_Tick` with `EOS_NoConnection` (`1`), matching the real EOS
 //!   tick-driven completion contract so caller futures resolve cleanly.
 
 use std::ffi::c_void;
@@ -22,9 +22,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 pub const EOS_SUCCESS: i32 = 0;
-pub const EOS_INVALID_PARAMETERS: i32 = 3;
-pub const EOS_LIMIT_EXCEEDED: i32 = 4;
-pub const EOS_NO_CONNECTION: i32 = 6;
+pub const EOS_INVALID_PARAMETERS: i32 = 10;
+pub const EOS_LIMIT_EXCEEDED: i32 = 22;
+pub const EOS_NO_CONNECTION: i32 = 1;
 pub const EOS_NOT_FOUND: i32 = 18;
 pub const EOS_NO_CHANGE: i32 = 20;
 
@@ -219,12 +219,15 @@ pub unsafe extern "win64" fn EOS_Platform_GetFriendsInterface(_handle: usize) ->
 pub unsafe extern "win64" fn EOS_EResult_ToString(result: i32) -> *const u8 {
     let s: &'static [u8] = match result {
         EOS_SUCCESS => b"EOS_Success\0",
-        EOS_INVALID_PARAMETERS | 10 => b"EOS_InvalidParameters\0",
-        EOS_LIMIT_EXCEEDED | 22 => b"EOS_LimitExceeded\0",
-        EOS_NO_CONNECTION | 1 => b"EOS_NoConnection\0",
+        EOS_INVALID_PARAMETERS => b"EOS_InvalidParameters\0",
+        EOS_LIMIT_EXCEEDED => b"EOS_LimitExceeded\0",
+        EOS_NO_CONNECTION => b"EOS_NoConnection\0",
         EOS_NOT_FOUND => b"EOS_NotFound\0",
         EOS_NO_CHANGE => b"EOS_NoChange\0",
         2 => b"EOS_InvalidCredentials\0",
+        3 => b"EOS_InvalidUser\0",
+        4 => b"EOS_InvalidAuth\0",
+        6 => b"EOS_MissingPermissions\0",
         5 => b"EOS_AccessDenied\0",
         16 => b"EOS_NotImplemented\0",
         17 => b"EOS_Canceled\0",
@@ -255,16 +258,21 @@ pub unsafe extern "win64" fn EOS_Auth_GetLoginStatus(_handle: usize, _account_id
     0 // EOS_LS_NotLoggedIn
 }
 
+unsafe fn missing_copy(out: *mut usize) -> i32 {
+    if out.is_null() {
+        return EOS_INVALID_PARAMETERS;
+    }
+    out.write_unaligned(0);
+    EOS_NOT_FOUND
+}
+
 pub unsafe extern "win64" fn EOS_Auth_CopyUserAuthToken(
     _handle: usize,
     _options: *const c_void,
     _account_id: usize,
     out_token: *mut usize,
 ) -> i32 {
-    if !out_token.is_null() {
-        *out_token = 0;
-    }
-    EOS_NOT_FOUND
+    missing_copy(out_token)
 }
 
 pub unsafe extern "win64" fn EOS_Auth_Token_Release(_token: usize) {}
@@ -350,10 +358,7 @@ pub unsafe extern "win64" fn EOS_Stats_CopyStatByName(
     _options: *const c_void,
     out_stat: *mut usize,
 ) -> i32 {
-    if !out_stat.is_null() {
-        std::ptr::write_unaligned(out_stat, 0);
-    }
-    EOS_NOT_FOUND
+    missing_copy(out_stat)
 }
 
 pub unsafe extern "win64" fn EOS_Stats_Stat_Release(_stat: usize) {}
@@ -379,10 +384,7 @@ pub unsafe extern "win64" fn EOS_Achievements_CopyAchievementDefinitionV2ByIndex
     _options: *const c_void,
     out_definition: *mut usize,
 ) -> i32 {
-    if !out_definition.is_null() {
-        *out_definition = 0;
-    }
-    EOS_NOT_FOUND
+    missing_copy(out_definition)
 }
 
 pub unsafe extern "win64" fn EOS_Achievements_DefinitionV2_Release(_definition: usize) {}
@@ -401,10 +403,7 @@ pub unsafe extern "win64" fn EOS_Achievements_CopyPlayerAchievementByAchievement
     _options: *const c_void,
     out_achievement: *mut usize,
 ) -> i32 {
-    if !out_achievement.is_null() {
-        *out_achievement = 0;
-    }
-    EOS_NOT_FOUND
+    missing_copy(out_achievement)
 }
 
 pub unsafe extern "win64" fn EOS_Achievements_PlayerAchievement_Release(_achievement: usize) {}
@@ -456,10 +455,7 @@ pub unsafe extern "win64" fn EOS_UserInfo_CopyUserInfo(
     _options: *const c_void,
     out_user_info: *mut usize,
 ) -> i32 {
-    if !out_user_info.is_null() {
-        std::ptr::write_unaligned(out_user_info, 0);
-    }
-    EOS_NOT_FOUND
+    missing_copy(out_user_info)
 }
 
 pub unsafe extern "win64" fn EOS_UserInfo_Release(_user_info: usize) {}
@@ -550,9 +546,7 @@ pub unsafe extern "win64" fn EOS_EpicAccountId_ToString(
     }
     let Some(s) = lookup_account_id(account_id) else {
         std::ptr::write_unaligned(in_out_buffer_length, 0);
-        if !out_buffer.is_null() {
-            std::ptr::write_unaligned(out_buffer, 0);
-        }
+
         return EOS_INVALID_PARAMETERS;
     };
     let needed = (s.len() + 1) as i32;
@@ -629,9 +623,7 @@ pub unsafe extern "win64" fn EOS_ProductUserId_ToString(
     }
     let Some(s) = lookup_product_user_id(account_id) else {
         std::ptr::write_unaligned(in_out_buffer_length, 0);
-        if !out_buffer.is_null() {
-            std::ptr::write_unaligned(out_buffer, 0);
-        }
+
         return EOS_INVALID_PARAMETERS;
     };
     let needed = (s.len() + 1) as i32;
@@ -654,6 +646,30 @@ pub unsafe extern "win64" fn EOS_ProductUserId_ToString(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn result_codes_and_unaligned_outputs() {
+        assert_eq!([EOS_SUCCESS, EOS_NO_CONNECTION, EOS_INVALID_PARAMETERS, EOS_NOT_FOUND,
+                    EOS_NO_CHANGE, EOS_LIMIT_EXCEEDED], [0, 1, 10, 18, 20, 22]);
+        unsafe {
+            for (code, name) in [(3, "InvalidUser"), (4, "InvalidAuth"), (6, "MissingPermissions"),
+                (10, "InvalidParameters"), (22, "LimitExceeded"), (1, "NoConnection")] {
+                assert_eq!(std::ffi::CStr::from_ptr(EOS_EResult_ToString(code).cast()).to_str().unwrap(),
+                           format!("EOS_{name}"));
+            }
+            let mut storage = [usize::MAX; 2];
+            let out = storage.as_mut_ptr().byte_add(1);
+            assert_eq!(EOS_Auth_CopyUserAuthToken(H_AUTH, std::ptr::null(), 0, out), 18);
+            assert_eq!(out.read_unaligned(), 0);
+            assert_eq!(EOS_Auth_CopyUserAuthToken(H_AUTH, std::ptr::null(), 0, std::ptr::null_mut()), 10);
+            let len = out.cast::<i32>();
+            len.write_unaligned(4);
+            let id = EOS_ProductUserId_FromString(c"abc".as_ptr().cast());
+            let mut buf = [0; 4];
+            assert_eq!(EOS_ProductUserId_ToString(id, buf.as_mut_ptr(), len), 0);
+            assert_eq!(len.read_unaligned(), 4);
+        }
+    }
 
     #[test]
     fn epic_account_id_from_string_is_valid_and_to_string_roundtrip() {
