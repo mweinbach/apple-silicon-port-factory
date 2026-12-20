@@ -139,9 +139,19 @@ impl MachoPlatform {
     pub fn minos_encoded(self) -> u32 {
         match self {
             Self::MacOs => 14 << 16,               // macOS 14.0
-            Self::Ios | Self::IosSimulator => 17 << 16, // iOS 17.0
+            Self::Ios | Self::IosSimulator => std::env::var("IPHONEOS_DEPLOYMENT_TARGET")
+                .ok().and_then(|v| ios_minos(&v)).unwrap_or(26 << 16),
         }
     }
+}
+
+fn ios_minos(version: &str) -> Option<u32> {
+    let mut parts = version.split('.');
+    let major = parts.next()?.parse::<u16>().ok()?;
+    let minor = parts.next().unwrap_or("0").parse::<u8>().ok()?;
+    let patch = parts.next().unwrap_or("0").parse::<u8>().ok()?;
+    (parts.next().is_none() && major >= 26)
+        .then_some((u32::from(major) << 16) | (u32::from(minor) << 8) | u32::from(patch))
 }
 
 impl fmt::Display for MachoPlatform {
@@ -1106,6 +1116,13 @@ mod tests {
         let id = sanitize_symbol_id("C:\\Game\\My-Cool.DLL", [0x1122_3344_5566_7788, 0]);
         assert!(id.starts_with("my_cool_dll_"));
         assert!(id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'));
+    }
+
+    #[test]
+    fn ios_minimum_os_encoding() {
+        assert_eq!(ios_minos("26.0"), Some(0x1a0000));
+        assert_eq!(ios_minos("27.2.1"), Some(0x1b0201));
+        assert_eq!(ios_minos("18.0"), None);
     }
 
     #[test]

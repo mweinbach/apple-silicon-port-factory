@@ -5232,6 +5232,7 @@ mod tests {
         // dxil-metal/build.rs supplies this identity to env! at compile time.
         ("PORT_SHADER_BUILD", Build, &["dxil-metal"]),
         // Apple tool settings used by the target probe, timing reports and tests.
+        ("IPHONEOS_DEPLOYMENT_TARGET", Host, &["dxil-metal", "port-factory", "x86-runtime"]),
         ("MACOSX_DEPLOYMENT_TARGET", Host, &["dxil-metal", "port-factory"]),
         ("MTL_DEBUG_LAYER", Host, &["d3d12-metal", "d3d12-replay", "dxil-metal", "port-factory", "port-loader"]),
         ("MTL_SHADER_COMPILER_CACHE_DIR", Host, &["port-loader"]),
