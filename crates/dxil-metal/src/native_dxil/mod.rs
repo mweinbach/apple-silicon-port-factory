@@ -1075,7 +1075,7 @@ fn derive_tg_coalesce(ir: &ir::Shader, plan: &bindings::Plan) -> TgCoalesce {
         .access
         .iter()
         .any(|r| r.globally_coherent && r.atomic);
-    if has_non_local_barrier || has_coherent_atomic || plan.memory.has_vectors() {
+    if has_non_local_barrier || has_coherent_atomic {
         return TgCoalesce::None;
     }
     if orig_total == 32 {

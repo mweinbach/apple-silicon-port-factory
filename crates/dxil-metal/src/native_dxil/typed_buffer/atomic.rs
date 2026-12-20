@@ -4,8 +4,10 @@
 use super::*;
 
 // Compute the complete upper words from the renderer's encoders. In
-// particular a mapped native SRV, a biased view and an unmarked legacy
-// texture cannot establish a writable R32 range.
+// particular a mapped native SRV and an unmarked legacy texture cannot
+// establish a writable R32 range. A native word UAV may carry an 8-bit
+// texture-view prefix in bits 32..40 while `gpu_va` and `size` still name the
+// exact writable word range.
 fn tags(component: u32) -> Option<(u64, u64)> {
     let fmt = match component {
         4 => R32Sint,
@@ -26,7 +28,7 @@ pub(super) fn word_slot(component: u32, slot: &DescriptorTableEntry) -> bool {
     let tag = if slot.texture_view_id == 0 {
         software
     } else {
-        native
+        native | (slot.metadata & (TEX_VIEW_MASK << TEX_VIEW_OFFSET))
     };
     slot.metadata == (tag | bytes)
         && bytes != 0
@@ -81,8 +83,9 @@ pub(in crate::native_dxil) fn check(
 
 fn guard(component: u32) -> Result<String> {
     let (native, software) = tags(component).ok_or_else(|| invalid("non-integer typed atomic"))?;
+    let keep = !(TEX_VIEW_MASK as u32);
     Ok(format!(
-        "(uint(slot.meta >> 32) == {}u || uint(slot.meta >> 32) == {}u)",
+        "((uint(slot.meta >> 32) & {keep:#x}u) == {}u || uint(slot.meta >> 32) == {}u)",
         native >> 32,
         software >> 32
     ))

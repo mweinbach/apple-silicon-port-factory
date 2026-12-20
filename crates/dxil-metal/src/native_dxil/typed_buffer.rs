@@ -199,9 +199,10 @@ pub(super) fn check_descriptor(
         )));
     }
     if tag == 0 {
+        let prefix = ((meta >> TEX_VIEW_OFFSET) & TEX_VIEW_MASK) as u32;
         if class != Class::Srv
             || slot.texture_view_id == 0
-            || meta != buffer_metadata_mapped(size, fmt)
+            || meta != buffer_metadata_mapped_with_prefix(size, fmt, prefix)
             || slot.gpu_va % fmt.bpe().min(4) != 0
             || (size != BUF_SIZE_MASK && size % fmt.bpe() != 0)
         {
@@ -242,7 +243,9 @@ pub(super) fn preamble() -> &'static str {
         let mut s = String::from("\nnamespace pf_tb {\n");
         writeln!(s, "inline bool typed(ulong m) {{ return (m >> {TYPED_BUFFER_OFFSET}) != 0; }}").unwrap();
         writeln!(s, "inline uint format(ulong m) {{ return uint(m >> {SW_FORMAT_OFFSET}) & {SW_FORMAT_MASK}u; }}").unwrap();
+        writeln!(s, "inline uint format_hi(uint hi) {{ return (hi >> {}) & {SW_FORMAT_MASK}u; }}", SW_FORMAT_OFFSET - 32).unwrap();
         writeln!(s, "inline uint prefix(ulong m) {{ return uint(m >> {TEX_VIEW_OFFSET}) & {TEX_VIEW_MASK}u; }}").unwrap();
+        writeln!(s, "inline uint prefix_hi(uint hi) {{ return (hi >> {}) & {TEX_VIEW_MASK}u; }}", TEX_VIEW_OFFSET - 32).unwrap();
         writeln!(s, "inline uint mapping(ulong m) {{ return uint(m >> {SWIZZLE_OFFSET}) & {SWIZZLE_MASK}u; }}").unwrap();
         writeln!(s, "constant uint identity = {DEFAULT_SWIZZLE}u;").unwrap();
         writeln!(

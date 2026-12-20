@@ -1356,13 +1356,14 @@ fn expected_keys_for_recipe(
                 dsv_format: *dsv_format,
                 sample_count: *sample_count,
             };
+            let opt_v2 = *pso_opt_v2 || super::pipeline::shader_pso_opt_v2();
             let keys = GraphicsPipeline::expected_cache_keys(
                 &rs,
                 &gd,
                 *lazy_icb,
                 *with_icb,
                 *immut_opt,
-                *pso_opt_v2,
+                opt_v2,
             )?;
             Ok(keys.into_iter().map(ExpectedCacheKey::Render).collect())
         }
@@ -1396,7 +1397,8 @@ fn expected_keys_for_recipe(
                 dsv_format: *dsv_format,
                 sample_count: *sample_count,
             };
-            MeshPipeline::expected_cache_keys(&rs, &md, *with_icb, *immut_opt, *pso_opt_v2)
+            let opt_v2 = *pso_opt_v2 || super::pipeline::shader_pso_opt_v2();
+            MeshPipeline::expected_cache_keys(&rs, &md, *with_icb, *immut_opt, opt_v2)
         }
         PsoRecipe::Geometry {
             rs_hash,
@@ -1432,12 +1434,13 @@ fn expected_keys_for_recipe(
                 dsv_format: *dsv_format,
                 sample_count: *sample_count,
             };
+            let opt_v2 = *pso_opt_v2 || super::pipeline::shader_pso_opt_v2();
             let key = GraphicsPipeline::expected_geometry_cache_key(
                 &rs,
                 &gd,
                 &gs,
                 *immut_opt,
-                *pso_opt_v2,
+                opt_v2,
             )?;
             Ok(vec![ExpectedCacheKey::Render(key)])
         }
@@ -1479,6 +1482,7 @@ fn expected_keys_for_recipe(
                 dsv_format: *dsv_format,
                 sample_count: *sample_count,
             };
+            let opt_v2 = *pso_opt_v2 || super::pipeline::shader_pso_opt_v2();
             let key = GraphicsPipeline::expected_tessellation_cache_key(
                 &rs,
                 &gd,
@@ -1486,7 +1490,7 @@ fn expected_keys_for_recipe(
                 &ds,
                 gs.as_deref(),
                 *immut_opt,
-                *pso_opt_v2,
+                opt_v2,
             )?;
             Ok(vec![ExpectedCacheKey::Render(key)])
         }
@@ -1843,6 +1847,7 @@ fn replay_one_recipe(
                 dsv_format: *dsv_format,
                 sample_count: *sample_count,
             };
+            let opt_v2 = *pso_opt_v2 || super::pipeline::shader_pso_opt_v2();
             let gp = GraphicsPipeline::new_in_cache(
                 cache,
                 rs,
@@ -1850,7 +1855,7 @@ fn replay_one_recipe(
                 "prewarm_gfx",
                 *lazy_icb,
                 *immut_opt,
-                *pso_opt_v2,
+                opt_v2,
             )?;
             if *with_icb {
                 gp.prewarm_icb_in_cache(cache)?;
@@ -1886,8 +1891,9 @@ fn replay_one_recipe(
                 dsv_format: *dsv_format,
                 sample_count: *sample_count,
             };
+            let opt_v2 = *pso_opt_v2 || super::pipeline::shader_pso_opt_v2();
             let pipeline = MeshPipeline::new_in_cache(
-                cache, rs, &md, "prewarm_mesh", *immut_opt, *pso_opt_v2,
+                cache, rs, &md, "prewarm_mesh", *immut_opt, opt_v2,
             )?;
             if *with_icb {
                 pipeline.prewarm_icb_in_cache(cache)?;
@@ -1927,6 +1933,7 @@ fn replay_one_recipe(
                 dsv_format: *dsv_format,
                 sample_count: *sample_count,
             };
+            let opt_v2 = *pso_opt_v2 || super::pipeline::shader_pso_opt_v2();
             GraphicsPipeline::new_geometry_in_cache(
                 cache,
                 rs,
@@ -1934,7 +1941,7 @@ fn replay_one_recipe(
                 &gs,
                 "prewarm_gs",
                 *immut_opt,
-                *pso_opt_v2,
+                opt_v2,
             )
             .map(|_| ())
         }),
@@ -1975,6 +1982,7 @@ fn replay_one_recipe(
                 dsv_format: *dsv_format,
                 sample_count: *sample_count,
             };
+            let opt_v2 = *pso_opt_v2 || super::pipeline::shader_pso_opt_v2();
             GraphicsPipeline::new_tessellation_in_cache(
                 cache,
                 rs,
@@ -1984,7 +1992,7 @@ fn replay_one_recipe(
                 gs.as_deref(),
                 "prewarm_tess",
                 *immut_opt,
-                *pso_opt_v2,
+                opt_v2,
             )
             .map(|_| ())
         }),

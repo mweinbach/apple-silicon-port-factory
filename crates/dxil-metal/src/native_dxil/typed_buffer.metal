@@ -123,22 +123,21 @@ __attribute__((always_inline)) inline bool load_sw_fast(const device uchar* data
     switch (hi) {
     case sw_hi(R32Uint):
         if (__builtin_expect(index < (sz >> 2), 1)) {
-            out = uint4(reinterpret_cast<const device uint*>(data)[ulong(index)], 0u, 0u, 1u);
+            out = uint4(reinterpret_cast<const device uint*>(data)[index], 0u, 0u, 1u);
         } else {
             out = uint4(0u, 0u, 0u, 1u);
         }
         return true;
     case sw_hi(R16Uint):
         if (__builtin_expect(index < (sz >> 1), 1)) {
-            out = uint4(reinterpret_cast<const device ushort*>(data)[ulong(index)], 0u, 0u, 1u);
+            out = uint4(reinterpret_cast<const device ushort*>(data)[index], 0u, 0u, 1u);
         } else {
             out = uint4(0u, 0u, 0u, 1u);
         }
         return true;
     case sw_hi(R32G32B32Uint): {
-        ulong off = ulong(index) * 12ul;
-        if (__builtin_expect(off + 12ul <= ulong(sz), 1)) {
-            const device uint* p = reinterpret_cast<const device uint*>(data + off);
+        if (__builtin_expect(index < 0x15555555u && index * 12u + 12u <= sz, 1)) {
+            const device uint* p = reinterpret_cast<const device uint*>(data) + index * 3u;
             out = uint4(p[0], p[1], p[2], 1u);
         } else {
             out = uint4(0u, 0u, 0u, 1u);
@@ -152,9 +151,8 @@ __attribute__((always_inline)) inline bool load_sw_fast(const device uchar* data
 __attribute__((always_inline)) inline bool load_sw_fast(const device uchar* data, uint sz, uint hi, uint index, thread int4& out) {
     switch (hi) {
     case sw_hi(R32G32B32Sint): {
-        ulong off = ulong(index) * 12ul;
-        if (__builtin_expect(off + 12ul <= ulong(sz), 1)) {
-            const device int* p = reinterpret_cast<const device int*>(data + off);
+        if (__builtin_expect(index < 0x15555555u && index * 12u + 12u <= sz, 1)) {
+            const device int* p = reinterpret_cast<const device int*>(data) + index * 3u;
             out = int4(p[0], p[1], p[2], 1);
         } else {
             out = int4(0, 0, 0, 1);
@@ -163,14 +161,14 @@ __attribute__((always_inline)) inline bool load_sw_fast(const device uchar* data
     }
     case sw_hi(R32Sint):
         if (__builtin_expect(index < (sz >> 2), 1)) {
-            out = int4(reinterpret_cast<const device int*>(data)[ulong(index)], 0, 0, 1);
+            out = int4(reinterpret_cast<const device int*>(data)[index], 0, 0, 1);
         } else {
             out = int4(0, 0, 0, 1);
         }
         return true;
     case sw_hi(R16Sint):
         if (__builtin_expect(index < (sz >> 1), 1)) {
-            out = int4(reinterpret_cast<const device short*>(data)[ulong(index)], 0, 0, 1);
+            out = int4(reinterpret_cast<const device short*>(data)[index], 0, 0, 1);
         } else {
             out = int4(0, 0, 0, 1);
         }
@@ -183,33 +181,28 @@ __attribute__((always_inline)) inline bool load_sw_fast(const device uchar* data
     switch (hi) {
     case sw_hi(R8G8B8A8Unorm):
         if (__builtin_expect(index < (sz >> 2), 1)) {
-            out = unpack_unorm4x8_to_float(reinterpret_cast<const device uint*>(data)[ulong(index)]);
+            out = unpack_unorm4x8_to_float(reinterpret_cast<const device uint*>(data)[index]);
         } else {
             out = float4(0.0f);
         }
         return true;
     case sw_hi(R10G10B10A2Unorm):
         if (__builtin_expect(index < (sz >> 2), 1)) {
-            uint w = reinterpret_cast<const device uint*>(data)[ulong(index)];
-            out = float4(float(w & 1023u) * (1.0f / 1023.0f),
-                         float((w >> 10) & 1023u) * (1.0f / 1023.0f),
-                         float((w >> 20) & 1023u) * (1.0f / 1023.0f),
-                         float(w >> 30) * (1.0f / 3.0f));
+            out = unpack_unorm10a2_to_float(reinterpret_cast<const device uint*>(data)[index]);
         } else {
             out = float4(0.0f);
         }
         return true;
     case sw_hi(R32Float):
         if (__builtin_expect(index < (sz >> 2), 1)) {
-            out = float4(reinterpret_cast<const device float*>(data)[ulong(index)], 0.0f, 0.0f, 1.0f);
+            out = float4(reinterpret_cast<const device float*>(data)[index], 0.0f, 0.0f, 1.0f);
         } else {
             out = float4(0.0f, 0.0f, 0.0f, 1.0f);
         }
         return true;
     case sw_hi(R32G32B32Float): {
-        ulong off = ulong(index) * 12ul;
-        if (__builtin_expect(off + 12ul <= ulong(sz), 1)) {
-            const device float* p = reinterpret_cast<const device float*>(data + off);
+        if (__builtin_expect(index < 0x15555555u && index * 12u + 12u <= sz, 1)) {
+            const device float* p = reinterpret_cast<const device float*>(data) + index * 3u;
             out = float4(p[0], p[1], p[2], 1.0f);
         } else {
             out = float4(0.0f, 0.0f, 0.0f, 1.0f);
@@ -221,17 +214,77 @@ __attribute__((always_inline)) inline bool load_sw_fast(const device uchar* data
     }
 }
 
+template<typename T>
+static __attribute__((noinline, cold)) vec<T, 4> load_sw_compat(const device uchar* data, ulong meta, uint index, uint f) {
+    if (data) {
+        vec<T, 4> fast;
+        if (load_sw_fast(data, uint(meta), uint(meta >> 32), index, fast)) return fast;
+    }
+    return load_sw<T>(data, meta, index, f);
+}
+// Inline only the hottest unswizzled software typed-buffer formats under compat
+// (guarded by `f != 0u`, where non-null `data` is enforced at descriptor encode
+// time) so common oversized-pool and RGB32SINT views avoid a cold call without
+// inflating rare formats.
+template<typename T>
+__attribute__((always_inline)) inline bool load_sw_inline(const device uchar*, uint, uint, uint, thread vec<T, 4>&) {
+    return false;
+}
+__attribute__((always_inline)) inline bool load_sw_inline(const device uchar* data, uint sz, uint hi, uint index, thread uint4& out) {
+    if (hi == sw_hi(R32Uint)) {
+        out = uint4(__builtin_expect(index < (sz >> 2), 1)
+                        ? reinterpret_cast<const device uint*>(data)[index]
+                        : 0u,
+                    0u, 0u, 1u);
+        return true;
+    }
+    if (hi == sw_hi(R16Uint)) {
+        out = uint4(__builtin_expect(index < (sz >> 1), 1)
+                        ? reinterpret_cast<const device ushort*>(data)[index]
+                        : 0u,
+                    0u, 0u, 1u);
+        return true;
+    }
+    return false;
+}
+__attribute__((always_inline)) inline bool load_sw_inline(const device uchar* data, uint sz, uint hi, uint index, thread int4& out) {
+    if (hi != sw_hi(R32G32B32Sint)) return false;
+    // Exact 32-bit equivalent of `ulong(index) * 12ul + 12ul <= ulong(sz)`:
+    // 0x15555554 * 12 + 12 = 0xFFFFFFFC, 0x15555555 * 12 + 12 = 0x100000008.
+    if (__builtin_expect(index < 0x15555555u && index * 12u + 12u <= sz, 1)) {
+        const device int* p = reinterpret_cast<const device int*>(data) + index * 3u;
+        out = int4(p[0], p[1], p[2], 1);
+    } else {
+        out = int4(0, 0, 0, 1);
+    }
+    return true;
+}
+__attribute__((always_inline)) inline bool load_sw_inline(const device uchar* data, uint sz, uint hi, uint index, thread float4& out) {
+    if (hi == sw_hi(R8G8B8A8Unorm)) {
+        out = __builtin_expect(index < (sz >> 2), 1)
+            ? unpack_unorm4x8_to_float(reinterpret_cast<const device uint*>(data)[index])
+            : float4(0.0f);
+        return true;
+    }
+    if (hi == sw_hi(R10G10B10A2Unorm)) {
+        out = __builtin_expect(index < (sz >> 2), 1)
+            ? unpack_unorm10a2_to_float(reinterpret_cast<const device uint*>(data)[index])
+            : float4(0.0f);
+        return true;
+    }
+    return false;
+}
+
 template<typename T, access A>
 __attribute__((always_inline)) inline vec<T, 4> load(constant Slot<T, A>& v, uint index, bool native_only = false, bool compat = false) {
     if (compat) {
         if (native_only) return v.tex.read(index + prefix(v.meta));
         uint hi = uint(v.meta >> 32);
-        if (hi == native_hi) return v.tex.read(index);
+        uint f = format_hi(hi);
+        if (__builtin_expect(f == 0u, 1)) return v.tex.read(index + prefix_hi(hi));
         vec<T, 4> fast;
-        if (load_sw_fast(v.data, uint(v.meta), hi, index, fast)) return fast;
-        uint f = format(v.meta);
-        if (f == 0u) return v.tex.read(index + prefix(v.meta));
-        return load_sw<T>(v.data, v.meta, index, f);
+        if (load_sw_inline(v.data, uint(v.meta), hi, index, fast)) return fast;
+        return load_sw_compat<T>(v.data, v.meta, index, f);
     }
     if (!native_only && !typed(v.meta)) return vec<T, 4>(0);
     uint f = native_only ? 0u : format(v.meta);
@@ -342,12 +395,12 @@ __attribute__((always_inline)) inline bool store_sw_fast(device uchar* data, uin
     switch (hi) {
     case sw_hi(R32Uint):
         if (__builtin_expect(index < (sz >> 2), 1)) {
-            reinterpret_cast<device uint*>(data)[ulong(index)] = value.x;
+            reinterpret_cast<device uint*>(data)[index] = value.x;
         }
         return true;
     case sw_hi(R16Uint):
         if (__builtin_expect(index < (sz >> 1), 1)) {
-            reinterpret_cast<device ushort*>(data)[ulong(index)] = ushort(min(value.x, 65535u));
+            reinterpret_cast<device ushort*>(data)[index] = ushort(min(value.x, 65535u));
         }
         return true;
     default:
@@ -358,12 +411,12 @@ __attribute__((always_inline)) inline bool store_sw_fast(device uchar* data, uin
     switch (hi) {
     case sw_hi(R32Sint):
         if (__builtin_expect(index < (sz >> 2), 1)) {
-            reinterpret_cast<device int*>(data)[ulong(index)] = value.x;
+            reinterpret_cast<device int*>(data)[index] = value.x;
         }
         return true;
     case sw_hi(R16Sint):
         if (__builtin_expect(index < (sz >> 1), 1)) {
-            reinterpret_cast<device short*>(data)[ulong(index)] = short(clamp(value.x, -32768, 32767));
+            reinterpret_cast<device short*>(data)[index] = short(clamp(value.x, -32768, 32767));
         }
         return true;
     default:
@@ -373,11 +426,37 @@ __attribute__((always_inline)) inline bool store_sw_fast(device uchar* data, uin
 __attribute__((always_inline)) inline bool store_sw_fast(device uchar* data, uint sz, uint hi, uint index, float4 value) {
     if (hi == sw_hi(R32Float)) {
         if (__builtin_expect(index < (sz >> 2), 1)) {
-            reinterpret_cast<device float*>(data)[ulong(index)] = value.x;
+            reinterpret_cast<device float*>(data)[index] = value.x;
         }
         return true;
     }
     return false;
+}
+
+template<typename T>
+__attribute__((always_inline)) inline bool store_sw_inline(device uchar*, uint, uint, uint, vec<T, 4>) {
+    return false;
+}
+__attribute__((always_inline)) inline bool store_sw_inline(device uchar* data, uint sz, uint hi, uint index, uint4 value) {
+    if (hi == sw_hi(R32Uint)) {
+        if (__builtin_expect(index < (sz >> 2), 1)) {
+            reinterpret_cast<device uint*>(data)[index] = value.x;
+        }
+        return true;
+    }
+    if (hi == sw_hi(R16Uint)) {
+        if (__builtin_expect(index < (sz >> 1), 1)) {
+            reinterpret_cast<device ushort*>(data)[index] = ushort(min(value.x, 65535u));
+        }
+        return true;
+    }
+    return false;
+}
+
+template<typename T>
+static __attribute__((noinline, cold)) void store_sw_compat(device uchar* data, ulong meta, uint index, uint f, vec<T, 4> value) {
+    if (data && store_sw_fast(data, uint(meta), uint(meta >> 32), index, value)) return;
+    store_sw<T>(data, meta, index, f, value);
 }
 
 template<typename T, access A>
@@ -389,19 +468,14 @@ __attribute__((always_inline)) inline void store(constant Slot<T, A>& v, uint in
             return;
         }
         uint hi = uint(v.meta >> 32);
-        if (hi == native_hi) {
-            v.tex.write(value, index);
+        uint f = format_hi(hi);
+        if (__builtin_expect(f == 0u, 1)) {
+            v.tex.write(value, index + prefix_hi(hi));
             if (fence) after_store(v);
             return;
         }
-        if (store_sw_fast(v.data, uint(v.meta), hi, index, value)) return;
-        uint f = format(v.meta);
-        if (f == 0u) {
-            v.tex.write(value, index + prefix(v.meta));
-            if (fence) after_store(v);
-            return;
-        }
-        store_sw<T>(v.data, v.meta, index, f, value);
+        if (store_sw_inline(v.data, uint(v.meta), hi, index, value)) return;
+        store_sw_compat<T>(v.data, v.meta, index, f, value);
         return;
     }
     if (!native_only && !typed(v.meta)) return;

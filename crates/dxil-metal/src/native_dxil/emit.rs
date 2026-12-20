@@ -510,12 +510,20 @@ pub(super) fn source_reporting(
     match plan.tg_coalesce {
         super::TgCoalesce::None => {}
         super::TgCoalesce::Any(_) | super::TgCoalesce::Outer(_) => {
+            let [tx, ty, tz] = ir.threads;
+            let pack_z_to_x = matches!(plan.tg_coalesce, super::TgCoalesce::Outer(_))
+                && tx == 1
+                && ty == 1
+                && tz == 64;
+            let mut uses_tid =
+                pack_z_to_x && (projection.is_some() || indexed.is_some() || !inactive.is_empty());
             let mut uses_group = false;
             let mut uses_lid = false;
             let mut uses_lidx = false;
             for i in ir.blocks.iter().flat_map(|b| &b.code) {
                 if let Op::Dx { opcode, .. } = i.op {
                     match opcode {
+                        93 if pack_z_to_x => uses_tid = true,
                         94 => uses_group = true,
                         95 => uses_lid = true,
                         96 => uses_lidx = true,
@@ -523,8 +531,7 @@ pub(super) fn source_reporting(
                     }
                 }
             }
-            if uses_group || uses_lid || uses_lidx {
-                let [tx, ty, tz] = ir.threads;
+            if uses_tid || uses_group || uses_lid || uses_lidx {
                 writeln!(
                     s,
                     "  if (({} & {}u) != 0u) {{",
@@ -532,26 +539,45 @@ pub(super) fn source_reporting(
                     super::PF_SPEC_COALESCE_TG
                 )
                 .unwrap();
-                if uses_group {
-                    writeln!(
-                        s,
-                        "    group = uint3(tid.x / {tx}u, tid.y / {ty}u, tid.z / {tz}u);"
-                    )
-                    .unwrap();
-                }
-                if uses_lid || uses_lidx {
-                    writeln!(
-                        s,
-                        "    local_id = uint3(tid.x % {tx}u, tid.y % {ty}u, tid.z % {tz}u);"
-                    )
-                    .unwrap();
-                }
-                if uses_lidx {
-                    writeln!(
-                        s,
-                        "    local_index = local_id.x + {tx}u * (local_id.y + {ty}u * local_id.z);"
-                    )
-                    .unwrap();
+                if pack_z_to_x {
+                    // Metal caps threadgroup depth at 64. Pack logical z=64
+                    // groups contiguously along x (`[64 * kx, ky, 1]`) so every
+                    // 32-lane SIMDgroup preserves exact logical membership.
+                    s.push_str("    uint3 pf_t = tid;\n");
+                    if uses_group {
+                        s.push_str("    group = uint3(pf_t.x >> 6, pf_t.y, pf_t.z);\n");
+                    }
+                    if uses_lid {
+                        s.push_str("    local_id = uint3(0u, 0u, pf_t.x & 63u);\n");
+                    }
+                    if uses_lidx {
+                        s.push_str("    local_index = pf_t.x & 63u;\n");
+                    }
+                    if uses_tid {
+                        s.push_str("    tid = uint3(pf_t.x >> 6, pf_t.y, (pf_t.z << 6) | (pf_t.x & 63u));\n");
+                    }
+                } else {
+                    if uses_group {
+                        writeln!(
+                            s,
+                            "    group = uint3(tid.x / {tx}u, tid.y / {ty}u, tid.z / {tz}u);"
+                        )
+                        .unwrap();
+                    }
+                    if uses_lid || uses_lidx {
+                        writeln!(
+                            s,
+                            "    local_id = uint3(tid.x % {tx}u, tid.y % {ty}u, tid.z % {tz}u);"
+                        )
+                        .unwrap();
+                    }
+                    if uses_lidx {
+                        writeln!(
+                            s,
+                            "    local_index = local_id.x + {tx}u * (local_id.y + {ty}u * local_id.z);"
+                        )
+                        .unwrap();
+                    }
                 }
                 s.push_str("  }\n");
             }
@@ -1057,6 +1083,30 @@ pub(super) fn buffer_offset(ir: &Shader, i: &Inst, kind: Kind) -> Result<String>
     })
 }
 
+/// 32-bit word index for unchecked `compat_fast` D3D12 buffer accesses.
+/// Avoids 64-bit `mul i64` / `lshr i64` loop address arithmetic on Apple AGX
+/// GPUs (matching Apple MSC's 32-bit indexing) when `PF_SPEC_UNCHECKED_BUFFERS`
+/// is baked and the byte offset stays within D3D12's 32-bit view bounds.
+fn buffer_word_u32(ir: &Shader, i: &Inst, kind: Kind) -> Result<String> {
+    let v = |n: usize| value(ir, i.args[n]);
+    Ok(match kind {
+        Kind::ConstantBuffer { .. } => format!("uint({}) * 4u", v(1)?),
+        Kind::Raw => format!("uint({}) >> 2", v(1)?),
+        Kind::Structured { stride } if stride % 4 == 0 => {
+            let sw = stride / 4;
+            match ir.uint(i.args[2]) {
+                Ok(0) => format!("uint({}) * {sw}u", v(1)?),
+                Ok(off) => format!("uint({}) * {sw}u + {}u", v(1)?, off / 4),
+                Err(_) => format!("uint({}) * {sw}u + (uint({}) >> 2)", v(1)?, v(2)?),
+            }
+        }
+        Kind::Structured { stride } => {
+            format!("(uint({}) * {stride}u + uint({})) >> 2", v(1)?, v(2)?)
+        }
+        _ => return Err(invalid("non-buffer binding")),
+    })
+}
+
 fn read_only_constant(plan: &Plan, r: &ResourceAccess) -> bool {
     // D3D12 CBVs are bounded to 64 KiB and fit the AGX constant cache. Under
     // `compat_fast`, route Raw/Structured SRV buffers (which can exceed 64 KiB
@@ -1116,16 +1166,31 @@ pub(super) fn emit_vec_load(
     base_ptr: &str,
     mask: u32,
     align: u32,
+    overread_16: bool,
 ) -> bool {
     // Assign lane-by-lane from a typed vector temporary so both `float4` and
     // scalarized `float[4]` SSA declarations accept the vectorized load.
-    if mask == 0b1111 && align >= 16 {
+    if align >= 16
+        && (mask == 0b1111
+            || (overread_16 && mask.count_ones() >= 2 && mask != 0b0011 && mask != 0b1100))
+    {
         writeln!(
             s,
-            "{indent}{component}4 pf_v = as_type<{component}4>(*reinterpret_cast<{space} uint4*>({base_ptr}));\n\
-             {indent}v{id}[0] = pf_v[0]; v{id}[1] = pf_v[1]; v{id}[2] = pf_v[2]; v{id}[3] = pf_v[3];"
+            "{indent}{component}4 pf_v = as_type<{component}4>(*reinterpret_cast<{space} uint4*>({base_ptr}));"
         )
         .unwrap();
+        write!(s, "{indent}").unwrap();
+        let mut first = true;
+        for lane in 0..4u32 {
+            if mask & (1 << lane) != 0 {
+                if !first {
+                    s.push(' ');
+                }
+                write!(s, "v{id}[{lane}] = pf_v[{lane}];").unwrap();
+                first = false;
+            }
+        }
+        s.push('\n');
         return true;
     }
     if align >= 8 && matches!(mask, 0b0011 | 0b0111 | 0b1100) {
@@ -1910,15 +1975,21 @@ fn instruction_inner(
                 let safe_stride = !matches!(r.kind, Kind::Structured { stride } if stride > 65536);
                 let vec_gate = if plan.compat && plan.function_constants && safe_stride {
                     match r.kind {
-                        Kind::ConstantBuffer { .. } => Some((super::PF_SPEC_CBV_IN_BOUNDS, 16u32)),
-                        Kind::Structured { stride } => i
-                            .args
-                            .get(2)
-                            .and_then(|&arg| ir.uint(arg).ok())
-                            .map(|f| (super::PF_SPEC_WHOLE_RECORDS, field_align(stride, f))),
+                        Kind::ConstantBuffer { .. } => {
+                            Some((super::PF_SPEC_CBV_IN_BOUNDS, 16u32, false))
+                        }
+                        Kind::Structured { stride } => {
+                            i.args.get(2).and_then(|&arg| ir.uint(arg).ok()).map(|f| {
+                                let align = field_align(stride, f);
+                                let overread = matches!(r.binding, Binding::Table { .. })
+                                    && align >= 16
+                                    && f.checked_add(16).is_some_and(|e| e <= stride);
+                                (super::PF_SPEC_WHOLE_RECORDS, align, overread)
+                            })
+                        }
                         _ => None,
                     }
-                    .filter(|&(_, align)| align >= 8)
+                    .filter(|&(_, align, _)| align >= 8)
                 } else {
                     None
                 };
@@ -1946,13 +2017,21 @@ fn instruction_inner(
                     } else {
                         non_null.clone()
                     };
+                    let u32_word = if plan.compat_fast && unchecked && !r.raster_ordered {
+                        let w = buffer_word_u32(ir, i, r.kind)?;
+                        writeln!(s, "    uint pf_w = {w};").unwrap();
+                        true
+                    } else {
+                        false
+                    };
+                    let vec_ptr = if u32_word { "p + pf_w" } else { "p + (base >> 2)" };
                     writeln!(
                         s,
                         "    if ({cond} && ({unck_prefix}base + {last_end}ul <= size)) {{"
                     )
                     .unwrap();
                     let mut vectorized = false;
-                    if let Some((gate_bit, align)) = vec_gate {
+                    if let Some((gate_bit, align, overread_16)) = vec_gate {
                         let mut vec_buf = String::new();
                         if emit_vec_load(
                             &mut vec_buf,
@@ -1960,9 +2039,10 @@ fn instruction_inner(
                             id,
                             component,
                             ptr_space,
-                            "p + (base >> 2)",
+                            vec_ptr,
                             mask,
                             align,
+                            overread_16,
                         ) {
                             writeln!(
                                 s,
@@ -1972,11 +2052,19 @@ fn instruction_inner(
                             .unwrap();
                             for j in 0..4u32 {
                                 if mask & (1 << j) != 0 {
-                                    writeln!(
-                                        s,
-                                        "        v{id}[{j}] = as_type<{component}>(p[(base >> 2) + {j}ul]);"
-                                    )
-                                    .unwrap();
+                                    if u32_word {
+                                        writeln!(
+                                            s,
+                                            "        v{id}[{j}] = as_type<{component}>(p[pf_w + {j}u]);"
+                                        )
+                                        .unwrap();
+                                    } else {
+                                        writeln!(
+                                            s,
+                                            "        v{id}[{j}] = as_type<{component}>(p[(base >> 2) + {j}ul]);"
+                                        )
+                                        .unwrap();
+                                    }
                                 }
                             }
                             s.push_str("      }\n");
@@ -1986,11 +2074,19 @@ fn instruction_inner(
                     if !vectorized {
                         for j in 0..4u32 {
                             if mask & (1 << j) != 0 {
-                                writeln!(
-                                    s,
-                                    "      v{id}[{j}] = as_type<{component}>(p[(base >> 2) + {j}ul]);"
-                                )
-                                .unwrap();
+                                if u32_word {
+                                    writeln!(
+                                        s,
+                                        "      v{id}[{j}] = as_type<{component}>(p[pf_w + {j}u]);"
+                                    )
+                                    .unwrap();
+                                } else {
+                                    writeln!(
+                                        s,
+                                        "      v{id}[{j}] = as_type<{component}>(p[(base >> 2) + {j}ul]);"
+                                    )
+                                    .unwrap();
+                                }
                             }
                         }
                     }
@@ -2006,10 +2102,17 @@ fn instruction_inner(
                         }
                     }
                     s.push_str("    }\n");
-                } else if let Some(start) = spec_cbv.filter(|_| {
-                    plan.compat
+                } else if let Some((start, overread_16)) = spec_cbv.and_then(|start| {
+                    let overread = matches!(
+                        r.kind,
+                        Kind::ConstantBuffer { bytes }
+                            if u64::from(start + 4) * 4 <= u64::from(bytes)
+                    );
+                    (plan.compat
                         && plan.inactive_tests.is_empty()
-                        && matches!(mask, 0b1111 | 0b0011 | 0b0111 | 0b1100)
+                        && (matches!(mask, 0b1111 | 0b0011 | 0b0111 | 0b1100)
+                            || (overread && mask.count_ones() >= 2)))
+                    .then_some((start, overread))
                 }) {
                     let mut vec_buf = String::new();
                     let ok = emit_vec_load(
@@ -2021,6 +2124,7 @@ fn instruction_inner(
                         &format!("p + {start}ul"),
                         mask,
                         16,
+                        overread_16,
                     );
                     debug_assert!(ok);
                     writeln!(
@@ -2043,36 +2147,117 @@ fn instruction_inner(
                     s.push_str("    }\n");
                 } else {
                     let words_nn = words.map(|_| structured_words::non_null_expr(plan, r));
-                    for j in 0..4u32 {
-                        if mask & (1 << j) != 0 {
-                            let load = if let Some(start) = row {
-                                format!("words[{}]", start + j)
-                            } else if prepared {
-                                format!("p[(base >> 2) + {j}ul]")
-                            } else if let Some(bounds) = bounds {
-                                bounds.load(j)?
-                            } else if let Some(words) = words {
-                                words.load(j, words_nn.as_deref().unwrap(), unchecked)
-                            } else if let Some(start) = inline_cbv {
-                                format!("p[{}ul]", start + j)
-                            } else if let Some(start) = spec_cbv {
-                                format!(
-                                    "(({} & {}u) != 0u ? p[{}ul] : pf_load(p, size, base + {}ul))",
+                    let mut vectorized_words = false;
+                    if let (Some(words), Some(last)) = (words, last_lane) {
+                        if plan.compat
+                            && plan.function_constants
+                            && prefix == "pf"
+                            && mask.count_ones() >= 2
+                            && plan.inactive_tests.is_empty()
+                        {
+                            let align = field_align(words.stride_bytes(), words.field_bytes());
+                            let overread_16 = align >= 16
+                                && words
+                                    .field_bytes()
+                                    .checked_add(16)
+                                    .is_some_and(|e| e <= words.stride_bytes());
+                            let mut vec_buf = String::new();
+                            if align >= 8
+                                && emit_vec_load(
+                                    &mut vec_buf,
+                                    "      ",
+                                    id,
+                                    component,
+                                    ptr_space,
+                                    "p + pf_base",
+                                    mask,
+                                    align,
+                                    overread_16,
+                                )
+                            {
+                                let nn = words_nn.as_deref().unwrap();
+                                let last_end = last + 1;
+                                writeln!(
+                                    s,
+                                    "    if (({nn}) && ({unck_prefix}pf_base + {last_end}u <= (uint(size) >> 2)) && (({} & {}u) != 0u)) {{\n{vec_buf}    }} else {{",
                                     super::PF_SPEC_FLAGS_FC_NAME,
-                                    super::PF_SPEC_CBV_IN_BOUNDS,
-                                    start + j,
-                                    j * 4
+                                    super::PF_SPEC_WHOLE_RECORDS,
                                 )
-                            } else if non_null_spec && safe_stride {
-                                format!(
-                                    "(({non_null}) && ({unck_prefix}base + {}ul <= size) ? p[(base >> 2) + {j}ul] : 0u)",
-                                    j * 4 + 4
-                                )
-                            } else {
-                                format!("{prefix}_load(p, size, base + {}ul)", j * 4)
-                            };
-                            let word = super::inactive::loaded(s, plan, id, j, load);
-                            writeln!(s, "    v{id}[{j}] = as_type<{component}>({word});").unwrap();
+                                .unwrap();
+                                for j in 0..4u32 {
+                                    if mask & (1 << j) != 0 {
+                                        let load = words.load(j, nn, unchecked);
+                                        writeln!(
+                                            s,
+                                            "      v{id}[{j}] = as_type<{component}>({load});"
+                                        )
+                                        .unwrap();
+                                    }
+                                }
+                                s.push_str("    }\n");
+                                vectorized_words = true;
+                            }
+                        }
+                    }
+                    if !vectorized_words {
+                        let u32_word = if plan.compat_fast
+                            && unchecked
+                            && !r.raster_ordered
+                            && row.is_none()
+                            && !prepared
+                            && bounds.is_none()
+                            && words.is_none()
+                            && inline_cbv.is_none()
+                            && spec_cbv.is_none()
+                            && non_null_spec
+                            && safe_stride
+                            && (mask & 0xf) != 0
+                        {
+                            let w = buffer_word_u32(ir, i, r.kind)?;
+                            writeln!(s, "    uint pf_w = {w};").unwrap();
+                            true
+                        } else {
+                            false
+                        };
+                        for j in 0..4u32 {
+                            if mask & (1 << j) != 0 {
+                                let load = if let Some(start) = row {
+                                    format!("words[{}]", start + j)
+                                } else if prepared {
+                                    format!("p[(base >> 2) + {j}ul]")
+                                } else if let Some(bounds) = bounds {
+                                    bounds.load(j)?
+                                } else if let Some(words) = words {
+                                    words.load(j, words_nn.as_deref().unwrap(), unchecked)
+                                } else if let Some(start) = inline_cbv {
+                                    format!("p[{}ul]", start + j)
+                                } else if let Some(start) = spec_cbv {
+                                    format!(
+                                        "(({} & {}u) != 0u ? p[{}ul] : pf_load(p, size, base + {}ul))",
+                                        super::PF_SPEC_FLAGS_FC_NAME,
+                                        super::PF_SPEC_CBV_IN_BOUNDS,
+                                        start + j,
+                                        j * 4
+                                    )
+                                } else if non_null_spec && safe_stride {
+                                    if u32_word {
+                                        format!(
+                                            "(({non_null}) && ({unck_prefix}base + {}ul <= size) ? p[pf_w + {j}u] : 0u)",
+                                            j * 4 + 4
+                                        )
+                                    } else {
+                                        format!(
+                                            "(({non_null}) && ({unck_prefix}base + {}ul <= size) ? p[(base >> 2) + {j}ul] : 0u)",
+                                            j * 4 + 4
+                                        )
+                                    }
+                                } else {
+                                    format!("{prefix}_load(p, size, base + {}ul)", j * 4)
+                                };
+                                let word = super::inactive::loaded(s, plan, id, j, load);
+                                writeln!(s, "    v{id}[{j}] = as_type<{component}>({word});")
+                                    .unwrap();
+                            }
                         }
                     }
                 }
@@ -2081,7 +2266,8 @@ fn instruction_inner(
                 let safe_stride = !matches!(r.kind, Kind::Structured { stride } if stride > 65536);
                 let non_null = structured_words::non_null_expr(plan, r);
                 let non_null_spec = non_null != "p != nullptr";
-                let unck_prefix = if structured_words::allow_unchecked_bounds(plan, r) {
+                let unchecked_store = structured_words::allow_unchecked_bounds(plan, r);
+                let unck_prefix = if unchecked_store {
                     format!(
                         "(({} & {}u) != 0u) || ",
                         super::PF_SPEC_FLAGS_FC_NAME,
@@ -2121,6 +2307,14 @@ fn instruction_inner(
                     } else {
                         None
                     };
+                    let u32_word = if plan.compat_fast && unchecked_store {
+                        let w = buffer_word_u32(ir, i, r.kind)?;
+                        writeln!(s, "    uint pf_w = {w};").unwrap();
+                        true
+                    } else {
+                        false
+                    };
+                    let vec_ptr = if u32_word { "p + pf_w" } else { "p + (base >> 2)" };
                     writeln!(s, "    if ({cond} && ({unck_prefix}base + {last_end}ul <= size)) {{").unwrap();
                     let mut vectorized = false;
                     if let Some(align) = vec_align {
@@ -2128,7 +2322,7 @@ fn instruction_inner(
                         if emit_vec_store(
                             &mut vec_buf,
                             "        ",
-                            "p + (base >> 2)",
+                            vec_ptr,
                             &vals,
                             mask,
                             align,
@@ -2142,11 +2336,19 @@ fn instruction_inner(
                             .unwrap();
                             for (j, val) in vals.iter().enumerate() {
                                 if let Some(val) = val {
-                                    writeln!(
-                                        s,
-                                        "        p[(base >> 2) + {j}ul] = as_type<uint>({val});"
-                                    )
-                                    .unwrap();
+                                    if u32_word {
+                                        writeln!(
+                                            s,
+                                            "        p[pf_w + {j}u] = as_type<uint>({val});"
+                                        )
+                                        .unwrap();
+                                    } else {
+                                        writeln!(
+                                            s,
+                                            "        p[(base >> 2) + {j}ul] = as_type<uint>({val});"
+                                        )
+                                        .unwrap();
+                                    }
                                 }
                             }
                             s.push_str("      }\n");
@@ -2156,11 +2358,19 @@ fn instruction_inner(
                     if !vectorized {
                         for (j, val) in vals.iter().enumerate() {
                             if let Some(val) = val {
-                                writeln!(
-                                    s,
-                                    "      p[(base >> 2) + {j}ul] = as_type<uint>({val});"
-                                )
-                                .unwrap();
+                                if u32_word {
+                                    writeln!(
+                                        s,
+                                        "      p[pf_w + {j}u] = as_type<uint>({val});"
+                                    )
+                                    .unwrap();
+                                } else {
+                                    writeln!(
+                                        s,
+                                        "      p[(base >> 2) + {j}ul] = as_type<uint>({val});"
+                                    )
+                                    .unwrap();
+                                }
                             }
                         }
                     }
@@ -2181,15 +2391,32 @@ fn instruction_inner(
                     && non_null_spec
                     && safe_stride
                 {
+                    let u32_word = if plan.compat_fast && unchecked_store && (mask & 0xf) != 0 {
+                        let w = buffer_word_u32(ir, i, r.kind)?;
+                        writeln!(s, "    uint pf_w = {w};").unwrap();
+                        true
+                    } else {
+                        false
+                    };
                     for j in 0..4 {
                         if mask & (1 << j) != 0 {
-                            writeln!(
-                                s,
-                                "    if (({non_null}) && ({unck_prefix}base + {}ul <= size)) p[(base >> 2) + {j}ul] = as_type<uint>({});",
-                                j * 4 + 4,
-                                v(3 + j)?
-                            )
-                            .unwrap();
+                            if u32_word {
+                                writeln!(
+                                    s,
+                                    "    if (({non_null}) && ({unck_prefix}base + {}ul <= size)) p[pf_w + {j}u] = as_type<uint>({});",
+                                    j * 4 + 4,
+                                    v(3 + j)?
+                                )
+                                .unwrap();
+                            } else {
+                                writeln!(
+                                    s,
+                                    "    if (({non_null}) && ({unck_prefix}base + {}ul <= size)) p[(base >> 2) + {j}ul] = as_type<uint>({});",
+                                    j * 4 + 4,
+                                    v(3 + j)?
+                                )
+                                .unwrap();
+                            }
                         }
                     }
                 } else {

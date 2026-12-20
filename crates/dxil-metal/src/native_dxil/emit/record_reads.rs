@@ -6,7 +6,10 @@
 use super::{bound_buffer, invalid, value, Binding, Kind, Plan, Result};
 use crate::native_dxil::{ir::*, memory, Optimization};
 use crate::DescriptorRangeType;
-use std::{collections::BTreeMap, fmt::Write};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write,
+};
 
 mod refine;
 mod static_runs;
@@ -53,7 +56,9 @@ fn field(ir: &Shader, plan: &Plan, i: &Inst) -> Option<(Element, u32)> {
         {
             return None;
         }
-    } else if !matches!(i.op, Op::Dx { opcode: 139, .. }) {
+    } else if !matches!(i.op, Op::Dx { opcode: 139, .. })
+        && !(plan.compat && matches!(i.op, Op::Dx { opcode: 68, .. }))
+    {
         return None;
     }
     let r = &plan.access[*plan.handles.get(&i.args[0])?];
@@ -149,7 +154,8 @@ impl RecordReads {
                 // An address derived from an intervening result has a
                 // different SSA index and starts another group.
                 let mut last = start;
-                for (n, i) in code.iter().enumerate().skip(start + 1).take(64) {
+                let window = if plan.compat { 128 } else { 64 };
+                for (n, i) in code.iter().enumerate().skip(start + 1).take(window) {
                     if can_cross(ir, i) {
                         continue;
                     }
@@ -243,6 +249,7 @@ impl RecordReads {
         let ptr_space = super::buffer_ptr_space(plan, r);
         let mut fallback = String::new();
         let mut zero_fallback = String::new();
+        let mut fast_word_u32 = false;
         if let Some(layout) = words {
             if constant || prepared {
                 return Err(invalid("conflicting structured record plans"));
@@ -283,6 +290,11 @@ impl RecordReads {
                     format!("({non_null})")
                 };
                 if unchecked {
+                    if plan.compat_fast {
+                        writeln!(s, "    uint pf_w = uint({}) * {}u;", value(ir, index)?, stride / 4)
+                            .unwrap();
+                        fast_word_u32 = true;
+                    }
                     writeln!(
                         s,
                         "    if ({cond} && ((({} & {}u) != 0u) || base + {stride}ul <= size)) {{",
@@ -292,6 +304,172 @@ impl RecordReads {
                     .unwrap();
                 } else {
                     writeln!(s, "    if ({cond} && base + {stride}ul <= size) {{").unwrap();
+                }
+            }
+        }
+        let mut coalesced_emitted = false;
+        let sa = crate::native_dxil::pf_spec_structured_align(stride);
+        if !constant
+            && !prepared
+            && plan.constant_srvs.bounds(id).is_none()
+            && plan.compat
+            && plan.function_constants
+            && plan.inactive_tests.is_empty()
+            && sa >= 8
+        {
+            let record_words = stride / 4;
+            let mut accesses: Vec<(Id, u32, &'static str, u32)> = Vec::new();
+            let mut live_words = BTreeSet::new();
+            let mut ok = true;
+            for i in code {
+                if can_cross(ir, i) {
+                    continue;
+                }
+                let Some(v) = i.result else {
+                    ok = false;
+                    break;
+                };
+                let Some(&mask) = plan.load_lanes.get(&v) else {
+                    ok = false;
+                    break;
+                };
+                let component = match ir.ty(v) {
+                    Ok(Ty::Resource(Scalar::F32)) => "float",
+                    Ok(Ty::Resource(Scalar::U32)) => "uint",
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                };
+                let Ok(off_bytes) = i.args.get(2).ok_or(()).and_then(|&a| ir.uint(a).map_err(|_| ())) else {
+                    ok = false;
+                    break;
+                };
+                let offset = off_bytes / 4;
+                for lane in 0..4u32 {
+                    if mask & (1 << lane) != 0 {
+                        let w = offset + lane;
+                        live_words.insert(w);
+                        accesses.push((v, lane, component, w));
+                    }
+                }
+            }
+            if ok && !live_words.is_empty() {
+                // Coalesce cross-field reads sharing an aligned 16-byte (`uint4`)
+                // or 8-byte (`uint2`) slice of the same whole record.
+                #[derive(Clone, Copy)]
+                enum Fetch {
+                    Q(u32),
+                    D(u32),
+                    W(u32),
+                }
+                let mut fetches = Vec::new();
+                let mut word_src: BTreeMap<u32, String> = BTreeMap::new();
+                let mut widened = false;
+                if sa >= 16 {
+                    let mut quads = BTreeSet::new();
+                    for &w in &live_words {
+                        quads.insert(w & !3);
+                    }
+                    for q in quads {
+                        let mut m = 0u32;
+                        for k in 0..4u32 {
+                            if live_words.contains(&(q + k)) {
+                                m |= 1 << k;
+                            }
+                        }
+                        if m.count_ones() >= 2 && m != 0b0011 && m != 0b1100 && q + 4 <= record_words {
+                            fetches.push(Fetch::Q(q));
+                            for k in 0..4u32 {
+                                if m & (1 << k) != 0 {
+                                    word_src.insert(q + k, format!("pf_rq{q}[{k}]"));
+                                }
+                            }
+                            widened = true;
+                        } else if m == 0b0011 && q + 2 <= record_words {
+                            fetches.push(Fetch::D(q));
+                            word_src.insert(q, format!("pf_rd{q}[0]"));
+                            word_src.insert(q + 1, format!("pf_rd{q}[1]"));
+                            widened = true;
+                        } else if m == 0b1100 && q + 4 <= record_words {
+                            fetches.push(Fetch::D(q + 2));
+                            word_src.insert(q + 2, format!("pf_rd{}[0]", q + 2));
+                            word_src.insert(q + 3, format!("pf_rd{}[1]", q + 2));
+                            widened = true;
+                        } else {
+                            for k in 0..4u32 {
+                                if m & (1 << k) != 0 {
+                                    fetches.push(Fetch::W(q + k));
+                                    word_src.insert(q + k, format!("pf_rw{}", q + k));
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let mut pairs = BTreeSet::new();
+                    for &w in &live_words {
+                        pairs.insert(w & !1);
+                    }
+                    for d in pairs {
+                        let has0 = live_words.contains(&d);
+                        let has1 = live_words.contains(&(d + 1));
+                        if has0 && has1 && d + 2 <= record_words {
+                            fetches.push(Fetch::D(d));
+                            word_src.insert(d, format!("pf_rd{d}[0]"));
+                            word_src.insert(d + 1, format!("pf_rd{d}[1]"));
+                            widened = true;
+                        } else {
+                            if has0 {
+                                fetches.push(Fetch::W(d));
+                                word_src.insert(d, format!("pf_rw{d}"));
+                            }
+                            if has1 {
+                                fetches.push(Fetch::W(d + 1));
+                                word_src.insert(d + 1, format!("pf_rw{}", d + 1));
+                            }
+                        }
+                    }
+                }
+                if widened {
+                    writeln!(
+                        s,
+                        "      if (({} & {}u) != 0u) {{",
+                        crate::native_dxil::PF_SPEC_FLAGS_FC_NAME,
+                        crate::native_dxil::PF_SPEC_WHOLE_RECORDS,
+                    )
+                    .unwrap();
+                    let base_ptr = if words.is_some() {
+                        "pf_start"
+                    } else if fast_word_u32 {
+                        writeln!(s, "        {ptr_space} uint* pf_rp = p + pf_w;").unwrap();
+                        "pf_rp"
+                    } else {
+                        writeln!(s, "        {ptr_space} uint* pf_rp = p + (base >> 2);").unwrap();
+                        "pf_rp"
+                    };
+                    for fetch in fetches {
+                        match fetch {
+                            Fetch::Q(q) => writeln!(
+                                s,
+                                "        uint4 pf_rq{q} = *reinterpret_cast<{ptr_space} uint4*>({base_ptr} + {q}u);"
+                            )
+                            .unwrap(),
+                            Fetch::D(d) => writeln!(
+                                s,
+                                "        uint2 pf_rd{d} = *reinterpret_cast<{ptr_space} uint2*>({base_ptr} + {d}u);"
+                            )
+                            .unwrap(),
+                            Fetch::W(w) => {
+                                writeln!(s, "        uint pf_rw{w} = {base_ptr}[{w}u];").unwrap()
+                            }
+                        }
+                    }
+                    for (v, lane, component, w) in accesses {
+                        let src = &word_src[&w];
+                        writeln!(s, "        v{v}[{lane}] = as_type<{component}>({src});").unwrap();
+                    }
+                    s.push_str("      } else {\n");
+                    coalesced_emitted = true;
                 }
             }
         }
@@ -349,7 +527,12 @@ impl RecordReads {
                 }
             }
             let mut vectorized = false;
-            if !constant && words.is_some() && plan.compat && plan.function_constants {
+            if !coalesced_emitted
+                && !constant
+                && words.is_some()
+                && plan.compat
+                && plan.function_constants
+            {
                 let align = super::field_align(stride, offset * 4);
                 let mut vec_buf = String::new();
                 if super::emit_vec_load(
@@ -361,6 +544,7 @@ impl RecordReads {
                     &format!("pf_start + {offset}u"),
                     mask,
                     align,
+                    false,
                 ) {
                     writeln!(
                         s,
@@ -409,6 +593,10 @@ impl RecordReads {
                     )
                     .unwrap();
                     writeln!(zero_fallback, "      v{v}[{lane}] = {component}(0);").unwrap();
+                } else if fast_word_u32 {
+                    writeln!(s, "      v{v}[{lane}] = as_type<{component}>(p[pf_w + {word}u]);")
+                        .unwrap();
+                    writeln!(fallback, "      v{v}[{lane}] = {component}(0);").unwrap();
                 } else {
                     writeln!(
                         s,
@@ -418,6 +606,9 @@ impl RecordReads {
                     writeln!(fallback, "      v{v}[{lane}] = {component}(0);").unwrap();
                 }
             }
+        }
+        if coalesced_emitted {
+            s.push_str("      }\n");
         }
         if !constant {
             if plan.function_constants && words.is_some() {

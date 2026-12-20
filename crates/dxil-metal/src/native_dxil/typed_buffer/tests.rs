@@ -28,6 +28,9 @@ fn width_uses_table_and_checks_the_descriptor_abi() {
     wrong.write = false;
     wrong.comparison = true;
     assert!(wrong.check_descriptor(&d).is_err());
+    d.metadata = buffer_metadata_mapped_with_prefix(64, R8Uint, 3);
+    srv.check_descriptor(&d).unwrap();
+    assert!(uav.check_descriptor(&d).is_err());
     d.metadata = buffer_metadata_mapped(64, R8Uint);
     assert_eq!(
         d.metadata,
@@ -149,12 +152,15 @@ fn interlocked_requires_proven_word_views() {
         d.gpu_va += 1;
         assert!(a.check_descriptor(&d).is_err());
         d.gpu_va -= 1;
+        d.metadata = buffer_metadata_word_uav_with_prefix(64, signed, 3);
+        a.check_descriptor(&d).unwrap();
+        assert!(a.uses_atomic_buffer_words(&t.access, Some(&d)));
         for meta in [
             buffer_metadata(64, 0, true),    // Legacy opaque native format.
             buffer_metadata_mapped(64, fmt), // SRV.
             buffer_metadata_word_uav(64, !signed),
             buffer_metadata_word_uav(63, signed),
-            buffer_metadata_word_uav(64, signed) | (1 << 32),
+            buffer_metadata_word_uav(64, signed) | (1 << 55),
             buffer_metadata_sw(64, fmt, DEFAULT_SWIZZLE),
         ] {
             d.metadata = meta;
@@ -167,7 +173,9 @@ fn interlocked_requires_proven_word_views() {
             buffer_metadata_sw(64, other, DEFAULT_SWIZZLE),
             buffer_metadata_sw(64, R8G8B8A8Uint, DEFAULT_SWIZZLE),
             buffer_metadata_sw(64, fmt, 0),
+            buffer_metadata_sw(64, fmt, DEFAULT_SWIZZLE) | (1 << 32),
             buffer_metadata_word_uav(64, signed),
+            buffer_metadata_word_uav_with_prefix(64, signed, 1),
         ] {
             d.metadata = meta;
             assert!(a.check_descriptor(&d).is_err());
@@ -322,8 +330,15 @@ fn compat_typed_buffer_drops_terminal_fence_and_marks_slow_helpers_cold() {
         assert!(t.msl.contains("__attribute__((always_inline)) inline uint stride("));
         assert!(t.msl.contains("constexpr uint sw_hi(uint f)"));
         assert!(t.msl.contains("unpack_unorm4x8_to_float("));
+        assert!(t.msl.contains("unpack_unorm10a2_to_float("));
+        assert!(t.msl.contains("format_hi(hi)"));
+        assert!(t.msl.contains("prefix_hi(hi)"));
         assert!(t.msl.contains("load_sw_fast("));
+        assert!(t.msl.contains("load_sw_inline("));
         assert!(t.msl.contains("store_sw_fast("));
+        assert!(t.msl.contains("store_sw_inline("));
+        assert!(t.msl.contains("0x15555555u"));
+        assert!(!t.msl.contains("[ulong(index)]"));
         assert!(
             t.msl.lines().any(|l| l.contains("pf_tb::store(") && !l.trim_end().ends_with(", false);")),
             "expected non-terminal read-after-write typed-buffer store to keep fence:\n{}",

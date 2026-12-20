@@ -357,6 +357,21 @@ pub(crate) fn choose_coalesced_tg(
     choose_coalesced_tg_with(mode, orig_tg, groups, max_tg, min_phys_groups)
 }
 
+fn finalize_coalesced_dispatch(grid: [u32; 3], phys_tg: [u32; 3]) -> CoalescedDispatch {
+    if grid[0].is_multiple_of(phys_tg[0])
+        && grid[1].is_multiple_of(phys_tg[1])
+        && grid[2].is_multiple_of(phys_tg[2])
+    {
+        CoalescedDispatch {
+            grid: [grid[0] / phys_tg[0], grid[1] / phys_tg[1], grid[2] / phys_tg[2]],
+            phys_tg,
+            exact_groups: true,
+        }
+    } else {
+        CoalescedDispatch { grid, phys_tg, exact_groups: false }
+    }
+}
+
 fn choose_coalesced_tg_with(
     mode: nd::TgCoalesce,
     orig_tg: [u32; 3],
@@ -427,9 +442,36 @@ fn choose_coalesced_tg_with(
                 ptg[d] *= 2;
                 factor *= 2;
             }
-            (factor > 1).then_some(CoalescedDispatch { grid, phys_tg: ptg, exact_groups: false })
+            (factor > 1).then(|| finalize_coalesced_dispatch(grid, ptg))
         }
         nd::TgCoalesce::Outer(_) | nd::TgCoalesce::SimdPacked(_) => {
+            // Metal caps threadgroup depth at 64. For `Outer` `[1, 1, 64]`
+            // shaders (no shared memory or barriers), pack logical z=64 groups
+            // contiguously along x (`[64 * kx, ky, 1]`) so every 32-lane
+            // SIMDgroup retains exact logical membership while matching the
+            // coordinate remap emitted in `native_dxil::emit`.
+            if matches!(mode, nd::TgCoalesce::Outer(_)) && orig_tg == [1, 1, 64] {
+                let mut kx = 1u32;
+                while kx * 2 * 64 <= limit
+                    && kx < groups[0]
+                    && total_groups / u64::from(kx * 2) >= min_phys_groups
+                {
+                    kx *= 2;
+                }
+                let mut ky = 1u32;
+                while kx * ky * 2 * 64 <= limit
+                    && ky < groups[1]
+                    && total_groups / u64::from(kx * ky * 2) >= min_phys_groups
+                {
+                    ky *= 2;
+                }
+                return if kx * ky > 1 {
+                    let packed_grid = [groups[0].checked_mul(64)?, groups[1], groups[2]];
+                    Some(finalize_coalesced_dispatch(packed_grid, [64 * kx, ky, 1]))
+                } else {
+                    None
+                };
+            }
             let outer = if orig_tg[2] > 1 {
                 2
             } else if orig_tg[1] > 1 {
@@ -454,7 +496,7 @@ fn choose_coalesced_tg_with(
             if k > 1 {
                 let mut ptg = orig_tg;
                 ptg[outer] *= k;
-                Some(CoalescedDispatch { grid, phys_tg: ptg, exact_groups: false })
+                Some(finalize_coalesced_dispatch(grid, ptg))
             } else {
                 None
             }
@@ -523,21 +565,32 @@ mod tests {
     #[test]
     fn choose_coalesced_tg_respects_mode_cap_and_divisors() {
         assert_eq!(choose_coalesced_tg_with(nd::TgCoalesce::None, [8, 8, 1], [100, 100, 1], 1024, 128), None);
-        // Any respects its compiler cap and stays 2D-balanced.
+        // Any respects its compiler cap, stays 2D-balanced, and uses exact_groups when divisible.
         let any_256 = choose_coalesced_tg_with(nd::TgCoalesce::Any(256), [8, 8, 1], [100, 100, 1], 1024, 128).unwrap();
-        assert_eq!(any_256, CoalescedDispatch { grid: [800, 800, 1], phys_tg: [16, 16, 1], exact_groups: false });
+        assert_eq!(any_256, CoalescedDispatch { grid: [50, 50, 1], phys_tg: [16, 16, 1], exact_groups: true });
+        // Odd grids stay on dispatchThreads (exact_groups: false).
+        let any_odd = choose_coalesced_tg_with(nd::TgCoalesce::Any(256), [8, 8, 1], [101, 100, 1], 1024, 128).unwrap();
+        assert_eq!(any_odd, CoalescedDispatch { grid: [808, 800, 1], phys_tg: [16, 16, 1], exact_groups: false });
         // Any skips tiny dispatches below 2 * min_phys_groups or 256 * min_phys_groups threads.
         assert_eq!(choose_coalesced_tg_with(nd::TgCoalesce::Any(1024), [8, 8, 1], [16, 15, 1], 1024, 128), None);
         assert_eq!(choose_coalesced_tg_with(nd::TgCoalesce::Any(1024), [8, 8, 1], [30, 17, 1], 1024, 128), None);
         // Any keeps 2D slices flat when x/y can grow and breaks x/y ties toward y.
         let any_slice = choose_coalesced_tg_with(nd::TgCoalesce::Any(128), [8, 8, 1], [4, 4, 32], 1024, 128).unwrap();
-        assert_eq!(any_slice, CoalescedDispatch { grid: [32, 32, 32], phys_tg: [8, 16, 1], exact_groups: false });
+        assert_eq!(any_slice, CoalescedDispatch { grid: [4, 2, 32], phys_tg: [8, 16, 1], exact_groups: true });
         // Any still widens z when x/y are already full.
         let any_z = choose_coalesced_tg_with(nd::TgCoalesce::Any(128), [8, 8, 1], [1, 1, 512], 1024, 128).unwrap();
-        assert_eq!(any_z, CoalescedDispatch { grid: [8, 8, 512], phys_tg: [8, 8, 2], exact_groups: false });
+        assert_eq!(any_z, CoalescedDispatch { grid: [1, 1, 256], phys_tg: [8, 8, 2], exact_groups: true });
         // SimdPacked widens only the outermost non-1 dimension up to k.
         let simd = choose_coalesced_tg_with(nd::TgCoalesce::SimdPacked(4), [8, 4, 1], [120, 120, 1], 1024, 128).unwrap();
-        assert_eq!(simd, CoalescedDispatch { grid: [960, 480, 1], phys_tg: [8, 16, 1], exact_groups: false });
+        assert_eq!(simd, CoalescedDispatch { grid: [120, 30, 1], phys_tg: [8, 16, 1], exact_groups: true });
+        // Outer [1, 1, 64] packs along x/y so Metal's z<=64 cap does not block coalescing.
+        let outer_z = choose_coalesced_tg_with(nd::TgCoalesce::Outer(1024), [1, 1, 64], [1024, 1, 1], 1024, 128).unwrap();
+        assert_eq!(outer_z, CoalescedDispatch { grid: [128, 1, 1], phys_tg: [512, 1, 1], exact_groups: true });
+        let outer_z_odd = choose_coalesced_tg_with(nd::TgCoalesce::Outer(1024), [1, 1, 64], [1025, 1, 1], 1024, 128).unwrap();
+        assert_eq!(outer_z_odd, CoalescedDispatch { grid: [1025 * 64, 1, 1], phys_tg: [512, 1, 1], exact_groups: false });
+        let outer_z_xy = choose_coalesced_tg_with(nd::TgCoalesce::Outer(1024), [1, 1, 64], [2, 1024, 1], 1024, 128).unwrap();
+        assert_eq!(outer_z_xy, CoalescedDispatch { grid: [1, 128, 1], phys_tg: [128, 8, 1], exact_groups: true });
+        assert_eq!(choose_coalesced_tg_with(nd::TgCoalesce::Outer(1024), [1, 1, 64], [1, 1, 1024], 1024, 128), None);
         // GroupPacked widens only the outermost non-1 dimension by an exact divisor.
         let gp = choose_coalesced_tg_with(nd::TgCoalesce::GroupPacked(8), [8, 8, 1], [160, 90, 1], 512, 128).unwrap();
         assert_eq!(gp, CoalescedDispatch { grid: [160, 15, 1], phys_tg: [8, 48, 1], exact_groups: true });

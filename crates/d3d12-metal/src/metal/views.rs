@@ -515,20 +515,53 @@ fn plan_raw_or_structured_buffer_view(buf_len: u64, elem: u64, first: u64, num: 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TypedBufferPlan {
     Empty,
-    Native { format: MTLPixelFormat, offset: u64, elements: u64, metadata_size: u64 },
+    Native {
+        format: MTLPixelFormat,
+        offset: u64,
+        aligned_offset: u64,
+        prefix: u32,
+        elements: u64,
+        metadata_size: u64,
+    },
     Software { offset: u64, size: u32 },
 }
 
-/// Both representations see the same complete texels. Rounding down would
-/// expose a prefix. MSC 4.0.1 uses the texture origin and width directly
-/// for typed loads, stores and GetDimensions, even with an element bias in the
-/// descriptor. Only structured counters still use that bias.
+/// Enable 8-bit element-prefix rounding for unaligned native-format typed
+/// buffers only when running a native-only `compat` shader profile. MSC 4.0.1
+/// ignores the descriptor prefix on ordinary typed buffers, and `Profile::Strict`
+/// keeps unaligned views on the software helper.
+fn allow_typed_buffer_prefix() -> bool {
+    static FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FLAG.get_or_init(|| {
+        super::m41::auto_compat_enabled()
+            && dxil_metal::CompilerPolicy::from_env()
+                .is_ok_and(|p| p == dxil_metal::CompilerPolicy::Native)
+    })
+}
+
+#[cfg(test)]
 fn plan_typed_buffer_view(
     buf_len: u64,
     bpe: u64,
     first: u64,
     num: u32,
     native: Option<(MTLPixelFormat, u64)>,
+) -> Result<TypedBufferPlan, String> {
+    plan_typed_buffer_view_with(buf_len, bpe, first, num, native, false)
+}
+
+/// Both representations see the same complete texels. When `allow_prefix` is
+/// false, rounding down is avoided because MSC 4.0.1 uses the texture origin
+/// and width directly even with an element bias in the descriptor. When
+/// `allow_prefix` is true (native-only compat), `pf_tb` indexes `index + prefix`
+/// and subtracts `prefix` from width while `gpu_va` stays at the exact offset.
+fn plan_typed_buffer_view_with(
+    buf_len: u64,
+    bpe: u64,
+    first: u64,
+    num: u32,
+    native: Option<(MTLPixelFormat, u64)>,
+    allow_prefix: bool,
 ) -> Result<TypedBufferPlan, String> {
     if bpe == 0 {
         return Err("zero-sized typed buffer element".into());
@@ -542,10 +575,35 @@ fn plan_typed_buffer_view(
     }
     let bytes = elements * bpe;
     if let Some((format, alignment)) = native {
-        if elements <= MAX_TEXTURE_BUFFER_WIDTH && offset.is_multiple_of(alignment.max(1)) {
-            // The native texture width remains exact at 2^28 RGBA32 elements
-            // (4 GiB), even though MSC's auxiliary byte count saturates.
-            return Ok(TypedBufferPlan::Native { format, offset, elements, metadata_size: bytes.min(u32::MAX as u64) });
+        let align = alignment.max(1);
+        if offset.is_multiple_of(align) {
+            if elements <= MAX_TEXTURE_BUFFER_WIDTH {
+                // The native texture width remains exact at 2^28 RGBA32 elements
+                // (4 GiB), even though MSC's auxiliary byte count saturates.
+                return Ok(TypedBufferPlan::Native {
+                    format,
+                    offset,
+                    aligned_offset: offset,
+                    prefix: 0,
+                    elements,
+                    metadata_size: bytes.min(u32::MAX as u64),
+                });
+            }
+        } else if allow_prefix && align.is_multiple_of(bpe) {
+            let aligned_offset = (offset / align) * align;
+            let prefix = (offset - aligned_offset) / bpe;
+            if prefix <= u64::from(u8::MAX)
+                && elements.checked_add(prefix).is_some_and(|w| w <= MAX_TEXTURE_BUFFER_WIDTH)
+            {
+                return Ok(TypedBufferPlan::Native {
+                    format,
+                    offset,
+                    aligned_offset,
+                    prefix: prefix as u32,
+                    elements,
+                    metadata_size: bytes.min(u32::MAX as u64),
+                });
+            }
         }
     }
     // The software helper derives both bounds and GetDimensions from this
@@ -682,7 +740,14 @@ fn buffer_entry(
     };
     let native = is_texture_buffer_format_supported(dev, fmt, writable)
         .then(|| (fmt, dev.dev.minimumTextureBufferAlignmentForPixelFormat(fmt) as u64));
-    let plan = plan_typed_buffer_view(len, fi.bytes as u64, first, num, native)
+    let plan = plan_typed_buffer_view_with(
+        len,
+        fi.bytes as u64,
+        first,
+        num,
+        native,
+        allow_typed_buffer_prefix(),
+    )
         .map_err(|e| format!("typed buffer {kind} {} first={first} num={num}: {e}", fi.name))?;
     if log::log_enabled!(target: "d3d", log::Level::Debug) && num != 0 {
         let available = (len / u64::from(fi.bytes)).saturating_sub(first);
@@ -696,21 +761,27 @@ fn buffer_entry(
     }
     let entry = match plan {
         TypedBufferPlan::Empty => return Ok(Encoded::plain(DescriptorTableEntry::NULL.to_bytes())),
-        TypedBufferPlan::Native { format, offset, elements, metadata_size } => {
+        TypedBufferPlan::Native { format, offset, aligned_offset, prefix, elements, metadata_size } => {
             let swz = if writable { SWIZZLE_IDENTITY } else { swizzle(mapping, dxgi) };
             let id = r
-                .buffer_texture_view_id_swizzled(format, offset, elements, writable, swz)
+                .buffer_texture_view_id_swizzled(
+                    format,
+                    aligned_offset,
+                    elements + u64::from(prefix),
+                    writable,
+                    swz,
+                )
                 .ok_or_else(|| {
                     format!("native typed buffer {kind} {} first={first} elements={elements} creation failed", fi.name)
                 })?;
             let metadata = if writable && matches!(dxgi, 42 | 43) {
-                dxil_metal::runtime::buffer_metadata_word_uav(metadata_size, dxgi == 43)
+                dxil_metal::runtime::buffer_metadata_word_uav_with_prefix(metadata_size, dxgi == 43, prefix)
             } else if !writable && mapping & 0xfff != dxil_metal::runtime::DEFAULT_SWIZZLE {
                 let (storage, _) = SwTypedFormat::from_dxgi(dxgi)
                     .ok_or_else(|| format!("no mapped typed buffer encoding for {}", fi.name))?;
-                dxil_metal::runtime::buffer_metadata_mapped(metadata_size, storage)
+                dxil_metal::runtime::buffer_metadata_mapped_with_prefix(metadata_size, storage, prefix)
             } else {
-                dxil_metal::runtime::buffer_metadata(metadata_size, 0, true)
+                dxil_metal::runtime::buffer_metadata(metadata_size, prefix, true)
             };
             DescriptorTableEntry { gpu_va: base + offset, texture_view_id: id, metadata }
         }
@@ -1390,7 +1461,14 @@ kernel void test_uav_counter(device IRDescEntry* table [[buffer(0)]], uint tid [
             for first in [0u64, 1, 2, 3, 4, 5, 7, 16, 17, 63, 64, 65] {
                 let offset = first * 12;
                 let expected = if offset.is_multiple_of(align) {
-                    TypedBufferPlan::Native { format, offset, elements: 2, metadata_size: 24 }
+                    TypedBufferPlan::Native {
+                        format,
+                        offset,
+                        aligned_offset: offset,
+                        prefix: 0,
+                        elements: 2,
+                        metadata_size: 24,
+                    }
                 } else {
                     TypedBufferPlan::Software { offset, size: 24 }
                 };
@@ -1398,6 +1476,11 @@ kernel void test_uav_counter(device IRDescEntry* table [[buffer(0)]], uint tid [
                     plan_typed_buffer_view(1024, 12, first, 2, Some((format, align))).unwrap(),
                     expected,
                     "align={align} first={first}",
+                );
+                assert_eq!(
+                    plan_typed_buffer_view_with(1024, 12, first, 2, Some((format, align)), true).unwrap(),
+                    expected,
+                    "prefix align={align} first={first}",
                 );
             }
         }
@@ -1422,17 +1505,54 @@ kernel void test_uav_counter(device IRDescEntry* table [[buffer(0)]], uint tid [
         // native, but rounding it down would expose a preceding element.
         assert_eq!(
             plan_typed_buffer_view(mega, 4, 300_000_000, 1024, native).unwrap(),
-            Native { format: rgba, offset: 1_200_000_000, elements: 1024, metadata_size: 4096 },
+            Native {
+                format: rgba,
+                offset: 1_200_000_000,
+                aligned_offset: 1_200_000_000,
+                prefix: 0,
+                elements: 1024,
+                metadata_size: 4096,
+            },
         );
         assert_eq!(
             plan_typed_buffer_view(mega, 4, 300_000_001, 1024, native).unwrap(),
             Software { offset: 1_200_000_004, size: 4096 },
         );
+        // Native-only compat enables element-prefix rounding for unaligned offsets.
+        assert_eq!(
+            plan_typed_buffer_view_with(mega, 4, 300_000_001, 1024, native, true).unwrap(),
+            Native {
+                format: rgba,
+                offset: 1_200_000_004,
+                aligned_offset: 1_200_000_000,
+                prefix: 1,
+                elements: 1024,
+                metadata_size: 4096,
+            },
+        );
+        assert_eq!(
+            plan_typed_buffer_view_with(67, 4, 5, 100, native, true).unwrap(),
+            Native {
+                format: rgba,
+                offset: 20,
+                aligned_offset: 16,
+                prefix: 1,
+                elements: 11,
+                metadata_size: 44,
+            },
+        );
         // Drop partial trailing texels in both representations, including
         // software-only formats. A large overhang alone does not force software.
         assert_eq!(
             plan_typed_buffer_view(67, 4, 4, u32::MAX, native).unwrap(),
-            Native { format: rgba, offset: 16, elements: 12, metadata_size: 48 },
+            Native {
+                format: rgba,
+                offset: 16,
+                aligned_offset: 16,
+                prefix: 0,
+                elements: 12,
+                metadata_size: 48,
+            },
         );
         assert_eq!(plan_typed_buffer_view(67, 4, 5, 100, native).unwrap(), Software { offset: 20, size: 44 });
         assert_eq!(plan_typed_buffer_view(35, 12, 1, 10, None).unwrap(), Software { offset: 12, size: 12 });
@@ -1447,7 +1567,14 @@ kernel void test_uav_counter(device IRDescEntry* table [[buffer(0)]], uint tid [
         let wide = MTLPixelFormat::RGBA32Uint;
         assert_eq!(
             plan_typed_buffer_view(limit * 16, 16, 0, limit as u32, Some((wide, 16))).unwrap(),
-            Native { format: wide, offset: 0, elements: limit, metadata_size: u32::MAX as u64 },
+            Native {
+                format: wide,
+                offset: 0,
+                aligned_offset: 0,
+                prefix: 0,
+                elements: limit,
+                metadata_size: u32::MAX as u64,
+            },
         );
         assert!(plan_typed_buffer_view(limit * 16, 16, 0, limit as u32, None).unwrap_err().contains("32-bit"));
         assert!(plan_typed_buffer_view(u64::MAX, 16, 0, limit as u32 + 1, Some((wide, 16))).is_err());

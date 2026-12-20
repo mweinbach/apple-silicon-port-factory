@@ -320,6 +320,13 @@ impl Plan {
         };
         let mem = l.origins[&i.args[0]];
         let size = ir.globals[&mem].words / 4;
+        let slot = |index: &str| {
+            if l.group_pack > 1 {
+                format!("pf_mem{mem}[pf_sub][{index}]")
+            } else {
+                format!("pf_mem{mem}[{index}]")
+            }
+        };
         match *event {
             Event::Merged => {}
             Event::Load {
@@ -329,9 +336,10 @@ impl Plan {
             } => {
                 if lane == 0 {
                     let index = group_index(ir, base)?;
+                    let elem = slot(&index);
                     writeln!(
                         s,
-                        "  const uint4 pf_shared{id} = {index} < {size}u ? pf_mem{mem}[{index}] : uint4(0u);"
+                        "  const uint4 pf_shared{id} = {index} < {size}u ? {elem} : uint4(0u);"
                     ).unwrap();
                 }
                 let result = i.result.unwrap();
@@ -357,9 +365,10 @@ impl Plan {
                         }
                     })
                     .collect::<Result<Vec<_>>>()?;
+                let elem = slot(&index);
                 writeln!(
                     s,
-                    "  if ({index} < {size}u) pf_mem{mem}[{index}] = uint4({});",
+                    "  if ({index} < {size}u) {elem} = uint4({});",
                     data.join(", ")
                 )
                 .unwrap();

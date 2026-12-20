@@ -361,3 +361,30 @@ fn projected_power_of_two_record_requires_a_current_layout() {
         assert!(emit::source(&ir, &plan, "changed").is_err());
     }
 }
+
+#[test]
+fn compat_record_reads_fast_word_u32_binds_base_pointer_for_scalar_fetch() {
+    let rs = guard_root();
+    let mut ir = imported(RECORD);
+    let mut plan = verify::check(&ir, Some(&rs)).unwrap();
+    plan.compat = true;
+    plan.compat_fast = true;
+    plan.function_constants = true;
+    // Narrow the trailing 2-word field (offset 32) to a single lane so the
+    // grouped record mixes widened fetches with a trailing scalar `Fetch::W`.
+    for mask in plan.load_lanes.values_mut() {
+        if *mask == 0b11 {
+            *mask = 0b01;
+        }
+    }
+    // Clear the compute stage tag after verification so `RecordReads` groups
+    // the loads without `structured_words` (taking the `fast_word_u32` path).
+    ir.wave = Default::default();
+    let mut log = Vec::new();
+    plan.record_reads = emit::RecordReads::derive(&ir, &plan, &mut log);
+    let src = emit::source(&ir, &plan, "record_u32").unwrap();
+    assert!(src.contains("uint pf_w = uint("), "{src}");
+    assert!(src.contains("uint* pf_rp = p + pf_w;"), "{src}");
+    assert!(src.contains("pf_rp[8u]"), "{src}");
+    assert!(!src.contains("p + pf_w["), "{src}");
+}

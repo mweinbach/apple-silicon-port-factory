@@ -483,7 +483,7 @@ impl ComputePipeline {
         if alter_tg {
             desc.setMaxTotalThreadsPerThreadgroup(pin_cap.unwrap_or(0));
             desc.setRequiredThreadsPerThreadgroup(MTLSize { width: 0, height: 0, depth: 0 });
-            desc.setThreadGroupSizeIsMultipleOfThreadExecutionWidth(false);
+            desc.setThreadGroupSizeIsMultipleOfThreadExecutionWidth(orig_total.is_multiple_of(32));
         }
         let cache_key = spec.base_cache_key ^ Self::native_spec_cache_salt(flags);
         let built = cache

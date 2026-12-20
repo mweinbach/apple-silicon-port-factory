@@ -1229,7 +1229,9 @@ fn g35_defaults_promote_g34_winners_and_keep_g35_knobs_opt_in() {
     if std::env::var_os("AW2_STAGESYNC_BARRIER_V2").is_none() {
         assert!(!opt_stagesync_barrier_v2_env());
     }
-    if std::env::var_os("AW2_SHADER_PSO_OPT_V2").is_none() {
+    if std::env::var_os("PORT_SHADER_PSO_OPT_V2").is_none()
+        && std::env::var_os("AW2_SHADER_PSO_OPT_V2").is_none()
+    {
         assert!(!crate::metal::pipeline::shader_pso_opt_v2());
     }
     // Promoted winners MUST default ON; non-promoted knobs stay OFF.

@@ -26,6 +26,7 @@ fn tagged_metadata(
     size: u64,
     meta: u64,
 ) -> bool {
+    let prefix = ((meta >> 32) & 0xff) as u32;
     format::TABLE
         .iter()
         .filter(|f| {
@@ -33,10 +34,12 @@ fn tagged_metadata(
         })
         .any(|f| match class {
             Class::Srv => runtime::SwTypedFormat::from_dxgi(f.dxgi).is_some_and(|(fmt, _)| {
-                fmt != runtime::SwTypedFormat::Native && meta == runtime::buffer_metadata_mapped(size, fmt)
+                fmt != runtime::SwTypedFormat::Native
+                    && meta == runtime::buffer_metadata_mapped_with_prefix(size, fmt, prefix)
             }),
             Class::Uav => {
-                matches!(f.dxgi, 42 | 43) && meta == runtime::buffer_metadata_word_uav(size, f.dxgi == 43)
+                matches!(f.dxgi, 42 | 43)
+                    && meta == runtime::buffer_metadata_word_uav_with_prefix(size, f.dxgi == 43, prefix)
             }
             _ => false,
         })
@@ -226,13 +229,17 @@ impl Resources<'_> {
         let bpe = resource::texture_buffer_bpe(fmt);
         let len = v.elements.checked_mul(bpe).ok_or("buffer texture length overflow")?;
         self.buffer(t.resource, v.offset, len)?;
+        let prefix_bytes = element.checked_mul(bpe).ok_or("buffer texture prefix overflow")?;
         if v.elements <= element
             || v.elements > resource::MAX_TEXTURE_BUFFER_WIDTH
             || !valid_swizzle(v.swizzle)
             || !v.offset.is_multiple_of(bpe)
             || v.writable != (slot.class == Class::Uav)
             || (v.writable && v.swizzle != resource::SWIZZLE_IDENTITY)
-            || (typed && (t.resource != id || v.offset != offset || len != size))
+            || (typed
+                && (t.resource != id
+                    || v.offset.checked_add(prefix_bytes) != Some(offset)
+                    || len.checked_sub(prefix_bytes) != Some(size)))
             || (counter && (fmt != MTLPixelFormat::R32Uint || v.elements != element + 1))
         {
             return Err("invalid native buffer texture or counter view".into());

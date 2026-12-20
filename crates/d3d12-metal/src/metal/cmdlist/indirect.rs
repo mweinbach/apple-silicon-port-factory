@@ -1552,7 +1552,18 @@ impl CommandList {
             return Err("indexed compute cannot carry indirect vertex or index views".into());
         }
         let expanded = checked_dispatch || l.needs_expansion(count.is_some()) || pred.is_some();
-        let ei_cs_exact = compute && !native_compute && self.opts.opt_ei_dispatch_exact && self.ib_tight_active();
+        let compat_tight = native_compute
+            && crate::metal::native::compat_relaxed_placements()
+            && !checked_dispatch
+            && !self.pending_depth()
+            && self
+                .compute_pso
+                .as_ref()
+                .is_some_and(|p| p.is_compat_compute() && p.axis.is_none());
+        let ei_cs_exact = compute
+            && (!native_compute || compat_tight)
+            && self.opts.opt_ei_dispatch_exact
+            && self.ib_tight_active();
         let (work_addr, work_stride, tlabs) = if expanded {
             let (tlab_size, patches) = if l.patches.is_empty() {
                 (0, Vec::new())

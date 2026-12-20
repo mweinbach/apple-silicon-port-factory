@@ -14,6 +14,20 @@ macro_rules! pso_default_on_opt {
     };
 }
 
+macro_rules! pso_dual_default_off_opt {
+    ($(#[$meta:meta])* $name:ident, $port:literal, $legacy:literal) => {
+        $(#[$meta])*
+        pub fn $name() -> bool {
+            static V: OnceLock<bool> = OnceLock::new();
+            *V.get_or_init(|| {
+                std::env::var_os($port)
+                    .or_else(|| std::env::var_os($legacy))
+                    .is_some_and(|v| v == "1")
+            })
+        }
+    };
+}
+
 macro_rules! pso_default_off_opt {
     ($(#[$meta:meta])* $name:ident, $env:literal) => {
         $(#[$meta])*
@@ -48,15 +62,17 @@ pso_default_on_opt!(
 /// PSO-cache key salt when `AW2_SHADER_IMMUTABLE_OPT=1` is active (`"IMMUT_OPT1"`).
 pub const IMMUTABLE_OPT_KEY_SALT: u128 = 0x494d_4d55_545f_4f50_5431_u128;
 
-pso_default_off_opt!(
-    /// `AW2_SHADER_PSO_OPT_V2=1`: refine SM 6.6 `GraphicsPipeline` / `MeshPipeline`
-    /// `writes_uav` and `pre_raster_reads` from MSC's cached `"ResourceUsages"` reflection
-    /// bitmask (zero `.aw2s` cold misses), and specialize Metal 4 Render/Mesh PSO descriptors
-    /// (elide dead AGX TBDR blend-read preambles on `write_mask == None` or identity
-    /// `1*Src + 0*Dst` attachments, pin `maxVertexAmplificationCount = 1` and
+pso_dual_default_off_opt!(
+    /// `PORT_SHADER_PSO_OPT_V2=1` (alias `AW2_SHADER_PSO_OPT_V2=1`): refine SM 6.6
+    /// `GraphicsPipeline` / `MeshPipeline` `writes_uav` and `pre_raster_reads` from
+    /// MSC's cached `"ResourceUsages"` reflection bitmask (zero `.aw2s` cold misses),
+    /// and specialize Metal 4 Render/Mesh PSO descriptors (elide dead AGX TBDR
+    /// blend-read preambles on `write_mask == None` or identity `1*Src + 0*Dst`
+    /// attachments, pin `maxVertexAmplificationCount = 1` and
     /// `MTL4AlphaToOneState::Disabled`).
-    /// Default **off** (`AW2_SHADER_PSO_OPT_V2=1` enables).
+    /// Default **off** (`PORT_SHADER_PSO_OPT_V2=1` enables).
     shader_pso_opt_v2,
+    "PORT_SHADER_PSO_OPT_V2",
     "AW2_SHADER_PSO_OPT_V2"
 );
 

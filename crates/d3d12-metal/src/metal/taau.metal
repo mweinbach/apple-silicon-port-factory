@@ -75,25 +75,42 @@ inline float3 port_taau_rgb_to_ycocg(float3 c) {
     return float3(y, co, cg);
 }
 
-inline float3 port_taau_ycocg_to_rgb(float3 c) {
-    float t = c.x - c.z * 0.5f;
-    float g = c.z + t;
-    float b = t - c.y * 0.5f;
-    float r = b + c.y;
-    return float3(r, g, b);
+inline half3 port_taau_lin_to_log_h(half3 c) {
+    half3 cc = clamp(select(half3(0.0h), c, isfinite(c)), half3(0.0h), half3(60000.0h));
+    half m = max(max(cc.r, cc.g), cc.b);
+    return cc * ((m < 1e-3h) ? 1.442695h : (log2(1.0h + m) / m));
 }
 
-inline float3 port_taau_clip_aabb(float3 mn, float3 mx, float3 hist, thread float& clip_t) {
-    float3 center = 0.5f * (mx + mn);
-    float3 extents = max(0.5f * (mx - mn), float3(1e-5f));
-    float3 offset = hist - center;
-    float3 v = abs(offset / extents);
-    float ma = max(v.x, max(v.y, v.z));
-    if (ma > 1.0f) {
-        clip_t = 1.0f - (1.0f / ma);
+inline half3 port_taau_log_to_lin_h(half3 t) {
+    half3 tp = max(t, half3(0.0h));
+    half m = clamp(max(max(tp.r, tp.g), tp.b), 0.0h, 15.87h);
+    return clamp(tp * ((m < 1e-3h) ? 0.693147h : ((exp2(m) - 1.0h) / m)), half3(0.0h), half3(60000.0h));
+}
+
+inline half3 port_taau_rgb_to_ycocg_h(half3 c) {
+    half co = c.r - c.b;
+    half t  = c.b + co * 0.5h;
+    half cg = c.g - t;
+    return half3(t + cg * 0.5h, co, cg);
+}
+
+inline half3 port_taau_ycocg_to_rgb_h(half3 c) {
+    half t = c.x - c.z * 0.5h;
+    half b = t - c.y * 0.5h;
+    return half3(b + c.y, c.z + t, b);
+}
+
+inline half3 port_taau_clip_aabb_h(half3 mn, half3 mx, half3 hist, thread half& clip_t) {
+    half3 center = 0.5h * (mx + mn);
+    half3 extents = max(0.5h * (mx - mn), half3(1e-4h));
+    half3 offset = hist - center;
+    half3 v = abs(offset / extents);
+    half ma = max(v.x, max(v.y, v.z));
+    if (ma > 1.0h) {
+        clip_t = 1.0h - (1.0h / ma);
         return center + offset / ma;
     }
-    clip_t = 0.0f;
+    clip_t = 0.0h;
     return hist;
 }
 
@@ -144,22 +161,22 @@ inline void port_taau_finish(
     int2 best_p,
     int2 base_p,
     float2 hr_uv,
-    float center_dist,
-    float3 cur_yc,
-    float3 m1,
-    float3 m2,
-    float3 min_c,
-    float3 max_c,
+    half center_dist,
+    half3 cur_yc,
+    half3 mu,
+    half3 var,
+    half3 min_c,
+    half3 max_c,
     texture2d<float, access::read> motion,
     texture2d<half, access::sample> hist_prev,
     texture2d<half, access::write> hist_next,
-    texture2d<float, access::read> reactive_tex,
+    texture2d<half, access::read> reactive_tex,
     constant TaauParams& p
 ) {
     bool reset = (p.flags & PORT_TAAU_FLAG_RESET) != 0u;
     if (reset) {
-        float3 cur_log = max(port_taau_ycocg_to_rgb(cur_yc), float3(0.0f));
-        hist_next.write(half4(half3(cur_log), 1.0h), gid);
+        half3 cur_log = max(port_taau_ycocg_to_rgb_h(cur_yc), half3(0.0h));
+        hist_next.write(half4(cur_log, 1.0h), gid);
         return;
     }
 
@@ -178,59 +195,54 @@ inline void port_taau_finish(
     bool in_bounds = mv_ok && all(prev_uv >= float2(0.0f)) && all(prev_uv <= float2(1.0f));
 
     if (!in_bounds) {
-        float3 cur_log = max(port_taau_ycocg_to_rgb(cur_yc), float3(0.0f));
-        hist_next.write(half4(half3(cur_log), 1.0h), gid);
+        half3 cur_log = max(port_taau_ycocg_to_rgb_h(cur_yc), half3(0.0h));
+        hist_next.write(half4(cur_log, 1.0h), gid);
         return;
     }
 
-    float reactive = 0.0f;
+    half reactive = 0.0h;
     if ((p.flags & PORT_TAAU_FLAG_HAS_REACTIVE) != 0u) {
-        float r0 = reactive_tex.read(uint2(base_p) + p.reactive_origin).r;
-        float r1 = reactive_tex.read(uint2(best_p) + p.reactive_origin).r;
-        r0 = isfinite(r0) ? r0 : 0.0f;
-        r1 = isfinite(r1) ? r1 : 0.0f;
-        reactive = clamp(max(r0, r1), 0.0f, 1.0f);
+        half r0 = reactive_tex.read(uint2(base_p) + p.reactive_origin).r;
+        half r1 = reactive_tex.read(uint2(best_p) + p.reactive_origin).r;
+        r0 = isfinite(r0) ? r0 : 0.0h;
+        r1 = isfinite(r1) ? r1 : 0.0h;
+        reactive = clamp(max(r0, r1), 0.0h, 1.0h);
     }
 
     half4 h4 = port_taau_catmull_rom_5(hist_prev, prev_uv, float2(p.out_size), p.inv_out_size);
-    float3 h_rgb = float3(h4.rgb);
-    float3 h_log = select(float3(0.0f), h_rgb, isfinite(h_rgb));
-    h_log = clamp(h_log, float3(0.0f), float3(15.87f));
+    half3 h_log = clamp(select(half3(0.0h), h4.rgb, isfinite(h4.rgb)), half3(0.0h), half3(15.87h));
     if (abs(p.pre_exp_ratio - 1.0f) > 1e-5f) {
-        h_log = port_taau_lin_to_log(port_taau_log_to_lin(h_log) * p.pre_exp_ratio);
+        h_log = half3(port_taau_lin_to_log(port_taau_log_to_lin(float3(h_log)) * p.pre_exp_ratio));
     }
-    float h_a = float(h4.a);
-    float prev_conf = isfinite(h_a) ? clamp(h_a, 1.0f, 16.0f) : 1.0f;
+    half prev_conf = isfinite(h4.a) ? clamp(h4.a, 1.0h, 16.0h) : 1.0h;
 
     // Velocity- and reactivity-adaptive YCoCg variance clipping.
-    float3 mu = m1 * (1.0f / 9.0f);
-    float3 sigma = sqrt(max(m2 * (1.0f / 9.0f) - mu * mu, float3(0.0f)));
-    float speed_px = length(mv_uv * float2(p.out_size));
-    float gamma = mix(1.25f, 0.75f, clamp(speed_px * 0.12f, 0.0f, 1.0f));
-    gamma *= (1.0f - 0.65f * reactive);
-    float3 aabb_min = max(min_c, mu - gamma * sigma);
-    float3 aabb_max = min(max_c, mu + gamma * sigma);
+    half3 sigma = sqrt(max(var, half3(0.0h)));
+    half speed_px = half(length(mv_uv * float2(p.out_size)));
+    half gamma = mix(1.25h, 0.75h, clamp(speed_px * 0.12h, 0.0h, 1.0h));
+    gamma *= (1.0h - 0.65h * reactive);
+    half3 aabb_min = max(min_c, mu - gamma * sigma);
+    half3 aabb_max = min(max_c, mu + gamma * sigma);
     // Keep current sample strictly inside the clipping box on degenerate flat pixels.
     aabb_min = min(aabb_min, cur_yc);
     aabb_max = max(aabb_max, cur_yc);
 
-    float clip_t = 0.0f;
-    float3 h_yc = port_taau_clip_aabb(aabb_min, aabb_max, port_taau_rgb_to_ycocg(h_log), clip_t);
+    half clip_t = 0.0h;
+    half3 h_yc = port_taau_clip_aabb_h(aabb_min, aabb_max, port_taau_rgb_to_ycocg_h(h_log), clip_t);
 
     // Base accumulation rate scaled to Halton phase count (~12 at 1.0x, ~14 at 1.35x).
-    float alpha = clamp(0.10f / max(p.scale_avg, 1.0f), 0.045f, 0.09f);
+    half alpha = clamp(0.10h / max(half(p.scale_avg), 1.0h), 0.045h, 0.09h);
     if (p.scale_avg > 1.02f) {
         // Favor samples landing close to this output pixel's center during upscaling.
-        alpha *= clamp(1.30f - center_dist * 1.0f, 0.45f, 1.30f);
+        alpha *= clamp(1.30h - center_dist, 0.45h, 1.30h);
     }
-    alpha = max(alpha, 0.14f * clip_t);
-    alpha = max(alpha, reactive * 0.85f);
+    alpha = max(alpha, max(0.14h * clip_t, reactive * 0.85h));
 
-    float conf = min(prev_conf * (1.0f - 0.5f * clip_t) * (1.0f - 0.85f * reactive) + 1.0f, 16.0f);
-    alpha = clamp(max(alpha, 1.0f / max(conf, 1.0f)), 0.03f, 1.0f);
+    half conf = min(prev_conf * (1.0h - 0.5h * clip_t) * (1.0h - 0.85h * reactive) + 1.0h, 16.0h);
+    alpha = clamp(max(alpha, 1.0h / max(conf, 1.0h)), 0.03h, 1.0h);
 
-    float3 out_log = max(port_taau_ycocg_to_rgb(mix(h_yc, cur_yc, alpha)), float3(0.0f));
-    hist_next.write(half4(half3(out_log), half(conf)), gid);
+    half3 out_log = max(port_taau_ycocg_to_rgb_h(mix(h_yc, cur_yc, alpha)), half3(0.0h));
+    hist_next.write(half4(out_log, conf), gid);
 }
 
 // Cooperatively cache the threadgroup's clamped input neighborhood (at most 19x19
@@ -239,6 +251,7 @@ inline void port_taau_finish(
 #define PORT_TAAU_RESOLVE_BODY(DEPTH_READ)                                                        \
     threadgroup half3 tg_yc[19][19];                                                              \
     threadgroup float tg_depth[19][19];                                                           \
+    bool has_exp = (p.flags & PORT_TAAU_FLAG_HAS_EXPOSURE) != 0u;                                 \
     float exp_scale = port_taau_read_exposure(exposure, p.flags);                                 \
     float2 render_f = float2(p.render_size);                                                      \
     int2 lr_max = int2(p.render_size) - int2(1);                                                  \
@@ -248,64 +261,90 @@ inline void port_taau_finish(
     int2 t_max = min(clamp(b1 + int2(1), int2(0), lr_max), t_min + int2(18));                     \
     uint tile_w = uint(t_max.x - t_min.x + 1);                                                    \
     uint tile_count = tile_w * uint(t_max.y - t_min.y + 1);                                       \
+    float d_sign = ((p.flags & PORT_TAAU_FLAG_DEPTH_REV) != 0u) ? 1.0f : -1.0f;                   \
     for (uint k = tindex; k < tile_count; k += 256u) {                                            \
         uint ty = k / tile_w;                                                                     \
         uint tx = k - ty * tile_w;                                                                \
         uint2 sp = uint2(t_min + int2(int(tx), int(ty)));                                         \
-        float3 c_lin = port_taau_sanitize(color.read(sp + p.color_origin).rgb);                   \
-        tg_yc[ty][tx] = half3(port_taau_rgb_to_ycocg(port_taau_lin_to_log(c_lin * exp_scale)));   \
+        half3 c_raw = color.read(sp + p.color_origin).rgb;                                        \
+        if (has_exp) {                                                                            \
+            float3 c_lin = port_taau_sanitize(float3(c_raw));                                     \
+            tg_yc[ty][tx] = half3(port_taau_rgb_to_ycocg(port_taau_lin_to_log(c_lin * exp_scale))); \
+        } else {                                                                                  \
+            tg_yc[ty][tx] = port_taau_rgb_to_ycocg_h(port_taau_lin_to_log_h(c_raw));              \
+        }                                                                                         \
         uint2 dcoord = sp + p.depth_origin;                                                       \
-        tg_depth[ty][tx] = DEPTH_READ;                                                            \
+        float dv = DEPTH_READ;                                                                    \
+        tg_depth[ty][tx] = isfinite(dv) ? (dv * d_sign) : -1e30f;                                 \
     }                                                                                             \
     threadgroup_barrier(mem_flags::mem_threadgroup);                                              \
     if (gid.x >= p.out_size.x || gid.y >= p.out_size.y) return;                                   \
     float2 hr_uv = (float2(gid) + 0.5f) * p.inv_out_size;                                         \
     float2 lr_pos = hr_uv * render_f + p.jitter;                                                  \
     int2 base_p = clamp(int2(floor(lr_pos)), int2(0), lr_max);                                    \
-    float center_dist = length((float2(base_p) + 0.5f) - lr_pos);                                 \
-    bool depth_rev = (p.flags & PORT_TAAU_FLAG_DEPTH_REV) != 0u;                                  \
-    float best_d = depth_rev ? -1e30f : 1e30f;                                                    \
+    half center_dist = half(length((float2(base_p) + 0.5f) - lr_pos));                            \
+    float best_d = -1e30f;                                                                        \
     int2 best_p = base_p;                                                                         \
-    float3 m1 = float3(0.0f);                                                                     \
-    float3 m2 = float3(0.0f);                                                                     \
-    float3 min_c = float3(1e30f);                                                                 \
-    float3 max_c = float3(-1e30f);                                                                \
-    float3 cur_sum = float3(0.0f);                                                                \
-    float w_sum = 0.0f;                                                                           \
-    float k_sharp_log2 = ((p.scale_avg > 1.02f) ? -2.6f : -2.9f) * 1.44269504f;                   \
-    for (int dy = -1; dy <= 1; ++dy) {                                                            \
-        for (int dx = -1; dx <= 1; ++dx) {                                                        \
-            int2 sp = clamp(base_p + int2(dx, dy), t_min, t_max);                                 \
-            int2 lo = sp - t_min;                                                                 \
-            float3 cy = float3(tg_yc[lo.y][lo.x]);                                                \
-            m1 += cy;                                                                             \
-            m2 += cy * cy;                                                                        \
+    half k_sharp_log2 = ((p.scale_avg > 1.02f) ? -2.6h : -2.9h) * 1.442695h;                      \
+    int sx[3], sy[3], lx[3], ly[3];                                                               \
+    half wx[3], wy[3];                                                                            \
+    _Pragma("unroll")                                                                             \
+    for (int i = 0; i < 3; ++i) {                                                                 \
+        sx[i] = clamp(base_p.x + i - 1, t_min.x, t_max.x);                                        \
+        sy[i] = clamp(base_p.y + i - 1, t_min.y, t_max.y);                                        \
+        lx[i] = sx[i] - t_min.x;                                                                  \
+        ly[i] = sy[i] - t_min.y;                                                                  \
+        half dx = half((float(sx[i]) + 0.5f) - lr_pos.x);                                         \
+        half dy = half((float(sy[i]) + 0.5f) - lr_pos.y);                                         \
+        wx[i] = exp2(k_sharp_log2 * dx * dx);                                                     \
+        wy[i] = exp2(k_sharp_log2 * dy * dy);                                                     \
+    }                                                                                             \
+    half3 c0 = tg_yc[ly[1]][lx[1]];                                                               \
+    half3 m1_d = half3(0.0h);                                                                     \
+    half3 m2_d = half3(0.0h);                                                                     \
+    half3 min_c = c0;                                                                             \
+    half3 max_c = c0;                                                                             \
+    half3 cur_sum = half3(0.0h);                                                                  \
+    half w_sum = 0.0h;                                                                            \
+    _Pragma("unroll")                                                                             \
+    for (int j = 0; j < 3; ++j) {                                                                 \
+        int row = ly[j];                                                                          \
+        half wj = wy[j];                                                                          \
+        _Pragma("unroll")                                                                         \
+        for (int i = 0; i < 3; ++i) {                                                             \
+            int col = lx[i];                                                                      \
+            half3 cy = tg_yc[row][col];                                                           \
+            half3 cd = cy - c0;                                                                   \
+            m1_d += cd;                                                                           \
+            m2_d = fma(cd, cd, m2_d);                                                             \
             min_c = min(min_c, cy);                                                               \
             max_c = max(max_c, cy);                                                               \
-            float2 dpos = (float2(sp) + 0.5f) - lr_pos;                                           \
-            float w = exp2(k_sharp_log2 * dot(dpos, dpos));                                       \
-            cur_sum += cy * w;                                                                    \
+            half w = wx[i] * wj;                                                                  \
+            cur_sum = fma(cy, w, cur_sum);                                                        \
             w_sum += w;                                                                           \
-            float dv = tg_depth[lo.y][lo.x];                                                      \
-            if (isfinite(dv) && (depth_rev ? (dv > best_d) : (dv < best_d))) {                    \
+            float dv = tg_depth[row][col];                                                        \
+            if (dv > best_d) {                                                                    \
                 best_d = dv;                                                                      \
-                best_p = sp;                                                                      \
+                best_p = int2(sx[i], sy[j]);                                                      \
             }                                                                                     \
         }                                                                                         \
     }                                                                                             \
-    float3 cur_yc = cur_sum / max(w_sum, 1e-5f);                                                  \
+    half3 mean_d = m1_d * (1.0h / 9.0h);                                                          \
+    half3 mu = c0 + mean_d;                                                                       \
+    half3 var = m2_d * (1.0h / 9.0h) - mean_d * mean_d;                                           \
+    half3 cur_yc = cur_sum / max(w_sum, 1e-4h);                                                   \
     port_taau_finish(                                                                             \
-        gid, best_p, base_p, hr_uv, center_dist, cur_yc, m1, m2, min_c, max_c,                    \
+        gid, best_p, base_p, hr_uv, center_dist, cur_yc, mu, var, min_c, max_c,                   \
         motion, hist_prev, hist_next, reactive_tex, p                                             \
     );
 
 kernel void port_taau_resolve_f(
-    texture2d<float, access::read> color        [[texture(0)]],
+    texture2d<half, access::read> color         [[texture(0)]],
     texture2d<float, access::read> depth        [[texture(1)]],
     texture2d<float, access::read> motion       [[texture(2)]],
     texture2d<half, access::sample> hist_prev   [[texture(3)]],
     texture2d<half, access::write> hist_next    [[texture(4)]],
-    texture2d<float, access::read> reactive_tex [[texture(5)]],
+    texture2d<half, access::read> reactive_tex  [[texture(5)]],
     texture2d<float, access::read> exposure     [[texture(6)]],
     constant TaauParams& p                      [[buffer(0)]],
     uint2 gid                                   [[thread_position_in_grid]],
@@ -316,12 +355,12 @@ kernel void port_taau_resolve_f(
 }
 
 kernel void port_taau_resolve_d(
-    texture2d<float, access::read> color        [[texture(0)]],
+    texture2d<half, access::read> color         [[texture(0)]],
     depth2d<float, access::read> depth          [[texture(1)]],
     texture2d<float, access::read> motion       [[texture(2)]],
     texture2d<half, access::sample> hist_prev   [[texture(3)]],
     texture2d<half, access::write> hist_next    [[texture(4)]],
-    texture2d<float, access::read> reactive_tex [[texture(5)]],
+    texture2d<half, access::read> reactive_tex  [[texture(5)]],
     texture2d<float, access::read> exposure     [[texture(6)]],
     constant TaauParams& p                      [[buffer(0)]],
     uint2 gid                                   [[thread_position_in_grid]],
@@ -335,32 +374,21 @@ kernel void port_taau_resolve_d(
 
 kernel void port_taau_rcas(
     texture2d<half, access::read> hist      [[texture(0)]],
-    texture2d<float, access::write> output  [[texture(1)]],
+    texture2d<half, access::write> output   [[texture(1)]],
     texture2d<float, access::read> exposure [[texture(2)]],
     constant TaauParams& p                  [[buffer(0)]],
-    uint2 gid                               [[thread_position_in_grid]],
-    uint2 lid                               [[thread_position_in_threadgroup]],
-    uint2 tgid                              [[threadgroup_position_in_grid]],
-    uint tindex                             [[thread_index_in_threadgroup]]
+    uint2 gid                               [[thread_position_in_grid]]
 ) {
-    threadgroup half3 tg_h[18][18];
-    int2 h_max = int2(p.out_size) - int2(1);
-    int2 t_base = int2(tgid * 16u) - int2(1);
-    for (uint k = tindex; k < 324u; k += 256u) {
-        uint ty = k / 18u;
-        uint tx = k - ty * 18u;
-        uint2 sp = uint2(clamp(t_base + int2(int(tx), int(ty)), int2(0), h_max));
-        tg_h[ty][tx] = hist.read(sp).rgb;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
     if (gid.x >= p.out_size.x || gid.y >= p.out_size.y) return;
-    half3 e = tg_h[lid.y + 1u][lid.x + 1u];
+    half3 e = hist.read(gid).rgb;
     half3 res_log = e;
     if (p.sharpness > 0.0f) {
-        half3 b = tg_h[lid.y][lid.x + 1u];
-        half3 d = tg_h[lid.y + 1u][lid.x];
-        half3 f = tg_h[lid.y + 1u][lid.x + 2u];
-        half3 h = tg_h[lid.y + 2u][lid.x + 1u];
+        int2 g = int2(gid);
+        int2 h_max = int2(p.out_size) - int2(1);
+        half3 b = hist.read(uint2(g.x, max(g.y - 1, 0))).rgb;
+        half3 d = hist.read(uint2(max(g.x - 1, 0), g.y)).rgb;
+        half3 f = hist.read(uint2(min(g.x + 1, h_max.x), g.y)).rgb;
+        half3 h = hist.read(uint2(g.x, min(g.y + 1, h_max.y))).rgb;
         half bl = port_taau_luma(b), dl = port_taau_luma(d), el = port_taau_luma(e);
         half fl = port_taau_luma(f), hl = port_taau_luma(h);
         half mn = min(min(bl, dl), min(fl, hl));
@@ -374,8 +402,12 @@ kernel void port_taau_rcas(
         half3 max_rgb = max(max(max(b, d), max(f, h)), e);
         res_log = clamp(sharp, min_rgb * 0.96h, max_rgb * 1.04h);
     }
-    float exp_scale = port_taau_read_exposure(exposure, p.flags);
-    float3 out_lin = port_taau_log_to_lin(float3(res_log)) / exp_scale;
-    out_lin = clamp(select(float3(0.0f), out_lin, isfinite(out_lin)), float3(0.0f), float3(60000.0f));
-    output.write(float4(out_lin, 1.0f), gid + p.out_origin);
+    if ((p.flags & PORT_TAAU_FLAG_HAS_EXPOSURE) != 0u) {
+        float exp_scale = port_taau_read_exposure(exposure, p.flags);
+        float3 out_lin = port_taau_log_to_lin(float3(res_log)) / exp_scale;
+        out_lin = clamp(select(float3(0.0f), out_lin, isfinite(out_lin)), float3(0.0f), float3(60000.0f));
+        output.write(half4(half3(out_lin), 1.0h), gid + p.out_origin);
+    } else {
+        output.write(half4(port_taau_log_to_lin_h(res_log), 1.0h), gid + p.out_origin);
+    }
 }

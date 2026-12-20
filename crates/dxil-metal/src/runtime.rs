@@ -262,20 +262,34 @@ pub fn buffer_metadata(size: u64, texture_view_offset_in_elements: u32, typed_bu
 /// overlap the mapping field used only by software descriptors. The native
 /// width comes from the texture, so saturate the auxiliary byte count.
 pub fn buffer_metadata_mapped(size: u64, format: SwTypedFormat) -> u64 {
+    buffer_metadata_mapped_with_prefix(size, format, 0)
+}
+
+/// [`buffer_metadata_mapped`] with an 8-bit element bias (`0..=255`) inside an
+/// aligned texture-buffer view (native-only; MSC 4.0.1 ignores the prefix on
+/// ordinary typed buffers).
+pub fn buffer_metadata_mapped_with_prefix(size: u64, format: SwTypedFormat, prefix: u32) -> u64 {
     debug_assert!(format != SwTypedFormat::Native);
-    buffer_metadata(size.min(BUF_SIZE_MASK), 0, true) | ((format as u64) << SWIZZLE_OFFSET)
+    buffer_metadata(size.min(BUF_SIZE_MASK), prefix, true) | ((format as u64) << SWIZZLE_OFFSET)
 }
 
 /// Native R32 integer UAV. Its exact word range is also accessible through
 /// gpu_va. Bit 54 distinguishes this from a mapped native SRV of the same
 /// format. Only interpret this bit when the software format field is zero.
 pub fn buffer_metadata_word_uav(size: u64, signed: bool) -> u64 {
+    buffer_metadata_word_uav_with_prefix(size, signed, 0)
+}
+
+/// [`buffer_metadata_word_uav`] with an 8-bit element bias (`0..=255`) inside
+/// an aligned texture-buffer view while `gpu_va` and `size` retain the exact
+/// unaligned writable word range (native-only).
+pub fn buffer_metadata_word_uav_with_prefix(size: u64, signed: bool, prefix: u32) -> u64 {
     let format = if signed {
         SwTypedFormat::R32Sint
     } else {
         SwTypedFormat::R32Uint
     };
-    buffer_metadata_mapped(size, format) | (1 << (SWIZZLE_OFFSET + 6))
+    buffer_metadata_mapped_with_prefix(size, format, prefix) | (1 << (SWIZZLE_OFFSET + 6))
 }
 
 /// Metadata encoding for a software-emulated typed buffer view (oversized `> 2^28` elements or

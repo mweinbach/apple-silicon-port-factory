@@ -189,6 +189,14 @@ impl StructuredWords {
         (1u32 << 30).div_ceil(self.stride)
     }
 
+    pub(super) fn stride_bytes(self) -> u32 {
+        self.stride * 4
+    }
+
+    pub(super) fn field_bytes(self) -> u32 {
+        self.field * 4
+    }
+
     /// Begin a fast path for a group of fields from the same record.
     /// The furthest requested word is inside the proven stride. Only
     /// form the record pointer after validating the entire requested span.

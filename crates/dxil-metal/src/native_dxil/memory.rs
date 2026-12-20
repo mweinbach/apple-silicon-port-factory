@@ -175,10 +175,6 @@ impl Layout {
         self.tables = private_tables::derive(ir, self, changes);
     }
 
-    pub(super) fn has_vectors(&self) -> bool {
-        self.vectors.as_ref().is_some_and(|p| !p.arrays.is_empty())
-    }
-
     /// Promote small (`2..=4`-word) dynamically read private arrays whose stores
     /// all target statically known constant word offsets into scalar `uint`
     /// registers with branchless `select` loads (safe across all shader stages).
@@ -708,7 +704,17 @@ pub(super) fn declarations_in(s: &mut String, ir: &Shader, l: &Layout, const_sco
                 s.push_str("};\n");
             }
         } else if l.vectors.as_ref().is_some_and(|p| p.arrays.contains(&id)) {
-            writeln!(s, "  threadgroup uint4 pf_mem{id}[{}];", g.words / 4).unwrap();
+            if l.group_pack > 1 {
+                writeln!(
+                    s,
+                    "  threadgroup uint4 pf_mem{id}[{}][{}];",
+                    l.group_pack,
+                    g.words / 4
+                )
+                .unwrap();
+            } else {
+                writeln!(s, "  threadgroup uint4 pf_mem{id}[{}];", g.words / 4).unwrap();
+            }
         } else {
             let word = if l.atomics.contains(&id) {
                 "atomic_uint"
