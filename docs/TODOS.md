@@ -87,6 +87,8 @@ Related docs: [What's Next](WHATS_NEXT.md) Â· [What's Needed](WHATS_NEEDED.md) Â
 - [ ] Track x86 auxiliary carry across the interpreter, JIT and AOT. The
       [byte-pair subtraction check](INTERPRETER_LOOPS.md#auxiliary-carry)
       exposes a pre-existing discrepancy when guest code reads flags with `PUSHFQ`.
+- [x] Add Mac capture inspection, native iOS Direct3D stage export, GPU-family targeting,
+      optional iOS MoltenVK staging, storage estimates and mobile build profiles.
 - [ ] Measure the optional paths on representative frame captures and a physical iOS device
       before considering changes to their defaults.
 

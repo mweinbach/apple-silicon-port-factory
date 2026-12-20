@@ -236,18 +236,41 @@ With a sealed profile active, discovery returns only the retained manifests
 even with recording disabled. Explicit private reads stay local to their
 supplied directory. Missing entries fail closed.
 
-## iOS and Simulator
+## Capture on Mac and package for iOS
 
-Build one native package per target. Supply `--shader-manifest` for standalone
-stages, `--pso-manifest` for SM1–3 pairs and OpenGL programs, or both. The
-host replays all required stages and reopens them cache-only. When recipes
-are present it derives a private list of dependencies for cross-compilation.
-The app retains the original neutral recipes for exact draw or link checks.
-Only actual standalone rows count towards the inventory's request total.
-The builder also compiles the runtime kernels for the selected SDK on a Metal 4
-Mac. Install the corresponding Rust targets and Xcode SDKs. Pass
-`--deployment-target 26.0` or newer for Metal 4. The legacy CLI default of
-17.0 cannot load these libraries. The packager
+Use a development app or a game manifest. Play the scenes you want to
+cover, then quit normally so the recorder can flush. A sealed player disables
+recording. Keep captures outside the app and use a separate directory per game.
+
+```sh
+cargo opsdb -- capture-shaders "$MAC_APP" --out "$CAPTURE"
+cargo opsdb -- shader-capture-inspect "$CAPTURE" --json
+cargo opsdb -- estimate-storage "$GAME_DIR" --out "$OUT/game.app" --profile balanced --json
+cargo opsdb -- ios-bundle "$PE" --from-mac-capture "$CAPTURE" --gpu-family apple7 \
+  --profile balanced --out "$OUT/game.app" --plan --json
+cargo opsdb -- ios-bundle "$PE" --from-mac-capture "$CAPTURE" --gpu-family apple7 \
+  --profile balanced --out "$OUT/game.app" --team "$TEAM" --device "$DEVICE"
+cargo opsdb -- ios-verify "$OUT/game.app" --json
+```
+
+For an app, discovery combines its per-app container and Resources seed.
+Pass a container, ShaderCache, or individual manifest directories to inspect
+other captures. The inspector counts source rows before merge, checks blobs
+and reports structural support with at most three examples per reason.
+Empty family and target lists mean unknown. Neutral recipes alone omit both.
+Only a successful native compile and cache-only replay prove offline coverage.
+The commands with `--json` use schema v1. A successful inspection can still
+report unsupported rows. Packaging rejects those rows.
+
+`--from-mac-capture` selects native compilation for this build. An explicit
+conflicting policy is an error. For manual inputs set
+`PORT_SHADER_COMPILER=native` and supply `--shader-manifest` for standalone
+stages, `--pso-manifest` for Compute, Graphics, Mesh, SM1–3 pairs and OpenGL
+programs, or both. The app retains neutral recipes, standalone rows and
+deduplicated Direct3D stage requests. The last two contribute to the signed
+request count. The builder reuses renderer layout and root-signature rules
+and compiles the runtime kernels with the selected Xcode SDK. The minimum
+deployment target defaults to 26.0. The packager
 derives `PORT_SHADER_TARGET` from `--target` and `--deployment-target` and
 rejects an incompatible explicit target. Both isolated offline passes set
 the target and `PORT_PRECOMPILED_IOS_STAGE_REPLAY=1` so the build Mac can
@@ -261,8 +284,8 @@ for target in device sim; do
   PORT_SHADER_COMPILER=native "$factory" ios-bundle "$PE" \
     --target "$target" --deployment-target 26.0 --shader-manifest "$REQUESTS" \
     --pso-manifest "$MOBILE_RECIPES" \
-    --out "$OUT/$target.app"
-  "$factory" ios-verify "$OUT/$target.app" --json
+    --allow-adhoc --out "$OUT/$target.app"
+  "$factory" ios-verify "$OUT/$target.app" --allow-adhoc --json
 done
 ```
 
@@ -270,13 +293,42 @@ Alternatively, pass `--bundle-shader-cache "$PREVIOUS_APP/ShaderCache"` to
 import an already verified native inventory for the same platform and
 deployment version. The packager binds the copied files to the destination
 manifest. Use a fresh output outside the source. The flat app pins the
-namespace in `Info.plist`. Activation checks the rounding mode and the exact
-GPU family for Direct3D container requests. An iOS inventory with only SM1–3
-or OpenGL stages uses family zero because none of those keys depend on the
-build Mac's family. Platform and deployment checks still apply. A device
-library, a Simulator library and a macOS library are
-distinct. The historical loose MSC copy path remains available and reports
-unverified targets and coverage.
+namespace in `Info.plist`. Loose MSC outputs target macOS. The builder skips
+the legacy embedded scan with a warning and rejects loose cache imports.
+A shaderless build makes no shader coverage claim.
+
+### GPU families and storage
+
+On both `steam-convert --precompiled-shaders` and `ios-bundle`, select
+`--gpu-family apple7|apple8|apple9` to rebuild family-dependent keys and AIR.
+Apple7 covers M1 and A14, Apple8 covers M2 and A15–A16, and Apple9 covers
+M3 and A17 Pro. See Apple's [Metal feature tables](https://developer.apple.com/metal/Metal-Feature-Set-Tables.pdf).
+Newer devices use the sealed minimum for lookups. Binary pipeline archives
+require an exact family and signed replay on a compatible host. Omit
+`--native-pipelines` for portable macOS builds. Family zero is reserved for
+unkeyed mobile stages. Device and Simulator libraries remain distinct.
+
+The iOS `full` default preserves the payload. `balanced` and `compact`
+prune recognized installers and unused DLLs, keep English localization
+files by default (override with `--keep-lang CODE`), cap loose DDS files
+at 2048 or 1024 pixels and attempt HEVC conversion of loose Bink 2 video
+at 1080p or 720p respectively. Named profiles leave opaque archives alone.
+The estimator lists them by size. It counts PE virtual sizes and loose DDS
+bytes separately. Neither predicts peak device memory. APFS clone estimates
+exclude metadata and subsequent writes. Budget for a full copy when clones
+are unavailable, and allow extra space for the runtime, AOT and shaders.
+
+### Vulkan driver
+
+Supply `--moltenvk PATH` when the executable or its guest dependencies
+import `vulkan-1.dll`. Use an arm64 dynamic library built for the selected
+SDK or a dynamic xcframework with an `ios-arm64`, `ios-arm64-simulator`
+or universal `ios-arm64_x86_64-simulator` slice. Each slice must contain
+`libMoltenVK.dylib` or `MoltenVK.framework/MoltenVK`, export
+`vkGetInstanceProcAddr`, depend only on system libraries and support the
+chosen minimum OS. Static archives cannot be loaded by this runtime.
+The repository driver build script targets macOS. Driver verification
+alone cannot establish Vulkan shader coverage or device rendering.
 
 An `.ipa` output is also supported. Use an `.app` output for the optional
 `--xcode-project` so its generated project can reference the persistent

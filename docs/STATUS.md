@@ -10,6 +10,11 @@ Related docs: [End Goal](END_GOAL.md) · [What's Needed](WHATS_NEEDED.md) ·
 
 ## 1. Universal Port Factory (`crates/`)
 
+The [Mac capture and iOS packaging workflow](PORTABLE_SHADER_COMPILERS.md#capture-on-mac-and-package-for-ios)
+supports offline native Compute, Graphics and Mesh stage export, family-targeted
+AIR, storage planning and optional dynamic MoltenVK staging. Device PSO creation,
+memory pressure and actual game coverage still require an on-device run.
+
 ### Catalog totals
 
 <!-- opsdb:catalog -->
